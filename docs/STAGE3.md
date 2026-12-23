@@ -18,6 +18,8 @@ with `openat(AT_FDCWD, path, flags)`; anything else is `ENOENT`.
   frame (without virtio header; blocks until one arrives; `EMSGSIZE`-free: a frame longer than the
   buffer is truncated). One `write` sends one frame.
 - **`/net.mac`**: reads as the 6-byte hardware address.
+- **`/random`** (added for `trust`, see `docs/STAGE5.md`): read-only; each read returns the bytes
+  asked for, from RDRAND.
 - `close` works on all of these. No other paths, no directories.
 
 QEMU devices: `-drive file=build/disk.img,format=raw,if=none,id=d0 -device

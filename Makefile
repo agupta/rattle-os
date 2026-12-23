@@ -24,7 +24,7 @@ DEVICES := -drive file=$(DISK),format=raw,if=none,id=d0 -device virtio-blk-pci,d
 # INIT can be any static-PIE x86-64 Linux-ABI ELF, such as one Rattle emits.
 INIT ?= build/stand-in.elf
 TESTS := hello startup memory threads preempt fault_ud fault_null fault_int3 fault_threads \
-         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net fb kbd kbd_nofb mouse hold
+         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net fb kbd kbd_nofb mouse hold clock
 
 build/nucleus.elf: nucleus/boot.S nucleus/kernel.c nucleus/link.ld
 	mkdir -p build

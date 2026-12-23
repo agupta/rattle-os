@@ -1,0 +1,241 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Authenticated TLS: a `tls::Verifier` that checks the server's certificate chain with `x509`
+//! against trust anchors given as DER, with RSA certificate signatures (`rsa`'s PKCS #1 v1.5 /
+//! SHA-256), and the TLS 1.3 CertificateVerify signature (rsa_pss_rsae_sha256) under the leaf's
+//! key. Pure: no I/O; the time is an argument. Specs in `specs/Trust.antt`.
+
+pub mod time;
+
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod vectors;
+
+use rsa::{verify_pkcs1_v15_sha256, verify_pss_sha256};
+use tls::{Client, Event, Verifier};
+use x509::bytes::{copy, same};
+use x509::{check_chain, parse_certificate, Certificate, RsaKey, SignatureCheck};
+
+ghost { from Rattle.x509.types use Certificate as Cert };
+ghost { from Rattle.x509.specs.Chain use Accepted };
+ghost { from Rattle.tls.specs.Client use VFacts, has_data };
+
+/// sha256WithRSAEncryption with NULL parameters, the whole DER AlgorithmIdentifier.
+const SHA256_WITH_RSA: [u8; 15] = [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 11, 5, 0];
+
+/// The TLS 1.3 signature scheme rsa_pss_rsae_sha256 (RFC 8446 4.2.3).
+pub const RSA_PSS_RSAE_SHA256: usize = 0x0804;
+
+/// x509's signature hook for RSA: sha256WithRSAEncryption signatures by an RSA key, checked
+/// with `rsa::verify_pkcs1_v15_sha256`. Every other algorithm is refused. (ECDSA, from
+/// `//p256`, will dispatch here on its own AlgorithmIdentifier.)
+#[derive(Drop)]
+pub struct RsaCheck {}
+
+impl SignatureCheck for RsaCheck {
+    ghost verifies = { λ _ signer signed alg sig. specs.verifies signer signed alg sig };
+
+    fn verify(&self, signer: &Certificate, signed: &[u8], alg: &[u8], sig: &[u8]) -> bool {
+        if !same(alg, &SHA256_WITH_RSA) {
+            return false;
+        }
+        pkcs1_by(&signer.rsa, signed, sig)
+    }
+}
+
+fn pkcs1_by(key: &Option<RsaKey>, signed: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.pkcs1_by key.now signed.now sig.now }
+{
+    match key {
+        None => false,
+        Some(k) => verify_pkcs1_v15_sha256(k.modulus.as_slice(), k.exponent.as_slice(), signed, sig),
+    }
+}
+
+/// Each DER certificate parsed with `x509::parse_certificate`; `None` if one fails.
+pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>
+    ensures { result ≡ specs.parse_all ders.now }
+{
+    let mut out = Vec::new();
+    for d in ders {
+        match parse_certificate(d.as_slice()) {
+            None => return None,
+            Some(c) => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// How many certificates of a parsed chain are checked: all but a last self-issued one.
+fn kept(cs: &[Certificate]) -> usize
+    ensures { result ≡ specs.kept cs.now }
+    ensures within { result ≤ length cs.now }
+{
+    let n = cs.len();
+    if n < 2 {
+        return n;
+    }
+    if same(cs[n - 1].subject.as_slice(), cs[n - 1].issuer.as_slice()) {
+        n - 1
+    } else {
+        n
+    }
+}
+
+/// The server's chain (DER, leaf first) checked for `name` at `now` (YYYYMMDDHHMMSS) against
+/// the anchors: the parsed chain if `specs.ChainOk` holds, else `None`.
+pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Certificate>>
+    ensures accepted { (cs : List Cert) → result ≡ Some cs → specs.parse_all chain.now ≡ Some cs × Accepted specs.verifies (specs.strip cs) anchors.now name.now now }
+{
+    let cs = match parse_all(chain) {
+        None => return None,
+        Some(cs) => cs,
+    };
+    let k = kept(cs.as_slice());
+    match check_chain(&cs[0..k], anchors, name, now, &RsaCheck {}) {
+        Ok(()) => Some(cs),
+        Err(_) => None,
+    }
+}
+
+/// A copy of the RSA key of the first certificate, if it has one.
+fn leaf_rsa(cs: &[Certificate]) -> Option<RsaKey>
+    ensures { result ≡ specs.leaf_rsa cs.now }
+{
+    if cs.len() == 0 {
+        return None;
+    }
+    match &cs[0].rsa {
+        None => None,
+        Some(k) => Some(RsaKey { modulus: copy(k.modulus.as_slice()), exponent: copy(k.exponent.as_slice()) }),
+    }
+}
+
+/// Whether `sig` is an rsa_pss_rsae_sha256 signature (`scheme` 0x0804) of `content` by `key`.
+pub fn cv_ok(key: &Option<RsaKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.cv_ok key.now scheme content.now sig.now }
+{
+    match key {
+        None => false,
+        Some(k) => scheme == RSA_PSS_RSAE_SHA256 && verify_pss_sha256(k.modulus.as_slice(), k.exponent.as_slice(), content, sig),
+    }
+}
+
+/// The verifier: trust anchors (parsed), the time `now` as YYYYMMDDHHMMSS (see `time`), and the
+/// leaf key of the last chain it accepted.
+#[derive(Drop)]
+pub struct Trust {
+    anchors: Vec<Certificate>,
+    now: u64,
+    leaf: Option<RsaKey>,
+}
+
+impl Trust {
+    /// A verifier for the trust anchors `anchors` (DER certificates) at the time `now`
+    /// (YYYYMMDDHHMMSS, UTC). `None` if an anchor does not parse.
+    pub fn new(anchors: &[Vec<u8>], now: u64) -> Option<Trust>
+        ensures made { (t : types.Trust) → result ≡ Some t → specs.parse_all anchors.now ≡ Some t.anchors × t.now ≡ now }
+        ensures refused { result ≡ None → specs.parse_all anchors.now ≡ None }
+    {
+        match parse_all(anchors) {
+            None => None,
+            Some(a) => Some(Trust { anchors: a, now: now, leaf: None }),
+        }
+    }
+}
+
+impl Verifier for Trust {
+    ghost chain_ok = { λ self name chain. specs.ChainOk self.anchors self.now name chain };
+    ghost pending = { λ self chain. specs.Pending self.leaf chain };
+    ghost signed_by = { λ self chain scheme content sig. specs.SignedBy chain scheme content sig };
+    ghost same = { λ a b. (a.anchors ≡ b.anchors) × (a.now ≡ b.now) };
+
+    fn certificates(&mut self, name: &[u8], chain: &[Vec<u8>]) -> bool {
+        match check_server(self.anchors.as_slice(), self.now, name, chain) {
+            None => false,
+            Some(cs) => {
+                self.leaf = leaf_rsa(cs.as_slice());
+                true
+            }
+        }
+    }
+
+    fn certificate_verify(&mut self, scheme: usize, content: &[u8], signature: &[u8]) -> bool {
+        cv_ok(&self.leaf, scheme, content, signature)
+    }
+}
+
+/// A TLS 1.3 client connection that authenticates the server: a `tls::Client` and the `Trust`
+/// verifier it uses, kept together so that nothing else can call the verifier in between.
+///
+/// The invariant `facts` is `tls`'s `VFacts` for this verifier: what the client records as
+/// accepted (its `auth`, `chain` and CertificateVerify fields) was accepted by `trust`, so
+/// `specs.ChainOk` holds for the chain and `specs.SignedBy` for the signature.
+#[derive(Drop)]
+pub struct Connection {
+    client: Client,
+    trust: Trust,
+    ghost facts: {
+        VFacts (λ t n c. specs.ChainOk t.anchors t.now n c) (λ t c. specs.Pending t.leaf c) (λ t c s co g. specs.SignedBy c s co g) trust client
+    },
+}
+
+impl Connection {
+    /// A connection to `host` (also the name the chain must match), with the verifier `trust`.
+    /// `random` (ClientHello.random) and `private` (the X25519 key) must come from a source of
+    /// randomness (`/random` on the nucleus).
+    pub fn new(trust: Trust, random: [u8; 32], private: [u8; 32], host: &[u8]) -> Connection
+        ensures made { (result.trust ≡ trust) × (result.client.name ≡ host.now) × (result.client.verified ≡ false) }
+    {
+        Connection { client: Client::new(random, private, host), trust: trust }
+    }
+
+    /// The ClientHello record (see `tls::Client::start`).
+    pub fn start(&mut self) -> Vec<u8>
+        ensures same { self.new.trust ≡ self.old.trust }
+    {
+        self.client.start()
+    }
+
+    /// Bytes from the server in; bytes for the server and events out (see `tls::Client::step`).
+    ///
+    /// `data_authenticated`: if the events hold application data, then the server is
+    /// authenticated (`specs.Authenticated`): its chain was accepted for the host under the
+    /// anchors at the time, and its CertificateVerify signature over the transcript was checked
+    /// under the leaf's key, before its Finished was.
+    pub fn step(&mut self, input: &[u8]) -> (Vec<u8>, Vec<Event>)
+        ensures same { (self.new.trust.anchors ≡ self.old.trust.anchors) × (self.new.trust.now ≡ self.old.trust.now) }
+        ensures data_authenticated { has_data result.1 ≡ true → specs.Authenticated self.new.trust.anchors self.new.trust.now self.new.client }
+    {
+        let r = self.client.step(input, &mut self.trust);
+        r
+    }
+
+    /// Whether the handshake is done, with the server authenticated (`specs.Authenticated`).
+    pub fn authenticated(&self) -> bool
+        ensures { result ≡ true → specs.Authenticated self.now.trust.anchors self.now.trust.now self.now.client }
+    {
+        self.client.handshake_ok()
+    }
+
+    /// Application data for the server (see `tls::Client::send`): `None` before the handshake
+    /// is done.
+    pub fn send(&mut self, data: &[u8]) -> Option<Vec<u8>>
+        ensures same { self.new.trust ≡ self.old.trust }
+    {
+        self.client.send(data)
+    }
+
+    /// close_notify; the connection is then over.
+    pub fn close(&mut self) -> Vec<u8>
+        ensures same { self.new.trust ≡ self.old.trust }
+    {
+        self.client.close()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+}

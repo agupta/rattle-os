@@ -379,3 +379,26 @@ Strengthen, never weaken: every existing clause stays (or is replaced by a stron
   reassembly queue inside `RecvInv` (queued bytes agree with the peer's stream at their
   positions). Tests: the existing simulations plus burst loss and reordering with timing
   asserted in ticks; QEMU `tests/stack.py` and `tests/fetch.py` incl. `--lossy` with their times.
+### The nucleus ABI for `trust` (as built)
+
+- **`/random`**: `openat(AT_FDCWD, "/random", flags)` gives a read-only character device (any
+  access mode opens it; `write` is `EBADF`). Each `read` of n bytes fills all n from RDRAND, 8
+  bytes per instruction (RDSEED if the CPU has only that), and returns n; it never blocks. If the
+  instruction fails 100 times in a row the read returns the bytes done so far, or `EIO` if none.
+  `pread64` and `lseek` are `ESPIPE`, `fstat` gives `S_IFCHR` and size 0. It is `ENOENT` if the
+  CPU has neither instruction; since the nucleus already refuses to boot without RDRAND (it needs
+  it for `getrandom`), in practice it is always there. `getrandom` (318) now shares the same code,
+  so it too returns `EIO` instead of spinning forever if RDRAND keeps failing. No claim is made
+  about the quality of RDRAND's output beyond the test's sanity checks (about half the bits set,
+  two reads differ).
+- **Wall-clock time**: `clock_gettime(CLOCK_REALTIME)` is seconds and nanoseconds since
+  1970-01-01 00:00:00 UTC: the CMOS RTC read once at boot (assumed to hold UTC, as QEMU's default
+  `-rtc base=utc` does; BCD or binary, 12- or 24-hour mode; years 2000-2099) plus the PIT ticks
+  since. It is not adjusted afterwards and has one-tick (about 1 ms) resolution; it drifts with
+  the PIT and has no leap seconds. `CLOCK_MONOTONIC`, `CLOCK_MONOTONIC_RAW` and `CLOCK_BOOTTIME`
+  are the ticks alone. No `/rtc` file was added. `trust::time::x509_time` turns the seconds into
+  x509's YYYYMMDDHHMMSS.
+- Test: `tests/clock.c` (in `tests/all.sh` as `clock`): the host feeds `date +%s` on the console
+  and the guest's realtime must be within 5 s of it and advance by the monotonic clock over a
+  1 s sleep; `/random` as above (4096-byte reads, a 5-byte read, bit balance, two reads differ,
+  `fstat`, `EBADF`, `ESPIPE`, `EFAULT`, `ENOENT` for near names).

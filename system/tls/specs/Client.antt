@@ -14,7 +14,10 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.tls.types use Phase, WaitEncryptedExtensions, WaitCertificate, WaitCertificateVerify, WaitFinished, Established, Closed, Event, Data
+from Rattle.tls.types use Start, WaitServerHello, Client
 from Rattle.tls.specs.Keys use server_hs_secret, verify_data
+from Rattle.tls.specs.Messages use certificate, certificate_verify, signed_content
+from Rattle.store.specs.Sha256 use sha256
 
 -- 4.4.4: struct { opaque verify_data[Hash.length]; } Finished, inside a Handshake header:
 -- msg_type finished (20) and a 3-byte length (32).
@@ -73,3 +76,83 @@ Good v e = has_data e ≡ true → v ≡ true
 
 abbrev pub Progress : Bool → Bool → List Event → List Event → Type 0
 Progress v0 v1 e0 e1 = (v0 ≡ true → v1 ≡ true) × (Good v0 e0 → Good v1 e1)
+
+-- ---- What the verifier was asked, and what it said (for authentication, see //trust)
+--
+-- The client keeps the chain it gave the verifier (`chain`), and the scheme, content and
+-- signature of the CertificateVerify it gave it (`cv_scheme`, `cv_content`, `cv_sig`), where the
+-- Certificate message is in the transcript (`cert_at` .. `cv_at`) and where the CertificateVerify
+-- message is (`cv_at` .. `cv_end`). `auth` counts the verifier's yeses: 1 after the chain, 2 after
+-- the signature as well.
+
+-- The phases before a Certificate is accepted.
+abbrev pub early_phase : Phase → Bool
+early_phase Start = true
+early_phase WaitServerHello = true
+early_phase WaitEncryptedExtensions = true
+early_phase WaitCertificate = true
+early_phase _ = false
+
+abbrev pub cv_phase : Phase → Bool
+cv_phase WaitCertificateVerify = true
+cv_phase _ = false
+
+abbrev pub fin_phase : Phase → Bool
+fin_phase WaitFinished = true
+fin_phase _ = false
+
+-- Bytes lo .. hi of t (hi excluded).
+abbrev pub slice : ℕ → ℕ → List ℕ → List ℕ
+slice lo hi t = drop lo (take hi t)
+
+-- Bytes ca .. va of the transcript, after ClientHello ... ServerHello (its first h bytes), are a
+-- Certificate message (4.4.2): msg_type certificate (11), and the body after the 4-byte header
+-- parses (`specs.certificate`) to `chain`.
+abbrev pub CertIn : List ℕ → ℕ → ℕ → ℕ → List (List ℕ) → Type 0
+CertIn t h ca va chain =
+    (h ≤ ca) × (ca + 4 ≤ va) × (va ≤ length t) × (get_or t ca 0 ≡ 11) × (certificate (slice (ca + 4) va t) ≡ Some chain)
+
+-- Bytes va .. ve of the transcript are a CertificateVerify message (4.4.3): msg_type
+-- certificate_verify (15), the body parses to (scheme, sig), and `content` is what it signs: the
+-- 4.4.3 signed content over Transcript-Hash of every message before it (SHA-256).
+abbrev pub CvIn : List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0
+CvIn t va ve scheme content sig =
+    (va + 4 ≤ ve) × (ve ≤ length t) × (get_or t va 0 ≡ 15) × (certificate_verify (slice (va + 4) ve t) ≡ Some (scheme, sig))
+      × (content ≡ signed_content (sha256 (take va t)))
+
+-- The second state invariant: before a Certificate nothing was accepted; waiting for the
+-- CertificateVerify, the chain was, and the Certificate message ends the transcript; waiting for
+-- the Finished, and once verified, both were, and the CertificateVerify message ends the
+-- transcript before the server's Finished.
+abbrev pub AuthOk : Phase → Bool → List ℕ → ℕ → ℕ → ℕ → List (List ℕ) → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → Type 0
+AuthOk phase verified t h f auth chain ca va ve scheme content sig =
+    (early_phase phase ≡ true → auth ≡ 0)
+      × (cv_phase phase ≡ true → (auth ≡ 1) × (va ≡ length t))
+      × (fin_phase phase ≡ true → (auth ≡ 2) × (ve ≡ length t))
+      × (verified ≡ true → (auth ≡ 2) × (ve ≡ f))
+      × (1 ≤ auth → CertIn t h ca va chain)
+      × (2 ≤ auth → CvIn t va ve scheme content sig)
+
+-- What a verifier `v` has said about the client's chain and signature, in terms of the
+-- verifier's ghost members (`Verifier::chain_ok`, `pending`, `signed_by`).
+abbrev pub VFacts : {V : Type 0} → (V → List ℕ → List (List ℕ) → Type 0) → (V → List (List ℕ) → Type 0)
+    → (V → List (List ℕ) → ℕ → List ℕ → List ℕ → Type 0) → V → Client → Type 0
+VFacts cok pend sgn v c =
+    (1 ≤ c.auth → cok v c.name c.chain × pend v c.chain) × (2 ≤ c.auth → sgn v c.chain c.cv_scheme c.cv_content c.cv_sig)
+
+-- Nothing the verifier was asked changes.
+abbrev pub SameAuth : Client → Client → Type 0
+SameAuth c d =
+    (d.auth ≡ c.auth) × (d.name ≡ c.name) × (d.chain ≡ c.chain) × (d.cv_scheme ≡ c.cv_scheme)
+      × (d.cv_content ≡ c.cv_content) × (d.cv_sig ≡ c.cv_sig)
+
+-- A verified client: the server's Finished checked (`FinishedChecked`), the chain and the
+-- signature accepted, the Certificate and CertificateVerify messages where the invariant says,
+-- the CertificateVerify directly before the Finished.
+abbrev pub HandshakeOk : Client → Type 0
+HandshakeOk c =
+    (c.verified ≡ true) × (done_phase c.phase ≡ true)
+      × FinishedChecked c.transcript c.hello_len c.fin_start c.shared c.s_hs
+      × (c.auth ≡ 2) × (c.cv_end ≡ c.fin_start)
+      × CertIn c.transcript c.hello_len c.cert_at c.cv_at c.chain
+      × CvIn c.transcript c.cv_at c.cv_end c.cv_scheme c.cv_content c.cv_sig

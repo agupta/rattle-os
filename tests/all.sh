@@ -45,6 +45,8 @@ FEED='sleep 6; printf "hello world\n"; sleep 1; printf "xyz12\n"' \
     t console 0 'console: reading;spin ok;console ok' build/console.elf build/spin.elf
 before console 'spin ok' 'console: line after'
 before console '(build/spin.elf) exited with status 0' 'console: line after'
+# wall-clock time and /random (docs/STAGE5.md, trust): the host feeds its time, the guest compares
+FEED='sleep 2; date +%s' t clock 0 'clock: realtime within 5 s of the host;random ok;clock ok' build/clock.elf
 rm -f build/disk.img && truncate -s 2098688 build/disk.img
 SMP=4 QARGS="$DEVS_DISK" t smp4_disk 0 'virtio-blk: 2098688 bytes, flush;disk: pattern ok;disk: end ok;disk: two threads ok;disk ok' build/disk.elf
 python3 tests/diskimg.py 1 || r=1

@@ -24,6 +24,11 @@ from Rattle.tls.specs.Record use bytes_eq
 from Rattle.tls.crate.proofs.Aead use bytes-eq-same
 from native.List use take-append_of_le, drop-append_of_le, drop-length, length-append, take_left
 from Rattle.tls.specs.Client use ClientOk, Progress, Good, has_data, is_data, or_data, HsKeys, FinishedChecked, keyed_phase, done_phase
+from Rattle.tls.specs.Client use AuthOk, CertIn, CvIn, early_phase, cv_phase, fin_phase, slice, VFacts, SameAuth, HandshakeOk
+from Rattle.tls.specs.Messages use certificate, certificate_verify, signed_content
+from Rattle.store.specs.Sha256 use sha256
+from native.List use get_or-append, get_or-append_right, drop-drop, drop_left
+from Rattle.tls.crate.proofs.Aead use take-all
 
 pub or-swap : (a b c : Bool) → or_data a (or_data b c) ≡ or_data b (or_data a c)
 or-swap true true c = refl
@@ -72,23 +77,162 @@ pub step-ok : (cph ph ph' : Phase) (v : Bool) (t m t' : List ℕ) (h f : ℕ) (s
 step-ok cph ph ph' v t m t' h f sh s kp kp' at ext ok =
     rw ext (extend-ok ph ph' v t m h f sh s kp kp' (subst (λ p. ClientOk p v t h f sh s) at ok))
 
+-- ---- The second invariant, AuthOk
+
+-- Bytes before the end of t stay where they are when the transcript grows.
+pub cert-in-ext : (t m : List ℕ) (h ca va : ℕ) (ch : List (List ℕ)) → CertIn t h ca va ch → CertIn (t ++ m) h ca va ch
+cert-in-ext t m h ca va ch c =
+    let tk : take va (t ++ m) ≡ take va t = take-append_of_le va t m c.2 in
+    (c.0, c.1, omega (length-append t m, c.2), get_or-append t m 0 ca (omega (c.1, c.2)) ∙ c.3,
+     ap (λ x. certificate (drop (ca + 4) x)) tk ∙ c.4)
+
+pub cv-in-ext : (t m : List ℕ) (va ve s : ℕ) (co g : List ℕ) → CvIn t va ve s co g → CvIn (t ++ m) va ve s co g
+cv-in-ext t m va ve s co g c =
+    let tk : take ve (t ++ m) ≡ take ve t = take-append_of_le ve t m c.1 in
+    let tv : take va (t ++ m) ≡ take va t = take-append_of_le va t m (omega (c.0, c.1)) in
+    (c.0, omega (length-append t m, c.1), get_or-append t m 0 va (omega (c.0, c.1)) ∙ c.2,
+     ap (λ x. certificate_verify (drop (va + 4) x)) tk ∙ c.3,
+     c.4 ∙ ap (λ x. signed_content (sha256 x)) (sym tv))
+
+-- The body of the message m just appended to t.
+pub slice-new : (t m : List ℕ) → slice (length t + 4) (length (t ++ m)) (t ++ m) ≡ drop 4 m
+slice-new t m =
+    let all : take (length (t ++ m)) (t ++ m) ≡ t ++ m = take-all (t ++ m) in
+    ap (drop (length t + 4)) all ∙ sym (drop-drop 4 (length t) (t ++ m)) ∙ ap (drop 4) (drop_left t m)
+
+pub get-new : (t m : List ℕ) → get_or (t ++ m) (length t) 0 ≡ get_or m 0 0
+get-new t m = get_or-append_right t m 0 (length t) (omega) ∙ ap (λ k. get_or m k 0) (let e : length t - length t ≡ 0 = omega in e)
+
+-- A message appended before the Certificate (EncryptedExtensions).
+pub auth-to-wcert : (cph : Phase) (v : Bool) (t m : List ℕ) (h f a : ℕ) (ch : List (List ℕ)) (ca va ve s : ℕ) (co g : List ℕ)
+    → early_phase cph ≡ true → AuthOk cph v t h f a ch ca va ve s co g
+    → AuthOk WaitCertificate v (t ++ m) h f a ch ca va ve s co g
+auth-to-wcert cph v t m h f a ch ca va ve s co g e ok =
+    let a0 : a ≡ 0 = ok.0 e in
+    (λ _. a0, λ x. absurd (grind_qf only (x)), λ x. absurd (grind_qf only (x)),
+     λ vt. absurd (omega (a0, (ok.3 vt).0)), λ l. absurd (omega (a0, l)), λ l. absurd (omega (a0, l)))
+
+-- The Certificate m accepted: it is appended at the end of t, and `auth` becomes 1.
+pub auth-to-wcv : (cph : Phase) (v : Bool) (t m : List ℕ) (h f a : ℕ) (ch ch' : List (List ℕ)) (ca va ve s : ℕ) (co g : List ℕ)
+    → early_phase cph ≡ true → AuthOk cph v t h f a ch ca va ve s co g
+    → h ≤ length t → 4 ≤ length m → get_or m 0 0 ≡ 11 → certificate (drop 4 m) ≡ Some ch'
+    → AuthOk WaitCertificateVerify v (t ++ m) h f 1 ch' (length t) (length (t ++ m)) ve s co g
+auth-to-wcv cph v t m h f a ch ch' ca va ve s co g e ok hl ml ty cert =
+    let a0 : a ≡ 0 = ok.0 e in
+    let ci : CertIn (t ++ m) h (length t) (length (t ++ m)) ch' =
+        (hl, omega (length-append t m, ml), omega, get-new t m ∙ ty, ap certificate (slice-new t m) ∙ cert) in
+    (λ x. absurd (grind_qf only (x)), λ _. (refl, refl), λ x. absurd (grind_qf only (x)),
+     λ vt. absurd (omega (a0, (ok.3 vt).0)), λ _. ci, λ l. absurd (omega (l)))
+
+-- The CertificateVerify m accepted: appended at the end of t, `auth` becomes 2.
+pub auth-to-wf : (cph : Phase) (v : Bool) (t m : List ℕ) (h f a : ℕ) (ch : List (List ℕ)) (ca va ve s : ℕ) (co g co' : List ℕ) (p : ℕ × List ℕ)
+    → cv_phase cph ≡ true → AuthOk cph v t h f a ch ca va ve s co g
+    → 4 ≤ length m → get_or m 0 0 ≡ 15 → certificate_verify (drop 4 m) ≡ Some p → co' ≡ signed_content (sha256 t)
+    → AuthOk WaitFinished v (t ++ m) h f 2 ch ca va (length (t ++ m)) p.0 co' p.1
+auth-to-wf cph v t m h f a ch ca va ve s co g co' p e ok ml ty cv sc =
+    let k = ok.1 e in
+    let a1 : a ≡ 1 = k.0 in
+    let at : va ≡ length t = k.1 in
+    let ci : CertIn (t ++ m) h ca va ch = cert-in-ext t m h ca va ch (ok.4 (omega (a1))) in
+    let gv : get_or (t ++ m) va 0 ≡ 15 = ap (λ i. get_or (t ++ m) i 0) at ∙ get-new t m ∙ ty in
+    let sv : slice (va + 4) (length (t ++ m)) (t ++ m) ≡ drop 4 m = ap (λ i. slice (i + 4) (length (t ++ m)) (t ++ m)) at ∙ slice-new t m in
+    let tv : take va (t ++ m) ≡ t = ap (λ i. take i (t ++ m)) at ∙ take_left t m in
+    let vi : CvIn (t ++ m) va (length (t ++ m)) p.0 co' p.1 =
+        (omega (at, length-append t m, ml), omega, gv, ap certificate_verify sv ∙ cv, sc ∙ ap (λ x. signed_content (sha256 x)) (sym tv)) in
+    (λ x. absurd (grind_qf only (x)), λ x. absurd (grind_qf only (x)), λ _. (refl, refl),
+     λ vt. absurd (omega (a1, (ok.3 vt).0)), λ _. ci, λ _. vi)
+
+-- The server's Finished m accepted: appended at the end of t, which ended with the
+-- CertificateVerify; verified.
+pub auth-to-est : (cph : Phase) (v : Bool) (t m : List ℕ) (h f a : ℕ) (ch : List (List ℕ)) (ca va ve s : ℕ) (co g : List ℕ)
+    → fin_phase cph ≡ true → AuthOk cph v t h f a ch ca va ve s co g
+    → AuthOk Established true (t ++ m) h (length t) a ch ca va ve s co g
+auth-to-est cph v t m h f a ch ca va ve s co g e ok =
+    let k = ok.2 e in
+    (λ x. absurd (grind_qf only (x)), λ x. absurd (grind_qf only (x)), λ x. absurd (grind_qf only (x)),
+     λ _. (k.0, k.1), λ l. cert-in-ext t m h ca va ch (ok.4 l), λ l. cv-in-ext t m va ve s co g (ok.5 l))
+
+-- What both invariants give once verified.
+pub handshake-ok : (c : Client)
+    → ClientOk c.phase c.verified c.transcript c.hello_len c.fin_start c.shared c.s_hs
+    → AuthOk c.phase c.verified c.transcript c.hello_len c.fin_start c.auth c.chain c.cert_at c.cv_at c.cv_end c.cv_scheme c.cv_content c.cv_sig
+    → c.verified ≡ true → HandshakeOk c
+handshake-ok c ok aok vt =
+    let d = ok.1 vt in
+    let k = aok.3 vt in
+    (vt, d.0, d.1, k.0, k.1, aok.4 (omega (k.0)), aok.5 (omega (k.0)))
+
+-- The first byte of a message whose first element is known.
+pub first-is : (m : List ℕ) (x k : ℕ) → get_elem? m 0 ≡ Some x → x ≡ k → get_or m 0 0 ≡ k
+first-is [] x k e xk = absurd (grind_qf only (e))
+first-is (y ∷ r) x k e xk = let yx : y ≡ x = cc (e) in yx ∙ xk
+
+-- The body of a whole message, as the code slices it.
+pub body-is : (m b : List ℕ) (n : ℕ) → n ≡ length m → b ≡ drop 4 (take n m) → b ≡ drop 4 m
+body-is m b n e be = be ∙ ap (λ k. drop 4 (take k m)) e ∙ ap (drop 4) (take-all m)
+
 pub client-impl-Client-on_message-invariant_of-self {𝓁} : client-impl-Client-on_message-invariant_of-self-goal {𝓁}
-client-impl-Client-on_message-invariant_of-self g known = record {
-  state_ok = let c = known.args.self.old in step-ok c.phase WaitEncryptedExtensions WaitCertificate c.verified c.transcript known.args.msg.now known.borrow-extend_from_bytes.new
-    c.hello_len c.fin_start c.shared c.s_hs refl refl known.in-WaitEncryptedExtensions.is (grind (known.extend_from_bytes.ensures.value)) known.ranges.self-invariant.state_ok
-}
+client-impl-Client-on_message-invariant_of-self g known =
+  let c = known.args.self.old in
+  let ext : known.borrow-extend_from_bytes.new ≡ c.transcript ++ known.args.msg.now = grind (known.extend_from_bytes.ensures.value) in
+  record {
+    state_ok = step-ok c.phase WaitEncryptedExtensions WaitCertificate c.verified c.transcript known.args.msg.now known.borrow-extend_from_bytes.new
+      c.hello_len c.fin_start c.shared c.s_hs refl refl known.in-WaitEncryptedExtensions.is ext known.ranges.self-invariant.state_ok;
+    auth_ok = rw ext (auth-to-wcert c.phase c.verified c.transcript known.args.msg.now c.hello_len c.fin_start c.auth c.chain c.cert_at c.cv_at c.cv_end
+      c.cv_scheme c.cv_content c.cv_sig (ap early_phase known.in-WaitEncryptedExtensions.is) known.ranges.self-invariant.auth_ok)
+  }
 
 pub client-impl-Client-on_message-invariant_of-self-2 {𝓁} : client-impl-Client-on_message-invariant_of-self-2-goal {𝓁}
-client-impl-Client-on_message-invariant_of-self-2 g known = record {
-  state_ok = let c = known.args.self.old in step-ok c.phase WaitCertificate WaitCertificateVerify c.verified c.transcript known.args.msg.now known.borrow-extend_from_bytes-then-certificates.new
-    c.hello_len c.fin_start c.shared c.s_hs refl refl known.in-WaitCertificate.is (grind (known.extend_from_bytes-then-certificates.ensures.value)) known.ranges.self-invariant.state_ok
-}
+client-impl-Client-on_message-invariant_of-self-2 g known =
+  let c = known.args.self.old in
+  let m = known.args.msg.now in
+  let t1 : known.borrow-extend_from_bytes-then-certificates.new ≡ c.transcript =
+      grind (known.extend_from_bytes-then-certificates.ensures.value, known.new-t.ensures.value, known.deref-then-certificates.ensures.value) in
+  let ext : known.borrow-extend_from_bytes-then-certificates-2.new ≡ c.transcript ++ m =
+      grind (known.extend_from_bytes-then-certificates-2.ensures.value, t1) in
+  let at : known.len-at.result ≡ length c.transcript = grind (known.len-at.ensures.value, t1) in
+  let en : known.len-end.result ≡ length (c.transcript ++ m) = grind (known.len-end.ensures.value, ext) in
+  let ok = known.ranges.self-invariant.state_ok in
+  let kp : keyed_phase c.phase ≡ true = ap keyed_phase known.in-WaitCertificate.is in
+  let hl : c.hello_len ≤ length c.transcript = ((ok.0 kp).1).0 in
+  let ty : get_or m 0 0 ≡ 11 = first-is m known.element-msg.value 11 known.element-msg.is known.if-ty-ne11.is in
+  let body : known.index-in-WaitCertificate.result.now ≡ drop 4 m =
+      body-is m known.index-in-WaitCertificate.result.now known.len-in-WaitCertificate.result known.len-in-WaitCertificate.ensures.value
+        known.index-in-WaitCertificate.ensures.value in
+  let cert : certificate (drop 4 m) ≡ Some known.in-Some.field-0 =
+      ap certificate (sym body) ∙ sym known.certificate.ensures.value ∙ known.in-Some.is in
+  record {
+    state_ok = step-ok c.phase WaitCertificate WaitCertificateVerify c.verified c.transcript m known.borrow-extend_from_bytes-then-certificates-2.new
+      c.hello_len c.fin_start c.shared c.s_hs refl refl known.in-WaitCertificate.is ext ok;
+    auth_ok = rw (ext, at, en) (auth-to-wcv c.phase c.verified c.transcript m c.hello_len c.fin_start c.auth c.chain known.in-Some.field-0 c.cert_at c.cv_at c.cv_end
+      c.cv_scheme c.cv_content c.cv_sig (ap early_phase known.in-WaitCertificate.is) known.ranges.self-invariant.auth_ok hl known.requires ty cert)
+  }
 
 pub client-impl-Client-on_message-invariant_of-self-3 {𝓁} : client-impl-Client-on_message-invariant_of-self-3-goal {𝓁}
-client-impl-Client-on_message-invariant_of-self-3 g known = record {
-  state_ok = let c = known.args.self.old in step-ok c.phase WaitCertificateVerify WaitFinished c.verified c.transcript known.args.msg.now known.borrow-extend_from_bytes-then-certificate_verify.new
-    c.hello_len c.fin_start c.shared c.s_hs refl refl known.in-WaitCertificateVerify.is (grind (known.extend_from_bytes-then-certificate_verify.ensures.value)) known.ranges.self-invariant.state_ok
-}
+client-impl-Client-on_message-invariant_of-self-3 g known =
+  let c = known.args.self.old in
+  let m = known.args.msg.now in
+  let t1 : known.borrow-extend_from_bytes-then-certificate_verify.new ≡ c.transcript =
+      grind (known.extend_from_bytes-then-certificate_verify.ensures.value, known.new-t-then-certificate_verify.ensures.value,
+        known.deref-then-certificate_verify.ensures.value) in
+  let ext : known.borrow-extend_from_bytes-then-certificate_verify-2.new ≡ c.transcript ++ m =
+      grind (known.extend_from_bytes-then-certificate_verify-2.ensures.value, t1) in
+  let en : known.len-end-then-certificate_verify.result ≡ length (c.transcript ++ m) = grind (known.len-end-then-certificate_verify.ensures.value, ext) in
+  let ty : get_or m 0 0 ≡ 15 = first-is m known.element-msg.value 15 known.element-msg.is known.if-ty-ne15.is in
+  let body : known.index-in-WaitCertificateVerify.result.now ≡ drop 4 m =
+      body-is m known.index-in-WaitCertificateVerify.result.now known.len-in-WaitCertificateVerify.result known.len-in-WaitCertificateVerify.ensures.value
+        known.index-in-WaitCertificateVerify.ensures.value in
+  let cv : certificate_verify (drop 4 m) ≡ Some known.in-Some-certificate_verify.field-0 =
+      ap certificate_verify (sym body) ∙ sym known.certificate_verify.ensures.value ∙ known.in-Some-certificate_verify.is in
+  let sc : known.signed_content-content.result ≡ signed_content (sha256 c.transcript) =
+      grind (known.signed_content-content.ensures.value, known.sha256.ensures.value, known.deref-in-Some-2.ensures.value) in
+  record {
+    state_ok = step-ok c.phase WaitCertificateVerify WaitFinished c.verified c.transcript m known.borrow-extend_from_bytes-then-certificate_verify-2.new
+      c.hello_len c.fin_start c.shared c.s_hs refl refl known.in-WaitCertificateVerify.is ext known.ranges.self-invariant.state_ok;
+    auth_ok = rw (ext, en) (auth-to-wf c.phase c.verified c.transcript m c.hello_len c.fin_start c.auth c.chain c.cert_at c.cv_at c.cv_end
+      c.cv_scheme c.cv_content c.cv_sig known.signed_content-content.result known.in-Some-certificate_verify.field-0
+      (ap cv_phase known.in-WaitCertificateVerify.is) known.ranges.self-invariant.auth_ok known.requires ty cv sc)
+  }
 
 pub client-impl-Client-on_finished-invariant_of-self-2 {𝓁} : client-impl-Client-on_finished-invariant_of-self-2-goal {𝓁}
 client-impl-Client-on_finished-invariant_of-self-2 known =
@@ -107,5 +251,6 @@ client-impl-Client-on_finished-invariant_of-self-2 known =
     let ok = finish-ok self.verified t msg self.hello_len self.fin_start self.shared self.s_hs
         (subst (λ p. ClientOk p self.verified t self.hello_len self.fin_start self.shared self.s_hs) known.in-WaitFinished.is known.ranges.self-invariant.state_ok)
         (e1 ∙ e2) in
-    record { state_ok = rw (full, f) ok }
-
+    let aok = auth-to-est self.phase self.verified t msg self.hello_len self.fin_start self.auth self.chain self.cert_at self.cv_at self.cv_end
+        self.cv_scheme self.cv_content self.cv_sig (ap fin_phase known.in-WaitFinished.is) known.ranges.self-invariant.auth_ok in
+    record { state_ok = rw (full, f) ok; auth_ok = rw (full, f) aok }

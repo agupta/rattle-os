@@ -66,7 +66,7 @@ static struct task tasks[NTASK];      /* tasks[c] for c < NCPU is CPU c's idle t
 static u8 xstate[NTASK][4096] __attribute__((aligned(64)));
 static struct { int live, threads; const char *name; } procs[NPROC + 1];
 static int live_procs;
-enum { NONE, CON, DISK, NET, MAC, FBI, FB, KBD, MOUSE };  /* what a file descriptor is */
+enum { NONE, CON, DISK, NET, MAC, FBI, FB, KBD, MOUSE, RND };  /* what a file descriptor is */
 #define NFD 16
 static struct file { u8 kind, mode; u64 pos; } files[NPROC + 1][NFD];  /* mode: 1 read, 2 write */
 static u64 next_tid = 1, exit_status, xsave_bytes;
@@ -116,10 +116,15 @@ static u64 boot_unix;
 static u64 now_ns(void) { return ticks * TICK_NS; }
 
 static u8 cmos(u8 r) { outb(0x70, r); return inb(0x71); }
-static void rtc_init(void) {
+static void rtc_init(void) {           /* CLOCK_REALTIME: the RTC (UTC, 2000-2099) at boot + ticks */
     while (cmos(0x0A) & 0x80) {}      /* wait out an update */
-    u64 v[6]; u8 regs[6] = {0, 2, 4, 7, 8, 9}, bcd = !(cmos(0x0B) & 4);
-    for (int i = 0; i < 6; i++) { v[i] = cmos(regs[i]); if (bcd) v[i] = (v[i] >> 4) * 10 + (v[i] & 15); }
+    u64 v[6]; u8 regs[6] = {0, 2, 4, 7, 8, 9}, b = cmos(0x0B), bcd = !(b & 4), pm = 0;
+    for (int i = 0; i < 6; i++) {
+        v[i] = cmos(regs[i]);
+        if (i == 2 && !(b & 2)) { pm = v[2] & 0x80; v[2] &= 0x7F; }  /* 12-hour mode */
+        if (bcd) v[i] = (v[i] >> 4) * 10 + (v[i] & 15);
+    }
+    if (!(b & 2)) v[2] = v[2] % 12 + (pm ? 12 : 0);
     u64 y = 2000 + v[5], m = v[4], d = v[3];  /* days from civil (Howard Hinnant) */
     y -= m <= 2;
     u64 era = y / 400, yoe = y - era * 400, doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
@@ -684,6 +689,21 @@ static i64 disk(struct frame *f, u8 *buf, u64 n, u64 off, u32 op, u64 *pos) {
     return wait_io(f);
 }
 
+/* Random bytes from RDRAND, or RDSEED if the CPU has only that (rng: bit 0 RDRAND, bit 1
+ * RDSEED; /random is absent with neither); -EIO after 100 failed tries in a row. */
+static u8 rng;
+static i64 random_bytes(u8 *buf, u64 n) {
+    for (u64 i = 0, v; i < n; i += 8) {
+        u8 ok = 0;
+        for (int t = 0; t < 100 && !ok; t++)
+            if (rng & 1) __asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok));
+            else __asm__ volatile("rdseed %0; setc %1" : "=r"(v), "=qm"(ok));
+        if (!ok) return i ? (i64)i : -EIO;
+        memcpy(buf + i, &v, n - i < 8 ? n - i : 8);
+    }
+    return (i64)n;
+}
+
 static struct file *fd_of(int p, u64 fd) { return fd < NFD && files[p][fd].kind ? &files[p][fd] : 0; }
 static int seekable(int k) { return k == DISK || (k >= MAC && k <= FB); }
 static u64 size_of(int k) { return k == DISK ? disk_bytes : k == MAC ? 6 : k == FBI ? 8 : k == FB ? FB_BYTES : 0; }
@@ -697,6 +717,7 @@ static i64 rw(struct frame *f, int p, u64 fd, u8 *buf, u64 n, u64 off, int wr) {
     if (pos) off = *pos;
     else if (!seekable(h->kind)) return -ESPIPE;
     if (!n) return 0;
+    if (h->kind == RND) { TOUCH(buf, n); return random_bytes(buf, n); }
     if (h->kind == CON || h->kind >= KBD) {
         struct ring *q = h->kind == CON ? &cin : h->kind == KBD ? &kin : &min;
         if (!wr && !q->n) return wait_io(f);
@@ -807,18 +828,18 @@ static i64 sys(struct frame *f) {
         return (i64)(h->pos = to);
     }
     case 257: {                       /* openat: AT_FDCWD and a device's name only */
-        static const char *names[] = { 0, 0, "/disk", "/net", "/net.mac", "/fb.info", "/fb", "/kbd", "/mouse" };
+        static const char *names[] = { 0, 0, "/disk", "/net", "/net.mac", "/fb.info", "/fb", "/kbd", "/mouse", "/random" };
         char path[12];
         u64 i = 0;
         for (; i < sizeof path; i++) { TOUCH(a2 + i, 1); if (!(path[i] = ((char *)a2)[i])) break; }
         int k = DISK;
-        for (; i < sizeof path && k <= MOUSE; k++) {
+        for (; i < sizeof path && k <= RND; k++) {
             u64 j = 0;
             while (names[k][j] && names[k][j] == path[j]) j++;
             if (names[k][j] == path[j]) break;
         }
-        if ((u32)a1 != 0xFFFFFF9C || i == sizeof path || k > MOUSE
-            || !(k == DISK ? blk.io : k <= MAC ? net.io : k <= FB ? fb_base : 1))
+        if ((u32)a1 != 0xFFFFFF9C || i == sizeof path || k > RND
+            || !(k == DISK ? blk.io : k <= MAC ? net.io : k <= FB ? fb_base : k == RND ? rng : 1))
             return -ENOENT;
         for (int fd = 0; fd < NFD; fd++)
             if (!files[p][fd].kind) {
@@ -947,12 +968,7 @@ static i64 sys(struct frame *f) {
     }
     case 318:                         /* getrandom */
         TOUCH(a1, a2);
-        for (u64 i = 0; i < a2; i++) {
-            u64 v; u8 ok;
-            do __asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok)); while (!ok);
-            ((u8 *)a1)[i] = (u8)v;
-        }
-        return (i64)a2;
+        return random_bytes((u8 *)a1, a2);
     case 39: return p;                /* getpid */
     case 186: return (i64)tasks[cur].tid;  /* gettid */
     }
@@ -999,6 +1015,7 @@ static void features(void) {
     /* x86-64-v3: AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE; plus RDRAND */
     if ((r[2] & 0x7C401000) != 0x7C401000 || (r7[1] & 0x128) != 0x128 || !(x[2] & 0x20))
         die("CPU lacks x86-64-v3 or RDRAND");
+    rng = (r[2] >> 30 & 1) | (r7[1] >> 17 & 2);
     cpuid(0xD, 0, r);
     xcr0 = r[0] & 0xE7;               /* x87 SSE AVX, and AVX-512 state if present */
     xsave_bytes = r[2];               /* for every feature XCR0 can enable */

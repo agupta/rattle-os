@@ -1,0 +1,112 @@
+-- What the trust verifier accepts: an RSA certificate chain (x509's `Accepted`, with RSA
+-- PKCS #1 v1.5 / SHA-256 certificate signatures) and an RSA-PSS CertificateVerify signature by
+-- the leaf's key (RFC 8446 4.4.3, rsa_pss_rsae_sha256).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.x509.types use Certificate, RsaKey
+from Rattle.x509.specs.Cert use parse_certificate
+from Rattle.x509.specs.Chain use Accepted, Hook
+from Rattle.x509.specs.Bytes use same
+from Rattle.rsa.specs.Rsa use rsassa_pkcs1_v15_verify, rsassa_pss_verify
+from Rattle.rsa.specs.Octets use os2ip
+from Rattle.tls.types use Client
+from Rattle.tls.specs.Client use HandshakeOk
+
+-- ---- Certificate signatures
+
+-- sha256WithRSAEncryption (RFC 8017 A.2.4, RFC 4055 5: the parameters MUST be NULL), as the
+-- whole DER AlgorithmIdentifier: SEQUENCE { OID 1.2.840.113549.1.1.11, NULL }.
+abbrev pub SHA256_WITH_RSA : List ℕ
+SHA256_WITH_RSA = [ 48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 11, 5, 0 ]
+
+-- RSASSA-PKCS1-v1_5-VERIFY with SHA-256 (rsa's spec, RFC 8017 8.2.2) under an RSA key, if the
+-- signer has one.
+abbrev pub pkcs1_by : Option RsaKey → List ℕ → List ℕ → Bool
+pkcs1_by None signed sig = false
+pkcs1_by (Some k) signed sig = rsassa_pkcs1_v15_verify (os2ip k.modulus) (os2ip k.exponent) signed sig
+
+-- The signature hook given to x509's `check_chain`: `sig` is a signature over `signed` by
+-- `signer`'s key with the algorithm `alg`. Only sha256WithRSAEncryption by an RSA key is
+-- accepted; every other algorithm (ECDSA, RSA-PSS, other hashes) is refused.
+abbrev pub verifies : Hook
+verifies signer signed alg sig = cond (same alg SHA256_WITH_RSA) (pkcs1_by signer.rsa signed sig) false
+
+-- ---- The server's chain
+
+-- Each DER certificate parsed (x509's `parse_certificate`), after `acc`; None if one fails.
+abbrev pub parse_onto : List Certificate → List (List ℕ) → Option (List Certificate)
+parse_onto acc [] = Some acc
+parse_onto acc (d ∷ rest) = elim (parse_certificate d) [ | None ↦ None | Some c ↦ parse_onto (acc ++ [ c ]) rest ]
+
+abbrev pub parse_all : List (List ℕ) → Option (List Certificate)
+parse_all ders = parse_onto [] ders
+
+abbrev pub self_issued : Option Certificate → Bool
+self_issued None = false
+self_issued (Some c) = same c.subject c.issuer
+
+-- How many certificates of the chain are checked: all but a last self-issued one (a root the
+-- server sent along; x509's `check_chain` refuses a chain that contains its root, and a root sent
+-- by the server is never trusted for being sent). The leaf is always kept.
+abbrev pub kept : List Certificate → ℕ
+kept cs = cond (ltb (length cs) 2) (length cs) (cond (self_issued (get_elem? cs (length cs - 1))) (length cs - 1) (length cs))
+
+abbrev pub strip : List Certificate → List Certificate
+strip cs = take (kept cs) cs
+
+-- The chain the server sent (DER, leaf first) is accepted for `name` at `now` (YYYYMMDDHHMMSS)
+-- under the trust anchors: every certificate parses, and the parsed chain, without a last
+-- self-issued certificate, satisfies x509's `Accepted` with RSA signatures.
+abbrev pub ChainOk : List Certificate → ℕ → List ℕ → List (List ℕ) → Type 0
+ChainOk anchors now name chain = (cs : List Certificate) × (parse_all chain ≡ Some cs) × Accepted verifies (strip cs) anchors name now
+
+-- ---- The CertificateVerify signature
+
+-- The RSA key of the first certificate, if it has one.
+abbrev pub leaf_rsa : List Certificate → Option RsaKey
+leaf_rsa cs = elim (get_elem? cs 0) [ | None ↦ None | Some c ↦ c.rsa ]
+
+-- rsa_pss_rsae_sha256 (0x0804): RSASSA-PSS-VERIFY with SHA-256, MGF1-SHA-256 and a 32-byte salt
+-- (rsa's spec, RFC 8017 8.1.2; RFC 8446 4.2.3) under the key.
+abbrev pub RSA_PSS_RSAE_SHA256 : ℕ
+RSA_PSS_RSAE_SHA256 = 2052
+
+abbrev pub cv_ok : Option RsaKey → ℕ → List ℕ → List ℕ → Bool
+cv_ok None scheme content sig = false
+cv_ok (Some k) scheme content sig = eqb scheme RSA_PSS_RSAE_SHA256 && rsassa_pss_verify (os2ip k.modulus) (os2ip k.exponent) content sig
+
+-- The verifier holds the leaf key of `chain` (what `certificates` stored).
+abbrev pub Pending : Option RsaKey → List (List ℕ) → Type 0
+Pending leaf chain = (cs : List Certificate) × (parse_all chain ≡ Some cs) × (leaf ≡ leaf_rsa cs)
+
+-- `sig` is an rsa_pss_rsae_sha256 signature of `content` by the RSA key of `chain`'s leaf.
+abbrev pub SignedBy : List (List ℕ) → ℕ → List ℕ → List ℕ → Type 0
+SignedBy chain scheme content sig =
+    (scheme ≡ RSA_PSS_RSAE_SHA256) × (cs : List Certificate) × (parse_all chain ≡ Some cs)
+      × (k : RsaKey) × (leaf_rsa cs ≡ Some k) × (rsassa_pss_verify (os2ip k.modulus) (os2ip k.exponent) content sig ≡ true)
+
+-- ---- The end-to-end statement
+
+-- A TLS client `c` (a `tls::Client`) has authenticated its server under the trust anchors at the
+-- time `now`: its handshake is complete and checked (`tls`'s `HandshakeOk`: the server's Finished
+-- MAC verified over the transcript, the Certificate and CertificateVerify messages at their
+-- places in that transcript, the CertificateVerify directly before the Finished), the chain in
+-- the Certificate message is accepted for the client's server name (`ChainOk`), and the
+-- CertificateVerify's signature is a valid rsa_pss_rsae_sha256 signature, by the key of the
+-- chain's first certificate, of the signed content over the hash of the transcript before it
+-- (`SignedBy`; `HandshakeOk` says that `cv_content` is that signed content).
+abbrev pub Authenticated : List Certificate → ℕ → Client → Type 0
+Authenticated anchors now c =
+    HandshakeOk c × ChainOk anchors now c.name c.chain × SignedBy c.chain c.cv_scheme c.cv_content c.cv_sig

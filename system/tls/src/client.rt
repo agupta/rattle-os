@@ -100,7 +100,9 @@ impl Client {
     /// A client that will connect to `name` (sent as server_name if not empty). `random` is
     /// ClientHello.random and `private` the X25519 private key: both must come from a source of
     /// randomness, which the caller provides.
-    pub fn new(random: [u8; 32], private: [u8; 32], name: &[u8]) -> Client {
+    pub fn new(random: [u8; 32], private: [u8; 32], name: &[u8]) -> Client
+        ensures fresh { (result.auth ≡ 0) × (result.name ≡ name.now) × (result.verified ≡ false) }
+    {
         let mut n = Vec::new();
         n.extend_from_bytes(name);
         Client {
@@ -121,6 +123,14 @@ impl Client {
             protected: false,
             inbuf: Vec::new(),
             hsbuf: Vec::new(),
+            auth: 0,
+            chain: Vec::new(),
+            cert_at: 0,
+            cv_at: 0,
+            cv_end: 0,
+            cv_scheme: 0,
+            cv_content: Vec::new(),
+            cv_sig: Vec::new(),
         }
     }
 
@@ -139,6 +149,16 @@ impl Client {
         self.verified
     }
 
+    /// Whether the server's Finished has been checked, with what the invariants then say
+    /// (`specs.HandshakeOk`): the Finished, the chain and the CertificateVerify the verifier
+    /// accepted, and where each is in the transcript.
+    pub fn handshake_ok(&self) -> bool
+        ensures value { result ≡ self.now.verified }
+        ensures checked { result ≡ true → specs.HandshakeOk self.now }
+    {
+        self.verified
+    }
+
     /// Whether the connection is over.
     pub fn is_closed(&self) -> bool {
         match self.phase {
@@ -148,7 +168,9 @@ impl Client {
     }
 
     /// The ClientHello record. Empty unless the client has not started.
-    pub fn start(&mut self) -> Vec<u8> {
+    pub fn start(&mut self) -> Vec<u8>
+        ensures same_auth { specs.SameAuth self.old self.new }
+    {
         match self.phase {
             Phase::Start => {}
             _ => return Vec::new(),
@@ -176,6 +198,7 @@ impl Client {
     /// Ends the connection on an error: sends the alert (encrypted once there are keys) and closes.
     fn fail(&mut self, desc: u8, out: &mut Vec<u8>, events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures same_auth { specs.SameAuth self.old self.new }
     {
         match self.phase {
             Phase::Closed => return,
@@ -197,6 +220,7 @@ impl Client {
     fn on_server_hello(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
         requires { 4 ≤ length msg.now }
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures same_auth { specs.SameAuth self.old self.new }
     {
         match self.phase {
             Phase::WaitServerHello => {}
@@ -248,6 +272,7 @@ impl Client {
     /// application traffic keys.
     fn on_finished(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures same_auth { specs.SameAuth self.old self.new }
     {
         match self.phase {
             Phase::WaitFinished => {}
@@ -298,6 +323,11 @@ impl Client {
     fn on_message<V: Verifier>(&mut self, msg: &[u8], v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
         requires { 4 ≤ length msg.now }
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures facts {
+            specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.old self.old
+              → specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.new self.new
+        }
+        ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
     {
         let ty = msg[0];
         match self.phase {
@@ -324,7 +354,16 @@ impl Client {
                 match certificate(&msg[4..msg.len()]) {
                     Some(chain) => {
                         if v.certificates(&self.name, &chain) {
-                            self.transcript.extend_from_bytes(msg);
+                            let mut t = Vec::new();
+                            t.extend_from_bytes(&self.transcript);
+                            let at = t.len();
+                            t.extend_from_bytes(msg);
+                            let end = t.len();
+                            self.transcript = t;
+                            self.cert_at = at;
+                            self.cv_at = end;
+                            self.chain = chain;
+                            self.auth = 1;
                             self.phase = Phase::WaitCertificateVerify;
                         } else {
                             self.fail(BAD_CERTIFICATE, out, events);
@@ -342,7 +381,16 @@ impl Client {
                     Some((scheme, sig)) => {
                         let content = signed_content(&sha256(&self.transcript));
                         if v.certificate_verify(scheme, &content, &sig) {
-                            self.transcript.extend_from_bytes(msg);
+                            let mut t = Vec::new();
+                            t.extend_from_bytes(&self.transcript);
+                            t.extend_from_bytes(msg);
+                            let end = t.len();
+                            self.transcript = t;
+                            self.cv_end = end;
+                            self.cv_scheme = scheme;
+                            self.cv_content = content;
+                            self.cv_sig = sig;
+                            self.auth = 2;
                             self.phase = Phase::WaitFinished;
                         } else {
                             self.fail(DECRYPT_ERROR, out, events);
@@ -372,6 +420,11 @@ impl Client {
     /// The whole handshake messages buffered so far.
     fn on_handshake_bytes<V: Verifier>(&mut self, v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures facts {
+            specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.old self.old
+              → specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.new self.new
+        }
+        ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
     {
         let mut fuel = self.hsbuf.len();
         while fuel > 0 {
@@ -399,6 +452,7 @@ impl Client {
     /// error the server reports.
     fn on_alert(&mut self, content: &[u8], events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures same_auth { specs.SameAuth self.old self.new }
     {
         self.phase = Phase::Closed;
         if content.len() == 2 && content[1] == 0 {
@@ -414,6 +468,11 @@ impl Client {
     fn on_record<V: Verifier>(&mut self, rec: &[u8], v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
         requires { 5 ≤ length rec.now }
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures facts {
+            specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.old self.old
+              → specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.new self.new
+        }
+        ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
     {
         let ty = rec[0];
         let handshaking = match self.phase {
@@ -455,6 +514,11 @@ impl Client {
     /// The content of a protected record, of type `inner`.
     fn on_content<V: Verifier>(&mut self, inner: u8, content: Vec<u8>, v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+        ensures facts {
+            specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.old self.old
+              → specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.new self.new
+        }
+        ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
     {
         if inner == 22 && content.len() > 0 {
             self.hsbuf.extend_from_bytes(&content);
@@ -485,6 +549,11 @@ impl Client {
     pub fn step<V: Verifier>(&mut self, input: &[u8], v: &mut V) -> (Vec<u8>, Vec<Event>)
         ensures monotone { self.old.verified ≡ true → self.new.verified ≡ true }
         ensures data_after_finished { specs.has_data result.1 ≡ true → self.new.verified ≡ true }
+        ensures facts {
+            specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.old self.old
+              → specs.VFacts (V-Verifier.chain_ok) (V-Verifier.pending) (V-Verifier.signed_by) v.new self.new
+        }
+        ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
     {
         let mut out = Vec::new();
         let mut events = Vec::new();
@@ -518,6 +587,7 @@ impl Client {
     pub fn send(&mut self, data: &[u8]) -> Option<Vec<u8>>
         ensures monotone { self.old.verified ≡ true → self.new.verified ≡ true }
         ensures sent_after_finished { (r : List ℕ) → result ≡ Some r → self.old.verified ≡ true }
+        ensures same_auth { specs.SameAuth self.old self.new }
     {
         match self.phase {
             Phase::Established => {}
@@ -543,7 +613,9 @@ impl Client {
     }
 
     /// close_notify (6.1), encrypted if there are keys; the connection is then over.
-    pub fn close(&mut self) -> Vec<u8> {
+    pub fn close(&mut self) -> Vec<u8>
+        ensures same_auth { specs.SameAuth self.old self.new }
+    {
         let mut out = Vec::new();
         match self.phase {
             Phase::Closed => return out,
