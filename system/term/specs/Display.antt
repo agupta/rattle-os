@@ -1,0 +1,110 @@
+-- The screen: a text grid drawn on /fb, and the /fb writes that bring the screen up to date.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+
+from Rattle.gfx.specs.Surface use at, fill_px, row_bgrx
+from Rattle.gfx.specs.Terminal use Term, render_px
+from Rattle.gfx.specs.Lemmas.Grid use Agrees
+
+-- /fb (docs/STAGE5.md): 1024 × 768 pixels, 4 bytes each (blue, green, red, unused), row after row,
+-- so pixel row py is the 4096 bytes from py * 4096.
+abbrev pub fb_width : ℕ
+fb_width = 1024
+
+abbrev pub fb_height : ℕ
+fb_height = 768
+
+abbrev pub fb_size : ℕ
+fb_size = 3145728
+
+-- What the screen shows at pixel (px, py) for the grid t, in fg on bg: `render`'s picture over a
+-- background of bg, with the cursor drawn as an underline, the bottom two pixel rows of its cell
+-- in fg.
+abbrev pub screen_px : Term → ℕ → ℕ → ℕ → ℕ → ℕ
+screen_px t fg bg px py = fill_px (8 * t.col) (16 * t.row + 14) 8 2 fg px py (render_px t fg bg px py bg)
+
+-- What a `Screen` is: the grid, its colours, the picture last drawn (1024 × 768 pixels, as `gfx`
+-- stores them), and for each of the 48 text rows of the screen whether it changed since.
+pub record ScreenState : Type 0 where
+  pub grid : Term
+  pub fg : ℕ
+  pub bg : ℕ
+  pub pixels : List ℕ
+  pub dirty : List Bool
+
+abbrev pub is_dirty : List Bool → ℕ → Bool
+is_dirty dirty r = get_or dirty r false
+
+-- ---- The framebuffer, as a list of bytes
+
+-- Pixel row py of the framebuffer.
+abbrev pub fb_row : List ℕ → ℕ → List ℕ
+fb_row fb py = take 4096 (drop (py * 4096) fb)
+
+-- What `pwrite64(fd, bytes, n, off)` does to /fb's bytes, for a write that fits.
+abbrev pub write_at : List ℕ → ℕ → List ℕ → List ℕ
+write_at fb off bytes = take off fb ++ (bytes ++ drop (off + length bytes) fb)
+
+-- A list of writes, each an offset and its bytes, done in order.
+abbrev pub apply : List ℕ → List (ℕ × List ℕ) → List ℕ
+apply fb [] = fb
+apply fb (w ∷ rest) = apply (write_at fb w.0 w.1) rest
+
+-- The framebuffer shows the pixels P (a 1024 × 768 picture) on pixel row py: its bytes are
+-- `to_bgrx` of that row.
+abbrev pub RowShows : List ℕ → List ℕ → ℕ → Type 0
+RowShows fb P py = fb_row fb py ≡ row_bgrx fb_width fb_height P py
+
+-- The framebuffer shows P everywhere.
+abbrev pub Syncs : List ℕ → List ℕ → Type 0
+Syncs fb P = (length fb ≡ fb_size) × ((py : ℕ) → py < fb_height → RowShows fb P py)
+
+-- The framebuffer shows the screen's last picture on every text row that has not changed since.
+abbrev pub SyncsClean : List ℕ → ScreenState → Type 0
+SyncsClean fb s = (length fb ≡ fb_size)
+    × ((py : ℕ) → py < fb_height → is_dirty s.dirty (py / 16) ≡ false → RowShows fb s.pixels py)
+
+-- The framebuffer shows the grid: it shows the screen's picture, and every pixel of that picture
+-- is `screen_px` of the grid.
+abbrev pub Shows : List ℕ → ScreenState → Type 0
+Shows fb s = Syncs fb s.pixels × Agrees fb_width fb_height s.pixels (λ px py. screen_px s.grid s.fg s.bg px py)
+
+-- ---- What `flush` returns
+
+-- Pixel row y, if its text row y / 16 changed: one write of its 4096 bytes at y * 4096.
+abbrev pub row_write : List ℕ → List Bool → ℕ → List (ℕ × List ℕ)
+row_write P dirty y = cond (is_dirty dirty (y / 16)) [ (y * 4096, row_bgrx fb_width fb_height P y) ] []
+
+-- The writes for pixel rows 0 to n - 1, top to bottom.
+abbrev pub writes : List ℕ → List Bool → ℕ → List (ℕ × List ℕ)
+writes P dirty zero = []
+writes P dirty (suc y) = writes P dirty y ++ row_write P dirty y
+
+-- ---- Which rows a byte changes
+
+-- Whether `put t b` scrolls: a newline, or a printable byte in the last column, on the last line.
+abbrev pub scrolls : Term → ℕ → Bool
+scrolls t b = (eqb b 10 || (leb 32 b && leb b 126 && not (ltb (t.col + 1) t.cols))) && not (ltb (t.row + 1) (length t.lines))
+
+-- A pixel whose picture can't have changed: its text row is not marked, or it is outside the grid.
+abbrev pub settled : Term → List Bool → ℕ → ℕ → Bool
+settled t dirty px py = not (is_dirty dirty (py / 16)) || leb t.cols (px / 8) || leb (length t.lines) (py / 16)
+
+-- The grid's shape: at least one column and one line, and the cursor on the grid. (`TextGrid`
+-- keeps this as its invariant, which other crates don't see; `Screen` keeps it again.)
+abbrev pub GridOk : Term → Type 0
+GridOk t = (0 < t.cols) × (0 < length t.lines) × (t.col < t.cols) × (t.row < length t.lines)

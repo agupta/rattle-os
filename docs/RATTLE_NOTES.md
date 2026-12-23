@@ -118,3 +118,27 @@ From `gfx`:
   `ensures equal { result ≡ true → a.now ≡ b.now }` is easier to use (`crypto/src/aead.rt`).
 - Spec loops in `specs/` as recursion on the count of passes done (`ladder x k (suc j)`), and keep the
   invariant in the code's own variables; relate them to the decoded inputs only in `returns`.
+
+From `term`:
+
+- `++` from the prelude is left-associative: `a ++ b ++ c` is `(a ++ b) ++ c`. Write the
+  parentheses in a spec whose lemmas take it apart.
+- Another crate's type with a `Model` shows no invariant to its users (gfx's `TextGrid` facts are
+  invisible in `term`); a `Surface`, which has none, shows `ranges-….self-surface-invariant.fits`.
+  Keep what you need again in your own struct's ghost fields.
+- A struct with pub fields and ghost invariants from another crate can be built directly
+  (`Surface { width, height, pixels }`); the default tactic proved its invariant.
+- A ghost invariant may name a field's model (`grid.cols`, `length grid.lines` for a `TextGrid`).
+- `openat` flags must pass std's `may_open`: include `O_NOCTTY` (0x100), e.g. `O_RDONLY` is 0x80100.
+  Pass the flags as literals in each branch; a flag parameter leaves the check unprovable.
+- A spec table and a `const` array of the same values: `rw (← known.i.is) known.element-value.is`
+  turns the array fact into one about the spec's list by computation, no lemma needed.
+- `Same t u` as an `abbrev` for a product is one component of an outer tuple: `(a, (b, c))`.
+- `{x}` in an application is an implicit by position only for names; for an expression write
+  `{i = py / 16}`.
+- `bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)` by two clauses is cheaper than `grind`
+  for case splits on long Boolean conditions (`grind` hit its step limit there).
+- Answer goals of the same function that need the same branch analysis each in full; the
+  `known` record's type has a generated name (`…-known-18`) that can't be imported.
+- QEMU tests: a program that exits right after drawing halts the nucleus; run it with
+  `tests/hold.c`, which waits for a console line that the FEED sends after the screendump.

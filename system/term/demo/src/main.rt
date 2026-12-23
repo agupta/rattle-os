@@ -1,0 +1,193 @@
+#![targets("x86_64-linux")]
+
+//! The shell of `system/shell/demo` on the screen and the keyboard: scancodes from `/kbd` go
+//! through `term::Keymap` and the shell's `LineEditor`; the echo and each command's output go to a
+//! `term::Screen`, whose changed rows are written to `/fb` with `pwrite64`, and also to the serial
+//! console (fd 1). It runs only where `/fb` and `/kbd` exist (the nucleus). `handle_byte` and
+//! `handle_line` carry contracts in terms of the shell's specs, and `Keymap` and `Screen` theirs;
+//! the I/O loop in `main` is proved safe but carries no functional contract.
+
+use shell::{execute, parse, LineEditor, Outcome, ParseError};
+use std::io;
+use std::os::linux;
+use store::Store;
+use term::{Keymap, Screen, TEXT_COLS, TEXT_ROWS};
+
+ghost { use Rattle.shell.specs as shell };
+ghost { from Rattle.shell.types use Command };
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`.
+const READ_WRITE: u32 = 0x80102;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC` (std's model asks for `O_NOCTTY` on every open).
+const READ_ONLY: u32 = 0x80100;
+
+const FG: u32 = 0xd8dee9;
+const BG: u32 = 0x1e2430;
+
+const BANNER: &[u8] = b"Rattle OS terminal: the shell on /fb and /kbd. Type help.\n";
+const PROMPT: &[u8] = b"$ ";
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+#[total]
+fn message(error: ParseError) -> &'static [u8] {
+    match error {
+        ParseError::Empty => b"",
+        ParseError::Unknown => b"error: unknown command (try help)\n",
+        ParseError::Arity => b"error: wrong number of arguments\n",
+        ParseError::BadHash => b"error: a hash is 64 hexadecimal digits\n",
+        ParseError::Unterminated => b"error: unterminated quote\n",
+        ParseError::BadEscape => b"error: only \\\" and \\\\ may follow a backslash in quotes\n",
+    }
+}
+
+/// Runs a finished line. A command does what `execute` says; any other line changes nothing.
+#[total]
+fn handle_line(line: &[u8], store: &mut Store, out: &mut Vec<u8>) -> Outcome
+    ensures state { store.new ≡ specs.after_line store.old (shell.parse line.now) }
+    ensures output {
+        (c : Command) → shell.parse line.now ≡ Ok c → out.new ≡ out.old ++ shell.response store.old c
+    }
+    ensures outcome { result ≡ specs.outcome_of (shell.parse line.now) }
+{
+    match parse(line) {
+        Ok(cmd) => execute(cmd, store, out),
+        Err(error) => {
+            push_all(out, message(error));
+            Outcome::Continue
+        }
+    }
+}
+
+/// Takes one byte: the editor's echo goes to `out`, and then the output of the line, if it finished one.
+#[total]
+fn handle_byte(editor: &mut LineEditor, store: &mut Store, byte: u8, out: &mut Vec<u8>) -> Outcome
+    ensures editor { editor.new ≡ (shell.edit editor.old byte).0 }
+    ensures state { store.new ≡ specs.after_byte store.old editor.old byte }
+    ensures outcome { result ≡ specs.outcome_finished (shell.edit editor.old byte).2 }
+{
+    match editor.feed(byte, out) {
+        Some(line) => handle_line(line.as_slice(), store, out),
+        None => Outcome::Continue,
+    }
+}
+
+/// Takes bytes until one finishes a `halt`; after each other finished line, a new prompt.
+#[total]
+fn handle_bytes(editor: &mut LineEditor, store: &mut Store, bytes: &[u8], out: &mut Vec<u8>) -> Outcome {
+    for &b in bytes {
+        match handle_byte(editor, store, b, out) {
+            Outcome::Exit => return Outcome::Exit,
+            Outcome::Continue => {}
+        }
+        if b == 10 || b == 13 {
+            push_all(out, PROMPT);
+        }
+    }
+    Outcome::Continue
+}
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+/// Opens a device. `None` if the call fails.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// Shows `text` on the screen and writes the changed rows to `/fb`. `false` if a write failed.
+fn show(fb: u32, screen: &mut Screen, text: &[u8]) -> bool
+    always io { ⊤ }
+{
+    screen.feed(text);
+    let writes = screen.flush();
+    let mut i = 0;
+    while i < writes.len() {
+        let w = &writes[i];
+        let written = linux::pwrite64(fb, w.1.as_slice(), w.0);
+        if written < 0 || written as usize != w.1.len() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let fb = match open(b"/fb\0", true) {
+        Some(fb) => fb,
+        None => {
+            say(b"term: no /fb (this runs on the nucleus with -vga std)\n");
+            return 1;
+        }
+    };
+    let kbd = match open(b"/kbd\0", false) {
+        Some(kbd) => kbd,
+        None => {
+            say(b"term: no /kbd\n");
+            return 1;
+        }
+    };
+    let mut screen = Screen::new(TEXT_COLS, TEXT_ROWS, FG, BG);
+    let mut keys = Keymap::new();
+    let mut editor = LineEditor::new();
+    let mut store = Store::new();
+    let mut out = Vec::new();
+    push_all(&mut out, BANNER);
+    push_all(&mut out, PROMPT);
+    if !show(fb, &mut screen, &out) {
+        say(b"term: a write to /fb failed\n");
+        return 1;
+    }
+    say(&out);
+    say(b"\nterm: ready\n");
+    let mut buffer = [0u8; 64];
+    loop {
+        let count = linux::read(kbd, &mut buffer);
+        if count <= 0 || count as usize > buffer.len() {
+            say(b"term: reading /kbd failed\n");
+            return 2;
+        }
+        let typed = keys.feed_all(buffer.split_at(count as usize).0);
+        let mut out = Vec::new();
+        let outcome = handle_bytes(&mut editor, &mut store, &typed, &mut out);
+        if !show(fb, &mut screen, &out) {
+            say(b"term: a write to /fb failed\n");
+            return 1;
+        }
+        say(&out);
+        match outcome {
+            Outcome::Exit => return 0,
+            Outcome::Continue => {}
+        }
+    }
+}
