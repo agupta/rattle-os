@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Drive a running QEMU from a FEED command (tests/run.sh) over QMP.
+
+  qmp.py wait LOG TEXT          wait (up to 60 s) until the serial log LOG has TEXT
+  qmp.py dump SOCKET FILE       QMP screendump of the display to FILE (PPM)
+  qmp.py keys SOCKET KEY...     QMP send-key, one key (press and release) at a time
+
+Writes nothing to stdout, which is the guest's console input.
+"""
+import json
+import os
+import socket
+import sys
+import time
+
+
+def qmp(path, commands):
+    for _ in range(100):                     # QEMU may not have made the socket yet
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(path)
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        sys.exit("qmp.py: no socket " + path)
+    f = s.makefile("rw")
+    f.readline()                             # greeting
+    for cmd in [{"execute": "qmp_capabilities"}] + commands:
+        f.write(json.dumps(cmd) + "\n")
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if "return" in r:
+                break
+            if "error" in r:
+                sys.exit("qmp.py: %s: %s" % (cmd["execute"], r["error"]))
+        if cmd["execute"] == "send-key":
+            time.sleep(0.3)                  # past the hold time, so keys arrive in order
+    s.close()
+
+
+what = sys.argv[1]
+if what == "wait":
+    for _ in range(600):
+        if os.path.exists(sys.argv[2]) and sys.argv[3] in open(sys.argv[2], errors="replace").read():
+            break
+        time.sleep(0.1)
+    else:
+        sys.exit("qmp.py: %r never appeared" % sys.argv[3])
+elif what == "dump":
+    qmp(sys.argv[2], [{"execute": "screendump", "arguments": {"filename": os.path.abspath(sys.argv[3])}}])
+elif what == "keys":
+    qmp(sys.argv[2], [{"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": k}]}}
+                      for k in sys.argv[3:]])

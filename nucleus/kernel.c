@@ -66,7 +66,7 @@ static struct task tasks[NTASK];      /* tasks[c] for c < NCPU is CPU c's idle t
 static u8 xstate[NTASK][4096] __attribute__((aligned(64)));
 static struct { int live, threads; const char *name; } procs[NPROC + 1];
 static int live_procs;
-enum { NONE, CON, DISK, NET, MAC };   /* what a file descriptor is */
+enum { NONE, CON, DISK, NET, MAC, FBI, FB, KBD };  /* what a file descriptor is */
 #define NFD 16
 static struct file { u8 kind, mode; u64 pos; } files[NPROC + 1][NFD];  /* mode: 1 read, 2 write */
 static u64 next_tid = 1, exit_status, xsave_bytes;
@@ -275,13 +275,16 @@ static void mem_init(u32 *mbi) {
     putn(npages >> 8); puts(" MiB\n");
 }
 
-/* ---- devices (docs/STAGE3.md): console input, legacy virtio over PCI ----
- * Interrupts come through the legacy 8259 PIC, to CPU 0 only. Every device
- * interrupt wakes every task waiting for I/O, and each runs its call again. */
+/* ---- devices (docs/STAGE3.md, STAGE5.md): console and keyboard input,
+ * legacy virtio over PCI, a Bochs display. Interrupts come through the
+ * legacy 8259 PIC, to CPU 0 only. Every device interrupt wakes every task
+ * waiting for I/O, and each runs its call again. */
 #define IO_WAIT 1                     /* wait_addr of a task waiting for I/O; futexes are >= VBASE */
-static u8 cin[4096];                  /* console input not yet read */
-static u64 cin_at, cin_n;
-static u16 pic_mask = 0xFFFF & ~(1 | 4 | 16);  /* PIT, cascade, COM1 */
+static struct ring { u8 b[4096]; u64 at, n; } cin, kin;  /* console, keyboard input not yet read */
+static u16 pic_mask = 0xFFFF & ~(1 | 2 | 4 | 16);  /* PIT, keyboard, cascade, COM1 */
+#define FB_BYTES (1024UL * 768 * 4)
+static const u8 fbinfo[8] = { 0, 4, 0, 0, 0, 3, 0, 0 };  /* 1024, 768 */
+static u64 fb_base;                   /* 0: no display */
 struct desc { u64 addr; u32 len; u16 flags, next; };
 struct vq { u16 size, idx; u8 *mem; };        /* idx: our next avail index */
 static struct dev { u16 io; struct vq q[2]; } blk, net;
@@ -329,11 +332,10 @@ static void wake_io(void) {
         if (tasks[t].state == BLOCKED && tasks[t].wait_addr == IO_WAIT) tasks[t].state = READY;
 }
 
+static void push(struct ring *q, u8 c) { if (q->n < sizeof q->b) q->b[(q->at + q->n++) % sizeof q->b] = c; }
 static void irq(u64 vec) {
-    while (inb(COM1 + 5) & 1) {
-        u8 c = inb(COM1);
-        if (cin_n < sizeof cin) cin[(cin_at + cin_n++) % sizeof cin] = c;
-    }
+    while (inb(COM1 + 5) & 1) push(&cin, inb(COM1));
+    while (inb(0x64) & 1) push(&kin, inb(0x60));  /* i8042 output buffer: scancodes */
     if (blk.io) inb(blk.io + 19);     /* reading ISR status lowers the line */
     if (net.io) inb(net.io + 19);
     wake_io();
@@ -367,6 +369,21 @@ static void devices_init(void) {
             }
             puts("[nucleus] virtio-net\n");
         }
+        u32 bar = pci(s, 0x10), base = bar & ~15u;   /* std VGA: BAR 0 below 4 GiB, fail closed */
+        if (id == 0x11111234 && !fb_base && !(bar & 1) && ((bar & 6) != 4 || !pci(s, 0x14))
+            && base && base + FB_BYTES <= 1UL << 32) {
+            outl(0xCFC, pci(s, 4) | 2);   /* memory space */
+            u16 dispi[] = { 4, 0, 1, 1024, 2, 768, 3, 32, 4, 0x41 };  /* off; 1024x768x32; on, LFB */
+            for (int i = 0; i < 10; i += 2) { outw(0x1CE, dispi[i]); outw(0x1CF, dispi[i + 1]); }
+            outw(0x1CE, 1);
+            if (inw(0x1CF) == 1024) fb_base = base;
+            if (fb_base) { puts("[nucleus] display: 1024x768x32 at "); puthex(fb_base); puts("\n"); }
+        }
+    }
+    while (inb(0x64) & 1) inb(0x60); /* i8042: drop stale bytes, then config: keyboard */
+    for (int i = 0; i < 2; i++) {     /* interrupt, set-1 translation, no mouse */
+        while (inb(0x64) & 2) {}
+        outb(i ? 0x60 : 0x64, i ? 0x65 : 0x60);
     }
     outb(COM1 + 4, 0x0B);             /* OUT2: let the UART interrupt */
     outb(COM1 + 1, 1);                /* on received data */
@@ -663,6 +680,8 @@ static i64 disk(struct frame *f, u8 *buf, u64 n, u64 off, u32 op, u64 *pos) {
 }
 
 static struct file *fd_of(int p, u64 fd) { return fd < NFD && files[p][fd].kind ? &files[p][fd] : 0; }
+static int seekable(int k) { return k == DISK || (k >= MAC && k <= FB); }
+static u64 size_of(int k) { return k == DISK ? disk_bytes : k == MAC ? 6 : k == FBI ? 8 : k == FB ? FB_BYTES : 0; }
 
 /* A read or write of up to n bytes on fd, at off or, if off is ~0, at
  * the file's position. */
@@ -671,21 +690,25 @@ static i64 rw(struct frame *f, int p, u64 fd, u8 *buf, u64 n, u64 off, int wr) {
     if (!h || !(h->mode & (wr ? 2 : 1))) return -EBADF;
     u64 *pos = off == ~0UL ? &h->pos : 0;
     if (pos) off = *pos;
-    else if (h->kind != DISK && h->kind != MAC) return -ESPIPE;
+    else if (!seekable(h->kind)) return -ESPIPE;
     if (!n) return 0;
-    if (h->kind == CON) {
-        if (!wr && !cin_n) return wait_io(f);
-        if (!wr && n > cin_n) n = cin_n;
+    if (h->kind == CON || h->kind == KBD) {
+        struct ring *q = h->kind == CON ? &cin : &kin;
+        if (!wr && !q->n) return wait_io(f);
+        if (!wr && n > q->n) n = q->n;
         TOUCH(buf, n);
         for (u64 i = 0; i < n; i++)
             if (wr) putc(buf[i]);
-            else { buf[i] = cin[cin_at++ % sizeof cin]; cin_n--; }
+            else { buf[i] = q->b[q->at++ % sizeof q->b]; q->n--; }
         return (i64)n;
     }
-    if (h->kind == MAC) {
-        n = off >= 6 ? 0 : n < 6 - off ? n : 6 - off;
+    if (h->kind >= MAC) {             /* bytes in memory: /net.mac, /fb.info, /fb */
+        u64 size = size_of(h->kind);
+        u8 *at = (h->kind == MAC ? mac : h->kind == FBI ? (u8 *)fbinfo : (u8 *)fb_base) + off;
+        if (off >= size) return wr ? -ENOSPC : 0;
+        n = n < size - off ? n : size - off;
         TOUCH(buf, n);
-        memcpy(buf, mac + off, n);
+        memcpy(wr ? at : buf, wr ? buf : at, n);
         if (pos) *pos += n;
         return (i64)n;
     }
@@ -756,9 +779,8 @@ static i64 sys(struct frame *f) {
     case 77:                          /* ftruncate */
     case 217: {                       /* getdents64 */
         struct file *h = fd_of(p, a1);
-        u64 size = h && h->kind == DISK ? disk_bytes : 6, *st = (u64 *)a2;
-        int seekable = h && (h->kind == DISK || h->kind == MAC);
         if (!h) return -EBADF;
+        u64 size = size_of(h->kind), *st = (u64 *)a2;
         if (nr == 3) { h->kind = h->mode = 0; return 0; }
         if (nr == 77) return -EINVAL;  /* a device's size is fixed */
         if (nr == 217) return -ENOTDIR;
@@ -767,34 +789,35 @@ static i64 sys(struct frame *f) {
             TOUCH(a2, 144);
             memset(st, 0, 144);
             st[2] = 1;                /* nlink, mode, size, blksize, blocks */
-            *(u32 *)(st + 3) = seekable ? 0100644 : 020620;
-            st[6] = seekable ? size : 0;
+            *(u32 *)(st + 3) = seekable(h->kind) ? 0100644 : 020620;
+            st[6] = size;
             st[7] = 4096;
             st[8] = (st[6] + 511) / 512;
             return 0;
         }
-        if (!seekable) return -ESPIPE;
+        if (!seekable(h->kind)) return -ESPIPE;
         if (a3 > 2) return -EINVAL;
         u64 to = (a3 == 0 ? 0 : a3 == 1 ? h->pos : size) + a2;
         if ((i64)to < 0) return -EINVAL;
         return (i64)(h->pos = to);
     }
     case 257: {                       /* openat: AT_FDCWD and a device's name only */
-        static const char *names[] = { 0, 0, "/disk", "/net", "/net.mac" };
+        static const char *names[] = { 0, 0, "/disk", "/net", "/net.mac", "/fb.info", "/fb", "/kbd" };
         char path[12];
         u64 i = 0;
         for (; i < sizeof path; i++) { TOUCH(a2 + i, 1); if (!(path[i] = ((char *)a2)[i])) break; }
         int k = DISK;
-        for (; i < sizeof path && k <= MAC; k++) {
+        for (; i < sizeof path && k <= KBD; k++) {
             u64 j = 0;
             while (names[k][j] && names[k][j] == path[j]) j++;
             if (names[k][j] == path[j]) break;
         }
-        if ((u32)a1 != 0xFFFFFF9C || i == sizeof path || k > MAC || !(k == DISK ? blk.io : net.io))
+        if ((u32)a1 != 0xFFFFFF9C || i == sizeof path || k > KBD
+            || !(k == DISK ? blk.io : k <= MAC ? net.io : k <= FB ? fb_base : 1))
             return -ENOENT;
         for (int fd = 0; fd < NFD; fd++)
             if (!files[p][fd].kind) {
-                files[p][fd] = (struct file){ (u8)k, (u8)(k == MAC ? 1 : (a3 & 3) + 1), 0 };
+                files[p][fd] = (struct file){ (u8)k, (u8)(k == DISK || k == NET || k == FB ? (a3 & 3) + 1 : 1), 0 };
                 return fd;
             }
         return -EMFILE;
