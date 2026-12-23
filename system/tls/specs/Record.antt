@@ -1,0 +1,132 @@
+-- The record layer of RFC 8446 (August 2018), section 5, for TLS_CHACHA20_POLY1305_SHA256.
+-- The AEAD is crypto's AEAD_CHACHA20_POLY1305 (RFC 8439), whose specs are in crypto/specs/Aead.antt.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Keys, RecordState
+from Rattle.crypto.specs.Aead use aead_seal, aead_tag, ciphertext_part, tag_part
+from Rattle.crypto.specs.Chacha20 use chacha20_encrypt
+from Rattle.core.specs.Traits.Cmp use list_eq
+
+-- The last 64-bit sequence number. RFC 8446 5.3: "Because the size of sequence numbers is
+-- 64-bit, they should not wrap. If a TLS implementation would need to wrap a sequence number, it
+-- MUST either rekey (Section 4.6.3) or terminate the connection." We terminate: a direction whose
+-- sequence number reaches this value seals and opens nothing more.
+abbrev pub LAST_SEQ : ℕ
+LAST_SEQ = 18446744073709551615
+
+-- A direction under new keys starts at sequence number 0 (5.3: "set to zero ... whenever the key
+-- is changed").
+abbrev pub fresh : Keys → RecordState
+fresh k = record { keys = k; seq = 0; failed = false }
+
+-- 5.3: "1. The 64-bit record sequence number is encoded in network byte order and padded to the
+-- left with zeros to iv_length." iv_length is 12 for this suite.
+abbrev pub padded_seq : ℕ → List ℕ
+padded_seq s =
+    [ 0, 0, 0, 0, s / 72057594037927936 % 256, s / 281474976710656 % 256, s / 1099511627776 % 256,
+      s / 4294967296 % 256, s / 16777216 % 256, s / 65536 % 256, s / 256 % 256, s % 256 ]
+
+-- "2. The padded sequence number is XORed with either the static client_write_iv or
+-- server_write_iv": byte i of the nonce is byte i of the IV XOR byte i of the padded number.
+abbrev pub xor_at : List ℕ → List ℕ → ℕ → ℕ
+xor_at a b i = bit_xor (get_or a i 0) (get_or b i 0)
+
+abbrev pub record_nonce : List ℕ → ℕ → List ℕ
+record_nonce iv seq =
+    let p = padded_seq seq in
+    [ xor_at iv p 0, xor_at iv p 1, xor_at iv p 2, xor_at iv p 3, xor_at iv p 4, xor_at iv p 5,
+      xor_at iv p 6, xor_at iv p 7, xor_at iv p 8, xor_at iv p 9, xor_at iv p 10, xor_at iv p 11 ]
+
+-- 5.2: the TLSCiphertext header, opaque_type = application_data (23), legacy_record_version =
+-- 0x0303, then the length of encrypted_record as a uint16. It is also the AEAD's additional data:
+--    additional_data = TLSCiphertext.opaque_type || TLSCiphertext.legacy_record_version ||
+--                      TLSCiphertext.length
+abbrev pub record_header : ℕ → List ℕ
+record_header len = [ 23, 3, 3, len / 256, len % 256 ]
+
+-- 5.2: TLSInnerPlaintext = content, then the real content type, then zeros (we write none), and
+--    encrypted_record = AEAD-Encrypt(write_key, nonce, additional_data, plaintext of
+--    TLSInnerPlaintext).
+-- The length in the header is that of the AEAD output: the inner plaintext plus the 16-byte tag.
+abbrev pub protect : Keys → List ℕ → ℕ → List ℕ → List ℕ
+protect keys nonce ty content =
+    let inner = content ++ [ ty ] in
+    let hdr = record_header (length inner + 16) in
+    hdr ++ aead_seal keys.key nonce hdr inner
+
+-- Sealing: nothing once failed; at the last sequence number, fail; else protect under the
+-- current sequence number's nonce, and count it.
+abbrev pub seal_out : RecordState → ℕ → List ℕ → Option (List ℕ)
+seal_out st ty content =
+    cond st.failed None
+      (cond (eqb st.seq LAST_SEQ) None (Some (protect st.keys (record_nonce st.keys.iv st.seq) ty content)))
+
+abbrev pub seal_next : RecordState → RecordState
+seal_next st =
+    cond st.failed st (cond (eqb st.seq LAST_SEQ) (record st { failed = true }) (record st { seq = st.seq + 1 }))
+
+-- Byte strings compared as a Bool (core's list_eq of eqb).
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq a b = list_eq eqb a b
+
+-- RFC 8439 2.8 decryption as a function: the plaintext if the input has at least 16 bytes and its
+-- last 16 equal the tag of the rest, else nothing. (crypto states it as the relation `Opens`;
+-- proofs/Record.antt proves `Opens k n a s r → r ≡ aead_open k n a s`.)
+abbrev pub aead_open : List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ)
+aead_open key nonce aad sealed =
+    cond (leb 16 (length sealed) && bytes_eq (tag_part sealed) (aead_tag key nonce aad (ciphertext_part sealed)))
+      (Some (chacha20_encrypt key 1 nonce (ciphertext_part sealed))) None
+
+-- 5.4: "the receiving implementation scans the field from the end toward the beginning until it
+-- finds a non-zero octet. This non-zero octet is the content type of the message. ... If a
+-- receiving implementation does not find a non-zero octet in the cleartext, it MUST terminate the
+-- connection". `unpad_at i l` scans bytes i - 1 down to 0 of l.
+abbrev pub unpad_at : ℕ → List ℕ → Option (ℕ × List ℕ)
+unpad_at zero l = None
+unpad_at (suc i) l = cond (eqb (get_or l i 0) 0) (unpad_at i l) (Some (get_or l i 0, take i l))
+
+abbrev pub unpad : List ℕ → Option (ℕ × List ℕ)
+unpad l = unpad_at (length l) l
+
+-- 5.2: a protected record: opaque_type application_data (23), a length field equal to the number
+-- of bytes that follow, which is at least 17 (one byte of TLSInnerPlaintext and the tag) and
+-- "MUST NOT exceed 2^14 + 256 bytes" (else record_overflow). legacy_record_version "MUST be
+-- ignored for all purposes".
+abbrev pub framed : List ℕ → Bool
+framed rec =
+    leb 22 (length rec) && leb (length rec) 16645 && eqb (get_or rec 0 0) 23
+      && eqb (get_or rec 3 0 * 256 + get_or rec 4 0) (length rec - 5)
+
+abbrev pub open_inner : Option (List ℕ) → Option (ℕ × List ℕ)
+open_inner None = None
+open_inner (Some inner) = unpad inner
+
+-- Opening a whole record (header and body): nothing once failed or at the last sequence number;
+-- else the record must be framed, authentic under the current nonce with its header as additional
+-- data, and have a content type.
+abbrev pub open_out : RecordState → List ℕ → Option (ℕ × List ℕ)
+open_out st rec =
+    cond st.failed None
+      (cond (eqb st.seq LAST_SEQ) None
+        (cond (framed rec) (open_inner (aead_open st.keys.key (record_nonce st.keys.iv st.seq) (take 5 rec) (drop 5 rec))) None))
+
+abbrev pub succeeded : {A : Type 0} → Option A → Bool
+succeeded None = false
+succeeded (Some _) = true
+
+-- A record that opens is counted; any other outcome is fatal and sticky.
+abbrev pub open_next : RecordState → List ℕ → RecordState
+open_next st rec =
+    cond st.failed st (cond (succeeded (open_out st rec)) (record st { seq = st.seq + 1 }) (record st { failed = true }))

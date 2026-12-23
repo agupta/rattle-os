@@ -1,0 +1,124 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A TLS 1.3 client (RFC 8446) for one cipher suite, TLS_CHACHA20_POLY1305_SHA256, with X25519.
+//! Pure: no I/O. Every public function is proved against `specs/`.
+
+pub mod record;
+pub mod keys;
+pub mod messages;
+pub mod client;
+
+#[cfg(test)]
+mod rfc8448;
+#[cfg(test)]
+mod tests;
+
+/// Traffic keys for one direction (RFC 8446 7.3): the AEAD key and the IV.
+#[derive(Clone, Copy)]
+pub struct Keys {
+    pub key: [u8; 32],
+    pub iv: [u8; 12],
+}
+
+/// One direction of record protection (RFC 8446 5.2, 5.3): the keys, the sequence number of the
+/// next record, and whether this direction has failed. The fields are private: a sequence number
+/// only ever moves forward, by `seal_record`/`open_record`, and a failure is never cleared.
+#[derive(Clone, Copy)]
+pub struct RecordState {
+    keys: Keys,
+    seq: u64,
+    failed: bool,
+}
+
+/// Where the client is in the handshake (RFC 8446 2, client side).
+#[derive(Clone, Copy)]
+pub enum Phase {
+    /// No ClientHello sent yet.
+    Start,
+    WaitServerHello,
+    WaitEncryptedExtensions,
+    WaitCertificate,
+    WaitCertificateVerify,
+    WaitFinished,
+    /// The server's Finished is checked, ours sent: application data both ways.
+    Established,
+    /// Over: closed, failed, or the peer closed.
+    Closed,
+}
+
+/// What `Client::step` reports.
+#[derive(Drop)]
+pub enum Event {
+    /// The handshake is done: the server's Finished matched the transcript.
+    Connected,
+    /// Application data from the server.
+    Data(Vec<u8>),
+    /// The server sent close_notify.
+    PeerClosed,
+    /// The server sent another alert (its description).
+    PeerAlert(u8),
+    /// We ended the connection with this alert.
+    Failed(u8),
+}
+
+/// What the client asks about the server's identity. This crate checks no certificate and no
+/// signature: without a `Verifier` that does, the connection is NOT authenticated.
+pub trait Verifier {
+    /// Whether `chain` (the cert_data of each CertificateEntry, the server's own first) is a
+    /// valid chain for `name`.
+    fn certificates(&mut self, name: &[u8], chain: &[Vec<u8>]) -> bool;
+
+    /// Whether `signature`, under signature scheme `scheme`, is a signature of `content` by the
+    /// key of the first certificate (RFC 8446 4.4.3).
+    fn certificate_verify(&mut self, scheme: usize, content: &[u8], signature: &[u8]) -> bool;
+}
+
+/// A verifier that accepts every certificate and signature. With it the connection is encrypted
+/// but NOT authenticated: anyone on the path can impersonate the server.
+#[derive(Drop)]
+pub struct AcceptAny {}
+
+impl Verifier for AcceptAny {
+    fn certificates(&mut self, name: &[u8], chain: &[Vec<u8>]) -> bool {
+        true
+    }
+
+    fn certificate_verify(&mut self, scheme: usize, content: &[u8], signature: &[u8]) -> bool {
+        true
+    }
+}
+
+/// A TLS 1.3 client connection. See `client.rs` for the methods.
+#[derive(Drop)]
+pub struct Client {
+    phase: Phase,
+    /// The server's Finished has been checked against the transcript (never reset).
+    verified: bool,
+    random: [u8; 32],
+    private: [u8; 32],
+    name: Vec<u8>,
+    /// The handshake messages so far: ClientHello ... server Finished.
+    transcript: Vec<u8>,
+    /// The length of ClientHello and ServerHello in `transcript`.
+    hello_len: usize,
+    /// Where the server's Finished starts in `transcript`.
+    fin_start: usize,
+    shared: [u8; 32],
+    hs: [u8; 32],
+    c_hs: [u8; 32],
+    s_hs: [u8; 32],
+    read: RecordState,
+    write: RecordState,
+    /// Whether records are protected (from ServerHello on).
+    protected: bool,
+    /// Bytes received and not yet a whole record.
+    inbuf: Vec<u8>,
+    /// Handshake bytes received and not yet a whole message.
+    hsbuf: Vec<u8>,
+    /// The state invariant (`specs/Client.antt`): once there are handshake keys, the server's
+    /// handshake traffic secret is the key schedule's for the shared secret and ClientHello ...
+    /// ServerHello; once `verified`, the transcript ends with a server Finished whose verify_data
+    /// is the Finished MAC under that secret over everything before it.
+    ghost state_ok: { specs.ClientOk phase verified transcript hello_len fin_start shared s_hs },
+}
