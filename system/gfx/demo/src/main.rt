@@ -1,0 +1,246 @@
+#![targets("x86_64-linux")]
+
+//! Draws a 1024 × 768 picture with `gfx`: rectangles (some cut at the edges), text, a terminal
+//! rendered from a `TextGrid`, and a surface blitted half off the screen. It writes the picture to
+//! `/fb` if that opens, row by row in `/fb`'s byte order; otherwise to a binary PPM (P6) file named
+//! by the first argument. Only the drawing is proved (by `gfx`'s contracts); here the I/O is merely
+//! proved safe.
+
+use gfx::{render, to_bgrx, Surface, TextGrid};
+use std::io;
+use std::os::linux;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`, as netd opens `/net`.
+const READ_WRITE: u32 = 0x80102;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 768;
+
+const BACKGROUND: u32 = 0x1e2430;
+const BAR: u32 = 0x3b4252;
+const TEXT: u32 = 0xeceff4;
+const TERM_BG: u32 = 0x101418;
+const TERM_FG: u32 = 0x8fe388;
+
+#[total]
+fn swatch(i: usize) -> u32 {
+    match i {
+        0 => 0xbf616a,
+        1 => 0xd08770,
+        2 => 0xebcb8b,
+        3 => 0xa3be8c,
+        4 => 0x88c0d0,
+        5 => 0x5e81ac,
+        6 => 0xb48ead,
+        _ => 0xffffff,
+    }
+}
+
+/// The terminal's text: a short session, and every printable byte.
+#[total]
+fn session(grid: &mut TextGrid) {
+    grid.put_all(b"$ hello\nhello, world\n$ fill 8 rectangles\nok\n$ glyphs\n");
+    grid.put_all(b" !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~");
+    grid.put_all(b"\n\nbackspace: abc\x08\x08XY\n12345\rAB (\\r goes back to the start of the line)\n");
+    grid.put_all(b"other bytes, such as \x01\x7f\xff, change nothing\n$ _");
+}
+
+/// The picture, drawn on a fresh surface.
+#[total]
+fn picture() -> Option<Surface> {
+    let mut screen = match Surface::new(WIDTH, HEIGHT, BACKGROUND) {
+        Some(s) => s,
+        None => return None,
+    };
+    screen.fill_rect(0, 0, WIDTH, 28, BAR);
+    screen.draw_text(12, 6, b"Rattle OS - gfx demo", TEXT, BAR);
+    screen.draw_text(WIDTH - 8 * 24 - 12, 6, b"1024 x 768, 0x00RRGGBB", TEXT, BAR);
+
+    for i in 0..8 {
+        screen.fill_rect(40 + 112 * i, 56, 96, 64, swatch(i));
+        screen.draw_text(40 + 112 * i + 8, 128, b"fill_rect", TEXT, BACKGROUND);
+    }
+    screen.draw_text(40, 168, b"Every pixel here was drawn by code proved against its spec.", TEXT, BACKGROUND);
+    screen.draw_text(40, 184, b"Rectangles and text are cut at the edges; nothing outside them changes.", 0x88c0d0, BACKGROUND);
+
+    // A terminal window: a frame, and a 72 x 24 grid rendered on its own surface, then blitted.
+    let mut grid = TextGrid::new(72, 24);
+    session(&mut grid);
+    let mut term = match Surface::new(72 * 8, 24 * 16, TERM_BG) {
+        Some(s) => s,
+        None => return None,
+    };
+    render(&grid, &mut term, TERM_FG, TERM_BG);
+    screen.fill_rect(36, 216, 72 * 8 + 8, 24 + 24 * 16 + 4, BAR);
+    screen.draw_text(44, 222, b"terminal (TextGrid, render)", TEXT, BAR);
+    screen.blit(&term, 40, 240);
+
+    // A badge blitted so that it hangs off the bottom right corner.
+    let mut badge = match Surface::new(200, 120, 0x5e81ac) {
+        Some(s) => s,
+        None => return None,
+    };
+    badge.fill_rect(8, 8, 184, 104, 0x2e3440);
+    badge.draw_text(16, 16, b"blit, cut at", 0xebcb8b, 0x2e3440);
+    badge.draw_text(16, 32, b"the corner", 0xebcb8b, 0x2e3440);
+    screen.blit(&badge, WIDTH - 120, HEIGHT - 60);
+
+    // Text and a rectangle that run off the right edge.
+    screen.draw_text(660, 300, b"This line is too long for the screen, so it is cut.", 0xa3be8c, BACKGROUND);
+    screen.fill_rect(980, 400, 500, 40, 0xbf616a);
+    screen.draw_text(660, 340, b"draw_text shows other bytes as a box: \x01\x7f\xff", TEXT, BACKGROUND);
+    Some(screen)
+}
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+/// Opens a file to write: `/fb` as it is, any other file created or emptied. `None` if the call
+/// fails.
+fn open(path: &[u8], create: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if create {
+        linux::openat(AT_FDCWD, path, CREATE, MODE)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// `name` with a zero byte after it, if that is a path the kernel takes: no zero byte inside, and
+/// shorter than 4096 bytes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// Writes the picture to `/fb`, one row at a time at its offset.
+fn to_fb(fb: u32, s: &Surface) -> bool
+    always io { ⊤ }
+{
+    let mut row = 0;
+    while row < s.height {
+        let bytes = to_bgrx(s, row);
+        let written = linux::pwrite64(fb, &bytes, row * s.width * 4);
+        if written < 0 || written as usize != bytes.len() {
+            return false;
+        }
+        row += 1;
+    }
+    true
+}
+
+/// Writes the picture as a binary PPM: the header, then each row's red, green and blue bytes.
+fn to_ppm(file: u32, s: &Surface) -> bool
+    always io { ⊤ }
+{
+    if s.width != WIDTH || s.height != HEIGHT {
+        return false;
+    }
+    match io::write_all(file, b"P6\n1024 768\n255\n") {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    let mut row = 0;
+    while row < s.height {
+        let bgrx = to_bgrx(s, row);
+        let mut rgb = Vec::new();
+        let mut i = 0;
+        while i + 4 <= bgrx.len() {
+            rgb.push(bgrx[i + 2]);
+            rgb.push(bgrx[i + 1]);
+            rgb.push(bgrx[i]);
+            i += 4;
+        }
+        match io::write_all(file, &rgb) {
+            Ok(()) => {}
+            Err(_) => return false,
+        }
+        row += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let screen = match picture() {
+        Some(s) => s,
+        None => {
+            say(b"demo: no surface\n");
+            return 1;
+        }
+    };
+    match open(b"/fb\0", false) {
+        Some(fb) => {
+            if to_fb(fb, &screen) {
+                say(b"demo: drawn on /fb\n");
+                return 0;
+            }
+            say(b"demo: a write to /fb failed\n");
+            return 1;
+        }
+        None => {}
+    }
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let name = match arguments.next_bytes() {
+        Some(name) => name,
+        None => {
+            say(b"demo: no /fb; give a file name for the PPM\n");
+            return 2;
+        }
+    };
+    let path = match c_path(name) {
+        Some(path) => path,
+        None => {
+            say(b"demo: that file name can't be a path\n");
+            return 2;
+        }
+    };
+    let file = match open(&path, true) {
+        Some(file) => file,
+        None => {
+            say(b"demo: can't create the file\n");
+            return 1;
+        }
+    };
+    if to_ppm(file, &screen) {
+        say(b"demo: wrote the PPM\n");
+        0
+    } else {
+        say(b"demo: a write to the PPM failed\n");
+        1
+    }
+}
