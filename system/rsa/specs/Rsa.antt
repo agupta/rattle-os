@@ -1,0 +1,206 @@
+-- RSA signature verification with SHA-256, written from RFC 8017 (PKCS #1 v2.2, November 2016):
+-- the RSA verification primitive (5.2.2), RSASSA-PKCS1-v1_5 (8.2.2 with EMSA-PKCS1-v1_5, 9.2).
+-- The public key is (n, e) as numbers; messages and signatures are octet strings (lists of bytes).
+-- Hash is SHA-256 as //store defines it from FIPS 180-4 (store's specs/Sha256.antt), hLen = 32.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.rsa.specs.Octets use os2ip, i2osp, digits
+
+-- ---- general vocabulary
+
+-- Byte strings compared octet by octet (true exactly when the lists are equal).
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+
+-- A step that may fail ("output ... and stop"), followed by a test; failure makes the test false.
+abbrev pub then_check : Option (List ℕ) → (List ℕ → Bool) → Bool
+then_check None _ = false
+then_check (Some x) f = f x
+
+-- The number of digits of x in base b: 0 for x = 0, else 1 + the digits of x / b. The first
+-- argument is fuel; `octet_length` and `bit_length` give it x, which is always enough.
+abbrev pub digits_f : ℕ → ℕ → ℕ → ℕ
+digits_f b zero _ = 0
+digits_f b (suc f) x = cond (eqb x 0) 0 (suc (digits_f b f (x / b)))
+
+-- Section 2: "k  length in octets of the RSA modulus n", the least k with n < 256^k.
+abbrev pub octet_length : ℕ → ℕ
+octet_length n = digits_f 256 n n
+
+-- ---- 5.2.2 RSAVP1 ((n, e), s)
+--    1. If the signature representative s is not between 0 and n - 1, output "signature
+--       representative out of range" and stop.
+--    2. Let m = s^e mod n.
+-- (None stands for the error.)
+abbrev pub rsavp1 : ℕ → ℕ → ℕ → Option ℕ
+rsavp1 n e s = cond (ltb s n) (Some ((s ^ e) % n)) None
+
+-- ---- 9.2 EMSA-PKCS1-v1_5-ENCODE (M, emLen), with SHA-256
+-- Note 1 of 9.2, the DER encoding T of the DigestInfo value for SHA-256 is
+--    (0x)30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20 || H.
+abbrev pub sha256_digest_info_prefix : List ℕ
+sha256_digest_info_prefix = [ 48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32 ]
+
+--    1. Apply the hash function to the message M to produce a hash value H: H = Hash(M).
+--    2. Encode the algorithm ID for the hash function and the hash value into an ASN.1 value of
+--       type DigestInfo ... Let T be the DER encoding of the DigestInfo value ... and let tLen be
+--       the length in octets of T.
+--    3. If emLen < tLen + 11, output "intended encoded message length too short" and stop.
+--    4. Generate an octet string PS consisting of emLen - tLen - 3 octets with hexadecimal value
+--       0xff.
+--    5. Concatenate PS, the DER encoding T, and other padding to form the encoded message EM as
+--       EM = 0x00 || 0x01 || PS || 0x00 || T.
+abbrev pub emsa_pkcs1_v15_encode : List ℕ → ℕ → Option (List ℕ)
+emsa_pkcs1_v15_encode M emLen =
+    let T = sha256_digest_info_prefix ++ sha256 M in
+    cond (ltb emLen (length T + 11)) None
+        (Some ([ 0, 1 ] ++ replicate (emLen - length T - 3) 255 ++ [ 0 ] ++ T))
+
+-- ---- 8.2.2 RSASSA-PKCS1-V1_5-VERIFY ((n, e), M, S): true for "valid signature".
+--    1. Length checking: If the length of the signature S is not k octets, output "invalid
+--       signature" and stop.
+--    2. RSA verification:
+--       a. Convert the signature S to an integer signature representative s: s = OS2IP (S).
+--       b. Apply the RSAVP1 verification primitive ... m = RSAVP1 ((n, e), s). If RSAVP1 outputs
+--          "signature representative out of range", output "invalid signature" and stop.
+--       c. Convert the message representative m to an encoded message EM of length k octets:
+--          EM = I2OSP (m, k). If I2OSP outputs "integer too large", output "invalid signature"
+--          and stop.
+--    3. EMSA-PKCS1-v1_5 encoding: ... EM' = EMSA-PKCS1-V1_5-ENCODE (M, k). If the encoding
+--       operation outputs "intended encoded message length too short", output "RSA modulus too
+--       short" and stop.
+--    4. Compare the encoded message EM and the second encoded message EM'. If they are the same,
+--       output "valid signature"; otherwise, output "invalid signature".
+-- ("RSA modulus too short" is a failure too: the result is false.)
+unfoldable pub rsassa_pkcs1_v15_verify : ℕ → ℕ → List ℕ → List ℕ → Bool
+rsassa_pkcs1_v15_verify n e M S =
+    let k = octet_length n in
+    cond (eqb (length S) k)
+        (elim (rsavp1 n e (os2ip S)) [
+            None ↦ false
+          | Some m ↦ then_check (i2osp m k) (λ EM.
+                then_check (emsa_pkcs1_v15_encode M k) (λ EM'. same EM EM')) ])
+        false
+
+-- ---- RSASSA-PSS (8.1.2) with EMSA-PSS (9.1.2), Hash = SHA-256, MGF = MGF1 with SHA-256,
+-- hLen = 32 and sLen = 32.
+
+-- Section 2: "modBits  length in bits of the RSA modulus n", the least b with n < 2^b.
+abbrev pub bit_length : ℕ → ℕ
+bit_length n = digits_f 2 n n
+
+-- Octet strings XORed octet by octet (B.2.1 step 8 uses it on strings of the same length).
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes [] _ = []
+xor_bytes (_ ∷ _) [] = []
+xor_bytes (x ∷ xs) (y ∷ ys) = bit_xor x y ∷ xor_bytes xs ys
+
+-- Whether every octet is zero.
+abbrev pub all_zero : List ℕ → Bool
+all_zero [] = true
+all_zero (x ∷ xs) = eqb x 0 && all_zero xs
+
+-- B.2.1 MGF1 (mgfSeed, maskLen), with Hash = SHA-256 (hLen = 32):
+--    1. If maskLen > 2^32 hLen, output "mask too long" and stop.
+--    2. Let T be the empty octet string.
+--    3. For counter from 0 to \ceil (maskLen / hLen) - 1, do the following:
+--       A. Convert counter to an octet string C of length 4 octets: C = I2OSP (counter, 4).
+--       B. Concatenate the hash of the seed mgfSeed and C to the octet string T:
+--          T = T || Hash(mgfSeed || C).
+--    4. Output the leading maskLen octets of T as the octet string mask.
+-- `mgf1_T seed c` is T after the passes for counters 0 to c - 1. The counter is below 2^32 after
+-- step 1, so I2OSP (counter, 4) never fails and is `digits counter 4`.
+abbrev pub mgf1_T : List ℕ → ℕ → List ℕ
+mgf1_T seed zero = []
+mgf1_T seed (suc c) = mgf1_T seed c ++ sha256 (seed ++ digits c 4)
+
+abbrev pub mgf1 : List ℕ → ℕ → Option (List ℕ)
+mgf1 seed maskLen = cond (ltb 137438953472 maskLen) None (Some (take maskLen (mgf1_T seed ((maskLen + 31) / 32))))
+
+-- 9.1.2 EMSA-PSS-VERIFY (M, EM, emBits), steps 10 to 14, given the DB of step 9:
+--   10. If the emLen - hLen - sLen - 2 leftmost octets of DB are not zero or if the octet at
+--       position emLen - hLen - sLen - 1 (the leftmost position is "position 1") does not have
+--       hexadecimal value 0x01, output "inconsistent" and stop.
+--   11. Let salt be the last sLen octets of DB.
+--   12. Let M' = (0x)00 00 00 00 00 00 00 00 || mHash || salt ;
+--   13. Let H' = Hash(M'), an octet string of length hLen.
+--   14. If H = H', output "consistent". Otherwise, output "inconsistent".
+abbrev pub pss_finish : ℕ → List ℕ → List ℕ → List ℕ → Bool
+pss_finish emLen H DB mHash =
+    let psLen = emLen - 66 in
+    cond (all_zero (take psLen DB))
+        (cond (eqb (get_or DB psLen 0) 1)
+            (same H (sha256 (replicate 8 0 ++ mHash ++ drop (length DB - 32) DB)))
+            false)
+        false
+
+-- 9.1.2 EMSA-PSS-VERIFY (M, EM, emBits): true for "consistent". emLen = \ceil (emBits/8).
+--    1. (The input limitation of SHA-256, 2^61 - 1 octets, is not checked: no byte string here is
+--       that long.)
+--    2. Let mHash = Hash(M), an octet string of length hLen.
+--    3. If emLen < hLen + sLen + 2, output "inconsistent" and stop.
+--    4. If the rightmost octet of EM does not have hexadecimal value 0xbc, output "inconsistent"
+--       and stop.
+--    5. Let maskedDB be the leftmost emLen - hLen - 1 octets of EM, and let H be the next hLen
+--       octets.
+--    6. If the leftmost 8emLen - emBits bits of the leftmost octet in maskedDB are not all equal
+--       to zero, output "inconsistent" and stop. (With z = 8emLen - emBits, those bits are zero
+--       exactly when the octet is below 2^(8 - z).)
+--    7. Let dbMask = MGF(H, emLen - hLen - 1).
+--    8. Let DB = maskedDB \xor dbMask.
+--    9. Set the leftmost 8emLen - emBits bits of the leftmost octet in DB to zero (the octet
+--       becomes itself mod 2^(8 - z)).
+--    10 to 14: `pss_finish`.
+unfoldable pub emsa_pss_verify : List ℕ → List ℕ → ℕ → Bool
+emsa_pss_verify M EM emBits =
+    let emLen = (emBits + 7) / 8 in
+    let z = 8 * emLen - emBits in
+    let maskedDB = take (emLen - 33) EM in
+    let H = take 32 (drop (emLen - 33) EM) in
+    cond (ltb emLen 66) false
+        (cond (eqb (get_or EM (emLen - 1) 0) 188)
+            (cond (ltb (get_or maskedDB 0 0) (2 ^ (8 - z)))
+                (then_check (mgf1 H (emLen - 33)) (λ dbMask.
+                    let DB = xor_bytes maskedDB dbMask in
+                    pss_finish emLen H (set DB 0 (get_or DB 0 0 % 2 ^ (8 - z))) (sha256 M)))
+                false)
+            false)
+
+-- 8.1.2 RSASSA-PSS-VERIFY ((n, e), M, S): true for "valid signature".
+--    1. Length checking: If the length of the signature S is not k octets, output "invalid
+--       signature" and stop.
+--    2. RSA verification:
+--       a. Convert the signature S to an integer signature representative s: s = OS2IP (S).
+--       b. Apply the RSAVP1 verification primitive ... m = RSAVP1 ((n, e), s). If RSAVP1 output
+--          "signature representative out of range", output "invalid signature" and stop.
+--       c. Convert the message representative m to an encoded message EM of length emLen =
+--          \ceil ((modBits - 1)/8) octets, where modBits is the length in bits of the RSA modulus
+--          n: EM = I2OSP (m, emLen). ... If I2OSP outputs "integer too large", output "invalid
+--          signature" and stop.
+--    3. EMSA-PSS verification: ... Result = EMSA-PSS-VERIFY (M, EM, modBits - 1).
+--    4. If Result = "consistent", output "valid signature". Otherwise, output "invalid signature".
+unfoldable pub rsassa_pss_verify : ℕ → ℕ → List ℕ → List ℕ → Bool
+rsassa_pss_verify n e M S =
+    let k = octet_length n in
+    let modBits = bit_length n in
+    cond (eqb (length S) k)
+        (elim (rsavp1 n e (os2ip S)) [
+            None ↦ false
+          | Some m ↦ then_check (i2osp m ((modBits - 1 + 7) / 8)) (λ EM. emsa_pss_verify M EM (modBits - 1)) ])
+        false
