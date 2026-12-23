@@ -78,3 +78,10 @@ build/netd.elf: $(shell find system/netd system/net -type f)
 	timeout 1800 tools/rbuild build //netd/... //net
 	timeout 300 tools/rbuild fetch //netd:netd $@
 test: build/netd.elf
+
+# The doc demo (system/doc/demo): a document laid out and drawn on /fb, checked by screendump.
+build/docdemo.elf: $(shell find system/doc system/gfx -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //doc/... //gfx
+	timeout 300 tools/rbuild fetch //doc/demo:demo $@
+test: build/docdemo.elf
