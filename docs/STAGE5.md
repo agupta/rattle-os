@@ -120,3 +120,70 @@ step. Say precisely what the I/O model assumes about `pwrite`/`fsync`.
   grid before, the framebuffer equals `render` of the grid now (stated with gfx's specs).
 - `demo` binary: the in-memory shell of `system/shell/demo` on `/fb` and `/kbd`, echoing to the
   serial console too. QEMU tests: keys injected over QMP, the screen checked by screendump.
+
+# Stage 5, wave 3 interfaces
+
+QEMU user networking: we are 10.0.2.15/24, gateway and host 10.0.2.2, DNS 10.0.2.3.
+
+## stack: IP host (crate `system/stack`, depends on `//net`, `//tcp`; binary `system/stack/demo`)
+
+- Pure core: `Stack::step(&mut self, Input, out: &mut Vec<Frame>) -> Vec<Output>`, `Input` being a
+  received frame, a tick, or an application call (`connect`, `send`, `close`, `udp_send`);
+  `Output` being connection events and data, or a UDP datagram. Holds our `Identity`, gateway,
+  netmask, an ARP cache, a small fixed table of `tcp::Conn`s keyed by the 4-tuple, and UDP ports.
+- Contracts: total, never panics on any frame; every frame emitted is a well-formed Ethernet/IPv4
+  frame from our addresses to a next hop the ARP cache resolved (the gateway's for off-link
+  destinations); a TCP segment reaches exactly the `Conn` whose 4-tuple it names, or none; each
+  `Conn` is stepped only by `tcp::step`, so tcp's per-connection theorems lift (state the lifted
+  theorem); what `respond` answered before (ARP, ping) is still answered identically.
+- Demo: on `/net`, an HTTP/1.0 GET to 10.0.2.2 on a port, printing the response; a QEMU test with
+  a host-side Python server, including a response larger than the window and a lossy variant if
+  QEMU allows. Uses a reader thread for `/net` and a timer tick. Its I/O contract in netd's style.
+
+## wire: DNS and HTTP formats (crate `system/wire`, pure)
+
+- DNS (RFC 1035): `query(id, name) -> Vec<u8>` for A records; `parse_response(&[u8]) ->
+  Option<Response>` giving id, rcode and the A records, following compression pointers with a
+  proved bound (no loops, no over-read). Round trip for queries; parser equals a spec.
+- HTTP/1.1 (RFC 9112): `write_request(method, host, path, headers)`; an incremental response
+  parser fed bytes in arbitrary pieces, yielding status, headers and body, for `Content-Length`,
+  `chunked` and read-until-close bodies. Contract: the result is independent of how the input is
+  cut into pieces, and equals a spec parser over the whole byte list; total on any input; bounded
+  header size.
+- URL: `parse_url` for `http://host[:port]/path` and `https://…`, with a print/parse round trip.
+
+## tls: TLS 1.3 client (crate `system/tls`, depends on `//crypto`, pure)
+
+- RFC 8446 client, one suite: `TLS_CHACHA20_POLY1305_SHA256`, X25519, no PSK, no 0-RTT, no client
+  certificates, no HelloRetryRequest (abort instead).
+- Record layer: `seal_record`/`open_record` with the per-record nonce, proved: round trip;
+  sequence numbers strictly increase and a key is never used with the same nonce twice; a record
+  that fails to open is fatal.
+- Key schedule (§7.1) equal to a spec built from crypto's HKDF specs.
+- Handshake machine `Client::step(input bytes) -> (output bytes, events)`: ClientHello,
+  ServerHello, EncryptedExtensions, Certificate, CertificateVerify, Finished; transcript hash;
+  the server's Finished is checked before any application data is accepted or sent (proved as a
+  state invariant); message parsers equal spec parsers, no over-read; total on any input.
+- Certificate chain and CertificateVerify signature checking are NOT in this crate: `step`
+  surfaces the certificate bytes and the signature inputs through a `Verifier` hook, and the
+  README must say plainly that without a real verifier the connection is unauthenticated.
+- Tests: RFC 8448 key-schedule values where the suite allows, and an interoperability test on
+  Linux against a real TLS 1.3 server restricted to this suite (a Rattle binary speaking over
+  stdin/stdout, bridged to the server by a host script).
+
+## doc: document format and layout (crate `system/doc`, depends on `//gfx`)
+
+The browser's own format (no HTML): UTF-8 text lines; `# `, `## ` headings; blank-line separated
+paragraphs; `- ` list items; ``` fenced preformatted blocks; `=> target text` link lines.
+
+- `parse(&[u8]) -> Document` equal to a spec; `print` with `parse (print d) ≡ d` for normalised
+  documents; total on any bytes (non-ASCII shown as boxes for now).
+- `layout(&Document, columns) -> Vec<Line>`: greedy word wrap. Proved: no line is wider than
+  `columns` unless it is a single word longer than that (which is split); the words of each block,
+  in order, are exactly the words of the source (nothing lost, duplicated or reordered); each line
+  knows its block kind and, for links, its target.
+- `View`: a scroll offset over the lines; `draw(&View, &mut gfx::Surface)` showing lines
+  `[top, top + rows)` with per-kind colours, stated with gfx's specs; `hit(x, y) -> Option<&Link>`
+  equal to a spec; scrolling keeps `top` in range.
+- `demo` binary: lays out a built-in document to `/fb` (or a PPM on Linux), checked against an
+  independent Python model.
