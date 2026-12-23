@@ -1,9 +1,11 @@
 //! Tests of the fetch machine. Most drive `Fetch::act` and look at the inputs it decides
 //! (`todo`) and its status; `literal_fetch_through_stack` drives `Fetch::step` against a real
 //! `Stack`, with the peer's side of the connection given by hand as stack outputs. They run, and
-//! are proved safe, but their assertions are only checked when they run.
+//! are proved safe, but their assertions are only checked when they run. The `secure_*` tests
+//! drive `Secure::step` the same way; a whole TLS handshake is tested against real servers
+//! (`tests/fetch.py`), as no TLS server is written in Rattle.
 
-use crate::{quad, Error, Event, Fetch, Params, Status};
+use crate::{quad, Error, Event, Fetch, Params, Secure, Status, Transport};
 use net::Identity;
 use stack::{Config, Input, Output, Stack};
 use tcp::State;
@@ -88,7 +90,7 @@ fn error_kind(s: &Status) -> u8 {
             Error::BodyTooLarge => 10,
             Error::TooManyRedirects => 11,
             Error::Timeout => 12,
-            Error::Tls(_) => 13,
+            Error::TlsFailed(_) => 13,
         },
         _ => 0,
     }
@@ -428,4 +430,170 @@ fn literal_fetch_through_stack() {
     }
     let s = f.step(&mut st, Event::Tick, &mut frames, &mut told2);
     assert!(status_kind(&s) == 3);
+}
+
+// ---- Secure
+
+#[partial]
+fn test_stack() -> Stack {
+    let cfg = Config {
+        me: Identity { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], ip: [10, 0, 2, 15] },
+        gateway: [10, 0, 2, 2],
+        netmask: [255, 255, 255, 0],
+    };
+    Stack::new(cfg, 1)
+}
+
+#[partial]
+fn entropy(n: usize) -> Vec<[u8; 32]> {
+    let mut v = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        v.push([7u8; 32]);
+        i = i + 1;
+    }
+    v
+}
+
+/// The slot of the first `Opened` told, or 99.
+#[partial]
+fn opened(told: &Vec<Output>) -> usize {
+    let mut slot = 99;
+    for o in told.as_slice() {
+        match o {
+            Output::Opened(k) => slot = *k,
+            _ => {}
+        }
+    }
+    slot
+}
+
+/// A `Secure` fetch of `url` (a dotted-quad host) started, its connection opened in the stack:
+/// the fetch, the slot.
+#[partial]
+fn started(st: &mut Stack, url: &[u8], anchors: Vec<Vec<u8>>, n: usize) -> (Secure, usize) {
+    let mut s = Secure::new(url, params(), anchors, 20260101000000, entropy(n));
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    let r = s.step(st, Event::Start, &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    let slot = opened(&told);
+    let mut told2 = Vec::new();
+    for o in told {
+        let r = s.step(st, Event::Out(o), &mut frames, &mut told2);
+        assert!(status_kind(&r) == 0);
+    }
+    (s, slot)
+}
+
+/// The alert of a `TlsFailed` status, or 255.
+#[partial]
+fn alert(s: &Status) -> u8 {
+    match s {
+        Status::Failed(Error::TlsFailed(a)) => *a,
+        _ => 255,
+    }
+}
+
+#[partial]
+fn is_tls(s: &Secure) -> bool {
+    match s.core.fetch.transport {
+        Transport::Tls => true,
+        Transport::Plain => false,
+    }
+}
+
+#[test]
+#[partial]
+fn secure_plain_fetch() {
+    let mut st = test_stack();
+    let (mut s, slot) = started(&mut st, b"http://10.0.2.2:8089/x", Vec::new(), 0);
+    assert!(slot < 8);
+    assert!(!is_tls(&s));
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    let r = s.step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    assert!(s.core.fetch.phase == 4);
+    let r = s.step(&mut st, Event::Out(Output::Data(slot, bytes(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"))), &mut frames, &mut told);
+    match r {
+        Status::Done(resp) => assert!(same(&resp.body, b"ok")),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn secure_https_waits_for_the_handshake() {
+    let mut st = test_stack();
+    let (mut s, slot) = started(&mut st, b"https://10.0.2.2/x", Vec::new(), 2);
+    assert!(slot < 8);
+    assert!(is_tls(&s));
+    assert!(s.core.fetch.port == 443);
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    // TCP up: the session starts, but the request is not sent.
+    let r = s.step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    assert!(s.core.live);
+    assert!(s.core.used == 2);
+    assert!(s.core.fetch.phase == 3);
+    // A second "established" changes nothing.
+    let r = s.step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    assert!(s.core.used == 2);
+    assert!(s.core.fetch.phase == 3);
+    // A plaintext HTTP response is not TLS: the session fails, and no response is returned.
+    let r = s.step(&mut st, Event::Out(Output::Data(slot, bytes(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"))), &mut frames, &mut told);
+    assert!(error_kind(&r) == 13);
+    assert!(!s.core.live);
+}
+
+#[test]
+#[partial]
+fn secure_https_failures() {
+    // No randomness left.
+    let mut st = test_stack();
+    let (mut s, slot) = started(&mut st, b"https://10.0.2.2/x", Vec::new(), 1);
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    let r = s.step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told);
+    assert!(alert(&r) == 80);
+    // An anchor that does not parse.
+    let mut st2 = test_stack();
+    let mut bad = Vec::new();
+    bad.push(bytes(b"not a certificate"));
+    let (mut s2, slot2) = started(&mut st2, b"https://10.0.2.2/x", bad, 2);
+    let r = s2.step(&mut st2, Event::Out(Output::Status(slot2, State::Established)), &mut frames, &mut told);
+    assert!(alert(&r) == 80);
+    // The server closes TCP during the session without close_notify.
+    let mut st3 = test_stack();
+    let (mut s3, slot3) = started(&mut st3, b"https://10.0.2.2/x", Vec::new(), 2);
+    let r = s3.step(&mut st3, Event::Out(Output::Status(slot3, State::Established)), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    let r = s3.step(&mut st3, Event::Out(Output::Status(slot3, State::CloseWait)), &mut frames, &mut told);
+    assert!(alert(&r) == 80);
+    // Bytes before the session starts are dropped.
+    let mut st4 = test_stack();
+    let (mut s4, slot4) = started(&mut st4, b"https://10.0.2.2/x", Vec::new(), 2);
+    let r = s4.step(&mut st4, Event::Out(Output::Data(slot4, bytes(b"HTTP/1.0 200 OK\r\n\r\n"))), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    assert!(s4.core.fetch.phase == 3);
+    assert!(s4.core.used == 0);
+}
+
+#[test]
+#[partial]
+fn secure_redirect_to_https() {
+    let mut st = test_stack();
+    let (mut s, slot) = started(&mut st, b"http://10.0.2.2:8089/x", Vec::new(), 2);
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    let r = s.step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    let r = s.step(&mut st, Event::Out(Output::Data(slot, bytes(b"HTTP/1.0 301 Moved\r\nLocation: https://10.0.2.2/y\r\nContent-Length: 0\r\n\r\n"))), &mut frames, &mut told);
+    assert!(status_kind(&r) == 0);
+    assert!(is_tls(&s));
+    assert!(s.core.fetch.port == 443);
+    assert!(same(&s.core.fetch.path, b"/y"));
 }
