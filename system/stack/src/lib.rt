@@ -7,13 +7,20 @@
 //! the frames to send and what the application is told. No I/O.
 
 pub mod route;
+pub mod demux;
+pub mod table;
 
-use net::Identity;
+use net::{ipv4, respond, udp, Identity, Ipv4Header, UdpHeader};
+use tcp::{Conn, Event, State, TcpHeader};
 
 /// How many addresses the ARP cache holds.
 pub const ARP_SIZE: usize = 8;
 /// How many packets may wait for an ARP reply.
 pub const WAIT_MAX: usize = 16;
+/// How many TCP connections the table holds.
+pub const SLOTS: usize = 8;
+/// How many UDP ports may be bound.
+pub const PORTS: usize = 16;
 
 /// Our addresses and the link's: our hardware and IPv4 address, the gateway, the netmask.
 #[derive(Clone, Copy)]
@@ -35,4 +42,299 @@ pub struct ArpEntry {
 pub struct Waiting {
     pub hop: [u8; 4],
     pub packet: Vec<u8>,
+}
+
+/// A place in the connection table: whether it holds a connection, the peer's IPv4 address, and
+/// the connection (which holds both ports). Its 4-tuple is (our address, `conn.tcb.local_port`,
+/// `remote_ip`, `conn.tcb.remote_port`).
+#[derive(Drop)]
+pub struct Slot {
+    pub used: bool,
+    pub remote_ip: [u8; 4],
+    pub conn: Conn,
+}
+
+/// What a received frame is for the stack (`demux::classify`).
+#[derive(Drop)]
+pub enum Kind {
+    /// Nothing the stack takes (ARP and ping are answered by `net::respond` all the same).
+    Other,
+    /// An ARP packet to our address: its sender's IPv4 and hardware address.
+    ArpIn([u8; 4], [u8; 6]),
+    /// A UDP datagram to our address: the source address, the header, the data.
+    UdpIn([u8; 4], UdpHeader, Vec<u8>),
+    /// A TCP segment to our address, its checksum correct: the source address, the header, the data.
+    TcpIn([u8; 4], TcpHeader, Vec<u8>),
+}
+
+/// What the stack reacts to.
+#[derive(Drop)]
+pub enum Input {
+    /// A frame received from the link.
+    Frame(Vec<u8>),
+    /// The timer: every connection retransmits what is unacknowledged.
+    Timer,
+    /// Open a TCP connection to an address and port.
+    Connect([u8; 4], u16),
+    /// Bytes for the connection in a slot.
+    Write(usize, Vec<u8>),
+    /// Close our side of the connection in a slot.
+    Shutdown(usize),
+    /// Receive UDP datagrams to a port.
+    Bind(u16),
+    /// Send a UDP datagram: our port, the destination address and port, the data.
+    UdpSend(u16, [u8; 4], u16, Vec<u8>),
+}
+
+/// What the application is told.
+#[derive(Drop)]
+pub enum Output {
+    /// `Connect` opened a connection in this slot.
+    Opened(usize),
+    /// `Connect` found no free slot.
+    Full,
+    /// Bytes the connection in this slot delivered, in order.
+    Data(usize, Vec<u8>),
+    /// The connection in this slot is now in this state.
+    Status(usize, State),
+    /// A UDP datagram to a bound port: source address, source port, our port, data.
+    Udp([u8; 4], u16, u16, Vec<u8>),
+}
+
+/// The host: our configuration, the ARP cache, the packets waiting for ARP, the connection table,
+/// the bound UDP ports, and the counters for new ports, initial sequence numbers and IPv4
+/// identifications.
+#[derive(Drop)]
+pub struct Stack {
+    pub cfg: Config,
+    pub cache: Vec<ArpEntry>,
+    pub waiting: Vec<Waiting>,
+    pub slots: Vec<Slot>,
+    pub ports: Vec<u16>,
+    pub next_port: u16,
+    pub next_iss: u32,
+    pub ident: u16,
+}
+
+/// Whether `port` is bound.
+fn bound(ports: &[u16], port: u16) -> bool
+    ensures { result ≡ specs.bound ports.now port }
+{
+    for &p in ports {
+        if p == port {
+            return true;
+        }
+    }
+    false
+}
+
+/// What a received frame does to the stack after `respond`: learn from ARP, give a UDP datagram
+/// to the application, or step the connection a TCP segment names.
+fn on_kind(st: &mut Stack, kind: Kind, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
+    ensures slots { specs.KindMoved st.old.slots st.new.slots kind result }
+    ensures told { result ≡ specs.frame_told st.old.ports st.old.slots kind }
+{
+    match kind {
+        Kind::Other => Vec::new(),
+        Kind::ArpIn(ip, mac) => {
+            route::learn(&mut st.cache, ip, mac);
+            route::flush(&st.cfg, &st.cache, &mut st.waiting, out);
+            Vec::new()
+        }
+        Kind::UdpIn(src, h, data) => {
+            let mut outs = Vec::new();
+            if bound(&st.ports, h.dst_port) {
+                outs.push(Output::Udp(src, h.src_port, h.dst_port, data));
+            }
+            outs
+        }
+        Kind::TcpIn(src, h, p) => on_segment(st, src, h, p, out),
+    }
+}
+
+/// A TCP segment from `src`: the first slot whose 4-tuple it names steps on it.
+fn on_segment(st: &mut Stack, src: [u8; 4], h: TcpHeader, p: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures frames { specs.Sent st.old.cfg st.old.cache out.old out.new }
+    ensures slots { specs.KindMoved st.old.slots st.new.slots (types.TcpIn src h p) result }
+    ensures told { result ≡ specs.frame_told st.old.ports st.old.slots (types.TcpIn src h p) }
+{
+    let mut outs = Vec::new();
+    match table::find(&st.slots, &src, &h) {
+        None => {}
+        Some(k) => {
+            let (dst, segs) = table::drive(&mut st.slots, k, Event::Segment(h, p), &mut outs);
+            table::transmit(&st.cfg, &st.cache, &mut st.waiting, &mut st.ident, dst, segs, out);
+        }
+    }
+    outs
+}
+
+/// What a frame does: `respond`'s answer first, then what the stack does with it.
+fn on_frame(st: &mut Stack, f: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Emitted st.old.cfg (types.Frame f) st.new.cache out.old out.new }
+    ensures slots { specs.KindMoved st.old.slots st.new.slots (specs.classify st.old.cfg f) result }
+    ensures told { result ≡ specs.frame_told st.old.ports st.old.slots (specs.classify st.old.cfg f) }
+{
+    let mut reply = Vec::new();
+    if respond(&f, &st.cfg.me, &mut reply) {
+        out.push(reply);
+    }
+    let kind = demux::classify(&st.cfg, &f);
+    on_kind(st, kind, out)
+}
+
+/// The timer: every slot's connection gets `Tick`.
+fn on_timer(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
+    ensures slots { specs.Ticked st.old.slots st.new.slots result }
+{
+    let mut outs = Vec::new();
+    let mut k = 0;
+    while k < st.slots.len() {
+        let (dst, segs) = table::drive(&mut st.slots, k, Event::Tick, &mut outs);
+        table::transmit(&st.cfg, &st.cache, &mut st.waiting, &mut st.ident, dst, segs, out);
+        k += 1;
+    }
+    outs
+}
+
+/// Opens a connection to `ip`, `port` in the first free slot, from the next local port.
+fn on_connect(st: &mut Stack, ip: [u8; 4], port: u16, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
+    ensures slots { specs.SlotsMoved st.old.cfg (types.Connect ip port) st.old.slots st.new.slots result }
+{
+    let mut outs = Vec::new();
+    match table::first_free(&st.slots) {
+        None => outs.push(Output::Full),
+        Some(k) => {
+            let local = st.next_port;
+            st.next_port = if local < 65535 { local + 1 } else { 49152 };
+            let iss = st.next_iss;
+            st.next_iss = iss.wrapping_add(0x0100_0000);
+            let fresh = Slot { used: true, remote_ip: ip, conn: Conn::new(local, port, iss) };
+            let _old = core::mem::replace(&mut st.slots[k], fresh);
+            outs.push(Output::Opened(k));
+            let (dst, segs) = table::drive(&mut st.slots, k, Event::Open, &mut outs);
+            table::transmit(&st.cfg, &st.cache, &mut st.waiting, &mut st.ident, dst, segs, out);
+        }
+    }
+    outs
+}
+
+/// Steps the connection in slot `k` on `ev` and sends what it emits.
+fn on_slot(st: &mut Stack, k: usize, ev: Event, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
+    ensures slots { specs.Drove st.old.slots st.new.slots k ev [] result }
+{
+    let mut outs = Vec::new();
+    let (dst, segs) = table::drive(&mut st.slots, k, ev, &mut outs);
+    table::transmit(&st.cfg, &st.cache, &mut st.waiting, &mut st.ident, dst, segs, out);
+    outs
+}
+
+/// Binds `port`, if it is not yet and there is room.
+fn on_bind(st: &mut Stack, port: u16)
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures slots { st.new.slots ≡ st.old.slots }
+{
+    if !bound(&st.ports, port) && st.ports.len() < PORTS {
+        st.ports.push(port);
+    }
+}
+
+/// Sends a UDP datagram (with no checksum, which IPv4 allows) from our `sport` to `dst`, `dport`.
+fn on_udp_send(st: &mut Stack, sport: u16, dst: [u8; 4], dport: u16, data: Vec<u8>, out: &mut Vec<Vec<u8>>)
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures slots { st.new.slots ≡ st.old.slots }
+    ensures frames { specs.Sent st.old.cfg st.old.cache out.old out.new }
+{
+    if data.len() < 1400 {
+        let mut u = Vec::new();
+        udp::write(&UdpHeader { src_port: sport, dst_port: dport }, &data, &mut u);
+        let h = Ipv4Header {
+            tos: 0,
+            ident: st.ident,
+            flags_fragment: 0x4000,
+            ttl: 64,
+            protocol: 17,
+            src: st.cfg.me.ip,
+            dst,
+        };
+        st.ident = st.ident.wrapping_add(1);
+        let mut p = Vec::new();
+        ipv4::write(&h, &u, &mut p);
+        route::route(&st.cfg, &st.cache, &mut st.waiting, p, true, out);
+    }
+}
+
+impl Stack {
+    /// A host with configuration `cfg`, nothing cached and no connections. `seed` picks the first
+    /// local port (49152 and up) and the first initial sequence number.
+    pub fn new(cfg: Config, seed: u32) -> Stack
+        ensures { result.cfg ≡ cfg }
+    {
+        let mut slots = Vec::new();
+        for _i in 0..SLOTS {
+            slots.push(table::idle());
+        }
+        Stack {
+            cfg,
+            cache: Vec::new(),
+            waiting: Vec::new(),
+            slots,
+            ports: Vec::new(),
+            next_port: (49152 + seed % 16000) as u16,
+            next_iss: seed,
+            ident: 0,
+        }
+    }
+
+    /// One step on `input`: appends the frames to send to `out`, and returns what the application
+    /// is told.
+    pub fn step(&mut self, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+        // Our addresses never change.
+        ensures config { self.new.cfg ≡ self.old.cfg }
+        // The frames sent: first `respond`'s answer to a received frame, if any (so ARP requests
+        // for our address and pings are answered exactly as `net::respond` answers them), then
+        // only ARP requests and IPv4 frames from our addresses to the hardware address that the
+        // (new) ARP cache holds for the packet's next hop (the gateway's, off our subnet).
+        ensures frames { specs.Emitted self.old.cfg input self.new.cache out.old out.new }
+        // The connection table: a received TCP segment steps exactly the first slot whose
+        // 4-tuple it names (none if no slot does), the timer steps every slot, `Write` and
+        // `Shutdown` the slot they name, `Connect` opens a free one; each step of a connection is
+        // tcp's `step`, and the bytes told for a slot are the bytes that step delivered.
+        ensures slots { specs.SlotsMoved self.old.cfg input self.old.slots self.new.slots result }
+        // A received frame tells the application exactly: a UDP datagram to a bound port, or what
+        // the slot that a TCP segment names was told by its step (`frame_told`).
+        ensures told {
+            (f : List ℕ) → input ≡ types.Frame f
+            → result ≡ specs.frame_told self.old.ports self.old.slots (specs.classify self.old.cfg f)
+        }
+    {
+        match input {
+            Input::Frame(f) => on_frame(self, f, out),
+            Input::Timer => on_timer(self, out),
+            Input::Connect(ip, port) => on_connect(self, ip, port, out),
+            Input::Write(k, bytes) => on_slot(self, k, Event::Send(bytes), out),
+            Input::Shutdown(k) => on_slot(self, k, Event::Close, out),
+            Input::Bind(port) => {
+                on_bind(self, port);
+                Vec::new()
+            }
+            Input::UdpSend(sport, dst, dport, data) => {
+                on_udp_send(self, sport, dst, dport, data, out);
+                Vec::new()
+            }
+        }
+    }
 }
