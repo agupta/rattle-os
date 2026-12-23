@@ -49,7 +49,7 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - `dupacks`, duplicate ACKs in a row (0 to 3).
 
   `Conn.buf` is the send buffer: the data not yet acknowledged, from SND.UNA on. `Conn.rq` is the
-  reassembly queue: up to 16 received segments that start after RCV.NXT, in arrival order.
+  reassembly queue: up to 32 received segments that start after RCV.NXT, in arrival order.
 
 ## The specification
 
@@ -173,7 +173,7 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   data are in flight, makes the output, right after the machine's own segments, contain the
   segment at SND.UNA with the oldest unacknowledged bytes (`data_seg ... una (take (resend_size
   ...) buf)`). Lemma `conn-fast`, with `data-seg-eq`.
-- **`queue_bound`**: a queue of at most 16 stays at most 16. Lemma `conn-queue-bound`, with
+- **`queue_bound`**: a queue of at most 32 stays at most 32. Lemma `conn-queue-bound`, with
   `enqueue-bound` and `drain-shrinks`.
 - **`progress`** shows the safety theorems are not vacuous. In ESTABLISHED, take a segment that
   has only the ACK bit, sits at exactly RCV.NXT, acknowledges nothing new, and carries 1 to 16384
@@ -259,7 +259,9 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
 
 - **Window and segment size.**
   - Fixed receive window 16384 (was 8192); window scaling is not supported. The window does not
-    shrink for queued data (the queue holds at most 16 segments, 16 × 1460 ≥ 16384).
+    shrink for queued data: the queue holds at most 32 segments, and 32 × 536 ≥ 16384, so a
+    window's worth of segments of our own MSS fits (at 16 segments, the tick tests showed
+    window-sized bursts overflowing the queue and needing timeouts).
   - Send MSS 536. The MSS option is written on SYN (1460) but ignored on input.
   - No congestion control (RFC 5681 slow start and congestion avoidance are not done: a sender
     sends up to the peer's window at once), no SACK, urgent data, PUSH handling, Nagle or
@@ -270,7 +272,7 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     ESTABLISHED and CLOSE-WAIT.
   - The send buffer is copied on update (O(n)).
 - **Receiving.**
-  - Reassembly queue of 16 segments. A segment is queued if it has data, no SYN/RST/FIN, starts
+  - Reassembly queue of 32 segments. A segment is queued if it has data, no SYN/RST/FIN, starts
     after RCV.NXT and within the window, and the queue has room; otherwise it is dropped (and
     answered with a duplicate ACK by the machine, as before). Queued segments are delivered
     through the machine's own `deliver` once RCV.NXT reaches them. A queued segment that RCV.NXT

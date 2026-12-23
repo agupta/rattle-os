@@ -33,7 +33,7 @@ The code is in `src/lib.rt`, `src/route.rt` (next hop, ARP cache, routing), `src
   - It starts with an empty ARP cache and no waiting packets.
   - It has 8 idle connection slots and no bound UDP ports.
   - `seed` picks the first local port (49152 + seed mod 16000) and the first ISN.
-  - Each slot's `tcp::Conn` has its own reassembly queue (`rq`, up to 16 segments).
+  - Each slot's `tcp::Conn` has its own reassembly queue (`rq`, up to 32 segments).
 - **`Stack::step(&mut self, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>`.** It appends
   the Ethernet frames to send to `out`. The inputs are:
   - `Frame(Vec<u8>)`: a received Ethernet frame. Any bytes are accepted.
