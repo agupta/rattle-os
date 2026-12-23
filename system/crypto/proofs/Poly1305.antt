@@ -1,0 +1,358 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Poly1305 ⦃this_target : ThisTarget⦄ where
+
+from Rattle.crypto.crate.needs use
+    poly1305-le_num-overflow_mul-m-goal, poly1305-le_num-overflow_add-m-goal, poly1305-le_num-loop-i-preserved-goal,
+    poly1305-add_block-returns-goal, poly1305-mul_reduce-overflow_add-e2-goal, poly1305-mul_reduce-returns-goal,
+    poly1305-finish-returns-goal, poly1305-mac-loop-i-preserved-goal, poly1305-mac-returns-goal
+from Rattle.crypto.specs.Poly1305 use le_bytes_to_num, le_bytes, clamp, accumulate, block_count16, P, msg_block, poly1305_mac
+from Rattle.crypto.specs.Limbs use limbs, Reduced, Loaded, Small
+from Rattle.crypto.crate.proofs.Chacha20 use read
+from RattleLanguage.Target use address_space
+from native.List use drop-take, take_of_length-le, take-length, drop-eq-get_or-cons
+from native.Nat use pow-suc, pow-le-pow_right, mul-le-mul_left, mul-le-mul_right, mul-lt-mul_of_pos_right
+from native.Bool use eqb-eq-true_iff, eqb-eq-false_iff
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- facts about the spec
+-- Powers are written out as numerals wherever `omega` has to read them:
+-- 2^44 = 17592186044416, 2^88 = 309485009821345068724781056, p = 2^130 - 5 =
+-- 1361129467683753853853498429727072845819, 2^128 = 340282366920938463463374607431768211456.
+
+pub le-append-one : (l : List ℕ) → le_bytes_to_num (l ++ [ 1 ]) ≡ le_bytes_to_num l + 256 ^ length l
+le-append-one [] = refl
+le-append-one (b ∷ rest) =
+    let ih = le-append-one rest in
+    let pw : 256 ^ suc (length rest) ≡ 256 ^ length rest * 256 = pow-suc 256 (length rest) in
+    omega (ih, pw)
+
+pub lt-mul : (a b A B : ℕ) → a < A → b < B → a * b < A * B
+lt-mul a b A B ha hb =
+    let one : a * b ≤ a * B = mul-le-mul_left a (omega hb) in
+    let two : a * B < A * B = mul-lt-mul_of_pos_right ha (omega hb) in
+    omega (one, two)
+
+pub P-is : P ≡ 1361129467683753853853498429727072845819
+P-is = refl
+
+-- (x + p k) mod p = x mod p
+pub mod-add-P : (x k : ℕ) → (x + 1361129467683753853853498429727072845819 * k) % 1361129467683753853853498429727072845819
+    ≡ x % 1361129467683753853853498429727072845819
+mod-add-P x k = omega
+
+pub mod-step-at : (q m n r : ℕ)
+    → ((1361129467683753853853498429727072845819 * q + m + n) * r) % 1361129467683753853853498429727072845819
+      ≡ (r * (m + n)) % 1361129467683753853853498429727072845819
+mod-step-at q m n r =
+    let e : (1361129467683753853853498429727072845819 * q + m + n) * r
+            ≡ r * (m + n) + 1361129467683753853853498429727072845819 * (q * r) = omega in
+    ap (λ y. y % 1361129467683753853853498429727072845819) e ∙ mod-add-P (r * (m + n)) (q * r)
+
+-- One step of the accumulator: ((h + n) r) mod p = (r ((h mod p) + n)) mod p.
+pub mod-step : (x n r : ℕ) → ((x + n) * r) % P ≡ (r * (x % P + n)) % P
+mod-step x n r =
+    let e : x ≡ 1361129467683753853853498429727072845819 * (x / 1361129467683753853853498429727072845819)
+            + x % 1361129467683753853853498429727072845819 = omega in
+    ap (λ y. ((y + n) * r) % 1361129467683753853853498429727072845819) e
+    ∙ mod-step-at (x / 1361129467683753853853498429727072845819) (x % 1361129467683753853853498429727072845819) n r
+
+-- The product of two numbers in limbs, with the parts at 2 ^ 132 and 2 ^ 176 folded down
+-- (2 ^ 132 = 4 p + 20, and 4 p = 5444517870735015415413993718908291383276).
+pub mul-limbs : (h0 h1 h2 r0 r1 r2 : ℕ)
+    → (h0 + h1 * 17592186044416 + h2 * 309485009821345068724781056) * (r0 + r1 * 17592186044416 + r2 * 309485009821345068724781056)
+      ≡ (h0 * r0 + h1 * (r2 * 20) + h2 * (r1 * 20)) + (h0 * r1 + h1 * r0 + h2 * (r2 * 20)) * 17592186044416
+        + (h0 * r2 + h1 * r1 + h2 * r0) * 309485009821345068724781056
+        + 5444517870735015415413993718908291383276 * (h1 * r2 + h2 * r1 + h2 * r2 * 17592186044416)
+mul-limbs h0 h1 h2 r0 r1 r2 = omega
+
+-- (top + 1) 256 ^ (k + 1) fits in 128 bits.
+pub room : (top k : ℕ) → top ≤ 1 → ((top ≡ 0) × (k ≤ 15)) ⊎ (k ≤ 14)
+    → (top + 1) * 256 ^ (k + 1) ≤ 340282366920938463463374607431768211456
+room top k small (inl way) =
+    let up : 256 ^ (k + 1) ≤ 256 ^ 16 = pow-le-pow_right {n = 256} (omega) {i = k + 1} {j = 16} (omega way.1) in
+    let c : 256 ^ 16 ≡ 340282366920938463463374607431768211456 = refl in
+    let z : (top + 1) * 256 ^ (k + 1) ≡ 1 * 256 ^ (k + 1) = ap (λ t. (t + 1) * 256 ^ (k + 1)) way.0 in
+    omega (up, c, z)
+room top k small (inr way) =
+    let up : 256 ^ (k + 1) ≤ 256 ^ 15 = pow-le-pow_right {n = 256} (omega) {i = k + 1} {j = 15} (omega way) in
+    let c : 256 ^ 15 ≡ 1329227995784915872903807060280344576 = refl in
+    let two : (top + 1) * 256 ^ (k + 1) ≤ 2 * 256 ^ (k + 1) = mul-le-mul_right (256 ^ (k + 1)) (omega small) in
+    omega (up, c, two)
+
+-- ---- le_num
+
+pub poly1305-le_num-overflow_mul-m {𝓁} : poly1305-le_num-overflow_mul-m-goal {𝓁}
+poly1305-le_num-overflow_mul-m known =
+    let inv = known.loop-i.invariant in
+    let len = length known.args.b.now in
+    let k = len - known.loop-i.i in
+    let y = 256 ^ k in
+    let pw : 256 ^ (k + 1) ≡ y * 256 = ap (λ e. 256 ^ e) (let s : k + 1 ≡ suc k = omega in s) ∙ pow-suc 256 k in
+    let fits = room known.args.top k known.requires.1
+        (elim known.requires.2 [ inl z ↦ inl (z, omega (known.requires.0, known.loop-i-test.is)) | inr l ↦ inr (omega (l, known.loop-i-test.is)) ]) in
+    let below : known.loop-i.m < (known.args.top + 1) * y = inv.2 in
+    let tp1 : (known.args.top + 1) * 256 ^ (k + 1) ≡ (known.args.top + 1) * (y * 256) = ap (λ z. (known.args.top + 1) * z) pw in
+    let c : 2 ^ 128 ≡ 340282366920938463463374607431768211456 = refl in
+    rw c (omega (tp1, fits, below))
+
+pub poly1305-le_num-overflow_add-m {𝓁} : poly1305-le_num-overflow_add-m-goal {𝓁}
+poly1305-le_num-overflow_add-m known =
+    let inv = known.loop-i.invariant in
+    let len = length known.args.b.now in
+    let k = len - known.loop-i.i in
+    let y = 256 ^ k in
+    let pw : 256 ^ (k + 1) ≡ y * 256 = ap (λ e. 256 ^ e) (let s : k + 1 ≡ suc k = omega in s) ∙ pow-suc 256 k in
+    let fits = room known.args.top k known.requires.1
+        (elim known.requires.2 [ inl z ↦ inl (z, omega (known.requires.0, known.loop-i-test.is)) | inr l ↦ inr (omega (l, known.loop-i-test.is)) ]) in
+    let below : known.loop-i.m < (known.args.top + 1) * y = inv.2 in
+    let tp1 : (known.args.top + 1) * 256 ^ (k + 1) ≡ (known.args.top + 1) * (y * 256) = ap (λ z. (known.args.top + 1) * z) pw in
+    let byte : known.element-b.value < 256 = known.ranges-b.value in
+    let c : 2 ^ 128 ≡ 340282366920938463463374607431768211456 = refl in
+    rw c (omega (tp1, fits, below, byte))
+
+pub poly1305-le_num-loop-i-preserved {𝓁} : poly1305-le_num-loop-i-preserved-goal {𝓁}
+poly1305-le_num-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let b = known.args.b.now in
+    let top = known.args.top in
+    let i = known.loop-i.i in
+    let j = known.i.result in
+    let ji : j ≡ i - 1 = known.i.is in
+    let lt : j < length b = omega (ji, inv.0, known.loop-i-test.is) in
+    let byte : get_or b j 0 ≡ known.element-b.value = read b j known.element-b.is lt in
+    let cons : drop j b ≡ get_or b j 0 ∷ drop (suc j) b = drop-eq-get_or-cons b j 0 lt in
+    let sj : suc j ≡ i = omega (ji, known.loop-i-test.is) in
+    let le_j : le_bytes_to_num (drop j b) ≡ known.element-b.value + 256 * le_bytes_to_num (drop i b) =
+        ap le_bytes_to_num cons ∙ ap (λ v. v + 256 * le_bytes_to_num (drop (suc j) b)) byte
+        ∙ ap (λ n. known.element-b.value + 256 * le_bytes_to_num (drop n b)) sj in
+    let k = length b - i in
+    let kj : length b - j ≡ suc k = omega (ji, inv.0, known.loop-i-test.is) in
+    let pw : 256 ^ (length b - j) ≡ 256 ^ k * 256 = ap (λ e. 256 ^ e) kj ∙ pow-suc 256 k in
+    let m1 : known.m.result ≡ known.loop-i.m * 256 + known.element-b.value = known.m.is in
+    let tp : top * 256 ^ (length b - j) ≡ top * (256 ^ k * 256) = ap (λ y. top * y) pw in
+    let tp1 : (top + 1) * 256 ^ (length b - j) ≡ (top + 1) * (256 ^ k * 256) = ap (λ y. (top + 1) * y) pw in
+    let v : known.m.result ≡ le_bytes_to_num (drop j b) + top * 256 ^ (length b - j) =
+        omega (m1, inv.1, le_j, tp) in
+    let bound : known.m.result < (top + 1) * 256 ^ (length b - j) = omega (m1, inv.2, tp1, known.ranges-b.value) in
+    (omega (lt), v, bound)
+
+-- ---- add_block
+
+pub poly1305-add_block-returns {𝓁} : poly1305-add_block-returns-goal {𝓁}
+poly1305-add_block-returns known =
+    let h = known.args.h in
+    let b = known.args.block.now in
+    let m = known.le_num-m.result in
+    let req = known.requires in
+    let len : known.len.result ≡ length b = known.len.ensures.value in
+    let one = le-append-one b in
+    let mv = known.le_num-m.ensures.value in
+    let mr : m < 340282366920938463463374607431768211456 = known.le_num-m.range in
+    let cases : ((known.if-full.value ≡ 0) × (known.if-full-2.top ≡ 1099511627776) × (length b ≡ 16))
+            ⊎ ((known.if-full.value ≡ 1) × (known.if-full-2.top ≡ 0) × (length b < 16)) =
+        elim known.if-full.branch [
+          inl w1 ↦ elim known.if-full-2.branch [
+              inl w2 ↦ inl (w1.value-is, w2.top-is,
+                  sym len ∙ (eqb-eq-true_iff known.len.result 16).0 (sym known.full.is ∙ w1.if-full.is))
+            | inr w2 ↦ absurd (grind_qf only (w1.if-full.is, w2.if-full-2.is)) ]
+        | inr w1 ↦ elim known.if-full-2.branch [
+              inl w2 ↦ absurd (grind_qf only (w1.if-full.is, w2.if-full-2.is))
+            | inr w2 ↦ inr (w1.value-is, w2.top-is,
+                  let ne : known.len.result ≢ 16 = (eqb-eq-false_iff known.len.result 16).0 (sym known.full.is ∙ w1.if-full.is) in
+                  omega (ne, len, req.0)) ] ] in
+    elim cases [
+      inl c ↦
+        let pw : 256 ^ length b ≡ 340282366920938463463374607431768211456 = ap (λ e. 256 ^ e) c.2 in
+        let t0 : known.if-full.value * 256 ^ length b ≡ 0 * 256 ^ length b = ap (λ t. t * 256 ^ length b) c.0 in
+        (omega (mv, t0, c.1, one, pw), omega (req.1, mr, c.1))
+    | inr c ↦
+        let t1 : known.if-full.value * 256 ^ length b ≡ 1 * 256 ^ length b = ap (λ t. t * 256 ^ length b) c.0 in
+        (omega (mv, t1, c.1, one), omega (req.1, mr, c.1)) ]
+
+-- ---- mul_reduce
+
+-- Bounds of the nine products, from the bounds of the limbs.
+pub product-bounds : (h0 h1 h2 r0 r1 r2 s1 s2 : ℕ)
+    → h0 < 35184372088832 → h1 < 70368744177664 → h2 < 8796093022208
+    → r0 < 17592186044416 → r1 < 17592186044416 → r2 < 1099511627776
+    → s1 ≡ r1 * 20 → s2 ≡ r2 * 20
+    → (h0 * r0 + h1 * s2 + h2 * s1 < 9903520314283042199192993792)
+      × (h0 * r1 + h1 * r0 + h2 * s2 < 9903520314283042199192993792)
+      × (h0 * r2 + h1 * r1 + h2 * r0 < 9903520314283042199192993792)
+product-bounds h0 h1 h2 r0 r1 r2 s1 s2 b0 b1 b2 c0 c1 c2 e1 e2 =
+    let s1b : s1 < 562949953421312 = omega in
+    let s2b : s2 < 35184372088832 = omega in
+    let p00 = lt-mul h0 r0 35184372088832 17592186044416 b0 c0 in
+    let p12 = lt-mul h1 s2 70368744177664 35184372088832 b1 s2b in
+    let p21 = lt-mul h2 s1 8796093022208 562949953421312 b2 s1b in
+    let p01 = lt-mul h0 r1 35184372088832 17592186044416 b0 c1 in
+    let p10 = lt-mul h1 r0 70368744177664 17592186044416 b1 c0 in
+    let p22 = lt-mul h2 s2 8796093022208 35184372088832 b2 s2b in
+    let p02 = lt-mul h0 r2 35184372088832 1099511627776 b0 c2 in
+    let p11 = lt-mul h1 r1 70368744177664 17592186044416 b1 c1 in
+    let p20 = lt-mul h2 r0 8796093022208 17592186044416 b2 c0 in
+    (omega only (p00, p12, p21), omega only (p01, p10, p22), omega only (p02, p11, p20))
+
+pub poly1305-mul_reduce-overflow_add-e2 {𝓁} : poly1305-mul_reduce-overflow_add-e2-goal {𝓁}
+poly1305-mul_reduce-overflow_add-e2 known =
+    let h = known.args.h in
+    let r = known.args.r in
+    let hb = known.requires.0 in
+    let rb = known.requires.1 in
+    let pb = product-bounds h.0 h.1 h.2 r.0 r.1 r.2 known.s1.result known.s2.result
+        hb.0 hb.1 hb.2 rb.0 rb.1 rb.2 known.s1.is known.s2.is in
+    let c : 2 ^ 128 ≡ 340282366920938463463374607431768211456 = refl in
+    rw c (omega only (known.d0.is, known.d1.is, known.d2.is, known.c0.is, known.e1.is, known.c1.is, pb))
+
+pub poly1305-mul_reduce-returns {𝓁} : poly1305-mul_reduce-returns-goal {𝓁}
+poly1305-mul_reduce-returns known =
+    let h = known.args.h in
+    let r = known.args.r in
+    let hb = known.requires.0 in
+    let rb = known.requires.1 in
+    let pb = product-bounds h.0 h.1 h.2 r.0 r.1 r.2 known.s1.result known.s2.result
+        hb.0 hb.1 hb.2 rb.0 rb.1 rb.2 known.s1.is known.s2.is in
+    let e2b : known.e2.result < 19807040628566084398385987584 =
+        omega only (known.d0.is, known.d1.is, known.d2.is, known.c0.is, known.e1.is, known.c1.is, known.e2.is, pb) in
+    let K = h.1 * r.2 + h.2 * r.1 + h.2 * r.2 * 17592186044416 in
+    let d0 = known.d0.result in
+    let d1 = known.d1.result in
+    let d2 = known.d2.result in
+    let prod : (h.0 + h.1 * 17592186044416 + h.2 * 309485009821345068724781056)
+            * (r.0 + r.1 * 17592186044416 + r.2 * 309485009821345068724781056) ≡ d0 + d1 * 17592186044416 + d2 * 309485009821345068724781056
+            + 5444517870735015415413993718908291383276 * K =
+        let m = mul-limbs h.0 h.1 h.2 r.0 r.1 r.2 in
+        let s1 = known.s1.result in
+        let s2 = known.s2.result in
+        let d0' : d0 ≡ h.0 * r.0 + h.1 * (r.2 * 20) + h.2 * (r.1 * 20) =
+            known.d0.is ∙ ap (λ x. h.0 * r.0 + h.1 * x + h.2 * s1) known.s2.is
+            ∙ ap (λ y. h.0 * r.0 + h.1 * (r.2 * 20) + h.2 * y) known.s1.is in
+        let d1' : d1 ≡ h.0 * r.1 + h.1 * r.0 + h.2 * (r.2 * 20) =
+            known.d1.is ∙ ap (λ x. h.0 * r.1 + h.1 * r.0 + h.2 * x) known.s2.is in
+        omega only (m, d0', d1', known.d2.is) in
+    let out0 = known.f0.result % 17592186044416 in
+    let out1 = known.e1.result % 17592186044416 + known.c3.result in
+    let out2 = known.e2.result % 4398046511104 in
+    let c0 : known.c0.result ≡ d0 / 17592186044416 = known.c0.is in
+    let c1 : known.c1.result ≡ known.e1.result / 17592186044416 = known.c1.is in
+    let c2 : known.c2.result ≡ known.e2.result / 4398046511104 = known.c2.is in
+    let c3 : known.c3.result ≡ known.f0.result / 17592186044416 = known.c3.is in
+    let carry : d0 + d1 * 17592186044416 + d2 * 309485009821345068724781056
+            ≡ (out0 + out1 * 17592186044416 + out2 * 309485009821345068724781056)
+              + 1361129467683753853853498429727072845819 * known.c2.result =
+        omega only (c0, known.e1.is, c1, known.e2.is, c2, known.f0.is, c3) in
+    let whole : (h.0 + h.1 * 17592186044416 + h.2 * 309485009821345068724781056)
+            * (r.0 + r.1 * 17592186044416 + r.2 * 309485009821345068724781056) ≡ (out0 + out1 * 17592186044416 + out2 * 309485009821345068724781056)
+            + 1361129467683753853853498429727072845819 * (known.c2.result + 4 * K) =
+        omega only (prod, carry) in
+    let value : (out0 + out1 * 17592186044416 + out2 * 309485009821345068724781056) % P ≡ (limbs h * limbs r) % P =
+        sym (ap (λ y. y % 1361129467683753853853498429727072845819) whole
+            ∙ mod-add-P (out0 + out1 * 17592186044416 + out2 * 309485009821345068724781056) (known.c2.result + 4 * K)) in
+    (value, (omega, omega only (c3, known.f0.is, c2, e2b), omega))
+
+-- ---- finish
+
+pub poly1305-finish-returns {𝓁} : poly1305-finish-returns-goal {𝓁}
+poly1305-finish-returns known =
+    let h = known.args.h in
+    let req = known.requires in
+    let w : known.wrapping_add.result ≡ (known.low.result + known.args.s) % 340282366920938463463374607431768211456 =
+        known.wrapping_add.ensures.value in
+    let k2 : known.k2.result ≡ h.2 + h.1 / 17592186044416 = known.k2.is in
+    let g1 : known.g1.result ≡ known.k1.result + known.g0.result / 17592186044416 = known.g1.is in
+    let g2 : known.g2.result ≡ known.k2.result + known.g1.result / 17592186044416 = known.g2.is in
+    let lowv : known.low.result ≡ ((h.0 + h.1 * 17592186044416 + h.2 * 309485009821345068724781056) % 1361129467683753853853498429727072845819) % 340282366920938463463374607431768211456 =
+        elim known.if-g2-ge4398046511104.branch [
+          inl way ↦ omega only (req, known.k1.is, k2, known.g0.is, g1, g2,
+              way.if-g2-ge4398046511104.is, way.value-field-0-is, way.value-field-1-is, way.value-field-2-is, known.low.is)
+        | inr way ↦ omega only (req, known.k1.is, k2, known.g0.is, g1, g2,
+              way.if-g2-ge4398046511104.is, way.value-field-0-is, way.value-field-1-is, way.value-field-2-is, known.low.is) ] in
+    let goal : known.wrapping_add.result
+            ≡ ((h.0 + h.1 * 17592186044416 + h.2 * 309485009821345068724781056) % 1361129467683753853853498429727072845819 + known.args.s) % 340282366920938463463374607431768211456 =
+        omega only (w, lowv) in
+    goal
+
+-- ---- poly1305_mac
+
+-- Block i of the message as the code slices it.
+pub slice16 : (msg : List ℕ) (s e : ℕ) → s ≤ length msg
+    → ((e ≡ length msg) × (length msg - s < 16)) ⊎ ((e ≡ s + 16) × (16 ≤ length msg - s))
+    → drop s (take e msg) ≡ take 16 (drop s msg)
+slice16 msg s e within (inl way) =
+    let rest : length (drop s msg) ≡ length msg - s = grind (lengths) in
+    drop-take s e msg
+    ∙ ap (λ m. take (m - s) (drop s msg)) way.0
+    ∙ take_of_length-le (drop s msg) {i = length msg - s} (omega (rest))
+    ∙ sym (take_of_length-le (drop s msg) {i = 16} (omega (rest, way.1)))
+slice16 msg s e within (inr way) =
+    drop-take s e msg ∙ ap (λ m. take (m - s) (drop s msg)) way.0
+    ∙ ap (λ m. take m (drop s msg)) (let d : s + 16 - s ≡ 16 = omega in d)
+
+pub poly1305-mac-loop-i-preserved {𝓁} : poly1305-mac-loop-i-preserved-goal {𝓁}
+poly1305-mac-loop-i-preserved known =
+    let i = known.loop-i.i in
+    let msg = known.args.msg.now in
+    let R = clamp (le_bytes_to_num (take 16 known.args.key.now)) in
+    let inv = known.loop-i.invariant in
+    let len3 : known.len-3.result ≡ length msg = known.len-3.ensures.value in
+    let s = known.start.result in
+    let total : known.count.result ≡ (length msg + 15) / 16 = inv.1 in
+    let below : s ≤ length msg = omega (known.start.is, known.loop-i-test.is, total) in
+    let cases : ((known.if-len-lt16.end ≡ length msg) × (length msg - s < 16))
+            ⊎ ((known.if-len-lt16.end ≡ s + 16) × (16 ≤ length msg - s)) =
+        elim known.if-len-lt16.branch [
+          inl way ↦ inl (way.end-is ∙ way.len-end.ensures.value, omega (way.if-len-lt16.is, len3))
+        | inr way ↦ inr (way.end-is ∙ way.end.is, omega (way.if-len-lt16.is, len3)) ] in
+    let blk : known.index-3.result.now ≡ msg_block msg i =
+        known.index-3.ensures.value
+        ∙ slice16 msg s known.if-len-lt16.end below cases
+        ∙ ap (λ m. take 16 (drop m msg)) known.start.is in
+    let n = le_bytes_to_num (msg_block msg i ++ [ 1 ]) in
+    let added : limbs known.add_block.result ≡ limbs known.loop-i.h + n =
+        known.add_block.ensures.value.0 ∙ ap (λ l. limbs known.loop-i.h + le_bytes_to_num (l ++ [ 1 ])) blk in
+    let mr = known.mul_reduce-h.ensures.value in
+    let rl : ℕ × ℕ × ℕ = (known.r.result % 17592186044416, known.r.result / 17592186044416 % 17592186044416, known.r.result / 309485009821345068724781056) in
+    let rv : limbs rl ≡ R = inv.2 in
+    let acc : limbs known.mul_reduce-h.result % P ≡ accumulate (suc i) R msg =
+        mr.0
+        ∙ ap (λ x. (x * limbs rl) % P) added
+        ∙ ap (λ y. ((limbs known.loop-i.h + n) * y) % P) rv
+        ∙ mod-step (limbs known.loop-i.h) n R
+        ∙ ap (λ a. (R * (a + n)) % P) inv.5 in
+    let one : suc i ≡ i + 1 = omega in
+    let next : (i + 1) % address_space known.target ≡ i + 1 =
+        ap (λ a. (i + 1) % a) known.wide_words.address_space
+        ∙ (let small : (i + 1) % 2 ^ 64 ≡ i + 1 =
+            omega (known.loop-i-test.is, known.count.range, known.wide_words.address_space) in small) in
+    rw next (omega (known.loop-i-test.is), inv.1, inv.2, inv.3, mr.1, acc ∙ ap (λ k. accumulate k R msg) one)
+
+pub poly1305-mac-returns {𝓁} : poly1305-mac-returns-goal {𝓁}
+unfolding poly1305_mac
+poly1305-mac-returns known =
+    let msg = known.args.msg.now in
+    let key = known.args.key.now in
+    let R = clamp (le_bytes_to_num (take 16 key)) in
+    let inv = known.loop-i.invariant in
+    let done : known.loop-i.i ≡ known.count.result = omega (known.loop-i-test.is, known.loop-i.is-between) in
+    let a : limbs known.loop-i.h % P ≡ accumulate (block_count16 (length msg)) R msg =
+        inv.5 ∙ ap (λ k. accumulate k R msg) (done ∙ inv.1) in
+    let sk : known.index-2.result.now ≡ take 16 (drop 16 key) = known.index-2.ensures.value ∙ drop-take 16 32 key in
+    let sv : known.le_num-s.result ≡ le_bytes_to_num (take 16 (drop 16 key)) =
+        known.le_num-s.ensures.value ∙ ap (λ l. le_bytes_to_num l + 0 * 256 ^ length l) sk ∙ omega in
+    let t : known.finish.result ≡ (accumulate (block_count16 (length msg)) R msg + le_bytes_to_num (take 16 (drop 16 key))) % 2 ^ 128 =
+        known.finish.ensures.value ∙ ap (λ x. (x + known.le_num-s.result) % 2 ^ 128) a
+        ∙ ap (λ y. (accumulate (block_count16 (length msg)) R msg + y) % 2 ^ 128) sv in
+    known.tag_bytes.ensures.value ∙ ap (λ x. le_bytes 16 x) t
+

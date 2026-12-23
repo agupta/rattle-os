@@ -1,0 +1,191 @@
+//! X25519 (RFC 7748 section 5). `specs/X25519.antt` is the definition, the RFC's ladder over ℕ modulo
+//! p = 2^255 - 19. The code holds an element of GF(p) as five limbs of 51 bits (`specs/Limbs.antt`), each
+//! in a u128. Not constant-time.
+
+use crate::bytes::push_all;
+use crate::poly1305::{le_num, tag_bytes};
+
+type Fe = (u128, u128, u128, u128, u128);
+
+/// f + g, limb by limb.
+fn fe_add(f: Fe, g: Fe) -> Fe
+    requires { specs.Tight f × specs.Tight g }
+    ensures { (specs.elem result ≡ specs.fadd (specs.elem f) (specs.elem g)) × specs.Loose result }
+{
+    (f.0 + g.0, f.1 + g.1, f.2 + g.2, f.3 + g.3, f.4 + g.4)
+}
+
+/// f + 4p - g, limb by limb; 4p is (2^53 - 76, 2^53 - 4, 2^53 - 4, 2^53 - 4, 2^53 - 4) in limbs.
+fn fe_sub(f: Fe, g: Fe) -> Fe
+    requires { specs.Tight f × specs.Tight g }
+    ensures { (specs.elem result ≡ specs.fsub (specs.elem f) (specs.elem g)) × specs.Loose result }
+{
+    (f.0 + 9007199254740916 - g.0, f.1 + 9007199254740988 - g.1, f.2 + 9007199254740988 - g.2,
+     f.3 + 9007199254740988 - g.3, f.4 + 9007199254740988 - g.4)
+}
+
+/// f * g. The parts at 2^255 and above come down multiplied by 19, as 2^255 = p + 19.
+fn fe_mul(f: Fe, g: Fe) -> Fe
+    requires { specs.Loose f × specs.Loose g }
+    ensures { (specs.elem result ≡ specs.fmul (specs.elem f) (specs.elem g)) × specs.Tight result }
+{
+    let d0 = f.0 * g.0 + (f.1 * g.4 + f.2 * g.3 + f.3 * g.2 + f.4 * g.1) * 19;
+    let d1 = f.0 * g.1 + f.1 * g.0 + (f.2 * g.4 + f.3 * g.3 + f.4 * g.2) * 19;
+    let d2 = f.0 * g.2 + f.1 * g.1 + f.2 * g.0 + (f.3 * g.4 + f.4 * g.3) * 19;
+    let d3 = f.0 * g.3 + f.1 * g.2 + f.2 * g.1 + f.3 * g.0 + (f.4 * g.4) * 19;
+    let d4 = f.0 * g.4 + f.1 * g.3 + f.2 * g.2 + f.3 * g.1 + f.4 * g.0;
+    let c0 = d0 / 0x8_0000_0000_0000;
+    let e1 = d1 + c0;
+    let c1 = e1 / 0x8_0000_0000_0000;
+    let e2 = d2 + c1;
+    let c2 = e2 / 0x8_0000_0000_0000;
+    let e3 = d3 + c2;
+    let c3 = e3 / 0x8_0000_0000_0000;
+    let e4 = d4 + c3;
+    let c4 = e4 / 0x8_0000_0000_0000;
+    let h0 = d0 % 0x8_0000_0000_0000 + c4 * 19;
+    let c5 = h0 / 0x8_0000_0000_0000;
+    (h0 % 0x8_0000_0000_0000, e1 % 0x8_0000_0000_0000 + c5, e2 % 0x8_0000_0000_0000,
+     e3 % 0x8_0000_0000_0000, e4 % 0x8_0000_0000_0000)
+}
+
+/// cswap of the RFC: (b, a) if swap is 1, else (a, b).
+fn fe_cswap(swap: u128, a: Fe, b: Fe) -> (Fe, Fe)
+    requires { specs.Tight a × specs.Tight b }
+    ensures {
+        (specs.elem result.0 ≡ (specs.cswap swap (specs.elem a) (specs.elem b)).0)
+        × (specs.elem result.1 ≡ (specs.cswap swap (specs.elem a) (specs.elem b)).1)
+        × specs.Tight result.0 × specs.Tight result.1
+    }
+{
+    if swap == 1 { (b, a) } else { (a, b) }
+}
+
+/// z^(p - 2), by squaring and multiplying along the bits of p - 2 from the top.
+fn fe_invert(z: Fe) -> Fe
+    requires { specs.Tight z }
+    ensures { (specs.elem result ≡ (specs.elem z ^ (specs.P25519 - 2)) % specs.P25519) × specs.Tight result }
+{
+    let mut acc: Fe = (1, 0, 0, 0, 0);
+    for j in 0..255usize {
+        acc = fe_mul(acc, acc);
+        if j == 250 {
+        } else if j == 252 {
+        } else {
+            acc = fe_mul(acc, z);
+        }
+    }
+    acc
+}
+
+/// The number below p that f stands for, as its low and high 128 bits.
+fn fe_freeze(h: Fe) -> (u128, u128)
+    requires { specs.Tight h }
+    ensures {
+        (result.0 + result.1 * 340282366920938463463374607431768211456 ≡ specs.elem h)
+        × (result.0 < 340282366920938463463374607431768211456)
+        × (result.1 < 340282366920938463463374607431768211456)
+    }
+{
+    // Carry once: limbs below 2^51 but the first, which is below 2^51 + 38. The value is below 2p.
+    let a0 = h.0 % 0x8_0000_0000_0000;
+    let t1 = h.1 + h.0 / 0x8_0000_0000_0000;
+    let a1 = t1 % 0x8_0000_0000_0000;
+    let t2 = h.2 + t1 / 0x8_0000_0000_0000;
+    let a2 = t2 % 0x8_0000_0000_0000;
+    let t3 = h.3 + t2 / 0x8_0000_0000_0000;
+    let a3 = t3 % 0x8_0000_0000_0000;
+    let t4 = h.4 + t3 / 0x8_0000_0000_0000;
+    let a4 = t4 % 0x8_0000_0000_0000;
+    let b0 = a0 + (t4 / 0x8_0000_0000_0000) * 19;
+    // Carry the first limb along: all limbs below 2^51, but the last may reach 2^51.
+    let n0 = b0 % 0x8_0000_0000_0000;
+    let m1 = a1 + b0 / 0x8_0000_0000_0000;
+    let n1 = m1 % 0x8_0000_0000_0000;
+    let m2 = a2 + m1 / 0x8_0000_0000_0000;
+    let n2 = m2 % 0x8_0000_0000_0000;
+    let m3 = a3 + m2 / 0x8_0000_0000_0000;
+    let n3 = m3 % 0x8_0000_0000_0000;
+    let n4 = a4 + m3 / 0x8_0000_0000_0000;
+    // Add 19: the value reaches 2^255 exactly when it is at least p, and then subtract p.
+    let g0 = n0 + 19;
+    let g1 = n1 + g0 / 0x8_0000_0000_0000;
+    let g2 = n2 + g1 / 0x8_0000_0000_0000;
+    let g3 = n3 + g2 / 0x8_0000_0000_0000;
+    let g4 = n4 + g3 / 0x8_0000_0000_0000;
+    let (o0, o1, o2, o3, o4) = if g4 >= 0x8_0000_0000_0000 {
+        (g0 % 0x8_0000_0000_0000, g1 % 0x8_0000_0000_0000, g2 % 0x8_0000_0000_0000, g3 % 0x8_0000_0000_0000,
+         g4 - 0x8_0000_0000_0000)
+    } else {
+        (n0, n1, n2, n3, n4)
+    };
+    let lo = o0 + o1 * 0x8_0000_0000_0000 + (o2 % 0x400_0000) * 0x40_0000_0000_0000_0000_0000_0000;
+    let hi = o2 / 0x400_0000 + o3 * 0x200_0000 + o4 * 0x1000_0000_0000_0000_0000;
+    (lo, hi)
+}
+
+/// The limbs of lo + hi * 2^128.
+fn fe_load(lo: u128, hi: u128) -> Fe
+    ensures { (specs.value5 result ≡ lo + hi * 340282366920938463463374607431768211456) × specs.Tight result }
+{
+    (lo % 0x8_0000_0000_0000, (lo / 0x8_0000_0000_0000) % 0x8_0000_0000_0000,
+     lo / 0x40_0000_0000_0000_0000_0000_0000 + (hi % 0x200_0000) * 0x400_0000,
+     (hi / 0x200_0000) % 0x8_0000_0000_0000, hi / 0x1000_0000_0000_0000_0000)
+}
+
+/// X25519(k, u) of RFC 7748 section 5: the scalar k times the point with u-coordinate u, both 32 bytes.
+pub fn x25519(k: &[u8; 32], u: &[u8; 32]) -> Vec<u8>
+    ensures { result ≡ specs.x25519 k.now u.now }
+{
+    let mut kl = *k;
+    kl[0] = kl[0] & 248;
+    kl[31] = kl[31] & 127;
+    kl[31] = kl[31] | 64;
+    let klo = le_num(&kl[0..16], 0);
+    let khi = le_num(&kl[16..32], 0);
+    let mut ul = *u;
+    ul[31] = ul[31] & 127;
+    let ulo = le_num(&ul[0..16], 0);
+    let uhi = le_num(&ul[16..32], 0);
+    let x1 = fe_load(ulo, uhi);
+    let mut x2: Fe = (1, 0, 0, 0, 0);
+    let mut z2: Fe = (0, 0, 0, 0, 0);
+    let mut x3 = x1;
+    let mut z3: Fe = (1, 0, 0, 0, 0);
+    let mut swap: u128 = 0;
+    for j in 0..255usize {
+        let t = 254 - j;
+        let k_t = if t >= 128 { (khi >> (t - 128)) % 2 } else { (klo >> t) % 2 };
+        swap = swap ^ k_t;
+        let xs = fe_cswap(swap, x2, x3);
+        let zs = fe_cswap(swap, z2, z3);
+        swap = k_t;
+        let a = fe_add(xs.0, zs.0);
+        let aa = fe_mul(a, a);
+        let b = fe_sub(xs.0, zs.0);
+        let bb = fe_mul(b, b);
+        let e = fe_sub(aa, bb);
+        let c = fe_add(xs.1, zs.1);
+        let d = fe_sub(xs.1, zs.1);
+        let da = fe_mul(d, a);
+        let cb = fe_mul(c, b);
+        let sum = fe_add(da, cb);
+        let diff = fe_sub(da, cb);
+        let diff2 = fe_mul(diff, diff);
+        let a24e = fe_mul((121665, 0, 0, 0, 0), e);
+        let inner = fe_add(aa, a24e);
+        x3 = fe_mul(sum, sum);
+        z3 = fe_mul(x1, diff2);
+        x2 = fe_mul(aa, bb);
+        z2 = fe_mul(e, inner);
+    }
+    let xs = fe_cswap(swap, x2, x3);
+    let zs = fe_cswap(swap, z2, z3);
+    let zinv = fe_invert(zs.0);
+    let r = fe_mul(xs.0, zinv);
+    let halves = fe_freeze(r);
+    let mut out = tag_bytes(halves.0);
+    let high = tag_bytes(halves.1);
+    push_all(&mut out, &high);
+    out
+}
