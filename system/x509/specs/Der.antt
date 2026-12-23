@@ -1,0 +1,185 @@
+-- The DER reader (ITU-T X.690, sections 8 and 10), as functions on the bytes of a buffer.
+--
+-- An element is read at offset `at` inside a parent that ends at `lim` (exclusive); nothing at or
+-- beyond `lim` is read, and the element must end at or before `lim`. Every function below reads
+-- bytes with `byte b i` only for `i < lim`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.x509.types use Tlv
+
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte b i = get_or b i 0
+
+-- ---- Length octets (X.690 8.1.3, DER 10.1)
+--
+-- At offset `i`: the content length and where the contents begin. The short form is one octet
+-- below 128. The long form is 0x80 + k followed by k octets, big-endian; DER asks for the fewest
+-- octets, so k = 1 needs a value of at least 128 and k > 1 a first octet other than 0. The
+-- indefinite form (0x80) is refused, and so are lengths of more than 3 octets (16 MiB and up),
+-- which no certificate needs.
+abbrev pub length_at : List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+length_at b i lim =
+    cond (leb lim i) None
+    (cond (ltb (byte b i) 128) (Some (byte b i, i + 1))
+    (cond (eqb (byte b i) 129)
+        (cond (leb lim (i + 1)) None
+        (cond (ltb (byte b (i + 1)) 128) None
+            (Some (byte b (i + 1), i + 2))))
+    (cond (eqb (byte b i) 130)
+        (cond (leb lim (i + 2)) None
+        (cond (eqb (byte b (i + 1)) 0) None
+            (Some (byte b (i + 1) * 256 + byte b (i + 2), i + 3))))
+    (cond (eqb (byte b i) 131)
+        (cond (leb lim (i + 3)) None
+        (cond (eqb (byte b (i + 1)) 0) None
+            (Some (byte b (i + 1) * 65536 + byte b (i + 2) * 256 + byte b (i + 3), i + 4))))
+    None))))
+
+-- ---- An element (X.690 8.1.1, 8.1.2)
+--
+-- The identifier octet, the length, the contents. Only the low-tag-number form is accepted
+-- (tag number below 31 in the low five bits); every tag that X.509 uses has that form. The
+-- contents must end at or before `lim`.
+abbrev pub tlv_of : ℕ → ℕ → ℕ → Option (ℕ × ℕ) → Option Tlv
+tlv_of tag at lim None = None
+tlv_of tag at lim (Some ls) =
+    cond (ltb (lim - ls.1) ls.0) None (Some (record { tag = tag; at = at; start = ls.1; len = ls.0 }))
+
+abbrev pub tlv : List ℕ → ℕ → ℕ → Option Tlv
+tlv b at lim =
+    cond (leb lim at) None
+    (cond (eqb (byte b at % 32) 31) None
+    (tlv_of (byte b at) at lim (length_at b (at + 1) lim)))
+
+-- The element at `at`, if its identifier octet is `tag`.
+abbrev pub tagged : ℕ → Option Tlv → Option Tlv
+tagged tag None = None
+tagged tag (Some t) = cond (eqb t.tag tag) (Some t) None
+
+abbrev pub expect : List ℕ → ℕ → ℕ → ℕ → Option Tlv
+expect b at lim tag = tagged tag (tlv b at lim)
+
+-- Where an element ends; its contents; the whole element (identifier, length and contents).
+abbrev pub next : Tlv → ℕ
+next t = t.start + t.len
+
+-- The bytes from offset `lo` up to (not including) `hi`.
+abbrev pub slice : List ℕ → ℕ → ℕ → List ℕ
+slice b lo hi = drop lo (take hi b)
+
+abbrev pub contents : List ℕ → Tlv → List ℕ
+contents b t = slice b t.start (t.start + t.len)
+
+abbrev pub whole : List ℕ → Tlv → List ℕ
+whole b t = slice b t.at (t.start + t.len)
+
+-- An element lies inside the region [lo, lim) of its parent.
+abbrev pub Inside : ℕ → ℕ → Tlv → Type 0
+Inside lo lim t = (lo ≤ t.at) × (t.at < t.start) × (t.start + t.len ≤ lim)
+
+-- ---- Primitive types. Each takes an element `t` already read; the tag is checked by the caller.
+
+-- BOOLEAN (8.2, DER 11.1): one octet, 0x00 or 0xFF. Every BOOLEAN in a certificate has DEFAULT
+-- FALSE, and DER (11.5) forbids encoding a default, so the only acceptable one is TRUE.
+abbrev pub is_true : List ℕ → Tlv → Bool
+is_true b t = eqb t.len 1 && eqb (byte b t.start) 255
+
+-- INTEGER (8.3): at least one octet, and the first nine bits are not all zero or all one (the
+-- fewest octets, 8.3.2).
+abbrev pub int_ok : List ℕ → Tlv → Bool
+int_ok b t =
+    leb 1 t.len
+    && (eqb t.len 1
+        || (not (eqb (byte b t.start) 0 && ltb (byte b (t.start + 1)) 128)
+            && not (eqb (byte b t.start) 255 && leb 128 (byte b (t.start + 1)))))
+
+-- A positive INTEGER: minimal, sign bit clear, not zero.
+abbrev pub positive : List ℕ → Tlv → Bool
+positive b t = int_ok b t && ltb (byte b t.start) 128 && not (eqb t.len 1 && eqb (byte b t.start) 0)
+
+-- The magnitude of a positive INTEGER: its contents without the leading 0x00 that a set top bit
+-- needs.
+abbrev pub magnitude : List ℕ → Tlv → List ℕ
+magnitude b t = cond (eqb (byte b t.start) 0) (slice b (t.start + 1) (t.start + t.len)) (contents b t)
+
+-- OBJECT IDENTIFIER (8.19): one or more subidentifiers, each base-128 with the top bit set on all
+-- but its last octet, and none starting with 0x80 (fewest octets, 8.19.2). `oid_from fresh r`
+-- reads the octets `r` when `fresh` says a subidentifier starts here.
+abbrev pub oid_from : Bool → List ℕ → Bool
+oid_from fresh [] = fresh
+oid_from fresh (c ∷ r) = not (fresh && eqb c 128) && oid_from (ltb c 128) r
+
+abbrev pub oid_ok : List ℕ → Tlv → Bool
+oid_ok b t = leb 1 t.len && oid_from true (contents b t)
+
+-- BIT STRING (8.6, DER 11.2) used as a string of octets (keys, signatures): the first octet,
+-- the number of unused bits, must be 0. The bits are the octets after it.
+abbrev pub octets_ok : List ℕ → Tlv → Bool
+octets_ok b t = leb 1 t.len && eqb (byte b t.start) 0
+
+abbrev pub bits : List ℕ → Tlv → List ℕ
+bits b t = slice b (t.start + 1) (t.start + t.len)
+
+-- ---- Time (RFC 5280 4.1.2.5)
+--
+-- A time is returned as the number YYYYMMDDHHMMSS (for example 20261223202245), which orders
+-- as time does. UTCTime (tag 0x17) is exactly YYMMDDHHMMSSZ, with YY of 50 or more meaning 19YY
+-- and less meaning 20YY. GeneralizedTime (tag 0x18) is exactly YYYYMMDDHHMMSSZ, and is allowed
+-- only for years from 2050 (RFC 5280 asks CAs to use UTCTime before). Seconds must be present,
+-- there are no fractions and no time zone other than Z. The date must exist (leap years by the
+-- Gregorian rule); hours 0-23, minutes and seconds 0-59.
+
+abbrev pub is_digit : ℕ → Bool
+is_digit c = leb 48 c && leb c 57
+
+-- `n` decimal digits from offset `i`.
+abbrev pub digits : List ℕ → ℕ → ℕ → Bool
+digits b i zero = true
+digits b i (suc n) = is_digit (byte b i) && digits b (i + 1) n
+
+-- The two-digit number at `i`.
+abbrev pub dig2 : List ℕ → ℕ → ℕ
+dig2 b i = (byte b i - 48) * 10 + (byte b (i + 1) - 48)
+
+abbrev pub leap : ℕ → Bool
+leap y = (eqb (y % 4) 0 && not (eqb (y % 100) 0)) || eqb (y % 400) 0
+
+abbrev pub month_days : ℕ → ℕ → ℕ
+month_days y m =
+    cond (eqb m 2) (cond (leap y) 29 28)
+    (cond (eqb m 4 || eqb m 6 || eqb m 9 || eqb m 11) 30 31)
+
+-- The year `y`, then month, day, hour, minute and second as two digits each from `i`.
+abbrev pub stamp : List ℕ → ℕ → ℕ → Option ℕ
+stamp b y i =
+    cond (not (leb 1 (dig2 b i) && leb (dig2 b i) 12)) None
+    (cond (not (leb 1 (dig2 b (i + 2)) && leb (dig2 b (i + 2)) (month_days y (dig2 b i)))) None
+    (cond (not (leb (dig2 b (i + 4)) 23 && leb (dig2 b (i + 6)) 59 && leb (dig2 b (i + 8)) 59)) None
+    (Some ((((((y * 100 + dig2 b i) * 100 + dig2 b (i + 2)) * 100 + dig2 b (i + 4)) * 100
+        + dig2 b (i + 6)) * 100) + dig2 b (i + 8)))))
+
+abbrev pub utc_year : ℕ → ℕ
+utc_year yy = cond (leb 50 yy) (1900 + yy) (2000 + yy)
+
+abbrev pub time : List ℕ → Tlv → Option ℕ
+time b t =
+    cond (eqb t.tag 23)
+        (cond (not (eqb t.len 13 && digits b t.start 12 && eqb (byte b (t.start + 12)) 90)) None
+            (stamp b (utc_year (dig2 b t.start)) (t.start + 2)))
+    (cond (eqb t.tag 24)
+        (cond (not (eqb t.len 15 && digits b t.start 14 && eqb (byte b (t.start + 14)) 90)) None
+        (cond (ltb (dig2 b t.start * 100 + dig2 b (t.start + 2)) 2050) None
+            (stamp b (dig2 b t.start * 100 + dig2 b (t.start + 2)) (t.start + 4))))
+    None)
