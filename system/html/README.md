@@ -30,7 +30,7 @@ Character references are replaced in text and attribute values (`decode`). Comme
 (`<!-- -->`), declarations (`<!DOCTYPE …>`, `<!…>`) and bogus comments (`<?…>`, `</ …>`) become
 `Comment`/`Doctype` tokens. `script` and `style` contents are dropped up to the matching end tag
 (any case). Markup left unfinished at the end of the input is kept as text, except an unfinished
-`script`/`style`, which is dropped. A `<` not followed by a letter, `/` or `!` is text.
+`script`/`style`, which is dropped. A `<` not followed by a letter, `/`, `!` or `?` is text, and `</>` is dropped.
 
 ### Character references (`specs/Entity.antt`)
 
