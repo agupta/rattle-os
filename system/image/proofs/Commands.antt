@@ -1,0 +1,370 @@
+-- What `run_command`'s system calls (`specs.Ran`) do: the theorems `ran-disk` (the modelled disk
+-- after each command), `ran-read-only`, `ran-unchanged` and `ran-above`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use length-append, take_of_length-le
+from Rattle.std.specs.System.Io use Exchange, WritesOn, count_of, no_write_yet, one_more_write
+from Rattle.store.specs.Log use State
+from Rattle.shell.types use Command
+from Rattle.shell.specs.Exec use next_state, response
+from Rattle.image.specs.Disk use Fits, OnDisk, appended, write
+from Rattle.image.specs.Io use
+    Above, All, Repairs, BodyFails, Closes, CommitFails, ConsoleWrite, DiskSync, DiskWrite, Persisted, Prints,
+    PrintsAndCloses, PwritesOn, Pwriting, Pwrote, Quiet, Ran, Said, Says, Segment, Shows, Synced, Syncs,
+    disk_after, disk_step, no_pwrite_yet, one_more_pwrite
+from Rattle.image.crate.proofs.Model use
+    all-map, disk_after-append, length-write, pwrites-model, pwriting-model, pwrote-model, quiet-keeps,
+    segment-join, segment-map, segment-nil, step-pwrite, syncs-segment, write-nil, writes-segment
+from Rattle.image.crate.proofs.Disk use appended-nil, on_disk-commit, on_disk-keep, on_disk-repair, write-keeps
+from Rattle.store.specs.Boundary use Prefix
+
+-- ---- Following the disk through calls
+
+-- Since `before`, calls that took the disk from `d` to `d'`.
+abbrev pub Moves : ℕ → List Exchange → List Exchange → List ℕ → List ℕ → Type 0
+Moves f before after d d' = (new : List Exchange) × (before ++ new ≡ after) × (disk_after f d new ≡ d')
+
+pub moves-join : {f : ℕ} {a b c : List Exchange} {d1 d2 d3 : List ℕ}
+    → Moves f a b d1 d2 → Moves f b c d2 d3 → Moves f a c d1 d3
+moves-join {f} {a} {b} {c} {d1} {d2} {d3} (n1, is1, m1) (n2, is2, m2) =
+    (n1 ++ n2, sym (append_assoc a n1 n2) ∙ ap (λ l. l ++ n2) is1 ∙ is2,
+      disk_after-append f d1 n1 n2 ∙ ap (λ x. disk_after f x n2) m1 ∙ m2)
+
+pub moves-none : (f : ℕ) (a b : List Exchange) (d : List ℕ) → a ≡ b → Moves f a b d d
+moves-none f a b d same = ([], append-nil a ∙ same, refl)
+
+pub moves-quiet : (f : ℕ) (a b : List Exchange) (d : List ℕ) → Segment (Quiet f) a b → Moves f a b d d
+moves-quiet f a b d (n, is, all) = (n, is, quiet-keeps f d n all)
+
+-- ---- Kinds of call
+
+pub writes-quiet : (f : ℕ) (bytes : List ℕ) (a b : List Exchange) (left : List ℕ)
+    → WritesOn 1 bytes a b left → Segment (Quiet f) a b
+writes-quiet f bytes a b left w =
+    segment-map ConsoleWrite (Quiet f) (λ _ x. inl x) a b (writes-segment bytes a b left w)
+
+pub syncs-quiet : (f : ℕ) (a b : List Exchange) → Syncs f a b → Segment (Quiet f) a b
+syncs-quiet f a b it = segment-map (DiskSync f) (Quiet f) (λ _ x. inr x) a b (syncs-segment f a b it)
+
+pub shows-console : (bytes : List ℕ) (a b : List Exchange) (r : Option ℕ) → Shows bytes a b r
+    → Segment ConsoleWrite a b
+shows-console bytes a b r (inl (_, w)) = writes-segment bytes a b [] w
+shows-console bytes a b r (inr (_, left, w)) = writes-segment bytes a b left w
+
+pub prints-console : (text : List ℕ) (a b : List Exchange) (r : Option ℕ) → Prints text a b r
+    → Segment ConsoleWrite a b
+prints-console text a b r (inl (_, w)) = writes-segment _ a b [] w
+prints-console text a b r (inr (_, (left, w))) = writes-segment _ a b left w
+
+pub closes-quiet : (f : ℕ) (w : Bool) (a b : List Exchange) (r : Option ℕ) → Closes f w a b r
+    → Segment (Quiet f) a b
+closes-quiet f w a b r (inl (_, it, _)) = syncs-quiet f a b it
+closes-quiet f w a b r (inr (_, same, _)) = ([], append-nil a ∙ same, tt)
+
+pub closes-console : (f : ℕ) (a b : List Exchange) (r : Option ℕ) → Closes f false a b r
+    → Segment ConsoleWrite a b
+closes-console f a b r (inl (wt, _, _)) = absurd (cc only (wt))
+closes-console f a b r (inr (_, same, _)) = ([], append-nil a ∙ same, tt)
+
+pub prints-closes-quiet : (f : ℕ) (w : Bool) (text : List ℕ) (a b : List Exchange) (r : Option ℕ)
+    → PrintsAndCloses f w text a b r → Segment (Quiet f) a b
+prints-closes-quiet f w text a b r (inl (_, (left, said))) = writes-quiet f _ a b left said
+prints-closes-quiet f w text a b r (inr (m, said, cl)) =
+    segment-join (Quiet f) a m b (writes-quiet f _ a m [] said) (closes-quiet f w m b r cl)
+
+pub prints-closes-console : (f : ℕ) (text : List ℕ) (a b : List Exchange) (r : Option ℕ)
+    → PrintsAndCloses f false text a b r → Segment ConsoleWrite a b
+prints-closes-console f text a b r (inl (_, (left, said))) = writes-segment _ a b left said
+prints-closes-console f text a b r (inr (m, said, cl)) =
+    segment-join ConsoleWrite a m b (writes-segment _ a m [] said) (closes-console f m b r cl)
+
+pub pwrites-segment : (f : ℕ) (bytes : List ℕ) (at : ℕ) (a b : List Exchange) (o : ℕ) (left : List ℕ)
+    → PwritesOn f bytes at a b o left → Segment (DiskWrite f at) a b × (at ≤ o)
+pwrites-segment f bytes at a _ _ _ no_pwrite_yet = (segment-nil (DiskWrite f at) a, omega)
+pwrites-segment f bytes at a _ _ _ (one_more_pwrite middle after o left prev it le) =
+    let (seg, ge) = pwrites-segment f bytes at a middle o left prev in
+    (segment-join (DiskWrite f at) a middle after seg ([ it.call ], it.is_next, ((left, o, ge, it.is_call.0), tt)),
+      omega (ge))
+
+pub pwriting-segment : (f : ℕ) (bytes : List ℕ) (at : ℕ) (a b : List Exchange)
+    → Pwriting f bytes at a b → Segment (DiskWrite f at) a b
+pwriting-segment f bytes at a b (inl (o, left, p)) = (pwrites-segment f bytes at a b o left p).0
+pwriting-segment f bytes at a b (inr (middle, o, left, p, it)) =
+    let (seg, ge) = pwrites-segment f bytes at a middle o left p in
+    segment-join (DiskWrite f at) a middle b seg ([ it.call ], it.is_next, ((left, o, ge, it.is_call.0), tt))
+
+pub pwrote-segment : (f : ℕ) (bytes : List ℕ) (at : ℕ) (a b : List Exchange)
+    → Pwrote f bytes at a b → Segment (DiskWrite f at) a b
+pwrote-segment f bytes at a b (o, p) = (pwrites-segment f bytes at a b o [] p).0
+
+-- Writes at `at` are writes above `e`, for `e ≤ at`.
+pub writes-above : (f e at : ℕ) (a b : List Exchange) → e ≤ at → Segment (DiskWrite f at) a b
+    → Segment (Above f e) a b
+writes-above f e at a b le seg =
+    segment-map (DiskWrite f at) (Above f e) (λ _ dw. inr (inr (dw.0, dw.1, omega (le, dw.2), dw.3))) a b seg
+
+pub quiet-above : (f e : ℕ) (a b : List Exchange) → Segment (Quiet f) a b → Segment (Above f e) a b
+quiet-above f e a b seg =
+    segment-map (Quiet f) (Above f e) (λ _ q. elim q [ inl x ↦ inl x | inr x ↦ inr (inl x) ]) a b seg
+
+pub console-above : (f e : ℕ) (a b : List Exchange) → Segment ConsoleWrite a b → Segment (Above f e) a b
+console-above f e a b seg = segment-map ConsoleWrite (Above f e) (λ _ x. inl x) a b seg
+
+pub console-quiet : (f : ℕ) (a b : List Exchange) → Segment ConsoleWrite a b → Segment (Quiet f) a b
+console-quiet f a b seg = segment-map ConsoleWrite (Quiet f) (λ _ x. inl x) a b seg
+
+-- ---- Theorems about the calls of one command
+
+-- Read-only: the console, nothing else.
+pub ran-read-only : (f : ℕ) (w : Bool) (s : State) (e size : ℕ) (c : Command) (before after : List Exchange)
+    (r : Option ℕ) (s' : State) (e' : ℕ)
+    → Ran f w s e size c before after r s' e' → w ≡ false → Segment ConsoleWrite before after
+ran-read-only f w s e size c before after r s' e' ran ro =
+    elim ran [
+      | inl (_, _, _, _, bytes, sh) ↦ shows-console bytes before after r sh
+      | inr (inl (_, _, _, _, bytes, sh)) ↦ shows-console bytes before after r sh
+      | inr (inr (inl (_, _, _, _, pr))) ↦ prints-console (response s c) before after r pr
+      | inr (inr (inr (inl (_, _, _, _, pc)))) ↦ prints-closes-console f (response s c) before after r (rw ro at pc)
+      | inr (inr (inr (inr (inl x)))) ↦ absurd (cc only (ro, x.7))
+      | inr (inr (inr (inr (inr (inl x))))) ↦ absurd (cc only (ro, x.7))
+      | inr (inr (inr (inr (inr (inr (inl x)))))) ↦ absurd (cc only (ro, x.7))
+      | inr (inr (inr (inr (inr (inr (inr (_, _, _, same, _))))))) ↦ ([], append-nil before ∙ same, tt)
+    ]
+
+-- A command that appends no record writes nothing to the disk: console writes and perhaps an `fsync`.
+pub ran-unchanged : (f : ℕ) (w : Bool) (s : State) (e size : ℕ) (c : Command) (before after : List Exchange)
+    (r : Option ℕ) (s' : State) (e' : ℕ)
+    → Ran f w s e size c before after r s' e' → appended s c ≡ [] → Segment (Quiet f) before after
+ran-unchanged f w s e size c before after r s' e' ran none =
+    elim ran [
+      | inl (_, _, _, _, bytes, sh) ↦ console-quiet f before after (shows-console bytes before after r sh)
+      | inr (inl (_, _, some, _, _, _)) ↦ absurd (omega only (some, ap length none))
+      | inr (inr (inl (_, _, _, _, pr))) ↦ console-quiet f before after (prints-console (response s c) before after r pr)
+      | inr (inr (inr (inl (_, _, _, _, pc)))) ↦ prints-closes-quiet f w (response s c) before after r pc
+      | inr (inr (inr (inr (inl x)))) ↦ absurd (cc only (sym none ∙ x.5))
+      | inr (inr (inr (inr (inr (inl x))))) ↦ absurd (cc only (sym none ∙ x.5))
+      | inr (inr (inr (inr (inr (inr (inl x)))))) ↦ absurd (cc only (sym none ∙ x.5))
+      | inr (inr (inr (inr (inr (inr (inr (_, _, some, _, _))))))) ↦ absurd (omega only (some, ap length none))
+    ]
+
+-- No write starts below the log's end `e`.
+pub ran-above : (f : ℕ) (w : Bool) (s : State) (e size : ℕ) (c : Command) (before after : List Exchange)
+    (r : Option ℕ) (s' : State) (e' : ℕ)
+    → Ran f w s e size c before after r s' e' → Segment (Above f e) before after
+ran-above f w s e size c before after r s' e' ran =
+    let up = λ (a b : List Exchange) (q : Segment (Quiet f) a b). quiet-above f e a b q in
+    let co = λ (a b : List Exchange) (q : Segment ConsoleWrite a b). console-above f e a b q in
+    let j = λ (a m b : List Exchange) (x : Segment (Above f e) a m) (y : Segment (Above f e) m b).
+        segment-join (Above f e) a m b x y in
+    elim ran [
+      | inl (_, _, _, _, bytes, sh) ↦ co before after (shows-console bytes before after r sh)
+      | inr (inl (_, _, _, _, bytes, sh)) ↦ co before after (shows-console bytes before after r sh)
+      | inr (inr (inl (_, _, _, _, pr))) ↦ co before after (prints-console (response s c) before after r pr)
+      | inr (inr (inr (inl (_, _, _, _, pc)))) ↦ up before after (prints-closes-quiet f w (response s c) before after r pc)
+      | inr (inr (inr (inr (inl (tag, rest, middle, _, _, _, _, _, (m, n, p, pw1, sy1, pw2, sy2), pr))))) ↦
+          j before middle after
+            (j before m middle (writes-above f e (e + 1) before m (omega) (pwrote-segment f _ (e + 1) before m pw1))
+              (j m n middle (up m n (syncs-quiet f m n sy1.0))
+                (j n p middle (writes-above f e e n p (omega) (pwrote-segment f _ e n p pw2))
+                  (up p middle (syncs-quiet f p middle sy2.0)))))
+            (co middle after (prints-console (response s c) middle after r pr))
+      | inr (inr (inr (inr (inr (inl (tag, rest, middle, _, _, _, _, _, bf, bytes, sh)))))) ↦
+          j before middle after
+            (elim bf [
+              | inl pw ↦ writes-above f e (e + 1) before middle (omega) (pwriting-segment f _ (e + 1) before middle pw)
+              | inr (m, pw1, sy1) ↦
+                  j before m middle (writes-above f e (e + 1) before m (omega) (pwrote-segment f _ (e + 1) before m pw1))
+                    (up m middle (syncs-quiet f m middle sy1))
+            ])
+            (co middle after (shows-console bytes middle after r sh))
+      | inr (inr (inr (inr (inr (inr (inl (tag, rest, middle, _, _, _, _, _, (m, n, pw1, sy1, more), bytes, left, wr, _))))))) ↦
+          j before middle after
+            (j before m middle (writes-above f e (e + 1) before m (omega) (pwrote-segment f _ (e + 1) before m pw1))
+              (j m n middle (up m n (syncs-quiet f m n sy1.0))
+                (elim more [
+                  | inl pw ↦ writes-above f e e n middle (omega) (pwriting-segment f _ e n middle pw)
+                  | inr (p, pw2, sy2) ↦
+                      j n p middle (writes-above f e e n p (omega) (pwrote-segment f _ e n p pw2))
+                        (up p middle (syncs-quiet f p middle sy2))
+                ])))
+            (up middle after (writes-quiet f bytes middle after left wr))
+      | inr (inr (inr (inr (inr (inr (inr (_, _, _, same, _))))))) ↦ ([], append-nil before ∙ same, tt)
+    ]
+
+-- ---- The disk after one command
+
+pub moves-writes : (f : ℕ) (bytes : List ℕ) (a b : List Exchange) (left d : List ℕ)
+    → WritesOn 1 bytes a b left → Moves f a b d d
+moves-writes f bytes a b left d w = moves-quiet f a b d (writes-quiet f bytes a b left w)
+
+pub moves-sync : (f : ℕ) (a b : List Exchange) (d : List ℕ) → Syncs f a b → Moves f a b d d
+moves-sync f a b d it = moves-quiet f a b d (syncs-quiet f a b it)
+
+pub moves-console : (f : ℕ) (a b : List Exchange) (d : List ℕ) → Segment ConsoleWrite a b → Moves f a b d d
+moves-console f a b d seg = moves-quiet f a b d (console-quiet f a b seg)
+
+pub moves-pwrote : (f : ℕ) (bytes : List ℕ) (at : ℕ) (a b : List Exchange) (d : List ℕ)
+    → Pwrote f bytes at a b → at + length bytes ≤ length d → Moves f a b d (write d at bytes)
+moves-pwrote f bytes at a b d p room =
+    let (n, is, _, dk) = pwrote-model f bytes at a b d p room in (n, is, dk)
+
+-- Calls of `write_disk` that gave up keep every byte before `at`.
+pub moves-pwriting : (f : ℕ) (bytes : List ℕ) (at : ℕ) (a b : List Exchange) (d : List ℕ)
+    → Pwriting f bytes at a b → at + length bytes ≤ length d
+    → (d' : List ℕ) × Moves f a b d d' × (take at d' ≡ take at d)
+moves-pwriting f bytes at a b d p room =
+    let (n, is, _, kept, _) = pwriting-model f bytes at a b d p room in
+    (disk_after f d n, (n, is, refl), kept)
+
+pub take-zero : (l : List ℕ) → take 0 l ≡ []
+take-zero [] = refl
+take-zero (_ ∷ _) = refl
+
+pub one-of : (d : List ℕ) (at x k : ℕ) → k ≤ 1
+    → (write d at (take k [ x ]) ≡ d) ⊎ (write d at (take k [ x ]) ≡ write d at [ x ])
+one-of d at x zero _ = inl (write-nil d at)
+one-of d at x (suc zero) _ = inr refl
+one-of d at x (suc (suc _)) le = absurd (omega only (le))
+
+pub two-of : (d : List ℕ) (at x k o c : ℕ) (left : List ℕ) → k ≤ 1 → o ≡ at + k → left ≡ drop k [ x ]
+    → (write (write d at (take k [ x ])) o (take c left) ≡ d)
+      ⊎ (write (write d at (take k [ x ])) o (take c left) ≡ write d at [ x ])
+two-of d at x zero o zero left _ _ _ =
+    inl (ap (λ l. write (write d at []) o l) (take-zero left) ∙ write-nil (write d at []) o ∙ write-nil d at)
+two-of d at x zero o (suc c) left _ oi li =
+    let z : o ≡ at = omega (oi) in
+    let one : take (suc c) left ≡ [ x ] = ap (λ l. take (suc c) l) li ∙ take_of_length-le [ x ] {i = suc c} (omega) in
+    inr (ap (λ l. write (write d at []) o l) one ∙ ap (λ y. write y o [ x ]) (write-nil d at)
+      ∙ ap (λ m. write d m [ x ]) z)
+two-of d at x (suc zero) o c left _ _ li =
+    let none : take c left ≡ [] = ap (λ l. take c l) li ∙ take_of_length-le [] {i = c} (omega) in
+    inr (ap (λ l. write (write d at [ x ]) o l) none ∙ write-nil (write d at [ x ]) o)
+two-of d at x (suc (suc _)) o c left le _ _ = absurd (omega only (le))
+
+-- Calls of `write_disk` for one byte that gave up: the byte was written, or nothing was.
+pub moves-pwriting-one : (f x at : ℕ) (a b : List Exchange) (d : List ℕ)
+    → Pwriting f [ x ] at a b → at + 1 ≤ length d
+    → (d' : List ℕ) × Moves f a b d d' × ((d' ≡ d) ⊎ (d' ≡ write d at [ x ]))
+moves-pwriting-one f x at a b d (inl (o, left, p)) room =
+    let (n, is, _, k, kle, _, _, dk) = pwrites-model f [ x ] at a b o left d p room in
+    (disk_after f d n, (n, is, refl),
+      elim (one-of d at x k kle) [ inl y ↦ inl (dk ∙ y) | inr y ↦ inr (dk ∙ y) ])
+moves-pwriting-one f x at a b d (inr (middle, o, left, p, it)) room =
+    let (n, is, _, k, kle, oi, li, dk) = pwrites-model f [ x ] at a middle o left d p room in
+    let call = it.call in
+    let is2 : a ++ (n ++ [ call ]) ≡ b = sym (append_assoc a n [ call ]) ∙ ap (λ l. l ++ [ call ]) is ∙ it.is_next in
+    let st : disk_after f d (n ++ [ call ]) ≡ write (write d at (take k [ x ])) o (take (count_of call) left) =
+        disk_after-append f d n [ call ] ∙ ap (λ y. disk_step f y call) dk
+        ∙ step-pwrite f (write d at (take k [ x ])) left o call it.is_call.0 in
+    (disk_after f d (n ++ [ call ]), (n ++ [ call ], is2, refl),
+      elim (two-of d at x k o (count_of call) left kle oi li) [ inl y ↦ inl (st ∙ y) | inr y ↦ inr (st ∙ y) ])
+
+-- The disk after a command, in the model: the calls `run_command` made took the disk `d`, which
+-- held the store `s` with the log ending at `e`, to a disk `d'` that holds the journal after,
+-- `(s', e')`; or, only when it stopped with status 3 after a failed commit, to one that holds the
+-- store after the command, with the log ending after its record.
+pub ran-disk : (f : ℕ) (w : Bool) (s : State) (e size : ℕ) (c : Command) (before after : List Exchange)
+    (r : Option ℕ) (s' : State) (e' : ℕ) (d : List ℕ)
+    → Ran f w s e size c before after r s' e' → length d ≡ size → OnDisk d s e → Fits c
+    → (d' : List ℕ) × Moves f before after d d'
+      × (OnDisk d' s' e' ⊎ ((r ≡ Some 3) × OnDisk d' (next_state s c) (e + length (appended s c))))
+ran-disk f w s e size c before after r s' e' d ran len ok fits =
+    elim ran [
+      | inl (ss, ee, _, _, bytes, sh) ↦
+          (d, moves-console f before after d (shows-console bytes before after r sh), inl (rw (ss, ee) ok))
+      | inr (inl (ss, ee, _, _, bytes, sh)) ↦
+          (d, moves-console f before after d (shows-console bytes before after r sh), inl (rw (ss, ee) ok))
+      | inr (inr (inl (ss, ee, none, _, pr))) ↦
+          (d, moves-console f before after d (prints-console (response s c) before after r pr),
+            inl (rw (ss, ee, appended-nil s c none) ok))
+      | inr (inr (inr (inl (ss, ee, none, _, pc)))) ↦
+          (d, moves-quiet f before after d (prints-closes-quiet f w (response s c) before after r pc),
+            inl (rw (ss, ee, appended-nil s c none) ok))
+      | inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, (m, n, p, pw1, sy1, pw2, sy2), pr))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, len) in
+          let d1 = write d (e + 1) body in
+          let l1 : length d1 ≡ length d = length-write d body (e + 1) room1 in
+          let room2 : e + length [ tag ] ≤ length d1 = omega (l1, room1) in
+          let mv = moves-join (moves-pwrote f body (e + 1) before m d pw1 room1)
+              (moves-join (moves-sync f m n d1 sy1.0)
+                (moves-join (moves-pwrote f [ tag ] e n p d1 pw2 room2)
+                  (moves-join (moves-sync f p middle (write d1 e [ tag ]) sy2.0)
+                    (moves-console f middle after (write d1 e [ tag ])
+                      (prints-console (response s c) middle after r pr))))) in
+          (write d1 e [ tag ], mv, inl (rw (ss, ee) (on_disk-commit d s e c tag rest ok fits app room1)))
+      | inr (inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, bf, bytes, sh)))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, len) in
+          let tail = λ (x : List ℕ). moves-console f middle after x (shows-console bytes middle after r sh) in
+          elim bf [
+            | inl pw ↦
+                let (d', mv, kept) = moves-pwriting f body (e + 1) before middle d pw room1 in
+                (d', moves-join mv (tail d'), inl (rw (ss, ee) (on_disk-keep d d' s e ok (omega (room1)) kept)))
+            | inr (m, pw1, sy1) ↦
+                let d1 = write d (e + 1) body in
+                (d1, moves-join (moves-pwrote f body (e + 1) before m d pw1 room1)
+                    (moves-join (moves-sync f m middle d1 sy1) (tail d1)),
+                  inl (rw (ss, ee) (on_disk-keep d d1 s e ok (omega (room1)) (write-keeps d body e (omega (room1))))))
+          ]
+      | inr (inr (inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, (m, n, pw1, sy1, more), bytes, left, wr, r3))))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, len) in
+          let d1 = write d (e + 1) body in
+          let l1 : length d1 ≡ length d = length-write d body (e + 1) room1 in
+          let ok1 : OnDisk d1 s e = on_disk-keep d d1 s e ok (omega (room1)) (write-keeps d body e (omega (room1))) in
+          let lb : e + length body ≡ e + length (appended s c) = omega (length-append rest [ 0 ], ap length app) in
+          let ok2 : OnDisk (write d1 e [ tag ]) (next_state s c) (e + length (appended s c)) =
+              subst (λ k. OnDisk (write d1 e [ tag ]) (next_state s c) k) lb
+                (on_disk-commit d s e c tag rest ok fits app room1) in
+          let front = moves-join (moves-pwrote f body (e + 1) before m d pw1 room1) (moves-sync f m n d1 sy1.0) in
+          let tail = λ (x : List ℕ). moves-writes f bytes middle after left x wr in
+          elim more [
+            | inl pw ↦
+                let (d', mv, which) = moves-pwriting-one f tag e n middle d1 pw (omega (l1, room1)) in
+                (d', moves-join front (moves-join mv (tail d')),
+                  elim which [
+                    | inl same ↦ inl (rw (ss, ee, same) ok1)
+                    | inr done ↦ inr (r3, rw done ok2)
+                  ])
+            | inr (p, pw2, sy2) ↦
+                let d2 = write d1 e [ tag ] in
+                (d2, moves-join front (moves-join (moves-pwrote f [ tag ] e n p d1 pw2 (omega (l1, room1)))
+                    (moves-join (moves-sync f p middle d2 sy2) (tail d2))),
+                  inr (r3, ok2))
+          ]
+      | inr (inr (inr (inr (inr (inr (inr (ss, ee, _, same, _))))))) ↦
+          (d, moves-none f before after d same, inl (rw (ss, ee) ok))
+    ]
+
+-- ---- Repair at boot
+
+-- `repair_disk`'s calls write the 0 at `e`, or nothing; when it answers `true`, the 0 is written (and
+-- an `fsync` that succeeded followed it).
+pub repairs-disk : (f e : ℕ) (before after : List Exchange) (r : Bool) (d : List ℕ)
+    → Repairs f e before after r → e + 1 ≤ length d
+    → (d' : List ℕ) × Moves f before after d d' × ((d' ≡ d) ⊎ (d' ≡ write d e [ 0 ])) × (r ≡ true → d' ≡ write d e [ 0 ])
+repairs-disk f e before after r d rep room =
+    elim rep [
+      | inl (same, nr) ↦ (d, moves-none f before after d same, inl refl, λ yes. absurd (cc only (sym nr ∙ yes)))
+      | inr (inl (pw, nr)) ↦
+          let (d', mv, which) = moves-pwriting-one f 0 e before after d pw room in
+          (d', mv, which, λ yes. absurd (cc only (sym nr ∙ yes)))
+      | inr (inr (m, pw, it, _)) ↦
+          let d' = write d e [ 0 ] in
+          (d', moves-join (moves-pwrote f [ 0 ] e before m d pw (omega (room))) (moves-sync f m after d' it),
+            inr refl, λ _. refl)
+    ]
+
+-- So a repair that succeeded leaves a disk that holds the store recovered at boot.
+pub repairs-on-disk : (f e : ℕ) (before after : List Exchange) (d : List ℕ) (s : State)
+    → Repairs f e before after true → Prefix (take e d) s → e < length d
+    → (d' : List ℕ) × Moves f before after d d' × OnDisk d' s e
+repairs-on-disk f e before after d s rep pre room =
+    let (d', mv, _, done) = repairs-disk f e before after true d rep (omega (room)) in
+    (d', mv, rw (done refl) (on_disk-repair d s e pre room))

@@ -3,19 +3,17 @@
 //! The calls that reach a device take a permission. `specs/Authority.antt` has the definitions.
 
 use cap::{Cap, Rights, Table};
-use std::fs::File;
-use std::io;
-use std::os::fd::AsRawFd;
+use std::io::{self, StdinSession};
 use std::os::linux;
-use std::os::unix::fs::FileExt;
 
 pub const CONSOLE: u64 = 1;
 pub const DISK: u64 = 2;
 pub const READ: u32 = 1;
 pub const WRITE: u32 = 2;
 
-const INPUT: u32 = 0;
 const OUTPUT: u32 = 1;
+/// `-EINTR`: the call was interrupted before it wrote anything.
+const INTERRUPTED: isize = -4;
 
 /// Whether `cap` is live, names `object` and holds every right in `need`.
 #[total]
@@ -72,15 +70,21 @@ pub fn disk_out(table: &Table, cap: &Cap) -> Option<DiskOut>
     if permits(table, cap, WRITE, DISK) { Some(DiskOut(0)) } else { None }
 }
 
-/// Reads what the console has, at least one byte; 0 at the end of the input.
-#[unconfined]
-pub fn read_console(_right: &ConsoleIn, buffer: &mut [u8]) -> Result<usize, io::Errno> {
-    io::read(INPUT, buffer)
+/// Reads what the console has, at least one byte; 0 at the end of the input. The reads go through
+/// a session of their own, which the reader thread holds, so they are not among `main`'s own calls.
+pub fn read_console(_right: &ConsoleIn, input: &mut StdinSession, buffer: &mut [u8]) -> io::Result<usize>
+    requires not_empty { 0 < length buffer.old }
+    requires any { specs.AnyCall StdinSession-ghosts.allows }
+{
+    input.read(buffer)
 }
 
-/// Writes all of `bytes` to the console, looping over short writes.
-#[unconfined]
-pub fn write_console(_right: &ConsoleOut, bytes: &[u8]) -> bool {
+/// Writes all of `bytes` to the console, looping over short writes. False after an error or a
+/// write of nothing.
+pub fn write_console(_right: &ConsoleOut, bytes: &[u8]) -> bool
+    always io { specs.Own (λ calls. (left : List ℕ) × specs.WritesOn 1 bytes.now io.old calls left) io.log }
+    ensures io { (left : List ℕ) × specs.WritesOn 1 bytes.now io.old io.new left × (result ≡ true → left ≡ []) }
+{
     let mut rest = bytes;
     while rest.len() > 0 {
         match io::write(OUTPUT, rest) {
@@ -96,30 +100,52 @@ pub fn write_console(_right: &ConsoleOut, bytes: &[u8]) -> bool {
     true
 }
 
-/// Reads the disk from `at`: a short count is normal, 0 is the end of the disk.
-#[unconfined]
-pub fn read_disk(_right: &DiskIn, file: &File, buffer: &mut [u8], at: u64) -> Option<usize> {
-    match file.read_at(buffer, at) {
-        Ok(count) => Some(count),
-        Err(_) => None,
+/// Reads the disk from `at` (`pread64`): a short count is normal, 0 is the end of the disk.
+pub fn read_disk(_right: &DiskIn, disk: u32, buffer: &mut [u8], at: usize) -> Option<usize>
+    always io { ⊤ }
+{
+    let answer = linux::pread64(disk, buffer, at);
+    if answer < 0 {
+        return None;
     }
+    Some(answer as usize)
 }
 
-/// Writes all of `bytes` at `at` (looping over short writes), then waits until the device has them.
-#[unconfined]
-pub fn write_disk(right: &DiskOut, file: &File, bytes: &[u8], at: u64) -> bool {
-    match file.write_all_at(bytes, at) {
-        Ok(()) => sync_disk(right, file),
-        Err(_) => false,
+/// Writes all of `bytes` at `at` (`pwrite64`), looping over short writes and trying again after an
+/// interrupted one, as std's `write_all_at` does. False after an error or a write of nothing.
+/// `specs.PwritesOn` says which calls it makes: each writes what is left, where it belongs.
+pub fn write_disk(_right: &DiskOut, disk: u32, bytes: &[u8], at: usize) -> bool
+    always io { specs.Own (specs.Pwriting disk bytes.now at io.old) io.log }
+    ensures io {
+        specs.Pwriting disk bytes.now at io.old io.new × (result ≡ true → specs.Pwrote disk bytes.now at io.old io.new)
     }
+{
+    let mut rest = bytes;
+    let mut offset = at;
+    while rest.len() > 0 {
+        let answer = linux::pwrite64(disk, rest, offset);
+        if answer != INTERRUPTED {
+            if answer <= 0 {
+                return false;
+            }
+            let count = answer as usize;
+            if count > rest.len() {
+                return false;
+            }
+            rest = rest.split_at(count).1;
+            offset = match offset.checked_add(count) {
+                Some(next) => next,
+                None => return false,
+            };
+        }
+    }
+    true
 }
 
-/// Waits until the device has every earlier write (`fsync`).
-#[unconfined]
-pub fn sync_disk(_right: &DiskOut, file: &File) -> bool {
-    let descriptor = file.as_raw_fd();
-    if descriptor < 0 {
-        return false;
-    }
-    linux::fsync(descriptor as u32) == 0
+/// Waits until the device has every earlier write (`fsync`). True if it answered 0.
+pub fn sync_disk(_right: &DiskOut, disk: u32) -> bool
+    always io { specs.Own (specs.Syncs disk io.old) io.log }
+    ensures io { (it : specs.Syncs disk io.old io.new) × (result ≡ true → it.call.result ≡ pos 0) }
+{
+    linux::fsync(disk) == 0
 }
