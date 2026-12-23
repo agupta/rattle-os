@@ -118,3 +118,27 @@ From `gfx`:
   `ensures equal { result ≡ true → a.now ≡ b.now }` is easier to use (`crypto/src/aead.rt`).
 - Spec loops in `specs/` as recursion on the count of passes done (`ladder x k (suc j)`), and keep the
   invariant in the code's own variables; relate them to the decoded inputs only in `returns`.
+- (tls) `take (length l) l ≡ l` (`take-all`) in the default ruleset makes every `&b[i..b.len()]`
+  slice-to-end goal automatic; `picks {start; end} slice r` is `r.now ≡ drop start (take end slice)`.
+- (tls) `rw` says "no occurrence" when the term sits inside an `abbrev`: prove a helper over an
+  arbitrary `o` with `o ≡ X → …` and apply it to the term, or use `ap`/`subst`.
+- (tls) Implicit arguments of abbrev'd functions (`hkdf_expand_label {s}{l}{c}{len}`) are often not
+  inferred inside lemma applications: pass them by name. `unfolding replicate` is needed for
+  `replicate 32 0` against a literal list.
+- (tls) A struct invariant (`ghost state_ok: { … }`) on a struct that `&mut self` methods change:
+  the entry invariant is `known.ranges.self-invariant.state_ok`; after a call on `self` it is
+  `way.ranges-returned-self.self-invariant`. Its type `Client-invariant-as-written` can't be imported,
+  so state lemmas over the fields and wrap the result in `record { state_ok = … }`. Build the new
+  field values in locals and assign them with no `self` method call in between: each `&mut self`
+  call and each `self.field.method()` makes its own invariant goal. Copy a `Copy` field out
+  (`let mut r = self.read; r.open(..); self.read = r;`) rather than calling a `&mut` method on it,
+  and move long `match` arms into their own methods so a joined `self` comes from one call.
+- (tls) Loops over `&mut self` keep the struct invariant only if the loop invariant states it:
+  `loop-fuel = λ now. ClientOk now.self.old.phase …` (a `&mut` argument's current value is
+  `now.X.old`; a local's is `now.X`).
+- (tls) A "nothing bad was emitted" clause over an event list: define `has_data` by recursion with
+  your own `or_data` (matching on its first argument), prove `has_data (e ++ [x]) ≡ or_data (is_data
+  x) (has_data e)` and put it in the ruleset. Pushing a non-data event then needs no hand proof.
+- (tls) `data` and `pos` are reserved and can't be binder names. To list a goal's facts, `known.zzz`
+  works on records; for a joined `match`, use `elim known.match-X.branch [ inl way ↦ way.zzz | … ]`.
+  A `?` hole prints the needed type, not the facts.
