@@ -1,0 +1,147 @@
+//! A text grid on `/fb`, and which bytes of `/fb` to write after it changes.
+
+use gfx::{render, to_bgrx, Surface, TextGrid};
+use std::marker::Model;
+
+ghost { from native.List use replicate };
+ghost { from std.List use foldl };
+ghost { from Rattle.gfx.specs use put, at };
+
+/// `/fb`'s width in pixels.
+pub const FB_WIDTH: usize = 1024;
+/// `/fb`'s height in pixels.
+pub const FB_HEIGHT: usize = 768;
+/// Text rows on the screen (16 pixel rows each).
+pub const TEXT_ROWS: usize = 48;
+/// Text columns on the screen (8 pixels each).
+pub const TEXT_COLS: usize = 128;
+
+/// A text grid, the picture last drawn of it, and the text rows changed since. Its model is
+/// `specs.ScreenState`.
+#[derive(Drop)]
+pub struct Screen {
+    grid: TextGrid,
+    fg: u32,
+    bg: u32,
+    surface: Surface,
+    dirty: Vec<bool>,
+    ghost wide: { surface.width ≡ 1024 },
+    ghost high: { surface.height ≡ 768 },
+    ghost marks: { length dirty ≡ 48 },
+    ghost cols_fit: { grid.cols ≤ 128 },
+    ghost rows_fit: { length grid.lines ≤ 48 },
+    ghost grid_ok: { specs.GridOk grid },
+    ghost kept: {
+        (px py : ℕ) → px < 1024 → py < 768 → specs.settled grid dirty px py ≡ true
+          → at 1024 surface.pixels px py ≡ specs.screen_px grid fg bg px py
+    },
+}
+
+impl Model for Screen {
+    ghost Value = { specs.ScreenState };
+    ghost Screen = {
+        λ grid fg bg surface dirty. record { grid = grid; fg = fg; bg = bg; pixels = surface.pixels; dirty = dirty }
+    };
+}
+
+/// `n` copies of `v`.
+fn marks(n: usize, v: bool) -> Vec<bool>
+    ensures { result ≡ replicate n v }
+{
+    let mut out = Vec::new();
+    out.extend_with_copies(v, n);
+    out
+}
+
+/// A 1024 × 768 picture filled with `color`.
+fn backdrop(color: u32) -> Surface
+    ensures { (result.width ≡ 1024) × (result.height ≡ 768) × (result.pixels ≡ replicate (1024 * 768) color) }
+{
+    let mut pixels = Vec::new();
+    pixels.extend_with_copies(color, FB_WIDTH * FB_HEIGHT);
+    Surface { width: FB_WIDTH, height: FB_HEIGHT, pixels }
+}
+
+impl Screen {
+    /// A blank grid of `cols` × `rows` cells (at least 1 and at most 128 × 48) at the top left of
+    /// the screen, in `fg` on `bg`; every text row is marked, so the first `flush` draws the
+    /// whole screen.
+    pub fn new(cols: usize, rows: usize, fg: u32, bg: u32) -> Screen
+        ensures grid {
+            result.grid ≡ record {
+              cols = min (max cols 1) types.screen-TEXT_COLS;
+              lines = replicate (min (max rows 1) types.screen-TEXT_ROWS)
+                (replicate (min (max cols 1) types.screen-TEXT_COLS) 32);
+              col = 0;
+              row = 0
+            }
+        }
+        ensures colors { (result.fg ≡ fg) × (result.bg ≡ bg) }
+        ensures all { result.dirty ≡ replicate 48 true }
+        ensures any_fb { (fb : List ℕ) → length fb ≡ specs.fb_size → specs.SyncsClean fb result }
+    {
+        let c = if cols > TEXT_COLS { TEXT_COLS } else { cols };
+        let r = if rows > TEXT_ROWS { TEXT_ROWS } else { rows };
+        Screen { grid: TextGrid::new(c, r), fg, bg, surface: backdrop(bg), dirty: marks(TEXT_ROWS, true) }
+    }
+
+    /// The grid.
+    pub fn grid(&self) -> &TextGrid
+        ensures { result.now ≡ self.now.grid }
+    {
+        &self.grid
+    }
+
+    /// Writes `bytes` to the grid, as `TextGrid::put_all`, and marks the text rows they change.
+    pub fn feed(&mut self, bytes: &[u8])
+        ensures grid { self.new.grid ≡ foldl put self.old.grid bytes.now }
+        ensures same { (self.new.fg ≡ self.old.fg) × (self.new.bg ≡ self.old.bg) × (self.new.pixels ≡ self.old.pixels) }
+        ensures still { (fb : List ℕ) → specs.SyncsClean fb self.old → specs.SyncsClean fb self.new }
+    {
+        for &b in bytes {
+            self.put(b);
+        }
+    }
+
+    fn put(&mut self, b: u8)
+        ensures grid { self.new.grid ≡ put self.old.grid b }
+        ensures same { (self.new.fg ≡ self.old.fg) × (self.new.bg ≡ self.old.bg) × (self.new.pixels ≡ self.old.pixels) }
+        ensures more { (r : ℕ) → specs.is_dirty self.old.dirty r ≡ true → specs.is_dirty self.new.dirty r ≡ true }
+    {
+        let (c0, r0) = self.grid.cursor();
+        let scroll = r0 + 1 == self.grid.rows()
+            && (b == 10 || (b >= 32 && b <= 126 && c0 + 1 == self.grid.cols()));
+        self.grid.put(b);
+        if scroll {
+            self.dirty = marks(TEXT_ROWS, true);
+        } else {
+            let (_, r1) = self.grid.cursor();
+            self.dirty[r0] = true;
+            self.dirty[r1] = true;
+        }
+    }
+
+    /// Draws the grid, and returns the writes that bring a framebuffer up to date: for each pixel
+    /// row of each marked text row, top to bottom, its `/fb` offset and its bytes. Then no row
+    /// is marked.
+    pub fn flush(&mut self) -> Vec<(usize, Vec<u8>)>
+        ensures same { (self.new.grid ≡ self.old.grid) × (self.new.fg ≡ self.old.fg) × (self.new.bg ≡ self.old.bg) }
+        ensures clean { self.new.dirty ≡ replicate 48 false }
+        ensures writes { result ≡ specs.writes self.new.pixels self.old.dirty 768 }
+        ensures shows { (fb : List ℕ) → specs.SyncsClean fb self.old → specs.Shows (specs.apply fb result) self.new }
+    {
+        render(&self.grid, &mut self.surface, self.fg, self.bg);
+        let (c, r) = self.grid.cursor();
+        self.surface.fill_rect(8 * c, 16 * r + 14, 8, 2, self.fg);
+        let mut out = Vec::new();
+        let mut y = 0;
+        while y < FB_HEIGHT {
+            if self.dirty[y / 16] {
+                out.push((y * 4096, to_bgrx(&self.surface, y)));
+            }
+            y += 1;
+        }
+        self.dirty = marks(TEXT_ROWS, false);
+        out
+    }
+}
