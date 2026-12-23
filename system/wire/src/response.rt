@@ -1,0 +1,402 @@
+//! HTTP/1.1 responses (RFC 9112), read one byte at a time. Each function here is proved equal to
+//! the function of the same name in `specs/Response.antt`.
+
+use crate::bytes::{all, copy, dec_value, eq_ci, hex_value, span, starts, DIGIT, FIELD, HEX, OWS, TCHAR};
+use crate::{Header, HttpError, HttpResponse, ResponseParser};
+use std::mem;
+
+/// The longest line, without its LF.
+pub const MAX_LINE: usize = 8192;
+/// The most bytes of status line, headers and trailers.
+pub const MAX_HEAD: usize = 65536;
+
+fn strip_cr(l: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.strip_cr l.now }
+{
+    if l.len() > 0 && l[l.len() - 1] == 13 {
+        return &l[..l.len() - 1];
+    }
+    l
+}
+
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ specs.is_digit c }
+{
+    c >= 48 && c <= 57
+}
+
+fn status_ok(l: &[u8]) -> bool
+    ensures value { result ≡ specs.status_ok l.now }
+    ensures long { result ≡ true → 12 ≤ length l.now }
+{
+    if l.len() < 12 {
+        return false;
+    }
+    starts(l, b"HTTP/1.") && (l[7] == 48 || l[7] == 49) && l[8] == 32 && is_digit(l[9]) && is_digit(l[10])
+        && is_digit(l[11]) && (l.len() == 12 || l[12] == 32)
+}
+
+fn status_code(l: &[u8]) -> u16
+    requires { specs.status_ok l.now ≡ true }
+    ensures { result ≡ specs.status_code l.now }
+{
+    ((l[9] - 48) as u16) * 100 + ((l[10] - 48) as u16) * 10 + (l[11] - 48) as u16
+}
+
+fn rtrim_len(v: &[u8]) -> usize
+    ensures { result ≡ specs.rtrim_len v.now }
+{
+    let mut i: usize = 0;
+    let mut keep: usize = 0;
+    for &c in v {
+        i += 1;
+        if !(c == 32 || c == 9) {
+            keep = i;
+        }
+    }
+    keep
+}
+
+fn header_rest(name: &[u8], rest: &[u8]) -> Option<Header>
+    ensures { result ≡ specs.header_rest name.now rest.now }
+{
+    if !all(rest, FIELD) {
+        return None;
+    }
+    let lead = span(rest, OWS);
+    let v = &rest[lead..];
+    let k = rtrim_len(v);
+    Some(Header { name: copy(name), value: copy(&v[..k]) })
+}
+
+fn parse_header(l: &[u8]) -> Option<Header>
+    ensures { result ≡ specs.parse_header l.now }
+{
+    let n = span(l, TCHAR);
+    if n == 0 || l.len() <= n {
+        return None;
+    }
+    if l[n] != 58 {
+        return None;
+    }
+    header_rest(&l[..n], &l[n + 1..])
+}
+
+fn chunk_size(l: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.chunk_size l.now }
+{
+    let d = span(l, HEX);
+    if d == 0 || d > 15 {
+        return None;
+    }
+    if d < l.len() && !(l[d] == 59 || l[d] == 32 || l[d] == 9) {
+        return None;
+    }
+    Some(hex_value(&l[..d]) as usize)
+}
+
+fn cl_value(v: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.cl_value v.now }
+{
+    if v.len() == 0 || v.len() > 15 || !all(v, DIGIT) {
+        return None;
+    }
+    Some(dec_value(v) as usize)
+}
+
+impl ResponseParser {
+    /// A parser that has read nothing.
+    pub fn new() -> ResponseParser
+        ensures { result ≡ specs.start }
+    {
+        ResponseParser {
+            phase: 0,
+            line: Vec::new(),
+            head: 0,
+            status: 0,
+            headers: Vec::new(),
+            body: Vec::new(),
+            left: 0,
+            length: 0,
+            has_length: false,
+            chunked: false,
+            error: HttpError::Malformed,
+        }
+    }
+
+    /// Reads the next piece of the response. Clause `cut`: a parser that has read `done` and is
+    /// fed `bytes` is the parser that read `done ++ bytes` in one piece. Clause `bounded`: its
+    /// buffers stay within MAX_LINE and MAX_HEAD.
+    pub fn feed(&mut self, bytes: &[u8])
+        ensures value { self.new ≡ specs.feed self.old bytes.now }
+        ensures cut { (done : List ℕ) → self.old ≡ specs.feed specs.start done → self.new ≡ specs.feed specs.start (done ++ bytes.now) }
+        ensures bounded { specs.Bounded self.old → specs.Bounded self.new }
+    {
+        self.feed_bytes(bytes);
+    }
+
+    fn feed_bytes(&mut self, bytes: &[u8])
+        ensures { self.new ≡ specs.feed self.old bytes.now }
+    {
+        for &b in bytes {
+            self.step(b);
+        }
+    }
+
+    /// Whether the response is complete (its body has all its bytes) before the input ends.
+    pub fn is_complete(&self) -> bool
+        ensures { result ≡ specs.complete self.now }
+    {
+        self.phase == 9
+    }
+
+    /// The response, at the end of the input.
+    pub fn finish(self) -> Result<HttpResponse, HttpError>
+        ensures { result ≡ specs.finish self }
+    {
+        let ResponseParser { phase, line: _, head: _, status, headers, body, left: _, length: _, has_length: _, chunked: _, error } = self;
+        if phase == 9 || phase == 3 {
+            return Ok(HttpResponse { status, headers, body });
+        }
+        if phase == 10 {
+            return Err(error);
+        }
+        Err(HttpError::Truncated)
+    }
+
+    fn fail(&mut self, e: HttpError)
+        ensures { self.new ≡ specs.fail self.old e }
+    {
+        self.phase = 10;
+        self.error = e;
+    }
+
+    fn with_length(&mut self, v: Option<usize>)
+        ensures { self.new ≡ specs.with_length self.old v }
+    {
+        match v {
+            None => self.fail(HttpError::Malformed),
+            Some(n) => {
+                if self.has_length && self.length != n {
+                    self.fail(HttpError::Malformed);
+                } else {
+                    self.has_length = true;
+                    self.length = n;
+                }
+            }
+        }
+    }
+
+    fn add_header(&mut self, h: Header)
+        ensures { self.new ≡ specs.add_header self.old h }
+    {
+        let is_cl = eq_ci(h.name.as_slice(), b"content-length");
+        let is_te = eq_ci(h.name.as_slice(), b"transfer-encoding");
+        let cl = cl_value(h.value.as_slice());
+        let chunked = eq_ci(h.value.as_slice(), b"chunked");
+        self.headers.push(h);
+        if is_cl {
+            self.with_length(cl);
+            return;
+        }
+        if is_te {
+            if chunked {
+                self.chunked = true;
+            } else {
+                self.fail(HttpError::Unsupported);
+            }
+        }
+    }
+
+    fn end_headers(&mut self)
+        ensures { self.new ≡ specs.end_headers self.old }
+    {
+        if self.status < 200 {
+            self.fail(HttpError::Unsupported);
+            return;
+        }
+        if self.status == 204 || self.status == 304 {
+            self.phase = 9;
+            return;
+        }
+        if self.chunked {
+            self.phase = 4;
+            return;
+        }
+        if self.has_length {
+            if self.length == 0 {
+                self.phase = 9;
+            } else {
+                self.phase = 2;
+                self.left = self.length;
+            }
+            return;
+        }
+        self.phase = 3;
+    }
+
+    fn on_header_line(&mut self, h: Option<Header>)
+        ensures { self.new ≡ specs.on_header_line self.old h }
+    {
+        match h {
+            None => self.fail(HttpError::Malformed),
+            Some(h) => self.add_header(h),
+        }
+    }
+
+    fn on_chunk_size(&mut self, n: Option<usize>)
+        ensures { self.new ≡ specs.on_chunk_size self.old n }
+    {
+        match n {
+            None => self.fail(HttpError::Malformed),
+            Some(n) => {
+                if n == 0 {
+                    self.phase = 8;
+                } else {
+                    self.phase = 5;
+                    self.left = n;
+                }
+            }
+        }
+    }
+
+    fn end_line_with(&mut self, l: &[u8])
+        ensures { self.new ≡ specs.end_line_with self.old l.now }
+    {
+        let p = self.phase;
+        if p == 0 {
+            if status_ok(l) {
+                self.status = status_code(l);
+                self.phase = 1;
+            } else {
+                self.fail(HttpError::Malformed);
+            }
+            return;
+        }
+        if p == 1 {
+            if l.len() == 0 {
+                self.end_headers();
+            } else {
+                self.on_header_line(parse_header(l));
+            }
+            return;
+        }
+        if p == 4 {
+            self.on_chunk_size(chunk_size(l));
+            return;
+        }
+        if p == 8 {
+            if l.len() == 0 {
+                self.phase = 9;
+            }
+        }
+    }
+
+    fn end_line(&mut self)
+        ensures { self.new ≡ specs.end_line self.old }
+    {
+        let line = mem::replace(&mut self.line, Vec::new());
+        self.end_line_with(strip_cr(line.as_slice()));
+    }
+
+    fn line_byte(&mut self, b: u8)
+        ensures { self.new ≡ specs.line_byte self.old b }
+    {
+        if b == 10 {
+            self.end_line();
+            return;
+        }
+        if self.line.len() >= MAX_LINE {
+            self.fail(HttpError::TooLarge);
+            return;
+        }
+        self.line.push(b);
+    }
+
+    fn head_byte(&mut self, b: u8)
+        ensures { self.new ≡ specs.head_byte self.old b }
+    {
+        if self.head >= MAX_HEAD {
+            self.fail(HttpError::TooLarge);
+            return;
+        }
+        self.head += 1;
+        self.line_byte(b);
+    }
+
+    fn length_byte(&mut self, b: u8)
+        ensures { self.new ≡ specs.length_byte self.old b }
+    {
+        self.body.push(b);
+        if self.left <= 1 {
+            self.left = 0;
+            self.phase = 9;
+        } else {
+            self.left -= 1;
+        }
+    }
+
+    fn chunk_byte(&mut self, b: u8)
+        ensures { self.new ≡ specs.chunk_byte self.old b }
+    {
+        self.body.push(b);
+        if self.left <= 1 {
+            self.left = 0;
+            self.phase = 6;
+        } else {
+            self.left -= 1;
+        }
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.step self.old b }
+    {
+        let p = self.phase;
+        if p == 0 || p == 1 || p == 8 {
+            self.head_byte(b);
+            return;
+        }
+        if p == 4 {
+            self.line_byte(b);
+            return;
+        }
+        if p == 2 {
+            self.length_byte(b);
+            return;
+        }
+        if p == 3 {
+            self.body.push(b);
+            return;
+        }
+        if p == 5 {
+            self.chunk_byte(b);
+            return;
+        }
+        if p == 6 {
+            if b == 13 {
+                self.phase = 7;
+            } else if b == 10 {
+                self.phase = 4;
+            } else {
+                self.fail(HttpError::Malformed);
+            }
+            return;
+        }
+        if p == 7 {
+            if b == 10 {
+                self.phase = 4;
+            } else {
+                self.fail(HttpError::Malformed);
+            }
+        }
+    }
+}
+
+/// Parses a whole response (`specs.parse_http`).
+pub fn parse_http(bytes: &[u8]) -> Result<HttpResponse, HttpError>
+    ensures { result ≡ specs.parse_http bytes.now }
+{
+    let mut p = ResponseParser::new();
+    p.feed(bytes);
+    p.finish()
+}

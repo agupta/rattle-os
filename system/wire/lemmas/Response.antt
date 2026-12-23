@@ -1,0 +1,118 @@
+-- The response parser: trimmed values fit, and the input may be cut anywhere.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use foldl-append
+from Rattle.wire.types use HttpError, HttpResponse, ResponseParser
+from Rattle.wire.types use Header, TooLarge
+from native.List use length-append
+from Rattle.wire.specs.Response use keep_step, rtrim_len, step, feed, feed_all, concat, start, finish, parse_http, Bounded, MAX_HEAD, MAX_LINE, fail, with_length, add_header, end_line_with,
+    cl_value, end_headers, on_header_line, on_chunk_size, parse_header, chunk_size, end_line, strip_cr, line_byte, head_byte
+
+pub keep-le : (l : List ℕ) (s : ℕ × ℕ) → s.1 ≤ s.0 → (foldl keep_step s l).1 ≤ s.0 + length l
+keep-le [] s le = omega (le)
+keep-le (c ∷ l) s le =
+    let le' : (keep_step s c).1 ≤ (keep_step s c).0 = grind (le) in
+    let ih = keep-le l (keep_step s c) le' in
+    grind (ih)
+
+pub rtrim-le : (v : List ℕ) → rtrim_len v ≤ length v
+rtrim-le v = omega (keep-le v (0, 0) (omega))
+
+-- Feeding one more piece is feeding the joined input.
+pub feed-cut : (s : ResponseParser) (done bytes : List ℕ) → feed (feed s done) bytes ≡ feed s (done ++ bytes)
+feed-cut s done bytes = sym (foldl-append step s done bytes)
+
+pub feed-all : (s : ResponseParser) (cs : List (List ℕ)) → feed_all s cs ≡ feed s (concat cs)
+feed-all s [] = refl
+feed-all s (c ∷ cs) = feed-all (feed s c) cs ∙ feed-cut s c (concat cs)
+
+-- The theorem of cut independence: however the input is cut into pieces, feeding the pieces one
+-- after another and then finishing gives what the spec parser gives on the whole input.
+pub cut-independence : (cs : List (List ℕ)) → finish (feed_all start cs) ≡ parse_http (concat cs)
+cut-independence cs = ap finish (feed-all start cs)
+
+-- ---- Bounded size
+--
+-- However long the input, the parser keeps at most MAX_LINE bytes of an unfinished line and reads
+-- at most MAX_HEAD bytes of status line, headers and trailers (`Bounded`, in the spec).
+
+-- What a complete line does leaves the line buffer and the head count alone.
+abbrev pub SameBuffers : ResponseParser → ResponseParser → Type 0
+SameBuffers s t = (t.line ≡ s.line) × (t.head ≡ s.head)
+
+pub cond-both : {A : Type 0} (P : A → Type 0) (c : Bool) {x y : A} → P x → P y → P (cond c x y)
+cond-both P true px _ = px
+cond-both P false _ py = py
+
+pub fail-same : (s : ResponseParser) (e : HttpError) → SameBuffers s (fail s e)
+fail-same s e = (refl, refl)
+
+pub length-same : (s : ResponseParser) (v : Option ℕ) → SameBuffers s (with_length s v)
+length-same s None = (refl, refl)
+length-same s (Some n) = cond-both (SameBuffers s) (s.has_length && not (eqb s.length n)) (refl, refl) (refl, refl)
+
+pub add-same : (s : ResponseParser) (h : Header) → SameBuffers s (add_header s h)
+add-same s h = (grind, grind)
+
+pub ends-same : (s : ResponseParser) → SameBuffers s (end_headers s)
+ends-same s = (grind, grind)
+
+pub header-same : (s : ResponseParser) (h : Option Header) → SameBuffers s (on_header_line s h)
+header-same s None = (refl, refl)
+header-same s (Some h) = add-same s h
+
+pub size-same : (s : ResponseParser) (n : Option ℕ) → SameBuffers s (on_chunk_size s n)
+size-same s None = (refl, refl)
+size-same s (Some n) = cond-both (SameBuffers s) _ (refl, refl) (refl, refl)
+
+pub end-same : (s : ResponseParser) (l : List ℕ) → SameBuffers s (end_line_with s l)
+end-same s l = (grind (ends-same s, header-same s (parse_header l), size-same s (chunk_size l)), grind (ends-same s, header-same s (parse_header l), size-same s (chunk_size l)))
+
+pub end-line-bounded : (s : ResponseParser) → s.head ≤ MAX_HEAD → Bounded (end_line s)
+end-line-bounded s le =
+    let same = end-same (record s { line = [] }) (strip_cr s.line) in
+    (rw same.1 le, rw same.0 (omega))
+
+pub line-bounded : (s : ResponseParser) (b : ℕ) → Bounded s → Bounded (line_byte s b)
+line-bounded s b ok =
+    cond-both Bounded (eqb b 10) (end-line-bounded s ok.0)
+        (by (leb MAX_LINE (length s.line)) refl)
+  where
+    by : (c : Bool) → leb MAX_LINE (length s.line) ≡ c
+        → Bounded (cond c (fail s TooLarge) (record s { line = s.line ++ [ b ] }))
+    by true _ = ok
+    by false e = let lt : length s.line < MAX_LINE = grind_qf only (e) in (ok.0, rw (length-append s.line [ b ]) (omega (lt)))
+
+pub head-bounded : (s : ResponseParser) (b : ℕ) → Bounded s → Bounded (head_byte s b)
+head-bounded s b ok = by (leb MAX_HEAD s.head) refl
+  where
+    by : (c : Bool) → leb MAX_HEAD s.head ≡ c
+        → Bounded (cond c (fail s TooLarge) (line_byte (record s { head = s.head + 1 }) b))
+    by true _ = ok
+    by false e = let lt : s.head < MAX_HEAD = grind_qf only (e) in line-bounded (record s { head = s.head + 1 }) b (omega (lt), ok.1)
+
+pub step-bounded : (s : ResponseParser) (b : ℕ) → Bounded s → Bounded (step s b)
+step-bounded s b ok =
+    let hb = head-bounded s b ok in
+    let lb = line-bounded s b ok in
+    (grind (hb.0, lb.0, ok.0), grind (hb.1, lb.1, ok.1))
+
+pub feed-bounded : (s : ResponseParser) (bytes : List ℕ) → Bounded s → Bounded (feed s bytes)
+feed-bounded s [] ok = ok
+feed-bounded s (b ∷ bytes) ok = feed-bounded (step s b) bytes (step-bounded s b ok)
+
+-- The theorem of bounded size.
+pub bounded : (bytes : List ℕ) → Bounded (feed start bytes)
+bounded bytes = feed-bounded start bytes (omega, omega)

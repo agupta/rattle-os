@@ -164,3 +164,29 @@ From `term`:
   `get_elem? l i ≡ Some x`; `cc (e, get_elem?-eq-get_or l d (at_bound l i e))` turns it into
   `get_or l i d ≡ x`.
 - Mutation runs that end in `git checkout -- DIR` also throw away uncommitted work: commit first.
+## From the wire crate (`system/wire`)
+
+- A parser that is a byte-at-a-time machine gets cut independence for free: spec `step`, let the
+  code's `feed` ensure `self.new ≡ foldl step self.old bytes.now` (a `for &b in bytes` loop with
+  invariant `foldl step now.self.old now.b-iterator ≡ foldl step now.args.self.old now.bytes.now`),
+  and the theorem is `foldl-append`. Give each helper method a contract `self.new ≡ specs.helper self.old …`
+  with the same `if` structure as the spec's `cond`s: the default tactic then proves them all.
+- A property kept by every branch of a nested `cond` over records (a bound on two fields, say) is
+  proved by `(grind (facts…), grind (facts…))`, one `grind` for each component; a `cond-both` lemma
+  with `_` for the condition can't be used, because `_` can't be inferred through `cond`.
+- `rw` and the default tactic can blow up (over 10M steps) on a spec that recurses on a large
+  numeral fuel (`read_name m 255 …`). Make the fuel `unfoldable pub FUEL` with a `FUEL-is : FUEL ≡ 255`
+  lemma, and use the lemma only where a goal needs the number.
+- To compute over a concrete prefix (`parse_url (http_scheme ++ x) ≡ after_scheme false x`), a typed
+  `let e : … = refl` often works where `rw` does not.
+- The `needs` import block of a proof file can be generated: collect every `NAME-goal {𝓁}` used and
+  write `from Rattle.CRATE.crate.needs use …` (a dozen lines of Python).
+- `picks` for `&s[a..]` is `between`, which is `drop`; rewrite with `drop-take` when it meets a `take`.
+- A call with two `requires` clauses takes `record { unnamed-1 = …; unnamed-2 = … }` (or the clause
+  names) as its requires goal.
+- A `where` helper can't call the function it belongs to: pass the induction hypotheses in as
+  arguments (`λ`s if they are needed at several values).
+- `pos`, `yes`, `no` are constructors in scope: don't name variables after them.
+- `→ Type` is a parse error at the end of a signature; write `→ Type 0`.
+- Test enum results with a `match` into a number (`HttpError::Malformed => 1`); comparing a `u16`
+  result minus a constant needs a range proof the tests don't have.
