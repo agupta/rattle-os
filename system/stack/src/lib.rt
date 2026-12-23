@@ -182,6 +182,9 @@ fn on_frame(st: &mut Stack, f: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
     ensures frames { specs.Emitted st.old.cfg (types.Frame f) st.new.cache out.old out.new }
     ensures slots { specs.KindMoved st.old.slots st.new.slots (specs.classify st.old.cfg f) result }
     ensures told { result ≡ specs.frame_told st.old.ports st.old.slots (specs.classify st.old.cfg f) }
+    ensures header_ok {
+        (src : List ℕ) (h : _) (p : List ℕ) → specs.classify st.old.cfg f ≡ types.TcpIn src h p → specs.HeaderOk h
+    }
 {
     let mut reply = Vec::new();
     if respond(&f, &st.cfg.me, &mut reply) {
@@ -280,6 +283,55 @@ fn on_udp_send(st: &mut Stack, sport: u16, dst: [u8; 4], dport: u16, data: Vec<u
     }
 }
 
+/// Nothing at run time: it states that every slot's connection is in its fields' ranges.
+fn tcbs_ok(slots: &[Slot])
+    ensures { specs.AllTcbOk slots.now }
+{
+}
+
+/// One input, dispatched to its handler.
+fn dispatch(st: &mut Stack, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    // Our addresses never change.
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    // The frames sent: first `respond`'s answer to a received frame, if any (so ARP requests
+    // for our address and pings are answered exactly as `net::respond` answers them), then
+    // only ARP requests and IPv4 frames from our addresses to the hardware address that the
+    // (new) ARP cache holds for the packet's next hop (the gateway's, off our subnet).
+    ensures frames { specs.Emitted st.old.cfg input st.new.cache out.old out.new }
+    // The connection table: a received TCP segment steps exactly the first slot whose
+    // 4-tuple it names (none if no slot does), the timer steps every slot, `Write` and
+    // `Shutdown` the slot they name, `Connect` opens a free one; each step of a connection is
+    // tcp's `step`, and the bytes told for a slot are the bytes that step delivered.
+    ensures slots { specs.SlotsMoved st.old.cfg input st.old.slots st.new.slots result }
+    // A received frame tells the application exactly: a UDP datagram to a bound port, or what
+    // the slot that a TCP segment names was told by its step (`frame_told`).
+    ensures told {
+        (f : List ℕ) → input ≡ types.Frame f
+        → result ≡ specs.frame_told st.old.ports st.old.slots (specs.classify st.old.cfg f)
+    }
+    // The TCP header a received frame carries holds values in its fields' ranges.
+    ensures header_ok {
+        (f : List ℕ) (src : List ℕ) (h : _) (p : List ℕ) → input ≡ types.Frame f
+        → specs.classify st.old.cfg f ≡ types.TcpIn src h p → specs.HeaderOk h
+    }
+{
+    match input {
+        Input::Frame(f) => on_frame(st, f, out),
+        Input::Timer => on_timer(st, out),
+        Input::Connect(ip, port) => on_connect(st, ip, port, out),
+        Input::Write(k, bytes) => on_slot(st, k, Event::Send(bytes), out),
+        Input::Shutdown(k) => on_slot(st, k, Event::Close, out),
+        Input::Bind(port) => {
+            on_bind(st, port);
+            Vec::new()
+        }
+        Input::UdpSend(sport, dst, dport, data) => {
+            on_udp_send(st, sport, dst, dport, data, out);
+            Vec::new()
+        }
+    }
+}
+
 impl Stack {
     /// A host with configuration `cfg`, nothing cached and no connections. `seed` picks the first
     /// local port (49152 and up) and the first initial sequence number.
@@ -323,21 +375,18 @@ impl Stack {
             (f : List ℕ) → input ≡ types.Frame f
             → result ≡ specs.frame_told self.old.ports self.old.slots (specs.classify self.old.cfg f)
         }
-    {
-        match input {
-            Input::Frame(f) => on_frame(self, f, out),
-            Input::Timer => on_timer(self, out),
-            Input::Connect(ip, port) => on_connect(self, ip, port, out),
-            Input::Write(k, bytes) => on_slot(self, k, Event::Send(bytes), out),
-            Input::Shutdown(k) => on_slot(self, k, Event::Close, out),
-            Input::Bind(port) => {
-                on_bind(self, port);
-                Vec::new()
-            }
-            Input::UdpSend(sport, dst, dport, data) => {
-                on_udp_send(self, sport, dst, dport, data, out);
-                Vec::new()
-            }
+        // The TCP header a received frame carries holds values in its fields' ranges.
+        ensures header_ok {
+            (f : List ℕ) (src : List ℕ) (h : _) (p : List ℕ) → input ≡ types.Frame f
+            → specs.classify self.old.cfg f ≡ types.TcpIn src h p → specs.HeaderOk h
         }
+        // tcp's in-order theorem, lifted: for each slot whose peer is honest (`PeerHonest`: every
+        // segment naming the slot's 4-tuple is `Honest` about the peer's stream S), the bytes the
+        // application has been told for the slot keep satisfying tcp's `RecvInv` (a prefix of S,
+        // each byte once, in order), unless `Connect` reused the slot.
+        ensures in_order { specs.InOrder self.old.cfg input self.old.slots self.new.slots result }
+    {
+        tcbs_ok(&self.slots);
+        dispatch(self, input, out)
     }
 }
