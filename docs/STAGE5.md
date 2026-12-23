@@ -257,3 +257,23 @@ writes added to the per-command call lists (`/fb` writes are not disk writes: `r
 - Tests: real-shaped certificates generated with OpenSSL on this machine (RSA and ECDSA leaf,
   intermediate, root; expired; wrong host; non-CA issuer; bad path length; unknown critical
   extension), parsed fields compared with OpenSSL's own dump.
+
+## fetch: name to bytes (crate `system/fetch`, depends on `//stack`, `//wire`; binary `demo`)
+
+- Pure core `Fetch`: one retrieval of an `http://host[:port]/path` URL, driven over
+  `stack::Stack`: `step(&mut self, &mut Stack, Event, frames: &mut Vec<Frame>) -> Status`, `Event`
+  being a `stack::Output`, a tick, or `Start`. Phases: resolve (a dotted-quad host skips DNS;
+  otherwise a `wire` A query over UDP to the configured resolver, retried on ticks, the answer
+  matched by id and name), connect, send `wire::write_request`, feed `wire::ResponseParser`,
+  finish on completion or close; one redirect hop limit of 5 (`Location`, same rules); a body cap
+  and a tick deadline, both parameters.
+- Contracts against a spec machine: the request sent is exactly `write_request` for the URL's
+  host and path; the address connected to is an A record of a response whose id and question
+  match the query sent (or the literal); the bytes returned are `wire`'s `parse_http` of exactly
+  the bytes the connection delivered, in order (using stack's lifted in-order clause); the body
+  never exceeds the cap; every failure ends in a named `Error`; total on any event in any phase.
+- Demo on the nucleus: fetches a few URLs (by name and by address, one chunked, one redirect, one
+  not found, one unresolvable) from host-side Python servers and prints status, length and a
+  hash; QEMU tests in the style of `tests/stack.py`, including the lossy link.
+- `https:` is a later wave (needs `tls` + `x509` + `rsa`); keep the transport behind a small
+  trait or enum so a TLS stream can be slotted between the connection and the parser.
