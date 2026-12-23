@@ -1,0 +1,121 @@
+-- ChaCha20, written from RFC 8439 (June 2018), sections 2.1 to 2.4. Section numbers refer to it.
+-- A word is a natural number below 2 ^ 32; a byte one below 256; a byte string a list of bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- 2.1: "+" is addition of words modulo 2 ^ 32, "^" is bitwise XOR, and "<<< n" is an n-bit left
+-- rotation (roll) of a word: the bits shifted out at the top come back in at the bottom.
+abbrev pub add32 : ℕ → ℕ → ℕ
+add32 x y = (x + y) % 2 ^ 32
+
+abbrev pub roll : ℕ → ℕ → ℕ
+roll x n = bit_or (x * 2 ^ n % 2 ^ 32) (x / 2 ^ (32 - n))
+
+-- 2.1: the quarter round on the words a, b, c, d.
+--    a += b; d ^= a; d <<<= 16;
+--    c += d; b ^= c; b <<<= 12;
+--    a += b; d ^= a; d <<<= 8;
+--    c += d; b ^= c; b <<<= 7;
+-- Each name below is that variable after its step: a1 after the first "a += b", a2 after the second.
+abbrev pub quarter_round : ℕ → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ × ℕ
+quarter_round a b c d =
+    let a1 = add32 a b in let d1 = roll (bit_xor d a1) 16 in
+    let c1 = add32 c d1 in let b1 = roll (bit_xor b c1) 12 in
+    let a2 = add32 a1 b1 in let d2 = roll (bit_xor d1 a2) 8 in
+    let c2 = add32 c1 d2 in let b2 = roll (bit_xor b1 c2) 7 in
+    (a2, b2, c2, d2)
+
+-- 2.2: QUARTERROUND(x, y, z, w) applies the quarter round to the words of the state (16 words,
+-- numbered 0 to 15) at indices x, y, z and w, and puts the results back at those indices.
+abbrev pub QUARTERROUND : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+QUARTERROUND s x y z w =
+    let r = quarter_round (get_or s x 0) (get_or s y 0) (get_or s z 0) (get_or s w 0) in
+    set (set (set (set s x r.0) y r.1) z r.2) w r.3
+
+-- 2.3.1: inner_block, a column round then a diagonal round.
+abbrev pub inner_block : List ℕ → List ℕ
+inner_block s =
+    let s1 = QUARTERROUND s 0 4 8 12 in
+    let s2 = QUARTERROUND s1 1 5 9 13 in
+    let s3 = QUARTERROUND s2 2 6 10 14 in
+    let s4 = QUARTERROUND s3 3 7 11 15 in
+    let s5 = QUARTERROUND s4 0 5 10 15 in
+    let s6 = QUARTERROUND s5 1 6 11 12 in
+    let s7 = QUARTERROUND s6 2 7 8 13 in
+    QUARTERROUND s7 3 4 9 14
+
+-- inner_block applied n times.
+abbrev pub inner_blocks : ℕ → List ℕ → List ℕ
+inner_blocks zero s = s
+inner_blocks (suc n) s = inner_block (inner_blocks n s)
+
+-- 2.3: word j of a byte string read in little-endian order (bytes 4j to 4j + 3).
+abbrev pub le_word : List ℕ → ℕ → ℕ
+le_word b j =
+    get_or b (4 * j) 0 + get_or b (4 * j + 1) 0 * 256 + get_or b (4 * j + 2) 0 * 65536
+        + get_or b (4 * j + 3) 0 * 16777216
+
+-- 2.3: the initial state. Words 0-3 are the constants 0x61707865, 0x3320646e, 0x79622d32 and
+-- 0x6b206574; words 4-11 the 256-bit key, read as eight little-endian words; word 12 the block
+-- count; words 13-15 the 96-bit nonce, read as three little-endian words.
+abbrev pub initial_state : List ℕ → ℕ → List ℕ → List ℕ
+initial_state key counter nonce = [
+    1634760805, 857760878, 2036477234, 1797285236,
+    le_word key 0, le_word key 1, le_word key 2, le_word key 3,
+    le_word key 4, le_word key 5, le_word key 6, le_word key 7,
+    counter, le_word nonce 0, le_word nonce 1, le_word nonce 2 ]
+
+-- 2.3: a word as four bytes, little-endian.
+abbrev pub word_bytes : ℕ → List ℕ
+word_bytes x = [ x % 256, x / 256 % 256, x / 65536 % 256, x / 16777216 % 256 ]
+
+-- 2.3: "state += working_state" word by word, then "serialize(state)": the first n words of the
+-- sum, each as four bytes little-endian.
+abbrev pub serialize_sum : ℕ → List ℕ → List ℕ → List ℕ
+serialize_sum zero _ _ = []
+serialize_sum (suc i) state working =
+    serialize_sum i state working ++ word_bytes (add32 (get_or state i 0) (get_or working i 0))
+
+-- 2.3: chacha20_block(key, counter, nonce): 20 rounds, that is 10 times inner_block, on a copy of
+-- the initial state; then the sum of the two states, serialized (64 bytes).
+abbrev pub chacha20_block : List ℕ → ℕ → List ℕ → List ℕ
+chacha20_block key counter nonce =
+    let state = initial_state key counter nonce in
+    serialize_sum 16 state (inner_blocks 10 state)
+
+-- 2.4: a block of plaintext XORed with key stream, byte by byte. It is as long as the shorter of
+-- the two, so a last, partial block uses only the first bytes of its key stream, as 2.4 says.
+abbrev pub xor_bytes : List ℕ → List ℕ → List ℕ
+xor_bytes (a ∷ rest_a) (b ∷ rest_b) = bit_xor a b ∷ xor_bytes rest_a rest_b
+xor_bytes [] _ = []
+xor_bytes (a ∷ rest_a) [] = []
+
+-- 2.4: chacha20_encrypt(key, counter, nonce, plaintext). Block j (j = 0, 1, ...) of the
+-- plaintext, its bytes 64j to 64j + 63 (fewer for the last), is XORed with
+-- chacha20_block(key, counter + j, nonce). The block count is a 32-bit word (2.3), so counter + j
+-- is taken modulo 2 ^ 32; the RFC leaves longer messages out of scope.
+abbrev pub encrypt_blocks : ℕ → List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+encrypt_blocks zero _ _ _ _ = []
+encrypt_blocks (suc j) key counter nonce plaintext =
+    encrypt_blocks j key counter nonce plaintext
+        ++ xor_bytes (take 64 (drop (64 * j) plaintext)) (chacha20_block key (add32 counter j) nonce)
+
+-- The number of blocks, the last one possibly partial: ceil(len / 64).
+abbrev pub block_count : ℕ → ℕ
+block_count n = (n + 63) / 64
+
+abbrev pub chacha20_encrypt : List ℕ → ℕ → List ℕ → List ℕ → List ℕ
+chacha20_encrypt key counter nonce plaintext =
+    encrypt_blocks (block_count (length plaintext)) key counter nonce plaintext

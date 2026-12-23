@@ -1,0 +1,118 @@
+//! ChaCha20, RFC 8439 sections 2.1 to 2.4. `specs/Chacha20.antt` is the definition it is proved
+//! against, and each function here is one of its definitions.
+
+/// x <<< n.
+fn roll(x: u32, n: u32) -> u32
+    requires { (0 < n) × (n < 32) }
+    ensures { result ≡ specs.roll x n }
+{
+    (x << n) | (x >> (32 - n))
+}
+
+fn quarter_round(a: u32, b: u32, c: u32, d: u32) -> (u32, u32, u32, u32)
+    ensures { result ≡ specs.quarter_round a b c d }
+{
+    let a1 = a.wrapping_add(b);
+    let d1 = roll(d ^ a1, 16);
+    let c1 = c.wrapping_add(d1);
+    let b1 = roll(b ^ c1, 12);
+    let a2 = a1.wrapping_add(b1);
+    let d2 = roll(d1 ^ a2, 8);
+    let c2 = c1.wrapping_add(d2);
+    let b2 = roll(b1 ^ c2, 7);
+    (a2, b2, c2, d2)
+}
+
+/// QUARTERROUND(x, y, z, w) on the state.
+fn quarterround(s: &mut [u32; 16], x: usize, y: usize, z: usize, w: usize)
+    requires { (x < 16) × (y < 16) × (z < 16) × (w < 16) }
+    ensures { s.new ≡ specs.QUARTERROUND s.old x y z w }
+{
+    let r = quarter_round(s[x], s[y], s[z], s[w]);
+    s[x] = r.0;
+    s[y] = r.1;
+    s[z] = r.2;
+    s[w] = r.3;
+}
+
+fn inner_block(s: &mut [u32; 16])
+    ensures { s.new ≡ specs.inner_block s.old }
+{
+    quarterround(s, 0, 4, 8, 12);
+    quarterround(s, 1, 5, 9, 13);
+    quarterround(s, 2, 6, 10, 14);
+    quarterround(s, 3, 7, 11, 15);
+    quarterround(s, 0, 5, 10, 15);
+    quarterround(s, 1, 6, 11, 12);
+    quarterround(s, 2, 7, 8, 13);
+    quarterround(s, 3, 4, 9, 14);
+}
+
+/// Word j of a byte string, little-endian.
+fn le_word(b: &[u8], j: usize) -> u32
+    requires { 4 * j + 3 < length b.now }
+    ensures { result ≡ specs.le_word b.now j }
+{
+    (b[4 * j] as u32)
+        + (b[4 * j + 1] as u32) * 256
+        + (b[4 * j + 2] as u32) * 65536
+        + (b[4 * j + 3] as u32) * 16777216
+}
+
+fn initial_state(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u32; 16]
+    ensures { result ≡ specs.initial_state key.now counter nonce.now }
+{
+    [
+        0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+        le_word(key, 0), le_word(key, 1), le_word(key, 2), le_word(key, 3),
+        le_word(key, 4), le_word(key, 5), le_word(key, 6), le_word(key, 7),
+        counter, le_word(nonce, 0), le_word(nonce, 1), le_word(nonce, 2),
+    ]
+}
+
+/// chacha20_block(key, counter, nonce): 64 bytes of key stream.
+pub fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> Vec<u8>
+    ensures { result ≡ specs.chacha20_block key.now counter nonce.now }
+{
+    let state = initial_state(key, counter, nonce);
+    let mut working = state;
+    for round in 0..10usize {
+        inner_block(&mut working);
+    }
+    let mut out = Vec::new();
+    for i in 0..16 {
+        let x = state[i].wrapping_add(working[i]);
+        out.push((x % 256) as u8);
+        out.push((x / 256 % 256) as u8);
+        out.push((x / 65536 % 256) as u8);
+        out.push((x / 16777216 % 256) as u8);
+    }
+    out
+}
+
+/// Appends data XOR key stream, byte by byte.
+fn xor_into(out: &mut Vec<u8>, input: &[u8], stream: &[u8])
+    requires { length input.now ≤ length stream.now }
+    ensures { out.new ≡ out.old ++ specs.xor_bytes input.now stream.now }
+{
+    for i in 0..input.len() {
+        out.push(input[i] ^ stream[i]);
+    }
+}
+
+/// chacha20_encrypt(key, counter, nonce, plaintext); decryption is the same function.
+pub fn chacha20_encrypt(key: &[u8; 32], counter: u32, nonce: &[u8; 12], plaintext: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.chacha20_encrypt key.now counter nonce.now plaintext.now }
+{
+    let mut out = Vec::new();
+    let count = plaintext.len() / 64 + (if plaintext.len() % 64 == 0 { 0 } else { 1 });
+    let mut block_counter = counter;
+    for j in 0..count {
+        let stream = chacha20_block(key, block_counter, nonce);
+        let start = 64 * j;
+        let end = if plaintext.len() - start < 64 { plaintext.len() } else { start + 64 };
+        xor_into(&mut out, &plaintext[start..end], &stream);
+        block_counter = block_counter.wrapping_add(1);
+    }
+    out
+}
