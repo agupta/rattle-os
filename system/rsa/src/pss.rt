@@ -1,0 +1,104 @@
+//! RSASSA-PSS signature verification with SHA-256, MGF1-SHA-256 and a 32-byte salt (RFC 8017 8.1.2,
+//! 9.1.2 and B.2.1), proved equal to `specs.rsassa_pss_verify` (`specs/Rsa.antt`).
+
+use store::sha256;
+use crate::BigUint;
+use crate::bytes::{all_zero, bit_len, octet_len, push_all, push_fill, same_bytes, xor_bytes};
+use crate::pkcs1::rsavp1;
+
+/// MGF1 with SHA-256 (B.2.1).
+pub fn mgf1(seed: &[u8], mask_len: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.mgf1 seed.now mask_len }
+{
+    if mask_len > 137438953472 {
+        return None;
+    }
+    let count = (mask_len + 31) / 32;
+    let mut t: Vec<u8> = Vec::new();
+    for c in 0..count {
+        let mut input: Vec<u8> = Vec::new();
+        push_all(&mut input, seed);
+        input.push(((c / 16777216) % 256) as u8);
+        input.push(((c / 65536) % 256) as u8);
+        input.push(((c / 256) % 256) as u8);
+        input.push((c % 256) as u8);
+        let hc = sha256(&input);
+        push_all(&mut t, &hc);
+    }
+    t.truncate(mask_len);
+    Some(t)
+}
+
+/// EMSA-PSS-VERIFY steps 10 to 14, given H, the DB of step 9 and mHash.
+fn pss_finish(em_len: usize, h: &[u8], db: &[u8], m_hash: &[u8]) -> bool
+    requires { (66 ≤ em_len) × (length db.now ≡ em_len - 33) }
+    ensures { result ≡ specs.pss_finish em_len h.now db.now m_hash.now }
+{
+    let ps_len = em_len - 66;
+    if !all_zero(&db[0..ps_len]) {
+        return false;
+    }
+    if db[ps_len] != 1 {
+        return false;
+    }
+    let mut mp: Vec<u8> = Vec::new();
+    push_fill(&mut mp, 8, 0);
+    push_all(&mut mp, m_hash);
+    push_all(&mut mp, &db[db.len() - 32..]);
+    let h2 = sha256(&mp);
+    same_bytes(h, &h2)
+}
+
+/// EMSA-PSS-VERIFY(M, EM, emBits) with SHA-256 and sLen = 32, for EM of emLen = ⌈emBits/8⌉ octets.
+fn emsa_pss_verify(m: &[u8], em: &[u8], em_bits: u128) -> bool
+    requires { length em.now ≡ (em_bits + 7) / 8 }
+    ensures { result ≡ specs.emsa_pss_verify m.now em.now em_bits }
+{
+    let em_len = em.len();
+    if em_len < 66 {
+        return false;
+    }
+    if em[em_len - 1] != 0xbc {
+        return false;
+    }
+    let z = (8 * (em_len as u128) - em_bits) as usize;
+    let limit: u32 = 1 << (8 - z);
+    let masked_db = &em[0..em_len - 33];
+    let h = &em[em_len - 33..em_len - 1];
+    if (masked_db[0] as u32) >= limit {
+        return false;
+    }
+    match mgf1(h, em_len - 33) {
+        None => false,
+        Some(db_mask) => {
+            let mut db = xor_bytes(masked_db, &db_mask);
+            db[0] = ((db[0] as u32) % limit) as u8;
+            let m_hash = sha256(m);
+            pss_finish(em_len, h, &db, &m_hash)
+        }
+    }
+}
+
+/// RSASSA-PSS-VERIFY((n, e), M, S) with SHA-256, MGF1-SHA-256 and a 32-byte salt: whether
+/// `signature` is a valid signature of `message` under the public key with modulus n and exponent e
+/// (both big-endian bytes).
+pub fn verify_pss_sha256(n: &[u8], e: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.rsassa_pss_verify (specs.os2ip n.now) (specs.os2ip e.now) message.now signature.now }
+{
+    let k = octet_len(n);
+    if signature.len() != k {
+        return false;
+    }
+    let mod_bits = bit_len(n);
+    let em_bits = if mod_bits > 0 { mod_bits - 1 } else { 0 };
+    let nn = BigUint::from_be_bytes(n);
+    let ee = BigUint::from_be_bytes(e);
+    let s = BigUint::from_be_bytes(signature);
+    match rsavp1(&nn, &ee, &s) {
+        None => false,
+        Some(m) => match m.to_be_bytes(((em_bits + 7) / 8) as usize) {
+            None => false,
+            Some(em) => emsa_pss_verify(message, &em, em_bits),
+        },
+    }
+}
