@@ -42,6 +42,9 @@ impl Connection {
     pub fn close(&mut self) -> Vec<u8>;
     pub fn is_closed(&self) -> bool;
 }
+// Connection's field `received` (visible to specs) is all the application data `step` reported,
+// in order; `fetch`'s `Secure` states its theorem in terms of it. It costs a second copy of the
+// response's bytes.
 
 pub mod time { pub fn x509_time(unix: u64) -> u64; }   // seconds since 1970 → YYYYMMDDHHMMSS
 ```
@@ -91,9 +94,12 @@ Clauses:
 |---|---|---|
 | `Connection::step` | `data_authenticated` | if the returned events contain `Data`, `specs.Authenticated self.trust.anchors self.trust.now self.client` |
 | `Connection::step` | `same` | the anchors and the time are unchanged |
+| `Connection::step` | `authenticated` | once the client is `verified`, `Authenticated` holds, and `verified` is never reset |
+| `Connection::step` | `received`, `name` | `received` (a field: all the application data reported so far) grows by exactly `specs.app_data` of the returned events, in order; the server name is unchanged |
 | `Connection::authenticated` | | `result ≡ true → specs.Authenticated …` |
-| `Connection::new` | `made` | the verifier is the one given, the client's name is `host`, not verified |
-| `Connection::start`, `send`, `close` | `same` | the verifier is unchanged |
+| `Connection::new` | `made`, `empty` | the verifier is the one given, the client's name is `host`, not verified; `received` is empty |
+| `Connection::start`, `send`, `close` | `same`, `kept` | the verifier is unchanged; the name and `received` are kept; `send` and `close` keep `Authenticated` |
+| `Connection::send` | `authenticated` | records come out only if `Authenticated` held before the call |
 | `Connection` | invariant `facts` | `tls`'s `VFacts` for `ChainOk`/`Pending`/`SignedBy`: what the client recorded as accepted was accepted by this verifier |
 | `Trust::new` | `made`, `refused` | the anchors are `parse_all` of the DER given, the time is `now`; `None` exactly when an anchor does not parse |
 | `impl Verifier for Trust` | `accepted`, `signed`, `kept`, `unchanged` (the trait's clauses) | with `chain_ok = ChainOk anchors now`, `pending = Pending leaf` (the stored key is the parsed chain's `leaf_key`), `signed_by = SignedBy`, `same` = equal anchors and time |

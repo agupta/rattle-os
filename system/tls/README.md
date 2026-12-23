@@ -160,6 +160,8 @@ Clauses on the public functions:
 | `step` | `monotone` | `verified` is never reset |
 | `step` | `data_after_finished` | if the returned events contain `Data`, the client is `verified` (so, by the invariant, the server's Finished was checked against the transcript) |
 | `send` | `monotone`, `sent_after_finished` | `send` returns records only if the client was already `verified` |
+| `close` | `monotone` | `verified` is not reset |
+| `step`, `on_record`, `on_content`, `on_message`, `on_handshake_bytes` | `name` | the server name is unchanged (for `trust` and `fetch`, whose theorems name the host) |
 | `verified` | `result ≡ self.verified` | |
 
 A second ghost field, `auth_ok : specs.AuthOk phase verified transcript hello_len fin_start auth

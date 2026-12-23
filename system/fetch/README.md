@@ -1,7 +1,7 @@
 # fetch: name to bytes
 
-The crate is the "fetch: name to bytes" item of `docs/STAGE5.md`. `Fetch` is one retrieval of an
-`http://host[:port]/path` URL, driven over `stack::Stack`:
+The crate is the "fetch: name to bytes" item of `docs/STAGE5.md`, and the "https" item after it.
+`Fetch` is one retrieval of an `http://host[:port]/path` URL, driven over `stack::Stack`:
 - resolve the host: a dotted quad skips DNS; any other name is asked for with a `wire` A query
   over UDP to the configured resolver, asked again on ticks, and the answer is matched by id and
   question;
@@ -13,17 +13,25 @@ The crate is the "fetch: name to bytes" item of `docs/STAGE5.md`. `Fetch` is one
 `Fetch` is pure: `Fetch::step` takes one event, steps the stack on the inputs that the spec machine
 decided, and says how the fetch stands. The demo at `demo/` runs it on the nucleus.
 
+`Secure` (`src/secure.rt`) is a fetch of an `http:` or `https://host[:port]/path` URL (port 443 by
+default): on an `https:` connection it runs a `trust::Connection` for the host between TCP and
+the machine. The request goes out through the session's `send`, only once the server is
+authenticated; the parser is fed the application data the session reports. Redirects may move
+between `http:` and `https:`. The trust anchors, the time and the randomness are parameters. The
+demo at `https/` runs it on the nucleus against TLS servers on the host.
+
 Builds and tests (run from the worktree root):
 
 ```
-tools/rbuild build //fetch/... //wire/... //stack/...  # the verdict: crate, tests, demo
-tools/rbuild test //fetch:all                          # 9 unit tests
-make build/fetch.elf build/nucleus.elf                 # the demo binary
+tools/rbuild build //fetch/... //wire/... //stack/...  # the verdict: crate, tests, both demos
+tools/rbuild test //fetch:all                          # 13 unit tests
+make build/fetch.elf build/https.elf build/nucleus.elf # the demo binaries
 python3 tests/fetch.py                                 # the demo on QEMU: six URLs
 python3 tests/fetch.py --lossy                         # the same, every 7th frame dropped
+python3 tests/https.py                                 # the https demo on QEMU: eleven URLs
 ```
 
-`make test` runs both QEMU tests, from `tests/all.sh`.
+`make test` runs the three QEMU tests, from `tests/all.sh`.
 
 ## API
 
@@ -59,11 +67,24 @@ stepped) and `Quad.antt`.
   - `Pending`;
   - `Done(HttpResponse)` or `Failed(Error)`, each returned once, on the step that ends the fetch;
   - `Over`, on every later step.
-- **`Error`** names every way a fetch can fail: `BadUrl`, `Https`, `BadName`, `NoAddress`,
-  `DnsTimeout`, `NoSlot`, `Refused`, `Reset`, `Http(HttpError)`, `BodyTooLarge`,
-  `TooManyRedirects`, `Timeout`.
-- **`Transport`** sits between the connection and the parser. `outgoing` and `incoming` are the
-  points where a TLS session is to go. Today it has one variant, `Plain`, the identity.
+- **`Error`** names every way a fetch can fail: `BadUrl`, `Https` (an `https:` URL given to a
+  plain `Fetch`), `BadName`, `NoAddress`, `DnsTimeout`, `NoSlot`, `Refused`, `Reset`,
+  `Http(HttpError)`, `BodyTooLarge`, `TooManyRedirects`, `Timeout`, `TlsFailed(alert)` (only from
+  `Secure`: the alert the session sent or received; 80 if the session could not be made, reported
+  no authentication, or the server closed TCP without close_notify while the session was live).
+- **`Transport`** is `Plain` or `Tls`, chosen by the URL's scheme. The machine deals in HTTP bytes
+  for both (`outgoing` and `incoming` are the identity); with `Tls`, `Secure` runs the session.
+- **`Fetch.tls`**: whether `https:` URLs may be fetched; `false` from `Fetch::new` (they fail with
+  `Https`), `true` in `Secure`.
+- **`Fetch::decide(&mut self, ev) -> (Vec<Input>, Status)`**: the machine's step without stepping
+  the stack (`self.new ≡ settled (react self.old ev)`, the inputs are its `todo`, the status its
+  `status`). `Secure` uses it.
+- **`Secure::new(url: &[u8], params, anchors: Vec<Vec<u8>>, now: u64, entropy: Vec<[u8; 32]>) ->
+  Secure`.** `anchors`: the DER certificates trusted, and nothing else is; `now`: YYYYMMDDHHMMSS
+  (UTC); `entropy`: random values, two per TLS connection (12 cover a start and 5 redirects; a
+  TLS connection with none left fails with `TlsFailed(80)`).
+- **`Secure::step(&mut self, stack, ev, frames, told) -> Status`**, used exactly as
+  `Fetch::step` (the same rule about `told`). **`Secure::is_over(&self) -> bool`.**
 - **`quad::literal(&[u8]) -> Option<[u8; 4]>`**: four decimal parts of 1–3 digits, each at most
   255, separated by single dots.
 - **Not in `wire` before**: `ResponseParser::body_len` (added to `wire`, with
@@ -171,6 +192,83 @@ stream S, each byte once, and it is all of S once the peer's FIN is taken. Two c
 order" to "D is `delivered k` over all the stack's steps since `Opened(k)`" is not proved, because
 the demo's control logic is not (see below).
 
+### https: `Secure`
+
+Specs: `specs/Secure.antt`; lemmas: `lemmas/Secure.antt`; the answers to the code's goals:
+`proofs/Secure.antt`. `Secure` holds a `Core`: the machine (`fetch`), the session of the last TLS
+connection (`session: Option<trust::Connection>`), whether it is live on the connection the
+fetch holds (`live`, in slot `slot`), the anchors, the time, the entropy.
+
+**The machine.** `Fetch`'s spec machine is the same, with three changes, each an addition: a
+`tls` flag (`https:` URLs fail with `Https` unless it is set, as before for a plain `Fetch`), the
+`Tls` transport and port 443 for `https:` URLs (`HoldsUrl` now says `transport ≡ cond u.https Tls
+Plain`, the port is 443 or 80 by scheme, and `https → tls`), and `react_fail f a`: the session
+failed with alert a, so the connection is closed and the fetch fails with `TlsFailed a`. The
+clauses of `Fetch::step` are unchanged in meaning (`url`'s `HoldsUrl` is stronger).
+
+**The invariant `Bound`** (the struct invariant of `Secure`, `BoundAhead s []`):
+- **live session** (`LiveAhead`): if `live`, the session exists, it checks the server against
+  exactly the anchors given (`parse_all anchors ≡ Some c.trust.anchors`) at the time given, the
+  fetch holds the connection in `slot` with transport `Tls`, the session's server name is the
+  fetch's host, and the parser has read exactly `c.received`, all the application data the
+  session reported (`Got fetch D` with `c.received ≡ D`);
+- **no request before authentication**: an `https:` fetch in phase RECEIVING (the phase the
+  machine enters when it writes its request, which `inputs` says is its only write) has a live
+  session with `trust`'s `Authenticated` for its client;
+- **before the session**: an `https:` fetch that holds a connection without a live session is
+  opening it, and its parser has read nothing;
+- `HoldsUrl` and `tls ≡ true`.
+
+**The clauses of `Secure::step`**:
+- **`done`**: `result ≡ Done r` and the fetch's transport is `Tls` → `SecureDone`: there is a
+  session c with `Authenticated c.trust.anchors c.trust.now c.client`, c checks against
+  exactly the anchors and time given to `new` (`Anchored`, and the `config` clause below), its
+  server name `c.client.name` is the fetch's host, which is the host of its (final, after
+  redirects) URL, an `https:` URL (`UrlHost`); and `c.received ≡ D ++ E` with `parse_http D ≡ Ok
+  r` and `length r.body ≤ cap`. D is everything the session reported up to and including the
+  event on which the response completed; E is what it reported after that in the same step
+  (records that arrived in the same segment).
+- **`request`**: transport `Tls` and phase RECEIVING → live and `Authed` (from `Bound`).
+- **`config`**: the anchors and the time do not change.
+- **`plain`**: if the transport is `Plain` before and after the event (an `http:` URL), the step
+  is `Fetch::step`: `self.new.core.fetch ≡ settled (react old ev)`, the status is `react`'s, and
+  `Ran stack.old (react old ev).todo …`: the stack was stepped on exactly the machine's inputs.
+
+`Authenticated` is `trust`'s statement (`system/trust/README.md`): the chain parsed and was
+accepted for `c.client.name` under the anchors at the time (`ChainOk`), the CertificateVerify was
+checked under the leaf's key over the transcript (`SignedBy`), and the server's Finished was
+checked (`HandshakeOk`).
+
+**How it is proved.** The code mirrors the specs. `dispatch` decides who handles a raw event
+(`specs.dispatch`): on the TLS connection the fetch holds, bytes go to the live session (or are
+dropped before it starts), TCP established starts the session (or is ignored), and TCP closed by
+the server while the session is live is a failure; everything else goes to the machine (`op`:
+`decide`, then the inputs through the session by `wrap`, then the stack). Each part has a
+relation in the specs (`Op`, `OpFail`, `OneRel`, `KeptC`, `Kept`) proved by the default tactic,
+and the lemmas prove what each part keeps:
+- `op-ok` (with `op-live`, `op-recv`, `op-idle`, `op-done`): one machine step on an event that is
+  `Ready` keeps `BoundAhead` (the event's bytes on the slot moving from `ahead` to the parser),
+  a live session means the status is `Pending`, and a `Done` is a `SecureDone`. `Ready` says: the
+  event's bytes on the live slot are the first of `ahead`; TCP-established and bytes on a TLS
+  connection reach the machine only from a live, authenticated session; nothing is delivered
+  before the session starts. `ready-raw` proves raw events that `dispatch` sends to the machine
+  are `Ready` (`dispatch-data`, `dispatch-up`, `dispatch-dataon`); `ready-data`, `ready-up`,
+  `ready-close` the session's events, under a runtime `authenticated()` check (`authed`).
+- `fail-ok`: the same for `react_fail`.
+- `open-ok`: starting the session (`Trust::new`'s `made`, `Connection::new`'s `made` and
+  `empty`, `start`'s `same` and `kept`) gives a live session with `received ≡ []`.
+- `tls-in-ok`: the session's `step` (`trust`'s `same`, `authenticated`, `received`, `name`)
+  keeps everything, with `ahead` the data of its events.
+- `one-ok`, `skip-ok`: the loop over the session's events (`events`, loop invariant `LoopOk now.c
+  (app_data remaining) acc`).
+- `pass-ok`, `fail-bound`: the cases of `step_core`.
+
+Where the request goes: `through_one` gives a machine `Write` on the live slot to `seal`, which
+calls `Connection::send` and has `requires { Authenticated … }`; writes for any other slot are
+dropped, and with no live session on a TLS connection all writes are dropped (`no_writes`). That
+the request bytes reach the stack only as `send`'s records is by reading `through_one`, not a
+theorem (see the mutation table).
+
 ### The demo's I/O contract
 
 This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
@@ -185,7 +283,7 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //fetch:all`, 9 tests):
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //fetch:all`, 13 tests):
   - dotted quads, valid and invalid;
   - a literal URL: the `Connect`, outputs for other slots ignored, the exact request bytes, a
     response cut in three, then `Over`;
@@ -197,7 +295,14 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
     garbage. Then the matching answer, and NXDOMAIN (`NoAddress`);
   - query retries and `DnsTimeout`, and the deadline (`Timeout`, with a `Shutdown`);
   - refused URLs and names, `Full` (`NoSlot`), a refused connection;
-  - one fetch through `Fetch::step` with a real `Stack`.
+  - one fetch through `Fetch::step` with a real `Stack`;
+  - `Secure`, with a real `Stack` and the server's side given by hand (no TLS server is written
+    in Rattle): an `http:` fetch to `Done`; an `https:` fetch (port 443, transport `Tls`) whose
+    TCP comes up: the session starts and takes two random values, the request is not sent (phase
+    stays OPENING), a second "established" changes nothing, and a plaintext HTTP response is not
+    taken for one (`TlsFailed`); failures with no randomness left, an anchor that does not parse,
+    and TCP closed by the server during the session (`TlsFailed(80)` each); bytes before the
+    session starts are dropped; a redirect from `http:` to `https:` (transport `Tls`, port 443).
 - **QEMU** (`tests/fetch.py`, in `tests/all.sh`). The demo fetches six URLs from a Python server
   at 10.0.2.2:8091:
   - `/small` by address;
@@ -221,6 +326,42 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   included. A run dropped 26 frames. The names were asked 7 times in all, so retries happened,
   and every fetch still came through. It passes on 1 and on 2 CPUs.
 
+- **QEMU, https** (`tests/https.py`, in `tests/all.sh`). The script makes certificates on the
+  spot with `openssl` (RSA-2048 keys by default, P-256 for the EC chain), runs four TLS 1.3
+  servers with Python's `ssl` (RSA chain; P-256 chain; an expired leaf; a chain under a root the
+  guest is not given) and a plain HTTP server that serves the two roots the guest trusts. The
+  demo (`https/`, `build/https.elf`) fetches, each on a fresh stack: the two roots over HTTP;
+  `https://rsa.https.test:8443/small` (300 bytes); `https://ec.https.test:8444/big` (40000
+  bytes, many records); `https://ec.https.test:8444/close` (no `Content-Length`: the body ends
+  with close_notify); `http://10.0.2.2:8092/to-https` (a redirect to `https:`);
+  `https://rsa.https.test:8443/to-http` (a redirect to `http:`); the RSA server as
+  `wrong.https.test`, the expired leaf and the untrusted chain (each `TlsFailed(42)`,
+  bad_certificate, sent by the client); and `http://10.0.2.2:8092/small` as a baseline. The
+  script checks each line (status, length, FNV-1a), that each TLS server received exactly the
+  expected decrypted requests (`GET /small HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n` twice,
+  …) and that the three failing servers received none (their handshakes failed), the plain
+  requests, and the DNS queries.
+
+  Times under QEMU TCG (one CPU, `-cpu max`), whole fetches from `Start` to the status, so the
+  TLS handshake and the request (by the plain baseline, about 150 ms of each is TCP and HTTP):
+
+  | Fetch | RSA-2048 run | RSA-4096 run (`HTTPS_RSA_BITS=4096`) |
+  |---|---|---|
+  | `http://…/small` (no TLS) | 151 ms | 180 ms |
+  | RSA chain, 300 bytes | 814 ms | 2017 ms |
+  | P-256 chain, 40000 bytes | 6015 ms | 5860 ms |
+  | P-256 chain, 3000 bytes, close_notify | 5982 ms | 5835 ms |
+  | redirect `http:` → `https:` (RSA) | 1032 ms | 2327 ms |
+  | redirect `https:` (RSA) → `http:` | 1002 ms | 2227 ms |
+  | wrong host (fails at the name, before any signature) | 260 ms | 161 ms |
+  | expired leaf | 263 ms | 162 ms |
+  | untrusted root | 603 ms | 1326 ms |
+
+  The P-256 chain costs about 6 s: three ECDSA verifications (two certificates and the
+  CertificateVerify), each about 2 s in `p256`'s spec-shaped arithmetic (affine points, inverses
+  as `a^(p-2)`) under TCG. RSA verification (e = 65537) is cheap: 2048-bit keys keep the suite
+  short; 4096-bit keys work and add about a second per chain. The suite uses 2048.
+
 ## What is not established
 
 **What is assumed about the network.**
@@ -234,7 +375,7 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   A host on the path that forges segments with that 4-tuple can choose the bytes. Beyond that,
   only totality and the clauses about our own outputs hold: the fetch's inputs, the cap, the
   status. The same goes for any peer that sends a response other than the server's. Nothing
-  authenticates the server: this is plain HTTP.
+  authenticates the server of an `http:` URL. For `https:` see below.
 - **DNS answers are unauthenticated.** Anyone who can put a datagram on the path to our DNS port,
   with the right 16-bit id and the question echoed, chooses the address we connect to. In
   detail:
@@ -273,9 +414,55 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   `Connect` gives `Full` (`NoSlot`). The demo makes 6.
 - **The demo's control logic** (the queue, when it stops) is not proved. Only its writes to
   `/net` are.
-- **Not implemented:** `https:` (TLS goes in `Transport`), IPv6, AAAA records, DNS over TCP (a
-  truncated answer is used as it is), more than one A record, and the URL forms `wire` refuses
-  (userinfo, percent-encoding, a query without a path).
+- **Not implemented:** IPv6, AAAA records, DNS over TCP (a truncated answer is used as it is),
+  more than one A record, and the URL forms `wire` refuses (userinfo, percent-encoding, a query
+  without a path).
+
+**https (`Secure`).**
+- **What the authentication rests on.** `done` gives `trust`'s `Authenticated` for the URL's
+  host, which is only as good as its inputs and `trust`'s own list of what is not established
+  (`system/trust/README.md`):
+  - **the trust anchors are whatever the caller passes**: no root set is shipped, and any
+    certificate given is trusted as a root for any name. The https demo fetches its two roots
+    over plain HTTP from the test host, which is a test arrangement: a real caller must get its
+    anchors some trusted way;
+  - **the time is whatever the caller passes**: the demo reads CLOCK_REALTIME, the CMOS RTC read
+    at boot, which nothing authenticates; a wrong clock accepts expired certificates or refuses
+    good ones;
+  - **the randomness is whatever the caller passes**: the demo reads `/random` (RDRAND); nothing
+    is claimed about its quality, and reused values would break the session's secrecy (not its
+    authentication of the server);
+  - `trust` checks no revocation (no OCSP, no CRL), no name constraints, no certificate
+    transparency; RSA (sha256WithRSA, PSS) and P-256 (ecdsa-with-SHA256) only;
+  - `tls` is one suite (TLS_CHACHA20_POLY1305_SHA256) with X25519. The theorems say who the
+    server is, not that the session's bytes are secret: confidentiality and the integrity of the
+    records rest on the AEAD and key schedule being right, which `tls` proves equal to its specs,
+    not secure.
+- **The response is `parse_http` of a prefix D of what the session reported**, not of all of it:
+  E (records after the response completed, in the same step) is dropped. D starts at the
+  session's first byte: `received` is empty when the session is made (`empty`) and grows only by
+  `step`'s events (`received`), both proved in `trust`.
+- **The request going out encrypted is not proved.** What is proved: the machine writes its
+  request only on entering RECEIVING, and an `https:` fetch is in RECEIVING only with an
+  authenticated session (`Bound`); `seal`, the only caller of `Connection::send`, requires
+  `Authenticated`. That `through_one` passes the machine's write only to `seal` (and drops other
+  writes on a TLS connection) is by reading the code; a mutation that passes it on in clear is
+  not caught (mutation table).
+- **Redirects may go from `https:` to `http:`.** `done` speaks only of a fetch whose final URL is
+  `https:` (transport `Tls`); a response after a redirect to `http:` comes with the plain
+  theorems only. A caller that needs the authentication must check the transport (or the final
+  URL) itself. An `http:` page can redirect to `https:` and is then authenticated.
+- **Closing.** A body that ends with the connection (no `Content-Length`, not chunked) ends with
+  the server's close_notify; a TCP FIN while the session is live fails the fetch
+  (`TlsFailed(80)`), so a cut cannot shorten such a body. After `Done` the fetch sends
+  close_notify and shuts TCP. Alerts the server sends end the fetch with `TlsFailed(alert)`.
+- **Memory.** The session keeps every byte it reported (`received`) beside the parser's copy:
+  about twice the response. Not bounded by a theorem.
+- **The https demo's I/O contract** is weaker than `demo/`'s: `fetch_turn` writes some frames to
+  `/net` and nothing else (`AnySending`); that they are the frames the stack emitted is not
+  stated, since `Secure`'s inputs to the stack are not described for TLS connections. Its
+  control logic is not proved either. Each fetch runs on a fresh `Stack` (seeded so that ports
+  differ), because a stack has 8 slots and closed connections stay in TIME-WAIT.
 
 ## Mutation checks
 
@@ -295,6 +482,14 @@ restored. Changes to spec and code together test the theorems. A code-only chang
 | A retry takes a new id, in spec and code | fails | `machine-kept` |
 | `done` leaves the phase, in spec and code | fails | `machine-status`, `machine-fed` |
 | `Shutdown` of another slot (the id), in spec and code | fails | `machine-inputs` |
+| `Secure`: bytes on the TLS connection before the session starts go to the machine (`dispatch` 3 → 0), in spec and code | fails | `dispatch-data`, `dispatch-dataon` (false: such bytes reach the parser) |
+| `Secure`: TCP-established on the live TLS connection goes to the machine (`dispatch` 3 → 0), in spec and code | fails | `dispatch-up` (false: the machine would send its request before authentication) |
+| `Secure`: `through_one` seals without the `authenticated()` check | fails | `through_one` (`seal`'s `requires`) |
+| `Secure`: the session checks the time `now + 1` | fails | `open` (`Anchored`) |
+| `Secure`: the session is made for the URL's path, not its host | fails | `open` (server name ≡ host) |
+| `Secure`: the raw TLS bytes go to the machine (`op`) instead of the session (`feed`) | fails | `step_core`, at the proof's shape (no `feed` clause); the lemma that would be needed, `pass-ok`, requires `dispatch ≡ 0`, and it is 1 here |
+| `Secure`: the session's application data dropped before the machine (`Data(slot, [])`), in `OneRel` and code, the proof patched to the new event | fails | `one-ok` (`Ready … (d ++ A)` for an event with no bytes: false, the parser would miss d) |
+| `Secure`: a machine write on a TLS connection without a live session passed on in clear | **passes** | not caught: no theorem describes the bytes written on a TLS connection (see "not established") |
 
 A first version of the request mutation passed: `InputOk` then said `request f ≡ Some r`, using
 the machine's own `request`, which the mutation changed too. `InputOk` now names

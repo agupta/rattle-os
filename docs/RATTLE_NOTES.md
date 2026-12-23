@@ -410,3 +410,34 @@ From `image` on the display:
   (`system/trust/demo/bridge.py`).
 - Opening a file given on the command line needs `is_string` of the path: copy `terminated` and
   the `string-push` lemma from `system/image` (also in `system/trust/demo`).
+
+## From `fetch`'s `Secure` (https)
+
+- **A theorem over a composed step: relations per part, lemmas per case.** Give each helper a
+  contract that is one relation in the specs (`Op s ev t res`, `OpFail`, `OneRel s e t res`,
+  `KeptC`): the default tactic proves those from the callees' clauses. Then prove what each
+  relation keeps as plain lemmas (`op-ok : BoundAhead s A → Ready s ev A A' → Op s ev t res →
+  LoopOk t A' res`), and answer the code's few remaining goals with one lemma call per branch.
+- **Data consumed in pieces:** carry a ghost `ahead` in the invariant (`received ≡ D ++ ahead`,
+  parser fed D) instead of tracking the iterator: each event moves its bytes from `ahead` to D.
+- **A loop body that needs "the rest of the list" in its contract:** don't pass the rest. State
+  the body's effect as a relation without it, put `now.e-iterator` in the loop invariant
+  (`LoopOk now.c.old (app_data now.e-iterator) now.acc`), and combine in the preserved goal with
+  `(rw known.in-Some.is at known.next.ensures.value).lower : iterator ≡ x ∷ rest`.
+- **An `Option<Struct>` field with `&mut` methods:** `let taken = mem::replace(&mut c.session,
+  None); match taken { Some(conn) => { let mut conn = conn; conn.step(..); c.session =
+  Some(conn); } … }`. The goal then shows `end-c : c.new ≡ { …; session = … }` and
+  `replace-X.ensures.value : result ≡ place.old` (the second clause is `.unnamed-2`). Reading
+  works with `match &c.session { Some(conn) => conn.authenticated(), None => false }`.
+- Goals of functions in module `m` are named `m-FN`; `--only m` checks the whole module.
+- In a tuple of lambdas, `((λ l. (a, b)), …)`: the λ's body runs to the closing parenthesis, so
+  a product whose first component is a λ needs its own parentheses around the λ.
+- A `struct` declared at the crate root with private fields can be read by the test module (a
+  child of the root): unit tests can assert on internal state (`s.core.fetch.phase`).
+- `known.X.ensures.Y` for a clause with a product body is a tuple: `.0`, `.1` work on it.
+- QEMU with a fresh `Stack` per connection: space the seeds (`seed + 64 n`), since the first port
+  is `49152 + seed % 16000` and a redirect takes the next one; reusing a 4-tuple that slirp still
+  holds hangs the connect.
+- TLS interop on the host without `s_server`: Python's `ssl` (`SSLContext(PROTOCOL_TLS_SERVER)`,
+  `minimum_version = TLSv1_3`) records the decrypted requests, and `conn.unwrap()` sends
+  close_notify (`tests/https.py`).

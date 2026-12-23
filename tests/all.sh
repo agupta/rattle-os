@@ -115,6 +115,9 @@ timeout 280 python3 tests/stack.py --lossy || r=1
 # URLs fetched by address and by name (DNS answered by the script), then again with frames dropped
 timeout 290 python3 tests/fetch.py || r=1
 timeout 290 python3 tests/fetch.py --lossy || r=1
+# https: fetch::Secure against TLS servers on the host (RSA and P-256 chains made on the spot;
+# wrong host, expired, untrusted root), redirects across http and https
+timeout 1600 python3 tests/https.py || r=1
 # the system image, five boots on one disk (tests/image.sh)
 sh tests/image.sh || r=1
 # the system image on the display: keys over QMP, screendumps checked against a model, a reboot that

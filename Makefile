@@ -116,3 +116,9 @@ build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net s
 	timeout 1800 tools/rbuild build //fetch/... //stack //wire
 	timeout 300 tools/rbuild fetch //fetch/demo:demo $@
 test: build/fetch.elf
+# https fetches (system/fetch's Secure, system/trust): tests/https.py runs TLS servers on the host.
+build/https.elf: $(shell find system/fetch system/trust system/tls system/x509 system/rsa system/p256 system/crypto system/stack system/wire system/net system/tcp system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //fetch/... //trust
+	timeout 300 tools/rbuild fetch //fetch/https:https $@
+test: build/https.elf
