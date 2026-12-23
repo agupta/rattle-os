@@ -176,7 +176,7 @@ named forms, generated from the logic's `allowed` list in
 |---------|-------|
 | `print!`, stdout, stderr | `write` (1), `writev` (20) |
 | stdin | `read` (0) |
-| `File` | `openat` (257), `read`, `write`, `close` (3), `fstat` (5), `lseek` (8), `pread64`/`pwrite64`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, `fsync`, `fdatasync`, `statx`, ... |
+| `File` | see "Calls on files" below |
 | `Instant`, `SystemTime` | `clock_gettime` (228) with `CLOCK_MONOTONIC` (1) and `CLOCK_REALTIME` (0) (`time/clock.rt`) |
 | `thread::sleep` | `nanosleep` (35) (`thread/sleeping.rt`) |
 | `HashMap` random state, DNS ids | `getrandom` (318), flags 0 (`collections/hash_map/random_state.rt`) |
@@ -189,10 +189,96 @@ named forms, generated from the logic's `allowed` list in
 need. That depends on the programs; the nucleus only needs those its
 programs use, and logs any other.
 
+### Calls on files
+
+Read from `library/std/src` (paths relative to it). A `File` is a descriptor; each
+operation `std` offers on one makes exactly one call:
+
+| Operation | Call | Where |
+|-----------|------|-------|
+| `File::open`, `File::create`, `OpenOptions::open` | `openat(AT_FDCWD, path, flags, mode)` (257); `AT_FDCWD` arrives zero-extended as `0xffffff9c` (`runtime/src/calls.rt`: `("openat", 257, 13)`, arguments 0, 2, 3 are `u32`). Flags are `0x80100` (`O_RDONLY\|O_NOCTTY\|O_CLOEXEC`) plus `O_WRONLY`/`O_RDWR`/`O_CREAT`/`O_TRUNC`/`O_EXCL`/`O_APPEND` and custom flags | `fs/file/calls.rt` (`open_with`), `fs/file.rt:28-39`, `fs/options.rt` (`flags_and_mode`) |
+| `read` (also `Read for &File`, `read_to_end`) | `read` (0) | `fs/file/calls.rt` (`call_read`), `fs/file/shared.rt`, `io/filling.rt` |
+| `write` | `write` (1) | `fs/file/calls.rt` (`call_write`) |
+| `read_vectored`, `write_vectored` | `readv` (19), `writev` (20) | `fs/file/shared.rt:53,82` via `io/vectored.rt:112,132` |
+| `metadata`, and the size hint of `fs::read`/`read_to_end` | `fstat` (5) | `fs/file/calls.rt` (`call_status`), `fs/file.rt:103`, `fs/system.rt:58` |
+| `close`, drop | `close` (3) | `fs/file/calls.rt` (`call_close`), `fs/file.rt:313` |
+| `sync_all`, `sync_data` | `fsync` (74), `fdatasync` (75) | `fs/file/other_calls.rt:28,42` |
+| `set_len` | `ftruncate` (77) | `fs/file/other_calls.rt:56` |
+| `seek`, `seek_to`, `seek_to_end`, `position`, and `read_to_end` first asks the position | `lseek` (8) | `fs/file/other_calls.rt:70`, `io/seek.rt:72`, `fs/system.rt` (`read_rest`) |
+| `read_at`, `read_exact_at`, `write_at`, `write_all_at` | `pread64` (17), `pwrite64` (18) | `fs/file/other_calls.rt:88,106`, `fs/file/offsets.rt:110,123` |
+| `read_entries` (directories) | `getdents64` (217) | `fs/file/other_calls.rt:123` |
+
+Not made by any `File` method: `preadv`/`pwritev`/`preadv2`/`pwritev2` exist only as free
+functions in `io/vectored.rt` (`read_vectored_at` and so on) that nothing in `std` calls;
+`newfstatat` (`fs::metadata`, `fs/metadata.rt:67`; `fs/directory.rt:179`) and `statx`
+(`fs/extended.rt:29`) take a path, not a `File`. Short counts are fine for `std`:
+`read_exact_at` and `write_all_at` loop (`fs/file/offsets.rt`), as do `read_to_end` and
+`write_all`. Stdin is `read(0, ...)` (`io/session.rt:131`).
+
+### Files and devices in the nucleus
+
+`docs/STAGE3.md` ("Device ABI") is the specification; this is what the nucleus does.
+
+- **Descriptors** are per process, 16 each. 0 is console input (read only), 1 and 2 console
+  output (write only), as at load. `openat` takes `AT_FDCWD` and exactly `/disk`, `/net` or
+  `/net.mac` (anything else, or a device that is absent, is `ENOENT`), gives the lowest free
+  descriptor (`EMFILE` past 16), and honours only the access mode: a write on a descriptor
+  opened `O_RDONLY` is `EBADF`. `O_CREAT`, `O_TRUNC`, `O_EXCL`, `O_APPEND` are ignored, so
+  `File::create("/disk")` opens the disk without truncating it. `/net.mac` is always read only.
+- **Calls**: `read`, `write`, `readv`, `writev`, `pread64`, `pwrite64`, `lseek`, `fstat`,
+  `close`, `fsync`, `fdatasync`, plus `ftruncate` (`EINVAL`: a device's size is fixed) and
+  `getdents64` (`ENOTDIR`). `pread64`/`pwrite64`/`lseek` work on `/disk` and `/net.mac`;
+  on the console and `/net` they are `ESPIPE`. `readv`/`writev` on anything but console
+  output transfer only the first non-empty buffer (a short count), since each device
+  transfer is one call. `fstat` gives `S_IFREG|0644` and the size for `/disk` and
+  `/net.mac` (6), `S_IFCHR` for the console and `/net`.
+- **Blocking.** A call that must wait (no console input, no received frame, the previous
+  frame still being sent, the disk busy or its request in flight) puts the task to sleep
+  with its `rip` moved back onto its `SYSCALL`, so that when a device interrupt wakes it
+  it makes the same call again. Every device interrupt wakes every task waiting for I/O;
+  each one checks again and sleeps again if it still has to. Other tasks and CPUs run
+  meanwhile (`tests/spin.c` measures it).
+- **Interrupts** go through the legacy 8259 PIC (master at vector 32, slave at 48), to CPU 0
+  only; no IOAPIC. The PCI interrupt line comes from config space as SeaBIOS left it. The
+  handler drains the UART, reads each virtio device's ISR status (which lowers the line),
+  wakes the waiters and acknowledges the PIC.
+- **Console input**: COM1 interrupts on received data; bytes go to a 4 KiB buffer, and
+  bytes beyond it are dropped until a read takes some. `read` returns at once with what
+  is buffered, up to its count, or sleeps if there is nothing.
+- **`/disk`**: the first legacy virtio-blk device (PCI 1af4:1001) on bus 0. One request
+  at a time through one 64 KiB bounce buffer: a call transfers at most up to the end of
+  the aligned 64 KiB window its offset is in, so larger calls return short counts.
+  A write that does not start and end on a sector boundary reads those sectors first and
+  writes them back, all inside one call and with the device held, so two partial writes
+  to one sector cannot lose each other. Every write call returns after the device has
+  acknowledged it; `fsync`/`fdatasync` then send `VIRTIO_BLK_T_FLUSH` when the device
+  offers `VIRTIO_BLK_F_FLUSH` (QEMU does), else return 0. A read at or past the end
+  returns 0, a write starting there is `ENOSPC`, one crossing it is cut at the end. A
+  device status other than OK is `EIO`. If the process whose call owns the device dies,
+  its request is left to finish and the next caller frees the device.
+- **`/net`**: the first legacy virtio-net device (1af4:1000). 16 receive buffers of
+  2 KiB; while all are full and unread the device drops frames, and the oldest frames are
+  read first. A `read` returns one frame without the 10-byte virtio header, cut to the
+  buffer. A `write` of at most 1514 bytes queues one frame (`EMSGSIZE` above) and returns
+  once it is queued; one frame is in flight at a time. No checksum offload, no merged
+  buffers. `/net.mac` reads as the 6 bytes of the device's MAC address.
+- **Queues** may have up to 1024 entries (QEMU's legacy virtio-blk has 1024, virtio-net
+  256); a device with larger queues is skipped and its paths are `ENOENT`.
+- **Not handled**: a device that never answers leaves its callers asleep for ever (there
+  is no timeout); no virtio feature beyond `FLUSH` and `MAC` is accepted; only the first
+  device of each kind is used.
+
+QEMU flags (`make run`, `tests/all.sh`): `-drive file=build/disk.img,format=raw,if=none,id=d0
+-device virtio-blk-pci,drive=d0,disable-modern=on` and `-netdev user,id=n0 -device
+virtio-net-pci,netdev=n0,disable-modern=on,romfile=` (`romfile=` skips the network boot
+ROM, which nothing needs). `make run` creates a 64 MiB `build/disk.img` if there is none
+(`DISK=` and `DISK_BYTES=` override); the serial console is the terminal, so typed bytes
+reach fd 0. Tests pass `-nic none` so QEMU adds no default network card.
+
 ### What the nucleus implements
 
-`write`, `writev`, `pwritev2` (at the cursor only), on descriptors 1 and 2,
-to the serial port; `mmap`, `munmap`, `mremap`, `madvise` (reservations
+The file calls above (see "Files and devices in the nucleus"); `pwritev2`
+at the position only (offset -1); `mmap`, `munmap`, `mremap`, `madvise` (reservations
 backed on first touch, `docs/MEMORY.md`); `rt_sigaction` and
 `rt_sigprocmask` (accepted, no signal is ever delivered; the probe works);
 `getrlimit` (stack: 8 MiB); `sysinfo`; `sched_yield`; `nanosleep`; `futex`

@@ -583,9 +583,9 @@ void trap(struct frame *f) {
         if (r == -12) oom(f);
         if (r != -14) { unlock(); return; }
     }
-    if (v < 32) fault(f);             /* a time slice ended, or an idle CPU has work: */
+    if (v < 32) fault(f);             /* an idle CPU may have work, or a time slice ended */
     else if (cur < NCPU || v == TIMER_VECTOR || (v == 32 && ticks % QUANTUM == 0)) schedule(f);
-    unlock();                         /* anything else is spurious */
+    unlock();
 }
 
 /* ---- system calls ---- */
