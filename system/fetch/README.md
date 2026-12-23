@@ -38,7 +38,8 @@ python3 tests/https.py                                 # the https demo on QEMU:
 The code is in `src/lib.rt` (types, `Fetch::new`, `Fetch::step`), `src/machine.rt` (the machine,
 one method per spec function) and `src/quad.rt` (dotted quads). The specs are in `specs/`:
 `Machine.antt` (the machine), `Props.antt` (what a step guarantees), `Run.antt` (how the stack is
-stepped) and `Quad.antt`.
+stepped) and `Quad.antt`. `Secure` is in `src/secure.rt` (its types `Core` and `Secure` in
+`src/lib.rt`), its specs in `specs/Secure.antt`.
 
 - **`Params { resolver, dns_port, cap, deadline, retry, tries, seed }`.**
   - `resolver`: the DNS server's address. Queries go to its port 53, from our UDP port `dns_port`.
@@ -399,8 +400,9 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   segment, beyond the cap before the fetch fails. Total memory is not bounded by a theorem (the
   head is, by `wire`'s `Bounded`).
 - **Redirects:**
-  - only absolute `http:` URLs in `Location` are followed. Relative references fail with
-    `BadUrl`, and `https:` with `Https`;
+  - only absolute `http:` URLs in `Location` are followed by a plain `Fetch`, and `http:` and
+    `https:` ones by `Secure`. Relative references fail with `BadUrl`, and `https:` with `Https`
+    in a plain `Fetch`;
   - every 3xx (301, 302, 303, 307, 308) is followed with `GET`, the only method;
   - the 3xx body is read to completion and dropped.
 - **The request:**
