@@ -142,3 +142,23 @@ From `term`:
   `known` record's type has a generated name (`…-known-18`) that can't be imported.
 - QEMU tests: a program that exits right after drawing halts the nucleus; run it with
   `tests/hold.c`, which waits for a console line that the FEED sends after the screendump.
+
+From `image` on the display:
+
+- A thread (a closure) can make no raw system call. To read a second blocking descriptor in a thread,
+  open it as a `std::fs::File` in confined code (`File::open` needs `requires io { … MayOpen
+  File-ghosts.allows … }`) and read it with `Logged::read`; `File-ghosts` is a generic of every
+  function on the way, given once at the top (`run = record { File-ghosts = record { allows = λ _ _.
+  Unit {𝓁} } }`), and every function that passes the file on needs `requires any { specs.AnyCall
+  File-ghosts.allows }`. Merge two inputs with `chan::channel` (`Sender::clone`, `send(&self)`).
+- A function with `ensures io` and plain `ensures` clauses has a goal record `Both` with fields
+  `plain` (a record of the named plain clauses) and `io`; with no plain clause, `plain = tt`. Its
+  callers see `known.f.ensures.plain.NAME` and `known.f.ensures.io`; requires as
+  `known.requires.plain.NAME`.
+- An implicit argument fed only through an `abbrev` that computes (`Said v text` is `Echoes v (crlf
+  text)`) can't be inferred; state the lemma on what it computes to (`Echoes v bytes`).
+- `(a, b, c) ≡ (x, y, z)` in a lemma's type can't infer its type; take three equalities.
+- Don't run a mutation script that ends in `git checkout -- FILE` on a file with uncommitted work:
+  commit first.
+- An inductive family in `specs/` (`data Serves … where`) is a clean way to state "a loop's calls so
+  far are a sequence of these pieces"; each loop answer is then one constructor application.

@@ -182,6 +182,23 @@ s' e'`:
   answered `true`, the disk is `write d e [0]`, and, with `Prefix (take e d) s` and `e < length d`,
   `OnDisk d' s e` (the store `Journal::boot` recovered).
 
+### A whole session: `serve`
+
+`handle_line`'s `ensures io` is `Handled disk v w s e size before after r s' e'`: a command `c`
+that `Fits`, with `Ran` for it; or a line that is no command, a message printed (console and
+screen writes only, `Segment (Shown v)`), the journal unchanged and `r` `None` or `Some 2`.
+
+`serve`'s `ensures io` is `Served disk v w size io.old io.new s e result s' e'`, with `(s, e)` the
+journal when it starts and `(s', e')` when it returns: the calls are `Serves … m s1 e1` up to some
+`m`, then the end, exactly one of: an echo that couldn't be written (console writes only, status 2),
+a line that ended the shell (`Handled`, status as it says), or the input ended (`Closes`: one
+`fsync`, or nothing if the disk may not be written). `Serves` (an inductive family in
+`specs/Io.antt`) is built from a start, segments of console and screen writes (`serves_echo`), and
+handled lines that let the shell go on (`serves_command`). So between commands nothing touches the
+disk, and each command's calls are its `Ran`, run on the journal the previous one left. The screen
+can only be the first one or none (`Within`), and stays apart from the disk. The loop invariant is
+`Serving` (`proofs/Invariants.antt`); the answers are in `proofs/Session.antt`.
+
 ### How the statements changed for the screen
 
 Before the screen, `Ran` had no `v`, `say` wrote only to the console, and the three kinds of call
@@ -228,13 +245,12 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
 
 ## What is only tested
 
-- The order of calls across a whole session: each `run_command` call's calls are proved
-  (`Ran`), and `repair_disk`'s, but `run`, `with_names`, `serve` and `handle_line` have only
-  `always io { ⊤ }`. So that the repair at boot comes before the banner and the first command, that
-  no other code between commands touches the disk, and that `main` opens the disk read-only when the
-  root capability can't write it (and skips the repair then) are read off the code and tested, not
-  proved. `make test` checks the disk from the host after each boot (`tests/imagelog.py`): the log
-  parses to the expected objects and root, and a 0 follows it.
+- The order of calls at boot: `run` and `session` have only `always io { ⊤ }`. So that the
+  repair at boot comes before the banner and the first command, and that `main` opens the disk
+  read-only when the root capability can't write it (and skips the repair then), are read off the
+  code and tested, not proved. (Between commands, `serve`'s contract now proves it, above.) `make
+  test` checks the disk from the host after each boot (`tests/imagelog.py`): the log parses to the
+  expected objects and root, and a 0 follows it.
 - That the bytes the model says are on the disk are what the device holds (see the model above).
 - The torn case on the nucleus: the test zeroes the second half of the last record, boots, sees the
   store before it, then a new `put` persists over the torn bytes.
@@ -283,5 +299,8 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   keyboard thread reads `/kbd` through a `File` (opened by `File::open`, whose ghost the image sets
   to allow every call), the one other way std gives a thread to read a descriptor. `/fb` stays raw so
   that its writes are among `main`'s own calls, in `Ran`.
-- A contract at the session level would need `serve`'s loop to carry the journal's `OnDisk`
-  through the channel from the reader thread; that is the next step, not done here.
+- The boot half of a session-level contract (repair before anything else) would put `run` itself
+  under an `ensures io`; `run` calls `session`, whose threads' calls (`StdinSession`, the `/kbd`
+  `File`) belong to other sessions of the I/O model, so `Own` can't be carried across that call as
+  it stands. Not attempted. `serve`'s `Served` does not carry the journal's `OnDisk` either: it
+  gives each command's `Ran`, and `ran-disk` takes the disk from one to the next.
