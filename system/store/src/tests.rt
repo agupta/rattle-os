@@ -1,0 +1,138 @@
+//! Test vectors and round trips. They run, and are proved safe, but their assertions are only
+//! checked when they run.
+
+use crate::{crc32c, sha256, Store};
+
+fn hex(digest: &[u8; 32], expected: &[u8; 32]) -> bool {
+    digest == expected
+}
+
+// ---- SHA-256: FIPS 180-4's examples (NIST's "SHA256.pdf") and the empty message.
+
+#[test]
+#[partial]
+fn sha256_empty() {
+    let expected = [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+    ];
+    assert!(hex(&sha256(b""), &expected));
+}
+
+#[test]
+#[partial]
+fn sha256_abc() {
+    let expected = [
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    ];
+    assert!(hex(&sha256(b"abc"), &expected));
+}
+
+/// 448 bits: the padding needs a second block.
+#[test]
+#[partial]
+fn sha256_two_blocks() {
+    let expected = [
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8, 0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67, 0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
+    ];
+    assert!(hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), &expected));
+}
+
+/// 896 bits.
+#[test]
+#[partial]
+fn sha256_896_bits() {
+    let expected = [
+        0xcf, 0x5b, 0x16, 0xa7, 0x78, 0xaf, 0x83, 0x80, 0x03, 0x6c, 0xe5, 0x9e, 0x7b, 0x04, 0x92, 0x37,
+        0x0b, 0x24, 0x9b, 0x11, 0xe8, 0xf0, 0x7a, 0x51, 0xaf, 0xac, 0x45, 0x03, 0x7a, 0xfe, 0xe9, 0xd1,
+    ];
+    let message = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+    assert!(hex(&sha256(message), &expected));
+}
+
+/// One million times "a".
+#[test]
+#[partial]
+fn sha256_million_a() {
+    let expected = [
+        0xcd, 0xc7, 0x6e, 0x5c, 0x99, 0x14, 0xfb, 0x92, 0x81, 0xa1, 0xc7, 0xe2, 0x84, 0xd7, 0x3e, 0x67,
+        0xf1, 0x80, 0x9a, 0x48, 0xa4, 0x97, 0x20, 0x0e, 0x04, 0x6d, 0x39, 0xcc, 0xc7, 0x11, 0x2c, 0xd0,
+    ];
+    let mut message = Vec::new();
+    let mut i = 0;
+    while i < 1_000_000 {
+        message.push(b'a');
+        i += 1;
+    }
+    assert!(hex(&sha256(&message), &expected));
+}
+
+// ---- CRC-32C: the check value, and RFC 3720 B.4.
+
+#[test]
+#[partial]
+fn crc32c_check() {
+    assert!(crc32c(b"123456789") == 0xe306_9283);
+}
+
+#[test]
+#[partial]
+fn crc32c_zeros_and_ones() {
+    assert!(crc32c(&[0u8; 32]) == 0x8a91_36aa);
+    assert!(crc32c(&[0xffu8; 32]) == 0x62a8_ab43);
+}
+
+// ---- The store.
+
+#[test]
+#[partial]
+fn store_round_trip() {
+    let mut store = Store::new();
+    let a = store.put(b"hello");
+    let b = store.put(b"");
+    let again = store.put(b"hello");
+    assert!(a == again);
+    store.set_root(b);
+    let log = store.encode();
+    let back = Store::recover(&log);
+    assert!(back.root() == Some(b));
+    assert!(back.get(&a) == Some(b"hello".as_slice()));
+    assert!(back.get(&b) == Some(b"".as_slice()));
+    assert!(back.encode() == log);
+}
+
+#[test]
+#[partial]
+fn store_torn_tail() {
+    let mut store = Store::new();
+    let a = store.put(b"first object");
+    store.set_root(a);
+    let log = store.encode();
+    let mut next = Store::new();
+    next.put(b"second object");
+    let mut full = log.clone();
+    for &byte in next.encode().as_slice() {
+        full.push(byte);
+    }
+    // Every cut inside the last record recovers the store before it.
+    let mut cut = log.len();
+    while cut < full.len() {
+        let back = Store::recover(&full[..cut]);
+        assert!(back.encode() == log);
+        cut += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn store_bad_checksum() {
+    let mut store = Store::new();
+    store.put(b"x");
+    let mut log = store.encode();
+    let last = log.len() - 1;
+    log[last] ^= 1;
+    let back = Store::recover(&log);
+    assert!(back.encode().len() == 0);
+}
