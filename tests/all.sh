@@ -31,5 +31,25 @@ SMP=4 t smp4_fault_threads 139 'CPU 1 up;spinners running;stopping;(build/memory
     build/fault_threads.elf build/memory.elf build/threads.elf
 SMP=4 t smp4_faults '13[239]' 'CPU 1 up;vector 6 (#UD);vector 3 (#BP);(build/startup.elf) exited with status 0' \
     build/fault_ud.elf build/fault_int3.elf build/fault_null.elf build/startup.elf
+# devices (docs/STAGE3.md)
+DEVS_DISK='-drive file=build/disk.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on'
+DEVS_NET='-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile='
+# before NAME A B: in build/NAME.log, the first line with A comes before the first with B
+before() {
+    a=$(grep -nF -- "$2" build/$1.log | head -1 | cut -d: -f1) b=$(grep -nF -- "$3" build/$1.log | head -1 | cut -d: -f1)
+    [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && echo "PASS $1: '$2' before '$3'" || { echo "FAIL $1: '$2' not before '$3'"; r=1; }
+}
+# console input arrives 6 s after boot; meanwhile the reader sleeps and another program runs
+# alone (spin.c fails if it loses the CPU); no devices are attached, so the paths are absent
+FEED='sleep 6; printf "hello world\n"; sleep 1; printf "xyz12\n"' \
+    t console 0 'console: reading;spin ok;console ok' build/console.elf build/spin.elf
+before console 'spin ok' 'console: line after'
+before console '(build/spin.elf) exited with status 0' 'console: line after'
+rm -f build/disk.img && truncate -s 2098688 build/disk.img
+SMP=4 QARGS="$DEVS_DISK" t smp4_disk 0 'virtio-blk: 2098688 bytes, flush;disk: pattern ok;disk: end ok;disk: two threads ok;disk ok' build/disk.elf
+python3 tests/diskimg.py 1 || r=1
+SMP=4 QARGS="$DEVS_DISK" t smp4_disk_boot2 0 'disk2: found BOOT1-MARK;disk2 ok' build/disk2.elf
+python3 tests/diskimg.py 2 || r=1
+SMP=2 QARGS="$DEVS_NET" t smp2_net 0 'virtio-net;net: mac 52:54:00:12:34:56;net: 10.0.2.2 is at 52:55:0a:00:02:02;net ok' build/net.elf
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

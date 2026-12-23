@@ -66,6 +66,9 @@ static struct task tasks[NTASK];      /* tasks[c] for c < NCPU is CPU c's idle t
 static u8 xstate[NTASK][4096] __attribute__((aligned(64)));
 static struct { int live, threads; const char *name; } procs[NPROC + 1];
 static int live_procs;
+enum { NONE, CON, DISK, NET, MAC };   /* what a file descriptor is */
+#define NFD 16
+static struct file { u8 kind, mode; u64 pos; } files[NPROC + 1][NFD];  /* mode: 1 read, 2 write */
 static u64 next_tid = 1, exit_status, xsave_bytes;
 
 /* Per CPU, found through GS: boot.S reads the first two words. */
@@ -272,6 +275,103 @@ static void mem_init(u32 *mbi) {
     putn(npages >> 8); puts(" MiB\n");
 }
 
+/* ---- devices (docs/STAGE3.md): console input, legacy virtio over PCI ----
+ * Interrupts come through the legacy 8259 PIC, to CPU 0 only. Every device
+ * interrupt wakes every task waiting for I/O, and each runs its call again. */
+#define IO_WAIT 1                     /* wait_addr of a task waiting for I/O; futexes are >= VBASE */
+static u8 cin[4096];                  /* console input not yet read */
+static u64 cin_at, cin_n;
+static u16 pic_mask = 0xFFFF & ~(1 | 4 | 16);  /* PIT, cascade, COM1 */
+struct desc { u64 addr; u32 len; u16 flags, next; };
+struct vq { u16 size, idx; u8 *mem; };        /* idx: our next avail index */
+static struct dev { u16 io; struct vq q[2]; } blk, net;
+static u8 vqmem[3][8 * 4096] __attribute__((aligned(4096)));
+static int nvq;
+static u16 *avail(struct vq *q) { return (u16 *)(q->mem + 16 * q->size); }
+static volatile u16 *ring(struct vq *q) { return (u16 *)(q->mem + ((18 * q->size + 6 + 4095) & ~4095)); }
+static int idle_q(struct vq *q) { return ring(q)[1] == q->idx; }
+
+static inline void outw(u16 p, u16 v) { __asm__ volatile("outw %0,%1" : : "a"(v), "Nd"(p)); }
+static inline u16 inw(u16 p) { u16 v; __asm__ volatile("inw %1,%0" : "=a"(v) : "Nd"(p)); return v; }
+static inline u32 inl(u16 p) { u32 v; __asm__ volatile("inl %1,%0" : "=a"(v) : "Nd"(p)); return v; }
+static u32 pci(u32 slot, u32 reg) { outl(0xCF8, 0x80000000 | slot << 11 | reg); return inl(0xCFC); }
+
+static void post(struct dev *d, int qi, u16 head) {
+    struct vq *q = &d->q[qi];
+    avail(q)[2 + q->idx % q->size] = head;
+    __asm__ volatile("" : : : "memory");
+    avail(q)[1] = ++q->idx;
+    outw(d->io + 16, (u16)qi);        /* notify */
+}
+
+/* Legacy virtio (0.9.5) on bus 0 slot `slot`: I/O BAR 0, no MSI-X. */
+static int virtio(struct dev *d, u32 slot, u32 features, int nq) {
+    u16 io = (u16)(pci(slot, 0x10) & ~3), irq = pci(slot, 0x3C) & 15;
+    outl(0xCFC, pci(slot, 4) | 5);    /* I/O space, bus master */
+    outb(io + 18, 0);                 /* reset */
+    outb(io + 18, 3);                 /* ACKNOWLEDGE | DRIVER */
+    outl(io + 4, inl(io) & features);
+    for (int i = 0; i < nq; i++) {
+        outw(io + 14, (u16)i);
+        u16 n = inw(io + 12);
+        if (!n || n > 1024 || nvq == 3) { outb(io + 18, 128); return 0; }  /* FAILED */
+        d->q[i] = (struct vq){ n, 0, vqmem[nvq++] };
+        outl(io + 8, (u32)((u64)d->q[i].mem >> 12));
+    }
+    outb(io + 18, 7);                 /* DRIVER_OK */
+    d->io = io;
+    pic_mask &= ~(1 << irq);
+    return 1;
+}
+
+static void wake_io(void) {
+    for (int t = NCPU; t < NTASK; t++)
+        if (tasks[t].state == BLOCKED && tasks[t].wait_addr == IO_WAIT) tasks[t].state = READY;
+}
+
+static void irq(u64 vec) {
+    while (inb(COM1 + 5) & 1) {
+        u8 c = inb(COM1);
+        if (cin_n < sizeof cin) cin[(cin_at + cin_n++) % sizeof cin] = c;
+    }
+    if (blk.io) inb(blk.io + 19);     /* reading ISR status lowers the line */
+    if (net.io) inb(net.io + 19);
+    wake_io();
+    if (vec >= 48) outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+}
+
+/* The disk: one request at a time, through one bounce buffer. */
+#define WINDOW 65536UL                /* a request stays inside one aligned window */
+#define NRX 16                        /* receive buffers */
+static u8 bounce[WINDOW] __attribute__((aligned(4096))), rxbuf[NRX][2048] __attribute__((aligned(4096)));
+static u8 txbuf[2048], mac[6];
+static struct { u32 type, zero; u64 sector; u8 status; } blkreq;
+static u64 disk_bytes, disk_tid, disk_flush;
+static int disk_busy, disk_proc;
+static u16 rx_seen;
+
+static void devices_init(void) {
+    for (u32 s = 0; s < 32; s++) {
+        u32 id = pci(s, 0);
+        if (id == 0x10011AF4 && !blk.io && virtio(&blk, s, 1 << 9, 1)) {  /* blk, FLUSH */
+            disk_bytes = ((u64)inl(blk.io + 24) << 32 | inl(blk.io + 20)) * 512;
+            disk_flush = inl(blk.io + 4) & (1 << 9);
+            puts("[nucleus] virtio-blk: "); putn(disk_bytes); puts(disk_flush ? " bytes, flush\n" : " bytes\n");
+        }
+        if (id == 0x10001AF4 && !net.io && virtio(&net, s, 1 << 5, 2)) {  /* net, MAC */
+            for (int i = 0; i < 6; i++) mac[i] = inb(net.io + 20 + i);
+            for (u16 i = 0; i < NRX; i++) {
+                ((struct desc *)net.q[0].mem)[i] = (struct desc){ (u64)rxbuf[i], 2048, 2, 0 };
+                post(&net, 0, i);
+            }
+            puts("[nucleus] virtio-net\n");
+        }
+    }
+    outb(COM1 + 4, 0x0B);             /* OUT2: let the UART interrupt */
+    outb(COM1 + 1, 1);                /* on received data */
+}
+
 /* ---- processes ---- */
 #define STACK_LIMIT (8UL << 20)       /* what getrlimit(RLIMIT_STACK) reports */
 #define STACK_BYTES (STACK_LIMIT + (64UL << 10))
@@ -332,6 +432,9 @@ static void load(const u8 *img, const char *name) {
     *--sp = 1;                                  /* argc */
 
     procs[pid].live = 1; procs[pid].name = name; live_procs++;
+    memset(files[pid], 0, sizeof files[pid]);
+    files[pid][0] = (struct file){ CON, 1, 0 };
+    files[pid][1] = files[pid][2] = (struct file){ CON, 2, 0 };
     tasks[t].f = (struct frame){ .rip = base + e->entry, .cs = 8, .rflags = 0x202,
                                  .rsp = (u64)sp, .ss = 0x10 };
     memset(xstate[t], 0, 4096);
@@ -354,6 +457,8 @@ static void end_process(int pid, u64 status) {
             tasks[t].state = tasks[t].state == RUNNING && t != cur ? DYING : FREE;
         }
     reap(pid);
+    if (disk_busy && disk_proc == pid) disk_tid = 0;  /* its request still finishes */
+    wake_io();
     puts("[nucleus] process "); putn(pid); puts(" ("); puts(procs[pid].name);
     puts(") exited with status "); putn(status);
     if (elsewhere) { puts(", stopping "); putn(elsewhere); puts(" thread(s) on other CPUs"); }
@@ -456,29 +561,30 @@ void trap(struct frame *f) {
     /* The nucleus backs program buffers before it uses them, so a fault in
      * the nucleus is a bug; it may hold the lock, so report it without. */
     if (f->vec < 32 && (f->rip >= 0x100000 && f->rip < (u64)_end)) fault(f);
-    if (f->vec == SHOOT_VECTOR) { flush(); LAPIC(0xB0) = 0; return; }
+    /* Acknowledge before anything can switch tasks: an interrupt left in
+     * service would block every later one of its priority on this CPU. */
+    int pic = f->vec >= 32 && (f->vec < 40 || f->vec >= 48), v = (int)f->vec;
+    if (v >= 40 && v < 47) LAPIC(0xB0) = 0;   /* not the spurious vector 47 */
+    if (v == SHOOT_VECTOR) { flush(); return; }
     lock();
+    if (v == 32) {                    /* PIT, boot CPU only: the clock and timeouts */
+        ticks++;
+        outb(0x20, 0x20);
+        for (int t = NCPU; t < NTASK; t++)
+            if (tasks[t].state == BLOCKED && tasks[t].deadline && tasks[t].deadline <= now_ns())
+                tasks[t].state = READY;   /* f.rax was set to the timeout result when it blocked */
+    } else if (pic) irq(f->vec);      /* console and virtio, through the PIC to CPU 0 */
+    if (pic) kick();
     if (dying(f)) { unlock(); return; }
-    if (f->vec == 14 && !(f->err & 1) && cur >= NCPU) {  /* first touch of a reserved page? */
+    if (v == 14 && !(f->err & 1) && cur >= NCPU) {  /* first touch of a reserved page? */
         u64 cr2;
         __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
         i64 r = back(cr2, 1, tasks[cur].proc);
         if (r == -12) oom(f);
         if (r != -14) { unlock(); return; }
     }
-    if (f->vec < 32) fault(f);
-    else if (f->vec == 32) {          /* PIT, boot CPU only: the clock and timeouts */
-        ticks++;
-        outb(0x20, 0x20);
-        for (int t = NCPU; t < NTASK; t++)
-            if (tasks[t].state == BLOCKED && tasks[t].deadline && tasks[t].deadline <= now_ns())
-                tasks[t].state = READY;   /* f.rax was set to the timeout result when it blocked */
-        kick();
-        if (cur < NCPU || ticks % QUANTUM == 0) schedule(f);
-    } else if (f->vec == TIMER_VECTOR || f->vec == WAKE_VECTOR) {
-        LAPIC(0xB0) = 0;              /* a time slice ended on another CPU, or it was woken */
-        if (f->vec == TIMER_VECTOR || cur < NCPU) schedule(f);
-    }                                 /* anything else is spurious */
+    if (v < 32) fault(f);             /* an idle CPU may have work, or a time slice ended */
+    else if (cur < NCPU || v == TIMER_VECTOR || (v == 32 && ticks % QUANTUM == 0)) schedule(f);
     unlock();
 }
 
@@ -490,14 +596,14 @@ void trap(struct frame *f) {
 #define EINVAL 22
 #define ESPIPE 29
 #define ENOSYS 38
+#define ENOENT 2
+#define EIO 5
+#define ENOTDIR 20
+#define EMFILE 24
+#define ENOSPC 28
+#define EMSGSIZE 90
 #define ETIMEDOUT 110
 #define NORET (1L << 62)               /* the frame already holds what to resume */
-
-static i64 write_out(u64 fd, const char *p, u64 n) {
-    if (fd != 1 && fd != 2) return -EBADF;
-    for (u64 i = 0; i < n; i++) putc(p[i]);
-    return (i64)n;
-}
 
 /* Block the running task until a wake, or until `ns` from now if ns is
  * not 0. `timeout_result` is what it then returns. */
@@ -517,26 +623,181 @@ static u64 timespec_ns(const u64 *ts) { return ts[0] * 1000000000UL + ts[1]; }
 #define TOUCH(a, n) do { i64 e_ = back((u64)(a), (u64)(n), p); \
     if (e_ == -ENOMEM) { oom(f); return NORET; } if (e_) return e_; } while (0)
 
+/* Sleep until a device interrupt, then make the same call again. */
+static i64 wait_io(struct frame *f) {
+    f->rip -= 2;                      /* back to the 2-byte SYSCALL; rax still holds its number */
+    return block(f, IO_WAIT, 0, (i64)f->rax);
+}
+
+/* One disk transfer of n bytes at off, inside one window (op: 0 read,
+ * 1 write, 4 flush). The task that starts a request owns the device; its
+ * call runs again after each interrupt and finishes once the device has. */
+static i64 disk(struct frame *f, u8 *buf, u64 n, u64 off, u32 op, u64 *pos) {
+    u64 end = off + n, s0 = off / 512, len = ((end + 511) & ~511UL) - s0 * 512;
+    u8 *at = bounce + off % 512;
+    int done = idle_q(&blk.q[0]);
+    if (disk_busy && !disk_tid && done) disk_busy = 0;  /* its caller has died */
+    if (disk_busy && (disk_tid != tasks[cur].tid || !done)) return wait_io(f);
+    u32 type = op;
+    if (!disk_busy) {                 /* start: a partial sector is read first */
+        if (op == 1 && (off % 512 || end % 512)) type = 0;
+        else if (op == 1) memcpy(at, buf, n);
+    } else if (op == 1 && blkreq.type == 0 && !blkreq.status) {
+        memcpy(at, buf, n);           /* read done: modify, then write */
+    } else {                          /* finished */
+        disk_busy = 0;
+        wake_io();
+        if (blkreq.status) return -EIO;
+        if (!op) memcpy(buf, at, n);
+        if (pos) *pos += n;
+        return (i64)n;
+    }
+    struct desc *d = (struct desc *)blk.q[0].mem;
+    disk_busy = 1; disk_tid = tasks[cur].tid; disk_proc = tasks[cur].proc;
+    blkreq = (typeof(blkreq)){ type, 0, s0, 0xFF };
+    d[0] = (struct desc){ (u64)&blkreq, 16, 1, len ? 1 : 2 };
+    d[1] = (struct desc){ (u64)bounce, (u32)len, type ? 1 : 3, 2 };
+    d[2] = (struct desc){ (u64)&blkreq.status, 1, 2, 0 };
+    post(&blk, 0, 0);
+    return wait_io(f);
+}
+
+static struct file *fd_of(int p, u64 fd) { return fd < NFD && files[p][fd].kind ? &files[p][fd] : 0; }
+
+/* A read or write of up to n bytes on fd, at off or, if off is ~0, at
+ * the file's position. */
+static i64 rw(struct frame *f, int p, u64 fd, u8 *buf, u64 n, u64 off, int wr) {
+    struct file *h = fd_of(p, fd);
+    if (!h || !(h->mode & (wr ? 2 : 1))) return -EBADF;
+    u64 *pos = off == ~0UL ? &h->pos : 0;
+    if (pos) off = *pos;
+    else if (h->kind != DISK && h->kind != MAC) return -ESPIPE;
+    if (!n) return 0;
+    if (h->kind == CON) {
+        if (!wr && !cin_n) return wait_io(f);
+        if (!wr && n > cin_n) n = cin_n;
+        TOUCH(buf, n);
+        for (u64 i = 0; i < n; i++)
+            if (wr) putc(buf[i]);
+            else { buf[i] = cin[cin_at++ % sizeof cin]; cin_n--; }
+        return (i64)n;
+    }
+    if (h->kind == MAC) {
+        n = off >= 6 ? 0 : n < 6 - off ? n : 6 - off;
+        TOUCH(buf, n);
+        memcpy(buf, mac + off, n);
+        if (pos) *pos += n;
+        return (i64)n;
+    }
+    if (h->kind == NET && wr) {
+        if (n > 1514) return -EMSGSIZE;
+        if (!idle_q(&net.q[1])) return wait_io(f);     /* the last frame is still going out */
+        TOUCH(buf, n);
+        memset(txbuf, 0, 10);         /* virtio_net_hdr: no offloads */
+        memcpy(txbuf + 10, buf, n);
+        *(struct desc *)net.q[1].mem = (struct desc){ (u64)txbuf, (u32)n + 10, 0, 0 };
+        post(&net, 1, 0);
+        return (i64)n;
+    }
+    if (h->kind == NET) {
+        struct vq *q = &net.q[0];
+        if (rx_seen == ring(q)[1]) return wait_io(f);
+        u32 *e = (u32 *)(ring(q) + 2) + 2 * (rx_seen % q->size), id = e[0] % NRX;
+        u64 len = e[1] > 10 ? e[1] - 10 : 0;
+        n = n < len ? n : len;        /* a longer frame is cut */
+        TOUCH(buf, n);
+        memcpy(buf, rxbuf[id] + 10, n);
+        rx_seen++;
+        post(&net, 0, (u16)id);
+        return (i64)n;
+    }
+    if ((i64)off < 0) return -EINVAL;
+    if (off >= disk_bytes) return wr ? -ENOSPC : 0;
+    if (n > disk_bytes - off) n = disk_bytes - off;
+    if (n > WINDOW - off % WINDOW) n = WINDOW - off % WINDOW;
+    if (back((u64)buf, n, p) && disk_tid == tasks[cur].tid) disk_tid = 0;  /* abandon its request */
+    TOUCH(buf, n);
+    return disk(f, buf, n, off, (u32)wr, pos);
+}
+
 static i64 sys(struct frame *f) {
     u64 nr = f->rax, a1 = f->rdi, a2 = f->rsi, a3 = f->rdx, a4 = f->r10;
     int p = tasks[cur].proc;
     switch (nr) {
+    case 0:                           /* read */
     case 1:                           /* write */
-        TOUCH(a2, a3);
-        return write_out(a1, (const char *)a2, a3);
+        return rw(f, p, a1, (u8 *)a2, a3, ~0UL, (int)nr);
+    case 17:                          /* pread64 */
+    case 18:                          /* pwrite64 */
+        return (i64)a4 < 0 ? -EINVAL : rw(f, p, a1, (u8 *)a2, a3, a4, nr == 18);
+    case 19:                          /* readv */
     case 20:                          /* writev */
-    case 328: {                       /* pwritev2: only at the cursor (offset -1) */
+    case 328: {                       /* pwritev2: only at the position (offset -1) */
         if (nr == 328 && a4 != ~0UL) return -ESPIPE;
         i64 n = 0;
         TOUCH(a2, 16 * a3);
         for (u64 i = 0; i < a3; i++) {
             const u64 *iov = (const u64 *)a2 + 2 * i;
-            TOUCH(iov[0], iov[1]);
-            i64 r = write_out(a1, (const char *)iov[0], iov[1]);
-            if (r < 0) return r;
+            if (!iov[1]) continue;
+            i64 r = rw(f, p, a1, (u8 *)iov[0], iov[1], ~0UL, nr != 19);
+            if (r == NORET || (r < 0 && !n)) return r;
+            if (r < 0) return n;
             n += r;
+            /* each device transfer is its own call: only console output goes on */
+            if ((u64)r < iov[1] || nr == 19 || files[p][a1].kind != CON) break;
         }
         return n;
+    }
+    case 3:                           /* close */
+    case 5:                           /* fstat */
+    case 8:                           /* lseek */
+    case 74:                          /* fsync */
+    case 75:                          /* fdatasync */
+    case 77:                          /* ftruncate */
+    case 217: {                       /* getdents64 */
+        struct file *h = fd_of(p, a1);
+        u64 size = h && h->kind == DISK ? disk_bytes : 6, *st = (u64 *)a2;
+        int seekable = h && (h->kind == DISK || h->kind == MAC);
+        if (!h) return -EBADF;
+        if (nr == 3) { h->kind = h->mode = 0; return 0; }
+        if (nr == 77) return -EINVAL;  /* a device's size is fixed */
+        if (nr == 217) return -ENOTDIR;
+        if (nr == 74 || nr == 75) return h->kind != DISK ? -EINVAL : disk_flush ? disk(f, 0, 0, 0, 4, 0) : 0;
+        if (nr == 5) {
+            TOUCH(a2, 144);
+            memset(st, 0, 144);
+            st[2] = 1;                /* nlink, mode, size, blksize, blocks */
+            *(u32 *)(st + 3) = seekable ? 0100644 : 020620;
+            st[6] = seekable ? size : 0;
+            st[7] = 4096;
+            st[8] = (st[6] + 511) / 512;
+            return 0;
+        }
+        if (!seekable) return -ESPIPE;
+        if (a3 > 2) return -EINVAL;
+        u64 to = (a3 == 0 ? 0 : a3 == 1 ? h->pos : size) + a2;
+        if ((i64)to < 0) return -EINVAL;
+        return (i64)(h->pos = to);
+    }
+    case 257: {                       /* openat: AT_FDCWD and a device's name only */
+        static const char *names[] = { 0, 0, "/disk", "/net", "/net.mac" };
+        char path[12];
+        u64 i = 0;
+        for (; i < sizeof path; i++) { TOUCH(a2 + i, 1); if (!(path[i] = ((char *)a2)[i])) break; }
+        int k = DISK;
+        for (; i < sizeof path && k <= MAC; k++) {
+            u64 j = 0;
+            while (names[k][j] && names[k][j] == path[j]) j++;
+            if (names[k][j] == path[j]) break;
+        }
+        if ((u32)a1 != 0xFFFFFF9C || i == sizeof path || k > MAC || !(k == DISK ? blk.io : net.io))
+            return -ENOENT;
+        for (int fd = 0; fd < NFD; fd++)
+            if (!files[p][fd].kind) {
+                files[p][fd] = (struct file){ (u8)k, (u8)(k == MAC ? 1 : (a3 & 3) + 1), 0 };
+                return fd;
+            }
+        return -EMFILE;
     }
     case 9: {                         /* mmap: private anonymous only, reserved not backed */
         if ((f->r10 & 0x33) != 0x22 || !a2) return -EINVAL;
@@ -620,7 +881,7 @@ static i64 sys(struct frame *f) {
         }
         if (op != 1) break;
         i64 n = 0;
-        for (int t = NCPU; t < NTASK && (u64)n < (u32)a3; t++)
+        for (int t = NCPU; t < NTASK && (u64)n < (u32)a3 && a1 >= VBASE; t++)
             if (tasks[t].state == BLOCKED && tasks[t].wait_addr == a1 && tasks[t].proc == p) {
                 tasks[t].state = READY;
                 tasks[t].f.rax = 0;
@@ -687,7 +948,7 @@ extern u8 isr_stubs[], kstack_top[], tramp_start[], tramp_end[];
 extern void run(void) __attribute__((noreturn));
 extern void idle(void), syscall_entry(void);
 static u32 tss[NCPU][26] __attribute__((aligned(16)));
-static u64 idt[96] __attribute__((aligned(16)));
+static u64 idt[112] __attribute__((aligned(16)));
 static u8 idle_stacks[NCPU][256] __attribute__((aligned(16)));
 static u64 xcr0, lapic_period;
 
@@ -715,7 +976,7 @@ static void features(void) {
     xsave_bytes = r[2];               /* for every feature XCR0 can enable */
     if (xsave_bytes > 4096) die("XSAVE area too large");
     puts("[nucleus] XCR0 "); puthex(xcr0); puts(", XSAVE area at most "); putn(xsave_bytes); puts(" bytes\n");
-    for (u64 v = 0; v < 48; v++) {    /* IST1 interrupts, IST2 exceptions, IST3 NMI #DF #MC */
+    for (u64 v = 0; v < 56; v++) {    /* IST1 interrupts, IST2 exceptions, IST3 NMI #DF #MC */
         u64 h = (u64)isr_stubs + 16 * v, ist = v >= 32 ? 1 : (v == 2 || v == 8 || v == 18) ? 3 : 2;
         idt[2 * v] = (h & 0xFFFF) | 0x08UL << 16 | ist << 32 | 0x8EUL << 40 | (h >> 16) << 48;
         idt[2 * v + 1] = h >> 32;
@@ -787,9 +1048,9 @@ void kmain(u32 *mbi) {
         load((const u8 *)(u64)m[0], m[2] ? (const char *)(u64)m[2] : "program");
     }
     if (!live_procs) die("no program to run");
-    u8 pic[] = {0x11, 0x20, 4, 1, 0xFE};  /* remap the master PIC to 32; only IRQ 0 */
-    for (int i = 0; i < 5; i++) outb(i ? 0x21 : 0x20, pic[i]);
-    outb(0xA1, 0xFF);
+    devices_init();
+    u8 pic[] = {0x11, 0x20, 4, 1, (u8)pic_mask, 0x11, 0x30, 2, 1, (u8)(pic_mask >> 8)};
+    for (int i = 0; i < 10; i++) outb((i < 5 ? 0x20 : 0xA0) + (i % 5 != 0), pic[i]);  /* vectors 32, 48 */
     outb(0x43, 0x34);                 /* PIT channel 0, rate generator, ~1 kHz */
     outb(0x40, 1193 & 0xFF);
     outb(0x40, 1193 >> 8);

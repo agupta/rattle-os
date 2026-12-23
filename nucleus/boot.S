@@ -141,7 +141,7 @@ syscall_entry:
 .globl isr_stubs
 isr_stubs:
 .set vec, 0
-.rept 48
+.rept 56
     .align 16
     .if (vec == 8) || (vec >= 10 && vec <= 14) || (vec == 17) || (vec == 21) || (vec == 29) || (vec == 30)
     .else

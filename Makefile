@@ -4,11 +4,18 @@ TCFLAGS := -O2 -march=x86-64-v3 -ffreestanding -fno-builtin -fno-tree-loop-distr
            -fno-stack-protector -fcf-protection=none -nostdlib -static-pie -fpie -Wall -Wextra
 QEMU := timeout 120 qemu-system-x86_64 -cpu max -m 256M -display none -serial stdio -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=4
+# The devices of docs/STAGE3.md: legacy virtio-blk on DISK and legacy virtio-net
+# on QEMU user networking (guest 10.0.2.15, gateway 10.0.2.2). romfile= skips
+# the network boot ROM, which the nucleus does not need.
+DISK ?= build/disk.img
+DISK_BYTES ?= 64M
+DEVICES := -drive file=$(DISK),format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on \
+           -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=
 
 # INIT can be any static-PIE x86-64 Linux-ABI ELF, such as one Rattle emits.
 INIT ?= build/stand-in.elf
 TESTS := hello startup memory threads preempt fault_ud fault_null fault_int3 fault_threads \
-         bigbss mmap2g oom survivor shoot shoot_unmap
+         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net
 
 build/nucleus.elf: nucleus/boot.S nucleus/kernel.c nucleus/link.ld
 	mkdir -p build
@@ -32,8 +39,16 @@ build/%.elf: tests/%.c tests/sys.h
 build/shoot_unmap.elf: tests/shoot.c tests/sys.h
 	gcc $(TCFLAGS) -o $@ $<
 
-run: build/nucleus.elf $(INIT)
-	$(QEMU) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
+build/disk2.elf: tests/disk.c tests/sys.h
+	gcc $(TCFLAGS) -o $@ $<
+
+$(DISK):
+	mkdir -p build
+	truncate -s $(DISK_BYTES) $@
+
+# The console is this terminal: what you type goes to fd 0.
+run: build/nucleus.elf $(INIT) $(DISK)
+	$(QEMU) $(DEVICES) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
 
 test: build/nucleus.elf $(TESTS:%=build/%.elf)
 	sh tests/all.sh
