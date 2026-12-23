@@ -280,6 +280,110 @@ fn biguint_ops() {{
 ''')
 
 
+def mgf1(seed, length):
+    t = b""
+    c = 0
+    while len(t) < length:
+        t += hashlib.sha256(seed + c.to_bytes(4, "big")).digest()
+        c += 1
+    return t[:length]
+
+
+def pss_em(msg, em_bits, salt=None, trailer=0xBC, ps_byte=0, sep=1):
+    """EMSA-PSS-ENCODE (RFC 8017 9.1.1) written here from the RFC, with knobs to break it."""
+    em_len = (em_bits + 7) // 8
+    salt = secrets.token_bytes(32) if salt is None else salt
+    m_hash = hashlib.sha256(msg).digest()
+    hh = hashlib.sha256(b"\0" * 8 + m_hash + salt).digest()
+    ps = bytes([ps_byte]) + b"\0" * (em_len - len(salt) - 32 - 3) if ps_byte else b"\0" * (em_len - len(salt) - 34)
+    db = ps + bytes([sep]) + salt
+    masked = bytearray(x ^ y for x, y in zip(db, mgf1(hh, em_len - 33)))
+    masked[0] &= 0xFF >> (8 * em_len - em_bits)
+    return bytes(masked) + hh + bytes([trailer])
+
+
+def pss_cases():
+    f = "verify_pss_sha256"
+    for bits in (2048, 3072, 4096):
+        k, priv = key(bits)
+        n = priv.public_numbers.n
+        e = priv.public_numbers.e
+        kk = klen(n)
+        nb, eb = ib(n, kk), ib(e, 3)
+        msg = secrets.token_bytes(41)
+        sig = pss_sign(k, msg)
+        assert pss_ok(k, msg, sig)
+        case(f"pss_{bits}_valid", f"PSS, {bits}-bit key: a signature made by `cryptography` verifies.", f, nb, eb, msg, sig, True)
+        bad = flip(sig, len(sig) // 3)
+        assert not pss_ok(k, msg, bad)
+        case(f"pss_{bits}_flipped_sig", f"PSS, {bits}-bit key: one bit of the signature flipped.", f, nb, eb, msg, bad, False)
+        badm = flip(msg, 5, 0x10)
+        assert not pss_ok(k, badm, sig)
+        case(f"pss_{bits}_other_message", f"PSS, {bits}-bit key: the signature of another message.", f, nb, eb, badm, sig, False)
+        if bits == 2048:
+            empty = b""
+            sig0 = pss_sign(k, empty)
+            assert pss_ok(k, empty, sig0)
+            case("pss_2048_empty_message", "PSS: the empty message.", f, nb, eb, empty, sig0, True)
+            big = secrets.token_bytes(1000)
+            sigb = pss_sign(k, big)
+            assert pss_ok(k, big, sigb)
+            case("pss_2048_long_message", "PSS: a 1000-byte message.", f, nb, eb, big, sigb, True)
+            case("pss_2048_sig_short", "PSS: the signature without its first byte.", f, nb, eb, msg, sig[1:], False)
+            case("pss_2048_sig_long", "PSS: the signature with a zero byte in front.", f, nb, eb, msg, b"\0" + sig, False)
+            case("pss_2048_n_leading_zero", "PSS: the modulus with a leading zero byte still verifies.", f, b"\0" + nb, eb, msg, sig, True)
+            s20 = k.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=20), hashes.SHA256())
+            case("pss_2048_salt_20", "PSS: a signature with a 20-byte salt (only sLen = 32 is accepted).", f, nb, eb, msg, s20, False)
+            s0 = k.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=0), hashes.SHA256())
+            case("pss_2048_salt_0", "PSS: a signature with an empty salt.", f, nb, eb, msg, s0, False)
+            sh1 = k.sign(msg, padding.PSS(mgf=padding.MGF1(hashes.SHA1()), salt_length=32), hashes.SHA256())
+            case("pss_2048_mgf1_sha1", "PSS: MGF1 with SHA-1 instead of SHA-256.", f, nb, eb, msg, sh1, False)
+            p1 = pkcs1_sign(k, msg)
+            case("pss_2048_pkcs1_sig", "PSS: a PKCS#1 v1.5 signature of the same message.", f, nb, eb, msg, p1, False)
+            case("pkcs1_2048_pss_sig", "PKCS#1 v1.5: a PSS signature of the same message.", "verify_pkcs1_v15_sha256", nb, eb, msg, sig, False)
+            # Our own encoder, cross-checked against cryptography's verifier.
+            em_bits = n.bit_length() - 1
+            own = ib(raw_sign(priv, int.from_bytes(pss_em(msg, em_bits), "big")), kk)
+            assert pss_ok(k, msg, own)
+            case("pss_2048_own_encoding", "PSS: an encoding written here from 9.1.1, which `cryptography` also accepts.", f, nb, eb, msg, own, True)
+            for name, doc, kw in [
+                ("trailer", "the last byte 0xbd instead of 0xbc", dict(trailer=0xBD)),
+                ("ps_nonzero", "a nonzero byte in the padding PS", dict(ps_byte=1)),
+                ("no_separator", "0x02 instead of the 0x01 before the salt", dict(sep=2)),
+            ]:
+                em = pss_em(msg, em_bits, **kw)
+                bs = ib(raw_sign(priv, int.from_bytes(em, "big")), kk)
+                assert not pss_ok(k, msg, bs)
+                case(f"pss_2048_{name}", f"PSS: {doc}.", f, nb, eb, msg, bs, False)
+    # modBits = 8 (k - 1) + 1: emLen = k - 1, so EM is one byte shorter than the signature.
+    for bits in (2049, 2050):
+        k, priv = key(bits)
+        n = priv.public_numbers.n
+        kk = klen(n)
+        nb, eb = ib(n, kk), ib(65537, 3)
+        msg = secrets.token_bytes(19)
+        sig = pss_sign(k, msg)
+        assert pss_ok(k, msg, sig)
+        case(f"pss_{bits}_valid", f"PSS, {bits}-bit key (emBits = {bits - 1}): a valid signature.", f, nb, eb, msg, sig, True)
+        if bits == 2050:
+            while True:
+                em = pss_em(msg, bits - 1)
+                em = bytes([em[0] | 0x02]) + em[1:]
+                if int.from_bytes(em, "big") < n:
+                    break
+            bs = ib(raw_sign(priv, int.from_bytes(em, "big")), kk)
+            assert not pss_ok(k, msg, bs)
+            case("pss_2050_top_bit_set", "PSS, 2050-bit key: a bit above emBits set in the first byte of EM.", f, nb, eb, msg, bs, False)
+        else:
+            m_big = n - 1
+            bs = ib(raw_sign(priv, m_big), kk)
+            case("pss_2049_m_too_large", "PSS, 2049-bit key: m = n - 1 does not fit in emLen = k - 1 bytes.", f, nb, eb, msg, bs, False)
+    case("pss_modulus_empty", "PSS: an empty modulus.", f, b"", b"\x01\x00\x01", b"x", b"", False)
+    case("pss_modulus_zero", "PSS: a modulus of zero bytes.", f, b"\0\0", b"\x01\x00\x01", b"x", b"\0\0", False)
+    case("pss_modulus_even", "PSS: an even 2048-bit modulus.", f, b"\xc0" + b"\0" * 255, b"\x01\x00\x01", b"x", b"\x05" * 256, False)
+    case("pss_modulus_small", "PSS: a 61-byte modulus, too small for emLen >= 66.", f, b"\xff" * 61, b"\x03", b"x", b"\x02" * 61, False)
+
+
 def main():
     sections = sys.argv[1:] or ["bignum", "pkcs1", "pss"]
     if "bignum" in sections:
