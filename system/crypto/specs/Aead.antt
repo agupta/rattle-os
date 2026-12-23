@@ -1,0 +1,95 @@
+-- AEAD_CHACHA20_POLY1305, written from RFC 8439 (June 2018), sections 2.6 and 2.8. The pseudocode
+-- of 2.6.1 and 2.8.1, which this follows:
+--
+--    poly1305_key_gen(key,nonce):
+--       counter = 0
+--       block = chacha20_block(key,counter,nonce)
+--       return block[0..31]
+--       end
+--
+--    pad16(x):
+--       if (len(x) % 16)==0
+--          then return NULL
+--          else return copies(0, 16-(len(x)%16))
+--       end
+--
+--    chacha20_aead_encrypt(aad, key, iv, constant, plaintext):
+--       nonce = constant | iv
+--       otk = poly1305_key_gen(key, nonce)
+--       ciphertext = chacha20_encrypt(key, 1, nonce, plaintext)
+--       mac_data = aad | pad16(aad)
+--       mac_data |= ciphertext | pad16(ciphertext)
+--       mac_data |= num_to_8_le_bytes(aad.length)
+--       mac_data |= num_to_8_le_bytes(ciphertext.length)
+--       tag = poly1305_mac(mac_data, otk)
+--       return (ciphertext, tag)
+--
+-- Here the caller passes the 96-bit nonce itself (constant | iv is the protocol's business), and
+-- the output is the ciphertext followed by the tag, as 2.8 says ("The output from the AEAD is the
+-- concatenation of ...").
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.crypto.specs.Chacha20 use chacha20_block, chacha20_encrypt
+from Rattle.crypto.specs.Poly1305 use poly1305_mac, le_bytes
+
+abbrev pub poly1305_key_gen : List ℕ → List ℕ → List ℕ
+poly1305_key_gen key nonce = take 32 (chacha20_block key 0 nonce)
+
+-- copies(0, k)
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc k) = zeros k ++ [ 0 ]
+
+abbrev pub pad16 : List ℕ → List ℕ
+pad16 x = cond (eqb (length x % 16) 0) [] (zeros (16 - length x % 16))
+
+-- A length as a 64-bit little-endian integer.
+abbrev pub num_to_8_le_bytes : ℕ → List ℕ
+num_to_8_le_bytes n = le_bytes 8 n
+
+abbrev pub mac_data : List ℕ → List ℕ → List ℕ
+mac_data aad ciphertext =
+    aad ++ pad16 aad ++ ciphertext ++ pad16 ciphertext
+        ++ num_to_8_le_bytes (length aad) ++ num_to_8_le_bytes (length ciphertext)
+
+-- The tag of a ciphertext: what encryption appends, and what decryption compares with.
+abbrev pub aead_tag : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+aead_tag key nonce aad ciphertext = poly1305_mac (mac_data aad ciphertext) (poly1305_key_gen key nonce)
+
+-- chacha20_aead_encrypt: ciphertext | tag.
+abbrev pub aead_seal : List ℕ → List ℕ → List ℕ → List ℕ → List ℕ
+aead_seal key nonce aad plaintext =
+    let ciphertext = chacha20_encrypt key 1 nonce plaintext in
+    ciphertext ++ aead_tag key nonce aad ciphertext
+
+-- Decryption of ciphertext | tag (2.8, "Decryption is similar"): the input splits into the
+-- ciphertext and the last 16 bytes, the received tag. The message is authenticated if and only if
+-- the received tag equals the tag computed over the AAD and the ciphertext; then the plaintext is
+-- ChaCha20 (counter 1) applied to the ciphertext, and otherwise there is none. An input shorter
+-- than a tag is never authenticated.
+abbrev pub ciphertext_part : List ℕ → List ℕ
+ciphertext_part sealed = take (length sealed - 16) sealed
+
+abbrev pub tag_part : List ℕ → List ℕ
+tag_part sealed = drop (length sealed - 16) sealed
+
+abbrev pub Authentic : List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+Authentic key nonce aad sealed =
+    (16 ≤ length sealed) × (tag_part sealed ≡ aead_tag key nonce aad (ciphertext_part sealed))
+
+abbrev pub Opens : List ℕ → List ℕ → List ℕ → List ℕ → Option (List ℕ) → Type 0
+Opens key nonce aad sealed result =
+    (Authentic key nonce aad sealed × (result ≡ Some (chacha20_encrypt key 1 nonce (ciphertext_part sealed))))
+    ⊎ (¬ Authentic key nonce aad sealed × (result ≡ None))
