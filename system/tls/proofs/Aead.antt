@@ -1,0 +1,118 @@
+-- Facts about crypto's AEAD specs that the record layer needs: output lengths, and decryption as a
+-- function (`aead_open`) equal to crypto's relation `Opens`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.crypto.specs.Chacha20 use
+    add32, block_count, chacha20_block, chacha20_encrypt, encrypt_blocks, serialize_sum, word_bytes, xor_bytes,
+    initial_state, inner_blocks
+from Rattle.crypto.specs.Poly1305 use poly1305_mac
+from Rattle.crypto.specs.Aead use aead_seal, aead_tag, Opens, Authentic, ciphertext_part, tag_part
+from Rattle.tls.specs.Record use bytes_eq, aead_open
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_eq_itself, same_if_list_eq
+from native.List use length-append, length-take, length-drop
+
+pub bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+pub and-true : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+and-true true b e = (refl, e)
+and-true false b e = absurd (grind only (e))
+
+-- ---- lengths
+
+pub length-serialize : (i : ℕ) (s w : List ℕ) → length (serialize_sum i s w) ≡ 4 * i
+length-serialize zero s w = refl
+length-serialize (suc i) s w =
+    let ih = length-serialize i s w in
+    let app = length-append (serialize_sum i s w) (word_bytes (add32 (get_or s i 0) (get_or w i 0))) in
+    omega (ih, app)
+
+pub length-block : (key : List ℕ) (c : ℕ) (nonce : List ℕ) → length (chacha20_block key c nonce) ≡ 64
+length-block key c nonce = length-serialize 16 (initial_state key c nonce) (inner_blocks 10 (initial_state key c nonce))
+
+pub xor-length : (a b : List ℕ) → length (xor_bytes a b) ≡ min (length a) (length b)
+xor-length [] b = omega
+xor-length (x ∷ xs) [] = omega
+xor-length (x ∷ xs) (y ∷ ys) = omega (xor-length xs ys)
+
+pub length-encrypt-blocks : (j : ℕ) (key : List ℕ) (c : ℕ) (nonce p : List ℕ)
+    → length (encrypt_blocks j key c nonce p) ≡ min (64 * j) (length p)
+length-encrypt-blocks zero key c nonce p = omega
+length-encrypt-blocks (suc j) key c nonce p =
+    let ih = length-encrypt-blocks j key c nonce p in
+    let blk = take 64 (drop (64 * j) p) in
+    let ks = chacha20_block key (add32 c j) nonce in
+    let app = length-append (encrypt_blocks j key c nonce p) (xor_bytes blk ks) in
+    let xl = xor-length blk ks in
+    let lb = length-block key (add32 c j) nonce in
+    let lt = length-take 64 (drop (64 * j) p) in
+    let ld = length-drop (64 * j) p in
+    omega (ih, app, xl, lb, lt, ld)
+
+pub length-encrypt : (key : List ℕ) (c : ℕ) (nonce p : List ℕ) → length (chacha20_encrypt key c nonce p) ≡ length p
+length-encrypt key c nonce p =
+    let e = length-encrypt-blocks (block_count (length p)) key c nonce p in
+    omega (e)
+
+pub length-tag : (key nonce aad ct : List ℕ) → length (aead_tag key nonce aad ct) ≡ 16
+unfolding poly1305_mac
+length-tag key nonce aad ct = refl
+
+pub length-seal : (key nonce aad p : List ℕ) → length (aead_seal key nonce aad p) ≡ length p + 16
+length-seal key nonce aad p =
+    let ct = chacha20_encrypt key 1 nonce p in
+    let app = length-append ct (aead_tag key nonce aad ct) in
+    omega (app, length-encrypt key 1 nonce p, length-tag key nonce aad ct)
+
+-- ---- decryption as a function
+
+pub bytes-eq-refl : (a : List ℕ) → bytes_eq a a ≡ true
+bytes-eq-refl a = list_eq_itself eqb a (λ x. grind)
+
+pub bytes-eq-same : (a b : List ℕ) → bytes_eq a b ≡ true → a ≡ b
+bytes-eq-same a b e = same_if_list_eq eqb a b e (λ x y h. grind (h))
+
+pub opens-is : (k n a s : List ℕ) (r : Option (List ℕ)) → Opens k n a s r → r ≡ aead_open k n a s
+opens-is k n a s r o =
+    let T = tag_part s in
+    let C = aead_tag k n a (ciphertext_part s) in
+    let ok = Some (chacha20_encrypt k 1 n (ciphertext_part s)) in
+    elim o [
+    | inl p ↦
+        let e1 : leb 16 (length s) ≡ true = grind (p.0.0) in
+        let e2 : bytes_eq T C ≡ true = subst (λ x. bytes_eq x C ≡ true) (sym p.0.1) (bytes-eq-refl C) in
+        p.1 ∙ sym (rw (e1, e2) refl)
+    | inr p ↦
+        elim (bool-cases (leb 16 (length s) && bytes_eq T C)) [
+        | inl t ↦
+            let both = and-true (leb 16 (length s)) (bytes_eq T C) t in
+            absurd (p.0 (grind (both.0), bytes-eq-same T C both.1))
+        | inr f ↦ p.1 ∙ sym (rw f refl) ] ]
+
+-- Every input has the outcome `aead_open` says.
+pub opens-total : (k n a s : List ℕ) → Opens k n a s (aead_open k n a s)
+opens-total k n a s =
+    let T = tag_part s in
+    let C = aead_tag k n a (ciphertext_part s) in
+    elim (bool-cases (leb 16 (length s) && bytes_eq T C)) [
+    | inl t ↦
+        let both = and-true (leb 16 (length s)) (bytes_eq T C) t in
+        inl ((grind (both.0), bytes-eq-same T C both.1), rw t refl)
+    | inr f ↦
+        inr ((λ au.
+            let e1 : leb 16 (length s) ≡ true = grind (au.0) in
+            let e2 : bytes_eq T C ≡ true = subst (λ x. bytes_eq x C ≡ true) (sym au.1) (bytes-eq-refl C) in
+            absurd (grind only (f, e1, e2))), rw f refl) ]

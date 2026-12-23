@@ -1,0 +1,174 @@
+//! The record layer (RFC 8446 section 5) for TLS_CHACHA20_POLY1305_SHA256. `specs/Record.antt` is
+//! the definition.
+
+use crypto::{open, seal};
+use crate::{Keys, RecordState};
+
+/// The last sequence number; a direction that reaches it is used up (RFC 8446 5.3: "a sequence
+/// number ... MUST NOT wrap").
+pub const LAST_SEQ: u64 = 0xffff_ffff_ffff_ffff;
+
+/// The largest TLSInnerPlaintext content we seal (2^14 bytes, RFC 8446 5.1).
+pub const MAX_CONTENT: usize = 16384;
+
+/// The per-record nonce (RFC 8446 5.3).
+fn nonce(iv: &[u8; 12], seq: u64) -> [u8; 12]
+    ensures { result ≡ specs.record_nonce iv.now seq }
+{
+    [
+        iv[0],
+        iv[1],
+        iv[2],
+        iv[3],
+        iv[4] ^ ((seq / 0x0100_0000_0000_0000 % 256) as u8),
+        iv[5] ^ ((seq / 0x0001_0000_0000_0000 % 256) as u8),
+        iv[6] ^ ((seq / 0x0000_0100_0000_0000 % 256) as u8),
+        iv[7] ^ ((seq / 0x0000_0001_0000_0000 % 256) as u8),
+        iv[8] ^ ((seq / 0x0000_0000_0100_0000 % 256) as u8),
+        iv[9] ^ ((seq / 0x0000_0000_0001_0000 % 256) as u8),
+        iv[10] ^ ((seq / 0x0000_0000_0000_0100 % 256) as u8),
+        iv[11] ^ ((seq % 256) as u8),
+    ]
+}
+
+/// The record header, which is also the AEAD's additional data (RFC 8446 5.2).
+fn header(len: usize) -> [u8; 5]
+    requires { len < 65536 }
+    ensures { result ≡ specs.record_header len }
+{
+    [23, 3, 3, (len / 256) as u8, (len % 256) as u8]
+}
+
+/// The last nonzero byte is the content type; the bytes before it are the content (RFC 8446 5.4).
+fn unpad(inner: &[u8]) -> Option<(u8, Vec<u8>)>
+    ensures { result ≡ specs.unpad inner.now }
+{
+    let mut i = inner.len();
+    while i > 0 {
+        if inner[i - 1] != 0 {
+            let mut content = Vec::new();
+            content.extend_from_bytes(&inner[0..i - 1]);
+            return Some((inner[i - 1], content));
+        }
+        i -= 1;
+    }
+    None
+}
+
+/// Whether `rec` is a TLSCiphertext as RFC 8446 5.2 lays it out: outer type application_data, a
+/// length field equal to the length of the rest, at least one byte of TLSInnerPlaintext plus the
+/// tag, and at most 2^14 + 256 bytes of ciphertext. (legacy_record_version is ignored.)
+fn framed(rec: &[u8]) -> bool
+    ensures { result ≡ specs.framed rec.now }
+{
+    if rec.len() < 22 {
+        return false;
+    }
+    if rec.len() > 5 + 16640 {
+        return false;
+    }
+    rec[0] == 23 && rec[3] as usize * 256 + rec[4] as usize == rec.len() - 5
+}
+
+impl RecordState {
+    /// A fresh direction under `keys`: sequence number 0.
+    pub fn new(keys: Keys) -> RecordState
+        ensures { result ≡ specs.fresh keys }
+    {
+        RecordState { keys: keys, seq: 0, failed: false }
+    }
+
+    /// Whether this direction has failed.
+    pub fn failed(&self) -> bool
+        ensures { result ≡ self.now.failed }
+    {
+        self.failed
+    }
+
+    /// Protects one record of type `ty` (RFC 8446 5.2): the record header, then the AEAD
+    /// encryption of `content ++ [ty]` under the nonce of the current sequence number, with the
+    /// header as additional data. No padding is added.
+    pub fn seal_record(&mut self, ty: u8, content: &[u8]) -> Option<Vec<u8>>
+        requires { (0 < ty) × (length content.now ≤ 16384) }
+        ensures spec {
+            (result ≡ specs.seal_out self.old ty content.now) × (self.new ≡ specs.seal_next self.old)
+        }
+        ensures fails_sticky { self.old.failed ≡ true → (result ≡ None) × (self.new ≡ self.old) }
+        ensures seq_advances {
+            (r : List ℕ) → result ≡ Some r →
+                (self.old.failed ≡ false) × (self.new.seq ≡ self.old.seq + 1) × (self.new.keys ≡ self.old.keys)
+                × (self.new.failed ≡ false)
+                × (r ≡ specs.protect self.old.keys (specs.record_nonce self.old.keys.iv self.old.seq) ty content.now)
+        }
+        ensures none_fails { result ≡ None → self.new.failed ≡ true }
+        ensures round_trip {
+            (r : List ℕ) → result ≡ Some r →
+                specs.open_out self.old r ≡ Some (ty, content.now)
+        }
+    {
+        if self.failed {
+            return None;
+        }
+        if self.seq == LAST_SEQ {
+            self.failed = true;
+            return None;
+        }
+        let mut inner = Vec::new();
+        inner.extend_from_bytes(content);
+        inner.push(ty);
+        let hdr = header(inner.len() + 16);
+        let n = nonce(&self.keys.iv, self.seq);
+        let body = seal(&self.keys.key, &n, &hdr, &inner);
+        let mut rec = Vec::new();
+        rec.extend_from_bytes(&hdr);
+        rec.extend_from_bytes(&body);
+        self.seq = self.seq + 1;
+        Some(rec)
+    }
+
+    /// Removes the protection of one whole record `rec` (header and body): `Some((type, content))`
+    /// if it is framed, authentic under the current sequence number's nonce, and has a content
+    /// type. Anything else is fatal (RFC 8446 5.2: "the receiving implementation MUST terminate the
+    /// connection"): the direction fails and every later call returns `None`.
+    pub fn open_record(&mut self, rec: &[u8]) -> Option<(u8, Vec<u8>)>
+        ensures spec {
+            (result ≡ specs.open_out self.old rec.now) × (self.new ≡ specs.open_next self.old rec.now)
+        }
+        ensures fails_sticky { self.old.failed ≡ true → (result ≡ None) × (self.new ≡ self.old) }
+        ensures seq_advances {
+            (r : ℕ × List ℕ) → result ≡ Some r →
+                (self.old.failed ≡ false) × (self.new.seq ≡ self.old.seq + 1) × (self.new.keys ≡ self.old.keys)
+                × (self.new.failed ≡ false)
+        }
+        ensures none_fails { result ≡ None → self.new.failed ≡ true }
+    {
+        if self.failed {
+            return None;
+        }
+        if self.seq == LAST_SEQ {
+            self.failed = true;
+            return None;
+        }
+        if !framed(rec) {
+            self.failed = true;
+            return None;
+        }
+        let n = nonce(&self.keys.iv, self.seq);
+        match open(&self.keys.key, &n, &rec[0..5], &rec[5..rec.len()]) {
+            None => {
+                self.failed = true;
+                None
+            }
+            Some(inner) => match unpad(&inner) {
+                None => {
+                    self.failed = true;
+                    None
+                }
+                Some(found) => {
+                    self.seq = self.seq + 1;
+                    Some(found)
+                }
+            },
+        }
+    }
+}
