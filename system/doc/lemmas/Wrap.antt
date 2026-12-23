@@ -1,0 +1,312 @@
+-- The two theorems about the layout: every line fits, and each block's lines are faithful to it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+from native.List use length-append
+from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Style, Gap
+from Rattle.doc.specs.Layout use
+    Line, Each, rejoin, spaced, is_space, cut, word_step, add_words, words, shown, source, sep, style_of, target,
+    first_prefix, next_prefix, piece_step, split_word, flush_line, wrap_step, wrap, segs, dress, gap,
+    width, block_lines, layout, Faithful, Blocks, Fits
+
+pub each-append : {A : Type 0} (P : A → Type 0) (a b : List A) → Each P a → Each P b → Each P (a ++ b)
+each-append P [] b _ eb = eb
+each-append P (x ∷ a) b ea eb = (ea.0, each-append P a b ea.1 eb)
+
+-- ---- Joining segments back
+
+-- `rejoin`, for segments.
+abbrev pub rseg : ℕ → List (List ℕ × Bool) → List ℕ
+rseg sep [] = []
+rseg sep (s ∷ rest) = cond s.1 [] [ sep ] ++ (s.0 ++ rseg sep rest)
+
+pub rseg-snoc : (c : ℕ) (d : List (List ℕ × Bool)) (p : List ℕ) (j : Bool)
+    → rseg c (d ++ [ (p, j) ]) ≡ rseg c d ++ (cond j [] [ c ] ++ p)
+rseg-snoc c [] p j = ap (λ z. cond j [] [ c ] ++ z) (append-nil p)
+rseg-snoc c (s ∷ d) p j = simp (rseg-snoc c d p j, append_assoc)
+
+pub rseg-append : (c : ℕ) (a b : List (List ℕ × Bool)) → rseg c (a ++ b) ≡ rseg c a ++ rseg c b
+rseg-append c [] b = refl
+rseg-append c (s ∷ a) b = simp (rseg-append c a b, append_assoc)
+
+-- The end of cutting a word: the piece being filled becomes a segment.
+abbrev pub pieces_end : List (List ℕ × Bool) × List ℕ × Bool → List (List ℕ × Bool)
+pieces_end s = s.0 ++ [ (s.1, s.2) ]
+
+-- Cutting bytes into pieces keeps them all, in order, with no separator inside the word.
+pub pieces-rejoin : (c w : ℕ) (d : List (List ℕ × Bool)) (p : List ℕ) (j : Bool) (bs : List ℕ)
+    → rseg c (pieces_end (foldl (piece_step w) (d, p, j) bs)) ≡ rseg c (pieces_end (d, p, j)) ++ bs
+pieces-rejoin c w d p j [] = sym (append-nil _)
+pieces-rejoin c w d p j (b ∷ bs) =
+    let cases : (eqb (length p) w ≡ true) ⊎ (eqb (length p) w ≡ false) = grind in
+    elim cases [
+      | inl full ↦
+          let e : piece_step w (d, p, j) b ≡ (d ++ [ (p, j) ], [ b ], true) = rw full refl in
+          rw e (pieces-rejoin c w (d ++ [ (p, j) ]) [ b ] true bs
+            ∙ simp (rseg-append c, append_assoc, append-nil))
+      | inr more ↦
+          let e : piece_step w (d, p, j) b ≡ (d, p ++ [ b ], j) = rw more refl in
+          rw e (pieces-rejoin c w d (p ++ [ b ]) j bs
+            ∙ simp (rseg-append c, append_assoc, append-nil))
+    ]
+
+pub split-rejoin : (c w : ℕ) (done : List (List ℕ × Bool)) (word : List ℕ)
+    → rseg c (split_word w done word) ≡ rseg c done ++ (c ∷ word)
+split-rejoin c w done word =
+    pieces-rejoin c w done [] false word ∙ simp (rseg-snoc c done [] false, append_assoc, append-nil)
+
+abbrev pub NonEmpty : List ℕ → Type 0
+NonEmpty l = 0 < length l
+
+-- One word, wrapped onto the lines so far, is added to them after a space.
+pub wrap-step-rejoin : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) (word : List ℕ) → NonEmpty word
+    → rseg 32 (flush_line (wrap_step w s word)) ≡ rseg 32 (flush_line s) ++ (32 ∷ word)
+wrap-step-rejoin w s word ne =
+    let wz : eqb (length word) 0 ≡ false = grind (ne) in
+    let c1 : (ltb w (length word) ≡ true) ⊎ (ltb w (length word) ≡ false) = grind in
+    elim c1 [
+      | inl long ↦
+          let e : wrap_step w s word ≡ (split_word w (flush_line s) word, []) = rw long refl in
+          rw e (split-rejoin 32 w (flush_line s) word)
+      | inr short ↦
+          let c2 : (eqb (length s.1) 0 ≡ true) ⊎ (eqb (length s.1) 0 ≡ false) = grind in
+          elim c2 [
+            | inl none ↦
+                let e : wrap_step w s word ≡ (s.0, word) = rw (short, none) refl in
+                let f : flush_line s ≡ s.0 = rw none refl in
+                let g : flush_line (s.0, word) ≡ s.0 ++ [ (word, false) ] = rw wz refl in
+                rw (e, f, g) (rseg-snoc 32 s.0 word false)
+            | inr some ↦
+                let f : flush_line s ≡ s.0 ++ [ (s.1, false) ] = rw some refl in
+                let c3 : (leb (length s.1 + 1 + length word) w ≡ true) ⊎ (leb (length s.1 + 1 + length word) w ≡ false) = grind in
+                elim c3 [
+                  | inl fits ↦
+                      let e : wrap_step w s word ≡ (s.0, s.1 ++ (32 ∷ word)) = rw (short, some, fits) refl in
+                      let lz : eqb (length (s.1 ++ (32 ∷ word))) 0 ≡ false = grind (length-append s.1 (32 ∷ word)) in
+                      let g : flush_line (s.0, s.1 ++ (32 ∷ word)) ≡ s.0 ++ [ (s.1 ++ (32 ∷ word), false) ] = rw lz refl in
+                      rw (e, f, g) (simp (rseg-snoc 32 s.0 (s.1 ++ (32 ∷ word)) false, rseg-snoc 32 s.0 s.1 false, append_assoc))
+                  | inr over ↦
+                      let e : wrap_step w s word ≡ (s.0 ++ [ (s.1, false) ], word) = rw (short, some, over) refl in
+                      let g : flush_line (s.0 ++ [ (s.1, false) ], word) ≡ (s.0 ++ [ (s.1, false) ]) ++ [ (word, false) ] =
+                          rw wz refl in
+                      rw (e, f, g) (rseg-snoc 32 (s.0 ++ [ (s.1, false) ]) word false
+                        ∙ simp (rseg-snoc 32 s.0 s.1 false, append_assoc))
+                ]
+          ]
+    ]
+
+pub wrap-fold-rejoin : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) (ws : List (List ℕ)) → Each NonEmpty ws
+    → rseg 32 (flush_line (foldl (wrap_step w) s ws)) ≡ rseg 32 (flush_line s) ++ spaced 32 ws
+wrap-fold-rejoin w s [] _ = sym (append-nil _)
+wrap-fold-rejoin w s (word ∷ ws) ne =
+    wrap-fold-rejoin w (wrap_step w s word) ws ne.1
+    ∙ ap (λ z. z ++ spaced 32 ws) (wrap-step-rejoin w s word ne.0)
+    ∙ simp (append_assoc)
+
+-- Wrapping keeps the words, in order, one space before each.
+pub wrap-rejoin : (w : ℕ) (ws : List (List ℕ)) → Each NonEmpty ws → rseg 32 (wrap w ws) ≡ spaced 32 ws
+wrap-rejoin w ws ne = wrap-fold-rejoin w ([], []) ws ne
+
+-- Cutting each line of a preformatted block keeps the lines, in order, one newline before each.
+pub pre-rejoin : (w : ℕ) (acc : List (List ℕ × Bool)) (ls : List (List ℕ))
+    → rseg 10 (foldl (split_word w) acc ls) ≡ rseg 10 acc ++ spaced 10 ls
+pre-rejoin w acc [] = sym (append-nil _)
+pre-rejoin w acc (l ∷ ls) =
+    pre-rejoin w (split_word w acc l) ls ∙ ap (λ z. z ++ spaced 10 ls) (split-rejoin 10 w acc l) ∙ simp (append_assoc)
+
+-- ---- Words are never empty
+
+pub cut-ne : (s : List (List ℕ) × List ℕ) → Each NonEmpty s.0 → Each NonEmpty (cut s).0
+cut-ne s e =
+    let c : (eqb (length s.1) 0 ≡ true) ⊎ (eqb (length s.1) 0 ≡ false) = grind in
+    elim c [
+      | inl none ↦ rw none e
+      | inr some ↦ rw some (each-append NonEmpty s.0 [ s.1 ] e (grind (some), tt))
+    ]
+
+pub words-fold-ne : (s : List (List ℕ) × List ℕ) (bs : List ℕ) → Each NonEmpty s.0
+    → Each NonEmpty (foldl word_step s bs).0
+words-fold-ne s [] e = e
+words-fold-ne s (b ∷ bs) e =
+    let c : (is_space b ≡ true) ⊎ (is_space b ≡ false) = grind in
+    elim c [
+      | inl sp ↦
+          let st : word_step s b ≡ cut s = rw sp refl in
+          rw st (words-fold-ne (cut s) bs (cut-ne s e))
+      | inr nsp ↦
+          let st : word_step s b ≡ (s.0, s.1 ++ [ b ]) = rw nsp refl in
+          rw st (words-fold-ne (s.0, s.1 ++ [ b ]) bs e)
+    ]
+
+pub add-words-ne : (ws : List (List ℕ)) (line : List ℕ) → Each NonEmpty ws → Each NonEmpty (add_words ws line)
+add-words-ne ws line e = cut-ne (foldl word_step (ws, []) line) (words-fold-ne (ws, []) line e)
+
+pub para-words-ne : (ws : List (List ℕ)) (ls : List (List ℕ)) → Each NonEmpty ws → Each NonEmpty (foldl add_words ws ls)
+para-words-ne ws [] e = e
+para-words-ne ws (l ∷ ls) e = para-words-ne (add_words ws l) ls (add-words-ne ws l e)
+
+pub words-ne : (t : List ℕ) → Each NonEmpty (words t)
+words-ne t = add-words-ne [] t tt
+
+-- ---- Each block's lines are faithful to it
+
+pub segs-rejoin : (w : ℕ) (b : Block) → rseg (sep b) (segs w b) ≡ spaced (sep b) (source b)
+segs-rejoin w (Heading t) = wrap-rejoin w (words t) (words-ne t)
+segs-rejoin w (Subheading t) = wrap-rejoin w (words t) (words-ne t)
+segs-rejoin w (Para ls) = wrap-rejoin w (foldl add_words [] ls) (para-words-ne [] ls tt)
+segs-rejoin w (Item t) = wrap-rejoin (w - 2) (words t) (words-ne t)
+segs-rejoin w (Pre ls) = pre-rejoin w [] ls
+segs-rejoin w (Link t x) = wrap-rejoin w (words (shown t x)) (words-ne (shown t x))
+
+pub dress-rejoin : (c : ℕ) (b : Block) (k : ℕ) (ss : List (List ℕ × Bool)) → rejoin c (dress b k ss) ≡ rseg c ss
+dress-rejoin c b k [] = refl
+dress-rejoin c b k (s ∷ ss) = ap (λ z. cond s.1 [] [ c ] ++ (s.0 ++ z)) (dress-rejoin c b (k + 1) ss)
+
+pub dress-tags : (b : Block) (k : ℕ) (ss : List (List ℕ × Bool))
+    → Each (λ l. (l.style ≡ style_of b) × (l.target ≡ target b)) (dress b k ss)
+dress-tags b k [] = tt
+dress-tags b k (s ∷ ss) = ((refl, refl), dress-tags b (k + 1) ss)
+
+pub layout-blocks : (columns : ℕ) (d : List Block) → Blocks d (layout columns d)
+layout-blocks columns [] = refl
+layout-blocks columns (b ∷ d) =
+    let body = dress b 0 (segs (width columns) b) in
+    (body, layout columns d, append_assoc body [ gap ] (layout columns d),
+     (dress-rejoin (sep b) b 0 (segs (width columns) b) ∙ segs-rejoin (width columns) b, dress-tags b 0 (segs (width columns) b)),
+     layout-blocks columns d)
+
+-- ---- Every line fits
+
+abbrev pub SegFits : ℕ → List ℕ × Bool → Type 0
+SegFits w s = length s.0 ≤ w
+
+pub pieces-fit : (w : ℕ) (d : List (List ℕ × Bool)) (p : List ℕ) (j : Bool) (bs : List ℕ) → 1 ≤ w
+    → Each (SegFits w) d → length p ≤ w → Each (SegFits w) (pieces_end (foldl (piece_step w) (d, p, j) bs))
+pieces-fit w d p j [] one ed lp = each-append (SegFits w) d [ (p, j) ] ed (lp, tt)
+pieces-fit w d p j (b ∷ bs) one ed lp =
+    let cases : (eqb (length p) w ≡ true) ⊎ (eqb (length p) w ≡ false) = grind in
+    elim cases [
+      | inl full ↦
+          let e : piece_step w (d, p, j) b ≡ (d ++ [ (p, j) ], [ b ], true) = rw full refl in
+          rw e (pieces-fit w (d ++ [ (p, j) ]) [ b ] true bs one (each-append (SegFits w) d [ (p, j) ] ed (lp, tt)) (omega (one)))
+      | inr more ↦
+          let e : piece_step w (d, p, j) b ≡ (d, p ++ [ b ], j) = rw more refl in
+          rw e (pieces-fit w d (p ++ [ b ]) j bs one ed (grind (lp, more, length-append p [ b ])))
+    ]
+
+pub split-fits : (w : ℕ) (done : List (List ℕ × Bool)) (word : List ℕ) → 1 ≤ w → Each (SegFits w) done
+    → Each (SegFits w) (split_word w done word)
+split-fits w done word one ed = pieces-fit w done [] false word one ed (omega)
+
+pub flush-fits : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) → Each (SegFits w) s.0 → length s.1 ≤ w
+    → Each (SegFits w) (flush_line s)
+flush-fits w s ed lc =
+    let c : (eqb (length s.1) 0 ≡ true) ⊎ (eqb (length s.1) 0 ≡ false) = grind in
+    elim c [
+      | inl none ↦ rw none ed
+      | inr some ↦ rw some (each-append (SegFits w) s.0 [ (s.1, false) ] ed (lc, tt))
+    ]
+
+abbrev pub WrapFits : ℕ → List (List ℕ × Bool) × List ℕ → Type 0
+WrapFits w s = Each (SegFits w) s.0 × (length s.1 ≤ w)
+
+pub wrap-step-fits : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) (word : List ℕ) → 1 ≤ w → WrapFits w s
+    → WrapFits w (wrap_step w s word)
+wrap-step-fits w s word one f =
+    let c1 : (ltb w (length word) ≡ true) ⊎ (ltb w (length word) ≡ false) = grind in
+    elim c1 [
+      | inl long ↦
+          let e : wrap_step w s word ≡ (split_word w (flush_line s) word, []) = rw long refl in
+          rw e (split-fits w (flush_line s) word one (flush-fits w s f.0 f.1), omega)
+      | inr short ↦
+          let lw : length word ≤ w = grind (short) in
+          let c2 : (eqb (length s.1) 0 ≡ true) ⊎ (eqb (length s.1) 0 ≡ false) = grind in
+          elim c2 [
+            | inl none ↦
+                let e : wrap_step w s word ≡ (s.0, word) = rw (short, none) refl in
+                rw e (f.0, lw)
+            | inr some ↦
+                let c3 : (leb (length s.1 + 1 + length word) w ≡ true) ⊎ (leb (length s.1 + 1 + length word) w ≡ false) = grind in
+                elim c3 [
+                  | inl fits ↦
+                      let e : wrap_step w s word ≡ (s.0, s.1 ++ (32 ∷ word)) = rw (short, some, fits) refl in
+                      rw e (f.0, grind (fits, length-append s.1 (32 ∷ word)))
+                  | inr over ↦
+                      let e : wrap_step w s word ≡ (s.0 ++ [ (s.1, false) ], word) = rw (short, some, over) refl in
+                      rw e (each-append (SegFits w) s.0 [ (s.1, false) ] f.0 (f.1, tt), lw)
+                ]
+          ]
+    ]
+
+pub wrap-fold-fits : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) (ws : List (List ℕ)) → 1 ≤ w → WrapFits w s
+    → WrapFits w (foldl (wrap_step w) s ws)
+wrap-fold-fits w s [] one f = f
+wrap-fold-fits w s (word ∷ ws) one f = wrap-fold-fits w (wrap_step w s word) ws one (wrap-step-fits w s word one f)
+
+pub wrap-fits : (w : ℕ) (ws : List (List ℕ)) → 1 ≤ w → Each (SegFits w) (wrap w ws)
+wrap-fits w ws one =
+    let f = wrap-fold-fits w ([], []) ws one (tt, omega) in
+    flush-fits w (foldl (wrap_step w) ([], []) ws) f.0 f.1
+
+pub pre-fits : (w : ℕ) (acc : List (List ℕ × Bool)) (ls : List (List ℕ)) → 1 ≤ w → Each (SegFits w) acc
+    → Each (SegFits w) (foldl (split_word w) acc ls)
+pre-fits w acc [] one e = e
+pre-fits w acc (l ∷ ls) one e = pre-fits w (split_word w acc l) ls one (split-fits w acc l one e)
+
+-- A block's segments fit in the width less its prefix.
+pub segs-fit : (w : ℕ) (b : Block) → 3 ≤ w → Each (SegFits (w - length (first_prefix b))) (segs w b)
+segs-fit w (Heading t) three = rw (let z : w - 0 ≡ w = omega in z) (wrap-fits w (words t) (omega (three)))
+segs-fit w (Subheading t) three = rw (let z : w - 0 ≡ w = omega in z) (wrap-fits w (words t) (omega (three)))
+segs-fit w (Para ls) three = rw (let z : w - 0 ≡ w = omega in z) (wrap-fits w (foldl add_words [] ls) (omega (three)))
+segs-fit w (Item t) three = wrap-fits (w - 2) (words t) (omega (three))
+segs-fit w (Pre ls) three = rw (let z : w - 0 ≡ w = omega in z) (pre-fits w [] ls (omega (three)) tt)
+segs-fit w (Link t x) three = rw (let z : w - 0 ≡ w = omega in z) (wrap-fits w (words (shown t x)) (omega (three)))
+
+pub prefixes-same : (b : Block) → length (next_prefix b) ≡ length (first_prefix b)
+prefixes-same (Heading _) = refl
+prefixes-same (Subheading _) = refl
+prefixes-same (Para _) = refl
+prefixes-same (Item _) = refl
+prefixes-same (Pre _) = refl
+prefixes-same (Link _ _) = refl
+
+pub prefix-small : (b : Block) → length (first_prefix b) ≤ 2
+prefix-small (Heading _) = omega
+prefix-small (Subheading _) = omega
+prefix-small (Para _) = omega
+prefix-small (Item _) = omega
+prefix-small (Pre _) = omega
+prefix-small (Link _ _) = omega
+
+pub cond-length : (c : Bool) (x y : List ℕ) → length y ≡ length x → length (cond c x y) ≡ length x
+cond-length true x y e = refl
+cond-length false x y e = e
+
+pub dress-fits : (w : ℕ) (b : Block) (k : ℕ) (ss : List (List ℕ × Bool)) → length (first_prefix b) ≤ w
+    → Each (SegFits (w - length (first_prefix b))) ss → Each (Fits w) (dress b k ss)
+dress-fits w b k [] le e = tt
+dress-fits w b k (s ∷ ss) le e =
+    let pl = cond-length (eqb k 0) (first_prefix b) (next_prefix b) (prefixes-same b) in
+    (omega (pl, e.0, le), dress-fits w b (k + 1) ss le e.1)
+
+pub layout-fits : (columns : ℕ) (d : List Block) → Each (Fits (width columns)) (layout columns d)
+layout-fits columns [] = tt
+layout-fits columns (b ∷ d) =
+    let w = width columns in
+    let three : 3 ≤ w = omega in
+    let body = dress-fits w b 0 (segs w b) (omega (prefix-small b, three)) (segs-fit w b three) in
+    each-append (Fits w) (dress b 0 (segs w b) ++ [ gap ]) (layout columns d)
+      (each-append (Fits w) (dress b 0 (segs w b)) [ gap ] body (omega, tt)) (layout-fits columns d)

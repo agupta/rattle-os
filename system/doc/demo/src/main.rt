@@ -1,0 +1,277 @@
+#![targets("x86_64-linux")]
+
+//! Lays out a built-in document with `doc` and draws it, 126 columns by 45 rows, under a title bar
+//! on a 1024 × 768 picture. It writes the picture to `/fb` if that opens, row by row in `/fb`'s byte
+//! order, prints the target of the first link on the screen (found with `View::target_at`), and
+//! then waits for a line on standard input before it exits (so that a screendump can be taken
+//! while the picture is up); otherwise it writes a binary PPM (P6) file named by the first
+//! argument. The layout and the drawing are proved (by `doc`'s and `gfx`'s contracts); here the
+//! I/O is merely proved safe.
+
+use doc::{layout, parse, View};
+use gfx::{to_bgrx, Surface};
+use std::io;
+use std::os::linux;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`, as netd opens `/net`.
+const READ_WRITE: u32 = 0x80102;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 768;
+const COLUMNS: usize = 126;
+const ROWS: usize = 45;
+const PAGE: u32 = 0x101418;
+const BAR: u32 = 0x3b4252;
+const BAR_TEXT: u32 = 0xeceff4;
+
+const DOCUMENT: &[u8] = b"# The document format of Rattle OS
+
+This page is a document in the browser's own format, which is deliberately not HTML. It was parsed, laid out in lines of 126 columns and drawn by code that is proved against its specification: every line here fits, and the words of each block, in order, are exactly the words of its source.
+A paragraph is a run of plain lines; they are joined and wrapped again.
+
+## Kinds of lines
+
+- A line that starts with a hash and a space is a heading; two hashes make a subheading.
+- A line that starts with a dash and a space is a list item, like this one. Long items wrap, and their later lines are indented under the first so that the marker stands out on the left.
+- A line that starts with => is a link: its target, a space, then the text to show.
+- Three backquotes open and close a preformatted block, whose lines are kept as they are.
+- Any other line belongs to a paragraph; an empty line ends it.
+
+=> doc://format The format, line by line
+=> doc://layout How lines are wrapped
+=> doc://proofs/what-is-proved
+
+## Preformatted text
+
+```text
+parse(&[u8]) -> Document                         equal to specs.parse; total on every byte list
+print(&Document) -> Vec<u8>                      parse (print d) = d for every normalised d
+layout(&Document, columns) -> Vec<Line>          every line fits; blocks are faithful to their words
+View::draw(&View, &mut Surface)                  pixel by pixel, stated with gfx's text_px
+a preformatted line longer than the width is cut into pieces of exactly the width, and the pieces continue one another in order
+```
+
+## Odd cases
+
+A word longer than a whole line is cut into pieces: Pneumonoultramicroscopicsilicovolcanoconiosis-Pneumonoultramicroscopicsilicovolcanoconiosis-Pneumonoultramicroscopicsilicovolcanoconiosis-and-more. Bytes outside printable ASCII show as boxes: \xc3\xa9t\xc3\xa9, \x01, \xff.	Tabs   and runs of spaces    separate words just like one space.
+
+- an item
+#not a heading, so this is a paragraph line
+=>
+";
+
+/// The picture: a title bar and the document's view under it.
+#[total]
+fn picture() -> Option<(Surface, View)> {
+    let mut screen = match Surface::new(WIDTH, HEIGHT, PAGE) {
+        Some(s) => s,
+        None => return None,
+    };
+    screen.fill_rect(0, 0, WIDTH, 28, BAR);
+    screen.draw_text(8, 6, b"Rattle OS - doc demo: a document laid out at 126 columns", BAR_TEXT, BAR);
+    let d = parse(DOCUMENT);
+    let view = View::new(layout(&d, COLUMNS), ROWS);
+    let mut page = match Surface::new(COLUMNS * 8, ROWS * 16, PAGE) {
+        Some(s) => s,
+        None => return None,
+    };
+    view.draw(&mut page);
+    screen.blit(&page, 8, 36);
+    Some((screen, view))
+}
+
+/// The target of the first link on the screen, if there is one: the first text row whose first
+/// column `View::target_at` finds a link under.
+#[total]
+fn first_link(view: &View) -> Option<Vec<u8>> {
+    let mut row = 0;
+    while row < ROWS {
+        match view.target_at(4, 16 * row + 8) {
+            Some(t) => return Some(t),
+            None => {}
+        }
+        row += 1;
+    }
+    None
+}
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+/// Opens a file to write: `/fb` as it is, any other file created or emptied. `None` if the call
+/// fails.
+fn open(path: &[u8], create: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if create {
+        linux::openat(AT_FDCWD, path, CREATE, MODE)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// `name` with a zero byte after it, if that is a path the kernel takes: no zero byte inside, and
+/// shorter than 4096 bytes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// Writes the picture to `/fb`, one row at a time at its offset.
+fn to_fb(fb: u32, s: &Surface) -> bool
+    always io { ⊤ }
+{
+    let mut row = 0;
+    while row < s.height {
+        let bytes = to_bgrx(s, row);
+        let written = linux::pwrite64(fb, &bytes, row * s.width * 4);
+        if written < 0 || written as usize != bytes.len() {
+            return false;
+        }
+        row += 1;
+    }
+    true
+}
+
+/// Writes the picture as a binary PPM: the header, then each row's red, green and blue bytes.
+fn to_ppm(file: u32, s: &Surface) -> bool
+    always io { ⊤ }
+{
+    if s.width != WIDTH || s.height != HEIGHT {
+        return false;
+    }
+    match io::write_all(file, b"P6\n1024 768\n255\n") {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    let mut row = 0;
+    while row < s.height {
+        let bgrx = to_bgrx(s, row);
+        let mut rgb = Vec::new();
+        let mut i = 0;
+        while i + 4 <= bgrx.len() {
+            rgb.push(bgrx[i + 2]);
+            rgb.push(bgrx[i + 1]);
+            rgb.push(bgrx[i]);
+            i += 4;
+        }
+        match io::write_all(file, &rgb) {
+            Ok(()) => {}
+            Err(_) => return false,
+        }
+        row += 1;
+    }
+    true
+}
+
+/// Reads standard input until a newline, the end, or an error.
+fn wait_for_line()
+    always io { ⊤ }
+{
+    let mut buffer = [0u8; 1];
+    loop {
+        match io::read(INPUT, &mut buffer) {
+            Ok(count) => {
+                if count == 0 || buffer[0] == 10 {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let (screen, view) = match picture() {
+        Some(p) => p,
+        None => {
+            say(b"doc: no surface\n");
+            return 1;
+        }
+    };
+    match first_link(&view) {
+        Some(t) => {
+            say(b"doc: first link ");
+            say(&t);
+            say(b"\n");
+        }
+        None => say(b"doc: no link on the screen\n"),
+    }
+    match open(b"/fb\0", false) {
+        Some(fb) => {
+            if !to_fb(fb, &screen) {
+                say(b"doc: a write to /fb failed\n");
+                return 1;
+            }
+            say(b"doc: drawn\n");
+            wait_for_line();
+            say(b"doc ok\n");
+            return 0;
+        }
+        None => {}
+    }
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let name = match arguments.next_bytes() {
+        Some(name) => name,
+        None => {
+            say(b"doc: no /fb; give a file name for the PPM\n");
+            return 2;
+        }
+    };
+    let path = match c_path(name) {
+        Some(path) => path,
+        None => {
+            say(b"doc: that file name can't be a path\n");
+            return 2;
+        }
+    };
+    let file = match open(&path, true) {
+        Some(file) => file,
+        None => {
+            say(b"doc: can't create the file\n");
+            return 1;
+        }
+    };
+    if to_ppm(file, &screen) {
+        say(b"doc: wrote the PPM\n");
+        0
+    } else {
+        say(b"doc: a write to the PPM failed\n");
+        1
+    }
+}

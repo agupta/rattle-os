@@ -87,6 +87,13 @@ QARGS="-qmp unix:build/term.qmp,server=on,wait=off" FEED="python3 tests/qmp.py w
     && sleep 1 && python3 tests/qmp.py dump build/term.qmp build/term.ppm && python3 tests/qmp.py keys build/term.qmp h a l t ret" \
     t term 0 'term: ready;put "Hellp;dffd6021bb2bd5b0af676290809ec3a53191dd81c7f70a4b28688a362182986f;commands: put "TEXT";$ halt;bye' build/term.elf
 python3 tests/termcheck.py term build/term.ppm $TERM_KEYS || r=1
+# the doc demo (system/doc/demo) draws a laid-out document on /fb; the screendump is checked
+# against its Python model, every pixel, and the log must name the first link on the screen
+rm -f build/docdemo.ppm
+VGA=std QARGS="-qmp unix:build/docdemo.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/docdemo.log 'doc: drawn' \
+    && python3 tests/qmp.py dump build/docdemo.qmp build/docdemo.ppm; printf '\n'" \
+    t docdemo 0 'display: 1024x768x32 at;doc: first link doc://format;doc: drawn;doc ok' build/docdemo.elf
+python3 system/doc/demo/check.py build/docdemo.ppm build/docdemo.log || r=1
 # a move right 10 and down 5 (PS/2 counts up as positive), a left press, a release
 QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf

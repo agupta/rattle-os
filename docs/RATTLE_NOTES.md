@@ -142,3 +142,25 @@ From `term`:
   `known` record's type has a generated name (`…-known-18`) that can't be imported.
 - QEMU tests: a program that exits right after drawing halts the nucleus; run it with
   `tests/hold.c`, which waits for a console line that the FEED sends after the screendump.
+## From the doc crate (`system/doc`)
+
+- Types named in specs (`Rattle.<crate>.types.X`) must be declared at the crate root: a type in
+  module `m` is `types.m-X`. Put shared enums/structs in `lib.rt`.
+- Native `ℕ` `eqb (length (35 ∷ …)) 0` does not compute by `refl`; order spec `cond`s so that tests
+  that compute (`starts` on a literal prefix) come before ones that don't, or rewrite with facts.
+- To get a `value` fact for a function with a second clause about the result (round trip,
+  normality), split it: `pub fn f` calls a private `f_text` whose only clause is `value`, and answer
+  the other clause from `known.f_text.ensures.value`.
+- Lists: `simp (lemma, append_assoc, append-nil)` normalises most `++` goals; `foldl-append` is in
+  `std.List`. A Bool case split: `let c : (X ≡ true) ⊎ (X ≡ false) = grind in elim c [ | inl a ↦ …
+  | inr b ↦ … ]`, then `rw a refl` to fire the `cond`. A variable can't be named `yes`/`no`/`ap`
+  (constructors and functions).
+- Pixel specs over a loop of rows: state the invariant as "rows below r are drawn, the rest old",
+  `drawn v r old px py = cond (ltb (py / 16) r) (band …) (old px py)`, and prove one-row steps with
+  a three-way `omega` split (`py / 16 < r`, `= r`, `> r`); `grind (lt)` settles the `ltb`/`leb` facts.
+- `rw e at h` rewrites a hypothesis; `rw e h` rewrites the goal (and fails if `e`'s left side isn't
+  there).
+- From a `Vec` element read: `rw known.deref.ensures.value at known.element-value.is` gives
+  `get_elem? l i ≡ Some x`; `cc (e, get_elem?-eq-get_or l d (at_bound l i e))` turns it into
+  `get_or l i d ≡ x`.
+- Mutation runs that end in `git checkout -- DIR` also throw away uncommitted work: commit first.

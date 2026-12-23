@@ -1,0 +1,193 @@
+-- The document format: what a byte list means as a document, and how a document is printed.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+
+from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link
+
+-- ---- The format
+--
+-- A document is a list of blocks, and its text is read line by line. Lines are separated by
+-- newline bytes (10): n newlines make n + 1 lines, so text that ends in a newline ends with an
+-- empty line. No byte is special inside a line except at its start:
+--
+--   (empty line)         ends the paragraph being read, if any
+--   ```                  starts a preformatted block; the lines up to the next line that starts with
+--                        ``` are its lines, unchanged (the rest of both fence lines is ignored).
+--                        A fence that is never closed ends at the end of the text.
+--   # TEXT               a heading
+--   ## TEXT              a subheading
+--   - TEXT               a list item
+--   => TARGET LABEL      a link: TARGET is everything up to the first space, LABEL everything after
+--                        it (either may be empty)
+--   any other line       a line of a paragraph: consecutive such lines form one paragraph
+--
+-- A heading, item, link or fence line also ends the paragraph being read. Every byte list is a
+-- document (bytes outside ASCII are kept as they are).
+
+abbrev pub fence : List ℕ
+fence = [ 96, 96, 96 ]
+
+abbrev pub heading_mark : List ℕ
+heading_mark = [ 35, 32 ]
+
+abbrev pub subheading_mark : List ℕ
+subheading_mark = [ 35, 35, 32 ]
+
+abbrev pub item_mark : List ℕ
+item_mark = [ 45, 32 ]
+
+abbrev pub link_mark : List ℕ
+link_mark = [ 61, 62, 32 ]
+
+-- Whether `line` starts with `prefix`.
+abbrev pub starts : List ℕ → List ℕ → Bool
+starts [] _ = true
+starts (_ ∷ _) [] = false
+starts (a ∷ p) (b ∷ l) = eqb a b && starts p l
+
+-- A link line's target: the bytes before the first space.
+abbrev pub target_of : List ℕ → List ℕ
+target_of [] = []
+target_of (b ∷ rest) = cond (eqb b 32) [] (b ∷ target_of rest)
+
+-- A link line's label: the bytes after the first space (none if there is no space).
+abbrev pub label_of : List ℕ → List ℕ
+label_of [] = []
+label_of (b ∷ rest) = cond (eqb b 32) rest (label_of rest)
+
+-- ---- The reader
+--
+-- The reader's state: the blocks finished so far, a mode (0 between blocks, 1 in a paragraph, 2 in
+-- a preformatted block), and the lines of the open paragraph or preformatted block.
+pub record State : Type 0 where
+  pub blocks : List Block
+  pub mode : ℕ
+  pub acc : List (List ℕ)
+
+abbrev pub start : State
+start = record { blocks = []; mode = 0; acc = [] }
+
+-- The open paragraph, if any, becomes a block.
+abbrev pub flush : State → State
+flush s = cond (eqb s.mode 1)
+    (record { blocks = s.blocks ++ [ Para s.acc ]; mode = 0; acc = [] })
+    (record { blocks = s.blocks; mode = 0; acc = [] })
+
+abbrev pub add : State → Block → State
+add s b = record { blocks = s.blocks ++ [ b ]; mode = s.mode; acc = s.acc }
+
+-- A line inside a preformatted block.
+abbrev pub in_fence : State → List ℕ → State
+in_fence s line = cond (starts fence line)
+    (record { blocks = s.blocks ++ [ Pre s.acc ]; mode = 0; acc = [] })
+    (record { blocks = s.blocks; mode = 2; acc = s.acc ++ [ line ] })
+
+-- A line anywhere else.
+abbrev pub outside : State → List ℕ → State
+outside s line =
+    cond (starts fence line) (record { blocks = (flush s).blocks; mode = 2; acc = [] })
+    (cond (starts heading_mark line) (add (flush s) (Heading (drop 2 line)))
+    (cond (starts subheading_mark line) (add (flush s) (Subheading (drop 3 line)))
+    (cond (starts item_mark line) (add (flush s) (Item (drop 2 line)))
+    (cond (starts link_mark line) (add (flush s) (Link (target_of (drop 3 line)) (label_of (drop 3 line))))
+    (cond (eqb (length line) 0) (flush s)
+    (record { blocks = s.blocks; mode = 1; acc = s.acc ++ [ line ] }))))))
+
+abbrev pub line_step : State → List ℕ → State
+line_step s line = cond (eqb s.mode 2) (in_fence s line) (outside s line)
+
+-- At the end of the text: an open preformatted block or paragraph becomes a block.
+abbrev pub finish : State → List Block
+finish s = cond (eqb s.mode 2) (s.blocks ++ [ Pre s.acc ]) (flush s).blocks
+
+-- Bytes are gathered into the current line; a newline hands the line to the reader.
+abbrev pub byte_step : State × List ℕ → ℕ → State × List ℕ
+byte_step s b = cond (eqb b 10) (line_step s.0 s.1, []) (s.0, s.1 ++ [ b ])
+
+abbrev pub parse_end : State × List ℕ → List Block
+parse_end s = finish (line_step s.0 s.1)
+
+-- The document that a byte list stands for.
+abbrev pub parse : List ℕ → List Block
+parse text = parse_end (foldl byte_step (start, []) text)
+
+-- ---- The printer
+--
+-- Each block is printed as its lines, each followed by a newline, and then an empty line.
+
+abbrev pub lines_out : List (List ℕ) → List ℕ
+lines_out [] = []
+lines_out (l ∷ rest) = l ++ (10 ∷ lines_out rest)
+
+-- A link's label after its target: nothing if the label is empty, else a space and the label.
+abbrev pub label_out : List ℕ → List ℕ
+label_out [] = []
+label_out (b ∷ rest) = 32 ∷ (b ∷ rest)
+
+abbrev pub block_out : Block → List ℕ
+block_out (Heading t) = heading_mark ++ (t ++ [ 10, 10 ])
+block_out (Subheading t) = subheading_mark ++ (t ++ [ 10, 10 ])
+block_out (Para ls) = lines_out ls ++ [ 10 ]
+block_out (Item t) = item_mark ++ (t ++ [ 10, 10 ])
+block_out (Pre ls) = fence ++ (10 ∷ (lines_out ls ++ (fence ++ [ 10, 10 ])))
+block_out (Link t x) = link_mark ++ (t ++ (label_out x ++ [ 10, 10 ]))
+
+abbrev pub print : List Block → List ℕ
+print [] = []
+print (b ∷ rest) = block_out b ++ print rest
+
+-- ---- Normalised documents: exactly those that `parse` can give
+--
+-- A byte list holds no newline.
+abbrev pub OneLine : List ℕ → Type 0
+OneLine [] = ⊤
+OneLine (b ∷ rest) = (eqb b 10 ≡ false) × OneLine rest
+
+-- A target holds no space and no newline.
+abbrev pub Target : List ℕ → Type 0
+Target [] = ⊤
+Target (b ∷ rest) = (eqb b 10 ≡ false) × (eqb b 32 ≡ false) × Target rest
+
+-- A line of a paragraph: not empty, no newline, and not starting like any other kind of line.
+abbrev pub Plain : List ℕ → Type 0
+Plain l = (0 < length l) × OneLine l × (starts fence l ≡ false) × (starts heading_mark l ≡ false)
+    × (starts subheading_mark l ≡ false) × (starts item_mark l ≡ false) × (starts link_mark l ≡ false)
+
+-- A line of a preformatted block: no newline, and not starting with ```.
+abbrev pub CodeLine : List ℕ → Type 0
+CodeLine l = OneLine l × (starts fence l ≡ false)
+
+abbrev pub AllPlain : List (List ℕ) → Type 0
+AllPlain [] = ⊤
+AllPlain (l ∷ rest) = Plain l × AllPlain rest
+
+abbrev pub AllCode : List (List ℕ) → Type 0
+AllCode [] = ⊤
+AllCode (l ∷ rest) = CodeLine l × AllCode rest
+
+abbrev pub NormalBlock : Block → Type 0
+NormalBlock (Heading t) = OneLine t
+NormalBlock (Subheading t) = OneLine t
+NormalBlock (Para ls) = (0 < length ls) × AllPlain ls
+NormalBlock (Item t) = OneLine t
+NormalBlock (Pre ls) = AllCode ls
+NormalBlock (Link t x) = Target t × OneLine x
+
+-- A document is normalised if each of its blocks is.
+abbrev pub Normal : List Block → Type 0
+Normal [] = ⊤
+Normal (b ∷ rest) = NormalBlock b × Normal rest

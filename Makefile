@@ -89,3 +89,9 @@ build/term.elf: $(shell find system/term system/gfx system/shell system/store -t
 	timeout 1800 tools/rbuild build //term/... //gfx/... //shell/...
 	timeout 300 tools/rbuild fetch //term/demo:demo $@
 test: build/gfxdemo.elf build/term.elf
+# The doc demo (system/doc/demo): a document laid out and drawn on /fb, checked by screendump.
+build/docdemo.elf: $(shell find system/doc system/gfx -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //doc/... //gfx
+	timeout 300 tools/rbuild fetch //doc/demo:demo $@
+test: build/docdemo.elf
