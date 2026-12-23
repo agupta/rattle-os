@@ -7,7 +7,9 @@ mod Step ⦃this_target : ThisTarget⦄ where
 from Rattle.tcp.crate.needs use
     conn-step-returns-clause-in_order-goal, conn-step-returns-clause-kept-goal,
     conn-step-returns-clause-well_formed-goal, conn-step-returns-clause-progress-goal,
-    conn-step-returns-clause-time_wait-goal, conn-step-returns-clause-time_wait_ends-goal
+    conn-step-returns-clause-time_wait-goal, conn-step-returns-clause-time_wait_ends-goal,
+    conn-step-returns-clause-backoff-goal, conn-step-returns-clause-dup_acks-goal,
+    conn-step-returns-clause-fast_retransmit-goal
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -23,12 +25,15 @@ use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 from native.List use drop-append_of_le, drop_of_length-le
 from Rattle.tcp.types use TcpHeader, Tcb, Event, Open, Listen, Segment, Send, Close, Tick, Segment-Type
-from Rattle.tcp.specs.Conn use Step, has_ack, step, conn_step, arm, is_tick, bit, is_time_wait, time_wait_ticks
+from Rattle.tcp.specs.Conn use Step, has_ack, step, conn_step, arm, is_tick, is_dup, bit, is_time_wait, time_wait_ticks, push_all, burst, fast_rtx
 from Rattle.tcp.specs.Seq use seq_add
 from Rattle.tcp.specs.Props use queued, Each, EventOk, HeaderOk, TcbOk, WellFormed, Honest
 from Rattle.tcp.specs.Lemmas.Recv use in-order, recv-progress
 from Rattle.tcp.specs.Lemmas.Send use Out
-from Rattle.tcp.specs.Lemmas.Run use conn-in-order, conn-kept, conn-progress, each-map, arm-tw, tick-time-wait
+from Rattle.tcp.specs.Lemmas.Run use
+    conn-in-order, conn-kept, conn-progress, each-map, arm-tw, tick-time-wait, conn-backoff, conn-dups, conn-fast,
+    Acks, push-all-shape
+from std.List use append_assoc
 from Rattle.tcp.types use State, TimeWait, Ended
 from native.List use length-append
 
@@ -62,16 +67,44 @@ conn-step-returns-clause-in_order known =
                          r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
     let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
                                          (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
     let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
-    let s0 : known.transition-s.result.0 ≡ (step t ob ev).0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
     let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
-        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value ∙ ap (λ x. arm t x known.transition-s.result.0) tk
-        ∙ ap (λ u. arm t (is_tick ev) u) s0 in
-    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ d.1 ∙ ap (λ b. (step t b ev).1) eb in
-    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
     let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
         ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
-    let res : known.transition-s.result.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
     λ S isn D small long hon inv. rw (tcb', res) (conn-in-order S isn co D ev tok eok small long hon inv)
 
 pub conn-step-returns-clause-kept {𝓁} : conn-step-returns-clause-kept-goal {𝓁}
@@ -89,19 +122,47 @@ conn-step-returns-clause-kept known =
                          r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
     let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
                                          (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
     let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
-    let s0 : known.transition-s.result.0 ≡ (step t ob ev).0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
     let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
-        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value ∙ ap (λ x. arm t x known.transition-s.result.0) tk
-        ∙ ap (λ u. arm t (is_tick ev) u) s0 in
-    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ d.1 ∙ ap (λ b. (step t b ev).1) eb in
-    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
     let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
         ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
-    let res : known.transition-s.result.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
     λ A long inv.
         let A' = A ++ queued t ev in
-        let k = conn-kept A co ev tok eok long inv in
+        let k = conn-kept A co ev tok eok tok1 long inv in
         rw (tcb', buf', outs)
             (k.0.0, k.0.1,
              each-map (Out A' t.iss (conn_step co ev).0.tcb) (λ s. Honest A' t.iss s.header s.payload) (λ s o. o.0)
@@ -122,19 +183,47 @@ conn-step-returns-clause-well_formed known =
                          r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
     let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
                                          (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
     let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
-    let s0 : known.transition-s.result.0 ≡ (step t ob ev).0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
     let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
-        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value ∙ ap (λ x. arm t x known.transition-s.result.0) tk
-        ∙ ap (λ u. arm t (is_tick ev) u) s0 in
-    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ d.1 ∙ ap (λ b. (step t b ev).1) eb in
-    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
     let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
         ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
-    let res : known.transition-s.result.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
     λ A long inv.
         let A' = A ++ queued t ev in
-        let k = conn-kept A co ev tok eok long inv in
+        let k = conn-kept A co ev tok eok tok1 long inv in
         rw (tcb', outs)
             (each-map (Out A' t.iss (conn_step co ev).0.tcb) (WellFormed (conn_step co ev).0.tcb) (λ s o. o.1)
                  (conn_step co ev).1 k.0.2,
@@ -155,17 +244,45 @@ conn-step-returns-clause-time_wait known =
                          r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
     let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
                                          (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
     let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
-    let s0 : known.transition-s.result.0 ≡ (step t ob ev).0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
     let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
-        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value ∙ ap (λ x. arm t x known.transition-s.result.0) tk
-        ∙ ap (λ u. arm t (is_tick ev) u) s0 in
-    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ d.1 ∙ ap (λ b. (step t b ev).1) eb in
-    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
     let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
         ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
-    let res : known.transition-s.result.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
-    λ st. rw tcb' (arm-tw t (is_tick ev) (step t ob ev).0 (rw tcb' at st))
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
+    λ st. rw tcb' (arm-tw t (is_tick ev) (is_dup t ev) (push_all burst R.0 R.1).0 (rw tcb' at st))
 
 pub conn-step-returns-clause-time_wait_ends {𝓁} : conn-step-returns-clause-time_wait_ends-goal {𝓁}
 conn-step-returns-clause-time_wait_ends known =
@@ -182,20 +299,47 @@ conn-step-returns-clause-time_wait_ends known =
                          r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
     let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
                                          (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
     let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
-    let s0 : known.transition-s.result.0 ≡ (step t ob ev).0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
     let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
-        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value ∙ ap (λ x. arm t x known.transition-s.result.0) tk
-        ∙ ap (λ u. arm t (is_tick ev) u) s0 in
-    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ d.1 ∙ ap (λ b. (step t b ev).1) eb in
-    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
     let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
         ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
-    let res : known.transition-s.result.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
     λ st e le. ap (λ c. c.state) tcb' ∙ ap (λ v. (conn_step co v).0.tcb.state) e ∙ tick-time-wait co st le
 
 pub conn-step-returns-clause-progress {𝓁} : conn-step-returns-clause-progress-goal {𝓁}
-unfolding head-or
 conn-step-returns-clause-progress known =
     let r = known.ranges in
     let co = known.args.conn.old in
@@ -210,16 +354,44 @@ conn-step-returns-clause-progress known =
                          r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
     let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
                                          (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
     let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
-    let s0 : known.transition-s.result.0 ≡ (step t ob ev).0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
     let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
-        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value ∙ ap (λ x. arm t x known.transition-s.result.0) tk
-        ∙ ap (λ u. arm t (is_tick ev) u) s0 in
-    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ d.1 ∙ ap (λ b. (step t b ev).1) eb in
-    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
     let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
         ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
-    let res : known.transition-s.result.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
     λ h p e st pm fl ha hs full fits.
         let f = r.ev-variants.Segment h p e in
         let hok : HeaderOk h = (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0) in
@@ -227,11 +399,181 @@ conn-step-returns-clause-progress known =
         let re : conn_step co ev ≡ conn_step co (Segment h p) = ap (λ v. conn_step co v) e in
         let nx : known.args.conn.new.tcb.nxt ≡ seq_add t.nxt (length p) =
             ap (λ c. c.nxt) tcb' ∙ ap (λ q. q.0.tcb.nxt) re ∙ g.1 in
-        let segs : (conn_step co ev).1 ≡ [ g.2.0 ] = ap (λ q. q.1) re ∙ g.2.1 in
+        let segs : (conn_step co ev).1 ≡ g.2.0 ∷ g.2.1 = ap (λ q. q.1) re ∙ g.2.2 in
         (res ∙ ap (λ q. q.2) re ∙ g.0,
          nx,
-         omega (ap length (outall ∙ ap (λ l. oo ++ l) segs), length-append oo [ g.2.0 ]),
-         λ y ey.
-           let yx : y ≡ g.2.0 = ap (head-or y) (sym ey ∙ outs ∙ segs) in
-           subst (λ z. (has_ack z.header ≡ true) × (z.header.ack ≡ known.args.conn.new.tcb.nxt)) (sym yx)
-               (g.2.2, g.2.3 ∙ sym nx))
+         omega (ap length (outall ∙ ap (λ l. oo ++ l) segs), length-append oo (g.2.0 ∷ g.2.1)),
+         subst (λ n. Each (Acks n) (drop (length oo) known.args.out.new)) (sym nx)
+             (subst (λ l. Each (Acks (seq_add t.nxt (length p))) l) (sym (outs ∙ ap (λ q. q.1) re)) g.3),
+         λ z. let one : length (conn_step co ev).1 ≡ 1 = ap length (ap (λ q. q.1) re) ∙ g.4 z in
+              omega (ap length outall, length-append oo (conn_step co ev).1, one))
+
+pub conn-step-returns-clause-backoff {𝓁} : conn-step-returns-clause-backoff-goal {𝓁}
+conn-step-returns-clause-backoff known =
+    let r = known.ranges in
+    let co = known.args.conn.old in
+    let t = co.tcb in
+    let ob = co.buf in
+    let ev = known.args.ev in
+    let oo = known.args.out.old in
+    let d = known.transition-s.ensures.value in
+    let eb = known.replace-buf.ensures.value in
+    let en = known.end-conn in
+    let tok : TcbOk t = (r.conn-tcb-local_port, r.conn-tcb-remote_port, r.conn-tcb-iss, r.conn-tcb-una,
+                         r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
+    let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
+                                         (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
+    let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
+    let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
+    let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
+        ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
+    λ e ex z. ap (λ c. c.rto) tcb' ∙ ap (λ v. (conn_step co v).0.tcb.rto) e ∙ conn-backoff co ex z
+
+pub conn-step-returns-clause-dup_acks {𝓁} : conn-step-returns-clause-dup_acks-goal {𝓁}
+conn-step-returns-clause-dup_acks known =
+    let r = known.ranges in
+    let co = known.args.conn.old in
+    let t = co.tcb in
+    let ob = co.buf in
+    let ev = known.args.ev in
+    let oo = known.args.out.old in
+    let d = known.transition-s.ensures.value in
+    let eb = known.replace-buf.ensures.value in
+    let en = known.end-conn in
+    let tok : TcbOk t = (r.conn-tcb-local_port, r.conn-tcb-remote_port, r.conn-tcb-iss, r.conn-tcb-una,
+                         r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
+    let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
+                                         (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
+    let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
+    let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
+    let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
+        ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
+    let g = conn-dups co ev in
+    (λ q. ap (λ c. c.dupacks) tcb' ∙ g.0 q,
+     λ q ne. ap (λ c. c.dupacks) tcb' ∙ g.1 q (λ z. ne (ap (λ c. c.una) tcb' ∙ z)))
+
+pub conn-step-returns-clause-fast_retransmit {𝓁} : conn-step-returns-clause-fast_retransmit-goal {𝓁}
+conn-step-returns-clause-fast_retransmit known =
+    let r = known.ranges in
+    let co = known.args.conn.old in
+    let t = co.tcb in
+    let ob = co.buf in
+    let ev = known.args.ev in
+    let oo = known.args.out.old in
+    let d = known.transition-s.ensures.value in
+    let eb = known.replace-buf.ensures.value in
+    let en = known.end-conn in
+    let tok : TcbOk t = (r.conn-tcb-local_port, r.conn-tcb-remote_port, r.conn-tcb-iss, r.conn-tcb-una,
+                         r.conn-tcb-wnd, r.conn-tcb-flight, r.conn-tcb-irs, r.conn-tcb-nxt) in
+    let eok : EventOk ev = event-ok ev (λ h p e. let f = r.ev-variants.Segment h p e in
+                                         (f.0, f.1.0, f.1.1.0, f.1.1.1.0, f.1.1.1.1.0, f.1.1.1.1.1.0)) in
+    let T = known.transition-s.result in
+    let R = step t ob ev in
+    let tk : known.is_tick-tick.result ≡ is_tick ev = known.is_tick-tick.ensures.value in
+    let dp : known.is_dup-dup.result ≡ is_dup t ev = known.is_dup-dup.ensures.value in
+    let s0 : T.0 ≡ R.0 = d.0 ∙ ap (λ b. (step t b ev).0) eb in
+    let b0 : T.1 ≡ R.1 = d.1 ∙ ap (λ b. (step t b ev).1) eb in
+    let pu : known.push_all-u.result ≡ (push_all burst R.0 R.1).0 =
+        known.push_all-u.ensures.value ∙ ap (λ b. (push_all burst T.0 b).0) known.deref-2.ensures.value ∙ ap (λ s. (push_all burst s T.1).0) s0 ∙ ap (λ b. (push_all burst R.0 b).0) b0 in
+    let tcb' : known.args.conn.new.tcb ≡ (conn_step co ev).0.tcb =
+        ap (λ c. c.tcb) en ∙ known.arm-tcb.ensures.value
+        ∙ ap (λ x. arm t x known.is_dup-dup.result known.push_all-u.result) tk
+        ∙ ap (λ x. arm t (is_tick ev) x known.push_all-u.result) dp
+        ∙ ap (λ u. arm t (is_tick ev) (is_dup t ev) u) pu in
+    let buf' : known.args.conn.new.buf ≡ (conn_step co ev).0.buf = ap (λ c. c.buf) en ∙ b0 in
+    let F = fast_rtx t (is_dup t ev) R.0 R.1 in
+    let P = (push_all burst R.0 R.1).1 in
+    let fe : fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now ≡ F =
+        ap (λ x. fast_rtx t x T.0 known.deref.result.now) dp
+        ∙ ap (λ b. fast_rtx t (is_dup t ev) T.0 b) known.deref.ensures.value
+        ∙ ap (λ s. fast_rtx t (is_dup t ev) s T.1) s0 ∙ ap (λ b. fast_rtx t (is_dup t ev) R.0 b) b0 in
+    let pe : (push_all burst T.0 known.deref-2.result.now).1 ≡ P =
+        ap (λ b. (push_all burst T.0 b).1) known.deref-2.ensures.value
+        ∙ ap (λ s. (push_all burst s T.1).1) s0 ∙ ap (λ b. (push_all burst R.0 b).1) b0 in
+    let o1 : known.borrow-transition.new ≡ oo ++ R.2 = d.2 ∙ ap (λ b. oo ++ (step t b ev).2) eb in
+    let outall : known.args.out.new ≡ oo ++ (conn_step co ev).1 =
+        known.push_all-u.ensures.sent ∙ ap (λ l. l ++ (push_all burst T.0 known.deref-2.result.now).1) known.fast_rtx.ensures.value
+        ∙ ap (λ l. (l ++ fast_rtx t known.is_dup-dup.result T.0 known.deref.result.now) ++ (push_all burst T.0 known.deref-2.result.now).1) o1
+        ∙ ap (λ l. ((oo ++ R.2) ++ l) ++ (push_all burst T.0 known.deref-2.result.now).1) fe
+        ∙ ap (λ l. ((oo ++ R.2) ++ F) ++ l) pe
+        ∙ append_assoc (oo ++ R.2) F P ∙ append_assoc oo R.2 (F ++ P) in
+    let outs : drop (length oo) known.args.out.new ≡ (conn_step co ev).1 =
+        ap (λ l. drop (length oo) l) outall ∙ drop-after oo (conn_step co ev).1 in
+    let res : T.2 ≡ (conn_step co ev).2 = d.3 ∙ ap (λ b. (step t b ev).3) eb in
+    let tok1 : TcbOk R.0 = subst TcbOk s0
+        (known.transition-s.range-field-0-local_port, known.transition-s.range-field-0-remote_port,
+         known.transition-s.range-field-0-iss, known.transition-s.range-field-0-una,
+         known.transition-s.range-field-0-wnd, known.transition-s.range-field-0-flight,
+         known.transition-s.range-field-0-irs, known.transition-s.range-field-0-nxt) in
+    λ q two sd fl.
+        let g = conn-fast co ev q two sd fl in
+        (g.0, rw (outs, tcb', buf') g.1)
+

@@ -394,3 +394,189 @@ fn bad_channel_many_seeds() {
 fn one_way() {
     assert!(simulate(99, 10, 10, 50000, 0, 0x8000_0000, 0x7fff_ffff));
 }
+
+// ---- Deterministic scenarios, timed in ticks
+
+/// The event a segment is on arrival, after a trip through bytes (`write`, then `parse`).
+#[partial]
+fn arrive(s: &Segment, to_b: bool) -> Event {
+    let (src, dst) = if to_b { (GUEST, GATEWAY) } else { (GATEWAY, GUEST) };
+    if s.payload.len() > 60000 {
+        panic!();
+    }
+    let mut bytes = Vec::new();
+    header::write(src, dst, &s.header, &s.payload, &mut bytes);
+    match header::parse(src, dst, &bytes) {
+        Some((h, p)) => Event::Segment(h, copy(p)),
+        None => panic!(),
+    }
+}
+
+/// The segments in `out`, oldest first, taken out of it.
+#[partial]
+fn drain(out: &mut Vec<Segment>) -> Vec<Segment> {
+    let mut rev = Vec::new();
+    while let Some(s) = out.pop() {
+        rev.push(s);
+    }
+    rev
+}
+
+/// Delivers every segment of `segs` (popped from the end: pass `drain`'s result to deliver
+/// oldest first) to `c`; what `c` sends goes to `back`, what it delivers to `got`.
+#[partial]
+fn deliver_all(segs: &mut Vec<Segment>, to_b: bool, c: &mut Conn, back: &mut Vec<Segment>, got: &mut Vec<u8>) {
+    while let Some(s) = segs.pop() {
+        let ev = arrive(&s, to_b);
+        let g = step(c, ev, back);
+        got.extend_from_bytes(&g);
+    }
+}
+
+/// Opens a connection from `a` (active, 10.0.2.15:49152) to `b` (passive, port 80) over a
+/// perfect channel; both end up ESTABLISHED, with nothing in flight.
+#[partial]
+fn establish(a: &mut Conn, b: &mut Conn) {
+    let mut out = Vec::new();
+    let mut got = Vec::new();
+    let _ = step(b, Event::Listen, &mut out);
+    let _ = step(a, Event::Open, &mut out);
+    let mut round = 0;
+    while round < 4 {
+        let mut to_b = drain(&mut out);
+        deliver_all(&mut to_b, true, b, &mut out, &mut got);
+        let mut to_a = drain(&mut out);
+        deliver_all(&mut to_a, false, a, &mut out, &mut got);
+        round += 1;
+    }
+    if !(is_established(a.tcb.state) && is_established(b.tcb.state)) || got.len() != 0 {
+        panic!();
+    }
+}
+
+#[partial]
+fn is_established(s: State) -> bool {
+    match s {
+        State::Established => true,
+        _ => false,
+    }
+}
+
+/// One `Send` sends as many segments as the peer's window takes (8192 bytes: 15 of 536 and one of
+/// 152), not one per event; the rest waits for an ACK.
+#[test]
+#[partial]
+fn window_burst() {
+    let mut a = Conn::new(49152, 80, 1000);
+    let mut b = Conn::new(80, 0, 5000);
+    establish(&mut a, &mut b);
+    let mut out = Vec::new();
+    let data = stream(20000, 3);
+    let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
+    assert!(out.len() == 16);
+    assert!(a.tcb.flight == 8192);
+    // Delivered to b, in order: b takes all 8192 bytes; its ACKs open the window again and a
+    // sends the next 8192 at once.
+    let mut segs = drain(&mut out);
+    let mut back = Vec::new();
+    let mut got = Vec::new();
+    deliver_all(&mut segs, true, &mut b, &mut back, &mut got);
+    assert!(got.len() == 8192 && same(&got, &stream(8192, 3)));
+    let mut acks = drain(&mut back);
+    let mut got_a = Vec::new();
+    deliver_all(&mut acks, false, &mut a, &mut out, &mut got_a);
+    assert!(a.tcb.flight == 8192);
+    assert!(out.len() == 16);
+}
+
+/// A segment that is lost is sent again after the retransmission timeout, 5 ticks, then after
+/// 10, 20 and 40 more (doubling, RFC 6298 5.5); a tick before that sends nothing.
+#[test]
+#[partial]
+fn rto_backoff() {
+    let mut a = Conn::new(49152, 80, 1000);
+    let mut b = Conn::new(80, 0, 5000);
+    establish(&mut a, &mut b);
+    let mut out = Vec::new();
+    let _ = step(&mut a, Event::Send(stream(300, 9)), &mut out);
+    assert!(out.len() == 1);
+    let _ = drain(&mut out); // lost
+    let mut sent_at: Vec<u32> = Vec::new();
+    let mut last: Vec<Segment> = Vec::new();
+    let mut tick: u32 = 1;
+    while tick <= 80 {
+        let _ = step(&mut a, Event::Tick, &mut out);
+        if out.len() > 0 {
+            assert!(out.len() == 1);
+            sent_at.push(tick);
+            last = drain(&mut out);
+        }
+        tick += 1;
+    }
+    assert!(sent_at.len() == 4);
+    assert!(sent_at.pop() == Some(75));
+    assert!(sent_at.pop() == Some(35));
+    assert!(sent_at.pop() == Some(15));
+    assert!(sent_at.pop() == Some(5));
+    assert!(a.tcb.rto == 80);
+    // The last copy gets through; its ACK brings the timeout back to 5 ticks and stops the timer.
+    let mut back = Vec::new();
+    let mut got = Vec::new();
+    deliver_all(&mut last, true, &mut b, &mut back, &mut got);
+    assert!(got.len() == 300);
+    let mut acks = drain(&mut back);
+    deliver_all(&mut acks, false, &mut a, &mut out, &mut got);
+    assert!(a.tcb.rto == 5 && a.tcb.timer == 0 && a.tcb.flight == 0);
+}
+
+/// The first of four segments is lost; the three after it each draw a duplicate ACK, and the
+/// third duplicate makes the sender send the lost one again at once, with no tick.
+#[test]
+#[partial]
+fn fast_retransmit() {
+    let mut a = Conn::new(49152, 80, 1000);
+    let mut b = Conn::new(80, 0, 5000);
+    establish(&mut a, &mut b);
+    let mut out = Vec::new();
+    let data = stream(4 * 536, 5);
+    let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
+    assert!(out.len() == 4);
+    let mut segs = drain(&mut out);
+    let first = match segs.pop() {
+        Some(s) => s,
+        None => panic!(),
+    };
+    let una = a.tcb.una;
+    assert!(first.header.seq == una);
+    let mut back = Vec::new();
+    let mut got = Vec::new();
+    deliver_all(&mut segs, true, &mut b, &mut back, &mut got);
+    assert!(got.len() == 0);
+    assert!(back.len() == 3);
+    let mut dups = drain(&mut back);
+    let mut n: u32 = 0;
+    while let Some(d) = dups.pop() {
+        if n > 100 {
+            panic!();
+        }
+        assert!(d.header.ack == una);
+        let ev = arrive(&d, false);
+        let _ = step(&mut a, ev, &mut out);
+        n += 1;
+        if n < 3 {
+            assert!(out.len() == 0);
+        }
+    }
+    assert!(out.len() == 1);
+    let mut again = drain(&mut out);
+    let r = match again.pop() {
+        Some(s) => s,
+        None => panic!(),
+    };
+    assert!(r.header.seq == una && r.payload.len() == 536 && same(&r.payload, &first.payload));
+    // b now has the stream from its start.
+    let ev = arrive(&r, true);
+    let g = step(&mut b, ev, &mut back);
+    got.extend_from_bytes(&g);
+    assert!(got.len() == 536);
+}

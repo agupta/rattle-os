@@ -13,6 +13,7 @@ from native.List use
 from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-take, length-append
 from Rattle.net.specs.Lemmas.Shapes use bool-cases, true-false
 from Rattle.tcp.types use
     TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
@@ -20,20 +21,165 @@ from Rattle.tcp.types use
     Segment-Type, Conn
 from Rattle.tcp.specs.Seq use seq_add, seq_diff
 from Rattle.tcp.specs.Conn use
-    Run, arm, bit, conn_step, fin_out, fin_wanted, has_ack, is_tick, is_time_wait, rcv_wnd, seg_len, step,
-    syn_out, time_wait_ticks, ports_match
+    Run, arm, bit, burst, expired, in_flight, backoff, fired, new_rto, new_dups, acked_new, conn_step, data_seg, ends, fast_rtx, fin_out, fin_seg, fin_wanted, has_ack, is_dup,
+    is_tick, is_time_wait, new_timer, next_size, ports_match, push, push_all, rcv_wnd, resend_size, seg_len,
+    sends_data, snd_nxt, step, syn_out, time_wait_ticks, unsent
 from Rattle.tcp.specs.Props use
-    AckForward, Each, EventOk, HeaderOk, Honest, HonestEvent, RecvInv, SendInv, TcbOk, WellFormed, queued
-from Rattle.tcp.specs.Lemmas.Recv use in-order, recv-ended, recv-progress
-from Rattle.tcp.specs.Lemmas.Send use Out, kept, send-ended
+    AckForward, Each, EventOk, HeaderOk, Honest, HonestEvent, RecvInv, SendInv, TcbOk, WellFormed, queued,
+    syn_acked_state
+from Rattle.tcp.specs.Lemmas.Recv use in-order, recv-ended, recv-progress, progress-quiet
+from Rattle.tcp.specs.Lemmas.Send use
+    Out, kept, send-ended, send-push-data, send-push-fin, sends-facts, syn-out-acked
+from Rattle.tcp.specs.Lemmas.Shape use push-cases
 
--- A step of a connection (`conn_step`): the machine's step, then the timers (`arm`). The
--- theorems of the machine carry over, since the timers change only `timer`, and end TIME-WAIT.
+-- A step of a connection (`conn_step`): the machine's step, then the fast retransmit, more new
+-- segments (`push_all`) and the timers (`arm`). The machine's theorems carry over: `push_all`
+-- changes only what is in flight, and whether our FIN is sent, as `push` does; the timers change
+-- only themselves, and end TIME-WAIT.
+
+-- ---- Lists of segments
 
 pub each-map : (P Q : Segment-Type → Type 0) (f : (s : Segment-Type) → P s → Q s) (l : List Segment-Type)
     → Each P l → Each Q l
 each-map P Q f [] e = tt
 each-map P Q f (s ∷ rest) e = (f s e.0, each-map P Q f rest e.1)
+
+pub each-append : (P : Segment-Type → Type 0) (a b : List Segment-Type) → Each P a → Each P b → Each P (a ++ b)
+each-append P [] b ea eb = eb
+each-append P (s ∷ rest) b ea eb = (ea.0, each-append P rest b ea.1 eb)
+
+-- ---- More data in flight: a well-formed segment stays well formed
+
+-- u is t with more in flight: the same state, ports, ISN, SND.UNA and RCV.NXT, at least as many
+-- bytes in flight, and our FIN out if it was.
+abbrev pub Grows : Tcb → Tcb → Type 0
+Grows t u =
+    (u.state ≡ t.state) × (u.local_port ≡ t.local_port) × (u.remote_port ≡ t.remote_port) × (u.iss ≡ t.iss)
+    × (u.una ≡ t.una) × (u.nxt ≡ t.nxt) × (t.flight ≤ u.flight) × (fin_out t ≤ fin_out u)
+
+pub grows-refl : (t : Tcb) → Grows t t
+grows-refl t = (refl, refl, refl, refl, refl, refl, omega, omega)
+
+pub grows-trans : (t u v : Tcb) → Grows t u → Grows u v → Grows t v
+grows-trans t u v a b =
+    (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, b.3 ∙ a.3, b.4 ∙ a.4, b.5 ∙ a.5, omega (a.6, b.6), omega (a.7, b.7))
+
+pub wf-grow : (t u : Tcb) (s : Segment-Type) → Grows t u → WellFormed t s → WellFormed u s
+wf-grow t u s g w =
+    let w5 : seq_diff s.header.seq t.una + seg_len s.header s.payload ≤ syn_out t.state + t.flight + fin_out t = w.5 in
+    let e1 : seq_diff s.header.seq u.una ≡ seq_diff s.header.seq t.una = ap (λ x. seq_diff s.header.seq x) g.4 in
+    let e2 : syn_out u.state ≡ syn_out t.state = ap syn_out g.0 in
+    let last : seq_diff s.header.seq u.una + seg_len s.header s.payload ≤ syn_out u.state + u.flight + fin_out u =
+        omega (w5, e1, e2, g.6, g.7) in
+    (w.0 ∙ sym g.1, w.1 ∙ sym g.2, w.2, w.3, λ a. w.4 a ∙ sym g.5, last)
+
+pub out-grow : (A : List ℕ) (iss : ℕ) (t u : Tcb) → Grows t u → (s : Segment-Type) → Out A iss t s → Out A iss u s
+out-grow A iss t u g s o = (o.0, wf-grow t u s g o.1)
+
+pub bit-and-le : (a : Bool) → bit (a && false) ≤ bit (a && true)
+bit-and-le a = elim (bool-cases a) [ | inl e ↦ rw e omega | inr e ↦ rw e omega ]
+
+-- ---- `push_all`
+
+pub push-all-shape : (n : ℕ) (t : Tcb) (buf : List ℕ)
+    → (x : ℕ) × (f : Bool) × ((push_all n t buf).0 ≡ record t { flight = x; fin_sent = f })
+push-all-shape zero t buf = (t.flight, t.fin_sent, refl)
+push-all-shape (suc n) t buf = elim (push-cases t buf) [
+  | inl it ↦ (t.flight, t.fin_sent, rw it.0 refl)
+  | inr more ↦ elim more [
+      | inl it ↦
+          let u = record t { flight = t.flight + next_size t buf } in
+          let ih = push-all-shape n u buf in
+          (ih.0, ih.1, rw it.1 ih.2)
+      | inr it ↦
+          let u = record t { fin_sent = true } in
+          let ih = push-all-shape n u buf in
+          (ih.0, ih.1, rw it.2 ih.2)
+    ]
+]
+
+-- Every segment `push_all` sends, and the control block it leaves: honest about A, well formed
+-- against the final control block, which is t with more in flight.
+pub push-all-kept : (A : List ℕ) (n : ℕ) (t : Tcb) (buf : List ℕ) → SendInv A t buf → TcbOk t
+    → length A < 2147483648
+    → SendInv A (push_all n t buf).0 buf × Each (Out A t.iss (push_all n t buf).0) (push_all n t buf).1
+      × Grows t (push_all n t buf).0
+push-all-kept A zero t buf inv tok long = (inv, tt, grows-refl t)
+push-all-kept A (suc n) t buf inv tok long = elim (push-cases t buf) [
+  | inl it ↦ rw it.0 (inv, tt, grows-refl t)
+  | inr more ↦ elim more [
+      | inl it ↦
+          let u = record t { flight = t.flight + next_size t buf } in
+          let x = data_seg t (snd_nxt t) (take (next_size t buf) (drop t.flight buf)) in
+          let d = send-push-data A t buf inv tok long it.0 in
+          let tu : TcbOk u = (tok.0, tok.1, tok.2, tok.3, tok.4, omega (d.0.3), tok.6, tok.7) in
+          let ih = push-all-kept A n u buf d.0 tu long in
+          let g : Grows t u = (refl, refl, refl, refl, refl, refl, omega, omega) in
+          let g2 = grows-trans t u (push_all n u buf).0 g ih.2 in
+          rw it.1 (ih.0, (out-grow A t.iss u (push_all n u buf).0 ih.2 x d.1, ih.1), g2)
+      | inr it ↦
+          let u = record t { fin_sent = true } in
+          let x = fin_seg t (snd_nxt t) in
+          let d = send-push-fin A t buf inv tok long it.1 in
+          let ih = push-all-kept A n u buf d.0 tok long in
+          let fsf : t.fin_sent ≡ false = grind (it.1) in
+          let fo : fin_out t ≤ fin_out u =
+              subst (λ x. bit (fin_wanted t.state && x) ≤ bit (fin_wanted t.state && true)) (sym fsf) (bit-and-le (fin_wanted t.state)) in
+          let g : Grows t u = (refl, refl, refl, refl, refl, refl, omega, fo) in
+          let g2 = grows-trans t u (push_all n u buf).0 g ih.2 in
+          rw it.2 (ih.0, (out-grow A t.iss u (push_all n u buf).0 ih.2 x d.1, ih.1), g2)
+    ]
+]
+
+-- Every segment `push_all` sends carries the ACK bit and acknowledges RCV.NXT.
+abbrev pub Acks : ℕ → Segment-Type → Type 0
+Acks n x = (has_ack x.header ≡ true) × (x.header.ack ≡ n)
+
+pub push-all-acks : (n : ℕ) (t : Tcb) (buf : List ℕ) → Each (Acks t.nxt) (push_all n t buf).1
+push-all-acks zero t buf = tt
+push-all-acks (suc n) t buf = elim (push-cases t buf) [
+  | inl it ↦ rw it.0 tt
+  | inr more ↦ elim more [
+      | inl it ↦ rw it.1 ((refl, refl), push-all-acks n (record t { flight = t.flight + next_size t buf }) buf)
+      | inr it ↦ rw it.2 ((refl, refl), push-all-acks n (record t { fin_sent = true }) buf)
+    ]
+]
+
+pub push-all-none : (n : ℕ) (t : Tcb) (buf : List ℕ) → push t buf ≡ None → (push_all n t buf).1 ≡ []
+push-all-none zero t buf e = refl
+push-all-none (suc n) t buf e = rw e refl
+
+-- ---- The fast retransmit
+
+-- The oldest unacknowledged data, again: honest and well formed (as a tick's retransmission).
+pub out-resend : (A : List ℕ) (t : Tcb) (buf : List ℕ) → SendInv A t buf → TcbOk t → length A < 2147483648
+    → syn_acked_state t.state ≡ true → Out A t.iss t (data_seg t t.una (take (resend_size t buf) buf))
+out-resend A t buf inv tok long sa =
+    let n = resend_size t buf in
+    let p = take n buf in
+    let plen : length p ≡ n = length-take n buf ∙ omega in
+    let pos : seq_diff (seq_add t.una 0) (seq_add t.iss 1) ≡ length A - length buf =
+        omega (inv.7 sa, inv.0, tok.2, tok.3, long) in
+    let at = length A - length buf in
+    let body : p ≡ take (length p) (drop at A) =
+        ap (λ l. take n l) inv.1 ∙ ap (λ k. take k (drop at A)) (sym plen) in
+    let so : syn_out t.state ≡ 0 = syn-out-acked t.state sa in
+    ((λ z. absurd (true-false false z refl),
+      λ _. (rw pos (omega (plen, inv.0, inv.2)), rw pos body),
+      λ z. absurd (true-false false z refl)),
+     (refl, refl, refl, omega (plen), λ _. refl, omega (plen, so, tok.3, inv.2)))
+
+pub fast-rtx-kept : (A : List ℕ) (t : Tcb) (dup : Bool) (u : Tcb) (buf : List ℕ) → SendInv A u buf → TcbOk u
+    → length A < 2147483648 → Each (Out A u.iss u) (fast_rtx t dup u buf)
+fast-rtx-kept A t dup u buf inv tok long =
+    elim (bool-cases (dup && (eqb t.dupacks 2 && (sends_data u.state && ltb 0 u.flight)))) [
+      | inl a ↦
+          let sd : sends_data u.state ≡ true = grind (a) in
+          rw a ((out-resend A u buf inv tok long (sends-facts u.state sd).0), tt)
+      | inr a ↦ rw a tt
+    ]
+
+-- ---- The timers
 
 pub tw-is : (s : State) → is_time_wait s ≡ true → s ≡ TimeWait
 tw-is Closed z = absurd (true-false false z refl)
@@ -49,120 +195,45 @@ tw-is LastAck z = absurd (true-false false z refl)
 tw-is TimeWait z = refl
 tw-is Ended z = absurd (true-false false z refl)
 
--- The timers change only `timer`, or end TIME-WAIT.
-pub arm-shape : (t : Tcb) (b : Bool) (u : Tcb)
-    → (arm t b u ≡ u) ⊎ ((x : ℕ) × (arm t b u ≡ record u { timer = x }))
-      ⊎ ((u.state ≡ TimeWait) × (arm t b u ≡ record u { state = Ended; timer = 0 }))
-arm-shape t b u = elim (bool-cases (is_time_wait u.state)) [
-  | inr a ↦ inl (rw a refl)
-  | inl a ↦ elim (bool-cases (is_time_wait t.state)) [
-      | inr c ↦ inr (inl (time_wait_ticks, rw (a, c) refl))
-      | inl c ↦ elim (bool-cases (b && leb t.timer 1)) [
-          | inl d ↦ inr (inr (tw-is u.state a, rw (a, c, d) refl))
-          | inr d ↦ inr (inl (t.timer - bit b, rw (a, c, d) refl))
-        ]
-    ]
+pub arm-recv : (S : List ℕ) (isn : ℕ) (t : Tcb) (tk dup : Bool) (u : Tcb) (D : List ℕ) → RecvInv S isn u D
+    → RecvInv S isn (arm t tk dup u) D
+arm-recv S isn t tk dup u D inv = elim (bool-cases (ends t tk u)) [
+  | inl a ↦ rw a (recv-ended S isn u D inv)
+  | inr a ↦ rw a inv
 ]
 
-pub arm-recv : (S : List ℕ) (isn : ℕ) (t : Tcb) (b : Bool) (u : Tcb) (D : List ℕ) → RecvInv S isn u D
-    → RecvInv S isn (arm t b u) D
-arm-recv S isn t b u D inv = elim (arm-shape t b u) [
-  | inl e ↦ rw e inv
-  | inr more ↦ elim more [
-      | inl x ↦ rw x.1 inv
-      | inr x ↦ rw x.1 (recv-ended S isn u D inv)
-    ]
+pub arm-send : (A : List ℕ) (t : Tcb) (tk dup : Bool) (u : Tcb) (buf : List ℕ) → SendInv A u buf
+    → SendInv A (arm t tk dup u) buf
+arm-send A t tk dup u buf inv = elim (bool-cases (ends t tk u)) [
+  | inl a ↦ rw a (send-ended A u buf inv)
+  | inr a ↦ rw a inv
 ]
 
-pub arm-send : (A : List ℕ) (t : Tcb) (b : Bool) (u : Tcb) (buf : List ℕ) → SendInv A u buf
-    → SendInv A (arm t b u) buf
-arm-send A t b u buf inv = elim (arm-shape t b u) [
-  | inl e ↦ rw e inv
-  | inr more ↦ elim more [
-      | inl x ↦ rw x.1 inv
-      | inr x ↦ rw x.1 (send-ended A u buf inv)
-    ]
+pub arm-wf : (t : Tcb) (tk dup : Bool) (u : Tcb) (s : Segment-Type) → WellFormed u s → WellFormed (arm t tk dup u) s
+arm-wf t tk dup u s w = elim (bool-cases (ends t tk u)) [
+  | inl a ↦
+      let st : u.state ≡ TimeWait = tw-is u.state (grind (a)) in
+      let last : seq_diff s.header.seq u.una + seg_len s.header s.payload ≤ 0 + u.flight + 0 = rw st at w.5 in
+      rw a (w.0, w.1, w.2, w.3, w.4, last)
+  | inr a ↦ rw a w
 ]
 
-pub arm-fields : (t : Tcb) (b : Bool) (u : Tcb)
-    → ((arm t b u).iss ≡ u.iss) × ((arm t b u).nxt ≡ u.nxt) × ((arm t b u).una ≡ u.una)
-arm-fields t b u = elim (arm-shape t b u) [
-  | inl e ↦ (ap (λ v. v.iss) e, ap (λ v. v.nxt) e, ap (λ v. v.una) e)
-  | inr more ↦ elim more [
-      | inl x ↦ (ap (λ v. v.iss) x.1, ap (λ v. v.nxt) x.1, ap (λ v. v.una) x.1)
-      | inr x ↦ (ap (λ v. v.iss) x.1, ap (λ v. v.nxt) x.1, ap (λ v. v.una) x.1)
-    ]
-]
-
-pub arm-wf : (t : Tcb) (b : Bool) (u : Tcb) (s : Segment-Type) → WellFormed u s → WellFormed (arm t b u) s
-arm-wf t b u s w = elim (arm-shape t b u) [
-  | inl e ↦ rw e w
-  | inr more ↦ elim more [
-      | inl x ↦ rw x.1 w
-      | inr x ↦
-          let last : seq_diff s.header.seq u.una + seg_len s.header s.payload ≤ 0 + u.flight + 0 = rw x.0 at w.5 in
-          rw x.1 (w.0, w.1, w.2, w.3, w.4, last)
-    ]
-]
-
--- ---- The theorems, for a connection's step
-
-pub conn-in-order : (S : List ℕ) (isn : ℕ) (c : Conn) (D : List ℕ) (ev : Event)
-    → TcbOk c.tcb → EventOk ev → isn < 4294967296 → length S < 2147483648 → HonestEvent S isn ev
-    → RecvInv S isn c.tcb D → RecvInv S isn (conn_step c ev).0.tcb (D ++ (conn_step c ev).2)
-conn-in-order S isn c D ev tok eok small long hon inv =
-    arm-recv S isn c.tcb (is_tick ev) (step c.tcb c.buf ev).0 (D ++ (step c.tcb c.buf ev).3)
-        (in-order S isn c.tcb c.buf D ev tok eok small long hon inv)
-
-abbrev pub ConnKept : List ℕ → Conn → Run → Type 0
-ConnKept A c r =
-    (SendInv A r.0.tcb r.0.buf × (r.0.tcb.iss ≡ c.tcb.iss) × Each (Out A c.tcb.iss r.0.tcb) r.1)
-    × AckForward c.tcb r.0.tcb
-
-pub conn-kept : (A : List ℕ) (c : Conn) (ev : Event) → TcbOk c.tcb → EventOk ev
-    → length (A ++ queued c.tcb ev) < 2147483648 → SendInv A c.tcb c.buf
-    → ConnKept (A ++ queued c.tcb ev) c (conn_step c ev)
-conn-kept A c ev tok eok long inv =
-    let t = c.tcb in
-    let A' = A ++ queued t ev in
-    let r = step t c.buf ev in
-    let b = is_tick ev in
-    let k = kept A t c.buf ev tok eok long inv in
-    let fs = arm-fields t b r.0 in
-    ((arm-send A' t b r.0 r.1 k.0.0, fs.0 ∙ k.0.1,
-      each-map (Out A' t.iss r.0) (Out A' t.iss (arm t b r.0)) (λ s o. (o.0, arm-wf t b r.0 s o.1)) r.2 k.0.2),
-     λ sy. let f = k.1 sy in (f.0, f.1, fs.1 ∙ f.2))
-
-pub conn-progress : (c : Conn) (h : TcpHeader) (p : List ℕ) → TcbOk c.tcb → HeaderOk h
-    → c.tcb.state ≡ Established → ports_match c.tcb h ≡ true → h.flags ≡ 16 → h.ack ≡ c.tcb.una
-    → h.seq ≡ c.tcb.nxt → 0 < length p → length p ≤ rcv_wnd
-    → ((conn_step c (Segment h p)).2 ≡ p)
-      × ((conn_step c (Segment h p)).0.tcb.nxt ≡ seq_add c.tcb.nxt (length p))
-      × ((x : Segment-Type) × ((conn_step c (Segment h p)).1 ≡ [ x ]) × (has_ack x.header ≡ true)
-         × (x.header.ack ≡ seq_add c.tcb.nxt (length p)))
-conn-progress c h p tok hok est pm fl ha hs full fits =
-    let g = recv-progress c.tcb c.buf h p tok hok est pm fl ha hs full fits in
-    let fs = arm-fields c.tcb false (step c.tcb c.buf (Segment h p)).0 in
-    (g.0, fs.1 ∙ g.1, g.2)
-
--- ---- TIME-WAIT
-
-pub arm-tw : (t : Tcb) (b : Bool) (u : Tcb) → (arm t b u).state ≡ TimeWait
-    → ((t.state ≡ TimeWait) × ((arm t b u).timer ≡ t.timer - bit b))
-      ⊎ ((is_time_wait t.state ≡ false) × ((arm t b u).timer ≡ time_wait_ticks))
-arm-tw t b u st = elim (bool-cases (is_time_wait u.state)) [
+pub arm-tw : (t : Tcb) (tk dup : Bool) (u : Tcb) → (arm t tk dup u).state ≡ TimeWait
+    → ((t.state ≡ TimeWait) × ((arm t tk dup u).timer ≡ t.timer - bit tk))
+      ⊎ ((is_time_wait t.state ≡ false) × ((arm t tk dup u).timer ≡ time_wait_ticks))
+arm-tw t tk dup u st = elim (bool-cases (ends t tk u)) [
+  | inl a ↦
+      let e : (arm t tk dup u).state ≡ Ended = rw a refl in
+      absurd (true-false false (ap is_time_wait (sym e ∙ st)) refl)
   | inr a ↦
-      let e : arm t b u ≡ u = rw a refl in
-      absurd (true-false (is_time_wait u.state) (ap is_time_wait (sym (ap (λ v. v.state) e) ∙ st)) a)
-  | inl a ↦ elim (bool-cases (is_time_wait t.state)) [
-      | inr c ↦ inr (c, rw (a, c) refl)
-      | inl c ↦ elim (bool-cases (b && leb t.timer 1)) [
-          | inl d ↦
-              let e : arm t b u ≡ record u { state = Ended; timer = 0 } = rw (a, c, d) refl in
-              absurd (true-false false (ap is_time_wait (sym (ap (λ v. v.state) e) ∙ st)) refl)
-          | inr d ↦ inl (tw-is t.state c, rw (a, c, d) refl)
-        ]
-    ]
+      let ust : u.state ≡ TimeWait = rw a at st in
+      let utw : is_time_wait u.state ≡ true = ap is_time_wait ust in
+      elim (bool-cases (is_time_wait t.state)) [
+        | inr c ↦ inr (c, rw (utw, c) refl)
+        | inl c ↦
+            let d : (tk && leb t.timer 1) ≡ false = grind (a, utw, c) in
+            inl (tw-is t.state c, rw (utw, c, d) refl)
+      ]
 ]
 
 pub tick-time-wait : (c : Conn) → c.tcb.state ≡ TimeWait → c.tcb.timer ≤ 1
@@ -170,7 +241,133 @@ pub tick-time-wait : (c : Conn) → c.tcb.state ≡ TimeWait → c.tcb.timer ≤
 tick-time-wait c st le =
     let t = c.tcb in
     let e0 : step t c.buf Tick ≡ (t, c.buf, [], []) = rw st refl in
-    let lb : leb t.timer 1 ≡ true = grind (le) in
     let tw : is_time_wait t.state ≡ true = ap is_time_wait st in
-    let e1 : arm t true t ≡ record t { state = Ended; timer = 0 } = rw (tw, lb) refl in
-    ap (λ r. (arm t true r.0).state) e0 ∙ ap (λ v. v.state) e1
+    let pa = push_all burst t c.buf in
+    let sh = push-all-shape burst t c.buf in
+    let pst : pa.0.state ≡ TimeWait = ap (λ v. v.state) sh.2 ∙ st in
+    let en : ends t true pa.0 ≡ true = grind (pst, tw, le) in
+    ap (λ r. (arm t true (is_dup t Tick) (push_all burst r.0 r.1).0).state) e0 ∙ rw en refl
+
+-- ---- The theorems, for a connection's step
+
+pub conn-in-order : (S : List ℕ) (isn : ℕ) (c : Conn) (D : List ℕ) (ev : Event)
+    → TcbOk c.tcb → EventOk ev → isn < 4294967296 → length S < 2147483648 → HonestEvent S isn ev
+    → RecvInv S isn c.tcb D → RecvInv S isn (conn_step c ev).0.tcb (D ++ (conn_step c ev).2)
+conn-in-order S isn c D ev tok eok small long hon inv =
+    let r = step c.tcb c.buf ev in
+    let i1 = in-order S isn c.tcb c.buf D ev tok eok small long hon inv in
+    let sh = push-all-shape burst r.0 r.1 in
+    let i2 : RecvInv S isn (push_all burst r.0 r.1).0 (D ++ r.3) = rw sh.2 i1 in
+    arm-recv S isn c.tcb (is_tick ev) (is_dup c.tcb ev) (push_all burst r.0 r.1).0 (D ++ r.3) i2
+
+abbrev pub ConnKept : List ℕ → Conn → Run → Type 0
+ConnKept A c r =
+    (SendInv A r.0.tcb r.0.buf × (r.0.tcb.iss ≡ c.tcb.iss) × Each (Out A c.tcb.iss r.0.tcb) r.1)
+    × AckForward c.tcb r.0.tcb
+
+pub conn-kept : (A : List ℕ) (c : Conn) (ev : Event) → TcbOk c.tcb → EventOk ev
+    → TcbOk (step c.tcb c.buf ev).0
+    → length (A ++ queued c.tcb ev) < 2147483648 → SendInv A c.tcb c.buf
+    → ConnKept (A ++ queued c.tcb ev) c (conn_step c ev)
+conn-kept A c ev tok eok tok1 long inv =
+    let t = c.tcb in
+    let A' = A ++ queued t ev in
+    let r = step t c.buf ev in
+    let tk = is_tick ev in
+    let dup = is_dup t ev in
+    let k = kept A t c.buf ev tok eok long inv in
+    let pk = push-all-kept A' burst r.0 r.1 k.0.0 tok1 long in
+    let u2 = (push_all burst r.0 r.1).0 in
+    let u3 = arm t tk dup u2 in
+    let fk = fast-rtx-kept A' t dup r.0 r.1 k.0.0 tok1 long in
+    let iss1 : r.0.iss ≡ t.iss = k.0.1 in
+    let toU3 : (s : Segment-Type) → Out A' t.iss r.0 s → Out A' t.iss u3 s =
+        λ s o. let o2 = out-grow A' t.iss r.0 u2 pk.2 s o in (o2.0, arm-wf t tk dup u2 s o2.1) in
+    let segs0 : Each (Out A' t.iss u3) r.2 = each-map (Out A' t.iss r.0) (Out A' t.iss u3) toU3 r.2 k.0.2 in
+    let segs1 : Each (Out A' t.iss u3) (fast_rtx t dup r.0 r.1) =
+        each-map (Out A' r.0.iss r.0) (Out A' t.iss u3) (λ s o. toU3 s (subst (λ i. Out A' i r.0 s) iss1 o)) (fast_rtx t dup r.0 r.1) fk in
+    let segs2 : Each (Out A' t.iss u3) (push_all burst r.0 r.1).1 =
+        each-map (Out A' r.0.iss u2) (Out A' t.iss u3) (λ s o. let o2 = subst (λ i. Out A' i u2 s) iss1 o in (o2.0, arm-wf t tk dup u2 s o2.1))
+            (push_all burst r.0 r.1).1 pk.1 in
+    ((arm-send A' t tk dup u2 r.1 pk.0, pk.2.3 ∙ iss1,
+      each-append (Out A' t.iss u3) r.2 (fast_rtx t dup r.0 r.1 ++ (push_all burst r.0 r.1).1) segs0
+          (each-append (Out A' t.iss u3) (fast_rtx t dup r.0 r.1) (push_all burst r.0 r.1).1 segs1 segs2)),
+     λ sy. let f = k.1 sy in (f.0, f.1, pk.2.5 ∙ f.2))
+
+-- Not vacuous: in ESTABLISHED, an ACK-only segment at RCV.NXT that acknowledges nothing new,
+-- with data that fits the window, is delivered whole; at least one segment is sent, and every
+-- segment sent acknowledges it; exactly one if nothing was left to send.
+pub conn-progress : (c : Conn) (h : TcpHeader) (p : List ℕ) → TcbOk c.tcb → HeaderOk h
+    → c.tcb.state ≡ Established → ports_match c.tcb h ≡ true → h.flags ≡ 16 → h.ack ≡ c.tcb.una
+    → h.seq ≡ c.tcb.nxt → 0 < length p → length p ≤ rcv_wnd
+    → ((conn_step c (Segment h p)).2 ≡ p)
+      × ((conn_step c (Segment h p)).0.tcb.nxt ≡ seq_add c.tcb.nxt (length p))
+      × ((x : Segment-Type) × (rest : List Segment-Type) × ((conn_step c (Segment h p)).1 ≡ x ∷ rest))
+      × Each (Acks (seq_add c.tcb.nxt (length p))) (conn_step c (Segment h p)).1
+      × (unsent c.tcb c.buf ≡ 0 → length (conn_step c (Segment h p)).1 ≡ 1)
+conn-progress c h p tok hok est pm fl ha hs full fits =
+    let t = c.tcb in
+    let ev = Segment h p in
+    let r = step t c.buf ev in
+    let g = recv-progress t c.buf h p tok hok est pm fl ha hs full fits in
+    let nd : is_dup t ev ≡ false = grind (full) in
+    let fe : fast_rtx t (is_dup t ev) r.0 r.1 ≡ [] = rw nd refl in
+    let pa = push_all burst r.0 r.1 in
+    let sh = push-all-shape burst r.0 r.1 in
+    let nx2 : pa.0.nxt ≡ r.0.nxt = ap (λ v. v.nxt) sh.2 in
+    let segs : (conn_step c ev).1 ≡ g.2.0 ∷ pa.1 = ap (λ l. l ++ (fast_rtx t (is_dup t ev) r.0 r.1 ++ pa.1)) g.2.1 ∙ ap (λ l. g.2.0 ∷ (l ++ pa.1)) fe in
+    let acks : Each (Acks (seq_add t.nxt (length p))) pa.1 = subst (λ n. Each (Acks n) pa.1) g.1 (push-all-acks burst r.0 r.1) in
+    (g.0, nx2 ∙ g.1,
+     (g.2.0, pa.1, segs),
+     rw segs ((g.2.2, g.2.3), acks),
+     λ z. let q = progress-quiet t c.buf h p tok hok est pm fl ha hs z in
+          rw (segs, push-all-none burst r.0 r.1 q) refl)
+
+pub push-all-stops : (m : ℕ) (t : Tcb) (buf : List ℕ) → 0 < m → push t buf ≡ None → (push_all m t buf).1 ≡ []
+push-all-stops zero t buf z e = absurd (omega (z))
+push-all-stops (suc k) t buf z e = rw e refl
+
+-- ---- The timers' theorems
+
+pub conn-una : (c : Conn) (ev : Event) → (conn_step c ev).0.tcb.una ≡ (step c.tcb c.buf ev).0.una
+conn-una c ev =
+    let r = step c.tcb c.buf ev in
+    ap (λ v. v.una) (push-all-shape burst r.0 r.1).2
+
+pub conn-backoff : (c : Conn) → expired c.tcb ≡ true → 0 < in_flight c.tcb
+    → (conn_step c Tick).0.tcb.rto ≡ backoff c.tcb.rto
+conn-backoff c e z =
+    let f : fired c.tcb true ≡ true = grind (e, z) in
+    let r = step c.tcb c.buf Tick in
+    let goal : new_rto c.tcb true (push_all burst r.0 r.1).0 ≡ backoff c.tcb.rto = rw f refl in
+    goal
+
+pub conn-dups : (c : Conn) (ev : Event)
+    → (is_dup c.tcb ev ≡ true → (conn_step c ev).0.tcb.dupacks ≡ min (c.tcb.dupacks + 1) 3)
+      × (is_dup c.tcb ev ≡ false → (conn_step c ev).0.tcb.una ≢ c.tcb.una → (conn_step c ev).0.tcb.dupacks ≡ 0)
+conn-dups c ev =
+    let r = step c.tcb c.buf ev in
+    let pa = push_all burst r.0 r.1 in
+    (λ d. let g : new_dups c.tcb (is_dup c.tcb ev) pa.0 ≡ min (c.tcb.dupacks + 1) 3 = rw d refl in g,
+     λ d ne.
+        let an : acked_new c.tcb pa.0 ≡ true = elim (bool-cases (eqb pa.0.una c.tcb.una)) [
+          | inl q ↦ absurd (ne (grind (q)))
+          | inr q ↦ rw q refl
+        ] in
+        let g : new_dups c.tcb (is_dup c.tcb ev) pa.0 ≡ 0 = rw (d, an) refl in g)
+
+pub conn-fast : (c : Conn) (ev : Event) → is_dup c.tcb ev ≡ true → c.tcb.dupacks ≡ 2
+    → sends_data (step c.tcb c.buf ev).0.state ≡ true → 0 < (step c.tcb c.buf ev).0.flight
+    → (rest : List Segment-Type)
+      × ((conn_step c ev).1 ≡ (step c.tcb c.buf ev).2
+          ++ (data_seg (step c.tcb c.buf ev).0 (conn_step c ev).0.tcb.una
+                (take (resend_size (step c.tcb c.buf ev).0 (step c.tcb c.buf ev).1) (step c.tcb c.buf ev).1) ∷ rest))
+conn-fast c ev d two sd fl =
+    let r = step c.tcb c.buf ev in
+    let pa = push_all burst r.0 r.1 in
+    let x = data_seg r.0 r.0.una (take (resend_size r.0 r.1) r.1) in
+    let cnd : (is_dup c.tcb ev && (eqb c.tcb.dupacks 2 && (sends_data r.0.state && ltb 0 r.0.flight))) ≡ true =
+        grind (d, two, sd, fl) in
+    let fe : fast_rtx c.tcb (is_dup c.tcb ev) r.0 r.1 ≡ [ x ] = rw cnd refl in
+    let ue : (conn_step c ev).0.tcb.una ≡ r.0.una = conn-una c ev in
+    (pa.1, ap (λ l. r.2 ++ (l ++ pa.1)) fe ∙ ap (λ u. r.2 ++ (data_seg r.0 u (take (resend_size r.0 r.1) r.1) ∷ pa.1)) (sym ue))
