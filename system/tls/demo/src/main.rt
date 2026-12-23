@@ -1,0 +1,154 @@
+#![targets("x86_64-linux")]
+
+//! A TLS 1.3 client on standard input and output, for Linux: TLS records from the server arrive
+//! on standard input and records for it go to standard output (a bridge script joins these to a
+//! TCP connection). It connects to the name given as the first argument, sends the second
+//! argument followed by a newline as application data once the handshake is done, writes what
+//! the server sends to standard error, and closes after the first application data it receives.
+//! Exit status: 0 after data and a close, 1 if the connection failed, 2 on an I/O error.
+//!
+//! The key share and ClientHello.random come from /dev/urandom. The certificate is NOT checked
+//! (`AcceptAny`): this connection is encrypted but not authenticated.
+
+use std::io;
+use std::os::linux;
+use tls::{AcceptAny, Client, Event};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const ERROR: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+const READ_ONLY: u32 = 0x80100;
+
+#[unconfined]
+fn say(text: &[u8]) {
+    match io::write_all(ERROR, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[unconfined]
+fn say_number(n: u8) {
+    let digits = [b'0' + n / 100 % 10, b'0' + n / 10 % 10, b'0' + n % 10];
+    say(&digits);
+}
+
+/// 32 bytes from /dev/urandom.
+#[unconfined]
+fn entropy() -> Option<[u8; 32]> {
+    let answer = linux::openat(AT_FDCWD, b"/dev/urandom\0", READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fd = answer as u32;
+    let mut bytes = [0u8; 32];
+    match io::read(fd, &mut bytes) {
+        Ok(32) => Some(bytes),
+        _ => None,
+    }
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let mut name = Vec::new();
+    match arguments.next_bytes() {
+        Some(text) => name.extend_from_bytes(text),
+        None => {}
+    }
+    let mut message = Vec::new();
+    match arguments.next_bytes() {
+        Some(text) => message.extend_from_bytes(text),
+        None => message.extend_from_bytes(b"hello from rattle"),
+    }
+    message.push(b'\n');
+    if name.len() > 255 {
+        say(b"tls demo: the name is too long\n");
+        return 2;
+    }
+    let random = match entropy() {
+        Some(s) => s,
+        None => {
+            say(b"tls demo: no /dev/urandom\n");
+            return 2;
+        }
+    };
+    let private = match entropy() {
+        Some(s) => s,
+        None => {
+            say(b"tls demo: no /dev/urandom\n");
+            return 2;
+        }
+    };
+    let mut client = Client::new(random, private, &name);
+    let mut verifier = AcceptAny {};
+    match io::write_all(OUTPUT, &client.start()) {
+        Ok(()) => {}
+        Err(_) => return 2,
+    }
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count > 4096 {
+            return 2;
+        }
+        if count == 0 {
+            say(b"tls demo: the server closed the stream\n");
+            return 1;
+        }
+        let (out, events) = client.step(buffer.split_at(count).0, &mut verifier);
+        match io::write_all(OUTPUT, &out) {
+            Ok(()) => {}
+            Err(_) => return 2,
+        }
+        for event in events {
+            match event {
+                Event::Connected => {
+                    say(b"tls demo: connected (server Finished checked)\n");
+                    match client.send(&message) {
+                        Some(records) => match io::write_all(OUTPUT, &records) {
+                            Ok(()) => {}
+                            Err(_) => return 2,
+                        },
+                        None => {
+                            say(b"tls demo: could not send\n");
+                            return 1;
+                        }
+                    }
+                }
+                Event::Data(bytes) => {
+                    say(b"tls demo: received: ");
+                    say(&bytes);
+                    say(b"\n");
+                    match io::write_all(OUTPUT, &client.close()) {
+                        Ok(()) => {}
+                        Err(_) => return 2,
+                    }
+                    say(b"tls demo: closed\n");
+                    return 0;
+                }
+                Event::PeerClosed => {
+                    say(b"tls demo: the server sent close_notify\n");
+                    return 1;
+                }
+                Event::PeerAlert(a) => {
+                    say(b"tls demo: the server sent alert ");
+                    say_number(a);
+                    say(b"\n");
+                    return 1;
+                }
+                Event::Failed(a) => {
+                    say(b"tls demo: failed, sent alert ");
+                    say_number(a);
+                    say(b"\n");
+                    return 1;
+                }
+            }
+        }
+    }
+}

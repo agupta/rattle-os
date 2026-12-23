@@ -1,0 +1,505 @@
+//! The client machine (RFC 8446 section 4, client side, as `docs/STAGE5.md` scopes it): one
+//! ClientHello, then ServerHello, EncryptedExtensions, Certificate, CertificateVerify and
+//! Finished from the server, then our Finished and application data. Records may carry several
+//! handshake messages and a message may be split over records.
+
+use crypto::x25519;
+use store::sha256;
+use crate::keys::{array32, derive, handshake_secret, master_secret, traffic_keys, verify_data};
+use crate::messages::{certificate, certificate_verify, client_hello, encrypted_extensions, same_bytes, server_hello, signed_content};
+use crate::record::MAX_CONTENT;
+use crate::{Client, Event, Keys, Phase, RecordState, Verifier};
+
+/// Alert descriptions (RFC 8446 6.2).
+pub const UNEXPECTED_MESSAGE: u8 = 10;
+pub const BAD_RECORD_MAC: u8 = 20;
+pub const RECORD_OVERFLOW: u8 = 22;
+pub const HANDSHAKE_FAILURE: u8 = 40;
+pub const BAD_CERTIFICATE: u8 = 42;
+pub const ILLEGAL_PARAMETER: u8 = 47;
+pub const DECODE_ERROR: u8 = 50;
+pub const DECRYPT_ERROR: u8 = 51;
+
+/// The largest handshake message we buffer (body and header).
+pub const MAX_MESSAGE: usize = 65536;
+
+/// The X25519 base point, u = 9 (RFC 7748 4.1).
+const BASE: [u8; 32] = [9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// What `take` finds at the front of a buffer.
+#[derive(Drop)]
+enum Taken {
+    More,
+    Bad,
+    Whole(Vec<u8>),
+}
+
+/// The first `n` bytes of `buf`, removed from it.
+fn split_front(buf: &mut Vec<u8>, n: usize) -> Vec<u8>
+    requires { n ≤ length buf.old }
+    ensures { (result ≡ take n buf.old) × (buf.new ≡ drop n buf.old) }
+{
+    let mut front = Vec::new();
+    front.extend_from_bytes(&buf[0..n]);
+    let mut rest = Vec::new();
+    rest.extend_from_bytes(&buf[n..buf.len()]);
+    *buf = rest;
+    front
+}
+
+/// The next whole record (header and fragment) at the front of `buf`, removed from it.
+fn take_record(buf: &mut Vec<u8>) -> Taken {
+    if buf.len() < 5 {
+        return Taken::More;
+    }
+    let len = buf[3] as usize * 256 + buf[4] as usize;
+    if len > 16640 {
+        return Taken::Bad;
+    }
+    if buf.len() < 5 + len {
+        return Taken::More;
+    }
+    Taken::Whole(split_front(buf, 5 + len))
+}
+
+/// The next whole handshake message (header and body) at the front of `buf`, removed from it.
+fn take_message(buf: &mut Vec<u8>) -> Taken {
+    if buf.len() < 4 {
+        return Taken::More;
+    }
+    let len = buf[1] as usize * 65536 + buf[2] as usize * 256 + buf[3] as usize;
+    if len > MAX_MESSAGE - 4 {
+        return Taken::Bad;
+    }
+    if buf.len() < 4 + len {
+        return Taken::More;
+    }
+    Taken::Whole(split_front(buf, 4 + len))
+}
+
+/// A record in the clear (RFC 8446 5.1).
+fn plain_record(ty: u8, minor: u8, content: &[u8]) -> Vec<u8>
+    requires { length content.now ≤ 16384 }
+{
+    let mut r = Vec::new();
+    r.push(ty);
+    r.push(3);
+    r.push(minor);
+    r.push((content.len() / 256) as u8);
+    r.push((content.len() % 256) as u8);
+    r.extend_from_bytes(content);
+    r
+}
+
+fn no_keys() -> Keys {
+    Keys { key: [0u8; 32], iv: [0u8; 12] }
+}
+
+
+impl Client {
+    /// A client that will connect to `name` (sent as server_name if not empty). `random` is
+    /// ClientHello.random and `private` the X25519 private key: both must come from a source of
+    /// randomness, which the caller provides.
+    pub fn new(random: [u8; 32], private: [u8; 32], name: &[u8]) -> Client {
+        let mut n = Vec::new();
+        n.extend_from_bytes(name);
+        Client {
+            phase: Phase::Start,
+            verified: false,
+            random: random,
+            private: private,
+            name: n,
+            transcript: Vec::new(),
+            hello_len: 0,
+            fin_start: 0,
+            shared: [0u8; 32],
+            hs: [0u8; 32],
+            c_hs: [0u8; 32],
+            s_hs: [0u8; 32],
+            read: RecordState::new(no_keys()),
+            write: RecordState::new(no_keys()),
+            protected: false,
+            inbuf: Vec::new(),
+            hsbuf: Vec::new(),
+        }
+    }
+
+    /// Whether the handshake is done and the server's Finished checked.
+    pub fn is_connected(&self) -> bool {
+        match self.phase {
+            Phase::Connected => true,
+            _ => false,
+        }
+    }
+
+    /// Whether the connection is over.
+    pub fn is_closed(&self) -> bool {
+        match self.phase {
+            Phase::Closed => true,
+            _ => false,
+        }
+    }
+
+    /// The ClientHello record. Empty unless the client has not started.
+    pub fn start(&mut self) -> Vec<u8> {
+        match self.phase {
+            Phase::Start => {}
+            _ => return Vec::new(),
+        }
+        if self.name.len() > 255 {
+            self.phase = Phase::Closed;
+            return Vec::new();
+        }
+        let public = x25519(&self.private, &BASE);
+        if public.len() != 32 {
+            self.phase = Phase::Closed;
+            return Vec::new();
+        }
+        let ch = client_hello(&self.random, &array32(&public), &self.name);
+        if ch.len() > 16384 {
+            self.phase = Phase::Closed;
+            return Vec::new();
+        }
+        let rec = plain_record(22, 1, &ch);
+        self.transcript = ch;
+        self.phase = Phase::WaitServerHello;
+        rec
+    }
+
+    /// Ends the connection on an error: sends the alert (encrypted once there are keys) and closes.
+    fn fail(&mut self, desc: u8, out: &mut Vec<u8>, events: &mut Vec<Event>) {
+        match self.phase {
+            Phase::Closed => return,
+            _ => {}
+        }
+        if self.protected {
+            match self.write.seal_record(21, &[2, desc]) {
+                Some(r) => out.extend_from_bytes(&r),
+                None => {}
+            }
+        } else {
+            out.extend_from_bytes(&[21, 3, 3, 0, 2, 2, desc]);
+        }
+        self.phase = Phase::Closed;
+        events.push(Event::Failed(desc));
+    }
+
+    /// ServerHello: the shared secret, the handshake traffic keys.
+    fn on_server_hello(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
+        requires { 4 ≤ length msg.now }
+    {
+        let key = match server_hello(&msg[4..msg.len()]) {
+            Some(k) => k,
+            None => {
+                self.fail(HANDSHAKE_FAILURE, out, events);
+                return;
+            }
+        };
+        let shared_bytes = x25519(&self.private, &key);
+        if shared_bytes.len() != 32 {
+            self.fail(ILLEGAL_PARAMETER, out, events);
+            return;
+        }
+        let shared = array32(&shared_bytes);
+        if same_bytes(&shared, &[0u8; 32]) {
+            self.fail(ILLEGAL_PARAMETER, out, events);
+            return;
+        }
+        if self.hsbuf.len() != 0 {
+            self.fail(UNEXPECTED_MESSAGE, out, events);
+            return;
+        }
+        self.transcript.extend_from_bytes(msg);
+        self.hello_len = self.transcript.len();
+        let hs = handshake_secret(&shared);
+        let c_hs = derive(&hs, b"c hs traffic", &self.transcript);
+        let s_hs = derive(&hs, b"s hs traffic", &self.transcript);
+        self.shared = shared;
+        self.hs = hs;
+        self.c_hs = c_hs;
+        self.s_hs = s_hs;
+        self.read = RecordState::new(traffic_keys(&s_hs));
+        self.write = RecordState::new(traffic_keys(&c_hs));
+        self.protected = true;
+        self.phase = Phase::WaitEncryptedExtensions;
+    }
+
+    /// The server's Finished: checked against the transcript, then our Finished and the
+    /// application traffic keys.
+    fn on_finished(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) {
+        if msg.len() != 36 {
+            self.fail(DECODE_ERROR, out, events);
+            return;
+        }
+        let expected = verify_data(&self.s_hs, &self.transcript);
+        if !same_bytes(&msg[4..36], &expected) {
+            self.fail(DECRYPT_ERROR, out, events);
+            return;
+        }
+        if self.hsbuf.len() != 0 {
+            self.fail(UNEXPECTED_MESSAGE, out, events);
+            return;
+        }
+        self.fin_start = self.transcript.len();
+        self.transcript.extend_from_bytes(msg);
+        let master = master_secret(&self.hs);
+        let c_ap = derive(&master, b"c ap traffic", &self.transcript);
+        let s_ap = derive(&master, b"s ap traffic", &self.transcript);
+        let mut fin = Vec::new();
+        fin.extend_from_bytes(&[20, 0, 0, 32]);
+        fin.extend_from_bytes(&verify_data(&self.c_hs, &self.transcript));
+        match self.write.seal_record(22, &fin) {
+            Some(r) => out.extend_from_bytes(&r),
+            None => {
+                self.fail(DECRYPT_ERROR, out, events);
+                return;
+            }
+        }
+        self.read = RecordState::new(traffic_keys(&s_ap));
+        self.write = RecordState::new(traffic_keys(&c_ap));
+        self.verified = true;
+        self.phase = Phase::Connected;
+        events.push(Event::Connected);
+    }
+
+    /// One whole handshake message, header included.
+    fn on_message<V: Verifier>(&mut self, msg: &[u8], v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
+        requires { 4 ≤ length msg.now }
+    {
+        let ty = msg[0];
+        match self.phase {
+            Phase::WaitServerHello => {
+                if ty == 2 {
+                    self.on_server_hello(msg, out, events);
+                } else {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                }
+            }
+            Phase::WaitEncryptedExtensions => {
+                if ty == 8 && encrypted_extensions(&msg[4..msg.len()]) {
+                    self.transcript.extend_from_bytes(msg);
+                    self.phase = Phase::WaitCertificate;
+                } else {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                }
+            }
+            Phase::WaitCertificate => {
+                if ty != 11 {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                    return;
+                }
+                match certificate(&msg[4..msg.len()]) {
+                    Some(chain) => {
+                        if v.certificates(&self.name, &chain) {
+                            self.transcript.extend_from_bytes(msg);
+                            self.phase = Phase::WaitCertificateVerify;
+                        } else {
+                            self.fail(BAD_CERTIFICATE, out, events);
+                        }
+                    }
+                    None => self.fail(DECODE_ERROR, out, events),
+                }
+            }
+            Phase::WaitCertificateVerify => {
+                if ty != 15 {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                    return;
+                }
+                match certificate_verify(&msg[4..msg.len()]) {
+                    Some((scheme, sig)) => {
+                        let content = signed_content(&sha256(&self.transcript));
+                        if v.certificate_verify(scheme, &content, &sig) {
+                            self.transcript.extend_from_bytes(msg);
+                            self.phase = Phase::WaitFinished;
+                        } else {
+                            self.fail(DECRYPT_ERROR, out, events);
+                        }
+                    }
+                    None => self.fail(DECODE_ERROR, out, events),
+                }
+            }
+            Phase::WaitFinished => {
+                if ty == 20 {
+                    self.on_finished(msg, out, events);
+                } else {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                }
+            }
+            Phase::Connected => {
+                // NewSessionTicket (4.6.1) is ignored: no resumption. Anything else, KeyUpdate
+                // included, is not supported.
+                if ty != 4 {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                }
+            }
+            _ => self.fail(UNEXPECTED_MESSAGE, out, events),
+        }
+    }
+
+    /// The whole handshake messages buffered so far.
+    fn on_handshake_bytes<V: Verifier>(&mut self, v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>) {
+        let mut fuel = self.hsbuf.len();
+        while fuel > 0 {
+            match self.phase {
+                Phase::Closed => return,
+                _ => {}
+            }
+            match take_message(&mut self.hsbuf) {
+                Taken::More => return,
+                Taken::Bad => {
+                    self.fail(DECODE_ERROR, out, events);
+                    return;
+                }
+                Taken::Whole(msg) => {
+                    if msg.len() >= 4 {
+                        self.on_message(&msg, v, out, events);
+                    }
+                }
+            }
+            fuel -= 1;
+        }
+    }
+
+    /// An alert from the server: close_notify ends the connection quietly, anything else is an
+    /// error the server reports.
+    fn on_alert(&mut self, content: &[u8], events: &mut Vec<Event>) {
+        self.phase = Phase::Closed;
+        if content.len() == 2 && content[1] == 0 {
+            events.push(Event::PeerClosed);
+        } else if content.len() == 2 {
+            events.push(Event::PeerAlert(content[1]));
+        } else {
+            events.push(Event::PeerAlert(0));
+        }
+    }
+
+    /// One whole record from the server.
+    fn on_record<V: Verifier>(&mut self, rec: &[u8], v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
+        requires { 5 ≤ length rec.now }
+    {
+        let ty = rec[0];
+        let handshaking = match self.phase {
+            Phase::Connected => false,
+            _ => true,
+        };
+        if ty == 20 {
+            // change_cipher_spec during the handshake is dropped (5: "MUST simply drop it").
+            if handshaking && rec.len() == 6 && rec[5] == 1 {
+                return;
+            }
+            self.fail(UNEXPECTED_MESSAGE, out, events);
+            return;
+        }
+        if !self.protected {
+            if ty == 22 && rec.len() > 5 {
+                self.hsbuf.extend_from_bytes(&rec[5..rec.len()]);
+                self.on_handshake_bytes(v, out, events);
+            } else if ty == 21 {
+                self.on_alert(&rec[5..rec.len()], events);
+            } else {
+                self.fail(UNEXPECTED_MESSAGE, out, events);
+            }
+            return;
+        }
+        if ty != 23 {
+            self.fail(UNEXPECTED_MESSAGE, out, events);
+            return;
+        }
+        match self.read.open_record(rec) {
+            None => self.fail(BAD_RECORD_MAC, out, events),
+            Some((inner, content)) => {
+                if inner == 22 && content.len() > 0 {
+                    self.hsbuf.extend_from_bytes(&content);
+                    self.on_handshake_bytes(v, out, events);
+                } else if inner == 23 {
+                    match self.phase {
+                        Phase::Connected => {
+                            if self.verified {
+                                events.push(Event::Data(content));
+                            } else {
+                                self.fail(UNEXPECTED_MESSAGE, out, events);
+                            }
+                        }
+                        _ => self.fail(UNEXPECTED_MESSAGE, out, events),
+                    }
+                } else if inner == 21 {
+                    self.on_alert(&content, events);
+                } else {
+                    self.fail(UNEXPECTED_MESSAGE, out, events);
+                }
+            }
+        }
+    }
+
+    /// Feeds bytes from the server. Returns the bytes to send to the server, and what happened.
+    pub fn step<V: Verifier>(&mut self, input: &[u8], v: &mut V) -> (Vec<u8>, Vec<Event>) {
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        self.inbuf.extend_from_bytes(input);
+        let mut fuel = self.inbuf.len();
+        while fuel > 0 {
+            match self.phase {
+                Phase::Closed => return (out, events),
+                Phase::Start => return (out, events),
+                _ => {}
+            }
+            match take_record(&mut self.inbuf) {
+                Taken::More => return (out, events),
+                Taken::Bad => {
+                    self.fail(RECORD_OVERFLOW, &mut out, &mut events);
+                    return (out, events);
+                }
+                Taken::Whole(rec) => {
+                    if rec.len() >= 5 {
+                        self.on_record(&rec, v, &mut out, &mut events);
+                    }
+                }
+            }
+            fuel -= 1;
+        }
+        (out, events)
+    }
+
+    /// Application data for the server, as records of at most 2^14 bytes each. `None` unless the
+    /// handshake is done and the server's Finished checked.
+    pub fn send(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        match self.phase {
+            Phase::Connected => {}
+            _ => return None,
+        }
+        if !self.verified {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let n = if data.len() - at > MAX_CONTENT { MAX_CONTENT } else { data.len() - at };
+            match self.write.seal_record(23, &data[at..at + n]) {
+                Some(r) => out.extend_from_bytes(&r),
+                None => {
+                    self.phase = Phase::Closed;
+                    return None;
+                }
+            }
+            at += n;
+        }
+        Some(out)
+    }
+
+    /// close_notify (6.1), encrypted if there are keys; the connection is then over.
+    pub fn close(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self.phase {
+            Phase::Closed => return out,
+            _ => {}
+        }
+        if self.protected {
+            match self.write.seal_record(21, &[1, 0]) {
+                Some(r) => out.extend_from_bytes(&r),
+                None => {}
+            }
+        }
+        self.phase = Phase::Closed;
+        out
+    }
+}
