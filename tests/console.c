@@ -36,6 +36,10 @@ int main(u64 *sp) {
     CHECK(sys6(17, 0, (i64)buf, 1, 0, 0, 0) == -29);  /* no pread on the console */
     CHECK(sys(8, 0, 0, 0) == -29);    /* nor lseek */
     CHECK(sys(0, 0, buf, 0) == 0);    /* a read of nothing does not block */
+    /* no devices are attached in this test */
+    CHECK(sys6(257, 0xFFFFFF9C, (i64)"/disk", 0, 0, 0, 0) == -2);
+    CHECK(sys6(257, 0xFFFFFF9C, (i64)"/net", 0, 0, 0, 0) == -2);
+    CHECK(sys6(257, 0xFFFFFF9C, (i64)"/net.mac", 0, 0, 0, 0) == -2);
     print("console ok\n");
     return 0;
 }

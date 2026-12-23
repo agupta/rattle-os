@@ -285,7 +285,7 @@ static u16 pic_mask = 0xFFFF & ~(1 | 4 | 16);  /* PIT, cascade, COM1 */
 struct desc { u64 addr; u32 len; u16 flags, next; };
 struct vq { u16 size, idx; u8 *mem; };        /* idx: our next avail index */
 static struct dev { u16 io; struct vq q[2]; } blk, net;
-static u8 vqmem[3][3 * 4096] __attribute__((aligned(4096)));
+static u8 vqmem[3][8 * 4096] __attribute__((aligned(4096)));
 static int nvq;
 static u16 *avail(struct vq *q) { return (u16 *)(q->mem + 16 * q->size); }
 static volatile u16 *ring(struct vq *q) { return (u16 *)(q->mem + ((18 * q->size + 6 + 4095) & ~4095)); }
@@ -314,7 +314,7 @@ static int virtio(struct dev *d, u32 slot, u32 features, int nq) {
     for (int i = 0; i < nq; i++) {
         outw(io + 14, (u16)i);
         u16 n = inw(io + 12);
-        if (!n || n > 256 || nvq == 3) { outb(io + 18, 128); return 0; }  /* FAILED */
+        if (!n || n > 1024 || nvq == 3) { outb(io + 18, 128); return 0; }  /* FAILED */
         d->q[i] = (struct vq){ n, 0, vqmem[nvq++] };
         outl(io + 8, (u32)((u64)d->q[i].mem >> 12));
     }
@@ -357,7 +357,7 @@ static void devices_init(void) {
         if (id == 0x10011AF4 && !blk.io && virtio(&blk, s, 1 << 9, 1)) {  /* blk, FLUSH */
             disk_bytes = ((u64)inl(blk.io + 24) << 32 | inl(blk.io + 20)) * 512;
             disk_flush = inl(blk.io + 4) & (1 << 9);
-            puts("[nucleus] virtio-blk: "); putn(disk_bytes); puts(" bytes\n");
+            puts("[nucleus] virtio-blk: "); putn(disk_bytes); puts(disk_flush ? " bytes, flush\n" : " bytes\n");
         }
         if (id == 0x10001AF4 && !net.io && virtio(&net, s, 1 << 5, 2)) {  /* net, MAC */
             for (int i = 0; i < 6; i++) mac[i] = inb(net.io + 20 + i);
