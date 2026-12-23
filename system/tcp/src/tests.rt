@@ -1,0 +1,145 @@
+//! Test vectors and the two-connection simulation. They run, and are proved safe, but their
+//! assertions are only checked when they run.
+//!
+//! The segments were built and their checksums computed by an independent implementation (Python's
+//! `struct` and RFC 1071 section 4.1's folding, over the pseudo-header of RFC 9293 section 3.1),
+//! not by this crate. Addresses are QEMU user networking's: guest 10.0.2.15, gateway 10.0.2.2.
+
+use crate::{header, TcpHeader};
+
+const GUEST: [u8; 4] = [10, 0, 2, 15];
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+
+/// A SYN from 10.0.2.15:49152 to 10.0.2.2:80, sequence 0x12345678, window 8192, MSS 1460.
+/// Checksum 0x3719.
+const SYN_SEGMENT: [u8; 24] = [
+    0xc0, 0x00, 0x00, 0x50, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00, 0x60, 0x02, 0x20, 0x00,
+    0x37, 0x19, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4,
+];
+
+/// PSH|ACK with "GET / HTTP/1.0\r\n\r\n", sequence 0x12345679, ack 0xabcdef01. Checksum 0xd53c.
+const DATA_SEGMENT: [u8; 38] = [
+    0xc0, 0x00, 0x00, 0x50, 0x12, 0x34, 0x56, 0x79, 0xab, 0xcd, 0xef, 0x01, 0x50, 0x18, 0x20, 0x00,
+    0xd5, 0x3c, 0x00, 0x00, 0x47, 0x45, 0x54, 0x20, 0x2f, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31,
+    0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a,
+];
+
+/// FIN|ACK from 10.0.2.15:80 to 10.0.2.2:49152 with the odd-length data "abc", sequence
+/// 0xfffffffe (it wraps), ack 0x1234567a. Checksum 0x8a5f.
+const FIN_SEGMENT: [u8; 23] = [
+    0x00, 0x50, 0xc0, 0x00, 0xff, 0xff, 0xff, 0xfe, 0x12, 0x34, 0x56, 0x7a, 0x50, 0x11, 0x20, 0x00,
+    0x8a, 0x5f, 0x00, 0x00, 0x61, 0x62, 0x63,
+];
+
+/// A SYN-ACK from 10.0.2.2:80 to 10.0.2.15:49152 with the options Linux sends (MSS 1460, SACK
+/// permitted, timestamps, NOP, window scale 7): data offset 10 words. Checksum 0x214c.
+const SYNACK_OPTIONS: [u8; 40] = [
+    0x00, 0x50, 0xc0, 0x00, 0x55, 0x66, 0x77, 0x88, 0x12, 0x34, 0x56, 0x79, 0xa0, 0x12, 0xfe, 0x88,
+    0x21, 0x4c, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x08, 0x0a, 0x01, 0x02, 0x03, 0x04,
+    0x0a, 0x0b, 0x0c, 0x0d, 0x01, 0x03, 0x03, 0x07,
+];
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+fn rejected(src: [u8; 4], dst: [u8; 4], b: &[u8]) -> bool {
+    match header::parse(src, dst, b) {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+// ---- The header
+
+#[test]
+#[partial]
+fn syn_writes() {
+    let h = TcpHeader { src_port: 49152, dst_port: 80, seq: 0x12345678, ack: 0, flags: 0x02, window: 8192 };
+    let mut out = Vec::new();
+    header::write(GUEST, GATEWAY, &h, &[], &mut out);
+    assert!(same(&out, &SYN_SEGMENT));
+}
+
+#[test]
+#[partial]
+fn syn_parses() {
+    let (h, data) = match header::parse(GUEST, GATEWAY, &SYN_SEGMENT) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(h.src_port == 49152);
+    assert!(h.dst_port == 80);
+    assert!(h.seq == 0x12345678);
+    assert!(h.ack == 0);
+    assert!(h.flags == 0x02);
+    assert!(h.window == 8192);
+    assert!(data.len() == 0);
+}
+
+#[test]
+#[partial]
+fn data_round_trip() {
+    let (h, data) = match header::parse(GUEST, GATEWAY, &DATA_SEGMENT) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(h.seq == 0x12345679);
+    assert!(h.ack == 0xabcdef01);
+    assert!(h.flags == 0x18);
+    assert!(same(data, b"GET / HTTP/1.0\r\n\r\n"));
+    let mut out = Vec::new();
+    header::write(GUEST, GATEWAY, &h, data, &mut out);
+    assert!(same(&out, &DATA_SEGMENT));
+}
+
+#[test]
+#[partial]
+fn fin_odd_length() {
+    let h = TcpHeader { src_port: 80, dst_port: 49152, seq: 0xfffffffe, ack: 0x1234567a, flags: 0x11, window: 8192 };
+    let mut out = Vec::new();
+    header::write(GUEST, GATEWAY, &h, b"abc", &mut out);
+    assert!(same(&out, &FIN_SEGMENT));
+    let (back, data) = match header::parse(GUEST, GATEWAY, &out) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(back.seq == 0xfffffffe);
+    assert!(back.flags == 0x11);
+    assert!(same(data, b"abc"));
+}
+
+#[test]
+#[partial]
+fn options_skipped() {
+    let (h, data) = match header::parse(GATEWAY, GUEST, &SYNACK_OPTIONS) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(h.src_port == 80);
+    assert!(h.seq == 0x55667788);
+    assert!(h.ack == 0x12345679);
+    assert!(h.flags == 0x12);
+    assert!(h.window == 65160);
+    assert!(data.len() == 0);
+}
+
+#[test]
+#[partial]
+fn rejects() {
+    // The pseudo-header counts: the same bytes between other addresses fail. (Swapping source
+    // and destination does not change a 1's complement sum, so that is not tested.)
+    assert!(rejected(GUEST, [10, 0, 2, 3], &DATA_SEGMENT));
+    // One bit of the data flipped.
+    let mut bad = DATA_SEGMENT;
+    bad[30] = bad[30] ^ 1;
+    assert!(rejected(GUEST, GATEWAY, &bad));
+    // Too short, and a data offset past the end or below 5 words.
+    assert!(rejected(GUEST, GATEWAY, &DATA_SEGMENT[..19]));
+    let mut far = SYN_SEGMENT;
+    far[12] = 0x70;
+    assert!(rejected(GUEST, GATEWAY, &far));
+    let mut low = SYN_SEGMENT;
+    low[12] = 0x40;
+    assert!(rejected(GUEST, GATEWAY, &low));
+}
