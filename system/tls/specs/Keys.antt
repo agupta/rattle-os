@@ -1,0 +1,112 @@
+-- The TLS 1.3 key schedule (RFC 8446, 7.1), traffic keys (7.3) and the Finished MAC (4.4.4),
+-- for the SHA-256 suites, written with crypto's specs of HKDF (RFC 5869) and HKDF-Expand-Label /
+-- Derive-Secret (crypto/specs/Hmac.antt). Labels are the ASCII bytes of the RFC's strings, without
+-- the "tls13 " prefix, which hkdf_label adds.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Keys
+from Rattle.crypto.specs.Hmac use hkdf_extract, hkdf_expand_label, derive_secret, hmac_sha256
+from Rattle.store.specs.Sha256 use sha256
+
+-- "derived"
+abbrev pub label_derived : List ℕ
+label_derived = [ 100, 101, 114, 105, 118, 101, 100 ]
+
+-- "c hs traffic", "s hs traffic", "c ap traffic", "s ap traffic"
+abbrev pub label_c_hs : List ℕ
+label_c_hs = [ 99, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99 ]
+
+abbrev pub label_s_hs : List ℕ
+label_s_hs = [ 115, 32, 104, 115, 32, 116, 114, 97, 102, 102, 105, 99 ]
+
+abbrev pub label_c_ap : List ℕ
+label_c_ap = [ 99, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99 ]
+
+abbrev pub label_s_ap : List ℕ
+label_s_ap = [ 115, 32, 97, 112, 32, 116, 114, 97, 102, 102, 105, 99 ]
+
+-- "key", "iv", "finished"
+abbrev pub label_key : List ℕ
+label_key = [ 107, 101, 121 ]
+
+abbrev pub label_iv : List ℕ
+label_iv = [ 105, 118 ]
+
+abbrev pub label_finished : List ℕ
+label_finished = [ 102, 105, 110, 105, 115, 104, 101, 100 ]
+
+-- 7.1: "If a given secret is not available, then the 0-value consisting of a string of Hash.length
+-- bytes set to zeros is used."
+abbrev pub zero_secret : List ℕ
+zero_secret = replicate 32 0
+
+--              0
+--              |
+--              v
+--    PSK ->  HKDF-Extract = Early Secret
+-- (no PSK: the PSK is the 0-value too)
+abbrev pub early_secret : List ℕ
+early_secret = hkdf_extract zero_secret zero_secret
+
+--              v
+--        Derive-Secret(., "derived", "")
+--              |
+--              v
+--    (EC)DHE -> HKDF-Extract = Handshake Secret
+abbrev pub handshake_secret : List ℕ → List ℕ
+handshake_secret shared = hkdf_extract (derive_secret early_secret label_derived []) shared
+
+--              v
+--        Derive-Secret(., "derived", "")
+--              |
+--              v
+--    0 -> HKDF-Extract = Master Secret
+abbrev pub master_secret : List ℕ → List ℕ
+master_secret hs = hkdf_extract (derive_secret hs label_derived []) zero_secret
+
+-- The traffic secrets, from the shared secret and the transcript: `hello` is ClientHello ...
+-- ServerHello, `full` is ClientHello ... server Finished.
+--    +-----> Derive-Secret(., "c hs traffic", ClientHello...ServerHello) = client_handshake_traffic_secret
+--    +-----> Derive-Secret(., "s hs traffic", ClientHello...ServerHello) = server_handshake_traffic_secret
+--    +-----> Derive-Secret(., "c ap traffic", ClientHello...server Finished) = client_application_traffic_secret_0
+--    +-----> Derive-Secret(., "s ap traffic", ClientHello...server Finished) = server_application_traffic_secret_0
+abbrev pub client_hs_secret : List ℕ → List ℕ → List ℕ
+client_hs_secret shared hello = derive_secret (handshake_secret shared) label_c_hs hello
+
+abbrev pub server_hs_secret : List ℕ → List ℕ → List ℕ
+server_hs_secret shared hello = derive_secret (handshake_secret shared) label_s_hs hello
+
+abbrev pub client_ap_secret : List ℕ → List ℕ → List ℕ
+client_ap_secret shared full = derive_secret (master_secret (handshake_secret shared)) label_c_ap full
+
+abbrev pub server_ap_secret : List ℕ → List ℕ → List ℕ
+server_ap_secret shared full = derive_secret (master_secret (handshake_secret shared)) label_s_ap full
+
+-- 7.3: [sender]_write_key = HKDF-Expand-Label(Secret, "key", "", key_length) and
+-- [sender]_write_iv = HKDF-Expand-Label(Secret, "iv", "", iv_length); 32 and 12 for ChaCha20-Poly1305.
+abbrev pub traffic_keys : List ℕ → Keys
+traffic_keys secret = record {
+  key = hkdf_expand_label secret label_key [] 32;
+  iv = hkdf_expand_label secret label_iv [] 12;
+}
+
+-- 4.4.4: finished_key = HKDF-Expand-Label(BaseKey, "finished", "", Hash.length);
+-- verify_data = HMAC(finished_key, Transcript-Hash(Handshake Context, Certificate*, CertificateVerify*)).
+-- Transcript-Hash(M1, ..., Mn) = Hash(M1 || ... || Mn) (4.4.1).
+abbrev pub finished_key : List ℕ → List ℕ
+finished_key base = hkdf_expand_label base label_finished [] 32
+
+abbrev pub verify_data : List ℕ → List ℕ → List ℕ
+verify_data base messages = hmac_sha256 (finished_key base) (sha256 messages)
