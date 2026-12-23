@@ -127,9 +127,16 @@ impl Client {
     /// Whether the handshake is done and the server's Finished checked.
     pub fn is_connected(&self) -> bool {
         match self.phase {
-            Phase::Connected => true,
+            Phase::Established => true,
             _ => false,
         }
+    }
+
+    /// Whether the server's Finished has been checked against the transcript (`specs.ClientOk`).
+    pub fn verified(&self) -> bool
+        ensures { result ≡ self.now.verified }
+    {
+        self.verified
     }
 
     /// Whether the connection is over.
@@ -167,7 +174,9 @@ impl Client {
     }
 
     /// Ends the connection on an error: sends the alert (encrypted once there are keys) and closes.
-    fn fail(&mut self, desc: u8, out: &mut Vec<u8>, events: &mut Vec<Event>) {
+    fn fail(&mut self, desc: u8, out: &mut Vec<u8>, events: &mut Vec<Event>)
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+    {
         match self.phase {
             Phase::Closed => return,
             _ => {}
@@ -187,7 +196,15 @@ impl Client {
     /// ServerHello: the shared secret, the handshake traffic keys.
     fn on_server_hello(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
         requires { 4 ≤ length msg.now }
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
     {
+        match self.phase {
+            Phase::WaitServerHello => {}
+            _ => {
+                self.fail(UNEXPECTED_MESSAGE, out, events);
+                return;
+            }
+        }
         let key = match server_hello(&msg[4..msg.len()]) {
             Some(k) => k,
             None => {
@@ -209,11 +226,14 @@ impl Client {
             self.fail(UNEXPECTED_MESSAGE, out, events);
             return;
         }
-        self.transcript.extend_from_bytes(msg);
-        self.hello_len = self.transcript.len();
+        let mut hello = Vec::new();
+        hello.extend_from_bytes(&self.transcript);
+        hello.extend_from_bytes(msg);
         let hs = handshake_secret(&shared);
-        let c_hs = derive(&hs, b"c hs traffic", &self.transcript);
-        let s_hs = derive(&hs, b"s hs traffic", &self.transcript);
+        let c_hs = derive(&hs, b"c hs traffic", &hello);
+        let s_hs = derive(&hs, b"s hs traffic", &hello);
+        self.hello_len = hello.len();
+        self.transcript = hello;
         self.shared = shared;
         self.hs = hs;
         self.c_hs = c_hs;
@@ -226,13 +246,21 @@ impl Client {
 
     /// The server's Finished: checked against the transcript, then our Finished and the
     /// application traffic keys.
-    fn on_finished(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>) {
-        if msg.len() != 36 {
-            self.fail(DECODE_ERROR, out, events);
-            return;
+    fn on_finished(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+    {
+        match self.phase {
+            Phase::WaitFinished => {}
+            _ => {
+                self.fail(UNEXPECTED_MESSAGE, out, events);
+                return;
+            }
         }
-        let expected = verify_data(&self.s_hs, &self.transcript);
-        if !same_bytes(&msg[4..36], &expected) {
+        // 4.4.4: the whole message must be finished(20), length 32, verify_data.
+        let mut expected = Vec::new();
+        expected.extend_from_bytes(&[20, 0, 0, 32]);
+        expected.extend_from_bytes(&verify_data(&self.s_hs, &self.transcript));
+        if !same_bytes(msg, &expected) {
             self.fail(DECRYPT_ERROR, out, events);
             return;
         }
@@ -240,31 +268,36 @@ impl Client {
             self.fail(UNEXPECTED_MESSAGE, out, events);
             return;
         }
-        self.fin_start = self.transcript.len();
-        self.transcript.extend_from_bytes(msg);
+        let mut full = Vec::new();
+        full.extend_from_bytes(&self.transcript);
+        full.extend_from_bytes(msg);
         let master = master_secret(&self.hs);
-        let c_ap = derive(&master, b"c ap traffic", &self.transcript);
-        let s_ap = derive(&master, b"s ap traffic", &self.transcript);
+        let c_ap = derive(&master, b"c ap traffic", &full);
+        let s_ap = derive(&master, b"s ap traffic", &full);
         let mut fin = Vec::new();
         fin.extend_from_bytes(&[20, 0, 0, 32]);
-        fin.extend_from_bytes(&verify_data(&self.c_hs, &self.transcript));
-        match self.write.seal_record(22, &fin) {
-            Some(r) => out.extend_from_bytes(&r),
+        fin.extend_from_bytes(&verify_data(&self.c_hs, &full));
+        let record = match self.write.seal_record(22, &fin) {
+            Some(r) => r,
             None => {
                 self.fail(DECRYPT_ERROR, out, events);
                 return;
             }
-        }
+        };
+        out.extend_from_bytes(&record);
+        self.fin_start = self.transcript.len();
+        self.transcript = full;
         self.read = RecordState::new(traffic_keys(&s_ap));
         self.write = RecordState::new(traffic_keys(&c_ap));
         self.verified = true;
-        self.phase = Phase::Connected;
+        self.phase = Phase::Established;
         events.push(Event::Connected);
     }
 
     /// One whole handshake message, header included.
     fn on_message<V: Verifier>(&mut self, msg: &[u8], v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
         requires { 4 ≤ length msg.now }
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
     {
         let ty = msg[0];
         match self.phase {
@@ -325,7 +358,7 @@ impl Client {
                     self.fail(UNEXPECTED_MESSAGE, out, events);
                 }
             }
-            Phase::Connected => {
+            Phase::Established => {
                 // NewSessionTicket (4.6.1) is ignored: no resumption. Anything else, KeyUpdate
                 // included, is not supported.
                 if ty != 4 {
@@ -337,7 +370,9 @@ impl Client {
     }
 
     /// The whole handshake messages buffered so far.
-    fn on_handshake_bytes<V: Verifier>(&mut self, v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>) {
+    fn on_handshake_bytes<V: Verifier>(&mut self, v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+    {
         let mut fuel = self.hsbuf.len();
         while fuel > 0 {
             match self.phase {
@@ -362,7 +397,9 @@ impl Client {
 
     /// An alert from the server: close_notify ends the connection quietly, anything else is an
     /// error the server reports.
-    fn on_alert(&mut self, content: &[u8], events: &mut Vec<Event>) {
+    fn on_alert(&mut self, content: &[u8], events: &mut Vec<Event>)
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+    {
         self.phase = Phase::Closed;
         if content.len() == 2 && content[1] == 0 {
             events.push(Event::PeerClosed);
@@ -376,10 +413,11 @@ impl Client {
     /// One whole record from the server.
     fn on_record<V: Verifier>(&mut self, rec: &[u8], v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
         requires { 5 ≤ length rec.now }
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
     {
         let ty = rec[0];
         let handshaking = match self.phase {
-            Phase::Connected => false,
+            Phase::Established => false,
             _ => true,
         };
         if ty == 20 {
@@ -405,34 +443,49 @@ impl Client {
             self.fail(UNEXPECTED_MESSAGE, out, events);
             return;
         }
-        match self.read.open_record(rec) {
+        let mut read = self.read;
+        let opened = read.open_record(rec);
+        self.read = read;
+        match opened {
             None => self.fail(BAD_RECORD_MAC, out, events),
-            Some((inner, content)) => {
-                if inner == 22 && content.len() > 0 {
-                    self.hsbuf.extend_from_bytes(&content);
-                    self.on_handshake_bytes(v, out, events);
-                } else if inner == 23 {
-                    match self.phase {
-                        Phase::Connected => {
-                            if self.verified {
-                                events.push(Event::Data(content));
-                            } else {
-                                self.fail(UNEXPECTED_MESSAGE, out, events);
-                            }
-                        }
-                        _ => self.fail(UNEXPECTED_MESSAGE, out, events),
+            Some((inner, content)) => self.on_content(inner, content, v, out, events),
+        }
+    }
+
+    /// The content of a protected record, of type `inner`.
+    fn on_content<V: Verifier>(&mut self, inner: u8, content: Vec<u8>, v: &mut V, out: &mut Vec<u8>, events: &mut Vec<Event>)
+        ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
+    {
+        if inner == 22 && content.len() > 0 {
+            self.hsbuf.extend_from_bytes(&content);
+            self.on_handshake_bytes(v, out, events);
+        } else if inner == 23 {
+            match self.phase {
+                Phase::Established => {
+                    if self.verified {
+                        events.push(Event::Data(content));
+                    } else {
+                        self.fail(UNEXPECTED_MESSAGE, out, events);
                     }
-                } else if inner == 21 {
-                    self.on_alert(&content, events);
-                } else {
-                    self.fail(UNEXPECTED_MESSAGE, out, events);
                 }
+                _ => self.fail(UNEXPECTED_MESSAGE, out, events),
             }
+        } else if inner == 21 {
+            self.on_alert(&content, events);
+        } else {
+            self.fail(UNEXPECTED_MESSAGE, out, events);
         }
     }
 
     /// Feeds bytes from the server. Returns the bytes to send to the server, and what happened.
-    pub fn step<V: Verifier>(&mut self, input: &[u8], v: &mut V) -> (Vec<u8>, Vec<Event>) {
+    ///
+    /// Application data is reported only once the server's Finished has been checked: if the
+    /// events hold `Data`, the client is `verified`, and the state invariant (`specs.ClientOk`)
+    /// then says what was checked.
+    pub fn step<V: Verifier>(&mut self, input: &[u8], v: &mut V) -> (Vec<u8>, Vec<Event>)
+        ensures monotone { self.old.verified ≡ true → self.new.verified ≡ true }
+        ensures data_after_finished { specs.has_data result.1 ≡ true → self.new.verified ≡ true }
+    {
         let mut out = Vec::new();
         let mut events = Vec::new();
         self.inbuf.extend_from_bytes(input);
@@ -462,9 +515,12 @@ impl Client {
 
     /// Application data for the server, as records of at most 2^14 bytes each. `None` unless the
     /// handshake is done and the server's Finished checked.
-    pub fn send(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+    pub fn send(&mut self, data: &[u8]) -> Option<Vec<u8>>
+        ensures monotone { self.old.verified ≡ true → self.new.verified ≡ true }
+        ensures sent_after_finished { (r : List ℕ) → result ≡ Some r → self.old.verified ≡ true }
+    {
         match self.phase {
-            Phase::Connected => {}
+            Phase::Established => {}
             _ => return None,
         }
         if !self.verified {
