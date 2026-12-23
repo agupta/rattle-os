@@ -1,0 +1,321 @@
+//! Handshake messages (RFC 8446 section 4): the ClientHello we send, and parsers for what the
+//! server sends. `specs/Messages.antt` is the definition. Every parser takes exactly the bytes of
+//! one message body (the caller cuts it out by the handshake header's length), and every read is
+//! an index that the build proves in bounds, so nothing outside the body is read.
+
+/// The 16-bit field at offset `i`.
+pub fn be16(b: &[u8], i: usize) -> usize
+    requires { i + 1 < length b.now }
+    ensures { result ≡ specs.be16 b.now i }
+{
+    b[i] as usize * 256 + b[i + 1] as usize
+}
+
+/// The 24-bit field at offset `i`.
+pub fn be24(b: &[u8], i: usize) -> usize
+    requires { i + 2 < length b.now }
+    ensures { result ≡ specs.be24 b.now i }
+{
+    b[i] as usize * 65536 + b[i + 1] as usize * 256 + b[i + 2] as usize
+}
+
+/// Whether two byte strings are equal. (Not constant-time.)
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_eq a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn push16(out: &mut Vec<u8>, n: usize)
+    requires { n < 65536 }
+    ensures { out.new ≡ out.old ++ specs.u16_bytes n }
+{
+    out.push((n / 256) as u8);
+    out.push((n % 256) as u8);
+}
+
+fn push_ext(out: &mut Vec<u8>, ty: usize, bytes: &[u8])
+    requires { (ty < 65536) × (length bytes.now < 65536) }
+    ensures { out.new ≡ out.old ++ specs.ext ty bytes.now }
+{
+    push16(out, ty);
+    push16(out, bytes.len());
+    out.extend_from_bytes(bytes);
+}
+
+/// The extensions of our ClientHello.
+fn client_extensions(public: &[u8; 32], name: &[u8]) -> Vec<u8>
+    requires { length name.now ≤ 255 }
+    ensures { result ≡ specs.ch_extensions public.now name.now }
+{
+    let mut out = Vec::new();
+    if name.len() > 0 {
+        let mut sni = Vec::new();
+        push16(&mut sni, name.len() + 3);
+        sni.push(0);
+        push16(&mut sni, name.len());
+        sni.extend_from_bytes(name);
+        push_ext(&mut out, 0, &sni);
+    }
+    push_ext(&mut out, 43, &[2, 3, 4]);
+    push_ext(&mut out, 10, &[0, 2, 0, 29]);
+    push_ext(&mut out, 13, &[0, 18, 4, 3, 8, 4, 8, 7, 5, 3, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1]);
+    let mut share = Vec::new();
+    share.extend_from_bytes(&[0, 36, 0, 29, 0, 32]);
+    share.extend_from_bytes(public);
+    push_ext(&mut out, 51, &share);
+    out
+}
+
+/// Our ClientHello handshake message (RFC 8446 4.1.2), header included.
+pub fn client_hello(random: &[u8; 32], public: &[u8; 32], name: &[u8]) -> Vec<u8>
+    requires { length name.now ≤ 255 }
+    ensures { result ≡ specs.client_hello random.now public.now name.now }
+{
+    let exts = client_extensions(public, name);
+    let mut body = Vec::new();
+    body.extend_from_bytes(&[3, 3]);
+    body.extend_from_bytes(random);
+    body.extend_from_bytes(&[0, 0, 2, 19, 3, 1, 0]);
+    push16(&mut body, exts.len());
+    body.extend_from_bytes(&exts);
+    let mut msg = Vec::new();
+    msg.push(1);
+    msg.push(0);
+    push16(&mut msg, body.len());
+    msg.extend_from_bytes(&body);
+    msg
+}
+
+/// The extensions of an extension block (RFC 8446 4.2), in order: type and data of each.
+pub fn extensions(b: &[u8]) -> Option<Vec<(usize, Vec<u8>)>>
+    ensures { result ≡ specs.extensions b.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut fuel = b.len();
+    while fuel > 0 {
+        if i == b.len() {
+            return Some(out);
+        }
+        if b.len() - i < 4 {
+            return None;
+        }
+        let n = be16(b, i + 2);
+        if b.len() - i - 4 < n {
+            return None;
+        }
+        let mut data = Vec::new();
+        data.extend_from_bytes(&b[i + 4..i + 4 + n]);
+        out.push((be16(b, i), data));
+        i = i + 4 + n;
+        fuel -= 1;
+    }
+    if i == b.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// ServerHello.random of a HelloRetryRequest (RFC 8446 4.1.3): SHA-256 of "HelloRetryRequest".
+const HRR_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+];
+
+/// The key share of a key_share extension in a ServerHello: x25519, 32 bytes.
+fn key_share(d: &[u8]) -> Option<[u8; 32]>
+    ensures { result ≡ specs.key_ok d.now }
+{
+    if d.len() != 36 {
+        return None;
+    }
+    if be16(d, 0) != 29 {
+        return None;
+    }
+    if be16(d, 2) != 32 {
+        return None;
+    }
+    Some(crate::keys::array32(&d[4..36]))
+}
+
+/// Whether a supported_versions extension in a ServerHello selects TLS 1.3.
+fn version_ok(d: &[u8]) -> bool
+    ensures { result ≡ specs.version_ok d.now }
+{
+    if d.len() != 2 {
+        return false;
+    }
+    be16(d, 0) == 772
+}
+
+/// The server's key share, from the ServerHello's extensions: exactly supported_versions and
+/// key_share, in either order.
+fn server_key(exts: &[(usize, Vec<u8>)]) -> Option<[u8; 32]>
+    ensures { result ≡ specs.sh_key exts.now }
+{
+    if exts.len() != 2 {
+        return None;
+    }
+    if exts[0].0 == 43 && exts[1].0 == 51 && version_ok(&exts[0].1) {
+        return key_share(&exts[1].1);
+    }
+    if exts[0].0 == 51 && exts[1].0 == 43 && version_ok(&exts[1].1) {
+        return key_share(&exts[0].1);
+    }
+    None
+}
+
+/// The server's X25519 share from a ServerHello body (RFC 8446 4.1.3), if it accepts what we
+/// offered: legacy_version 0x0303, not a HelloRetryRequest, our (empty) session id echoed,
+/// TLS_CHACHA20_POLY1305_SHA256, no compression, and extensions selecting TLS 1.3 and x25519.
+pub fn server_hello(b: &[u8]) -> Option<[u8; 32]>
+    ensures { result ≡ specs.server_hello b.now }
+{
+    if b.len() < 40 {
+        return None;
+    }
+    if be16(b, 0) != 771 {
+        return None;
+    }
+    if same_bytes(&b[2..34], &HRR_RANDOM) {
+        return None;
+    }
+    if b[34] != 0 {
+        return None;
+    }
+    if be16(b, 35) != 4867 {
+        return None;
+    }
+    if b[37] != 0 {
+        return None;
+    }
+    if 40 + be16(b, 38) != b.len() {
+        return None;
+    }
+    match extensions(&b[40..b.len()]) {
+        None => None,
+        Some(exts) => server_key(&exts),
+    }
+}
+
+/// Whether an EncryptedExtensions body (RFC 8446 4.3.1) is a well-formed extension block. Its
+/// contents are not used.
+pub fn encrypted_extensions(b: &[u8]) -> bool
+    ensures { result ≡ specs.encrypted_extensions b.now }
+{
+    if b.len() < 2 {
+        return false;
+    }
+    if 2 + be16(b, 0) != b.len() {
+        return false;
+    }
+    match extensions(&b[2..b.len()]) {
+        None => false,
+        Some(_) => true,
+    }
+}
+
+/// The cert_data of each CertificateEntry in a certificate_list (RFC 8446 4.4.2), in order.
+pub fn cert_entries(b: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.cert_entries b.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut fuel = b.len();
+    while fuel > 0 {
+        if i == b.len() {
+            return Some(out);
+        }
+        if b.len() - i < 3 {
+            return None;
+        }
+        let c = be24(b, i);
+        if b.len() - i - 3 < c + 2 {
+            return None;
+        }
+        let e = be16(b, i + 3 + c);
+        if b.len() - i - 5 - c < e {
+            return None;
+        }
+        let mut cert = Vec::new();
+        cert.extend_from_bytes(&b[i + 3..i + 3 + c]);
+        out.push(cert);
+        i = i + 5 + c + e;
+        fuel -= 1;
+    }
+    if i == b.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// The certificates of a server's Certificate body (RFC 8446 4.4.2): an empty
+/// certificate_request_context, and at least one entry.
+pub fn certificate(b: &[u8]) -> Option<Vec<Vec<u8>>>
+    ensures { result ≡ specs.certificate b.now }
+{
+    if b.len() < 4 {
+        return None;
+    }
+    if b[0] != 0 {
+        return None;
+    }
+    if 4 + be24(b, 1) != b.len() {
+        return None;
+    }
+    match cert_entries(&b[4..b.len()]) {
+        None => None,
+        Some(list) => {
+            if list.len() == 0 {
+                None
+            } else {
+                Some(list)
+            }
+        }
+    }
+}
+
+/// The signature scheme and signature of a CertificateVerify body (RFC 8446 4.4.3).
+pub fn certificate_verify(b: &[u8]) -> Option<(usize, Vec<u8>)>
+    ensures { result ≡ specs.certificate_verify b.now }
+{
+    if b.len() < 4 {
+        return None;
+    }
+    if 4 + be16(b, 2) != b.len() {
+        return None;
+    }
+    let mut sig = Vec::new();
+    sig.extend_from_bytes(&b[4..b.len()]);
+    Some((be16(b, 0), sig))
+}
+
+/// What the server's CertificateVerify signs (RFC 8446 4.4.3): 64 spaces, the context string
+/// "TLS 1.3, server CertificateVerify", a zero byte, and the transcript hash.
+pub fn signed_content(hash: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.signed_content hash.now }
+{
+    let mut out = Vec::new();
+    let mut k = 0usize;
+    while k < 64 {
+        out.push(32);
+        k += 1;
+    }
+    out.extend_from_bytes(b"TLS 1.3, server CertificateVerify");
+    out.push(0);
+    out.extend_from_bytes(hash);
+    out
+}

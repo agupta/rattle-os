@@ -1,0 +1,209 @@
+-- Handshake messages of RFC 8446 (August 2018), section 4, as functions on byte lists. The
+-- presentation language (3.3, 3.4): numbers are big-endian; a vector <a..b> is a length field of
+-- as many bytes as b needs (1, 2 or 3), followed by that many bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.specs.Record use bytes_eq
+
+abbrev pub be16 : List ℕ → ℕ → ℕ
+be16 b i = get_or b i 0 * 256 + get_or b (i + 1) 0
+
+abbrev pub be24 : List ℕ → ℕ → ℕ
+be24 b i = get_or b i 0 * 65536 + get_or b (i + 1) 0 * 256 + get_or b (i + 2) 0
+
+abbrev pub u16_bytes : ℕ → List ℕ
+u16_bytes n = [ n / 256, n % 256 ]
+
+-- 4.2: struct { ExtensionType extension_type; opaque extension_data<0..2^16-1>; } Extension;
+abbrev pub ext : ℕ → List ℕ → List ℕ
+ext ty d = u16_bytes ty ++ u16_bytes (length d) ++ d
+
+-- ---- The ClientHello we send (4.1.2)
+
+-- server_name (0), RFC 6066 3: ServerNameList (2-byte length) of one ServerName: name_type
+-- host_name (0) and HostName<1..2^16-1>. Not sent for an empty name.
+abbrev pub ext_server_name : List ℕ → List ℕ
+ext_server_name name =
+    cond (ltb 0 (length name)) (ext 0 (u16_bytes (length name + 3) ++ [ 0 ] ++ u16_bytes (length name) ++ name)) []
+
+-- supported_versions (43), 4.2.1: ProtocolVersion versions<2..254> = [ 0x0304 ].
+abbrev pub ext_supported_versions : List ℕ
+ext_supported_versions = ext 43 [ 2, 3, 4 ]
+
+-- supported_groups (10), 4.2.7: NamedGroup named_group_list<2..2^16-1> = [ x25519 (0x001d) ].
+abbrev pub ext_supported_groups : List ℕ
+ext_supported_groups = ext 10 [ 0, 2, 0, 29 ]
+
+-- signature_algorithms (13), 4.2.3: SignatureScheme supported_signature_algorithms<2..2^16-2> =
+-- ecdsa_secp256r1_sha256 (0x0403), rsa_pss_rsae_sha256 (0x0804), ed25519 (0x0807),
+-- ecdsa_secp384r1_sha384 (0x0503), rsa_pss_rsae_sha384 (0x0805), rsa_pss_rsae_sha512 (0x0806),
+-- rsa_pkcs1_sha256 (0x0401), rsa_pkcs1_sha384 (0x0501), rsa_pkcs1_sha512 (0x0601). This crate
+-- checks no signature itself (the Verifier does), so the list says what a verifier may meet.
+abbrev pub ext_signature_algorithms : List ℕ
+ext_signature_algorithms = ext 13 [ 0, 18, 4, 3, 8, 4, 8, 7, 5, 3, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1 ]
+
+-- key_share (51), 4.2.8: KeyShareEntry client_shares<0..2^16-1> = [ { group x25519, key_exchange
+-- = our public key (32 bytes, RFC 7748) } ].
+abbrev pub ext_key_share : List ℕ → List ℕ
+ext_key_share public = ext 51 ([ 0, 36, 0, 29, 0, 32 ] ++ public)
+
+abbrev pub ch_extensions : List ℕ → List ℕ → List ℕ
+ch_extensions public name =
+    ext_server_name name ++ ext_supported_versions ++ ext_supported_groups ++ ext_signature_algorithms
+      ++ ext_key_share public
+
+-- 4.1.2:
+--    struct {
+--        ProtocolVersion legacy_version = 0x0303;    /* TLS v1.2 */
+--        Random random;
+--        opaque legacy_session_id<0..32>;            -- empty
+--        CipherSuite cipher_suites<2..2^16-2>;       -- [ TLS_CHACHA20_POLY1305_SHA256 = 0x1303 ]
+--        opaque legacy_compression_methods<1..2^8-1>; -- [ 0 ]
+--        Extension extensions<8..2^16-1>;
+--    } ClientHello;
+-- inside a Handshake (4): msg_type client_hello (1), uint24 length, body.
+abbrev pub client_hello : List ℕ → List ℕ → List ℕ → List ℕ
+client_hello random public name =
+    let exts = ch_extensions public name in
+    let body = [ 3, 3 ] ++ random ++ [ 0, 0, 2, 19, 3, 1, 0 ] ++ u16_bytes (length exts) ++ exts in
+    [ 1, 0 ] ++ u16_bytes (length body) ++ body
+
+-- ---- Parsing an extension block
+
+-- The extensions of b from byte i on, appended to acc; n bounds the number of steps (each
+-- extension takes at least 4 bytes, so length b steps are enough). Each extension is a type
+-- (2 bytes), a length (2 bytes) and that many bytes, which must fit in b.
+abbrev pub ext_walk : ℕ → ℕ → List ℕ → List (ℕ × List ℕ) → Option (List (ℕ × List ℕ))
+ext_walk zero i b acc = cond (eqb i (length b)) (Some acc) None
+ext_walk (suc n) i b acc =
+    cond (eqb i (length b)) (Some acc)
+      (cond (ltb (length b - i) 4) None
+        (cond (ltb (length b - i - 4) (be16 b (i + 2))) None
+          (ext_walk n (i + 4 + be16 b (i + 2)) b (acc ++ [ (be16 b i, take (be16 b (i + 2)) (drop (i + 4) b)) ]))))
+
+abbrev pub extensions : List ℕ → Option (List (ℕ × List ℕ))
+extensions b = ext_walk (length b) 0 b []
+
+-- ---- ServerHello (4.1.3)
+--    struct {
+--        ProtocolVersion legacy_version = 0x0303;    /* TLS v1.2 */
+--        Random random;
+--        opaque legacy_session_id_echo<0..32>;
+--        CipherSuite cipher_suite;
+--        uint8 legacy_compression_method = 0;
+--        Extension extensions<6..2^16-1>;
+--    } ServerHello;
+
+-- "the value of Random ... corresponding to HelloRetryRequest": SHA-256 of "HelloRetryRequest".
+-- We send no second ClientHello, so such a message is refused (the brief: abort on HRR).
+abbrev pub HRR_RANDOM : List ℕ
+HRR_RANDOM = [ 207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145,
+               194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156 ]
+
+-- supported_versions in a ServerHello, 4.2.1: ProtocolVersion selected_version = 0x0304 (772).
+abbrev pub version_ok : List ℕ → Bool
+version_ok d = eqb (length d) 2 && eqb (be16 d 0) 772
+
+-- key_share in a ServerHello, 4.2.8: KeyShareEntry server_share = { NamedGroup group = x25519
+-- (0x001d = 29); opaque key_exchange<1..2^16-1> } with a 32-byte key (RFC 7748, 4.2.8.2).
+abbrev pub key_ok : List ℕ → Option (List ℕ)
+key_ok d = cond (eqb (length d) 36 && eqb (be16 d 0) 29 && eqb (be16 d 2) 32) (Some (drop 4 d)) None
+
+-- The extensions of a ServerHello for us: supported_versions (43) and key_share (51), each
+-- once, in either order, and nothing else (4.1.3: only these and pre_shared_key may appear, and
+-- we offer no PSK).
+abbrev pub sh_pick : (ℕ × List ℕ) → (ℕ × List ℕ) → Option (List ℕ)
+sh_pick e0 e1 =
+    cond (eqb e0.0 43 && eqb e1.0 51 && version_ok e0.1) (key_ok e1.1)
+      (cond (eqb e0.0 51 && eqb e1.0 43 && version_ok e1.1) (key_ok e0.1) None)
+
+abbrev pub sh_key : List (ℕ × List ℕ) → Option (List ℕ)
+sh_key exts = cond (eqb (length exts) 2) (sh_pick (get_or exts 0 (0, [])) (get_or exts 1 (0, []))) None
+
+abbrev pub sh_exts : Option (List (ℕ × List ℕ)) → Option (List ℕ)
+sh_exts None = None
+sh_exts (Some exts) = sh_key exts
+
+-- The fixed part: legacy_version 0x0303 (771), random (bytes 2-33) not HRR's, session id echo
+-- empty as ours was (4.1.3: "A client which receives a legacy_session_id_echo field that does not
+-- match what it sent in the ClientHello MUST abort"), cipher_suite 0x1303 (4867), compression 0,
+-- and the extension block's length (bytes 38-39) covering exactly the rest.
+abbrev pub sh_fixed_ok : List ℕ → Bool
+sh_fixed_ok b =
+    leb 40 (length b) && eqb (be16 b 0) 771 && not (bytes_eq (take 32 (drop 2 b)) HRR_RANDOM)
+      && eqb (get_or b 34 0) 0 && eqb (be16 b 35) 4867 && eqb (get_or b 37 0) 0
+      && eqb (40 + be16 b 38) (length b)
+
+-- The server's X25519 public key, if the ServerHello is one we accept.
+abbrev pub server_hello : List ℕ → Option (List ℕ)
+server_hello b = cond (sh_fixed_ok b) (sh_exts (extensions (drop 40 b))) None
+
+-- ---- EncryptedExtensions (4.3.1): struct { Extension extensions<0..2^16-1>; }
+-- Accepted if it is a well-formed extension block; the contents are ignored.
+abbrev pub succeeded_list : Option (List (ℕ × List ℕ)) → Bool
+succeeded_list None = false
+succeeded_list (Some _) = true
+
+abbrev pub encrypted_extensions : List ℕ → Bool
+encrypted_extensions b = leb 2 (length b) && eqb (2 + be16 b 0) (length b) && succeeded_list (extensions (drop 2 b))
+
+-- ---- Certificate (4.4.2)
+--    struct {
+--        opaque cert_data<1..2^24-1>;
+--        Extension extensions<0..2^16-1>;
+--    } CertificateEntry;
+--    struct {
+--        opaque certificate_request_context<0..2^8-1>;
+--        CertificateEntry certificate_list<0..2^24-1>;
+--    } Certificate;
+-- The cert_data of each entry of the list in b from byte i on, after acc; n bounds the steps
+-- (each entry takes at least 5 bytes). Entry extensions are skipped.
+abbrev pub cert_walk : ℕ → ℕ → List ℕ → List (List ℕ) → Option (List (List ℕ))
+cert_walk zero i b acc = cond (eqb i (length b)) (Some acc) None
+cert_walk (suc n) i b acc =
+    cond (eqb i (length b)) (Some acc)
+      (cond (ltb (length b - i) 3) None
+        (cond (ltb (length b - i - 3) (be24 b i + 2)) None
+          (cond (ltb (length b - i - 5 - be24 b i) (be16 b (i + 3 + be24 b i))) None
+            (cert_walk n (i + 5 + be24 b i + be16 b (i + 3 + be24 b i)) b (acc ++ [ take (be24 b i) (drop (i + 3) b) ])))))
+
+abbrev pub cert_entries : List ℕ → Option (List (List ℕ))
+cert_entries b = cert_walk (length b) 0 b []
+
+abbrev pub nonempty : Option (List (List ℕ)) → Option (List (List ℕ))
+nonempty None = None
+nonempty (Some l) = cond (eqb (length l) 0) None (Some l)
+
+-- From a server, certificate_request_context is empty (4.4.2: "In the case of server
+-- authentication, this field SHALL be zero length"), and the list holds at least the server's
+-- own certificate.
+abbrev pub certificate : List ℕ → Option (List (List ℕ))
+certificate b =
+    cond (leb 4 (length b) && eqb (get_or b 0 0) 0 && eqb (4 + be24 b 1) (length b)) (nonempty (cert_entries (drop 4 b))) None
+
+-- ---- CertificateVerify (4.4.3): struct { SignatureScheme algorithm; opaque signature<0..2^16-1>; }
+abbrev pub certificate_verify : List ℕ → Option (ℕ × List ℕ)
+certificate_verify b = cond (leb 4 (length b) && eqb (4 + be16 b 2) (length b)) (Some (be16 b 0, drop 4 b)) None
+
+-- 4.4.3: the content that is covered under the signature: "The digital signature is then computed
+-- over the concatenation of: A string that consists of octet 32 (0x20) repeated 64 times; The
+-- context string [`TLS 1.3, server CertificateVerify`]; A single 0 byte which serves as the
+-- separator; The content to be signed [Transcript-Hash(Handshake Context, Certificate)]".
+abbrev pub cv_context : List ℕ
+cv_context = [ 84, 76, 83, 32, 49, 46, 51, 44, 32, 115, 101, 114, 118, 101, 114, 32, 67, 101, 114,
+               116, 105, 102, 105, 99, 97, 116, 101, 86, 101, 114, 105, 102, 121 ]
+
+abbrev pub signed_content : List ℕ → List ℕ
+signed_content hash = replicate 64 32 ++ cv_context ++ [ 0 ] ++ hash
