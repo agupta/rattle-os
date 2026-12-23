@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""An independent model of html's page(): Python's html.parser for the tokens, and the rules of
+README.md for the document, printed in doc's text format. Written from the README's rules, not
+from the Rattle code or specs. Usage: model.py PAGE.html BASE_URL  (prints the document's text)."""
+
+import sys
+from html.parser import HTMLParser
+from urllib.parse import urljoin
+
+WS = b"\t\n\x0c\r "
+BREAK = set("""address article aside blockquote body br caption center dd details dialog dir div dl dt
+fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html li main menu nav
+ol p pre section summary table tbody td tfoot th thead title tr ul""".split())
+
+# Characters outside ASCII with an obvious ASCII form; every other one becomes "?".
+TABLE = {0xA0: " ", 0x202F: " ", 0x2032: "'", 0x2033: '"', 0x2212: "-", 0x2026: "...",
+         0x2022: "*", 0xB7: "*", 0xA9: "(c)", 0xAE: "(R)", 0x2122: "(TM)", 0xAB: "<<",
+         0xBB: ">>", 0xD7: "x", 0x200B: "", 0xFEFF: "", 0xAD: ""}
+for c in range(0x2000, 0x200B):
+    TABLE[c] = " "
+for c in (0x2018, 0x2019, 0x201A, 0x201B):
+    TABLE[c] = "'"
+for c in (0x201C, 0x201D, 0x201E):
+    TABLE[c] = '"'
+for c in range(0x2010, 0x2016):
+    TABLE[c] = "-"
+
+
+def to_ascii(text):
+    out = []
+    for ch in text:
+        o = ord(ch)
+        out.append(ch if o < 128 else TABLE.get(o, "?"))
+    return "".join(out).encode("ascii")
+
+
+def words(b):
+    ws, w = [], b""
+    for c in b:
+        if c in WS:
+            if w:
+                ws.append(w)
+            w = b""
+        else:
+            w += bytes([c])
+    if w:
+        ws.append(w)
+    return ws
+
+
+def link_target(base, href):
+    h = href.encode("utf-8", "surrogateescape")
+    h = bytes(c for c in h if c not in b"\t\n\r")
+    while h and h[0] <= 32:
+        h = h[1:]
+    while h and h[-1] <= 32:
+        h = h[:-1]
+    t = urljoin(base, h.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
+    return b"".join(bytes([c]) if 33 <= c <= 126 else b"%%%02X" % c for c in t)
+
+
+def guard(line):
+    if line.startswith((b"```", b"# ", b"## ", b"- ", b"=> ")):
+        return b" " + line
+    return line
+
+
+def pre_lines(buf):
+    if buf.startswith(b"\n"):
+        buf = buf[1:]
+    out = []
+    for line in buf.split(b"\n"):
+        e = line.replace(b"\t", b"    ").replace(b"\r", b" ")
+        out.append(b" " + e if e.startswith(b"```") else e)
+    return out
+
+
+class Model(HTMLParser):
+    def __init__(self, base):
+        super().__init__(convert_charrefs=True)
+        self.base = base
+        self.blocks, self.links, self.lines, self.words, self.word = [], [], [], [], b""
+        self.kind, self.pre, self.prebuf = 0, False, b""
+        self.head = self.title = self.in_a = False
+        self.target, self.label = b"", b""
+        self.cdata = False
+
+    # The self-closing slash means nothing in HTML: <br/> is one start tag.
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+    def cut(self):
+        if self.word:
+            self.words.append(self.word)
+        self.word = b""
+
+    def end_line(self):
+        self.cut()
+        if self.words:
+            self.lines.append(self.words)
+        self.words = []
+
+    def flush(self):
+        made = []
+        if self.pre:
+            if self.prebuf:
+                made.append(("pre", pre_lines(self.prebuf)))
+        else:
+            self.end_line()
+            if self.lines:
+                flat = b" ".join(w for ws in self.lines for w in ws)
+                if self.kind == 1:
+                    made.append(("h1", flat))
+                elif self.kind == 2:
+                    made.append(("h2", flat))
+                elif self.kind == 3:
+                    made.append(("li", flat))
+                else:
+                    made.append(("p", [guard(b" ".join(ws)) for ws in self.lines]))
+        self.blocks += made + self.links
+        self.links, self.lines, self.words, self.word = [], [], [], b""
+        self.pre, self.prebuf = False, b""
+        if self.in_a:
+            self.label += b" "
+
+    def line_break(self):
+        if self.pre:
+            self.prebuf += b"\n"
+        else:
+            self.end_line()
+        if self.in_a:
+            self.label += b" "
+
+    def close_link(self):
+        if self.in_a:
+            self.links.append(("link", self.target, b" ".join(words(self.label))))
+            self.in_a, self.target, self.label = False, b"", b""
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style"):
+            self.cdata = True
+            return
+        if tag == "a":
+            self.close_link()
+            hrefs = [v for (k, v) in attrs if k == "href"]
+            if hrefs:
+                self.in_a, self.target, self.label = True, link_target(self.base, hrefs[0] or ""), b""
+        elif tag == "br":
+            self.line_break()
+        elif tag in BREAK:
+            self.flush()
+            self.kind = {"h1": 1, "h2": 2, "h3": 2, "h4": 2, "h5": 2, "h6": 2, "li": 3, "title": 1}.get(tag, 0)
+            if tag == "head":
+                self.head = True
+            elif tag == "body":
+                self.head = False
+            elif tag == "title":
+                self.title = True
+            elif tag == "pre":
+                self.pre = True
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.cdata = False
+            return
+        if tag == "a":
+            self.close_link()
+        elif tag == "br":
+            self.line_break()
+        elif tag in BREAK:
+            self.flush()
+            self.kind = 0
+            if tag == "head":
+                self.head = False
+            elif tag == "title":
+                self.title = False
+
+    def handle_data(self, data):
+        if self.cdata or (self.head and not self.title):
+            return
+        a = to_ascii(data)
+        if self.pre:
+            self.prebuf += a
+        else:
+            for c in a:
+                if c in WS:
+                    self.cut()
+                else:
+                    self.word += bytes([c])
+        if self.in_a:
+            self.label += a
+
+    def document(self):
+        self.close()
+        self.close_link()
+        self.flush()
+        return self.blocks
+
+
+def render(blocks):
+    out = b""
+    for b in blocks:
+        if b[0] == "h1":
+            out += b"# " + b[1] + b"\n\n"
+        elif b[0] == "h2":
+            out += b"## " + b[1] + b"\n\n"
+        elif b[0] == "li":
+            out += b"- " + b[1] + b"\n\n"
+        elif b[0] == "p":
+            out += b"".join(l + b"\n" for l in b[1]) + b"\n"
+        elif b[0] == "pre":
+            out += b"```\n" + b"".join(l + b"\n" for l in b[1]) + b"```\n\n"
+        else:
+            out += b"=> " + b[1] + (b" " + b[2] if b[2] else b"") + b"\n\n"
+    return out
+
+
+def page(html_bytes, base):
+    m = Model(base)
+    m.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    return render(m.document())
+
+
+if __name__ == "__main__":
+    sys.stdout.buffer.write(page(open(sys.argv[1], "rb").read(), sys.argv[2]))
