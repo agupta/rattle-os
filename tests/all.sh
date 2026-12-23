@@ -16,6 +16,13 @@ t multi 0 'hello from;memory ok;threads ok;preempt: 60 turns' \
     build/hello.elf build/memory.elf build/threads.elf build/preempt.elf
 t multi_fault 139 'threads ok;(build/threads.elf) exited with status 0;(build/hello.elf) exited with status 0' \
     build/fault_null.elf build/threads.elf build/hello.elf
+# demand-zero paging, all at -m 256M
+t bigbss 0 'bigbss ok' build/bigbss.elf
+t mmap2g 0 'mmap2g ok' build/mmap2g.elf
+t oom 137 'touching 1 GiB;out of memory: process 2 (build/oom.elf) killed;survivor ok;(build/survivor.elf) exited with status 0' \
+    build/survivor.elf build/oom.elf
+SMP=4 t smp4_shoot 0 'CPU 1 up;dropping now;shoot ok' build/shoot.elf
+SMP=4 t smp4_shoot_unmap 139 'CPU 1 up;unmapping now;vector 14 (#PF)' build/shoot_unmap.elf
 # the same on several CPUs
 SMP=2 t smp2_threads 0 'CPU 1 up;counter 18000, lock waits that slept;threads ok' build/threads.elf
 SMP=4 t smp4_multi 0 'CPU 3 up;hello from;memory ok;threads ok;preempt: 60 turns' \

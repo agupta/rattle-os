@@ -20,7 +20,7 @@ The short version:
   XCR0, and AVX-512 too for programs built with `--processor x86-64-v4+...`.
 - Every executable has a **256 MiB `.bss` by default** (the table space), and
   the heap and stack assume **memory is committed lazily**, as on Linux. See
-  "Memory use" below: this matters a lot for a kernel without demand paging.
+  "Memory use" below. The nucleus therefore pages on demand (`docs/MEMORY.md`).
 
 ## The executable
 
@@ -192,7 +192,8 @@ programs use, and logs any other.
 ### What the nucleus implements
 
 `write`, `writev`, `pwritev2` (at the cursor only), on descriptors 1 and 2,
-to the serial port; `mmap`, `munmap`, `mremap`, `madvise`; `rt_sigaction` and
+to the serial port; `mmap`, `munmap`, `mremap`, `madvise` (reservations
+backed on first touch, `docs/MEMORY.md`); `rt_sigaction` and
 `rt_sigprocmask` (accepted, no signal is ever delivered; the probe works);
 `getrlimit` (stack: 8 MiB); `sysinfo`; `sched_yield`; `nanosleep`; `futex`
 (wait with timeout, wake); `clone` (exactly flags `0x50f00`); `exit`;
@@ -248,12 +249,10 @@ without demand paging can run real Rattle programs:
   mapped, freed large blocks of up to 64 MiB kept for reuse (up to 880 MiB),
   "with huge pages, one touched byte may take 2 MiB".
 
-The nucleus allocates every mapping and the whole `memsz` eagerly from
-physical memory, zeroed and physically contiguous. A default Rattle
-executable therefore needs more than 256 MiB of contiguous RAM to load, and
-its heap's habits would use far more RAM than on Linux. Options are in the
-report; the most direct is demand-zero paging in the nucleus (one shared page
-table, still ring 0, regions backed on first touch).
+The nucleus first allocated every mapping eagerly, so a default executable
+could not even load in 256 MiB. It now reserves address space and gives a
+page a zeroed frame on first touch, as Linux does; `docs/MEMORY.md`
+describes how, and `tests/bigbss.c` loads a 256 MiB `.bss` at `-m 256M`.
 
 ## Process model
 

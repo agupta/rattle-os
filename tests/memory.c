@@ -59,8 +59,11 @@ int main(u64 *sp) {
 
     /* refusals */
     CHECK(sys6(9, 0, 4096, 3, 0x02, 3, 0) == -22);   /* file mappings */
-    CHECK(sys6(9, 0, 1L << 40, 3, 0x22, -1, 0) == -12);
-    CHECK(sys6(25, (i64)v, 16L << 20, 1L << 40, 1, 0, 0) == -12);
+    CHECK(sys6(9, 0, 1L << 48, 3, 0x22, -1, 0) == -12);    /* more than the address space */
+    CHECK(sys6(25, (i64)v, 16L << 20, 1L << 48, 1, 0, 0) == -12);
+    u8 *tera = map(1UL << 40, 0);                            /* reserved, not backed */
+    CHECK(tera && tera[(1UL << 40) - 1] == 0);
+    CHECK(sys(11, tera, 1UL << 40, 0) == 0);
     CHECK(sys6(25, 0x1000, 4096, 8192, 1, 0, 0) == -14);   /* not this process's memory */
 
     /* memory goes back: map and unmap 64 MiB eight times */

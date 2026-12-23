@@ -13,6 +13,7 @@
 
 .section .bss
 .align 4096
+.globl pml4
 pml4: .skip 4096
 pdpt: .skip 4096
 pd:   .skip 4 * 4096              /* 4 GiB in 2 MiB pages */

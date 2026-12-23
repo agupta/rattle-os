@@ -1,6 +1,6 @@
 /* Nucleus: the unverified trusted base. It boots, loads static-PIE x86-64
  * ELF programs (the format Rattle emits) from multiboot modules, runs
- * their threads preemptively on one core and answers the Linux system
+ * their threads preemptively on all cores and answers the Linux system
  * calls that Rattle's runtime makes (docs/RUNTIME_ABI.md).
  * Keep it small: every line here is outside the proofs. */
 typedef unsigned char u8;
@@ -69,17 +69,37 @@ static int live_procs;
 static u64 next_tid = 1, exit_status, xsave_bytes;
 
 /* Per CPU, found through GS: boot.S reads the first two words. */
-static struct cpu { u64 scratch, stack; int id, cur; } cpus[NCPU];
+static struct cpu { u64 scratch, stack; int id, task, up, apic; volatile u64 seen; } cpus[NCPU];
 static inline int this_cpu(void) { int c; __asm__ volatile("mov %%gs:16, %0" : "=r"(c)); return c; }
-#define cur (cpus[this_cpu()].cur)
+#define cur (cpus[this_cpu()].task)  /* the task this CPU runs */
 u8 kstacks[NCPU][16384] __attribute__((aligned(16)));
 static u8 exstacks[NCPU][4096] __attribute__((aligned(16)));
 static u8 dfstacks[NCPU][4096] __attribute__((aligned(16)));
 volatile int ncpu = 1;
 
-/* One lock for the whole nucleus, held from entry to IRETQ. */
+#define LAPIC(r) (*(volatile u32 *)(0xFEE00000UL + (r)))
+#define TIMER_VECTOR 40
+#define SHOOT_VECTOR 41               /* flush your TLB */
+#define WAKE_VECTOR 42                /* an idle CPU has work */
+
+/* TLB shootdown: whoever changes the shared page tables bumps tlb_gen and
+ * waits until every running CPU has flushed and recorded that generation. */
+static volatile u64 tlb_gen;
+static void flush(void) {
+    u64 g = tlb_gen, c3;
+    __asm__ volatile("mov %%cr3, %0; mov %0, %%cr3" : "=r"(c3) : : "memory");
+    cpus[this_cpu()].seen = g;
+}
+
+/* One lock for the whole nucleus, held from entry to IRETQ. A CPU waiting
+ * for it has interrupts off, so it answers shootdowns here. */
 static volatile int big;
-static void lock(void) { while (__atomic_exchange_n(&big, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("pause"); }
+static void lock(void) {
+    while (__atomic_exchange_n(&big, 1, __ATOMIC_ACQUIRE)) {
+        if (cpus[this_cpu()].seen != tlb_gen) flush();
+        __asm__ volatile("pause");
+    }
+}
 static void unlock(void) { __atomic_store_n(&big, 0, __ATOMIC_RELEASE); }
 
 static void xsave(int t) { __asm__ volatile("xsave64 %0" : "+m"(xstate[t]) : "a"(~0u), "d"(~0u)); }
@@ -104,39 +124,129 @@ static void rtc_init(void) {
     boot_unix = days * 86400 + v[2] * 3600 + v[1] * 60 + v[0];
 }
 
-/* ---- physical pages: one owner byte per 4 KiB page, identity mapped ---- */
-#define MAXPAGES (1UL << 20)          /* boot.S maps 4 GiB */
-#define NUCLEUS 0xFF
-static u8 owner[MAXPAGES];            /* 0 free, NUCLEUS, or a process id */
-static u64 npages;
-static u64 free_pages(void) { u64 n = 0; for (u64 i = 0; i < npages; i++) n += !owner[i]; return n; }
+/* ---- memory ----
+ * Frames: one byte each, identity-mapped below 4 GiB with the nucleus, its
+ * page tables and the LAPIC. Programs share one virtual range above that,
+ * [VBASE, VTOP), made of reservations whose pages get a zeroed frame when
+ * first touched (docs/MEMORY.md). */
+#define MAXPAGES (1UL << 20)          /* boot.S identity-maps 4 GiB */
+#define VBASE (1UL << 40)
+#define VTOP (127UL << 40)
+#define NRES 4096
+static u8 used[MAXPAGES];             /* 1: in use, or not RAM */
+static u64 npages, nfree, cursor;
+static struct res { u64 start, end; int proc; } res[NRES];  /* sorted, disjoint */
+static int nres;
+extern u64 pml4[];
 
-/* n pages aligned to `align` pages, lowest first or (for stacks) highest
- * first, zeroed. 0 if there is no such run. */
-static u64 alloc(u64 n, u64 align, int top, int who) {
-    if (!n || n > npages) return 0;
-    i64 i = top ? (i64)((npages - n) / align * align) : 0;
-    while (i >= 0 && (u64)i + n <= npages) {
-        u64 j = i;
-        while (j < (u64)i + n && !owner[j]) j++;
-        if (j == (u64)i + n) {
-            memset(owner + i, who, n);
-            memset((void *)(i << 12), 0, n << 12);
-            return (u64)i << 12;
+static u64 frame(void) {              /* a zeroed frame, or 0 */
+    for (u64 k = 0; nfree && k < npages; k++, cursor = (cursor + 1) % npages)
+        if (!used[cursor]) {
+            used[cursor] = 1;
+            nfree--;
+            return (u64)memset((void *)(cursor << 12), 0, 4096);
         }
-        if (top) { if (j < n) return 0; i = (i64)((j - n) / align * align); }
-        else i = (i64)((j + align) / align * align);
+    return 0;
+}
+
+static struct res *find(u64 a) {      /* the reservation holding a, or 0 */
+    int lo = 0, hi = nres;
+    while (lo < hi) { int m = (lo + hi) / 2; if (res[m].end <= a) lo = m + 1; else hi = m; }
+    return lo < nres && res[lo].start <= a ? &res[lo] : 0;
+}
+static int insert(int i, u64 start, u64 end, int p) {
+    if (nres == NRES) return 0;
+    for (int j = nres++; j > i; j--) res[j] = res[j - 1];
+    res[i] = (struct res){ start, end, p };
+    return 1;
+}
+/* Reserve len bytes aligned to `align` (a power of two), as low as possible,
+ * or as high as possible for stacks. 0 if there is no room. */
+static u64 reserve(u64 len, u64 align, int top, int p) {
+    len = (len + 4095) & ~4095UL;
+    if (!len || len > VTOP - VBASE) return 0;
+    for (int k = 0; k <= nres; k++) {
+        int i = top ? nres - k : k;   /* try the gap below res[i] */
+        u64 lo = i ? res[i - 1].end : VBASE, hi = i < nres ? res[i].start : VTOP;
+        u64 at = top ? (hi - len) & -align : (lo + align - 1) & -align;
+        if (hi - lo >= len && at >= lo && at + len <= hi) return insert(i, at, at + len, p) ? at : 0;
     }
     return 0;
 }
-static void release(u64 a, u64 len, int who) {
-    for (u64 p = a >> 12; p < (a + len + 4095) >> 12 && p < npages; p++)
-        if (owner[p] == who) owner[p] = 0;
+
+/* The page-table entry for va, making tables on the way if `make`; 0 if
+ * there is none (then `gap` is the span the missing table covers) or
+ * memory ran out. */
+static u64 gap;
+static u64 *walk(u64 va, int make) {
+    u64 *t = pml4;
+    for (int sh = 39; sh > 12; sh -= 9) {
+        u64 *e = &t[(va >> sh) & 511];
+        if (!(*e & 1)) {
+            gap = 1UL << sh;
+            if (!make || !(*e = frame())) return 0;
+            *e |= 3;
+        }
+        t = (u64 *)(*e & ~0xFFFUL);
+    }
+    return &t[(va >> 12) & 511];
 }
-static int owns(u64 a, u64 len, int who) {
-    for (u64 p = a >> 12; p < (a + len + 4095) >> 12; p++)
-        if (p >= npages || owner[p] != who) return 0;
-    return 1;
+
+static void shootdown(void) {
+    int me = this_cpu(), others = 0;
+    tlb_gen++;
+    flush();
+    for (int c = 0; c < NCPU; c++) others |= c != me && cpus[c].up;
+    if (!others) return;
+    LAPIC(0x310) = 0;
+    LAPIC(0x300) = 0xC4000 | SHOOT_VECTOR;    /* to all but me */
+    while (LAPIC(0x300) & 0x1000) {}
+    for (int c = 0; c < NCPU; c++)
+        while (c != me && cpus[c].up && cpus[c].seen != tlb_gen) __asm__ volatile("pause");
+}
+
+/* Free the frames mapped in [a, b); 1 if there were any. */
+static int drop(u64 a, u64 b) {
+    int any = 0;
+    while (a < b) {
+        u64 *e = walk(a, 0);
+        if (!e) { a = (a | (gap - 1)) + 1; continue; }
+        if (*e & 1) { used[*e >> 12] = 0; nfree++; *e = 0; any = 1; }
+        a += 4096;
+    }
+    return any;
+}
+
+/* Free process p's frames in [a, b), and its reservations there if `remove`. */
+static void cut(u64 a, u64 b, int p, int remove) {
+    int any = 0;
+    for (int i = 0; i < nres; i++) {
+        struct res *r = &res[i];
+        if (r->proc != p || r->end <= a || r->start >= b) continue;
+        u64 s = a > r->start ? a : r->start, e = b < r->end ? b : r->end;
+        any |= drop(s, e);
+        if (!remove) continue;
+        if (s > r->start && e < r->end) { if (insert(i + 1, e, r->end, p)) { res[i].end = s; i++; } }
+        else if (s > r->start) r->end = s;
+        else if (e < r->end) r->start = e;
+        else { for (int j = i + 1; j < nres; j++) res[j - 1] = res[j]; nres--; i--; }
+    }
+    if (any) shootdown();
+}
+
+/* Give each page of [a, a + n) a frame, for process p: 0, or -EFAULT if a
+ * page is in none of p's reservations, or -ENOMEM. */
+static i64 back(u64 a, u64 n, int p) {
+    if (!n) return 0;
+    if (a + n < a) return -14;
+    for (u64 v = a & ~4095UL; v < a + n; v += 4096) {
+        struct res *r = find(v);
+        if (!r || r->proc != p) return -14;
+        u64 *e = walk(v, 1);
+        if (!e || (!(*e & 1) && !(*e = frame()))) return -12;
+        *e |= 3;
+    }
+    return 0;
 }
 
 extern u8 _end[];
@@ -147,17 +257,18 @@ static void mem_init(u32 *mbi) {
         u32 *m = (u32 *)(u64)mbi[6] + 4 * i;
         if (m[1] > reserved) reserved = m[1];
     }
-    memset(owner, NUCLEUS, MAXPAGES);
+    memset(used, 1, MAXPAGES);
     for (u8 *e = (u8 *)(u64)mbi[12]; e < (u8 *)(u64)(mbi[12] + mbi[11]); e += *(u32 *)e + 4) {
         u64 base = *(u64 *)(e + 4), len = *(u64 *)(e + 12);
         if (*(u32 *)(e + 20) != 1) continue;
         for (u64 p = (base + 4095) >> 12; p < (base + len) >> 12 && p < MAXPAGES; p++) {
-            owner[p] = 0;
+            used[p] = 0;
             if (p + 1 > npages) npages = p + 1;
         }
     }
-    memset(owner, NUCLEUS, (reserved + 4095) >> 12);
-    puts("[nucleus] memory: "); putn(free_pages() >> 8); puts(" MiB free of ");
+    memset(used, 1, (reserved + 4095) >> 12);
+    for (u64 p = 0; p < npages; p++) nfree += !used[p];
+    puts("[nucleus] memory: "); putn(nfree >> 8); puts(" MiB free of ");
     putn(npages >> 8); puts(" MiB\n");
 }
 
@@ -194,19 +305,23 @@ static void load(const u8 *img, const char *name) {
         if (ph[i].vaddr + ph[i].memsz > span) span = ph[i].vaddr + ph[i].memsz;
         if (ph[i].align > align) align = ph[i].align;
     }
-    u64 base = alloc((span + 4095) >> 12, align >> 12, 0, pid);
-    u64 stack = alloc(STACK_BYTES >> 12, 1, 1, pid);
-    int t = base && stack ? new_task(pid) : 0;
-    if (!t) { release(0, npages << 12, pid); procs[pid].threads = 0; puts(": out of memory\n"); return; }
+    /* Only the file's bytes and the start-up stack get frames now. */
+    u64 len = 0;
+    while (name[len]) len++;
+    u64 base = reserve(span, align, 0, pid), stack = reserve(STACK_BYTES, 4096, 1, pid);
+    char *s = (char *)(stack + STACK_BYTES - 8 - 2 * (len + 1));
+    u64 low = ((u64)s & ~15UL) - 64;
+    int ok = base && stack && !back(low, stack + STACK_BYTES - low, pid);
+    for (int i = 0; i < e->phnum; i++)
+        ok = ok && (ph[i].type != 1 || !back(base + ph[i].vaddr, ph[i].filesz, pid));
+    int t = ok ? new_task(pid) : 0;
+    if (!t) { cut(VBASE, VTOP, pid, 1); procs[pid].threads = 0; puts(": out of memory\n"); return; }
     for (int i = 0; i < e->phnum; i++)
         if (ph[i].type == 1) memcpy((void *)(base + ph[i].vaddr), img + ph[i].offset, ph[i].filesz);
 
     /* The stack as Linux lays it out. Rattle's start code finds the top
      * of the stack from the end of the path, which follows the last
      * argument string when there are no environment variables. */
-    u64 len = 0;
-    while (name[len]) len++;
-    char *s = (char *)(stack + STACK_BYTES - 8 - 2 * (len + 1));
     memcpy(s, name, len + 1);                   /* argv[0] */
     memcpy(s + len + 1, name, len + 1);         /* the path */
     u64 *sp = (u64 *)((u64)s & ~15UL);
@@ -228,7 +343,7 @@ static void load(const u8 *img, const char *name) {
 static void reap(int pid) {
     for (int t = NCPU; t < NTASK; t++)
         if (tasks[t].proc == pid && tasks[t].state == DYING) return;
-    release(0, npages << 12, pid);
+    cut(VBASE, VTOP, pid, 1);
 }
 
 static void end_process(int pid, u64 status) {
@@ -281,6 +396,8 @@ static int dying(struct frame *f) {
 
 void begin(struct frame *f) {
     lock();
+    flush();                          /* from now on this CPU takes part in shootdowns */
+    cpus[this_cpu()].up = 1;
     cur = this_cpu();
     tasks[cur].state = RUNNING;
     *f = tasks[cur].f;
@@ -315,14 +432,40 @@ static void fault(struct frame *f) {
     schedule(f);
 }
 
-#define LAPIC(r) (*(volatile u32 *)(0xFEE00000UL + (r)))
-#define TIMER_VECTOR 40
+static void oom(struct frame *f) {
+    int p = tasks[cur].proc;
+    puts("[nucleus] out of memory: process "); putn(p); puts(" ("); puts(procs[p].name);
+    puts(") killed\n");
+    end_process(p, 137);              /* as SIGKILL */
+    schedule(f);
+}
+
+/* Wake idle CPUs if some task is ready. */
+static void kick(void) {
+    int ready = 0;
+    for (int t = NCPU; t < NTASK; t++) ready |= tasks[t].state == READY;
+    for (int c = 0; ready && c < NCPU; c++)
+        if (c != this_cpu() && cpus[c].up && cpus[c].task < NCPU) {
+            LAPIC(0x310) = (u32)cpus[c].apic << 24;
+            LAPIC(0x300) = 0x4000 | WAKE_VECTOR;
+            while (LAPIC(0x300) & 0x1000) {}
+        }
+}
 
 void trap(struct frame *f) {
-    /* a fault in the nucleus may hold the lock: report it without */
+    /* The nucleus backs program buffers before it uses them, so a fault in
+     * the nucleus is a bug; it may hold the lock, so report it without. */
     if (f->vec < 32 && (f->rip >= 0x100000 && f->rip < (u64)_end)) fault(f);
+    if (f->vec == SHOOT_VECTOR) { flush(); LAPIC(0xB0) = 0; return; }
     lock();
     if (dying(f)) { unlock(); return; }
+    if (f->vec == 14 && !(f->err & 1) && cur >= NCPU) {  /* first touch of a reserved page? */
+        u64 cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        i64 r = back(cr2, 1, tasks[cur].proc);
+        if (r == -12) oom(f);
+        if (r != -14) { unlock(); return; }
+    }
     if (f->vec < 32) fault(f);
     else if (f->vec == 32) {          /* PIT, boot CPU only: the clock and timeouts */
         ticks++;
@@ -330,10 +473,11 @@ void trap(struct frame *f) {
         for (int t = NCPU; t < NTASK; t++)
             if (tasks[t].state == BLOCKED && tasks[t].deadline && tasks[t].deadline <= now_ns())
                 tasks[t].state = READY;   /* f.rax was set to the timeout result when it blocked */
+        kick();
         if (cur < NCPU || ticks % QUANTUM == 0) schedule(f);
-    } else if (f->vec == TIMER_VECTOR) {  /* LAPIC timer on the other CPUs: one time slice */
-        LAPIC(0xB0) = 0;
-        schedule(f);
+    } else if (f->vec == TIMER_VECTOR || f->vec == WAKE_VECTOR) {
+        LAPIC(0xB0) = 0;              /* a time slice ended on another CPU, or it was woken */
+        if (f->vec == TIMER_VECTOR || cur < NCPU) schedule(f);
     }                                 /* anything else is spurious */
     unlock();
 }
@@ -367,78 +511,94 @@ static i64 block(struct frame *f, u64 addr, u64 ns, i64 timeout_result) {
 }
 static u64 timespec_ns(const u64 *ts) { return ts[0] * 1000000000UL + ts[1]; }
 
+/* Every buffer a call uses is backed first, so the nucleus never faults on
+ * program memory: a bad pointer is -EFAULT and running out of memory ends
+ * the process. */
+#define TOUCH(a, n) do { i64 e_ = back((u64)(a), (u64)(n), p); \
+    if (e_ == -ENOMEM) { oom(f); return NORET; } if (e_) return e_; } while (0)
+
 static i64 sys(struct frame *f) {
     u64 nr = f->rax, a1 = f->rdi, a2 = f->rsi, a3 = f->rdx, a4 = f->r10;
     int p = tasks[cur].proc;
     switch (nr) {
     case 1:                           /* write */
+        TOUCH(a2, a3);
         return write_out(a1, (const char *)a2, a3);
     case 20:                          /* writev */
     case 328: {                       /* pwritev2: only at the cursor (offset -1) */
         if (nr == 328 && a4 != ~0UL) return -ESPIPE;
         i64 n = 0;
+        TOUCH(a2, 16 * a3);
         for (u64 i = 0; i < a3; i++) {
             const u64 *iov = (const u64 *)a2 + 2 * i;
+            TOUCH(iov[0], iov[1]);
             i64 r = write_out(a1, (const char *)iov[0], iov[1]);
             if (r < 0) return r;
             n += r;
         }
         return n;
     }
-    case 9: {                         /* mmap: private anonymous only */
-        u64 n = (a2 + 4095) >> 12;
+    case 9: {                         /* mmap: private anonymous only, reserved not backed */
         if ((f->r10 & 0x33) != 0x22 || !a2) return -EINVAL;
-        /* Like Linux 6.7+, a multiple of 2 MiB starts on a 2 MiB boundary;
-         * stacks come from the top of memory, below which Linux's mremap
-         * routine in the runtime expects mappings. */
-        u64 a = alloc(n, n % 512 ? 1 : 512, (f->r10 & 0x20000) != 0, p);
+        /* Like Linux 6.7+, a multiple of 2 MiB starts on a 2 MiB boundary.
+         * Stacks come from the top: the runtime's mremap routine expects
+         * other mappings below the stack, as on Linux. */
+        u64 a = reserve(a2, a2 % (2UL << 20) ? 4096 : 2UL << 20, (f->r10 & 0x20000) != 0, p);
         return a ? (i64)a : -ENOMEM;
     }
     case 11:                          /* munmap */
-        if (a1 & 4095) return -EINVAL;
-        release(a1, a2, p);
+        if ((a1 & 4095) || a1 + a2 < a1) return -EINVAL;
+        cut(a1, (a1 + a2 + 4095) & ~4095UL, p, 1);
         return 0;
-    case 25: {                        /* mremap */
+    case 25: {                        /* mremap: within one reservation, as Linux wants one mapping */
         u64 old = (a2 + 4095) & ~4095UL, new = (a3 + 4095) & ~4095UL;
         if ((a1 & 4095) || !new || (f->r10 & ~1UL)) return -EINVAL;
-        if (!owns(a1, old, p)) return -EFAULT;
-        if (new <= old) { release(a1 + new, old - new, p); return (i64)a1; }
-        u64 end = (a1 + old) >> 12, n = (new - old) >> 12, k = 0;
-        while (k < n && end + k < npages && !owner[end + k]) k++;
-        if (k == n) {                 /* grow in place */
-            memset(owner + end, p, n);
-            memset((void *)(a1 + old), 0, new - old);
+        struct res *r = find(a1);
+        if (!r || r->proc != p || a1 + old > r->end) return -EFAULT;
+        if (new <= old) { cut(a1 + new, a1 + old, p, 1); return (i64)a1; }
+        if (r->end == a1 + old && (r + 1 == res + nres ? VTOP : r[1].start) >= a1 + new) {
+            r->end = a1 + new;        /* grow in place: the new pages are untouched */
             return (i64)a1;
         }
         if (!(f->r10 & 1)) return -ENOMEM;
-        u64 a = alloc(new >> 12, new % (2UL << 20) ? 1 : 512, 0, p);
-        if (!a) return -ENOMEM;
-        memcpy((void *)a, (void *)a1, old);
-        release(a1, old, p);
-        return (i64)a;
+        u64 to = reserve(new, new % (2UL << 20) ? 4096 : 2UL << 20, 0, p);
+        if (!to) return -ENOMEM;
+        for (u64 v = a1; v < a1 + old; v += 4096) {   /* move the frames, not the bytes */
+            u64 *e = walk(v, 0), *d;
+            if (!e) { v = (v | (gap - 1)) - 4095; continue; }
+            if (!(*e & 1)) continue;
+            if (!(d = walk(to + (v - a1), 1))) { oom(f); return NORET; }
+            *d = *e;
+            *e = 0;
+        }
+        shootdown();
+        cut(a1, a1 + old, p, 1);
+        return (i64)to;
     }
-    case 28:                          /* madvise: DONTNEED reads back zeros */
-        if (a3 == 4 && owns(a1, a2, p)) memset((void *)a1, 0, (a2 + 4095) & ~4095UL);
+    case 28:                          /* madvise: DONTNEED gives the frames back */
+        if (a3 == 4) cut(a1, (a1 + a2 + 4095) & ~4095UL, p, 0);
         return 0;
     case 13:                          /* rt_sigaction: no signal is ever delivered */
-        if (a3) memset((void *)a3, 0, 32);
+        if (a3) { TOUCH(a3, 32); memset((void *)a3, 0, 32); }
         return 0;
     case 14:                          /* rt_sigprocmask */
         if (f->r10 != 8) return -EINVAL;
-        if (a2 && !owns(a2, 8, p)) return -EFAULT;  /* the start code probes the stack so */
+        if (a2) TOUCH(a2, 8);         /* the start code probes the stack so */
         if (a2 && a1 > 2) return -EINVAL;
-        if (a3) *(u64 *)a3 = 0;
+        if (a3) { TOUCH(a3, 8); *(u64 *)a3 = 0; }
         return 0;
     case 97:                          /* getrlimit */
+        TOUCH(a2, 16);
         ((u64 *)a2)[0] = a1 == 3 ? STACK_LIMIT : ~0UL;
         ((u64 *)a2)[1] = ~0UL;
         return 0;
     case 99: {                        /* sysinfo, in bytes */
         u64 *s = (u64 *)a1;
+        TOUCH(a1, 112);
         memset(s, 0, 112);
         s[0] = now_ns() / 1000000000UL;
         s[4] = npages << 12;          /* totalram */
-        s[5] = free_pages() << 12;    /* freeram */
+        s[5] = nfree << 12;           /* freeram */
         *(u16 *)(s + 10) = (u16)live_procs;
         *(u32 *)(s + 13) = 1;         /* mem_unit */
         return 0;
@@ -448,10 +608,13 @@ static i64 sys(struct frame *f) {
         schedule(f);
         return NORET;
     case 35:                          /* nanosleep */
+        TOUCH(a1, 16);
         return block(f, 0, timespec_ns((const u64 *)a1) + 1, 0);
     case 202: {                       /* futex: WAIT and WAKE, private or not */
         u64 op = a2 & ~128UL;
         if (op == 0) {
+            TOUCH(a1, 4);
+            if (a4) TOUCH(a4, 16);
             if (*(volatile u32 *)a1 != (u32)a3) return -EAGAIN;
             return block(f, a1, a4 ? timespec_ns((const u64 *)a4) + 1 : 0, a4 ? -ETIMEDOUT : 0);
         }
@@ -486,6 +649,7 @@ static i64 sys(struct frame *f) {
         return NORET;
     case 228: {                       /* clock_gettime */
         u64 ns = now_ns(), *ts = (u64 *)a2;
+        TOUCH(a2, 16);
         if (a1 == 0) ns += boot_unix * 1000000000UL;
         else if (a1 != 1 && a1 != 4 && a1 != 7) return -EINVAL;
         ts[0] = ns / 1000000000UL;
@@ -493,6 +657,7 @@ static i64 sys(struct frame *f) {
         return 0;
     }
     case 318:                         /* getrandom */
+        TOUCH(a1, a2);
         for (u64 i = 0; i < a2; i++) {
             u64 v; u8 ok;
             do __asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok)); while (!ok);
@@ -511,6 +676,7 @@ void syscall_trap(struct frame *f) {
     if (!dying(f)) {
         i64 r = sys(f);
         if (r != NORET) f->rax = (u64)r;
+        kick();
     }
     unlock();
 }
@@ -574,6 +740,7 @@ static void cpu_init(int c) {
     struct { u16 limit; u64 base; } __attribute__((packed)) idtr = { sizeof idt - 1, (u64)idt };
     __asm__ volatile("lidt %0" : : "m"(idtr));
     LAPIC(0xF0) = 0x100 | 47;         /* enable, spurious vector 47 */
+    me->apic = LAPIC(0x20) >> 24;
     tasks[c] = (struct task){ .state = READY, .f = { .rip = (u64)idle, .cs = 8, .rflags = 0x202,
                               .rsp = (u64)idle_stacks[c] + sizeof idle_stacks[c], .ss = 0x10 } };
     *(u32 *)(xstate[c] + 24) = 0x1F80;
