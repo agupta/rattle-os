@@ -7,7 +7,7 @@ QEMU := timeout 120 qemu-system-x86_64 -cpu max -m 256M -display none -serial st
 
 # INIT can be any static-PIE x86-64 Linux-ABI ELF, such as one Rattle emits.
 INIT ?= build/stand-in.elf
-TESTS := hello startup memory threads preempt fault_ud fault_null fault_int3
+TESTS := hello startup memory threads preempt fault_ud fault_null fault_int3 fault_threads
 
 build/nucleus.elf: nucleus/boot.S nucleus/kernel.c nucleus/link.ld
 	mkdir -p build

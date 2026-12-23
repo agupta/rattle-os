@@ -1,15 +1,16 @@
 #!/bin/sh
-# usage: run.sh NAME STATUS 'TEXT;TEXT;...' PROGRAM...
+# usage: [SMP=n] run.sh NAME STATUS 'TEXT;TEXT;...' PROGRAM...
 # Boots the nucleus with the programs as modules and passes if it halts
-# with STATUS (the first non-zero exit status, or 0) and prints every TEXT.
+# with STATUS (the first non-zero exit status, or 0; an extended regular
+# expression) and prints every TEXT.
 name=$1 status=$2 texts=$3
 shift 3
 mods=$(echo "$@" | tr ' ' ',')
 log=build/$name.log
-timeout 120 qemu-system-x86_64 -cpu max -m 256M -display none -serial stdio -no-reboot \
+timeout 120 qemu-system-x86_64 -cpu max -smp ${SMP:-1} -m 256M -display none -serial stdio -no-reboot \
     -device isa-debug-exit,iobase=0xf4,iosize=4 -kernel build/nucleus.elf -initrd "$mods" >"$log" 2>&1
 ok=1
-grep -qx "\[nucleus\] halt: status $status" "$log" || ok=0
+grep -qxE "\[nucleus\] halt: status ($status)" "$log" || ok=0
 IFS=';'
 for t in $texts; do grep -qF -- "$t" "$log" || { echo "  missing: $t"; ok=0; }; done
 if [ $ok = 1 ]; then echo "PASS $name"; else echo "FAIL $name (log: $log)"; tail -n 15 "$log"; exit 1; fi

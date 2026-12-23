@@ -70,6 +70,6 @@ int main(u64 *sp) {
                 CHECK(out[me][k][i] == 0x0101010101010101UL * (me * 16 + i + 1) + k);
     CHECK(turn == 2 * TURNS);
     CHECK(redzone[0] == 0x5a5a5a5a && redzone[1] == 0x5a5a5a5a);
-    print("preempt: "); printn(2 * TURNS); print(" turns forced by the timer in "); printn((i64)ms); print(" ms\n");
+    print("preempt: "); printn(2 * TURNS); print(" turns (forced by the timer on one CPU) in "); printn((i64)ms); print(" ms\n");
     return 0;
 }

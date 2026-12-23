@@ -56,15 +56,31 @@ static void die(const char *why) { puts("[nucleus] fatal: "); puts(why); puts("\
 /* ---- tasks ---- */
 struct frame { u64 r15, r14, r13, r12, r11, r10, r9, r8, rbp, rdi, rsi, rdx, rcx, rbx, rax,
                vec, err, rip, cs, rflags, rsp, ss; };
-enum { FREE, READY, BLOCKED };
+/* DYING: its process has ended but it is still running on another CPU */
+enum { FREE, READY, RUNNING, BLOCKED, DYING };
 struct task { struct frame f; int state, proc; u64 tid, wait_addr, deadline; };
 #define NTASK 64
 #define NPROC 16
-static struct task tasks[NTASK];      /* tasks[0] is the idle task */
+#define NCPU 16
+static struct task tasks[NTASK];      /* tasks[c] for c < NCPU is CPU c's idle task */
 static u8 xstate[NTASK][4096] __attribute__((aligned(64)));
 static struct { int live, threads; const char *name; } procs[NPROC + 1];
-static int cur, live_procs;
+static int live_procs;
 static u64 next_tid = 1, exit_status, xsave_bytes;
+
+/* Per CPU, found through GS: boot.S reads the first two words. */
+static struct cpu { u64 scratch, stack; int id, cur; } cpus[NCPU];
+static inline int this_cpu(void) { int c; __asm__ volatile("mov %%gs:16, %0" : "=r"(c)); return c; }
+#define cur (cpus[this_cpu()].cur)
+u8 kstacks[NCPU][16384] __attribute__((aligned(16)));
+static u8 exstacks[NCPU][4096] __attribute__((aligned(16)));
+static u8 dfstacks[NCPU][4096] __attribute__((aligned(16)));
+volatile int ncpu = 1;
+
+/* One lock for the whole nucleus, held from entry to IRETQ. */
+static volatile int big;
+static void lock(void) { while (__atomic_exchange_n(&big, 1, __ATOMIC_ACQUIRE)) __asm__ volatile("pause"); }
+static void unlock(void) { __atomic_store_n(&big, 0, __ATOMIC_RELEASE); }
 
 static void xsave(int t) { __asm__ volatile("xsave64 %0" : "+m"(xstate[t]) : "a"(~0u), "d"(~0u)); }
 static void xrstor(int t) { __asm__ volatile("xrstor64 %0" : : "m"(xstate[t]), "a"(~0u), "d"(~0u)); }
@@ -150,7 +166,7 @@ static void mem_init(u32 *mbi) {
 #define STACK_BYTES (STACK_LIMIT + (64UL << 10))
 
 static int new_task(int proc) {
-    for (int t = 1; t < NTASK; t++)
+    for (int t = NCPU; t < NTASK; t++)
         if (tasks[t].state == FREE) {
             tasks[t] = (struct task){ .state = READY, .proc = proc, .tid = next_tid++ };
             procs[proc].threads++;
@@ -208,38 +224,69 @@ static void load(const u8 *img, const char *name) {
     puts(" as process "); putn(pid); puts(" at "); puthex(base); puts("\n");
 }
 
-static void end_process(int pid, u64 status) {
-    for (int t = 1; t < NTASK; t++)
-        if (tasks[t].proc == pid) tasks[t].state = FREE;
+/* A process's pages go back once none of its tasks runs on any CPU. */
+static void reap(int pid) {
+    for (int t = NCPU; t < NTASK; t++)
+        if (tasks[t].proc == pid && tasks[t].state == DYING) return;
     release(0, npages << 12, pid);
+}
+
+static void end_process(int pid, u64 status) {
+    int elsewhere = 0;
+    for (int t = NCPU; t < NTASK; t++)
+        if (tasks[t].proc == pid && tasks[t].state != FREE) {
+            elsewhere += tasks[t].state == RUNNING && t != cur;
+            tasks[t].state = tasks[t].state == RUNNING && t != cur ? DYING : FREE;
+        }
+    reap(pid);
     puts("[nucleus] process "); putn(pid); puts(" ("); puts(procs[pid].name);
-    puts(") exited with status "); putn(status); puts("\n");
+    puts(") exited with status "); putn(status);
+    if (elsewhere) { puts(", stopping "); putn(elsewhere); puts(" thread(s) on other CPUs"); }
+    puts("\n");
     procs[pid].live = procs[pid].threads = 0;
     if (status && !exit_status) exit_status = status;
     if (!--live_procs) halt(exit_status);
 }
 
 /* Save the running task (unless it has ended) and resume the next ready
- * one round-robin, or the idle task. `f` is the frame that IRETQ will
- * pop, so resuming a task is copying its frame there. */
+ * one round-robin, or keep it, or run this CPU's idle task. `f` is the
+ * frame that IRETQ will pop, so resuming a task is copying its frame there. */
 static void schedule(struct frame *f) {
-    int next = 0;
+    int c = cur, next = this_cpu();
     for (int k = 1; k <= NTASK; k++) {
-        int t = (cur + k) % NTASK;
-        if (t && tasks[t].state == READY) { next = t; break; }
+        int t = (c + k) % NTASK;
+        if (t >= NCPU && tasks[t].state == READY) { next = t; break; }
     }
-    if (next == cur && tasks[cur].state == READY) return;
-    if (tasks[cur].state != FREE) { tasks[cur].f = *f; xsave(cur); }
+    if (next < NCPU && tasks[c].state == RUNNING) return;
+    if (tasks[c].state != FREE) {
+        tasks[c].f = *f;
+        xsave(c);
+        if (tasks[c].state == RUNNING) tasks[c].state = READY;
+    }
     cur = next;
-    *f = tasks[cur].f;
-    xrstor(cur);
+    tasks[next].state = RUNNING;
+    *f = tasks[next].f;
+    xrstor(next);
+}
+
+/* Called on entry with the lock held: a task whose process ended while it
+ * ran here goes no further. */
+static int dying(struct frame *f) {
+    if (tasks[cur].state != DYING) return 0;
+    tasks[cur].state = FREE;
+    reap(tasks[cur].proc);
+    schedule(f);
+    return 1;
 }
 
 void begin(struct frame *f) {
-    *f = tasks[0].f;
-    cur = 0;
-    xrstor(0);
+    lock();
+    cur = this_cpu();
+    tasks[cur].state = RUNNING;
+    *f = tasks[cur].f;
+    xrstor(cur);
     schedule(f);
+    unlock();
 }
 
 /* ---- faults and interrupts ---- */
@@ -249,7 +296,7 @@ static const char *reg_names = "r15r14r13r12r11r10r9 r8 rbprdirsirdxrcxrbxrax";
 static void fault(struct frame *f) {
     u64 cr2, *r = (u64 *)f;
     __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
-    puts("\n[nucleus] fault: vector "); putn(f->vec);
+    puts("\n[nucleus] fault on CPU "); putn(this_cpu()); puts(": vector "); putn(f->vec);
     if (f->vec < 22) { puts(" (#"); putc(exc_names[2 * f->vec]); putc(exc_names[2 * f->vec + 1]); putc(')'); }
     puts(" error "); puthex(f->err); puts(" rip "); puthex(f->rip);
     puts(" cr2 "); puthex(cr2); puts(" rsp "); puthex(f->rsp); puts(" rflags "); puthex(f->rflags);
@@ -259,7 +306,7 @@ static void fault(struct frame *f) {
         putc(' '); puthex(r[i]);
     }
     puts("\n");
-    if (!cur || (f->rip >= 0x100000 && f->rip < (u64)_end)) die("fault in the nucleus");
+    if (cur < NCPU || (f->rip >= 0x100000 && f->rip < (u64)_end)) die("fault in the nucleus");
     puts("[nucleus] task "); putn(tasks[cur].tid); puts(" of process "); putn(tasks[cur].proc);
     puts(" killed\n");
     /* status as a shell reports death by signal: SIGTRAP, SIGILL, SIGFPE, SIGSEGV */
@@ -268,15 +315,27 @@ static void fault(struct frame *f) {
     schedule(f);
 }
 
+#define LAPIC(r) (*(volatile u32 *)(0xFEE00000UL + (r)))
+#define TIMER_VECTOR 40
+
 void trap(struct frame *f) {
-    if (f->vec < 32) { fault(f); return; }
-    if (f->vec != 32) return;         /* only IRQ 0 is unmasked; the rest are spurious */
-    ticks++;
-    outb(0x20, 0x20);
-    for (int t = 1; t < NTASK; t++)
-        if (tasks[t].state == BLOCKED && tasks[t].deadline && tasks[t].deadline <= now_ns())
-            tasks[t].state = READY;   /* f.rax was set to the timeout result when it blocked */
-    if (!cur || ticks % QUANTUM == 0) schedule(f);
+    /* a fault in the nucleus may hold the lock: report it without */
+    if (f->vec < 32 && (f->rip >= 0x100000 && f->rip < (u64)_end)) fault(f);
+    lock();
+    if (dying(f)) { unlock(); return; }
+    if (f->vec < 32) fault(f);
+    else if (f->vec == 32) {          /* PIT, boot CPU only: the clock and timeouts */
+        ticks++;
+        outb(0x20, 0x20);
+        for (int t = NCPU; t < NTASK; t++)
+            if (tasks[t].state == BLOCKED && tasks[t].deadline && tasks[t].deadline <= now_ns())
+                tasks[t].state = READY;   /* f.rax was set to the timeout result when it blocked */
+        if (cur < NCPU || ticks % QUANTUM == 0) schedule(f);
+    } else if (f->vec == TIMER_VECTOR) {  /* LAPIC timer on the other CPUs: one time slice */
+        LAPIC(0xB0) = 0;
+        schedule(f);
+    }                                 /* anything else is spurious */
+    unlock();
 }
 
 /* ---- system calls ---- */
@@ -398,7 +457,7 @@ static i64 sys(struct frame *f) {
         }
         if (op != 1) break;
         i64 n = 0;
-        for (int t = 1; t < NTASK && (u64)n < (u32)a3; t++)
+        for (int t = NCPU; t < NTASK && (u64)n < (u32)a3; t++)
             if (tasks[t].state == BLOCKED && tasks[t].wait_addr == a1 && tasks[t].proc == p) {
                 tasks[t].state = READY;
                 tasks[t].f.rax = 0;
@@ -448,74 +507,125 @@ static i64 sys(struct frame *f) {
 }
 
 void syscall_trap(struct frame *f) {
-    i64 r = sys(f);
-    if (r != NORET) f->rax = (u64)r;
+    lock();
+    if (!dying(f)) {
+        i64 r = sys(f);
+        if (r != NORET) f->rax = (u64)r;
+    }
+    unlock();
 }
 
 /* ---- start-up ---- */
 extern u64 gdt[];
-extern u8 isr_stubs[], kstack_top[], exstack_top[], dfstack_top[];
+extern u8 isr_stubs[], kstack_top[], tramp_start[], tramp_end[];
 extern void run(void) __attribute__((noreturn));
-extern void idle(void);
-static u32 tss[26] __attribute__((aligned(16)));
+extern void idle(void), syscall_entry(void);
+static u32 tss[NCPU][26] __attribute__((aligned(16)));
 static u64 idt[96] __attribute__((aligned(16)));
+static u8 idle_stacks[NCPU][256] __attribute__((aligned(16)));
+static u64 xcr0, lapic_period;
 
-static void cpu_init(void) {
+static u64 rdmsr(u32 m) { u32 lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return lo | (u64)hi << 32; }
+static void wrmsr(u32 m, u64 v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((u32)v), "d"((u32)(v >> 32))); }
+
+/* Busy-wait `us` microseconds (at most 54925) on PIT channel 2. */
+static void pit_wait(u64 us) {
+    u64 n = us * 1193182 / 1000000;
+    outb(0x61, (inb(0x61) & ~2) | 1);     /* gate on, speaker off */
+    outb(0x43, 0xB0);                     /* channel 2, mode 0 */
+    outb(0x42, n & 0xFF);
+    outb(0x42, n >> 8);
+    while (!(inb(0x61) & 0x20)) {}
+}
+
+static void features(void) {
     u32 r[4], r7[4], x[4];
     cpuid(1, 0, r); cpuid(7, 0, r7); cpuid(0x80000001, 0, x);
     /* x86-64-v3: AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT, MOVBE, XSAVE; plus RDRAND */
     if ((r[2] & 0x7C401000) != 0x7C401000 || (r7[1] & 0x128) != 0x128 || !(x[2] & 0x20))
         die("CPU lacks x86-64-v3 or RDRAND");
     cpuid(0xD, 0, r);
-    u64 xcr0 = r[0] & 0xE7;           /* x87 SSE AVX, and AVX-512 state if present */
-    __asm__ volatile("xsetbv" : : "c"(0), "a"((u32)xcr0), "d"(0));
-    cpuid(0xD, 0, r);
-    xsave_bytes = r[1];
+    xcr0 = r[0] & 0xE7;               /* x87 SSE AVX, and AVX-512 state if present */
+    xsave_bytes = r[2];               /* for every feature XCR0 can enable */
     if (xsave_bytes > 4096) die("XSAVE area too large");
-    puts("[nucleus] XCR0 "); puthex(xcr0); puts(", XSAVE area "); putn(xsave_bytes); puts(" bytes\n");
-
-    u64 t = (u64)tss;                 /* TSS: IST1 interrupts, IST2 exceptions, IST3 #DF/NMI/#MC */
-    *(u64 *)&tss[9] = (u64)kstack_top;
-    *(u64 *)&tss[11] = (u64)exstack_top;
-    *(u64 *)&tss[13] = (u64)dfstack_top;
-    gdt[3] = 103 | (t & 0xFFFFFF) << 16 | 0x89UL << 40 | ((t >> 24) & 0xFF) << 56;
-    gdt[4] = t >> 32;
-    __asm__ volatile("ltr %w0" : : "r"(0x18));
-    for (u64 v = 0; v < 48; v++) {
+    puts("[nucleus] XCR0 "); puthex(xcr0); puts(", XSAVE area at most "); putn(xsave_bytes); puts(" bytes\n");
+    for (u64 v = 0; v < 48; v++) {    /* IST1 interrupts, IST2 exceptions, IST3 NMI #DF #MC */
         u64 h = (u64)isr_stubs + 16 * v, ist = v >= 32 ? 1 : (v == 2 || v == 8 || v == 18) ? 3 : 2;
         idt[2 * v] = (h & 0xFFFF) | 0x08UL << 16 | ist << 32 | 0x8EUL << 40 | (h >> 16) << 48;
         idt[2 * v + 1] = h >> 32;
     }
-    struct { u16 limit; u64 base; } __attribute__((packed)) idtr = { sizeof idt - 1, (u64)idt };
-    __asm__ volatile("lidt %0" : : "m"(idtr));
 }
 
-static void timer_init(void) {
-    u8 pic[] = {0x11, 0x20, 4, 1, 0xFE};  /* remap the master PIC to 32; only IRQ 0 */
-    for (int i = 0; i < 5; i++) outb(i ? 0x21 : 0x20, pic[i]);
-    outb(0xA1, 0xFF);
-    outb(0x43, 0x34);                 /* PIT channel 0, rate generator */
-    outb(0x40, 1193 & 0xFF);
-    outb(0x40, 1193 >> 8);
+static void cpu_init(int c) {
+    struct cpu *me = &cpus[c];
+    me->id = c;
+    me->stack = c ? (u64)kstacks[c] + sizeof kstacks[c] : (u64)kstack_top;
+    wrmsr(0xC0000101, (u64)me);       /* GS base */
+    __asm__ volatile("xsetbv" : : "c"(0), "a"((u32)xcr0), "d"(0));
+    wrmsr(0xC0000080, rdmsr(0xC0000080) | 1);  /* EFER.SCE */
+    wrmsr(0xC0000081, 0x00100008UL << 32);    /* STAR */
+    wrmsr(0xC0000082, (u64)syscall_entry);   /* LSTAR: SYSCALL stays in ring 0 */
+    wrmsr(0xC0000084, 0x47700);              /* FMASK: clear IF, DF, TF, AC */
+    u64 t = (u64)tss[c], e[3] = { me->stack, (u64)exstacks[c] + 4096, (u64)dfstacks[c] + 4096 };
+    memcpy(&tss[c][9], e, sizeof e);  /* IST1..3 */
+    gdt[4 + 2 * c] = 103 | (t & 0xFFFFFF) << 16 | 0x89UL << 40 | ((t >> 24) & 0xFF) << 56;
+    gdt[5 + 2 * c] = t >> 32;
+    __asm__ volatile("ltr %w0" : : "r"(0x20 + 16 * c));
+    struct { u16 limit; u64 base; } __attribute__((packed)) idtr = { sizeof idt - 1, (u64)idt };
+    __asm__ volatile("lidt %0" : : "m"(idtr));
+    LAPIC(0xF0) = 0x100 | 47;         /* enable, spurious vector 47 */
+    tasks[c] = (struct task){ .state = READY, .f = { .rip = (u64)idle, .cs = 8, .rflags = 0x202,
+                              .rsp = (u64)idle_stacks[c] + sizeof idle_stacks[c], .ss = 0x10 } };
+    *(u32 *)(xstate[c] + 24) = 0x1F80;
+}
+
+/* Other CPUs arrive here from boot.S with a CPU number below NCPU. */
+void ap_main(int c) {
+    cpu_init(c);
+    LAPIC(0x3E0) = 3;                 /* timer: divide by 16, periodic, one time slice */
+    LAPIC(0x320) = 0x20000 | TIMER_VECTOR;
+    LAPIC(0x380) = (u32)lapic_period;
+    lock();
+    puts("[nucleus] CPU "); putn(c); puts(" up\n");
+    unlock();
+    run();
+}
+
+static void start_cpus(void) {
+    LAPIC(0x3E0) = 3;                 /* count the LAPIC timer over 10 ms, masked */
+    LAPIC(0x320) = 1 << 16;
+    LAPIC(0x380) = 0xFFFFFFFF;
+    pit_wait(10000);
+    lapic_period = 0xFFFFFFFFUL - LAPIC(0x390);
+    memcpy((void *)0x7000, tramp_start, tramp_end - tramp_start);
+    u32 icr[3] = { 0xC4500, 0xC4607, 0xC4607 };  /* INIT, SIPI, SIPI to all but me */
+    for (int i = 0; i < 3; i++) {
+        LAPIC(0x310) = 0;
+        LAPIC(0x300) = icr[i];
+        while (LAPIC(0x300) & 0x1000) {}
+        pit_wait(i ? 200 : 10000);
+    }
+    pit_wait(50000);
 }
 
 void kmain(u32 *mbi) {
     serial_init();
     puts("[nucleus] long mode, ring 0, single address space\n");
-    cpu_init();
+    features();
+    cpu_init(0);
     mem_init(mbi);
     rtc_init();
-
-    static u8 idle_stack[4096] __attribute__((aligned(16)));
-    tasks[0] = (struct task){ .state = READY, .f = { .rip = (u64)idle, .cs = 8, .rflags = 0x202,
-                              .rsp = (u64)idle_stack + sizeof idle_stack, .ss = 0x10 } };
-    *(u32 *)(xstate[0] + 24) = 0x1F80;
-
     for (u32 i = 0; i < ((mbi[0] & 8) ? mbi[5] : 0); i++) {
         u32 *m = (u32 *)(u64)mbi[6] + 4 * i;
         load((const u8 *)(u64)m[0], m[2] ? (const char *)(u64)m[2] : "program");
     }
     if (!live_procs) die("no program to run");
-    timer_init();
+    u8 pic[] = {0x11, 0x20, 4, 1, 0xFE};  /* remap the master PIC to 32; only IRQ 0 */
+    for (int i = 0; i < 5; i++) outb(i ? 0x21 : 0x20, pic[i]);
+    outb(0xA1, 0xFF);
+    outb(0x43, 0x34);                 /* PIT channel 0, rate generator, ~1 kHz */
+    outb(0x40, 1193 & 0xFF);
+    outb(0x40, 1193 >> 8);
+    start_cpus();
     run();
 }
