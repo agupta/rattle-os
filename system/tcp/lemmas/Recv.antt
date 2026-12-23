@@ -1,0 +1,553 @@
+-- In order, exactly once: every step keeps RecvInv (specs/Props.antt), and in-order data is delivered.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-append, take-length, drop-drop, drop-nil, length-drop, drop-take, length-eq-zero_iff, length-take, take-add, take-nil, take-take
+from Rattle.net.specs.Lemmas.Shapes use bool-cases, true-false
+from Rattle.tcp.types use
+    TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
+    CloseWait, Closing, LastAck, TimeWait, Ended, Event, Open, Listen, Segment, Send, Close, Tick,
+    Segment-Type
+from Rattle.tcp.specs.Seq use seq_add, seq_diff
+from Rattle.tcp.specs.Conn use
+    behind, bit, deliver, fin_taken, has_fin, has_syn, in_order, rcv_wnd, receives, seg_len
+from Rattle.tcp.specs.Props use
+    HeaderOk, Honest, HonestEvent, RecvInv, TcbOk, after_peer_fin, before_syn, stream_pos, synced
+from Rattle.tcp.specs.Conn use
+    Step, ack_stage, acked, acceptable, active_open, after_close, after_fin, after_fin_acked, answer, close,
+    data_stage, fin_out, finish, has_ack, has_rst, is_synrcvd, listen_seg, outstanding, passive_open, ports_match,
+    resend, segment, send, stay, step, sync_seg, syn_acked, syn_seg, synack_seg, synsent_seg, take_ack, tick,
+    accepts_send, acked_data, data_seg, fin_seg, resend_size, is_ended
+from Rattle.tcp.specs.Props use EventOk
+from Rattle.tcp.specs.Lemmas.Shape use finish-shape
+
+-- ---- The arithmetic of positions
+
+-- A prefix has at most the length of the list.
+pub prefix-length : (D S : List ℕ) → D ≡ take (length D) S → length D ≤ length S
+prefix-length D S e =
+    let l : length D ≡ min (length D) (length S) = ap length e ∙ length-take (length D) S in
+    omega (l)
+
+-- If a segment starts b numbers before RCV.NXT, which is the number of the stream's byte d, and
+-- its first byte is the stream's byte pos, then pos + b = d: no wrap-around can intervene, since
+-- the stream is shorter than 2^31.
+pub pos-meets : (isn seq d b np s : ℕ) → isn < 4294967296 → seq < 4294967296 → d ≤ s → s < 2147483648
+    → b ≡ seq_diff (seq_add isn (1 + d)) seq → b ≤ np
+    → seq_diff (seq_add seq 0) (seq_add isn 1) + np ≤ s
+    → seq_diff (seq_add seq 0) (seq_add isn 1) + b ≡ d
+pos-meets isn seq d b np s si ss ds small eb bp fits = omega
+
+-- Taking the stream's bytes from position d, after its first d.
+pub prefix-extend : (S D : List ℕ) (m : ℕ) → D ≡ take (length D) S
+    → D ++ take m (drop (length D) S) ≡ take (length D + m) S
+prefix-extend S D m e = ap (λ l. l ++ take m (drop (length D) S)) e ∙ sym (take-add (length D) m S)
+
+-- The bytes of an honest segment from b on are the stream's from pos + b on.
+pub honest-slice : (S p : List ℕ) (at b m : ℕ) → p ≡ take (length p) (drop at S) → m ≤ length p - b
+    → take m (drop b p) ≡ take m (drop (at + b) S)
+honest-slice S p at b m e le =
+    ap (λ l. take m (drop b l)) e
+    ∙ ap (λ l. take m l) (drop-take b (length p) (drop at S))
+    ∙ take-take m (length p - b) (drop b (drop at S))
+    ∙ ap (λ k. take k (drop b (drop at S))) (let e2 : min m (length p - b) ≡ m = omega in e2)
+    ∙ ap (λ l. take m l) (drop-drop b at S)
+
+-- ---- Delivery
+
+pub bit-le : (b : Bool) → bit b ≤ 1
+bit-le b = elim (bool-cases b) [ | inl e ↦ rw e omega | inr e ↦ rw e omega ]
+
+pub empty-or-not : (p : List ℕ) → (p ≡ []) ⊎ (0 < length p)
+empty-or-not p =
+    let cases : (length p ≡ 0) ⊎ (0 < length p) = omega in
+    elim cases [ | inl z ↦ inl ((length-eq-zero_iff p).0 z) | inr n ↦ inr n ]
+
+-- What `deliver` and `fin_taken` give when the segment does not have the next bytes.
+pub deliver-out-of-order : (t : Tcb) (h : TcpHeader) (p : List ℕ) → in_order t h p ≡ false
+    → (deliver t h p ≡ []) × (fin_taken t h p ≡ false)
+deliver-out-of-order t h p off = grind_qf only (off)
+
+pub deliver-not-receiving : (t : Tcb) (h : TcpHeader) (p : List ℕ) → receives t.state ≡ false
+    → (deliver t h p ≡ []) × (fin_taken t h p ≡ false)
+deliver-not-receiving t h p off = grind_qf only (off)
+
+pub deliver-in-order-is : (t : Tcb) (h : TcpHeader) (p : List ℕ) → receives t.state ≡ true → in_order t h p ≡ true
+    → (deliver t h p ≡ take (min (length p - behind t h) rcv_wnd) (drop (behind t h) p))
+      × (fin_taken t h p ≡ (has_fin h && eqb (behind t h + length (deliver t h p)) (length p)))
+      × ((eqb (behind t h) 0 || ltb (behind t h) (seg_len h p)) ≡ true)
+deliver-in-order-is t h p rcv on = grind_qf only (rcv, on)
+
+-- The heart of "in order, exactly once": from an honest peer, the bytes delivered are the
+-- stream's bytes right after those delivered before, within the stream; and a FIN is taken
+-- only when the whole stream has been delivered.
+pub deliver-in-order : (S : List ℕ) (isn : ℕ) (t : Tcb) (h : TcpHeader) (p D : List ℕ)
+    → HeaderOk h → isn < 4294967296 → length S < 2147483648
+    → receives t.state ≡ true → has_syn h ≡ false → Honest S isn h p
+    → D ≡ take (length D) S → t.nxt ≡ seq_add isn (1 + length D)
+    → (D ++ deliver t h p ≡ take (length D + length (deliver t h p)) S)
+      × (length D + length (deliver t h p) ≤ length S)
+      × (fin_taken t h p ≡ true → length D + length (deliver t h p) ≡ length S)
+deliver-in-order S isn t h p D hok small long rcv nosyn honest prefix nxt =
+    let dlen : length D ≤ length S = prefix-length D S prefix in
+    elim (bool-cases (in_order t h p)) [
+      | inr off ↦
+          let it = deliver-out-of-order t h p off in
+          let gl : length (deliver t h p) ≡ 0 = ap length it.0 in
+          (ap (λ l. D ++ l) it.0 ∙ append-nil D ∙ prefix
+              ∙ ap (λ k. take k S) (let e : length D ≡ length D + length (deliver t h p) = omega (gl) in e),
+           omega (dlen, gl), λ f. absurd (true-false (fin_taken t h p) f it.1))
+      | inl on ↦
+          let is = deliver-in-order-is t h p rcv on in
+          let b = behind t h in
+          let m = min (length p - b) rcv_wnd in
+          let got = deliver t h p in
+          let at = seq_diff (seq_add h.seq 0) (seq_add isn 1) in
+          let sp : stream_pos isn h ≡ at = ap (λ x. seq_diff (seq_add h.seq (bit x)) (seq_add isn 1)) nosyn in
+          let eb : b ≡ seq_diff (seq_add isn (1 + length D)) h.seq = ap (λ n. seq_diff n h.seq) nxt in
+          let nobit : bit (has_syn h) ≡ 0 = ap bit nosyn in
+          let finbit : bit (has_fin h) ≤ 1 = bit-le (has_fin h) in
+          let ble : b ≤ length p = grind (is.2, nobit, finbit) in
+          let fin_parts : fin_taken t h p ≡ true → (has_fin h ≡ true) × (b + length got ≡ length p) =
+              λ f. grind (is.1, f) in
+          elim (empty-or-not p) [
+            | inl empty ↦
+                let none : got ≡ [] = is.0 ∙ ap (λ l. take m (drop b l)) empty ∙ ap (λ l. take m l) (drop-nil b) ∙ take-nil m in
+                let gl : length got ≡ 0 = ap length none in
+                let pl : length p ≡ 0 = ap length empty in
+                (ap (λ l. D ++ l) none ∙ append-nil D ∙ prefix
+                    ∙ ap (λ k. take k S) (let e : length D ≡ length D + length got = omega (gl) in e),
+                 omega (dlen, gl),
+                 λ f.
+                   let fp = fin_parts f in
+                   let zero_b : b ≡ 0 = omega (fp.1, gl, pl) in
+                   let fh : at + 0 ≡ length S = omega (honest.2 fp.0, sp, pl) in
+                   let meet : at + b ≡ length D =
+                       pos-meets isn h.seq (length D) b 0 (length S) small hok.2 dlen long eb (omega (zero_b)) (omega (fh)) in
+                   omega (meet, zero_b, fh, gl))
+            | inr full ↦
+                let hd = honest.1 full in
+                let fits : at + length p ≤ length S = rw (← sp) hd.0 in
+                let body : p ≡ take (length p) (drop at S) = rw (← sp) hd.1 in
+                let meet : at + b ≡ length D =
+                    pos-meets isn h.seq (length D) b (length p) (length S) small hok.2 dlen long eb ble fits in
+                let slice : got ≡ take m (drop (length D) S) =
+                    is.0 ∙ honest-slice S p at b m body (omega) ∙ ap (λ k. take m (drop k S)) meet in
+                let glen : length got ≡ m =
+                    ap length slice ∙ length-take m (drop (length D) S)
+                    ∙ ap (λ x. min m x) (length-drop (length D) S) ∙ omega (meet, fits) in
+                (ap (λ l. D ++ l) slice ∙ prefix-extend S D m prefix ∙ ap (λ k. take (length D + k) S) (sym glen),
+                 omega (glen, meet, fits),
+                 λ f. let fp = fin_parts f in
+                      let fh : at + length p ≡ length S = rw (← sp) (honest.2 fp.0) in
+                      omega (fp.1, meet, fh))
+          ]
+    ]
+
+-- ---- The stages of a step
+
+-- What a step's result must satisfy: the invariant, with the delivered bytes appended.
+abbrev pub RecvStep : List ℕ → ℕ → List ℕ → Step → Type 0
+RecvStep S isn D r = RecvInv S isn r.0 (D ++ r.3)
+
+pub recv-stay : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D → RecvStep S isn D (stay t buf)
+recv-stay S isn t buf D inv = rw (append-nil D) inv
+
+pub recv-answer : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D → RecvStep S isn D (answer t buf)
+recv-answer S isn t buf D inv = rw (append-nil D) inv
+
+pub recv-finish : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (owe : Bool) (got D : List ℕ)
+    → RecvInv S isn t (D ++ got) → RecvStep S isn D (finish t buf owe got)
+recv-finish S isn t buf owe got D inv = elim (finish-shape t buf owe got) [
+  | inl it ↦ rw it.1 inv
+  | inr it ↦ rw it.4 inv
+]
+
+-- A new state in the same classes (or a class with fewer demands).
+pub recv-relabel : (S : List ℕ) (isn : ℕ) (t : Tcb) (D : List ℕ) (s : State) → RecvInv S isn t D
+    → (before_syn s ≡ true → before_syn t.state ≡ true) → (synced s ≡ true → synced t.state ≡ true)
+    → (after_peer_fin s ≡ true → after_peer_fin t.state ≡ true)
+    → RecvInv S isn (record t { state = s }) D
+recv-relabel S isn t D s inv b c d = (inv.0, λ e. inv.1 (b e), λ e. inv.2 (c e), λ e. inv.3 (d e))
+
+pub recv-nil : (S : List ℕ) (isn : ℕ) (t : Tcb) (D : List ℕ) → RecvInv S isn t D → RecvInv S isn t (D ++ [])
+recv-nil S isn t D inv = rw (append-nil D) inv
+
+-- Moving a result along an equation of steps.
+pub along : (S : List ℕ) (isn : ℕ) (D : List ℕ) (r q : Step) → r ≡ q → RecvStep S isn D q → RecvStep S isn D r
+along S isn D r q e it = subst (λ x. RecvStep S isn D x) (sym e) it
+
+pub recv-active_open : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (active_open t buf)
+recv-active_open S isn t buf D inv =
+    elim t.state as (λ x. t.state ≡ x → RecvStep S isn D (active_open t buf)) [
+      | Closed ↦ λ e.
+          let empty : D ≡ [] = inv.1 (rw e refl) in
+          let s = record t { state = SynSent; una = t.iss; flight = 0; fin_sent = false } in
+          let fresh : RecvInv S isn s D =
+              (inv.0, λ _. empty, λ z. absurd (true-false false z refl), λ z. absurd (true-false false z refl)) in
+          along S isn D (active_open t buf) (s, buf, [ syn_seg s ], []) (rw e refl) (recv-nil S isn s D fresh)
+      | _ ↦ λ e. along S isn D (active_open t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+    ] refl
+
+-- ---- Classes of the states that each change of state leads to
+
+pub close-classes : (s : State)
+    → (before_syn (after_close s) ≡ true → before_syn s ≡ true) × (synced (after_close s) ≡ true → synced s ≡ true)
+      × (after_peer_fin (after_close s) ≡ true → after_peer_fin s ≡ true)
+close-classes Closed = (λ z. z, λ z. z, λ z. z)
+close-classes Listening = (λ z. refl, λ z. z, λ z. z)
+close-classes SynSent = (λ z. refl, λ z. z, λ z. z)
+close-classes SynRcvd = (λ z. absurd (true-false false z refl), λ z. refl, λ z. z)
+close-classes Established = (λ z. z, λ z. z, λ z. z)
+close-classes FinWait1 = (λ z. z, λ z. z, λ z. z)
+close-classes FinWait2 = (λ z. z, λ z. z, λ z. z)
+close-classes CloseWait = (λ z. z, λ z. z, λ z. z)
+close-classes Closing = (λ z. z, λ z. z, λ z. z)
+close-classes LastAck = (λ z. z, λ z. z, λ z. z)
+close-classes TimeWait = (λ z. z, λ z. z, λ z. z)
+close-classes Ended = (λ z. z, λ z. z, λ z. z)
+
+pub fin-acked-classes : (s : State)
+    → (before_syn (after_fin_acked s) ≡ true → before_syn s ≡ true) × (synced (after_fin_acked s) ≡ true → synced s ≡ true)
+      × (after_peer_fin (after_fin_acked s) ≡ true → after_peer_fin s ≡ true)
+fin-acked-classes Closed = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes Listening = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes SynSent = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes SynRcvd = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes Established = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes FinWait1 = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes FinWait2 = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes CloseWait = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes Closing = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes LastAck = (λ z. absurd (true-false false z refl), λ z. absurd (true-false false z refl), λ z. refl)
+fin-acked-classes TimeWait = (λ z. z, λ z. z, λ z. z)
+fin-acked-classes Ended = (λ z. z, λ z. z, λ z. z)
+
+-- The states that receive data are synchronized, and the peer's FIN takes them past it.
+pub receives-classes : (s : State) → receives s ≡ true
+    → (synced s ≡ true) × (before_syn s ≡ false) × (after_peer_fin s ≡ false)
+      × (after_peer_fin (after_fin s) ≡ true) × (before_syn (after_fin s) ≡ false) × (synced (after_fin s) ≡ false)
+receives-classes Closed z = absurd (true-false false z refl)
+receives-classes Listening z = absurd (true-false false z refl)
+receives-classes SynSent z = absurd (true-false false z refl)
+receives-classes SynRcvd z = absurd (true-false false z refl)
+receives-classes Established z = (refl, refl, refl, refl, refl, refl)
+receives-classes FinWait1 z = (refl, refl, refl, refl, refl, refl)
+receives-classes FinWait2 z = (refl, refl, refl, refl, refl, refl)
+receives-classes CloseWait z = absurd (true-false false z refl)
+receives-classes Closing z = absurd (true-false false z refl)
+receives-classes LastAck z = absurd (true-false false z refl)
+receives-classes TimeWait z = absurd (true-false false z refl)
+receives-classes Ended z = absurd (true-false false z refl)
+
+pub synrcvd-is : (s : State) → is_synrcvd s ≡ true → s ≡ SynRcvd
+synrcvd-is Closed z = absurd (true-false false z refl)
+synrcvd-is Listening z = absurd (true-false false z refl)
+synrcvd-is SynSent z = absurd (true-false false z refl)
+synrcvd-is SynRcvd z = refl
+synrcvd-is Established z = absurd (true-false false z refl)
+synrcvd-is FinWait1 z = absurd (true-false false z refl)
+synrcvd-is FinWait2 z = absurd (true-false false z refl)
+synrcvd-is CloseWait z = absurd (true-false false z refl)
+synrcvd-is Closing z = absurd (true-false false z refl)
+synrcvd-is LastAck z = absurd (true-false false z refl)
+synrcvd-is TimeWait z = absurd (true-false false z refl)
+synrcvd-is Ended z = absurd (true-false false z refl)
+
+-- Ended asks only that D is a prefix.
+pub recv-ended : (S : List ℕ) (isn : ℕ) (t : Tcb) (D : List ℕ) → RecvInv S isn t D
+    → RecvInv S isn (record t { state = Ended }) D
+recv-ended S isn t D inv =
+    (inv.0, λ z. absurd (true-false false z refl), λ z. absurd (true-false false z refl),
+     λ z. absurd (true-false false z refl))
+
+-- A step that keeps the control block and delivers nothing.
+pub recv-keep : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (out : List Segment-Type) (D : List ℕ)
+    → RecvInv S isn t D → RecvStep S isn D (t, buf, out, [])
+recv-keep S isn t buf out D inv = recv-nil S isn t D inv
+
+-- ---- The application's events
+
+pub recv-passive_open : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (passive_open t buf)
+recv-passive_open S isn t buf D inv =
+    elim t.state as (λ x. t.state ≡ x → RecvStep S isn D (passive_open t buf)) [
+      | Closed ↦ λ e.
+          let empty : D ≡ [] = inv.1 (rw e refl) in
+          let s = record t { state = Listening } in
+          let fresh : RecvInv S isn s D =
+              (inv.0, λ _. empty, λ z. absurd (true-false false z refl), λ z. absurd (true-false false z refl)) in
+          along S isn D (passive_open t buf) (stay s buf) (rw e refl) (recv-stay S isn s buf D fresh)
+      | _ ↦ λ e. along S isn D (passive_open t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+    ] refl
+
+pub recv-send : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf bytes D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (send t buf bytes)
+recv-send S isn t buf bytes D inv = elim (bool-cases (accepts_send t.state)) [
+  | inl a ↦ along S isn D (send t buf bytes) (finish t (buf ++ bytes) false []) (rw a refl)
+              (recv-finish S isn t (buf ++ bytes) false [] D (recv-nil S isn t D inv))
+  | inr a ↦ along S isn D (send t buf bytes) (stay t buf) (rw a refl) (recv-stay S isn t buf D inv)
+]
+
+pub recv-close : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (close t buf)
+recv-close S isn t buf D inv =
+    let c = close-classes t.state in
+    recv-finish S isn (record t { state = after_close t.state }) buf false [] D
+        (recv-relabel S isn t (D ++ []) (after_close t.state) (recv-nil S isn t D inv) c.0 c.1 c.2)
+
+pub recv-resend : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (resend t buf)
+recv-resend S isn t buf D inv = elim (bool-cases (ltb 0 t.flight)) [
+  | inl a ↦ along S isn D (resend t buf) (t, buf, [ data_seg t t.una (take (resend_size t buf) buf) ], [])
+              (rw a refl) (recv-keep S isn t buf [ data_seg t t.una (take (resend_size t buf) buf) ] D inv)
+  | inr a ↦ elim (bool-cases (eqb (fin_out t) 1)) [
+      | inl b ↦ along S isn D (resend t buf) (t, buf, [ fin_seg t t.una ], []) (rw (a, b) refl)
+                  (recv-keep S isn t buf [ fin_seg t t.una ] D inv)
+      | inr b ↦ along S isn D (resend t buf) (finish t buf false []) (rw (a, b) refl)
+                  (recv-finish S isn t buf false [] D (recv-nil S isn t D inv))
+    ]
+]
+
+pub recv-tick : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (tick t buf)
+recv-tick S isn t buf D inv =
+    elim t.state as (λ x. t.state ≡ x → RecvStep S isn D (tick t buf)) [
+      | SynSent ↦ λ e. along S isn D (tick t buf) (t, buf, [ syn_seg t ], []) (rw e refl) (recv-keep S isn t buf [ syn_seg t ] D inv)
+      | SynRcvd ↦ λ e. along S isn D (tick t buf) (t, buf, [ synack_seg t ], []) (rw e refl) (recv-keep S isn t buf [ synack_seg t ] D inv)
+      | Closed ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+      | Listening ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+      | TimeWait ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+      | Ended ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+      | _ ↦ λ e. along S isn D (tick t buf) (resend t buf) (rw e refl) (recv-resend S isn t buf D inv)
+    ] refl
+
+-- ---- Segments
+
+-- Building the invariant in each class.
+pub recv-synced : (S : List ℕ) (isn : ℕ) (u : Tcb) (E : List ℕ) → E ≡ take (length E) S
+    → synced u.state ≡ true → before_syn u.state ≡ false → after_peer_fin u.state ≡ false
+    → u.nxt ≡ seq_add isn (1 + length E) → RecvInv S isn u E
+recv-synced S isn u E prefix sy bs af nx =
+    (prefix, λ z. absurd (true-false (before_syn u.state) z bs), λ _. nx,
+     λ z. absurd (true-false (after_peer_fin u.state) z af))
+
+pub recv-finned : (S : List ℕ) (isn : ℕ) (u : Tcb) (E : List ℕ) → E ≡ S
+    → after_peer_fin u.state ≡ true → before_syn u.state ≡ false → synced u.state ≡ false
+    → u.nxt ≡ seq_add isn (2 + length S) → RecvInv S isn u E
+recv-finned S isn u E whole af bs sy nx =
+    let prefix : E ≡ take (length E) S = whole ∙ sym (take-length S) ∙ ap (λ l. take (length l) S) (sym whole) in
+    (prefix, λ z. absurd (true-false (before_syn u.state) z bs), λ z. absurd (true-false (synced u.state) z sy),
+     λ _. (whole, nx))
+
+pub recv-update : (S : List ℕ) (isn : ℕ) (t u : Tcb) (D E : List ℕ) → RecvInv S isn t D
+    → u.state ≡ t.state → u.nxt ≡ t.nxt → E ≡ D → RecvInv S isn u E
+recv-update S isn t u D E inv es en ee = rw (es, en, ee) inv
+
+pub recv-data_stage : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p D : List ℕ)
+    → RecvInv S isn t D → t.nxt < 4294967296 → HeaderOk h → isn < 4294967296 → length S < 2147483648
+    → has_syn h ≡ false → Honest S isn h p → RecvStep S isn D (data_stage t buf h p)
+recv-data_stage S isn t buf h p D inv nsmall hok small long nosyn honest =
+    let got = deliver t h p in
+    let fin = fin_taken t h p in
+    let s = record t { nxt = seq_add t.nxt (length got + bit fin); state = cond fin (after_fin t.state) t.state } in
+    let owe = ltb 0 (length p + bit (has_fin h)) && not (is_ended s.state) in
+    let next : RecvInv S isn s (D ++ got) = elim (bool-cases (receives t.state)) [
+      | inr nr ↦
+          let dn = deliver-not-receiving t h p nr in
+          let gl : length got ≡ 0 = ap length dn.0 in
+          let fb : bit fin ≡ 0 = ap bit dn.1 in
+          recv-update S isn t s D (D ++ got) inv (ap (λ b. cond b (after_fin t.state) t.state) dn.1)
+              (omega (gl, fb, nsmall)) (ap (λ l. D ++ l) dn.0 ∙ append-nil D)
+      | inl rcv ↦
+          let cl = receives-classes t.state rcv in
+          let nx : t.nxt ≡ seq_add isn (1 + length D) = inv.2 cl.0 in
+          let di = deliver-in-order S isn t h p D hok small long rcv nosyn honest inv.0 nx in
+          let len : length (D ++ got) ≡ length D + length got = length-append D got in
+          elim (bool-cases fin) [
+            | inr nf ↦
+                let es : s.state ≡ t.state = ap (λ b. cond b (after_fin t.state) t.state) nf in
+                let fb : bit fin ≡ 0 = ap bit nf in
+                recv-synced S isn s (D ++ got) (di.0 ∙ ap (λ k. take k S) (sym len))
+                    (ap synced es ∙ cl.0) (ap before_syn es ∙ cl.1) (ap after_peer_fin es ∙ cl.2)
+                    (omega (nx, fb, len))
+            | inl yf ↦
+                let es : s.state ≡ after_fin t.state = ap (λ b. cond b (after_fin t.state) t.state) yf in
+                let fb : bit fin ≡ 1 = ap bit yf in
+                let all : length D + length got ≡ length S = di.2 yf in
+                recv-finned S isn s (D ++ got) (di.0 ∙ ap (λ k. take k S) all ∙ take-length S)
+                    (ap after_peer_fin es ∙ cl.3) (ap before_syn es ∙ cl.4) (ap synced es ∙ cl.5)
+                    (omega (nx, fb, all))
+          ]
+    ] in
+    recv-finish S isn s buf owe got D next
+
+pub recv-ack_stage : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p D : List ℕ)
+    → RecvInv S isn t D → t.nxt < 4294967296 → HeaderOk h → isn < 4294967296 → length S < 2147483648
+    → has_syn h ≡ false → Honest S isn h p → RecvStep S isn D (ack_stage t buf h p)
+recv-ack_stage S isn t buf h p D inv nsmall hok small long nosyn honest =
+    elim (bool-cases (is_synrcvd t.state)) [
+      | inl a ↦
+          let st : t.state ≡ SynRcvd = synrcvd-is t.state a in
+          elim (bool-cases (eqb h.ack (seq_add t.iss 1))) [
+            | inl b ↦
+                let u = record t { state = Established; una = h.ack; wnd = h.window } in
+                let inv2 : RecvInv S isn u D =
+                    recv-relabel S isn t D Established inv (λ z. absurd (true-false false z refl))
+                        (λ _. ap synced st) (λ z. absurd (true-false false z refl)) in
+                along S isn D (ack_stage t buf h p) (data_stage u buf h p) (rw (a, b) refl)
+                    (recv-data_stage S isn u buf h p D inv2 nsmall hok small long nosyn honest)
+            | inr b ↦ along S isn D (ack_stage t buf h p) (stay t buf) (rw (a, b) refl) (recv-stay S isn t buf D inv)
+          ]
+      | inr a ↦ elim (bool-cases (leb (acked t h) (outstanding t))) [
+          | inl b ↦
+              let u = take_ack t h in
+              let inv2 : RecvInv S isn u D = elim (bool-cases (ltb t.flight (acked t h))) [
+                | inl c ↦
+                    let fc = fin-acked-classes t.state in
+                    rw c (recv-relabel S isn t D (after_fin_acked t.state) inv fc.0 fc.1 fc.2)
+                | inr c ↦ rw c (recv-relabel S isn t D t.state inv (λ z. z) (λ z. z) (λ z. z))
+              ] in
+              along S isn D (ack_stage t buf h p) (data_stage u (drop (acked_data t h) buf) h p) (rw (a, b) refl)
+                  (recv-data_stage S isn u (drop (acked_data t h) buf) h p D inv2 nsmall hok small long nosyn honest)
+          | inr b ↦ elim (bool-cases (ltb (acked t h) 2147483648)) [
+              | inl c ↦ along S isn D (ack_stage t buf h p) (answer t buf) (rw (a, b, c) refl) (recv-answer S isn t buf D inv)
+              | inr c ↦ along S isn D (ack_stage t buf h p) (data_stage t buf h p) (rw (a, b, c) refl)
+                          (recv-data_stage S isn t buf h p D inv nsmall hok small long nosyn honest)
+            ]
+        ]
+    ]
+
+pub recv-sync_seg : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p D : List ℕ)
+    → RecvInv S isn t D → t.nxt < 4294967296 → HeaderOk h → isn < 4294967296 → length S < 2147483648
+    → Honest S isn h p → RecvStep S isn D (sync_seg t buf h p)
+recv-sync_seg S isn t buf h p D inv nsmall hok small long honest =
+    let r = sync_seg t buf h p in
+    elim (bool-cases (acceptable t h p)) [
+      | inr a ↦ elim (bool-cases (has_rst h)) [
+          | inl b ↦ along S isn D r (stay t buf) (rw (a, b) refl) (recv-stay S isn t buf D inv)
+          | inr b ↦ along S isn D r (answer t buf) (rw (a, b) refl) (recv-answer S isn t buf D inv)
+        ]
+      | inl a ↦ elim (bool-cases (has_rst h)) [
+          | inl b ↦ elim (bool-cases (eqb (behind t h) 0)) [
+              | inl c ↦ along S isn D r (stay (record t { state = Ended }) buf) (rw (a, b, c) refl)
+                          (recv-stay S isn (record t { state = Ended }) buf D (recv-ended S isn t D inv))
+              | inr c ↦ along S isn D r (answer t buf) (rw (a, b, c) refl) (recv-answer S isn t buf D inv)
+            ]
+          | inr b ↦ elim (bool-cases (has_syn h)) [
+              | inl c ↦ along S isn D r (answer t buf) (rw (a, b, c) refl) (recv-answer S isn t buf D inv)
+              | inr c ↦ elim (bool-cases (has_ack h)) [
+                  | inr d ↦ along S isn D r (stay t buf) (rw (a, b, c, d) refl) (recv-stay S isn t buf D inv)
+                  | inl d ↦ along S isn D r (ack_stage t buf h p) (rw (a, b, c, d) refl)
+                              (recv-ack_stage S isn t buf h p D inv nsmall hok small long c honest)
+                ]
+            ]
+        ]
+    ]
+
+pub recv-listen_seg : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (h : TcpHeader) (D : List ℕ)
+    → RecvInv S isn t D → before_syn t.state ≡ true → (has_syn h ≡ true → h.seq ≡ isn)
+    → RecvStep S isn D (listen_seg t buf h)
+recv-listen_seg S isn t buf h D inv pre synat =
+    let empty : D ≡ [] = inv.1 pre in
+    elim (bool-cases (has_rst h || (has_ack h || not (has_syn h)))) [
+      | inl a ↦ along S isn D (listen_seg t buf h) (stay t buf) (rw a refl) (recv-stay S isn t buf D inv)
+      | inr a ↦
+          let syn : has_syn h ≡ true = grind_qf only (a) in
+          let s = record t {
+            state = SynRcvd; remote_port = h.src_port; irs = h.seq; nxt = seq_add h.seq 1;
+            una = t.iss; wnd = h.window; flight = 0; fin_sent = false } in
+          let nx : s.nxt ≡ seq_add isn (1 + length D) =
+              ap (λ x. seq_add x 1) (synat syn) ∙ ap (λ d. seq_add isn (1 + length d)) (sym empty) in
+          let fresh : RecvInv S isn s D =
+              (inv.0, λ z. absurd (true-false false z refl), λ _. nx, λ z. absurd (true-false false z refl)) in
+          along S isn D (listen_seg t buf h) (s, buf, [ synack_seg s ], []) (rw a refl)
+              (recv-keep S isn s buf [ synack_seg s ] D fresh)
+    ]
+
+pub recv-synsent_seg : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (h : TcpHeader) (D : List ℕ)
+    → RecvInv S isn t D → before_syn t.state ≡ true → (has_syn h ≡ true → h.seq ≡ isn)
+    → RecvStep S isn D (synsent_seg t buf h)
+recv-synsent_seg S isn t buf h D inv pre synat =
+    let empty : D ≡ [] = inv.1 pre in
+    let r = synsent_seg t buf h in
+    elim (bool-cases (has_ack h && not (syn_acked t h))) [
+      | inl a ↦ along S isn D r (stay t buf) (rw a refl) (recv-stay S isn t buf D inv)
+      | inr a ↦ elim (bool-cases (has_rst h)) [
+          | inl b ↦ elim (bool-cases (syn_acked t h)) [
+              | inl c ↦ along S isn D r (stay (record t { state = Ended }) buf) (rw (a, b, c) refl)
+                          (recv-stay S isn (record t { state = Ended }) buf D (recv-ended S isn t D inv))
+              | inr c ↦ along S isn D r (stay t buf) (rw (a, b, c) refl) (recv-stay S isn t buf D inv)
+            ]
+          | inr b ↦ elim (bool-cases (has_syn h)) [
+              | inr c ↦ along S isn D r (stay t buf) (rw (a, b, c) refl) (recv-stay S isn t buf D inv)
+              | inl c ↦
+                  let nx : seq_add h.seq 1 ≡ seq_add isn (1 + length (D ++ [])) =
+                      ap (λ x. seq_add x 1) (synat c) ∙ ap (λ d. seq_add isn (1 + length (d ++ []))) (sym empty) in
+                  elim (bool-cases (syn_acked t h)) [
+                    | inl d ↦
+                        let u = record t { state = Established; irs = h.seq; nxt = seq_add h.seq 1; una = h.ack;
+                                           wnd = h.window } in
+                        let fresh : RecvInv S isn u (D ++ []) =
+                            ((recv-nil S isn t D inv).0, λ z. absurd (true-false false z refl), λ _. nx,
+                             λ z. absurd (true-false false z refl)) in
+                        along S isn D r (finish u buf true []) (rw (a, b, c, d) refl) (recv-finish S isn u buf true [] D fresh)
+                    | inr d ↦
+                        let u = record t { state = SynRcvd; irs = h.seq; nxt = seq_add h.seq 1 } in
+                        let fresh : RecvInv S isn u (D ++ []) =
+                            ((recv-nil S isn t D inv).0, λ z. absurd (true-false false z refl), λ _. nx,
+                             λ z. absurd (true-false false z refl)) in
+                        along S isn D r (u, buf, [ synack_seg u ], []) (rw (a, b, c, d) refl) fresh
+                  ]
+            ]
+        ]
+    ]
+
+pub recv-segment : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p D : List ℕ)
+    → RecvInv S isn t D → t.nxt < 4294967296 → HeaderOk h → isn < 4294967296 → length S < 2147483648
+    → Honest S isn h p → RecvStep S isn D (segment t buf h p)
+recv-segment S isn t buf h p D inv nsmall hok small long honest =
+    let r = segment t buf h p in
+    elim t.state as (λ x. t.state ≡ x → RecvStep S isn D r) [
+      | Closed ↦ λ e. along S isn D r (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+      | Ended ↦ λ e. along S isn D r (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
+      | Listening ↦ λ e. elim (bool-cases (eqb h.dst_port t.local_port)) [
+          | inl a ↦ along S isn D r (listen_seg t buf h) (rw (e, a) refl)
+                      (recv-listen_seg S isn t buf h D inv (ap before_syn e) honest.0)
+          | inr a ↦ along S isn D r (stay t buf) (rw (e, a) refl) (recv-stay S isn t buf D inv)
+        ]
+      | SynSent ↦ λ e. elim (bool-cases (ports_match t h)) [
+          | inl a ↦ along S isn D r (synsent_seg t buf h) (rw (e, a) refl)
+                      (recv-synsent_seg S isn t buf h D inv (ap before_syn e) honest.0)
+          | inr a ↦ along S isn D r (stay t buf) (rw (e, a) refl) (recv-stay S isn t buf D inv)
+        ]
+      | _ ↦ λ e. elim (bool-cases (ports_match t h)) [
+          | inl a ↦ along S isn D r (sync_seg t buf h p) (rw (e, a) refl)
+                      (recv-sync_seg S isn t buf h p D inv nsmall hok small long honest)
+          | inr a ↦ along S isn D r (stay t buf) (rw (e, a) refl) (recv-stay S isn t buf D inv)
+        ]
+    ] refl
+
+-- ---- The theorem: every step keeps the invariant, the delivered bytes appended.
+
+pub in-order : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) (ev : Event)
+    → TcbOk t → EventOk ev → isn < 4294967296 → length S < 2147483648 → HonestEvent S isn ev
+    → RecvInv S isn t D → RecvInv S isn (step t buf ev).0 (D ++ (step t buf ev).3)
+in-order S isn t buf D Open tok eok small long hon inv = recv-active_open S isn t buf D inv
+in-order S isn t buf D Listen tok eok small long hon inv = recv-passive_open S isn t buf D inv
+in-order S isn t buf D (Segment h p) tok eok small long hon inv = recv-segment S isn t buf h p D inv tok.7 eok small long hon
+in-order S isn t buf D (Send bytes) tok eok small long hon inv = recv-send S isn t buf bytes D inv
+in-order S isn t buf D Close tok eok small long hon inv = recv-close S isn t buf D inv
+in-order S isn t buf D Tick tok eok small long hon inv = recv-tick S isn t buf D inv
