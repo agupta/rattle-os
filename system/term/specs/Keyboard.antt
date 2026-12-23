@@ -1,0 +1,99 @@
+-- The keyboard: PS/2 scancode set 1 (as the i8042 delivers it on /kbd), US layout.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+
+-- The modifier state: each shift key held, caps lock on, the caps lock key held (so that a
+-- key repeat does not toggle it again), and an 0xE0 prefix just seen.
+pub record Keys : Type 0 where
+  pub lshift : Bool
+  pub rshift : Bool
+  pub caps : Bool
+  pub caps_held : Bool
+  pub ext : Bool
+
+abbrev pub start : Keys
+start = record { lshift = false; rshift = false; caps = false; caps_held = false; ext = false }
+
+-- The byte of each make code 0x00 to 0x39, without shift; 0 for a key that gives none (Esc, Tab,
+-- Ctrl, the shift keys, Alt). Row by row: Esc 1 2 3 4 5 6 7 8 9 0 - = Backspace, Tab q w e r t y u
+-- i o p [ ] Enter, Ctrl a s d f g h j k l ; ' `, LShift \ z x c v b n m , . / RShift, keypad *, Alt,
+-- space.
+abbrev pub plain_table : List ℕ
+plain_table = [
+    0, 0, 49, 50, 51, 52, 53, 54, 55, 56, 57, 48, 45, 61, 8,
+    0, 113, 119, 101, 114, 116, 121, 117, 105, 111, 112, 91, 93, 10,
+    0, 97, 115, 100, 102, 103, 104, 106, 107, 108, 59, 39, 96,
+    0, 92, 122, 120, 99, 118, 98, 110, 109, 44, 46, 47, 0,
+    42, 0, 32 ]
+
+-- The same keys with shift: ! @ # $ % ^ & * ( ) _ + and the capitals { } : " ~ | < > ?.
+abbrev pub shift_table : List ℕ
+shift_table = [
+    0, 0, 33, 64, 35, 36, 37, 94, 38, 42, 40, 41, 95, 43, 8,
+    0, 81, 87, 69, 82, 84, 89, 85, 73, 79, 80, 123, 125, 10,
+    0, 65, 83, 68, 70, 71, 72, 74, 75, 76, 58, 34, 126,
+    0, 124, 90, 88, 67, 86, 66, 78, 77, 60, 62, 63, 0,
+    42, 0, 32 ]
+
+abbrev pub plain : ℕ → ℕ
+plain c = get_or plain_table c 0
+
+abbrev pub shifted : ℕ → ℕ
+shifted c = get_or shift_table c 0
+
+-- A letter key: its plain byte is a to z. Caps lock reverses shift for these keys only.
+abbrev pub is_letter : ℕ → Bool
+is_letter c = leb 97 (plain c) && leb (plain c) 122
+
+abbrev pub use_shift : Keys → ℕ → Bool
+use_shift k c = cond (k.caps && is_letter c) (not (k.lshift || k.rshift)) (k.lshift || k.rshift)
+
+-- The byte of make code c (below 0x3a) in state k; 0 means none.
+abbrev pub byte_of : Keys → ℕ → ℕ
+byte_of k c = cond (use_shift k c) (shifted c) (plain c)
+
+abbrev pub some_byte : ℕ → Option ℕ
+some_byte v = cond (eqb v 0) None (Some v)
+
+-- After 0xE0: keypad Enter (0x1c) gives a newline and keypad / (0x35) a slash; every other
+-- extended code (arrows, right Ctrl and Alt, the fake shifts 0xE0 0x2A and 0xE0 0xAA, releases)
+-- gives nothing and changes no modifier.
+abbrev pub ext_byte : ℕ → Option ℕ
+ext_byte c = cond (eqb c 28) (Some 10) (cond (eqb c 53) (Some 47) None)
+
+-- One scancode byte: the new state, and the byte it gives, if any. A release is the make code
+-- plus 0x80; releases give nothing. Caps lock (0x3a) toggles when pressed, not again while held.
+abbrev pub key_step : Keys → ℕ → Keys × Option ℕ
+key_step k c =
+    cond (eqb c 224) (record k { ext = true }, None)
+    (cond k.ext (record k { ext = false }, ext_byte c)
+    (cond (eqb c 42) (record k { lshift = true }, None)
+    (cond (eqb c 170) (record k { lshift = false }, None)
+    (cond (eqb c 54) (record k { rshift = true }, None)
+    (cond (eqb c 182) (record k { rshift = false }, None)
+    (cond (eqb c 58) (record k { caps = cond k.caps_held k.caps (not k.caps); caps_held = true }, None)
+    (cond (eqb c 186) (record k { caps_held = false }, None)
+    (cond (ltb c 58) (k, some_byte (byte_of k c))
+    (k, None)))))))))
+
+abbrev pub bytes_of : Option ℕ → List ℕ
+bytes_of None = []
+bytes_of (Some b) = [ b ]
+
+-- Many scancodes: the state, and every byte given, in order.
+abbrev pub keys_step : Keys × List ℕ → ℕ → Keys × List ℕ
+keys_step s c = ((key_step s.0 c).0, s.1 ++ bytes_of (key_step s.0 c).1)
