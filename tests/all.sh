@@ -94,5 +94,8 @@ QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py 
 timeout 200 python3 tests/netd.py || r=1
 # the system image, five boots on one disk (tests/image.sh)
 sh tests/image.sh || r=1
+# the system image on the display: keys over QMP, screendumps checked against a model, a reboot that
+# shows the object again; then tests/image.sh again with no display (tests/imagescreen.sh)
+sh tests/imagescreen.sh || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

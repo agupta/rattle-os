@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive a running QEMU from a FEED command (tests/run.sh) over QMP.
 
-  qmp.py wait LOG TEXT          wait (up to 60 s) until the serial log LOG has TEXT
+  qmp.py wait LOG TEXT [N]      wait (up to 60 s) until the serial log LOG has TEXT (N times, default 1)
   qmp.py dump SOCKET FILE       QMP screendump of the display to FILE (PPM)
   qmp.py keys SOCKET KEY...     QMP send-key, one key (press and release) at a time; KEY may
                                 be a chord such as shift-h (the keys pressed in order, then
@@ -46,7 +46,8 @@ def qmp(path, commands):
 what = sys.argv[1]
 if what == "wait":
     for _ in range(600):
-        if os.path.exists(sys.argv[2]) and sys.argv[3] in open(sys.argv[2], errors="replace").read():
+        n = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+        if os.path.exists(sys.argv[2]) and open(sys.argv[2], errors="replace").read().count(sys.argv[3]) >= n:
             break
         time.sleep(0.1)
     else:
