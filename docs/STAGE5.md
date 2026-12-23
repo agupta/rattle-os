@@ -196,3 +196,26 @@ console and `/kbd` (through `term::Keymap`), merged in arrival order. Without th
 exactly as today. Every contract `system/image` proves today stays proved, with the screen's
 writes added to the per-command call lists (`/fb` writes are not disk writes: `ran-above`,
 `ran-read-only`, `ran-unchanged` and `ran-disk` keep their statements about the disk).
+
+## browse: the browser shell (crate `system/browse`, depends on `//doc`, `//term`, `//gfx`, `//store`)
+
+- Pure core `Browser`: the current page (target, `doc::Document`, its layout, a `doc::View`), the
+  selected link, a history stack, and an address line being edited. `step(&mut self, Input) ->
+  Vec<Effect>`, `Input` being a key byte (from `term::Keymap`), a mouse event (pointer moved to
+  `(x, y)`, button pressed), or `Loaded(target, Result<bytes>)`; `Effect` being `Load(target)` or
+  `Redraw`. Keys: scroll by line and page, next/previous link, Enter to follow, back, `g` to edit
+  the address line, `q` to quit. A click on a link line follows it.
+- Contracts against a spec transition function: the page shown is always `parse` of the bytes
+  last loaded for the target at the top of the history; back after following returns to the
+  previous target and scroll position; the selected link is always a link line of the current
+  layout or none; the view stays in range; a `Load` is only ever issued for a target that is a
+  link of the current page or the typed address; total on any input.
+- `draw(&Browser, &mut gfx::Surface)`: title bar with the target, the view, the selected link
+  highlighted, a status line, the pointer; stated with doc's and gfx's specs.
+- Mouse: a pure decoder for `/mouse` 3-byte PS/2 packets (resync on bit 3, signs, clamping the
+  pointer to the screen), proved against a spec.
+- Targets for now: `about:` built-in pages, and `store:<64 hex>` for an object in a `store::Store`.
+  `http:` targets are a later wave; `Load` just carries the bytes of the target.
+- `demo` binary on the nucleus: `/fb`, `/kbd`, `/mouse`; a few built-in pages linking to each
+  other and to objects put in an in-memory store at start-up. QEMU test: keys and mouse over QMP,
+  screendumps checked against an independent Python model, the visited targets logged on serial.
