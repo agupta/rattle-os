@@ -1,0 +1,124 @@
+//! Where an IPv4 packet goes on the link: the next hop (the destination itself on our subnet, else
+//! the gateway), its hardware address from the ARP cache, and packets that wait for an ARP reply.
+
+use crate::{ArpEntry, Config, Waiting, WAIT_MAX};
+use net::{arp, ethernet, ipv4, ArpPacket, EthHeader};
+
+/// Whether `a` and `b` are the same bytes.
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `d` is on our subnet: it agrees with our address on every bit of the netmask.
+fn on_link(cfg: &Config, d: &[u8; 4]) -> bool
+    ensures { result ≡ specs.on_link cfg.now d.now }
+{
+    let m = cfg.netmask;
+    let a = cfg.me.ip;
+    (d[0] & m[0]) == (a[0] & m[0])
+        && (d[1] & m[1]) == (a[1] & m[1])
+        && (d[2] & m[2]) == (a[2] & m[2])
+        && (d[3] & m[3]) == (a[3] & m[3])
+}
+
+/// The address whose hardware address a packet to `d` is sent to.
+pub fn next_hop(cfg: &Config, d: &[u8; 4]) -> [u8; 4]
+    ensures { result ≡ specs.next_hop cfg.now d.now }
+{
+    if on_link(cfg, d) { *d } else { cfg.gateway }
+}
+
+/// The hardware address the cache holds for `ip`: its first entry for `ip`.
+pub fn lookup(cache: &[ArpEntry], ip: &[u8; 4]) -> Option<[u8; 6]>
+    ensures { result ≡ specs.lookup cache.now ip.now }
+{
+    for e in cache {
+        if same(&e.ip, ip) {
+            return Some(e.mac);
+        }
+    }
+    None
+}
+
+/// The cache after learning that `ip` is at `mac`: that entry first, then the others (but none
+/// other for `ip`), at most `ARP_SIZE` (8) in all.
+pub fn learn(cache: &mut Vec<ArpEntry>, ip: [u8; 4], mac: [u8; 6])
+    ensures { cache.new ≡ specs.learn cache.old ip mac }
+{
+    let keep = if cache.len() < 7 { cache.len() } else { 7 };
+    let old = core::mem::replace(cache, Vec::new());
+    cache.push(ArpEntry { ip, mac });
+    for e in &old[..keep] {
+        if !same(&e.ip, &ip) {
+            cache.push(*e);
+        }
+    }
+}
+
+/// The ARP request (RFC 826) for `hop`'s hardware address, broadcast from our addresses.
+pub fn arp_request(cfg: &Config, hop: [u8; 4]) -> Vec<u8>
+    ensures { result ≡ specs.arp_request cfg.now hop }
+{
+    let request = ArpPacket { op: 1, sha: cfg.me.mac, spa: cfg.me.ip, tha: [0u8; 6], tpa: hop };
+    let mut body = Vec::new();
+    arp::write(&request, &[0u8; 0], &mut body);
+    let mut frame = Vec::new();
+    ethernet::write(&EthHeader { dst: [255u8; 6], src: cfg.me.mac, ethertype: 0x0806 }, &body, &mut frame);
+    frame
+}
+
+/// Sends the IPv4 packet `packet` (from our address) towards its destination: in a frame to its
+/// next hop's hardware address if the cache has it; otherwise it waits for an ARP reply (if
+/// there is room) and, if `ask`, an ARP request for the next hop is sent. A packet that does not
+/// parse as IPv4 from our address is dropped.
+pub fn route(cfg: &Config, cache: &[ArpEntry], waiting: &mut Vec<Waiting>, packet: Vec<u8>, ask: bool, out: &mut Vec<Vec<u8>>)
+    ensures { specs.Sent cfg.now cache.now out.old out.new }
+{
+    let header = match ipv4::parse(&packet) {
+        None => return,
+        Some((h, _)) => h,
+    };
+    if !same(&header.src, &cfg.me.ip) {
+        return;
+    }
+    let hop = next_hop(cfg, &header.dst);
+    match lookup(cache, &hop) {
+        Some(mac) => {
+            let mut frame = Vec::new();
+            ethernet::write(&EthHeader { dst: mac, src: cfg.me.mac, ethertype: 0x0800 }, &packet, &mut frame);
+            out.push(frame);
+        }
+        None => {
+            if ask {
+                out.push(arp_request(cfg, hop));
+            }
+            if waiting.len() < WAIT_MAX {
+                waiting.push(Waiting { hop, packet });
+            }
+        }
+    }
+}
+
+/// Routes again every waiting packet, after the cache has learned an address. Those still
+/// unresolved wait again, without a new request.
+pub fn flush(cfg: &Config, cache: &[ArpEntry], waiting: &mut Vec<Waiting>, out: &mut Vec<Vec<u8>>)
+    ensures { specs.Sent cfg.now cache.now out.old out.new }
+{
+    let old = core::mem::replace(waiting, Vec::new());
+    for w in old {
+        let Waiting { hop: _, packet } = w;
+        route(cfg, cache, waiting, packet, false, out);
+    }
+}
