@@ -2,20 +2,26 @@ CFLAGS := -O2 -fno-strict-aliasing -ffreestanding -fno-pic -fno-stack-protector 
 # Stand-ins for Rattle output: static PIE, no libc, red zone on, x86-64-v3.
 TCFLAGS := -O2 -march=x86-64-v3 -ffreestanding -fno-builtin -fno-tree-loop-distribute-patterns \
            -fno-stack-protector -fcf-protection=none -nostdlib -static-pie -fpie -Wall -Wextra
-QEMU := timeout 120 qemu-system-x86_64 -cpu max -m 256M -display none -serial stdio -no-reboot \
+# SCREEN: where the display (/fb, docs/STAGE5.md) is shown; none by default, so
+# `make run` works headless. For example `make run SCREEN=gtk` for a window, or
+# `make run SCREEN=vnc=:1` for VNC on port 5901. Keyboard and mouse input then
+# go to /kbd and /mouse while the window or VNC client has focus.
+SCREEN ?= none
+QEMU := timeout 120 qemu-system-x86_64 -cpu max -m 256M -display $(SCREEN) -serial stdio -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=4
 # The devices of docs/STAGE3.md: legacy virtio-blk on DISK and legacy virtio-net
 # on QEMU user networking (guest 10.0.2.15, gateway 10.0.2.2). romfile= skips
 # the network boot ROM, which the nucleus does not need.
+# -vga std is the display of docs/STAGE5.md (the PS/2 keyboard and mouse are always there).
 DISK ?= build/disk.img
 DISK_BYTES ?= 64M
 DEVICES := -drive file=$(DISK),format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on \
-           -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile=
+           -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,romfile= -vga std
 
 # INIT can be any static-PIE x86-64 Linux-ABI ELF, such as one Rattle emits.
 INIT ?= build/stand-in.elf
 TESTS := hello startup memory threads preempt fault_ud fault_null fault_int3 fault_threads \
-         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net
+         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net fb kbd kbd_nofb mouse
 
 build/nucleus.elf: nucleus/boot.S nucleus/kernel.c nucleus/link.ld
 	mkdir -p build
@@ -40,6 +46,9 @@ build/shoot_unmap.elf: tests/shoot.c tests/sys.h
 	gcc $(TCFLAGS) -o $@ $<
 
 build/disk2.elf: tests/disk.c tests/sys.h
+	gcc $(TCFLAGS) -o $@ $<
+
+build/kbd_nofb.elf: tests/kbd.c tests/sys.h
 	gcc $(TCFLAGS) -o $@ $<
 
 # The system image, built and verified on the build host (tools/rbuild).

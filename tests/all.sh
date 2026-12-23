@@ -51,6 +51,27 @@ python3 tests/diskimg.py 1 || r=1
 SMP=4 QARGS="$DEVS_DISK" t smp4_disk_boot2 0 'disk2: found BOOT1-MARK;disk2 ok' build/disk2.elf
 python3 tests/diskimg.py 2 || r=1
 SMP=2 QARGS="$DEVS_NET" t smp2_net 0 'virtio-net;net: mac 52:54:00:12:34:56;net: 10.0.2.2 is at 52:55:0a:00:02:02;net ok' build/net.elf
+# the display and keyboard (docs/STAGE5.md): the host takes a screendump over QMP once the
+# program has drawn, then lets it finish; keys are pressed over QMP once it is reading
+fb() {  # fb NAME [SMP]
+    rm -f build/$1.ppm
+    VGA=std SMP=${2:-1} QARGS="-qmp unix:build/$1.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/$1.log 'fb: drawn' \
+        && python3 tests/qmp.py dump build/$1.qmp build/$1.ppm; printf '\n'" \
+        t $1 0 'display: 1024x768x32 at;fb: drawn;fb ok' build/fb.elf
+    python3 tests/fbcheck.py $1 build/$1.ppm || r=1
+}
+kbd() {  # kbd NAME VGA [SMP] PROGRAM TEXT
+    VGA=$2 SMP=$3 QARGS="-qmp unix:build/$1.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/$1.log 'kbd: reading' \
+        && python3 tests/qmp.py keys build/$1.qmp a b ret" t $1 0 "$5;kbd: 1e 9e 30 b0 1c 9c;kbd ok" $4
+}
+fb fb
+fb smp4_fb 4
+kbd kbd std 1 build/kbd.elf 'kbd: reading'
+kbd kbd_nofb none 1 build/kbd_nofb.elf 'kbd: no display'
+kbd smp4_kbd std 4 build/kbd.elf 'CPU 3 up'
+# a move right 10 and down 5 (PS/2 counts up as positive), a left press, a release
+QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
+    && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
 # netd answers ARP and ping on a UDP-backed card; the script stops QEMU itself
 timeout 200 python3 tests/netd.py || r=1
 # the system image, five boots on one disk (tests/image.sh)
