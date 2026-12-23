@@ -110,3 +110,9 @@ build/browse.elf: $(shell find system/browse system/doc system/gfx system/term s
 	timeout 1800 tools/rbuild build //browse/...
 	timeout 300 tools/rbuild fetch //browse/demo:demo $@
 test: build/browse.elf
+# One URL to bytes (system/fetch and its demo): tests/fetch.py serves HTTP and answers DNS on the host.
+build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net system/tcp system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //fetch/... //stack //wire
+	timeout 300 tools/rbuild fetch //fetch/demo:demo $@
+test: build/fetch.elf

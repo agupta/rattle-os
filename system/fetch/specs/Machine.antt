@@ -1,0 +1,310 @@
+-- The fetch as a machine: what it does with each event. A step changes only the fetch: the inputs
+-- it wants the stack stepped on are appended to `todo`, and how the fetch stands is `status`.
+-- `Fetch::step` then steps the stack on `todo`, in order (`Run.antt`).
+--
+-- Phases: 0 not started, 1 resolving (a DNS query sent), 2 connecting (`Connect` given to the
+-- stack), 3 opening (the stack's slot is known; waiting for the handshake), 4 receiving (the
+-- request written), 5 over (done or failed).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.fetch.types use
+    Fetch, Params, Event, Transport, Plain, Start, Tick, Out, Pending, Done, Failed, Over,
+    BadUrl, Https, BadName, NoAddress, DnsTimeout, NoSlot, Refused, Reset, Http, BodyTooLarge,
+    TooManyRedirects, Timeout
+from Rattle.fetch.types use Error as FetchError
+from Rattle.stack.types use Input, Output, Connect, Write, Shutdown, Bind, UdpSend, Opened, Full, Data, Udp
+from Rattle.stack.types use Status as Told
+from Rattle.stack.specs.Table use state_code
+from Rattle.net.specs.Respond use same
+from Rattle.wire.types use Header, HttpError, HttpResponse, Response, ARecord, Url
+from Rattle.wire.specs.Url use parse_url
+from Rattle.wire.specs.Dns use query, parse_response, name_at
+from Rattle.wire.specs.Request use write_request
+from Rattle.wire.specs.Response use start, feed, finish, complete
+from Rattle.wire.specs.Bytes use eq_ci
+from Rattle.fetch.specs.Quad use ipv4_literal
+from native.List use replicate
+
+-- ---- Phases
+
+abbrev pub IDLE : ℕ
+IDLE = 0
+
+abbrev pub RESOLVING : ℕ
+RESOLVING = 1
+
+abbrev pub CONNECTING : ℕ
+CONNECTING = 2
+
+abbrev pub OPENING : ℕ
+OPENING = 3
+
+abbrev pub RECEIVING : ℕ
+RECEIVING = 4
+
+abbrev pub OVER : ℕ
+OVER = 5
+
+-- At most this many redirects are followed.
+abbrev pub MAX_HOPS : ℕ
+MAX_HOPS = 5
+
+-- ---- The transport: what lies between the connection and the parser (plain TCP only, for now)
+
+abbrev pub outgoing : Transport → List ℕ → List ℕ
+outgoing Plain r = r
+
+abbrev pub incoming : Transport → List ℕ → List ℕ
+incoming Plain b = b
+
+-- ---- Small pieces
+
+-- Ask the stack for input i.
+abbrev pub push : Fetch → Input → Fetch
+push f i = record f { todo = f.todo ++ [ i ] }
+
+-- The fetch is over, with error e.
+abbrev pub fail : Fetch → FetchError → Fetch
+fail f e = record f { phase = OVER; status = Failed e }
+
+-- Close our side of the connection.
+abbrev pub shut : Fetch → Fetch
+shut f = push f (Shutdown f.slot)
+
+abbrev pub close_fail : Fetch → FetchError → Fetch
+close_fail f e = fail (shut f) e
+
+-- The fetch is over, with response r; our side of the connection is closed.
+abbrev pub done : Fetch → HttpResponse → Fetch
+done f r = record (shut f) { phase = OVER; status = Done r }
+
+-- ---- Starting: the URL, the address
+
+-- Open a connection to address a, at the URL's port.
+abbrev pub connect : Fetch → List ℕ → Fetch
+connect f a = push (record f { addr = a; phase = CONNECTING }) (Connect a f.port)
+
+-- Ask the resolver for the host's A record: bind our DNS port and send `wire`'s query with the
+-- next id, to port 53 of the resolver.
+abbrev pub resolve_with : Fetch → ℕ → Option (List ℕ) → Fetch
+resolve_with f id None = fail f BadName
+resolve_with f id (Some q) =
+    push (push (record f { id = id; phase = RESOLVING; waited = 0; tries = 1 }) (Bind f.params.dns_port))
+        (UdpSend f.params.dns_port f.params.resolver 53 q)
+
+abbrev pub next_id : Fetch → ℕ
+next_id f = (f.id + 1) % 65536
+
+abbrev pub resolve : Fetch → Fetch
+resolve f = resolve_with f (next_id f) (query (next_id f) f.host)
+
+-- A host that is a dotted quad is the address itself; any other is resolved.
+abbrev pub route_to : Fetch → Option (List ℕ) → Fetch
+route_to f (Some a) = connect f a
+route_to f None = resolve f
+
+abbrev pub route : Fetch → Fetch
+route f = route_to f (ipv4_literal f.host)
+
+abbrev pub port_or : Option ℕ → ℕ
+port_or None = 80
+port_or (Some p) = p
+
+-- The URL text parsed (`wire`'s `parse_url`): `https:` is not supported; otherwise the host,
+-- port (80 if none is given) and path are kept and the host is routed.
+abbrev pub begin_with : Fetch → Option Url → Fetch
+begin_with f None = fail f BadUrl
+begin_with f (Some u) =
+    cond u.https (fail f Https) (route (record f { host = u.host; port = port_or u.port; path = u.path }))
+
+abbrev pub begin : Fetch → Fetch
+begin f = begin_with f (parse_url f.url)
+
+-- ---- The request
+
+-- "GET"
+abbrev pub get_word : List ℕ
+get_word = [ 71, 69, 84 ]
+
+-- The request: `GET path HTTP/1.1`, `Host: host`, no other header (`wire`'s `write_request`).
+abbrev pub request : Fetch → Option (List ℕ)
+request f = write_request get_word f.host f.path []
+
+abbrev pub send_with : Fetch → Option (List ℕ) → Fetch
+send_with f None = close_fail f BadUrl
+send_with f (Some r) = push (record f { phase = RECEIVING }) (Write f.slot (outgoing f.transport r))
+
+abbrev pub send_request : Fetch → Fetch
+send_request f = send_with f (request f)
+
+-- ---- The response
+
+-- "location"
+abbrev pub location_word : List ℕ
+location_word = [ 108, 111, 99, 97, 116, 105, 111, 110 ]
+
+-- The value of the first header named Location (ignoring case).
+abbrev pub location : List Header → Option (List ℕ)
+location [] = None
+location (h ∷ hs) = cond (eq_ci h.name location_word) (Some h.value) (location hs)
+
+abbrev pub is_redirect : ℕ → Bool
+is_redirect s = eqb s 301 || eqb s 302 || eqb s 303 || eqb s 307 || eqb s 308
+
+-- A redirect to the URL text l: close the connection and begin again, if fewer than MAX_HOPS
+-- redirects were followed. A redirect without a Location is the answer itself.
+abbrev pub redirect_to : Fetch → Option (List ℕ) → HttpResponse → Fetch
+redirect_to f None r = done f r
+redirect_to f (Some l) r =
+    cond (ltb f.hops MAX_HOPS) (begin (record (shut f) { hops = f.hops + 1; url = l })) (close_fail f TooManyRedirects)
+
+-- The parser's result: an error, a body over the cap, a redirect, or the answer.
+abbrev pub conclude_with : Fetch → Result HttpResponse HttpError → Fetch
+conclude_with f (Err e) = close_fail f (Http e)
+conclude_with f (Ok r) =
+    cond (ltb f.params.cap (length r.body)) (close_fail f BodyTooLarge)
+        (cond (is_redirect r.status) (redirect_to f (location r.headers) r) (done f r))
+
+abbrev pub conclude : Fetch → Fetch
+conclude f = conclude_with (record f { parser = start }) (finish f.parser)
+
+-- After bytes are fed: stop once the body is over the cap; conclude once the response is complete.
+abbrev pub after_feed : Fetch → Fetch
+after_feed f =
+    cond (ltb f.params.cap (length f.parser.body)) (close_fail f BodyTooLarge)
+        (cond (complete f.parser) (conclude f) f)
+
+-- An output about slot j is for this fetch's connection.
+abbrev pub holds : Fetch → ℕ → Bool
+holds f j = (eqb f.phase OPENING || eqb f.phase RECEIVING) && eqb j f.slot
+
+-- Bytes delivered on slot j.
+abbrev pub on_data : Fetch → ℕ → List ℕ → Fetch
+on_data f j b = cond (holds f j) (after_feed (record f { parser = feed f.parser (incoming f.transport b) })) f
+
+-- ---- The connection's state (codes as `stack`'s `state_code`: 0 Closed, 2 SynSent,
+-- 4 Established, 7 CloseWait, 11 Ended)
+
+-- Before the request: once established, send it; refused or reset, fail.
+abbrev pub opening : Fetch → ℕ → Fetch
+opening f c =
+    cond (eqb c 4) (send_request f)
+    (cond (eqb c 11 || eqb c 0) (fail f Refused)
+    (cond (eqb c 7) (close_fail f Refused)
+    f))
+
+-- While receiving: the peer's FIN ends the response; a reset fails.
+abbrev pub receiving : Fetch → ℕ → Fetch
+receiving f c =
+    cond (eqb c 7) (conclude f)
+    (cond (eqb c 11 || eqb c 0) (fail f Reset)
+    f)
+
+abbrev pub on_status : Fetch → ℕ → ℕ → Fetch
+on_status f j c =
+    cond (eqb j f.slot)
+        (cond (eqb f.phase OPENING) (opening f c) (cond (eqb f.phase RECEIVING) (receiving f c) f))
+        f
+
+-- ---- DNS answers
+
+abbrev pub first_a : Fetch → List ARecord → Fetch
+first_a f [] = fail f NoAddress
+first_a f (a ∷ _) = connect f a.addr
+
+abbrev pub on_match : Fetch → Response → Fetch
+on_match f r = cond (eqb r.rcode 0) (first_a f r.answers) (fail f NoAddress)
+
+-- A response is the answer only if its id is the query's and its question names the host.
+abbrev pub on_question : Fetch → Response → Option (List ℕ) → Fetch
+on_question f r None = f
+on_question f r (Some q) = cond (eqb r.id f.id && same q f.host) (on_match f r) f
+
+abbrev pub on_reply : Fetch → Option Response → Option (List ℕ) → Fetch
+on_reply f None q = f
+on_reply f (Some r) q = on_question f r q
+
+-- A datagram to our DNS port while resolving: the response (`wire`'s `parse_response`) and its
+-- question's name (the name at offset 12).
+abbrev pub on_udp : Fetch → ℕ → List ℕ → Fetch
+on_udp f dp d =
+    cond (eqb f.phase RESOLVING && eqb dp f.params.dns_port) (on_reply f (parse_response d) (name_at d 12)) f
+
+-- ---- The stack's outputs
+
+abbrev pub on_opened : Fetch → ℕ → Fetch
+on_opened f k = cond (eqb f.phase CONNECTING) (record f { slot = k; phase = OPENING; parser = start }) f
+
+abbrev pub on_full : Fetch → Fetch
+on_full f = cond (eqb f.phase CONNECTING) (fail f NoSlot) f
+
+abbrev pub on_out : Fetch → Output → Fetch
+on_out f (Opened k) = on_opened f k
+on_out f Full = on_full f
+on_out f (Data j b) = on_data f j b
+on_out f (Told j s) = on_status f j (state_code s)
+on_out f (Udp src sp dp d) = on_udp f dp d
+
+-- ---- The clock
+
+abbrev pub resend_with : Fetch → Option (List ℕ) → Fetch
+resend_with f None = fail f BadName
+resend_with f (Some q) =
+    push (record f { waited = 0 }) (UdpSend f.params.dns_port f.params.resolver 53 q)
+
+-- Ask again (the same query), unless `tries` queries were sent.
+abbrev pub resend : Fetch → Fetch
+resend f = cond (ltb f.tries f.params.tries) (resend_with (record f { tries = f.tries + 1 }) (query f.id f.host)) (fail f DnsTimeout)
+
+-- While resolving, after `retry` ticks without an answer, ask again.
+abbrev pub dns_tick : Fetch → Fetch
+dns_tick f =
+    cond (eqb f.phase RESOLVING)
+        (cond (ltb (f.waited + 1) f.params.retry) (record f { waited = f.waited + 1 }) (resend f))
+        f
+
+abbrev pub timeout : Fetch → Fetch
+timeout f = cond (eqb f.phase OPENING || eqb f.phase RECEIVING) (close_fail f Timeout) (fail f Timeout)
+
+-- Phases 1 to 4 are under way.
+abbrev pub active : Fetch → Bool
+active f = ltb 0 f.phase && ltb f.phase OVER
+
+-- A tick: the fetch fails on its `deadline`-th tick.
+abbrev pub on_tick : Fetch → Fetch
+on_tick f =
+    cond (active f)
+        (cond (ltb (f.ticks + 1) f.params.deadline) (dns_tick (record f { ticks = f.ticks + 1 })) (timeout f))
+        f
+
+-- ---- One event
+
+abbrev pub act : Fetch → Event → Fetch
+act f Start = cond (eqb f.phase IDLE) (begin f) f
+act f Tick = on_tick f
+act f (Out o) = on_out f o
+
+-- Before an event: nothing asked yet; the status is Pending, or Over if the fetch already was.
+abbrev pub prepare : Fetch → Fetch
+prepare f = record f { todo = []; status = cond (eqb f.phase OVER) Over Pending }
+
+-- What one event does: the new fetch, with `todo` the inputs for the stack and `status` how the
+-- fetch stands.
+abbrev pub react : Fetch → Event → Fetch
+react f ev = act (prepare f) ev
+
+-- The fetch kept between steps: the inputs and status handed out.
+abbrev pub settled : Fetch → Fetch
+settled f = record f { todo = []; status = Pending }
+
+-- A fetch of the URL text `url` that has not started.
+abbrev pub fresh : List ℕ → Params → Fetch
+fresh url params = record {
+  params = params; url = url; phase = IDLE; host = []; port = 80; path = []; addr = replicate 4 0;
+  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; transport = Plain; parser = start; todo = [];
+  status = Pending;
+}

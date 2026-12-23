@@ -110,6 +110,9 @@ timeout 200 python3 tests/netd.py || r=1
 # the IP host fetches three pages over HTTP from the host, then again with frames dropped
 timeout 280 python3 tests/stack.py || r=1
 timeout 280 python3 tests/stack.py --lossy || r=1
+# URLs fetched by address and by name (DNS answered by the script), then again with frames dropped
+timeout 290 python3 tests/fetch.py || r=1
+timeout 290 python3 tests/fetch.py --lossy || r=1
 # the system image, five boots on one disk (tests/image.sh)
 sh tests/image.sh || r=1
 # the system image on the display: keys over QMP, screendumps checked against a model, a reboot that

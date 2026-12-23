@@ -1,0 +1,474 @@
+//! The fetch's decisions, one method for each function of `specs/Machine.antt` and proved equal
+//! to it. They only change the fetch: the inputs for the stack go to `todo`, and the outcome to
+//! `status`. `Fetch::step` then runs the inputs.
+
+use crate::{quad, Error, Event, Fetch, Status};
+use stack::route::same;
+use stack::{Input, Output};
+use std::mem;
+use tcp::State;
+use wire::{ARecord, Header, HttpError, HttpResponse, Response, ResponseParser, Url};
+
+/// A number for each TCP state (`stack`'s `state_code`).
+fn code(s: State) -> u8
+    ensures { result ≡ specs.state_code s }
+{
+    match s {
+        State::Closed => 0,
+        State::Listening => 1,
+        State::SynSent => 2,
+        State::SynRcvd => 3,
+        State::Established => 4,
+        State::FinWait1 => 5,
+        State::FinWait2 => 6,
+        State::CloseWait => 7,
+        State::Closing => 8,
+        State::LastAck => 9,
+        State::TimeWait => 10,
+        State::Ended => 11,
+    }
+}
+
+/// The value of the first `Location` header (the name compared ignoring case).
+fn location(headers: &[Header]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.location headers.now }
+{
+    for h in headers {
+        if wire::bytes::eq_ci(h.name.as_slice(), b"location") {
+            return Some(wire::bytes::copy(h.value.as_slice()));
+        }
+    }
+    None
+}
+
+/// 301, 302, 303, 307 and 308 redirect.
+fn is_redirect(s: u16) -> bool
+    ensures { result ≡ specs.is_redirect s }
+{
+    s == 301 || s == 302 || s == 303 || s == 307 || s == 308
+}
+
+impl Fetch {
+    fn push(&mut self, i: Input)
+        ensures { self.new ≡ specs.push self.old i }
+    {
+        self.todo.push(i);
+    }
+
+    fn fail(&mut self, e: Error)
+        ensures { self.new ≡ specs.fail self.old e }
+    {
+        self.phase = 5;
+        let _old = mem::replace(&mut self.status, Status::Failed(e));
+    }
+
+    fn shut(&mut self)
+        ensures { self.new ≡ specs.shut self.old }
+    {
+        let k = self.slot;
+        self.push(Input::Shutdown(k));
+    }
+
+    fn close_fail(&mut self, e: Error)
+        ensures { self.new ≡ specs.close_fail self.old e }
+    {
+        self.shut();
+        self.fail(e);
+    }
+
+    fn done(&mut self, r: HttpResponse)
+        ensures { self.new ≡ specs.done self.old r }
+    {
+        self.shut();
+        self.phase = 5;
+        let _old = mem::replace(&mut self.status, Status::Done(r));
+    }
+
+    // ---- Resolving and connecting
+
+    fn connect(&mut self, a: [u8; 4])
+        ensures { self.new ≡ specs.connect self.old a }
+    {
+        self.addr = a;
+        self.phase = 2;
+        let port = self.port;
+        self.push(Input::Connect(a, port));
+    }
+
+    fn resolve_with(&mut self, id: u16, q: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.resolve_with self.old id q }
+    {
+        match q {
+            None => self.fail(Error::BadName),
+            Some(q) => {
+                self.id = id;
+                self.phase = 1;
+                self.waited = 0;
+                self.tries = 1;
+                let p = self.params.dns_port;
+                let r = self.params.resolver;
+                self.push(Input::Bind(p));
+                self.push(Input::UdpSend(p, r, 53, q));
+            }
+        }
+    }
+
+    fn resolve(&mut self)
+        ensures { self.new ≡ specs.resolve self.old }
+    {
+        let id = self.id.wrapping_add(1);
+        let q = wire::query(id, &self.host);
+        self.resolve_with(id, q);
+    }
+
+    fn route_to(&mut self, a: Option<[u8; 4]>)
+        ensures { self.new ≡ specs.route_to self.old a }
+    {
+        match a {
+            Some(a) => self.connect(a),
+            None => self.resolve(),
+        }
+    }
+
+    fn route(&mut self)
+        ensures { self.new ≡ specs.route self.old }
+    {
+        let a = quad::literal(&self.host);
+        self.route_to(a);
+    }
+
+    fn begin_with(&mut self, u: Option<Url>)
+        ensures { self.new ≡ specs.begin_with self.old u }
+    {
+        match u {
+            None => self.fail(Error::BadUrl),
+            Some(u) => {
+                let Url { https, host, port, path } = u;
+                if https {
+                    self.fail(Error::Https);
+                } else {
+                    self.host = host;
+                    self.port = match port {
+                        Some(p) => p,
+                        None => 80,
+                    };
+                    self.path = path;
+                    self.route();
+                }
+            }
+        }
+    }
+
+    fn begin(&mut self)
+        ensures { self.new ≡ specs.begin self.old }
+    {
+        let u = wire::parse_url(&self.url);
+        self.begin_with(u);
+    }
+
+    // ---- The request and the response
+
+    fn send_with(&mut self, r: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.send_with self.old r }
+    {
+        match r {
+            None => self.close_fail(Error::BadUrl),
+            Some(r) => {
+                self.phase = 4;
+                let k = self.slot;
+                let bytes = crate::outgoing(self.transport, r);
+                self.push(Input::Write(k, bytes));
+            }
+        }
+    }
+
+    fn send_request(&mut self)
+        ensures { self.new ≡ specs.send_request self.old }
+    {
+        let none: Vec<Header> = Vec::new();
+        let r = wire::write_request(b"GET", &self.host, &self.path, &none);
+        self.send_with(r);
+    }
+
+    fn redirect_to(&mut self, loc: Option<Vec<u8>>, r: HttpResponse)
+        ensures { self.new ≡ specs.redirect_to self.old loc r }
+    {
+        match loc {
+            None => self.done(r),
+            Some(l) => {
+                if self.hops < 5 {
+                    self.shut();
+                    self.hops += 1;
+                    self.url = l;
+                    self.begin();
+                } else {
+                    self.close_fail(Error::TooManyRedirects);
+                }
+            }
+        }
+    }
+
+    fn conclude_with(&mut self, r: Result<HttpResponse, HttpError>)
+        ensures { self.new ≡ specs.conclude_with self.old r }
+    {
+        match r {
+            Err(e) => self.close_fail(Error::Http(e)),
+            Ok(resp) => {
+                if resp.body.len() > self.params.cap {
+                    self.close_fail(Error::BodyTooLarge);
+                } else if is_redirect(resp.status) {
+                    let loc = location(&resp.headers);
+                    self.redirect_to(loc, resp);
+                } else {
+                    self.done(resp);
+                }
+            }
+        }
+    }
+
+    fn conclude(&mut self)
+        ensures { self.new ≡ specs.conclude self.old }
+    {
+        let p = mem::replace(&mut self.parser, ResponseParser::new());
+        let r = p.finish();
+        self.conclude_with(r);
+    }
+
+    fn after_feed(&mut self)
+        ensures { self.new ≡ specs.after_feed self.old }
+    {
+        if self.parser.body_len() > self.params.cap {
+            self.close_fail(Error::BodyTooLarge);
+        } else if self.parser.is_complete() {
+            self.conclude();
+        }
+    }
+
+    fn holds(&self, j: usize) -> bool
+        ensures { result ≡ specs.holds self.now j }
+    {
+        (self.phase == 3 || self.phase == 4) && j == self.slot
+    }
+
+    fn on_data(&mut self, j: usize, b: Vec<u8>)
+        ensures { self.new ≡ specs.on_data self.old j b }
+    {
+        if self.holds(j) {
+            let plain = crate::incoming(self.transport, b);
+            self.parser.feed(&plain);
+            self.after_feed();
+        }
+    }
+
+    fn opening(&mut self, c: u8)
+        ensures { self.new ≡ specs.opening self.old c }
+    {
+        if c == 4 {
+            self.send_request();
+        } else if c == 11 || c == 0 {
+            self.fail(Error::Refused);
+        } else if c == 7 {
+            self.close_fail(Error::Refused);
+        }
+    }
+
+    fn receiving(&mut self, c: u8)
+        ensures { self.new ≡ specs.receiving self.old c }
+    {
+        if c == 7 {
+            self.conclude();
+        } else if c == 11 || c == 0 {
+            self.fail(Error::Reset);
+        }
+    }
+
+    fn on_status(&mut self, j: usize, c: u8)
+        ensures { self.new ≡ specs.on_status self.old j c }
+    {
+        if j == self.slot {
+            if self.phase == 3 {
+                self.opening(c);
+            } else if self.phase == 4 {
+                self.receiving(c);
+            }
+        }
+    }
+
+    // ---- DNS answers
+
+    fn first_a(&mut self, answers: Vec<ARecord>)
+        ensures { self.new ≡ specs.first_a self.old answers }
+    {
+        let mut answers = answers;
+        if answers.len() == 0 {
+            self.fail(Error::NoAddress);
+        } else {
+            let a = answers.remove(0);
+            self.connect(a.addr);
+        }
+    }
+
+    fn on_match(&mut self, r: Response)
+        ensures { self.new ≡ specs.on_match self.old r }
+    {
+        if r.rcode == 0 {
+            self.first_a(r.answers);
+        } else {
+            self.fail(Error::NoAddress);
+        }
+    }
+
+    fn on_question(&mut self, r: Response, q: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.on_question self.old r q }
+    {
+        match q {
+            None => {}
+            Some(q) => {
+                if r.id == self.id && same(&q, &self.host) {
+                    self.on_match(r);
+                }
+            }
+        }
+    }
+
+    fn on_reply(&mut self, r: Option<Response>, q: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.on_reply self.old r q }
+    {
+        match r {
+            None => {}
+            Some(r) => self.on_question(r, q),
+        }
+    }
+
+    fn on_udp(&mut self, dp: u16, d: Vec<u8>)
+        ensures { self.new ≡ specs.on_udp self.old dp d }
+    {
+        if self.phase == 1 && dp == self.params.dns_port {
+            let r = wire::parse_response(&d);
+            let q = wire::dns::name_at(&d, 12);
+            self.on_reply(r, q);
+        }
+    }
+
+    // ---- The stack's outputs
+
+    fn on_opened(&mut self, k: usize)
+        ensures { self.new ≡ specs.on_opened self.old k }
+    {
+        if self.phase == 2 {
+            self.slot = k;
+            self.phase = 3;
+            let _old = mem::replace(&mut self.parser, ResponseParser::new());
+        }
+    }
+
+    fn on_full(&mut self)
+        ensures { self.new ≡ specs.on_full self.old }
+    {
+        if self.phase == 2 {
+            self.fail(Error::NoSlot);
+        }
+    }
+
+    fn on_out(&mut self, o: Output)
+        ensures { self.new ≡ specs.on_out self.old o }
+    {
+        match o {
+            Output::Opened(k) => self.on_opened(k),
+            Output::Full => self.on_full(),
+            Output::Data(j, b) => self.on_data(j, b),
+            Output::Status(j, s) => {
+                let c = code(s);
+                self.on_status(j, c);
+            }
+            Output::Udp(_src, _sp, dp, d) => self.on_udp(dp, d),
+        }
+    }
+
+    // ---- The clock
+
+    fn resend_with(&mut self, q: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.resend_with self.old q }
+    {
+        match q {
+            None => self.fail(Error::BadName),
+            Some(q) => {
+                self.waited = 0;
+                let p = self.params.dns_port;
+                let r = self.params.resolver;
+                self.push(Input::UdpSend(p, r, 53, q));
+            }
+        }
+    }
+
+    fn resend(&mut self)
+        ensures { self.new ≡ specs.resend self.old }
+    {
+        if self.tries < self.params.tries {
+            let q = wire::query(self.id, &self.host);
+            self.tries += 1;
+            self.resend_with(q);
+        } else {
+            self.fail(Error::DnsTimeout);
+        }
+    }
+
+    fn dns_tick(&mut self)
+        ensures { self.new ≡ specs.dns_tick self.old }
+    {
+        if self.phase == 1 {
+            if (self.waited as u64) + 1 < self.params.retry as u64 {
+                self.waited += 1;
+            } else {
+                self.resend();
+            }
+        }
+    }
+
+    fn timeout(&mut self)
+        ensures { self.new ≡ specs.timeout self.old }
+    {
+        if self.phase == 3 || self.phase == 4 {
+            self.close_fail(Error::Timeout);
+        } else {
+            self.fail(Error::Timeout);
+        }
+    }
+
+    fn on_tick(&mut self)
+        ensures { self.new ≡ specs.on_tick self.old }
+    {
+        if self.phase > 0 && self.phase < 5 {
+            if (self.ticks as u64) + 1 < self.params.deadline as u64 {
+                self.ticks += 1;
+                self.dns_tick();
+            } else {
+                self.timeout();
+            }
+        }
+    }
+
+    // ---- One event
+
+    pub(crate) fn act(&mut self, ev: Event)
+        ensures { self.new ≡ specs.act self.old ev }
+    {
+        match ev {
+            Event::Start => {
+                if self.phase == 0 {
+                    self.begin();
+                }
+            }
+            Event::Tick => self.on_tick(),
+            Event::Out(o) => self.on_out(o),
+        }
+    }
+
+    pub(crate) fn prepare(&mut self)
+        ensures { self.new ≡ specs.prepare self.old }
+    {
+        let _old = mem::replace(&mut self.todo, Vec::new());
+        let over = self.phase == 5;
+        let _was = mem::replace(&mut self.status, if over { Status::Over } else { Status::Pending });
+    }
+}
