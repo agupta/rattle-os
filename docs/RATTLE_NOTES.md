@@ -164,3 +164,31 @@ From `term`:
   `get_elem? l i ≡ Some x`; `cc (e, get_elem?-eq-get_or l d (at_bound l i e))` turns it into
   `get_or l i d ≡ x`.
 - Mutation runs that end in `git checkout -- DIR` also throw away uncommitted work: commit first.
+## From the browse crate (`system/browse`)
+
+- A spec module must not share its name with a record it defines (`specs/Browser.antt` defining
+  `Browser` made `specs.Browser` unnameable): name the module after its subject (`State.antt`).
+- `rw e` rewrites every occurrence of `e`'s left side, both sides of the goal included; to rewrite
+  one place, use `ap f e ∙ s` (e.g. `ap (scan_prev ls) e ∙ s`). Case split on a `cond` without
+  `rw`: `ap (λ z. cond z X Y) e`.
+- A struct invariant of another crate's type (e.g. `doc::View`'s) is not visible to users of the
+  type: restate what you need as `ensures` on a reader of that crate (an addition).
+- An empty-bodied method gets no `invariant_of-self` fact: read a field (`let _top =
+  self.view.top();`) and the invariants of `self` appear in `known`.
+- For clauses about `self.new` that follow from the invariants (in-range, chosen, …) on a `&mut`
+  method whose main clause is a spec equation: `pub fn step` calls a private `facts(&self)` (its
+  clauses are the invariants) before and after a private `apply` (its only clause is `value`); the
+  tactic then closes the other clauses itself.
+- A `for` loop over a slice inside a bigger function makes that function need a loop invariant;
+  move it into a helper `push_all(out: &mut Vec<u8>, bytes: &[u8]) ensures { out.new ≡ out.old ++
+  bytes.now }` with `loop-b = λ now. now.out.old ++ now.b-iterator ≡ now.args.out.old ++
+  now.bytes.now`.
+- `Surface::new(w, h, c)` with constant sides still has a `None` branch; close it with its `none`
+  clause: `elim (known.new.ensures.none way.in-None.is) [ | inl a ↦ absurd (omega (a)) | inr a ↦
+  absurd (omega (a)) ]`. A fresh surface's pixel: `get_or-replicate` (native.List).
+- Proving pixel equalities over composed layers: give each layer its own drawing function with
+  `size` and `pixels` clauses against its layer spec, then the composition is `auto`.
+- QEMU sessions with several steps: drive them from one Python script that holds a model of the
+  program, sends each step (`tests/qmp.py keys/move/click`) and then waits for the log line the
+  model predicts (exact, ending in `\n`); the same script's `check` mode compares the dumps.
+  `tests/run.sh` takes `TIMEOUT=` for sessions longer than 120 s.
