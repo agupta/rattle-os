@@ -340,3 +340,31 @@ From `image` on the display:
   `pow(em, d, n)` reduces it, and the test checks garbage, not the property its name says.
 - Mutating `!= 0xbc` to `!= 0xbd` changes the generated goal names (`…-em-ne188`), so the build fails
   for the wrong reason. Pick mutations that keep the names, such as reading the wrong index.
+
+## From `trust` (authenticated TLS)
+
+- **Trait ghost members with defaults** let a generic crate state facts about an implementation it
+  cannot see: `ghost chain_ok: { Self → List ℕ → … → Type 0 } = { λ _ _ _. ⊤ };` in the trait,
+  clauses on the trait's methods in terms of it, and an impl that overrides it
+  (`ghost chain_ok = { λ self n c. … }`). Impls that don't care (e.g. `AcceptAny`) keep the `⊤`
+  default and prove nothing new. In a generic function the member is written
+  `V-Verifier.chain_ok`, and in loop invariants `g.V-Verifier.chain_ok`.
+- **Saying "the configuration did not change" through a generic call**: add a two-place ghost
+  `same: { Self → Self → Type 0 }` and a clause `unchanged { (a : Self) → same a self.old → same a
+  self.new }` on every `&mut self` method; the generic caller carries `stays { (a : V) →
+  V-Verifier.same a v.old → V-Verifier.same a v.new }`, and the user instantiates `a` with the old
+  value (`same` reflexive) to get, e.g., unchanged anchors.
+- A struct field's ghost invariant from another crate is visible through the field (here
+  `trust::Connection` could use `tls::Client`'s invariants without calling a reader).
+- To find the names of the facts a hand-written answer may use, temporarily delete the answer: the
+  build prints the goal with every fact in reach.
+- `ghost { from Rattle.x509.types use Certificate as Cert };` makes a foreign type nameable in
+  clauses; abbreviations with an implicit binder are declared `abbrev pub F : {V : Type 0} → …`
+  (not `F {V : Type 0}`).
+- A multi-line clause body must start on the line below `{`.
+- Interop negative tests that need a validly encrypted but wrong handshake message: run
+  `openssl s_server -keylogfile`, and have the bridge decrypt the server's flight with
+  `SERVER_HANDSHAKE_TRAFFIC_SECRET`, rewrite, recompute the Finished, and encrypt again
+  (`system/trust/demo/bridge.py`).
+- Opening a file given on the command line needs `is_string` of the path: copy `terminated` and
+  the `string-push` lemma from `system/image` (also in `system/trust/demo`).

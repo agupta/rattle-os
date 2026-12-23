@@ -9,11 +9,13 @@ SHA-256 comes from `//store`.
 **Not authenticated unless you supply a real `Verifier`.** This crate checks no certificate and no
 signature. It gives the server's certificate chain and its CertificateVerify signature to a `Verifier`
 you pass in. With `AcceptAny`, which the demo uses, the connection is encrypted but **not
-authenticated**, so anyone on the path can pretend to be the server.
+authenticated**, so anyone on the path can pretend to be the server. `//trust` is a real verifier
+(x509 chains with RSA, RSA-PSS CertificateVerify) and proves what a connection using it has
+checked; it builds on the verifier clauses and the `auth_ok` invariant described below.
 
 **There is no randomness here.** `Client::new` takes the ClientHello random and the X25519 private
-key as arguments. Both must come from a good source of entropy, and the nucleus has none yet. The
-Linux demo reads `/dev/urandom`.
+key as arguments. Both must come from a good source of entropy: `/random` on the nucleus (RDRAND,
+see `docs/STAGE5.md`); the Linux demo reads `/dev/urandom`.
 
 The crate is `#![total]`, so the build proves that every function ends and never panics for every
 input that meets its `requires`. Nothing in it uses `unsafe`, an axiom, `#[unconfined]` or an unproved
@@ -51,8 +53,18 @@ pub fn extensions(b: &[u8]) -> Option<Vec<(usize, Vec<u8>)>>;
 
 // the client
 pub trait Verifier {
-    fn certificates(&mut self, name: &[u8], chain: &[Vec<u8>]) -> bool;
-    fn certificate_verify(&mut self, scheme: usize, content: &[u8], signature: &[u8]) -> bool;
+    ghost chain_ok: { Self → List ℕ → List (List ℕ) → Type 0 } = { λ _ _ _. ⊤ };
+    ghost pending: { Self → List (List ℕ) → Type 0 } = { λ _ _. ⊤ };
+    ghost signed_by: { Self → List (List ℕ) → ℕ → List ℕ → List ℕ → Type 0 } = { λ _ _ _ _ _. ⊤ };
+    ghost same: { Self → Self → Type 0 } = { λ _ _. ⊤ };
+    fn certificates(&mut self, name: &[u8], chain: &[Vec<u8>]) -> bool
+        ensures accepted { result ≡ true → chain_ok self.new name.now chain.now × pending self.new chain.now }
+        ensures unchanged { (a : Self) → same a self.old → same a self.new };
+    fn certificate_verify(&mut self, scheme: usize, content: &[u8], signature: &[u8]) -> bool
+        ensures signed { result ≡ true → (c : List (List ℕ)) → pending self.old c
+                         → signed_by self.new c scheme content.now signature.now }
+        ensures kept { (chain_ok self.old n c → chain_ok self.new n c) × (pending self.old c → pending self.new c) }
+        ensures unchanged { (a : Self) → same a self.old → same a self.new };
 }
 pub struct AcceptAny {}                       // accepts everything: NOT authenticated
 pub enum Event { Connected, Data(Vec<u8>), PeerClosed, PeerAlert(u8), Failed(u8) }
@@ -65,6 +77,7 @@ impl Client {
     pub fn is_connected(&self) -> bool;
     pub fn is_closed(&self) -> bool;
     pub fn verified(&self) -> bool;
+    pub fn handshake_ok(&self) -> bool;     // = verified; proves specs.HandshakeOk when true
 }
 ```
 
@@ -149,6 +162,33 @@ Clauses on the public functions:
 | `send` | `monotone`, `sent_after_finished` | `send` returns records only if the client was already `verified` |
 | `verified` | `result ≡ self.verified` | |
 
+A second ghost field, `auth_ok : specs.AuthOk phase verified transcript hello_len fin_start auth
+chain cert_at cv_at cv_end cv_scheme cv_content cv_sig`, records the server's authentication
+messages. `auth` is 0 before the Certificate, 1 after it, 2 after the CertificateVerify, and:
+
+- `auth ≥ 1` → `CertIn`: the transcript has a Certificate message (type 11) at `cert_at`, after
+  ServerHello, ending at `cv_at`, whose body parses (`certificate`) to `chain`;
+- `auth ≥ 2` → `CvIn`: a CertificateVerify message (type 15) from `cv_at` to `cv_end` whose body
+  parses (`certificate_verify`) to `(cv_scheme, cv_sig)`, and `cv_content` is
+  `signed_content (sha256 (take cv_at transcript))`, the 4.4.3 content over the transcript before it;
+- in WaitCertificateVerify `cv_at` is the transcript's end, in WaitFinished `cv_end` is, and once
+  verified `cv_end ≡ fin_start`: the CertificateVerify comes right before the checked Finished, and
+  the phase order makes it impossible to reach Established without `auth ≡ 2`.
+
+What the verifier said is tied to the client by clauses on `step` (and every helper under it),
+generic in the verifier `V`:
+
+| Clause | Meaning |
+|---|---|
+| `facts` | `specs.VFacts chain_ok pending signed_by v self` is kept: if `auth ≥ 1` the verifier's `chain_ok` holds for `(name, chain)` and `pending` for `chain`; if `auth ≥ 2` its `signed_by` holds for `(chain, cv_scheme, cv_content, cv_sig)` |
+| `stays` | the verifier's `same` relation is kept across the call (a verifier uses it to say its configuration, e.g. its trust anchors and time, does not change) |
+| `same_auth` | (on `start`, `send`, `close` and the helpers that do not touch them) the authentication fields are unchanged |
+| `new` `fresh` | a new client has `auth ≡ 0`, `name ≡` the name given, `verified ≡ false` |
+| `handshake_ok` `checked` | `result ≡ true → specs.HandshakeOk self`: verified, Established/Closed, `FinishedChecked`, `auth ≡ 2`, `cv_end ≡ fin_start`, `CertIn` and `CvIn` |
+
+Lemmas for these in `proofs/Client.antt`: `cert-in-ext`, `cv-in-ext`, `slice-new`, `get-new`,
+`auth-to-wcert`, `auth-to-wcv`, `auth-to-wf`, `auth-to-est`, `handshake-ok`, `first-is`, `body-is`.
+
 Private helpers carry `progress` clauses (`specs.Progress`: verified never resets, and no `Data`
 event is ever added unless verified). The supporting lemmas in `proofs/Client.antt` are
 `has-data-snoc`, `extend-ok` (a message appended between ServerHello and Finished keeps the
@@ -176,6 +216,11 @@ was run. Each time the build failed on the clause shown, and then the code was r
 | application data accepted in `WaitFinished` | `on_content` `progress` |
 | `send` without checking `verified` | `send` `sent_after_finished` |
 | `nonce-injective` without the last byte's equation | the lemma |
+| WaitCertificate: the chain recorded even when `certificates` says no | `on_message` `facts` |
+| WaitCertificateVerify: accepted even when `certificate_verify` says no | `on_message` `facts` |
+| CertificateVerify content over the message instead of the transcript | `on_message` (the `auth_ok` part of the invariant) |
+| after the Certificate, go straight to WaitFinished | `on_message` invariant (`auth_ok`) |
+| `cert_at` one past the message start | `on_message` invariant (`auth_ok`) |
 
 ## Only tested
 
@@ -209,13 +254,16 @@ Usage: `tools/rbuild fetch //tls/demo:demo DEMO; system/tls/demo/interop.sh DEMO
 ## Not established
 
 - **Authentication.** Certificates and signatures are not checked here (see the top of this file).
+  What is proved is only that the client records exactly what it gave the verifier and what the
+  verifier accepted (`auth_ok`, `facts`); `//trust` supplies the checks.
 - **The transcript is what was really exchanged.** The invariant ties the keys and the Finished check
   to the stored `transcript`. The code appends each handshake message to it as it is accepted, but no
   clause states that the stored transcript is the concatenation of the ClientHello sent and the
   messages received. The invariant also does not link `shared` to `x25519(private, server share)`.
   The code computes it that way, and the interop and RFC 8448 tests exercise it.
-- **The interop negative tests corrupt records**, so the AEAD rejects them. A Finished that decrypts
-  but has the wrong verify_data is rejected by the proved check in `on_finished`, but no test sends one.
+- **The interop negative tests here corrupt records**, so the AEAD rejects them. A Finished that
+  decrypts but has the wrong verify_data is tested in `//trust`'s interop (case 9, records
+  re-encrypted with s_server's key log): the client sends decrypt_error.
 - **Constant time.** Nothing is constant-time, including the Finished comparison and X25519 (see `//crypto`).
 - **Not implemented:** HelloRetryRequest (it is refused), PSK and resumption (tickets are ignored),
   0-RTT, KeyUpdate (it ends the connection), client certificates, other cipher suites and groups, and
