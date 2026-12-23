@@ -10,12 +10,14 @@
 
 pub mod quad;
 pub mod machine;
+pub mod secure;
 
 #[cfg(test)]
 mod tests;
 
 use stack::{Input, Output, Stack};
 use std::mem;
+use trust::Connection;
 use wire::{HttpError, HttpResponse, ResponseParser};
 
 /// What the dotted-quad reader (`quad::literal`) has seen: the parts before the last dot (`n` of them, 0 to 3), the current
@@ -31,12 +33,15 @@ pub struct Quad {
     pub ok: bool,
 }
 
-/// What lies between the connection and the HTTP parser. Only plain TCP for now: TLS (for
-/// `https:`) is to be another variant, holding its session, so that the request goes out through
-/// `outgoing` and the connection's bytes come in through `incoming`.
+/// What lies between the connection and the HTTP parser: plain TCP, or TLS (an `https:` URL).
+/// The machine itself always deals in the HTTP bytes: with `Tls`, `secure::Secure` runs a
+/// `trust::Connection` on the TCP connection, passes the request the machine writes through the
+/// session, and gives the machine the application data the session reports. So `outgoing` and
+/// `incoming` are the identity for both.
 #[derive(Clone, Copy)]
 pub enum Transport {
     Plain,
+    Tls,
 }
 
 /// The bytes to write on the connection for request bytes `r`.
@@ -45,6 +50,7 @@ pub fn outgoing(t: Transport, r: Vec<u8>) -> Vec<u8>
 {
     match t {
         Transport::Plain => r,
+        Transport::Tls => r,
     }
 }
 
@@ -54,6 +60,7 @@ pub fn incoming(t: Transport, b: Vec<u8>) -> Vec<u8>
 {
     match t {
         Transport::Plain => b,
+        Transport::Tls => b,
     }
 }
 
@@ -89,7 +96,7 @@ pub enum Error {
     /// The URL (or a redirect's `Location`) is not an `http://` or `https://` URL `wire` parses,
     /// or no request can be written for it.
     BadUrl,
-    /// An `https:` URL: TLS is not implemented yet.
+    /// An `https:` URL, and the fetch was made without TLS (`Fetch::new`; see `secure::Secure`).
     Https,
     /// The host is not a name a DNS query can carry (`wire::query` refused it).
     BadName,
@@ -111,6 +118,9 @@ pub enum Error {
     TooManyRedirects,
     /// The deadline passed.
     Timeout,
+    /// The TLS connection failed (`secure::Secure` only): the alert it sent or received (80,
+    /// internal_error, if the session could not be made, or reported no authentication).
+    TlsFailed(u8),
 }
 
 /// What `Fetch::step` reacts to: the start, a tick of the clock, or an output of the stack.
@@ -135,7 +145,8 @@ pub enum Status {
 /// `Location`); `host`, `port` and `path` are its parts once parsed. `addr` is the address
 /// connected to, `id` the id of the last DNS query, `slot` the stack's connection slot,
 /// `ticks` the ticks since `Start`, `waited` the ticks since the last query, `tries` the
-/// queries sent for this name, `hops` the redirects followed, `transport` what lies between the connection and the parser. `todo` and `status` are what the
+/// queries sent for this name, `hops` the redirects followed, `tls` whether `https:` URLs may
+/// be fetched (only through `secure::Secure`), `transport` what lies between the connection and the parser. `todo` and `status` are what the
 /// current step has decided: the inputs for the stack and how the fetch stands.
 #[derive(Drop)]
 pub struct Fetch {
@@ -152,15 +163,42 @@ pub struct Fetch {
     pub waited: u32,
     pub tries: u32,
     pub hops: u32,
+    pub tls: bool,
     pub transport: Transport,
     pub parser: ResponseParser,
     pub todo: Vec<Input>,
     pub status: Status,
 }
 
+/// The state of a `Secure` fetch (`secure.rt`): the machine; the TLS session of its last
+/// `https:` connection; whether that session is live, i.e. runs on the connection the fetch holds,
+/// in stack slot `slot`; the trust anchors (DER certificates) and the time (YYYYMMDDHHMMSS, UTC)
+/// the server is checked against; and the randomness for the sessions, two 32-byte values per
+/// session (ClientHello.random and the X25519 key), `used` of them taken.
+#[derive(Drop)]
+pub struct Core {
+    fetch: Fetch,
+    session: Option<Connection>,
+    live: bool,
+    slot: usize,
+    anchors: Vec<Vec<u8>>,
+    now: u64,
+    entropy: Vec<[u8; 32]>,
+    used: usize,
+}
+
+/// A fetch of an `http:` or `https:` URL (see `secure.rt`). The invariant `bound` is
+/// `specs.Bound` (`specs/Secure.antt`): an `https:` fetch sends its request only once the server
+/// is authenticated, and its parser has read exactly the application data its session reported.
+#[derive(Drop)]
+pub struct Secure {
+    core: Core,
+    ghost bound: { specs.Bound core },
+}
+
 /// Steps the stack on each input in turn, appending its frames to `frames` and what it tells to
 /// `told`.
-fn run(stack: &mut Stack, ins: Vec<Input>, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+pub(crate) fn run(stack: &mut Stack, ins: Vec<Input>, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
     ensures { specs.Ran stack.old ins frames.old told.old stack.new frames.new told.new }
 {
     for i in ins {
@@ -189,6 +227,7 @@ impl Fetch {
             waited: 0,
             tries: 0,
             hops: 0,
+            tls: false,
             transport: Transport::Plain,
             parser: ResponseParser::new(),
             todo: Vec::new(),
@@ -249,5 +288,37 @@ impl Fetch {
         let status = mem::replace(&mut self.status, Status::Pending);
         run(stack, ins, frames, told);
         status
+    }
+
+    /// The machine's decision on one event, without stepping the stack: the inputs it wants
+    /// the stack stepped on, in order, and how the fetch stands. (`secure::Secure` uses it, to
+    /// pass the inputs for a TLS connection through the session.) The clauses of `step` about
+    /// `react` (`inputs`, `received`, `answer`, ...) are lemmas about `specs.react`
+    /// (`lemmas/Machine.antt`), so they hold here too.
+    pub fn decide(&mut self, ev: Event) -> (Vec<Input>, Status)
+        ensures value {
+            (self.new ≡ specs.settled (specs.react self.old ev)) × (result.0 ≡ (specs.react self.old ev).todo)
+            × (result.1 ≡ (specs.react self.old ev).status)
+        }
+    {
+        self.prepare();
+        self.act(ev);
+        let ins = mem::replace(&mut self.todo, Vec::new());
+        let status = mem::replace(&mut self.status, Status::Pending);
+        (ins, status)
+    }
+
+    /// The TLS session on the fetch's connection failed with alert `a` (`specs.react_fail`).
+    pub(crate) fn decide_fail(&mut self, a: u8) -> (Vec<Input>, Status)
+        ensures value {
+            (self.new ≡ specs.settled (specs.react_fail self.old a)) × (result.0 ≡ (specs.react_fail self.old a).todo)
+            × (result.1 ≡ (specs.react_fail self.old a).status)
+        }
+    {
+        self.prepare();
+        self.on_tls_fail(a);
+        let ins = mem::replace(&mut self.todo, Vec::new());
+        let status = mem::replace(&mut self.status, Status::Pending);
+        (ins, status)
     }
 }

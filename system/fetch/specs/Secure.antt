@@ -1,0 +1,164 @@
+-- `Secure`: a fetch whose `https:` connections run a TLS session (`trust::Connection`) between
+-- the TCP connection and the machine. The state is a `Core`: the machine (`fetch`), the session
+-- of the last TLS connection (`session`), whether that session is the one on the fetch's current
+-- connection (`live`, in stack slot `slot`), the trust anchors (DER) and time given, and the
+-- entropy for the sessions.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.fetch.types use Core, Fetch, Event, Out, Status, Pending, Done, Transport, Tls, Plain
+from Rattle.stack.types use Output, Data
+from Rattle.stack.types use Status as Told
+from Rattle.stack.specs.Table use state_code
+from Rattle.trust.types use Connection
+from Rattle.tls.types use Connected, PeerClosed, PeerAlert, Failed
+from Rattle.tls.types use Event as TlsEvent
+from Rattle.tls.types use Data as TData
+from Rattle.tcp.types use Established, CloseWait
+from Rattle.trust.specs.Trust use Authenticated, parse_all, app_data
+from Rattle.wire.types use HttpResponse, Url
+from Rattle.wire.specs.Url use parse_url
+from Rattle.wire.specs.Response use parse_http
+from Rattle.fetch.specs.Machine use holds, react, react_fail, settled, OPENING, RECEIVING
+from Rattle.fetch.specs.Props use conn, Got, HoldsUrl, data_for, IsUp, IsDataOn
+
+-- ---- Pieces
+
+abbrev pub is_tls : Fetch → Bool
+is_tls f = elim f.transport [ | Plain ↦ false | Tls ↦ true ]
+
+-- The session checks the server against the anchors and the time the fetch was given: its
+-- verifier's anchors are those DER certificates parsed, its time is `now`.
+abbrev pub Anchored : Core → Connection → Type 0
+Anchored s c = (parse_all s.anchors ≡ Some c.trust.anchors) × (c.trust.now ≡ s.now)
+
+-- The session holds, and has authenticated its server (`trust`'s `Authenticated`).
+abbrev pub Authed : Core → Type 0
+Authed s = (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
+
+-- The live session: the fetch holds the TLS connection in slot `s.slot`; the session checks the
+-- fetch's host under the anchors and time given; and the parser has read exactly what the session
+-- reported (`received`) but the last `ahead` bytes.
+abbrev pub LiveAhead : Core → List ℕ → Type 0
+LiveAhead s ahead =
+    (c : Connection) × (s.session ≡ Some c) × Anchored s c × (conn s.fetch ≡ Some s.slot)
+      × (s.fetch.transport ≡ Tls) × (c.client.name ≡ s.fetch.host)
+      × (D : List ℕ) × (c.received ≡ D ++ ahead) × Got s.fetch D
+
+-- What `Secure` keeps between steps (`ahead` is [] between steps; inside a step, the application
+-- data the session has reported and the machine has not been given yet):
+-- - a live session is as `LiveAhead` says;
+-- - an `https:` fetch that has sent its request (phase RECEIVING) has a live, authenticated
+--   session: no request goes out before the server is authenticated;
+-- - an `https:` fetch that holds a connection without a live session (before the TLS handshake
+--   starts) is opening it, and its parser has read nothing;
+-- - the machine holds its URL (`HoldsUrl`) and may use TLS.
+abbrev pub BoundAhead : Core → List ℕ → Type 0
+BoundAhead s ahead =
+    (s.live ≡ true → LiveAhead s ahead)
+      × (s.fetch.transport ≡ Tls → s.fetch.phase ≡ RECEIVING → (s.live ≡ true) × Authed s)
+      × (s.fetch.transport ≡ Tls → s.live ≡ false → (k : ℕ) → conn s.fetch ≡ Some k → (s.fetch.phase ≡ OPENING) × Got s.fetch [])
+      × HoldsUrl s.fetch × (s.fetch.tls ≡ true)
+
+abbrev pub Bound : Core → Type 0
+Bound s = BoundAhead s []
+
+-- ---- The theorem
+
+-- The fetch's URL is an `https:` URL whose host is the fetch's host.
+abbrev pub UrlHost : Fetch → Type 0
+UrlHost f = (u : Url) × (parse_url f.url ≡ Some u) × (u.https ≡ true) × (f.host ≡ u.host)
+
+-- A response r returned for an `https:` URL: the session on its connection has authenticated the
+-- server (`Authenticated`: chain accepted for the session's server name under the anchors at the
+-- time, CertificateVerify checked, Finished checked), under the anchors and time the fetch was
+-- given; that name is the host of the fetch's (https) URL; and r is `wire`'s `parse_http` of the
+-- application data the session reported, from its start up to some point (the rest, E, arrived
+-- after the response was complete), with its body within the cap.
+abbrev pub SecureDone : Core → HttpResponse → Type 0
+SecureDone s r =
+    (c : Connection) × (s.session ≡ Some c) × Authenticated c.trust.anchors c.trust.now c.client
+      × Anchored s c × (c.client.name ≡ s.fetch.host) × UrlHost s.fetch
+      × (D : List ℕ) × (E : List ℕ) × (c.received ≡ D ++ E) × (parse_http D ≡ Ok r)
+      × (length r.body ≤ s.fetch.params.cap)
+
+-- ---- How a step goes
+
+-- Which raw events `Secure` handles itself rather than giving them to the machine (`live`:
+-- whether the session is live). On the TLS connection the fetch holds: the bytes the stack
+-- delivers go to the live session (1), or are dropped if the handshake has not started (3); the
+-- news that the connection is established starts the session (2), or is ignored if it has (3);
+-- the news that the server closed its side of TCP while the session is live is a failure (4): a
+-- TLS server ends with close_notify, so a FIN alone may be a cut. Everything else goes to the
+-- machine (0).
+abbrev pub dispatch : Fetch → Bool → Event → ℕ
+dispatch f live (Out (Data j b)) = cond (is_tls f && holds f j) (cond live 1 3) 0
+dispatch f live (Out (Told j st)) =
+    cond (is_tls f && holds f j)
+        (cond (eqb (state_code st) 4) (cond live 3 2) (cond (eqb (state_code st) 7 && live) 4 0))
+        0
+dispatch f live _ = 0
+
+-- When an event may go to the machine inside `Secure`, with `ahead` going to `ahead'`: while the
+-- session is live, the event's bytes on its slot are the first of `ahead`; on a TLS connection,
+-- the news that it is established, and bytes on it, come only from a live and authenticated
+-- session; and before the session starts, nothing is delivered on the connection.
+abbrev pub Ready : Core → Event → List ℕ → List ℕ → Type 0
+Ready s ev ahead ahead' =
+    (s.live ≡ true → ahead ≡ data_for s.slot ev ++ ahead')
+      × (IsUp s.fetch ev → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → (s.live ≡ true) × Authed s)
+      × (IsDataOn s.fetch ev → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → (s.live ≡ true) × Authed s)
+      × (s.live ≡ false → is_tls s.fetch ≡ true → conn s.fetch ≡ Some s.fetch.slot → data_for s.fetch.slot ev ≡ [])
+
+-- What a call keeps of a session: the same application data, server name, anchors and time,
+-- and still authenticated if it was.
+abbrev pub KeptC : Connection → Connection → Type 0
+KeptC c d =
+    (d.received ≡ c.received) × (d.client.name ≡ c.client.name)
+      × (d.trust.anchors ≡ c.trust.anchors) × (d.trust.now ≡ c.trust.now)
+      × (Authenticated c.trust.anchors c.trust.now c.client → Authenticated d.trust.anchors d.trust.now d.client)
+
+-- The same, for the session slot: a session stays, as `KeptC` says; none stays none.
+abbrev pub Kept : Option Connection → Option Connection → Type 0
+Kept None b = b ≡ None
+Kept (Some c) b = (d : Connection) × (b ≡ Some d) × KeptC c d
+
+-- The rest of the core is unchanged.
+abbrev pub Same : Core → Core → Type 0
+Same s t = (t.slot ≡ s.slot) × (t.anchors ≡ s.anchors) × (t.now ≡ s.now)
+
+-- One step of the machine inside `Secure`: on event ev (`react`), or on a TLS failure with alert
+-- a (`react_fail`); the session kept; the live flag dropped once the machine leaves the slot.
+abbrev pub OpOn : Core → Fetch → Status → Core → Status → Type 0
+OpOn s g st t res =
+    (t.fetch ≡ settled g) × (res ≡ st) × Kept s.session t.session
+      × (t.live ≡ (s.live && holds t.fetch s.slot)) × Same s t
+
+abbrev pub Op : Core → Event → Core → Status → Type 0
+Op s ev t res = OpOn s (react s.fetch ev) (react s.fetch ev).status t res
+
+abbrev pub OpFail : Core → ℕ → Core → Status → Type 0
+OpFail s a t res = OpOn s (react_fail s.fetch a) (react_fail s.fetch a).status t res
+
+-- A status returned for an `https:` fetch that is a response is as `SecureDone` says.
+abbrev pub DoneOk : Core → Status → Type 0
+DoneOk s res = (r : HttpResponse) → res ≡ Done r → s.fetch.transport ≡ Tls → SecureDone s r
+
+-- Inside a step on the session's bytes, while its events are given to the machine one by one:
+-- `ahead` is the data of the events not given yet, `acc` the status so far (Pending while the
+-- session is live).
+abbrev pub LoopOk : Core → List ℕ → Status → Type 0
+LoopOk s ahead acc = BoundAhead s ahead × (s.live ≡ true → acc ≡ Pending) × DoneOk s acc
+
+-- One event of the live session (`one`): handshake done, data and close_notify reach the
+-- machine (as the connection established, its bytes, its close) only from an authenticated
+-- session, else the fetch fails; an alert is a failure.
+abbrev pub OneRel : Core → TlsEvent → Core → Status → Type 0
+OneRel s Connected t res = (Authed s × Op s (Out (Told s.slot Established)) t res) ⊎ OpFail s 80 t res
+OneRel s (TData d) t res = (Authed s × Op s (Out (Data s.slot d)) t res) ⊎ OpFail s 80 t res
+OneRel s PeerClosed t res = (Authed s × Op s (Out (Told s.slot CloseWait)) t res) ⊎ OpFail s 80 t res
+OneRel s (PeerAlert a) t res = OpFail s a t res
+OneRel s (Failed a) t res = OpFail s a t res

@@ -12,9 +12,9 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from Rattle.fetch.types use
-    Fetch, Params, Event, Transport, Plain, Start, Tick, Out, Pending, Done, Failed, Over,
+    Fetch, Params, Event, Transport, Plain, Tls, Start, Tick, Out, Pending, Done, Failed, Over,
     BadUrl, Https, BadName, NoAddress, DnsTimeout, NoSlot, Refused, Reset, Http, BodyTooLarge,
-    TooManyRedirects, Timeout
+    TooManyRedirects, Timeout, TlsFailed
 from Rattle.fetch.types use Error as FetchError
 from Rattle.stack.types use Input, Output, Connect, Write, Shutdown, Bind, UdpSend, Opened, Full, Data, Udp
 from Rattle.stack.types use Status as Told
@@ -53,13 +53,17 @@ OVER = 5
 abbrev pub MAX_HOPS : ℕ
 MAX_HOPS = 5
 
--- ---- The transport: what lies between the connection and the parser (plain TCP only, for now)
+-- ---- The transport: what lies between the connection and the parser. The machine deals in HTTP
+-- bytes for both: with `Tls`, `Secure` (`specs/Secure.antt`) runs the TLS session between the
+-- connection and the machine.
 
 abbrev pub outgoing : Transport → List ℕ → List ℕ
 outgoing Plain r = r
+outgoing Tls r = r
 
 abbrev pub incoming : Transport → List ℕ → List ℕ
 incoming Plain b = b
+incoming Tls b = b
 
 -- ---- Small pieces
 
@@ -114,12 +118,23 @@ abbrev pub port_or : Option ℕ → ℕ
 port_or None = 80
 port_or (Some p) = p
 
--- The URL text parsed (`wire`'s `parse_url`): `https:` is not supported; otherwise the host,
--- port (80 if none is given) and path are kept and the host is routed.
+-- The port of a URL: the one given, else 443 for `https:` and 80 for `http:`.
+abbrev pub port_for : Bool → Option ℕ → ℕ
+port_for https None = cond https 443 80
+port_for https (Some p) = p
+
+abbrev pub transport_for : Bool → Transport
+transport_for true = Tls
+transport_for false = Plain
+
+-- The URL text parsed (`wire`'s `parse_url`): `https:` only if the fetch may use TLS (`f.tls`);
+-- the host, port (as `port_for`) and path are kept, the transport is TLS for `https:` and plain
+-- for `http:`, and the host is routed.
 abbrev pub begin_with : Fetch → Option Url → Fetch
 begin_with f None = fail f BadUrl
 begin_with f (Some u) =
-    cond u.https (fail f Https) (route (record f { host = u.host; port = port_or u.port; path = u.path }))
+    cond (u.https && not f.tls) (fail f Https)
+      (route (record f { host = u.host; port = port_for u.https u.port; path = u.path; transport = transport_for u.https }))
 
 abbrev pub begin : Fetch → Fetch
 begin f = begin_with f (parse_url f.url)
@@ -297,6 +312,16 @@ prepare f = record f { todo = []; status = cond (eqb f.phase OVER) Over Pending 
 abbrev pub react : Fetch → Event → Fetch
 react f ev = act (prepare f) ev
 
+-- ---- The TLS session's failure (from `Secure`)
+
+-- The TLS session on the fetch's connection failed with alert a: close the connection and fail
+-- with `TlsFailed a`. Nothing happens if the fetch does not hold a connection.
+abbrev pub on_tls_fail : Fetch → ℕ → Fetch
+on_tls_fail f a = cond (eqb f.phase OPENING || eqb f.phase RECEIVING) (close_fail f (TlsFailed a)) f
+
+abbrev pub react_fail : Fetch → ℕ → Fetch
+react_fail f a = on_tls_fail (prepare f) a
+
 -- The fetch kept between steps: the inputs and status handed out.
 abbrev pub settled : Fetch → Fetch
 settled f = record f { todo = []; status = Pending }
@@ -305,6 +330,6 @@ settled f = record f { todo = []; status = Pending }
 abbrev pub fresh : List ℕ → Params → Fetch
 fresh url params = record {
   params = params; url = url; phase = IDLE; host = []; port = 80; path = []; addr = replicate 4 0;
-  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; transport = Plain; parser = start; todo = [];
+  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; parser = start; todo = [];
   status = Pending;
 }

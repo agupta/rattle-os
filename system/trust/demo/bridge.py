@@ -5,8 +5,9 @@ Usage: python3 -I bridge.py PORT DEMO [MODE] -- DEMO-ARGS...
 Bytes from the server go to the demo's standard input; bytes the demo writes go to the server.
 Every record from the server is logged to standard error. MODE:
   trickle           pass the server's bytes on 7 at a time;
-  resign:KEY:KEYLOG replace the server's CertificateVerify signature by an rsa_pss_rsae_sha256
-                    signature with the private key in KEY (PEM) over the right content, and
+  resign:KEY:KEYLOG replace the server's CertificateVerify signature by a signature with the
+                    private key in KEY (PEM) over the right content (rsa_pss_rsae_sha256 for
+                    an RSA key, ecdsa_secp256r1_sha256 for a P-256 key), and
                     recompute the server's Finished so that it matches the new transcript. The
                     records are decrypted and encrypted again with the server handshake traffic
                     secret that `openssl s_server -keylogfile KEYLOG` wrote;
@@ -15,7 +16,7 @@ Every record from the server is logged to standard error. MODE:
 Exits with the demo's exit status."""
 import hashlib, hmac, select, socket, subprocess, sys, time
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding
+from cryptography.hazmat.primitives.asymmetric import ec, padding
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 
@@ -85,10 +86,15 @@ def rewrite_flight(recs, client_hello):
         if content[0] == 15 and mode.startswith("resign:"):
             signer = serialization.load_pem_private_key(open(mode.split(":")[1], "rb").read(), None)
             signed = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + hashlib.sha256(transcript).digest()
-            sig = signer.sign(signed, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
-            body = (0x0804).to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
-            assert len(body) == len(content) - 4, "same signature length"
+            if isinstance(signer, ec.EllipticCurvePrivateKey):
+                sig = signer.sign(signed, ec.ECDSA(hashes.SHA256()))
+                scheme = 0x0403
+            else:
+                sig = signer.sign(signed, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
+                scheme = 0x0804
+            body = scheme.to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
             content[4:] = body
+            content[1:4] = len(body).to_bytes(3, "big")    # an ECDSA signature's length varies
             log("CertificateVerify signed again with " + mode.split(":")[1])
         if content[0] == 20:
             if mode.startswith("resign:"):
@@ -106,7 +112,8 @@ def rewrite_flight(recs, client_hello):
             out.append(r)
             continue
         inner = bytes(p[1]) + bytes([p[2]]) + b"\0" * p[3]
-        out.append(p[0] + aead.encrypt(nonce(iv, seq), inner, p[0]))
+        header = p[0][:3] + (len(inner) + 16).to_bytes(2, "big")
+        out.append(header + aead.encrypt(nonce(iv, seq), inner, header))
         seq += 1
     return out
 

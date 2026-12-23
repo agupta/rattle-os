@@ -1,0 +1,404 @@
+//! `https:` fetches: a `Secure` runs the fetch machine (`Fetch`) with a TLS session
+//! (`trust::Connection`) between each `https:` connection and the machine. On such a
+//! connection, once TCP is established, the session starts (ClientHello); the bytes the stack
+//! delivers go to the session; the request the machine writes goes out sealed by the session,
+//! and only once the session has authenticated the server; the application data the session
+//! reports goes to the machine as the connection's bytes. `http:` connections are as with
+//! `Fetch::step`. Redirects may move between the two.
+//!
+//! What is proved (`specs/Secure.antt`, `lemmas/Secure.antt`): the invariant `Bound` (no request
+//! before authentication; the parser has read exactly the session's application data) and the
+//! `done` clause of `Secure::step`: a response returned for an `https:` URL is `wire`'s
+//! `parse_http` of the application data the session reported (from its start, in order), and the
+//! session authenticated the server for the URL's host under the anchors and time given
+//! (`trust`'s `Authenticated`).
+
+use crate::{run, Core, Event, Fetch, Params, Secure, Status, Transport};
+use stack::{Input, Output, Stack};
+use std::mem;
+use tcp::State;
+use trust::{Connection, Trust};
+
+impl Secure {
+    /// A fetch of `url` (`http:` or `https:`) that has not started. An `https:` server is
+    /// checked against the trust anchors `anchors` (DER certificates: only these are trusted)
+    /// at the time `now` (YYYYMMDDHHMMSS, UTC). `entropy` must come from a source of randomness:
+    /// each TLS connection takes two of its values (ClientHello.random and the X25519 key), so
+    /// 12 cover a start and 5 redirects; a TLS connection with none left fails (`TlsFailed(80)`).
+    pub fn new(url: &[u8], params: Params, anchors: Vec<Vec<u8>>, now: u64, entropy: Vec<[u8; 32]>) -> Secure
+        ensures fresh {
+            (result.core.fetch ≡ record (specs.fresh url.now params) { tls = true })
+            × (result.core.anchors ≡ anchors) × (result.core.now ≡ now)
+        }
+    {
+        let mut fetch = Fetch::new(url, params);
+        fetch.tls = true;
+        Secure {
+            core: Core {
+                fetch,
+                session: None,
+                live: false,
+                slot: 0,
+                anchors,
+                now,
+                entropy,
+                used: 0,
+            },
+        }
+    }
+
+    /// One event, as for `Fetch::step` (the caller gives every output in `told` back as an
+    /// `Event::Out`, in order).
+    pub fn step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        // A response returned for an `https:` URL: the session on its connection authenticated
+        // the server (`trust`'s `Authenticated`) under the anchors and time given, for the
+        // server name that is the URL's host; and the response is `parse_http` of the
+        // application data the session reported, from its start, in order (`SecureDone`).
+        ensures done {
+            (r : _) → result ≡ types.Done r → self.new.core.fetch.transport ≡ types.Tls → specs.SecureDone self.new.core r
+        }
+        // An `https:` fetch that has sent its request (phase RECEIVING) has a live session that
+        // authenticated the server: the request was written only after that (see `seal`).
+        ensures request {
+            self.new.core.fetch.transport ≡ types.Tls → self.new.core.fetch.phase ≡ 4 → (self.new.core.live ≡ true) × specs.Authed self.new.core
+        }
+        // The anchors and the time stay those given to `new`.
+        ensures config { (self.new.core.anchors ≡ self.old.core.anchors) × (self.new.core.now ≡ self.old.core.now) }
+        // While the URL is an `http:` one (before and after the event), the step is `Fetch::step`:
+        // the machine's step, and the stack stepped on exactly the inputs it decided.
+        ensures plain {
+            self.old.core.fetch.transport ≡ types.Plain → (specs.react self.old.core.fetch ev).transport ≡ types.Plain
+            → (self.new.core.fetch ≡ specs.settled (specs.react self.old.core.fetch ev))
+              × (result ≡ (specs.react self.old.core.fetch ev).status)
+              × specs.Ran stack.old (specs.react self.old.core.fetch ev).todo frames.old told.old stack.new frames.new told.new
+        }
+    {
+        step_core(&mut self.core, stack, ev, frames, told)
+    }
+
+    /// Whether the fetch is over.
+    pub fn is_over(&self) -> bool {
+        self.core.fetch.phase == crate::OVER
+    }
+}
+
+fn step_core(c: &mut Core, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    requires bound { specs.Bound c.old }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+    ensures plain {
+        c.old.fetch.transport ≡ types.Plain → (specs.react c.old.fetch ev).transport ≡ types.Plain
+        → (c.new.fetch ≡ specs.settled (specs.react c.old.fetch ev)) × (result ≡ (specs.react c.old.fetch ev).status)
+          × specs.Ran stack.old (specs.react c.old.fetch ev).todo frames.old told.old stack.new frames.new told.new
+    }
+{
+    let d = dispatch(&c.fetch, c.live, &ev);
+    if d == 1 {
+        match ev {
+            Event::Out(Output::Data(_, b)) => feed(c, b, stack, frames, told),
+            _ => Status::Pending,
+        }
+    } else if d == 2 {
+        open(c, stack, frames, told)
+    } else if d == 3 {
+        Status::Pending
+    } else if d == 4 {
+        fail_op(c, 80, stack, frames, told)
+    } else {
+        op(c, ev, stack, frames, told)
+    }
+}
+
+fn is_tls(f: &Fetch) -> bool
+    ensures { result ≡ specs.is_tls f.now }
+{
+    match f.transport {
+        Transport::Tls => true,
+        Transport::Plain => false,
+    }
+}
+
+/// Who handles the event (`specs.dispatch`).
+fn dispatch(f: &Fetch, live: bool, ev: &Event) -> u8
+    ensures { result ≡ specs.dispatch f.now live ev.now }
+{
+    match ev {
+        Event::Out(Output::Data(j, _)) => {
+            if is_tls(f) && f.holds(*j) {
+                if live { 1 } else { 3 }
+            } else {
+                0
+            }
+        }
+        Event::Out(Output::Status(j, st)) => {
+            if is_tls(f) && f.holds(*j) {
+                let k = crate::machine::code(*st);
+                if k == 4 {
+                    if live { 3 } else { 2 }
+                } else if k == 7 && live {
+                    4
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// One step of the machine on `ev`, its inputs for the stack passed through the session.
+fn op(c: &mut Core, ev: Event, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    ensures op { specs.Op c.old ev c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+    ensures plain {
+        c.old.live ≡ false → (specs.react c.old.fetch ev).transport ≡ types.Plain
+        → specs.Ran stack.old (specs.react c.old.fetch ev).todo frames.old told.old stack.new frames.new told.new
+    }
+{
+    let d = c.fetch.decide(ev);
+    let tls = is_tls(&c.fetch);
+    let taken = mem::replace(&mut c.session, None);
+    let w = wrap(taken, c.live, c.slot, tls, d.0);
+    c.session = w.0;
+    run(stack, w.1, frames, told);
+    c.live = c.live && c.fetch.holds(c.slot);
+    d.1
+}
+
+/// The machine's reaction to the TLS session's failure with alert `a`.
+fn fail_op(c: &mut Core, a: u8, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    ensures op { specs.OpFail c.old a c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let d = c.fetch.decide_fail(a);
+    let tls = is_tls(&c.fetch);
+    let taken = mem::replace(&mut c.session, None);
+    let w = wrap(taken, c.live, c.slot, tls, d.0);
+    c.session = w.0;
+    run(stack, w.1, frames, told);
+    c.live = c.live && c.fetch.holds(c.slot);
+    d.1
+}
+
+/// The machine's inputs for the stack, through the session (`tls`: the fetch's connection is a
+/// TLS one). With no live session on a plain connection, they pass unchanged. Otherwise see
+/// `through`; with no session at all, writes are dropped.
+fn wrap(session: Option<Connection>, live: bool, slot: usize, tls: bool, ins: Vec<Input>) -> (Option<Connection>, Vec<Input>)
+    ensures kept { specs.Kept session result.0 }
+    ensures plain { live ≡ false → tls ≡ false → result.1 ≡ ins }
+{
+    match session {
+        None => {
+            if !live && !tls {
+                (None, ins)
+            } else {
+                (None, no_writes(ins))
+            }
+        }
+        Some(conn) => {
+            if !live && !tls {
+                (Some(conn), ins)
+            } else {
+                let mut conn = conn;
+                let out = through(&mut conn, live, slot, ins);
+                (Some(conn), out)
+            }
+        }
+    }
+}
+
+/// The inputs without the writes.
+fn no_writes(ins: Vec<Input>) -> Vec<Input> {
+    let mut out = Vec::new();
+    for i in ins {
+        match i {
+            Input::Write(_, _) => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The inputs through the session `conn`: on the live session's slot, a write goes out sealed by
+/// the session, and only if it has authenticated the server (`seal`); a shutdown is preceded by
+/// close_notify. Writes for any other slot are dropped (no plaintext on a TLS connection);
+/// other inputs pass.
+fn through(conn: &mut Connection, live: bool, slot: usize, ins: Vec<Input>) -> Vec<Input>
+    ensures kept { specs.KeptC conn.old conn.new }
+{
+    let mut out = Vec::new();
+    for i in ins {
+        through_one(conn, live, slot, i, &mut out);
+    }
+    out
+}
+
+fn through_one(conn: &mut Connection, live: bool, slot: usize, i: Input, out: &mut Vec<Input>)
+    ensures kept { specs.KeptC conn.old conn.new }
+{
+    match i {
+        Input::Write(k, r) => {
+            if live && k == slot && conn.authenticated() {
+                match seal(conn, r.as_slice()) {
+                    Some(b) => out.push(Input::Write(k, b)),
+                    None => {}
+                }
+            }
+        }
+        Input::Shutdown(k) => {
+            if live && k == slot {
+                let b = conn.close();
+                if b.len() > 0 {
+                    out.push(Input::Write(k, b));
+                }
+            }
+            out.push(Input::Shutdown(k));
+        }
+        other => out.push(other),
+    }
+}
+
+/// Request bytes sealed by the session. The only call of `Connection::send` in this crate: it
+/// requires the server to be authenticated.
+fn seal(conn: &mut Connection, r: &[u8]) -> Option<Vec<u8>>
+    requires { specs.Authenticated conn.old.trust.anchors conn.old.trust.now conn.old.client }
+    ensures kept { specs.KeptC conn.old conn.new }
+{
+    conn.send(r)
+}
+
+/// TCP is up on the fetch's TLS connection: start the session (ClientHello) under the anchors
+/// and time given, for the fetch's host.
+fn open(c: &mut Core, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    requires bound { specs.Bound c.old }
+    requires idle { c.old.live ≡ false }
+    requires tls { c.old.fetch.transport ≡ types.Tls }
+    requires held { specs.conn c.old.fetch ≡ Some c.old.fetch.slot }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let n = c.entropy.len();
+    if n < 2 || c.used > n - 2 {
+        return fail_op(c, 80, stack, frames, told);
+    }
+    let random = c.entropy[c.used];
+    let private = c.entropy[c.used + 1];
+    match Trust::new(c.anchors.as_slice(), c.now) {
+        None => fail_op(c, 80, stack, frames, told),
+        Some(t) => {
+            let mut conn = Connection::new(t, random, private, c.fetch.host.as_slice());
+            let hello = conn.start();
+            let slot = c.fetch.slot;
+            c.used = c.used + 2;
+            c.slot = slot;
+            c.live = true;
+            let _old = mem::replace(&mut c.session, Some(conn));
+            let mut w = Vec::new();
+            w.push(Input::Write(slot, hello));
+            run(stack, w, frames, told);
+            Status::Pending
+        }
+    }
+}
+
+/// Bytes from the server on the live session's connection: through the session, its records
+/// for the server written back, its events handed on (`events`).
+fn feed(c: &mut Core, b: Vec<u8>, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    requires bound { specs.Bound c.old }
+    requires live { c.old.live ≡ true }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let r = tls_in(c, b.as_slice());
+    if r.0.len() > 0 {
+        let mut w = Vec::new();
+        w.push(Input::Write(c.slot, r.0));
+        run(stack, w, frames, told);
+    }
+    events(c, r.1, stack, frames, told)
+}
+
+/// The session's step on bytes `b`.
+fn tls_in(c: &mut Core, b: &[u8]) -> (Vec<u8>, Vec<tls::Event>)
+    requires bound { specs.Bound c.old }
+    requires live { c.old.live ≡ true }
+    ensures ok { specs.LoopOk c.new (specs.app_data result.1) types.Pending }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let taken = mem::replace(&mut c.session, None);
+    match taken {
+        Some(conn) => {
+            let mut conn = conn;
+            let r = conn.step(b);
+            c.session = Some(conn);
+            r
+        }
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// The session's events, in order, while it is live (`one`).
+fn events(c: &mut Core, evs: Vec<tls::Event>, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    requires ok { specs.LoopOk c.old (specs.app_data evs) types.Pending }
+    ensures bound { specs.Bound c.new }
+    ensures done { specs.DoneOk c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let mut acc = Status::Pending;
+    for e in evs {
+        if c.live {
+            acc = one(c, e, stack, frames, told);
+        }
+    }
+    acc
+}
+
+/// One event of the live session (`specs.OneRel`): handshake done, application data and
+/// close_notify go to the machine as the connection being established, its bytes, and its close,
+/// once the session has authenticated the server; an alert is a failure.
+fn one(c: &mut Core, e: tls::Event, stack: &mut Stack, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+    ensures one { specs.OneRel c.old e c.new result }
+    ensures config { (c.new.anchors ≡ c.old.anchors) × (c.new.now ≡ c.old.now) }
+{
+    let slot = c.slot;
+    match e {
+        tls::Event::Connected => {
+            if authed(c) {
+                op(c, Event::Out(Output::Status(slot, State::Established)), stack, frames, told)
+            } else {
+                fail_op(c, 80, stack, frames, told)
+            }
+        }
+        tls::Event::Data(d) => {
+            if authed(c) {
+                op(c, Event::Out(Output::Data(slot, d)), stack, frames, told)
+            } else {
+                fail_op(c, 80, stack, frames, told)
+            }
+        }
+        tls::Event::PeerClosed => {
+            if authed(c) {
+                op(c, Event::Out(Output::Status(slot, State::CloseWait)), stack, frames, told)
+            } else {
+                fail_op(c, 80, stack, frames, told)
+            }
+        }
+        tls::Event::PeerAlert(a) => fail_op(c, a, stack, frames, told),
+        tls::Event::Failed(a) => fail_op(c, a, stack, frames, told),
+    }
+}
+
+/// Whether the session has authenticated the server.
+fn authed(c: &Core) -> bool
+    ensures { result ≡ true → specs.Authed c.now }
+{
+    match &c.session {
+        Some(conn) => conn.authenticated(),
+        None => false,
+    }
+}

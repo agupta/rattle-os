@@ -4,7 +4,7 @@
 use tls::Verifier;
 use crate::time::x509_time;
 use crate::vectors as v;
-use crate::{Trust, RSA_PSS_RSAE_SHA256};
+use crate::{Trust, ECDSA_SECP256R1_SHA256, RSA_PSS_RSAE_SHA256};
 
 const NOW: u64 = 20261223120000;
 
@@ -116,7 +116,7 @@ fn chains() {
     assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::BADSIG, v::INTER)));
     // sha384WithRSAEncryption is not supported
     assert!(!accepts(v::ROOT, NOW, b"sha384.trust.test", &list2(v::SHA384, v::INTER)));
-    // an ECDSA leaf under the RSA intermediate: the chain is fine (RSA signatures only)
+    // a P-256 leaf under the RSA intermediate: the chain is fine (its signatures are RSA)
     assert!(accepts(v::ROOT, NOW, b"ec.trust.test", &list2(v::ELEAF, v::INTER)));
     // missing intermediate, only the root, empty, garbage, wrong order
     assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list1(v::LEAF)));
@@ -157,10 +157,81 @@ fn certificate_verify() {
     let mut o = trust_at(v::OROOT, NOW);
     assert!(o.certificates(b"www.trust.test", list2(v::OLEAF, v::OINTER).as_slice()));
     assert!(o.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
-    // an ECDSA leaf: the chain is accepted, but no RSA key, so no signature is
+    // a P-256 leaf under RSA CAs: an ECDSA signature by its key is accepted, RSA ones are not
     let mut e = trust_at(v::ROOT, NOW);
     assert!(e.certificates(b"ec.trust.test", list2(v::ELEAF, v::INTER).as_slice()));
     assert!(!e.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    assert!(e.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV_ELEAF));
+    assert!(!e.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
+    // an RSA leaf: an ECDSA scheme is refused, whatever the signature
+    assert!(!t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::CV));
+    assert!(!t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
     // a refused chain after an accepted one leaves the key of the accepted one
     assert!(!t.certificates(b"evil.trust.test", list2(v::LEAF, v::INTER).as_slice()));
+}
+
+#[test]
+#[partial]
+fn ecdsa_chains() {
+    let good = list2(v::ECLEAF, v::EINTER);
+    // an all-P-256 chain under the P-256 root, with and without the root sent along
+    assert!(accepts(v::EROOT, NOW, b"www.ec.test", &good));
+    assert!(accepts(v::EROOT, NOW, b"www.ec.test", &list3(v::ECLEAF, v::EINTER, v::EROOT)));
+    // wrong host, out of validity, wrong root, missing intermediate
+    assert!(!accepts(v::EROOT, NOW, b"evil.ec.test", &good));
+    assert!(!accepts(v::EROOT, 20241231235959, b"www.ec.test", &good));
+    assert!(!accepts(v::ROOT, NOW, b"www.ec.test", &good));
+    assert!(!accepts(v::EROOT, NOW, b"www.ec.test", &list1(v::ECLEAF)));
+    // the unknown P-256 root with the same name, and its intermediate (same key, other issuer)
+    assert!(!accepts(v::EROOT, NOW, b"www.ec.test", &list2(v::ECLEAF, v::EOINTER)));
+    assert!(accepts(v::EOROOT, NOW, b"www.ec.test", &list2(v::ECLEAF, v::EOINTER)));
+    assert!(!accepts(v::EOROOT, NOW, b"www.ec.test", &good));
+    // a flipped byte of the ECDSA signature
+    assert!(!accepts(v::EROOT, NOW, b"www.ec.test", &list2(v::EBADSIG, v::EINTER)));
+    // ecdsa-with-SHA384 is not supported
+    assert!(!accepts(v::EROOT, NOW, b"sha384.ec.test", &list2(v::EC384SIG, v::EINTER)));
+    // a P-384 leaf key: the chain (P-256 signatures) is accepted
+    assert!(accepts(v::EROOT, NOW, b"p384.ec.test", &list2(v::P384LEAF, v::EINTER)));
+    // a P-384 intermediate: the signature it made on the leaf is refused (not a P-256 key)
+    assert!(!accepts(v::EROOT, NOW, b"child.ec.test", &list2(v::P384CHILD, v::P384INTER)));
+    // mixed: a P-256 intermediate under the RSA root, an RSA leaf signed by it with ECDSA
+    assert!(accepts(v::ROOT, NOW, b"mixed.trust.test", &list2(v::MLEAF, v::MINTER)));
+    assert!(accepts(v::ROOT, NOW, b"mixed.trust.test", &list3(v::MLEAF, v::MINTER, v::ROOT)));
+    assert!(!accepts(v::EROOT, NOW, b"mixed.trust.test", &list2(v::MLEAF, v::MINTER)));
+    // the RSA leaf under the P-256 intermediate of the other root: the names chain, the
+    // signature does not
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::LEAF, v::MINTER)));
+}
+
+#[test]
+#[partial]
+fn ecdsa_certificate_verify() {
+    let mut t = trust_at(v::EROOT, NOW);
+    assert!(!t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
+    assert!(t.certificates(b"www.ec.test", list2(v::ECLEAF, v::EINTER).as_slice()));
+    assert!(t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
+    // another key's signature, the content changed, the signature changed
+    assert!(!t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV_OTHER));
+    assert!(!t.certificate_verify(ECDSA_SECP256R1_SHA256, &v::CONTENT[1..v::CONTENT.len()], v::ECV));
+    let flipped = flip(v::ECV, 10);
+    assert!(!t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, flipped.as_slice()));
+    // the right signature under another scheme: rsa_pss_rsae_sha256, ecdsa_secp384r1_sha384,
+    // ed25519, rsa_pkcs1_sha256
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::ECV));
+    assert!(!t.certificate_verify(0x0503, v::CONTENT, v::ECV));
+    assert!(!t.certificate_verify(0x0807, v::CONTENT, v::ECV));
+    assert!(!t.certificate_verify(0x0401, v::CONTENT, v::ECV));
+    // an RSA signature with the RSA scheme: no RSA key
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    assert!(t.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
+    // a P-384 leaf: no key, so nothing is accepted
+    let mut p = trust_at(v::EROOT, NOW);
+    assert!(p.certificates(b"p384.ec.test", list2(v::P384LEAF, v::EINTER).as_slice()));
+    assert!(!p.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV_384));
+    assert!(!p.certificate_verify(0x0503, v::CONTENT, v::ECV_384));
+    // the mixed chain's leaf is RSA: rsa_pss_rsae_sha256 with its key
+    let mut m = trust_at(v::ROOT, NOW);
+    assert!(m.certificates(b"mixed.trust.test", list2(v::MLEAF, v::MINTER).as_slice()));
+    assert!(m.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    assert!(!m.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
 }
