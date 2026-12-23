@@ -35,16 +35,21 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - `step` appends the segments to send to `out`, as `Segment { header, payload }`, and returns the
     bytes delivered to the application.
   - The caller writes each segment with `write` and feeds parsed segments back as `Event::Segment`.
-    `Tick` is the retransmission timer.
+    `Tick` is the clock: the retransmission timer and 2MSL count in ticks (the stack's demo
+    ticks every 200 ms).
 - `State` has the RFC 9293 states, plus `Ended` for a connection that was reset, abandoned or fully
   closed. `Tcb` holds the variables:
   - `una`, our SND.UNA;
   - `flight`, the data bytes sent and not acknowledged;
   - `fin_sent`;
   - `irs` and `nxt`, the peer's IRS and RCV.NXT;
-  - `wnd`, the peer's window.
+  - `wnd`, the peer's window;
+  - `timer`: the retransmission timer, or the 2MSL timer in TIME-WAIT, in ticks (0 = off);
+  - `rto`, the retransmission timeout in ticks (5 to 300);
+  - `dupacks`, duplicate ACKs in a row (0 to 3).
 
-  `Conn.buf` is the send buffer: the data not yet acknowledged, from SND.UNA on.
+  `Conn.buf` is the send buffer: the data not yet acknowledged, from SND.UNA on. `Conn.rq` is the
+  reassembly queue: up to 16 received segments that start after RCV.NXT, in arrival order.
 
 ## The specification
 
@@ -52,8 +57,8 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
 |---|---|
 | `specs/Header.antt` | The byte layout of a segment, the pseudo-header (`tcp_pseudo`) and the spec parser `tcp_parse` and writer `tcp_write`. |
 | `specs/Seq.antt` | `seq_add` and `seq_diff` over ℕ, and `SeqLt` and `InWindow` as "there is a d with ...". |
-| `specs/Conn.antt` | The transition function `step : Tcb → List ℕ → Event → Tcb × List ℕ × List Segment × List ℕ` (new TCB, new send buffer, segments sent, bytes delivered). The code mirrors it function for function. |
-| `specs/Props.antt` | What the theorems say, written to be read on their own: `RecvInv`, `SendInv`, `Honest`, `WellFormed` and `AckForward`. |
+| `specs/Conn.antt` | The machine's transition function `step : Tcb → List ℕ → Event → Tcb × List ℕ × List Segment × List ℕ` (new TCB, new send buffer, segments sent, bytes delivered), and the connection's step `conn_step : Conn → Event → Run` around it: the machine's step, the event's segment queued if it is ahead (`enqueue`), the queue drained into the stream (`drain`), the machine's segments re-acknowledging the final RCV.NXT (`reacks`), the fast retransmit (`fast_rtx`), new segments up to the peer's window (`push_all`), and the timers (`arm`). The code mirrors it function for function. |
+| `specs/Props.antt` | What the theorems say, written to be read on their own: `RecvInv`, `ConnRecvInv`, `SendInv`, `Honest`, `WellFormed` and `AckForward`. |
 
 ## What is proved
 
@@ -85,27 +90,44 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
 ### The connection machine (`src/conn.rt`)
 
 `step` carries these clauses. Each is answered in `proofs/Step.antt` from `spec` and a theorem in
-`lemmas/`.
+`lemmas/` (the connection-level ones in `lemmas/Run.antt`, the queue in `lemmas/Queue.antt`).
 
-- `spec`: the code is the spec transition function (`specs.Did (specs.step ...)`). Every helper in
-  `conn.rt` has the matching `ensures`.
+- `spec`: the code is the spec connection step (`specs.DidConn (specs.conn_step ...)`). Every
+  helper in `conn.rt` has the matching `ensures`.
 - **total and never panics**: the crate is `#![total]` and `step` has no `requires`. So it
   terminates without panicking on every input, including any segment in any state.
-- **`in_order`** (in order, exactly once) uses theorem `in-order` in `lemmas/Recv.antt`.
+- **`in_order`** (in order, exactly once) is lemma `conn-in-order`.
   - Let the peer send stream S from ISN `isn`. If D, the bytes delivered so far, satisfies
-    `RecvInv S isn conn.old.tcb D`, then `D ++ result` satisfies it for the new TCB.
+    `ConnRecvInv S isn conn.old D`, then `D ++ result` satisfies it for `conn.new`.
+  - `ConnRecvInv S isn c D = RecvInv S isn c.tcb D × Each (λ s. Honest S isn s.header s.payload
+    × HeaderOk s.header) c.rq`: tcp's receive invariant, and every queued segment's bytes agree
+    with S at the position its sequence number names (its header fields in range).
   - `RecvInv` says:
     - D is a prefix of S, always;
     - nothing is delivered before the peer's SYN;
     - while synchronized, RCV.NXT is the sequence number of S's byte right after D;
     - once the peer's FIN is taken, D is all of S.
-  - It follows that bytes are never skipped, repeated or reordered.
-  - Main lemmas: `deliver-in-order` (the delivered bytes are S's bytes right after D), and
-    `deliver-out-of-order` (a segment that starts after RCV.NXT delivers nothing). Then one lemma per
-    stage: `recv-data_stage`, `recv-ack_stage`, `recv-sync_seg`, `recv-listen_seg`,
-    `recv-synsent_seg`, `recv-segment`, and the event lemmas `recv-send`, `recv-close`, `recv-tick`
-    and so on.
-- **`kept`** (nothing sent is forgotten) uses theorem `kept` in `lemmas/Send.antt`.
+  - It follows that bytes are never skipped, repeated or reordered, including the bytes the queue
+    delivers.
+  - Lemmas: the machine's step is `in-order` (`lemmas/Recv.antt`: `deliver-in-order`,
+    `deliver-out-of-order`, one lemma per stage). The queue: `enqueue-each` and `held-each` (a
+    segment is queued only from an `Honest` event), `absorb-recv` and `drain-recv` (a pass
+    delivers a queued segment only when RCV.NXT has reached it, through the same `deliver`, so
+    `RecvInv` carries over), `drain-sub` (what stays queued was queued). Then `arm-recv` (the
+    timers change no receive variable) and `push-all-shape` (sending changes none either).
+  - **How the old and new statements relate.** The clause before the queue was `RecvInv S isn
+    conn.old.tcb D → RecvInv S isn conn.new.tcb (D ++ result)`. With a queue that can no longer
+    hold for an arbitrary connection: a dishonest segment already in the queue could be
+    delivered. `ConnRecvInv` is the inductive invariant instead. Its first component is exactly
+    `RecvInv`, so every conclusion of the old clause is a projection of the new one. The old
+    clause holds verbatim when the queue is empty (`in_order_empty` below). Over a run from
+    `Conn::new` (`queue`: `rq ≡ []`, so `ConnRecvInv S isn c []` follows from `starts`) with honest
+    events, induction gives `ConnRecvInv` after every step, so `RecvInv` too: the old guarantee
+    over runs is kept in full.
+- **`in_order_empty`**: the old clause, with the extra hypothesis `conn.old.rq ≡ []`. Lemma
+  `conn-in-order-empty`.
+- **`kept`** (nothing sent is forgotten) is lemma `conn-kept`, from theorem `kept` in
+  `lemmas/Send.antt`.
   - Let A be every byte the application has queued. If `SendInv A old.tcb old.buf` holds, then
     `SendInv (A ++ queued) new.tcb new.buf` holds, the ISN is unchanged, and every segment emitted
     is `Honest` about `A ++ queued`.
@@ -117,34 +139,69 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     - before our SYN is acknowledged the buffer is all of A;
     - once our FIN is acknowledged the buffer is empty.
   - `Honest` means a segment's data are A's bytes at the position its sequence number names, its SYN
-    is at the ISN, and its FIN comes right after A's last byte. So a retransmission carries exactly
-    the bytes first sent at that sequence number.
-  - Main lemmas: `send-take_ack` (an acceptable ACK drops exactly the acknowledged bytes),
-    `send-push-data`, `send-push-fin`, `send-resend` and `send-queue`.
-- **`well_formed`** (well-formed output, ack never decreases), under the same hypothesis as `kept`:
+    is at the ISN, and its FIN comes right after A's last byte. So a retransmission (by timeout or
+    fast retransmit) carries exactly the bytes first sent at that sequence number.
+  - Lemmas: `send-take_ack`, `send-push-data`, `send-push-fin`, `send-resend` and `send-queue`
+    for the machine; `push-all-kept` (each of up to 32 pushes keeps `SendInv`), `fast-rtx-kept`
+    and `out-resend` (the fast retransmit is the timeout's resend segment), `out-reack` and
+    `reacks-out` (re-acknowledging changes no sequence number or data), `arm-send`.
+- **`well_formed`** (well-formed output, ack never decreases), under the same hypothesis as `kept`
+  (lemma `conn-kept`, with `wf-grow`, `out-grow` and `arm-wf`):
   - every emitted segment is `WellFormed` against the new TCB:
     - our ports and window;
     - at most 536 bytes of data;
-    - with the ACK bit, `ack` is RCV.NXT;
+    - with the ACK bit, `ack` is RCV.NXT (the final one: the machine's segments are re-acknowledged
+      after the queue moved RCV.NXT, `reacks-acks`);
     - `seq` lies at or after SND.UNA, and the segment occupies no number past SND.NXT (`seq_diff
       seq una + seg_len ≤ syn_out + flight + fin_out`);
   - and `AckForward old.tcb new.tcb`: once the peer's SYN has been taken, RCV.NXT (and so every
-    `ack` we send) moves forward by k ≤ 8193 (mod 2^32) and never back.
+    `ack` we send) moves forward by k ≤ `rcv_wnd` + 1 = 16385 (mod 2^32) and never back. The
+    queue is given only what is left of the window after the machine's step (`budget`), so the
+    machine and the queue together stay within one window (`drain-len`, `absorb-len`).
+- **`time_wait`** (2MSL): entering TIME-WAIT sets the timer to `time_wait_ticks` = 300; in
+  TIME-WAIT each `Tick` counts it down by one and nothing else changes it. Lemma `arm-tw`.
+- **`time_wait_ends`**: the `Tick` that finds the timer at 1 or 0 in TIME-WAIT makes the state
+  `Ended`. Lemma `tick-time-wait`.
+- **`backoff`** (RFC 6298 5.5): the `Tick` that finds the timer run out with something in flight
+  sets `rto` to `backoff old.rto = min (2 rto) rto_max`. Lemma `conn-backoff`. (When something
+  new is acknowledged `rto` goes back to `rto_min` = 5: that is in `spec`, `new_rto`, with no
+  separate clause.)
+- **`dup_acks`**: a duplicate ACK (`is_dup`: our ports, ACK only, no data, acknowledges exactly
+  SND.UNA, same window, data in flight) counts `dupacks` up to 3; a non-duplicate that moves
+  SND.UNA resets it to 0. Lemma `conn-dups`.
+- **`fast_retransmit`** (RFC 5681 3.2): the third duplicate ACK in a row (`dupacks` was 2), while
+  data are in flight, makes the output, right after the machine's own segments, contain the
+  segment at SND.UNA with the oldest unacknowledged bytes (`data_seg ... una (take (resend_size
+  ...) buf)`). Lemma `conn-fast`, with `data-seg-eq`.
+- **`queue_bound`**: a queue of at most 16 stays at most 16. Lemma `conn-queue-bound`, with
+  `enqueue-bound` and `drain-shrinks`.
 - **`progress`** shows the safety theorems are not vacuous. In ESTABLISHED, take a segment that
-  has only the ACK bit, sits at exactly RCV.NXT, acknowledges nothing new, and carries 1 to 8192
+  has only the ACK bit, sits at exactly RCV.NXT, acknowledges nothing new, and carries 1 to 16384
   bytes. Then:
-  - all of it is delivered;
-  - RCV.NXT moves past it;
-  - exactly one segment is emitted, and it acknowledges the new RCV.NXT.
+  - all of it is delivered, followed by whatever the queue then gives: `result ≡ p ++ rest`, and
+    `rest ≡ []` when the queue was empty;
+  - RCV.NXT moves past everything delivered;
+  - at least one segment is emitted, and every segment emitted has the ACK bit and acknowledges
+    the new RCV.NXT;
+  - when nothing was waiting to be sent (`unsent ≡ 0`), exactly one segment is emitted.
 
-  The lemma is `recv-progress`.
-- `Conn::new` has clause `starts`: `RecvInv S isn tcb []` and `SendInv [] tcb buf` hold for a fresh
-  connection. So, by induction over any run, the invariants hold after every step, provided each
+  Lemma `conn-progress`, from `recv-progress`, `progress-quiet` and `push-all-acks`.
+
+  **How it relates to the old clause.** The old clause said `result ≡ p`, RCV.NXT moves past it,
+  exactly one segment is emitted, and it acknowledges the new RCV.NXT. With an empty queue and
+  nothing waiting to be sent, the new clause gives all of that (`rest ≡ []`; one segment; `Each`
+  over that one segment). It is weaker in one case, on purpose: when data are waiting and the
+  peer's window allows, the same event now also sends new data segments (part 2's "several
+  segments per event"), so "exactly one" is replaced by "at least one, every one acknowledging
+  RCV.NXT". The data bound went from 8192 to 16384 with the window.
+- `Conn::new` has clauses `queue` (`rq ≡ []`) and `starts`: `RecvInv S isn tcb []` and
+  `SendInv [] tcb buf` hold for a fresh connection (so `ConnRecvInv S isn c []` too, the queue
+  being empty). By induction over any run, the invariants hold after every step, provided each
   step's hypotheses hold.
 
 ## What is only tested
 
-`src/tests.rt`, 11 tests, all passing:
+`src/tests.rt`, 18 tests, all passing:
 
 - **Header vectors** (`syn_writes`, `syn_parses`, `data_round_trip`, `fin_odd_length`,
   `options_skipped`, `rejects`). The bytes and checksums come from an independent Python script
@@ -158,13 +215,31 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   - both streams must arrive intact, and both sides must reach TIME-WAIT or `Ended`;
   - the runs include 10 seeds with 25% loss and 15% duplication, and an ISN just below 2^32 so
     sequence numbers wrap.
+- **Sending and timers, counted in ticks:**
+  - `window_burst`: one `Send` of 40000 bytes sends 31 segments (16384 bytes, the peer's window)
+    at once; the ACKs for them release the next 16384 at once.
+  - `rto_backoff`: a lost segment is resent at ticks 5, 15, 35 and 75 (timeouts 5, 10, 20, 40);
+    after the ACK, `rto` is 5 again and the timer is off.
+  - `fast_retransmit`: 4 segments, the first lost; the third duplicate ACK resends it with no
+    tick, and the receiver, which queued the other three, delivers all 4 × 536 bytes at once.
+- **Reassembly:**
+  - `reordering`: 8 segments arrive in reverse order; the first 7 are queued (queue length 1..7,
+    nothing delivered), the last delivers all 8 in order, and the final ACK acknowledges all.
+  - `burst_none`, `burst_one`, `burst_four` (`ticks_to_deliver`): a 40000-byte one-way
+    transfer, data segments numbered from 0 on first sending. No loss: 0 ticks. Segment 3 lost:
+    0 ticks (fast retransmit). Segments 3–6 lost (a burst of four): exactly 15 ticks. The first
+    of the four is resent at the third duplicate ACK; each of the other three waits one timeout
+    of 5 ticks (there is no NewReno partial-ACK retransmit, RFC 6582); everything after each hole
+    was queued, so each resend is followed at once by all bytes up to the next hole.
 
-  That the two machines terminate and do this end to end is tested, not proved.
+  That the two machines terminate, and how long recovery takes, are tested, not proved.
 
 ## What is not established
 
 - **No liveness theorem.** There is no proof that a connection opens, that data are eventually
-  delivered over a lossy channel, or that close completes. `progress` covers one step only.
+  delivered over a lossy channel, that close completes, or that a queued segment is ever
+  delivered. `progress` covers one step only. That TIME-WAIT ends is proved only step by step
+  (`time_wait`, `time_wait_ends`), not as "300 ticks later".
 - **An honest peer is assumed.** The in-order theorem assumes every segment received is `Honest`:
   its data are the peer's stream S at the position its sequence number names, its SYN is at the
   peer's ISN, and its FIN comes right after S.
@@ -183,26 +258,34 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
 ## Simplifications against RFC 9293
 
 - **Window and segment size.**
-  - Fixed receive window 8192; window scaling is not supported.
+  - Fixed receive window 16384 (was 8192); window scaling is not supported. The window does not
+    shrink for queued data (the queue holds at most 16 segments, 16 × 1460 ≥ 16384).
   - Send MSS 536. The MSS option is written on SYN (1460) but ignored on input.
-  - No congestion control, SACK, urgent data, PUSH handling, Nagle or zero-window probing. The
-    peer's window is taken without the SND.WL1/WL2 checks.
+  - No congestion control (RFC 5681 slow start and congestion avoidance are not done: a sender
+    sends up to the peer's window at once), no SACK, urgent data, PUSH handling, Nagle or
+    zero-window probing. The peer's window is taken without the SND.WL1/WL2 checks.
 - **Sending.**
-  - At most one new segment per event: a `Send` of many bytes goes out one MSS per event, with
-    acknowledgments and `Tick`s.
+  - Each event sends up to 32 new segments, as far as the peer's window allows (`push_all`).
   - `Send` is refused (the bytes are dropped, and `queued` is empty) outside SYN-SENT, SYN-RECEIVED,
     ESTABLISHED and CLOSE-WAIT.
   - The send buffer is copied on update (O(n)).
 - **Receiving.**
-  - No reassembly queue: a segment that starts after RCV.NXT is dropped and answered with a
-    duplicate ACK.
+  - Reassembly queue of 16 segments. A segment is queued if it has data, no SYN/RST/FIN, starts
+    after RCV.NXT and within the window, and the queue has room; otherwise it is dropped (and
+    answered with a duplicate ACK by the machine, as before). Queued segments are delivered
+    through the machine's own `deliver` once RCV.NXT reaches them. A queued segment that RCV.NXT
+    passed is dropped, even if it reaches beyond RCV.NXT (its new bytes come again from the
+    peer). A FIN is never queued.
   - Data on a SYN are ignored.
   - The acceptability test is coarser than RFC 9293's. A segment is acceptable if it holds the next
     byte or starts within the window.
 - **Timers.**
-  - Retransmission happens on every `Tick`, of the oldest unacknowledged segment (data, then FIN),
-    with no RTO estimation or backoff.
-  - There is no 2MSL timer, so TIME-WAIT persists.
+  - The retransmission timeout starts at 5 ticks (1 s at the demo's 200 ms tick, RFC 6298's
+    initial value), doubles on each timeout up to 300, and returns to 5 when something new is
+    acknowledged. There is no RTT measurement (no SRTT/RTTVAR): RFC 6298's estimator is not done.
+  - A timeout resends the oldest unacknowledged segment (data, then FIN; SYN while unacknowledged).
+  - Fast retransmit on the third duplicate ACK; no fast recovery or NewReno.
+  - TIME-WAIT lasts 300 ticks (2MSL with MSL = 30 s), then the connection is `Ended`.
 - **Resets.**
   - No RST is ever sent.
   - An RST is accepted only at exactly RCV.NXT (RFC 5961); elsewhere, and for a SYN in a
@@ -230,6 +313,26 @@ Each mutation below broke the code in a small way and was confirmed to make `too
   `send-take_ack` then fails, because the buffer loses a byte nothing acknowledged.
 - **Data segments not acknowledged**: only FINs were acknowledged, in both spec and code. Only
   `recv-progress` failed; the safety theorems still held, which is why `progress` is there.
+
+Mutations for the tcp2 work, each in both spec and code, each confirmed to make `tools/rbuild
+build //tcp/...` fail, then restored (`git checkout`):
+
+- **TIME-WAIT never counted down** (`arm`): fails at `arm-tw`.
+- **A queued segment's header shifted by one** (`held` stores `seq + 1`): fails in
+  `conn-in-order` (Run.antt), where the event's `Honest` hypothesis no longer covers what is
+  queued.
+- **Queue segments delivered without RCV.NXT reaching them** (the `in_order` test removed from
+  `absorb`/`one`): fails, but at `rw` steps in the queue lemmas whose shape changed, so this one
+  is weak evidence.
+- **No room check when queuing** (`length q < rq_max` removed from `keeps`): `queue_bound`
+  fails (`grind` in `enqueue-bound`).
+- **Fast retransmit one byte late** (`data_seg u (una + 1)`): `fast-rtx-kept` (the segment is no
+  longer `Out`/`Honest`) and `conn-fast` fail.
+- **The queue given a full window** (`budget = rcv_wnd`): `conn-kept` fails; `omega` finds RCV.NXT
+  moved by 16384 + 2, breaking `AckForward`.
+- **The machine's segments not re-acknowledged** (`reacks` dropped): `kept`/`progress` fail
+  (output no longer matches; the segments acknowledge a stale RCV.NXT).
+- **No backoff** (`new_rto` keeps `rto` on a timeout): `conn-backoff` fails.
 
 Removing the `in_order` guard from `deliver` is not a real mutation. Out-of-order segments then
 deliver nothing anyway (`drop` past the end), and the build still passed.
