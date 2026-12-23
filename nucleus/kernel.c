@@ -342,6 +342,7 @@ static i64 sys(struct frame *f) {
     case 25: {                        /* mremap */
         u64 old = (a2 + 4095) & ~4095UL, new = (a3 + 4095) & ~4095UL;
         if ((a1 & 4095) || !new || (f->r10 & ~1UL)) return -EINVAL;
+        if (!owns(a1, old, p)) return -EFAULT;
         if (new <= old) { release(a1 + new, old - new, p); return (i64)a1; }
         u64 end = (a1 + old) >> 12, n = (new - old) >> 12, k = 0;
         while (k < n && end + k < npages && !owner[end + k]) k++;
