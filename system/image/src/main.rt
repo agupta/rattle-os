@@ -82,7 +82,9 @@ fn message(error: ParseError) -> &'static [u8] {
 
 /// Whether the command changes the store.
 #[total]
-fn changes(cmd: &Command) -> bool {
+fn changes(cmd: &Command) -> bool
+    ensures { result ≡ specs.changes cmd.now }
+{
     match cmd {
         Command::Put(_) => true,
         Command::SetRoot(_) => true,
@@ -112,7 +114,8 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
 // ---- Devices, each reached only with a permission for the capability it is asked with
 
 fn say(table: &Table, screen: &Cap, text: &[u8]) -> bool
-    always io { ⊤ }
+    always io { specs.Own (specs.Says text.now io.old) io.log }
+    ensures io { specs.Says text.now io.old io.new × (result ≡ true → specs.Said text.now io.old io.new) }
 {
     let mut out = Vec::new();
     push_crlf(&mut out, text);
@@ -147,7 +150,9 @@ fn read_disk(right: &DiskIn, disk: u32) -> Option<Vec<u8>>
 /// Appends a record: the body at `after` (which is `at + 1`), sync, then the one-byte commit `tag` at
 /// `at`, sync.
 fn persist(right: &DiskOut, disk: u32, at: usize, after: usize, tag: u8, body: &[u8]) -> Written
-    always io { ⊤ }
+    requires { after ≡ at + 1 }
+    always io { specs.Own (specs.Persisting disk at tag body.now io.old) io.log }
+    ensures io { specs.Wrote disk at tag body.now io.old io.new result }
 {
     if !authority::write_disk(right, disk, body, after) {
         return Written::BodyFailed;
@@ -166,7 +171,12 @@ fn persist(right: &DiskOut, disk: u32, at: usize, after: usize, tag: u8, body: &
 
 /// Syncs the disk if the capability may write it; true if there is nothing to sync.
 fn sync_if_writable(table: &Table, disk_cap: &Cap, disk: u32) -> bool
-    always io { ⊤ }
+    always io { specs.Own (λ calls. (specs.permits table.now disk_cap.now specs.WRITE specs.DISK ≡ true) × specs.Syncs disk io.old calls) io.log }
+    ensures io {
+        ((specs.permits table.now disk_cap.now specs.WRITE specs.DISK ≡ true)
+          × (it : specs.Syncs disk io.old io.new) × (result ≡ true → it.call.result ≡ pos 0))
+        ⊎ ((specs.permits table.now disk_cap.now specs.WRITE specs.DISK ≡ false) × (io.old ≡ io.new) × (result ≡ true))
+    }
 {
     match authority::disk_out(table, disk_cap) {
         Some(right) => authority::sync_disk(&right, disk),
@@ -290,9 +300,16 @@ fn with_names(
 
 // ---- The shell
 
-/// Runs one command. `Some(status)` ends the shell. Its contract says which system calls it makes.
+/// Runs one command. `Some(status)` ends the shell. Its contract (`specs.Ran`) says every system call
+/// it makes, in order.
 fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: &mut Journal, cmd: Command) -> Option<u8>
+    ensures fits { specs.Fits cmd }
     always io { ⊤ }
+    ensures io {
+        specs.Ran disk (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
 {
     if changes(&cmd) {
         match authority::disk_out(table, disk_cap) {
@@ -305,14 +322,29 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
             }
         }
     }
-    let step = match journal.plan(&cmd) {
+    match journal.plan(&cmd) {
         Step::Full => {
             if !say(table, screen, b"error: the disk is full; nothing changed\n") {
                 return Some(2);
             }
             return None;
         }
-        Step::Nothing => Step::Nothing,
+        Step::Nothing => {
+            let mut out = Vec::new();
+            let outcome = journal.commit(cmd, Step::Nothing, &mut out);
+            if !say(table, screen, out.as_slice()) {
+                return Some(2);
+            }
+            match outcome {
+                Outcome::Exit => {
+                    if sync_if_writable(table, disk_cap, disk) {
+                        return Some(0);
+                    }
+                    return Some(3);
+                }
+                Outcome::Continue => return None,
+            }
+        }
         Step::Write(at, tag, body) => {
             let right = match authority::disk_out(table, disk_cap) {
                 Some(right) => right,
@@ -340,19 +372,21 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
                     return Some(3);
                 }
             }
-            Step::Write(at, tag, body)
+            let mut out = Vec::new();
+            let outcome = journal.commit(cmd, Step::Write(at, tag, body), &mut out);
+            if !say(table, screen, out.as_slice()) {
+                return Some(2);
+            }
+            match outcome {
+                Outcome::Exit => {
+                    if sync_if_writable(table, disk_cap, disk) {
+                        return Some(0);
+                    }
+                    return Some(3);
+                }
+                Outcome::Continue => return None,
+            }
         }
-    };
-    let mut out = Vec::new();
-    let outcome = journal.commit(cmd, step, &mut out);
-    if !say(table, screen, out.as_slice()) {
-        return Some(2);
-    }
-    match outcome {
-        Outcome::Exit => {
-            if sync_if_writable(table, disk_cap, disk) { Some(0) } else { Some(3) }
-        }
-        Outcome::Continue => None,
     }
 }
 
