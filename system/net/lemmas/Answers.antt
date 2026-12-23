@@ -1,0 +1,206 @@
+-- `respond` replies only to frames for us, and each reply is a well-formed answer to the sender.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.net.types use ArpPacket, EthHeader, IcmpEcho, Identity, Ipv4Header
+from Rattle.net.specs.Formats use
+    ArpOk, EthOk, IcmpOk, Ipv4Ok, arp_parse, arp_write, be16, eth_parse, eth_write, icmp_parse, icmp_write,
+    ipv4_parse, ipv4_write
+from Rattle.net.specs.Respond use
+    ArpAnswered, Bytes, EchoAnswered, IdOk, Outcome, Reply, answer, answer_arp, answer_echo, answer_ipv4,
+    arp_reply, broadcast, echo_reply, eth_reply, for_me, ip_reply, respond, same
+from Rattle.net.specs.Lemmas.Ethernet use eth-round-trip
+from Rattle.net.specs.Lemmas.Arp use arp-round-trip
+from Rattle.net.specs.Lemmas.Ipv4 use ipv4-round-trip
+from Rattle.net.specs.Lemmas.Icmp use icmp-round-trip
+from Rattle.net.specs.Lemmas.Same use same-eq
+from Rattle.net.specs.Lemmas.Shapes use
+    arp-shape, bool-cases, bytes-be16, bytes-drop, bytes-take, eth-shape, icmp-shape, ipv4-shape, none-some,
+    option-cases, some-same, true-false
+from native.List use drop_left
+
+pub outcome-some : (o : Option (List ℕ)) (old new : List ℕ) (b : Bool) → Outcome o old new b → b ≡ true
+    → o ≡ Some (drop (length old) new)
+outcome-some None old new b out t = absurd (true-false b t out.0)
+outcome-some (Some r) old new b out t = ap (λ l. Some l) (sym (ap (λ l. drop (length old) l) out.1 ∙ drop_left old r))
+
+-- The Ethernet header of a reply reads back.
+pub reply-eth : (me : Identity) (e : EthHeader) (f q : List ℕ) (t : ℕ) (payload : List ℕ) → IdOk me
+    → eth_parse f ≡ Some (e, q) → t < 65536
+    → eth_parse (eth_write (eth_reply me e t) payload) ≡ Some (eth_reply me e t, payload)
+reply-eth me e f q t payload id found small =
+    let s = eth-shape f e q found in
+    let src : length e.src ≡ 6 = ap (λ h. length h.src) s.1 ∙ grind (lengths, s.0) in
+    eth-round-trip (eth_reply me e t) payload (src, id.0, small)
+
+pub arp-answered : (me : Identity) (e : EthHeader) (q r : List ℕ) → IdOk me
+    → answer_arp me e (arp_parse q) ≡ Some r
+    → (payload : List ℕ) × (r ≡ eth_write (eth_reply me e 2054) payload) × ArpAnswered me q payload
+arp-answered me e q r id ans =
+    elim (option-cases (arp_parse q)) [
+      | inl none ↦
+          let gone : answer_arp me e (arp_parse q) ≡ None = ap (answer_arp me e) none in
+          absurd (none-some _ r gone ans)
+      | inr some ↦
+          let a = some.0.0 in
+          let z = some.0.1 in
+          let p : arp_parse q ≡ Some (a, z) = some.1 in
+          elim (bool-cases (eqb a.op 1 && same a.tpa me.ip)) [
+            | inr fails ↦
+                let gone : answer_arp me e (arp_parse q) ≡ None = grind_qf only (p, fails) in
+                absurd (none-some _ r gone ans)
+            | inl ok_test ↦
+                let payload = arp_write (arp_reply me a) [] in
+                let made : answer_arp me e (arp_parse q) ≡ Some (eth_write (eth_reply me e 2054) payload) =
+                    grind_qf only (p, ok_test) in
+                let op : a.op ≡ 1 = grind_qf only (ok_test) in
+                let target : same a.tpa me.ip ≡ true = grind_qf only (ok_test) in
+                let s = arp-shape q a z p in
+                let sha : length a.sha ≡ 6 = ap (λ h. length h.sha) s.1 ∙ grind (lengths, s.0) in
+                let spa : length a.spa ≡ 4 = ap (λ h. length h.spa) s.1 ∙ grind (lengths, s.0) in
+                let ok : ArpOk (arp_reply me a) = (omega, id.0, id.1, sha, spa) in
+                (payload, some-same _ r _ ans made,
+                 (a, z, p, op, same-eq a.tpa me.ip target, arp-round-trip (arp_reply me a) [] ok))
+          ]
+    ]
+
+pub echo-answered : (me : Identity) (e : EthHeader) (q r : List ℕ) → IdOk me → Bytes q
+    → answer_ipv4 me e (ipv4_parse q) ≡ Some r
+    → (payload : List ℕ) × (r ≡ eth_write (eth_reply me e 2048) payload) × EchoAnswered me q payload
+echo-answered me e q r id bq ans =
+    elim (option-cases (ipv4_parse q)) [
+      | inl none ↦
+          let gone : answer_ipv4 me e (ipv4_parse q) ≡ None = ap (answer_ipv4 me e) none in
+          absurd (none-some _ r gone ans)
+      | inr some ↦
+          let ip = some.0.0 in
+          let m = some.0.1 in
+          let p : ipv4_parse q ≡ Some (ip, m) = some.1 in
+          elim (bool-cases (same ip.dst me.ip && eqb ip.protocol 1)) [
+            | inr fails ↦
+                let gone : answer_ipv4 me e (ipv4_parse q) ≡ None = grind_qf only (p, fails) in
+                absurd (none-some _ r gone ans)
+            | inl ok_test ↦
+                let inner : answer_ipv4 me e (ipv4_parse q) ≡ answer_echo me e ip (icmp_parse m) =
+                    grind_qf only (p, ok_test) in
+                elim (option-cases (icmp_parse m)) [
+                  | inl none2 ↦
+                      let gone : answer_ipv4 me e (ipv4_parse q) ≡ None = inner ∙ ap (answer_echo me e ip) none2 in
+                      absurd (none-some _ r gone ans)
+                  | inr some2 ↦
+                      let echo = some2.0.0 in
+                      let body = some2.0.1 in
+                      let p2 : icmp_parse m ≡ Some (echo, body) = some2.1 in
+                      elim (bool-cases echo.request) [
+                        | inr reply ↦
+                            let gone : answer_ipv4 me e (ipv4_parse q) ≡ None = inner ∙ grind_qf only (p2, reply) in
+                            absurd (none-some _ r gone ans)
+                        | inl request ↦
+                            let msg = icmp_write (echo_reply echo) body in
+                            let payload = ipv4_write (ip_reply me ip) msg in
+                            let made : answer_ipv4 me e (ipv4_parse q) ≡ Some (eth_write (eth_reply me e 2048) payload) =
+                                inner ∙ grind_qf only (p2, request) in
+                            let s4 = ipv4-shape q ip m p in
+                            let s5 = icmp-shape m echo body p2 in
+                            let bm : Bytes m = subst Bytes (sym s4.2) (bytes-take (drop 20 q) _ (bytes-drop q 20 bq)) in
+                            let total : be16 q 2 < 65536 = bytes-be16 q 2 bq in
+                            let lm : length m ≤ be16 q 2 - 20 = rw s4.2 (grind (lengths)) in
+                            let lb : length body + 8 ≡ length m = rw s5.2 (grind (lengths, s5.0)) in
+                            let lmsg : length msg ≡ 8 + length body = grind (lengths) in
+                            let src : length ip.src ≡ 4 = ap (λ h. length h.src) s4.1 ∙ grind (lengths, s4.0) in
+                            let ok : Ipv4Ok (ip_reply me ip) msg =
+                                (omega, omega, omega, omega, omega, id.1, src, omega (total, lm, lb, lmsg)) in
+                            let ident : echo.ident < 65536 = subst (λ h. h.ident < 65536) (sym s5.1) (bytes-be16 m 4 bm) in
+                            let seq : echo.seq < 65536 = subst (λ h. h.seq < 65536) (sym s5.1) (bytes-be16 m 6 bm) in
+                            let dst : same ip.dst me.ip ≡ true = grind_qf only (ok_test) in
+                            let proto : ip.protocol ≡ 1 = grind_qf only (ok_test) in
+                            (payload, some-same _ r _ ans made,
+                             (ip, m, p, same-eq ip.dst me.ip dst, proto, echo, body, p2, request, msg,
+                              ipv4-round-trip (ip_reply me ip) msg ok, icmp-round-trip (echo_reply echo) body (ident, seq)))
+                      ]
+                ]
+          ]
+    ]
+
+pub respond-replies : (me : Identity) (f r : List ℕ) → IdOk me → Bytes f → respond me f ≡ Some r → Reply me f r
+respond-replies me f r id bf ans =
+    elim (option-cases (eth_parse f)) [
+      | inl none ↦
+          let gone : respond me f ≡ None = ap (answer me) none in
+          absurd (none-some _ r gone ans)
+      | inr some ↦
+          let e = some.0.0 in
+          let q = some.0.1 in
+          let found : eth_parse f ≡ Some (e, q) = some.1 in
+          let top : respond me f ≡ answer me (Some (e, q)) = ap (answer me) found in
+          let bq : Bytes q = subst Bytes (sym (eth-shape f e q found).2) (bytes-drop f 14 bf) in
+          elim (bool-cases (for_me me e.dst)) [
+            | inr fails ↦
+                let gone : respond me f ≡ None = top ∙ grind_qf only (fails) in
+                absurd (none-some _ r gone ans)
+            | inl ok_test ↦
+                elim (bool-cases (eqb e.ethertype 2054)) [
+                  | inl isarp ↦
+                      let go : respond me f ≡ answer_arp me e (arp_parse q) = top ∙ grind_qf only (ok_test, isarp) in
+                      let it = arp-answered me e q r id (sym go ∙ ans) in
+                      let t : e.ethertype ≡ 2054 = grind_qf only (isarp) in
+                      let back : eth_parse r ≡ Some (eth_reply me e e.ethertype, it.0) =
+                          ap eth_parse it.1 ∙ reply-eth me e f q 2054 it.0 id found omega
+                          ∙ ap (λ k. Some (eth_reply me e k, it.0)) (sym t) in
+                      (e, q, found, it.0, back, inl (t, it.2))
+                  | inr notarp ↦
+                      elim (bool-cases (eqb e.ethertype 2048)) [
+                        | inl isip ↦
+                            let go : respond me f ≡ answer_ipv4 me e (ipv4_parse q) =
+                                top ∙ grind_qf only (ok_test, notarp, isip) in
+                            let it = echo-answered me e q r id bq (sym go ∙ ans) in
+                            let t : e.ethertype ≡ 2048 = grind_qf only (isip) in
+                            let back : eth_parse r ≡ Some (eth_reply me e e.ethertype, it.0) =
+                                ap eth_parse it.1 ∙ reply-eth me e f q 2048 it.0 id found omega
+                                ∙ ap (λ k. Some (eth_reply me e k, it.0)) (sym t) in
+                            (e, q, found, it.0, back, inr (t, it.2))
+                        | inr neither ↦
+                            let gone : respond me f ≡ None = top ∙ grind_qf only (ok_test, notarp, neither) in
+                            absurd (none-some _ r gone ans)
+                      ]
+                ]
+          ]
+    ]
+
+pub respond-addressed : (me : Identity) (f r : List ℕ) → respond me f ≡ Some r
+    → (take 6 f ≡ me.mac) ⊎ (take 6 f ≡ broadcast)
+respond-addressed me f r ans =
+    elim (option-cases (eth_parse f)) [
+      | inl none ↦
+          let gone : respond me f ≡ None = ap (answer me) none in
+          absurd (none-some _ r gone ans)
+      | inr some ↦
+          let e = some.0.0 in
+          let q = some.0.1 in
+          let found : eth_parse f ≡ Some (e, q) = some.1 in
+          let top : respond me f ≡ answer me (Some (e, q)) = ap (answer me) found in
+          let dst : e.dst ≡ take 6 f = ap (λ h. h.dst) (eth-shape f e q found).1 in
+          elim (bool-cases (for_me me e.dst)) [
+            | inr fails ↦
+                let gone : respond me f ≡ None = top ∙ grind_qf only (fails) in
+                absurd (none-some _ r gone ans)
+            | inl ok_test ↦
+                elim (bool-cases (same e.dst me.mac)) [
+                  | inl mine ↦ inl (sym dst ∙ same-eq e.dst me.mac mine)
+                  | inr other ↦
+                      let all : same e.dst broadcast ≡ true = grind_qf only (ok_test, other) in
+                      inr (sym dst ∙ same-eq e.dst broadcast all)
+                ]
+          ]
+    ]

@@ -1,0 +1,129 @@
+//! Answering ARP requests for our address and ICMP echo requests, from one received frame.
+
+use crate::{arp, ethernet, icmp, ipv4, ArpPacket, EthHeader, IcmpEcho, Identity, Ipv4Header};
+
+/// Whether `a` and `b` are the same bytes.
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a frame for `dst` is for us: our address, or broadcast.
+fn for_me(me: &Identity, dst: &[u8; 6]) -> bool
+    ensures { result ≡ specs.for_me me.now dst.now }
+{
+    if same(dst, &me.mac) {
+        return true;
+    }
+    same(dst, &[255u8; 6])
+}
+
+fn answer_arp(me: &Identity, e: &EthHeader, packet: &[u8], out: &mut Vec<u8>) -> bool
+    ensures { specs.Outcome (specs.answer_arp me.now e.now (specs.arp_parse packet.now)) out.old out.new result }
+{
+    match arp::parse(packet) {
+        None => false,
+        Some((a, _rest)) => {
+            if a.op != 1 {
+                return false;
+            }
+            if !same(&a.tpa, &me.ip) {
+                return false;
+            }
+            let reply = ArpPacket { op: 2, sha: me.mac, spa: me.ip, tha: a.sha, tpa: a.spa };
+            let mut body = Vec::new();
+            arp::write(&reply, &[0u8; 0], &mut body);
+            ethernet::write(&EthHeader { dst: e.src, src: me.mac, ethertype: 0x0806 }, &body, out);
+            true
+        }
+    }
+}
+
+fn answer_echo(me: &Identity, e: &EthHeader, ip: &Ipv4Header, message: &[u8], out: &mut Vec<u8>) -> bool
+    requires { 20 + length message.now < 65536 }
+    ensures { specs.Outcome (specs.answer_echo me.now e.now ip.now (specs.icmp_parse message.now)) out.old out.new result }
+{
+    match icmp::parse(message) {
+        None => false,
+        Some((q, data)) => {
+            if !q.request {
+                return false;
+            }
+            let mut m = Vec::new();
+            icmp::write(&IcmpEcho { request: false, ident: q.ident, seq: q.seq }, data, &mut m);
+            let header = Ipv4Header {
+                tos: 0,
+                ident: 0,
+                flags_fragment: 0,
+                ttl: 64,
+                protocol: 1,
+                src: me.ip,
+                dst: ip.src,
+            };
+            let mut p = Vec::new();
+            ipv4::write(&header, &m, &mut p);
+            ethernet::write(&EthHeader { dst: e.src, src: me.mac, ethertype: 0x0800 }, &p, out);
+            true
+        }
+    }
+}
+
+fn answer_ipv4(me: &Identity, e: &EthHeader, packet: &[u8], out: &mut Vec<u8>) -> bool
+    ensures { specs.Outcome (specs.answer_ipv4 me.now e.now (specs.ipv4_parse packet.now)) out.old out.new result }
+{
+    match ipv4::parse(packet) {
+        None => false,
+        Some((ip, message)) => {
+            if !same(&ip.dst, &me.ip) {
+                return false;
+            }
+            if ip.protocol != 1 {
+                return false;
+            }
+            answer_echo(me, &e, &ip, message, out)
+        }
+    }
+}
+
+/// The decision and the reply, as the spec defines them.
+fn decide(frame: &[u8], me: &Identity, out: &mut Vec<u8>) -> bool
+    ensures { specs.Outcome (specs.respond me.now frame.now) out.old out.new result }
+{
+    match ethernet::parse(frame) {
+        None => false,
+        Some((e, packet)) => {
+            if !for_me(me, &e.dst) {
+                return false;
+            }
+            if e.ethertype == 0x0806 {
+                return answer_arp(me, &e, packet, out);
+            }
+            if e.ethertype == 0x0800 {
+                return answer_ipv4(me, &e, packet, out);
+            }
+            false
+        }
+    }
+}
+
+/// Answers `frame` if it is an ARP request for our address or an ICMP echo request to us, sent to
+/// our hardware address or to broadcast: appends the reply frame to `out` and returns true.
+/// Otherwise leaves `out` alone and returns false.
+pub fn respond(frame: &[u8], me: &Identity, out: &mut Vec<u8>) -> bool
+    ensures spec { specs.Outcome (specs.respond me.now frame.now) out.old out.new result }
+    ensures addressed { result ≡ true → (take 6 frame.now ≡ me.now.mac) ⊎ (take 6 frame.now ≡ specs.broadcast) }
+    ensures replies { result ≡ true → specs.Reply me.now frame.now (drop (length out.old) out.new) }
+{
+    decide(frame, me, out)
+}

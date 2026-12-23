@@ -1,0 +1,176 @@
+-- The packet formats, as functions on lists of bytes. Multi-byte fields are big-endian.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleOwnership.References use RefValue
+from Rattle.net.types use ArpPacket, EthHeader, IcmpEcho, Ipv4Header, UdpHeader
+from Rattle.net.specs.Checksum use checksum
+
+-- What `parse` returns, with its borrowed payload read as a list.
+abbrev pub view : {H : Type 0} → Option (H × RefValue (List ℕ)) → Option (H × List ℕ)
+view None = None
+view (Some it) = Some (it.0, it.1.now)
+
+-- A 16-bit field at offset i, and the two bytes of one.
+abbrev pub be16 : List ℕ → ℕ → ℕ
+be16 b i = get_or b i 0 * 256 + get_or b (i + 1) 0
+
+abbrev pub u16_bytes : ℕ → List ℕ
+u16_bytes n = [ n / 256, n % 256 ]
+
+-- ---- Ethernet II
+
+abbrev pub eth_header : List ℕ → EthHeader
+eth_header b = record { dst = take 6 b; src = take 6 (drop 6 b); ethertype = be16 b 12 }
+
+abbrev pub eth_parse : List ℕ → Option (EthHeader × List ℕ)
+eth_parse b = cond (ltb (length b) 14) None (Some (eth_header b, drop 14 b))
+
+abbrev pub eth_bytes : EthHeader → List ℕ
+eth_bytes h = h.dst ++ (h.src ++ u16_bytes h.ethertype)
+
+abbrev pub eth_write : EthHeader → List ℕ → List ℕ
+eth_write h p = eth_bytes h ++ p
+
+-- The headers that `write` can be given: what the field types already guarantee.
+abbrev pub EthOk : EthHeader → Type 0
+EthOk h = (length h.dst ≡ 6) × (length h.src ≡ 6) × (h.ethertype < 65536)
+
+-- ---- ARP for IPv4 over Ethernet (RFC 826): hardware type 1, protocol type 0x0800, hardware
+-- address length 6, protocol address length 4, then the operation and the four addresses.
+
+abbrev pub arp_fixed : ℕ → List ℕ
+arp_fixed op = [ 0, 1, 8, 0, 6, 4, op / 256, op % 256 ]
+
+abbrev pub arp_bytes : ArpPacket → List ℕ
+arp_bytes h = arp_fixed h.op ++ (h.sha ++ (h.spa ++ (h.tha ++ h.tpa)))
+
+abbrev pub arp_write : ArpPacket → List ℕ → List ℕ
+arp_write h p = arp_bytes h ++ p
+
+abbrev pub arp_header : List ℕ → ArpPacket
+arp_header b = record {
+  op = be16 b 6;
+  sha = take 6 (drop 8 b);
+  spa = take 4 (drop 14 b);
+  tha = take 6 (drop 18 b);
+  tpa = take 4 (drop 24 b);
+}
+
+-- Whether the first six bytes say IPv4 over Ethernet.
+abbrev pub arp_kind : List ℕ → Bool
+arp_kind b =
+    eqb (get_or b 0 0) 0 && (eqb (get_or b 1 0) 1 && (eqb (get_or b 2 0) 8
+    && (eqb (get_or b 3 0) 0 && (eqb (get_or b 4 0) 6 && eqb (get_or b 5 0) 4))))
+
+-- The packet, and what follows its 28 bytes (an Ethernet frame's padding).
+abbrev pub arp_parse : List ℕ → Option (ArpPacket × List ℕ)
+arp_parse b = cond (ltb (length b) 28) None (cond (arp_kind b) (Some (arp_header b, drop 28 b)) None)
+
+abbrev pub ArpOk : ArpPacket → Type 0
+ArpOk h = (h.op < 65536) × (length h.sha ≡ 6) × (length h.spa ≡ 4) × (length h.tha ≡ 6) × (length h.tpa ≡ 4)
+
+-- ---- IPv4 (RFC 791), without options: version 4 and header length 5 words (0x45), type of
+-- service, total length, identification, flags and fragment offset, time to live, protocol, header
+-- checksum, source, destination. The checksum is the Internet checksum of the 20 header bytes
+-- with the checksum field zero.
+
+abbrev pub ipv4_fixed : Ipv4Header → ℕ → ℕ → List ℕ
+ipv4_fixed h total c = [
+    69, h.tos, total / 256, total % 256, h.ident / 256, h.ident % 256,
+    h.flags_fragment / 256, h.flags_fragment % 256, h.ttl, h.protocol, c / 256, c % 256 ]
+
+abbrev pub ipv4_bytes : Ipv4Header → ℕ → ℕ → List ℕ
+ipv4_bytes h total c = ipv4_fixed h total c ++ (h.src ++ h.dst)
+
+abbrev pub ipv4_write : Ipv4Header → List ℕ → List ℕ
+ipv4_write h p = ipv4_bytes h (20 + length p) (checksum (ipv4_bytes h (20 + length p) 0)) ++ p
+
+abbrev pub ipv4_header : List ℕ → Ipv4Header
+ipv4_header b = record {
+  tos = get_or b 1 0;
+  ident = be16 b 4;
+  flags_fragment = be16 b 6;
+  ttl = get_or b 8 0;
+  protocol = get_or b 9 0;
+  src = take 4 (drop 12 b);
+  dst = take 4 (drop 16 b);
+}
+
+-- A header of 20 bytes with no options, a correct checksum, and a total length of at least 20
+-- that the buffer holds. The payload is cut to the total length.
+abbrev pub ipv4_parse : List ℕ → Option (Ipv4Header × List ℕ)
+ipv4_parse b =
+    cond (ltb (length b) 20) None
+    (cond (not (eqb (get_or b 0 0) 69)) None
+    (cond (not (eqb (checksum (take 20 b)) 0)) None
+    (cond (ltb (be16 b 2) 20) None
+    (cond (ltb (length b) (be16 b 2)) None
+    (Some (ipv4_header b, take (be16 b 2 - 20) (drop 20 b)))))))
+
+abbrev pub Ipv4Ok : Ipv4Header → List ℕ → Type 0
+Ipv4Ok h p =
+    (h.tos < 256) × (h.ident < 65536) × (h.flags_fragment < 65536) × (h.ttl < 256) × (h.protocol < 256)
+    × (length h.src ≡ 4) × (length h.dst ≡ 4) × (20 + length p < 65536)
+
+-- ---- UDP (RFC 768): source port, destination port, length, checksum. The writer leaves the
+-- checksum 0, which over IPv4 means "none"; the parser does not check it.
+
+abbrev pub udp_bytes : UdpHeader → ℕ → List ℕ
+udp_bytes h len = [
+    h.src_port / 256, h.src_port % 256, h.dst_port / 256, h.dst_port % 256, len / 256, len % 256, 0, 0 ]
+
+abbrev pub udp_write : UdpHeader → List ℕ → List ℕ
+udp_write h p = udp_bytes h (8 + length p) ++ p
+
+abbrev pub udp_header : List ℕ → UdpHeader
+udp_header b = record { src_port = be16 b 0; dst_port = be16 b 2 }
+
+-- A length field of at least 8 that the buffer holds; the payload is cut to it.
+abbrev pub udp_parse : List ℕ → Option (UdpHeader × List ℕ)
+udp_parse b =
+    cond (ltb (length b) 8) None
+    (cond (ltb (be16 b 4) 8) None
+    (cond (ltb (length b) (be16 b 4)) None
+    (Some (udp_header b, take (be16 b 4 - 8) (drop 8 b)))))
+
+abbrev pub UdpOk : UdpHeader → List ℕ → Type 0
+UdpOk h p = (h.src_port < 65536) × (h.dst_port < 65536) × (8 + length p < 65536)
+
+-- ---- ICMP echo request (type 8) and reply (type 0), code 0 (RFC 792). The checksum is the
+-- Internet checksum of the whole message with the checksum field zero.
+
+abbrev pub icmp_type : Bool → ℕ
+icmp_type request = cond request 8 0
+
+abbrev pub icmp_bytes : IcmpEcho → ℕ → List ℕ
+icmp_bytes h c = [
+    icmp_type h.request, 0, c / 256, c % 256, h.ident / 256, h.ident % 256, h.seq / 256, h.seq % 256 ]
+
+abbrev pub icmp_write : IcmpEcho → List ℕ → List ℕ
+icmp_write h p = icmp_bytes h (checksum (icmp_bytes h 0 ++ p)) ++ p
+
+abbrev pub icmp_header : List ℕ → IcmpEcho
+icmp_header b = record { request = eqb (get_or b 0 0) 8; ident = be16 b 4; seq = be16 b 6 }
+
+abbrev pub icmp_parse : List ℕ → Option (IcmpEcho × List ℕ)
+icmp_parse b =
+    cond (ltb (length b) 8) None
+    (cond (not (eqb (get_or b 0 0) 8 || eqb (get_or b 0 0) 0)) None
+    (cond (not (eqb (get_or b 1 0) 0)) None
+    (cond (not (eqb (checksum b) 0)) None
+    (Some (icmp_header b, drop 8 b)))))
+
+abbrev pub IcmpOk : IcmpEcho → Type 0
+IcmpOk h = (h.ident < 65536) × (h.seq < 65536)

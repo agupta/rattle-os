@@ -1,0 +1,118 @@
+-- `respond`: which frames get an answer, and what it is.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.net.types use ArpPacket, EthHeader, IcmpEcho, Identity, Ipv4Header
+from Rattle.net.specs.Formats use arp_parse, arp_write, eth_parse, eth_write, icmp_parse, icmp_write, ipv4_parse, ipv4_write
+
+-- Equality of byte strings, as a test.
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+
+abbrev pub broadcast : List ℕ
+broadcast = [ 255, 255, 255, 255, 255, 255 ]
+
+-- A frame is for us if it is sent to our hardware address or to broadcast.
+abbrev pub for_me : Identity → List ℕ → Bool
+for_me me dst = same dst me.mac || same dst broadcast
+
+-- The headers of a reply: back to the sender, from us.
+abbrev pub eth_reply : Identity → EthHeader → ℕ → EthHeader
+eth_reply me e t = record { dst = e.src; src = me.mac; ethertype = t }
+
+abbrev pub arp_reply : Identity → ArpPacket → ArpPacket
+arp_reply me a = record { op = 2; sha = me.mac; spa = me.ip; tha = a.sha; tpa = a.spa }
+
+abbrev pub ip_reply : Identity → Ipv4Header → Ipv4Header
+ip_reply me ip = record { tos = 0; ident = 0; flags_fragment = 0; ttl = 64; protocol = 1; src = me.ip; dst = ip.src }
+
+abbrev pub echo_reply : IcmpEcho → IcmpEcho
+echo_reply q = record { request = false; ident = q.ident; seq = q.seq }
+
+-- An ARP request (operation 1) for our protocol address gets a reply (operation 2).
+abbrev pub answer_arp : Identity → EthHeader → Option (ArpPacket × List ℕ) → Option (List ℕ)
+answer_arp _ _ None = None
+answer_arp me e (Some it) =
+    cond (eqb it.0.op 1 && same it.0.tpa me.ip)
+        (Some (eth_write (eth_reply me e 2054) (arp_write (arp_reply me it.0) []))) None
+
+-- An echo request gets an echo reply with the same identifier, sequence number and data.
+abbrev pub answer_echo : Identity → EthHeader → Ipv4Header → Option (IcmpEcho × List ℕ) → Option (List ℕ)
+answer_echo _ _ _ None = None
+answer_echo me e ip (Some it) =
+    cond it.0.request
+        (Some (eth_write (eth_reply me e 2048) (ipv4_write (ip_reply me ip) (icmp_write (echo_reply it.0) it.1))))
+        None
+
+-- An IPv4 packet to our address carrying ICMP (protocol 1).
+abbrev pub answer_ipv4 : Identity → EthHeader → Option (Ipv4Header × List ℕ) → Option (List ℕ)
+answer_ipv4 _ _ None = None
+answer_ipv4 me e (Some it) =
+    cond (same it.0.dst me.ip && eqb it.0.protocol 1) (answer_echo me e it.0 (icmp_parse it.1)) None
+
+-- EtherType 0x0806 is ARP, 0x0800 IPv4.
+abbrev pub answer : Identity → Option (EthHeader × List ℕ) → Option (List ℕ)
+answer _ None = None
+answer me (Some it) =
+    cond (for_me me it.0.dst)
+        (cond (eqb it.0.ethertype 2054) (answer_arp me it.0 (arp_parse it.1))
+            (cond (eqb it.0.ethertype 2048) (answer_ipv4 me it.0 (ipv4_parse it.1)) None))
+        None
+
+-- The reply to a frame, if it gets one.
+abbrev pub respond : Identity → List ℕ → Option (List ℕ)
+respond me f = answer me (eth_parse f)
+
+-- What `respond` does to its output: nothing and false, or appends the reply and true.
+abbrev pub Outcome : Option (List ℕ) → List ℕ → List ℕ → Bool → Type 0
+Outcome None old new b = (b ≡ false) × (new ≡ old)
+Outcome (Some r) old new b = (b ≡ true) × (new ≡ old ++ r)
+
+-- ---- What a reply is
+
+-- Our addresses have their sizes.
+abbrev pub IdOk : Identity → Type 0
+IdOk me = (length me.mac ≡ 6) × (length me.ip ≡ 4)
+
+-- Every element is a byte.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes l = (i : ℕ) → get_or l i 0 < 256
+
+-- The frame's payload `q` is an ARP request for our address, and the reply's payload is the ARP
+-- reply to it: from our addresses, to the requester's.
+abbrev pub ArpAnswered : Identity → List ℕ → List ℕ → Type 0
+ArpAnswered me q payload =
+    (a : ArpPacket) × (z : List ℕ) × (arp_parse q ≡ Some (a, z)) × (a.op ≡ 1) × (a.tpa ≡ me.ip)
+    × (arp_parse payload ≡ Some (arp_reply me a, []))
+
+-- The frame's payload `q` is an IPv4 packet to our address carrying an ICMP echo request, and the
+-- reply's payload is an IPv4 packet from us back to its source, carrying the echo reply with the
+-- same identifier, sequence number and data.
+abbrev pub EchoAnswered : Identity → List ℕ → List ℕ → Type 0
+EchoAnswered me q payload =
+    (ip : Ipv4Header) × (m : List ℕ) × (ipv4_parse q ≡ Some (ip, m)) × (ip.dst ≡ me.ip) × (ip.protocol ≡ 1)
+    × (echo : IcmpEcho) × (body : List ℕ) × (icmp_parse m ≡ Some (echo, body)) × (echo.request ≡ true)
+    × (msg : List ℕ) × (ipv4_parse payload ≡ Some (ip_reply me ip, msg))
+    × (icmp_parse msg ≡ Some (echo_reply echo, body))
+
+-- `r` is a well-formed reply to the frame `f`: an Ethernet frame to the sender's hardware address,
+-- from ours, of the same EtherType, whose payload answers the frame's.
+abbrev pub Reply : Identity → List ℕ → List ℕ → Type 0
+Reply me f r =
+    (e : EthHeader) × (q : List ℕ) × (eth_parse f ≡ Some (e, q))
+    × (payload : List ℕ) × (eth_parse r ≡ Some (eth_reply me e e.ethertype, payload))
+    × (((e.ethertype ≡ 2054) × ArpAnswered me q payload) ⊎ ((e.ethertype ≡ 2048) × EchoAnswered me q payload))
