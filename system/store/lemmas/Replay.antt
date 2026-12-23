@@ -1,0 +1,135 @@
+-- Replaying a log: the round trip and crash consistency.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.store.specs.Log use
+    Distinct, Entries, Good, Hashed, RootOk, State, Torn, apply, empty, encode, encode_entries, encode_root,
+    lookup, parse, parse_put, parse_put_sized, parse_root, put, put_new, put_record, recover, replay, resume,
+    root_record
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Lemmas.Lookups use Distinct-middle
+from Rattle.store.specs.Lemmas.Records use
+    drop-front, parse-put_record, parse-root_record, parse-torn, put_record-length, root_record-length
+from Rattle.store.types use Put, Record, Root
+from Rattle.core.specs.Lemmas.Unsafe.Elements use is_nil
+
+-- ---- One record
+
+pub parse_put-consumes : (b : List ℕ) (found : Record × ℕ)
+    → parse_put b ≡ Some found → (0 < found.1) × (found.1 ≤ length b)
+parse_put-consumes b found e = (grind_qf only (e), grind_qf only (e))
+
+pub parse_root-consumes : (b : List ℕ) (found : Record × ℕ)
+    → parse_root b ≡ Some found → (0 < found.1) × (found.1 ≤ length b)
+parse_root-consumes b found e = (grind_qf only (e), grind_qf only (e))
+
+-- A record has at least one byte, and no more than the log.
+pub parse-consumes : (b : List ℕ) (found : Record × ℕ)
+    → parse b ≡ Some found → (0 < found.1) × (found.1 ≤ length b)
+parse-consumes b found e = step (eqb (get_or b 0 0) 1) refl (eqb (get_or b 0 0) 2) refl
+  where
+    step : (one : Bool) → eqb (get_or b 0 0) 1 ≡ one → (two : Bool) → eqb (get_or b 0 0) 2 ≡ two
+        → (0 < found.1) × (found.1 ≤ length b)
+    step true is_one _ _ = parse_put-consumes b found (grind_qf only (e, is_one))
+    step false _ true is_two = parse_root-consumes b found (grind_qf only (e, is_two))
+    step false not_one false not_two = absurd (grind_qf only (e, not_one, not_two))
+
+-- ---- Fuel
+
+pub replay-none : (fuel : ℕ) (s : State) (b : List ℕ) → parse b ≡ None → replay fuel s b ≡ s
+replay-none zero s b _ = refl
+replay-none (suc fuel) s b none = ap (λ o. resume (replay fuel) s b o) none
+
+-- Any fuel at least the log's length gives the same state.
+pub replay-fuel : (f g : ℕ) (s : State) (b : List ℕ) → length b ≤ f → length b ≤ g → replay f s b ≡ replay g s b
+replay-fuel zero zero s b _ _ = refl
+replay-fuel zero (suc g) s b hf _ = sym (replay-none (suc g) s b (ap parse (is_nil b (omega))))
+replay-fuel (suc f) zero s b _ hg = replay-none (suc f) s b (ap parse (is_nil b (omega)))
+replay-fuel (suc f) (suc g) s b hf hg = step (parse b) refl (replay-fuel f g)
+  where
+    step : (o : Option (Record × ℕ)) → parse b ≡ o
+        → ((s' : State) (b' : List ℕ) → length b' ≤ f → length b' ≤ g → replay f s' b' ≡ replay g s' b')
+        → resume (replay f) s b (parse b) ≡ resume (replay g) s b (parse b)
+    step None e _ = ap (λ o. resume (replay f) s b o) e ∙ sym (ap (λ o. resume (replay g) s b o) e)
+    step (Some found) e rest =
+        let used = parse-consumes b found e in
+        ap (λ o. resume (replay f) s b o) e
+        ∙ rest (apply s found.0) (drop found.1 b) (grind (lengths, used.0, used.1)) (grind (lengths, used.0, used.1))
+        ∙ sym (ap (λ o. resume (replay g) s b o) e)
+
+-- Replaying past one record.
+pub replay-step : (s : State) (b : List ℕ) (found : Record × ℕ) → parse b ≡ Some found
+    → replay (length b) s b ≡ replay (length (drop found.1 b)) (apply s found.0) (drop found.1 b)
+replay-step s b found e =
+    let used = parse-consumes b found e in
+    let k = length b - 1 in
+    let more : length b ≡ suc k = omega in
+    ap (λ f. replay f s b) more
+    ∙ ap (λ o. resume (replay k) s b o) e
+    ∙ replay-fuel k (length (drop found.1 b)) (apply s found.0) (drop found.1 b)
+        (grind (lengths, used.0, used.1)) (omega)
+
+-- ---- The log of a store
+
+pub replay-entries : (rest pre : Entries) (root : Option (List ℕ)) (tail : List ℕ)
+    → Hashed rest → Distinct (pre ++ rest)
+    → replay (length (encode_entries rest ++ tail)) (pre, root) (encode_entries rest ++ tail)
+        ≡ replay (length tail) (pre ++ rest, root) tail
+replay-entries [] pre root tail _ _ = ap (λ p. replay (length tail) (p, root) tail) (sym (append-nil pre))
+replay-entries (e ∷ rest) pre root tail hashed distinct =
+    let b = encode_entries (e ∷ rest) ++ tail in
+    let after = encode_entries rest ++ tail in
+    let n = 13 + length e.1 in
+    let shape : b ≡ put_record e.1 ++ after = append_assoc (put_record e.1) (encode_entries rest) tail in
+    let parsed : parse b ≡ Some (Put e.1, n) = ap parse shape ∙ parse-put_record e.1 after hashed.1 in
+    let skipped : drop n b ≡ after =
+        ap (λ l. drop n l) shape ∙ drop-front (put_record e.1) after n (sym (put_record-length e.1)) in
+    let missing : lookup pre e.0 ≡ None = Distinct-middle pre rest e distinct in
+    let added : apply (pre, root) (Put e.1) ≡ (pre ++ [ e ], root) =
+        ap (λ k. put_new (lookup pre k) (pre, root) k e.1) (sym hashed.0)
+        ∙ ap (λ o. put_new o (pre, root) e.0 e.1) missing in
+    let distinct_after : Distinct ((pre ++ [ e ]) ++ rest) =
+        subst (λ es. Distinct es) (sym (append_assoc pre [ e ] rest)) distinct in
+    replay-step (pre, root) b (Put e.1, n) parsed
+    ∙ ap (λ l. replay (length l) (apply (pre, root) (Put e.1)) l) skipped
+    ∙ ap (λ st. replay (length after) st after) added
+    ∙ replay-entries rest (pre ++ [ e ]) root tail hashed.2 distinct_after
+    ∙ ap (λ p. replay (length tail) (p, root) tail) (append_assoc pre [ e ] rest)
+
+pub replay-root : (entries : Entries) (root : Option (List ℕ)) (tail : List ℕ) → RootOk root → parse tail ≡ None
+    → replay (length (encode_root root ++ tail)) (entries, None) (encode_root root ++ tail) ≡ (entries, root)
+replay-root entries None tail _ none = replay-none (length tail) (entries, None) tail none
+replay-root entries (Some hash) tail size none =
+    let b = root_record hash ++ tail in
+    replay-step (entries, None) b (Root hash, 37) (parse-root_record hash tail size)
+    ∙ ap (λ l. replay (length l) (entries, Some hash) l)
+        (drop-front (root_record hash) tail 37 (sym (root_record-length hash size)))
+    ∙ replay-none (length tail) (entries, Some hash) tail none
+
+-- A store's log, followed by anything that doesn't start with a valid record, recovers the store.
+pub recover-encode : (s : State) (tail : List ℕ) → Good s → parse tail ≡ None → recover (encode s ++ tail) ≡ s
+recover-encode s tail good none =
+    let shape : encode s ++ tail ≡ encode_entries s.0 ++ (encode_root s.1 ++ tail) =
+        append_assoc (encode_entries s.0) (encode_root s.1) tail in
+    ap (λ l. replay (length l) empty l) shape
+    ∙ replay-entries s.0 [] None (encode_root s.1 ++ tail) good.0 good.1
+    ∙ replay-root s.0 s.1 tail good.2 none
+
+-- The round trip: `recover (encode s) ≡ s`.
+pub round-trip : (s : State) → Good s → recover (encode s) ≡ s
+round-trip s good = ap recover (sym (append-nil (encode s))) ∙ recover-encode s [] good refl
+
+-- Crash consistency: a log torn inside its last record recovers the store before that record.
+pub crash-consistency : (s : State) (t : List ℕ) → Good s → Torn t → recover (encode s ++ t) ≡ s
+crash-consistency s t good torn = recover-encode s t good (parse-torn t torn)

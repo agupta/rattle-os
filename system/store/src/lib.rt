@@ -1,0 +1,127 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A content-addressed object store: objects are byte strings named by their SHA-256, and the
+//! persistent form is an append-only log. `specs/Log.antt` has the model and the log format.
+
+use std::marker::Model;
+
+mod crc32c;
+mod sha256;
+mod log;
+
+pub use crc32c::crc32c;
+pub use sha256::sha256;
+
+/// A record of the log.
+#[derive(Drop)]
+pub enum Record {
+    Put(Vec<u8>),
+    Root([u8; 32]),
+}
+
+#[derive(Drop)]
+pub struct Store {
+    entries: Vec<([u8; 32], Vec<u8>)>,
+    root: Option<[u8; 32]>,
+    ghost good: { specs.Good (entries, root) },
+}
+
+impl Model for Store {
+    ghost Value = { specs.State };
+    ghost Store = { λ entries root. (entries, root) };
+}
+
+/// The object stored under `hash`.
+fn lookup<'a>(entries: &'a [([u8; 32], Vec<u8>)], hash: &[u8; 32]) -> Option<&'a [u8]>
+    ensures { specs.value_of result ≡ specs.lookup entries.now hash.now }
+{
+    for e in entries {
+        if e.0 == *hash {
+            return Some(e.1.as_slice());
+        }
+    }
+    None
+}
+
+impl Store {
+    pub fn new() -> Store
+        ensures { result ≡ specs.empty }
+    {
+        Store { entries: Vec::new(), root: None }
+    }
+
+    /// Adds `data` under its hash, and returns the hash.
+    pub fn put(&mut self, data: &[u8]) -> [u8; 32]
+        ensures hash { result ≡ specs.sha256 data.now }
+        ensures model { self.new ≡ specs.put self.old data.now }
+    {
+        let hash = sha256(data);
+        let found = match lookup(&self.entries, &hash) {
+            None => false,
+            Some(_) => true,
+        };
+        if !found {
+            self.entries.push((hash, data.to_vec()));
+        }
+        hash
+    }
+
+    pub fn get(&self, hash: &[u8; 32]) -> Option<&[u8]>
+        ensures value { specs.value_of result ≡ specs.lookup self.now.0 hash.now }
+        ensures hashed { (object : List ℕ) → specs.value_of result ≡ Some object → hash.now ≡ specs.sha256 object }
+    {
+        lookup(&self.entries, hash)
+    }
+
+    pub fn set_root(&mut self, hash: [u8; 32])
+        ensures { self.new ≡ specs.set_root self.old hash }
+    {
+        self.root = Some(hash);
+    }
+
+    pub fn root(&self) -> Option<[u8; 32]>
+        ensures { result ≡ self.now.1 }
+    {
+        self.root
+    }
+
+    /// The whole log: a `put` record for each object, in the order they were added, then a
+    /// `set_root` record if there is a root.
+    pub fn encode(&self) -> Vec<u8>
+        ensures value { result ≡ specs.encode self.now }
+        ensures round_trip { specs.recover result ≡ self.now }
+        ensures torn { (t : List ℕ) → specs.Torn t → specs.recover (result ++ t) ≡ self.now }
+    {
+        let mut out = Vec::new();
+        for e in &self.entries {
+            log::write_put(&mut out, &e.1);
+        }
+        if let Some(hash) = &self.root {
+            log::write_root(&mut out, hash);
+        }
+        out
+    }
+
+    /// The store that a log describes. It never fails: it replays records up to the first that is
+    /// incomplete or fails its checksum, and ignores the rest.
+    pub fn recover(log: &[u8]) -> Store
+        ensures { result ≡ specs.recover log.now }
+    {
+        let mut store = Store::new();
+        let mut at = 0;
+        'replay: loop {
+            match log::parse(&log[at..]) {
+                None => return store,
+                Some((Record::Put(data), used)) => {
+                    store.put(&data);
+                    at += used;
+                }
+                Some((Record::Root(hash), used)) => {
+                    store.set_root(hash);
+                    at += used;
+                }
+            }
+        }
+    }
+}

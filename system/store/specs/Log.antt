@@ -1,0 +1,167 @@
+-- The store's model and its log format.
+--
+-- `sha256` and `crc32c` are used here only by name: nothing in this file or in the proofs about the
+-- log opens their definitions, so every theorem about the log holds for any hash and checksum
+-- functions. A record keeps the low 32 bits of the checksum, which for CRC-32C is all of it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Crc32c use crc32c
+from Rattle.store.types use Put, Record, Root
+from RattleOwnership.References use RefValue
+
+-- ---- The model
+
+-- Hashes and objects are byte strings. The entries map hashes to objects, in the order of their puts.
+abbrev pub Entries : Type 0
+Entries = List (List ℕ × List ℕ)
+
+-- A store: its entries, and its root.
+abbrev pub State : Type 0
+State = Entries × Option (List ℕ)
+
+abbrev pub empty : State
+empty = ([], None)
+
+-- Equality of byte strings, as a test.
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (x ∷ xs) (y ∷ ys) = eqb x y && same xs ys
+
+abbrev pub lookup : Entries → List ℕ → Option (List ℕ)
+lookup [] _ = None
+lookup (e ∷ es) key = cond (same e.0 key) (Some e.1) (lookup es key)
+
+abbrev pub put_new : Option (List ℕ) → State → List ℕ → List ℕ → State
+put_new None s key object = (s.0 ++ [ (key, object) ], s.1)
+put_new (Some _) s _ _ = s
+
+-- `put` adds `sha256 object ↦ object`, unless that hash is stored already.
+abbrev pub put : State → List ℕ → State
+put s object = put_new (lookup s.0 (sha256 object)) s (sha256 object) object
+
+abbrev pub set_root : State → List ℕ → State
+set_root s hash = (s.0, Some hash)
+
+abbrev pub value_of : {A : Type 0} → Option (RefValue A) → Option A
+value_of None = None
+value_of (Some it) = Some it.now
+
+-- The invariant: each key is the hash of its object, no key is stored twice, each object's length
+-- fits the log's 64-bit length field, and a root is 32 bytes.
+abbrev pub Hashed : Entries → Type 0
+Hashed [] = ⊤
+Hashed (e ∷ es) = (e.0 ≡ sha256 e.1) × (length e.1 < 2 ^ 64) × Hashed es
+
+abbrev pub Distinct : Entries → Type 0
+Distinct [] = ⊤
+Distinct (e ∷ es) = (lookup es e.0 ≡ None) × Distinct es
+
+abbrev pub RootOk : Option (List ℕ) → Type 0
+RootOk None = ⊤
+RootOk (Some hash) = length hash ≡ 32
+
+abbrev pub Good : State → Type 0
+Good s = Hashed s.0 × Distinct s.0 × RootOk s.1
+
+-- ---- The log
+
+-- `count` bytes of `n`, the lowest first, and back.
+abbrev pub le_bytes : ℕ → ℕ → List ℕ
+le_bytes zero _ = []
+le_bytes (suc count) n = n % 256 ∷ le_bytes count (n / 256)
+
+abbrev pub of_le : List ℕ → ℕ
+of_le [] = 0
+of_le (byte ∷ rest) = byte + 256 * of_le rest
+
+-- A record is its body and then the CRC-32C of the body, 4 bytes little-endian.
+abbrev pub sealed : List ℕ → List ℕ
+sealed body = body ++ le_bytes 4 (crc32c body % 2 ^ 32)
+
+-- `put`: 0x01, the length as 8 bytes little-endian, the object.
+abbrev pub put_body : List ℕ → List ℕ
+put_body object = 1 ∷ (le_bytes 8 (length object) ++ object)
+
+abbrev pub put_record : List ℕ → List ℕ
+put_record object = sealed (put_body object)
+
+-- `set_root`: 0x02, the 32 bytes of the hash.
+abbrev pub root_record : List ℕ → List ℕ
+root_record hash = sealed (2 ∷ hash)
+
+abbrev pub encode_entries : Entries → List ℕ
+encode_entries [] = []
+encode_entries (e ∷ es) = put_record e.1 ++ encode_entries es
+
+abbrev pub encode_root : Option (List ℕ) → List ℕ
+encode_root None = []
+encode_root (Some hash) = root_record hash
+
+-- The log of a store: a put for each entry, in order, then a set_root if it has a root.
+abbrev pub encode : State → List ℕ
+encode s = encode_entries s.0 ++ encode_root s.1
+
+-- Whether the 4 bytes after the first n of `b` are the checksum of those n.
+abbrev pub checked : List ℕ → ℕ → Bool
+checked b n = eqb (of_le (take 4 (drop n b))) (crc32c (take n b) % 2 ^ 32)
+
+-- A put record with an object of n bytes at the start of b.
+abbrev pub parse_put_sized : List ℕ → ℕ → Option (Record × ℕ)
+parse_put_sized b n =
+    cond (ltb (length b - 13) n) None
+        (cond (checked b (9 + n)) (Some (Put (take n (drop 9 b)), 13 + n)) None)
+
+abbrev pub parse_put : List ℕ → Option (Record × ℕ)
+parse_put b = cond (ltb (length b) 13) None (parse_put_sized b (of_le (take 8 (drop 1 b))))
+
+abbrev pub parse_root : List ℕ → Option (Record × ℕ)
+parse_root b = cond (ltb (length b) 37) None (cond (checked b 33) (Some (Root (take 32 (drop 1 b)), 37)) None)
+
+-- The record at the start of b, and its length; None if there is no complete, valid one.
+abbrev pub parse : List ℕ → Option (Record × ℕ)
+parse b =
+    cond (eqb (get_or b 0 0) 1) (parse_put b) (cond (eqb (get_or b 0 0) 2) (parse_root b) None)
+
+abbrev pub apply : State → Record → State
+apply s (Put object) = put s object
+apply s (Root hash) = set_root s hash
+
+-- Replaying records until the first that doesn't parse. `fuel` bounds the number of records;
+-- every record has at least one byte, so `length b` is enough.
+abbrev pub resume : (State → List ℕ → State) → State → List ℕ → Option (Record × ℕ) → State
+resume _ s _ None = s
+resume next s b (Some found) = next (apply s found.0) (drop found.1 b)
+
+abbrev pub replay : ℕ → State → List ℕ → State
+replay zero s _ = s
+replay (suc fuel) s b = resume (replay fuel) s b (parse b)
+
+abbrev pub recover : List ℕ → State
+recover log = replay (length log) empty log
+
+-- ---- Torn writes
+
+-- The bytes of one record, as the log format allows it.
+abbrev pub IsRecord : List ℕ → Type 0
+IsRecord r =
+    ((object : List ℕ) × (length object < 2 ^ 64) × (r ≡ put_record object))
+    ⊎ ((hash : List ℕ) × (length hash ≡ 32) × (r ≡ root_record hash))
+
+-- `t` is what a write of one record leaves if it stops before the record's end.
+abbrev pub Torn : List ℕ → Type 0
+Torn t = (r : List ℕ) × IsRecord r × (length t < length r) × (t ≡ take (length t) r)
