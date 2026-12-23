@@ -277,3 +277,19 @@ writes added to the per-command call lists (`/fb` writes are not disk writes: `r
   hash; QEMU tests in the style of `tests/stack.py`, including the lossy link.
 - `https:` is a later wave (needs `tls` + `x509` + `rsa`); keep the transport behind a small
   trait or enum so a TLS stream can be slotted between the connection and the parser.
+
+## p256: ECDSA verification on P-256 (crate `system/p256`, depends on `//store`)
+
+- `verify(public_key: &[u8], message: &[u8], signature_der_or_raw) -> bool`: ECDSA with SHA-256
+  on secp256r1 (FIPS 186-5 §6.4.2, SEC 1): uncompressed public key `04 ‖ X ‖ Y` checked to be on
+  the curve and not the identity; `r, s` in `[1, n-1]`; both the raw 64-byte and the DER
+  `SEQUENCE { r, s }` signature forms (strict DER).
+- Proved equal to a spec over ℕ: the field mod p and the scalars mod n as plain modular
+  arithmetic, the curve's affine group law with the point at infinity, scalar multiplication as
+  repeated addition, and verification exactly as the standard's steps. The code may use any
+  coordinates and any limb layout, with their equivalence to the affine spec proved (including
+  the exceptional cases: doubling, inverse points, infinity).
+- Total, never panics on any input. Tests: signatures made with OpenSSL/Python on this machine,
+  corrupted variants, and the Wycheproof-style edge cases you can construct (r or s = 0 or n,
+  point not on curve, high-s accepted as the standard says).
+- Not claimed: constant time. P-384 and SHA-384 are later.
