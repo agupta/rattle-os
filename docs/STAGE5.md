@@ -105,3 +105,18 @@ the device operations issued are exactly: the step-1 write at `e + 1`, a sync, t
 at `e`, a sync, and only then the command's output; and that no other write to the disk happens.
 Join it to the existing lemmas so the statement is about the disk's bytes after each successful
 step. Say precisely what the I/O model assumes about `pwrite`/`fsync`.
+
+# Stage 5, wave 2 interfaces
+
+## term: keyboard and screen terminal (crate `system/term`, depends on `//gfx`, `//shell`)
+
+- `Keymap`: a state machine fed `/kbd` set-1 scancode bytes one at a time (US layout; shift, caps
+  lock, the 0xE0 prefix; releases and unknown codes give nothing), yielding at most one byte per
+  scancode in the alphabet the shell's `LineEditor` takes (printable ASCII, `\n`, 0x08). Proved
+  equal to a spec table plus a modifier-state fold; total.
+- `Screen`: a `gfx::TextGrid` plus the rows changed since the last flush. `feed(bytes)` equals
+  `TextGrid::put_all`; `flush` returns, for exactly the changed text rows, the `/fb` byte offset
+  and BGRX bytes of their 16 pixel rows, and after applying them to a framebuffer that matched the
+  grid before, the framebuffer equals `render` of the grid now (stated with gfx's specs).
+- `demo` binary: the in-memory shell of `system/shell/demo` on `/fb` and `/kbd`, echoing to the
+  serial console too. QEMU tests: keys injected over QMP, the screen checked by screendump.
