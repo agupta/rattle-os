@@ -1,0 +1,125 @@
+//! ECDSA verification (FIPS 186-5 §6.4.2) as `specs/Ecdsa.antt` writes it: the key and signature
+//! encodings, the range checks, the hash, the scalars mod n, and R = u G + v Q.
+
+use crate::Pt;
+use crate::bytes::be32;
+use crate::curve::{point_add, scalar_mul};
+use crate::field::{Fe, add, eq, eq5, from_mont, mul, pow, reduce_n, to_mont};
+use store::sha256;
+
+/// The limbs of lo + hi 2^128.
+fn load(lo: u128, hi: u128) -> Fe
+    ensures { (specs.value5 result ≡ lo + hi * 340282366920938463463374607431768211456) × specs.Limbs52 result }
+{
+    (lo % 0x10000000000000, (lo / 0x10000000000000) % 0x10000000000000,
+     lo / 0x100000000000000000000000000 + (hi % 0x10000000) * 0x1000000,
+     (hi / 0x10000000) % 0x10000000000000, hi / 0x100000000000000000000)
+}
+
+/// The number of limbs below 2^256, as its low and high 128 bits.
+fn store(h: Fe) -> (u128, u128)
+    requires { specs.Limbs52 h × (specs.value5 h < 115792089237316195423570985008687907853269984665640564039457584007913129639936) }
+    ensures { result.0 + result.1 * 340282366920938463463374607431768211456 ≡ specs.value5 h }
+{
+    (h.0 + h.1 * 0x10000000000000 + (h.2 % 0x1000000) * 0x100000000000000000000000000,
+     h.2 / 0x1000000 + h.3 * 0x10000000 + h.4 * 0x100000000000000000000)
+}
+
+/// Whether lo + hi 2^128 is below p.
+fn below_p(lo: u128, hi: u128) -> bool
+    ensures { result ≡ ltb (lo + hi * 340282366920938463463374607431768211456) specs.P }
+{
+    hi < 0xffffffff000000010000000000000000
+        || (hi == 0xffffffff000000010000000000000000 && lo < 0xffffffffffffffffffffffff)
+}
+
+/// Whether lo + hi 2^128 is in [1, n - 1].
+fn in_range_n(lo: u128, hi: u128) -> bool
+    ensures {
+        result ≡ (leb 1 (lo + hi * 340282366920938463463374607431768211456)
+            && ltb (lo + hi * 340282366920938463463374607431768211456) specs.N)
+    }
+{
+    (lo != 0 || hi != 0)
+        && (hi < 0xffffffff00000000ffffffffffffffff
+            || (hi == 0xffffffff00000000ffffffffffffffff && lo < 0xbce6faada7179e84f3b9cac2fc632551))
+}
+
+/// SEC 1 §2.3.4: 04 ‖ X ‖ Y, with X and Y below p and the point on the curve.
+fn parse_key(key: &[u8]) -> Option<Pt>
+    ensures { specs.KeyIs result (specs.parse_public_key key.now) }
+{
+    if key.len() != 65 {
+        return None;
+    }
+    if key[0] != 4 {
+        return None;
+    }
+    let x = be32(&key[1..33]);
+    let y = be32(&key[33..65]);
+    if !below_p(x.0, x.1) {
+        return None;
+    }
+    if !below_p(y.0, y.1) {
+        return None;
+    }
+    let xm = to_mont(true, load(x.0, x.1));
+    let ym = to_mont(true, load(y.0, y.1));
+    let a: Fe = (0xfffffffffffcf, 0x30fffffffffff, 0x0, 0x31000000000, 0xffffffcf0000);
+    let b: Fe = (0xdf6229c4bddfd, 0xca8843090d89c, 0x212ed6acf005c, 0x83415a220abf7, 0xc30061dd4874);
+    let lhs = mul(true, ym, ym);
+    let rhs = add(true, add(true, mul(true, mul(true, xm, xm), xm), mul(true, a, xm)), b);
+    if !eq(true, lhs, rhs) {
+        return None;
+    }
+    Some(Pt { x: xm, y: ym, inf: false })
+}
+
+/// Steps 1 to 8 of FIPS 186-5 §6.4.2 for the key q and the signature (r, s).
+fn verify_rs(q: Pt, message: &[u8], rlo: u128, rhi: u128, slo: u128, shi: u128) -> bool
+    requires { specs.PtOk q }
+    ensures {
+        result ≡ specs.verify_rs (specs.point q) message.now (rlo + rhi * 340282366920938463463374607431768211456)
+            (slo + shi * 340282366920938463463374607431768211456)
+    }
+{
+    if !in_range_n(rlo, rhi) {
+        return false;
+    }
+    if !in_range_n(slo, shi) {
+        return false;
+    }
+    let h = sha256(message);
+    let e = be32(&h[0..32]);
+    let w = pow(false, to_mont(false, load(slo, shi)), 0xbce6faada7179e84f3b9cac2fc63254f, 0xffffffff00000000ffffffffffffffff);
+    let em = to_mont(false, reduce_n(load(e.0, e.1)));
+    let rm = to_mont(false, load(rlo, rhi));
+    let u = store(from_mont(false, mul(false, em, w)));
+    let v = store(from_mont(false, mul(false, rm, w)));
+    let g = Pt {
+        x: (0x30d418a9143c1, 0xc4fedb60179e7, 0x62251075ba95f, 0x5c669fb732b77, 0x8905f76b5375),
+        y: (0x5357ce95560a8, 0x43a19e45cddf2, 0x21f3258b4ab8e, 0xd8552e88688dd, 0x571ff18a5885),
+        inf: false,
+    };
+    let r1 = point_add(scalar_mul(u.0, u.1, g), scalar_mul(v.0, v.1, q));
+    if r1.inf {
+        return false;
+    }
+    eq5(reduce_n(from_mont(true, r1.x)), load(rlo, rhi))
+}
+
+/// ECDSA-SHA256 verification on P-256 with the signature as r ‖ s (64 bytes, big-endian).
+pub fn verify_raw(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.verify_raw public_key.now message.now signature.now }
+{
+    let q = match parse_key(public_key) {
+        None => return false,
+        Some(q) => q,
+    };
+    if signature.len() != 64 {
+        return false;
+    }
+    let r = be32(&signature[0..32]);
+    let s = be32(&signature[32..64]);
+    verify_rs(q, message, r.0, r.1, s.0, s.1)
+}
