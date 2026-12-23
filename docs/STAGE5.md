@@ -402,3 +402,20 @@ Strengthen, never weaken: every existing clause stays (or is replaced by a stron
   and the guest's realtime must be within 5 s of it and advance by the monotonic clock over a
   1 s sleep; `/random` as above (4096-byte reads, a 5-byte read, bit balance, two reads differ,
   `fstat`, `EBADF`, `ESPIPE`, `EFAULT`, `ENOENT` for near names).
+
+## https: fetch over authenticated TLS (crates `system/trust`, `system/fetch`, branch `https`)
+
+- `trust` gains ECDSA through `system/p256`: P-256 subject keys, `ecdsa-with-SHA256`
+  certificate signatures, and the `ecdsa_secp256r1_sha256` CertificateVerify scheme, beside RSA,
+  with `Authenticated` restated over both (each signature checked by the spec of its own
+  algorithm; an algorithm/key mismatch is refused). tls's ClientHello offers both schemes.
+- `fetch`'s `Transport` gains `Tls`: an `https://host[:port]/path` URL (default port 443) runs a
+  `trust::Connection` for `host` over the TCP connection, the request goes through `send`, the
+  parser is fed the `Data` events. Redirects may cross between http and https.
+- The theorem, end to end: `Done(r)` for an `https:` URL implies `trust`'s `Authenticated` for the
+  URL's host with the anchors and time given, and `r` is `parse_http` of exactly the application
+  data the TLS client delivered, in order; no request byte is sent before `Authenticated` holds.
+  The http theorems are unchanged.
+- Entropy and time come in as parameters; the nucleus demo reads `/random` and CLOCK_REALTIME.
+- Demo and QEMU tests on the nucleus: host-side TLS servers (RSA chain and ECDSA chain under a
+  test root made on the spot; wrong host; expired; untrusted) in the `tests/fetch.py` rig.
