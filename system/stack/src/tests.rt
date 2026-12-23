@@ -381,3 +381,124 @@ fn garbage_frames_change_nothing_visible() {
     }
     assert!(out.len() == 0);
 }
+
+/// Carries frames between the stack and the peer until neither sends anything (at most 50 rounds).
+#[partial]
+fn pump(st: &mut Stack, peer: &mut Conn, out: &mut Vec<Vec<u8>>) {
+    let mut rounds = 0;
+    while rounds < 50 && out.len() > 0 {
+        rounds += 1;
+        let frames = core::mem::replace(out, Vec::new());
+        for f in frames {
+            match segment_of(&f) {
+                None => {}
+                Some((h, p)) => {
+                    let mut segs = Vec::new();
+                    let _ = step(peer, Event::Segment(h, p), &mut segs);
+                    for b in frames_of(segs) {
+                        let _ = st.step(Input::Frame(b), out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[partial]
+fn port_of(st: &Stack, k: usize) -> u16 {
+    if k >= st.slots.len() {
+        return 0;
+    }
+    st.slots[k].conn.tcb.local_port
+}
+
+#[partial]
+fn is_state(st: &Stack, k: usize, code: u8) -> bool {
+    if k >= st.slots.len() {
+        return false;
+    }
+    let c = match st.slots[k].conn.tcb.state {
+        State::Established => 4,
+        State::FinWait2 => 6,
+        State::TimeWait => 10,
+        State::Ended => 11,
+        _ => 0,
+    };
+    c == code
+}
+
+/// Opens a connection to a fresh listening peer, closes it from our side first, lets the peer
+/// close: the slot is left in TIME-WAIT. Returns the slot.
+#[partial]
+fn connect_and_close(st: &mut Stack, iss: u32, out: &mut Vec<Vec<u8>>) -> usize {
+    let mut peer = Conn::new(80, 0, iss);
+    let mut psegs = Vec::new();
+    let _ = step(&mut peer, Event::Listen, &mut psegs);
+    let told = st.step(Input::Connect(PEER_IP, 80), out);
+    let mut slot = 99;
+    for o in &told {
+        match o {
+            Output::Opened(k) => slot = *k,
+            _ => {}
+        }
+    }
+    let _ = st.step(Input::Frame(peer_arp(2)), out);
+    pump(st, &mut peer, out);
+    assert!(is_state(st, slot, 4));
+    let _ = st.step(Input::Shutdown(slot), out);
+    pump(st, &mut peer, out);
+    assert!(is_state(st, slot, 6));
+    let mut segs = Vec::new();
+    let _ = step(&mut peer, Event::Close, &mut segs);
+    for b in frames_of(segs) {
+        let _ = st.step(Input::Frame(b), out);
+    }
+    pump(st, &mut peer, out);
+    assert!(is_state(st, slot, 10));
+    slot
+}
+
+/// Connections closed from our side wait out TIME-WAIT (2MSL, 300 ticks) in their slots: with all
+/// eight slots in TIME-WAIT a ninth `Connect` is refused; after 300 timer ticks every slot is
+/// `Ended` and free again, and is reused. The local ports of the live connections are distinct.
+#[test]
+#[partial]
+fn slots_freed_after_time_wait() {
+    let mut st = Stack::new(config(), 1000);
+    let mut out = Vec::new();
+    let mut ports: Vec<u16> = Vec::new();
+    for i in 0..8u32 {
+        let slot = connect_and_close(&mut st, 0x1000_0000u32.wrapping_mul(i + 1), &mut out);
+        assert!(slot == i as usize);
+        let p = port_of(&st, slot);
+        for &q in &ports {
+            assert!(p != q);
+        }
+        ports.push(p);
+    }
+    let told = st.step(Input::Connect(PEER_IP, 80), &mut out);
+    assert!(told.len() == 1);
+    match &told[0] {
+        Output::Full => {}
+        _ => assert!(false),
+    }
+    for _t in 0..299u32 {
+        let _ = st.step(Input::Timer, &mut out);
+    }
+    assert!(is_state(&st, 0, 10) && is_state(&st, 7, 10));
+    let _ = st.step(Input::Timer, &mut out);
+    for k in 0..8usize {
+        assert!(is_state(&st, k, 11));
+    }
+    out = Vec::new();
+    // The table is reusable without limit: twenty more connections, each waiting out TIME-WAIT.
+    for i in 0..20u32 {
+        let slot = connect_and_close(&mut st, 0x2345_6789u32.wrapping_mul(i + 3), &mut out);
+        assert!(slot == 0);
+        for _t in 0..300u32 {
+            let _ = st.step(Input::Timer, &mut out);
+        }
+        assert!(is_state(&st, 0, 11));
+        out = Vec::new();
+    }
+}

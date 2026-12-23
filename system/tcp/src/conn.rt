@@ -176,6 +176,7 @@ fn with_state(t: &Tcb, state: State) -> Tcb
         fin_sent: t.fin_sent,
         irs: t.irs,
         nxt: t.nxt,
+        timer: t.timer,
     }
 }
 
@@ -284,6 +285,7 @@ fn push(t: &Tcb, buf: &[u8]) -> Option<(Tcb, Segment)>
             fin_sent: t.fin_sent,
             irs: t.irs,
             nxt: t.nxt,
+            timer: t.timer,
         };
         return Some((s, data_seg(t, snd_nxt(t), p)));
     }
@@ -299,6 +301,7 @@ fn push(t: &Tcb, buf: &[u8]) -> Option<(Tcb, Segment)>
             fin_sent: true,
             irs: t.irs,
             nxt: t.nxt,
+            timer: t.timer,
         };
         return Some((s, fin_seg(t, snd_nxt(t))));
     }
@@ -399,6 +402,7 @@ fn active_open(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, V
                 fin_sent: false,
                 irs: t.irs,
                 nxt: t.nxt,
+                timer: t.timer,
             };
             out.push(syn_seg(&s));
             stay(s, buf)
@@ -454,6 +458,7 @@ fn listen_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (T
         fin_sent: false,
         irs: h.seq,
         nxt: seq_add(h.seq, 1),
+        timer: t.timer,
     };
     out.push(synack_seg(&s));
     stay(s, buf)
@@ -492,6 +497,7 @@ fn synsent_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (
             fin_sent: t.fin_sent,
             irs: h.seq,
             nxt: seq_add(h.seq, 1),
+            timer: t.timer,
         };
         return finish(s, buf, true, Vec::new(), out);
     }
@@ -506,6 +512,7 @@ fn synsent_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (
         fin_sent: t.fin_sent,
         irs: h.seq,
         nxt: seq_add(h.seq, 1),
+        timer: t.timer,
     };
     out.push(synack_seg(&s));
     stay(s, buf)
@@ -582,6 +589,7 @@ fn data_stage(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segme
         fin_sent: t.fin_sent,
         irs: t.irs,
         nxt: seq_add(t.nxt, got.len() as u32 + bit(fin)),
+        timer: t.timer,
     };
     let owe = 0 < p.len() + bit(has_fin(h)) as usize && !is_ended(s.state);
     finish(s, buf, owe, got, out)
@@ -620,6 +628,7 @@ fn take_ack(t: &Tcb, h: &TcpHeader) -> Tcb
         fin_sent: t.fin_sent,
         irs: t.irs,
         nxt: t.nxt,
+        timer: t.timer,
     }
 }
 
@@ -647,6 +656,7 @@ fn ack_stage(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segmen
                 fin_sent: t.fin_sent,
                 irs: t.irs,
                 nxt: t.nxt,
+                timer: t.timer,
             };
             return data_stage(s, buf, h, p, out);
         }
@@ -736,6 +746,64 @@ fn transition(t: Tcb, buf: Vec<u8>, ev: Event, out: &mut Vec<Segment>) -> (Tcb, 
     }
 }
 
+// ---- Timers
+
+/// 2MSL, in ticks.
+pub const TIME_WAIT_TICKS: u32 = 300;
+
+fn is_tick(ev: &Event) -> bool
+    ensures { result ≡ specs.is_tick ev.now }
+{
+    match ev {
+        Event::Tick => true,
+        _ => false,
+    }
+}
+
+fn is_time_wait(s: State) -> bool
+    ensures { result ≡ specs.is_time_wait s }
+{
+    match s {
+        State::TimeWait => true,
+        _ => false,
+    }
+}
+
+fn with_timer(u: &Tcb, timer: u32) -> Tcb
+    ensures { result ≡ record u.now { timer = timer } }
+{
+    Tcb {
+        state: u.state,
+        local_port: u.local_port,
+        remote_port: u.remote_port,
+        iss: u.iss,
+        una: u.una,
+        wnd: u.wnd,
+        flight: u.flight,
+        fin_sent: u.fin_sent,
+        irs: u.irs,
+        nxt: u.nxt,
+        timer,
+    }
+}
+
+/// The timers after the machine's step from `t` to `u` (`specs.arm`).
+fn arm(t: &Tcb, tick: bool, u: &Tcb) -> Tcb
+    ensures { result ≡ specs.arm t.now tick u.now }
+{
+    if is_time_wait(u.state) {
+        if is_time_wait(t.state) {
+            if tick && t.timer <= 1 {
+                let e = with_state(u, State::Ended);
+                return with_timer(&e, 0);
+            }
+            return with_timer(u, t.timer - bit(tick));
+        }
+        return with_timer(u, TIME_WAIT_TICKS);
+    }
+    *u
+}
+
 impl Conn {
     /// A connection between our `local_port` and the peer's `remote_port` (for a passive open,
     /// the peer's port is taken from its SYN), with initial sequence number `iss`. It does nothing
@@ -760,6 +828,7 @@ impl Conn {
                 fin_sent: false,
                 irs: 0,
                 nxt: 0,
+                timer: 0,
             },
             buf: Vec::new(),
         }
@@ -769,7 +838,8 @@ impl Conn {
 /// One step of `conn` on `ev`: appends the segments to send to `out`, and returns the bytes
 /// delivered to the application.
 pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
-    ensures spec { specs.Did (specs.step conn.old.tcb conn.old.buf ev) conn.new.tcb conn.new.buf out.old out.new result }
+    // The code is the spec: the machine's step (`specs.step`), then the timers (`specs.arm`).
+    ensures spec { specs.DidConn (specs.conn_step conn.old ev) conn.new out.old out.new result }
     // In order, exactly once: against a peer that sends the stream S from ISN isn, if the bytes
     // delivered so far, D, keep the invariant, then so do D and these bytes.
     ensures in_order {
@@ -795,6 +865,19 @@ pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
         → specs.Each (specs.WellFormed conn.new.tcb) (drop (length out.old) out.new)
           × specs.AckForward conn.old.tcb conn.new.tcb
     }
+    // TIME-WAIT lasts 2MSL: entering it starts the timer at `time_wait_ticks`; in it each tick
+    // counts the timer down by one and nothing else changes it.
+    ensures time_wait {
+        conn.new.tcb.state ≡ types.TimeWait →
+          ((conn.old.tcb.state ≡ types.TimeWait)
+           × (conn.new.tcb.timer ≡ conn.old.tcb.timer - specs.bit (specs.is_tick ev)))
+          ⊎ ((specs.is_time_wait conn.old.tcb.state ≡ false) × (conn.new.tcb.timer ≡ specs.time_wait_ticks))
+    }
+    // The tick that finds the timer at 1 (or 0) in TIME-WAIT ends the connection.
+    ensures time_wait_ends {
+        conn.old.tcb.state ≡ types.TimeWait → ev ≡ types.Tick → conn.old.tcb.timer ≤ 1
+        → conn.new.tcb.state ≡ types.Ended
+    }
     // Not vacuous: in ESTABLISHED, an ACK-only segment at exactly RCV.NXT that acknowledges nothing
     // new, with data that fits the window, is delivered whole and acknowledged by one segment.
     ensures progress {
@@ -808,9 +891,10 @@ pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
     }
 {
     let t = conn.tcb;
+    let tick = is_tick(&ev);
     let buf = core::mem::replace(&mut conn.buf, Vec::new());
     let (s, b, got) = transition(t, buf, ev, out);
-    conn.tcb = s;
+    conn.tcb = arm(&t, tick, &s);
     conn.buf = b;
     got
 }
