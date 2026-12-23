@@ -1,0 +1,415 @@
+-- The connection machine (RFC 9293, section 3.10, simplified as the README lists): one step of a
+-- connection on one event, as a function. `src/conn.rt` is proved equal to `step`.
+--
+-- A connection is a control block `Tcb` and a send buffer `buf`. `buf` holds the data bytes from
+-- the oldest unacknowledged one: first the `flight` bytes that are sent and not yet acknowledged,
+-- then the bytes not yet sent. A step returns the new control block, the new buffer, the
+-- segments to send, and the bytes delivered to the application, in order.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tcp.types use
+    TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
+    CloseWait, Closing, LastAck, TimeWait, Ended, Event, Open, Listen, Segment, Send, Close, Tick,
+    Segment-Type
+from Rattle.tcp.specs.Header use has_flag
+from Rattle.tcp.specs.Seq use seq_add, seq_diff
+
+-- ---- Constants
+
+-- The receive window we announce, always: delivered bytes go straight to the application, so it
+-- never shrinks.
+abbrev pub rcv_wnd : ℕ
+rcv_wnd = 8192
+
+-- The most data we put in one segment: RFC 9293's default send MSS (we do not read the peer's
+-- MSS option).
+abbrev pub send_mss : ℕ
+send_mss = 536
+
+-- ---- Flags of a header
+
+abbrev pub has_fin : TcpHeader → Bool
+has_fin h = has_flag h.flags 1
+
+abbrev pub has_syn : TcpHeader → Bool
+has_syn h = has_flag h.flags 2
+
+abbrev pub has_rst : TcpHeader → Bool
+has_rst h = has_flag h.flags 4
+
+abbrev pub has_ack : TcpHeader → Bool
+has_ack h = has_flag h.flags 16
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- ---- States
+
+-- Our SYN is sent and not yet acknowledged.
+abbrev pub syn_out : State → ℕ
+syn_out SynSent = 1
+syn_out SynRcvd = 1
+syn_out _ = 0
+
+-- We have closed our side and our FIN is not yet acknowledged (it may not be sent yet: it waits
+-- until all queued data is sent).
+abbrev pub fin_wanted : State → Bool
+fin_wanted FinWait1 = true
+fin_wanted Closing = true
+fin_wanted LastAck = true
+fin_wanted _ = false
+
+-- New data may be sent: the connection is open, and queued data still goes out after our close.
+abbrev pub sends_data : State → Bool
+sends_data Established = true
+sends_data CloseWait = true
+sends_data FinWait1 = true
+sends_data Closing = true
+sends_data LastAck = true
+sends_data _ = false
+
+-- `Send` queues bytes: before our close (in SYN-SENT and SYN-RECEIVED they wait for ESTABLISHED).
+abbrev pub accepts_send : State → Bool
+accepts_send SynSent = true
+accepts_send SynRcvd = true
+accepts_send Established = true
+accepts_send CloseWait = true
+accepts_send _ = false
+
+-- The peer's data is delivered: its SYN is received and acknowledged, its FIN is not yet received.
+abbrev pub receives : State → Bool
+receives Established = true
+receives FinWait1 = true
+receives FinWait2 = true
+receives _ = false
+
+abbrev pub is_synrcvd : State → Bool
+is_synrcvd SynRcvd = true
+is_synrcvd _ = false
+
+abbrev pub is_ended : State → Bool
+is_ended Ended = true
+is_ended _ = false
+
+-- Where our close takes each state.
+abbrev pub after_close : State → State
+after_close Listening = Ended
+after_close SynSent = Ended
+after_close SynRcvd = Ended
+after_close Established = FinWait1
+after_close CloseWait = LastAck
+after_close s = s
+
+-- Where the acknowledgment of our FIN takes each state.
+abbrev pub after_fin_acked : State → State
+after_fin_acked FinWait1 = FinWait2
+after_fin_acked Closing = TimeWait
+after_fin_acked LastAck = Ended
+after_fin_acked s = s
+
+-- Where the peer's FIN takes each state that receives.
+abbrev pub after_fin : State → State
+after_fin Established = CloseWait
+after_fin FinWait1 = Closing
+after_fin FinWait2 = TimeWait
+after_fin s = s
+
+-- ---- The send side's sequence numbers
+
+-- 1 if our FIN is sent and not yet acknowledged.
+abbrev pub fin_out : Tcb → ℕ
+fin_out t = bit (fin_wanted t.state && t.fin_sent)
+
+-- SND.NXT: the oldest unacknowledged number plus what is in flight (our SYN, data, our FIN).
+abbrev pub snd_nxt : Tcb → ℕ
+snd_nxt t = seq_add t.una (syn_out t.state + t.flight + fin_out t)
+
+-- ---- Segments we send. Each carries our ports and our fixed window.
+
+abbrev pub seg : Tcb → ℕ → ℕ → ℕ → List ℕ → Segment-Type
+seg t seq ack flags p = record {
+  header = record {
+    src_port = t.local_port; dst_port = t.remote_port; seq = seq; ack = ack; flags = flags; window = rcv_wnd };
+  payload = p;
+}
+
+-- SYN, at our initial sequence number.
+abbrev pub syn_seg : Tcb → Segment-Type
+syn_seg t = seg t t.iss 0 2 []
+
+-- SYN|ACK.
+abbrev pub synack_seg : Tcb → Segment-Type
+synack_seg t = seg t t.iss t.nxt 18 []
+
+-- An acknowledgment of everything received; in SYN-RECEIVED that is the SYN|ACK again.
+abbrev pub ack_seg : Tcb → Segment-Type
+ack_seg t = cond (is_synrcvd t.state) (synack_seg t) (seg t (snd_nxt t) t.nxt 16 [])
+
+-- Data, with ACK|PSH.
+abbrev pub data_seg : Tcb → ℕ → List ℕ → Segment-Type
+data_seg t seq p = seg t seq t.nxt 24 p
+
+-- FIN|ACK.
+abbrev pub fin_seg : Tcb → ℕ → Segment-Type
+fin_seg t seq = seg t seq t.nxt 17 []
+
+-- ---- Sending new data
+
+-- Bytes queued and not yet sent.
+abbrev pub unsent : Tcb → List ℕ → ℕ
+unsent t buf = length buf - t.flight
+
+-- The size of the next new data segment: what is unsent, at most one MSS, within what the
+-- peer's window leaves after the bytes in flight.
+abbrev pub next_size : Tcb → List ℕ → ℕ
+next_size t buf = min (min (unsent t buf) send_mss) (t.wnd - t.flight)
+
+-- One new segment, if there is one to send: the next unsent bytes, at SND.NXT; else our FIN,
+-- once every byte is sent.
+abbrev pub push : Tcb → List ℕ → Option (Tcb × Segment-Type)
+push t buf =
+    cond (sends_data t.state && ltb 0 (next_size t buf))
+        (Some (record t { flight = t.flight + next_size t buf },
+               data_seg t (snd_nxt t) (take (next_size t buf) (drop t.flight buf))))
+    (cond (fin_wanted t.state && (not t.fin_sent && eqb (unsent t buf) 0))
+        (Some (record t { fin_sent = true }, fin_seg t (snd_nxt t)))
+        None)
+
+-- ---- What a step returns: the control block, the buffer, the segments sent, the bytes delivered.
+
+abbrev pub Step : Type 0
+Step = Tcb × List ℕ × List Segment-Type × List ℕ
+
+abbrev pub stay : Tcb → List ℕ → Step
+stay t buf = (t, buf, [], [])
+
+abbrev pub answer : Tcb → List ℕ → Step
+answer t buf = (t, buf, [ ack_seg t ], [])
+
+abbrev pub finish_with : Tcb → List ℕ → Bool → List ℕ → Option (Tcb × Segment-Type) → Step
+finish_with t buf owe got None = (t, buf, cond owe [ ack_seg t ] [], got)
+finish_with _ buf _ got (Some it) = (it.0, buf, [ it.1 ], got)
+
+-- After an event: send a new segment if there is one (it carries the acknowledgment), else an
+-- acknowledgment if one is owed.
+abbrev pub finish : Tcb → List ℕ → Bool → List ℕ → Step
+finish t buf owe got = finish_with t buf owe got (push t buf)
+
+-- ---- Retransmission (Tick): the oldest unacknowledged thing, else new data.
+
+abbrev pub resend_size : Tcb → List ℕ → ℕ
+resend_size t buf = min (min t.flight send_mss) (length buf)
+
+abbrev pub resend : Tcb → List ℕ → Step
+resend t buf =
+    cond (ltb 0 t.flight)
+        (t, buf, [ data_seg t t.una (take (resend_size t buf) buf) ], [])
+    (cond (eqb (fin_out t) 1)
+        (t, buf, [ fin_seg t t.una ], [])
+        (finish t buf false []))
+
+abbrev pub tick : Tcb → List ℕ → Step
+tick t buf = elim t.state [
+  | Closed ↦ stay t buf
+  | Listening ↦ stay t buf
+  | SynSent ↦ (t, buf, [ syn_seg t ], [])
+  | SynRcvd ↦ (t, buf, [ synack_seg t ], [])
+  | Established ↦ resend t buf
+  | FinWait1 ↦ resend t buf
+  | FinWait2 ↦ resend t buf
+  | CloseWait ↦ resend t buf
+  | Closing ↦ resend t buf
+  | LastAck ↦ resend t buf
+  | TimeWait ↦ stay t buf
+  | Ended ↦ stay t buf
+]
+
+-- ---- The application's events
+
+-- Active open, from CLOSED: send our SYN.
+abbrev pub active_open : Tcb → List ℕ → Step
+active_open t buf = elim t.state [
+  | Closed ↦
+      let s = record t { state = SynSent; una = t.iss; flight = 0; fin_sent = false } in
+      (s, buf, [ syn_seg s ], [])
+  | _ ↦ stay t buf
+]
+
+-- Passive open, from CLOSED.
+abbrev pub passive_open : Tcb → List ℕ → Step
+passive_open t buf = elim t.state [
+  | Closed ↦ stay (record t { state = Listening }) buf
+  | _ ↦ stay t buf
+]
+
+-- Queue bytes to send, if the state accepts them, and send what may be sent.
+abbrev pub send : Tcb → List ℕ → List ℕ → Step
+send t buf bytes = cond (accepts_send t.state) (finish t (buf ++ bytes) false []) (stay t buf)
+
+-- Close our side: our FIN follows the queued data. Before the connection is established this
+-- abandons it.
+abbrev pub close : Tcb → List ℕ → Step
+close t buf = finish (record t { state = after_close t.state }) buf false []
+
+-- ---- A segment in LISTEN: a SYN (with no ACK and no RST) starts a connection.
+
+abbrev pub listen_seg : Tcb → List ℕ → TcpHeader → Step
+listen_seg t buf h =
+    cond (has_rst h || (has_ack h || not (has_syn h))) (stay t buf)
+        (let s = record t {
+           state = SynRcvd; remote_port = h.src_port; irs = h.seq; nxt = seq_add h.seq 1;
+           una = t.iss; wnd = h.window; flight = 0; fin_sent = false } in
+         (s, buf, [ synack_seg s ], []))
+
+-- ---- A segment in SYN-SENT
+
+-- The ACK acknowledges our SYN, and nothing more.
+abbrev pub syn_acked : Tcb → TcpHeader → Bool
+syn_acked t h = has_ack h && eqb h.ack (seq_add t.iss 1)
+
+abbrev pub synsent_seg : Tcb → List ℕ → TcpHeader → Step
+synsent_seg t buf h =
+    cond (has_ack h && not (syn_acked t h)) (stay t buf)
+    (cond (has_rst h) (cond (syn_acked t h) (stay (record t { state = Ended }) buf) (stay t buf))
+    (cond (not (has_syn h)) (stay t buf)
+    (cond (syn_acked t h)
+        (finish (record t { state = Established; irs = h.seq; nxt = seq_add h.seq 1; una = h.ack;
+                            wnd = h.window }) buf true [])
+        -- Simultaneous open: both sides sent a SYN.
+        (let s = record t { state = SynRcvd; irs = h.seq; nxt = seq_add h.seq 1 } in
+         (s, buf, [ synack_seg s ], [])))))
+
+-- ---- A segment in a synchronized state (SYN-RECEIVED and later)
+
+-- The sequence space a segment occupies: its data, and one each for SYN and FIN.
+abbrev pub seg_len : TcpHeader → List ℕ → ℕ
+seg_len h p = length p + bit (has_syn h) + bit (has_fin h)
+
+-- How far before RCV.NXT the segment starts, and how far after.
+abbrev pub behind : Tcb → TcpHeader → ℕ
+behind t h = seq_diff t.nxt h.seq
+
+abbrev pub ahead : Tcb → TcpHeader → ℕ
+ahead t h = seq_diff h.seq t.nxt
+
+-- The segment starts at RCV.NXT, or before it and reaches past it: it has the next bytes.
+abbrev pub in_order : Tcb → TcpHeader → List ℕ → Bool
+in_order t h p = eqb (behind t h) 0 || ltb (behind t h) (seg_len h p)
+
+-- RFC 9293's acceptability test, made coarser: the segment has the next bytes, or starts in the
+-- receive window. Others are answered with an ACK and dropped.
+abbrev pub acceptable : Tcb → TcpHeader → List ℕ → Bool
+acceptable t h p = in_order t h p || ltb (ahead t h) rcv_wnd
+
+-- The bytes delivered: those of the segment from RCV.NXT on, at most a window's worth, if the
+-- state receives and the segment has the next bytes. A segment that starts later is dropped
+-- (there is no reassembly queue).
+abbrev pub deliver : Tcb → TcpHeader → List ℕ → List ℕ
+deliver t h p =
+    cond (receives t.state && in_order t h p)
+        (take (min (length p - behind t h) rcv_wnd) (drop (behind t h) p))
+        []
+
+-- The peer's FIN is taken if every byte before it was.
+abbrev pub fin_taken : Tcb → TcpHeader → List ℕ → Bool
+fin_taken t h p =
+    has_fin h && (receives t.state && (in_order t h p && eqb (behind t h + length (deliver t h p)) (length p)))
+
+-- Data and FIN: deliver, advance RCV.NXT, take the FIN, and acknowledge what occupies sequence
+-- space.
+abbrev pub data_stage : Tcb → List ℕ → TcpHeader → List ℕ → Step
+data_stage t buf h p =
+    let got = deliver t h p in
+    let fin = fin_taken t h p in
+    let s = record t {
+      nxt = seq_add t.nxt (length got + bit fin);
+      state = cond fin (after_fin t.state) t.state } in
+    finish s buf (ltb 0 (length p + bit (has_fin h)) && not (is_ended s.state)) got
+
+-- How many sequence numbers the ACK acknowledges, of those outstanding.
+abbrev pub acked : Tcb → TcpHeader → ℕ
+acked t h = seq_diff h.ack t.una
+
+abbrev pub outstanding : Tcb → ℕ
+outstanding t = t.flight + fin_out t
+
+-- The data bytes it acknowledges; beyond them is our FIN.
+abbrev pub acked_data : Tcb → TcpHeader → ℕ
+acked_data t h = min (acked t h) t.flight
+
+-- An acceptable ACK: SND.UNA moves to it, the acknowledged bytes leave flight (the buffer drops
+-- them), the peer's window is taken, and an acknowledged FIN moves the state on.
+abbrev pub take_ack : Tcb → TcpHeader → Tcb
+take_ack t h = record t {
+  una = h.ack;
+  flight = t.flight - acked_data t h;
+  wnd = h.window;
+  state = cond (ltb t.flight (acked t h)) (after_fin_acked t.state) t.state }
+
+abbrev pub ack_stage : Tcb → List ℕ → TcpHeader → List ℕ → Step
+ack_stage t buf h p =
+    cond (is_synrcvd t.state)
+        (cond (eqb h.ack (seq_add t.iss 1))
+            (data_stage (record t { state = Established; una = h.ack; wnd = h.window }) buf h p)
+            (stay t buf))
+    (cond (leb (acked t h) (outstanding t))
+        (data_stage (take_ack t h) (drop (acked_data t h) buf) h p)
+    -- It acknowledges something not yet sent: answer and drop. Else it is an old duplicate:
+    -- ignore its acknowledgment.
+    (cond (ltb (acked t h) 2147483648) (answer t buf) (data_stage t buf h p)))
+
+abbrev pub sync_seg : Tcb → List ℕ → TcpHeader → List ℕ → Step
+sync_seg t buf h p =
+    cond (not (acceptable t h p)) (cond (has_rst h) (stay t buf) (answer t buf))
+    -- A reset is taken only at exactly RCV.NXT (RFC 5961); elsewhere it gets a challenge ACK.
+    (cond (has_rst h) (cond (eqb (behind t h) 0) (stay (record t { state = Ended }) buf) (answer t buf))
+    -- A SYN here gets a challenge ACK (RFC 5961) and is dropped.
+    (cond (has_syn h) (answer t buf)
+    (cond (not (has_ack h)) (stay t buf)
+    (ack_stage t buf h p))))
+
+-- The segment is for this connection: our port, and (once known) the peer's.
+abbrev pub ports_match : Tcb → TcpHeader → Bool
+ports_match t h = eqb h.dst_port t.local_port && eqb h.src_port t.remote_port
+
+abbrev pub segment : Tcb → List ℕ → TcpHeader → List ℕ → Step
+segment t buf h p = elim t.state [
+  | Closed ↦ stay t buf
+  | Ended ↦ stay t buf
+  | Listening ↦ cond (eqb h.dst_port t.local_port) (listen_seg t buf h) (stay t buf)
+  | SynSent ↦ cond (ports_match t h) (synsent_seg t buf h) (stay t buf)
+  | _ ↦ cond (ports_match t h) (sync_seg t buf h p) (stay t buf)
+]
+
+-- ---- One step
+
+abbrev pub step : Tcb → List ℕ → Event → Step
+step t buf Open = active_open t buf
+step t buf Listen = passive_open t buf
+step t buf (Segment h p) = segment t buf h p
+step t buf (Send bytes) = send t buf bytes
+step t buf Close = close t buf
+step t buf Tick = tick t buf
+
+-- ---- What the code does: the step `st`, with the segments appended to the output list.
+
+abbrev pub Did : Step → Tcb → List ℕ → List Segment-Type → List Segment-Type → List ℕ → Type 0
+Did st t buf old new got = (t ≡ st.0) × (buf ≡ st.1) × (new ≡ old ++ st.2) × (got ≡ st.3)
+
+-- A connection that has not been opened.
+abbrev pub fresh : ℕ → ℕ → ℕ → Tcb
+fresh local remote iss = record {
+  state = Closed; local_port = local; remote_port = remote; iss = iss; una = iss; wnd = 0; flight = 0;
+  fin_sent = false; irs = 0; nxt = 0 }
