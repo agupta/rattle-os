@@ -104,3 +104,9 @@ build/stack.elf: $(shell find system/stack system/net system/tcp system/chan -ty
 	timeout 1800 tools/rbuild build //stack/... //net //tcp
 	timeout 300 tools/rbuild fetch //stack/demo:demo $@
 test: build/stack.elf
+# One URL to bytes (system/fetch and its demo): tests/fetch.py serves HTTP and answers DNS on the host.
+build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net system/tcp system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //fetch/... //stack //wire
+	timeout 300 tools/rbuild fetch //fetch/demo:demo $@
+test: build/fetch.elf
