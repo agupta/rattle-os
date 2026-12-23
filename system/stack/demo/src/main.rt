@@ -1,0 +1,394 @@
+#![targets("x86_64-linux")]
+
+//! An IP host on the nucleus: `stack::Stack` on the first network card, as 10.0.2.15 behind QEMU's
+//! user networking (gateway 10.0.2.2). It fetches three pages over HTTP/1.0 from 10.0.2.2 port
+//! 8089 (the host's 127.0.0.1:8089): `/small`, `/big` and `/close`. For each it prints how many
+//! bytes came back, their FNV-1a hash, their first line, and who closed first.
+//!
+//! Two threads feed the main one through a `chan::channel`: one reads frames from `/net`, the other
+//! sleeps (`nanosleep`) and sends a tick every 200 ms. The main thread is the only one that calls
+//! `Stack::step` and the only one that writes to `/net`. Every write it makes is a frame that
+//! `Stack::step` emitted: `turn`'s contract says so, in netd's style.
+
+use chan::{channel, Receiver, Sender};
+use net::Identity;
+use stack::{Config, Input, Output, Stack};
+use std::fs::File;
+use std::fs::logged::Logged;
+use std::io;
+use std::os::linux;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tcp::State;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+const SERVER: [u8; 4] = [10, 0, 2, 2];
+const PORT: u16 = 8089;
+const TICK_MS: u64 = 200;
+/// A fetch gives up after this many ticks (40 s).
+const GIVE_UP: u32 = 200;
+
+/// What the threads send the main one.
+#[derive(Drop)]
+enum Event {
+    Frame(Vec<u8>),
+    Tick,
+}
+
+// ---- The writes to /net
+
+/// Writes each non-empty frame to `net` with one `write`, in order. False after an error.
+fn send_frames(net: u32, frames: &[Vec<u8>]) -> bool
+    always io { specs.Own (specs.Sending net frames.now io.old) io.log }
+    ensures io { specs.SentFrames net frames.now io.old io.new result }
+{
+    let mut i = 0;
+    while i < frames.len() {
+        let frame: &[u8] = &frames[i];
+        if frame.len() > 0 {
+            match io::write(net, frame) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One input to the stack; the frames it emits are written to `net`. The second result is false
+/// if a write failed.
+fn turn(st: &mut Stack, net: u32, input: Input) -> (Vec<Output>, bool)
+    always io { specs.Own (specs.Turning net st.old.cfg input io.old) io.log }
+    ensures io {
+        (frames : _) × specs.Emitted st.old.cfg input st.new.cache [] frames
+        × specs.SentFrames net frames io.old io.new result.1
+    }
+{
+    let mut out = Vec::new();
+    let told = st.step(input, &mut out);
+    let ok = send_frames(net, &out);
+    (told, ok)
+}
+
+// ---- The two feeding threads
+
+/// Reads frames from `net` and sends each to the main thread, until the main thread is gone.
+fn reader(net: File, sender: Sender<Event>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut net = net;
+    loop {
+        let mut buffer = [0u8; 2048];
+        match Logged::read(&mut net, &mut buffer) {
+            Ok(count) => {
+                if count > 0 && count <= 2048 {
+                    if sender.send(Event::Frame(buffer.split_at(count).0.to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _rest = sender.close();
+}
+
+/// Sends a tick about every `TICK_MS` milliseconds, until the main thread is gone. It waits with
+/// `park_timeout` (a timed futex wait), which may return early: the main thread checks the clock.
+fn ticker(sender: Sender<Event>) {
+    loop {
+        thread::park_timeout(Duration::from_millis(TICK_MS));
+        if sender.send(Event::Tick).is_err() {
+            break;
+        }
+    }
+    let _rest = sender.close();
+}
+
+// ---- Printing
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 { b'0' + d } else if d < 16 { b'a' + (d - 10) } else { b'?' }
+}
+
+/// One decimal digit, unless it is a leading zero.
+#[total]
+fn push_digit(line: &mut Vec<u8>, d: usize, started: &mut bool) {
+    if d != 0 || *started {
+        line.push(b'0' + (d % 10) as u8);
+        *started = true;
+    }
+}
+
+/// `n` in decimal, at most 9999999.
+#[total]
+fn push_decimal(line: &mut Vec<u8>, n: usize) {
+    let n = if n > 9_999_999 { 9_999_999 } else { n };
+    let mut started = false;
+    push_digit(line, n / 1_000_000 % 10, &mut started);
+    push_digit(line, n / 100_000 % 10, &mut started);
+    push_digit(line, n / 10_000 % 10, &mut started);
+    push_digit(line, n / 1_000 % 10, &mut started);
+    push_digit(line, n / 100 % 10, &mut started);
+    push_digit(line, n / 10 % 10, &mut started);
+    line.push(b'0' + (n % 10) as u8);
+}
+
+#[total]
+fn push_hex32(line: &mut Vec<u8>, n: u32) {
+    for k in 0..8u32 {
+        line.push(hex_digit(((n >> (28 - 4 * k)) % 16) as u8));
+    }
+}
+
+/// FNV-1a, 32 bits.
+#[total]
+fn fnv1a(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// The first line of `bytes`, without its CR LF, at most 80 bytes.
+#[total]
+fn push_first_line(line: &mut Vec<u8>, bytes: &[u8]) {
+    let mut count: usize = 0;
+    for &b in bytes {
+        if b == b'\r' || b == b'\n' || count >= 80 {
+            break;
+        }
+        line.push(if b >= 32 && b < 127 { b } else { b'?' });
+        count += 1;
+    }
+}
+
+// ---- A fetch
+
+/// What one connection saw.
+#[derive(Drop)]
+struct Fetched {
+    bytes: Vec<u8>,
+    /// The server's FIN came before we closed.
+    server_closed: bool,
+    /// The connection ended (both sides closed, or reset).
+    ended: bool,
+    /// A write to `/net` failed.
+    write_failed: bool,
+}
+
+/// Fetches `path` from the server: connects, sends the request once the connection is
+/// established, collects what arrives, and closes our side once the server has closed its own.
+fn fetch(st: &mut Stack, net: u32, events: &Receiver<Event>, path: &[u8]) -> Option<Fetched>
+    always io { ⊤ }
+{
+    let mut request = Vec::new();
+    request.extend_from_bytes(b"GET ");
+    request.extend_from_bytes(path);
+    request.extend_from_bytes(b" HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n");
+
+    let mut got = Fetched { bytes: Vec::new(), server_closed: false, ended: false, write_failed: false };
+    let (told, ok) = turn(st, net, Input::Connect(SERVER, PORT));
+    if !ok {
+        got.write_failed = true;
+    }
+    let mut slot: Option<usize> = None;
+    for o in told {
+        match o {
+            Output::Opened(k) => slot = Some(k),
+            _ => {}
+        }
+    }
+    let k = match slot {
+        Some(k) => k,
+        None => return None,
+    };
+
+    let mut pending: Vec<Input> = Vec::new();
+    let mut request = Some(request);
+    let mut ticks: u32 = 0;
+    let mut last = Instant::now();
+    while !got.ended && ticks < GIVE_UP {
+        let input = match pending.pop() {
+            Some(input) => input,
+            None => match events.recv() {
+                Some(Event::Frame(f)) => Input::Frame(f),
+                Some(Event::Tick) => {
+                    // A tick counts only once the clock says that most of a period has passed.
+                    if last.elapsed() < Duration::from_millis(TICK_MS * 3 / 4) {
+                        continue;
+                    }
+                    last = Instant::now();
+                    ticks += 1;
+                    Input::Timer
+                }
+                None => break,
+            },
+        };
+        let (told, ok) = turn(st, net, input);
+        if !ok {
+            got.write_failed = true;
+        }
+        for o in told {
+            match o {
+                Output::Data(j, bytes) => {
+                    if j == k {
+                        got.bytes.extend_from_bytes(&bytes);
+                    }
+                }
+                Output::Status(j, state) => {
+                    if j == k {
+                        match state {
+                            State::Established => match request.take() {
+                                Some(r) => pending.push(Input::Write(k, r)),
+                                None => {}
+                            },
+                            State::CloseWait => {
+                                got.server_closed = true;
+                                pending.push(Input::Shutdown(k));
+                            }
+                            State::Ended => got.ended = true,
+                            State::Closed => got.ended = true,
+                            State::TimeWait => got.ended = true,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(got)
+}
+
+/// Fetches `path` and prints a line about it.
+fn report(st: &mut Stack, net: u32, events: &Receiver<Event>, path: &[u8])
+    always io { ⊤ }
+{
+    let start = Instant::now();
+    let mut line = Vec::new();
+    line.extend_from_bytes(b"stack: GET ");
+    line.extend_from_bytes(path);
+    match fetch(st, net, events, path) {
+        None => line.extend_from_bytes(b": no free connection\n"),
+        Some(got) => {
+            line.extend_from_bytes(b": ");
+            push_decimal(&mut line, got.bytes.len());
+            line.extend_from_bytes(b" bytes, fnv1a ");
+            push_hex32(&mut line, fnv1a(&got.bytes));
+            line.extend_from_bytes(if got.server_closed { b", server closed first" } else { b", we closed first" });
+            line.extend_from_bytes(if got.ended { b", ended" } else { b", did not end" });
+            if got.write_failed {
+                line.extend_from_bytes(b", a write failed");
+            }
+            line.extend_from_bytes(b", ");
+            let ms = start.elapsed().as_millis();
+            push_decimal(&mut line, if ms < 1_000_000 { ms as usize } else { 999_999 });
+            line.extend_from_bytes(b" ms: ");
+            push_first_line(&mut line, &got.bytes);
+            line.push(b'\n');
+        }
+    }
+    say(&line);
+}
+
+// ---- Start
+
+/// Opens a device file of the nucleus, for reading and also for writing if `write`.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut mac = [0u8; 6];
+    let mac_file = match open(b"/net.mac\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"stack: no /net.mac\n");
+            return 1;
+        }
+    };
+    match io::read(mac_file, &mut mac) {
+        Ok(6) => {}
+        _ => {
+            say(b"stack: /net.mac is not 6 bytes\n");
+            return 1;
+        }
+    }
+    let net = match open(b"/net\0", true) {
+        Some(file) => file,
+        None => {
+            say(b"stack: no /net\n");
+            return 1;
+        }
+    };
+    let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.subsec_nanos(),
+        Err(_) => 1,
+    };
+    let cfg = Config { me: Identity { mac, ip: [10, 0, 2, 15] }, gateway: SERVER, netmask: [255, 255, 255, 0] };
+    let mut st = Stack::new(cfg, seed);
+
+    let frames = match File::open("/net") {
+        Ok(file) => file,
+        Err(_) => {
+            say(b"stack: /net can't be opened for reading\n");
+            return 1;
+        }
+    };
+    let (sender, events) = channel::<Event>(64);
+    let ticks = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        reader(frames, sender)
+    });
+    thread::spawn_detached(move || ticker(ticks));
+
+    let mut line = Vec::new();
+    line.extend_from_bytes(b"stack: 10.0.2.15 at ");
+    for i in 0..6 {
+        line.push(hex_digit(mac[i] >> 4));
+        line.push(hex_digit(mac[i] & 15));
+        line.push(if i < 5 { b':' } else { b'\n' });
+    }
+    say(&line);
+
+    report(&mut st, net, &events, b"/small");
+    report(&mut st, net, &events, b"/big");
+    report(&mut st, net, &events, b"/close");
+    say(b"stack: done\n");
+    let _rest = events.close();
+    0
+}

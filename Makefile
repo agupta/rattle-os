@@ -78,3 +78,10 @@ build/netd.elf: $(shell find system/netd system/net -type f)
 	timeout 1800 tools/rbuild build //netd/... //net
 	timeout 300 tools/rbuild fetch //netd:netd $@
 test: build/netd.elf
+
+# The IP host (system/stack and its demo): tests/stack.py serves HTTP to it on the host.
+build/stack.elf: $(shell find system/stack system/net system/tcp system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //stack/... //net //tcp
+	timeout 300 tools/rbuild fetch //stack/demo:demo $@
+test: build/stack.elf
