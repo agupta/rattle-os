@@ -1,0 +1,773 @@
+#![targets("x86_64-linux")]
+
+//! The system's browser on the nucleus: `browse::Browser` on `/fb`, `/kbd` and `/mouse`, its
+//! loads served by `nav::Session`: `about:` pages, `store:` objects of the store on `/disk` (read
+//! once at start, if there is a disk), and `http:` addresses fetched by `fetch::Fetch` over
+//! `stack::Stack` on `/net` (10.0.2.15 behind QEMU's user networking, resolver 10.0.2.3).
+//!
+//! Four threads feed one channel: the keyboard (scancodes through `term::Keymap`; Esc, which the
+//! keymap does not give, is sent as a stop request), the mouse (`browse::MouseDecoder`), the
+//! network card (frames) and a ticker (every 200 ms). The main thread is the only one that steps
+//! the browser and the stack and writes to `/fb` and `/net`, so a fetch never blocks the screen:
+//! the UI takes keys and the pointer while a page loads, and Esc stops the load.
+//!
+//! Every write to `/net` is a frame `Stack::step` emitted (`turn`, `fetch_turn`, proved as in
+//! `fetch`'s demo). The rest of this file is proved safe only (no panics, no overflow).
+
+use browse::{Browser, Input, MouseDecoder};
+use chan::{channel, Receiver, Sender};
+use fetch::{Event, Params};
+use gfx::{to_bgrx, Surface};
+use nav::session::Outcome;
+use nav::{Loading, Progress, Session};
+use net::Identity;
+use stack::{Config, Output, Stack};
+use std::fs::logged::Logged;
+use std::fs::File;
+use std::io;
+use std::mem;
+use std::os::linux;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use store::Store;
+use term::Keymap;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const RESOLVER: [u8; 4] = [10, 0, 2, 3];
+const DNS_PORT: u16 = 40053;
+const TICK_MS: u64 = 200;
+/// How many bytes a reader thread reads at most at once.
+const CHUNK: usize = 64;
+/// How much of the disk is read for the store (the store's log starts at byte 0).
+const DISK_LIMIT: usize = 16 << 20;
+const WINDOW: usize = 65536;
+/// The scancode of Esc (PS/2 set 1).
+const ESC: u8 = 0x01;
+const BAR: u32 = 0x3b4252;
+const BAR_TEXT: u32 = 0xeceff4;
+const LOAD_BG: u32 = 0x5e81ac;
+
+/// What the threads send the main one.
+#[derive(Drop)]
+enum Message {
+    /// Bytes typed.
+    Keys(Vec<u8>),
+    /// Esc: stop the load under way.
+    Stop,
+    /// The pointer at `(x, y)`; `true` for a press of the left button.
+    Pointer(usize, usize, bool),
+    /// A frame from the network card.
+    Frame(Vec<u8>),
+    /// About `TICK_MS` passed.
+    Tick,
+}
+
+// ---- The writes to /net (as in fetch's demo)
+
+/// Writes each non-empty frame to `net` with one `write`, in order. False after an error.
+fn send_frames(net: u32, frames: &[Vec<u8>]) -> bool
+    always io { specs.Own (specs.Sending net frames.now io.old) io.log }
+    ensures io { specs.SentFrames net frames.now io.old io.new result }
+{
+    let mut i = 0;
+    while i < frames.len() {
+        let frame: &[u8] = &frames[i];
+        if frame.len() > 0 {
+            match io::write(net, frame) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One input to the stack (a frame, the timer, or closing a connection given up); the frames it
+/// emits are written to `net`, and what it tells is appended to `told`. False if a write failed.
+fn turn(st: &mut Stack, net: u32, input: stack::Input, told: &mut Vec<Output>) -> bool
+    always io { specs.Own (specs.Turning net st.old.cfg input io.old) io.log }
+    ensures io {
+        (frames : _) × specs.Emitted st.old.cfg input st.new.cache [] frames
+        × specs.SentFrames net frames io.old io.new result
+    }
+{
+    let mut out = Vec::new();
+    let mut outs = st.step(input, &mut out);
+    told.append(&mut outs);
+    send_frames(net, &out)
+}
+
+/// One event to the session's fetch; the stack is stepped on the inputs its machine decides, the
+/// frames those steps emit are written to `net`, and what they tell is appended to `told`. The
+/// second result is false if a write failed.
+fn fetch_turn(s: &mut Session, st: &mut Stack, net: u32, ev: Event, told: &mut Vec<Output>) -> (Progress, bool)
+    always io { specs.Own (specs.Fetching net st.old s.old.load ev told.old io.old) io.log }
+    ensures io {
+        (frames : _) × specs.StackRan s.old.load ev st.old [] told.old st.new frames told.new
+        × specs.SentFrames net frames io.old io.new result.1
+    }
+{
+    let mut out = Vec::new();
+    let p = s.fetch_step(st, ev, &mut out, told);
+    let ok = send_frames(net, &out);
+    (p, ok)
+}
+
+// ---- Printing
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_bytes(bytes);
+}
+
+#[total]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && wire::bytes::starts(a, b)
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+/// The log line after a frame: how many key bytes and clicks so far, what is shown, and whether a
+/// load is under way.
+fn frame_line(s: &Session, keys: usize, clicks: usize) -> Vec<u8> {
+    let b = &s.browser;
+    let mut out = Vec::new();
+    push_all(&mut out, b"web: shown keys ");
+    push_number(&mut out, keys);
+    push_all(&mut out, b" clicks ");
+    push_number(&mut out, clicks);
+    push_all(&mut out, b" target ");
+    push_all(&mut out, b.target());
+    push_all(&mut out, b" top ");
+    push_number(&mut out, b.view().top());
+    push_all(&mut out, b" sel ");
+    match b.selected() {
+        Some(i) => push_number(&mut out, i),
+        None => push_all(&mut out, b"none"),
+    }
+    let (x, y) = b.pointer();
+    push_all(&mut out, b" ptr ");
+    push_number(&mut out, x);
+    push_all(&mut out, b",");
+    push_number(&mut out, y);
+    match &s.load {
+        Some(_) => push_all(&mut out, b" loading"),
+        None => {}
+    }
+    push_all(&mut out, b"\n");
+    out
+}
+
+/// A log line: `web: WHAT TEXT`, then the first line of the page shown in parentheses.
+fn log_page(s: &Session, what: &[u8])
+    always io { ⊤ }
+{
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: ");
+    push_all(&mut line, what);
+    push_all(&mut line, b" ");
+    push_all(&mut line, s.browser.target());
+    push_all(&mut line, b" (");
+    push_all(&mut line, s.browser.line_bytes(0).as_slice());
+    push_all(&mut line, b")\n");
+    say(line.as_slice());
+}
+
+// ---- The screen
+
+/// Draws the screen and writes the rows that differ from `shown` (the rows last written) to `/fb`.
+/// While a load is under way, the status line says so.
+fn show(fb: u32, s: &Session, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+{
+    s.browser.draw(frame);
+    match &s.load {
+        Some(l) => {
+            frame.fill_rect(0, 744, 1024, 24, LOAD_BG);
+            let mut text = Vec::new();
+            push_all(&mut text, b"loading ");
+            push_all(&mut text, l.url.as_slice());
+            push_all(&mut text, b"   (Esc stops)");
+            frame.draw_text(8, 748, text.as_slice(), BAR_TEXT, LOAD_BG);
+        }
+        None => {}
+    }
+    let mut y = 0;
+    while y < frame.height {
+        let row = to_bgrx(frame, y);
+        let changed = if y < shown.len() { !same(shown[y].as_slice(), row.as_slice()) } else { true };
+        if changed {
+            let written = linux::pwrite64(fb, row.as_slice(), y * 4096);
+            if written < 0 || written as usize != row.len() {
+                return false;
+            }
+            if y < shown.len() {
+                shown[y] = row;
+            } else {
+                shown.push(row);
+            }
+        }
+        y += 1;
+    }
+    true
+}
+
+// ---- The network
+
+/// The stack and what goes with it: the card's descriptor, the stack's outputs not yet given to
+/// the fetch (in the order the stack told them), our addresses, the seed for the next stack, and
+/// when the last tick counted.
+#[derive(Drop)]
+struct Net {
+    st: Stack,
+    net: u32,
+    queue: Vec<Output>,
+    cfg: Config,
+    seed: u32,
+    last: Instant,
+}
+
+/// Logs how a step of the fetch ended; true if the screen changed.
+fn after(s: &Session, p: Progress) -> bool
+    always io { ⊤ }
+{
+    match p {
+        Progress::Shown => {
+            log_page(s, b"got");
+            true
+        }
+        Progress::Failed => {
+            log_page(s, b"failed");
+            true
+        }
+        Progress::Idle => false,
+        Progress::Working => false,
+    }
+}
+
+/// Gives every output the stack has told to the session's fetch, in order (and the outputs those
+/// steps tell, after them). With no load under way, they are dropped. True if the screen changed.
+fn pump(s: &mut Session, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let mut changed = false;
+    while n.queue.len() > 0 {
+        let o = n.queue.remove(0);
+        let loading = match &s.load {
+            Some(_) => true,
+            None => false,
+        };
+        if loading {
+            let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Out(o), &mut n.queue);
+            changed = after(s, p) || changed;
+        }
+    }
+    changed
+}
+
+/// Closes the connection of a load given up, if it holds one.
+fn close(n: &mut Net, dropped: Option<Loading>)
+    always io { ⊤ }
+{
+    match dropped {
+        Some(l) => {
+            let holds = l.fetch.phase == fetch::OPENING || l.fetch.phase == fetch::RECEIVING;
+            if holds {
+                let mut told = Vec::new();
+                let _ = turn(&mut n.st, n.net, stack::Input::Shutdown(l.fetch.slot), &mut told);
+            }
+            n.queue = Vec::new();
+        }
+        None => {}
+    }
+}
+
+/// Starts the session's fetch, if one was just set up. Each fetch gets a new stack: today a
+/// stack has 8 connections in its lifetime (a fetch takes one per redirect), so a fresh one
+/// keeps that limit per page. True if the screen changed.
+fn start(s: &mut Session, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let fresh = match &s.load {
+        Some(l) => l.fetch.phase == fetch::IDLE,
+        None => false,
+    };
+    if !fresh {
+        return false;
+    }
+    match &s.load {
+        Some(l) => {
+            let mut line = Vec::new();
+            push_all(&mut line, b"web: fetch ");
+            push_all(&mut line, l.url.as_slice());
+            push_all(&mut line, b" for ");
+            push_all(&mut line, l.asked.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+        }
+        None => {}
+    }
+    n.seed = n.seed.wrapping_mul(1103515245).wrapping_add(12345);
+    let old = mem::replace(&mut n.st, Stack::new(n.cfg, n.seed));
+    let _old = old;
+    n.queue = Vec::new();
+    let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Start, &mut n.queue);
+    let changed = after(s, p);
+    pump(s, n) || changed
+}
+
+/// One input for the browser, and what it leads to. Returns whether to redraw and whether to quit.
+fn input(s: &mut Session, store: &Store, n: &mut Net, i: Input) -> (bool, bool)
+    always io { ⊤ }
+{
+    let depth = s.browser.depth();
+    let target = wire::bytes::copy(s.browser.target());
+    let out: Outcome = s.input(i, store);
+    let redraw = out.redraw;
+    let quit = out.quit;
+    close(n, out.dropped);
+    if s.browser.depth() != depth || !same(s.browser.target(), target.as_slice()) {
+        let pending = match s.browser.pending() {
+            Some(_) => true,
+            None => false,
+        };
+        if !pending {
+            log_page(s, b"page");
+        }
+    }
+    let started = start(s, n);
+    (redraw || started, quit)
+}
+
+// ---- The reader threads
+
+/// Reads scancodes from `/kbd` and sends the bytes they give (and Esc as `Stop`), until a read
+/// fails or the main thread has gone.
+fn keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut keys = Keymap::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        let mut typed = Vec::new();
+        let mut stop = false;
+        for &code in buffer.split_at(count).0 {
+            if code == ESC {
+                stop = true;
+            }
+            match keys.feed(code) {
+                Some(b) => typed.push(b),
+                None => {}
+            }
+        }
+        if typed.len() > 0 {
+            if sender.send(Message::Keys(typed)).is_err() {
+                let _rest = sender.close();
+                return;
+            }
+        }
+        if stop {
+            if sender.send(Message::Stop).is_err() {
+                let _rest = sender.close();
+                return;
+            }
+        }
+    }
+}
+
+/// Reads packets from `/mouse` and sends the pointer events they give.
+fn mouse(device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut device = device;
+    let mut decoder = MouseDecoder::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut device, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        for &byte in buffer.split_at(count).0 {
+            match decoder.feed(byte) {
+                Some((x, y, click)) => {
+                    if sender.send(Message::Pointer(x, y, click)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Reads frames from the card and sends each to the main thread, until the main thread is gone.
+fn reader(net: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut net = net;
+    loop {
+        let mut buffer = [0u8; 2048];
+        match Logged::read(&mut net, &mut buffer) {
+            Ok(count) => {
+                if count > 0 && count <= 2048 {
+                    if sender.send(Message::Frame(buffer.split_at(count).0.to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _rest = sender.close();
+}
+
+/// Sends a tick about every `TICK_MS` milliseconds, until the main thread is gone. It waits with
+/// `park_timeout`, which may return early: the main thread checks the clock.
+fn ticker(sender: Sender<Message>) {
+    loop {
+        thread::park_timeout(Duration::from_millis(TICK_MS));
+        if sender.send(Message::Tick).is_err() {
+            break;
+        }
+    }
+    let _rest = sender.close();
+}
+
+fn start_readers(kbd: File, device: File, frames: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let keys = sender.clone();
+    let pointer = sender.clone();
+    let ticks = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        keyboard(kbd, keys)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        mouse(device, pointer)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        reader(frames, sender)
+    });
+    thread::spawn_detached(move || ticker(ticks));
+}
+
+// ---- The main loop
+
+/// One message. Returns whether to redraw and whether to quit; counts key bytes and clicks.
+fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut usize, clicks: &mut usize) -> (bool, bool)
+    always io { ⊤ }
+{
+    match m {
+        Message::Keys(bytes) => {
+            let mut redraw = false;
+            let mut quit = false;
+            for &c in bytes.as_slice() {
+                *keys = keys.wrapping_add(1);
+                if !quit {
+                    let (r, q) = input(s, store, n, Input::Key(c));
+                    redraw = redraw || r;
+                    quit = quit || q;
+                }
+            }
+            (redraw, quit)
+        }
+        Message::Pointer(x, y, click) => {
+            if click {
+                *clicks = clicks.wrapping_add(1);
+            }
+            input(s, store, n, Input::Mouse(x, y, click))
+        }
+        Message::Stop => {
+            let loading = match &s.load {
+                Some(l) => {
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"web: stopped ");
+                    push_all(&mut line, l.url.as_slice());
+                    push_all(&mut line, b"\n");
+                    say(line.as_slice());
+                    true
+                }
+                None => false,
+            };
+            if !loading {
+                return (false, false);
+            }
+            let dropped = s.cancel();
+            close(n, dropped);
+            (true, false)
+        }
+        Message::Frame(f) => {
+            let mut queue = mem::replace(&mut n.queue, Vec::new());
+            let _ = turn(&mut n.st, n.net, stack::Input::Frame(f), &mut queue);
+            n.queue = queue;
+            (pump(s, n), false)
+        }
+        Message::Tick => {
+            // A tick counts only once the clock says that most of a period has passed.
+            if n.last.elapsed() < Duration::from_millis(TICK_MS * 3 / 4) {
+                return (false, false);
+            }
+            n.last = Instant::now();
+            let mut queue = mem::replace(&mut n.queue, Vec::new());
+            let _ = turn(&mut n.st, n.net, stack::Input::Timer, &mut queue);
+            n.queue = queue;
+            let mut changed = pump(s, n);
+            let loading = match &s.load {
+                Some(_) => true,
+                None => false,
+            };
+            if loading {
+                let mut queue = mem::replace(&mut n.queue, Vec::new());
+                let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Tick, &mut queue);
+                n.queue = queue;
+                changed = after(s, p) || changed;
+                changed = pump(s, n) || changed;
+            }
+            (changed, false)
+        }
+    }
+}
+
+/// Runs the browser until `q` or until the readers have gone.
+fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, receiver: &Receiver<Message>) -> u8
+    always io { ⊤ }
+{
+    let mut frame = match Surface::new(1024, 768, 0) {
+        Some(f) => f,
+        None => return 1,
+    };
+    let mut shown = Vec::new();
+    let mut keys = 0;
+    let mut clicks = 0;
+    if !show(fb, s, &mut frame, &mut shown) {
+        say(b"web: a write to /fb failed\n");
+        return 1;
+    }
+    say(frame_line(s, keys, clicks).as_slice());
+    say(b"web: ready\n");
+    loop {
+        let first = match receiver.recv() {
+            Some(m) => m,
+            None => {
+                say(b"web: the readers stopped\n");
+                return 2;
+            }
+        };
+        let mut redraw = false;
+        let mut quit = false;
+        let mut next = Some(first);
+        loop {
+            let m = match next {
+                Some(m) => m,
+                None => break,
+            };
+            if !quit {
+                let (r, q) = handle(s, store, n, m, &mut keys, &mut clicks);
+                redraw = redraw || r;
+                quit = quit || q;
+            }
+            next = receiver.try_recv();
+        }
+        if quit {
+            say(b"web: bye\n");
+            return 0;
+        }
+        if redraw {
+            if !show(fb, s, &mut frame, &mut shown) {
+                say(b"web: a write to /fb failed\n");
+                return 1;
+            }
+            say(frame_line(s, keys, clicks).as_slice());
+        }
+    }
+}
+
+// ---- Start
+
+/// Opens a device file of the nucleus, for reading and also for writing if `write`.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// The store on the disk (its log, from byte 0, read up to `DISK_LIMIT`), or an empty store if
+/// there is no disk.
+fn read_store() -> Store
+    always io { ⊤ }
+{
+    let disk = match open(b"/disk\0", false) {
+        Some(d) => d,
+        None => {
+            say(b"web: no /disk; the store is empty\n");
+            return Store::new();
+        }
+    };
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < DISK_LIMIT {
+        let answer = linux::pread64(disk, buffer.as_mut_slice(), bytes.len());
+        if answer <= 0 || answer as usize > buffer.len() {
+            break;
+        }
+        bytes.extend_from_slice(buffer.split_at(answer as usize).0);
+    }
+    let store = Store::recover(bytes.as_slice());
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: the store on /disk has ");
+    push_number(&mut line, store.len());
+    push_all(&mut line, b" objects\n");
+    say(line.as_slice());
+    store
+}
+
+/// Opens the devices, reads the store, and runs the browser.
+fn run() -> u8
+    always io { ⊤ }
+{
+    let fb = match open(b"/fb\0", true) {
+        Some(f) => f,
+        None => {
+            say(b"web: no /fb (this runs on the nucleus with -vga std)\n");
+            return 1;
+        }
+    };
+    let mut mac = [0u8; 6];
+    let mac_file = match open(b"/net.mac\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"web: no /net.mac (no network card)\n");
+            return 1;
+        }
+    };
+    match io::read(mac_file, &mut mac) {
+        Ok(6) => {}
+        _ => {
+            say(b"web: /net.mac is not 6 bytes\n");
+            return 1;
+        }
+    }
+    let net = match open(b"/net\0", true) {
+        Some(file) => file,
+        None => {
+            say(b"web: no /net\n");
+            return 1;
+        }
+    };
+    let kbd = match File::open("/kbd") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"web: no /kbd\n");
+            return 1;
+        }
+    };
+    let device = match File::open("/mouse") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"web: no /mouse\n");
+            return 1;
+        }
+    };
+    let frames = match File::open("/net") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"web: /net can't be opened for reading\n");
+            return 1;
+        }
+    };
+    let store = read_store();
+    let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.subsec_nanos(),
+        Err(_) => 1,
+    };
+    let cfg = Config { me: Identity { mac, ip: [10, 0, 2, 15] }, gateway: GATEWAY, netmask: [255, 255, 255, 0] };
+    let params = Params {
+        resolver: RESOLVER,
+        dns_port: DNS_PORT,
+        cap: 1 << 20,
+        // 20 s of 200 ms ticks; a DNS query is asked again after 1 s, 5 times in all.
+        deadline: 100,
+        retry: 5,
+        tries: 5,
+        seed: (seed % 65536) as u16,
+    };
+    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now() };
+    let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
+    let mut session = Session::new(browser, params);
+    let (sender, receiver) = channel::<Message>(64);
+    start_readers(kbd, device, frames, sender);
+    say(b"web: 10.0.2.15 up\n");
+    let status = serve(fb, &mut session, &store, &mut n, &receiver);
+    let _rest = receiver.close();
+    status
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    run()
+}
