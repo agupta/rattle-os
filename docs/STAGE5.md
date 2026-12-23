@@ -317,3 +317,65 @@ writes added to the per-command call lists (`/fb` writes are not disk writes: `r
   made on the spot (good chain; wrong host; expired; unknown root; a CertificateVerify from a
   different key by pointing the server at a mismatched key if it allows, or by corrupting it in
   the bridge). Trust anchors are passed in as DER; shipping a real root set is a later decision.
+
+# Stage 5, wave 5 interfaces: the browser on the network
+
+## html: HTML to documents (crate `system/html`, depends on `//doc`, pure)
+
+A reader's view of real web pages: no CSS, no scripts, no images, no forms.
+
+- `tokenize(&[u8]) -> Vec<Token>`: tags (name lower-cased, attributes with quoted/unquoted
+  values), text, comments, doctype, character references (`&amp; &lt; &gt; &quot; &#NN; &#xHH;`
+  and a small named table), raw-text elements (`script`, `style`: contents dropped). Total on any
+  bytes: malformed markup degrades to text, never an error. Proved equal to a spec tokenizer.
+- `to_document(&[Token], base_url) -> doc::Document`: `title`; `h1` → heading, `h2`–`h6` →
+  subheading; `p`, `div`, `br`, block boundaries → paragraphs; `li` → items; `pre` →
+  preformatted; `a href` → a link line after its paragraph with the label text (relative URLs
+  resolved against the base per RFC 3986 §5.2 for the http scheme); whitespace collapsed outside
+  `pre`; non-ASCII UTF-8 mapped to ASCII where there is an obvious equivalent (quotes, dashes,
+  ellipsis, nbsp) and to `?` otherwise. Proved: equal to a spec; the result is `doc`'s `Normal`;
+  the text content is preserved (the document's words, in order, are the words of the visible
+  text tokens: nothing invented, nothing reordered); every link target comes from an `href`.
+- Tests: real pages saved by hand into the tests (small, e.g. example.com-shaped documents you
+  write yourself, a page with nested lists and entities, tag soup), compared with an independent
+  Python model using `html.parser`.
+
+## webbrowse: the browser with network targets (binary `system/browse/web`, branch `webbrowse`)
+
+- The browser program for the system: `browse::Browser` on `/fb`, `/kbd`, `/mouse`, with `Load`
+  effects served by `about:` pages, `store:` objects (the persistent `/disk` store when present),
+  and `http:` URLs through `fetch::Fetch` over `stack::Stack` on `/net`, without blocking the UI:
+  a loading status line, `Esc`/a key to cancel, errors shown as a page.
+- Relative link targets are resolved against the current page's URL. Content is shown as `doc`
+  format when the response says `text/x-doc` or the path ends in `.doc`; other text is shown
+  preformatted; a `render(content_type, bytes, url) -> Vec<u8>` seam is left for `html`
+  (built in parallel; do not depend on it).
+- Proved in the pure parts: which request a `Load` turns into (the URL shown is the URL fetched,
+  after redirects the address line shows the final URL); a page shown for an `http:` target is
+  `render` of exactly the body `fetch` returned for it. The I/O loop in netd's style where the
+  model allows.
+- QEMU tests: a host-side server with linked `.doc` pages, a session driven over QMP (open by
+  address, follow links by keyboard and mouse, back, a 404, an unreachable host), screendumps
+  against a Python model, the server's request log checked.
+
+## tcp2: TCP and stack upkeep (crates `system/tcp`, `system/stack`, branch `tcp2`)
+
+Strengthen, never weaken: every existing clause stays (or is replaced by a stronger one).
+
+- Connections end: a 2MSL timer in TIME-WAIT, and `stack` frees a slot when its `Conn` is
+  `Ended` (today a stack gets 8 connections in its lifetime). Local ports chosen so a 4-tuple is
+  not reused within 2MSL.
+- Sending: more than one segment per event up to the peer's window; retransmission with an RTO
+  (RFC 6298, counted in ticks, exponential backoff) instead of every tick, and fast retransmit
+  on three duplicate ACKs; a simple congestion window (RFC 5681 slow start and congestion
+  avoidance). The lossy 40 KB fetch takes ~16–23 s today; it should take about a second.
+- Receiving: an out-of-order reassembly queue (bounded) instead of dropping segments ahead of
+  RCV.NXT; delayed-ACK is optional.
+- RST is sent for segments to no connection and for unacceptable segments in synchronised
+  states as RFC 9293 §3.10.7 says; the stack answers TCP to a closed port with RST.
+- Stack: ARP cache expiry and re-resolution; ICMP destination-unreachable for UDP to an unbound
+  port (with its spec); IPv4 fragments still dropped (say so).
+- The in-order, kept and well-formed theorems must hold for the new machine, with the
+  reassembly queue inside `RecvInv` (queued bytes agree with the peer's stream at their
+  positions). Tests: the existing simulations plus burst loss and reordering with timing
+  asserted in ticks; QEMU `tests/stack.py` and `tests/fetch.py` incl. `--lossy` with their times.
