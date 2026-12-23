@@ -1,0 +1,188 @@
+#![targets("x86_64-linux")]
+
+//! The capability table: a derivation tree of capabilities, as in seL4.
+//!
+//! Contracts see a `Table` as the list of its slots (`specs.Slot`), and read it as a finite map from
+//! a `CapId` (a slot's index) to `(object, rights, parent)` through `specs.lookup`. A slot is never
+//! reused: a deleted or revoked capability keeps its index and is marked dead.
+
+use core::marker::Model;
+
+/// A set of rights, one bit each. Contracts see the bits as a number.
+#[derive(Copy, Clone)]
+pub struct Rights(u32);
+
+impl Model for Rights {
+    ghost Value = { ℕ };
+    ghost Rights = { λ bits. bits };
+}
+
+impl Rights {
+    /// No rights at all.
+    #[total]
+    pub fn none() -> Rights
+        ensures { result ≡ 0 }
+    {
+        Rights(0)
+    }
+
+    #[total]
+    pub fn from_bits(bits: u32) -> Rights
+        ensures { result ≡ bits }
+    {
+        Rights(bits)
+    }
+
+    #[total]
+    pub fn bits(self) -> u32
+        ensures { result ≡ self }
+    {
+        self.0
+    }
+
+    /// Whether every right in `self` is also in `other`.
+    #[total]
+    pub fn is_within(self, other: Rights) -> bool
+        ensures { result ≡ specs.subset self other }
+    {
+        (self.0 & other.0) == self.0
+    }
+}
+
+/// A capability. Only this crate can make one, and it can be neither copied nor dropped:
+/// it is given back to the table by `Table::delete`.
+pub struct Cap {
+    id: usize,
+}
+
+impl Model for Cap {
+    ghost Value = { ℕ };
+    ghost Cap = { λ id. id };
+}
+
+#[derive(Drop)]
+struct Slot {
+    live: bool,
+    object: u64,
+    rights: u32,
+    parent: Option<usize>,
+}
+
+impl Model for Slot {
+    ghost Value = { specs.Slot };
+    ghost Slot = { λ live object rights parent. specs.slot live object rights parent };
+}
+
+#[derive(Drop)]
+pub struct Table {
+    slots: Vec<Slot>,
+    ghost forest: { specs.Forest slots },
+}
+
+impl Model for Table {
+    ghost Value = { List specs.Slot };
+    ghost Table = { λ slots. slots };
+}
+
+impl Table {
+    /// An empty table.
+    #[total]
+    pub fn new() -> Table
+        ensures { result ≡ [] }
+        ensures forest { specs.Forest result }
+    {
+        Table { slots: Vec::new() }
+    }
+
+    /// A new root capability for `object`. Holding the table is the authority to call this.
+    #[total]
+    pub fn mint(&mut self, object: u64, rights: Rights) -> Cap
+        ensures { specs.Minted self.old self.new object rights result }
+        ensures forest { specs.Forest self.new }
+    {
+        let id = self.slots.len();
+        self.slots.push(Slot { live: true, object, rights: rights.0, parent: None });
+        Cap { id }
+    }
+
+    /// A child of `from` with `rights`, if `from` is live and has every one of them.
+    #[total]
+    pub fn derive(&mut self, from: &Cap, rights: Rights) -> Option<Cap>
+        ensures refused { result ≡ None → (specs.allows self.old from.now rights ≡ false) × (self.new ≡ self.old) }
+        ensures child {
+            (c : ℕ) → result ≡ Some c
+                → (specs.allows self.old from.now rights ≡ true) × specs.Derived self.old self.new from.now rights c
+        }
+        ensures forest { specs.Forest self.new }
+    {
+        let p = from.id;
+        if p >= self.slots.len() {
+            return None;
+        }
+        if !self.slots[p].live {
+            return None;
+        }
+        let have = self.slots[p].rights;
+        if (rights.0 & have) != rights.0 {
+            return None;
+        }
+        let object = self.slots[p].object;
+        let id = self.slots.len();
+        self.slots.push(Slot { live: true, object, rights: rights.0, parent: Some(p) });
+        Some(Cap { id })
+    }
+
+    /// The object of `cap`, if it is live and has every right in `need`.
+    #[total]
+    pub fn check(&self, cap: &Cap, need: Rights) -> Option<u64>
+        ensures {
+            result ≡ cond (specs.allows self.now cap.now need) (Some (specs.object_of self.now cap.now)) None
+        }
+    {
+        let c = cap.id;
+        if c >= self.slots.len() {
+            return None;
+        }
+        if !self.slots[c].live {
+            return None;
+        }
+        if (need.0 & self.slots[c].rights) != need.0 {
+            return None;
+        }
+        Some(self.slots[c].object)
+    }
+
+    /// Removes every descendant of `cap`, and keeps `cap` itself.
+    #[total]
+    pub fn revoke(&mut self, cap: &Cap)
+        ensures { specs.Revoked self.old self.new cap.now }
+        ensures forest { specs.Forest self.new }
+    {
+        let c = cap.id;
+        let n = self.slots.len();
+        let mut i = 0;
+        while i < n {
+            if self.slots[i].live {
+                if let Some(p) = self.slots[i].parent {
+                    if p == c || !self.slots[p].live {
+                        self.slots[i].live = false;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// Removes `cap` and every descendant of it.
+    #[total]
+    pub fn delete(&mut self, cap: Cap)
+        ensures { specs.Deleted self.old self.new cap }
+        ensures forest { specs.Forest self.new }
+    {
+        self.revoke(&cap);
+        let Cap { id } = cap;
+        if id < self.slots.len() {
+            self.slots[id].live = false;
+        }
+    }
+}
