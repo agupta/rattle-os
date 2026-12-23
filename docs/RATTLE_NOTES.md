@@ -482,3 +482,32 @@ From `image` on the display:
 - **Sniffing a prefix after white space** as a `for` byte machine that keeps at most N bytes
   (`opening_step`) proved with the usual `foldl` invariant and no hand proof; compare with
   `eq_ci (take n h) word` after `leb n (length h)` (the code's `&h[..n]` matches `take`).
+## From tcp2 (timers, several segments per event, a reassembly queue)
+
+- **Wrap a proved machine instead of changing it.** `conn_step` is the old `step`, then
+  `enqueue`/`drain`/`fast_rtx`/`push_all`/`arm`. The old theorems stay as they were; one lemma per
+  wrapper says which fields it leaves alone (`arm-recv`, `arm-send`, `push-all-shape`,
+  `drain-only` "only nxt changes"), and the connection-level lemma chains them. Name the stages
+  with abbrevs (`R c ev`, `Q`, `Dr`, `Pa`, `Ms`) so the lemma statements and the goal glue stay
+  short.
+- **Goal glue in a generated file.** With ten clauses over the same method, keep one shared
+  `let` block (each call's result tied to the spec stage by `ap … ∙ …`) and generate
+  `proofs/Step.antt` from a script; only the last line per clause differs. Calls of the same
+  function are numbered in source order (`deref`, `deref-2`, …): inserting a call renumbers the
+  later ones.
+- **Facts about every element of a `Vec<Struct>` field** are not in `known.ranges` for a field
+  of an argument struct (only `X-facts`). Put the needed ranges into the invariant instead
+  (`ConnRecvInv` carries `HeaderOk` for queued segments), so nothing has to be read off the
+  vector.
+- **`subst` with an explicit family** when the term to rewrite occurs in several places or under
+  binders; `rw` on the left of `∙` needs the exact type.
+- **Small mutations change the shape of a spec `cond`**, and then fail at `rw` steps rather than
+  at the semantic point. Prefer mutations that keep the shape (change a value, not a guard) to
+  see a theorem fail for the right reason.
+- **Timing tests in ticks.** Run both connections in the unit test with an explicit channel
+  that loses chosen segments, count `Tick`s until delivery, and assert an exact count; that
+  pins down the RTO and fast-retransmit behaviour without QEMU. Probe the count first with
+  several `assert!(t <= n)` tests.
+- **QEMU traces.** A copy of the test script whose relay records (time, direction, TCP header)
+  of every frame shows whose timer a lossy run waits on (here: slirp's 1.4 s RTO and 5.8 s
+  SYN-ACK retransmit).

@@ -33,12 +33,16 @@ The code is in `src/lib.rt`, `src/route.rt` (next hop, ARP cache, routing), `src
   - It starts with an empty ARP cache and no waiting packets.
   - It has 8 idle connection slots and no bound UDP ports.
   - `seed` picks the first local port (49152 + seed mod 16000) and the first ISN.
+  - Each slot's `tcp::Conn` has its own reassembly queue (`rq`, up to 32 segments).
 - **`Stack::step(&mut self, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>`.** It appends
   the Ethernet frames to send to `out`. The inputs are:
   - `Frame(Vec<u8>)`: a received Ethernet frame. Any bytes are accepted.
   - `Timer`: tcp's `Tick` for every connection. The demo sends one every 200 ms.
   - `Connect(ip, port)`: open a connection in a free slot. A slot is free if it is unused, or if
-    its connection has `Ended`.
+    its connection has `Ended` (tcp ends a connection after 2MSL in TIME-WAIT, or on reset or
+    abandon). The local port is the next one (from the rotating start) that no live slot uses
+    (`claim`, `choose_port`): TIME-WAIT slots count as live, so a 4-tuple in TIME-WAIT is never
+    reused.
   - `Write(slot, bytes)`, `Shutdown(slot)`: tcp's `Send` and `Close` for that slot.
   - `Bind(port)`: receive UDP on `port`. At most 16 ports can be bound.
   - `UdpSend(src_port, ip, dst_port, data)`: send a UDP datagram. Data of 1400 bytes or more is
@@ -93,7 +97,9 @@ The pieces behind it are:
 It states `specs.SlotsMoved self.old.cfg input self.old.slots self.new.slots result`. It holds for
 every slot index k. Either:
 - **`Opens`:** the input is `Connect`, the slot was free, and it now holds a fresh `tcp::Conn`
-  (`fresh local port iss`) stepped once on `Open`. Nothing is delivered for k.
+  (`fresh local port iss`, empty buffer and queue) stepped once on `Open`. Nothing is delivered
+  for k. Its local port is used by no slot that is not free (`port_taken`; lemma
+  `port-taken-false`), so no live connection, TIME-WAIT included, shares it.
 - **Or the slot is moved:** the new slot is `moved (slot_event cfg input old k) s`, and the bytes
   delivered for k (`delivered k result`, the concatenation of its `Data` outputs) are exactly what
   that step returned (`got`).
@@ -131,24 +137,32 @@ A TCP header that `classify` finds has its fields in their ranges (`HeaderOk`).
 
 It states `specs.InOrder self.old.cfg input self.old.slots self.new.slots result`. Take any slot k
 holding s, any stream S with `length S < 2^31`, any `isn < 2^32`, and any D with
-`RecvInv S isn s.conn.tcb D`. Suppose `PeerHonest cfg S isn s input` holds. Then:
+`ConnRecvInv S isn s.conn D`. Suppose `PeerHonest cfg S isn s input` holds. Then:
 - **Either** `Connect` reused the slot (`Opens`). The slot was free, and its old connection is
   gone.
-- **Or** the new slot n satisfies `RecvInv S isn n.conn.tcb (D ++ delivered k result)`.
+- **Or** the new slot n satisfies `ConnRecvInv S isn n.conn (D ++ delivered k result)`.
 
-`RecvInv` is tcp's invariant:
+`ConnRecvInv` is tcp's connection invariant: `RecvInv` for the TCB, and every segment in the
+connection's reassembly queue agrees with S at its position (`Honest`, header in range).
+`RecvInv` says:
 - the bytes delivered so far are a prefix of S;
 - nothing is delivered before the SYN;
 - RCV.NXT points just past them;
 - once the FIN is taken, they are all of S.
 
-Applied at every step, starting from `Conn::new`'s `starts` clause (`RecvInv S isn tcb []`), this
-gives the result for one connection. The concatenation of all `Data(k, _)` outputs for it is, at
-every point, a prefix of the peer's stream, in order, each byte once. After the peer's FIN, it is
-the whole stream.
+**Old against new.** Before tcp's reassembly queue, `InOrder` took and gave `RecvInv S isn
+s.conn.tcb D`. A queued dishonest segment could break that, so the invariant now carried is
+`ConnRecvInv`, whose first component is that `RecvInv`. Every slot starts from `Conn::new` with
+an empty queue (`queue`), where `ConnRecvInv` is `RecvInv` plus nothing, so over a run the old
+conclusion is kept in full.
+
+Applied at every step, starting from `Conn::new`'s `starts` and `queue` clauses, this gives the
+result for one connection. The concatenation of all `Data(k, _)` outputs for it is, at every
+point, a prefix of the peer's stream, in order, each byte once. After the peer's FIN, it is the
+whole stream.
 
 The proof is lemma `lifted-in-order` (`lemmas/Lifted.antt`). It uses `recv-moved`, `slot-facts`,
-`segment-facts` and `index-names`, and calls tcp's `in-order` on each step. tcp's range
+`segment-facts` and `index-names`, and calls tcp's `conn-in-order` on each step. tcp's range
 hypotheses come from two places:
 - `TcbOk` comes from the slots' range facts, via the run-time no-op `tcbs_ok(&[Slot])` and its
   clause `AllTcbOk`;
@@ -186,15 +200,19 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 7 tests):
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 8 tests):
   - ARP requests and pings are answered byte for byte as `respond` answers them.
   - A UDP datagram waits for ARP. An off-subnet one asks for the gateway. Both go out, to the
     peer's MAC, once the reply comes.
   - UDP is received only on bound ports.
   - Whole exchanges run against a `tcp::Conn` peer behind hand-built frames: a 300-byte response,
-    a 30000-byte one (beyond the 8192-byte window), and two lossy runs (every 5th or every 3rd of
+    a 30000-byte one (beyond the 16384-byte window), and two lossy runs (every 5th or every 3rd of
     our frames dropped). Each checks the exact bytes, the peer's close and the request received.
   - 200 garbage frames change nothing visible.
+  - `slots_freed_after_time_wait`: eight connections closed from our side wait out TIME-WAIT
+    in their slots; with all eight there a ninth `Connect` is refused (`Full`); after 300 timer
+    inputs every slot is `Ended`, free, and reused. The live connections' local ports are
+    distinct.
 - **QEMU** (`tests/stack.py`, in `tests/all.sh`). The demo makes three HTTP/1.0 GETs to a Python
   server on the host at 10.0.2.2:8089 (QEMU user networking). The script checks each byte count
   and FNV-1a hash against what it sent, that the server closed first, that the connection ended,
@@ -205,6 +223,9 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
 - **QEMU, lossy** (`tests/stack.py --lossy`). The card is on a UDP backend. The script relays its
   frames to a user-network hub in the same QEMU and drops every 7th frame each way. One run
   dropped 21 frames, and every byte still came through. The run passes on 1 and on 2 CPUs.
+  `/big` under loss took 23.5 s before the tcp2 work, 17.8 s with several segments per event and
+  RTO backoff, and 14.6 s with the reassembly queue (fetch's lossy `/big`: 15.7 s, 16.5 s,
+  10.6 s). See "Performance" below for why it is not about a second.
 
 ## What is not established
 
@@ -216,12 +237,22 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
   `thread::park_timeout`, a timed futex wait that may return early. The main thread counts a
   tick only once `Instant` (`clock_gettime`) shows at least 150 ms since the last one.
 - **The reader thread's reads** are not described by any contract (`AnyCall`).
-- **Performance.** tcp retransmits only the oldest segment, once per `Tick`, so the lossy `/big`
-  takes about 23 s.
+- **Performance.** The lossy `/big` takes about 14.6 s. A frame trace of the relay (session
+  scratchpad, `stack_trace.py`) shows the remaining time is the peer's, QEMU's user-network
+  TCP (slirp), not ours:
+  - a lost SYN-ACK: slirp drops our retransmitted SYNs while in SYN-RECEIVED and resends its
+    SYN-ACK only after about 5.8 s;
+  - each lost data segment: slirp's congestion window lets it send only 2 segments after the
+    hole, so it gets 2 duplicate ACKs, not the 3 that start its fast retransmit, and it waits its
+    retransmission timeout (about 1.4 s), 4 times in the run. Our side queues everything after
+    each hole, so one resend fills it (the ACK jumps over the queued segments);
+  - the relay itself polls each direction with a 50 ms timeout, adding up to 50 ms per frame.
+  When our tcp is the sender (tcp's tick tests), one loss costs no tick and a burst of four
+  costs 15 ticks.
 - **Segment size.** Received segments are not checked against an MSS.
 - **Not implemented:**
-  - IP fragment reassembly (a fragment is handled as if it were a whole packet, so its checksum
-    almost always fails);
+  - IP fragment reassembly: IPv4 fragments are still dropped (a fragment is handled as if it
+    were a whole packet, so its checksum almost always fails);
   - ICMP errors;
   - choosing a source address;
   - more than one interface;
@@ -229,8 +260,9 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
   - DHCP (the address is fixed at 10.0.2.15).
 - **`Connect` reuse.** `Connect` may reuse an `Ended` slot. The theorem's `Opens` case says so;
   there is no claim about the old connection after that.
-- **Ports and ISNs.** Local ports cycle through 49152–65535 without checking that a port is free.
-  ISNs advance by 2^24 per connection from `seed`.
+- **Ports and ISNs.** Local ports cycle through 49152–65535, skipping any port a live slot uses
+  (proved, `Opens`). ISNs advance by 2^24 per connection from `seed`. A port a slot that has
+  `Ended` used may be chosen again at once: TIME-WAIT has already run out for it.
 
 ## netd's dropped pings (an open item from netd)
 

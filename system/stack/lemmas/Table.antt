@@ -14,14 +14,16 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 from native.List use length-set, set-set
-from Rattle.net.specs.Lemmas.Shapes use bool-cases, some-same
+from Rattle.net.specs.Lemmas.Shapes use bool-cases, some-same, true-false
 from Rattle.tcp.types use Event, Conn
-from Rattle.tcp.specs.Conn use step
+from Rattle.tcp.specs.Conn use conn_step
 from Rattle.tcp.types use TcpHeader, Segment, Open, Closed
 from Rattle.tcp.specs.Conn use fresh
-from Rattle.stack.types use Config, Slot, Output, Opened, Full, Data, Status, Udp, Kind, TcpIn, Connect
-from Rattle.stack.specs.Table use moved, got, told, told_at, Drove, state_code, delivered, find, free, free_from, first_free
-from Rattle.stack.specs.Props use KindMoved, segment_event, is_index, SlotsMoved, Opens, slot_event
+from Rattle.stack.types use Config, Slot, Output, Opened, Full, Data, Status, Udp, Kind, TcpIn, Connect, Input, Frame, Timer, Write, Shutdown, Bind, UdpSend
+from Rattle.stack.specs.Table use moved, got, told, told_at, Drove, state_code, delivered, find, free, free_from, first_free, port_taken
+from Rattle.stack.specs.Props use KindMoved, segment_event, is_index, SlotsMoved, Opens, slot_event, Ticked
+from Rattle.tcp.types use Tick, Send, Close
+from Rattle.stack.specs.Demux use classify
 
 -- Setting index k of a list in which k holds s0 to `f s0`: index j now holds `f s` if j is k
 -- (where s is s0), and still `s` otherwise.
@@ -50,13 +52,13 @@ drove-stay o k ev oo past =
 
 -- What a slot in use is told.
 pub told-used : (k : ℕ) (s : Slot) (ev : Event) → s.used ≡ true
-    → told k s ev ≡ cond (ltb 0 (length (step s.conn.tcb s.conn.buf ev).3)) [ Data k (step s.conn.tcb s.conn.buf ev).3 ] []
-                    ++ cond (eqb (state_code s.conn.tcb.state) (state_code (step s.conn.tcb s.conn.buf ev).0.state)) []
-                           [ Status k (step s.conn.tcb s.conn.buf ev).0.state ]
+    → told k s ev ≡ cond (ltb 0 (length (conn_step s.conn ev).2)) [ Data k (conn_step s.conn ev).2 ] []
+                    ++ cond (eqb (state_code s.conn.tcb.state) (state_code (conn_step s.conn ev).0.tcb.state)) []
+                           [ Status k (conn_step s.conn ev).0.tcb.state ]
 told-used k s ev u = rw u refl
 
 pub moved-used : (ev : Event) (s : Slot) → s.used ≡ true
-    → moved (Some ev) s ≡ record s { conn = record { tcb = (step s.conn.tcb s.conn.buf ev).0; buf = (step s.conn.tcb s.conn.buf ev).1 } }
+    → moved (Some ev) s ≡ record s { conn = (conn_step s.conn ev).0 }
 moved-used ev s u = rw u refl
 
 pub eqb-comm : (a b : ℕ) → eqb a b ≡ eqb b a
@@ -80,11 +82,11 @@ nil-of-length (_ ∷ _) e = absurd (omega (e))
 pub delivered-told : (j k : ℕ) (s : Slot) (ev : Event) → delivered j (told k s ev) ≡ cond (eqb j k) (got (Some ev) s) []
 delivered-told j k s ev = elim (bool-cases s.used) [
   | inl u ↦
-      let g = (step s.conn.tcb s.conn.buf ev).3 in
+      let g = (conn_step s.conn ev).2 in
       let gg : got (Some ev) s ≡ g = rw u refl in
-      let b = cond (eqb (state_code s.conn.tcb.state) (state_code (step s.conn.tcb s.conn.buf ev).0.state)) []
-                [ Status k (step s.conn.tcb s.conn.buf ev).0.state ] in
-      let db : delivered j b ≡ [] = elim (bool-cases (eqb (state_code s.conn.tcb.state) (state_code (step s.conn.tcb s.conn.buf ev).0.state))) [
+      let b = cond (eqb (state_code s.conn.tcb.state) (state_code (conn_step s.conn ev).0.tcb.state)) []
+                [ Status k (conn_step s.conn ev).0.tcb.state ] in
+      let db : delivered j b ≡ [] = elim (bool-cases (eqb (state_code s.conn.tcb.state) (state_code (conn_step s.conn ev).0.tcb.state))) [
         | inl t ↦ rw t refl
         | inr t ↦ rw t refl
       ] in
@@ -159,14 +161,27 @@ first-free-some l k e =
 pub connect-none : (cfg : Config) (ip : List ℕ) (port : ℕ) (old : List Slot) → SlotsMoved cfg (Connect ip port) old old [ Full ]
 connect-none cfg ip port old = (refl, λ j s at. inr (at, refl))
 
+-- A port that `port_taken` does not find is the local port of no slot that is not free.
+pub port-taken-false : (l : List Slot) (p : ℕ) → port_taken l p ≡ false
+    → (j : ℕ) (o : Slot) → get_elem? l j ≡ Some o → free o ≡ false → o.conn.tcb.local_port ≢ p
+port-taken-false [] p e j o at fr eq = absurd (cc only (at))
+port-taken-false (s ∷ rest) p e zero o at fr eq =
+    let so : s ≡ o = cc only (at) in
+    let hit : (not (free s) && eqb s.conn.tcb.local_port p) ≡ true =
+        rw (so, fr) (grind (eq)) in
+    absurd (true-false (port_taken (s ∷ rest) p) (grind (hit)) e)
+port-taken-false (s ∷ rest) p e (suc j) o at fr eq =
+    port-taken-false rest p (grind (e)) j o at fr eq
+
 -- `Connect` put `fresh` in free slot k and stepped it on `Open`.
 pub connect-found : (cfg : Config) (ip : List ℕ) (port local iss : ℕ) (old mid new : List Slot) (k : ℕ) (n : Slot) (outs : List Output)
     → k < length old → ((s : Slot) → get_elem? old k ≡ Some s → free s ≡ true)
+    → ((j : ℕ) (o : Slot) → get_elem? old j ≡ Some o → free o ≡ false → o.conn.tcb.local_port ≢ local)
     → mid ≡ set old k n
-    → n ≡ record { used = true; remote_ip = ip; conn = record { tcb = fresh local port iss; buf = [] } }
+    → n ≡ record { used = true; remote_ip = ip; conn = record { tcb = fresh local port iss; buf = []; rq = [] } }
     → Drove mid new k Open [ Opened k ] outs
     → SlotsMoved cfg (Connect ip port) old new outs
-connect-found cfg ip port local iss old mid new k n outs below isfree em en d =
+connect-found cfg ip port local iss old mid new k n outs below isfree uniq em en d =
     let atk : get_elem? mid k ≡ Some n = ap (λ l. get_elem? l k) em ∙ at_set_same old k n below in
     let dout : delivered 0 [] ≡ [] = refl in
     (d.0 ∙ ap length em ∙ length-set old k n,
@@ -178,7 +193,7 @@ connect-found cfg ip port local iss old mid new k n outs below isfree em en d =
            let dk : delivered j outs ≡ [] =
                ap (delivered j) (d.2 ∙ ap (λ x. [ Opened k ] ++ told_at k x Open) atk)
                ∙ delivered-told j k n Open ∙ rw (t, en) refl in
-           inl ((ip, port, refl, isfree s atkk, local, iss, rw en at nj), dk)
+           inl ((ip, port, refl, isfree s atkk, local, iss, rw en at nj, uniq), dk)
        | inr t ↦
            let ne : j ≡ k → ⊥ = λ e. grind (t, e) in
            let atm : get_elem? mid j ≡ Some s = ap (λ l. get_elem? l j) em ∙ at_set_other old k j n ne ∙ at in
@@ -246,3 +261,23 @@ sweep-done old new k ev on len past inv =
        let b : j < length old = at_bound old j at in
        let t : ltb j k ≡ true = grind (b, len, past) in
        (rw t at (inv j s at).0, rw t at (inv j s at).1))
+
+-- ---- `dispatch`: each handler's account of the table, as `SlotsMoved`
+
+pub frame-slots : (cfg : Config) (f : List ℕ) (old new : List Slot) (outs : List Output)
+    → KindMoved old new (classify cfg f) outs → SlotsMoved cfg (Frame f) old new outs
+frame-slots cfg f old new outs km = (km.0, λ k s at. inr (km.1 k s at))
+
+pub timer-slots : (cfg : Config) (old new : List Slot) (outs : List Output)
+    → Ticked old new outs → SlotsMoved cfg Timer old new outs
+timer-slots cfg old new outs tk = (tk.0, λ k s at. inr (tk.1 k s at))
+
+pub drove-slots : (cfg : Config) (input : Input) (old new : List Slot) (k : ℕ) (ev : Event) (outs : List Output)
+    → ((j : ℕ) → slot_event cfg input old j ≡ cond (eqb j k) (Some ev) None)
+    → Drove old new k ev [] outs → SlotsMoved cfg input old new outs
+drove-slots cfg input old new k ev outs se d =
+    (d.0, λ j s at. inr (rw (se j) (drove-point old new k ev outs d j s at)))
+
+pub same-slots : (cfg : Config) (input : Input) (old : List Slot)
+    → ((j : ℕ) → slot_event cfg input old j ≡ None) → SlotsMoved cfg input old old []
+same-slots cfg input old se = (refl, λ j s at. inr (rw (se j) (at, refl)))

@@ -22,7 +22,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.tcp.types use
     TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
     CloseWait, Closing, LastAck, TimeWait, Ended, Event, Open, Listen, Segment, Send, Close, Tick,
-    Segment-Type
+    Segment-Type, Conn
 from Rattle.tcp.specs.Header use has_flag
 from Rattle.tcp.specs.Seq use seq_add, seq_diff
 
@@ -31,7 +31,7 @@ from Rattle.tcp.specs.Seq use seq_add, seq_diff
 -- The receive window we announce, always: delivered bytes go straight to the application, so it
 -- never shrinks.
 abbrev pub rcv_wnd : ℕ
-rcv_wnd = 8192
+rcv_wnd = 16384
 
 -- The most data we put in one segment: RFC 9293's default send MSS (we do not read the peer's
 -- MSS option).
@@ -220,18 +220,26 @@ resend t buf =
         (t, buf, [ fin_seg t t.una ], [])
         (finish t buf false []))
 
+-- The retransmission timer runs out on this tick: at most one tick is left (`arm` counts it down).
+abbrev pub expired : Tcb → Bool
+expired t = leb t.timer 1
+
+-- Retransmission only when the timer has run out (RFC 6298, 5.4); before, a tick sends nothing.
+abbrev pub retx : Tcb → List ℕ → Step
+retx t buf = cond (expired t) (resend t buf) (stay t buf)
+
 abbrev pub tick : Tcb → List ℕ → Step
 tick t buf = elim t.state [
   | Closed ↦ stay t buf
   | Listening ↦ stay t buf
-  | SynSent ↦ (t, buf, [ syn_seg t ], [])
-  | SynRcvd ↦ (t, buf, [ synack_seg t ], [])
-  | Established ↦ resend t buf
-  | FinWait1 ↦ resend t buf
-  | FinWait2 ↦ resend t buf
-  | CloseWait ↦ resend t buf
-  | Closing ↦ resend t buf
-  | LastAck ↦ resend t buf
+  | SynSent ↦ cond (expired t) (t, buf, [ syn_seg t ], []) (stay t buf)
+  | SynRcvd ↦ cond (expired t) (t, buf, [ synack_seg t ], []) (stay t buf)
+  | Established ↦ retx t buf
+  | FinWait1 ↦ retx t buf
+  | FinWait2 ↦ retx t buf
+  | CloseWait ↦ retx t buf
+  | Closing ↦ retx t buf
+  | LastAck ↦ retx t buf
   | TimeWait ↦ stay t buf
   | Ended ↦ stay t buf
 ]
@@ -408,8 +416,223 @@ step t buf Tick = tick t buf
 abbrev pub Did : Step → Tcb → List ℕ → List Segment-Type → List Segment-Type → List ℕ → Type 0
 Did st t buf old new got = (t ≡ st.0) × (buf ≡ st.1) × (new ≡ old ++ st.2) × (got ≡ st.3)
 
+-- ---- Around the machine: more segments, fast retransmit, and the timers
+--
+-- A connection's step (`conn_step`) is the machine's step above, then: the oldest unacknowledged
+-- segment again on the third duplicate ACK (`fast_rtx`); as many new segments as the peer's
+-- window allows (`push_all`); then the timers (`arm`): TIME-WAIT's 2MSL and the retransmission
+-- timer with its backoff. None of these changes RCV.NXT, SND.UNA or the send buffer.
+
+-- At most this many new segments per event (`push` stops earlier at the peer's window).
+abbrev pub burst : ℕ
+burst = 32
+
+-- `push` again and again, at most n times: new segments up to the peer's window, then our FIN.
+abbrev pub push_all : ℕ → Tcb → List ℕ → Tcb × List Segment-Type
+push_all zero t _ = (t, [])
+push_all (suc n) t buf = elim (push t buf) [
+  | None ↦ (t, [])
+  | Some it ↦ ((push_all n it.0 buf).0, it.1 ∷ (push_all n it.0 buf).1)
+]
+
+-- A duplicate ACK (RFC 5681, section 2): for this connection, in a state that sends data, with
+-- data in flight; only the ACK bit of SYN, FIN, RST and ACK; no data; it acknowledges nothing
+-- new and leaves the window as it was.
+abbrev pub is_dup : Tcb → Event → Bool
+is_dup t (Segment h p) =
+    ports_match t h && (has_ack h && (not (has_syn h || (has_fin h || has_rst h)) && (eqb (length p) 0
+    && (eqb h.ack t.una && (eqb h.window t.wnd && (ltb 0 t.flight && sends_data t.state))))))
+is_dup _ _ = false
+
+-- Fast retransmit (RFC 5681, section 3.2): on the third duplicate ACK in a row, the oldest
+-- unacknowledged data again, as a tick would resend it.
+abbrev pub fast_rtx : Tcb → Bool → Tcb → List ℕ → List Segment-Type
+fast_rtx t dup u buf =
+    cond (dup && (eqb t.dupacks 2 && (sends_data u.state && ltb 0 u.flight)))
+        [ data_seg u u.una (take (resend_size u buf) buf) ] []
+
+-- 2MSL, in ticks: how long TIME-WAIT lasts (MSL = 30 s at the demo's 200 ms tick).
+abbrev pub time_wait_ticks : ℕ
+time_wait_ticks = 300
+
+-- The retransmission timeout's floor and ceiling, in ticks (1 s and 60 s at 200 ms, RFC 6298
+-- 2.4 and 2.5). A fresh connection starts at the floor (RFC 6298 2.1: 1 s).
+abbrev pub rto_min : ℕ
+rto_min = 5
+
+abbrev pub rto_max : ℕ
+rto_max = 300
+
+-- Exponential backoff (RFC 6298 5.5): double, up to the ceiling.
+abbrev pub backoff : ℕ → ℕ
+backoff r = min (r + r) rto_max
+
+abbrev pub is_tick : Event → Bool
+is_tick Tick = true
+is_tick _ = false
+
+abbrev pub is_time_wait : State → Bool
+is_time_wait TimeWait = true
+is_time_wait _ = false
+
+-- What occupies sequence space and is not acknowledged: our SYN, data in flight, our FIN.
+abbrev pub in_flight : Tcb → ℕ
+in_flight u = syn_out u.state + u.flight + fin_out u
+
+-- The retransmission timer went off on this tick: something was in flight, and the machine
+-- retransmitted it (`tick`).
+abbrev pub fired : Tcb → Bool → Bool
+fired t tick = tick && (expired t && ltb 0 (in_flight t))
+
+-- SND.UNA moved: something new was acknowledged.
+abbrev pub acked_new : Tcb → Tcb → Bool
+acked_new t u = not (eqb u.una t.una)
+
+-- The tick that ends TIME-WAIT: in TIME-WAIT before and after, with at most one tick left.
+abbrev pub ends : Tcb → Bool → Tcb → Bool
+ends t tick u = is_time_wait u.state && (is_time_wait t.state && (tick && leb t.timer 1))
+
+-- The timeout: doubled when the timer goes off, back to the floor when something new is
+-- acknowledged (there is no RTT estimate: see the README).
+abbrev pub new_rto : Tcb → Bool → Tcb → ℕ
+new_rto t tick u = cond (fired t tick) (backoff t.rto) (cond (acked_new t u) rto_min u.rto)
+
+-- The timer: in TIME-WAIT, 2MSL from entering it, one less each tick; otherwise off while
+-- nothing is in flight, restarted at the (new) timeout when it went off, when something new is
+-- acknowledged, or when it was off; else one less each tick (RFC 6298, section 5).
+abbrev pub new_timer : Tcb → Bool → Tcb → ℕ
+new_timer t tick u =
+    cond (is_time_wait u.state)
+        (cond (is_time_wait t.state) (cond (tick && leb t.timer 1) 0 (t.timer - bit tick)) time_wait_ticks)
+    (cond (eqb (in_flight u) 0) 0
+    (cond (fired t tick || (acked_new t u || eqb t.timer 0)) (new_rto t tick u)
+    (t.timer - bit tick)))
+
+-- Duplicate ACKs in a row (up to 3): one more on a duplicate, none once something new is
+-- acknowledged.
+abbrev pub new_dups : Tcb → Bool → Tcb → ℕ
+new_dups t dup u = cond dup (min (t.dupacks + 1) 3) (cond (acked_new t u) 0 t.dupacks)
+
+-- After the step from t to u (on an event that is a tick or not, a duplicate ACK or not): the
+-- timers, and the end of TIME-WAIT.
+abbrev pub arm : Tcb → Bool → Bool → Tcb → Tcb
+arm t tick dup u = record u {
+  state = cond (ends t tick u) Ended u.state;
+  timer = new_timer t tick u;
+  rto = new_rto t tick u;
+  dupacks = new_dups t dup u }
+
+-- ---- The reassembly queue (RFC 9293 3.10.7.4: segments that start after RCV.NXT, in the window,
+-- are kept to be delivered once the bytes before them arrive)
+
+-- At most this many segments wait in the queue.
+abbrev pub rq_max : ℕ
+rq_max = 32
+
+-- The event's segment, if it is one.
+abbrev pub held : Event → Option Segment-Type
+held (Segment h p) = Some (record { header = h; payload = p })
+held _ = None
+
+-- Kept for later, after the machine's step to u: a segment for this connection with data and no
+-- SYN, RST or FIN, that starts after RCV.NXT and in the window, while the state receives and the
+-- queue has room.
+abbrev pub keeps : Tcb → List Segment-Type → Option Segment-Type → Bool
+keeps u q None = false
+keeps u q (Some s) =
+    receives u.state && (ports_match u s.header && (not (has_syn s.header || (has_rst s.header || has_fin s.header))
+    && (ltb 0 (length s.payload) && (ltb 0 (ahead u s.header) && (ltb (ahead u s.header) rcv_wnd
+    && ltb (length q) rq_max)))))
+
+abbrev pub push_held : List Segment-Type → Option Segment-Type → List Segment-Type
+push_held q None = q
+push_held q (Some s) = q ++ [ s ]
+
+-- The queue with the event's segment added, if it is kept.
+abbrev pub enqueue : Tcb → List Segment-Type → Event → List Segment-Type
+enqueue u q ev = cond (keeps u q (held ev)) (push_held q (held ev)) q
+
+-- A queued segment, once RCV.NXT reaches it: delivered as the machine delivers an in-order
+-- segment (`deliver`), if its bytes fit in what is left of the event's window (m); then gone
+-- from the queue. A segment that no longer starts in the window (it is behind RCV.NXT) is
+-- dropped. One pass over the queue, in its order.
+abbrev pub absorb : ℕ → Tcb → List Segment-Type → Tcb × List Segment-Type × List ℕ
+absorb m t [] = (t, [], [])
+absorb m t (s ∷ rest) =
+    cond (not (has_syn s.header) && in_order t s.header s.payload)
+        (cond (leb (length (deliver t s.header s.payload)) m)
+            ((absorb (m - length (deliver t s.header s.payload))
+                (record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }) rest).0,
+             (absorb (m - length (deliver t s.header s.payload))
+                (record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }) rest).1,
+             deliver t s.header s.payload
+               ++ (absorb (m - length (deliver t s.header s.payload))
+                     (record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }) rest).2)
+            (absorb m t rest))
+        (cond (ltb (ahead t s.header) rcv_wnd)
+            ((absorb m t rest).0, s ∷ (absorb m t rest).1, (absorb m t rest).2)
+            (absorb m t rest))
+
+-- One queued segment, as `absorb` takes it: what is left of m, the control block, the segment if
+-- it stays queued, and the bytes delivered.
+abbrev pub one : ℕ → Tcb → Segment-Type → ℕ × Tcb × List Segment-Type × List ℕ
+one m t s =
+    cond (not (has_syn s.header) && in_order t s.header s.payload)
+        (cond (leb (length (deliver t s.header s.payload)) m)
+            (m - length (deliver t s.header s.payload),
+             record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }, [],
+             deliver t s.header s.payload)
+            (m, t, [], []))
+        (cond (ltb (ahead t s.header) rcv_wnd) (m, t, [ s ], []) (m, t, [], []))
+
+-- Passes over the queue (at most n) while they deliver something.
+abbrev pub drain : ℕ → ℕ → Tcb → List Segment-Type → Tcb × List Segment-Type × List ℕ
+drain zero m t q = (t, q, [])
+drain (suc n) m t q =
+    cond (eqb (length (absorb m t q).2) 0) (absorb m t q)
+        ((drain n (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).0,
+         (drain n (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).1,
+         (absorb m t q).2 ++ (drain n (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).2)
+
+-- What is left of the window for the queue, after the machine moved RCV.NXT from t's to u's: in
+-- all, one event moves it by at most a window (and a FIN).
+abbrev pub budget : Tcb → Tcb → ℕ
+budget t u = rcv_wnd - seq_diff u.nxt t.nxt
+
+-- The segments the machine sent, acknowledging RCV.NXT n instead (once the queue moved it).
+abbrev pub reack : ℕ → Segment-Type → Segment-Type
+reack n s = record s { header = record s.header { ack = n } }
+
+abbrev pub reacks : ℕ → List Segment-Type → List Segment-Type
+reacks n [] = []
+reacks n (s ∷ rest) = reack n s ∷ reacks n rest
+
+-- ---- A step of a connection
+
+-- The new connection, the segments sent, the bytes delivered.
+abbrev pub Run : Type 0
+Run = Conn × List Segment-Type × List ℕ
+
+-- The machine's step; the event's segment queued if it is ahead; the queue drained into the
+-- stream; the fast retransmit; new segments; the timers. The machine's segments acknowledge the
+-- final RCV.NXT.
+abbrev pub conn_step : Conn → Event → Run
+conn_step c ev =
+    let r = step c.tcb c.buf ev in
+    let q = enqueue r.0 c.rq ev in
+    let d = drain rq_max (budget c.tcb r.0) r.0 q in
+    let dup = is_dup c.tcb ev in
+    let pa = push_all burst d.0 r.1 in
+    (record { tcb = arm c.tcb (is_tick ev) dup pa.0; buf = r.1; rq = d.1 },
+     cond (eqb (length d.2) 0) r.2 (reacks d.0.nxt r.2) ++ (fast_rtx c.tcb dup d.0 r.1 ++ pa.1),
+     r.3 ++ d.2)
+
+-- What the code does: the run `r`, with the segments appended to the output list.
+abbrev pub DidConn : Run → Conn → List Segment-Type → List Segment-Type → List ℕ → Type 0
+DidConn r c old new got = (c ≡ r.0) × (new ≡ old ++ r.1) × (got ≡ r.2)
+
 -- A connection that has not been opened.
 abbrev pub fresh : ℕ → ℕ → ℕ → Tcb
 fresh local remote iss = record {
   state = Closed; local_port = local; remote_port = remote; iss = iss; una = iss; wnd = 0; flight = 0;
-  fin_sent = false; irs = 0; nxt = 0 }
+  fin_sent = false; irs = 0; nxt = 0; timer = 0; rto = rto_min; dupacks = 0 }

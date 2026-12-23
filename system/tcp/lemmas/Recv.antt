@@ -28,9 +28,10 @@ from Rattle.tcp.specs.Conn use
     Step, ack_stage, acked, acceptable, active_open, after_close, after_fin, after_fin_acked, answer, close,
     data_stage, fin_out, finish, has_ack, has_rst, is_synrcvd, listen_seg, outstanding, passive_open, ports_match,
     resend, segment, send, stay, step, sync_seg, syn_acked, syn_seg, synack_seg, synsent_seg, take_ack, tick,
-    accepts_send, acked_data, data_seg, fin_seg, resend_size, is_ended
+    accepts_send, acked_data, data_seg, fin_seg, resend_size, is_ended, expired, retx
 from Rattle.tcp.specs.Props use EventOk
-from Rattle.tcp.specs.Lemmas.Shape use finish-acks, finish-shape
+from Rattle.tcp.specs.Lemmas.Shape use finish-acks, finish-shape, push-cases
+from Rattle.tcp.specs.Conn use push, next_size, unsent, sends_data, fin_wanted, ack_seg
 
 -- ---- The arithmetic of positions
 
@@ -321,17 +322,34 @@ recv-resend S isn t buf D inv = elim (bool-cases (ltb 0 t.flight)) [
     ]
 ]
 
+pub recv-retx : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
+    → RecvStep S isn D (retx t buf)
+recv-retx S isn t buf D inv = elim (bool-cases (expired t)) [
+  | inl a ↦ along S isn D (retx t buf) (resend t buf) (rw a refl) (recv-resend S isn t buf D inv)
+  | inr a ↦ along S isn D (retx t buf) (stay t buf) (rw a refl) (recv-stay S isn t buf D inv)
+]
+
 pub recv-tick : (S : List ℕ) (isn : ℕ) (t : Tcb) (buf D : List ℕ) → RecvInv S isn t D
     → RecvStep S isn D (tick t buf)
 recv-tick S isn t buf D inv =
     elim t.state as (λ x. t.state ≡ x → RecvStep S isn D (tick t buf)) [
-      | SynSent ↦ λ e. along S isn D (tick t buf) (t, buf, [ syn_seg t ], []) (rw e refl) (recv-keep S isn t buf [ syn_seg t ] D inv)
-      | SynRcvd ↦ λ e. along S isn D (tick t buf) (t, buf, [ synack_seg t ], []) (rw e refl) (recv-keep S isn t buf [ synack_seg t ] D inv)
+      | SynSent ↦ λ e.
+          let e0 : tick t buf ≡ cond (expired t) (t, buf, [ syn_seg t ], []) (stay t buf) = rw e refl in
+          elim (bool-cases (expired t)) [
+            | inl a ↦ along S isn D (tick t buf) (t, buf, [ syn_seg t ], []) (e0 ∙ rw a refl) (recv-keep S isn t buf [ syn_seg t ] D inv)
+            | inr a ↦ along S isn D (tick t buf) (stay t buf) (e0 ∙ rw a refl) (recv-stay S isn t buf D inv)
+          ]
+      | SynRcvd ↦ λ e.
+          let e0 : tick t buf ≡ cond (expired t) (t, buf, [ synack_seg t ], []) (stay t buf) = rw e refl in
+          elim (bool-cases (expired t)) [
+            | inl a ↦ along S isn D (tick t buf) (t, buf, [ synack_seg t ], []) (e0 ∙ rw a refl) (recv-keep S isn t buf [ synack_seg t ] D inv)
+            | inr a ↦ along S isn D (tick t buf) (stay t buf) (e0 ∙ rw a refl) (recv-stay S isn t buf D inv)
+          ]
       | Closed ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
       | Listening ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
       | TimeWait ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
       | Ended ↦ λ e. along S isn D (tick t buf) (stay t buf) (rw e refl) (recv-stay S isn t buf D inv)
-      | _ ↦ λ e. along S isn D (tick t buf) (resend t buf) (rw e refl) (recv-resend S isn t buf D inv)
+      | _ ↦ λ e. along S isn D (tick t buf) (retx t buf) (rw e refl) (recv-retx S isn t buf D inv)
     ] refl
 
 -- ---- Segments
@@ -606,3 +624,35 @@ recv-progress t buf h p tok hok est pm fl ha hs full fits =
     (ap (λ r. r.3) e ∙ fa.5 ∙ got,
      ap (λ r. r.0.nxt) e ∙ fa.4 ∙ nx,
      (fa.0, ap (λ r. r.2) e ∙ fa.1, fa.3, fa.2 ∙ nx))
+
+-- In the same case, with nothing left to send, the machine leaves nothing for `push` either.
+pub progress-quiet : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → TcbOk t → HeaderOk h
+    → t.state ≡ Established → ports_match t h ≡ true → h.flags ≡ 16 → h.ack ≡ t.una → h.seq ≡ t.nxt
+    → unsent t buf ≡ 0
+    → push (step t buf (Segment h p)).0 (step t buf (Segment h p)).1 ≡ None
+progress-quiet t buf h p tok hok est pm fl ha hs z =
+    let e1 = progress-dispatch t buf h p tok hok est pm fl ha hs in
+    let u = take_ack t h in
+    let b = drop (acked_data t h) buf in
+    let a0 : acked t h ≡ 0 = omega (ha, tok.3) in
+    let ad : acked_data t h ≡ 0 = omega (a0) in
+    let ust : u.state ≡ Established = grind (a0, est) in
+    let got = deliver u h p in
+    let fin = fin_taken u h p in
+    let s = record u { nxt = seq_add u.nxt (length got + bit fin); state = cond fin (after_fin u.state) u.state } in
+    let owe = ltb 0 (length p + bit (has_fin h)) && not (is_ended s.state) in
+    let nf : fin ≡ false = grind (ap (λ f. eqb (f / 1 % 2) 1) fl) in
+    let sst : s.state ≡ Established = ap (λ c. cond c (after_fin u.state) u.state) nf ∙ ust in
+    let lb : length b ≡ length buf = length-drop (acked_data t h) buf ∙ omega (ad) in
+    let ns : next_size s b ≡ 0 = omega (lb, z, ad) in
+    let pn : push s b ≡ None = elim (push-cases s b) [
+      | inl it ↦ it.0
+      | inr more ↦ elim more [
+          | inl it ↦ absurd (true-false (sends_data s.state && ltb 0 (next_size s b)) it.0 (grind (ns)))
+          | inr it ↦ absurd (true-false (fin_wanted s.state && (not s.fin_sent && eqb (unsent s b) 0)) it.1 (grind (sst)))
+        ]
+    ] in
+    let e2 : data_stage u b h p ≡ finish s b owe got = refl in
+    let e3 : finish s b owe got ≡ (s, b, cond owe [ ack_seg s ] [], got) = rw pn refl in
+    let e = e1 ∙ e2 ∙ e3 in
+    ap (λ r. push r.0 r.1) e ∙ pn
