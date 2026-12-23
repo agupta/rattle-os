@@ -30,7 +30,7 @@ from Rattle.tcp.specs.Conn use
     resend, segment, send, stay, step, sync_seg, syn_acked, syn_seg, synack_seg, synsent_seg, take_ack, tick,
     accepts_send, acked_data, data_seg, fin_seg, resend_size, is_ended
 from Rattle.tcp.specs.Props use EventOk
-from Rattle.tcp.specs.Lemmas.Shape use finish-shape
+from Rattle.tcp.specs.Lemmas.Shape use finish-acks, finish-shape
 
 -- ---- The arithmetic of positions
 
@@ -551,3 +551,58 @@ in-order S isn t buf D (Segment h p) tok eok small long hon inv = recv-segment S
 in-order S isn t buf D (Send bytes) tok eok small long hon inv = recv-send S isn t buf bytes D inv
 in-order S isn t buf D Close tok eok small long hon inv = recv-close S isn t buf D inv
 in-order S isn t buf D Tick tok eok small long hon inv = recv-tick S isn t buf D inv
+
+-- ---- Progress: the invariant is not met by delivering nothing. In ESTABLISHED, a segment with
+-- the ACK bit only, at exactly RCV.NXT, acknowledging nothing new, with data that fits the window,
+-- is delivered whole, RCV.NXT moves past it, and exactly one segment is sent, which acknowledges it.
+
+pub progress-dispatch : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → TcbOk t → HeaderOk h
+    → t.state ≡ Established → ports_match t h ≡ true → h.flags ≡ 16 → h.ack ≡ t.una → h.seq ≡ t.nxt
+    → step t buf (Segment h p) ≡ data_stage (take_ack t h) (drop (acked_data t h) buf) h p
+progress-dispatch t buf h p tok hok est pm fl ha hs =
+    let b0 : behind t h ≡ 0 = omega (hs, tok.7) in
+    let acc : acceptable t h p ≡ true = grind (b0) in
+    let rst : has_rst h ≡ false = ap (λ f. eqb (f / 4 % 2) 1) fl in
+    let syn : has_syn h ≡ false = ap (λ f. eqb (f / 2 % 2) 1) fl in
+    let ack : has_ack h ≡ true = ap (λ f. eqb (f / 16 % 2) 1) fl in
+    let a0 : acked t h ≡ 0 = omega (ha, tok.3) in
+    let le : leb (acked t h) (outstanding t) ≡ true = grind (a0) in
+    let e0 : step t buf (Segment h p) ≡ sync_seg t buf h p = rw (est, pm) refl in
+    e0 ∙ rw (acc, rst, syn, ack, le, est) refl
+
+pub recv-progress : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → TcbOk t → HeaderOk h
+    → t.state ≡ Established → ports_match t h ≡ true → h.flags ≡ 16 → h.ack ≡ t.una → h.seq ≡ t.nxt
+    → 0 < length p → length p ≤ rcv_wnd
+    → ((step t buf (Segment h p)).3 ≡ p)
+      × ((step t buf (Segment h p)).0.nxt ≡ seq_add t.nxt (length p))
+      × ((x : Segment-Type) × ((step t buf (Segment h p)).2 ≡ [ x ]) × (has_ack x.header ≡ true)
+         × (x.header.ack ≡ seq_add t.nxt (length p)))
+recv-progress t buf h p tok hok est pm fl ha hs full fits =
+    let e1 = progress-dispatch t buf h p tok hok est pm fl ha hs in
+    let u = take_ack t h in
+    let b = drop (acked_data t h) buf in
+    let a0 : acked t h ≡ 0 = omega (ha, tok.3) in
+    let ust : u.state ≡ Established = grind (a0, est) in
+    let ub0 : behind u h ≡ 0 = omega (hs, tok.7) in
+    let rcv : receives u.state ≡ true = ap receives ust in
+    let ino : in_order u h p ≡ true = grind (ub0) in
+    let fin : has_fin h ≡ false = ap (λ f. eqb (f / 1 % 2) 1) fl in
+    let is = deliver-in-order-is u h p rcv ino in
+    let got : deliver u h p ≡ p =
+        is.0 ∙ ap (λ k. take (min (length p - k) rcv_wnd) (drop k p)) ub0
+        ∙ ap (λ k. take k p) (let m : min (length p - 0) rcv_wnd ≡ length p = omega (fits) in m) ∙ take-length p in
+    let nf : fin_taken u h p ≡ false = grind (fin) in
+    let s = record u {
+      nxt = seq_add u.nxt (length (deliver u h p) + bit (fin_taken u h p));
+      state = cond (fin_taken u h p) (after_fin u.state) u.state } in
+    let owe : (ltb 0 (length p + bit (has_fin h)) && not (is_ended s.state)) ≡ true = grind (full, fin, nf, ust) in
+    let sst : s.state ≡ Established = ap (λ c. cond c (after_fin u.state) u.state) nf ∙ ust in
+    let fa = finish-acks s b (deliver u h p) (ap is_synrcvd sst) in
+    let e2 : data_stage u b h p ≡ finish s b true (deliver u h p) = rw owe refl in
+    let e = e1 ∙ e2 in
+    let nx : s.nxt ≡ seq_add t.nxt (length p) =
+        ap (λ l. seq_add t.nxt (length l + bit (fin_taken u h p))) got ∙ ap (λ c. seq_add t.nxt (length p + bit c)) nf
+        ∙ ap (λ k. seq_add t.nxt k) (let z : length p + 0 ≡ length p = omega in z) in
+    (ap (λ r. r.3) e ∙ fa.5 ∙ got,
+     ap (λ r. r.0.nxt) e ∙ fa.4 ∙ nx,
+     (fa.0, ap (λ r. r.2) e ∙ fa.1, fa.3, fa.2 ∙ nx))
