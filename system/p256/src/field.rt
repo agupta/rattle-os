@@ -1,0 +1,227 @@
+//! Arithmetic mod p and mod n on five limbs of 52 bits, in Montgomery form with R = 2^260
+//! (`specs/Limbs.antt`). The selector `f` is true for p and false for n. Each operation keeps its
+//! operands canonical: limbs below 2^52 and value below the modulus.
+
+pub type Fe = (u128, u128, u128, u128, u128);
+
+/// h mod m, for h below 2m: h - m if that does not borrow, else h.
+fn sub_if_ge(h: Fe, m: Fe) -> Fe
+    requires {
+        specs.Limbs52 m × (h.0 < 4503599627370496) × (h.1 < 4503599627370496) × (h.2 < 4503599627370496)
+        × (h.3 < 4503599627370496) × (specs.value5 h < 2 * specs.value5 m)
+    }
+    ensures { (specs.value5 result ≡ specs.value5 h % specs.value5 m) × specs.Limbs52 result }
+{
+    let e0 = h.0 + 0x10_0000_0000_0000 - m.0;
+    let e1 = h.1 + 0xf_ffff_ffff_ffff + e0 / 0x10_0000_0000_0000 - m.1;
+    let e2 = h.2 + 0xf_ffff_ffff_ffff + e1 / 0x10_0000_0000_0000 - m.2;
+    let e3 = h.3 + 0xf_ffff_ffff_ffff + e2 / 0x10_0000_0000_0000 - m.3;
+    let e4 = h.4 + 0xf_ffff_ffff_ffff + e3 / 0x10_0000_0000_0000 - m.4;
+    if e4 >= 0x10_0000_0000_0000 {
+        (e0 % 0x10_0000_0000_0000, e1 % 0x10_0000_0000_0000, e2 % 0x10_0000_0000_0000,
+         e3 % 0x10_0000_0000_0000, e4 % 0x10_0000_0000_0000)
+    } else {
+        h
+    }
+}
+
+/// acc + x y, for limbs x and y.
+fn mac(acc: u128, x: u128, y: u128) -> u128
+    requires { (acc < 170141183460469231731687303715884105728) × (x < 4503599627370496) × (y < 4503599627370496) }
+    ensures { (result ≡ acc + x * y) × (result < acc + 20282409603651670423947251286016) }
+{
+    acc + x * y
+}
+
+/// The nine columns of the product a b: column k is the sum of a_i b_j with i + j = k.
+fn columns(a: Fe, b: Fe) -> (u128, u128, u128, u128, u128, u128, u128, u128, u128)
+    requires { specs.Limbs52 a × specs.Limbs52 b }
+    ensures { specs.Columns a b result }
+{
+    (mac(0, a.0, b.0),
+     mac(mac(0, a.0, b.1), a.1, b.0),
+     mac(mac(mac(0, a.0, b.2), a.1, b.1), a.2, b.0),
+     mac(mac(mac(mac(0, a.0, b.3), a.1, b.2), a.2, b.1), a.3, b.0),
+     mac(mac(mac(mac(mac(0, a.0, b.4), a.1, b.3), a.2, b.2), a.3, b.1), a.4, b.0),
+     mac(mac(mac(mac(0, a.1, b.4), a.2, b.3), a.3, b.2), a.4, b.1),
+     mac(mac(mac(0, a.2, b.4), a.3, b.3), a.4, b.2),
+     mac(mac(0, a.3, b.4), a.4, b.3),
+     mac(0, a.4, b.4))
+}
+
+/// One step of Montgomery reduction: the multiple q of m that makes u + q m.0 divisible by 2^52,
+/// and the quotient.
+fn redc_digit(u: u128, m0: u128, np: u128) -> (u128, u128)
+    requires { (u < 1298074214633706907132624082305024) × (m0 < 4503599627370496) × (np < 4503599627370496) × ((np * m0) % 4503599627370496 ≡ 4503599627370495) }
+    ensures { (result.0 < 4503599627370496) × (u + result.0 * m0 ≡ result.1 * 4503599627370496) × (result.1 < 576460752303423488) }
+{
+    let q = ((u % 0x10000000000000) * np) % 0x10000000000000;
+    (q, (u + q * m0) / 0x10000000000000)
+}
+
+/// a b R^-1 mod m (Montgomery multiplication), for a, b below m.
+fn mont_mul(a: Fe, b: Fe, m: Fe, np: u128) -> Fe
+    requires {
+        specs.Limbs52 a × specs.Limbs52 b × specs.Limbs52 m × (specs.value5 a < specs.value5 m)
+        × (specs.value5 b < specs.value5 m) × (np < 4503599627370496)
+        × ((np * m.0) % 4503599627370496 ≡ 4503599627370495)
+    }
+    ensures {
+        ((specs.value5 result * specs.R) % specs.value5 m ≡ (specs.value5 a * specs.value5 b) % specs.value5 m)
+        × (specs.value5 result < specs.value5 m) × specs.Limbs52 result
+    }
+{
+    let t = columns(a, b);
+    let d0 = redc_digit(t.0, m.0, np);
+    let u1 = mac(t.1 + d0.1, d0.0, m.1);
+    let d1 = redc_digit(u1, m.0, np);
+    let u2 = mac(mac(t.2 + d1.1, d0.0, m.2), d1.0, m.1);
+    let d2 = redc_digit(u2, m.0, np);
+    let u3 = mac(mac(mac(t.3 + d2.1, d0.0, m.3), d1.0, m.2), d2.0, m.1);
+    let d3 = redc_digit(u3, m.0, np);
+    let u4 = mac(mac(mac(mac(t.4 + d3.1, d0.0, m.4), d1.0, m.3), d2.0, m.2), d3.0, m.1);
+    let d4 = redc_digit(u4, m.0, np);
+    let v0 = mac(mac(mac(mac(t.5 + d4.1, d1.0, m.4), d2.0, m.3), d3.0, m.2), d4.0, m.1);
+    let v1 = mac(mac(mac(t.6 + v0 / 0x10000000000000, d2.0, m.4), d3.0, m.3), d4.0, m.2);
+    let v2 = mac(mac(t.7 + v1 / 0x10000000000000, d3.0, m.4), d4.0, m.3);
+    let v3 = mac(t.8 + v2 / 0x10000000000000, d4.0, m.4);
+    sub_if_ge((v0 % 0x10000000000000, v1 % 0x10000000000000, v2 % 0x10000000000000,
+               v3 % 0x10000000000000, v3 / 0x10000000000000), m)
+}
+
+/// (a + b) mod m, for a below m and b at most m.
+fn add_mod(a: Fe, b: Fe, m: Fe) -> Fe
+    requires {
+        specs.Limbs52 a × specs.Limbs52 b × specs.Limbs52 m × (specs.value5 a < specs.value5 m)
+        × (specs.value5 b ≤ specs.value5 m)
+    }
+    ensures { (specs.value5 result ≡ (specs.value5 a + specs.value5 b) % specs.value5 m) × specs.Limbs52 result }
+{
+    let s0 = a.0 + b.0;
+    let s1 = a.1 + b.1 + s0 / 0x10_0000_0000_0000;
+    let s2 = a.2 + b.2 + s1 / 0x10_0000_0000_0000;
+    let s3 = a.3 + b.3 + s2 / 0x10_0000_0000_0000;
+    let s4 = a.4 + b.4 + s3 / 0x10_0000_0000_0000;
+    sub_if_ge((s0 % 0x10_0000_0000_0000, s1 % 0x10_0000_0000_0000, s2 % 0x10_0000_0000_0000,
+               s3 % 0x10_0000_0000_0000, s4), m)
+}
+
+/// m - b, for b at most m.
+fn neg_mod(b: Fe, m: Fe) -> Fe
+    requires { specs.Limbs52 b × specs.Limbs52 m × (specs.value5 b ≤ specs.value5 m) }
+    ensures { (specs.value5 result ≡ specs.value5 m - specs.value5 b) × specs.Limbs52 result }
+{
+    let e0 = m.0 + 0x10_0000_0000_0000 - b.0;
+    let e1 = m.1 + 0xf_ffff_ffff_ffff + e0 / 0x10_0000_0000_0000 - b.1;
+    let e2 = m.2 + 0xf_ffff_ffff_ffff + e1 / 0x10_0000_0000_0000 - b.2;
+    let e3 = m.3 + 0xf_ffff_ffff_ffff + e2 / 0x10_0000_0000_0000 - b.3;
+    let e4 = m.4 + 0xf_ffff_ffff_ffff + e3 / 0x10_0000_0000_0000 - b.4;
+    (e0 % 0x10_0000_0000_0000, e1 % 0x10_0000_0000_0000, e2 % 0x10_0000_0000_0000,
+     e3 % 0x10_0000_0000_0000, e4 % 0x10_0000_0000_0000)
+}
+
+/// Whether two sets of limbs have the same value.
+pub fn eq5(a: Fe, b: Fe) -> bool
+    requires { specs.Limbs52 a × specs.Limbs52 b }
+    ensures { result ≡ eqb (specs.value5 a) (specs.value5 b) }
+{
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3 && a.4 == b.4
+}
+
+/// a b mod the modulus.
+pub fn mul(f: bool, a: Fe, b: Fe) -> Fe
+    requires { specs.Canon f a × specs.Canon f b }
+    ensures { (specs.el f result ≡ (specs.el f a * specs.el f b) % specs.modulus f) × specs.Canon f result }
+{
+    if f {
+        mont_mul(a, b, (0xf_ffff_ffff_ffff, 0xfff_ffff_ffff, 0, 0x10_0000_0000, 0xffff_ffff_0000), 1)
+    } else {
+        mont_mul(a, b, (0x9_cac2_fc63_2551, 0xa_da71_79e8_4f3b, 0xf_ffff_ffbc_e6fa, 0xf_ffff_ffff, 0xffff_ffff_0000),
+                 0x1_c8aa_ee00_bc4f)
+    }
+}
+
+/// a + b mod the modulus.
+pub fn add(f: bool, a: Fe, b: Fe) -> Fe
+    requires { specs.Canon f a × specs.Canon f b }
+    ensures { (specs.el f result ≡ (specs.el f a + specs.el f b) % specs.modulus f) × specs.Canon f result }
+{
+    if f {
+        add_mod(a, b, (0xf_ffff_ffff_ffff, 0xfff_ffff_ffff, 0, 0x10_0000_0000, 0xffff_ffff_0000))
+    } else {
+        add_mod(a, b, (0x9_cac2_fc63_2551, 0xa_da71_79e8_4f3b, 0xf_ffff_ffbc_e6fa, 0xf_ffff_ffff, 0xffff_ffff_0000))
+    }
+}
+
+/// a - b mod the modulus.
+pub fn sub(f: bool, a: Fe, b: Fe) -> Fe
+    requires { specs.Canon f a × specs.Canon f b }
+    ensures { (specs.el f result ≡ (specs.el f a + specs.modulus f - specs.el f b) % specs.modulus f) × specs.Canon f result }
+{
+    if f {
+        let m: Fe = (0xf_ffff_ffff_ffff, 0xfff_ffff_ffff, 0, 0x10_0000_0000, 0xffff_ffff_0000);
+        add_mod(a, neg_mod(b, m), m)
+    } else {
+        let m: Fe = (0x9_cac2_fc63_2551, 0xa_da71_79e8_4f3b, 0xf_ffff_ffbc_e6fa, 0xf_ffff_ffff, 0xffff_ffff_0000);
+        add_mod(a, neg_mod(b, m), m)
+    }
+}
+
+/// Whether a and b stand for the same element.
+pub fn eq(f: bool, a: Fe, b: Fe) -> bool
+    requires { specs.Canon f a × specs.Canon f b }
+    ensures { result ≡ eqb (specs.el f a) (specs.el f b) }
+{
+    eq5(a, b)
+}
+
+/// The element that the plain number x (below the modulus) is: x R mod the modulus.
+pub fn to_mont(f: bool, x: Fe) -> Fe
+    requires { specs.Canon f x }
+    ensures { (specs.el f result ≡ specs.value5 x) × specs.Canon f result }
+{
+    if f {
+        mont_mul(x, (0x300, 0xffffffff00000, 0xffffefffffffb, 0xf_dfff_ffff_ffff, 0x4ff_ffff),
+                 (0xf_ffff_ffff_ffff, 0xfff_ffff_ffff, 0, 0x10_0000_0000, 0xffff_ffff_0000), 1)
+    } else {
+        mont_mul(x, (0x5_cc0d_ea6d_c3ba, 0x1_92a0_67d8_a084, 0xb_ec59_6155_71bb, 0x1_fc24_5b23_92b6, 0xe12d_9559_d956),
+                 (0x9_cac2_fc63_2551, 0xa_da71_79e8_4f3b, 0xf_ffff_ffbc_e6fa, 0xf_ffff_ffff, 0xffff_ffff_0000),
+                 0x1_c8aa_ee00_bc4f)
+    }
+}
+
+/// The plain number below the modulus that a stands for.
+pub fn from_mont(f: bool, a: Fe) -> Fe
+    requires { specs.Canon f a }
+    ensures { (specs.value5 result ≡ specs.el f a) × specs.Canon f result }
+{
+    if f {
+        mont_mul(a, (1, 0, 0, 0, 0), (0xf_ffff_ffff_ffff, 0xfff_ffff_ffff, 0, 0x10_0000_0000, 0xffff_ffff_0000), 1)
+    } else {
+        mont_mul(a, (1, 0, 0, 0, 0),
+                 (0x9_cac2_fc63_2551, 0xa_da71_79e8_4f3b, 0xf_ffff_ffbc_e6fa, 0xf_ffff_ffff, 0xffff_ffff_0000),
+                 0x1_c8aa_ee00_bc4f)
+    }
+}
+
+/// a^e mod the modulus, e = elo + ehi 2^128, by squaring and multiplying along the bits of e from
+/// the top.
+pub fn pow(f: bool, a: Fe, elo: u128, ehi: u128) -> Fe
+    requires { specs.Canon f a }
+    ensures { (specs.el f result ≡ specs.el f a ^ (elo + ehi * 340282366920938463463374607431768211456) % specs.modulus f) × specs.Canon f result }
+{
+    let mut acc: Fe = if f {
+        (0x10, 0xf_0000_0000_0000, 0xf_ffff_ffff_ffff, 0xf_feff_ffff_ffff, 0xf_ffff)
+    } else {
+        (0x3_53d0_39cd_aaf0, 0x2_58e8_617b_0c46, 0x431_9055, 0xf_ff00_0000_0000, 0xf_ffff)
+    };
+    for j in 0..256usize {
+        acc = mul(f, acc, acc);
+        let t = 255 - j;
+        let bit = if t >= 128 { (ehi >> (t - 128)) % 2 } else { (elo >> t) % 2 };
+        if bit == 1 {
+            acc = mul(f, acc, a);
+        }
+    }
+    acc
+}

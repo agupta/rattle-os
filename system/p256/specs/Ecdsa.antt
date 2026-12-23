@@ -1,0 +1,111 @@
+-- ECDSA signature verification with SHA-256 on P-256, FIPS 186-5 §6.4.2, with the encodings of
+-- SEC 1 v2 (§2.3.4, public keys) and of RFC 5480 / X.690 DER (Ecdsa-Sig-Value).
+--
+-- FIPS 186-5 §6.4.2, ECDSA Signature Verification Algorithm, for a message M, a signature (r, s)
+-- and a public key Q:
+--   1. If r or s is not in [1, n-1], output INVALID.
+--   2. H = Hash(M).
+--   3. E = the leftmost min(bitlen(n), hashlen) bits of H; e = E as an integer. (For P-256 with
+--      SHA-256 both lengths are 256, so E = H.)
+--   4. s^-1 = the inverse of s mod n.
+--   5. u = e s^-1 mod n, v = r s^-1 mod n.
+--   6. R1 = u G + v Q. If R1 = O, output INVALID.
+--   7. r' = x(R1) mod n (x(R1) read as an integer).
+--   8. VALID if r' = r, else INVALID.
+-- The key must be a valid public key: here an uncompressed point 04 ‖ X ‖ Y (SEC 1 §2.3.4, each
+-- coordinate 32 big-endian bytes) with X, Y < p and on the curve; it is then never O. (P-256 has
+-- cofactor 1, so every such point has order n.)
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.p256.specs.Field use P, N, ninv
+from Rattle.p256.specs.Curve use on_curve, Point, G, add, mul
+from Rattle.store.specs.Sha256 use sha256
+
+-- Big-endian bytes as a number (SEC 1 §2.3.8, OS2IP).
+abbrev pub be_step : ℕ → ℕ → ℕ
+be_step acc b = acc * 256 + b
+
+abbrev pub be_num : List ℕ → ℕ
+be_num l = foldl be_step 0 l
+
+-- 04 ‖ X ‖ Y: 65 bytes, X and Y below p, the point on the curve.
+abbrev pub parse_public_key : List ℕ → Option (ℕ × ℕ)
+parse_public_key k =
+    let x = be_num (take 32 (drop 1 k)) in
+    let y = be_num (drop 33 k) in
+    cond (eqb (length k) 65 && eqb (get_or k 0 0) 4 && ltb x P && ltb y P && on_curve x y) (Some (x, y)) None
+
+-- The raw form: r ‖ s, 64 bytes, each 32 big-endian bytes.
+abbrev pub parse_raw : List ℕ → Option (ℕ × ℕ)
+parse_raw sig = cond (eqb (length sig) 64) (Some (be_num (take 32 sig), be_num (drop 32 sig))) None
+
+-- DER (X.690 §8.3, §10): an INTEGER at the start of l, as (its value, the bytes after it). Tag 02, a
+-- one-byte length 1..127 (the short form: the long form is never minimal for these sizes), contents
+-- that fit; the contents are the two's complement of the value, so a first byte of 80 or more is a
+-- negative number, refused; and minimal, so no 00 first byte unless the next byte is 80 or more.
+-- Contents longer than 33 bytes are refused too: their value is at least 2^256 > n, so step 1 would
+-- refuse them anyway.
+abbrev pub der_integer : List ℕ → Option (ℕ × List ℕ)
+der_integer l =
+    let len = get_or l 1 0 in
+    let body = drop 2 l in
+    let first = get_or body 0 0 in
+    cond (leb 2 (length l) && eqb (get_or l 0 0) 2 && leb 1 len && leb len 33 && leb len (length body)
+          && ltb first 128 && not (eqb first 0 && leb 2 len && ltb (get_or body 1 0) 128))
+        (Some (be_num (take len body), drop len body)) None
+
+-- Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }: tag 30, a one-byte length below 128 that is
+-- exactly the rest of the input, then the two INTEGERs and nothing after them.
+abbrev pub der_second : ℕ → Option (ℕ × List ℕ) → Option (ℕ × ℕ)
+der_second r None = None
+der_second r (Some sv) = cond (eqb (length sv.1) 0) (Some (r, sv.0)) None
+
+abbrev pub der_first : Option (ℕ × List ℕ) → Option (ℕ × ℕ)
+der_first None = None
+der_first (Some rv) = der_second rv.0 (der_integer rv.1)
+
+abbrev pub parse_der : List ℕ → Option (ℕ × ℕ)
+parse_der sig =
+    cond (leb 2 (length sig) && eqb (get_or sig 0 0) 48 && ltb (get_or sig 1 0) 128
+          && eqb (get_or sig 1 0) (length sig - 2))
+        (der_first (der_integer (drop 2 sig))) None
+
+-- Steps 6 to 8, from R1.
+abbrev pub check_r : ℕ → Point → Bool
+check_r r None = false
+check_r r (Some R1) = eqb (R1.0 % N) r
+
+-- Steps 1 to 8, for a valid public key q.
+unfoldable pub verify_rs : ℕ × ℕ → List ℕ → ℕ → ℕ → Bool
+verify_rs q message r s =
+    cond (leb 1 r && ltb r N && leb 1 s && ltb s N)
+        (let e = be_num (sha256 message) in
+         let w = ninv s in
+         let u = (e * w) % N in
+         let v = (r * w) % N in
+         check_r r (add (mul u G) (mul v (Some q))))
+        false
+
+abbrev pub verify_parsed : Option (ℕ × ℕ) → List ℕ → Option (ℕ × ℕ) → Bool
+verify_parsed None message sig = false
+verify_parsed (Some q) message None = false
+verify_parsed (Some q) message (Some rs) = verify_rs q message rs.0 rs.1
+
+-- The two entry points: the signature as r ‖ s, or DER-encoded.
+abbrev pub verify_raw : List ℕ → List ℕ → List ℕ → Bool
+verify_raw key message sig = verify_parsed (parse_public_key key) message (parse_raw sig)
+
+abbrev pub verify_der : List ℕ → List ℕ → List ℕ → Bool
+verify_der key message sig = verify_parsed (parse_public_key key) message (parse_der sig)
