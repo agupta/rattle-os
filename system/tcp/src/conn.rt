@@ -5,7 +5,7 @@ use crate::seq::{seq_add, seq_diff};
 use crate::{Conn, Event, Segment, State, Tcb, TcpHeader};
 
 /// The receive window we announce.
-pub const RCV_WND: u16 = 8192;
+pub const RCV_WND: u16 = 16384;
 /// The most data we put in one segment.
 pub const SEND_MSS: u32 = 536;
 
@@ -581,18 +581,18 @@ fn in_order(t: &Tcb, h: &TcpHeader, p: &[u8]) -> bool
 fn acceptable(t: &Tcb, h: &TcpHeader, p: &[u8]) -> bool
     ensures { result ≡ specs.acceptable t.now h.now p.now }
 {
-    in_order(t, h, p) || ahead(t, h) < 8192
+    in_order(t, h, p) || ahead(t, h) < 16384
 }
 
 fn deliver(t: &Tcb, h: &TcpHeader, p: &[u8]) -> Vec<u8>
     ensures value { result ≡ specs.deliver t.now h.now p.now }
-    ensures small { length result ≤ 8192 }
+    ensures small { length result ≤ 16384 }
 {
     if receives(t.state) && in_order(t, h, p) {
         let b = behind(t, h) as usize;
         let start = if b < p.len() { b } else { p.len() };
         let rest = p.len() - start;
-        let n = if rest < 8192 { rest } else { 8192 };
+        let n = if rest < 16384 { rest } else { 16384 };
         slice_of(p, start, n)
     } else {
         Vec::new()
@@ -787,6 +787,171 @@ fn transition(t: Tcb, buf: Vec<u8>, ev: Event, out: &mut Vec<Segment>) -> (Tcb, 
 
 // ---- Around the machine: more segments, fast retransmit, the timers
 
+// ---- The reassembly queue
+
+/// At most this many segments wait in the reassembly queue.
+pub const RQ_MAX: usize = 16;
+
+fn copy_bytes(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ p.now }
+{
+    let mut v = Vec::new();
+    v.extend_from_bytes(p);
+    v
+}
+
+fn copy_header(h: &TcpHeader) -> TcpHeader
+    ensures { result ≡ h.now }
+{
+    TcpHeader { src_port: h.src_port, dst_port: h.dst_port, seq: h.seq, ack: h.ack, flags: h.flags, window: h.window }
+}
+
+fn copy_seg(s: &Segment) -> Segment
+    ensures { result ≡ s.now }
+{
+    Segment { header: copy_header(&s.header), payload: copy_bytes(&s.payload) }
+}
+
+/// The event's segment, copied (`specs.held`).
+fn held(ev: &Event) -> Option<Segment>
+    ensures { result ≡ specs.held ev.now }
+{
+    match ev {
+        Event::Segment(h, p) => Some(Segment { header: copy_header(h), payload: copy_bytes(p) }),
+        _ => None,
+    }
+}
+
+fn keeps(u: &Tcb, q: &[Segment], s: &Segment) -> bool
+    ensures { result ≡ specs.keeps u.now q.now (Some s.now) }
+{
+    let a = ahead(u, &s.header);
+    receives(u.state) && ports_match(u, &s.header)
+        && !(has_syn(&s.header) || has_rst(&s.header) || has_fin(&s.header))
+        && 0 < s.payload.len() && 0 < a && a < 16384 && q.len() < RQ_MAX
+}
+
+/// The queue with the event's segment added, if it is kept (`specs.enqueue`).
+fn enqueue(u: &Tcb, q: &mut Vec<Segment>, hs: Option<Segment>)
+    ensures { q.new ≡ cond (specs.keeps u.now q.old hs) (specs.push_held q.old hs) q.old }
+{
+    match hs {
+        Some(s) => {
+            if keeps(u, q, &s) {
+                q.push(s);
+            }
+        }
+        None => {}
+    }
+}
+
+fn with_nxt(t: &Tcb, nxt: u32) -> Tcb
+    ensures { result ≡ record t.now { nxt = nxt } }
+{
+    Tcb {
+        state: t.state,
+        local_port: t.local_port,
+        remote_port: t.remote_port,
+        iss: t.iss,
+        una: t.una,
+        wnd: t.wnd,
+        flight: t.flight,
+        fin_sent: t.fin_sent,
+        irs: t.irs,
+        nxt,
+        timer: t.timer,
+        rto: t.rto,
+        dupacks: t.dupacks,
+    }
+}
+
+/// One queued segment, as a pass takes it (`specs.one`): delivered if RCV.NXT reached it and
+/// its bytes fit in `left`; kept if it is still ahead in the window; else dropped.
+fn absorb_one(left: u32, u: &Tcb, s: &Segment, kept: &mut Vec<Segment>, got: &mut Vec<u8>) -> (u32, Tcb)
+    ensures { result ≡ ((specs.one left u.now s.now).0, (specs.one left u.now s.now).1) }
+    ensures kept { kept.new ≡ kept.old ++ (specs.one left u.now s.now).2 }
+    ensures got { got.new ≡ got.old ++ (specs.one left u.now s.now).3 }
+{
+    if !has_syn(&s.header) && in_order(u, &s.header, &s.payload) {
+        let g = deliver(u, &s.header, &s.payload);
+        if g.len() <= left as usize {
+            got.extend_from_bytes(&g);
+            return (left - g.len() as u32, with_nxt(u, seq_add(u.nxt, g.len() as u32)));
+        }
+        return (left, *u);
+    }
+    if ahead(u, &s.header) < 16384 {
+        kept.push(copy_seg(s));
+    }
+    (left, *u)
+}
+
+/// One pass over the queue (`specs.absorb`): queued segments that RCV.NXT has reached are
+/// delivered while they fit in `m` bytes, and leave the queue; those behind it are dropped.
+fn absorb(m: u32, t: Tcb, q: &[Segment]) -> (Tcb, Vec<Segment>, Vec<u8>)
+    ensures { result ≡ specs.absorb m t q.now }
+{
+    let mut u = t;
+    let mut left = m;
+    let mut kept: Vec<Segment> = Vec::new();
+    let mut got: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < q.len() {
+        let (l2, u2) = absorb_one(left, &u, &q[i], &mut kept, &mut got);
+        left = l2;
+        u = u2;
+        i += 1;
+    }
+    (u, kept, got)
+}
+
+/// Passes over the queue, at most 16, while they deliver something (`specs.drain`).
+fn drain(m: u32, t: Tcb, q: Vec<Segment>) -> (Tcb, Vec<Segment>, Vec<u8>)
+    ensures { result ≡ specs.drain specs.rq_max m t q }
+{
+    let mut u = t;
+    let mut left = m;
+    let mut cur = q;
+    let mut got: Vec<u8> = Vec::new();
+    let mut n: usize = 0;
+    while n < 16 {
+        let (u2, k2, g2) = absorb(left, u, &cur);
+        if g2.len() == 0 {
+            return (u2, k2, got);
+        }
+        let gl = g2.len();
+        left = if gl < left as usize { left - gl as u32 } else { 0 };
+        got.extend_from_bytes(&g2);
+        u = u2;
+        cur = k2;
+        n += 1;
+    }
+    (u, cur, got)
+}
+
+fn budget(t: &Tcb, u: &Tcb) -> u32
+    ensures { result ≡ specs.budget t.now u.now }
+{
+    let d = seq_diff(u.nxt, t.nxt);
+    if d < 16384 { 16384 - d } else { 0 }
+}
+
+/// The machine's segments, onto `out`: as they are, or acknowledging `n` instead when the queue
+/// moved RCV.NXT (`specs.reacks`).
+fn put_segs(moved: bool, n: u32, segs: &[Segment], out: &mut Vec<Segment>)
+    ensures { out.new ≡ out.old ++ cond moved (specs.reacks n segs.now) segs.now }
+{
+    let mut i: usize = 0;
+    while i < segs.len() {
+        let mut s = copy_seg(&segs[i]);
+        if moved {
+            s.header.ack = n;
+        }
+        out.push(s);
+        i += 1;
+    }
+}
+
 /// 2MSL, in ticks.
 pub const TIME_WAIT_TICKS: u32 = 300;
 /// The retransmission timeout's floor and ceiling, in ticks.
@@ -957,6 +1122,7 @@ impl Conn {
     pub fn new(local_port: u16, remote_port: u16, iss: u32) -> Conn
         ensures { result.tcb ≡ specs.fresh local_port remote_port iss }
         ensures empty { result.buf ≡ [] }
+        ensures queue { result.rq ≡ [] }
         // The invariants of `step` hold at the start: nothing delivered, nothing queued.
         ensures starts {
             (S : List ℕ) → (isn : ℕ) → specs.RecvInv S isn result.tcb [] × specs.SendInv [] result.tcb result.buf
@@ -979,6 +1145,7 @@ impl Conn {
                 dupacks: 0,
             },
             buf: Vec::new(),
+            rq: Vec::new(),
         }
     }
 }
@@ -989,10 +1156,18 @@ pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
     // The code is the spec: the machine's step (`specs.step`), then the timers (`specs.arm`).
     ensures spec { specs.DidConn (specs.conn_step conn.old ev) conn.new out.old out.new result }
     // In order, exactly once: against a peer that sends the stream S from ISN isn, if the bytes
-    // delivered so far, D, keep the invariant, then so do D and these bytes.
+    // delivered so far, D, keep the invariant (RCV.NXT; every queued segment agrees with S at
+    // its position), then so do D and these bytes.
     ensures in_order {
         (S : List ℕ) → (isn : ℕ) → (D : List ℕ) → isn < 4294967296 → length S < 2147483648
-        → specs.HonestEvent S isn ev → specs.RecvInv S isn conn.old.tcb D
+        → specs.HonestEvent S isn ev → specs.ConnRecvInv S isn conn.old D
+        → specs.ConnRecvInv S isn conn.new (D ++ result)
+    }
+    // The same, from a connection with nothing queued (as every connection was before the
+    // reassembly queue): tcp's RecvInv alone carries over.
+    ensures in_order_empty {
+        (S : List ℕ) → (isn : ℕ) → (D : List ℕ) → isn < 4294967296 → length S < 2147483648
+        → specs.HonestEvent S isn ev → conn.old.rq ≡ [] → specs.RecvInv S isn conn.old.tcb D
         → specs.RecvInv S isn conn.new.tcb (D ++ result)
     }
     // Nothing sent is forgotten: if A, every byte queued so far, keeps the invariant with the send
@@ -1027,13 +1202,16 @@ pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
         → conn.new.tcb.state ≡ types.Ended
     }
     // Not vacuous: in ESTABLISHED, an ACK-only segment at exactly RCV.NXT that acknowledges nothing
-    // new, with data that fits the window, is delivered whole; at least one segment is sent and
-    // every segment sent acknowledges it; exactly one when nothing was waiting to be sent.
+    // new, with data that fits the window, is delivered whole, followed by whatever the queue then
+    // gives (nothing if it was empty), and RCV.NXT moves past all of it; at least one segment is
+    // sent and every segment sent acknowledges the new RCV.NXT; exactly one when nothing was
+    // waiting to be sent.
     ensures progress {
         (h : types.TcpHeader) → (p : List ℕ) → ev ≡ types.Segment h p → conn.old.tcb.state ≡ types.Established
         → specs.ports_match conn.old.tcb h ≡ true → h.flags ≡ 16 → h.ack ≡ conn.old.tcb.una
-        → h.seq ≡ conn.old.tcb.nxt → 0 < length p → length p ≤ 8192
-        → (result ≡ p) × (conn.new.tcb.nxt ≡ specs.seq_add conn.old.tcb.nxt (length p))
+        → h.seq ≡ conn.old.tcb.nxt → 0 < length p → length p ≤ 16384
+        → ((rest : List ℕ) × (result ≡ p ++ rest) × (conn.old.rq ≡ [] → rest ≡ []))
+          × (conn.new.tcb.nxt ≡ specs.seq_add conn.old.tcb.nxt (length result))
           × (length out.old < length out.new)
           × specs.Each (λ x. (specs.has_ack x.header ≡ true) × (x.header.ack ≡ conn.new.tcb.nxt))
                 (drop (length out.old) out.new)
@@ -1051,27 +1229,37 @@ pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
         × (specs.is_dup conn.old.tcb ev ≡ false → conn.new.tcb.una ≢ conn.old.tcb.una → conn.new.tcb.dupacks ≡ 0)
     }
     // Fast retransmit (RFC 5681 3.2): the third duplicate ACK in a row sends the oldest
-    // unacknowledged data again, right after what the machine sends.
+    // unacknowledged data again, right after the machine's segments.
     ensures fast_retransmit {
         specs.is_dup conn.old.tcb ev ≡ true → conn.old.tcb.dupacks ≡ 2
         → specs.sends_data (specs.step conn.old.tcb conn.old.buf ev).0.state ≡ true
         → 0 < (specs.step conn.old.tcb conn.old.buf ev).0.flight
-        → (rest : List types.Segment-Type)
+        → (pre : List types.Segment-Type) × (length pre ≡ length (specs.step conn.old.tcb conn.old.buf ev).2)
+          × (rest : List types.Segment-Type)
           × (drop (length out.old) out.new
-             ≡ (specs.step conn.old.tcb conn.old.buf ev).2
-               ++ (specs.data_seg (specs.step conn.old.tcb conn.old.buf ev).0 conn.new.tcb.una
-                     (take (specs.resend_size (specs.step conn.old.tcb conn.old.buf ev).0 conn.new.buf) conn.new.buf)
-                   ∷ rest))
+             ≡ pre ++ (specs.data_seg conn.new.tcb conn.new.tcb.una
+                         (take (specs.resend_size (specs.step conn.old.tcb conn.old.buf ev).0 conn.new.buf) conn.new.buf)
+                       ∷ rest))
     }
+    // The reassembly queue holds at most 16 segments.
+    ensures queue_bound { length conn.old.rq ≤ 16 → length conn.new.rq ≤ 16 }
 {
     let t = conn.tcb;
     let tick = is_tick(&ev);
     let dup = is_dup(&t, &ev);
+    let hs = held(&ev);
     let buf = core::mem::replace(&mut conn.buf, Vec::new());
-    let (s, b, got) = transition(t, buf, ev, out);
-    fast_rtx(&t, dup, &s, &b, out);
-    let u = push_all(s, &b, out);
+    let mut q = core::mem::replace(&mut conn.rq, Vec::new());
+    let mut segs: Vec<Segment> = Vec::new();
+    let (s, b, mut got) = transition(t, buf, ev, &mut segs);
+    enqueue(&s, &mut q, hs);
+    let (d, q2, dg) = drain(budget(&t, &s), s, q);
+    put_segs(dg.len() != 0, d.nxt, &segs, out);
+    got.extend_from_bytes(&dg);
+    fast_rtx(&t, dup, &d, &b, out);
+    let u = push_all(d, &b, out);
     conn.tcb = arm(&t, tick, dup, &u);
     conn.buf = b;
+    conn.rq = q2;
     got
 }

@@ -1,0 +1,369 @@
+-- The reassembly queue: what `absorb` and `drain` change, and that they keep the invariant.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-take, length-append
+from Rattle.net.specs.Lemmas.Shapes use bool-cases, true-false
+from Rattle.tcp.types use
+    TcpHeader, Tcb, State, Event, Segment, Segment-Type, Conn
+from Rattle.tcp.specs.Seq use seq_add, seq_diff
+from Rattle.tcp.specs.Conn use
+    absorb, one, drain, enqueue, keeps, held, push_held, reack, reacks, deliver, in_order, ahead, has_syn, has_ack,
+    receives, rcv_wnd, rq_max
+from Rattle.tcp.specs.Props use Each, HeaderOk, Honest, RecvInv, WellFormed
+from Rattle.tcp.specs.Lemmas.Recv use deliver-in-order, deliver-not-receiving, receives-classes, recv-synced, recv-update
+from Rattle.tcp.specs.Lemmas.Send use Out
+
+-- ---- Lists of segments
+
+pub each-app : (P : Segment-Type → Type 0) (a b : List Segment-Type) → Each P a → Each P b → Each P (a ++ b)
+each-app P [] b ea eb = eb
+each-app P (s ∷ rest) b ea eb = (ea.0, each-app P rest b ea.1 eb)
+
+-- Each segment of a list given by its items, as the ranges of a vector state them.
+pub each-items : (P : Segment-Type → Type 0) (l : List Segment-Type)
+    → ((k : ℕ) (s : Segment-Type) → get_elem? l k ≡ Some s → P s) → Each P l
+each-items P [] f = tt
+each-items P (s ∷ rest) f = (f 0 s refl, each-items P rest (λ k x e. f (suc k) x e))
+
+-- ---- Only RCV.NXT changes
+
+abbrev pub NxtOnly : Tcb → Tcb → Type 0
+NxtOnly t u = u ≡ record t { nxt = u.nxt }
+
+pub absorb-only : (m : ℕ) (t : Tcb) (q : List Segment-Type) → NxtOnly t (absorb m t q).0
+absorb-only m t [] = refl
+absorb-only m t (s ∷ rest) =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦
+              let t1 = record t { nxt = seq_add t.nxt (length (deliver t h p)) } in
+              rw (a, b) (absorb-only (m - length (deliver t h p)) t1 rest)
+          | inr b ↦ rw (a, b) (absorb-only m t rest)
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) (absorb-only m t rest)
+          | inr b ↦ rw (a, b) (absorb-only m t rest)
+        ]
+    ]
+
+-- At most m bytes are delivered.
+pub absorb-len : (m : ℕ) (t : Tcb) (q : List Segment-Type) → length (absorb m t q).2 ≤ m
+absorb-len m t [] = omega
+absorb-len m t (s ∷ rest) =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦
+              let g = deliver t h p in
+              let t1 = record t { nxt = seq_add t.nxt (length g) } in
+              let ih = absorb-len (m - length g) t1 rest in
+              let gl : length g ≤ m = grind (b) in
+              rw (a, b) (omega (length-append g (absorb (m - length g) t1 rest).2, ih, gl))
+          | inr b ↦ rw (a, b) (absorb-len m t rest)
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) (absorb-len m t rest)
+          | inr b ↦ rw (a, b) (absorb-len m t rest)
+        ]
+    ]
+
+-- RCV.NXT moves by exactly the bytes delivered.
+pub absorb-nxt : (m : ℕ) (t : Tcb) (q : List Segment-Type) → t.nxt < 4294967296
+    → (absorb m t q).0.nxt ≡ seq_add t.nxt (length (absorb m t q).2)
+absorb-nxt m t [] small = omega (small)
+absorb-nxt m t (s ∷ rest) small =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦
+              let g = deliver t h p in
+              let t1 = record t { nxt = seq_add t.nxt (length g) } in
+              let r = absorb (m - length g) t1 rest in
+              let ih : r.0.nxt ≡ seq_add t1.nxt (length r.2) = absorb-nxt (m - length g) t1 rest (omega) in
+              let la = length-append g r.2 in
+              rw (a, b) (omega (ih, la, small))
+          | inr b ↦ rw (a, b) (absorb-nxt m t rest small)
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) (absorb-nxt m t rest small)
+          | inr b ↦ rw (a, b) (absorb-nxt m t rest small)
+        ]
+    ]
+
+-- The queue left is part of the queue: what holds of every segment of it still does.
+pub absorb-sub : (P : Segment-Type → Type 0) (m : ℕ) (t : Tcb) (q : List Segment-Type) → Each P q
+    → Each P (absorb m t q).1
+absorb-sub P m t [] e = tt
+absorb-sub P m t (s ∷ rest) e =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦
+              let t1 = record t { nxt = seq_add t.nxt (length (deliver t h p)) } in
+              rw (a, b) (absorb-sub P (m - length (deliver t h p)) t1 rest e.1)
+          | inr b ↦ rw (a, b) (absorb-sub P m t rest e.1)
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) (e.0, absorb-sub P m t rest e.1)
+          | inr b ↦ rw (a, b) (absorb-sub P m t rest e.1)
+        ]
+    ]
+
+abbrev pub QHonest : List ℕ → ℕ → Segment-Type → Type 0
+QHonest S isn s = Honest S isn s.header s.payload
+
+abbrev pub QOk : Segment-Type → Type 0
+QOk s = HeaderOk s.header
+
+-- RCV.NXT taken mod 2^32 again: where the invariant fixes it, it is below 2^32 already.
+pub recv-mod : (S : List ℕ) (isn : ℕ) (t : Tcb) (D : List ℕ) → RecvInv S isn t D
+    → RecvInv S isn (record t { nxt = seq_add t.nxt 0 }) D
+recv-mod S isn t D inv =
+    (inv.0, inv.1, λ sy. omega (inv.2 sy), λ af. let f = inv.3 af in (f.0, omega (f.1)))
+
+-- In order, exactly once, through one pass: from honest queued segments, the bytes delivered are
+-- the stream's next ones.
+pub absorb-recv : (S : List ℕ) (isn : ℕ) (m : ℕ) (t : Tcb) (q : List Segment-Type) (D : List ℕ)
+    → isn < 4294967296 → length S < 2147483648
+    → RecvInv S isn t D → Each (QHonest S isn) q → Each QOk q
+    → RecvInv S isn (absorb m t q).0 (D ++ (absorb m t q).2)
+absorb-recv S isn m t [] D small long inv hq oq = rw (append-nil D) (recv-update S isn t (record t { nxt = t.nxt }) D D inv refl refl refl)
+absorb-recv S isn m t (s ∷ rest) D small long inv hq oq =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦
+              let g = deliver t h p in
+              let t1 = record t { nxt = seq_add t.nxt (length g) } in
+              let nosyn : has_syn h ≡ false = grind (a) in
+              let inv1 : RecvInv S isn t1 (D ++ g) = elim (bool-cases (receives t.state)) [
+                | inr nr ↦
+                    let dn = deliver-not-receiving t h p nr in
+                    let gl : length g ≡ 0 = ap length dn.0 in
+                    subst (λ l. RecvInv S isn t1 l) (sym (ap (λ l. D ++ l) dn.0 ∙ append-nil D))
+                        (subst (λ n. RecvInv S isn (record t { nxt = seq_add t.nxt n }) D) (sym gl) (recv-mod S isn t D inv))
+                | inl rcv ↦
+                    let cl = receives-classes t.state rcv in
+                    let nx : t.nxt ≡ seq_add isn (1 + length D) = inv.2 cl.0 in
+                    let di = deliver-in-order S isn t h p D oq.0 small long rcv nosyn hq.0 inv.0 nx in
+                    let len : length (D ++ g) ≡ length D + length g = length-append D g in
+                    recv-synced S isn t1 (D ++ g) (di.0 ∙ ap (λ k. take k S) (sym len)) cl.0 cl.1 cl.2
+                        (omega (nx, len))
+              ] in
+              let r = absorb (m - length g) t1 rest in
+              let ih = absorb-recv S isn (m - length g) t1 rest (D ++ g) small long inv1 hq.1 oq.1 in
+              rw (a, b) (subst (λ l. RecvInv S isn r.0 l) (append_assoc D g r.2) ih)
+          | inr b ↦ rw (a, b) (absorb-recv S isn m t rest D small long inv hq.1 oq.1)
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) (absorb-recv S isn m t rest D small long inv hq.1 oq.1)
+          | inr b ↦ rw (a, b) (absorb-recv S isn m t rest D small long inv hq.1 oq.1)
+        ]
+    ]
+
+-- ---- `drain`: passes of `absorb`
+
+pub drain-only : (n m : ℕ) (t : Tcb) (q : List Segment-Type) → NxtOnly t (drain n m t q).0
+drain-only zero m t q = refl
+drain-only (suc n) m t q =
+    let A = absorb m t q in
+    elim (bool-cases (eqb (length A.2) 0)) [
+      | inl a ↦ rw a (absorb-only m t q)
+      | inr a ↦
+          let D = drain n (m - length A.2) A.0 A.1 in
+          rw a (subst (λ x. D.0 ≡ record x { nxt = D.0.nxt }) (absorb-only m t q) (drain-only n (m - length A.2) A.0 A.1))
+    ]
+
+pub drain-len : (n m : ℕ) (t : Tcb) (q : List Segment-Type) → length (drain n m t q).2 ≤ m
+drain-len zero m t q = omega
+drain-len (suc n) m t q =
+    let A = absorb m t q in
+    elim (bool-cases (eqb (length A.2) 0)) [
+      | inl a ↦ rw a (absorb-len m t q)
+      | inr a ↦
+          let D = drain n (m - length A.2) A.0 A.1 in
+          rw a (omega (length-append A.2 D.2, absorb-len m t q, drain-len n (m - length A.2) A.0 A.1))
+    ]
+
+pub drain-nxt : (n m : ℕ) (t : Tcb) (q : List Segment-Type) → t.nxt < 4294967296
+    → (drain n m t q).0.nxt ≡ seq_add t.nxt (length (drain n m t q).2)
+drain-nxt zero m t q small = omega (small)
+drain-nxt (suc n) m t q small =
+    let A = absorb m t q in
+    let an : A.0.nxt ≡ seq_add t.nxt (length A.2) = absorb-nxt m t q small in
+    elim (bool-cases (eqb (length A.2) 0)) [
+      | inl a ↦ rw a an
+      | inr a ↦
+          let D = drain n (m - length A.2) A.0 A.1 in
+          let ih : D.0.nxt ≡ seq_add A.0.nxt (length D.2) = drain-nxt n (m - length A.2) A.0 A.1 (omega (an)) in
+          rw a (omega (ih, an, length-append A.2 D.2, small))
+    ]
+
+pub drain-sub : (P : Segment-Type → Type 0) (n m : ℕ) (t : Tcb) (q : List Segment-Type) → Each P q
+    → Each P (drain n m t q).1
+drain-sub P zero m t q e = e
+drain-sub P (suc n) m t q e =
+    let A = absorb m t q in
+    elim (bool-cases (eqb (length A.2) 0)) [
+      | inl a ↦ rw a (absorb-sub P m t q e)
+      | inr a ↦ rw a (drain-sub P n (m - length A.2) A.0 A.1 (absorb-sub P m t q e))
+    ]
+
+pub drain-recv : (S : List ℕ) (isn : ℕ) (n m : ℕ) (t : Tcb) (q : List Segment-Type) (D : List ℕ)
+    → isn < 4294967296 → length S < 2147483648
+    → RecvInv S isn t D → Each (QHonest S isn) q → Each QOk q
+    → RecvInv S isn (drain n m t q).0 (D ++ (drain n m t q).2)
+drain-recv S isn zero m t q D small long inv hq oq = rw (append-nil D) inv
+drain-recv S isn (suc n) m t q D small long inv hq oq =
+    let A = absorb m t q in
+    let i1 = absorb-recv S isn m t q D small long inv hq oq in
+    elim (bool-cases (eqb (length A.2) 0)) [
+      | inl a ↦ rw a i1
+      | inr a ↦
+          let E = drain n (m - length A.2) A.0 A.1 in
+          let ih = drain-recv S isn n (m - length A.2) A.0 A.1 (D ++ A.2) small long i1
+                       (absorb-sub (QHonest S isn) m t q hq) (absorb-sub QOk m t q oq) in
+          rw a (subst (λ l. RecvInv S isn E.0 l) (append_assoc D A.2 E.2) ih)
+    ]
+
+-- ---- `enqueue`
+
+pub enqueue-each : (P : Segment-Type → Type 0) (u : Tcb) (q : List Segment-Type) (ev : Event) → Each P q
+    → ((s : Segment-Type) → held ev ≡ Some s → P s) → Each P (enqueue u q ev)
+enqueue-each P u q ev e f = elim (bool-cases (keeps u q (held ev))) [
+  | inr a ↦ rw a e
+  | inl a ↦
+      let ph : Each P (push_held q (held ev)) =
+          elim (held ev) as (λ o. held ev ≡ o → Each P (push_held q o)) [
+            | None ↦ λ _. e
+            | Some s ↦ λ z. each-app P q [ s ] e (f s z, tt)
+          ] refl in
+      rw a ph
+]
+
+-- ---- The machine's segments, acknowledging the new RCV.NXT
+
+pub reacks-length : (n : ℕ) (l : List Segment-Type) → length (reacks n l) ≡ length l
+reacks-length n [] = refl
+reacks-length n (s ∷ rest) = ap suc (reacks-length n rest)
+
+-- A segment sent before the queue moved RCV.NXT, with its ACK field set to the new RCV.NXT:
+-- still honest, and well formed for the new control block (which differs only in RCV.NXT).
+pub out-reack : (A : List ℕ) (iss : ℕ) (u v : Tcb) (s : Segment-Type) → NxtOnly u v
+    → Out A iss u s → Out A iss v (reack v.nxt s)
+out-reack A iss u v s vo o =
+    let w = o.1 in
+    let w' : WellFormed (record u { nxt = v.nxt }) (reack v.nxt s) = (w.0, w.1, w.2, w.3, λ _. refl, w.5) in
+    (o.0, subst (λ x. WellFormed x (reack v.nxt s)) (sym vo) w')
+
+pub out-same : (A : List ℕ) (iss : ℕ) (u v : Tcb) (s : Segment-Type) → NxtOnly u v → v.nxt ≡ u.nxt
+    → Out A iss u s → Out A iss v s
+out-same A iss u v s vo e o =
+    let w = o.1 in
+    let w' : WellFormed (record u { nxt = v.nxt }) s = (w.0, w.1, w.2, w.3, λ z. w.4 z ∙ sym e, w.5) in
+    (o.0, subst (λ x. WellFormed x s) (sym vo) w')
+
+pub reacks-out : (A : List ℕ) (iss : ℕ) (u v : Tcb) (l : List Segment-Type) → NxtOnly u v
+    → Each (Out A iss u) l → Each (Out A iss v) (reacks v.nxt l)
+reacks-out A iss u v [] vo e = tt
+reacks-out A iss u v (s ∷ rest) vo e = (out-reack A iss u v s vo e.0, reacks-out A iss u v rest vo e.1)
+
+pub reacks-acks : (n : ℕ) (l : List Segment-Type) → Each (λ s. has_ack s.header ≡ true) l
+    → Each (λ s. (has_ack s.header ≡ true) × (s.header.ack ≡ n)) (reacks n l)
+reacks-acks n [] e = tt
+reacks-acks n (s ∷ rest) e = ((e.0, refl), reacks-acks n rest e.1)
+
+-- `absorb` takes the queue one segment at a time (`one`).
+pub absorb-one : (m : ℕ) (t : Tcb) (s : Segment-Type) (rest : List Segment-Type)
+    → absorb m t (s ∷ rest)
+      ≡ ((absorb (one m t s).0 (one m t s).1 rest).0, (one m t s).2 ++ (absorb (one m t s).0 (one m t s).1 rest).1,
+         (one m t s).3 ++ (absorb (one m t s).0 (one m t s).1 rest).2)
+absorb-one m t s rest =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦ rw (a, b) refl
+          | inr b ↦ rw (a, b) refl
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) refl
+          | inr b ↦ rw (a, b) refl
+        ]
+    ]
+
+pub drain-step : (k m : ℕ) (t : Tcb) (q : List Segment-Type) → 0 < k
+    → drain k m t q
+      ≡ cond (eqb (length (absorb m t q).2) 0) (absorb m t q)
+          ((drain (k - 1) (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).0,
+           (drain (k - 1) (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).1,
+           (absorb m t q).2 ++ (drain (k - 1) (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).2)
+drain-step zero m t q z = absurd (omega (z))
+drain-step (suc j) m t q z = rw (let e : suc j - 1 ≡ j = omega in e) refl
+
+pub nil-of-len : (l : List ℕ) → length l ≡ 0 → l ≡ []
+nil-of-len [] _ = refl
+nil-of-len (_ ∷ _) e = absurd (omega (e))
+
+-- ---- The queue stays bounded
+
+pub absorb-shrinks : (m : ℕ) (t : Tcb) (q : List Segment-Type) → length (absorb m t q).1 ≤ length q
+absorb-shrinks m t [] = omega
+absorb-shrinks m t (s ∷ rest) =
+    let h = s.header in
+    let p = s.payload in
+    elim (bool-cases (not (has_syn h) && in_order t h p)) [
+      | inl a ↦ elim (bool-cases (leb (length (deliver t h p)) m)) [
+          | inl b ↦
+              let t1 = record t { nxt = seq_add t.nxt (length (deliver t h p)) } in
+              rw (a, b) (omega (absorb-shrinks (m - length (deliver t h p)) t1 rest))
+          | inr b ↦ rw (a, b) (omega (absorb-shrinks m t rest))
+        ]
+      | inr a ↦ elim (bool-cases (ltb (ahead t h) rcv_wnd)) [
+          | inl b ↦ rw (a, b) (omega (absorb-shrinks m t rest))
+          | inr b ↦ rw (a, b) (omega (absorb-shrinks m t rest))
+        ]
+    ]
+
+pub drain-shrinks : (n m : ℕ) (t : Tcb) (q : List Segment-Type) → length (drain n m t q).1 ≤ length q
+drain-shrinks zero m t q = omega
+drain-shrinks (suc n) m t q =
+    let A = absorb m t q in
+    elim (bool-cases (eqb (length A.2) 0)) [
+      | inl a ↦ rw a (absorb-shrinks m t q)
+      | inr a ↦ rw a (omega (drain-shrinks n (m - length A.2) A.0 A.1, absorb-shrinks m t q))
+    ]
+
+pub enqueue-bound : (u : Tcb) (q : List Segment-Type) (ev : Event) → length q ≤ rq_max
+    → length (enqueue u q ev) ≤ rq_max
+enqueue-bound u q ev le = elim (bool-cases (keeps u q (held ev))) [
+  | inr a ↦ rw a le
+  | inl a ↦
+      let room : length q < rq_max = elim (held ev) as (λ o. keeps u q o ≡ true → length q < rq_max) [
+        | None ↦ λ z. absurd (true-false false z refl)
+        | Some s ↦ λ z. grind (z)
+      ] a in
+      let ph : length (push_held q (held ev)) ≤ length q + 1 = elim (held ev) as (λ o. length (push_held q o) ≤ length q + 1) [
+        | None ↦ omega
+        | Some s ↦ omega (length-append q [ s ])
+      ] in
+      rw a (omega (room, ph))
+]

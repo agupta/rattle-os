@@ -21,16 +21,19 @@ from Rattle.tcp.types use
     Segment-Type, Conn
 from Rattle.tcp.specs.Seq use seq_add, seq_diff
 from Rattle.tcp.specs.Conn use
-    Run, arm, bit, burst, expired, in_flight, backoff, fired, new_rto, new_dups, acked_new, conn_step, data_seg, ends, fast_rtx, fin_out, fin_seg, fin_wanted, has_ack, is_dup,
+    Step, Run, arm, bit, burst, budget, drain, enqueue, keeps, held, reack, reacks, rq_max, ahead, expired, in_flight, backoff, fired, new_rto, new_dups, acked_new, conn_step, data_seg, ends, fast_rtx, fin_out, fin_seg, fin_wanted, has_ack, is_dup,
     is_tick, is_time_wait, new_timer, next_size, ports_match, push, push_all, rcv_wnd, resend_size, seg_len,
-    sends_data, snd_nxt, step, syn_out, time_wait_ticks, unsent
+    sends_data, snd_nxt, step, syn_out, time_wait_ticks, unsent, send_mss
 from Rattle.tcp.specs.Props use
-    AckForward, Each, EventOk, HeaderOk, Honest, HonestEvent, RecvInv, SendInv, TcbOk, WellFormed, queued,
+    ConnRecvInv, AckForward, Each, EventOk, HeaderOk, Honest, HonestEvent, RecvInv, SendInv, TcbOk, WellFormed, queued,
     syn_acked_state
 from Rattle.tcp.specs.Lemmas.Recv use in-order, recv-ended, recv-progress, progress-quiet
 from Rattle.tcp.specs.Lemmas.Send use
     Out, kept, send-ended, send-push-data, send-push-fin, sends-facts, syn-out-acked
 from Rattle.tcp.specs.Lemmas.Shape use push-cases
+from Rattle.tcp.specs.Lemmas.Queue use
+    NxtOnly, QHonest, QOk, drain-only, drain-nxt, drain-len, drain-sub, drain-recv, enqueue-each, out-same, reacks-out,
+    reacks-length, drain-shrinks, enqueue-bound
 
 -- A step of a connection (`conn_step`): the machine's step, then the fast retransmit, more new
 -- segments (`push_all`) and the timers (`arm`). The machine's theorems carry over: `push_all`
@@ -236,29 +239,115 @@ arm-tw t tk dup u st = elim (bool-cases (ends t tk u)) [
       ]
 ]
 
+-- ---- The parts of a connection's step
+
+abbrev pub R : Conn → Event → Step
+R c ev = step c.tcb c.buf ev
+
+abbrev pub Q : Conn → Event → List Segment-Type
+Q c ev = enqueue (R c ev).0 c.rq ev
+
+abbrev pub Dr : Conn → Event → Tcb × List Segment-Type × List ℕ
+Dr c ev = drain rq_max (budget c.tcb (R c ev).0) (R c ev).0 (Q c ev)
+
+abbrev pub Pa : Conn → Event → Tcb × List Segment-Type
+Pa c ev = push_all burst (Dr c ev).0 (R c ev).1
+
+-- The machine's segments as sent: acknowledging the final RCV.NXT if the queue moved it.
+abbrev pub Ms : Conn → Event → List Segment-Type
+Ms c ev = cond (eqb (length (Dr c ev).2) 0) (R c ev).2 (reacks (Dr c ev).0.nxt (R c ev).2)
+
+pub dr-only : (c : Conn) (ev : Event) → NxtOnly (R c ev).0 (Dr c ev).0
+dr-only c ev = drain-only rq_max (budget c.tcb (R c ev).0) (R c ev).0 (Q c ev)
+
+pub dr-nxt : (c : Conn) (ev : Event) → (R c ev).0.nxt < 4294967296
+    → (Dr c ev).0.nxt ≡ seq_add (R c ev).0.nxt (length (Dr c ev).2)
+dr-nxt c ev small = drain-nxt rq_max (budget c.tcb (R c ev).0) (R c ev).0 (Q c ev) small
+
+-- After the queue and `push_all`, the control block differs from the machine's only in RCV.NXT,
+-- the bytes in flight, and whether our FIN is sent.
+pub pa-fields : (c : Conn) (ev : Event)
+    → ((Pa c ev).0.state ≡ (R c ev).0.state) × ((Pa c ev).0.una ≡ (R c ev).0.una)
+      × ((Pa c ev).0.iss ≡ (R c ev).0.iss) × ((Pa c ev).0.nxt ≡ (Dr c ev).0.nxt)
+pa-fields c ev =
+    let sh = push-all-shape burst (Dr c ev).0 (R c ev).1 in
+    let o = dr-only c ev in
+    (ap (λ v. v.state) sh.2 ∙ ap (λ v. v.state) o, ap (λ v. v.una) sh.2 ∙ ap (λ v. v.una) o,
+     ap (λ v. v.iss) sh.2 ∙ ap (λ v. v.iss) o, ap (λ v. v.nxt) sh.2)
+
 pub tick-time-wait : (c : Conn) → c.tcb.state ≡ TimeWait → c.tcb.timer ≤ 1
     → (conn_step c Tick).0.tcb.state ≡ Ended
 tick-time-wait c st le =
     let t = c.tcb in
-    let e0 : step t c.buf Tick ≡ (t, c.buf, [], []) = rw st refl in
+    let e0 : (R c Tick).0 ≡ t = rw st refl in
     let tw : is_time_wait t.state ≡ true = ap is_time_wait st in
-    let pa = push_all burst t c.buf in
-    let sh = push-all-shape burst t c.buf in
-    let pst : pa.0.state ≡ TimeWait = ap (λ v. v.state) sh.2 ∙ st in
-    let en : ends t true pa.0 ≡ true = grind (pst, tw, le) in
-    ap (λ r. (arm t true (is_dup t Tick) (push_all burst r.0 r.1).0).state) e0 ∙ rw en refl
+    let pst : (Pa c Tick).0.state ≡ TimeWait = (pa-fields c Tick).0 ∙ ap (λ v. v.state) e0 ∙ st in
+    let en : ends t true (Pa c Tick).0 ≡ true = grind (pst, tw, le) in
+    let g : (arm t true (is_dup t Tick) (Pa c Tick).0).state ≡ Ended = rw en refl in
+    g
+
+-- ---- Option
+
+pub some-none : (x : Segment-Type) → Some x ≡ None → ⊥
+some-none x z = true-false true refl (ap (λ o. elim o [ | None ↦ false | Some _ ↦ true ]) z)
+
+pub some-none2 : (x : Tcb × Segment-Type) → Some x ≡ None → ⊥
+some-none2 x z = true-false true refl (ap (λ o. elim o [ | None ↦ false | Some _ ↦ true ]) z)
+
+pub some-inj : (x y : Segment-Type) → Some x ≡ Some y → x ≡ y
+some-inj x y z = ap (λ o. elim o [ | None ↦ x | Some w ↦ w ]) z
+
+-- What holds of the event's segment holds of what `held` gives.
+pub held-each : (P : Segment-Type → Type 0) (ev : Event)
+    → ((h : TcpHeader) (p : List ℕ) → ev ≡ Segment h p → P (record { header = h; payload = p }))
+    → (s : Segment-Type) → held ev ≡ Some s → P s
+held-each P Open f s z = absurd (some-none s (sym z))
+held-each P Listen f s z = absurd (some-none s (sym z))
+held-each P (Segment h p) f s z = subst P (some-inj (record { header = h; payload = p }) s z) (f h p refl)
+held-each P (Send b) f s z = absurd (some-none s (sym z))
+held-each P Close f s z = absurd (some-none s (sym z))
+held-each P Tick f s z = absurd (some-none s (sym z))
+
+pub push-none-nxt : (u : Tcb) (buf : List ℕ) (n : ℕ) → push u buf ≡ None → push (record u { nxt = n }) buf ≡ None
+push-none-nxt u buf n e = elim (push-cases u buf) [
+  | inl it ↦ rw (it.1, it.2) refl
+  | inr more ↦ elim more [
+      | inl it ↦ absurd (some-none2 _ (sym it.1 ∙ e))
+      | inr it ↦ absurd (some-none2 _ (sym it.2 ∙ e))
+    ]
+]
 
 -- ---- The theorems, for a connection's step
 
+abbrev pub QInv : List ℕ → ℕ → Segment-Type → Type 0
+QInv S isn s = Honest S isn s.header s.payload × HeaderOk s.header
+
 pub conn-in-order : (S : List ℕ) (isn : ℕ) (c : Conn) (D : List ℕ) (ev : Event)
-    → TcbOk c.tcb → EventOk ev → isn < 4294967296 → length S < 2147483648 → HonestEvent S isn ev
-    → RecvInv S isn c.tcb D → RecvInv S isn (conn_step c ev).0.tcb (D ++ (conn_step c ev).2)
+    → TcbOk c.tcb → EventOk ev
+    → isn < 4294967296 → length S < 2147483648 → HonestEvent S isn ev
+    → ConnRecvInv S isn c D → ConnRecvInv S isn (conn_step c ev).0 (D ++ (conn_step c ev).2)
 conn-in-order S isn c D ev tok eok small long hon inv =
-    let r = step c.tcb c.buf ev in
-    let i1 = in-order S isn c.tcb c.buf D ev tok eok small long hon inv in
-    let sh = push-all-shape burst r.0 r.1 in
-    let i2 : RecvInv S isn (push_all burst r.0 r.1).0 (D ++ r.3) = rw sh.2 i1 in
-    arm-recv S isn c.tcb (is_tick ev) (is_dup c.tcb ev) (push_all burst r.0 r.1).0 (D ++ r.3) i2
+    let r = R c ev in
+    let d = Dr c ev in
+    let i1 = in-order S isn c.tcb c.buf D ev tok eok small long hon inv.0 in
+    let qi : Each (QInv S isn) (Q c ev) =
+        enqueue-each (QInv S isn) r.0 c.rq ev inv.1
+            (held-each (QInv S isn) ev (λ h p e. (subst (HonestEvent S isn) e hon, subst EventOk e eok))) in
+    let hq : Each (QHonest S isn) (Q c ev) = each-map (QInv S isn) (QHonest S isn) (λ s x. x.0) (Q c ev) qi in
+    let oq : Each QOk (Q c ev) = each-map (QInv S isn) QOk (λ s x. x.1) (Q c ev) qi in
+    let i2 = drain-recv S isn rq_max (budget c.tcb r.0) r.0 (Q c ev) (D ++ r.3) small long i1 hq oq in
+    let sh = push-all-shape burst d.0 r.1 in
+    let i3 : RecvInv S isn (Pa c ev).0 ((D ++ r.3) ++ d.2) = rw sh.2 i2 in
+    let i4 = arm-recv S isn c.tcb (is_tick ev) (is_dup c.tcb ev) (Pa c ev).0 ((D ++ r.3) ++ d.2) i3 in
+    (subst (λ l. RecvInv S isn (conn_step c ev).0.tcb l) (append_assoc D r.3 d.2) i4,
+     drain-sub (QInv S isn) rq_max (budget c.tcb r.0) r.0 (Q c ev) qi)
+
+pub conn-in-order-empty : (S : List ℕ) (isn : ℕ) (c : Conn) (D : List ℕ) (ev : Event)
+    → TcbOk c.tcb → EventOk ev
+    → isn < 4294967296 → length S < 2147483648 → HonestEvent S isn ev
+    → c.rq ≡ [] → RecvInv S isn c.tcb D → RecvInv S isn (conn_step c ev).0.tcb (D ++ (conn_step c ev).2)
+conn-in-order-empty S isn c D ev tok eok small long hon e inv =
+    (conn-in-order S isn c D ev tok eok small long hon (inv, subst (Each (QInv S isn)) (sym e) tt)).0
 
 abbrev pub ConnKept : List ℕ → Conn → Run → Type 0
 ConnKept A c r =
@@ -266,62 +355,101 @@ ConnKept A c r =
     × AckForward c.tcb r.0.tcb
 
 pub conn-kept : (A : List ℕ) (c : Conn) (ev : Event) → TcbOk c.tcb → EventOk ev
-    → TcbOk (step c.tcb c.buf ev).0
+    → TcbOk (R c ev).0
     → length (A ++ queued c.tcb ev) < 2147483648 → SendInv A c.tcb c.buf
     → ConnKept (A ++ queued c.tcb ev) c (conn_step c ev)
 conn-kept A c ev tok eok tok1 long inv =
     let t = c.tcb in
     let A' = A ++ queued t ev in
-    let r = step t c.buf ev in
+    let r = R c ev in
+    let d = Dr c ev in
     let tk = is_tick ev in
     let dup = is_dup t ev in
     let k = kept A t c.buf ev tok eok long inv in
-    let pk = push-all-kept A' burst r.0 r.1 k.0.0 tok1 long in
-    let u2 = (push_all burst r.0 r.1).0 in
+    let o = dr-only c ev in
+    let dn = dr-nxt c ev tok1.7 in
+    let sd : SendInv A' d.0 r.1 = subst (λ x. SendInv A' x r.1) (sym o) k.0.0 in
+    let tokd' : TcbOk (record r.0 { nxt = d.0.nxt }) =
+        (tok1.0, tok1.1, tok1.2, tok1.3, tok1.4, tok1.5, tok1.6, omega (dn)) in
+    let tokd : TcbOk d.0 = subst TcbOk (sym o) tokd' in
+    let pk = push-all-kept A' burst d.0 r.1 sd tokd long in
+    let u2 = (Pa c ev).0 in
     let u3 = arm t tk dup u2 in
-    let fk = fast-rtx-kept A' t dup r.0 r.1 k.0.0 tok1 long in
-    let iss1 : r.0.iss ≡ t.iss = k.0.1 in
-    let toU3 : (s : Segment-Type) → Out A' t.iss r.0 s → Out A' t.iss u3 s =
-        λ s o. let o2 = out-grow A' t.iss r.0 u2 pk.2 s o in (o2.0, arm-wf t tk dup u2 s o2.1) in
-    let segs0 : Each (Out A' t.iss u3) r.2 = each-map (Out A' t.iss r.0) (Out A' t.iss u3) toU3 r.2 k.0.2 in
-    let segs1 : Each (Out A' t.iss u3) (fast_rtx t dup r.0 r.1) =
-        each-map (Out A' r.0.iss r.0) (Out A' t.iss u3) (λ s o. toU3 s (subst (λ i. Out A' i r.0 s) iss1 o)) (fast_rtx t dup r.0 r.1) fk in
-    let segs2 : Each (Out A' t.iss u3) (push_all burst r.0 r.1).1 =
-        each-map (Out A' r.0.iss u2) (Out A' t.iss u3) (λ s o. let o2 = subst (λ i. Out A' i u2 s) iss1 o in (o2.0, arm-wf t tk dup u2 s o2.1))
-            (push_all burst r.0 r.1).1 pk.1 in
-    ((arm-send A' t tk dup u2 r.1 pk.0, pk.2.3 ∙ iss1,
-      each-append (Out A' t.iss u3) r.2 (fast_rtx t dup r.0 r.1 ++ (push_all burst r.0 r.1).1) segs0
-          (each-append (Out A' t.iss u3) (fast_rtx t dup r.0 r.1) (push_all burst r.0 r.1).1 segs1 segs2)),
-     λ sy. let f = k.1 sy in (f.0, f.1, pk.2.5 ∙ f.2))
+    let fk = fast-rtx-kept A' t dup d.0 r.1 sd tokd long in
+    let issd : d.0.iss ≡ t.iss = ap (λ v. v.iss) o ∙ k.0.1 in
+    let toU3 : (s : Segment-Type) → Out A' t.iss d.0 s → Out A' t.iss u3 s =
+        λ s o2. let o3 = out-grow A' t.iss d.0 u2 pk.2 s o2 in (o3.0, arm-wf t tk dup u2 s o3.1) in
+    let ms : Each (Out A' t.iss d.0) (Ms c ev) = elim (bool-cases (eqb (length d.2) 0)) [
+      | inl z ↦
+          let zl : length d.2 ≡ 0 = grind (z) in
+          let same : d.0.nxt ≡ r.0.nxt = dn ∙ omega (zl, tok1.7) in
+          rw z (each-map (Out A' t.iss r.0) (Out A' t.iss d.0) (λ s o2. out-same A' t.iss r.0 d.0 s o same o2) r.2 k.0.2)
+      | inr z ↦ rw z (reacks-out A' t.iss r.0 d.0 r.2 o k.0.2)
+    ] in
+    let segs0 : Each (Out A' t.iss u3) (Ms c ev) = each-map (Out A' t.iss d.0) (Out A' t.iss u3) toU3 (Ms c ev) ms in
+    let segs1 : Each (Out A' t.iss u3) (fast_rtx t dup d.0 r.1) =
+        each-map (Out A' d.0.iss d.0) (Out A' t.iss u3) (λ s o2. toU3 s (subst (λ i. Out A' i d.0 s) issd o2))
+            (fast_rtx t dup d.0 r.1) fk in
+    let segs2 : Each (Out A' t.iss u3) (Pa c ev).1 =
+        each-map (Out A' d.0.iss u2) (Out A' t.iss u3)
+            (λ s o2. let o3 = subst (λ i. Out A' i u2 s) issd o2 in (o3.0, arm-wf t tk dup u2 s o3.1))
+            (Pa c ev).1 pk.1 in
+    let len : length d.2 ≤ budget t r.0 = drain-len rq_max (budget t r.0) r.0 (Q c ev) in
+    ((arm-send A' t tk dup u2 r.1 pk.0, pk.2.3 ∙ issd,
+      each-append (Out A' t.iss u3) (Ms c ev) (fast_rtx t dup d.0 r.1 ++ (Pa c ev).1) segs0
+          (each-append (Out A' t.iss u3) (fast_rtx t dup d.0 r.1) (Pa c ev).1 segs1 segs2)),
+     λ sy. let f = k.1 sy in
+           let nx : u3.nxt ≡ seq_add r.0.nxt (length d.2) = pk.2.5 ∙ dn in
+           (f.0 + length d.2, omega (f.1, f.2, len, tok.7), nx ∙ omega (f.2, tok.7)))
 
 -- Not vacuous: in ESTABLISHED, an ACK-only segment at RCV.NXT that acknowledges nothing new,
--- with data that fits the window, is delivered whole; at least one segment is sent, and every
--- segment sent acknowledges it; exactly one if nothing was left to send.
+-- with data that fits the window, is delivered whole, followed by what the queue then gives
+-- (nothing if it was empty); at least one segment is sent, and every segment sent acknowledges
+-- the new RCV.NXT; exactly one if nothing was left to send.
 pub conn-progress : (c : Conn) (h : TcpHeader) (p : List ℕ) → TcbOk c.tcb → HeaderOk h
+    → TcbOk (R c (Segment h p)).0
     → c.tcb.state ≡ Established → ports_match c.tcb h ≡ true → h.flags ≡ 16 → h.ack ≡ c.tcb.una
     → h.seq ≡ c.tcb.nxt → 0 < length p → length p ≤ rcv_wnd
-    → ((conn_step c (Segment h p)).2 ≡ p)
-      × ((conn_step c (Segment h p)).0.tcb.nxt ≡ seq_add c.tcb.nxt (length p))
+    → ((rest : List ℕ) × ((conn_step c (Segment h p)).2 ≡ p ++ rest) × (c.rq ≡ [] → rest ≡ []))
+      × ((conn_step c (Segment h p)).0.tcb.nxt ≡ seq_add c.tcb.nxt (length (conn_step c (Segment h p)).2))
       × ((x : Segment-Type) × (rest : List Segment-Type) × ((conn_step c (Segment h p)).1 ≡ x ∷ rest))
-      × Each (Acks (seq_add c.tcb.nxt (length p))) (conn_step c (Segment h p)).1
+      × Each (Acks (conn_step c (Segment h p)).0.tcb.nxt) (conn_step c (Segment h p)).1
       × (unsent c.tcb c.buf ≡ 0 → length (conn_step c (Segment h p)).1 ≡ 1)
-conn-progress c h p tok hok est pm fl ha hs full fits =
+conn-progress c h p tok hok tok1 est pm fl ha hs full fits =
     let t = c.tcb in
     let ev = Segment h p in
-    let r = step t c.buf ev in
+    let r = R c ev in
     let g = recv-progress t c.buf h p tok hok est pm fl ha hs full fits in
+    let ahd : ltb (ahead r.0 h) rcv_wnd ≡ false = grind (g.1, hs, full, fits, tok.7) in
+    let kf : keeps r.0 c.rq (held ev) ≡ false = grind (ahd) in
+    let qe : Q c ev ≡ c.rq = rw kf refl in
+    let d = Dr c ev in
+    let o = dr-only c ev in
+    let dn = dr-nxt c ev tok1.7 in
     let nd : is_dup t ev ≡ false = grind (full) in
-    let fe : fast_rtx t (is_dup t ev) r.0 r.1 ≡ [] = rw nd refl in
-    let pa = push_all burst r.0 r.1 in
-    let sh = push-all-shape burst r.0 r.1 in
-    let nx2 : pa.0.nxt ≡ r.0.nxt = ap (λ v. v.nxt) sh.2 in
-    let segs : (conn_step c ev).1 ≡ g.2.0 ∷ pa.1 = ap (λ l. l ++ (fast_rtx t (is_dup t ev) r.0 r.1 ++ pa.1)) g.2.1 ∙ ap (λ l. g.2.0 ∷ (l ++ pa.1)) fe in
-    let acks : Each (Acks (seq_add t.nxt (length p))) pa.1 = subst (λ n. Each (Acks n) pa.1) g.1 (push-all-acks burst r.0 r.1) in
-    (g.0, nx2 ∙ g.1,
-     (g.2.0, pa.1, segs),
-     rw segs ((g.2.2, g.2.3), acks),
+    let fe : fast_rtx t (is_dup t ev) d.0 r.1 ≡ [] = rw nd refl in
+    let pa = Pa c ev in
+    let pf = pa-fields c ev in
+    let fin : (conn_step c ev).0.tcb.nxt ≡ d.0.nxt = pf.3 in
+    let x = g.2.0 in
+    let mx : (x' : Segment-Type) × (Ms c ev ≡ [ x' ]) × Acks d.0.nxt x' = elim (bool-cases (eqb (length d.2) 0)) [
+      | inl z ↦
+          let zl : length d.2 ≡ 0 = grind (z) in
+          let same : d.0.nxt ≡ r.0.nxt = dn ∙ omega (zl, tok1.7) in
+          (x, rw z g.2.1, (g.2.2, g.2.3 ∙ sym g.1 ∙ sym same))
+      | inr z ↦ (reack d.0.nxt x, rw (z, g.2.1) refl, (g.2.2, refl))
+    ] in
+    let segs : (conn_step c ev).1 ≡ mx.0 ∷ pa.1 =
+        ap (λ l. l ++ (fast_rtx t (is_dup t ev) d.0 r.1 ++ pa.1)) mx.1 ∙ ap (λ l. mx.0 ∷ (l ++ pa.1)) fe in
+    let acks : Each (Acks d.0.nxt) pa.1 = push-all-acks burst d.0 r.1 in
+    let res : (conn_step c ev).2 ≡ p ++ d.2 = ap (λ l. l ++ d.2) g.0 in
+    ((d.2, res, λ e. rw (qe, e) refl),
+     fin ∙ dn ∙ omega (g.1, tok.7, length-append p d.2, ap length res),
+     (mx.0, pa.1, segs),
+     subst (λ n. Each (Acks n) (conn_step c ev).1) (sym fin) (rw segs (mx.2, acks)),
      λ z. let q = progress-quiet t c.buf h p tok hok est pm fl ha hs z in
-          rw (segs, push-all-none burst r.0 r.1 q) refl)
+          let q2 : push d.0 r.1 ≡ None = subst (λ v. push v r.1 ≡ None) (sym o) (push-none-nxt r.0 r.1 d.0.nxt q) in
+          rw (segs, push-all-none burst d.0 r.1 q2) refl)
 
 pub push-all-stops : (m : ℕ) (t : Tcb) (buf : List ℕ) → 0 < m → push t buf ≡ None → (push_all m t buf).1 ≡ []
 push-all-stops zero t buf z e = absurd (omega (z))
@@ -329,45 +457,77 @@ push-all-stops (suc k) t buf z e = rw e refl
 
 -- ---- The timers' theorems
 
+pub pa-ports : (c : Conn) (ev : Event)
+    → ((Pa c ev).0.local_port ≡ (Dr c ev).0.local_port) × ((Pa c ev).0.remote_port ≡ (Dr c ev).0.remote_port)
+      × ((Dr c ev).0.state ≡ (R c ev).0.state) × ((Dr c ev).0.flight ≡ (R c ev).0.flight)
+      × ((Dr c ev).0.una ≡ (R c ev).0.una)
+pa-ports c ev =
+    let sh = push-all-shape burst (Dr c ev).0 (R c ev).1 in
+    let o = dr-only c ev in
+    (ap (λ v. v.local_port) sh.2, ap (λ v. v.remote_port) sh.2, ap (λ v. v.state) o, ap (λ v. v.flight) o,
+     ap (λ v. v.una) o)
+
 pub conn-una : (c : Conn) (ev : Event) → (conn_step c ev).0.tcb.una ≡ (step c.tcb c.buf ev).0.una
-conn-una c ev =
-    let r = step c.tcb c.buf ev in
-    ap (λ v. v.una) (push-all-shape burst r.0 r.1).2
+conn-una c ev = (pa-fields c ev).1
 
 pub conn-backoff : (c : Conn) → expired c.tcb ≡ true → 0 < in_flight c.tcb
     → (conn_step c Tick).0.tcb.rto ≡ backoff c.tcb.rto
 conn-backoff c e z =
     let f : fired c.tcb true ≡ true = grind (e, z) in
-    let r = step c.tcb c.buf Tick in
-    let goal : new_rto c.tcb true (push_all burst r.0 r.1).0 ≡ backoff c.tcb.rto = rw f refl in
+    let goal : new_rto c.tcb true (Pa c Tick).0 ≡ backoff c.tcb.rto = rw f refl in
     goal
 
 pub conn-dups : (c : Conn) (ev : Event)
     → (is_dup c.tcb ev ≡ true → (conn_step c ev).0.tcb.dupacks ≡ min (c.tcb.dupacks + 1) 3)
       × (is_dup c.tcb ev ≡ false → (conn_step c ev).0.tcb.una ≢ c.tcb.una → (conn_step c ev).0.tcb.dupacks ≡ 0)
 conn-dups c ev =
-    let r = step c.tcb c.buf ev in
-    let pa = push_all burst r.0 r.1 in
+    let pa = Pa c ev in
     (λ d. let g : new_dups c.tcb (is_dup c.tcb ev) pa.0 ≡ min (c.tcb.dupacks + 1) 3 = rw d refl in g,
      λ d ne.
         let an : acked_new c.tcb pa.0 ≡ true = elim (bool-cases (eqb pa.0.una c.tcb.una)) [
-          | inl q ↦ absurd (ne (grind (q)))
+          | inl q ↦ let e : pa.0.una ≡ c.tcb.una = grind (q) in absurd (ne e)
           | inr q ↦ rw q refl
         ] in
         let g : new_dups c.tcb (is_dup c.tcb ev) pa.0 ≡ 0 = rw (d, an) refl in g)
 
+pub data-seg-eq : (u v : Tcb) (x : ℕ) (p : List ℕ) → u.local_port ≡ v.local_port → u.remote_port ≡ v.remote_port
+    → u.nxt ≡ v.nxt → data_seg u x p ≡ data_seg v x p
+data-seg-eq u v x p a b n = rw (a, b, n) refl
+
+-- On the third duplicate ACK, the oldest unacknowledged data goes again, right after the
+-- machine's segments.
 pub conn-fast : (c : Conn) (ev : Event) → is_dup c.tcb ev ≡ true → c.tcb.dupacks ≡ 2
     → sends_data (step c.tcb c.buf ev).0.state ≡ true → 0 < (step c.tcb c.buf ev).0.flight
-    → (rest : List Segment-Type)
-      × ((conn_step c ev).1 ≡ (step c.tcb c.buf ev).2
-          ++ (data_seg (step c.tcb c.buf ev).0 (conn_step c ev).0.tcb.una
+    → (pre : List Segment-Type) × (length pre ≡ length (step c.tcb c.buf ev).2) × (rest : List Segment-Type)
+      × ((conn_step c ev).1 ≡ pre
+          ++ (data_seg (conn_step c ev).0.tcb (conn_step c ev).0.tcb.una
                 (take (resend_size (step c.tcb c.buf ev).0 (step c.tcb c.buf ev).1) (step c.tcb c.buf ev).1) ∷ rest))
 conn-fast c ev d two sd fl =
-    let r = step c.tcb c.buf ev in
-    let pa = push_all burst r.0 r.1 in
-    let x = data_seg r.0 r.0.una (take (resend_size r.0 r.1) r.1) in
-    let cnd : (is_dup c.tcb ev && (eqb c.tcb.dupacks 2 && (sends_data r.0.state && ltb 0 r.0.flight))) ≡ true =
-        grind (d, two, sd, fl) in
-    let fe : fast_rtx c.tcb (is_dup c.tcb ev) r.0 r.1 ≡ [ x ] = rw cnd refl in
-    let ue : (conn_step c ev).0.tcb.una ≡ r.0.una = conn-una c ev in
-    (pa.1, ap (λ l. r.2 ++ (l ++ pa.1)) fe ∙ ap (λ u. r.2 ++ (data_seg r.0 u (take (resend_size r.0 r.1) r.1) ∷ pa.1)) (sym ue))
+    let r = R c ev in
+    let dr = Dr c ev in
+    let pa = Pa c ev in
+    let pp = pa-ports c ev in
+    let pf = pa-fields c ev in
+    let fin = (conn_step c ev).0.tcb in
+    let rs : resend_size dr.0 r.1 ≡ resend_size r.0 r.1 = ap (λ f. min (min f send_mss) (length r.1)) pp.3 in
+    let x = data_seg dr.0 dr.0.una (take (resend_size dr.0 r.1) r.1) in
+    let cnd : (is_dup c.tcb ev && (eqb c.tcb.dupacks 2 && (sends_data dr.0.state && ltb 0 dr.0.flight))) ≡ true =
+        grind (d, two, sd, fl, pp.2, pp.3) in
+    let fe : fast_rtx c.tcb (is_dup c.tcb ev) dr.0 r.1 ≡ [ x ] = rw cnd refl in
+    let ue : dr.0.una ≡ fin.una = pp.4 ∙ sym pf.1 in
+    let xe : x ≡ data_seg fin fin.una (take (resend_size r.0 r.1) r.1) =
+        ap (λ n. data_seg dr.0 dr.0.una (take n r.1)) rs
+        ∙ ap (λ u. data_seg dr.0 u (take (resend_size r.0 r.1) r.1)) ue
+        ∙ data-seg-eq dr.0 fin fin.una (take (resend_size r.0 r.1) r.1) (sym pp.0) (sym pp.1) (sym pf.3) in
+    (Ms c ev, elim (bool-cases (eqb (length dr.2) 0)) [
+                | inl z ↦ rw z refl
+                | inr z ↦ rw z (reacks-length dr.0.nxt r.2)
+              ],
+     pa.1, ap (λ l. Ms c ev ++ (l ++ pa.1)) fe ∙ ap (λ y. Ms c ev ++ (y ∷ pa.1)) xe)
+
+pub conn-queue-bound : (c : Conn) (ev : Event) → length c.rq ≤ rq_max → length (conn_step c ev).0.rq ≤ rq_max
+conn-queue-bound c ev le =
+    omega (drain-shrinks rq_max (budget c.tcb (R c ev).0) (R c ev).0 (Q c ev), enqueue-bound (R c ev).0 c.rq ev le)
+
+pub cond-not : (b : Bool) (x y : List Segment-Type) → cond (not b) x y ≡ cond b y x
+cond-not b x y = elim (bool-cases b) [ | inl e ↦ rw e refl | inr e ↦ rw e refl ]

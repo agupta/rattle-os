@@ -462,8 +462,8 @@ fn is_established(s: State) -> bool {
     }
 }
 
-/// One `Send` sends as many segments as the peer's window takes (8192 bytes: 15 of 536 and one of
-/// 152), not one per event; the rest waits for an ACK.
+/// One `Send` sends as many segments as the peer's window takes (16384 bytes: 30 of 536 and one
+/// of 304), not one per event; the rest waits for an ACK.
 #[test]
 #[partial]
 fn window_burst() {
@@ -471,22 +471,22 @@ fn window_burst() {
     let mut b = Conn::new(80, 0, 5000);
     establish(&mut a, &mut b);
     let mut out = Vec::new();
-    let data = stream(20000, 3);
+    let data = stream(40000, 3);
     let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
-    assert!(out.len() == 16);
-    assert!(a.tcb.flight == 8192);
-    // Delivered to b, in order: b takes all 8192 bytes; its ACKs open the window again and a
-    // sends the next 8192 at once.
+    assert!(out.len() == 31);
+    assert!(a.tcb.flight == 16384);
+    // Delivered to b, in order: b takes all 16384 bytes; its ACKs open the window again and a
+    // sends the next 16384 at once.
     let mut segs = drain(&mut out);
     let mut back = Vec::new();
     let mut got = Vec::new();
     deliver_all(&mut segs, true, &mut b, &mut back, &mut got);
-    assert!(got.len() == 8192 && same(&got, &stream(8192, 3)));
+    assert!(got.len() == 16384 && same(&got, &stream(16384, 3)));
     let mut acks = drain(&mut back);
     let mut got_a = Vec::new();
     deliver_all(&mut acks, false, &mut a, &mut out, &mut got_a);
-    assert!(a.tcb.flight == 8192);
-    assert!(out.len() == 16);
+    assert!(a.tcb.flight == 16384);
+    assert!(out.len() == 31);
 }
 
 /// A segment that is lost is sent again after the retransmission timeout, 5 ticks, then after
@@ -574,9 +574,133 @@ fn fast_retransmit() {
         None => panic!(),
     };
     assert!(r.header.seq == una && r.payload.len() == 536 && same(&r.payload, &first.payload));
-    // b now has the stream from its start.
+    // b kept the three later segments in its reassembly queue: the lost one brings all four.
     let ev = arrive(&r, true);
     let g = step(&mut b, ev, &mut back);
     got.extend_from_bytes(&g);
-    assert!(got.len() == 536);
+    assert!(got.len() == 4 * 536 && same(&got, &data));
+    assert!(b.rq.len() == 0);
 }
+
+/// Eight segments arrive in reverse order: the receiver keeps the seven that are early, and the
+/// last to arrive (the first of the stream) delivers all eight at once, in order.
+#[test]
+#[partial]
+fn reordering() {
+    let mut a = Conn::new(49152, 80, 1000);
+    let mut b = Conn::new(80, 0, 5000);
+    establish(&mut a, &mut b);
+    let mut out = Vec::new();
+    let data = stream(8 * 536, 11);
+    let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
+    assert!(out.len() == 8);
+    // `out` popped from its end gives the newest first.
+    let mut back = Vec::new();
+    let mut got = Vec::new();
+    let mut k: usize = 0;
+    while let Some(s) = out.pop() {
+        if k > 100 {
+            panic!();
+        }
+        let ev = arrive(&s, true);
+        let g = step(&mut b, ev, &mut back);
+        got.extend_from_bytes(&g);
+        k += 1;
+        if k < 8 {
+            assert!(got.len() == 0 && b.rq.len() == k);
+        }
+    }
+    assert!(got.len() == 8 * 536 && same(&got, &data));
+    assert!(b.rq.len() == 0);
+    // The last ACK acknowledges everything.
+    let mut acks = drain(&mut back);
+    let mut last_ack: u32 = 0;
+    while let Some(x) = acks.pop() {
+        last_ack = x.header.ack;
+    }
+    assert!(last_ack == b.tcb.nxt && b.tcb.nxt == a.tcb.una.wrapping_add(8 * 536));
+}
+
+/// Runs a one-way transfer of `size` bytes from a to b over a channel that delivers in order and
+/// loses the data segments numbered `lose_from` to `lose_to` (counting a's data segments from 0,
+/// the first time each is sent). Within a tick, segments go back and forth until the channel is
+/// quiet; then both sides get a tick. Returns the ticks until b has every byte (or 1000).
+#[partial]
+fn ticks_to_deliver(size: usize, lose_from: u32, lose_to: u32) -> u32 {
+    let mut a = Conn::new(49152, 80, 7000);
+    let mut b = Conn::new(80, 0, 9000);
+    establish(&mut a, &mut b);
+    let data = stream(size, 21);
+    let mut out = Vec::new();
+    let mut back = Vec::new();
+    let mut got: Vec<u8> = Vec::new();
+    let mut junk: Vec<u8> = Vec::new();
+    let mut sent_data: u32 = 0;
+    let mut highest: u32 = 0;
+    let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
+    let mut tick: u32 = 0;
+    while tick < 1000 {
+        let mut round = 0;
+        while round < 100 && (out.len() > 0 || back.len() > 0) {
+            let mut to_b = drain(&mut out);
+            while let Some(s) = to_b.pop() {
+                let off = s.header.seq.wrapping_sub(7001);
+                let fresh = s.payload.len() > 0 && (sent_data == 0 || off >= highest);
+                let mut lost = false;
+                if fresh {
+                    lost = sent_data >= lose_from && sent_data <= lose_to;
+                    if sent_data < 100000 {
+                        sent_data += 1;
+                    }
+                    if s.payload.len() > 60000 {
+                        panic!();
+                    }
+                    highest = off.wrapping_add(s.payload.len() as u32);
+                }
+                if !lost {
+                    let ev = arrive(&s, true);
+                    let g = step(&mut b, ev, &mut back);
+                    got.extend_from_bytes(&g);
+                }
+            }
+            let mut to_a = drain(&mut back);
+            deliver_all(&mut to_a, false, &mut a, &mut out, &mut junk);
+            round += 1;
+        }
+        if got.len() >= size {
+            assert!(same(&got, &data));
+            return tick;
+        }
+        let _ = step(&mut a, Event::Tick, &mut out);
+        let g = step(&mut b, Event::Tick, &mut back);
+        got.extend_from_bytes(&g);
+        tick += 1;
+    }
+    tick
+}
+
+/// No loss: 40000 bytes take no tick at all (the window is refilled by each ACK).
+#[test]
+#[partial]
+fn burst_none() {
+    assert!(ticks_to_deliver(40000, 1000000, 1000000) == 0);
+}
+
+/// One lost segment: fast retransmit recovers it with no tick.
+#[test]
+#[partial]
+fn burst_one() {
+    assert!(ticks_to_deliver(40000, 3, 3) == 0);
+}
+
+/// A burst of four lost segments: the third duplicate ACK resends the first of them at once;
+/// each of the other three waits one retransmission timeout (5 ticks, reset to 5 by the ACK that
+/// ends the previous hole), since there is no NewReno partial-ACK retransmit (RFC 6582). The
+/// receiver keeps everything after each hole, so each resent segment is followed at once by all
+/// the bytes up to the next hole: 15 ticks in all.
+#[test]
+#[partial]
+fn burst_four() {
+    assert!(ticks_to_deliver(40000, 3, 6) == 15);
+}
+

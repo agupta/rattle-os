@@ -31,7 +31,7 @@ from Rattle.tcp.specs.Seq use seq_add, seq_diff
 -- The receive window we announce, always: delivered bytes go straight to the application, so it
 -- never shrinks.
 abbrev pub rcv_wnd : ℕ
-rcv_wnd = 8192
+rcv_wnd = 16384
 
 -- The most data we put in one segment: RFC 9293's default send MSS (we do not read the peer's
 -- MSS option).
@@ -522,18 +522,110 @@ arm t tick dup u = record u {
   rto = new_rto t tick u;
   dupacks = new_dups t dup u }
 
+-- ---- The reassembly queue (RFC 9293 3.10.7.4: segments that start after RCV.NXT, in the window,
+-- are kept to be delivered once the bytes before them arrive)
+
+-- At most this many segments wait in the queue.
+abbrev pub rq_max : ℕ
+rq_max = 16
+
+-- The event's segment, if it is one.
+abbrev pub held : Event → Option Segment-Type
+held (Segment h p) = Some (record { header = h; payload = p })
+held _ = None
+
+-- Kept for later, after the machine's step to u: a segment for this connection with data and no
+-- SYN, RST or FIN, that starts after RCV.NXT and in the window, while the state receives and the
+-- queue has room.
+abbrev pub keeps : Tcb → List Segment-Type → Option Segment-Type → Bool
+keeps u q None = false
+keeps u q (Some s) =
+    receives u.state && (ports_match u s.header && (not (has_syn s.header || (has_rst s.header || has_fin s.header))
+    && (ltb 0 (length s.payload) && (ltb 0 (ahead u s.header) && (ltb (ahead u s.header) rcv_wnd
+    && ltb (length q) rq_max)))))
+
+abbrev pub push_held : List Segment-Type → Option Segment-Type → List Segment-Type
+push_held q None = q
+push_held q (Some s) = q ++ [ s ]
+
+-- The queue with the event's segment added, if it is kept.
+abbrev pub enqueue : Tcb → List Segment-Type → Event → List Segment-Type
+enqueue u q ev = cond (keeps u q (held ev)) (push_held q (held ev)) q
+
+-- A queued segment, once RCV.NXT reaches it: delivered as the machine delivers an in-order
+-- segment (`deliver`), if its bytes fit in what is left of the event's window (m); then gone
+-- from the queue. A segment that no longer starts in the window (it is behind RCV.NXT) is
+-- dropped. One pass over the queue, in its order.
+abbrev pub absorb : ℕ → Tcb → List Segment-Type → Tcb × List Segment-Type × List ℕ
+absorb m t [] = (t, [], [])
+absorb m t (s ∷ rest) =
+    cond (not (has_syn s.header) && in_order t s.header s.payload)
+        (cond (leb (length (deliver t s.header s.payload)) m)
+            ((absorb (m - length (deliver t s.header s.payload))
+                (record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }) rest).0,
+             (absorb (m - length (deliver t s.header s.payload))
+                (record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }) rest).1,
+             deliver t s.header s.payload
+               ++ (absorb (m - length (deliver t s.header s.payload))
+                     (record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }) rest).2)
+            (absorb m t rest))
+        (cond (ltb (ahead t s.header) rcv_wnd)
+            ((absorb m t rest).0, s ∷ (absorb m t rest).1, (absorb m t rest).2)
+            (absorb m t rest))
+
+-- One queued segment, as `absorb` takes it: what is left of m, the control block, the segment if
+-- it stays queued, and the bytes delivered.
+abbrev pub one : ℕ → Tcb → Segment-Type → ℕ × Tcb × List Segment-Type × List ℕ
+one m t s =
+    cond (not (has_syn s.header) && in_order t s.header s.payload)
+        (cond (leb (length (deliver t s.header s.payload)) m)
+            (m - length (deliver t s.header s.payload),
+             record t { nxt = seq_add t.nxt (length (deliver t s.header s.payload)) }, [],
+             deliver t s.header s.payload)
+            (m, t, [], []))
+        (cond (ltb (ahead t s.header) rcv_wnd) (m, t, [ s ], []) (m, t, [], []))
+
+-- Passes over the queue (at most n) while they deliver something.
+abbrev pub drain : ℕ → ℕ → Tcb → List Segment-Type → Tcb × List Segment-Type × List ℕ
+drain zero m t q = (t, q, [])
+drain (suc n) m t q =
+    cond (eqb (length (absorb m t q).2) 0) (absorb m t q)
+        ((drain n (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).0,
+         (drain n (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).1,
+         (absorb m t q).2 ++ (drain n (m - length (absorb m t q).2) (absorb m t q).0 (absorb m t q).1).2)
+
+-- What is left of the window for the queue, after the machine moved RCV.NXT from t's to u's: in
+-- all, one event moves it by at most a window (and a FIN).
+abbrev pub budget : Tcb → Tcb → ℕ
+budget t u = rcv_wnd - seq_diff u.nxt t.nxt
+
+-- The segments the machine sent, acknowledging RCV.NXT n instead (once the queue moved it).
+abbrev pub reack : ℕ → Segment-Type → Segment-Type
+reack n s = record s { header = record s.header { ack = n } }
+
+abbrev pub reacks : ℕ → List Segment-Type → List Segment-Type
+reacks n [] = []
+reacks n (s ∷ rest) = reack n s ∷ reacks n rest
+
 -- ---- A step of a connection
 
 -- The new connection, the segments sent, the bytes delivered.
 abbrev pub Run : Type 0
 Run = Conn × List Segment-Type × List ℕ
 
+-- The machine's step; the event's segment queued if it is ahead; the queue drained into the
+-- stream; the fast retransmit; new segments; the timers. The machine's segments acknowledge the
+-- final RCV.NXT.
 abbrev pub conn_step : Conn → Event → Run
 conn_step c ev =
     let r = step c.tcb c.buf ev in
+    let q = enqueue r.0 c.rq ev in
+    let d = drain rq_max (budget c.tcb r.0) r.0 q in
     let dup = is_dup c.tcb ev in
-    let pa = push_all burst r.0 r.1 in
-    (record c { tcb = arm c.tcb (is_tick ev) dup pa.0; buf = r.1 }, r.2 ++ (fast_rtx c.tcb dup r.0 r.1 ++ pa.1), r.3)
+    let pa = push_all burst d.0 r.1 in
+    (record { tcb = arm c.tcb (is_tick ev) dup pa.0; buf = r.1; rq = d.1 },
+     cond (eqb (length d.2) 0) r.2 (reacks d.0.nxt r.2) ++ (fast_rtx c.tcb dup d.0 r.1 ++ pa.1),
+     r.3 ++ d.2)
 
 -- What the code does: the run `r`, with the segments appended to the output list.
 abbrev pub DidConn : Run → Conn → List Segment-Type → List Segment-Type → List ℕ → Type 0
