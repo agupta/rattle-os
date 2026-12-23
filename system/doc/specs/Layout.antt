@@ -1,0 +1,195 @@
+-- Laying a document out in lines of a given width.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+
+from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Style, Title, Subtitle, Body,
+    Bullet, Code, Anchor, Gap
+
+-- ---- What a laid-out line is
+--
+-- A line has the style of the block it comes from, a prefix drawn before its text (a list item's
+-- marker or indent), the text, whether it continues a word (or a preformatted line) that the line
+-- before it had to cut, and the target of the link it shows (empty for other blocks).
+pub record Line : Type 0 where
+  pub style : Style
+  pub prefix : List ℕ
+  pub text : List ℕ
+  pub joined : Bool
+  pub target : List ℕ
+
+-- Every element of a list has property P.
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each P [] = ⊤
+Each P (x ∷ rest) = P x × Each P rest
+
+-- The lines of one block joined back together: each line is preceded by `sep` unless it continues
+-- the line before it.
+abbrev pub rejoin : ℕ → List Line → List ℕ
+rejoin sep [] = []
+rejoin sep (l ∷ rest) = cond l.joined [] [ sep ] ++ (l.text ++ rejoin sep rest)
+
+-- Words (or lines) each preceded by `sep`.
+abbrev pub spaced : ℕ → List (List ℕ) → List ℕ
+spaced sep [] = []
+spaced sep (w ∷ rest) = sep ∷ (w ++ spaced sep rest)
+
+-- ---- Words
+--
+-- The words of a text are its maximal runs of bytes other than space (32), tab (9) and carriage
+-- return (13).
+
+abbrev pub is_space : ℕ → Bool
+is_space b = eqb b 32 || eqb b 9 || eqb b 13
+
+-- The word being read, if any, is finished.
+abbrev pub cut : List (List ℕ) × List ℕ → List (List ℕ) × List ℕ
+cut s = cond (eqb (length s.1) 0) s (s.0 ++ [ s.1 ], [])
+
+abbrev pub word_step : List (List ℕ) × List ℕ → ℕ → List (List ℕ) × List ℕ
+word_step s b = cond (is_space b) (cut s) (s.0, s.1 ++ [ b ])
+
+-- `ws` followed by the words of `line`.
+abbrev pub add_words : List (List ℕ) → List ℕ → List (List ℕ)
+add_words ws line = (cut (foldl word_step (ws, []) line)).0
+
+abbrev pub words : List ℕ → List (List ℕ)
+words line = add_words [] line
+
+-- What a link shows: its label, or its target if the label is empty.
+abbrev pub shown : List ℕ → List ℕ → List ℕ
+shown t [] = t
+shown t (b ∷ rest) = b ∷ rest
+
+-- The source of each block's lines: the words of its text, or for a preformatted block its lines.
+abbrev pub source : Block → List (List ℕ)
+source (Heading t) = words t
+source (Subheading t) = words t
+source (Para ls) = foldl add_words [] ls
+source (Item t) = words t
+source (Pre ls) = ls
+source (Link t x) = words (shown t x)
+
+-- What separates them when the block's lines are joined back: a newline for a preformatted block,
+-- a space otherwise.
+abbrev pub sep : Block → ℕ
+sep (Pre _) = 10
+sep _ = 32
+
+abbrev pub style_of : Block → Style
+style_of (Heading _) = Title
+style_of (Subheading _) = Subtitle
+style_of (Para _) = Body
+style_of (Item _) = Bullet
+style_of (Pre _) = Code
+style_of (Link _ _) = Anchor
+
+abbrev pub target : Block → List ℕ
+target (Link t _) = t
+target _ = []
+
+-- A list item's first line starts with "- ", its other lines with two spaces.
+abbrev pub first_prefix : Block → List ℕ
+first_prefix (Item _) = [ 45, 32 ]
+first_prefix _ = []
+
+abbrev pub next_prefix : Block → List ℕ
+next_prefix (Item _) = [ 32, 32 ]
+next_prefix _ = []
+
+-- ---- The layout
+--
+-- During wrapping a line is a segment: its text, and whether it continues the segment before it.
+
+-- A word longer than the width is cut into pieces of `w` bytes (the last may be shorter); the first
+-- piece starts a line, each other one continues the one before. The state: the segments so far, the
+-- piece being filled, and whether it continues.
+abbrev pub piece_step : ℕ → List (List ℕ × Bool) × List ℕ × Bool → ℕ → List (List ℕ × Bool) × List ℕ × Bool
+piece_step w s b = cond (eqb (length s.1) w) (s.0 ++ [ (s.1, s.2) ], [ b ], true) (s.0, s.1 ++ [ b ], s.2)
+
+abbrev pub split_word : ℕ → List (List ℕ × Bool) → List ℕ → List (List ℕ × Bool)
+split_word w done word = let s = foldl (piece_step w) (done, [], false) word in s.0 ++ [ (s.1, s.2) ]
+
+-- Greedy wrapping of words into lines at most `w` wide. The state: the segments so far and the
+-- line being filled (empty if none). A word longer than `w` ends the line and is cut into pieces;
+-- a word that fits on the line, after a space, joins it; any other word starts a new line.
+abbrev pub flush_line : List (List ℕ × Bool) × List ℕ → List (List ℕ × Bool)
+flush_line s = cond (eqb (length s.1) 0) s.0 (s.0 ++ [ (s.1, false) ])
+
+abbrev pub wrap_step : ℕ → List (List ℕ × Bool) × List ℕ → List ℕ → List (List ℕ × Bool) × List ℕ
+wrap_step w s word =
+    cond (ltb w (length word)) (split_word w (flush_line s) word, [])
+    (cond (eqb (length s.1) 0) (s.0, word)
+    (cond (leb (length s.1 + 1 + length word) w) (s.0, s.1 ++ (32 ∷ word))
+    (s.0 ++ [ (s.1, false) ], word)))
+
+abbrev pub wrap : ℕ → List (List ℕ) → List (List ℕ × Bool)
+wrap w ws = flush_line (foldl (wrap_step w) ([], []) ws)
+
+-- The segments of a block at width w: a preformatted block's lines are each cut into pieces of w
+-- bytes (an empty line stays one empty segment); other blocks' words are wrapped, a list item's two
+-- columns narrower for its marker.
+abbrev pub segs : ℕ → Block → List (List ℕ × Bool)
+segs w (Heading t) = wrap w (words t)
+segs w (Subheading t) = wrap w (words t)
+segs w (Para ls) = wrap w (foldl add_words [] ls)
+segs w (Item t) = wrap (w - 2) (words t)
+segs w (Pre ls) = foldl (split_word w) [] ls
+segs w (Link t x) = wrap w (words (shown t x))
+
+-- Segments become lines: the k-th of a block gets the block's first prefix if k is 0, else its
+-- next prefix.
+abbrev pub dress : Block → ℕ → List (List ℕ × Bool) → List Line
+dress b k [] = []
+dress b k (s ∷ rest) =
+    record { style = style_of b; prefix = cond (eqb k 0) (first_prefix b) (next_prefix b); text = s.0; joined = s.1;
+             target = target b }
+    ∷ dress b (k + 1) rest
+
+-- The empty line that follows each block.
+abbrev pub gap : Line
+gap = record { style = Gap; prefix = []; text = []; joined = false; target = [] }
+
+-- The width that `layout` wraps at: the columns asked for, but at least 3 (a list item's marker
+-- and one byte).
+abbrev pub width : ℕ → ℕ
+width columns = max columns 3
+
+abbrev pub block_lines : ℕ → Block → List Line
+block_lines columns b = dress b 0 (segs (width columns) b) ++ [ gap ]
+
+abbrev pub layout : ℕ → List Block → List Line
+layout columns [] = []
+layout columns (b ∷ rest) = block_lines columns b ++ layout columns rest
+
+-- ---- What the layout is proved to be
+--
+-- The lines of one block are faithful to it: joined back, they are exactly the block's source words
+-- (or lines), in order, each preceded by its separator, so nothing is lost, duplicated or
+-- reordered; and each line has the block's style and link target.
+abbrev pub Faithful : Block → List Line → Type 0
+Faithful b body = (rejoin (sep b) body ≡ spaced (sep b) (source b))
+    × Each (λ l. (l.style ≡ style_of b) × (l.target ≡ target b)) body
+
+-- The lines are, block after block, some lines faithful to the block and then the empty line.
+abbrev pub Blocks : List Block → List Line → Type 0
+Blocks [] lines = lines ≡ []
+Blocks (b ∷ rest) lines =
+    (body : List Line) × (more : List Line) × (lines ≡ body ++ (gap ∷ more)) × Faithful b body × Blocks rest more
+
+-- A line fits in w columns, its prefix included.
+abbrev pub Fits : ℕ → Line → Type 0
+Fits w l = length l.prefix + length l.text ≤ w
