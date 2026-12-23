@@ -1,0 +1,166 @@
+-- What one step of the machine guarantees, stated on its own so that it can be read without the
+-- machine. In each, `f` is the fetch before the event `ev` and `g` the machine's result
+-- (`react f ev`): `g.todo` holds the inputs the stack is then stepped on, in order, and
+-- `g.status` how the fetch stands.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.fetch.types use Fetch, Event, Start, Tick, Out, Status, Pending, Done, Failed, Over
+from Rattle.stack.types use Input, Output, Connect, Write, Shutdown, Bind, UdpSend, Frame, Timer, Data, Udp, Opened
+from Rattle.wire.types use ARecord, Response, HttpResponse
+from Rattle.wire.specs.Url use parse_url
+from Rattle.wire.specs.Dns use query, parse_response, name_at
+from Rattle.wire.specs.Response use start, feed, finish, parse_http
+from Rattle.fetch.specs.Quad use ipv4_literal
+from Rattle.fetch.specs.Machine use OPENING, RECEIVING, RESOLVING, OVER, request, port_or, active
+
+-- ---- Lists of inputs
+
+-- Every input in the list meets P.
+abbrev pub Each : (Input → Type 0) → List Input → Type 0
+Each P [] = ⊤
+Each P (i ∷ is) = P i × Each P is
+
+-- ---- The connection
+
+-- The stack's slot whose connection the fetch holds: in phases 3 (opening) and 4 (receiving).
+abbrev pub conn : Fetch → Option ℕ
+conn f = cond (eqb f.phase OPENING || eqb f.phase RECEIVING) (Some f.slot) None
+
+-- The bytes an event delivers on slot k: those of an output `Data k b`.
+abbrev pub data_of : ℕ → Output → List ℕ
+data_of k (Data j b) = cond (eqb j k) b []
+data_of _ _ = []
+
+abbrev pub data_for : ℕ → Event → List ℕ
+data_for k (Out o) = data_of k o
+data_for _ _ = []
+
+-- ---- Where an address comes from
+
+-- The first A record of a list has address a.
+abbrev pub FirstAddr : List ARecord → List ℕ → Type 0
+FirstAddr [] _ = ⊥
+FirstAddr (x ∷ _) a = a ≡ x.addr
+
+-- The datagram d answers f's query, and a is its first A record: it parses as a DNS response
+-- (`wire`'s `parse_response`) whose id is the id of f's query, whose question (the name at
+-- offset 12) is f's host, and whose response code is 0 (no error).
+abbrev pub AnswerOf : Fetch → Option Response → List ℕ → List ℕ → Type 0
+AnswerOf _ None _ _ = ⊥
+AnswerOf f (Some r) d a = (r.id ≡ f.id) × (name_at d 12 ≡ Some f.host) × (r.rcode ≡ 0) × FirstAddr r.answers a
+
+-- The event is a datagram to f's DNS port, received while f was resolving, that answers f's
+-- query with address a.
+abbrev pub Answered : Fetch → Event → List ℕ → Type 0
+Answered f (Out (Udp src sp dp d)) a =
+    (f.phase ≡ RESOLVING) × (dp ≡ f.params.dns_port) × AnswerOf f (parse_response d) d a
+Answered _ _ _ = ⊥
+
+-- Where the address of a `Connect` comes from: on a datagram, from the DNS answer it is (the host
+-- unchanged); on any other event (the start, or a redirect), the URL's host is a dotted quad and
+-- the address is that.
+abbrev pub ConnectFrom : Fetch → Event → Fetch → List ℕ → Type 0
+ConnectFrom f (Out (Udp src sp dp d)) g a = Answered f (Out (Udp src sp dp d)) a × (g.host ≡ f.host)
+ConnectFrom _ _ g a = ipv4_literal g.host ≡ Some a
+
+-- ---- What each input to the stack may be
+
+-- `Connect a p`: to port p of the URL (`g.port`), and a is either the URL's host itself, a
+-- dotted quad, or the first A record of a DNS answer to f's query for that host (`ConnectFrom`).
+-- `Write k r`: on f's connection (opening, so this is the first write), r exactly `wire`'s
+-- `write_request "GET" host path []` for f's host and path (`request`).
+-- `Shutdown k`: of the connection f held.
+-- `Bind p`, `UdpSend`: only f's DNS port; the datagram goes to port 53 of f's resolver and is
+-- exactly `wire`'s `query` for the id and host the fetch then holds (`g.id`, `g.host`).
+-- Never a frame or the timer.
+abbrev pub InputOk : Fetch → Event → Fetch → Input → Type 0
+InputOk f ev g (Connect a p) = (p ≡ g.port) × ConnectFrom f ev g a
+InputOk f ev g (Write k r) = (conn f ≡ Some k) × (f.phase ≡ OPENING) × (request f ≡ Some r)
+InputOk f ev g (Shutdown k) = conn f ≡ Some k
+InputOk f ev g (Bind p) = p ≡ f.params.dns_port
+InputOk f ev g (UdpSend sp ip dp q) =
+    (sp ≡ f.params.dns_port) × (ip ≡ f.params.resolver) × (dp ≡ 53) × (query g.id g.host ≡ Some q)
+InputOk _ _ _ (Frame _) = ⊥
+InputOk _ _ _ Timer = ⊥
+
+abbrev pub Inputs : Fetch → Event → Fetch → Type 0
+Inputs f ev g = Each (InputOk f ev g) g.todo
+
+-- ---- The URL
+
+-- The fetch's host, port and path are the parts of the URL text it holds, as `wire` parses it
+-- (an `http:` URL; port 80 if none is given). This holds in every phase from resolving to
+-- receiving.
+abbrev pub HoldsUrl : Fetch → Type 0
+HoldsUrl f =
+    (active f ≡ true)
+    → elim (parse_url f.url) [
+        | None ↦ ⊥
+        | Some u ↦ (u.https ≡ false) × (f.host ≡ u.host) × (f.port ≡ port_or u.port) × (f.path ≡ u.path)
+      ]
+
+-- ---- The bytes received
+
+-- While f and g hold the same connection k, g's parser is f's fed exactly the bytes the event
+-- delivers on k.
+abbrev pub Fed : Fetch → Event → Fetch → Type 0
+Fed f ev g = (k : ℕ) → conn f ≡ Some k → conn g ≡ Some k → g.parser ≡ feed f.parser (data_for k ev)
+
+-- A connection is taken up only when the stack says it opened it, and then with a parser that
+-- has read nothing.
+abbrev pub Opens : Fetch → Event → Fetch → Type 0
+Opens f ev g =
+    (k : ℕ) → conn f ≡ None → conn g ≡ Some k → (ev ≡ Out (Opened k)) × (g.parser ≡ start)
+
+-- A response is returned only at the end of f's connection k: it is the parser's result
+-- (`wire`'s `finish`) on what f's parser had read and the event's bytes on k, and its body is
+-- within the cap.
+abbrev pub Answer : Fetch → Event → Fetch → Type 0
+Answer f ev g =
+    (r : HttpResponse) → g.status ≡ Done r
+    → elim (conn f) [
+        | None ↦ ⊥
+        | Some k ↦ (finish (feed f.parser (data_for k ev)) ≡ Ok r) × (length r.body ≤ f.params.cap)
+      ]
+
+-- ---- The clock
+
+-- A tick while under way: either the fetch is over, or one more tick has passed and it is still
+-- before the deadline. No other event changes the count.
+abbrev pub Ticked : Fetch → Event → Fetch → Type 0
+Ticked f Tick g =
+    (active f ≡ true) → (g.phase ≡ OVER) ⊎ ((g.ticks ≡ f.ticks + 1) × (g.ticks < f.params.deadline))
+Ticked f _ g = g.ticks ≡ f.ticks
+
+-- ---- DNS
+
+-- While resolving, the id and host of the query sent are kept.
+abbrev pub QueryKept : Fetch → Fetch → Type 0
+QueryKept f g = (f.phase ≡ RESOLVING) → (g.phase ≡ RESOLVING) → (g.id ≡ f.id) × (g.host ≡ f.host)
+
+-- ---- How the fetch stands
+
+abbrev pub Finished : Status → Type 0
+Finished (Done _) = ⊤
+Finished (Failed _) = ⊤
+Finished _ = ⊥
+
+-- A fetch that was over stays over, asks for nothing and says `Over`. Otherwise the status is
+-- `Done` or `Failed` exactly when the fetch is now over, and `Pending` if not.
+abbrev pub StatusOk : Fetch → Fetch → Type 0
+StatusOk f g =
+    cond (eqb f.phase OVER) ((g.phase ≡ OVER) × (g.todo ≡ []) × (g.status ≡ Over))
+        (cond (eqb g.phase OVER) (Finished g.status) (g.status ≡ Pending))
+
+-- ---- Over many steps
+
+-- D is what the fetch's connection has delivered so far: its parser has read exactly D.
+abbrev pub Got : Fetch → List ℕ → Type 0
+Got f D = elim (conn f) [
+  | None ↦ ⊤
+  | Some k ↦ f.parser ≡ feed start D
+]
