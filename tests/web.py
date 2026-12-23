@@ -11,13 +11,16 @@ The session, by keyboard and mouse: open http://www.web.test:8092/index.doc by a
 relative link with Enter; click a link of the new page; go back twice; open a page that is not
 there (404); a host that does not exist; a port nobody listens on; a page that never arrives
 (the keys still move the selection while it loads), stopped with Esc; plain text; a redirect (the address shown is the final one); an
-object of the store; quit.
+object of the store; then HTML: a page sent as text/html by address, a relative link on it followed
+with the keyboard (to a page of tag soup), an https: link (the "not supported yet" page), and a
+page sent with no Content-Type that is sniffed as HTML; quit.
 
 After each step the script waits for the frame line that its model of the browser predicts; it
 dumps the screen at six points and compares every pixel with the model's picture. The model is
 written here from the browser's description (system/browse/README.md, system/nav/README.md): the
 resolution of links is Python's urllib.parse.urljoin, the doc format and its layout are the doc
-demo's separate model (system/doc/demo/check.py), the browser's keys and screen are
+demo's separate model (system/doc/demo/check.py), HTML pages are converted by html's separate
+model on Python's html.parser (system/html/model/model.py), the browser's keys and screen are
 system/browse/demo/session.py's model. Only the texts of the built-in and error pages are read
 from system/nav/src/pages.rt. The server's request log and the DNS queries are checked too.
 
@@ -41,6 +44,7 @@ def module(name, path):
 fetchrig = module("fetchrig", "tests/fetch.py")          # the relay and the DNS answers
 fetchrig.NAMES = {"www.web.test": bytes([10, 0, 2, 2])}
 model = module("session", "system/browse/demo/session.py")  # doc layout, font, browser keys, screen
+htmlmodel = module("htmlmodel", "system/html/model/model.py")  # HTML to doc text
 
 PORT = 8092
 SITE = "http://www.web.test:%d" % PORT
@@ -86,12 +90,61 @@ SUB = b"# The sub page\n\nLinks with dot segments:\n\n=> ../index.doc Home\n=> .
 MISSING = b"# Not here\n\nNothing at this address.\n"
 PLAIN = b"Plain text, shown as it is.\r\n\tA tab, then a line that starts with backquotes:\r\n```not a fence\r\nend\r\n"
 
+# HTML pages, written for this test: headings, paragraphs, a list, character references, links
+# (relative, with a fragment, https:), tag soup, and a page with no Content-Type.
+HTML_INDEX = b"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>HTML on the test site</title>
+<style>body { color: red; }</style>
+<script>document.write("<p>not shown</p>");</script>
+</head>
+<body>
+<h1>Documents from HTML</h1>
+<p>This page is sent as <code>text/html</code>. The browser converts it with
+<b>html</b> &amp; shows it with <i>doc</i>: no CSS, no scripts.</p>
+<h2>A list</h2>
+<ul>
+  <li>Headings &mdash; one or two levels</li>
+  <li>Paragraphs, with   white   space collapsed</li>
+  <li>References: &lt;tag&gt; &quot;quoted&quot; &copy; 2026 &#65;&#x42;C</li>
+</ul>
+<p>Links: <a href="sub/two.html#top">a relative link</a>,
+<a href="https://secure.web.test/x">a secure one</a> and
+<a href="bare">a page with no type</a>.</p>
+<!-- a comment that is not shown -->
+</body>
+</html>
+"""
+HTML_TWO = b"""<HTML><HEAD><TITLE>Tag soup</TITLE></HEAD>
+<BODY BGCOLOR=white>
+<P>An unclosed paragraph
+<P>Another, with <B>bold that never ends
+<DIV>a div<SPAN> and a span</DIV>
+<p>line one<br>line two<BR/>line three
+<h3>- not an item</h3>
+<pre>
+  kept   as   it is
+```fence in pre
+</pre>
+<table><tr><td>cell one<td>cell two</table>
+<a href=../index.doc>back to the doc site</a>
+"""
+HTML_BARE = b"""
+   <!doctype HTML><html><head><title>No type</title></head>
+<body><p>This page was sent with no Content-Type; its first bytes say it is HTML.</p></body></html>
+"""
+
 PAGES = {
     "/index.doc": (b"200 OK", b"text/x-doc; charset=utf-8", INDEX, b""),
     "/about.doc": (b"200 OK", b"text/plain", ABOUT, b""),
     "/sub/page.doc": (b"200 OK", b"text/x-doc", SUB, b""),
     "/plain.txt": (b"200 OK", b"text/plain", PLAIN, b""),
     "/redirect": (b"302 Found", b"text/plain", b"", b"Location: %s/sub/page.doc\r\n" % SITE.encode()),
+    "/html/index.html": (b"200 OK", b"text/html; charset=UTF-8", HTML_INDEX, b""),
+    "/html/sub/two.html": (b"200 OK", b"TEXT/HTML", HTML_TWO, b""),
+    "/html/bare": (b"200 OK", None, HTML_BARE, b""),
 }
 NOT_FOUND = (b"404 Not Found", b"text/x-doc", MISSING, b"")
 
@@ -128,8 +181,9 @@ class Server:
             path = data.split(b" ")[1].decode() if data.count(b" ") >= 2 else ""
             if path != "/slow.doc":
                 status, ctype, body, extra = PAGES.get(path, NOT_FOUND)
-                conn.sendall(b"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n%s\r\n"
-                             % (status, ctype, len(body), extra) + body)
+                typeline = b"" if ctype is None else b"Content-Type: %s\r\n" % ctype
+                conn.sendall(b"HTTP/1.1 %s\r\n%sContent-Length: %d\r\n%s\r\n"
+                             % (status, typeline, len(body), extra) + body)
             while conn.recv(4096):
                 pass
         except OSError:
@@ -168,11 +222,20 @@ def media(ct):
     return bytes(c for c in ct.split(b";")[0] if c not in b" \t").lower()
 
 
+def is_html(ct, body):
+    m = media(ct)
+    if m in (b"text/html", b"application/xhtml+xml"):
+        return True
+    return m == b"" and body.lstrip(b"\t\n\x0c\r ").lower().startswith((b"<!doctype html", b"<html"))
+
+
 def render(ct, body, url):
     m = media(ct)
     path = urlsplit(url.decode()).path
     if m == b"text/x-doc" or path.endswith(".doc"):
         return body
+    if is_html(ct, body):
+        return htmlmodel.page(body, url.decode())
     if m.startswith(b"text/") or m == b"":
         lines = body.replace(b"\r", b"").replace(b"\t", b"    ").split(b"\n")
         lines = [b" " + l if l.startswith(b"`") else l for l in lines]
@@ -213,7 +276,7 @@ def answer(url):
             url = extra[10:].strip()
             u = url.decode()
             continue
-        return url, shown_for(url, int(status[:3]), ct, body)
+        return url, shown_for(url, int(status[:3]), ct or b"", body)
 
 
 def resolve(base, target):
@@ -297,6 +360,14 @@ def session():
         ("keys", ["b", "n", "ret"]),
         ("keys", ["b", "n", "ret"]),
         ("dump", "f"),
+        ("keys", ["g"] + typed(SITE + "/html/index.html") + ["ret"]),
+        ("dump", "g"),
+        ("keys", ["n", "ret"]),
+        ("dump", "h"),
+        ("keys", ["b", "n", "ret"]),
+        ("dump", "i"),
+        ("keys", ["b", "n", "ret"]),
+        ("dump", "j"),
         ("keys", ["q"]),
     ]
 
@@ -357,14 +428,14 @@ def drive(lines, sock):
 
 REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\n\r\n" % p for p in
             [b"/index.doc", b"/about.doc", b"/sub/page.doc", b"/missing.doc", b"/slow.doc", b"/plain.txt",
-             b"/redirect", b"/sub/page.doc"]]
+             b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html", b"/html/bare"]]
 
 
 def main():
     log_path = "build/web.log"
     disk = "build/web-disk.img"
     disk_image(disk)
-    for name in "abcdef":
+    for name in "abcdefghij":
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:
