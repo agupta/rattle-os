@@ -190,3 +190,29 @@ From `term`:
 - `→ Type` is a parse error at the end of a signature; write `→ Type 0`.
 - Test enum results with a `match` into a number (`HttpError::Malformed => 1`); comparing a `u16`
   result minus a constant needs a range proof the tests don't have.
+## From the rsa crate (`system/rsa`)
+
+- `omega` treats a product of atoms as one atom and multiplies constants out, but it can't
+  substitute an equation inside a product. Push the equation in with `ap (λ z. z * P) e` first.
+  Write big powers such as 2^64 out as numerals (`18446744073709551616`) in lemma statements.
+- A `struct` with `impl Model` (`ghost Value = { ℕ }`) whose methods just call proved helpers
+  usually needs no proofs at all: the default tactic does every method's `returns` goal.
+- A call's `requires` is a goal at the call, not a fact afterwards. A later goal that needs the same
+  fact (`length a ≡ length b` for an `xor` result) has to derive it again. Keep a small lemma for it
+  (`mgf1-length`, `i2osp-length`).
+- `Option` results show up as `in-None.is` / `in-Some.field-0` / `in-Some.is` in each branch of
+  `match-X.branch`. `rw (← e, way.in-Some.is) refl` turns a spec's `elim (f …) [None ↦ … | Some m ↦ …]` into
+  the branch. Name the part of the spec after a check with an `abbrev pub` helper
+  (`after_length`, `after_mask`) and prove one `shape` lemma by `unfolding` the spec. The branch proofs
+  then don't unfold anything.
+- Functions in the test module can't have loop invariants in `proofs/Invariants.antt`, because
+  the library build has no test module and the name doesn't resolve. Write test helpers without loops that
+  need invariants (`for &c in s` with no invariant is fine). Give a `#[partial]` test a value it
+  needs for a `requires` by calling a proved predicate (`positive(&n)` then `if`).
+- `1u32 << (8 - z)` comes out as `(1 * 2 ^ (8 - z)) % 2 ^ 32`. With `z ≤ 8`, `omega` drops the mod once
+  it knows `2 ^ (8 - z) ≤ 256` (`two-pow-le-two-pow`).
+- A test generator should check every "valid" vector with an independent verifier before writing it.
+  For negative cases built by hand, check that the forged encoding is below n. Otherwise
+  `pow(em, d, n)` reduces it, and the test checks garbage, not the property its name says.
+- Mutating `!= 0xbc` to `!= 0xbd` changes the generated goal names (`…-em-ne188`), so the build fails
+  for the wrong reason. Pick mutations that keep the names, such as reading the wrong index.
