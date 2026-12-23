@@ -1,0 +1,235 @@
+-- HTTP/1.1 responses (RFC 9112), read one byte at a time.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wire.types use
+    Header, HttpError, HttpResponse, Malformed, ResponseParser, TooLarge, Truncated, Unsupported
+from Rattle.wire.specs.Bytes use
+    all, dec_value, eq_ci, hex_value, is_digit, is_field_byte, is_hex, is_ows, is_tchar, span, starts
+
+-- ---- Limits
+
+-- The longest line (status line, header, chunk size or trailer), without its LF.
+abbrev pub MAX_LINE : ℕ
+MAX_LINE = 8192
+
+-- The most bytes of status line, headers and trailers, with their CR and LF.
+abbrev pub MAX_HEAD : ℕ
+MAX_HEAD = 65536
+
+-- ---- Lines
+--
+-- A line ends at LF (0x0a); a CR (0x0d) just before it is dropped. RFC 9112 section 2.2 allows a
+-- recipient to take a bare LF as a line end.
+abbrev pub strip_cr : List ℕ → List ℕ
+strip_cr l = cond (ltb 0 (length l) && eqb (get_or l (length l - 1) 0) 13) (take (length l - 1) l) l
+
+-- The status line: "HTTP/1.0" or "HTTP/1.1", a space, three digits, then the end of the line or a
+-- space and a reason phrase (not kept).
+abbrev pub http1 : List ℕ
+http1 = [ 72, 84, 84, 80, 47, 49, 46 ]
+
+abbrev pub status_ok : List ℕ → Bool
+status_ok l =
+    leb 12 (length l) && starts http1 l && (eqb (get_or l 7 0) 48 || eqb (get_or l 7 0) 49)
+    && eqb (get_or l 8 0) 32 && is_digit (get_or l 9 0) && is_digit (get_or l 10 0) && is_digit (get_or l 11 0)
+    && (eqb (length l) 12 || eqb (get_or l 12 0) 32)
+
+abbrev pub status_code : List ℕ → ℕ
+status_code l = (get_or l 9 0 - 48) * 100 + (get_or l 10 0 - 48) * 10 + (get_or l 11 0 - 48)
+
+-- A header line (RFC 9112 section 5): a name of one or more token bytes, ':', and a value of field
+-- bytes; white space around the value is not part of it. A line that starts with white space
+-- (obsolete line folding) has an empty name and is refused.
+
+-- How long the list is once white space at its end is dropped: the position after its last byte
+-- that is not white space. `keep_step (i, keep) c` reads byte number i.
+abbrev pub keep_step : ℕ × ℕ → ℕ → ℕ × ℕ
+keep_step s c = (s.0 + 1, cond (is_ows c) s.1 (s.0 + 1))
+
+abbrev pub rtrim_len : List ℕ → ℕ
+rtrim_len v = (foldl keep_step (0, 0) v).1
+
+abbrev pub trimmed : List ℕ → List ℕ
+trimmed v = take (rtrim_len v) v
+
+abbrev pub header_value : List ℕ → List ℕ
+header_value rest = trimmed (drop (span is_ows rest) rest)
+
+abbrev pub header_rest : List ℕ → List ℕ → Option Header
+header_rest name rest =
+    cond (all is_field_byte rest) (Some (record { name = name; value = header_value rest })) None
+
+abbrev pub header_at : List ℕ → ℕ → Option Header
+header_at l n =
+    cond (eqb n 0 || leb (length l) n) None
+        (cond (eqb (get_or l n 0) 58) (header_rest (take n l) (drop (n + 1) l)) None)
+
+abbrev pub parse_header : List ℕ → Option Header
+parse_header l = header_at l (span is_tchar l)
+
+-- A chunk-size line (RFC 9112 section 7.1): 1 to 15 hexadecimal digits, then the end of the line
+-- or ';' (extensions, which are ignored) or white space.
+abbrev pub chunk_size_at : List ℕ → ℕ → Option ℕ
+chunk_size_at l d =
+    cond (eqb d 0 || ltb 15 d) None
+        (cond (ltb d (length l) && not (eqb (get_or l d 0) 59 || is_ows (get_or l d 0))) None
+            (Some (hex_value (take d l))))
+
+abbrev pub chunk_size : List ℕ → Option ℕ
+chunk_size l = chunk_size_at l (span is_hex l)
+
+-- Content-Length (RFC 9112 section 6.3): 1 to 15 decimal digits.
+abbrev pub cl_value : List ℕ → Option ℕ
+cl_value v = cond (ltb 0 (length v) && leb (length v) 15 && all is_digit v) (Some (dec_value v)) None
+
+-- "content-length", "transfer-encoding", "chunked", compared ignoring case.
+abbrev pub content_length_word : List ℕ
+content_length_word = [ 99, 111, 110, 116, 101, 110, 116, 45, 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub transfer_encoding_word : List ℕ
+transfer_encoding_word = [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+
+abbrev pub chunked_word : List ℕ
+chunked_word = [ 99, 104, 117, 110, 107, 101, 100 ]
+
+-- ---- The parser's state
+--
+-- `phase`: 0 status line, 1 headers, 2 body of Content-Length bytes, 3 body until the connection
+-- closes, 4 chunk-size line, 5 chunk data, 6 the CR after chunk data, 7 the LF after it,
+-- 8 trailer lines, 9 done, 10 failed. `line` is the line read so far, `head` the bytes of status
+-- line, headers and trailers so far, `left` the body or chunk bytes still to come, `length` and
+-- `has_length` the Content-Length, `chunked` whether Transfer-Encoding is chunked, `error` why it
+-- failed.
+
+abbrev pub start : ResponseParser
+start = record {
+  phase = 0; line = []; head = 0; status = 0; headers = []; body = []; left = 0; length = 0;
+  has_length = false; chunked = false; error = Malformed;
+}
+
+abbrev pub fail : ResponseParser → HttpError → ResponseParser
+fail s e = record s { phase = 10; error = e }
+
+-- A second Content-Length must agree with the first (RFC 9112 section 6.3, point 5).
+abbrev pub with_length : ResponseParser → Option ℕ → ResponseParser
+with_length s None = fail s Malformed
+with_length s (Some n) =
+    cond (s.has_length && not (eqb s.length n)) (fail s Malformed) (record s { has_length = true; length = n })
+
+-- Every header is kept. Content-Length sets the length; Transfer-Encoding must be exactly
+-- "chunked" (other codings are not supported).
+abbrev pub add_header : ResponseParser → Header → ResponseParser
+add_header s h =
+    cond (eq_ci h.name content_length_word) (with_length (record s { headers = s.headers ++ [ h ] }) (cl_value h.value))
+    (cond (eq_ci h.name transfer_encoding_word)
+        (cond (eq_ci h.value chunked_word)
+            (record s { headers = s.headers ++ [ h ]; chunked = true })
+            (fail (record s { headers = s.headers ++ [ h ] }) Unsupported))
+        (record s { headers = s.headers ++ [ h ] }))
+
+-- After the empty line (RFC 9112 section 6.3): 1xx responses are not supported; 204 and 304 have
+-- no body; chunked wins over Content-Length; without either the body runs until the connection
+-- closes.
+abbrev pub end_headers : ResponseParser → ResponseParser
+end_headers s =
+    cond (ltb s.status 200) (fail s Unsupported)
+    (cond (eqb s.status 204 || eqb s.status 304) (record s { phase = 9 })
+    (cond s.chunked (record s { phase = 4 })
+    (cond s.has_length
+        (cond (eqb s.length 0) (record s { phase = 9 }) (record s { phase = 2; left = s.length }))
+        (record s { phase = 3 }))))
+
+abbrev pub on_header_line : ResponseParser → Option Header → ResponseParser
+on_header_line s None = fail s Malformed
+on_header_line s (Some h) = add_header s h
+
+abbrev pub on_chunk_size : ResponseParser → Option ℕ → ResponseParser
+on_chunk_size s None = fail s Malformed
+on_chunk_size s (Some n) = cond (eqb n 0) (record s { phase = 8 }) (record s { phase = 5; left = n })
+
+-- A complete line `l`, in state `s` whose line buffer is already empty.
+abbrev pub end_line_with : ResponseParser → List ℕ → ResponseParser
+end_line_with s l =
+    cond (eqb s.phase 0)
+        (cond (status_ok l) (record s { status = status_code l; phase = 1 }) (fail s Malformed))
+    (cond (eqb s.phase 1)
+        (cond (eqb (length l) 0) (end_headers s) (on_header_line s (parse_header l)))
+    (cond (eqb s.phase 4) (on_chunk_size s (chunk_size l))
+    (cond (eqb s.phase 8) (cond (eqb (length l) 0) (record s { phase = 9 }) s)
+    s)))
+
+abbrev pub end_line : ResponseParser → ResponseParser
+end_line s = end_line_with (record s { line = [] }) (strip_cr s.line)
+
+abbrev pub line_byte : ResponseParser → ℕ → ResponseParser
+line_byte s b =
+    cond (eqb b 10) (end_line s)
+        (cond (leb MAX_LINE (length s.line)) (fail s TooLarge) (record s { line = s.line ++ [ b ] }))
+
+abbrev pub head_byte : ResponseParser → ℕ → ResponseParser
+head_byte s b = cond (leb MAX_HEAD s.head) (fail s TooLarge) (line_byte (record s { head = s.head + 1 }) b)
+
+abbrev pub length_byte : ResponseParser → ℕ → ResponseParser
+length_byte s b =
+    cond (leb s.left 1) (record s { body = s.body ++ [ b ]; left = 0; phase = 9 })
+        (record s { body = s.body ++ [ b ]; left = s.left - 1 })
+
+abbrev pub chunk_byte : ResponseParser → ℕ → ResponseParser
+chunk_byte s b =
+    cond (leb s.left 1) (record s { body = s.body ++ [ b ]; left = 0; phase = 6 })
+        (record s { body = s.body ++ [ b ]; left = s.left - 1 })
+
+-- One byte.
+abbrev pub step : ResponseParser → ℕ → ResponseParser
+step s b =
+    cond (eqb s.phase 0 || eqb s.phase 1 || eqb s.phase 8) (head_byte s b)
+    (cond (eqb s.phase 4) (line_byte s b)
+    (cond (eqb s.phase 2) (length_byte s b)
+    (cond (eqb s.phase 3) (record s { body = s.body ++ [ b ] })
+    (cond (eqb s.phase 5) (chunk_byte s b)
+    (cond (eqb s.phase 6)
+        (cond (eqb b 13) (record s { phase = 7 }) (cond (eqb b 10) (record s { phase = 4 }) (fail s Malformed)))
+    (cond (eqb s.phase 7) (cond (eqb b 10) (record s { phase = 4 }) (fail s Malformed))
+    s))))))
+
+-- Many bytes.
+abbrev pub feed : ResponseParser → List ℕ → ResponseParser
+feed s bytes = foldl step s bytes
+
+-- At the end of the input: a response is complete when its body has all its bytes, or when the
+-- body runs until the connection closes.
+abbrev pub finish : ResponseParser → Result HttpResponse HttpError
+finish s =
+    cond (eqb s.phase 9 || eqb s.phase 3) (Ok (record { status = s.status; headers = s.headers; body = s.body }))
+        (cond (eqb s.phase 10) (Err s.error) (Err Truncated))
+
+-- The spec parser over a whole response.
+abbrev pub parse_http : List ℕ → Result HttpResponse HttpError
+parse_http bytes = finish (feed start bytes)
+
+-- Whether the response is complete before the input ends.
+abbrev pub complete : ResponseParser → Bool
+complete s = eqb s.phase 9
+
+-- ---- Pieces
+
+-- The input cut into pieces, and the pieces fed one after another.
+abbrev pub concat : List (List ℕ) → List ℕ
+concat [] = []
+concat (c ∷ cs) = c ++ concat cs
+
+abbrev pub feed_all : ResponseParser → List (List ℕ) → ResponseParser
+feed_all s [] = s
+feed_all s (c ∷ cs) = feed_all (feed s c) cs
