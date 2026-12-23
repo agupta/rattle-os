@@ -1,0 +1,252 @@
+//! Byte lists to documents and back (`specs/Format.antt`).
+
+use crate::{Block, Document};
+use std::marker::Model;
+use std::mem;
+
+/// The reader's state, as `specs.State`.
+#[derive(Drop)]
+struct Reader {
+    blocks: Vec<Block>,
+    mode: usize,
+    acc: Vec<Vec<u8>>,
+}
+
+impl Model for Reader {
+    ghost Value = { specs.State };
+    ghost Reader = { λ blocks mode acc. record { blocks = blocks; mode = mode; acc = acc } };
+}
+
+/// Whether `line` starts with `prefix`.
+fn starts(prefix: &[u8], line: &[u8]) -> bool
+    ensures { result ≡ specs.starts prefix.now line.now }
+{
+    if line.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if prefix[i] != line[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+/// The bytes of `line` from index `k` on.
+fn tail(line: &[u8], k: usize) -> Vec<u8>
+    ensures { result ≡ drop k line.now }
+{
+    let mut out = Vec::new();
+    if k >= line.len() {
+        return out;
+    }
+    push_all(&mut out, line.split_at(k).1);
+    out
+}
+
+/// A link line's target and label, from the bytes after `=> `.
+fn link_parts(rest: &[u8]) -> (Vec<u8>, Vec<u8>)
+    ensures { (result.0 ≡ specs.target_of rest.now) × (result.1 ≡ specs.label_of rest.now) }
+{
+    let mut target = Vec::new();
+    let mut label = Vec::new();
+    let mut seen = false;
+    for &b in rest {
+        if seen {
+            label.push(b);
+        } else if b == 32 {
+            seen = true;
+        } else {
+            target.push(b);
+        }
+    }
+    (target, label)
+}
+
+impl Reader {
+    fn flush(&mut self)
+        ensures { self.new ≡ specs.flush self.old }
+    {
+        let acc = mem::replace(&mut self.acc, Vec::new());
+        if self.mode == 1 {
+            self.blocks.push(Block::Para(acc));
+        }
+        self.mode = 0;
+    }
+
+    fn add(&mut self, b: Block)
+        ensures { self.new ≡ specs.add self.old b }
+    {
+        self.blocks.push(b);
+    }
+
+    fn in_fence(&mut self, line: Vec<u8>)
+        requires { self.old.mode ≡ 2 }
+        ensures { self.new ≡ specs.in_fence self.old line }
+    {
+        if starts(b"```", &line) {
+            let acc = mem::replace(&mut self.acc, Vec::new());
+            self.blocks.push(Block::Pre(acc));
+            self.mode = 0;
+        } else {
+            self.acc.push(line);
+        }
+    }
+
+    fn outside(&mut self, line: Vec<u8>)
+        ensures { self.new ≡ specs.outside self.old line }
+    {
+        if starts(b"```", &line) {
+            self.flush();
+            self.mode = 2;
+            return;
+        }
+        if starts(b"# ", &line) {
+            self.flush();
+            self.add(Block::Heading(tail(&line, 2)));
+            return;
+        }
+        if starts(b"## ", &line) {
+            self.flush();
+            self.add(Block::Subheading(tail(&line, 3)));
+            return;
+        }
+        if starts(b"- ", &line) {
+            self.flush();
+            self.add(Block::Item(tail(&line, 2)));
+            return;
+        }
+        if starts(b"=> ", &line) {
+            self.flush();
+            let rest = tail(&line, 3);
+            let (target, label) = link_parts(&rest);
+            self.add(Block::Link(target, label));
+            return;
+        }
+        if line.len() == 0 {
+            self.flush();
+            return;
+        }
+        self.mode = 1;
+        self.acc.push(line);
+    }
+
+    fn line(&mut self, line: Vec<u8>)
+        ensures { self.new ≡ specs.line_step self.old line }
+    {
+        if self.mode == 2 {
+            self.in_fence(line);
+        } else {
+            self.outside(line);
+        }
+    }
+
+    fn finish(self) -> Vec<Block>
+        ensures { result ≡ specs.finish self }
+    {
+        let mut me = self;
+        if me.mode == 2 {
+            let acc = mem::replace(&mut me.acc, Vec::new());
+            me.blocks.push(Block::Pre(acc));
+        } else {
+            me.flush();
+        }
+        let Reader { blocks, mode: _, acc: _ } = me;
+        blocks
+    }
+}
+
+/// The document that `text` stands for (`specs.parse`). Every byte list is one.
+pub fn parse(text: &[u8]) -> Document
+    ensures { result ≡ specs.parse text.now }
+{
+    let mut reader = Reader { blocks: Vec::new(), mode: 0, acc: Vec::new() };
+    let mut current = Vec::new();
+    for &b in text {
+        if b == 10 {
+            let line = mem::replace(&mut current, Vec::new());
+            reader.line(line);
+        } else {
+            current.push(b);
+        }
+    }
+    reader.line(current);
+    Document { blocks: reader.finish() }
+}
+
+fn push_lines(out: &mut Vec<u8>, lines: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ specs.lines_out lines.now }
+{
+    for line in lines {
+        push_all(out, line.as_slice());
+        out.push(10);
+    }
+}
+
+fn push_block(out: &mut Vec<u8>, b: &Block)
+    ensures { out.new ≡ out.old ++ specs.block_out b.now }
+{
+    match b {
+        Block::Heading(t) => {
+            push_all(out, b"# ");
+            push_all(out, t.as_slice());
+            push_all(out, b"\n\n");
+        }
+        Block::Subheading(t) => {
+            push_all(out, b"## ");
+            push_all(out, t.as_slice());
+            push_all(out, b"\n\n");
+        }
+        Block::Para(lines) => {
+            push_lines(out, lines.as_slice());
+            out.push(10);
+        }
+        Block::Item(t) => {
+            push_all(out, b"- ");
+            push_all(out, t.as_slice());
+            push_all(out, b"\n\n");
+        }
+        Block::Pre(lines) => {
+            push_all(out, b"```\n");
+            push_lines(out, lines.as_slice());
+            push_all(out, b"```\n\n");
+        }
+        Block::Link(target, label) => {
+            push_all(out, b"=> ");
+            push_all(out, target.as_slice());
+            if label.len() > 0 {
+                out.push(32);
+                push_all(out, label.as_slice());
+            }
+            push_all(out, b"\n\n");
+        }
+    }
+}
+
+/// The text of a document (`specs.print`). A normalised document reads back as itself.
+pub fn print(d: &Document) -> Vec<u8>
+    ensures value { result ≡ specs.print d.now }
+    ensures round_trip { specs.Normal d.now → specs.parse result ≡ d.now }
+{
+    print_text(d)
+}
+
+fn print_text(d: &Document) -> Vec<u8>
+    ensures { result ≡ specs.print d.now }
+{
+    let mut out = Vec::new();
+    for b in d.blocks.as_slice() {
+        push_block(&mut out, b);
+    }
+    out
+}
