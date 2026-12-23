@@ -1,0 +1,452 @@
+-- Certificates (RFC 5280 section 4.1), read from DER bytes.
+--
+-- Each function follows one ASN.1 type, quoted above it. Elements are read with `expect b at lim
+-- tag` (specs/Der.antt), which also checks the element ends by `lim`. "Ends exactly" checks
+-- (`next x ≡ lim`) make sure nothing follows the last field of a SEQUENCE.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.x509.types use Tlv, RsaKey, Extensions, Certificate
+from Rattle.x509.specs.Der use
+    byte, tlv, tagged, expect, next, contents, whole, slice, is_true, int_ok, positive, magnitude,
+    oid_ok, octets_ok, bits, time
+from Rattle.x509.specs.Bytes use same
+
+-- ---- AlgorithmIdentifier (4.1.1.2)
+--
+--   AlgorithmIdentifier ::= SEQUENCE {
+--        algorithm   OBJECT IDENTIFIER,
+--        parameters  ANY DEFINED BY algorithm OPTIONAL }
+--
+-- The parameters, if present, must be one element that ends the SEQUENCE; their contents are not
+-- checked here (the signature hook gets the whole AlgorithmIdentifier).
+abbrev pub alg_params : List ℕ → Tlv → Tlv → Option Tlv
+alg_params b a o =
+    cond (eqb (next o) (next a)) (Some a)
+    (elim (tlv b (next o) (next a)) [
+      | None ↦ None
+      | Some p ↦ cond (eqb (next p) (next a)) (Some a) None
+    ])
+
+abbrev pub alg_id : List ℕ → ℕ → ℕ → Option Tlv
+alg_id b at lim =
+    elim (expect b at lim 48) [
+      | None ↦ None
+      | Some a ↦
+        elim (expect b a.start (next a) 6) [
+          | None ↦ None
+          | Some o ↦ cond (oid_ok b o) (alg_params b a o) None
+        ]
+    ]
+
+-- ---- Version (4.1.2.1)
+--
+--   version         [0]  EXPLICIT Version DEFAULT v1,
+--   Version  ::=  INTEGER  {  v1(0), v2(1), v3(2)  }
+--
+-- Only v3 is accepted, so the [0] element (tag 0xA0) must be present and hold the INTEGER 2.
+abbrev pub version_ok : List ℕ → Tlv → Bool
+version_ok b v =
+    elim (expect b v.start (next v) 2) [
+      | None ↦ false
+      | Some i ↦ eqb (next i) (next v) && eqb i.len 1 && eqb (byte b i.start) 2
+    ]
+
+-- ---- Validity (4.1.2.5)
+--
+--   Validity ::= SEQUENCE {
+--        notBefore      Time,
+--        notAfter       Time }
+--   Time ::= CHOICE {
+--        utcTime        UTCTime,
+--        generalTime    GeneralizedTime }
+abbrev pub validity : List ℕ → Tlv → Option (ℕ × ℕ)
+validity b v =
+    elim (tlv b v.start (next v)) [
+      | None ↦ None
+      | Some x ↦
+        elim (time b x) [
+          | None ↦ None
+          | Some nb ↦
+            elim (tlv b (next x) (next v)) [
+              | None ↦ None
+              | Some y ↦
+                cond (not (eqb (next y) (next v))) None
+                (elim (time b y) [
+                  | None ↦ None
+                  | Some na ↦ Some (nb, na)
+                ])
+            ]
+        ]
+    ]
+
+-- ---- RSA keys (RFC 3279 2.3.1, RFC 8017 A.1.1)
+--
+-- The AlgorithmIdentifier rsaEncryption, 1.2.840.113549.1.1.1 with NULL parameters, as DER:
+abbrev pub RSA_ALG : List ℕ
+RSA_ALG = [ 48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0 ]
+
+--   RSAPublicKey ::= SEQUENCE {
+--       modulus           INTEGER,  -- n
+--       publicExponent    INTEGER   -- e
+--   }
+-- inside the subjectPublicKey BIT STRING `k` (after its unused-bits octet). Both positive.
+abbrev pub rsa_key : List ℕ → Tlv → Option RsaKey
+rsa_key b k =
+    elim (expect b (k.start + 1) (next k) 48) [
+      | None ↦ None
+      | Some s ↦
+        cond (not (eqb (next s) (next k))) None
+        (elim (expect b s.start (next s) 2) [
+          | None ↦ None
+          | Some n ↦
+            cond (not (positive b n)) None
+            (elim (expect b (next n) (next s) 2) [
+              | None ↦ None
+              | Some e ↦
+                cond (not (eqb (next e) (next s) && positive b e)) None
+                    (Some (record { modulus = magnitude b n; exponent = magnitude b e }))
+            ])
+        ])
+    ]
+
+-- The decoded key: `Some None` for a key that is not RSA, `None` for an RSA key that does not decode.
+abbrev pub key_rsa : List ℕ → Tlv → Tlv → Option (Option RsaKey)
+key_rsa b ka kb =
+    cond (same (whole b ka) RSA_ALG)
+        (elim (rsa_key b kb) [
+          | None ↦ None
+          | Some r ↦ Some (Some r)
+        ])
+        (Some None)
+
+-- ---- Extensions (4.1.2.9, 4.2)
+--
+--   Extensions  ::=  SEQUENCE SIZE (1..MAX) OF Extension
+--   Extension  ::=  SEQUENCE  {
+--        extnID      OBJECT IDENTIFIER,
+--        critical    BOOLEAN DEFAULT FALSE,
+--        extnValue   OCTET STRING }
+--
+-- `critical` may only be present as TRUE (DER does not encode a default). Three extensions are
+-- understood, each at most once (4.2: "A certificate MUST NOT include more than one instance of a
+-- particular extension"); any other extension marked critical sets `unknown_critical`.
+
+abbrev pub no_extensions : Extensions
+no_extensions = record {
+  seen_bc = false; seen_ku = false; seen_san = false; is_ca = false; path_len = None;
+  key_usage = None; dns_names = []; unknown_critical = false;
+}
+
+-- The extension identifiers' contents: id-ce 19, 15 and 17 (2.5.29.x).
+abbrev pub ID_BASIC : List ℕ
+ID_BASIC = [ 85, 29, 19 ]
+
+abbrev pub ID_KEY_USAGE : List ℕ
+ID_KEY_USAGE = [ 85, 29, 15 ]
+
+abbrev pub ID_ALT_NAME : List ℕ
+ID_ALT_NAME = [ 85, 29, 17 ]
+
+-- 4.2.1.9:
+--   BasicConstraints ::= SEQUENCE {
+--        cA                      BOOLEAN DEFAULT FALSE,
+--        pathLenConstraint       INTEGER (0..MAX) OPTIONAL }
+-- inside the extnValue `v`. pathLenConstraint without cA is refused ("CAs MUST NOT include the
+-- pathLenConstraint field unless the cA boolean is asserted"), and so is a value above 127 (one
+-- octet).
+abbrev pub basic : List ℕ → Tlv → Extensions → Option Extensions
+basic b v st =
+    elim (expect b v.start (next v) 48) [
+      | None ↦ None
+      | Some s ↦
+        cond (not (eqb (next s) (next v))) None
+        (cond (eqb s.len 0) (Some (record st { seen_bc = true }))
+        (elim (expect b s.start (next s) 1) [
+          | None ↦ None
+          | Some c ↦
+            cond (not (is_true b c)) None
+            (cond (eqb (next c) (next s)) (Some (record st { seen_bc = true; is_ca = true }))
+            (elim (expect b (next c) (next s) 2) [
+              | None ↦ None
+              | Some p ↦
+                cond (not (eqb (next p) (next s) && eqb p.len 1 && ltb (byte b p.start) 128)) None
+                    (Some (record st { seen_bc = true; is_ca = true; path_len = Some (byte b p.start) }))
+            ]))
+        ]))
+    ]
+
+-- 4.2.1.3:
+--   KeyUsage ::= BIT STRING {
+--        digitalSignature (0), nonRepudiation (1), keyEncipherment (2), dataEncipherment (3),
+--        keyAgreement (4), keyCertSign (5), cRLSign (6), encipherOnly (7), decipherOnly (8) }
+-- A named bit list: DER (11.2.2) drops trailing zero bits, so the last octet's lowest set bit is
+-- the first unused position, and at least one bit is set (4.2.1.3: "at least one of the bits
+-- MUST be set to 1"). With up to 8 bits: an unused count `u` of 0-7, then one octet `x` with
+-- `u` low zero bits and bit `u` set. With bit 8: 7 unused bits, then one octet, then 0x80.
+-- The value is the two octets, first one high (bit n of the list is 0x8000 >> n).
+abbrev pub ku_last : ℕ → ℕ → Bool
+ku_last u x = leb u 7 && eqb (x % 2 ^ u) 0 && eqb (x / 2 ^ u % 2) 1
+
+abbrev pub ku_bits : List ℕ → Tlv → Option ℕ
+ku_bits b k =
+    cond (eqb k.len 2)
+        (cond (ku_last (byte b k.start) (byte b (k.start + 1))) (Some (byte b (k.start + 1) * 256)) None)
+    (cond (eqb k.len 3)
+        (cond (eqb (byte b k.start) 7 && eqb (byte b (k.start + 2)) 128)
+            (Some (byte b (k.start + 1) * 256 + 128)) None)
+    None)
+
+abbrev pub key_usage : List ℕ → Tlv → Extensions → Option Extensions
+key_usage b v st =
+    elim (expect b v.start (next v) 3) [
+      | None ↦ None
+      | Some k ↦
+        cond (not (eqb (next k) (next v))) None
+        (elim (ku_bits b k) [
+          | None ↦ None
+          | Some u ↦ Some (record st { seen_ku = true; key_usage = Some u })
+        ])
+    ]
+
+-- 4.2.1.6:
+--   SubjectAltName ::= GeneralNames
+--   GeneralNames ::= SEQUENCE SIZE (1..MAX) OF GeneralName
+--   GeneralName ::= CHOICE {
+--        otherName [0] OtherName, rfc822Name [1] IA5String, dNSName [2] IA5String,
+--        x400Address [3] ORAddress, directoryName [4] Name, ediPartyName [5] EDIPartyName,
+--        uniformResourceIdentifier [6] IA5String, iPAddress [7] OCTET STRING,
+--        registeredID [8] OBJECT IDENTIFIER }
+-- The dNSName contents (tag 0x82) are kept in order, and must not be empty; the other choices
+-- must carry their own tag (0xA0, 0x81, 0xA3, 0xA4, 0xA5, 0x86, 0x87, 0x88) and are skipped.
+abbrev pub other_name_tag : ℕ → Bool
+other_name_tag t =
+    eqb t 160 || eqb t 129 || eqb t 163 || eqb t 164 || eqb t 165 || eqb t 134 || eqb t 135 || eqb t 136
+
+-- The names from `at` to `lim`, after `acc`. The fuel is never the limit: every element takes at
+-- least two bytes and the fuel starts at the number of bytes.
+abbrev pub names : List ℕ → ℕ → ℕ → ℕ → List (List ℕ) → Option (List (List ℕ))
+names b zero at lim acc = None
+names b (suc f) at lim acc =
+    cond (leb lim at) (Some acc)
+    (elim (tlv b at lim) [
+      | None ↦ None
+      | Some n ↦
+        cond (eqb n.tag 130)
+            (cond (eqb n.len 0) None (names b f (next n) lim (acc ++ [ contents b n ])))
+        (cond (other_name_tag n.tag) (names b f (next n) lim acc) None)
+    ])
+
+abbrev pub alt_name : List ℕ → Tlv → Extensions → Option Extensions
+alt_name b v st =
+    elim (expect b v.start (next v) 48) [
+      | None ↦ None
+      | Some g ↦
+        cond (not (eqb (next g) (next v) && leb 1 g.len)) None
+        (elim (names b g.len g.start (next g) []) [
+          | None ↦ None
+          | Some ns ↦ Some (record st { seen_san = true; dns_names = ns })
+        ])
+    ]
+
+-- What one extension, with identifier contents `oid` and value `v`, does.
+abbrev pub ext_known : List ℕ → List ℕ → Bool → Tlv → Extensions → Option Extensions
+ext_known b oid crit v st =
+    cond (same oid ID_BASIC) (cond st.seen_bc None (basic b v st))
+    (cond (same oid ID_KEY_USAGE) (cond st.seen_ku None (key_usage b v st))
+    (cond (same oid ID_ALT_NAME) (cond st.seen_san None (alt_name b v st))
+    (Some (cond crit (record st { unknown_critical = true }) st))))
+
+abbrev pub ext_value : List ℕ → Tlv → Tlv → Bool → Tlv → Extensions → Option Extensions
+ext_value b e id crit v st =
+    cond (not (eqb (next v) (next e))) None (ext_known b (contents b id) crit v st)
+
+-- One Extension SEQUENCE `e`.
+abbrev pub extension : List ℕ → Tlv → Extensions → Option Extensions
+extension b e st =
+    elim (expect b e.start (next e) 6) [
+      | None ↦ None
+      | Some id ↦
+        cond (not (oid_ok b id)) None
+        (elim (tlv b (next id) (next e)) [
+          | None ↦ None
+          | Some t ↦
+            cond (eqb t.tag 1)
+                (cond (not (is_true b t)) None
+                    (elim (expect b (next t) (next e) 4) [
+                      | None ↦ None
+                      | Some v ↦ ext_value b e id true v st
+                    ]))
+                (cond (eqb t.tag 4) (ext_value b e id false t st) None)
+        ])
+    ]
+
+-- The extensions from `at` to `lim`, applied to `st` in order (fuel as for `names`).
+abbrev pub ext_list : List ℕ → ℕ → ℕ → ℕ → Extensions → Option Extensions
+ext_list b zero at lim st = None
+ext_list b (suc f) at lim st =
+    cond (leb lim at) (Some st)
+    (elim (expect b at lim 48) [
+      | None ↦ None
+      | Some e ↦
+        elim (extension b e st) [
+          | None ↦ None
+          | Some s ↦ ext_list b f (next e) lim s
+        ]
+    ])
+
+--   extensions      [3]  EXPLICIT Extensions OPTIONAL
+-- the last field of the TBSCertificate, from `at` to its end `lim`. The unique identifiers
+-- issuerUniqueID [1] and subjectUniqueID [2], which may come before it, are refused.
+abbrev pub extensions : List ℕ → ℕ → ℕ → Option Extensions
+extensions b at lim =
+    cond (eqb at lim) (Some no_extensions)
+    (elim (expect b at lim 163) [
+      | None ↦ None
+      | Some x ↦
+        cond (not (eqb (next x) lim)) None
+        (elim (expect b x.start (next x) 48) [
+          | None ↦ None
+          | Some s ↦
+            cond (not (eqb (next s) (next x) && leb 1 s.len)) None
+                (ext_list b s.len s.start (next s) no_extensions)
+        ])
+    ])
+
+-- ---- TBSCertificate (4.1.2) and Certificate (4.1.1)
+--
+--   TBSCertificate  ::=  SEQUENCE  {
+--        version         [0]  EXPLICIT Version DEFAULT v1,
+--        serialNumber         CertificateSerialNumber,
+--        signature            AlgorithmIdentifier,
+--        issuer               Name,
+--        validity             Validity,
+--        subject              Name,
+--        subjectPublicKeyInfo SubjectPublicKeyInfo,
+--        issuerUniqueID  [1]  IMPLICIT UniqueIdentifier OPTIONAL,
+--        subjectUniqueID [2]  IMPLICIT UniqueIdentifier OPTIONAL,
+--        extensions      [3]  EXPLICIT Extensions OPTIONAL }
+--   CertificateSerialNumber  ::=  INTEGER
+--   Name ::= CHOICE { rdnSequence  RDNSequence }    -- a SEQUENCE, kept as bytes
+--   SubjectPublicKeyInfo  ::=  SEQUENCE  {
+--        algorithm            AlgorithmIdentifier,
+--        subjectPublicKey     BIT STRING  }
+--
+-- `t` is the TBSCertificate, `a` the outer signatureAlgorithm, `s` the signatureValue. The serial
+-- number must be positive and at most 20 octets (4.1.2.2); the inner `signature` must be the same
+-- bytes as the outer signatureAlgorithm (4.1.1.2: "MUST contain the same algorithm identifier").
+abbrev pub cert_of : List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Tlv → (ℕ × ℕ) → Tlv → Tlv → Option RsaKey → Extensions → Certificate
+cert_of b t a s n iss su vt ka kb r x = record {
+  tbs = whole b t;
+  serial = contents b n;
+  sig_alg = whole b a;
+  issuer = whole b iss;
+  subject = whole b su;
+  not_before = vt.0;
+  not_after = vt.1;
+  key_alg = whole b ka;
+  key = bits b kb;
+  rsa = r;
+  signature = bits b s;
+  ext = x;
+}
+
+abbrev pub subject_key : List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Tlv → (ℕ × ℕ) → Tlv → Option Certificate
+subject_key b t a s n iss su vt pk =
+    elim (alg_id b pk.start (next pk)) [
+      | None ↦ None
+      | Some ka ↦
+        elim (expect b (next ka) (next pk) 3) [
+          | None ↦ None
+          | Some kb ↦
+            cond (not (eqb (next kb) (next pk) && octets_ok b kb)) None
+            (elim (key_rsa b ka kb) [
+              | None ↦ None
+              | Some r ↦
+                elim (extensions b (next pk) (next t)) [
+                  | None ↦ None
+                  | Some x ↦ Some (cert_of b t a s n iss su vt ka kb r x)
+                ]
+            ])
+        ]
+    ]
+
+abbrev pub names_and_key : List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Option Certificate
+names_and_key b t a s n ia =
+    elim (expect b (next ia) (next t) 48) [
+      | None ↦ None
+      | Some iss ↦
+        elim (expect b (next iss) (next t) 48) [
+          | None ↦ None
+          | Some va ↦
+            elim (validity b va) [
+              | None ↦ None
+              | Some vt ↦
+                elim (expect b (next va) (next t) 48) [
+                  | None ↦ None
+                  | Some su ↦
+                    elim (expect b (next su) (next t) 48) [
+                      | None ↦ None
+                      | Some pk ↦ subject_key b t a s n iss su vt pk
+                    ]
+                ]
+            ]
+        ]
+    ]
+
+abbrev pub tbs_fields : List ℕ → Tlv → Tlv → Tlv → Option Certificate
+tbs_fields b t a s =
+    elim (expect b t.start (next t) 160) [
+      | None ↦ None
+      | Some v ↦
+        cond (not (version_ok b v)) None
+        (elim (expect b (next v) (next t) 2) [
+          | None ↦ None
+          | Some n ↦
+            cond (not (positive b n && leb n.len 20)) None
+            (elim (alg_id b (next n) (next t)) [
+              | None ↦ None
+              | Some ia ↦
+                cond (not (same (whole b ia) (whole b a))) None (names_and_key b t a s n ia)
+            ])
+        ])
+    ]
+
+--   Certificate  ::=  SEQUENCE  {
+--        tbsCertificate       TBSCertificate,
+--        signatureAlgorithm   AlgorithmIdentifier,
+--        signatureValue       BIT STRING  }
+--
+-- The Certificate must be the whole input: no bytes after it. The signature BIT STRING must have
+-- no unused bits.
+abbrev pub parse_certificate : List ℕ → Option Certificate
+parse_certificate b =
+    elim (expect b 0 (length b) 48) [
+      | None ↦ None
+      | Some c ↦
+        cond (not (eqb (next c) (length b))) None
+        (elim (expect b c.start (next c) 48) [
+          | None ↦ None
+          | Some t ↦
+            elim (alg_id b (next t) (next c)) [
+              | None ↦ None
+              | Some a ↦
+                elim (expect b (next a) (next c) 3) [
+                  | None ↦ None
+                  | Some s ↦
+                    cond (not (eqb (next s) (next c) && octets_ok b s)) None (tbs_fields b t a s)
+                ]
+            ]
+        ])
+    ]

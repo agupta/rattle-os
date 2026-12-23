@@ -284,3 +284,33 @@ From `image` on the display:
   program, sends each step (`tests/qmp.py keys/move/click`) and then waits for the log line the
   model predicts (exact, ending in `\n`); the same script's `check` mode compares the dumps.
   `tests/run.sh` takes `TIMEOUT=` for sessions longer than 120 s.
+## From the x509 crate (`system/x509`)
+
+- A parser over offsets proves almost by itself: locate elements as a `Copy` struct
+  `Tlv { tag, at, start, len }` returned by one reader with `ensures inside { result ≡ Some t →
+  at ≤ t.at × t.at < t.start × t.start + t.len ≤ lim }`, and write every spec function as nested
+  `elim (expect b at lim tag) [ | None ↦ None | Some t ↦ … ]` mirroring the code's
+  `match … { None => return None, Some(t) => t }`. With helpers split per ASN.1 type, the default
+  tactic (`auto, with_elements`) proved all of `parse_certificate`, including fuel loops
+  (`names`, `ext_list`) whose invariant is `spec whole ≡ spec fuel pos acc`, with no hand proofs.
+- Write spec slices as `drop lo (take hi b)` (std's `between`): the `picks` fact of `&b[lo..hi]`
+  then matches with no lemma. `&h[i..]` gives `result.now ≡ drop i h` directly
+  (`known.index.ensures.value`).
+- Functional state through a loop: pass a `Drop` struct by value, `fn f(.., st: S) -> Option<S>`
+  with `let mut st = st; st.x = ..; Some(st)`; specs use `record st { x = .. }`. Reassigning a
+  moved loop variable (`cur = match f(cur) { .. }`) is fine; the invariant names `now.args.st`.
+- A trait hook with a spec: `ghost verifies: { Self → types.T → List ℕ → Bool };` and
+  `ensures { result ≡ verifies self.now … }`. Generic callers write `(V-Trait.verifies v.now)` in
+  clauses; invariants are `abbrev pub f {𝓁} : (g : _) → f-given {𝓁, _} g` with
+  `g.V-Trait.verifies now.v.now`; answers take `generics known` and use
+  `generics.V-Trait.verifies known.args.v.now`. A test impl can define the member through a
+  spec function of `self`'s fields (`λ self s m. specs.member self.entries (s.key ++ m)`).
+- `Result<(), E>` is `Result ⊤ E` with `Ok tt` in clauses; the code's `Ok(())` shows as
+  `Ok { }`, which is the same value.
+- A decision procedure and a readable predicate: state the predicate recursively over the same
+  list shape as the procedure (`[]`, `c ∷ []`, `c ∷ (d ∷ rest)`), prove `proc ≡ Ok tt ↔ Pred` by
+  induction with `bool-cases`/`opt-cases` helpers, and derive indexed corollaries
+  (`get_elem? l m ≡ Some x → …`) by a second induction. `absurd (grind_qf only (e))` refutes
+  `Err r ≡ Ok tt`, `None ≡ Some x` and `false ≡ true`; `cc (e)` gives `x ≡ y` from `Some x ≡ Some y`.
+- Large `b"\x.."` test constants (200 KB of certificates) cost nothing noticeable in the build.
+- Test failures print no message: `ssh agni-dev cat …/testlogs/X/X_test/test.log` names the test.
