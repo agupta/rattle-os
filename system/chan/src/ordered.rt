@@ -1,0 +1,277 @@
+//! A channel with one sender and one receiver whose contracts say what is delivered: the receiver gets
+//! exactly the values that were sent, each once, in the order sent.
+//!
+//! The two ends agree on a `Stream`, `K`. `K-Stream.allows n v` says what value number `n` may be, and
+//! `K-Stream.ends n` what may be true when the sender closes after `n` values. The sender proves
+//! `allows` of each value, and the receiver learns it of each value that it gets, at the same number.
+//! When `recv` returns `None`, the receiver learns `ends` of how many it got.
+//!
+//! The halves are ghost state from `std::algebra`, and take no room. The lock is a `Mutex` at level 30,
+//! as for `channel`.
+
+use std::algebra::Half;
+use std::marker::{Model, PhantomData};
+use std::sync::{Arc, Condvar, Leveled, Mutex};
+use crate::queue::Queue;
+
+/// What a channel's two ends agree on. Its members exist only in proofs.
+pub trait Stream<T> {
+    /// Of a value's number, from 0, and the value.
+    ghost allows: { ℕ → T → Type 0 };
+    /// Of how many values were sent, once the sender closes.
+    ghost ends: { ℕ → Type 0 };
+
+    /// The names of the two counts.
+    ghost sent: { ℕ };
+    ghost received: { ℕ };
+}
+
+/// What the ends share, behind the lock. `sent` counts what has been sent, `received` what has been
+/// received, and the queue holds the difference, numbered from `received` on.
+#[keyed_by(Stream)]
+struct State<T, K: Stream<T>> {
+    queue: Queue<T>,
+    sent: Half,
+    received: Half,
+    /// Whether the sender is open.
+    sender: bool,
+    /// Whether the receiver is open.
+    receiver: bool,
+    of: PhantomData<K>,
+    ghost names: { (sent.name ≡ K-Stream.sent) × (received.name ≡ K-Stream.received) },
+    ghost none_lost: { specs.count sent ≡ specs.count received + length queue.items },
+    ghost in_order: { specs.AreFrom K-Stream.allows (specs.count received) queue.items },
+    ghost ended: { sender ≡ false → K-Stream.ends (specs.count sent) },
+}
+
+#[keyed_by(Stream)]
+struct Shared<T, K: Stream<T>> {
+    state: Mutex<State<T, K>, Leveled>,
+    /// Notified after each change to `state`.
+    changed: Condvar,
+}
+
+/// The sending end. A contract sees how many values it has sent.
+#[keyed_by(Stream)]
+pub struct OrderedSender<T, K: Stream<T>> {
+    shared: Arc<Shared<T, K>>,
+    sent: Half,
+    ghost name: { sent.name ≡ K-Stream.sent },
+    ghost level: { shared.state ≡ Some 30 },
+}
+
+impl<T, K: Stream<T>> Model for OrderedSender<T, K> {
+    ghost Value = { ℕ };
+    ghost OrderedSender = { λ _ sent. specs.count sent };
+}
+
+/// The receiving end. A contract sees how many values it has received.
+#[keyed_by(Stream)]
+pub struct OrderedReceiver<T, K: Stream<T>> {
+    shared: Arc<Shared<T, K>>,
+    received: Half,
+    ghost name: { received.name ≡ K-Stream.received },
+    ghost level: { shared.state ≡ Some 30 },
+}
+
+impl<T, K: Stream<T>> Model for OrderedReceiver<T, K> {
+    ghost Value = { ℕ };
+    ghost OrderedReceiver = { λ _ received. specs.count received };
+}
+
+/// A channel that holds up to `capacity` values, 0 being taken as 1. Its proof needs two new pairs of
+/// halves, which `Half::pair()` makes, and a `K` that names them.
+#[total]
+pub fn ordered<T, K: Stream<T>>(
+    capacity: usize,
+    sent: (Half, Half),
+    received: (Half, Half),
+) -> (OrderedSender<T, K>, OrderedReceiver<T, K>)
+    requires sent { specs.AreNew K-Stream.sent sent }
+    requires received { specs.AreNew K-Stream.received received }
+    ensures { (result.0 ≡ 0) × (result.1 ≡ 0) }
+{
+    let ((sent, own_sent), (received, own_received)) = (sent, received);
+    let room = if capacity == 0 { 1 } else { capacity };
+    let state = State {
+        queue: Queue::new(room),
+        sent,
+        received,
+        sender: true,
+        receiver: true,
+        of: PhantomData,
+    };
+    let shared = Arc::new(Shared { state: Mutex::with_level(state), changed: Condvar::new() });
+    (
+        OrderedSender { shared: shared.clone(), sent: own_sent },
+        OrderedReceiver { shared, received: own_received },
+    )
+}
+
+/// The leftover queue, if `shared` was the last reference.
+#[total]
+fn take_rest<T, K: Stream<T>>(shared: Arc<Shared<T, K>>) -> Option<Queue<T>> {
+    match Arc::into_inner(shared) {
+        Some(inner) => {
+            let Shared { state, changed: _ } = inner;
+            let State { queue, sent: _, received: _, sender: _, receiver: _, of: _ } = state.into_inner();
+            Some(queue)
+        }
+        None => None,
+    }
+}
+
+impl<T, K: Stream<T>> OrderedSender<T, K> {
+    /// Sends `value` as value number `self`, sleeping while the queue is full. It gives `value` back if
+    /// the receiver is closed.
+    #[never_panics]
+    pub fn send(&mut self, value: T) -> Result<(), T>
+        requires { K-Stream.allows self.old value }
+        ensures { specs.Sent self.old value result self.new }
+    {
+        let (shared, sent) = (&*self.shared, &mut self.sent);
+        let mut value = value;
+        loop {
+            let mut guard = shared.state.lock();
+            let state = &mut *guard;
+            if !state.receiver || !state.sender {
+                guard.unlock();
+                return Err(value);
+            }
+            match state.queue.push(value) {
+                Ok(()) => {
+                    sent.advance(&mut state.sent);
+                    shared.changed.notify_all();
+                    guard.unlock();
+                    return Ok(());
+                }
+                Err(back) => {
+                    value = back;
+                    let listener = shared.changed.listen();
+                    guard.unlock();
+                    listener.wait();
+                }
+            }
+        }
+    }
+
+    /// Sends `value` if there is room now. It never sleeps.
+    pub fn try_send(&mut self, value: T) -> Result<(), T>
+        requires { K-Stream.allows self.old value }
+        ensures { specs.Sent self.old value result self.new }
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let (shared, sent) = (&*self.shared, &mut self.sent);
+        let mut guard = shared.state.lock();
+        let state = &mut *guard;
+        if !state.receiver || !state.sender {
+            guard.unlock();
+            return Err(value);
+        }
+        match state.queue.push(value) {
+            Ok(()) => {
+                sent.advance(&mut state.sent);
+                shared.changed.notify_all();
+                guard.unlock();
+                Ok(())
+            }
+            Err(back) => {
+                guard.unlock();
+                Err(back)
+            }
+        }
+    }
+
+    /// Closes the sending end, after the values that `ends` describes. If the receiver closed first, it
+    /// returns what is left in the queue.
+    pub fn close(self) -> Option<Queue<T>>
+        requires { K-Stream.ends self }
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let OrderedSender { shared, sent } = self;
+        let mut sent = sent;
+        {
+            let mut guard = shared.state.lock();
+            let state = &mut *guard;
+            sent.update(&mut state.sent);
+            state.sender = false;
+            shared.changed.notify_all();
+            guard.unlock();
+        }
+        take_rest(shared)
+    }
+}
+
+impl<T, K: Stream<T>> OrderedReceiver<T, K> {
+    /// Receives value number `self`, sleeping while the queue is empty and the sender is open. It returns
+    /// `None` once the sender has closed and every value it sent has been received.
+    #[never_panics]
+    pub fn recv(&mut self) -> Option<T>
+        ensures { specs.Receives K-Stream.allows K-Stream.ends self.old result self.new }
+    {
+        let (shared, received) = (&*self.shared, &mut self.received);
+        loop {
+            let mut guard = shared.state.lock();
+            let state = &mut *guard;
+            match state.queue.pop() {
+                Some(value) => {
+                    received.advance(&mut state.received);
+                    shared.changed.notify_all();
+                    guard.unlock();
+                    return Some(value);
+                }
+                None => {
+                    if !state.sender {
+                        received.update(&mut state.received);
+                        guard.unlock();
+                        return None;
+                    }
+                    let listener = shared.changed.listen();
+                    guard.unlock();
+                    listener.wait();
+                }
+            }
+        }
+    }
+
+    /// Receives value number `self` if it is there now. It never sleeps.
+    pub fn try_recv(&mut self) -> Option<T>
+        ensures { specs.TryReceives K-Stream.allows self.old result self.new }
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let (shared, received) = (&*self.shared, &mut self.received);
+        let mut guard = shared.state.lock();
+        let state = &mut *guard;
+        match state.queue.pop() {
+            Some(value) => {
+                received.advance(&mut state.received);
+                shared.changed.notify_all();
+                guard.unlock();
+                Some(value)
+            }
+            None => {
+                guard.unlock();
+                None
+            }
+        }
+    }
+
+    /// Closes the receiving end, so that `send` gives values back from now on. If the sender closed
+    /// first, it returns what is left in the queue.
+    pub fn close(self) -> Option<Queue<T>>
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let OrderedReceiver { shared, received: _ } = self;
+        {
+            let mut guard = shared.state.lock();
+            guard.receiver = false;
+            shared.changed.notify_all();
+            guard.unlock();
+        }
+        take_rest(shared)
+    }
+}
