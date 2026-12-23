@@ -1,0 +1,103 @@
+//! Runs a few async tasks on `sched`'s executor, with four workers.
+
+#![dialect(Rust)]
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use sched::Executor;
+
+/// Pending once, after waking itself, and then ready.
+struct YieldNow {
+    yielded: bool,
+}
+
+impl Future for YieldNow {
+    type Output = ();
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        if self.yielded {
+            return Poll::Ready(());
+        }
+        self.yielded = true;
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+/// A flag that one task sets and another waits for.
+struct Signal {
+    state: Mutex<(bool, Option<Waker>)>,
+}
+
+/// Pending until the signal is set; it is woken by the setter, not by itself.
+struct Wait {
+    signal: Arc<Signal>,
+}
+
+impl Future for Wait {
+    type Output = ();
+
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<()> {
+        let mut state = self.signal.state.lock().unwrap();
+        if state.0 {
+            return Poll::Ready(());
+        }
+        state.1 = Some(context.waker().clone());
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+fn set(signal: &Signal) {
+    let waker = {
+        let mut state = signal.state.lock().unwrap();
+        state.0 = true;
+        state.1.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+async fn counter(n: u32, done: Arc<AtomicU32>) {
+    for step in 0..3 {
+        YieldNow { yielded: false }.await;
+        println!("task {} step {}", n, step);
+    }
+    done.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn waiter(signal: Arc<Signal>, done: Arc<AtomicU32>) {
+    println!("waiter: waiting for the signal");
+    Wait { signal }.await;
+    println!("waiter: woken by the setter");
+    done.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn setter(signal: Arc<Signal>, done: Arc<AtomicU32>) {
+    for _ in 0..5 {
+        YieldNow { yielded: false }.await;
+    }
+    println!("setter: setting the signal");
+    set(&signal);
+    done.fetch_add(1, Ordering::SeqCst);
+}
+
+fn main() {
+    let done = Arc::new(AtomicU32::new(0));
+    let signal = Arc::new(Signal { state: Mutex::new((false, None)) });
+    let executor = Executor::new(4);
+    executor.spawn(waiter(signal.clone(), done.clone()));
+    for n in 0..4 {
+        executor.spawn(counter(n, done.clone()));
+    }
+    executor.spawn(setter(signal, done.clone()));
+    executor.run();
+    println!("sched demo: {} of 6 tasks finished", done.load(Ordering::SeqCst));
+}

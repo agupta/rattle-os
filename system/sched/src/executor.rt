@@ -1,0 +1,338 @@
+//! The executor: runs `async` tasks, polling each again only after its waker has run.
+//!
+//! All shared state is in one `Mutex<State, Leveled>` at level 20. Each critical section is its own
+//! function, proved total (given the level) and free of panics, and no lock is held while a task is
+//! polled, dropped or woken.
+
+use core::future::Future;
+use std::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use std::sync::{Arc, Leveled, Mutex};
+use std::thread;
+use std::mem::replace;
+use std::task::Wake;
+use crate::RunQueue;
+
+/// A spawned task, with its type hidden.
+type Task = Pin<Box<dyn Future<Output = ()> + Send + Drop>>;
+
+/// Where task `id` lives while it is unfinished.
+#[derive(Drop)]
+struct Slot {
+    /// `None` while the task is being polled, and after it finishes.
+    task: Option<Task>,
+    /// Counts the tasks that have had this id, so that a stale waker wakes nothing.
+    generation: u64,
+    /// The task's waker ran while another worker was polling it.
+    notified: bool,
+}
+
+/// What `take_ready` found.
+#[derive(Drop)]
+enum Step {
+    /// Poll this task, which has this id and generation.
+    Run(u32, u64, Task),
+    /// A woken id that has no task to poll now: stale, or being polled.
+    Skip,
+    /// Nothing is woken, but some task is unfinished.
+    Idle,
+    /// Every task has finished.
+    Done,
+}
+
+#[derive(Drop)]
+struct State {
+    slots: Vec<Slot>,
+    /// Ids whose slots are free.
+    free: Vec<u32>,
+    /// Tasks that are woken and not yet polled since. A new task counts as woken.
+    ready: RunQueue,
+    /// Tasks that found no free id, which get one when a task finishes.
+    overflow: Vec<Task>,
+    /// Tasks spawned and not yet finished.
+    live: usize,
+}
+
+impl State {
+    #[total]
+    fn new() -> State {
+        State { slots: Vec::new(), free: Vec::new(), ready: RunQueue::new(), overflow: Vec::new(), live: 0 }
+    }
+
+    /// Gives `task` an id, and marks it woken.
+    #[total]
+    fn add(&mut self, task: Task)
+        ensures adds_one_id { (self.new.ready ≡ self.old.ready) ⊎ ((i : ℕ) × (self.new.ready ≡ specs.add i self.old.ready)) }
+    {
+        self.live = self.live.saturating_add(1);
+        match self.free.pop() {
+            Some(id) => {
+                let i = id as usize;
+                if i < self.slots.len() {
+                    self.keep(i, task);
+                    self.ready.add(id);
+                } else {
+                    self.overflow.push(task);
+                }
+            }
+            None => {
+                let n = self.slots.len();
+                if n < 4294967295 {
+                    self.slots.push(Slot { task: Some(task), generation: 0, notified: false });
+                    self.ready.add(n as u32);
+                } else {
+                    self.overflow.push(task);
+                }
+            }
+        }
+    }
+
+    /// Puts `task` in slot `i`. A task found there (none is, by construction) is moved to `overflow`
+    /// rather than dropped, since a task's drop may panic.
+    #[total]
+    fn keep(&mut self, i: usize, task: Task)
+        ensures same_ready { self.new.ready ≡ self.old.ready }
+    {
+        if i < self.slots.len() {
+            match replace(&mut self.slots[i].task, Some(task)) {
+                Some(old) => self.overflow.push(old),
+                None => {}
+            }
+        } else {
+            self.overflow.push(task);
+        }
+    }
+
+    /// Marks task `id` woken, if `generation` is still its.
+    #[total]
+    fn wake(&mut self, id: u32, generation: u64)
+        ensures adds_only_id { (self.new.ready ≡ self.old.ready) ⊎ (self.new.ready ≡ specs.add id self.old.ready) }
+    {
+        let i = id as usize;
+        if i < self.slots.len() {
+            if self.slots[i].generation == generation {
+                self.ready.add(id);
+            }
+        }
+    }
+
+    /// Takes the first woken task out of its slot.
+    #[total]
+    fn take_ready(&mut self) -> Step
+        ensures polls_woken { (id g : ℕ) (t : _) → result ≡ types.Run id g t → specs.head self.old.ready ≡ Some id }
+    {
+        match self.ready.next() {
+            None => {
+                if self.live == 0 {
+                    Step::Done
+                } else {
+                    Step::Idle
+                }
+            }
+            Some(id) => {
+                self.ready.remove(id);
+                let i = id as usize;
+                if i < self.slots.len() {
+                    match self.slots[i].task.take() {
+                        Some(task) => Step::Run(id, self.slots[i].generation, task),
+                        None => {
+                            // Another worker is polling it: it is polled again when put back.
+                            self.slots[i].notified = true;
+                            Step::Skip
+                        }
+                    }
+                } else {
+                    Step::Skip
+                }
+            }
+        }
+    }
+
+    /// Puts back a task that returned `Pending`. It is woken again only if `notified` says that its
+    /// waker ran during the poll and another worker popped its id meanwhile.
+    #[total]
+    fn put_back(&mut self, id: u32, task: Task)
+        ensures requeues_only_if_notified {
+            (self.new.ready ≡ self.old.ready)
+            ⊎ (specs.WasNotified self.old.slots id × (self.new.ready ≡ specs.add id self.old.ready))
+        }
+    {
+        let i = id as usize;
+        let requeue = self.take_notified(i);
+        self.keep(i, task);
+        if requeue {
+            self.ready.add(id);
+        }
+    }
+
+    /// Clears slot `i`'s `notified`, and says whether it was set.
+    #[total]
+    fn take_notified(&mut self, i: usize) -> bool
+        ensures same_ready { self.new.ready ≡ self.old.ready }
+        ensures was_set { result ≡ true → specs.WasNotified self.old.slots i }
+    {
+        if i < self.slots.len() {
+            if self.slots[i].notified {
+                self.slots[i].notified = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Frees the id of a task that returned `Ready`, and gives it to a task that waits for one.
+    #[total]
+    fn finish(&mut self, id: u32)
+        ensures unwakes {
+            (self.new.ready ≡ self.old.ready)
+            ⊎ (self.new.ready ≡ specs.del id self.old.ready)
+            ⊎ (self.new.ready ≡ specs.add id (specs.del id self.old.ready))
+        }
+    {
+        self.live = self.live.saturating_sub(1);
+        let i = id as usize;
+        if i < self.slots.len() {
+            self.slots[i].generation = self.slots[i].generation.wrapping_add(1);
+            self.slots[i].notified = false;
+            self.ready.remove(id);
+            match self.overflow.pop() {
+                Some(task) => {
+                    self.keep(i, task);
+                    self.ready.add(id);
+                }
+                None => self.free.push(id),
+            }
+        }
+    }
+}
+
+/// The lock, at level 20.
+type Shared = Mutex<State, Leveled>;
+
+fn add_task(shared: &Shared, task: Task)
+    total_if { specs.MayLock shared.now this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let mut guard = shared.lock();
+    guard.add(task);
+    guard.unlock();
+}
+
+fn wake_task(shared: &Shared, id: u32, generation: u64)
+    total_if { specs.MayLock shared.now this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let mut guard = shared.lock();
+    guard.wake(id, generation);
+    guard.unlock();
+}
+
+fn take_ready(shared: &Shared) -> Step
+    total_if { specs.MayLock shared.now this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let mut guard = shared.lock();
+    let step = guard.take_ready();
+    guard.unlock();
+    step
+}
+
+fn put_back(shared: &Shared, id: u32, task: Task)
+    total_if { specs.MayLock shared.now this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let mut guard = shared.lock();
+    guard.put_back(id, task);
+    guard.unlock();
+}
+
+fn finish(shared: &Shared, id: u32)
+    total_if { specs.MayLock shared.now this-call.lock_limit }
+    panics_only_if { ⊥ }
+{
+    let mut guard = shared.lock();
+    guard.finish(id);
+    guard.unlock();
+}
+
+/// What a task's `Waker` owns.
+#[derive(Drop)]
+struct TaskWaker {
+    id: u32,
+    generation: u64,
+    shared: Arc<Shared>,
+}
+
+impl Wake for TaskWaker {
+    fn wake(self: Arc<Self>) {
+        wake_task(&self.shared, self.id, self.generation);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        wake_task(&self.shared, self.id, self.generation);
+    }
+}
+
+/// Runs `async` tasks.
+pub struct Executor {
+    shared: Arc<Shared>,
+    workers: usize,
+    ghost leveled: { shared ≡ Some 20 },
+}
+
+impl Executor {
+    /// An executor with no tasks, whose `run` polls on `workers` threads (at least one).
+    #[total]
+    pub fn new(workers: usize) -> Executor {
+        Executor { shared: Arc::new(Mutex::with_level(State::new())), workers }
+    }
+
+    /// Adds a task, which counts as woken. It never panics, and ends unless it waits for a lock
+    /// at a level of 20 or below.
+    pub fn spawn<F: Future<Output = ()> + Send + Drop + 'static>(&self, task: F)
+        total_if { specs.MayLock (Some 20) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let task: Task = Box::pin(task);
+        add_task(&self.shared, task);
+    }
+
+    /// Polls woken tasks on `workers` threads until every task has finished.
+    pub fn run(self) {
+        let Executor { shared, workers } = self;
+        work_on(&shared, workers);
+    }
+}
+
+/// Runs `work` on `workers` threads, this one included.
+fn work_on(shared: &Arc<Shared>, workers: usize) {
+    if workers <= 1 {
+        work(shared);
+    } else {
+        thread::join(|| work(shared), || work_on(shared, workers - 1));
+    }
+}
+
+/// One worker: polls woken tasks until every task has finished.
+fn work(shared: &Arc<Shared>) {
+    loop {
+        match take_ready(shared) {
+            Step::Run(id, generation, mut task) => {
+                let waker = Waker::from(Arc::new(TaskWaker { id, generation, shared: shared.clone() }));
+                let mut context = Context::from_waker(&waker);
+                let poll = task.as_mut().poll(&mut context);
+                drop(waker);
+                match poll {
+                    Poll::Ready(()) => {
+                        drop(task);
+                        finish(shared, id);
+                    }
+                    Poll::Pending => put_back(shared, id, task),
+                }
+            }
+            Step::Skip => {}
+            Step::Idle => thread::yield_now(),
+            Step::Done => return,
+        }
+    }
+}
