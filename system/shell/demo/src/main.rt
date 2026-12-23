@@ -1,0 +1,106 @@
+#![targets("x86_64-linux")]
+
+//! The shell on standard input and output: each byte goes through the line editor, whose echo is
+//! written back, and each finished line is parsed and run against an in-memory store. It stops at
+//! `halt` or at the end of its input. Only the I/O loop in `main` is unproved; `handle_byte` and
+//! `handle_line` carry contracts in terms of the shell's specs.
+
+use shell::{execute, parse, LineEditor, Outcome, ParseError};
+use std::io;
+use store::Store;
+
+ghost { use Rattle.shell.specs as shell };
+ghost { from Rattle.shell.types use Command };
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+#[total]
+fn message(error: ParseError) -> &'static [u8] {
+    match error {
+        ParseError::Empty => b"",
+        ParseError::Unknown => b"error: unknown command (try help)\n",
+        ParseError::Arity => b"error: wrong number of arguments\n",
+        ParseError::BadHash => b"error: a hash is 64 hexadecimal digits\n",
+        ParseError::Unterminated => b"error: unterminated quote\n",
+        ParseError::BadEscape => b"error: only \\\" and \\\\ may follow a backslash in quotes\n",
+    }
+}
+
+/// Runs a finished line. A command does what `execute` says; any other line changes nothing.
+#[total]
+fn handle_line(line: &[u8], store: &mut Store, out: &mut Vec<u8>) -> Outcome
+    ensures state { store.new ≡ specs.after_line store.old (shell.parse line.now) }
+    ensures output {
+        (c : Command) → shell.parse line.now ≡ Ok c → out.new ≡ out.old ++ shell.response store.old c
+    }
+    ensures outcome { result ≡ specs.outcome_of (shell.parse line.now) }
+{
+    match parse(line) {
+        Ok(cmd) => execute(cmd, store, out),
+        Err(error) => {
+            push_all(out, message(error));
+            Outcome::Continue
+        }
+    }
+}
+
+/// Takes one byte: the editor's echo goes to `out`, and then the output of the line, if it finished one.
+#[total]
+fn handle_byte(editor: &mut LineEditor, store: &mut Store, byte: u8, out: &mut Vec<u8>) -> Outcome
+    ensures editor { editor.new ≡ (shell.edit editor.old byte).0 }
+    ensures state { store.new ≡ specs.after_byte store.old editor.old byte }
+    ensures outcome { result ≡ specs.outcome_finished (shell.edit editor.old byte).2 }
+{
+    match editor.feed(byte, out) {
+        Some(line) => handle_line(line.as_slice(), store, out),
+        None => Outcome::Continue,
+    }
+}
+
+/// Takes bytes until one finishes a `halt`.
+#[total]
+fn handle_bytes(editor: &mut LineEditor, store: &mut Store, bytes: &[u8], out: &mut Vec<u8>) -> Outcome {
+    for &b in bytes {
+        match handle_byte(editor, store, b, out) {
+            Outcome::Exit => return Outcome::Exit,
+            Outcome::Continue => {}
+        }
+    }
+    Outcome::Continue
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut editor = LineEditor::new();
+    let mut store = Store::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            return 0;
+        }
+        let mut out = Vec::new();
+        let outcome = handle_bytes(&mut editor, &mut store, buffer.split_at(count).0, &mut out);
+        match io::write_all(OUTPUT, &out) {
+            Ok(()) => {}
+            Err(_) => return 2,
+        }
+        match outcome {
+            Outcome::Exit => return 0,
+            Outcome::Continue => {}
+        }
+    }
+}
