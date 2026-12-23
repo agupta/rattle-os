@@ -16,8 +16,19 @@ impl Store {
     pub fn root(&self) -> Option<[u8; 32]>;
     pub fn encode(&self) -> Vec<u8>;
     pub fn recover(log: &[u8]) -> Store;
+    pub fn recover_end(log: &[u8]) -> (Store, usize);   // also where parsing stopped
+    pub fn len(&self) -> usize;                         // the number of objects
 }
+pub fn put_record(object: &[u8]) -> Vec<u8>;            // one record, as encode writes it
+pub fn root_record(hash: &[u8; 32]) -> Vec<u8>;
 ```
+
+`recover_end` also ensures `Prefix (take end log) store` (`specs/Boundary.antt`: the bytes before
+`end` are complete records that replay to `store`, whatever follows them) and that nothing parses
+at `end`. `lemmas/Boundary.antt` proves what a writer of the log needs: `prefix-put` and
+`prefix-root` (appending a record to a `Prefix` gives the next state's `Prefix`), `recover-prefix`
+(a `Prefix` followed by bytes that don't parse recovers its state), `recover-torn`, and
+`parse-zero` (bytes starting with 0 don't parse, so zeros after a log end it).
 
 `tools/rbuild build //store` proves all of it, with no axioms; `tools/rbuild test //store:all` runs
 the test vectors and round trips in `src/tests.rt`.
