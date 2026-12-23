@@ -20,9 +20,16 @@ from Rattle.crypto.crate.needs use
     x25519-fe_mul-overflow_add-e2-goal,
     x25519-fe_mul-overflow_add-e3-goal,
     x25519-fe_mul-returns-goal,
-    x25519-fe_invert-loop-j-preserved-goal
+    x25519-fe_invert-loop-j-preserved-goal,
+    x25519-x25519-loop-j-preserved-goal,
+    x25519-x25519-returns-goal
 from Rattle.crypto.specs.Limbs use Fe, value5, elem, Tight, Loose, inv_bit, inv_prefix
-from Rattle.crypto.specs.X25519 use P25519, fmul
+from Rattle.crypto.specs.X25519 use P25519, fmul, fadd, fsub, cswap, ladder, ladder_step, decode_u, decode_scalar, encode_u, x25519
+from Rattle.crypto.specs.Poly1305 use le_bytes_to_num, le_bytes
+from Rattle.crypto.crate.proofs.Chacha20 use read
+from native.Bits use two-pow-pos
+from native.List use length-set, length-take_of_le, take_of_length-le, take-append-drop
+from native.Nat use div-div-eq-div-mul, add-mul-div_right, mod-mod, mul-mod-mod
 from RattleLanguage.Target use address_space
 from native.Bool use eqb-eq-false_iff
 from Rattle.crypto.crate.proofs.Poly1305 use lt-mul
@@ -313,3 +320,242 @@ x25519-fe_invert-loop-j-preserved known =
         ap (λ a. (j + 1) % a) known.wide_words.address_space
         ∙ (let small : (j + 1) % 2 ^ 64 ≡ j + 1 = omega (known.loop-j-test.is) in small) in
     rw next (omega (known.loop-j-test.is), step.0, step.1)
+
+-- ---- the ladder
+
+pub cong2 : {B : Type 0} (f : ℕ → ℕ → B) {a a' b b' : ℕ} → a ≡ a' → b ≡ b' → f a b ≡ f a' b'
+cong2 f {a} {a'} {b} {b'} p q = ap (λ x. f x b) p ∙ ap (λ y. f a' y) q
+
+pub ladder-next : (x k j : ℕ) → ladder x k (j + 1) ≡ ladder_step x k (254 - j) (ladder x k j)
+ladder-next x k j = ap (ladder x k) (let e : j + 1 ≡ suc j = omega in e)
+
+-- Bit t of lo + hi 2 ^ 128 is bit t - 128 of hi, for t at least 128 ...
+pub bit-high : (lo hi t : ℕ) → lo < 340282366920938463463374607431768211456 → 128 ≤ t
+    → ((lo + hi * 340282366920938463463374607431768211456) / 2 ^ t) % 2 ≡ (hi / 2 ^ (t - 128)) % 2
+bit-high lo hi t small big =
+    let v = lo + hi * 340282366920938463463374607431768211456 in
+    let split : 2 ^ t ≡ 340282366920938463463374607431768211456 * 2 ^ (t - 128) =
+        ap (λ n. 2 ^ n) (let e : t ≡ 128 + (t - 128) = omega big in e) ∙ pow-add 2 128 (t - 128) in
+    let top : v / 340282366920938463463374607431768211456 ≡ hi = omega small in
+    ap (λ x. x % 2)
+        (ap (λ d. v / d) split ∙ sym (div-div-eq-div-mul v 340282366920938463463374607431768211456 (2 ^ (t - 128)))
+         ∙ ap (λ x. x / 2 ^ (t - 128)) top)
+
+-- ... and bit t of lo below that.
+pub bit-low : (lo hi t : ℕ) → t < 128
+    → ((lo + hi * 340282366920938463463374607431768211456) / 2 ^ t) % 2 ≡ (lo / 2 ^ t) % 2
+bit-low lo hi t small =
+    let Y = 2 ^ (127 - t) in
+    let split : 340282366920938463463374607431768211456 ≡ 2 ^ t * (Y * 2) =
+        ap (λ n. 2 ^ n) (let e : 128 ≡ t + suc (127 - t) = omega small in e) ∙ pow-add 2 t (suc (127 - t))
+        ∙ ap (λ y. 2 ^ t * y) (pow-suc 2 (127 - t)) in
+    let shape : lo + hi * 340282366920938463463374607431768211456 ≡ lo + (hi * (Y * 2)) * 2 ^ t =
+        ap (λ n. lo + hi * n) split ∙ (let e : lo + hi * (2 ^ t * (Y * 2)) ≡ lo + (hi * (Y * 2)) * 2 ^ t = omega in e) in
+    let d : (lo + (hi * (Y * 2)) * 2 ^ t) / 2 ^ t ≡ lo / 2 ^ t + hi * (Y * 2) =
+        add-mul-div_right lo (hi * (Y * 2)) {z = 2 ^ t} (two-pow-pos t) in
+    let even : (lo / 2 ^ t + hi * (Y * 2)) % 2 ≡ (lo / 2 ^ t) % 2 = omega in
+    ap (λ x. (x / 2 ^ t) % 2) shape ∙ ap (λ x. x % 2) d ∙ even
+
+pub x25519-x25519-loop-j-preserved {𝓁} : x25519-x25519-loop-j-preserved-goal {𝓁}
+x25519-x25519-loop-j-preserved known =
+    let j = known.loop-j.j in
+    let inv = known.loop-j.invariant in
+    let klo = known.le_num-klo.result in
+    let khi = known.le_num-khi.result in
+    let X1 = elem known.fe_load-x1.result in
+    let K = klo + khi * 340282366920938463463374607431768211456 in
+    let L = ladder X1 K j in
+    let t = 254 - j in
+    let ti : known.t.result ≡ t = known.t.is in
+    let KT = (K / 2 ^ t) % 2 in
+    let at-t : (K / 2 ^ known.t.result) % 2 ≡ KT = ap (λ s. (K / 2 ^ s) % 2) ti in
+    let kt : known.if-t-ge128.k_t ≡ KT =
+        elim known.if-t-ge128.branch [
+          inl way ↦ way.k_t-is ∙ way.k_t.is ∙ sym (bit-high klo khi known.t.result inv.11 way.if-t-ge128.is) ∙ at-t
+        | inr way ↦ way.k_t-is ∙ way.k_t.is ∙ sym (bit-low klo khi known.t.result way.if-t-ge128.is) ∙ at-t ] in
+    let S = bit_xor L.4 KT in
+    let sw : known.swap.result ≡ S = known.swap.is ∙ cong2 bit_xor inv.5 kt in
+    let csx = known.fe_cswap-xs.ensures.value in
+    let csz = known.fe_cswap-zs.ensures.value in
+    let lx2 = elem known.loop-j.x2 in
+    let lx3 = elem known.loop-j.x3 in
+    let lz2 = elem known.loop-j.z2 in
+    let lz3 = elem known.loop-j.z3 in
+    let X2 = (cswap S L.0 L.2).0 in
+    let X3 = (cswap S L.0 L.2).1 in
+    let Z2 = (cswap S L.1 L.3).0 in
+    let Z3 = (cswap S L.1 L.3).1 in
+    let hx2 : elem known.fe_cswap-xs.result.0 ≡ X2 =
+        csx.0 ∙ ap (λ w. (cswap w lx2 lx3).0) sw ∙ cong2 (λ a b. (cswap S a b).0) inv.1 inv.3 in
+    let hx3 : elem known.fe_cswap-xs.result.1 ≡ X3 =
+        csx.1 ∙ ap (λ w. (cswap w lx2 lx3).1) sw ∙ cong2 (λ a b. (cswap S a b).1) inv.1 inv.3 in
+    let hz2 : elem known.fe_cswap-zs.result.0 ≡ Z2 =
+        csz.0 ∙ ap (λ w. (cswap w lz2 lz3).0) sw ∙ cong2 (λ a b. (cswap S a b).0) inv.2 inv.4 in
+    let hz3 : elem known.fe_cswap-zs.result.1 ≡ Z3 =
+        csz.1 ∙ ap (λ w. (cswap w lz2 lz3).1) sw ∙ cong2 (λ a b. (cswap S a b).1) inv.2 inv.4 in
+    let A = fadd X2 Z2 in
+    let ha : elem known.fe_add-a.result ≡ A = known.fe_add-a.ensures.value.0 ∙ cong2 fadd hx2 hz2 in
+    let AA = fmul A A in
+    let haa : elem known.fe_mul-aa.result ≡ AA = known.fe_mul-aa.ensures.value.0 ∙ cong2 fmul ha ha in
+    let B = fsub X2 Z2 in
+    let hb : elem known.fe_sub-b.result ≡ B = known.fe_sub-b.ensures.value.0 ∙ cong2 fsub hx2 hz2 in
+    let BB = fmul B B in
+    let hbb : elem known.fe_mul-bb.result ≡ BB = known.fe_mul-bb.ensures.value.0 ∙ cong2 fmul hb hb in
+    let E = fsub AA BB in
+    let he : elem known.fe_sub-e.result ≡ E = known.fe_sub-e.ensures.value.0 ∙ cong2 fsub haa hbb in
+    let C = fadd X3 Z3 in
+    let hc : elem known.fe_add-c.result ≡ C = known.fe_add-c.ensures.value.0 ∙ cong2 fadd hx3 hz3 in
+    let D = fsub X3 Z3 in
+    let hd : elem known.fe_sub-d.result ≡ D = known.fe_sub-d.ensures.value.0 ∙ cong2 fsub hx3 hz3 in
+    let DA = fmul D A in
+    let hda : elem known.fe_mul-da.result ≡ DA = known.fe_mul-da.ensures.value.0 ∙ cong2 fmul hd ha in
+    let CB = fmul C B in
+    let hcb : elem known.fe_mul-cb.result ≡ CB = known.fe_mul-cb.ensures.value.0 ∙ cong2 fmul hc hb in
+    let hsum : elem known.fe_add-sum.result ≡ fadd DA CB = known.fe_add-sum.ensures.value.0 ∙ cong2 fadd hda hcb in
+    let hdiff : elem known.fe_sub-diff.result ≡ fsub DA CB = known.fe_sub-diff.ensures.value.0 ∙ cong2 fsub hda hcb in
+    let hdiff2 : elem known.fe_mul-diff2.result ≡ fmul (fsub DA CB) (fsub DA CB) =
+        known.fe_mul-diff2.ensures.value.0 ∙ cong2 fmul hdiff hdiff in
+    let ha24e : elem known.fe_mul-a24e.result ≡ fmul 121665 E =
+        known.fe_mul-a24e.ensures.value.0 ∙ ap (λ y. fmul 121665 y) he in
+    let hinner : elem known.fe_add-inner.result ≡ fadd AA (fmul 121665 E) =
+        known.fe_add-inner.ensures.value.0 ∙ cong2 fadd haa ha24e in
+    let step = ladder-next X1 K j in
+    let nx2 : elem known.fe_mul-x2.result ≡ (ladder X1 K (j + 1)).0 =
+        known.fe_mul-x2.ensures.value.0 ∙ cong2 fmul haa hbb ∙ ap (λ s. s.0) (sym step) in
+    let nz2 : elem known.fe_mul-z2.result ≡ (ladder X1 K (j + 1)).1 =
+        known.fe_mul-z2.ensures.value.0 ∙ cong2 fmul he hinner ∙ ap (λ s. s.1) (sym step) in
+    let nx3 : elem known.fe_mul-x3.result ≡ (ladder X1 K (j + 1)).2 =
+        known.fe_mul-x3.ensures.value.0 ∙ cong2 fmul hsum hsum ∙ ap (λ s. s.2) (sym step) in
+    let nz3 : elem known.fe_mul-z3.result ≡ (ladder X1 K (j + 1)).3 =
+        known.fe_mul-z3.ensures.value.0 ∙ ap (λ y. fmul X1 y) hdiff2 ∙ ap (λ s. s.3) (sym step) in
+    let nsw : known.if-t-ge128.k_t ≡ (ladder X1 K (j + 1)).4 = kt ∙ ap (λ s. s.4) (sym step) in
+    let next : (j + 1) % address_space known.target ≡ j + 1 =
+        ap (λ a. (j + 1) % a) known.wide_words.address_space
+        ∙ (let small : (j + 1) % 2 ^ 64 ≡ j + 1 = omega (known.loop-j-test.is) in small) in
+    rw next (omega (known.loop-j-test.is), nx2, nz2, nx3, nz3, nsw,
+        known.fe_mul-x2.ensures.value.1, known.fe_mul-z2.ensures.value.1, known.fe_mul-x3.ensures.value.1,
+        known.fe_mul-z3.ensures.value.1, inv.10, inv.11)
+
+-- ---- bytes in and out
+
+pub le-append : (a b : List ℕ) → le_bytes_to_num (a ++ b) ≡ le_bytes_to_num a + 256 ^ length a * le_bytes_to_num b
+le-append [] b = omega
+le-append (x ∷ a) b =
+    let ih = le-append a b in
+    let pw : 256 ^ suc (length a) ≡ 256 ^ length a * 256 = pow-suc 256 (length a) in
+    omega (ih, pw)
+
+-- A 32-byte string, read as its two 16-byte halves.
+pub halves : (l x y : List ℕ) (a b : ℕ) → length l ≡ 32
+    → x ≡ drop 0 (take 16 l) → y ≡ drop 16 (take 32 l)
+    → a ≡ le_bytes_to_num x + 0 * 256 ^ length x → b ≡ le_bytes_to_num y + 0 * 256 ^ length y
+    → a + b * 340282366920938463463374607431768211456 ≡ le_bytes_to_num l
+halves l x y a b len hx hy ha hb =
+    let t32 : take 32 l ≡ l = take_of_length-le l {i = 32} (omega len) in
+    let x' : x ≡ take 16 l = hx in
+    let y' : y ≡ drop 16 l = hy ∙ ap (drop 16) t32 in
+    let lx : length (take 16 l) ≡ 16 = length-take_of_le 16 l (omega len) in
+    let c : 256 ^ length (take 16 l) ≡ 340282366920938463463374607431768211456 = ap (λ n. 256 ^ n) lx in
+    let app : le_bytes_to_num l ≡ le_bytes_to_num (take 16 l) + 256 ^ length (take 16 l) * le_bytes_to_num (drop 16 l) =
+        ap le_bytes_to_num (sym (take-append-drop 16 l)) ∙ le-append (take 16 l) (drop 16 l) in
+    let ha' : a ≡ le_bytes_to_num (take 16 l) = ha ∙ (let e : le_bytes_to_num x + 0 * 256 ^ length x ≡ le_bytes_to_num x = omega in e) ∙ ap le_bytes_to_num x' in
+    let hb' : b ≡ le_bytes_to_num (drop 16 l) = hb ∙ (let e : le_bytes_to_num y + 0 * 256 ^ length y ≡ le_bytes_to_num y = omega in e) ∙ ap le_bytes_to_num y' in
+    let app' : le_bytes_to_num l ≡ le_bytes_to_num (take 16 l) + 340282366920938463463374607431768211456 * le_bytes_to_num (drop 16 l) =
+        app ∙ ap (λ q. le_bytes_to_num (take 16 l) + q * le_bytes_to_num (drop 16 l)) c in
+    omega (app', ha', hb')
+
+-- Two little-endian byte strings, end to end.
+pub le-split : (k m lo hi : ℕ) → lo < 256 ^ k → le_bytes k lo ++ le_bytes m hi ≡ le_bytes (k + m) (lo + 256 ^ k * hi)
+le-split zero m lo hi small =
+    let z : lo ≡ 0 = omega small in
+    sym (cong2 le_bytes (let e : zero + m ≡ m = omega in e) (let e : lo + 256 ^ zero * hi ≡ hi = omega z in e))
+le-split (suc k) m lo hi small =
+    let pw : 256 ^ suc k ≡ 256 ^ k * 256 = pow-suc 256 k in
+    let ih = le-split k m (lo / 256) hi (omega (small, pw)) in
+    let v = lo + 256 ^ suc k * hi in
+    let low : v % 256 ≡ lo % 256 = omega pw in
+    let rest : v / 256 ≡ lo / 256 + 256 ^ k * hi = omega pw in
+    let shape : le_bytes (suc k + m) v ≡ le_bytes (suc (k + m)) v = ap (λ n. le_bytes n v) (let e : suc k + m ≡ suc (k + m) = omega in e) in
+    ap (λ r. lo % 256 ∷ r) ih
+    ∙ sym (cong2 (λ a w. a ∷ le_bytes (k + m) w) low rest)
+    ∙ sym shape
+
+pub x25519-x25519-returns {𝓁} : x25519-x25519-returns-goal {𝓁}
+unfolding x25519
+x25519-x25519-returns known =
+    let k = known.args.k.now in
+    let u = known.args.u.now in
+    let inv = known.loop-j.invariant in
+    let klen = known.ranges.k-length in
+    let ulen = known.ranges.u-length in
+    -- u
+    let eu : known.element-ul.value ≡ get_or u 31 0 = sym (read u 31 known.element-ul.is (omega ulen)) in
+    let UL = set u 31 (bit_and known.element-ul.value 127) in
+    let hu : known.le_num-ulo.result + known.le_num-uhi.result * 340282366920938463463374607431768211456 ≡ decode_u u =
+        halves UL known.index-3.result.now known.index-4.result.now known.le_num-ulo.result known.le_num-uhi.result
+            (length-set u 31 _ ∙ ulen) known.index-3.ensures.value known.index-4.ensures.value
+            known.le_num-ulo.ensures.value known.le_num-uhi.ensures.value
+        ∙ ap (λ v. le_bytes_to_num (set u 31 (bit_and v 127))) eu in
+    let X1 = elem known.fe_load-x1.result in
+    let hX1 : X1 ≡ decode_u u % P25519 =
+        ap (λ v. v % P25519) (known.fe_load-x1.ensures.value.0 ∙ hu) in
+    -- k
+    let e1 : known.element-kl.value ≡ get_or k 0 0 = sym (read k 0 known.element-kl.is (omega klen)) in
+    let A0 = set k 0 (bit_and known.element-kl.value 248) in
+    let k0 = set k 0 (bit_and (get_or k 0 0) 248) in
+    let a0 : A0 ≡ k0 = ap (λ v. set k 0 (bit_and v 248)) e1 in
+    let l0 : length A0 ≡ 32 = length-set k 0 _ ∙ klen in
+    let e2 : known.element-kl-2.value ≡ get_or k0 31 0 =
+        sym (read A0 31 known.element-kl-2.is (omega l0)) ∙ ap (λ l. get_or l 31 0) a0 in
+    let A1 = set A0 31 (bit_and known.element-kl-2.value 127) in
+    let k1 = set k0 31 (bit_and (get_or k0 31 0) 127) in
+    let a1 : A1 ≡ k1 = ap (λ l. set l 31 (bit_and known.element-kl-2.value 127)) a0 ∙ ap (λ v. set k0 31 (bit_and v 127)) e2 in
+    let l1 : length A1 ≡ 32 = length-set A0 31 _ ∙ l0 in
+    let e3 : known.element-kl-3.value ≡ get_or k1 31 0 =
+        sym (read A1 31 known.element-kl-3.is (omega l1)) ∙ ap (λ l. get_or l 31 0) a1 in
+    let A2 = set A1 31 (bit_or known.element-kl-3.value 64) in
+    let a2 : A2 ≡ set k1 31 (bit_or (get_or k1 31 0) 64) =
+        ap (λ l. set l 31 (bit_or known.element-kl-3.value 64)) a1 ∙ ap (λ v. set k1 31 (bit_or v 64)) e3 in
+    let K = known.le_num-klo.result + known.le_num-khi.result * 340282366920938463463374607431768211456 in
+    let hK : K ≡ decode_scalar k =
+        halves A2 known.index.result.now known.index-2.result.now known.le_num-klo.result known.le_num-khi.result
+            (length-set A1 31 _ ∙ l1) known.index.ensures.value known.index-2.ensures.value
+            known.le_num-klo.ensures.value known.le_num-khi.ensures.value
+        ∙ ap le_bytes_to_num a2 in
+    -- the ladder
+    let Ls = ladder (decode_u u % P25519) (decode_scalar k) 255 in
+    let done : known.loop-j.j ≡ 255 = omega (known.loop-j-test.is, known.loop-j.is-between) in
+    let hL : ladder X1 K known.loop-j.j ≡ Ls = ap (ladder X1 K) done ∙ cong2 (λ x c. ladder x c 255) hX1 hK in
+    let hx2 : elem known.loop-j.x2 ≡ Ls.0 = inv.1 ∙ ap (λ s. s.0) hL in
+    let hz2 : elem known.loop-j.z2 ≡ Ls.1 = inv.2 ∙ ap (λ s. s.1) hL in
+    let hx3 : elem known.loop-j.x3 ≡ Ls.2 = inv.3 ∙ ap (λ s. s.2) hL in
+    let hz3 : elem known.loop-j.z3 ≡ Ls.3 = inv.4 ∙ ap (λ s. s.3) hL in
+    let hsw : known.loop-j.swap ≡ Ls.4 = inv.5 ∙ ap (λ s. s.4) hL in
+    let XS = (cswap Ls.4 Ls.0 Ls.2).0 in
+    let ZS = (cswap Ls.4 Ls.1 Ls.3).0 in
+    let hxs : elem known.fe_cswap-xs-2.result.0 ≡ XS =
+        known.fe_cswap-xs-2.ensures.value.0
+        ∙ ap (λ w. (cswap w (elem known.loop-j.x2) (elem known.loop-j.x3)).0) hsw
+        ∙ cong2 (λ a b. (cswap Ls.4 a b).0) hx2 hx3 in
+    let hzs : elem known.fe_cswap-zs-2.result.0 ≡ ZS =
+        known.fe_cswap-zs-2.ensures.value.0
+        ∙ ap (λ w. (cswap w (elem known.loop-j.z2) (elem known.loop-j.z3)).0) hsw
+        ∙ cong2 (λ a b. (cswap Ls.4 a b).0) hz2 hz3 in
+    let V = (XS * ZS ^ (P25519 - 2)) % P25519 in
+    let hr : elem known.fe_mul-r.result ≡ V =
+        known.fe_mul-r.ensures.value.0
+        ∙ cong2 fmul hxs (known.fe_invert-zinv.ensures.value.0 ∙ ap (λ z. (z ^ (P25519 - 2)) % P25519) hzs)
+        ∙ mul-mod-mod XS (ZS ^ (P25519 - 2)) P25519 in
+    -- out
+    let fr = known.fe_freeze-halves.ensures.value in
+    let lo = known.fe_freeze-halves.result.0 in
+    let hi = known.fe_freeze-halves.result.1 in
+    let c16 : 256 ^ 16 ≡ 340282366920938463463374607431768211456 = refl in
+    let joined : le_bytes 16 lo ++ le_bytes 16 hi ≡ le_bytes 32 V =
+        le-split 16 16 lo hi (rw c16 fr.1)
+        ∙ ap (le_bytes 32) ((let e : lo + 256 ^ 16 * hi ≡ lo + hi * 340282366920938463463374607431768211456 = omega c16 in e) ∙ fr.0 ∙ hr) in
+    let out : known.borrow-push_all.new ≡ le_bytes 16 lo ++ le_bytes 16 hi =
+        known.push_all.ensures.value
+        ∙ ap (λ l. l ++ known.deref.result.now) known.tag_bytes-out.ensures.value
+        ∙ ap (λ l. le_bytes 16 lo ++ l) (known.deref.ensures.value ∙ known.tag_bytes-high.ensures.value) in
+    out ∙ joined ∙ ap (le_bytes 32) (sym (mod-mod (XS * ZS ^ (P25519 - 2)) P25519))
