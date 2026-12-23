@@ -441,3 +441,32 @@ Strengthen, never weaken: every existing clause stays (or is replaced by a stron
   By hand, once: load a few real `https://` sites over QEMU's user network and save screendumps
   under the scratchpad for the reviewer; report honestly which load and which fail and why
   (SHA-384 chains, P-384 keys, servers without ChaCha20 or X25519, and so on).
+
+# Stage 5, wave 6 interfaces
+
+## tcp3: the rest of TCP upkeep (crates `system/tcp`, `system/stack`, branch `tcp3`)
+
+The parts of "tcp2" not started, under the same rule (strengthen, never weaken): a congestion
+window (RFC 5681 slow start, congestion avoidance, and window reduction on timeout and on fast
+retransmit, with fast recovery); an RTT estimator for the RTO (RFC 6298) in ticks; RST generation
+(RFC 9293 §3.10.7) in tcp and by the stack for segments to no connection; stack: ARP cache expiry
+and re-resolution, ICMP destination unreachable for UDP to an unbound port. Proved: the window in
+use never exceeds min(cwnd, peer window); every existing theorem.
+
+## desk: windows on one screen (crate `system/desk`, depends on `//gfx`, pure)
+
+- `Desk`: an ordered list of windows (id, rectangle, title, a `gfx::Surface` of contents), a
+  focused window, a pointer. Operations: open, close, raise, move, resize (contents surface
+  replaced by the client), focus by click or key, tile (two or three windows side by side).
+- `compose(&Desk, &mut Surface)`: background, each window's frame and title bar and contents in
+  order, the pointer. Proved pixel by pixel against a spec stated as "the topmost window whose
+  frame or contents cover the point decides it, else the background" (with gfx's specs).
+- `route(&mut Desk, Input) -> Vec<(WindowId, Event)>`: keys go to the focused window only; a
+  click focuses and raises the topmost window under the pointer and is delivered to it in its own
+  coordinates; drags on a title bar move it; a reserved key chord cycles focus. Against a spec;
+  the invariants (focused window exists or there are none; ids unique; windows keep a minimum
+  visible area) hold after every operation.
+- Damage: `changed(&old, &new) -> Vec<Rect>` such that composing only those rectangles onto the
+  old screen gives the new screen (proved), for partial `/fb` writes.
+- A `demo` binary on the nucleus with three toy windows (a clock from CLOCK_REALTIME, a key echo,
+  a colour pattern), mouse and keyboard, QEMU-tested by QMP and screendumps against a model.
