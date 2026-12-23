@@ -465,3 +465,20 @@ From `image` on the display:
 - **A mutation of the spec and the code together also tests a property clause**, since the
   value clause still holds. Break the property, not the shape. For example, a link target from
   `h ++ "x"` keeps `Target` (normal form) and breaks only `links`.
+## From webhtml (HTML in nav's render)
+
+- **A corollary of a clause on the same function, as a clause.** A clause can't cite another
+  clause of its own function, but a caller sees its callee's: `fetch_step`'s new `html` clause is
+  answered from `step_load`'s `done` fact by a lemma `ShowsDone l … → ShowsHtml l …`, after
+  `elim known.match-replace.branch` and a `subst` of `self.old.load` (from `replace.ensures.value`
+  and `in-Some.is` / `in-None.is`). No change to `step_load` was needed.
+- **Composing another crate's round trip.** `parse (print d) ≡ d` (doc's `parse-print`) needs
+  `Normal d`, which `html` proves of every `to_document` (`document-normal`). Prepending a
+  heading: `banner ++ print d ≡ print (Heading t ∷ d)` was `simp (append_assoc) refl`, and
+  `OneLine (dec5 n)` came from a `one-drop` lemma plus `eqb (48 + x) 10 ≡ false` by `grind`.
+- **A case split that a spec `cond` hides.** `elim (bool-cases (success s)) [ inl t ↦ rw t … |
+  inr f ↦ rw f … ]` (`Rattle.net.specs.Lemmas.Shapes`) works on goals whose `abbrev`s compute
+  to that `cond`; `rw (t, nd, h) pd` fired three `cond`s of `render` and `status_doc` at once.
+- **Sniffing a prefix after white space** as a `for` byte machine that keeps at most N bytes
+  (`opening_step`) proved with the usual `foldl` invariant and no hand proof; compare with
+  `eq_ci (take n h) word` after `leb n (length h)` (the code's `&h[..n]` matches `take`).
