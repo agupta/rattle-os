@@ -7,8 +7,8 @@ panics, for every argument.
 - `resolve`: a link target against the address of the page it is on (RFC 3986 section 5.2, for
   `http:` and `https:` bases).
 - `classify`: what a resolved address names (`about:`, `store:`, `http:`, `https:`, other).
-- `render`, `shown_for`: what a page shows for an HTTP response (the seam where the HTML renderer
-  of `system/html` is to go).
+- `render`, `shown_for`: what a page shows for an HTTP response: doc format as it is, HTML as
+  `system/html` converts it, other text preformatted.
 - `pages`: the built-in `about:` pages, and the pages shown when a load fails.
 - `Session`: the browser (`browse::Browser`) and the load under way. It turns each `Load` the browser
   asks for into an answer at once or into a `fetch::Fetch` of the resolved address, and shows what
@@ -18,7 +18,7 @@ Builds and tests (from the worktree root):
 
 ```
 tools/rbuild build //nav/... //browse/...   # the verdict: nav, browse, and the program
-tools/rbuild test //nav:all                 # 7 unit tests
+tools/rbuild test //nav:all                 # 8 unit tests
 make build/web.elf build/nucleus.elf        # the program
 python3 tests/web.py                        # the program on QEMU, driven over QMP
 ```
@@ -26,13 +26,15 @@ python3 tests/web.py                        # the program on QEMU, driven over Q
 ## API
 
 `src/lib.rt` (types), `src/resolve.rt`, `src/render.rt`, `src/pages.rt`, `src/session.rt`. Specs:
-`specs/Resolve.antt`, `specs/Render.antt`, `specs/Session.antt`; lemmas: `lemmas/Done.antt`.
+`specs/Resolve.antt`, `specs/Render.antt`, `specs/Session.antt`; lemmas: `lemmas/Done.antt`,
+`lemmas/Html.antt`.
 
 ```rust
 pub fn resolve(base: &[u8], t: &[u8]) -> Vec<u8>
 pub fn has_scheme(t: &[u8]) -> bool
 pub fn classify(u: &[u8]) -> Kind                    // About, Store, Web, Https, Unknown
 pub fn content_type(headers: &[Header]) -> Vec<u8>   // the first Content-Type value, or nothing
+pub fn is_html(ct: &[u8], body: &[u8]) -> bool
 pub fn render(ct: &[u8], body: &[u8], url: &[u8]) -> Vec<u8>
 pub fn shown_for(url: &[u8], r: &HttpResponse) -> Vec<u8>
 
@@ -63,6 +65,11 @@ impl Session {
 - **`render(ct, body, url)`**:
   - the body as it is, if the media type of `ct` (before `;`, blanks dropped, lower case) is
     `text/x-doc`, or if the URL's path (before `?` and `#`) ends in `.doc`;
+  - otherwise, if the body is HTML (`is_html`): `doc::print(&html::page(body, url))`, the
+    document `system/html` makes of the page, its links resolved against `url`, printed in the
+    doc format. The body is HTML if the media type is `text/html` or `application/xhtml+xml`,
+    or if there is no media type and the body starts, after white space (tab, LF, FF, CR,
+    space), with `<!doctype html` or `<html`, in any case;
   - otherwise, if the media type starts with `text/` or there is none: a preformatted block
     (a fence line, the text, a fence line). Carriage returns are dropped, a tab is four spaces, and
     a line that starts with a backquote gets a space in front, so no line of the text can close
@@ -70,6 +77,10 @@ impl Session {
   - otherwise a short notice naming the media type.
 - **`shown_for(url, r)`**: `render` of the response's `Content-Type` and body. A status other than
   2xx is put above it as a heading, `# HTTP 404`.
+- **The page title.** `html` makes `<title>` (and `<h1>`) a heading block, so an HTML page's
+  title is the first line of the page shown. The title bar still shows the address: `html::page`
+  returns no separate title, and putting one in the bar would change `browse`'s screen (its
+  `Screen.antt` spec and `draw`), which is not this crate's to change.
 - **`Session::begin(asked)`** (called by `input` for each `Load` the browser asks for). Any load
   under way is given up and returned, so that the caller can close its connection. `asked` is
   resolved against the address of the page shown, and then:
@@ -113,8 +124,11 @@ impl Session {
 
 ### Rendering (`specs/Render.antt`)
 
-`content_type`, `media`, `is_doc`, `is_text`, `pre` (a byte machine, `pre_step`), `render` and
-`shown_for` each equal their spec function.
+`content_type`, `media`, `is_doc`, `is_html` (with `opening`, a byte machine `opening_step` that
+keeps the first 14 bytes after leading white space), `is_text`, `pre` (a byte machine,
+`pre_step`), `render` and `shown_for` each equal their spec function. In `specs.render`, the HTML
+case is `print (html_page body url)`, where `html_page body url` is `html`'s own
+`to_document url (tokenize body)`, the spec of `html::page`, and `print` is `doc`'s.
 
 ### The session (`specs/Session.antt`)
 
@@ -136,6 +150,23 @@ fetch machine's step.
   on the history, and nothing is pending. With `fetch`'s `answer` clause (r is `wire`'s
   `parse_http` of exactly the bytes the connection delivered, in order), this is **the page shown for
   an `http:` target is `render` of exactly the body `fetch` returned for it**.
+- **`fetch_step`, `html`** (`ShowsHtml`, lemma `done-html` in `lemmas/Html.antt`, from the
+  `done` clause): if `g` returns `Done r`, the browser was waiting for `l.asked`, and `r` is HTML
+  as `render` decides it (`is_doc` false, `is_html` true for its `Content-Type` and body), then,
+  with `u = g.url`:
+  - `parse b'.page.bytes ≡ status_doc r.status (html_page r.body u)`: the document shown is
+    exactly `html`'s document of the body at `u` (under the `HTTP 404` heading if the status is
+    not 2xx). From doc's `parse-print` round trip and `html`'s `document-normal` (lemma
+    `shown-html`; the heading is one line, `status-one`);
+  - the page's lines are `layout view_columns` of that document, and its target is `u`;
+  - `Each (LinkFrom u (tokenize r.body)) (parse b'.page.bytes)`: every link line's target is
+    `html`'s `link_target u h` for an `href` value `h` of an `a` start tag of the body (from
+    `document-links`; `status-links`);
+  - on a 2xx status, `doc_words (parse b'.page.bytes) ≡ hwords (visible (tokenize r.body))`: the
+    words shown, in order, are the words of the body's visible text (from `document-text`).
+
+  So **an HTML page is shown as exactly the document `html` makes of the body fetched, with
+  `html`'s guarantees about its words and links**.
 - **`fetch_step`, `requested`** (`FromRequest`, lemmas `done-url` and `done-held` in
   `lemmas/Done.antt`): on the step that returns a response, the fetch's address is the one it held
   before the step (`g.url ≡ l.fetch.url`), and it held a connection then (`conn l.fetch ≡ Some k`).
@@ -174,6 +205,11 @@ clauses still held and only the property clauses could catch it.
 | `fetch_step`, `failed` | the error page under the address first asked | fails: `returns-clause-failed` |
 | `fetch_step`, `kept` | a pending fetch dropped | fails: `returns-clause-kept` |
 | `shown_for`, `value` | a 299 status treated as not a success | fails: `render-shown_for` |
+| `render`, `value` | HTML converted against the content type instead of the URL (code only) | fails: `render-render` |
+| `is_html`, `value` | the sniffed prefix `<htm` (4 bytes) instead of `<html` | fails: `render-is_html` |
+| `fetch_step`, `html` | HTML converted against the content type instead of the URL, spec and code | fails: `shown-html` (the statement is false: links resolve against another base) |
+| `fetch_step`, `html` | a byte `x` printed after the HTML document, spec and code | fails: `shown-html` (the bytes no longer parse back to the document) |
+| `fetch_step`, `html` | the words part claimed for every status, not just 2xx (spec), with the proof's `rw` on the success test removed | fails: `status_doc` does not reduce without the 2xx test (a 404's heading adds words) |
 | `browse`: `arrive`, `arrived` | the page shown under the target asked, spec and code | fails: `arrived` |
 | `requested` (`FromRequest`) | the spec says the connection is held after the step | fails: the proof does not fit |
 | `requested` (`FromRequest`) | the spec says the address is the one first asked | fails: the proof does not fit |
@@ -184,24 +220,47 @@ bug would be caught.
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //nav:all`, 7 tests):
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //nav:all`, 8 tests):
   - every normal and abnormal example of RFC 3986 section 5.4 (the fragment dropped);
   - bases with a port, with no path, `https:`, and bases that are not web addresses;
   - `has_scheme`, `classify`;
   - `render`: doc by media type and by path, plain text with a fence, CR and a tab, an image
     notice; `content_type` takes the first header (any case); `shown_for` with a 404;
+  - `render` of HTML: a page with a title, headings, a paragraph with `<br>`, a list, references
+    and links, as `text/html` with a charset, ` Text/HTML`, `application/XHTML+xml`, compared with
+    the output of `html`'s Python model; sniffing (leading white space, `<!DOCTYPE HTML`,
+    `<HTML>`; not `<htm`, not text after other bytes, not under `text/plain`, `text/htmlx` or
+    `text/xml`); a `.doc` path wins over `text/html`; a 410 HTML response under its heading;
+    following `html`'s link targets (`resolve` leaves an absolute one as it is, but for the
+    fragment) and an `https:` one classified `Https`;
   - `store_hash`;
   - a session through a real `Stack`: a relative link followed by key, its fetch stepped with the
     peer's outputs given by hand, the page shown under the resolved address; back; an `https:`
     link; a fetch cancelled; an `about:` page.
 - **QEMU** (`tests/web.py`; see `system/browse/README.md`): the program, by keyboard and mouse,
-  against a site served by the test.
+  against a site served by the test. Three HTML pages written for the test: one sent as
+  `text/html; charset=UTF-8` (head with `style` and `script`, headings, a paragraph, a list,
+  character references, a comment, a relative link with a fragment, an `https:` link, a relative
+  link to the third page), one as `TEXT/HTML` (tag soup: upper-case tags, unclosed `<p>` and
+  `<b>`, `<br/>`, `<h3>` starting with `- `, `<pre>` with a fence line, a table, an unquoted
+  `href`) reached by following the relative link with the keyboard, and one with no
+  `Content-Type` (sniffed). Each dump is compared pixel by pixel with a model whose HTML pages
+  come from `system/html/model/model.py`; the `https:` link shows the "not supported yet" page.
+- **By hand**: `http://example.com/` loaded through QEMU's user networking (real DNS and HTTP)
+  shows its title as a heading and its paragraph, as `html`'s model gives them.
 
 ## What is not established
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an
   answer is shown under the resolved address is proved. Which error page goes with which `Error`
   is tested by `tests/web.py` (no such host, connection refused).
+- **Following an HTML page's links leaves them as they are.** `html`'s targets are resolved
+  against the page's address, so they have a scheme, and `resolve`'s `absolute` clause then
+  gives them back unchanged, without their fragment. That they have a scheme in nav's sense
+  (`has_scheme`: a letter, then letters, digits, `+ - .`) is tested, not proved: an `href` whose
+  "scheme" is not of that form (`1x:y`) is taken by RFC 3986's parser in `html` as a scheme and
+  by `nav` as a relative path.
+- **The title bar** shows the address, not the page's title (see above).
 - **`render` against intent.** The theorems say the page shown is `specs.shown_for` of the
   response. Whether `specs/Render.antt` says what the README says is checked by reading it and by
   the tests.
