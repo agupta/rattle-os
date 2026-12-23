@@ -1,0 +1,108 @@
+//! Poly1305, RFC 8439 section 2.5. `specs/Poly1305.antt` is the definition over natural numbers it
+//! is proved against; `specs/Limbs.antt` says how the accumulator is held: three limbs of 44, 44
+//! and 42 bits, each in a `u128`, so that every product fits.
+
+type Limbs = (u128, u128, u128);
+
+/// le_bytes_to_num(b), plus top · 256 ^ len(b): with top = 1, the number of b | [0x01].
+fn le_num(b: &[u8], top: u128) -> u128
+    requires { (length b.now ≤ 16) × (top ≤ 1) × ((top ≡ 0) ⊎ (length b.now < 16)) }
+    ensures { result ≡ specs.le_bytes_to_num b.now + top * 256 ^ length b.now }
+{
+    let mut i = b.len();
+    let mut m = top;
+    while i > 0 {
+        i -= 1;
+        m = m * 256 + b[i] as u128;
+    }
+    m
+}
+
+/// h + le_bytes_to_num(block | [0x01]), for a block of at most 16 bytes.
+fn add_block(h: Limbs, block: &[u8]) -> Limbs
+    requires { (length block.now ≤ 16) × specs.Reduced h }
+    ensures { (specs.limbs result ≡ specs.limbs h + specs.le_bytes_to_num (block.now ++ [ 1 ])) × specs.Loaded result }
+{
+    let full = block.len() == 16;
+    let m = le_num(block, if full { 0 } else { 1 });
+    let top: u128 = if full { 0x100_0000_0000 } else { 0 };
+    (
+        h.0 + m % 0x1000_0000_0000,
+        h.1 + (m / 0x1000_0000_0000) % 0x1000_0000_0000,
+        h.2 + m / 0x100_0000_0000_0000_0000_0000 + top,
+    )
+}
+
+/// h · r, partly reduced modulo p = 2^130 - 5, using 2^132 = 20 (mod p).
+fn mul_reduce(h: Limbs, r: Limbs) -> Limbs
+    requires { specs.Loaded h × specs.Small r }
+    ensures { (specs.limbs result % specs.P ≡ (specs.limbs h * specs.limbs r) % specs.P) × specs.Reduced result }
+{
+    let (h0, h1, h2) = h;
+    let (r0, r1, r2) = r;
+    let s1 = r1 * 20;
+    let s2 = r2 * 20;
+    let d0 = h0 * r0 + h1 * s2 + h2 * s1;
+    let d1 = h0 * r1 + h1 * r0 + h2 * s2;
+    let d2 = h0 * r2 + h1 * r1 + h2 * r0;
+    let c0 = d0 / 0x1000_0000_0000;
+    let e1 = d1 + c0;
+    let c1 = e1 / 0x1000_0000_0000;
+    let e2 = d2 + c1;
+    let c2 = e2 / 0x400_0000_0000;
+    let f0 = d0 % 0x1000_0000_0000 + c2 * 5;
+    let c3 = f0 / 0x1000_0000_0000;
+    (f0 % 0x1000_0000_0000, e1 % 0x1000_0000_0000 + c3, e2 % 0x400_0000_0000)
+}
+
+/// (h mod p + s) mod 2^128: h fully reduced, then s added, keeping 128 bits.
+fn finish(h: Limbs, s: u128) -> u128
+    requires { specs.Reduced h }
+    ensures { result ≡ (specs.limbs h % specs.P + s) % 2 ^ 128 }
+{
+    let (h0, h1, h2) = h;
+    let k1 = h1 % 0x1000_0000_0000;
+    let k2 = h2 + h1 / 0x1000_0000_0000;
+    // Now the value is below 2^130 + 2^88 < 2p; if it is at least p, subtract p by adding 5 and
+    // dropping 2^130.
+    let g0 = h0 + 5;
+    let g1 = k1 + g0 / 0x1000_0000_0000;
+    let g2 = k2 + g1 / 0x1000_0000_0000;
+    let (a0, a1, a2) = if g2 >= 0x400_0000_0000 {
+        (g0 % 0x1000_0000_0000, g1 % 0x1000_0000_0000, g2 - 0x400_0000_0000)
+    } else {
+        (h0, k1, k2)
+    };
+    let low = a0 + a1 * 0x1000_0000_0000 + (a2 % 0x100_0000_0000) * 0x100_0000_0000_0000_0000_0000;
+    low.wrapping_add(s)
+}
+
+/// num_to_16_le_bytes for a number below 2^128.
+fn tag_bytes(t: u128) -> Vec<u8>
+    ensures { result ≡ specs.le_bytes 16 t }
+{
+    let mut out = Vec::new();
+    let mut x = t;
+    for i in 0..16usize {
+        out.push((x % 256) as u8);
+        x = x / 256;
+    }
+    out
+}
+
+/// poly1305_mac(msg, key): the 16-byte tag.
+pub fn poly1305_mac(msg: &[u8], key: &[u8; 32]) -> Vec<u8>
+    ensures { result ≡ specs.poly1305_mac msg.now key.now }
+{
+    let r = le_num(&key[0..16], 0) & 0x0ffffffc0ffffffc0ffffffc0fffffff;
+    let s = le_num(&key[16..32], 0);
+    let rl: Limbs = (r % 0x1000_0000_0000, (r / 0x1000_0000_0000) % 0x1000_0000_0000, r / 0x100_0000_0000_0000_0000_0000);
+    let mut h: Limbs = (0, 0, 0);
+    let count = msg.len() / 16 + (if msg.len() % 16 == 0 { 0 } else { 1 });
+    for i in 0..count {
+        let start = 16 * i;
+        let end = if msg.len() - start < 16 { msg.len() } else { start + 16 };
+        h = mul_reduce(add_block(h, &msg[start..end]), rl);
+    }
+    tag_bytes(finish(h, s))
+}
