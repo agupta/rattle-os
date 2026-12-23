@@ -4,6 +4,7 @@
   qmp.py wait LOG TEXT          wait (up to 60 s) until the serial log LOG has TEXT
   qmp.py dump SOCKET FILE       QMP screendump of the display to FILE (PPM)
   qmp.py keys SOCKET KEY...     QMP send-key, one key (press and release) at a time
+  qmp.py mouse SOCKET           QMP input-send-event: move by (+10, +5), press and release left
 
 Writes nothing to stdout, which is the guest's console input.
 """
@@ -35,7 +36,7 @@ def qmp(path, commands):
                 break
             if "error" in r:
                 sys.exit("qmp.py: %s: %s" % (cmd["execute"], r["error"]))
-        if cmd["execute"] == "send-key":
+        if cmd["execute"] in ("send-key", "input-send-event"):
             time.sleep(0.3)                  # past the hold time, so keys arrive in order
     s.close()
 
@@ -53,3 +54,9 @@ elif what == "dump":
 elif what == "keys":
     qmp(sys.argv[2], [{"execute": "send-key", "arguments": {"keys": [{"type": "qcode", "data": k}]}}
                       for k in sys.argv[3:]])
+elif what == "mouse":
+    ev = lambda *es: {"execute": "input-send-event", "arguments": {"events": list(es)}}
+    qmp(sys.argv[2], [ev({"type": "rel", "data": {"axis": "x", "value": 10}},
+                         {"type": "rel", "data": {"axis": "y", "value": 5}}),
+                      ev({"type": "btn", "data": {"down": True, "button": "left"}}),
+                      ev({"type": "btn", "data": {"down": False, "button": "left"}})])
