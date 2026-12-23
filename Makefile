@@ -42,6 +42,12 @@ build/shoot_unmap.elf: tests/shoot.c tests/sys.h
 build/disk2.elf: tests/disk.c tests/sys.h
 	gcc $(TCFLAGS) -o $@ $<
 
+# The system image, built and verified on the build host (tools/rbuild).
+build/image.elf: $(shell find system -name "*.rt" -o -name "*.antt" -o -name BUILD.bazel)
+	mkdir -p build
+	timeout 1700 tools/rbuild build //image
+	timeout 300 tools/rbuild fetch //image:image $@
+
 $(DISK):
 	mkdir -p build
 	truncate -s $(DISK_BYTES) $@
@@ -50,7 +56,7 @@ $(DISK):
 run: build/nucleus.elf $(INIT) $(DISK)
 	$(QEMU) $(DEVICES) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
 
-test: build/nucleus.elf $(TESTS:%=build/%.elf)
+test: build/nucleus.elf $(TESTS:%=build/%.elf) build/image.elf
 	sh tests/all.sh
 
 clean:

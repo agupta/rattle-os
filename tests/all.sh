@@ -51,5 +51,7 @@ python3 tests/diskimg.py 1 || r=1
 SMP=4 QARGS="$DEVS_DISK" t smp4_disk_boot2 0 'disk2: found BOOT1-MARK;disk2 ok' build/disk2.elf
 python3 tests/diskimg.py 2 || r=1
 SMP=2 QARGS="$DEVS_NET" t smp2_net 0 'virtio-net;net: mac 52:54:00:12:34:56;net: 10.0.2.2 is at 52:55:0a:00:02:02;net ok' build/net.elf
+# the system image, five boots on one disk (tests/image.sh)
+sh tests/image.sh || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r
