@@ -28,3 +28,20 @@ Read after the Rattle and AnTT skills. Working crates to copy from: `system/chan
 - Assigning over an `Option<Box<dyn …>>` field makes an unprovable drop goal: use `mem::replace`.
 - `Waker` creation/drop and polling a boxed `dyn Future` can't be proved `never_panics` today.
 - Use a private subfolder of the scratchpad; sibling agents share it.
+- I/O clauses: `#[unconfined]` can't call a function with `io` clauses, and a function with them
+  can't call an unconfined one; closures can't have them. Confine the whole chain from `main` with
+  `always io { ⊤ }`, and give threads a session with plain clauses (`io::stdin_session()`), its ghost
+  set in `Invariants.antt` (`allows = λ _ _. Unit {𝓁}`).
+- `Own` holds only when the last call went through no `File`: for a disk with I/O claims, use raw
+  `linux::pwrite64`/`fsync` on the descriptor. std's byte counts ignore `pwrite64`; model the file
+  yourself (fold over the call list).
+- Only one `ensures io` per function, and named `ensures` can't mention `io`: join claims with `×`.
+  A helper's `ensures io` arrives as `known.F.ensures.io`; plain ones as `known.F.ensures.value`.
+- Describe a function's calls as a spec (`Ran` in `system/image/specs/Io.antt`): a `⊎` of cases,
+  each `(new calls as std shapes) × (results)`. Branchy bodies give one goal per `return`: write
+  explicit `return`s in every arm, and answer goals with `inr (inr (inl (…)))` tuples; name each
+  message's bytes with a helper (`(bytes, inr (e, left, w))`) as `_` won't be inferred.
+- `is_named "pwrite64" "pwrite64"` and similar compute by `refl`.
+- A binder can't be named `no`/`yes` (constructors); `take_of_length-le l {i = n} (omega)` needs `i`.
+- Mutation check: a copy of the original file in the scratchpad, apply with a script, `rbuild build`,
+  `git checkout` the file. Run them one at a time.
