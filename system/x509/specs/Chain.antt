@@ -1,0 +1,141 @@
+-- Checking a certificate chain for a TLS client (RFC 5280 section 6, simplified; see README).
+--
+-- The chain is listed leaf first: chain[0] is the server's certificate, and each chain[k] is
+-- issued by chain[k + 1]. The last is issued by one of the trust anchors, which are given as
+-- certificates. `V signer signed alg sig` is the signature hook: whether `sig` is a signature by
+-- the key of certificate `signer` over the bytes `signed` with the algorithm `alg` (the whole
+-- AlgorithmIdentifier). `now` is a time as YYYYMMDDHHMMSS.
+--
+-- `Accepted` says, plainly, what an accepted chain is; `check` is the procedure the code
+-- follows, with the reason it gives for a rejection. Lemma `check-accepts` (lemmas/Chain.antt)
+-- proves `check … ≡ Ok tt ↔ Accepted …`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.x509.types use Certificate, Reason, Empty, HostMismatch, UnknownCritical, Expired, NameMismatch, NotCa,
+    PathLength, BadSignature, NoAnchor
+from Rattle.x509.specs.Bytes use same
+from Rattle.x509.specs.Host use match_hostname
+
+abbrev pub Hook : Type 0
+Hook = Certificate → List ℕ → List ℕ → List ℕ → Bool
+
+-- ---- The conditions
+
+-- No extension marked critical that this crate does not understand (RFC 5280 4.2: "A
+-- certificate-using system MUST reject the certificate if it encounters a critical extension it
+-- does not recognize").
+abbrev pub Usable : Certificate → Type 0
+Usable c = c.ext.unknown_critical ≡ false
+
+-- `now` is within the validity period, both ends included (4.1.2.5).
+abbrev pub InTime : Certificate → ℕ → Type 0
+InTime c now = (c.not_before ≤ now) × (now ≤ c.not_after)
+
+-- Certificate `i` issues `c`, where `k` certificates lie between `c` and the leaf (`c` is
+-- chain[k]): `i`'s subject is `c`'s issuer, byte for byte (6.1.3 (a)(4)); `i` is a CA by
+-- basicConstraints (6.1.4 (k)); if `i` has keyUsage, keyCertSign (bit 5, 0x0400 here) is set
+-- (6.1.4 (n)); if `i` has a pathLenConstraint, at most that many certificates below `i` other
+-- than the leaf (6.1.4 (l), (m): here every certificate counts, self-issued or not); and the
+-- hook accepts `c`'s signature by `i`'s key over `c`'s tbsCertificate (6.1.3 (a)(1)).
+abbrev pub Issues : Hook → ℕ → Certificate → Certificate → Type 0
+Issues V k c i =
+    (i.subject ≡ c.issuer)
+    × (i.ext.is_ca ≡ true)
+    × ((u : ℕ) → i.ext.key_usage ≡ Some u → u / 1024 % 2 ≡ 1)
+    × ((p : ℕ) → i.ext.path_len ≡ Some p → k ≤ p)
+    × (V i c.tbs c.sig_alg c.signature ≡ true)
+
+-- Some trust anchor, itself usable and in its validity period, issues `c`.
+abbrev pub Anchored : Hook → List Certificate → ℕ → ℕ → Certificate → Type 0
+Anchored V anchors now k c =
+    (j : ℕ) × (a : Certificate) × (get_elem? anchors j ≡ Some a) × Usable a × InTime a now × Issues V k c a
+
+-- The leaf has a dNSName that matches the host (RFC 6125 6.4; the subject's common name is not
+-- consulted).
+abbrev pub HostMatches : Certificate → List ℕ → Type 0
+HostMatches c host = (j : ℕ) × (p : List ℕ) × (get_elem? c.ext.dns_names j ≡ Some p) × (match_hostname p host ≡ true)
+
+-- Every certificate of the list, from chain[k] on, is usable and in time, each is issued by the
+-- next, and the last by an anchor. An empty list is not linked.
+abbrev pub Linked : Hook → List Certificate → ℕ → ℕ → List Certificate → Type 0
+Linked V anchors now k [] = ⊥
+Linked V anchors now k (c ∷ []) = Usable c × InTime c now × Anchored V anchors now k c
+Linked V anchors now k (c ∷ (d ∷ rest)) = Usable c × InTime c now × Issues V k c d × Linked V anchors now (k + 1) (d ∷ rest)
+
+-- An accepted chain is not empty, its leaf matches the host, and it is linked from the leaf to
+-- an anchor.
+abbrev pub Accepted : Hook → List Certificate → List Certificate → List ℕ → ℕ → Type 0
+Accepted V [] anchors host now = ⊥
+Accepted V (c ∷ rest) anchors host now = HostMatches c host × Linked V anchors now 0 (c ∷ rest)
+
+-- ---- The procedure, with the reason for a rejection
+
+abbrev pub cert_check : ℕ → Certificate → Option Reason
+cert_check now c =
+    cond c.ext.unknown_critical (Some UnknownCritical)
+    (cond (not (leb c.not_before now && leb now c.not_after)) (Some Expired) None)
+
+abbrev pub ku_ok : Option ℕ → Bool
+ku_ok None = true
+ku_ok (Some u) = eqb (u / 1024 % 2) 1
+
+abbrev pub path_ok : Option ℕ → ℕ → Bool
+path_ok None k = true
+path_ok (Some p) k = leb k p
+
+abbrev pub link_check : Hook → ℕ → Certificate → Certificate → Option Reason
+link_check V k c i =
+    cond (not (same i.subject c.issuer)) (Some NameMismatch)
+    (cond (not (i.ext.is_ca && ku_ok i.ext.key_usage)) (Some NotCa)
+    (cond (not (path_ok i.ext.path_len k)) (Some PathLength)
+    (cond (not (V i c.tbs c.sig_alg c.signature)) (Some BadSignature)
+    None)))
+
+abbrev pub anchor_ok : Hook → ℕ → ℕ → Certificate → Certificate → Bool
+anchor_ok V now k c a =
+    elim (cert_check now a) [
+      | Some r ↦ false
+      | None ↦ elim (link_check V k c a) [ | Some r ↦ false | None ↦ true ]
+    ]
+
+abbrev pub anchored : Hook → List Certificate → ℕ → ℕ → Certificate → Bool
+anchored V [] now k c = false
+anchored V (a ∷ rest) now k c = anchor_ok V now k c a || anchored V rest now k c
+
+abbrev pub host_ok : List (List ℕ) → List ℕ → Bool
+host_ok [] host = false
+host_ok (p ∷ rest) host = match_hostname p host || host_ok rest host
+
+abbrev pub walk : Hook → List Certificate → ℕ → ℕ → List Certificate → Result ⊤ Reason
+walk V anchors now k [] = Err Empty
+walk V anchors now k (c ∷ []) =
+    elim (cert_check now c) [
+      | Some r ↦ Err r
+      | None ↦ cond (anchored V anchors now k c) (Ok tt) (Err NoAnchor)
+    ]
+walk V anchors now k (c ∷ (d ∷ rest)) =
+    elim (cert_check now c) [
+      | Some r ↦ Err r
+      | None ↦
+        elim (link_check V k c d) [
+          | Some r ↦ Err r
+          | None ↦ walk V anchors now (k + 1) (d ∷ rest)
+        ]
+    ]
+
+abbrev pub check : Hook → List Certificate → List Certificate → List ℕ → ℕ → Result ⊤ Reason
+check V [] anchors host now = Err Empty
+check V (c ∷ rest) anchors host now =
+    cond (host_ok c.ext.dns_names host) (walk V anchors now 0 (c ∷ rest)) (Err HostMismatch)

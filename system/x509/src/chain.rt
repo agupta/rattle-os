@@ -1,0 +1,145 @@
+//! Chain checking, against `specs/Chain.antt`.
+
+use crate::host::match_hostname;
+use crate::bytes::same;
+use crate::{Certificate, Reason};
+
+/// The signature hook. `verify` says whether `sig` is a signature, with the algorithm `alg`
+/// (a whole DER AlgorithmIdentifier), over `signed` by the key of the certificate `signer`. An
+/// implementation decides what it supports; this crate does no cryptography.
+pub trait SignatureCheck {
+    ghost verifies: { types.Certificate → List ℕ → List ℕ → List ℕ → Bool };
+
+    fn verify(&self, signer: &Certificate, signed: &[u8], alg: &[u8], sig: &[u8]) -> bool
+        ensures { result ≡ verifies signer.now signed.now alg.now sig.now };
+}
+
+fn cert_check(c: &Certificate, now: u64) -> Option<Reason>
+    ensures { result ≡ specs.cert_check now c.now }
+{
+    if c.ext.unknown_critical {
+        return Some(Reason::UnknownCritical);
+    }
+    if !(c.not_before <= now && now <= c.not_after) {
+        return Some(Reason::Expired);
+    }
+    None
+}
+
+fn ku_ok(ku: Option<u16>) -> bool
+    ensures { result ≡ specs.ku_ok ku }
+{
+    match ku {
+        None => true,
+        Some(u) => u / 1024 % 2 == 1,
+    }
+}
+
+fn path_ok(pl: Option<u8>, k: usize) -> bool
+    ensures { result ≡ specs.path_ok pl k }
+{
+    match pl {
+        None => true,
+        Some(p) => k <= p as usize,
+    }
+}
+
+/// Whether `i` issues `c`, chain[k] (`specs.link_check`).
+fn link_check<V: SignatureCheck>(v: &V, k: usize, c: &Certificate, i: &Certificate) -> Option<Reason>
+    ensures { result ≡ specs.link_check V-SignatureCheck.verifies k c.now i.now }
+{
+    if !same(i.subject.as_slice(), c.issuer.as_slice()) {
+        return Some(Reason::NameMismatch);
+    }
+    if !(i.ext.is_ca && ku_ok(i.ext.key_usage)) {
+        return Some(Reason::NotCa);
+    }
+    if !path_ok(i.ext.path_len, k) {
+        return Some(Reason::PathLength);
+    }
+    if !v.verify(i, c.tbs.as_slice(), c.sig_alg.as_slice(), c.signature.as_slice()) {
+        return Some(Reason::BadSignature);
+    }
+    None
+}
+
+fn anchor_ok<V: SignatureCheck>(v: &V, now: u64, k: usize, c: &Certificate, a: &Certificate) -> bool
+    ensures { result ≡ specs.anchor_ok V-SignatureCheck.verifies now k c.now a.now }
+{
+    match cert_check(a, now) {
+        Some(_) => false,
+        None => match link_check(v, k, c, a) {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+/// Whether some anchor issues `c` (`specs.anchored`).
+fn anchored<V: SignatureCheck>(v: &V, anchors: &[Certificate], now: u64, k: usize, c: &Certificate) -> bool
+    ensures { result ≡ specs.anchored V-SignatureCheck.verifies anchors.now now k c.now }
+{
+    for a in anchors {
+        if anchor_ok(v, now, k, c, a) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether some name in `names` matches `host` (`specs.host_ok`).
+fn host_ok(names: &[Vec<u8>], host: &[u8]) -> bool
+    ensures { result ≡ specs.host_ok names.now host.now }
+{
+    for p in names {
+        if match_hostname(p.as_slice(), host) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks a chain, leaf first, against the trust anchors, for the host name `host` at the time
+/// `now` (YYYYMMDDHHMMSS), checking signatures with `v`.
+///
+/// `value`: the result is the spec procedure's, reasons included. `accepted` and `complete`: the
+/// result is `Ok` exactly when the chain satisfies `specs.Accepted` (lemma `check-accepts`).
+pub fn check_chain<V: SignatureCheck>(chain: &[Certificate], anchors: &[Certificate], host: &[u8], now: u64, v: &V) -> Result<(), Reason>
+    ensures value { result ≡ specs.check V-SignatureCheck.verifies chain.now anchors.now host.now now }
+    ensures accepted { result ≡ Ok tt → specs.Accepted V-SignatureCheck.verifies chain.now anchors.now host.now now }
+    ensures complete { specs.Accepted V-SignatureCheck.verifies chain.now anchors.now host.now now → result ≡ Ok tt }
+{
+    check(chain, anchors, host, now, v)
+}
+
+fn check<V: SignatureCheck>(chain: &[Certificate], anchors: &[Certificate], host: &[u8], now: u64, v: &V) -> Result<(), Reason>
+    ensures { result ≡ specs.check V-SignatureCheck.verifies chain.now anchors.now host.now now }
+{
+    if chain.len() == 0 {
+        return Err(Reason::Empty);
+    }
+    if !host_ok(chain[0].ext.dns_names.as_slice(), host) {
+        return Err(Reason::HostMismatch);
+    }
+    let mut k: usize = 0;
+    while k + 1 < chain.len() {
+        match cert_check(&chain[k], now) {
+            Some(r) => return Err(r),
+            None => {}
+        }
+        match link_check(v, k, &chain[k], &chain[k + 1]) {
+            Some(r) => return Err(r),
+            None => {}
+        }
+        k += 1;
+    }
+    match cert_check(&chain[k], now) {
+        Some(r) => return Err(r),
+        None => {}
+    }
+    if anchored(v, anchors, now, k, &chain[k]) {
+        Ok(())
+    } else {
+        Err(Reason::NoAnchor)
+    }
+}
