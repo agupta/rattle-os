@@ -293,3 +293,27 @@ writes added to the per-command call lists (`/fb` writes are not disk writes: `r
   corrupted variants, and the Wycheproof-style edge cases you can construct (r or s = 0 or n,
   point not on curve, high-s accepted as the standard says).
 - Not claimed: constant time. P-384 and SHA-384 are later.
+
+## trust: authenticated TLS (crate `system/trust`, depends on `//tls`, `//x509`, `//rsa`)
+
+- An implementation of `tls`'s `Verifier` hook: the server's certificate list is parsed with
+  `x509::parse_certificate`, validated with `x509::check_chain` against a set of trust anchors,
+  the expected host name and a time `now`, certificate signatures checked with
+  `rsa::verify_pkcs1_v15_sha256`, and the TLS 1.3 CertificateVerify signature
+  (`rsa_pss_rsae_sha256`, over `tls`'s `signed_content`) with `rsa::verify_pss_sha256` under the
+  leaf's key. ECDSA (`system/p256`, being built in parallel) slots in later behind the same
+  `SignatureCheck`: leave the seam, do not depend on it.
+- The theorem that matters, stated end to end: if a `tls::Client` using this verifier reaches
+  Established, then `x509`'s `Accepted` holds for the server's chain, anchors, host and `now`
+  (with `verifies` being the RSA spec), and the spec-level RSA-PSS verification of the
+  CertificateVerify signature over the handshake transcript hash succeeded under the leaf's key.
+  You may strengthen `system/tls` to make this statable (e.g. tie the verifier's inputs to the
+  transcript in `ClientOk`); strengthening and additions only.
+- Nucleus additions (the only nucleus changes allowed; total stays ≤ 1,500 lines): `/random`,
+  which reads as bytes from RDRAND/RDSEED (`ENOENT` if the CPU has neither), and wall-clock time
+  (the CMOS RTC read at boot so `clock_gettime(CLOCK_REALTIME)` is seconds since 1970, or an
+  `/rtc` file). With tests.
+- Tests: on Linux against `openssl s_server` with an RSA leaf under a test root and intermediate
+  made on the spot (good chain; wrong host; expired; unknown root; a CertificateVerify from a
+  different key by pointing the server at a mismatched key if it allows, or by corrupting it in
+  the bridge). Trust anchors are passed in as DER; shipping a real root set is a later decision.
