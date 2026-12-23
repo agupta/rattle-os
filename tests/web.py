@@ -24,6 +24,7 @@ from system/nav/src/pages.rt. The server's request log and the DNS queries are c
 The serial log is build/web.log. Exit status 0 on a pass.
 """
 import hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
+sys.dont_write_bytecode = True
 from urllib.parse import urljoin, urldefrag, urlsplit
 
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")

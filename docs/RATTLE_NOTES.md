@@ -382,3 +382,35 @@ From `image` on the display:
 - **QEMU DNS without the host's resolver.** Put the card on a `dgram` netdev relayed by the test
   script to a user-network hub, as `tests/stack.py --lossy` does. Have the script answer UDP to
   10.0.2.3:53 itself, sending the reply frame straight back to the card (see `tests/fetch.py`).
+
+## From webbrowse (nav and the network browser)
+
+- **Byte-level URL code proves with `foldl` machines.** Write each scan (dot-segment removal,
+  preformatting, hex decoding) as a spec `foldl step init bytes` over a small record, and write
+  the code as a `for &c in bytes` loop with the same record. The invariant is
+  `state ≡ foldl step init done`. The default tactic proves both the loop and the function. Only
+  index scans written as `while` (`find`, `cut`) needed proofs by hand, with a `X_from-step`
+  lemma and `span-step` from `wire`.
+- **Byte strings in specs: generate them.** Spec literals are lists of ℕ. A few lines of Python
+  that print `abbrev pub word : List ℕ` with a comment of the text saved a lot of typos.
+- **A struct and an enum variant may not share a name.** `Progress::Loading` against `struct
+  Loading` failed in the specs (both become `Loading`). Rename one.
+- **Re-export what your specs call from another crate's specs.** `specs.is_alpha` in a contract
+  resolves through this crate's `specs/Lib.antt`. Add
+  `pub from Rattle.wire.specs.Bytes use is_alpha, …` there.
+- **`pub mod X` lines go first in `proofs/Lib.antt`, before any `from` line.**
+- **Branch facts.** In a hand proof of an `if`, `elim known.if-X.branch [ inl way ↦ … | inr way ↦ … ]`
+  gives the test's value. Write `way.k-is, way.k.is` in the `rw` list when the loop variable was
+  bound in the branch.
+- **"The response is shown under the address fetched" is a lemma over the fetch machine, not
+  the session.** On the step that returns `Done`, `react f ev` keeps `f.url`: a redirect begins a
+  new request and never returns `Done` on the same step. Prove it per event with
+  `grind (conclude-done) steps 12800000`. Take "a connection was held" from `machine-answer`'s
+  `elim (conn f) [None ↦ ⊥ | …]` with a small `held-of` lemma. `grind_qf` refuses lemmas that have
+  variables; use `grind` for those.
+- **Esc is not in `term::Keymap`.** A program that needs it reads the raw scancode (0x01) before
+  the keymap.
+- **QEMU tests of a GUI program on the network**: import `tests/fetch.py` (set its `NAMES`) for
+  the relay and DNS, and `system/browse/demo/session.py` for the doc layout model and
+  `compare()`. Set `sys.dont_write_bytecode` first, or `__pycache__` lands in `system/`. A page
+  that never answers (the server just holds the socket) tests "loading" and Esc deterministically.
