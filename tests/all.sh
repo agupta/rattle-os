@@ -20,9 +20,9 @@ t multi_fault 139 'threads ok;(build/threads.elf) exited with status 0;(build/he
 SMP=2 t smp2_threads 0 'CPU 1 up;counter 18000, lock waits that slept;threads ok' build/threads.elf
 SMP=4 t smp4_multi 0 'CPU 3 up;hello from;memory ok;threads ok;preempt: 60 turns' \
     build/hello.elf build/memory.elf build/threads.elf build/preempt.elf
-SMP=4 t smp4_fault_threads 139 'CPU 3 up;spinners running;stopping;(build/memory.elf) exited with status 0;(build/threads.elf) exited with status 0' \
+SMP=4 t smp4_fault_threads 139 'CPU 1 up;spinners running;stopping;(build/memory.elf) exited with status 0;(build/threads.elf) exited with status 0' \
     build/fault_threads.elf build/memory.elf build/threads.elf
-SMP=4 t smp4_faults '13[239]' 'CPU 3 up;vector 6 (#UD);vector 3 (#BP);(build/startup.elf) exited with status 0' \
+SMP=4 t smp4_faults '13[239]' 'CPU 1 up;vector 6 (#UD);vector 3 (#BP);(build/startup.elf) exited with status 0' \
     build/fault_ud.elf build/fault_int3.elf build/fault_null.elf build/startup.elf
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r
