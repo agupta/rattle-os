@@ -187,3 +187,12 @@ paragraphs; `- ` list items; ``` fenced preformatted blocks; `=> target text` li
   equal to a spec; scrolling keeps `top` in range.
 - `demo` binary: lays out a built-in document to `/fb` (or a PPM on Linux), checked against an
   independent Python model.
+
+## image on the display (crate `system/image`, branch `imagegfx`)
+
+The system image uses the screen and keyboard when they exist: if `/fb` and `/kbd` open, every
+byte it prints also goes through `term::Screen` to `/fb`, and input comes from both the serial
+console and `/kbd` (through `term::Keymap`), merged in arrival order. Without them it behaves
+exactly as today. Every contract `system/image` proves today stays proved, with the screen's
+writes added to the per-command call lists (`/fb` writes are not disk writes: `ran-above`,
+`ran-read-only`, `ran-unchanged` and `ran-disk` keep their statements about the disk).
