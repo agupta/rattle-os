@@ -1,0 +1,166 @@
+//! Examples with chains and signatures made by `gen/gen.py`. They run, and are proved safe, but
+//! their assertions are only checked when they run.
+
+use tls::Verifier;
+use crate::time::x509_time;
+use crate::vectors as v;
+use crate::{Trust, RSA_PSS_RSAE_SHA256};
+
+const NOW: u64 = 20261223120000;
+
+fn bytes(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_bytes(b);
+    out
+}
+
+/// `b` with bit 0 of byte `i` flipped (if there is one).
+fn flip(b: &[u8], i: usize) -> Vec<u8> {
+    let mut out = bytes(b);
+    if i < out.len() {
+        out[i] = out[i] ^ 1;
+    }
+    out
+}
+
+fn list1(a: &[u8]) -> Vec<Vec<u8>> {
+    let mut l = Vec::new();
+    l.push(bytes(a));
+    l
+}
+
+fn list2(a: &[u8], b: &[u8]) -> Vec<Vec<u8>> {
+    let mut l = list1(a);
+    l.push(bytes(b));
+    l
+}
+
+fn list3(a: &[u8], b: &[u8], c: &[u8]) -> Vec<Vec<u8>> {
+    let mut l = list2(a, b);
+    l.push(bytes(c));
+    l
+}
+
+#[partial]
+fn trust_at(anchor: &[u8], now: u64) -> Trust {
+    match Trust::new(list1(anchor).as_slice(), now) {
+        Some(t) => t,
+        None => panic!(),
+    }
+}
+
+/// Whether a fresh verifier for the anchor accepts `chain` for `name` at `now`.
+#[partial]
+fn accepts(anchor: &[u8], now: u64, name: &[u8], chain: &Vec<Vec<u8>>) -> bool {
+    let mut t = trust_at(anchor, now);
+    t.certificates(name, chain.as_slice())
+}
+
+#[test]
+#[partial]
+fn times() {
+    assert!(x509_time(0) == 19700101000000);
+    assert!(x509_time(951782400) == 20000229000000);
+    assert!(x509_time(951868799) == 20000229235959);
+    assert!(x509_time(68256000) == 19720301000000);
+    assert!(x509_time(978307200) == 20010101000000);
+    assert!(x509_time(1234567890) == 20090213233130);
+    assert!(x509_time(1767225599) == 20251231235959);
+    assert!(x509_time(1798761600) == 20270101000000);
+    assert!(x509_time(2147483647) == 20380119031407);
+    assert!(x509_time(4102444800) == 21000101000000);
+    assert!(x509_time(253402300799) == 99991231235959);
+    assert!(x509_time(253402300800) == 99991231235959);
+    assert!(x509_time(18446744073709551615) == 99991231235959);
+}
+
+#[test]
+#[partial]
+fn anchors() {
+    assert!(Trust::new(list1(v::ROOT).as_slice(), NOW).is_some());
+    assert!(Trust::new(list2(v::ROOT, v::OROOT).as_slice(), NOW).is_some());
+    let none: Vec<Vec<u8>> = Vec::new();
+    assert!(Trust::new(none.as_slice(), NOW).is_some());
+    // an anchor that does not parse
+    assert!(Trust::new(list1(&v::ROOT[0..100]).as_slice(), NOW).is_none());
+    assert!(Trust::new(list2(v::ROOT, b"\x30\x00").as_slice(), NOW).is_none());
+}
+
+#[test]
+#[partial]
+fn chains() {
+    let good = list2(v::LEAF, v::INTER);
+    assert!(accepts(v::ROOT, NOW, b"www.trust.test", &good));
+    assert!(accepts(v::ROOT, NOW, b"x.app.trust.test", &good));
+    // the root sent along is dropped before checking
+    assert!(accepts(v::ROOT, NOW, b"www.trust.test", &list3(v::LEAF, v::INTER, v::ROOT)));
+    // wrong host
+    assert!(!accepts(v::ROOT, NOW, b"evil.trust.test", &good));
+    assert!(!accepts(v::ROOT, NOW, b"app.trust.test", &good));
+    assert!(!accepts(v::ROOT, NOW, b"", &good));
+    // validity: the chain is valid from 2025 to 2035, the expired leaf only during 2020
+    assert!(accepts(v::ROOT, 20250101000000, b"www.trust.test", &good));
+    assert!(!accepts(v::ROOT, 20241231235959, b"www.trust.test", &good));
+    assert!(!accepts(v::ROOT, 20350101000001, b"www.trust.test", &good));
+    assert!(!accepts(v::ROOT, NOW, b"old.trust.test", &list2(v::EXPIRED, v::INTER)));
+    // (in 2020 the leaf is valid, but the intermediate and root are not yet)
+    assert!(!accepts(v::ROOT, 20200601000000, b"old.trust.test", &list2(v::EXPIRED, v::INTER)));
+    // an unknown root, with the same names as ours
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::OLEAF, v::OINTER)));
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list3(v::OLEAF, v::OINTER, v::OROOT)));
+    assert!(accepts(v::OROOT, NOW, b"www.trust.test", &list2(v::OLEAF, v::OINTER)));
+    // our leaf under the other intermediate, and the other leaf under ours: signatures fail
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::OLEAF, v::INTER)));
+    assert!(!accepts(v::OROOT, NOW, b"www.trust.test", &list2(v::LEAF, v::OINTER)));
+    // a flipped signature byte
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::BADSIG, v::INTER)));
+    // sha384WithRSAEncryption is not supported
+    assert!(!accepts(v::ROOT, NOW, b"sha384.trust.test", &list2(v::SHA384, v::INTER)));
+    // an ECDSA leaf under the RSA intermediate: the chain is fine (RSA signatures only)
+    assert!(accepts(v::ROOT, NOW, b"ec.trust.test", &list2(v::ELEAF, v::INTER)));
+    // missing intermediate, only the root, empty, garbage, wrong order
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list1(v::LEAF)));
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list1(v::ROOT)));
+    let empty: Vec<Vec<u8>> = Vec::new();
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &empty));
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::LEAF, b"\x30\x00")));
+    assert!(!accepts(v::ROOT, NOW, b"www.trust.test", &list2(v::INTER, v::LEAF)));
+    // no anchors
+    let none: Vec<Vec<u8>> = Vec::new();
+    let mut t = match Trust::new(none.as_slice(), NOW) {
+        Some(t) => t,
+        None => panic!(),
+    };
+    assert!(!t.certificates(b"www.trust.test", good.as_slice()));
+}
+
+#[test]
+#[partial]
+fn certificate_verify() {
+    let mut t = trust_at(v::ROOT, NOW);
+    // nothing accepted yet: no key
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    assert!(t.certificates(b"www.trust.test", list2(v::LEAF, v::INTER).as_slice()));
+    assert!(t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    // another key's signature, a PKCS #1 v1.5 signature, other schemes, another content
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV_OTHER));
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV_PKCS1));
+    assert!(!t.certificate_verify(0x0401, v::CONTENT, v::CV_PKCS1));
+    assert!(!t.certificate_verify(0x0805, v::CONTENT, v::CV));
+    assert!(!t.certificate_verify(0x0809, v::CONTENT, v::CV));
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, &v::CONTENT[1..v::CONTENT.len()], v::CV));
+    let flipped = flip(v::CV, 100);
+    assert!(!t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, flipped.as_slice()));
+    // still accepted afterwards: certificate_verify changes nothing
+    assert!(t.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    // the other leaf has the same key: its chain, under its own root, gives the same key
+    let mut o = trust_at(v::OROOT, NOW);
+    assert!(o.certificates(b"www.trust.test", list2(v::OLEAF, v::OINTER).as_slice()));
+    assert!(o.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    // an ECDSA leaf: the chain is accepted, but no RSA key, so no signature is
+    let mut e = trust_at(v::ROOT, NOW);
+    assert!(e.certificates(b"ec.trust.test", list2(v::ELEAF, v::INTER).as_slice()));
+    assert!(!e.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
+    // a refused chain after an accepted one leaves the key of the accepted one
+    assert!(!t.certificates(b"evil.trust.test", list2(v::LEAF, v::INTER).as_slice()));
+}
