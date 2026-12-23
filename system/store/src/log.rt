@@ -1,0 +1,117 @@
+//! Writing and reading records of the log.
+
+use crate::crc32c::crc32c;
+use crate::Record;
+
+/// Appends the `count` low bytes of `n`, the lowest first.
+fn push_le(out: &mut Vec<u8>, n: u64, count: usize)
+    ensures { out.new ≡ out.old ++ specs.le_bytes count n }
+{
+    let mut v = n;
+    for i in 0..count {
+        out.push((v % 256) as u8);
+        v = v / 256;
+    }
+}
+
+/// The number whose bytes, lowest first, are `b`.
+fn read_le(b: &[u8]) -> u64
+    requires { length b.now ≤ 8 }
+    ensures { result ≡ specs.of_le b.now }
+{
+    let mut v: u64 = 0;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        v = v * 256 + b[i] as u64;
+    }
+    v
+}
+
+/// Appends the checksum of what was appended since `start`.
+fn seal(out: &mut Vec<u8>, start: usize)
+    requires { start ≤ length out.old }
+    ensures { out.new ≡ take start out.old ++ specs.sealed (drop start out.old) }
+{
+    let crc = crc32c(&out[start..]);
+    push_le(out, crc as u64, 4);
+}
+
+pub fn write_put(out: &mut Vec<u8>, object: &[u8])
+    requires { length object.now < 2 ^ 64 }
+    ensures { out.new ≡ out.old ++ specs.put_record object.now }
+{
+    let start = out.len();
+    out.push(1);
+    push_le(out, object.len() as u64, 8);
+    for &byte in object {
+        out.push(byte);
+    }
+    seal(out, start);
+}
+
+pub fn write_root(out: &mut Vec<u8>, hash: &[u8; 32])
+    ensures { out.new ≡ out.old ++ specs.root_record hash.now }
+{
+    let start = out.len();
+    out.push(2);
+    for &byte in hash {
+        out.push(byte);
+    }
+    seal(out, start);
+}
+
+/// Whether the 4 bytes after the first `n` of `b` are the checksum of those `n`.
+fn checked(b: &[u8], n: usize) -> bool
+    requires { n + 4 ≤ length b.now }
+    ensures { result ≡ specs.checked b.now n }
+{
+    read_le(&b[n..n + 4]) == crc32c(&b[..n]) as u64
+}
+
+fn parse_put(b: &[u8]) -> Option<(Record, usize)>
+    ensures { result ≡ specs.parse_put b.now }
+{
+    if b.len() < 13 {
+        return None;
+    }
+    let n = read_le(&b[1..9]);
+    if ((b.len() - 13) as u64) < n {
+        return None;
+    }
+    let n = n as usize;
+    if !checked(b, 9 + n) {
+        return None;
+    }
+    Some((Record::Put(b[9..9 + n].to_vec()), 13 + n))
+}
+
+fn parse_root(b: &[u8]) -> Option<(Record, usize)>
+    ensures { result ≡ specs.parse_root b.now }
+{
+    if b.len() < 37 {
+        return None;
+    }
+    if !checked(b, 33) {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&b[1..33]);
+    Some((Record::Root(hash), 37))
+}
+
+/// The record at the start of `b`, and its length.
+pub fn parse(b: &[u8]) -> Option<(Record, usize)>
+    ensures { result ≡ specs.parse b.now }
+{
+    if b.len() == 0 {
+        return None;
+    }
+    if b[0] == 1 {
+        return parse_put(b);
+    }
+    if b[0] == 2 {
+        return parse_root(b);
+    }
+    None
+}
