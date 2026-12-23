@@ -17,6 +17,37 @@ Same style as the Device ABI in `STAGE3.md`: devices are files.
 - Nucleus stays within 1,500 lines in total. A mouse (`/mouse`, IRQ 12, raw 3-byte packets) only if
   the budget allows after the above.
 
+Implemented as follows (what a program author needs to know):
+
+- QEMU flags: `-vga std` (QEMU's default for `pc`; `make run` and `tests/run.sh` pass it explicitly,
+  `VGA=none` in `tests/run.sh` removes it). `make run SCREEN=gtk` or `SCREEN=vnc=:1` shows the screen;
+  the default `SCREEN=none` is headless, and QMP `screendump` still captures the picture.
+- `/fb` is found as PCI device 1234:1111 on bus 0 (first function only); the nucleus sets the
+  mode with the Bochs dispi registers at boot and logs `display: 1024x768x32 at <BAR>`. If BAR 0 is
+  an I/O BAR, a 64-bit BAR with high bits set, or does not fit under 4 GiB (the identity map), or
+  the mode does not read back, there is no display and `/fb` and `/fb.info` are `ENOENT`.
+- `/fb` is a regular file (`S_IFREG`, size 3,145,728), seekable: `read`, `write`, `lseek`,
+  `pread64`, `pwrite64` at any byte offset and length (a write need not cover whole pixels). A
+  write that starts inside and runs past the end is short (it returns the bytes that fit); one that
+  starts at or past the end is `ENOSPC`; a read there returns 0. Each call is one `memcpy` under the
+  nucleus lock (no page flipping, no vsync, no damage tracking); the screen shows the byte in
+  memory as soon as QEMU next refreshes. The X byte is kept but never shown. Several processes may
+  open `/fb` at once; nothing arbitrates. Open `/fb` with `O_RDWR` or `O_WRONLY` to write.
+- `/fb.info` is a read-only regular file of 8 bytes, seekable.
+- `/kbd` is read-only (`S_IFCHR`, not seekable). Bytes are PS/2 scancode set 1 as the i8042
+  translates them (make codes, break = make | 0x80, `0xE0` prefixes for extended keys), nothing
+  decoded: no key repeat handling, no LEDs, no keymap. One 4,096-byte buffer for the whole system;
+  bytes that arrive when it is full are dropped. Several readers share it (each byte goes to one).
+  The i8042 is always present on `pc`, so `/kbd` and `/mouse` open even without `-vga std`.
+- `/mouse` (IRQ 12) is read-only like `/kbd`: raw 3-byte PS/2 packets in stream mode at the
+  device's default rate and resolution (byte 0: buttons in bits 0–2, bit 3 always 1, X and Y sign
+  in bits 4 and 5; then dx, dy, with dy positive upwards). Reads return whatever bytes are buffered,
+  so a reader must keep its own packet alignment (resynchronise on bit 3 of byte 0); a full buffer
+  drops bytes and can break alignment.
+- Tests: `tests/fb.c` + `tests/fbcheck.py` (picture checked in a screendump, every pixel),
+  `tests/kbd.c` (keys pressed over QMP; also `ENOENT` for `/fb` under `-vga none`),
+  `tests/mouse.c`, and the first two on 4 CPUs; `tests/qmp.py` drives QEMU.
+
 ## gfx: drawing and a text terminal (crate `system/gfx`)
 
 - `Surface { width, height, pixels: Vec<u32> }` (0x00RRGGBB), invariant `len pixels = width*height`.
