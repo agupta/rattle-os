@@ -1,0 +1,247 @@
+-- The browser's state, and what each input does to it: one transition function, `step`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.browse.types use Input, Key, Mouse, Loaded, Effect, Load, Redraw, Quit, Command, LineDown, LineUp,
+    PageDown, PageUp, NextLink, PrevLink, Follow, Back, Go, Leave, Ignore
+from Rattle.doc.types use Style, Anchor
+from Rattle.doc.specs.Layout use Line, gap, layout, Each
+from Rattle.doc.specs.Format use parse
+from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, anchor, hit
+
+-- ---- Sizes
+--
+-- The page is laid out at 126 columns and shown 44 text rows high (8 × 16-pixel cells), with its
+-- top-left corner at (8, 32) on the 1024 × 768 screen. The address line holds up to 120 bytes.
+
+abbrev pub view_columns : ℕ
+view_columns = 126
+
+abbrev pub view_rows : ℕ
+view_rows = 44
+
+abbrev pub view_x : ℕ
+view_x = 8
+
+abbrev pub view_y : ℕ
+view_y = 32
+
+abbrev pub max_address : ℕ
+max_address = 120
+
+-- ---- The state
+--
+-- A page: the target it was loaded from, the bytes loaded, a view of those bytes parsed and laid
+-- out (doc's `View`: the lines, the top line, the rows shown), and the selected link line, if any.
+pub record Page : Type 0 where
+  pub target : List ℕ
+  pub bytes : List ℕ
+  pub view : View
+  pub selected : Option ℕ
+
+-- The browser: the page shown, the pages before it (the most recent last), whether the address
+-- line is being edited and what it holds, the target of the load asked for and not yet answered,
+-- the target of the last load that found nothing (cleared by the next load asked for), and the
+-- pointer.
+pub record Browser : Type 0 where
+  pub page : Page
+  pub history : List Page
+  pub editing : Bool
+  pub address : List ℕ
+  pub pending : Option (List ℕ)
+  pub missing : Option (List ℕ)
+  pub px : ℕ
+  pub py : ℕ
+
+-- A page freshly loaded from `t`: its bytes parsed and laid out, from the first line, nothing
+-- selected.
+abbrev pub fresh : List ℕ → List ℕ → Page
+fresh t bytes =
+    record { target = t; bytes = bytes; view = record { lines = layout view_columns (parse bytes); top = 0; rows = view_rows };
+             selected = None }
+
+-- The browser at start: showing the page loaded from `t`, the pointer in the middle of the screen.
+abbrev pub start : List ℕ → List ℕ → Browser
+start t bytes = record { page = fresh t bytes; history = []; editing = false; address = []; pending = None;
+                         missing = None; px = 512; py = 384 }
+
+-- What every page keeps true (the code's `Page` type keeps it as its invariant): the selection, if
+-- any, is a link line of the page's lines.
+abbrev pub SelOk : Option ℕ → List Line → Type 0
+SelOk None ls = ⊤
+SelOk (Some i) ls = (i < length ls) × (anchor (get_or ls i gap).style ≡ true)
+
+-- ---- Links
+--
+-- The first link line at or after line i, looking at n lines.
+abbrev pub scan_next : List Line → ℕ → ℕ → Option ℕ
+scan_next ls i zero = None
+scan_next ls i (suc n) = cond (anchor (get_or ls i gap).style) (Some i) (scan_next ls (i + 1) n)
+
+-- The last link line before line k.
+abbrev pub scan_prev : List Line → ℕ → Option ℕ
+scan_prev ls zero = None
+scan_prev ls (suc k) = cond (anchor (get_or ls k gap).style) (Some k) (scan_prev ls k)
+
+-- "Next link": the first link line after the selected one, or, with none selected, from the top
+-- line of the view.
+abbrev pub next_start : Page → ℕ
+next_start p = elim p.selected [ None ↦ p.view.top | Some i ↦ i + 1 ]
+
+abbrev pub next_link : Page → Option ℕ
+next_link p = scan_next p.view.lines (next_start p) (length p.view.lines - next_start p)
+
+-- "Previous link": the last link line before the selected one, or, with none selected, before the
+-- bottom of the view.
+abbrev pub prev_end : Page → ℕ
+prev_end p = elim p.selected [ None ↦ min (p.view.top + p.view.rows) (length p.view.lines) | Some i ↦ i ]
+
+abbrev pub prev_link : Page → Option ℕ
+prev_link p = scan_prev p.view.lines (prev_end p)
+
+-- Scrolls as little as needed to show line i.
+abbrev pub reveal : View → ℕ → View
+reveal v i = cond (ltb i v.top) (scroll_to v i) (cond (leb (v.top + v.rows) i) (scroll_to v (i + 1 - v.rows)) v)
+
+-- ---- Steps
+--
+-- Each step gives the new state and the effects asked for, in order: `Load t` (fetch target t and
+-- answer with `Loaded`), `Redraw`, `Quit`.
+
+abbrev pub with_view : Browser → View → Browser
+with_view b v = record b { page = record b.page { view = v } }
+
+abbrev pub select : Browser → Option ℕ → Browser × List Effect
+select b None = (b, [])
+select b (Some i) = (record b { page = record b.page { view = reveal b.page.view i; selected = Some i } }, [ Redraw ])
+
+-- Asking for target t: it becomes the pending load.
+abbrev pub issue : Browser → List ℕ → Browser × List Effect
+issue b t = (record b { pending = Some t; missing = None }, [ Load t, Redraw ])
+
+-- Enter: follows the selected link, if any.
+abbrev pub follow : Browser → Browser × List Effect
+follow b = elim b.page.selected [ None ↦ (b, []) | Some i ↦ issue b (get_or b.page.view.lines i gap).target ]
+
+abbrev pub blank : Page
+blank = record { target = []; bytes = []; view = record { lines = []; top = 0; rows = 0 }; selected = None }
+
+-- Back: the most recent page of the history comes back as it was (scroll position and selection
+-- included) and leaves the history; with no history, nothing happens.
+abbrev pub back : Browser → Browser × List Effect
+back b = cond (eqb (length b.history) 0) (b, [])
+    (record b { page = get_or b.history (length b.history - 1) blank; history = take (length b.history - 1) b.history },
+     [ Redraw ])
+
+-- The keys while browsing (bytes from term's Keymap): j and k scroll by a line, d and u by a page,
+-- n and p select the next and previous link, Enter follows it, b goes back, g starts editing an
+-- empty address line, q quits; any other byte does nothing.
+abbrev pub command : ℕ → Command
+command c =
+    cond (eqb c 106) LineDown
+    (cond (eqb c 107) LineUp
+    (cond (eqb c 100) PageDown
+    (cond (eqb c 117) PageUp
+    (cond (eqb c 110) NextLink
+    (cond (eqb c 112) PrevLink
+    (cond (eqb c 10) Follow
+    (cond (eqb c 98) Back
+    (cond (eqb c 103) Go
+    (cond (eqb c 113) Leave Ignore)))))))))
+
+abbrev pub run : Browser → Command → Browser × List Effect
+run b LineDown = (with_view b (scroll_down b.page.view 1), [ Redraw ])
+run b LineUp = (with_view b (scroll_up b.page.view 1), [ Redraw ])
+run b PageDown = (with_view b (scroll_down b.page.view view_rows), [ Redraw ])
+run b PageUp = (with_view b (scroll_up b.page.view view_rows), [ Redraw ])
+run b NextLink = select b (next_link b.page)
+run b PrevLink = select b (prev_link b.page)
+run b Follow = follow b
+run b Back = back b
+run b Go = (record b { editing = true; address = [] }, [ Redraw ])
+run b Leave = (b, [ Quit ])
+run b Ignore = (b, [])
+
+-- The keys while editing the address line: printable bytes are added (up to 120), Backspace takes
+-- the last one off, Enter asks for the address; Backspace or Enter on an empty line stops editing.
+abbrev pub printable : ℕ → Bool
+printable c = leb 32 c && leb c 126
+
+abbrev pub edit_key : Browser → ℕ → Browser × List Effect
+edit_key b c =
+    cond (eqb c 10)
+      (cond (eqb (length b.address) 0) (record b { editing = false }, [ Redraw ])
+        (issue (record b { editing = false }) b.address))
+    (cond (eqb c 8)
+      (cond (eqb (length b.address) 0) (record b { editing = false }, [ Redraw ])
+        (record b { address = take (length b.address - 1) b.address }, [ Redraw ]))
+    (cond (printable c && ltb (length b.address) max_address) (record b { address = b.address ++ [ c ] }, [ Redraw ])
+      (b, [])))
+
+-- The pointer moves to (x, y), kept on the screen.
+abbrev pub point : Browser → ℕ → ℕ → Browser
+point b x y = record b { px = min x 1023; py = min y 767 }
+
+-- A click: on a link line of the view, it selects that line and follows it.
+abbrev pub on_hit : Browser → Option ℕ → Browser × List Effect
+on_hit b None = (b, [ Redraw ])
+on_hit b (Some i) = issue (record b { page = record b.page { selected = Some i } }) (get_or b.page.view.lines i gap).target
+
+abbrev pub click : Browser → Browser × List Effect
+click b = cond (leb view_x b.px && leb view_y b.py) (on_hit b (hit b.page.view (b.px - view_x) (b.py - view_y))) (b, [ Redraw ])
+
+-- Byte lists equal, as a test.
+abbrev pub same : List ℕ → List ℕ → Bool
+same [] [] = true
+same [] (_ ∷ _) = false
+same (_ ∷ _) [] = false
+same (a ∷ x) (c ∷ y) = eqb a c && same x y
+
+-- The answer to the pending load: bytes become the page shown, and the page before goes on the
+-- history; nothing found is noted.
+abbrev pub accept : Browser → List ℕ → Option (List ℕ) → Browser × List Effect
+accept b t None = (record b { pending = None; missing = Some t }, [ Redraw ])
+accept b t (Some bytes) =
+    (record b { page = fresh t bytes; history = b.history ++ [ b.page ]; pending = None; missing = None }, [ Redraw ])
+
+-- Only the answer for the pending target is taken; any other is ignored.
+abbrev pub loaded : Browser → List ℕ → Option (List ℕ) → Browser × List Effect
+loaded b t r = elim b.pending [ None ↦ (b, []) | Some q ↦ cond (same q t) (accept b t r) (b, []) ]
+
+-- One input: a key byte, the pointer at (x, y) with a click (a press of the left button) or not,
+-- or the answer to a load.
+abbrev pub step : Browser → Input → Browser × List Effect
+step b (Key c) = cond b.editing (edit_key b c) (run b (command c))
+step b (Mouse x y c) = cond c (click (point b x y)) (point b x y, [ Redraw ])
+step b (Loaded t r) = loaded b t r
+
+-- ---- What is proved about it
+--
+-- The targets that effects ask to load.
+abbrev pub loads : List Effect → List (List ℕ)
+loads [] = []
+loads (Load t ∷ rest) = t ∷ loads rest
+loads (Redraw ∷ rest) = loads rest
+loads (Quit ∷ rest) = loads rest
+
+-- Target t is a link of page p: the target of one of its link lines.
+abbrev pub IsLinkOf : Page → List ℕ → Type 0
+IsLinkOf p t = (i : ℕ) × (i < length p.view.lines) × (anchor (get_or p.view.lines i gap).style ≡ true)
+    × ((get_or p.view.lines i gap).target ≡ t)
+
+-- A load may be asked for in state b only for a link of the page shown, or for the address being
+-- edited.
+abbrev pub Allowed : Browser → List ℕ → Type 0
+Allowed b t = IsLinkOf b.page t ⊎ ((b.editing ≡ true) × (b.address ≡ t))
