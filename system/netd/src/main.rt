@@ -1,0 +1,152 @@
+#![targets("x86_64-linux")]
+
+//! Answers ARP requests for 10.0.2.15 and pings to it on the first network card. `main` opens
+//! `/net.mac` and `/net` and loops; each frame is handled by `step`, whose contract says which
+//! system calls it makes: one read of a frame, then a write of exactly `net::respond`'s reply to
+//! it if there is one, and nothing otherwise. With a number as its first argument it stops after
+//! that many frames; without one it runs for ever.
+
+use net::{respond, Identity};
+use std::io::{self, Errno};
+use std::os::linux;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+
+/// Reads one frame from `net` and writes `respond`'s reply to it, if it has one.
+fn step(net: u32, me: &Identity) -> Result<bool, Errno>
+    always io { specs.Own (specs.Stepping net me.now io.old) io.log }
+    ensures io { specs.Stepped net me.now io.old io.new result }
+{
+    let mut buffer = [0u8; 2048];
+    let count = io::read(net, &mut buffer)?;
+    let mut reply = Vec::new();
+    if !respond(buffer.split_at(count).0, me, &mut reply) {
+        return Ok(false);
+    }
+    io::write(net, &reply)?;
+    Ok(true)
+}
+
+/// The decimal number that `text` spells, if it is one and fits.
+#[total]
+fn decimal(text: &[u8]) -> Option<u64> {
+    if text.len() == 0 {
+        return None;
+    }
+    let mut n: u64 = 0;
+    for &b in text {
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let digit = (b - b'0') as u64;
+        match n.checked_mul(10) {
+            Some(tens) => match tens.checked_add(digit) {
+                Some(next) => n = next,
+                None => return None,
+            },
+            None => return None,
+        }
+    }
+    Some(n)
+}
+
+#[total]
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 { b'0' + d } else if d < 16 { b'a' + (d - 10) } else { b'?' }
+}
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+/// Opens a device file of the nucleus, for reading and also for writing if `write`.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let mut left: Option<u64> = match arguments.next_bytes() {
+        Some(text) => match decimal(text) {
+            Some(n) => Some(n),
+            None => {
+                say(b"netd: the argument is a number of frames\n");
+                return 2;
+            }
+        },
+        None => None,
+    };
+
+    let mut mac = [0u8; 6];
+    let mac_file = match open(b"/net.mac\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"netd: no /net.mac\n");
+            return 1;
+        }
+    };
+    match io::read(mac_file, &mut mac) {
+        Ok(6) => {}
+        _ => {
+            say(b"netd: /net.mac is not 6 bytes\n");
+            return 1;
+        }
+    }
+    let net = match open(b"/net\0", true) {
+        Some(file) => file,
+        None => {
+            say(b"netd: no /net\n");
+            return 1;
+        }
+    };
+    let me = Identity { mac, ip: [10, 0, 2, 15] };
+    let mut line = Vec::new();
+    for &b in b"netd: answering for 10.0.2.15 at " {
+        line.push(b);
+    }
+    for i in 0..6 {
+        line.push(hex_digit(mac[i] >> 4));
+        line.push(hex_digit(mac[i] & 15));
+        line.push(if i < 5 { b':' } else { b'\n' });
+    }
+    say(&line);
+
+    loop {
+        match left {
+            Some(0) => break,
+            Some(n) => left = Some(n - 1),
+            None => {}
+        }
+        match step(net, &me) {
+            Ok(_) => {}
+            Err(_) => say(b"netd: a read or write on /net failed\n"),
+        }
+    }
+    say(b"netd: done\n");
+    0
+}
