@@ -95,3 +95,9 @@ build/docdemo.elf: $(shell find system/doc system/gfx -type f)
 	timeout 1800 tools/rbuild build //doc/... //gfx
 	timeout 300 tools/rbuild fetch //doc/demo:demo $@
 test: build/docdemo.elf
+# The browser (system/browse/demo): /fb, /kbd and /mouse, driven over QMP by its session script.
+build/browse.elf: $(shell find system/browse system/doc system/gfx system/term system/store system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //browse/...
+	timeout 300 tools/rbuild fetch //browse/demo:demo $@
+test: build/browse.elf

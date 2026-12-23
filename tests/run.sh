@@ -1,7 +1,7 @@
 #!/bin/sh
-# usage: [SMP=n] [VGA=std|none] [QARGS=...] [FEED=cmd] run.sh NAME STATUS 'TEXT;TEXT;...' PROGRAM...
+# usage: [SMP=n] [VGA=std|none] [QARGS=...] [FEED=cmd] [TIMEOUT=s] run.sh NAME STATUS 'TEXT;TEXT;...' PROGRAM...
 # VGA: the display device (default std, the one /fb drives). QARGS: more QEMU arguments (devices). FEED: a shell command whose output
-# is the serial console's input; without it the console reads nothing.
+# is the serial console's input; without it the console reads nothing. TIMEOUT: seconds before QEMU is stopped (default 120).
 # Boots the nucleus with the programs as modules and passes if it halts
 # with STATUS (the first non-zero exit status, or 0; an extended regular
 # expression) and prints every TEXT.
@@ -9,7 +9,7 @@ name=$1 status=$2 texts=$3
 shift 3
 mods=$(echo "$@" | tr ' ' ',')
 log=build/$name.log
-sh -c "${FEED:-true}" | timeout 120 qemu-system-x86_64 -cpu max -smp ${SMP:-1} -m 256M -display none \
+sh -c "${FEED:-true}" | timeout ${TIMEOUT:-120} qemu-system-x86_64 -cpu max -smp ${SMP:-1} -m 256M -display none \
     -serial stdio -no-reboot -nic none -vga ${VGA:-std} -device isa-debug-exit,iobase=0xf4,iosize=4 $QARGS \
     -kernel build/nucleus.elf -initrd "$mods" >"$log" 2>&1
 ok=1

@@ -94,6 +94,14 @@ VGA=std QARGS="-qmp unix:build/docdemo.qmp,server=on,wait=off" FEED="python3 tes
     && python3 tests/qmp.py dump build/docdemo.qmp build/docdemo.ppm; printf '\n'" \
     t docdemo 0 'display: 1024x768x32 at;doc: first link doc://format;doc: drawn;doc ok' build/docdemo.elf
 python3 system/doc/demo/check.py build/docdemo.ppm build/docdemo.log || r=1
+# the browser (system/browse/demo): a session of keys, pointer moves and a click over QMP that
+# scrolls, selects and follows links, goes back and loads a typed store: address; three
+# screendumps are checked against session.py's model, every pixel, and the log's loads and frames
+rm -f build/browse-a.ppm build/browse-b.ppm build/browse-c.ppm
+TIMEOUT=180 QARGS="-qmp unix:build/browse.qmp,server=on,wait=off" \
+    FEED="python3 system/browse/demo/session.py feed build/browse.log build/browse.qmp build/browse" \
+    t browse 0 'display: 1024x768x32 at;browse: ready;browse: load about:help ok;browse: bye' build/browse.elf
+python3 system/browse/demo/session.py check build/browse.log build/browse || r=1
 # a move right 10 and down 5 (PS/2 counts up as positive), a left press, a release
 QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
