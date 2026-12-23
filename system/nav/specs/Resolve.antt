@@ -1,0 +1,157 @@
+-- Resolving a link target against the address of the page it is on (RFC 3986 section 5.2, for the
+-- http and https schemes).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.nav.types use Dots
+from Rattle.wire.specs.Bytes use span, starts, is_alpha, is_digit
+from Rattle.wire.specs.Url use http_scheme, https_scheme
+
+-- ---- Finding bytes
+--
+-- The bytes a scan stops at: kind 0, the fragment mark '#'; kind 1, the query mark '?'; kind 2, the
+-- end of an authority ('/', '?' or '#'); kind 3, any byte that can't be in a scheme name (a letter,
+-- a digit, '+', '-' or '.' can).
+abbrev pub is_scheme_byte : ℕ → Bool
+is_scheme_byte c = is_alpha c || is_digit c || eqb c 43 || eqb c 45 || eqb c 46
+
+abbrev pub stop : ℕ → ℕ → Bool
+stop k c =
+    cond (eqb k 0) (eqb c 35)
+    (cond (eqb k 1) (eqb c 63)
+    (cond (eqb k 2) (eqb c 47 || eqb c 63 || eqb c 35)
+    (not (is_scheme_byte c))))
+
+abbrev pub keep : ℕ → ℕ → Bool
+keep k c = not (stop k c)
+
+-- How many bytes come before the first one that kind k stops at (all of them if there is none).
+abbrev pub find : ℕ → List ℕ → ℕ
+find k l = span (keep k) l
+
+-- The bytes before the first one that kind k stops at.
+abbrev pub before : ℕ → List ℕ → List ℕ
+before k l = take (find k l) l
+
+-- ---- What a target is
+
+-- A target with a scheme: a letter, then scheme bytes, then ':' (`about:`, `store:`, `http:`, ...).
+abbrev pub has_scheme : List ℕ → Bool
+has_scheme [] = false
+has_scheme (c ∷ r) = is_alpha c && eqb (get_or r (find 3 r) 0) 58
+
+-- An address relative ones can be resolved against: `http://...` or `https://...`.
+abbrev pub web_base : List ℕ → Bool
+web_base b = starts http_scheme b || starts https_scheme b
+
+-- ---- The parts of a base address
+
+-- The length of "http://" or "https://".
+abbrev pub scheme_len : List ℕ → ℕ
+scheme_len b = cond (starts http_scheme b) 7 8
+
+-- The scheme and authority: "http://host:port".
+abbrev pub origin_len : List ℕ → ℕ
+origin_len b = scheme_len b + find 2 (drop (scheme_len b) b)
+
+abbrev pub origin : List ℕ → List ℕ
+origin b = take (origin_len b) b
+
+-- A path with its leading '/' (an empty one is "/").
+abbrev pub slashed : List ℕ → List ℕ
+slashed [] = [ 47 ]
+slashed (c ∷ r) = cond (eqb c 47) (c ∷ r) (47 ∷ (c ∷ r))
+
+-- The path and query of the base, without its fragment.
+abbrev pub base_path : List ℕ → List ℕ
+base_path b = slashed (before 0 (drop (origin_len b) b))
+
+-- How many bytes of p come up to and including its last '/' (0 if it has none): `cut_from` looks
+-- at the bytes from position i on, k being the answer for the bytes before.
+abbrev pub cut_from : List ℕ → ℕ → ℕ → ℕ
+cut_from [] i k = k
+cut_from (c ∷ r) i k = cut_from r (i + 1) (cond (eqb c 47) (i + 1) k)
+
+abbrev pub cut : List ℕ → ℕ
+cut p = cut_from p 0 0
+
+-- ---- Removing dot segments (RFC 3986 section 5.2.4), a byte at a time
+--
+-- The state: the segments kept so far, the segment being read, and whether the last segment
+-- closed was "." or ".." (then the path ends in '/').
+abbrev pub dots_start : Dots
+dots_start = record { segs = []; cur = []; trail = false }
+
+abbrev pub is_dot : List ℕ → Bool
+is_dot l = eqb (length l) 1 && eqb (get_or l 0 0) 46
+
+abbrev pub is_dotdot : List ℕ → Bool
+is_dotdot l = eqb (length l) 2 && eqb (get_or l 0 0) 46 && eqb (get_or l 1 0) 46
+
+-- The segment read is closed: "." is dropped, ".." drops the segment kept before it, any other is
+-- kept.
+abbrev pub apply_seg : Dots → Dots
+apply_seg d =
+    cond (is_dot d.cur) (record d { cur = []; trail = true })
+    (cond (is_dotdot d.cur) (record d { segs = take (length d.segs - 1) d.segs; cur = []; trail = true })
+    (record d { segs = d.segs ++ [ d.cur ]; cur = []; trail = false }))
+
+abbrev pub dot_step : Dots → ℕ → Dots
+dot_step d c = cond (eqb c 47) (apply_seg d) (record d { cur = d.cur ++ [ c ] })
+
+-- Segments back to a path: each one after a '/'.
+abbrev pub join : List (List ℕ) → List ℕ
+join [] = []
+join (s ∷ ss) = 47 ∷ (s ++ join ss)
+
+abbrev pub join_trail : Dots → List ℕ
+join_trail e = join (e.segs ++ cond e.trail [ [] ] [])
+
+abbrev pub dots_finish : Dots → List ℕ
+dots_finish d = join_trail (apply_seg d)
+
+-- A path that starts with '/', its dot segments removed.
+abbrev pub remove_dots : List ℕ → List ℕ
+remove_dots p = dots_finish (foldl dot_step dots_start (drop 1 p))
+
+-- ---- Resolving
+
+-- A path p (from the reference r or merged), its dot segments removed, then r's query.
+abbrev pub dotted : List ℕ → List ℕ → List ℕ
+dotted p r = remove_dots p ++ drop (find 1 r) r
+
+-- A relative path merged with the base path: the base's directory (up to its last '/', the query
+-- left out), then the reference's path.
+abbrev pub merge : List ℕ → List ℕ → List ℕ
+merge bp r = take (cut (before 1 bp)) (before 1 bp) ++ before 1 r
+
+-- A reference without a scheme against a web base b (RFC 3986 section 5.2.2): "//host/..." keeps
+-- only b's scheme; "/path" keeps b's origin; an empty reference is b itself; "?query" keeps b's
+-- path; any other is merged with b's directory.
+abbrev pub relative : List ℕ → List ℕ → List ℕ
+relative b r =
+    cond (starts [ 47, 47 ] r) (take (scheme_len b - 2) b ++ r)
+    (cond (starts [ 47 ] r) (origin b ++ dotted (before 1 r) r)
+    (cond (eqb (length r) 0) (origin b ++ base_path b)
+    (cond (starts [ 63 ] r) (origin b ++ (before 1 (base_path b) ++ r))
+    (origin b ++ dotted (merge (base_path b) r) r))))
+
+-- A reference without its fragment: with a scheme, it is already absolute; against a web base, it
+-- is resolved; against any other base (`about:`, `store:`) it is left as it is.
+abbrev pub resolve_ref : List ℕ → List ℕ → List ℕ
+resolve_ref b r = cond (has_scheme r) r (cond (web_base b) (relative b r) r)
+
+-- Target t of a link on the page whose address is b: the fragment (from '#') is dropped.
+abbrev pub resolve : List ℕ → List ℕ → List ℕ
+resolve b t = resolve_ref b (before 0 t)

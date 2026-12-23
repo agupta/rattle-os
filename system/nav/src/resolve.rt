@@ -1,0 +1,291 @@
+//! Link targets against the page's address (`specs/Resolve.antt`): RFC 3986 section 5.2 for the
+//! `http:` and `https:` schemes. Each function here is one spec function.
+
+use crate::{Dots, Kind};
+use std::mem;
+use wire::bytes::{copy, starts};
+
+/// Whether byte `c` is one a scan of kind `k` stops at (`specs.stop`).
+fn stop(k: u8, c: u8) -> bool
+    ensures { result ≡ specs.stop k c }
+{
+    if k == 0 {
+        return c == 35;
+    }
+    if k == 1 {
+        return c == 63;
+    }
+    if k == 2 {
+        return c == 47 || c == 63 || c == 35;
+    }
+    !(alpha(c) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46)
+}
+
+fn alpha(c: u8) -> bool
+    ensures { result ≡ specs.is_alpha c }
+{
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+/// How many bytes of `l` come before the first one a scan of kind `k` stops at.
+pub fn scan(l: &[u8], k: u8) -> usize
+    ensures value { result ≡ specs.find k l.now }
+    ensures within { result ≤ length l.now }
+{
+    let mut i = 0;
+    loop {
+        if i >= l.len() {
+            return i;
+        }
+        if stop(k, l[i]) {
+            return i;
+        }
+        i += 1;
+    }
+}
+
+/// Whether the target has a scheme: a letter, scheme bytes, then ':'.
+pub fn has_scheme(t: &[u8]) -> bool
+    ensures { result ≡ specs.has_scheme t.now }
+{
+    if t.len() == 0 {
+        return false;
+    }
+    if !alpha(t[0]) {
+        return false;
+    }
+    let r = &t[1..];
+    let n = scan(r, 3);
+    if n < r.len() {
+        return r[n] == 58;
+    }
+    false
+}
+
+/// Whether relative targets can be resolved against `b` (`http://` or `https://`).
+pub fn web_base(b: &[u8]) -> bool
+    ensures { result ≡ specs.web_base b.now }
+{
+    starts(b, b"http://") || starts(b, b"https://")
+}
+
+fn scheme_len(b: &[u8]) -> usize
+    ensures { result ≡ specs.scheme_len b.now }
+{
+    if starts(b, b"http://") { 7 } else { 8 }
+}
+
+/// The length of the scheme and authority of a web address.
+fn origin_len(b: &[u8]) -> usize
+    requires { specs.web_base b.now ≡ true }
+    ensures value { result ≡ specs.origin_len b.now }
+    ensures within { result ≤ length b.now }
+{
+    let s = scheme_len(b);
+    s + scan(&b[s..], 2)
+}
+
+fn slashed(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.slashed p.now }
+{
+    if p.len() > 0 && p[0] == 47 {
+        return copy(p);
+    }
+    let mut out = Vec::new();
+    out.push(47);
+    out.extend_from_bytes(p);
+    out
+}
+
+/// The path and query of a web address, without its fragment.
+fn base_path(b: &[u8]) -> Vec<u8>
+    requires { specs.web_base b.now ≡ true }
+    ensures { result ≡ specs.base_path b.now }
+{
+    let o = origin_len(b);
+    let rest = &b[o..];
+    slashed(&rest[..scan(rest, 0)])
+}
+
+/// The bytes up to and including the last '/'.
+fn cut(p: &[u8]) -> usize
+    ensures value { result ≡ specs.cut p.now }
+    ensures within { result ≤ length p.now }
+{
+    let mut i = 0;
+    let mut k = 0;
+    while i < p.len() {
+        if p[i] == 47 {
+            k = i + 1;
+        }
+        i += 1;
+    }
+    k
+}
+
+fn is_dot(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_dot l.now }
+{
+    l.len() == 1 && l[0] == 46
+}
+
+fn is_dotdot(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_dotdot l.now }
+{
+    l.len() == 2 && l[0] == 46 && l[1] == 46
+}
+
+/// Closes the segment being read.
+fn apply_seg(d: Dots) -> Dots
+    ensures { result ≡ specs.apply_seg d }
+{
+    let mut d = d;
+    if is_dot(d.cur.as_slice()) {
+        d.cur = Vec::new();
+        d.trail = true;
+        return d;
+    }
+    if is_dotdot(d.cur.as_slice()) {
+        let _ = d.segs.pop();
+        d.cur = Vec::new();
+        d.trail = true;
+        return d;
+    }
+    let seg = mem::replace(&mut d.cur, Vec::new());
+    d.segs.push(seg);
+    d.trail = false;
+    d
+}
+
+fn dot_step(d: Dots, c: u8) -> Dots
+    ensures { result ≡ specs.dot_step d c }
+{
+    if c == 47 {
+        return apply_seg(d);
+    }
+    let mut d = d;
+    d.cur.push(c);
+    d
+}
+
+fn join(segs: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ specs.join segs.now }
+{
+    let mut out = Vec::new();
+    for s in segs {
+        out.push(47);
+        out.extend_from_bytes(s.as_slice());
+    }
+    out
+}
+
+fn finish(d: Dots) -> Vec<u8>
+    ensures { result ≡ specs.dots_finish d }
+{
+    let e = apply_seg(d);
+    let mut segs = e.segs;
+    if e.trail {
+        segs.push(Vec::new());
+    }
+    join(segs.as_slice())
+}
+
+/// The path `p` (which starts with '/') with its dot segments removed.
+pub fn remove_dots(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.remove_dots p.now }
+{
+    let rest = if p.len() > 0 { &p[1..] } else { p };
+    let mut d = Dots { segs: Vec::new(), cur: Vec::new(), trail: false };
+    for &c in rest {
+        d = dot_step(d, c);
+    }
+    finish(d)
+}
+
+fn dotted(p: &[u8], r: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.dotted p.now r.now }
+{
+    let mut out = remove_dots(p);
+    out.extend_from_bytes(&r[scan(r, 1)..]);
+    out
+}
+
+fn merge(bp: &[u8], r: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.merge bp.now r.now }
+{
+    let q = &bp[..scan(bp, 1)];
+    let mut out = copy(&q[..cut(q)]);
+    out.extend_from_bytes(&r[..scan(r, 1)]);
+    out
+}
+
+/// A reference without a scheme or fragment, against a web address.
+fn relative(b: &[u8], r: &[u8]) -> Vec<u8>
+    requires { specs.web_base b.now ≡ true }
+    ensures { result ≡ specs.relative b.now r.now }
+{
+    if starts(r, b"//") {
+        let s = scheme_len(b);
+        let mut out = copy(&b[..s - 2]);
+        out.extend_from_bytes(r);
+        return out;
+    }
+    let mut out = copy(&b[..origin_len(b)]);
+    if starts(r, b"/") {
+        out.extend_from_bytes(dotted(&r[..scan(r, 1)], r).as_slice());
+        return out;
+    }
+    if r.len() == 0 {
+        out.extend_from_bytes(base_path(b).as_slice());
+        return out;
+    }
+    let bp = base_path(b);
+    if starts(r, b"?") {
+        out.extend_from_bytes(&bp[..scan(bp.as_slice(), 1)]);
+        out.extend_from_bytes(r);
+        return out;
+    }
+    out.extend_from_bytes(dotted(merge(bp.as_slice(), r).as_slice(), r).as_slice());
+    out
+}
+
+/// Target `t` of a link on the page whose address is `base`, as an address to load: without its
+/// fragment; with a scheme, as it is; against an `http:` or `https:` base, resolved (RFC 3986
+/// section 5.2); against any other base, as it is.
+pub fn resolve(base: &[u8], t: &[u8]) -> Vec<u8>
+    ensures value { result ≡ specs.resolve base.now t.now }
+    ensures absolute { specs.has_scheme (specs.before 0 t.now) ≡ true → result ≡ specs.before 0 t.now }
+    ensures same_origin {
+        specs.web_base base.now ≡ true → specs.has_scheme (specs.before 0 t.now) ≡ false
+          → specs.starts [ 47, 47 ] (specs.before 0 t.now) ≡ false
+          → (rest : List ℕ) × (result ≡ specs.origin base.now ++ rest)
+    }
+{
+    let r = &t[..scan(t, 0)];
+    if has_scheme(r) {
+        return copy(r);
+    }
+    if web_base(base) {
+        return relative(base, r);
+    }
+    copy(r)
+}
+
+/// What a resolved target names (`specs.classify`).
+pub fn classify(u: &[u8]) -> Kind
+    ensures { result ≡ specs.classify u.now }
+{
+    if starts(u, b"http://") {
+        return Kind::Web;
+    }
+    if starts(u, b"https://") {
+        return Kind::Https;
+    }
+    if starts(u, b"about:") {
+        return Kind::About;
+    }
+    if starts(u, b"store:") {
+        return Kind::Store;
+    }
+    Kind::Unknown
+}

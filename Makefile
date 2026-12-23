@@ -64,9 +64,9 @@ $(DISK):
 	mkdir -p build
 	truncate -s $(DISK_BYTES) $@
 
-# The console is this terminal: what you type goes to fd 0.
+# The console is this terminal: what you type goes to fd 0. QARGS: more QEMU arguments (say a QMP socket).
 run: build/nucleus.elf $(INIT) $(DISK)
-	$(QEMU) $(DEVICES) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
+	$(QEMU) $(DEVICES) $(QARGS) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
 
 test: build/nucleus.elf $(TESTS:%=build/%.elf) build/image.elf
 	sh tests/all.sh
@@ -116,3 +116,10 @@ build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net s
 	timeout 1800 tools/rbuild build //fetch/... //stack //wire
 	timeout 300 tools/rbuild fetch //fetch/demo:demo $@
 test: build/fetch.elf
+# The browser on the network (system/browse/web): /fb, /kbd, /mouse, /net and /disk.
+# `make run INIT=build/web.elf SCREEN=gtk` to use it by hand; tests/web.py drives it over QMP.
+build/web.elf: $(shell find system/browse system/nav system/fetch system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //browse/... //nav/...
+	timeout 300 tools/rbuild fetch //browse/web:web $@
+test: build/web.elf

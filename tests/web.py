@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""The browser on the network (system/browse/web) on the nucleus, driven over QMP.
+
+Boots build/nucleus.elf with build/web.elf, a display, a disk whose store holds one object, and
+the network card on a UDP backend that this script relays to a user-network hub, answering DNS
+itself (as tests/fetch.py does: www.web.test is 10.0.2.2, any other name is NXDOMAIN). It serves
+linked .doc pages on 127.0.0.1:8092 (10.0.2.2:8092 for the guest), from its own sockets, and logs
+every request.
+
+The session, by keyboard and mouse: open http://www.web.test:8092/index.doc by address; follow a
+relative link with Enter; click a link of the new page; go back twice; open a page that is not
+there (404); a host that does not exist; a port nobody listens on; a page that never arrives
+(the keys still move the selection while it loads), stopped with Esc; plain text; a redirect (the address shown is the final one); an
+object of the store; quit.
+
+After each step the script waits for the frame line that its model of the browser predicts; it
+dumps the screen at six points and compares every pixel with the model's picture. The model is
+written here from the browser's description (system/browse/README.md, system/nav/README.md): the
+resolution of links is Python's urllib.parse.urljoin, the doc format and its layout are the doc
+demo's separate model (system/doc/demo/check.py), the browser's keys and screen are
+system/browse/demo/session.py's model. Only the texts of the built-in and error pages are read
+from system/nav/src/pages.rt. The server's request log and the DNS queries are checked too.
+
+The serial log is build/web.log. Exit status 0 on a pass.
+"""
+import hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
+sys.dont_write_bytecode = True
+from urllib.parse import urljoin, urldefrag, urlsplit
+
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+os.chdir(root)
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+fetchrig = module("fetchrig", "tests/fetch.py")          # the relay and the DNS answers
+fetchrig.NAMES = {"www.web.test": bytes([10, 0, 2, 2])}
+model = module("session", "system/browse/demo/session.py")  # doc layout, font, browser keys, screen
+
+PORT = 8092
+SITE = "http://www.web.test:%d" % PORT
+LOAD_BG, BAR_TEXT = 0x5e81ac, 0xeceff4
+
+# ---- The object in the store on the disk.
+STORE_DOC = b"# From the store\n\nThis page is an object in the store on the disk, named by its SHA-256.\n\n=> about:home The start page\n"
+STORE_HASH = hashlib.sha256(STORE_DOC).hexdigest()
+
+
+def crc32c(data):
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+    return crc ^ 0xFFFFFFFF
+
+
+def disk_image(path):
+    body = b"\x01" + struct.pack("<Q", len(STORE_DOC)) + STORE_DOC
+    log = body + struct.pack("<I", crc32c(body))
+    open(path, "wb").write(log + bytes(1048576 - len(log)))
+
+
+# ---- The site.
+INDEX = b"""# A test site
+
+Pages in the browser's own format, served over HTTP by the test.
+
+=> about.doc About this site
+=> sub/page.doc A page in a subdirectory
+=> /missing.doc A page that is not there
+=> http://nowhere.web.test:8092/ A host that does not exist
+=> http://10.0.2.2:8099/ A port nobody listens on
+=> slow.doc A page that never arrives
+=> plain.txt Some plain text
+=> /redirect A redirect
+=> store:%s An object in the store
+""" % STORE_HASH.encode()
+ABOUT = b"# About\n\nThis page is sent as text/plain, but its path ends in .doc, so it is shown as a document.\n\n=> sub/page.doc The sub page\n=> index.doc#top Home, with a fragment\n"
+SUB = b"# The sub page\n\nLinks with dot segments:\n\n=> ../index.doc Home\n=> ./../about.doc About\n"
+MISSING = b"# Not here\n\nNothing at this address.\n"
+PLAIN = b"Plain text, shown as it is.\r\n\tA tab, then a line that starts with backquotes:\r\n```not a fence\r\nend\r\n"
+
+PAGES = {
+    "/index.doc": (b"200 OK", b"text/x-doc; charset=utf-8", INDEX, b""),
+    "/about.doc": (b"200 OK", b"text/plain", ABOUT, b""),
+    "/sub/page.doc": (b"200 OK", b"text/x-doc", SUB, b""),
+    "/plain.txt": (b"200 OK", b"text/plain", PLAIN, b""),
+    "/redirect": (b"302 Found", b"text/plain", b"", b"Location: %s/sub/page.doc\r\n" % SITE.encode()),
+}
+NOT_FOUND = (b"404 Not Found", b"text/x-doc", MISSING, b"")
+
+
+class Server:
+    """HTTP/1.1 on 127.0.0.1:PORT; /slow.doc never answers (until the client closes)."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", PORT))
+        self.sock.listen(8)
+        self.requests = []
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        conn.settimeout(60)
+        data = b""
+        try:
+            while b"\r\n\r\n" not in data:
+                more = conn.recv(4096)
+                if not more:
+                    break
+                data += more
+            self.requests.append(data)
+            path = data.split(b" ")[1].decode() if data.count(b" ") >= 2 else ""
+            if path != "/slow.doc":
+                status, ctype, body, extra = PAGES.get(path, NOT_FOUND)
+                conn.sendall(b"HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n%s\r\n"
+                             % (status, ctype, len(body), extra) + body)
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def close(self):
+        self.sock.close()
+
+
+# ---- The built-in and error pages: their texts, read from system/nav/src/pages.rt.
+PAGES_RT = open("system/nav/src/pages.rt").read()
+
+
+def const(name):
+    body = re.search(r'pub const %s: &\[u8\] = b"(.*?)";\n' % name, PAGES_RT, re.S).group(1)
+    assert "\\" not in body
+    return body.encode()
+
+
+def error_page(title, url):
+    m = re.search(r'page\(b"%s", url,\s*b"([^"]*)", (true|false)\)' % re.escape(title), PAGES_RT)
+    why, retry = m.group(1).encode(), m.group(2) == "true"
+    out = b"# " + title.encode() + b"\n\n" + why + b"\n\n```\n" + url + b"\n```\n\n"
+    if retry and url and all(33 <= c <= 126 for c in url):
+        out += b"=> " + url + b" Try again\n"
+    return out + b"=> about:home The start page\n"
+
+
+ABOUT_PAGES = {b"home": const("HOME"), b"help": const("HELP"), b"proofs": const("PROOFS"), b"blank": b""}
+
+
+# ---- What a page shows for a response (the render seam, as nav's README describes it).
+def media(ct):
+    return bytes(c for c in ct.split(b";")[0] if c not in b" \t").lower()
+
+
+def render(ct, body, url):
+    m = media(ct)
+    path = urlsplit(url.decode()).path
+    if m == b"text/x-doc" or path.endswith(".doc"):
+        return body
+    if m.startswith(b"text/") or m == b"":
+        lines = body.replace(b"\r", b"").replace(b"\t", b"    ").split(b"\n")
+        lines = [b" " + l if l.startswith(b"`") else l for l in lines]
+        return b"```\n" + b"\n".join(lines) + b"\n```\n"
+    return b"# This page can't be shown\n\nIt was sent as " + m + b", which is not text.\n"
+
+
+def shown_for(url, status, ct, body):
+    page = render(ct, body, url)
+    return page if 200 <= status < 300 else b"# HTTP %d\n\n" % status + page
+
+
+def answer(url):
+    """The address shown and the bytes of the page, for a load of the resolved address url; None for
+    a load that never ends."""
+    u = url.decode()
+    if url.startswith(b"about:"):
+        return url, ABOUT_PAGES.get(url[6:]) or error_page("No such page", url)
+    if url.startswith(b"store:"):
+        if url == b"store:" + STORE_HASH.encode():
+            return url, STORE_DOC
+        return url, error_page("Not in the store", url)
+    if url.startswith(b"https://"):
+        return url, error_page("https is not supported yet", url)
+    if not url.startswith(b"http://"):
+        return url, error_page("Unknown kind of address", url)
+    for _ in range(6):
+        p = urlsplit(u)
+        if p.hostname == "nowhere.web.test":
+            return url, error_page("No such host", url)
+        if p.port != PORT:
+            return url, error_page("Connection refused", url)
+        path = p.path + ("?" + p.query if p.query else "")
+        if path == "/slow.doc":
+            return None
+        status, ct, body, extra = PAGES.get(path, NOT_FOUND)
+        if extra.startswith(b"Location: "):
+            url = extra[10:].strip()
+            u = url.decode()
+            continue
+        return url, shown_for(url, int(status[:3]), ct, body)
+
+
+def resolve(base, target):
+    t = urldefrag(target.decode())[0]
+    if base.startswith(b"http://") or base.startswith(b"https://") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", t):
+        return urljoin(base.decode(), t).encode() if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", t) else t.encode()
+    return t.encode()
+
+
+class Web(model.Browser):
+    """The browser with network targets: a load is resolved against the page's address and answered
+    with `answer`, under the address shown; a load that never ends stays pending until Esc."""
+
+    def __init__(self):
+        self.page, self.history = model.Page(b"about:home", ABOUT_PAGES[b"home"]), []
+        self.editing, self.address, self.missing = False, b"", None
+        self.px, self.py, self.loads, self.pending = 512, 384, [], None
+
+    def load(self, target):
+        url = resolve(self.page.target, target)
+        got = answer(url)
+        self.loads.append((target, url))
+        if got is None:
+            self.pending = url
+            return
+        self.pending = None
+        self.history.append(self.page)
+        self.page = model.Page(got[0], got[1])
+
+    def stop(self):
+        self.pending = None
+
+    def picture(self):
+        s = model.Browser.picture(self)
+        if self.pending is not None:
+            s.fill_rect(0, model.H - 24, model.W, 24, LOAD_BG)
+            s.text(8, model.H - 20, b"loading " + self.pending + b"   (Esc stops)", BAR_TEXT, LOAD_BG)
+        return s
+
+    def frame(self, keys, clicks):
+        line = model.Browser.frame(self, keys, clicks).replace("browse: shown", "web: shown", 1)
+        return line + (" loading" if self.pending is not None else "")
+
+    def link(self, target):
+        """The line index of the link to target on the page shown."""
+        return [i for i, l in enumerate(self.page.lines) if l[0] == "anchor" and l[3] == target][0]
+
+
+# ---- The session.
+QCODES = {":": "shift-semicolon", "/": "slash", ".": "dot", "-": "minus", "_": "shift-minus"}
+
+
+def typed(text):
+    return [QCODES.get(ch, ch) for ch in text]
+
+
+def key_byte(k):
+    named = {"ret": 10, "backspace": 8, "shift-semicolon": 58, "slash": 47, "dot": 46, "minus": 45, "shift-minus": 95}
+    return named[k] if k in named else ord(k)
+
+
+def session():
+    """The steps: ("keys", [...]), ("click-link", target), ("dump", name), ("esc",)."""
+    return [
+        ("keys", ["g"] + typed(SITE + "/index.doc") + ["ret"]),
+        ("dump", "a"),
+        ("keys", ["n", "ret"]),
+        ("click-link", b"sub/page.doc"),
+        ("keys", ["b"]),
+        ("dump", "b"),
+        ("keys", ["b", "n", "n", "ret"]),
+        ("dump", "c"),
+        ("keys", ["b", "n", "ret"]),
+        ("keys", ["b", "n", "ret"]),
+        ("keys", ["b", "n", "ret"]),
+        ("dump", "d"),
+        ("keys", ["p", "n"]),
+        ("esc",),
+        ("keys", ["n", "ret"]),
+        ("dump", "e"),
+        ("keys", ["b", "n", "ret"]),
+        ("keys", ["b", "n", "ret"]),
+        ("dump", "f"),
+        ("keys", ["q"]),
+    ]
+
+
+def run_model():
+    b, keys, clicks = Web(), 0, 0
+    for step in session():
+        quit, extra = False, None
+        if step[0] == "keys":
+            for k in step[1]:
+                keys += 1
+                quit = b.key(key_byte(k)) == "quit" or quit
+        elif step[0] == "esc":
+            b.stop()
+        elif step[0] == "click-link":
+            i = b.link(step[1])
+            x, y = model.VIEW_X + 12, model.VIEW_Y + 16 * (i - b.page.top) + 8
+            extra = (x - b.px, y - b.py)
+            b.mouse(x, y, False)
+            clicks += 1
+            b.mouse(b.px, b.py, True)
+        yield step, extra, (None if quit else b.frame(keys, clicks)), b
+
+
+def qmp(sock, *args):
+    subprocess.run([sys.executable, "tests/qmp.py", args[0], sock] + list(args[1:]), check=True,
+                   stdout=subprocess.DEVNULL)
+
+
+def wait(lines, text, seconds=60):
+    for _ in range(seconds * 10):
+        if any(text == l.replace("\r", "") for l in lines):
+            return True
+        time.sleep(0.1)
+    print("FAIL web: %r never appeared" % text.strip())
+    return False
+
+
+def drive(lines, sock):
+    if not wait(lines, "web: ready\n", 90):
+        return False
+    for step, extra, line, _ in run_model():
+        kind = step[0]
+        if kind == "dump":
+            qmp(sock, "dump", "build/web-%s.ppm" % step[1])
+            continue
+        if kind == "keys":
+            qmp(sock, "keys", *step[1])
+        elif kind == "esc":
+            qmp(sock, "keys", "esc")
+        else:
+            qmp(sock, "move", str(extra[0]), str(extra[1]))
+            qmp(sock, "click", )
+        if not wait(lines, (line + "\n") if line else "web: bye\n"):
+            return False
+    return True
+
+
+REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\n\r\n" % p for p in
+            [b"/index.doc", b"/about.doc", b"/sub/page.doc", b"/missing.doc", b"/slow.doc", b"/plain.txt",
+             b"/redirect", b"/sub/page.doc"]]
+
+
+def main():
+    log_path = "build/web.log"
+    disk = "build/web-disk.img"
+    disk_image(disk)
+    for name in "abcdef":
+        if os.path.exists("build/web-%s.ppm" % name):
+            os.remove("build/web-%s.ppm" % name)
+    try:
+        server = Server()
+    except OSError as e:
+        print("FAIL web: can't listen on 127.0.0.1:%d (%s)" % (PORT, e))
+        return 1
+    stop = threading.Event()
+    counts = {"dropped": 0}
+    dns = fetchrig.Dns()
+    card_sock, card_our = fetchrig.free_udp()
+    hub_sock, hub_our = fetchrig.free_udp()
+    card_qemu, hub_qemu = fetchrig.free_port(), fetchrig.free_port()
+    net = ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+           "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (card_qemu, card_our),
+           "-netdev", "user,id=u0", "-netdev", "hubport,id=h0,hubid=1,netdev=u0",
+           "-netdev", "dgram,id=d1,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+           "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (hub_qemu, hub_our),
+           "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
+    relayer = threading.Thread(target=fetchrig.relay, daemon=True,
+                               args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
+                                     stop, counts, dns, False))
+    relayer.start()
+    sock = "build/web.qmp"
+    cmd = ["timeout", "400", "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"), "-m", "256M",
+           "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none", "-vga", "std",
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-qmp", "unix:%s,server=on,wait=off" % sock,
+           "-drive", "file=%s,format=raw,if=none,id=d0" % disk, "-device", "virtio-blk-pci,drive=d0,disable-modern=on"] + net + [
+           "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
+           "-kernel", "build/nucleus.elf", "-initrd", "build/web.elf"]
+    log = open(log_path, "w")
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines = []
+
+    def read_serial():
+        for raw in qemu.stdout:
+            line = raw.decode("utf-8", "replace")
+            lines.append(line)
+            log.write(line)
+            log.flush()
+
+    reader = threading.Thread(target=read_serial, daemon=True)
+    reader.start()
+    ok = True
+    try:
+        ok = drive(lines, sock)
+        time.sleep(1)
+    finally:
+        qemu.terminate()
+        try:
+            qemu.wait(10)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+            qemu.wait()
+        stop.set()
+        relayer.join(2)
+        reader.join(5)
+        server.close()
+        log.close()
+    if not ok:
+        sys.stdout.writelines(lines[-15:])
+    text = "".join(lines).replace("\r", "")
+    b = None
+    for step, _, _, b in run_model():
+        if step[0] == "dump":
+            path = "build/web-%s.ppm" % step[1]
+            if not os.path.exists(path):
+                print("FAIL web: no dump %s" % path)
+                ok = False
+            elif not model.compare(path, b.picture()):
+                ok = False
+    checks = [
+        ("web: the store on /disk has 1 objects" in text, "the store on the disk was read"),
+        ("web: stopped %s/slow.doc" % SITE in text, "the slow page was stopped with Esc"),
+        ("web: bye" in text, "web: bye"),
+        ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
+        (server.requests == REQUESTS, "the server's requests, in order: %d" % len(REQUESTS)),
+        (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries), "every DNS query was one A query"),
+        ({q[0] for q in dns.queries} == {"www.web.test", "nowhere.web.test"}, "DNS asked for the two test names"),
+    ]
+    for good, what in checks:
+        print(("  ok: " if good else "FAIL web: ") + what)
+        ok = ok and good
+    if server.requests != REQUESTS:
+        print("  the server got: %r" % server.requests)
+    print("  loads: %s" % "; ".join("%s -> %s" % (t.decode(), u.decode()) for t, u in b.loads))
+    print(("PASS web" if ok else "FAIL web (log: %s)" % log_path))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
