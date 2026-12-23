@@ -1,0 +1,41 @@
+#!/bin/sh
+# The system image (system/image) on the nucleus, booted five times on one disk image.
+# Needs build/image.elf (make build/image.elf fetches it from the build host).
+r=0
+t() { sh tests/run.sh "$@" || r=1; }
+check() { python3 tests/imagelog.py check build/image-disk.img "$@" || r=1; }
+DISK='-drive file=build/image-disk.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on'
+H1=b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9   # "hello world"
+H2=16367aacb67a4a017c8da8ab95682ccb390863780f7114dda0a0e0c55644c7c4   # "second"
+H3=b1e99324505bd32da0e1f85dcf5e19a09db0481e8a15f62c41eb320304a8e927   # "third"
+H4=dc81b1d371a4072be7fcfc3e1939f5bddae8bdc168846a50a78face975b9af63   # "fourth"
+rm -f build/image-disk.img && truncate -s 1M build/image-disk.img
+
+# 1: a blank disk is an empty store; two puts and a root, each on the disk before its output
+FEED="sleep 2; printf 'put \"hello world\"\nput second\nset-root $H1\nhalt\n'" QARGS="$DISK" \
+    t image_boot1 0 "rattle image: 0 objects, root none;$H1;$H2;ok;bye;(build/image.elf) exited with status 0" build/image.elf
+check 2 $H1
+# 2: the same disk: the banner counts both, get returns them, and a third put
+FEED="sleep 2; printf 'root\nget $H1\nget $H2\nput third\nhalt\n'" QARGS="$DISK" \
+    t image_boot2 0 "rattle image: 2 objects, root $H1;hello world;second;$H3;bye" build/image.elf
+check 3 $H1
+# 3: all three
+FEED="sleep 2; printf 'get $H3\nhalt\n'" QARGS="$DISK" \
+    t image_boot3 0 "rattle image: 3 objects, root $H1;third;bye" build/image.elf
+# 4: the last record torn in its middle: boot recovers the store before it, and a new put persists
+python3 tests/imagelog.py tear build/image-disk.img
+check 2 $H1 torn
+FEED="sleep 2; printf 'get $H3\nput fourth\nhalt\n'" QARGS="$DISK" \
+    t image_torn 0 "rattle image: 2 objects, root $H1;not found;$H4;bye" build/image.elf
+check 3 $H1
+FEED="sleep 2; printf 'get $H4\nhalt\n'" QARGS="$DISK" \
+    t image_torn_after 0 "rattle image: 3 objects, root $H1;fourth;bye" build/image.elf
+# 5: read-only (the program's name ends in -ro, so the disk capability lacks the write right):
+# put and set-root are refused, get works, and the disk is unchanged
+cp build/image.elf build/image-ro.elf
+before=$(python3 tests/imagelog.py sum build/image-disk.img)
+FEED="sleep 2; printf 'put more\nset-root $H2\nget $H1\nhalt\n'" QARGS="$DISK" \
+    t image_read_only 0 "rattle image: 3 objects, root $H1 (read-only);error: the disk is read-only here;hello world;bye" build/image-ro.elf
+after=$(python3 tests/imagelog.py sum build/image-disk.img)
+[ "$before" = "$after" ] && echo "PASS image_read_only: disk unchanged" || { echo "FAIL image_read_only: disk changed"; r=1; }
+exit $r

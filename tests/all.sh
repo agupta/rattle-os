@@ -53,5 +53,7 @@ python3 tests/diskimg.py 2 || r=1
 SMP=2 QARGS="$DEVS_NET" t smp2_net 0 'virtio-net;net: mac 52:54:00:12:34:56;net: 10.0.2.2 is at 52:55:0a:00:02:02;net ok' build/net.elf
 # netd answers ARP and ping on a UDP-backed card; the script stops QEMU itself
 timeout 200 python3 tests/netd.py || r=1
+# the system image, five boots on one disk (tests/image.sh)
+sh tests/image.sh || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

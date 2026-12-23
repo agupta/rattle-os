@@ -1,0 +1,189 @@
+-- The persistence theorems: what the disk holds after each step of the image's protocol.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.store.specs.Log use State, lookup, parse, put, put_new, put_record, root_record, set_root
+from Rattle.store.specs.Log use recover as store_recover
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Boundary use Prefix
+from Rattle.store.specs.Lemmas.Boundary use
+    agree-take, agree-length, parse-zero, prefix-put, prefix-root, recover-prefix, recover-torn
+from Rattle.store.specs.Lemmas.Records use drop-front, take-front
+from Rattle.store.specs.Log use Torn
+from Rattle.shell.specs.Exec use next_state
+from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
+from Rattle.image.specs.Disk use Commits, Fits, OnDisk, after_step, appended, put_bytes, recover, repaired, write, written
+from Rattle.image.types use Full, Nothing, Step, Write
+from native.List use
+    get_or-append_right, get_or-drop, get_or-eq_default, get_or-take, length-append, length-take_of_le,
+    take-append-drop
+
+-- ---- The log
+
+-- (b) Appending a command's bytes to a log of whole records that replays to `s` gives a log of whole
+-- records that replays to the store after the command.
+pub appended-prefix : (p : List ℕ) (s : State) (c : Command) → Prefix p s → Fits c
+    → Prefix (p ++ appended s c) (next_state s c)
+appended-prefix p s (Put text) pre fits = step (lookup s.0 (sha256 text)) refl
+  where
+    step : (o : Option (List ℕ)) → lookup s.0 (sha256 text) ≡ o
+        → Prefix (p ++ appended s (Put text)) (next_state s (Put text))
+    step None e =
+        let bytes : appended s (Put text) ≡ put_record text = ap (λ o. put_bytes o text) e in
+        subst (λ l. Prefix (p ++ l) (put s text)) (sym bytes) (prefix-put p text s pre fits)
+    step (Some found) e =
+        let bytes : appended s (Put text) ≡ [] = ap (λ o. put_bytes o text) e in
+        let same : put s text ≡ s = ap (λ o. put_new o s (sha256 text) text) e in
+        let base : Prefix (p ++ []) s = subst (λ l. Prefix l s) (sym (append-nil p)) pre in
+        let moved : Prefix (p ++ appended s (Put text)) s = subst (λ l. Prefix (p ++ l) s) (sym bytes) base in
+        subst (λ st. Prefix (p ++ appended s (Put text)) st) (sym same) moved
+appended-prefix p s (Get _) pre _ = subst (λ l. Prefix l s) (sym (append-nil p)) pre
+appended-prefix p s Root pre _ = subst (λ l. Prefix l s) (sym (append-nil p)) pre
+appended-prefix p s (SetRoot hash) pre fits = prefix-root p hash s pre fits
+appended-prefix p s Help pre _ = subst (λ l. Prefix l s) (sym (append-nil p)) pre
+appended-prefix p s Halt pre _ = subst (λ l. Prefix l s) (sym (append-nil p)) pre
+
+-- (b) as recovery: such a log, followed by anything that starts no record (zeros, say), recovers
+-- to the store after the command.
+pub recover-appended : (p t : List ℕ) (s : State) (c : Command) → Prefix p s → Fits c → parse t ≡ None
+    → store_recover ((p ++ appended s c) ++ t) ≡ next_state s c
+recover-appended p t s c pre fits none =
+    recover-prefix (p ++ appended s c) t (next_state s c) (appended-prefix p s c pre fits) none
+
+-- (c) A crash in the middle of appending the record: what is on disk is the log, then a strict
+-- prefix of the record and nothing more, and it recovers to the store before the command.
+pub recover-torn-append : (p t : List ℕ) (s : State) → Prefix p s → Torn t → store_recover (p ++ t) ≡ s
+recover-torn-append p t s pre torn = recover-torn p t s pre torn
+
+pub appended-nil : (s : State) (c : Command) → appended s c ≡ [] → next_state s c ≡ s
+appended-nil s (Put text) none = step (lookup s.0 (sha256 text)) refl
+  where
+    step : (o : Option (List ℕ)) → lookup s.0 (sha256 text) ≡ o → next_state s (Put text) ≡ s
+    step None e =
+        let bytes : put_record text ≡ [] = sym (ap (λ o. put_bytes o text) e) ∙ none in
+        absurd (grind_qf only (bytes))
+    step (Some found) e = ap (λ o. put_new o s (sha256 text) text) e
+appended-nil s (Get _) _ = refl
+appended-nil s Root _ = refl
+appended-nil s (SetRoot hash) none = absurd (grind_qf only (none))
+appended-nil s Help _ = refl
+appended-nil s Halt _ = refl
+
+-- ---- The disk
+
+-- A disk that describes `s` recovers to `s`.
+pub on_disk-recovers : (d : List ℕ) (s : State) (e : ℕ) → OnDisk d s e → recover d ≡ s
+on_disk-recovers d s e ok =
+    let zero_at : get_or (drop e d) 0 0 ≡ 0 =
+        get_or-drop e d 0 0 ∙ ap (λ k. get_or d k 0) (let z : e + 0 ≡ e = omega in z) ∙ ok.2 in
+    ap store_recover (sym (take-append-drop e d))
+    ∙ recover-prefix (take e d) (drop e d) s ok.0 (parse-zero (drop e d) zero_at)
+
+-- A list of whole records followed by a 0 describes their store, with the log ending before the 0.
+pub on_disk-at : (q r : List ℕ) (s : State) → Prefix q s → OnDisk (q ++ (0 ∷ r)) s (length q)
+on_disk-at q r s pre =
+    let first : take (length q) (q ++ (0 ∷ r)) ≡ q = take-front q (0 ∷ r) (length q) refl in
+    let long : length q ≤ length (q ++ (0 ∷ r)) = omega (length-append q (0 ∷ r)) in
+    let at : get_or (q ++ (0 ∷ r)) (length q) 0 ≡ 0 =
+        get_or-append_right q (0 ∷ r) 0 (length q) (omega)
+        ∙ ap (λ k. get_or (0 ∷ r) k 0) (let z : length q - length q ≡ 0 = omega in z) in
+    (subst (λ l. Prefix l s) (sym first) pre, long, at)
+
+-- (c) Changing nothing at or before the log's end keeps the disk describing the same store: so a
+-- crash while the body is written, wherever it tears, recovers to the store before the command.
+pub on_disk-keep : (d d' : List ℕ) (s : State) (e : ℕ) → OnDisk d s e → e < length d
+    → take (e + 1) d' ≡ take (e + 1) d → OnDisk d' s e
+on_disk-keep d d' s e ok room same =
+    let head : take e d' ≡ take e d = agree-take d d' (e + 1) e same (omega) in
+    let long : e + 1 ≤ length d' = agree-length d d' (e + 1) same (omega) in
+    let at : get_or d' e 0 ≡ get_or d e 0 =
+        sym (get_or-take (e + 1) d' e 0 (omega)) ∙ ap (λ l. get_or l e 0) same ∙ get_or-take (e + 1) d e 0 (omega) in
+    (subst (λ l. Prefix l s) (sym head) ok.0, omega (long), at ∙ ok.2)
+
+pub write-keeps : (d bytes : List ℕ) (e : ℕ) → e + 1 ≤ length d → take (e + 1) (write d (e + 1) bytes) ≡ take (e + 1) d
+write-keeps d bytes e room =
+    take-front (take (e + 1) d) (bytes ++ drop (e + 1 + length bytes) d) (e + 1) (sym (length-take_of_le (e + 1) d room))
+
+-- (b), (d) on the disk: after both writes, the disk describes the store after the command, and the
+-- log ends after the new record, where the body's last byte, a 0, now stands.
+pub on_disk-commit : (d : List ℕ) (s : State) (e : ℕ) (c : Command) (tag : ℕ) (rest : List ℕ)
+    → OnDisk d s e → Fits c → appended s c ≡ tag ∷ rest → e + 1 + length (rest ++ [ 0 ]) ≤ length d
+    → OnDisk (write (write d (e + 1) (rest ++ [ 0 ])) e [ tag ]) (next_state s c) (e + length (rest ++ [ 0 ]))
+on_disk-commit d s e c tag rest ok fits app room =
+    let body = rest ++ [ 0 ] in
+    let d1 = write d (e + 1) body in
+    let r = drop (e + 1 + length body) d in
+    let p = take e d in
+    let a = appended s c in
+    let keep : take (e + 1) d1 ≡ take (e + 1) d = write-keeps d body e (omega) in
+    let front : take e d1 ≡ p = agree-take d d1 (e + 1) e keep (omega) in
+    let back : drop (e + 1) d1 ≡ body ++ r =
+        drop-front (take (e + 1) d) (body ++ r) (e + 1) (sym (length-take_of_le (e + 1) d (omega))) in
+    let tail : [ tag ] ++ (body ++ r) ≡ a ++ (0 ∷ r) =
+        ap (λ l. tag ∷ l) (append_assoc rest [ 0 ] r) ∙ ap (λ l. l ++ (0 ∷ r)) (sym app) in
+    let one : e + length [ tag ] ≡ e + 1 = omega in
+    let shape : write d1 e [ tag ] ≡ (p ++ a) ++ (0 ∷ r) =
+        ap (λ l. l ++ ([ tag ] ++ drop (e + length [ tag ]) d1)) front
+        ∙ ap (λ k. p ++ ([ tag ] ++ drop k d1)) one
+        ∙ ap (λ l. p ++ ([ tag ] ++ l)) back
+        ∙ ap (λ l. p ++ l) tail
+        ∙ sym (append_assoc p a (0 ∷ r)) in
+    let pre : Prefix (p ++ a) (next_state s c) = appended-prefix p s c ok.0 fits in
+    let len : length (p ++ a) ≡ e + length body =
+        omega (length-append p a, length-take_of_le e d ok.1, ap length app, length-append rest [ 0 ]) in
+    let shaped : OnDisk ((p ++ a) ++ (0 ∷ r)) (next_state s c) (length (p ++ a)) = on_disk-at (p ++ a) r (next_state s c) pre in
+    subst (λ x. OnDisk x (next_state s c) (e + length body)) (sym shape)
+        (subst (λ k. OnDisk ((p ++ a) ++ (0 ∷ r)) (next_state s c) k) len shaped)
+
+-- (d) At boot: the end of the valid log, with a 0 written there if another byte stands there.
+pub on_disk-repair : (d : List ℕ) (s : State) (e : ℕ) → Prefix (take e d) s → e < length d
+    → OnDisk (write d e [ 0 ]) s e
+on_disk-repair d s e pre room =
+    let p = take e d in
+    let r = drop (e + 1) d in
+    let one : e + length {A = ℕ} [ 0 ] ≡ e + 1 = omega in
+    let shape : write d e [ 0 ] ≡ p ++ (0 ∷ r) = ap (λ k. p ++ ([ 0 ] ++ drop k d)) one in
+    let len : length p ≡ e = length-take_of_le e d (omega) in
+    subst (λ x. OnDisk x s e) (sym shape) (subst (λ k. OnDisk (p ++ (0 ∷ r)) s k) len (on_disk-at p r s pre))
+
+pub on_disk-kept : (d : List ℕ) (s : State) (e : ℕ) → Prefix (take e d) s → e ≤ length d
+    → (e < length d → get_or d e 0 ≡ 0) → OnDisk d s e
+on_disk-kept d s e pre le zero_if =
+    let cases : (e < length d) ⊎ (length d ≤ e) = omega in
+    let at : get_or d e 0 ≡ 0 = elim cases [ inl lt ↦ zero_if lt | inr ge ↦ get_or-eq_default d 0 ge ] in
+    (pre, le, at)
+
+-- At boot, with or without the repair.
+pub on_disk-boot : (d : List ℕ) (s : State) (e : ℕ) (repair : Bool) → Prefix (take e d) s → e ≤ length d
+    → (repair ≡ true → e < length d) → (repair ≡ false → e < length d → get_or d e 0 ≡ 0)
+    → OnDisk (repaired d e repair) s e
+on_disk-boot d s e true pre le lt _ = on_disk-repair d s e pre (lt refl)
+on_disk-boot d s e false pre le _ zero_if = on_disk-kept d s e pre le (zero_if refl)
+
+-- A step that `commit` accepts takes a disk that describes the store to one that describes the
+-- store after the command, with the log's end moved by what was written.
+pub commit-disk : (s : State) (e size : ℕ) (c : Command) (step : Step) (d : List ℕ)
+    → Commits s e size c step → Fits c → length d ≡ size → OnDisk d s e
+    → OnDisk (after_step d step) (next_state s c) (e + written step)
+commit-disk s e size c Nothing d req fits len ok =
+    let same : next_state s c ≡ s = appended-nil s c req in
+    let z : e + 0 ≡ e = omega in
+    subst (λ st. OnDisk d st (e + 0)) (sym same) (subst (λ k. OnDisk d s k) (sym z) ok)
+commit-disk s e size c Full d req fits len ok = absurd req
+commit-disk s e size c (Write at tag body) d req fits len ok =
+    let rest = req.1.0 in
+    let shape : body ≡ rest ++ [ 0 ] = req.1.2 in
+    let room : e + 1 + length (rest ++ [ 0 ]) ≤ length d =
+        subst (λ b. e + 1 + length b ≤ length d) shape (omega (req.2, len)) in
+    rw (req.0, shape) (on_disk-commit d s e c tag rest ok fits req.1.1 room)

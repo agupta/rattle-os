@@ -1,0 +1,204 @@
+-- Logs that end on a record boundary. `Prefix p s` (specs/Prefix.antt) says that `p` replays to `s`
+-- and that replay goes on past its end from `s`. Appending one whole record keeps that, with the
+-- record applied; reading a log record by record, as `recover` does, keeps it for the part read; and
+-- what follows such a prefix is ignored if no record starts there: a torn record, or a 0 byte.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.store.specs.Log use
+    State, Torn, apply, checked, empty, of_le, parse, parse_put, parse_put_sized, parse_root, put, put_record,
+    recover, replay, root_record, set_root
+from Rattle.store.specs.Boundary use Prefix
+from Rattle.store.specs.Crc32c use crc32c
+from Rattle.store.specs.Lemmas.Records use
+    drop-front, take-front, parse-put-at, parse-root-at, parse-put_record, parse-root_record, parse-torn,
+    put_record-length, root_record-length
+from Rattle.store.specs.Lemmas.Replay use parse-consumes, replay-none, replay-step
+from Rattle.store.types use Put, Record, Root
+from native.List use
+    take-take, drop-take, take-add, get_or-take, length-take, length-take_of_le, length-drop
+
+-- ---- Two lists that agree on their first `m` elements
+
+pub agree-take : (b c : List ℕ) (m j : ℕ) → take m c ≡ take m b → j ≤ m → take j c ≡ take j b
+agree-take b c m j same le =
+    let fit : min j m ≡ j = omega in
+    let side : (x : List ℕ) → take j x ≡ take j (take m x) =
+        λ x. ap (λ k. take k x) (sym fit) ∙ sym (take-take j m x) in
+    side c ∙ ap (λ l. take j l) same ∙ sym (side b)
+
+pub agree-window : (b c : List ℕ) (m i j : ℕ) → take m c ≡ take m b → i + j ≤ m
+    → take j (drop i c) ≡ take j (drop i b)
+agree-window b c m i j same le =
+    let fit : min j (m - i) ≡ j = omega in
+    let side : (x : List ℕ) → take j (drop i x) ≡ take j (drop i (take m x)) =
+        λ x. ap (λ k. take k (drop i x)) (sym fit) ∙ sym (take-take j (m - i) (drop i x))
+            ∙ sym (ap (λ l. take j l) (drop-take i m x)) in
+    side c ∙ ap (λ l. take j (drop i l)) same ∙ sym (side b)
+
+pub agree-first : (b c : List ℕ) (m : ℕ) → take m c ≡ take m b → 0 < m → get_or c 0 0 ≡ get_or b 0 0
+agree-first b c m same some =
+    sym (get_or-take m c 0 0 some) ∙ ap (λ l. get_or l 0 0) same ∙ get_or-take m b 0 0 some
+
+pub agree-length : (b c : List ℕ) (m : ℕ) → take m c ≡ take m b → m ≤ length b → m ≤ length c
+agree-length b c m same le =
+    let lc : length (take m c) ≡ min m (length c) = length-take m c in
+    let lb : length (take m b) ≡ m = length-take_of_le m b le in
+    let eq : min m (length c) ≡ m = sym lc ∙ ap length same ∙ lb in
+    omega (eq)
+
+-- ---- `parse` reads only the bytes of the record it finds
+
+pub put-reads : (b c : List ℕ) (n : ℕ)
+    → get_or b 0 0 ≡ 1
+    → of_le (take 8 (drop 1 b)) ≡ n
+    → 13 + n ≤ length b
+    → of_le (take 4 (drop (9 + n) b)) ≡ crc32c (take (9 + n) b) % 2 ^ 32
+    → take (13 + n) c ≡ take (13 + n) b
+    → parse c ≡ Some (Put (take n (drop 9 b)), 13 + n)
+put-reads b c n tag field long sum same =
+    let object = take n (drop 9 b) in
+    let size : length object ≡ n = length-take_of_le n (drop 9 b) (omega (length-drop 9 b, long)) in
+    let tag_c : get_or c 0 0 ≡ 1 = agree-first b c (13 + n) same (omega) ∙ tag in
+    let long_n : 13 + n ≤ length c = agree-length b c (13 + n) same long in
+    let long_c : 13 + length object ≤ length c = subst (λ k. 13 + k ≤ length c) (sym size) long_n in
+    let field_c : of_le (take 8 (drop 1 c)) ≡ length object =
+        ap of_le (agree-window b c (13 + n) 1 8 same (omega)) ∙ field ∙ sym size in
+    let sum_n : of_le (take 4 (drop (9 + n) c)) ≡ crc32c (take (9 + n) c) % 2 ^ 32 =
+        ap of_le (agree-window b c (13 + n) (9 + n) 4 same (omega)) ∙ sum
+        ∙ ap (λ l. crc32c l % 2 ^ 32) (sym (agree-take b c (13 + n) (9 + n) same (omega))) in
+    let sum_c : of_le (take 4 (drop (9 + length object) c)) ≡ crc32c (take (9 + length object) c) % 2 ^ 32 =
+        subst (λ k. of_le (take 4 (drop (9 + k) c)) ≡ crc32c (take (9 + k) c) % 2 ^ 32) (sym size) sum_n in
+    let content_n : take n (drop 9 c) ≡ object = agree-window b c (13 + n) 9 n same (omega) in
+    let content_c : take (length object) (drop 9 c) ≡ object =
+        subst (λ k. take k (drop 9 c) ≡ object) (sym size) content_n in
+    let fin : Some (Put object, 13 + length object) ≡ Some (Put object, 13 + n) =
+        ap (λ k. Some (Put object, 13 + k)) size in
+    parse-put-at c object tag_c long_c field_c sum_c content_c ∙ fin
+
+pub root-reads : (b c : List ℕ)
+    → get_or b 0 0 ≡ 2
+    → 37 ≤ length b
+    → of_le (take 4 (drop 33 b)) ≡ crc32c (take 33 b) % 2 ^ 32
+    → take 37 c ≡ take 37 b
+    → parse c ≡ Some (Root (take 32 (drop 1 b)), 37)
+root-reads b c tag long sum same =
+    let tag_c : get_or c 0 0 ≡ 2 = agree-first b c 37 same (omega) ∙ tag in
+    let long_c : 37 ≤ length c = agree-length b c 37 same long in
+    let sum_c : of_le (take 4 (drop 33 c)) ≡ crc32c (take 33 c) % 2 ^ 32 =
+        ap of_le (agree-window b c 37 33 4 same (omega)) ∙ sum
+        ∙ ap (λ l. crc32c l % 2 ^ 32) (sym (agree-take b c 37 33 same (omega))) in
+    let content : take 32 (drop 1 c) ≡ take 32 (drop 1 b) = agree-window b c 37 1 32 same (omega) in
+    parse-root-at c (take 32 (drop 1 b)) tag_c long_c sum_c content
+
+pub put-parsed : (b c : List ℕ) (found : Record × ℕ) → parse_put b ≡ Some found → get_or b 0 0 ≡ 1
+    → take found.1 c ≡ take found.1 b → parse c ≡ Some found
+put-parsed b c found e tag same =
+    step (ltb (length b) 13) refl (ltb (length b - 13) (of_le (take 8 (drop 1 b)))) refl
+        (checked b (9 + of_le (take 8 (drop 1 b)))) refl
+  where
+    step : (short : Bool) → ltb (length b) 13 ≡ short
+        → (few : Bool) → ltb (length b - 13) (of_le (take 8 (drop 1 b))) ≡ few
+        → (ok : Bool) → checked b (9 + of_le (take 8 (drop 1 b))) ≡ ok
+        → parse c ≡ Some found
+    step true s _ _ _ _ = absurd (grind_qf only (e, s))
+    step false s true f _ _ = absurd (grind_qf only (e, s, f))
+    step false s false f false k = absurd (grind_qf only (e, s, f, k))
+    step false s false f true k =
+        let n = of_le (take 8 (drop 1 b)) in
+        let is : found ≡ (Put (take n (drop 9 b)), 13 + n) = grind_qf only (e, s, f, k) in
+        let used : found.1 ≡ 13 + n = ap (λ x. x.1) is in
+        let same_n : take (13 + n) c ≡ take (13 + n) b = subst (λ k. take k c ≡ take k b) used same in
+        let long : 13 + n ≤ length b = grind (s, f) in
+        let sum : of_le (take 4 (drop (9 + n) b)) ≡ crc32c (take (9 + n) b) % 2 ^ 32 = grind (k) in
+        put-reads b c n tag refl long sum same_n ∙ ap Some (sym is)
+
+pub root-parsed : (b c : List ℕ) (found : Record × ℕ) → parse_root b ≡ Some found → get_or b 0 0 ≡ 2
+    → take found.1 c ≡ take found.1 b → parse c ≡ Some found
+root-parsed b c found e tag same = step (ltb (length b) 37) refl (checked b 33) refl
+  where
+    step : (short : Bool) → ltb (length b) 37 ≡ short → (ok : Bool) → checked b 33 ≡ ok → parse c ≡ Some found
+    step true s _ _ = absurd (grind_qf only (e, s))
+    step false s false k = absurd (grind_qf only (e, s, k))
+    step false s true k =
+        let is : found ≡ (Root (take 32 (drop 1 b)), 37) = grind_qf only (e, s, k) in
+        let same37 : take 37 c ≡ take 37 b = subst (λ m. take m c ≡ take m b) (ap (λ x. x.1) is) same in
+        root-reads b c tag (grind (s)) (grind (k)) same37 ∙ ap Some (sym is)
+
+-- A record that `parse` finds lies in the first `found.1` bytes: any list that starts with those
+-- bytes parses to the same record.
+pub parse-reads : (b c : List ℕ) (found : Record × ℕ) → parse b ≡ Some found → take found.1 c ≡ take found.1 b
+    → parse c ≡ Some found
+parse-reads b c found e same = step (eqb (get_or b 0 0) 1) refl (eqb (get_or b 0 0) 2) refl
+  where
+    step : (one : Bool) → eqb (get_or b 0 0) 1 ≡ one → (two : Bool) → eqb (get_or b 0 0) 2 ≡ two
+        → parse c ≡ Some found
+    step true is_one _ _ = put-parsed b c found (grind_qf only (e, is_one)) (grind (is_one)) same
+    step false _ true is_two = root-parsed b c found (grind_qf only (e, is_two)) (grind (is_two)) same
+    step false not_one false not_two = absurd (grind_qf only (e, not_one, not_two))
+
+-- No record starts with a 0 byte, nor in an empty list. So the zeros of a blank disk end a log.
+pub parse-zero : (b : List ℕ) → get_or b 0 0 ≡ 0 → parse b ≡ None
+parse-zero b z = ap (λ x. cond (eqb x 1) (parse_put b) (cond (eqb x 2) (parse_root b) None)) z
+
+-- ---- Prefixes
+
+pub prefix-nil : Prefix [] empty
+prefix-nil = λ t. refl
+
+-- A prefix followed by anything that doesn't start with a record recovers the prefix's store.
+pub recover-prefix : (p t : List ℕ) (s : State) → Prefix p s → parse t ≡ None → recover (p ++ t) ≡ s
+recover-prefix p t s pre none = pre t ∙ replay-none (length t) s t none
+
+-- Crash consistency for any prefix: a record torn at any byte after it is ignored.
+pub recover-torn : (p t : List ℕ) (s : State) → Prefix p s → Torn t → recover (p ++ t) ≡ s
+recover-torn p t s pre torn = recover-prefix p t s pre (parse-torn t torn)
+
+pub prefix-extend : (p r : List ℕ) (s : State) (found : Record × ℕ) → Prefix p s → found.1 ≡ length r
+    → ((t : List ℕ) → parse (r ++ t) ≡ Some found) → Prefix (p ++ r) (apply s found.0)
+prefix-extend p r s found pre len reads = λ t.
+    ap (λ l. replay (length l) empty l) (append_assoc p r t)
+    ∙ pre (r ++ t)
+    ∙ replay-step s (r ++ t) found (reads t)
+    ∙ ap (λ l. replay (length l) (apply s found.0) l) (drop-front r t found.1 len)
+
+-- Appending a whole `put` record to a prefix applies the put.
+pub prefix-put : (p object : List ℕ) (s : State) → Prefix p s → length object < 2 ^ 64
+    → Prefix (p ++ put_record object) (put s object)
+prefix-put p object s pre short =
+    prefix-extend p (put_record object) s (Put object, 13 + length object) pre
+        (sym (put_record-length object)) (λ t. parse-put_record object t short)
+
+-- Appending a whole `set_root` record to a prefix sets the root.
+pub prefix-root : (p hash : List ℕ) (s : State) → Prefix p s → length hash ≡ 32
+    → Prefix (p ++ root_record hash) (set_root s hash)
+prefix-root p hash s pre size =
+    prefix-extend p (root_record hash) s (Root hash, 37) pre
+        (sym (root_record-length hash size)) (λ t. parse-root_record hash t size)
+
+-- The bytes of a record that `parse` finds extend a prefix by that record.
+pub prefix-parsed : (p b : List ℕ) (s : State) (found : Record × ℕ) → Prefix p s → parse b ≡ Some found
+    → Prefix (p ++ take found.1 b) (apply s found.0)
+prefix-parsed p b s found pre e =
+    let used = parse-consumes b found e in
+    let size : length (take found.1 b) ≡ found.1 = length-take_of_le found.1 b used.1 in
+    prefix-extend p (take found.1 b) s found pre (sym size)
+        (λ t. parse-reads b (take found.1 b ++ t) found e (take-front (take found.1 b) t found.1 (sym size)))
+
+-- Reading a log from byte `at`, past one record.
+pub prefix-at : (log : List ℕ) (at : ℕ) (s : State) (found : Record × ℕ) → Prefix (take at log) s
+    → parse (drop at log) ≡ Some found → Prefix (take (at + found.1) log) (apply s found.0)
+prefix-at log at s found pre e =
+    subst (λ l. Prefix l (apply s found.0)) (sym (take-add at found.1 log))
+        (prefix-parsed (take at log) (drop at log) s found pre e)

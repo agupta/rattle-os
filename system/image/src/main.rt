@@ -1,0 +1,520 @@
+#![targets("x86_64-linux")]
+
+//! The first system image. At boot it opens the disk (`/disk`, or the first argument), recovers the
+//! store from the log there, and runs the shell on the console. A command that changes the store is
+//! on the disk, synced, before its output is printed. A thread reads the console and passes what it
+//! reads to the shell through an ordered channel.
+//!
+//! What is proved is in `journal.rt` (the disk protocol) and `authority.rt` (device permissions);
+//! the loops here, which do the I/O, are proved safe and carry no contract. `README.md` says more.
+
+mod authority;
+mod journal;
+
+use authority::{ConsoleIn, DiskIn, DiskOut};
+use cap::{Cap, Rights, Table};
+use chan::{ordered, OrderedReceiver, OrderedSender, Stream};
+use journal::Journal;
+use shell::{encode_hash, parse, Command, LineEditor, Outcome, ParseError};
+use std::algebra::Half;
+use std::env;
+use std::fs::{File, OpenOptions};
+use std::marker::Brand;
+use std::string::String;
+use std::thread;
+
+/// What a command writes to the disk (`Journal::plan`).
+#[derive(Drop)]
+pub enum Step {
+    /// Nothing: the command doesn't change the store, or puts an object that it has.
+    Nothing,
+    /// The record doesn't fit before the disk's end, so the command must not run.
+    Full,
+    /// `Write(at, tag, body)`: write `body` at `at + 1` and sync, then `tag` at `at` and sync.
+    Write(usize, u8, Vec<u8>),
+}
+
+/// How many bytes the reader passes on at most at once.
+const CHUNK: usize = 4096;
+/// How many bytes boot reads from the disk at once (the nucleus's window).
+const WINDOW: usize = 65536;
+
+/// Appends `bytes` with each LF made CR LF, for a serial terminal.
+#[total]
+fn push_crlf(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ specs.crlf bytes.now }
+{
+    for &b in bytes {
+        if b == 10 {
+            out.push(13);
+        }
+        out.push(b);
+    }
+}
+
+#[total]
+fn message(error: ParseError) -> &'static [u8] {
+    match error {
+        ParseError::Empty => b"",
+        ParseError::Unknown => b"error: unknown command (try help)\n",
+        ParseError::Arity => b"error: wrong number of arguments\n",
+        ParseError::BadHash => b"error: a hash is 64 hexadecimal digits\n",
+        ParseError::Unterminated => b"error: unterminated quote\n",
+        ParseError::BadEscape => b"error: only \\\" and \\\\ may follow a backslash in quotes\n",
+    }
+}
+
+/// Whether the command changes the store.
+#[total]
+fn changes(cmd: &Command) -> bool {
+    match cmd {
+        Command::Put(_) => true,
+        Command::SetRoot(_) => true,
+        Command::Get(_) => false,
+        Command::Root => false,
+        Command::Help => false,
+        Command::Halt => false,
+    }
+}
+
+/// Appends the decimal digits of `n`.
+fn push_decimal(out: &mut Vec<u8>, n: usize) {
+    let mut digits = Vec::new();
+    let mut rest = n;
+    loop {
+        digits.push((rest % 10) as u8 + 48);
+        rest = rest / 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    while let Some(digit) = digits.pop() {
+        out.push(digit);
+    }
+}
+
+// ---- Devices, each reached only with a permission for the capability it is asked with
+
+#[unconfined]
+fn say(table: &Table, screen: &Cap, text: &[u8]) -> bool {
+    let mut out = Vec::new();
+    push_crlf(&mut out, text);
+    match authority::console_out(table, screen) {
+        Some(right) => authority::write_console(&right, out.as_slice()),
+        None => false,
+    }
+}
+
+/// The whole disk, read from byte 0 until a read returns nothing.
+#[unconfined]
+fn read_disk(right: &DiskIn, file: &File) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    loop {
+        let count = match authority::read_disk(right, file, buffer.as_mut_slice(), bytes.len() as u64) {
+            Some(count) => count,
+            None => return None,
+        };
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+}
+
+#[unconfined]
+fn write_disk(table: &Table, disk: &Cap, file: &mut File, bytes: &[u8], at: usize) -> bool {
+    match authority::disk_out(table, disk) {
+        Some(right) => authority::write_disk(&right, file, bytes, at as u64),
+        None => false,
+    }
+}
+
+#[unconfined]
+fn sync_disk(table: &Table, disk: &Cap, file: &mut File) -> bool {
+    match authority::disk_out(table, disk) {
+        Some(right) => authority::sync_disk(&right, file),
+        None => true,
+    }
+}
+
+// ---- The console reader, on its own thread
+
+/// Reads the console and sends each piece through the channel, until the input ends.
+#[unconfined]
+fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, sender: OrderedSender<Vec<u8>, K>)
+    requires { specs.Free K-Stream.allows K-Stream.ends }
+{
+    let mut sender = sender;
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match authority::read_console(&input, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        match sender.send(buffer.split_at(count).0.to_vec()) {
+            Ok(()) => {}
+            Err(_) => {
+                give_up(sender);
+                return;
+            }
+        }
+    }
+}
+
+/// Closes a sender whose receiver has gone.
+#[unconfined]
+fn give_up<K: Stream<Vec<u8>>>(sender: OrderedSender<Vec<u8>, K>) {
+    let mut sender = sender;
+    loop {
+        match sender.abandon() {
+            Ok(_rest) => return,
+            Err(back) => sender = back,
+        }
+    }
+}
+
+#[unconfined]
+fn start_reader<K: Stream<Vec<u8>> + Send + 'static>(
+    input: ConsoleIn,
+    sent: (Half, Half),
+    received: (Half, Half),
+    sender_open: (Half, Half),
+    receiver_open: (Half, Half),
+) -> OrderedReceiver<Vec<u8>, K>
+    requires free { specs.Free K-Stream.allows K-Stream.ends }
+    requires sent { specs.AreNew K-Stream.sent sent }
+    requires received { specs.AreNew K-Stream.received received }
+    requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
+    requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
+{
+    let (sender, receiver) = ordered::<Vec<u8>, K>(4, sent, received, sender_open, receiver_open);
+    thread::spawn_detached(move ||
+        requires { specs.Free K-Stream.allows K-Stream.ends }
+    {
+        reader(input, sender)
+    });
+    receiver
+}
+
+/// Starts the reader and runs the shell until it ends.
+#[unconfined]
+fn session<K: Stream<Vec<u8>> + Send + 'static>(
+    table: &Table,
+    screen: &Cap,
+    disk: &Cap,
+    file: &mut File,
+    journal: &mut Journal,
+    input: ConsoleIn,
+    sent: (Half, Half),
+    received: (Half, Half),
+    sender_open: (Half, Half),
+    receiver_open: (Half, Half),
+) -> u8
+    requires free { specs.Free K-Stream.allows K-Stream.ends }
+    requires sent { specs.AreNew K-Stream.sent sent }
+    requires received { specs.AreNew K-Stream.received received }
+    requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
+    requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
+{
+    let mut receiver = start_reader::<K>(input, sent, received, sender_open, receiver_open);
+    let status = serve(table, screen, disk, file, journal, &mut receiver);
+    let _rest = receiver.close();
+    status
+}
+
+/// Its proof picks the brand's members, from the halves' names.
+#[unconfined]
+fn with_names(
+    table: &Table,
+    screen: &Cap,
+    disk: &Cap,
+    file: &mut File,
+    journal: &mut Journal,
+    input: ConsoleIn,
+    sent: (Half, Half),
+    received: (Half, Half),
+    sender_open: (Half, Half),
+    receiver_open: (Half, Half),
+) -> u8
+    requires {
+        specs.AreNew (sent.0).name sent × specs.AreNew (received.0).name received
+        × specs.AreNew (sender_open.0).name sender_open × specs.AreNew (receiver_open.0).name receiver_open
+    }
+{
+    session::<Brand>(table, screen, disk, file, journal, input, sent, received, sender_open, receiver_open)
+}
+
+// ---- The shell
+
+/// Runs one finished line. `Some(status)` ends the shell.
+#[unconfined]
+fn handle_line(table: &Table, screen: &Cap, disk: &Cap, file: &mut File, journal: &mut Journal, line: &[u8]) -> Option<u8> {
+    let cmd = match parse(line) {
+        Ok(cmd) => cmd,
+        Err(error) => {
+            if !say(table, screen, message(error)) {
+                return Some(2);
+            }
+            return None;
+        }
+    };
+    if changes(&cmd) {
+        match authority::disk_out(table, disk) {
+            Some(_) => {}
+            None => {
+                if !say(table, screen, b"error: the disk is read-only here\n") {
+                    return Some(2);
+                }
+                return None;
+            }
+        }
+    }
+    let step = match journal.plan(&cmd) {
+        Step::Full => {
+            if !say(table, screen, b"error: the disk is full; nothing changed\n") {
+                return Some(2);
+            }
+            return None;
+        }
+        Step::Nothing => Step::Nothing,
+        Step::Write(at, tag, body) => {
+            let after = match at.checked_add(1) {
+                Some(after) => after,
+                None => return Some(3),
+            };
+            if !write_disk(table, disk, file, body.as_slice(), after) {
+                if !say(table, screen, b"error: the disk write failed; nothing changed\n") {
+                    return Some(2);
+                }
+                return None;
+            }
+            if !write_disk(table, disk, file, &[tag], at) {
+                let _ = say(table, screen, b"fatal: the disk write failed\n");
+                return Some(3);
+            }
+            Step::Write(at, tag, body)
+        }
+    };
+    let mut out = Vec::new();
+    let outcome = journal.commit(cmd, step, &mut out);
+    if !say(table, screen, out.as_slice()) {
+        return Some(2);
+    }
+    match outcome {
+        Outcome::Exit => {
+            if sync_disk(table, disk, file) { Some(0) } else { Some(3) }
+        }
+        Outcome::Continue => None,
+    }
+}
+
+/// The shell loop: each byte goes to the line editor, whose echo is printed, and each finished line
+/// is run. It ends at `halt`, or when the input ends.
+#[unconfined]
+fn serve<K: Stream<Vec<u8>>>(
+    table: &Table,
+    screen: &Cap,
+    disk: &Cap,
+    file: &mut File,
+    journal: &mut Journal,
+    input: &mut OrderedReceiver<Vec<u8>, K>,
+) -> u8 {
+    let mut editor = LineEditor::new();
+    loop {
+        let chunk = match input.recv() {
+            Some(chunk) => chunk,
+            None => {
+                return if sync_disk(table, disk, file) { 0 } else { 3 };
+            }
+        };
+        for &byte in chunk.as_slice() {
+            let mut echo = Vec::new();
+            let finished = editor.feed(byte, &mut echo);
+            match authority::console_out(table, screen) {
+                Some(right) => {
+                    if !authority::write_console(&right, echo.as_slice()) {
+                        return 2;
+                    }
+                }
+                None => return 2,
+            }
+            match finished {
+                None => {}
+                Some(line) => match handle_line(table, screen, disk, file, journal, line.as_slice()) {
+                    Some(status) => return status,
+                    None => {}
+                },
+            }
+        }
+    }
+}
+
+/// The banner: how many objects the store has, and its root.
+#[unconfined]
+fn banner(table: &Table, screen: &Cap, journal: &Journal, read_only: bool) -> bool {
+    let mut text = Vec::new();
+    for &b in b"rattle image: " {
+        text.push(b);
+    }
+    push_decimal(&mut text, journal.store().len());
+    for &b in b" objects, root " {
+        text.push(b);
+    }
+    match journal.store().root() {
+        Some(hash) => {
+            let digits = encode_hash(&hash);
+            for &b in digits.as_slice() {
+                text.push(b);
+            }
+        }
+        None => {
+            for &b in b"none" {
+                text.push(b);
+            }
+        }
+    }
+    if read_only {
+        for &b in b" (read-only)" {
+            text.push(b);
+        }
+    }
+    text.push(10);
+    say(table, screen, text.as_slice())
+}
+
+#[unconfined]
+fn open_disk(path: &str, writable: bool) -> Option<File> {
+    match OpenOptions::new().read(true).write(writable).open(path) {
+        Ok(file) => Some(file),
+        Err(_) => None,
+    }
+}
+
+/// Boots: reads and recovers the disk, starts the reader, and runs the shell.
+#[unconfined]
+fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk: &Cap, path: &str) -> u8 {
+    let writable = match authority::disk_out(table, root_disk) {
+        Some(_) => true,
+        None => false,
+    };
+    let mut file = match open_disk(path, writable) {
+        Some(file) => file,
+        None => {
+            let _ = say(table, screen, b"fatal: cannot open the disk\n");
+            return 1;
+        }
+    };
+    let contents = match authority::disk_in(table, root_disk) {
+        Some(right) => read_disk(&right, &file),
+        None => None,
+    };
+    let bytes = match contents {
+        Some(bytes) => bytes,
+        None => {
+            let _ = say(table, screen, b"fatal: cannot read the disk\n");
+            return 1;
+        }
+    };
+    let (mut journal, repair) = Journal::boot(bytes.as_slice());
+    if repair && writable {
+        if !write_disk(table, root_disk, &mut file, &[0], journal.end()) {
+            let _ = say(table, screen, b"fatal: cannot write the disk\n");
+            return 3;
+        }
+    }
+    let read_only = match authority::disk_out(table, disk) {
+        Some(_) => false,
+        None => true,
+    };
+    if !banner(table, screen, &journal, read_only) {
+        return 2;
+    }
+    let input = match authority::console_in(table, keyboard) {
+        Some(right) => right,
+        None => {
+            let _ = say(table, screen, b"fatal: no console input\n");
+            return 1;
+        }
+    };
+    with_names(table, screen, disk, &mut file, &mut journal, input, Half::pair(), Half::pair(), Half::pair(), Half::pair())
+}
+
+/// Gives back a capability, if there is one.
+#[total]
+fn release(table: &mut Table, cap: Option<Cap>) {
+    match cap {
+        Some(cap) => table.delete(cap),
+        None => {}
+    }
+}
+
+/// Whether the program's name, less a `.elf` ending, ends in `-ro`.
+#[total]
+fn named_read_only(name: &[u8]) -> bool {
+    let mut n = name.len();
+    if n >= 4 && name[n - 4] == b'.' && name[n - 3] == b'e' && name[n - 2] == b'l' && name[n - 1] == b'f' {
+        n -= 4;
+    }
+    n >= 3 && name[n - 3] == b'-' && name[n - 2] == b'r' && name[n - 1] == b'o'
+}
+
+#[unconfined]
+fn main() -> u8 {
+    // The disk is `/disk` or the first argument that isn't `--read-only`. The image is read-only if
+    // that flag is given or the program's name, less `.elf`, ends in `-ro`.
+    let mut arguments = env::args();
+    let mut read_only = false;
+    let mut path: Option<&'static [u8]> = None;
+    if let Some(name) = arguments.next_bytes() {
+        read_only = named_read_only(name);
+    }
+    while let Some(argument) = arguments.next_bytes() {
+        if argument == b"--read-only" {
+            read_only = true;
+        } else if path.is_none() {
+            path = Some(argument);
+        }
+    }
+    let path_text = match path {
+        Some(bytes) => match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return 1,
+        },
+        None => "/disk",
+    };
+
+    let mut table = Table::new();
+    let console = table.mint(authority::CONSOLE, Rights::from_bits(authority::READ | authority::WRITE));
+    let disk_rights = if read_only { authority::READ } else { authority::READ | authority::WRITE };
+    let disk = table.mint(authority::DISK, Rights::from_bits(disk_rights));
+    // The reader may only read the console, the shell only write to it; the shell's disk capability
+    // is a child of the root one, with its rights.
+    let keyboard = table.derive(&console, Rights::from_bits(authority::READ));
+    let screen = table.derive(&console, Rights::from_bits(authority::WRITE));
+    let shell_disk = table.derive(&disk, Rights::from_bits(disk_rights));
+    let status = match &keyboard {
+        Some(k) => match &screen {
+            Some(s) => match &shell_disk {
+                Some(d) => run(&table, &disk, k, s, d, path_text),
+                None => 1,
+            },
+            None => 1,
+        },
+        None => 1,
+    };
+    release(&mut table, keyboard);
+    release(&mut table, screen);
+    release(&mut table, shell_disk);
+    table.delete(console);
+    table.delete(disk);
+    status
+}
