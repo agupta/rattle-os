@@ -419,3 +419,25 @@ Strengthen, never weaken: every existing clause stays (or is replaced by a stron
 - Entropy and time come in as parameters; the nucleus demo reads `/random` and CLOCK_REALTIME.
 - Demo and QEMU tests on the nucleus: host-side TLS servers (RSA chain and ECDSA chain under a
   test root made on the spot; wrong host; expired; untrusted) in the `tests/fetch.py` rig.
+
+## webhttps: https in the browser (crates `system/nav`, `system/browse/web`, branch `webhttps`)
+
+- First: master does not build since `https` merged: `nav` matches on `fetch::Error` without the
+  new `TlsFailed(u8)`. Fix it with a proper error page per alert class (certificate not trusted /
+  wrong host / expired where the alert says so, handshake failure otherwise).
+- `nav::Session` drives `fetch::Secure` instead of `fetch::Fetch`, so `https:` targets load and
+  redirects may cross schemes; the "https is not supported yet" page goes away. Every existing
+  nav clause stays; add: a page shown for an `https:` address was fetched with `SecureDone`
+  (authenticated for that address's host under the session's anchors and time), and the title or
+  status bar marks pages by transport (secure / not secure) from that fact, not from the URL text.
+- Trust anchors: the browser needs a root set. Build one at build time from the build machine's
+  system CA bundle (Debian `ca-certificates`), keeping the roots `x509::parse_certificate`
+  accepts, and get it to the program without the nucleus passing arguments (embedded bytes if
+  the compiler copes with the size, else an object in the `/disk` store found through a
+  documented convention). Say exactly which roots were dropped and why (v1, unsupported keys).
+  Entropy from `/random`, time from CLOCK_REALTIME.
+- Tests: `tests/web.py` extended with host-side TLS servers under a test root added to the anchor
+  set for the test (good RSA and P-256 pages, wrong host, expired, untrusted), pixel-checked.
+  By hand, once: load a few real `https://` sites over QEMU's user network and save screendumps
+  under the scratchpad for the reviewer; report honestly which load and which fail and why
+  (SHA-384 chains, P-384 keys, servers without ChaCha20 or X25519, and so on).
