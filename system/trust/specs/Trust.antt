@@ -1,6 +1,7 @@
--- What the trust verifier accepts: an RSA certificate chain (x509's `Accepted`, with RSA
--- PKCS #1 v1.5 / SHA-256 certificate signatures) and an RSA-PSS CertificateVerify signature by
--- the leaf's key (RFC 8446 4.4.3, rsa_pss_rsae_sha256).
+-- What the trust verifier accepts: a certificate chain (x509's `Accepted`) whose signatures are
+-- each RSA PKCS #1 v1.5 / SHA-256 by an RSA key or ECDSA / SHA-256 by a P-256 key, and a
+-- CertificateVerify signature by the leaf's key (RFC 8446 4.4.3): rsa_pss_rsae_sha256 for an RSA
+-- leaf, ecdsa_secp256r1_sha256 for a P-256 leaf.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -21,7 +22,9 @@ from Rattle.x509.specs.Chain use Accepted, Hook
 from Rattle.x509.specs.Bytes use same
 from Rattle.rsa.specs.Rsa use rsassa_pkcs1_v15_verify, rsassa_pss_verify
 from Rattle.rsa.specs.Octets use os2ip
+from Rattle.p256.specs.Ecdsa use verify_der
 from Rattle.tls.types use Client
+from Rattle.trust.types use LeafKey, Rsa, Ec
 from Rattle.tls.specs.Client use HandshakeOk
 
 -- ---- Certificate signatures
@@ -37,11 +40,40 @@ abbrev pub pkcs1_by : Option RsaKey → List ℕ → List ℕ → Bool
 pkcs1_by None signed sig = false
 pkcs1_by (Some k) signed sig = rsassa_pkcs1_v15_verify (os2ip k.modulus) (os2ip k.exponent) signed sig
 
+-- The RSA-only hook (`RsaCheck`): only sha256WithRSAEncryption by an RSA key is accepted.
+abbrev pub rsa_verifies : Hook
+rsa_verifies signer signed alg sig = cond (same alg SHA256_WITH_RSA) (pkcs1_by signer.rsa signed sig) false
+
+-- ecdsa-with-SHA256 (RFC 5758 3.2: the parameters MUST be absent), as the whole DER
+-- AlgorithmIdentifier: SEQUENCE { OID 1.2.840.10045.4.3.2 }.
+abbrev pub ECDSA_WITH_SHA256 : List ℕ
+ECDSA_WITH_SHA256 = [ 48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2 ]
+
+-- A P-256 subject public key (RFC 5480 2.1.1): the AlgorithmIdentifier is exactly
+-- SEQUENCE { OID id-ecPublicKey 1.2.840.10045.2.1, OID namedCurve prime256v1 1.2.840.10045.3.1.7 }.
+abbrev pub EC_P256 : List ℕ
+EC_P256 = [ 48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7 ]
+
+-- The certificate's P-256 public key (the subjectPublicKey octets, which `verify_der` requires
+-- to be 04 ‖ X ‖ Y on the curve), if its key algorithm is P-256.
+abbrev pub ec_key : Certificate → Option (List ℕ)
+ec_key c = cond (same c.key_alg EC_P256) (Some c.key) None
+
+-- ECDSA with SHA-256 on P-256 (p256's spec, FIPS 186-5 6.4.2, the signature a DER
+-- Ecdsa-Sig-Value) under a P-256 key, if the signer has one.
+abbrev pub ecdsa_by : Option (List ℕ) → List ℕ → List ℕ → Bool
+ecdsa_by None signed sig = false
+ecdsa_by (Some q) signed sig = verify_der q signed sig
+
 -- The signature hook given to x509's `check_chain`: `sig` is a signature over `signed` by
--- `signer`'s key with the algorithm `alg`. Only sha256WithRSAEncryption by an RSA key is
--- accepted; every other algorithm (ECDSA, RSA-PSS, other hashes) is refused.
+-- `signer`'s key with the algorithm `alg`. Two algorithms are accepted, each checked by its own
+-- spec under a key of its own kind: sha256WithRSAEncryption by an RSA key (RSASSA-PKCS1-v1_5),
+-- and ecdsa-with-SHA256 by a P-256 key. An algorithm with a key of the other kind is refused,
+-- and so is every other algorithm (RSA-PSS, other hashes, other curves).
 abbrev pub verifies : Hook
-verifies signer signed alg sig = cond (same alg SHA256_WITH_RSA) (pkcs1_by signer.rsa signed sig) false
+verifies signer signed alg sig =
+    cond (same alg SHA256_WITH_RSA) (pkcs1_by signer.rsa signed sig)
+      (cond (same alg ECDSA_WITH_SHA256) (ecdsa_by (ec_key signer) signed sig) false)
 
 -- ---- The server's chain
 
@@ -68,15 +100,12 @@ strip cs = take (kept cs) cs
 
 -- The chain the server sent (DER, leaf first) is accepted for `name` at `now` (YYYYMMDDHHMMSS)
 -- under the trust anchors: every certificate parses, and the parsed chain, without a last
--- self-issued certificate, satisfies x509's `Accepted` with RSA signatures.
+-- self-issued certificate, satisfies x509's `Accepted` with the hook `verifies` (RSA and ECDSA
+-- signatures, each by a key of its kind).
 abbrev pub ChainOk : List Certificate → ℕ → List ℕ → List (List ℕ) → Type 0
 ChainOk anchors now name chain = (cs : List Certificate) × (parse_all chain ≡ Some cs) × Accepted verifies (strip cs) anchors name now
 
 -- ---- The CertificateVerify signature
-
--- The RSA key of the first certificate, if it has one.
-abbrev pub leaf_rsa : List Certificate → Option RsaKey
-leaf_rsa cs = elim (get_elem? cs 0) [ | None ↦ None | Some c ↦ c.rsa ]
 
 -- rsa_pss_rsae_sha256 (0x0804): RSASSA-PSS-VERIFY with SHA-256, MGF1-SHA-256 and a 32-byte salt
 -- (rsa's spec, RFC 8017 8.1.2; RFC 8446 4.2.3) under the key.
@@ -87,15 +116,39 @@ abbrev pub cv_ok : Option RsaKey → ℕ → List ℕ → List ℕ → Bool
 cv_ok None scheme content sig = false
 cv_ok (Some k) scheme content sig = eqb scheme RSA_PSS_RSAE_SHA256 && rsassa_pss_verify (os2ip k.modulus) (os2ip k.exponent) content sig
 
--- The verifier holds the leaf key of `chain` (what `certificates` stored).
-abbrev pub Pending : Option RsaKey → List (List ℕ) → Type 0
-Pending leaf chain = (cs : List Certificate) × (parse_all chain ≡ Some cs) × (leaf ≡ leaf_rsa cs)
+-- ecdsa_secp256r1_sha256 (0x0403): ECDSA with SHA-256 on P-256, the signature a DER
+-- Ecdsa-Sig-Value (RFC 8446 4.2.3).
+abbrev pub ECDSA_SECP256R1_SHA256 : ℕ
+ECDSA_SECP256R1_SHA256 = 1027
 
--- `sig` is an rsa_pss_rsae_sha256 signature of `content` by the RSA key of `chain`'s leaf.
+-- The leaf's key, of either kind: its RSA key if it has one, else its P-256 key if it has one.
+abbrev pub leaf_key : List Certificate → Option LeafKey
+leaf_key cs = elim (get_elem? cs 0) [
+  | None ↦ None
+  | Some c ↦ elim c.rsa [
+      | Some k ↦ Some (Rsa k)
+      | None ↦ elim (ec_key c) [ | None ↦ None | Some q ↦ Some (Ec q) ]
+    ]
+]
+
+-- The CertificateVerify check, by the kind of the leaf's key: an RSA key only with
+-- rsa_pss_rsae_sha256 and RSASSA-PSS-VERIFY (as `cv_ok`); a P-256 key only with
+-- ecdsa_secp256r1_sha256 and p256's `verify_der`. No key, or a scheme of the other kind: refused.
+abbrev pub cv_by : Option LeafKey → ℕ → List ℕ → List ℕ → Bool
+cv_by None scheme content sig = false
+cv_by (Some (Rsa k)) scheme content sig =
+    eqb scheme RSA_PSS_RSAE_SHA256 && rsassa_pss_verify (os2ip k.modulus) (os2ip k.exponent) content sig
+cv_by (Some (Ec q)) scheme content sig = eqb scheme ECDSA_SECP256R1_SHA256 && verify_der q content sig
+
+-- The verifier holds the leaf key of `chain` (what `certificates` stored).
+abbrev pub Pending : Option LeafKey → List (List ℕ) → Type 0
+Pending leaf chain = (cs : List Certificate) × (parse_all chain ≡ Some cs) × (leaf ≡ leaf_key cs)
+
+-- `sig` is a CertificateVerify signature of `content` with `scheme` by the key of `chain`'s leaf,
+-- checked by the spec of the key's own algorithm (`cv_by`).
 abbrev pub SignedBy : List (List ℕ) → ℕ → List ℕ → List ℕ → Type 0
 SignedBy chain scheme content sig =
-    (scheme ≡ RSA_PSS_RSAE_SHA256) × (cs : List Certificate) × (parse_all chain ≡ Some cs)
-      × (k : RsaKey) × (leaf_rsa cs ≡ Some k) × (rsassa_pss_verify (os2ip k.modulus) (os2ip k.exponent) content sig ≡ true)
+    (cs : List Certificate) × (parse_all chain ≡ Some cs) × (cv_by (leaf_key cs) scheme content sig ≡ true)
 
 -- ---- The end-to-end statement
 
@@ -104,8 +157,9 @@ SignedBy chain scheme content sig =
 -- MAC verified over the transcript, the Certificate and CertificateVerify messages at their
 -- places in that transcript, the CertificateVerify directly before the Finished), the chain in
 -- the Certificate message is accepted for the client's server name (`ChainOk`), and the
--- CertificateVerify's signature is a valid rsa_pss_rsae_sha256 signature, by the key of the
--- chain's first certificate, of the signed content over the hash of the transcript before it
+-- CertificateVerify's signature is a valid signature, by the key of the chain's first
+-- certificate and with the scheme of that key's kind (rsa_pss_rsae_sha256 or
+-- ecdsa_secp256r1_sha256), of the signed content over the hash of the transcript before it
 -- (`SignedBy`; `HandshakeOk` says that `cv_content` is that signed content).
 abbrev pub Authenticated : List Certificate → ℕ → Client → Type 0
 Authenticated anchors now c =

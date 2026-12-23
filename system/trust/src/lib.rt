@@ -2,9 +2,10 @@
 #![total]
 
 //! Authenticated TLS: a `tls::Verifier` that checks the server's certificate chain with `x509`
-//! against trust anchors given as DER, with RSA certificate signatures (`rsa`'s PKCS #1 v1.5 /
-//! SHA-256), and the TLS 1.3 CertificateVerify signature (rsa_pss_rsae_sha256) under the leaf's
-//! key. Pure: no I/O; the time is an argument. Specs in `specs/Trust.antt`.
+//! against trust anchors given as DER, with RSA (`rsa`'s PKCS #1 v1.5 / SHA-256) and ECDSA
+//! (`p256`, P-256 / SHA-256) certificate signatures, and the TLS 1.3 CertificateVerify signature
+//! under the leaf's key (rsa_pss_rsae_sha256 for an RSA leaf, ecdsa_secp256r1_sha256 for a P-256
+//! leaf). Pure: no I/O; the time is an argument. Specs in `specs/Trust.antt`.
 
 pub mod time;
 
@@ -13,6 +14,7 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
+use p256::verify_der;
 use rsa::{verify_pkcs1_v15_sha256, verify_pss_sha256};
 use tls::{Client, Event, Verifier};
 use x509::bytes::{copy, same};
@@ -25,23 +27,71 @@ ghost { from Rattle.tls.specs.Client use VFacts, has_data };
 /// sha256WithRSAEncryption with NULL parameters, the whole DER AlgorithmIdentifier.
 const SHA256_WITH_RSA: [u8; 15] = [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 11, 5, 0];
 
+/// ecdsa-with-SHA256 (parameters absent), the whole DER AlgorithmIdentifier.
+const ECDSA_WITH_SHA256: [u8; 12] = [48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2];
+
+/// id-ecPublicKey with namedCurve prime256v1: a P-256 subject key's whole AlgorithmIdentifier.
+const EC_P256: [u8; 21] = [48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7];
+
 /// The TLS 1.3 signature scheme rsa_pss_rsae_sha256 (RFC 8446 4.2.3).
 pub const RSA_PSS_RSAE_SHA256: usize = 0x0804;
 
-/// x509's signature hook for RSA: sha256WithRSAEncryption signatures by an RSA key, checked
-/// with `rsa::verify_pkcs1_v15_sha256`. Every other algorithm is refused. (ECDSA, from
-/// `//p256`, will dispatch here on its own AlgorithmIdentifier.)
+/// The TLS 1.3 signature scheme ecdsa_secp256r1_sha256 (RFC 8446 4.2.3).
+pub const ECDSA_SECP256R1_SHA256: usize = 0x0403;
+
+/// A leaf certificate's public key, as the CertificateVerify check needs it: an RSA key, or a
+/// P-256 key as the 65 bytes 04 ‖ X ‖ Y.
+#[derive(Drop)]
+pub enum LeafKey {
+    Rsa(RsaKey),
+    Ec(Vec<u8>),
+}
+
+/// x509's signature hook for RSA only: sha256WithRSAEncryption signatures by an RSA key, checked
+/// with `rsa::verify_pkcs1_v15_sha256`. Every other algorithm is refused. (`SigCheck`, which the
+/// verifier uses, also takes ECDSA.)
 #[derive(Drop)]
 pub struct RsaCheck {}
 
 impl SignatureCheck for RsaCheck {
-    ghost verifies = { λ _ signer signed alg sig. specs.verifies signer signed alg sig };
+    ghost verifies = { λ _ signer signed alg sig. specs.rsa_verifies signer signed alg sig };
 
     fn verify(&self, signer: &Certificate, signed: &[u8], alg: &[u8], sig: &[u8]) -> bool {
         if !same(alg, &SHA256_WITH_RSA) {
             return false;
         }
         pkcs1_by(&signer.rsa, signed, sig)
+    }
+}
+
+/// x509's signature hook for both algorithms (`specs.verifies`): sha256WithRSAEncryption by an
+/// RSA key (`rsa::verify_pkcs1_v15_sha256`) and ecdsa-with-SHA256 by a P-256 key
+/// (`p256::verify_der`). Every other algorithm, and an algorithm with a key of the other kind, is
+/// refused.
+#[derive(Drop)]
+pub struct SigCheck {}
+
+impl SignatureCheck for SigCheck {
+    ghost verifies = { λ _ signer signed alg sig. specs.verifies signer signed alg sig };
+
+    fn verify(&self, signer: &Certificate, signed: &[u8], alg: &[u8], sig: &[u8]) -> bool {
+        if same(alg, &SHA256_WITH_RSA) {
+            return pkcs1_by(&signer.rsa, signed, sig);
+        }
+        if same(alg, &ECDSA_WITH_SHA256) {
+            return ecdsa_by(signer, signed, sig);
+        }
+        false
+    }
+}
+
+fn ecdsa_by(signer: &Certificate, signed: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.ecdsa_by (specs.ec_key signer.now) signed.now sig.now }
+{
+    if same(signer.key_alg.as_slice(), &EC_P256) {
+        verify_der(signer.key.as_slice(), signed, sig)
+    } else {
+        false
     }
 }
 
@@ -94,22 +144,41 @@ pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec
         Some(cs) => cs,
     };
     let k = kept(cs.as_slice());
-    match check_chain(&cs[0..k], anchors, name, now, &RsaCheck {}) {
+    match check_chain(&cs[0..k], anchors, name, now, &SigCheck {}) {
         Ok(()) => Some(cs),
         Err(_) => None,
     }
 }
 
-/// A copy of the RSA key of the first certificate, if it has one.
-fn leaf_rsa(cs: &[Certificate]) -> Option<RsaKey>
-    ensures { result ≡ specs.leaf_rsa cs.now }
+/// A copy of the key of the first certificate, of either kind (`specs.leaf_key`).
+fn leaf_key(cs: &[Certificate]) -> Option<LeafKey>
+    ensures { result ≡ specs.leaf_key cs.now }
 {
     if cs.len() == 0 {
         return None;
     }
     match &cs[0].rsa {
-        None => None,
-        Some(k) => Some(RsaKey { modulus: copy(k.modulus.as_slice()), exponent: copy(k.exponent.as_slice()) }),
+        Some(k) => Some(LeafKey::Rsa(RsaKey { modulus: copy(k.modulus.as_slice()), exponent: copy(k.exponent.as_slice()) })),
+        None => {
+            if same(cs[0].key_alg.as_slice(), &EC_P256) {
+                Some(LeafKey::Ec(copy(cs[0].key.as_slice())))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether `sig` is a CertificateVerify signature of `content` by `key` with the scheme of the
+/// key's kind (`specs.cv_by`): rsa_pss_rsae_sha256 (RSASSA-PSS) for an RSA key,
+/// ecdsa_secp256r1_sha256 (ECDSA, DER signature) for a P-256 key.
+pub fn cv_check(key: &Option<LeafKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.cv_by key.now scheme content.now sig.now }
+{
+    match key {
+        None => false,
+        Some(LeafKey::Rsa(k)) => scheme == RSA_PSS_RSAE_SHA256 && verify_pss_sha256(k.modulus.as_slice(), k.exponent.as_slice(), content, sig),
+        Some(LeafKey::Ec(q)) => scheme == ECDSA_SECP256R1_SHA256 && verify_der(q.as_slice(), content, sig),
     }
 }
 
@@ -124,12 +193,12 @@ pub fn cv_ok(key: &Option<RsaKey>, scheme: usize, content: &[u8], sig: &[u8]) ->
 }
 
 /// The verifier: trust anchors (parsed), the time `now` as YYYYMMDDHHMMSS (see `time`), and the
-/// leaf key of the last chain it accepted.
+/// leaf key (RSA or P-256) of the last chain it accepted.
 #[derive(Drop)]
 pub struct Trust {
     anchors: Vec<Certificate>,
     now: u64,
-    leaf: Option<RsaKey>,
+    leaf: Option<LeafKey>,
 }
 
 impl Trust {
@@ -156,14 +225,14 @@ impl Verifier for Trust {
         match check_server(self.anchors.as_slice(), self.now, name, chain) {
             None => false,
             Some(cs) => {
-                self.leaf = leaf_rsa(cs.as_slice());
+                self.leaf = leaf_key(cs.as_slice());
                 true
             }
         }
     }
 
     fn certificate_verify(&mut self, scheme: usize, content: &[u8], signature: &[u8]) -> bool {
-        cv_ok(&self.leaf, scheme, content, signature)
+        cv_check(&self.leaf, scheme, content, signature)
     }
 }
 

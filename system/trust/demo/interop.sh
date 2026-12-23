@@ -16,6 +16,18 @@
 #      the server, whose transcript differs, can't read our Finished)
 #   9. the server's Finished verify_data flipped, the record encrypted again
 #                                                               -> decrypt_error (51), no connection
+# ECDSA (P-256 keys, ecdsa-with-SHA256 certificate signatures, ecdsa_secp256r1_sha256 CertificateVerify):
+#  10. good: P-256 root, intermediate and leaf; authenticated, data both ways
+#  11. mixed: an RSA leaf signed (ECDSA) by a P-256 intermediate under the RSA root
+#  12. mixed: a P-256 leaf signed (RSA) by an RSA intermediate under the P-256 root
+#  13. wrong host                                               -> bad_certificate (42)
+#  14. unknown P-256 root with the same name                    -> bad_certificate (42)
+#  15. a P-384 leaf key: the server signs with ecdsa_secp384r1_sha384, which the verifier
+#      refuses (a P-256 key and 0x0403 only)                    -> decrypt_error (51)
+#  16. the CertificateVerify signed again by a different P-256 key   -> decrypt_error (51)
+#  17. control for 16: signed again with the leaf's own key: authenticated
+#  18. an RSA leaf's CertificateVerify replaced by an ecdsa_secp256r1_sha256 signature (P-256
+#      key): the scheme does not match the key                  -> decrypt_error (51)
 # Usage: interop.sh DEMO-BINARY WORKDIR [PORT]
 set -eu
 demo=$1
@@ -27,7 +39,7 @@ cd "$work"
 ca() {  # ca NAME SUBJECT ISSUER EXT [x509 options]: a certificate NAME.pem with key NAME.key
     name=$1 subj=$2 issuer=$3 ext=$4
     shift 4
-    openssl req -new -newkey rsa:2048 -keyout $name.key -out $name.csr -nodes -subj "$subj" 2>/dev/null
+    openssl req -new -newkey ${newkey:-rsa:2048} ${keyopt:-} -keyout $name.key -out $name.csr -nodes -subj "$subj" 2>/dev/null
     printf "$ext" >$name.ext
     if [ "$issuer" = self ]; then
         openssl x509 -req -in $name.csr -key $name.key -out $name.pem -extfile $name.ext -sha256 "$@" 2>/dev/null
@@ -45,11 +57,28 @@ ca oroot "/O=Rattle Interop/CN=Interop Root" self "$(printf "$CA" 1)" -days 2 -s
 ca ointer "/O=Rattle Interop/CN=Interop Intermediate" oroot "$(printf "$CA" 0)" -days 2 -set_serial 6
 ca oleaf "/O=Rattle Interop/CN=localhost" ointer "$LEAF" -days 2 -set_serial 7
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out other.key 2>/dev/null
+# P-256 certificates; `eroot2` is a second root with the same name as `eroot`
+P256="-pkeyopt ec_paramgen_curve:P-256"
+newkey=ec keyopt=$P256 ca eroot "/O=Rattle Interop/CN=Interop EC Root" self "$(printf "$CA" 1)" -days 2 -set_serial 11
+newkey=ec keyopt=$P256 ca einter "/O=Rattle Interop/CN=Interop EC Intermediate" eroot "$(printf "$CA" 0)" -days 2 -set_serial 12
+newkey=ec keyopt=$P256 ca eleaf "/O=Rattle Interop/CN=localhost" einter "$LEAF" -days 2 -set_serial 13
+newkey=ec keyopt=$P256 ca eroot2 "/O=Rattle Interop/CN=Interop EC Root" self "$(printf "$CA" 1)" -days 2 -set_serial 14
+newkey=ec keyopt=$P256 ca einter2 "/O=Rattle Interop/CN=Interop EC Intermediate" eroot2 "$(printf "$CA" 0)" -days 2 -set_serial 15
+newkey=ec keyopt=$P256 ca eleaf2 "/O=Rattle Interop/CN=localhost" einter2 "$LEAF" -days 2 -set_serial 16
+newkey=ec keyopt="-pkeyopt ec_paramgen_curve:P-384" ca p384 "/O=Rattle Interop/CN=localhost" einter "$LEAF" -days 2 -set_serial 17
+# mixed: a P-256 intermediate under the RSA root with an RSA leaf, an RSA intermediate under the
+# P-256 root with a P-256 leaf
+newkey=ec keyopt=$P256 ca minter "/O=Rattle Interop/CN=Interop Mixed Intermediate" root "$(printf "$CA" 0)" -days 2 -set_serial 18
+ca mleaf "/O=Rattle Interop/CN=localhost" minter "$LEAF" -days 2 -set_serial 19
+ca rinter "/O=Rattle Interop/CN=Interop RSA Intermediate" eroot "$(printf "$CA" 0)" -days 2 -set_serial 20
+newkey=ec keyopt=$P256 ca rleaf "/O=Rattle Interop/CN=localhost" rinter "$LEAF" -days 2 -set_serial 21
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out eother.key 2>/dev/null
+openssl x509 -in eroot.pem -outform der -out eroot.der
 openssl x509 -in root.pem -outform der -out root.der
 cat inter.pem root.pem >inter-root.pem
 fails=0
-run() {  # run LABEL WANT-STATUS CERT KEY CHAIN MODE HOST
-    label=$1 want=$2 cert=$3 key=$4 chain=$5 mode=$6 host=$7
+run() {  # run LABEL WANT-STATUS CERT KEY CHAIN MODE HOST [ANCHOR]
+    label=$1 want=$2 cert=$3 key=$4 chain=$5 mode=$6 host=$7 anchor=${8:-root.der}
     rm -f keylog-$label.txt
     openssl s_server -accept "127.0.0.1:$port" -cert $cert -key $key -cert_chain $chain \
         -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups X25519 -rev -naccept 1 \
@@ -58,9 +87,9 @@ run() {  # run LABEL WANT-STATUS CERT KEY CHAIN MODE HOST
     sleep 0.5
     set +e
     if [ -n "$mode" ]; then
-        python3 -I "$here/bridge.py" "$port" "$demo" "$mode" -- root.der "$host" "hello from rattle" 2>client-$label.log
+        python3 -I "$here/bridge.py" "$port" "$demo" "$mode" -- $anchor "$host" "hello from rattle" 2>client-$label.log
     else
-        python3 -I "$here/bridge.py" "$port" "$demo" -- root.der "$host" "hello from rattle" 2>client-$label.log
+        python3 -I "$here/bridge.py" "$port" "$demo" -- $anchor "$host" "hello from rattle" 2>client-$label.log
     fi
     status=$?
     set -e
@@ -103,5 +132,32 @@ run bad-finished 1 leaf.pem leaf.key inter.pem "badfin:keylog-bad-finished.txt" 
 expect bad-finished "flipped the last byte of the Finished"
 expect bad-finished "failed, sent alert 051"
 refuse bad-finished
+run ec-good 0 eleaf.pem eleaf.key einter.pem "" localhost eroot.der
+expect ec-good "server authenticated"
+expect ec-good "received: elttar morf olleh"
+run mixed-rsa-leaf 0 mleaf.pem mleaf.key minter.pem "" localhost root.der
+expect mixed-rsa-leaf "received: elttar morf olleh"
+run mixed-ec-leaf 0 rleaf.pem rleaf.key rinter.pem "" localhost eroot.der
+expect mixed-ec-leaf "received: elttar morf olleh"
+run ec-wrong-host 1 eleaf.pem eleaf.key einter.pem "" evil.test eroot.der
+expect ec-wrong-host "failed, sent alert 042"
+refuse ec-wrong-host
+run ec-unknown-root 1 eleaf2.pem eleaf2.key einter2.pem "" localhost eroot.der
+expect ec-unknown-root "failed, sent alert 042"
+refuse ec-unknown-root
+run p384-leaf 1 p384.pem p384.key einter.pem "" localhost eroot.der
+expect p384-leaf "failed, sent alert 051"
+refuse p384-leaf
+run ec-other-key 1 eleaf.pem eleaf.key einter.pem "resign:eother.key:keylog-ec-other-key.txt" localhost eroot.der
+expect ec-other-key "signed again with eother.key"
+expect ec-other-key "failed, sent alert 051"
+refuse ec-other-key
+run ec-own-key 1 eleaf.pem eleaf.key einter.pem "resign:eleaf.key:keylog-ec-own-key.txt" localhost eroot.der
+expect ec-own-key "signed again with eleaf.key"
+expect ec-own-key "connected, server authenticated"
+run scheme-mismatch 1 leaf.pem leaf.key inter.pem "resign:eother.key:keylog-scheme-mismatch.txt" localhost
+expect scheme-mismatch "signed again with eother.key"
+expect scheme-mismatch "failed, sent alert 051"
+refuse scheme-mismatch
 echo "failures: $fails"
 [ "$fails" = 0 ]
