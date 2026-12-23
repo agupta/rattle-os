@@ -1,7 +1,269 @@
-use crate::resolve::resolve;
+//! Tests of the glue: RFC 3986's resolution examples, the render seam, and a session that follows a
+//! relative link, fetches it through a real `Stack` (the peer's side given by hand as stack
+//! outputs), shows the page, and goes back. They run, and are proved safe, but their assertions are
+//! only checked when they run.
+
+use crate::render::{content_type, media, pre, render, shown_for};
+use crate::resolve::{classify, has_scheme, remove_dots, resolve};
+use crate::{pages, Kind, Progress, Session};
+use browse::{Browser, Input};
+use fetch::{Event, Params};
+use net::Identity;
+use stack::{Config, Output, Stack};
+use store::Store;
+use tcp::State;
+use wire::{Header, HttpResponse};
+
+#[partial]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[partial]
+fn bytes(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+#[partial]
+fn joins(base: &[u8], t: &[u8], want: &[u8]) -> bool {
+    same(resolve(base, t).as_slice(), want)
+}
+
+const RFC_BASE: &[u8] = b"http://a/b/c/d;p?q";
+
+/// RFC 3986 section 5.4.1, the normal examples (a fragment is dropped: the browser does not keep
+/// it).
+#[test]
+#[partial]
+fn rfc3986_normal() {
+    assert!(joins(RFC_BASE, b"g:h", b"g:h"));
+    assert!(joins(RFC_BASE, b"g", b"http://a/b/c/g"));
+    assert!(joins(RFC_BASE, b"./g", b"http://a/b/c/g"));
+    assert!(joins(RFC_BASE, b"g/", b"http://a/b/c/g/"));
+    assert!(joins(RFC_BASE, b"/g", b"http://a/g"));
+    assert!(joins(RFC_BASE, b"//g", b"http://g"));
+    assert!(joins(RFC_BASE, b"?y", b"http://a/b/c/d;p?y"));
+    assert!(joins(RFC_BASE, b"g?y", b"http://a/b/c/g?y"));
+    assert!(joins(RFC_BASE, b"#s", b"http://a/b/c/d;p?q"));
+    assert!(joins(RFC_BASE, b"g#s", b"http://a/b/c/g"));
+    assert!(joins(RFC_BASE, b"g?y#s", b"http://a/b/c/g?y"));
+    assert!(joins(RFC_BASE, b";x", b"http://a/b/c/;x"));
+    assert!(joins(RFC_BASE, b"g;x", b"http://a/b/c/g;x"));
+    assert!(joins(RFC_BASE, b"g;x?y#s", b"http://a/b/c/g;x?y"));
+    assert!(joins(RFC_BASE, b"", b"http://a/b/c/d;p?q"));
+    assert!(joins(RFC_BASE, b".", b"http://a/b/c/"));
+    assert!(joins(RFC_BASE, b"./", b"http://a/b/c/"));
+    assert!(joins(RFC_BASE, b"..", b"http://a/b/"));
+    assert!(joins(RFC_BASE, b"../", b"http://a/b/"));
+    assert!(joins(RFC_BASE, b"../g", b"http://a/b/g"));
+    assert!(joins(RFC_BASE, b"../..", b"http://a/"));
+    assert!(joins(RFC_BASE, b"../../", b"http://a/"));
+    assert!(joins(RFC_BASE, b"../../g", b"http://a/g"));
+}
+
+/// RFC 3986 section 5.4.2, the abnormal examples.
+#[test]
+#[partial]
+fn rfc3986_abnormal() {
+    assert!(joins(RFC_BASE, b"../../../g", b"http://a/g"));
+    assert!(joins(RFC_BASE, b"../../../../g", b"http://a/g"));
+    assert!(joins(RFC_BASE, b"/./g", b"http://a/g"));
+    assert!(joins(RFC_BASE, b"/../g", b"http://a/g"));
+    assert!(joins(RFC_BASE, b"g.", b"http://a/b/c/g."));
+    assert!(joins(RFC_BASE, b".g", b"http://a/b/c/.g"));
+    assert!(joins(RFC_BASE, b"g..", b"http://a/b/c/g.."));
+    assert!(joins(RFC_BASE, b"..g", b"http://a/b/c/..g"));
+    assert!(joins(RFC_BASE, b"./../g", b"http://a/b/g"));
+    assert!(joins(RFC_BASE, b"./g/.", b"http://a/b/c/g/"));
+    assert!(joins(RFC_BASE, b"g/./h", b"http://a/b/c/g/h"));
+    assert!(joins(RFC_BASE, b"g/../h", b"http://a/b/c/h"));
+    assert!(joins(RFC_BASE, b"g;x=1/./y", b"http://a/b/c/g;x=1/y"));
+    assert!(joins(RFC_BASE, b"g;x=1/../y", b"http://a/b/c/y"));
+    assert!(joins(RFC_BASE, b"g?y/./x", b"http://a/b/c/g?y/./x"));
+    assert!(joins(RFC_BASE, b"g?y/../x", b"http://a/b/c/g?y/../x"));
+    assert!(joins(RFC_BASE, b"http:g", b"http:g"));
+}
+
+/// Other bases: with a port, with no path, `https:`, and bases that are not web addresses.
+#[test]
+#[partial]
+fn other_bases() {
+    assert!(joins(b"http://10.0.2.2:8092/docs/a.doc", b"b.doc", b"http://10.0.2.2:8092/docs/b.doc"));
+    assert!(joins(b"http://10.0.2.2:8092/docs/a.doc", b"/top.doc", b"http://10.0.2.2:8092/top.doc"));
+    assert!(joins(b"http://h:1", b"g", b"http://h:1/g"));
+    assert!(joins(b"http://h:1", b"", b"http://h:1/"));
+    assert!(joins(b"http://h?q", b"g", b"http://h/g"));
+    assert!(joins(b"https://h/a/b", b"../c", b"https://h/c"));
+    assert!(joins(b"https://h/a/b", b"//k/x", b"https://k/x"));
+    assert!(joins(b"about:home", b"about:help", b"about:help"));
+    assert!(joins(b"about:home", b"x.doc", b"x.doc"));
+    assert!(joins(b"store:00", b"http://h/", b"http://h/"));
+    assert!(same(remove_dots(b"/a/b/../../../c/./d/").as_slice(), b"/c/d/"));
+    assert!(same(remove_dots(b"/").as_slice(), b"/"));
+    assert!(same(remove_dots(b"//x").as_slice(), b"//x"));
+    assert!(has_scheme(b"store:12"));
+    assert!(has_scheme(b"a+b-c.d:x"));
+    assert!(!has_scheme(b"1a:x"));
+    assert!(!has_scheme(b"a/b:c"));
+    assert!(!has_scheme(b"abc"));
+}
+
+#[partial]
+fn kind_number(k: Kind) -> u8 {
+    match k {
+        Kind::About => 1,
+        Kind::Store => 2,
+        Kind::Web => 3,
+        Kind::Https => 4,
+        Kind::Unknown => 5,
+    }
+}
 
 #[test]
 #[partial]
-fn resolves() {
-    assert!(resolve(b"http://a/b/c/d;p?q", b"g").as_slice() == b"http://a/b/c/g");
+fn classifies() {
+    assert!(kind_number(classify(b"about:home")) == 1);
+    assert!(kind_number(classify(b"store:ab")) == 2);
+    assert!(kind_number(classify(b"http://h/")) == 3);
+    assert!(kind_number(classify(b"https://h/")) == 4);
+    assert!(kind_number(classify(b"gopher://h/")) == 5);
+    assert!(kind_number(classify(b"x.doc")) == 5);
+}
+
+#[partial]
+fn header(name: &[u8], value: &[u8]) -> Header {
+    Header { name: bytes(name), value: bytes(value) }
+}
+
+#[test]
+#[partial]
+fn renders() {
+    assert!(same(media(b" Text/X-Doc ; charset=utf-8").as_slice(), b"text/x-doc"));
+    let doc = b"# T\n\n=> a.doc A\n";
+    assert!(same(render(b"text/x-doc; charset=utf-8", doc, b"http://h/x").as_slice(), doc));
+    assert!(same(render(b"text/plain", doc, b"http://h/x.doc?q#f").as_slice(), doc));
+    assert!(same(render(b"", doc, b"http://h/x.doc").as_slice(), doc));
+    assert!(same(render(b"text/plain", b"a\r\n```x\tb\n`", b"http://h/x.txt").as_slice(),
+        b"```\na\n ```x    b\n `\n```\n"));
+    assert!(same(render(b"", b"plain", b"http://h/").as_slice(), b"```\nplain\n```\n"));
+    assert!(same(render(b"image/png", b"\x89PNG", b"http://h/p.png").as_slice(),
+        b"# This page can't be shown\n\nIt was sent as image/png, which is not text.\n"));
+    assert!(same(pre(b"").as_slice(), b"```\n\n```\n"));
+    let mut headers = Vec::new();
+    headers.push(header(b"Server", b"x"));
+    headers.push(header(b"CONTENT-TYPE", b"text/x-doc"));
+    headers.push(header(b"content-type", b"text/plain"));
+    assert!(same(content_type(headers.as_slice()).as_slice(), b"text/x-doc"));
+    let missing = HttpResponse { status: 404, headers, body: bytes(b"# Gone\n") };
+    assert!(same(shown_for(b"http://h/x", &missing).as_slice(), b"# HTTP 404\n\n# Gone\n"));
+    let ok = HttpResponse { status: 200, headers: Vec::new(), body: bytes(b"hi") };
+    assert!(same(shown_for(b"http://h/x.doc", &ok).as_slice(), b"hi"));
+}
+
+#[test]
+#[partial]
+fn store_hashes() {
+    let mut store = Store::new();
+    let h = store.put(b"object");
+    let mut t = bytes(b"store:");
+    for &b in h.as_slice() {
+        let hi = b / 16;
+        let lo = b % 16;
+        t.push(if hi < 10 { 48 + hi } else { 87 + hi });
+        t.push(if lo < 10 { 48 + lo } else { 87 + lo });
+    }
+    match pages::store_hash(t.as_slice()) {
+        Some(found) => assert!(same(found.as_slice(), h.as_slice())),
+        None => assert!(false),
+    }
+    assert!(pages::store_hash(b"store:00").is_none());
+}
+
+#[partial]
+fn params() -> Params {
+    Params { resolver: [10, 0, 2, 3], dns_port: 5353, cap: 100000, deadline: 50, retry: 2, tries: 3, seed: 7 }
+}
+
+#[partial]
+fn progress(p: Progress) -> u8 {
+    match p {
+        Progress::Idle => 0,
+        Progress::Working => 1,
+        Progress::Shown => 2,
+        Progress::Failed => 3,
+    }
+}
+
+/// The browser at an http page follows a relative link: the session fetches the resolved
+/// address through a real stack, and shows the response under it; back returns.
+#[test]
+#[partial]
+fn follows_a_relative_link() {
+    let page = b"# Start\n\n=> next.doc Next\n=> https://h/s Secure\n=> about:help Help\n";
+    let browser = Browser::new(bytes(b"http://10.0.2.2:8092/d/start.doc"), bytes(page));
+    let mut s = Session::new(browser, params());
+    let store = Store::new();
+    let o = s.input(Input::Key(b'n'), &store);
+    assert!(o.redraw && !o.quit);
+    let o = s.input(Input::Key(10), &store);
+    assert!(o.redraw);
+    match &s.load {
+        Some(l) => {
+            assert!(same(l.asked.as_slice(), b"next.doc"));
+            assert!(same(l.url.as_slice(), b"http://10.0.2.2:8092/d/next.doc"));
+            assert!(same(l.fetch.url.as_slice(), b"http://10.0.2.2:8092/d/next.doc"));
+        }
+        None => assert!(false),
+    }
+    let cfg = Config {
+        me: Identity { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], ip: [10, 0, 2, 15] },
+        gateway: [10, 0, 2, 2],
+        netmask: [255, 255, 255, 0],
+    };
+    let mut st = Stack::new(cfg, 1);
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    assert!(progress(s.fetch_step(&mut st, Event::Start, &mut frames, &mut told)) == 1);
+    let mut slot = 99;
+    for o in told.as_slice() {
+        match o {
+            Output::Opened(k) => slot = *k,
+            _ => {}
+        }
+    }
+    assert!(slot < 8);
+    let mut told2 = Vec::new();
+    for o in told {
+        assert!(progress(s.fetch_step(&mut st, Event::Out(o), &mut frames, &mut told2)) == 1);
+    }
+    assert!(progress(s.fetch_step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told2)) == 1);
+    // The page is still the start page while the fetch goes on.
+    assert!(same(s.browser.target(), b"http://10.0.2.2:8092/d/start.doc"));
+    let reply = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\n# Next\n\nok\n";
+    assert!(progress(s.fetch_step(&mut st, Event::Out(Output::Data(slot, bytes(reply))), &mut frames, &mut told2)) == 2);
+    assert!(s.load.is_none());
+    assert!(same(s.browser.target(), b"http://10.0.2.2:8092/d/next.doc"));
+    assert!(same(s.browser.line_bytes(0).as_slice(), b"Next"));
+    assert!(s.browser.depth() == 1);
+    // https: is answered at once with a page saying it is not supported.
+    let _ = s.input(Input::Key(b'b'), &store);
+    assert!(same(s.browser.target(), b"http://10.0.2.2:8092/d/start.doc"));
+    let _ = s.input(Input::Key(b'n'), &store);
+    let _ = s.input(Input::Key(10), &store);
+    assert!(s.load.is_none());
+    assert!(same(s.browser.target(), b"https://h/s"));
+    assert!(same(s.browser.line_bytes(0).as_slice(), b"https is not supported yet"));
+    // An about: page, and cancelling a load.
+    let _ = s.input(Input::Key(b'b'), &store);
+    let _ = s.input(Input::Key(b'p'), &store);
+    let _ = s.input(Input::Key(10), &store);
+    assert!(s.load.is_some());
+    let dropped = s.cancel();
+    assert!(dropped.is_some() && s.load.is_none() && s.browser.pending().is_none());
+    let _ = s.input(Input::Key(b'n'), &store);
+    let _ = s.input(Input::Key(b'n'), &store);
+    let _ = s.input(Input::Key(10), &store);
+    assert!(same(s.browser.target(), b"about:help"));
 }
