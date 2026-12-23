@@ -340,3 +340,19 @@ From `image` on the display:
   `pow(em, d, n)` reduces it, and the test checks garbage, not the property its name says.
 - Mutating `!= 0xbc` to `!= 0xbd` changes the generated goal names (`…-em-ne188`), so the build fails
   for the wrong reason. Pick mutations that keep the names, such as reading the wrong index.
+- (p256) Field elements as 5 × 52-bit limbs in `u128` with a `mac(acc, x, y)` helper whose contract
+  bounds `acc + x*y`: the default tactic then proves every overflow goal of a schoolbook/Montgomery
+  product, and the final equation goes through one `omega only (…)` over the per-step facts.
+- (p256) To avoid primality proofs, define inverses in the spec as `a^(p-2) % p` and compute them the
+  same way; affine formulas then match the spec with no field-theory lemma, and the default tactic
+  proves `double`/`chord`/`point_add` (every exceptional case) from the field clauses.
+- (p256) A byte loop with `for` leaves iterator facts opaque to overflow goals; an index `while` loop
+  with invariant `acc ≡ be_num (take i b)` and `acc < 2^(8*i)` works. Slices `&b[s..e]` come back as
+  `picks`, i.e. `drop s (take e b)`: use `drop-take`, `take_of_length-le`, `length-take_of_le`.
+- (p256) For an `Option`-returning parser, state the result as a relation `IntIs : Option impl →
+  Option spec → Type` defined by cases (⊤/⊥ off the diagonal), plus `*-none`, `*-some` and inversion
+  lemmas `*-some-inv` returning a Σ; callers then `subst` the `match` fact into the callee's
+  `ensures`. Prove the spec's shape once (`rw (a, b, c) refl` over the `&&` conditions).
+- (p256) `rw e refl` needs a determined goal: inside `subst … (sym (f ∙ rw z refl))` bind it first
+  with `let fin : T = rw z refl in`. `omega` reads only (in)equalities between numbers, so pass
+  `ap length body ∙ lb`, not a list equation.
