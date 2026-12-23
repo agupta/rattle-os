@@ -1,0 +1,192 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! One retrieval of an `http://host[:port]/path` URL over `stack::Stack`: resolve the host (a
+//! dotted quad skips DNS; otherwise an A query over UDP to the configured resolver, retried on
+//! ticks), connect, send `wire::write_request`, feed `wire::ResponseParser`, and finish on
+//! completion or close, following up to 5 redirects. Pure: `Fetch::step` takes one event, steps
+//! the stack on the inputs the spec machine (`specs/Machine.antt`) asks for, and says how the
+//! fetch stands. No I/O.
+
+pub mod quad;
+pub mod machine;
+
+#[cfg(test)]
+mod tests;
+
+use stack::{Input, Output, Stack};
+use std::mem;
+use wire::{HttpError, HttpResponse, ResponseParser};
+
+/// What the dotted-quad reader (`quad::literal`) has seen: the parts before the last dot (`n` of them, 0 to 3), the current
+/// part's value and digit count, and whether everything so far was well formed.
+#[derive(Clone, Copy)]
+pub struct Quad {
+    pub p0: u8,
+    pub p1: u8,
+    pub p2: u8,
+    pub n: u8,
+    pub cur: u16,
+    pub digits: u8,
+    pub ok: bool,
+}
+
+/// The phases of a fetch (`Fetch::phase`).
+pub const IDLE: u8 = 0;
+pub const RESOLVING: u8 = 1;
+pub const CONNECTING: u8 = 2;
+pub const OPENING: u8 = 3;
+pub const RECEIVING: u8 = 4;
+pub const OVER: u8 = 5;
+
+/// How many redirects a fetch follows.
+pub const MAX_HOPS: u32 = 5;
+
+/// The fetch's parameters: the DNS resolver's address and the local UDP port its answers come
+/// to, the largest body accepted, the deadline in ticks (counted from `Start`, across
+/// redirects), how many ticks to wait for a DNS answer before asking again, how many times to
+/// ask, and the first query id (each query uses the next one).
+#[derive(Clone, Copy)]
+pub struct Params {
+    pub resolver: [u8; 4],
+    pub dns_port: u16,
+    pub cap: usize,
+    pub deadline: u32,
+    pub retry: u32,
+    pub tries: u32,
+    pub seed: u16,
+}
+
+/// Why a fetch failed.
+#[derive(Clone, Copy)]
+pub enum Error {
+    /// The URL (or a redirect's `Location`) is not an `http://` or `https://` URL `wire` parses,
+    /// or no request can be written for it.
+    BadUrl,
+    /// An `https:` URL: TLS is not implemented yet.
+    Https,
+    /// The host is not a name a DNS query can carry (`wire::query` refused it).
+    BadName,
+    /// The resolver answered with an error code, or with no A record.
+    NoAddress,
+    /// The resolver did not answer, after `tries` queries.
+    DnsTimeout,
+    /// The stack had no free connection slot.
+    NoSlot,
+    /// The connection was refused, reset or closed before it was established.
+    Refused,
+    /// The connection was reset (or ended) while the response was being read.
+    Reset,
+    /// The response is not HTTP/1.x as `wire` reads it, or it ended early.
+    Http(HttpError),
+    /// The body is larger than the cap.
+    BodyTooLarge,
+    /// More than `MAX_HOPS` redirects.
+    TooManyRedirects,
+    /// The deadline passed.
+    Timeout,
+}
+
+/// What `Fetch::step` reacts to: the start, a tick of the clock, or an output of the stack.
+#[derive(Drop)]
+pub enum Event {
+    Start,
+    Tick,
+    Out(Output),
+}
+
+/// How the fetch stands after a step: still working; done, with the response (once); failed,
+/// with the reason (once); or already over before the step.
+#[derive(Drop)]
+pub enum Status {
+    Pending,
+    Done(HttpResponse),
+    Failed(Error),
+    Over,
+}
+
+/// One fetch. `url` is the text of the URL being fetched (the start URL, then each redirect's
+/// `Location`); `host`, `port` and `path` are its parts once parsed. `addr` is the address
+/// connected to, `id` the id of the last DNS query, `slot` the stack's connection slot,
+/// `ticks` the ticks since `Start`, `waited` the ticks since the last query, `tries` the
+/// queries sent for this name, `hops` the redirects followed. `todo` and `status` are what the
+/// current step has decided: the inputs for the stack and how the fetch stands.
+#[derive(Drop)]
+pub struct Fetch {
+    pub params: Params,
+    pub url: Vec<u8>,
+    pub phase: u8,
+    pub host: Vec<u8>,
+    pub port: u16,
+    pub path: Vec<u8>,
+    pub addr: [u8; 4],
+    pub id: u16,
+    pub slot: usize,
+    pub ticks: u32,
+    pub waited: u32,
+    pub tries: u32,
+    pub hops: u32,
+    pub parser: ResponseParser,
+    pub todo: Vec<Input>,
+    pub status: Status,
+}
+
+/// Steps the stack on each input in turn, appending its frames to `frames` and what it tells to
+/// `told`.
+fn run(stack: &mut Stack, ins: Vec<Input>, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>)
+    ensures { specs.Ran stack.old ins frames.old told.old stack.new frames.new told.new }
+{
+    for i in ins {
+        let mut outs = stack.step(i, frames);
+        told.append(&mut outs);
+    }
+}
+
+impl Fetch {
+    /// A fetch of the URL `url` that has not started.
+    pub fn new(url: &[u8], params: Params) -> Fetch
+        ensures { result ≡ specs.fresh url.now params }
+    {
+        Fetch {
+            params,
+            url: wire::bytes::copy(url),
+            phase: 0,
+            host: Vec::new(),
+            port: 80,
+            path: Vec::new(),
+            addr: [0u8; 4],
+            id: params.seed,
+            slot: 0,
+            ticks: 0,
+            waited: 0,
+            tries: 0,
+            hops: 0,
+            parser: ResponseParser::new(),
+            todo: Vec::new(),
+            status: Status::Pending,
+        }
+    }
+
+    /// One event. The machine decides (`specs.react`); the stack is then stepped on exactly the
+    /// inputs it decided, in order, with `frames` taking the frames to send and `told` what the
+    /// stack tells. The caller must give every output in `told` back as an `Event::Out`, in
+    /// order, as for the outputs of its own steps of the stack.
+    pub fn step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Status
+        // The machine: the new fetch and the status are the spec's.
+        ensures value {
+            (self.new ≡ specs.settled (specs.react self.old ev)) × (result ≡ (specs.react self.old ev).status)
+        }
+        // The stack was stepped on exactly the inputs the machine decided, in order, each step
+        // as `Stack::step` promises (`Stepped`); `told` gained exactly what those steps told.
+        ensures stack {
+            specs.Ran stack.old (specs.react self.old ev).todo frames.old told.old stack.new frames.new told.new
+        }
+    {
+        self.prepare();
+        self.act(ev);
+        let ins = mem::replace(&mut self.todo, Vec::new());
+        let status = mem::replace(&mut self.status, Status::Pending);
+        run(stack, ins, frames, told);
+        status
+    }
+}

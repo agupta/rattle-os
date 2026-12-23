@@ -1,0 +1,430 @@
+//! Tests of the fetch machine. Most drive `Fetch::act` and look at the inputs it decides
+//! (`todo`) and its status; `literal_fetch_through_stack` drives `Fetch::step` against a real
+//! `Stack`, with the peer's side of the connection given by hand as stack outputs. They run, and
+//! are proved safe, but their assertions are only checked when they run.
+
+use crate::{quad, Error, Event, Fetch, Params, Status};
+use net::Identity;
+use stack::{Config, Input, Output, Stack};
+use tcp::State;
+
+const RESOLVER: [u8; 4] = [10, 0, 2, 3];
+const DNS_PORT: u16 = 5353;
+
+#[partial]
+fn params() -> Params {
+    Params { resolver: RESOLVER, dns_port: DNS_PORT, cap: 100000, deadline: 50, retry: 2, tries: 3, seed: 7 }
+}
+
+#[partial]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[partial]
+fn bytes(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+/// What kind of input, as a number: 1 Connect, 2 Write, 3 Shutdown, 4 Bind, 5 UdpSend, 0 else.
+#[partial]
+fn kind(i: &Input) -> u8 {
+    match i {
+        Input::Connect(_, _) => 1,
+        Input::Write(_, _) => 2,
+        Input::Shutdown(_) => 3,
+        Input::Bind(_) => 4,
+        Input::UdpSend(_, _, _, _) => 5,
+        _ => 0,
+    }
+}
+
+/// The input decided at index i.
+#[partial]
+fn nth(f: &Fetch, i: usize) -> Option<&Input> {
+    if i < f.todo.len() {
+        return Some(&f.todo[i]);
+    }
+    None
+}
+
+/// The kinds of the inputs decided so far.
+#[partial]
+fn kinds(f: &Fetch) -> Vec<u8> {
+    let mut v = Vec::new();
+    for i in f.todo.as_slice() {
+        v.push(kind(i));
+    }
+    v
+}
+
+/// The status as a number: 0 Pending, 1 Done, 2 Failed, 3 Over.
+#[partial]
+fn status_kind(s: &Status) -> u8 {
+    match s {
+        Status::Pending => 0,
+        Status::Done(_) => 1,
+        Status::Failed(_) => 2,
+        Status::Over => 3,
+    }
+}
+
+/// The error as a number, 0 if the fetch has not failed.
+#[partial]
+fn error_kind(s: &Status) -> u8 {
+    match s {
+        Status::Failed(e) => match e {
+            Error::BadUrl => 1,
+            Error::Https => 2,
+            Error::BadName => 3,
+            Error::NoAddress => 4,
+            Error::DnsTimeout => 5,
+            Error::NoSlot => 6,
+            Error::Refused => 7,
+            Error::Reset => 8,
+            Error::Http(_) => 9,
+            Error::BodyTooLarge => 10,
+            Error::TooManyRedirects => 11,
+            Error::Timeout => 12,
+        },
+        _ => 0,
+    }
+}
+
+/// One event through the machine alone, starting from a clean `todo`.
+#[partial]
+fn act(f: &mut Fetch, ev: Event) {
+    f.prepare();
+    f.act(ev);
+}
+
+/// A fetch of `url` that has been told it holds slot 3 and is established, so that it has written
+/// its request.
+#[partial]
+fn established(url: &[u8], p: Params) -> Fetch {
+    let mut f = Fetch::new(url, p);
+    act(&mut f, Event::Start);
+    act(&mut f, Event::Out(Output::Opened(3)));
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    f
+}
+
+#[test]
+#[partial]
+fn dotted_quads() {
+    match quad::literal(b"10.0.2.2") {
+        Some(a) => assert!(same(&a, &[10, 0, 2, 2])),
+        None => assert!(false),
+    }
+    match quad::literal(b"255.0.100.9") {
+        Some(a) => assert!(same(&a, &[255, 0, 100, 9])),
+        None => assert!(false),
+    }
+    assert!(quad::literal(b"1.2.3").is_none());
+    assert!(quad::literal(b"1.2.3.4.5").is_none());
+    assert!(quad::literal(b"256.1.1.1").is_none());
+    assert!(quad::literal(b"1.2.3.256").is_none());
+    assert!(quad::literal(b"1..2.3").is_none());
+    assert!(quad::literal(b"1.2.3.").is_none());
+    assert!(quad::literal(b".1.2.3").is_none());
+    assert!(quad::literal(b"0001.1.1.1").is_none());
+    assert!(quad::literal(b"example.com").is_none());
+    assert!(quad::literal(b"1.2.3.4a").is_none());
+    assert!(quad::literal(b"").is_none());
+}
+
+#[test]
+#[partial]
+fn literal_request_and_response() {
+    let mut f = Fetch::new(b"http://10.0.2.2:8089/small", params());
+    act(&mut f, Event::Start);
+    assert!(f.phase == 2);
+    assert!(same(&kinds(&f), &[1]));
+    match nth(&f, 0) {
+        Some(Input::Connect(a, port)) => {
+            assert!(same(a, &[10, 0, 2, 2]));
+            assert!(*port == 8089);
+        }
+        _ => assert!(false),
+    }
+    // Outputs about another slot, or before the connection is known, change nothing.
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    assert!(f.phase == 2);
+    act(&mut f, Event::Out(Output::Opened(3)));
+    assert!(f.phase == 3);
+    act(&mut f, Event::Out(Output::Status(4, State::Established)));
+    assert!(f.phase == 3);
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    assert!(f.phase == 4);
+    assert!(same(&kinds(&f), &[2]));
+    match nth(&f, 0) {
+        Some(Input::Write(k, r)) => {
+            assert!(*k == 3);
+            assert!(same(r, b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n"));
+        }
+        _ => assert!(false),
+    }
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 200 OK\r\nContent-Le"))));
+    assert!(status_kind(&f.status) == 0);
+    act(&mut f, Event::Out(Output::Data(5, bytes(b"garbage on another slot"))));
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"ngth: 5\r\n\r\nhel"))));
+    assert!(status_kind(&f.status) == 0);
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"lo"))));
+    assert!(f.phase == 5);
+    assert!(same(&kinds(&f), &[3]));
+    match &f.status {
+        Status::Done(r) => {
+            assert!(r.status == 200);
+            assert!(same(&r.body, b"hello"));
+        }
+        _ => assert!(false),
+    }
+    // Once over, the fetch says so and does nothing.
+    act(&mut f, Event::Tick);
+    assert!(status_kind(&f.status) == 3);
+    assert!(f.todo.len() == 0);
+}
+
+#[test]
+#[partial]
+fn chunked_and_close_delimited() {
+    let mut f = established(b"http://10.0.2.2/c", params());
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"))));
+    assert!(status_kind(&f.status) == 0);
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"2\r\nde\r\n0\r\n\r\n"))));
+    match &f.status {
+        Status::Done(r) => assert!(same(&r.body, b"abcde")),
+        _ => assert!(false),
+    }
+    let mut g = established(b"http://10.0.2.2/c", params());
+    act(&mut g, Event::Out(Output::Data(3, bytes(b"HTTP/1.0 200 OK\r\n\r\nuntil close"))));
+    assert!(status_kind(&g.status) == 0);
+    act(&mut g, Event::Out(Output::Status(3, State::CloseWait)));
+    assert!(same(&kinds(&g), &[3]));
+    match &g.status {
+        Status::Done(r) => assert!(same(&r.body, b"until close")),
+        _ => assert!(false),
+    }
+    // A Content-Length response cut short by the peer's FIN is truncated.
+    let mut h = established(b"http://10.0.2.2/c", params());
+    act(&mut h, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"))));
+    act(&mut h, Event::Out(Output::Status(3, State::CloseWait)));
+    assert!(error_kind(&h.status) == 9);
+    // A reset while reading.
+    let mut r = established(b"http://10.0.2.2/c", params());
+    act(&mut r, Event::Out(Output::Status(3, State::Ended)));
+    assert!(error_kind(&r.status) == 8);
+    assert!(r.todo.len() == 0);
+}
+
+#[test]
+#[partial]
+fn body_cap() {
+    let mut p = params();
+    p.cap = 10;
+    let mut f = established(b"http://10.0.2.2/big", p);
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n0123456789"))));
+    assert!(status_kind(&f.status) == 0);
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"0"))));
+    assert!(error_kind(&f.status) == 10);
+    assert!(same(&kinds(&f), &[3]));
+    let mut g = established(b"http://10.0.2.2/big", p);
+    act(&mut g, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789"))));
+    assert!(status_kind(&g.status) == 1);
+}
+
+#[test]
+#[partial]
+fn redirects() {
+    let mut f = established(b"http://10.0.2.2/a", params());
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 302 Found\r\nlocation: http://10.0.2.9:81/b\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(status_kind(&f.status) == 0);
+    assert!(f.hops == 1);
+    assert!(f.phase == 2);
+    assert!(same(&kinds(&f), &[3, 1]));
+    match nth(&f, 1) {
+        Some(Input::Connect(a, port)) => {
+            assert!(same(a, &[10, 0, 2, 9]));
+            assert!(*port == 81);
+        }
+        _ => assert!(false),
+    }
+    assert!(same(&f.path, b"/b"));
+    // A sixth redirect is one too many.
+    let mut n = 0;
+    while n < 5 {
+        act(&mut f, Event::Out(Output::Opened(3)));
+        act(&mut f, Event::Out(Output::Status(3, State::Established)));
+        act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 301 Moved\r\nLocation: http://10.0.2.9/b\r\nContent-Length: 0\r\n\r\n"))));
+        n += 1;
+    }
+    assert!(f.hops == 5);
+    assert!(error_kind(&f.status) == 11);
+    // A redirect to https: is not followed; one without Location is the answer.
+    let mut g = established(b"http://10.0.2.2/a", params());
+    act(&mut g, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 301 Moved\r\nLocation: https://example.com/\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(error_kind(&g.status) == 2);
+    let mut h = established(b"http://10.0.2.2/a", params());
+    act(&mut h, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 301 Moved\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(status_kind(&h.status) == 1);
+}
+
+/// A DNS response with id `id` to an A query for `www.example.test`, with one answer.
+#[partial]
+fn dns_answer(id: u16, rcode: u8, name: &[u8]) -> Vec<u8> {
+    let mut m = Vec::new();
+    m.push((id >> 8) as u8);
+    m.push((id & 255) as u8);
+    m.push(0x81);
+    m.push(0x80 | (rcode & 15));
+    m.extend_from_bytes(&[0, 1, 0, 1, 0, 0, 0, 0]);
+    m.extend_from_bytes(name);
+    m.extend_from_bytes(&[0, 1, 0, 1]);
+    m.extend_from_bytes(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+    m
+}
+
+const WWW: &[u8] = b"\x03www\x07example\x04test\x00";
+const WXW: &[u8] = b"\x03wxw\x07example\x04test\x00";
+
+#[test]
+#[partial]
+fn resolving() {
+    let mut f = Fetch::new(b"http://www.example.test/x", params());
+    act(&mut f, Event::Start);
+    assert!(f.phase == 1);
+    assert!(f.id == 8);
+    assert!(same(&kinds(&f), &[4, 5]));
+    match nth(&f, 1) {
+        Some(Input::UdpSend(sp, ip, dp, q)) => {
+            assert!(*sp == DNS_PORT && *dp == 53);
+            assert!(same(ip, &RESOLVER));
+            match wire::query(8, b"www.example.test") {
+                Some(want) => assert!(same(q, &want)),
+                None => assert!(false),
+            }
+        }
+        _ => assert!(false),
+    }
+    // Not the answer: the wrong port, the wrong id, the wrong question, garbage.
+    act(&mut f, Event::Out(Output::Udp(RESOLVER, 53, 1234, dns_answer(8, 0, WWW))));
+    act(&mut f, Event::Out(Output::Udp(RESOLVER, 53, DNS_PORT, dns_answer(9, 0, WWW))));
+    act(&mut f, Event::Out(Output::Udp(RESOLVER, 53, DNS_PORT, dns_answer(8, 0, WXW))));
+    act(&mut f, Event::Out(Output::Udp(RESOLVER, 53, DNS_PORT, bytes(b"nonsense"))));
+    assert!(f.phase == 1);
+    assert!(f.todo.len() == 0);
+    act(&mut f, Event::Out(Output::Udp(RESOLVER, 53, DNS_PORT, dns_answer(8, 0, WWW))));
+    assert!(f.phase == 2);
+    assert!(same(&kinds(&f), &[1]));
+    match nth(&f, 0) {
+        Some(Input::Connect(a, port)) => {
+            assert!(same(a, &[1, 2, 3, 4]));
+            assert!(*port == 80);
+        }
+        _ => assert!(false),
+    }
+    // NXDOMAIN.
+    let mut g = Fetch::new(b"http://www.example.test/x", params());
+    act(&mut g, Event::Start);
+    act(&mut g, Event::Out(Output::Udp(RESOLVER, 53, DNS_PORT, dns_answer(8, 3, WWW))));
+    assert!(error_kind(&g.status) == 4);
+}
+
+#[test]
+#[partial]
+fn retries_and_deadline() {
+    // retry 2, tries 3: queries at ticks 0, 2 and 4; failure at tick 6.
+    let mut f = Fetch::new(b"http://www.example.test/x", params());
+    act(&mut f, Event::Start);
+    act(&mut f, Event::Tick);
+    assert!(f.todo.len() == 0);
+    act(&mut f, Event::Tick);
+    assert!(same(&kinds(&f), &[5]));
+    act(&mut f, Event::Tick);
+    act(&mut f, Event::Tick);
+    assert!(same(&kinds(&f), &[5]));
+    assert!(f.tries == 3);
+    act(&mut f, Event::Tick);
+    assert!(status_kind(&f.status) == 0);
+    act(&mut f, Event::Tick);
+    assert!(error_kind(&f.status) == 5);
+    // The deadline: the 4th tick fails a fetch whose deadline is 4.
+    let mut p = params();
+    p.deadline = 4;
+    let mut g = established(b"http://10.0.2.2/slow", p);
+    act(&mut g, Event::Tick);
+    act(&mut g, Event::Tick);
+    act(&mut g, Event::Tick);
+    assert!(status_kind(&g.status) == 0);
+    act(&mut g, Event::Tick);
+    assert!(error_kind(&g.status) == 12);
+    assert!(same(&kinds(&g), &[3]));
+}
+
+#[test]
+#[partial]
+fn refused_urls() {
+    let mut f = Fetch::new(b"https://example.com/", params());
+    act(&mut f, Event::Start);
+    assert!(error_kind(&f.status) == 2);
+    let mut g = Fetch::new(b"ftp://example.com/", params());
+    act(&mut g, Event::Start);
+    assert!(error_kind(&g.status) == 1);
+    let mut h = Fetch::new(b"http://a..b/", params());
+    act(&mut h, Event::Start);
+    assert!(error_kind(&h.status) == 3);
+    let mut r = Fetch::new(b"http://10.0.2.2/", params());
+    act(&mut r, Event::Start);
+    act(&mut r, Event::Out(Output::Full));
+    assert!(error_kind(&r.status) == 6);
+    let mut s = Fetch::new(b"http://10.0.2.2/", params());
+    act(&mut s, Event::Start);
+    act(&mut s, Event::Out(Output::Opened(1)));
+    act(&mut s, Event::Out(Output::Status(1, State::Ended)));
+    assert!(error_kind(&s.status) == 7);
+}
+
+#[test]
+#[partial]
+fn literal_fetch_through_stack() {
+    let cfg = Config {
+        me: Identity { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], ip: [10, 0, 2, 15] },
+        gateway: [10, 0, 2, 2],
+        netmask: [255, 255, 255, 0],
+    };
+    let mut st = Stack::new(cfg, 1);
+    let mut f = Fetch::new(b"http://10.0.2.2:8089/x", params());
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    let s = f.step(&mut st, Event::Start, &mut frames, &mut told);
+    assert!(status_kind(&s) == 0);
+    // The stack opened a slot and asked ARP for the server.
+    assert!(frames.len() == 1);
+    let mut slot = 99;
+    for o in told.as_slice() {
+        match o {
+            Output::Opened(k) => slot = *k,
+            _ => {}
+        }
+    }
+    assert!(slot < 8);
+    let mut told2 = Vec::new();
+    for o in told {
+        let s = f.step(&mut st, Event::Out(o), &mut frames, &mut told2);
+        assert!(status_kind(&s) == 0);
+    }
+    assert!(f.phase == 3);
+    assert!(f.slot == slot);
+    let s = f.step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told2);
+    assert!(status_kind(&s) == 0);
+    assert!(f.phase == 4);
+    let s = f.step(&mut st, Event::Out(Output::Data(slot, bytes(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\nok"))), &mut frames, &mut told2);
+    match s {
+        Status::Done(r) => assert!(same(&r.body, b"ok")),
+        _ => assert!(false),
+    }
+    let s = f.step(&mut st, Event::Tick, &mut frames, &mut told2);
+    assert!(status_kind(&s) == 3);
+}
