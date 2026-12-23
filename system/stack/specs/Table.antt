@@ -1,0 +1,112 @@
+-- The connection table: which slot a segment names, and one connection's step.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.net.specs.Respond use same
+from Rattle.tcp.types use
+    TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
+    CloseWait, Closing, LastAck, TimeWait, Ended, Event, Conn
+from Rattle.tcp.specs.Conn use step
+from Rattle.stack.types use Slot, Output, Opened, Full, Data, Status, Udp
+
+abbrev pub state_code : State → ℕ
+state_code Closed = 0
+state_code Listening = 1
+state_code SynSent = 2
+state_code SynRcvd = 3
+state_code Established = 4
+state_code FinWait1 = 5
+state_code FinWait2 = 6
+state_code CloseWait = 7
+state_code Closing = 8
+state_code LastAck = 9
+state_code TimeWait = 10
+state_code Ended = 11
+
+-- Slot `s` holds the connection of a segment `h` from `src` to us: it is in use, and its peer's
+-- address, the peer's port and our port are the segment's source address, source port and
+-- destination port. (Our address is checked when the frame is classified.)
+abbrev pub names : Slot → List ℕ → TcpHeader → Bool
+names s src h =
+    ((s.used && same s.remote_ip src) && eqb s.conn.tcb.remote_port h.src_port) && eqb s.conn.tcb.local_port h.dst_port
+
+-- The index of the first slot, from index k on, that the segment names.
+abbrev pub find_from : List Slot → List ℕ → TcpHeader → ℕ → Option ℕ
+find_from [] _ _ _ = None
+find_from (s ∷ rest) src h k = cond (names s src h) (Some k) (find_from rest src h (suc k))
+
+abbrev pub find : List Slot → List ℕ → TcpHeader → Option ℕ
+find slots src h = find_from slots src h 0
+
+-- A slot may take a new connection if it is unused or its connection is over.
+abbrev pub free : Slot → Bool
+free s = not s.used || eqb (state_code s.conn.tcb.state) 11
+
+abbrev pub free_from : List Slot → ℕ → Option ℕ
+free_from [] _ = None
+free_from (s ∷ rest) k = cond (free s) (Some k) (free_from rest (suc k))
+
+abbrev pub first_free : List Slot → Option ℕ
+first_free slots = free_from slots 0
+
+-- ---- One connection's step
+
+-- The slot after its connection is given `ev`, if there is an event and the slot is in use: the
+-- connection is exactly tcp's spec step (`Rattle.tcp.specs.Conn.step`) of the old one.
+abbrev pub moved : Option Event → Slot → Slot
+moved None s = s
+moved (Some ev) s =
+    cond s.used
+        (record s { conn = record { tcb = (step s.conn.tcb s.conn.buf ev).0; buf = (step s.conn.tcb s.conn.buf ev).1 } })
+        s
+
+-- The bytes that step delivers.
+abbrev pub got : Option Event → Slot → List ℕ
+got None _ = []
+got (Some ev) s = cond s.used (step s.conn.tcb s.conn.buf ev).3 []
+
+-- What the application is told when slot k steps on ev: the bytes delivered, if any, then the
+-- new state, if it changed.
+abbrev pub told : ℕ → Slot → Event → List Output
+told k s ev =
+    cond s.used
+        (cond (ltb 0 (length (got (Some ev) s))) [ Data k (got (Some ev) s) ] []
+         ++ cond (eqb (state_code s.conn.tcb.state) (state_code (moved (Some ev) s).conn.tcb.state)) []
+                [ Status k (moved (Some ev) s).conn.tcb.state ])
+        []
+
+abbrev pub told_at : ℕ → Option Slot → Event → List Output
+told_at _ None _ = []
+told_at k (Some s) ev = told k s ev
+
+-- `drive`: slot k steps on ev, every other slot stays, and the application is told.
+abbrev pub Drove : List Slot → List Slot → ℕ → Event → List Output → List Output → Type 0
+Drove old new k ev oo on =
+    (length new ≡ length old)
+    × ((j : ℕ) (s : Slot) → get_elem? old j ≡ Some s → get_elem? new j ≡ Some (cond (eqb j k) (moved (Some ev) s) s))
+    × (on ≡ oo ++ told_at k (get_elem? old k) ev)
+
+-- The bytes delivered to slot k, in the order told.
+abbrev pub delivered : ℕ → List Output → List ℕ
+delivered _ [] = []
+delivered k (Opened _ ∷ rest) = delivered k rest
+delivered k (Full ∷ rest) = delivered k rest
+delivered k (Data j b ∷ rest) = cond (eqb j k) b [] ++ delivered k rest
+delivered k (Status _ _ ∷ rest) = delivered k rest
+delivered k (Udp _ _ _ _ ∷ rest) = delivered k rest
+
+-- A UDP port is bound.
+abbrev pub bound : List ℕ → ℕ → Bool
+bound [] _ = false
+bound (p ∷ rest) port = eqb p port || bound rest port

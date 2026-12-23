@@ -1,0 +1,146 @@
+-- What `Stack::step` guarantees, stated on its own so that it can be read without the code.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.net.specs.Respond use respond
+from Rattle.tcp.types use TcpHeader, Event, Open, Segment, Send, Close, Tick, Conn
+from Rattle.tcp.specs.Conn use fresh
+from Rattle.stack.types use
+    Config, ArpEntry, Slot, Output, Udp, Input, Frame, Timer, Connect, Write, Shutdown, Bind, UdpSend,
+    Kind, Other, ArpIn, UdpIn, TcpIn
+from Rattle.stack.specs.Route use AllOk
+from Rattle.stack.specs.Demux use classify
+from Rattle.stack.specs.Table use find, free, moved, got, delivered, bound, told_at, Drove, names
+from Rattle.tcp.specs.Props use Honest, RecvInv, TcbOk
+
+-- ---- Frames
+
+abbrev pub reply_of : Option (List ℕ) → List (List ℕ)
+reply_of None = []
+reply_of (Some r) = [ r ]
+
+-- The frames `net::respond` sends for an input: its answer to a received frame (an ARP reply or
+-- an echo reply), if it has one.
+abbrev pub replies : Config → Input → List (List ℕ)
+replies cfg (Frame f) = reply_of (respond cfg.me f)
+replies _ _ = []
+
+-- The frames a step appends: first exactly what `respond` answers, then only frames we may send
+-- with cache `c` (`FrameOk`: ARP requests, and IPv4 frames from our addresses to the hardware
+-- address that `c` gives for the next hop).
+abbrev pub Emitted : Config → Input → List ArpEntry → List (List ℕ) → List (List ℕ) → Type 0
+Emitted cfg input c old new = (s : List (List ℕ)) × (new ≡ old ++ (replies cfg input ++ s)) × AllOk cfg c s
+
+-- ---- Connections
+
+abbrev pub is_index : Option ℕ → ℕ → Bool
+is_index None _ = false
+is_index (Some j) k = eqb j k
+
+-- The event a received segment gives slot k: the segment itself, if k is the first slot that its
+-- 4-tuple names; none otherwise.
+abbrev pub segment_event : List Slot → ℕ → Kind → Option Event
+segment_event slots k (TcpIn src h p) = cond (is_index (find slots src h) k) (Some (Segment h p)) None
+segment_event _ _ _ = None
+
+-- The event each input gives the connection in slot k (`moved` steps it only if the slot is in
+-- use): a received TCP segment, to the slot it names; the timer, to every slot; `Write` and
+-- `Shutdown`, to the slot they name. Nothing else steps a connection (`Connect` opens a new one:
+-- `Opens`).
+abbrev pub slot_event : Config → Input → List Slot → ℕ → Option Event
+slot_event cfg (Frame f) slots k = segment_event slots k (classify cfg f)
+slot_event _ Timer _ _ = Some Tick
+slot_event _ (Write i bytes) _ k = cond (eqb i k) (Some (Send bytes)) None
+slot_event _ (Shutdown i) _ k = cond (eqb i k) (Some Close) None
+slot_event _ _ _ _ = None
+
+-- `Connect` took slot `s` (free: unused, or its connection over) for a new connection to `ip`,
+-- `port`: a fresh connection from some local port with some initial sequence number, given
+-- `Open` (so it sends its SYN). The new slot is `n`.
+abbrev pub Opens : Input → Slot → Option Slot → Type 0
+Opens input s n =
+    (ip : List ℕ) × (port : ℕ) × (input ≡ Connect ip port) × (free s ≡ true) × (local : ℕ) × (iss : ℕ)
+    × (n ≡ Some (moved (Some Open)
+                   (record { used = true; remote_ip = ip; conn = record { tcb = fresh local port iss; buf = [] } })))
+
+-- The table after a step: as many slots; each slot either was opened by `Connect`, or is its
+-- old self stepped on its event (exactly tcp's spec step, or unchanged), and the bytes the
+-- application is told for that slot are exactly the bytes that step delivered.
+abbrev pub SlotsMoved : Config → Input → List Slot → List Slot → List Output → Type 0
+SlotsMoved cfg input old new outs =
+    (length new ≡ length old)
+    × ((k : ℕ) (s : Slot) → get_elem? old k ≡ Some s →
+        (Opens input s (get_elem? new k) × (delivered k outs ≡ []))
+        ⊎ ((get_elem? new k ≡ Some (moved (slot_event cfg input old k) s))
+           × (delivered k outs ≡ got (slot_event cfg input old k) s)))
+
+-- ---- UDP
+
+-- The UDP datagram a received frame gives the application: one to a bound port.
+abbrev pub udp_told : List ℕ → Kind → List Output
+udp_told ports (UdpIn src h d) = cond (bound ports h.dst_port) [ Udp src h.src_port h.dst_port d ] []
+udp_told _ _ = []
+
+-- What the application is told about a received frame: the UDP datagram, or what the slot that
+-- a TCP segment names was told.
+abbrev pub frame_told : List ℕ → List Slot → Kind → List Output
+frame_told ports _ (UdpIn src h d) = udp_told ports (UdpIn src h d)
+frame_told _ slots (TcpIn src h p) =
+    elim (find slots src h) [ | None ↦ [] | Some k ↦ told_at k (get_elem? slots k) (Segment h p) ]
+frame_told _ _ _ = []
+
+-- ---- What the parts of a step do to the table (used to prove `SlotsMoved`)
+
+-- After a received frame of kind `kind`: each slot is stepped on the event it gets, and is told
+-- exactly the bytes that step delivered.
+abbrev pub KindMoved : List Slot → List Slot → Kind → List Output → Type 0
+KindMoved old new kind outs =
+    (length new ≡ length old)
+    × ((k : ℕ) (s : Slot) → get_elem? old k ≡ Some s →
+        (get_elem? new k ≡ Some (moved (segment_event old k kind) s)) × (delivered k outs ≡ got (segment_event old k kind) s))
+
+-- After the timer: every slot is stepped on `Tick`.
+abbrev pub Ticked : List Slot → List Slot → List Output → Type 0
+Ticked old new outs =
+    (length new ≡ length old)
+    × ((k : ℕ) (s : Slot) → get_elem? old k ≡ Some s →
+        (get_elem? new k ≡ Some (moved (Some Tick) s)) × (delivered k outs ≡ got (Some Tick) s))
+
+-- ---- In order, exactly once, for one connection of the table
+
+-- What is assumed about the peer of slot s: every TCP segment that a received frame carries and
+-- that names s's 4-tuple (remote address, remote port, local port: `names`) is `Honest` (tcp's
+-- sense) about the stream S that the peer sends from initial sequence number isn. Nothing is
+-- assumed about frames for other 4-tuples, or about other inputs. In particular a third host
+-- that forges segments with this 4-tuple is outside the assumption.
+abbrev pub PeerHonest : Config → List ℕ → ℕ → Slot → Input → Type 0
+PeerHonest cfg S isn s (Frame f) =
+    (src : List ℕ) (h : TcpHeader) (p : List ℕ) → classify cfg f ≡ TcpIn src h p → names s src h ≡ true → Honest S isn h p
+PeerHonest _ _ _ _ _ = ⊤
+
+-- tcp's in-order theorem, lifted to the stack: if D, the bytes the application has been given
+-- for slot k so far, satisfies tcp's `RecvInv` for the slot's connection, then after one step
+-- `D ++ delivered k outs` satisfies it for the slot's new connection, unless `Connect` reused the
+-- slot (`Opens`: the slot was free, and its old connection is gone).
+abbrev pub InOrder : Config → Input → List Slot → List Slot → List Output → Type 0
+InOrder cfg input old new outs =
+    (k : ℕ) (s : Slot) (S : List ℕ) (isn : ℕ) (D : List ℕ) → get_elem? old k ≡ Some s
+    → isn < 4294967296 → length S < 2147483648 → PeerHonest cfg S isn s input
+    → RecvInv S isn s.conn.tcb D
+    → Opens input s (get_elem? new k)
+      ⊎ ((n : Slot) × (get_elem? new k ≡ Some n) × RecvInv S isn n.conn.tcb (D ++ delivered k outs))
+
+-- Every slot's connection holds values in its fields' ranges.
+abbrev pub AllTcbOk : List Slot → Type 0
+AllTcbOk slots = (k : ℕ) (s : Slot) → get_elem? slots k ≡ Some s → TcbOk s.conn.tcb

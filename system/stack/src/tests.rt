@@ -1,0 +1,383 @@
+//! Tests: ARP and ping answered as `respond` answers them, ARP resolution with a waiting packet,
+//! UDP both ways, and a whole TCP exchange with a peer that is a `tcp::Conn` behind hand-made
+//! frames (a response larger than the window, the peer closing first). They run, and are proved
+//! safe, but their assertions are only checked when they run.
+
+use crate::{Config, Input, Output, Stack};
+use net::{arp, ethernet, ipv4, respond, udp, ArpPacket, EthHeader, Identity, Ipv4Header, UdpHeader};
+use tcp::conn::step;
+use tcp::{header, Conn, Event, Segment, State};
+
+const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+const IP: [u8; 4] = [10, 0, 2, 15];
+const PEER_MAC: [u8; 6] = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+const PEER_IP: [u8; 4] = [10, 0, 2, 2];
+
+#[partial]
+fn config() -> Config {
+    Config { me: Identity { mac: MAC, ip: IP }, gateway: PEER_IP, netmask: [255, 255, 255, 0] }
+}
+
+#[partial]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[partial]
+fn copy(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+/// An Ethernet frame from the peer to us carrying `payload` of `ethertype`.
+#[partial]
+fn from_peer(ethertype: u16, payload: &[u8]) -> Vec<u8> {
+    let mut f = Vec::new();
+    ethernet::write(&EthHeader { dst: MAC, src: PEER_MAC, ethertype }, payload, &mut f);
+    f
+}
+
+/// An ARP packet from the peer: a request (op 1) or a reply (op 2), target us.
+#[partial]
+fn peer_arp(op: u16) -> Vec<u8> {
+    let mut a = Vec::new();
+    arp::write(&ArpPacket { op, sha: PEER_MAC, spa: PEER_IP, tha: MAC, tpa: IP }, &[0u8; 0], &mut a);
+    from_peer(0x0806, &a)
+}
+
+/// An IPv4 packet from the peer to us.
+#[partial]
+fn peer_ip(protocol: u8, payload: &[u8]) -> Vec<u8> {
+    if payload.len() > 1480 {
+        return Vec::new();
+    }
+    let h = Ipv4Header { tos: 0, ident: 1, flags_fragment: 0, ttl: 64, protocol, src: PEER_IP, dst: IP };
+    let mut p = Vec::new();
+    ipv4::write(&h, payload, &mut p);
+    from_peer(0x0800, &p)
+}
+
+/// The TCP segment in a frame we sent to the peer, if it is one: its header and data.
+#[partial]
+fn segment_of(frame: &[u8]) -> Option<(tcp::TcpHeader, Vec<u8>)> {
+    match ethernet::parse(frame) {
+        None => None,
+        Some((e, packet)) => {
+            if !same(&e.dst, &PEER_MAC) || !same(&e.src, &MAC) || e.ethertype != 0x0800 {
+                return None;
+            }
+            match ipv4::parse(packet) {
+                None => None,
+                Some((ip, m)) => {
+                    if ip.protocol != 6 || !same(&ip.src, &IP) || !same(&ip.dst, &PEER_IP) {
+                        return None;
+                    }
+                    match header::parse(ip.src, ip.dst, m) {
+                        None => None,
+                        Some((h, p)) => Some((h, copy(p))),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The peer's segments as frames to us.
+#[partial]
+fn frames_of(segs: Vec<Segment>) -> Vec<Vec<u8>> {
+    let mut frames = Vec::new();
+    for s in segs {
+        if s.payload.len() > 1400 {
+            continue;
+        }
+        let mut t = Vec::new();
+        header::write(PEER_IP, IP, &s.header, &s.payload, &mut t);
+        frames.push(peer_ip(6, &t));
+    }
+    frames
+}
+
+#[partial]
+fn is_arp_request_for(frame: &[u8], ip: [u8; 4]) -> bool {
+    match ethernet::parse(frame) {
+        None => false,
+        Some((e, packet)) => {
+            if !same(&e.dst, &[255u8; 6]) || e.ethertype != 0x0806 {
+                return false;
+            }
+            match arp::parse(packet) {
+                None => false,
+                Some((a, _)) => a.op == 1 && same(&a.tpa, &ip) && same(&a.spa, &IP) && same(&a.sha, &MAC),
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn arp_and_ping_answered_as_respond_does() {
+    let mut st = Stack::new(config(), 7);
+    let request = peer_arp(1);
+    let mut want = Vec::new();
+    assert!(respond(&request, &config().me, &mut want));
+    let mut out = Vec::new();
+    let _ = st.step(Input::Frame(copy(&request)), &mut out);
+    assert!(out.len() == 1);
+    assert!(same(&out[0], &want));
+
+    let mut msg = Vec::new();
+    net::icmp::write(&net::IcmpEcho { request: true, ident: 9, seq: 1 }, b"ping data", &mut msg);
+    let ping = peer_ip(1, &msg);
+    let mut want2 = Vec::new();
+    assert!(respond(&ping, &config().me, &mut want2));
+    let mut out2 = Vec::new();
+    let _ = st.step(Input::Frame(ping), &mut out2);
+    assert!(out2.len() == 1);
+    assert!(same(&out2[0], &want2));
+}
+
+#[test]
+#[partial]
+fn udp_waits_for_arp_then_goes() {
+    let mut st = Stack::new(config(), 7);
+    let mut out = Vec::new();
+    let _ = st.step(Input::UdpSend(5000, PEER_IP, 53, copy(b"query")), &mut out);
+    assert!(out.len() == 1);
+    assert!(is_arp_request_for(&out[0], PEER_IP));
+    // Off our subnet: the request is for the gateway.
+    let mut out_far = Vec::new();
+    let _ = st.step(Input::UdpSend(5000, [8, 8, 8, 8], 53, copy(b"far")), &mut out_far);
+    assert!(out_far.len() == 1);
+    assert!(is_arp_request_for(&out_far[0], PEER_IP));
+    // The reply: both waiting datagrams go, to the peer's hardware address.
+    let mut out2 = Vec::new();
+    let _ = st.step(Input::Frame(peer_arp(2)), &mut out2);
+    assert!(out2.len() == 2);
+    let mut found: usize = 0;
+    for f in &out2 {
+        match ethernet::parse(f) {
+            None => {}
+            Some((e, packet)) => {
+                assert!(same(&e.dst, &PEER_MAC));
+                match ipv4::parse(packet) {
+                    None => {}
+                    Some((ip, m)) => {
+                        assert!(ip.protocol == 17);
+                        match udp::parse(m) {
+                            None => {}
+                            Some((h, d)) => {
+                                if same(&ip.dst, &PEER_IP) && same(d, b"query") && h.src_port == 5000 && h.dst_port == 53 {
+                                    found = found.wrapping_add(1);
+                                }
+                                if same(&ip.dst, &[8, 8, 8, 8]) && same(d, b"far") {
+                                    found = found.wrapping_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(found == 2);
+}
+
+#[test]
+#[partial]
+fn udp_received_only_on_bound_ports() {
+    let mut st = Stack::new(config(), 7);
+    let mut u = Vec::new();
+    udp::write(&UdpHeader { src_port: 53, dst_port: 5000 }, b"answer", &mut u);
+    let frame = peer_ip(17, &u);
+    let mut out = Vec::new();
+    let told = st.step(Input::Frame(copy(&frame)), &mut out);
+    assert!(told.len() == 0);
+    let _ = st.step(Input::Bind(5000), &mut out);
+    let told2 = st.step(Input::Frame(frame), &mut out);
+    assert!(told2.len() == 1);
+    match &told2[0] {
+        Output::Udp(src, sport, dport, data) => {
+            assert!(same(src, &PEER_IP) && *sport == 53 && *dport == 5000 && same(data, b"answer"));
+        }
+        _ => assert!(false),
+    }
+    assert!(out.len() == 0);
+}
+
+/// The response the peer sends: `n` bytes of a pattern.
+#[partial]
+fn pattern(n: usize) -> Vec<u8> {
+    let mut v = Vec::new();
+    for i in 0..n {
+        v.push((i % 251 * 7 % 251) as u8);
+    }
+    v
+}
+
+/// A whole exchange: we connect to the peer's port 80 and send a request; the peer answers with
+/// `size` bytes and closes. Frames we send go to a `tcp::Conn` listening on the peer's side,
+/// and its segments come back as frames; every `drop_every`-th frame we send is lost (0: none).
+/// Returns whether we received exactly the response, saw the peer's close, and the peer got the
+/// request.
+#[partial]
+fn exchange(size: usize, drop_every: usize) -> bool {
+    let mut st = Stack::new(config(), 1000);
+    let mut peer = Conn::new(80, 0, 0x7000_0000);
+    let mut psegs = Vec::new();
+    let _ = step(&mut peer, Event::Listen, &mut psegs);
+    let mut out = Vec::new();
+    let told = st.step(Input::Connect(PEER_IP, 80), &mut out);
+    let mut slot = 99;
+    for o in &told {
+        match o {
+            Output::Opened(k) => slot = *k,
+            _ => {}
+        }
+    }
+    if slot != 0 || out.len() != 1 || !is_arp_request_for(&out[0], PEER_IP) {
+        return false;
+    }
+    out = Vec::new();
+    let _ = st.step(Input::Frame(peer_arp(2)), &mut out);
+
+    let request = b"GET / HTTP/1.0\r\n\r\n";
+    let response = pattern(size);
+    let mut got = Vec::new();
+    let mut heard = Vec::new();
+    let mut closed = false;
+    let mut sent_request = false;
+    let mut sent_response = 0;
+    let mut peer_closed = false;
+    let mut count: usize = 0;
+    let mut rounds = 0;
+    while rounds < 5000 {
+        rounds += 1;
+        // Our frames to the peer.
+        let frames = core::mem::replace(&mut out, Vec::new());
+        let mut back = Vec::new();
+        for f in frames {
+            count = count.wrapping_add(1);
+            if drop_every > 0 && count % drop_every == 0 {
+                continue;
+            }
+            match segment_of(&f) {
+                None => {}
+                Some((h, p)) => {
+                    let mut segs = Vec::new();
+                    let d = step(&mut peer, Event::Segment(h, p), &mut segs);
+                    heard.extend_from_bytes(&d);
+                    for b in frames_of(segs) {
+                        back.push(b);
+                    }
+                }
+            }
+        }
+        // The peer answers once it has the request.
+        if heard.len() >= request.len() && sent_response < response.len() {
+            let n = if response.len() - sent_response < 4000 { response.len() - sent_response } else { 4000 };
+            let mut segs = Vec::new();
+            let _ = step(&mut peer, Event::Send(copy(&response[sent_response..sent_response + n])), &mut segs);
+            sent_response += n;
+            for b in frames_of(segs) {
+                back.push(b);
+            }
+        }
+        if sent_response == response.len() && heard.len() >= request.len() && !peer_closed {
+            let mut segs = Vec::new();
+            let _ = step(&mut peer, Event::Close, &mut segs);
+            peer_closed = true;
+            for b in frames_of(segs) {
+                back.push(b);
+            }
+        }
+        // The peer's frames to us.
+        for b in back {
+            let told = st.step(Input::Frame(b), &mut out);
+            for o in told {
+                match o {
+                    Output::Data(k, bytes) => {
+                        if k == slot {
+                            got.extend_from_bytes(&bytes);
+                        }
+                    }
+                    Output::Status(k, s) => {
+                        if k == slot {
+                            match s {
+                                State::CloseWait => closed = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !sent_request {
+            let _ = st.step(Input::Write(slot, copy(request)), &mut out);
+            sent_request = true;
+        }
+        // Timers on both sides.
+        let _ = st.step(Input::Timer, &mut out);
+        let mut segs = Vec::new();
+        let _ = step(&mut peer, Event::Tick, &mut segs);
+        for b in frames_of(segs) {
+            let told = st.step(Input::Frame(b), &mut out);
+            for o in told {
+                match o {
+                    Output::Data(k, bytes) => {
+                        if k == slot {
+                            got.extend_from_bytes(&bytes);
+                        }
+                    }
+                    Output::Status(k, s) => {
+                        if k == slot {
+                            match s {
+                                State::CloseWait => closed = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if closed && got.len() == response.len() {
+            break;
+        }
+    }
+    same(&got, &response) && closed && same(&heard, request)
+}
+
+#[test]
+#[partial]
+fn small_response() {
+    assert!(exchange(300, 0));
+}
+
+#[test]
+#[partial]
+fn response_larger_than_window() {
+    assert!(exchange(30000, 0));
+}
+
+#[test]
+#[partial]
+fn lossy_link() {
+    assert!(exchange(20000, 5));
+    assert!(exchange(9000, 3));
+}
+
+#[test]
+#[partial]
+fn garbage_frames_change_nothing_visible() {
+    let mut st = Stack::new(config(), 3);
+    let mut out = Vec::new();
+    let mut junk = Vec::new();
+    for i in 0..200usize {
+        junk.push((i * 31 % 256) as u8);
+        let told = st.step(Input::Frame(copy(&junk)), &mut out);
+        assert!(told.len() == 0);
+    }
+    assert!(out.len() == 0);
+}

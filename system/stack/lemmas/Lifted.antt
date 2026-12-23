@@ -1,0 +1,108 @@
+-- tcp's in-order theorem lifted to one slot of the table.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+from std.List use append-nil
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.net.specs.Lemmas.Shapes use bool-cases
+from Rattle.tcp.types use TcpHeader, Event, Segment, Send, Close, Tick
+from Rattle.tcp.specs.Conn use step
+from Rattle.tcp.specs.Props use Honest, HonestEvent, RecvInv, TcbOk, HeaderOk, EventOk
+from Rattle.tcp.specs.Lemmas.Recv use in-order
+from Rattle.stack.types use
+    Config, Slot, Output, Input, Frame, Timer, Connect, Write, Shutdown, Bind, UdpSend, Kind, Other, ArpIn, UdpIn, TcpIn
+from Rattle.stack.specs.Demux use classify
+from Rattle.stack.specs.Table use moved, got, delivered, names, find, find_from
+from Rattle.stack.specs.Props use segment_event, slot_event, is_index, SlotsMoved, Opens, PeerHonest, InOrder
+
+-- What tcp's theorem needs of an event: its fields in range, and honesty.
+abbrev pub EvFacts : List ℕ → ℕ → Option Event → Type 0
+EvFacts _ _ None = ⊤
+EvFacts S isn (Some e) = EventOk e × HonestEvent S isn e
+
+pub ev-cond : (S : List ℕ) (isn : ℕ) (b : Bool) (e : Event) → EventOk e → HonestEvent S isn e
+    → EvFacts S isn (cond b (Some e) None)
+ev-cond S isn b e ok hon = elim (bool-cases b) [ | inl t ↦ rw t (ok, hon) | inr t ↦ rw t tt ]
+
+-- The slot that `find_from` returns names the segment.
+pub find-from-names : (l : List Slot) (src : List ℕ) (h : TcpHeader) (n k : ℕ) → find_from l src h n ≡ Some k
+    → (n ≤ k) × ((s : Slot) → get_elem? l (k - n) ≡ Some s → names s src h ≡ true)
+find-from-names [] src h n k e = absurd (cc only (e))
+find-from-names (s ∷ rest) src h n k e = elim (bool-cases (names s src h)) [
+  | inl t ↦
+      let nk : n ≡ k = cc only (rw t at e) in
+      let z : k - n ≡ 0 = omega (nk) in
+      (omega (nk), λ s2 at. let ss : s ≡ s2 = cc only (rw z at at) in subst (λ x. names x src h ≡ true) ss t)
+  | inr t ↦
+      let r = find-from-names rest src h (suc n) k (rw t at e) in
+      let i : k - n ≡ suc (k - suc n) = omega (r.0) in
+      (omega (r.0), λ s2 at. r.1 s2 (rw i at at))
+]
+
+pub index-names : (l : List Slot) (src : List ℕ) (h : TcpHeader) (k : ℕ) (s : Slot) → is_index (find l src h) k ≡ true
+    → get_elem? l k ≡ Some s → names s src h ≡ true
+index-names l src h k s ix at = elim (find l src h) as (λ o. find l src h ≡ o → is_index o k ≡ true → names s src h ≡ true) [
+  | None ↦ λ _ b. absurd (cc only (b))
+  | Some j ↦ λ e b.
+      let jk : j ≡ k = grind (b) in
+      let r = find-from-names l src h 0 j e in
+      let z : j - 0 ≡ k = omega (jk) in
+      r.1 s (rw z at)
+] refl ix
+
+pub segment-facts : (S : List ℕ) (isn : ℕ) (old : List Slot) (k : ℕ) (s : Slot) (kind : Kind) → get_elem? old k ≡ Some s
+    → ((src : List ℕ) (h : TcpHeader) (p : List ℕ) → kind ≡ TcpIn src h p → HeaderOk h × (names s src h ≡ true → Honest S isn h p))
+    → EvFacts S isn (segment_event old k kind)
+segment-facts S isn old k s Other at hyp = tt
+segment-facts S isn old k s (ArpIn _ _) at hyp = tt
+segment-facts S isn old k s (UdpIn _ _ _) at hyp = tt
+segment-facts S isn old k s (TcpIn src h p) at hyp =
+    let f = hyp src h p refl in
+    elim (bool-cases (is_index (find old src h) k)) [
+      | inl t ↦ rw t (f.0, f.1 (index-names old src h k s t at))
+      | inr t ↦ rw t tt
+    ]
+
+-- The event a step gives slot k meets tcp's theorem's hypotheses.
+pub slot-facts : (cfg : Config) (S : List ℕ) (isn : ℕ) (input : Input) (old : List Slot) (k : ℕ) (s : Slot)
+    → get_elem? old k ≡ Some s
+    → ((f : List ℕ) (src : List ℕ) (h : TcpHeader) (p : List ℕ) → input ≡ Frame f → classify cfg f ≡ TcpIn src h p → HeaderOk h)
+    → PeerHonest cfg S isn s input
+    → EvFacts S isn (slot_event cfg input old k)
+slot-facts cfg S isn (Frame f) old k s at hok hon =
+    segment-facts S isn old k s (classify cfg f) at (λ src h p e. (hok f src h p refl e, hon src h p e))
+slot-facts cfg S isn Timer old k s at hok hon = (tt, tt)
+slot-facts cfg S isn (Connect _ _) old k s at hok hon = tt
+slot-facts cfg S isn (Write i b) old k s at hok hon = ev-cond S isn (eqb i k) (Send b) tt tt
+slot-facts cfg S isn (Shutdown i) old k s at hok hon = ev-cond S isn (eqb i k) Close tt tt
+slot-facts cfg S isn (Bind _) old k s at hok hon = tt
+slot-facts cfg S isn (UdpSend _ _ _ _) old k s at hok hon = tt
+
+-- One slot moved on its event keeps tcp's receive invariant, with what it delivered appended.
+pub recv-moved : (S : List ℕ) (isn : ℕ) (ev : Option Event) (s : Slot) (D : List ℕ) → TcbOk s.conn.tcb
+    → isn < 4294967296 → length S < 2147483648 → EvFacts S isn ev
+    → RecvInv S isn s.conn.tcb D → RecvInv S isn (moved ev s).conn.tcb (D ++ got ev s)
+recv-moved S isn None s D tok small long facts inv = rw (append-nil D) inv
+recv-moved S isn (Some e) s D tok small long facts inv = elim (bool-cases s.used) [
+  | inl u ↦ rw u (in-order S isn s.conn.tcb s.conn.buf D e tok facts.0 small long facts.1 inv)
+  | inr u ↦ rw (u, append-nil D) inv
+]
+
+-- The lifted theorem.
+pub lifted-in-order : (cfg : Config) (input : Input) (old new : List Slot) (outs : List Output)
+    → SlotsMoved cfg input old new outs
+    → ((k : ℕ) (s : Slot) → get_elem? old k ≡ Some s → TcbOk s.conn.tcb)
+    → ((f : List ℕ) (src : List ℕ) (h : TcpHeader) (p : List ℕ) → input ≡ Frame f → classify cfg f ≡ TcpIn src h p → HeaderOk h)
+    → InOrder cfg input old new outs
+lifted-in-order cfg input old new outs moved-all tok hok k s S isn D at small long hon inv =
+    elim (moved-all.1 k s at) [
+      | inl o ↦ inl o.0
+      | inr r ↦
+          inr (moved (slot_event cfg input old k) s, r.0,
+               rw r.1 (recv-moved S isn (slot_event cfg input old k) s D (tok k s at) small long
+                         (slot-facts cfg S isn input old k s at hok hon) inv))
+    ]

@@ -95,3 +95,9 @@ build/docdemo.elf: $(shell find system/doc system/gfx -type f)
 	timeout 1800 tools/rbuild build //doc/... //gfx
 	timeout 300 tools/rbuild fetch //doc/demo:demo $@
 test: build/docdemo.elf
+# The IP host (system/stack and its demo): tests/stack.py serves HTTP to it on the host.
+build/stack.elf: $(shell find system/stack system/net system/tcp system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //stack/... //net //tcp
+	timeout 300 tools/rbuild fetch //stack/demo:demo $@
+test: build/stack.elf

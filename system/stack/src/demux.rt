@@ -1,0 +1,99 @@
+//! What a received frame is for the stack: an ARP packet to learn from, a UDP datagram or a TCP
+//! segment for us, or nothing. Each function mirrors the spec function of the same layer in
+//! `specs/Demux.antt`.
+
+use crate::route::same;
+use crate::{Config, Kind};
+use net::{arp, ethernet, ipv4, udp, ArpPacket, EthHeader, Ipv4Header};
+
+/// The bytes of `b` in a vector of their own.
+fn copy(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ b.now }
+{
+    let mut v = Vec::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+/// Whether a frame for `dst` is for us: our hardware address, or broadcast.
+fn for_me(cfg: &Config, dst: &[u8; 6]) -> bool
+    ensures { result ≡ specs.for_me cfg.now.me dst.now }
+{
+    if same(dst, &cfg.me.mac) {
+        return true;
+    }
+    same(dst, &[255u8; 6])
+}
+
+fn arp_kind(cfg: &Config, packet: &[u8]) -> Kind
+    ensures { result ≡ specs.arp_in cfg.now (specs.arp_parse packet.now) }
+{
+    match arp::parse(packet) {
+        None => Kind::Other,
+        Some((a, _rest)) => {
+            let a: ArpPacket = a;
+            if same(&a.tpa, &cfg.me.ip) { Kind::ArpIn(a.spa, a.sha) } else { Kind::Other }
+        }
+    }
+}
+
+fn tcp_kind(ip: &Ipv4Header, message: &[u8]) -> Kind
+    ensures { result ≡ specs.tcp_in ip.now.src (specs.tcp_parse ip.now.src ip.now.dst message.now) }
+{
+    match tcp::header::parse(ip.src, ip.dst, message) {
+        None => Kind::Other,
+        Some((h, p)) => Kind::TcpIn(ip.src, h, copy(p)),
+    }
+}
+
+fn udp_kind(ip: &Ipv4Header, message: &[u8]) -> Kind
+    ensures { result ≡ specs.udp_in ip.now.src (specs.udp_parse message.now) }
+{
+    match udp::parse(message) {
+        None => Kind::Other,
+        Some((h, p)) => Kind::UdpIn(ip.src, h, copy(p)),
+    }
+}
+
+fn ip_kind(cfg: &Config, packet: &[u8]) -> Kind
+    ensures { result ≡ specs.ip_in cfg.now (specs.ipv4_parse packet.now) }
+{
+    match ipv4::parse(packet) {
+        None => Kind::Other,
+        Some((ip, message)) => {
+            let ip: Ipv4Header = ip;
+            if !same(&ip.dst, &cfg.me.ip) {
+                return Kind::Other;
+            }
+            if ip.protocol == 6 {
+                return tcp_kind(&ip, message);
+            }
+            if ip.protocol == 17 {
+                return udp_kind(&ip, message);
+            }
+            Kind::Other
+        }
+    }
+}
+
+/// What `frame` is for the stack.
+pub fn classify(cfg: &Config, frame: &[u8]) -> Kind
+    ensures { result ≡ specs.classify cfg.now frame.now }
+{
+    match ethernet::parse(frame) {
+        None => Kind::Other,
+        Some((e, packet)) => {
+            let e: EthHeader = e;
+            if !for_me(cfg, &e.dst) {
+                return Kind::Other;
+            }
+            if e.ethertype == 0x0806 {
+                return arp_kind(cfg, packet);
+            }
+            if e.ethertype == 0x0800 {
+                return ip_kind(cfg, packet);
+            }
+            Kind::Other
+        }
+    }
+}

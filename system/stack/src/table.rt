@@ -1,0 +1,135 @@
+//! The table of TCP connections: finding a connection by its 4-tuple, stepping one with
+//! `tcp::conn::step`, and sending the segments it emits as IPv4 packets.
+
+use crate::route::{route, same};
+use crate::{ArpEntry, Config, Output, Slot, Waiting};
+use net::{ipv4, Ipv4Header};
+use tcp::conn::step;
+use tcp::{Conn, Event, Segment, State, TcpHeader};
+
+/// A slot that holds no connection.
+pub fn idle() -> Slot
+    ensures { result.used ≡ false }
+{
+    Slot { used: false, remote_ip: [0u8; 4], conn: Conn::new(0, 0, 0) }
+}
+
+/// A number for each state, to compare them.
+fn code(s: State) -> u8
+    ensures { result ≡ specs.state_code s }
+{
+    match s {
+        State::Closed => 0,
+        State::Listening => 1,
+        State::SynSent => 2,
+        State::SynRcvd => 3,
+        State::Established => 4,
+        State::FinWait1 => 5,
+        State::FinWait2 => 6,
+        State::CloseWait => 7,
+        State::Closing => 8,
+        State::LastAck => 9,
+        State::TimeWait => 10,
+        State::Ended => 11,
+    }
+}
+
+/// Whether slot `s` names the 4-tuple of a segment `h` from `src` to us: in use, the peer's
+/// address and port, and our port.
+fn names(s: &Slot, src: &[u8; 4], h: &TcpHeader) -> bool
+    ensures { result ≡ specs.names s.now src.now h.now }
+{
+    s.used && same(&s.remote_ip, src) && s.conn.tcb.remote_port == h.src_port && s.conn.tcb.local_port == h.dst_port
+}
+
+/// The first slot whose 4-tuple the segment names.
+pub fn find(slots: &[Slot], src: &[u8; 4], h: &TcpHeader) -> Option<usize>
+    ensures { result ≡ specs.find slots.now src.now h.now }
+{
+    let mut k = 0;
+    for s in slots {
+        if names(s, src, h) {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Whether slot `s` may take a new connection: unused, or its connection is over.
+fn free(s: &Slot) -> bool
+    ensures { result ≡ specs.free s.now }
+{
+    !s.used || code(s.conn.tcb.state) == 11
+}
+
+/// The first free slot.
+pub fn first_free(slots: &[Slot]) -> Option<usize>
+    ensures { result ≡ specs.first_free slots.now }
+{
+    let mut k = 0;
+    for s in slots {
+        if free(s) {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Steps the connection in slot `k` on `ev`, if the slot exists and is in use. The bytes it
+/// delivers and its new state, if it changed, are told to the application in `outs`. Returns the
+/// peer's address and the segments to send.
+pub fn drive(slots: &mut Vec<Slot>, k: usize, ev: Event, outs: &mut Vec<Output>) -> ([u8; 4], Vec<Segment>)
+    ensures { specs.Drove slots.old slots.new k ev outs.old outs.new }
+{
+    if k >= slots.len() {
+        return ([0u8; 4], Vec::new());
+    }
+    if !slots[k].used {
+        return ([0u8; 4], Vec::new());
+    }
+    let mut slot = core::mem::replace(&mut slots[k], idle());
+    let before = code(slot.conn.tcb.state);
+    let mut segs = Vec::new();
+    let got = step(&mut slot.conn, ev, &mut segs);
+    let after = slot.conn.tcb.state;
+    let ip = slot.remote_ip;
+    let _old = core::mem::replace(&mut slots[k], slot);
+    if got.len() > 0 {
+        outs.push(Output::Data(k, got));
+    }
+    if before != code(after) {
+        outs.push(Output::Status(k, after));
+    }
+    (ip, segs)
+}
+
+/// Sends each segment, from us to `dst`, as an IPv4 packet (don't fragment, TTL 64), numbering
+/// the packets from `ident` on.
+pub fn transmit(cfg: &Config, cache: &[ArpEntry], waiting: &mut Vec<Waiting>, ident: &mut u16, dst: [u8; 4], segs: Vec<Segment>, out: &mut Vec<Vec<u8>>)
+    ensures { specs.Sent cfg.now cache.now out.old out.new }
+{
+    for s in segs {
+        let Segment { header, payload } = s;
+        if payload.len() < 1400 {
+            let mut t = Vec::new();
+            tcp::header::write(cfg.me.ip, dst, &header, &payload, &mut t);
+            if t.len() < 1480 {
+                let h = Ipv4Header {
+                    tos: 0,
+                    ident: *ident,
+                    flags_fragment: 0x4000,
+                    ttl: 64,
+                    protocol: 6,
+                    src: cfg.me.ip,
+                    dst,
+                };
+                let mut p = Vec::new();
+                ipv4::write(&h, &t, &mut p);
+                *ident = ident.wrapping_add(1);
+                route(cfg, cache, waiting, p, true, out);
+            }
+        }
+    }
+}

@@ -190,3 +190,25 @@ From `term`:
 - `→ Type` is a parse error at the end of a signature; write `→ Type 0`.
 - Test enum results with a `match` into a number (`HttpError::Malformed => 1`); comparing a `u16`
   result minus a constant needs a range proof the tests don't have.
+- A clause can't use another clause of the same function. To derive one clause from others (stack's
+  `in_order` from `slots`), move the body into a helper with the base clauses and call it.
+- A `Vec` field's range facts are an opaque `vec-Vec-facts`. To get per-element facts
+  (`EachItem … = (i x) → get_elem? l i ≡ Some x → P x`), pass `&v[..]` to a no-op function whose
+  clause states them: a slice argument's `ranges.X-items-…` are `EachItem`s.
+- `rw e at h` rewrites a fact. `rw e t` rewrites the goal; if the goal mentions a record field
+  that `e`'s left side also matches (`used`), rewrite with a narrow `ap (λ y. record s { f = y })`.
+- `i + 1` is not `suc i` by computation. State list lemmas with `i + 1`, or bridge them with
+  `let s : i + 1 ≡ suc i = omega in ap … s`.
+- Spawned threads can't call functions with `io` clauses, or "any IO" ones (`thread::sleep`,
+  `Read for File`). For I/O in a thread, use a session: `File::open` in main, then
+  `std::fs::logged::Logged::read` in the thread, with
+  `requires { specs.AnyCall File-ghosts.allows }` on the thread function and on the closure, and
+  `File-ghosts = record { allows = λ _ _. Unit {𝓁} }` in main's `Invariants.antt` record (which
+  then needs every loop of main, e.g. `loop-i = λ _. ⊤`). For a timer, `thread::park_timeout` has
+  no `io` clause but may wake early: check `Instant` in a function that has one.
+- Even tests must prove their `requires` and their overflows: guard lengths (`if p.len() > 1480
+  { return … }`) and use `wrapping_add` for counters.
+- QEMU can drop frames for a lossy test: put the card on a `dgram` netdev, join `-netdev user`
+  and a second `dgram` on a hub (`-netdev hubport,hubid=1,netdev=…`), and relay between the two
+  UDP ports in Python (`tests/stack.py --lossy`). `guestfwd` can't help: tcp targets connect once
+  at startup, and `cmd:` can't use 10.0.2.2.

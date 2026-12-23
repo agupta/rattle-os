@@ -1,0 +1,242 @@
+# stack: an IPv4 host
+
+The crate is the "stack: IP host" item of `docs/STAGE5.md`, wave 3. It provides:
+- ARP resolution, with a cache and a queue of packets that are waiting for it;
+- the choice of next hop;
+- UDP send and receive;
+- a table of TCP connections (`tcp::Conn`), demultiplexed by their 4-tuple;
+- the ARP and ping answers of `net::respond`.
+
+`Stack` is pure. Each call of `Stack::step` takes one input, appends the frames to send, and
+returns what the application is told. The demo at `demo/` runs it on the nucleus.
+
+Builds and tests (run from the worktree root):
+
+```
+tools/rbuild build //stack/... //net/... //tcp/...  # the verdict, crate and demo
+tools/rbuild test //stack:all                       # unit tests and simulated exchanges
+make build/stack.elf build/nucleus.elf              # the demo binary
+python3 tests/stack.py                              # the demo on QEMU: three HTTP GETs
+python3 tests/stack.py --lossy                      # the same, every 7th frame dropped
+```
+
+`make test` runs both QEMU tests, from `tests/all.sh`.
+
+## API
+
+The code is in `src/lib.rt`, `src/route.rt` (next hop, ARP cache, routing), `src/demux.rt`
+(classifying frames) and `src/table.rt` (the connection table).
+
+- **`Config { me: net::Identity, gateway: [u8; 4], netmask: [u8; 4] }`.** Our MAC and IP, the
+  gateway, and the subnet mask.
+- **`Stack::new(cfg, seed) -> Stack`.**
+  - It starts with an empty ARP cache and no waiting packets.
+  - It has 8 idle connection slots and no bound UDP ports.
+  - `seed` picks the first local port (49152 + seed mod 16000) and the first ISN.
+- **`Stack::step(&mut self, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>`.** It appends
+  the Ethernet frames to send to `out`. The inputs are:
+  - `Frame(Vec<u8>)`: a received Ethernet frame. Any bytes are accepted.
+  - `Timer`: tcp's `Tick` for every connection. The demo sends one every 200 ms.
+  - `Connect(ip, port)`: open a connection in a free slot. A slot is free if it is unused, or if
+    its connection has `Ended`.
+  - `Write(slot, bytes)`, `Shutdown(slot)`: tcp's `Send` and `Close` for that slot.
+  - `Bind(port)`: receive UDP on `port`. At most 16 ports can be bound.
+  - `UdpSend(src_port, ip, dst_port, data)`: send a UDP datagram. Data of 1400 bytes or more is
+    dropped.
+- **The outputs** are:
+  - `Opened(slot)` and `Full`: the answer to `Connect`;
+  - `Data(slot, bytes)`: bytes that tcp delivered;
+  - `Status(slot, State)`: the connection's state changed;
+  - `Udp(src_ip, src_port, dst_port, data)`: a datagram for a bound port.
+- **Limits:**
+  - ARP cache: 8 entries. A new entry goes first, and the oldest entry is dropped.
+  - Waiting packets: 16. Further packets are dropped.
+  - TCP segments: only those with fewer than 1400 bytes of payload are sent. tcp's MSS is 536,
+    so none is refused in practice.
+  - Outgoing IPv4: TTL 64, DF set, the identification counts up.
+
+## What is proved
+
+`tools/rbuild build //stack/...` passes with no axioms, no `unsafe` and no `#[unconfined]`.
+
+### Totality
+
+The crate is `#![total]`. So `Stack::step` terminates and never panics, on every frame and every
+input.
+
+### `Stack::step`: the `config` clause
+
+`self.new.cfg ≡ self.old.cfg`: our addresses never change.
+
+### `Stack::step`: the `frames` clause
+
+It states `specs.Emitted self.old.cfg input self.new.cache out.old out.new`. What `step` appends
+to `out` is two parts, in order:
+1. **First:** `respond`'s answer to a received frame (`replies`, built from `reply_of`), exactly as
+   `net::respond` gives it. So everything `respond` answered before, an ARP request for our
+   address or a ping, is still answered with the identical frame.
+2. **Then:** frames `s` with `AllOk cfg cache s`. Each one meets `FrameOk` (`specs/Route.antt`):
+   - Either it is exactly `arp_request cfg hop`: a broadcast ARP request from our MAC and IP.
+   - Or it meets `IpOut`. The frame parses as Ethernet from our MAC with type 0x0800, and its
+     payload parses as IPv4 from our IP. Its destination MAC is what the (new) ARP cache holds
+     for `next_hop cfg ip.dst`. `next_hop` gives the destination itself if it is on our subnet,
+     and the gateway otherwise.
+
+The pieces behind it are:
+- `route::route` and `route::flush` have the clause `Sent`. Lemmas `sent-none`, `sent-one` and
+  `sent-trans` compose it.
+- `route::next_hop`, `lookup`, `learn` and `arp_request` each equal their spec.
+- `on_frame` uses `outcome-out`, which takes respond's `Outcome` to `Emitted`.
+
+### `Stack::step`: the `slots` clause
+
+It states `specs.SlotsMoved self.old.cfg input self.old.slots self.new.slots result`. It holds for
+every slot index k. Either:
+- **`Opens`:** the input is `Connect`, the slot was free, and it now holds a fresh `tcp::Conn`
+  (`fresh local port iss`) stepped once on `Open`. Nothing is delivered for k.
+- **Or the slot is moved:** the new slot is `moved (slot_event cfg input old k) s`, and the bytes
+  delivered for k (`delivered k result`, the concatenation of its `Data` outputs) are exactly what
+  that step returned (`got`).
+
+`moved` is the only way a connection changes. If the slot is in use, it replaces the connection
+with `tcp::step`'s result on the event (`moved`, `specs/Table.antt`). Otherwise it leaves the slot
+alone. So every `Conn` is stepped only by `tcp::step`, and tcp's theorems apply to it.
+
+`slot_event` says which event each slot gets:
+- **A received TCP segment** goes only to `find slots src h`: the first in-use slot whose remote
+  IP, remote port and local port it names (`names`). It goes to that slot or to none, and every
+  other slot gets no event (`segment_event`, `is_index`).
+- **`Timer`** gives `Tick` to every slot.
+- **`Write` and `Shutdown`** give an event only to the slot they name.
+- **Everything else** gives no event.
+
+The pieces behind it are:
+- `table::drive` has the clause `Drove`.
+- The lemmas are `drove-point`, `delivered-told`, `delivered-append`, `kind-moved-found`,
+  `kind-moved-none`, `sweep-step`, `sweep-done` (the timer's loop), and `connect-found` and
+  `connect-none` with `first-free-some` (Connect).
+
+### `Stack::step`: the `told` clause
+
+For a received frame, `result ≡ frame_told ports slots (classify cfg f)`. The application is told
+one of two things:
+- the datagram, for UDP to a bound port (`udp_told`);
+- what the named slot's step told, for TCP.
+
+### `Stack::step`: the `header_ok` clause
+
+A TCP header that `classify` finds has its fields in their ranges (`HeaderOk`).
+
+### `Stack::step`: the `in_order` clause (tcp's theorem, lifted)
+
+It states `specs.InOrder self.old.cfg input self.old.slots self.new.slots result`. Take any slot k
+holding s, any stream S with `length S < 2^31`, any `isn < 2^32`, and any D with
+`RecvInv S isn s.conn.tcb D`. Suppose `PeerHonest cfg S isn s input` holds. Then:
+- **Either** `Connect` reused the slot (`Opens`). The slot was free, and its old connection is
+  gone.
+- **Or** the new slot n satisfies `RecvInv S isn n.conn.tcb (D ++ delivered k result)`.
+
+`RecvInv` is tcp's invariant:
+- the bytes delivered so far are a prefix of S;
+- nothing is delivered before the SYN;
+- RCV.NXT points just past them;
+- once the FIN is taken, they are all of S.
+
+Applied at every step, starting from `Conn::new`'s `starts` clause (`RecvInv S isn tcb []`), this
+gives the result for one connection. The concatenation of all `Data(k, _)` outputs for it is, at
+every point, a prefix of the peer's stream, in order, each byte once. After the peer's FIN, it is
+the whole stream.
+
+The proof is lemma `lifted-in-order` (`lemmas/Lifted.antt`). It uses `recv-moved`, `slot-facts`,
+`segment-facts` and `index-names`, and calls tcp's `in-order` on each step. tcp's range
+hypotheses come from two places:
+- `TcbOk` comes from the slots' range facts, via the run-time no-op `tcbs_ok(&[Slot])` and its
+  clause `AllTcbOk`;
+- `HeaderOk` comes from `header_ok`.
+
+**What is assumed about the peer** (`PeerHonest`, `specs/Props.antt`). Every TCP segment that a
+received frame carries and that names slot s's 4-tuple is `Honest` (tcp's sense) about S. That
+means:
+- its SYN is at isn;
+- its data are S's bytes at the position its sequence number names;
+- its FIN comes right after S.
+
+The peer may resend, reorder and duplicate segments freely. Nothing is assumed about segments for
+other 4-tuples, or about any other input. A third host that forges segments with this 4-tuple is
+outside the assumption. That case is covered only by totality and by `slots`: such a segment can
+still reach only that one connection, and only through `tcp::step`.
+
+### The demo's I/O contract
+
+This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
+- `turn(st, net, input)` makes the step and writes its frames. It is proved to meet
+  `always io { Own (Turning net cfg input io.old) io.log }`.
+- Its result clause is
+  `(frames) × Emitted cfg input st.new.cache [] frames × SentFrames net frames io.old io.new ok`.
+  That means: while it runs and when it returns, its only system calls are one `write` on `/net`
+  for each frame of `frames`, in order (`WroteFrames`). `frames` is exactly what `Stack::step`
+  emitted, so each write is respond's reply or a `FrameOk` frame. After a failed write, a prefix
+  has been written.
+- `send_frames` has the same clauses for any list of frames. The proof is in
+  `demo/proofs/Lib.antt`, with lemmas `wrote-snoc`, `take-snoc1` and `take-all` in
+  `demo/proofs/Io.antt`.
+- The main thread is the only one that writes to `/net`.
+- The reader thread reads `/net` through a `std::fs::File` session (`Logged::read`) that claims
+  nothing about its reads (`AnyCall`).
+
+## What is only tested
+
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 7 tests):
+  - ARP requests and pings are answered byte for byte as `respond` answers them.
+  - A UDP datagram waits for ARP. An off-subnet one asks for the gateway. Both go out, to the
+    peer's MAC, once the reply comes.
+  - UDP is received only on bound ports.
+  - Whole exchanges run against a `tcp::Conn` peer behind hand-built frames: a 300-byte response,
+    a 30000-byte one (beyond the 8192-byte window), and two lossy runs (every 5th or every 3rd of
+    our frames dropped). Each checks the exact bytes, the peer's close and the request received.
+  - 200 garbage frames change nothing visible.
+- **QEMU** (`tests/stack.py`, in `tests/all.sh`). The demo makes three HTTP/1.0 GETs to a Python
+  server on the host at 10.0.2.2:8089 (QEMU user networking). The script checks each byte count
+  and FNV-1a hash against what it sent, that the server closed first, that the connection ended,
+  and that each request arrived intact. The three GETs are:
+  - `/small`: 302 bytes.
+  - `/big`: 40042 bytes, more than the window.
+  - `/close`: the server closes without answering.
+- **QEMU, lossy** (`tests/stack.py --lossy`). The card is on a UDP backend. The script relays its
+  frames to a user-network hub in the same QEMU and drops every 7th frame each way. One run
+  dropped 21 frames, and every byte still came through. The run passes on 1 and on 2 CPUs.
+
+## What is not established
+
+- **Timing.** Nothing about liveness or timing is proved.
+- **The demo's control logic** (when to send the request, when to close) is not proved; only its
+  writes to `/net` are.
+- **The ticker.** `std::thread::sleep` (`nanosleep`) is `#[unconfined]` in std, and a spawned
+  thread can't call a function with `io` clauses. So the ticker waits with
+  `thread::park_timeout`, a timed futex wait that may return early. The main thread counts a
+  tick only once `Instant` (`clock_gettime`) shows at least 150 ms since the last one.
+- **The reader thread's reads** are not described by any contract (`AnyCall`).
+- **Performance.** tcp retransmits only the oldest segment, once per `Tick`, so the lossy `/big`
+  takes about 23 s.
+- **Segment size.** Received segments are not checked against an MSS.
+- **Not implemented:**
+  - IP fragment reassembly (a fragment is handled as if it were a whole packet, so its checksum
+    almost always fails);
+  - ICMP errors;
+  - choosing a source address;
+  - more than one interface;
+  - ARP cache expiry;
+  - DHCP (the address is fixed at 10.0.2.15).
+- **`Connect` reuse.** `Connect` may reuse an `Ended` slot. The theorem's `Opens` case says so;
+  there is no claim about the old connection after that.
+- **Ports and ISNs.** Local ports cycle through 49152–65535 without checking that a port is free.
+  ISNs advance by 2^24 per connection from `seed`.
+
+## netd's dropped pings (an open item from netd)
+
+netd answered 110 of 200 back-to-back maximum-size pings. The likely cause is the nucleus's
+receive side, not its 1024-entry queue limit. `nucleus/kernel.c` has `#define NRX 16`, and
+`docs/RUNTIME_ABI.md` says that while all 16 receive buffers are full and unread, the device drops
+frames. netd is single-threaded and writes each reply before its next read, with one frame in
+flight at a time, so a burst of pings soon fills 16 buffers. This was found by reading the source
+and was not confirmed by experiment.

@@ -1,0 +1,79 @@
+-- Next hop, the ARP cache, and what a frame we send is.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.net.types use ArpPacket, EthHeader, Identity, Ipv4Header
+from Rattle.net.specs.Formats use arp_write, eth_parse, eth_write, ipv4_parse
+from Rattle.net.specs.Respond use same, broadcast
+from Rattle.stack.types use ArpEntry, Config
+
+-- ---- Next hop
+
+-- `d` is on our subnet: it agrees with our address on every bit of the netmask (4 bytes).
+abbrev pub masked_eq : List ℕ → List ℕ → List ℕ → ℕ → Bool
+masked_eq d a m i = eqb (bit_and (get_or d i 0) (get_or m i 0)) (bit_and (get_or a i 0) (get_or m i 0))
+
+abbrev pub on_link : Config → List ℕ → Bool
+on_link cfg d =
+    masked_eq d cfg.me.ip cfg.netmask 0 && (masked_eq d cfg.me.ip cfg.netmask 1
+    && (masked_eq d cfg.me.ip cfg.netmask 2 && masked_eq d cfg.me.ip cfg.netmask 3))
+
+-- A packet to `d` goes to `d` itself on our subnet, else to the gateway.
+abbrev pub next_hop : Config → List ℕ → List ℕ
+next_hop cfg d = cond (on_link cfg d) d cfg.gateway
+
+-- ---- The ARP cache: a list of entries, the first for an address being the one used.
+
+abbrev pub lookup : List ArpEntry → List ℕ → Option (List ℕ)
+lookup [] _ = None
+lookup (e ∷ rest) ip = cond (same e.ip ip) (Some e.mac) (lookup rest ip)
+
+-- The entries not for `ip`.
+abbrev pub remove : List ArpEntry → List ℕ → List ArpEntry
+remove [] _ = []
+remove (e ∷ rest) ip = cond (same e.ip ip) (remove rest ip) (e ∷ remove rest ip)
+
+-- Learning that `ip` is at `mac`: that entry first, then the other entries of the first 7
+-- (so at most 8 in all, the oldest dropped first).
+abbrev pub learn : List ArpEntry → List ℕ → List ℕ → List ArpEntry
+learn c ip mac = record { ip = ip; mac = mac } ∷ remove (take 7 c) ip
+
+-- ---- Frames we send
+
+-- The ARP request (operation 1) for `hop`, broadcast from our addresses.
+abbrev pub arp_request : Config → List ℕ → List ℕ
+arp_request cfg hop =
+    eth_write (record { dst = broadcast; src = cfg.me.mac; ethertype = 2054 })
+        (arp_write (record { op = 1; sha = cfg.me.mac; spa = cfg.me.ip; tha = [ 0, 0, 0, 0, 0, 0 ]; tpa = hop }) [])
+
+-- An Ethernet frame from our hardware address carrying a well-formed IPv4 packet from our
+-- address (it parses: header checksum, lengths), sent to the hardware address that the cache
+-- gives for the packet's next hop.
+abbrev pub IpOut : Config → List ArpEntry → List ℕ → Type 0
+IpOut cfg c f =
+    (e : EthHeader) × (q : List ℕ) × (eth_parse f ≡ Some (e, q)) × (e.src ≡ cfg.me.mac) × (e.ethertype ≡ 2048)
+    × (ip : Ipv4Header) × (m : List ℕ) × (ipv4_parse q ≡ Some (ip, m)) × (ip.src ≡ cfg.me.ip)
+    × (lookup c (next_hop cfg ip.dst) ≡ Some e.dst)
+
+-- A frame we may send with cache `c`: an ARP request for some address, or an IPv4 frame as above.
+abbrev pub FrameOk : Config → List ArpEntry → List ℕ → Type 0
+FrameOk cfg c f = ((hop : List ℕ) × (f ≡ arp_request cfg hop)) ⊎ IpOut cfg c f
+
+abbrev pub AllOk : Config → List ArpEntry → List (List ℕ) → Type 0
+AllOk _ _ [] = ⊤
+AllOk cfg c (f ∷ rest) = FrameOk cfg c f × AllOk cfg c rest
+
+-- The frames appended to `old` are all ones we may send.
+abbrev pub Sent : Config → List ArpEntry → List (List ℕ) → List (List ℕ) → Type 0
+Sent cfg c old new = (s : List (List ℕ)) × (new ≡ old ++ s) × AllOk cfg c s

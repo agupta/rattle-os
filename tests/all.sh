@@ -99,6 +99,9 @@ QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py 
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
 # netd answers ARP and ping on a UDP-backed card; the script stops QEMU itself
 timeout 200 python3 tests/netd.py || r=1
+# the IP host fetches three pages over HTTP from the host, then again with frames dropped
+timeout 280 python3 tests/stack.py || r=1
+timeout 280 python3 tests/stack.py --lossy || r=1
 # the system image, five boots on one disk (tests/image.sh)
 sh tests/image.sh || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
