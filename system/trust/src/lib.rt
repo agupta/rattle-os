@@ -236,16 +236,31 @@ impl Verifier for Trust {
     }
 }
 
+/// Appends the bytes of the `Data` events to `out` (`specs.app_data`).
+fn push_data(out: &mut Vec<u8>, evs: &[Event])
+    ensures { out.new ≡ out.old ++ specs.app_data evs.now }
+{
+    for e in evs {
+        match e {
+            Event::Data(d) => out.extend_from_bytes(d.as_slice()),
+            _ => {}
+        }
+    }
+}
+
 /// A TLS 1.3 client connection that authenticates the server: a `tls::Client` and the `Trust`
 /// verifier it uses, kept together so that nothing else can call the verifier in between.
 ///
 /// The invariant `facts` is `tls`'s `VFacts` for this verifier: what the client records as
 /// accepted (its `auth`, `chain` and CertificateVerify fields) was accepted by `trust`, so
-/// `specs.ChainOk` holds for the chain and `specs.SignedBy` for the signature.
+/// `specs.ChainOk` holds for the chain and `specs.SignedBy` for the signature. `received` is all
+/// the application data the client has reported: `specs.app_data` of every `step`'s events, in
+/// order (clause `received`).
 #[derive(Drop)]
 pub struct Connection {
     client: Client,
     trust: Trust,
+    received: Vec<u8>,
     ghost facts: {
         VFacts (λ t n c. specs.ChainOk t.anchors t.now n c) (λ t c. specs.Pending t.leaf c) (λ t c s co g. specs.SignedBy c s co g) trust client
     },
@@ -257,13 +272,15 @@ impl Connection {
     /// randomness (`/random` on the nucleus).
     pub fn new(trust: Trust, random: [u8; 32], private: [u8; 32], host: &[u8]) -> Connection
         ensures made { (result.trust ≡ trust) × (result.client.name ≡ host.now) × (result.client.verified ≡ false) }
+        ensures empty { result.received ≡ [] }
     {
-        Connection { client: Client::new(random, private, host), trust: trust }
+        Connection { client: Client::new(random, private, host), trust: trust, received: Vec::new() }
     }
 
     /// The ClientHello record (see `tls::Client::start`).
     pub fn start(&mut self) -> Vec<u8>
         ensures same { self.new.trust ≡ self.old.trust }
+        ensures kept { (self.new.client.name ≡ self.old.client.name) × (self.new.received ≡ self.old.received) }
     {
         self.client.start()
     }
@@ -277,8 +294,17 @@ impl Connection {
     pub fn step(&mut self, input: &[u8]) -> (Vec<u8>, Vec<Event>)
         ensures same { (self.new.trust.anchors ≡ self.old.trust.anchors) × (self.new.trust.now ≡ self.old.trust.now) }
         ensures data_authenticated { has_data result.1 ≡ true → specs.Authenticated self.new.trust.anchors self.new.trust.now self.new.client }
+        // Once the Finished is checked, the server is authenticated; that is never undone.
+        ensures authenticated {
+            (self.new.client.verified ≡ true → specs.Authenticated self.new.trust.anchors self.new.trust.now self.new.client)
+            × (self.old.client.verified ≡ true → self.new.client.verified ≡ true)
+        }
+        // The application data reported is added to `received`, in order; the name is kept.
+        ensures received { self.new.received ≡ self.old.received ++ specs.app_data result.1 }
+        ensures name { self.new.client.name ≡ self.old.client.name }
     {
         let r = self.client.step(input, &mut self.trust);
+        push_data(&mut self.received, r.1.as_slice());
         r
     }
 
@@ -291,8 +317,18 @@ impl Connection {
 
     /// Application data for the server (see `tls::Client::send`): `None` before the handshake
     /// is done.
+    ///
+    /// `authenticated`: records come out only if the server was authenticated before the call.
     pub fn send(&mut self, data: &[u8]) -> Option<Vec<u8>>
         ensures same { self.new.trust ≡ self.old.trust }
+        ensures authenticated {
+            (r : List ℕ) → result ≡ Some r → specs.Authenticated self.old.trust.anchors self.old.trust.now self.old.client
+        }
+        ensures kept {
+            (specs.Authenticated self.old.trust.anchors self.old.trust.now self.old.client
+                → specs.Authenticated self.new.trust.anchors self.new.trust.now self.new.client)
+            × (self.new.client.name ≡ self.old.client.name) × (self.new.received ≡ self.old.received)
+        }
     {
         self.client.send(data)
     }
@@ -300,6 +336,11 @@ impl Connection {
     /// close_notify; the connection is then over.
     pub fn close(&mut self) -> Vec<u8>
         ensures same { self.new.trust ≡ self.old.trust }
+        ensures kept {
+            (specs.Authenticated self.old.trust.anchors self.old.trust.now self.old.client
+                → specs.Authenticated self.new.trust.anchors self.new.trust.now self.new.client)
+            × (self.new.client.name ≡ self.old.client.name) × (self.new.received ≡ self.old.received)
+        }
     {
         self.client.close()
     }
