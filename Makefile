@@ -56,3 +56,10 @@ test: build/nucleus.elf $(TESTS:%=build/%.elf)
 clean:
 	rm -rf build
 .PHONY: run test clean
+
+# netd (system/netd) is built and verified on the Rattle host; tests/netd.py drives it with raw frames.
+build/netd.elf: $(shell find system/netd system/net -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //netd/... //net
+	timeout 300 tools/rbuild fetch //netd:netd $@
+test: build/netd.elf
