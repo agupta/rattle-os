@@ -1,0 +1,612 @@
+//! Certificates (RFC 5280 4.1). Each function mirrors its namesake in `specs/Cert.antt`, where the
+//! ASN.1 is quoted.
+
+use crate::bytes::{copy, same};
+use crate::der::{bits, contents, expect, is_true, magnitude, octets_ok, oid_ok, positive, time, tlv, whole};
+use crate::{Certificate, Extensions, RsaKey, Tlv};
+
+fn alg_params(b: &[u8], a: Tlv, o: Tlv) -> Option<Tlv>
+    requires { a.start + a.len ≤ length b.now }
+    requires { o.start + o.len ≤ a.start + a.len }
+    ensures value { result ≡ specs.alg_params b.now a o }
+    ensures same { (t : _) → result ≡ Some t → t ≡ a }
+{
+    let lim = a.start + a.len;
+    if o.start + o.len == lim {
+        return Some(a);
+    }
+    match tlv(b, o.start + o.len, lim) {
+        None => None,
+        Some(p) => {
+            if p.start + p.len == lim {
+                Some(a)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// An AlgorithmIdentifier at `at` (`specs.alg_id`).
+fn alg_id(b: &[u8], at: usize, lim: usize) -> Option<Tlv>
+    requires { lim ≤ length b.now }
+    ensures value { result ≡ specs.alg_id b.now at lim }
+    ensures inside { (t : _) → result ≡ Some t → specs.Inside at lim t }
+{
+    let a = match expect(b, at, lim, 48) {
+        None => return None,
+        Some(a) => a,
+    };
+    let o = match expect(b, a.start, a.start + a.len, 6) {
+        None => return None,
+        Some(o) => o,
+    };
+    if !oid_ok(b, o) {
+        return None;
+    }
+    alg_params(b, a, o)
+}
+
+/// Version v3 inside the [0] element `v` (`specs.version_ok`).
+fn version_ok(b: &[u8], v: Tlv) -> bool
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.version_ok b.now v }
+{
+    match expect(b, v.start, v.start + v.len, 2) {
+        None => false,
+        Some(i) => i.start + i.len == v.start + v.len && i.len == 1 && b[i.start] == 2,
+    }
+}
+
+/// The two times of a Validity `v` (`specs.validity`).
+fn validity(b: &[u8], v: Tlv) -> Option<(u64, u64)>
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.validity b.now v }
+{
+    let lim = v.start + v.len;
+    let x = match tlv(b, v.start, lim) {
+        None => return None,
+        Some(x) => x,
+    };
+    let nb = match time(b, x) {
+        None => return None,
+        Some(nb) => nb,
+    };
+    let y = match tlv(b, x.start + x.len, lim) {
+        None => return None,
+        Some(y) => y,
+    };
+    if y.start + y.len != lim {
+        return None;
+    }
+    match time(b, y) {
+        None => None,
+        Some(na) => Some((nb, na)),
+    }
+}
+
+/// The RSAPublicKey inside the subjectPublicKey BIT STRING `k` (`specs.rsa_key`).
+fn rsa_key(b: &[u8], k: Tlv) -> Option<RsaKey>
+    requires { 1 ≤ k.len }
+    requires { k.start + k.len ≤ length b.now }
+    ensures { result ≡ specs.rsa_key b.now k }
+{
+    let lim = k.start + k.len;
+    let s = match expect(b, k.start + 1, lim, 48) {
+        None => return None,
+        Some(s) => s,
+    };
+    let send = s.start + s.len;
+    if send != lim {
+        return None;
+    }
+    let n = match expect(b, s.start, send, 2) {
+        None => return None,
+        Some(n) => n,
+    };
+    if !positive(b, n) {
+        return None;
+    }
+    let e = match expect(b, n.start + n.len, send, 2) {
+        None => return None,
+        Some(e) => e,
+    };
+    if !(e.start + e.len == send && positive(b, e)) {
+        return None;
+    }
+    Some(RsaKey { modulus: copy(magnitude(b, n)), exponent: copy(magnitude(b, e)) })
+}
+
+/// The decoded key, if the algorithm is rsaEncryption (`specs.key_rsa`).
+fn key_rsa(b: &[u8], ka: Tlv, kb: Tlv) -> Option<Option<RsaKey>>
+    requires { ka.at ≤ ka.start }
+    requires { ka.start + ka.len ≤ length b.now }
+    requires { 1 ≤ kb.len }
+    requires { kb.start + kb.len ≤ length b.now }
+    ensures { result ≡ specs.key_rsa b.now ka kb }
+{
+    if same(whole(b, ka), &[48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0]) {
+        match rsa_key(b, kb) {
+            None => None,
+            Some(r) => Some(Some(r)),
+        }
+    } else {
+        Some(None)
+    }
+}
+
+fn no_extensions() -> Extensions
+    ensures { result ≡ specs.no_extensions }
+{
+    Extensions {
+        seen_bc: false,
+        seen_ku: false,
+        seen_san: false,
+        is_ca: false,
+        path_len: None,
+        key_usage: None,
+        dns_names: Vec::new(),
+        unknown_critical: false,
+    }
+}
+
+/// BasicConstraints in the extnValue `v` (`specs.basic`).
+fn basic(b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.basic b.now v st }
+{
+    let vend = v.start + v.len;
+    let s = match expect(b, v.start, vend, 48) {
+        None => return None,
+        Some(s) => s,
+    };
+    let send = s.start + s.len;
+    if send != vend {
+        return None;
+    }
+    let mut st = st;
+    if s.len == 0 {
+        st.seen_bc = true;
+        return Some(st);
+    }
+    let c = match expect(b, s.start, send, 1) {
+        None => return None,
+        Some(c) => c,
+    };
+    if !is_true(b, c) {
+        return None;
+    }
+    if c.start + c.len == send {
+        st.seen_bc = true;
+        st.is_ca = true;
+        return Some(st);
+    }
+    let p = match expect(b, c.start + c.len, send, 2) {
+        None => return None,
+        Some(p) => p,
+    };
+    if !(p.start + p.len == send && p.len == 1 && b[p.start] < 128) {
+        return None;
+    }
+    st.seen_bc = true;
+    st.is_ca = true;
+    st.path_len = Some(b[p.start]);
+    Some(st)
+}
+
+fn pow2(u: u8) -> u8
+    requires { u ≤ 7 }
+    ensures { result ≡ 2 ^ u }
+{
+    if u == 0 {
+        1
+    } else if u == 1 {
+        2
+    } else if u == 2 {
+        4
+    } else if u == 3 {
+        8
+    } else if u == 4 {
+        16
+    } else if u == 5 {
+        32
+    } else if u == 6 {
+        64
+    } else {
+        128
+    }
+}
+
+fn ku_last(u: u8, x: u8) -> bool
+    ensures { result ≡ specs.ku_last u x }
+{
+    if u > 7 {
+        return false;
+    }
+    let p = pow2(u);
+    x % p == 0 && x / p % 2 == 1
+}
+
+/// The named bits of a KeyUsage BIT STRING `k` (`specs.ku_bits`).
+fn ku_bits(b: &[u8], k: Tlv) -> Option<u16>
+    requires { k.start + k.len ≤ length b.now }
+    ensures { result ≡ specs.ku_bits b.now k }
+{
+    if k.len == 2 {
+        if ku_last(b[k.start], b[k.start + 1]) {
+            return Some(b[k.start + 1] as u16 * 256);
+        }
+        return None;
+    }
+    if k.len == 3 {
+        if b[k.start] == 7 && b[k.start + 2] == 128 {
+            return Some(b[k.start + 1] as u16 * 256 + 128);
+        }
+        return None;
+    }
+    None
+}
+
+/// KeyUsage in the extnValue `v` (`specs.key_usage`).
+fn key_usage(b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.key_usage b.now v st }
+{
+    let vend = v.start + v.len;
+    let k = match expect(b, v.start, vend, 3) {
+        None => return None,
+        Some(k) => k,
+    };
+    if k.start + k.len != vend {
+        return None;
+    }
+    match ku_bits(b, k) {
+        None => None,
+        Some(u) => {
+            let mut st = st;
+            st.seen_ku = true;
+            st.key_usage = Some(u);
+            Some(st)
+        }
+    }
+}
+
+fn other_name_tag(t: u8) -> bool
+    ensures { result ≡ specs.other_name_tag t }
+{
+    t == 160 || t == 129 || t == 163 || t == 164 || t == 165 || t == 134 || t == 135 || t == 136
+}
+
+/// The dNSName entries of the GeneralNames from `at` to `lim` (`specs.names`).
+fn names(b: &[u8], fuel: usize, at: usize, lim: usize) -> Option<Vec<Vec<u8>>>
+    requires { lim ≤ length b.now }
+    ensures { result ≡ specs.names b.now fuel at lim [] }
+{
+    let mut f = fuel;
+    let mut pos = at;
+    let mut acc: Vec<Vec<u8>> = Vec::new();
+    loop {
+        if f == 0 {
+            return None;
+        }
+        if lim <= pos {
+            return Some(acc);
+        }
+        let n = match tlv(b, pos, lim) {
+            None => return None,
+            Some(n) => n,
+        };
+        if n.tag == 130 {
+            if n.len == 0 {
+                return None;
+            }
+            acc.push(copy(contents(b, n)));
+        } else if !other_name_tag(n.tag) {
+            return None;
+        }
+        pos = n.start + n.len;
+        f -= 1;
+    }
+}
+
+/// SubjectAltName in the extnValue `v` (`specs.alt_name`).
+fn alt_name(b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.alt_name b.now v st }
+{
+    let vend = v.start + v.len;
+    let g = match expect(b, v.start, vend, 48) {
+        None => return None,
+        Some(g) => g,
+    };
+    if !(g.start + g.len == vend && g.len >= 1) {
+        return None;
+    }
+    match names(b, g.len, g.start, g.start + g.len) {
+        None => None,
+        Some(ns) => {
+            let mut st = st;
+            st.seen_san = true;
+            st.dns_names = ns;
+            Some(st)
+        }
+    }
+}
+
+/// What one extension does (`specs.ext_known`).
+fn ext_known(b: &[u8], oid: &[u8], crit: bool, v: Tlv, st: Extensions) -> Option<Extensions>
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.ext_known b.now oid.now crit v st }
+{
+    if same(oid, &[85, 29, 19]) {
+        if st.seen_bc {
+            return None;
+        }
+        return basic(b, v, st);
+    }
+    if same(oid, &[85, 29, 15]) {
+        if st.seen_ku {
+            return None;
+        }
+        return key_usage(b, v, st);
+    }
+    if same(oid, &[85, 29, 17]) {
+        if st.seen_san {
+            return None;
+        }
+        return alt_name(b, v, st);
+    }
+    let mut st = st;
+    if crit {
+        st.unknown_critical = true;
+    }
+    Some(st)
+}
+
+fn ext_value(b: &[u8], e: Tlv, id: Tlv, crit: bool, v: Tlv, st: Extensions) -> Option<Extensions>
+    requires { id.start + id.len ≤ length b.now }
+    requires { e.start + e.len ≤ length b.now }
+    requires { v.start + v.len ≤ length b.now }
+    ensures { result ≡ specs.ext_value b.now e id crit v st }
+{
+    if v.start + v.len != e.start + e.len {
+        return None;
+    }
+    ext_known(b, contents(b, id), crit, v, st)
+}
+
+/// One Extension SEQUENCE `e` (`specs.extension`).
+fn extension(b: &[u8], e: Tlv, st: Extensions) -> Option<Extensions>
+    requires { e.start + e.len ≤ length b.now }
+    ensures { result ≡ specs.extension b.now e st }
+{
+    let eend = e.start + e.len;
+    let id = match expect(b, e.start, eend, 6) {
+        None => return None,
+        Some(id) => id,
+    };
+    if !oid_ok(b, id) {
+        return None;
+    }
+    let t = match tlv(b, id.start + id.len, eend) {
+        None => return None,
+        Some(t) => t,
+    };
+    if t.tag == 1 {
+        if !is_true(b, t) {
+            return None;
+        }
+        match expect(b, t.start + t.len, eend, 4) {
+            None => None,
+            Some(v) => ext_value(b, e, id, true, v, st),
+        }
+    } else if t.tag == 4 {
+        ext_value(b, e, id, false, t, st)
+    } else {
+        None
+    }
+}
+
+/// The Extension elements from `at` to `lim`, applied in order (`specs.ext_list`).
+fn ext_list(b: &[u8], fuel: usize, at: usize, lim: usize, st: Extensions) -> Option<Extensions>
+    requires { lim ≤ length b.now }
+    ensures { result ≡ specs.ext_list b.now fuel at lim st }
+{
+    let mut f = fuel;
+    let mut pos = at;
+    let mut cur = st;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        if lim <= pos {
+            return Some(cur);
+        }
+        let e = match expect(b, pos, lim, 48) {
+            None => return None,
+            Some(e) => e,
+        };
+        cur = match extension(b, e, cur) {
+            None => return None,
+            Some(s) => s,
+        };
+        pos = e.start + e.len;
+        f -= 1;
+    }
+}
+
+/// The optional [3] Extensions from `at` to the end `lim` of the TBSCertificate (`specs.extensions`).
+fn extensions(b: &[u8], at: usize, lim: usize) -> Option<Extensions>
+    requires { lim ≤ length b.now }
+    ensures { result ≡ specs.extensions b.now at lim }
+{
+    if at == lim {
+        return Some(no_extensions());
+    }
+    let x = match expect(b, at, lim, 163) {
+        None => return None,
+        Some(x) => x,
+    };
+    if x.start + x.len != lim {
+        return None;
+    }
+    let s = match expect(b, x.start, lim, 48) {
+        None => return None,
+        Some(s) => s,
+    };
+    if !(s.start + s.len == lim && s.len >= 1) {
+        return None;
+    }
+    ext_list(b, s.len, s.start, lim, no_extensions())
+}
+
+/// SubjectPublicKeyInfo `pk` and what follows it (`specs.subject_key`).
+fn subject_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, iss: Tlv, su: Tlv, vt: (u64, u64), pk: Tlv) -> Option<Certificate>
+    requires { t.at ≤ t.start }
+    requires { t.start + t.len ≤ length b.now }
+    requires { a.at ≤ a.start }
+    requires { a.start + a.len ≤ length b.now }
+    requires { 1 ≤ s.len }
+    requires { s.start + s.len ≤ length b.now }
+    requires { n.start + n.len ≤ length b.now }
+    requires { iss.at ≤ iss.start }
+    requires { iss.start + iss.len ≤ length b.now }
+    requires { su.at ≤ su.start }
+    requires { su.start + su.len ≤ length b.now }
+    requires { pk.start + pk.len ≤ t.start + t.len }
+    ensures { result ≡ specs.subject_key b.now t a s n iss su vt pk }
+{
+    let pend = pk.start + pk.len;
+    let ka = match alg_id(b, pk.start, pend) {
+        None => return None,
+        Some(ka) => ka,
+    };
+    let kb = match expect(b, ka.start + ka.len, pend, 3) {
+        None => return None,
+        Some(kb) => kb,
+    };
+    if !(kb.start + kb.len == pend && octets_ok(b, kb)) {
+        return None;
+    }
+    let r = match key_rsa(b, ka, kb) {
+        None => return None,
+        Some(r) => r,
+    };
+    match extensions(b, pend, t.start + t.len) {
+        None => None,
+        Some(x) => Some(Certificate {
+            tbs: copy(whole(b, t)),
+            serial: copy(contents(b, n)),
+            sig_alg: copy(whole(b, a)),
+            issuer: copy(whole(b, iss)),
+            subject: copy(whole(b, su)),
+            not_before: vt.0,
+            not_after: vt.1,
+            key_alg: copy(whole(b, ka)),
+            key: copy(bits(b, kb)),
+            rsa: r,
+            signature: copy(bits(b, s)),
+            ext: x,
+        }),
+    }
+}
+
+/// Issuer, validity, subject and key after the inner signature algorithm `ia` (`specs.names_and_key`).
+fn names_and_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, ia: Tlv) -> Option<Certificate>
+    requires { t.at ≤ t.start }
+    requires { t.start + t.len ≤ length b.now }
+    requires { a.at ≤ a.start }
+    requires { a.start + a.len ≤ length b.now }
+    requires { 1 ≤ s.len }
+    requires { s.start + s.len ≤ length b.now }
+    requires { n.start + n.len ≤ length b.now }
+    requires { ia.start + ia.len ≤ t.start + t.len }
+    ensures { result ≡ specs.names_and_key b.now t a s n ia }
+{
+    let tend = t.start + t.len;
+    let iss = match expect(b, ia.start + ia.len, tend, 48) {
+        None => return None,
+        Some(iss) => iss,
+    };
+    let va = match expect(b, iss.start + iss.len, tend, 48) {
+        None => return None,
+        Some(va) => va,
+    };
+    let vt = match validity(b, va) {
+        None => return None,
+        Some(vt) => vt,
+    };
+    let su = match expect(b, va.start + va.len, tend, 48) {
+        None => return None,
+        Some(su) => su,
+    };
+    match expect(b, su.start + su.len, tend, 48) {
+        None => None,
+        Some(pk) => subject_key(b, t, a, s, n, iss, su, vt, pk),
+    }
+}
+
+/// The fields of the TBSCertificate `t` (`specs.tbs_fields`).
+fn tbs_fields(b: &[u8], t: Tlv, a: Tlv, s: Tlv) -> Option<Certificate>
+    requires { t.at ≤ t.start }
+    requires { t.start + t.len ≤ length b.now }
+    requires { a.at ≤ a.start }
+    requires { a.start + a.len ≤ length b.now }
+    requires { 1 ≤ s.len }
+    requires { s.start + s.len ≤ length b.now }
+    ensures { result ≡ specs.tbs_fields b.now t a s }
+{
+    let tend = t.start + t.len;
+    let v = match expect(b, t.start, tend, 160) {
+        None => return None,
+        Some(v) => v,
+    };
+    if !version_ok(b, v) {
+        return None;
+    }
+    let n = match expect(b, v.start + v.len, tend, 2) {
+        None => return None,
+        Some(n) => n,
+    };
+    if !(positive(b, n) && n.len <= 20) {
+        return None;
+    }
+    let ia = match alg_id(b, n.start + n.len, tend) {
+        None => return None,
+        Some(ia) => ia,
+    };
+    if !same(whole(b, ia), whole(b, a)) {
+        return None;
+    }
+    names_and_key(b, t, a, s, n, ia)
+}
+
+/// Parses a DER certificate that is the whole of `b` (`specs.parse_certificate`).
+pub fn parse_certificate(b: &[u8]) -> Option<Certificate>
+    ensures { result ≡ specs.parse_certificate b.now }
+{
+    let c = match expect(b, 0, b.len(), 48) {
+        None => return None,
+        Some(c) => c,
+    };
+    let cend = c.start + c.len;
+    if cend != b.len() {
+        return None;
+    }
+    let t = match expect(b, c.start, cend, 48) {
+        None => return None,
+        Some(t) => t,
+    };
+    let a = match alg_id(b, t.start + t.len, cend) {
+        None => return None,
+        Some(a) => a,
+    };
+    let s = match expect(b, a.start + a.len, cend, 3) {
+        None => return None,
+        Some(s) => s,
+    };
+    if !(s.start + s.len == cend && octets_ok(b, s)) {
+        return None;
+    }
+    tbs_fields(b, t, a, s)
+}
