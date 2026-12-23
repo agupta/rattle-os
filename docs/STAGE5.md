@@ -219,3 +219,41 @@ writes added to the per-command call lists (`/fb` writes are not disk writes: `r
 - `demo` binary on the nucleus: `/fb`, `/kbd`, `/mouse`; a few built-in pages linking to each
   other and to objects put in an in-memory store at start-up. QEMU test: keys and mouse over QMP,
   screendumps checked against an independent Python model, the visited targets logged on serial.
+
+# Stage 5, wave 4 interfaces: authenticating TLS
+
+## rsa: big numbers and RSA signature verification (crate `system/rsa`, depends on `//store`)
+
+- `BigUint` over 64-bit limbs (or smaller if proofs demand), with a model `value : ℕ`: from/to
+  big-endian bytes, compare, add, sub, mul, `mod_mul`, `mod_pow(base, exp, modulus)`, each proved
+  equal to the operation on ℕ; sizes up to 4096 bits.
+- `verify_pkcs1_v15_sha256(n, e, message, signature) -> bool` (RFC 8017 §8.2.2 with
+  EMSA-PKCS1-v1_5, full-length exact comparison of the encoded message, no BER leniency) and
+  `verify_pss_sha256(n, e, message, signature) -> bool` (§8.1.2, MGF1-SHA256, salt length 32),
+  each proved equal to a spec written from the RFC over ℕ and byte lists. Public-key operations
+  only. Total, never panics, on any input (including modulus 0 or even, oversized signatures).
+- Tests: signatures made independently with Python/OpenSSL on this machine for 2048, 3072 and
+  4096-bit keys, corrupted variants, and known forgery shapes (Bleichenbacher e=3 padding garbage).
+- Not claimed: constant time. SHA-384/512 variants are a later addition.
+
+## x509: DER and certificates (crate `system/x509`, pure)
+
+- DER reader (X.690): tag, definite length (minimal encoding enforced), nested TLVs, INTEGER,
+  OID, BIT STRING, OCTET STRING, UTCTime/GeneralizedTime, the string types as bytes. Proved: equals
+  a spec parser; no over-read; every returned slice lies inside its parent; total on any bytes.
+- `parse_certificate(&[u8]) -> Option<Certificate>` (RFC 5280 §4.1): the `tbsCertificate` bytes
+  exactly as signed, serial, signature algorithm (inner and outer must match), issuer and subject
+  as raw DER (for byte comparison), validity, subject public key (algorithm OID + key bits; RSA
+  keys decoded to modulus and exponent), and the extensions that matter: basicConstraints,
+  keyUsage, subjectAltName (dNSName entries), with unknown critical extensions making the
+  certificate unusable. Equals a spec parser.
+- `match_hostname(pattern, host) -> bool` per RFC 6125 (one leftmost wildcard label, ASCII
+  case-insensitive), against a spec.
+- `check_chain(chain, anchors, host, now, verify_sig) -> Result<(), Reason>`: each certificate is
+  signed by the next (through the `verify_sig` hook, so this crate has no crypto), issuer/subject
+  names chain byte for byte, every certificate is within its validity at `now`, issuers are CAs
+  within path length, the last is signed by a trust anchor, the leaf matches `host`. Proved equal
+  to a spec predicate that states exactly those conditions; a chain accepted implies each one.
+- Tests: real-shaped certificates generated with OpenSSL on this machine (RSA and ECDSA leaf,
+  intermediate, root; expired; wrong host; non-CA issuer; bad path length; unknown critical
+  extension), parsed fields compared with OpenSSL's own dump.
