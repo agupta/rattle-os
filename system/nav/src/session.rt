@@ -1,0 +1,165 @@
+//! The session (`specs/Session.antt`): the browser's loads turned into answers (built-in pages,
+//! store objects, error pages) or into a `fetch::Fetch` of the resolved address, and what each
+//! step of that fetch does to the browser.
+
+use crate::{pages, Kind, Loading, Progress, Session};
+use crate::render::shown_for;
+use crate::resolve::{classify, resolve};
+use browse::{Browser, Effect, Input};
+use fetch::{Event, Fetch, Params, Status};
+use stack::{Output, Stack};
+use std::mem;
+use store::Store;
+use wire::bytes::copy;
+
+ghost { use Rattle.browse.specs as browse };
+
+/// What one input to the session came to.
+#[derive(Drop)]
+pub struct Outcome {
+    /// The screen should be drawn again.
+    pub redraw: bool,
+    /// The user asked to quit.
+    pub quit: bool,
+    /// A load was given up (superseded); the caller may close its connection.
+    pub dropped: Option<Loading>,
+}
+
+impl Session {
+    /// The session of `browser`, with no load under way.
+    pub fn new(browser: Browser, params: Params) -> Session
+        ensures { (result.load ≡ None) × (result.params ≡ params) }
+    {
+        Session { browser, load: None, params }
+    }
+
+    /// The browser's load of target `asked`. Any load under way is given up (and returned). The
+    /// target is resolved against the address of the page shown. A web address starts a fetch
+    /// (`Started`); any other is answered at once, under the resolved address: a built-in page, an
+    /// object of `store`, or an error page.
+    pub fn begin(&mut self, asked: Vec<u8>, store: &Store) -> Option<Loading>
+        ensures web {
+            specs.classify (specs.resolve self.old.browser.page.target asked) ≡ types.Web
+              → specs.Started self.new.load asked (specs.resolve self.old.browser.page.target asked) self.old.params
+        }
+        ensures answered {
+            specs.classify (specs.resolve self.old.browser.page.target asked) ≢ types.Web
+              → self.old.browser.pending ≡ Some asked
+              → (self.new.browser.page.target ≡ specs.resolve self.old.browser.page.target asked)
+                × (self.new.browser.history ≡ self.old.browser.history ++ [ self.old.browser.page ])
+                × (self.new.load ≡ None)
+        }
+        ensures params { self.new.params ≡ self.old.params }
+    {
+        let dropped = mem::replace(&mut self.load, None);
+        let url = resolve(self.browser.target(), asked.as_slice());
+        match classify(url.as_slice()) {
+            Kind::Web => {
+                let fetch = Fetch::new(url.as_slice(), self.params);
+                self.load = Some(Loading { asked, url, fetch });
+            }
+            Kind::Https => {
+                let bytes = pages::https(url.as_slice());
+                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+            }
+            Kind::About => {
+                let bytes = match pages::about(&url[6..]) {
+                    Some(b) => b,
+                    None => pages::no_about(url.as_slice()),
+                };
+                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+            }
+            Kind::Store => {
+                let bytes = match pages::store_hash(url.as_slice()) {
+                    Some(hash) => match store.get(&hash) {
+                        Some(object) => copy(object),
+                        None => pages::no_object(url.as_slice(), true),
+                    },
+                    None => pages::no_object(url.as_slice(), false),
+                };
+                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+            }
+            Kind::Unknown => {
+                let bytes = pages::unknown(url.as_slice());
+                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+            }
+        }
+        dropped
+    }
+
+    /// One input for the browser, and the loads it asks for.
+    pub fn input(&mut self, input: Input, store: &Store) -> Outcome {
+        let effects = self.browser.step(input);
+        let mut out = Outcome { redraw: false, quit: false, dropped: None };
+        for e in effects {
+            match e {
+                Effect::Load(t) => {
+                    let dropped = self.begin(t, store);
+                    match dropped {
+                        Some(l) => out.dropped = Some(l),
+                        None => {}
+                    }
+                    out.redraw = true;
+                }
+                Effect::Redraw => out.redraw = true,
+                Effect::Quit => out.quit = true,
+            }
+        }
+        out
+    }
+
+    /// Gives up the load under way, if any, and returns it; the browser no longer waits for it.
+    pub fn cancel(&mut self) -> Option<Loading>
+        ensures load { self.new.load ≡ None }
+        ensures pending { self.new.browser.pending ≡ None }
+    {
+        let _ = self.browser.cancel();
+        mem::replace(&mut self.load, None)
+    }
+
+    /// One event for the load's fetch (`Fetch::step`, which steps `stack`): a response is shown as
+    /// `shown_for` shows it, a failure as an error page, both under the fetch's address.
+    pub fn fetch_step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Progress
+        ensures stack { specs.StackRan self.old.load ev stack.old frames.old told.old stack.new frames.new told.new }
+        ensures done { specs.ShowsDone self.old.load ev self.old.browser self.new.browser }
+        ensures failed { specs.ShowsFailed self.old.load ev self.old.browser self.new.browser }
+        ensures kept { specs.Kept self.old.load ev self.old.browser self.new.browser self.new.load }
+        ensures params { self.new.params ≡ self.old.params }
+    {
+        match mem::replace(&mut self.load, None) {
+            None => Progress::Idle,
+            Some(l) => self.step_load(l, stack, ev, frames, told),
+        }
+    }
+
+    fn step_load(&mut self, l: Loading, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Progress
+        requires { self.old.load ≡ None }
+        ensures stack { specs.StackRan (Some l) ev stack.old frames.old told.old stack.new frames.new told.new }
+        ensures done { specs.ShowsDone (Some l) ev self.old.browser self.new.browser }
+        ensures failed { specs.ShowsFailed (Some l) ev self.old.browser self.new.browser }
+        ensures kept { specs.Kept (Some l) ev self.old.browser self.new.browser self.new.load }
+        ensures params { self.new.params ≡ self.old.params }
+    {
+        let mut l = l;
+        let status = l.fetch.step(stack, ev, frames, told);
+        match status {
+            Status::Pending => {
+                self.load = Some(l);
+                Progress::Working
+            }
+            Status::Done(r) => {
+                let url = copy(l.fetch.url.as_slice());
+                let bytes = shown_for(url.as_slice(), &r);
+                let _ = self.browser.arrive(l.asked.as_slice(), url, bytes);
+                Progress::Shown
+            }
+            Status::Failed(e) => {
+                let url = copy(l.fetch.url.as_slice());
+                let bytes = pages::fetch_failed(url.as_slice(), e);
+                let _ = self.browser.arrive(l.asked.as_slice(), url, bytes);
+                Progress::Failed
+            }
+            Status::Over => Progress::Idle,
+        }
+    }
+}
