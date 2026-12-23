@@ -69,6 +69,24 @@ fb smp4_fb 4
 kbd kbd std 1 build/kbd.elf 'kbd: reading'
 kbd kbd_nofb none 1 build/kbd_nofb.elf 'kbd: no display'
 kbd smp4_kbd std 4 build/kbd.elf 'CPU 3 up'
+# the gfx demo (system/gfx/demo) draws on /fb and exits; hold.c keeps the machine up until the
+# host has taken the screendump, which gfx's own model (check.py) then checks pixel by pixel
+rm -f build/gfxdemo.ppm
+QARGS="-qmp unix:build/gfxdemo.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/gfxdemo.log 'demo: drawn on /fb' \
+    && python3 tests/qmp.py dump build/gfxdemo.qmp build/gfxdemo.ppm; printf '\n'" \
+    t gfxdemo 0 'display: 1024x768x32 at;demo: drawn on /fb;hold ok' build/gfxdemo.elf build/hold.elf
+python3 system/gfx/demo/check.py build/gfxdemo.ppm >build/gfxdemo.check 2>&1 \
+    && echo "PASS gfxdemo: $(tail -1 build/gfxdemo.check)" || { echo "FAIL gfxdemo: $(tail -1 build/gfxdemo.check)"; r=1; }
+# the terminal (system/term/demo): keys typed over QMP (a shifted quote, capitals and !, a
+# backspace), the screen dumped after `help` and checked against tests/termcheck.py's model;
+# then `halt` ends the program
+TERM_KEYS='p u t spc shift-apostrophe shift-h e l l p backspace o comma spc shift-w o r l d shift-1 shift-apostrophe ret h e l p ret'
+rm -f build/term.ppm
+QARGS="-qmp unix:build/term.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/term.log 'term: ready' \
+    && python3 tests/qmp.py keys build/term.qmp $TERM_KEYS && python3 tests/qmp.py wait build/term.log 'commands: put' \
+    && sleep 1 && python3 tests/qmp.py dump build/term.qmp build/term.ppm && python3 tests/qmp.py keys build/term.qmp h a l t ret" \
+    t term 0 'term: ready;put "Hellp;dffd6021bb2bd5b0af676290809ec3a53191dd81c7f70a4b28688a362182986f;commands: put "TEXT";$ halt;bye' build/term.elf
+python3 tests/termcheck.py term build/term.ppm $TERM_KEYS || r=1
 # a move right 10 and down 5 (PS/2 counts up as positive), a left press, a release
 QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
