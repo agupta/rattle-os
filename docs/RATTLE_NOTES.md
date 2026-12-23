@@ -232,3 +232,29 @@ From `image` on the display:
   commit first.
 - An inductive family in `specs/` (`data Serves … where`) is a clean way to state "a loop's calls so
   far are a sequence of these pieces"; each loop answer is then one constructor application.
+
+## From fetch (a protocol machine over the stack)
+
+- **Write the machine as a record update and prove properties about the whole `react f ev`.**
+  Keep outputs in the state (`todo`, `status`) and put a `prepare` step first that clears them.
+  Then every code method is `self.new ≡ specs.NAME self.old …`, and the default tactic
+  `(auto, with_elements, append-nil, append_assoc)` proves all of them. A property lemma about the
+  whole machine goes through with one `grind_qf` per event constructor. Use `steps 12800000` (the
+  maximum) where needed. If even that is too few, split out helper lemmas on the sub-functions:
+  `begin-url`, `redirect-url` (with `bool-cases` on the hop test), `conclude-url`.
+- **State a property without existentials in a sum when you can.** `ConnectFrom` says where a
+  `Connect` address comes from by event: on a datagram, the answer matched; otherwise, the literal.
+  A `⊎` of "from DNS" and "literal" made grind look for witnesses.
+- **Mutation-check that the property clauses don't use the machine's own helpers.** A clause
+  `request f ≡ Some r` with `request` from the machine passed a mutation that changed `request` in
+  spec and code alike. Name the intended expression directly (`write_request [71, 69, 84] f.host
+  f.path []`).
+- **`known.X.ensures.value` versus `known.value`.** In a method with several calls, the step that
+  links the result to the spec is the `ensures` of the call that produced it (here
+  `replace-status`), composed with `act`/`prepare`'s `ensures.value` through `ap`.
+- **`Vec::into_iter` loops.** `for i in ins` gives `known.next.ensures.value` as a Lifted
+  `YieldsFirst`. Rewrite it with `in-Some.is` and take `.lower` to get `old ≡ x ∷ new`. The
+  invariant `done ++ now.i-iterator ≡ now.args.ins` then closes with `append_assoc`.
+- **QEMU DNS without the host's resolver.** Put the card on a `dgram` netdev relayed by the test
+  script to a user-network hub, as `tests/stack.py --lossy` does. Have the script answer UDP to
+  10.0.2.3:53 itself, sending the reply frame straight back to the card (see `tests/fetch.py`).
