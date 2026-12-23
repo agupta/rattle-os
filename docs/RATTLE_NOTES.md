@@ -28,3 +28,25 @@ Read after the Rattle and AnTT skills. Working crates to copy from: `system/chan
 - Assigning over an `Option<Box<dyn …>>` field makes an unprovable drop goal: use `mem::replace`.
 - `Waker` creation/drop and polling a boxed `dyn Future` can't be proved `never_panics` today.
 - Use a private subfolder of the scratchpad; sibling agents share it.
+- `omega` reads `x / 2^44` as division by an unknown. Write literal divisors in code (`/ 0x1000_0000_0000`)
+  and numerals in proofs; a typed `let c : 2 ^ 128 ≡ 340282366920938463463374607431768211456 = refl`
+  converts, then `rw c (omega …)`.
+- `omega` multiplies out polynomials but treats each product of atoms as an atom, and does not put an
+  equation into a product: with `s ≡ r * 20` it can't see `h * s ≡ 20 * (h * r)`. Rewrite with `ap`
+  first, or write `h * (r * 20)` inline in the code so the fact already has that shape. An `abbrev` such
+  as `limbs h` can also be an atom: restate the goal with a typed `let` in expanded form.
+- The default tactic proves bounds of single products (`a * b < 2^128` from bounds of `a` and `b`) but
+  not of sums of products: give `lt-mul` facts for each product (`crypto/proofs/Poly1305.antt`) to
+  `omega only`. Each overflow goal sees only the facts made before it.
+- `for i in 0..10` makes `i` an `i32`; write `0..10usize`. `as` is reserved too.
+- Named implicits: `take_of_length-le l {i = n} h`, `add-mul-div_right x y {z = 2 ^ t} pos`.
+- Native `ℕ` patterns don't fire on `j + 1`: prove `f (j + 1) ≡ … ` as
+  `ap f (let e : j + 1 ≡ suc j = omega in e)`.
+- A wrapping op's `known.wrapping_add-x.ensures.value` is `result ≡ (a + b) % 2 ^ N`; use it directly.
+- `[u8; 32]` copies: `let mut kl = *k; kl[0] = kl[0] & 248;` gives facts in `set` and
+  `get_elem? … ≡ Some element-kl.value`; turn those into `get_or` with a `read` lemma
+  (`crypto/proofs/Chacha20.antt`).
+- Slice `==` on bytes gives a `list_eq` over the element `eq`; a small hand-written comparison loop with
+  `ensures equal { result ≡ true → a.now ≡ b.now }` is easier to use (`crypto/src/aead.rt`).
+- Spec loops in `specs/` as recursion on the count of passes done (`ladder x k (suc j)`), and keep the
+  invariant in the code's own variables; relate them to the decoded inputs only in `returns`.
