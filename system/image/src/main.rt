@@ -5,8 +5,9 @@
 //! on the disk, synced, before its output is printed. A thread reads the console and passes what it
 //! reads to the shell through an ordered channel.
 //!
-//! What is proved is in `journal.rt` (the disk protocol) and `authority.rt` (device permissions);
-//! the loops here, which do the I/O, are proved safe and carry no contract. `README.md` says more.
+//! What is proved is in `journal.rt` (the disk protocol), `authority.rt` (device permissions and the
+//! device calls), and the contracts here about the system calls each command makes (`run_command`).
+//! `README.md` says more.
 
 mod authority;
 mod journal;
@@ -18,9 +19,9 @@ use journal::Journal;
 use shell::{encode_hash, parse, Command, LineEditor, Outcome, ParseError};
 use std::algebra::Half;
 use std::env;
-use std::fs::{File, OpenOptions};
+use std::io::{self, StdinSession};
 use std::marker::Brand;
-use std::string::String;
+use std::os::linux;
 use std::thread;
 
 /// What a command writes to the disk (`Journal::plan`).
@@ -38,6 +39,21 @@ pub enum Step {
 const CHUNK: usize = 4096;
 /// How many bytes boot reads from the disk at once (the nucleus's window).
 const WINDOW: usize = 65536;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC`, as std's `OpenOptions` opens.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+
+/// How `persist` ended.
+#[derive(Drop)]
+pub enum Written {
+    /// Both writes and both syncs succeeded.
+    Done,
+    /// The body's write or its sync failed; the commit byte was not written.
+    BodyFailed,
+    /// The body is synced, but the commit's write or its sync failed.
+    CommitFailed,
+}
 
 /// Appends `bytes` with each LF made CR LF, for a serial terminal.
 #[total]
@@ -95,8 +111,9 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
 
 // ---- Devices, each reached only with a permission for the capability it is asked with
 
-#[unconfined]
-fn say(table: &Table, screen: &Cap, text: &[u8]) -> bool {
+fn say(table: &Table, screen: &Cap, text: &[u8]) -> bool
+    always io { ⊤ }
+{
     let mut out = Vec::new();
     push_crlf(&mut out, text);
     match authority::console_out(table, screen) {
@@ -106,13 +123,14 @@ fn say(table: &Table, screen: &Cap, text: &[u8]) -> bool {
 }
 
 /// The whole disk, read from byte 0 until a read returns nothing.
-#[unconfined]
-fn read_disk(right: &DiskIn, file: &File) -> Option<Vec<u8>> {
+fn read_disk(right: &DiskIn, disk: u32) -> Option<Vec<u8>>
+    always io { ⊤ }
+{
     let mut bytes = Vec::new();
     let mut buffer = Vec::new();
     buffer.resize(WINDOW, 0);
     loop {
-        let count = match authority::read_disk(right, file, buffer.as_mut_slice(), bytes.len() as u64) {
+        let count = match authority::read_disk(right, disk, buffer.as_mut_slice(), bytes.len()) {
             Some(count) => count,
             None => return None,
         };
@@ -126,18 +144,32 @@ fn read_disk(right: &DiskIn, file: &File) -> Option<Vec<u8>> {
     }
 }
 
-#[unconfined]
-fn write_disk(table: &Table, disk: &Cap, file: &mut File, bytes: &[u8], at: usize) -> bool {
-    match authority::disk_out(table, disk) {
-        Some(right) => authority::write_disk(&right, file, bytes, at as u64),
-        None => false,
+/// Appends a record: the body at `after` (which is `at + 1`), sync, then the one-byte commit `tag` at
+/// `at`, sync.
+fn persist(right: &DiskOut, disk: u32, at: usize, after: usize, tag: u8, body: &[u8]) -> Written
+    always io { ⊤ }
+{
+    if !authority::write_disk(right, disk, body, after) {
+        return Written::BodyFailed;
     }
+    if !authority::sync_disk(right, disk) {
+        return Written::BodyFailed;
+    }
+    if !authority::write_disk(right, disk, &[tag], at) {
+        return Written::CommitFailed;
+    }
+    if !authority::sync_disk(right, disk) {
+        return Written::CommitFailed;
+    }
+    Written::Done
 }
 
-#[unconfined]
-fn sync_disk(table: &Table, disk: &Cap, file: &mut File) -> bool {
-    match authority::disk_out(table, disk) {
-        Some(right) => authority::sync_disk(&right, file),
+/// Syncs the disk if the capability may write it; true if there is nothing to sync.
+fn sync_if_writable(table: &Table, disk_cap: &Cap, disk: u32) -> bool
+    always io { ⊤ }
+{
+    match authority::disk_out(table, disk_cap) {
+        Some(right) => authority::sync_disk(&right, disk),
         None => true,
     }
 }
@@ -145,25 +177,28 @@ fn sync_disk(table: &Table, disk: &Cap, file: &mut File) -> bool {
 // ---- The console reader, on its own thread
 
 /// Reads the console and sends each piece through the channel, until the input ends.
-#[unconfined]
-fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, sender: OrderedSender<Vec<u8>, K>)
-    requires { specs.Free K-Stream.allows K-Stream.ends }
+fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, session: StdinSession, sender: OrderedSender<Vec<u8>, K>)
+    requires free { specs.Free K-Stream.allows K-Stream.ends }
+    requires any { specs.AnyCall StdinSession-ghosts.allows }
 {
+    let mut session = session;
     let mut sender = sender;
     let mut buffer = [0u8; CHUNK];
     loop {
-        let count = match authority::read_console(&input, &mut buffer) {
+        let count = match authority::read_console(&input, &mut session, &mut buffer) {
             Ok(count) => count,
             Err(_) => 0,
         };
         if count == 0 || count > CHUNK {
             let _rest = sender.close();
+            session.end();
             return;
         }
         match sender.send(buffer.split_at(count).0.to_vec()) {
             Ok(()) => {}
             Err(_) => {
                 give_up(sender);
+                session.end();
                 return;
             }
         }
@@ -171,7 +206,6 @@ fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, sender: OrderedSender<Vec<u8>, K
 }
 
 /// Closes a sender whose receiver has gone.
-#[unconfined]
 fn give_up<K: Stream<Vec<u8>>>(sender: OrderedSender<Vec<u8>, K>) {
     let mut sender = sender;
     loop {
@@ -182,7 +216,6 @@ fn give_up<K: Stream<Vec<u8>>>(sender: OrderedSender<Vec<u8>, K>) {
     }
 }
 
-#[unconfined]
 fn start_reader<K: Stream<Vec<u8>> + Send + 'static>(
     input: ConsoleIn,
     sent: (Half, Half),
@@ -195,23 +228,24 @@ fn start_reader<K: Stream<Vec<u8>> + Send + 'static>(
     requires received { specs.AreNew K-Stream.received received }
     requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
     requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
+    always io { ⊤ }
 {
     let (sender, receiver) = ordered::<Vec<u8>, K>(4, sent, received, sender_open, receiver_open);
+    let session = io::stdin_session();
     thread::spawn_detached(move ||
-        requires { specs.Free K-Stream.allows K-Stream.ends }
+        requires { specs.Free K-Stream.allows K-Stream.ends × specs.AnyCall StdinSession-ghosts.allows }
     {
-        reader(input, sender)
+        reader(input, session, sender)
     });
     receiver
 }
 
 /// Starts the reader and runs the shell until it ends.
-#[unconfined]
 fn session<K: Stream<Vec<u8>> + Send + 'static>(
     table: &Table,
     screen: &Cap,
-    disk: &Cap,
-    file: &mut File,
+    disk_cap: &Cap,
+    disk: u32,
     journal: &mut Journal,
     input: ConsoleIn,
     sent: (Half, Half),
@@ -224,20 +258,20 @@ fn session<K: Stream<Vec<u8>> + Send + 'static>(
     requires received { specs.AreNew K-Stream.received received }
     requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
     requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
+    always io { ⊤ }
 {
     let mut receiver = start_reader::<K>(input, sent, received, sender_open, receiver_open);
-    let status = serve(table, screen, disk, file, journal, &mut receiver);
+    let status = serve(table, screen, disk_cap, disk, journal, &mut receiver);
     let _rest = receiver.close();
     status
 }
 
 /// Its proof picks the brand's members, from the halves' names.
-#[unconfined]
 fn with_names(
     table: &Table,
     screen: &Cap,
-    disk: &Cap,
-    file: &mut File,
+    disk_cap: &Cap,
+    disk: u32,
     journal: &mut Journal,
     input: ConsoleIn,
     sent: (Half, Half),
@@ -249,26 +283,19 @@ fn with_names(
         specs.AreNew (sent.0).name sent × specs.AreNew (received.0).name received
         × specs.AreNew (sender_open.0).name sender_open × specs.AreNew (receiver_open.0).name receiver_open
     }
+    always io { ⊤ }
 {
-    session::<Brand>(table, screen, disk, file, journal, input, sent, received, sender_open, receiver_open)
+    session::<Brand>(table, screen, disk_cap, disk, journal, input, sent, received, sender_open, receiver_open)
 }
 
 // ---- The shell
 
-/// Runs one finished line. `Some(status)` ends the shell.
-#[unconfined]
-fn handle_line(table: &Table, screen: &Cap, disk: &Cap, file: &mut File, journal: &mut Journal, line: &[u8]) -> Option<u8> {
-    let cmd = match parse(line) {
-        Ok(cmd) => cmd,
-        Err(error) => {
-            if !say(table, screen, message(error)) {
-                return Some(2);
-            }
-            return None;
-        }
-    };
+/// Runs one command. `Some(status)` ends the shell. Its contract says which system calls it makes.
+fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: &mut Journal, cmd: Command) -> Option<u8>
+    always io { ⊤ }
+{
     if changes(&cmd) {
-        match authority::disk_out(table, disk) {
+        match authority::disk_out(table, disk_cap) {
             Some(_) => {}
             None => {
                 if !say(table, screen, b"error: the disk is read-only here\n") {
@@ -287,19 +314,31 @@ fn handle_line(table: &Table, screen: &Cap, disk: &Cap, file: &mut File, journal
         }
         Step::Nothing => Step::Nothing,
         Step::Write(at, tag, body) => {
+            let right = match authority::disk_out(table, disk_cap) {
+                Some(right) => right,
+                None => {
+                    if !say(table, screen, b"error: the disk write failed; nothing changed\n") {
+                        return Some(2);
+                    }
+                    return None;
+                }
+            };
             let after = match at.checked_add(1) {
                 Some(after) => after,
                 None => return Some(3),
             };
-            if !write_disk(table, disk, file, body.as_slice(), after) {
-                if !say(table, screen, b"error: the disk write failed; nothing changed\n") {
-                    return Some(2);
+            match persist(&right, disk, at, after, tag, body.as_slice()) {
+                Written::Done => {}
+                Written::BodyFailed => {
+                    if !say(table, screen, b"error: the disk write failed; nothing changed\n") {
+                        return Some(2);
+                    }
+                    return None;
                 }
-                return None;
-            }
-            if !write_disk(table, disk, file, &[tag], at) {
-                let _ = say(table, screen, b"fatal: the disk write failed\n");
-                return Some(3);
+                Written::CommitFailed => {
+                    let _ = say(table, screen, b"fatal: the disk write failed\n");
+                    return Some(3);
+                }
             }
             Step::Write(at, tag, body)
         }
@@ -311,29 +350,45 @@ fn handle_line(table: &Table, screen: &Cap, disk: &Cap, file: &mut File, journal
     }
     match outcome {
         Outcome::Exit => {
-            if sync_disk(table, disk, file) { Some(0) } else { Some(3) }
+            if sync_if_writable(table, disk_cap, disk) { Some(0) } else { Some(3) }
         }
         Outcome::Continue => None,
     }
 }
 
+/// Runs one finished line. `Some(status)` ends the shell.
+fn handle_line(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: &mut Journal, line: &[u8]) -> Option<u8>
+    always io { ⊤ }
+{
+    match parse(line) {
+        Ok(cmd) => run_command(table, screen, disk_cap, disk, journal, cmd),
+        Err(error) => {
+            if !say(table, screen, message(error)) {
+                return Some(2);
+            }
+            None
+        }
+    }
+}
+
 /// The shell loop: each byte goes to the line editor, whose echo is printed, and each finished line
 /// is run. It ends at `halt`, or when the input ends.
-#[unconfined]
 fn serve<K: Stream<Vec<u8>>>(
     table: &Table,
     screen: &Cap,
-    disk: &Cap,
-    file: &mut File,
+    disk_cap: &Cap,
+    disk: u32,
     journal: &mut Journal,
     input: &mut OrderedReceiver<Vec<u8>, K>,
-) -> u8 {
+) -> u8
+    always io { ⊤ }
+{
     let mut editor = LineEditor::new();
     loop {
         let chunk = match input.recv() {
             Some(chunk) => chunk,
             None => {
-                return if sync_disk(table, disk, file) { 0 } else { 3 };
+                return if sync_if_writable(table, disk_cap, disk) { 0 } else { 3 };
             }
         };
         for &byte in chunk.as_slice() {
@@ -349,7 +404,7 @@ fn serve<K: Stream<Vec<u8>>>(
             }
             match finished {
                 None => {}
-                Some(line) => match handle_line(table, screen, disk, file, journal, line.as_slice()) {
+                Some(line) => match handle_line(table, screen, disk_cap, disk, journal, line.as_slice()) {
                     Some(status) => return status,
                     None => {}
                 },
@@ -359,8 +414,9 @@ fn serve<K: Stream<Vec<u8>>>(
 }
 
 /// The banner: how many objects the store has, and its root.
-#[unconfined]
-fn banner(table: &Table, screen: &Cap, journal: &Journal, read_only: bool) -> bool {
+fn banner(table: &Table, screen: &Cap, journal: &Journal, read_only: bool) -> bool
+    always io { ⊤ }
+{
     let mut text = Vec::new();
     for &b in b"rattle image: " {
         text.push(b);
@@ -391,30 +447,61 @@ fn banner(table: &Table, screen: &Cap, journal: &Journal, read_only: bool) -> bo
     say(table, screen, text.as_slice())
 }
 
-#[unconfined]
-fn open_disk(path: &str, writable: bool) -> Option<File> {
-    match OpenOptions::new().read(true).write(writable).open(path) {
-        Ok(file) => Some(file),
-        Err(_) => None,
+/// `path` with a 0 after it, if no byte of it is 0 and it is short enough for Linux.
+#[total]
+fn terminated(path: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : List ℕ) → result ≡ Some v → specs.is_string v ≡ true }
+{
+    if path.len() >= 4096 {
+        return None;
     }
+    let mut string = Vec::new();
+    for &b in path {
+        if b == 0 {
+            return None;
+        }
+        string.push(b);
+    }
+    string.push(0);
+    Some(string)
+}
+
+/// Opens the disk (`openat`), to read and also to write if `writable`.
+fn open_disk(path: &[u8], writable: bool) -> Option<u32>
+    always io { ⊤ }
+{
+    let string = match terminated(path) {
+        Some(string) => string,
+        None => return None,
+    };
+    let answer = if writable {
+        linux::openat(AT_FDCWD, string.as_slice(), READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, string.as_slice(), READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
 }
 
 /// Boots: reads and recovers the disk, starts the reader, and runs the shell.
-#[unconfined]
-fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk: &Cap, path: &str) -> u8 {
+fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &Cap, path: &[u8]) -> u8
+    always io { ⊤ }
+{
     let writable = match authority::disk_out(table, root_disk) {
         Some(_) => true,
         None => false,
     };
-    let mut file = match open_disk(path, writable) {
-        Some(file) => file,
+    let disk = match open_disk(path, writable) {
+        Some(disk) => disk,
         None => {
             let _ = say(table, screen, b"fatal: cannot open the disk\n");
             return 1;
         }
     };
     let contents = match authority::disk_in(table, root_disk) {
-        Some(right) => read_disk(&right, &file),
+        Some(right) => read_disk(&right, disk),
         None => None,
     };
     let bytes = match contents {
@@ -426,12 +513,12 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk: &Cap,
     };
     let (mut journal, repair) = Journal::boot(bytes.as_slice());
     if repair && writable {
-        if !write_disk(table, root_disk, &mut file, &[0], journal.end()) {
+        if !repair_disk(table, root_disk, disk, journal.end()) {
             let _ = say(table, screen, b"fatal: cannot write the disk\n");
             return 3;
         }
     }
-    let read_only = match authority::disk_out(table, disk) {
+    let read_only = match authority::disk_out(table, disk_cap) {
         Some(_) => false,
         None => true,
     };
@@ -445,7 +532,17 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk: &Cap,
             return 1;
         }
     };
-    with_names(table, screen, disk, &mut file, &mut journal, input, Half::pair(), Half::pair(), Half::pair(), Half::pair())
+    with_names(table, screen, disk_cap, disk, &mut journal, input, Half::pair(), Half::pair(), Half::pair(), Half::pair())
+}
+
+/// At boot: a 0 at the log's end `at`, synced.
+fn repair_disk(table: &Table, disk_cap: &Cap, disk: u32, at: usize) -> bool
+    always io { ⊤ }
+{
+    match authority::disk_out(table, disk_cap) {
+        Some(right) => authority::write_disk(&right, disk, &[0], at) && authority::sync_disk(&right, disk),
+        None => false,
+    }
 }
 
 /// Gives back a capability, if there is one.
@@ -467,8 +564,9 @@ fn named_read_only(name: &[u8]) -> bool {
     n >= 3 && name[n - 3] == b'-' && name[n - 2] == b'r' && name[n - 1] == b'o'
 }
 
-#[unconfined]
-fn main() -> u8 {
+fn main() -> u8
+    always io { ⊤ }
+{
     // The disk is `/disk` or the first argument that isn't `--read-only`. The image is read-only if
     // that flag is given or the program's name, less `.elf`, ends in `-ro`.
     let mut arguments = env::args();
@@ -484,12 +582,12 @@ fn main() -> u8 {
             path = Some(argument);
         }
     }
-    let path_text = match path {
+    let path_bytes: &[u8] = match path {
         Some(bytes) => match core::str::from_utf8(bytes) {
-            Ok(text) => text,
+            Ok(_) => bytes,
             Err(_) => return 1,
         },
-        None => "/disk",
+        None => b"/disk",
     };
 
     let mut table = Table::new();
@@ -504,7 +602,7 @@ fn main() -> u8 {
     let status = match &keyboard {
         Some(k) => match &screen {
             Some(s) => match &shell_disk {
-                Some(d) => run(&table, &disk, k, s, d, path_text),
+                Some(d) => run(&table, &disk, k, s, d, path_bytes),
                 None => 1,
             },
             None => 1,
