@@ -1,0 +1,125 @@
+//! Permissions to use the devices. Each is a value that only this module makes, and only after the
+//! capability table says that the capability it was asked with names the device and holds the right.
+//! The calls that reach a device take a permission. `specs/Authority.antt` has the definitions.
+
+use cap::{Cap, Rights, Table};
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::linux;
+use std::os::unix::fs::FileExt;
+
+pub const CONSOLE: u64 = 1;
+pub const DISK: u64 = 2;
+pub const READ: u32 = 1;
+pub const WRITE: u32 = 2;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// Whether `cap` is live, names `object` and holds every right in `need`.
+#[total]
+fn permits(table: &Table, cap: &Cap, need: u32, object: u64) -> bool
+    ensures { result ≡ specs.permits table.now cap.now need object }
+{
+    match table.check(cap, Rights::from_bits(need)) {
+        Some(found) => found == object,
+        None => false,
+    }
+}
+
+/// Permission to read the console.
+#[derive(Drop)]
+pub struct ConsoleIn(u8);
+
+/// Permission to write to the console.
+#[derive(Drop)]
+pub struct ConsoleOut(u8);
+
+/// Permission to read the disk.
+#[derive(Drop)]
+pub struct DiskIn(u8);
+
+/// Permission to write to the disk.
+#[derive(Drop)]
+pub struct DiskOut(u8);
+
+#[total]
+pub fn console_in(table: &Table, cap: &Cap) -> Option<ConsoleIn>
+    ensures { specs.given result ≡ specs.permits table.now cap.now specs.READ specs.CONSOLE }
+{
+    if permits(table, cap, READ, CONSOLE) { Some(ConsoleIn(0)) } else { None }
+}
+
+#[total]
+pub fn console_out(table: &Table, cap: &Cap) -> Option<ConsoleOut>
+    ensures { specs.given result ≡ specs.permits table.now cap.now specs.WRITE specs.CONSOLE }
+{
+    if permits(table, cap, WRITE, CONSOLE) { Some(ConsoleOut(0)) } else { None }
+}
+
+#[total]
+pub fn disk_in(table: &Table, cap: &Cap) -> Option<DiskIn>
+    ensures { specs.given result ≡ specs.permits table.now cap.now specs.READ specs.DISK }
+{
+    if permits(table, cap, READ, DISK) { Some(DiskIn(0)) } else { None }
+}
+
+#[total]
+pub fn disk_out(table: &Table, cap: &Cap) -> Option<DiskOut>
+    ensures { specs.given result ≡ specs.permits table.now cap.now specs.WRITE specs.DISK }
+{
+    if permits(table, cap, WRITE, DISK) { Some(DiskOut(0)) } else { None }
+}
+
+/// Reads what the console has, at least one byte; 0 at the end of the input.
+#[unconfined]
+pub fn read_console(_right: &ConsoleIn, buffer: &mut [u8]) -> Result<usize, io::Errno> {
+    io::read(INPUT, buffer)
+}
+
+/// Writes all of `bytes` to the console, looping over short writes.
+#[unconfined]
+pub fn write_console(_right: &ConsoleOut, bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() > 0 {
+        match io::write(OUTPUT, rest) {
+            Ok(count) => {
+                if count == 0 || count > rest.len() {
+                    return false;
+                }
+                rest = rest.split_at(count).1;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Reads the disk from `at`: a short count is normal, 0 is the end of the disk.
+#[unconfined]
+pub fn read_disk(_right: &DiskIn, file: &File, buffer: &mut [u8], at: u64) -> Option<usize> {
+    match file.read_at(buffer, at) {
+        Ok(count) => Some(count),
+        Err(_) => None,
+    }
+}
+
+/// Writes all of `bytes` at `at` (looping over short writes), then waits until the device has them.
+#[unconfined]
+pub fn write_disk(right: &DiskOut, file: &File, bytes: &[u8], at: u64) -> bool {
+    match file.write_all_at(bytes, at) {
+        Ok(()) => sync_disk(right, file),
+        Err(_) => false,
+    }
+}
+
+/// Waits until the device has every earlier write (`fsync`).
+#[unconfined]
+pub fn sync_disk(_right: &DiskOut, file: &File) -> bool {
+    let descriptor = file.as_raw_fd();
+    if descriptor < 0 {
+        return false;
+    }
+    linux::fsync(descriptor as u32) == 0
+}

@@ -1,0 +1,91 @@
+-- The disk holds the store's log from byte 0. A command that changes the store appends one record,
+-- in two writes: first everything but the record's first byte, followed by a 0 byte, at `end + 1`;
+-- then the record's first byte at `end`, where a 0 stood until then. Each write is followed by a sync.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+from Rattle.store.specs.Log use State, lookup, put_record, root_record
+from Rattle.store.specs.Log use recover as store_recover
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Boundary use Prefix
+from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
+from Rattle.image.types use Full, Nothing, Step, Write
+
+-- The store's model, the end of the log on the disk, and the disk's size.
+abbrev pub Journal : Type 0
+Journal = State × ℕ × ℕ
+
+abbrev pub recover : List ℕ → State
+recover d = store_recover d
+
+abbrev pub put_bytes : Option (List ℕ) → List ℕ → List ℕ
+put_bytes None text = put_record text
+put_bytes (Some _) _ = []
+
+-- (a) The bytes that a command appends to the log, given the store before it: the record of a `put`
+-- whose object isn't stored yet, the record of a `set-root`, and nothing for any other command.
+abbrev pub appended : State → Command → List ℕ
+appended s (Put text) = put_bytes (lookup s.0 (sha256 text)) text
+appended _ (Get _) = []
+appended _ Root = []
+appended _ (SetRoot hash) = root_record hash
+appended _ Help = []
+appended _ Halt = []
+
+-- What every value of the Rattle type `Command` meets: a text fits the log's 64-bit length field,
+-- and a hash is 32 bytes.
+abbrev pub Fits : Command → Type 0
+Fits (Put text) = length text < 2 ^ 64
+Fits (Get _) = ⊤
+Fits Root = ⊤
+Fits (SetRoot hash) = length hash ≡ 32
+Fits Help = ⊤
+Fits Halt = ⊤
+
+-- The disk `d` after writing `bytes` at `at`, inside the disk.
+abbrev pub write : List ℕ → ℕ → List ℕ → List ℕ
+write d at bytes = take at d ++ (bytes ++ drop (at + length bytes) d)
+
+-- The disk `d` describes the store `s` with its log ending at `end`: the bytes before `end` are whole
+-- records that replay to `s` (`Prefix`), and the byte at `end` is 0, or past the disk's end.
+abbrev pub OnDisk : List ℕ → State → ℕ → Type 0
+OnDisk d s end = Prefix (take end d) s × (end ≤ length d) × (get_or d end 0 ≡ 0)
+
+-- What `Journal::plan` promises, for the journal `(s, end, size)` and the command `c`.
+abbrev pub Planned : State → ℕ → ℕ → Command → Step → Type 0
+Planned s end size c Nothing = appended s c ≡ []
+Planned s end size c Full = (0 < length (appended s c)) × (size < end + 1 + length (appended s c))
+Planned s end size c (Write at tag body) =
+    (at ≡ end)
+    × ((rest : List ℕ) × (appended s c ≡ tag ∷ rest) × (body ≡ rest ++ [ 0 ]))
+    × (end + 1 + length body ≤ size)
+
+-- What `Journal::commit` requires: a step that `plan` gave, other than `Full`.
+abbrev pub Commits : State → ℕ → ℕ → Command → Step → Type 0
+Commits s end size c Nothing = appended s c ≡ []
+Commits s end size c Full = ⊥
+Commits s end size c (Write at tag body) =
+    (at ≡ end)
+    × ((rest : List ℕ) × (appended s c ≡ tag ∷ rest) × (body ≡ rest ++ [ 0 ]))
+    × (end + 1 + length body ≤ size)
+
+-- The disk after the image carries out a step: the body at `at + 1`, then the tag at `at`.
+abbrev pub after_step : List ℕ → Step → List ℕ
+after_step d Nothing = d
+after_step d Full = d
+after_step d (Write at tag body) = write (write d (at + 1) body) at [ tag ]
+
+-- How far a step moves the log's end.
+abbrev pub written : Step → ℕ
+written Nothing = 0
+written Full = 0
+written (Write _ _ body) = length body
+
+-- The disk after boot: a 0 at the log's end if `repair`, else as it was.
+abbrev pub repaired : List ℕ → ℕ → Bool → List ℕ
+repaired d end true = write d end [ 0 ]
+repaired d end false = d
