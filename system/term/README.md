@@ -41,7 +41,9 @@ outside), with the cursor drawn as an underline, the bottom two pixel rows of it
 - **Never panics, terminates**: every function in `src/` (crate `#![total]`).
 - **`Keymap`**: the model is the record `specs.Keys` (`lshift`, `rshift`, `caps`, `caps_held`,
   `ext`). `new`: `result ≡ specs.start`. `feed`: clauses `state` (`self.new ≡ (specs.key_step
-  self.old code).0`) and `byte` (`result ≡ (specs.key_step self.old code).1`). `feed_all`:
+  self.old code).0`), `byte` (`result ≡ (specs.key_step self.old code).1`) and `alphabet` (a byte
+  returned is in `specs.in_alphabet`: printable ASCII, 10 or 8, what `LineEditor` takes; the
+  spec-level form for every state is `key_step-alphabet` in `lemmas/Keys.antt`). `feed_all`:
   `(self.new, result) ≡ foldl specs.keys_step (self.old, []) codes.now`, the fold of `key_step`.
   `key_step` is the modifier state machine; the bytes come from `specs.plain_table` and
   `specs.shift_table`, written in the spec apart from the code's `PLAIN` and `SHIFTED` arrays; the
