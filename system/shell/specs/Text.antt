@@ -1,0 +1,189 @@
+-- The command language: words, hexadecimal hashes, commands, and how a command is printed.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or
+from std.List use foldl
+from Rattle.store.specs.Log use same
+from Rattle.shell.types use
+    Arity, BadEscape, BadHash, Command, Empty, Get, Halt, Help, ParseError, Put, Root, SetRoot, Unknown,
+    Unterminated
+
+-- ---- Words
+--
+-- Words are separated by spaces (0x20). Inside double quotes (0x22) a space is part of the word,
+-- and a backslash (0x5c) must be followed by a quote or a backslash, which it stands for. Quotes
+-- may open and close anywhere in a word, so `a"b c"d` is the word `ab cd`, and `""` is the empty
+-- word. Outside quotes every byte other than a space or a quote stands for itself.
+
+-- The lexer's state: the finished words, the word being read, and a mode:
+-- 0 between words, 1 in a word, 2 inside quotes, 3 after a backslash inside quotes, 4 after a
+-- backslash followed by anything else, which is an error.
+abbrev pub Lex : Type 0
+Lex = List (List ℕ) × List ℕ × ℕ
+
+abbrev pub lex_start : Lex
+lex_start = ([], [], 0)
+
+abbrev pub between : Lex → ℕ → Lex
+between s b = cond (eqb b 32) s (cond (eqb b 34) (s.0, s.1, 2) (s.0, s.1 ++ [ b ], 1))
+
+abbrev pub in_word : Lex → ℕ → Lex
+in_word s b = cond (eqb b 32) (s.0 ++ [ s.1 ], [], 0) (cond (eqb b 34) (s.0, s.1, 2) (s.0, s.1 ++ [ b ], 1))
+
+abbrev pub in_quotes : Lex → ℕ → Lex
+in_quotes s b = cond (eqb b 34) (s.0, s.1, 1) (cond (eqb b 92) (s.0, s.1, 3) (s.0, s.1 ++ [ b ], 2))
+
+abbrev pub escaped : Lex → ℕ → Lex
+escaped s b = cond (eqb b 34 || eqb b 92) (s.0, s.1 ++ [ b ], 2) (s.0, s.1, 4)
+
+abbrev pub lex_step : Lex → ℕ → Lex
+lex_step s b =
+    cond (eqb s.2 0) (between s b)
+        (cond (eqb s.2 1) (in_word s b)
+            (cond (eqb s.2 2) (in_quotes s b)
+                (cond (eqb s.2 3) (escaped s b) s)))
+
+abbrev pub lex_end : Lex → Result (List (List ℕ)) ParseError
+lex_end s =
+    cond (eqb s.2 0) (Ok s.0)
+        (cond (eqb s.2 1) (Ok (s.0 ++ [ s.1 ]))
+            (cond (eqb s.2 4) (Err BadEscape) (Err Unterminated)))
+
+-- The words of a line.
+abbrev pub words : List ℕ → Result (List (List ℕ)) ParseError
+words line = lex_end (foldl lex_step lex_start line)
+
+-- ---- Hexadecimal
+--
+-- A hash is written as 64 hexadecimal digits, two for each byte, the high one first. Digits
+-- `0-9`, `a-f` and `A-F` are read; `0-9` and `a-f` are written.
+
+abbrev pub hex_value : ℕ → Option ℕ
+hex_value c =
+    cond (leb 48 c && leb c 57) (Some (c - 48))
+        (cond (leb 97 c && leb c 102) (Some (c - 87))
+            (cond (leb 65 c && leb c 70) (Some (c - 55)) None))
+
+abbrev pub prepend : List ℕ → Option (List ℕ) → Option (List ℕ)
+prepend _ None = None
+prepend xs (Some ys) = Some (xs ++ ys)
+
+-- Reading digits, with the high digit of the current byte if one has been read.
+abbrev pub unhex : Option ℕ → List ℕ → Option (List ℕ)
+unhex None [] = Some []
+unhex (Some _) [] = None
+unhex None (c ∷ rest) = elim (hex_value c) [ None ↦ None | Some v ↦ unhex (Some v) rest ]
+unhex (Some high) (c ∷ rest) =
+    elim (hex_value c) [ None ↦ None | Some v ↦ prepend [ high * 16 + v ] (unhex None rest) ]
+
+-- The 32 bytes that a word of 64 digits stands for.
+abbrev pub decode : List ℕ → Option (List ℕ)
+decode w = cond (eqb (length w) 64) (unhex None w) None
+
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit d = cond (ltb d 10) (48 + d) (87 + d)
+
+abbrev pub hex : List ℕ → List ℕ
+hex [] = []
+hex (b ∷ rest) = hex_digit (b / 16) ∷ hex_digit (b % 16) ∷ hex rest
+
+-- ---- Commands
+
+abbrev pub put_word : List ℕ
+put_word = [ 112, 117, 116 ]
+
+abbrev pub get_word : List ℕ
+get_word = [ 103, 101, 116 ]
+
+abbrev pub root_word : List ℕ
+root_word = [ 114, 111, 111, 116 ]
+
+abbrev pub set_root_word : List ℕ
+set_root_word = [ 115, 101, 116, 45, 114, 111, 111, 116 ]
+
+abbrev pub help_word : List ℕ
+help_word = [ 104, 101, 108, 112 ]
+
+abbrev pub halt_word : List ℕ
+halt_word = [ 104, 97, 108, 116 ]
+
+-- Whether a word names a command.
+abbrev pub is_command : List ℕ → Bool
+is_command w =
+    same w put_word || same w get_word || same w root_word || same w set_root_word || same w help_word
+        || same w halt_word
+
+-- The error for a command word with the wrong number of arguments, or for another word.
+abbrev pub misuse : List ℕ → ParseError
+misuse w = cond (is_command w) Arity Unknown
+
+abbrev pub hashed : (List ℕ → Command) → Option (List ℕ) → Result Command ParseError
+hashed _ None = Err BadHash
+hashed k (Some h) = Ok (k h)
+
+-- A command word alone.
+abbrev pub bare : List ℕ → Result Command ParseError
+bare name =
+    cond (same name root_word) (Ok Root)
+        (cond (same name help_word) (Ok Help)
+            (cond (same name halt_word) (Ok Halt)
+                (Err (misuse name))))
+
+-- A command word and one argument.
+abbrev pub with_arg : List ℕ → List ℕ → Result Command ParseError
+with_arg name arg =
+    cond (same name put_word) (Ok (Put arg))
+        (cond (same name get_word) (hashed Get (decode arg))
+            (cond (same name set_root_word) (hashed SetRoot (decode arg))
+                (Err (misuse name))))
+
+abbrev pub command_of : List (List ℕ) → Result Command ParseError
+command_of [] = Err Empty
+command_of (name ∷ []) = bare name
+command_of (name ∷ arg ∷ []) = with_arg name arg
+command_of (name ∷ _ ∷ _ ∷ _) = Err (misuse name)
+
+abbrev pub parse_words : Result (List (List ℕ)) ParseError → Result Command ParseError
+parse_words (Ok ws) = command_of ws
+parse_words (Err e) = Err e
+
+-- The parser: `put TEXT`, `get HASH`, `root`, `set-root HASH`, `help`, `halt`.
+abbrev pub parse : List ℕ → Result Command ParseError
+parse line = parse_words (words line)
+
+-- ---- Printing
+
+-- A quote or a backslash gets a backslash before it.
+abbrev pub escape : List ℕ → List ℕ
+escape [] = []
+escape (b ∷ rest) = cond (eqb b 34 || eqb b 92) (92 ∷ b ∷ escape rest) (b ∷ escape rest)
+
+abbrev pub print : Command → List ℕ
+print (Put text) = put_word ++ (32 ∷ 34 ∷ (escape text ++ [ 34 ]))
+print (Get h) = get_word ++ (32 ∷ hex h)
+print Root = root_word
+print (SetRoot h) = set_root_word ++ (32 ∷ hex h)
+print Help = help_word
+print Halt = halt_word
+
+-- ---- Which commands print to a line that parses back
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
+abbrev pub IsHash : List ℕ → Type 0
+IsHash h = (length h ≡ 32) × Bytes h
+
+-- Every command whose hashes are 32 bytes. A `put` may hold any bytes at all.
+abbrev pub Valid : Command → Type 0
+Valid (Put _) = ⊤
+Valid (Get h) = IsHash h
+Valid Root = ⊤
+Valid (SetRoot h) = IsHash h
+Valid Help = ⊤
+Valid Halt = ⊤

@@ -1,0 +1,235 @@
+//! Lines to commands and back.
+
+use crate::hex::{decode, push_hex};
+use crate::{Command, ParseError};
+use std::marker::Model;
+use std::mem;
+
+/// The lexer's state, as in `specs.Lex`.
+#[derive(Drop)]
+struct Lexer {
+    words: Vec<Vec<u8>>,
+    current: Vec<u8>,
+    mode: u8,
+}
+
+impl Model for Lexer {
+    ghost Value = { specs.Lex };
+    ghost Lexer = { λ words current mode. (words, current, mode) };
+}
+
+impl Lexer {
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.lex_step self.old b }
+    {
+        let mode = self.mode;
+        if mode == 0 {
+            if b == b' ' {
+                return;
+            }
+            if b == b'"' {
+                self.mode = 2;
+                return;
+            }
+            self.current.push(b);
+            self.mode = 1;
+            return;
+        }
+        if mode == 1 {
+            if b == b' ' {
+                let word = mem::replace(&mut self.current, Vec::new());
+                self.words.push(word);
+                self.mode = 0;
+                return;
+            }
+            if b == b'"' {
+                self.mode = 2;
+                return;
+            }
+            self.current.push(b);
+            return;
+        }
+        if mode == 2 {
+            if b == b'"' {
+                self.mode = 1;
+                return;
+            }
+            if b == b'\\' {
+                self.mode = 3;
+                return;
+            }
+            self.current.push(b);
+            return;
+        }
+        if mode == 3 {
+            if b == b'"' || b == b'\\' {
+                self.current.push(b);
+                self.mode = 2;
+                return;
+            }
+            self.mode = 4;
+            return;
+        }
+    }
+
+    fn finish(self) -> Result<Vec<Vec<u8>>, ParseError>
+        ensures { result ≡ specs.lex_end self }
+    {
+        let Lexer { mut words, current, mode } = self;
+        if mode == 0 {
+            return Ok(words);
+        }
+        if mode == 1 {
+            words.push(current);
+            return Ok(words);
+        }
+        if mode == 4 {
+            return Err(ParseError::BadEscape);
+        }
+        Err(ParseError::Unterminated)
+    }
+}
+
+/// The words of a line.
+fn lex(line: &[u8]) -> Result<Vec<Vec<u8>>, ParseError>
+    ensures { result ≡ specs.words line.now }
+{
+    let mut lexer = Lexer { words: Vec::new(), current: Vec::new(), mode: 0 };
+    for &b in line {
+        lexer.step(b);
+    }
+    lexer.finish()
+}
+
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+{
+    a == b
+}
+
+fn is_command(name: &[u8]) -> bool
+    ensures { result ≡ specs.is_command name.now }
+{
+    same(name, b"put") || same(name, b"get") || same(name, b"root") || same(name, b"set-root")
+        || same(name, b"help") || same(name, b"halt")
+}
+
+fn misuse(name: &[u8]) -> ParseError
+    ensures { result ≡ specs.misuse name.now }
+{
+    if is_command(name) { ParseError::Arity } else { ParseError::Unknown }
+}
+
+fn bare(name: &[u8]) -> Result<Command, ParseError>
+    ensures { result ≡ specs.bare name.now }
+{
+    if same(name, b"root") {
+        return Ok(Command::Root);
+    }
+    if same(name, b"help") {
+        return Ok(Command::Help);
+    }
+    if same(name, b"halt") {
+        return Ok(Command::Halt);
+    }
+    Err(misuse(name))
+}
+
+fn with_arg(name: &[u8], arg: &[u8]) -> Result<Command, ParseError>
+    ensures { result ≡ specs.with_arg name.now arg.now }
+{
+    if same(name, b"put") {
+        return Ok(Command::Put(arg.to_vec()));
+    }
+    if same(name, b"get") {
+        return match decode(arg) {
+            Some(hash) => Ok(Command::Get(hash)),
+            None => Err(ParseError::BadHash),
+        };
+    }
+    if same(name, b"set-root") {
+        return match decode(arg) {
+            Some(hash) => Ok(Command::SetRoot(hash)),
+            None => Err(ParseError::BadHash),
+        };
+    }
+    Err(misuse(name))
+}
+
+fn command_of(words: &[Vec<u8>]) -> Result<Command, ParseError>
+    ensures { result ≡ specs.command_of words.now }
+{
+    match words {
+        [] => Err(ParseError::Empty),
+        [name] => bare(name.as_slice()),
+        [name, arg] => with_arg(name.as_slice(), arg.as_slice()),
+        [name, ..] => Err(misuse(name.as_slice())),
+    }
+}
+
+/// The command that a line stands for.
+pub fn parse(line: &[u8]) -> Result<Command, ParseError>
+    ensures { result ≡ specs.parse line.now }
+{
+    match lex(line) {
+        Ok(words) => command_of(words.as_slice()),
+        Err(e) => Err(e),
+    }
+}
+
+fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+/// Appends the text with a backslash before each quote and backslash.
+fn push_escaped(out: &mut Vec<u8>, text: &[u8])
+    ensures { out.new ≡ out.old ++ specs.escape text.now }
+{
+    for &b in text {
+        if b == b'"' || b == b'\\' {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+}
+
+/// The line that stands for a command.
+pub fn print(cmd: &Command) -> Vec<u8>
+    ensures { result ≡ specs.print cmd.now }
+{
+    let mut out = Vec::new();
+    match cmd {
+        Command::Put(text) => {
+            push_all(&mut out, b"put \"");
+            push_escaped(&mut out, text.as_slice());
+            out.push(b'"');
+            return out;
+        }
+        Command::Get(hash) => {
+            push_all(&mut out, b"get ");
+            push_hex(&mut out, hash);
+            return out;
+        }
+        Command::Root => {
+            push_all(&mut out, b"root");
+            return out;
+        }
+        Command::SetRoot(hash) => {
+            push_all(&mut out, b"set-root ");
+            push_hex(&mut out, hash);
+            return out;
+        }
+        Command::Help => {
+            push_all(&mut out, b"help");
+            return out;
+        }
+        Command::Halt => {
+            push_all(&mut out, b"halt");
+            return out;
+        }
+    }
+}
