@@ -2,15 +2,16 @@
 //! exactly the values that were sent, each once, in the order sent.
 //!
 //! The two ends agree on a `Stream`, `K`. `K-Stream.allows n v` says what value number `n` may be, and
-//! `K-Stream.ends n` what may be true when the sender closes after `n` values. The sender proves
-//! `allows` of each value, and the receiver learns it of each value that it gets, at the same number.
-//! When `recv` returns `None`, the receiver learns `ends` of how many it got.
+//! `K-Stream.ends n` what is true when the sender closes after `n` values. The sender proves `allows` of
+//! each value, and the receiver learns it of each value that it gets, at the same number. When `recv`
+//! returns `None`, the receiver learns `ends` of how many it got.
 //!
-//! The halves are ghost state from `std::algebra`, and take no room. The lock is a `Mutex` at level 30,
-//! as for `channel`.
+//! The halves are ghost state from `std::algebra`, and take no room: one pair counts what was sent, one
+//! what was received, and one pair for each end says whether it is open. The lock is a `Mutex` at level
+//! 30, as for `channel`.
 
 use std::algebra::Half;
-use std::marker::{Model, PhantomData};
+use std::marker::{Brand, Model, PhantomData};
 use std::sync::{Arc, Condvar, Leveled, Mutex};
 use crate::queue::Queue;
 
@@ -21,27 +22,47 @@ pub trait Stream<T> {
     /// Of how many values were sent, once the sender closes.
     ghost ends: { ℕ → Type 0 };
 
-    /// The names of the two counts.
+    /// The names of the four pairs of halves.
     ghost sent: { ℕ };
     ghost received: { ℕ };
+    ghost sender_open: { ℕ };
+    ghost receiver_open: { ℕ };
+}
+
+/// For a caller whose proof picks the members, from the names of the halves that it made.
+impl<T> Stream<T> for Brand {
+    ghost allows = { λ _ _. ⊤ };
+    ghost ends = { λ _. ⊤ };
+    ghost sent = { 0 };
+    ghost received = { 0 };
+    ghost sender_open = { 0 };
+    ghost receiver_open = { 0 };
 }
 
 /// What the ends share, behind the lock. `sent` counts what has been sent, `received` what has been
-/// received, and the queue holds the difference, numbered from `received` on.
+/// received, and the queue holds the difference, numbered from `received` on. An end's half of its
+/// `_open` pair counts 0 while that end is open, and then so does this one.
 #[keyed_by(Stream)]
 struct State<T, K: Stream<T>> {
     queue: Queue<T>,
     sent: Half,
     received: Half,
+    sender_open: Half,
+    receiver_open: Half,
     /// Whether the sender is open.
     sender: bool,
     /// Whether the receiver is open.
     receiver: bool,
     of: PhantomData<K>,
-    ghost names: { (sent.name ≡ K-Stream.sent) × (received.name ≡ K-Stream.received) },
+    ghost names: {
+        (sent.name ≡ K-Stream.sent) × (received.name ≡ K-Stream.received)
+        × (sender_open.name ≡ K-Stream.sender_open) × (receiver_open.name ≡ K-Stream.receiver_open)
+    },
     ghost none_lost: { specs.count sent ≡ specs.count received + length queue.items },
     ghost in_order: { specs.AreFrom K-Stream.allows (specs.count received) queue.items },
-    ghost ended: { sender ≡ false → K-Stream.ends (specs.count sent) },
+    ghost live_sender: { specs.count sender_open ≡ 0 → sender ≡ true },
+    ghost live_receiver: { specs.count receiver_open ≡ 0 → receiver ≡ true },
+    ghost ended: { sender ≡ false → receiver ≡ true → K-Stream.ends (specs.count sent) },
 }
 
 #[keyed_by(Stream)]
@@ -56,13 +77,15 @@ struct Shared<T, K: Stream<T>> {
 pub struct OrderedSender<T, K: Stream<T>> {
     shared: Arc<Shared<T, K>>,
     sent: Half,
-    ghost name: { sent.name ≡ K-Stream.sent },
+    live: Half,
+    ghost names: { (sent.name ≡ K-Stream.sent) × (live.name ≡ K-Stream.sender_open) },
+    ghost is_open: { specs.count live ≡ 0 },
     ghost level: { shared.state ≡ Some 30 },
 }
 
 impl<T, K: Stream<T>> Model for OrderedSender<T, K> {
     ghost Value = { ℕ };
-    ghost OrderedSender = { λ _ sent. specs.count sent };
+    ghost OrderedSender = { λ _ sent _. specs.count sent };
 }
 
 /// The receiving end. A contract sees how many values it has received.
@@ -70,41 +93,59 @@ impl<T, K: Stream<T>> Model for OrderedSender<T, K> {
 pub struct OrderedReceiver<T, K: Stream<T>> {
     shared: Arc<Shared<T, K>>,
     received: Half,
-    ghost name: { received.name ≡ K-Stream.received },
+    live: Half,
+    ghost names: { (received.name ≡ K-Stream.received) × (live.name ≡ K-Stream.receiver_open) },
+    ghost is_open: { specs.count live ≡ 0 },
     ghost level: { shared.state ≡ Some 30 },
 }
 
 impl<T, K: Stream<T>> Model for OrderedReceiver<T, K> {
     ghost Value = { ℕ };
-    ghost OrderedReceiver = { λ _ received. specs.count received };
+    ghost OrderedReceiver = { λ _ received _. specs.count received };
 }
 
-/// A channel that holds up to `capacity` values, 0 being taken as 1. Its proof needs two new pairs of
+/// Two halves that have one name agree on their count. This changes nothing.
+#[total]
+fn agree(own: &mut Half, other: &mut Half)
+    requires { own.old.name ≡ other.old.name }
+    ensures { specs.Updates (λ count. count) own.old other.old own.new other.new }
+{
+    own.update(other);
+}
+
+/// A channel that holds up to `capacity` values, 0 being taken as 1. Its proof needs four new pairs of
 /// halves, which `Half::pair()` makes, and a `K` that names them.
 #[total]
 pub fn ordered<T, K: Stream<T>>(
     capacity: usize,
     sent: (Half, Half),
     received: (Half, Half),
+    sender_open: (Half, Half),
+    receiver_open: (Half, Half),
 ) -> (OrderedSender<T, K>, OrderedReceiver<T, K>)
     requires sent { specs.AreNew K-Stream.sent sent }
     requires received { specs.AreNew K-Stream.received received }
+    requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
+    requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
     ensures { (result.0 ≡ 0) × (result.1 ≡ 0) }
 {
     let ((sent, own_sent), (received, own_received)) = (sent, received);
+    let ((sender_open, own_sender_open), (receiver_open, own_receiver_open)) = (sender_open, receiver_open);
     let room = if capacity == 0 { 1 } else { capacity };
     let state = State {
         queue: Queue::new(room),
         sent,
         received,
+        sender_open,
+        receiver_open,
         sender: true,
         receiver: true,
         of: PhantomData,
     };
     let shared = Arc::new(Shared { state: Mutex::with_level(state), changed: Condvar::new() });
     (
-        OrderedSender { shared: shared.clone(), sent: own_sent },
-        OrderedReceiver { shared, received: own_received },
+        OrderedSender { shared: shared.clone(), sent: own_sent, live: own_sender_open },
+        OrderedReceiver { shared, received: own_received, live: own_receiver_open },
     )
 }
 
@@ -114,7 +155,16 @@ fn take_rest<T, K: Stream<T>>(shared: Arc<Shared<T, K>>) -> Option<Queue<T>> {
     match Arc::into_inner(shared) {
         Some(inner) => {
             let Shared { state, changed: _ } = inner;
-            let State { queue, sent: _, received: _, sender: _, receiver: _, of: _ } = state.into_inner();
+            let State {
+                queue,
+                sent: _,
+                received: _,
+                sender_open: _,
+                receiver_open: _,
+                sender: _,
+                receiver: _,
+                of: _,
+            } = state.into_inner();
             Some(queue)
         }
         None => None,
@@ -123,18 +173,19 @@ fn take_rest<T, K: Stream<T>>(shared: Arc<Shared<T, K>>) -> Option<Queue<T>> {
 
 impl<T, K: Stream<T>> OrderedSender<T, K> {
     /// Sends `value` as value number `self`, sleeping while the queue is full. It gives `value` back if
-    /// the receiver is closed.
+    /// the receiver is closed, and then `abandon` closes this end.
     #[never_panics]
     pub fn send(&mut self, value: T) -> Result<(), T>
         requires { K-Stream.allows self.old value }
         ensures { specs.Sent self.old value result self.new }
     {
-        let (shared, sent) = (&*self.shared, &mut self.sent);
+        let (shared, sent, live) = (&*self.shared, &mut self.sent, &mut self.live);
         let mut value = value;
         loop {
             let mut guard = shared.state.lock();
             let state = &mut *guard;
-            if !state.receiver || !state.sender {
+            agree(live, &mut state.sender_open);
+            if !state.receiver {
                 guard.unlock();
                 return Err(value);
             }
@@ -162,10 +213,11 @@ impl<T, K: Stream<T>> OrderedSender<T, K> {
         total_if { specs.MayLock (Some 30) this-call.lock_limit }
         panics_only_if { ⊥ }
     {
-        let (shared, sent) = (&*self.shared, &mut self.sent);
+        let (shared, sent, live) = (&*self.shared, &mut self.sent, &mut self.live);
         let mut guard = shared.state.lock();
         let state = &mut *guard;
-        if !state.receiver || !state.sender {
+        agree(live, &mut state.sender_open);
+        if !state.receiver {
             guard.unlock();
             return Err(value);
         }
@@ -190,17 +242,46 @@ impl<T, K: Stream<T>> OrderedSender<T, K> {
         total_if { specs.MayLock (Some 30) this-call.lock_limit }
         panics_only_if { ⊥ }
     {
-        let OrderedSender { shared, sent } = self;
-        let mut sent = sent;
+        let OrderedSender { shared, sent, live } = self;
+        let (mut sent, mut live) = (sent, live);
         {
             let mut guard = shared.state.lock();
             let state = &mut *guard;
-            sent.update(&mut state.sent);
+            agree(&mut sent, &mut state.sent);
+            live.advance(&mut state.sender_open);
             state.sender = false;
             shared.changed.notify_all();
             guard.unlock();
         }
         take_rest(shared)
+    }
+
+    /// Closes the sending end if the receiver is closed, which it is once `send` has given a value back.
+    /// Otherwise it gives this end back.
+    pub fn abandon(self) -> Result<Option<Queue<T>>, OrderedSender<T, K>>
+        ensures { elim result [ Ok _ ↦ ⊤ | Err back ↦ back ≡ self ] }
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let OrderedSender { shared, sent, live } = self;
+        let mut live = live;
+        let closed = {
+            let mut guard = shared.state.lock();
+            let state = &mut *guard;
+            let closed = !state.receiver;
+            if closed {
+                live.advance(&mut state.sender_open);
+                state.sender = false;
+                shared.changed.notify_all();
+            }
+            guard.unlock();
+            closed
+        };
+        if closed {
+            Ok(take_rest(shared))
+        } else {
+            Err(OrderedSender { shared, sent, live })
+        }
     }
 }
 
@@ -211,10 +292,12 @@ impl<T, K: Stream<T>> OrderedReceiver<T, K> {
     pub fn recv(&mut self) -> Option<T>
         ensures { specs.Receives K-Stream.allows K-Stream.ends self.old result self.new }
     {
-        let (shared, received) = (&*self.shared, &mut self.received);
+        let (shared, received, live) = (&*self.shared, &mut self.received, &mut self.live);
         loop {
             let mut guard = shared.state.lock();
             let state = &mut *guard;
+            agree(live, &mut state.receiver_open);
+            agree(received, &mut state.received);
             match state.queue.pop() {
                 Some(value) => {
                     received.advance(&mut state.received);
@@ -224,7 +307,6 @@ impl<T, K: Stream<T>> OrderedReceiver<T, K> {
                 }
                 None => {
                     if !state.sender {
-                        received.update(&mut state.received);
                         guard.unlock();
                         return None;
                     }
@@ -265,10 +347,13 @@ impl<T, K: Stream<T>> OrderedReceiver<T, K> {
         total_if { specs.MayLock (Some 30) this-call.lock_limit }
         panics_only_if { ⊥ }
     {
-        let OrderedReceiver { shared, received: _ } = self;
+        let OrderedReceiver { shared, received: _, live } = self;
+        let mut live = live;
         {
             let mut guard = shared.state.lock();
-            guard.receiver = false;
+            let state = &mut *guard;
+            live.advance(&mut state.receiver_open);
+            state.receiver = false;
             shared.changed.notify_all();
             guard.unlock();
         }
