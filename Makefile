@@ -7,7 +7,10 @@ TCFLAGS := -O2 -march=x86-64-v3 -ffreestanding -fno-builtin -fno-tree-loop-distr
 # `make run SCREEN=vnc=:1` for VNC on port 5901. Keyboard and mouse input then
 # go to /kbd and /mouse while the window or VNC client has focus.
 SCREEN ?= none
-QEMU := timeout 120 qemu-system-x86_64 -cpu max -m 256M -display $(SCREEN) -serial stdio -no-reboot \
+# Headless runs stop after 120 s; with a window (or VNC) `make run` lasts until the guest halts or the
+# window is closed.
+QEMU_TIMEOUT := $(if $(filter none,$(SCREEN)),timeout 120,)
+QEMU := $(QEMU_TIMEOUT) qemu-system-x86_64 -cpu max -m 256M -display $(SCREEN) -serial stdio -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=4
 # The devices of docs/STAGE3.md: legacy virtio-blk on DISK and legacy virtio-net
 # on QEMU user networking (guest 10.0.2.15, gateway 10.0.2.2). romfile= skips

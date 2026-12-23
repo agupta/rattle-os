@@ -3,7 +3,12 @@
 //! The first system image. At boot it opens the disk (`/disk`, or the first argument), recovers the
 //! store from the log there, and runs the shell on the console. A command that changes the store is
 //! on the disk, synced, before its output is printed. A thread reads the console and passes what it
-//! reads to the shell through an ordered channel.
+//! reads to the shell through a channel.
+//!
+//! If `/fb` and `/kbd` open (the nucleus with a display), everything printed also goes to the screen
+//! (`term::Screen`, written to `/fb` with `pwrite64`), and a second thread reads the keyboard
+//! (`term::Keymap`) and sends what it types through the same channel, so the two inputs are merged in
+//! the order they arrive. Without them nothing of this happens.
 //!
 //! What is proved is in `journal.rt` (the disk protocol), `authority.rt` (device permissions and the
 //! device calls), and the contracts here about the system calls each command makes (`run_command`).
@@ -14,15 +19,17 @@ mod journal;
 
 use authority::{ConsoleIn, DiskIn, DiskOut};
 use cap::{Cap, Rights, Table};
-use chan::{ordered, OrderedReceiver, OrderedSender, Stream};
+use chan::{channel, Receiver, Sender};
 use journal::Journal;
 use shell::{encode_hash, parse, Command, LineEditor, Outcome, ParseError};
-use std::algebra::Half;
 use std::env;
+use std::fs::logged::Logged;
+use std::fs::File;
 use std::io::{self, StdinSession};
-use std::marker::Brand;
+use std::mem;
 use std::os::linux;
 use std::thread;
+use term::{Keymap, Screen, TEXT_COLS, TEXT_ROWS};
 
 /// What a command writes to the disk (`Journal::plan`).
 #[derive(Drop)]
@@ -37,6 +44,11 @@ pub enum Step {
 
 /// How many bytes the reader passes on at most at once.
 const CHUNK: usize = 4096;
+/// How many scancodes the keyboard thread reads at most at once.
+const KEYS: usize = 64;
+/// The screen's colours: text, and background.
+const FG: u32 = 0xd8dee9;
+const BG: u32 = 0x1e2430;
 /// How many bytes boot reads from the disk at once (the nucleus's window).
 const WINDOW: usize = 65536;
 const AT_FDCWD: u32 = 0xffff_ff9c;
@@ -53,6 +65,13 @@ pub enum Written {
     BodyFailed,
     /// The body is synced, but the commit's write or its sync failed.
     CommitFailed,
+}
+
+/// The screen, if `/fb` and `/kbd` opened at boot: `/fb`'s descriptor and the terminal drawn on it.
+#[derive(Drop)]
+pub struct Display {
+    fb: u32,
+    screen: Screen,
 }
 
 /// Appends `bytes` with each LF made CR LF, for a serial terminal.
@@ -113,16 +132,61 @@ fn push_decimal(out: &mut Vec<u8>, n: usize) {
 
 // ---- Devices, each reached only with a permission for the capability it is asked with
 
-fn say(table: &Table, screen: &Cap, text: &[u8]) -> bool
-    always io { specs.Own (specs.Says text.now io.old) io.log }
-    ensures io { specs.Says text.now io.old io.new × (result ≡ true → specs.Said text.now io.old io.new) }
+/// Feeds `bytes` to the screen and writes the rows that changed to `/fb`. False if a write failed or
+/// was short.
+fn show(fb: u32, screen: &mut Screen, bytes: &[u8]) -> bool
+    always io { specs.Own (specs.Paints (Some fb) io.old) io.log }
+    ensures io { specs.Paints (Some fb) io.old io.new }
+{
+    screen.feed(bytes);
+    let writes = screen.flush();
+    let mut i = 0;
+    while i < writes.len() {
+        let w = &writes[i];
+        let written = linux::pwrite64(fb, w.1.as_slice(), w.0);
+        if written < 0 || written as usize != w.1.len() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Shows `bytes` on the screen, if there is one. After a write fails, the screen is given up.
+fn paint(display: &mut Option<Display>, bytes: &[u8])
+    always io { specs.Own (specs.Paints (specs.fb_of display.old) io.old) io.log }
+    ensures io { specs.Paints (specs.fb_of display.old) io.old io.new }
+    ensures kept { specs.Keeps display.old display.new }
+{
+    let shown = match display {
+        Some(d) => show(d.fb, &mut d.screen, bytes),
+        None => true,
+    };
+    if !shown {
+        let _gone = mem::replace(display, None);
+    }
+}
+
+/// Prints `text` on the console, each LF as CR LF; then, if that worked, on the screen.
+fn say(table: &Table, screen: &Cap, display: &mut Option<Display>, text: &[u8]) -> bool
+    always io { specs.Own (specs.Saying (specs.fb_of display.old) text.now io.old) io.log }
+    ensures io {
+        (result ≡ true → specs.Said (specs.fb_of display.old) text.now io.old io.new)
+        × (result ≡ false → specs.Says text.now io.old io.new)
+    }
+    ensures kept { specs.Keeps display.old display.new }
 {
     let mut out = Vec::new();
     push_crlf(&mut out, text);
-    match authority::console_out(table, screen) {
+    let written = match authority::console_out(table, screen) {
         Some(right) => authority::write_console(&right, out.as_slice()),
         None => false,
+    };
+    if !written {
+        return false;
     }
+    paint(display, out.as_slice());
+    true
 }
 
 /// The whole disk, read from byte 0 until a read returns nothing.
@@ -184,15 +248,13 @@ fn sync_if_writable(table: &Table, disk_cap: &Cap, disk: u32) -> bool
     }
 }
 
-// ---- The console reader, on its own thread
+// ---- The readers, each on its own thread
 
 /// Reads the console and sends each piece through the channel, until the input ends.
-fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, session: StdinSession, sender: OrderedSender<Vec<u8>, K>)
-    requires free { specs.Free K-Stream.allows K-Stream.ends }
+fn reader(input: ConsoleIn, session: StdinSession, sender: Sender<Vec<u8>>)
     requires any { specs.AnyCall StdinSession-ghosts.allows }
 {
     let mut session = session;
-    let mut sender = sender;
     let mut buffer = [0u8; CHUNK];
     loop {
         let count = match authority::read_console(&input, &mut session, &mut buffer) {
@@ -207,7 +269,7 @@ fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, session: StdinSession, sender: O
         match sender.send(buffer.split_at(count).0.to_vec()) {
             Ok(()) => {}
             Err(_) => {
-                give_up(sender);
+                let _rest = sender.close();
                 session.end();
                 return;
             }
@@ -215,98 +277,100 @@ fn reader<K: Stream<Vec<u8>>>(input: ConsoleIn, session: StdinSession, sender: O
     }
 }
 
-/// Closes a sender whose receiver has gone.
-fn give_up<K: Stream<Vec<u8>>>(sender: OrderedSender<Vec<u8>, K>) {
-    let mut sender = sender;
+/// Reads scancodes from `/kbd`, turns them into bytes with `term::Keymap`, and sends those through
+/// the channel, until a read fails or the shell has gone.
+fn keyboard(kbd: File, sender: Sender<Vec<u8>>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut keys = Keymap::new();
+    let mut buffer = [0u8; KEYS];
     loop {
-        match sender.abandon() {
-            Ok(_rest) => return,
-            Err(back) => sender = back,
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > KEYS {
+            let _rest = sender.close();
+            return;
+        }
+        let typed = keys.feed_all(buffer.split_at(count).0);
+        if typed.len() > 0 {
+            match sender.send(typed) {
+                Ok(()) => {}
+                Err(_) => {
+                    let _rest = sender.close();
+                    return;
+                }
+            }
         }
     }
 }
 
-fn start_reader<K: Stream<Vec<u8>> + Send + 'static>(
-    input: ConsoleIn,
-    sent: (Half, Half),
-    received: (Half, Half),
-    sender_open: (Half, Half),
-    receiver_open: (Half, Half),
-) -> OrderedReceiver<Vec<u8>, K>
-    requires free { specs.Free K-Stream.allows K-Stream.ends }
-    requires sent { specs.AreNew K-Stream.sent sent }
-    requires received { specs.AreNew K-Stream.received received }
-    requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
-    requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
-    always io { ⊤ }
+/// Starts the keyboard thread, if there is a keyboard.
+fn start_keyboard(kbd: Option<File>, sender: &Sender<Vec<u8>>)
+    requires any { specs.AnyCall File-ghosts.allows }
 {
-    let (sender, receiver) = ordered::<Vec<u8>, K>(4, sent, received, sender_open, receiver_open);
-    let session = io::stdin_session();
-    thread::spawn_detached(move ||
-        requires { specs.Free K-Stream.allows K-Stream.ends × specs.AnyCall StdinSession-ghosts.allows }
-    {
-        reader(input, session, sender)
-    });
-    receiver
+    match kbd {
+        Some(kbd) => {
+            let keys = sender.clone();
+            thread::spawn_detached(move ||
+                requires { specs.AnyCall File-ghosts.allows }
+            {
+                keyboard(kbd, keys)
+            });
+        }
+        None => {}
+    }
 }
 
-/// Starts the reader and runs the shell until it ends.
-fn session<K: Stream<Vec<u8>> + Send + 'static>(
+/// Starts the readers and runs the shell until it ends.
+fn session(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
     journal: &mut Journal,
+    display: &mut Option<Display>,
+    kbd: Option<File>,
     input: ConsoleIn,
-    sent: (Half, Half),
-    received: (Half, Half),
-    sender_open: (Half, Half),
-    receiver_open: (Half, Half),
 ) -> u8
-    requires free { specs.Free K-Stream.allows K-Stream.ends }
-    requires sent { specs.AreNew K-Stream.sent sent }
-    requires received { specs.AreNew K-Stream.received received }
-    requires sender_open { specs.AreNew K-Stream.sender_open sender_open }
-    requires receiver_open { specs.AreNew K-Stream.receiver_open receiver_open }
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    requires any { specs.AnyCall File-ghosts.allows }
     always io { ⊤ }
 {
-    let mut receiver = start_reader::<K>(input, sent, received, sender_open, receiver_open);
-    let status = serve(table, screen, disk_cap, disk, journal, &mut receiver);
+    let (sender, receiver) = channel::<Vec<u8>>(4);
+    start_keyboard(kbd, &sender);
+    let stdin = io::stdin_session();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall StdinSession-ghosts.allows }
+    {
+        reader(input, stdin, sender)
+    });
+    let status = serve(table, screen, disk_cap, disk, journal, display, &receiver);
     let _rest = receiver.close();
     status
-}
-
-/// Its proof picks the brand's members, from the halves' names.
-fn with_names(
-    table: &Table,
-    screen: &Cap,
-    disk_cap: &Cap,
-    disk: u32,
-    journal: &mut Journal,
-    input: ConsoleIn,
-    sent: (Half, Half),
-    received: (Half, Half),
-    sender_open: (Half, Half),
-    receiver_open: (Half, Half),
-) -> u8
-    requires {
-        specs.AreNew (sent.0).name sent × specs.AreNew (received.0).name received
-        × specs.AreNew (sender_open.0).name sender_open × specs.AreNew (receiver_open.0).name receiver_open
-    }
-    always io { ⊤ }
-{
-    session::<Brand>(table, screen, disk_cap, disk, journal, input, sent, received, sender_open, receiver_open)
 }
 
 // ---- The shell
 
 /// Runs one command. `Some(status)` ends the shell. Its contract (`specs.Ran`) says every system call
 /// it makes, in order.
-fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: &mut Journal, cmd: Command) -> Option<u8>
+fn run_command(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    display: &mut Option<Display>,
+    cmd: Command,
+) -> Option<u8>
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
     ensures fits { specs.Fits cmd }
+    ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
     ensures io {
-        specs.Ran disk (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+        specs.Ran disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
           journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
         × (journal.new.2 ≡ journal.old.2)
     }
@@ -315,7 +379,7 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
         match authority::disk_out(table, disk_cap) {
             Some(_) => {}
             None => {
-                if !say(table, screen, b"error: the disk is read-only here\n") {
+                if !say(table, screen, display, b"error: the disk is read-only here\n") {
                     return Some(2);
                 }
                 return None;
@@ -324,7 +388,7 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
     }
     match journal.plan(&cmd) {
         Step::Full => {
-            if !say(table, screen, b"error: the disk is full; nothing changed\n") {
+            if !say(table, screen, display, b"error: the disk is full; nothing changed\n") {
                 return Some(2);
             }
             return None;
@@ -332,7 +396,7 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
         Step::Nothing => {
             let mut out = Vec::new();
             let outcome = journal.commit(cmd, Step::Nothing, &mut out);
-            if !say(table, screen, out.as_slice()) {
+            if !say(table, screen, display, out.as_slice()) {
                 return Some(2);
             }
             match outcome {
@@ -349,7 +413,7 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
             let right = match authority::disk_out(table, disk_cap) {
                 Some(right) => right,
                 None => {
-                    if !say(table, screen, b"error: the disk write failed; nothing changed\n") {
+                    if !say(table, screen, display, b"error: the disk write failed; nothing changed\n") {
                         return Some(2);
                     }
                     return None;
@@ -362,19 +426,19 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
             match persist(&right, disk, at, after, tag, body.as_slice()) {
                 Written::Done => {}
                 Written::BodyFailed => {
-                    if !say(table, screen, b"error: the disk write failed; nothing changed\n") {
+                    if !say(table, screen, display, b"error: the disk write failed; nothing changed\n") {
                         return Some(2);
                     }
                     return None;
                 }
                 Written::CommitFailed => {
-                    let _ = say(table, screen, b"fatal: the disk write failed\n");
+                    let _ = say(table, screen, display, b"fatal: the disk write failed\n");
                     return Some(3);
                 }
             }
             let mut out = Vec::new();
             let outcome = journal.commit(cmd, Step::Write(at, tag, body), &mut out);
-            if !say(table, screen, out.as_slice()) {
+            if !say(table, screen, display, out.as_slice()) {
                 return Some(2);
             }
             match outcome {
@@ -391,13 +455,28 @@ fn run_command(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
 }
 
 /// Runs one finished line. `Some(status)` ends the shell.
-fn handle_line(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: &mut Journal, line: &[u8]) -> Option<u8>
+fn handle_line(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    display: &mut Option<Display>,
+    line: &[u8],
+) -> Option<u8>
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
+    ensures io {
+        specs.Handled disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 io.old io.new result journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
 {
     match parse(line) {
-        Ok(cmd) => run_command(table, screen, disk_cap, disk, journal, cmd),
+        Ok(cmd) => run_command(table, screen, disk_cap, disk, journal, display, cmd),
         Err(error) => {
-            if !say(table, screen, message(error)) {
+            if !say(table, screen, display, message(error)) {
                 return Some(2);
             }
             None
@@ -406,16 +485,25 @@ fn handle_line(table: &Table, screen: &Cap, disk_cap: &Cap, disk: u32, journal: 
 }
 
 /// The shell loop: each byte goes to the line editor, whose echo is printed, and each finished line
-/// is run. It ends at `halt`, or when the input ends.
-fn serve<K: Stream<Vec<u8>>>(
+/// is run. It ends at `halt`, or when the input ends. The echo goes to the screen once per piece of
+/// input, and before each line runs. Its contract (`specs.Served`) says every call it makes: between
+/// commands, only console and screen writes.
+fn serve(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
     journal: &mut Journal,
-    input: &mut OrderedReceiver<Vec<u8>, K>,
+    display: &mut Option<Display>,
+    input: &Receiver<Vec<u8>>,
 ) -> u8
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
     always io { ⊤ }
+    ensures io {
+        specs.Served disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.2 io.old io.new journal.old.0 journal.old.1 result journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
 {
     let mut editor = LineEditor::new();
     loop {
@@ -425,6 +513,7 @@ fn serve<K: Stream<Vec<u8>>>(
                 return if sync_if_writable(table, disk_cap, disk) { 0 } else { 3 };
             }
         };
+        let mut pending = Vec::new();
         for &byte in chunk.as_slice() {
             let mut echo = Vec::new();
             let finished = editor.feed(byte, &mut echo);
@@ -436,19 +525,25 @@ fn serve<K: Stream<Vec<u8>>>(
                 }
                 None => return 2,
             }
+            pending.extend_from_slice(echo.as_slice());
             match finished {
                 None => {}
-                Some(line) => match handle_line(table, screen, disk_cap, disk, journal, line.as_slice()) {
-                    Some(status) => return status,
-                    None => {}
-                },
+                Some(line) => {
+                    paint(display, pending.as_slice());
+                    let _shown = mem::replace(&mut pending, Vec::new());
+                    match handle_line(table, screen, disk_cap, disk, journal, display, line.as_slice()) {
+                        Some(status) => return status,
+                        None => {}
+                    }
+                }
             }
         }
+        paint(display, pending.as_slice());
     }
 }
 
 /// The banner: how many objects the store has, and its root.
-fn banner(table: &Table, screen: &Cap, journal: &Journal, read_only: bool) -> bool
+fn banner(table: &Table, screen: &Cap, display: &mut Option<Display>, journal: &Journal, read_only: bool) -> bool
     always io { ⊤ }
 {
     let mut text = Vec::new();
@@ -478,7 +573,7 @@ fn banner(table: &Table, screen: &Cap, journal: &Journal, read_only: bool) -> bo
         }
     }
     text.push(10);
-    say(table, screen, text.as_slice())
+    say(table, screen, display, text.as_slice())
 }
 
 /// `path` with a 0 after it, if no byte of it is 0 and it is short enough for Linux.
@@ -519,10 +614,50 @@ fn open_disk(path: &[u8], writable: bool) -> Option<u32>
     Some(answer as u32)
 }
 
-/// Boots: reads and recovers the disk, starts the reader, and runs the shell.
+/// Opens the screen: `/fb` to write (a raw descriptor, as the disk's) and `/kbd` to read (a `File`,
+/// which the keyboard thread reads). Both or neither (if `/kbd` fails, `/fb` stays open, unused).
+fn open_display() -> Option<(Display, File)>
+    requires any { specs.AnyCall File-ghosts.allows }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, b"/fb\0", READ_WRITE, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fb = answer as u32;
+    match File::open("/kbd") {
+        Ok(kbd) => Some((Display { fb, screen: Screen::new(TEXT_COLS, TEXT_ROWS, FG, BG) }, kbd)),
+        Err(_) => None,
+    }
+}
+
+/// The display, unless its descriptor is the disk's. `openat` never gives one descriptor twice, so
+/// this changes nothing; it makes `specs.Apart` plain for the contracts.
+fn apart(display: Option<Display>, disk: u32) -> Option<Display>
+    ensures { specs.Apart disk (specs.fb_of result) }
+{
+    match display {
+        Some(d) => {
+            if d.fb == disk {
+                None
+            } else {
+                Some(d)
+            }
+        }
+        None => None,
+    }
+}
+
+/// Boots: opens the screen if there is one, reads and recovers the disk, starts the readers, and runs
+/// the shell.
 fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &Cap, path: &[u8]) -> u8
     always io { ⊤ }
 {
+    let (opened, kbd) = match open_display() {
+        Some((d, k)) => (Some(d), Some(k)),
+        None => (None, None),
+    };
+    let mut display = opened;
     let writable = match authority::disk_out(table, root_disk) {
         Some(_) => true,
         None => false,
@@ -530,7 +665,7 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &
     let disk = match open_disk(path, writable) {
         Some(disk) => disk,
         None => {
-            let _ = say(table, screen, b"fatal: cannot open the disk\n");
+            let _ = say(table, screen, &mut display, b"fatal: cannot open the disk\n");
             return 1;
         }
     };
@@ -541,14 +676,14 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &
     let bytes = match contents {
         Some(bytes) => bytes,
         None => {
-            let _ = say(table, screen, b"fatal: cannot read the disk\n");
+            let _ = say(table, screen, &mut display, b"fatal: cannot read the disk\n");
             return 1;
         }
     };
     let (mut journal, repair) = Journal::boot(bytes.as_slice());
     if repair && writable {
         if !repair_disk(table, root_disk, disk, journal.end()) {
-            let _ = say(table, screen, b"fatal: cannot write the disk\n");
+            let _ = say(table, screen, &mut display, b"fatal: cannot write the disk\n");
             return 3;
         }
     }
@@ -556,17 +691,18 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &
         Some(_) => false,
         None => true,
     };
-    if !banner(table, screen, &journal, read_only) {
+    if !banner(table, screen, &mut display, &journal, read_only) {
         return 2;
     }
     let input = match authority::console_in(table, keyboard) {
         Some(right) => right,
         None => {
-            let _ = say(table, screen, b"fatal: no console input\n");
+            let _ = say(table, screen, &mut display, b"fatal: no console input\n");
             return 1;
         }
     };
-    with_names(table, screen, disk_cap, disk, &mut journal, input, Half::pair(), Half::pair(), Half::pair(), Half::pair())
+    let mut shown = apart(display, disk);
+    session(table, screen, disk_cap, disk, &mut journal, &mut shown, kbd, input)
 }
 
 /// At boot: a 0 at the log's end `at`, synced.

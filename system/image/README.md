@@ -4,6 +4,8 @@
 (`//store`) from the log on it, prints a banner, and runs the shell (`//shell`) on the console.
 Every command that changes the store reaches the disk, and the disk has synced it, before the
 command's output is printed; for each command the order of the system calls is proved. `halt` syncs the disk and exits with status 0.
+Where the nucleus has a display (`/fb` and `/kbd`), the image also shows everything it prints on the
+screen and takes input from the keyboard as well as the serial console (below).
 
 ```
 rattle image: 2 objects, root b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9
@@ -21,7 +23,33 @@ read-only if an argument is `--read-only` or the program's name, less `.elf`, en
 `put` and `set-root` print `error: the disk is read-only here` and nothing changes.
 
 `tools/rbuild build //image` checks all of it, with no axioms and no `#[unconfined]`. `make test` boots it five times on
-one disk image (`tests/image.sh`).
+one disk image (`tests/image.sh`), then twice more with keys typed on the display's keyboard and the
+screen checked pixel by pixel, and the five boots again with no display (`tests/imagescreen.sh`).
+
+## The screen and the keyboard
+
+At boot, before anything else, the image opens `/fb` (to write, a raw descriptor as for the disk) and,
+if that worked, `/kbd` (a `std::fs::File`). If both open, it keeps a `term::Screen` (128 × 48 text
+cells, light grey on dark blue) and:
+
+- everything `say` prints on the console (each LF as CR LF), and the line editor's echo, also goes to
+  the screen: `Screen::feed`, then each write `Screen::flush` returns as one `pwrite64` to `/fb`. The
+  echo is drawn once per piece of input and before each finished line runs, the rest at once. If a
+  write to `/fb` fails or is short, the image gives the screen up and carries on with the console;
+- a second thread reads scancodes from `/kbd`, turns them into bytes with `term::Keymap` (US layout:
+  printable ASCII, Enter as LF, Backspace as 8) and sends them through the same channel as the
+  console reader, so the shell sees the two inputs merged in the order they arrived.
+
+If `/fb` doesn't open (`-vga none`, or Linux), nothing of this happens: one `openat` that fails, then
+exactly the calls of before. (If `/fb` opens but `/kbd` doesn't, which the nucleus never does, `/fb`
+stays open and unused.)
+
+```sh
+tools/rbuild build //image && tools/rbuild fetch //image:image build/image.elf
+make run INIT=build/image.elf SCREEN=gtk    # type in the window or on this terminal; Ctrl-A X quits
+```
+
+`make run` has no time limit when `SCREEN` isn't `none` (headless runs and the tests keep theirs).
 
 ## The disk
 
@@ -86,7 +114,8 @@ whole commands.
 No function in `src/` is `#[unconfined]`. Every one that makes system calls has an `always io`
 clause, so Rattle checks the claims below against the calls the compiled code makes, in order. The
 disk is reached only through raw `pwrite64` / `fsync` / `pread64` on its descriptor (`authority.rt`),
-and the console through `write` on descriptor 1.
+the console through `write` on descriptor 1, and the screen through raw `pwrite64` on `/fb`'s
+descriptor. `v : Option ℕ` below is the screen's descriptor (`fb_of display`), `None` with no screen.
 
 - `authority::write_disk(right, disk, bytes, at)`: its calls so far are always `pwrite64` calls on
   `disk`, each for the bytes not yet written at the offset just past those written (`Pwriting`, built
@@ -94,15 +123,24 @@ and the console through `write` on descriptor 1.
   are continued, `EINTR` (-4) is retried, and any other error, a 0, or an impossible count gives up.
 - `authority::sync_disk`: exactly one `fsync(disk)` (`Syncs`); `true` only if it answered 0.
 - `authority::write_console`: only `write(1, …)` calls, each for the rest of the bytes
-  (`WritesOn 1`); `true` only if every byte was written. `say` writes `crlf text` the same way.
+  (`WritesOn 1`); `true` only if every byte was written.
+- `show(fb, screen, bytes)`: only `pwrite64(fb, …)` calls (`Paints (Some fb)`: a `Segment` of
+  `ScreenWrite fb`). `paint(display, bytes)`: `Paints (fb_of display)`, so no call at all with no
+  screen (`OnScreen None` is `⊥`); and `Keeps`: afterwards the screen is the same descriptor, or gone.
+- `say(…, display, text)`: if `true`, `Said v text`: all of `crlf text` written to the console, then
+  writes to the screen only (`Echoes`); if `false`, `Says text`: some of `crlf text` written to the
+  console and nothing else. Its `always io` clause (`Saying`) holds after each call.
 - `persist(right, disk, e, e + 1, tag, body)` (`Wrote`): if it answers `Done`, its calls were
   `Pwrote body (e + 1)`, an `fsync` that answered 0, `Pwrote [tag] e`, an `fsync` that answered 0,
   in that order and nothing else (`Persisted`); if `BodyFailed`, step 1's write or sync gave up and
   nothing was sent at `e` (`BodyFails`); if `CommitFailed`, step 1 completed and step 2's write or
   sync gave up (`CommitFails`). Its `always io` clause (`Persisting`) also holds after every single call.
-- `run_command`'s `ensures io` is `specs.Ran disk w s e size c io.old io.new result s' e'`, with `w`
-  the disk capability's write right and `(s, e, size)` / `(s', e')` the journal before and after.
-  It lists every call the command makes, in order, in exactly one of these cases:
+- `run_command`'s `ensures io` is `specs.Ran disk v w s e size c io.old io.new result s' e'`, with `w`
+  the disk capability's write right, `v` the screen's descriptor, and `(s, e, size)` / `(s', e')` the
+  journal before and after. It requires `Apart disk v` (the screen's descriptor isn't the disk's,
+  which `run` checks once, in `apart`), and `Ran` starts with that fact. It lists every call the
+  command makes, in order, in exactly one of these cases (a "message" or "response" is printed by
+  `say`, so when it is printed in full it is followed by writes to the screen and nothing else):
   - read-only (`changes c`, `w ≡ false`): console writes only, nothing changes;
   - full: console writes only, nothing changes;
   - nothing appended, not `halt`: the response on the console, nothing else; `s' ≡ next_state s c`;
@@ -112,22 +150,27 @@ and the console through `write` on descriptor 1.
     response, `crlf (response s c)`, on the console; `s' ≡ next_state s c`,
     `e' ≡ e + length (rest ++ [0])`, and `w ≡ true`;
   - step 1 failed: `BodyFails`, then a message; nothing changes;
-  - step 2 failed: `CommitFails`, then a message, and status 3;
+  - step 2 failed: `CommitFails`, then a message (`Echoing`: perhaps not all of it, and screen writes
+    only after all of it), and status 3;
   - `e + 1` overflows a `usize` (impossible, as the record fits on the disk, but not proved here):
     no call at all, status 3.
 - `repair_disk(table, cap, disk, e)` (`Repairs`): no call (no write right), or a write of `[0]` at
   `e` that gave up, or all of it written at `e` and then one `fsync`, which answered 0 if the
   result is `true`.
 
-Theorems about those calls (`proofs/Commands.antt`), for any `Ran disk w s e size c before after r
+Theorems about those calls (`proofs/Commands.antt`), for any `Ran disk v w s e size c before after r
 s' e'`:
 
-- `ran-read-only : … → w ≡ false → Segment ConsoleWrite before after`: in read-only mode a
-  command's calls are all `write(1, …)`.
-- `ran-unchanged : … → appended s c ≡ [] → Segment (Quiet disk) before after`: a command that
-  appends nothing makes only console writes and `fsync`s, no disk write.
-- `ran-above : … → Segment (Above disk e) before after`: every call is a console write, an
-  `fsync`, or a `pwrite64` to the disk at offset `e` or later; no write starts below the log's end.
+- `ran-read-only : … → w ≡ false → Segment (Shown v) before after`: in read-only mode a
+  command's calls are all `write(1, …)` or writes to the screen (`Shown v = ConsoleWrite ⊎ OnScreen v`).
+- `ran-unchanged : … → appended s c ≡ [] → Segment (Quiet disk v) before after`: a command that
+  appends nothing makes only console writes, screen writes and `fsync`s, no disk write.
+- `ran-above : … → Segment (Above disk v e) before after`: every call is a console write, an
+  `fsync`, a `pwrite64` to the disk at offset `e` or later, or a screen write; no write to the disk
+  starts below the log's end.
+- With no screen (`v ≡ None`) the three hold in exactly their form from before the screen:
+  `ran-read-only-console` (`Segment ConsoleWrite`), `ran-unchanged-no-screen` (console writes and
+  `fsync`s) and `ran-above-no-screen` (console writes, `fsync`s, disk writes at `e` or later).
 - `ran-disk : … → length d ≡ size → OnDisk d s e → Fits c → (d' : List ℕ) × Moves disk before after
   d d' × (OnDisk d' s' e' ⊎ ((r ≡ Some 3) × OnDisk d' (next_state s c) (e + length (appended s c))))`,
   where `Moves disk before after d d'` says the calls from `before` to `after` take the modelled disk
@@ -138,6 +181,43 @@ s' e'`:
 - `repairs-disk` / `repairs-on-disk`: `repair_disk`'s calls write the 0 at `e` or nothing; if it
   answered `true`, the disk is `write d e [0]`, and, with `Prefix (take e d) s` and `e < length d`,
   `OnDisk d' s e` (the store `Journal::boot` recovered).
+
+### A whole session: `serve`
+
+`handle_line`'s `ensures io` is `Handled disk v w s e size before after r s' e'`: a command `c`
+that `Fits`, with `Ran` for it; or a line that is no command, a message printed (console and
+screen writes only, `Segment (Shown v)`), the journal unchanged and `r` `None` or `Some 2`.
+
+`serve`'s `ensures io` is `Served disk v w size io.old io.new s e result s' e'`, with `(s, e)` the
+journal when it starts and `(s', e')` when it returns: the calls are `Serves … m s1 e1` up to some
+`m`, then the end, exactly one of: an echo that couldn't be written (console writes only, status 2),
+a line that ended the shell (`Handled`, status as it says), or the input ended (`Closes`: one
+`fsync`, or nothing if the disk may not be written). `Serves` (an inductive family in
+`specs/Io.antt`) is built from a start, segments of console and screen writes (`serves_echo`), and
+handled lines that let the shell go on (`serves_command`). So between commands nothing touches the
+disk, and each command's calls are its `Ran`, run on the journal the previous one left. The screen
+can only be the first one or none (`Within`), and stays apart from the disk. The loop invariant is
+`Serving` (`proofs/Invariants.antt`); the answers are in `proofs/Session.antt`.
+
+### How the statements changed for the screen
+
+Before the screen, `Ran` had no `v`, `say` wrote only to the console, and the three kinds of call
+had no screen case. The changes, all additions:
+
+- `Ran disk w …` became `Ran disk v w …` `= Apart disk v × (the same nine cases)`. In each case the
+  console text is as before; where a message or response was printed in full (`Said text`,
+  `WritesOn 1 bytes … []`), it is now `Said v text` / `Echoes v bytes`: the same console writes,
+  then `Paints v`. The failed-commit case's message, which `run_command` prints without looking at
+  the answer, went from "some console writes" to `Echoing v bytes` (some console writes; or all of
+  them, then screen writes). With `v ≡ None`, `Paints None before after` holds only for
+  `before ≡ after`, so each case says exactly what it said before.
+- `Quiet disk`, `Above disk e` and `ConsoleWrite` (in `ran-read-only`) gained the screen case:
+  `Quiet disk v`, `Above disk v e`, `Shown v`; with `v ≡ None` that case is `⊥`, and the
+  `…-no-screen` / `…-console` theorems restate the old forms.
+- `ran-disk` is unchanged but for `v`: the disk model does not move on a screen write, since
+  `disk_step` changes the disk only for a `pwrite64` whose first argument is the disk's descriptor,
+  and `Apart` says the screen's isn't (`step-screen`, `on-screen-keeps`). `repairs-disk` and
+  `repairs-on-disk` are unchanged.
 
 ## The I/O model
 
@@ -165,21 +245,29 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
 
 ## What is only tested
 
-- The order of calls across a whole session: each `run_command` call's calls are proved
-  (`Ran`), and `repair_disk`'s, but `run`, `with_names`, `serve` and `handle_line` have only
-  `always io { ⊤ }`. So that the repair at boot comes before the banner and the first command, that
-  no other code between commands touches the disk, and that `main` opens the disk read-only when the
-  root capability can't write it (and skips the repair then) are read off the code and tested, not
-  proved. `make test` checks the disk from the host after each boot (`tests/imagelog.py`): the log
-  parses to the expected objects and root, and a 0 follows it.
+- The order of calls at boot: `run` and `session` have only `always io { ⊤ }`. So that the
+  repair at boot comes before the banner and the first command, and that `main` opens the disk
+  read-only when the root capability can't write it (and skips the repair then), are read off the
+  code and tested, not proved. (Between commands, `serve`'s contract now proves it, above.) `make
+  test` checks the disk from the host after each boot (`tests/imagelog.py`): the log parses to the
+  expected objects and root, and a 0 follows it.
 - That the bytes the model says are on the disk are what the device holds (see the model above).
 - The torn case on the nucleus: the test zeroes the second half of the last record, boots, sees the
   store before it, then a new `put` persists over the torn bytes.
 - Read-only on the nucleus: the disk capability is minted with only the read right, so `disk_out`
   refuses it; the test checks the disk image is byte-for-byte unchanged.
-- The console reader thread, which sends what it reads through `chan`'s ordered channel; the
-  channel's contracts are checked, and the reader's reads go through a `StdinSession` whose ghost
-  allows every call, so they are claimed by nothing.
+- The console reader thread, which sends what it reads through `chan`'s many-sender `channel`; the
+  channel's safety and lock order are checked (it makes no functional claim), and the reader's reads
+  go through a `StdinSession` whose ghost allows every call, so they are claimed by nothing.
+- The keyboard thread, the same way: its reads go through the `/kbd` `File`, whose ghost allows
+  every call; `term::Keymap`'s own contracts hold of the bytes it sends. That the two inputs arrive in
+  order is the channel's FIFO queue, tested, not proved.
+- What the screen shows. The contracts say that every screen call is a `pwrite64` to `/fb`'s
+  descriptor and when they happen, not which bytes they write; `term` proves that `Screen::flush`'s
+  writes bring `/fb` to the grid's picture (`term`'s README), and `show` makes exactly those writes,
+  in order, stopping at the first that fails (read off the code). `tests/imagescreen.sh` checks the
+  screen after a typed session, every pixel, against `tests/imagecheck.py`'s model, and that the
+  serial log shows the same text.
 
 ## What is not established
 
@@ -195,6 +283,10 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   between the log's end and the disk's end, and a line must be typed in one go on the console. No
   limit beyond that is enforced.
 - The read loop reads the whole disk into memory at boot (64 KiB at a time).
+- With a display, the end of the console's input no longer ends the shell while the keyboard thread
+  still holds its sender (on the nucleus the console never ends; on Linux there is no display).
+- The screen redraws the whole 1024 × 768 picture for each `flush` (`term`'s README): fine for typing
+  and for the commands' output under QEMU, slow for a long paste.
 
 ## Why not more
 
@@ -202,6 +294,13 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   an `always io` claim) holds only when the last call went through no `File`
   (`std/specs/System/Io.antt`, the comment on `Own`). So the disk is a raw descriptor here.
 - A closure can't have `io` clauses, and a function with them can't call an `#[unconfined]` one,
-  nor the reverse; so the reader thread uses `StdinSession`, whose `read` has plain clauses.
-- A contract at the session level would need `serve`'s loop to carry the journal's `OnDisk`
-  through the channel from the reader thread; that is the next step, not done here.
+  nor the reverse; so the reader thread uses `StdinSession`, whose `read` has plain clauses. A thread
+  can't make a raw system call at all, and the nucleus has no non-blocking read or `poll`; so the
+  keyboard thread reads `/kbd` through a `File` (opened by `File::open`, whose ghost the image sets
+  to allow every call), the one other way std gives a thread to read a descriptor. `/fb` stays raw so
+  that its writes are among `main`'s own calls, in `Ran`.
+- The boot half of a session-level contract (repair before anything else) would put `run` itself
+  under an `ensures io`; `run` calls `session`, whose threads' calls (`StdinSession`, the `/kbd`
+  `File`) belong to other sessions of the I/O model, so `Own` can't be carried across that call as
+  it stands. Not attempted. `serve`'s `Served` does not carry the journal's `OnDisk` either: it
+  gives each command's `Ran`, and `ran-disk` takes the disk from one to the next.
