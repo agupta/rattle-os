@@ -1,0 +1,145 @@
+//! The TCP header (RFC 9293, section 3.1) and its checksum over the IPv4 pseudo-header.
+
+use crate::TcpHeader;
+use net::checksum;
+
+/// The 16-bit field at offset `i`.
+fn be16(b: &[u8], i: usize) -> u16
+    requires { i + 1 < length b.now }
+    ensures { result ≡ specs.be16 b.now i }
+{
+    b[i] as u16 * 256 + b[i + 1] as u16
+}
+
+/// The 32-bit field at offset `i`.
+fn be32(b: &[u8], i: usize) -> u32
+    requires { i + 3 < length b.now }
+    ensures { result ≡ specs.be32 b.now i }
+{
+    be16(b, i) as u32 * 65536 + be16(b, i + 2) as u32
+}
+
+/// The checksum of the pseudo-header for `src`, `dst` and `b`'s length, followed by `b`.
+fn sum(src: [u8; 4], dst: [u8; 4], b: &[u8]) -> u16
+    requires { length b.now < 65536 }
+    ensures { result ≡ specs.checksum (specs.tcp_pseudo src dst (length b.now) ++ b.now) }
+{
+    let len = b.len();
+    let mut v = Vec::new();
+    v.extend_from_bytes(&src);
+    v.extend_from_bytes(&dst);
+    v.extend_from_bytes(&[0, 6, (len / 256) as u8, (len % 256) as u8]);
+    v.extend_from_bytes(b);
+    checksum(&v)
+}
+
+/// The segment at the start of `b`, an IPv4 payload from `src` to `dst`: its header, and the data
+/// after the options.
+pub fn parse(src: [u8; 4], dst: [u8; 4], b: &[u8]) -> Option<(TcpHeader, &[u8])>
+    ensures spec { specs.view result ≡ specs.tcp_parse src dst b.now }
+    ensures short { length b.now < 20 → result ≡ None }
+    ensures truncated { length b.now < specs.data_offset b.now → result ≡ None }
+    ensures checked {
+        (h : _) (p : _) → result ≡ Some (h, p) → specs.checksum (specs.tcp_pseudo src dst (length b.now) ++ b.now) ≡ 0
+    }
+{
+    if b.len() < 20 {
+        return None;
+    }
+    if b.len() > 65535 {
+        return None;
+    }
+    let off = (b[12] / 16) as usize * 4;
+    if off < 20 {
+        return None;
+    }
+    if b.len() < off {
+        return None;
+    }
+    if sum(src, dst, b) != 0 {
+        return None;
+    }
+    let h = TcpHeader {
+        src_port: be16(b, 0),
+        dst_port: be16(b, 2),
+        seq: be32(b, 4),
+        ack: be32(b, 8),
+        flags: b[13],
+        window: be16(b, 14),
+    };
+    Some((h, &b[off..]))
+}
+
+/// Whether the SYN bit is set.
+fn is_syn(h: &TcpHeader) -> bool
+    ensures { result ≡ specs.has_flag h.now.flags 2 }
+{
+    h.flags / 2 % 2 == 1
+}
+
+/// The header bytes with checksum field `c` and data offset `doff`, without options.
+fn fixed(h: &TcpHeader, doff: u8, c: u16) -> [u8; 20]
+    requires { doff < 16 }
+    ensures { result ≡ specs.tcp_fixed h.now doff c }
+{
+    [
+        (h.src_port / 256) as u8,
+        (h.src_port % 256) as u8,
+        (h.dst_port / 256) as u8,
+        (h.dst_port % 256) as u8,
+        (h.seq / 16777216) as u8,
+        (h.seq / 65536 % 256) as u8,
+        (h.seq / 256 % 256) as u8,
+        (h.seq % 256) as u8,
+        (h.ack / 16777216) as u8,
+        (h.ack / 65536 % 256) as u8,
+        (h.ack / 256 % 256) as u8,
+        (h.ack % 256) as u8,
+        doff * 16,
+        h.flags,
+        (h.window / 256) as u8,
+        (h.window % 256) as u8,
+        (c / 256) as u8,
+        (c % 256) as u8,
+        0,
+        0,
+    ]
+}
+
+/// The header bytes with checksum field `c`: the MSS option on a SYN.
+fn header_bytes(h: &TcpHeader, c: u16) -> Vec<u8>
+    ensures { result ≡ specs.tcp_bytes h.now c }
+{
+    let mut v = Vec::new();
+    if is_syn(h) {
+        v.extend_from_bytes(&fixed(h, 6, c));
+        v.extend_from_bytes(&[2, 4, 5, 180]);
+    } else {
+        v.extend_from_bytes(&fixed(h, 5, c));
+    }
+    v
+}
+
+/// The bytes of the write below.
+fn emit(src: [u8; 4], dst: [u8; 4], h: &TcpHeader, payload: &[u8], out: &mut Vec<u8>)
+    requires { 24 + length payload.now < 65536 }
+    ensures { out.new ≡ out.old ++ specs.tcp_write src dst h.now payload.now }
+{
+    let mut zeroed = header_bytes(h, 0);
+    zeroed.extend_from_bytes(payload);
+    let c = sum(src, dst, &zeroed);
+    out.extend_from_bytes(&header_bytes(h, c));
+    out.extend_from_bytes(payload);
+}
+
+/// Appends the segment for `h` and `payload`, sent from `src` to `dst`: the header with its data
+/// offset, checksum and (on a SYN) MSS option, then `payload`.
+pub fn write(src: [u8; 4], dst: [u8; 4], h: &TcpHeader, payload: &[u8], out: &mut Vec<u8>)
+    requires { 24 + length payload.now < 65536 }
+    ensures spec { out.new ≡ out.old ++ specs.tcp_write src dst h.now payload.now }
+    ensures round_trip {
+        specs.tcp_parse src dst (drop (length out.old) out.new) ≡ Some (h.now, payload.now)
+    }
+{
+    emit(src, dst, h, payload, out);
+}

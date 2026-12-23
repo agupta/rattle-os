@@ -1,0 +1,102 @@
+-- The TCP header (RFC 9293, section 3.1) and the pseudo-header checksum, as functions on byte lists.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tcp.types use TcpHeader
+from Rattle.net.specs.Checksum use checksum
+from Rattle.net.specs.Formats use be16
+
+-- A 32-bit field at offset i, big-endian.
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 b i = be16 b i * 65536 + be16 b (i + 2)
+
+-- The four bytes of a 32-bit number, big-endian.
+abbrev pub u32_bytes : ℕ → List ℕ
+u32_bytes n = [ n / 16777216, n / 65536 % 256, n / 256 % 256, n % 256 ]
+
+-- The control bits (byte 13): FIN 1, SYN 2, RST 4, PSH 8, ACK 16. Bit k of the flags.
+abbrev pub has_flag : ℕ → ℕ → Bool
+has_flag flags bit = eqb (flags / bit % 2) 1
+
+-- The maximum segment size that we announce on a SYN (option kind 2, length 4).
+abbrev pub announced_mss : ℕ
+announced_mss = 1460
+
+-- The options written: the MSS option on a SYN, none otherwise.
+abbrev pub tcp_options : TcpHeader → List ℕ
+tcp_options h = cond (has_flag h.flags 2) [ 2, 4, announced_mss / 256, announced_mss % 256 ] []
+
+-- The data offset written, in 32-bit words: 6 with the MSS option, 5 without.
+abbrev pub tcp_doff : TcpHeader → ℕ
+tcp_doff h = cond (has_flag h.flags 2) 6 5
+
+-- Source port, destination port, sequence number, acknowledgment number, data offset (high four
+-- bits; the reserved bits are 0), control bits, window, checksum `c`, urgent pointer 0.
+abbrev pub tcp_fixed : TcpHeader → ℕ → ℕ → List ℕ
+tcp_fixed h doff c =
+    [ h.src_port / 256, h.src_port % 256, h.dst_port / 256, h.dst_port % 256 ]
+    ++ (u32_bytes h.seq ++ (u32_bytes h.ack
+    ++ [ doff * 16, h.flags, h.window / 256, h.window % 256, c / 256, c % 256, 0, 0 ]))
+
+-- The header bytes with checksum field `c`.
+abbrev pub tcp_bytes : TcpHeader → ℕ → List ℕ
+tcp_bytes h c = tcp_fixed h (tcp_doff h) c ++ tcp_options h
+
+-- The pseudo-header (RFC 9293, section 3.1): source address, destination address, a zero byte,
+-- the protocol (6), and the TCP length (header and data) as 16 bits.
+abbrev pub tcp_pseudo : List ℕ → List ℕ → ℕ → List ℕ
+tcp_pseudo src dst len = src ++ (dst ++ [ 0, 6, len / 256, len % 256 ])
+
+-- The checksum of a segment: the Internet checksum of the pseudo-header and the segment with
+-- its checksum field zero.
+abbrev pub tcp_sum : List ℕ → List ℕ → TcpHeader → List ℕ → ℕ
+tcp_sum src dst h p =
+    checksum (tcp_pseudo src dst (length (tcp_bytes h 0) + length p) ++ (tcp_bytes h 0 ++ p))
+
+abbrev pub tcp_write : List ℕ → List ℕ → TcpHeader → List ℕ → List ℕ
+tcp_write src dst h p = tcp_bytes h (tcp_sum src dst h p) ++ p
+
+-- The data offset of a received segment, in bytes.
+abbrev pub data_offset : List ℕ → ℕ
+data_offset b = get_or b 12 0 / 16 * 4
+
+abbrev pub tcp_header : List ℕ → TcpHeader
+tcp_header b = record {
+  src_port = be16 b 0;
+  dst_port = be16 b 2;
+  seq = be32 b 4;
+  ack = be32 b 8;
+  flags = get_or b 13 0;
+  window = be16 b 14;
+}
+
+-- A segment of at least 20 bytes, whose length fits the pseudo-header's 16 bits, whose data
+-- offset is at least 20 bytes and within the segment, and whose checksum with the pseudo-header
+-- of `src` and `dst` is correct. Options are skipped; the data is what follows them.
+abbrev pub tcp_parse : List ℕ → List ℕ → List ℕ → Option (TcpHeader × List ℕ)
+tcp_parse src dst b =
+    cond (ltb (length b) 20) None
+    (cond (ltb 65535 (length b)) None
+    (cond (ltb (data_offset b) 20) None
+    (cond (ltb (length b) (data_offset b)) None
+    (cond (not (eqb (checksum (tcp_pseudo src dst (length b) ++ b)) 0)) None
+    (Some (tcp_header b, drop (data_offset b) b))))))
+
+-- The headers and payloads that `write` can be given: what the field types already guarantee, and
+-- a segment that fits the 16-bit length.
+abbrev pub TcpOk : List ℕ → List ℕ → TcpHeader → List ℕ → Type 0
+TcpOk src dst h p =
+    (length src ≡ 4) × (length dst ≡ 4) × (h.src_port < 65536) × (h.dst_port < 65536)
+    × (h.seq < 4294967296) × (h.ack < 4294967296) × (h.flags < 256) × (h.window < 65536)
+    × (24 + length p < 65536)

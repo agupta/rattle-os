@@ -1,0 +1,365 @@
+//! Test vectors and the two-connection simulation. They run, and are proved safe, but their
+//! assertions are only checked when they run.
+//!
+//! The segments were built and their checksums computed by an independent implementation (Python's
+//! `struct` and RFC 1071 section 4.1's folding, over the pseudo-header of RFC 9293 section 3.1),
+//! not by this crate. Addresses are QEMU user networking's: guest 10.0.2.15, gateway 10.0.2.2.
+
+use crate::conn::step;
+use crate::{header, Conn, Event, Segment, State, TcpHeader};
+
+const GUEST: [u8; 4] = [10, 0, 2, 15];
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+
+/// A SYN from 10.0.2.15:49152 to 10.0.2.2:80, sequence 0x12345678, window 8192, MSS 1460.
+/// Checksum 0x3719.
+const SYN_SEGMENT: [u8; 24] = [
+    0xc0, 0x00, 0x00, 0x50, 0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x00, 0x60, 0x02, 0x20, 0x00,
+    0x37, 0x19, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4,
+];
+
+/// PSH|ACK with "GET / HTTP/1.0\r\n\r\n", sequence 0x12345679, ack 0xabcdef01. Checksum 0xd53c.
+const DATA_SEGMENT: [u8; 38] = [
+    0xc0, 0x00, 0x00, 0x50, 0x12, 0x34, 0x56, 0x79, 0xab, 0xcd, 0xef, 0x01, 0x50, 0x18, 0x20, 0x00,
+    0xd5, 0x3c, 0x00, 0x00, 0x47, 0x45, 0x54, 0x20, 0x2f, 0x20, 0x48, 0x54, 0x54, 0x50, 0x2f, 0x31,
+    0x2e, 0x30, 0x0d, 0x0a, 0x0d, 0x0a,
+];
+
+/// FIN|ACK from 10.0.2.15:80 to 10.0.2.2:49152 with the odd-length data "abc", sequence
+/// 0xfffffffe (it wraps), ack 0x1234567a. Checksum 0x8a5f.
+const FIN_SEGMENT: [u8; 23] = [
+    0x00, 0x50, 0xc0, 0x00, 0xff, 0xff, 0xff, 0xfe, 0x12, 0x34, 0x56, 0x7a, 0x50, 0x11, 0x20, 0x00,
+    0x8a, 0x5f, 0x00, 0x00, 0x61, 0x62, 0x63,
+];
+
+/// A SYN-ACK from 10.0.2.2:80 to 10.0.2.15:49152 with the options Linux sends (MSS 1460, SACK
+/// permitted, timestamps, NOP, window scale 7): data offset 10 words. Checksum 0x214c.
+const SYNACK_OPTIONS: [u8; 40] = [
+    0x00, 0x50, 0xc0, 0x00, 0x55, 0x66, 0x77, 0x88, 0x12, 0x34, 0x56, 0x79, 0xa0, 0x12, 0xfe, 0x88,
+    0x21, 0x4c, 0x00, 0x00, 0x02, 0x04, 0x05, 0xb4, 0x04, 0x02, 0x08, 0x0a, 0x01, 0x02, 0x03, 0x04,
+    0x0a, 0x0b, 0x0c, 0x0d, 0x01, 0x03, 0x03, 0x07,
+];
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+fn rejected(src: [u8; 4], dst: [u8; 4], b: &[u8]) -> bool {
+    match header::parse(src, dst, b) {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+// ---- The header
+
+#[test]
+#[partial]
+fn syn_writes() {
+    let h = TcpHeader { src_port: 49152, dst_port: 80, seq: 0x12345678, ack: 0, flags: 0x02, window: 8192 };
+    let mut out = Vec::new();
+    header::write(GUEST, GATEWAY, &h, &[], &mut out);
+    assert!(same(&out, &SYN_SEGMENT));
+}
+
+#[test]
+#[partial]
+fn syn_parses() {
+    let (h, data) = match header::parse(GUEST, GATEWAY, &SYN_SEGMENT) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(h.src_port == 49152);
+    assert!(h.dst_port == 80);
+    assert!(h.seq == 0x12345678);
+    assert!(h.ack == 0);
+    assert!(h.flags == 0x02);
+    assert!(h.window == 8192);
+    assert!(data.len() == 0);
+}
+
+#[test]
+#[partial]
+fn data_round_trip() {
+    let (h, data) = match header::parse(GUEST, GATEWAY, &DATA_SEGMENT) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(h.seq == 0x12345679);
+    assert!(h.ack == 0xabcdef01);
+    assert!(h.flags == 0x18);
+    assert!(same(data, b"GET / HTTP/1.0\r\n\r\n"));
+    let mut out = Vec::new();
+    header::write(GUEST, GATEWAY, &h, data, &mut out);
+    assert!(same(&out, &DATA_SEGMENT));
+}
+
+#[test]
+#[partial]
+fn fin_odd_length() {
+    let h = TcpHeader { src_port: 80, dst_port: 49152, seq: 0xfffffffe, ack: 0x1234567a, flags: 0x11, window: 8192 };
+    let mut out = Vec::new();
+    header::write(GUEST, GATEWAY, &h, b"abc", &mut out);
+    assert!(same(&out, &FIN_SEGMENT));
+    let (back, data) = match header::parse(GUEST, GATEWAY, &out) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(back.seq == 0xfffffffe);
+    assert!(back.flags == 0x11);
+    assert!(same(data, b"abc"));
+}
+
+#[test]
+#[partial]
+fn options_skipped() {
+    let (h, data) = match header::parse(GATEWAY, GUEST, &SYNACK_OPTIONS) {
+        Some(x) => x,
+        None => panic!(),
+    };
+    assert!(h.src_port == 80);
+    assert!(h.seq == 0x55667788);
+    assert!(h.ack == 0x12345679);
+    assert!(h.flags == 0x12);
+    assert!(h.window == 65160);
+    assert!(data.len() == 0);
+}
+
+#[test]
+#[partial]
+fn rejects() {
+    // The pseudo-header counts: the same bytes between other addresses fail. (Swapping source
+    // and destination does not change a 1's complement sum, so that is not tested.)
+    assert!(rejected(GUEST, [10, 0, 2, 3], &DATA_SEGMENT));
+    // One bit of the data flipped.
+    let mut bad = DATA_SEGMENT;
+    bad[30] = bad[30] ^ 1;
+    assert!(rejected(GUEST, GATEWAY, &bad));
+    // Too short, and a data offset past the end or below 5 words.
+    assert!(rejected(GUEST, GATEWAY, &DATA_SEGMENT[..19]));
+    let mut far = SYN_SEGMENT;
+    far[12] = 0x70;
+    assert!(rejected(GUEST, GATEWAY, &far));
+    let mut low = SYN_SEGMENT;
+    low[12] = 0x40;
+    assert!(rejected(GUEST, GATEWAY, &low));
+}
+
+// ---- Two connections over a channel that drops, duplicates and reorders
+
+/// xorshift64.
+#[derive(Drop)]
+struct Rng {
+    x: u64,
+}
+
+impl Rng {
+    #[partial]
+    fn next(&mut self) -> u64 {
+        let mut x = self.x;
+        x = x ^ (x << 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x << 17);
+        self.x = x;
+        x
+    }
+
+    #[partial]
+    fn below(&mut self, n: u64) -> u64 {
+        if n == 0 {
+            return 0;
+        }
+        self.next() % n
+    }
+}
+
+/// A segment on the wire, as bytes, and which way it goes.
+#[derive(Drop)]
+struct Wire {
+    to_b: bool,
+    bytes: Vec<u8>,
+}
+
+/// Writes each segment in `out` to bytes, as sent from `src` to `dst`, onto the wire.
+#[partial]
+fn transmit(out: &mut Vec<Segment>, to_b: bool, src: [u8; 4], dst: [u8; 4], wire: &mut Vec<Wire>) {
+    while let Some(s) = out.pop() {
+        if s.payload.len() > 1000 {
+            panic!();
+        }
+        let mut bytes = Vec::new();
+        header::write(src, dst, &s.header, &s.payload, &mut bytes);
+        wire.push(Wire { to_b, bytes });
+    }
+}
+
+#[partial]
+fn copy(b: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+#[partial]
+fn stream(n: usize, salt: u64) -> Vec<u8> {
+    let mut v = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        v.push(((i as u64).wrapping_mul(31).wrapping_add(salt) % 251) as u8);
+        i += 1;
+    }
+    v
+}
+
+#[partial]
+fn done(s: State) -> bool {
+    match s {
+        State::TimeWait => true,
+        State::Ended => true,
+        _ => false,
+    }
+}
+
+#[partial]
+fn accepting(s: State) -> bool {
+    match s {
+        State::Established => true,
+        State::CloseWait => true,
+        _ => false,
+    }
+}
+
+/// Feeds the next chunk of `data` (from `*sent` on) to `c`, if it accepts data; closes once all
+/// is fed.
+#[partial]
+fn feed(c: &mut Conn, data: &[u8], sent: &mut usize, closed: &mut bool, rng: &mut Rng, out: &mut Vec<Segment>) -> Vec<u8> {
+    if *closed {
+        return step(c, Event::Tick, out);
+    }
+    if !accepting(c.tcb.state) {
+        return Vec::new();
+    }
+    if *sent >= data.len() {
+        *closed = true;
+        return step(c, Event::Close, out);
+    }
+    let left = data.len() - *sent;
+    let r = rng.below(1500);
+    let want: usize = if r < 1500 { r as usize + 1 } else { 1 };
+    let n = if want < left { want } else { left };
+    let chunk = copy(&data[*sent..*sent + n]);
+    *sent = *sent + n;
+    step(c, Event::Send(chunk), out)
+}
+
+/// Runs a connection from 10.0.2.15:49152 (active) to 10.0.2.2:80 (passive). Each side sends its
+/// stream and then closes. Each round takes one segment off the wire at random (reordering),
+/// drops it with chance `loss` in 100, else delivers it and, with chance `dup` in 100, puts a
+/// copy back. Returns whether both streams arrived intact and both sides finished.
+#[partial]
+fn simulate(seed: u64, loss: u64, dup: u64, size_a: usize, size_b: usize, iss_a: u32, iss_b: u32) -> bool {
+    let mut rng = Rng { x: seed };
+    let data_a = stream(size_a, seed);
+    let data_b = stream(size_b, seed.wrapping_add(7));
+    let mut a = Conn::new(49152, 80, iss_a);
+    let mut b = Conn::new(80, 0, iss_b);
+    let mut wire: Vec<Wire> = Vec::new();
+    let mut out: Vec<Segment> = Vec::new();
+    let mut got_a: Vec<u8> = Vec::new();
+    let mut got_b: Vec<u8> = Vec::new();
+    let (mut sent_a, mut sent_b) = (0usize, 0usize);
+    let (mut closed_a, mut closed_b) = (false, false);
+    let _ = step(&mut b, Event::Listen, &mut out);
+    let _ = step(&mut a, Event::Open, &mut out);
+    transmit(&mut out, true, GUEST, GATEWAY, &mut wire);
+    let mut round: u32 = 0;
+    while round < 400000 {
+        round += 1;
+        if done(a.tcb.state) && done(b.tcb.state) {
+            break;
+        }
+        let r = rng.below(100);
+        if r < 60 {
+            if wire.len() == 0 {
+                continue;
+            }
+            let i = rng.below(wire.len() as u64) as usize;
+            if i >= wire.len() {
+                panic!();
+            }
+            let w = wire.swap_remove(i);
+            if rng.below(100) < loss {
+                continue;
+            }
+            if rng.below(100) < dup {
+                wire.push(Wire { to_b: w.to_b, bytes: copy(&w.bytes) });
+            }
+            let (src, dst) = if w.to_b { (GUEST, GATEWAY) } else { (GATEWAY, GUEST) };
+            let (h, p) = match header::parse(src, dst, &w.bytes) {
+                Some(x) => x,
+                None => panic!(),
+            };
+            let ev = Event::Segment(h, copy(p));
+            if w.to_b {
+                let got = step(&mut b, ev, &mut out);
+                got_b.extend_from_bytes(&got);
+                transmit(&mut out, false, GATEWAY, GUEST, &mut wire);
+            } else {
+                let got = step(&mut a, ev, &mut out);
+                got_a.extend_from_bytes(&got);
+                transmit(&mut out, true, GUEST, GATEWAY, &mut wire);
+            }
+        } else if r < 80 {
+            let got = feed(&mut a, &data_a, &mut sent_a, &mut closed_a, &mut rng, &mut out);
+            got_a.extend_from_bytes(&got);
+            transmit(&mut out, true, GUEST, GATEWAY, &mut wire);
+        } else if r < 90 {
+            let got = feed(&mut b, &data_b, &mut sent_b, &mut closed_b, &mut rng, &mut out);
+            got_b.extend_from_bytes(&got);
+            transmit(&mut out, false, GATEWAY, GUEST, &mut wire);
+        } else if r < 95 {
+            let got = step(&mut a, Event::Tick, &mut out);
+            got_a.extend_from_bytes(&got);
+            transmit(&mut out, true, GUEST, GATEWAY, &mut wire);
+        } else {
+            let got = step(&mut b, Event::Tick, &mut out);
+            got_b.extend_from_bytes(&got);
+            transmit(&mut out, false, GATEWAY, GUEST, &mut wire);
+        }
+    }
+    done(a.tcb.state) && done(b.tcb.state) && same(&got_b, &data_a) && same(&got_a, &data_b)
+}
+
+#[test]
+#[partial]
+fn clean_channel() {
+    assert!(simulate(1, 0, 0, 20000, 9000, 1000, 5000));
+}
+
+#[test]
+#[partial]
+fn lossy_channel() {
+    assert!(simulate(0x9e3779b97f4a7c15, 20, 0, 30000, 12000, 0xffff_ff00, 77));
+}
+
+#[test]
+#[partial]
+fn duplicating_channel() {
+    assert!(simulate(12345, 0, 30, 15000, 15000, 3, 0xffff_fff0));
+}
+
+#[test]
+#[partial]
+fn bad_channel_many_seeds() {
+    let mut seed: u64 = 2;
+    while seed < 12 {
+        assert!(simulate(seed.wrapping_mul(0x2545f4914f6cdd1d), 25, 15, 8000 + 977 * seed as usize, 5000, (seed as u32).wrapping_mul(0x9e3779b9), 0x7fff_fff0));
+        seed += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn one_way() {
+    assert!(simulate(99, 10, 10, 50000, 0, 0x8000_0000, 0x7fff_ffff));
+}

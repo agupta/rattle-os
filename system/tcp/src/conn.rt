@@ -1,0 +1,816 @@
+//! The connection machine (RFC 9293, section 3.10, simplified as the README lists). Each function
+//! here is proved equal to the function of the same name in `specs/Conn.antt`.
+
+use crate::seq::{seq_add, seq_diff};
+use crate::{Conn, Event, Segment, State, Tcb, TcpHeader};
+
+/// The receive window we announce.
+pub const RCV_WND: u16 = 8192;
+/// The most data we put in one segment.
+pub const SEND_MSS: u32 = 536;
+
+// ---- Flags
+
+fn bit_set(flags: u8, bit: u8) -> bool
+    requires { 0 < bit }
+    ensures { result ≡ specs.has_flag flags bit }
+{
+    flags / bit % 2 == 1
+}
+
+fn has_fin(h: &TcpHeader) -> bool
+    ensures { result ≡ specs.has_fin h.now }
+{
+    bit_set(h.flags, 1)
+}
+
+fn has_syn(h: &TcpHeader) -> bool
+    ensures { result ≡ specs.has_syn h.now }
+{
+    bit_set(h.flags, 2)
+}
+
+fn has_rst(h: &TcpHeader) -> bool
+    ensures { result ≡ specs.has_rst h.now }
+{
+    bit_set(h.flags, 4)
+}
+
+fn has_ack(h: &TcpHeader) -> bool
+    ensures { result ≡ specs.has_ack h.now }
+{
+    bit_set(h.flags, 16)
+}
+
+fn bit(b: bool) -> u32
+    ensures { result ≡ specs.bit b }
+{
+    if b { 1 } else { 0 }
+}
+
+// ---- States
+
+fn syn_out(s: State) -> u32
+    ensures { result ≡ specs.syn_out s }
+{
+    match s {
+        State::SynSent => 1,
+        State::SynRcvd => 1,
+        _ => 0,
+    }
+}
+
+fn fin_wanted(s: State) -> bool
+    ensures { result ≡ specs.fin_wanted s }
+{
+    match s {
+        State::FinWait1 => true,
+        State::Closing => true,
+        State::LastAck => true,
+        _ => false,
+    }
+}
+
+fn sends_data(s: State) -> bool
+    ensures { result ≡ specs.sends_data s }
+{
+    match s {
+        State::Established => true,
+        State::CloseWait => true,
+        State::FinWait1 => true,
+        State::Closing => true,
+        State::LastAck => true,
+        _ => false,
+    }
+}
+
+fn accepts_send(s: State) -> bool
+    ensures { result ≡ specs.accepts_send s }
+{
+    match s {
+        State::SynSent => true,
+        State::SynRcvd => true,
+        State::Established => true,
+        State::CloseWait => true,
+        _ => false,
+    }
+}
+
+fn receives(s: State) -> bool
+    ensures { result ≡ specs.receives s }
+{
+    match s {
+        State::Established => true,
+        State::FinWait1 => true,
+        State::FinWait2 => true,
+        _ => false,
+    }
+}
+
+fn is_synrcvd(s: State) -> bool
+    ensures { result ≡ specs.is_synrcvd s }
+{
+    match s {
+        State::SynRcvd => true,
+        _ => false,
+    }
+}
+
+fn is_ended(s: State) -> bool
+    ensures { result ≡ specs.is_ended s }
+{
+    match s {
+        State::Ended => true,
+        _ => false,
+    }
+}
+
+fn after_close(s: State) -> State
+    ensures { result ≡ specs.after_close s }
+{
+    match s {
+        State::Listening => State::Ended,
+        State::SynSent => State::Ended,
+        State::SynRcvd => State::Ended,
+        State::Established => State::FinWait1,
+        State::CloseWait => State::LastAck,
+        _ => s,
+    }
+}
+
+fn after_fin_acked(s: State) -> State
+    ensures { result ≡ specs.after_fin_acked s }
+{
+    match s {
+        State::FinWait1 => State::FinWait2,
+        State::Closing => State::TimeWait,
+        State::LastAck => State::Ended,
+        _ => s,
+    }
+}
+
+fn after_fin(s: State) -> State
+    ensures { result ≡ specs.after_fin s }
+{
+    match s {
+        State::Established => State::CloseWait,
+        State::FinWait1 => State::Closing,
+        State::FinWait2 => State::TimeWait,
+        _ => s,
+    }
+}
+
+// ---- Changing a control block
+
+fn with_state(t: &Tcb, state: State) -> Tcb
+    ensures { result ≡ record t.now { state = state } }
+{
+    Tcb {
+        state,
+        local_port: t.local_port,
+        remote_port: t.remote_port,
+        iss: t.iss,
+        una: t.una,
+        wnd: t.wnd,
+        flight: t.flight,
+        fin_sent: t.fin_sent,
+        irs: t.irs,
+        nxt: t.nxt,
+    }
+}
+
+// ---- The send side's sequence numbers
+
+fn fin_out(t: &Tcb) -> u32
+    ensures { result ≡ specs.fin_out t.now }
+{
+    bit(fin_wanted(t.state) && t.fin_sent)
+}
+
+fn snd_nxt(t: &Tcb) -> u32
+    ensures { result ≡ specs.snd_nxt t.now }
+{
+    seq_add(seq_add(t.una, t.flight), syn_out(t.state) + fin_out(t))
+}
+
+// ---- Segments
+
+fn seg(t: &Tcb, seq: u32, ack: u32, flags: u8, payload: Vec<u8>) -> Segment
+    ensures { result ≡ specs.seg t.now seq ack flags payload }
+{
+    Segment {
+        header: TcpHeader { src_port: t.local_port, dst_port: t.remote_port, seq, ack, flags, window: RCV_WND },
+        payload,
+    }
+}
+
+fn syn_seg(t: &Tcb) -> Segment
+    ensures { result ≡ specs.syn_seg t.now }
+{
+    seg(t, t.iss, 0, 2, Vec::new())
+}
+
+fn synack_seg(t: &Tcb) -> Segment
+    ensures { result ≡ specs.synack_seg t.now }
+{
+    seg(t, t.iss, t.nxt, 18, Vec::new())
+}
+
+fn ack_seg(t: &Tcb) -> Segment
+    ensures { result ≡ specs.ack_seg t.now }
+{
+    if is_synrcvd(t.state) {
+        synack_seg(t)
+    } else {
+        seg(t, snd_nxt(t), t.nxt, 16, Vec::new())
+    }
+}
+
+fn data_seg(t: &Tcb, seq: u32, payload: Vec<u8>) -> Segment
+    ensures { result ≡ specs.data_seg t.now seq payload }
+{
+    seg(t, seq, t.nxt, 24, payload)
+}
+
+fn fin_seg(t: &Tcb, seq: u32) -> Segment
+    ensures { result ≡ specs.fin_seg t.now seq }
+{
+    seg(t, seq, t.nxt, 17, Vec::new())
+}
+
+// ---- Sending new data
+
+fn unsent(t: &Tcb, buf: &[u8]) -> usize
+    ensures { result ≡ specs.unsent t.now buf.now }
+{
+    let f = t.flight as usize;
+    if buf.len() > f { buf.len() - f } else { 0 }
+}
+
+fn next_size(t: &Tcb, buf: &[u8]) -> u32
+    ensures { result ≡ specs.next_size t.now buf.now }
+{
+    let u = unsent(t, buf);
+    let m = if u < 536 { u as u32 } else { 536 };
+    let w = t.wnd as u32;
+    let room = if w > t.flight { w - t.flight } else { 0 };
+    if m < room { m } else { room }
+}
+
+/// `take n (drop start buf)`, for a range within `buf`.
+fn slice_of(buf: &[u8], start: usize, n: usize) -> Vec<u8>
+    requires { start + n ≤ length buf.now }
+    ensures { result ≡ take n (drop start buf.now) }
+{
+    let mut v = Vec::new();
+    v.extend_from_bytes(&buf[start..start + n]);
+    v
+}
+
+fn push(t: &Tcb, buf: &[u8]) -> Option<(Tcb, Segment)>
+    ensures { result ≡ specs.push t.now buf.now }
+{
+    let n = next_size(t, buf);
+    if sends_data(t.state) && 0 < n {
+        let p = slice_of(buf, t.flight as usize, n as usize);
+        let s = Tcb {
+            state: t.state,
+            local_port: t.local_port,
+            remote_port: t.remote_port,
+            iss: t.iss,
+            una: t.una,
+            wnd: t.wnd,
+            flight: t.flight + n,
+            fin_sent: t.fin_sent,
+            irs: t.irs,
+            nxt: t.nxt,
+        };
+        return Some((s, data_seg(t, snd_nxt(t), p)));
+    }
+    if fin_wanted(t.state) && !t.fin_sent && unsent(t, buf) == 0 {
+        let s = Tcb {
+            state: t.state,
+            local_port: t.local_port,
+            remote_port: t.remote_port,
+            iss: t.iss,
+            una: t.una,
+            wnd: t.wnd,
+            flight: t.flight,
+            fin_sent: true,
+            irs: t.irs,
+            nxt: t.nxt,
+        };
+        return Some((s, fin_seg(t, snd_nxt(t))));
+    }
+    None
+}
+
+// ---- Results
+
+fn stay(t: Tcb, buf: Vec<u8>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { result ≡ (t, buf, []) }
+{
+    (t, buf, Vec::new())
+}
+
+fn answer(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.answer t buf) result.0 result.1 out.old out.new result.2 }
+{
+    out.push(ack_seg(&t));
+    (t, buf, Vec::new())
+}
+
+fn finish(t: Tcb, buf: Vec<u8>, owe: bool, got: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.finish t buf owe got) result.0 result.1 out.old out.new result.2 }
+{
+    match push(&t, &buf) {
+        Some((s, segment)) => {
+            out.push(segment);
+            (s, buf, got)
+        }
+        None => {
+            if owe {
+                out.push(ack_seg(&t));
+            }
+            (t, buf, got)
+        }
+    }
+}
+
+// ---- Retransmission
+
+fn resend(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.resend t buf) result.0 result.1 out.old out.new result.2 }
+{
+    if 0 < t.flight {
+        let m = if t.flight < SEND_MSS { t.flight as usize } else { SEND_MSS as usize };
+        let n = if m < buf.len() { m } else { buf.len() };
+        let p = slice_of(&buf, 0, n);
+        out.push(data_seg(&t, t.una, p));
+        return (t, buf, Vec::new());
+    }
+    if fin_out(&t) == 1 {
+        out.push(fin_seg(&t, t.una));
+        return (t, buf, Vec::new());
+    }
+    finish(t, buf, false, Vec::new(), out)
+}
+
+fn tick(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.tick t buf) result.0 result.1 out.old out.new result.2 }
+{
+    match t.state {
+        State::Closed => stay(t, buf),
+        State::Listening => stay(t, buf),
+        State::SynSent => {
+            out.push(syn_seg(&t));
+            stay(t, buf)
+        }
+        State::SynRcvd => {
+            out.push(synack_seg(&t));
+            stay(t, buf)
+        }
+        State::Established => resend(t, buf, out),
+        State::FinWait1 => resend(t, buf, out),
+        State::FinWait2 => resend(t, buf, out),
+        State::CloseWait => resend(t, buf, out),
+        State::Closing => resend(t, buf, out),
+        State::LastAck => resend(t, buf, out),
+        State::TimeWait => stay(t, buf),
+        State::Ended => stay(t, buf),
+    }
+}
+
+// ---- The application's events
+
+fn active_open(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.active_open t buf) result.0 result.1 out.old out.new result.2 }
+{
+    match t.state {
+        State::Closed => {
+            let s = Tcb {
+                state: State::SynSent,
+                local_port: t.local_port,
+                remote_port: t.remote_port,
+                iss: t.iss,
+                una: t.iss,
+                wnd: t.wnd,
+                flight: 0,
+                fin_sent: false,
+                irs: t.irs,
+                nxt: t.nxt,
+            };
+            out.push(syn_seg(&s));
+            stay(s, buf)
+        }
+        _ => stay(t, buf),
+    }
+}
+
+fn passive_open(t: Tcb, buf: Vec<u8>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { result ≡ ((specs.passive_open t buf).0, (specs.passive_open t buf).1, (specs.passive_open t buf).3) }
+    ensures none { (specs.passive_open t buf).2 ≡ [] }
+{
+    match t.state {
+        State::Closed => stay(with_state(&t, State::Listening), buf),
+        _ => stay(t, buf),
+    }
+}
+
+fn send(t: Tcb, buf: Vec<u8>, bytes: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.send t buf bytes) result.0 result.1 out.old out.new result.2 }
+{
+    if accepts_send(t.state) {
+        let mut b = buf;
+        b.extend_from_bytes(&bytes);
+        finish(t, b, false, Vec::new(), out)
+    } else {
+        stay(t, buf)
+    }
+}
+
+fn close(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.close t buf) result.0 result.1 out.old out.new result.2 }
+{
+    finish(with_state(&t, after_close(t.state)), buf, false, Vec::new(), out)
+}
+
+// ---- A segment in LISTEN and in SYN-SENT
+
+fn listen_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.listen_seg t buf h.now) result.0 result.1 out.old out.new result.2 }
+{
+    if has_rst(h) || has_ack(h) || !has_syn(h) {
+        return stay(t, buf);
+    }
+    let s = Tcb {
+        state: State::SynRcvd,
+        local_port: t.local_port,
+        remote_port: h.src_port,
+        iss: t.iss,
+        una: t.iss,
+        wnd: h.window,
+        flight: 0,
+        fin_sent: false,
+        irs: h.seq,
+        nxt: seq_add(h.seq, 1),
+    };
+    out.push(synack_seg(&s));
+    stay(s, buf)
+}
+
+fn syn_acked(t: &Tcb, h: &TcpHeader) -> bool
+    ensures { result ≡ specs.syn_acked t.now h.now }
+{
+    has_ack(h) && h.ack == seq_add(t.iss, 1)
+}
+
+fn synsent_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.synsent_seg t buf h.now) result.0 result.1 out.old out.new result.2 }
+{
+    if has_ack(h) && !syn_acked(&t, h) {
+        return stay(t, buf);
+    }
+    if has_rst(h) {
+        if syn_acked(&t, h) {
+            return stay(with_state(&t, State::Ended), buf);
+        }
+        return stay(t, buf);
+    }
+    if !has_syn(h) {
+        return stay(t, buf);
+    }
+    if syn_acked(&t, h) {
+        let s = Tcb {
+            state: State::Established,
+            local_port: t.local_port,
+            remote_port: t.remote_port,
+            iss: t.iss,
+            una: h.ack,
+            wnd: h.window,
+            flight: t.flight,
+            fin_sent: t.fin_sent,
+            irs: h.seq,
+            nxt: seq_add(h.seq, 1),
+        };
+        return finish(s, buf, true, Vec::new(), out);
+    }
+    let s = Tcb {
+        state: State::SynRcvd,
+        local_port: t.local_port,
+        remote_port: t.remote_port,
+        iss: t.iss,
+        una: t.una,
+        wnd: t.wnd,
+        flight: t.flight,
+        fin_sent: t.fin_sent,
+        irs: h.seq,
+        nxt: seq_add(h.seq, 1),
+    };
+    out.push(synack_seg(&s));
+    stay(s, buf)
+}
+
+// ---- A segment in a synchronized state
+
+fn seg_len(h: &TcpHeader, p: &[u8]) -> usize
+    ensures { result ≡ specs.seg_len h.now p.now }
+{
+    p.len() + bit(has_syn(h)) as usize + bit(has_fin(h)) as usize
+}
+
+fn behind(t: &Tcb, h: &TcpHeader) -> u32
+    ensures { result ≡ specs.behind t.now h.now }
+{
+    seq_diff(t.nxt, h.seq)
+}
+
+fn ahead(t: &Tcb, h: &TcpHeader) -> u32
+    ensures { result ≡ specs.ahead t.now h.now }
+{
+    seq_diff(h.seq, t.nxt)
+}
+
+fn in_order(t: &Tcb, h: &TcpHeader, p: &[u8]) -> bool
+    ensures { result ≡ specs.in_order t.now h.now p.now }
+{
+    let b = behind(t, h);
+    b == 0 || (b as usize) < seg_len(h, p)
+}
+
+fn acceptable(t: &Tcb, h: &TcpHeader, p: &[u8]) -> bool
+    ensures { result ≡ specs.acceptable t.now h.now p.now }
+{
+    in_order(t, h, p) || ahead(t, h) < 8192
+}
+
+fn deliver(t: &Tcb, h: &TcpHeader, p: &[u8]) -> Vec<u8>
+    ensures value { result ≡ specs.deliver t.now h.now p.now }
+    ensures small { length result ≤ 8192 }
+{
+    if receives(t.state) && in_order(t, h, p) {
+        let b = behind(t, h) as usize;
+        let start = if b < p.len() { b } else { p.len() };
+        let rest = p.len() - start;
+        let n = if rest < 8192 { rest } else { 8192 };
+        slice_of(p, start, n)
+    } else {
+        Vec::new()
+    }
+}
+
+fn fin_taken(t: &Tcb, h: &TcpHeader, p: &[u8], got: usize) -> bool
+    requires { got ≡ length (specs.deliver t.now h.now p.now) }
+    ensures { result ≡ specs.fin_taken t.now h.now p.now }
+{
+    has_fin(h) && receives(t.state) && in_order(t, h, p) && behind(t, h) as usize + got == p.len()
+}
+
+fn data_stage(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.data_stage t buf h.now p.now) result.0 result.1 out.old out.new result.2 }
+{
+    let got = deliver(&t, h, p);
+    let fin = fin_taken(&t, h, p, got.len());
+    let s = Tcb {
+        state: if fin { after_fin(t.state) } else { t.state },
+        local_port: t.local_port,
+        remote_port: t.remote_port,
+        iss: t.iss,
+        una: t.una,
+        wnd: t.wnd,
+        flight: t.flight,
+        fin_sent: t.fin_sent,
+        irs: t.irs,
+        nxt: seq_add(t.nxt, got.len() as u32 + bit(fin)),
+    };
+    let owe = 0 < p.len() + bit(has_fin(h)) as usize && !is_ended(s.state);
+    finish(s, buf, owe, got, out)
+}
+
+fn acked(t: &Tcb, h: &TcpHeader) -> u32
+    ensures { result ≡ specs.acked t.now h.now }
+{
+    seq_diff(h.ack, t.una)
+}
+
+fn outstanding(t: &Tcb) -> u64
+    ensures { result ≡ specs.outstanding t.now }
+{
+    t.flight as u64 + fin_out(t) as u64
+}
+
+fn acked_data(t: &Tcb, h: &TcpHeader) -> u32
+    ensures { result ≡ specs.acked_data t.now h.now }
+{
+    let a = acked(t, h);
+    if a < t.flight { a } else { t.flight }
+}
+
+fn take_ack(t: &Tcb, h: &TcpHeader) -> Tcb
+    ensures { result ≡ specs.take_ack t.now h.now }
+{
+    Tcb {
+        state: if t.flight < acked(t, h) { after_fin_acked(t.state) } else { t.state },
+        local_port: t.local_port,
+        remote_port: t.remote_port,
+        iss: t.iss,
+        una: h.ack,
+        wnd: h.window,
+        flight: t.flight - acked_data(t, h),
+        fin_sent: t.fin_sent,
+        irs: t.irs,
+        nxt: t.nxt,
+    }
+}
+
+/// `buf` without its first `k` bytes.
+fn drop_front(buf: Vec<u8>, k: usize) -> Vec<u8>
+    ensures { result ≡ drop k buf }
+{
+    let n = if k < buf.len() { k } else { buf.len() };
+    slice_of(&buf, n, buf.len() - n)
+}
+
+fn ack_stage(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.ack_stage t buf h.now p.now) result.0 result.1 out.old out.new result.2 }
+{
+    if is_synrcvd(t.state) {
+        if h.ack == seq_add(t.iss, 1) {
+            let s = Tcb {
+                state: State::Established,
+                local_port: t.local_port,
+                remote_port: t.remote_port,
+                iss: t.iss,
+                una: h.ack,
+                wnd: h.window,
+                flight: t.flight,
+                fin_sent: t.fin_sent,
+                irs: t.irs,
+                nxt: t.nxt,
+            };
+            return data_stage(s, buf, h, p, out);
+        }
+        return stay(t, buf);
+    }
+    let a = acked(&t, h);
+    if a as u64 <= outstanding(&t) {
+        let rest = drop_front(buf, acked_data(&t, h) as usize);
+        return data_stage(take_ack(&t, h), rest, h, p, out);
+    }
+    if a < 0x8000_0000 {
+        return answer(t, buf, out);
+    }
+    data_stage(t, buf, h, p, out)
+}
+
+fn sync_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.sync_seg t buf h.now p.now) result.0 result.1 out.old out.new result.2 }
+{
+    if !acceptable(&t, h, p) {
+        if has_rst(h) {
+            return stay(t, buf);
+        }
+        return answer(t, buf, out);
+    }
+    if has_rst(h) {
+        if behind(&t, h) == 0 {
+            return stay(with_state(&t, State::Ended), buf);
+        }
+        return answer(t, buf, out);
+    }
+    if has_syn(h) {
+        return answer(t, buf, out);
+    }
+    if !has_ack(h) {
+        return stay(t, buf);
+    }
+    ack_stage(t, buf, h, p, out)
+}
+
+fn ports_match(t: &Tcb, h: &TcpHeader) -> bool
+    ensures { result ≡ specs.ports_match t.now h.now }
+{
+    h.dst_port == t.local_port && h.src_port == t.remote_port
+}
+
+fn segment(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.segment t buf h.now p.now) result.0 result.1 out.old out.new result.2 }
+{
+    match t.state {
+        State::Closed => stay(t, buf),
+        State::Ended => stay(t, buf),
+        State::Listening => {
+            if h.dst_port == t.local_port {
+                listen_seg(t, buf, h, out)
+            } else {
+                stay(t, buf)
+            }
+        }
+        State::SynSent => {
+            if ports_match(&t, h) {
+                synsent_seg(t, buf, h, out)
+            } else {
+                stay(t, buf)
+            }
+        }
+        _ => {
+            if ports_match(&t, h) {
+                sync_seg(t, buf, h, p, out)
+            } else {
+                stay(t, buf)
+            }
+        }
+    }
+}
+
+fn transition(t: Tcb, buf: Vec<u8>, ev: Event, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, Vec<u8>)
+    ensures { specs.Did (specs.step t buf ev) result.0 result.1 out.old out.new result.2 }
+{
+    match ev {
+        Event::Open => active_open(t, buf, out),
+        Event::Listen => passive_open(t, buf),
+        Event::Segment(h, p) => segment(t, buf, &h, &p, out),
+        Event::Send(bytes) => send(t, buf, bytes, out),
+        Event::Close => close(t, buf, out),
+        Event::Tick => tick(t, buf, out),
+    }
+}
+
+impl Conn {
+    /// A connection between our `local_port` and the peer's `remote_port` (for a passive open,
+    /// the peer's port is taken from its SYN), with initial sequence number `iss`. It does nothing
+    /// until it is given `Open` or `Listen`.
+    pub fn new(local_port: u16, remote_port: u16, iss: u32) -> Conn
+        ensures { result.tcb ≡ specs.fresh local_port remote_port iss }
+        ensures empty { result.buf ≡ [] }
+        // The invariants of `step` hold at the start: nothing delivered, nothing queued.
+        ensures starts {
+            (S : List ℕ) → (isn : ℕ) → specs.RecvInv S isn result.tcb [] × specs.SendInv [] result.tcb result.buf
+        }
+    {
+        Conn {
+            tcb: Tcb {
+                state: State::Closed,
+                local_port,
+                remote_port,
+                iss,
+                una: iss,
+                wnd: 0,
+                flight: 0,
+                fin_sent: false,
+                irs: 0,
+                nxt: 0,
+            },
+            buf: Vec::new(),
+        }
+    }
+}
+
+/// One step of `conn` on `ev`: appends the segments to send to `out`, and returns the bytes
+/// delivered to the application.
+pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
+    ensures spec { specs.Did (specs.step conn.old.tcb conn.old.buf ev) conn.new.tcb conn.new.buf out.old out.new result }
+    // In order, exactly once: against a peer that sends the stream S from ISN isn, if the bytes
+    // delivered so far, D, keep the invariant, then so do D and these bytes.
+    ensures in_order {
+        (S : List ℕ) → (isn : ℕ) → (D : List ℕ) → isn < 4294967296 → length S < 2147483648
+        → specs.HonestEvent S isn ev → specs.RecvInv S isn conn.old.tcb D
+        → specs.RecvInv S isn conn.new.tcb (D ++ result)
+    }
+    // Nothing sent is forgotten: if A, every byte queued so far, keeps the invariant with the send
+    // buffer, then so does A with the bytes this event queues; the ISN stays; and every segment
+    // sent carries the bytes of that stream at its sequence number.
+    ensures kept {
+        (A : List ℕ) → length (A ++ specs.queued conn.old.tcb ev) < 2147483648
+        → specs.SendInv A conn.old.tcb conn.old.buf
+        → specs.SendInv (A ++ specs.queued conn.old.tcb ev) conn.new.tcb conn.new.buf
+          × (conn.new.tcb.iss ≡ conn.old.tcb.iss)
+          × specs.Each (λ s. specs.Honest (A ++ specs.queued conn.old.tcb ev) conn.old.tcb.iss s.header s.payload)
+                (drop (length out.old) out.new)
+    }
+    // Well-formed output, and the acknowledgment only moves forward.
+    ensures well_formed {
+        (A : List ℕ) → length (A ++ specs.queued conn.old.tcb ev) < 2147483648
+        → specs.SendInv A conn.old.tcb conn.old.buf
+        → specs.Each (specs.WellFormed conn.new.tcb) (drop (length out.old) out.new)
+          × specs.AckForward conn.old.tcb conn.new.tcb
+    }
+    // Not vacuous: in ESTABLISHED, an ACK-only segment at exactly RCV.NXT that acknowledges nothing
+    // new, with data that fits the window, is delivered whole and acknowledged by one segment.
+    ensures progress {
+        (h : types.TcpHeader) → (p : List ℕ) → ev ≡ types.Segment h p → conn.old.tcb.state ≡ types.Established
+        → specs.ports_match conn.old.tcb h ≡ true → h.flags ≡ 16 → h.ack ≡ conn.old.tcb.una
+        → h.seq ≡ conn.old.tcb.nxt → 0 < length p → length p ≤ 8192
+        → (result ≡ p) × (conn.new.tcb.nxt ≡ specs.seq_add conn.old.tcb.nxt (length p))
+          × (length out.new ≡ length out.old + 1)
+          × ((x : types.Segment-Type) → drop (length out.old) out.new ≡ [ x ]
+             → (specs.has_ack x.header ≡ true) × (x.header.ack ≡ conn.new.tcb.nxt))
+    }
+{
+    let t = conn.tcb;
+    let buf = core::mem::replace(&mut conn.buf, Vec::new());
+    let (s, b, got) = transition(t, buf, ev, out);
+    conn.tcb = s;
+    conn.buf = b;
+    got
+}

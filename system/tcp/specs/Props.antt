@@ -1,0 +1,178 @@
+-- What the connection machine guarantees, stated against `step` (specs/Conn.antt). The theorems
+-- are in lemmas/Recv.antt, lemmas/Send.antt and lemmas/Shape.antt, and `step`'s clauses in
+-- src/conn.rt restate them for the code.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tcp.types use
+    TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
+    CloseWait, Closing, LastAck, TimeWait, Ended, Event, Open, Listen, Segment, Send, Close, Tick,
+    Segment-Type
+from Rattle.tcp.specs.Seq use seq_add, seq_diff
+from Rattle.tcp.specs.Conn use
+    accepts_send, bit, fin_out, has_ack, has_fin, has_syn, rcv_wnd, seg_len, send_mss, syn_out
+
+-- ---- Classes of states
+
+-- The peer's SYN is not yet received.
+abbrev pub before_syn : State → Bool
+before_syn Closed = true
+before_syn Listening = true
+before_syn SynSent = true
+before_syn _ = false
+
+-- The peer's SYN is received and its FIN is not.
+abbrev pub synced : State → Bool
+synced SynRcvd = true
+synced Established = true
+synced FinWait1 = true
+synced FinWait2 = true
+synced _ = false
+
+-- The peer's FIN is received (and the connection not ended).
+abbrev pub after_peer_fin : State → Bool
+after_peer_fin CloseWait = true
+after_peer_fin Closing = true
+after_peer_fin LastAck = true
+after_peer_fin TimeWait = true
+after_peer_fin _ = false
+
+-- Our SYN is not yet acknowledged.
+abbrev pub before_syn_acked : State → Bool
+before_syn_acked Closed = true
+before_syn_acked Listening = true
+before_syn_acked SynSent = true
+before_syn_acked SynRcvd = true
+before_syn_acked _ = false
+
+-- Our SYN is sent and not yet acknowledged.
+abbrev pub handshaking : State → Bool
+handshaking SynSent = true
+handshaking SynRcvd = true
+handshaking _ = false
+
+-- Our SYN is acknowledged and our FIN is not.
+abbrev pub syn_acked_state : State → Bool
+syn_acked_state Established = true
+syn_acked_state CloseWait = true
+syn_acked_state FinWait1 = true
+syn_acked_state Closing = true
+syn_acked_state LastAck = true
+syn_acked_state _ = false
+
+-- Our FIN is acknowledged (and the connection not ended).
+abbrev pub fin_acked_state : State → Bool
+fin_acked_state FinWait2 = true
+fin_acked_state TimeWait = true
+fin_acked_state _ = false
+
+-- ---- What the fields can hold: the ranges of their Rattle types.
+
+abbrev pub TcbOk : Tcb → Type 0
+TcbOk t =
+    (t.local_port < 65536) × (t.remote_port < 65536) × (t.iss < 4294967296) × (t.una < 4294967296)
+    × (t.wnd < 65536) × (t.flight < 4294967296) × (t.irs < 4294967296) × (t.nxt < 4294967296)
+
+abbrev pub HeaderOk : TcpHeader → Type 0
+HeaderOk h =
+    (h.src_port < 65536) × (h.dst_port < 65536) × (h.seq < 4294967296) × (h.ack < 4294967296)
+    × (h.flags < 256) × (h.window < 65536)
+
+abbrev pub EventOk : Event → Type 0
+EventOk (Segment h _) = HeaderOk h
+EventOk _ = ⊤
+
+-- ---- The peer's stream
+
+-- Where in the stream a segment's first data byte is: the stream's byte j has sequence number
+-- isn + 1 + j (mod 2^32), and a SYN takes the number before its data.
+abbrev pub stream_pos : ℕ → TcpHeader → ℕ
+stream_pos isn h = seq_diff (seq_add h.seq (bit (has_syn h))) (seq_add isn 1)
+
+-- A segment (h, p) from a peer that sends the stream S from initial sequence number isn: its SYN
+-- is at isn, its data are S's bytes at the position its sequence number names, and its FIN
+-- comes right after S's last byte. Nothing else is asked: the peer may send any segment again,
+-- in any order, and any segment without data or FIN at any sequence number.
+abbrev pub Honest : List ℕ → ℕ → TcpHeader → List ℕ → Type 0
+Honest S isn h p =
+    (has_syn h ≡ true → h.seq ≡ isn)
+    × (0 < length p → (stream_pos isn h + length p ≤ length S) × (p ≡ take (length p) (drop (stream_pos isn h) S)))
+    × (has_fin h ≡ true → stream_pos isn h + length p ≡ length S)
+
+abbrev pub HonestEvent : List ℕ → ℕ → Event → Type 0
+HonestEvent S isn (Segment h p) = Honest S isn h p
+HonestEvent _ _ _ = ⊤
+
+-- ---- In order, exactly once
+
+-- `D`, the bytes delivered so far, against the peer's stream S (from ISN isn):
+--   D is a prefix of S, always;
+--   before the peer's SYN is received, nothing is delivered;
+--   from then until its FIN, RCV.NXT is the sequence number of S's byte right after D, so the
+--   next byte delivered can only be that one;
+--   once its FIN is received, D is all of S and RCV.NXT is past the FIN.
+abbrev pub RecvInv : List ℕ → ℕ → Tcb → List ℕ → Type 0
+RecvInv S isn t D =
+    (D ≡ take (length D) S)
+    × (before_syn t.state ≡ true → D ≡ [])
+    × (synced t.state ≡ true → t.nxt ≡ seq_add isn (1 + length D))
+    × (after_peer_fin t.state ≡ true → (D ≡ S) × (t.nxt ≡ seq_add isn (2 + length S)))
+
+-- ---- Nothing sent is forgotten
+
+-- The bytes that `Send` queues.
+abbrev pub queued : Tcb → Event → List ℕ
+queued t (Send bytes) = cond (accepts_send t.state) bytes []
+queued _ _ = []
+
+-- `A`, every byte the application has queued so far, against the send buffer:
+--   the buffer is A from some position on (it never loses a byte that is not acknowledged);
+--   the bytes in flight are within the buffer, fewer than 2^16, and all of it once our FIN is sent;
+--   before our SYN is acknowledged the buffer is all of A, nothing is in flight, no FIN is sent,
+--   and SND.UNA is our ISN while our SYN is out;
+--   from then until our FIN is acknowledged, SND.UNA is the sequence number of the buffer's first
+--   byte (A's byte j is at iss + 1 + j): exactly the bytes before it were acknowledged;
+--   once our FIN is acknowledged the buffer is empty and SND.UNA is past the FIN;
+--   no FIN is sent while the state still accepts data.
+abbrev pub SendInv : List ℕ → Tcb → List ℕ → Type 0
+SendInv A t buf =
+    (length buf ≤ length A) × (buf ≡ drop (length A - length buf) A)
+    × (t.flight ≤ length buf) × (t.flight < 65536) × (t.fin_sent ≡ true → t.flight ≡ length buf)
+    × (before_syn_acked t.state ≡ true → (buf ≡ A) × (t.flight ≡ 0) × (t.fin_sent ≡ false))
+    × (handshaking t.state ≡ true → t.una ≡ t.iss)
+    × (syn_acked_state t.state ≡ true → t.una ≡ seq_add t.iss (1 + (length A - length buf)))
+    × (fin_acked_state t.state ≡ true → (buf ≡ []) × (t.una ≡ seq_add t.iss (2 + length A)))
+    × (accepts_send t.state ≡ true → t.fin_sent ≡ false)
+
+-- Each segment of a list has a property.
+abbrev pub Each : (Segment-Type → Type 0) → List Segment-Type → Type 0
+Each _ [] = ⊤
+Each P (s ∷ rest) = P s × Each P rest
+
+-- ---- Well-formed output
+
+-- A segment we send: our ports and window, at most one MSS of data, the acknowledgment (when the
+-- ACK bit is set) is RCV.NXT, and it lies within what is sent and not yet acknowledged: from
+-- SND.UNA, it occupies no number past SND.NXT.
+abbrev pub WellFormed : Tcb → Segment-Type → Type 0
+WellFormed t s =
+    (s.header.src_port ≡ t.local_port) × (s.header.dst_port ≡ t.remote_port) × (s.header.window ≡ rcv_wnd)
+    × (length s.payload ≤ send_mss)
+    × (has_ack s.header ≡ true → s.header.ack ≡ t.nxt)
+    × (seq_diff s.header.seq t.una + seg_len s.header s.payload ≤ syn_out t.state + t.flight + fin_out t)
+
+-- RCV.NXT, and so the acknowledgment we send, only moves forward: by at most a window and a FIN.
+abbrev pub AckForward : Tcb → Tcb → Type 0
+AckForward t u =
+    (synced t.state || after_peer_fin t.state) ≡ true → (k : ℕ) × (k ≤ rcv_wnd + 1) × (u.nxt ≡ seq_add t.nxt k)
