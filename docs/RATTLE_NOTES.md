@@ -28,3 +28,25 @@ Read after the Rattle and AnTT skills. Working crates to copy from: `system/chan
 - Assigning over an `Option<Box<dyn …>>` field makes an unprovable drop goal: use `mem::replace`.
 - `Waker` creation/drop and polling a boxed `dyn Future` can't be proved `never_panics` today.
 - Use a private subfolder of the scratchpad; sibling agents share it.
+
+From `gfx`:
+
+- `--only PREFIX` that matches no function checks nothing, not even `lemmas/`: use a real prefix.
+- A constant array in module `m`: specs name it `types.m-FONT` (`from Rattle.CRATE.types use m-FONT`);
+  goals see `m-FONT-value`, imported `from Rattle.CRATE.crate.contracts use m-FONT-value` and applied
+  as `m-FONT-value {𝓁}`; it computes to the same list, so a lemma at one fits the other.
+- Directions of the slice facts: `deref_mut.ensures.before : result.old ≡ self.old`, `after :
+  result.new ≡ self.new`, `deref.ensures.value : result.now ≡ self.now`. After `v[i] = x`:
+  `sym after ∙ end-value ∙ ap (λ l. set l i x) before`. Nested `v[r][c] = x` gives the same twice.
+- `yes`, `no` and `pos` are constructors in scope: not usable as variable names.
+- A spec module must not share its name with a record it defines (`specs.Term` was not found from
+  module `Term`; renamed the module `Terminal`).
+- Pointwise image contracts: state loops as "every in-range point equals f" (`Agrees`), and prove
+  one step lemma (write one index ↦ one point changes). `omega`/`grind` handle `/ 8`, `% 16` by
+  literals; `y * w` with `w` a variable needs your own lemmas (induction with `suc-mul`).
+- Splitting a `&mut self` method into small helpers, each `ensures { self.new ≡ specs.f self.old }`,
+  let the default tactic prove the composite (`TextGrid::put`) with no hand proof.
+- An `invariant_of-X` goal is answered by a `record { field = ..; }` literal; `rw` the joined
+  variables (`way.self-lines-is`) into the goal first.
+- Tests under `#![total]`: helpers that may panic need `#[partial]`; compare with slice `==` rather
+  than indexed loops, which need invariants.
