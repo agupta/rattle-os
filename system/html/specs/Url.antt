@@ -1,0 +1,211 @@
+-- Relative references resolved against a base URL (RFC 3986 section 5.2), and link targets.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.html.types use Parts
+from Rattle.html.specs.Bytes use same
+from Rattle.doc.specs.Format use starts
+
+-- ---- Splitting a reference into its five parts (RFC 3986 Appendix B)
+--
+--   ^(([^:/?#]+):)?(//([^/?#]*))?([^?#]*)(\?([^#]*))?(#(.*))?
+--
+-- scheme, authority, path, query and fragment; each but the path may be absent.
+
+-- How many bytes at the front satisfy `p`.
+abbrev pub span : (ℕ → Bool) → List ℕ → ℕ
+span _ [] = 0
+span p (c ∷ r) = cond (p c) (suc (span p r)) 0
+
+-- The byte classes: 0 not one of ":/?#", 1 not one of "/?#", 2 not one of "?#", 3 not '#',
+-- 4 not '/', 5 a byte below 33 (a control byte or a space).
+abbrev pub cls : ℕ → ℕ → Bool
+cls k c =
+    cond (eqb k 0) (not (eqb c 58 || eqb c 47 || eqb c 63 || eqb c 35))
+    (cond (eqb k 1) (not (eqb c 47 || eqb c 63 || eqb c 35))
+    (cond (eqb k 2) (not (eqb c 63 || eqb c 35))
+    (cond (eqb k 3) (not (eqb c 35))
+    (cond (eqb k 4) (not (eqb c 47))
+    (ltb c 33)))))
+
+-- (([^:/?#]+):)? : the scheme, and what follows its ':'.
+abbrev pub scheme_at : List ℕ → ℕ → Option (List ℕ) × List ℕ
+scheme_at l n = cond (ltb 0 n && eqb (get_or l n 0) 58) (Some (take n l), drop (n + 1) l) (None, l)
+
+abbrev pub split_scheme : List ℕ → Option (List ℕ) × List ℕ
+split_scheme l = scheme_at l (span (cls 0) l)
+
+-- (//([^/?#]*))? : the authority.
+abbrev pub auth_at : List ℕ → ℕ → Option (List ℕ) × List ℕ
+auth_at r n = (Some (take n (drop 2 r)), drop n (drop 2 r))
+
+abbrev pub split_auth : List ℕ → Option (List ℕ) × List ℕ
+split_auth r = cond (starts [ 47, 47 ] r) (auth_at r (span (cls 1) (drop 2 r))) (None, r)
+
+-- ([^?#]*) : the path.
+abbrev pub split_path : List ℕ → List ℕ × List ℕ
+split_path r = (take (span (cls 2) r) r, drop (span (cls 2) r) r)
+
+-- (\?([^#]*))? : the query.
+abbrev pub query_at : List ℕ → ℕ → Option (List ℕ) × List ℕ
+query_at r n = (Some (take n (drop 1 r)), drop n (drop 1 r))
+
+abbrev pub split_query : List ℕ → Option (List ℕ) × List ℕ
+split_query r = cond (starts [ 63 ] r) (query_at r (span (cls 3) (drop 1 r))) (None, r)
+
+-- (#(.*))? : the fragment.
+abbrev pub split_frag : List ℕ → Option (List ℕ)
+split_frag r = cond (starts [ 35 ] r) (Some (drop 1 r)) None
+
+abbrev pub parts_after_path : Option (List ℕ) → Option (List ℕ) → List ℕ → Option (List ℕ) × List ℕ → Parts
+parts_after_path s a p q = record { scheme = s; auth = a; path = p; query = q.0; frag = split_frag q.1 }
+
+abbrev pub parts_after_auth : Option (List ℕ) → Option (List ℕ) × List ℕ → Parts
+parts_after_auth s a = parts_after_path s a.0 (split_path a.1).0 (split_query (split_path a.1).1)
+
+abbrev pub parts : List ℕ → Parts
+parts l = parts_after_auth (split_scheme l).0 (split_auth (split_scheme l).1)
+
+-- ---- Putting the parts back together (section 5.3)
+
+abbrev pub before : Option (List ℕ) → List ℕ → List ℕ
+before None _ = []
+before (Some x) mark = x ++ mark
+
+abbrev pub after : List ℕ → Option (List ℕ) → List ℕ
+after _ None = []
+after mark (Some x) = mark ++ x
+
+abbrev pub recompose : Parts → List ℕ
+recompose t = before t.scheme [ 58 ] ++ (after [ 47, 47 ] t.auth ++ (t.path ++ (after [ 63 ] t.query ++ after [ 35 ] t.frag)))
+
+-- ---- remove_dot_segments (section 5.2.4)
+--
+-- The RFC's loop over an input and an output buffer. Each pass takes at least one byte off the
+-- input, so `length path` passes are enough; `rds_go` counts them down.
+
+-- The position after the last '/' (0 if there is none). `ls_step (i, k) c` reads byte number i.
+abbrev pub ls_step : ℕ × ℕ → ℕ → ℕ × ℕ
+ls_step s c = (s.0 + 1, cond (eqb c 47) (s.0 + 1) s.1)
+
+abbrev pub last_slash : List ℕ → ℕ
+last_slash l = (foldl ls_step (0, 0) l).1
+
+-- The output buffer without its last segment and the '/' before it (if any).
+abbrev pub pop : List ℕ → List ℕ
+pop out = take (last_slash out - 1) out
+
+-- The first segment of the input: its '/' if it has one, and the bytes up to the next '/'.
+abbrev pub seg_len : List ℕ → ℕ
+seg_len inp = cond (starts [ 47 ] inp) (1 + span (cls 4) (drop 1 inp)) (span (cls 4) inp)
+
+abbrev pub w_dotdot_slash : List ℕ
+w_dotdot_slash = [ 46, 46, 47 ]
+abbrev pub w_dot_slash : List ℕ
+w_dot_slash = [ 46, 47 ]
+abbrev pub w_slash_dot_slash : List ℕ
+w_slash_dot_slash = [ 47, 46, 47 ]
+abbrev pub w_slash_dot : List ℕ
+w_slash_dot = [ 47, 46 ]
+abbrev pub w_slash_dotdot_slash : List ℕ
+w_slash_dotdot_slash = [ 47, 46, 46, 47 ]
+abbrev pub w_slash_dotdot : List ℕ
+w_slash_dotdot = [ 47, 46, 46 ]
+abbrev pub w_dot : List ℕ
+w_dot = [ 46 ]
+abbrev pub w_dotdot : List ℕ
+w_dotdot = [ 46, 46 ]
+
+-- One pass, given what the rest of the loop does (`k inp out`).
+--   A. "../" or "./" at the front is removed;
+--   B. "/./" at the front, or an input that is "/.", becomes "/";
+--   C. "/../" at the front, or an input that is "/..", becomes "/", and the output's last segment
+--      is removed;
+--   D. an input that is "." or ".." is removed;
+--   E. otherwise the first segment moves to the output.
+abbrev pub rds_step : (List ℕ → List ℕ → List ℕ) → List ℕ → List ℕ → List ℕ
+rds_step k inp out =
+    cond (starts w_dotdot_slash inp) (k (drop 3 inp) out)
+    (cond (starts w_dot_slash inp) (k (drop 2 inp) out)
+    (cond (starts w_slash_dot_slash inp) (k (drop 2 inp) out)
+    (cond (same inp w_slash_dot) (k [ 47 ] out)
+    (cond (starts w_slash_dotdot_slash inp) (k (drop 3 inp) (pop out))
+    (cond (same inp w_slash_dotdot) (k [ 47 ] (pop out))
+    (cond (same inp w_dot || same inp w_dotdot) (k [] out)
+    (k (drop (seg_len inp) inp) (out ++ take (seg_len inp) inp))))))))
+
+abbrev pub rds_go : ℕ → List ℕ → List ℕ → List ℕ
+rds_go zero inp out = out ++ inp
+rds_go (suc f) inp out = cond (eqb (length inp) 0) out (rds_step (rds_go f) inp out)
+
+abbrev pub remove_dots : List ℕ → List ℕ
+remove_dots p = rds_go (length p) p []
+
+-- ---- Resolving (section 5.2.2, the strict form, and 5.2.3)
+
+abbrev pub is_some : Option (List ℕ) → Bool
+is_some None = false
+is_some (Some _) = true
+
+abbrev pub merge : Option (List ℕ) → List ℕ → List ℕ → List ℕ
+merge base_auth base_path rel =
+    cond (is_some base_auth && eqb (length base_path) 0) (47 ∷ rel) (take (last_slash base_path) base_path ++ rel)
+
+abbrev pub transform : Parts → Parts → Parts
+transform b r =
+    cond (is_some r.scheme) (record { scheme = r.scheme; auth = r.auth; path = remove_dots r.path; query = r.query; frag = r.frag })
+    (cond (is_some r.auth) (record { scheme = b.scheme; auth = r.auth; path = remove_dots r.path; query = r.query; frag = r.frag })
+    (cond (eqb (length r.path) 0)
+        (record { scheme = b.scheme; auth = b.auth; path = b.path; query = cond (is_some r.query) r.query b.query; frag = r.frag })
+    (cond (starts [ 47 ] r.path)
+        (record { scheme = b.scheme; auth = b.auth; path = remove_dots r.path; query = r.query; frag = r.frag })
+        (record { scheme = b.scheme; auth = b.auth; path = remove_dots (merge b.auth b.path r.path); query = r.query; frag = r.frag }))))
+
+-- The target of reference `r` against base `base`.
+abbrev pub resolve_url : List ℕ → List ℕ → List ℕ
+resolve_url base r = recompose (transform (parts base) (parts r))
+
+-- ---- Link targets
+--
+-- An href is cleaned as browsers do: tab, line feed and carriage return are removed, then
+-- control bytes and spaces at either end. After resolving, every byte that is not visible ASCII
+-- (33 to 126) is percent-encoded, so a target holds no space or newline.
+
+abbrev pub strip_tnl : List ℕ → List ℕ
+strip_tnl [] = []
+strip_tnl (c ∷ r) = cond (eqb c 9 || eqb c 10 || eqb c 13) (strip_tnl r) (c ∷ strip_tnl r)
+
+-- The length once bytes below 33 at the end are dropped. `keep_step (i, keep) c` reads byte i.
+abbrev pub keep_step : ℕ × ℕ → ℕ → ℕ × ℕ
+keep_step s c = (s.0 + 1, cond (ltb c 33) s.1 (s.0 + 1))
+
+abbrev pub rtrim_len : List ℕ → ℕ
+rtrim_len v = (foldl keep_step (0, 0) v).1
+
+abbrev pub trim : List ℕ → List ℕ
+trim l = take (rtrim_len (drop (span (cls 5) l) l)) (drop (span (cls 5) l) l)
+
+abbrev pub clean : List ℕ → List ℕ
+clean h = trim (strip_tnl h)
+
+abbrev pub hex_char : ℕ → ℕ
+hex_char d = cond (ltb d 10) (48 + d) (55 + d)
+
+abbrev pub pct : List ℕ → List ℕ
+pct [] = []
+pct (b ∷ r) = cond (leb 33 b && leb b 126) (b ∷ pct r) (37 ∷ (hex_char (b / 16) ∷ (hex_char (b % 16) ∷ pct r)))
+
+-- The target of a link with this href, on a page at `base`.
+abbrev pub link_target : List ℕ → List ℕ → List ℕ
+link_target base h = pct (resolve_url base (clean h))

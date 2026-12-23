@@ -441,3 +441,27 @@ From `image` on the display:
   the relay and DNS, and `system/browse/demo/session.py` for the doc layout model and
   `compare()`. Set `sys.dont_write_bytecode` first, or `__pycache__` lands in `system/`. A page
   that never answers (the server just holds the socket) tests "loading" and Esc deterministically.
+## From html (a document builder over tokens)
+
+- **Prove a builder's properties as one invariant over `foldl`, with the tokens read so far.**
+  `LinksOk base done s` mentions `done`; the step lemma goes from `done` to `done ++ [t]`, and
+  the fold lemma closes with `append_assoc d [ t ] ts` and `append-nil`. Make every part of the
+  invariant monotone in `done` (`href-left`, `ok-mono`), so the cases that ignore the token are
+  one `ok-mono` call.
+- **Text preservation as a "view" of the state.** To prove `doc_words result ≡ hwords visible`,
+  map the builder state to a state of the word machine (`view s`: words of the finished blocks,
+  then the open block's lines and words, and the word being read). Every step then has to show
+  `view (step s) ≡ feed (view s) bytes_added`, and a block boundary is `cut`. Pair it with the
+  earlier `Good s` invariant from the normal-form proof, which the word lemmas need.
+- **`rw` over a long `cond` chain on names: rewrite the last test first.** When the branch is
+  `is_break n ≡ true`, `rw (ea, eb, …, ek)` fails because rewriting `same n n_a ≡ false` first
+  makes `is_break n` compute into its `||` chain, and then `is_break n` no longer occurs. List
+  `ek` first: `rw (ek, ea, eb, …)`. For the `same n n_x ≡ true` branches, first turn the test
+  into `n ≡ n_x` (`same-eq` from `starts` and lengths), then `rw` with that path: every test on
+  the literal then computes.
+- **`rw e k` with `e : x ≡ false` and an invariant `false ≡ true → …` part.** The goal holds
+  `false ≡ true → …` where `k` holds `s.in_a ≡ true → …`: rebuild that part with
+  `λ bad. absurd (grind_qf only (e, bad))` instead of passing `k` whole.
+- **A mutation of the spec and the code together also tests a property clause**, since the
+  value clause still holds. Break the property, not the shape. For example, a link target from
+  `h ++ "x"` keeps `Target` (normal form) and breaks only `links`.

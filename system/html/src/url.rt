@@ -1,0 +1,355 @@
+//! Relative references resolved against a base (RFC 3986 section 5.2), and link targets
+//! (`specs/Url.antt`). Each function equals the spec function of the same name.
+
+use crate::bytes::{copy, push_all, same, starts};
+use crate::Parts;
+
+fn cls(k: u8, c: u8) -> bool
+    ensures { result ≡ specs.cls k c }
+{
+    if k == 0 {
+        return !(c == 58 || c == 47 || c == 63 || c == 35);
+    }
+    if k == 1 {
+        return !(c == 47 || c == 63 || c == 35);
+    }
+    if k == 2 {
+        return !(c == 63 || c == 35);
+    }
+    if k == 3 {
+        return !(c == 35);
+    }
+    if k == 4 {
+        return !(c == 47);
+    }
+    c < 33
+}
+
+/// How many bytes at the front of `l` are in class `k`.
+fn span(l: &[u8], k: u8) -> usize
+    ensures value { result ≡ specs.span (specs.cls k) l.now }
+    ensures within { result ≤ length l.now }
+{
+    let mut n: usize = 0;
+    for &c in l {
+        if !cls(k, c) {
+            return n;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// The bytes of `v` from index `k` on.
+fn tail(v: &[u8], k: usize) -> Vec<u8>
+    ensures { result ≡ drop k v.now }
+{
+    let mut out = Vec::new();
+    if k >= v.len() {
+        return out;
+    }
+    push_all(&mut out, v.split_at(k).1);
+    out
+}
+
+/// The first `k` bytes of `v`.
+fn head(v: &[u8], k: usize) -> Vec<u8>
+    ensures { result ≡ take k v.now }
+{
+    if k >= v.len() {
+        return copy(v);
+    }
+    copy(v.split_at(k).0)
+}
+
+fn split_scheme(l: &[u8]) -> (Option<Vec<u8>>, Vec<u8>)
+    ensures { result ≡ specs.split_scheme l.now }
+{
+    let n = span(l, 0);
+    if n > 0 && n < l.len() && l[n] == 58 {
+        return (Some(head(l, n)), tail(l, n + 1));
+    }
+    (None, copy(l))
+}
+
+fn split_auth(r: &[u8]) -> (Option<Vec<u8>>, Vec<u8>)
+    ensures { result ≡ specs.split_auth r.now }
+{
+    if starts(b"//", r) {
+        let rest = tail(r, 2);
+        let n = span(rest.as_slice(), 1);
+        return (Some(head(rest.as_slice(), n)), tail(rest.as_slice(), n));
+    }
+    (None, copy(r))
+}
+
+fn split_path(r: &[u8]) -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ specs.split_path r.now }
+{
+    let n = span(r, 2);
+    (head(r, n), tail(r, n))
+}
+
+fn split_query(r: &[u8]) -> (Option<Vec<u8>>, Vec<u8>)
+    ensures { result ≡ specs.split_query r.now }
+{
+    if starts(b"?", r) {
+        let rest = tail(r, 1);
+        let n = span(rest.as_slice(), 3);
+        return (Some(head(rest.as_slice(), n)), tail(rest.as_slice(), n));
+    }
+    (None, copy(r))
+}
+
+fn split_frag(r: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.split_frag r.now }
+{
+    if starts(b"#", r) {
+        return Some(tail(r, 1));
+    }
+    None
+}
+
+/// The five parts of a reference (`specs.parts`, RFC 3986 Appendix B).
+pub fn parts(l: &[u8]) -> Parts
+    ensures { result ≡ specs.parts l.now }
+{
+    let (s, r1) = split_scheme(l);
+    let (a, r2) = split_auth(r1.as_slice());
+    let (p, r3) = split_path(r2.as_slice());
+    let (q, r4) = split_query(r3.as_slice());
+    let f = split_frag(r4.as_slice());
+    Parts { scheme: s, auth: a, path: p, query: q, frag: f }
+}
+
+fn push_opt(out: &mut Vec<u8>, mark: &[u8], o: &Option<Vec<u8>>, first: bool)
+    ensures { out.new ≡ out.old ++ cond first (specs.after mark.now o.now) (specs.before o.now mark.now) }
+{
+    match o {
+        Some(x) => {
+            if first {
+                push_all(out, mark);
+                push_all(out, x.as_slice());
+            } else {
+                push_all(out, x.as_slice());
+                push_all(out, mark);
+            }
+        }
+        None => {}
+    }
+}
+
+/// The text of the parts (`specs.recompose`, section 5.3).
+pub fn recompose(t: &Parts) -> Vec<u8>
+    ensures { result ≡ specs.recompose t.now }
+{
+    let mut out = Vec::new();
+    push_opt(&mut out, b":", &t.scheme, false);
+    push_opt(&mut out, b"//", &t.auth, true);
+    push_all(&mut out, t.path.as_slice());
+    push_opt(&mut out, b"?", &t.query, true);
+    push_opt(&mut out, b"#", &t.frag, true);
+    out
+}
+
+fn last_slash(l: &[u8]) -> usize
+    ensures value { result ≡ specs.last_slash l.now }
+    ensures within { result ≤ length l.now }
+{
+    let mut i: usize = 0;
+    let mut k: usize = 0;
+    for &c in l {
+        i += 1;
+        if c == 47 {
+            k = i;
+        }
+    }
+    k
+}
+
+fn pop(out: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pop out.now }
+{
+    let k = last_slash(out);
+    let m = if k >= 1 { k - 1 } else { 0 };
+    head(out, m)
+}
+
+fn seg_len(inp: &[u8]) -> usize
+    ensures value { result ≡ specs.seg_len inp.now }
+{
+    if starts(b"/", inp) {
+        let rest = tail(inp, 1);
+        return 1 + span(rest.as_slice(), 4);
+    }
+    span(inp, 4)
+}
+
+fn slash() -> Vec<u8>
+    ensures { result ≡ [ 47 ] }
+{
+    let mut v = Vec::new();
+    v.push(47);
+    v
+}
+
+/// The path with its dot segments removed (`specs.remove_dots`, section 5.2.4).
+pub fn remove_dots(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.remove_dots p.now }
+{
+    let mut inp = copy(p);
+    let mut out: Vec<u8> = Vec::new();
+    let mut fuel = p.len();
+    while fuel > 0 {
+        if inp.len() == 0 {
+            return out;
+        }
+        fuel -= 1;
+        if starts(b"../", inp.as_slice()) {
+            inp = tail(inp.as_slice(), 3);
+        } else if starts(b"./", inp.as_slice()) {
+            inp = tail(inp.as_slice(), 2);
+        } else if starts(b"/./", inp.as_slice()) {
+            inp = tail(inp.as_slice(), 2);
+        } else if same(inp.as_slice(), b"/.") {
+            inp = slash();
+        } else if starts(b"/../", inp.as_slice()) {
+            inp = tail(inp.as_slice(), 3);
+            out = pop(out.as_slice());
+        } else if same(inp.as_slice(), b"/..") {
+            inp = slash();
+            out = pop(out.as_slice());
+        } else if same(inp.as_slice(), b".") || same(inp.as_slice(), b"..") {
+            inp = Vec::new();
+        } else {
+            let k = seg_len(inp.as_slice());
+            let first = head(inp.as_slice(), k);
+            push_all(&mut out, first.as_slice());
+            inp = tail(inp.as_slice(), k);
+        }
+    }
+    push_all(&mut out, inp.as_slice());
+    out
+}
+
+fn is_some(o: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ specs.is_some o.now }
+{
+    match o {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn merge(base_auth: &Option<Vec<u8>>, base_path: &[u8], rel: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.merge base_auth.now base_path.now rel.now }
+{
+    let mut out = Vec::new();
+    if is_some(base_auth) && base_path.len() == 0 {
+        out.push(47);
+        push_all(&mut out, rel);
+        return out;
+    }
+    let d = head(base_path, last_slash(base_path));
+    push_all(&mut out, d.as_slice());
+    push_all(&mut out, rel);
+    out
+}
+
+/// The parts of reference `r` resolved against base `b` (`specs.transform`, section 5.2.2).
+pub fn transform(b: Parts, r: Parts) -> Parts
+    ensures { result ≡ specs.transform b r }
+{
+    let Parts { scheme: bs, auth: ba, path: bp, query: bq, frag: _ } = b;
+    let Parts { scheme: rs, auth: ra, path: rp, query: rq, frag: rf } = r;
+    if is_some(&rs) {
+        return Parts { scheme: rs, auth: ra, path: remove_dots(rp.as_slice()), query: rq, frag: rf };
+    }
+    if is_some(&ra) {
+        return Parts { scheme: bs, auth: ra, path: remove_dots(rp.as_slice()), query: rq, frag: rf };
+    }
+    if rp.len() == 0 {
+        let q = if is_some(&rq) { rq } else { bq };
+        return Parts { scheme: bs, auth: ba, path: bp, query: q, frag: rf };
+    }
+    if starts(b"/", rp.as_slice()) {
+        return Parts { scheme: bs, auth: ba, path: remove_dots(rp.as_slice()), query: rq, frag: rf };
+    }
+    let m = merge(&ba, bp.as_slice(), rp.as_slice());
+    Parts { scheme: bs, auth: ba, path: remove_dots(m.as_slice()), query: rq, frag: rf }
+}
+
+/// Reference `r` resolved against `base` (`specs.resolve_url`).
+pub fn resolve_url(base: &[u8], r: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.resolve_url base.now r.now }
+{
+    recompose(&transform(parts(base), parts(r)))
+}
+
+fn strip_tnl(h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.strip_tnl h.now }
+{
+    let mut out = Vec::new();
+    for &c in h {
+        if !(c == 9 || c == 10 || c == 13) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn rtrim_len(v: &[u8]) -> usize
+    ensures value { result ≡ specs.rtrim_len v.now }
+    ensures within { result ≤ length v.now }
+{
+    let mut i: usize = 0;
+    let mut keep: usize = 0;
+    for &c in v {
+        i += 1;
+        if !(c < 33) {
+            keep = i;
+        }
+    }
+    keep
+}
+
+fn clean(h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.clean h.now }
+{
+    let s = strip_tnl(h);
+    let rest = tail(s.as_slice(), span(s.as_slice(), 5));
+    head(rest.as_slice(), rtrim_len(rest.as_slice()))
+}
+
+fn hex_char(d: u8) -> u8
+    requires { d < 16 }
+    ensures { result ≡ specs.hex_char d }
+{
+    if d < 10 { 48 + d } else { 55 + d }
+}
+
+fn pct(l: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pct l.now }
+{
+    let mut out = Vec::new();
+    for &b in l {
+        if b >= 33 && b <= 126 {
+            out.push(b);
+        } else {
+            out.push(37);
+            out.push(hex_char(b / 16));
+            out.push(hex_char(b % 16));
+        }
+    }
+    out
+}
+
+/// The target of a link with href `h` on a page at `base` (`specs.link_target`): cleaned,
+/// resolved, then percent-encoded outside visible ASCII.
+pub fn link_target(base: &[u8], h: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.link_target base.now h.now }
+{
+    let c = clean(h);
+    let t = resolve_url(base, c.as_slice());
+    pct(t.as_slice())
+}
