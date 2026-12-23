@@ -440,6 +440,7 @@ def main():
         ("web: the store on /disk has 1 objects" in text, "the store on the disk was read"),
         ("web: stopped %s/slow.doc" % SITE in text, "the slow page was stopped with Esc"),
         ("web: bye" in text, "web: bye"),
+        ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
         (server.requests == REQUESTS, "the server's requests, in order: %d" % len(REQUESTS)),
         (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries), "every DNS query was one A query"),
         ({q[0] for q in dns.queries} == {"www.web.test", "nowhere.web.test"}, "DNS asked for the two test names"),
