@@ -1,0 +1,196 @@
+//! A bounded channel between threads. Its ends share one `Queue` behind a `Mutex` at level 30.
+//!
+//! No end holds the lock while it sleeps, and none takes another lock under it, so no thread waits for
+//! this lock forever. Values move: each value is received, given back by `send`, or given back by the
+//! `close` of the last end, with whatever is left in the queue.
+
+use std::sync::{Arc, Condvar, Leveled, Mutex};
+use crate::queue::Queue;
+
+/// What the ends share, behind the lock.
+struct State<T> {
+    queue: Queue<T>,
+    /// How many `Sender`s are open.
+    senders: usize,
+    /// Whether the `Receiver` is open.
+    receiver: bool,
+}
+
+struct Shared<T> {
+    state: Mutex<State<T>, Leveled>,
+    /// Notified after each change to `state`.
+    changed: Condvar,
+}
+
+/// One of the channel's sending ends. `clone` makes another. It is linear: `close` uses it up.
+pub struct Sender<T> {
+    shared: Arc<Shared<T>>,
+    ghost level: { shared.state ≡ Some 30 },
+}
+
+/// The channel's receiving end. It is linear: `close` uses it up.
+pub struct Receiver<T> {
+    shared: Arc<Shared<T>>,
+    ghost level: { shared.state ≡ Some 30 },
+}
+
+/// A channel that holds up to `capacity` values. A capacity of 0 is taken as 1.
+#[total]
+pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>)
+    ensures { (result.0.shared.state ≡ Some 30) × (result.1.shared.state ≡ Some 30) }
+{
+    let room = if capacity == 0 { 1 } else { capacity };
+    let state = State { queue: Queue::new(room), senders: 1, receiver: true };
+    let shared = Arc::new(Shared { state: Mutex::with_level(state), changed: Condvar::new() });
+    (Sender { shared: shared.clone() }, Receiver { shared })
+}
+
+/// The leftover queue, if `shared` was the last reference.
+#[total]
+fn take_rest<T>(shared: Arc<Shared<T>>) -> Option<Queue<T>> {
+    match Arc::into_inner(shared) {
+        Some(inner) => {
+            let Shared { state, changed: _ } = inner;
+            let State { queue, senders: _, receiver: _ } = state.into_inner();
+            Some(queue)
+        }
+        None => None,
+    }
+}
+
+impl<T> Sender<T> {
+    /// Sends `value`, sleeping while the queue is full. It gives `value` back if the receiver is closed.
+    #[never_panics]
+    pub fn send(&self, value: T) -> Result<(), T> {
+        let shared = &*self.shared;
+        let mut value = value;
+        loop {
+            let mut guard = shared.state.lock();
+            if !guard.receiver {
+                guard.unlock();
+                return Err(value);
+            }
+            match guard.queue.push(value) {
+                Ok(()) => {
+                    shared.changed.notify_all();
+                    guard.unlock();
+                    return Ok(());
+                }
+                Err(back) => {
+                    value = back;
+                    let listener = shared.changed.listen();
+                    guard.unlock();
+                    listener.wait();
+                }
+            }
+        }
+    }
+
+    /// Sends `value` if there is room now. It gives `value` back if the queue is full or the receiver is
+    /// closed. It never sleeps, so a thread that holds only locks above level 30 may call it.
+    pub fn try_send(&self, value: T) -> Result<(), T>
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let shared = &*self.shared;
+        let mut guard = shared.state.lock();
+        if !guard.receiver {
+            guard.unlock();
+            return Err(value);
+        }
+        let pushed = guard.queue.push(value);
+        if pushed.is_ok() {
+            shared.changed.notify_all();
+        }
+        guard.unlock();
+        pushed
+    }
+
+    /// Another sending end of the same channel.
+    pub fn clone(&self) -> Sender<T>
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let mut guard = self.shared.state.lock();
+        guard.senders = guard.senders.saturating_add(1);
+        guard.unlock();
+        Sender { shared: self.shared.clone() }
+    }
+
+    /// Closes this end. Once every sender is closed, `recv` returns `None` when the queue is empty. If
+    /// this was the last end of either kind, it returns what is left in the queue.
+    pub fn close(self) -> Option<Queue<T>>
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let Sender { shared } = self;
+        {
+            let mut guard = shared.state.lock();
+            if guard.senders > 0 {
+                guard.senders -= 1;
+            }
+            shared.changed.notify_all();
+            guard.unlock();
+        }
+        take_rest(shared)
+    }
+}
+
+impl<T> Receiver<T> {
+    /// Receives the next value, sleeping while the queue is empty and a sender is open. It returns `None`
+    /// once the queue is empty and every sender is closed.
+    #[never_panics]
+    pub fn recv(&self) -> Option<T> {
+        let shared = &*self.shared;
+        loop {
+            let mut guard = shared.state.lock();
+            match guard.queue.pop() {
+                Some(value) => {
+                    shared.changed.notify_all();
+                    guard.unlock();
+                    return Some(value);
+                }
+                None => {
+                    if guard.senders == 0 {
+                        guard.unlock();
+                        return None;
+                    }
+                    let listener = shared.changed.listen();
+                    guard.unlock();
+                    listener.wait();
+                }
+            }
+        }
+    }
+
+    /// Receives the next value if there is one now. It never sleeps.
+    pub fn try_recv(&self) -> Option<T>
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let shared = &*self.shared;
+        let mut guard = shared.state.lock();
+        let popped = guard.queue.pop();
+        if popped.is_some() {
+            shared.changed.notify_all();
+        }
+        guard.unlock();
+        popped
+    }
+
+    /// Closes the receiving end, so that `send` gives values back from now on. If this was the last end,
+    /// it returns what is left in the queue.
+    pub fn close(self) -> Option<Queue<T>>
+        total_if { specs.MayLock (Some 30) this-call.lock_limit }
+        panics_only_if { ⊥ }
+    {
+        let Receiver { shared } = self;
+        {
+            let mut guard = shared.state.lock();
+            guard.receiver = false;
+            shared.changed.notify_all();
+            guard.unlock();
+        }
+        take_rest(shared)
+    }
+}
