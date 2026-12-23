@@ -1,0 +1,201 @@
+-- DNS messages (RFC 1035): A queries, and responses with their A records.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wire.types use ARecord, Response
+from Rattle.wire.specs.Bytes use be16, be32, is_host_byte
+
+-- ---- Names in queries
+--
+-- A query name is given as text, `example.com`: labels of 1 to 63 letters, digits or '-',
+-- separated by single dots, at most 253 bytes in all (so at most 255 on the wire). No trailing
+-- dot. `labels_ok k r` reads the rest `r` of the text when the current label has `k` bytes.
+abbrev pub labels_ok : ℕ → List ℕ → Bool
+labels_ok k [] = ltb 0 k && leb k 63
+labels_ok k (c ∷ r) =
+    cond (eqb c 46) (ltb 0 k && leb k 63 && labels_ok 0 r) (is_host_byte c && ltb k 63 && labels_ok (suc k) r)
+
+abbrev pub name_ok : List ℕ → Bool
+name_ok name = leb (length name) 253 && labels_ok 0 name
+
+-- On the wire each label is its length byte and its bytes, and a zero byte ends the name.
+-- `enc cur r` encodes the text `r` when the label read so far is `cur`.
+abbrev pub enc : List ℕ → List ℕ → List ℕ
+enc cur [] = length cur ∷ (cur ++ [ 0 ])
+enc cur (c ∷ r) = cond (eqb c 46) (length cur ∷ (cur ++ enc [] r)) (enc (cur ++ [ c ]) r)
+
+abbrev pub qname : List ℕ → List ℕ
+qname name = enc [] name
+
+-- ---- Queries
+--
+-- The header: the id, flags 0x0100 (a standard query, recursion desired), one question, no other
+-- records. The question: the name, type A (1), class IN (1).
+abbrev pub query_header : ℕ → List ℕ
+query_header id = [ id / 256, id % 256, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0 ]
+
+abbrev pub query_tail : List ℕ
+query_tail = [ 0, 1, 0, 1 ]
+
+abbrev pub query : ℕ → List ℕ → Option (List ℕ)
+query id name = cond (name_ok name) (Some (query_header id ++ (qname name ++ query_tail))) None
+
+-- ---- Names in messages
+--
+-- A name at offset `off` of message `m` is a sequence of labels, each a length byte 1 to 63 and
+-- that many bytes, ended by a zero byte or by a pointer: two bytes 11xxxxxx yyyyyyyy giving the
+-- offset 0bxxxxxxyyyyyyyy where the name goes on (RFC 1035 section 4.1.4). Length bytes 64 to 191
+-- are refused.
+
+abbrev pub label : List ℕ → ℕ → List ℕ
+label m off = take (get_or m off 0) (drop (off + 1) m)
+
+abbrev pub pointer : List ℕ → ℕ → ℕ
+pointer m off = (get_or m off 0 - 192) * 256 + get_or m (off + 1) 0
+
+-- The dotted text of a name, label by label.
+abbrev pub join : List ℕ → List ℕ → List ℕ
+join acc l = cond (eqb (length acc) 0) l (acc ++ (46 ∷ l))
+
+abbrev pub join_len : ℕ → ℕ → ℕ
+join_len a n = cond (eqb a 0) n (a + 1 + n)
+
+-- The fuel: how many labels and pointers a name may take. A name of at most 253 bytes has off
+-- most 127 labels.
+unfoldable pub FUEL : ℕ
+FUEL = 255
+
+pub FUEL-is : FUEL ≡ 255
+unfolding FUEL
+FUEL-is = refl
+
+-- Reading a name, following pointers. `seg` is where the current run of labels began: a
+-- pointer must point strictly before it ("a prior occurrence", RFC 1035 section 4.1.4), so no
+-- pointer loops back. The text may grow to 253 bytes. Every byte read must be in the message.
+abbrev pub read_name : List ℕ → ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+read_name m zero seg off acc = None
+read_name m (suc f) seg off acc =
+    cond (leb (length m) off) None
+    (cond (eqb (get_or m off 0) 0) (Some acc)
+    (cond (ltb (get_or m off 0) 64)
+        (cond (ltb (length m) (off + 1 + get_or m off 0)) None
+        (cond (ltb 253 (join_len (length acc) (get_or m off 0))) None
+            (read_name m f seg (off + 1 + get_or m off 0) (join acc (label m off)))))
+    (cond (leb 192 (get_or m off 0))
+        (cond (leb (length m) (off + 1)) None
+        (cond (leb seg (pointer m off)) None
+            (read_name m f (pointer m off) (pointer m off) acc)))
+    None)))
+
+abbrev pub name_at : List ℕ → ℕ → Option (List ℕ)
+name_at m off = read_name m FUEL off off []
+
+-- Where the record goes on after a name: after its zero byte, or after its first pointer. No
+-- pointer is followed.
+abbrev pub skip_name : List ℕ → ℕ → ℕ → Option ℕ
+skip_name m zero off = None
+skip_name m (suc f) off =
+    cond (leb (length m) off) None
+    (cond (eqb (get_or m off 0) 0) (Some (off + 1))
+    (cond (ltb (get_or m off 0) 64) (skip_name m f (off + 1 + get_or m off 0))
+    (cond (leb 192 (get_or m off 0)) (cond (leb (length m) (off + 1)) None (Some (off + 2)))
+    None)))
+
+abbrev pub name_end : List ℕ → ℕ → Option ℕ
+name_end m off = skip_name m FUEL off
+
+-- ---- Parsing a query, for the round trip
+
+abbrev pub query_flags_ok : List ℕ → Bool
+query_flags_ok q =
+    eqb (be16 q 2) 256 && eqb (be16 q 4) 1 && eqb (be16 q 6) 0 && eqb (be16 q 8) 0 && eqb (be16 q 10) 0
+
+abbrev pub query_question : List ℕ → Option ℕ → Option (List ℕ) → Option (ℕ × List ℕ)
+query_question q (Some e) (Some name) =
+    cond (eqb (length q) (e + 4) && eqb (be16 q e) 1 && eqb (be16 q (e + 2)) 1) (Some (be16 q 0, name)) None
+query_question q _ _ = None
+
+-- A query with one question of type A, class IN: its id and name.
+abbrev pub parse_query : List ℕ → Option (ℕ × List ℕ)
+parse_query q =
+    cond (ltb (length q) 12) None
+        (cond (query_flags_ok q) (query_question q (name_end q 12) (name_at q 12)) None)
+
+-- ---- Responses
+--
+-- The header: id, flags (QR, opcode, AA, TC, RD; RA, Z, RCODE), then the counts of questions,
+-- answers, authority and additional records. Each question is a name, a type and a class. Each
+-- answer is a name, type, class, TTL (32 bits), data length and data. The authority and
+-- additional sections are not read.
+
+abbrev pub skip_questions : List ℕ → ℕ → ℕ → Option ℕ
+skip_questions m zero off = Some off
+skip_questions m (suc k) off =
+    elim (name_end m off) [
+      | None ↦ None
+      | Some e ↦ cond (ltb (length m) (e + 4)) None (skip_questions m k (e + 4))
+    ]
+
+-- Type A (1), class IN (1), 4 bytes of data.
+abbrev pub is_a : List ℕ → ℕ → Bool
+is_a m e = eqb (be16 m e) 1 && eqb (be16 m (e + 2)) 1 && eqb (be16 m (e + 8)) 4
+
+abbrev pub a_record : List ℕ → List ℕ → ℕ → ARecord
+a_record name m e = record {
+  name = name;
+  ttl = be32 m (e + 4);
+  addr = [ get_or m (e + 10) 0, get_or m (e + 11) 0, get_or m (e + 12) 0, get_or m (e + 13) 0 ];
+}
+
+-- Where the record whose fixed fields start off `e` ends.
+abbrev pub record_end : List ℕ → ℕ → ℕ
+record_end m e = e + 10 + be16 m (e + 8)
+
+-- The A records among `k` answers off `off`, after those in `acc`. Other records are skipped,
+-- but each must fit in the message and have a well-formed owner name.
+abbrev pub answers : List ℕ → ℕ → ℕ → List ARecord → Option (List ARecord)
+answers m zero off acc = Some acc
+answers m (suc k) off acc =
+    elim (name_end m off) [
+      | None ↦ None
+      | Some e ↦
+        cond (ltb (length m) (e + 10)) None
+        (cond (ltb (length m) (record_end m e)) None
+        (cond (is_a m e)
+            (elim (name_at m off) [
+              | None ↦ None
+              | Some name ↦ answers m k (record_end m e) (acc ++ [ a_record name m e ])
+            ])
+            (answers m k (record_end m e) acc)))
+    ]
+
+abbrev pub response_of : List ℕ → Option (List ARecord) → Option Response
+response_of m None = None
+response_of m (Some recs) = Some (record {
+  id = be16 m 0;
+  rcode = get_or m 3 0 % 16;
+  truncated = eqb (get_or m 2 0 / 2 % 2) 1;
+  answers = recs;
+})
+
+abbrev pub after_questions : List ℕ → Option ℕ → Option Response
+after_questions m None = None
+after_questions m (Some off) = response_of m (answers m (be16 m 6) off [])
+
+-- A response (QR set) of off least the 12 header bytes, all of whose questions and answers are
+-- well formed.
+abbrev pub parse_response : List ℕ → Option Response
+parse_response m =
+    cond (ltb (length m) 12) None
+        (cond (ltb (get_or m 2 0) 128) None (after_questions m (skip_questions m (be16 m 4) 12)))

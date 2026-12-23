@@ -1,0 +1,281 @@
+//! DNS messages (RFC 1035): A queries, and responses with their A records.
+
+use crate::{ARecord, Response};
+use std::mem;
+
+/// The fuel of `specs.FUEL`: how many labels and pointers one name may take.
+const FUEL: usize = 255;
+
+fn is_host_byte(c: u8) -> bool
+    ensures { result ≡ specs.is_host_byte c }
+{
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46
+}
+
+/// Whether `name` is a valid query name (`specs.name_ok`).
+pub fn name_ok(name: &[u8]) -> bool
+    ensures { result ≡ specs.name_ok name.now }
+{
+    if name.len() > 253 {
+        return false;
+    }
+    labels_ok(name)
+}
+
+fn labels_ok(name: &[u8]) -> bool
+    ensures { result ≡ specs.labels_ok 0 name.now }
+{
+    let mut k: usize = 0;
+    for &c in name {
+        if c == 46 {
+            if k == 0 || k > 63 {
+                return false;
+            }
+            k = 0;
+        } else {
+            if !is_host_byte(c) || k >= 63 {
+                return false;
+            }
+            k += 1;
+        }
+    }
+    k > 0 && k <= 63
+}
+
+/// Appends the wire form of a name (`specs.qname`).
+fn push_qname(out: &mut Vec<u8>, name: &[u8])
+    requires { length name.now ≤ 253 }
+    ensures { out.new ≡ out.old ++ specs.qname name.now }
+{
+    let mut cur: Vec<u8> = Vec::new();
+    for &c in name {
+        if c == 46 {
+            out.push(cur.len() as u8);
+            out.extend_from_bytes(cur.as_slice());
+            let _ = mem::replace(&mut cur, Vec::new());
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur.len() as u8);
+    out.extend_from_bytes(cur.as_slice());
+    out.push(0);
+}
+
+/// A query for the A records of `name`, or `None` if the name is not valid (`specs.name_ok`).
+pub fn query(id: u16, name: &[u8]) -> Option<Vec<u8>>
+    ensures value { result ≡ specs.query id name.now }
+    ensures round_trip { (q : List ℕ) → result ≡ Some q → specs.parse_query q ≡ Some (id, name.now) }
+{
+    make_query(id, name)
+}
+
+fn make_query(id: u16, name: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.query id name.now }
+{
+    if !name_ok(name) {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.extend_from_bytes(&[(id / 256) as u8, (id % 256) as u8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    push_qname(&mut out, name);
+    out.extend_from_bytes(&[0, 1, 0, 1]);
+    Some(out)
+}
+
+fn be16(m: &[u8], i: usize) -> usize
+    requires { i + 1 < length m.now }
+    ensures value { result ≡ specs.be16 m.now i }
+    ensures small { result < 65536 }
+{
+    m[i] as usize * 256 + m[i + 1] as usize
+}
+
+/// Appends a label to the dotted text of a name (`specs.join`).
+fn join(acc: &mut Vec<u8>, label: &[u8])
+    ensures { acc.new ≡ specs.join acc.old label.now }
+{
+    if acc.len() > 0 {
+        acc.push(46);
+    }
+    acc.extend_from_bytes(label);
+}
+
+fn joined_len(a: usize, n: usize) -> usize
+    requires { a ≤ 253 }
+    requires { n < 64 }
+    ensures { result ≡ specs.join_len a n }
+{
+    if a == 0 { n } else { a + 1 + n }
+}
+
+/// The name at `at`, following pointers (`specs.name_at`).
+pub fn name_at(m: &[u8], at: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.name_at m.now at }
+{
+    let mut fuel: usize = FUEL;
+    let mut seg = at;
+    let mut pos = at;
+    let mut acc: Vec<u8> = Vec::new();
+    loop {
+        if fuel == 0 {
+            return None;
+        }
+        if pos >= m.len() {
+            return None;
+        }
+        let n = m[pos] as usize;
+        if n == 0 {
+            return Some(acc);
+        }
+        if n < 64 {
+            if m.len() < pos + 1 + n {
+                return None;
+            }
+            if joined_len(acc.len(), n) > 253 {
+                return None;
+            }
+            join(&mut acc, &m[pos + 1..pos + 1 + n]);
+            pos = pos + 1 + n;
+            fuel -= 1;
+        } else if n >= 192 {
+            if pos + 1 >= m.len() {
+                return None;
+            }
+            let p = (n - 192) * 256 + m[pos + 1] as usize;
+            if p >= seg {
+                return None;
+            }
+            seg = p;
+            pos = p;
+            fuel -= 1;
+        } else {
+            return None;
+        }
+    }
+}
+
+/// Where the record goes on after the name at `at` (`specs.name_end`).
+pub fn name_end(m: &[u8], at: usize) -> Option<usize>
+    ensures value { result ≡ specs.name_end m.now at }
+    ensures within { (e : ℕ) → result ≡ Some e → e ≤ length m.now }
+{
+    let mut fuel: usize = FUEL;
+    let mut pos = at;
+    loop {
+        if fuel == 0 {
+            return None;
+        }
+        if pos >= m.len() {
+            return None;
+        }
+        let n = m[pos] as usize;
+        if n == 0 {
+            return Some(pos + 1);
+        }
+        if n < 64 {
+            pos = pos + 1 + n;
+            fuel -= 1;
+        } else if n >= 192 {
+            if pos + 1 >= m.len() {
+                return None;
+            }
+            return Some(pos + 2);
+        } else {
+            return None;
+        }
+    }
+}
+
+fn skip_questions(m: &[u8], count: usize, at: usize) -> Option<usize>
+    requires { at ≤ length m.now }
+    ensures value { result ≡ specs.skip_questions m.now count at }
+    ensures within { (e : ℕ) → result ≡ Some e → e ≤ length m.now }
+{
+    let mut k = count;
+    let mut pos = at;
+    while k > 0 {
+        match name_end(m, pos) {
+            None => return None,
+            Some(e) => {
+                if m.len() < e + 4 {
+                    return None;
+                }
+                pos = e + 4;
+            }
+        }
+        k -= 1;
+    }
+    Some(pos)
+}
+
+fn a_record(name: Vec<u8>, m: &[u8], e: usize) -> ARecord
+    requires { e + 14 ≤ length m.now }
+    ensures { result ≡ specs.a_record name m.now e }
+{
+    let ttl = (be16(m, e + 4) * 65536 + be16(m, e + 6)) as u32;
+    ARecord { name, ttl, addr: [m[e + 10], m[e + 11], m[e + 12], m[e + 13]] }
+}
+
+fn is_a(m: &[u8], e: usize) -> bool
+    requires { e + 10 ≤ length m.now }
+    ensures value { result ≡ specs.is_a m.now e }
+    ensures four { result ≡ true → specs.be16 m.now (e + 8) ≡ 4 }
+{
+    be16(m, e) == 1 && be16(m, e + 2) == 1 && be16(m, e + 8) == 4
+}
+
+fn answers(m: &[u8], count: usize, at: usize) -> Option<Vec<ARecord>>
+    ensures { result ≡ specs.answers m.now count at [] }
+{
+    let mut k = count;
+    let mut pos = at;
+    let mut acc: Vec<ARecord> = Vec::new();
+    while k > 0 {
+        let e = match name_end(m, pos) {
+            None => return None,
+            Some(e) => e,
+        };
+        if m.len() < e + 10 {
+            return None;
+        }
+        let end = e + 10 + be16(m, e + 8);
+        if m.len() < end {
+            return None;
+        }
+        if is_a(m, e) {
+            match name_at(m, pos) {
+                None => return None,
+                Some(name) => acc.push(a_record(name, m, e)),
+            }
+        }
+        pos = end;
+        k -= 1;
+    }
+    Some(acc)
+}
+
+/// Parses a response: its id, rcode, TC bit and A records (`specs.parse_response`).
+pub fn parse_response(m: &[u8]) -> Option<Response>
+    ensures { result ≡ specs.parse_response m.now }
+{
+    if m.len() < 12 {
+        return None;
+    }
+    if m[2] < 128 {
+        return None;
+    }
+    let pos = match skip_questions(m, be16(m, 4), 12) {
+        None => return None,
+        Some(pos) => pos,
+    };
+    match answers(m, be16(m, 6), pos) {
+        None => None,
+        Some(recs) => Some(Response {
+            id: be16(m, 0) as u16,
+            rcode: m[3] % 16,
+            truncated: m[2] / 2 % 2 == 1,
+            answers: recs,
+        }),
+    }
+}
