@@ -7,6 +7,9 @@
                                 be a chord such as shift-h (the keys pressed in order, then
                                 released)
   qmp.py mouse SOCKET           QMP input-send-event: move by (+10, +5), press and release left
+  qmp.py move SOCKET DX DY      QMP input-send-event: move the mouse by (DX, DY), in steps of at
+                                most 100 on each axis
+  qmp.py click SOCKET           QMP input-send-event: press and release the left button
 
 Writes nothing to stdout, which is the guest's console input.
 """
@@ -63,3 +66,15 @@ elif what == "mouse":
                          {"type": "rel", "data": {"axis": "y", "value": 5}}),
                       ev({"type": "btn", "data": {"down": True, "button": "left"}}),
                       ev({"type": "btn", "data": {"down": False, "button": "left"}})])
+elif what == "move":
+    dx, dy, steps = int(sys.argv[3]), int(sys.argv[4]), []
+    while dx or dy:
+        sx, sy = max(-100, min(100, dx)), max(-100, min(100, dy))
+        steps.append({"execute": "input-send-event", "arguments": {"events": [
+            {"type": "rel", "data": {"axis": "x", "value": sx}}, {"type": "rel", "data": {"axis": "y", "value": sy}}]}})
+        dx, dy = dx - sx, dy - sy
+    qmp(sys.argv[2], steps)
+elif what == "click":
+    ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"down": down, "button": "left"}}]}}
+    qmp(sys.argv[2], [ev(True), ev(False)])

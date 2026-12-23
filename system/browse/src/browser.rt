@@ -1,0 +1,568 @@
+//! The browser's state machine (`specs/Browser.antt`): each function here is one spec function.
+
+use crate::{Command, Effect, Input, COLUMNS, MAX_ADDRESS, ROWS, VIEW_X, VIEW_Y};
+use doc::{layout, parse, Line, Style, View};
+use std::marker::Model;
+use std::mem;
+
+ghost { use Rattle.doc.specs as doc };
+ghost { from Rattle.doc.specs.Layout use gap, Each };
+ghost { from Rattle.doc.specs.Scroll use anchor };
+ghost { from native.List use get_or };
+
+/// A page: where it was loaded from, the bytes, a view of them laid out, and the selected link
+/// line. Its model is `specs.Page`.
+#[derive(Drop)]
+pub struct Page {
+    target: Vec<u8>,
+    bytes: Vec<u8>,
+    view: View,
+    selected: Option<usize>,
+    ghost laid: { view.lines ≡ doc.layout types.COLUMNS (doc.parse bytes) },
+    ghost tall: { view.rows ≡ types.ROWS },
+    ghost in_range: { view.top ≤ length view.lines - view.rows },
+    ghost chosen: { specs.SelOk selected view.lines },
+}
+
+impl Model for Page {
+    ghost Value = { specs.Page };
+    ghost Page = { λ target bytes view selected. record { target = target; bytes = bytes; view = view; selected = selected } };
+}
+
+/// The browser. Its model is `specs.Browser`.
+#[derive(Drop)]
+pub struct Browser {
+    page: Page,
+    history: Vec<Page>,
+    editing: bool,
+    address: Vec<u8>,
+    pending: Option<Vec<u8>>,
+    missing: Option<Vec<u8>>,
+    px: usize,
+    py: usize,
+    ghost on_screen: { (px ≤ 1023) × (py ≤ 767) },
+}
+
+impl Model for Browser {
+    ghost Value = { specs.Browser };
+    ghost Browser = {
+        λ page history editing address pending missing px py.
+          record { page = page; history = history; editing = editing; address = address; pending = pending;
+                   missing = missing; px = px; py = py }
+    };
+}
+
+/// A copy of the bytes.
+pub(crate) fn copy(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out = Vec::new();
+    for &b in bytes {
+        out.push(b);
+    }
+    out
+}
+
+/// Appends the bytes.
+pub(crate) fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+/// Whether the two byte lists are equal (`specs.same`).
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_anchor(line: &Line) -> bool
+    ensures { result ≡ anchor line.now.style }
+{
+    match line.style {
+        Style::Anchor => true,
+        _ => false,
+    }
+}
+
+fn redraw() -> Vec<Effect>
+    ensures { result ≡ [ types.Redraw ] }
+{
+    let mut out = Vec::new();
+    out.push(Effect::Redraw);
+    out
+}
+
+/// What a key does while browsing (`specs.command`).
+fn command(c: u8) -> Command
+    ensures { result ≡ specs.command c }
+{
+    if c == b'j' {
+        Command::LineDown
+    } else if c == b'k' {
+        Command::LineUp
+    } else if c == b'd' {
+        Command::PageDown
+    } else if c == b'u' {
+        Command::PageUp
+    } else if c == b'n' {
+        Command::NextLink
+    } else if c == b'p' {
+        Command::PrevLink
+    } else if c == 10 {
+        Command::Follow
+    } else if c == b'b' {
+        Command::Back
+    } else if c == b'g' {
+        Command::Go
+    } else if c == b'q' {
+        Command::Leave
+    } else {
+        Command::Ignore
+    }
+}
+
+impl Page {
+    /// What the invariants say, as clauses (they hold of every `Page`).
+    fn facts(&self)
+        ensures laid { self.now.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.now.bytes) }
+        ensures tall { self.now.view.rows ≡ types.ROWS }
+        ensures in_range { self.now.view.top ≤ length self.now.view.lines - self.now.view.rows }
+        ensures chosen { specs.SelOk self.now.selected self.now.view.lines }
+    {
+        let _top = self.view.top();
+    }
+
+    /// The page loaded from `target` (`specs.fresh`).
+    fn fresh(target: Vec<u8>, bytes: Vec<u8>) -> Page
+        ensures { result ≡ specs.fresh target bytes }
+    {
+        let lines = layout(&parse(bytes.as_slice()), COLUMNS);
+        Page { target, bytes, view: View::new(lines, ROWS), selected: None }
+    }
+
+    /// The first link line after the selected one, or from the top line (`specs.next_link`).
+    fn next_link(&self) -> Option<usize>
+        ensures { result ≡ specs.next_link self.now }
+        ensures link { (i : ℕ) → result ≡ Some i → anchor (get_or self.now.view.lines i gap).style ≡ true }
+    {
+        let lines = self.view.lines();
+        let start = match self.selected {
+            Some(i) => i + 1,
+            None => self.view.top(),
+        };
+        let mut i = start;
+        while i < lines.len() {
+            if is_anchor(&lines[i]) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The last link line before the selected one, or before the bottom of the view
+    /// (`specs.prev_link`).
+    fn prev_link(&self) -> Option<usize>
+        ensures { result ≡ specs.prev_link self.now }
+        ensures link { (i : ℕ) → result ≡ Some i → anchor (get_or self.now.view.lines i gap).style ≡ true }
+    {
+        let lines = self.view.lines();
+        let end = match self.selected {
+            Some(i) => i,
+            None => {
+                let bottom = self.view.top() + self.view.rows();
+                if bottom < lines.len() { bottom } else { lines.len() }
+            }
+        };
+        let mut k = end;
+        while k > 0 {
+            k -= 1;
+            if k < lines.len() && is_anchor(&lines[k]) {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// The target of line `i` (empty past the last line).
+    fn link_target(&self, i: usize) -> Vec<u8>
+        ensures { result ≡ (get_or self.now.view.lines i gap).target }
+    {
+        let lines = self.view.lines();
+        if i < lines.len() {
+            copy(lines[i].target.as_slice())
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The prefix and text of line `i` (empty past the last line).
+    fn line_bytes(&self, i: usize) -> Vec<u8>
+        ensures { result ≡ (get_or self.now.view.lines i gap).prefix ++ (get_or self.now.view.lines i gap).text }
+    {
+        let lines = self.view.lines();
+        if i < lines.len() {
+            let mut out = copy(lines[i].prefix.as_slice());
+            push_all(&mut out, lines[i].text.as_slice());
+            out
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Scrolls as little as needed to show line `i` (`specs.reveal`).
+    fn reveal(&mut self, i: usize)
+        ensures {
+            self.new ≡ record { target = self.old.target; bytes = self.old.bytes; view = specs.reveal self.old.view i;
+                                selected = self.old.selected }
+        }
+    {
+        let top = self.view.top();
+        let rows = self.view.rows();
+        if i < top {
+            self.view.scroll_to(i);
+        } else if i - top >= rows {
+            self.view.scroll_to(i - (rows - 1));
+        }
+    }
+}
+
+impl Browser {
+    /// The browser showing the page loaded from `target` (`specs.start`).
+    pub fn new(target: Vec<u8>, bytes: Vec<u8>) -> Browser
+        ensures { result ≡ specs.start target bytes }
+    {
+        Browser {
+            page: Page::fresh(target, bytes),
+            history: Vec::new(),
+            editing: false,
+            address: Vec::new(),
+            pending: None,
+            missing: None,
+            px: 512,
+            py: 384,
+        }
+    }
+
+    /// Takes one input, and returns the effects it asks for, in order.
+    pub fn step(&mut self, input: Input) -> Vec<Effect>
+        ensures value { (self.new, result) ≡ specs.step self.old input }
+        ensures loads { Each (specs.Allowed self.old) (specs.loads result) }
+        ensures loaded {
+            (t bytes : List ℕ) → input ≡ types.Loaded t (Some bytes) → self.old.pending ≡ Some t
+              → (self.new.page ≡ specs.fresh t bytes) × (self.new.history ≡ self.old.history ++ [ self.old.page ])
+        }
+        ensures back {
+            (h : List specs.Page) (p : specs.Page) → input ≡ types.Key 98 → self.old.editing ≡ false
+              → self.old.history ≡ h ++ [ p ] → (self.new.page ≡ p) × (self.new.history ≡ h)
+        }
+        ensures shown {
+            (self.new.page.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.new.page.bytes))
+            × (self.new.page.view.rows ≡ types.ROWS)
+        }
+        ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
+        ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
+        ensures on_screen { (self.new.px ≤ 1023) × (self.new.py ≤ 767) }
+    {
+        self.facts();
+        let out = self.apply(input);
+        self.facts();
+        out
+    }
+
+    /// What the invariants say, as clauses (they hold of every `Browser`).
+    pub(crate) fn facts(&self)
+        ensures shown {
+            (self.now.page.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.now.page.bytes))
+            × (self.now.page.view.rows ≡ types.ROWS)
+        }
+        ensures in_range { self.now.page.view.top ≤ length self.now.page.view.lines - self.now.page.view.rows }
+        ensures chosen { specs.SelOk self.now.page.selected self.now.page.view.lines }
+        ensures on_screen { (self.now.px ≤ 1023) × (self.now.py ≤ 767) }
+    {
+        self.page.facts();
+    }
+
+    fn apply(&mut self, input: Input) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.step self.old input }
+    {
+        match input {
+            Input::Key(c) => {
+                if self.editing {
+                    self.edit_key(c)
+                } else {
+                    let cmd = command(c);
+                    self.run(cmd)
+                }
+            }
+            Input::Mouse(x, y, c) => {
+                self.point(x, y);
+                if c {
+                    self.click()
+                } else {
+                    redraw()
+                }
+            }
+            Input::Loaded(t, r) => self.loaded(t, r),
+        }
+    }
+
+    fn run(&mut self, cmd: Command) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.run self.old cmd }
+    {
+        match cmd {
+            Command::LineDown => {
+                self.page.view.scroll_down(1);
+                redraw()
+            }
+            Command::LineUp => {
+                self.page.view.scroll_up(1);
+                redraw()
+            }
+            Command::PageDown => {
+                self.page.view.scroll_down(ROWS);
+                redraw()
+            }
+            Command::PageUp => {
+                self.page.view.scroll_up(ROWS);
+                redraw()
+            }
+            Command::NextLink => {
+                let found = self.page.next_link();
+                self.select(found)
+            }
+            Command::PrevLink => {
+                let found = self.page.prev_link();
+                self.select(found)
+            }
+            Command::Follow => self.follow(),
+            Command::Back => self.back(),
+            Command::Go => {
+                self.editing = true;
+                self.address = Vec::new();
+                redraw()
+            }
+            Command::Leave => {
+                let mut out = Vec::new();
+                out.push(Effect::Quit);
+                out
+            }
+            Command::Ignore => Vec::new(),
+        }
+    }
+
+    fn select(&mut self, found: Option<usize>) -> Vec<Effect>
+        requires { (i : ℕ) → found ≡ Some i → anchor (get_or self.old.page.view.lines i gap).style ≡ true }
+        ensures { (self.new, result) ≡ specs.select self.old found }
+    {
+        match found {
+            None => Vec::new(),
+            Some(i) => {
+                self.page.reveal(i);
+                self.page.selected = Some(i);
+                redraw()
+            }
+        }
+    }
+
+    fn issue(&mut self, t: Vec<u8>) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.issue self.old t }
+    {
+        let mut out = Vec::new();
+        out.push(Effect::Load(copy(t.as_slice())));
+        out.push(Effect::Redraw);
+        self.pending = Some(t);
+        self.missing = None;
+        out
+    }
+
+    fn follow(&mut self) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.follow self.old }
+    {
+        match self.page.selected {
+            None => Vec::new(),
+            Some(i) => {
+                let t = self.page.link_target(i);
+                self.issue(t)
+            }
+        }
+    }
+
+    fn back(&mut self) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.back self.old }
+    {
+        if self.history.len() == 0 {
+            return Vec::new();
+        }
+        match self.history.pop() {
+            None => Vec::new(),
+            Some(p) => {
+                self.page = p;
+                redraw()
+            }
+        }
+    }
+
+    fn edit_key(&mut self, c: u8) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.edit_key self.old c }
+    {
+        if c == 10 {
+            self.editing = false;
+            if self.address.len() == 0 {
+                return redraw();
+            }
+            let t = copy(self.address.as_slice());
+            return self.issue(t);
+        }
+        if c == 8 {
+            if self.address.len() == 0 {
+                self.editing = false;
+                return redraw();
+            }
+            let _ = self.address.pop();
+            return redraw();
+        }
+        if c >= 32 && c <= 126 && self.address.len() < MAX_ADDRESS {
+            self.address.push(c);
+            return redraw();
+        }
+        Vec::new()
+    }
+
+    fn point(&mut self, x: usize, y: usize)
+        ensures { self.new ≡ specs.point self.old x y }
+    {
+        self.px = if x > 1023 { 1023 } else { x };
+        self.py = if y > 767 { 767 } else { y };
+    }
+
+    fn click(&mut self) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.click self.old }
+    {
+        if self.px < VIEW_X || self.py < VIEW_Y {
+            return redraw();
+        }
+        match self.page.view.hit(self.px - VIEW_X, self.py - VIEW_Y) {
+            None => redraw(),
+            Some(i) => {
+                let t = self.page.link_target(i);
+                self.page.selected = Some(i);
+                self.issue(t)
+            }
+        }
+    }
+
+    fn loaded(&mut self, t: Vec<u8>, r: Option<Vec<u8>>) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.loaded self.old t r }
+    {
+        let wanted = match &self.pending {
+            Some(q) => same(q.as_slice(), t.as_slice()),
+            None => false,
+        };
+        if !wanted {
+            return Vec::new();
+        }
+        self.pending = None;
+        match r {
+            None => {
+                self.missing = Some(t);
+                redraw()
+            }
+            Some(bytes) => {
+                let fresh = Page::fresh(t, bytes);
+                let old = mem::replace(&mut self.page, fresh);
+                self.history.push(old);
+                self.missing = None;
+                redraw()
+            }
+        }
+    }
+
+    /// The target of the page shown.
+    pub fn target(&self) -> &[u8]
+        ensures { result.now ≡ self.now.page.target }
+    {
+        self.page.target.as_slice()
+    }
+
+    /// The view of the page shown.
+    pub fn view(&self) -> &View
+        ensures { result.now ≡ self.now.page.view }
+    {
+        &self.page.view
+    }
+
+    /// The selected link line of the page shown.
+    pub fn selected(&self) -> Option<usize>
+        ensures { result ≡ self.now.page.selected }
+    {
+        self.page.selected
+    }
+
+    /// Whether the address line is being edited, and what it holds.
+    pub fn editing(&self) -> bool
+        ensures { result ≡ self.now.editing }
+    {
+        self.editing
+    }
+
+    pub fn address(&self) -> &[u8]
+        ensures { result.now ≡ self.now.address }
+    {
+        self.address.as_slice()
+    }
+
+    /// The target of the last load that found nothing, if no load was asked for since.
+    pub fn missing(&self) -> Option<&[u8]>
+        ensures { (t : _) → result ≡ Some t → self.now.missing ≡ Some t.now }
+        ensures none { result ≡ None → self.now.missing ≡ None }
+    {
+        match &self.missing {
+            Some(t) => Some(t.as_slice()),
+            None => None,
+        }
+    }
+
+    /// The target of line `i` of the page shown (empty past the last line).
+    pub fn line_target(&self, i: usize) -> Vec<u8>
+        ensures { result ≡ (get_or self.now.page.view.lines i gap).target }
+    {
+        self.page.link_target(i)
+    }
+
+    /// The prefix and text of line `i` of the page shown (empty past the last line).
+    pub fn line_bytes(&self, i: usize) -> Vec<u8>
+        ensures { result ≡ (get_or self.now.page.view.lines i gap).prefix ++ (get_or self.now.page.view.lines i gap).text }
+    {
+        self.page.line_bytes(i)
+    }
+
+    /// The pointer.
+    pub fn pointer(&self) -> (usize, usize)
+        ensures { (result.0 ≡ self.now.px) × (result.1 ≡ self.now.py) }
+        ensures on_screen { (result.0 ≤ 1023) × (result.1 ≤ 767) }
+    {
+        (self.px, self.py)
+    }
+
+    /// How many pages are on the history.
+    pub fn depth(&self) -> usize
+        ensures { result ≡ length self.now.history }
+    {
+        self.history.len()
+    }
+}

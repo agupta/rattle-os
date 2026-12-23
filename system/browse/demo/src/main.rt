@@ -1,0 +1,570 @@
+#![targets("x86_64-linux")]
+
+//! The browser on the nucleus: `/fb`, `/kbd` and `/mouse`. A thread reads `/kbd` and turns its
+//! scancodes into bytes with `term::Keymap`; another reads `/mouse` and turns its packets into
+//! pointer events with `browse::MouseDecoder`; both send what they get through one channel. The
+//! main thread steps a `browse::Browser` with each input, answers its loads from a few built-in
+//! `about:` pages and from objects put in a `store::Store` at start-up (`store:<64 hex digits>`),
+//! and after each batch of inputs draws the whole screen with `Browser::draw` and writes the pixel
+//! rows that changed to `/fb`. The serial console (fd 1) logs every load and every frame shown.
+//!
+//! The browser, the mouse decoder and the drawing carry their contracts (`system/browse`); this
+//! file's I/O is proved safe only.
+
+use browse::{Browser, Effect, Input, MouseDecoder};
+use chan::{channel, Receiver, Sender};
+use gfx::{to_bgrx, Surface};
+use std::fs::logged::Logged;
+use std::fs::File;
+use std::io;
+use std::os::linux;
+use std::thread;
+use store::Store;
+use term::Keymap;
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`.
+const READ_WRITE: u32 = 0x80102;
+/// How many bytes a reader thread reads at most at once.
+const CHUNK: usize = 64;
+
+/// What the reader threads send.
+#[derive(Drop)]
+enum Message {
+    /// Bytes typed.
+    Keys(Vec<u8>),
+    /// The pointer at `(x, y)`; `true` for a press of the left button.
+    Pointer(usize, usize, bool),
+}
+
+const HOME_TOP: &[u8] = b"# Rattle OS
+
+This is the first version of the system's document browser. Every page is a document in the system's own format, parsed, laid out and drawn by code proved against its specification, and the browser's own state machine is proved too: it only ever loads a link of the page shown or the address you type.
+
+## Pages
+
+=> about:help How to use the browser
+=> about:proofs What is proved about it
+";
+
+const HOME_BOTTOM: &[u8] = b"=> about:nowhere A page that does not exist
+
+## The format
+
+- A line that starts with a hash and a space is a heading; two hashes make a subheading.
+- A line that starts with a dash and a space is a list item, like this one.
+- A line that starts with => is a link: its target, a space, then the text to show.
+- Three backquotes open and close a preformatted block.
+- Any other line belongs to a paragraph; an empty line ends it.
+- A link is a line of its own, so every link can be reached with the keyboard.
+- There are no scripts and no styles: what a page says is all it does.
+
+## Targets
+
+- about: pages are built into the browser.
+- store: pages are objects in the content-addressed store, named by their SHA-256.
+- Other schemes come later, with the network stack.
+
+## Keys
+
+- j and k scroll by a line, d and u by a page.
+- n and p select the next and the previous link.
+- Enter follows the selected link; a click on a link follows it too.
+- b goes back to the page before, where you were on it.
+- g opens the address line; Enter there loads the address.
+- q quits.
+
+=> about:help More about the keys
+";
+
+const HELP: &[u8] = b"# How to use the browser
+
+The keys while reading a page:
+
+```
+j / k      one line down / up
+d / u      one page down / up
+n / p      select the next / previous link
+Enter      follow the selected link
+b          back to the page before
+g          type an address (Enter loads it, Backspace on an empty line gives up)
+q          quit
+```
+
+With the mouse, click a link to follow it.
+
+=> about:home Back to the start page
+=> about:proofs What is proved
+";
+
+const PROOFS: &[u8] = b"# What is proved
+
+- The page shown is always the bytes last loaded for its target, parsed and laid out.
+- Back after following a link returns to the page before, at the same line, with the same link selected.
+- The selected link is always a link line of the page shown.
+- The view never scrolls past the last screenful.
+- A load is only ever asked for a link of the page shown or for the address typed.
+- Every pixel of the screen is what the screen's specification says.
+- The mouse decoder follows the PS/2 packet format and keeps the pointer on the screen.
+
+=> about:home The start page
+=> about:help How to use the browser
+";
+
+const NOTES: &[u8] = b"# Notes in the store
+
+This page is an object in the content-addressed store. Its name is its SHA-256, so the link to it can only ever load these bytes.
+
+=> about:home The start page
+";
+
+const POEM: &[u8] = b"# A short poem
+
+```
+a page is text,
+a link a line;
+what loads is what
+the hash will sign.
+```
+
+=> about:home The start page
+";
+
+const HIDDEN: &[u8] = b"# An object no page links to
+
+You got here by typing its address: store: and its SHA-256 in hexadecimal.
+
+=> about:home The start page
+";
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+#[total]
+fn copy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_all(&mut out, bytes);
+    out
+}
+
+#[total]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn hex_digit(v: u8) -> u8
+    requires { v < 16 }
+{
+    if v < 10 { b'0' + v } else { b'a' + (v - 10) }
+}
+
+#[total]
+fn push_hex(out: &mut Vec<u8>, hash: &[u8; 32]) {
+    for &b in hash.as_slice() {
+        out.push(hex_digit(b / 16));
+        out.push(hex_digit(b % 16));
+    }
+}
+
+#[total]
+fn unhex(c: u8) -> Option<u8>
+    ensures { (v : ℕ) → result ≡ Some v → v < 16 }
+{
+    if c >= b'0' && c <= b'9' {
+        Some(c - b'0')
+    } else if c >= b'a' && c <= b'f' {
+        Some(c - b'a' + 10)
+    } else {
+        None
+    }
+}
+
+/// The hash in a `store:` target: `store:` and 64 lower-case hexadecimal digits.
+#[total]
+fn store_hash(t: &[u8]) -> Option<[u8; 32]> {
+    if t.len() != 70 || !same(t.split_at(6).0, b"store:") {
+        return None;
+    }
+    let mut hash = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        let hi = match unhex(t[6 + 2 * i]) {
+            Some(v) => v,
+            None => return None,
+        };
+        let lo = match unhex(t[7 + 2 * i]) {
+            Some(v) => v,
+            None => return None,
+        };
+        hash[i] = hi * 16 + lo;
+        i += 1;
+    }
+    Some(hash)
+}
+
+/// A link line to the object named `hash`.
+#[total]
+fn store_link(out: &mut Vec<u8>, hash: &[u8; 32], label: &[u8]) {
+    push_all(out, b"=> store:");
+    push_hex(out, hash);
+    push_all(out, b" ");
+    push_all(out, label);
+    push_all(out, b"\n");
+}
+
+/// The bytes of a target, if it has any.
+#[total]
+fn fetch(target: &[u8], home: &[u8], store: &Store) -> Option<Vec<u8>> {
+    if same(target, b"about:home") {
+        return Some(copy(home));
+    }
+    if same(target, b"about:help") {
+        return Some(copy(HELP));
+    }
+    if same(target, b"about:proofs") {
+        return Some(copy(PROOFS));
+    }
+    match store_hash(target) {
+        Some(hash) => match store.get(&hash) {
+            Some(bytes) => Some(copy(bytes)),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+/// The log line after a frame: how many key bytes and clicks so far, and what is shown.
+#[total]
+fn frame_line(b: &Browser, keys: usize, clicks: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_all(&mut out, b"browse: shown keys ");
+    push_number(&mut out, keys);
+    push_all(&mut out, b" clicks ");
+    push_number(&mut out, clicks);
+    push_all(&mut out, b" target ");
+    push_all(&mut out, b.target());
+    push_all(&mut out, b" top ");
+    push_number(&mut out, b.view().top());
+    push_all(&mut out, b" sel ");
+    match b.selected() {
+        Some(i) => push_number(&mut out, i),
+        None => push_all(&mut out, b"none"),
+    }
+    let (x, y) = b.pointer();
+    push_all(&mut out, b" ptr ");
+    push_number(&mut out, x);
+    push_all(&mut out, b",");
+    push_number(&mut out, y);
+    push_all(&mut out, b"\n");
+    out
+}
+
+/// Draws the screen and writes the rows that differ from `shown` (the rows last written) to `/fb`.
+fn show(fb: u32, b: &Browser, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+{
+    b.draw(frame);
+    let mut y = 0;
+    while y < frame.height {
+        let row = to_bgrx(frame, y);
+        let changed = if y < shown.len() { !same(shown[y].as_slice(), row.as_slice()) } else { true };
+        if changed {
+            let written = linux::pwrite64(fb, row.as_slice(), y * 4096);
+            if written < 0 || written as usize != row.len() {
+                return false;
+            }
+            if y < shown.len() {
+                shown[y] = row;
+            } else {
+                shown.push(row);
+            }
+        }
+        y += 1;
+    }
+    true
+}
+
+/// Steps the browser with one input and everything it leads to: each load is answered at once.
+/// Returns whether to redraw and whether to quit.
+fn handle(b: &mut Browser, input: Input, home: &[u8], store: &Store) -> (bool, bool)
+    always io { ⊤ }
+{
+    let mut redraw = false;
+    let mut quit = false;
+    let mut effects = b.step(input);
+    let mut rounds = 0;
+    while effects.len() > 0 && rounds < 8 {
+        let mut next = Vec::new();
+        for effect in effects {
+            match effect {
+                Effect::Load(target) => {
+                    let found = fetch(target.as_slice(), home, store);
+                    say(b"browse: load ");
+                    say(target.as_slice());
+                    match &found {
+                        Some(_) => say(b" ok\n"),
+                        None => say(b" missing\n"),
+                    }
+                    let more = b.step(Input::Loaded(target, found));
+                    for e in more {
+                        next.push(e);
+                    }
+                }
+                Effect::Redraw => redraw = true,
+                Effect::Quit => quit = true,
+            }
+        }
+        effects = next;
+        rounds += 1;
+    }
+    (redraw, quit)
+}
+
+// ---- The reader threads
+
+/// Reads scancodes from `/kbd` and sends the bytes they give, until a read fails or the main
+/// thread has gone.
+fn keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut keys = Keymap::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        let typed = keys.feed_all(buffer.split_at(count).0);
+        if typed.len() > 0 {
+            match sender.send(Message::Keys(typed)) {
+                Ok(()) => {}
+                Err(_) => {
+                    let _rest = sender.close();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Reads packets from `/mouse` and sends the pointer events they give.
+fn mouse(device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut device = device;
+    let mut decoder = MouseDecoder::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut device, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        for &byte in buffer.split_at(count).0 {
+            match decoder.feed(byte) {
+                Some((x, y, click)) => match sender.send(Message::Pointer(x, y, click)) {
+                    Ok(()) => {}
+                    Err(_) => {
+                        let _rest = sender.close();
+                        return;
+                    }
+                },
+                None => {}
+            }
+        }
+    }
+}
+
+fn start_readers(kbd: File, device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let keys = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        keyboard(kbd, keys)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        mouse(device, sender)
+    });
+}
+
+/// The inputs of one message.
+fn inputs(message: Message, keys: &mut usize, clicks: &mut usize) -> Vec<Input> {
+    let mut out = Vec::new();
+    match message {
+        Message::Keys(bytes) => {
+            for &c in bytes.as_slice() {
+                out.push(Input::Key(c));
+                *keys = keys.wrapping_add(1);
+            }
+        }
+        Message::Pointer(x, y, click) => {
+            out.push(Input::Mouse(x, y, click));
+            if click {
+                *clicks = clicks.wrapping_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Runs the browser until `q` or until the readers have gone.
+fn serve(fb: u32, browser: &mut Browser, home: &[u8], store: &Store, receiver: &Receiver<Message>) -> u8
+    always io { ⊤ }
+{
+    let mut frame = match Surface::new(1024, 768, 0) {
+        Some(s) => s,
+        None => return 1,
+    };
+    let mut shown = Vec::new();
+    let mut keys = 0;
+    let mut clicks = 0;
+    if !show(fb, browser, &mut frame, &mut shown) {
+        say(b"browse: a write to /fb failed\n");
+        return 1;
+    }
+    say(frame_line(browser, keys, clicks).as_slice());
+    say(b"browse: ready\n");
+    loop {
+        let first = match receiver.recv() {
+            Some(m) => m,
+            None => {
+                say(b"browse: the readers stopped\n");
+                return 2;
+            }
+        };
+        let mut redraw = false;
+        let mut quit = false;
+        let mut batch = inputs(first, &mut keys, &mut clicks);
+        loop {
+            for input in batch {
+                if !quit {
+                    let (r, q) = handle(browser, input, home, store);
+                    redraw = redraw || r;
+                    quit = quit || q;
+                }
+            }
+            batch = match receiver.try_recv() {
+                Some(m) => inputs(m, &mut keys, &mut clicks),
+                None => break,
+            };
+        }
+        if quit {
+            say(b"browse: bye\n");
+            return 0;
+        }
+        if redraw {
+            if !show(fb, browser, &mut frame, &mut shown) {
+                say(b"browse: a write to /fb failed\n");
+                return 1;
+            }
+            say(frame_line(browser, keys, clicks).as_slice());
+        }
+    }
+}
+
+/// Opens the devices, fills the store, and runs the browser.
+fn run() -> u8
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, b"/fb\0", READ_WRITE, 0);
+    if answer < 0 || answer > 0xffff {
+        say(b"browse: no /fb (this runs on the nucleus with -vga std)\n");
+        return 1;
+    }
+    let fb = answer as u32;
+    let kbd = match File::open("/kbd") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"browse: no /kbd\n");
+            return 1;
+        }
+    };
+    let device = match File::open("/mouse") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"browse: no /mouse\n");
+            return 1;
+        }
+    };
+    let mut store = Store::new();
+    let notes = store.put(NOTES);
+    let poem = store.put(POEM);
+    let hidden = store.put(HIDDEN);
+    let mut home = copy(HOME_TOP);
+    store_link(&mut home, &notes, b"Notes, kept in the object store");
+    store_link(&mut home, &poem, b"A short poem, also in the store");
+    push_all(&mut home, HOME_BOTTOM);
+    let mut name = Vec::new();
+    push_all(&mut name, b"browse: hidden object store:");
+    push_hex(&mut name, &hidden);
+    push_all(&mut name, b"\n");
+    say(name.as_slice());
+    let mut browser = Browser::new(copy(b"about:home"), copy(home.as_slice()));
+    let (sender, receiver) = channel::<Message>(16);
+    start_readers(kbd, device, sender);
+    let status = serve(fb, &mut browser, home.as_slice(), &store, &receiver);
+    let _rest = receiver.close();
+    status
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    run()
+}

@@ -104,3 +104,9 @@ build/stack.elf: $(shell find system/stack system/net system/tcp system/chan -ty
 	timeout 1800 tools/rbuild build //stack/... //net //tcp
 	timeout 300 tools/rbuild fetch //stack/demo:demo $@
 test: build/stack.elf
+# The browser (system/browse/demo): /fb, /kbd and /mouse, driven over QMP by its session script.
+build/browse.elf: $(shell find system/browse system/doc system/gfx system/term system/store system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //browse/...
+	timeout 300 tools/rbuild fetch //browse/demo:demo $@
+test: build/browse.elf
