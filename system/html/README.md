@@ -130,3 +130,14 @@ the input.
   is not proved.
 - That link labels are the text of their link. Labels are excluded from `text`, and `links`
   speaks only of targets.
+- Wave 12 ("rich", `docs/STAGE5.md`) is **not done** for this crate. The converter still writes
+  links as link lines and drops b/strong/i/em/code, the block elements (h1..h6, lists,
+  blockquote, hr, dl, tables, img) and the page title as before; doc's inline mark-up bytes in
+  page text (`\ * _ ` [ ]`) are not escaped, so doc may read them as mark-up. The planned design:
+  builder words become marked words (bytes < 256; marks 256 `*`, 257 `_`, 258 `` ` ``, 259 `]`,
+  260 `[`, 261 the space after a target, 512 + b a target byte), marks put lazily in front of the
+  next byte of the page (so no span is empty and styles never cross a block), special bytes
+  escaped by `render`, `]` added to the bytes `pct` encodes; the text theorem read through
+  doc's `(inline [] t).raw`, and `LinkFrom` over `(inline [] t).links` for text blocks. The
+  proof's core is a simulation of doc's `ink_step` over `render` by a four-state automaton
+  (outside a link, reading a target, just after a target, inside a label).
