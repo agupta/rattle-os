@@ -106,6 +106,12 @@ build/pngdemo.elf: $(shell find system/png system/flate system/gfx -type f)
 	timeout 1800 tools/rbuild build //png/... //flate/...
 	timeout 300 tools/rbuild fetch //png/demo:demo $@
 test: build/pngdemo.elf
+# The JPEG demo (system/jpeg/demo): JPEG files from /disk on /fb, checked by screendump.
+build/jpegdemo.elf: $(shell find system/jpeg system/gfx -type f -not -path '*/__pycache__/*')
+	mkdir -p build
+	timeout 1800 tools/rbuild build //jpeg/...
+	timeout 300 tools/rbuild fetch //jpeg/demo:demo $@
+test: build/jpegdemo.elf
 # The IP host (system/stack and its demo): tests/stack.py serves HTTP to it on the host.
 build/stack.elf: $(shell find system/stack system/net system/tcp system/chan -type f)
 	mkdir -p build

@@ -1,0 +1,985 @@
+//! Decoding a JPEG file into an `Image`, proved equal to `specs.decode` (specs/Jpeg.antt): the
+//! segments before the scan, the frame and scan headers, the entropy-coded data split at its
+//! restart markers, the blocks, the inverse DCT (`idct`), the samples and the pixels.
+
+use crate::{Ac, Dec, Ecs, Frame, Hdr, Image};
+use crate::huffman::{at, at2, bits, hdecode};
+use crate::idct::idct;
+
+ghost { from native.List use get_or };
+
+// ---- Arithmetic
+
+/// a - c, 0 if c > a (ℕ's subtraction).
+fn monus(a: usize, c: usize) -> usize
+    ensures { result ≡ a - c }
+{
+    if a >= c { a - c } else { 0 }
+}
+
+/// A product of two numbers up to 2^16 (its bound, for the sums it goes into).
+fn mul16(a: usize, c: usize) -> usize
+    requires { a ≤ 65536 } requires { c ≤ 65536 }
+    ensures value { result ≡ a * c }
+    ensures small { result ≤ 4294967296 }
+{
+    a * c
+}
+
+/// A product of a number up to 2^32 and one up to 2^16.
+fn mul32(a: usize, c: usize) -> usize
+    requires { a ≤ 4294967296 } requires { c ≤ 65536 }
+    ensures value { result ≡ a * c }
+    ensures small { result ≤ 281474976710656 }
+{
+    a * c
+}
+
+/// A quotient (its bound, for the sums it goes into).
+fn div(a: usize, d: usize) -> usize
+    requires { 1 ≤ d }
+    ensures value { result ≡ a / d }
+    ensures small { result ≤ a }
+{
+    a / d
+}
+
+/// A product of a number up to 2^34 and one up to 16.
+fn mul34(a: usize, c: usize) -> usize
+    requires { a ≤ 17179869184 } requires { c ≤ 16 }
+    ensures value { result ≡ a * c }
+    ensures small { result ≤ 274877906944 }
+{
+    a * c
+}
+
+/// 2^t.
+fn pow2(t: usize) -> usize
+    requires { t ≤ 16 }
+    ensures value { result ≡ 2 ^ t }
+    ensures small { result ≤ 65536 }
+{
+    1 << t
+}
+
+/// EXTEND(V, T) (`specs.extend`, F.2.2.1).
+fn extend(v: usize, t: usize) -> i32
+    requires { t ≤ 11 } requires { v < 2 ^ t }
+    ensures value { result ≡ specs.extend v t }
+    ensures small { specs.Bound 2048 result }
+    ensures short { t ≤ 10 → specs.Bound 1024 result }
+{
+    if v < pow2(monus(t, 1)) {
+        v as i32 - (pow2(t) - 1) as i32
+    } else {
+        v as i32
+    }
+}
+
+/// The big-endian 16-bit number at byte a + c (`specs.be16`).
+fn be16(b: &[u8], a: usize, c: usize) -> usize
+    requires { c < 1024 }
+    ensures value { result ≡ specs.be16 b.now (a + c) }
+    ensures small { result < 65536 }
+{
+    at2(b, a, c) * 256 + at2(b, a, c + 1)
+}
+
+// ---- Markers and segments
+
+/// One quantisation table of a DQT segment (`specs.dqt_step`).
+fn dqt_step(b: &[u8], e: usize, w: Hdr) -> Option<(bool, Hdr)>
+    requires { w.pos ≤ e } requires { e ≤ length b.now }
+    ensures value { result ≡ specs.dqt_step b.now e w }
+    ensures kept { (r : _) → result ≡ Some r → (w.pos ≤ r.1.pos) × (r.1.pos ≤ e) }
+{
+    if w.pos == e {
+        return Some((true, w));
+    }
+    let t = at(b, w.pos);
+    if t < 4 && w.pos + 65 <= e {
+        let Hdr { pos, mut q, h, jfif, adobe, frame, ri } = w;
+        q[t] = pos + 1;
+        return Some((false, Hdr { pos: pos + 65, q, h, jfif, adobe, frame, ri }));
+    }
+    None
+}
+
+/// The tables of a DQT segment (`run (specs.dqt_step b e)`).
+fn dqt(b: &[u8], e: usize, w: Hdr) -> Option<Hdr>
+    requires { w.pos ≤ e } requires { e ≤ length b.now }
+    ensures value { result ≡ specs.run (specs.dqt_step b.now e) (length b.now + 1) w }
+    ensures kept { (r : _) → result ≡ Some r → r.pos ≤ e }
+{
+    let mut f = b.len() + 1;
+    let mut cur = w;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match dqt_step(b, e, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The number of codes in the table whose BITS start at byte o (`specs.total`).
+fn total(b: &[u8], o: usize) -> usize
+    ensures value { result ≡ specs.total b.now o }
+    ensures small { result ≤ 4080 }
+{
+    let mut t: usize = 0;
+    let mut l: usize = 0;
+    while l < 16 {
+        t = t + at2(b, o, l);
+        l += 1;
+    }
+    t
+}
+
+/// Kraft's sum of the table, in units of 2^-16 (`specs.kraft_upto b o 16`).
+fn kraft(b: &[u8], o: usize) -> usize
+    ensures value { result ≡ specs.kraft_upto b.now o 16 }
+{
+    let mut k: usize = 0;
+    let mut l: usize = 0;
+    while l < 16 {
+        k = 2 * k + at2(b, o, l);
+        l += 1;
+    }
+    k
+}
+
+/// One Huffman table of a DHT segment (`specs.dht_step`).
+fn dht_step(b: &[u8], e: usize, w: Hdr) -> Option<(bool, Hdr)>
+    requires { w.pos ≤ e } requires { e ≤ length b.now }
+    ensures value { result ≡ specs.dht_step b.now e w }
+    ensures kept { (r : _) → result ≡ Some r → (w.pos ≤ r.1.pos) × (r.1.pos ≤ e) }
+{
+    if w.pos == e {
+        return Some((true, w));
+    }
+    let t = at(b, w.pos);
+    if t / 16 < 2 && t % 16 < 4 && w.pos + 17 <= e && total(b, w.pos + 1) <= 256 && kraft(b, w.pos + 1) <= 65536
+        && w.pos + 17 + total(b, w.pos + 1) <= e
+    {
+        let n = total(b, w.pos + 1);
+        let Hdr { pos, q, mut h, jfif, adobe, frame, ri } = w;
+        h[t / 16 * 4 + t % 16] = pos + 1;
+        return Some((false, Hdr { pos: pos + 17 + n, q, h, jfif, adobe, frame, ri }));
+    }
+    None
+}
+
+/// The tables of a DHT segment (`run (specs.dht_step b e)`).
+fn dht(b: &[u8], e: usize, w: Hdr) -> Option<Hdr>
+    requires { w.pos ≤ e } requires { e ≤ length b.now }
+    ensures value { result ≡ specs.run (specs.dht_step b.now e) (length b.now + 1) w }
+    ensures kept { (r : _) → result ≡ Some r → r.pos ≤ e }
+{
+    let mut f = b.len() + 1;
+    let mut cur = w;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match dht_step(b, e, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A JFIF APP0 segment (`specs.is_jfif`).
+fn is_jfif(b: &[u8], s: usize, e: usize) -> bool
+    requires { s ≤ e } requires { e ≤ length b.now }
+    ensures { result ≡ specs.is_jfif b.now s e }
+{
+    s + 5 <= e && at(b, s) == 74 && at2(b, s, 1) == 70 && at2(b, s, 2) == 73 && at2(b, s, 3) == 70 && at2(b, s, 4) == 0
+}
+
+/// An Adobe APP14 segment's transform flag, plus 1 (`specs.adobe_of`).
+fn adobe_of(b: &[u8], s: usize, e: usize, a: usize) -> usize
+    requires { s ≤ e } requires { e ≤ length b.now }
+    ensures { result ≡ specs.adobe_of b.now s e a }
+{
+    if s + 12 <= e && at(b, s) == 65 && at2(b, s, 1) == 100 && at2(b, s, 2) == 111 && at2(b, s, 3) == 98
+        && at2(b, s, 4) == 101
+    {
+        1 + at2(b, s, 11)
+    } else {
+        a
+    }
+}
+
+/// The walk at another byte.
+fn moved(w: Hdr, p: usize) -> Hdr
+    ensures { result ≡ record w { pos = p } }
+{
+    let Hdr { pos: _, q, h, jfif, adobe, frame, ri } = w;
+    Hdr { pos: p, q, h, jfif, adobe, frame, ri }
+}
+
+/// What the segment with marker m does (`specs.segment`).
+fn segment(m: usize, b: &[u8], s: usize, e: usize, w: Hdr) -> Option<(bool, Hdr)>
+    requires { s ≤ e } requires { e ≤ length b.now }
+    ensures value { result ≡ specs.segment m b.now s e w }
+    ensures kept { (r : _) → result ≡ Some r → r.1.pos ≤ length b.now }
+{
+    if m == 218 {
+        return Some((true, moved(w, s)));
+    }
+    if m == 219 {
+        return match dqt(b, e, moved(w, s)) {
+            None => None,
+            Some(x) => Some((false, x)),
+        };
+    }
+    if m == 196 {
+        return match dht(b, e, moved(w, s)) {
+            None => None,
+            Some(x) => Some((false, x)),
+        };
+    }
+    if (m == 192 || m == 193) && w.frame == 0 {
+        let Hdr { pos: _, q, h, jfif, adobe, frame: _, ri } = w;
+        return Some((false, Hdr { pos: e, q, h, jfif, adobe, frame: s, ri }));
+    }
+    if m == 221 && e - s == 2 {
+        let r = be16(b, s, 0);
+        let Hdr { pos: _, q, h, jfif, adobe, frame, ri: _ } = w;
+        return Some((false, Hdr { pos: e, q, h, jfif, adobe, frame, ri: r }));
+    }
+    if m == 224 {
+        let j = is_jfif(b, s, e);
+        let Hdr { pos: _, q, h, jfif, adobe, frame, ri } = w;
+        return Some((false, Hdr { pos: e, q, h, jfif: jfif || j, adobe, frame, ri }));
+    }
+    if m == 238 {
+        let Hdr { pos: _, q, h, jfif, adobe, frame, ri } = w;
+        let a = adobe_of(b, s, e, adobe);
+        return Some((false, Hdr { pos: e, q, h, jfif, adobe: a, frame, ri }));
+    }
+    if (225 <= m && m <= 239) || m == 254 {
+        return Some((false, moved(w, e)));
+    }
+    None
+}
+
+/// One marker or fill byte (`specs.seg_step`).
+fn seg_step(b: &[u8], w: Hdr) -> Option<(bool, Hdr)>
+    requires { w.pos ≤ length b.now }
+    ensures value { result ≡ specs.seg_step b.now w }
+    ensures kept { (r : _) → result ≡ Some r → r.1.pos ≤ length b.now }
+{
+    let p = w.pos;
+    if !(at(b, p) == 255 && p + 2 <= b.len()) {
+        return None;
+    }
+    if at(b, p + 1) == 255 {
+        return Some((false, moved(w, p + 1)));
+    }
+    if p + 4 <= b.len() && 2 <= be16(b, p, 2) && p + 2 + be16(b, p, 2) <= b.len() {
+        let n = be16(b, p, 2);
+        return segment(at(b, p + 1), b, p + 4, p + 2 + n, w);
+    }
+    None
+}
+
+/// SOI and the segments up to SOS (`specs.header`).
+fn header(b: &[u8]) -> Option<Hdr>
+    ensures value { result ≡ specs.header b.now }
+    ensures kept { (r : _) → result ≡ Some r → r.pos ≤ length b.now }
+{
+    if !(at(b, 0) == 255 && at(b, 1) == 216) {
+        return None;
+    }
+    let mut f = b.len() + 1;
+    let mut cur = Hdr { pos: 2, q: [0, 0, 0, 0], h: [0, 0, 0, 0, 0, 0, 0, 0], jfif: false, adobe: 0, frame: 0, ri: 0 };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match seg_step(b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+// ---- The frame and the scan
+
+/// Component i's checks (`specs.comp_ok`).
+fn comp_ok(b: &[u8], w: &Hdr, i: usize) -> bool
+    requires { i < 3 }
+    ensures value { result ≡ specs.comp_ok b.now w.now i }
+    ensures sized {
+        result ≡ true → specs.Factor (specs.hs b.now w.now.frame i) × specs.Factor (specs.vs b.now w.now.frame i)
+    }
+{
+    let hv = at2(b, w.frame, 7 + 3 * i);
+    let t = at2(b, w.frame, 8 + 3 * i);
+    let sel = at2(b, w.pos, 2 + 2 * i);
+    if !(hv / 16 == 1 || hv / 16 == 2) {
+        return false;
+    }
+    if !(hv % 16 == 1 || hv % 16 == 2) {
+        return false;
+    }
+    t < 4 && w.q[t] != 0 && at2(b, w.pos, 1 + 2 * i) == at2(b, w.frame, 6 + 3 * i)
+        && sel / 16 < 4 && w.h[sel / 16] != 0 && sel % 16 < 4 && w.h[4 + sel % 16] != 0
+}
+
+/// What is decoded here (`specs.frame_ok`).
+fn frame_ok(lim: usize, b: &[u8], w: &Hdr) -> bool
+    ensures value { result ≡ specs.frame_ok lim b.now w.now }
+    ensures sized { result ≡ true → specs.Geom lim b.now w.now }
+{
+    if w.frame == 0 || at(b, w.frame) != 8 {
+        return false;
+    }
+    let y = be16(b, w.frame, 1);
+    let x = be16(b, w.frame, 3);
+    if y < 1 || y > 16384 || x < 1 || x > 16384 {
+        return false;
+    }
+    if mul16(x, y) > lim {
+        return false;
+    }
+    let n = at2(b, w.frame, 5);
+    if !(n == 1 || n == 3) {
+        return false;
+    }
+    if be16(b, monus(w.frame, 2), 0) != 8 + 3 * n {
+        return false;
+    }
+    if at(b, w.pos) != n || be16(b, monus(w.pos, 2), 0) != 6 + 2 * n {
+        return false;
+    }
+    if !comp_ok(b, w, 0) {
+        return false;
+    }
+    if n != 1 {
+        if !comp_ok(b, w, 1) || !comp_ok(b, w, 2) {
+            return false;
+        }
+        let c0 = at2(b, w.frame, 6);
+        let c1 = at2(b, w.frame, 9);
+        let c2 = at2(b, w.frame, 12);
+        if c0 == c1 || c0 == c2 || c1 == c2 {
+            return false;
+        }
+        let h0 = at2(b, w.frame, 7) / 16;
+        let v0 = at2(b, w.frame, 7) % 16;
+        let h1 = at2(b, w.frame, 10) / 16;
+        let v1 = at2(b, w.frame, 10) % 16;
+        let h2 = at2(b, w.frame, 13) / 16;
+        let v2 = at2(b, w.frame, 13) % 16;
+        if mul16(h0, v0) + mul16(h1, v1) + mul16(h2, v2) > 10 {
+            return false;
+        }
+    }
+    at2(b, w.pos, 1 + 2 * n) == 0 && at2(b, w.pos, 2 + 2 * n) == 63 && at2(b, w.pos, 3 + 2 * n) == 0
+}
+
+/// The largest of three numbers (`specs.max3`).
+fn max3(x: usize, y: usize, z: usize) -> usize
+    ensures value { result ≡ specs.max3 x y z }
+    ensures small { specs.Factor x → specs.Factor y → specs.Factor z → specs.Factor result }
+{
+    let m = if y >= z { y } else { z };
+    if x >= m { x } else { m }
+}
+
+/// The product of two sampling factors.
+fn prod(h: usize, v: usize) -> usize
+    requires { specs.Factor h } requires { specs.Factor v }
+    ensures value { result ≡ h * v }
+    ensures small { result ≤ 4 }
+{
+    if h == 1 { v } else { 2 * v }
+}
+
+/// MCUs across x samples, with the largest sampling factor m: ceil(x / 8m).
+fn mcu_count(x: usize, m: usize) -> usize
+    requires { x ≤ 16384 } requires { specs.Factor m }
+    ensures value { result ≡ (x + 8 * m - 1) / (8 * m) }
+    ensures small { result ≤ 2048 }
+{
+    if m == 1 { (x + 7) / 8 } else { (x + 15) / 16 }
+}
+
+/// The table positions of quantisation table t, DC table s / 16 and AC table s % 16.
+fn qpos(w: &Hdr, t: usize) -> usize
+    ensures { result ≡ get_or w.now.q t 0 }
+{
+    if t < 4 { w.q[t] } else { 0 }
+}
+
+fn dcpos(w: &Hdr, s: usize) -> usize
+    ensures { result ≡ get_or w.now.h (s / 16) 0 }
+{
+    if s / 16 < 8 { w.h[s / 16] } else { 0 }
+}
+
+fn acpos(w: &Hdr, s: usize) -> usize
+    ensures { result ≡ get_or w.now.h (4 + s % 16) 0 }
+{
+    if s % 16 < 4 { w.h[4 + s % 16] } else { 0 }
+}
+
+/// The frame's geometry (`specs.frame_of`).
+fn frame_of(lim: usize, b: &[u8], w: &Hdr) -> Frame
+    requires { specs.Geom lim b.now w.now }
+    ensures { result ≡ specs.frame_of b.now w.now }
+{
+    let height = be16(b, w.frame, 1);
+    let width = be16(b, w.frame, 3);
+    if at2(b, w.frame, 5) == 1 {
+        let q0 = qpos(w, at2(b, w.frame, 8));
+        let d0 = dcpos(w, at2(b, w.pos, 2));
+        let a0 = acpos(w, at2(b, w.pos, 2));
+        return Frame {
+            width, height, nf: 1, hmax: 1, vmax: 1, mcux: (width + 7) / 8, mcuy: (height + 7) / 8, bpm: 1, ri: w.ri,
+            rgb: false, h: [1, 1, 1], v: [1, 1, 1], off: [0, 1, 1], q: [q0, 0, 0], dc: [d0, 0, 0], ac: [a0, 0, 0],
+        };
+    }
+    frame3(lim, b, w, width, height)
+}
+
+/// The geometry of a frame of three components.
+fn frame3(lim: usize, b: &[u8], w: &Hdr, width: usize, height: usize) -> Frame
+    requires { specs.Geom lim b.now w.now } requires { specs.nf b.now w.now ≢ 1 }
+    requires { width ≡ specs.be16 b.now (w.now.frame + 3) } requires { height ≡ specs.be16 b.now (w.now.frame + 1) }
+    ensures { result ≡ specs.frame_of b.now w.now }
+{
+    let h0 = at2(b, w.frame, 7) / 16;
+    let v0 = at2(b, w.frame, 7) % 16;
+    let h1 = at2(b, w.frame, 10) / 16;
+    let v1 = at2(b, w.frame, 10) % 16;
+    let h2 = at2(b, w.frame, 13) / 16;
+    let v2 = at2(b, w.frame, 13) % 16;
+    let hmax = max3(h0, h1, h2);
+    let vmax = max3(v0, v1, v2);
+    let s0 = at2(b, w.pos, 2);
+    let s1 = at2(b, w.pos, 4);
+    let s2 = at2(b, w.pos, 6);
+    let q = [qpos(w, at2(b, w.frame, 8)), qpos(w, at2(b, w.frame, 11)), qpos(w, at2(b, w.frame, 14))];
+    let dc = [dcpos(w, s0), dcpos(w, s1), dcpos(w, s2)];
+    let ac = [acpos(w, s0), acpos(w, s1), acpos(w, s2)];
+    let p0 = prod(h0, v0);
+    let p1 = prod(h1, v1);
+    let p2 = prod(h2, v2);
+    Frame {
+        width, height, nf: 3, hmax, vmax, mcux: mcu_count(width, hmax), mcuy: mcu_count(height, vmax),
+        bpm: p0 + p1 + p2, ri: w.ri, rgb: !w.jfif && w.adobe == 1,
+        h: [h0, h1, h2], v: [v0, v1, v2], off: [0, p0, p0 + p1], q, dc, ac,
+    }
+}
+
+/// MCUs and blocks of the frame (`specs.mcus`, `specs.blocks`).
+fn mcus(fr: &Frame) -> usize
+    ensures value { result ≡ specs.mcus fr.now }
+    ensures small { result ≤ 4294967296 }
+{
+    mul16(fr.mcux, fr.mcuy)
+}
+
+fn blocks(fr: &Frame) -> usize
+    ensures value { result ≡ specs.blocks fr.now }
+    ensures small { result ≤ 274877906944 }
+{
+    mul34(mcus(fr), fr.bpm)
+}
+
+/// The number of restart intervals (`specs.intervals`).
+fn intervals(fr: &Frame) -> usize
+    ensures value { result ≡ specs.intervals fr.now }
+    ensures small { result ≤ 8589934592 }
+{
+    if fr.ri == 0 { 1 } else { div(mcus(fr) + fr.ri - 1, fr.ri) }
+}
+
+// ---- The entropy-coded data
+
+/// One byte or marker of the scan's data (`specs.ecs_step`).
+fn ecs_step(b: &[u8], x: Ecs) -> Option<(bool, Ecs)>
+    requires { x.pos ≤ length b.now + 1024 } requires { x.rst < 8 }
+    ensures value { result ≡ specs.ecs_step b.now x }
+    ensures kept { (r : _) → result ≡ Some r → (r.1.pos ≤ length b.now + 1024) × (r.1.rst < 8) }
+{
+    if b.len() <= x.pos {
+        return None;
+    }
+    let c = b[x.pos];
+    if c != 255 {
+        let Ecs { pos, mut bytes, cuts, rst } = x;
+        bytes.push(c);
+        return Some((false, Ecs { pos: pos + 1, bytes, cuts, rst }));
+    }
+    if b.len() <= x.pos + 1 {
+        return None;
+    }
+    let m = b[x.pos + 1] as usize;
+    if m == 0 {
+        let Ecs { pos, mut bytes, cuts, rst } = x;
+        bytes.push(255);
+        return Some((false, Ecs { pos: pos + 2, bytes, cuts, rst }));
+    }
+    if m == 255 {
+        let Ecs { pos, bytes, cuts, rst } = x;
+        return Some((false, Ecs { pos: pos + 1, bytes, cuts, rst }));
+    }
+    let Ecs { pos, bytes, mut cuts, rst } = x;
+    cuts.push(bytes.len());
+    if m == 208 + rst {
+        return Some((false, Ecs { pos: pos + 2, bytes, cuts, rst: (rst + 1) % 8 }));
+    }
+    Some((true, Ecs { pos, bytes, cuts, rst }))
+}
+
+/// The scan's data, from byte p to the marker after it (`run (specs.ecs_step b)`).
+fn ecs(b: &[u8], p: usize) -> Option<Ecs>
+    requires { p ≤ length b.now + 1024 }
+    ensures value { result ≡ specs.run (specs.ecs_step b.now) (length b.now + 1) (specs.ecs0 p) }
+    ensures kept { (r : _) → result ≡ Some r → r.pos ≤ length b.now + 1024 }
+{
+    let mut f = b.len() + 1;
+    let mut cuts: Vec<usize> = Vec::new();
+    cuts.push(0);
+    let mut cur = Ecs { pos: p, bytes: Vec::new(), cuts, rst: 0 };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match ecs_step(b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+// ---- Decoding the blocks
+
+/// One step of a block's AC coefficients (`specs.ac_step`).
+fn ac_step(b: &[u8], o: usize, d: &[u8], e: u128, base: usize, s: Ac) -> Option<(bool, Ac)>
+    requires { s.pos ≤ e } requires { e ≤ 1180591620717411303424 }
+    requires { length s.coefs ≡ base + 64 } requires { s.k ≤ 64 }
+    ensures value { result ≡ specs.ac_step b.now o d.now e base s }
+    ensures kept {
+        (r : _) → result ≡ Some r → (r.1.pos ≤ e) × (length r.1.coefs ≡ base + 64) × (r.1.k ≤ 64)
+    }
+{
+    if s.k == 64 {
+        return Some((true, s));
+    }
+    let (rs, q) = match hdecode(b, o, d, e, s.pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    let r = rs / 16;
+    let z = rs % 16;
+    let Ac { k, pos: _, mut coefs } = s;
+    if z == 0 {
+        if r == 15 {
+            if k + 16 <= 64 {
+                return Some((false, Ac { k: k + 16, pos: q, coefs }));
+            }
+            return None;
+        }
+        return Some((true, Ac { k, pos: q, coefs }));
+    }
+    if k + r <= 63 && z <= 10 && q + z as u128 <= e {
+        let v = extend(bits(d, q, z), z);
+        coefs[base + k + r] = v as i16;
+        return Some((false, Ac { k: k + r + 1, pos: q + z as u128, coefs }));
+    }
+    None
+}
+
+/// A block's AC coefficients (`run (specs.ac_step …) 65`).
+fn acs(b: &[u8], o: usize, d: &[u8], e: u128, base: usize, s: Ac) -> Option<Ac>
+    requires { s.pos ≤ e } requires { e ≤ 1180591620717411303424 }
+    requires { length s.coefs ≡ base + 64 } requires { s.k ≤ 64 }
+    ensures value { result ≡ specs.run (specs.ac_step b.now o d.now e base) 65 s }
+    ensures kept { (r : _) → result ≡ Some r → (r.pos ≤ e) × (length r.coefs ≡ base + 64) }
+{
+    let mut f: usize = 65;
+    let mut cur = s;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match ac_step(b, o, d, e, base, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// Component c's DC and AC tables, and its DC prediction.
+fn dct(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures { result ≡ get_or fr.now.dc c 0 }
+{
+    if c == 0 { fr.dc[0] } else if c == 1 { fr.dc[1] } else { fr.dc[2] }
+}
+
+fn act(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures { result ≡ get_or fr.now.ac c 0 }
+{
+    if c == 0 { fr.ac[0] } else if c == 1 { fr.ac[1] } else { fr.ac[2] }
+}
+
+fn pred(p: &[i16; 3], c: usize) -> i32
+    requires { c < 3 }
+    ensures value { result ≡ get_or p.now c (pos 0) }
+    ensures small { specs.Bound 32768 result }
+{
+    if c == 0 { p[0] as i32 } else if c == 1 { p[1] as i32 } else { p[2] as i32 }
+}
+
+/// One block of component c (`specs.block`).
+fn block(b: &[u8], fr: &Frame, d: &[u8], e: u128, c: usize, st: Dec) -> Option<Dec>
+    requires { c < 3 } requires { st.pos ≤ 1180591620717411303424 } requires { e ≤ 1180591620717411303424 }
+    requires { length st.coefs ≡ 64 * st.n } requires { st.n < 274877906944 }
+    ensures value { result ≡ specs.block b.now fr.now d.now e c st }
+    ensures kept {
+        (r : _) → result ≡ Some r
+          → (r.pos ≤ 1180591620717411303424) × (length r.coefs ≡ 64 * r.n) × (r.n ≡ st.n + 1)
+    }
+{
+    let (t, q) = match hdecode(b, dct(fr, c), d, e, st.pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    if !(t <= 11 && q + t as u128 <= e) {
+        return None;
+    }
+    let v = pred(&st.preds, c) + extend(bits(d, q, t), t);
+    if !(v >= -32768 && v <= 32767) {
+        return None;
+    }
+    let Dec { n, pos: _, mut preds, mut coefs } = st;
+    coefs.push(v as i16);
+    coefs.extend_with_copies(0, 63);
+    let a = match acs(b, act(fr, c), d, e, 64 * n, Ac { k: 1, pos: q + t as u128, coefs }) {
+        None => return None,
+        Some(a) => a,
+    };
+    preds[c] = v as i16;
+    let Ac { k: _, pos, coefs } = a;
+    Some(Dec { n: n + 1, pos, preds, coefs })
+}
+
+/// Entry i of the cuts, 0 past the end.
+fn cut(cuts: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or cuts.now i 0 }
+{
+    if i < cuts.len() { cuts[i] } else { 0 }
+}
+
+/// Entry i + 1 of the cuts, 0 past the end.
+fn cut_next(cuts: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or cuts.now (i + 1) 0 }
+{
+    if i < cuts.len() && cuts.len() - i > 1 { cuts[i + 1] } else { 0 }
+}
+
+/// The restart interval of block n (`specs.interval_of`).
+fn interval_of(fr: &Frame, n: usize) -> usize
+    ensures { result ≡ specs.interval_of fr.now n }
+{
+    if fr.ri == 0 { 0 } else { n / fr.bpm / fr.ri }
+}
+
+/// The component of block slot s of an MCU (`specs.comp_of`).
+fn comp_of(fr: &Frame, s: usize) -> usize
+    ensures value { result ≡ specs.comp_of fr.now s }
+    ensures small { result < 3 }
+{
+    if s < fr.off[1] { 0 } else if s < fr.off[2] { 1 } else { 2 }
+}
+
+/// A restart, at the start of an interval (`specs.restart`).
+fn restart(fr: &Frame, cuts: &[usize], st: Dec) -> Dec
+    ensures value { result ≡ specs.restart fr.now cuts.now st }
+    ensures kept { (result.n ≡ st.n) × (result.coefs ≡ st.coefs) × ((result.pos ≡ st.pos) ⊎ (result.pos < 147573952589676412928)) }
+{
+    if st.n % fr.bpm == 0 && 0 < fr.ri && st.n / fr.bpm % fr.ri == 0 {
+        let p = 8 * cut(cuts, interval_of(fr, st.n)) as u128;
+        let Dec { n, pos: _, preds: _, coefs } = st;
+        return Dec { n, pos: p, preds: [0, 0, 0], coefs };
+    }
+    st
+}
+
+/// One block, or the end (`specs.blk_step`).
+fn blk_step(b: &[u8], fr: &Frame, d: &[u8], cuts: &[usize], st: Dec) -> Option<(bool, Dec)>
+    requires { st.pos ≤ 1180591620717411303424 } requires { length st.coefs ≡ 64 * st.n }
+    requires { st.n ≤ specs.blocks fr.now }
+    ensures value { result ≡ specs.blk_step b.now fr.now d.now cuts.now st }
+    ensures kept {
+        (r : _) → result ≡ Some r
+          → (r.1.pos ≤ 1180591620717411303424) × (length r.1.coefs ≡ 64 * r.1.n) × (r.1.n ≤ specs.blocks fr.now)
+    }
+{
+    if st.n == blocks(fr) {
+        return Some((true, st));
+    }
+    let e = 8 * cut_next(cuts, interval_of(fr, st.n)) as u128;
+    let c = comp_of(fr, st.n % fr.bpm);
+    match block(b, fr, d, e, c, restart(fr, cuts, st)) {
+        None => None,
+        Some(s) => Some((false, s)),
+    }
+}
+
+/// Every block (`run (specs.blk_step …)`).
+fn blks(b: &[u8], fr: &Frame, d: &[u8], cuts: &[usize]) -> Option<Dec>
+    ensures value { result ≡ specs.run (specs.blk_step b.now fr.now d.now cuts.now) (specs.blocks fr.now + 1) specs.dec0 }
+{
+    let mut f = blocks(fr) + 1;
+    let mut cur = Dec { n: 0, pos: 0, preds: [0, 0, 0], coefs: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match blk_step(b, fr, d, cuts, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+// ---- Samples and pixels
+
+/// Component c's sampling factors (with their bounds).
+fn hf(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures value { result ≡ get_or fr.now.h c 0 }
+    ensures small { (1 ≤ result) × (result ≤ 2) }
+{
+    if c == 0 { fr.h[0] } else if c == 1 { fr.h[1] } else { fr.h[2] }
+}
+
+fn vf(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures value { result ≡ get_or fr.now.v c 0 }
+    ensures small { (1 ≤ result) × (result ≤ 2) }
+{
+    if c == 0 { fr.v[0] } else if c == 1 { fr.v[1] } else { fr.v[2] }
+}
+
+fn qt(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures { result ≡ get_or fr.now.q c 0 }
+{
+    if c == 0 { fr.q[0] } else if c == 1 { fr.q[1] } else { fr.q[2] }
+}
+
+fn offset(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures value { result ≡ get_or fr.now.off c 0 }
+    ensures small { result ≤ 12 }
+{
+    if c == 0 { fr.off[0] } else if c == 1 { fr.off[1] } else { fr.off[2] }
+}
+
+/// Component c's blocks across and down (`specs.bw`, `specs.bh`).
+fn bw(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures value { result ≡ specs.bw fr.now c }
+    ensures small { result ≤ 4096 }
+{
+    mul16(fr.mcux, hf(fr, c))
+}
+
+fn bh(fr: &Frame, c: usize) -> usize
+    requires { c < 3 }
+    ensures value { result ≡ specs.bh fr.now c }
+    ensures small { result ≤ 4096 }
+{
+    mul16(fr.mcuy, vf(fr, c))
+}
+
+/// The scan's index of component c's block (bx, by) (`specs.bindex`).
+fn bindex(fr: &Frame, c: usize, bx: usize, by: usize) -> usize
+    requires { c < 3 } requires { bx < 4096 } requires { by < 4096 }
+    ensures value { result ≡ specs.bindex fr.now c bx by }
+    ensures small { result ≤ 279172874272 }
+{
+    let h = hf(fr, c);
+    let v = vf(fr, c);
+    let r = mul16(div(by, v), fr.mcux) + bx / h;
+    mul34(r, fr.bpm) + offset(fr, c) + mul16(by % v, h) + bx % h
+}
+
+/// Component c's samples (`specs.plane`).
+fn plane(b: &[u8], fr: &Frame, cs: &[i16], c: usize) -> Vec<u8>
+    requires { c < 3 }
+    ensures { result ≡ specs.plane b.now fr.now cs.now c }
+{
+    let mut out: Vec<u8> = Vec::new();
+    let w = bw(fr, c);
+    let h = bh(fr, c);
+    let q = qt(fr, c);
+    let mut by: usize = 0;
+    while by < h {
+        let mut bx: usize = 0;
+        while bx < w {
+            idct(cs, 64 * bindex(fr, c, bx, by), b, q, &mut out);
+            bx += 1;
+        }
+        by += 1;
+    }
+    out
+}
+
+/// The sample of component c at pixel (x, y) (`specs.sample`).
+fn sample(fr: &Frame, pl: &[u8], c: usize, x: usize, y: usize) -> usize
+    requires { c < 3 } requires { x < 16384 } requires { y < 16384 }
+    ensures value { result ≡ specs.sample fr.now pl.now c x y }
+    ensures small { result < 256 }
+{
+    let sy = div(mul16(y, vf(fr, c)), fr.vmax);
+    let sx = div(mul16(x, hf(fr, c)), fr.hmax);
+    let i = (mul32(sy / 8, bw(fr, c)) + sx / 8) * 64 + sy % 8 * 8 + sx % 8;
+    at(pl, i)
+}
+
+/// 0xAARRGGBB, opaque (`specs.argb`).
+fn argb(r: usize, g: usize, b: usize) -> u32
+    requires { r < 256 } requires { g < 256 } requires { b < 256 }
+    ensures { result ≡ specs.argb r g b }
+{
+    (4278190080 + r * 65536 + g * 256 + b) as u32
+}
+
+/// v clamped to 0 ... 255 (`specs.clamp`).
+fn clamp(v: i32) -> usize
+    ensures value { result ≡ specs.clamp v }
+    ensures small { result < 256 }
+{
+    if v < 0 { 0 } else if v > 255 { 255 } else { v as usize }
+}
+
+/// YCbCr to RGB (`specs.ycc`).
+fn ycc(y: usize, cb: usize, cr: usize) -> u32
+    requires { y < 256 } requires { cb < 256 } requires { cr < 256 }
+    ensures { result ≡ specs.ycc y cb cr }
+{
+    let yy = y as i32;
+    let b1 = cb as i32 - 128;
+    let r1 = cr as i32 - 128;
+    let r = clamp(yy + ((r1 * 91881 + 32768) >> 16));
+    let g = clamp(yy + ((32768 - b1 * 22554 - r1 * 46802) >> 16));
+    let b = clamp(yy + ((b1 * 116130 + 32768) >> 16));
+    argb(r, g, b)
+}
+
+/// Pixel i (`specs.pixel`).
+fn pixel(fr: &Frame, p0: &[u8], p1: &[u8], p2: &[u8], i: usize) -> u32
+    requires { i < fr.now.width * fr.now.height }
+    ensures { result ≡ specs.pixel fr.now p0.now p1.now p2.now i }
+{
+    let x = i % fr.width;
+    let y = i / fr.width;
+    let s0 = sample(fr, p0, 0, x, y);
+    if fr.nf == 1 {
+        return argb(s0, s0, s0);
+    }
+    let s1 = sample(fr, p1, 1, x, y);
+    let s2 = sample(fr, p2, 2, x, y);
+    if fr.rgb { argb(s0, s1, s2) } else { ycc(s0, s1, s2) }
+}
+
+/// The pixels (`specs.pixels_upto … (width · height)`).
+fn pixels(fr: &Frame, p0: &[u8], p1: &[u8], p2: &[u8]) -> Vec<u32>
+    ensures value { result ≡ specs.pixels_upto fr.now p0.now p1.now p2.now (fr.now.width * fr.now.height) }
+    ensures long { length result ≡ fr.now.width * fr.now.height }
+{
+    let n = mul16(fr.width, fr.height);
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(pixel(fr, p0, p1, p2, i));
+        i += 1;
+    }
+    out
+}
+
+/// The image of JPEG file `b`, if it is a baseline (or extended sequential, Huffman-coded) JPEG
+/// with 8-bit samples, 1 or 3 components, sampling factors 1 or 2, a single scan, at most 16384
+/// pixels each way and at most `lim` pixels in all (`specs.decode`).
+pub fn decode(b: &[u8], lim: usize) -> Option<Image>
+    ensures value { result ≡ specs.decode lim b.now }
+    ensures sized {
+        (img : _) → result ≡ Some img
+          → (1 ≤ img.width) × (img.width ≤ 16384) × (1 ≤ img.height) × (img.height ≤ 16384)
+            × (img.width * img.height ≤ lim) × (length img.pixels ≡ img.width * img.height)
+    }
+{
+    let w = match header(b) {
+        None => return None,
+        Some(w) => w,
+    };
+    if !frame_ok(lim, b, &w) {
+        return None;
+    }
+    let fr = frame_of(lim, b, &w);
+    let n = at2(b, w.frame, 5);
+    let x = match ecs(b, w.pos + 4 + 2 * n) {
+        None => return None,
+        Some(x) => x,
+    };
+    if !(at2(b, x.pos, 1) == 217 && x.cuts.len() == intervals(&fr) + 1) {
+        return None;
+    }
+    let st = match blks(b, &fr, &x.bytes, &x.cuts) {
+        None => return None,
+        Some(st) => st,
+    };
+    let p0 = plane(b, &fr, &st.coefs, 0);
+    if fr.nf == 1 {
+        let none: Vec<u8> = Vec::new();
+        let px = pixels(&fr, &p0, &none, &none);
+        return Some(Image { width: fr.width, height: fr.height, pixels: px });
+    }
+    let p1 = plane(b, &fr, &st.coefs, 1);
+    let p2 = plane(b, &fr, &st.coefs, 2);
+    let px = pixels(&fr, &p0, &p1, &p2);
+    Some(Image { width: fr.width, height: fr.height, pixels: px })
+}
