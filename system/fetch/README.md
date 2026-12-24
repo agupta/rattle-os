@@ -8,6 +8,8 @@ The crate is the "fetch: name to bytes" item of `docs/STAGE5.md`, and the "https
 - connect, send `wire::write_request`, feed `wire::ResponseParser`;
 - finish when the response is complete or the peer closes;
 - follow up to 5 redirects (`Location`, by the same rules);
+- decode the body from its content coding (`Content-Encoding: gzip` or `deflate`, with `flate`;
+  the request says `Accept-Encoding: gzip, deflate`), added in wave 12;
 - stop at a body cap and at a tick deadline, both parameters.
 
 `Fetch` is pure: `Fetch::step` takes one event, steps the stack on the inputs that the spec machine
@@ -24,11 +26,11 @@ Builds and tests (run from the worktree root):
 
 ```
 tools/rbuild build //fetch/... //wire/... //stack/...  # the verdict: crate, tests, both demos
-tools/rbuild test //fetch:all                          # 13 unit tests
+tools/rbuild test //fetch:all                          # 16 unit tests
 make build/fetch.elf build/https.elf build/nucleus.elf # the demo binaries
-python3 tests/fetch.py                                 # the demo on QEMU: six URLs
+python3 tests/fetch.py                                 # the demo on QEMU: seven URLs
 python3 tests/fetch.py --lossy                         # the same, every 7th frame dropped
-python3 tests/https.py                                 # the https demo on QEMU: eleven URLs
+python3 tests/https.py                                 # the https demo on QEMU: twelve URLs
 ```
 
 `make test` runs the three QEMU tests, from `tests/all.sh`.
@@ -38,7 +40,7 @@ python3 tests/https.py                                 # the https demo on QEMU:
 The code is in `src/lib.rt` (types, `Fetch::new`, `Fetch::step`), `src/machine.rt` (the machine,
 one method per spec function) and `src/quad.rt` (dotted quads). The specs are in `specs/`:
 `Machine.antt` (the machine), `Props.antt` (what a step guarantees), `Run.antt` (how the stack is
-stepped) and `Quad.antt`. `Secure` is in `src/secure.rt` (its types `Core` and `Secure` in
+stepped), `Quad.antt` and `Decode.antt` (content codings; code in `src/decode.rt`). `Secure` is in `src/secure.rt` (its types `Core` and `Secure` in
 `src/lib.rt`), its specs in `specs/Secure.antt`.
 
 - **`Params { resolver, dns_port, cap, deadline, retry, tries, seed }`.**
@@ -72,7 +74,9 @@ stepped) and `Quad.antt`. `Secure` is in `src/secure.rt` (its types `Core` and `
   plain `Fetch`), `BadName`, `NoAddress`, `DnsTimeout`, `NoSlot`, `Refused`, `Reset`,
   `Http(HttpError)`, `BodyTooLarge`, `TooManyRedirects`, `Timeout`, `TlsFailed(alert)` (only from
   `Secure`: the alert the session sent or received; 80 if the session could not be made, reported
-  no authentication, or the server closed TCP without close_notify while the session was live).
+  no authentication, or the server closed TCP without close_notify while the session was live),
+  `BadEncoding` (wave 12: the body is not in the coding its `Content-Encoding` names, decodes to
+  more than the cap, or the coding is not `identity`, `gzip`, `x-gzip` or `deflate`).
 - **`Transport`** is `Plain` or `Tls`, chosen by the URL's scheme. The machine deals in HTTP bytes
   for both (`outgoing` and `incoming` are the identity); with `Tls`, `Secure` runs the session.
 - **`Fetch.tls`**: whether `https:` URLs may be fetched; `false` from `Fetch::new` (they fail with
@@ -91,6 +95,13 @@ stepped) and `Quad.antt`. `Secure` is in `src/secure.rt` (its types `Core` and `
   self.core.fetch`, the machine's transport), `Secure::phase(&self) -> u8` and
   `Secure::slot(&self) -> u8` (the machine's phase and connection slot, as `Fetch`'s; no
   clause beyond safety).
+- **`decode::decode_body(lim: usize, c: wire::Coding, b: &[u8]) -> Option<Vec<u8>>`** (wave 12):
+  the body `b` in content coding `c` decoded, at most `lim` bytes of output for a compression.
+  An empty body is itself in every coding; `Identity` is the body; `Gzip` is `flate::gzip` (one
+  member, CRC-32 and ISIZE checked); `Deflate` is `flate::zlib` (RFC 9110's `deflate` is the zlib
+  format), or, when the bytes are not a zlib stream, `flate::inflate` (raw DEFLATE, which some
+  servers send: a deviation accepted on purpose); `Unknown` is `None`. The coding comes from
+  `wire::content_coding` (`system/wire/README.md`).
 - **`quad::literal(&[u8]) -> Option<[u8; 4]>`**: four decimal parts of 1–3 digits, each at most
   255, separated by single dots.
 - **Not in `wire` before**: `ResponseParser::body_len` (added to `wire`, with
@@ -145,9 +156,10 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
     - On any other event, a is the host itself, read as a dotted quad (`ipv4_literal g.host ≡
       Some a`).
   - **`Write k r`**: k is the connection the fetch held, which was still opening, so this is the
-    only write. r is exactly `wire::write_request "GET" host path user_agent` for its host and
-    path, where `user_agent` (`specs/Machine.antt`) is the one header `User-Agent: rattle-os`, which
-    names the system (added in wave 7 with `system/desktop`).
+    only write. r is exactly `wire::write_request "GET" host path sent_headers` for its host and
+    path, where `sent_headers` (`specs/Props.antt`, written out there, not taken from the machine)
+    is `User-Agent: rattle-os`, which names the system (added in wave 7 with `system/desktop`),
+    then `Accept-Encoding: gzip, deflate` (added in wave 12: the codings `decode_body` decodes).
   - **`Shutdown k`**: only of the connection the fetch held.
   - **`Bind p`**: only the DNS port.
   - **`UdpSend sp ip dp q`**: from the DNS port, to port 53 of the resolver. q is exactly
@@ -166,12 +178,23 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
     any other event;
   - a connection is taken up only on the stack's `Opened(k)`, with `Got … []`.
 - **`answer`** (`got-answer`; from `machine-answer`). If `Got self.old D` holds for the fetch's
-  connection k and the step returns `Done(r)`, then:
-  - `wire::parse_http (D ++ data_for k ev) ≡ Ok r`;
-  - `length r.body ≤ cap`.
+  connection k and the step returns `Done(r)`, then `Decoded (parse_http (D ++ data_for k ev)) r
+  cap` (`specs/Props.antt`): `parse_http (D ++ data_for k ev) ≡ Ok q` for a response q, and
+  (`DecodedFrom q r cap`):
+  - `r.status ≡ q.status` and `r.headers ≡ q.headers` (the headers as sent, Content-Encoding
+    included);
+  - `decode_body cap (content_coding q.headers) q.body ≡ Some r.body`;
+  - `length q.body ≤ cap` (the body as sent, as before) and `length r.body ≤ cap` (decoded).
 
   So a response returned is `wire`'s spec parser on exactly the bytes delivered on its
-  connection, in order. By `wire`'s `cut-independence`, how they were cut makes no difference.
+  connection, in order, with its body decoded. By `wire`'s `cut-independence`, how they were cut
+  makes no difference. **Restated in wave 12**: the clause was `parse_http (…) ≡ Ok r` and
+  `length r.body ≤ cap`. That is now false for a compressed response (r's body is the decoded
+  one), so it became `Decoded`; for a response with no `Content-Encoding` (or `identity`) the old
+  statement follows: lemma `decoded-identity` gives `r ≡ q`, from `decode-identity`
+  (`decode_body lim Identity b ≡ Some b`). `decoded-ok` takes `Decoded` apart for users.
+  Nothing is weakened: the body as sent is still within the cap, and a body that does not decode
+  is never returned (`Failed BadEncoding`, from `done_status`).
 - **`status`** (`machine-status`):
   - a fetch that was over stays over, asks for nothing, and says `Over`;
   - otherwise the status is `Done` or `Failed` exactly when the fetch has just ended, and
@@ -184,6 +207,28 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
   - no other event changes the count.
 
   So a started fetch is over after at most `deadline` ticks.
+
+### Content codings (wave 12)
+
+- **The machine** (`specs/Machine.antt`): a response the fetch ends with goes through `done`,
+  whose status is `done_status cap r` (`unfoldable`, so the machine's other lemmas treat it as
+  one term): `Done` of r with the body `decode_body cap (content_coding r.headers) r.body`, or
+  `Failed BadEncoding` if that is `None`. The body as sent is first checked against the cap as
+  before (`conclude_with`). A redirect's own body is never decoded (it is dropped).
+- **`decode_body`** (`specs/Decode.antt`, `src/decode.rt`): clause `value`, `result ≡
+  specs.decode_body lim c b`; clause `limited`, `length b ≤ lim → result ≡ Some d → length d ≤
+  lim`. The spec writes the bound visibly (`within lim (gzip lim b)`: `Some d` only if `length d ≤
+  lim`), and the code calls `flate::gzip(b, lim)` with no check of its own: the proof that the
+  code equals the spec is flate's `limited` clause. So the limit on the decoded size comes from
+  flate; a mutation that makes `within` strict (`ltb`) fails `decode_body`'s `value` clause.
+- Lemmas (`lemmas/Decode.antt`, `lemmas/Machine.antt`): `decode-limited`, `decode-identity`,
+  `done-finished`, `done-answer`, `redirect-answer`, `conclude-with-answer`, `conclude-answer`,
+  `after-feed-answer`, `status-answer` (the last two answer `machine-answer`'s Data and Told
+  cases by hand: the added case split made `grind_qf` give up there), `decoded-identity`,
+  `decoded-ok`. `done-status-is` (unfolding `done_status`) is in the default tactic's ruleset,
+  so the code's `done_status` is proved by the tactic.
+- **`nav`**: its lemma `done-held` named the old `machine-answer` type in a `λ`; that one proof
+  line now names `Decoded` (its statement is unchanged), beside the new error's match arm.
 
 ### With the stack: the bytes are the peer's stream
 
@@ -232,10 +277,11 @@ clauses of `Fetch::step` are unchanged in meaning (`url`'s `HoldsUrl` is stronge
   session c with `Authenticated c.trust.anchors c.trust.now c.client`, c checks against
   exactly the anchors and time given to `new` (`Anchored`, and the `config` clause below), its
   server name `c.client.name` is the fetch's host, which is the host of its (final, after
-  redirects) URL, an `https:` URL (`UrlHost`); and `c.received ≡ D ++ E` with `parse_http D ≡ Ok
-  r` and `length r.body ≤ cap`. D is everything the session reported up to and including the
-  event on which the response completed; E is what it reported after that in the same step
-  (records that arrived in the same segment).
+  redirects) URL, an `https:` URL (`UrlHost`); and `c.received ≡ D ++ E` with `Decoded
+  (parse_http D) r cap` (restated in wave 12, as `answer`: it was `parse_http D ≡ Ok r` and
+  `length r.body ≤ cap`; the meaning is unchanged but for the decoding). D is everything the
+  session reported up to and including the event on which the response completed; E is what it
+  reported after that in the same step (records that arrived in the same segment).
 - **`request`**: transport `Tls` and phase RECEIVING → live and `Authed` (from `Bound`).
 - **`config`**: the anchors and the time do not change.
 - **`plain`**: if the transport is `Plain` before and after the event (an `http:` URL), the step
@@ -291,7 +337,16 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //fetch:all`, 13 tests):
+- **Unit tests** (`src/tests.rt`, `src/decode_tests.rt`, `tools/rbuild test //fetch:all`, 16
+  tests):
+  - content codings (`src/decode_tests.rt`, generated by `gen/gen_decode_tests.py` from Python's
+    gzip and zlib): `decode_body` on gzip, zlib and raw deflate, a gzip body under `deflate` and
+    the other way round, a bad CRC-32, `Unknown`, the limit at and one below the decoded size,
+    empty bodies; through the machine: gzip, `deflate` (zlib and raw), chunked with gzip, no
+    Content-Encoding (the gzip bytes are the body), the decoded size at and over the cap,
+    `br`, a broken body and two Content-Encoding headers (`BadEncoding`, with a `Shutdown`), an
+    empty 204 under `br`, a 302 under `br` (followed: its body is not decoded), and a gzip body
+    ended by the peer's close;
   - dotted quads, valid and invalid;
   - a literal URL: the `Connect`, outputs for other slots ignored, the exact request bytes, a
     response cut in three, then `Over`;
@@ -311,19 +366,22 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
     taken for one (`TlsFailed`); failures with no randomness left, an anchor that does not parse,
     and TCP closed by the server during the session (`TlsFailed(80)` each); bytes before the
     session starts are dropped; a redirect from `http:` to `https:` (transport `Tls`, port 443).
-- **QEMU** (`tests/fetch.py`, in `tests/all.sh`). The demo fetches six URLs from a Python server
+- **QEMU** (`tests/fetch.py`, in `tests/all.sh`). The demo fetches seven URLs from a Python server
   at 10.0.2.2:8091:
   - `/small` by address;
   - `/big` (40000 bytes) by name;
   - `/chunked` (5000 bytes in 700-byte chunks) by name;
   - `/redirect`, a 302 to `http://www.fetch.test:8091/small`;
   - `/missing`, a 404;
-  - `http://nowhere.fetch.test:8091/`, NXDOMAIN.
+  - `http://nowhere.fetch.test:8091/`, NXDOMAIN;
+  - `/gzip` by name: 30000 bytes of text sent with `Content-Encoding: gzip` (2128 bytes on the
+    wire); the demo prints the decoded length and hash.
 
   The script checks:
   - each status, body length and FNV-1a hash;
-  - that each of the 6 requests arrived exactly once, byte for byte as `write_request` writes it
-    (`GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n`, …);
+  - that each of the 7 requests arrived exactly once, byte for byte as `write_request` writes it
+    (`GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip,
+    deflate\r\n\r\n`, …);
   - that every DNS query was one well-formed A query, for the two test names only.
 - **DNS in the tests.** The card is always on a `dgram` netdev, relayed by the script to a
   user-network hub, as in `tests/stack.py --lossy`. The relay answers every UDP datagram to
@@ -344,7 +402,8 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   with close_notify); `http://10.0.2.2:8092/to-https` (a redirect to `https:`);
   `https://rsa.https.test:8443/to-http` (a redirect to `http:`); the RSA server as
   `wrong.https.test`, the expired leaf and the untrusted chain (each `TlsFailed(42)`,
-  bad_certificate, sent by the client); and `http://10.0.2.2:8092/small` as a baseline. The
+  bad_certificate, sent by the client); `http://10.0.2.2:8092/small` as a baseline; and
+  `https://rsa.https.test:8443/gzip` (20000 bytes decoded, sent gzipped over TLS). The
   script checks each line (status, length, FNV-1a), that each TLS server received exactly the
   expected decrypted requests (`GET /small HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n` twice,
   …) and that the three failing servers received none (their handshakes failed), the plain
@@ -420,12 +479,31 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
 - **Closing.** After `Done` the fetch shuts its side and forgets the connection. tcp has no 2MSL
   timer, so a connection we close first stays in TIME-WAIT for good, and `Stack` slots are freed
   only when `Ended`. So a stack can run at most 8 fetch connections (redirects count) before
-  `Connect` gives `Full` (`NoSlot`). The demo makes 6.
+  `Connect` gives `Full` (`NoSlot`). The demo makes 7.
 - **The demo's control logic** (the queue, when it stops) is not proved. Only its writes to
   `/net` are.
 - **Not implemented:** IPv6, AAAA records, DNS over TCP (a truncated answer is used as it is),
   more than one A record, and the URL forms `wire` refuses (userinfo, percent-encoding, a query
   without a path).
+
+**Content codings.**
+- Only `gzip` (and `x-gzip`), `deflate` and `identity`, one coding per response: a list
+  (`gzip, gzip`) or two Content-Encoding headers are `Unknown` and fail with `BadEncoding`, as
+  do `br`, `zstd` and `compress` (we do not ask for them). An empty body is accepted under any
+  coding.
+- `deflate` as a raw DEFLATE stream is accepted when the body is not a zlib stream (a common
+  deviation from RFC 9110); `flate::inflate` reads to the last block and ignores bytes after it,
+  so a raw stream with trailing garbage is accepted. gzip and zlib refuse trailing bytes.
+- Decoding happens once the whole body has arrived (no streaming), so memory holds the body as
+  sent and the decoded one (each at most the cap). flate decodes a bit at a time; the 30000-byte
+  page of `tests/fetch.py` takes about as long as an uncompressed fetch under QEMU, and larger
+  pages are not timed.
+- `BadEncoding` does not say whether the body was malformed or decoded to more than the cap:
+  flate gives `None` for both.
+- A response whose headers say `Content-Encoding: gzip` keeps them as sent although its body is
+  now decoded; a caller that serves it again must drop the header.
+- That the specs mean what RFC 9110 means is by reading and by the tests; flate's own list of
+  what is not established applies (`system/flate/README.md`), notably its fuel argument.
 
 **https (`Secure`).**
 - **What the authentication rests on.** `done` gives `trust`'s `Authenticated` for the URL's
@@ -499,6 +577,13 @@ restored. Changes to spec and code together test the theorems. A code-only chang
 | `Secure`: the raw TLS bytes go to the machine (`op`) instead of the session (`feed`) | fails | `step_core`, at the proof's shape (no `feed` clause); the lemma that would be needed, `pass-ok`, requires `dispatch ≡ 0`, and it is 1 here |
 | `Secure`: the session's application data dropped before the machine (`Data(slot, [])`), in `OneRel` and code, the proof patched to the new event | fails | `one-ok` (`Ready … (d ++ A)` for an event with no bytes: false, the parser would miss d) |
 | `Secure`: a machine write on a TLS connection without a live session passed on in clear | **passes** | not caught: no theorem describes the bytes written on a TLS connection (see "not established") |
+| (wave 12) `Accept-Encoding: gzip` instead of `gzip, deflate`, in the machine's spec and code | fails | `machine-inputs` (`InputOk`'s `sent_headers`) |
+| (wave 12) the response returned with its body as sent (`status_of r (Some b) = Done r`), in spec and code | fails | `status-of-answer` (`DecodedFrom`: the body must be `decode_body` of the body sent) |
+| (wave 12) no cap check of the body as sent at conclusion, in spec and code | fails | `conclude-with-answer` (a body over the cap is no longer refused); two other lemmas also hit their step limits |
+| (wave 12) `within` made strict (`ltb`) in `specs/Decode.antt` | fails | `decode_body` (`value`: flate may return exactly `lim` bytes) |
+| (wave 12) `decode_body`'s `limited` clause without its premise `length b ≤ lim` | fails | `decode_body` (an `identity` body is not bounded) |
+| (wave 12) code only: `deflate` drops a zlib result (`Some(_d) => None`) | fails | `deflate` (`value`) |
+| (wave 12) code only: `wire::content_coding` returns `Identity` for the one header found | fails | `wire`'s `content_coding` |
 
 A first version of the request mutation passed: `InputOk` then said `request f ≡ Some r`, using
 the machine's own `request`, which the mutation changed too. `InputOk` now names

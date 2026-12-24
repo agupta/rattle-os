@@ -17,7 +17,8 @@ page sent with no Content-Type that is sniffed as HTML; then https: a page over 
 with an RSA chain, a link on it that redirects to http:, an http: address that redirects to https:,
 an HTML page from a server with a P-256 chain, the RSA server under a name its certificate does not
 have, a server with an expired leaf and one whose chain leads to a root the browser does not trust
-(each an error page), and back three times (the secure mark comes back with its page); quit.
+(each an error page), and back three times (the secure mark comes back with its page); a page
+sent gzipped (Content-Encoding: gzip), shown decoded; quit.
 
 The TLS servers and their certificates are those of tests/https.py (made on the spot with openssl,
 TLS 1.3 servers on Python's ssl). The two test roots (RSA and P-256) are added to the browser's
@@ -36,7 +37,7 @@ from system/nav/src/pages.rt. The server's request log and the DNS queries are c
 
 The serial log is build/web.log. Exit status 0 on a pass.
 """
-import hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
+import gzip, hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
 from urllib.parse import urljoin, urldefrag, urlsplit
 
@@ -154,6 +155,12 @@ HTML_BARE = b"""
    <!doctype HTML><html><head><title>No type</title></head>
 <body><p>This page was sent with no Content-Type; its first bytes say it is HTML.</p></body></html>
 """
+GZ_DOC = b"""# A compressed page
+
+The server sent this page gzipped (Content-Encoding: gzip), as the browser's Accept-Encoding allows, and the browser decoded it.
+
+=> index.doc The start of the site
+"""
 
 PAGES = {
     "/index.doc": (b"200 OK", b"text/x-doc; charset=utf-8", INDEX, b""),
@@ -165,6 +172,7 @@ PAGES = {
     "/html/index.html": (b"200 OK", b"text/html; charset=UTF-8", HTML_INDEX, b""),
     "/html/sub/two.html": (b"200 OK", b"TEXT/HTML", HTML_TWO, b""),
     "/html/bare": (b"200 OK", None, HTML_BARE, b""),
+    "/gz.doc": (b"200 OK", b"text/x-doc", GZ_DOC, b"Content-Encoding: gzip\r\n"),
 }
 NOT_FOUND = (b"404 Not Found", b"text/x-doc", MISSING, b"")
 
@@ -231,6 +239,8 @@ class Server:
             if path != "/slow.doc":
                 status, ctype, body, extra = PAGES.get(path, NOT_FOUND)
                 typeline = b"" if ctype is None else b"Content-Type: %s\r\n" % ctype
+                if b"Content-Encoding: gzip" in extra:
+                    body = gzip.compress(body, mtime=0)   # the model shows the page decoded
                 conn.sendall(b"HTTP/1.1 %s\r\n%sContent-Length: %d\r\n%s\r\n"
                              % (status, typeline, len(body), extra) + body)
             while conn.recv(4096):
@@ -454,6 +464,8 @@ def session():
         ("dump", "o"),
         ("keys", ["b", "b", "b"]),
         ("dump", "p"),
+        ("keys", ["g"] + typed(SITE + "/gz.doc") + ["ret"]),
+        ("dump", "q"),
         ("keys", ["q"]),
     ]
 
@@ -512,13 +524,13 @@ def drive(lines, sock):
     return True
 
 
-REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n\r\n" % p for p in
+REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in
             [b"/index.doc", b"/about.doc", b"/sub/page.doc", b"/missing.doc", b"/slow.doc", b"/plain.txt",
              b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html", b"/html/bare",
-             b"/about.doc", b"/to-https"]]
+             b"/about.doc", b"/to-https", b"/gz.doc"]]
 TLS_REQUESTS = {
-    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc")],
-    8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\n\r\n"],
+    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc")],
+    8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
     8445: [],
     8446: [],
 }
@@ -530,7 +542,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefghijklmnop":
+    for name in "abcdefghijklmnopq":
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

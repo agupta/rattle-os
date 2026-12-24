@@ -19,11 +19,14 @@ rewrites the port in the TCP frames between the guest and the hub (PORTS below,
   /big       200, a 40000-byte body (more than the guest's receive window);
   /chunked   200, a chunked body of 5000 bytes in pieces;
   /redirect  302 to http://www.fetch.test:8091/small;
-  /missing   404 with a short body.
+  /missing   404 with a short body;
+  /gzip      200, Content-Encoding: gzip, 30000 bytes of text gzipped (the guest
+             asks with Accept-Encoding: gzip, deflate and prints the decoded body).
 
 The demo fetches http://10.0.2.2:8091/small, http://www.fetch.test:8091/big,
 http://www.fetch.test:8091/chunked, http://10.0.2.2:8091/redirect,
-http://10.0.2.2:8091/missing and http://nowhere.fetch.test:8091/, and prints a
+http://10.0.2.2:8091/missing, http://nowhere.fetch.test:8091/ and
+http://www.fetch.test:8091/gzip, and prints a
 line for each: status, body length and FNV-1a hash, or the error. The script
 checks each against what it served, that every request arrived exactly as
 `wire::write_request` writes it, and that every DNS query was an A query.
@@ -34,6 +37,7 @@ query may have to be asked again).
 The serial log is build/fetch.log (build/fetch_lossy.log with --lossy).
 Exit status 0 on a pass.
 """
+import gzip
 import os
 import socket
 import struct
@@ -56,6 +60,7 @@ SMALL_BODY = bytes((i * 7) % 251 for i in range(262))
 BIG_BODY = bytes((i * 13 + 5) % 256 for i in range(40000))
 CHUNKED_BODY = bytes((i * 3 + 1) % 256 for i in range(5000))
 MISSING_BODY = b"not found here\n"
+GZIP_TEXT = b"".join(b"line %05d of a page served gzipped\n" % i for i in range(30000 // 34 + 1))[:30000]
 
 
 def response(status, body, extra=b""):
@@ -77,6 +82,7 @@ PAGES = {
     "/chunked": chunked(CHUNKED_BODY, 700),
     "/redirect": response(b"302 Found", b"", b"Location: http://www.fetch.test:8091/small\r\n"),
     "/missing": response(b"404 Not Found", MISSING_BODY),
+    "/gzip": response(b"200 OK", gzip.compress(GZIP_TEXT, mtime=0), b"Content-Encoding: gzip\r\n"),
 }
 
 # Each URL the demo fetches, and what it should print: (status, body) or the error's name.
@@ -87,16 +93,15 @@ EXPECT = [
     ("http://10.0.2.2:8091/redirect", (200, SMALL_BODY)),
     ("http://10.0.2.2:8091/missing", (404, MISSING_BODY)),
     ("http://nowhere.fetch.test:8091/", "NoAddress"),
+    ("http://www.fetch.test:8091/gzip", (200, GZIP_TEXT)),
 ]
 
 # The requests the server must receive, each exactly once: wire::write_request's bytes.
 REQUESTS = [
-    b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
-    b"GET /big HTTP/1.1\r\nHost: www.fetch.test\r\nUser-Agent: rattle-os\r\n\r\n",
-    b"GET /chunked HTTP/1.1\r\nHost: www.fetch.test\r\nUser-Agent: rattle-os\r\n\r\n",
-    b"GET /redirect HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
-    b"GET /small HTTP/1.1\r\nHost: www.fetch.test\r\nUser-Agent: rattle-os\r\n\r\n",
-    b"GET /missing HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+    b"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % (p, h)
+    for p, h in [(b"/small", b"10.0.2.2"), (b"/big", b"www.fetch.test"), (b"/chunked", b"www.fetch.test"),
+                 (b"/redirect", b"10.0.2.2"), (b"/small", b"www.fetch.test"), (b"/missing", b"10.0.2.2"),
+                 (b"/gzip", b"www.fetch.test")]
 ]
 
 

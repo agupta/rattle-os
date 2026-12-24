@@ -19,14 +19,20 @@ from Rattle.stack.types use Opened, Full, Data, Udp
 from Rattle.stack.types use Status as Told
 from Rattle.wire.types use HttpResponse, HttpError
 from Rattle.fetch.types use Pending
-from Rattle.wire.specs.Response use start, feed, finish, parse_http, step
+from Rattle.wire.specs.Response use start, feed, finish, parse_http, step, complete
 from Rattle.fetch.specs.Machine use
     react, prepare, begin, conclude, conclude_with, redirect_to, shut, location, on_status, on_data, MAX_HOPS,
-    react_fail, OPENING, RECEIVING
+    react_fail, OPENING, RECEIVING, OVER, done, done_status, status_of, is_redirect, after_feed, holds, incoming
+from Rattle.fetch.types use Status, Transport, Plain, Tls
+from Rattle.wire.specs.Coding use content_coding
+from Rattle.fetch.specs.Decode use decode_body
+from Rattle.fetch.specs.Lemmas.Decode use decode-limited, decode-identity
+from Rattle.wire.types use Identity
 from Rattle.net.specs.Lemmas.Shapes use bool-cases
 from Rattle.stack.specs.Table use state_code
 from Rattle.fetch.specs.Props use
-    Inputs, Fed, Opens, Answer, Ticked, QueryKept, StatusOk, HoldsUrl, Got, conn, data_for, IsUp, IsDataOn, Keeps
+    Inputs, Fed, Opens, Answer, Ticked, QueryKept, StatusOk, HoldsUrl, Got, conn, data_for, IsUp, IsDataOn, Keeps,
+    Finished, Decoded, DecodedFrom
 from Rattle.net.specs.Lemmas.Same use same-eq
 
 -- ---- Pieces
@@ -57,6 +63,106 @@ status-url f j c h = grind_qf (conclude-url f h)
 pub data-url : (f : Fetch) (j : ℕ) (b : List ℕ) → HoldsUrl f → HoldsUrl (on_data f j b)
 data-url f j b h = grind_qf (conclude-url (record f { parser = feed f.parser b }) h)
 
+-- ---- How a fetch that ends with a response stands (`done_status`)
+
+pub begin-no-response : (f : Fetch) (r : HttpResponse) → f.status ≡ Pending → (begin f).status ≡ Done r → ⊥
+begin-no-response f r p d = grind_qf
+
+pub done-status-is : (cap : ℕ) (r : HttpResponse) → done_status cap r ≡ status_of r (decode_body cap (content_coding r.headers) r.body)
+unfolding done_status
+done-status-is cap r = refl
+
+pub status-of-finished : (r : HttpResponse) (o : Option (List ℕ)) → Finished (status_of r o)
+status-of-finished r None = tt
+status-of-finished r (Some b) = tt
+
+pub done-finished : (cap : ℕ) (r : HttpResponse) → Finished (done_status cap r)
+unfolding done_status
+done-finished cap r = status-of-finished r (decode_body cap (content_coding r.headers) r.body)
+
+pub status-of-answer : (q r : HttpResponse) (o : Option (List ℕ)) (cap : ℕ) → length q.body ≤ cap
+    → decode_body cap (content_coding q.headers) q.body ≡ o → status_of q o ≡ Done r → DecodedFrom q r cap
+status-of-answer q r None cap lq e d = absurd (grind_qf only (d))
+status-of-answer q r (Some b) cap lq e d =
+    let qr : record q { body = b } ≡ r = cc (d) in
+    let lb : length b ≤ cap = decode-limited cap (content_coding q.headers) q.body b lq e in
+    (ap (λ x. x.status) (sym qr), ap (λ x. x.headers) (sym qr), e ∙ ap (λ x. Some x.body) qr, lq,
+     subst (λ x. length x.body ≤ cap) qr lb)
+
+-- A response returned by `done` is the response given, decoded.
+pub done-answer : (f : Fetch) (q r : HttpResponse) → length q.body ≤ f.params.cap → (done f q).status ≡ Done r
+    → DecodedFrom q r f.params.cap
+unfolding done_status
+done-answer f q r lq d = status-of-answer q r (decode_body f.params.cap (content_coding q.headers) q.body) f.params.cap lq refl d
+
+pub redirect-answer : (f : Fetch) (loc : Option (List ℕ)) (q r : HttpResponse) → f.status ≡ Pending
+    → length q.body ≤ f.params.cap → (redirect_to f loc q).status ≡ Done r → DecodedFrom q r f.params.cap
+redirect-answer f None q r p lq d = done-answer f q r lq d
+redirect-answer f (Some l) q r p lq d = elim (bool-cases (ltb f.hops MAX_HOPS)) [
+  | inl e ↦ absurd (begin-no-response (record (shut f) { hops = f.hops + 1; url = l }) r p (rw e at d))
+  | inr e ↦ absurd (grind_qf (e, d))
+]
+
+pub conclude-with-answer : (f : Fetch) (res : Result HttpResponse HttpError) (r : HttpResponse) → f.status ≡ Pending
+    → (conclude_with f res).status ≡ Done r → Decoded res r f.params.cap
+conclude-with-answer f (Err e) r p d = absurd (grind_qf (d))
+conclude-with-answer f (Ok q) r p d = elim (bool-cases (ltb f.params.cap (length q.body))) [
+  | inl big ↦ absurd (grind_qf (big, d))
+  | inr small ↦
+      let lq : length q.body ≤ f.params.cap = grind (small) in
+      elim (bool-cases (is_redirect q.status)) [
+        | inl y ↦ redirect-answer f (location q.headers) q r p lq (rw (small, y) at d)
+        | inr n ↦ done-answer f q r lq (rw (small, n) at d)
+      ]
+]
+
+-- A response returned on concluding is the parser's result, decoded.
+pub conclude-answer : (f : Fetch) (r : HttpResponse) → f.status ≡ Pending → (conclude f).status ≡ Done r
+    → Decoded (finish f.parser) r f.params.cap
+conclude-answer f r p d = conclude-with-answer (record f { parser = start }) (finish f.parser) r p d
+
+pub after-feed-conclude : (f : Fetch) → ltb f.params.cap (length f.parser.body) ≡ false → complete f.parser ≡ true
+    → after_feed f ≡ conclude f
+after-feed-conclude f a c = rw (a, c) refl
+
+pub after-feed-answer : (f : Fetch) (r : HttpResponse) → f.status ≡ Pending → (after_feed f).status ≡ Done r
+    → Decoded (finish f.parser) r f.params.cap
+after-feed-answer f r p d = elim (bool-cases (ltb f.params.cap (length f.parser.body))) [
+  | inl a ↦ absurd (grind_qf (a, d))
+  | inr a ↦ elim (bool-cases (complete f.parser)) [
+      | inl c ↦ conclude-answer f r p (ap (λ g. g.status) (sym (after-feed-conclude f a c)) ∙ d)
+      | inr c ↦ absurd (grind_qf (a, c, d, p))
+    ]
+]
+
+pub status-conclude : (f : Fetch) (j c : ℕ) → eqb j f.slot ≡ true → eqb f.phase OPENING ≡ false
+    → eqb f.phase RECEIVING ≡ true → eqb c 7 ≡ true → on_status f j c ≡ conclude f
+status-conclude f j c a o q e = rw (a, o, q, e) refl
+
+-- A response returned on news of the connection's state: the peer closed while receiving.
+pub status-answer : (f : Fetch) (j c : ℕ) (r : HttpResponse) → f.status ≡ Pending → (on_status f j c).status ≡ Done r
+    → (f.phase ≡ RECEIVING) × Decoded (finish f.parser) r f.params.cap
+status-answer f j c r p d = elim (bool-cases (eqb j f.slot)) [
+  | inr a ↦ absurd (grind_qf (a, p, d))
+  | inl a ↦ elim (bool-cases (eqb f.phase OPENING)) [
+      | inl o ↦ absurd (grind_qf (a, o, p, d))
+      | inr o ↦ elim (bool-cases (eqb f.phase RECEIVING)) [
+          | inr q ↦ absurd (grind_qf (a, o, q, p, d))
+          | inl q ↦ elim (bool-cases (eqb c 7)) [
+              | inl e ↦ (grind_qf (q), conclude-answer f r p (ap (λ g. g.status) (sym (status-conclude f j c a o q e)) ∙ d))
+              | inr e ↦ absurd (grind_qf (a, o, q, e, p, d))
+            ]
+        ]
+    ]
+]
+
+pub record-eq : (r q : HttpResponse) → r.status ≡ q.status → r.headers ≡ q.headers → r.body ≡ q.body → r ≡ q
+record-eq r q a b c = grind_qf (a, b, c)
+
+pub incoming-id : (t : Transport) (b : List ℕ) → incoming t b ≡ b
+incoming-id Plain b = refl
+incoming-id Tls b = refl
+
 pub machine-ticked : (f : Fetch) (ev : Event) → Ticked f ev (react f ev)
 machine-ticked f Start = grind_qf
 machine-ticked f Tick = grind_qf steps 12800000
@@ -71,8 +177,8 @@ machine-status f Start = grind_qf
 machine-status f Tick = grind_qf
 machine-status f (Out (Opened k)) = grind_qf
 machine-status f (Out Full) = grind_qf
-machine-status f (Out (Data j b)) = grind_qf steps 12800000
-machine-status f (Out (Told j s)) = grind_qf steps 12800000
+machine-status f (Out (Data j b)) = grind (done-finished) steps 12800000
+machine-status f (Out (Told j s)) = grind (done-finished) steps 12800000
 machine-status f (Out (Udp a b c d)) = grind_qf
 
 pub machine-kept : (f : Fetch) (ev : Event) → QueryKept f (react f ev)
@@ -110,8 +216,23 @@ machine-answer f Start = grind_qf
 machine-answer f Tick = grind_qf
 machine-answer f (Out (Opened k)) = grind_qf
 machine-answer f (Out Full) = grind_qf
-machine-answer f (Out (Data j b)) = grind_qf
-machine-answer f (Out (Told j s)) = grind_qf
+machine-answer f (Out (Data j b)) = λ r d. elim (bool-cases (holds (prepare f) j)) [
+  | inl h ↦
+      let p : (prepare f).status ≡ Pending = grind_qf (h) in
+      let da = after-feed-answer (record (prepare f) { parser = feed (prepare f).parser (incoming (prepare f).transport b) }) r p (rw h at d) in
+      let ph : (eqb f.phase OPENING || eqb f.phase RECEIVING) ≡ true = grind_qf (h) in
+      let js : eqb j f.slot ≡ true = grind_qf (h) in
+      rw (ph, js) (rw (incoming-id f.transport b) at da)
+  | inr h ↦ absurd (grind_qf (h, d))
+]
+machine-answer f (Out (Told j s)) = λ r d. elim (bool-cases (eqb f.phase OVER)) [
+  | inl o ↦ absurd (grind_qf (o, d))
+  | inr o ↦
+      let p : (prepare f).status ≡ Pending = grind_qf (o) in
+      let sa = status-answer (prepare f) j (state_code s) r p d in
+      let ph : (eqb f.phase OPENING || eqb f.phase RECEIVING) ≡ true = grind_qf (sa.0) in
+      rw ph sa.1
+]
 machine-answer f (Out (Udp a b c d)) = grind_qf
 
 pub machine-url : (f : Fetch) (ev : Event) → HoldsUrl f → HoldsUrl (react f ev)
@@ -137,13 +258,29 @@ got-step f ev D k cf gd cg =
     rw cg (machine-fed f ev k cf cg ∙ ap (λ p. feed p (data_for k ev)) pf ∙ sym (foldl-append step start D (data_for k ev)))
 
 -- A response returned is `wire`'s `parse_http` of exactly what the connection delivered, the
--- event's bytes included, and its body is within the cap.
+-- event's bytes included, decoded, within the cap (`Decoded`).
 pub got-answer : (f : Fetch) (ev : Event) (D : List ℕ) (k : ℕ) (r : HttpResponse) → conn f ≡ Some k → Got f D
-    → (react f ev).status ≡ Done r → (parse_http (D ++ data_for k ev) ≡ Ok r) × (length r.body ≤ f.params.cap)
+    → (react f ev).status ≡ Done r → Decoded (parse_http (D ++ data_for k ev)) r f.params.cap
 got-answer f ev D k r cf gd done =
     let pf : f.parser ≡ feed start D = rw cf at gd in
     let a = rw cf at (machine-answer f ev r done) in
-    (ap finish (foldl-append step start D (data_for k ev) ∙ ap (λ p. feed p (data_for k ev)) (sym pf)) ∙ a.0, a.1)
+    let e : parse_http (D ++ data_for k ev) ≡ finish (feed f.parser (data_for k ev)) =
+        ap finish (foldl-append step start D (data_for k ev) ∙ ap (λ p. feed p (data_for k ev)) (sym pf)) in
+    subst (λ x. Decoded x r f.params.cap) (sym e) a
+
+-- With no Content-Encoding (or `identity`), the response is the parser's result itself.
+pub decoded-identity : (q r : HttpResponse) (cap : ℕ) → DecodedFrom q r cap → content_coding q.headers ≡ Identity
+    → r ≡ q
+decoded-identity q r cap d i =
+    let b : Some r.body ≡ Some q.body = sym d.2 ∙ ap (λ c. decode_body cap c q.body) i ∙ decode-identity cap q.body in
+    let rb : r.body ≡ q.body = cc (b) in
+    record-eq r q d.0 d.1 rb
+
+-- The parser's result, when a response is `Decoded` from it.
+pub decoded-ok : (res : Result HttpResponse HttpError) (r : HttpResponse) (cap : ℕ) → Decoded res r cap
+    → (q : HttpResponse) × (res ≡ Ok q) × DecodedFrom q r cap
+decoded-ok (Err e) r cap d = absurd d
+decoded-ok (Ok q) r cap d = (q, refl, d)
 
 -- ---- For `Secure` (`specs/Secure.antt`)
 

@@ -5,7 +5,7 @@ reads DNS and HTTP responses. Each function is proved equal to a spec in `specs/
 against the RFC. The crate is `#![total]`: every function terminates on every input and cannot
 panic. No `unsafe`, axioms or unproved items.
 
-`tools/rbuild build //wire/...` checks everything. `tools/rbuild test //wire:all` runs 13 tests.
+`tools/rbuild build //wire/...` checks everything. `tools/rbuild test //wire:all` runs 14 tests.
 
 | Item | Code | Spec |
 |---|---|---|
@@ -15,9 +15,11 @@ panic. No `unsafe`, axioms or unproved items.
 | `write_request(method, host, path, headers: &[Header]) -> Option<Vec<u8>>` | `src/request.rt` | `specs/Request.antt` |
 | `ResponseParser`: `new`, `feed(&mut self, &[u8])`, `is_complete`, `finish(self) -> Result<HttpResponse, HttpError>`; `parse_http(&[u8])` | `src/response.rt` | `specs/Response.antt` |
 | Byte classes, decimal and hex values, ASCII case | `src/bytes.rt` | `specs/Bytes.antt` |
+| `content_coding(&[Header]) -> Coding`, `coding::coding_of(&[u8]) -> Coding` (wave 12) | `src/coding.rt` | `specs/Coding.antt` |
 
 `HttpResponse` holds `status: u16`, `headers: Vec<Header>` (in order, every header kept) and `body`
 (with the chunking removed). `HttpError` is `Malformed`, `TooLarge`, `Truncated` or `Unsupported`.
+`Coding` is `Identity`, `Gzip`, `Deflate` or `Unknown` (a content coding, RFC 9110 8.4.1).
 
 ## What is proved
 
@@ -98,6 +100,16 @@ What the response spec accepts (RFC 9112):
   input, a complete response, or a read-until-close body, is `Ok`. Otherwise the result is the error,
   or `Truncated`.
 
+**Content-Encoding** (wave 12, an addition; nothing else in the crate changed).
+- `content_coding` ensures `result ≡ specs.content_coding headers.now`: `Identity` without a
+  `Content-Encoding` header (the name compared ignoring case); with exactly one, the coding its
+  value names (`specs.coding_of`: `gzip` or `x-gzip`, `deflate`, `identity`, ignoring case; any
+  other value, a list such as `gzip, br` included, is `Unknown`); with two or more, `Unknown`.
+  The spec reads the headers in order with the coding seen so far (`coding_from`); the code's
+  loop has the invariant `coding_from seen rest ≡ coding_from None headers`, and the default
+  tactic proves it. A mutation (the one header's coding replaced by `Identity`) fails.
+- `coding_of` ensures `result ≡ specs.coding_of v.now`.
+
 ## What is only tested
 
 `src/tests.rt` checks the specs against real bytes. The proofs show the code equals the spec, and the
@@ -117,6 +129,9 @@ tests show the spec does what the RFCs say on these inputs.
   Each is parsed whole, fed cut in two at every position, and fed one byte at a time, and all three
   agree. Further tests cover 204/304/`Content-Length: 0`, completion before the end, bare-LF line ends,
   truncation, the line and head limits, and 20 malformed responses.
+- **Content-Encoding** (`content_codings`): none, `gzip`, `GZip` with spaces, `x-gzip`, `deflate`,
+  `identity`, `br`, `zstd`, `gzip, br`, an empty value, two headers, `Transfer-Encoding` alone and
+  a header named `Content-Encodings`.
 
 ## What is not established
 
@@ -145,3 +160,6 @@ tests show the spec does what the RFCs say on these inputs.
   - The body's size is not bounded by the crate: a caller must cap it.
   - `Content-Length: 3, 3` (a list) is refused, which RFC 9110 permits but does not require.
   - The reason phrase is not checked.
+- **Content-Encoding:** one coding only; a list of codings (RFC 9110 allows `gzip, deflate`
+  applied in order) and two Content-Encoding headers are `Unknown`, as is `compress`. Decoding is
+  not here: `fetch` does it with `flate`.
