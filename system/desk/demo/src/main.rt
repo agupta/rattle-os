@@ -1,0 +1,593 @@
+#![targets("x86_64-linux")]
+
+//! The desk on the nucleus: three toy windows on `/fb`, driven by `/kbd` and `/mouse`. A thread
+//! reads `/kbd`: its scancodes become bytes (`term::Keymap`), Alt-Tab the focus chord
+//! (`desk::FocusChord`) and Esc the end of the demo. Another reads `/mouse` and turns its packets
+//! into pointer positions and the left button's state (`browse::MouseDecoder`). A third sends a
+//! tick twice a second. The main thread routes each input with `Desk::route`, gives each window's
+//! events to that window, and after each batch brings the screen up to date with `desk::repaint`,
+//! writing to `/fb` only the rectangles it returns. The windows: a clock (CLOCK_REALTIME, UTC), a
+//! key echo, and a colour pattern that changes with each click on it. The serial console (fd 1)
+//! logs each frame and each time the clock shown changes.
+//!
+//! The desk carries its contracts (`system/desk`); this file's I/O is proved safe only.
+
+use browse::MouseDecoder;
+use chan::{channel, Receiver, Sender};
+use desk::{repaint, Desk, Event, FocusChord, Input, Rect};
+use gfx::{to_bgrx, Surface};
+use std::fs::logged::Logged;
+use std::fs::File;
+use std::io;
+use std::os::linux;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use term::Keymap;
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`.
+const READ_WRITE: u32 = 0x80102;
+/// How many bytes a reader thread reads at most at once.
+const CHUNK: usize = 64;
+const ESC: u8 = 0x01;
+const TICK_MS: u64 = 500;
+
+const CLOCK_W: usize = 200;
+const CLOCK_H: usize = 40;
+const CLOCK_BG: u32 = 0x434c5e;
+const CLOCK_FG: u32 = 0xebcb8b;
+const ECHO_W: usize = 400;
+const ECHO_H: usize = 200;
+const ECHO_BG: u32 = 0x242933;
+const ECHO_FG: u32 = 0xa3be8c;
+/// How many typed bytes the echo window keeps.
+const ECHO_KEEP: usize = 46;
+const PATTERN_W: usize = 240;
+const PATTERN_H: usize = 160;
+
+/// What the threads send.
+#[derive(Drop)]
+enum Message {
+    Keys(Vec<u8>),
+    Cycle,
+    Quit,
+    /// The pointer at `(x, y)`, and whether the left button is down.
+    Pointer(usize, usize, bool),
+    Tick,
+}
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+#[total]
+fn push_two(out: &mut Vec<u8>, n: usize) {
+    out.push(b'0' + (n / 10 % 10) as u8);
+    out.push(b'0' + (n % 10) as u8);
+}
+
+// ---- The windows' contents
+
+/// HH:MM:SS of the time of day (UTC) `secs` seconds after 1970.
+#[total]
+fn clock_text(secs: u64) -> Vec<u8> {
+    let day = (secs % 86400) as usize;
+    let mut out = Vec::new();
+    push_two(&mut out, day / 3600);
+    out.push(b':');
+    push_two(&mut out, day / 60 % 60);
+    out.push(b':');
+    push_two(&mut out, day % 60);
+    out
+}
+
+fn draw_clock(s: &mut Surface, text: &[u8]) {
+    s.fill_rect(0, 0, CLOCK_W, CLOCK_H, CLOCK_BG);
+    s.draw_text(8, 12, text, CLOCK_FG, CLOCK_BG);
+}
+
+/// The echo window: the bytes typed to it (the last `ECHO_KEEP`), and how many in all.
+fn draw_echo(s: &mut Surface, kept: &[u8], typed: usize) {
+    s.fill_rect(0, 0, ECHO_W, ECHO_H, ECHO_BG);
+    let mut line = Vec::new();
+    push_all(&mut line, b"> ");
+    push_all(&mut line, kept);
+    s.draw_text(8, 8, line.as_slice(), ECHO_FG, ECHO_BG);
+    let mut count = Vec::new();
+    push_all(&mut count, b"typed ");
+    push_number(&mut count, typed);
+    s.draw_text(8, 32, count.as_slice(), ECHO_FG, ECHO_BG);
+}
+
+/// The colour pattern: 8 by 4 tiles of 30 by 40, shifted by the number of clicks on it.
+fn draw_pattern(s: &mut Surface, clicks: usize) {
+    let k = clicks % 8;
+    let mut row = 0;
+    while row < 4 {
+        let mut col = 0;
+        while col < 8 {
+            let r = ((col + k) * 32 % 256) as u32;
+            let g = ((row + k) * 64 % 256) as u32;
+            let b = ((col + row) * 24 % 256) as u32;
+            s.fill_rect(col * 30, row * 40, 30, 40, r * 65536 + g * 256 + b);
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+fn blank(w: usize, h: usize) -> Option<Surface> {
+    Surface::new(w, h, 0)
+}
+
+// ---- Writing to /fb
+
+/// Writes the part of `shown` inside `r` to `/fb`, row by row.
+fn write_rect(fb: u32, shown: &Surface, r: Rect) -> bool
+    always io { ⊤ }
+{
+    let x0 = if r.x < shown.width { r.x } else { shown.width };
+    let x1 = if r.w < shown.width - x0 { x0 + r.w } else { shown.width };
+    let y0 = if r.y < shown.height { r.y } else { shown.height };
+    let y1 = if r.h < shown.height - y0 { y0 + r.h } else { shown.height };
+    if x0 >= x1 {
+        return true;
+    }
+    let mut y = y0;
+    while y < y1 {
+        let row = to_bgrx(shown, y);
+        if x1 * 4 <= row.len() {
+            let part = row.as_slice().split_at(x1 * 4).0.split_at(x0 * 4).1;
+            let written = linux::pwrite64(fb, part, y * 4096 + x0 * 4);
+            if written < 0 || written as usize != part.len() {
+                return false;
+            }
+        }
+        y += 1;
+    }
+    true
+}
+
+fn write_all_rows(fb: u32, shown: &Surface) -> bool
+    always io { ⊤ }
+{
+    write_rect(fb, shown, Rect { x: 0, y: 0, w: shown.width, h: shown.height })
+}
+
+// ---- The demo's state
+
+#[derive(Drop)]
+struct Toys {
+    clock: usize,
+    echo: usize,
+    pattern: usize,
+    time: Vec<u8>,
+    kept: Vec<u8>,
+    typed: usize,
+    clicks: usize,
+}
+
+/// The log line after a frame: the inputs so far, the focus, the pointer and the windows.
+fn frame_line(d: &Desk, keys: usize, presses: usize, cycles: usize, toys: &Toys) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_all(&mut out, b"desk: shown keys ");
+    push_number(&mut out, keys);
+    push_all(&mut out, b" presses ");
+    push_number(&mut out, presses);
+    push_all(&mut out, b" cycles ");
+    push_number(&mut out, cycles);
+    push_all(&mut out, b" focus ");
+    match d.focus() {
+        Some(id) => push_number(&mut out, id),
+        None => push_all(&mut out, b"none"),
+    }
+    let (x, y) = d.pointer_at();
+    push_all(&mut out, b" ptr ");
+    push_number(&mut out, x);
+    push_all(&mut out, b",");
+    push_number(&mut out, y);
+    push_all(&mut out, b" echo ");
+    push_number(&mut out, toys.typed);
+    push_all(&mut out, b" pattern ");
+    push_number(&mut out, toys.clicks);
+    push_all(&mut out, b" wins");
+    for &(id, wx, wy) in d.stack().as_slice() {
+        push_all(&mut out, b" ");
+        push_number(&mut out, id);
+        push_all(&mut out, b"@");
+        push_number(&mut out, wx);
+        push_all(&mut out, b",");
+        push_number(&mut out, wy);
+    }
+    push_all(&mut out, b"\n");
+    out
+}
+
+/// Gives one event to its window.
+fn deliver(d: &mut Desk, toys: &mut Toys, id: usize, event: Event) {
+    match event {
+        Event::Typed(b) => {
+            if id == toys.echo {
+                toys.typed = toys.typed.wrapping_add(1);
+                if b == 8 {
+                    let _ = toys.kept.pop();
+                } else if b == 10 {
+                    toys.kept.clear();
+                } else {
+                    if toys.kept.len() >= ECHO_KEEP {
+                        let _ = toys.kept.remove(0);
+                    }
+                    toys.kept.push(b);
+                }
+                match blank(ECHO_W, ECHO_H) {
+                    Some(s) => {
+                        let mut s = s;
+                        draw_echo(&mut s, toys.kept.as_slice(), toys.typed);
+                        let _ = d.replace(toys.echo, s);
+                    }
+                    None => {}
+                }
+            }
+        }
+        Event::Clicked(_, _) => {
+            if id == toys.pattern {
+                toys.clicks = toys.clicks.wrapping_add(1);
+                match blank(PATTERN_W, PATTERN_H) {
+                    Some(s) => {
+                        let mut s = s;
+                        draw_pattern(&mut s, toys.clicks);
+                        let _ = d.replace(toys.pattern, s);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+/// Reads the clock; if the second shown changed, redraws the clock window. Returns whether it did.
+fn tick(d: &mut Desk, toys: &mut Toys) -> bool
+    always io { ⊤ }
+{
+    let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(t) => t.as_secs(),
+        Err(_) => 0,
+    };
+    let text = clock_text(secs);
+    if text.as_slice() == toys.time.as_slice() {
+        return false;
+    }
+    match blank(CLOCK_W, CLOCK_H) {
+        Some(s) => {
+            let mut s = s;
+            draw_clock(&mut s, text.as_slice());
+            let _ = d.replace(toys.clock, s);
+        }
+        None => {}
+    }
+    toys.time = text;
+    true
+}
+
+// ---- The threads
+
+fn send_all(sender: &Sender<Message>, messages: Vec<Message>) -> bool {
+    for m in messages {
+        if sender.send(m).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads scancodes from `/kbd`; sends the bytes typed, the focus chord and Esc, in order.
+fn keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut keys = Keymap::new();
+    let mut chord = FocusChord::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        let mut out = Vec::new();
+        let mut typed = Vec::new();
+        for &code in buffer.split_at(count).0 {
+            let cycle = chord.feed(code);
+            let byte = keys.feed(code);
+            if code == ESC || cycle {
+                if typed.len() > 0 {
+                    out.push(Message::Keys(typed));
+                    typed = Vec::new();
+                }
+                out.push(if cycle { Message::Cycle } else { Message::Quit });
+            } else {
+                match byte {
+                    Some(b) => typed.push(b),
+                    None => {}
+                }
+            }
+        }
+        if typed.len() > 0 {
+            out.push(Message::Keys(typed));
+        }
+        if !send_all(&sender, out) {
+            let _rest = sender.close();
+            return;
+        }
+    }
+}
+
+/// Reads packets from `/mouse`; sends the pointer's position and the left button's state.
+fn mouse(device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut device = device;
+    let mut decoder = MouseDecoder::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut device, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        for &byte in buffer.split_at(count).0 {
+            match decoder.feed(byte) {
+                Some((x, y, _)) => {
+                    if sender.send(Message::Pointer(x, y, decoder.left())).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Sends a tick about every `TICK_MS` milliseconds until the main thread has gone.
+fn ticker(sender: Sender<Message>) {
+    loop {
+        thread::park_timeout(Duration::from_millis(TICK_MS));
+        if sender.send(Message::Tick).is_err() {
+            break;
+        }
+    }
+    let _rest = sender.close();
+}
+
+fn start_threads(kbd: File, device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let keys = sender.clone();
+    let pointer = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        keyboard(kbd, keys)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        mouse(device, pointer)
+    });
+    thread::spawn_detached(move || ticker(sender));
+}
+
+// ---- The main loop
+
+#[derive(Drop)]
+struct Counts {
+    keys: usize,
+    presses: usize,
+    cycles: usize,
+    down: bool,
+}
+
+/// Applies one message. Returns whether it was input (not a tick), whether the clock changed, and
+/// whether to quit.
+fn apply(d: &mut Desk, toys: &mut Toys, counts: &mut Counts, m: Message) -> (bool, bool, bool)
+    always io { ⊤ }
+{
+    let mut events = Vec::new();
+    match m {
+        Message::Keys(bytes) => {
+            for &b in bytes.as_slice() {
+                counts.keys = counts.keys.wrapping_add(1);
+                for e in d.route(Input::Key(b)) {
+                    events.push(e);
+                }
+            }
+        }
+        Message::Cycle => {
+            counts.cycles = counts.cycles.wrapping_add(1);
+            let _ = d.route(Input::Cycle);
+        }
+        Message::Quit => return (true, false, true),
+        Message::Pointer(x, y, left) => {
+            if left && !counts.down {
+                counts.presses = counts.presses.wrapping_add(1);
+            }
+            counts.down = left;
+            for e in d.route(Input::Pointer(x, y, left)) {
+                events.push(e);
+            }
+        }
+        Message::Tick => return (false, tick(d, toys), false),
+    }
+    for (id, e) in events {
+        deliver(d, toys, id, e);
+    }
+    (true, false, false)
+}
+
+fn serve(fb: u32, d: &mut Desk, toys: &mut Toys, receiver: &Receiver<Message>) -> u8
+    always io { ⊤ }
+{
+    let mut shown = match blank(1024, 768) {
+        Some(s) => s,
+        None => return 1,
+    };
+    d.compose(&mut shown);
+    if !write_all_rows(fb, &shown) {
+        say(b"desk: a write to /fb failed\n");
+        return 1;
+    }
+    let mut counts = Counts { keys: 0, presses: 0, cycles: 0, down: false };
+    let mut line = b"desk: clock ".to_vec();
+    push_all(&mut line, toys.time.as_slice());
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+    say(frame_line(d, 0, 0, 0, toys).as_slice());
+    say(b"desk: ready\n");
+    loop {
+        let first = match receiver.recv() {
+            Some(m) => m,
+            None => {
+                say(b"desk: the readers stopped\n");
+                return 2;
+            }
+        };
+        let old = d.snapshot();
+        let mut input = false;
+        let mut clock = false;
+        let mut quit = false;
+        let mut next = Some(first);
+        loop {
+            match next {
+                Some(m) => {
+                    if !quit {
+                        let (i, c, q) = apply(d, toys, &mut counts, m);
+                        input = input || i;
+                        clock = clock || c;
+                        quit = quit || q;
+                    }
+                }
+                None => break,
+            }
+            next = receiver.try_recv();
+        }
+        if quit {
+            say(b"desk: bye\n");
+            return 0;
+        }
+        let rects = repaint(&mut shown, &old, d);
+        for &r in rects.as_slice() {
+            if !write_rect(fb, &shown, r) {
+                say(b"desk: a write to /fb failed\n");
+                return 1;
+            }
+        }
+        if clock {
+            let mut line = b"desk: clock ".to_vec();
+            push_all(&mut line, toys.time.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+        }
+        if input {
+            say(frame_line(d, counts.keys, counts.presses, counts.cycles, toys).as_slice());
+        }
+    }
+}
+
+fn open_toy(d: &mut Desk, title: &[u8], x: usize, y: usize, s: Surface) -> usize {
+    match d.open(title.to_vec(), x, y, s) {
+        Some(id) => id,
+        None => 0,
+    }
+}
+
+fn run() -> u8
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, b"/fb\0", READ_WRITE, 0);
+    if answer < 0 || answer > 0xffff {
+        say(b"desk: no /fb (this runs on the nucleus with -vga std)\n");
+        return 1;
+    }
+    let fb = answer as u32;
+    let kbd = match File::open("/kbd") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"desk: no /kbd\n");
+            return 1;
+        }
+    };
+    let device = match File::open("/mouse") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"desk: no /mouse\n");
+            return 1;
+        }
+    };
+    let (mut c, mut e, mut p) = match (blank(CLOCK_W, CLOCK_H), blank(ECHO_W, ECHO_H), blank(PATTERN_W, PATTERN_H)) {
+        (Some(c), Some(e), Some(p)) => (c, e, p),
+        _ => return 1,
+    };
+    let mut toys = Toys { clock: 0, echo: 0, pattern: 0, time: Vec::new(), kept: Vec::new(), typed: 0, clicks: 0 };
+    let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(t) => t.as_secs(),
+        Err(_) => 0,
+    };
+    toys.time = clock_text(secs);
+    draw_clock(&mut c, toys.time.as_slice());
+    draw_echo(&mut e, toys.kept.as_slice(), 0);
+    draw_pattern(&mut p, 0);
+    let mut d = Desk::new();
+    toys.clock = open_toy(&mut d, b"clock", 40, 40, c);
+    toys.echo = open_toy(&mut d, b"keys", 120, 160, e);
+    toys.pattern = open_toy(&mut d, b"colours", 480, 300, p);
+    let (sender, receiver) = channel::<Message>(64);
+    start_threads(kbd, device, sender);
+    let status = serve(fb, &mut d, &mut toys, &receiver);
+    let _rest = receiver.close();
+    status
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    run()
+}

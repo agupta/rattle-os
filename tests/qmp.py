@@ -10,6 +10,8 @@
   qmp.py move SOCKET DX DY      QMP input-send-event: move the mouse by (DX, DY), in steps of at
                                 most 100 on each axis
   qmp.py click SOCKET           QMP input-send-event: press and release the left button
+  qmp.py press SOCKET           QMP input-send-event: press the left button (and hold it)
+  qmp.py release SOCKET         QMP input-send-event: release the left button
 
 Writes nothing to stdout, which is the guest's console input.
 """
@@ -78,3 +80,6 @@ elif what == "click":
     ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"down": down, "button": "left"}}]}}
     qmp(sys.argv[2], [ev(True), ev(False)])
+elif what in ("press", "release"):
+    qmp(sys.argv[2], [{"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"down": what == "press", "button": "left"}}]}}])
