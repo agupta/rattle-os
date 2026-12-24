@@ -1,0 +1,101 @@
+-- A save as calls, and the disks it passes through (wave 11).
+--
+-- A save is three commands through the journal: `put` the text, `put` the directory with the name
+-- bound to the text's hash, `set-root` to that directory's hash; `rm` and `set_dir` are the last
+-- two. `Sets` and `Saves` list their calls as the commands' own `Ran`s, in order, each on the
+-- journal the one before left, with the checks the code makes between them. `Every` says a property
+-- holds of the disk before the calls and after each one of them; `SaveBoot` is the property that a
+-- disk holds one of the four stores a save can leave, so that a boot recovers it.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.store.specs.Log use State, put, lookup
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.names.specs.Names use Dir, print, name_ok
+from Rattle.shell.types use Command, Put, SetRoot
+from Rattle.shell.specs.Exec use next_state
+from Rattle.image.specs.Disk use Fits, OnDisk, appended
+from Rattle.image.specs.Io use Ran, disk_step, disk_after
+from Rattle.image.specs.Files use saved_dir, save_store, dir_store
+
+-- ---- Every disk on the way
+
+-- `P` holds of the disk `d` before the calls, and of the disk after each of them.
+abbrev pub Every : ℕ → (List ℕ → Type 0) → List ℕ → List Exchange → Type 0
+Every _ P d [] = P d
+Every f P d (call ∷ rest) = P d × Every f P (disk_step f d call) rest
+
+-- Since `before`, calls that took the disk (descriptor `f`) from `d` to `d'`, with `P` holding of
+-- every disk on the way, the first and the last included.
+abbrev pub Carries : ℕ → (List ℕ → Type 0) → List ℕ → List Exchange → List Exchange → List ℕ → Type 0
+Carries f P d before after d' =
+    (new : List Exchange) × (before ++ new ≡ after) × (disk_after f d new ≡ d') × Every f P d new
+
+-- A disk of `n` bytes that holds the journal `(s, e)` before the command `c`, or the store after it
+-- with the log ending after its record.
+abbrev pub BeforeOrAfter : ℕ → State → ℕ → Command → List ℕ → Type 0
+BeforeOrAfter n s e c x = (length x ≡ n) × (OnDisk x s e ⊎ OnDisk x (next_state s c) (e + length (appended s c)))
+
+-- ---- Making a directory the root: `put`, then `set-root`
+
+-- What a boot can find while `nd` is made the root of `s`: the store before, the directory put, or
+-- both commands done.
+abbrev pub DirStage : State → Dir → State → Type 0
+DirStage s nd s' = (s' ≡ s) ⊎ ((s' ≡ put s (print nd)) ⊎ (s' ≡ dir_store s nd))
+
+-- A disk of `n` bytes that holds one of those stores, with its log ending at some `e'`.
+abbrev pub DirBoot : State → Dir → ℕ → List ℕ → Type 0
+DirBoot s nd n x = (length x ≡ n) × (s' : State) × (e' : ℕ) × OnDisk x s' e' × DirStage s nd s'
+
+-- The calls of making `nd` the root directory (`files::set_dir`), from the journal `(s, e, size)` to
+-- `(s', e')`: the `put` of its encoding, which stopped there (`stop` is that command's status; the
+-- code goes on only if it is `None` and the store then holds the encoding under its hash); or
+-- that, then the `set-root` to its hash, after which `ok` (the answer) is true only if that command
+-- let the shell go on and the root is the hash.
+abbrev pub Sets : ℕ → Option ℕ → Bool → State → ℕ → ℕ → Dir → List Exchange → List Exchange
+    → Option ℕ → Bool → State → ℕ → Type 0
+Sets f v w s e size nd before after stop ok s' e' =
+    ((r : Option ℕ) × Fits (Put (print nd)) × Ran f v w s e size (Put (print nd)) before after r s' e'
+      × (stop ≡ r) × (ok ≡ false))
+    ⊎ ((m : List Exchange) × (s1 : State) × (e1 : ℕ) × (r : Option ℕ)
+      × Fits (Put (print nd)) × Ran f v w s e size (Put (print nd)) before m None s1 e1
+      × (lookup s1.0 (sha256 (print nd)) ≡ Some (print nd))
+      × Fits (SetRoot (sha256 (print nd))) × Ran f v w s1 e1 size (SetRoot (sha256 (print nd))) m after r s' e'
+      × (stop ≡ r) × (ok ≡ true → (r ≡ None) × (s'.1 ≡ Some (sha256 (print nd)))))
+
+-- ---- A save: `put` the text, then `Sets` for the directory with the name bound
+
+-- What a boot can find while `text` is saved as `name` from the store `s` and the directory `d`:
+-- the store before, the text put, the new directory put too, or the whole save.
+abbrev pub SaveStage : State → List ℕ → List ℕ → Dir → State → Type 0
+SaveStage s name text d s' =
+    (s' ≡ s) ⊎ ((s' ≡ put s text) ⊎ ((s' ≡ put (put s text) (print (saved_dir d name text)))
+      ⊎ (s' ≡ save_store s name text d)))
+
+-- A disk of `n` bytes that holds one of those stores, with its log ending at some `e'`.
+abbrev pub SaveBoot : State → List ℕ → List ℕ → Dir → ℕ → List ℕ → Type 0
+SaveBoot s name text d n x = (length x ≡ n) × (s' : State) × (e' : ℕ) × OnDisk x s' e' × SaveStage s name text d s'
+
+-- The calls of a save (`files::save`): the `put` of the text, which stopped there (its status
+-- `stop`; the code goes on only if it is `None` and the store holds the text); or that, then, for
+-- a name that `bind` refuses, nothing more; or that, then `Sets` for `saved_dir d name text`.
+abbrev pub Saves : ℕ → Option ℕ → Bool → State → ℕ → ℕ → List ℕ → List ℕ → Dir → List Exchange
+    → List Exchange → Option ℕ → Bool → State → ℕ → Type 0
+Saves f v w s e size name text d before after stop ok s' e' =
+    ((r : Option ℕ) × Fits (Put text) × Ran f v w s e size (Put text) before after r s' e'
+      × (stop ≡ r) × (ok ≡ false))
+    ⊎ ((m : List Exchange) × (s1 : State) × (e1 : ℕ)
+      × Fits (Put text) × Ran f v w s e size (Put text) before m None s1 e1
+      × (lookup s1.0 (sha256 text) ≡ Some text)
+      × (((name_ok name ≡ false) × (m ≡ after) × (s' ≡ s1) × (e' ≡ e1) × (stop ≡ None) × (ok ≡ false))
+        ⊎ Sets f v w s1 e1 size (saved_dir d name text) m after stop ok s' e'))
+
+-- ---- What a boot finds
+
+-- Every object of `s` is in `s'` under the same hash: the old texts and directories still open by
+-- their hashes, so the old root's files open as before.
+abbrev pub Kept : State → State → Type 0
+Kept s s' = (h o : List ℕ) → lookup s.0 h ≡ Some o → lookup s'.0 h ≡ Some o

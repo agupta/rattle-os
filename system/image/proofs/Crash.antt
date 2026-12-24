@@ -1,0 +1,369 @@
+-- Every disk a command passes through (wave 11): `ran-every`, the stronger form of `ran-disk`.
+--
+-- `ran-disk` follows the modelled disk from the start of a command's calls to their end. A crash can
+-- stop the calls anywhere, so here the disk after every single call is followed too (`Every`,
+-- `Carries` in `specs/Save.antt`): each is a disk of the same length that holds the journal before
+-- the command or the store after it (`BeforeOrAfter`). A torn write inside one call is the crash
+-- clause's case: whatever reaches the device of a body write leaves the first `e + 1` bytes as they
+-- were (`on_disk-keep`), and the commit is one byte.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌&&◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use get_or, length-append, length-drop, length-take, length-take_of_le, take_of_length-le, drop-drop
+from Rattle.std.specs.System.Io use Exchange, count_of
+from Rattle.store.specs.Log use State
+from Rattle.shell.types use Command
+from Rattle.shell.specs.Exec use next_state, response
+from Rattle.image.specs.Disk use Fits, OnDisk, appended, write
+from Rattle.image.specs.Io use
+    All, Apart, BodyFails, CommitFails, PwritesOn, Pwriting, Pwrote, Quiet, Ran, Segment, Shown, Synced, Syncs,
+    disk_after, disk_step, no_pwrite_yet, one_more_pwrite
+from Rattle.image.specs.Save use Every, Carries, BeforeOrAfter
+from Rattle.image.crate.proofs.Model use
+    all-append, disk_after-append, length-write, step-console, step-sync, step-pwrite, take-write, write-nil,
+    write-write
+from Rattle.image.crate.proofs.Disk use appended-nil, on_disk-commit, on_disk-keep, write-keeps
+from Rattle.image.crate.proofs.Commands use
+    on-screen-keeps, shows-shown, prints-shown, echoing-shown, prints-closes-quiet, shown-quiet, syncs-quiet,
+    one-of, Moves
+
+-- ---- `Every` and `Carries`
+
+pub every-final : (f : ℕ) (P : List ℕ → Type 0) (d : List ℕ) (xs : List Exchange)
+    → Every f P d xs → P (disk_after f d xs)
+every-final f P d [] h = h
+every-final f P d (x ∷ xs) (_, h) = every-final f P (disk_step f d x) xs h
+
+pub every-first : (f : ℕ) (P : List ℕ → Type 0) (d : List ℕ) (xs : List Exchange) → Every f P d xs → P d
+every-first f P d [] h = h
+every-first f P d (x ∷ xs) (p, _) = p
+
+pub every-append : (f : ℕ) (P : List ℕ → Type 0) (d : List ℕ) (xs ys : List Exchange)
+    → Every f P d xs → Every f P (disk_after f d xs) ys → Every f P d (xs ++ ys)
+every-append f P d [] ys _ h = h
+every-append f P d (x ∷ xs) ys (p, h) h2 = (p, every-append f P (disk_step f d x) xs ys h h2)
+
+pub every-map : (f : ℕ) (P Q : List ℕ → Type 0) (g : (x : List ℕ) → P x → Q x) (d : List ℕ) (xs : List Exchange)
+    → Every f P d xs → Every f Q d xs
+every-map f P Q g d [] h = g d h
+every-map f P Q g d (x ∷ xs) (p, h) = (g d p, every-map f P Q g (disk_step f d x) xs h)
+
+-- The disk after one more call.
+pub every-snoc : (f : ℕ) (P : List ℕ → Type 0) (d : List ℕ) (xs : List Exchange) (c : Exchange)
+    → Every f P d xs → P (disk_step f (disk_after f d xs) c) → Every f P d (xs ++ [ c ])
+every-snoc f P d xs c h p = every-append f P d xs [ c ] h (every-final f P d xs h, p)
+
+-- Calls that write nothing to the disk keep it, so `P` holds all along if it holds at the start.
+pub every-quiet : (f : ℕ) (v : Option ℕ) → Apart f v → (P : List ℕ → Type 0) (d : List ℕ) (xs : List Exchange)
+    → All (Quiet f v) xs → P d → Every f P d xs
+every-quiet f v apt P d [] _ p = p
+every-quiet f v apt P d (x ∷ xs) (hx, hxs) p =
+    let one : disk_step f d x ≡ d =
+        elim hx [
+          | inl c ↦ step-console f d x c
+          | inr (inl s) ↦ step-sync f d x s
+          | inr (inr o) ↦ on-screen-keeps f v apt d x o
+        ] in
+    (p, every-quiet f v apt P (disk_step f d x) xs hxs (subst P (sym one) p))
+
+pub carries-join : {f : ℕ} {P : List ℕ → Type 0} {a b c : List Exchange} {d1 d2 d3 : List ℕ}
+    → Carries f P d1 a b d2 → Carries f P d2 b c d3 → Carries f P d1 a c d3
+carries-join {f} {P} {a} {b} {c} {d1} {d2} {d3} (n1, is1, m1, ev1) (n2, is2, m2, ev2) =
+    (n1 ++ n2, sym (append_assoc a n1 n2) ∙ ap (λ l. l ++ n2) is1 ∙ is2,
+      disk_after-append f d1 n1 n2 ∙ ap (λ x. disk_after f x n2) m1 ∙ m2,
+      every-append f P d1 n1 n2 ev1 (subst (λ x. Every f P x n2) (sym m1) ev2))
+
+pub carries-map : (f : ℕ) (P Q : List ℕ → Type 0) (g : (x : List ℕ) → P x → Q x) (a b : List Exchange)
+    (d d' : List ℕ) → Carries f P d a b d' → Carries f Q d a b d'
+carries-map f P Q g a b d d' (n, is, m, ev) = (n, is, m, every-map f P Q g d n ev)
+
+pub carries-final : (f : ℕ) (P : List ℕ → Type 0) (a b : List Exchange) (d d' : List ℕ)
+    → Carries f P d a b d' → P d'
+carries-final f P a b d d' (n, is, m, ev) = subst P m (every-final f P d n ev)
+
+pub carries-first : (f : ℕ) (P : List ℕ → Type 0) (a b : List Exchange) (d d' : List ℕ)
+    → Carries f P d a b d' → P d
+carries-first f P a b d d' (n, is, m, ev) = every-first f P d n ev
+
+pub carries-moves : (f : ℕ) (P : List ℕ → Type 0) (a b : List Exchange) (d d' : List ℕ)
+    → Carries f P d a b d' → Moves f a b d d'
+carries-moves f P a b d d' (n, is, m, ev) = (n, is, m)
+
+pub carries-none : (f : ℕ) (P : List ℕ → Type 0) (a b : List Exchange) (d : List ℕ) → a ≡ b → P d
+    → Carries f P d a b d
+carries-none f P a b d same p = ([], append-nil a ∙ same, refl, p)
+
+pub carries-quiet : (f : ℕ) (v : Option ℕ) → Apart f v → (P : List ℕ → Type 0) (a b : List Exchange) (d : List ℕ)
+    → Segment (Quiet f v) a b → P d → Carries f P d a b d
+carries-quiet f v apt P a b d (n, is, all) p =
+    let keeps : disk_after f d n ≡ d = carries-keep f v apt d n all in
+    (n, is, keeps, every-quiet f v apt P d n all p)
+  where
+    carries-keep : (f : ℕ) (v : Option ℕ) → Apart f v → (d : List ℕ) (xs : List Exchange) → All (Quiet f v) xs
+        → disk_after f d xs ≡ d
+    carries-keep f v apt d [] _ = refl
+    carries-keep f v apt d (x ∷ xs) (hx, hxs) =
+        let one : disk_step f d x ≡ d =
+            elim hx [
+              | inl c ↦ step-console f d x c
+              | inr (inl s) ↦ step-sync f d x s
+              | inr (inr o) ↦ on-screen-keeps f v apt d x o
+            ] in
+        ap (λ e. disk_after f e xs) one ∙ carries-keep f v apt d xs hxs
+
+pub carries-shown : (f : ℕ) (v : Option ℕ) → Apart f v → (P : List ℕ → Type 0) (a b : List Exchange) (d : List ℕ)
+    → Segment (Shown v) a b → P d → Carries f P d a b d
+carries-shown f v apt P a b d seg p = carries-quiet f v apt P a b d (shown-quiet f v a b seg) p
+
+pub carries-sync : (f : ℕ) (P : List ℕ → Type 0) (a b : List Exchange) (d : List ℕ) → Syncs f a b → P d
+    → Carries f P d a b d
+carries-sync f P a b d it p = carries-quiet f None tt P a b d (syncs-quiet f None a b it) p
+
+-- ---- A run of `pwrite64` calls: after each, the first `k` bytes are written
+
+-- The disk `d` with the first `k` bytes of `b` written at `at`, for some `k`.
+abbrev pub Part : List ℕ → ℕ → List ℕ → List ℕ → Type 0
+Part d at b x = (k : ℕ) × (k ≤ length b) × (x ≡ write d at (take k b))
+
+-- `pwrites-model` (`proofs/Model.antt`), and also every disk on the way.
+pub pwrites-every : (f : ℕ) (b : List ℕ) (at : ℕ) (before after : List Exchange) (o : ℕ) (left d : List ℕ)
+    → PwritesOn f b at before after o left → at + length b ≤ length d
+    → (new : List Exchange) × (before ++ new ≡ after)
+      × (k : ℕ) × (k ≤ length b) × (o ≡ at + k) × (left ≡ drop k b) × (disk_after f d new ≡ write d at (take k b))
+      × Every f (Part d at b) d new
+pwrites-every f b at before _ _ _ d no_pwrite_yet room =
+    ([], append-nil before, 0, omega, omega, refl, sym (write-nil d at), (0, omega, sym (write-nil d at)))
+pwrites-every f b at before _ _ _ d (one_more_pwrite middle after o left prev it le) room =
+    let (new, is, k, kle, oi, li, dm, ev) = pwrites-every f b at before middle o left d prev room in
+    let call = it.call in
+    let c = count_of call in
+    let is2 : before ++ (new ++ [ call ]) ≡ after =
+        sym (append_assoc before new [ call ]) ∙ ap (λ l. l ++ [ call ]) is ∙ it.is_next in
+    let ll : length left ≡ length b - k = ap length li ∙ length-drop k b in
+    let kle2 : k + c ≤ length b = omega (le, ll, kle) in
+    let left2 : drop c left ≡ drop (k + c) b = ap (λ l. drop c l) li ∙ drop-drop c k b in
+    let step : disk_step f (disk_after f d new) call ≡ write d at (take (k + c) b) =
+        ap (λ e. disk_step f e call) dm
+        ∙ step-pwrite f (write d at (take k b)) left o call it.is_call.0
+        ∙ ap (λ l. write (write d at (take k b)) o (take c l)) li
+        ∙ ap (λ n. write (write d at (take k b)) n (take c (drop k b))) oi
+        ∙ write-write d b at k c kle2 room in
+    (new ++ [ call ], is2, k + c, kle2, omega (oi), left2, disk_after-append f d new [ call ] ∙ step,
+      every-snoc f (Part d at b) d new call ev (k + c, kle2, step))
+
+-- `take c l` is `take m l` for some `m` no longer than `l`.
+pub capped : (c : ℕ) (l : List ℕ) → (m : ℕ) × (m ≤ length l) × (take c l ≡ take m l)
+capped c l =
+    let cases : (c ≤ length l) ⊎ (length l < c) = omega in
+    elim cases [
+      | inl le ↦ (c, le, refl)
+      | inr gt ↦ (length l, omega, take_of_length-le l {i = c} (omega (gt)) ∙ sym (take_of_length-le l {i = length l} (omega)))
+    ]
+
+-- `pwriting-model`, and also every disk on the way: each is a part of `b` written at `at`, the
+-- last call included even if it answered more than it was given.
+pub pwriting-every : (f : ℕ) (b : List ℕ) (at : ℕ) (before after : List Exchange) (d : List ℕ)
+    → Pwriting f b at before after → at + length b ≤ length d
+    → (new : List Exchange) × (before ++ new ≡ after) × Every f (Part d at b) d new
+pwriting-every f b at before after d (inl (o, left, p)) room =
+    let (new, is, _, _, _, _, _, ev) = pwrites-every f b at before after o left d p room in
+    (new, is, ev)
+pwriting-every f b at before after d (inr (middle, o, left, p, it)) room =
+    let (new, is, k, kle, oi, li, dm, ev) = pwrites-every f b at before middle o left d p room in
+    let call = it.call in
+    let is2 : before ++ (new ++ [ call ]) ≡ after =
+        sym (append_assoc before new [ call ]) ∙ ap (λ l. l ++ [ call ]) is ∙ it.is_next in
+    let (m, mle, cap) = capped (count_of call) (drop k b) in
+    let ld : length (drop k b) ≡ length b - k = length-drop k b in
+    let km : k + m ≤ length b = omega (mle, ld, kle) in
+    let step : disk_step f (disk_after f d new) call ≡ write d at (take (k + m) b) =
+        ap (λ e. disk_step f e call) dm
+        ∙ step-pwrite f (write d at (take k b)) left o call it.is_call.0
+        ∙ ap (λ l. write (write d at (take k b)) o (take (count_of call) l)) li
+        ∙ ap (λ n. write (write d at (take k b)) n (take (count_of call) (drop k b))) oi
+        ∙ ap (λ l. write (write d at (take k b)) (at + k) l) cap
+        ∙ write-write d b at k m km room in
+    (new ++ [ call ], is2, every-snoc f (Part d at b) d new call ev (k + m, km, step))
+
+-- `pwrote-model`, and also every disk on the way.
+pub pwrote-every : (f : ℕ) (b : List ℕ) (at : ℕ) (before after : List Exchange) (d : List ℕ)
+    → Pwrote f b at before after → at + length b ≤ length d
+    → (new : List Exchange) × (before ++ new ≡ after) × (disk_after f d new ≡ write d at b) × Every f (Part d at b) d new
+pwrote-every f b at before after d (o, p) room =
+    let (new, is, k, kle, _, li, dm, ev) = pwrites-every f b at before after o [] d p room in
+    let whole : take k b ≡ b = take_of_length-le b (omega (ap length li, length-drop k b)) in
+    (new, is, dm ∙ ap (λ x. write d at x) whole, ev)
+
+-- ---- The parts of one command
+
+-- A part of the body written at `e + 1` keeps the length and the journal before the command.
+pub part-body : (d body : List ℕ) (s : State) (e : ℕ) (x : List ℕ) → OnDisk d s e → e + 1 + length body ≤ length d
+    → Part d (e + 1) body x → (length x ≡ length d) × OnDisk x s e
+part-body d body s e x ok room (k, kle, is) =
+    let lt : length (take k body) ≡ k = length-take_of_le k body kle in
+    let len : length (write d (e + 1) (take k body)) ≡ length d = length-write d (take k body) (e + 1) (omega (lt, kle, room)) in
+    let kept : take (e + 1) (write d (e + 1) (take k body)) ≡ take (e + 1) d =
+        take-write d (take k body) (e + 1) (e + 1) (omega) (omega (room)) in
+    (ap length is ∙ len,
+      subst (λ y. OnDisk y s e) (sym is) (on_disk-keep d (write d (e + 1) (take k body)) s e ok (omega (room)) kept))
+
+-- A part of the one-byte commit at `e`: nothing, or the byte.
+pub part-tag : (d : List ℕ) (tag e : ℕ) (x : List ℕ) → Part d e [ tag ] x → (x ≡ d) ⊎ (x ≡ write d e [ tag ])
+part-tag d tag e x (k, kle, is) =
+    elim (one-of d e tag k kle) [ inl y ↦ inl (is ∙ y) | inr y ↦ inr (is ∙ y) ]
+
+
+-- The same, as a disk that holds the journal before the command.
+pub body-stage : (d body : List ℕ) (s : State) (e : ℕ) (c : Command) → OnDisk d s e
+    → e + 1 + length body ≤ length d → (x : List ℕ) → Part d (e + 1) body x → BeforeOrAfter (length d) s e c x
+body-stage d body s e c ok room x pt = let (lx, ox) = part-body d body s e x ok room pt in (lx, inl ox)
+
+pub body-kept : (d body : List ℕ) (s : State) (e : ℕ) → OnDisk d s e
+    → e + 1 + length body ≤ length d → (x : List ℕ) → Part d (e + 1) body x → (length x ≡ length d) × OnDisk x s e
+body-kept d body s e ok room x pt = part-body d body s e x ok room pt
+
+pub kept-stage : (n : ℕ) (s : State) (e : ℕ) (c : Command) (x : List ℕ) → (length x ≡ n) × OnDisk x s e
+    → BeforeOrAfter n s e c x
+kept-stage n s e c x (lx, ox) = (lx, inl ox)
+
+-- A part of the commit: the disk before it or after it.
+pub tag-stage : (n : ℕ) (s : State) (e : ℕ) (c : Command) (d1 : List ℕ) (tag : ℕ)
+    → length d1 ≡ n → OnDisk d1 s e → length (write d1 e [ tag ]) ≡ n
+    → OnDisk (write d1 e [ tag ]) (next_state s c) (e + length (appended s c))
+    → (x : List ℕ) → Part d1 e [ tag ] x → BeforeOrAfter n s e c x
+tag-stage n s e c d1 tag l1 ok1 l2 ok2 x pt =
+    elim (part-tag d1 tag e x pt) [
+      | inl y ↦ (ap length y ∙ l1, inl (subst (λ z. OnDisk z s e) (sym y) ok1))
+      | inr y ↦ (ap length y ∙ l2, inr (subst (λ z. OnDisk z (next_state s c) (e + length (appended s c))) (sym y) ok2))
+    ]
+
+-- ---- The disk after every call of a command
+
+-- `ran-disk`, with every disk on the way: each has the length of `d` and holds the journal before
+-- the command or the store after it (`BeforeOrAfter`). The last one is as `ran-disk` says.
+pub ran-every : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (c : Command)
+    (before after : List Exchange) (r : Option ℕ) (s' : State) (e' : ℕ) (d : List ℕ)
+    → Ran f v w s e size c before after r s' e' → length d ≡ size → OnDisk d s e → Fits c
+    → (d' : List ℕ) × Carries f (BeforeOrAfter (length d) s e c) d before after d'
+      × (OnDisk d' s' e' ⊎ ((r ≡ Some 3) × OnDisk d' (next_state s c) (e + length (appended s c))))
+ran-every f v w s e size c before after r s' e' d (apart, ran) len ok fits =
+    let P = BeforeOrAfter (length d) s e c in
+    let here : P d = (refl, inl ok) in
+    let console = λ (a b : List Exchange) (x : List ℕ) (seg : Segment (Shown v) a b) (p : P x).
+        carries-shown f v apart P a b x seg p in
+    elim ran [
+      | inl (ss, ee, _, _, bytes, sh) ↦
+          (d, console before after d (shows-shown v bytes before after r sh) here, inl (rw (ss, ee) ok))
+      | inr (inl (ss, ee, _, _, bytes, sh)) ↦
+          (d, console before after d (shows-shown v bytes before after r sh) here, inl (rw (ss, ee) ok))
+      | inr (inr (inl (ss, ee, none, _, pr))) ↦
+          (d, console before after d (prints-shown v (response s c) before after r pr) here,
+            inl (rw (ss, ee, appended-nil s c none) ok))
+      | inr (inr (inr (inl (ss, ee, none, _, pc)))) ↦
+          (d, carries-quiet f v apart P before after d (prints-closes-quiet f v w (response s c) before after r pc) here,
+            inl (rw (ss, ee, appended-nil s c none) ok))
+      | inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, (m, n, p, pw1, sy1, pw2, sy2), pr))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, len) in
+          let d1 = write d (e + 1) body in
+          let l1 : length d1 ≡ length d = length-write d body (e + 1) room1 in
+          let ok1 : OnDisk d1 s e = on_disk-keep d d1 s e ok (omega (room1)) (write-keeps d body e (omega (room1))) in
+          let lb : e + length body ≡ e + length (appended s c) = omega (length-append rest [ 0 ], ap length app) in
+          let ok2 : OnDisk (write d1 e [ tag ]) (next_state s c) (e + length (appended s c)) =
+              subst (λ k. OnDisk (write d1 e [ tag ]) (next_state s c) k) lb
+                (on_disk-commit d s e c tag rest ok fits app room1) in
+          let d2 = write d1 e [ tag ] in
+          let l2 : length d2 ≡ length d = length-write d1 [ tag ] e (omega (l1, room1)) ∙ l1 in
+          let (n1, is1, m1, ev1) = pwrote-every f body (e + 1) before m d pw1 room1 in
+          let c1 : Carries f P d before m d1 =
+              (n1, is1, m1, every-map f (Part d (e + 1) body) P (body-stage d body s e c ok room1) d n1 ev1) in
+          let (n3, is3, m3, ev3) = pwrote-every f [ tag ] e n p d1 pw2 (omega (l1, room1)) in
+          let c3 : Carries f P d1 n p d2 =
+              (n3, is3, m3, every-map f (Part d1 e [ tag ]) P (tag-stage (length d) s e c d1 tag l1 ok1 l2 ok2) d1 n3 ev3) in
+          let p1 : P d1 = (l1, inl ok1) in
+          let p2 : P d2 = (l2, inr ok2) in
+          let mv = carries-join c1 (carries-join (carries-sync f P m n d1 sy1.0 p1)
+              (carries-join c3 (carries-join (carries-sync f P p middle d2 sy2.0 p2)
+                (console middle after d2 (prints-shown v (response s c) middle after r pr) p2)))) in
+          (d2, mv, inl (rw (ss, ee) (on_disk-commit d s e c tag rest ok fits app room1)))
+      | inr (inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, bf, bytes, sh)))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, len) in
+          let tail = λ (x : List ℕ) (px : P x). console middle after x (shows-shown v bytes middle after r sh) px in
+          let Q = λ (x : List ℕ). (length x ≡ length d) × OnDisk x s e in
+          elim bf [
+            | inl pw ↦
+                let (n1, is1, ev1) = pwriting-every f body (e + 1) before middle d pw room1 in
+                let d' = disk_after f d n1 in
+                let q1 : Carries f Q d before middle d' = (n1, is1, refl, every-map f (Part d (e + 1) body) Q (body-kept d body s e ok room1) d n1 ev1) in
+                let qd' : Q d' = carries-final f Q before middle d d' q1 in
+                let c1 : Carries f P d before middle d' = carries-map f Q P (kept-stage (length d) s e c) before middle d d' q1 in
+                (d', carries-join c1 (tail d' (kept-stage (length d) s e c d' qd')), inl (rw (ss, ee) qd'.1))
+            | inr (m, pw1, sy1) ↦
+                let d1 = write d (e + 1) body in
+                let (n1, is1, m1, ev1) = pwrote-every f body (e + 1) before m d pw1 room1 in
+                let c1 : Carries f P d before m d1 = (n1, is1, m1, every-map f (Part d (e + 1) body) P (body-stage d body s e c ok room1) d n1 ev1) in
+                let pd1 : P d1 = carries-final f P before m d d1 c1 in
+                let ok1 : OnDisk d1 s e = on_disk-keep d d1 s e ok (omega (room1)) (write-keeps d body e (omega (room1))) in
+                (d1, carries-join c1 (carries-join (carries-sync f P m middle d1 sy1 pd1) (tail d1 pd1)),
+                  inl (rw (ss, ee) ok1))
+          ]
+      | inr (inr (inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, (m, n, pw1, sy1, more), bytes, ec, r3))))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, len) in
+          let d1 = write d (e + 1) body in
+          let l1 : length d1 ≡ length d = length-write d body (e + 1) room1 in
+          let ok1 : OnDisk d1 s e = on_disk-keep d d1 s e ok (omega (room1)) (write-keeps d body e (omega (room1))) in
+          let lb : e + length body ≡ e + length (appended s c) = omega (length-append rest [ 0 ], ap length app) in
+          let ok2 : OnDisk (write d1 e [ tag ]) (next_state s c) (e + length (appended s c)) =
+              subst (λ k. OnDisk (write d1 e [ tag ]) (next_state s c) k) lb
+                (on_disk-commit d s e c tag rest ok fits app room1) in
+          let d2 = write d1 e [ tag ] in
+          let l2 : length d2 ≡ length d = length-write d1 [ tag ] e (omega (l1, room1)) ∙ l1 in
+          let p1 : P d1 = (l1, inl ok1) in
+          let p2 : P d2 = (l2, inr ok2) in
+          let (n1, is1, m1, ev1) = pwrote-every f body (e + 1) before m d pw1 room1 in
+          let c1 : Carries f P d before m d1 =
+              (n1, is1, m1, every-map f (Part d (e + 1) body) P (body-stage d body s e c ok room1) d n1 ev1) in
+          let front = carries-join c1 (carries-sync f P m n d1 sy1.0 p1) in
+          let tag-part = tag-stage (length d) s e c d1 tag l1 ok1 l2 ok2 in
+          let tail = λ (x : List ℕ) (px : P x). console middle after x (echoing-shown v bytes middle after ec) px in
+          elim more [
+            | inl pw ↦
+                let (n3, is3, ev3) = pwriting-every f [ tag ] e n middle d1 pw (omega (l1, room1)) in
+                let d' = disk_after f d1 n3 in
+                let c3 : Carries f P d1 n middle d' = (n3, is3, refl, every-map f (Part d1 e [ tag ]) P tag-part d1 n3 ev3) in
+                let pd' : P d' = carries-final f P n middle d1 d' c3 in
+                (d', carries-join front (carries-join c3 (tail d' pd')),
+                  elim pd'.1 [
+                    | inl o ↦ inl (rw (ss, ee) o)
+                    | inr o ↦ inr (r3, o)
+                  ])
+            | inr (p, pw2, sy2) ↦
+                let (n3, is3, m3, ev3) = pwrote-every f [ tag ] e n p d1 pw2 (omega (l1, room1)) in
+                let c3 : Carries f P d1 n p d2 = (n3, is3, m3, every-map f (Part d1 e [ tag ]) P tag-part d1 n3 ev3) in
+                (d2, carries-join front (carries-join c3 (carries-join (carries-sync f P p middle d2 sy2 p2) (tail d2 p2))),
+                  inr (r3, ok2))
+          ]
+      | inr (inr (inr (inr (inr (inr (inr (ss, ee, _, same, _))))))) ↦
+          (d, carries-none f P before after d same here, inl (rw (ss, ee) ok))
+    ]
+
+-- The disk after a command, in the model: the calls `run_command` made took the disk `d`, which
+-- held the store `s` with the log ending at `e`, to a disk `d'` of the same length that holds the
+-- journal after, `(s', e')`; or, only when it stopped with status 3 after a failed commit, to one
+-- that holds the store after the command, with the log ending after its record. (Wave 11: the
+-- length clause is new, so that the clauses of commands run one after another chain.)
+pub ran-disk : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (c : Command)
+    (before after : List Exchange) (r : Option ℕ) (s' : State) (e' : ℕ) (d : List ℕ)
+    → Ran f v w s e size c before after r s' e' → length d ≡ size → OnDisk d s e → Fits c
+    → (d' : List ℕ) × Moves f before after d d'
+      × (OnDisk d' s' e' ⊎ ((r ≡ Some 3) × OnDisk d' (next_state s c) (e + length (appended s c))))
+      × (length d' ≡ length d)
+ran-disk f v w s e size c before after r s' e' d ran len ok fits =
+    let (d', cs, out) = ran-every f v w s e size c before after r s' e' d ran len ok fits in
+    (d', carries-moves f _ before after d d' cs, out, (carries-final f (BeforeOrAfter (length d) s e c) before after d d' cs).0)
