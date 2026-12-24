@@ -846,3 +846,17 @@ start from the README).
   every element above, pixel-checked.
 - Inline first, fully proved, before blocks. You own `html`; `nav` only for the title;
   `doc`/`browse` additions only if a needed lemma is missing.
+
+## pageimg: images in pages (branch `pageimg`) — wave 14
+
+Goal: an HTML page's `<img src>` is fetched, decoded and drawn in the browser (standalone `browse/web` and the desktop's browser windows).
+
+Owns: `system/html` (only the `img` step), `system/doc` (a new image block), `system/browse`, `system/nav`, `system/desktop` (worker/browser glue and window title only). Uses `png`, `jpeg`, `fetch`, `gfx` as they are (bug fixes allowed, statements kept).
+
+Steps, each proved and committed on its own:
+1. **doc**: a block kind `Image { target, alt }` with a source syntax line (pick one that cannot collide with existing mark-up; escape as html already does). `doc_words` for it are the alt words; a new `images doc` list beside `links`. Existing theorems keep their statements.
+2. **html**: `<img src alt>` produces that block (target = `link_target base src`), replacing the `[image: ALT]` label when `src` is present. New clause: every element of `images result` is the resolved `src` of an `img` on the page (same shape as `targets`). `links` clause word for word.
+3. **browse**: layout takes a map target -> decoded picture (width, height, RGBA); an image block with a picture occupies `ceil(h / line_height)` rows, scaled down (nearest neighbour, proved bounds: never writes outside the window's content rectangle) when wider than the content width; without a picture it shows the alt label as now. Scrolling and link selection theorems (`TopKept`, `SelKept`) keep their statements.
+4. **nav**: after a page loads, fetch each image target (same scheme rules as navigation: an https page never loads http images; cap count 32, bytes 4 MiB each, pixels 4 Mpx), decode by content (PNG signature / JPEG SOI), store results in the session. A failed or refused image leaves the alt label; it never fails the page. Theorem: a picture shown for target `t` is `decode (body fetched for t)` per the png/jpeg specs.
+5. **desktop + web**: wire it (fetches stay one at a time on the worker); also use `nav::title_for` for the window title when non-empty.
+6. tests: model + pages with a PNG and a baseline JPEG served by `tests/web.py`'s server, screen dumps against the model; a broken image; an http image on an https page.
