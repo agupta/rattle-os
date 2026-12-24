@@ -858,6 +858,71 @@ fn sync_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segment
     ack_stage(t, buf, h, p, out)
 }
 
+// ---- Resets (RFC 9293 3.10.7)
+
+fn rst_hdr(h: &TcpHeader, seq: u32, ack: u32, flags: u8) -> TcpHeader
+    ensures { result ≡ specs.rst_hdr h.now seq ack flags }
+{
+    TcpHeader { src_port: h.dst_port, dst_port: h.src_port, seq, ack, flags, window: 0 }
+}
+
+fn rst_of_ack(h: &TcpHeader) -> TcpHeader
+    ensures { result ≡ specs.rst_of_ack h.now }
+{
+    rst_hdr(h, h.ack, 0, 4)
+}
+
+/// The reset that RFC 9293 (3.10.7.1, CLOSED) sends in answer to segment `h` with data `p` when
+/// there is no connection for it: none to a reset; `<SEQ=SEG.ACK><CTL=RST>` to an ACK; else
+/// `<SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>`. Its payload is empty.
+pub fn reset_reply(h: &TcpHeader, p: &[u8]) -> Option<TcpHeader>
+    ensures { result ≡ specs.reset_reply h.now p.now }
+    ensures form { (r : types.TcpHeader) → result ≡ Some r → specs.ResetForm h.now p.now r }
+{
+    if has_rst(h) {
+        return None;
+    }
+    if has_ack(h) {
+        Some(rst_of_ack(h))
+    } else {
+        let n = (seg_len(h, p) % 4294967296) as u32;
+        Some(rst_hdr(h, 0, seq_add(h.seq, n), 20))
+    }
+}
+
+/// The reset the connection with control block `t` owes segment `h` with data `p` (RFC 9293
+/// 3.10.7.1 to 3.10.7.3): as `reset_reply` when the connection is closed or over; in LISTEN, to
+/// any ACK; in SYN-SENT, to an ACK that does not acknowledge our SYN. The connection's own step
+/// ignores every such segment (`quiet`), so sending the reset and stepping both is consistent.
+pub fn reset_for(t: &Tcb, h: &TcpHeader, p: &[u8]) -> Option<TcpHeader>
+    ensures { result ≡ specs.reset_for t.now h.now p.now }
+    ensures form { (r : types.TcpHeader) → result ≡ Some r → specs.ResetForm h.now p.now r }
+    ensures quiet {
+        (buf : List ℕ) → (r : types.TcpHeader) → result ≡ Some r
+        → specs.step t.now buf (types.Segment h.now p.now) ≡ specs.stay t.now buf
+    }
+{
+    match t.state {
+        State::Closed => reset_reply(h, p),
+        State::Ended => reset_reply(h, p),
+        State::Listening => {
+            if h.dst_port == t.local_port && has_ack(h) && !has_rst(h) {
+                Some(rst_of_ack(h))
+            } else {
+                None
+            }
+        }
+        State::SynSent => {
+            if ports_match(t, h) && has_ack(h) && !syn_acked(t, h) && !has_rst(h) {
+                Some(rst_of_ack(h))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn ports_match(t: &Tcb, h: &TcpHeader) -> bool
     ensures { result ≡ specs.ports_match t.now h.now }
 {

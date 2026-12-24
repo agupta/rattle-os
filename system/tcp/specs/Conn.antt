@@ -453,6 +453,51 @@ step t buf (Send bytes) = send t buf bytes
 step t buf Close = close t buf
 step t buf Tick = tick t buf
 
+-- ---- Resets (RFC 9293 3.10.7). Not part of `step`: the stack asks for them separately, for a
+-- segment that names no connection (`reset_reply`) or one that a connection ignores but RFC 9293
+-- answers with a reset (`reset_for`). A reset carries our ports swapped from the segment's, no
+-- data, and a zero window.
+
+abbrev pub rst_hdr : TcpHeader → ℕ → ℕ → ℕ → TcpHeader
+rst_hdr h seq ack flags = record {
+  src_port = h.dst_port; dst_port = h.src_port; seq = seq; ack = ack; flags = flags; window = 0 }
+
+-- <SEQ=SEG.ACK><CTL=RST>.
+abbrev pub rst_of_ack : TcpHeader → TcpHeader
+rst_of_ack h = rst_hdr h h.ack 0 4
+
+-- 3.10.7.1, CLOSED: a segment with RST is dropped; one with ACK gets <SEQ=SEG.ACK><CTL=RST>;
+-- else <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>.
+abbrev pub reset_reply : TcpHeader → List ℕ → Option TcpHeader
+reset_reply h p =
+    cond (has_rst h) None
+        (Some (cond (has_ack h) (rst_of_ack h) (rst_hdr h 0 (seq_add h.seq (seg_len h p)) 20)))
+
+-- The reset a connection owes a segment: as CLOSED when the connection is closed or over;
+-- in LISTEN (3.10.7.2), any ACK without RST to our port gets <SEQ=SEG.ACK><CTL=RST>; in
+-- SYN-SENT (3.10.7.3), an ACK without RST on our 4-tuple that does not acknowledge our SYN gets
+-- <SEQ=SEG.ACK><CTL=RST>. None otherwise (the synchronized states' reset for an unacceptable
+-- ACK in SYN-RECEIVED is not done).
+abbrev pub reset_for : Tcb → TcpHeader → List ℕ → Option TcpHeader
+reset_for t h p = elim t.state [
+  | Closed ↦ reset_reply h p
+  | Ended ↦ reset_reply h p
+  | Listening ↦
+      cond (eqb h.dst_port t.local_port && (has_ack h && not (has_rst h))) (Some (rst_of_ack h)) None
+  | SynSent ↦
+      cond (ports_match t h && (has_ack h && (not (syn_acked t h) && not (has_rst h))))
+          (Some (rst_of_ack h)) None
+  | _ ↦ None
+]
+
+-- RFC 9293's form of a reset answering `h` (with data `p`), field by field.
+abbrev pub ResetForm : TcpHeader → List ℕ → TcpHeader → Type 0
+ResetForm h p r =
+    (has_rst h ≡ false) × (r.src_port ≡ h.dst_port) × (r.dst_port ≡ h.src_port)
+    × (has_rst r ≡ true) × (has_syn r ≡ false) × (has_fin r ≡ false) × (r.window ≡ 0)
+    × (has_ack h ≡ true → (r.seq ≡ h.ack) × (has_ack r ≡ false))
+    × (has_ack h ≡ false → (r.seq ≡ 0) × (r.ack ≡ seq_add h.seq (seg_len h p)) × (has_ack r ≡ true))
+
 -- ---- What the code does: the step `st`, with the segments appended to the output list.
 
 abbrev pub Did : Step → Tcb → List ℕ → List Segment-Type → List Segment-Type → List ℕ → Type 0
