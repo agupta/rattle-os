@@ -275,6 +275,55 @@ Steps, each building and passing the tests: (1) `store::Index`; (2) the reads in
 with the in-memory store (read lists empty); (3) `Lazy`, `fetch`, the ∀-disk contracts, the scan at
 boot; (4) the 64 MiB test and measurements.
 
+## A store bigger than memory: where it stands
+
+Steps (1), (2) and most of (3) are done, each building with its proofs; the last part of (3), the
+∀-disk contracts of the shell's loop (`run_command` … `serve`) and `run` using the scan and `Lazy`,
+is **not** done. The standalone shell still boots with `read_disk` and `Journal::boot` and keeps
+every object in memory, so boot time and memory are what they were (measured below). Everything
+listed here is proved code on the branch, unused by `run`.
+
+- `//store`: `Index` (above), `parse_record`, `record_want` (`min (want header) rem`: how many bytes
+  the record whose first bytes are `header` takes, `specs.want`), lemmas `parse-found` (the shape
+  of a parsed record) and `parse-want` (a record's length is `want` of its first 9 bytes).
+- `src/lazy.rt`, `Lazy` (model `LazyModel = Idx × ℕ × ℕ`): `new`, `plan` (`PlannedFor
+  (lazy_appended x c)`), `commit` (index `next_index x e c`, end `e + written`, the output for
+  every command but `get` from an empty scratch store with the root). `proofs/Lazy.antt`:
+  `commit-holds`: `Holds d (x, e, size) s → lazy_appended x c ≡ appended s c` and, after the
+  step's writes, `Holds d' (next_index x e c, e', size) (next_state s c)`; `appended-holds`.
+- `read_exact(right, disk, at, len)` (`main.rt`): loops over short reads; `Reads` (only `pread64`
+  calls on the disk), and an answer `b` has `length b ≡ len` and `ReadInto disk at … b` (each read's
+  bytes, in order). `read-into-ok`: with `ReadsOk`, `b ≡ read d at len`.
+- `fetch(table, disk_cap, disk, journal, hash)`: `hashed`, proved with no device assumption: an
+  object returned hashes to `hash`; `absent`: `Some(None)` only if the index has no entry; `io`:
+  `Reads`, and with `Holds d journal s` and `ReadsOk`, an object returned is `lookup s.0 hash`.
+- `disk_size` (`lseek(disk, 0, SEEK_END)`, `Sized`; `ReadOk` also says such an answer is the disk's
+  length) and `scan(right, disk, size)`: for each record its first 9 bytes, then `record_want` of
+  them bytes, parsed with `parse_record`; a put adds `(sha256 data, end + 9, len)` (so boot hashes
+  every object once; the put record carries no hash, so a headers-only boot is not possible with
+  this log format), a root sets the root; it stops where nothing parses. Memory: the index and one
+  record. Proved (`proofs/Scan.antt`, `scan-record`, `scan-put`, `scan-stop` in
+  `proofs/Lazy.antt`, loop invariant `ScanInv`): `Reads`, and with `ReadsOk` and `length d ≡ size`,
+  `Scanned d x e repair`: `Prefix (take e d) (view d x)`, `InLog x.0 e`, `e ≤ length d`, nothing
+  parses at `e`, and `repair` is true only if `e < length d`, false only if the byte at `e` is 0.
+  With `recover-prefix`, that is `recover d ≡ view d x`.
+- The statements already carry the reads (step 2): `Ran` case 3 uses `Answers` (a `get` reads,
+  then the response or a message), `Did`'s `ls`/`cat` use `Reports`, `save`/`rm` start with reads
+  and may end in `ReadFails`, `Sets`/`Saves` read back after the `put` (`Unchecked`). With the
+  in-memory journal all those read lists are empty.
+
+What is missing, concretely: `run_command`, `set_named`, `save_named`, `run_named`, `handle_line`
+and `serve` taking `&mut Lazy`, with `io` clauses of the form `(d s) → Holds d journal.old s →
+ReadsOk disk d io.old io.new → (s') × OLD-SPEC … s … s' × (status 3 ⊎ Holds d' journal.new s')`,
+their 40-odd goals re-answered (`Run.antt`, `Named.antt`, `Session.antt`, the `Serving`
+invariant); `ls`/`cat`/`save`/`rm` reading the root directory and the file with `fetch`; and `run`
+calling `disk_size`, `scan`, `Lazy::new`, `repair_disk`. Not started: the roots history.
+
+**Measured (before; unchanged, as `run` is unchanged).** 64 MiB disk, 3000 objects of 20000 bytes
+(`tests/bigdisk.py`, log end 60039037). Linux (`build/image.elf` against the file): 1.07 s, max RSS
+126756 KB. QEMU (`tests/bigboot.py`): `-m 256M` banner at 6.3 s; `-m 192M` 6.1 s; `-m 160M` 6.8 s;
+`-m 128M` no banner (the whole log in memory does not fit).
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,
@@ -488,7 +537,10 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   between the log's end and the disk's end, and a line must be typed in one go on the console. No
   limit beyond that is enforced.
 - The read loop reads the whole disk into memory at boot (64 KiB at a time), and every object is
-  kept in memory. Reading objects on demand (STAGE5 storage, part 3) was not done.
+  kept in memory. The pieces for reading objects on demand are proved (wave 12, above) but `run`
+  does not use them yet.
+- `ReadsOk` (wave 12) is an assumption about the device, as `disk_step` is: a `pread64` or `lseek`
+  on the disk answers the disk's bytes and size. `fetch`'s `hashed` clause does not need it.
 - `save-boots`'s second case needs `NoClash` (no two stored objects with one hash) as a hypothesis,
   as `save-chain` does.
 - With a display, the end of the console's input no longer ends the shell while the keyboard thread

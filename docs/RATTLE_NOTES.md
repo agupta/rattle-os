@@ -900,3 +900,18 @@ From `image` on the display:
   annotation on the `let`.
 - **A third case in a spec used by older answers:** turning `A ⊎ B` into `A ⊎ (B ⊎ C)` breaks every
   answer `inr x`; they become `inr (inl x)`. Grep the proofs for the spec's name first.
+- **Never `git checkout FILE` to undo a mutation** while other edits to that file are uncommitted:
+  it wipes them. Commit first, and undo the mutation with the reverse `sed`.
+- **A mutation that renames the code's facts fails for the wrong reason:** flipping `!=` to `==`
+  renames `known.if-not-eq…` fields, so the build fails on a missing field, not on the clause.
+  Mutate a value instead (an offset `at` → `at + 1`), which keeps every field name.
+- **`data` is a reserved word** in AnTT (not usable as a binder); `where` and `no` likewise bite.
+- **Abstract state with no ghost field:** when a struct can't hold the abstract value (an index of
+  objects on a disk), quantify it in the contract: `(d s) → Holds d self.now s → ReadsOk … → …`,
+  and split `ReadsOk` over consecutive call lists with a `reads-ok-split` lemma that takes the
+  first list's `Reads` (so the disk does not move between them).
+- **A loop's invariant over a ∀-disk fact:** put the whole implication in the invariant
+  (`ScanInv … = (e ≤ size) × Reads … × ((d) → ReadsOk … before now → … → P d x e)`); each turn
+  splits `ReadsOk` into the part before the turn and the turn's reads.
+- **`rw (sym same)` on a tuple equation** fails with an undetermined implicit; derive each
+  component's equation (`cc only (is)`) and `rw` with the three.

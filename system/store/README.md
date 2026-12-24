@@ -23,6 +23,7 @@ impl Store {
 pub fn put_record(object: &[u8]) -> Vec<u8>;            // one record, as encode writes it
 pub fn root_record(hash: &[u8; 32]) -> Vec<u8>;
 pub fn parse_record(b: &[u8]) -> Option<(Record, usize)>; // the record at the start of b (wave 12)
+pub fn record_want(header: &[u8], rem: usize) -> usize;     // min (want header) rem, header ≤ 9 bytes (wave 12)
 pub struct Index { /* entries: Vec<([u8; 32], usize, usize)>, root */ }  // wave 12
 impl Index {
     pub fn new() -> Index;
@@ -47,7 +48,10 @@ bytes at `at` of `d`. `lemmas/Index.antt`: `lookup-view` (a look-up in `view d x
 points), `view-add` (if the bytes at `at` are the object and the hash is its SHA-256, `view` of the
 index after `add` is `put` of the object), `view-root`, `view-agree` (two disks that agree below
 `e` give the same `view` of an index whose entries end by `e`, `InLog`), and `in-log-*` (`InLog` is
-kept by `add` of an entry that ends by `e`, and by a larger `e`). Tests in `src/tests.rt`.
+kept by `add` of an entry that ends by `e`, and by a larger `e`). `record_want` is `min (specs.want
+header) rem`, how many bytes the record whose first (up to 9) bytes are `header` takes; `parse-found`
+gives the shape of a parsed record and `parse-want` that its length is `want` of its first 9 bytes,
+so a reader can read a record's header, then exactly the record. Tests in `src/tests.rt`.
 
 `recover_end` also ensures `Prefix (take end log) store` (`specs/Boundary.antt`: the bytes before
 `end` are complete records that replay to `store`, whatever follows them) and that nothing parses
