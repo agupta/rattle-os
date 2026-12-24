@@ -179,6 +179,8 @@ fn with_state(t: &Tcb, state: State) -> Tcb
         timer: t.timer,
         rto: t.rto,
         dupacks: t.dupacks,
+        cwnd: t.cwnd,
+        ssthresh: t.ssthresh,
     }
 }
 
@@ -250,12 +252,19 @@ fn unsent(t: &Tcb, buf: &[u8]) -> usize
     if buf.len() > f { buf.len() - f } else { 0 }
 }
 
+fn usable(t: &Tcb) -> u32
+    ensures { result ≡ specs.usable t.now }
+{
+    let w = t.wnd as u32;
+    if t.cwnd < w { t.cwnd } else { w }
+}
+
 fn next_size(t: &Tcb, buf: &[u8]) -> u32
     ensures { result ≡ specs.next_size t.now buf.now }
 {
     let u = unsent(t, buf);
     let m = if u < 536 { u as u32 } else { 536 };
-    let w = t.wnd as u32;
+    let w = usable(t);
     let room = if w > t.flight { w - t.flight } else { 0 };
     if m < room { m } else { room }
 }
@@ -290,6 +299,8 @@ fn push(t: &Tcb, buf: &[u8]) -> Option<(Tcb, Segment)>
             timer: t.timer,
             rto: t.rto,
             dupacks: t.dupacks,
+            cwnd: t.cwnd,
+            ssthresh: t.ssthresh,
         };
         return Some((s, data_seg(t, snd_nxt(t), p)));
     }
@@ -308,6 +319,8 @@ fn push(t: &Tcb, buf: &[u8]) -> Option<(Tcb, Segment)>
             timer: t.timer,
             rto: t.rto,
             dupacks: t.dupacks,
+            cwnd: t.cwnd,
+            ssthresh: t.ssthresh,
         };
         return Some((s, fin_seg(t, snd_nxt(t))));
     }
@@ -430,6 +443,8 @@ fn active_open(t: Tcb, buf: Vec<u8>, out: &mut Vec<Segment>) -> (Tcb, Vec<u8>, V
                 timer: t.timer,
                 rto: t.rto,
                 dupacks: t.dupacks,
+                cwnd: t.cwnd,
+                ssthresh: t.ssthresh,
             };
             out.push(syn_seg(&s));
             stay(s, buf)
@@ -488,6 +503,8 @@ fn listen_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (T
         timer: t.timer,
         rto: t.rto,
         dupacks: t.dupacks,
+        cwnd: t.cwnd,
+        ssthresh: t.ssthresh,
     };
     out.push(synack_seg(&s));
     stay(s, buf)
@@ -529,6 +546,8 @@ fn synsent_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (
             timer: t.timer,
             rto: t.rto,
             dupacks: t.dupacks,
+            cwnd: t.cwnd,
+            ssthresh: t.ssthresh,
         };
         return finish(s, buf, true, Vec::new(), out);
     }
@@ -546,6 +565,8 @@ fn synsent_seg(t: Tcb, buf: Vec<u8>, h: &TcpHeader, out: &mut Vec<Segment>) -> (
         timer: t.timer,
         rto: t.rto,
         dupacks: t.dupacks,
+        cwnd: t.cwnd,
+        ssthresh: t.ssthresh,
     };
     out.push(synack_seg(&s));
     stay(s, buf)
@@ -625,6 +646,8 @@ fn data_stage(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segme
         timer: t.timer,
         rto: t.rto,
         dupacks: t.dupacks,
+        cwnd: t.cwnd,
+        ssthresh: t.ssthresh,
     };
     let owe = 0 < p.len() + bit(has_fin(h)) as usize && !is_ended(s.state);
     finish(s, buf, owe, got, out)
@@ -649,6 +672,41 @@ fn acked_data(t: &Tcb, h: &TcpHeader) -> u32
     if a < t.flight { a } else { t.flight }
 }
 
+fn in_recovery(t: &Tcb) -> bool
+    ensures { result ≡ specs.in_recovery t.now }
+{
+    3 <= t.dupacks
+}
+
+/// The largest congestion window.
+pub const CWND_MAX: u32 = 65535;
+
+fn grow(t: &Tcb, n: u32) -> u32
+    ensures { result ≡ specs.grow t.now n }
+{
+    let c = t.cwnd as u64;
+    let g = if t.cwnd < t.ssthresh {
+        c + if n < 536 { n as u64 } else { 536 }
+    } else {
+        let q = if t.cwnd == 0 { 0 } else { 287296 / c };
+        c + if 1 < q { q } else { 1 }
+    };
+    if g < CWND_MAX as u64 { g as u32 } else { CWND_MAX }
+}
+
+fn on_ack(t: &Tcb, h: &TcpHeader) -> u32
+    ensures { result ≡ specs.on_ack t.now h.now }
+{
+    let a = acked_data(t, h);
+    if a == 0 {
+        t.cwnd
+    } else if in_recovery(t) {
+        t.ssthresh
+    } else {
+        grow(t, a)
+    }
+}
+
 fn take_ack(t: &Tcb, h: &TcpHeader) -> Tcb
     ensures { result ≡ specs.take_ack t.now h.now }
 {
@@ -666,6 +724,8 @@ fn take_ack(t: &Tcb, h: &TcpHeader) -> Tcb
         timer: t.timer,
         rto: t.rto,
         dupacks: t.dupacks,
+        cwnd: on_ack(t, h),
+        ssthresh: t.ssthresh,
     }
 }
 
@@ -696,6 +756,8 @@ fn ack_stage(t: Tcb, buf: Vec<u8>, h: &TcpHeader, p: &[u8], out: &mut Vec<Segmen
                 timer: t.timer,
                 rto: t.rto,
                 dupacks: t.dupacks,
+                cwnd: t.cwnd,
+                ssthresh: t.ssthresh,
             };
             return data_stage(s, buf, h, p, out);
         }
@@ -862,6 +924,8 @@ fn with_nxt(t: &Tcb, nxt: u32) -> Tcb
         timer: t.timer,
         rto: t.rto,
         dupacks: t.dupacks,
+        cwnd: t.cwnd,
+        ssthresh: t.ssthresh,
     }
 }
 
@@ -1082,15 +1146,65 @@ fn new_timer(t: &Tcb, tick: bool, u: &Tcb) -> u32
     t.timer - bit(tick)
 }
 
-fn new_dups(t: &Tcb, dup: bool, u: &Tcb) -> u32
-    ensures { result ≡ specs.new_dups t.now dup u.now }
+fn new_dups(t: &Tcb, tick: bool, dup: bool, u: &Tcb) -> u32
+    ensures { result ≡ specs.new_dups t.now tick dup u.now }
 {
     if dup {
         if t.dupacks < 3 { t.dupacks + 1 } else { 3 }
-    } else if acked_new(t, u) {
+    } else if acked_new(t, u) || fired(t, tick) {
         0
     } else {
         t.dupacks
+    }
+}
+
+fn half_flight(t: &Tcb) -> u32
+    ensures { result ≡ specs.half_flight t.now }
+{
+    let h = t.flight / 2;
+    if h < 1072 { 1072 } else { h }
+}
+
+fn third_dup(t: &Tcb, dup: bool) -> bool
+    ensures { result ≡ specs.third_dup t.now dup }
+{
+    dup && t.dupacks == 2
+}
+
+/// The congestion window's reaction to a timeout or to duplicate ACKs (`specs.congest`).
+fn congest(t: &Tcb, tick: bool, dup: bool) -> Tcb
+    ensures { result ≡ specs.congest t.now tick dup }
+{
+    let lost = fired(t, tick);
+    let third = third_dup(t, dup);
+    let ssthresh = if lost || third { half_flight(t) } else { t.ssthresh };
+    let cwnd = if lost {
+        SEND_MSS
+    } else if third {
+        let w = half_flight(t) as u64 + 1608;
+        if w < CWND_MAX as u64 { w as u32 } else { CWND_MAX }
+    } else if dup && in_recovery(t) {
+        let w = t.cwnd as u64 + 536;
+        if w < CWND_MAX as u64 { w as u32 } else { CWND_MAX }
+    } else {
+        t.cwnd
+    };
+    Tcb {
+        state: t.state,
+        local_port: t.local_port,
+        remote_port: t.remote_port,
+        iss: t.iss,
+        una: t.una,
+        wnd: t.wnd,
+        flight: t.flight,
+        fin_sent: t.fin_sent,
+        irs: t.irs,
+        nxt: t.nxt,
+        timer: t.timer,
+        rto: t.rto,
+        dupacks: t.dupacks,
+        cwnd,
+        ssthresh,
     }
 }
 
@@ -1111,7 +1225,9 @@ fn arm(t: &Tcb, tick: bool, dup: bool, u: &Tcb) -> Tcb
         nxt: u.nxt,
         timer: new_timer(t, tick, u),
         rto: new_rto(t, tick, u),
-        dupacks: new_dups(t, dup, u),
+        dupacks: new_dups(t, tick, dup, u),
+        cwnd: u.cwnd,
+        ssthresh: u.ssthresh,
     }
 }
 
@@ -1143,6 +1259,8 @@ impl Conn {
                 timer: 0,
                 rto: 5,
                 dupacks: 0,
+                cwnd: 2144,
+                ssthresh: 65535,
             },
             buf: Vec::new(),
             rq: Vec::new(),
@@ -1229,29 +1347,39 @@ pub fn step(conn: &mut Conn, ev: Event, out: &mut Vec<Segment>) -> Vec<u8>
         × (specs.is_dup conn.old.tcb ev ≡ false → conn.new.tcb.una ≢ conn.old.tcb.una → conn.new.tcb.dupacks ≡ 0)
     }
     // Fast retransmit (RFC 5681 3.2): the third duplicate ACK in a row sends the oldest
-    // unacknowledged data again, right after the machine's segments.
+    // unacknowledged data again, right after the machine's segments. (The machine's step is the
+    // one the connection runs: on the control block after the congestion window's reaction.)
     ensures fast_retransmit {
         specs.is_dup conn.old.tcb ev ≡ true → conn.old.tcb.dupacks ≡ 2
-        → specs.sends_data (specs.step conn.old.tcb conn.old.buf ev).0.state ≡ true
-        → 0 < (specs.step conn.old.tcb conn.old.buf ev).0.flight
-        → (pre : List types.Segment-Type) × (length pre ≡ length (specs.step conn.old.tcb conn.old.buf ev).2)
+        → specs.sends_data (specs.step (specs.congest conn.old.tcb (specs.is_tick ev) (specs.is_dup conn.old.tcb ev)) conn.old.buf ev).0.state ≡ true
+        → 0 < (specs.step (specs.congest conn.old.tcb (specs.is_tick ev) (specs.is_dup conn.old.tcb ev)) conn.old.buf ev).0.flight
+        → (pre : List types.Segment-Type) × (length pre ≡ length (specs.step (specs.congest conn.old.tcb (specs.is_tick ev) (specs.is_dup conn.old.tcb ev)) conn.old.buf ev).2)
           × (rest : List types.Segment-Type)
           × (drop (length out.old) out.new
              ≡ pre ++ (specs.data_seg conn.new.tcb conn.new.tcb.una
-                         (take (specs.resend_size (specs.step conn.old.tcb conn.old.buf ev).0 conn.new.buf) conn.new.buf)
+                         (take (specs.resend_size (specs.step (specs.congest conn.old.tcb (specs.is_tick ev) (specs.is_dup conn.old.tcb ev)) conn.old.buf ev).0 conn.new.buf) conn.new.buf)
                        ∷ rest))
     }
     // The reassembly queue holds at most 32 segments.
     ensures queue_bound { length conn.old.rq ≤ 32 → length conn.new.rq ≤ 32 }
+    // The window in use (RFC 5681): if this event sent any data for the first time (fewer bytes
+    // are left unsent than before, counting those it queued), the bytes in flight are within the
+    // smaller of the congestion window and the peer's window.
+    ensures window {
+        conn.old.tcb.flight ≤ length conn.old.buf
+        → specs.unsent conn.new.tcb conn.new.buf < specs.unsent conn.old.tcb conn.old.buf + length (specs.queued conn.old.tcb ev)
+        → conn.new.tcb.flight ≤ min conn.new.tcb.cwnd conn.new.tcb.wnd
+    }
 {
     let t = conn.tcb;
     let tick = is_tick(&ev);
     let dup = is_dup(&t, &ev);
+    let t1 = congest(&t, tick, dup);
     let hs = held(&ev);
     let buf = core::mem::replace(&mut conn.buf, Vec::new());
     let mut q = core::mem::replace(&mut conn.rq, Vec::new());
     let mut segs: Vec<Segment> = Vec::new();
-    let (s, b, mut got) = transition(t, buf, ev, &mut segs);
+    let (s, b, mut got) = transition(t1, buf, ev, &mut segs);
     enqueue(&s, &mut q, hs);
     let (d, q2, dg) = drain(budget(&t, &s), s, q);
     put_segs(dg.len() != 0, d.nxt, &segs, out);

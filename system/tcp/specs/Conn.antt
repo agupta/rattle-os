@@ -38,6 +38,22 @@ rcv_wnd = 16384
 abbrev pub send_mss : ℕ
 send_mss = 536
 
+-- ---- Congestion control (RFC 5681)
+
+-- The initial congestion window: 4 segments of our MSS (RFC 5681 3.1, for an SMSS of at most
+-- 1095 bytes).
+abbrev pub init_cwnd : ℕ
+init_cwnd = 2144
+
+-- The initial slow-start threshold: as high as the largest window a peer can announce without
+-- window scaling (RFC 5681 3.1: "arbitrarily high").
+abbrev pub ssthresh_init : ℕ
+ssthresh_init = 65535
+
+-- The congestion window never grows beyond this (no peer window, unscaled, is larger).
+abbrev pub cwnd_max : ℕ
+cwnd_max = 65535
+
 -- ---- Flags of a header
 
 abbrev pub has_fin : TcpHeader → Bool
@@ -171,10 +187,14 @@ fin_seg t seq = seg t seq t.nxt 17 []
 abbrev pub unsent : Tcb → List ℕ → ℕ
 unsent t buf = length buf - t.flight
 
+-- The window in use: the smaller of the congestion window and the peer's window (RFC 5681 2).
+abbrev pub usable : Tcb → ℕ
+usable t = min t.cwnd t.wnd
+
 -- The size of the next new data segment: what is unsent, at most one MSS, within what the
--- peer's window leaves after the bytes in flight.
+-- window in use leaves after the bytes in flight.
 abbrev pub next_size : Tcb → List ℕ → ℕ
-next_size t buf = min (min (unsent t buf) send_mss) (t.wnd - t.flight)
+next_size t buf = min (min (unsent t buf) send_mss) (usable t - t.flight)
 
 -- One new segment, if there is one to send: the next unsent bytes, at SND.NXT; else our FIN,
 -- once every byte is sent.
@@ -357,14 +377,36 @@ outstanding t = t.flight + fin_out t
 abbrev pub acked_data : Tcb → TcpHeader → ℕ
 acked_data t h = min (acked t h) t.flight
 
+-- Fast recovery (RFC 5681 3.2) lasts from the third duplicate ACK until new data is
+-- acknowledged.
+abbrev pub in_recovery : Tcb → Bool
+in_recovery t = leb 3 t.dupacks
+
+-- The congestion window after n new bytes are acknowledged, outside fast recovery: slow start
+-- below ssthresh (RFC 5681 3.1, eq. 2: at most one SMSS per ACK), else congestion avoidance
+-- (eq. 3: SMSS*SMSS/cwnd per ACK, at least 1 byte); never beyond `cwnd_max`.
+abbrev pub grow : Tcb → ℕ → ℕ
+grow t n =
+    min (cond (ltb t.cwnd t.ssthresh) (t.cwnd + min n send_mss)
+             (t.cwnd + max 1 (send_mss * send_mss / t.cwnd)))
+        cwnd_max
+
+-- The congestion window after an ACK: unchanged if it acknowledges no new data; in fast recovery,
+-- deflated to ssthresh (RFC 5681 3.2, step 6); else grown.
+abbrev pub on_ack : Tcb → TcpHeader → ℕ
+on_ack t h =
+    cond (eqb (acked_data t h) 0) t.cwnd (cond (in_recovery t) t.ssthresh (grow t (acked_data t h)))
+
 -- An acceptable ACK: SND.UNA moves to it, the acknowledged bytes leave flight (the buffer drops
--- them), the peer's window is taken, and an acknowledged FIN moves the state on.
+-- them), the peer's window is taken, the congestion window follows, and an acknowledged FIN
+-- moves the state on.
 abbrev pub take_ack : Tcb → TcpHeader → Tcb
 take_ack t h = record t {
   una = h.ack;
   flight = t.flight - acked_data t h;
   wnd = h.window;
-  state = cond (ltb t.flight (acked t h)) (after_fin_acked t.state) t.state }
+  state = cond (ltb t.flight (acked t h)) (after_fin_acked t.state) t.state;
+  cwnd = on_ack t h }
 
 abbrev pub ack_stage : Tcb → List ℕ → TcpHeader → List ℕ → Step
 ack_stage t buf h p =
@@ -509,9 +551,9 @@ new_timer t tick u =
     (t.timer - bit tick)))
 
 -- Duplicate ACKs in a row (up to 3): one more on a duplicate, none once something new is
--- acknowledged.
-abbrev pub new_dups : Tcb → Bool → Tcb → ℕ
-new_dups t dup u = cond dup (min (t.dupacks + 1) 3) (cond (acked_new t u) 0 t.dupacks)
+-- acknowledged or the retransmission timer went off (a timeout ends fast recovery).
+abbrev pub new_dups : Tcb → Bool → Bool → Tcb → ℕ
+new_dups t tick dup u = cond dup (min (t.dupacks + 1) 3) (cond (acked_new t u || fired t tick) 0 t.dupacks)
 
 -- After the step from t to u (on an event that is a tick or not, a duplicate ACK or not): the
 -- timers, and the end of TIME-WAIT.
@@ -520,7 +562,7 @@ arm t tick dup u = record u {
   state = cond (ends t tick u) Ended u.state;
   timer = new_timer t tick u;
   rto = new_rto t tick u;
-  dupacks = new_dups t dup u }
+  dupacks = new_dups t tick dup u }
 
 -- ---- The reassembly queue (RFC 9293 3.10.7.4: segments that start after RCV.NXT, in the window,
 -- are kept to be delivered once the bytes before them arrive)
@@ -607,21 +649,44 @@ abbrev pub reacks : ℕ → List Segment-Type → List Segment-Type
 reacks n [] = []
 reacks n (s ∷ rest) = reack n s ∷ reacks n rest
 
+-- ---- The congestion window on loss (RFC 5681 3.1 and 3.2)
+
+-- ssthresh after a loss: half of what is in flight, at least two segments (eq. 4).
+abbrev pub half_flight : Tcb → ℕ
+half_flight t = max (t.flight / 2) (2 * send_mss)
+
+-- The event is the third duplicate ACK in a row: fast retransmit.
+abbrev pub third_dup : Tcb → Bool → Bool
+third_dup t dup = dup && eqb t.dupacks 2
+
+-- Before the machine's step, on an event that is a tick or not, a duplicate ACK or not: when the
+-- retransmission timer goes off, ssthresh is halved and the window is one segment (loss window,
+-- 3.1); on the third duplicate ACK, ssthresh is halved and the window is ssthresh plus the three
+-- segments that left the network (3.2, steps 2 and 3); each further duplicate ACK in fast
+-- recovery inflates it by one segment (step 4). Only `cwnd` and `ssthresh` change, so every
+-- segment this event sends is limited by the window as it stands after the loss.
+abbrev pub congest : Tcb → Bool → Bool → Tcb
+congest t tick dup = record t {
+  ssthresh = cond (fired t tick || third_dup t dup) (half_flight t) t.ssthresh;
+  cwnd = cond (fired t tick) send_mss
+           (cond (third_dup t dup) (min (half_flight t + 3 * send_mss) cwnd_max)
+           (cond (dup && in_recovery t) (min (t.cwnd + send_mss) cwnd_max) t.cwnd)) }
+
 -- ---- A step of a connection
 
 -- The new connection, the segments sent, the bytes delivered.
 abbrev pub Run : Type 0
 Run = Conn × List Segment-Type × List ℕ
 
--- The machine's step; the event's segment queued if it is ahead; the queue drained into the
--- stream; the fast retransmit; new segments; the timers. The machine's segments acknowledge the
--- final RCV.NXT.
+-- The congestion window's reaction to loss; the machine's step; the event's segment queued if it
+-- is ahead; the queue drained into the stream; the fast retransmit; new segments; the timers. The
+-- machine's segments acknowledge the final RCV.NXT.
 abbrev pub conn_step : Conn → Event → Run
 conn_step c ev =
-    let r = step c.tcb c.buf ev in
+    let dup = is_dup c.tcb ev in
+    let r = step (congest c.tcb (is_tick ev) dup) c.buf ev in
     let q = enqueue r.0 c.rq ev in
     let d = drain rq_max (budget c.tcb r.0) r.0 q in
-    let dup = is_dup c.tcb ev in
     let pa = push_all burst d.0 r.1 in
     (record { tcb = arm c.tcb (is_tick ev) dup pa.0; buf = r.1; rq = d.1 },
      cond (eqb (length d.2) 0) r.2 (reacks d.0.nxt r.2) ++ (fast_rtx c.tcb dup d.0 r.1 ++ pa.1),
@@ -635,4 +700,5 @@ DidConn r c old new got = (c ≡ r.0) × (new ≡ old ++ r.1) × (got ≡ r.2)
 abbrev pub fresh : ℕ → ℕ → ℕ → Tcb
 fresh local remote iss = record {
   state = Closed; local_port = local; remote_port = remote; iss = iss; una = iss; wnd = 0; flight = 0;
-  fin_sent = false; irs = 0; nxt = 0; timer = 0; rto = rto_min; dupacks = 0 }
+  fin_sent = false; irs = 0; nxt = 0; timer = 0; rto = rto_min; dupacks = 0; cwnd = init_cwnd;
+  ssthresh = ssthresh_init }

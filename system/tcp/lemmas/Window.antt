@@ -1,0 +1,281 @@
+-- The window in use (RFC 5681): every new data segment is sent only within the smaller of the
+-- congestion window and the peer's window. Stated per step: either nothing was sent for the first
+-- time (no fewer bytes are unsent than before, plus those queued), or the bytes in flight are
+-- within that window (`WinOk`, specs/Props.antt).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use drop-append_of_le, drop-drop, drop-nil, drop_of_length-le, length-append, length-drop, length-take, take-length
+from Rattle.net.specs.Lemmas.Shapes use bool-cases, true-false
+from Rattle.tcp.types use
+    Conn, TcpHeader, Tcb, State, Closed, Listening, SynSent, SynRcvd, Established, FinWait1, FinWait2,
+    CloseWait, Closing, LastAck, TimeWait, Ended, Event, Open, Listen, Segment, Send, Close, Tick,
+    Segment-Type
+from Rattle.tcp.specs.Seq use seq_add, seq_diff
+from Rattle.tcp.specs.Conn use
+    Step, accepts_send, ack_seg, ack_stage, acceptable, acked, acked_data, active_open, after_close, after_fin,
+    after_fin_acked, answer, behind, bit, close, data_seg, data_stage, deliver, fin_out, fin_seg, fin_taken, fin_wanted,
+    finish, has_ack, has_fin, has_rst, has_syn, in_order, is_ended, is_synrcvd, listen_seg, next_size, outstanding,
+    passive_open, ports_match, push, rcv_wnd, receives, resend, resend_size, seg, seg_len, segment, send, send_mss,
+    sends_data, snd_nxt, stay, step, sync_seg, syn_acked, syn_out, syn_seg, synack_seg, synsent_seg, take_ack, tick,
+    unsent, expired, retx, on_ack, usable, push_all, congest, conn_step, arm, is_tick, is_dup, budget, drain, rq_max, enqueue, burst
+from Rattle.tcp.specs.Props use
+    AckForward, Each, EventOk, HeaderOk, Honest, SendInv, TcbOk, WellFormed, after_peer_fin,
+    before_syn_acked, fin_acked_state, handshaking, queued, stream_pos, syn_acked_state, synced, WinOk
+from Rattle.tcp.specs.Lemmas.Shape use push-cases
+from Rattle.tcp.specs.Lemmas.Queue use NxtOnly, drain-only
+from Rattle.tcp.specs.Lemmas.Run use C1, R, Q, Dr, Pa, dr-only, queued-congest
+
+-- ---- One step of the machine
+
+abbrev pub WinStep : Tcb → List ℕ → ℕ → Step → Type 0
+WinStep t buf n r = (unsent t buf + n ≤ unsent r.0 r.1) ⊎ WinOk r.0
+
+pub win-along : (t : Tcb) (buf : List ℕ) (n : ℕ) (r q : Step) → r ≡ q → WinStep t buf n q → WinStep t buf n r
+win-along t buf n r q e w = subst (λ x. WinStep t buf n x) (sym e) w
+
+pub win-cond : (t : Tcb) (buf : List ℕ) (n : ℕ) (b : Bool) (x y : Step) → WinStep t buf n x → WinStep t buf n y
+    → WinStep t buf n (cond b x y)
+win-cond t buf n b x y wx wy = elim (bool-cases b) [ | inl e ↦ rw e wx | inr e ↦ rw e wy ]
+
+-- From a control block and buffer with no more unsent than v's.
+pub win-pre : (t : Tcb) (buf : List ℕ) (n : ℕ) (v : Tcb) (buf2 : List ℕ) (r : Step) → unsent t buf + n ≤ unsent v buf2
+    → WinStep v buf2 0 r → WinStep t buf n r
+win-pre t buf n v buf2 r le w = elim w [ | inl a ↦ inl (omega (le, a)) | inr b ↦ inr b ]
+
+-- A new data segment leaves the bytes in flight within the window in use.
+pub win-push-data : (t : Tcb) (buf : List ℕ) → (sends_data t.state && ltb 0 (next_size t buf)) ≡ true
+    → WinOk (record t { flight = t.flight + next_size t buf })
+win-push-data t buf c = let np : 0 < next_size t buf = grind (c) in omega (np)
+
+pub win-finish : (t : Tcb) (buf : List ℕ) (owe : Bool) (got : List ℕ) → WinStep t buf 0 (finish t buf owe got)
+win-finish t buf owe got = elim (push-cases t buf) [
+  | inl it ↦ let e : finish t buf owe got ≡ (t, buf, cond owe [ ack_seg t ] [], got) = rw it.0 refl in
+             win-along t buf 0 (finish t buf owe got) (t, buf, cond owe [ ack_seg t ] [], got) e (inl omega)
+  | inr more ↦ elim more [
+      | inl it ↦
+          let u = record t { flight = t.flight + next_size t buf } in
+          let x = data_seg t (snd_nxt t) (take (next_size t buf) (drop t.flight buf)) in
+          win-along t buf 0 (finish t buf owe got) (u, buf, [ x ], got) (rw it.1 refl) (inr (win-push-data t buf it.0))
+      | inr it ↦
+          let u = record t { fin_sent = true } in
+          win-along t buf 0 (finish t buf owe got) (u, buf, [ fin_seg t (snd_nxt t) ], got) (rw it.2 refl) (inl omega)
+    ]
+]
+
+pub win-fin : (t : Tcb) (buf : List ℕ) (v : Tcb) (owe : Bool) (got : List ℕ) → v.flight ≤ t.flight
+    → WinStep t buf 0 (finish v buf owe got)
+win-fin t buf v owe got le = win-pre t buf 0 v buf (finish v buf owe got) omega (win-finish v buf owe got)
+
+pub win-keep : (t : Tcb) (buf : List ℕ) (s : Tcb) (segs : List Segment-Type) (got : List ℕ) → s.flight ≤ t.flight
+    → WinStep t buf 0 (s, buf, segs, got)
+win-keep t buf s segs got le = inl omega
+
+pub win-stay : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (stay t buf)
+win-stay t buf = inl omega
+
+pub win-answer : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (answer t buf)
+win-answer t buf = inl omega
+
+pub win-stay-ended : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (stay (record t { state = Ended }) buf)
+win-stay-ended t buf = inl omega
+
+pub win-data_stage : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → WinStep t buf 0 (data_stage t buf h p)
+win-data_stage t buf h p =
+    let got = deliver t h p in
+    let fin = fin_taken t h p in
+    let s = record t { nxt = seq_add t.nxt (length got + bit fin); state = cond fin (after_fin t.state) t.state } in
+    let owe = ltb 0 (length p + bit (has_fin h)) && not (is_ended s.state) in
+    win-fin t buf s owe got omega
+
+pub win-ack_stage : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → WinStep t buf 0 (ack_stage t buf h p)
+win-ack_stage t buf h p =
+    let u = record t { state = Established; una = h.ack; wnd = h.window } in
+    let a = acked_data t h in
+    let b2 = drop a buf in
+    let l2 = length-drop a buf in
+    let ta : unsent t buf + 0 ≤ unsent (take_ack t h) b2 = omega (l2) in
+    win-cond t buf 0 (is_synrcvd t.state) _ _
+        (win-cond t buf 0 (eqb h.ack (seq_add t.iss 1)) _ _
+            (win-pre t buf 0 u buf (data_stage u buf h p) omega (win-data_stage u buf h p))
+            (win-stay t buf))
+        (win-cond t buf 0 (leb (acked t h) (outstanding t)) _ _
+            (win-pre t buf 0 (take_ack t h) b2 (data_stage (take_ack t h) b2 h p) ta (win-data_stage (take_ack t h) b2 h p))
+            (win-cond t buf 0 (ltb (acked t h) 2147483648) _ _ (win-answer t buf) (win-data_stage t buf h p)))
+
+pub win-sync_seg : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → WinStep t buf 0 (sync_seg t buf h p)
+win-sync_seg t buf h p =
+    win-cond t buf 0 (not (acceptable t h p)) _ _
+        (win-cond t buf 0 (has_rst h) _ _ (win-stay t buf) (win-answer t buf))
+        (win-cond t buf 0 (has_rst h) _ _
+            (win-cond t buf 0 (eqb (behind t h) 0) _ _ (win-stay-ended t buf) (win-answer t buf))
+            (win-cond t buf 0 (has_syn h) _ _ (win-answer t buf)
+                (win-cond t buf 0 (not (has_ack h)) _ _ (win-stay t buf) (win-ack_stage t buf h p))))
+
+pub win-listen_seg : (t : Tcb) (buf : List ℕ) (h : TcpHeader) → WinStep t buf 0 (listen_seg t buf h)
+win-listen_seg t buf h =
+    let s = record t {
+      state = SynRcvd; remote_port = h.src_port; irs = h.seq; nxt = seq_add h.seq 1;
+      una = t.iss; wnd = h.window; flight = 0; fin_sent = false } in
+    win-cond t buf 0 (has_rst h || (has_ack h || not (has_syn h))) _ _ (win-stay t buf)
+        (win-keep t buf s [ synack_seg s ] [] omega)
+
+pub win-synsent_seg : (t : Tcb) (buf : List ℕ) (h : TcpHeader) → WinStep t buf 0 (synsent_seg t buf h)
+win-synsent_seg t buf h =
+    let u = record t { state = Established; irs = h.seq; nxt = seq_add h.seq 1; una = h.ack; wnd = h.window } in
+    let s = record t { state = SynRcvd; irs = h.seq; nxt = seq_add h.seq 1 } in
+    win-cond t buf 0 (has_ack h && not (syn_acked t h)) _ _ (win-stay t buf)
+        (win-cond t buf 0 (has_rst h) _ _
+            (win-cond t buf 0 (syn_acked t h) _ _ (win-stay-ended t buf) (win-stay t buf))
+            (win-cond t buf 0 (not (has_syn h)) _ _ (win-stay t buf)
+                (win-cond t buf 0 (syn_acked t h) _ _ (win-fin t buf u true [] omega)
+                    (win-keep t buf s [ synack_seg s ] [] omega))))
+
+pub win-segment : (t : Tcb) (buf : List ℕ) (h : TcpHeader) (p : List ℕ) → WinStep t buf 0 (segment t buf h p)
+win-segment t buf h p =
+    let r = segment t buf h p in
+    elim t.state as (λ x. t.state ≡ x → WinStep t buf 0 r) [
+      | Closed ↦ λ e. win-along t buf 0 r (stay t buf) (rw e refl) (win-stay t buf)
+      | Ended ↦ λ e. win-along t buf 0 r (stay t buf) (rw e refl) (win-stay t buf)
+      | Listening ↦ λ e.
+          win-along t buf 0 r (cond (eqb h.dst_port t.local_port) (listen_seg t buf h) (stay t buf)) (rw e refl)
+              (win-cond t buf 0 (eqb h.dst_port t.local_port) _ _ (win-listen_seg t buf h) (win-stay t buf))
+      | SynSent ↦ λ e.
+          win-along t buf 0 r (cond (ports_match t h) (synsent_seg t buf h) (stay t buf)) (rw e refl)
+              (win-cond t buf 0 (ports_match t h) _ _ (win-synsent_seg t buf h) (win-stay t buf))
+      | _ ↦ λ e.
+          win-along t buf 0 r (cond (ports_match t h) (sync_seg t buf h p) (stay t buf)) (rw e refl)
+              (win-cond t buf 0 (ports_match t h) _ _ (win-sync_seg t buf h p) (win-stay t buf))
+    ] refl
+
+pub win-resend : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (resend t buf)
+win-resend t buf =
+    win-cond t buf 0 (ltb 0 t.flight) _ _ (win-keep t buf t [ data_seg t t.una (take (resend_size t buf) buf) ] [] omega)
+        (win-cond t buf 0 (eqb (fin_out t) 1) _ _ (win-keep t buf t [ fin_seg t t.una ] [] omega)
+            (win-fin t buf t false [] omega))
+
+pub win-retx : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (retx t buf)
+win-retx t buf = win-cond t buf 0 (expired t) _ _ (win-resend t buf) (win-stay t buf)
+
+pub win-tick : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (tick t buf)
+win-tick t buf =
+    let r = tick t buf in
+    let re : r ≡ retx t buf → WinStep t buf 0 r = λ q. win-along t buf 0 r (retx t buf) q (win-retx t buf) in
+    elim t.state as (λ x. t.state ≡ x → WinStep t buf 0 r) [
+      | SynSent ↦ λ e.
+          win-along t buf 0 r (cond (expired t) (t, buf, [ syn_seg t ], []) (stay t buf)) (rw e refl)
+              (win-cond t buf 0 (expired t) _ _ (win-keep t buf t [ syn_seg t ] [] omega) (win-stay t buf))
+      | SynRcvd ↦ λ e.
+          win-along t buf 0 r (cond (expired t) (t, buf, [ synack_seg t ], []) (stay t buf)) (rw e refl)
+              (win-cond t buf 0 (expired t) _ _ (win-keep t buf t [ synack_seg t ] [] omega) (win-stay t buf))
+      | Established ↦ λ e. re (rw e refl)
+      | FinWait1 ↦ λ e. re (rw e refl)
+      | FinWait2 ↦ λ e. re (rw e refl)
+      | CloseWait ↦ λ e. re (rw e refl)
+      | Closing ↦ λ e. re (rw e refl)
+      | LastAck ↦ λ e. re (rw e refl)
+      | _ ↦ λ e. win-along t buf 0 r (stay t buf) (rw e refl) (win-stay t buf)
+    ] refl
+
+pub win-active_open : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (active_open t buf)
+win-active_open t buf =
+    let s = record t { state = SynSent; una = t.iss; flight = 0; fin_sent = false } in
+    elim t.state as (λ x. t.state ≡ x → WinStep t buf 0 (active_open t buf)) [
+      | Closed ↦ λ e. win-along t buf 0 (active_open t buf) (s, buf, [ syn_seg s ], []) (rw e refl)
+                        (win-keep t buf s [ syn_seg s ] [] omega)
+      | _ ↦ λ e. win-along t buf 0 (active_open t buf) (stay t buf) (rw e refl) (win-stay t buf)
+    ] refl
+
+pub win-passive_open : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (passive_open t buf)
+win-passive_open t buf =
+    elim t.state as (λ x. t.state ≡ x → WinStep t buf 0 (passive_open t buf)) [
+      | Closed ↦ λ e. win-along t buf 0 (passive_open t buf) (stay (record t { state = Listening }) buf) (rw e refl)
+                        (win-keep t buf (record t { state = Listening }) [] [] omega)
+      | _ ↦ λ e. win-along t buf 0 (passive_open t buf) (stay t buf) (rw e refl) (win-stay t buf)
+    ] refl
+
+pub win-send : (t : Tcb) (buf bytes : List ℕ) → t.flight ≤ length buf
+    → WinStep t buf (length (queued t (Send bytes))) (send t buf bytes)
+win-send t buf bytes fl = elim (bool-cases (accepts_send t.state)) [
+  | inl a ↦
+      let lb = length-append buf bytes in
+      let le : unsent t buf + length bytes ≤ unsent t (buf ++ bytes) = omega (lb, fl) in
+      rw a (win-pre t buf (length bytes) t (buf ++ bytes) (finish t (buf ++ bytes) false []) le
+              (win-finish t (buf ++ bytes) false []))
+  | inr a ↦ rw a (win-stay t buf)
+]
+
+pub win-close : (t : Tcb) (buf : List ℕ) → WinStep t buf 0 (close t buf)
+win-close t buf = win-fin t buf (record t { state = after_close t.state }) false [] omega
+
+-- The machine's step, from a control block whose bytes in flight are in the buffer.
+pub win-step : (t : Tcb) (buf : List ℕ) (ev : Event) → t.flight ≤ length buf
+    → WinStep t buf (length (queued t ev)) (step t buf ev)
+win-step t buf Open fl = win-active_open t buf
+win-step t buf Listen fl = win-passive_open t buf
+win-step t buf (Segment h p) fl = win-segment t buf h p
+win-step t buf (Send bytes) fl = win-send t buf bytes fl
+win-step t buf Close fl = win-close t buf
+win-step t buf Tick fl = win-tick t buf
+
+-- ---- `push_all`: each new data segment is within the window; a FIN changes nothing it reads.
+
+pub win-push-all : (n : ℕ) (t : Tcb) (buf : List ℕ)
+    → ((unsent t buf ≤ unsent (push_all n t buf).0 buf) × (WinOk t → WinOk (push_all n t buf).0))
+      ⊎ WinOk (push_all n t buf).0
+win-push-all zero t buf = inl (omega, λ w. w)
+win-push-all (suc n) t buf = elim (push-cases t buf) [
+  | inl it ↦ rw it.0 (inl (omega, λ w. w))
+  | inr more ↦ elim more [
+      | inl it ↦
+          let u = record t { flight = t.flight + next_size t buf } in
+          let wu = win-push-data t buf it.0 in
+          let ih = win-push-all n u buf in
+          rw it.1 (elim ih [ | inl a ↦ inr (a.1 wu) | inr b ↦ inr b ])
+      | inr it ↦
+          let u = record t { fin_sent = true } in
+          let ih = win-push-all n u buf in
+          rw it.2 (elim ih [ | inl a ↦ inl (a.0, a.1) | inr b ↦ inr b ])
+    ]
+]
+
+-- ---- A connection's step
+
+-- If the step sent any data for the first time (fewer bytes are unsent than before, plus those
+-- the event queued), the bytes in flight are within the window in use.
+pub conn-window : (c : Conn) (ev : Event) → c.tcb.flight ≤ length c.buf
+    → (unsent c.tcb c.buf + length (queued c.tcb ev) ≤ unsent (conn_step c ev).0.tcb (conn_step c ev).0.buf)
+      ⊎ WinOk (conn_step c ev).0.tcb
+conn-window c ev fl =
+    let t = c.tcb in
+    let r = R c ev in
+    let d = Dr c ev in
+    let qc : queued (C1 c ev) ev ≡ queued t ev = queued-congest t (is_tick ev) (is_dup t ev) ev in
+    let w1 : WinStep t c.buf (length (queued t ev)) r =
+        subst (λ l. WinStep t c.buf (length l) r) qc (win-step (C1 c ev) c.buf ev fl) in
+    let o = dr-only c ev in
+    let fe : d.0.flight ≡ r.0.flight = ap (λ v. v.flight) o in
+    let ce : d.0.cwnd ≡ r.0.cwnd = ap (λ v. v.cwnd) o in
+    let we : d.0.wnd ≡ r.0.wnd = ap (λ v. v.wnd) o in
+    let pa = win-push-all burst d.0 r.1 in
+    elim w1 [
+      | inl a ↦ elim pa [
+          | inl b ↦ inl (omega (a, b.0, fe))
+          | inr b ↦ inr b
+        ]
+      | inr a ↦ elim pa [
+          | inl b ↦ inr (b.1 (omega (a, fe, ce, we)))
+          | inr b ↦ inr b
+        ]
+    ]
