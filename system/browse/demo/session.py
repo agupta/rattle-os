@@ -15,7 +15,7 @@ selected link with Enter; move the pointer onto a link of the new page and click
 object no page links to, with a slip corrected by Backspace, and load it (dump c); quit.
 Writes nothing to stdout (in feed mode it is the guest's console input).
 """
-import hashlib, os, re, subprocess, sys, time
+import copy, hashlib, os, re, subprocess, sys, time
 
 here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.join(here, "..", "..", "..")
@@ -55,17 +55,55 @@ PAGES = {b"about:home": HOME, b"about:help": const("HELP"), b"about:proofs": con
 
 # ---- The browser.
 class Page:
-    def __init__(self, target, data):
-        self.target, self.lines, self.top, self.sel = target, layout(parse(data), COLUMNS), 0, None
+    def __init__(self, target, data, cols=COLUMNS, rows=ROWS):
+        self.target, self.data, self.cols, self.rows = target, data, cols, rows
+        self.lines, self.top, self.sel = layout(parse(data), cols), 0, None
 
     def scroll(self, top):
-        self.top = max(0, min(top, len(self.lines) - ROWS))
+        self.top = max(0, min(top, len(self.lines) - self.rows))
 
     def reveal(self, i):
         if i < self.top:
             self.scroll(i)
-        elif i >= self.top + ROWS:
-            self.scroll(i + 1 - ROWS)
+        elif i >= self.top + self.rows:
+            self.scroll(i + 1 - self.rows)
+
+
+def block_of(lines, i):
+    """The block line i is in: the number of gap lines before it (doc's `block_of`)."""
+    return sum(1 for l in lines[:i] if l[0] == "gap")
+
+
+def block_start(lines, k):
+    """The first line of block k: the line after the k-th gap line (doc's `block_start`)."""
+    if k == 0:
+        return 0
+    seen = 0
+    for i, l in enumerate(lines):
+        if l[0] == "gap":
+            seen += 1
+            if seen == k:
+                return i + 1
+    return len(lines)
+
+
+def fit(p, cols, rows):
+    """Page p for cols x rows (browse's `fit`, README "resize"): unchanged if it has them; with only
+    its rows changed if it has the columns (the top line kept unless the view must move up); else
+    laid out again with the top line at the start of the block that held it (or the last
+    screenful), and the selection on its block's first line if that is a link line."""
+    q = copy.copy(p)
+    if p.cols == cols:
+        q.rows = rows
+        q.top = min(p.top, max(0, len(p.lines) - rows))
+        return q
+    q.cols, q.rows, q.lines = cols, rows, layout(parse(p.data), cols)
+    q.top = min(block_start(q.lines, block_of(p.lines, p.top)), max(0, len(q.lines) - rows))
+    q.sel = None
+    if p.sel is not None:
+        j = block_start(q.lines, block_of(p.lines, p.sel))
+        q.sel = j if j < len(q.lines) and q.lines[j][0] == "anchor" else None
+    return q
 
 
 class Browser:
@@ -102,7 +140,7 @@ class Browser:
             return
         k = chr(c)
         if k in "jkdu":
-            p.scroll(p.top + {"j": 1, "k": -1, "d": ROWS, "u": -ROWS}[k])
+            p.scroll(p.top + {"j": 1, "k": -1, "d": p.rows, "u": -p.rows}[k])
         elif k == "n":
             start = p.sel + 1 if p.sel is not None else p.top
             found = [i for i in range(start, len(p.lines)) if p.lines[i][0] == "anchor"]
@@ -110,7 +148,7 @@ class Browser:
                 p.sel = found[0]
                 p.reveal(found[0])
         elif k == "p":
-            end = p.sel if p.sel is not None else min(p.top + ROWS, len(p.lines))
+            end = p.sel if p.sel is not None else min(p.top + p.rows, len(p.lines))
             found = [i for i in range(end) if p.lines[i][0] == "anchor"]
             if found:
                 p.sel = found[-1]
@@ -118,7 +156,7 @@ class Browser:
         elif c == 10 and p.sel is not None:
             self.load(p.lines[p.sel][3])
         elif k == "b" and self.history:
-            self.page = self.history.pop()
+            self.page = fit(self.history.pop(), getattr(self, "cols", COLUMNS), getattr(self, "rows", ROWS))
         elif k == "g":
             self.editing, self.address = True, b""
         elif k == "q":
@@ -130,7 +168,7 @@ class Browser:
             return
         p, row, col = self.page, (self.py - VIEW_Y) // 16, (self.px - VIEW_X) // 8
         i = p.top + row
-        if row < ROWS and i < len(p.lines) and p.lines[i][0] == "anchor" and col < len(p.lines[i][1] + p.lines[i][2]):
+        if row < p.rows and i < len(p.lines) and p.lines[i][0] == "anchor" and col < len(p.lines[i][1] + p.lines[i][2]):
             p.sel = i
             self.load(p.lines[i][3])
 

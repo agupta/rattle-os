@@ -61,12 +61,17 @@ Sizes: `term::Screen::new` takes the size, so a terminal opens at 96 × 28 cells
 it gets a new screen of `w / 8` × `h / 16` cells (1 to 128 × 48) that takes its transcript again (the
 text put on its screen, at most the last 8192 bytes once it passed 16384), so the text is laid out
 at the new width, and its window gets the picture of that size; `term::Screen::draw` (an
-addition, with its contract) draws it on a surface of any size. The browser's layout is 126 columns
-by 44 rows; `browse::Browser::draw_window` (an addition, with its contract) draws it for a window of
-any size, the status line along the bottom: in the 720-row window the last three rows of the page
-are behind the status line (j/d scroll to them). A resized browser window is told its new size
-(`ToWeb::Resize`) and drawn again at it by the network thread, but its page keeps its layout of 126
-columns: a narrower window cuts the page at the right, a lower one at the bottom. Browser windows open at (0, 0) and fill the desk;
+addition, with its contract) draws it on a surface of any size. A browser opens with
+`browse::Browser::new_at(window_columns(1016), window_rows(720), …)`, its page laid out at 125
+columns by 41 rows: `window_columns w = (w - 16) / 8` and `window_rows h = (h - 56) / 16` are the
+cells between the window's left and right margins and between the address bar and the status line.
+`browse::Browser::draw_window` draws it for a window of any size, the status line along the bottom.
+A resized browser window is told its new size (`ToWeb::Resize`); the network thread calls
+`nav::Session::resize(window_columns(w), window_rows(h))` (clamped by `browse` to 3..126 × 1..44),
+which lays the page out again at the new width (`browse::Browser::resize`: the top line stays in
+the block it was in, the selected link stays selected), logs `desktop: web n: laid out at C x R`,
+and draws it again at the new size. Pages in the history are laid out again when `b` brings them
+back. Browser windows open at (0, 0) and fill the desk;
 terminals open at (120, 80), each next one 32 pixels further.
 
 ## What is proved
@@ -132,11 +137,13 @@ desktop"` in the terminal; Alt-Tab; the browser opens `store:` of the new object
 `http://www.web.test:8092/index.doc` by address, then a link by a click; Alt-Tab; the terminal
 dragged by its title bar; F1 and `get` of the object in the new terminal; F2; F11 maximizes the
 new browser and a double click on its title bar restores it; the second terminal resized by its
-grip (its text laid out again at the new width); close buttons close the second browser and the
+grip (its text laid out again at the new width); the second browser made narrower by its grip (75
+x 22 cells: its page laid out again), scrolled six lines and a link selected, then narrower again
+(43 x 22: the same block on top, the link still selected); close buttons close the second browser and the
 second terminal (`closed … (disk synced)` in the log); `halt`; the first terminal and the first
 browser closed, leaving the bar alone; F1, `get`, F2 still work. Browser windows' titles are their
 pages' first lines. The second boot: the banner counts the object, and the browser opens it by
-`store:` again. Thirteen screendumps,
+`store:` again. Fifteen screendumps,
 every pixel below the bar equal to a model written in the test from the READMEs (desk, browse, term,
 shell), and the bar showing a time near the dump's; a frame line after each step as the model says;
 the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A queries for the test name.
@@ -156,6 +163,7 @@ the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A 
   contract (as `browse/web` does).
 - What a close does beyond the table (syncing the disk, telling the network thread) and that a
   resize's picture reaches the window are main-loop code, tested, not proved.
-- A browser's page is not laid out again at a resized window's column count (it keeps 126 columns,
-  cut at the window's edge); `browse`'s `Page` invariant fixes the layout width.
+- That the network thread passes `window_columns`/`window_rows` of the size it was told to
+  `Session::resize` is code, tested (the log line and the pictures), not a theorem; what
+  `Session::resize` does to the browser is `nav`'s and `browse`'s contracts.
 - Scrolling a terminal's history (PageUp/PageDown) is not there.
