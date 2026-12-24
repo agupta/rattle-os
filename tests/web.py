@@ -606,7 +606,10 @@ def main():
                 ok = False
     checks = [
         ("web: the store on /disk has 3 objects" in text, "the store on the disk was read"),
-        ("web: 101 trust anchors (99 built in)" in text, "99 built-in anchors and the 2 test roots"),
+        # roots ships 108; the browser keeps those x509's strict parse_certificate reads (99) and
+        # the 2 test roots. Once browse/web's `anchors` reads with x509::parse_anchor (as trust's
+        # Trust::new does), this is "110 trust anchors (108 built in)".
+        ("web: 101 trust anchors (108 built in)" in text, "99 of the 108 built-in anchors and the 2 test roots"),
         ("web: stopped %s/slow.doc" % SITE in text, "the slow page was stopped with Esc"),
         ("web: bye" in text, "web: bye"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
