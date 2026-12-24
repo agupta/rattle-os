@@ -1,0 +1,96 @@
+-- The zlib (RFC 1950) and gzip (RFC 1952) containers around a DEFLATE stream.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.types use St
+from Rattle.flate.specs.Inflate use inflate_at, le16
+from Rattle.flate.specs.Check use adler32, crc32
+
+-- 32-bit numbers at byte i: most significant byte first (zlib, RFC 1950 section 2.1), and least
+-- significant first (gzip, RFC 1952 section 2.1).
+abbrev pub be32 : List ℕ → ℕ → ℕ
+be32 b i = get_or b i 0 * 16777216 + get_or b (i + 1) 0 * 65536 + get_or b (i + 2) 0 * 256 + get_or b (i + 3) 0
+
+abbrev pub le32 : List ℕ → ℕ → ℕ
+le32 b i = get_or b i 0 + get_or b (i + 1) 0 * 256 + get_or b (i + 2) 0 * 65536 + get_or b (i + 3) 0 * 16777216
+
+-- RFC 1950 2.2: after the compressed data, at the next byte boundary, ADLER32 of the
+-- uncompressed data, and then nothing more.
+abbrev pub zlib_end : List ℕ → Option St → Option (List ℕ)
+zlib_end b None = None
+zlib_end b (Some s) =
+    cond (eqb ((s.pos + 7) / 8 + 4) (length b) && eqb (be32 b ((s.pos + 7) / 8)) (adler32 s.out)) (Some s.out) None
+
+-- RFC 1950 2.2: CMF (CM = 8, deflate; CINFO ≤ 7, a window of at most 32K), FLG (CMF·256 + FLG
+-- a multiple of 31; FDICT must be clear here, as no preset dictionary is known), then the
+-- DEFLATE stream. The output may be at most `lim` bytes.
+abbrev pub zlib : ℕ → List ℕ → Option (List ℕ)
+zlib lim b =
+    cond (leb 2 (length b) && eqb (get_or b 0 0 % 16) 8 && leb (get_or b 0 0 / 16) 7
+          && eqb ((get_or b 0 0 * 256 + get_or b 1 0) % 31) 0 && eqb (get_or b 1 0 / 32 % 2) 0)
+        (zlib_end b (inflate_at lim b 16))
+        None
+
+-- The position of the first zero byte at or after i (`f` bounds the search).
+abbrev pub zero_from : List ℕ → ℕ → ℕ → Option ℕ
+zero_from b i zero = None
+zero_from b i (suc f) = cond (ltb i (length b)) (cond (eqb (get_or b i 0) 0) (Some i) (zero_from b (i + 1) f)) None
+
+abbrev pub then : Option ℕ → (ℕ → Option ℕ) → Option ℕ
+then None k = None
+then (Some i) k = k i
+
+-- RFC 1952 2.3.1, the optional parts of the header after the first 10 bytes, by FLG bit:
+-- FEXTRA (bit 2): XLEN (2 bytes) and XLEN bytes; FNAME (bit 3) and FCOMMENT (bit 4): bytes up to
+-- and with a zero byte; FHCRC (bit 1): the low 16 bits of the CRC-32 of the header before it.
+abbrev pub gz_extra : List ℕ → ℕ → ℕ → Option ℕ
+gz_extra b flg i =
+    cond (eqb (flg / 4 % 2) 1)
+        (cond (leb (i + 2) (length b) && leb (i + 2 + le16 b i) (length b)) (Some (i + 2 + le16 b i)) None)
+        (Some i)
+
+abbrev pub gz_text : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+gz_text b flg k i = cond (eqb (flg / k % 2) 1) (then (zero_from b i (length b)) (λ z. Some (z + 1))) (Some i)
+
+abbrev pub gz_hcrc : List ℕ → ℕ → ℕ → Option ℕ
+gz_hcrc b flg i =
+    cond (eqb (flg / 2 % 2) 1)
+        (cond (leb (i + 2) (length b) && eqb (le16 b i) (crc32 (take i b) % 65536)) (Some (i + 2)) None)
+        (Some i)
+
+-- RFC 1952 2.3: ID1 = 31, ID2 = 139, CM = 8, FLG (the reserved bits 5 to 7 clear), MTIME (4
+-- bytes), XFL, OS, then the optional parts. Gives where the compressed data starts, in bytes.
+abbrev pub gz_header : List ℕ → Option ℕ
+gz_header b =
+    cond (leb 10 (length b) && eqb (get_or b 0 0) 31 && eqb (get_or b 1 0) 139 && eqb (get_or b 2 0) 8
+          && ltb (get_or b 3 0) 32)
+        (then (gz_extra b (get_or b 3 0) 10) (λ i. then (gz_text b (get_or b 3 0) 8 i)
+            (λ j. then (gz_text b (get_or b 3 0) 16 j) (λ k. gz_hcrc b (get_or b 3 0) k))))
+        None
+
+-- RFC 1952 2.3.1: after the compressed data, at the next byte boundary, CRC32 and ISIZE (the
+-- length modulo 2^32) of the uncompressed data; then nothing more (one member).
+abbrev pub gz_end : List ℕ → Option St → Option (List ℕ)
+gz_end b None = None
+gz_end b (Some s) =
+    cond (eqb ((s.pos + 7) / 8 + 8) (length b) && eqb (le32 b ((s.pos + 7) / 8)) (crc32 s.out)
+          && eqb (le32 b ((s.pos + 7) / 8 + 4)) (length s.out % 4294967296))
+        (Some s.out) None
+
+abbrev pub gz_body : ℕ → List ℕ → Option ℕ → Option (List ℕ)
+gz_body lim b None = None
+gz_body lim b (Some i) = gz_end b (inflate_at lim b (8 * i))
+
+abbrev pub gzip : ℕ → List ℕ → Option (List ℕ)
+gzip lim b = gz_body lim b (gz_header b)

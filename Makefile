@@ -100,6 +100,12 @@ build/docdemo.elf: $(shell find system/doc system/gfx -type f)
 	timeout 1800 tools/rbuild build //doc/... //gfx
 	timeout 300 tools/rbuild fetch //doc/demo:demo $@
 test: build/docdemo.elf
+# The PNG demo (system/png/demo): PNG files from /disk on /fb, checked by screendump.
+build/pngdemo.elf: $(shell find system/png system/flate system/gfx -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //png/... //flate/...
+	timeout 300 tools/rbuild fetch //png/demo:demo $@
+test: build/pngdemo.elf
 # The IP host (system/stack and its demo): tests/stack.py serves HTTP to it on the host.
 build/stack.elf: $(shell find system/stack system/net system/tcp system/chan -type f)
 	mkdir -p build

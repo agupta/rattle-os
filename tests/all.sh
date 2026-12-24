@@ -81,6 +81,15 @@ QARGS="-qmp unix:build/gfxdemo.qmp,server=on,wait=off" FEED="python3 tests/qmp.p
     t gfxdemo 0 'display: 1024x768x32 at;demo: drawn on /fb;hold ok' build/gfxdemo.elf build/hold.elf
 python3 system/gfx/demo/check.py build/gfxdemo.ppm >build/gfxdemo.check 2>&1 \
     && echo "PASS gfxdemo: $(tail -1 build/gfxdemo.check)" || { echo "FAIL gfxdemo: $(tail -1 build/gfxdemo.check)"; r=1; }
+# the PNG demo (system/png/demo): PNG files on a disk of their own, decoded and drawn on /fb; the
+# screendump is checked against check.py's model, every pixel
+python3 system/png/demo/check.py disk build/pngdemo.img >/dev/null || r=1
+rm -f build/pngdemo.ppm
+QARGS="-drive file=build/pngdemo.img,format=raw,if=none,id=d1 -device virtio-blk-pci,drive=d1,disable-modern=on \
+    -qmp unix:build/pngdemo.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/pngdemo.log 'png: drawn on /fb' \
+    && python3 tests/qmp.py dump build/pngdemo.qmp build/pngdemo.ppm; printf '\n'" \
+    t pngdemo 0 'display: 1024x768x32 at;png: drawn on /fb;hold ok' build/pngdemo.elf build/hold.elf
+python3 system/png/demo/check.py check build/pngdemo.ppm || r=1
 # the terminal (system/term/demo): keys typed over QMP (a shifted quote, capitals and !, a
 # backspace), the screen dumped after `help` and checked against tests/termcheck.py's model;
 # then `halt` ends the program

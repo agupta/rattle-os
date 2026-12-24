@@ -847,3 +847,36 @@ From `image` on the display:
 - **Reusing another demo's Python model at another size:** a model module whose picture reads
   module globals (`W`, `H`, `ROWS`, `COLS`) can be loaded with `importlib` and those globals set
   once (`edm.W, edm.H, … = 640, 448, …`) when every window of that kind has the same size.
+- **Fuel loops proved by the tactic (flate, png):** write each loop of the spec as a step function
+  `A → Option (Bool × A)` (`Some (true, a)` done, `Some (false, a)` go on, `None` error) run by one
+  generic combinator `run step f a` (`run step 0 a = None; run step (suc f) a = continue (run step f)
+  (step a)`), and put three lemmas `run-stop`, `run-done`, `run-next` (each with premise `¬ (f ≡ 0)`)
+  in the crate's `default_tactic` ruleset. The code loop `loop { if f == 0 { return None } match
+  step(..cur) { None => return None, Some((true, n)) => return Some(n), Some((false, n)) => cur = n }
+  f -= 1 }` with invariant `spec ≡ run step now.f now.cur` is then proved with no answer files.
+  Pass the state by value as a struct (`St { pos, out }`) and destructure it to update a field.
+  Deeply nested spec loops written with `cond` inside a `suc` clause were not unfolded by the
+  tactic; the step-function shape was.
+- **Too long a constant:** a constant with more than `MAX_PROVED_SCALARS` (65536) scalars is
+  refused, even in `#[cfg(test)]` code ("no proof can be generated yet for so long a string"). Split
+  long test vectors into constants of 60000 bytes and join them at run time with
+  `extend_from_bytes`.
+- **Byte strings in generated tests:** Rattle's `b"..."` does not take a line continuation followed
+  by leading spaces the way Rust does; a generator that wraps long strings must escape a space or
+  tab at the start of a continued line (`\x20`) or the test fails without a message.
+- **A clause carried through `Option` results:** a property like an output limit is proved
+  through every step by the same shaped clause, `ensures limited { (s : _) → result ≡ Some s →
+  length st.out ≤ lim → length s.out ≤ lim }`, plus the same implication in loop invariants; the
+  tactic proved all of them. Where it did not (a call whose argument is another call's `Option`
+  result), make the callee's clause a function of the bound, `(m : ℕ) → ((t : _) → s ≡ Some t →
+  length t.out ≤ m) → (d : _) → result ≡ Some d → length d ≤ m`, and answer the caller's goal with
+  one application.
+- **Mutation check for a derived property:** a mutation of the code alone fails on the `value`
+  clause and says nothing about a property like the limit; mutate the code *and* the spec the
+  same way and check that the build then fails on that property's clause alone.
+- **Requires with several clauses:** answering a `…-requires` goal of a call with two
+  requirements wants `record { unnamed-1 = …; unnamed-2 = … }`, not a tuple.
+- **`get_elem?` facts to `get_or`:** `known.element-b.is : get_elem? l i ≡ Some v`; a lemma
+  `elem-get : get_elem? l i ≡ Some x → get_or l i 0 ≡ x` (by `cc` with `get_elem?-eq-get_or` and
+  `at_bound`) turns it into the form specs use; flate exports it as
+  `Rattle.flate.specs.Lemmas.Huffman.elem-get`.

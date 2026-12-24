@@ -1,0 +1,490 @@
+//! Decoding a PNG file into an `Image`, proved equal to `specs.decode`.
+
+use crate::{Image, Px, Rows, Walk};
+
+/// The big-endian 32-bit number at byte i.
+fn be32(b: &[u8], i: usize) -> usize
+    requires { i + 4 ≤ length b.now }
+    ensures { result ≡ specs.be32 b.now i }
+{
+    b[i] as usize * 16777216 + b[i + 1] as usize * 65536 + b[i + 2] as usize * 256 + b[i + 3] as usize
+}
+
+/// Samples per pixel of colour type t (`specs.channels`).
+fn channels(t: usize) -> usize
+    ensures value { result ≡ specs.channels t }
+    ensures small { result ≤ 4 }
+{
+    if t == 0 {
+        1
+    } else if t == 2 {
+        3
+    } else if t == 3 {
+        1
+    } else if t == 4 {
+        2
+    } else if t == 6 {
+        4
+    } else {
+        0
+    }
+}
+
+/// The eight signature bytes (`specs.sig_ok`).
+fn sig_ok(b: &[u8]) -> bool
+    requires { 8 ≤ length b.now }
+    ensures { result ≡ specs.sig_ok b.now }
+{
+    b[0] == 137 && b[1] == 80 && b[2] == 78 && b[3] == 71 && b[4] == 13 && b[5] == 10 && b[6] == 26 && b[7] == 10
+}
+
+/// IHDR (`specs.header_ok`).
+fn header_ok(lim: usize, b: &[u8]) -> bool
+    ensures value { result ≡ specs.header_ok lim b.now }
+    ensures sized {
+        result ≡ true → (33 ≤ length b.now) × (1 ≤ specs.be32 b.now 16) × (specs.be32 b.now 16 ≤ 16384)
+          × (1 ≤ specs.be32 b.now 20) × (specs.be32 b.now 20 ≤ 16384) × (1 ≤ specs.channels (specs.byte b.now 25))
+          × ((specs.byte b.now 24 ≡ 1) ⊎ (specs.byte b.now 24 ≡ 2) ⊎ (specs.byte b.now 24 ≡ 4) ⊎ (specs.byte b.now 24 ≡ 8)
+             ⊎ (specs.byte b.now 24 ≡ 16))
+    }
+{
+    if b.len() < 33 {
+        return false;
+    }
+    if !sig_ok(b) {
+        return false;
+    }
+    if be32(b, 8) != 13 {
+        return false;
+    }
+    if be32(b, 12) != 1229472850 {
+        return false;
+    }
+    if be32(b, 29) != flate::crc32(&b[12..29]) as usize {
+        return false;
+    }
+    let w = be32(b, 16);
+    let h = be32(b, 20);
+    if w < 1 || h < 1 || w > 16384 || h > 16384 {
+        return false;
+    }
+    if w * h > lim {
+        return false;
+    }
+    depth_ok(b[25] as usize, b[24] as usize) && b[26] == 0 && b[27] == 0 && b[28] == 0
+}
+
+/// The bit depths each colour type allows (`specs.depth_ok`).
+fn depth_ok(ct: usize, d: usize) -> bool
+    ensures value { result ≡ specs.depth_ok ct d }
+    ensures kinds {
+        result ≡ true → (1 ≤ specs.channels ct)
+          × ((d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16))
+    }
+{
+    (ct == 0 && (d == 1 || d == 2 || d == 4 || d == 8 || d == 16))
+        || (ct == 3 && (d == 1 || d == 2 || d == 4 || d == 8))
+        || ((ct == 2 || ct == 4 || ct == 6) && (d == 8 || d == 16))
+}
+
+fn after(ph: usize) -> usize
+    ensures { result ≡ specs.after ph }
+{
+    if ph == 1 { 2 } else { ph }
+}
+
+/// PLTE's conditions (`specs.plte_ok`).
+fn plte_ok(ct: usize, n: usize, w: &Walk) -> bool
+    ensures { result ≡ specs.plte_ok ct n w.now }
+{
+    w.phase == 0 && w.pal.len() == 0 && (ct == 2 || ct == 3 || ct == 6) && n % 3 == 0 && n >= 3 && n <= 768
+}
+
+/// tRNS's conditions (`specs.trns_ok`).
+fn trns_ok(ct: usize, n: usize, w: &Walk) -> bool
+    ensures { result ≡ specs.trns_ok ct n w.now }
+{
+    w.phase == 0 && !w.tr
+        && ((ct == 3 && w.pal.len() >= 1 && n <= w.pal.len() / 3) || (ct == 0 && n == 2) || (ct == 2 && n == 6))
+}
+
+/// What one chunk does (`specs.chunk_kind`).
+fn chunk_kind(ct: usize, t: usize, n: usize, d: &[u8], q: usize, w: Walk) -> Option<(bool, Walk)>
+    ensures value { result ≡ specs.chunk_kind ct t n d.now q w }
+    ensures moved { (r : _) → result ≡ Some r → r.0 ≡ false → r.1.pos ≡ q }
+{
+    if t == 1229209940 {
+        if w.phase == 2 {
+            return None;
+        }
+        let Walk { pos: _, phase: _, tr, pal, trns, mut idat } = w;
+        idat.extend_from_bytes(d);
+        return Some((false, Walk { pos: q, phase: 1, tr, pal, trns, idat }));
+    }
+    if t == 1229278788 {
+        if n == 0 && w.phase != 0 && (ct != 3 || w.pal.len() >= 1) {
+            return Some((true, w));
+        }
+        return None;
+    }
+    if t == 1347179589 {
+        if plte_ok(ct, n, &w) {
+            let Walk { pos: _, phase, tr, pal: _, trns, idat } = w;
+            return Some((false, Walk { pos: q, phase: after(phase), tr, pal: d.to_vec(), trns, idat }));
+        }
+        return None;
+    }
+    if t == 1951551059 {
+        if trns_ok(ct, n, &w) {
+            let Walk { pos: _, phase, tr: _, pal, trns: _, idat } = w;
+            return Some((false, Walk { pos: q, phase: after(phase), tr: true, pal, trns: d.to_vec(), idat }));
+        }
+        return None;
+    }
+    if t / 536870912 % 2 == 1 {
+        let Walk { pos: _, phase, tr, pal, trns, idat } = w;
+        return Some((false, Walk { pos: q, phase: after(phase), tr, pal, trns, idat }));
+    }
+    None
+}
+
+/// One chunk (`specs.chunk_step`).
+fn chunk_step(ct: usize, b: &[u8], w: Walk) -> Option<(bool, Walk)>
+    requires { w.pos ≤ length b.now }
+    ensures value { result ≡ specs.chunk_step ct b.now w }
+    ensures moved { (r : _) → result ≡ Some r → r.0 ≡ false → r.1.pos ≤ length b.now }
+{
+    let i = w.pos;
+    if i + 12 > b.len() {
+        return None;
+    }
+    let n = be32(b, i);
+    if n >= 2147483648 {
+        return None;
+    }
+    if i + 12 + n > b.len() {
+        return None;
+    }
+    if be32(b, i + 8 + n) != flate::crc32(&b[i + 4..i + 8 + n]) as usize {
+        return None;
+    }
+    let t = be32(b, i + 4);
+    chunk_kind(ct, t, n, &b[i + 8..i + 8 + n], i + 12 + n, w)
+}
+
+/// The chunks from the one after IHDR to IEND (`specs.chunks`).
+fn chunks(ct: usize, b: &[u8]) -> Option<Walk>
+    requires { 33 ≤ length b.now }
+    ensures { result ≡ specs.chunks ct b.now }
+{
+    let mut f = b.len() + 1;
+    let mut cur = Walk { pos: 33, phase: 0, tr: false, pal: Vec::new(), trns: Vec::new(), idat: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match chunk_step(ct, b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The Paeth predictor (`specs.paeth`).
+fn paeth(a: usize, b: usize, c: usize) -> usize
+    requires { a < 256 } requires { b < 256 } requires { c < 256 }
+    ensures { result ≡ specs.paeth a b c }
+{
+    let pa = if b >= c { b - c } else { c - b };
+    let pb = if a >= c { a - c } else { c - a };
+    let pc = if a + b >= 2 * c { a + b - 2 * c } else { 2 * c - (a + b) };
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// The prediction of filter type ft (`specs.predict`).
+fn predict(ft: usize, a: usize, b: usize, c: usize) -> usize
+    requires { a < 256 } requires { b < 256 } requires { c < 256 }
+    ensures value { result ≡ specs.predict ft a b c }
+    ensures small { result < 256 }
+{
+    if ft == 1 {
+        a
+    } else if ft == 2 {
+        b
+    } else if ft == 3 {
+        (a + b) / 2
+    } else if ft == 4 {
+        paeth(a, b, c)
+    } else {
+        0
+    }
+}
+
+/// One row, unfiltered (`specs.recon`).
+fn recon(ft: usize, bpp: usize, prev: &[u8], line: &[u8]) -> Vec<u8>
+    requires { length prev.now ≡ length line.now }
+    requires { 1 ≤ bpp }
+    ensures value { result ≡ specs.recon ft bpp prev.now line.now }
+    ensures long { length result ≡ length line.now }
+{
+    let mut r: Vec<u8> = Vec::new();
+    let mut x: usize = 0;
+    while x < line.len() {
+        let a = if x >= bpp { r[x - bpp] as usize } else { 0 };
+        let c = if x >= bpp { prev[x - bpp] as usize } else { 0 };
+        let v = (line[x] as usize + predict(ft, a, prev[x] as usize, c)) % 256;
+        r.push(v as u8);
+        x += 1;
+    }
+    r
+}
+
+/// One row (`specs.row_step`).
+fn row_step(bpp: usize, rb: usize, h: usize, raw: &[u8], s: Rows) -> Option<(bool, Rows)>
+    requires { length raw.now ≡ h * (rb + 1) }
+    requires { 1 ≤ bpp }
+    requires { length s.prev ≡ rb }
+    requires { s.y ≤ h }
+    ensures value { result ≡ specs.row_step bpp rb h raw.now s }
+    ensures kept { (r : _) → result ≡ Some r → (length r.1.prev ≡ rb) × (r.1.y ≤ h) }
+{
+    if s.y == h {
+        return Some((true, s));
+    }
+    let at = s.y * (rb + 1);
+    let ft = raw[at] as usize;
+    if ft > 4 {
+        return None;
+    }
+    let row = recon(ft, bpp, &s.prev, &raw[at + 1..at + 1 + rb]);
+    let Rows { y, prev: _, mut out } = s;
+    out.extend_from_bytes(&row);
+    Some((false, Rows { y: y + 1, prev: row, out }))
+}
+
+/// The rows, unfiltered (`specs.unfilter`).
+fn unfilter(bpp: usize, rb: usize, h: usize, raw: &[u8]) -> Option<Rows>
+    requires { length raw.now ≡ h * (rb + 1) }
+    requires { 1 ≤ bpp }
+    ensures { result ≡ specs.unfilter bpp rb h raw.now }
+{
+    let mut f = h + 1;
+    let mut zeros: Vec<u8> = Vec::new();
+    zeros.extend_with_copies(0, rb);
+    let mut cur = Rows { y: 0, prev: zeros, out: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match row_step(bpp, rb, h, raw, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+fn be16(d: &[u8], i: usize) -> usize
+    ensures { result ≡ specs.be16 d.now i }
+{
+    let hi = if i < d.len() { d[i] as usize } else { 0 };
+    let lo = if i < d.len() && d.len() - i > 1 { d[i + 1] as usize } else { 0 };
+    hi * 256 + lo
+}
+
+fn at(o: &[u8], i: usize) -> usize
+    ensures value { result ≡ specs.byte o.now i }
+    ensures small { result < 256 }
+{
+    if i < o.len() { o[i] as usize } else { 0 }
+}
+
+fn argb(a: usize, r: usize, g: usize, b: usize) -> u32
+    requires { a < 256 } requires { r < 256 } requires { g < 256 } requires { b < 256 }
+    ensures { result ≡ specs.argb a r g b }
+{
+    (a * 16777216 + r * 65536 + g * 256 + b) as u32
+}
+
+/// Sample x of the row at byte `start` (`specs.sample`).
+fn sample(d: usize, o: &[u8], start: usize, x: usize) -> usize
+    requires { x < 1048576 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    ensures value { result ≡ specs.sample d o.now start x }
+    ensures wide { result < 65536 }
+    ensures small { d ≤ 8 → result < 256 }
+    ensures low { d < 8 → result < 2 ^ d }
+{
+    if start > o.len() {
+        return 0;
+    }
+    if d == 16 {
+        at(o, start + 2 * x) * 256 + at(o, start + 2 * x + 1)
+    } else if d == 8 {
+        at(o, start + x)
+    } else if d == 4 {
+        (at(o, start + x / 2) >> (4 * (1 - x % 2))) % 16
+    } else if d == 2 {
+        (at(o, start + x / 4) >> (2 * (3 - x % 4))) % 4
+    } else {
+        (at(o, start + x / 8) >> (7 - x % 8)) % 2
+    }
+}
+
+/// A sample as 8 bits (`specs.to8`).
+fn to8(d: usize, v: usize) -> usize
+    requires { v < 65536 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    requires { d ≤ 8 → v < 256 }
+    requires { d < 8 → v < 2 ^ d }
+    ensures value { result ≡ specs.to8 d v }
+    ensures small { result < 256 }
+{
+    if d == 16 {
+        v / 256
+    } else if d == 8 {
+        v
+    } else {
+        v * 255 / ((1 << d) - 1)
+    }
+}
+
+/// Pixel i (`specs.pixel`).
+fn pixel(ct: usize, d: usize, w: usize, rb: usize, k: &Walk, o: &[u8], i: usize) -> Option<u32>
+    requires { i < 4294967296 } requires { 1 ≤ w } requires { rb < 4294967296 } requires { w ≤ 16384 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    ensures { result ≡ specs.pixel ct d w rb k.now.pal k.now.tr k.now.trns o.now i }
+{
+    let start = i / w * rb;
+    let x = i % w;
+    if ct == 0 {
+        let v = sample(d, o, start, x);
+        let g = to8(d, v);
+        let a = if k.tr && be16(&k.trns, 0) == v { 0 } else { 255 };
+        return Some(argb(a, g, g, g));
+    }
+    if ct == 2 {
+        let r = sample(d, o, start, 3 * x);
+        let g = sample(d, o, start, 3 * x + 1);
+        let b = sample(d, o, start, 3 * x + 2);
+        let a = if k.tr && be16(&k.trns, 0) == r && be16(&k.trns, 2) == g && be16(&k.trns, 4) == b { 0 } else { 255 };
+        return Some(argb(a, to8(d, r), to8(d, g), to8(d, b)));
+    }
+    if ct == 3 {
+        let p = sample(d, o, start, x);
+        if 3 * p < k.pal.len() {
+            let a = if p < k.trns.len() { k.trns[p] as usize } else { 255 };
+            return Some(argb(a, k.pal[3 * p] as usize, at(&k.pal, 3 * p + 1), at(&k.pal, 3 * p + 2)));
+        }
+        return None;
+    }
+    if ct == 4 {
+        let g = to8(d, sample(d, o, start, 2 * x));
+        return Some(argb(to8(d, sample(d, o, start, 2 * x + 1)), g, g, g));
+    }
+    Some(argb(to8(d, sample(d, o, start, 4 * x + 3)), to8(d, sample(d, o, start, 4 * x)), to8(d, sample(d, o, start, 4 * x + 1)),
+        to8(d, sample(d, o, start, 4 * x + 2))))
+}
+
+/// One pixel (`specs.px_step`).
+fn px_step(ct: usize, d: usize, w: usize, rb: usize, k: &Walk, o: &[u8], n: usize, s: Px) -> Option<(bool, Px)>
+    requires { 1 ≤ w } requires { rb < 4294967296 } requires { w ≤ 16384 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    requires { s.i ≤ n }
+    requires { n < 4294967296 }
+    requires { length s.out ≡ s.i }
+    ensures value { result ≡ specs.px_step ct d w rb k.now.pal k.now.tr k.now.trns o.now n s }
+    ensures kept { (r : _) → result ≡ Some r → (r.1.i ≤ n) × (length r.1.out ≡ r.1.i) × (r.0 ≡ true → r.1.i ≡ n) }
+{
+    if s.i == n {
+        return Some((true, s));
+    }
+    let v = match pixel(ct, d, w, rb, k, o, s.i) {
+        None => return None,
+        Some(v) => v,
+    };
+    let Px { i, mut out } = s;
+    out.push(v);
+    Some((false, Px { i: i + 1, out }))
+}
+
+/// The pixels (`specs.pixels`).
+fn pixels(ct: usize, d: usize, w: usize, rb: usize, k: &Walk, o: &[u8], n: usize) -> Option<Px>
+    requires { 1 ≤ w } requires { rb < 4294967296 } requires { w ≤ 16384 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    requires { n < 4294967296 }
+    ensures value { result ≡ specs.pixels ct d w rb k.now.pal k.now.tr k.now.trns o.now n }
+    ensures all { (p : _) → result ≡ Some p → length p.out ≡ n }
+{
+    let mut f = n + 1;
+    let mut cur = Px { i: 0, out: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match px_step(ct, d, w, rb, k, o, n, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The image of PNG file `b`, if it is well formed, of a kind read here (8-bit samples, no
+/// interlace), at most 16384 pixels each way and at most `lim` pixels in all (`specs.decode`).
+pub fn decode(b: &[u8], lim: usize) -> Option<Image>
+    ensures value { result ≡ specs.decode lim b.now }
+    ensures sized {
+        (img : _) → result ≡ Some img
+          → (1 ≤ img.width) × (img.width ≤ 16384) × (1 ≤ img.height) × (img.height ≤ 16384)
+            × (img.width * img.height ≤ lim) × (length img.pixels ≡ img.width * img.height)
+    }
+{
+    if !header_ok(lim, b) {
+        return None;
+    }
+    let ct = at(b, 25);
+    let w = be32(b, 16);
+    let h = be32(b, 20);
+    let k = match chunks(ct, b) {
+        None => return None,
+        Some(k) => k,
+    };
+    let d = at(b, 24);
+    let rb = (w * channels(ct) * d + 7) / 8;
+    let c = if d >= 8 { channels(ct) * d / 8 } else { 1 };
+    let raw = match flate::zlib(&k.idat, h * (rb + 1)) {
+        None => return None,
+        Some(raw) => raw,
+    };
+    if raw.len() != h * (rb + 1) {
+        return None;
+    }
+    let r = match unfilter(c, rb, h, &raw) {
+        None => return None,
+        Some(r) => r,
+    };
+    match pixels(ct, d, w, rb, &k, &r.out, w * h) {
+        None => None,
+        Some(p) => Some(Image { width: w, height: h, pixels: p.out }),
+    }
+}
