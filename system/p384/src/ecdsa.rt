@@ -1,0 +1,225 @@
+//! ECDSA verification (FIPS 186-5 §6.4.2) as `specs/Ecdsa.antt` writes it: the key and signature
+//! encodings, the range checks, the hash, the scalars mod n, and R = u G + v Q.
+
+use crate::Pt;
+use crate::bytes::be48;
+use crate::curve::{point_add, scalar_mul};
+use crate::field::{Fe, add, eq, eq8, from_mont, mul, pow, reduce_n, to_mont};
+use crypto::sha384;
+
+/// The limbs of lo + mid 2^128 + hi 2^256.
+fn load(lo: u128, mid: u128, hi: u128) -> Fe
+    ensures {
+        (specs.value8 result ≡ lo + mid * 340282366920938463463374607431768211456 + hi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+        × specs.Limbs52 result
+    }
+{
+    (lo % 0x10000000000000, (lo / 0x10000000000000) % 0x10000000000000, lo / 0x100000000000000000000000000 + (mid % 0x10000000) * 0x1000000,
+     (mid / 0x10000000) % 0x10000000000000, mid / 0x100000000000000000000 + (hi % 0x10) * 0x1000000000000,
+     (hi / 0x10) % 0x10000000000000, (hi / 0x100000000000000) % 0x10000000000000, hi / 0x1000000000000000000000000000)
+}
+
+/// The number of limbs below 2^384, as three parts lo + mid 2^128 + hi 2^256.
+fn store(h: Fe) -> (u128, u128, u128)
+    requires { specs.Limbs52 h × (specs.value8 h < 39402006196394479212279040100143613805079739270465446667948293404245721771497210611414266254884915640806627990306816) }
+    ensures { result.0 + result.1 * 340282366920938463463374607431768211456 + result.2 * 115792089237316195423570985008687907853269984665640564039457584007913129639936 ≡ specs.value8 h }
+{
+    (h.0 + h.1 * 0x10000000000000 + (h.2 % 0x1000000) * 0x100000000000000000000000000,
+     h.2 / 0x1000000 + h.3 * 0x10000000 + (h.4 % 0x1000000000000) * 0x100000000000000000000,
+     h.4 / 0x1000000000000 + h.5 * 0x10 + h.6 * 0x100000000000000 + h.7 * 0x1000000000000000000000000000)
+}
+
+/// Whether lo + mid 2^128 + hi 2^256 is below p.
+fn below_p(lo: u128, mid: u128, hi: u128) -> bool
+    ensures { result ≡ ltb (lo + mid * 340282366920938463463374607431768211456 + hi * 115792089237316195423570985008687907853269984665640564039457584007913129639936) specs.P }
+{
+    hi < 0xffffffffffffffffffffffffffffffff || (hi == 0xffffffffffffffffffffffffffffffff && (mid < 0xfffffffffffffffffffffffffffffffe || (mid == 0xfffffffffffffffffffffffffffffffe && lo < 0xffffffff0000000000000000ffffffff)))
+}
+
+/// Whether lo + mid 2^128 + hi 2^256 is in [1, n - 1].
+fn in_range_n(lo: u128, mid: u128, hi: u128) -> bool
+    ensures {
+        result ≡ (leb 1 (lo + mid * 340282366920938463463374607431768211456 + hi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+            && ltb (lo + mid * 340282366920938463463374607431768211456 + hi * 115792089237316195423570985008687907853269984665640564039457584007913129639936) specs.N)
+    }
+{
+    (lo != 0 || mid != 0 || hi != 0)
+        && (hi < 0xffffffffffffffffffffffffffffffff || (hi == 0xffffffffffffffffffffffffffffffff && (mid < 0xffffffffffffffffc7634d81f4372ddf || (mid == 0xffffffffffffffffc7634d81f4372ddf && lo < 0x581a0db248b0a77aecec196accc52973))))
+}
+
+/// SEC 1 §2.3.4: 04 ‖ X ‖ Y, with X and Y below p and the point on the curve.
+fn parse_key(key: &[u8]) -> Option<Pt>
+    ensures { specs.KeyIs result (specs.parse_public_key key.now) }
+{
+    if key.len() != 97 {
+        return None;
+    }
+    if key[0] != 4 {
+        return None;
+    }
+    let x = be48(&key[1..49]);
+    let y = be48(&key[49..97]);
+    if !below_p(x.0, x.1, x.2) {
+        return None;
+    }
+    if !below_p(y.0, y.1, y.2) {
+        return None;
+    }
+    let xm = to_mont(true, load(x.0, x.1, x.2));
+    let ym = to_mont(true, load(y.0, y.1, y.2));
+    let a: Fe = (0xffffdffffffff, 0xff00000002fff, 0xffffffbffffff, 0xfffffffffffcf,
+         0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffff);
+    let b: Fe = (0x91c81cd08114b, 0x3708118870d03, 0x431bf24475444, 0x209b1920022fc,
+         0xe94938ae277f2, 0x22094e3374be, 0xff9b62b21f41f, 0x604fb);
+    let lhs = mul(true, ym, ym);
+    let rhs = add(true, add(true, mul(true, mul(true, xm, xm), xm), mul(true, a, xm)), b);
+    if !eq(true, lhs, rhs) {
+        return None;
+    }
+    Some(Pt { x: xm, y: ym, inf: false })
+}
+
+/// Steps 1 and 4 to 8 of FIPS 186-5 §6.4.2 for the key q, the hash value e (step 3, done by the
+/// caller) and the signature (r, s), each number as three parts lo + mid 2^128 + hi 2^256.
+fn verify_rs_e(q: Pt, elo: u128, emid: u128, ehi: u128, rlo: u128, rmid: u128, rhi: u128,
+               slo: u128, smid: u128, shi: u128) -> bool
+    requires { specs.PtOk q }
+    ensures {
+        result ≡ specs.verify_rs_e (specs.point q) (elo + emid * 340282366920938463463374607431768211456 + ehi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+            (rlo + rmid * 340282366920938463463374607431768211456 + rhi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+            (slo + smid * 340282366920938463463374607431768211456 + shi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+    }
+{
+    if !in_range_n(rlo, rmid, rhi) {
+        return false;
+    }
+    if !in_range_n(slo, smid, shi) {
+        return false;
+    }
+    let w = pow(false, to_mont(false, load(slo, smid, shi)), 0x581a0db248b0a77aecec196accc52971, 0xffffffffffffffffc7634d81f4372ddf,
+                0xffffffffffffffffffffffffffffffff);
+    let em = to_mont(false, reduce_n(load(elo, emid, ehi)));
+    let rm = to_mont(false, load(rlo, rmid, rhi));
+    let u = store(from_mont(false, mul(false, em, w)));
+    let v = store(from_mont(false, mul(false, rm, w)));
+    let g = Pt {
+        x: (0x607664d3aadc2, 0xfa3dd07565fc8, 0xe1e26a4ee117b, 0x3afc541b4d6e6,
+            0x459a30eff879c, 0x4ede2b6454868, 0x513812ff72361, 0x299e1),
+        y: (0xaf93c2b78abc2, 0x6e23043dad1f8, 0xd385481a72d55, 0xe7562e83b050c,
+            0x968f4ffd98bad, 0x69a840c6c3521, 0x5e9dd80022639, 0x5a15c),
+        inf: false,
+    };
+    let r1 = point_add(scalar_mul(u.0, u.1, u.2, g), scalar_mul(v.0, v.1, v.2, q));
+    if r1.inf {
+        return false;
+    }
+    eq8(reduce_n(from_mont(true, r1.x)), load(rlo, rmid, rhi))
+}
+
+/// Steps 1 to 8 of FIPS 186-5 §6.4.2 with SHA-384 for the key q and the signature (r, s).
+fn verify_rs(q: Pt, message: &[u8], rlo: u128, rmid: u128, rhi: u128, slo: u128, smid: u128, shi: u128) -> bool
+    requires { specs.PtOk q }
+    ensures {
+        result ≡ specs.verify_rs (specs.point q) message.now (rlo + rmid * 340282366920938463463374607431768211456 + rhi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+            (slo + smid * 340282366920938463463374607431768211456 + shi * 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+    }
+{
+    let h = sha384(message);
+    let e = be48(&h[0..48]);
+    verify_rs_e(q, e.0, e.1, e.2, rlo, rmid, rhi, slo, smid, shi)
+}
+
+/// ECDSA-SHA384 verification on P-384 with the signature as r ‖ s (96 bytes, big-endian).
+pub fn verify_raw(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.verify_raw public_key.now message.now signature.now }
+{
+    let q = match parse_key(public_key) {
+        None => return false,
+        Some(q) => q,
+    };
+    if signature.len() != 96 {
+        return false;
+    }
+    let r = be48(&signature[0..48]);
+    let s = be48(&signature[48..96]);
+    verify_rs(q, message, r.0, r.1, r.2, s.0, s.1, s.2)
+}
+
+/// X.690 DER: the INTEGER at the start of l, as the three parts of its value and the number of
+/// bytes it takes (`der_integer` in the spec).
+fn der_integer(l: &[u8]) -> Option<(u128, u128, u128, usize)>
+    ensures { specs.IntIs result (specs.der_integer l.now) l.now }
+{
+    if l.len() < 2 {
+        return None;
+    }
+    if l[0] != 2 {
+        return None;
+    }
+    let len = l[1] as usize;
+    if len < 1 {
+        return None;
+    }
+    if len > l.len() - 2 {
+        return None;
+    }
+    let first = l[2];
+    if first >= 128 {
+        return None;
+    }
+    if first == 0 && len >= 2 && l[3] < 128 {
+        return None;
+    }
+    if len > 49 || (len == 49 && first != 0) {
+        return None;
+    }
+    let body = &l[2..2 + len];
+    let v = if len == 49 { be48(&body[1..49]) } else { be48(body) };
+    Some((v.0, v.1, v.2, 2 + len))
+}
+
+/// Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER } in DER, nothing after it.
+fn parse_der(sig: &[u8]) -> Option<(u128, u128, u128, u128, u128, u128)>
+    ensures { specs.SigIs result (specs.parse_der sig.now) }
+{
+    if sig.len() < 2 {
+        return None;
+    }
+    if sig[0] != 0x30 {
+        return None;
+    }
+    if sig[1] >= 128 {
+        return None;
+    }
+    if sig[1] as usize != sig.len() - 2 {
+        return None;
+    }
+    let rest = &sig[2..sig.len()];
+    let r = match der_integer(rest) {
+        None => return None,
+        Some(r) => r,
+    };
+    let rest2 = &rest[r.3..rest.len()];
+    let s = match der_integer(rest2) {
+        None => return None,
+        Some(s) => s,
+    };
+    if s.3 != rest2.len() {
+        return None;
+    }
+    Some((r.0, r.1, r.2, s.0, s.1, s.2))
+}
+
+/// ECDSA-SHA384 verification on P-384 with the signature DER-encoded (RFC 5480 Ecdsa-Sig-Value).
+pub fn verify_der(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool
+    ensures { result ≡ specs.verify_der public_key.now message.now signature.now }
+{
+    let q = match parse_key(public_key) {
+        None => return false,
+        Some(q) => q,
+    };
+    match parse_der(signature) {
+        None => false,
+        Some(rs) => verify_rs(q, message, rs.0, rs.1, rs.2, rs.3, rs.4, rs.5),
+    }
+}
