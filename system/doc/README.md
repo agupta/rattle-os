@@ -1,21 +1,20 @@
 # doc: the document format, layout and a scrolled view
 
-The browser's own document format (no HTML), its reader and printer, a layout in lines of a given
-width, and a scrolled view of the lines that draws itself on a `gfx::Surface` and says which link
-is under a point. Pure code (no I/O); everything in `src/` is `#![total]`: proved to terminate and
+The browser's own document format (no HTML) with inline spans (bold, italic, code, links), its
+reader and printer, a layout in lines of a given width, and a scrolled view of the lines that
+draws itself on a `gfx::Surface` and says which link is under a point. Pure code (no I/O); everything in `src/` is `#![total]`: proved to terminate and
 never to panic, for every argument. `demo/` is a binary that draws a built-in document.
 
 The layout result is plain data, for a browser shell to use directly: a `Vec<Line>`, each line
-with its style (block kind), prefix, text, a `joined` flag and its link target.
+with its style (block kind), prefix, text, styled cells, a `joined` flag and its link target.
 
-## Wave 12 (`rich`): inline spans — the data model and the plan
-
-Written before the code, as the brief asks; the sections below are updated as each part lands.
+## Inline spans (wave 12, `rich`)
 
 **Mark-up stays in the block's bytes.** `Block` is unchanged and so are `parse`, `print`,
 `Normal` and their theorems (`value`, `normal`, `round_trip`): a span is bytes inside a heading,
 subheading, paragraph or item text. Preformatted text and the old `=> TARGET LABEL` link lines
-hold no mark-up. Inline syntax, read left to right by a byte machine (`specs/Inline.antt`):
+hold no mark-up. Inline syntax, read left to right by a byte machine (`specs/Inline.antt`,
+`src/inline.rt`):
 
 | Bytes | Meaning |
 |---|---|
@@ -33,38 +32,21 @@ open at the end of a block ends there; an unclosed `[TARGET` is a link showing i
 `cell = cp + 2^21 · mark`, `mark = bold + 2·italic + 4·code + 8·link`, where `link` is 0 or
 `k + 1` for the document's `k`-th link (counted from 0 over the whole document, in order: inline
 links and old link lines alike). Mark-up takes no cells. Text between two changes of mark is
-decoded as UTF-8 on its own (a character cut by mark-up gives U+FFFD).
+decoded as UTF-8 on its own (a character cut by mark-up gives U+FFFD). The space put between two
+words when a line is wrapped is a cell with mark 0 (so a link's words are underlined and
+clickable, the space between them is not).
 
 **Lines.** `Line { style, prefix: Vec<u32>, text: Vec<u32>, cells: Vec<u128>, joined, target }`:
-`cells` is new (the packed cells of the text), `text` stays the code points (`text = map cell_cp
-cells`), so readers of a line's text (`browse::line_chars`, `line_bytes`, the desktop's window
-title) are unchanged. `target` stays the old link line's target. `links(&Document) ->
+`cells` is new (the packed cells), `text` stays the code points (`text ≡ cps cells`, part of the
+`blocks` theorem), so readers of a line's text (`browse::line_chars`, `line_bytes`, the desktop's
+window title) are unchanged. `target` stays the old link line's target. `links(&Document) ->
 Vec<Vec<u8>>` gives the targets of the document's links in order (`specs.links`).
 
 **Drawing a cell** (an addition to `gfx`: `styled_px`, `Surface::draw_styled`): the glyph, OR its
-copy one pixel to the right if bold; in the link colour and underlined (pixel row 15) if a link,
-else the code colour if code, else the italic colour if italic, else the line's colour; a cell of
-the selected link (`View::draw_sel(s, Some(k))`) in the mark colours.
-
-Theorems kept as they are: `parse` (`value`, `normal`), `print` (`value`, `round_trip`), the
-view's scrolling, `block_of`, `block_start` and their lemmas. Restated, with the reason (cells):
-- `layout`'s `value` (its spec reads each text block through the inline machine, numbering links
-  across blocks), `fits` (over `cells`), `blocks` (`Faithful`: the lines' cells joined back are
-  the words of the block's cells, each line's `text` is `map cell_cp` of its `cells`);
-  `layout-gaps` over the new layout.
-- `View::draw`'s `pixels` (`band_px` draws the prefix with `chars_px` and the cells styled;
-  `draw_sel` adds the selected link); `hit`/`target_at` (a link *line* under the point) become
-  `link_at` (the link of the cell under the point).
-New: `links`' value; an inline round trip (`specs.spans_out` prints spans, the machine reads
-them back as their cells and targets, for spans whose targets hold no space or `]` and whose
-linked text has a non-space byte).
-
-In `browse`, the selection becomes a link number: `SelOk` is `k < length links`; `n`/`p` step
-to the next/previous link in document order (with none selected, the first link at or after the
-view's top line / the last before its bottom); Enter and a click on a link's cell follow it; the
-link-target theorem (`IsLinkOf`) says a load is the target of link `k` of the page's links;
-`SelKept` becomes "the selection is unchanged" (a relayout keeps link numbers); the mark layer
-is drawn by doc's `draw_sel`.
+copy one pixel to the right if bold; in the link colour (0x81a1c1) and underlined (pixel row 15)
+if a link, else the code colour (0xa3be8c) if code, else the italic colour (0xb48ead) if italic,
+else the line's colour; a cell of the selected link (`View::draw_sel(s, Some(k))`) in the mark
+colours (text 0x101418 on 0x81a1c1), still underlined and bold as marked.
 
 ## The format (`specs/Format.antt` has the exact rules)
 
@@ -106,21 +88,21 @@ for every document `parse` can give.
 | `parse(&[u8]) -> Document` | Reads text. |
 | `print(&Document) -> Vec<u8>` | Writes text. |
 | `enum Style { Title, Subtitle, Body, Bullet, Code, Anchor, Gap }` | A line's kind: heading, subheading, paragraph, item, preformatted, link, the empty line after a block. |
-| `struct Line { style, prefix: Vec<u32>, text: Vec<u32>, joined: bool, target: Vec<u8> }` | A laid-out line; `prefix` and `text` are code points (wave 11: they were bytes). `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is the link's (empty for others). |
-| `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap at `max(columns, 3)`; each block's lines then one `Gap` line. A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link shows its label, or its target when the label is empty. |
+| `struct Line { style, prefix: Vec<u32>, text: Vec<u32>, cells: Vec<u128>, joined: bool, target: Vec<u8> }` | A laid-out line; `prefix` and `text` are code points (wave 11: they were bytes); `cells` are the text's cells (code point and mark, wave 12). `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is a link line's (empty for others). |
+| `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap of the visible cells at `max(columns, 3)`; each block's lines then one `Gap` line. A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link line shows its label, or its target when the label is empty. |
+| `links(&Document) -> Vec<Vec<u8>>` | The targets of the document's links (inline links and link lines), in order: link `k`'s cells have link mark `k + 1`. |
 | `View::new(lines, rows)` | A view of the lines, `rows` text rows high, top line 0. |
 | `v.top()`, `v.rows()`, `v.len()`, `v.max_top()` | Reading it; `max_top = len - rows` (0 if all fit). |
 | `v.scroll_down(n)`, `v.scroll_up(n)`, `v.scroll_to(t)`, `v.set_rows(r)` | Move the top line, clamped to `0..=max_top`; `set_rows` moves it up if it has to. |
-| `v.draw(&mut Surface)` | Text row `k` is the 16-pixel band from `y = 16k`, filled with the style's background, with prefix + text drawn from `x = 0` in the style's colour; rows past the last line are empty bands. Points below the `rows` rows keep their pixel. |
-| `v.hit(x, y) -> Option<usize>` | The index of the link line under the point, if the point is on its prefix + text. |
-| `v.target_at(x, y) -> Option<Vec<u8>>` | That line's target. |
+| `v.draw(&mut Surface)` | Text row `k` is the 16-pixel band from `y = 16k`, filled with the style's background, with the prefix drawn from `x = 0` in the style's colour and then the cells styled (above); rows past the last line are empty bands. Points below the `rows` rows keep their pixel. `draw` is `draw_sel(s, None)`. |
+| `v.draw_sel(&mut Surface, Option<usize>)` | The same with link `k`'s cells in the mark colours. |
+| `v.link_at(x, y) -> Option<usize>` | The number of the link whose cell is under the point (the prefix and the cells past the text are no link). |
 | `block_of(&[Line], i) -> usize` | The block line `i` is in: the number of `Gap` lines before it (wave 9). |
 | `block_start(&[Line], k) -> usize` | The first line of block `k`: 0 for block 0, else the line after the `k`-th `Gap` line (the number of lines if there are fewer gaps). |
 
-Differences from the interface in `docs/STAGE5.md`: `hit` returns the line's index (and
-`target_at` a copy of its target) instead of `Option<&Link>`: lines, not blocks, are what is on the
-screen, and an index is what a browser needs to follow or highlight the link (no borrow of the view is
-held). `draw` draws from
+Differences from the interface in `docs/STAGE5.md`: `link_at` returns the link's number (its
+target is `links(d)[k]`) instead of `Option<&Link>` (no borrow of the view is held; wave 12
+replaced `hit` and `target_at`, which found a link *line*). `draw` draws from
 the surface's top-left corner; to place the view elsewhere, draw onto a surface of its size and
 blit (as the demo does). The width bound is stronger than the interface asked: no line is wider than
 the width at all, since over-long words are cut. `columns` below 3 is taken as 3.
@@ -138,23 +120,32 @@ The specs are in `specs/` (`Format.antt`, `Layout.antt`, `Scroll.antt`) and the 
   (`specs.Normal d → specs.parse result ≡ d`, lemma `parse-print` in `lemmas/RoundTrip.antt`).
 - **layout**: `value` (`result ≡ specs.layout columns d`); `fits`
   (`Each (Fits (width columns)) result`: every line, prefix included, is at most `max(columns, 3)`
-  code points, that is cells; lemma `layout-fits`); `blocks` (`Blocks d result`; lemma `layout-blocks`): the lines are,
+  cells; lemma `layout-fits`); `blocks` (`Blocks d result`; lemma `layout-blocks`): the lines are,
   block after block, a body faithful to the block followed by one `Gap` line, where *faithful*
-  means that joining the body's texts back (each preceded by a space, or a newline for a
-  preformatted block, unless it is `joined` to the line before) gives exactly the block's words
-  (maximal runs of code points other than space, tab, CR in the block's text decoded as UTF-8:
-  `source (Heading t) = words (utf8_decode t)`, a paragraph's lines decoded one by one), or its
-  decoded lines, in order, each preceded by the separator; and every line of the body has the block's style and link target. An empty layout
+  means that joining the body's cells back (each line preceded by a space cell, or a newline for a
+  preformatted block, unless it is `joined` to the line before) gives exactly the block's visible
+  words (maximal runs of cells other than space, tab, CR among the cells the inline machine makes
+  of the block's text: `source ls (Heading t) = words (inline ls t).out`, a paragraph's lines read
+  as one text, a link line's label or target in its link's mark), or a preformatted block's
+  decoded lines, in order, each preceded by the separator; and every line of the body has the
+  block's style and link-line target, and its `text` is the code points of its cells. Links are
+  numbered across blocks (`BlocksFrom ls`, `ls` the targets of the links before). An empty layout
   does not satisfy it: `Blocks` asks for one body and one gap per block, and a body joins back to
   its block's words, so it is non-empty when the block has any.
+- **links**: `result ≡ specs.links d` (the targets the inline machine and the link lines collect,
+  block after block, which are exactly the targets whose numbers the cells carry, by the same
+  definitions).
 - **View**: the type invariant `in_range` (`top ≤ length lines - rows`) holds after every
   method; each scroll method equals its spec (`scroll_down`, `scroll_up`, `scroll_to`,
-  `set_rows` in `Scroll.antt`); `draw` has `size` (dimensions unchanged) and `pixels`: every pixel
-  equals `specs.view_px v px py old`, stated with gfx's `chars_px` (character by character, gfx's
-  character font; wave 11, was `text_px`)
-  through `band_px` (helper lemmas `band-split`, `text-off-band`, `row-step`, `draw-step` in
-  `lemmas/View.antt`); `hit` and `target_at` equal `specs.hit` and `specs.target_at`
-  (`hit-yes`, `hit-not-link`, `hit-past-text`, `hit-bound`).
+  `set_rows` in `Scroll.antt`); `draw` and `draw_sel` have `size` (dimensions unchanged) and
+  `pixels`: every pixel equals `specs.view_sel_px v sel px py old` (`view_px v = view_sel_px v
+  None`), through `band_px`: the prefix with gfx's `chars_px`, then each cell with gfx's
+  `styled_px` (glyph OR glyph shifted one pixel if bold, underline row 15 if a link) in
+  `cell_fg`/`cell_bg` (mark colours for the selected link's cells, else link, code, italic or the
+  line's colour) (helper lemmas `band-split`, `band-cells`, `cells-right`, `text-off-band`,
+  `cells-off-band`, `row-step`, `draw-step` in `lemmas/View.antt`); `link_at` equals
+  `specs.link_at` (`link_at-on`, `link_at-prefix`, `link_at-below`, `link_at-past`). `gfx`'s
+  `styled_pixel` and `Surface::draw_styled` equal `styled_px` / `styled_at` (additions to gfx).
 - **Blocks of lines** (wave 9; `specs/Place.antt`, `lemmas/Place.antt`): `block_of` and
   `block_start` equal `specs.block_of` (`gaps (take i ls)`) and `specs.block_start`. Lemmas:
   `layout-gaps` (a layout has exactly one `Gap` line per block: `gaps (layout c d) ≡ length d`, so
@@ -181,19 +172,35 @@ drawn 8 pixels right (`draw`'s pixels fail). Restated in wave 11, with the reaso
 `band_px` uses `chars_px` (was `text_px` over bytes). The theorems themselves (`fits`, `blocks`,
 `draw`) are unchanged in form.
 
+Wave 12 (inline spans) mutation checks, each failing, then restored: the italic bit counted when
+italic is off (`inline-impl-Ink-mark`); links underlined only from link 2 on (`view-draw_cells`);
+`link_at` giving the mark's link number without the `- 1` (`view-impl-View-link_at`); the space
+test on `c % 2097151` instead of the code point (`layout-add_words`); wrapping without the space
+between words (`layout-wrap`). Restated in wave 12, with the reason (mark-up takes no cells, and a
+link is a span): `source`, `segs`, `Faithful`, `Blocks` (over the inline machine's cells, links
+numbered across blocks: `BlocksFrom`), `Fits` (over `cells`), `band_px`/`view_px` (cells styled,
+`view_sel_px` with a selected link), `layout-gaps`/`layout-fits`/`layout-blocks` (through their
+`_from` forms); `hit`/`target_at` (a link line under a point) are replaced by `link_at` (the link
+of the cell under a point) — a link line is now a run of link cells, so `link_at` covers it.
+
 ## What is only tested
 
-- `src/tests.rt` (8 tests, `tools/rbuild test //doc:all`): each kind of line, odd lines, print and
-  read back, wrapping, wrapping by character (accented, Greek and a cut-short sequence), narrow widths, scrolling, and a drawn view compared with gfx's own drawing,
-  `hit` and `target_at` on and off a link.
+- `src/tests.rt` (10 tests, `tools/rbuild test //doc:all`): each kind of line, odd lines, print and
+  read back, wrapping, wrapping by character (accented, Greek and a cut-short sequence), narrow widths, scrolling, a drawn view compared with gfx's own drawing
+  (a link line underlined; with the link selected, in the mark colours), `link_at` on and off a
+  link; spans (bold, italic, code, escapes, links with labels, `[t]` and a blank label showing
+  the target, an escaped `[`, an unclosed link, link numbers across blocks) and wrapping by
+  visible text.
 - `demo/`: `demo/check.py` is a separate Python model of the format, the layout and the drawing
   (from the rules above, Python's UTF-8 decoder and gfx's font sources through
   `gfx/font/table.py`, not from the Rattle code; the demo page has a line of accented, Greek,
   Cyrillic, punctuation, arrow and block characters); it compares every
-  pixel of the demo's picture. On Linux: `tools/rbuild run //doc/demo:demo -- OUT.ppm`, then
+  pixel of the demo's picture, including a paragraph with bold, italic, code and an inline link
+  (its own model of the inline machine, the styled drawing and the underline). On Linux: `tools/rbuild run //doc/demo:demo -- OUT.ppm`, then
   `python3 system/doc/demo/check.py OUT.ppm`. On the nucleus: the `docdemo` test in `tests/all.sh`
   (`make test`) runs the demo with `/fb`, takes a QEMU screendump after `doc: drawn`, and checks
-  it and the log (`doc: first link doc://format`, found with `target_at`) with `check.py`.
+  it and the log (`doc: first link doc://format`, the first row starting with a link cell, found
+  with `link_at`) with `check.py`.
 
 ## What is not established
 
@@ -203,3 +210,11 @@ drawn 8 pixels right (`draw`'s pixels fail). Restated in wave 11, with the reaso
   not shaped; a character outside the font is a box. Words are split only at space, tab and CR
   (not at U+00A0 or other Unicode spaces).
 - Nothing about speed: layout is linear in the text, but `draw` redraws every row.
+- No inline round-trip theorem: there is no printer of spans, so nothing proves that the inline
+  machine reads back what some printer of styled text wrote (the plan named one, `spans_out`; it
+  was not done). Nor is it proved that the link marks in the cells are all below
+  `length (links d) + 1` (true by construction: both come from the same machine; `browse` checks
+  `k < links.len()` at run time instead). Text without mark-up gives the same words as before wave
+  12 (each byte goes to `put`), but that is tested, not proved as a theorem.
+- Bold over a glyph that touches its cell's right edge loses the shifted copy's last column (it
+  stays within the cell).
