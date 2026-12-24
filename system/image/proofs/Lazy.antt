@@ -1,0 +1,376 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Lazy ⦃this_target : ThisTarget⦄ where
+
+-- The lazy journal (`src/lazy.rt`, `specs/Lazy.antt`): what a command appends is the same from the
+-- index as from the store it stands for (`appended-view`), and a commit keeps `Holds`
+-- (`commit-holds`): after the step's writes, the new index read on the disk is the store after the
+-- command, the disk describes it, and every entry lies inside the log.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌&&◌, ◌^◌, ◌%◌, min
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use
+    lengths, length-append, length-take_of_le, length-drop, take-take, take-append_of_le, drop-append_of_le,
+    drop-drop, take_of_length-le, length-take, take-length
+from Rattle.store.specs.Log use State, lookup, put, set_root, put_record, root_record, le_bytes, of_le
+from Rattle.store.specs.Crc32c use crc32c
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Index use Idx, Slots, find, index_add, index_root, add_new, read, read_at, view, view_slots, InLog
+from Rattle.store.specs.Lemmas.Index use lookup-view, view-add, view-agree, in-log-add, in-log-mono, parse-found, parse-want
+from Rattle.store.specs.Index use want
+from Rattle.store.specs.Log use parse, apply
+from Rattle.store.specs.Boundary use Prefix
+from Rattle.store.specs.Lemmas.Boundary use parse-reads, prefix-at
+from Rattle.store.specs.Lemmas.Replay use parse-consumes
+from Rattle.store.types use Record
+from Rattle.store.types use Put as RPut
+from Rattle.store.specs.Lemmas.Records use drop-front, take-front
+from Rattle.store.specs.Lemmas.Bytes use length-le_bytes
+from Rattle.shell.specs.Exec use next_state
+from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
+from Rattle.image.specs.Disk use
+    Commits, CommitsFor, Fits, OnDisk, after_step, appended, put_bytes, write, written
+from Rattle.image.specs.Lazy use LazyModel, Holds, lazy_appended, put_bytes_at, next_index, ReadOk, ReadsIn, ReadsOk,
+    ReadInto, no_read_yet, one_more_read
+from Rattle.image.specs.Io use All, Segment, DiskRead, Reads, disk_step, disk_after
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request
+from native.List use get_or, take-add, drop_left
+from Rattle.image.crate.proofs.Model use segment-join, segment-nil
+from Rattle.image.crate.proofs.Commands use step-read
+from Rattle.image.types use Full, Nothing, Step, Write
+from Rattle.image.crate.proofs.Disk use commit-disk, appended-nil
+from Rattle.image.crate.proofs.Model use length-write
+
+-- ---- What a command appends
+
+pub put-bytes-read : (d text : List ℕ) (o : Option (ℕ × ℕ)) → put_bytes (read_at d o) text ≡ put_bytes_at o text
+put-bytes-read d text None = refl
+put-bytes-read d text (Some p) = refl
+
+pub appended-view : (d : List ℕ) (x : Idx) (c : Command) → appended (view d x) c ≡ lazy_appended x c
+appended-view d x (Put text) =
+    ap (λ o. put_bytes o text) (lookup-view d x.0 (sha256 text)) ∙ put-bytes-read d text (find x.0 (sha256 text))
+appended-view d x (Get _) = refl
+appended-view d x Root = refl
+appended-view d x (SetRoot _) = refl
+appended-view d x Help = refl
+appended-view d x Halt = refl
+
+-- With the journal holding, the store's `appended` is the index's.
+pub appended-holds : (d : List ℕ) (j : LazyModel) (s : State) (c : Command) → Holds d j s
+    → appended s c ≡ lazy_appended j.0 c
+appended-holds d j s c h = subst (λ q. appended q c ≡ lazy_appended j.0 c) h.0 (appended-view d j.0 c)
+
+-- ---- A write, read back
+
+pub take-write-below : (d bs : List ℕ) (at e : ℕ) → e ≤ at → at ≤ length d → take e (write d at bs) ≡ take e d
+take-write-below d bs at e le room =
+    let lt : length (take at d) ≡ at = length-take_of_le at d room in
+    take-append_of_le e (take at d) (bs ++ drop (at + length bs) d) (omega (lt, le))
+    ∙ take-take e at d ∙ ap (λ k. take k d) (let m : min e at ≡ e = omega (le) in m)
+
+pub read-write-in : (d bs : List ℕ) (at k n : ℕ) → k + n ≤ length bs → at ≤ length d
+    → read (write d at bs) (at + k) n ≡ take n (drop k bs)
+read-write-in d bs at k n fits room =
+    let lt : length (take at d) ≡ at = length-take_of_le at d room in
+    let rest = drop (at + length bs) d in
+    let skip : drop (at + k) (take at d ++ (bs ++ rest)) ≡ drop k (bs ++ rest) =
+        sym (drop-drop k at (take at d ++ (bs ++ rest)))
+        ∙ ap (λ l. drop k l) (drop-front (take at d) (bs ++ rest) at (sym lt)) in
+    let inside : drop k (bs ++ rest) ≡ drop k bs ++ rest = drop-append_of_le k bs rest (omega (fits)) in
+    let short : n ≤ length (drop k bs) = omega (fits, length-drop k bs) in
+    ap (λ l. take n l) (skip ∙ inside) ∙ take-append_of_le n (drop k bs) rest short
+
+pub read-write-after : (d bs : List ℕ) (at p n : ℕ) → at + length bs ≤ p → at + length bs ≤ length d
+    → read (write d at bs) p n ≡ read d p n
+read-write-after d bs at p n past room =
+    let lt : length (take at d ++ bs) ≡ at + length bs =
+        length-append (take at d) bs ∙ ap (λ k. k + length bs) (length-take_of_le at d (omega (room))) in
+    let shape : write d at bs ≡ (take at d ++ bs) ++ drop (at + length bs) d =
+        sym (append_assoc (take at d) bs (drop (at + length bs) d)) in
+    let skip : drop p ((take at d ++ bs) ++ drop (at + length bs) d) ≡ drop p d =
+        let k = p - (at + length bs) in
+        let pk : p ≡ (at + length bs) + k = omega (past) in
+        ap (λ q. drop q ((take at d ++ bs) ++ drop (at + length bs) d)) pk
+        ∙ sym (drop-drop k (at + length bs) ((take at d ++ bs) ++ drop (at + length bs) d))
+        ∙ ap (λ l. drop k l) (drop-front (take at d ++ bs) (drop (at + length bs) d) (at + length bs) (sym lt))
+        ∙ drop-drop k (at + length bs) d ∙ ap (λ q. drop q d) (sym pk) in
+    ap (λ l. take n (drop p l)) shape ∙ ap (λ l. take n l) skip
+
+-- ---- A commit keeps `Holds`
+
+pub put-record-shape : (text : List ℕ) (tag : ℕ) (rest : List ℕ) → put_record text ≡ tag ∷ rest
+    → (rest ≡ le_bytes 8 (length text) ++ (text ++ le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32)))
+put-record-shape text tag rest e =
+    let t : rest ≡ (le_bytes 8 (length text) ++ text) ++ le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32) =
+        grind only (e) in
+    t ∙ append_assoc (le_bytes 8 (length text)) text _
+
+-- The object's bytes, read back after the step that wrote its record at `e`.
+pub read-put : (d text : List ℕ) (e tag : ℕ) (rest : List ℕ) → put_record text ≡ tag ∷ rest
+    → e + 1 + length (rest ++ [ 0 ]) ≤ length d
+    → read (after_step d (Write e tag (rest ++ [ 0 ]))) (e + 9) (length text) ≡ text
+read-put d text e tag rest shape room =
+    let body = rest ++ [ 0 ] in
+    let c = le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32) in
+    let rs = put-record-shape text tag rest shape in
+    let l8 : length (le_bytes 8 (length text)) ≡ 8 = length-le_bytes 8 (length text) in
+    let lc : length c ≡ 4 = length-le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32) in
+    let lr : length rest ≡ 8 + length text + 4 = rw rs (omega (lengths, l8, lc)) in
+    let lb : length body ≡ length rest + 1 = omega (length-append rest [ 0 ]) in
+    let d1 = write d (e + 1) body in
+    let l1 : length d1 ≡ length d = length-write d body (e + 1) room in
+    let outer : read (write d1 e [ tag ]) (e + 9) (length text) ≡ read d1 (e + 9) (length text) =
+        read-write-after d1 [ tag ] e (e + 9) (length text) (omega) (omega (l1, room, lb)) in
+    let inner : read d1 ((e + 1) + 8) (length text) ≡ take (length text) (drop 8 body) =
+        read-write-in d body (e + 1) 8 (length text) (omega (lb, lr)) (omega (room, lb)) in
+    let nine : (e + 1) + 8 ≡ e + 9 = omega in
+    let body_is : body ≡ le_bytes 8 (length text) ++ (text ++ (c ++ [ 0 ])) =
+        ap (λ r. r ++ [ 0 ]) rs
+        ∙ append_assoc (le_bytes 8 (length text)) (text ++ c) [ 0 ]
+        ∙ ap (λ l. le_bytes 8 (length text) ++ l) (append_assoc text c [ 0 ]) in
+    let tail : take (length text) (drop 8 body) ≡ text =
+        ap (λ b. take (length text) (drop 8 b)) body_is
+        ∙ ap (λ l. take (length text) l) (drop-front (le_bytes 8 (length text)) (text ++ (c ++ [ 0 ])) 8 (sym l8))
+        ∙ take-front text (c ++ [ 0 ]) (length text) refl in
+    outer ∙ subst (λ k. read d1 k (length text) ≡ take (length text) (drop 8 body)) nine inner ∙ tail
+
+-- The disk below the log's end, after a step that wrote at the end or later.
+pub step-below : (d : List ℕ) (e tag : ℕ) (body : List ℕ) → e + 1 + length body ≤ length d
+    → take e (after_step d (Write e tag body)) ≡ take e d
+step-below d e tag body room =
+    let d1 = write d (e + 1) body in
+    let l1 : length d1 ≡ length d = length-write d body (e + 1) room in
+    take-write-below d1 [ tag ] e e (omega) (omega (l1, room)) ∙ take-write-below d body (e + 1) e (omega) (omega (room))
+
+pub length-step : (d : List ℕ) (e tag : ℕ) (body : List ℕ) → e + 1 + length body ≤ length d
+    → length (after_step d (Write e tag body)) ≡ length d
+length-step d e tag body room =
+    let d1 = write d (e + 1) body in
+    let l1 : length d1 ≡ length d = length-write d body (e + 1) room in
+    length-write d1 [ tag ] e (omega (l1, room)) ∙ l1
+
+-- A command that appends nothing leaves the index as it was.
+pub next-index-nothing : (x : Idx) (e : ℕ) (c : Command) → lazy_appended x c ≡ [] → next_index x e c ≡ x
+next-index-nothing x e (Put text) none = step (find x.0 (sha256 text)) refl
+  where
+    step : (o : Option (ℕ × ℕ)) → find x.0 (sha256 text) ≡ o → next_index x e (Put text) ≡ x
+    step None is = absurd (grind (none, is))
+    step (Some p) is = rw is refl
+next-index-nothing x e (Get _) none = refl
+next-index-nothing x e Root none = refl
+next-index-nothing x e (SetRoot h) none = absurd (grind (none))
+next-index-nothing x e Help none = refl
+next-index-nothing x e Halt none = refl
+
+-- The commit's step, written to a disk that held the journal, leaves a disk that holds the
+-- journal after the commit (`Lazy::commit`'s model) and the store after the command.
+pub commit-holds : (x : Idx) (e size : ℕ) (c : Command) (step : Step) (d : List ℕ) (s : State)
+    → CommitsFor (lazy_appended x c) e size step → Fits c → Holds d (x, e, size) s
+    → Holds (after_step d step) (next_index x e c, e + written step, size) (next_state s c)
+commit-holds x e size c step d s req fits h =
+    let app : appended s c ≡ lazy_appended x c = appended-holds d (x, e, size) s c h in
+    let req2 : Commits s e size c step = subst (λ a. CommitsFor a e size step) (sym app) req in
+    let on : OnDisk (after_step d step) (next_state s c) (e + written step) = commit-disk s e size c step d req2 fits h.3 h.1 in
+    by-step step req req2 on
+  where
+    by-step : (st : Step) → CommitsFor (lazy_appended x c) e size st → Commits s e size c st
+        → OnDisk (after_step d st) (next_state s c) (e + written st)
+        → Holds (after_step d st) (next_index x e c, e + written st, size) (next_state s c)
+    by-step Nothing none none2 on =
+        let ni : next_index x e c ≡ x = next-index-nothing x e c none in
+        let ns : next_state s c ≡ s = appended-nil s c none2 in
+        let z : e + 0 ≡ e = omega in
+        let inlog : InLog x.0 (e + 0) = subst (λ k. InLog x.0 k) (sym z) h.2 in
+        subst (λ q. Holds d (q, e + 0, size) (next_state s c)) (sym ni) (h.0 ∙ sym ns, on, inlog, h.3)
+    by-step Full bad _ _ = absurd bad
+    by-step (Write at tag body) w w2 on =
+        let room : e + 1 + length body ≤ length d = omega (w.2, h.3) in
+        let below : take e (after_step d (Write at tag body)) ≡ take e d = rw w.0 (step-below d e tag body room) in
+        let len : length (after_step d (Write at tag body)) ≡ size = rw w.0 (length-step d e tag body room) ∙ h.3 in
+        let old : view_slots (after_step d (Write at tag body)) x.0 ≡ view_slots d x.0 =
+            view-agree d (after_step d (Write at tag body)) x.0 e below h.2 in
+        by-command c w on below len old
+      where
+        by-command : (c2 : Command) → CommitsFor (lazy_appended x c2) e size (Write at tag body)
+            → OnDisk (after_step d (Write at tag body)) (next_state s c2) (e + written (Write at tag body))
+            → take e (after_step d (Write at tag body)) ≡ take e d
+            → length (after_step d (Write at tag body)) ≡ size
+            → view_slots (after_step d (Write at tag body)) x.0 ≡ view_slots d x.0
+            → Holds (after_step d (Write at tag body)) (next_index x e c2, e + written (Write at tag body), size) (next_state s c2)
+        by-command (Put text) w on below len old = put-case (find x.0 (sha256 text)) refl
+          where
+            put-case : (o : Option (ℕ × ℕ)) → find x.0 (sha256 text) ≡ o
+                → Holds (after_step d (Write at tag body)) (next_index x e (Put text), e + written (Write at tag body), size)
+                    (next_state s (Put text))
+            put-case (Some p) is = absurd (grind (w.1.1, is))
+            put-case None is =
+                let d' = after_step d (Write at tag body) in
+                let rest = w.1.0 in
+                let shape : put_record text ≡ tag ∷ rest = rw is at w.1.1 in
+                let bshape : body ≡ rest ++ [ 0 ] = w.1.2 in
+                let room2 : e + 1 + length (rest ++ [ 0 ]) ≤ length d = subst (λ b. e + 1 + length b ≤ length d) bshape (omega (w.2, h.3)) in
+                let back : read d' (e + 9) (length text) ≡ text = rw (w.0, bshape) (read-put d text e tag rest shape room2) in
+                let viewed : view d' (index_add x (sha256 text) (e + 9) (length text)) ≡ put (view d' x) text =
+                    view-add d' x (sha256 text) text (e + 9) (length text) back refl in
+                let same_old : view d' x ≡ s = ap (λ es. (es, x.1)) old ∙ h.0 in
+                let lr : length rest ≡ 8 + length text + 4 = rw (put-record-shape text tag rest shape)
+                    (omega (lengths, length-le_bytes 8 (length text), length-le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32))) in
+                let lb : length body ≡ length rest + 1 = rw bshape (omega (length-append rest [ 0 ])) in
+                let inlog : InLog (index_add x (sha256 text) (e + 9) (length text)).0 (e + length body) =
+                    in-log-add x (sha256 text) (e + 9) (length text) (e + length body)
+                      (in-log-mono x.0 e (e + length body) h.2 (omega)) (omega (lb, lr)) in
+                (viewed ∙ ap (λ q. put q text) same_old, on, inlog, len)
+        by-command (SetRoot hash) w on below len old =
+            let d' = after_step d (Write at tag body) in
+            let same_old : view d' x ≡ s = ap (λ es. (es, x.1)) old ∙ h.0 in
+            (ap (λ q. set_root q hash) same_old, on, in-log-mono x.0 e (e + length body) h.2 (omega), len)
+        by-command (Get _) w _ _ _ _ = absurd (grind (w.1.1))
+        by-command Root w _ _ _ _ = absurd (grind (w.1.1))
+        by-command Help w _ _ _ _ = absurd (grind (w.1.1))
+        by-command Halt w _ _ _ _ = absurd (grind (w.1.1))
+
+-- ---- Reads of the disk
+
+-- Reads leave the disk as it was.
+pub reads-keep : (f : ℕ) (d : List ℕ) (xs : List Exchange) → All (DiskRead f) xs → disk_after f d xs ≡ d
+reads-keep f d [] _ = refl
+reads-keep f d (x ∷ xs) (hx, hxs) = ap (λ e. disk_after f e xs) (step-read f d x hx) ∙ reads-keep f d xs hxs
+
+pub reads-in-snoc : (f : ℕ) (d : List ℕ) (xs : List Exchange) (c : Exchange) → ReadsIn f d (xs ++ [ c ])
+    → ReadsIn f d xs × ReadOk f (disk_after f d xs) c
+reads-in-snoc f d [] c (ok, _) = (tt, ok)
+reads-in-snoc f d (x ∷ xs) c (ok, rest) =
+    let (a, b) = reads-in-snoc f (disk_step f d x) xs c rest in
+    ((ok, a), b)
+
+pub reads-in-prefix : (f : ℕ) (d : List ℕ) (xs ys : List Exchange) → ReadsIn f d (xs ++ ys) → ReadsIn f d xs
+reads-in-prefix f d [] ys _ = tt
+reads-in-prefix f d (x ∷ xs) ys (ok, rest) = (ok, reads-in-prefix f (disk_step f d x) xs ys rest)
+
+-- `ReadsOk` for the calls up to a point.
+pub reads-ok-prefix : (f : ℕ) (d : List ℕ) (a b c : List Exchange) (n : List Exchange) → a ++ n ≡ b
+    → (m : List Exchange) → b ++ m ≡ c → ReadsOk f d a c → ReadsOk f d a b
+reads-ok-prefix f d a b c n an m bm ok =
+    let all : drop (length a) c ≡ n ++ m =
+        ap (λ l. drop (length a) l) (sym bm ∙ ap (λ l. l ++ m) (sym an) ∙ append_assoc a n m) ∙ drop_left a (n ++ m) in
+    let first : drop (length a) b ≡ n = ap (λ l. drop (length a) l) (sym an) ∙ drop_left a n in
+    subst (λ l. ReadsIn f d l) (sym first) (reads-in-prefix f d n m (subst (λ l. ReadsIn f d l) all ok))
+
+pub read-into-reads : (f at : ℕ) (b a : List Exchange) (got : List ℕ) → ReadInto f at b a got → Reads f b a
+read-into-reads f at b _ _ no_read_yet = segment-nil (DiskRead f) b
+read-into-reads f at b _ _ (one_more_read middle after got n o k chunk prev oe it res len rel) =
+    segment-join (DiskRead f) b middle after (read-into-reads f at b middle got prev)
+      ([ it.call ], it.is_next, ((n, o, it.is_call.0), tt))
+
+-- One more read after reads.
+pub reads-more : (f n at : ℕ) (b m a : List Exchange) → Reads f b m
+    → Appends (request "pread64" [ f, n, at ] []) m a → Reads f b a
+reads-more f n at b m a seg it = segment-join (DiskRead f) b m a seg ([ it.call ], it.is_next, ((n, at, it.is_call.0), tt))
+
+pub read-add : (d : List ℕ) (at m k : ℕ) → read d at m ++ read d (at + m) k ≡ read d at (m + k)
+read-add d at m k =
+    ap (λ l. take m (drop at d) ++ take k l) (sym (drop-drop m at d)) ∙ sym (take-add m k (drop at d))
+
+-- With every read right, the bytes the reads gave are the disk's bytes from `at` on.
+pub read-into-ok : (f at : ℕ) (d : List ℕ) (b a : List Exchange) (got : List ℕ) → ReadInto f at b a got
+    → ReadsOk f d b a → got ≡ read d at (length got)
+read-into-ok f at d b _ _ no_read_yet ok = refl
+read-into-ok f at d b _ _ (one_more_read middle after got n o k chunk prev oe it res len rel) ok =
+    let (n0, bn, all) = read-into-reads f at b middle got prev in
+    let ok_mid : ReadsOk f d b middle = reads-ok-prefix f d b middle after n0 bn [ it.call ] it.is_next ok in
+    let before : got ≡ read d at (length got) = read-into-ok f at d b middle got prev ok_mid in
+    let drop_all : drop (length b) after ≡ n0 ++ [ it.call ] =
+        ap (λ l. drop (length b) l) (sym it.is_next ∙ ap (λ l. l ++ [ it.call ]) (sym bn) ∙ append_assoc b n0 [ it.call ])
+        ∙ drop_left b (n0 ++ [ it.call ]) in
+    let (_, last) = reads-in-snoc f d n0 it.call (subst (λ l. ReadsIn f d l) drop_all ok) in
+    let last2 : ReadOk f d it.call = subst (λ q. ReadOk f q it.call) (reads-keep f d n0 all) last in
+    let asked : it.call.request ≡ request "pread64" [ f, n, at + length got ] [] =
+        it.is_call.0 ∙ ap (λ q. request "pread64" [ f, n, q ] []) oe in
+    let (enough, gave) = last2.0 n (at + length got) k asked res in
+    let chunk_is : chunk ≡ read d (at + length got) k = rel enough ∙ gave in
+    let lc : length (got ++ chunk) ≡ length got + k = length-append got chunk ∙ ap (λ q. length got + q) len in
+    ap (λ l. l ++ chunk) before ∙ ap (λ c. read d at (length got) ++ c) chunk_is ∙ read-add d at (length got) k
+    ∙ ap (λ q. read d at q) (sym lc)
+
+pub reads-in-suffix : (f : ℕ) (d : List ℕ) (xs ys : List Exchange) → ReadsIn f d (xs ++ ys) → ReadsIn f (disk_after f d xs) ys
+reads-in-suffix f d [] ys r = r
+reads-in-suffix f d (x ∷ xs) ys (ok, rest) = reads-in-suffix f (disk_step f d x) xs ys rest
+
+-- `ReadsOk` over calls whose first part are reads, split there.
+pub reads-ok-split : (f : ℕ) (d : List ℕ) (a b c : List Exchange) → Reads f a b → (m : List Exchange) → b ++ m ≡ c
+    → ReadsOk f d a c → ReadsOk f d a b × ReadsOk f d b c
+reads-ok-split f d a b c (n, an, all) m bm ok =
+    let whole : drop (length a) c ≡ n ++ m =
+        ap (λ l. drop (length a) l) (sym bm ∙ ap (λ l. l ++ m) (sym an) ∙ append_assoc a n m) ∙ drop_left a (n ++ m) in
+    let rest : drop (length b) c ≡ m = ap (λ l. drop (length b) l) (sym bm) ∙ drop_left b m in
+    let r = subst (λ l. ReadsIn f d l) whole ok in
+    (reads-ok-prefix f d a b c n an m bm ok,
+      subst (λ l. ReadsIn f d l) (sym rest) (subst (λ q. ReadsIn f q m) (reads-keep f d n all) (reads-in-suffix f d n m r)))
+
+-- ---- The scan at boot
+
+-- A record parsed from the bytes read at `e` is the record of the log at `e`, and extends the
+-- prefix by it.
+pub scan-record : (d : List ℕ) (s : State) (e n : ℕ) (bytes : List ℕ) (found : Record × ℕ)
+    → Prefix (take e d) s → bytes ≡ read d e n → parse bytes ≡ Some found
+    → (parse (drop e d) ≡ Some found) × Prefix (take (e + found.1) d) (apply s found.0)
+scan-record d s e n bytes found pre rd p =
+    let used = parse-consumes bytes found p in
+    let fits : found.1 ≤ n = omega (used.1, ap length rd, length-take n (drop e d)) in
+    let same : take found.1 (drop e d) ≡ take found.1 bytes =
+        sym (ap (λ l. take found.1 l) rd ∙ take-take found.1 n (drop e d) ∙ ap (λ k. take k (drop e d)) (let m : min found.1 n ≡ found.1 = omega (fits) in m)) in
+    let parsed : parse (drop e d) ≡ Some found = parse-reads bytes (drop e d) found p same in
+    (parsed, prefix-at d e s found pre parsed)
+
+-- A put record at `e`: its entry points at the object's bytes, and lies inside the record.
+pub scan-put : (d : List ℕ) (x : Idx) (e : ℕ) (obj : List ℕ) (used : ℕ) → parse (drop e d) ≡ Some (RPut obj, used)
+    → InLog x.0 e
+    → (view d (index_add x (sha256 obj) (e + 9) (length obj)) ≡ put (view d x) obj)
+      × InLog (index_add x (sha256 obj) (e + 9) (length obj)).0 (e + used)
+scan-put d x e obj used p il =
+    let b = drop e d in
+    elim (parse-found b (RPut obj, used) p) [
+      | inl (_, is, long) ↦
+          let m = of_le (take 8 (drop 1 b)) in
+          let dat : obj ≡ take m (drop 9 b) = grind_qf only (is) in
+          let us : used ≡ 13 + m = grind_qf only (is) in
+          let ld : length obj ≡ m = ap length dat ∙ length-take_of_le m (drop 9 b) (omega (long, length-drop 9 b)) in
+          let back : read d (e + 9) (length obj) ≡ obj =
+              ap (λ k. take k (drop (e + 9) d)) ld ∙ ap (λ l. take m l) (sym (drop-drop 9 e d)) ∙ sym dat in
+          (view-add d x (sha256 obj) obj (e + 9) (length obj) back refl,
+            in-log-add x (sha256 obj) (e + 9) (length obj) (e + used) (in-log-mono x.0 e (e + used) il (omega)) (omega (ld, us)))
+      | inr (_, is, _) ↦ absurd (grind_qf only (is))
+    ]
+
+pub take-short : (l : List ℕ) (k : ℕ) → take k l ≡ take (min k (length l)) l
+take-short l k =
+    elim (let c : (k ≤ length l) ⊎ (length l < k) = omega in c) [
+      | inl le ↦ ap (λ q. take q l) (let m : k ≡ min k (length l) = omega (le) in m)
+      | inr gt ↦
+          let m : min k (length l) ≡ length l = omega (gt) in
+          take_of_length-le l (omega (gt)) ∙ sym (ap (λ q. take q l) m ∙ take-length l)
+    ]
+
+-- Where the scan stops: nothing parses from the bytes it read, so nothing parses at `e`.
+pub scan-stop : (d : List ℕ) (e h n : ℕ) (header bytes : List ℕ) → e ≤ length d
+    → h ≡ min 9 (length d - e) → header ≡ read d e h → n ≡ min (want header) (length d - e) → bytes ≡ read d e n
+    → parse bytes ≡ None → parse (drop e d) ≡ None
+scan-stop d e h n header bytes le hh rh nn rb none = by (parse (drop e d)) refl
+  where
+    by : (o : Option (Record × ℕ)) → parse (drop e d) ≡ o → parse (drop e d) ≡ None
+    by None is = is
+    by (Some found) is =
+        let ld : length (drop e d) ≡ length d - e = length-drop e d in
+        let used = parse-consumes (drop e d) found is in
+        let hdr : take 9 (drop e d) ≡ header =
+            take-short (drop e d) 9 ∙ ap (λ k. take k (drop e d)) (let m : min 9 (length (drop e d)) ≡ h = omega (ld, hh) in m) ∙ sym rh in
+        let w : found.1 ≡ want header = parse-want (drop e d) found is ∙ ap want hdr in
+        let fits : found.1 ≤ n = omega (w, nn, used.1, ld) in
+        let same : take found.1 bytes ≡ take found.1 (drop e d) =
+            ap (λ l. take found.1 l) rb ∙ take-take found.1 n (drop e d) ∙ ap (λ k. take k (drop e d)) (let m : min found.1 n ≡ found.1 = omega (fits) in m) in
+        absurd (cc only (sym none ∙ parse-reads (drop e d) bytes found is same))
