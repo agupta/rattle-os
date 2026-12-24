@@ -1,7 +1,8 @@
 //! The browser's state machine (`specs/Browser.antt`): each function here is one spec function.
 
 use crate::{Command, Effect, Input, COLUMNS, MAX_ADDRESS, MAX_COLUMNS, MAX_ROWS, MIN_COLUMNS, MIN_ROWS, ROWS, VIEW_X, VIEW_Y};
-use doc::{block_of, block_start, layout, links, parse, Line, View};
+use doc::{block_of, block_start, layout, layout_pics, links, parse, Line, View};
+use gfx::Surface;
 use std::marker::Model;
 use std::mem;
 
@@ -11,9 +12,114 @@ ghost { from Rattle.doc.specs.Scroll use link_of };
 ghost { from Rattle.doc.specs.Inline use cell_link };
 ghost { from std.List use foldl };
 ghost { from native.List use get_or };
+ghost { from Rattle.gfx.specs.Surface use at };
+ghost { from Rattle.doc.specs.Layout use Line as LineV };
+
+/// A picture for a page's image (wave 14): the image's target and the decoded image (composited
+/// on the page's colour), at most 16384 pixels each way. Its model is `specs.Pic`.
+#[derive(Drop)]
+pub struct Pic {
+    target: Vec<u8>,
+    image: Surface,
+    ghost small: { (image.width ≤ 16384) × (image.height ≤ 16384) },
+}
+
+impl Model for Pic {
+    ghost Value = { specs.Pic };
+    ghost Pic = { λ target image. record { target = target; image = image } };
+}
+
+impl Pic {
+    /// The picture for target `target` showing `image`, if neither side of it is over 16384.
+    pub fn new(target: Vec<u8>, image: Surface) -> Option<Pic>
+        ensures some { (q : _) → result ≡ Some q → (q.target ≡ target) × (q.image ≡ image) }
+        ensures none { result ≡ None → (16384 < image.width) ⊎ (16384 < image.height) }
+    {
+        if image.width > 16384 || image.height > 16384 {
+            return None;
+        }
+        Some(Pic { target, image })
+    }
+
+    /// The target of the image it is for.
+    pub fn target(&self) -> &[u8]
+        ensures { result.now ≡ self.now.target }
+    {
+        self.target.as_slice()
+    }
+}
+
+/// The pixel rows picture `p` is shown at, `c` columns wide (`specs.pic_h`).
+pub(crate) fn pic_h(p: &Pic, c: usize) -> usize
+    requires { c ≤ 126 }
+    ensures { result ≡ specs.pic_h c p.now }
+    ensures small { result ≤ 16384 }
+{
+    let w = p.image.width;
+    let h = p.image.height;
+    if w <= 8 * c { h } else { h * (8 * c) / w }
+}
+
+/// The pixel columns picture `p` is shown at, `c` columns wide (`specs.pic_w`).
+pub(crate) fn pic_w(p: &Pic, c: usize) -> usize
+    requires { c ≤ 126 }
+    ensures { result ≡ specs.pic_w c p.now }
+{
+    let w = p.image.width;
+    if w <= 8 * c { w } else { 8 * c }
+}
+
+/// Each picture's target and text rows at `c` columns (`specs.sizes`).
+fn sizes(pics: &[Pic], c: usize) -> Vec<(Vec<u8>, usize)>
+    requires { c ≤ 126 }
+    ensures { result ≡ specs.sizes c pics.now }
+{
+    let mut out = Vec::new();
+    for p in pics {
+        let rows = (pic_h(p, c) + 15) / 16;
+        out.push((copy(p.target.as_slice()), rows));
+    }
+    out
+}
+
+/// Whether a line is a row of a picture (`specs.is_figure`).
+fn is_figure(l: &Line) -> bool
+    ensures { result ≡ specs.is_figure l.now.style }
+{
+    match l.style {
+        doc::Style::Figure => true,
+        _ => false,
+    }
+}
+
+/// Draws pixel row `y` of `s` as pixel row `yy` of picture `q` shown at `c` columns: each point
+/// `x` left of the picture's shown width takes the image's point (nearest neighbour,
+/// `specs.pic_at`); the rest of the surface is unchanged.
+fn draw_pic_row(s: &mut Surface, q: &Pic, c: usize, yy: usize, y: usize)
+    requires { (c ≤ 126) × (yy < specs.pic_h c q.now) }
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          at s.new.width s.new.pixels px py
+            ≡ cond (eqb py y) (specs.fig_px_at c (Some (q.now, yy)) px (at s.old.width s.old.pixels px py))
+                (at s.old.width s.old.pixels px py)
+    }
+{
+    let sw = pic_w(q, c);
+    let sh = pic_h(q, c);
+    let sy = yy * q.image.height / sh;
+    let mut x: usize = 0;
+    while x < sw {
+        let sx = x * q.image.width / sw;
+        let v = q.image.pixel(sx, sy);
+        s.fill_rect(x, y, 1, 1, v);
+        x += 1;
+    }
+}
 
 /// A page: where it was loaded from, the bytes, the columns it is laid out at, a view of them laid
-/// out, the targets of its links, and the selected link (by number). Its model is `specs.Page`.
+/// out, the targets of its links, the selected link (by number), and the pictures it has for its
+/// images. Its model is `specs.Page`.
 #[derive(Drop)]
 pub struct Page {
     target: Vec<u8>,
@@ -22,7 +128,8 @@ pub struct Page {
     view: View,
     links: Vec<Vec<u8>>,
     selected: Option<usize>,
-    ghost laid: { view.lines ≡ doc.layout columns (doc.parse bytes) },
+    pics: Vec<Pic>,
+    ghost laid: { view.lines ≡ specs.page_lines columns pics bytes },
     ghost linked: { links ≡ doc.links (doc.parse bytes) },
     ghost in_range: { view.top ≤ length view.lines - view.rows },
     ghost chosen: { specs.SelOk selected links },
@@ -31,8 +138,9 @@ pub struct Page {
 impl Model for Page {
     ghost Value = { specs.Page };
     ghost Page = {
-        λ target bytes columns view links selected.
-          record { target = target; bytes = bytes; columns = columns; view = view; links = links; selected = selected }
+        λ target bytes columns view links selected pics.
+          record { target = target; bytes = bytes; columns = columns; view = view; links = links; selected = selected;
+                   pics = pics }
     };
 }
 
@@ -298,12 +406,92 @@ fn command(c: u8) -> Command
 impl Page {
     /// What the invariants say, as clauses (they hold of every `Page`).
     fn facts(&self)
-        ensures laid { self.now.view.lines ≡ doc.layout self.now.columns (doc.parse self.now.bytes) }
+        ensures laid { self.now.view.lines ≡ specs.page_lines self.now.columns self.now.pics self.now.bytes }
         ensures linked { self.now.links ≡ doc.links (doc.parse self.now.bytes) }
         ensures in_range { self.now.view.top ≤ length self.now.view.lines - self.now.view.rows }
         ensures chosen { specs.SelOk self.now.selected self.now.links }
     {
         let _top = self.view.top();
+    }
+
+    /// The picture line `i` shows, if it is a picture's row and the page has that picture
+    /// (`specs.fig_pic`).
+    fn fig_pic(&self, i: usize) -> Option<&Pic>
+        ensures some { (q : _) → result ≡ Some q → specs.fig_pic self.now.pics self.now.view.lines i ≡ Some q.now }
+        ensures none { result ≡ None → specs.fig_pic self.now.pics self.now.view.lines i ≡ None }
+    {
+        let lines = self.view.lines();
+        if i >= lines.len() {
+            return None;
+        }
+        if !is_figure(&lines[i]) {
+            return None;
+        }
+        let t = lines[i].target.as_slice();
+        for q in self.pics.as_slice() {
+            if same(q.target.as_slice(), t) {
+                return Some(q);
+            }
+        }
+        None
+    }
+
+    /// The picture and its pixel row shown on pixel row `y` of the view, if any (`specs.pic_row`).
+    fn row_pic(&self, y: usize, c: usize) -> Option<(&Pic, usize)>
+        requires { c ≤ 126 }
+        requires { c ≡ self.now.columns }
+        requires { y < 16384 }
+        ensures some { (q : _) (yy : ℕ) → result ≡ Some (q, yy) → specs.pic_row self.now y ≡ Some (q.now, yy) }
+        ensures none { result ≡ None → specs.pic_row self.now y ≡ None }
+    {
+        self.facts();
+        let lines = self.view.lines();
+        let top = self.view.top();
+        if y / 16 >= lines.len() - top {
+            return None;
+        }
+        let i = top + y / 16;
+        match self.fig_pic(i) {
+            None => None,
+            Some(q) => {
+                let st = block_start(lines, block_of(lines, i));
+                if st > i {
+                    return None;
+                }
+                if i - st > 1100 {
+                    return None;
+                }
+                let yy = (i - st) * 16 + y % 16;
+                if yy < pic_h(q, c) {
+                    Some((q, yy))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Draws the pictures over the page drawn on `s` (`specs.fig_px` at every point; `s` is the
+    /// page's rectangle, its top-left corner the view's).
+    fn draw_pics(&self, s: &mut Surface, c: usize)
+        requires { c ≤ 126 }
+        requires { c ≡ self.now.columns }
+        requires { s.old.height ≤ 704 }
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures pixels {
+            (px py : ℕ) → px < s.old.width → py < s.old.height →
+              at s.new.width s.new.pixels px py ≡ specs.fig_px_page self.now px py (at s.old.width s.old.pixels px py)
+        }
+    {
+        let h = s.height;
+        let mut y: usize = 0;
+        while y < h {
+            match self.row_pic(y, c) {
+                None => {}
+                Some((q, yy)) => draw_pic_row(s, q, c, yy, y),
+            }
+            y += 1;
+        }
     }
 
     /// The page loaded from `target`, for `c` columns and `r` rows (`specs.fresh_at`).
@@ -313,33 +501,41 @@ impl Page {
         let d = parse(bytes.as_slice());
         let lines = layout(&d, c);
         let ls = links(&d);
-        Page { target, bytes, columns: c, view: View::new(lines, r), links: ls, selected: None }
+        Page { target, bytes, columns: c, view: View::new(lines, r), links: ls, selected: None, pics: Vec::new() }
     }
 
     /// The page laid out again at `c` columns, `r` rows high (`specs.relaid`).
-    fn relaid(&self, c: usize, r: usize) -> Page
-        ensures { result ≡ specs.relaid c r self.now }
+    fn relaid(self, c: usize, r: usize) -> Page
+        requires { c ≤ 126 }
+        ensures { result ≡ specs.relaid c r self }
     {
         self.facts();
-        let d = parse(self.bytes.as_slice());
-        let lines = layout(&d, c);
+        let Page { target, bytes, columns: _, view, links: _, selected, pics } = self;
+        Page::relaid_parts(target, bytes, &view, selected, pics, c, r)
+    }
+
+    /// `relaid` of the page with these parts (`old`: the view it had).
+    fn relaid_parts(target: Vec<u8>, bytes: Vec<u8>, old: &View, selected: Option<usize>, pics: Vec<Pic>, c: usize, r: usize) -> Page
+        requires { c ≤ 126 }
+        requires { specs.SelOk selected (doc.links (doc.parse bytes)) }
+        ensures {
+            result ≡ specs.relaid c r (record { target = target; bytes = bytes; columns = 0; view = old.now; links = [];
+                                                 selected = selected; pics = pics })
+        }
+    {
+        let d = parse(bytes.as_slice());
+        let sz = sizes(pics.as_slice(), c);
+        let lines = layout_pics(&d, c, sz.as_slice());
         let ls = links(&d);
-        let old = self.view.lines();
-        let top = block_start(lines.as_slice(), block_of(old, self.view.top()));
+        let top = block_start(lines.as_slice(), block_of(old.lines(), old.top()));
         let mut view = View::new(lines, r);
         view.scroll_to(top);
-        Page {
-            target: copy(self.target.as_slice()),
-            bytes: copy(self.bytes.as_slice()),
-            columns: c,
-            view,
-            links: ls,
-            selected: self.selected,
-        }
+        Page { target, bytes, columns: c, view, links: ls, selected, pics }
     }
 
     /// The page for `c` columns and `r` rows (`specs.fit`).
     fn fit(self, c: usize, r: usize) -> Page
+        requires { c ≤ 126 }
         ensures { result ≡ specs.fit c r self }
     {
         if self.columns == c {
@@ -435,7 +631,7 @@ impl Page {
         requires { 1 ≤ self.old.view.rows }
         ensures {
             self.new ≡ record { target = self.old.target; bytes = self.old.bytes; columns = self.old.columns; view = specs.reveal self.old.view i;
-                                links = self.old.links; selected = self.old.selected }
+                                links = self.old.links; selected = self.old.selected; pics = self.old.pics }
         }
     {
         let top = self.view.top();
@@ -452,7 +648,8 @@ impl Page {
         requires { 1 ≤ self.old.view.rows }
         ensures {
             self.new ≡ record { target = self.old.target; bytes = self.old.bytes; columns = self.old.columns;
-                                view = specs.reveal_link self.old.view k; links = self.old.links; selected = self.old.selected }
+                                view = specs.reveal_link self.old.view k; links = self.old.links; selected = self.old.selected;
+                                pics = self.old.pics }
         }
     {
         match line_of(self.view.lines(), k) {
@@ -510,7 +707,7 @@ impl Browser {
         ensures top { specs.TopKept self.old.page self.new.page }
         ensures selection { specs.SelKept self.old.page self.new.page }
         ensures shown {
-            (self.new.page.view.lines ≡ doc.layout self.new.columns (doc.parse self.new.page.bytes))
+            (self.new.page.view.lines ≡ specs.page_lines self.new.columns self.new.page.pics self.new.page.bytes)
             × (self.new.page.view.rows ≡ self.new.rows)
         }
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
@@ -530,6 +727,67 @@ impl Browser {
         self.page = page.fit(c, r);
         self.columns = c;
         self.rows = r;
+    }
+
+    /// Gives the page shown picture `pic` (after the pictures it has) and lays it out again at the
+    /// browser's size (`specs.add_picture`, as `relaid` lays a page out): an image block of the
+    /// page whose target is `pic`'s, if no earlier picture has that target, now takes the
+    /// picture's rows. The top line goes to the first line of its block (or the last screenful);
+    /// target, bytes, links, selection and history stay.
+    pub fn add_picture(&mut self, pic: Pic)
+        ensures value { self.new ≡ specs.add_picture self.old pic }
+        ensures shown {
+            (self.new.page.view.lines ≡ specs.page_lines self.new.columns self.new.page.pics self.new.page.bytes)
+            × (self.new.page.view.rows ≡ self.new.rows)
+        }
+        ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
+        ensures chosen { specs.SelOk self.new.page.selected self.new.page.links }
+    {
+        self.facts();
+        self.add_apply(pic);
+        self.facts();
+    }
+
+    fn add_apply(&mut self, pic: Pic)
+        ensures { self.new ≡ specs.add_picture self.old pic }
+    {
+        self.facts();
+        let c = self.columns;
+        let r = self.rows;
+        let page = mem::replace(&mut self.page, Page::fresh(Vec::new(), Vec::new(), c, r));
+        page.facts();
+        let Page { target, bytes, columns: _, view, links: _, selected, pics } = page;
+        let mut pics = pics;
+        pics.push(pic);
+        self.page = Page::relaid_parts(target, bytes, &view, selected, pics, c, r);
+    }
+
+    /// Draws the page's pictures over the page drawn on `s` (`specs.fig_px` at every point; `s` is
+    /// the page's rectangle).
+    pub(crate) fn draw_pics(&self, s: &mut Surface)
+        requires { s.old.height ≤ 704 }
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures pixels {
+            (px py : ℕ) → px < s.old.width → py < s.old.height →
+              at s.new.width s.new.pixels px py ≡ specs.fig_px self.now px py (at s.old.width s.old.pixels px py)
+        }
+    {
+        self.facts();
+        self.page.draw_pics(s, self.columns);
+    }
+
+    /// The pictures the page shown has.
+    pub fn pictures(&self) -> &[Pic]
+        ensures { result.now ≡ self.now.page.pics }
+    {
+        self.page.pics.as_slice()
+    }
+
+    /// The bytes of the page shown.
+    pub fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now.page.bytes }
+    {
+        self.page.bytes.as_slice()
     }
 
     /// The columns the page shown is laid out at, and the text rows it shows.
@@ -558,7 +816,7 @@ impl Browser {
               → self.old.history ≡ h ++ [ p ] → (self.new.page ≡ specs.fit self.old.columns self.old.rows p) × (self.new.history ≡ h)
         }
         ensures shown {
-            (self.new.page.view.lines ≡ doc.layout self.new.columns (doc.parse self.new.page.bytes))
+            (self.new.page.view.lines ≡ specs.page_lines self.new.columns self.new.page.pics self.new.page.bytes)
             × (self.new.page.view.rows ≡ self.new.rows)
         }
         ensures size { (self.new.columns ≡ self.old.columns) × (self.new.rows ≡ self.old.rows) × (self.new.page.columns ≡ self.new.columns) }
@@ -575,7 +833,7 @@ impl Browser {
     /// What the invariants say, as clauses (they hold of every `Browser`).
     pub(crate) fn facts(&self)
         ensures shown {
-            (self.now.page.view.lines ≡ doc.layout self.now.columns (doc.parse self.now.page.bytes))
+            (self.now.page.view.lines ≡ specs.page_lines self.now.columns self.now.page.pics self.now.page.bytes)
             × (self.now.page.view.rows ≡ self.now.rows)
         }
         ensures sized { self.now.page.columns ≡ self.now.columns }
@@ -702,6 +960,7 @@ impl Browser {
     fn back(&mut self) -> Vec<Effect>
         ensures { (self.new, result) ≡ specs.back self.old }
     {
+        self.facts();
         if self.history.len() == 0 {
             return Vec::new();
         }
@@ -805,7 +1064,7 @@ impl Browser {
                 × (self.new.pending ≡ None)
         }
         ensures shown {
-            (self.new.page.view.lines ≡ doc.layout self.new.columns (doc.parse self.new.page.bytes))
+            (self.new.page.view.lines ≡ specs.page_lines self.new.columns self.new.page.pics self.new.page.bytes)
             × (self.new.page.view.rows ≡ self.new.rows)
         }
         ensures size { (self.new.columns ≡ self.old.columns) × (self.new.rows ≡ self.old.rows) × (self.new.page.columns ≡ self.new.columns) }

@@ -22,6 +22,8 @@ from Rattle.doc.specs.Format use parse
 from Rattle.doc.specs.Inline use cell_link
 from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, set_rows, max_top, link_at, link_of
 from Rattle.doc.specs.Place use block_of, block_start, StartsBlock
+from Rattle.doc.specs.Pictures use layout_pics
+from Rattle.gfx.types use surface-Surface as Surface
 
 -- ---- Sizes
 --
@@ -62,12 +64,44 @@ window_columns w = (w - 16) / 8
 abbrev pub window_rows : ℕ → ℕ
 window_rows h = (h - 56) / 16
 
+-- ---- Pictures (wave 14)
+--
+-- A picture for a page: the target of the image it shows (an image block's target, doc's
+-- `images`) and the decoded image, composited on the page's colour. A picture `w` pixels wide is
+-- shown at the page's width (8 pixels a column) if it is wider, scaled down to `8 · c` by `h · 8c
+-- / w` pixel rows (nearest neighbour, `Screen.antt`), and at its own size if not; it takes as many
+-- text rows (16 pixels each) as it needs.
+pub record Pic : Type 0 where
+  pub target : List ℕ
+  pub image : Surface
+
+abbrev pub pic_w : ℕ → Pic → ℕ
+pic_w c p = min p.image.width (8 * c)
+
+abbrev pub pic_h : ℕ → Pic → ℕ
+pic_h c p = cond (leb p.image.width (8 * c)) p.image.height (p.image.height * (8 * c) / p.image.width)
+
+abbrev pub pic_rows : ℕ → Pic → ℕ
+pic_rows c p = (pic_h c p + 15) / 16
+
+-- What doc's `layout_pics` needs: each picture's target and rows at c columns.
+abbrev pub sizes : ℕ → List Pic → List (List ℕ × ℕ)
+sizes c [] = []
+sizes c (p ∷ ps) = (p.target, pic_rows c p) ∷ sizes c ps
+
+-- A page's lines: its bytes parsed and laid out at c columns, each image block with a picture
+-- (the first for its target) taking the picture's rows (doc's `layout_pics`). With no pictures
+-- these are `layout c (parse bytes)` (doc's lemma `layout-pics-nil`).
+abbrev pub page_lines : ℕ → List Pic → List ℕ → List Line
+page_lines c ps bytes = layout_pics c (sizes c ps) (parse bytes)
+
 -- ---- The state
 --
 -- A page: the target it was loaded from, the bytes loaded, the columns it is laid out at, a view of
 -- those bytes parsed and laid out (doc's `View`: the lines, the top line, the rows shown), the
 -- targets of its links in document order (doc's `links`: inline links and link lines alike), and
--- the selected link, if any, by its number in that list.
+-- the selected link, if any, by its number in that list; and (wave 14) the pictures it has for
+-- its images, the earliest first.
 pub record Page : Type 0 where
   pub target : List ℕ
   pub bytes : List ℕ
@@ -75,6 +109,7 @@ pub record Page : Type 0 where
   pub view : View
   pub links : List (List ℕ)
   pub selected : Option ℕ
+  pub pics : List Pic
 
 -- The browser: the page shown, the pages before it (the most recent last), whether the address
 -- line is being edited and what it holds, the target of the load asked for and not yet answered,
@@ -94,11 +129,11 @@ pub record Browser : Type 0 where
   pub rows : ℕ
 
 -- A page freshly loaded from `t`, for c columns and r rows: its bytes parsed and laid out at c
--- columns, shown r rows high from the first line, nothing selected.
+-- columns, shown r rows high from the first line, nothing selected, no pictures yet.
 abbrev pub fresh_at : ℕ → ℕ → List ℕ → List ℕ → Page
 fresh_at c r t bytes =
     record { target = t; bytes = bytes; columns = c; view = record { lines = layout c (parse bytes); top = 0; rows = r };
-             links = links (parse bytes); selected = None }
+             links = links (parse bytes); selected = None; pics = [] }
 
 -- The same on the screen: 126 columns, 44 rows.
 abbrev pub fresh : List ℕ → List ℕ → Page
@@ -187,14 +222,14 @@ reveal_link v k = elim (line_of v.lines k 0 (length v.lines)) [ None ↦ v | Som
 -- A page laid out at another width is the same bytes laid out again. Its top line is the first line
 -- of the block (doc's `block_of`: the paragraph, heading, item, link or preformatted block) that held
 -- the top line before, or the last screenful if that line is below it (`scroll_to` clamps). The
--- links are the same (they depend on the bytes only), and so is the selection.
+-- links are the same (they depend on the bytes only), and so are the selection and the pictures.
 
 abbrev pub relaid : ℕ → ℕ → Page → Page
 relaid c r p =
     record { target = p.target; bytes = p.bytes; columns = c;
-             view = scroll_to (record { lines = layout c (parse p.bytes); top = 0; rows = r })
-                      (block_start (layout c (parse p.bytes)) (block_of p.view.lines p.view.top));
-             links = links (parse p.bytes); selected = p.selected }
+             view = scroll_to (record { lines = page_lines c p.pics p.bytes; top = 0; rows = r })
+                      (block_start (page_lines c p.pics p.bytes) (block_of p.view.lines p.view.top));
+             links = links (parse p.bytes); selected = p.selected; pics = p.pics }
 
 -- Page p for c columns and r rows: unchanged if it has them; with only its rows changed (doc's
 -- `set_rows`: the top line stays unless the view must move up) if it has c columns; else laid out
@@ -233,7 +268,7 @@ follow b = elim b.page.selected [ None ↦ (b, []) | Some k ↦ issue b (get_or 
 
 abbrev pub blank : Page
 blank = record { target = []; bytes = []; columns = 0; view = record { lines = []; top = 0; rows = 0 }; links = [];
-                 selected = None }
+                 selected = None; pics = [] }
 
 -- Back: the most recent page of the history comes back as it was (scroll position and selection
 -- included), fitted to the browser's size (`fit`: unchanged if the browser was not resized since it
@@ -329,6 +364,14 @@ abbrev pub step : Browser → Input → Browser × List Effect
 step b (Key c) = cond b.editing (edit_key b c) (run b (command c))
 step b (Mouse x y c) = cond c (click (point b x y)) (point b x y, [ Redraw ])
 step b (Loaded t r) = loaded b t r
+
+-- ---- A picture arrives (wave 14)
+--
+-- The page shown gets picture q (after those it has) and is laid out again at the browser's size,
+-- as `relaid` lays it out: its top line goes to the first line of the block that held it, the
+-- selection, links, bytes and target stay. Nothing else changes.
+abbrev pub add_picture : Browser → Pic → Browser
+add_picture b q = record b { page = relaid b.columns b.rows (record b.page { pics = b.page.pics ++ [ q ] }) }
 
 -- ---- What is proved about it
 --

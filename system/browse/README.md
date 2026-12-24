@@ -25,6 +25,9 @@ impl Browser {
     pub fn arrive(&mut self, asked: &[u8], shown: Vec<u8>, bytes: Vec<u8>) -> Vec<Effect>
                                                     // the answer for `asked`, shown as `shown`
     pub fn cancel(&mut self)                        // stop waiting for the pending target
+    pub fn add_picture(&mut self, pic: Pic)         // wave 14: a picture for an image of the page shown
+    pub fn pictures(&self) -> &[Pic]                // the pictures the page shown has
+    pub fn bytes(&self) -> &[u8]                    // the page shown's bytes
     pub fn pending(&self) -> Option<&[u8]>
     // readers: target, view (a doc::View), selected (a link number), link(k) (its target),
     // link_count, editing, address, missing, line_target(i) (a link line's target),
@@ -125,6 +128,10 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
     is none or a link of the page (`specs.SelOk`: `k < length links`); the pointer is on the
     screen. These are the struct invariants of `Page` and `Browser` (`laid`, `linked`,
     `in_range`, `chosen`, `sized`, `bounds`, `on_screen`).
+- `Browser::add_picture` (wave 14, `specs.add_picture`): `value`: the page shown gets the picture
+  after those it has and is `relaid` at the browser's size (so the top line goes to the first line
+  of its block or the last screenful; target, bytes, links, selection, history unchanged);
+  `shown`, `in_range`, `chosen`.
 - `Browser::resize` (`specs.resize`, `specs.fit`, `specs.relaid`; lemmas in `lemmas/Relay.antt`):
   - `value`: `self.new ≡ specs.resize self.old columns rows`.
   - `top` (`specs.TopKept`, lemma `fit-top`): if the columns are unchanged, the lines are the same
@@ -194,6 +201,51 @@ restored: a click accepting `k = length links` (`browser-impl-Browser-click`); `
 instead of `k - 1` (`prev_link`); `first_in` stopping at the first cell with no link
 (`first_in`); a relayout dropping the selection (`relaid`); the page drawn with no selection
 (`draw_page`'s pixel proof); Enter loading link `k + 1` (`follow`).
+
+### Pictures (wave 14)
+
+`pub struct Pic` (model `specs.Pic`: `target`, `image`, a `gfx::Surface` already composited on
+the page's colour; invariant: each side at most 16384). `Pic::new(target, image)` gives `None`
+exactly when a side is over 16384. A page (`specs.Page`) has a new field `pics`, the pictures for
+its images, earliest first; `fresh_at` gives none, `relaid` keeps them, `add_picture` adds one.
+A page's lines are `specs.page_lines c pics bytes` = doc's `layout_pics c (sizes c pics) (parse
+bytes)`: an image block whose target has a picture (the first for it) is `pic_rows c q` rows of
+style `Figure`, `pic_rows = ceil(pic_h / 16)`; `pic_w c q = min width (8c)`, `pic_h` the height,
+scaled by `8c / width` when the image is wider than the page. With no pictures `page_lines` is
+`layout c (parse bytes)` (doc's lemma `layout-pics-nil`), so a fresh page is as before.
+
+What is proved:
+- Drawing (`draw`, `draw_window`: their `pixels` clauses, statements unchanged): `page_px`
+  now draws `fig_px` over the view: each point of a picture's row shows the image's point
+  `(x · width / pic_w, yy · height / pic_h)` (nearest neighbour), `yy` the picture's pixel row
+  (`16 · k + r` on the k-th line of the block, pixel row r of it). The code is proved equal to it
+  (`Browser::draw_pics`, `draw_pic_row`, loop proofs in `proofs/Pics.antt`).
+- Bounds: `nearest-lt` (the scaled point read is a point of the image: `x < n → n ≤ m → x · m / n
+  < m`; `pixel` is only asked for points inside), `pic-w-le` (a picture is never wider than its
+  image nor than the page's 8 · c pixels), `pic-h-le` (never taller than its image), `fig-px-width`
+  (right of the page's width a picture changes no point), `page-outside` (outside the page's
+  rectangle `page_px` changes no point: nothing of a page, pictures included, is drawn outside
+  the window's content rectangle).
+- `TopKept`, `SelKept` (resize): statements unchanged; `fit-top`'s premise is now
+  `p.view.lines ≡ page_lines p.columns p.pics p.bytes` and `block-fits` uses doc's
+  `layout-pics-gaps` (one Gap line per block with any pictures).
+- Mutation checks (each built, failing, restored): a picture block without its Gap line (spec and
+  code: `layout-pics-gaps` fails); nearest neighbour reading `(x + 1) · width / pic_w` (spec and
+  code: `draw_pic_row`'s proof fails, the point may be outside the image); pictures allowed 8
+  pixels wider than the page (spec and code: `pic-w-le`, hence `fig-px-width`, fail).
+
+Restated in wave 14 (one statement, the same for a page without pictures): the `shown` clause of
+`step`, `resize`, `arrive`, `add_picture` and `facts` (and the `Page` invariant `laid`) says
+`page_lines self.new.columns self.new.page.pics self.new.page.bytes` instead of `doc.layout
+self.new.columns (doc.parse self.new.page.bytes)`, because a page with pictures is laid out with
+them. For a page with no pictures (every page `step` or `arrive` loads, `fresh_in`) the two are
+equal (`layout-pics-nil`); nav's clauses about loaded pages, which go through `fresh_in`, are
+unchanged.
+
+Only tested (`tests.rs`, `pictures`): the alt labels without pictures; a 20 × 40 picture taking
+3 rows; a 2000 × 100 picture scaled to 1008 × 50 (4 rows), its left and right halves where they
+should be; a picture for no image changing nothing; pixels of the screen around the pictures;
+resizing to 20 columns (the wide picture one row).
 
 Restated in wave 9 (strengthened, or the same at 126 × 44): `loaded` and `arrived` now say
 `fresh_in self.old` (equal to the old `fresh` when the browser is 126 × 44, as `new` makes it);

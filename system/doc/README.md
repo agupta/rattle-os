@@ -61,6 +61,18 @@ alt, `specs.img_shown`), decoded as UTF-8, as cells with no mark and no link, in
 wrapped like a paragraph: an image adds no link to `links`. `images(d)` lists the image targets in
 order.
 
+Pictures (`specs/Pictures.antt`): `layout_pics(d, columns, sizes)` lays `d` out as `layout` does,
+except that an image block whose target has an entry `(target, n)` in `sizes` (the first such) is
+`n` lines of a new style `Figure` (no cells, no text, the target in `target`), then its `Gap`
+line. A browser that has a picture of `n` text rows for the image draws it over those lines
+(`browse`). `Figure` rows are drawn as empty rows in the page's colours (`fg_of`/`bg_of`, like
+`Body`). Proved: `layout_pics` equals `specs.layout_pics`; lemma `layout-pics-nil` (with no sizes it
+is `layout`: `layout_pics c [] d ≡ layout c d`); lemma `layout-pics-gaps` (with any sizes, one Gap
+line per block: `gaps (layout_pics c sz d) ≡ length d`, so `block_of`/`block_start` find blocks
+as in `layout`). Mutation check: a picture block without its Gap line (spec and code) fails
+`layout-pics-gaps`. Tested (`image_blocks`): 3 `Figure` rows for a target listed twice (the first
+entry counts), the other image as before, no sizes giving `layout`'s lines.
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
@@ -104,6 +116,7 @@ for every document `parse` can give.
 | `enum Style { Title, Subtitle, Body, Bullet, Code, Anchor, Gap }` | A line's kind: heading, subheading, paragraph, item, preformatted, link, the empty line after a block. |
 | `struct Line { style, prefix: Vec<u32>, text: Vec<u32>, cells: Vec<u128>, joined: bool, target: Vec<u8> }` | A laid-out line; `prefix` and `text` are code points (wave 11: they were bytes); `cells` are the text's cells (code point and mark, wave 12). `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is a link line's (empty for others). |
 | `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap of the visible cells at `max(columns, 3)`; each block's lines then one `Gap` line. A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link line shows its label, or its target when the label is empty. |
+| `layout_pics(&Document, columns, &[(Vec<u8>, usize)]) -> Vec<Line>` | `layout`, an image block with an entry for its target being that many `Figure` rows then its gap (wave 14). |
 | `images(&Document) -> Vec<Vec<u8>>` | The targets of the document's image blocks, in order (`specs.images`; wave 14). |
 | `links(&Document) -> Vec<Vec<u8>>` | The targets of the document's links (inline links and link lines), in order: link `k`'s cells have link mark `k + 1`. |
 | `View::new(lines, rows)` | A view of the lines, `rows` text rows high, top line 0. |
