@@ -103,6 +103,42 @@ def pre_lines(buf):
     return out
 
 
+CAP = 1114112
+RULE = "\u2500".encode() * 12
+DD_MARK = "\u00a0".encode() * 4 + b" "
+NEW_START = {"hr", "blockquote", "ul", "ol", "li", "dt", "dd", "tr", "img", "td", "th"}
+NEW_END = {"blockquote", "ul", "ol", "tr", "dt", "td", "th"}
+
+
+def inc(v):
+    return v + 1 if v < CAP else v
+
+
+def qlead(q):
+    return b"> " * min(q, 16)
+
+
+def li_mark(d, v):
+    """What leads an item of a list d deep whose entry is v (0 for ul, k + 1 for ol at k)."""
+    m = "\u00a0".encode() * 2 * min(d - 1, 16)
+    if v == 0:
+        return m + (b"" if d == 1 else b"- ")
+    return m + str(v - 1).encode() + b". "
+
+
+def ol_start(attrs):
+    vals = [v for (k, v) in attrs if k == "start"]
+    if not vals:
+        return 1
+    v = (vals[0] or "").encode("utf-8", "surrogateescape")
+    if not v or not all(48 <= c <= 57 for c in v):
+        return 1
+    n = 0
+    for c in v:
+        n = min(n * 10 + c - 48, CAP)
+    return n
+
+
 class Model(HTMLParser):
     def __init__(self, base):
         super().__init__(convert_charrefs=True)
@@ -118,6 +154,9 @@ class Model(HTMLParser):
         # The open link's span is open in this block; a span's close waits for the next byte; the
         # open link has had a span.
         self.span = self.close_pending = self.spanned = False
+        # Block context: template/noscript depth, blockquote depth, open lists (0 for ul, k + 1
+        # for an ol whose next number is k), the lead still to write, and whether the row has a cell.
+        self.hide, self.quote, self.lists, self.lead, self.cell = 0, 0, [], b"", False
 
     # The self-closing slash means nothing in HTML: <br/> is one start tag.
     def handle_startendtag(self, tag, attrs):
@@ -196,6 +235,16 @@ class Model(HTMLParser):
         if tag in ("script", "style"):
             self.cdata = True
             return
+        if tag in ("template", "noscript"):
+            self.hide = inc(self.hide)
+            return
+        if self.hide:
+            if tag == "a":
+                self.close_link()
+            return
+        if tag in NEW_START:
+            self.new_start(tag, attrs)
+            return
         if tag == "a":
             self.close_link()
             hrefs = [v for (k, v) in attrs if k == "href"]
@@ -216,6 +265,59 @@ class Model(HTMLParser):
                 self.pre = True
         else:
             self.style(tag, True)
+        if tag in BREAK and tag != "br":
+            self.lead = qlead(self.quote)
+
+    def block(self, kind=0, lead=None):
+        self.flush()
+        self.kind = kind
+        self.lead = qlead(self.quote) if lead is None else lead
+
+    def cell_start(self):
+        if self.cell:
+            self.text(b" | ")
+        self.cell = True
+
+    def new_start(self, tag, attrs):
+        if tag == "hr":
+            self.block()
+            self.text(RULE)
+            self.block()
+        elif tag == "blockquote":
+            self.quote = inc(self.quote)
+            self.block()
+        elif tag == "ul":
+            self.lists.append(0)
+            self.block()
+        elif tag == "ol":
+            self.lists.append(ol_start(attrs) + 1)
+            self.block()
+        elif tag == "li":
+            if not self.lists:
+                self.block(3)
+            else:
+                d, v = len(self.lists), self.lists[-1]
+                self.lists[-1] = 0 if v == 0 else inc(v)
+                self.block(3 if v == 0 and d == 1 else 0, qlead(self.quote) + li_mark(d, v))
+        elif tag == "dt":
+            self.block()
+            self.style("b", True)
+        elif tag == "dd":
+            self.block(0, qlead(self.quote) + DD_MARK)
+        elif tag == "tr":
+            self.block()
+            self.cell = False
+        elif tag == "img":
+            alts = [v for (k, v) in attrs if k == "alt"]
+            if alts:
+                a = (alts[0] or "").encode("utf-8", "surrogateescape")
+                if any(c not in WS for c in a):
+                    self.text(b"[image: " + a + b"]")
+        elif tag == "td":
+            self.cell_start()
+        else:
+            self.cell_start()
+            self.style("b", True)
 
     def style(self, tag, on):
         for names, k in ((BOLD, "*"), (ITALIC, "_"), (CODE, "`")):
@@ -230,6 +332,27 @@ class Model(HTMLParser):
         if tag in ("script", "style"):
             self.cdata = False
             return
+        if tag in ("template", "noscript"):
+            self.hide = max(self.hide - 1, 0)
+            return
+        if self.hide:
+            return
+        if tag in NEW_END:
+            if tag == "blockquote":
+                self.quote = max(self.quote - 1, 0)
+                self.block()
+            elif tag in ("ul", "ol"):
+                self.lists = self.lists[:-1]
+                self.block()
+            elif tag == "tr":
+                self.block()
+                self.cell = False
+            elif tag == "dt":
+                self.style("b", False)
+                self.block()
+            elif tag == "th":
+                self.style("b", False)
+            return
         if tag == "a":
             self.close_link()
         elif tag == "br":
@@ -243,11 +366,31 @@ class Model(HTMLParser):
                 self.title = False
         else:
             self.style(tag, False)
+        if tag in BREAK and tag != "br":
+            self.lead = qlead(self.quote)
 
     def handle_data(self, data):
-        if self.cdata or (self.head and not self.title):
+        if self.cdata or self.hide:
             return
-        a = data.encode("utf-8", "surrogateescape")
+        self.text(data.encode("utf-8", "surrogateescape"))
+
+    def raw(self, a):
+        """The builder's own bytes (a lead): no marks in front."""
+        if self.pre:
+            self.prebuf += a
+        else:
+            for c in a:
+                if c in WS:
+                    self.cut()
+                else:
+                    self.word.append(c)
+
+    def text(self, a):
+        if self.head and not self.title:
+            return
+        if any(c not in WS for c in a):
+            self.raw(self.lead)
+            self.lead = b""
         if self.pre:
             self.prebuf += a
         else:

@@ -111,7 +111,9 @@ MISSING = b"# Not here\n\nNothing at this address.\n"
 PLAIN = b"Plain text, shown as it is.\r\n\tA tab, then a line that starts with backquotes:\r\n```not a fence\r\nend\r\n"
 
 # HTML pages, written for this test: headings, paragraphs, a list, character references, inline
-# styles, inline links (relative, with a fragment, https:), tag soup, and a page with no Content-Type.
+# styles, inline links (relative, with a fragment, https:), tag soup with block elements (a table,
+# numbered and nested lists, a quote, a rule, a definition list, an image's alt text, a template), and
+# a page with no Content-Type.
 HTML_INDEX = b"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -150,7 +152,10 @@ HTML_TWO = b"""<HTML><HEAD><TITLE>Tag soup</TITLE></HEAD>
   kept   as   it is
 ```fence in pre
 </pre>
-<table><tr><td>cell one<td>cell two</table>
+<table><tr><th>head<th>row<tr><td>cell one<td>cell two</table>
+<ol start=9><li>nine<li>ten<ul><li>nested</ul></ol>
+<blockquote>quoted<template>dropped</template><hr></blockquote>
+<dl><dt>term<dd>its definition</dl><img src=x.png alt="a picture">
 <a href=../index.doc>back to the doc site</a>
 """
 HTML_BARE = b"""
