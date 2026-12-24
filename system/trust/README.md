@@ -5,7 +5,8 @@ given as DER certificates, with RSA certificate signatures (`//rsa`'s PKCS #1 v1
 SHA-384 or SHA-512) and ECDSA certificate signatures (`//p256`'s P-256 with SHA-256 or SHA-384),
 and the TLS 1.3 CertificateVerify signature under the leaf's key (rsa_pss_rsae_sha256/384/512 for
 an RSA leaf, ecdsa_secp256r1_sha256 for a P-256 leaf, ecdsa_secp384r1_sha384 for a P-384
-leaf, with `//p384`; ecdsa-with-SHA384 certificate signatures by P-384 keys too); and
+leaf, with `//p384`; ecdsa-with-SHA384 and (since wave 9) ecdsa-with-SHA256 certificate
+signatures by P-384 keys too); and
 `Connection`, a `tls::Client` kept together with that verifier, whose clauses say that
 application data is reported only once the server is authenticated. The crate is pure: no I/O,
 and the time is an argument.
@@ -23,7 +24,7 @@ pub const RSA_PSS_RSAE_SHA512: usize = 0x0806;
 pub const ECDSA_SECP256R1_SHA256: usize = 0x0403;
 pub const ECDSA_SECP384R1_SHA384: usize = 0x0503;
 pub enum LeafKey { Rsa(RsaKey), Ec(Vec<u8>), Ec384(Vec<u8>) }  // Ec/Ec384: 04 ‖ X ‖ Y on P-256 / P-384
-pub struct SigCheck {}                       // x509::SignatureCheck: sha256/384/512WithRSAEncryption, ecdsa-with-SHA256/384 (P-256)
+pub struct SigCheck {}                       // x509::SignatureCheck: sha256/384/512WithRSAEncryption, ecdsa-with-SHA256/384 (P-256 and P-384)
 pub struct RsaCheck {}                       // x509::SignatureCheck: sha256WithRSAEncryption only
 pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;      // x509::parse_certificate each (specs.parse_chain)
 pub fn parse_anchors(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;  // x509::parse_anchor each (specs.parse_all)
@@ -62,6 +63,11 @@ source of randomness: `/random` on the nucleus, `/dev/urandom` on Linux.
 A chain the server sends is checked upward from the leaf and accepted at the first certificate
 that a trust anchor issues (path building, wave 9, below); what the server sent above that point
 (its root again, or a root cross-signed by another root) is parsed but takes no other part.
+
+**Wave 9 (ecdsa-with-SHA256 by P-384 keys).** `verifies` (hence `ChainOk`, `Authenticated` and
+`SigCheck`) also accepts ecdsa-with-SHA256 by a P-384 key, checked with p384's
+`verify_der_sha256` (`p384_sha256_by` of `ec384_key`); before, that pair was refused. Nothing
+else in the hook changed.
 
 **Wave 9 (path building), what changed in meaning.** `ChainOk anchors now name chain` was
 `(cs) × (parse_chain chain ≡ Some cs) × Accepted verifies (strip cs) anchors name now`: the
@@ -165,7 +171,7 @@ Clauses:
 | `check_server` | `complete` | `parse_chain chain ≡ Some cs`, `k ≤ length cs` and `Accepted verifies (take k cs) …` → `Some cs` |
 | `SigCheck::verify` | (`SignatureCheck`) | `result ≡ verifies signer signed alg sig` |
 | `RsaCheck::verify` | (`SignatureCheck`) | `result ≡ rsa_verifies signer signed alg sig` (sha256WithRSAEncryption only) |
-| `parse_all`, `parse_anchors`, `leaf_key`, `cv_check`, `cv_ok`, `pss_by`, `pkcs1_by`, `pkcs1_with`, `ecdsa_by`, `ecdsa384_by` | | equal their specs |
+| `parse_all`, `parse_anchors`, `leaf_key`, `cv_check`, `cv_ok`, `pss_by`, `pkcs1_by`, `pkcs1_with`, `ecdsa_by`, `ecdsa384_by`, `p384_by`, `p384_sha256_by` | | equal their specs |
 
 `Authenticated` is proved through `tls`'s generic clauses (`facts`, `stays`, `checked` on
 `handshake_ok`, and the `auth_ok` invariant; see `system/tls/README.md`): the theorem rests on
@@ -193,6 +199,7 @@ then the code was restored.
 | `Trust`'s ghost `signed_by` defined as `⊤` | `Connection::step` (`facts`) |
 | `check_server` checks the whole chain instead of `strip cs` (before wave 9) | `check_server` `accepted` |
 | `check_server` asks `check_path` for the host `localhost` instead of `name` (wave 9) | `check_server` `accepted` and `complete` |
+| `p384_sha256_by` checks with p384's `verify_der` (SHA-384) (wave 9) | `p384_sha256_by` |
 | x509 `check_path`: the stop test reads chain[k + 1] instead of chain[k] | x509 `chain-path` (`value`) |
 | x509 `climb` (spec, code and step lemmas together): the link below the stop checked at pathLen index k + 1 | x509 `climb-to`, `climb-from` (the lemmas behind `accepted` and `shortest`) |
 | `cv_ok` accepts any scheme | `cv_ok` |
@@ -255,8 +262,9 @@ then the code was restored.
   wrong host, not yet valid, the RSA root as anchor, missing intermediate, an unknown P-256 root
   with the same name (and the right intermediate key under it), a flipped ECDSA signature byte,
   ecdsa-with-SHA384 by the P-256 intermediate accepted (and refused under the other
-  intermediate), a P-384 leaf key (chain accepted), a P-384 intermediate (its
-  signature refused), mixed chains (a P-256 intermediate under the RSA root signing an RSA leaf,
+  intermediate), a P-384 leaf key (chain accepted), a P-384 intermediate (its ecdsa-with-SHA256
+  and ecdsa-with-SHA384 signatures accepted since wave 9; the SHA-256 one refused before, with a
+  flipped signature byte, and under the other root), mixed chains (a P-256 intermediate under the RSA root signing an RSA leaf,
   accepted; under the wrong anchor, refused; an RSA leaf whose names chain to it but signed by
   another key, refused).
 - `ecdsa_certificate_verify`: no key before a chain; the right ECDSA signature; another key's,
@@ -269,7 +277,7 @@ then the code was restored.
 time from `CLOCK_REALTIME`; randomness from `/dev/urandom`) bridged by `demo/bridge.py` to
 `openssl s_server -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups X25519 -rev` with RSA
 certificates the script makes on the spot (root, intermediate, leaves). The client trusts only the
-root. All 30 cases pass (OpenSSL 3.5):
+root. All 31 cases pass (OpenSSL 3.5):
 
 1. good chain: authenticated, a line sent, the reversed line received, close;
 2. the same with the server's bytes 7 at a time;
@@ -314,7 +322,9 @@ root. All 30 cases pass (OpenSSL 3.5):
 29. the fake chain of case 6 (second root with the same name) with `xroot` sent above it:
     bad_certificate;
 30. the anchor re-issued (same name and key) with pathlen 0, chain leaf + intermediate + `xroot`:
-    bad_certificate (the anchor's own constraint).
+    bad_certificate (the anchor's own constraint);
+31. a P-256 leaf signed ecdsa-with-SHA256 by the P-384 intermediate of case 24: authenticated
+    (refused before wave 9).
 
 `openssl s_server` refuses a key that does not match its certificate, hence the rewriting bridge.
 Usage: `tools/rbuild fetch //trust/demo:demo DEMO; system/trust/demo/interop.sh DEMO WORKDIR [PORT]`.
@@ -354,17 +364,16 @@ answer. What is left: path building to an anchor inside the sent chain (example.
 
 Authentication, as proved, rests on these, none of which is proved here:
 
-- **P-384 with SHA-256.** ecdsa-with-SHA256 by a P-384 key is refused (p384 verifies SHA-384 only).
 - **The trust anchors given.** `Authenticated` is relative to the anchors passed to `Trust::new`;
   anyone holding an anchor's key can impersonate any name. No anchor set is shipped.
 - **The clock value given.** Validity is checked against `now` as passed. Nothing checks that it
   is the real time; on the nucleus it is the CMOS RTC read at boot (assumed UTC) plus ticks, and
   `x509_time` is only tested.
-- **RSA and P-256 only.** Certificate signatures must be sha256WithRSAEncryption by an RSA key
-  or ecdsa-with-SHA256 by a P-256 key; the CertificateVerify rsa_pss_rsae_sha256 by an RSA leaf or
-  ecdsa_secp256r1_sha256 by a P-256 leaf. No P-384 (a chain signed with a P-384 key, or by
-  ecdsa-with-SHA384, is refused: many public CAs today use P-384 intermediates), no Ed25519, no
-  RSA-PSS certificate signatures, no SHA-384/512.
+- **These algorithms only.** Certificate signatures: sha256/384/512WithRSAEncryption by an RSA
+  key, ecdsa-with-SHA256 or ecdsa-with-SHA384 by a P-256 or P-384 key. CertificateVerify:
+  rsa_pss_rsae_sha256/384/512 by an RSA leaf, ecdsa_secp256r1_sha256 by a P-256 leaf,
+  ecdsa_secp384r1_sha384 by a P-384 leaf. No Ed25519, no RSA-PSS certificate signatures, no
+  P-521, no SHA-1.
 - **No revocation.** No CRLs, OCSP or stapling; a revoked certificate is accepted.
 - **The primitives' specs, not their security.** `rsassa_pkcs1_v15_verify`, `rsassa_pss_verify`,
   ECDSA `verify_der`, SHA-256 and HMAC are proved to be implemented as their specs (in `//rsa`,
