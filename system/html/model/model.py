@@ -106,7 +106,7 @@ def pre_lines(buf):
 CAP = 1114112
 RULE = "\u2500".encode() * 12
 DD_MARK = "\u00a0".encode() * 4 + b" "
-NEW_START = {"hr", "blockquote", "ul", "ol", "li", "dt", "dd", "tr", "td", "th"}
+NEW_START = {"hr", "blockquote", "ul", "ol", "li", "dt", "dd", "tr", "img", "td", "th"}
 NEW_END = {"blockquote", "ul", "ol", "tr", "dt", "td", "th"}
 
 
@@ -307,6 +307,12 @@ class Model(HTMLParser):
         elif tag == "tr":
             self.block()
             self.cell = False
+        elif tag == "img":
+            alts = [v for (k, v) in attrs if k == "alt"]
+            if alts:
+                a = (alts[0] or "").encode("utf-8", "surrogateescape")
+                if any(c not in WS for c in a):
+                    self.text(b"[image: " + a + b"]")
         elif tag == "td":
             self.cell_start()
         else:
