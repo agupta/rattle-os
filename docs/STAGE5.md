@@ -470,3 +470,46 @@ use never exceeds min(cwnd, peer window); every existing theorem.
   old screen gives the new screen (proved), for partial `/fb` writes.
 - A `demo` binary on the nucleus with three toy windows (a clock from CLOCK_REALTIME, a key echo,
   a colour pattern), mouse and keyboard, QEMU-tested by QMP and screendumps against a model.
+
+# Stage 5, wave 7 interfaces
+
+## desktop: one system image (binary `system/desktop`, branch `desktop`)
+
+The OS as one program: `desk` hosting windows that are the existing verified programs.
+
+- Windows at start: a terminal running the persistent shell (`image`'s journal and commands on
+  `/disk`, drawn through `term::Screen` into its window surface) and the browser (`nav::Session`
+  + `browse::Browser::draw` into its window surface, network through one shared `stack::Stack`).
+  A launcher key opens further terminals or browser windows; a clock in a top bar.
+- One event loop: keyboard, mouse, `/net` frames, ticks; `desk::route` decides which window gets
+  each input; only `desk::repaint`'s rectangles are written to `/fb`.
+- Library crates are used as they are (additions only): reuse `image`'s per-command functions and
+  their I/O contracts, `nav`'s session clauses, `desk`'s routing and damage theorems.
+- Proved here: the glue's pure parts (window id → program state table; an input routed to window
+  w changes only w's program state; a window's surface is that program's `draw`/`flush` picture);
+  the disk theorems of `image` still hold for the terminal window's commands (the `/fb` writes of
+  the desktop are not disk writes); the `/net` contract as in `browse/web`.
+- Long work (TLS handshakes, signature checks) must not freeze the pointer: run fetches on a
+  worker thread and pass results through `chan`.
+- Requests carry a `User-Agent` header naming the OS (some sites refuse requests without one).
+- QEMU test: a session over QMP using both windows (store an object in the terminal, open it in
+  the browser by `store:` address, load a host-served page, Alt-Tab, drag), screendumps against
+  a model; reboot shows the object persisted. `make run INIT=build/desktop.elf SCREEN=gtk`.
+
+## sha384: the certificates most of the web uses (crates `system/crypto`, `system/p384`, `system/trust`)
+
+Real sites were refused for SHA-384 signatures and P-384 keys. Add:
+- SHA-384 and SHA-512 (FIPS 180-4) in `crypto`, proved against a spec in the style of store's
+  SHA-256, with the NIST vectors.
+- `rsa`: `verify_pkcs1_v15` and `verify_pss` for SHA-384 and SHA-512 (generalise over the hash
+  with its DigestInfo prefix; the SHA-256 entry points and their theorems stay).
+- `system/p384`: ECDSA verification on P-384 with SHA-384, the same contract shape as `p256`
+  (share code with p256 only if the proofs stay clean; a separate crate is fine).
+- `p256`: ECDSA P-256 with SHA-384 digests (truncation rule of FIPS 186-5 §6.4.2).
+- `x509`: accept what was refused for form only where the RFC allows it (serial number 0 in
+  trust anchors only; GeneralizedTime before 2050 in anchors only), keeping leaf and
+  intermediate strictness; expose P-384 keys.
+- `trust`: the new algorithms in certificate signatures and CertificateVerify
+  (`rsa_pss_rsae_sha384/512`, `ecdsa_secp384r1_sha384`), `Authenticated` restated over them.
+- `roots`: regenerate; report how many of the 148 are now kept.
+- By hand: the 11 real sites from webhttps's table again (with `tests/` rigs passing first).
