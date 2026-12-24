@@ -46,7 +46,8 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - `wnd`, the peer's window;
   - `timer`: the retransmission timer, or the 2MSL timer in TIME-WAIT, in ticks (0 = off);
   - `rto`, the retransmission timeout in ticks (5 to 300);
-  - `dupacks`, duplicate ACKs in a row (0 to 3).
+  - `dupacks`, duplicate ACKs in a row (0 to 3; 3 is fast recovery);
+  - `cwnd` and `ssthresh`, the congestion window and slow-start threshold in bytes (RFC 5681).
 
   `Conn.buf` is the send buffer: the data not yet acknowledged, from SND.UNA on. `Conn.rq` is the
   reassembly queue: up to 32 received segments that start after RCV.NXT, in arrival order.
@@ -57,8 +58,8 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
 |---|---|
 | `specs/Header.antt` | The byte layout of a segment, the pseudo-header (`tcp_pseudo`) and the spec parser `tcp_parse` and writer `tcp_write`. |
 | `specs/Seq.antt` | `seq_add` and `seq_diff` over ℕ, and `SeqLt` and `InWindow` as "there is a d with ...". |
-| `specs/Conn.antt` | The machine's transition function `step : Tcb → List ℕ → Event → Tcb × List ℕ × List Segment × List ℕ` (new TCB, new send buffer, segments sent, bytes delivered), and the connection's step `conn_step : Conn → Event → Run` around it: the machine's step, the event's segment queued if it is ahead (`enqueue`), the queue drained into the stream (`drain`), the machine's segments re-acknowledging the final RCV.NXT (`reacks`), the fast retransmit (`fast_rtx`), new segments up to the peer's window (`push_all`), and the timers (`arm`). The code mirrors it function for function. |
-| `specs/Props.antt` | What the theorems say, written to be read on their own: `RecvInv`, `ConnRecvInv`, `SendInv`, `Honest`, `WellFormed` and `AckForward`. |
+| `specs/Conn.antt` | The machine's transition function `step : Tcb → List ℕ → Event → Tcb × List ℕ × List Segment × List ℕ` (new TCB, new send buffer, segments sent, bytes delivered), and the connection's step `conn_step : Conn → Event → Run` around it: the congestion window's reaction to a timeout or duplicate ACKs (`congest`), the machine's step, the event's segment queued if it is ahead (`enqueue`), the queue drained into the stream (`drain`), the machine's segments re-acknowledging the final RCV.NXT (`reacks`), the fast retransmit (`fast_rtx`), new segments up to the peer's window (`push_all`), and the timers (`arm`). The code mirrors it function for function. |
+| `specs/Props.antt` | What the theorems say, written to be read on their own: `RecvInv`, `ConnRecvInv`, `SendInv`, `Honest`, `WellFormed`, `AckForward` and `WinOk`. |
 
 ## What is proved
 
@@ -168,13 +169,37 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   separate clause.)
 - **`dup_acks`**: a duplicate ACK (`is_dup`: our ports, ACK only, no data, acknowledges exactly
   SND.UNA, same window, data in flight) counts `dupacks` up to 3; a non-duplicate that moves
-  SND.UNA resets it to 0. Lemma `conn-dups`.
+  SND.UNA resets it to 0. Lemma `conn-dups`. (tcp3: a timeout also resets it to 0, ending fast
+  recovery; the clause is unchanged.)
 - **`fast_retransmit`** (RFC 5681 3.2): the third duplicate ACK in a row (`dupacks` was 2), while
   data are in flight, makes the output, right after the machine's own segments, contain the
   segment at SND.UNA with the oldest unacknowledged bytes (`data_seg ... una (take (resend_size
   ...) buf)`). Lemma `conn-fast`, with `data-seg-eq`.
+
+  **Change of shape (tcp3).** The clause names the machine's step in its premises and in
+  `resend_size`. It used to say `specs.step conn.old.tcb conn.old.buf ev`; it now says
+  `specs.step (specs.congest conn.old.tcb (specs.is_tick ev) (specs.is_dup conn.old.tcb ev))
+  conn.old.buf ev`, the step the connection actually runs. `congest` changes only `cwnd` and
+  `ssthresh`, so the state in the premise is literally the same; the old text cannot be kept,
+  because on the third duplicate ACK the reduced window can stop a new segment that the old
+  window allowed, and then the old text's `flight` and segment count describe a step that does
+  not happen. The guarantee (the oldest data resent at once, right after the machine's
+  segments) is the same.
 - **`queue_bound`**: a queue of at most 32 stays at most 32. Lemma `conn-queue-bound`, with
   `enqueue-bound` and `drain-shrinks`.
+- **`window`** (RFC 5681 section 2: the sender must not send data beyond min(cwnd, rwnd)): if
+  the old bytes in flight are within the send buffer (part of `SendInv`), and this step sent any
+  data byte for the first time (`unsent new < unsent old + |queued|`: fewer bytes are left unsent
+  than before, counting those the event queued), then afterwards `flight ≤ min cwnd wnd`
+  (`WinOk`). Lemma `conn-window` (`lemmas/Window.antt`), from `win-step` (every machine branch
+  either sends no new data, so no fewer bytes are unsent, or ends with a data `push`, whose size
+  `next_size` is at most `min cwnd wnd − flight`: `win-push-data`) and `win-push-all`. No "one
+  extra MSS" allowance was needed: every new segment is within the window. The window is the one
+  that holds at the end of the step: the congestion stage (`congest`) runs before the machine,
+  the ACK's own window update (`take_ack`) before the machine's `push`, and nothing after the
+  last push changes `flight`, `cwnd` or `wnd`. (The peer's window can shrink, and a loss shrinks
+  `cwnd`, so `WinOk` is not an invariant of every step: after a reduction, data already in
+  flight may exceed the window until it is acknowledged, and no new data is sent until then.)
 - **`progress`** shows the safety theorems are not vacuous. In ESTABLISHED, take a segment that
   has only the ACK bit, sits at exactly RCV.NXT, acknowledges nothing new, and carries 1 to 16384
   bytes. Then:
@@ -199,6 +224,22 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   being empty). By induction over any run, the invariants hold after every step, provided each
   step's hypotheses hold.
 
+### Congestion control (RFC 5681), as specified
+
+`specs/Conn.antt` states the policy; the code is proved equal to it (`spec`), but no clause
+restates it, so it is checked by the tests below rather than by a separate theorem.
+
+- Initial window 4 × 536 = 2144 bytes (3.1, SMSS ≤ 1095), ssthresh 65535, `cwnd` at most 65535.
+- On an ACK of new data (`take_ack`, `on_ack`): in fast recovery, cwnd = ssthresh (3.2 step 6);
+  else slow start below ssthresh, cwnd += min(acked, SMSS) (eq. 2); else congestion avoidance,
+  cwnd += max(1, SMSS²/cwnd) (eq. 3).
+- Before the machine's step (`congest`): when the retransmission timer goes off, ssthresh =
+  max(flight/2, 2·SMSS) (eq. 4) and cwnd = 1 SMSS (the loss window); on the third duplicate ACK,
+  ssthresh = max(flight/2, 2·SMSS) and cwnd = ssthresh + 3·SMSS (3.2 steps 2-3); on each further
+  duplicate in fast recovery, cwnd += SMSS (step 4).
+- Not done: limited transmit (RFC 3042), NewReno partial ACKs (RFC 6582), SACK, holding ssthresh
+  on a repeated timeout, cwnd validation after idle (RFC 7661).
+
 ## What is only tested
 
 `src/tests.rt`, 18 tests, all passing:
@@ -216,8 +257,9 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   - the runs include 10 seeds with 25% loss and 15% duplication, and an ISN just below 2^32 so
     sequence numbers wrap.
 - **Sending and timers, counted in ticks:**
-  - `window_burst`: one `Send` of 40000 bytes sends 31 segments (16384 bytes, the peer's window)
-    at once; the ACKs for them release the next 16384 at once.
+  - `window_burst`: with the congestion window opened by hand (`cwnd = 65535`), one `Send` of
+    40000 bytes sends 31 segments (16384 bytes, the peer's window) at once; the ACKs for them
+    release the next 16384 at once. (`reordering` opens it the same way.)
   - `rto_backoff`: a lost segment is resent at ticks 5, 15, 35 and 75 (timeouts 5, 10, 20, 40);
     after the ACK, `rto` is 5 again and the timer is off.
   - `fast_retransmit`: 4 segments, the first lost; the third duplicate ACK resends it with no
@@ -231,6 +273,19 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     of the four is resent at the third duplicate ACK; each of the other three waits one timeout
     of 5 ticks (there is no NewReno partial-ACK retransmit, RFC 6582); everything after each hole
     was queued, so each resend is followed at once by all bytes up to the next hole.
+
+- **Congestion control, one round trip per tick** (`rounds`: each tick, a's segments reach b, b's
+  answers reach a, a's answers wait for the next tick; 40000 bytes):
+  - `slow_start`: a sends 4, 8, 16, 31 (b's window), 17 segments in the five round trips; cwnd
+    after each is 4288, 8576, 17152, 33536, 42144; ssthresh stays 65535.
+  - `recovery_one_loss` (segment 20 lost): ssthresh 6432 after the third duplicate ACK (24
+    segments in flight), cwnd 6432 + 3·536 inflated by four more duplicates to 10184, the
+    retransmission goes in the next round with 16 new segments, cwnd deflates to 6432 when the hole
+    is filled and then grows by congestion avoidance (6984, 7900, 8354): 6 round trips, no timeout.
+  - `recovery_burst` (segments 20–23 lost): two fast retransmits (the second drawn by the new data
+    sent after the first hole), then two timeouts: 19 round trips.
+  - The instantaneous-round tests above (`burst_none`, `burst_one`, `burst_four`: 0, 0, 15
+    ticks) are unchanged with the congestion window.
 
   That the two machines terminate, and how long recovery takes, are tested, not proved.
 
@@ -263,9 +318,8 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     window's worth of segments of our own MSS fits (at 16 segments, the tick tests showed
     window-sized bursts overflowing the queue and needing timeouts).
   - Send MSS 536. The MSS option is written on SYN (1460) but ignored on input.
-  - No congestion control (RFC 5681 slow start and congestion avoidance are not done: a sender
-    sends up to the peer's window at once), no SACK, urgent data, PUSH handling, Nagle or
-    zero-window probing. The peer's window is taken without the SND.WL1/WL2 checks.
+  - Congestion control as above; no SACK, urgent data, PUSH handling, Nagle or zero-window
+    probing. The peer's window is taken without the SND.WL1/WL2 checks.
 - **Sending.**
   - Each event sends up to 32 new segments, as far as the peer's window allows (`push_all`).
   - `Send` is refused (the bytes are dropped, and `queued` is empty) outside SYN-SENT, SYN-RECEIVED,
@@ -335,6 +389,11 @@ build //tcp/...` fail, then restored (`git checkout`):
 - **The machine's segments not re-acknowledged** (`reacks` dropped): `kept`/`progress` fail
   (output no longer matches; the segments acknowledge a stale RCV.NXT).
 - **No backoff** (`new_rto` keeps `rto` on a timeout): `conn-backoff` fails.
+
+Mutations for the tcp3 work (same procedure):
+
+- **The congestion window ignored** (`usable t = t.wnd`, spec and code): `window` fails at
+  `win-push-data`; `omega` finds cwnd = 0, wnd = 1, one byte sent.
 
 Removing the `in_order` guard from `deliver` is not a real mutation. Out-of-order segments then
 deliver nothing anyway (`drop` past the end), and the build still passed.
