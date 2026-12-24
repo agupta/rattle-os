@@ -61,6 +61,38 @@ fn columns(a: Fe, b: Fe) -> Cols
       mac(0, a.7, b.7)))
 }
 
+/// acc + x y, for a limb x and a doubled limb y.
+fn mac2(acc: u128, x: u128, y: u128) -> u128
+    requires { (acc < 170141183460469231731687303715884105728) × (x < 4503599627370496) × (y < 9007199254740992) }
+    ensures { (result ≡ acc + x * y) × (result < acc + 40564819207303340847894502572032) }
+{
+    acc + x * y
+}
+
+/// The fifteen columns of a a with 36 limb products instead of 64: column k is the sum of
+/// a_i (2 a_j) for i < j, i + j = k, and a_(k/2)^2 if k is even.
+fn columns_sq(a: Fe) -> Cols
+    requires { specs.Limbs52 a }
+    ensures { specs.Columns a a result }
+{
+    let d = (2 * a.0, 2 * a.1, 2 * a.2, 2 * a.3, 2 * a.4, 2 * a.5, 2 * a.6, 2 * a.7);
+    ((mac(0, a.0, a.0),
+      mac2(0, a.0, d.1),
+      mac(mac2(0, a.0, d.2), a.1, a.1),
+      mac2(mac2(0, a.0, d.3), a.1, d.2),
+      mac(mac2(mac2(0, a.0, d.4), a.1, d.3), a.2, a.2),
+      mac2(mac2(mac2(0, a.0, d.5), a.1, d.4), a.2, d.3),
+      mac(mac2(mac2(mac2(0, a.0, d.6), a.1, d.5), a.2, d.4), a.3, a.3),
+      mac2(mac2(mac2(mac2(0, a.0, d.7), a.1, d.6), a.2, d.5), a.3, d.4)),
+     (mac(mac2(mac2(mac2(0, a.1, d.7), a.2, d.6), a.3, d.5), a.4, a.4),
+      mac2(mac2(mac2(0, a.2, d.7), a.3, d.6), a.4, d.5),
+      mac(mac2(mac2(0, a.3, d.7), a.4, d.6), a.5, a.5),
+      mac2(mac2(0, a.4, d.7), a.5, d.6),
+      mac(mac2(0, a.5, d.7), a.6, a.6),
+      mac2(0, a.6, d.7),
+      mac(0, a.7, a.7)))
+}
+
 /// One step of Montgomery reduction: the multiple q of m that makes u + q m.0 divisible by 2^52,
 /// and the quotient.
 fn redc_digit(u: u128, m0: u128, np: u128) -> (u128, u128)
@@ -125,6 +157,21 @@ fn mont_mul(a: Fe, b: Fe, m: Fe, np: u128) -> Fe
     sub_if_ge(redc(t, m, np), m)
 }
 
+/// a a R^-1 mod m (Montgomery squaring), for a below m.
+fn mont_sq(a: Fe, m: Fe, np: u128) -> Fe
+    requires {
+        specs.Limbs52 a × specs.Limbs52 m × (specs.value8 a < specs.value8 m) × (np < 4503599627370496)
+        × ((np * m.0) % 4503599627370496 ≡ 4503599627370495)
+    }
+    ensures {
+        ((specs.value8 result * specs.R) % specs.value8 m ≡ (specs.value8 a * specs.value8 a) % specs.value8 m)
+        × (specs.value8 result < specs.value8 m) × specs.Limbs52 result
+    }
+{
+    let t = columns_sq(a);
+    sub_if_ge(redc(t, m, np), m)
+}
+
 /// (a + b) mod m, for a below m and b at most m.
 fn add_mod(a: Fe, b: Fe, m: Fe) -> Fe
     requires {
@@ -179,6 +226,18 @@ pub fn mul(f: bool, a: Fe, b: Fe) -> Fe
         mont_mul(a, b, (0xffffffff, 0xff00000000000, 0xffffffeffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffff), 0x100000001)
     } else {
         mont_mul(a, b, (0xc196accc52973, 0xb248b0a77aece, 0x4372ddf581a0d, 0xffffc7634d81f, 0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffff), 0x46089e88fdc45)
+    }
+}
+
+/// a a mod the modulus (`mul f a a`, with fewer limb products).
+pub fn sqr(f: bool, a: Fe) -> Fe
+    requires { specs.Canon f a }
+    ensures { (specs.el f result ≡ (specs.el f a * specs.el f a) % specs.modulus f) × specs.Canon f result }
+{
+    if f {
+        mont_sq(a, (0xffffffff, 0xff00000000000, 0xffffffeffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffff), 0x100000001)
+    } else {
+        mont_sq(a, (0xc196accc52973, 0xb248b0a77aece, 0x4372ddf581a0d, 0xffffc7634d81f, 0xfffffffffffff, 0xfffffffffffff, 0xfffffffffffff, 0xfffff), 0x46089e88fdc45)
     }
 }
 
@@ -271,10 +330,23 @@ pub fn pow(f: bool, a: Fe, elo: u128, emid: u128, ehi: u128) -> Fe
         (0xad68d00000000, 0x851313e695333, 0x7e5f24db74f58, 0xb27e0bc8d220a, 0x389c, 0x0, 0x0, 0x0)
     };
     for j in 0..384usize {
-        acc = mul(f, acc, acc);
+        acc = sqr(f, acc);
         if bit384(elo, emid, ehi, 383 - j) == 1 {
             acc = mul(f, acc, a);
         }
+    }
+    acc
+}
+
+/// a^(2^k) mod the modulus, by k squarings (an addition chain's doubling steps; `inv` in
+/// curve.rt).
+pub fn sqn(f: bool, a: Fe, k: usize) -> Fe
+    requires { specs.Canon f a }
+    ensures { (specs.el f result ≡ specs.el f a ^ (2 ^ k) % specs.modulus f) × specs.Canon f result }
+{
+    let mut acc = a;
+    for i in 0..k {
+        acc = sqr(f, acc);
     }
     acc
 }
