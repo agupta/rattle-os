@@ -265,24 +265,28 @@ after each (`web: got`/`failed`, `web: took`). The chains were read on the host 
 `openssl s_client` restricted to TLS 1.3, ChaCha20-Poly1305 and X25519. Compare the table in
 `system/browse/README.md` (before wave 7).
 
-| Site | Result | Time | Chain, and why |
-|---|---|---|---|
-| www.debian.org | loaded, secure | 2.8 s | RSA, Let's Encrypt, ISRG Root X1; SHA-256 |
-| www.gnu.org | no answer in time | 60 s | the host could not reach it either at the time (curl over TLS 1.3 timed out after 30 s); not a TLS failure |
-| www.python.org | loaded, secure | 0.8 s | RSA, GlobalSign; SHA-256 |
-| www.google.com | loaded, secure | 3.4 s | P-256 leaf, RSA CAs |
-| www.rust-lang.org | redirected to https://rust-lang.org/, loaded, secure | 3.7 s | RSA, Let's Encrypt |
-| www.mozilla.org | loaded, secure | 2.4 s | RSA, Let's Encrypt |
-| www.kernel.org | **loaded, secure (new)** | 2.1 s | RSA leaf; GlobalSign Atlas R46 DV TLS CA and Root R46 signed sha384WithRSAEncryption |
-| example.com | Certificate not accepted | 2.0 s | Cloudflare TLS Issuing ECC CA 3 (P-256) is signed ecdsa-with-SHA384 by SSL.com TLS Transit ECC CA R2, a P-384 key |
-| github.com | Certificate not accepted | 2.1 s | Sectigo DV E36 (P-256) signed ecdsa-with-SHA384 by the P-384 root Sectigo E46 |
-| www.wikipedia.org | Certificate not accepted | 0.3 s | the leaf is signed ecdsa-with-SHA384 by Let's Encrypt YE1, a P-384 key |
-| www.cloudflare.com | Certificate not accepted | 2.0 s | GTS WE1 (P-256) signed ecdsa-with-SHA384 by GTS Root R4, a P-384 key |
+Two runs: after SHA-384/512 (before P-384 was wired in), and after P-384 (this branch's head;
+the browser then had 135 of the 146 roots, see `system/roots/README.md`).
 
-So SHA-384 and SHA-512 RSA chains now load (kernel.org); every remaining refusal has a P-384
-key signing a certificate of the chain, which `trust` does not verify yet (`system/p384` is not
-wired in), and those roots (Sectigo E46, GTS Root R4, ISRG Root X2) are dropped by `roots` for
-their P-384 keys.
+| Site | Before P-384 | After P-384 | Chain, and why |
+|---|---|---|---|
+| www.debian.org | loaded, secure, 2.8 s | loaded, secure, 3.2 s | RSA, Let's Encrypt, ISRG Root X1; SHA-256 |
+| www.gnu.org | no answer in time (60 s) | no answer in time (60 s) | the host could not reach it either at the time (curl over TLS 1.3 timed out after 30 s); not a TLS failure |
+| www.python.org | loaded, secure, 0.8 s | loaded, secure, 0.9 s | RSA, GlobalSign; SHA-256 |
+| www.google.com | loaded, secure, 3.4 s | loaded, secure, 3.5 s | P-256 leaf, RSA CAs |
+| www.rust-lang.org | redirected to rust-lang.org, loaded, secure, 3.7 s | the same, 4.3 s | RSA, Let's Encrypt |
+| www.mozilla.org | loaded, secure, 2.4 s | loaded, secure, 2.6 s | RSA, Let's Encrypt |
+| www.kernel.org | **loaded, secure (new)**, 2.1 s | loaded, secure, 2.4 s | GlobalSign Atlas R46 DV TLS CA and Root R46 signed sha384WithRSAEncryption |
+| github.com | Certificate not accepted | **loaded, secure (new)**, 23.3 s | Sectigo DV E36 signed ecdsa-with-SHA384 by the P-384 root Sectigo E46 |
+| www.wikipedia.org | Certificate not accepted | **secure (new)**, but the page is the server's 403, 31.3 s | leaf signed by Let's Encrypt YE1 (P-384), YE1 by Root YE (P-384), cross-signed by ISRG Root X2 (P-384). The 403 is the server's: the request has no User-Agent |
+| example.com | Certificate not accepted | Certificate not accepted, 21.3 s | the server sends SSL.com TLS ECC Root CA 2022 cross-signed by Comodo's AAA Certificate Services, which is not in the bundle. The self-signed SSL.com TLS ECC Root CA 2022 is now an anchor, but `trust` drops only a last *self-issued* certificate and x509's `check_chain` needs the last certificate's issuer to be an anchor: there is no path building that stops at an anchor found inside the chain |
+| www.cloudflare.com | Certificate not accepted | TLS connection failed, 21.2 s | GTS WE1 signed ecdsa-with-SHA384 by GTS Root R4 (P-384), sent cross-signed by GlobalSign Root CA (an anchor). The handshake was cut off rather than refused; most likely the server timed out while the browser spent about 20 s on P-384 verification under TCG (not confirmed) |
+
+So SHA-384/512 RSA chains (kernel.org) and P-384 chains (github.com, wikipedia.org) now verify.
+P-384 verification is slow under TCG: about 20 s per P-384 signature (field arithmetic on 8
+limbs with inverses as powers, not constant-time, unoptimised), during which the screen does not
+answer. What is left: path building to an anchor inside the sent chain (example.com), and speed
+(cloudflare.com, probably).
 
 ## Not established
 
