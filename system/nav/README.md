@@ -124,8 +124,54 @@ impl Session {
   order (`system/fetch/README.md`).
 - **`Session::cancel`**: the load under way is given up and returned; the browser no longer waits
   for it (`Browser::cancel`).
+- **Images (wave 14, `src/images.rt`, `specs/Images.antt`).** New `Session` fields `images` (image
+  targets still to fetch), `image` (the image fetch under way: `asked` the target, `url` the
+  resolved address), `images_for`, `images_depth` (the page they are for).
+  - `images_begin()`: queues the first 32 of doc's `images` of the page shown (returns the image
+    fetch under way, given up). `images_stop()`: drops the queue and the fetch.
+  - `image_next()`: if no image fetch is under way, sets up the `Secure` fetch (not started; the
+    session's anchors, time and randomness; cap 4 MiB) of the next queued target resolved against
+    the page's address, skipping addresses `img_allowed` refuses: only `https:`, or `http:` when the
+    page is not `https:` (an `https:` page never loads `http:` images).
+  - `image_step(stack, ev, ..)`: one event for the image fetch (the caller drives it like
+    `fetch_step`, one fetch at a time). A 2xx response at an allowed address (over TLS if
+    `https:`) is given to `take_image`; a fetch that a redirect moves to an address not allowed
+    is given up at once (returned for the caller to close), before a request goes there.
+  - `take_image(target, body)`: if the page is still shown (same address and depth) and the body
+    decodes (`decode_image`: PNG by its signature, composited on the page colour 0x101418, else a
+    JPEG starting with SOI; at most 4 Mpx), the browser gets the picture (`add_picture`).
+  - `pub fn decode_image(body) -> Option<Surface>`, `pub fn img_allowed(page, u) -> bool`.
 
 ## What is proved
+
+### Images (wave 14)
+
+- **`take_image`, `shown`**: if it returns true there is a picture `q` with `q.target ≡ target`,
+  `DecodedAs body q.image` and the new browser is `browse`'s `add_picture` of the old one with `q`.
+  `DecodedAs body s`: if `body` starts with PNG's signature, `png`'s spec `decode 4194304 body` is
+  `Some img` and `s` is `img` composited on 0x101418 (`blend_upto`, its width and height); else
+  `body` starts with FF D8, `jpeg`'s `decode 4194304 body` is `Some img` and `s` has its colours
+  (`rgb_upto`). With browse's `pic_for` (the first picture for a target is the one drawn), the
+  picture shown for a target is the decoded body taken for it. **`kept`**: if it returns false,
+  the browser is unchanged.
+- **`decode_image`**: `Some s → DecodedAs body s` (proof in `proofs/Images.antt`).
+- **`img_allowed`**: equals `specs.img_allowed` (`kind_ok` of the two `classify` kinds).
+- **`image_next`, `allowed`**: a fetch it sets up is for `resolve images_for asked` and that
+  address is allowed for the page. `browser`, `page`: neither changes.
+- **`images_begin`**: at most 32 queued (`queued`), for the page shown (`page`), the browser
+  unchanged, no image fetch under way.
+- **`image_step`, `kept`**: a step that does not return `Shown` leaves the browser as it was: a
+  failed image (not fetched, refused, not decoded, too large) never changes the page.
+- Not proved: that the body `image_step` gives `take_image` is the fetch's response (it is
+  `Status::Done(r)`'s `r.body`, as the code reads; the fetch clauses for pages, `ShowsResponse`,
+  were not repeated for images).
+- Mutation checks (built, failing, restored): compositing the PNG on 0 in the code
+  (`decode_image`'s proof fails); the spec letting an `https:` page load `http:` images
+  (`img_allowed` fails); a failed image fetch resizing the browser (`image_step`'s `kept` fails).
+- Tested (`image_decoding`, `images_of_a_page`): a 4 × 2 PNG and a 16 × 8 baseline JPEG decoded,
+  a GIF and a cut PNG refused; the queue of a page (relative target resolved, `http:` skipped on an
+  `https:` page, `about:` skipped, 32 of 40); a picture taken, a body that does not decode leaving
+  the alt label.
 
 `tools/rbuild build //nav/... //browse/...` passes, with no axioms, no `unsafe` and no
 `#[unconfined]`. Every clause below is checked; most are proved by the default tactic
