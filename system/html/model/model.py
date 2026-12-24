@@ -178,7 +178,7 @@ class Model(HTMLParser):
     def handle_data(self, data):
         if self.cdata or (self.head and not self.title):
             return
-        a = to_ascii(data)
+        a = data.encode("utf-8", "surrogateescape")
         if self.pre:
             self.prebuf += a
         else:

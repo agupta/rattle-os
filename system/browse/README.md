@@ -27,7 +27,8 @@ impl Browser {
     pub fn cancel(&mut self)                        // stop waiting for the pending target
     pub fn pending(&self) -> Option<&[u8]>
     // readers: target, view (a doc::View), selected, editing, address, missing,
-    // line_target(i), line_bytes(i), pointer, depth (the history's length)
+    // line_target(i), line_chars(i) (code points), line_bytes(i) (the same in UTF-8),
+    // pointer, depth (the history's length)
 }
 pub fn window_columns(w: usize) -> usize           // (w - 16) / 8: the columns of a window w wide
 pub fn window_rows(h: usize) -> usize              // (h - 56) / 16: the rows of a window h high
@@ -137,12 +138,13 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
   `window_rows`: `specs.window_columns`, `specs.window_rows`. `columns`, `rows`: the fields.
 - `Browser::draw`: `size`, and `pixels`: every pixel of the surface is
   `specs.screen_px self.now px py`, stated with doc's `view_px` and gfx's `fill_px`, `text_px`,
-  `blit_px`. (On a 1024 × 768 surface that is the screen; on another size, the same picture
+  `blit_px`, and (wave 11) `chars_px` for the selected link's row, whose lines are code points. (On a 1024 × 768 surface that is the screen; on another size, the same picture
   clipped.) `Browser::status`: `result ≡ specs.status_text self.now`.
 - `MouseDecoder::feed`: `state` and `event` against `specs.mouse_step`; `on_screen` for the
   events. `new`: `specs.pointer_start`.
 - The readers: each its field (`target`, `view`, `selected`, `editing`, `address`, `missing`,
-  `line_target`, `line_bytes`, `pointer`, `depth`).
+  `line_target`, `line_chars`, `pointer`, `depth`); `line_bytes` is
+  `specs.utf8_encode` of `line_chars`'s value (gfx's `utf8::encode`, wave 11).
 
 Mutation checks (each change built with `tools/rbuild build //browse`, which failed, then
 restored): see the session report; they cover `loads` (an Enter in the address line that loads

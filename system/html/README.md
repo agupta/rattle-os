@@ -41,7 +41,9 @@ bytes, or not in the table, is kept as written.
 
 ### UTF-8 to ASCII (`specs/Ascii.antt`)
 
-Text is mapped to ASCII. Non-breaking and typographic spaces become a space; curly quotes become
+Since wave 11 the page's text is no longer folded: `page`/`to_document` keep its UTF-8 (references
+replaced) as it is, and doc lays it out by character. `ascii` stays as a function of its own, for
+callers that want ASCII. It maps text to ASCII. Non-breaking and typographic spaces become a space; curly quotes become
 `'` or `"`, dashes and minus `-`, `…` `...`, bullets and middle dots `*`, `©` `(c)`, `®` `(R)`,
 `™` `(TM)`, `«` `<<`, `»` `>>`, `×` `x`. Zero-width space, BOM and soft hyphen are removed. Any
 other character, and any malformed or cut-off sequence, becomes `?`.
@@ -91,7 +93,7 @@ The build checks all of this (`tools/rbuild build //html/...`).
     in the tokens. Lemma `document-links`, `lemmas/Links.antt`.
   - `text`: `doc_words result ≡ hwords (visible toks)`. The document's words, in order, are the
     words of the page's visible text. `visible toks` is defined apart from the builder: the
-    `ascii` of every `Text` token that is not inside `head` (unless inside `title`), with a space
+    bytes (UTF-8 kept; `ascii` until wave 11) of every `Text` token that is not inside `head` (unless inside `title`), with a space
     for each block tag and `<br>`. Comments and doctypes add nothing, and `script`/`style`
     contents never become tokens. `doc_words` counts the words of headings, items, paragraph
     lines and preformatted lines, and not link lines, whose labels repeat text already counted.
@@ -120,7 +122,10 @@ the input.
 
 - That the spec tokenizer agrees with the HTML standard's tokenizer. It is simpler, and the
   tests compare it with `html.parser` on the pages above only.
-- That `ascii`'s table is complete for "obvious equivalents". It is a choice.
+- That `ascii`'s table is complete for "obvious equivalents". It is a choice (and since wave 11
+  pages do not use it).
+- That a page's bytes are valid UTF-8: they are kept as they come, and doc's layout shows
+  ill-formed sequences as U+FFFD.
 - Anything about speed or memory. Work is linear in the page apart from `Vec` copies, but this
   is not proved.
 - That link labels are the text of their link. Labels are excluded from `text`, and `links`

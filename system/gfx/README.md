@@ -25,6 +25,7 @@ Drawing clips at the surface's edges. `demo/` is a binary that draws a picture w
 | `render_lines(cols, &lines, &mut surface, fg, bg)` | As `render` of a grid `cols` wide with these lines (`cols`, `lines.len()` at most `MAX_SIDE`): byte `c` of line `r` at `(8c, 16r)`, a space past a short line's end, a long line cut at `cols`. Added in wave 9 for `term::History`. |
 | `to_bgrx(&surface, row) -> Vec<u8>` | One row in `/fb`'s order: per pixel blue, green, red, 0. |
 | `utf8::decode(&[u8]) -> Vec<u32>` | The code points of UTF-8 text (wave 11); each maximal subpart of an ill-formed sequence gives one U+FFFD. |
+| `utf8::encode(&[u32]) -> Vec<u8>` | The UTF-8 bytes of code points (RFC 3629 §3; `≡ specs.utf8_encode`). |
 | `GLYPHS: [u128; 706]`, `RANGES: [u32; 27]` | The character font (wave 11): glyph `g` is `GLYPHS[g]`, top row in the high byte; `RANGES` holds triples (first code point, count, first glyph). Glyphs 0..95 are those of `FONT`. |
 | `glyph_index(c) -> usize` | The glyph of code point `c`: its place in the first range holding it, else 95 (the box). |
 | `s.draw_char(x, y, c, fg, bg)`, `s.draw_chars(x, y, &[u32], fg, bg)` | As `draw_glyph`/`draw_text`, for code points: one 8 × 16 cell per code point. |
@@ -111,6 +112,8 @@ a space (`c + 1 < len`): its loop proof fails.
   a byte that cannot start a character is one U+FFFD; a character cut short by a byte outside
   its range is one U+FFFD and that byte is read again; one cut short by the end of the text is
   one U+FFFD.
+- **`encode`**: `result ≡ specs.utf8_encode chars` (the same `utf8_encode` as in `decode`'s
+  `valid` clause, so `decode (encode cps) = cps` for scalar values).
 - **Character font** (`specs/Chars.antt`): `glyph_index` equals `specs.char_glyph`, the lookup
   of `RANGES` (`lookup`: the first range holding the code point, else 95); `char_pixel` equals
   `specs.char_px` (bit `7 - gx` of row `gy` of the glyph; a glyph index past the table reads as

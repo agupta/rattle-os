@@ -23,7 +23,9 @@ of a line:
 | `=> TARGET LABEL` | link: `TARGET` is up to the first space, `LABEL` the rest (either may be empty) |
 | anything else | a line of a paragraph; consecutive such lines are one paragraph |
 
-Every byte list is a document. Bytes outside ASCII are kept, and drawn as gfx's box glyph.
+Every byte list is a document. The format works on bytes and keeps every byte; layout reads each
+block's text as UTF-8 (gfx's `utf8::decode`, wave 11): one code point is one cell, an ill-formed
+sequence is one U+FFFD per maximal subpart, and a character the font lacks is drawn as gfx's box.
 
 A document is **normalised** (`specs.Normal`) when each of its blocks could have come from text:
 no text holds a newline; a link's target holds no space; a paragraph has at least one line and
@@ -46,7 +48,7 @@ for every document `parse` can give.
 | `parse(&[u8]) -> Document` | Reads text. |
 | `print(&Document) -> Vec<u8>` | Writes text. |
 | `enum Style { Title, Subtitle, Body, Bullet, Code, Anchor, Gap }` | A line's kind: heading, subheading, paragraph, item, preformatted, link, the empty line after a block. |
-| `struct Line { style, prefix: Vec<u8>, text: Vec<u8>, joined: bool, target: Vec<u8> }` | A laid-out line. `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is the link's (empty for others). |
+| `struct Line { style, prefix: Vec<u32>, text: Vec<u32>, joined: bool, target: Vec<u8> }` | A laid-out line; `prefix` and `text` are code points (wave 11: they were bytes). `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is the link's (empty for others). |
 | `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap at `max(columns, 3)`; each block's lines then one `Gap` line. A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link shows its label, or its target when the label is empty. |
 | `View::new(lines, rows)` | A view of the lines, `rows` text rows high, top line 0. |
 | `v.top()`, `v.rows()`, `v.len()`, `v.max_top()` | Reading it; `max_top = len - rows` (0 if all fit). |
@@ -78,18 +80,20 @@ The specs are in `specs/` (`Format.antt`, `Layout.antt`, `Scroll.antt`) and the 
   (`specs.Normal d → specs.parse result ≡ d`, lemma `parse-print` in `lemmas/RoundTrip.antt`).
 - **layout**: `value` (`result ≡ specs.layout columns d`); `fits`
   (`Each (Fits (width columns)) result`: every line, prefix included, is at most `max(columns, 3)`
-  bytes; lemma `layout-fits`); `blocks` (`Blocks d result`; lemma `layout-blocks`): the lines are,
+  code points, that is cells; lemma `layout-fits`); `blocks` (`Blocks d result`; lemma `layout-blocks`): the lines are,
   block after block, a body faithful to the block followed by one `Gap` line, where *faithful*
   means that joining the body's texts back (each preceded by a space, or a newline for a
   preformatted block, unless it is `joined` to the line before) gives exactly the block's words
-  (maximal runs of bytes other than space, tab, CR), or its lines, in order, each preceded by the
-  separator; and every line of the body has the block's style and link target. An empty layout
+  (maximal runs of code points other than space, tab, CR in the block's text decoded as UTF-8:
+  `source (Heading t) = words (utf8_decode t)`, a paragraph's lines decoded one by one), or its
+  decoded lines, in order, each preceded by the separator; and every line of the body has the block's style and link target. An empty layout
   does not satisfy it: `Blocks` asks for one body and one gap per block, and a body joins back to
   its block's words, so it is non-empty when the block has any.
 - **View**: the type invariant `in_range` (`top ≤ length lines - rows`) holds after every
   method; each scroll method equals its spec (`scroll_down`, `scroll_up`, `scroll_to`,
   `set_rows` in `Scroll.antt`); `draw` has `size` (dimensions unchanged) and `pixels`: every pixel
-  equals `specs.view_px v px py old`, stated with gfx's `text_px` (glyph by glyph, gfx's font)
+  equals `specs.view_px v px py old`, stated with gfx's `chars_px` (character by character, gfx's
+  character font; wave 11, was `text_px`)
   through `band_px` (helper lemmas `band-split`, `text-off-band`, `row-step`, `draw-step` in
   `lemmas/View.antt`); `hit` and `target_at` equal `specs.hit` and `specs.target_at`
   (`hit-yes`, `hit-not-link`, `hit-past-text`, `hit-bound`).
@@ -113,11 +117,13 @@ a non-gap line (lemma `block_start-starts` fails).
 
 ## What is only tested
 
-- `src/tests.rt` (7 tests, `tools/rbuild test //doc:all`): each kind of line, odd lines, print and
-  read back, wrapping, narrow widths, scrolling, and a drawn view compared with gfx's own drawing,
+- `src/tests.rt` (8 tests, `tools/rbuild test //doc:all`): each kind of line, odd lines, print and
+  read back, wrapping, wrapping by character (accented, Greek and a cut-short sequence), narrow widths, scrolling, and a drawn view compared with gfx's own drawing,
   `hit` and `target_at` on and off a link.
 - `demo/`: `demo/check.py` is a separate Python model of the format, the layout and the drawing
-  (from the rules above and gfx's `font/glyphs.txt`, not from the Rattle code); it compares every
+  (from the rules above, Python's UTF-8 decoder and gfx's font sources through
+  `gfx/font/table.py`, not from the Rattle code; the demo page has a line of accented, Greek,
+  Cyrillic, punctuation, arrow and block characters); it compares every
   pixel of the demo's picture. On Linux: `tools/rbuild run //doc/demo:demo -- OUT.ppm`, then
   `python3 system/doc/demo/check.py OUT.ppm`. On the nucleus: the `docdemo` test in `tests/all.sh`
   (`make test`) runs the demo with `/fb`, takes a QEMU screendump after `doc: drawn`, and checks
@@ -127,6 +133,7 @@ a non-gap line (lemma `block_start-starts` fails).
 
 - The demo's own I/O (writing `/fb` and the PPM, reading stdin) is proved safe only; its picture
   is tested, not proved.
-- UTF-8 is not decoded: each byte outside `0x20..0x7e` is one column and a box glyph. A
-  multi-byte character can be cut by wrapping a word longer than the line.
+- One code point is one cell: combining marks, wide (CJK) characters and right-to-left text are
+  not shaped; a character outside the font is a box. Words are split only at space, tab and CR
+  (not at U+00A0 or other Unicode spaces).
 - Nothing about speed: layout is linear in the text, but `draw` redraws every row.
