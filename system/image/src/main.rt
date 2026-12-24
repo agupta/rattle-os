@@ -23,6 +23,8 @@ use authority::{ConsoleIn, DiskIn, DiskOut};
 use cap::{Cap, Rights, Table};
 use chan::{channel, Receiver, Sender};
 use journal::Journal;
+use names::Dir;
+use store::sha256;
 use shell::{encode_hash, parse, Command, LineEditor, Outcome, ParseError};
 use std::env;
 use std::fs::logged::Logged;
@@ -67,6 +69,20 @@ pub enum Written {
     BodyFailed,
     /// The body is synced, but the commit's write or its sync failed.
     CommitFailed,
+}
+
+/// A command over names (wave 11): the shell's own `ls`, `cat NAME`, `save NAME TEXT` (the rest of
+/// the line) and `rm NAME`, run by `run_named` through the journal (`specs.Did`).
+#[derive(Drop)]
+pub enum Named {
+    /// `ls`: the root directory's names.
+    Ls,
+    /// `cat NAME`: a file's bytes.
+    Cat(Vec<u8>),
+    /// `save NAME TEXT`: TEXT stored as NAME.
+    SaveAs(Vec<u8>, Vec<u8>),
+    /// `rm NAME`: NAME taken out of the root directory (the object stays, so old roots still name it).
+    Rm(Vec<u8>),
 }
 
 /// The screen, if `/fb` and `/kbd` opened at boot: `/fb`'s descriptor and the terminal drawn on it.
@@ -456,6 +472,253 @@ fn run_command(
     }
 }
 
+// ---- Commands over names (wave 11)
+
+/// The rest of `line` after `prefix`, if it starts with it.
+fn after_prefix(line: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    if line.len() < prefix.len() {
+        return None;
+    }
+    let (head, rest) = line.split_at(prefix.len());
+    if !files::same(head, prefix) {
+        return None;
+    }
+    Some(files::copy(rest))
+}
+
+/// Where the first space in `bytes` is (its length if none).
+fn space_at(bytes: &[u8]) -> usize
+    ensures { result ≤ length bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != 32 {
+        i += 1;
+    }
+    i
+}
+
+/// The command over names a line is, if it is one, with a valid name.
+fn named(line: &[u8]) -> Option<Named> {
+    if files::same(line, b"ls") {
+        return Some(Named::Ls);
+    }
+    match after_prefix(line, b"cat ") {
+        Some(name) => {
+            if names::name_ok(name.as_slice()) {
+                return Some(Named::Cat(name));
+            }
+            return None;
+        }
+        None => {}
+    }
+    match after_prefix(line, b"rm ") {
+        Some(name) => {
+            if names::name_ok(name.as_slice()) {
+                return Some(Named::Rm(name));
+            }
+            return None;
+        }
+        None => {}
+    }
+    let rest = match after_prefix(line, b"save ") {
+        Some(rest) => rest,
+        None => return None,
+    };
+    let i = space_at(rest.as_slice());
+    if i >= rest.len() {
+        return None;
+    }
+    let (name, tail) = rest.as_slice().split_at(i);
+    if !names::name_ok(name) {
+        return None;
+    }
+    let text = files::copy(tail.split_at(1).1);
+    Some(Named::SaveAs(files::copy(name), text))
+}
+
+/// `prefix`, `name`, then LF.
+#[total]
+fn line_of(prefix: &[u8], name: &[u8]) -> Vec<u8>
+    ensures { result ≡ prefix.now ++ (name.now ++ [ 10 ]) }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(prefix);
+    out.extend_from_bytes(name);
+    out.push(10);
+    out
+}
+
+/// Makes `dir` the root directory, as `files::set_dir` does but in the shell's own loop: `put` its
+/// encoding, then, if that let the shell go on and the store holds it, `set-root` to its hash. The
+/// answer is the status of the command that stopped the shell, if one did, and whether the root is
+/// now the directory's hash (`specs.Sets`).
+fn set_named(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    display: &mut Option<Display>,
+    dir: &Dir,
+) -> (Option<u8>, bool)
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io {
+        specs.Sets disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 dir.now io.old io.new result.0 result.1 journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
+{
+    let bytes = dir.print();
+    let dh = sha256(bytes.as_slice());
+    match run_command(table, screen, disk_cap, disk, journal, display, Command::Put(files::copy(bytes.as_slice()))) {
+        Some(st) => return (Some(st), false),
+        None => {}
+    }
+    if !files::holds(journal.store(), &dh, bytes.as_slice()) {
+        return (None, false);
+    }
+    match run_command(table, screen, disk_cap, disk, journal, display, Command::SetRoot(dh)) {
+        Some(st) => return (Some(st), false),
+        None => {}
+    }
+    match journal.store().root() {
+        Some(r) => (None, files::same(&r, &dh)),
+        None => (None, false),
+    }
+}
+
+/// Saves `text` as `name` from the directory `dir`, as `files::save` does but in the shell's own
+/// loop: `put` the text; if that let the shell go on and the store holds it, bind the name to its
+/// hash and make that directory the root (`set_named`). The answer is as `set_named`'s
+/// (`specs.Saves`).
+fn save_named(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    display: &mut Option<Display>,
+    dir: Dir,
+    name: &[u8],
+    text: &[u8],
+) -> (Option<u8>, bool)
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io {
+        specs.Saves disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 name.now text.now dir io.old io.new result.0 result.1
+          journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
+{
+    let h = sha256(text);
+    match run_command(table, screen, disk_cap, disk, journal, display, Command::Put(files::copy(text))) {
+        Some(st) => return (Some(st), false),
+        None => {}
+    }
+    if !files::holds(journal.store(), &h, text) {
+        return (None, false);
+    }
+    let mut dir = dir;
+    if !dir.bind(name, h) {
+        return (None, false);
+    }
+    set_named(table, screen, disk_cap, disk, journal, display, &dir)
+}
+
+/// After a save or an `rm`: the status of a command that stopped the shell, if one did; otherwise
+/// `good` printed if `ok`, else `bad` (`specs.Ends`).
+fn finish(
+    table: &Table,
+    screen: &Cap,
+    display: &mut Option<Display>,
+    stop: Option<u8>,
+    ok: bool,
+    good: &[u8],
+    bad: &[u8],
+) -> Option<u8>
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io { specs.Ends (specs.fb_of display.old) good.now bad.now stop ok io.old io.new result }
+{
+    match stop {
+        Some(st) => return Some(st),
+        None => {}
+    }
+    if ok {
+        if !say(table, screen, display, good) {
+            return Some(2);
+        }
+        return None;
+    }
+    if !say(table, screen, display, bad) {
+        return Some(2);
+    }
+    None
+}
+
+/// Runs a command over names (`specs.Did`). `Some(status)` ends the shell.
+fn run_named(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    display: &mut Option<Display>,
+    cmd: Named,
+) -> Option<u8>
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io {
+        specs.Did disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
+{
+    match cmd {
+        Named::Ls => {
+            let text = files::ls_text(journal.store());
+            if !say(table, screen, display, text.as_slice()) {
+                return Some(2);
+            }
+            return None;
+        }
+        Named::Cat(name) => {
+            let text = files::cat_text(journal.store(), name.as_slice());
+            if !say(table, screen, display, text.as_slice()) {
+                return Some(2);
+            }
+            return None;
+        }
+        Named::SaveAs(name, text) => {
+            let dir = files::current_dir(journal.store());
+            let done = save_named(table, screen, disk_cap, disk, journal, display, dir, name.as_slice(), text.as_slice());
+            let good = line_of(b"saved ", name.as_slice());
+            return finish(table, screen, display, done.0, done.1, good.as_slice(), b"error: the save failed\n");
+        }
+        Named::Rm(name) => {
+            let mut dir = files::current_dir(journal.store());
+            match dir.lookup(name.as_slice()) {
+                Some(_) => {}
+                None => {
+                    if !say(table, screen, display, b"not found\n") {
+                        return Some(2);
+                    }
+                    return None;
+                }
+            }
+            dir.unbind(name.as_slice());
+            let done = set_named(table, screen, disk_cap, disk, journal, display, &dir);
+            let good = line_of(b"removed ", name.as_slice());
+            return finish(table, screen, display, done.0, done.1, good.as_slice(), b"error: the change failed\n");
+        }
+    }
+}
+
 /// Runs one finished line. `Some(status)` ends the shell.
 fn handle_line(
     table: &Table,
@@ -475,6 +738,10 @@ fn handle_line(
         × (journal.new.2 ≡ journal.old.2)
     }
 {
+    match named(line) {
+        Some(cmd) => return run_named(table, screen, disk_cap, disk, journal, display, cmd),
+        None => {}
+    }
     match parse(line) {
         Ok(cmd) => run_command(table, screen, disk_cap, disk, journal, display, cmd),
         Err(error) => {

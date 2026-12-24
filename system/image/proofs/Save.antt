@@ -1,0 +1,459 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Save ⦃this_target : ThisTarget⦄ where
+
+-- A save on the disk (wave 11): the theorems `sets-disk` and `saves-disk`, which carry the
+-- modelled disk through the calls of making a directory the root (`Sets`) and of a whole save
+-- (`Saves`, `specs/Save.antt`), and `save-boots`, what a boot finds at any disk on the way.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌&&◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.store.specs.Log use State, put, set_root, lookup
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.names.specs.Names use Dir, print, dir_ok, name_ok
+from Rattle.shell.types use Command, Put, SetRoot
+from Rattle.shell.specs.Exec use next_state
+from Rattle.image.specs.Disk use Fits, OnDisk, appended, recover
+from Rattle.image.specs.Io use Ran
+from Rattle.image.specs.Files use saved_dir, save_store, dir_store, open_file, root_dir, dir_at, file_in, object_at, parsed, NoClash
+from Rattle.image.specs.Save use Every, Carries, BeforeOrAfter, DirStage, DirBoot, Sets, SaveStage, SaveBoot, Saves, Kept
+from Rattle.image.crate.proofs.Disk use on_disk-recovers, on_disk-keep
+from Rattle.image.crate.proofs.Crash use ran-every, carries-join, carries-map, carries-final, carries-none
+from Rattle.image.crate.proofs.Host use ran-state
+from Rattle.image.crate.proofs.Files use put-held, put-keeps, put-root, open-save
+from Rattle.image.specs.Authority use permits, WRITE, DISK
+from Rattle.image.crate.needs use files-set_dir-returns-goal, files-set_dir-returns-in-Some-2-goal, files-save-returns-goal
+
+-- ---- Pinning the store after a command by reading it back
+
+-- A `put` whose object the store then holds leaves `put s t`, whichever of the two `ran-state` says.
+pub pin-put : (s s1 : State) (t : List ℕ) → (s1 ≡ s) ⊎ (s1 ≡ put s t) → lookup s1.0 (sha256 t) ≡ Some t
+    → s1 ≡ put s t
+pin-put s s1 t (inl same) held =
+    let h0 : lookup s.0 (sha256 t) ≡ Some t = subst (λ q. lookup q.0 (sha256 t) ≡ Some t) same held in
+    same ∙ sym (put-held s t h0)
+pin-put s s1 t (inr done) held = done
+
+-- Setting the root to the hash it has changes nothing.
+pub root-same : (s : State) (h : List ℕ) → s.1 ≡ Some h → set_root s h ≡ s
+root-same s h e = ap (λ r. (s.0, r)) (sym e)
+
+-- A `set-root` after which the root is the hash leaves `set_root s h`.
+pub pin-root : (s s1 : State) (h : List ℕ) → (s1 ≡ s) ⊎ (s1 ≡ set_root s h) → s1.1 ≡ Some h → s1 ≡ set_root s h
+pin-root s s1 h (inl same) r =
+    let r0 : s.1 ≡ Some h = subst (λ q. q.1 ≡ Some h) same r in
+    same ∙ sym (root-same s h r0)
+pin-root s s1 h (inr done) r = done
+
+-- ---- Making a directory the root, on the disk
+
+-- The disks while the directory's `put` runs.
+pub put-dir-boot : (n : ℕ) (s : State) (e : ℕ) (nd : Dir) (x : List ℕ)
+    → BeforeOrAfter n s e (Put (print nd)) x → DirBoot s nd n x
+put-dir-boot n s e nd x (lx, inl o) = (lx, s, e, o, inl refl)
+put-dir-boot n s e nd x (lx, inr o) = (lx, put s (print nd), _, o, inr (inl refl))
+
+-- The disks while the `set-root` runs, from the store with the directory put.
+pub root-dir-boot : (n m : ℕ) (s s1 : State) (e1 : ℕ) (nd : Dir) → m ≡ n → s1 ≡ put s (print nd) → (x : List ℕ)
+    → BeforeOrAfter m s1 e1 (SetRoot (sha256 (print nd))) x → DirBoot s nd n x
+root-dir-boot n m s s1 e1 nd mn pin x (lx, inl o) =
+    (lx ∙ mn, s1, e1, o, inr (inl pin))
+root-dir-boot n m s s1 e1 nd mn pin x (lx, inr o) =
+    (lx ∙ mn, set_root s1 (sha256 (print nd)), _, o, inr (inr (ap (λ q. set_root q (sha256 (print nd))) pin)))
+
+-- If `Sets` answered true, the store after is `dir_store s nd` (what `set_dir`'s clause `set` says).
+pub sets-store : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (nd : Dir) (before after : List Exchange)
+    (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → Sets f v w s e size nd before after stop ok s' e' → ok ≡ true → s' ≡ dir_store s nd
+sets-store f v w s e size nd before after stop ok s' e' (inl (_, _, _, _, nok)) ty = absurd (cc only (sym nok ∙ ty))
+sets-store f v w s e size nd before after stop ok s' e' (inr (m, s1, e1, r, fits1, ran1, held, fits2, ran2, st, okc)) ty =
+    let h = sha256 (print nd) in
+    let pin : s1 ≡ put s (print nd) = pin-put s s1 (print nd) (ran-state f v w s e size (Put (print nd)) before m None s1 e1 ran1) held in
+    let (rn, rt) = okc ty in
+    pin-root s1 s' h (ran-state f v w s1 e1 size (SetRoot h) m after r s' e' ran2) rt ∙ ap (λ q. set_root q h) pin
+
+-- The calls of `Sets`, from a disk that holds the journal: every disk on the way has the same length
+-- and holds the store before, the directory put, or the directory made the root (`DirBoot`); the
+-- last one holds the journal after, unless a command stopped with status 3 (a failed commit, after
+-- which the image exits); and if the answer is true, the store after is `dir_store s nd`.
+pub sets-disk : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (nd : Dir) (before after : List Exchange)
+    (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ) (dk : List ℕ)
+    → Sets f v w s e size nd before after stop ok s' e' → length dk ≡ size → OnDisk dk s e
+    → (dk' : List ℕ) × Carries f (DirBoot s nd (length dk)) dk before after dk'
+      × (OnDisk dk' s' e' ⊎ (stop ≡ Some 3)) × (ok ≡ true → s' ≡ dir_store s nd)
+sets-disk f v w s e size nd before after stop ok s' e' dk (inl (r, fits, ran, st, nok)) len on =
+    let (dk', cs, out) = ran-every f v w s e size (Put (print nd)) before after r s' e' dk ran len on fits in
+    (dk', carries-map f _ _ (put-dir-boot (length dk) s e nd) before after dk dk' cs,
+      elim out [ inl o ↦ inl o | inr (r3, _) ↦ inr (st ∙ r3) ],
+      λ ty. absurd (cc only (sym nok ∙ ty)))
+sets-disk f v w s e size nd before after stop ok s' e' dk (inr (m, s1, e1, r, fits1, ran1, held, fits2, ran2, st, okc)) len on =
+    let h = sha256 (print nd) in
+    let (d1, c1, out1) = ran-every f v w s e size (Put (print nd)) before m None s1 e1 dk ran1 len on fits1 in
+    let on1 : OnDisk d1 s1 e1 = elim out1 [ inl o ↦ o | inr (r3, _) ↦ absurd (cc only (r3)) ] in
+    let pin : s1 ≡ put s (print nd) = pin-put s s1 (print nd) (ran-state f v w s e size (Put (print nd)) before m None s1 e1 ran1) held in
+    let l1 : length d1 ≡ length dk = (carries-final f _ before m dk d1 c1).0 in
+    let (d2, c2, out2) = ran-every f v w s1 e1 size (SetRoot h) m after r s' e' d1 ran2 (l1 ∙ len) on1 fits2 in
+    (d2, carries-join (carries-map f _ _ (put-dir-boot (length dk) s e nd) before m dk d1 c1)
+        (carries-map f _ _ (root-dir-boot (length dk) (length d1) s s1 e1 nd l1 pin) m after d1 d2 c2),
+      elim out2 [ inl o ↦ inl o | inr (r3, _) ↦ inr (st ∙ r3) ],
+      sets-store f v w s e size nd before after stop ok s' e' (inr (m, s1, e1, r, fits1, ran1, held, fits2, ran2, st, okc)))
+
+-- ---- A save, on the disk
+
+-- The disks while the text's `put` runs.
+pub put-text-boot : (n : ℕ) (s : State) (e : ℕ) (name text : List ℕ) (d : Dir) (x : List ℕ)
+    → BeforeOrAfter n s e (Put text) x → SaveBoot s name text d n x
+put-text-boot n s e name text d x (lx, inl o) = (lx, s, e, o, inl refl)
+put-text-boot n s e name text d x (lx, inr o) = (lx, put s text, _, o, inr (inl refl))
+
+-- The disks while the new directory is made the root, from the store with the text put.
+pub dir-save-boot : (n : ℕ) (s : State) (name text : List ℕ) (d : Dir) (x : List ℕ)
+    → DirBoot (put s text) (saved_dir d name text) n x → SaveBoot s name text d n x
+dir-save-boot n s name text d x (lx, s2, e2, o, inl same) = (lx, s2, e2, o, inr (inl same))
+dir-save-boot n s name text d x (lx, s2, e2, o, inr (inl same)) = (lx, s2, e2, o, inr (inr (inl same)))
+dir-save-boot n s name text d x (lx, s2, e2, o, inr (inr same)) = (lx, s2, e2, o, inr (inr (inr same)))
+
+-- If `Saves` answered true, the store after is `save_store s name text d` (`save`'s clause `saved`).
+pub saves-store : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (name text : List ℕ) (d : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → Saves f v w s e size name text d before after stop ok s' e' → ok ≡ true → s' ≡ save_store s name text d
+saves-store f v w s e size name text d before after stop ok s' e' (inl (_, _, _, _, nok)) ty = absurd (cc only (sym nok ∙ ty))
+saves-store f v w s e size name text d before after stop ok s' e' (inr (m, s1, e1, fits1, ran1, held, rest)) ty =
+    let pin : s1 ≡ put s text = pin-put s s1 text (ran-state f v w s e size (Put text) before m None s1 e1 ran1) held in
+    elim rest [
+      | inl (_, _, _, _, _, nok) ↦ absurd (cc only (sym nok ∙ ty))
+      | inr sets ↦
+          sets-store f v w s1 e1 size (saved_dir d name text) m after stop ok s' e' sets ty
+          ∙ ap (λ q. dir_store q (saved_dir d name text)) pin
+    ]
+
+-- The save as one theorem on the disk: from any disk that holds the journal `(s, e)` and has the
+-- journal's size, the calls of a save take it, one call at a time, through disks that all have its
+-- length and each hold one of the four stores of `SaveStage` (`SaveBoot`); the last one holds the
+-- journal after (unless a command stopped with status 3, a failed commit after which the image
+-- exits; even then it is one of the four); and if the save answered true, the store after is
+-- `save_store s name text d`, so the last disk holds it.
+pub saves-disk : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (name text : List ℕ) (d : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ) (dk : List ℕ)
+    → Saves f v w s e size name text d before after stop ok s' e' → length dk ≡ size → OnDisk dk s e
+    → (dk' : List ℕ) × Carries f (SaveBoot s name text d (length dk)) dk before after dk'
+      × (OnDisk dk' s' e' ⊎ (stop ≡ Some 3)) × (ok ≡ true → s' ≡ save_store s name text d)
+saves-disk f v w s e size name text d before after stop ok s' e' dk (inl (r, fits, ran, st, nok)) len on =
+    let (dk', cs, out) = ran-every f v w s e size (Put text) before after r s' e' dk ran len on fits in
+    (dk', carries-map f _ _ (put-text-boot (length dk) s e name text d) before after dk dk' cs,
+      elim out [ inl o ↦ inl o | inr (r3, _) ↦ inr (st ∙ r3) ],
+      λ ty. absurd (cc only (sym nok ∙ ty)))
+saves-disk f v w s e size name text d before after stop ok s' e' dk (inr (m, s1, e1, fits1, ran1, held, rest)) len on =
+    let (d1, c1, out1) = ran-every f v w s e size (Put text) before m None s1 e1 dk ran1 len on fits1 in
+    let on1 : OnDisk d1 s1 e1 = elim out1 [ inl o ↦ o | inr (r3, _) ↦ absurd (cc only (r3)) ] in
+    let pin : s1 ≡ put s text = pin-put s s1 text (ran-state f v w s e size (Put text) before m None s1 e1 ran1) held in
+    let l1 : length d1 ≡ length dk = (carries-final f _ before m dk d1 c1).0 in
+    let first = carries-map f _ _ (put-text-boot (length dk) s e name text d) before m dk d1 c1 in
+    elim rest [
+      | inl (_, same, ss, ee, st, nok) ↦
+          (d1, carries-join first (carries-none f _ m after d1 same (carries-final f _ before m dk d1 first)),
+            inl (rw (ss, ee) on1), λ ty. absurd (cc only (sym nok ∙ ty)))
+      | inr sets ↦
+          let nd = saved_dir d name text in
+          let sets2 : Sets f v w (put s text) e1 size nd m after stop ok s' e' =
+              subst (λ q. Sets f v w q e1 size nd m after stop ok s' e') pin sets in
+          let on2 : OnDisk d1 (put s text) e1 = subst (λ q. OnDisk d1 q e1) pin on1 in
+          let (d2, c2, out2, okd) = sets-disk f v w (put s text) e1 size nd m after stop ok s' e' d1 sets2 (l1 ∙ len) on2 in
+          let c2' : Carries f (SaveBoot s name text d (length dk)) d1 m after d2 =
+              carries-map f _ _ (λ x b. dir-save-boot (length dk) s name text d x (subst (λ k. DirBoot (put s text) nd k x) l1 b))
+                m after d1 d2 c2 in
+          (d2, carries-join first c2', out2,
+            saves-store f v w s e size name text d before after stop ok s' e' (inr (m, s1, e1, fits1, ran1, held, inr sets)))
+    ]
+
+
+-- A save that answered true stopped nothing.
+pub sets-ok-stop : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (nd : Dir) (before after : List Exchange)
+    (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → Sets f v w s e size nd before after stop ok s' e' → ok ≡ true → stop ≡ None
+sets-ok-stop f v w s e size nd before after stop ok s' e' (inl (_, _, _, _, nok)) ty = absurd (cc only (sym nok ∙ ty))
+sets-ok-stop f v w s e size nd before after stop ok s' e' (inr (_, _, _, _, _, _, _, _, _, st, okc)) ty = st ∙ (okc ty).0
+
+pub saves-ok-stop : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (name text : List ℕ) (d : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → Saves f v w s e size name text d before after stop ok s' e' → ok ≡ true → stop ≡ None
+saves-ok-stop f v w s e size name text d before after stop ok s' e' (inl (_, _, _, _, nok)) ty = absurd (cc only (sym nok ∙ ty))
+saves-ok-stop f v w s e size name text d before after stop ok s' e' (inr (m, s1, e1, _, _, _, rest)) ty =
+    elim rest [
+      | inl (_, _, _, _, _, nok) ↦ absurd (cc only (sym nok ∙ ty))
+      | inr sets ↦ sets-ok-stop f v w s1 e1 size (saved_dir d name text) m after stop ok s' e' sets ty
+    ]
+
+-- The save on the disk, in the words of the interface: from any disk `dk` of the journal's size
+-- that holds the journal before the save, the save's calls (`files::save`'s clause `io`, or
+-- `run_named`'s `Did` for `save NAME TEXT`) take it to a disk `dk'` of the same length; every disk
+-- on the way, the first and the last included, holds one of the four stores of `SaveStage` (and
+-- `save-boots` says what a boot finds there, also after a torn write); if the save answered true,
+-- `dk'` holds the journal of the final store, `save_store s name text d`; otherwise it holds the
+-- journal after, or a command stopped the shell with status 3.
+pub save-disk : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (name text : List ℕ) (d : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ) (dk : List ℕ)
+    → Saves f v w s e size name text d before after stop ok s' e' → length dk ≡ size → OnDisk dk s e
+    → (dk' : List ℕ) × Carries f (SaveBoot s name text d (length dk)) dk before after dk' × (length dk' ≡ length dk)
+      × (ok ≡ true → (s' ≡ save_store s name text d) × OnDisk dk' (save_store s name text d) e')
+      × (OnDisk dk' s' e' ⊎ (stop ≡ Some 3))
+save-disk f v w s e size name text d before after stop ok s' e' dk sv len on =
+    let (dk', cs, out, okd) = saves-disk f v w s e size name text d before after stop ok s' e' dk sv len on in
+    (dk', cs, (carries-final f _ before after dk dk' cs).0,
+      λ ty.
+        let same = okd ty in
+        let o : OnDisk dk' s' e' =
+            elim out [
+              | inl o ↦ o
+              | inr s3 ↦ absurd (cc only (sym (saves-ok-stop f v w s e size name text d before after stop ok s' e' sv ty) ∙ s3))
+            ] in
+        (same, subst (λ q. OnDisk dk' q e') same o),
+      out)
+
+-- ---- What a boot finds at any of those disks
+
+pub kept-refl : (s : State) → Kept s s
+kept-refl s = λ h o e. e
+
+pub kept-put : (s s' : State) (t : List ℕ) → Kept s s' → Kept s (put s' t)
+kept-put s s' t k = λ h o e. put-keeps s' t h o (k h o e)
+
+-- Every object a save started from is still stored, at every stage.
+pub stage-kept : (s : State) (name text : List ℕ) (d : Dir) (s' : State) → SaveStage s name text d s' → Kept s s'
+stage-kept s name text d s' (inl same) = subst (λ q. Kept s q) (sym same) (kept-refl s)
+stage-kept s name text d s' (inr (inl same)) = subst (λ q. Kept s q) (sym same) (kept-put s s text (kept-refl s))
+stage-kept s name text d s' (inr (inr (inl same))) =
+    subst (λ q. Kept s q) (sym same) (kept-put s (put s text) (print (saved_dir d name text)) (kept-put s s text (kept-refl s)))
+stage-kept s name text d s' (inr (inr (inr same))) =
+    subst (λ q. Kept s q) (sym same) (kept-put s (put s text) (print (saved_dir d name text)) (kept-put s s text (kept-refl s)))
+
+-- With the objects kept and the same root, every file opens as before.
+pub kept-parsed : (o o2 : Option (List ℕ)) (dd : Dir) → ((v : List ℕ) → o ≡ Some v → o2 ≡ Some v)
+    → parsed o ≡ Some dd → parsed o2 ≡ Some dd
+kept-parsed None o2 dd k e = absurd (cc only (e))
+kept-parsed (Some b) o2 dd k e = rw (k b refl) e
+
+pub kept-dir : (s s' : State) (r : Option (List ℕ)) (dd : Dir) → Kept s s' → dir_at s.0 r ≡ Some dd → dir_at s'.0 r ≡ Some dd
+kept-dir s s' None dd k e = e
+kept-dir s s' (Some r) dd k e = kept-parsed (lookup s.0 r) (lookup s'.0 r) dd (λ v l. k r v l) e
+
+pub kept-object : (s s' : State) (h : Option (List ℕ)) (x : List ℕ) → Kept s s' → object_at s.0 h ≡ Some x
+    → object_at s'.0 h ≡ Some x
+kept-object s s' None x k e = e
+kept-object s s' (Some h) x k e = k h x e
+
+pub kept-file : (s s' : State) (od od2 : Option Dir) (nm x : List ℕ) → Kept s s'
+    → ((dd : Dir) → od ≡ Some dd → od2 ≡ Some dd) → file_in s.0 od nm ≡ Some x → file_in s'.0 od2 nm ≡ Some x
+kept-file s s' None od2 nm x k same e = absurd (cc only (e))
+kept-file s s' (Some dd) od2 nm x k same e = rw (same dd refl) (kept-object s s' _ x k e)
+
+pub kept-opens : (s s' : State) → Kept s s' → s'.1 ≡ s.1 → (nm x : List ℕ) → open_file s nm ≡ Some x
+    → open_file s' nm ≡ Some x
+kept-opens s s' k r nm x e =
+    kept-file s s' (root_dir s) (root_dir s') nm x k
+      (λ dd rd. subst (λ q. dir_at s'.0 q ≡ Some dd) (sym r) (kept-dir s s' s.1 dd k rd)) e
+
+-- The root at each stage: the old one for the first three (a `put` keeps the root), the new
+-- directory's hash after the whole save.
+pub stage-root : (s : State) (name text : List ℕ) (d : Dir) (s' : State) → SaveStage s name text d s'
+    → (s'.1 ≡ s.1) ⊎ ((s'.1 ≡ Some (sha256 (print (saved_dir d name text)))) × (s' ≡ save_store s name text d))
+stage-root s name text d s' (inl same) = inl (ap (λ q. q.1) same)
+stage-root s name text d s' (inr (inl same)) = inl (ap (λ q. q.1) same ∙ put-root s text)
+stage-root s name text d s' (inr (inr (inl same))) =
+    inl (ap (λ q. q.1) same ∙ put-root (put s text) (print (saved_dir d name text)) ∙ put-root s text)
+stage-root s name text d s' (inr (inr (inr same))) = inr (ap (λ q. q.1) same, same)
+
+-- What a boot finds at any disk a save passes through (`SaveBoot`), and at any disk that agrees
+-- with it up to and including the byte after its log (a write torn anywhere after the log's end,
+-- as a body write that did not complete leaves it): the store `s'` of one of the four stages, in
+-- which every object of the store before is still stored under its hash (so the old texts and
+-- directories still open by their hashes); whose root is the old one, with every file opening as
+-- it did, or the new directory's hash after the whole save, which opens `name` as `text` (given
+-- that no other object has the text's or the new directory's hash, as a hypothesis).
+pub save-boots : (s : State) (name text : List ℕ) (d : Dir) (n : ℕ) (x : List ℕ) → SaveBoot s name text d n x
+    → (s' : State) × (e' : ℕ) × (recover x ≡ s')
+      × ((x' : List ℕ) → e' < length x → take (e' + 1) x' ≡ take (e' + 1) x → recover x' ≡ s')
+      × Kept s s'
+      × (((s'.1 ≡ s.1) × ((nm o : List ℕ) → open_file s nm ≡ Some o → open_file s' nm ≡ Some o))
+        ⊎ ((s'.1 ≡ Some (sha256 (print (saved_dir d name text))))
+          × (dir_ok d ≡ true → name_ok name ≡ true → length (sha256 text) ≡ 32 → NoClash s text
+             → NoClash (put s text) (print (saved_dir d name text)) → open_file s' name ≡ Some text)))
+save-boots s name text d n x (lx, s', e', on, stage) =
+    let k = stage-kept s name text d s' stage in
+    (s', e', on_disk-recovers x s' e' on,
+      λ x' room agree. on_disk-recovers x' s' e' (on_disk-keep x x' s' e' on room agree),
+      k,
+      elim (stage-root s name text d s' stage) [
+        | inl r ↦ inl (r, kept-opens s s' k r)
+        | inr (r, same) ↦ inr (r, λ ok nk hl nc1 nc2. rw same (open-save s name text d ok nk hl nc1 nc2))
+      ])
+
+-- The same for making a directory the root (`rm NAME`, `set_dir`): every object kept, and the old
+-- root with every file as it was, or the new directory's hash after both commands.
+pub dir-stage-kept : (s : State) (nd : Dir) (s' : State) → DirStage s nd s' → Kept s s'
+dir-stage-kept s nd s' (inl same) = subst (λ q. Kept s q) (sym same) (kept-refl s)
+dir-stage-kept s nd s' (inr (inl same)) = subst (λ q. Kept s q) (sym same) (kept-put s s (print nd) (kept-refl s))
+dir-stage-kept s nd s' (inr (inr same)) = subst (λ q. Kept s q) (sym same) (kept-put s s (print nd) (kept-refl s))
+
+pub dir-stage-root : (s : State) (nd : Dir) (s' : State) → DirStage s nd s'
+    → (s'.1 ≡ s.1) ⊎ ((s'.1 ≡ Some (sha256 (print nd))) × (s' ≡ dir_store s nd))
+dir-stage-root s nd s' (inl same) = inl (ap (λ q. q.1) same)
+dir-stage-root s nd s' (inr (inl same)) = inl (ap (λ q. q.1) same ∙ put-root s (print nd))
+dir-stage-root s nd s' (inr (inr same)) = inr (ap (λ q. q.1) same, same)
+
+pub dir-boots : (s : State) (nd : Dir) (n : ℕ) (x : List ℕ) → DirBoot s nd n x
+    → (s' : State) × (e' : ℕ) × (recover x ≡ s')
+      × ((x' : List ℕ) → e' < length x → take (e' + 1) x' ≡ take (e' + 1) x → recover x' ≡ s')
+      × Kept s s'
+      × (((s'.1 ≡ s.1) × ((nm o : List ℕ) → open_file s nm ≡ Some o → open_file s' nm ≡ Some o))
+        ⊎ ((s'.1 ≡ Some (sha256 (print nd))) × (s' ≡ dir_store s nd)))
+dir-boots s nd n x (lx, s', e', on, stage) =
+    let k = dir-stage-kept s nd s' stage in
+    (s', e', on_disk-recovers x s' e' on,
+      λ x' room agree. on_disk-recovers x' s' e' (on_disk-keep x x' s' e' on room agree),
+      k,
+      elim (dir-stage-root s nd s' stage) [
+        | inl r ↦ inl (r, kept-opens s s' k r)
+        | inr rs ↦ inr rs
+      ])
+
+-- ---- The code: `files::set_dir` and `files::save`
+
+-- `Sets`'s second case from the facts at a return of `set_dir`: the two commands' `Ran`s, the
+-- first of which let the shell go on and left the encoding stored; the second command's disk,
+-- write right and size are the first's (`Shell::command` keeps them).
+pub sets-pair : (f f2 : ℕ) (v : Option ℕ) (w w2 : Bool) (s : State) (e size size2 : ℕ) (nd : Dir) (t1 h : List ℕ)
+    (before m after : List Exchange) (r1 : Option ℕ) (s1 : State) (e1 : ℕ) (r : Option ℕ) (s' : State) (e' : ℕ) (ok : Bool)
+    → t1 ≡ print nd → Fits (Put t1) → Ran f v w s e size (Put t1) before m r1 s1 e1 → r1 ≡ None
+    → lookup s1.0 (sha256 (print nd)) ≡ Some (print nd)
+    → h ≡ sha256 (print nd) → Fits (SetRoot h) → Ran f2 v w2 s1 e1 size2 (SetRoot h) m after r s' e'
+    → f2 ≡ f → w2 ≡ w → size2 ≡ size
+    → (ok ≡ true → (r ≡ None) × (s'.1 ≡ Some h))
+    → Sets f v w s e size nd before after r ok s' e'
+sets-pair f f2 v w w2 s e size size2 nd t1 h before m after r1 s1 e1 r s' e' ok
+    tp fits1 ran1 rn held hp fits2 ran2 ff ww zz okc =
+    let fits1' : Fits (Put (print nd)) = subst (λ q. Fits (Put q)) tp fits1 in
+    let ran1' : Ran f v w s e size (Put (print nd)) before m None s1 e1 =
+        subst (λ q. Ran f v w s e size (Put q) before m None s1 e1) tp
+          (subst (λ q. Ran f v w s e size (Put t1) before m q s1 e1) rn ran1) in
+    let fits2' : Fits (SetRoot (sha256 (print nd))) = subst (λ q. Fits (SetRoot q)) hp fits2 in
+    let ran2' : Ran f v w s1 e1 size (SetRoot (sha256 (print nd))) m after r s' e' =
+        subst (λ q. Ran f v w s1 e1 size (SetRoot q) m after r s' e') hp
+          (subst (λ q. Ran f v w s1 e1 q (SetRoot h) m after r s' e') zz
+            (subst (λ q. Ran f v q s1 e1 size2 (SetRoot h) m after r s' e') ww
+              (subst (λ q. Ran q v w2 s1 e1 size2 (SetRoot h) m after r s' e') ff ran2))) in
+    inr (m, s1, e1, r, fits1', ran1', held, fits2', ran2', refl,
+      λ ty. let (a, b) = okc ty in (a, b ∙ ap Some hp))
+
+-- The permission to write is the same after a command that keeps the table and the capability.
+pub same-permits : {A B : Type 0} (t t2 : A) (c c2 : B) (P : A → B → Bool) → t2 ≡ t → c2 ≡ c → P t2 c2 ≡ P t c
+same-permits t t2 c c2 P tt2 cc2 = ap (λ x. P x c2) tt2 ∙ ap (λ y. P t y) cc2
+
+
+-- `Sets` moved along equal disks, rights, sizes and directories.
+pub sets-move : (f f2 : ℕ) (v : Option ℕ) (w w2 : Bool) (s : State) (e size size2 : ℕ) (nd nd2 : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → f2 ≡ f → w2 ≡ w → size2 ≡ size → nd2 ≡ nd
+    → Sets f2 v w2 s e size2 nd2 before after stop ok s' e' → Sets f v w s e size nd before after stop ok s' e'
+sets-move f f2 v w w2 s e size size2 nd nd2 before after stop ok s' e' ff ww zz nn st =
+    subst (λ q. Sets f v w s e size q before after stop ok s' e') nn
+      (subst (λ q. Sets f v w s e q nd2 before after stop ok s' e') zz
+        (subst (λ q. Sets f v q s e size2 nd2 before after stop ok s' e') ww
+          (subst (λ q. Sets q v w2 s e size2 nd2 before after stop ok s' e') ff st)))
+
+pub files-set_dir-returns {𝓁} : files-set_dir-returns-goal {𝓁}
+files-set_dir-returns known =
+    let a = known.args in
+    let c1 = known.command.ensures.io in
+    let c2 = known.command-2.ensures.io in
+    let b2 = known.borrow-command-2.new in
+    let pb = known.print-bytes.ensures.value in
+    let t1 = known.copy.ensures.value ∙ known.as_slice-2.ensures.value ∙ pb in
+    let hh = known.sha256-dh.ensures.value ∙ ap sha256 (known.as_slice.ensures.value ∙ pb) in
+    let ob = known.as_slice-3.ensures.value ∙ pb in
+    let held = rw (known.store.ensures.value, hh, ob) at (known.holds.ensures.value known.if-not-holds.is) in
+    let ww = same-permits a.shell.old.table b2.table a.shell.old.shell_disk b2.shell_disk (λ x y. permits x y WRITE DISK) c1.3 c1.4 in
+    let okc : known.match-root.value ≡ true
+        → (known.command-2.result ≡ None) × (known.borrow-command-4.new.journal.0.1 ≡ Some known.sha256-dh.result) = λ ty.
+        (known.in-None-command.is,
+          elim known.match-root.branch [
+            | inl way ↦
+                let st = way.same.ensures.value (sym way.value-is ∙ ty) in
+                sym (ap (λ q. q.1) known.store-2.ensures.value) ∙ sym known.root.ensures.value ∙ way.in-Some-root.is ∙ ap Some st
+            | inr way ↦ absurd (cc only (sym way.value-is ∙ ty))
+          ]) in
+    let sets = sets-pair a.shell.old.disk b2.disk None _ _ a.shell.old.journal.0 a.shell.old.journal.1 a.shell.old.journal.2 b2.journal.2
+        a.dir.now known.copy.result known.sha256-dh.result known.io.old known.command.io known.command-2.io known.command.result
+        b2.journal.0 b2.journal.1 known.command-2.result known.borrow-command-4.new.journal.0 known.borrow-command-4.new.journal.1
+        known.match-root.value t1 known.command.ensures.plain.fits c1.0 known.in-None.is held hh known.command-2.ensures.plain.fits c2.0
+        c1.2 ww c1.1 okc in
+    rw known.end-shell (record {
+      plain = record { set = sets-store a.shell.old.disk None (permits a.shell.old.table a.shell.old.shell_disk WRITE DISK)
+          a.shell.old.journal.0 a.shell.old.journal.1 a.shell.old.journal.2 a.dir.now known.io.old known.command-2.io
+          known.command-2.result known.match-root.value known.borrow-command-4.new.journal.0 known.borrow-command-4.new.journal.1 sets };
+      io = (known.command-2.result, sets, c2.1 ∙ c1.1, c2.2 ∙ c1.2, c2.3 ∙ c1.3, c2.4 ∙ c1.4) })
+
+pub files-set_dir-returns-in-Some-2 {𝓁} : files-set_dir-returns-in-Some-2-goal {𝓁}
+files-set_dir-returns-in-Some-2 known =
+    let a = known.args in
+    let c1 = known.command.ensures.io in
+    let c2 = known.command-2.ensures.io in
+    let b2 = known.borrow-command-2.new in
+    let pb = known.print-bytes.ensures.value in
+    let t1 = known.copy.ensures.value ∙ known.as_slice-2.ensures.value ∙ pb in
+    let hh = known.sha256-dh.ensures.value ∙ ap sha256 (known.as_slice.ensures.value ∙ pb) in
+    let ob = known.as_slice-3.ensures.value ∙ pb in
+    let held = rw (known.store.ensures.value, hh, ob) at (known.holds.ensures.value known.if-not-holds.is) in
+    let ww = same-permits a.shell.old.table b2.table a.shell.old.shell_disk b2.shell_disk (λ x y. permits x y WRITE DISK) c1.3 c1.4 in
+    let okc : false ≡ true
+        → (known.command-2.result ≡ None) × (known.borrow-command-4.new.journal.0.1 ≡ Some known.sha256-dh.result) =
+        λ ty. absurd (cc only (ty)) in
+    let sets = sets-pair a.shell.old.disk b2.disk None _ _ a.shell.old.journal.0 a.shell.old.journal.1 a.shell.old.journal.2 b2.journal.2
+        a.dir.now known.copy.result known.sha256-dh.result known.io.old known.command.io known.command-2.io known.command.result
+        b2.journal.0 b2.journal.1 known.command-2.result known.borrow-command-4.new.journal.0 known.borrow-command-4.new.journal.1
+        false t1 known.command.ensures.plain.fits c1.0 known.in-None.is held hh known.command-2.ensures.plain.fits c2.0
+        c1.2 ww c1.1 okc in
+    rw known.end-shell (record {
+      plain = record { set = λ ty. absurd (cc only (ty)) };
+      io = (known.command-2.result, sets, c2.1 ∙ c1.1, c2.2 ∙ c1.2, c2.3 ∙ c1.3, c2.4 ∙ c1.4) })
+
+-- `Saves`'s second case from the facts at the last return of `save`.
+pub saves-pair : (f f2 : ℕ) (v : Option ℕ) (w w2 : Bool) (s : State) (e size size2 : ℕ) (name text : List ℕ) (d : Dir)
+    (t1 : List ℕ) (nd2 : Dir) (before m after : List Exchange) (r1 : Option ℕ) (s1 : State) (e1 : ℕ)
+    (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → t1 ≡ text → Fits (Put t1) → Ran f v w s e size (Put t1) before m r1 s1 e1 → r1 ≡ None
+    → lookup s1.0 (sha256 text) ≡ Some text
+    → f2 ≡ f → w2 ≡ w → size2 ≡ size → nd2 ≡ saved_dir d name text
+    → Sets f2 v w2 s1 e1 size2 nd2 m after stop ok s' e'
+    → Saves f v w s e size name text d before after stop ok s' e'
+saves-pair f f2 v w w2 s e size size2 name text d t1 nd2 before m after r1 s1 e1 stop ok s' e' tp fits1 ran1 rn held ff ww zz nn sets =
+    let fits1' : Fits (Put text) = subst (λ q. Fits (Put q)) tp fits1 in
+    let ran1' : Ran f v w s e size (Put text) before m None s1 e1 =
+        subst (λ q. Ran f v w s e size (Put q) before m None s1 e1) tp
+          (subst (λ q. Ran f v w s e size (Put t1) before m q s1 e1) rn ran1) in
+    inr (m, s1, e1, fits1', ran1', held,
+      inr (sets-move f f2 v w w2 s1 e1 size size2 (saved_dir d name text) nd2 m after stop ok s' e' ff ww zz nn sets))
+
+pub files-save-returns {𝓁} : files-save-returns-goal {𝓁}
+files-save-returns known =
+    let a = known.args in
+    let c1 = known.command.ensures.io in
+    let sd = known.set_dir.ensures.io in
+    let b2 = known.borrow-command-2.new in
+    let held = rw (known.store.ensures.value, known.sha256-h.ensures.value) at (known.holds.ensures.value known.if-not-holds.is) in
+    let nn = rw (known.if-not-bind.is, known.sha256-h.ensures.value) at known.bind.ensures.model in
+    let ww = same-permits a.shell.old.table b2.table a.shell.old.shell_disk b2.shell_disk (λ x y. permits x y WRITE DISK) c1.3 c1.4 in
+    let saves = saves-pair a.shell.old.disk b2.disk None _ _ a.shell.old.journal.0 a.shell.old.journal.1 a.shell.old.journal.2 b2.journal.2
+        a.name.now a.text.now a.dir.old known.copy.result known.borrow-bind.new known.io.old known.command.io known.set_dir.io
+        known.command.result b2.journal.0 b2.journal.1 sd.0 known.set_dir.result a.shell.new.journal.0 a.shell.new.journal.1
+        known.copy.ensures.value known.command.ensures.plain.fits c1.0 known.in-None.is held c1.2 ww c1.1 nn sd.1 in
+    record {
+      plain = record { saved = λ ty.
+          (saves-store a.shell.old.disk None (permits a.shell.old.table a.shell.old.shell_disk WRITE DISK)
+             a.shell.old.journal.0 a.shell.old.journal.1 a.shell.old.journal.2 a.name.now a.text.now a.dir.old known.io.old
+             known.set_dir.io sd.0 known.set_dir.result a.shell.new.journal.0 a.shell.new.journal.1 saves ty,
+           known.end-dir ∙ nn) };
+      io = (sd.0, saves, sd.2 ∙ c1.1, sd.3 ∙ c1.2, sd.4 ∙ c1.3, sd.5 ∙ c1.4) }
