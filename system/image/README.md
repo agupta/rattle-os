@@ -204,6 +204,77 @@ the same or none) is one with the screen `v`. `keeps-join` chains the screen's `
 and `Served` cover the new commands with no other change (the session specs moved from
 `specs/Io.antt` to `specs/Session.antt`, as they now name `Did`).
 
+## A store bigger than memory (wave 12, `lazy`): the plan
+
+Written before the code, as STAGE5 asks; the sections below say what was done. Until now `run`
+read the whole disk into memory and the journal kept every object (`store::Store`). Now the
+standalone shell (`main.rt`) keeps only an index, and reads an object from `/disk` when a command
+needs its bytes.
+
+**The model.** The abstract store `s : State` stays what every statement is about. It is no longer
+a value the program holds: it is described by the index in memory and the disk's bytes.
+
+- `store::Index` (new, `//store`): entries `(hash, offset, length)` in log order and the root; model
+  `Idx = List (List ℕ × ℕ × ℕ) × Option (List ℕ)`. `view d x : State` reads each entry's bytes,
+  `take length (drop offset d)`, off the disk `d`. `find` (lookup by hash), `add` (a `put`'s entry,
+  unless the hash is there), `set_root`. Lemmas: `lookup (view d x).0 h` is `find x h`'s bytes;
+  `view` of `add` is `put` of `view` when the entry's bytes are the object; `view` depends only on
+  the bytes below any `e` that every entry ends before (`InLog x e`).
+- The journal of the standalone shell becomes `Lazy` (`src/lazy.rt`), model `(x, e, size)`.
+  `Holds d j s = (view d x ≡ s) × OnDisk d s e × InLog x e × (length d ≡ size)`: the index
+  describes the journal on the disk. `OnDisk` keeps its meaning.
+- A device assumption for reads, beside `disk_step` for writes (`ReadsOk f d before after`): a
+  `pread64` on the disk that answered `n ≥ 0` received the `n` bytes at its offset of the disk as
+  the calls before it left it.
+
+**Contracts that change, and why.**
+
+- `run_command`, `set_named`, `save_named`, `run_named`, `handle_line`, `serve` (main.rt): their
+  `io` clause is the old one for every disk and store the index describes:
+  `(d : List ℕ) (s : State) → Holds d journal.old s → ReadsOk disk d io.old io.new → (s' : State) ×
+  OLD-SPEC … s … s' … × (status 3 ⊎ (d' : List ℕ) × Moves disk io.old io.new d d' × Holds d'
+  journal.new s')` (for `serve`, `Served` alone). Reason: the store is no longer a field of the
+  journal; the last part is what lets one command's clause feed the next one's.
+- `Ran`: case 3 (a command that appends nothing) said `Prints v (response s c)`; it becomes
+  `Answers f v s c`, which is that for every command but `get`, and for `get` reads of the disk
+  (`Reads f`, `pread64` calls on the disk), then the response, or a message if a read failed or the
+  bytes read don't hash to the asked hash. Reason: `get` now reads.
+- `Did`: `ls` and `cat` read first (the root directory, the file), then print the text or a
+  message; `save` and `rm` read the root directory first (a failed read: a message, nothing
+  changed). `Sets` / `Saves`: after the `put`, the check that the store holds the bytes reads them
+  back (`Reads`), and a failed check ends the save with `ok ≡ false`. Reason: those bytes are on
+  the disk now.
+- The kinds of call in the theorems about `Ran` gain `DiskRead f` (a `pread64` on the disk, which
+  `disk_step` leaves alone): `ran-read-only` (and `-console`), `ran-unchanged` (and `-no-screen`),
+  `ran-above` (and `-no-screen`). Reason: a `get` reads, in read-only mode too.
+- `Journal`'s contracts become `Lazy`'s: `plan` holds for `view d x` for every `d`; `commit` (not
+  for `get`) gives the new index and, from `Holds`, `Holds` after the step's writes.
+
+**Statements that stay as they were** (their proofs change only for the new cases): `OnDisk`,
+`Prefix`, `appended`, `BeforeOrAfter`, `Every`, `Carries`, `DirStage`/`DirBoot`,
+`SaveStage`/`SaveBoot`, `Kept`, `Handled`, `Serves`, `Served`, `ran-disk`, `ran-every`,
+`sets-disk`, `saves-disk`, `save-disk`, `save-boots`, `dir-boots`, `save-chain`, and the store's
+round trip and crash theorems.
+
+**Boot.** The disk's size from `lseek(disk, 0, SEEK_END)`; the log read one record at a time (its
+header, then the rest of it), each record checked as `recover` checks it (the put record has no hash
+in it, so the hash is computed from the bytes, and the checksum covers them), and only the index
+kept. Contract of the scan: under `ReadsOk`, `Holds d (x, e, size) (recover d)` for the disk `d`
+(after the repair of the byte at `e`).
+
+**Reads.** `fetch(h)`: the index's entry, the bytes read (looping over short reads), then
+`sha256` checked. Proved without any device assumption: a returned object hashes to `h`, or the
+answer is a failure. With `Holds` and `ReadsOk`: an object returned is `lookup s h`'s, and `Absent`
+means `lookup s h ≡ None`.
+
+**What stays in memory.** `host::Shell` (the desktop, the editor's demo) keeps the in-memory
+journal and its contracts: the desktop's network thread makes no system call and `nav` reads a
+`&store::Store`, so its `store:` pages can't read the disk without changing `nav` (not this crate).
+
+Steps, each building and passing the tests: (1) `store::Index`; (2) the reads in the statements,
+with the in-memory store (read lists empty); (3) `Lazy`, `fetch`, the ∀-disk contracts, the scan at
+boot; (4) the 64 MiB test and measurements.
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,
