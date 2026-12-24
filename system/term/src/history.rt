@@ -1,0 +1,176 @@
+//! The lines a `Screen` scrolled off its top, and a view that pages back through them.
+
+use crate::Screen;
+use gfx::{render_lines, Surface};
+use std::marker::Model;
+
+ghost { from std.List use foldl };
+ghost { from Rattle.gfx.specs use put, at };
+
+/// The most lines a `History` keeps.
+pub const HISTORY: usize = 1000;
+
+/// The lines scrolled off the top of a screen, oldest first (the last `HISTORY` of them), and how
+/// far back the view is scrolled. Its model is `specs.HistoryState`.
+#[derive(Drop)]
+pub struct History {
+    lines: Vec<Vec<u8>>,
+    offset: usize,
+    ghost short: { length lines ≤ 1000 },
+    ghost within: { offset ≤ length lines },
+}
+
+impl Model for History {
+    ghost Value = { specs.HistoryState };
+    ghost History = { λ lines offset. record { lines = lines; offset = offset } };
+}
+
+/// A copy of `b`.
+fn copy(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ b.now }
+{
+    let mut v = Vec::new();
+    v.extend_from_bytes(b);
+    v
+}
+
+impl History {
+    /// No lines, the view at the bottom.
+    pub fn new() -> History
+        ensures { (result.lines ≡ []) × (result.offset ≡ 0) }
+    {
+        History { lines: Vec::new(), offset: 0 }
+    }
+
+    /// The number of lines kept.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.lines }
+    {
+        self.lines.len()
+    }
+
+    /// How many lines back the view is (0: at the bottom, the screen itself).
+    pub fn offset(&self) -> usize
+        ensures { result ≡ self.now.offset }
+    {
+        self.offset
+    }
+
+    /// Writes `bytes` to `screen`, as `Screen::feed`, and keeps each line that scrolls off its top
+    /// (`specs.record_step`). The view stays as many lines back as it was.
+    pub fn feed(&mut self, screen: &mut Screen, bytes: &[u8])
+        ensures grid { screen.new.grid ≡ foldl put screen.old.grid bytes.now }
+        ensures lines { (screen.new.grid, self.new.lines) ≡ foldl specs.record_step (screen.old.grid, self.old.lines) bytes.now }
+        ensures offset { self.new.offset ≡ self.old.offset }
+        ensures same {
+            (screen.new.fg ≡ screen.old.fg) × (screen.new.bg ≡ screen.old.bg) × (screen.new.pixels ≡ screen.old.pixels)
+        }
+        ensures still { (fb : List ℕ) → specs.SyncsClean fb screen.old → specs.SyncsClean fb screen.new }
+    {
+        for &b in bytes {
+            self.record(screen, b);
+        }
+    }
+
+    fn record(&mut self, screen: &mut Screen, b: u8)
+        ensures grid { screen.new.grid ≡ put screen.old.grid b }
+        ensures lines { self.new.lines ≡ specs.saved self.old.lines screen.old.grid b }
+        ensures offset { self.new.offset ≡ self.old.offset }
+        ensures same {
+            (screen.new.fg ≡ screen.old.fg) × (screen.new.bg ≡ screen.old.bg) × (screen.new.pixels ≡ screen.old.pixels)
+        }
+        ensures still { (fb : List ℕ) → specs.SyncsClean fb screen.old → specs.SyncsClean fb screen.new }
+    {
+        let (cols, rows) = screen.size();
+        let g = screen.grid();
+        let (c0, r0) = g.cursor();
+        let scroll = r0 >= rows - 1 && (b == 10 || (b >= 32 && b <= 126 && c0 >= cols - 1));
+        if scroll {
+            let mut top = g.line(0);
+            if b != 10 && r0 == 0 && c0 < top.len() {
+                top[c0] = b;
+            }
+            self.lines.push(top);
+            if self.lines.len() > HISTORY {
+                let _ = self.lines.remove(0);
+            }
+        }
+        screen.feed_byte(b);
+    }
+
+    /// The view goes `rows` lines further back, at most to the oldest line kept.
+    pub fn page_up(&mut self, rows: usize)
+        ensures { (self.new.lines ≡ self.old.lines) × (self.new.offset ≡ min (self.old.offset + rows) (length self.old.lines)) }
+    {
+        let n = self.lines.len();
+        if rows >= n - self.offset {
+            self.offset = n;
+        } else {
+            self.offset += rows;
+        }
+    }
+
+    /// The view comes `rows` lines nearer the bottom, at most to the bottom.
+    pub fn page_down(&mut self, rows: usize)
+        ensures { (self.new.lines ≡ self.old.lines) × (self.new.offset ≡ self.old.offset - rows) }
+    {
+        if rows >= self.offset {
+            self.offset = 0;
+        } else {
+            self.offset -= rows;
+        }
+    }
+
+    /// The view goes back to the bottom.
+    pub fn to_bottom(&mut self)
+        ensures { (self.new.lines ≡ self.old.lines) × (self.new.offset ≡ 0) }
+    {
+        self.offset = 0;
+    }
+
+    /// The lines the view shows (`specs.view_lines`).
+    fn view(&self, screen: &Screen) -> Vec<Vec<u8>>
+        ensures { result ≡ specs.view_lines self.now.lines screen.now.grid self.now.offset }
+    {
+        let g = screen.grid();
+        let n = self.lines.len();
+        let start = n - self.offset;
+        let rows = g.rows();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < rows {
+            let j = start + i;
+            if j < n {
+                out.push(copy(self.lines[j].as_slice()));
+            } else {
+                out.push(g.line(j - n));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// Draws the view on `s`, for a window of any size: at the bottom, `Screen::draw`'s picture;
+    /// further back, the lines `specs.view_lines` in the screen's colours on its background, no
+    /// cursor. Every point of `s` shows `specs.view_px`.
+    pub fn draw(&self, screen: &Screen, s: &mut Surface)
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures pixels {
+            (px py : ℕ) → px < s.old.width → py < s.old.height →
+              at s.new.width s.new.pixels px py
+                ≡ specs.view_px self.now.lines self.now.offset screen.now.grid screen.now.fg screen.now.bg px py
+        }
+    {
+        if self.offset == 0 {
+            screen.draw(s);
+        } else {
+            let (fg, bg) = screen.colors();
+            let (cols, _) = screen.size();
+            let lines = self.view(screen);
+            let w = s.width;
+            let h = s.height;
+            s.fill_rect(0, 0, w, h, bg);
+            render_lines(cols, lines.as_slice(), s, fg, bg);
+        }
+    }
+}
