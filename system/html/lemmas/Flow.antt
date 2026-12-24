@@ -1,0 +1,541 @@
+-- The builder's marks, block by block: the current block's items, read by the automaton of
+-- `Marks`, are always accepted and end in state 1 exactly when a link's span is open in them
+-- (`MOk`); so every text block the builder makes is accepted and ends outside a link.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use foldl-append
+from native.List use length-append
+from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr, Builder
+from Rattle.doc.specs.Inline use blank
+from Rattle.doc.specs.Layout use para_bytes
+from Rattle.html.specs.Bytes use is_ws, same
+from Rattle.html.specs.Url use link_target
+from Rattle.html.specs.Doc use
+    cut, wstep, feed, hwords, spaced, unwords, concat, bad_start, guard, plain_lines, add_line, rnd, render, tbytes,
+    tog, pending, emitted, bytes, mstep, mfeed, put_text, made, flush, line_break, close_link, open_with, open_link,
+    add_text, style, is_bold, is_italic, is_code, bstart, find_href, has_word, shut
+from Rattle.html.specs.Lemmas.Words use bool-cases, len-cons-nz, NoWs, Word, Words, nows-append, words-append
+from Rattle.html.specs.Lemmas.Marks use
+    tbyte, Tgt, link-tgt, unmark1, unmark, unmarks, unmark-append, unmarks-append, MS, ms0, bad, astep, afold, a32, sp32,
+    calm-32, calm-byte
+
+-- ---- Lists
+
+pub concat-snoc : (ls : List (List (List ℕ))) (l : List (List ℕ)) → concat (ls ++ [ l ]) ≡ concat ls ++ l
+concat-snoc [] l = append-nil l
+concat-snoc (x ∷ ls) l = ap (λ z. x ++ z) (concat-snoc ls l) ∙ sym (append_assoc x (concat ls) l)
+
+pub add-line-concat : (ls : List (List (List ℕ))) (ws : List (List ℕ)) → concat (add_line ls ws) ≡ concat ls ++ ws
+add-line-concat ls [] = sym (append-nil (concat ls))
+add-line-concat ls (w ∷ r) = rw (len-cons-nz w r) (concat-snoc ls (w ∷ r))
+
+pub spaced-append : (a b : List (List ℕ)) → spaced (a ++ b) ≡ spaced a ++ spaced b
+spaced-append [] b = refl
+spaced-append (w ∷ a) b = ap (λ z. 32 ∷ (w ++ z)) (spaced-append a b) ∙ ap (λ z. 32 ∷ z) (sym (append_assoc w (spaced a) (spaced b)))
+
+pub render-append : (a b : List ℕ) → render (a ++ b) ≡ render a ++ render b
+render-append [] b = refl
+render-append (x ∷ a) b = ap (λ z. rnd x ++ z) (render-append a b) ∙ sym (append_assoc (rnd x) (render a) (render b))
+
+-- ---- Lines of words that are words
+
+abbrev pub LineOk : List (List ℕ) → Type 0
+LineOk ws = (0 < length ws) × Words ws
+
+abbrev pub Lines : List (List (List ℕ)) → Type 0
+Lines [] = ⊤
+Lines (l ∷ r) = LineOk l × Lines r
+
+pub lines-snoc : (ls : List (List (List ℕ))) (l : List (List ℕ)) → Lines ls → LineOk l → Lines (ls ++ [ l ])
+lines-snoc [] l _ g = (g, tt)
+lines-snoc (x ∷ ls) l a g = (a.0, lines-snoc ls l a.1 g)
+
+pub concat-good : (ls : List (List (List ℕ))) → Lines ls → Words (concat ls)
+concat-good [] _ = tt
+concat-good (l ∷ r) g = words-append l (concat r) g.0.1 (concat-good r g.1)
+
+pub add-line-ok : (ls : List (List (List ℕ))) (ws : List (List ℕ)) → Lines ls → Words ws → Lines (add_line ls ws)
+add-line-ok ls [] g _ = g
+add-line-ok ls (w ∷ r) g ws = rw (len-cons-nz w r) (lines-snoc ls (w ∷ r) g (omega, ws))
+
+-- ---- The current block's items
+
+abbrev pub bstream : Builder → List ℕ
+bstream s = spaced (concat s.lines ++ s.words) ++ (32 ∷ s.word)
+
+-- The block made of them.
+abbrev pub blk : Builder → List ℕ
+blk s = spaced (concat (add_line s.lines (cut (s.words, s.word)).0))
+
+abbrev pub MOk : Builder → Type 0
+MOk s = (s.sp ≡ true → s.in_a ≡ true) × (s.sp ≡ true → s.pc ≡ false)
+    × ((afold (bstream s)).q ≡ cond (s.sp || s.pc) 1 0) × Tgt s.target
+
+pub cond01 : (b : Bool) → cond b 1 0 < 2
+cond01 true = omega
+cond01 false = omega
+
+pub mok-q : (s : Builder) → MOk s → (afold (bstream s)).q < 2
+mok-q s k = rw k.2 (cond01 (s.sp || s.pc))
+
+pub back32 : (m : MS) → (astep m 32).q < 2 → astep m 32 ≡ m
+back32 m lt =
+    elim (bool-cases (eqb m.q 0 || eqb m.q 1)) [
+      | inl e ↦ rw (a32 m, e) refl
+      | inr e ↦ let z = rw (a32 m, e) at lt in absurd (omega (z))
+    ]
+
+-- A word cut off changes nothing the automaton sees, in state 0 or 1.
+pub cut-stream : (x ws : List (List ℕ)) (w : List ℕ) → (afold (spaced (x ++ ws) ++ (32 ∷ w))).q < 2
+    → afold (spaced (x ++ (cut (ws, w)).0) ++ (32 ∷ (cut (ws, w)).1)) ≡ afold (spaced (x ++ ws) ++ (32 ∷ w))
+cut-stream x ws [] _ = refl
+cut-stream x ws (c ∷ w) lt =
+    let a = spaced (x ++ ws) ++ (32 ∷ (c ∷ w)) in
+    let e : spaced (x ++ (ws ++ [ c ∷ w ])) ++ [ 32 ] ≡ a ++ [ 32 ] =
+        ap (λ z. spaced z ++ [ 32 ]) (sym (append_assoc x ws [ c ∷ w ]))
+        ∙ ap (λ z. z ++ [ 32 ]) (spaced-append (x ++ ws) [ c ∷ w ] ∙ ap (λ z. spaced (x ++ ws) ++ (32 ∷ z)) (append-nil (c ∷ w))) in
+    rw (len-cons-nz c w) (ap afold e ∙ foldl-append astep ms0 a [ 32 ] ∙ calm-32 (afold a) lt)
+
+pub blk-eq : (s : Builder) → MOk s → afold (blk s) ≡ afold (bstream s)
+blk-eq s k =
+    let x = concat s.lines in
+    let c = cut (s.words, s.word) in
+    let lt = mok-q s k in
+    let e1 : blk s ≡ spaced (x ++ c.0) = ap spaced (add-line-concat s.lines c.0) in
+    elim s.word as (λ w. s.word ≡ w → afold (blk s) ≡ afold (bstream s)) [
+      | [] ↦ λ ew.
+          let e2 : bstream s ≡ spaced (x ++ s.words) ++ [ 32 ] = ap (λ z. spaced (x ++ s.words) ++ (32 ∷ z)) ew in
+          let e3 : c.0 ≡ s.words = rw ew refl in
+          let m = afold (spaced (x ++ s.words)) in
+          let lt2 : (astep m 32).q < 2 = subst (λ z. z.q < 2) (ap afold e2 ∙ foldl-append astep ms0 (spaced (x ++ s.words)) [ 32 ]) lt in
+          ap afold (e1 ∙ ap (λ z. spaced (x ++ z)) e3) ∙ sym (back32 m lt2)
+          ∙ sym (foldl-append astep ms0 (spaced (x ++ s.words)) [ 32 ]) ∙ ap afold (sym e2)
+      | d ∷ w ↦ λ ew.
+          let e3 : c ≡ (s.words ++ [ d ∷ w ], []) = rw (ew, len-cons-nz d w) refl in
+          let e4 : spaced (x ++ (s.words ++ [ d ∷ w ])) ≡ bstream s =
+              ap spaced (sym (append_assoc x s.words [ d ∷ w ])) ∙ spaced-append (x ++ s.words) [ d ∷ w ]
+              ∙ ap (λ z. spaced (x ++ s.words) ++ (32 ∷ z)) (append-nil (d ∷ w) ∙ sym ew) in
+          ap afold (e1 ∙ ap (λ p. spaced (x ++ p.0)) e3 ∙ e4)
+    ] refl
+
+-- ---- Each builder step keeps MOk
+
+pub mok-start : (base : List ℕ) → MOk (bstart base)
+mok-start base = (λ bad. absurd (grind_qf only (bad)), λ bad. absurd (grind_qf only (bad)), refl, tt)
+
+pub mok-flush : (s : Builder) → MOk s → MOk (flush s)
+mok-flush s k = (λ bad. absurd (grind_qf only (bad)), λ bad. absurd (grind_qf only (bad)), refl, k.3)
+
+pub line-break-afold : (s : Builder) → s.pre ≡ false → MOk s → afold (bstream (line_break s)) ≡ afold (bstream s)
+line-break-afold s np k =
+    let st : afold (spaced (concat (add_line s.lines (cut (s.words, s.word)).0) ++ []) ++ [ 32 ]) ≡ afold (bstream s) =
+        ap (λ z. afold (spaced z ++ [ 32 ])) (append-nil (concat (add_line s.lines (cut (s.words, s.word)).0))) ∙ foldl-append astep ms0 (blk s) [ 32 ]
+        ∙ ap (λ z. astep z 32) (blk-eq s k) ∙ calm-32 (afold (bstream s)) (mok-q s k) in
+    rw np st
+
+pub mok-line-break : (s : Builder) → MOk s → MOk (line_break s)
+mok-line-break s k =
+    elim (bool-cases s.pre) [
+      | inl e ↦ rw e k
+      | inr e ↦ let st = line-break-afold s e k in rw e (k.0, k.1, ap (λ z. z.q) (rw e at st) ∙ k.2, k.3)
+    ]
+
+pub close-id : (s : Builder) → s.in_a ≡ false → close_link s ≡ s
+close-id s e = rw e refl
+
+-- ---- Marks written at the end of the word being read
+
+pub word-snoc : (s : Builder) (k : ℕ) → afold (spaced (concat s.lines ++ s.words) ++ (32 ∷ (s.word ++ [ k ]))) ≡ astep (afold (bstream s)) k
+word-snoc s k =
+    ap afold (sym (append_assoc (spaced (concat s.lines ++ s.words)) (32 ∷ s.word) [ k ])) ∙ foldl-append astep ms0 (bstream s) [ k ]
+
+pub style-mark : (m : MS) (k : ℕ) → m.q < 2 → (eqb k 256 || eqb k 257 || eqb k 258) ≡ true → astep m k ≡ m
+style-mark m k lt hk =
+    let e4 : eqb m.q 4 ≡ false = grind (lt) in
+    let lk : ltb k 256 ≡ false = grind (hk) in
+    let e01 : (eqb m.q 0 || eqb m.q 1) ≡ true = grind (lt) in
+    rw (e4, lk, hk, e01) refl
+
+pub close-mark : (m : MS) → m.q ≡ 1 → astep m 259 ≡ record m { q = 0 }
+close-mark m mq = rw mq refl
+
+pub mark-seal : (s : Builder) (k : ℕ) → MOk s → (eqb k 256 || eqb k 257 || eqb k 258) ≡ true
+    → afold (spaced (concat s.lines ++ s.words) ++ (32 ∷ (s.word ++ [ k ]))) ≡ afold (bstream s)
+mark-seal s k m hk = word-snoc s k ∙ style-mark (afold (bstream s)) k (mok-q s m) hk
+
+pub mok-seal : (s : Builder) (k : ℕ) → MOk s → (eqb k 256 || eqb k 257 || eqb k 258) ≡ true → MOk (record s { word = s.word ++ [ k ] })
+mok-seal s k m hk = (m.0, m.1, ap (λ z. z.q) (mark-seal s k m hk) ∙ m.2, m.3)
+
+-- The span's close at the end of the word: the automaton leaves the span, with the same targets.
+pub shut-seal : (s : Builder) → MOk s → s.sp ≡ true
+    → afold (spaced (concat s.lines ++ s.words) ++ (32 ∷ (s.word ++ [ 259 ]))) ≡ record (afold (bstream s)) { q = 0 }
+shut-seal s m sp =
+    let mq : (afold (bstream s)).q ≡ 1 = rw sp at m.2 in
+    word-snoc s 259 ∙ close-mark (afold (bstream s)) mq
+
+pub mok-close : (s : Builder) → MOk s → MOk (close_link s)
+mok-close s k =
+    elim (bool-cases s.in_a) [
+      | inl e ↦ elim (bool-cases (s.sp && has_word s)) [
+          | inl h ↦
+              let sp : s.sp ≡ true = grind (h) in
+              let pf : s.pc ≡ false = k.1 sp in
+              rw (e, h) (λ bad. absurd (grind_qf only (bad)), λ bad. absurd (grind_qf only (bad)),
+                  ap (λ z. z.q) (shut-seal s k sp) ∙ rw pf refl, tt)
+          | inr h ↦ rw (e, h) (λ bad. absurd (grind_qf only (bad)), λ bad. absurd (grind_qf only (bad)), k.2, tt)
+        ]
+      | inr e ↦ subst MOk (sym (close-id s e)) k
+    ]
+
+pub mok-open-with : (s : Builder) (o : Option (List ℕ)) → MOk s → MOk (open_with s o)
+mok-open-with s None k = k
+mok-open-with s (Some h) k = (λ _. refl, k.1, k.2, link-tgt s.base h)
+
+pub mok-open-link : (s : Builder) (attrs : List Attr) → MOk s → MOk (open_link s attrs)
+mok-open-link s attrs k = mok-open-with (close_link s) (find_href attrs) (mok-close s k)
+
+pub mok-style : (s : Builder) (n : List ℕ) (on : Bool) → MOk s → MOk (style s n on)
+mok-style s n on k =
+    elim (bool-cases (is_bold n)) [
+      | inl a ↦ elim (bool-cases (not on && s.hb && has_word s)) [
+          | inl c ↦ rw (a, c) (mok-seal s 256 k refl)
+          | inr c ↦ rw (a, c) (k) ]
+      | inr a ↦ elim (bool-cases (is_italic n)) [
+          | inl b ↦ elim (bool-cases (not on && s.hi && has_word s)) [
+              | inl c ↦ rw (a, b, c) (mok-seal s 257 k refl)
+              | inr c ↦ rw (a, b, c) (k) ]
+          | inr b ↦ elim (bool-cases (is_code n)) [
+              | inl d ↦ elim (bool-cases (not on && s.hc && has_word s)) [
+                  | inl c ↦ rw (a, b, d, c) (mok-seal s 258 k refl)
+                  | inr c ↦ rw (a, b, d, c) (k) ]
+              | inr d ↦ rw (a, b, d) (k)
+            ]
+        ]
+      ]
+
+-- ---- The marks written in front of a byte
+
+pub cons-nil : (x : ℕ) (l : List ℕ) → x ∷ l ≡ [] → ⊥
+cons-nil x l e = grind_qf only (e)
+
+pub app-nil : (a b : List ℕ) → a ++ b ≡ [] → (a ≡ []) × (b ≡ [])
+app-nil [] b e = (refl, e)
+app-nil (x ∷ a) b e = absurd (cons-nil x (a ++ b) e)
+
+pub or-false : (b : Bool) → (b || false) ≡ b
+or-false true = refl
+or-false false = refl
+
+pub pend-empty : (s : Builder) → pending s ≡ [] → (s.pc ≡ false) × ((s.in_a && not s.sp) ≡ false)
+pend-empty s e =
+    let g0 = cond (s.in_a && not s.sp) (260 ∷ (tbytes s.target ++ [ 261 ])) [] in
+    let r3 = tog s.wc s.hc 258 ++ g0 in
+    let r2 = tog s.wi s.hi 257 ++ r3 in
+    let r1 = tog s.wb s.hb 256 ++ r2 in
+    let a1 = app-nil (cond s.pc [ 259 ] []) r1 e in
+    let a2 = app-nil (tog s.wb s.hb 256) r2 a1.1 in
+    let a3 = app-nil (tog s.wi s.hi 257) r3 a2.1 in
+    let a4 = app-nil (tog s.wc s.hc 258) g0 a3.1 in
+    (elim (bool-cases s.pc) [
+       | inl p ↦ absurd (cons-nil 259 [] (rw p at a1.0))
+       | inr p ↦ p ],
+     elim (bool-cases (s.in_a && not s.sp)) [
+       | inl g ↦ absurd (cons-nil 260 (tbytes s.target ++ [ 261 ]) (rw g at a4.1))
+       | inr g ↦ g ])
+
+pub tog-run : (w h : Bool) (m : MS) (k : ℕ) (rest : List ℕ) → m.q < 2 → (eqb k 256 || eqb k 257 || eqb k 258) ≡ true
+    → foldl astep m (tog w h k ++ rest) ≡ foldl astep m rest
+tog-run true true m k rest _ _ = refl
+tog-run false false m k rest _ _ = refl
+tog-run true false m k rest lt hk =
+    let e4 : eqb m.q 4 ≡ false = grind (lt) in
+    let lk : ltb k 256 ≡ false = grind (hk) in
+    let e01 : (eqb m.q 0 || eqb m.q 1) ≡ true = grind (lt) in
+    ap (λ z. foldl astep z rest) (rw (e4, lk, hk, e01) refl)
+tog-run false true m k rest lt hk =
+    let e4 : eqb m.q 4 ≡ false = grind (lt) in
+    let lk : ltb k 256 ≡ false = grind (hk) in
+    let e01 : (eqb m.q 0 || eqb m.q 1) ≡ true = grind (lt) in
+    ap (λ z. foldl astep z rest) (rw (e4, lk, hk, e01) refl)
+
+pub tb-run : (t : List ℕ) (m : MS) → m.q ≡ 2 → Tgt t → foldl astep m (tbytes t) ≡ record m { tg = m.tg ++ t }
+tb-run [] m _ _ = ap (λ z. record m { tg = z }) (sym (append-nil m.tg))
+tb-run (b ∷ t) m q2 g =
+    let le : b ≤ 126 = grind (g.0) in
+    let e : (512 + b - 512) % 256 ≡ b = omega (le) in
+    let f1 : ltb (512 + b) 256 ≡ false = grind in
+    let f2 : eqb (512 + b) 256 ≡ false = grind in
+    let f3 : eqb (512 + b) 257 ≡ false = grind in
+    let f4 : eqb (512 + b) 258 ≡ false = grind in
+    let f5 : eqb (512 + b) 259 ≡ false = grind in
+    let f6 : eqb (512 + b) 260 ≡ false = grind in
+    let f7 : eqb (512 + b) 261 ≡ false = grind in
+    let f8 : leb 512 (512 + b) ≡ true = grind in
+    let st : astep m (512 + b) ≡ record m { tg = m.tg ++ [ b ] } = rw (q2, f1, f2, f3, f4, f5, f6, f7, f8, e, g.0) refl in
+    ap (λ z. foldl astep z (tbytes t)) st ∙ tb-run t (record m { tg = m.tg ++ [ b ] }) q2 g.1
+    ∙ ap (λ z. record m { tg = z }) (append_assoc m.tg [ b ] t)
+
+pub grp-run : (m : MS) (t : List ℕ) (c : ℕ) → m.q ≡ 0 → Tgt t → c < 256 → is_ws c ≡ false
+    → astep (foldl astep m (260 ∷ (tbytes t ++ [ 261 ]))) c ≡ record m { q = 1; tg = t; ls = m.ls ++ [ t ] }
+grp-run m t c q0 g lc w =
+    let a0 : astep m 260 ≡ record m { q = 2; tg = [] } = rw q0 refl in
+    let m2 = record m { q = 2; tg = [] } in
+    let a1 : foldl astep m2 (tbytes t ++ [ 261 ]) ≡ record m { q = 3; tg = t; ls = m.ls ++ [ t ] } =
+        foldl-append astep m2 (tbytes t) [ 261 ] ∙ ap (λ z. astep z 261) (tb-run t m2 refl g) in
+    let l2 : ltb c 256 ≡ true = grind (lc) in
+    let n10 : eqb c 10 ≡ false = grind (w) in
+    let nb : blank c ≡ false = grind (w) in
+    ap (λ z. astep (foldl astep z (tbytes t ++ [ 261 ])) c) a0 ∙ ap (λ z. astep z c) a1 ∙ rw (l2, n10, nb) refl
+
+pub pend-run : (m : MS) (s : Builder) (c : ℕ) → m.q ≡ cond (s.sp || s.pc) 1 0 → MOk s → c < 256 → is_ws c ≡ false
+    → ((foldl astep m (pending s ++ [ c ])).q ≡ cond s.in_a 1 0)
+    × ((foldl astep m (pending s ++ [ c ])).ls ≡ m.ls ++ cond (s.in_a && not s.sp) [ s.target ] [])
+pend-run m s c mq k lc w =
+    let g = cond (s.in_a && not s.sp) (260 ∷ (tbytes s.target ++ [ 261 ])) [] in
+    let p0 = cond s.pc [ 259 ] [] in
+    let m1 = foldl astep m p0 in
+    let split : m1.q < 2 → foldl astep m (pending s ++ [ c ]) ≡ astep (foldl astep m1 g) c =
+        λ lt. foldl-append astep m (pending s) [ c ]
+          ∙ ap (λ z. astep z c) (foldl-append astep m p0 _ ∙ tog-run s.wb s.hb m1 256 _ lt refl
+              ∙ tog-run s.wi s.hi m1 257 _ lt refl ∙ tog-run s.wc s.hc m1 258 g lt refl) in
+    elim (bool-cases s.pc) [
+      | inl p ↦
+          let sf : s.sp ≡ false = elim (bool-cases s.sp) [ | inl z ↦ absurd (grind_qf only (k.1 z, p)) | inr z ↦ z ] in
+          let mq1 : m.q ≡ 1 = rw (sf, p) at mq in
+          let e4 : eqb m.q 4 ≡ false = rw mq1 refl in
+          let am : m1 ≡ record m { q = 0 } = rw (p, e4, mq1) refl in
+          let lt : m1.q < 2 = rw am omega in
+          elim (bool-cases s.in_a) [
+            | inl ia ↦
+                let gg : g ≡ 260 ∷ (tbytes s.target ++ [ 261 ]) = rw (ia, sf) refl in
+                let fin = split lt ∙ ap (λ z. astep (foldl astep m1 z) c) gg ∙ ap (λ z. astep (foldl astep z (260 ∷ (tbytes s.target ++ [ 261 ]))) c) am
+                    ∙ grp-run (record m { q = 0 }) s.target c refl k.3 lc w in
+                rw (fin, ia, sf) (refl, refl)
+            | inr ia ↦
+                let gg : g ≡ [] = rw ia refl in
+                let fin = split lt ∙ ap (λ z. astep (foldl astep m1 z) c) gg ∙ ap (λ z. astep z c) am
+                    ∙ calm-byte (record m { q = 0 }) c omega lc w in
+                rw (fin, ia) (refl, sym (append-nil m.ls))
+          ]
+      | inr p ↦
+          let m1e : m1 ≡ m = rw p refl in
+          elim (bool-cases s.sp) [
+            | inl sp ↦
+                let ia : s.in_a ≡ true = k.0 sp in
+                let mq1 : m.q ≡ 1 = rw (sp) at mq in
+                let lt : m1.q < 2 = rw (m1e, mq1) omega in
+                let gg : g ≡ [] = rw (ia, sp) refl in
+                let fin = split lt ∙ ap (λ z. astep (foldl astep m1 z) c) gg ∙ ap (λ z. astep z c) m1e
+                    ∙ calm-byte m c (omega (mq1)) lc w in
+                rw (fin, ia, sp) (mq1, sym (append-nil m.ls))
+            | inr sp ↦
+                let mq0 : m.q ≡ 0 = rw (sp, p) at mq in
+                let lt : m1.q < 2 = rw (m1e, mq0) omega in
+                elim (bool-cases s.in_a) [
+                  | inl ia ↦
+                      let gg : g ≡ 260 ∷ (tbytes s.target ++ [ 261 ]) = rw (ia, sp) refl in
+                      let fin = split lt ∙ ap (λ z. astep (foldl astep m1 z) c) gg
+                          ∙ ap (λ z. astep (foldl astep z (260 ∷ (tbytes s.target ++ [ 261 ]))) c) m1e
+                          ∙ grp-run m s.target c mq0 k.3 lc w in
+                      rw (fin, ia, sp) (refl, refl)
+                  | inr ia ↦
+                      let gg : g ≡ [] = rw ia refl in
+                      let fin = split lt ∙ ap (λ z. astep (foldl astep m1 z) c) gg ∙ ap (λ z. astep z c) m1e
+                          ∙ calm-byte m c (omega (mq0)) lc w in
+                      rw (fin, ia) (mq0, sym (append-nil m.ls))
+                ]
+          ]
+    ]
+
+-- ---- Text read into marked words
+
+abbrev pub sstream : Builder → List (List ℕ) → List ℕ → List ℕ
+sstream s ws w = spaced (concat s.lines ++ ws) ++ (32 ∷ w)
+
+-- While the marks wait (`ms` is `pending s`), the automaton is where it was; once they are
+-- written, it is inside the open link's span (if any), which was added to the targets if it was
+-- not open yet.
+abbrev pub Inv : Builder → List (List ℕ) → List ℕ → List ℕ → Type 0
+Inv s ws w ms =
+    ((ms ≡ pending s) × ((afold (sstream s ws w)).q ≡ cond (s.sp || s.pc) 1 0) × ((afold (sstream s ws w)).ls ≡ (afold (bstream s)).ls))
+    ⊎ ((ms ≡ []) × ((afold (sstream s ws w)).q ≡ cond s.in_a 1 0)
+        × ((afold (sstream s ws w)).ls ≡ (afold (bstream s)).ls ++ cond (s.in_a && not s.sp) [ s.target ] []))
+
+pub inv-q : (s : Builder) (ws : List (List ℕ)) (w ms : List ℕ) → Inv s ws w ms → (afold (sstream s ws w)).q < 2
+inv-q s ws w ms v = elim v [
+    | inl a ↦ rw a.1 (cond01 (s.sp || s.pc))
+    | inr a ↦ rw a.1 (cond01 s.in_a)
+  ]
+
+pub inv-move : (s : Builder) (ws ws' : List (List ℕ)) (w w' ms : List ℕ) → afold (sstream s ws' w') ≡ afold (sstream s ws w)
+    → Inv s ws w ms → Inv s ws' w' ms
+inv-move s ws ws' w w' ms e v = elim v [
+    | inl a ↦ inl (a.0, ap (λ z. z.q) e ∙ a.1, ap (λ z. z.ls) e ∙ a.2)
+    | inr a ↦ inr (a.0, ap (λ z. z.q) e ∙ a.1, ap (λ z. z.ls) e ∙ a.2)
+  ]
+
+pub mfeed-step : (s : Builder) (ws : List (List ℕ)) (w ms : List ℕ) (b : ℕ) → MOk s → Inv s ws w ms
+    → Inv s (mstep ((ws, w), ms) b).0.0 (mstep ((ws, w), ms) b).0.1 (mstep ((ws, w), ms) b).1
+mfeed-step s ws w ms b k v =
+    let c = b % 256 in
+    let lt = inv-q s ws w ms v in
+    elim (bool-cases (is_ws c)) [
+      | inl e ↦ rw e (inv-move s ws (cut (ws, w)).0 w (cut (ws, w)).1 ms (cut-stream (concat s.lines) ws w lt) v)
+      | inr e ↦
+          let a = sstream s ws w in
+          let ex : sstream s ws (w ++ (ms ++ [ c ])) ≡ a ++ (ms ++ [ c ]) =
+              sym (append_assoc (spaced (concat s.lines ++ ws)) (32 ∷ w) (ms ++ [ c ])) in
+          let ef : afold (sstream s ws (w ++ (ms ++ [ c ]))) ≡ foldl astep (afold a) (ms ++ [ c ]) =
+              ap afold ex ∙ foldl-append astep ms0 a (ms ++ [ c ]) in
+          let lc : c < 256 = omega in
+          rw e (elim v [
+            | inl p ↦
+                let pr = pend-run (afold a) s c p.1 k lc e in
+                let ef2 : afold (sstream s ws (w ++ (ms ++ [ c ]))) ≡ foldl astep (afold a) (pending s ++ [ c ]) =
+                    ef ∙ ap (λ z. foldl astep (afold a) (z ++ [ c ])) p.0 in
+                inr (refl, ap (λ z. z.q) ef2 ∙ pr.0, ap (λ z. z.ls) ef2 ∙ pr.1 ∙ ap (λ z. z ++ cond (s.in_a && not s.sp) [ s.target ] []) p.2)
+            | inr p ↦
+                let ef2 : afold (sstream s ws (w ++ (ms ++ [ c ]))) ≡ afold a =
+                    ef ∙ ap (λ z. foldl astep (afold a) (z ++ [ c ])) p.0 ∙ calm-byte (afold a) c lt lc e in
+                inr (refl, ap (λ z. z.q) ef2 ∙ p.1, ap (λ z. z.ls) ef2 ∙ p.2)
+          ])
+    ]
+
+pub mfeed-run : (t : List ℕ) (s : Builder) (ws : List (List ℕ)) (w ms : List ℕ) → MOk s → Inv s ws w ms
+    → Inv s (mfeed ((ws, w), ms) t).0.0 (mfeed ((ws, w), ms) t).0.1 (mfeed ((ws, w), ms) t).1
+mfeed-run [] s ws w ms k v = v
+mfeed-run (b ∷ t) s ws w ms k v =
+    let st = mstep ((ws, w), ms) b in
+    mfeed-run t s st.0.0 st.0.1 st.1 k (mfeed-step s ws w ms b k v)
+
+-- What text adds to the current block's targets: the open link's target, if its marks were
+-- written and its span was not open.
+abbrev pub newspans : Builder → List ℕ → List (List ℕ)
+newspans s a = cond (eqb (length (mfeed ((s.words, s.word), pending s) a).1) 0) (cond (s.in_a && not s.sp) [ s.target ] []) []
+
+pub add-text-mok : (s : Builder) (a : List ℕ) → MOk s → s.pre ≡ false
+    → MOk (add_text s a) × ((afold (bstream (add_text s a))).ls ≡ (afold (bstream s)).ls ++ newspans s a)
+add-text-mok s a k np =
+    let r = mfeed ((s.words, s.word), pending s) a in
+    let v : Inv s r.0.0 r.0.1 r.1 = mfeed-run a s s.words s.word (pending s) k (inl (refl, k.2, refl)) in
+    let lb = cond s.in_a (s.label ++ a) s.label in
+    elim (bool-cases (eqb (length r.1) 0)) [
+      | inl z ↦
+          let mz : r.1 ≡ [] = elim r.1 as (λ l. eqb (length l) 0 ≡ true → l ≡ []) [
+                | [] ↦ λ _. refl
+                | x ∷ l ↦ λ bad. absurd (grind_qf only (bad, len-cons-nz x l)) ] z in
+          let res : MOk (record (emitted s) { words = r.0.0; word = r.0.1; label = lb })
+              × ((afold (sstream s r.0.0 r.0.1)).ls ≡ (afold (bstream s)).ls ++ cond (s.in_a && not s.sp) [ s.target ] []) =
+              elim v [
+                | inl p ↦
+                    let pe = pend-empty s (sym p.0 ∙ mz) in
+                    let qq : cond (s.sp || s.pc) 1 0 ≡ cond (s.in_a || false) 1 0 =
+                        elim (bool-cases s.in_a) [
+                          | inl ia ↦ let sp : s.sp ≡ true = elim (bool-cases s.sp) [ | inl x ↦ x | inr x ↦ absurd (grind_qf only (pe.1, ia, x)) ] in
+                              rw (sp, ia) refl
+                          | inr ia ↦ let sp : s.sp ≡ false = elim (bool-cases s.sp) [ | inl x ↦ absurd (grind_qf only (k.0 x, ia)) | inr x ↦ x ] in
+                              rw (sp, ia, pe.0) refl
+                        ] in
+                    ((λ e. e, λ _. refl, p.1 ∙ qq, k.3), p.2 ∙ sym (append-nil (afold (bstream s)).ls)
+                        ∙ ap (λ z. (afold (bstream s)).ls ++ cond z [ s.target ] []) (sym pe.1))
+                | inr p ↦ ((λ e. e, λ _. refl, p.1 ∙ ap (λ b. cond b 1 0) (sym (or-false s.in_a)), k.3), p.2)
+              ] in
+          rw (np, z) res
+      | inr z ↦
+          elim v [
+            | inl p ↦ rw (np, z) ((k.0, k.1, p.1, k.3), p.2 ∙ sym (append-nil _))
+            | inr p ↦ absurd (grind_qf only (z, ap length p.0))
+          ]
+    ]
+
+-- ---- Paragraphs: each line rendered, with its guard's space if any, then a space
+
+abbrev pub gline : List (List ℕ) → List ℕ
+gline ws = cond (bad_start (render (unwords ws))) (32 ∷ unwords ws) (unwords ws)
+
+abbrev pub pcat : List (List (List ℕ)) → List ℕ
+pcat [] = []
+pcat (ws ∷ r) = gline ws ++ (32 ∷ pcat r)
+
+pub guard-render : (u : List ℕ) → guard (render u) ≡ render (cond (bad_start (render u)) (32 ∷ u) u)
+guard-render u =
+    elim (bool-cases (bad_start (render u))) [
+      | inl e ↦ rw e refl
+      | inr e ↦ rw e refl
+    ]
+
+pub para-render : (ls : List (List (List ℕ))) → para_bytes (plain_lines ls) ≡ render (pcat ls)
+para-render [] = refl
+para-render (ws ∷ r) =
+    ap (λ z. z ++ (32 ∷ para_bytes (plain_lines r))) (guard-render (unwords ws))
+    ∙ ap (λ z. render (gline ws) ++ (32 ∷ z)) (para-render r)
+    ∙ sym (render-append (gline ws) (32 ∷ pcat r))
+
+pub sp-lead : (ys : List (List ℕ)) (m : MS) → foldl astep (astep m 32) (spaced ys ++ [ 32 ]) ≡ foldl astep m (spaced ys ++ [ 32 ])
+sp-lead [] m = sp32 m
+sp-lead (w ∷ ys) m = ap (λ z. foldl astep z ((w ++ spaced ys) ++ [ 32 ])) (sp32 m)
+
+pub gline-run : (ws : List (List ℕ)) (m : MS) (y : List ℕ) → astep m 32 ≡ m → foldl astep m (gline ws ++ y) ≡ foldl astep m (unwords ws ++ y)
+gline-run ws m y e =
+    elim (bool-cases (bad_start (render (unwords ws)))) [
+      | inl b ↦ rw b (ap (λ z. foldl astep z (unwords ws ++ y)) e)
+      | inr b ↦ rw b refl
+    ]
+
+pub pcat-run : (ls : List (List (List ℕ))) (m : MS) → Lines ls → astep m 32 ≡ m
+    → foldl astep m (pcat ls) ≡ foldl astep m (spaced (concat ls) ++ [ 32 ])
+pcat-run [] m _ e = sym e
+pcat-run ([] ∷ r) m g e = absurd (omega (g.0.0))
+pcat-run ((w ∷ ws) ∷ r) m g e =
+    let l = w ∷ ws in
+    let p = foldl astep m (unwords l) in
+    let y = spaced (concat r) ++ [ 32 ] in
+    let lhs : foldl astep m (pcat (l ∷ r)) ≡ foldl astep (astep p 32) y =
+        gline-run l m (32 ∷ pcat r) e ∙ foldl-append astep m (unwords l) (32 ∷ pcat r)
+        ∙ pcat-run r (astep p 32) g.1 (sp32 p) in
+    let rhs : foldl astep m (spaced (concat (l ∷ r)) ++ [ 32 ]) ≡ foldl astep p y =
+        ap (λ z. foldl astep m (z ++ [ 32 ])) (spaced-append l (concat r))
+        ∙ ap (foldl astep m) (append_assoc (spaced l) (spaced (concat r)) [ 32 ])
+        ∙ ap (λ z. foldl astep z (unwords l ++ y)) e ∙ foldl-append astep m (unwords l) y in
+    lhs ∙ sp-lead (concat r) p ∙ sym rhs
+
+pub unwords-run : (ys : List (List ℕ)) → afold (unwords ys) ≡ afold (spaced ys)
+unwords-run [] = refl
+unwords-run (w ∷ ys) = refl
+
+-- The block the builder makes of its current lines is accepted and ends outside a link: as one
+-- text (heading, subheading, item), and as a paragraph's lines.
+pub block-text : (s : Builder) → MOk s → afold (unwords (concat (add_line s.lines (cut (s.words, s.word)).0))) ≡ afold (bstream s)
+block-text s k = unwords-run (concat (add_line s.lines (cut (s.words, s.word)).0)) ∙ blk-eq s k
+
+pub block-para : (s : Builder) → MOk s → Lines (add_line s.lines (cut (s.words, s.word)).0)
+    → afold (pcat (add_line s.lines (cut (s.words, s.word)).0)) ≡ afold (bstream s)
+block-para s k g =
+    let ls = add_line s.lines (cut (s.words, s.word)).0 in
+    pcat-run ls ms0 g refl ∙ foldl-append astep ms0 (blk s) [ 32 ] ∙ ap (λ z. astep z 32) (blk-eq s k)
+    ∙ calm-32 (afold (bstream s)) (mok-q s k)
+
+-- The fields of the builder after text outside `pre`.
+pub add-fields : (s : Builder) (a : List ℕ) → s.pre ≡ false
+    → ((add_text s a).blocks ≡ s.blocks) × ((add_text s a).links ≡ s.links) × ((add_text s a).lines ≡ s.lines)
+    × ((add_text s a).words ≡ (mfeed ((s.words, s.word), pending s) a).0.0) × ((add_text s a).word ≡ (mfeed ((s.words, s.word), pending s) a).0.1)
+    × ((add_text s a).target ≡ s.target) × ((add_text s a).head ≡ s.head) × ((add_text s a).title ≡ s.title)
+    × ((add_text s a).in_a ≡ s.in_a) × ((add_text s a).base ≡ s.base) × ((add_text s a).pre ≡ false) × ((add_text s a).prebuf ≡ s.prebuf)
+    × ((add_text s a).kind ≡ s.kind)
+add-fields s a np =
+    elim (bool-cases (eqb (length (mfeed ((s.words, s.word), pending s) a).1) 0)) [
+      | inl z ↦ rw (np, z) (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+      | inr z ↦ rw (np, z) (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+    ]

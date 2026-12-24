@@ -110,8 +110,8 @@ SUB = b"# The sub page\n\nLinks with dot segments:\n\n=> ../index.doc Home\n=> .
 MISSING = b"# Not here\n\nNothing at this address.\n"
 PLAIN = b"Plain text, shown as it is.\r\n\tA tab, then a line that starts with backquotes:\r\n```not a fence\r\nend\r\n"
 
-# HTML pages, written for this test: headings, paragraphs, a list, character references, links
-# (relative, with a fragment, https:), tag soup, and a page with no Content-Type.
+# HTML pages, written for this test: headings, paragraphs, a list, character references, inline
+# styles, inline links (relative, with a fragment, https:), tag soup, and a page with no Content-Type.
 HTML_INDEX = b"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -130,8 +130,10 @@ HTML_INDEX = b"""<!DOCTYPE html>
   <li>Paragraphs, with   white   space collapsed</li>
   <li>References: &lt;tag&gt; &quot;quoted&quot; &copy; 2026 &#65;&#x42;C</li>
 </ul>
+<p>Styles: <strong>strong</strong>, <em>em</em>, <cite>cite</cite>, <kbd>kbd</kbd>,
+<var>var</var>, nested <b>bold <i>and italic</i></b>, mark-up bytes * _ [ ] shown as they are.</p>
 <p>Links: <a href="sub/two.html#top">a relative link</a>,
-<a href="https://secure.web.test/x">a secure one</a> and
+<a href="https://secure.web.test/x">a <em>secure</em> one</a> and
 <a href="bare">a page with no type</a>.</p>
 <!-- a comment that is not shown -->
 </body>
