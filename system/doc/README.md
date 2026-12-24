@@ -27,6 +27,8 @@ hold no mark-up. Inline syntax, read left to right by a byte machine (`specs/Inl
 
 A paragraph's lines are read as one text, each line followed by a space. A link or a style left
 open at the end of a block ends there; an unclosed `[TARGET` is a link showing its target.
+The machine also keeps the visible bytes it decodes (`Ink.raw`: mark-up removed, escapes undone,
+a blank label's target included), for a reader of the bytes such as a converter's text theorem.
 
 **Cells.** Each visible character is one *cell*, a number packing the code point and its mark:
 `cell = cp + 2^21 · mark`, `mark = bold + 2·italic + 4·code + 8·link`, where `link` is 0 or
