@@ -542,3 +542,33 @@ From `image` on the display:
 - TLS interop on the host without `s_server`: Python's `ssl` (`SSLContext(PROTOCOL_TLS_SERVER)`,
   `minimum_version = TLSv1_3`) records the decrypted requests, and `conn.unwrap()` sends
   close_notify (`tests/https.py`).
+
+## From `desk` (windows on one screen)
+
+- **A pixel theorem for a stack of layers:** state the screen as "the topmost layer that covers
+  the point decides it" (`top_index`, a highest-index search by suc recursion), state the drawing
+  as `layers f ws k` (index recursion: layer k over `layers … (k - 1)`), prove one layer's drawing
+  is `cond (covers w px py) (own_px w px py) old` (`win-own`), then `layers ≡ top_of` by induction.
+  The loop invariant over `draw_windows` is just `Agrees … (layers f ws i)`.
+- **A damage theorem by index:** compare old and new lists index by index; the loop invariant is
+  "outside the rectangles so far, the windows at every j < i draw the same over anything"
+  (`QuietUpTo`), and `layers-congr` turns that into equal screens; `layers-beyond` (via
+  `get_elem?-eq-none`) lets both lists be drawn to the longer length.
+- **Copies:** `slice.to_vec()` has the contract `result ≡ slice.now`, and a struct of another crate
+  with ghost fields (`gfx::Surface { width, height, pixels: s.pixels.as_slice().to_vec() }`) can
+  be built from copies of a value's fields: the tactic proves the ghost fields. A `Vec<Window>`
+  copy is a loop with the invariant `ws ≡ take i windows` and `take_next`.
+- **Join names:** an `if` whose branches return is not joined; for branches that both fall
+  through the join is `known.if-NAME.branch` (named after the test, e.g. `if-len`), not
+  `after-if-…`. To list the fields a goal's `known` has at a point, write `known.zzz`: the error
+  lists them.
+- **Proof names follow the code:** renaming a constant in a test (`< MIN_W` to `< 50`) renames
+  `known.if-width-lt60`; for a mutation check that should fail on the theorem, change a callee's
+  code and spec together (e.g. `clamp_y` to the identity) so the names stay.
+- **Two `impl` blocks of one type:** the second's goals are `MODULE-impl-TYPE-2-FN`.
+- `as` is reserved in AnTT, including as a binder name (`(as bs : List Window)` fails).
+- `#[cfg(test)] mod tests;` helpers that are `#[partial]` and return a `Surface` carry no size
+  facts; assert the sizes (`assert!(src.width == dst.width …)`) before calling a function that
+  requires them.
+- QEMU drags over QMP: `tests/qmp.py press` / `release` hold and release the left button; `move`
+  between them sends packets with the button bit set, which `MouseDecoder::left()` reports.
