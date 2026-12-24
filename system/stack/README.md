@@ -328,12 +328,11 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
 
 ## netd's dropped pings (an open item from netd)
 
-netd answered 110 of 200 back-to-back maximum-size pings. The likely cause is the nucleus's
-receive side, not its 1024-entry queue limit. `nucleus/kernel.c` has `#define NRX 16`, and
-`docs/RUNTIME_ABI.md` says that while all 16 receive buffers are full and unread, the device drops
-frames. netd is single-threaded and writes each reply before its next read, with one frame in
-flight at a time, so a burst of pings soon fills 16 buffers. This was found by reading the source
-and was not confirmed by experiment.
+netd answered 110 of 200 back-to-back maximum-size pings. An earlier guess here blamed the
+nucleus's 16 receive buffers. Wave 9 (`nuc`) raised `NRX` to 256 and measured: the back-to-back
+burst of 200 still gets 93 to 111 answers, because those frames are lost in QEMU's host UDP socket
+buffer (212992 bytes, about 92 frames) before the card sees them. The larger ring does help paced
+bursts (400 pings 30 µs apart: 226 answered with 16 buffers, 400 with 256).
 
 ## Mutation checks (tcp3)
 
