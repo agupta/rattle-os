@@ -13,10 +13,11 @@ from native.List use
 from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
-from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr, Builder
+from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr, Builder, Ctx
 from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link
 from Rattle.doc.specs.Format use starts, fence, heading_mark, subheading_mark, item_mark, link_mark
-from Rattle.html.specs.Bytes use is_ws, same
+from Rattle.html.specs.Bytes use is_ws, same, all, is_digit
+from Rattle.html.specs.Entity use dec_value, CAP
 from Rattle.html.specs.Ascii use ascii
 from Rattle.html.specs.Url use link_target
 from Rattle.doc.specs.Inline use inline
@@ -483,16 +484,226 @@ on_end s n =
     (cond (is_break n) (record (flush s) { kind = 0 })
     (style s n false)))))
 
-abbrev pub tok_step : Builder → Token → Builder
-tok_step s (Start n attrs) = on_start s n attrs
-tok_step s (End n) = on_end s n
-tok_step s (Text t) = on_text s t
-tok_step s (Comment _) = s
-tok_step s (Doctype _) = s
+-- ---- Block elements (wave 13, part 4)
+--
+-- The builder runs beside a block context (`Ctx`), kept alike by `visible`: how deep the tokens
+-- are in `template` or `noscript` (`hide`; their content is dropped) and in `blockquote`
+-- (`quote`); the open lists, innermost last (`lists`: 0 for a `ul`, k + 1 for an `ol` whose next
+-- item is numbered k); the lead, bytes of the builder's own still to be written in front of the
+-- current block's first shown text that is not all white space (quote prefixes, a list item's
+-- number); and whether the current table row has had a cell (`cell`). Each block element is made
+-- of the builder's steps above (a new block, text, a style) and changes of the context.
+
+abbrev pub ctx0 : Ctx
+ctx0 = record { hide = 0; quote = 0; lists = []; lead = []; cell = false }
+
+abbrev pub n_template : List ℕ
+n_template = [ 116, 101, 109, 112, 108, 97, 116, 101 ]
+abbrev pub n_noscript : List ℕ
+n_noscript = [ 110, 111, 115, 99, 114, 105, 112, 116 ]
+abbrev pub n_start : List ℕ
+n_start = [ 115, 116, 97, 114, 116 ]
+
+-- A count that stops at 1114112.
+abbrev pub inc : ℕ → ℕ
+inc v = cond (ltb v CAP) (v + 1) v
+
+-- "> " for each blockquote around (at most 16).
+abbrev pub qpre : ℕ → List ℕ
+qpre zero = []
+qpre (suc k) = 62 ∷ (32 ∷ qpre k)
+
+abbrev pub qlead : ℕ → List ℕ
+qlead q = qpre (min q 16)
+
+-- Two no-break spaces (U+00A0) for each list level past the first (at most 16).
+abbrev pub indent : ℕ → List ℕ
+indent zero = []
+indent (suc k) = 194 ∷ (160 ∷ (194 ∷ (160 ∷ indent k)))
+
+-- The decimal digits of n, most significant first (at most fuel + 1 of them).
+abbrev pub dec : ℕ → ℕ → List ℕ
+dec zero n = [ 48 + n % 10 ]
+dec (suc f) n = cond (ltb n 10) [ 48 + n % 10 ] (dec f (n / 10) ++ [ 48 + n % 10 ])
+
+abbrev pub decimal : ℕ → List ℕ
+decimal n = dec 20 n
+
+-- A horizontal rule's text: twelve U+2500 (box drawing light horizontal).
+abbrev pub rule : List ℕ
+rule = [ 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128 ]
+
+-- What joins two cells of a table row.
+abbrev pub bar : List ℕ
+bar = [ 32, 124, 32 ]
+
+-- What leads a `dd` after the quote prefix: four no-break spaces and a space.
+abbrev pub dd_mark : List ℕ
+dd_mark = [ 194, 160, 194, 160, 194, 160, 194, 160, 32 ]
+
+-- Whether text has a byte other than white space.
+abbrev pub ink : List ℕ → Bool
+ink [] = false
+ink (b ∷ r) = not (is_ws (b % 256)) || ink r
+
+-- The value of the first attribute named n.
+abbrev pub find_attr : List ℕ → List Attr → Option (List ℕ)
+find_attr n [] = None
+find_attr n (a ∷ rest) = cond (same a.name n) (Some a.value) (find_attr n rest)
+
+-- An ol's first number: its `start` attribute if that is one or more digits (the value stops
+-- growing at 1114112), else 1.
+abbrev pub num_of : Option (List ℕ) → ℕ
+num_of None = 1
+num_of (Some v) = cond (not (eqb (length v) 0) && all is_digit v) (dec_value v) 1
+
+-- A list's entry after an item: an ol counts on.
+abbrev pub bump : ℕ → ℕ
+bump v = cond (eqb v 0) 0 (inc v)
+
+-- What leads an item of a list d deep whose entry is v, after the quote prefix: the indentation,
+-- then nothing for a ul at the top (doc's item writes "- "), "- " for a deeper ul, "N. " for an ol.
+abbrev pub li_mark : ℕ → ℕ → List ℕ
+li_mark d v = indent (min (d - 1) 16) ++ cond (eqb v 0) (cond (eqb d 1) [] [ 45, 32 ]) (decimal (v - 1) ++ [ 46, 32 ])
+
+-- An item: its block's kind (doc's item for a top-level ul or outside any list, else a paragraph)
+-- and the context after it.
+abbrev pub li_with : Ctx → Option ℕ → ℕ × Ctx
+li_with c None = (3, record c { lead = qlead c.quote })
+li_with c (Some v) = (cond (eqb v 0 && eqb (length c.lists) 1) 3 0,
+    record c { lists = take (length c.lists - 1) c.lists ++ [ bump v ]; lead = qlead c.quote ++ li_mark (length c.lists) v })
+
+abbrev pub li_of : Ctx → ℕ × Ctx
+li_of c = li_with c (get_elem? c.lists (length c.lists - 1))
+
+abbrev pub lead_q : Ctx → Ctx
+lead_q c = record c { lead = qlead c.quote }
+
+abbrev pub q_in : Ctx → Ctx
+q_in c = record c { quote = inc c.quote; lead = qlead (inc c.quote) }
+
+abbrev pub q_out : Ctx → Ctx
+q_out c = record c { quote = c.quote - 1; lead = qlead (c.quote - 1) }
+
+abbrev pub list_in : ℕ → Ctx → Ctx
+list_in v c = record c { lists = c.lists ++ [ v ]; lead = qlead c.quote }
+
+abbrev pub list_out : Ctx → Ctx
+list_out c = record c { lists = take (length c.lists - 1) c.lists; lead = qlead c.quote }
+
+abbrev pub dd_in : Ctx → Ctx
+dd_in c = record c { lead = qlead c.quote ++ dd_mark }
+
+abbrev pub row : Ctx → Ctx
+row c = record c { lead = qlead c.quote; cell = false }
+
+abbrev pub cell_on : Ctx → Ctx
+cell_on c = record c { cell = true }
+
+abbrev pub hide_in : Ctx → Ctx
+hide_in c = record c { hide = inc c.hide }
+
+abbrev pub hide_out : Ctx → Ctx
+hide_out c = record c { hide = c.hide - 1 }
+
+-- A tag handled by `on_start`/`on_end` that ends the current block starts a new lead.
+abbrev pub fl : List ℕ → Bool
+fl n = is_break n && not (same n n_br)
+
+abbrev pub after_old : List ℕ → Ctx → Ctx
+after_old n c = cond (fl n) (lead_q c) c
+
+-- The builder's own bytes (a lead) read into the current block, with no marks in front.
+abbrev pub add_raw : Builder → List ℕ → Builder
+add_raw s a = cond s.pre (record s { prebuf = s.prebuf ++ bytes a })
+    (record s { words = (mfeed ((s.words, s.word), []) a).0.0; word = (mfeed ((s.words, s.word), []) a).0.1 })
+
+-- The state: the builder and the context. Before shown text with a byte other than white space,
+-- the lead is written and used up.
+abbrev pub lead_in : Builder × Ctx → List ℕ → Builder × Ctx
+lead_in p t = (cond (shown p.0 && ink t) (add_raw p.0 p.1.lead) p.0, cond (shown p.0 && ink t) (record p.1 { lead = [] }) p.1)
+
+abbrev pub say : Builder × Ctx → List ℕ → Builder × Ctx
+say p t = (on_text (lead_in p t).0 t, (lead_in p t).1)
+
+-- A new block of kind k, in context c.
+abbrev pub newblk : Builder × Ctx → ℕ → Ctx → Builder × Ctx
+newblk p k c = (record (flush p.0) { kind = k }, c)
+
+abbrev pub block : Builder × Ctx → Builder × Ctx
+block p = newblk p 0 (lead_q p.1)
+
+abbrev pub bold : Builder × Ctx → Bool → Builder × Ctx
+bold p on = (style p.0 n_b on, p.1)
+
+-- A cell: " | " in front of it unless it is the row's first.
+abbrev pub cell_b : Builder × Ctx → Builder × Ctx
+cell_b p = (cond p.1.cell (say p bar).0 p.0, cell_on (cond p.1.cell (say p bar).1 p.1))
+
+-- `hr`: a block of its own holding the rule; `blockquote`: a new block, one quote deeper; `ul`,
+-- `ol`: a new block and a list; `li`: a new block, an item or a numbered paragraph; `dt`: a new
+-- block in bold; `dd`: a new block led by indentation; `tr`: a new block (one line per row);
+-- `td`, `th`: a cell, `th` in bold.
+abbrev pub new_start : Builder × Ctx → List ℕ → List Attr → Builder × Ctx
+new_start p n attrs =
+    cond (same n n_hr) (block (say (block p) rule))
+    (cond (same n n_blockquote) (newblk p 0 (q_in p.1))
+    (cond (same n n_ul) (newblk p 0 (list_in 0 p.1))
+    (cond (same n n_ol) (newblk p 0 (list_in (num_of (find_attr n_start attrs) + 1) p.1))
+    (cond (same n n_li) (newblk p (li_of p.1).0 (li_of p.1).1)
+    (cond (same n n_dt) (bold (block p) true)
+    (cond (same n n_dd) (newblk p 0 (dd_in p.1))
+    (cond (same n n_tr) (newblk p 0 (row p.1))
+    (cond (same n n_td) (cell_b p)
+    (bold (cell_b p) true)))))))))
+
+abbrev pub is_new_start : List ℕ → Bool
+is_new_start n = same n n_hr || same n n_blockquote || same n n_ul || same n n_ol || same n n_li || same n n_dt
+    || same n n_dd || same n n_tr || same n n_td || same n n_th
+
+abbrev pub new_end : Builder × Ctx → List ℕ → Builder × Ctx
+new_end p n =
+    cond (same n n_blockquote) (newblk p 0 (q_out p.1))
+    (cond (same n n_ul || same n n_ol) (newblk p 0 (list_out p.1))
+    (cond (same n n_tr) (newblk p 0 (row p.1))
+    (cond (same n n_dt) (block (bold p false))
+    (cond (same n n_td) p
+    (bold p false)))))
+
+abbrev pub is_new_end : List ℕ → Bool
+is_new_end n = same n n_blockquote || same n n_ul || same n n_ol || same n n_tr || same n n_dt || same n n_td || same n n_th
+
+abbrev pub is_hider : List ℕ → Bool
+is_hider n = same n n_template || same n n_noscript
+
+-- Inside `template` or `noscript` every token is dropped, except that an <a> ends an open link.
+abbrev pub start_tok : Builder × Ctx → List ℕ → List Attr → Builder × Ctx
+start_tok p n attrs =
+    cond (is_hider n) (p.0, hide_in p.1)
+    (cond (ltb 0 p.1.hide) (cond (same n n_a) (close_link p.0) p.0, p.1)
+    (cond (is_new_start n) (new_start p n attrs)
+    (on_start p.0 n attrs, after_old n p.1)))
+
+abbrev pub end_tok : Builder × Ctx → List ℕ → Builder × Ctx
+end_tok p n =
+    cond (is_hider n) (p.0, hide_out p.1)
+    (cond (ltb 0 p.1.hide) p
+    (cond (is_new_end n) (new_end p n)
+    (on_end p.0 n, after_old n p.1)))
+
+abbrev pub text_tok : Builder × Ctx → List ℕ → Builder × Ctx
+text_tok p t = cond (ltb 0 p.1.hide) p (say p t)
+
+abbrev pub tok_step : Builder × Ctx → Token → Builder × Ctx
+tok_step p (Start n attrs) = start_tok p n attrs
+tok_step p (End n) = end_tok p n
+tok_step p (Text t) = text_tok p t
+tok_step p (Comment _) = p
+tok_step p (Doctype _) = p
 
 -- The document of the tokens of a page at `base`.
 abbrev pub to_document : List ℕ → List Token → List Block
-to_document base toks = (flush (close_link (foldl tok_step (bstart base) toks))).blocks
+to_document base toks = (flush (close_link (foldl tok_step (bstart base, ctx0) toks).0)).blocks
 
 -- ---- What is proved about the document
 --
@@ -527,8 +738,87 @@ vis_step s (End n) = (vis_end s.0 n, s.1 ++ cond (is_break n) [ 32 ] [])
 vis_step s (Comment _) = s
 vis_step s (Doctype _) = s
 
+-- Since wave 13 part 4 the state also holds the block context (`Ctx`, above), changed by the
+-- same tags as the builder's: the visible text then also holds the bytes the builder adds
+-- (`vtext`, `vnew_start`): the lead (`qpre`: "> " per blockquote; `li_mark`: indentation, "- "
+-- or the item's number and ". "; `dd_mark`) in front of a block's first text that is not all
+-- white space, `rule` for `hr`, `bar` between table cells; and text and tags inside `template`
+-- and `noscript` add nothing.
+pub record VS : Type 0 where
+  pub head : Bool
+  pub title : Bool
+  pub out : List ℕ
+  pub ctx : Ctx
+
+abbrev pub vs0 : VS
+vs0 = record { head = false; title = false; out = []; ctx = ctx0 }
+
+abbrev pub vshown : VS → Bool
+vshown v = not v.head || v.title
+
+abbrev pub vtext : VS → List ℕ → VS
+vtext v t =
+    cond (vshown v && ink t) (record v { out = v.out ++ (bytes v.ctx.lead ++ bytes t); ctx = record v.ctx { lead = [] } })
+    (record v { out = v.out ++ cond (vshown v) (bytes t) [] })
+
+abbrev pub vwith : VS → Ctx → VS
+vwith v c = record v { ctx = c }
+
+abbrev pub vblk : VS → Ctx → VS
+vblk v c = record v { out = v.out ++ [ 32 ]; ctx = c }
+
+abbrev pub vblock : VS → VS
+vblock v = vblk v (lead_q v.ctx)
+
+abbrev pub vcell_set : VS → VS
+vcell_set v = vwith v (cell_on v.ctx)
+
+abbrev pub vcell : VS → VS
+vcell v = vcell_set (cond v.ctx.cell (vtext v bar) v)
+
+abbrev pub vnew_start : VS → List ℕ → List Attr → VS
+vnew_start v n attrs =
+    cond (same n n_hr) (vblock (vtext (vblock v) rule))
+    (cond (same n n_blockquote) (vblk v (q_in v.ctx))
+    (cond (same n n_ul) (vblk v (list_in 0 v.ctx))
+    (cond (same n n_ol) (vblk v (list_in (num_of (find_attr n_start attrs) + 1) v.ctx))
+    (cond (same n n_li) (vblk v (li_of v.ctx).1)
+    (cond (same n n_dt) (vblock v)
+    (cond (same n n_dd) (vblk v (dd_in v.ctx))
+    (cond (same n n_tr) (vblk v (row v.ctx))
+    (cond (same n n_td) (vcell v)
+    (vcell v)))))))))
+
+abbrev pub vnew_end : VS → List ℕ → VS
+vnew_end v n =
+    cond (same n n_blockquote) (vblk v (q_out v.ctx))
+    (cond (same n n_ul || same n n_ol) (vblk v (list_out v.ctx))
+    (cond (same n n_tr) (vblk v (row v.ctx))
+    (cond (same n n_dt) (vblock v)
+    v)))
+
+-- A tag of the kinds before part 4, read as `vis_step` reads it.
+abbrev pub vold : VS → Token → VS
+vold v t = record v { head = (vis_step ((v.head, v.title), v.out) t).0.0; title = (vis_step ((v.head, v.title), v.out) t).0.1;
+    out = (vis_step ((v.head, v.title), v.out) t).1 }
+
+abbrev pub vstep : VS → Token → VS
+vstep v (Start n attrs) =
+    cond (is_hider n) (vwith v (hide_in v.ctx))
+    (cond (ltb 0 v.ctx.hide) v
+    (cond (is_new_start n) (vnew_start v n attrs)
+    (vwith (vold v (Start n attrs)) (after_old n v.ctx))))
+vstep v (End n) =
+    cond (is_hider n) (vwith v (hide_out v.ctx))
+    (cond (ltb 0 v.ctx.hide) v
+    (cond (is_new_end n) (vnew_end v n)
+    (vwith (vold v (End n)) (after_old n v.ctx))))
+vstep v (Text t) = cond (ltb 0 v.ctx.hide) v (vtext v t)
+vstep v (Comment _) = v
+vstep v (Doctype _) = v
+
 abbrev pub visible : List Token → List ℕ
-visible toks = (foldl vis_step ((false, false), []) toks).1
+visible toks = (foldl vstep vs0 toks).out
 
 abbrev pub lines_words : List (List ℕ) → List (List ℕ)
 lines_words [] = []

@@ -3,7 +3,9 @@
 
 use crate::bytes::{copy, is_ws, push_all, same, starts};
 use crate::url::link_target;
-use crate::{Attr, Builder, Token};
+use crate::{Attr, Builder, Ctx, Token};
+use crate::bytes::all_digits;
+use crate::entity::dec_value;
 use doc::{Block, Document};
 use std::mem;
 
@@ -694,17 +696,454 @@ impl Builder {
         }
         self.style(n, false);
     }
+}
 
-    fn step(&mut self, t: &Token)
-        ensures { self.new ≡ specs.tok_step self.old t.now }
-    {
-        match t {
-            Token::Start(n, attrs) => self.on_start(n.as_slice(), attrs.as_slice()),
-            Token::End(n) => self.on_end(n.as_slice()),
-            Token::Text(x) => self.on_text(x.as_slice()),
-            Token::Comment(_) => {}
-            Token::Doctype(_) => {}
+// ---- Block elements (wave 13, part 4): the builder beside its block context.
+
+/// `"> "` q times (`specs.qpre`).
+fn push_qpre(out: &mut Vec<u8>, q: usize)
+    ensures { out.new ≡ out.old ++ specs.qpre q }
+{
+    if q > 0 {
+        out.push(62);
+        out.push(32);
+        push_qpre(out, q - 1);
+    }
+}
+
+/// Two no-break spaces k times (`specs.indent`).
+fn push_indent(out: &mut Vec<u8>, k: usize)
+    ensures { out.new ≡ out.old ++ specs.indent k }
+{
+    if k > 0 {
+        out.push(194);
+        out.push(160);
+        out.push(194);
+        out.push(160);
+        push_indent(out, k - 1);
+    }
+}
+
+/// The decimal digits of `n` (`specs.dec`).
+fn push_dec(out: &mut Vec<u8>, fuel: usize, n: usize)
+    ensures { out.new ≡ out.old ++ specs.dec fuel n }
+{
+    if fuel > 0 && n >= 10 {
+        push_dec(out, fuel - 1, n / 10);
+    }
+    out.push(48 + (n % 10) as u8);
+}
+
+fn min16(k: usize) -> usize
+    ensures { result ≡ min k 16 }
+{
+    if k < 16 {
+        return k;
+    }
+    16
+}
+
+fn qlead(q: usize) -> Vec<u8>
+    ensures { result ≡ specs.qlead q }
+{
+    let mut out = Vec::new();
+    push_qpre(&mut out, min16(q));
+    out
+}
+
+fn inc(v: usize) -> usize
+    ensures { result ≡ specs.inc v }
+{
+    if v < 1114112 {
+        return v + 1;
+    }
+    v
+}
+
+/// Whether text has a byte other than white space (`specs.ink`).
+fn ink(t: &[u8]) -> bool
+    ensures { result ≡ specs.ink t.now }
+{
+    for &b in t {
+        if !is_ws(b) {
+            return true;
         }
+    }
+    false
+}
+
+fn find_attr(n: &[u8], attrs: &[Attr]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.find_attr n.now attrs.now }
+{
+    for a in attrs {
+        if same(a.name.as_slice(), n) {
+            return Some(copy(a.value.as_slice()));
+        }
+    }
+    None
+}
+
+fn num_of(o: Option<Vec<u8>>) -> usize
+    ensures value { result ≡ specs.num_of o }
+    ensures bound { result < 4294967296 }
+{
+    match o {
+        None => 1,
+        Some(v) => {
+            if v.len() != 0 && all_digits(v.as_slice()) {
+                return dec_value(v.as_slice()) as usize;
+            }
+            1
+        }
+    }
+}
+
+fn bump(v: usize) -> usize
+    ensures { result ≡ specs.bump v }
+{
+    if v == 0 {
+        return 0;
+    }
+    inc(v)
+}
+
+fn li_mark(out: &mut Vec<u8>, d: usize, v: usize)
+    ensures { out.new ≡ out.old ++ specs.li_mark d v }
+{
+    let k = if d > 0 { d - 1 } else { 0 };
+    push_indent(out, min16(k));
+    if v == 0 {
+        if d != 1 {
+            out.push(45);
+            out.push(32);
+        }
+    } else {
+        push_dec(out, 20, v - 1);
+        out.push(46);
+        out.push(32);
+    }
+}
+
+impl Ctx {
+    fn new() -> Ctx
+        ensures { result ≡ specs.ctx0 }
+    {
+        Ctx { hide: 0, quote: 0, lists: Vec::new(), lead: Vec::new(), cell: false }
+    }
+
+    fn lead_q(&mut self)
+        ensures { self.new ≡ specs.lead_q self.old }
+    {
+        self.lead = qlead(self.quote);
+    }
+
+    fn q_in(&mut self)
+        ensures { self.new ≡ specs.q_in self.old }
+    {
+        self.quote = inc(self.quote);
+        self.lead = qlead(self.quote);
+    }
+
+    fn q_out(&mut self)
+        ensures { self.new ≡ specs.q_out self.old }
+    {
+        if self.quote > 0 {
+            self.quote = self.quote - 1;
+        }
+        self.lead = qlead(self.quote);
+    }
+
+    fn list_in(&mut self, v: usize)
+        ensures { self.new ≡ specs.list_in v self.old }
+    {
+        self.lists.push(v);
+        self.lead = qlead(self.quote);
+    }
+
+    fn list_out(&mut self)
+        ensures { self.new ≡ specs.list_out self.old }
+    {
+        let _ = self.lists.pop();
+        self.lead = qlead(self.quote);
+    }
+
+    fn dd_in(&mut self)
+        ensures { self.new ≡ specs.dd_in self.old }
+    {
+        let mut l = qlead(self.quote);
+        push_all(&mut l, &[194, 160, 194, 160, 194, 160, 194, 160, 32]);
+        self.lead = l;
+    }
+
+    fn row(&mut self)
+        ensures { self.new ≡ specs.row self.old }
+    {
+        self.lead = qlead(self.quote);
+        self.cell = false;
+    }
+
+    fn hide_in(&mut self)
+        ensures { self.new ≡ specs.hide_in self.old }
+    {
+        self.hide = inc(self.hide);
+    }
+
+    fn hide_out(&mut self)
+        ensures { self.new ≡ specs.hide_out self.old }
+    {
+        if self.hide > 0 {
+            self.hide = self.hide - 1;
+        }
+    }
+
+    /// An item (`specs.li_of`): its block's kind, and the context after it.
+    fn li(&mut self) -> usize
+        ensures { (result, self.new) ≡ specs.li_of self.old }
+    {
+        let d = self.lists.len();
+        match self.lists.pop() {
+            None => {
+                self.lead = qlead(self.quote);
+                3
+            }
+            Some(v) => {
+                self.lists.push(bump(v));
+                let mut l = qlead(self.quote);
+                li_mark(&mut l, d, v);
+                self.lead = l;
+                if v == 0 && d == 1 {
+                    return 3;
+                }
+                0
+            }
+        }
+    }
+}
+
+impl Builder {
+    /// The builder's own bytes read into the current block with no marks (`specs.add_raw`).
+    fn add_raw(&mut self, a: &[u8])
+        ensures { self.new ≡ specs.add_raw self.old a.now }
+    {
+        if self.pre {
+            push_bytes(&mut self.prebuf, a);
+        } else {
+            let mut ms = Vec::new();
+            mfeed(&mut self.words, &mut self.word, &mut ms, a);
+        }
+    }
+
+    fn shows(&self) -> bool
+        ensures { result ≡ specs.shown self.now }
+    {
+        !self.head || self.title
+    }
+}
+
+fn lead_in(b: &mut Builder, c: &mut Ctx, t: &[u8])
+    ensures { (b.new, c.new) ≡ specs.lead_in (b.old, c.old) t.now }
+{
+    if b.shows() && ink(t) {
+        let l = mem::replace(&mut c.lead, Vec::new());
+        b.add_raw(l.as_slice());
+    }
+}
+
+fn say(b: &mut Builder, c: &mut Ctx, t: &[u8])
+    ensures { (b.new, c.new) ≡ specs.say (b.old, c.old) t.now }
+{
+    lead_in(b, c, t);
+    b.on_text(t);
+}
+
+/// A new paragraph block (`specs.block`).
+fn block(b: &mut Builder, c: &mut Ctx)
+    ensures { (b.new, c.new) ≡ specs.block (b.old, c.old) }
+{
+    b.flush();
+    b.kind = 0;
+    c.lead_q();
+}
+
+fn cell(b: &mut Builder, c: &mut Ctx)
+    ensures { (b.new, c.new) ≡ specs.cell_b (b.old, c.old) }
+{
+    if c.cell {
+        say(b, c, b" | ");
+    }
+    c.cell = true;
+}
+
+fn is_new_start(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_new_start n.now }
+{
+    same(n, b"hr") || same(n, b"blockquote") || same(n, b"ul") || same(n, b"ol") || same(n, b"li") || same(n, b"dt")
+        || same(n, b"dd") || same(n, b"tr") || same(n, b"td") || same(n, b"th")
+}
+
+fn is_new_end(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_new_end n.now }
+{
+    same(n, b"blockquote") || same(n, b"ul") || same(n, b"ol") || same(n, b"tr") || same(n, b"dt") || same(n, b"td") || same(n, b"th")
+}
+
+fn is_hider(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_hider n.now }
+{
+    same(n, b"template") || same(n, b"noscript")
+}
+
+fn new_start(b: &mut Builder, c: &mut Ctx, n: &[u8], attrs: &[Attr])
+    ensures { (b.new, c.new) ≡ specs.new_start (b.old, c.old) n.now attrs.now }
+{
+    if same(n, b"hr") {
+        block(b, c);
+        say(b, c, &[226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128, 226, 148, 128]);
+        block(b, c);
+        return;
+    }
+    if same(n, b"blockquote") {
+        b.flush();
+        b.kind = 0;
+        c.q_in();
+        return;
+    }
+    if same(n, b"ul") {
+        b.flush();
+        b.kind = 0;
+        c.list_in(0);
+        return;
+    }
+    if same(n, b"ol") {
+        let v = num_of(find_attr(b"start", attrs)) + 1;
+        b.flush();
+        b.kind = 0;
+        c.list_in(v);
+        return;
+    }
+    if same(n, b"li") {
+        b.flush();
+        let k = c.li();
+        b.kind = k;
+        return;
+    }
+    if same(n, b"dt") {
+        block(b, c);
+        b.style(b"b", true);
+        return;
+    }
+    if same(n, b"dd") {
+        b.flush();
+        b.kind = 0;
+        c.dd_in();
+        return;
+    }
+    if same(n, b"tr") {
+        b.flush();
+        b.kind = 0;
+        c.row();
+        return;
+    }
+    if same(n, b"td") {
+        cell(b, c);
+        return;
+    }
+    cell(b, c);
+    b.style(b"b", true);
+}
+
+fn new_end(b: &mut Builder, c: &mut Ctx, n: &[u8])
+    ensures { (b.new, c.new) ≡ specs.new_end (b.old, c.old) n.now }
+{
+    if same(n, b"blockquote") {
+        b.flush();
+        b.kind = 0;
+        c.q_out();
+        return;
+    }
+    if same(n, b"ul") || same(n, b"ol") {
+        b.flush();
+        b.kind = 0;
+        c.list_out();
+        return;
+    }
+    if same(n, b"tr") {
+        b.flush();
+        b.kind = 0;
+        c.row();
+        return;
+    }
+    if same(n, b"dt") {
+        b.style(b"b", false);
+        block(b, c);
+        return;
+    }
+    if same(n, b"td") {
+        return;
+    }
+    b.style(b"b", false);
+}
+
+fn after_old(c: &mut Ctx, n: &[u8])
+    ensures { c.new ≡ specs.after_old n.now c.old }
+{
+    if is_break(n) && !same(n, b"br") {
+        c.lead_q();
+    }
+}
+
+fn start_tok(b: &mut Builder, c: &mut Ctx, n: &[u8], attrs: &[Attr])
+    ensures { (b.new, c.new) ≡ specs.start_tok (b.old, c.old) n.now attrs.now }
+{
+    if is_hider(n) {
+        c.hide_in();
+        return;
+    }
+    if c.hide > 0 {
+        if same(n, b"a") {
+            b.close_link();
+        }
+        return;
+    }
+    if is_new_start(n) {
+        new_start(b, c, n, attrs);
+        return;
+    }
+    b.on_start(n, attrs);
+    after_old(c, n);
+}
+
+fn end_tok(b: &mut Builder, c: &mut Ctx, n: &[u8])
+    ensures { (b.new, c.new) ≡ specs.end_tok (b.old, c.old) n.now }
+{
+    if is_hider(n) {
+        c.hide_out();
+        return;
+    }
+    if c.hide > 0 {
+        return;
+    }
+    if is_new_end(n) {
+        new_end(b, c, n);
+        return;
+    }
+    b.on_end(n);
+    after_old(c, n);
+}
+
+fn tok_step(b: &mut Builder, c: &mut Ctx, t: &Token)
+    ensures { (b.new, c.new) ≡ specs.tok_step (b.old, c.old) t.now }
+{
+    match t {
+        Token::Start(n, attrs) => start_tok(b, c, n.as_slice(), attrs.as_slice()),
+        Token::End(n) => end_tok(b, c, n.as_slice()),
+        Token::Text(x) => {
+            if c.hide == 0 {
+                say(b, c, x.as_slice());
+            }
+        }
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
     }
 }
 
@@ -712,8 +1151,9 @@ pub(crate) fn blocks_of(toks: &[Token], base: &[u8]) -> Vec<Block>
     ensures { result ≡ specs.to_document base.now toks.now }
 {
     let mut b = Builder::new(base);
+    let mut c = Ctx::new();
     for t in toks {
-        b.step(t);
+        tok_step(&mut b, &mut c, t);
     }
     b.close_link();
     b.flush();
