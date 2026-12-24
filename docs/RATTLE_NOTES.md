@@ -1048,8 +1048,8 @@ From `image` on the display:
   something else and fails with an unrelated error.
 - **A λ inside a `let` needs a type** (`let g : (d : List ℕ) → … = λ d ok. …`); without one,
   inline the λ as an argument. The same for `let x = elim …`: annotate it.
-- **A constructor's name can't be a variable** (`zero`, `suc`): the pattern silently matches the
-  constructor; use `z`.
+- **A constructor's name can't be a variable** (`zero`, `suc`): a `let` or λ binding it fails;
+  use `z`.
 - **Implicit text or screen arguments** (`{t}`, `_` for a `Within`'s screen) often can't be
   inferred through a `ForAll`: make the lemma's arguments explicit and pass them.
 - **`omega` knows `%` by a literal:** `k ≡ at % 65536 → k ≤ at` and `(at - k) + k ≡ at` are
