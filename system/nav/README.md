@@ -11,14 +11,16 @@ panics, for every argument.
   `system/html` converts it, other text preformatted.
 - `pages`: the built-in `about:` pages, and the pages shown when a load fails.
 - `Session`: the browser (`browse::Browser`) and the load under way. It turns each `Load` the browser
-  asks for into an answer at once or into a `fetch::Fetch` of the resolved address, and shows what
-  each step of that fetch returns.
+  asks for into an answer at once or into a `fetch::Secure` fetch of the resolved address (`http:`
+  or `https:`; redirects may cross between them), shows what each step of that fetch returns, and
+  marks the page shown by its transport (`secure`: it came over TLS, so the server was
+  authenticated).
 
 Builds and tests (from the worktree root):
 
 ```
 tools/rbuild build //nav/... //browse/...   # the verdict: nav, browse, and the program
-tools/rbuild test //nav:all                 # 8 unit tests
+tools/rbuild test //nav:all                 # 10 unit tests
 make build/web.elf build/nucleus.elf        # the program
 python3 tests/web.py                        # the program on QEMU, driven over QMP
 ```
@@ -38,10 +40,12 @@ pub fn is_html(ct: &[u8], body: &[u8]) -> bool
 pub fn render(ct: &[u8], body: &[u8], url: &[u8]) -> Vec<u8>
 pub fn shown_for(url: &[u8], r: &HttpResponse) -> Vec<u8>
 
-pub struct Session { pub browser: Browser, pub load: Option<Loading>, pub params: Params }
-pub struct Loading { pub asked: Vec<u8>, pub url: Vec<u8>, pub fetch: Fetch }
+pub struct Session { pub browser: Browser, pub load: Option<Loading>, pub params: Params,
+                     pub anchors: Vec<Vec<u8>>, pub now: u64, pub entropy: Vec<[u8; 32]>,
+                     pub secure: bool, pub marks: Vec<bool> }
+pub struct Loading { pub asked: Vec<u8>, pub url: Vec<u8>, pub fetch: Secure }
 impl Session {
-    pub fn new(browser: Browser, params: Params) -> Session
+    pub fn new(browser: Browser, params: Params) -> Session      // no anchors, time 0, no randomness
     pub fn input(&mut self, input: browse::Input, store: &Store) -> Outcome    // redraw, quit, dropped load
     pub fn begin(&mut self, asked: Vec<u8>, store: &Store) -> Option<Loading>  // returns the load given up
     pub fn cancel(&mut self) -> Option<Loading>
@@ -84,19 +88,33 @@ impl Session {
 - **`Session::begin(asked)`** (called by `input` for each `Load` the browser asks for). Any load
   under way is given up and returned, so that the caller can close its connection. `asked` is
   resolved against the address of the page shown, and then:
-  - `http:`: a `Fetch` of the resolved address is set up, not started. The caller starts it with
+  - `http:` or `https:`: a `fetch::Secure` of the resolved address is set up, not started, with a
+    copy of the session's `anchors`, its `now` and all of its `entropy` (which is left empty: the
+    caller refills it before each input). The caller starts it with
     `fetch_step(.., Event::Start, ..)`;
-  - `https:`: a page saying it is not supported yet (the browser has no TLS);
   - `about:NAME`: the built-in page (`home`, `help`, `proofs`, `blank`), or a "no such page" page;
   - `store:` and 64 hex digits: the object of the store with that SHA-256, or a "not in the store"
     page;
   - anything else: an "unknown kind of address" page.
 
-  Every answer is given with `Browser::arrive`, under the resolved address.
-- **`Session::fetch_step(stack, ev, ..)`** steps the load's fetch (`Fetch::step`, which steps the
-  stack). A response is shown as `shown_for` shows it, and a failure as an error page naming the
-  `fetch::Error`. Both are shown under the fetch's address, which after redirects is the last
-  `Location`. The caller must keep `fetch`'s rule: every output of the stack goes to the fetch, in
+  Every answer is given with `Browser::arrive`, under the resolved address, and marked not
+  secure.
+- **The mark.** `secure` is the mark of the page shown; `marks` holds the marks of the pages on
+  the browser's history, in order. Each arrival pushes the old mark and sets the new one (only
+  if the browser took the answer: its history grew). `input` pops one mark for each page the
+  browser's history lost (back), and the page shown gets its own mark back.
+- **Fields the caller sets.** `anchors` (DER certificates, the only roots an `https:` server is
+  checked against), `now` (YYYYMMDDHHMMSS, UTC) and `entropy` (two 32-byte random values per TLS
+  connection) are read when a load begins.
+- **`Session::fetch_step(stack, ev, ..)`** steps the load's fetch (`Secure::step`, which steps
+  the stack). A response is shown as `shown_for` shows it, marked secure if the fetch's transport
+  is TLS, and a failure as an error page naming the `fetch::Error` (for `TlsFailed(a)`, by the
+  alert's class: certificate not accepted for 42/46/48, expired for 45, wrong host for 112,
+  handshake failure for 40/70/71/51 and others, connection failed for 80), marked not secure.
+  Both are shown under the fetch's address, which after redirects is the last `Location`. A
+  response at an `https:` address whose fetch is not on TLS is not shown ("Not authenticated");
+  this cannot happen on a plain step (proved, `plain_url`), and is checked so that an `https:`
+  page is never shown unmarked whatever the step. The caller must keep `fetch`'s rule: every output of the stack goes to the fetch, in
   order (`system/fetch/README.md`).
 - **`Session::cancel`**: the load under way is given up and returned; the browser no longer waits
   for it (`Browser::cancel`).
@@ -132,54 +150,81 @@ case is `print (html_page body url)`, where `html_page body url` is `html`'s own
 
 ### The session (`specs/Session.antt`)
 
-Below, `l` is the load under way before the step, and `g` is `fetch`'s `react l.fetch ev`, the
-fetch machine's step.
+Below, `l` is the load under way before the step, `m` its fetch machine (`machine l`, which is
+`l.fetch.core.fetch`, the `fetch::Fetch` inside the `Secure`), and `g` is `fetch`'s `react m ev`,
+the machine's step. A **plain step** (`PlainStep l ev`) is one whose URL is `http:` before and
+after the event (`m.transport ≡ Plain` and `g.transport ≡ Plain`): by `Secure::step`'s `plain`
+clause it is exactly the machine's step, so the clauses written for `fetch::Fetch` before this
+change hold of it unchanged. They now carry `PlainStep` as a premise (see "What is not
+established" for what that leaves out).
 
-- **`begin`, `web`**: if the resolved address `u = specs.resolve page.target asked` is `http:`, then
-  the load under way afterwards is `Started`: for `asked`, at `u`, with the fetch `fetch`'s
-  `fresh u params` (what `Fetch::new(u)` gives). With fetch's `url` clause (`HoldsUrl`) and its
-  `inputs` clause, this means the connection is made to the host and port of `u`, and the request
-  written is exactly `wire::write_request "GET" host path` for `u`'s host and path. This is **which
-  request a `Load` turns into**.
+- **`begin`, `web`** and **`https`**: if the resolved address `u = specs.resolve page.target asked`
+  is `http:` (resp. `https:`), then the load under way afterwards is `Started`: for `asked`, at `u`,
+  with the machine `fetch`'s `fresh u params` allowed TLS (`tls = true`, what `Secure::new(u)`
+  gives), and the session's anchors and time (`l.fetch.core.anchors ≡ self.old.anchors`,
+  `l.fetch.core.now ≡ self.old.now`). With fetch's `url` clause (`HoldsUrl`: transport `Tls` and
+  port 443 by default exactly for `https:`) and its `inputs` clause, the connection is made to the
+  host and port of `u`, and the request written is exactly `wire::write_request "GET" host path`.
+  This is **which request a `Load` turns into**.
 - **`begin`, `answered`**: any other address is answered at once, under `u`, if the browser was
-  waiting for `asked`. The page shown has target `u`, the page before goes on the history, and no
+  waiting for `asked`. The page shown has target `u`, the page before goes on the history, no load
+  is under way, and the page is marked not secure (`self.new.secure ≡ false`).
+- **`begin`, `trust`**; **`fetch_step`, `trust`**: the session's anchors and time do not change.
+- **`fetch_step`, `shown`** (`ShowsResponse`, every step, plain or TLS): if the step returns
+  `Shown` and the browser was waiting for `l.asked`, there are the fetch's state `c` after the
+  step and a response `r` such that
+  - `c`'s anchors and time are the load's (so, by `begin`, the session's when the load began);
+  - the page shown is `browse`'s `fresh c.fetch.url (shown_for c.fetch.url r)`, the page before
+    goes on the history, and nothing is pending;
+  - the mark is `c`'s transport: `secure ≡ true` exactly when it is `Tls`;
+  - if the mark is secure, `fetch`'s **`SecureDone c r`**: the TLS session on the connection
+    authenticated the server (`trust`'s `Authenticated`: the chain accepted for the session's
+    server name under the anchors at the time, CertificateVerify checked under the leaf's key,
+    Finished checked), under exactly the load's anchors and time; that name is the host of `c`'s
+    URL, which is an `https:` URL (`UrlHost`); and `r` is `wire`'s `parse_http` of the
+    application data the session reported, from its start (`D` with `received ≡ D ++ E`), its
+    body within the cap.
+- **`fetch_step`, `https`** (`HttpsSecure`): a page shown from a response at an `https:` address
+  (`classify page.target ≡ Https`) is marked secure, so `shown` gives it `SecureDone`. With
+  `shown`, this is **an `https:` page is shown only when the server was authenticated for its
+  host under the session's anchors and time, and the mark says secure exactly for pages that
+  came over TLS**. The mark comes from the fetch's transport, not from the URL text.
+- **`fetch_step`, `error`** (`ShowsError`): a failure is shown under the fetch's address after the
+  step, the page before on the history, marked not secure.
+- **`fetch_step`, `goes`** (`Goes`): while the step returns `Working` the browser is unchanged and
+  the load goes on for the same target and address, with the same anchors and time; otherwise no
   load is under way.
-- **`fetch_step`, `done`** (`ShowsDone`): if `g` returns `Done r` and the browser was waiting for
-  `l.asked`, then the page shown is exactly `browse`'s `fresh g.url (shown_for g.url r)`. That is the
-  bytes `shown_for` makes of r, parsed and laid out, under the fetch's address. The page before goes
-  on the history, and nothing is pending. With `fetch`'s `answer` clause (r is `wire`'s
-  `parse_http` of exactly the bytes the connection delivered, in order), this is **the page shown for
-  an `http:` target is `render` of exactly the body `fetch` returned for it**.
-- **`fetch_step`, `html`** (`ShowsHtml`, lemma `done-html` in `lemmas/Html.antt`, from the
-  `done` clause): if `g` returns `Done r`, the browser was waiting for `l.asked`, and `r` is HTML
-  as `render` decides it (`is_doc` false, `is_html` true for its `Content-Type` and body), then,
-  with `u = g.url`:
+- **`fetch_step`, `done`** (`ShowsDone`, plain steps): if `g` returns `Done r` and the browser was
+  waiting for `l.asked`, then the page shown is exactly `browse`'s `fresh g.url (shown_for g.url
+  r)`. With `fetch`'s `answer` clause (r is `wire`'s `parse_http` of exactly the bytes the
+  connection delivered, in order), this is **the page shown for an `http:` target is `render` of
+  exactly the body `fetch` returned for it**. That the "Not authenticated" check does not fire on
+  a plain step is the lemma `plain-done` (`lemmas/Url.antt`): from `Secure`'s invariant
+  (`Bound`'s `HoldsUrl`, read in `plain_url`), a machine on the `Plain` transport that holds a
+  connection is at a URL that `wire::parse_url` reads as not `https`, and by `wire`'s parser
+  (`parse-https`, `after_scheme-https`) such a URL does not start with `https://`.
+- **`fetch_step`, `html`** (`ShowsHtml`, plain steps, lemma `done-html` in `lemmas/Html.antt`,
+  from the `done` clause): if `g` returns `Done r`, the browser was waiting for `l.asked`, and `r`
+  is HTML as `render` decides it, then, with `u = g.url`:
   - `parse b'.page.bytes ≡ status_doc r.status (html_page r.body u)`: the document shown is
     exactly `html`'s document of the body at `u` (under the `HTTP 404` heading if the status is
     not 2xx). From doc's `parse-print` round trip and `html`'s `document-normal` (lemma
     `shown-html`; the heading is one line, `status-one`);
   - the page's lines are `layout view_columns` of that document, and its target is `u`;
   - `Each (LinkFrom u (tokenize r.body)) (parse b'.page.bytes)`: every link line's target is
-    `html`'s `link_target u h` for an `href` value `h` of an `a` start tag of the body (from
-    `document-links`; `status-links`);
-  - on a 2xx status, `doc_words (parse b'.page.bytes) ≡ hwords (visible (tokenize r.body))`: the
-    words shown, in order, are the words of the body's visible text (from `document-text`).
-
-  So **an HTML page is shown as exactly the document `html` makes of the body fetched, with
-  `html`'s guarantees about its words and links**.
-- **`fetch_step`, `requested`** (`FromRequest`, lemmas `done-url` and `done-held` in
-  `lemmas/Done.antt`): on the step that returns a response, the fetch's address is the one it held
-  before the step (`g.url ≡ l.fetch.url`), and it held a connection then (`conn l.fetch ≡ Some k`).
-  A redirect never returns a response on the step that follows it: it begins a new request.
-  `fetch`'s `HoldsUrl` ties that address to the host, port and path of the connection and the
-  request. So **the address shown is the address fetched; after redirects, the last one**.
-- **`fetch_step`, `failed`** (`ShowsFailed`): a failure is shown under `g.url`, and the page before
-  goes on the history.
-- **`fetch_step`, `kept`** (`Kept`): while `g` is pending, the browser is unchanged and the load
-  goes on with the fetch `settled g`. When the fetch is over, no load is under way.
-- **`fetch_step`, `stack`** (`StackRan`): the stack was stepped on exactly the inputs `g` decided,
-  in order (`fetch`'s `Ran`, with each step as `Stack::step` promises). With no load, the stack is
-  not stepped at all. The program's `/net` contract rests on this clause.
+    `html`'s `link_target u h` for an `href` value `h` of an `a` start tag of the body;
+  - on a 2xx status, `doc_words (parse b'.page.bytes) ≡ hwords (visible (tokenize r.body))`.
+- **`fetch_step`, `requested`** (`FromRequest`, plain steps, lemmas `done-url` and `done-held`):
+  on the step that returns a response, the machine's address is the one it held before the step
+  (`g.url ≡ m.url`), and it held a connection then.
+- **`fetch_step`, `failed`** (`ShowsFailed`, plain steps): a failure is shown under `g.url`, and
+  the page before goes on the history.
+- **`fetch_step`, `kept`** (`Kept`, plain steps): while `g` is pending, the browser is unchanged
+  and the load goes on with the machine `settled g` (same target and address). When the fetch is
+  over, no load is under way.
+- **`fetch_step`, `stack`** (`StackRan`, plain steps): the stack was stepped on exactly the inputs
+  `g` decided, in order (`fetch`'s `Ran`). With no load, the stack is not stepped at all. The
+  program's `/net` contract rests on this clause.
 - **`cancel`**: no load under way, and the browser waits for nothing (`pending ≡ None`).
 
 What `browse` adds for this (additions only; every earlier clause stays): `Browser::arrive`
