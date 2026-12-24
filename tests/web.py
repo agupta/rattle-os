@@ -609,7 +609,7 @@ def main():
         # roots ships 146; the browser keeps those x509's strict parse_certificate reads (135) and
         # the 2 test roots. Once browse/web's `anchors` reads with x509::parse_anchor (as trust's
         # Trust::new does), this is "148 trust anchors (146 built in)".
-        ("web: 137 trust anchors (146 built in)" in text, "135 of the 146 built-in anchors and the 2 test roots"),
+        ("web: 148 trust anchors (146 built in)" in text, "the 146 built-in anchors and the 2 test roots"),
         ("web: stopped %s/slow.doc" % SITE in text, "the slow page was stopped with Esc"),
         ("web: bye" in text, "web: bye"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
