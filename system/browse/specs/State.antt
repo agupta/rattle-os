@@ -17,9 +17,10 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.browse.types use Input, Key, Mouse, Loaded, Effect, Load, Redraw, Quit, Command, LineDown, LineUp,
     PageDown, PageUp, NextLink, PrevLink, Follow, Back, Go, Leave, Ignore
 from Rattle.doc.types use Style, Anchor
-from Rattle.doc.specs.Layout use Line, gap, layout, Each
+from Rattle.doc.specs.Layout use Line, gap, layout, links, Each
 from Rattle.doc.specs.Format use parse
-from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, set_rows, max_top, anchor, hit
+from Rattle.doc.specs.Inline use cell_link
+from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, set_rows, max_top, link_at, link_of
 from Rattle.doc.specs.Place use block_of, block_start, StartsBlock
 
 -- ---- Sizes
@@ -64,13 +65,15 @@ window_rows h = (h - 56) / 16
 -- ---- The state
 --
 -- A page: the target it was loaded from, the bytes loaded, the columns it is laid out at, a view of
--- those bytes parsed and laid out (doc's `View`: the lines, the top line, the rows shown), and the
--- selected link line, if any.
+-- those bytes parsed and laid out (doc's `View`: the lines, the top line, the rows shown), the
+-- targets of its links in document order (doc's `links`: inline links and link lines alike), and
+-- the selected link, if any, by its number in that list.
 pub record Page : Type 0 where
   pub target : List ℕ
   pub bytes : List ℕ
   pub columns : ℕ
   pub view : View
+  pub links : List (List ℕ)
   pub selected : Option ℕ
 
 -- The browser: the page shown, the pages before it (the most recent last), whether the address
@@ -95,7 +98,7 @@ pub record Browser : Type 0 where
 abbrev pub fresh_at : ℕ → ℕ → List ℕ → List ℕ → Page
 fresh_at c r t bytes =
     record { target = t; bytes = bytes; columns = c; view = record { lines = layout c (parse bytes); top = 0; rows = r };
-             selected = None }
+             links = links (parse bytes); selected = None }
 
 -- The same on the screen: 126 columns, 44 rows.
 abbrev pub fresh : List ℕ → List ℕ → Page
@@ -117,65 +120,81 @@ start_at c r t bytes =
     record { page = fresh_at (clamp_columns c) (clamp_rows r) t bytes; history = []; editing = false; address = [];
              pending = None; missing = None; px = 512; py = 384; columns = clamp_columns c; rows = clamp_rows r }
 
--- What every page keeps true (the code's `Page` type keeps it as its invariant): the selection, if
--- any, is a link line of the page's lines.
-abbrev pub SelOk : Option ℕ → List Line → Type 0
+-- What every page keeps true (the code's `Page` type keeps it as its invariant, with its links
+-- being doc's `links` of its bytes): the selection, if any, is one of the page's links.
+abbrev pub SelOk : Option ℕ → List (List ℕ) → Type 0
 SelOk None ls = ⊤
-SelOk (Some i) ls = (i < length ls) × (anchor (get_or ls i gap).style ≡ true)
+SelOk (Some k) ls = k < length ls
 
 -- ---- Links
 --
--- The first link line at or after line i, looking at n lines.
+-- A link is selected by its number. The first link with a cell among these cells, and the last
+-- (doc's `link_of`: the link a cell is part of, if any).
+abbrev pub first_link : List ℕ → Option ℕ
+first_link [] = None
+first_link (c ∷ cs) = elim (link_of c) [ None ↦ first_link cs | Some k ↦ Some k ]
+
+abbrev pub last_step : Option ℕ → ℕ → Option ℕ
+last_step acc c = elim (link_of c) [ None ↦ acc | Some k ↦ Some k ]
+
+abbrev pub last_link : List ℕ → Option ℕ
+last_link cs = foldl last_step None cs
+
+-- The first link with a cell on line i or a later one, looking at n lines.
 abbrev pub scan_next : List Line → ℕ → ℕ → Option ℕ
 scan_next ls i zero = None
-scan_next ls i (suc n) = cond (anchor (get_or ls i gap).style) (Some i) (scan_next ls (i + 1) n)
+scan_next ls i (suc n) = elim (first_link (get_or ls i gap).cells) [ None ↦ scan_next ls (i + 1) n | Some k ↦ Some k ]
 
--- The last link line before line k.
+-- The last link with a cell on a line before line k.
 abbrev pub scan_prev : List Line → ℕ → Option ℕ
 scan_prev ls zero = None
-scan_prev ls (suc k) = cond (anchor (get_or ls k gap).style) (Some k) (scan_prev ls k)
+scan_prev ls (suc k) = elim (last_link (get_or ls k gap).cells) [ None ↦ scan_prev ls k | Some j ↦ Some j ]
 
--- "Next link": the first link line after the selected one, or, with none selected, from the top
--- line of the view.
-abbrev pub next_start : Page → ℕ
-next_start p = elim p.selected [ None ↦ p.view.top | Some i ↦ i + 1 ]
-
+-- "Next link": the link after the selected one (if the selected one is a link of the page), or,
+-- with none selected, the first link with a cell on the top line of the view or below it.
 abbrev pub next_link : Page → Option ℕ
-next_link p = scan_next p.view.lines (next_start p) (length p.view.lines - next_start p)
+next_link p = elim p.selected [
+  | None ↦ scan_next p.view.lines p.view.top (length p.view.lines - p.view.top)
+  | Some k ↦ cond (ltb k (length p.links)) (Some (k + 1)) None ]
 
--- "Previous link": the last link line before the selected one, or, with none selected, before the
--- bottom of the view.
-abbrev pub prev_end : Page → ℕ
-prev_end p = elim p.selected [ None ↦ min (p.view.top + p.view.rows) (length p.view.lines) | Some i ↦ i ]
-
+-- "Previous link": the link before the selected one, or, with none selected, the last link with a
+-- cell above the bottom of the view.
 abbrev pub prev_link : Page → Option ℕ
-prev_link p = scan_prev p.view.lines (prev_end p)
+prev_link p = elim p.selected [
+  | None ↦ scan_prev p.view.lines (min (p.view.top + p.view.rows) (length p.view.lines))
+  | Some k ↦ cond (eqb k 0) None (Some (k - 1)) ]
+
+-- Whether link k has a cell among these cells.
+abbrev pub has_link : List ℕ → ℕ → Bool
+has_link [] k = false
+has_link (c ∷ cs) k = eqb (cell_link c) (k + 1) || has_link cs k
+
+-- The first line from line i (looking at n lines) with a cell of link k.
+abbrev pub line_of : List Line → ℕ → ℕ → ℕ → Option ℕ
+line_of ls k i zero = None
+line_of ls k i (suc n) = cond (has_link (get_or ls i gap).cells k) (Some i) (line_of ls k (i + 1) n)
 
 -- Scrolls as little as needed to show line i.
 abbrev pub reveal : View → ℕ → View
 reveal v i = cond (ltb i v.top) (scroll_to v i) (cond (leb (v.top + v.rows) i) (scroll_to v (i + 1 - v.rows)) v)
+
+-- Scrolls as little as needed to show the first line of link k (not at all if no line has it).
+abbrev pub reveal_link : View → ℕ → View
+reveal_link v k = elim (line_of v.lines k 0 (length v.lines)) [ None ↦ v | Some i ↦ reveal v i ]
 
 -- ---- Laying a page out again at another size
 --
 -- A page laid out at another width is the same bytes laid out again. Its top line is the first line
 -- of the block (doc's `block_of`: the paragraph, heading, item, link or preformatted block) that held
 -- the top line before, or the last screenful if that line is below it (`scroll_to` clamps). The
--- selected link line, if any, becomes the first line of its block if that line is a link line, and
--- nothing is selected otherwise.
-
-abbrev pub sel_at : List Line → ℕ → Option ℕ
-sel_at ls j = cond (anchor (get_or ls j gap).style) (Some j) None
-
-abbrev pub moved : List Line → List Line → Option ℕ → Option ℕ
-moved old ls None = None
-moved old ls (Some i) = sel_at ls (block_start ls (block_of old i))
+-- links are the same (they depend on the bytes only), and so is the selection.
 
 abbrev pub relaid : ℕ → ℕ → Page → Page
 relaid c r p =
     record { target = p.target; bytes = p.bytes; columns = c;
              view = scroll_to (record { lines = layout c (parse p.bytes); top = 0; rows = r })
                       (block_start (layout c (parse p.bytes)) (block_of p.view.lines p.view.top));
-             selected = moved p.view.lines (layout c (parse p.bytes)) p.selected }
+             links = links (parse p.bytes); selected = p.selected }
 
 -- Page p for c columns and r rows: unchanged if it has them; with only its rows changed (doc's
 -- `set_rows`: the top line stays unless the view must move up) if it has c columns; else laid out
@@ -196,9 +215,13 @@ resize b c r = record b { page = fit (clamp_columns c) (clamp_rows r) b.page; co
 abbrev pub with_view : Browser → View → Browser
 with_view b v = record b { page = record b.page { view = v } }
 
+-- Selecting link k, if the page has it: the view shows its first line.
 abbrev pub select : Browser → Option ℕ → Browser × List Effect
 select b None = (b, [])
-select b (Some i) = (record b { page = record b.page { view = reveal b.page.view i; selected = Some i } }, [ Redraw ])
+select b (Some k) =
+    cond (ltb k (length b.page.links))
+      (record b { page = record b.page { view = reveal_link b.page.view k; selected = Some k } }, [ Redraw ])
+      (b, [])
 
 -- Asking for target t: it becomes the pending load.
 abbrev pub issue : Browser → List ℕ → Browser × List Effect
@@ -206,10 +229,11 @@ issue b t = (record b { pending = Some t; missing = None }, [ Load t, Redraw ])
 
 -- Enter: follows the selected link, if any.
 abbrev pub follow : Browser → Browser × List Effect
-follow b = elim b.page.selected [ None ↦ (b, []) | Some i ↦ issue b (get_or b.page.view.lines i gap).target ]
+follow b = elim b.page.selected [ None ↦ (b, []) | Some k ↦ issue b (get_or b.page.links k []) ]
 
 abbrev pub blank : Page
-blank = record { target = []; bytes = []; columns = 0; view = record { lines = []; top = 0; rows = 0 }; selected = None }
+blank = record { target = []; bytes = []; columns = 0; view = record { lines = []; top = 0; rows = 0 }; links = [];
+                 selected = None }
 
 -- Back: the most recent page of the history comes back as it was (scroll position and selection
 -- included), fitted to the browser's size (`fit`: unchanged if the browser was not resized since it
@@ -270,13 +294,16 @@ edit_key b c =
 abbrev pub point : Browser → ℕ → ℕ → Browser
 point b x y = record b { px = min x 1023; py = min y 767 }
 
--- A click: on a link line of the view, it selects that line and follows it.
+-- A click: on a cell of a link (doc's `link_at`) the page has, it selects that link and follows it.
 abbrev pub on_hit : Browser → Option ℕ → Browser × List Effect
 on_hit b None = (b, [ Redraw ])
-on_hit b (Some i) = issue (record b { page = record b.page { selected = Some i } }) (get_or b.page.view.lines i gap).target
+on_hit b (Some k) =
+    cond (ltb k (length b.page.links))
+      (issue (record b { page = record b.page { selected = Some k } }) (get_or b.page.links k []))
+      (b, [ Redraw ])
 
 abbrev pub click : Browser → Browser × List Effect
-click b = cond (leb view_x b.px && leb view_y b.py) (on_hit b (hit b.page.view (b.px - view_x) (b.py - view_y))) (b, [ Redraw ])
+click b = cond (leb view_x b.px && leb view_y b.py) (on_hit b (link_at b.page.view (b.px - view_x) (b.py - view_y))) (b, [ Redraw ])
 
 -- Byte lists equal, as a test.
 abbrev pub same : List ℕ → List ℕ → Bool
@@ -312,10 +339,10 @@ loads (Load t ∷ rest) = t ∷ loads rest
 loads (Redraw ∷ rest) = loads rest
 loads (Quit ∷ rest) = loads rest
 
--- Target t is a link of page p: the target of one of its link lines.
+-- Target t is a link of page p: the target of one of its links (an inline link or a link line;
+-- the page's links are doc's `links` of its bytes, the `Page` type's invariant).
 abbrev pub IsLinkOf : Page → List ℕ → Type 0
-IsLinkOf p t = (i : ℕ) × (i < length p.view.lines) × (anchor (get_or p.view.lines i gap).style ≡ true)
-    × ((get_or p.view.lines i gap).target ≡ t)
+IsLinkOf p t = (k : ℕ) × (k < length p.links) × (get_or p.links k [] ≡ t)
 
 -- A load may be asked for in state b only for a link of the page shown, or for the address being
 -- edited.
@@ -350,7 +377,6 @@ TopKept p q =
       → ((block_of q.view.lines q.view.top ≡ block_of p.view.lines p.view.top) × StartsBlock q.view.lines q.view.top)
         ⊎ ((q.view.top ≡ max_top q.view) × (block_of q.view.lines q.view.top ≤ block_of p.view.lines p.view.top)))
 
--- Of the selection: a link line selected in q is in the block of the line selected in p (so it shows
--- the same link: a link is one block).
+-- Of the selection: it is the same link (links are numbered in the bytes, whatever the columns).
 abbrev pub SelKept : Page → Page → Type 0
-SelKept p q = (j : ℕ) → q.selected ≡ Some j → (i : ℕ) × (p.selected ≡ Some i) × (block_of q.view.lines j ≡ block_of p.view.lines i)
+SelKept p q = q.selected ≡ p.selected

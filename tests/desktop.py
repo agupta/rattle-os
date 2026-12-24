@@ -269,16 +269,8 @@ class Browser(web.Web):
         view = bm.Surface(p.cols * 8, p.rows * 16, bm.PAGE)
         for r in range(p.rows):
             i = p.top + r
-            style, prefix, text, _ = p.lines[i] if i < len(p.lines) else ("gap", b"", b"", b"")
-            bg = bm.CODE_BG if style == "code" else bm.PAGE
-            view.fill_rect(0, 16 * r, view.w, 16, bg)
-            view.text(0, 16 * r, prefix + text, bm.FG[style], bg)
+            view.row(16 * r, p.lines[i] if i < len(p.lines) else ("gap", "", "", b"", []), p.sel)
         s.blit(view, bm.VIEW_X, bm.VIEW_Y)
-        if p.sel is not None and p.top <= p.sel < p.top + p.rows:
-            y = bm.VIEW_Y + 16 * (p.sel - p.top)
-            _, prefix, text, _ = p.lines[p.sel]
-            s.fill_rect(bm.VIEW_X, y, p.cols * 8, 16, bm.MARK_BG)
-            s.text(bm.VIEW_X, y, prefix + text, bm.MARK_FG, bm.MARK_BG)
         s.fill_rect(0, self.h - 24, self.w, 24, bm.BAR)
         s.text(8, self.h - 20, self.status(), bm.BAR_TEXT, bm.BAR)
         if self.mark() != "local":
@@ -510,11 +502,12 @@ def typed(text):
 
 
 def link_point(m, wid, target):
-    """Where on the screen the browser in window wid shows the link to target: its line, 12 pixels in."""
+    """Where on the screen the browser in window wid shows the link to target: the middle of its
+    first cell's left half."""
     b = m.webs[wid][1]
-    i = b.link(target)
+    i, col = b.link(target)
     w = m.d.find(wid)
-    cx, cy = bm.VIEW_X + 12, bm.VIEW_Y + 16 * (i - b.page.top) + 8
+    cx, cy = bm.VIEW_X + 8 * col + 4, bm.VIEW_Y + 16 * (i - b.page.top) + 8
     return w.x + 2 + cx, BAR_H + w.y + 22 + cy
 
 
