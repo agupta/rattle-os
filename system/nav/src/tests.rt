@@ -248,7 +248,8 @@ fn follows_a_relative_link() {
         Some(l) => {
             assert!(same(l.asked.as_slice(), b"next.doc"));
             assert!(same(l.url.as_slice(), b"http://10.0.2.2:8092/d/next.doc"));
-            assert!(same(l.fetch.url.as_slice(), b"http://10.0.2.2:8092/d/next.doc"));
+            assert!(same(l.fetch.url(), b"http://10.0.2.2:8092/d/next.doc"));
+            assert!(!l.fetch.is_tls());
         }
         None => assert!(false),
     }
@@ -282,16 +283,23 @@ fn follows_a_relative_link() {
     assert!(same(s.browser.target(), b"http://10.0.2.2:8092/d/next.doc"));
     assert!(same(s.browser.line_bytes(0).as_slice(), b"Next"));
     assert!(s.browser.depth() == 1);
-    // https: is answered at once with a page saying it is not supported.
+    assert!(!s.secure && s.marks.len() == 1);
+    // An https: link starts a TLS fetch of it.
     let _ = s.input(Input::Key(b'b'), &store);
     assert!(same(s.browser.target(), b"http://10.0.2.2:8092/d/start.doc"));
+    assert!(s.marks.len() == 0);
     let _ = s.input(Input::Key(b'n'), &store);
     let _ = s.input(Input::Key(10), &store);
-    assert!(s.load.is_none());
-    assert!(same(s.browser.target(), b"https://h/s"));
-    assert!(same(s.browser.line_bytes(0).as_slice(), b"https is not supported yet"));
+    match &s.load {
+        Some(l) => {
+            assert!(same(l.fetch.url(), b"https://h/s"));
+            assert!(l.fetch.phase() == fetch::IDLE);
+        }
+        None => assert!(false),
+    }
+    let dropped = s.cancel();
+    assert!(dropped.is_some());
     // An about: page, and cancelling a load.
-    let _ = s.input(Input::Key(b'b'), &store);
     let _ = s.input(Input::Key(b'p'), &store);
     let _ = s.input(Input::Key(10), &store);
     assert!(s.load.is_some());
@@ -301,4 +309,76 @@ fn follows_a_relative_link() {
     let _ = s.input(Input::Key(b'n'), &store);
     let _ = s.input(Input::Key(10), &store);
     assert!(same(s.browser.target(), b"about:help"));
+    assert!(!s.secure && s.marks.len() == 1);
+}
+
+fn first(a: u8) -> Vec<u8> {
+    let page = pages::fetch_failed(b"https://h/", fetch::Error::TlsFailed(a));
+    let mut out = Vec::new();
+    for &c in page.as_slice() {
+        if c == b'\n' {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The error pages for TLS failures, by alert.
+#[test]
+#[partial]
+fn tls_error_pages() {
+    assert!(same(first(42).as_slice(), b"# Certificate not accepted"));
+    assert!(same(first(48).as_slice(), b"# Certificate not accepted"));
+    assert!(same(first(45).as_slice(), b"# Certificate expired"));
+    assert!(same(first(112).as_slice(), b"# Wrong host"));
+    assert!(same(first(40).as_slice(), b"# TLS handshake failure"));
+    assert!(same(first(80).as_slice(), b"# TLS connection failed"));
+    assert!(same(first(10).as_slice(), b"# TLS handshake failure"));
+}
+
+/// An https: load through a real stack: the connection goes to port 443, and with no randomness
+/// left the TLS session can't be made, so the load fails with alert 80 and its error page.
+#[test]
+#[partial]
+fn https_without_randomness_fails() {
+    let browser = Browser::new(bytes(b"about:blank"), bytes(b""));
+    let mut s = Session::new(browser, params());
+    let store = Store::new();
+    let _ = s.input(Input::Key(b'g'), &store);
+    for &c in b"https://10.0.2.2/s".iter() {
+        let _ = s.input(Input::Key(c), &store);
+    }
+    let _ = s.input(Input::Key(10), &store);
+    assert!(s.load.is_some());
+    let cfg = Config {
+        me: Identity { mac: [0x52, 0x54, 0x00, 0x12, 0x34, 0x56], ip: [10, 0, 2, 15] },
+        gateway: [10, 0, 2, 2],
+        netmask: [255, 255, 255, 0],
+    };
+    let mut st = Stack::new(cfg, 1);
+    let mut frames = Vec::new();
+    let mut told = Vec::new();
+    assert!(progress(s.fetch_step(&mut st, Event::Start, &mut frames, &mut told)) == 1);
+    match &s.load {
+        Some(l) => assert!(l.fetch.is_tls()),
+        None => assert!(false),
+    }
+    let mut slot = 99;
+    for o in told.as_slice() {
+        match o {
+            Output::Opened(k) => slot = *k,
+            _ => {}
+        }
+    }
+    assert!(slot < 8);
+    let mut told2 = Vec::new();
+    for o in told {
+        assert!(progress(s.fetch_step(&mut st, Event::Out(o), &mut frames, &mut told2)) == 1);
+    }
+    assert!(progress(s.fetch_step(&mut st, Event::Out(Output::Status(slot, State::Established)), &mut frames, &mut told2)) == 3);
+    assert!(s.load.is_none());
+    assert!(same(s.browser.target(), b"https://10.0.2.2/s"));
+    assert!(same(s.browser.line_bytes(0).as_slice(), b"TLS connection failed"));
+    assert!(!s.secure);
 }

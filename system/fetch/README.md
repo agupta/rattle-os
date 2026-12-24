@@ -86,6 +86,11 @@ stepped) and `Quad.antt`. `Secure` is in `src/secure.rt` (its types `Core` and `
   TLS connection with none left fails with `TlsFailed(80)`).
 - **`Secure::step(&mut self, stack, ev, frames, told) -> Status`**, used exactly as
   `Fetch::step` (the same rule about `told`). **`Secure::is_over(&self) -> bool`.**
+- **Readers** (added for `nav`): `Secure::url(&self) -> &[u8]` (ensures `result ≡
+  self.core.fetch.url`), `Secure::is_tls(&self) -> bool` (ensures `result ≡ specs.is_tls
+  self.core.fetch`, the machine's transport), `Secure::phase(&self) -> u8` and
+  `Secure::slot(&self) -> u8` (the machine's phase and connection slot, as `Fetch`'s; no
+  clause beyond safety).
 - **`quad::literal(&[u8]) -> Option<[u8; 4]>`**: four decimal parts of 1–3 digits, each at most
   255, separated by single dots.
 - **Not in `wire` before**: `ResponseParser::body_len` (added to `wire`, with

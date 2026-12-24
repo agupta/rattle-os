@@ -1,12 +1,12 @@
 //! The session (`specs/Session.antt`): the browser's loads turned into answers (built-in pages,
-//! store objects, error pages) or into a `fetch::Fetch` of the resolved address, and what each
-//! step of that fetch does to the browser.
+//! store objects, error pages) or into a `fetch::Secure` fetch of the resolved address (`http:` or
+//! `https:`), and what each step of that fetch does to the browser and to the page's mark.
 
 use crate::{pages, Kind, Loading, Progress, Session};
 use crate::render::shown_for;
 use crate::resolve::{classify, resolve};
 use browse::{Browser, Effect, Input};
-use fetch::{Event, Fetch, Params, Status};
+use fetch::{Event, Params, Secure, Status};
 use stack::{Output, Stack};
 use std::mem;
 use store::Store;
@@ -26,48 +26,54 @@ pub struct Outcome {
 }
 
 impl Session {
-    /// The session of `browser`, with no load under way.
+    /// The session of `browser`, with no load under way, no trust anchors (every `https:` server
+    /// is refused until some are given), time 0 and no randomness (a TLS connection fails until
+    /// some is given). The caller sets `anchors`, `now` and `entropy`.
     pub fn new(browser: Browser, params: Params) -> Session
         ensures { (result.load ≡ None) × (result.params ≡ params) }
+        ensures trust { (result.anchors ≡ []) × (result.secure ≡ false) × (result.marks ≡ []) }
     {
-        Session { browser, load: None, params }
+        Session { browser, load: None, params, anchors: Vec::new(), now: 0, entropy: Vec::new(), secure: false, marks: Vec::new() }
     }
 
     /// The browser's load of target `asked`. Any load under way is given up (and returned). The
-    /// target is resolved against the address of the page shown. A web address starts a fetch
-    /// (`Started`); any other is answered at once, under the resolved address: a built-in page, an
-    /// object of `store`, or an error page.
+    /// target is resolved against the address of the page shown. An `http:` or `https:` address
+    /// starts a `Secure` fetch (`Started`) under the session's anchors and time, with all of the
+    /// session's randomness; any other is answered at once, under the resolved address: a
+    /// built-in page, an object of `store`, or an error page, marked not secure.
     pub fn begin(&mut self, asked: Vec<u8>, store: &Store) -> Option<Loading>
         ensures web {
             specs.classify (specs.resolve self.old.browser.page.target asked) ≡ types.Web
               → specs.Started self.new.load asked (specs.resolve self.old.browser.page.target asked) self.old.params
+                  self.old.anchors self.old.now
+        }
+        ensures https {
+            specs.classify (specs.resolve self.old.browser.page.target asked) ≡ types.Https
+              → specs.Started self.new.load asked (specs.resolve self.old.browser.page.target asked) self.old.params
+                  self.old.anchors self.old.now
         }
         ensures answered {
             specs.classify (specs.resolve self.old.browser.page.target asked) ≢ types.Web
+              → specs.classify (specs.resolve self.old.browser.page.target asked) ≢ types.Https
               → self.old.browser.pending ≡ Some asked
               → (self.new.browser.page.target ≡ specs.resolve self.old.browser.page.target asked)
                 × (self.new.browser.history ≡ self.old.browser.history ++ [ self.old.browser.page ])
-                × (self.new.load ≡ None)
+                × (self.new.load ≡ None) × (self.new.secure ≡ false)
         }
         ensures params { self.new.params ≡ self.old.params }
+        ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
     {
         let dropped = mem::replace(&mut self.load, None);
         let url = resolve(self.browser.target(), asked.as_slice());
         match classify(url.as_slice()) {
-            Kind::Web => {
-                let fetch = Fetch::new(url.as_slice(), self.params);
-                self.load = Some(Loading { asked, url, fetch });
-            }
-            Kind::Https => {
-                let bytes = pages::https(url.as_slice());
-                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
-            }
+            Kind::Web => self.start(asked, url),
+            Kind::Https => self.start(asked, url),
             Kind::About => {
                 let bytes = match pages::about(&url[6..]) {
                     Some(b) => b,
                     None => pages::no_about(url.as_slice()),
                 };
-                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+                self.show(asked.as_slice(), url, bytes, false);
             }
             Kind::Store => {
                 let bytes = match pages::store_hash(url.as_slice()) {
@@ -77,19 +83,65 @@ impl Session {
                     },
                     None => pages::no_object(url.as_slice(), false),
                 };
-                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+                self.show(asked.as_slice(), url, bytes, false);
             }
             Kind::Unknown => {
                 let bytes = pages::unknown(url.as_slice());
-                let _ = self.browser.arrive(asked.as_slice(), url, bytes);
+                self.show(asked.as_slice(), url, bytes, false);
             }
         }
         dropped
     }
 
-    /// One input for the browser, and the loads it asks for.
+    /// Sets up the fetch of `url` for target `asked` (not started).
+    fn start(&mut self, asked: Vec<u8>, url: Vec<u8>)
+        ensures started { specs.Started self.new.load asked url self.old.params self.old.anchors self.old.now }
+        ensures params { self.new.params ≡ self.old.params }
+        ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
+    {
+        let entropy = mem::replace(&mut self.entropy, Vec::new());
+        let anchors = copy_all(self.anchors.as_slice());
+        let fetch = Secure::new(url.as_slice(), self.params, anchors, self.now, entropy);
+        self.load = Some(Loading { asked, url, fetch });
+    }
+
+    /// The answer `bytes` for target `asked`, shown under `url` with the mark `secure` if the
+    /// browser was waiting for it; the mark of the page before goes on `marks`.
+    fn show(&mut self, asked: &[u8], url: Vec<u8>, bytes: Vec<u8>, secure: bool)
+        ensures arrived {
+            self.old.browser.pending ≡ Some asked.now
+              → (self.new.browser.page ≡ browse.fresh url bytes)
+                × (self.new.browser.history ≡ self.old.browser.history ++ [ self.old.browser.page ])
+                × (self.new.browser.pending ≡ None) × (self.new.secure ≡ secure)
+        }
+        ensures kept {
+            (self.new.load ≡ self.old.load) × (self.new.params ≡ self.old.params)
+              × (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now)
+        }
+    {
+        let depth = self.browser.depth();
+        let _ = self.browser.arrive(asked, url, bytes);
+        if self.browser.depth() != depth {
+            self.marks.push(self.secure);
+            self.secure = secure;
+        }
+    }
+
+    /// One input for the browser, and the loads it asks for. When the input takes the browser back
+    /// (its history shrinks), the marks of the pages left go too, and the page shown gets its own
+    /// mark back.
     pub fn input(&mut self, input: Input, store: &Store) -> Outcome {
+        let depth = self.browser.depth();
         let effects = self.browser.step(input);
+        let after = self.browser.depth();
+        let mut gone = if after < depth { depth - after } else { 0 };
+        while gone > 0 {
+            match self.marks.pop() {
+                Some(m) => self.secure = m,
+                None => self.secure = false,
+            }
+            gone -= 1;
+        }
         let mut out = Outcome { redraw: false, quit: false, dropped: None };
         for e in effects {
             match e {
@@ -117,11 +169,18 @@ impl Session {
         mem::replace(&mut self.load, None)
     }
 
-    /// One event for the load's fetch (`Fetch::step`, which steps `stack`): a response is shown as
+    /// One event for the load's fetch (`Secure::step`, which steps `stack`): a response is shown as
     /// `shown_for` shows it (an HTML one as `html`'s document of its body), a failure as an error
-    /// page, both under the fetch's address.
+    /// page, both under the fetch's address. A page from a response is marked secure exactly when
+    /// it came over TLS, which means the server was authenticated (`shown`); an `https:` page is
+    /// always marked secure (`https`).
     pub fn fetch_step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Progress
         ensures stack { specs.StackRan self.old.load ev stack.old frames.old told.old stack.new frames.new told.new }
+        ensures shown { specs.ShowsResponse self.old.load ev self.old.browser self.new.browser result self.new.secure }
+        ensures https { specs.HttpsSecure self.old.load ev self.old.browser self.new.browser result self.new.secure }
+        ensures error { specs.ShowsError self.old.load ev self.old.browser self.new.browser result self.new.secure }
+        ensures goes { specs.Goes self.old.load ev self.old.browser self.new.browser self.new.load result }
+        ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
         ensures done { specs.ShowsDone self.old.load ev self.old.browser self.new.browser }
         ensures html { specs.ShowsHtml self.old.load ev self.old.browser self.new.browser }
         ensures failed { specs.ShowsFailed self.old.load ev self.old.browser self.new.browser }
@@ -138,6 +197,11 @@ impl Session {
     fn step_load(&mut self, l: Loading, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Progress
         requires { self.old.load ≡ None }
         ensures stack { specs.StackRan (Some l) ev stack.old frames.old told.old stack.new frames.new told.new }
+        ensures shown { specs.ShowsResponse (Some l) ev self.old.browser self.new.browser result self.new.secure }
+        ensures https { specs.HttpsSecure (Some l) ev self.old.browser self.new.browser result self.new.secure }
+        ensures error { specs.ShowsError (Some l) ev self.old.browser self.new.browser result self.new.secure }
+        ensures goes { specs.Goes (Some l) ev self.old.browser self.new.browser self.new.load result }
+        ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
         ensures done { specs.ShowsDone (Some l) ev self.old.browser self.new.browser }
         ensures failed { specs.ShowsFailed (Some l) ev self.old.browser self.new.browser }
         ensures kept { specs.Kept (Some l) ev self.old.browser self.new.browser self.new.load }
@@ -145,6 +209,7 @@ impl Session {
         ensures params { self.new.params ≡ self.old.params }
     {
         let mut l = l;
+        plain_url(&l.fetch, &ev);
         let status = l.fetch.step(stack, ev, frames, told);
         match status {
             Status::Pending => {
@@ -152,18 +217,56 @@ impl Session {
                 Progress::Working
             }
             Status::Done(r) => {
-                let url = copy(l.fetch.url.as_slice());
+                let url = copy(l.fetch.url());
+                let tls = l.fetch.is_tls();
+                if !tls && is_https(url.as_slice()) {
+                    // Not reached on a plain step (`plain_url`); kept so that an `https:` page is
+                    // never shown without TLS, whatever the step.
+                    let bytes = pages::unauthenticated(url.as_slice());
+                    self.show(l.asked.as_slice(), url, bytes, false);
+                    return Progress::Failed;
+                }
                 let bytes = shown_for(url.as_slice(), &r);
-                let _ = self.browser.arrive(l.asked.as_slice(), url, bytes);
+                self.show(l.asked.as_slice(), url, bytes, tls);
                 Progress::Shown
             }
             Status::Failed(e) => {
-                let url = copy(l.fetch.url.as_slice());
+                let url = copy(l.fetch.url());
                 let bytes = pages::fetch_failed(url.as_slice(), e);
-                let _ = self.browser.arrive(l.asked.as_slice(), url, bytes);
+                self.show(l.asked.as_slice(), url, bytes, false);
                 Progress::Failed
             }
             Status::Over => Progress::Idle,
         }
     }
+}
+
+/// A copy of each of `v`'s byte strings.
+fn copy_all(v: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ v.now }
+{
+    let mut out = Vec::new();
+    for a in v {
+        out.push(copy(a.as_slice()));
+    }
+    out
+}
+
+/// Whether `u` is an `https:` address.
+fn is_https(u: &[u8]) -> bool
+    ensures { result ≡ true → specs.classify u.now ≡ types.Https }
+    ensures no { result ≡ false → specs.classify u.now ≢ types.Https }
+{
+    match classify(u) {
+        Kind::Https => true,
+        _ => false,
+    }
+}
+
+/// States, from `Secure`'s invariant (the machine holds its URL), that a plain step of `f` that
+/// returns a response is not at an `https:` address.
+fn plain_url(f: &Secure, ev: &Event)
+    ensures { specs.PlainNotHttps f.now.core.fetch ev.now }
+{
+    let _ = f.is_tls();
 }

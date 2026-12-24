@@ -8,7 +8,7 @@ use wire::HttpError;
 
 pub const HOME: &[u8] = b"# Rattle OS
 
-The system's browser. Pages are documents in the system's own format, fetched over HTTP, read from the object store, or built in. Every page is parsed, laid out and drawn by code proved against its specification, and the browser only ever loads a link of the page shown or the address you type.
+The system's browser. Pages are documents in the system's own format or HTML, fetched over HTTP or HTTPS, read from the object store, or built in. Every page is parsed, laid out and drawn by code proved against its specification, and the browser only ever loads a link of the page shown or the address you type.
 
 => about:help How to use the browser
 => about:proofs What is proved about it
@@ -16,11 +16,11 @@ The system's browser. Pages are documents in the system's own format, fetched ov
 ## Addresses
 
 - http://host:port/path is fetched over the network. A relative link is resolved against the address of the page it is on.
-- https: is not supported yet: the browser has no TLS.
+- https://host[:port]/path is fetched over TLS 1.3, and shown only if the server's certificate chain leads to a trusted root (Debian's CA bundle, built in) for that host.
 - store: and 64 hexadecimal digits is an object in the store on the disk, named by its SHA-256.
 - about: pages are built in.
 
-Press g, type an address, and press Enter. While a page loads, Esc gives up.
+Press g, type an address, and press Enter. While a page loads, Esc gives up. The title bar marks each web page secure (fetched over TLS, the server authenticated) or not secure.
 ";
 
 pub const HELP: &[u8] = b"# How to use the browser
@@ -51,9 +51,10 @@ pub const PROOFS: &[u8] = b"# What is proved
 - A relative link is resolved against the page's address as RFC 3986 says, and stays on the same site.
 - The request sent for a page is the one for its address; the address shown is the one fetched, the last one after redirects.
 - A page shown for an http: address is exactly the body the server sent on the connection, as the parser read it, rendered.
+- A page shown for an https: address came over TLS from a server whose certificate chain was accepted for that host under the trusted roots at the time, whose signature over the handshake and whose Finished were checked; the page is what that session delivered. Such pages, and only pages that came over TLS, are marked secure.
 - Back returns to the page before, at the same line, with the same link selected.
 
-Not established: that the server is who it says it is (plain HTTP, and DNS answers are not authenticated).
+Not established: who sent an http: page (plain HTTP, and DNS answers are not authenticated); for https:, that the roots, the clock and the randomness are good, and revocation (none is checked).
 
 => about:home The start page
 ";
@@ -104,7 +105,7 @@ pub fn fetch_failed(url: &[u8], e: Error) -> Vec<u8> {
     match e {
         Error::BadUrl => page(b"Not an address the browser can fetch", url,
             b"An http address is http://host[:port]/path, with no spaces. (A redirect to a relative address is not followed yet.)", false),
-        Error::Https => https(url),
+        Error::Https => page(b"https refused", url, b"This fetch was made without TLS.", false),
         Error::BadName => page(b"Not a host name", url, b"The host is not a name that can be looked up.", false),
         Error::NoAddress => page(b"No such host", url,
             b"The resolver says the name has no address. DNS answers are not authenticated: anyone on the path could have said so.", true),
@@ -121,19 +122,59 @@ pub fn fetch_failed(url: &[u8], e: Error) -> Vec<u8> {
         },
         Error::BodyTooLarge => page(b"Page too large", url, b"The page is larger than the browser's limit of 1 MiB.", false),
         Error::TooManyRedirects => page(b"Too many redirects", url, b"More than 5 redirects.", false),
-        Error::Timeout => page(b"No answer in time", url, b"The page did not arrive within 20 seconds.", true),
+        Error::Timeout => page(b"No answer in time", url, b"The page did not arrive within 60 seconds.", true),
+        Error::TlsFailed(a) => tls_failed(url, a),
     }
 }
 
-/// The page shown for an `https:` address.
-pub fn https(url: &[u8]) -> Vec<u8> {
-    page(b"https is not supported yet", url,
-        b"The browser has no TLS yet, so it can't open https: addresses. Try the same address with http: if the site serves it.", false)
+/// The page shown when the TLS connection for `url` failed with alert `a` (sent by the browser
+/// or received from the server: the fetch does not say which). Alert numbers are RFC 8446's.
+pub fn tls_failed(url: &[u8], a: u8) -> Vec<u8> {
+    if a == 42 || a == 46 || a == 48 {
+        page(b"Certificate not accepted", url,
+            b"The server's certificate chain was not accepted for this host (TLS alert bad_certificate, unknown_ca or certificate_unknown). The chain may lead to no root the browser trusts, name another host, be expired or not yet valid, or use a signature or key the browser does not check (only RSA with SHA-256 and ECDSA P-256 with SHA-256 are checked). The alert does not say which.", true)
+    } else if a == 45 {
+        page(b"Certificate expired", url, b"TLS alert certificate_expired: a certificate of the chain is expired.", true)
+    } else if a == 112 {
+        page(b"Wrong host", url, b"TLS alert unrecognized_name: the server has no certificate for this host name.", true)
+    } else if a == 40 || a == 70 || a == 71 {
+        page(b"TLS handshake failure", url,
+            b"The server and the browser share no way to talk TLS (alert handshake_failure, protocol_version or insufficient_security). The browser speaks only TLS 1.3 with ChaCha20-Poly1305 and X25519.", true)
+    } else if a == 51 {
+        page(b"TLS handshake failure", url,
+            b"TLS alert decrypt_error: a signature or the server's Finished did not check.", true)
+    } else if a == 80 {
+        page(b"TLS connection failed", url,
+            b"TLS alert internal_error: the session could not be made, did not authenticate the server, or the server closed the connection without close_notify.", true)
+    } else {
+        let mut why = Vec::new();
+        why.extend_from_bytes(b"The TLS connection failed with alert ");
+        push_number(&mut why, a);
+        why.extend_from_bytes(b" (RFC 8446, section 6).");
+        page(b"TLS handshake failure", url, why.as_slice(), true)
+    }
+}
+
+/// Appends the decimal digits of `n`.
+fn push_number(out: &mut Vec<u8>, n: u8) {
+    if n >= 100 {
+        out.push(b'0' + n / 100);
+    }
+    if n >= 10 {
+        out.push(b'0' + n / 10 % 10);
+    }
+    out.push(b'0' + n % 10);
+}
+
+/// The page shown for an `https:` address whose response did not come over TLS (never, by the
+/// fetch's design; the session checks it all the same).
+pub fn unauthenticated(url: &[u8]) -> Vec<u8> {
+    page(b"Not authenticated", url, b"The response for this https address did not come over TLS, so it is not shown.", true)
 }
 
 /// The page shown for a target the browser does not know how to load.
 pub fn unknown(url: &[u8]) -> Vec<u8> {
-    page(b"Unknown kind of address", url, b"The browser loads http:, about: and store: addresses.", false)
+    page(b"Unknown kind of address", url, b"The browser loads http:, https:, about: and store: addresses.", false)
 }
 
 /// The page shown for an `about:` page that does not exist.

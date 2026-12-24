@@ -18,7 +18,7 @@ from Rattle.nav.types use Kind, About, Store, Web, Https, Unknown, Loading
 from Rattle.wire.specs.Bytes use starts
 from Rattle.wire.specs.Url use http_scheme, https_scheme
 from Rattle.wire.types use HttpResponse
-from Rattle.fetch.types use Fetch, Params, Event, Done, Failed, Pending, Over
+from Rattle.fetch.types use Fetch, Params, Event, Done, Failed, Pending, Over, Core, Plain, Tls
 from Rattle.fetch.types use Error as FetchError
 from Rattle.fetch.specs.Machine use react, settled
 from Rattle.fetch.specs.Machine use fresh as unstarted
@@ -32,6 +32,9 @@ from Rattle.browse.specs.State use view_columns
 from Rattle.html.specs.Lex use tokenize
 from Rattle.html.specs.Doc use LinkFrom, doc_words, hwords, visible
 from Rattle.fetch.specs.Props use conn
+from Rattle.fetch.specs.Secure use SecureDone
+from Rattle.nav.types use Progress, Shown, Working
+from Rattle.nav.types use Failed as Gave
 
 -- "about:", "store:"
 abbrev pub about_word : List ℕ
@@ -40,7 +43,7 @@ about_word = [ 97, 98, 111, 117, 116, 58 ]
 abbrev pub store_word : List ℕ
 store_word = [ 115, 116, 111, 114, 101, 58 ]
 
--- What a resolved target names: `http://` is fetched, `https://` is not supported yet, `about:` is
+-- What a resolved target names: `http://` is fetched, `https://` is fetched over TLS, `about:` is
 -- a built-in page, `store:` an object of the store.
 abbrev pub classify : List ℕ → Kind
 classify u =
@@ -49,18 +52,32 @@ classify u =
     (cond (starts about_word u) About
     (cond (starts store_word u) Store Unknown)))
 
--- The load under way is for target `asked`, resolved to u, and its fetch is of u, not started yet.
-abbrev pub Started : Option Loading → List ℕ → List ℕ → Params → Type 0
-Started None asked u p = ⊥
-Started (Some l) asked u p = (l.asked ≡ asked) × (l.url ≡ u) × (l.fetch ≡ unstarted u p)
+-- The load under way is for target `asked`, resolved to u, and its fetch is a `Secure` fetch of u,
+-- not started yet: the machine is `fetch`'s `fresh u p` allowed to use TLS (what `Secure::new`
+-- gives), checking `https:` servers against the anchors a at the time t.
+abbrev pub Started : Option Loading → List ℕ → List ℕ → Params → List (List ℕ) → ℕ → Type 0
+Started None asked u p a t = ⊥
+Started (Some l) asked u p a t =
+    (l.asked ≡ asked) × (l.url ≡ u) × (l.fetch.core.fetch ≡ record (unstarted u p) { tls = true })
+      × (l.fetch.core.anchors ≡ a) × (l.fetch.core.now ≡ t)
 
 -- ---- A step of the load's fetch on event ev, from browser b to b' and load to load'
 
--- The stack was stepped exactly as the fetch's machine decided (`fetch`'s `Ran`); with no load,
--- not at all.
+-- The load's fetch machine.
+abbrev pub machine : Loading → Fetch
+machine l = l.fetch.core.fetch
+
+-- A plain step: the fetch's URL is an `http:` one before and after the event (its transport is
+-- `Plain`). Such a step is exactly the machine's step `react` (`Secure::step`'s `plain` clause),
+-- and the clauses below that were written for `fetch::Fetch` hold of it unchanged.
+abbrev pub PlainStep : Loading → Event → Type 0
+PlainStep l ev = ((machine l).transport ≡ Plain) × ((react (machine l) ev).transport ≡ Plain)
+
+-- On a plain step, the stack was stepped exactly as the fetch's machine decided (`fetch`'s `Ran`);
+-- with no load, not at all. (On a TLS step the frames are the TLS session's: not described.)
 abbrev pub StackRan : Option Loading → Event → Stack → List (List ℕ) → List Output → Stack → List (List ℕ) → List Output → Type 0
 StackRan None ev s fs ts s' fs' ts' = (s' ≡ s) × (fs' ≡ fs) × (ts' ≡ ts)
-StackRan (Some l) ev s fs ts s' fs' ts' = Ran s (react l.fetch ev).todo fs ts s' fs' ts'
+StackRan (Some l) ev s fs ts s' fs' ts' = PlainStep l ev → Ran s (react (machine l) ev).todo fs ts s' fs' ts'
 
 -- A response returned (and the browser still waiting for this load): the page shown is the
 -- response as `shown_for` shows it, under the fetch's address, which is the last one after
@@ -68,8 +85,8 @@ StackRan (Some l) ev s fs ts s' fs' ts' = Ran s (react l.fetch ev).todo fs ts s'
 abbrev pub ShowsDone : Option Loading → Event → Browser → Browser → Type 0
 ShowsDone None ev b b' = ⊤
 ShowsDone (Some l) ev b b' =
-    (r : HttpResponse) → (react l.fetch ev).status ≡ Done r → b.pending ≡ Some l.asked
-      → (b'.page ≡ fresh (react l.fetch ev).url (shown_for (react l.fetch ev).url r))
+    PlainStep l ev → (r : HttpResponse) → (react (machine l) ev).status ≡ Done r → b.pending ≡ Some l.asked
+      → (b'.page ≡ fresh (react (machine l) ev).url (shown_for (react (machine l) ev).url r))
         × (b'.history ≡ b.history ++ [ b.page ]) × (b'.pending ≡ None)
 
 -- A failure (and the browser still waiting for this load): a page is shown under the fetch's
@@ -77,16 +94,17 @@ ShowsDone (Some l) ev b b' =
 abbrev pub ShowsFailed : Option Loading → Event → Browser → Browser → Type 0
 ShowsFailed None ev b b' = ⊤
 ShowsFailed (Some l) ev b b' =
-    (e : FetchError) → (react l.fetch ev).status ≡ Failed e → b.pending ≡ Some l.asked
-      → (b'.page.target ≡ (react l.fetch ev).url) × (b'.history ≡ b.history ++ [ b.page ]) × (b'.pending ≡ None)
+    PlainStep l ev → (e : FetchError) → (react (machine l) ev).status ≡ Failed e → b.pending ≡ Some l.asked
+      → (b'.page.target ≡ (react (machine l) ev).url) × (b'.history ≡ b.history ++ [ b.page ]) × (b'.pending ≡ None)
 
 -- The load goes on while its fetch is pending (and nothing else changes); it is over once the fetch
 -- is.
 abbrev pub Kept : Option Loading → Event → Browser → Browser → Option Loading → Type 0
 Kept None ev b b' load' = (b' ≡ b) × (load' ≡ None)
 Kept (Some l) ev b b' load' =
-    elim (react l.fetch ev).status [
-      | Pending ↦ (b' ≡ b) × (load' ≡ Some (record l { fetch = settled (react l.fetch ev) }))
+    PlainStep l ev → elim (react (machine l) ev).status [
+      | Pending ↦ (b' ≡ b) × ((l' : Loading) × (load' ≡ Some l') × (l'.asked ≡ l.asked) × (l'.url ≡ l.url)
+                    × (machine l' ≡ settled (react (machine l) ev)))
       | Done r ↦ load' ≡ None
       | Failed e ↦ load' ≡ None
       | Over ↦ (b' ≡ b) × (load' ≡ None)
@@ -98,8 +116,8 @@ Kept (Some l) ev b b' load' =
 abbrev pub FromRequest : Option Loading → Event → Type 0
 FromRequest None ev = ⊤
 FromRequest (Some l) ev =
-    (r : HttpResponse) → (react l.fetch ev).status ≡ Done r
-      → ((react l.fetch ev).url ≡ l.fetch.url) × ((k : ℕ) × (conn l.fetch ≡ Some k))
+    PlainStep l ev → (r : HttpResponse) → (react (machine l) ev).status ≡ Done r
+      → ((react (machine l) ev).url ≡ (machine l).url) × ((k : ℕ) × (conn (machine l) ≡ Some k))
 
 -- An HTML response returned (and the browser still waiting for this load): the document shown is
 -- exactly `html`'s document of the body, converted against the fetch's address (under an "HTTP
@@ -110,11 +128,63 @@ FromRequest (Some l) ev =
 abbrev pub ShowsHtml : Option Loading → Event → Browser → Browser → Type 0
 ShowsHtml None ev b b' = ⊤
 ShowsHtml (Some l) ev b b' =
-    (r : HttpResponse) → (react l.fetch ev).status ≡ Done r → b.pending ≡ Some l.asked
-      → is_doc (content_type r.headers) (react l.fetch ev).url ≡ false
+    PlainStep l ev → (r : HttpResponse) → (react (machine l) ev).status ≡ Done r → b.pending ≡ Some l.asked
+      → is_doc (content_type r.headers) (react (machine l) ev).url ≡ false
       → is_html (content_type r.headers) r.body ≡ true
-      → (parse b'.page.bytes ≡ status_doc r.status (html_page r.body (react l.fetch ev).url))
-        × (b'.page.view.lines ≡ layout view_columns (status_doc r.status (html_page r.body (react l.fetch ev).url)))
-        × (b'.page.target ≡ (react l.fetch ev).url)
-        × Each (LinkFrom (react l.fetch ev).url (tokenize r.body)) (parse b'.page.bytes)
+      → (parse b'.page.bytes ≡ status_doc r.status (html_page r.body (react (machine l) ev).url))
+        × (b'.page.view.lines ≡ layout view_columns (status_doc r.status (html_page r.body (react (machine l) ev).url)))
+        × (b'.page.target ≡ (react (machine l) ev).url)
+        × Each (LinkFrom (react (machine l) ev).url (tokenize r.body)) (parse b'.page.bytes)
         × (success r.status ≡ true → doc_words (parse b'.page.bytes) ≡ hwords (visible (tokenize r.body)))
+
+-- ---- Every step, plain or TLS (in terms of what the step returned)
+
+-- A page shown from a response (`Shown`, and the browser still waiting for this load): there is
+-- the fetch's state c after the step (its anchors and time those the load began with) and a
+-- response r such that the page shown is r as `shown_for` shows it, under c's address (the last
+-- one after redirects); the page before goes on the history; and the page's mark `secure'` is
+-- whether c's transport is TLS. If it is, the fetch's `SecureDone` holds of c and r: the session
+-- authenticated the server (`trust`'s `Authenticated`: chain accepted for the host under the
+-- anchors at the time, CertificateVerify and Finished checked), for the host of c's `https:`
+-- address, under the load's anchors and time; and r is `parse_http` of the application data the
+-- session reported. Whether the step was plain or not.
+abbrev pub ShowsResponse : Option Loading → Event → Browser → Browser → Progress → Bool → Type 0
+ShowsResponse None ev b b' res secure' = ⊤
+ShowsResponse (Some l) ev b b' res secure' =
+    res ≡ Shown → b.pending ≡ Some l.asked
+      → (c : Core) × (r : HttpResponse)
+        × (c.anchors ≡ l.fetch.core.anchors) × (c.now ≡ l.fetch.core.now)
+        × (b'.page ≡ fresh c.fetch.url (shown_for c.fetch.url r))
+        × (b'.history ≡ b.history ++ [ b.page ]) × (b'.pending ≡ None)
+        × (secure' ≡ elim c.fetch.transport [ | Plain ↦ false | Tls ↦ true ])
+        × (secure' ≡ true → SecureDone c r)
+
+-- An `https:` page is always marked secure: a page shown from a response under an `https:`
+-- address was fetched over TLS, so `ShowsResponse` gives it `SecureDone`.
+abbrev pub HttpsSecure : Option Loading → Event → Browser → Browser → Progress → Bool → Type 0
+HttpsSecure None ev b b' res secure' = ⊤
+HttpsSecure (Some l) ev b b' res secure' =
+    res ≡ Shown → b.pending ≡ Some l.asked → classify b'.page.target ≡ Https → secure' ≡ true
+
+-- A failure (`Failed`, and the browser still waiting): an error page under the fetch's address
+-- after the step, the page before on the history, marked not secure.
+abbrev pub ShowsError : Option Loading → Event → Browser → Browser → Progress → Bool → Type 0
+ShowsError None ev b b' res secure' = ⊤
+ShowsError (Some l) ev b b' res secure' =
+    res ≡ Gave → b.pending ≡ Some l.asked
+      → (c : Core) × (b'.page.target ≡ c.fetch.url) × (b'.history ≡ b.history ++ [ b.page ])
+        × (b'.pending ≡ None) × (secure' ≡ false)
+
+-- While the fetch goes on (`Working`): the browser is unchanged and the load goes on, for the same
+-- target and address, with the same anchors and time. Otherwise no load is under way afterwards.
+abbrev pub Goes : Option Loading → Event → Browser → Browser → Option Loading → Progress → Type 0
+Goes None ev b b' load' res = (b' ≡ b) × (load' ≡ None)
+Goes (Some l) ev b b' load' res =
+    (res ≡ Working → (b' ≡ b) × ((l' : Loading) × (load' ≡ Some l') × (l'.asked ≡ l.asked) × (l'.url ≡ l.url)
+        × (l'.fetch.core.anchors ≡ l.fetch.core.anchors) × (l'.fetch.core.now ≡ l.fetch.core.now)))
+      × (res ≢ Working → load' ≡ None)
+
+-- On a step of the machine f that returns a response while its transport is `Plain`, the address
+-- is not an `https:` one.
+abbrev pub PlainNotHttps : Fetch → Event → Type 0
+PlainNotHttps f ev = (r : HttpResponse) → f.transport ≡ Plain → (react f ev).status ≡ Done r → classify (react f ev).url ≢ Https

@@ -2,8 +2,17 @@
 
 //! The system's browser on the nucleus: `browse::Browser` on `/fb`, `/kbd` and `/mouse`, its
 //! loads served by `nav::Session`: `about:` pages, `store:` objects of the store on `/disk` (read
-//! once at start, if there is a disk), and `http:` addresses fetched by `fetch::Fetch` over
-//! `stack::Stack` on `/net` (10.0.2.15 behind QEMU's user networking, resolver 10.0.2.3).
+//! once at start, if there is a disk), and `http:` and `https:` addresses fetched by
+//! `fetch::Secure` over `stack::Stack` on `/net` (10.0.2.15 behind QEMU's user networking,
+//! resolver 10.0.2.3).
+//!
+//! `https:` servers are checked against the trust anchors of `roots` (Debian's CA bundle, as
+//! built in) and those of the store on `/disk`: every object that starts with the line
+//! `rattle-os trust anchor` (`ANCHOR_TAG`, then a newline) holds one DER certificate after it,
+//! added to the anchors at start. The time is CLOCK_REALTIME, read before each load; the
+//! randomness is `/random`, 12 values of 32 bytes for each load. The title bar marks each web
+//! page `secure` (fetched over TLS, the server authenticated: `nav`'s `shown` clause) or `not
+//! secure`.
 //!
 //! Four threads feed one channel: the keyboard (scancodes through `term::Keymap`; Esc, which the
 //! keymap does not give, is sent as a stop request), the mouse (`browse::MouseDecoder`), the
@@ -31,6 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use store::Store;
 use term::Keymap;
+use trust::time::x509_time;
 
 ghost { use Rattle.std.specs.System.Linux as calls };
 
@@ -53,6 +63,12 @@ const ESC: u8 = 0x01;
 const BAR: u32 = 0x3b4252;
 const BAR_TEXT: u32 = 0xeceff4;
 const LOAD_BG: u32 = 0x5e81ac;
+const SECURE_BG: u32 = 0x2e7d32;
+const PLAIN_BG: u32 = 0xbf616a;
+/// The first line of a store object that holds a trust anchor.
+const ANCHOR_TAG: &[u8] = b"rattle-os trust anchor\n";
+/// Random values given to each load: two per TLS connection, so a start and five redirects.
+const ENTROPY: usize = 12;
 
 /// What the threads send the main one.
 #[derive(Drop)]
@@ -184,12 +200,28 @@ fn frame_line(s: &Session, keys: usize, clicks: usize) -> Vec<u8> {
     push_number(&mut out, x);
     push_all(&mut out, b",");
     push_number(&mut out, y);
+    push_all(&mut out, b" mark ");
+    push_all(&mut out, mark_text(s));
     match &s.load {
         Some(_) => push_all(&mut out, b" loading"),
         None => {}
     }
     push_all(&mut out, b"\n");
     out
+}
+
+/// The mark of the page shown: `secure` if it came over TLS (`s.secure`), `not secure` for any
+/// other web page, `local` for built-in and store pages.
+#[total]
+fn mark_text(s: &Session) -> &'static [u8] {
+    if s.secure {
+        return b"secure";
+    }
+    match nav::classify(s.browser.target()) {
+        nav::Kind::Web => b"not-secure",
+        nav::Kind::Https => b"not-secure",
+        _ => b"local",
+    }
 }
 
 /// A log line: `web: WHAT TEXT`, then the first line of the page shown in parentheses.
@@ -215,6 +247,14 @@ fn show(fb: u32, s: &Session, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> 
     always io { ⊤ }
 {
     s.browser.draw(frame);
+    let mark = mark_text(s);
+    if !same(mark, b"local") {
+        let text: &[u8] = if s.secure { b"secure" } else { b"not secure" };
+        let bg = if s.secure { SECURE_BG } else { PLAIN_BG };
+        let width = 8 * text.len() + 16;
+        frame.fill_rect(1024 - width, 0, width, 24, bg);
+        frame.draw_text(1024 - width + 8, 4, text, BAR_TEXT, bg);
+    }
     match &s.load {
         Some(l) => {
             frame.fill_rect(0, 744, 1024, 24, LOAD_BG);
@@ -259,24 +299,44 @@ struct Net {
     cfg: Config,
     seed: u32,
     last: Instant,
+    /// `/random`, and when the load under way was started.
+    random: u32,
+    began: Instant,
 }
 
-/// Logs how a step of the fetch ended; true if the screen changed.
-fn after(s: &Session, p: Progress) -> bool
+/// Logs how a step of the fetch ended, with the time since the load started; true if the screen
+/// changed.
+fn after(s: &Session, n: &Net, p: Progress) -> bool
     always io { ⊤ }
 {
     match p {
         Progress::Shown => {
             log_page(s, b"got");
+            log_time(s, n);
             true
         }
         Progress::Failed => {
             log_page(s, b"failed");
+            log_time(s, n);
             true
         }
         Progress::Idle => false,
         Progress::Working => false,
     }
+}
+
+/// `web: took N ms MARK`: the time since the load started, and the mark of the page shown.
+fn log_time(s: &Session, n: &Net)
+    always io { ⊤ }
+{
+    let ms = n.began.elapsed().as_millis();
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: took ");
+    push_number(&mut line, if ms > 1000000000 { 1000000000 } else { ms as usize });
+    push_all(&mut line, b" ms ");
+    push_all(&mut line, mark_text(s));
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
 }
 
 /// Gives every output the stack has told to the session's fetch, in order (and the outputs those
@@ -293,7 +353,7 @@ fn pump(s: &mut Session, n: &mut Net) -> bool
         };
         if loading {
             let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Out(o), &mut n.queue);
-            changed = after(s, p) || changed;
+            changed = after(s, n, p) || changed;
         }
     }
     changed
@@ -305,10 +365,10 @@ fn close(n: &mut Net, dropped: Option<Loading>)
 {
     match dropped {
         Some(l) => {
-            let holds = l.fetch.phase == fetch::OPENING || l.fetch.phase == fetch::RECEIVING;
+            let holds = l.fetch.phase() == fetch::OPENING || l.fetch.phase() == fetch::RECEIVING;
             if holds {
                 let mut told = Vec::new();
-                let _ = turn(&mut n.st, n.net, stack::Input::Shutdown(l.fetch.slot), &mut told);
+                let _ = turn(&mut n.st, n.net, stack::Input::Shutdown(l.fetch.slot()), &mut told);
             }
             n.queue = Vec::new();
         }
@@ -323,7 +383,7 @@ fn start(s: &mut Session, n: &mut Net) -> bool
     always io { ⊤ }
 {
     let fresh = match &s.load {
-        Some(l) => l.fetch.phase == fetch::IDLE,
+        Some(l) => l.fetch.phase() == fetch::IDLE,
         None => false,
     };
     if !fresh {
@@ -345,15 +405,36 @@ fn start(s: &mut Session, n: &mut Net) -> bool
     let old = mem::replace(&mut n.st, Stack::new(n.cfg, n.seed));
     let _old = old;
     n.queue = Vec::new();
+    n.began = Instant::now();
     let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Start, &mut n.queue);
-    let changed = after(s, p);
+    let changed = after(s, n, p);
     pump(s, n) || changed
+}
+
+/// Gives the session the time (CLOCK_REALTIME as YYYYMMDDHHMMSS) and `ENTROPY` random values from
+/// `/random` for the next load, if it has fewer. A failed read leaves fewer, and a TLS
+/// connection without randomness fails.
+fn prepare(s: &mut Session, n: &Net)
+    always io { ⊤ }
+{
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => s.now = x509_time(d.as_secs()),
+        Err(_) => {}
+    }
+    while s.entropy.len() < ENTROPY {
+        let mut bytes = [0u8; 32];
+        match io::read(n.random, &mut bytes) {
+            Ok(32) => s.entropy.push(bytes),
+            _ => return,
+        }
+    }
 }
 
 /// One input for the browser, and what it leads to. Returns whether to redraw and whether to quit.
 fn input(s: &mut Session, store: &Store, n: &mut Net, i: Input) -> (bool, bool)
     always io { ⊤ }
 {
+    prepare(s, n);
     let depth = s.browser.depth();
     let target = wire::bytes::copy(s.browser.target());
     let out: Outcome = s.input(i, store);
@@ -574,7 +655,7 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut us
                 let mut queue = mem::replace(&mut n.queue, Vec::new());
                 let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Tick, &mut queue);
                 n.queue = queue;
-                changed = after(s, p) || changed;
+                changed = after(s, n, p) || changed;
                 changed = pump(s, n) || changed;
             }
             (changed, false)
@@ -685,6 +766,46 @@ fn read_store() -> Store
     store
 }
 
+/// The trust anchors: `roots`' built-in set, then each store object that starts with
+/// `ANCHOR_TAG` (the DER certificate after it). Each is kept only if x509 parses it, since a
+/// session with an anchor it can't parse fails.
+fn anchors(store: &Store) -> Vec<Vec<u8>>
+    always io { ⊤ }
+{
+    let mut out = Vec::new();
+    for a in roots::anchors() {
+        out.push(a);
+    }
+    let built_in = out.len();
+    let mut i = 0;
+    while i < store.len() {
+        match store.object(i) {
+            Some(o) => {
+                if o.len() > ANCHOR_TAG.len() && wire::bytes::starts(o, ANCHOR_TAG) {
+                    out.push(o.split_at(ANCHOR_TAG.len()).1.to_vec());
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    let mut kept = Vec::new();
+    for a in out {
+        match x509::parse_certificate(a.as_slice()) {
+            Some(_) => kept.push(a),
+            None => {}
+        }
+    }
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: ");
+    push_number(&mut line, kept.len());
+    push_all(&mut line, b" trust anchors (");
+    push_number(&mut line, built_in);
+    push_all(&mut line, b" built in)\n");
+    say(line.as_slice());
+    kept
+}
+
 /// Opens the devices, reads the store, and runs the browser.
 fn run() -> u8
     always io { ⊤ }
@@ -739,6 +860,13 @@ fn run() -> u8
             return 1;
         }
     };
+    let random = match open(b"/random\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"web: no /random\n");
+            return 1;
+        }
+    };
     let store = read_store();
     let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.subsec_nanos(),
@@ -749,15 +877,23 @@ fn run() -> u8
         resolver: RESOLVER,
         dns_port: DNS_PORT,
         cap: 1 << 20,
-        // 20 s of 200 ms ticks; a DNS query is asked again after 1 s, 5 times in all.
-        deadline: 100,
+        // 60 s of 200 ms ticks (a TLS handshake can take seconds under emulation); a DNS query is
+        // asked again after 1 s, 5 times in all.
+        deadline: 300,
         retry: 5,
         tries: 5,
         seed: (seed % 65536) as u16,
     };
-    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now() };
+    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now() };
     let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
     let mut session = Session::new(browser, params);
+    session.anchors = anchors(&store);
+    prepare(&mut session, &n);
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: time ");
+    push_number(&mut line, session.now as usize);
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
     let (sender, receiver) = channel::<Message>(64);
     start_readers(kbd, device, frames, sender);
     say(b"web: 10.0.2.15 up\n");

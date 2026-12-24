@@ -18,6 +18,7 @@ impl Store {
     pub fn recover(log: &[u8]) -> Store;
     pub fn recover_end(log: &[u8]) -> (Store, usize);   // also where parsing stopped
     pub fn len(&self) -> usize;                         // the number of objects
+    pub fn object(&self, i: usize) -> Option<&[u8]>;   // the i-th object, in log order
 }
 pub fn put_record(object: &[u8]) -> Vec<u8>;            // one record, as encode writes it
 pub fn root_record(hash: &[u8; 32]) -> Vec<u8>;
@@ -46,6 +47,11 @@ replays records until the first one that is incomplete, fails its checksum or ha
 and ignores the rest.
 
 ## What is proved
+
+- **`object`** (added for the browser, which scans the store for trust anchors): `some`: if
+  entry `i` exists, the result is its data; `none`: past the end, `None`. Proof in
+  `proofs/Object.antt`.
+
 
 Every function is `#[total]`: it terminates and doesn't panic (it can still run out of memory).
 The contracts are in `src/`; the definitions they use are in `specs/`.

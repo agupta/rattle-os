@@ -12,8 +12,18 @@ relative link with Enter; click a link of the new page; go back twice; open a pa
 there (404); a host that does not exist; a port nobody listens on; a page that never arrives
 (the keys still move the selection while it loads), stopped with Esc; plain text; a redirect (the address shown is the final one); an
 object of the store; then HTML: a page sent as text/html by address, a relative link on it followed
-with the keyboard (to a page of tag soup), an https: link (the "not supported yet" page), and a
-page sent with no Content-Type that is sniffed as HTML; quit.
+with the keyboard (to a page of tag soup), an https: link to a name that does not exist, and a
+page sent with no Content-Type that is sniffed as HTML; then https: a page over TLS from a server
+with an RSA chain, a link on it that redirects to http:, an http: address that redirects to https:,
+an HTML page from a server with a P-256 chain, the RSA server under a name its certificate does not
+have, a server with an expired leaf and one whose chain leads to a root the browser does not trust
+(each an error page), and back three times (the secure mark comes back with its page); quit.
+
+The TLS servers and their certificates are those of tests/https.py (made on the spot with openssl,
+TLS 1.3 servers on Python's ssl). The two test roots (RSA and P-256) are added to the browser's
+trust anchors through the store on the disk: objects that start with "rattle-os trust anchor\n"
+(system/browse/web). The title bar's mark (secure / not secure) and the frame line's "mark" are
+part of the model.
 
 After each step the script waits for the frame line that its model of the browser predicts; it
 dumps the screen at six points and compares every pixel with the model's picture. The model is
@@ -42,13 +52,17 @@ def module(name, path):
 
 
 fetchrig = module("fetchrig", "tests/fetch.py")          # the relay and the DNS answers
-fetchrig.NAMES = {"www.web.test": bytes([10, 0, 2, 2])}
 model = module("session", "system/browse/demo/session.py")  # doc layout, font, browser keys, screen
 htmlmodel = module("htmlmodel", "system/html/model/model.py")  # HTML to doc text
+tlsrig = module("tlsrig", "tests/https.py")               # certificates and TLS servers
+TLS_NAMES = ("rsa.https.test", "ec.https.test", "wrong.https.test", "expired.https.test", "untrusted.https.test")
+fetchrig.NAMES = {n: bytes([10, 0, 2, 2]) for n in ("www.web.test",) + TLS_NAMES}
 
 PORT = 8092
 SITE = "http://www.web.test:%d" % PORT
 LOAD_BG, BAR_TEXT = 0x5e81ac, 0xeceff4
+SECURE_BG, PLAIN_BG = 0x2e7d32, 0xbf616a
+ANCHOR_TAG = b"rattle-os trust anchor\n"
 
 # ---- The object in the store on the disk.
 STORE_DOC = b"# From the store\n\nThis page is an object in the store on the disk, named by its SHA-256.\n\n=> about:home The start page\n"
@@ -64,9 +78,11 @@ def crc32c(data):
     return crc ^ 0xFFFFFFFF
 
 
-def disk_image(path):
-    body = b"\x01" + struct.pack("<Q", len(STORE_DOC)) + STORE_DOC
-    log = body + struct.pack("<I", crc32c(body))
+def disk_image(path, objects):
+    log = b""
+    for o in objects:
+        body = b"\x01" + struct.pack("<Q", len(o)) + o
+        log += body + struct.pack("<I", crc32c(body))
     open(path, "wb").write(log + bytes(1048576 - len(log)))
 
 
@@ -142,11 +158,43 @@ PAGES = {
     "/sub/page.doc": (b"200 OK", b"text/x-doc", SUB, b""),
     "/plain.txt": (b"200 OK", b"text/plain", PLAIN, b""),
     "/redirect": (b"302 Found", b"text/plain", b"", b"Location: %s/sub/page.doc\r\n" % SITE.encode()),
+    "/to-https": (b"302 Found", b"text/plain", b"", b"Location: https://rsa.https.test:8443/index.doc\r\n"),
     "/html/index.html": (b"200 OK", b"text/html; charset=UTF-8", HTML_INDEX, b""),
     "/html/sub/two.html": (b"200 OK", b"TEXT/HTML", HTML_TWO, b""),
     "/html/bare": (b"200 OK", None, HTML_BARE, b""),
 }
 NOT_FOUND = (b"404 Not Found", b"text/x-doc", MISSING, b"")
+
+# The TLS site: the RSA server (8443) and the P-256 server (8444).
+TLS_INDEX = b"""# A secure page
+
+This page came over TLS 1.3 from a server whose certificate chain leads to the test's RSA root.
+
+=> /to-http A link that redirects to http
+=> https://ec.https.test:8444/page.html The P-256 server
+"""
+TLS_HTML = b"""<!DOCTYPE html><html><head><title>Over TLS</title></head>
+<body><h1>An HTML page over TLS</h1><p>Its server's chain is ECDSA P-256 with SHA-256, under
+the test's P-256 root.</p><p><a href="/page.html#again">This page</a> and
+<a href="http://www.web.test:8092/index.doc">the plain site</a>.</p></body></html>
+"""
+TLS_PAGES = {
+    8443: {"/index.doc": (b"200 OK", b"text/x-doc", TLS_INDEX, b""),
+           "/to-http": (b"302 Found", b"text/plain", b"", b"Location: %s/about.doc\r\n" % SITE.encode())},
+    8444: {"/page.html": (b"200 OK", b"text/html", TLS_HTML, b"")},
+    8445: {},
+    8446: {},
+}
+TLS_HOSTS = {"rsa.https.test": 8443, "ec.https.test": 8444, "wrong.https.test": 8443,
+             "expired.https.test": 8445, "untrusted.https.test": 8446}
+# The names each port's certificate is for: any other name fails the handshake (bad_certificate),
+# as do the expired leaf and the untrusted chain.
+TLS_GOOD = {("rsa.https.test", 8443), ("ec.https.test", 8444)}
+
+
+def tls_page(status, ctype, body, extra):
+    typeline = b"" if ctype is None else b"Content-Type: %s\r\n" % ctype
+    return (b"HTTP/1.1 %s\r\n%sContent-Length: %d\r\n%s\r\n" % (status, typeline, len(body), extra) + body, False)
 
 
 class Server:
@@ -249,34 +297,43 @@ def shown_for(url, status, ct, body):
 
 
 def answer(url):
-    """The address shown and the bytes of the page, for a load of the resolved address url; None for
-    a load that never ends."""
-    u = url.decode()
+    """The address shown, the bytes of the page and its mark (True: came over TLS), for a load of
+    the resolved address url; None for a load that never ends."""
     if url.startswith(b"about:"):
-        return url, ABOUT_PAGES.get(url[6:]) or error_page("No such page", url)
+        return url, ABOUT_PAGES.get(url[6:]) or error_page("No such page", url), False
     if url.startswith(b"store:"):
         if url == b"store:" + STORE_HASH.encode():
-            return url, STORE_DOC
-        return url, error_page("Not in the store", url)
-    if url.startswith(b"https://"):
-        return url, error_page("https is not supported yet", url)
-    if not url.startswith(b"http://"):
-        return url, error_page("Unknown kind of address", url)
+            return url, STORE_DOC, False
+        return url, error_page("Not in the store", url), False
+    if not url.startswith(b"http://") and not url.startswith(b"https://"):
+        return url, error_page("Unknown kind of address", url), False
     for _ in range(6):
+        u = url.decode()
         p = urlsplit(u)
-        if p.hostname == "nowhere.web.test":
-            return url, error_page("No such host", url)
-        if p.port != PORT:
-            return url, error_page("Connection refused", url)
+        tls = p.scheme == "https"
+        if tls:
+            if p.hostname not in TLS_HOSTS:
+                return url, error_page("No such host", url), False
+            port = p.port or 443
+            if port != TLS_HOSTS[p.hostname]:
+                return url, error_page("Connection refused", url), False
+            if (p.hostname, port) not in TLS_GOOD:
+                return url, error_page("Certificate not accepted", url), False
+            pages = TLS_PAGES[port]
+        else:
+            if p.hostname == "nowhere.web.test":
+                return url, error_page("No such host", url), False
+            if p.port != PORT:
+                return url, error_page("Connection refused", url), False
+            pages = PAGES
         path = p.path + ("?" + p.query if p.query else "")
-        if path == "/slow.doc":
+        if path == "/slow.doc" and not tls:
             return None
-        status, ct, body, extra = PAGES.get(path, NOT_FOUND)
+        status, ct, body, extra = pages.get(path, NOT_FOUND)
         if extra.startswith(b"Location: "):
             url = extra[10:].strip()
-            u = url.decode()
             continue
-        return url, shown_for(url, int(status[:3]), ct or b"", body)
+        return url, shown_for(url, int(status[:3]), ct or b"", body), tls
 
 
 def resolve(base, target):
@@ -292,6 +349,7 @@ class Web(model.Browser):
 
     def __init__(self):
         self.page, self.history = model.Page(b"about:home", ABOUT_PAGES[b"home"]), []
+        self.page.secure = False
         self.editing, self.address, self.missing = False, b"", None
         self.px, self.py, self.loads, self.pending = 512, 384, [], None
 
@@ -305,12 +363,25 @@ class Web(model.Browser):
         self.pending = None
         self.history.append(self.page)
         self.page = model.Page(got[0], got[1])
+        self.page.secure = got[2]
+
+    def mark(self):
+        if self.page.secure:
+            return "secure"
+        if self.page.target.startswith((b"http://", b"https://")):
+            return "not-secure"
+        return "local"
 
     def stop(self):
         self.pending = None
 
     def picture(self):
         s = model.Browser.picture(self)
+        if self.mark() != "local":
+            text, bg = (b"secure", SECURE_BG) if self.page.secure else (b"not secure", PLAIN_BG)
+            width = 8 * len(text) + 16
+            s.fill_rect(model.W - width, 0, width, 24, bg)
+            s.text(model.W - width + 8, 4, text, BAR_TEXT, bg)
         if self.pending is not None:
             s.fill_rect(0, model.H - 24, model.W, 24, LOAD_BG)
             s.text(8, model.H - 20, b"loading " + self.pending + b"   (Esc stops)", BAR_TEXT, LOAD_BG)
@@ -318,7 +389,7 @@ class Web(model.Browser):
 
     def frame(self, keys, clicks):
         line = model.Browser.frame(self, keys, clicks).replace("browse: shown", "web: shown", 1)
-        return line + (" loading" if self.pending is not None else "")
+        return line + " mark " + self.mark() + (" loading" if self.pending is not None else "")
 
     def link(self, target):
         """The line index of the link to target on the page shown."""
@@ -368,6 +439,20 @@ def session():
         ("dump", "i"),
         ("keys", ["b", "n", "ret"]),
         ("dump", "j"),
+        ("keys", ["g"] + typed("https://rsa.https.test:8443/index.doc") + ["ret"]),
+        ("dump", "k"),
+        ("keys", ["n", "ret"]),
+        ("dump", "l"),
+        ("keys", ["g"] + typed(SITE + "/to-https") + ["ret"]),
+        ("keys", ["n", "n", "ret"]),
+        ("dump", "m"),
+        ("keys", ["g"] + typed("https://wrong.https.test:8443/index.doc") + ["ret"]),
+        ("dump", "n"),
+        ("keys", ["g"] + typed("https://expired.https.test:8445/index.doc") + ["ret"]),
+        ("keys", ["g"] + typed("https://untrusted.https.test:8446/index.doc") + ["ret"]),
+        ("dump", "o"),
+        ("keys", ["b", "b", "b"]),
+        ("dump", "p"),
         ("keys", ["q"]),
     ]
 
@@ -428,20 +513,30 @@ def drive(lines, sock):
 
 REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\n\r\n" % p for p in
             [b"/index.doc", b"/about.doc", b"/sub/page.doc", b"/missing.doc", b"/slow.doc", b"/plain.txt",
-             b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html", b"/html/bare"]]
+             b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html", b"/html/bare",
+             b"/about.doc", b"/to-https"]]
+TLS_REQUESTS = {
+    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc")],
+    8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\n\r\n"],
+    8445: [],
+    8446: [],
+}
 
 
 def main():
     log_path = "build/web.log"
     disk = "build/web-disk.img"
-    disk_image(disk)
-    for name in "abcdefghij":
+    ders, chains = tlsrig.make_certs()
+    disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
+    for name in "abcdefghijklmnop":
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:
         server = Server()
+        tls = {port: tlsrig.TlsServer(port, *chains[name], {path: tls_page(*page) for path, page in TLS_PAGES[port].items()})
+               for port, name in ((8443, "rsa"), (8444, "ec"), (8445, "old"), (8446, "untrusted"))}
     except OSError as e:
-        print("FAIL web: can't listen on 127.0.0.1:%d (%s)" % (PORT, e))
+        print("FAIL web: can't listen (%s)" % e)
         return 1
     stop = threading.Event()
     counts = {"dropped": 0}
@@ -460,7 +555,7 @@ def main():
                                      stop, counts, dns, False))
     relayer.start()
     sock = "build/web.qmp"
-    cmd = ["timeout", "400", "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"), "-m", "256M",
+    cmd = ["timeout", "900", "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"), "-m", "256M",
            "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none", "-vga", "std",
            "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-qmp", "unix:%s,server=on,wait=off" % sock,
            "-drive", "file=%s,format=raw,if=none,id=d0" % disk, "-device", "virtio-blk-pci,drive=d0,disable-modern=on"] + net + [
@@ -494,6 +589,8 @@ def main():
         relayer.join(2)
         reader.join(5)
         server.close()
+        for t in tls.values():
+            t.close()
         log.close()
     if not ok:
         sys.stdout.writelines(lines[-15:])
@@ -508,19 +605,27 @@ def main():
             elif not model.compare(path, b.picture()):
                 ok = False
     checks = [
-        ("web: the store on /disk has 1 objects" in text, "the store on the disk was read"),
+        ("web: the store on /disk has 3 objects" in text, "the store on the disk was read"),
+        ("web: 101 trust anchors (99 built in)" in text, "99 built-in anchors and the 2 test roots"),
         ("web: stopped %s/slow.doc" % SITE in text, "the slow page was stopped with Esc"),
         ("web: bye" in text, "web: bye"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
         (server.requests == REQUESTS, "the server's requests, in order: %d" % len(REQUESTS)),
         (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries), "every DNS query was one A query"),
-        ({q[0] for q in dns.queries} == {"www.web.test", "nowhere.web.test"}, "DNS asked for the two test names"),
+        ({q[0] for q in dns.queries} == {"www.web.test", "nowhere.web.test", "secure.web.test"} | set(TLS_NAMES),
+         "DNS asked for the test names"),
+        (all(tls[p].requests == TLS_REQUESTS[p] for p in tls), "each TLS server's decrypted requests"),
+        (all(tls[p].failures for p in (8445, 8446)) and len(tls[8443].failures) == 1,
+         "a failed handshake each for the wrong name, the expired leaf and the untrusted chain"),
     ]
     for good, what in checks:
         print(("  ok: " if good else "FAIL web: ") + what)
         ok = ok and good
     if server.requests != REQUESTS:
         print("  the server got: %r" % server.requests)
+    for p in sorted(tls):
+        print("  tls %d: %d requests, %d failed handshakes" % (p, len(tls[p].requests), len(tls[p].failures)))
+    print("  times: " + "; ".join(l.strip()[5:] for l in lines if l.startswith("web: took") or l.startswith("web: got") or l.startswith("web: failed")))
     print("  loads: %s" % "; ".join("%s -> %s" % (t.decode(), u.decode()) for t, u in b.loads))
     print(("PASS web" if ok else "FAIL web (log: %s)" % log_path))
     return 0 if ok else 1

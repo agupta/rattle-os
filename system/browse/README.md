@@ -129,29 +129,49 @@ store is empty. To drive the window from a script, `make run` also takes `QARGS`
 `QARGS="-qmp unix:build/run.qmp,server=on,wait=off"`, for `tests/qmp.py`.
 
 - **One event loop.** Threads read `/kbd`, `/mouse` and `/net`, and a ticker sends a tick every
-  200 ms. Each sends its events to one channel, so the screen stays live while a page loads.
+  200 ms. Each sends its events to one channel, so the screen stays live while a page loads,
+  **except while a TLS handshake verifies signatures**: `Secure::step` runs the RSA and ECDSA
+  checks on the loop's thread, and keys pressed meanwhile are queued and applied when it returns
+  (measured below: the screen does not answer for up to about 3 s per handshake under TCG).
   While a load is under way, the status line reads `loading URL   (Esc stops)` (on 0x5e81ac).
   Keys still scroll and select, and a new load replaces the one under way. Esc (the raw scancode
   0x01, since `term::Keymap` has no Esc) gives the load up and closes its connection.
 - **Targets.** A link or address is resolved against the page's address (`nav::resolve`). An
-  `http:` address is fetched. The page is shown under the fetch's last address, so after a
+  `http:` or `https:` address is fetched (`fetch::Secure`: TLS 1.3 with
+  TLS_CHACHA20_POLY1305_SHA256 and X25519 only; certificates with RSA keys, PKCS#1 v1.5 or PSS,
+  and P-256 keys, all with SHA-256 only; redirects may cross between `http:` and `https:`). The page is shown under the fetch's last address, so after a
   redirect the title bar shows where the page came from. A 404 or other non-2xx status shows
   the body under a `# HTTP 404` heading. Doc pages (`text/x-doc`, or a path ending `.doc`) are
   shown as documents, other text preformatted, and anything else as a notice. HTML is shown as
   text for now: `nav::render` is the seam for `system/html`'s renderer.
-- **Errors are pages.** No such host, connection refused, no answer within 20 s, a page over
-  1 MiB, a bad address, too many redirects, `https:` (no TLS yet) and an unknown scheme each
-  give a page. It names the address, says what went wrong, and links to "Try again" and
+- **The secure mark.** A box at the right of the title bar says `secure` (on 0x2e7d32) for a
+  page that came over TLS, so its server was authenticated for its host under the anchors and
+  the time (nav's `shown` and `https` clauses), and `not secure` (on 0xbf616a) for any other
+  `http:`/`https:` page, error pages included. Built-in pages have no box. The mark comes from
+  the fetch's transport, not from the address text, and going back restores the mark of the
+  page shown. The frame line in the serial log ends ` mark secure|not-secure|local`.
+- **Trust anchors, time and randomness.** The anchors are the 99 roots of `system/roots`
+  (Debian's CA bundle, those `trust` can use) plus every store object that starts with the line
+  `rattle-os trust anchor` (then a newline, then one DER certificate) and parses; the log says
+  `web: N trust anchors (M built in)`. The time is CLOCK_REALTIME read before each input, as
+  YYYYMMDDHHMMSS UTC. Each TLS connection takes two 32-byte values from `/random` (the program
+  stops if `/random` cannot be opened).
+- **Errors are pages.** No such host, connection refused, no answer within 60 s, a page over
+  1 MiB, a bad address, too many redirects, a TLS failure (by alert: "Certificate not
+  accepted", "Certificate expired", "Wrong host", "TLS handshake failure", "TLS connection
+  failed") and an unknown scheme each give a page. It names the address, says what went wrong, and links to "Try again" and
   `about:home`.
 - **Known limits, shown and not hidden.** `stack` gives eight TCP connections per `Stack`
   lifetime (not per moment). The program makes a new `Stack` for each fetch, so the limit never
   bites in use. If it did, the error page would say "No free connection". DNS answers are not
-  authenticated, and plain HTTP is not either. Anyone on the path can change a page. `about:proofs`
-  says what is proved.
-- **The `/net` contract** (`web/specs/Lib.antt`, as in `fetch`'s demo): every frame written to
-  `/net` is one the stack produced, in order, when it was stepped exactly as the fetch's machine
-  decided (nav's `stack` clause, `StackRan`). Every output of the stack goes to the fetch, in
-  order, through a queue.
+  authenticated, and plain HTTP is not either. Anyone on the path can change an `http:` page.
+  `about:proofs` says what is proved.
+- **The `/net` contract** (`web/specs/Lib.antt`, as in `fetch`'s demo): on a plain step (the
+  fetch's address `http:` before and after), every frame written to `/net` is one the stack
+  produced, in order, when it was stepped exactly as the fetch's machine decided (nav's `stack`
+  clause, `StackRan`). Every output of the stack goes to the fetch, in order, through a queue.
+  **Frames written during a TLS connection are not described** (as in `fetch`'s https demo):
+  `fetch::Secure` gives no description of its machine's step when TLS is involved.
 
 What is proved about `web/` itself: that contract, and safety. The program builds under
 `tools/rbuild build //browse/...` with no `unsafe`, no axioms and no `#[unconfined]`. Its threads,
@@ -184,8 +204,47 @@ the channel, `/fb` and `/disk` carry no functional contract.
   - the server got exactly the eight requests expected, in order, each with `Host: www.web.test`;
   - DNS was asked only for the two test names;
   - the program quits with status 0.
+  Then https (servers and certificates from `tests/https.py`, the two test roots put in the disk
+  store as anchors): an RSA-chain page (secure), a link on it redirecting to `http:` (not
+  secure), an `http:` address redirecting to `https:` (secure), an HTML page from a P-256-chain
+  server (secure), the RSA server under a name its certificate does not have, an expired leaf, a
+  chain to an untrusted root (each "Certificate not accepted", not secure: `trust` sends alert 42
+  in all three cases), and back three times. Sixteen screendumps match the model (with the mark
+  box); the frame lines carry the mark; each TLS server decrypted exactly the requests expected
+  and saw one failed handshake for each refused case; DNS was asked for the test names only.
+  Times in that run (TCG, `web: took`): RSA-2048 chain about 0.8 to 1.0 s, P-256 chain 5.6 s,
+  refused chains 0.2 to 0.6 s.
 - `web/` by hand: `make run INIT=build/web.elf` with QEMU's own user network loaded
   `http://example.com/`. That host serves HTML, so the page was shown as preformatted text.
+
+### Real https sites (by hand, 2026-12-24)
+
+`build/web.elf` under QEMU TCG (`-m 256M`, user networking, its DNS), one `GET /` per site
+typed into the address line, a screendump after each. Why a chain failed was found on the host
+by fetching the same page with curl restricted to TLS 1.3, ChaCha20-Poly1305, X25519 and the two
+signature schemes the browser offers, and reading the chain it got; the browser's alert (42)
+does not say which check failed. Every site completed a handshake with those parameters, so no
+failure was for ChaCha20 or X25519.
+
+| Site | Result | Time | Chain, and why |
+|---|---|---|---|
+| www.debian.org | loaded, secure | 2.6 s | RSA-4096 leaf, Let's Encrypt YR1 (RSA), Root YR, ISRG Root X1; all SHA-256 |
+| www.gnu.org | secure, but the page is the server's 403 | 1.9 s | RSA chain to ISRG Root X1. The server refuses a request with no User-Agent (curl with no User-Agent and no Accept also gets 403) |
+| www.python.org | loaded, secure | 0.8 s | RSA-2048, GlobalSign Atlas R3, GlobalSign Root R3; SHA-256 |
+| www.google.com | loaded, secure | 3.3 s | P-256 leaf signed with RSA by GTS WR2, GTS Root R1, cross-signed by GlobalSign Root CA |
+| www.rust-lang.org | redirected to https://rust-lang.org/, loaded, secure | 3.6 s (both) | RSA, Let's Encrypt YR2, ISRG Root X1 |
+| www.mozilla.org | loaded, secure | 2.3 s | RSA, Let's Encrypt YR1, ISRG Root X1 |
+| example.com | Certificate not accepted | 2.1 s | intermediate signed ecdsa-with-SHA384 by a P-384 CA (SSL.com Transit ECC CA R2) |
+| github.com | Certificate not accepted | 2.2 s | Sectigo DV E36 signed ecdsa-with-SHA384 by the P-384 root Sectigo E46 |
+| www.wikipedia.org | Certificate not accepted | 0.3 s | the leaf itself is signed ecdsa-with-SHA384 by Let's Encrypt YE1 (P-384) |
+| www.kernel.org | Certificate not accepted | 1.0 s | intermediate GlobalSign Atlas R46 signed sha384WithRSAEncryption |
+| www.cloudflare.com | Certificate not accepted | 2.1 s | intermediate GTS WE1 signed ecdsa-with-SHA384 by GTS Root R4 (P-384) |
+
+So: RSA chains with SHA-256 load; Let's Encrypt's ECDSA chains, Sectigo's and Cloudflare's do
+not (SHA-384 and P-384). While each handshake verified, the screen did not answer: keys sent
+every 0.4 s during a load were applied only after it (the longest gap between frame lines
+during a load was 1.8 to 3.2 s on the sites that loaded). The screendumps were kept outside the
+repository.
 
 ## Not established
 
@@ -193,6 +252,12 @@ the channel, `/fb` and `/disk` carry no functional contract.
   the channel, the store look-up and the `/fb` writes carry no functional contract. It answers a
   load at once, so a pending load is never overtaken by input in practice.
 - That `term::Keymap` and the PS/2 device give the bytes the session assumes, except as tested.
+- `web/`: TLS signature checks run on the event loop's thread, so the screen freezes during
+  each handshake's verification (up to about 3 s for real RSA chains, 5.6 s for a P-256 chain,
+  under TCG). Moving the fetch to its own thread was not done.
+- `web/`: no revocation, Certificate Transparency, HSTS or SNI-less fallback; P-384 and SHA-384
+  are not supported, so many real sites are refused (see the table above). The request has no
+  User-Agent, which some servers refuse.
 - `web/`: whether the program's loop does what the README says (live input during a load, Esc,
   the status line, one fetch at a time, the error page chosen). This is tested by `tests/web.py`,
   not proved. Lossy networks and the timeout page are covered by `fetch`'s own tests, not this one.
