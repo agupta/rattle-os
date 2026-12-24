@@ -1,0 +1,123 @@
+-- Dequantisation, the zig-zag order, and the inverse DCT with its level shift (ITU T.81 A.3.3,
+-- A.3.6, F.2.1.5). T.81 defines the IDCT with real cosines and only bounds the error of a
+-- decoder's approximation; this decoder's IDCT is fixed here as an exact integer function: the
+-- separable fixed-point algorithm of the IJG library's jidctint.c ("islow": 13-bit constants,
+-- 2 extra bits kept between the column pass and the row pass).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleIntegers.Integer use neg_ℤ, floor_div, ltb_ℤ, magnitude
+
+-- A bound on a signed number (for the code's overflow proofs).
+abbrev pub Bound : ℕ → ℤ → Type 0
+Bound m x = (neg_ℤ (pos m) ≤ℤ x) × (x ≤ℤ pos m)
+
+-- A.3.6, Figure A.6: entry i of `zigzag` is the place in the zig-zag sequence of the coefficient
+-- at row i / 8, column i % 8 of the block (the inverse of the sequence of Figure A.6, which reads
+-- 0, 1, 8, 16, 9, 2, 3, 10, ... in row-major positions).
+abbrev pub zigzag : List ℕ
+zigzag = [ 0, 1, 5, 6, 14, 15, 27, 28, 2, 4, 7, 13, 16, 26, 29, 42, 3, 8, 12, 17, 25, 30, 41, 43,
+    9, 11, 18, 24, 31, 40, 44, 53, 10, 19, 23, 32, 39, 45, 52, 54, 20, 22, 33, 38, 46, 51, 55, 60,
+    21, 34, 37, 47, 50, 56, 59, 61, 35, 36, 48, 49, 57, 58, 62, 63 ]
+
+abbrev pub natural : List ℕ
+natural = [ 0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63 ]
+
+-- F.2.1.5 (and A.3.4): the dequantised coefficient at row i / 8, column i % 8 of a block. The
+-- block's 64 coefficients are at index base of cs in zig-zag order (as decoded); the quantisation
+-- table, also in zig-zag order (B.2.4.1), is the 64 bytes at byte qo of b.
+abbrev pub deq : List ℤ → ℕ → List ℕ → ℕ → ℕ → ℤ
+deq cs base b qo i = get_or cs (base + get_or zigzag i 0) (pos 0) *ℤ pos (get_or b (qo + get_or zigzag i 0) 0)
+
+-- jidctint.c's one-dimensional pass, on inputs x0 ... x7. The even part, from x0, x2, x4, x6:
+-- tmp10, tmp11, tmp12, tmp13. The constants are FIX(c) = round(c · 2^13) of jidctint.c:
+-- 4433 = FIX(0.541196100), 15137 = FIX(1.847759065), 6270 = FIX(0.765366865), 8192 = 2^13.
+abbrev pub tmp2 : ℤ → ℤ → ℤ
+tmp2 x2 x6 = (x2 +ℤ x6) *ℤ pos 4433 -ℤ x6 *ℤ pos 15137
+
+abbrev pub tmp3 : ℤ → ℤ → ℤ
+tmp3 x2 x6 = (x2 +ℤ x6) *ℤ pos 4433 +ℤ x2 *ℤ pos 6270
+
+abbrev pub even : ℤ → ℤ → ℤ → ℤ → ℤ × ℤ × ℤ × ℤ
+even x0 x2 x4 x6 =
+    ((x0 +ℤ x4) *ℤ pos 8192 +ℤ tmp3 x2 x6, (x0 -ℤ x4) *ℤ pos 8192 +ℤ tmp2 x2 x6,
+     (x0 -ℤ x4) *ℤ pos 8192 -ℤ tmp2 x2 x6, (x0 +ℤ x4) *ℤ pos 8192 -ℤ tmp3 x2 x6)
+
+-- The odd part, from t0 = x7, t1 = x5, t2 = x3, t3 = x1: the new tmp0 ... tmp3 of jidctint.c,
+-- with z1 = t0 + t3, z2 = t1 + t2, z3 = t0 + t2, z4 = t1 + t3, z5 = (z3 + z4) · FIX(1.175875602);
+-- 2446 = FIX(0.298631336), 16819 = FIX(2.053119869), 25172 = FIX(3.072711026),
+-- 12299 = FIX(1.501321110), 7373 = FIX(0.899976223), 20995 = FIX(2.562915447),
+-- 16069 = FIX(1.961570560), 3196 = FIX(0.390180644), 9633 = FIX(1.175875602).
+abbrev pub z5 : ℤ → ℤ → ℤ → ℤ → ℤ
+z5 t0 t1 t2 t3 = (t0 +ℤ t2 +ℤ (t1 +ℤ t3)) *ℤ pos 9633
+
+abbrev pub odd : ℤ → ℤ → ℤ → ℤ → ℤ × ℤ × ℤ × ℤ
+odd t0 t1 t2 t3 =
+    (t0 *ℤ pos 2446 -ℤ (t0 +ℤ t3) *ℤ pos 7373 +ℤ (z5 t0 t1 t2 t3 -ℤ (t0 +ℤ t2) *ℤ pos 16069),
+     t1 *ℤ pos 16819 -ℤ (t1 +ℤ t2) *ℤ pos 20995 +ℤ (z5 t0 t1 t2 t3 -ℤ (t1 +ℤ t3) *ℤ pos 3196),
+     t2 *ℤ pos 25172 -ℤ (t1 +ℤ t2) *ℤ pos 20995 +ℤ (z5 t0 t1 t2 t3 -ℤ (t0 +ℤ t2) *ℤ pos 16069),
+     t3 *ℤ pos 12299 -ℤ (t0 +ℤ t3) *ℤ pos 7373 +ℤ (z5 t0 t1 t2 t3 -ℤ (t1 +ℤ t3) *ℤ pos 3196))
+
+-- DESCALE(x, n) of jidctint.c: x / 2^n rounded to the nearest (halves up), as an arithmetic shift.
+abbrev pub descale : ℤ → ℕ → ℤ
+descale x n = floor_div (x +ℤ pos (2 ^ n / 2)) (2 ^ n)
+
+-- The column pass: column u of the dequantised block, scaled down by 2^11 (CONST_BITS -
+-- PASS1_BITS), its eight outputs for rows 0 to 7 (jidctint.c writes them to the workspace).
+abbrev pub column_of : ℤ × ℤ × ℤ × ℤ → ℤ × ℤ × ℤ × ℤ → List ℤ
+column_of e o =
+    [ descale (e.0 +ℤ o.3) 11, descale (e.1 +ℤ o.2) 11, descale (e.2 +ℤ o.1) 11, descale (e.3 +ℤ o.0) 11,
+      descale (e.3 -ℤ o.0) 11, descale (e.2 -ℤ o.1) 11, descale (e.1 -ℤ o.2) 11, descale (e.0 -ℤ o.3) 11 ]
+
+abbrev pub column : List ℤ → ℕ → List ℕ → ℕ → ℕ → List ℤ
+column cs base b qo u =
+    column_of (even (deq cs base b qo u) (deq cs base b qo (16 + u)) (deq cs base b qo (32 + u)) (deq cs base b qo (48 + u)))
+        (odd (deq cs base b qo (56 + u)) (deq cs base b qo (40 + u)) (deq cs base b qo (24 + u)) (deq cs base b qo (8 + u)))
+
+-- The workspace: the columns one after another (entry 8u + v is row v of column u).
+abbrev pub cols_upto : List ℤ → ℕ → List ℕ → ℕ → ℕ → List ℤ
+cols_upto cs base b qo zero = []
+cols_upto cs base b qo (suc u) = cols_upto cs base b qo u ++ column cs base b qo u
+
+-- A.3.6 / F.2.1.5 level shift and clamping: a sample is the row pass's output scaled down by 2^18
+-- (CONST_BITS + PASS1_BITS + 3), plus 128, clamped to 0 ... 255.
+abbrev pub clamp : ℤ → ℕ
+clamp x = cond (ltb_ℤ x (pos 0)) 0 (cond (ltb_ℤ (pos 255) x) 255 (magnitude x))
+
+abbrev pub level : ℤ → ℕ
+level x = clamp (descale x 18 +ℤ pos 128)
+
+abbrev pub row_of : ℤ × ℤ × ℤ × ℤ → ℤ × ℤ × ℤ × ℤ → List ℕ
+row_of e o =
+    [ level (e.0 +ℤ o.3), level (e.1 +ℤ o.2), level (e.2 +ℤ o.1), level (e.3 +ℤ o.0),
+      level (e.3 -ℤ o.0), level (e.2 -ℤ o.1), level (e.1 -ℤ o.2), level (e.0 -ℤ o.3) ]
+
+abbrev pub ws : List ℤ → ℕ → ℤ
+ws w i = get_or w i (pos 0)
+
+-- The row pass: row v, from the workspace entries of that row in each column.
+abbrev pub row : List ℤ → ℕ → List ℕ
+row w v =
+    row_of (even (ws w v) (ws w (16 + v)) (ws w (32 + v)) (ws w (48 + v)))
+        (odd (ws w (56 + v)) (ws w (40 + v)) (ws w (24 + v)) (ws w (8 + v)))
+
+abbrev pub rows_upto : List ℤ → ℕ → List ℕ
+rows_upto w zero = []
+rows_upto w (suc v) = rows_upto w v ++ row w v
+
+-- The 64 samples of a block, row after row.
+abbrev pub idct : List ℤ → ℕ → List ℕ → ℕ → List ℕ
+idct cs base b qo = rows_upto (cols_upto cs base b qo 8) 8
