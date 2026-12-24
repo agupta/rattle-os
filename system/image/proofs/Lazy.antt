@@ -14,12 +14,19 @@ from std.Path use ap, subst, sym, ◌∙◌
 from std.List use append-nil, append_assoc
 from native.List use
     lengths, length-append, length-take_of_le, length-drop, take-take, take-append_of_le, drop-append_of_le,
-    drop-drop, take_of_length-le
-from Rattle.store.specs.Log use State, lookup, put, set_root, put_record, root_record, le_bytes
+    drop-drop, take_of_length-le, length-take, take-length
+from Rattle.store.specs.Log use State, lookup, put, set_root, put_record, root_record, le_bytes, of_le
 from Rattle.store.specs.Crc32c use crc32c
 from Rattle.store.specs.Sha256 use sha256
 from Rattle.store.specs.Index use Idx, Slots, find, index_add, index_root, add_new, read, read_at, view, view_slots, InLog
-from Rattle.store.specs.Lemmas.Index use lookup-view, view-add, view-agree, in-log-add, in-log-mono
+from Rattle.store.specs.Lemmas.Index use lookup-view, view-add, view-agree, in-log-add, in-log-mono, parse-found, parse-want
+from Rattle.store.specs.Index use want
+from Rattle.store.specs.Log use parse, apply
+from Rattle.store.specs.Boundary use Prefix
+from Rattle.store.specs.Lemmas.Boundary use parse-reads, prefix-at
+from Rattle.store.specs.Lemmas.Replay use parse-consumes
+from Rattle.store.types use Record
+from Rattle.store.types use Put as RPut
 from Rattle.store.specs.Lemmas.Records use drop-front, take-front
 from Rattle.store.specs.Lemmas.Bytes use length-le_bytes
 from Rattle.shell.specs.Exec use next_state
@@ -284,8 +291,86 @@ read-into-ok f at d b _ _ (one_more_read middle after got n o k chunk prev oe it
     let last2 : ReadOk f d it.call = subst (λ q. ReadOk f q it.call) (reads-keep f d n0 all) last in
     let asked : it.call.request ≡ request "pread64" [ f, n, at + length got ] [] =
         it.is_call.0 ∙ ap (λ q. request "pread64" [ f, n, q ] []) oe in
-    let (enough, gave) = last2 n (at + length got) k asked res in
+    let (enough, gave) = last2.0 n (at + length got) k asked res in
     let chunk_is : chunk ≡ read d (at + length got) k = rel enough ∙ gave in
     let lc : length (got ++ chunk) ≡ length got + k = length-append got chunk ∙ ap (λ q. length got + q) len in
     ap (λ l. l ++ chunk) before ∙ ap (λ c. read d at (length got) ++ c) chunk_is ∙ read-add d at (length got) k
     ∙ ap (λ q. read d at q) (sym lc)
+
+pub reads-in-suffix : (f : ℕ) (d : List ℕ) (xs ys : List Exchange) → ReadsIn f d (xs ++ ys) → ReadsIn f (disk_after f d xs) ys
+reads-in-suffix f d [] ys r = r
+reads-in-suffix f d (x ∷ xs) ys (ok, rest) = reads-in-suffix f (disk_step f d x) xs ys rest
+
+-- `ReadsOk` over calls whose first part are reads, split there.
+pub reads-ok-split : (f : ℕ) (d : List ℕ) (a b c : List Exchange) → Reads f a b → (m : List Exchange) → b ++ m ≡ c
+    → ReadsOk f d a c → ReadsOk f d a b × ReadsOk f d b c
+reads-ok-split f d a b c (n, an, all) m bm ok =
+    let whole : drop (length a) c ≡ n ++ m =
+        ap (λ l. drop (length a) l) (sym bm ∙ ap (λ l. l ++ m) (sym an) ∙ append_assoc a n m) ∙ drop_left a (n ++ m) in
+    let rest : drop (length b) c ≡ m = ap (λ l. drop (length b) l) (sym bm) ∙ drop_left b m in
+    let r = subst (λ l. ReadsIn f d l) whole ok in
+    (reads-ok-prefix f d a b c n an m bm ok,
+      subst (λ l. ReadsIn f d l) (sym rest) (subst (λ q. ReadsIn f q m) (reads-keep f d n all) (reads-in-suffix f d n m r)))
+
+-- ---- The scan at boot
+
+-- A record parsed from the bytes read at `e` is the record of the log at `e`, and extends the
+-- prefix by it.
+pub scan-record : (d : List ℕ) (s : State) (e n : ℕ) (bytes : List ℕ) (found : Record × ℕ)
+    → Prefix (take e d) s → bytes ≡ read d e n → parse bytes ≡ Some found
+    → (parse (drop e d) ≡ Some found) × Prefix (take (e + found.1) d) (apply s found.0)
+scan-record d s e n bytes found pre rd p =
+    let used = parse-consumes bytes found p in
+    let fits : found.1 ≤ n = omega (used.1, ap length rd, length-take n (drop e d)) in
+    let same : take found.1 (drop e d) ≡ take found.1 bytes =
+        sym (ap (λ l. take found.1 l) rd ∙ take-take found.1 n (drop e d) ∙ ap (λ k. take k (drop e d)) (let m : min found.1 n ≡ found.1 = omega (fits) in m)) in
+    let parsed : parse (drop e d) ≡ Some found = parse-reads bytes (drop e d) found p same in
+    (parsed, prefix-at d e s found pre parsed)
+
+-- A put record at `e`: its entry points at the object's bytes, and lies inside the record.
+pub scan-put : (d : List ℕ) (x : Idx) (e : ℕ) (obj : List ℕ) (used : ℕ) → parse (drop e d) ≡ Some (RPut obj, used)
+    → InLog x.0 e
+    → (view d (index_add x (sha256 obj) (e + 9) (length obj)) ≡ put (view d x) obj)
+      × InLog (index_add x (sha256 obj) (e + 9) (length obj)).0 (e + used)
+scan-put d x e obj used p il =
+    let b = drop e d in
+    elim (parse-found b (RPut obj, used) p) [
+      | inl (_, is, long) ↦
+          let m = of_le (take 8 (drop 1 b)) in
+          let dat : obj ≡ take m (drop 9 b) = grind_qf only (is) in
+          let us : used ≡ 13 + m = grind_qf only (is) in
+          let ld : length obj ≡ m = ap length dat ∙ length-take_of_le m (drop 9 b) (omega (long, length-drop 9 b)) in
+          let back : read d (e + 9) (length obj) ≡ obj =
+              ap (λ k. take k (drop (e + 9) d)) ld ∙ ap (λ l. take m l) (sym (drop-drop 9 e d)) ∙ sym dat in
+          (view-add d x (sha256 obj) obj (e + 9) (length obj) back refl,
+            in-log-add x (sha256 obj) (e + 9) (length obj) (e + used) (in-log-mono x.0 e (e + used) il (omega)) (omega (ld, us)))
+      | inr (_, is, _) ↦ absurd (grind_qf only (is))
+    ]
+
+pub take-short : (l : List ℕ) (k : ℕ) → take k l ≡ take (min k (length l)) l
+take-short l k =
+    elim (let c : (k ≤ length l) ⊎ (length l < k) = omega in c) [
+      | inl le ↦ ap (λ q. take q l) (let m : k ≡ min k (length l) = omega (le) in m)
+      | inr gt ↦
+          let m : min k (length l) ≡ length l = omega (gt) in
+          take_of_length-le l (omega (gt)) ∙ sym (ap (λ q. take q l) m ∙ take-length l)
+    ]
+
+-- Where the scan stops: nothing parses from the bytes it read, so nothing parses at `e`.
+pub scan-stop : (d : List ℕ) (e h n : ℕ) (header bytes : List ℕ) → e ≤ length d
+    → h ≡ min 9 (length d - e) → header ≡ read d e h → n ≡ min (want header) (length d - e) → bytes ≡ read d e n
+    → parse bytes ≡ None → parse (drop e d) ≡ None
+scan-stop d e h n header bytes le hh rh nn rb none = by (parse (drop e d)) refl
+  where
+    by : (o : Option (Record × ℕ)) → parse (drop e d) ≡ o → parse (drop e d) ≡ None
+    by None is = is
+    by (Some found) is =
+        let ld : length (drop e d) ≡ length d - e = length-drop e d in
+        let used = parse-consumes (drop e d) found is in
+        let hdr : take 9 (drop e d) ≡ header =
+            take-short (drop e d) 9 ∙ ap (λ k. take k (drop e d)) (let m : min 9 (length (drop e d)) ≡ h = omega (ld, hh) in m) ∙ sym rh in
+        let w : found.1 ≡ want header = parse-want (drop e d) found is ∙ ap want hdr in
+        let fits : found.1 ≤ n = omega (w, nn, used.1, ld) in
+        let same : take found.1 bytes ≡ take found.1 (drop e d) =
+            ap (λ l. take found.1 l) rb ∙ take-take found.1 n (drop e d) ∙ ap (λ k. take k (drop e d)) (let m : min found.1 n ≡ found.1 = omega (fits) in m) in
+        absurd (cc only (sym none ∙ parse-reads (drop e d) bytes found is same))

@@ -26,7 +26,7 @@ use chan::{channel, Receiver, Sender};
 use journal::Journal;
 use lazy::Lazy;
 use names::Dir;
-use store::sha256;
+use store::{parse_record, record_want, sha256, Index, Record};
 use shell::{encode_hash, parse, Command, LineEditor, Outcome, ParseError};
 use std::env;
 use std::fs::logged::Logged;
@@ -294,6 +294,71 @@ fn fetch(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy, hash: &[u8; 3
         return None;
     }
     Some(Some(bytes))
+}
+
+/// The disk's size: an `lseek` to its end.
+fn disk_size(disk: u32) -> Option<usize>
+    always io { ⊤ }
+    ensures io { specs.Sized disk result io.old io.new }
+{
+    let answer = linux::lseek(disk, 0, 2);
+    if answer < 0 {
+        return None;
+    }
+    Some(answer as usize)
+}
+
+/// Reads the log of a disk of `size` bytes one record at a time and builds its index, keeping no
+/// object: for each record its first 9 bytes, then the whole record (whose checksum covers it),
+/// parsed as `Store::recover` parses it. It stops where no record parses; `None` if a read failed.
+/// `scanned`: with every read right, the index is the log's (`specs.Scanned`).
+fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) → specs.ReadsOk disk d io.old io.new → length d ≡ size
+          → (x : specs.Idx) (e : ℕ) (repair : Bool) → result ≡ Some (x, e, repair) → specs.Scanned d x e repair)
+    }
+{
+    let mut index = Index::new();
+    let mut end: usize = 0;
+    loop {
+        let rem = size - end;
+        let h = if rem < 9 { rem } else { 9 };
+        let header = match read_exact(right, disk, end, h) {
+            Some(header) => header,
+            None => return None,
+        };
+        let n = record_want(header.as_slice(), rem);
+        let bytes = match read_exact(right, disk, end, n) {
+            Some(bytes) => bytes,
+            None => return None,
+        };
+        match parse_record(bytes.as_slice()) {
+            Some((Record::Put(data), used)) => {
+                let at = match end.checked_add(9) {
+                    Some(at) => at,
+                    None => return None,
+                };
+                index.add(sha256(data.as_slice()), at, data.len());
+                end = match end.checked_add(used) {
+                    Some(next) => next,
+                    None => return None,
+                };
+            }
+            Some((Record::Root(hash), used)) => {
+                index.set_root(hash);
+                end = match end.checked_add(used) {
+                    Some(next) => next,
+                    None => return None,
+                };
+            }
+            None => {
+                let repair = if header.len() > 0 { header[0] != 0 } else { false };
+                return Some((index, end, repair));
+            }
+        }
+    }
 }
 
 /// Appends a record: the body at `after` (which is `at + 1`), sync, then the one-byte commit `tag` at
