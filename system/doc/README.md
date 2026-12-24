@@ -50,6 +50,17 @@ if a link, else the code colour (0xa3be8c) if code, else the italic colour (0xb4
 else the line's colour; a cell of the selected link (`View::draw_sel(s, Some(k))`) in the mark
 colours (text 0x101418 on 0x81a1c1), still underlined and bold as marked.
 
+## Images (wave 14, `pageimg`)
+
+`Block::Image(target, alt)`, written `!> TARGET ALT` on a line of its own (split like a link line;
+`!> TARGET` when the alt text is empty). `!` is no inline mark-up and `!> ` started no kind of line
+before, so the new line kind takes nothing from the other kinds except paragraph lines starting
+`!> `, which `Normal` now excludes (html puts a space in front of such a line, as it does for the
+other kinds). Laid out by `layout`, an image is the text `[image: ALT]` (`[image]` for an empty
+alt, `specs.img_shown`), decoded as UTF-8, as cells with no mark and no link, in the `Body` style,
+wrapped like a paragraph: an image adds no link to `links`. `images(d)` lists the image targets in
+order.
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
@@ -63,6 +74,7 @@ of a line:
 | `## TEXT` | subheading |
 | `- TEXT` | list item |
 | `=> TARGET LABEL` | link: `TARGET` is up to the first space, `LABEL` the rest (either may be empty) |
+| `!> TARGET ALT` | image (wave 14): `TARGET` (the picture's address) and `ALT` (its text) split as a link's |
 | anything else | a line of a paragraph; consecutive such lines are one paragraph |
 
 Every byte list is a document. The format works on bytes and keeps every byte; layout reads each
@@ -70,28 +82,29 @@ block's text as UTF-8 (gfx's `utf8::decode`, wave 11): one code point is one cel
 sequence is one U+FFFD per maximal subpart, and a character the font lacks is drawn as gfx's box.
 
 A document is **normalised** (`specs.Normal`) when each of its blocks could have come from text:
-no text holds a newline; a link's target holds no space; a paragraph has at least one line and
+no text holds a newline; a link's or image's target holds no space; a paragraph has at least one line and
 each line is non-empty and does not start like another kind of line (```` ``` ````, `# `, `## `,
-`- `, `=> `); no preformatted line starts with ```` ``` ````. Nothing else is required: empty
+`- `, `=> `, `!> `); no preformatted line starts with ```` ``` ````. Nothing else is required: empty
 headings, items, labels and preformatted blocks, leading spaces, any non-ASCII bytes, and any order
 of blocks are all allowed. `parse` only ever gives normalised documents (`parse-normal`), so
 `Normal` is exactly as wide as it can be for a printer whose output reads back: the round trip holds
 for every document `parse` can give.
 
 `print` writes each block's lines followed by one empty line: `# t`, `## t`, `- t`, `=> target label`
-(`=> target` when the label is empty), the paragraph's lines, or ```` ``` ```` + the lines + ```` ``` ````.
+(`=> target` when the label is empty), `!> target alt` (`!> target`), the paragraph's lines, or ```` ``` ```` + the lines + ```` ``` ````.
 
 ## API
 
 | Item | What it does |
 |---|---|
-| `enum Block { Heading(Vec<u8>), Subheading(Vec<u8>), Para(Vec<Vec<u8>>), Item(Vec<u8>), Pre(Vec<Vec<u8>>), Link(Vec<u8>, Vec<u8>) }` | A block; `Link(target, label)`. |
+| `enum Block { Heading(Vec<u8>), Subheading(Vec<u8>), Para(Vec<Vec<u8>>), Item(Vec<u8>), Pre(Vec<Vec<u8>>), Link(Vec<u8>, Vec<u8>), Image(Vec<u8>, Vec<u8>) }` | A block; `Link(target, label)`, `Image(target, alt)`. |
 | `struct Document { blocks: Vec<Block> }` | |
 | `parse(&[u8]) -> Document` | Reads text. |
 | `print(&Document) -> Vec<u8>` | Writes text. |
 | `enum Style { Title, Subtitle, Body, Bullet, Code, Anchor, Gap }` | A line's kind: heading, subheading, paragraph, item, preformatted, link, the empty line after a block. |
 | `struct Line { style, prefix: Vec<u32>, text: Vec<u32>, cells: Vec<u128>, joined: bool, target: Vec<u8> }` | A laid-out line; `prefix` and `text` are code points (wave 11: they were bytes); `cells` are the text's cells (code point and mark, wave 12). `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is a link line's (empty for others). |
 | `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap of the visible cells at `max(columns, 3)`; each block's lines then one `Gap` line. A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link line shows its label, or its target when the label is empty. |
+| `images(&Document) -> Vec<Vec<u8>>` | The targets of the document's image blocks, in order (`specs.images`; wave 14). |
 | `links(&Document) -> Vec<Vec<u8>>` | The targets of the document's links (inline links and link lines), in order: link `k`'s cells have link mark `k + 1`. |
 | `View::new(lines, rows)` | A view of the lines, `rows` text rows high, top line 0. |
 | `v.top()`, `v.rows()`, `v.len()`, `v.max_top()` | Reading it; `max_top = len - rows` (0 if all fit). |
