@@ -513,3 +513,49 @@ Real sites were refused for SHA-384 signatures and P-384 keys. Add:
   (`rsa_pss_rsae_sha384/512`, `ecdsa_secp384r1_sha384`), `Authenticated` restated over them.
 - `roots`: regenerate; report how many of the 148 are now kept.
 - By hand: the 11 real sites from webhttps's table again (with `tests/` rigs passing first).
+
+# Stage 5, wave 8 interfaces
+
+## names + edit: named, editable text (crates `system/names`, `system/edit`, branch `edit`)
+
+The store is content-addressed: objects have hashes, not names. People need names and an editor.
+- `system/names` (pure, `#![total]`): a directory is a finite map from names (non-empty UTF-8, no
+  `/`, at most 255 bytes) to object hashes, with a canonical byte encoding stored as one object.
+  `parse (print d) ≡ Some d`; `print` is injective; `bind`, `unbind`, `lookup`, `list` (sorted)
+  against a finite-map spec. A root directory hash is the whole namespace: updating a name gives
+  a new root (old roots stay valid: snapshots for free). No store I/O in this crate.
+- `system/edit` (pure, `#![total]`, depends on `//gfx`, `//term` for keys only if useful): a text
+  buffer with a cursor. Spec: the buffer is a byte string and a cursor index; `insert`, `delete`
+  (backspace), `move` (left/right/up/down/home/end, on UTF-8 boundaries and lines) against that
+  spec; `text (load bytes) ≡ bytes` and `load (text b)` keeps the text (save/load round trip);
+  the cursor is always on a character boundary inside the text. A view (top line, size in cells)
+  with `scroll` keeping the cursor visible (proved), and `draw` into a `gfx::Surface` of a given
+  size with a pixel-level contract in the style of `term::Screen::draw` (text, cursor, a status
+  line with the name and a modified mark). The data structure is free (gap buffer, lines) as long
+  as the spec is the byte string.
+- A demo binary (`system/edit/demo`, like `desk/demo`): full-screen editor on `/fb`+`/kbd`, opens
+  a named file from the root directory on `/disk` through `image`'s store functions (or
+  `imagelib`), Ctrl-S saves (new object, new directory, new root, in that order through the
+  journal), QEMU test with screendumps against a model and a reboot showing the saved text.
+  How the root hash is found at boot (a well-known slot or journal record) is yours to design;
+  write it down and prove what you can about "after a successful save, boot finds the new root;
+  after a crash, the old or the new".
+- Do not change `system/desktop` or `system/desk` (another agent has them); the editor becomes
+  a desktop window in the next wave, so keep its program a library (`step: Key → Editor →
+  (Editor, Option<Save>)`, `draw`), with the I/O in the demo only.
+
+## wm: windows people expect (crates `system/desk`, `system/desktop`, branch `wm`)
+
+- `desk`: a close button in the title bar (click closes: the window leaves the table, focus goes
+  to the topmost remaining, the damage theorem covers the uncovered area); resize by dragging
+  the bottom-right corner (min size; the program is told its new size); maximize/restore on
+  double-click of the title bar or a key chord. Each as a `route` outcome with its clause, and
+  the topmost-window pixel theorem restated with the new decorations.
+- `desktop`: use them. Terminal and browser redraw at the new size (`Screen::draw` and
+  `draw_window` are already sized; the browser's layout width follows the window: re-layout
+  through `doc`/`nav` at the new column count, with the existing wrap theorems). A browser
+  window's title shows the page title. Closing a terminal ends that shell session cleanly
+  (synced); closing the last window leaves the bar and F1/F2 working. Terminal scrollback
+  (PageUp/PageDown over the last N lines) if time allows.
+- Keep every existing theorem (strengthen, don't weaken); extend `tests/desktop.py` (close,
+  resize, maximize, title) with the pixel model.
