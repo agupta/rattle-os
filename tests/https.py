@@ -12,7 +12,9 @@ Certificates are made on the spot with openssl in build/https-certs/:
   - an expired leaf for expired.https.test (valid only during 2020) under the RSA intermediate;
   - a chain under a third root that the guest is not given, leaf for untrusted.https.test.
 
-Servers (Python's ssl, TLS 1.3 only), all reached as 10.0.2.2 by the guest:
+Servers (Python's ssl, TLS 1.3 only), all reached as 10.0.2.2 by the guest, at these ports (the
+demo has them compiled in, system/fetch/https); on the host each listens on a free port chosen at
+run time, and the relay rewrites the port in the TCP frames (tests/fetch.py's `remap`):
   8443  RSA chain (leaf + intermediate)      /small, /to-http (302 to http://10.0.2.2:8092/small)
   8444  P-256 chain                           /big (40000 bytes), /close (no Content-Length:
                                               the body ends with close_notify)
@@ -46,6 +48,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch as rig  # noqa: E402  (the network rig of tests/fetch.py)
+import qemulock  # noqa: E402  (the machine-wide QEMU lock, free ports)
 
 PLAIN_PORT = 8092
 NAMES = {n: bytes([10, 0, 2, 2]) for n in
@@ -116,19 +119,18 @@ def response(status, body, extra=b"", length=True):
 
 
 class TlsServer:
-    """A TLS 1.3 server on 127.0.0.1:port; records each decrypted request and each handshake failure."""
+    """A TLS 1.3 server for the guest's 10.0.2.2:port, on 127.0.0.1 at a free port (self.host_port);
+    records each decrypted request and each handshake failure."""
 
     def __init__(self, port, chain, key, pages):
+        self.port = port
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         self.ctx.load_cert_chain(chain, key)
         self.pages = pages
         self.requests = []
         self.failures = []
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", port))
-        self.sock.listen(8)
+        self.sock, self.host_port = qemulock.tcp_listener()
         threading.Thread(target=self.run, daemon=True).start()
 
     def run(self):
@@ -178,6 +180,7 @@ class TlsServer:
 def main():
     name = "https"
     log_path = "build/https.log"
+    qemulock.hold()
     ders, chains = make_certs()
     rig.NAMES = NAMES
     rig.PORT = PLAIN_PORT
@@ -242,7 +245,8 @@ def main():
            "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
     relayer = threading.Thread(target=rig.relay, daemon=True,
                                args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
-                                     stop, counts, dns, False))
+                                     stop, counts, dns, False,
+                                     {**{p: t.host_port for p, t in servers.items()}, PLAIN_PORT: plain.port}))
     relayer.start()
     limit = int(os.environ.get("HTTPS_TIMEOUT", "1500"))
     cmd = ["timeout", str(limit + 20), "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"),
@@ -251,7 +255,8 @@ def main():
            "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
            "-kernel", "build/nucleus.elf", "-initrd", "build/https.elf"]
     log = open(log_path, "w")
-    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
     done = threading.Event()
     lines = []
 

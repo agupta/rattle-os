@@ -11,11 +11,12 @@
 #             (bad_record_mac, alert 20) and never report a connection;
 #          4. the server's application data record corrupted (record 8, after two
 #             NewSessionTickets; DATA_RECORD overrides): refused likewise.
-# Usage: interop.sh DEMO-BINARY WORKDIR [PORT]
+# Usage: interop.sh DEMO-BINARY WORKDIR [PORT]  (PORT: the server's port on 127.0.0.1; by default a
+# free one, chosen at run time, so that runs at once from several worktrees do not collide)
 set -eu
 demo=$1
 work=$2
-port=${3:-48443}
+port=${3:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"
 openssl req -x509 -newkey ed25519 -keyout "$work/key.pem" -out "$work/cert.pem" -days 1 -nodes \

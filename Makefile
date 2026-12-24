@@ -65,8 +65,10 @@ $(DISK):
 	truncate -s $(DISK_BYTES) $@
 
 # The console is this terminal: what you type goes to fd 0. QARGS: more QEMU arguments (say a QMP socket).
+# QEMU runs under the machine-wide lock of tests/qlock.sh (it waits while a test's QEMU runs, and
+# the 120 s start once it holds the lock).
 run: build/nucleus.elf $(INIT) $(DISK)
-	$(QEMU) $(DEVICES) $(QARGS) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
+	sh tests/qlock.sh $(QEMU) $(DEVICES) $(QARGS) -kernel build/nucleus.elf -initrd $(INIT); test $$? -eq 1
 
 test: build/nucleus.elf $(TESTS:%=build/%.elf) build/image.elf
 	sh tests/all.sh

@@ -4,6 +4,8 @@
 # its commit would leave it), and the file shown as the first save left it. Each screendump is checked
 # pixel by pixel against system/edit/demo/session.py's model, and the store's log on the disk from the
 # host after each boot (objects and root). Needs build/edit.elf.
+# All boots on the one disk image run as one session under the machine-wide QEMU lock (tests/qlock.sh).
+[ -n "$RATTLE_QEMU_LOCKED" ] || exec sh tests/qlock.sh sh "$0" "$@"
 r=0
 t() { sh tests/run.sh "$@" || r=1; }
 S=system/edit/demo/session.py

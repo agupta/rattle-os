@@ -9,8 +9,11 @@ resolver 10.0.2.3, port 53, never reaches QEMU's resolver (which would ask the
 host's); the script reads the A query and answers it from NAMES below, with
 NXDOMAIN for any other name. So no test name depends on the host's resolver.
 
-It also serves HTTP on 127.0.0.1:8091 (10.0.2.2:8091 for the guest), from its
-own sockets so that it knows every byte it sends:
+It also serves HTTP to the guest at 10.0.2.2:8091, from its own sockets so that
+it knows every byte it sends. The demo has 8091 compiled in (system/fetch/demo),
+but on the host the server listens on a free port chosen at run time: the relay
+rewrites the port in the TCP frames between the guest and the hub (PORTS below,
+`remap`), so runs from several worktrees at once don't collide. The pages:
 
   /small     200, Content-Length, about 300 bytes;
   /big       200, a 40000-byte body (more than the guest's receive window);
@@ -39,7 +42,11 @@ import sys
 import threading
 import time
 
-PORT = 8091
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemulock  # noqa: E402  (the machine-wide QEMU lock, free ports)
+
+PORT = 8091  # the port the guest connects to at 10.0.2.2; the server's host port is chosen at run time
+HOST_IP = bytes([10, 0, 2, 2])
 GUEST_IP = bytes([10, 0, 2, 15])
 RESOLVER_IP = bytes([10, 0, 2, 3])
 NAMES = {"www.fetch.test": bytes([10, 0, 2, 2])}
@@ -100,11 +107,10 @@ def fnv1a(data):
 
 
 class Server:
+    """HTTP on 127.0.0.1 at a free port (self.port), for the guest's 10.0.2.2:PORT."""
+
     def __init__(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", PORT))
-        self.sock.listen(8)
+        self.sock, self.port = qemulock.tcp_listener()
         self.requests = []
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -203,9 +209,44 @@ class Dns:
         return frame[6:12] + frame[0:6] + b"\x08\x00" + ih + uh + body
 
 
-def relay(card, hub, card_addr, hub_addr, stop, counts, dns, lossy):
-    """Frames between the card's dgram netdev and the hub's; DNS answered here; with lossy, every
-    7th frame each way dropped."""
+def _csum_swap(csum, old, new):
+    """A ones'-complement checksum with one 16-bit word changed from old to new (RFC 1624, eqn. 3)."""
+    s = (~csum & 0xFFFF) + (~old & 0xFFFF) + new
+    s = (s & 0xFFFF) + (s >> 16)
+    s = (s & 0xFFFF) + (s >> 16)
+    return ~s & 0xFFFF
+
+
+def remap(frame, ports, out):
+    """The frame with the host side of a TCP port swapped: ports maps a port the guest uses at
+    10.0.2.2 to the host port the rig listens on. For a frame from the guest (out), the destination
+    port of a segment to 10.0.2.2; for one to the guest, the source port of a segment from 10.0.2.2,
+    mapped back. Any other frame is returned as it is."""
+    if not ports or len(frame) < 14 + 20 or frame[12:14] != b"\x08\x00":
+        return frame
+    ihl = (frame[14] & 15) * 4
+    t = 14 + ihl
+    if frame[23] != 6 or struct.unpack("!H", frame[20:22])[0] & 0x1FFF or len(frame) < t + 20:
+        return frame
+    if out:
+        if frame[30:34] != HOST_IP:
+            return frame
+        at, table = t + 2, ports
+    else:
+        if frame[26:30] != HOST_IP:
+            return frame
+        at, table = t, {h: g for g, h in ports.items()}
+    old = struct.unpack("!H", frame[at:at + 2])[0]
+    new = table.get(old)
+    if new is None or new == old:
+        return frame
+    csum = _csum_swap(struct.unpack("!H", frame[t + 16:t + 18])[0], old, new)
+    return frame[:at] + struct.pack("!H", new) + frame[at + 2:t + 16] + struct.pack("!H", csum) + frame[t + 18:]
+
+
+def relay(card, hub, card_addr, hub_addr, stop, counts, dns, lossy, ports=None):
+    """Frames between the card's dgram netdev and the hub's; DNS answered here; TCP ports to and from
+    10.0.2.2 remapped by ports (see remap); with lossy, every 7th frame each way dropped."""
     card.settimeout(0.05)
     hub.settimeout(0.05)
     n = {"out": 0, "in": 0}
@@ -215,7 +256,7 @@ def relay(card, hub, card_addr, hub_addr, stop, counts, dns, lossy):
         if lossy and n["in"] % 7 == 0:
             counts["dropped"] += 1
             return
-        card.sendto(frame, card_addr)
+        card.sendto(remap(frame, ports, False), card_addr)
 
     while not stop.is_set():
         for src, way in ((card, "out"), (hub, "in")):
@@ -234,7 +275,7 @@ def relay(card, hub, card_addr, hub_addr, stop, counts, dns, lossy):
             if reply is not None:
                 to_card(reply)
                 continue
-            hub.sendto(frame, hub_addr)
+            hub.sendto(remap(frame, ports, True), hub_addr)
     counts.update(n)
 
 
@@ -253,10 +294,11 @@ def free_port():
 def main(lossy):
     name = "fetch_lossy" if lossy else "fetch"
     log_path = "build/%s.log" % name
+    qemulock.hold()
     try:
         server = Server()
     except OSError as e:
-        print("FAIL %s: can't listen on 127.0.0.1:%d (%s)" % (name, PORT, e))
+        print("FAIL %s: can't listen (%s)" % (name, e))
         return 1
     stop = threading.Event()
     counts = {"dropped": 0}
@@ -272,7 +314,7 @@ def main(lossy):
            "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
     relayer = threading.Thread(target=relay, daemon=True,
                                args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
-                                     stop, counts, dns, lossy))
+                                     stop, counts, dns, lossy, {PORT: server.port}))
     relayer.start()
     cmd = ["timeout", "260", "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"), "-m", "256M",
            "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none",
@@ -280,7 +322,8 @@ def main(lossy):
            "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
            "-kernel", "build/nucleus.elf", "-initrd", "build/fetch.elf"]
     log = open(log_path, "w")
-    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
     done = threading.Event()
     lines = []
 

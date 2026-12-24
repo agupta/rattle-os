@@ -17,9 +17,19 @@ same time: never touch them or the main tree `/home/anish/code/rattle-os`.
 - Never run Bazel here. The build host `agni-dev` is shared and under heavy load from other
   people: use only `tools/rbuild` (and plain `ssh agni-dev` to read files under
   `~/code/rattle-os-wt/<your worktree>/`); change nothing else there; do not raise `--jobs`.
-- This machine has under 8 GiB RAM. QEMU only through `make test` / `tests/*.sh`, or with
-  `-m 256M` under `timeout`; one instance at a time; never leave one running. `make test` needs
-  the binaries in `build/`. Stop only processes you started, by pid. Install no system packages.
+- This machine has under 8 GiB RAM. QEMU only through `make test` / `tests/*.sh` / the Python
+  rigs, or with `-m 256M` under `timeout`; never leave one running. `make test` needs the
+  binaries in `build/`. Stop only processes you started, by pid. Install no system packages.
+- One QEMU at a time on the whole machine, by a lock, not by looking: every QEMU runs under
+  `flock` on `/tmp/rattle-os-qemu.lock` (`tests/qlock.sh`; `tests/run.sh`, the shell rigs, the
+  Python rigs through `tests/qemulock.py` and `make run` take it themselves), so runs from
+  several worktrees queue. This replaces "check `pgrep qemu-system` first". A QEMU you start by
+  hand goes under it too: `sh tests/qlock.sh timeout 120 qemu-system-x86_64 -m 256M ...` (the
+  timeout then counts from when the lock is held). A new rig takes the lock for its whole QEMU
+  session (all boots that share a disk image or host ports) and gets host ports from the OS
+  (bind to port 0, `tests/qemulock.py`), never fixed ones; a port a guest program has compiled
+  in stays as it is, and the rig maps it to its free host port (`tests/fetch.py`'s `relay`
+  with `ports`). A waiting run prints `qlock: waiting for ...` on stderr; that is normal.
 - Temp files: `/tmp/claude-1000/s/640752285673/scratchpad/<your branch>/`.
 
 ## Non-negotiable

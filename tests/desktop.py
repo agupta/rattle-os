@@ -3,7 +3,7 @@
 
 Boots build/nucleus.elf with build/desktop.elf, a display, a blank disk, and the network card on a
 UDP backend relayed to a user-network hub with this script answering DNS (tests/fetch.py's rig:
-www.web.test is 10.0.2.2); tests/web.py's site is served on 127.0.0.1:8092.
+www.web.test is 10.0.2.2); tests/web.py's site is served at 10.0.2.2:8092 (a free host port).
 
 The first boot, by keyboard and mouse: the terminal (on top of the browser) runs `put "hello
 desktop"`; Alt-Tab gives the browser the focus, which opens the new object by its `store:` address,
@@ -545,7 +545,8 @@ def boot(name, disk, steps, objects, net):
            "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
            "-kernel", "build/nucleus.elf", "-initrd", "build/desktop.elf"]
     log = open(log_path, "w")
-    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=web.qemulock.pass_fds())
     lines = []
 
     def read_serial():
@@ -599,6 +600,7 @@ def boot(name, disk, steps, objects, net):
 
 
 def main():
+    web.qemulock.hold()   # both boots, the disk and the ports: one session under the QEMU lock
     disk = "build/desktop-disk.img"
     if os.path.exists(disk):
         os.remove(disk)
@@ -622,7 +624,7 @@ def main():
            "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
     relayer = threading.Thread(target=fetchrig.relay, daemon=True,
                                args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
-                                     stop, counts, dns, False))
+                                     stop, counts, dns, False, {web.PORT: server.port}))
     relayer.start()
     try:
         ok1, text1, m1 = boot("desktop1", disk, first_session(), {}, net)

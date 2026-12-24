@@ -21,6 +21,9 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemulock  # noqa: E402  (the machine-wide QEMU lock)
+
 MAC = bytes.fromhex("525400123456")      # given to the card on QEMU's command line
 IP = bytes([10, 0, 2, 15])
 PEER_MAC = bytes.fromhex("020000aabbcc")
@@ -104,6 +107,7 @@ def free_port():
 
 
 def main():
+    qemulock.hold()
     ours = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     ours.bind(("127.0.0.1", 0))
     our_port = ours.getsockname()[1]
@@ -117,7 +121,8 @@ def main():
            "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
            "-kernel", "build/nucleus.elf", "-initrd", "build/netd.elf"]
     log = open(LOG, "w")
-    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
     ready = threading.Event()
     lines = []
 

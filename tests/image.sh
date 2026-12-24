@@ -1,6 +1,8 @@
 #!/bin/sh
 # The system image (system/image) on the nucleus, booted five times on one disk image.
 # Needs build/image.elf (make build/image.elf fetches it from the build host).
+# All boots on the one disk image run as one session under the machine-wide QEMU lock (tests/qlock.sh).
+[ -n "$RATTLE_QEMU_LOCKED" ] || exec sh tests/qlock.sh sh "$0" "$@"
 r=0
 t() { sh tests/run.sh "$@" || r=1; }
 check() { python3 tests/imagelog.py check build/image-disk.img "$@" || r=1; }

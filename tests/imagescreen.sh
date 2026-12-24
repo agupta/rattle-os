@@ -4,6 +4,8 @@
 # the same text), then a reboot on the same disk that shows the object again. Then the serial-only
 # runs of tests/image.sh again with no display (-vga none), where the image must behave as before.
 # Needs build/image.elf (make build/image.elf fetches it from the build host).
+# All boots on the one disk image run as one session under the machine-wide QEMU lock (tests/qlock.sh).
+[ -n "$RATTLE_QEMU_LOCKED" ] || exec sh tests/qlock.sh sh "$0" "$@"
 r=0
 t() { sh tests/run.sh "$@" || r=1; }
 DISK='-drive file=build/image-disk.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on'

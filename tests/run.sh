@@ -5,6 +5,8 @@
 # Boots the nucleus with the programs as modules and passes if it halts
 # with STATUS (the first non-zero exit status, or 0; an extended regular
 # expression) and prints every TEXT.
+# Runs under the machine-wide QEMU lock (tests/qlock.sh), taken before FEED and the TIMEOUT start.
+[ -n "$RATTLE_QEMU_LOCKED" ] || exec sh tests/qlock.sh sh "$0" "$@"
 name=$1 status=$2 texts=$3
 shift 3
 mods=$(echo "$@" | tr ' ' ',')
