@@ -169,6 +169,50 @@ saves-disk f v w s e size name text d before after stop ok s' e' dk (inr (m, s1,
             saves-store f v w s e size name text d before after stop ok s' e' (inr (m, s1, e1, fits1, ran1, held, inr sets)))
     ]
 
+
+-- A save that answered true stopped nothing.
+pub sets-ok-stop : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (nd : Dir) (before after : List Exchange)
+    (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → Sets f v w s e size nd before after stop ok s' e' → ok ≡ true → stop ≡ None
+sets-ok-stop f v w s e size nd before after stop ok s' e' (inl (_, _, _, _, nok)) ty = absurd (cc only (sym nok ∙ ty))
+sets-ok-stop f v w s e size nd before after stop ok s' e' (inr (_, _, _, _, _, _, _, _, _, st, okc)) ty = st ∙ (okc ty).0
+
+pub saves-ok-stop : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (name text : List ℕ) (d : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ)
+    → Saves f v w s e size name text d before after stop ok s' e' → ok ≡ true → stop ≡ None
+saves-ok-stop f v w s e size name text d before after stop ok s' e' (inl (_, _, _, _, nok)) ty = absurd (cc only (sym nok ∙ ty))
+saves-ok-stop f v w s e size name text d before after stop ok s' e' (inr (m, s1, e1, _, _, _, rest)) ty =
+    elim rest [
+      | inl (_, _, _, _, _, nok) ↦ absurd (cc only (sym nok ∙ ty))
+      | inr sets ↦ sets-ok-stop f v w s1 e1 size (saved_dir d name text) m after stop ok s' e' sets ty
+    ]
+
+-- The save on the disk, in the words of the interface: from any disk `dk` of the journal's size
+-- that holds the journal before the save, the save's calls (`files::save`'s clause `io`, or
+-- `run_named`'s `Did` for `save NAME TEXT`) take it to a disk `dk'` of the same length; every disk
+-- on the way, the first and the last included, holds one of the four stores of `SaveStage` (and
+-- `save-boots` says what a boot finds there, also after a torn write); if the save answered true,
+-- `dk'` holds the journal of the final store, `save_store s name text d`; otherwise it holds the
+-- journal after, or a command stopped the shell with status 3.
+pub save-disk : (f : ℕ) (v : Option ℕ) (w : Bool) (s : State) (e size : ℕ) (name text : List ℕ) (d : Dir)
+    (before after : List Exchange) (stop : Option ℕ) (ok : Bool) (s' : State) (e' : ℕ) (dk : List ℕ)
+    → Saves f v w s e size name text d before after stop ok s' e' → length dk ≡ size → OnDisk dk s e
+    → (dk' : List ℕ) × Carries f (SaveBoot s name text d (length dk)) dk before after dk' × (length dk' ≡ length dk)
+      × (ok ≡ true → (s' ≡ save_store s name text d) × OnDisk dk' (save_store s name text d) e')
+      × (OnDisk dk' s' e' ⊎ (stop ≡ Some 3))
+save-disk f v w s e size name text d before after stop ok s' e' dk sv len on =
+    let (dk', cs, out, okd) = saves-disk f v w s e size name text d before after stop ok s' e' dk sv len on in
+    (dk', cs, (carries-final f _ before after dk dk' cs).0,
+      λ ty.
+        let same = okd ty in
+        let o : OnDisk dk' s' e' =
+            elim out [
+              | inl o ↦ o
+              | inr s3 ↦ absurd (cc only (sym (saves-ok-stop f v w s e size name text d before after stop ok s' e' sv ty) ∙ s3))
+            ] in
+        (same, subst (λ q. OnDisk dk' q e') same o),
+      out)
+
 -- ---- What a boot finds at any of those disks
 
 pub kept-refl : (s : State) → Kept s s
@@ -245,6 +289,35 @@ save-boots s name text d n x (lx, s', e', on, stage) =
       elim (stage-root s name text d s' stage) [
         | inl r ↦ inl (r, kept-opens s s' k r)
         | inr (r, same) ↦ inr (r, λ ok nk hl nc1 nc2. rw same (open-save s name text d ok nk hl nc1 nc2))
+      ])
+
+-- The same for making a directory the root (`rm NAME`, `set_dir`): every object kept, and the old
+-- root with every file as it was, or the new directory's hash after both commands.
+pub dir-stage-kept : (s : State) (nd : Dir) (s' : State) → DirStage s nd s' → Kept s s'
+dir-stage-kept s nd s' (inl same) = subst (λ q. Kept s q) (sym same) (kept-refl s)
+dir-stage-kept s nd s' (inr (inl same)) = subst (λ q. Kept s q) (sym same) (kept-put s s (print nd) (kept-refl s))
+dir-stage-kept s nd s' (inr (inr same)) = subst (λ q. Kept s q) (sym same) (kept-put s s (print nd) (kept-refl s))
+
+pub dir-stage-root : (s : State) (nd : Dir) (s' : State) → DirStage s nd s'
+    → (s'.1 ≡ s.1) ⊎ ((s'.1 ≡ Some (sha256 (print nd))) × (s' ≡ dir_store s nd))
+dir-stage-root s nd s' (inl same) = inl (ap (λ q. q.1) same)
+dir-stage-root s nd s' (inr (inl same)) = inl (ap (λ q. q.1) same ∙ put-root s (print nd))
+dir-stage-root s nd s' (inr (inr same)) = inr (ap (λ q. q.1) same, same)
+
+pub dir-boots : (s : State) (nd : Dir) (n : ℕ) (x : List ℕ) → DirBoot s nd n x
+    → (s' : State) × (e' : ℕ) × (recover x ≡ s')
+      × ((x' : List ℕ) → e' < length x → take (e' + 1) x' ≡ take (e' + 1) x → recover x' ≡ s')
+      × Kept s s'
+      × (((s'.1 ≡ s.1) × ((nm o : List ℕ) → open_file s nm ≡ Some o → open_file s' nm ≡ Some o))
+        ⊎ ((s'.1 ≡ Some (sha256 (print nd))) × (s' ≡ dir_store s nd)))
+dir-boots s nd n x (lx, s', e', on, stage) =
+    let k = dir-stage-kept s nd s' stage in
+    (s', e', on_disk-recovers x s' e' on,
+      λ x' room agree. on_disk-recovers x' s' e' (on_disk-keep x x' s' e' on room agree),
+      k,
+      elim (dir-stage-root s nd s' stage) [
+        | inl r ↦ inl (r, kept-opens s s' k r)
+        | inr rs ↦ inr rs
       ])
 
 -- ---- The code: `files::set_dir` and `files::save`
