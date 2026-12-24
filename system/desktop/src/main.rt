@@ -26,11 +26,13 @@ mod worker;
 #[cfg(test)]
 mod tests;
 
-use apps::{Apps, Effect, Prog, Term};
+use apps::{Apps, Ed, Effect, FileList, Listed, Prog, Special, Term};
 use browse::MouseDecoder;
 use chan::{channel, Receiver, Sender};
 use desk::{repaint, Desk, Event, FocusChord, Input, Rect};
+use edit::{Editor, Key};
 use gfx::{to_bgrx, Surface};
+use image::files;
 use image::host::Shell;
 use net::Identity;
 use picture::{bar_picture, BAR_H};
@@ -62,6 +64,33 @@ const CHUNK: usize = 64;
 const ESC: u8 = 0x01;
 const F1: u8 = 0x3b;
 const F2: u8 = 0x3c;
+/// F3 opens an editor on `notes.txt`, F4 a files window (wave 10).
+const F3: u8 = 0x3d;
+const F4: u8 = 0x3e;
+/// After the 0xE0 prefix: the arrows, Home, End and Delete; Ctrl (0x1D, released 0x9D) with S (0x1F).
+const UP: u8 = 0x48;
+const DOWN: u8 = 0x50;
+const LEFT: u8 = 0x4b;
+const RIGHT: u8 = 0x4d;
+const HOME: u8 = 0x47;
+const END: u8 = 0x4f;
+const DELETE: u8 = 0x53;
+const CTRL: u8 = 0x1d;
+const CTRL_UP: u8 = 0x9d;
+const KEY_S: u8 = 0x1f;
+/// An editor window: 80 columns by 27 rows and its status line (640 × 448); where the first opens,
+/// each next one 32 pixels lower and to the right.
+const ED_W: usize = 640;
+const ED_H: usize = 448;
+const ED_X: usize = 160;
+const ED_Y: usize = 40;
+/// A files window: 48 columns by 20 rows (384 × 320), at (600, 120).
+const FILES_W: usize = 384;
+const FILES_H: usize = 320;
+const FILES_X: usize = 600;
+const FILES_Y: usize = 120;
+/// The name F3 opens.
+const NOTES: &[u8] = b"notes.txt";
 /// F11: maximize the top window, or restore it.
 const F11: u8 = 0x57;
 /// PageUp and PageDown (after the 0xE0 prefix; on the keypad without it): a terminal's view goes a
@@ -91,8 +120,10 @@ pub enum Message {
     Cycle,
     /// Esc.
     Stop,
-    /// F1 (1): a new terminal; F2 (2): a new browser.
+    /// F1 (1): a new terminal; F2 (2): a new browser; F3 (3): an editor; F4 (4): a files window.
     Launch(u8),
+    /// A key `term::Keymap` gives no byte for (arrows, Home, End, Delete, Ctrl-S).
+    Special(Special),
     /// F11: maximize or restore the top window.
     Maximize,
     /// PageUp (true) or PageDown (false).
@@ -188,7 +219,7 @@ fn bar_text(secs: u64) -> Vec<u8> {
     push_two(&mut out, day / 60 % 60);
     out.push(b':');
     push_two(&mut out, day % 60);
-    push_all(&mut out, b" UTC   F1 terminal   F2 browser   Alt-Tab next window   Esc stop loading");
+    push_all(&mut out, b" UTC   F1 terminal   F2 browser   F3 editor   F4 files   Alt-Tab next window   Esc stop loading");
     out
 }
 
@@ -258,6 +289,8 @@ fn keyboard(kbd: File, sender: Sender<Message>)
     let mut keys = Keymap::new();
     let mut chord = FocusChord::new();
     let mut buffer = [0u8; CHUNK];
+    let mut ext = false;
+    let mut ctrl = false;
     loop {
         let count = match Logged::read(&mut kbd, &mut buffer) {
             Ok(count) => count,
@@ -272,8 +305,35 @@ fn keyboard(kbd: File, sender: Sender<Message>)
         for &code in buffer.split_at(count).0 {
             let cycle = chord.feed(code);
             let byte = keys.feed(code);
+            let after_prefix = ext;
+            ext = code == 0xE0;
+            if code == CTRL {
+                ctrl = true;
+            } else if code == CTRL_UP {
+                ctrl = false;
+            }
             let special = if cycle {
                 Some(Message::Cycle)
+            } else if after_prefix && code == UP {
+                Some(Message::Special(Special::Press(Key::Up)))
+            } else if after_prefix && code == DOWN {
+                Some(Message::Special(Special::Press(Key::Down)))
+            } else if after_prefix && code == LEFT {
+                Some(Message::Special(Special::Press(Key::Left)))
+            } else if after_prefix && code == RIGHT {
+                Some(Message::Special(Special::Press(Key::Right)))
+            } else if after_prefix && code == HOME {
+                Some(Message::Special(Special::Press(Key::Home)))
+            } else if after_prefix && code == END {
+                Some(Message::Special(Special::Press(Key::End)))
+            } else if after_prefix && code == DELETE {
+                Some(Message::Special(Special::Delete))
+            } else if ctrl && code == KEY_S {
+                Some(Message::Special(Special::Press(Key::Save)))
+            } else if code == F3 {
+                Some(Message::Launch(3))
+            } else if code == F4 {
+                Some(Message::Launch(4))
             } else if code == ESC {
                 Some(Message::Stop)
             } else if code == F1 {
@@ -297,7 +357,11 @@ fn keyboard(kbd: File, sender: Sender<Message>)
                     out.push(m);
                 }
                 None => match byte {
-                    Some(b) => typed.push(b),
+                    Some(b) => {
+                        if !ctrl {
+                            typed.push(b);
+                        }
+                    }
                     None => {}
                 },
             }
@@ -421,6 +485,90 @@ fn start_threads(kbd: File, device: File, frames: File, sender: Sender<Message>,
     thread::spawn_detached(move || ticker(sender));
 }
 
+// ---- Files (wave 10)
+
+/// Saves `text` as `name` in the root directory, through the shell's store: `put` the text, `put`
+/// the directory with the name bound to its hash, `set-root` to that directory's hash, in that
+/// order, each through the journal (`image::files::save`). True only if all three are in the store:
+/// then the store is `save_store` of the store before, from its root directory (or the empty one).
+fn save_file(shell: &mut Shell, name: &[u8], text: &[u8], shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures saved {
+        result ≡ true
+        → shell.new.journal.0 ≡ specs.save_store shell.old.journal.0 name.now text.now (specs.current_dir shell.old.journal.0)
+    }
+{
+    let mut dir = files::current_dir(shell.store());
+    files::save(shell, &mut dir, name, text, shown)
+}
+
+/// Takes `name` out of the root directory: `put` the directory without it, then `set-root` to that
+/// directory's hash (`image::files::set_dir`). The objects stay in the store, so older roots still
+/// name them. True only if both are in the store.
+fn unbind_file(shell: &mut Shell, name: &[u8], shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures unbound {
+        result ≡ true
+        → shell.new.journal.0 ≡ specs.dir_store shell.old.journal.0 (specs.unbind (specs.current_dir shell.old.journal.0) name.now)
+    }
+{
+    let mut dir = files::current_dir(shell.store());
+    dir.unbind(name);
+    files::set_dir(shell, &dir, shown)
+}
+
+/// The root directory's names, in order, with the sizes of the objects they name (0 for a name
+/// whose object is missing).
+fn listing(store: &store::Store) -> Vec<Listed> {
+    let dir = files::current_dir(store);
+    let mut out = Vec::new();
+    for name in dir.names() {
+        let size = match dir.lookup(name.as_slice()) {
+            Some(h) => match store.get(&h) {
+                Some(bytes) => bytes.len(),
+                None => 0,
+            },
+            None => 0,
+        };
+        out.push(Listed { name, size });
+    }
+    out
+}
+
+/// Whether `name` ends with `suffix`.
+#[total]
+fn ends_with(name: &[u8], suffix: &[u8]) -> bool {
+    if suffix.len() > name.len() {
+        return false;
+    }
+    let tail = name.split_at(name.len() - suffix.len()).1;
+    files::same(tail, suffix)
+}
+
+/// The 64 hexadecimal digits of a hash.
+#[total]
+fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        let hi = b / 16;
+        let lo = b % 16;
+        out.push(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+        out.push(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+    }
+}
+
+/// The name in a line `edit NAME`, if it is one and NAME is a valid name.
+#[total]
+fn edit_request(line: &[u8]) -> Option<Vec<u8>> {
+    if line.len() <= 5 {
+        return None;
+    }
+    let (head, name) = line.split_at(5);
+    if !files::same(head, b"edit ") || !names::name_ok(name) {
+        return None;
+    }
+    Some(name.to_vec())
+}
+
 // ---- The system's state
 
 /// Not `Drop`: the shell and the sender are given back at the end (`run`).
@@ -439,7 +587,9 @@ struct Sys {
     /// The next browser session's number, and how many terminals were opened.
     sessions: usize,
     terminals: usize,
-    /// The terminals whose window must be drawn again.
+    /// How many editors were opened.
+    editors: usize,
+    /// The terminals, editors and files windows whose window must be drawn again.
     dirty: Vec<usize>,
     last: Instant,
     bar: Vec<u8>,
@@ -534,11 +684,189 @@ impl Sys {
         }
     }
 
+    /// Opens a browser window on top and has it load `address` (as typed after `g`).
+    fn open_browser_at(&mut self, address: &[u8])
+        always io { ⊤ }
+    {
+        let n = self.sessions;
+        self.open_browser();
+        if self.sessions != n.wrapping_add(1) {
+            return;
+        }
+        self.tell_web(ToWeb::Input(n, browse::Input::Key(b'g')));
+        for &b in address {
+            self.tell_web(ToWeb::Input(n, browse::Input::Key(b)));
+        }
+        self.tell_web(ToWeb::Input(n, browse::Input::Key(10)));
+    }
+
+    /// Opens an editor window on top for the file `name` of the root directory (empty if there is
+    /// none).
+    fn open_editor(&mut self, name: &[u8])
+        always io { ⊤ }
+    {
+        let text = match files::open_file(self.shell.store(), name) {
+            Some(t) => t,
+            None => Vec::new(),
+        };
+        let k = self.editors % 8;
+        self.editors = self.editors.wrapping_add(1);
+        let editor = Editor::new(name, text.as_slice(), ED_H / 16 - 1, ED_W / 8);
+        let blank = match Surface::new(ED_W, ED_H, 0) {
+            Some(s) => s,
+            None => return,
+        };
+        let mut title = b"edit ".to_vec();
+        push_all(&mut title, name);
+        match self.d.open(title, ED_X + 32 * k, ED_Y + 32 * k, blank) {
+            Some(id) => {
+                self.apps.add(id, Prog::Editor(Ed { editor, w: ED_W, h: ED_H }));
+                self.mark(id);
+                let mut line = b"desktop: open editor ".to_vec();
+                push_number(&mut line, id);
+                push_all(&mut line, b" on ");
+                push_all(&mut line, name);
+                push_all(&mut line, b" (");
+                push_number(&mut line, text.len());
+                push_all(&mut line, b" bytes)\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+    }
+
+    /// Opens a files window on top: the root directory's names.
+    fn open_files(&mut self)
+        always io { ⊤ }
+    {
+        let blank = match Surface::new(FILES_W, FILES_H, 0) {
+            Some(s) => s,
+            None => return,
+        };
+        let entries = listing(self.shell.store());
+        let count = entries.len();
+        match self.d.open(b"files".to_vec(), FILES_X, FILES_Y, blank) {
+            Some(id) => {
+                self.apps.add(id, Prog::Files(FileList { entries, sel: 0, top: 0, w: FILES_W, h: FILES_H }));
+                self.mark(id);
+                let mut line = b"desktop: open files ".to_vec();
+                push_number(&mut line, id);
+                push_all(&mut line, b" (");
+                push_number(&mut line, count);
+                push_all(&mut line, b" names)\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+    }
+
+    /// After the store changed: the network thread gets its log, and every files window the new list.
+    fn store_changed(&mut self) {
+        let log = self.shell.store().encode();
+        self.tell_web(ToWeb::Store(log));
+        let windows = self.apps.files_windows();
+        for &id in windows.as_slice() {
+            let l = listing(self.shell.store());
+            self.apps.list(id, l);
+            self.mark(id);
+        }
+    }
+
+    /// The log line after a change of the root: what, the name, the new root.
+    fn log_root(&self, what: &[u8], name: &[u8])
+        always io { ⊤ }
+    {
+        let mut line = b"desktop: ".to_vec();
+        push_all(&mut line, what);
+        push_all(&mut line, b" ");
+        push_all(&mut line, name);
+        push_all(&mut line, b", root ");
+        match self.shell.store().root() {
+            Some(r) => push_hex(&mut line, &r),
+            None => push_all(&mut line, b"none"),
+        }
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+
+    /// An editor's Save: the text stored as the name, through the shell's store.
+    fn save(&mut self, id: usize, name: &[u8], text: &[u8])
+        always io { ⊤ }
+    {
+        let ok = match self.ended {
+            Some(_) => false,
+            None => {
+                let mut shown = Vec::new();
+                save_file(&mut self.shell, name, text, &mut shown)
+            }
+        };
+        if ok {
+            self.apps.saved(id);
+            self.mark(id);
+            self.log_root(b"saved", name);
+            self.store_changed();
+        } else {
+            let mut line = b"desktop: the save of ".to_vec();
+            push_all(&mut line, name);
+            push_all(&mut line, b" failed\n");
+            say(line.as_slice());
+        }
+    }
+
+    /// Delete in a files window: the name taken out of the root directory.
+    fn unbind(&mut self, name: &[u8])
+        always io { ⊤ }
+    {
+        let ok = match self.ended {
+            Some(_) => false,
+            None => {
+                let mut shown = Vec::new();
+                unbind_file(&mut self.shell, name, &mut shown)
+            }
+        };
+        if ok {
+            self.log_root(b"unbound", name);
+            self.store_changed();
+        } else {
+            let mut line = b"desktop: the unbinding of ".to_vec();
+            push_all(&mut line, name);
+            push_all(&mut line, b" failed\n");
+            say(line.as_slice());
+        }
+    }
+
+    /// Enter in a files window: a `.doc` or `.html` name in a new browser at the `store:` address of
+    /// its object, any other in a new editor.
+    fn open_name(&mut self, name: &[u8])
+        always io { ⊤ }
+    {
+        if ends_with(name, b".doc") || ends_with(name, b".html") {
+            let dir = files::current_dir(self.shell.store());
+            match dir.lookup(name) {
+                Some(h) => {
+                    let mut address = b"store:".to_vec();
+                    push_hex(&mut address, &h);
+                    self.open_browser_at(address.as_slice());
+                }
+                None => {}
+            }
+        } else {
+            self.open_editor(name);
+        }
+    }
+
     /// Runs a line a terminal finished: the shell's messages go on that terminal's screen, and if
-    /// the store changed, the network thread gets its new log.
+    /// the store changed, the network thread gets its new log. `edit NAME` opens an editor instead.
     fn run_line(&mut self, id: usize, line: &[u8])
         always io { ⊤ }
     {
+        match edit_request(line) {
+            Some(name) => {
+                self.open_editor(name.as_slice());
+                return;
+            }
+            None => {}
+        }
         let mut shown = Vec::new();
         match self.ended {
             Some(_) => push_all(&mut shown, b"the shell has ended\r\n"),
@@ -556,8 +884,7 @@ impl Sys {
                     None => {}
                 }
                 if self.shell.end() != end {
-                    let log = self.shell.store().encode();
-                    self.tell_web(ToWeb::Store(log));
+                    self.store_changed();
                 }
             }
         }
@@ -580,6 +907,9 @@ impl Sys {
                 }
                 Effect::ToWeb(n, input) => self.tell_web(ToWeb::Input(n, input)),
                 Effect::WebSize(n, w, h) => self.tell_web(ToWeb::Resize(n, w, h)),
+                Effect::SaveFile(name, text) => self.save(id, name.as_slice(), text.as_slice()),
+                Effect::OpenFile(name) => self.open_name(name.as_slice()),
+                Effect::Unbind(name) => self.unbind(name.as_slice()),
             }
         }
     }
@@ -587,7 +917,11 @@ impl Sys {
     fn deliver(&mut self, id: usize, ev: Event)
         always io { ⊤ }
     {
+        let kind = self.apps.kind(id);
         let fx = self.apps.deliver(id, ev);
+        if kind == 3 || kind == 4 {
+            self.mark(id);
+        }
         self.effects(id, fx);
     }
 
@@ -633,7 +967,15 @@ impl Sys {
                 Some(n) => self.tell_web(ToWeb::Close(n)),
                 None => {}
             }
-            push_all(&mut line, if kind == 2 { b"desktop: closed browser " } else { b"desktop: closed window " });
+            push_all(&mut line, if kind == 2 {
+                b"desktop: closed browser "
+            } else if kind == 3 {
+                b"desktop: closed editor "
+            } else if kind == 4 {
+                b"desktop: closed files "
+            } else {
+                b"desktop: closed window "
+            });
             push_number(&mut line, id);
             push_all(&mut line, b"\n");
         }
@@ -713,8 +1055,24 @@ impl Sys {
             Message::Launch(k) => {
                 if k == 1 {
                     self.open_terminal(b"");
-                } else {
+                } else if k == 2 {
                     self.open_browser();
+                } else if k == 3 {
+                    self.open_editor(NOTES);
+                } else {
+                    self.open_files();
+                }
+                true
+            }
+            Message::Special(k) => {
+                self.keys = self.keys.wrapping_add(1);
+                match self.d.focus() {
+                    Some(id) => {
+                        let fx = self.apps.special(id, k);
+                        self.mark(id);
+                        self.effects(id, fx);
+                    }
+                    None => {}
                 }
                 true
             }
@@ -799,7 +1157,9 @@ impl Sys {
     fn show_terminals(&mut self) {
         let dirty = mem::replace(&mut self.dirty, Vec::new());
         for &id in dirty.as_slice() {
-            let _ = apps::show_terminal(&mut self.d, &self.apps, id);
+            if !apps::show_terminal(&mut self.d, &self.apps, id) {
+                let _ = apps::show_app(&mut self.d, &self.apps, id);
+            }
         }
     }
 
@@ -1004,6 +1364,7 @@ fn run() -> u8
         pending: Vec::new(),
         sessions: 1,
         terminals: 0,
+        editors: 0,
         dirty: Vec::new(),
         last: Instant::now(),
         bar: Vec::new(),
@@ -1021,7 +1382,7 @@ fn run() -> u8
     let _rest = receiver.close();
     let Sys {
         fb: _, net: _, random: _, d: _, apps: _, shell, ended: _, to_web, pending: _, sessions: _, terminals: _,
-        dirty: _, last: _, bar: _, keys: _, presses: _, cycles: _, down: _,
+        editors: _, dirty: _, last: _, bar: _, keys: _, presses: _, cycles: _, down: _,
     } = sys;
     let _left = to_web.close();
     let _ = shell.sync();

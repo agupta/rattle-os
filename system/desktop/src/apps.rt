@@ -5,6 +5,7 @@
 
 use browse::Input as WebInput;
 use desk::{Desk, Event};
+use edit::{Editor, Key};
 use gfx::Surface;
 use shell::LineEditor;
 use std::mem;
@@ -51,6 +52,40 @@ fn term_resized(t: Term, w: usize, h: usize) -> Term
     Term { editor: t.editor, screen, log: t.log, history }
 }
 
+/// An editor window: the editor (`edit::Editor`) and its window's contents size, which it is drawn at.
+#[derive(Drop)]
+pub struct Ed {
+    pub editor: Editor,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// A name in a files window, and the size of the object it names.
+#[derive(Drop)]
+pub struct Listed {
+    pub name: Vec<u8>,
+    pub size: usize,
+}
+
+/// A files window: the root directory's names in order, the one selected, the first row shown, and
+/// its window's contents size.
+#[derive(Drop)]
+pub struct FileList {
+    pub entries: Vec<Listed>,
+    pub sel: usize,
+    pub top: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// A key the keyboard thread reads that `term::Keymap` gives no byte for: the arrows, Home, End and
+/// Ctrl-S as the editor's keys, and Delete.
+#[derive(Drop, Clone, Copy)]
+pub enum Special {
+    Press(Key),
+    Delete,
+}
+
 /// What runs in a window.
 #[derive(Drop)]
 pub enum Prog {
@@ -58,6 +93,10 @@ pub enum Prog {
     Terminal(Term),
     /// A browser: its session's number in the network thread.
     Browser(usize),
+    /// An editor (wave 10).
+    Editor(Ed),
+    /// The root directory's names (wave 10).
+    Files(FileList),
 }
 
 /// A window's id and its program.
@@ -78,6 +117,12 @@ pub enum Effect {
     ToWeb(usize, WebInput),
     /// Browser session `n`'s window was resized: its contents are to be `w` × `h`.
     WebSize(usize, usize, usize),
+    /// An editor's Save: store the text (second) under the name (first).
+    SaveFile(Vec<u8>, Vec<u8>),
+    /// Enter in a files window: open the name.
+    OpenFile(Vec<u8>),
+    /// Delete in a files window: take the name out of the root directory.
+    Unbind(Vec<u8>),
 }
 
 /// The table: each window's program.
@@ -141,6 +186,172 @@ fn web_size(n: usize, w: usize, h: usize) -> Vec<Effect>
     fx
 }
 
+// ---- The editor and the files window (wave 10)
+
+/// A byte typed as the editor's key (`specs.byte_key`).
+fn byte_key(b: u8) -> Key
+    ensures { result ≡ specs.byte_key b }
+{
+    if b == 10 {
+        Key::Enter
+    } else if b == 8 {
+        Key::Backspace
+    } else {
+        Key::Char(b)
+    }
+}
+
+/// A save for the main thread, if the editor handed one back.
+fn save_fx(saved: Option<(Vec<u8>, Vec<u8>)>) -> Vec<Effect>
+    ensures { result ≡ specs.save_fx saved }
+{
+    let mut fx = Vec::new();
+    match saved {
+        Some((name, text)) => fx.push(Effect::SaveFile(name, text)),
+        None => {}
+    }
+    fx
+}
+
+/// A key to an editor window (`specs.EdKey`).
+fn ed_key(t: Ed, k: Key) -> (Ed, Vec<Effect>)
+    ensures { specs.EdKey t k result.0 result.1 }
+{
+    let mut t = t;
+    let saved = t.editor.step(k);
+    (t, save_fx(saved))
+}
+
+/// An editor window resized to contents `w` × `h` (`specs.EdResized`).
+fn ed_resized(t: Ed, w: usize, h: usize) -> Ed
+    ensures { specs.EdResized t w h result }
+{
+    let mut t = t;
+    let rows = if h / 16 > 0 { h / 16 - 1 } else { 0 };
+    t.editor.resize(rows, w / 8);
+    Ed { editor: t.editor, w, h }
+}
+
+/// The first of `n` rows shown that keeps row `x` shown, moving `first` as little as possible
+/// (edit's `follow`).
+fn follow(first: usize, n: usize, x: usize) -> usize
+    requires { 0 < n }
+    ensures { result ≡ specs.follow first n x }
+{
+    if x < first {
+        x
+    } else if x - first >= n {
+        x - (n - 1)
+    } else {
+        first
+    }
+}
+
+/// How many rows of names a files window `h` high shows (`specs.list_rows`).
+fn list_rows(h: usize) -> usize
+    ensures { result ≡ specs.list_rows h }
+{
+    let r = h / 16;
+    if r == 0 { 1 } else if r > 48 { 48 } else { r }
+}
+
+/// The selection moved to `s`, the rows shown following it (`specs.select`).
+fn select(f: FileList, s: usize) -> FileList
+    ensures { result ≡ specs.select f s }
+{
+    let rows = list_rows(f.h);
+    let top = follow(f.top, rows, s);
+    FileList { entries: f.entries, sel: s, top, w: f.w, h: f.h }
+}
+
+/// The name selected, if there is one (`specs.selected`).
+fn selected(f: &FileList) -> Option<Vec<u8>>
+    ensures { result ≡ specs.selected f.now }
+{
+    if f.sel < f.entries.len() {
+        let mut v = Vec::new();
+        v.extend_from_bytes(f.entries[f.sel].name.as_slice());
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// An `OpenFile` of the name, if there is one.
+fn open_fx(name: Option<Vec<u8>>) -> Vec<Effect>
+    ensures { result ≡ specs.open_fx name }
+{
+    let mut fx = Vec::new();
+    match name {
+        Some(n) => fx.push(Effect::OpenFile(n)),
+        None => {}
+    }
+    fx
+}
+
+/// An `Unbind` of the name, if there is one.
+fn unbind_fx(name: Option<Vec<u8>>) -> Vec<Effect>
+    ensures { result ≡ specs.unbind_fx name }
+{
+    let mut fx = Vec::new();
+    match name {
+        Some(n) => fx.push(Effect::Unbind(n)),
+        None => {}
+    }
+    fx
+}
+
+/// A byte typed to a files window (`specs.FilesTyped`): Enter opens the name selected.
+fn files_typed(f: FileList, b: u8) -> (FileList, Vec<Effect>)
+    ensures { specs.FilesTyped f b result.0 result.1 }
+{
+    if b == 10 {
+        let name = selected(&f);
+        (f, open_fx(name))
+    } else {
+        (f, Vec::new())
+    }
+}
+
+/// A click at row `y` (pixels) of a files window selects the name there (`specs.FilesClicked`).
+fn files_clicked(f: FileList, y: usize) -> FileList
+    ensures { result ≡ specs.select f (specs.clicked_sel f y) }
+{
+    let row = y / 16;
+    let n = f.entries.len();
+    let s = if row < n && f.top < n - row { f.top + row } else { f.sel };
+    select(f, s)
+}
+
+/// A special key to a files window (`specs.FilesSpecial`).
+fn files_special(f: FileList, k: Special) -> (FileList, Vec<Effect>)
+    ensures { specs.FilesSpecial f k result.0 result.1 }
+{
+    match k {
+        Special::Press(Key::Up) => {
+            let s = if f.sel > 0 { f.sel - 1 } else { 0 };
+            (select(f, s), Vec::new())
+        }
+        Special::Press(Key::Down) => {
+            let s = if f.sel < f.entries.len() && f.entries.len() - f.sel > 1 { f.sel + 1 } else { f.sel };
+            (select(f, s), Vec::new())
+        }
+        Special::Press(_) => (f, Vec::new()),
+        Special::Delete => {
+            let name = selected(&f);
+            (f, unbind_fx(name))
+        }
+    }
+}
+
+/// A files window resized to contents `w` × `h` (`specs.files_resized`).
+fn files_resized(f: FileList, w: usize, h: usize) -> FileList
+    ensures { result ≡ specs.files_resized f w h }
+{
+    let s = f.sel;
+    select(FileList { entries: f.entries, sel: f.sel, top: f.top, w, h }, s)
+}
+
 /// What an event does to a program (`specs.ProgSteps`).
 fn step_prog(p: Prog, ev: Event) -> (Prog, Vec<Effect>)
     ensures { specs.ProgSteps p ev result.0 result.1 }
@@ -161,6 +372,78 @@ fn step_prog(p: Prog, ev: Event) -> (Prog, Vec<Effect>)
             Event::Closed => (Prog::Browser(n), Vec::new()),
             Event::Resized(w, h) => (Prog::Browser(n), web_size(n, w, h)),
         },
+        Prog::Editor(t) => match ev {
+            Event::Typed(b) => {
+                let (t2, fx) = ed_key(t, byte_key(b));
+                (Prog::Editor(t2), fx)
+            }
+            Event::Clicked(_, _) => (Prog::Editor(t), Vec::new()),
+            Event::Closed => (Prog::Editor(t), Vec::new()),
+            Event::Resized(w, h) => (Prog::Editor(ed_resized(t, w, h)), Vec::new()),
+        },
+        Prog::Files(f) => match ev {
+            Event::Typed(b) => {
+                let (f2, fx) = files_typed(f, b);
+                (Prog::Files(f2), fx)
+            }
+            Event::Clicked(_, y) => (Prog::Files(files_clicked(f, y)), Vec::new()),
+            Event::Closed => (Prog::Files(f), Vec::new()),
+            Event::Resized(w, h) => (Prog::Files(files_resized(f, w, h)), Vec::new()),
+        },
+    }
+}
+
+/// A special key to a program (`specs.ProgSpecial`): to an editor, the arrows, Home, End and Save as
+/// its keys (Delete does nothing); to a files window, as `files_special`; others do not change.
+fn special_prog(p: Prog, k: Special) -> (Prog, Vec<Effect>)
+    ensures { specs.ProgSpecial p k result.0 result.1 }
+{
+    match p {
+        Prog::Editor(t) => match k {
+            Special::Press(key) => {
+                let (t2, fx) = ed_key(t, key);
+                (Prog::Editor(t2), fx)
+            }
+            Special::Delete => (Prog::Editor(t), Vec::new()),
+        },
+        Prog::Files(f) => {
+            let (f2, fx) = files_special(f, k);
+            (Prog::Files(f2), fx)
+        }
+        Prog::Terminal(t) => (Prog::Terminal(t), Vec::new()),
+        Prog::Browser(n) => (Prog::Browser(n), Vec::new()),
+    }
+}
+
+/// A program told the store's names changed (`specs.ProgListed`): a files window takes the new list.
+fn list_prog(p: Prog, l: Vec<Listed>) -> Prog
+    ensures { specs.ProgListed p l result }
+{
+    match p {
+        Prog::Files(f) => {
+            let n = l.len();
+            let s = if f.sel < n { f.sel } else if n > 0 { n - 1 } else { 0 };
+            Prog::Files(select(FileList { entries: l, sel: f.sel, top: f.top, w: f.w, h: f.h }, s))
+        }
+        Prog::Terminal(t) => Prog::Terminal(t),
+        Prog::Browser(n) => Prog::Browser(n),
+        Prog::Editor(t) => Prog::Editor(t),
+    }
+}
+
+/// A program told its text was saved (`specs.ProgSaved`): an editor's modified mark goes.
+fn saved_prog(p: Prog) -> Prog
+    ensures { specs.ProgSaved p result }
+{
+    match p {
+        Prog::Editor(t) => {
+            let mut t = t;
+            t.editor.saved();
+            Prog::Editor(t)
+        }
+        Prog::Terminal(t) => Prog::Terminal(t),
+        Prog::Browser(n) => Prog::Browser(n),
+        Prog::Files(f) => Prog::Files(f),
     }
 }
 
@@ -176,6 +459,8 @@ fn feed_prog(p: Prog, bytes: &[u8]) -> Prog
             Prog::Terminal(t)
         }
         Prog::Browser(n) => Prog::Browser(n),
+        Prog::Editor(t) => Prog::Editor(t),
+        Prog::Files(f) => Prog::Files(f),
     }
 }
 
@@ -196,6 +481,8 @@ fn page_prog(p: Prog, up: bool) -> Prog
             Prog::Terminal(t)
         }
         Prog::Browser(n) => Prog::Browser(n),
+        Prog::Editor(t) => Prog::Editor(t),
+        Prog::Files(f) => Prog::Files(f),
     }
 }
 
@@ -316,18 +603,21 @@ impl Apps {
             None => None,
             Some(i) => match &self.entries[i].prog {
                 Prog::Terminal(t) => Some(t.history.offset()),
-                Prog::Browser(_) => None,
+                _ => None,
             },
         }
     }
 
-    /// The program of window `id`: 1 for a terminal, 2 for a browser, 0 if there is none.
+    /// The program of window `id`: 1 for a terminal, 2 for a browser, 3 for an editor, 4 for a files
+    /// window, 0 if there is none.
     pub fn kind(&self, id: usize) -> usize {
         match find(&self.entries, id) {
             None => 0,
             Some(i) => match &self.entries[i].prog {
                 Prog::Terminal(_) => 1,
                 Prog::Browser(_) => 2,
+                Prog::Editor(_) => 3,
+                Prog::Files(_) => 4,
             },
         }
     }
@@ -337,8 +627,8 @@ impl Apps {
         match find(&self.entries, id) {
             None => None,
             Some(i) => match &self.entries[i].prog {
-                Prog::Terminal(_) => None,
                 Prog::Browser(n) => Some(*n),
+                _ => None,
             },
         }
     }
@@ -353,7 +643,7 @@ impl Apps {
                         return Some(self.entries[i].id);
                     }
                 }
-                Prog::Terminal(_) => {}
+                _ => {}
             }
             i += 1;
         }
@@ -366,7 +656,7 @@ impl Apps {
         while i < self.entries.len() {
             match &self.entries[i].prog {
                 Prog::Terminal(_) => return Some(self.entries[i].id),
-                Prog::Browser(_) => {}
+                _ => {}
             }
             i += 1;
         }
@@ -402,9 +692,231 @@ impl Apps {
             None => None,
             Some(i) => match &self.entries[i].prog {
                 Prog::Terminal(t) => term_picture(t),
-                Prog::Browser(_) => None,
+                _ => None,
             },
         }
+    }
+
+    /// A special key (`Special`) to window `id`'s program (`specs.Specialed`); only that window's
+    /// program may change.
+    pub fn special(&mut self, id: usize, k: Special) -> Vec<Effect>
+        ensures only { specs.OnlyAt self.old.entries self.new.entries id }
+        ensures specialed { specs.Specialed self.old.entries self.new.entries id k result }
+    {
+        match find(&self.entries, id) {
+            None => Vec::new(),
+            Some(i) => special_at(&mut self.entries, i, k),
+        }
+    }
+
+    /// Window `id`'s editor saved its text: its modified mark goes (`specs.Saved`).
+    pub fn saved(&mut self, id: usize)
+        ensures only { specs.OnlyAt self.old.entries self.new.entries id }
+        ensures saved { specs.SavedAt self.old.entries self.new.entries id }
+    {
+        match find(&self.entries, id) {
+            None => {}
+            Some(i) => saved_at(&mut self.entries, i),
+        }
+    }
+
+    /// Window `id`, if it is a files window, takes the list `l` of the root directory's names
+    /// (`specs.Listed`).
+    pub fn list(&mut self, id: usize, l: Vec<Listed>)
+        ensures only { specs.OnlyAt self.old.entries self.new.entries id }
+        ensures listed { specs.ListedAt self.old.entries self.new.entries id l }
+    {
+        match find(&self.entries, id) {
+            None => {}
+            Some(i) => list_at(&mut self.entries, i, l),
+        }
+    }
+
+    /// The windows that are files windows, in the table's order.
+    pub fn files_windows(&self) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            match &self.entries[i].prog {
+                Prog::Files(_) => out.push(self.entries[i].id),
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The picture of window `id`'s editor or files window (`specs.AppPicture`), if it is one.
+    pub fn app_picture(&self, id: usize) -> Option<Surface>
+        ensures {
+            (s : _) → result ≡ Some s
+              → (i : ℕ) × (e : _) × (get_elem? self.now.entries i ≡ Some e) × (e.id ≡ id)
+                × specs.AppPicture e.prog s
+        }
+    {
+        match find(&self.entries, id) {
+            None => None,
+            Some(i) => match &self.entries[i].prog {
+                Prog::Editor(t) => ed_picture(t),
+                Prog::Files(f) => files_picture(f),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// An entry given a special key; its id stays.
+fn special_entry(e: &mut Entry, k: Special) -> Vec<Effect>
+    ensures { (e.new.id ≡ e.old.id) × specs.ProgSpecial e.old.prog k e.new.prog result }
+{
+    let prog = mem::replace(&mut e.prog, Prog::Browser(0));
+    let (prog, fx) = special_prog(prog, k);
+    e.prog = prog;
+    fx
+}
+
+/// The entry at `i` given a special key.
+fn special_at(entries: &mut Vec<Entry>, i: usize, k: Special) -> Vec<Effect>
+    requires { i < length entries.old }
+    ensures {
+        (e : _) × (e' : _) × (get_elem? entries.old i ≡ Some e) × (entries.new ≡ set entries.old i e')
+          × (e'.id ≡ e.id) × specs.ProgSpecial e.prog k e'.prog result
+    }
+{
+    special_entry(&mut entries[i], k)
+}
+
+/// An entry told its text was saved; its id stays.
+fn saved_entry(e: &mut Entry)
+    ensures { (e.new.id ≡ e.old.id) × specs.ProgSaved e.old.prog e.new.prog }
+{
+    let prog = mem::replace(&mut e.prog, Prog::Browser(0));
+    e.prog = saved_prog(prog);
+}
+
+/// The entry at `i` told its text was saved.
+fn saved_at(entries: &mut Vec<Entry>, i: usize)
+    requires { i < length entries.old }
+    ensures {
+        (e : _) × (e' : _) × (get_elem? entries.old i ≡ Some e) × (entries.new ≡ set entries.old i e')
+          × (e'.id ≡ e.id) × specs.ProgSaved e.prog e'.prog
+    }
+{
+    saved_entry(&mut entries[i]);
+}
+
+/// An entry given a list of names; its id stays.
+fn list_entry(e: &mut Entry, l: Vec<Listed>)
+    ensures { (e.new.id ≡ e.old.id) × specs.ProgListed e.old.prog l e.new.prog }
+{
+    let prog = mem::replace(&mut e.prog, Prog::Browser(0));
+    e.prog = list_prog(prog, l);
+}
+
+/// The entry at `i` given a list of names.
+fn list_at(entries: &mut Vec<Entry>, i: usize, l: Vec<Listed>)
+    requires { i < length entries.old }
+    ensures {
+        (e : _) × (e' : _) × (get_elem? entries.old i ≡ Some e) × (entries.new ≡ set entries.old i e')
+          × (e'.id ≡ e.id) × specs.ProgListed e.prog l e'.prog
+    }
+{
+    list_entry(&mut entries[i], l);
+}
+
+/// The picture of an editor window: the editor drawn on a surface of its window's contents size.
+fn ed_picture(t: &Ed) -> Option<Surface>
+    ensures { (s : _) → result ≡ Some s → specs.EdPicture t.now s }
+{
+    match Surface::new(t.w, t.h, 0) {
+        Some(s) => {
+            let mut s = s;
+            t.editor.draw(&mut s);
+            Some(s)
+        }
+        None => None,
+    }
+}
+
+/// Two bytes before a row's name: "> " on the row selected, two spaces on the others.
+fn marker(sel: usize, i: usize) -> Vec<u8>
+    ensures { result ≡ cond (eqb i sel) [ 62, 32 ] [ 32, 32 ] }
+{
+    let mut out = Vec::new();
+    if i == sel {
+        out.push(62);
+    } else {
+        out.push(32);
+    }
+    out.push(32);
+    out
+}
+
+/// One row of a files window (`specs.row_text`).
+fn row_text(sel: usize, i: usize, e: &Listed) -> Vec<u8>
+    ensures { result ≡ specs.row_text sel i e.now }
+{
+    let mut out = marker(sel, i);
+    out.extend_from_bytes(e.name.as_slice());
+    out.push(32);
+    out.push(32);
+    image::files::push_decimal(&mut out, e.size);
+    out
+}
+
+/// Row `k` of the rows shown, after a line break unless it is the first (`specs.piece`).
+fn piece(f: &FileList, k: usize) -> Vec<u8>
+    requires { f.now.top + k < length f.now.entries }
+    ensures { result ≡ specs.piece f.now k }
+{
+    let mut out = Vec::new();
+    if k > 0 {
+        out.push(13);
+        out.push(10);
+    }
+    let row = row_text(f.sel, f.top + k, &f.entries[f.top + k]);
+    out.extend_from_bytes(row.as_slice());
+    out
+}
+
+/// The text a files window shows (`specs.files_text`): its rows from the first shown, as many as
+/// fit, each after a line break but the first.
+fn files_text(f: &FileList) -> Vec<u8>
+    ensures { result ≡ specs.files_text f.now }
+{
+    let rows = list_rows(f.h);
+    let n = f.entries.len();
+    let left = if f.top < n { n - f.top } else { 0 };
+    let count = if rows < left { rows } else { left };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < count {
+        let p = piece(f, k);
+        out.extend_from_bytes(p.as_slice());
+        k += 1;
+    }
+    out
+}
+
+/// The files window's colours: text and background (as `specs.files_fg`, `specs.files_bg`).
+pub const FILES_FG: u32 = 0xe5e9f0;
+pub const FILES_BG: u32 = 0x2e3440;
+
+/// The picture of a files window: its text put on a blank grid of its size (as a terminal's), drawn
+/// by `term::Screen::draw` on a surface of its window's contents size.
+fn files_picture(f: &FileList) -> Option<Surface>
+    ensures { (s : _) → result ≡ Some s → specs.FilesPicture f.now s }
+{
+    let text = files_text(f);
+    let mut screen = Screen::new(f.w / 8, f.h / 16, FILES_FG, FILES_BG);
+    screen.feed(text.as_slice());
+    match Surface::new(f.w, f.h, 0) {
+        Some(s) => {
+            let mut s = s;
+            screen.draw(&mut s);
+            Some(s)
+        }
+        None => None,
     }
 }
 
@@ -423,6 +935,21 @@ fn term_picture(t: &Term) -> Option<Surface>
             Some(s)
         }
         None => None,
+    }
+}
+
+/// Gives window `id` the picture of its editor or files window, if it is one: then the desk's window
+/// `id` has that picture as its contents (`desk.replace_win`).
+pub fn show_app(d: &mut Desk, apps: &Apps, id: usize) -> bool
+    ensures shows {
+        result ≡ true → (s : _) × (d.new ≡ (desk.replace_win d.old id s).0) × ((desk.replace_win d.old id s).1 ≡ true)
+          × (i : ℕ) × (e : _) × (get_elem? apps.now.entries i ≡ Some e) × (e.id ≡ id)
+          × specs.AppPicture e.prog s
+    }
+{
+    match apps.app_picture(id) {
+        Some(s) => d.replace(id, s),
+        None => false,
     }
 }
 
