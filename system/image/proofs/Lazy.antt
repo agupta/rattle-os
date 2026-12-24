@@ -26,7 +26,14 @@ from Rattle.shell.specs.Exec use next_state
 from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
 from Rattle.image.specs.Disk use
     Commits, CommitsFor, Fits, OnDisk, after_step, appended, put_bytes, write, written
-from Rattle.image.specs.Lazy use LazyModel, Holds, lazy_appended, put_bytes_at, next_index
+from Rattle.image.specs.Lazy use LazyModel, Holds, lazy_appended, put_bytes_at, next_index, ReadOk, ReadsIn, ReadsOk,
+    ReadInto, no_read_yet, one_more_read
+from Rattle.image.specs.Io use All, Segment, DiskRead, Reads, disk_step, disk_after
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use Appends, request
+from native.List use get_or, take-add, drop_left
+from Rattle.image.crate.proofs.Model use segment-join, segment-nil
+from Rattle.image.crate.proofs.Commands use step-read
 from Rattle.image.types use Full, Nothing, Step, Write
 from Rattle.image.crate.proofs.Disk use commit-disk, appended-nil
 from Rattle.image.crate.proofs.Model use length-write
@@ -219,3 +226,66 @@ commit-holds x e size c step d s req fits h =
         by-command Root w _ _ _ _ = absurd (grind (w.1.1))
         by-command Help w _ _ _ _ = absurd (grind (w.1.1))
         by-command Halt w _ _ _ _ = absurd (grind (w.1.1))
+
+-- ---- Reads of the disk
+
+-- Reads leave the disk as it was.
+pub reads-keep : (f : ℕ) (d : List ℕ) (xs : List Exchange) → All (DiskRead f) xs → disk_after f d xs ≡ d
+reads-keep f d [] _ = refl
+reads-keep f d (x ∷ xs) (hx, hxs) = ap (λ e. disk_after f e xs) (step-read f d x hx) ∙ reads-keep f d xs hxs
+
+pub reads-in-snoc : (f : ℕ) (d : List ℕ) (xs : List Exchange) (c : Exchange) → ReadsIn f d (xs ++ [ c ])
+    → ReadsIn f d xs × ReadOk f (disk_after f d xs) c
+reads-in-snoc f d [] c (ok, _) = (tt, ok)
+reads-in-snoc f d (x ∷ xs) c (ok, rest) =
+    let (a, b) = reads-in-snoc f (disk_step f d x) xs c rest in
+    ((ok, a), b)
+
+pub reads-in-prefix : (f : ℕ) (d : List ℕ) (xs ys : List Exchange) → ReadsIn f d (xs ++ ys) → ReadsIn f d xs
+reads-in-prefix f d [] ys _ = tt
+reads-in-prefix f d (x ∷ xs) ys (ok, rest) = (ok, reads-in-prefix f (disk_step f d x) xs ys rest)
+
+-- `ReadsOk` for the calls up to a point.
+pub reads-ok-prefix : (f : ℕ) (d : List ℕ) (a b c : List Exchange) (n : List Exchange) → a ++ n ≡ b
+    → (m : List Exchange) → b ++ m ≡ c → ReadsOk f d a c → ReadsOk f d a b
+reads-ok-prefix f d a b c n an m bm ok =
+    let all : drop (length a) c ≡ n ++ m =
+        ap (λ l. drop (length a) l) (sym bm ∙ ap (λ l. l ++ m) (sym an) ∙ append_assoc a n m) ∙ drop_left a (n ++ m) in
+    let first : drop (length a) b ≡ n = ap (λ l. drop (length a) l) (sym an) ∙ drop_left a n in
+    subst (λ l. ReadsIn f d l) (sym first) (reads-in-prefix f d n m (subst (λ l. ReadsIn f d l) all ok))
+
+pub read-into-reads : (f at : ℕ) (b a : List Exchange) (got : List ℕ) → ReadInto f at b a got → Reads f b a
+read-into-reads f at b _ _ no_read_yet = segment-nil (DiskRead f) b
+read-into-reads f at b _ _ (one_more_read middle after got n o k chunk prev oe it res len rel) =
+    segment-join (DiskRead f) b middle after (read-into-reads f at b middle got prev)
+      ([ it.call ], it.is_next, ((n, o, it.is_call.0), tt))
+
+-- One more read after reads.
+pub reads-more : (f n at : ℕ) (b m a : List Exchange) → Reads f b m
+    → Appends (request "pread64" [ f, n, at ] []) m a → Reads f b a
+reads-more f n at b m a seg it = segment-join (DiskRead f) b m a seg ([ it.call ], it.is_next, ((n, at, it.is_call.0), tt))
+
+pub read-add : (d : List ℕ) (at m k : ℕ) → read d at m ++ read d (at + m) k ≡ read d at (m + k)
+read-add d at m k =
+    ap (λ l. take m (drop at d) ++ take k l) (sym (drop-drop m at d)) ∙ sym (take-add m k (drop at d))
+
+-- With every read right, the bytes the reads gave are the disk's bytes from `at` on.
+pub read-into-ok : (f at : ℕ) (d : List ℕ) (b a : List Exchange) (got : List ℕ) → ReadInto f at b a got
+    → ReadsOk f d b a → got ≡ read d at (length got)
+read-into-ok f at d b _ _ no_read_yet ok = refl
+read-into-ok f at d b _ _ (one_more_read middle after got n o k chunk prev oe it res len rel) ok =
+    let (n0, bn, all) = read-into-reads f at b middle got prev in
+    let ok_mid : ReadsOk f d b middle = reads-ok-prefix f d b middle after n0 bn [ it.call ] it.is_next ok in
+    let before : got ≡ read d at (length got) = read-into-ok f at d b middle got prev ok_mid in
+    let drop_all : drop (length b) after ≡ n0 ++ [ it.call ] =
+        ap (λ l. drop (length b) l) (sym it.is_next ∙ ap (λ l. l ++ [ it.call ]) (sym bn) ∙ append_assoc b n0 [ it.call ])
+        ∙ drop_left b (n0 ++ [ it.call ]) in
+    let (_, last) = reads-in-snoc f d n0 it.call (subst (λ l. ReadsIn f d l) drop_all ok) in
+    let last2 : ReadOk f d it.call = subst (λ q. ReadOk f q it.call) (reads-keep f d n0 all) last in
+    let asked : it.call.request ≡ request "pread64" [ f, n, at + length got ] [] =
+        it.is_call.0 ∙ ap (λ q. request "pread64" [ f, n, q ] []) oe in
+    let (enough, gave) = last2 n (at + length got) k asked res in
+    let chunk_is : chunk ≡ read d (at + length got) k = rel enough ∙ gave in
+    let lc : length (got ++ chunk) ≡ length got + k = length-append got chunk ∙ ap (λ q. length got + q) len in
+    ap (λ l. l ++ chunk) before ∙ ap (λ c. read d at (length got) ++ c) chunk_is ∙ read-add d at (length got) k
+    ∙ ap (λ q. read d at q) (sym lc)
