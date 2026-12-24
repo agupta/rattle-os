@@ -1,0 +1,128 @@
+//! The standalone shell's journal when the store is bigger than memory (wave 12): the store's index
+//! (where each object's bytes are on the disk), where the log ends, and the disk's size. Objects
+//! are read from the disk when a command needs them (`main`'s `fetch`). `plan` and `commit` are the
+//! journal's of `journal.rt`, over the index; `specs/Lazy.antt` has `Holds`, what ties the index
+//! to the store on the disk, which `commit` keeps.
+
+use crate::journal::tail_and_zero;
+use crate::Step;
+use shell::{execute, Command, Outcome};
+use std::marker::Model;
+use store::{put_record, root_record, sha256, Index, Store};
+
+ghost { use Rattle.shell.specs as shell };
+
+#[derive(Drop)]
+pub struct Lazy {
+    index: Index,
+    end: usize,
+    size: usize,
+    ghost fits: { end ≤ size },
+}
+
+impl Model for Lazy {
+    ghost Value = { specs.LazyModel };
+    ghost Lazy = { λ index end size. (index, end, size) };
+}
+
+/// The bytes that `cmd` appends to the log (`specs.lazy_appended`).
+#[total]
+fn appended(index: &Index, cmd: &Command) -> Vec<u8>
+    ensures { result ≡ specs.lazy_appended index.now cmd.now }
+{
+    match cmd {
+        Command::Put(text) => {
+            let hash = sha256(text.as_slice());
+            match index.find(&hash) {
+                Some(_) => Vec::new(),
+                None => put_record(text.as_slice()),
+            }
+        }
+        Command::Get(_) => Vec::new(),
+        Command::Root => Vec::new(),
+        Command::SetRoot(hash) => root_record(hash),
+        Command::Help => Vec::new(),
+        Command::Halt => Vec::new(),
+    }
+}
+
+impl Lazy {
+    /// The journal of an index that a scan of the disk built: its log ends at `end`, of `size`.
+    #[total]
+    pub fn new(index: Index, end: usize, size: usize) -> Option<Lazy>
+        ensures some { end ≤ size → result ≡ Some (index, end, size) }
+        ensures none { size < end → result ≡ None }
+    {
+        if end <= size { Some(Lazy { index, end, size }) } else { None }
+    }
+
+    #[total]
+    pub fn index(&self) -> &Index
+        ensures { result.now ≡ self.now.0 }
+    {
+        &self.index
+    }
+
+    #[total]
+    pub fn end(&self) -> usize
+        ensures { result ≡ self.now.1 }
+    {
+        self.end
+    }
+
+    /// What to write for `cmd` before it runs (`journal.rt`'s `plan`, from the index).
+    #[total]
+    pub fn plan(&self, cmd: &Command) -> Step
+        ensures planned { specs.PlannedFor (specs.lazy_appended self.now.0 cmd.now) self.now.1 self.now.2 result }
+    {
+        let record = appended(&self.index, cmd);
+        let n = record.len();
+        if n == 0 {
+            return Step::Nothing;
+        }
+        if n >= self.size - self.end {
+            return Step::Full;
+        }
+        let tag = record[0];
+        let body = tail_and_zero(&record);
+        Step::Write(self.end, tag, body)
+    }
+
+    /// Runs `cmd` (not a `get`, whose object `main` reads from the disk), whose step `plan` gave and
+    /// the disk now holds: the index gains a put's entry, or the new root. `out` gets the response;
+    /// it depends on the store only through its root. `disk`: if the disk held the store before,
+    /// the disk after the step's writes holds the store after the command.
+    #[total]
+    pub fn commit(&mut self, cmd: Command, step: Step, out: &mut Vec<u8>) -> Outcome
+        requires { specs.CommitsFor (specs.lazy_appended self.old.0 cmd) self.old.1 self.old.2 step }
+        ensures model { self.new ≡ (specs.next_index self.old.0 self.old.1 cmd, self.old.1 + specs.written step, self.old.2) }
+        ensures output { out.new ≡ out.old ++ shell.response ([], self.old.0.1) cmd }
+        ensures outcome { result ≡ shell.outcome cmd }
+    {
+        let mut scratch = Store::new();
+        match self.index.root() {
+            Some(root) => scratch.set_root(root),
+            None => {}
+        }
+        match step {
+            Step::Write(_, _, body) => {
+                match &cmd {
+                    Command::Put(text) => {
+                        self.index.add(sha256(text.as_slice()), self.end + 9, text.len());
+                    }
+                    Command::SetRoot(hash) => {
+                        self.index.set_root(*hash);
+                    }
+                    Command::Get(_) => {}
+                    Command::Root => {}
+                    Command::Help => {}
+                    Command::Halt => {}
+                }
+                self.end = self.end + body.len();
+            }
+            Step::Nothing => {}
+            Step::Full => {}
+        }
+        execute(cmd, &mut scratch, out)
+    }
+}

@@ -1,0 +1,73 @@
+-- The standalone shell's journal when the store is bigger than memory (wave 12, `src/lazy.rt`):
+-- the store's index (`//store`'s `Idx`: each object's hash and where its bytes are), the log's
+-- end, and the disk's size. The store is not in memory; `Holds d j s` says that the disk `d` holds
+-- it: the index read on `d` is `s` (`view`), `d` describes `s` with its log ending at `end` (as
+-- the journal of wave 3 does), every entry's bytes lie inside the log, and `d` has the size.
+--
+-- Reading the disk (`pread64`) is the one place where a device assumption enters: `ReadsOk` says
+-- that every read of the disk answered with `k ≥ 0` received at least `k` bytes and that the first
+-- `k` are the disk's bytes at its offset, as the calls before it left the disk. Nothing in std's
+-- model says what a file holds; this is this crate's model of a disk read, as `disk_after` is of a
+-- write.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, length, pos, take, true, ℕ, ℤ,
+    ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_or
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.std.specs.System.Linux use request
+from Rattle.store.specs.Log use State, put_record, root_record
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Index use Idx, find, index_add, index_root, view, InLog, read
+from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
+from Rattle.image.specs.Disk use OnDisk
+from Rattle.image.specs.Io use disk_step
+
+abbrev pub LazyModel : Type 0
+LazyModel = Idx × ℕ × ℕ
+
+abbrev pub Holds : List ℕ → LazyModel → State → Type 0
+Holds d j s = (view d j.0 ≡ s) × OnDisk d s j.1 × InLog j.0.0 j.1 × (length d ≡ j.2)
+
+-- ---- What a command appends, from the index
+
+abbrev pub put_bytes_at : Option (ℕ × ℕ) → List ℕ → List ℕ
+put_bytes_at None text = put_record text
+put_bytes_at (Some _) _ = []
+
+-- `appended` (`Disk.antt`) with the index's look-up for the store's.
+abbrev pub lazy_appended : Idx → Command → List ℕ
+lazy_appended x (Put text) = put_bytes_at (find x.0 (sha256 text)) text
+lazy_appended _ (Get _) = []
+lazy_appended _ Root = []
+lazy_appended _ (SetRoot hash) = root_record hash
+lazy_appended _ Help = []
+lazy_appended _ Halt = []
+
+-- The index after a command whose record starts at `end`: a put's entry points past the record's
+-- tag and length (9 bytes) at the object's bytes.
+abbrev pub next_index : Idx → ℕ → Command → Idx
+next_index x end (Put text) = index_add x (sha256 text) (end + 9) (length text)
+next_index x _ (Get _) = x
+next_index x _ Root = x
+next_index x _ (SetRoot hash) = index_root x hash
+next_index x _ Help = x
+next_index x _ Halt = x
+
+-- ---- Reads of the disk
+
+-- A read of the disk `f` at `at` that answered `k ≥ 0` received the `k` bytes there of `d`.
+abbrev pub ReadOk : ℕ → List ℕ → Exchange → Type 0
+ReadOk f d call =
+    (n at k : ℕ) → call.request ≡ request "pread64" [ f, n, at ] [] → call.result ≡ pos k
+    → (k ≤ length (get_or call.received 0 [])) × (take k (get_or call.received 0 []) ≡ read d at k)
+
+-- Each call reads right from the disk as the calls before it left it.
+abbrev pub ReadsIn : ℕ → List ℕ → List Exchange → Type 0
+ReadsIn f d [] = ⊤
+ReadsIn f d (c ∷ cs) = ReadOk f d c × ReadsIn f (disk_step f d c) cs
+
+-- Every read of the disk among the calls since `before`, which started on the disk `d`, read right.
+abbrev pub ReadsOk : ℕ → List ℕ → List Exchange → List Exchange → Type 0
+ReadsOk f d before after = (new : List Exchange) → before ++ new ≡ after → ReadsIn f d new
