@@ -84,6 +84,56 @@ cursor inside a character).
 scrolling (both directions), Save and `saved`; three pixels of a drawn editor; the key decoder
 (letters, arrows, Ctrl-S, Enter, Backspace). `KeyDecoder` is tested, not specified.
 
+## The demo: `demo/` (`make build/edit.elf`, `tests/editdemo.sh`)
+
+A full-screen editor on the nucleus for the file `notes.txt` of the persistent store on `/disk`
+(`image::host::Shell` through `//imagelib:image`), on `/fb` and `/kbd`. Ctrl-S saves, Esc syncs and
+ends. A thread turns scancodes into keys (`KeyDecoder`); the main thread steps the editor, draws it
+and writes to `/fb` only the pixel rows that changed.
+
+**Where the root is.** The store's own root (its last `set-root` record, which the journal recovers
+at boot) is the hash of a directory object (`names`' encoding), which binds `notes.txt` to the hash
+of the file's bytes (`specs.open_file` in `demo/specs/Save.antt`). There is no other slot.
+
+**A save** is three commands through the journal, in order (`save` in `demo/src/main.rt`, using the
+`Shell::command` added to `image`): `put` the text; `put` the directory with the name bound to the
+text's hash; `set-root` to the new directory's hash. Each is one append with `image`'s two-write
+commit; only the third changes the root.
+
+What is proved about it:
+
+- `save`'s clause `saved`: if it returns true, the journal's store is
+  `specs.save_store s name text d` (the store before with the text put, the new directory put, and
+  the root set to the directory's hash) and the directory is `specs.saved_dir d name text`. It
+  checks the store after each command (the object is held under its hash; the root is the new
+  hash), which with `Shell::command`'s `state` clause (the store is the one before or the command's
+  next state) pins the state.
+- `Shell::command`'s `io` clause (proved in `image/proofs/Host.antt` from `image`'s `ran-disk`):
+  from any disk that holds the journal (`OnDisk`), the command's calls lead to a disk that holds
+  the store after (or, after a failed commit with status 3, the command's next state). With
+  `image`'s `on_disk-recovers`, a boot recovers exactly that store.
+- In `demo/proofs/Save.antt`: `save-root` (after the save the root is the new directory's hash);
+  `open-save`: `open_file (save_store s name text d) name ≡ Some text`, for a valid directory and
+  name, given that no other stored object has the text's or the new directory's hash (`NoClash`,
+  stated as a hypothesis: the hash is assumed collision-free, not proved so); `open-put`: a `put`
+  keeps whatever file the root opened (`put-keeps`, `put-root`), so the stores a crash can leave
+  between the commands (after the first or the second `put`) still open the old file, under the old
+  root. A crash inside one command is `image`'s crash clause (`Journal::plan`'s `crash`, the torn
+  record's recovery): the store before that command or after it.
+
+So: after a successful save the journal's store, which is what the disk holds and what a boot
+recovers, opens the new text; after a crash, a boot finds the old root and old text or the new.
+That chain is composed in this README, not as one theorem: each `Shell::command` call's disk clause
+needs the disk's length to equal the journal's size, which is not carried from one call to the
+next, so the three disk clauses are not joined into one statement about the save's calls.
+
+`tests/editdemo.sh` (in `make test`): three boots on one disk. 1: a new file, `hello`, Enter,
+`world`, Ctrl-S; 2: the saved file shown, changed and saved again; then the host tears the log's
+last record (the second `set-root`), as a crash in its commit would leave it; 3: the first save's
+text is shown. Every screendump matches `demo/session.py`'s model pixel for pixel, and the store's
+log is checked from the host after each boot (objects, root). The demo's I/O (threads, `/fb`
+writes, the main loop) has `always io { ⊤ }`: proved safe, not specified.
+
 ## Not established
 
 Columns are counted in bytes, so a line with multi-byte characters shows each byte in its own
