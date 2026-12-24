@@ -49,6 +49,8 @@
 #                                                               -> bad_certificate (42)
 #  30. anchor: the root's name and key self-signed again with pathlen 0; chain leaf +
 #      intermediate + xroot: the anchor's own constraint refuses it  -> bad_certificate (42)
+#  31. (wave 9) a P-256 leaf signed ecdsa-with-SHA256 by the P-384 intermediate: authenticated
+#      (refused before wave 9)
 # Usage: interop.sh DEMO-BINARY WORKDIR [PORT]
 set -eu
 demo=$1
@@ -112,6 +114,7 @@ md=sha384 newkey=ec keyopt=$P384 ca proot "/O=Rattle Interop/CN=Interop P-384 Ro
 md=sha384 newkey=ec keyopt=$P384 ca pinter "/O=Rattle Interop/CN=Interop P-384 Intermediate" proot "$(printf "$CA" 0)" -days 2 -set_serial 42
 md=sha384 newkey=ec keyopt=$P384 ca pleaf "/O=Rattle Interop/CN=localhost" pinter "$LEAF" -days 2 -set_serial 43
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out pother.key 2>/dev/null
+newkey=ec keyopt=$P256 ca pleaf256 "/O=Rattle Interop/CN=localhost" pinter "$LEAF" -days 2 -set_serial 44
 openssl x509 -in proot.pem -outform der -out proot.der
 # the root again with serial number 0, same name and key (openssl x509 -set_serial 0)
 openssl x509 -req -in root.csr -key root.key -out root0.pem -extfile root.ext -sha256 -days 2 -set_serial 0 2>/dev/null
@@ -245,5 +248,8 @@ refuse fake-with-cross
 run anchor-pathlen 1 leaf.pem leaf.key inter-xroot.pem "" localhost root-pl0.der
 expect anchor-pathlen "failed, sent alert 042"
 refuse anchor-pathlen
+run p384-sha256 0 pleaf256.pem pleaf256.key pinter.pem "" localhost proot.der
+expect p384-sha256 "server authenticated"
+expect p384-sha256 "received: elttar morf olleh"
 echo "failures: $fails"
 [ "$fails" = 0 ]
