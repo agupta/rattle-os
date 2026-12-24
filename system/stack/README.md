@@ -37,7 +37,8 @@ The code is in `src/lib.rt`, `src/route.rt` (next hop, ARP cache, routing), `src
 - **`Stack::step(&mut self, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>`.** It appends
   the Ethernet frames to send to `out`. The inputs are:
   - `Frame(Vec<u8>)`: a received Ethernet frame. Any bytes are accepted.
-  - `Timer`: tcp's `Tick` for every connection. The demo sends one every 200 ms.
+  - `Timer`: the ARP cache ages (below), then tcp's `Tick` for every connection. The demo sends
+    one every 200 ms.
   - `Connect(ip, port)`: open a connection in a free slot. A slot is free if it is unused, or if
     its connection has `Ended` (tcp ends a connection after 2MSL in TIME-WAIT, or on reset or
     abandon). The local port is the next one (from the rotating start) that no live slot uses
@@ -52,13 +53,21 @@ The code is in `src/lib.rt`, `src/route.rt` (next hop, ARP cache, routing), `src
   owes (tcp's `reset_for`: when it has `Ended`, in LISTEN, in SYN-SENT for a wrong ACK). The
   reset is decided on the slot before its step and sent after the step's segments
   (`on_tcp`, `table::reset_owed`, `send_reset`). An RST is never answered.
+- **Port unreachable.** A UDP datagram to our address for a port nobody bound, from a source
+  that names one host (not 0/8, 127/8 or 224 and up), is answered with ICMP destination
+  unreachable, code 3, quoting the datagram's 20-byte IP header and its first 8 bytes (RFC 792;
+  RFC 1122 3.2.2.1 and 3.2.2). No rate limit.
 - **The outputs** are:
   - `Opened(slot)` and `Full`: the answer to `Connect`;
   - `Data(slot, bytes)`: bytes that tcp delivered;
   - `Status(slot, State)`: the connection's state changed;
   - `Udp(src_ip, src_port, dst_port, data)`: a datagram for a bound port.
 - **Limits:**
-  - ARP cache: 8 entries. A new entry goes first, and the oldest entry is dropped.
+  - ARP cache: 8 entries. A new entry goes first, and the oldest entry is dropped. Each entry
+    lives 300 timer inputs (`route::ARP_TTL`, 60 s at 200 ms) from when it was last learned;
+    then it is dropped, and the next packet to that address finds no entry, sends an ARP
+    request and waits (re-resolution). There is no refresh before expiry, so a busy address
+    waits for one ARP round trip every 60 s.
   - Waiting packets: 16. Further packets are dropped.
   - TCP segments: only those with fewer than 1400 bytes of payload are sent. tcp's MSS is 536,
     so none is refused in practice.
@@ -96,6 +105,29 @@ The pieces behind it are:
   `sent-trans` compose it.
 - `route::next_hop`, `lookup`, `learn` and `arp_request` each equal their spec.
 - `on_frame` uses `outcome-out`, which takes respond's `Outcome` to `Emitted`.
+
+### `Stack::step`: the `arp_expiry` clause
+
+`input ≡ Timer → (self.new.cache ≡ specs.age self.old.cache) × specs.Fresh self.new.cache`
+(`specs/Route.antt`): the timer makes every entry one input older and drops those that reach
+`arp_ttl` (300), so no entry is that old (`Fresh`). With the `frames` clause (frames go to the
+hardware address the new cache holds), no frame goes to an address learned 300 or more timer
+inputs ago... as long as only `Timer` and ARP change the cache: other inputs leave the age
+alone, and ARP to us resets it to 0 (`learn`); that is in the code (`on_kind`, `route::learn`)
+and not a separate clause. Pieces: `route::age` (clauses `returns` and `fresh`, lemma `age-fresh`
+in `lemmas/Route.antt`), `on_tick`, `on_timer`'s new `cache` clause (the cache is unchanged by
+the slots' ticks).
+
+### ICMP port unreachable
+
+`port_unreachable` has `result ≡ specs.port_unreachable ports kind f` (`specs/Props.antt`): for
+`UdpIn src h d` with `h.dst_port` not bound, `src` a host (`unicast_src`) and the frame at least 42
+bytes, `Some (src, unreach_msg (take 28 (drop 14 f)))`, where `unreach_msg q` is type 3, code 3,
+the Internet checksum of the message with that field zero (`net`'s `checksum` spec), four zero
+bytes, then `q`; `None` otherwise. `on_frame` decides it before the datagram is handled and sends
+it after (`send_icmp`); the frame is covered by the `frames` clause (an IPv4 frame from our
+addresses to the next hop's cached hardware address). That the frame carries exactly that
+message is tested, not proved.
 
 ### Resets
 
@@ -215,7 +247,7 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 9 tests):
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 11 tests):
   - ARP requests and pings are answered byte for byte as `respond` answers them.
   - A UDP datagram waits for ARP. An off-subnet one asks for the gateway. Both go out, to the
     peer's MAC, once the reply comes.
@@ -224,6 +256,15 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
     a 30000-byte one (beyond the 16384-byte window), and two lossy runs (every 5th or every 3rd of
     our frames dropped). Each checks the exact bytes, the peer's close and the request received.
   - 200 garbage frames change nothing visible.
+  - `arp_entry_expires_and_is_resolved_again`: an entry still answers after 299 timer inputs,
+    is gone after 300; the next datagram sends an ARP request and waits, and goes when the
+    reply comes (the new entry has age 0).
+  - `udp_to_unbound_port_answered_with_port_unreachable`: the answer parses as IPv4 from us to
+    the peer, protocol 1, 36 bytes, type 3, code 3, checksum 0, unused bytes 0, and bytes 8 to
+    35 are the datagram's IP header and UDP header; after `Bind`, no answer.
+    `udp_received_only_on_bound_ports` changed: it used to check that nothing was sent; now the
+    datagram to the then-unbound port is answered, so it checks for exactly the ARP request that
+    answer waits on.
   - `closed_port_answered_with_reset`: a SYN and an ACK to ports with no connection get
     RST|ACK (SEQ 0, ACK SEG.SEQ+1) and RST (SEQ SEG.ACK) with no data; an RST gets nothing.
   - `slots_freed_after_time_wait`: eight connections closed from our side wait out TIME-WAIT
@@ -270,10 +311,12 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
 - **Not implemented:**
   - IP fragment reassembly: IPv4 fragments are still dropped (a fragment is handled as if it
     were a whole packet, so its checksum almost always fails);
-  - ICMP errors;
+  - ICMP errors other than port unreachable (no time exceeded, no protocol unreachable, no
+    handling of received ICMP errors), and no rate limit on the ones sent;
   - choosing a source address;
   - more than one interface;
-  - ARP cache expiry;
+  - ARP refresh before expiry, and retrying an ARP request on its own (a waiting packet is
+    asked for again only when something new is routed to the same hop);
   - DHCP (the address is fixed at 10.0.2.15).
 - **`Connect` reuse.** `Connect` may reuse an `Ended` slot. The theorem's `Opens` case says so;
   there is no claim about the old connection after that.
@@ -295,3 +338,11 @@ and was not confirmed by experiment.
 - **Wrong reset sequence number** (`table::reset_owed` answering a segment for no connection with
   SEQ = SEG.SEQ instead of tcp's header): the build fails, `form` unproved for
   `table-reset_owed` (and its `returns` proof fails at `proofs/Stack.antt`).
+- **ARP entries age** (spec and code drop entries at `e.age < arp_ttl` instead of
+  `e.age + 1 < arp_ttl`, the lemma's case split adjusted): the build fails at `age-fresh`
+  (`grind` cannot show `e.age + 1 < 300`).
+- **The timer forgets to age the cache** (`dispatch` calls `on_timer`, not `on_tick`): the build
+  fails, `arp_expiry` unproved for `dispatch`.
+- **Port unreachable sent to bound ports too** (the `bound` test dropped from
+  `udp_unreachable`): its `returns` clause fails.
+- **Checksum bytes swapped** in `unreach_msg`: its `returns` clause fails.
