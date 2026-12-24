@@ -18,6 +18,34 @@ ghost { use Rattle.desk.specs as desk };
 pub struct Term {
     pub editor: LineEditor,
     pub screen: Screen,
+    /// The text put on the screen (`specs.keep`): what a resize draws again.
+    pub log: Vec<u8>,
+}
+
+/// The longest transcript kept (`specs.log_max`); it is cut back to this once it passes twice it.
+pub const LOG_MAX: usize = 8192;
+
+/// The transcript with `bytes` added, cut as `specs.keep` says.
+fn logged(log: Vec<u8>, bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.keep (log ++ bytes.now) }
+{
+    let mut log = log;
+    log.extend_from_slice(bytes);
+    if log.len() > 2 * LOG_MAX {
+        log[log.len() - LOG_MAX..].to_vec()
+    } else {
+        log
+    }
+}
+
+/// A terminal drawn again for contents `w` × `h` (`specs.TermResized`).
+fn term_resized(t: Term, w: usize, h: usize) -> Term
+    ensures { specs.TermResized t w h result }
+{
+    let (fg, bg) = t.screen.colors();
+    let mut screen = Screen::new(w / 8, h / 16, fg, bg);
+    screen.feed(t.log.as_slice());
+    Term { editor: t.editor, screen, log: t.log }
 }
 
 /// What runs in a window.
@@ -45,6 +73,8 @@ pub enum Effect {
     Line(Vec<u8>),
     /// An input for browser session `n`.
     ToWeb(usize, WebInput),
+    /// Browser session `n`'s window was resized: its contents are to be `w` × `h`.
+    WebSize(usize, usize, usize),
 }
 
 /// The table: each window's program.
@@ -79,6 +109,7 @@ fn term_key(t: Term, b: u8) -> (Term, Vec<Effect>)
     let mut echo = Vec::new();
     let line = t.editor.feed(b, &mut echo);
     t.screen.feed(echo.as_slice());
+    t.log = logged(mem::replace(&mut t.log, Vec::new()), echo.as_slice());
     let mut fx = Vec::new();
     fx.push(Effect::Echo(echo));
     match line {
@@ -97,6 +128,15 @@ fn to_web(n: usize, input: WebInput) -> Vec<Effect>
     fx
 }
 
+/// A new contents size for browser session `n`.
+fn web_size(n: usize, w: usize, h: usize) -> Vec<Effect>
+    ensures { result ≡ [ types.WebSize n w h ] }
+{
+    let mut fx = Vec::new();
+    fx.push(Effect::WebSize(n, w, h));
+    fx
+}
+
 /// What an event does to a program (`specs.ProgSteps`).
 fn step_prog(p: Prog, ev: Event) -> (Prog, Vec<Effect>)
     ensures { specs.ProgSteps p ev result.0 result.1 }
@@ -108,10 +148,14 @@ fn step_prog(p: Prog, ev: Event) -> (Prog, Vec<Effect>)
                 (Prog::Terminal(t2), fx)
             }
             Event::Clicked(_, _) => (Prog::Terminal(t), Vec::new()),
+            Event::Closed => (Prog::Terminal(t), Vec::new()),
+            Event::Resized(w, h) => (Prog::Terminal(term_resized(t, w, h)), Vec::new()),
         },
         Prog::Browser(n) => match ev {
             Event::Typed(b) => (Prog::Browser(n), to_web(n, WebInput::Key(b))),
             Event::Clicked(x, y) => (Prog::Browser(n), to_web(n, WebInput::Mouse(x, y, true))),
+            Event::Closed => (Prog::Browser(n), Vec::new()),
+            Event::Resized(w, h) => (Prog::Browser(n), web_size(n, w, h)),
         },
     }
 }
@@ -124,6 +168,7 @@ fn feed_prog(p: Prog, bytes: &[u8]) -> Prog
         Prog::Terminal(t) => {
             let mut t = t;
             t.screen.feed(bytes);
+            t.log = logged(mem::replace(&mut t.log, Vec::new()), bytes);
             Prog::Terminal(t)
         }
         Prog::Browser(n) => Prog::Browser(n),
@@ -262,8 +307,15 @@ impl Apps {
         None
     }
 
-    /// Takes window `id`'s entry out of the table.
-    pub fn remove(&mut self, id: usize) {
+    /// Takes window `id`'s entry out of the table: the first entry with that id goes, the others
+    /// stay in order; with none, nothing changes.
+    pub fn remove(&mut self, id: usize)
+        ensures gone {
+            (specs.NoEntry self.old.entries id × (self.new.entries ≡ self.old.entries))
+            ⊎ ((i : ℕ) × (e : _) × (get_elem? self.old.entries i ≡ Some e) × (e.id ≡ id)
+                × (self.new.entries ≡ take i self.old.entries ++ drop (i + 1) self.old.entries))
+        }
+    {
         match find(&self.entries, id) {
             None => {}
             Some(i) => {

@@ -6,15 +6,46 @@ from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
-from native.List use get_elem?
+from native.List use get_elem?, replicate
 from std.List use foldl
-from Rattle.desktop.types use apps-Entry, apps-Prog, apps-Term, apps-Effect, Terminal, Browser, Echo, Line, ToWeb
-from Rattle.desk.types use Event, Typed, Clicked
+from Rattle.desktop.types use apps-Entry, apps-Prog, apps-Term, apps-Effect, Terminal, Browser, Echo, Line, ToWeb, WebSize
+from Rattle.desk.types use Event, Typed, Clicked, Closed, Resized
 from Rattle.browse.types use Key, Mouse
 from Rattle.shell.specs.Editor use edit
-from Rattle.gfx.specs.Terminal use put
+from Rattle.gfx.specs.Terminal use put, Term
 
 -- ---- One program
+
+-- A terminal keeps the text put on its screen (its transcript) to draw it again at a new size: at
+-- most the last `log_max` bytes once it has passed twice that many.
+abbrev pub log_max : ℕ
+log_max = 8192
+
+abbrev pub keep : List ℕ → List ℕ
+keep l = cond (ltb (2 * log_max) (length l)) (drop (length l - log_max) l) l
+
+-- A blank grid for contents w × h pixels: w / 8 columns and h / 16 rows of 8 × 16 cells, at least
+-- 1 and at most 128 × 48 (`term::Screen::new`), cursor at the top left.
+abbrev pub cols_for : ℕ → ℕ
+cols_for w = min (max (w / 8) 1) 128
+
+abbrev pub rows_for : ℕ → ℕ
+rows_for h = min (max (h / 16) 1) 48
+
+abbrev pub blank_grid : ℕ → ℕ → Term
+blank_grid w h = record { cols = cols_for w; lines = replicate (rows_for h) (replicate (cols_for w) 32); col = 0; row = 0 }
+
+-- A terminal resized to contents w × h: a blank grid of that size takes the transcript again, so
+-- the kept text is laid out at the new width; the line editor, the transcript and the colours stay.
+abbrev pub TermResized : apps-Term → ℕ → ℕ → apps-Term → Type 0
+TermResized t w h t' =
+    (t'.editor ≡ t.editor) × (t'.log ≡ t.log)
+    × (t'.screen.grid ≡ foldl put (blank_grid w h) t.log)
+    × (t'.screen.fg ≡ t.screen.fg) × (t'.screen.bg ≡ t.screen.bg)
+
+abbrev pub TermResizedTo : apps-Term → ℕ → ℕ → apps-Prog → Type 0
+TermResizedTo t w h (Terminal t') = TermResized t w h t'
+TermResizedTo t w h (Browser _) = ⊥
 
 -- The effects of a line the editor may have finished: none, or the line for the shell.
 abbrev pub line_fx : Option (List ℕ) → List apps-Effect
@@ -29,6 +60,7 @@ TermKey t b t' fx =
     (t'.editor ≡ (edit t.editor b).0)
     × (t'.screen.grid ≡ foldl put t.screen.grid (edit t.editor b).1)
     × (t'.screen.fg ≡ t.screen.fg) × (t'.screen.bg ≡ t.screen.bg)
+    × (t'.log ≡ keep (t.log ++ (edit t.editor b).1))
     × (fx ≡ Echo (edit t.editor b).1 ∷ line_fx (edit t.editor b).2)
 
 abbrev pub TermKeyTo : apps-Term → ℕ → apps-Prog → List apps-Effect → Type 0
@@ -37,10 +69,16 @@ TermKeyTo t b (Browser _) fx = ⊥
 
 -- What an event does to the program of its window: a byte typed to a terminal as above; a click
 -- on a terminal nothing; a byte or a click on a browser (its session's number n) changes nothing
--- here and becomes an input for session n: the key, or a press at the click's point.
+-- here and becomes an input for session n: the key, or a press at the click's point. A window
+-- closed changes nothing here (the system ends the program: `main.rt`). A terminal resized is drawn
+-- again at the new size (`TermResized`); a browser resized becomes a new size for session n.
 abbrev pub ProgSteps : apps-Prog → Event → apps-Prog → List apps-Effect → Type 0
 ProgSteps (Terminal t) (Typed b) p fx = TermKeyTo t b p fx
 ProgSteps (Terminal t) (Clicked x y) p fx = (p ≡ Terminal t) × (fx ≡ [])
+ProgSteps (Terminal t) Closed p fx = (p ≡ Terminal t) × (fx ≡ [])
+ProgSteps (Browser n) Closed p fx = (p ≡ Browser n) × (fx ≡ [])
+ProgSteps (Terminal t) (Resized w h) p fx = TermResizedTo t w h p × (fx ≡ [])
+ProgSteps (Browser n) (Resized w h) p fx = (p ≡ Browser n) × (fx ≡ [ WebSize n w h ])
 ProgSteps (Browser n) (Typed b) p fx = (p ≡ Browser n) × (fx ≡ [ ToWeb n (Key b) ])
 ProgSteps (Browser n) (Clicked x y) p fx = (p ≡ Browser n) × (fx ≡ [ ToWeb n (Mouse x y true) ])
 
@@ -50,6 +88,7 @@ abbrev pub ProgFed : apps-Prog → List ℕ → apps-Prog → Type 0
 ProgFed (Terminal t) bytes (Terminal t') =
     (t'.editor ≡ t.editor) × (t'.screen.grid ≡ foldl put t.screen.grid bytes)
     × (t'.screen.fg ≡ t.screen.fg) × (t'.screen.bg ≡ t.screen.bg)
+    × (t'.log ≡ keep (t.log ++ bytes))
 ProgFed (Terminal t) bytes (Browser _) = ⊥
 ProgFed (Browser n) bytes p = p ≡ Browser n
 

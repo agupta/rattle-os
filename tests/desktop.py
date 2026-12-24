@@ -9,7 +9,11 @@ The first boot, by keyboard and mouse: the terminal (on top of the browser) runs
 desktop"`; Alt-Tab gives the browser the focus, which opens the new object by its `store:` address,
 then http://www.web.test:8092/index.doc by address, then a link on that page by a click; Alt-Tab
 back to the terminal, which is dragged by its title bar; F1 opens a second terminal, which runs `get`
-of the object; F2 opens a second browser; Alt-Tab, Alt-Tab to the first terminal, `halt`. The second
+of the object; F2 opens a second browser, which F11 maximizes and a double click on its title bar
+restores; the second terminal is resized by its corner grip (drawn again at the new size); close
+buttons then close the second browser and the second terminal (the disk synced); Alt-Tab to the
+first terminal, `halt`; its close button and the first browser's leave the desk empty, and F1 and F2
+still open a terminal and a browser. The second
 boot, on the same disk: the banner counts the object, and the browser opens it by its `store:`
 address again.
 
@@ -19,8 +23,9 @@ clock in the top bar must show a time near the dump's). The model is written her
 (system/desktop, system/desk, system/browse, system/term, system/shell, system/image): the desk is
 system/desk/demo/session.py's model, drawn below a 24-pixel bar; a terminal is gfx's text grid
 (system/gfx/demo/check.py) of 96 x 28 cells; a browser window is the browse demo's model of the
-browser (system/browse/demo/session.py, with tests/web.py's answers for its loads) drawn at 1016 x
-720 without a pointer, its status line along the bottom. The server's requests (with the
+browser (system/browse/demo/session.py, with tests/web.py's answers for its loads) drawn at its
+window's size (1016 x 720 at first, its layout kept) without a pointer, its status line along the
+bottom, its window titled with the page's first line. The server's requests (with the
 User-Agent header) are checked too.
 
 The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
@@ -96,6 +101,12 @@ class Term:
 
     def __init__(self, text):
         self.screen, self.line = text, b""
+        self.cols, self.rows = TERM_COLS, TERM_ROWS
+
+    def resize(self, w, h):
+        """Resized to contents w x h: a grid of w / 8 x h / 16 cells (1 to 128 x 48) takes the text again."""
+        self.cols, self.rows = min(max(w // 8, 1), 128), min(max(h // 16, 1), 48)
+        return Size(8 * self.cols, 16 * self.rows)
 
     def key(self, shell, b):
         if b in (10, 13):
@@ -110,10 +121,10 @@ class Term:
             self.screen += bytes([b])
 
     def picture(self):
-        g = Grid(TERM_COLS, TERM_ROWS)
+        g = Grid(self.cols, self.rows)
         for b in self.screen:
             g.put(b)
-        s = GSurface(8 * TERM_COLS, 16 * TERM_ROWS, TERM_BG)
+        s = GSurface(8 * self.cols, 16 * self.rows, TERM_BG)
         g.render(s, TERM_FG, TERM_BG)
         s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, TERM_FG)
         return s
@@ -125,6 +136,7 @@ class Browser(web.Web):
     def __init__(self, shell):
         web.Web.__init__(self)
         self.shell = shell
+        self.w, self.h = WEB_W, WEB_H              # the window's contents size
 
     def load(self, target):
         url = web.resolve(self.page.target, target)
@@ -139,10 +151,15 @@ class Browser(web.Web):
             return
         web.Web.load(self, target)
 
+    def title(self):
+        """The window's title: the page's first line (prefix and text), else its address."""
+        first = self.page.lines[0][1] + self.page.lines[0][2] if self.page.lines else b""
+        return first if first else self.page.target
+
     def window(self):
-        """The window's picture: the browser at 1016 x 720, no pointer, the status line at the bottom."""
-        p, s = self.page, bm.Surface(WEB_W, WEB_H, bm.PAGE)
-        s.fill_rect(0, 0, WEB_W, 24, bm.BAR)
+        """The window's picture: the browser at its window's size (1016 x 720 at first), no pointer, the status line at the bottom."""
+        p, s = self.page, bm.Surface(self.w, self.h, bm.PAGE)
+        s.fill_rect(0, 0, self.w, 24, bm.BAR)
         s.text(8, 4, p.target, bm.BAR_TEXT, bm.BAR)
         view = bm.Surface(bm.COLUMNS * 8, bm.ROWS * 16, bm.PAGE)
         for r in range(bm.ROWS):
@@ -157,16 +174,16 @@ class Browser(web.Web):
             _, prefix, text, _ = p.lines[p.sel]
             s.fill_rect(bm.VIEW_X, y, bm.COLUMNS * 8, 16, bm.MARK_BG)
             s.text(bm.VIEW_X, y, prefix + text, bm.MARK_FG, bm.MARK_BG)
-        s.fill_rect(0, WEB_H - 24, WEB_W, 24, bm.BAR)
-        s.text(8, WEB_H - 20, self.status(), bm.BAR_TEXT, bm.BAR)
+        s.fill_rect(0, self.h - 24, self.w, 24, bm.BAR)
+        s.text(8, self.h - 20, self.status(), bm.BAR_TEXT, bm.BAR)
         if self.mark() != "local":
             text, bg = (b"secure", web.SECURE_BG) if self.page.secure else (b"not secure", web.PLAIN_BG)
             width = 8 * len(text) + 16
-            s.fill_rect(WEB_W - width, 0, width, 24, bg)
-            s.text(WEB_W - width + 8, 4, text, web.BAR_TEXT, bg)
+            s.fill_rect(max(0, self.w - width), 0, width, 24, bg)
+            s.text(max(0, self.w - width) + 8, 4, text, web.BAR_TEXT, bg)
         if self.pending is not None:
-            s.fill_rect(0, WEB_H - 24, WEB_W, 24, web.LOAD_BG)
-            s.text(8, WEB_H - 20, b"loading " + self.pending + b"   (Esc stops)", web.BAR_TEXT, web.LOAD_BG)
+            s.fill_rect(0, self.h - 24, self.w, 24, web.LOAD_BG)
+            s.text(8, self.h - 20, b"loading " + self.pending + b"   (Esc stops)", web.BAR_TEXT, web.LOAD_BG)
         return s
 
 
@@ -179,7 +196,7 @@ class Model:
     """The desktop: the desk, the program of each window, the shell, the counts."""
 
     def __init__(self, objects):
-        self.d, self.shell = deskm.Desk(), Shell(objects)
+        self.d, self.shell = deskm.Desk(DESK_H), Shell(objects)
         self.terms, self.webs, self.sessions, self.terminals = {}, {}, 1, 0
         self.keys, self.presses, self.cycles = 0, 0, 0
         self.mx, self.my = 512, 384                      # the mouse decoder's position (screen)
@@ -200,7 +217,17 @@ class Model:
 
     def deliver(self, events):
         for wid, e in events:
-            if wid in self.terms and e[0] == "typed":
+            if e[0] == "closed":
+                self.terms.pop(wid, None)
+                self.webs.pop(wid, None)
+            elif e[0] == "resized":                 # the program draws itself at the new size
+                if wid in self.terms:
+                    self.d.find(wid).s = self.terms[wid].resize(e[1], e[2])
+                elif wid in self.webs:
+                    b = self.webs[wid][1]
+                    b.w, b.h = e[1], e[2]
+                    self.d.find(wid).s = Size(e[1], e[2])
+            elif wid in self.terms and e[0] == "typed":
                 self.terms[wid].key(self.shell, e[1])
             elif wid in self.webs:
                 b = self.webs[wid][1]
@@ -233,10 +260,14 @@ class Model:
         desk = deskm.Surface(W, DESK_H, deskm.DESK_BG)
         for w in d.wins:
             col = deskm.FOCUS if w.id == f else deskm.IDLE
+            title = self.webs[w.id][1].title() if w.id in self.webs else w.title
             desk.fill_rect(w.x, w.y, w.s.w + 4, w.s.h + 24, col)
-            desk.text(w.x + 6, w.y + 4, w.title[:(w.s.w - 8) // 8], deskm.TITLE_FG, col)
+            desk.text(w.x + 6, w.y + 4, title[:max(0, w.s.w - 28) // 8], deskm.TITLE_FG, col)
             pic = self.terms[w.id].picture() if w.id in self.terms else self.webs[w.id][1].window()
             desk.blit(pic, w.x + 2, w.y + 22)
+            desk.fill_rect(w.x + w.s.w - 6, w.y + w.s.h + 14, 10, 10, col)     # the resize grip
+            desk.fill_rect(w.x + w.s.w - 16, w.y + 4, 16, 16, deskm.CLOSE_BG)
+            desk.text(w.x + w.s.w - 12, w.y + 4, b"x", deskm.TITLE_FG, deskm.CLOSE_BG)
         desk.fill_rect(d.px, d.py, 6, 10, deskm.EDGE)
         desk.fill_rect(d.px + 1, d.py + 1, 4, 8, deskm.FILL)
         s.p[BAR_H * W:] = desk.p
@@ -296,26 +327,46 @@ def first_session():
         ("dump", "e"),
         ("keys", ["f2"], ["desktop: web 2: open about:home\n"]),
         ("dump", "f"),
-        ("keys", ["alt-tab", "alt-tab", "alt-tab"], []),
+        ("keys", ["f11"], []),                                         # maximize the second browser
+        ("dump", "f1"),
+        ("dclick-bar", 4),                                             # a double click restores it
+        ("focus", 3),
+        ("grip", 3, -200, -100),                                       # resize terminal 3 by its corner
+        ("dump", "f2"),
+        ("focus", 4),                                                  # the browser on top again
+        ("click-close", 4, ["desktop: closed browser 4\n"]),          # the second browser
+        ("click-close", 3, ["desktop: closed terminal 3 (disk synced)\n"]),
+        ("dump", "g"),
+        ("focus", 2),
         ("keys", typed("halt") + ["ret"], ["desktop: the shell ended, status 0 (disk synced)\n"]),
+        ("click-close", 2, ["desktop: closed terminal 2 (disk synced)\n"]),
+        ("click-close", 1, ["desktop: closed browser 1\n"]),
+        ("dump", "h"),                                                 # no window: the bar alone
+        ("keys", ["f1"], ["desktop: open terminal 5\n"]),
+        ("keys", typed("get " + HASH) + ["ret"], []),
+        ("keys", ["f2"], ["desktop: web 3: open about:home\n"]),
+        ("dump", "i"),
     ]
 
 
 def second_session():
     return [
-        ("dump", "g"),
+        ("dump", "a"),
         ("keys", ["alt-tab"] + ["g"] + typed("store:" + HASH) + ["ret"],
          ["desktop: web 1: page store:%s (%s) local\n" % (HASH, TEXT.decode())]),
-        ("dump", "h"),
+        ("dump", "b"),
     ]
 
 
 def apply(m, step):
     """Steps the model; returns the QMP commands of the step."""
     kind = step[0]
+    m.d.new_step()                     # steps are seconds apart: no press is left to make a double click
     if kind == "keys":
         for k in step[1]:
-            if k == "alt-tab":
+            if k == "f11":
+                m.deliver(m.d.maximize())
+            elif k == "alt-tab":
                 m.cycles += 1
                 m.d.cycle()
             elif k == "f1":
@@ -325,11 +376,33 @@ def apply(m, step):
             else:
                 m.key(key_byte(k))
         return [("keys",) + tuple(step[1])]
-    if kind in ("move", "move-to", "click-link"):
+    if kind == "focus":
+        cmds = []
+        while m.d.focus() != step[1]:
+            m.cycles += 1
+            m.d.cycle()
+            cmds.append("alt-tab")
+        return [("keys",) + tuple(cmds)] if cmds else []
+    if kind == "grip":                 # press 5 inside the frame's corner, move, release
+        w = m.d.find(step[1])
+        cmds = apply(m, ("move-to", w.x + w.s.w + 4 - 5, BAR_H + w.y + w.s.h + 24 - 5))
+        cmds += apply(m, ("press",)) + apply(m, ("move", step[2], step[3])) + apply(m, ("release",))
+        return cmds
+    if kind == "dclick-bar":           # a double click on the title bar, 40 pixels in
+        w = m.d.find(step[1])
+        cmds = apply(m, ("move-to", w.x + 40, BAR_H + w.y + 12))
+        for down in (True, False, True, False):
+            m.pointer(m.mx, m.my, down)
+        return cmds + [("dclick",)]
+    if kind in ("move", "move-to", "click-link", "click-close"):
         if kind == "move":
             dx, dy = step[1], step[2]
         elif kind == "move-to":
             dx, dy = step[1] - m.mx, step[2] - m.my
+        elif kind == "click-close":
+            w = m.d.find(step[1])                    # the middle of its close button
+            x, y = w.x + w.s.w - 8, BAR_H + w.y + 12
+            dx, dy = x - m.mx, y - m.my
         else:
             wid = [w for w, (n, _) in m.webs.items() if n == step[1]][0]
             x, y = link_point(m, wid, step[2])
@@ -341,7 +414,7 @@ def apply(m, step):
             x, y = min(max(0, x + sx), W - 1), min(max(0, y + sy), H - 1)
             m.pointer(x, y, m.d.down)
             dx, dy = dx - sx, dy - sy
-        if kind == "click-link":
+        if kind in ("click-link", "click-close"):
             m.pointer(m.mx, m.my, True)
             m.pointer(m.mx, m.my, False)
             cmds.append(("click",))
@@ -437,7 +510,7 @@ def boot(name, disk, steps, objects, net):
                 continue
             for c in apply(m, step):
                 qmp(sock, c[0], *c[1:])
-            for text in (step[-1] if step[0] in ("keys", "click-link") else []):
+            for text in (step[-1] if step[0] in ("keys", "click-link", "click-close") else []):
                 ok = ok and wait(lines, text)
             ok = ok and wait(lines, m.frame() + "\n")
             time.sleep(2)              # the network thread's pictures arrive after the frame line
