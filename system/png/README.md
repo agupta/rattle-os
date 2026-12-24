@@ -54,7 +54,8 @@ The spec is `specs/Png.antt`; each part cites the section of the PNG specificati
   to its own spec function: `header_ok`, `chunk_kind` and `chunk_step` (chunks and their order
   rules), `chunks`, `paeth`, `predict`, `recon` (a row: `specs.recon`, left to right, `Recon(x) =
   Filt(x) + predictor(a, b, c) mod 256`), `row_step`/`unfilter` (rows, the first against a row of
-  zeros), `pixel`/`px_step`/`pixels` (unpacking with the palette and tRNS).
+  zeros), `sample` and `to8` (a sample at any depth, as 8 bits), `pixel`/`px_step`/`pixels`
+  (unpacking with the palette and tRNS).
 - `decode`, clause `sized`: an image it returns has 1 ≤ width ≤ 16384, 1 ≤ height ≤ 16384,
   width × height ≤ `lim`, and exactly width × height pixels. With `to_surface`'s clause `none`
   (it gives `None` only if a side is over 16384 or the pixel count is wrong), a decoded image
