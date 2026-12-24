@@ -1,10 +1,10 @@
 # trust: authenticated TLS
 
 A `tls::Verifier` that checks the server's certificate chain with `//x509` against trust anchors
-given as DER certificates, with RSA certificate signatures (`//rsa`'s PKCS #1 v1.5 / SHA-256) and
-ECDSA certificate signatures (`//p256`'s P-256 / SHA-256), and the TLS 1.3 CertificateVerify
-signature under the leaf's key (rsa_pss_rsae_sha256 for an RSA leaf, ecdsa_secp256r1_sha256 for a
-P-256 leaf); and
+given as DER certificates, with RSA certificate signatures (`//rsa`'s PKCS #1 v1.5 with SHA-256,
+SHA-384 or SHA-512) and ECDSA certificate signatures (`//p256`'s P-256 with SHA-256 or SHA-384),
+and the TLS 1.3 CertificateVerify signature under the leaf's key (rsa_pss_rsae_sha256/384/512 for
+an RSA leaf, ecdsa_secp256r1_sha256 for a P-256 leaf); and
 `Connection`, a `tls::Client` kept together with that verifier, whose clauses say that
 application data is reported only once the server is authenticated. The crate is pure: no I/O,
 and the time is an argument.
@@ -17,11 +17,14 @@ exception (its `main` and I/O helpers are `#[unconfined]`, like `//tls/demo`'s).
 
 ```rust
 pub const RSA_PSS_RSAE_SHA256: usize = 0x0804;
+pub const RSA_PSS_RSAE_SHA384: usize = 0x0805;
+pub const RSA_PSS_RSAE_SHA512: usize = 0x0806;
 pub const ECDSA_SECP256R1_SHA256: usize = 0x0403;
 pub enum LeafKey { Rsa(RsaKey), Ec(Vec<u8>) }  // a leaf's key; Ec is 04 ‖ X ‖ Y
-pub struct SigCheck {}                       // x509::SignatureCheck: sha256WithRSAEncryption and ecdsa-with-SHA256
+pub struct SigCheck {}                       // x509::SignatureCheck: sha256/384/512WithRSAEncryption, ecdsa-with-SHA256/384 (P-256)
 pub struct RsaCheck {}                       // x509::SignatureCheck: sha256WithRSAEncryption only
-pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;
+pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;      // x509::parse_certificate each (specs.parse_chain)
+pub fn parse_anchors(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;  // x509::parse_anchor each (specs.parse_all)
 pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Certificate>>;
 pub fn cv_check(key: &Option<LeafKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool;
 pub fn cv_ok(key: &Option<RsaKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool;   // RSA only
@@ -57,6 +60,26 @@ source of randomness: `/random` on the nucleus, `/dev/urandom` on Linux.
 A chain the server sends may end with its root; a last self-issued certificate is dropped before
 checking (`kept`), since x509's `check_chain` refuses a chain that contains its anchor and a root
 sent by the server is never trusted for being sent.
+
+**Wave 7 (SHA-384), what changed in meaning.** These spec names keep their text in every clause
+that uses them, and their definitions were extended:
+- `verifies` (the hook of `SigCheck` and of `ChainOk`/`check_server`) also accepts
+  sha384WithRSAEncryption and sha512WithRSAEncryption by an RSA key (`pkcs1_with`, rsa's
+  `rsassa_pkcs1_v15_verify_with`) and ecdsa-with-SHA384 by a P-256 key (`ecdsa384_by`, p256's
+  `verify_der_sha384`). The old hook is kept as `verifies_sha256`, for comparison only.
+- `cv_by` (the CertificateVerify check, `SignedBy`, `cv_check`) accepts for an RSA key the
+  schemes 0x0805 and 0x0806 too, each with RSASSA-PSS over its own hash (`pss_by`); P-256 keys
+  are unchanged.
+- `parse_all` now names the *anchors'* parsing (`anchors_onto`, x509's `parse_anchor`), since
+  that is the name `Trust::new`'s `made`/`refused` and fetch's `Anchored` state the anchors
+  with. The server's chain is parsed by `parse_chain` (the old definition, strict
+  `parse_certificate`), and `ChainOk`, `Pending`, `SignedBy` and `check_server` say
+  `parse_chain`. The function `parse_all` keeps its behaviour (strict), and its clause now says
+  `parse_chain`; `parse_anchors` is new.
+So `Authenticated` is restated over the new algorithms by the same text, and `Trust::new` accepts
+the anchors x509's `parse_anchor` accepts (serial 0, GeneralizedTime before 2050, BER KeyUsage)
+while every certificate a server sends is still parsed strictly. `cv_ok` and `RsaCheck` are
+unchanged.
 
 ## What is proved
 
@@ -101,12 +124,12 @@ Clauses:
 | `Connection::start`, `send`, `close` | `same`, `kept` | the verifier is unchanged; the name and `received` are kept; `send` and `close` keep `Authenticated` |
 | `Connection::send` | `authenticated` | records come out only if `Authenticated` held before the call |
 | `Connection` | invariant `facts` | `tls`'s `VFacts` for `ChainOk`/`Pending`/`SignedBy`: what the client recorded as accepted was accepted by this verifier |
-| `Trust::new` | `made`, `refused` | the anchors are `parse_all` of the DER given, the time is `now`; `None` exactly when an anchor does not parse |
+| `Trust::new` | `made`, `refused` | the anchors are `parse_all` (x509's `parse_anchor` of each) of the DER given, the time is `now`; `None` exactly when an anchor does not parse |
 | `impl Verifier for Trust` | `accepted`, `signed`, `kept`, `unchanged` (the trait's clauses) | with `chain_ok = ChainOk anchors now`, `pending = Pending leaf` (the stored key is the parsed chain's `leaf_key`), `signed_by = SignedBy`, `same` = equal anchors and time |
-| `check_server` | `accepted` | `Some cs` → `parse_all chain ≡ Some cs` and `Accepted verifies (strip cs) anchors name now` |
+| `check_server` | `accepted` | `Some cs` → `parse_chain chain ≡ Some cs` and `Accepted verifies (strip cs) anchors name now` |
 | `SigCheck::verify` | (`SignatureCheck`) | `result ≡ verifies signer signed alg sig` |
 | `RsaCheck::verify` | (`SignatureCheck`) | `result ≡ rsa_verifies signer signed alg sig` (sha256WithRSAEncryption only) |
-| `parse_all`, `kept`, `leaf_key`, `cv_check`, `cv_ok`, `pkcs1_by`, `ecdsa_by` | | equal their specs; `kept` also `within` (≤ length) |
+| `parse_all`, `parse_anchors`, `kept`, `leaf_key`, `cv_check`, `cv_ok`, `pss_by`, `pkcs1_by`, `pkcs1_with`, `ecdsa_by`, `ecdsa384_by` | | equal their specs; `kept` also `within` (≤ length) |
 
 `Authenticated` is proved through `tls`'s generic clauses (`facts`, `stays`, `checked` on
 `handshake_ok`, and the `auth_ok` invariant; see `system/tls/README.md`): the theorem rests on
@@ -135,6 +158,10 @@ then the code was restored.
 | `certificates` does not store the leaf key | `impl-Verifier-for-Trust-certificates` (`accepted`) |
 | `certificates` stores the key of a different certificate | `impl-Verifier-for-Trust-certificates` |
 | `Trust`'s ghost `chain_ok` defined as `⊤` | `Connection::step` (`facts` and `data_authenticated`) |
+| `SigCheck::verify` checks sha384WithRSAEncryption with SHA-512 | `impl-SignatureCheck-for-SigCheck-verify` |
+| `pss_by` verifies 0x0805 with SHA-512 | `pss_by` |
+| `parse_anchors` uses `parse_certificate` | `parse_anchors` |
+| `ecdsa384_by` checks with `verify_der` (SHA-256) | `ecdsa384_by` |
 | tls: chain recorded even when the verifier says no | tls `on_message` `facts` |
 | tls: CertificateVerify accepted even when the verifier says no | tls `on_message` `facts` |
 | tls: CertificateVerify content over the message, not the transcript | tls `on_message` (`auth_ok`) |
@@ -150,20 +177,27 @@ then the code was restored.
 - `times`: `x509_time` at 1970, 2000-02-29 (both ends), 1972-03-01, 2001, 2009, 2025/2027, 2038,
   2100 (not a leap year), the last second of 9999 and saturation after it. `x509_time` is not
   proved against a calendar.
-- `anchors`: `Trust::new` with one, two and no anchors; truncated and garbage anchors refused.
+- `anchors`: `Trust::new` with one, two and no anchors; truncated and garbage anchors refused;
+  the root re-signed with serial number 0 (`LAXROOT`) accepted as an anchor and refused by
+  `parse_all`, the ordinary chain accepted under it, and refused when it is sent along (the
+  chain is parsed strictly).
 - `chains`: a good chain (exact name and a wildcard), the root sent along, wrong hosts, validity
   bounds at both ends, an expired leaf, an unknown root with the same names (with and without its
-  root sent), cross-signed mixes, a flipped signature, sha384WithRSAEncryption refused, a P-256
+  root sent), cross-signed mixes, a flipped signature, sha384WithRSAEncryption and sha512WithRSAEncryption
+  leaves and an all-SHA-384 intermediate accepted (and refused for the wrong name or root), a P-256
   leaf under RSA CAs (chain accepted), a missing intermediate, only the root, empty, garbage,
   wrong order, no anchors.
 - `certificate_verify`: no key before a chain; the right PSS signature; another key's, a PKCS #1
-  v1.5 signature, schemes 0x0401/0x0805/0x0809, other content and a flipped byte refused; for a
+  v1.5 signature, schemes 0x0401/0x0805/0x0809, other content and a flipped byte refused;
+  rsa_pss_rsae_sha384 and _sha512 signatures accepted each under its own scheme only, refused
+  for other content, a flipped byte and scheme 0x0601; for a
   P-256 leaf under RSA CAs its ECDSA signature accepted and RSA ones refused; for an RSA leaf the
   ECDSA scheme refused; a refused chain keeps the previous key.
 - `ecdsa_chains`: an all-P-256 chain (root, intermediate, leaf) with and without the root sent,
   wrong host, not yet valid, the RSA root as anchor, missing intermediate, an unknown P-256 root
   with the same name (and the right intermediate key under it), a flipped ECDSA signature byte,
-  ecdsa-with-SHA384 refused, a P-384 leaf key (chain accepted), a P-384 intermediate (its
+  ecdsa-with-SHA384 by the P-256 intermediate accepted (and refused under the other
+  intermediate), a P-384 leaf key (chain accepted), a P-384 intermediate (its
   signature refused), mixed chains (a P-256 intermediate under the RSA root signing an RSA leaf,
   accepted; under the wrong anchor, refused; an RSA leaf whose names chain to it but signed by
   another key, refused).
@@ -176,7 +210,7 @@ then the code was restored.
 time from `CLOCK_REALTIME`; randomness from `/dev/urandom`) bridged by `demo/bridge.py` to
 `openssl s_server -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups X25519 -rev` with RSA
 certificates the script makes on the spot (root, intermediate, leaves). The client trusts only the
-root. All 18 cases pass (OpenSSL 3.5):
+root. All 23 cases pass (OpenSSL 3.5):
 
 1. good chain: authenticated, a line sent, the reversed line received, close;
 2. the same with the server's bytes 7 at a time;
@@ -202,7 +236,15 @@ root. All 18 cases pass (OpenSSL 3.5):
     decrypt_error, no connection;
 17. control for 16, signed again with the leaf's own key: authenticated;
 18. an RSA leaf's CertificateVerify replaced by an ecdsa_secp256r1_sha256 signature by a P-256
-    key (scheme and key kind do not match): decrypt_error, no connection.
+    key (scheme and key kind do not match): decrypt_error, no connection;
+19. an RSA chain all signed with sha384WithRSAEncryption, the server forced to
+    rsa_pss_rsae_sha384 (`-sigalgs`): authenticated, data both ways;
+20. the same with SHA-512 and rsa_pss_rsae_sha512: authenticated;
+21. a P-256 chain signed with ecdsa-with-SHA384: authenticated;
+22. the SHA-384 chain's CertificateVerify signed again (rsa_pss_rsae_sha384) by another RSA key,
+    the Finished recomputed: decrypt_error, no connection;
+23. the root again with serial number 0 (`openssl x509 -set_serial 0`) as the only anchor, the
+    ordinary chain: authenticated.
 
 `openssl s_server` refuses a key that does not match its certificate, hence the rewriting bridge.
 Usage: `tools/rbuild fetch //trust/demo:demo DEMO; system/trust/demo/interop.sh DEMO WORKDIR [PORT]`.

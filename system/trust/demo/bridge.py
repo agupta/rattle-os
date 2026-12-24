@@ -90,8 +90,11 @@ def rewrite_flight(recs, client_hello):
                 sig = signer.sign(signed, ec.ECDSA(hashes.SHA256()))
                 scheme = 0x0403
             else:
-                sig = signer.sign(signed, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
-                scheme = 0x0804
+                # with the scheme the server chose, if it is one of the rsa_pss_rsae ones
+                scheme = content[4] << 8 | content[5]
+                h = {0x0805: hashes.SHA384(), 0x0806: hashes.SHA512()}.get(scheme, hashes.SHA256())
+                scheme = {0x0805: 0x0805, 0x0806: 0x0806}.get(scheme, 0x0804)
+                sig = signer.sign(signed, padding.PSS(mgf=padding.MGF1(h), salt_length=h.digest_size), h)
             body = scheme.to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
             content[4:] = body
             content[1:4] = len(body).to_bytes(3, "big")    # an ECDSA signature's length varies
