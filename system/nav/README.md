@@ -49,6 +49,7 @@ impl Session {
     pub fn input(&mut self, input: browse::Input, store: &Store) -> Outcome    // redraw, quit, dropped load
     pub fn begin(&mut self, asked: Vec<u8>, store: &Store) -> Option<Loading>  // returns the load given up
     pub fn cancel(&mut self) -> Option<Loading>
+    pub fn resize(&mut self, columns: usize, rows: usize)       // browse's Browser::resize (wave 9)
     pub fn fetch_step(&mut self, stack: &mut Stack, ev: fetch::Event,
                       frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> Progress  // Idle, Working, Shown, Failed
 }
@@ -174,7 +175,8 @@ established" for what that leaves out).
   `Shown` and the browser was waiting for `l.asked`, there are the fetch's state `c` after the
   step and a response `r` such that
   - `c`'s anchors and time are the load's (so, by `begin`, the session's when the load began);
-  - the page shown is `browse`'s `fresh c.fetch.url (shown_for c.fetch.url r)`, the page before
+  - the page shown is `browse`'s `fresh_in b c.fetch.url (shown_for c.fetch.url r)` (laid out at
+    the browser `b`'s columns and rows; `fresh` at 126 × 44), the page before
     goes on the history, and nothing is pending;
   - the mark is `c`'s transport: `secure ≡ true` exactly when it is `Tls`;
   - if the mark is secure, `fetch`'s **`SecureDone c r`**: the TLS session on the connection
@@ -195,8 +197,8 @@ established" for what that leaves out).
   the load goes on for the same target and address, with the same anchors and time; otherwise no
   load is under way.
 - **`fetch_step`, `done`** (`ShowsDone`, plain steps): if `g` returns `Done r` and the browser was
-  waiting for `l.asked`, then the page shown is exactly `browse`'s `fresh g.url (shown_for g.url
-  r)`. With `fetch`'s `answer` clause (r is `wire`'s `parse_http` of exactly the bytes the
+  waiting for `l.asked`, then the page shown is exactly `browse`'s `fresh_in b g.url (shown_for
+  g.url r)` for the browser `b` before the step. With `fetch`'s `answer` clause (r is `wire`'s `parse_http` of exactly the bytes the
   connection delivered, in order), this is **the page shown for an `http:` target is `render` of
   exactly the body `fetch` returned for it**. That the "Not authenticated" check does not fire on
   a plain step is the lemma `plain-done` (`lemmas/Url.antt`): from `Secure`'s invariant
@@ -210,7 +212,8 @@ established" for what that leaves out).
     exactly `html`'s document of the body at `u` (under the `HTTP 404` heading if the status is
     not 2xx). From doc's `parse-print` round trip and `html`'s `document-normal` (lemma
     `shown-html`; the heading is one line, `status-one`);
-  - the page's lines are `layout view_columns` of that document, and its target is `u`;
+  - the page's lines are `layout b.columns` of that document (the browser's columns before the
+    step; 126 for a browser made by `Browser::new`), and its target is `u`;
   - `Each (LinkFrom u (tokenize r.body)) (parse b'.page.bytes)`: every link line's target is
     `html`'s `link_target u h` for an `href` value `h` of an `a` start tag of the body;
   - on a 2xx status, `doc_words (parse b'.page.bytes) ≡ hwords (visible (tokenize r.body))`.
@@ -226,6 +229,14 @@ established" for what that leaves out).
   `g` decided, in order (`fetch`'s `Ran`). With no load, the stack is not stepped at all. The
   program's `/net` contract rests on this clause.
 - **`cancel`**: no load under way, and the browser waits for nothing (`pending ≡ None`).
+- **`resize`** (wave 9): `browser ≡ browse`'s `resize self.old.browser columns rows` (`browse`'s
+  `top` and `selection` clauses say what that keeps), and the load under way, the parameters,
+  anchors, time, mark and marks are unchanged (`kept`).
+
+Restated in wave 9: `ShowsResponse`, `ShowsDone` and `ShowsHtml` say `fresh_in b` / `layout
+b.columns` instead of `fresh` / `layout view_columns`, since the browser now has a size; for a
+browser of 126 × 44 (`Browser::new`) they say the same as before. Mutation check: `Session::resize`
+passing the rows as columns and the columns as rows: its `browser` clause fails.
 
 What `browse` adds for this (additions only; every earlier clause stays): `Browser::arrive`
 (`value` against `specs.arrive`; `arrived`: the answer for the pending target shows `fresh shown

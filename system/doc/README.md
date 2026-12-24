@@ -54,6 +54,8 @@ for every document `parse` can give.
 | `v.draw(&mut Surface)` | Text row `k` is the 16-pixel band from `y = 16k`, filled with the style's background, with prefix + text drawn from `x = 0` in the style's colour; rows past the last line are empty bands. Points below the `rows` rows keep their pixel. |
 | `v.hit(x, y) -> Option<usize>` | The index of the link line under the point, if the point is on its prefix + text. |
 | `v.target_at(x, y) -> Option<Vec<u8>>` | That line's target. |
+| `block_of(&[Line], i) -> usize` | The block line `i` is in: the number of `Gap` lines before it (wave 9). |
+| `block_start(&[Line], k) -> usize` | The first line of block `k`: 0 for block 0, else the line after the `k`-th `Gap` line (the number of lines if there are fewer gaps). |
 
 Differences from the interface in `docs/STAGE5.md`: `hit` returns the line's index (and
 `target_at` a copy of its target) instead of `Option<&Link>`: lines, not blocks, are what is on the
@@ -91,13 +93,23 @@ The specs are in `specs/` (`Format.antt`, `Layout.antt`, `Scroll.antt`) and the 
   through `band_px` (helper lemmas `band-split`, `text-off-band`, `row-step`, `draw-step` in
   `lemmas/View.antt`); `hit` and `target_at` equal `specs.hit` and `specs.target_at`
   (`hit-yes`, `hit-not-link`, `hit-past-text`, `hit-bound`).
+- **Blocks of lines** (wave 9; `specs/Place.antt`, `lemmas/Place.antt`): `block_of` and
+  `block_start` equal `specs.block_of` (`gaps (take i ls)`) and `specs.block_start`. Lemmas:
+  `layout-gaps` (a layout has exactly one `Gap` line per block: `gaps (layout c d) ≡ length d`, so
+  block k of a document is block k of its layout at any width); `block_start-block` (for
+  `k ≤ gaps ls`, the line `block_start ls k` is in block k); `block_start-starts` (that line starts
+  a block: it is line 0 or follows a `Gap` line, `StartsBlock`); `block_of-mono` (block numbers
+  never decrease down the lines). `browse` uses them to keep a page's place when it is laid out at
+  a new width.
 
 Mutation checks (each made the build fail, then was undone): a paragraph printed without its
 blank line (round trip), wrapping that allows a line one byte too long (fits), wrapping that drops
 the space between words (blocks), lines that drop their text (blocks), text drawn 8 pixels to the
 right (draw pixels), `hit` accepting the column just past the text, `scroll_down` clamped wrongly,
 `flush` not resetting the mode, a link split at the second space, `starts` comparing one byte
-short, and a `flush` that adds an empty paragraph (`parse-normal`).
+short, and a `flush` that adds an empty paragraph (`parse-normal`). Wave 9: `block_start`'s loop
+stepping its line index by 2 (its loop invariant fails), and `StartsBlock` asking for a line after
+a non-gap line (lemma `block_start-starts` fails).
 
 ## What is only tested
 
