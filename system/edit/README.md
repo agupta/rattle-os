@@ -44,6 +44,7 @@ surface (`0x88c0d0`) holds the name and ` [+]` if the text changed, in `0x2e3440
 | `Editor::new(name, bytes, rows, cols)` | `≡ specs.opened name bytes rows cols` |
 | `e.step(key) -> Option<(Vec<u8>, Vec<u8>)>` | `state`: `e' ≡ specs.step e key`; `save`: `result ≡ specs.save_of e key` (`Some (name, text)` for Save, else `None`) |
 | `e.saved()` | `e' ≡ record e { modified = false }` |
+| `e.resize(rows, cols)` (wave 10, for desktop windows) | `e' ≡ specs.resized e rows cols`: rows and columns clamped as `opened` does, then `scroll` (top and left follow the cursor) |
 | `e.text()`, `name()`, `modified()`, `cursor()` | the model's fields |
 | `e.view()` | `(top, left, rows, cols)`; `shown`: `specs.visible e ≡ true` |
 | `e.draw(&mut s)` | `size` kept; `pixels`: every point of `s` is `specs.edit_px e s.width px py` |
@@ -93,9 +94,10 @@ and writes to `/fb` only the pixel rows that changed.
 
 **Where the root is.** The store's own root (its last `set-root` record, which the journal recovers
 at boot) is the hash of a directory object (`names`' encoding), which binds `notes.txt` to the hash
-of the file's bytes (`specs.open_file` in `demo/specs/Save.antt`). There is no other slot.
+of the file's bytes (`specs.open_file`, now in `image/specs/Files.antt`). There is no other slot.
 
-**A save** is three commands through the journal, in order (`save` in `demo/src/main.rt`, using the
+**A save** is three commands through the journal, in order (`save`, moved in wave 10 from
+`demo/src/main.rt` to `image::files` so the desktop's editor windows share it, using the
 `Shell::command` added to `image`): `put` the text; `put` the directory with the name bound to the
 text's hash; `set-root` to the new directory's hash. Each is one append with `image`'s two-write
 commit; only the third changes the root.
@@ -112,7 +114,7 @@ What is proved about it:
   from any disk that holds the journal (`OnDisk`), the command's calls lead to a disk that holds
   the store after (or, after a failed commit with status 3, the command's next state). With
   `image`'s `on_disk-recovers`, a boot recovers exactly that store.
-- In `demo/proofs/Save.antt`: `save-root` (after the save the root is the new directory's hash);
+- In `image/proofs/Files.antt` (moved from `demo/proofs/Save.antt`, unchanged): `save-root` (after the save the root is the new directory's hash);
   `open-save`: `open_file (save_store s name text d) name ≡ Some text`, for a valid directory and
   name, given that no other stored object has the text's or the new directory's hash (`NoClash`,
   stated as a hypothesis: the hash is assumed collision-free, not proved so); `open-put`: a `put`
@@ -123,9 +125,12 @@ What is proved about it:
 
 So: after a successful save the journal's store, which is what the disk holds and what a boot
 recovers, opens the new text; after a crash, a boot finds the old root and old text or the new.
-That chain is composed in this README, not as one theorem: each `Shell::command` call's disk clause
-needs the disk's length to equal the journal's size, which is not carried from one call to the
-next, so the three disk clauses are not joined into one statement about the save's calls.
+The store-level part of that chain is one theorem since wave 10, `image`'s `save-chain`: the four
+stores a boot can find (before, after each `put`, after the save) keep the root and open every
+old file as before, or (the last) have the new root and open the new text. The disk-level part is
+not: each `Shell::command` call's disk clause needs the disk's length to equal the journal's size,
+which is not carried from one call to the next, so the three disk clauses are not joined into one
+statement about the save's calls.
 
 `tests/editdemo.sh` (in `make test`): three boots on one disk. 1: a new file, `hello`, Enter,
 `world`, Ctrl-S; 2: the saved file shown, changed and saved again; then the host tears the log's

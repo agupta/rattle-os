@@ -826,3 +826,24 @@ From `image` on the display:
   nothing for extended codes, so the caller can test the second byte itself. Log a line on such an
   action: a step that changes only the picture leaves the frame line as it was, and the test would
   not wait.
+- **Split a loop body into small functions with exact clauses** (wave 10): a `while` whose body
+  pushes a separator, a marker, a name and a number produced goals the tactic could not close with
+  the invariant `out ≡ pieces f k`; moving the body into `piece(f, k)` (`ensures result ≡ specs.piece
+  f.now k`, defined so that `pieces f (suc k) = pieces f k ++ piece f k`) let the tactic prove the
+  loop, and left one small proof (`piece-at`): read the element with `rw known.deref.ensures.value
+  at known.element-value.is`, then `get_elem?-eq-get_or l d (at_bound l i g)` turns `get_elem? … ≡
+  Some v` into `get_or l i d ≡ v`. Define such specs by index recursion with `get_or`, not by
+  `take`/`map`.
+- **`#[total]` without a contract makes every bounds goal yours:** a `#[total]` parser with
+  `split_at` and `text[n - 1]` left goals (`split_at-requires`, `in_bounds`) "that proofs/ doesn't
+  answer" that the same code without `#[total]` proves by default; and a `#[total]` function may not
+  call a non-total one. Drop `#[total]` from helpers that need no termination claim.
+- **A loop invariant for a helper with a `while`:** `abbrev pub NAME {𝓁} : NAME-given {𝓁, _}` with
+  `loop-i = λ now. now.i ≤ length now.args.bytes.now` in `proofs/Invariants.antt`, `NAME-given`
+  imported from `Rattle.CRATE.crate.given`.
+- **QMP chords:** `tests/qmp.py keys SOCK ctrl-s` presses ctrl then s and releases both; the
+  keyboard thread must track Ctrl itself (0x1d / 0x9d) and suppress the typed byte while it is
+  down. `delete`, `up`, `down` are E0-prefixed (0x53, 0x48, 0x50).
+- **Reusing another demo's Python model at another size:** a model module whose picture reads
+  module globals (`W`, `H`, `ROWS`, `COLS`) can be loaded with `importlib` and those globals set
+  once (`edm.W, edm.H, … = 640, 448, …`) when every window of that kind has the same size.
