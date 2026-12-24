@@ -727,3 +727,40 @@ From `image` on the display:
   on a `Tick` input from the caller's clock and forget it after two; a press on the same window's
   bar while it is remembered is the double click. The model in a QMP test resets it at every step
   (steps are seconds apart), and `tests/qmp.py dclick` sends the two clicks 50 ms apart.
+
+## Notes from wave 9 (relayout: pages at a window's width; terminal scrollback)
+
+- **Making a constant a parameter without weakening:** keep the old constructor and spec function
+  as the special case (`new = new_at 126 44`, `fresh t b = fresh_at view_columns view_rows t b`),
+  restate a clause with the general function of the struct's own fields (`fresh_in self.old`), and
+  add a struct invariant tying the parts together (`sized: page.columns ≡ columns`). A lemma such as
+  `fit-same` (fitting a page to the size it has is the identity) then shows the old statements are
+  the general ones at the old size.
+- **A lazily refitted history:** when only the page shown is relaid on a resize, a page coming back
+  from the history must be fitted on the way (`back` shows `fit columns rows p`); a lemma that went
+  through `back` (`follow-then-back`) needs the premise that the page shown already has the
+  browser's size, which the struct invariant gives for every reachable state.
+- **Module names clash with predicates:** a spec module named `Blocks` next to a `Blocks`
+  predicate imported by the same `Lib.antt` is rejected; pick another module name (`Place`).
+- **Wrapping a verified type instead of changing it:** to add state that changes on some of a
+  type's internal events (lines scrolled off a `Screen`), a second type that drives it one public
+  step at a time (`Screen::feed_byte`) and reads what it needs through public readers
+  (`TextGrid::line`, `Screen::size` exposing invariant bounds as a clause) leaves every existing
+  proof of the first type untouched. State the pair as a fold: `(grid, lines) ≡ foldl record_step
+  (grid0, lines0) bytes`; the loop invariant is that fold's equation and the tactic proves it.
+- **Overflow in `r0 + 1 >= rows`:** a cursor read through a reader has no bound in the caller; write
+  `r0 >= rows - 1` with `0 < rows` known (from a reader's `bounds` clause) and the goal vanishes,
+  while `grind` still matches it to the spec's `not (ltb (row + 1) rows)`.
+- **Copying a `Vec<u8>` with a usable clause:** `as_slice().to_vec()` gives `to_vec_gives`
+  (`AreClones`), which is awkward; `let mut v = Vec::new(); v.extend_from_bytes(s)` gives
+  `v ≡ s.now` directly.
+- **`[x] ++ l` and associativity:** `transcript (h ++ [x]) t` prints as `h ++ x ∷ [] ++ …` and is
+  `(h ++ [x]) ++ …`, not `h ++ ([x] ++ …)`; state the chain in a `let` with the exact shape and use
+  `append_assoc` explicitly rather than hoping `rw` finds it.
+- **A slice argument in a loop:** in loop invariants an argument `lines: &[T]` is
+  `now.args.lines.now`, but in a loop *measure* references stand for their value: write
+  `length now.args.lines`.
+- **QMP keys for the model:** `pgup` / `pgdn` send 0xE0 0x49 / 0xE0 0x51; `term::Keymap` gives
+  nothing for extended codes, so the caller can test the second byte itself. Log a line on such an
+  action: a step that changes only the picture leaves the frame line as it was, and the test would
+  not wait.

@@ -12,7 +12,8 @@ back to the terminal, which is dragged by its title bar; F1 opens a second termi
 of the object; F2 opens a second browser, which F11 maximizes and a double click on its title bar
 restores; the second terminal is resized by its corner grip (drawn again at the new size); the
 second browser is made narrower by its grip (its page laid out again), scrolled, a link selected,
-and made narrower again (the top line's block kept on top); close
+and made narrower again (the top line's block kept on top); later the first terminal is made
+small by its grip, so lines scroll off, and PageUp shows them (term's History); close
 buttons then close the second browser and the second terminal (the disk synced); Alt-Tab to the
 first terminal, `halt`; its close button and the first browser's leave the desk empty, and F1 and F2
 still open a terminal and a browser. The second
@@ -99,18 +100,42 @@ class Shell:
 
 
 class Term:
-    """A terminal: its line editor and the bytes on its screen."""
+    """A terminal: its line editor, the bytes on its screen, and how far back its view is (term's
+    `History`: the lines scrolled off the grid, at most 1000)."""
 
     def __init__(self, text):
         self.screen, self.line = text, b""
         self.cols, self.rows = TERM_COLS, TERM_ROWS
+        self.offset = 0
 
     def resize(self, w, h):
-        """Resized to contents w x h: a grid of w / 8 x h / 16 cells (1 to 128 x 48) takes the text again."""
+        """Resized to contents w x h: a grid of w / 8 x h / 16 cells (1 to 128 x 48) takes the text
+        again, and so does a new history, its view at the bottom."""
         self.cols, self.rows = min(max(w // 8, 1), 128), min(max(h // 16, 1), 48)
+        self.offset = 0
         return Size(8 * self.cols, 16 * self.rows)
 
+    def grid(self):
+        """The grid after the text, and the history: each line that scrolls off the top, after the
+        byte that scrolls it is written (term's `saved`, `top_line`), the last 1000."""
+        g, hist = Grid(self.cols, self.rows), []
+        for b in self.screen:
+            last = g.row + 1 >= len(g.lines)
+            if last and (b == 10 or (32 <= b <= 126 and g.col + 1 >= g.cols)):
+                top = list(g.lines[0])
+                if b != 10 and g.row == 0:
+                    top[g.col] = b
+                hist = (hist + [top])[-1000:]
+            g.put(b)
+        return g, hist
+
+    def page(self, up):
+        """PageUp / PageDown: the view goes the grid's rows back (at most to the oldest line) or forward."""
+        n = len(self.grid()[1])
+        self.offset = min(self.offset + self.rows, n) if up else max(self.offset - self.rows, 0)
+
     def key(self, shell, b):
+        self.offset = 0
         if b in (10, 13):
             self.screen += b"\r\n" + crlf(shell.run(self.line))
             self.line = b""
@@ -123,12 +148,17 @@ class Term:
             self.screen += bytes([b])
 
     def picture(self):
-        g = Grid(self.cols, self.rows)
-        for b in self.screen:
-            g.put(b)
+        """At the bottom the grid and its cursor; k lines back the transcript's lines k back, no cursor."""
+        g, hist = self.grid()
         s = GSurface(8 * self.cols, 16 * self.rows, TERM_BG)
-        g.render(s, TERM_FG, TERM_BG)
-        s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, TERM_FG)
+        if self.offset == 0:
+            g.render(s, TERM_FG, TERM_BG)
+            s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, TERM_FG)
+        else:
+            view = Grid(self.cols, self.rows)
+            start = len(hist) - self.offset
+            view.lines = (hist + g.lines)[start:start + self.rows]
+            view.render(s, TERM_FG, TERM_BG)
         return s
 
 
@@ -368,7 +398,12 @@ def first_session():
         ("click-close", 3, ["desktop: closed terminal 3 (disk synced)\n"]),
         ("dump", "g"),
         ("focus", 2),
-        ("keys", typed("halt") + ["ret"], ["desktop: the shell ended, status 0 (disk synced)\n"]),
+        ("grip", 2, -600, -350),                                       # the first terminal made small: lines scroll off
+        ("keys", ["pgup"], []),                                        # its view goes back to them
+        ("dump", "g1"),
+        ("keys", ["pgdn"], []),                                        # and to the bottom again
+        ("keys", ["pgup"], []),
+        ("keys", typed("halt") + ["ret"], ["desktop: the shell ended, status 0 (disk synced)\n"]),  # a key: the bottom
         ("click-close", 2, ["desktop: closed terminal 2 (disk synced)\n"]),
         ("click-close", 1, ["desktop: closed browser 1\n"]),
         ("dump", "h"),                                                 # no window: the bar alone
@@ -403,6 +438,11 @@ def apply(m, step):
                 m.open_terminal(b"")
             elif k == "f2":
                 m.open_browser()
+            elif k in ("pgup", "pgdn"):
+                f = m.d.focus()
+                if f in m.terms:
+                    m.terms[f].page(k == "pgup")
+                    m.laid.append("desktop: terminal %d view %d lines back\n" % (f, m.terms[f].offset))
             else:
                 m.key(key_byte(k))
         return [("keys",) + tuple(step[1])]

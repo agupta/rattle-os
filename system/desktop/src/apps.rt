@@ -8,7 +8,7 @@ use desk::{Desk, Event};
 use gfx::Surface;
 use shell::LineEditor;
 use std::mem;
-use term::Screen;
+use term::{History, Screen};
 
 ghost { from native.List use get_elem?, set };
 ghost { use Rattle.desk.specs as desk };
@@ -20,6 +20,8 @@ pub struct Term {
     pub screen: Screen,
     /// The text put on the screen (`specs.keep`): what a resize draws again.
     pub log: Vec<u8>,
+    /// The lines scrolled off the screen, and how far back the view is (PageUp, PageDown).
+    pub history: History,
 }
 
 /// The longest transcript kept (`specs.log_max`); it is cut back to this once it passes twice it.
@@ -44,8 +46,9 @@ fn term_resized(t: Term, w: usize, h: usize) -> Term
 {
     let (fg, bg) = t.screen.colors();
     let mut screen = Screen::new(w / 8, h / 16, fg, bg);
-    screen.feed(t.log.as_slice());
-    Term { editor: t.editor, screen, log: t.log }
+    let mut history = History::new();
+    history.feed(&mut screen, t.log.as_slice());
+    Term { editor: t.editor, screen, log: t.log, history }
 }
 
 /// What runs in a window.
@@ -108,7 +111,8 @@ fn term_key(t: Term, b: u8) -> (Term, Vec<Effect>)
     let mut t = t;
     let mut echo = Vec::new();
     let line = t.editor.feed(b, &mut echo);
-    t.screen.feed(echo.as_slice());
+    t.history.to_bottom();
+    t.history.feed(&mut t.screen, echo.as_slice());
     t.log = logged(mem::replace(&mut t.log, Vec::new()), echo.as_slice());
     let mut fx = Vec::new();
     fx.push(Effect::Echo(echo));
@@ -167,12 +171,51 @@ fn feed_prog(p: Prog, bytes: &[u8]) -> Prog
     match p {
         Prog::Terminal(t) => {
             let mut t = t;
-            t.screen.feed(bytes);
+            t.history.feed(&mut t.screen, bytes);
             t.log = logged(mem::replace(&mut t.log, Vec::new()), bytes);
             Prog::Terminal(t)
         }
         Prog::Browser(n) => Prog::Browser(n),
     }
+}
+
+/// PageUp (`up`) or PageDown on a program (`specs.ProgPaged`): a terminal's view goes a screenful
+/// back or forward.
+fn page_prog(p: Prog, up: bool) -> Prog
+    ensures { specs.ProgPaged p up result }
+{
+    match p {
+        Prog::Terminal(t) => {
+            let mut t = t;
+            let rows = t.screen.grid().rows();
+            if up {
+                t.history.page_up(rows);
+            } else {
+                t.history.page_down(rows);
+            }
+            Prog::Terminal(t)
+        }
+        Prog::Browser(n) => Prog::Browser(n),
+    }
+}
+
+/// An entry paged; its id stays.
+fn page_entry(e: &mut Entry, up: bool)
+    ensures { (e.new.id ≡ e.old.id) × specs.ProgPaged e.old.prog up e.new.prog }
+{
+    let prog = mem::replace(&mut e.prog, Prog::Browser(0));
+    e.prog = page_prog(prog, up);
+}
+
+/// The entry at `i` paged.
+fn page_at(entries: &mut Vec<Entry>, i: usize, up: bool)
+    requires { i < length entries.old }
+    ensures {
+        (e : _) × (e' : _) × (get_elem? entries.old i ≡ Some e) × (entries.new ≡ set entries.old i e')
+          × (e'.id ≡ e.id) × specs.ProgPaged e.prog up e'.prog
+    }
+{
+    page_entry(&mut entries[i], up);
 }
 
 /// An entry's program stepped by the event; its id stays.
@@ -252,6 +295,29 @@ impl Apps {
         match find(&self.entries, id) {
             None => {}
             Some(i) => feed_at(&mut self.entries, i, bytes),
+        }
+    }
+
+    /// PageUp (`up`) or PageDown to window `id`: a terminal's view goes its grid's rows back or
+    /// forward (`specs.Paged`); only that window's program may change.
+    pub fn page(&mut self, id: usize, up: bool)
+        ensures only { specs.OnlyAt self.old.entries self.new.entries id }
+        ensures paged { specs.Paged self.old.entries self.new.entries id up }
+    {
+        match find(&self.entries, id) {
+            None => {}
+            Some(i) => page_at(&mut self.entries, i, up),
+        }
+    }
+
+    /// How far back window `id`'s terminal view is, if it is a terminal.
+    pub fn offset(&self, id: usize) -> Option<usize> {
+        match find(&self.entries, id) {
+            None => None,
+            Some(i) => match &self.entries[i].prog {
+                Prog::Terminal(t) => Some(t.history.offset()),
+                Prog::Browser(_) => None,
+            },
         }
     }
 
@@ -353,7 +419,7 @@ fn term_picture(t: &Term) -> Option<Surface>
     match Surface::new(8 * g.cols(), 16 * g.rows(), 0) {
         Some(s) => {
             let mut s = s;
-            t.screen.draw(&mut s);
+            t.history.draw(&t.screen, &mut s);
             Some(s)
         }
         None => None,
