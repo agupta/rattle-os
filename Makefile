@@ -118,7 +118,7 @@ build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net s
 test: build/fetch.elf
 # The browser on the network (system/browse/web): /fb, /kbd, /mouse, /net and /disk.
 # `make run INIT=build/web.elf SCREEN=gtk` to use it by hand; tests/web.py drives it over QMP.
-build/web.elf: $(shell find system/browse system/nav system/html system/fetch system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp -type f)
+build/web.elf: $(shell find system/browse system/nav system/html system/fetch system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp system/trust system/tls system/x509 system/rsa system/p256 system/crypto system/roots -type f)
 	mkdir -p build
 	timeout 1800 tools/rbuild build //browse/... //nav/...
 	timeout 300 tools/rbuild fetch //browse/web:web $@
