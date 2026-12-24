@@ -666,3 +666,50 @@ Several worktrees run QEMU tests on one small machine; they collide on fixed hos
 - Update `docs/AGENT_RULES.md`: the lock replaces "check pgrep first".
 - You own `tests/`, `Makefile`, the rig scripts under `system/*/demo/*.py|*.sh`; no `.rt`/`.antt`
   changes, no nucleus changes.
+
+# Stage 5, wave 11 interfaces
+
+## text: the world's letters and styled pages (crates `system/gfx`, `system/doc`, `system/html`, `system/browse`, `system/nav`, `system/edit`, branch `text`)
+
+Pages are shown as ASCII with one style per line kind. Real pages need more.
+- UTF-8 through the pipeline: `html` keeps UTF-8 (the `ascii` folding stays as a function but
+  is no longer applied by `page`); `doc` text is UTF-8 with layout counted in characters
+  (code points; combining marks and wide characters may count as one cell each: say so), wrap
+  theorems restated over character cells; a decoder `utf8::decode` proved against the RFC 3629
+  definition (shortest form, no surrogates, ≤ U+10FFFF; invalid bytes become U+FFFD one per
+  maximal invalid prefix or per byte: choose and specify).
+- Glyphs: extend gfx's 8×16 font to Latin-1, Latin Extended-A, general punctuation (dashes,
+  quotes, ellipsis, bullet), arrows and box drawing at least; generate from a freely licensed
+  bitmap font already on the host if one is installed (record source and licence in the README;
+  do not download anything), else draw by composition (base letter + accent) with a script;
+  missing glyphs draw the box. `glyph(cp)` spec: the table.
+- Inline styles in `doc`: spans within a line carry bold, italic (drawn slanted or coloured if
+  no italic font), code, and link (inline links: a line may hold several links; `n`/`p` walk
+  them in order; the link-target theorem restated per span). The own-format parse/print round
+  trip extended to spans. `html` maps `b/strong/i/em/code/a` to spans (links stay in the flow
+  of the paragraph instead of separate link lines), `h1..h6`, `ul/ol` (numbered), `blockquote`,
+  `pre`, `hr`, `br`, tables as rows of cells joined by ` | ` at first.
+- `edit`: cursor columns and drawing by character, not byte.
+- `browse`/`nav`: draw spans; everything else as is. Keep `tests/web.py`, `tests/desktop.py`
+  and the browse demo models in step (the Python models must be changed with the pictures).
+- You own `gfx`, `doc`, `html`, `browse`, `nav`, `edit`; `term` and `desktop` only where a
+  signature forces it. Strengthen or restate with reasons; no theorem silently dropped.
+
+## storage: a store that scales and a save that is one theorem (crates `system/image`, `system/imagelib`, `system/store`, `system/names`, branch `storage`)
+
+- The disk-level save theorem: `ran-disk` also states the disk's length is kept, and one
+  theorem carries the disk through `save`'s three commands: after a successful save the disk
+  holds the journal of the final store; at every intermediate disk (including a torn tail per
+  the existing crash clause) boot recovers a store whose root is the old or the new directory
+  and in which the old text still opens.
+- `ls`, `cat NAME`, `save NAME TEXT`, `rm NAME` in image's own `serve` loop (the standalone
+  shell), with per-command I/O contracts like the existing commands.
+- Boot without reading the whole disk: the store's log has a known end (superblock or scan of
+  record headers only); objects are read on demand with their hash checked at read (proved:
+  a returned object hashes to the asked hash, or the read fails). Disk size no longer bounded
+  by memory: test with a 64 MiB disk holding a few thousand objects, boot time before/after.
+- Roots history: `roots` (list of past roots with times from the clock) and `checkout ROOT`
+  if cheap: snapshots are already there by construction, make them usable.
+- You own `image`, `imagelib`, `store`, `names`. `desktop`/`edit` only where a signature
+  forces it. Existing disk format may change if the tests' host-side readers
+  (`tests/imagelog.py`, `system/edit/demo/session.py disk`) change with it.
