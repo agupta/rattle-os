@@ -1,0 +1,414 @@
+//! DEFLATE decompression (RFC 1951). Every function here is one definition of
+//! `specs/Inflate.antt`, proved equal to it. The state is a position in bits and the output so
+//! far (`St`), passed by value.
+
+use crate::bits::{bit, bits};
+use crate::{Huffman, St};
+
+ghost { from native.List use replicate };
+
+/// 3.2.5: the base lengths of length symbols 257 to 285, and their numbers of extra bits.
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+/// 3.2.5: the base distances of distance symbols 0 to 29, and their numbers of extra bits.
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097,
+    6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+/// 3.2.7: the order of the code length code's lengths.
+const CLEN_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+/// The length that length symbol s stands for, with its extra bits from p (`specs.length_of`).
+fn length_of(b: &[u8], s: usize, p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires big { 257 ≤ s }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.length_of b.now s p }
+    ensures within { (l q : ℕ) → result ≡ Some (l, q) → q ≤ 8 * length b.now }
+{
+    if s >= 286 {
+        return None;
+    }
+    let e = LEN_EXTRA[s - 257] as usize;
+    if p + e > 8 * b.len() {
+        return None;
+    }
+    Some((LEN_BASE[s - 257] as usize + bits(b, p, e), p + e))
+}
+
+/// The distance that distance symbol s stands for, with its extra bits from p (`specs.dist_of`).
+fn dist_of(b: &[u8], s: usize, p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.dist_of b.now s p }
+    ensures within { (d q : ℕ) → result ≡ Some (d, q) → (1 ≤ d) × (q ≤ 8 * length b.now) }
+{
+    if s >= 30 {
+        return None;
+    }
+    let e = DIST_EXTRA[s] as usize;
+    if p + e > 8 * b.len() {
+        return None;
+    }
+    Some((DIST_BASE[s] as usize + bits(b, p, e), p + e))
+}
+
+/// Appends n bytes, each the byte d back (`specs.copy`).
+fn copy(out: &mut Vec<u8>, d: usize, n: usize)
+    requires near { 1 ≤ d }
+    requires back { d ≤ length out.old }
+    ensures { out.new ≡ specs.copy out.old d n }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let x = out[out.len() - d];
+        out.push(x);
+        i += 1;
+    }
+}
+
+/// One symbol of a block (`specs.sym_step`): whether it was the end of block, and the state after.
+fn sym_step(lim: usize, lit: &Huffman, dist: &Huffman, b: &[u8], st: St) -> Option<(bool, St)>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.sym_step lim lit.now dist.now b.now st }
+    ensures within { (r : _) → result ≡ Some r → r.1.pos ≤ 8 * length b.now }
+{
+    let (sym, p) = match lit.decode(b, st.pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    if sym < 256 {
+        if st.out.len() < lim {
+            let mut cur = st;
+            cur.out.push(sym as u8);
+            cur.pos = p;
+            return Some((false, cur));
+        }
+        return None;
+    }
+    if sym == 256 {
+        let mut cur = st;
+        cur.pos = p;
+        return Some((true, cur));
+    }
+    let (len, q) = match length_of(b, sym, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (ds, q2) = match dist.decode(b, q) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (d, q3) = match dist_of(b, ds, q2) {
+        None => return None,
+        Some(x) => x,
+    };
+    if d <= st.out.len() && st.out.len() + len <= lim {
+        let mut cur = st;
+        copy(&mut cur.out, d, len);
+        cur.pos = q3;
+        return Some((false, cur));
+    }
+    None
+}
+
+/// The symbols of a block, up to its end of block (`specs.symbols`).
+fn symbols(lim: usize, lit: &Huffman, dist: &Huffman, b: &[u8], st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.symbols lim lit.now dist.now b.now (specs.fuel b.now) st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    let mut f: usize = 8 * b.len() + 1;
+    let mut cur = st;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match sym_step(lim, lit, dist, b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A block coded with these code lengths (`specs.coded`).
+fn coded(lim: usize, b: &[u8], lit: &[u8], dist: &[u8], st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    requires few_lit { length lit.now ≤ 320 }
+    requires few_dist { length dist.now ≤ 320 }
+    ensures value { result ≡ specs.coded lim lit.now dist.now b.now st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    let l = match Huffman::new(lit) {
+        None => return None,
+        Some(h) => h,
+    };
+    let d = match Huffman::new(dist) {
+        None => return None,
+        Some(h) => h,
+    };
+    symbols(lim, &l, &d, b, st)
+}
+
+/// A block with the fixed codes (3.2.6).
+fn fixed(lim: usize, b: &[u8], st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.coded lim specs.fixed_lit specs.fixed_dist b.now st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    let mut lit: Vec<u8> = Vec::new();
+    lit.extend_with_copies(8, 144);
+    lit.extend_with_copies(9, 112);
+    lit.extend_with_copies(7, 24);
+    lit.extend_with_copies(8, 8);
+    let mut dist: Vec<u8> = Vec::new();
+    dist.extend_with_copies(5, 32);
+    coded(lim, b, &lit, &dist, st)
+}
+
+/// A stored block (`specs.stored`).
+fn stored(lim: usize, b: &[u8], st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.stored lim b.now st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    let q = (st.pos + 7) / 8;
+    if q + 4 > b.len() {
+        return None;
+    }
+    let n = b[q] as usize + 256 * b[q + 1] as usize;
+    let nn = b[q + 2] as usize + 256 * b[q + 3] as usize;
+    if n + nn == 65535 && q + 4 + n <= b.len() && st.out.len() + n <= lim {
+        let mut cur = st;
+        cur.out.extend_from_bytes(&b[q + 4..q + 4 + n]);
+        cur.pos = 8 * (q + 4 + n);
+        Some(cur)
+    } else {
+        None
+    }
+}
+
+/// The code length code's lengths (`specs.clen_upto`).
+fn clen(b: &[u8], p: usize, hclen: usize) -> Vec<u8>
+    requires short { length b.now < 4294967296 }
+    requires inside { p + 3 * hclen ≤ 8 * length b.now }
+    requires few { hclen ≤ 19 }
+    ensures value { result ≡ specs.clen_upto b.now p hclen }
+    ensures size { length result ≡ 19 }
+{
+    let mut cl: Vec<u8> = Vec::new();
+    cl.extend_with_copies(0, 19);
+    let mut j: usize = 0;
+    while j < hclen {
+        let v = bits(b, p + 3 * j, 3);
+        cl[CLEN_ORDER[j] as usize] = v as u8;
+        j += 1;
+    }
+    cl
+}
+
+/// What a repeat symbol of the code length code stands for (`specs.run_of`).
+fn run_of(b: &[u8], s: usize, q: usize, ls: &[u8]) -> Option<(usize, u8, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { q ≤ 8 * length b.now }
+    ensures value { result ≡ specs.run_of b.now s q ls.now }
+    ensures within { (c v r : ℕ) → result ≡ Some (c, v, r) → (c ≤ 138) × (r ≤ 8 * length b.now) }
+{
+    if s == 16 {
+        if ls.len() > 0 && q + 2 <= 8 * b.len() {
+            return Some((3 + bits(b, q, 2), ls[ls.len() - 1], q + 2));
+        }
+        return None;
+    }
+    if s == 17 {
+        if q + 3 <= 8 * b.len() {
+            return Some((3 + bits(b, q, 3), 0, q + 3));
+        }
+        return None;
+    }
+    if q + 7 <= 8 * b.len() {
+        return Some((11 + bits(b, q, 7), 0, q + 7));
+    }
+    None
+}
+
+/// One code length symbol (`specs.len_step`).
+fn len_step(b: &[u8], cl: &Huffman, n: usize, s: (Vec<u8>, usize)) -> Option<(bool, (Vec<u8>, usize))>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.1 ≤ 8 * length b.now }
+    requires few { n ≤ 320 }
+    requires under { length s.0 ≤ n }
+    ensures value { result ≡ specs.len_step b.now cl.now n s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.1 ≤ 8 * length b.now) × (length r.1.0 ≤ n) }
+{
+    let (ls, pos) = s;
+    if n <= ls.len() {
+        return Some((true, (ls, pos)));
+    }
+    let (sym, q) = match cl.decode(b, pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    if sym < 16 {
+        let mut more = ls;
+        more.push(sym as u8);
+        return Some((false, (more, q)));
+    }
+    let (c, v, r) = match run_of(b, sym, q, &ls) {
+        None => return None,
+        Some(x) => x,
+    };
+    if ls.len() + c <= n {
+        let mut more = ls;
+        more.extend_with_copies(v, c);
+        return Some((false, (more, r)));
+    }
+    None
+}
+
+/// The n code lengths of a dynamic block (`specs.code_lengths`).
+fn lengths(b: &[u8], cl: &Huffman, n: usize, p: usize) -> Option<(Vec<u8>, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires few { n ≤ 320 }
+    ensures value { result ≡ specs.code_lengths b.now cl.now n (specs.fuel b.now) p }
+    ensures within { (ls : List ℕ) (q : ℕ) → result ≡ Some (ls, q) → (length ls ≡ n) × (q ≤ 8 * length b.now) }
+{
+    let mut f: usize = 8 * b.len() + 1;
+    let mut cur: (Vec<u8>, usize) = (Vec::new(), p);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match len_step(b, cl, n, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A block with dynamic codes (`specs.dynamic`).
+fn dynamic(lim: usize, b: &[u8], st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.dynamic lim b.now st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    let p = st.pos;
+    if p + 14 > 8 * b.len() {
+        return None;
+    }
+    let hlit = bits(b, p, 5) + 257;
+    let hdist = bits(b, p + 5, 5) + 1;
+    let hclen = bits(b, p + 10, 4) + 4;
+    if !(hlit <= 286 && p + 14 + 3 * hclen <= 8 * b.len()) {
+        return None;
+    }
+    let cl = clen(b, p + 14, hclen);
+    let clh = match Huffman::new(&cl) {
+        None => return None,
+        Some(h) => h,
+    };
+    let (ls, q) = match lengths(b, &clh, hlit + hdist, p + 14 + 3 * hclen) {
+        None => return None,
+        Some(x) => x,
+    };
+    coded(lim, b, &ls[..hlit], &ls[hlit..], St { pos: q, out: st.out })
+}
+
+/// A block of type t whose data starts at st.pos (`specs.block`).
+fn block(lim: usize, b: &[u8], t: usize, st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.block lim b.now t st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    if t == 0 {
+        return stored(lim, b, st);
+    }
+    if t == 1 {
+        return fixed(lim, b, st);
+    }
+    if t == 2 {
+        return dynamic(lim, b, st);
+    }
+    None
+}
+
+/// One block, with its header (`specs.block_step`): whether it was the last, and the state after.
+fn block_step(lim: usize, b: &[u8], st: St) -> Option<(bool, St)>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.block_step lim b.now st }
+    ensures within { (r : _) → result ≡ Some r → r.1.pos ≤ 8 * length b.now }
+{
+    if st.pos + 3 > 8 * b.len() {
+        return None;
+    }
+    let fin = bit(b, st.pos);
+    let t = bits(b, st.pos + 1, 2);
+    let St { pos, out } = st;
+    match block(lim, b, t, St { pos: pos + 3, out }) {
+        None => None,
+        Some(s) => Some((fin == 1, s)),
+    }
+}
+
+/// The DEFLATE stream that starts at bit p of `b`: the output, at most `lim` bytes, and the
+/// position after the last block (`specs.inflate_at`).
+pub fn inflate_at(b: &[u8], p: usize, lim: usize) -> Option<St>
+    ensures value { result ≡ specs.inflate_at lim b.now p }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+{
+    if b.len() >= 4294967296 {
+        return None;
+    }
+    if p > 8 * b.len() {
+        return None;
+    }
+    let mut f: usize = 8 * b.len() + 1;
+    let mut cur = St { pos: p, out: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match block_step(lim, b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The output of the raw DEFLATE stream at the start of `b`, if it is at most `lim` bytes
+/// (`specs.inflate`).
+pub fn inflate(b: &[u8], lim: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.inflate lim b.now }
+{
+    match inflate_at(b, 0, lim) {
+        None => None,
+        Some(s) => Some(s.out),
+    }
+}

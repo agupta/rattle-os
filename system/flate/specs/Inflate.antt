@@ -1,0 +1,247 @@
+-- The DEFLATE format (RFC 1951 sections 3.2.3 to 3.2.7): blocks, and what their symbols mean.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.types use St
+from Rattle.flate.specs.Bits use bit, has, bits
+from Rattle.flate.specs.Huffman use decode, prefix_ok
+
+-- The state of decoding: the position in the input, in bits (3.1.1), and the output so far.
+-- `St` is the code's struct { pos, out }.
+
+-- 3.2.5: length codes 257 to 285: the base length and the number of extra bits of each.
+abbrev pub len_base : List ℕ
+len_base = [ 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258 ]
+
+abbrev pub len_extra : List ℕ
+len_extra = [ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 ]
+
+-- 3.2.5: distance codes 0 to 29.
+abbrev pub dist_base : List ℕ
+dist_base = [ 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 ]
+
+abbrev pub dist_extra : List ℕ
+dist_extra = [ 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
+    13, 13 ]
+
+-- The length that length symbol s (257 ≤ s) and the extra bits from p stand for, and the position
+-- after them. Symbols 286 and 287 "will never actually occur in the compressed data" (3.2.6), so
+-- they are an error.
+abbrev pub length_of : List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+length_of b s p =
+    cond (ltb s 286)
+        (cond (has b p (get_or len_extra (s - 257) 0))
+            (Some (get_or len_base (s - 257) 0 + bits b p (get_or len_extra (s - 257) 0), p + get_or len_extra (s - 257) 0))
+            None)
+        None
+
+-- The same for distance symbol s; 30 and 31 never occur (3.2.6).
+abbrev pub dist_of : List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+dist_of b s p =
+    cond (ltb s 30)
+        (cond (has b p (get_or dist_extra s 0))
+            (Some (get_or dist_base s 0 + bits b p (get_or dist_extra s 0), p + get_or dist_extra s 0))
+            None)
+        None
+
+-- 3.2.3: a <length, backward distance> pair: "move backwards distance bytes in the output stream,
+-- and copy length bytes from this position to the output stream." Byte by byte, so a copy can
+-- read bytes that it has itself written (a distance shorter than the length repeats them).
+abbrev pub copy : List ℕ → ℕ → ℕ → List ℕ
+copy out d zero = out
+copy out d (suc n) = copy (out ++ [ get_or out (length out - d) 0 ]) d n
+
+-- A bound on the number of steps of each loop below. Each step reads at least one bit, so the
+-- bound is never what ends decoding.
+abbrev pub fuel : List ℕ → ℕ
+fuel b = 8 * length b + 1
+
+abbrev pub at : ℕ → List ℕ → St
+at p o = record { pos = p; out = o }
+
+-- Repeating a step at most f times: a step fails (None), or gives whether it was the last one and
+-- the state after it.
+abbrev pub continue : {A : Type 0} → (A → Option A) → Option (Bool × A) → Option A
+continue k None = None
+continue k (Some r) = cond r.0 (Some r.1) (k r.1)
+
+abbrev pub run : {A : Type 0} → (A → Option (Bool × A)) → ℕ → A → Option A
+run step zero a = None
+run step (suc f) a = continue (run step f) (step a)
+
+-- 3.2.5 and the loop of 3.2.3, in a block coded with the literal/length code `lit` and the
+-- distance code `dist`: decode a symbol; a literal (< 256) is the next output byte; 256 ends the
+-- block; any other is a length, then come its extra bits, a distance symbol and its extra bits,
+-- and the copy. A distance may reach into earlier blocks but not before the first output byte.
+-- The output may not grow past `lim` bytes: that is an error, the decompression bomb guard.
+abbrev pub sym_step : ℕ → List ℕ → List ℕ → List ℕ → St → Option (Bool × St)
+sym_step lim lit dist b st =
+    elim (decode lit b st.pos) [
+      | None ↦ None
+      | Some sp ↦
+        cond (ltb sp.0 256)
+            (cond (ltb (length st.out) lim) (Some (false, at sp.1 (st.out ++ [ sp.0 ]))) None)
+            (cond (eqb sp.0 256) (Some (true, at sp.1 st.out))
+                (elim (length_of b sp.0 sp.1) [
+                  | None ↦ None
+                  | Some lq ↦
+                    elim (decode dist b lq.1) [
+                      | None ↦ None
+                      | Some dq ↦
+                        elim (dist_of b dq.0 dq.1) [
+                          | None ↦ None
+                          | Some ep ↦
+                            cond (leb ep.0 (length st.out) && leb (length st.out + lq.0) lim)
+                                (Some (false, at ep.1 (copy st.out ep.0 lq.0)))
+                                None
+                        ]
+                    ]
+                ]))
+    ]
+
+abbrev pub symbols : ℕ → List ℕ → List ℕ → List ℕ → ℕ → St → Option St
+symbols lim lit dist b f st = run (sym_step lim lit dist b) f st
+
+-- A block coded with the given code lengths (3.2.6, 3.2.7): both must be prefix codes.
+abbrev pub coded : ℕ → List ℕ → List ℕ → List ℕ → St → Option St
+coded lim lit dist b st = cond (prefix_ok lit && prefix_ok dist) (symbols lim lit dist b (fuel b) st) None
+
+-- 3.2.6: the fixed codes. Literal/length 0-143: 8 bits, 144-255: 9, 256-279: 7, 280-287: 8.
+-- Distances 0-31: 5 bits.
+abbrev pub fixed_lit : List ℕ
+fixed_lit = replicate 144 8 ++ replicate 112 9 ++ replicate 24 7 ++ replicate 8 8
+
+abbrev pub fixed_dist : List ℕ
+fixed_dist = replicate 32 5
+
+-- A 16-bit number at byte i, least significant byte first (3.1.1).
+abbrev pub le16 : List ℕ → ℕ → ℕ
+le16 b i = get_or b i 0 + 256 * get_or b (i + 1) 0
+
+-- 3.2.4: a stored block whose header ended at bit p. "Any bits of input up to the next byte
+-- boundary are ignored. The rest of the block consists of the following information: LEN
+-- (2 bytes), NLEN (2 bytes, the one's complement of LEN), LEN bytes of literal data." Here q is
+-- that byte boundary, in bytes.
+abbrev pub stored_at : ℕ → List ℕ → ℕ → List ℕ → Option St
+stored_at lim b q out =
+    cond (leb (q + 4) (length b))
+        (cond (eqb (le16 b q + le16 b (q + 2)) 65535 && leb (q + 4 + le16 b q) (length b)
+               && leb (length out + le16 b q) lim)
+            (Some (at (8 * (q + 4 + le16 b q)) (out ++ drop (q + 4) (take (q + 4 + le16 b q) b))))
+            None)
+        None
+
+abbrev pub stored : ℕ → List ℕ → St → Option St
+stored lim b st = stored_at lim b ((st.pos + 7) / 8) st.out
+
+-- 3.2.7: the code length code's lengths, 3 bits each, given in this order of its symbols.
+abbrev pub clen_order : List ℕ
+clen_order = [ 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 ]
+
+-- The lengths of the code length code after the first j of the 3-bit fields from p have been read
+-- (the others stay 0).
+abbrev pub clen_upto : List ℕ → ℕ → ℕ → List ℕ
+clen_upto b p zero = replicate 19 0
+clen_upto b p (suc j) = set (clen_upto b p j) (get_or clen_order j 0) (bits b (p + 3 * j) 3)
+
+-- 3.2.7: what code length symbol s (16, 17 or 18) at bit q stands for, after the lengths `ls`:
+--   16: copy the previous code length 3 - 6 times (2 extra bits);
+--   17: repeat a code length of 0 for 3 - 10 times (3 extra bits);
+--   18: repeat a code length of 0 for 11 - 138 times (7 extra bits).
+-- Gives how many times, which length, and the position after the extra bits. 16 needs a previous
+-- length.
+abbrev pub run_of : List ℕ → ℕ → ℕ → List ℕ → Option (ℕ × ℕ × ℕ)
+run_of b s q ls =
+    cond (eqb s 16)
+        (cond (ltb 0 (length ls) && has b q 2) (Some (3 + bits b q 2, get_or ls (length ls - 1) 0, q + 2)) None)
+        (cond (eqb s 17)
+            (cond (has b q 3) (Some (3 + bits b q 3, 0, q + 3)) None)
+            (cond (has b q 7) (Some (11 + bits b q 7, 0, q + 7)) None))
+
+-- 3.2.7: reading n code lengths with the code length code `cl`, from bit p, after the lengths `ls`
+-- read so far. A repeat may run from the literal/length lengths into the distance lengths, but not
+-- past the n-th length. Gives the n lengths and the position after them.
+abbrev pub len_step : List ℕ → List ℕ → ℕ → List ℕ × ℕ → Option (Bool × (List ℕ × ℕ))
+len_step b cl n s =
+    cond (leb n (length s.0)) (Some (true, s))
+        (elim (decode cl b s.1) [
+          | None ↦ None
+          | Some sq ↦
+            cond (ltb sq.0 16) (Some (false, (s.0 ++ [ sq.0 ], sq.1)))
+                (elim (run_of b sq.0 sq.1 s.0) [
+                  | None ↦ None
+                  | Some r ↦
+                    cond (leb (length s.0 + r.0) n) (Some (false, (s.0 ++ replicate r.0 r.1, r.2))) None
+                ])
+        ])
+
+abbrev pub code_lengths : List ℕ → List ℕ → ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+code_lengths b cl n f p = run (len_step b cl n) f ([], p)
+
+-- The rest of a dynamic block, once its n = HLIT + HDIST code lengths have been read.
+abbrev pub after_lengths : ℕ → List ℕ → ℕ → St → Option (List ℕ × ℕ) → Option St
+after_lengths lim b hlit st None = None
+after_lengths lim b hlit st (Some lq) = coded lim (take hlit lq.0) (drop hlit lq.0) b (at lq.1 st.out)
+
+-- 3.2.7: a block with dynamic codes. From bit p: HLIT (5 bits, 257 - 286 literal/length codes),
+-- HDIST (5 bits, 1 - 32 distance codes), HCLEN (4 bits, 4 - 19 code length codes), the code
+-- length code's lengths, then the HLIT + HDIST code lengths, then the data.
+abbrev pub dynamic : ℕ → List ℕ → St → Option St
+dynamic lim b st =
+    cond (has b st.pos 14)
+        (cond (leb (bits b st.pos 5 + 257) 286 && has b (st.pos + 14) (3 * (bits b (st.pos + 10) 4 + 4)))
+            (cond (prefix_ok (clen_upto b (st.pos + 14) (bits b (st.pos + 10) 4 + 4)))
+                (after_lengths lim b (bits b st.pos 5 + 257) st
+                    (code_lengths b (clen_upto b (st.pos + 14) (bits b (st.pos + 10) 4 + 4))
+                        (bits b st.pos 5 + 257 + (bits b (st.pos + 5) 5 + 1)) (fuel b)
+                        (st.pos + 14 + 3 * (bits b (st.pos + 10) 4 + 4))))
+                None)
+            None)
+        None
+
+-- 3.2.3: a block of type t (BTYPE) whose data starts at bit p: 00 stored, 01 fixed codes,
+-- 10 dynamic codes, 11 an error.
+abbrev pub block : ℕ → List ℕ → ℕ → St → Option St
+block lim b t st =
+    cond (eqb t 0) (stored lim b st)
+        (cond (eqb t 1) (coded lim fixed_lit fixed_dist b st)
+            (cond (eqb t 2) (dynamic lim b st) None))
+
+abbrev pub tag : Bool → Option St → Option (Bool × St)
+tag last None = None
+tag last (Some s) = Some (last, s)
+
+-- 3.2.3: each block starts with BFINAL (1 bit: this is the last block) and BTYPE (2 bits).
+abbrev pub block_step : ℕ → List ℕ → St → Option (Bool × St)
+block_step lim b st =
+    cond (has b st.pos 3) (tag (eqb (bit b st.pos) 1) (block lim b (bits b (st.pos + 1) 2) (at (st.pos + 3) st.out))) None
+
+abbrev pub blocks : ℕ → List ℕ → ℕ → St → Option St
+blocks lim b f st = run (block_step lim b) f st
+
+-- A DEFLATE stream that starts at bit p: the output and the position just after the last block.
+-- Inputs of 2^32 bytes or more are refused.
+abbrev pub inflate_at : ℕ → List ℕ → ℕ → Option St
+inflate_at lim b p = cond (ltb (length b) 4294967296 && leb p (8 * length b)) (blocks lim b (fuel b) (at p [])) None
+
+-- The output of a raw DEFLATE stream that starts at the first byte of b. Bytes after the last
+-- block are not looked at.
+abbrev pub out_of : Option St → Option (List ℕ)
+out_of None = None
+out_of (Some s) = Some s.out
+
+abbrev pub inflate : ℕ → List ℕ → Option (List ℕ)
+inflate lim b = out_of (inflate_at lim b 0)
