@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""The system as one program (system/desktop) on the nucleus, driven over QMP, twice on one disk.
+
+Boots build/nucleus.elf with build/desktop.elf, a display, a blank disk, and the network card on a
+UDP backend relayed to a user-network hub with this script answering DNS (tests/fetch.py's rig:
+www.web.test is 10.0.2.2); tests/web.py's site is served on 127.0.0.1:8092.
+
+The first boot, by keyboard and mouse: the terminal (on top of the browser) runs `put "hello
+desktop"`; Alt-Tab gives the browser the focus, which opens the new object by its `store:` address,
+then http://www.web.test:8092/index.doc by address, then a link on that page by a click; Alt-Tab
+back to the terminal, which is dragged by its title bar; F1 opens a second terminal, which runs `get`
+of the object; F2 opens a second browser; Alt-Tab, Alt-Tab to the first terminal, `halt`. The second
+boot, on the same disk: the banner counts the object, and the browser opens it by its `store:`
+address again.
+
+After each step the script waits for the frame line its model predicts (and for the shell's and the
+browser's log lines), then dumps the screen and compares every pixel with the model's picture (the
+clock in the top bar must show a time near the dump's). The model is written here from the READMEs
+(system/desktop, system/desk, system/browse, system/term, system/shell, system/image): the desk is
+system/desk/demo/session.py's model, drawn below a 24-pixel bar; a terminal is gfx's text grid
+(system/gfx/demo/check.py) of 96 x 28 cells; a browser window is the browse demo's model of the
+browser (system/browse/demo/session.py, with tests/web.py's answers for its loads) drawn at 1016 x
+720 without a pointer, its status line along the bottom. The server's requests (with the
+User-Agent header) are checked too.
+
+The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
+"""
+import hashlib, importlib.util, os, re, subprocess, sys, threading, time
+sys.dont_write_bytecode = True
+
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+os.chdir(root)
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+web = module("webtest", "tests/web.py")                     # the site, its answers, the browser with loads
+fetchrig = web.fetchrig                                      # the relay and the DNS answers
+bm = web.model                                               # the browse demo's model (layout, font, keys)
+deskm = module("deskmodel", "system/desk/demo/session.py")   # the desk
+_gfx = open("system/gfx/demo/check.py").read()
+_ns = {"__file__": "system/gfx/demo/check.py"}
+exec(compile(_gfx[:_gfx.index("W, H = 1024, 768")], "system/gfx/demo/check.py", "exec"), _ns)
+GSurface, Grid = _ns["Surface"], _ns["Grid"]
+
+W, H, BAR_H = 1024, 768, 24
+DESK_H = H - BAR_H
+BAR_FG, BAR_BG = 0xeceff4, 0x3b4252
+TERM_COLS, TERM_ROWS, TERM_FG, TERM_BG = 96, 28, 0xd8dee9, 0x1d2128
+WEB_W, WEB_H = 1016, 720
+HELP = b'commands: put "TEXT", get HASH, root, set-root HASH, help, halt\n'
+TEXT = b"hello desktop"
+HASH = hashlib.sha256(TEXT).hexdigest()
+SITE = web.SITE
+
+
+def crlf(b):
+    return b.replace(b"\n", b"\r\n")
+
+
+class Shell:
+    """The store and the shell's commands (system/shell/README.md), as tests/imagecheck.py has them."""
+
+    def __init__(self, objects):
+        self.objects, self.root, self.ended = dict(objects), None, False
+
+    def run(self, line):
+        if self.ended:
+            return b"the shell has ended\n"
+        words = line.split(b" ", 1)
+        arg = words[1] if len(words) > 1 else b""
+        if words[0] == b"put":
+            text = arg[1:-1] if arg.startswith(b'"') and arg.endswith(b'"') and len(arg) >= 2 else arg
+            h = hashlib.sha256(text).digest()
+            self.objects[h] = text
+            return h.hex().encode() + b"\n"
+        if words[0] == b"get":
+            h = bytes.fromhex(arg.decode())
+            return self.objects[h] + b"\n" if h in self.objects else b"not found\n"
+        if words[0] == b"halt":
+            self.ended = True
+            return b"bye\n"
+        raise SystemExit("the model knows no command %r" % line)
+
+    def banner(self):
+        return b"rattle image: %d objects, root none\n" % len(self.objects)
+
+
+class Term:
+    """A terminal: its line editor and the bytes on its screen."""
+
+    def __init__(self, text):
+        self.screen, self.line = text, b""
+
+    def key(self, shell, b):
+        if b in (10, 13):
+            self.screen += b"\r\n" + crlf(shell.run(self.line))
+            self.line = b""
+        elif b in (8, 127):
+            if self.line:
+                self.line = self.line[:-1]
+                self.screen += b"\x08 \x08"
+        elif 32 <= b <= 126:
+            self.line += bytes([b])
+            self.screen += bytes([b])
+
+    def picture(self):
+        g = Grid(TERM_COLS, TERM_ROWS)
+        for b in self.screen:
+            g.put(b)
+        s = GSurface(8 * TERM_COLS, 16 * TERM_ROWS, TERM_BG)
+        g.render(s, TERM_FG, TERM_BG)
+        s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, TERM_FG)
+        return s
+
+
+class Browser(web.Web):
+    """tests/web.py's browser, with `store:` answered from the shell's store."""
+
+    def __init__(self, shell):
+        web.Web.__init__(self)
+        self.shell = shell
+
+    def load(self, target):
+        url = web.resolve(self.page.target, target)
+        if url.startswith(b"store:"):
+            self.loads.append((target, url))
+            h = bytes.fromhex(url[6:].decode()) if len(url) == 70 else None
+            data = self.shell.objects.get(h)
+            self.pending = None
+            self.history.append(self.page)
+            self.page = bm.Page(url, data if data is not None else web.error_page("Not in the store", url))
+            self.page.secure = False
+            return
+        web.Web.load(self, target)
+
+    def window(self):
+        """The window's picture: the browser at 1016 x 720, no pointer, the status line at the bottom."""
+        p, s = self.page, bm.Surface(WEB_W, WEB_H, bm.PAGE)
+        s.fill_rect(0, 0, WEB_W, 24, bm.BAR)
+        s.text(8, 4, p.target, bm.BAR_TEXT, bm.BAR)
+        view = bm.Surface(bm.COLUMNS * 8, bm.ROWS * 16, bm.PAGE)
+        for r in range(bm.ROWS):
+            i = p.top + r
+            style, prefix, text, _ = p.lines[i] if i < len(p.lines) else ("gap", b"", b"", b"")
+            bg = bm.CODE_BG if style == "code" else bm.PAGE
+            view.fill_rect(0, 16 * r, view.w, 16, bg)
+            view.text(0, 16 * r, prefix + text, bm.FG[style], bg)
+        s.blit(view, bm.VIEW_X, bm.VIEW_Y)
+        if p.sel is not None and p.top <= p.sel < p.top + bm.ROWS:
+            y = bm.VIEW_Y + 16 * (p.sel - p.top)
+            _, prefix, text, _ = p.lines[p.sel]
+            s.fill_rect(bm.VIEW_X, y, bm.COLUMNS * 8, 16, bm.MARK_BG)
+            s.text(bm.VIEW_X, y, prefix + text, bm.MARK_FG, bm.MARK_BG)
+        s.fill_rect(0, WEB_H - 24, WEB_W, 24, bm.BAR)
+        s.text(8, WEB_H - 20, self.status(), bm.BAR_TEXT, bm.BAR)
+        if self.mark() != "local":
+            text, bg = (b"secure", web.SECURE_BG) if self.page.secure else (b"not secure", web.PLAIN_BG)
+            width = 8 * len(text) + 16
+            s.fill_rect(WEB_W - width, 0, width, 24, bg)
+            s.text(WEB_W - width + 8, 4, text, web.BAR_TEXT, bg)
+        if self.pending is not None:
+            s.fill_rect(0, WEB_H - 24, WEB_W, 24, web.LOAD_BG)
+            s.text(8, WEB_H - 20, b"loading " + self.pending + b"   (Esc stops)", web.BAR_TEXT, web.LOAD_BG)
+        return s
+
+
+class Size:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+
+
+class Model:
+    """The desktop: the desk, the program of each window, the shell, the counts."""
+
+    def __init__(self, objects):
+        self.d, self.shell = deskm.Desk(), Shell(objects)
+        self.terms, self.webs, self.sessions, self.terminals = {}, {}, 1, 0
+        self.keys, self.presses, self.cycles = 0, 0, 0
+        self.mx, self.my = 512, 384                      # the mouse decoder's position (screen)
+        self.open_browser()
+        self.open_terminal(crlf(self.shell.banner()))
+
+    def open_terminal(self, text):
+        k = self.terminals % 8
+        self.terminals += 1
+        wid = self.d.open(b"terminal %d" % self.terminals, 120 + 32 * k, 80 + 32 * k, Size(8 * TERM_COLS, 16 * TERM_ROWS))
+        self.terms[wid] = Term(text)
+
+    def open_browser(self):
+        n = self.sessions
+        self.sessions += 1
+        wid = self.d.open(b"browser %d" % n, 0, 0, Size(WEB_W, WEB_H))
+        self.webs[wid] = (n, Browser(self.shell))
+
+    def deliver(self, events):
+        for wid, e in events:
+            if wid in self.terms and e[0] == "typed":
+                self.terms[wid].key(self.shell, e[1])
+            elif wid in self.webs:
+                b = self.webs[wid][1]
+                if e[0] == "typed":
+                    b.key(e[1])
+                else:
+                    b.mouse(e[1], e[2], True)
+
+    def key(self, b):
+        self.keys += 1
+        self.deliver(self.d.key(b))
+
+    def pointer(self, x, y, left):
+        if left and not self.d.down:
+            self.presses += 1
+        self.mx, self.my = x, y
+        self.deliver(self.d.pointer(x, y - BAR_H if y > BAR_H else 0, left))
+
+    def frame(self):
+        d = self.d
+        wins = "".join(" %d@%d,%d" % (w.id, w.x, w.y) for w in d.wins)
+        return "desktop: shown keys %d presses %d cycles %d focus %s ptr %d,%d wins%s" % (
+            self.keys, self.presses, self.cycles, d.focus() if d.wins else "none", d.px, d.py, wins)
+
+    def picture(self, clock):
+        s = deskm.Surface(W, H, deskm.DESK_BG)
+        s.fill_rect(0, 0, W, BAR_H, BAR_BG)
+        s.text(8, 4, clock, BAR_FG, BAR_BG)
+        d, f = self.d, self.d.focus()
+        desk = deskm.Surface(W, DESK_H, deskm.DESK_BG)
+        for w in d.wins:
+            col = deskm.FOCUS if w.id == f else deskm.IDLE
+            desk.fill_rect(w.x, w.y, w.s.w + 4, w.s.h + 24, col)
+            desk.text(w.x + 6, w.y + 4, w.title[:(w.s.w - 8) // 8], deskm.TITLE_FG, col)
+            pic = self.terms[w.id].picture() if w.id in self.terms else self.webs[w.id][1].window()
+            desk.blit(pic, w.x + 2, w.y + 22)
+        desk.fill_rect(d.px, d.py, 6, 10, deskm.EDGE)
+        desk.fill_rect(d.px + 1, d.py + 1, 4, 8, deskm.FILL)
+        s.p[BAR_H * W:] = desk.p
+        return s
+
+
+def bar_text(secs):
+    day = secs % 86400
+    return b"rattle-os   %02d:%02d:%02d UTC   F1 terminal   F2 browser   Alt-Tab next window   Esc stop loading" % (
+        day // 3600, day // 60 % 60, day % 60)
+
+
+# ---- The sessions. Keys are QMP qcodes; what they type is the US layout.
+PLAIN = {"spc": 32, "ret": 10, "backspace": 8, "slash": 47, "dot": 46, "minus": 45}
+SHIFTED = {"apostrophe": 34, "semicolon": 58}
+
+
+def key_byte(k):
+    if k.startswith("shift-"):
+        return SHIFTED[k[6:]]
+    return PLAIN.get(k, ord(k) if len(k) == 1 else None)
+
+
+def typed(text):
+    names = {" ": "spc", '"': "shift-apostrophe", ":": "shift-semicolon", "/": "slash", ".": "dot", "-": "minus"}
+    return [names.get(c, c) for c in text]
+
+
+def link_point(m, wid, target):
+    """Where on the screen the browser in window wid shows the link to target: its line, 12 pixels in."""
+    b = m.webs[wid][1]
+    i = b.link(target)
+    w = m.d.find(wid)
+    cx, cy = bm.VIEW_X + 12, bm.VIEW_Y + 16 * (i - b.page.top) + 8
+    return w.x + 2 + cx, BAR_H + w.y + 22 + cy
+
+
+def first_session():
+    return [
+        ("dump", "a"),
+        ("keys", typed('put "%s"' % TEXT.decode()) + ["ret"], ["%s\n" % HASH, "desktop: web: the store has 1 objects"]),
+        ("dump", "b"),
+        ("keys", ["alt-tab"] + ["g"] + typed("store:" + HASH) + ["ret"],
+         ["desktop: web 1: page store:%s (%s) local\n" % (HASH, TEXT.decode())]),
+        ("dump", "c"),
+        ("keys", ["g"] + typed(SITE + "/index.doc") + ["ret"],
+         ["desktop: web 1: got %s/index.doc (A test site) not-secure\n" % SITE]),
+        ("click-link", 1, b"about.doc", ["desktop: web 1: got %s/about.doc (About) not-secure\n" % SITE]),
+        ("dump", "d"),
+        ("keys", ["alt-tab"], []),
+        ("move-to", 300, BAR_H + 80 + 10),                   # onto the terminal's title bar
+        ("press",),
+        ("move", 120, 60),                                   # drag it
+        ("release",),
+        ("keys", ["f1"], ["desktop: open terminal 3\n"]),
+        ("keys", typed("get " + HASH) + ["ret"], ["%s\n" % TEXT.decode()]),
+        ("dump", "e"),
+        ("keys", ["f2"], ["desktop: web 2: open about:home\n"]),
+        ("dump", "f"),
+        ("keys", ["alt-tab", "alt-tab", "alt-tab"], []),
+        ("keys", typed("halt") + ["ret"], ["desktop: the shell ended, status 0 (disk synced)\n"]),
+    ]
+
+
+def second_session():
+    return [
+        ("dump", "g"),
+        ("keys", ["alt-tab"] + ["g"] + typed("store:" + HASH) + ["ret"],
+         ["desktop: web 1: page store:%s (%s) local\n" % (HASH, TEXT.decode())]),
+        ("dump", "h"),
+    ]
+
+
+def apply(m, step):
+    """Steps the model; returns the QMP commands of the step."""
+    kind = step[0]
+    if kind == "keys":
+        for k in step[1]:
+            if k == "alt-tab":
+                m.cycles += 1
+                m.d.cycle()
+            elif k == "f1":
+                m.open_terminal(b"")
+            elif k == "f2":
+                m.open_browser()
+            else:
+                m.key(key_byte(k))
+        return [("keys",) + tuple(step[1])]
+    if kind in ("move", "move-to", "click-link"):
+        if kind == "move":
+            dx, dy = step[1], step[2]
+        elif kind == "move-to":
+            dx, dy = step[1] - m.mx, step[2] - m.my
+        else:
+            wid = [w for w, (n, _) in m.webs.items() if n == step[1]][0]
+            x, y = link_point(m, wid, step[2])
+            dx, dy = x - m.mx, y - m.my
+        cmds = [("move", str(dx), str(dy))]
+        x, y = m.mx, m.my
+        while dx or dy:                # tests/qmp.py moves in steps of at most 100 on each axis
+            sx, sy = max(-100, min(100, dx)), max(-100, min(100, dy))
+            x, y = min(max(0, x + sx), W - 1), min(max(0, y + sy), H - 1)
+            m.pointer(x, y, m.d.down)
+            dx, dy = dx - sx, dy - sy
+        if kind == "click-link":
+            m.pointer(m.mx, m.my, True)
+            m.pointer(m.mx, m.my, False)
+            cmds.append(("click",))
+        return cmds
+    if kind in ("press", "release"):
+        m.pointer(m.mx, m.my, kind == "press")
+        return [(kind,)]
+    return []
+
+
+def qmp(sock, *args):
+    subprocess.run([sys.executable, "tests/qmp.py", args[0], sock] + list(args[1:]), check=True,
+                   stdout=subprocess.DEVNULL)
+
+
+def wait(lines, text, seconds=90):
+    for _ in range(seconds * 10):
+        if any(text in l.replace("\r", "") for l in lines):
+            return True
+        time.sleep(0.1)
+    print("FAIL desktop: %r never appeared" % text.strip())
+    return False
+
+
+def compare(path, m, when):
+    """Every pixel of the dump against the model, the bar's clock within 90 s of the dump's time."""
+    data = open(path, "rb").read()
+    parts = data.split(maxsplit=4)
+    if parts[:4] != [b"P6", b"1024", b"768", b"255"] or len(parts[4]) != W * H * 3:
+        print("FAIL desktop: %s is not a 1024x768 P6 PPM" % path)
+        return False
+    body = parts[4]
+    got = [(body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2] for i in range(W * H)]
+    want = m.picture(b"")
+    clock = None
+    for d in sorted(range(-90, 91), key=abs):
+        bar = deskm.Surface(W, BAR_H, BAR_BG)
+        bar.text(8, 4, bar_text(int(when) + d), BAR_FG, BAR_BG)
+        if got[:W * BAR_H] == bar.p:
+            clock = bar_text(int(when) + d)[12:24].decode()
+            break
+    bad = [i for i in range(W * BAR_H, W * H) if got[i] != want.p[i]]
+    for i in bad[:10]:
+        print("  %s: pixel (%d, %d): got %06x, want %06x" % (path, i % W, i // W, got[i], want.p[i]))
+    good = not bad and clock is not None
+    print(("  ok: " if good else "FAIL desktop: ") + "%s: %d of %d pixels below the bar differ; the bar %s"
+          % (path, len(bad), W * DESK_H, "shows %s" % clock if clock else "shows no time near the dump's"))
+    return good
+
+
+def boot(name, disk, steps, objects, net):
+    """One boot: drive the steps, dump and compare. Returns whether all went as the model says."""
+    sock, log_path = "build/%s.qmp" % name, "build/%s.log" % name
+    cmd = ["timeout", "900", "qemu-system-x86_64", "-cpu", "max", "-m", "256M",
+           "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none", "-vga", "std",
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-qmp", "unix:%s,server=on,wait=off" % sock,
+           "-drive", "file=%s,format=raw,if=none,id=d0" % disk, "-device", "virtio-blk-pci,drive=d0,disable-modern=on"] + net + [
+           "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
+           "-kernel", "build/nucleus.elf", "-initrd", "build/desktop.elf"]
+    log = open(log_path, "w")
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    lines = []
+
+    def read_serial():
+        for raw in qemu.stdout:
+            line = raw.decode("utf-8", "replace")
+            lines.append(line)
+            log.write(line)
+            log.flush()
+
+    reader = threading.Thread(target=read_serial, daemon=True)
+    reader.start()
+    m = Model(objects)
+    ok = True
+    try:
+        ok = (wait(lines, "desktop: ready\n") and wait(lines, "desktop: web 1: open about:home\n")
+              and wait(lines, "desktop: web: the store has %d objects" % len(objects)) and wait(lines, m.frame() + "\n"))
+        time.sleep(3)
+        for step in steps:
+            if not ok:
+                break
+            if step[0] == "dump":
+                path = "build/%s-%s.ppm" % (name, step[1])
+                if os.path.exists(path):
+                    os.remove(path)
+                qmp(sock, "dump", path)
+                when = time.time()
+                for _ in range(50):
+                    if os.path.exists(path) and os.path.getsize(path) >= W * H * 3:
+                        break
+                    time.sleep(0.1)
+                ok = compare(path, m, when) and ok
+                continue
+            for c in apply(m, step):
+                qmp(sock, c[0], *c[1:])
+            for text in (step[-1] if step[0] in ("keys", "click-link") else []):
+                ok = ok and wait(lines, text)
+            ok = ok and wait(lines, m.frame() + "\n")
+            time.sleep(2)              # the network thread's pictures arrive after the frame line
+    finally:
+        qemu.terminate()
+        try:
+            qemu.wait(10)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+            qemu.wait()
+        reader.join(5)
+        log.close()
+    if not ok:
+        sys.stdout.writelines(lines[-15:])
+    return ok, "".join(lines).replace("\r", ""), m
+
+
+def main():
+    disk = "build/desktop-disk.img"
+    if os.path.exists(disk):
+        os.remove(disk)
+    open(disk, "wb").write(bytes(1 << 20))
+    try:
+        server = web.Server()
+    except OSError as e:
+        print("FAIL desktop: can't listen (%s)" % e)
+        return 1
+    stop = threading.Event()
+    counts = {"dropped": 0}
+    dns = fetchrig.Dns()
+    card_sock, card_our = fetchrig.free_udp()
+    hub_sock, hub_our = fetchrig.free_udp()
+    card_qemu, hub_qemu = fetchrig.free_port(), fetchrig.free_port()
+    net = ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+           "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (card_qemu, card_our),
+           "-netdev", "user,id=u0", "-netdev", "hubport,id=h0,hubid=1,netdev=u0",
+           "-netdev", "dgram,id=d1,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+           "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (hub_qemu, hub_our),
+           "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
+    relayer = threading.Thread(target=fetchrig.relay, daemon=True,
+                               args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
+                                     stop, counts, dns, False))
+    relayer.start()
+    try:
+        ok1, text1, m1 = boot("desktop1", disk, first_session(), {}, net)
+        ok2, text2, m2 = boot("desktop2", disk, second_session(), m1.shell.objects, net) if ok1 else (False, "", None)
+    finally:
+        stop.set()
+        relayer.join(2)
+        server.close()
+    requests = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n\r\n" % p
+                for p in (b"/index.doc", b"/about.doc")]
+    checks = [
+        (ok1, "the first boot went as the model says"),
+        (ok2, "the second boot went as the model says"),
+        ("rattle image: 0 objects, root none" in text1, "the first boot found a blank store"),
+        ("rattle image: 1 objects, root none" in text2, "the second boot found the object on the disk"),
+        (server.requests == requests, "the server's requests, with the User-Agent header: %d" % len(requests)),
+        (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries) and {q[0] for q in dns.queries} == {"www.web.test"},
+         "DNS asked only for www.web.test, A queries"),
+    ]
+    ok = True
+    for good, what in checks:
+        print(("  ok: " if good else "FAIL desktop: ") + what)
+        ok = ok and good
+    if server.requests != requests:
+        print("  the server got: %r" % server.requests)
+    print("PASS desktop" if ok else "FAIL desktop (logs: build/desktop1.log, build/desktop2.log)")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

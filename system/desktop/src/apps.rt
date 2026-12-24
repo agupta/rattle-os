@@ -1,0 +1,324 @@
+//! The programs in the windows (`specs/Apps.antt`): a table from window ids to programs, and what one
+//! event does to the program of the window it was routed to. A terminal's program is its line editor
+//! and its screen (the shell itself, with the disk, is one for all terminals: `image::host::Shell`);
+//! a browser's is the number of its session in the network thread (`worker.rt`). Pure: no I/O.
+
+use browse::Input as WebInput;
+use desk::{Desk, Event};
+use gfx::Surface;
+use shell::LineEditor;
+use std::mem;
+use term::Screen;
+
+ghost { from native.List use get_elem?, set };
+ghost { use Rattle.desk.specs as desk };
+
+/// A terminal: its line editor and its screen, a text grid of the window's size.
+#[derive(Drop)]
+pub struct Term {
+    pub editor: LineEditor,
+    pub screen: Screen,
+}
+
+/// What runs in a window.
+#[derive(Drop)]
+pub enum Prog {
+    /// A terminal of the shell.
+    Terminal(Term),
+    /// A browser: its session's number in the network thread.
+    Browser(usize),
+}
+
+/// A window's id and its program.
+#[derive(Drop)]
+pub struct Entry {
+    pub id: usize,
+    pub prog: Prog,
+}
+
+/// What an event to a program asks of the rest of the system.
+#[derive(Drop)]
+pub enum Effect {
+    /// Bytes for the console: a terminal's line editor echoed them (they are on its screen already).
+    Echo(Vec<u8>),
+    /// A line a terminal finished, for the shell to run.
+    Line(Vec<u8>),
+    /// An input for browser session `n`.
+    ToWeb(usize, WebInput),
+}
+
+/// The table: each window's program.
+#[derive(Drop)]
+pub struct Apps {
+    entries: Vec<Entry>,
+}
+
+/// The index of the first entry of window `id`.
+fn find(entries: &Vec<Entry>, id: usize) -> Option<usize>
+    ensures hit {
+        (i : ℕ) → result ≡ Some i → (i < length entries.now) × (e : _) × (get_elem? entries.now i ≡ Some e) × (e.id ≡ id)
+          × ((j : ℕ) (f : _) → j < i → get_elem? entries.now j ≡ Some f → f.id ≢ id)
+    }
+    ensures miss { result ≡ None → specs.NoEntry entries.now id }
+{
+    let mut i = 0;
+    while i < entries.len() {
+        if entries[i].id == id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A byte typed to a terminal (`specs.TermKey`).
+fn term_key(t: Term, b: u8) -> (Term, Vec<Effect>)
+    ensures { specs.TermKey t b result.0 result.1 }
+{
+    let mut t = t;
+    let mut echo = Vec::new();
+    let line = t.editor.feed(b, &mut echo);
+    t.screen.feed(echo.as_slice());
+    let mut fx = Vec::new();
+    fx.push(Effect::Echo(echo));
+    match line {
+        Some(l) => fx.push(Effect::Line(l)),
+        None => {}
+    }
+    (t, fx)
+}
+
+/// One input for browser session `n`.
+fn to_web(n: usize, input: WebInput) -> Vec<Effect>
+    ensures { result ≡ [ types.ToWeb n input ] }
+{
+    let mut fx = Vec::new();
+    fx.push(Effect::ToWeb(n, input));
+    fx
+}
+
+/// What an event does to a program (`specs.ProgSteps`).
+fn step_prog(p: Prog, ev: Event) -> (Prog, Vec<Effect>)
+    ensures { specs.ProgSteps p ev result.0 result.1 }
+{
+    match p {
+        Prog::Terminal(t) => match ev {
+            Event::Typed(b) => {
+                let (t2, fx) = term_key(t, b);
+                (Prog::Terminal(t2), fx)
+            }
+            Event::Clicked(_, _) => (Prog::Terminal(t), Vec::new()),
+        },
+        Prog::Browser(n) => match ev {
+            Event::Typed(b) => (Prog::Browser(n), to_web(n, WebInput::Key(b))),
+            Event::Clicked(x, y) => (Prog::Browser(n), to_web(n, WebInput::Mouse(x, y, true))),
+        },
+    }
+}
+
+/// The shell's text put on a terminal's screen (`specs.ProgFed`).
+fn feed_prog(p: Prog, bytes: &[u8]) -> Prog
+    ensures { specs.ProgFed p bytes.now result }
+{
+    match p {
+        Prog::Terminal(t) => {
+            let mut t = t;
+            t.screen.feed(bytes);
+            Prog::Terminal(t)
+        }
+        Prog::Browser(n) => Prog::Browser(n),
+    }
+}
+
+/// An entry's program stepped by the event; its id stays.
+fn step_entry(e: &mut Entry, ev: Event) -> Vec<Effect>
+    ensures { (e.new.id ≡ e.old.id) × specs.ProgSteps e.old.prog ev e.new.prog result }
+{
+    let prog = mem::replace(&mut e.prog, Prog::Browser(0));
+    let (prog, fx) = step_prog(prog, ev);
+    e.prog = prog;
+    fx
+}
+
+/// An entry with the shell's text put on its screen; its id stays.
+fn feed_entry(e: &mut Entry, bytes: &[u8])
+    ensures { (e.new.id ≡ e.old.id) × specs.ProgFed e.old.prog bytes.now e.new.prog }
+{
+    let prog = mem::replace(&mut e.prog, Prog::Browser(0));
+    e.prog = feed_prog(prog, bytes);
+}
+
+/// The entry at `i` with its program stepped by the event.
+fn step_at(entries: &mut Vec<Entry>, i: usize, ev: Event) -> Vec<Effect>
+    requires { i < length entries.old }
+    ensures {
+        (e : _) × (e' : _) × (get_elem? entries.old i ≡ Some e) × (entries.new ≡ set entries.old i e')
+          × (e'.id ≡ e.id) × specs.ProgSteps e.prog ev e'.prog result
+    }
+{
+    step_entry(&mut entries[i], ev)
+}
+
+/// The entry at `i` with the shell's text put on its screen.
+fn feed_at(entries: &mut Vec<Entry>, i: usize, bytes: &[u8])
+    requires { i < length entries.old }
+    ensures {
+        (e : _) × (e' : _) × (get_elem? entries.old i ≡ Some e) × (entries.new ≡ set entries.old i e')
+          × (e'.id ≡ e.id) × specs.ProgFed e.prog bytes.now e'.prog
+    }
+{
+    feed_entry(&mut entries[i], bytes);
+}
+
+impl Apps {
+    /// No programs.
+    pub fn new() -> Apps
+        ensures { result.entries ≡ [] }
+    {
+        Apps { entries: Vec::new() }
+    }
+
+    /// Window `id` runs `prog`.
+    pub fn add(&mut self, id: usize, prog: Prog)
+        ensures { self.new.entries ≡ self.old.entries ++ [ record { id = id; prog = prog } ] }
+    {
+        self.entries.push(Entry { id, prog });
+    }
+
+    /// Delivers an event that `desk::route` gave window `id` to its program. Only that window's
+    /// program may change (`only`), as `specs.Delivered` says (`delivered`); the effects are what the
+    /// rest of the system must do.
+    pub fn deliver(&mut self, id: usize, ev: Event) -> Vec<Effect>
+        ensures only { specs.OnlyAt self.old.entries self.new.entries id }
+        ensures delivered { specs.Delivered self.old.entries self.new.entries id ev result }
+    {
+        match find(&self.entries, id) {
+            None => Vec::new(),
+            Some(i) => step_at(&mut self.entries, i, ev),
+        }
+    }
+
+    /// Puts text the shell printed on window `id`'s screen, if it is a terminal. Only that window's
+    /// program may change (`only`), as `specs.Fed` says (`fed`).
+    pub fn feed(&mut self, id: usize, bytes: &[u8])
+        ensures only { specs.OnlyAt self.old.entries self.new.entries id }
+        ensures fed { specs.Fed self.old.entries self.new.entries id bytes.now }
+    {
+        match find(&self.entries, id) {
+            None => {}
+            Some(i) => feed_at(&mut self.entries, i, bytes),
+        }
+    }
+
+    /// The program of window `id`: 1 for a terminal, 2 for a browser, 0 if there is none.
+    pub fn kind(&self, id: usize) -> usize {
+        match find(&self.entries, id) {
+            None => 0,
+            Some(i) => match &self.entries[i].prog {
+                Prog::Terminal(_) => 1,
+                Prog::Browser(_) => 2,
+            },
+        }
+    }
+
+    /// The session number of window `id`, if it is a browser.
+    pub fn session(&self, id: usize) -> Option<usize> {
+        match find(&self.entries, id) {
+            None => None,
+            Some(i) => match &self.entries[i].prog {
+                Prog::Terminal(_) => None,
+                Prog::Browser(n) => Some(*n),
+            },
+        }
+    }
+
+    /// The window of browser session `n`, if it has one.
+    pub fn window_of(&self, n: usize) -> Option<usize> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match &self.entries[i].prog {
+                Prog::Browser(m) => {
+                    if *m == n {
+                        return Some(self.entries[i].id);
+                    }
+                }
+                Prog::Terminal(_) => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The first terminal's window, if there is one: the one the serial console types to.
+    pub fn first_terminal(&self) -> Option<usize> {
+        let mut i = 0;
+        while i < self.entries.len() {
+            match &self.entries[i].prog {
+                Prog::Terminal(_) => return Some(self.entries[i].id),
+                Prog::Browser(_) => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Takes window `id`'s entry out of the table.
+    pub fn remove(&mut self, id: usize) {
+        match find(&self.entries, id) {
+            None => {}
+            Some(i) => {
+                let _gone = self.entries.remove(i);
+            }
+        }
+    }
+
+    /// The picture of window `id`'s terminal (`specs.TermPicture`), if it is one.
+    pub fn picture(&self, id: usize) -> Option<Surface>
+        ensures {
+            (s : _) → result ≡ Some s
+              → (i : ℕ) × (e : _) × (t : _) × (get_elem? self.now.entries i ≡ Some e) × (e.id ≡ id)
+                × (e.prog ≡ types.Terminal t) × specs.TermPicture t s
+        }
+    {
+        match find(&self.entries, id) {
+            None => None,
+            Some(i) => match &self.entries[i].prog {
+                Prog::Terminal(t) => term_picture(t),
+                Prog::Browser(_) => None,
+            },
+        }
+    }
+}
+
+/// The picture of a terminal's window: its screen drawn on a surface the size of its grid.
+fn term_picture(t: &Term) -> Option<Surface>
+    ensures { (s : _) → result ≡ Some s → specs.TermPicture t.now s }
+{
+    let g = t.screen.grid();
+    if g.cols() > 128 || g.rows() > 48 {
+        return None;
+    }
+    match Surface::new(8 * g.cols(), 16 * g.rows(), 0) {
+        Some(s) => {
+            let mut s = s;
+            t.screen.draw(&mut s);
+            Some(s)
+        }
+        None => None,
+    }
+}
+
+/// Gives window `id` the picture of its terminal, if it is one: then the desk's window `id` has that
+/// picture as its contents (`desk.replace_win`), so what the window shows is the terminal's screen.
+pub fn show_terminal(d: &mut Desk, apps: &Apps, id: usize) -> bool
+    ensures shows {
+        result ≡ true → (s : _) × (d.new ≡ (desk.replace_win d.old id s).0) × ((desk.replace_win d.old id s).1 ≡ true)
+          × (i : ℕ) × (e : _) × (t : _) × (get_elem? apps.now.entries i ≡ Some e) × (e.id ≡ id)
+          × (e.prog ≡ types.Terminal t) × specs.TermPicture t s
+    }
+{
+    match apps.picture(id) {
+        Some(s) => d.replace(id, s),
+        None => false,
+    }
+}

@@ -75,6 +75,22 @@ and the same holds (the crash clause below covers whatever step 1 left). If step
 image prints `fatal: the disk write failed` and exits with status 3, since it can't know whether
 the record is on the disk; the next boot recovers one or the other state.
 
+## The shell in another program: `src/host.rt` and `//imagelib:image`
+
+`image::host::Shell` (added in wave 7 for `system/desktop`) is this program's shell as a value that a
+window system drives: `Shell::boot(path, read_only, shown)` does what `run` does before the loop
+(capabilities, opening and reading the disk, `Journal::boot`, the repair write, the banner) with no
+display; `shell.line(line, shown)` runs one finished line as `handle_line` does, appending each
+message printed in full to `shown` (for the caller's screen); `shell.echo(bytes)` writes a line
+editor's echo to the console; `store()`, `end()`, `sync()`, `read_console(sender)`, `close()`.
+Their contracts are this crate's: `line`'s clause `io` is `specs.Handled disk None (permits …)` for
+the journal before and after, with the disk, the table, the shell's capability and the journal's
+writable flag unchanged (`run_command_shown`, `handle_line_shown` and `say_shown` are copies of
+`run_command`, `handle_line` and `say` with no display and an `ensures shown` clause; proofs in
+`proofs/Host.antt`). `//imagelib:image` builds the same sources, specs and proofs as a library crate
+named `image`, with `fn main` left out of its copy of `src/main.rt` (a crate with a `main` sets the
+program's allocator, and only one crate may).
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,

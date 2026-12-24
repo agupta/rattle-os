@@ -68,6 +68,11 @@ detail); `Effect::Quit` is added for `q`; a mouse event's flag is "pressed now",
 button state; the crate depends on `//doc` and `//gfx` only (`term`, `store` and `chan` are used by
 the demo). The page shown is kept apart from the history of earlier pages.
 
+`b.draw_window(&mut s)` (added in wave 7 for `system/desktop`) draws the browser for a window of
+`s`'s size: no pointer of its own, the status line along the bottom 24 rows of `s`
+(`specs.window_px b h`, `specs.status_at`); the page keeps its 126 × 44 layout, cut by the surface
+and the status line. On 1024 × 768 it is `draw`'s picture without the pointer.
+
 ## What is proved
 
 Specs: `specs/State.antt` (the state and the transition function `specs.step`), `specs/Mouse.antt`

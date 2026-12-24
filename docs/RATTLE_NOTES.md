@@ -617,3 +617,33 @@ From `image` on the display:
   requires them.
 - QEMU drags over QMP: `tests/qmp.py press` / `release` hold and release the left button; `move`
   between them sends packets with the button bit set, which `MouseDecoder::left()` reports.
+
+## The desktop (wave 7): one program from several crates
+
+- **A binary crate as a library:** a crate with a `main` sets the program's allocator, so a program
+  that depends on another binary's root fails its verdict with ``error: `image` and `desktop` both
+  define `global::extern-Held` ``. `//imagelib:image` builds `image`'s sources as a library crate of
+  the same name from a genrule copy of `src/main.rt` with `fn main` cut out (awk from its line to the
+  next `}` in column 0); the other sources are copied beside it so the root's `mod` lines find them,
+  and the specs and proofs are `image`'s own filegroups. `crate_features` only reach `.rs` files, so
+  `#[cfg(feature = …)]` is no way out for `.rt`.
+- **Values that can't be dropped:** a struct holding a `chan::Sender` or a linear value (such as
+  `image::host::Shell`) can't derive `Drop`; leave the derive off and destructure it at the end with
+  every field named (`let Web { tabs: _, …, out, … } = self; out.close();`). `..` is not needed.
+- **Threads make no system calls:** a spawned closure can't call a function with an `io` clause
+  (the clock, `/random`, writes). A worker thread gets the time and random values in messages from
+  the main thread and sends back what to write (frames, pictures, log lines); state its pure steps
+  with ordinary `ensures` (e.g. `Emitted` / `StackRan` with `[]` as the frames before) and prove the
+  writes on the main thread (`send_frames`).
+- **Never block both ways:** if the main thread sends to a worker that also sends to it, use
+  `try_send` from the main thread with a queue of its own, retried after each batch.
+- **Indexing after `&mut self` calls:** a method call that takes `&mut self` loses what was known of
+  `self.tabs.len()`; check `if i >= self.tabs.len() { return; }` again after it, give lookups an
+  `ensures { (i : ℕ) → result ≡ Some i → i < length self.now.tabs }`, or pass disjoint fields to a
+  free function (`prepare_tab(&mut self.tabs[i], &mut self.entropy, now)`).
+- **Table updates by entry:** to step one entry of a `Vec` of structs by value, write a function on
+  `&mut Entry` (`mem::replace` the field out, step, put it back) with `ensures (e.new.id ≡ e.old.id)
+  × …`, and call it on `&mut entries[i]`; the caller then knows `entries.new ≡ set entries.old i e'`
+  and `OnlyAt`-style clauses follow from `at_set_same`, `at_set_other` and `length-set`.
+- `stack::Output` is not `Clone`: with several sessions on one stack, decide whose each output is
+  (the desktop runs one fetch at a time) rather than copying it to every session.

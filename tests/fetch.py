@@ -83,12 +83,12 @@ EXPECT = [
 
 # The requests the server must receive, each exactly once: wire::write_request's bytes.
 REQUESTS = [
-    b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
-    b"GET /big HTTP/1.1\r\nHost: www.fetch.test\r\n\r\n",
-    b"GET /chunked HTTP/1.1\r\nHost: www.fetch.test\r\n\r\n",
-    b"GET /redirect HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
-    b"GET /small HTTP/1.1\r\nHost: www.fetch.test\r\n\r\n",
-    b"GET /missing HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
+    b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+    b"GET /big HTTP/1.1\r\nHost: www.fetch.test\r\nUser-Agent: rattle-os\r\n\r\n",
+    b"GET /chunked HTTP/1.1\r\nHost: www.fetch.test\r\nUser-Agent: rattle-os\r\n\r\n",
+    b"GET /redirect HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+    b"GET /small HTTP/1.1\r\nHost: www.fetch.test\r\nUser-Agent: rattle-os\r\n\r\n",
+    b"GET /missing HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
 ]
 
 

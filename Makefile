@@ -135,3 +135,11 @@ build/https.elf: $(shell find system/fetch system/trust system/tls system/x509 s
 	timeout 1800 tools/rbuild build //fetch/... //trust
 	timeout 300 tools/rbuild fetch //fetch/https:https $@
 test: build/https.elf
+# The system as one program (system/desktop): the desk with the persistent shell in terminal windows
+# and the browser in browser windows, on /fb, /kbd, /mouse, /net and /disk.
+# `make run INIT=build/desktop.elf SCREEN=gtk` to use it by hand; tests/desktop.py drives it over QMP.
+build/desktop.elf: $(shell find system -name "*.rt" -o -name "*.antt" -o -name BUILD.bazel)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //desktop //imagelib:image
+	timeout 300 tools/rbuild fetch //desktop:desktop $@
+test: build/desktop.elf
