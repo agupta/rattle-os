@@ -47,6 +47,11 @@ The code is in `src/lib.rt`, `src/route.rt` (next hop, ARP cache, routing), `src
   - `Bind(port)`: receive UDP on `port`. At most 16 ports can be bound.
   - `UdpSend(src_port, ip, dst_port, data)`: send a UDP datagram. Data of 1400 bytes or more is
     dropped.
+- **Resets.** A received TCP segment that names no slot is answered as RFC 9293's CLOSED
+  answers it (tcp's `reset_reply`); one that names a slot gets the reset that slot's connection
+  owes (tcp's `reset_for`: when it has `Ended`, in LISTEN, in SYN-SENT for a wrong ACK). The
+  reset is decided on the slot before its step and sent after the step's segments
+  (`on_tcp`, `table::reset_owed`, `send_reset`). An RST is never answered.
 - **The outputs** are:
   - `Opened(slot)` and `Full`: the answer to `Connect`;
   - `Data(slot, bytes)`: bytes that tcp delivered;
@@ -91,6 +96,16 @@ The pieces behind it are:
   `sent-trans` compose it.
 - `route::next_hop`, `lookup`, `learn` and `arp_request` each equal their spec.
 - `on_frame` uses `outcome-out`, which takes respond's `Outcome` to `Emitted`.
+
+### Resets
+
+`table::reset_owed` has `result ≡ specs.reset_owed slots src h p` (`specs/Table.antt`: tcp's
+`reset_reply` if `find` gives no slot, else tcp's `reset_for` on that slot's control block; proof
+`table-reset_owed-returns`) and `form`: any reset it gives is in RFC 9293's form for the segment
+(tcp's `ResetForm`). With tcp's `quiet`, a slot that owes a reset is left unchanged by its step.
+The reset frames are covered by the `frames` clause like every other frame (`on_tcp` frames
+proof: `sent-trans`). That the frame `on_tcp` sends carries exactly `reset_owed`'s header is
+tested, not proved (the `frames` clause describes addresses, not TCP contents).
 
 ### `Stack::step`: the `slots` clause
 
@@ -200,7 +215,7 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 8 tests):
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //stack:all`, 9 tests):
   - ARP requests and pings are answered byte for byte as `respond` answers them.
   - A UDP datagram waits for ARP. An off-subnet one asks for the gateway. Both go out, to the
     peer's MAC, once the reply comes.
@@ -209,6 +224,8 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
     a 30000-byte one (beyond the 16384-byte window), and two lossy runs (every 5th or every 3rd of
     our frames dropped). Each checks the exact bytes, the peer's close and the request received.
   - 200 garbage frames change nothing visible.
+  - `closed_port_answered_with_reset`: a SYN and an ACK to ports with no connection get
+    RST|ACK (SEQ 0, ACK SEG.SEQ+1) and RST (SEQ SEG.ACK) with no data; an RST gets nothing.
   - `slots_freed_after_time_wait`: eight connections closed from our side wait out TIME-WAIT
     in their slots; with all eight there a ninth `Connect` is refused (`Full`); after 300 timer
     inputs every slot is `Ended`, free, and reused. The live connections' local ports are
@@ -272,3 +289,9 @@ receive side, not its 1024-entry queue limit. `nucleus/kernel.c` has `#define NR
 frames. netd is single-threaded and writes each reply before its next read, with one frame in
 flight at a time, so a burst of pings soon fills 16 buffers. This was found by reading the source
 and was not confirmed by experiment.
+
+## Mutation checks (tcp3)
+
+- **Wrong reset sequence number** (`table::reset_owed` answering a segment for no connection with
+  SEQ = SEG.SEQ instead of tcp's header): the build fails, `form` unproved for
+  `table-reset_owed` (and its `returns` proof fails at `proofs/Stack.antt`).

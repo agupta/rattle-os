@@ -37,6 +37,11 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - The caller writes each segment with `write` and feeds parsed segments back as `Event::Segment`.
     `Tick` is the clock: the retransmission timer and 2MSL count in ticks (the stack's demo
     ticks every 200 ms).
+- `reset_reply(h: &TcpHeader, p: &[u8]) -> Option<TcpHeader>`: the reset RFC 9293 sends (3.10.7.1,
+  CLOSED) in answer to segment `h` with data `p` when there is no connection for it, to be sent
+  with no data. `reset_for(t: &Tcb, h, p) -> Option<TcpHeader>`: the reset a connection owes the
+  segment (as CLOSED when it is `Closed` or `Ended`; LISTEN and SYN-SENT, below). Both return
+  `None` for a segment that carries RST. The stack calls them; `step` never sends a reset.
 - `State` has the RFC 9293 states, plus `Ended` for a connection that was reset, abandoned or fully
   closed. `Tcb` holds the variables:
   - `una`, our SND.UNA;
@@ -235,6 +240,22 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   being empty). By induction over any run, the invariants hold after every step, provided each
   step's hypotheses hold.
 
+### Resets (`reset_reply`, `reset_for`; RFC 9293 3.10.7)
+
+- **`reset_reply`** has `result ≡ specs.reset_reply h p` and **`form`**: any reset it returns
+  has `ResetForm h p r` (`specs/Conn.antt`): the segment had no RST; the reset has the segment's
+  ports swapped, RST set, no SYN, no FIN, window 0; if the segment had ACK, `r.seq ≡ h.ack` and
+  no ACK (`<SEQ=SEG.ACK><CTL=RST>`), else `r.seq ≡ 0`, `r.ack ≡ seq_add h.seq (seg_len h p)`
+  (SEG.SEQ + SEG.LEN, SYN and FIN counted) and ACK set (`<SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>`).
+- **`reset_for`** has `result ≡ specs.reset_for t h p`, the same **`form`**, and **`quiet`**: if
+  it returns a reset, the machine's step on that segment is `stay t buf` for every buffer:
+  the control block, buffer, output and delivered bytes are all unchanged. So a caller that
+  sends the reset and also steps the connection (as the stack does) sends nothing else for it.
+  `reset_for` answers: `Closed` and `Ended` as `reset_reply`; LISTEN, a segment to our port
+  with ACK and without RST (3.10.7.2); SYN-SENT, a segment on our 4-tuple with ACK, without RST,
+  whose ACK is not of our SYN (3.10.7.3).
+- These were proved by the default tactic (no lemma needed).
+
 ### The round-trip time estimator (RFC 6298), as specified
 
 `specs/Conn.antt`, section "The round-trip time estimator"; all of it is in `arm`. One
@@ -265,7 +286,7 @@ restates it, so it is checked by the tests below rather than by a separate theor
 
 ## What is only tested
 
-`src/tests.rt`, 18 tests, all passing:
+`src/tests.rt`, 24 tests, all passing:
 
 - **Header vectors** (`syn_writes`, `syn_parses`, `data_round_trip`, `fin_odd_length`,
   `options_skipped`, `rejects`). The bytes and checksums come from an independent Python script
@@ -297,6 +318,10 @@ restates it, so it is checked by the tests below rather than by a separate theor
     of 5 ticks (there is no NewReno partial-ACK retransmit, RFC 6582); everything after each hole
     was queued, so each resend is followed at once by all bytes up to the next hole.
 
+- **Resets:** `reset_closed` (a SYN with 3 data bytes and SEG.SEQ = 2^32 − 2 gets SEQ 0,
+  ACK 2, RST|ACK; an ACK gets SEQ = SEG.ACK, RST; an RST gets nothing; an `Ended` connection
+  answers as CLOSED) and `reset_listen_synsent` (LISTEN resets an ACK, not a SYN; SYN-SENT resets
+  a SYN|ACK acknowledging the wrong number, not the right one; ESTABLISHED gives none).
 - **RTT estimator:** `rtt_estimate`: after the handshake's sample of 0 ticks, four exchanges
   whose ACK comes back 4 ticks after the segment give SRTT×8 = 4, 8, 11, 14, RTTVAR×4 = 4, 6, 8,
   8 and RTO = 5, 7, 9, 9 ticks (worked out by hand from RFC 6298's formulas). `rto_backoff`
@@ -372,7 +397,10 @@ restates it, so it is checked by the tests below rather than by a separate theor
   - Fast retransmit on the third duplicate ACK; no fast recovery or NewReno.
   - TIME-WAIT lasts 300 ticks (2MSL with MSL = 30 s), then the connection is `Ended`.
 - **Resets.**
-  - No RST is ever sent.
+  - `step` sends no RST; `reset_reply` and `reset_for` give the resets of 3.10.7.1 to 3.10.7.3
+    for the caller to send. Not done: the reset for an unacceptable ACK in SYN-RECEIVED
+    (3.10.7.4: our machine answers it with an ACK and drops it), and resets on `Close` with
+    unread data or on abort.
   - An RST is accepted only at exactly RCV.NXT (RFC 5961); elsewhere, and for a SYN in a
     synchronized state, a challenge ACK is sent.
   - In SYN-SENT an RST is taken only with an acceptable ACK.
@@ -425,6 +453,11 @@ Mutations for the tcp3 work (same procedure):
   `win-push-data`; `omega` finds cwnd = 0, wnd = 1, one byte sent.
 - **No RTO floor** (`rto_of` without `max rto_min`, spec and code): `rto_range` fails at
   `rto-range` (`omega` finds a computed RTO below 5).
+- **Reset in LISTEN for any segment** (`reset_for` without the ACK test, spec and code): the
+  build fails, `quiet` and `form` unproved for `conn-reset_for` (a SYN in LISTEN starts a
+  connection, so the step is not `stay`).
+- **Reset ACK without SYN/FIN counted** (`length p` for `seg_len h p` in `reset_reply`, spec and
+  code): `form` fails for `conn-reset_reply`.
 - **Karn's rule broken** (a timeout no longer stops the measurement, spec and code): `karn`
   fails at `karn-off`.
 
