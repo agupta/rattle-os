@@ -145,7 +145,9 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
     - On any other event, a is the host itself, read as a dotted quad (`ipv4_literal g.host ≡
       Some a`).
   - **`Write k r`**: k is the connection the fetch held, which was still opening, so this is the
-    only write. r is exactly `wire::write_request "GET" host path []` for its host and path.
+    only write. r is exactly `wire::write_request "GET" host path user_agent` for its host and
+    path, where `user_agent` (`specs/Machine.antt`) is the one header `User-Agent: rattle-os`, which
+    names the system (added in wave 7 with `system/desktop`).
   - **`Shutdown k`**: only of the connection the fetch held.
   - **`Bind p`**: only the DNS port.
   - **`UdpSend sp ip dp q`**: from the DNS port, to port 53 of the resolver. q is exactly

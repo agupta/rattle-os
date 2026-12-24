@@ -511,13 +511,13 @@ def drive(lines, sock):
     return True
 
 
-REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\n\r\n" % p for p in
+REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n\r\n" % p for p in
             [b"/index.doc", b"/about.doc", b"/sub/page.doc", b"/missing.doc", b"/slow.doc", b"/plain.txt",
              b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html", b"/html/bare",
              b"/about.doc", b"/to-https"]]
 TLS_REQUESTS = {
-    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc")],
-    8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\n\r\n"],
+    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc")],
+    8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\n\r\n"],
     8445: [],
     8446: [],
 }

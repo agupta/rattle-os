@@ -213,20 +213,20 @@ def main():
         ("http://10.0.2.2:8092/small", (200, SMALL_BODY)),
     ]
     tls_requests = {
-        8443: [b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n",
-               b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n",
-               b"GET /to-http HTTP/1.1\r\nHost: rsa.https.test\r\n\r\n"],
-        8444: [b"GET /big HTTP/1.1\r\nHost: ec.https.test\r\n\r\n",
-               b"GET /close HTTP/1.1\r\nHost: ec.https.test\r\n\r\n"],
+        8443: [b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n",
+               b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n",
+               b"GET /to-http HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n"],
+        8444: [b"GET /big HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\n\r\n",
+               b"GET /close HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\n\r\n"],
         8445: [],
         8446: [],
     }
     plain_requests = [
-        b"GET /rsa-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
-        b"GET /ec-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
-        b"GET /to-https HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
-        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
-        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\n\r\n",
+        b"GET /rsa-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+        b"GET /ec-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+        b"GET /to-https HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
     ]
     stop = threading.Event()
     counts = {"dropped": 0}
