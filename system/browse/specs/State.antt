@@ -19,12 +19,15 @@ from Rattle.browse.types use Input, Key, Mouse, Loaded, Effect, Load, Redraw, Qu
 from Rattle.doc.types use Style, Anchor
 from Rattle.doc.specs.Layout use Line, gap, layout, Each
 from Rattle.doc.specs.Format use parse
-from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, anchor, hit
+from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, set_rows, max_top, anchor, hit
+from Rattle.doc.specs.Place use block_of, block_start, StartsBlock
 
 -- ---- Sizes
 --
--- The page is laid out at 126 columns and shown 44 text rows high (8 × 16-pixel cells), with its
--- top-left corner at (8, 32) on the 1024 × 768 screen. The address line holds up to 120 bytes.
+-- On the 1024 × 768 screen the page is laid out at 126 columns and shown 44 text rows high (8 × 16
+-- pixel cells), with its top-left corner at (8, 32). A browser in a window of another size lays its
+-- pages out at the window's columns and shows the window's rows (`resize`): from 3 to 126 columns
+-- and from 1 to 44 rows. The address line holds up to 120 bytes.
 
 abbrev pub view_columns : ℕ
 view_columns = 126
@@ -41,20 +44,40 @@ view_y = 32
 abbrev pub max_address : ℕ
 max_address = 120
 
+-- The columns and rows a browser uses when asked for c columns and r rows: kept between 3 and 126
+-- columns and between 1 and 44 rows.
+abbrev pub clamp_columns : ℕ → ℕ
+clamp_columns c = min (max c 3) view_columns
+
+abbrev pub clamp_rows : ℕ → ℕ
+clamp_rows r = min (max r 1) view_rows
+
+-- The columns and rows of the page in a window w × h pixels drawn by `Browser::draw_window`: the
+-- page starts at (8, 32), keeps 8 pixels on its right, and the status line takes the bottom 24
+-- rows. On 1024 × 768 that is 126 × 44.
+abbrev pub window_columns : ℕ → ℕ
+window_columns w = (w - 16) / 8
+
+abbrev pub window_rows : ℕ → ℕ
+window_rows h = (h - 56) / 16
+
 -- ---- The state
 --
--- A page: the target it was loaded from, the bytes loaded, a view of those bytes parsed and laid
--- out (doc's `View`: the lines, the top line, the rows shown), and the selected link line, if any.
+-- A page: the target it was loaded from, the bytes loaded, the columns it is laid out at, a view of
+-- those bytes parsed and laid out (doc's `View`: the lines, the top line, the rows shown), and the
+-- selected link line, if any.
 pub record Page : Type 0 where
   pub target : List ℕ
   pub bytes : List ℕ
+  pub columns : ℕ
   pub view : View
   pub selected : Option ℕ
 
 -- The browser: the page shown, the pages before it (the most recent last), whether the address
 -- line is being edited and what it holds, the target of the load asked for and not yet answered,
--- the target of the last load that found nothing (cleared by the next load asked for), and the
--- pointer.
+-- the target of the last load that found nothing (cleared by the next load asked for), the
+-- pointer, and the columns and rows the page shown is laid out at and shows (`Browser`'s invariant
+-- `sized`: the page shown has them; pages on the history keep those they were shown at).
 pub record Browser : Type 0 where
   pub page : Page
   pub history : List Page
@@ -64,18 +87,35 @@ pub record Browser : Type 0 where
   pub missing : Option (List ℕ)
   pub px : ℕ
   pub py : ℕ
+  pub columns : ℕ
+  pub rows : ℕ
 
--- A page freshly loaded from `t`: its bytes parsed and laid out, from the first line, nothing
--- selected.
-abbrev pub fresh : List ℕ → List ℕ → Page
-fresh t bytes =
-    record { target = t; bytes = bytes; view = record { lines = layout view_columns (parse bytes); top = 0; rows = view_rows };
+-- A page freshly loaded from `t`, for c columns and r rows: its bytes parsed and laid out at c
+-- columns, shown r rows high from the first line, nothing selected.
+abbrev pub fresh_at : ℕ → ℕ → List ℕ → List ℕ → Page
+fresh_at c r t bytes =
+    record { target = t; bytes = bytes; columns = c; view = record { lines = layout c (parse bytes); top = 0; rows = r };
              selected = None }
 
--- The browser at start: showing the page loaded from `t`, the pointer in the middle of the screen.
+-- The same on the screen: 126 columns, 44 rows.
+abbrev pub fresh : List ℕ → List ℕ → Page
+fresh t bytes = fresh_at view_columns view_rows t bytes
+
+-- The same at browser b's size.
+abbrev pub fresh_in : Browser → List ℕ → List ℕ → Page
+fresh_in b t bytes = fresh_at b.columns b.rows t bytes
+
+-- The browser at start: showing the page loaded from `t`, the pointer in the middle of the screen,
+-- at the screen's size (126 columns, 44 rows).
 abbrev pub start : List ℕ → List ℕ → Browser
 start t bytes = record { page = fresh t bytes; history = []; editing = false; address = []; pending = None;
-                         missing = None; px = 512; py = 384 }
+                         missing = None; px = 512; py = 384; columns = view_columns; rows = view_rows }
+
+-- The same for c columns and r rows (clamped).
+abbrev pub start_at : ℕ → ℕ → List ℕ → List ℕ → Browser
+start_at c r t bytes =
+    record { page = fresh_at (clamp_columns c) (clamp_rows r) t bytes; history = []; editing = false; address = [];
+             pending = None; missing = None; px = 512; py = 384; columns = clamp_columns c; rows = clamp_rows r }
 
 -- What every page keeps true (the code's `Page` type keeps it as its invariant): the selection, if
 -- any, is a link line of the page's lines.
@@ -115,6 +155,39 @@ prev_link p = scan_prev p.view.lines (prev_end p)
 abbrev pub reveal : View → ℕ → View
 reveal v i = cond (ltb i v.top) (scroll_to v i) (cond (leb (v.top + v.rows) i) (scroll_to v (i + 1 - v.rows)) v)
 
+-- ---- Laying a page out again at another size
+--
+-- A page laid out at another width is the same bytes laid out again. Its top line is the first line
+-- of the block (doc's `block_of`: the paragraph, heading, item, link or preformatted block) that held
+-- the top line before, or the last screenful if that line is below it (`scroll_to` clamps). The
+-- selected link line, if any, becomes the first line of its block if that line is a link line, and
+-- nothing is selected otherwise.
+
+abbrev pub sel_at : List Line → ℕ → Option ℕ
+sel_at ls j = cond (anchor (get_or ls j gap).style) (Some j) None
+
+abbrev pub moved : List Line → List Line → Option ℕ → Option ℕ
+moved old ls None = None
+moved old ls (Some i) = sel_at ls (block_start ls (block_of old i))
+
+abbrev pub relaid : ℕ → ℕ → Page → Page
+relaid c r p =
+    record { target = p.target; bytes = p.bytes; columns = c;
+             view = scroll_to (record { lines = layout c (parse p.bytes); top = 0; rows = r })
+                      (block_start (layout c (parse p.bytes)) (block_of p.view.lines p.view.top));
+             selected = moved p.view.lines (layout c (parse p.bytes)) p.selected }
+
+-- Page p for c columns and r rows: unchanged if it has them; with only its rows changed (doc's
+-- `set_rows`: the top line stays unless the view must move up) if it has c columns; else laid out
+-- again.
+abbrev pub fit : ℕ → ℕ → Page → Page
+fit c r p = cond (eqb p.columns c) (cond (eqb p.view.rows r) p (record p { view = set_rows p.view r })) (relaid c r p)
+
+-- The browser for c columns and r rows (clamped): the page shown fits them at once; pages on the
+-- history are fitted when they come back (`back`).
+abbrev pub resize : Browser → ℕ → ℕ → Browser
+resize b c r = record b { page = fit (clamp_columns c) (clamp_rows r) b.page; columns = clamp_columns c; rows = clamp_rows r }
+
 -- ---- Steps
 --
 -- Each step gives the new state and the effects asked for, in order: `Load t` (fetch target t and
@@ -136,16 +209,19 @@ abbrev pub follow : Browser → Browser × List Effect
 follow b = elim b.page.selected [ None ↦ (b, []) | Some i ↦ issue b (get_or b.page.view.lines i gap).target ]
 
 abbrev pub blank : Page
-blank = record { target = []; bytes = []; view = record { lines = []; top = 0; rows = 0 }; selected = None }
+blank = record { target = []; bytes = []; columns = 0; view = record { lines = []; top = 0; rows = 0 }; selected = None }
 
 -- Back: the most recent page of the history comes back as it was (scroll position and selection
--- included) and leaves the history; with no history, nothing happens.
+-- included), fitted to the browser's size (`fit`: unchanged if the browser was not resized since it
+-- was shown), and leaves the history; with no history, nothing happens.
 abbrev pub back : Browser → Browser × List Effect
 back b = cond (eqb (length b.history) 0) (b, [])
-    (record b { page = get_or b.history (length b.history - 1) blank; history = take (length b.history - 1) b.history },
+    (record b { page = fit b.columns b.rows (get_or b.history (length b.history - 1) blank);
+                history = take (length b.history - 1) b.history },
      [ Redraw ])
 
--- The keys while browsing (bytes from term's Keymap): j and k scroll by a line, d and u by a page,
+-- The keys while browsing (bytes from term's Keymap): j and k scroll by a line, d and u by a page
+-- (the browser's rows: 44 on the screen),
 -- n and p select the next and previous link, Enter follows it, b goes back, g starts editing an
 -- empty address line, q quits; any other byte does nothing.
 abbrev pub command : ℕ → Command
@@ -164,8 +240,8 @@ command c =
 abbrev pub run : Browser → Command → Browser × List Effect
 run b LineDown = (with_view b (scroll_down b.page.view 1), [ Redraw ])
 run b LineUp = (with_view b (scroll_up b.page.view 1), [ Redraw ])
-run b PageDown = (with_view b (scroll_down b.page.view view_rows), [ Redraw ])
-run b PageUp = (with_view b (scroll_up b.page.view view_rows), [ Redraw ])
+run b PageDown = (with_view b (scroll_down b.page.view b.rows), [ Redraw ])
+run b PageUp = (with_view b (scroll_up b.page.view b.rows), [ Redraw ])
 run b NextLink = select b (next_link b.page)
 run b PrevLink = select b (prev_link b.page)
 run b Follow = follow b
@@ -214,7 +290,7 @@ same (a ∷ x) (c ∷ y) = eqb a c && same x y
 abbrev pub accept : Browser → List ℕ → Option (List ℕ) → Browser × List Effect
 accept b t None = (record b { pending = None; missing = Some t }, [ Redraw ])
 accept b t (Some bytes) =
-    (record b { page = fresh t bytes; history = b.history ++ [ b.page ]; pending = None; missing = None }, [ Redraw ])
+    (record b { page = fresh_in b t bytes; history = b.history ++ [ b.page ]; pending = None; missing = None }, [ Redraw ])
 
 -- Only the answer for the pending target is taken; any other is ignored.
 abbrev pub loaded : Browser → List ℕ → Option (List ℕ) → Browser × List Effect
@@ -258,3 +334,23 @@ arrive b asked shown bytes =
 -- Giving up the pending load: nothing is pending any more, so its answer will be ignored.
 abbrev pub cancel : Browser → Browser × List Effect
 cancel b = elim b.pending [ None ↦ (b, []) | Some q ↦ (record b { pending = None }, [ Redraw ]) ]
+
+-- ---- What a resize keeps (`Browser::resize`, and `back` through `fit`)
+--
+-- Of the scroll position, from page p to page q = fit c r p: with the same columns, the same lines
+-- and the same top line, unless the view had to move up to its last screenful; laid out at other
+-- columns, the top line is the first line of the block that held p's top line, unless that line is
+-- past q's last screenful, and then q shows its last screenful, whose top line is in that block or
+-- an earlier one.
+abbrev pub TopKept : Page → Page → Type 0
+TopKept p q =
+    (eqb p.columns q.columns ≡ true
+      → (q.view.lines ≡ p.view.lines) × ((q.view.top ≡ p.view.top) ⊎ (q.view.top ≡ max_top q.view)))
+    × (eqb p.columns q.columns ≡ false
+      → ((block_of q.view.lines q.view.top ≡ block_of p.view.lines p.view.top) × StartsBlock q.view.lines q.view.top)
+        ⊎ ((q.view.top ≡ max_top q.view) × (block_of q.view.lines q.view.top ≤ block_of p.view.lines p.view.top)))
+
+-- Of the selection: a link line selected in q is in the block of the line selected in p (so it shows
+-- the same link: a link is one block).
+abbrev pub SelKept : Page → Page → Type 0
+SelKept p q = (j : ℕ) → q.selected ≡ Some j → (i : ℕ) × (p.selected ≡ Some i) × (block_of q.view.lines j ≡ block_of p.view.lines i)
