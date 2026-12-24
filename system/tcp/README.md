@@ -47,7 +47,9 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - `timer`: the retransmission timer, or the 2MSL timer in TIME-WAIT, in ticks (0 = off);
   - `rto`, the retransmission timeout in ticks (5 to 300);
   - `dupacks`, duplicate ACKs in a row (0 to 3; 3 is fast recovery);
-  - `cwnd` and `ssthresh`, the congestion window and slow-start threshold in bytes (RFC 5681).
+  - `cwnd` and `ssthresh`, the congestion window and slow-start threshold in bytes (RFC 5681);
+  - `srtt` (in eighths of a tick), `rttvar` (in quarters), `measured`, and the running
+    measurement `rtt_on`, `rtt_seq`, `rtt_ticks` (RFC 6298).
 
   `Conn.buf` is the send buffer: the data not yet acknowledged, from SND.UNA on. `Conn.rq` is the
   reassembly queue: up to 32 received segments that start after RCV.NXT, in arrival order.
@@ -164,9 +166,18 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
 - **`time_wait_ends`**: the `Tick` that finds the timer at 1 or 0 in TIME-WAIT makes the state
   `Ended`. Lemma `tick-time-wait`.
 - **`backoff`** (RFC 6298 5.5): the `Tick` that finds the timer run out with something in flight
-  sets `rto` to `backoff old.rto = min (2 rto) rto_max`. Lemma `conn-backoff`. (When something
-  new is acknowledged `rto` goes back to `rto_min` = 5: that is in `spec`, `new_rto`, with no
-  separate clause.)
+  sets `rto` to `backoff old.rto = min (2 rto) rto_max`. Lemma `conn-backoff`.
+- **`rto_range`** (RFC 6298 2.4, 2.5): an `rto` within `rto_min` = 5 and `rto_max` = 300 ticks
+  stays within them. Lemma `rto-range`.
+- **`rto_estimate`** (RFC 6298 2.2, 2.3): after an ACK of new data (SND.UNA moved) on a step
+  that is not a timeout, `rto ≡ cond measured (rto_of srtt rttvar) rto_min` of the new control
+  block, where `rto_of s v = min (max rto_min (s/8 + max 1 v)) rto_max` is SRTT + max(G, 4·RTTVAR)
+  with G = 1 tick, from the scaled estimates. Lemma `rto-est`. (tcp2 reset `rto` to `rto_min`
+  on every new ACK; that is still what happens while nothing is measured.)
+- **`karn`** (RFC 6298 section 3, Karn's algorithm): a step on which the retransmission timer
+  goes off or the third duplicate ACK arrives (the only steps that resend data) leaves no
+  measurement running (`rtt_on ≡ false`); a measurement begins only on a step that is neither.
+  So no sample times a retransmitted segment. Lemma `karn-off`.
 - **`dup_acks`**: a duplicate ACK (`is_dup`: our ports, ACK only, no data, acknowledges exactly
   SND.UNA, same window, data in flight) counts `dupacks` up to 3; a non-duplicate that moves
   SND.UNA resets it to 0. Lemma `conn-dups`. (tcp3: a timeout also resets it to 0, ending fast
@@ -224,6 +235,18 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   being empty). By induction over any run, the invariants hold after every step, provided each
   step's hypotheses hold.
 
+### The round-trip time estimator (RFC 6298), as specified
+
+`specs/Conn.antt`, section "The round-trip time estimator"; all of it is in `arm`. One
+measurement at a time: it begins on a step that sent new data (`sent_new`: SND.NXT moved further
+from SND.UNA) when none is running, with `rtt_seq` = SND.NXT; it counts ticks (`rtt_ticks`, at
+most 65535); the first ACK that covers `rtt_seq` on a step that is no timeout is a sample R =
+`rtt_ticks`. The first sample sets SRTT = R, RTTVAR = R/2; later ones RTTVAR = 3/4 RTTVAR + 1/4
+|SRTT − R| and SRTT = 7/8 SRTT + 1/8 R (2.2, 2.3), kept times 8 and 4 (the BSD scaling, integer
+division), capped at 8 and 4 times 65535. The handshake is measured too (our SYN is timed like
+data), so the first estimate usually comes from it. At the demo's 200 ms tick the samples on a
+local network are 0 ticks, so the RTO stays at its 1 s floor.
+
 ### Congestion control (RFC 5681), as specified
 
 `specs/Conn.antt` states the policy; the code is proved equal to it (`spec`), but no clause
@@ -274,6 +297,10 @@ restates it, so it is checked by the tests below rather than by a separate theor
     of 5 ticks (there is no NewReno partial-ACK retransmit, RFC 6582); everything after each hole
     was queued, so each resend is followed at once by all bytes up to the next hole.
 
+- **RTT estimator:** `rtt_estimate`: after the handshake's sample of 0 ticks, four exchanges
+  whose ACK comes back 4 ticks after the segment give SRTT×8 = 4, 8, 11, 14, RTTVAR×4 = 4, 6, 8,
+  8 and RTO = 5, 7, 9, 9 ticks (worked out by hand from RFC 6298's formulas). `rto_backoff`
+  also checks Karn: the ACK of a retransmitted segment gives no sample.
 - **Congestion control, one round trip per tick** (`rounds`: each tick, a's segments reach b, b's
   answers reach a, a's answers wait for the next tick; 40000 bytes):
   - `slow_start`: a sends 4, 8, 16, 31 (b's window), 17 segments in the five round trips; cwnd
@@ -337,8 +364,10 @@ restates it, so it is checked by the tests below rather than by a separate theor
     byte or starts within the window.
 - **Timers.**
   - The retransmission timeout starts at 5 ticks (1 s at the demo's 200 ms tick, RFC 6298's
-    initial value), doubles on each timeout up to 300, and returns to 5 when something new is
-    acknowledged. There is no RTT measurement (no SRTT/RTTVAR): RFC 6298's estimator is not done.
+    initial value), doubles on each timeout up to 300, and, when something new is acknowledged,
+    is recomputed from the RTT estimate (RFC 6298, above), which undoes the backoff (as BSD
+    does); 5 while nothing is measured. The clock granularity is one tick, so RTTs below a tick
+    measure as 0.
   - A timeout resends the oldest unacknowledged segment (data, then FIN; SYN while unacknowledged).
   - Fast retransmit on the third duplicate ACK; no fast recovery or NewReno.
   - TIME-WAIT lasts 300 ticks (2MSL with MSL = 30 s), then the connection is `Ended`.
@@ -394,6 +423,10 @@ Mutations for the tcp3 work (same procedure):
 
 - **The congestion window ignored** (`usable t = t.wnd`, spec and code): `window` fails at
   `win-push-data`; `omega` finds cwnd = 0, wnd = 1, one byte sent.
+- **No RTO floor** (`rto_of` without `max rto_min`, spec and code): `rto_range` fails at
+  `rto-range` (`omega` finds a computed RTO below 5).
+- **Karn's rule broken** (a timeout no longer stops the measurement, spec and code): `karn`
+  fails at `karn-off`.
 
 Removing the `in_order` guard from `deliver` is not a real mutation. Out-of-order segments then
 deliver nothing anyway (`drop` past the end), and the build still passed.
