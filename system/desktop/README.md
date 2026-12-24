@@ -5,17 +5,23 @@
 
 - **terminal windows** running the persistent shell of `image` (its journal and commands on
   `/disk`, through `image::host::Shell`, so every command keeps `image`'s disk contracts), each drawn
-  through `term::Screen` at 96 × 28 cells;
+  through `term::Screen` at 96 × 28 cells at first, and at the window's size after a resize;
 - **browser windows**, each a `nav::Session` drawn by `browse::Browser::draw_window` at 1016 × 720
   (with its frame, the desk's full height), all of them on one `stack::Stack` that a network thread
   owns;
 - a **top bar** (24 pixel rows): the time of day (UTC) and the keys.
 
-Keys: **F1** opens a terminal, **F2** a browser, **Alt-Tab** gives the focus to the next window,
-**Esc** stops the focused browser's load; everything else typed goes to the focused window. The
-pointer raises a window, drags it by its title bar, and clicks go to the window's program (a click
-on a browser's link follows it). The serial console types to the first terminal. `halt` in any
-terminal ends the shell (the disk is synced); the windows stay.
+Keys: **F1** opens a terminal, **F2** a browser, **F11** maximizes the top window (or restores
+it), **Alt-Tab** gives the focus to the next window, **Esc** stops the focused browser's load;
+everything else typed goes to the focused window. The pointer raises a window, drags it by its
+title bar, resizes it by the grip at its bottom-right corner, maximizes or restores it by a double
+click on its title bar, closes it by the red button at the right of its title bar, and clicks go to
+the window's program (a click on a browser's link follows it). A browser window's title is its
+page's title (the first line of the page, else its address). Closing a terminal ends its line
+editor and screen and syncs the shell's disk (`desktop: closed terminal N (disk synced)`); closing
+a browser drops its session in the network thread, with any connection its load held. With every
+window closed the bar, F1 and F2 still work. The serial console types to the first terminal. `halt`
+in any terminal ends the shell (the disk is synced); the windows stay.
 
 ```
 make build/desktop.elf
@@ -51,11 +57,16 @@ window says `loading`) and starts, on a new stack, when the other ends. So every
 belongs to the fetch under way, and each fetch has a fresh stack's connections, as `browse/web`.
 Session n's resolver port is 40053 + n.
 
-Sizes: `term::Screen::new` takes the size, so a terminal is 96 × 28 cells; `term::Screen::draw` (an
+Sizes: `term::Screen::new` takes the size, so a terminal opens at 96 × 28 cells; on `Resized(w, h)`
+it gets a new screen of `w / 8` × `h / 16` cells (1 to 128 × 48) that takes its transcript again (the
+text put on its screen, at most the last 8192 bytes once it passed 16384), so the text is laid out
+at the new width, and its window gets the picture of that size; `term::Screen::draw` (an
 addition, with its contract) draws it on a surface of any size. The browser's layout is 126 columns
 by 44 rows; `browse::Browser::draw_window` (an addition, with its contract) draws it for a window of
-any height, the status line along the bottom: in the 720-row window the last three rows of the page
-are behind the status line (j/d scroll to them). Browser windows open at (0, 0) and fill the desk;
+any size, the status line along the bottom: in the 720-row window the last three rows of the page
+are behind the status line (j/d scroll to them). A resized browser window is told its new size
+(`ToWeb::Resize`) and drawn again at it by the network thread, but its page keeps its layout of 126
+columns: a narrower window cuts the page at the right, a lower one at the bottom. Browser windows open at (0, 0) and fill the desk;
 terminals open at (120, 80), each next one 32 pixels further.
 
 ## What is proved
@@ -70,7 +81,15 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
     steps its line editor exactly as `shell`'s `edit` does, puts the echo on its grid by `gfx`'s
     `put`, keeps its colours, and asks to echo it and run the finished line, if any (`TermKey`); a
     click on a terminal changes nothing; a byte or a click on a browser changes nothing here and
-    becomes exactly `ToWeb(n, Key b)` / `ToWeb(n, Mouse x y true)` for its session.
+    becomes exactly `ToWeb(n, Key b)` / `ToWeb(n, Mouse x y true)` for its session. Wave 8 adds:
+    `Closed` changes nothing in the table (the main loop then removes the entry and ends the
+    program); `Resized w h` on a terminal is `TermResized`: its grid is exactly `foldl put
+    (blank_grid w h) log` (a blank grid of `cols_for w` × `rows_for h` that took the transcript),
+    with its editor, transcript and colours kept; on a browser it changes nothing and becomes
+    exactly `WebSize n w h`. `TermKey` and `ProgFed` now also say what the transcript becomes:
+    `keep (log ++ bytes)` (`specs.keep`: the last `log_max` bytes once past twice that).
+  - `Apps::remove(id)`, clause `gone`: with no entry for `id` nothing changes; otherwise exactly the
+    first entry of `id` is taken out, the others kept in order.
   - `Apps::feed(id, bytes)`: `only` as above, and `Fed`: the terminal's grid takes exactly the bytes.
   - `Apps::picture(id)` and `show_terminal(d, apps, id)`: a terminal's picture is a surface of
     8 × cols by 16 × rows pixels, every pixel `term`'s `screen_px` of its grid (`TermPicture`), and
@@ -89,6 +108,8 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
   them as the journal says, and the store as the command says (see `system/image/README.md`).
 - **The screen pieces it uses**: `desk`'s contracts (routing, focus, composing, `repaint`), and the
   two sized draws above.
+- **The page title**: `worker::page_title(b)`: exactly the first laid-out line's prefix and text
+  of the page, else the page's address (`specs.title_of`).
 - **The request**: `fetch` sends `User-Agent: rattle-os` with each request; `fetch`'s `request` spec
   and its `InputOk` clause name the header, and `wire::write_request`'s theorem is unchanged.
 
@@ -98,6 +119,10 @@ instead of the echo (`apps-term_key`); the bar's text one row lower; `stack_turn
 frame; `fetch_turn` adding an empty frame; `send_frames` skipping every other frame; the
 User-Agent value changed (`fetch`'s `machine-user_agent`); `Screen::draw`'s cursor a row higher;
 `draw_window`'s status line a row lower; `run_command_shown` answering `Some(5)` for a full disk.
+Wave 8 (`tools/rbuild run //desktop:desktop.dev`, each reported unproved goals, then restored): a
+resized terminal not fed its transcript; columns and rows swapped on a resize; the transcript cut
+one byte too many; a browser told `h × w`; `Apps::remove` keeping the entry; `page_title` taking a
+one-byte first line for empty.
 
 ## What is only tested
 
@@ -105,8 +130,13 @@ User-Agent value changed (`fetch`'s `machine-user_agent`); `Screen::draw`'s curs
 script's DNS answers and `tests/web.py`'s site served on the host. The first boot: `put "hello
 desktop"` in the terminal; Alt-Tab; the browser opens `store:` of the new object, then
 `http://www.web.test:8092/index.doc` by address, then a link by a click; Alt-Tab; the terminal
-dragged by its title bar; F1 and `get` of the object in the new terminal; F2; `halt`. The second
-boot: the banner counts the object, and the browser opens it by `store:` again. Eight screendumps,
+dragged by its title bar; F1 and `get` of the object in the new terminal; F2; F11 maximizes the
+new browser and a double click on its title bar restores it; the second terminal resized by its
+grip (its text laid out again at the new width); close buttons close the second browser and the
+second terminal (`closed … (disk synced)` in the log); `halt`; the first terminal and the first
+browser closed, leaving the bar alone; F1, `get`, F2 still work. Browser windows' titles are their
+pages' first lines. The second boot: the banner counts the object, and the browser opens it by
+`store:` again. Thirteen screendumps,
 every pixel below the bar equal to a model written in the test from the READMEs (desk, browse, term,
 shell), and the bar showing a time near the dump's; a frame line after each step as the model says;
 the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A queries for the test name.
@@ -124,5 +154,8 @@ the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A 
   is stated for its own display, which this program does not use: `Shell` runs with no display).
 - A browser window's secure mark and loading line are drawn over `draw_window`'s picture without a
   contract (as `browse/web` does).
-- Closing a window (other than a browser's `q`), resizing, and scrolling a terminal's history are
-  not there.
+- What a close does beyond the table (syncing the disk, telling the network thread) and that a
+  resize's picture reaches the window are main-loop code, tested, not proved.
+- A browser's page is not laid out again at a resized window's column count (it keeps 126 columns,
+  cut at the window's edge); `browse`'s `Page` invariant fixes the layout width.
+- Scrolling a terminal's history (PageUp/PageDown) is not there.

@@ -16,6 +16,7 @@ and never to panic, for every argument. `demo/` is a binary that runs the shell 
 | `FB_WIDTH`, `FB_HEIGHT`, `TEXT_COLS`, `TEXT_ROWS` | 1024, 768, 128, 48: `/fb`, and the text cells (8 × 16 pixels) that fit on it. |
 | `Screen::new(cols, rows, fg, bg)` | A blank grid of `cols` × `rows` cells (each side at least 1, at most 128 × 48) at the top left, `fg` on `bg`; every text row marked. |
 | `s.grid() -> &TextGrid` | The grid. |
+| `s.colors() -> (u32, u32)` | The foreground and background colours (clause: exactly `(fg, bg)`). Added for `desktop`, which makes a new screen of the same colours on a resize. |
 | `s.feed(bytes)` | `TextGrid::put_all` on the grid, marking the text rows that change. |
 | `s.flush() -> Vec<(usize, Vec<u8>)>` | Draws the grid and returns, for each pixel row of each marked text row, top to bottom, its `/fb` byte offset (`y * 4096`) and its 4096 bytes; then nothing is marked. |
 

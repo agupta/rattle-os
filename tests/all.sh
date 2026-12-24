@@ -104,10 +104,10 @@ TIMEOUT=180 QARGS="-qmp unix:build/browse.qmp,server=on,wait=off" \
     FEED="python3 system/browse/demo/session.py feed build/browse.log build/browse.qmp build/browse" \
     t browse 0 'display: 1024x768x32 at;browse: ready;browse: load about:help ok;browse: bye' build/browse.elf
 python3 system/browse/demo/session.py check build/browse.log build/browse || r=1
-# the desk (system/desk/demo): keys, Alt-Tab, clicks and a title-bar drag over QMP; three screendumps
+# the desk (system/desk/demo): keys, Alt-Tab, clicks, a title-bar drag and a close, a corner resize, F11 and a double click over QMP; seven screendumps
 # are checked against session.py's model, every pixel (the clock against the times the log shows),
 # and the log's frames
-rm -f build/desk-a.ppm build/desk-b.ppm build/desk-c.ppm
+rm -f build/desk-a.ppm build/desk-b.ppm build/desk-c.ppm build/desk-d.ppm build/desk-e.ppm build/desk-f.ppm build/desk-g.ppm
 TIMEOUT=240 QARGS="-qmp unix:build/desk.qmp,server=on,wait=off" \
     FEED="python3 system/desk/demo/session.py feed build/desk.log build/desk.qmp build/desk" \
     t desk 0 'display: 1024x768x32 at;desk: ready;desk: bye' build/desk.elf

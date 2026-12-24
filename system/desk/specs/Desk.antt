@@ -15,15 +15,18 @@ use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
 
-from Rattle.desk.types use Window, Drag, Input, Key, Cycle, Pointer, Event, Typed, Clicked
+from Rattle.desk.types use Window, Drag, Click, Rect, Input, Key, Cycle, Pointer, Maximize, Tick, Event, Typed, Clicked, Closed, Resized
 from Rattle.gfx.types use surface-Surface as Surface
 from Rattle.desk.specs.Windows use
     Every, Unique, IdBelow, Fits, clamp_x, clamp_y, find_id, remove_at, raise_at, place_at, min_w,
-    top_index, on_bar, on_contents
+    top_index, on_bar, on_contents, on_close, on_grip, cw, ch, min_h, max_w
 
 -- What a `Desk` is: its windows from the bottom one to the top one (the top one has the focus),
--- the next id to give, the pointer and whether the left button is down, and the window being
--- dragged by its title bar (its id, and where the bar was grabbed relative to its corner).
+-- the next id to give, the pointer and whether the left button is down, the window being
+-- dragged by its title bar (its id, and where the bar was grabbed relative to its corner), the
+-- window being resized by its grip (its id, and how far left of and above its frame's
+-- bottom-right corner the pointer grabbed it), the last title-bar press (for a double click), and
+-- the height of the screen area the desk has (a maximized window fills it).
 pub record DeskState : Type 0 where
   pub wins : List Window
   pub next : ℕ
@@ -31,6 +34,9 @@ pub record DeskState : Type 0 where
   pub py : ℕ
   pub down : Bool
   pub drag : Option Drag
+  pub sizing : Option Drag
+  pub click : Option Click
+  pub area_h : ℕ
 
 -- What every desk keeps: ids unique and below `next`; every window keeps its minimum visible
 -- area; the pointer on the screen.
@@ -41,12 +47,21 @@ DeskOk d = Unique d.wins × Every (IdBelow d.next) d.wins × Every Fits d.wins �
 abbrev pub focus_of : List Window → Option ℕ
 focus_of ws = elim (get_elem? ws (length ws - 1)) [ | None ↦ None | Some w ↦ Some w.id ]
 
--- At start: no window, ids from 1, the pointer in the middle of the screen, no button down.
-abbrev pub start : DeskState
-start = record { wins = []; next = 1; px = 512; py = 384; down = false; drag = None }
+-- At start: no window, ids from 1, the pointer in the middle of the screen, no button down, an
+-- area of h rows (kept from 64 to 768).
+abbrev pub start_in : ℕ → DeskState
+start_in h = record {
+    wins = []; next = 1; px = 512; py = 384; down = false; drag = None; sizing = None; click = None;
+    area_h = min (max h 64) 768
+  }
 
+-- The whole screen's height.
+abbrev pub start : DeskState
+start = start_in 768
+
+-- A new window is not maximized.
 abbrev pub make_win : ℕ → ℕ → ℕ → List ℕ → Surface → Window
-make_win n x y t s = record { id = n; x = clamp_x x; y = clamp_y y; title = t; surface = s }
+make_win n x y t s = record { id = n; x = clamp_x x; y = clamp_y y; title = t; surface = s; restore = None }
 
 -- `open`: a new window on top (so focused), titled t, its corner at (x, y) kept to its range, its
 -- contents s; refused (None) if s is narrower than min_w, or if the ids have run out.
@@ -88,6 +103,17 @@ replace_win d n s = cond (ltb s.width min_w) (d, false) (elim (find_id d.wins n)
     | Some i ↦ (record d { wins = fill_at d.wins i s }, true)
   ])
 
+-- The window at i with the title t.
+abbrev pub title_at : List Window → ℕ → List ℕ → List Window
+title_at ws i t = elim (get_elem? ws i) [ | None ↦ ws | Some w ↦ set ws i (record w { title = t }) ]
+
+-- `retitle`: the window with id n gets the title t (false if there is none).
+abbrev pub retitle_win : DeskState → ℕ → List ℕ → DeskState × Bool
+retitle_win d n t = elim (find_id d.wins n) [
+    | None ↦ (d, false)
+    | Some i ↦ (record d { wins = title_at d.wins i t }, true)
+  ]
+
 -- `cycle` (the focus chord): the bottom window goes on top, so the focus passes to it; with all
 -- windows cycled through in turn, each has had the focus once.
 abbrev pub cycle_win : DeskState → DeskState
@@ -126,21 +152,64 @@ key_events ws b = elim (focus_of ws) [ | None ↦ [] | Some n ↦ [ (n, Typed b)
 abbrev pub grab : ℕ → ℕ → ℕ → Drag
 grab n gx gy = record { id = n; gx = gx; gy = gy }
 
--- The left button pressed at the pointer (d's pointer): the topmost window there, if any, is
--- raised (so it has the focus). On its title bar, a drag of it begins, held where the bar was
--- grabbed; on its contents, it gets the click in its own coordinates (from the contents'
--- top-left corner); on its border, nothing more.
+-- Whether the last title-bar press was on the window n, recently enough (`tick_click`).
+abbrev pub recent : Option Click → ℕ → Bool
+recent c n = elim c [ | None ↦ false | Some k ↦ eqb k.id n ]
+
+-- A tick ages the remembered press; after two it is forgotten.
+abbrev pub tick_click : Option Click → Option Click
+tick_click c = elim c [ | None ↦ None | Some k ↦ cond (ltb k.age 2) (Some (record k { age = k.age + 1 })) None ]
+
+abbrev pub rect_of : Window → Rect
+rect_of w = record { x = w.x; y = w.y; w = cw w; h = ch w }
+
+-- Maximize or restore the window at i, in an area a rows high. Not maximized: its corner goes to
+-- (0, 0), it remembers its corner and size, and its program is asked for contents that fill the
+-- area (max_w × (a - 24)). Maximized: its corner goes back (kept to its range), and its program is
+-- asked for the size it had.
+abbrev pub toggle_win : List Window → ℕ → ℕ → Window → Option Rect → List Window × List (ℕ × Event)
+toggle_win ws i a w None = (set ws i (record w { x = 0; y = 0; restore = Some (rect_of w) }), [ (w.id, Resized max_w (a - 24)) ])
+toggle_win ws i a w (Some r) = (set ws i (record w { x = clamp_x r.x; y = clamp_y r.y; restore = None }), [ (w.id, Resized r.w r.h) ])
+
+abbrev pub toggle_at : List Window → ℕ → ℕ → List Window × List (ℕ × Event)
+toggle_at ws i a = elim (get_elem? ws i) [ | None ↦ (ws, []) | Some w ↦ toggle_win ws i a w w.restore ]
+
+-- The maximize key: the focused (top) window is maximized or restored.
+abbrev pub toggle_top : DeskState → DeskState × List (ℕ × Event)
+toggle_top d = cond (ltb 0 (length d.wins))
+    (record d { wins = (toggle_at d.wins (length d.wins - 1) d.area_h).0 }, (toggle_at d.wins (length d.wins - 1) d.area_h).1)
+    (d, [])
+
+-- A press on window w's title bar, w being now the top window of d. The second press on the same
+-- window's bar within two ticks (a double click) maximizes or restores it; any other begins a drag
+-- of it, held where the bar was grabbed, and is remembered.
+abbrev pub bar_press : DeskState → Window → DeskState × List (ℕ × Event)
+bar_press d w = cond (recent d.click w.id)
+    (toggle_top (record d { click = None }))
+    (record d { drag = Some (grab w.id (d.px - w.x) (d.py - w.y)); click = Some (record { id = w.id; age = 0 }) }, [])
+
+-- The left button pressed at the pointer (d's pointer), on the topmost window there, if any. On
+-- its close button, the window closes: it leaves the list (so the focus goes to the topmost one
+-- left, by `focus_of`), and its program is told (`Closed`). Anywhere else it is raised (so it has
+-- the focus): on its title bar, as `bar_press`; on its resize grip, a resize of it begins, held
+-- where the grip was grabbed; on its contents, it gets the click in its own coordinates (from the
+-- contents' top-left corner); on its border, nothing more. Only a title-bar press is remembered.
 abbrev pub press : DeskState → DeskState × List (ℕ × Event)
 press d = elim (top_index d.wins d.px d.py) [
-    | None ↦ (record d { drag = None }, [])
+    | None ↦ (record d { drag = None; sizing = None; click = None }, [])
     | Some i ↦ elim (get_elem? d.wins i) [
-        | None ↦ (record d { drag = None }, [])
-        | Some w ↦ cond (on_bar w d.px d.py)
-            (record d { wins = raise_at d.wins i; drag = Some (grab w.id (d.px - w.x) (d.py - w.y)) }, [])
-            (cond (on_contents w d.px d.py)
-              (record d { wins = raise_at d.wins i; drag = None },
-               [ (w.id, Clicked (d.px - (w.x + 2)) (d.py - (w.y + 22))) ])
-              (record d { wins = raise_at d.wins i; drag = None }, []))
+        | None ↦ (record d { drag = None; sizing = None; click = None }, [])
+        | Some w ↦ cond (on_close w d.px d.py)
+          (record d { wins = remove_at d.wins i; drag = None; sizing = None; click = None }, [ (w.id, Closed) ])
+          (cond (on_bar w d.px d.py)
+            (bar_press (record d { wins = raise_at d.wins i; drag = None; sizing = None }) w)
+            (cond (on_grip w d.px d.py)
+              (record d { wins = raise_at d.wins i; drag = None; click = None;
+                          sizing = Some (grab w.id (w.x + cw w + 4 - d.px) (w.y + ch w + 24 - d.py)) }, [])
+              (cond (on_contents w d.px d.py)
+                (record d { wins = raise_at d.wins i; drag = None; sizing = None; click = None },
+                 [ (w.id, Clicked (d.px - (w.x + 2)) (d.py - (w.y + 22))) ])
+                (record d { wins = raise_at d.wins i; drag = None; sizing = None; click = None }, []))))
       ]
   ]
 
@@ -155,15 +224,39 @@ drag_move d = elim d.drag [
       ]
   ]
 
+-- The contents size a resize asks for when the frame's bottom-right corner is wanted at (rx, ry):
+-- from min_w × min_h up to max_w × (a - 24), a being the area's height.
+abbrev pub fit_w : ℕ → ℕ → ℕ
+fit_w x rx = min (max (rx - (x + 4)) min_w) max_w
+
+abbrev pub fit_h : ℕ → ℕ → ℕ → ℕ
+fit_h a y ry = min (max (ry - (y + 24)) min_h) (a - 24)
+
+-- The pointer moved with the button held during a resize: the window's program is asked for the
+-- contents size that puts the frame's corner at the pointer plus the grab's offset. The desk does
+-- not change: the window takes the new size when its program answers (`replace`).
+abbrev pub size_move : DeskState → Drag → DeskState × List (ℕ × Event)
+size_move d g = elim (find_id d.wins g.id) [
+    | None ↦ (d, [])
+    | Some i ↦ elim (get_elem? d.wins i) [
+        | None ↦ (d, [])
+        | Some w ↦ (d, [ (w.id, Resized (fit_w w.x (d.px + g.gx)) (fit_h d.area_h w.y (d.py + g.gy))) ])
+      ]
+  ]
+
+-- A move with the button held: a resize if one is under way, else a drag.
+abbrev pub held : DeskState → DeskState × List (ℕ × Event)
+held d = elim d.sizing [ | None ↦ drag_move d | Some g ↦ size_move d g ]
+
 -- The pointer at (x, y), kept on the screen, with the left button down or not: a press (down
--- now, not before), a move with the button held, or with it up (which ends any drag).
+-- now, not before), a move with the button held, or with it up (which ends any drag or resize).
 abbrev pub pointer_step : DeskState → ℕ → ℕ → Bool → DeskState × List (ℕ × Event)
 pointer_step d x y left =
     cond left
       (cond d.down
-        (drag_move (record d { px = min x 1023; py = min y 767; down = left }))
+        (held (record d { px = min x 1023; py = min y 767; down = left }))
         (press (record d { px = min x 1023; py = min y 767; down = left })))
-      (record d { px = min x 1023; py = min y 767; down = left; drag = None }, [])
+      (record d { px = min x 1023; py = min y 767; down = left; drag = None; sizing = None }, [])
 
 -- `route`: one input; the new desk, and the events for the windows (each with its window's id).
 -- The focus chord (Cycle) passes the focus to the bottom window (`cycle_win`).
@@ -171,6 +264,8 @@ abbrev pub route : DeskState → Input → DeskState × List (ℕ × Event)
 route d (Key b) = (d, key_events d.wins b)
 route d Cycle = (cycle_win d, [])
 route d (Pointer x y left) = pointer_step d x y left
+route d Maximize = toggle_top d
+route d Tick = (record d { click = tick_click d.click }, [])
 
 -- ---- The focus chord on the keyboard: Alt-Tab
 --

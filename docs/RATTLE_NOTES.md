@@ -698,3 +698,32 @@ From `image` on the display:
   tree: `git add` only your own paths, and never `git checkout` a directory.
 - For a mutation that renames a branch fact (`if len > 49` gives `if-len-gt49`), rename the name
   in the proof too, so the build fails on the semantics and not on a missing field.
+
+## Notes from wave 8 (desk close button, resize, maximize; desktop)
+
+- **Keep a big picture function opaque:** when a per-pixel spec grows (a window's pixel gained a
+  close button and a grip), make the composed function `unfoldable pub` rather than `abbrev`: goals
+  that only pass it along (`layers`, damage `changed`) stay small, and the lemmas that need its body
+  say `unfolding win_px`. A draw function's `pixels` clause can then be answered by hand as
+  `draw_buttons pixels ∙ ap (λ v. deco_px f w px py v) draw_base pixels`.
+- **A nested `elim` in a lemma statement needs its type:** `elim o [ … ]` inside `Every P (…).0` is
+  rejected ("`elim` needs its type here"); write `elim o as (λ _. T) [ … ]`, or better split the
+  spec into a two-line `abbrev` by cases (`toggle_win ws i a w None = …; … (Some r) = …`) and prove
+  the lemma by the same cases.
+- **Sums that can't overflow:** `fit_w(x, px + gx)` makes the caller prove `px + gx` in range; pass
+  the parts and add them in `u128` inside (`(px as u128) + (gx as u128)`), clamp, cast back: the
+  goals close automatically and the spec keeps plain `ℕ` sums.
+- **Appending a slice to a `Vec`:** a `for &b in bytes { v.push(b) }` loop has invariant `⊤` and
+  proves nothing; `v.extend_from_slice(bytes)` gives `v.new ≡ v.old ++ bytes.now`, and
+  `v[k..].to_vec()` gives `drop k v` (a bounded transcript: `cond (ltb (2 * M) (length l)) (drop
+  (length l - M) l) l`).
+- **Rewriting by a branch fact:** when a branch knows `fb ≡ fa` and the goal is about `fb`,
+  `rw known.if-X.is (lemma fa …)` can fail on direction; `subst (λ g. Goal fa g …) known.if-X.is
+  (lemma …)` states the motive and works.
+- **Shell pitfall when backgrounding a QEMU test:** a script with `cat > file` and no heredoc reads
+  stdin and hangs forever; write files with a heredoc or the Write tool, and give QEMU
+  `stdin=subprocess.DEVNULL`.
+- **Double clicks without wall time:** keep the last title-bar press as `Option { id, age }`, age it
+  on a `Tick` input from the caller's clock and forget it after two; a press on the same window's
+  bar while it is remembered is the double click. The model in a QMP test resets it at every step
+  (steps are seconds apart), and `tests/qmp.py dclick` sends the two clicks 50 ms apart.

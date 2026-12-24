@@ -10,6 +10,7 @@
   qmp.py move SOCKET DX DY      QMP input-send-event: move the mouse by (DX, DY), in steps of at
                                 most 100 on each axis
   qmp.py click SOCKET           QMP input-send-event: press and release the left button
+  qmp.py dclick SOCKET          QMP input-send-event: a double click (two clicks 50 ms apart)
   qmp.py press SOCKET           QMP input-send-event: press the left button (and hold it)
   qmp.py release SOCKET         QMP input-send-event: release the left button
 
@@ -22,7 +23,7 @@ import sys
 import time
 
 
-def qmp(path, commands):
+def qmp(path, commands, pause=0.3):
     for _ in range(100):                     # QEMU may not have made the socket yet
         try:
             s = socket.socket(socket.AF_UNIX)
@@ -44,7 +45,7 @@ def qmp(path, commands):
             if "error" in r:
                 sys.exit("qmp.py: %s: %s" % (cmd["execute"], r["error"]))
         if cmd["execute"] in ("send-key", "input-send-event"):
-            time.sleep(0.3)                  # past the hold time, so keys arrive in order
+            time.sleep(pause)                # past the hold time, so keys arrive in order
     s.close()
 
 
@@ -80,6 +81,12 @@ elif what == "click":
     ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"down": down, "button": "left"}}]}}
     qmp(sys.argv[2], [ev(True), ev(False)])
+elif what == "dclick":
+    # A double click: two clicks 50 ms apart (far quicker than the 0.3 s between other events).
+    ev = lambda down: {"execute": "input-send-event", "arguments": {"events": [
+        {"type": "btn", "data": {"down": down, "button": "left"}}]}}
+    qmp(sys.argv[2], [ev(True), ev(False), ev(True), ev(False)], pause=0.05)
+    time.sleep(0.3)
 elif what in ("press", "release"):
     qmp(sys.argv[2], [{"execute": "input-send-event", "arguments": {"events": [
         {"type": "btn", "data": {"down": what == "press", "button": "left"}}]}}])

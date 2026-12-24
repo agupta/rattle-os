@@ -17,6 +17,9 @@ use stack::{Config, Output, Stack};
 use store::Store;
 use std::mem;
 
+ghost { from Rattle.doc.specs.Layout use gap };
+ghost { from native.List use get_or };
+
 /// Random values each session keeps for its next load: two per TLS connection, so a start and five
 /// redirects (as `browse/web`).
 pub const ENTROPY: usize = 12;
@@ -44,6 +47,8 @@ pub enum ToWeb {
     Stop(usize),
     /// Session n's window closed.
     Close(usize),
+    /// Session n's window was resized: its contents are to be w × h.
+    Resize(usize, usize, usize),
     /// A frame from the card.
     Frame(Vec<u8>),
     /// About 200 ms passed; the time now (YYYYMMDDHHMMSS, UTC).
@@ -120,6 +125,21 @@ fn mark_text(s: &Session) -> &'static [u8] {
     }
 }
 
+/// The title of a browser's window (`specs.title_of`): the first line of its page, or its address
+/// if that line is empty.
+fn page_title(b: &Browser) -> Vec<u8>
+    ensures {
+        result ≡ specs.title_of ((get_or b.now.page.view.lines 0 gap).prefix ++ (get_or b.now.page.view.lines 0 gap).text)
+          b.now.page.target
+    }
+{
+    let first = b.line_bytes(0);
+    if first.len() == 0 {
+        return b.target().to_vec();
+    }
+    first
+}
+
 // ---- The thread's state
 
 /// A session and its number.
@@ -129,6 +149,9 @@ struct Tab {
     s: Session,
     /// Ticks since its load started.
     ticks: usize,
+    /// The window's contents size.
+    w: usize,
+    h: usize,
 }
 
 /// Everything the network thread keeps. Not `Drop`: its sender is closed at the end (`finish`).
@@ -281,7 +304,11 @@ impl Web {
             return None;
         }
         let s = &self.tabs[i].s;
-        let mut frame = match Surface::new(WEB_W, WEB_H, 0) {
+        let (w, h) = (self.tabs[i].w, self.tabs[i].h);
+        if w > 1024 || h > 768 || h < 24 {
+            return None;
+        }
+        let mut frame = match Surface::new(w, h, 0) {
             Some(f) => f,
             None => return None,
         };
@@ -291,17 +318,18 @@ impl Web {
             let text: &[u8] = if s.secure { b"secure" } else { b"not secure" };
             let bg = if s.secure { SECURE_BG } else { PLAIN_BG };
             let width = 8 * text.len() + 16;
-            frame.fill_rect(WEB_W - width, 0, width, 24, bg);
-            frame.draw_text(WEB_W - width + 8, 4, text, BAR_TEXT, bg);
+            let x = if w > width { w - width } else { 0 };
+            frame.fill_rect(x, 0, width, 24, bg);
+            frame.draw_text(x + 8, 4, text, BAR_TEXT, bg);
         }
         match &s.load {
             Some(l) => {
-                frame.fill_rect(0, WEB_H - 24, WEB_W, 24, LOAD_BG);
+                frame.fill_rect(0, h - 24, w, 24, LOAD_BG);
                 let mut text = Vec::new();
                 push_all(&mut text, b"loading ");
                 push_all(&mut text, l.url.as_slice());
                 push_all(&mut text, b"   (Esc stops)");
-                frame.draw_text(8, WEB_H - 20, text.as_slice(), BAR_TEXT, LOAD_BG);
+                frame.draw_text(8, h - 20, text.as_slice(), BAR_TEXT, LOAD_BG);
             }
             None => {}
         }
@@ -314,7 +342,10 @@ impl Web {
         for &n in dirty.as_slice() {
             match self.find(n) {
                 Some(i) => match self.picture(i) {
-                    Some(p) => self.send(Message::Picture(n, p)),
+                    Some(p) => {
+                        let title = page_title(&self.tabs[i].s.browser);
+                        self.send(Message::Picture(n, p, title));
+                    }
                     None => {}
                 },
                 None => {}
@@ -534,7 +565,7 @@ impl Web {
         let mut s = Session::new(browser, params);
         s.anchors = copy_all(&self.anchors);
         s.now = self.now;
-        self.tabs.push(Tab { n, s, ticks: 0 });
+        self.tabs.push(Tab { n, s, ticks: 0, w: WEB_W, h: WEB_H });
         self.mark(n);
         self.want();
         let mut line = Vec::new();
@@ -564,6 +595,20 @@ impl Web {
         self.log(line);
         self.close_load(dropped);
         self.mark(n);
+    }
+
+    /// Session n's window has a new size: its next picture is drawn at it.
+    fn resize(&mut self, n: usize, w: usize, h: usize) {
+        match self.find(n) {
+            Some(i) => {
+                if i < self.tabs.len() {
+                    self.tabs[i].w = w;
+                    self.tabs[i].h = h;
+                }
+                self.mark(n);
+            }
+            None => {}
+        }
     }
 
     fn close(&mut self, n: usize) {
@@ -638,6 +683,7 @@ impl Web {
             ToWeb::Input(n, input) => self.input(n, input),
             ToWeb::Stop(n) => self.stop(n),
             ToWeb::Close(n) => self.close(n),
+            ToWeb::Resize(n, w, h) => self.resize(n, w, h),
             ToWeb::Frame(f) => self.turn(stack::Input::Frame(f)),
             ToWeb::Tick(now) => self.tick(now),
             ToWeb::Entropy(values) => {

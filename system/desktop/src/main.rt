@@ -62,6 +62,8 @@ const CHUNK: usize = 64;
 const ESC: u8 = 0x01;
 const F1: u8 = 0x3b;
 const F2: u8 = 0x3c;
+/// F11: maximize the top window, or restore it.
+const F11: u8 = 0x57;
 /// The desk is drawn below the bar: 1024 × 744.
 const DESK_W: usize = 1024;
 const DESK_H: usize = 744;
@@ -87,6 +89,8 @@ pub enum Message {
     Stop,
     /// F1 (1): a new terminal; F2 (2): a new browser.
     Launch(u8),
+    /// F11: maximize or restore the top window.
+    Maximize,
     /// The pointer at `(x, y)` of the screen, and whether the left button is down.
     Pointer(usize, usize, bool),
     /// About `TICK_MS` passed.
@@ -95,8 +99,8 @@ pub enum Message {
     Serial(Vec<u8>),
     /// From the network thread: frames to write to `/net`, in order.
     Frames(Vec<Vec<u8>>),
-    /// From the network thread: the picture of session n's window.
-    Picture(usize, Surface),
+    /// From the network thread: the picture of session n's window, and its title (the page's).
+    Picture(usize, Surface, Vec<u8>),
     /// From the network thread: a line for the serial console.
     Log(Vec<u8>),
     /// From the network thread: it wants this many random values.
@@ -270,6 +274,8 @@ fn keyboard(kbd: File, sender: Sender<Message>)
                 Some(Message::Launch(1))
             } else if code == F2 {
                 Some(Message::Launch(2))
+            } else if code == F11 {
+                Some(Message::Maximize)
             } else {
                 None
             };
@@ -467,7 +473,11 @@ impl Sys {
     {
         let k = self.terminals % 8;
         self.terminals = self.terminals.wrapping_add(1);
-        let mut t = Term { editor: LineEditor::new(), screen: Screen::new(TERM_COLS, TERM_ROWS, TERM_FG, TERM_BG) };
+        let mut t = Term {
+            editor: LineEditor::new(),
+            screen: Screen::new(TERM_COLS, TERM_ROWS, TERM_FG, TERM_BG),
+            log: text.to_vec(),
+        };
         t.screen.feed(text);
         let blank = match Surface::new(8 * TERM_COLS, 16 * TERM_ROWS, TERM_BG) {
             Some(s) => s,
@@ -558,6 +568,7 @@ impl Sys {
                     self.mark(id);
                 }
                 Effect::ToWeb(n, input) => self.tell_web(ToWeb::Input(n, input)),
+                Effect::WebSize(n, w, h) => self.tell_web(ToWeb::Resize(n, w, h)),
             }
         }
     }
@@ -574,8 +585,48 @@ impl Sys {
     {
         let events = self.d.route(input);
         for (id, ev) in events {
-            self.deliver(id, ev);
+            match ev {
+                Event::Closed => self.closed(id),
+                Event::Resized(_, _) => {
+                    // A terminal draws its screen again at the new size; a browser's session is
+                    // told the size and sends a new picture.
+                    self.deliver(id, ev);
+                    self.mark(id);
+                }
+                _ => self.deliver(id, ev),
+            }
         }
+    }
+
+    /// Window `id` was closed by its close button (it has left the desk): its program ends. A
+    /// terminal's line editor and screen go, and the shell's disk is synced (the shell and its
+    /// store are one for all terminals, so what its commands wrote stays); a browser's session is
+    /// dropped by the network thread, closing any connection its load held.
+    fn closed(&mut self, id: usize)
+        always io { ⊤ }
+    {
+        let kind = self.apps.kind(id);
+        let session = self.apps.session(id);
+        self.apps.remove(id);
+        let mut line = Vec::new();
+        if kind == 1 {
+            push_all(&mut line, b"desktop: closed terminal ");
+            push_number(&mut line, id);
+            let synced = match self.ended {
+                Some(_) => true,
+                None => self.shell.sync(),
+            };
+            push_all(&mut line, if synced { b" (disk synced)\n" } else { b" (sync failed)\n" });
+        } else {
+            match session {
+                Some(n) => self.tell_web(ToWeb::Close(n)),
+                None => {}
+            }
+            push_all(&mut line, if kind == 2 { b"desktop: closed browser " } else { b"desktop: closed window " });
+            push_number(&mut line, id);
+            push_all(&mut line, b"\n");
+        }
+        say(line.as_slice());
     }
 
     /// Random values for the network thread, from `/random`.
@@ -622,6 +673,10 @@ impl Sys {
                 }
                 true
             }
+            Message::Maximize => {
+                self.route(Input::Maximize);
+                true
+            }
             Message::Launch(k) => {
                 if k == 1 {
                     self.open_terminal(b"");
@@ -640,6 +695,9 @@ impl Sys {
                 true
             }
             Message::Tick => {
+                // The desk ages its memory of a title-bar press (a double click is two presses
+                // within two ticks).
+                self.route(Input::Tick);
                 if self.last.elapsed() >= Duration::from_millis(TICK_MS * 3 / 4) {
                     self.last = Instant::now();
                     let secs = now_secs();
@@ -668,10 +726,11 @@ impl Sys {
                 let _ = send_frames(self.net, frames.as_slice());
                 false
             }
-            Message::Picture(n, p) => {
+            Message::Picture(n, p, title) => {
                 match self.apps.window_of(n) {
                     Some(id) => {
                         let _ = self.d.replace(id, p);
+                        let _ = self.d.retitle(id, title);
                     }
                     None => {}
                 }
@@ -904,7 +963,7 @@ fn run() -> u8
         fb,
         net,
         random,
-        d: Desk::new(),
+        d: Desk::sized(DESK_H),
         apps: Apps::new(),
         shell,
         ended: None,
