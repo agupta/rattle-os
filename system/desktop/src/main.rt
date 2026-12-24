@@ -569,6 +569,71 @@ fn edit_request(line: &[u8]) -> Option<Vec<u8>> {
     Some(name.to_vec())
 }
 
+/// A terminal's command over names (wave 10), run by `image::files` on the shell's store.
+#[derive(Drop)]
+enum NameCmd {
+    /// `ls`: the root directory's names.
+    Ls,
+    /// `cat NAME`: a file's bytes.
+    Cat(Vec<u8>),
+    /// `save NAME TEXT`: TEXT (the rest of the line) stored as NAME.
+    Save(Vec<u8>, Vec<u8>),
+}
+
+/// The rest of `line` after `prefix`, if it starts with it.
+#[total]
+fn after(line: &[u8], prefix: &[u8]) -> Option<Vec<u8>> {
+    if line.len() < prefix.len() {
+        return None;
+    }
+    let (head, rest) = line.split_at(prefix.len());
+    if !files::same(head, prefix) {
+        return None;
+    }
+    Some(rest.to_vec())
+}
+
+/// Where the first space in `bytes` is (its length if none).
+fn space_at(bytes: &[u8]) -> usize
+    ensures { result ≤ length bytes.now }
+{
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] != b' ' {
+        i += 1;
+    }
+    i
+}
+
+/// The command over names a line is, if it is one (with a valid name).
+fn names_request(line: &[u8]) -> Option<NameCmd> {
+    if files::same(line, b"ls") {
+        return Some(NameCmd::Ls);
+    }
+    match after(line, b"cat ") {
+        Some(name) => {
+            if names::name_ok(name.as_slice()) {
+                return Some(NameCmd::Cat(name));
+            }
+            return None;
+        }
+        None => {}
+    }
+    let rest = match after(line, b"save ") {
+        Some(rest) => rest,
+        None => return None,
+    };
+    let i = space_at(rest.as_slice());
+    if i >= rest.len() {
+        return None;
+    }
+    let (name, tail) = rest.as_slice().split_at(i);
+    if !names::name_ok(name) {
+        return None;
+    }
+    let text = tail.split_at(1).1.to_vec();
+    Some(NameCmd::Save(name.to_vec(), text))
+}
+
 // ---- The system's state
 
 /// Not `Drop`: the shell and the sender are given back at the end (`run`).
@@ -855,6 +920,33 @@ impl Sys {
         }
     }
 
+    /// Runs a command over names; its messages go to `shown`.
+    fn run_names(&mut self, cmd: NameCmd, shown: &mut Vec<u8>)
+        always io { ⊤ }
+    {
+        match cmd {
+            NameCmd::Ls => {
+                let _ = files::ls(&self.shell, shown);
+            }
+            NameCmd::Cat(name) => {
+                let _ = files::cat(&self.shell, name.as_slice(), shown);
+            }
+            NameCmd::Save(name, text) => {
+                let mut quiet = Vec::new();
+                if save_file(&mut self.shell, name.as_slice(), text.as_slice(), &mut quiet) {
+                    let mut msg = b"saved ".to_vec();
+                    push_all(&mut msg, name.as_slice());
+                    push_all(&mut msg, b"\n");
+                    let _ = self.shell.say(msg.as_slice(), shown);
+                    self.log_root(b"saved", name.as_slice());
+                    self.store_changed();
+                } else {
+                    let _ = self.shell.say(b"error: the save failed\n", shown);
+                }
+            }
+        }
+    }
+
     /// Runs a line a terminal finished: the shell's messages go on that terminal's screen, and if
     /// the store changed, the network thread gets its new log. `edit NAME` opens an editor instead.
     fn run_line(&mut self, id: usize, line: &[u8])
@@ -868,6 +960,17 @@ impl Sys {
             None => {}
         }
         let mut shown = Vec::new();
+        match self.ended {
+            Some(_) => {}
+            None => match names_request(line) {
+                Some(cmd) => {
+                    self.run_names(cmd, &mut shown);
+                    self.apps.feed(id, shown.as_slice());
+                    return;
+                }
+                None => {}
+            },
+        }
         match self.ended {
             Some(_) => push_all(&mut shown, b"the shell has ended\r\n"),
             None => {
