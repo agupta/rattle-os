@@ -358,7 +358,45 @@ So SHA-384/512 RSA chains (kernel.org) and P-384 chains (github.com, wikipedia.o
 P-384 verification is slow under TCG: about 20 s per P-384 signature (field arithmetic on 8
 limbs with inverses as powers, not constant-time, unoptimised), during which the screen does not
 answer. What is left: path building to an anchor inside the sent chain (example.com), and speed
-(cloudflare.com, probably).
+(cloudflare.com, probably). Both done in wave 9: see the next section.
+
+## Real https sites after wave 9 (by hand, 2026-12-24)
+
+`build/web.elf` rebuilt at this branch's head (path building, ecdsa-with-SHA256 by P-384 keys,
+the faster P-384), the same 11 sites, `https://SITE/` typed into the address line under QEMU TCG
+(`-m 256M`, QEMU user networking and its DNS, an empty store disk), driven over QMP.
+
+**No HTTP request was sent to any site.** The browser's requests carry `User-Agent: rattle-os`
+(system/fetch, not changed here), so the guest's frames went through a relay that, on port 443,
+dropped the client's first TLS record of type 23 and everything the client sent after it on that
+connection. In TLS 1.3 that record is the client's encrypted Finished (or an encrypted alert), and
+the client sends it only after checking the server's chain and CertificateVerify; the servers saw
+a ClientHello (with the site's name) and nothing else. The relay logged the length of that first
+encrypted record: 53 is a Finished (4-byte header, 32 bytes of HMAC-SHA-256, the type byte, the
+16-byte tag), 19 would be an alert. So the verdict is read twice: the browser's log ("Certificate
+not accepted" for a refused chain) and the record the client tried to send. After a Finished, the
+browser then waits for an answer that cannot come: "No answer in time" (60 s) or "TLS connection
+failed" (the server gave up waiting for the Finished), so the times below are not load times.
+
+| Site | After wave 7 | Wave 9: the browser's verdict on the chain | Chain, and why |
+|---|---|---|---|
+| www.debian.org | loaded, secure | **accepted** (Finished; then TLS connection failed, 10.4 s) | RSA: leaf, Let's Encrypt YR1, Root YR, issued by ISRG Root X1 |
+| www.gnu.org | no answer in time | no handshake (no answer in time, 60.3 s) | the host could not complete a TLS handshake with it either (`openssl s_client`, 25 s): not a certificate failure |
+| www.python.org | loaded, secure | **accepted** (Finished; then no answer in time) | RSA, GlobalSign Atlas R3 DV TLS CA 2025 Q4, GlobalSign Root R3 |
+| www.google.com | loaded, secure | **accepted** (Finished; then TLS connection failed, 10.2 s) | P-256 leaf, WR2, GTS Root R1 cross-signed by GlobalSign Root CA |
+| www.rust-lang.org | loaded, secure | **accepted** (Finished; then no answer in time) | the leaf is for rust-lang.org and www.rust-lang.org; Let's Encrypt YR2, Root YR |
+| www.mozilla.org | loaded, secure | **accepted** (Finished; then no answer in time) | RSA, Let's Encrypt YR1, Root YR |
+| www.kernel.org | loaded, secure | **accepted** (Finished; then no answer in time) | GlobalSign Atlas R46 DV TLS CA 2026 Q3, Root R46 (sha384WithRSAEncryption), cross-signed by Root R3 |
+| github.com | loaded, secure, 23.3 s | **accepted** (Finished; 69.5 s in all, so about 9.5 s to the Finished) | Sectigo DV E36 (ecdsa-with-SHA384 by Sectigo Root E46, P-384) |
+| www.wikipedia.org | secure (the server's 403), 31.3 s | **accepted** (Finished; 78.3 s in all, so about 18 s to the Finished) | Let's Encrypt YE1, Root YE (P-384), ISRG Root X2 (P-384) |
+| example.com | Certificate not accepted | **accepted (new)** (Finished; then TLS connection failed, 15.0 s) | now leaf, Cloudflare TLS Issuing ECC CA 3, SSL.com TLS Transit ECC CA R2, and SSL.com TLS ECC Root CA 2022 cross-signed by Comodo AAA (not an anchor). Path building stops at Transit R2, which the anchor SSL.com TLS ECC Root CA 2022 issued (a P-384 signature under the anchor's own key); the cross-signed copy is never consulted |
+| www.cloudflare.com | TLS connection failed (handshake cut off) | **accepted (new)** (Finished; then TLS connection failed, 14.7 s) | WE6 (ecdsa-with-SHA384 by GTS Root R4, P-384); GTS Root R4 is an anchor, so the walk stops at WE6, and GTS Root R4 cross-signed by GlobalSign is not consulted. The handshake now finishes before the server gives up |
+
+So every reachable site's chain is accepted, including the two that failed after wave 7: example.com
+by path building, and cloudflare.com because P-384 verification is now fast enough (about 5.5 s
+per signature under TCG instead of about 9.5, measured in `system/p384/README.md`), and it stops at
+the first anchor. Whether each page then loads and renders was not checked, because no request
+was sent.
 
 ## Not established
 
