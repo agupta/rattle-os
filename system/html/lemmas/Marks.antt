@@ -1,0 +1,431 @@
+-- Marked words read by doc's inline machine: a small automaton over the items (bytes and marks)
+-- that the builder writes, and the proof that doc's `ink_step`, run over the rendered items,
+-- follows it: it shows exactly the page's bytes (`unmark`) and collects exactly the targets the
+-- automaton collects.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use foldl-append
+from Rattle.doc.specs.Format use OneLine
+from Rattle.doc.specs.Lemmas.RoundTrip use one-append
+from Rattle.doc.specs.Inline use Ink, ink_step, ink_start, ink_end, inline, put, close, begin, end_link, blank
+from Rattle.html.specs.Bytes use is_ws
+from Rattle.html.specs.Url use pct, hex_char, link_target, resolve_url, clean
+from Rattle.html.specs.Doc use special, rnd, render, tbytes, spaced, unwords
+from Rattle.html.specs.Lemmas.Words use bool-cases
+
+-- ---- Target bytes: visible ASCII but `]`
+
+abbrev pub tbyte : ℕ → Bool
+tbyte b = leb 33 b && leb b 126 && not (eqb b 93)
+
+abbrev pub Tgt : List ℕ → Type 0
+Tgt [] = ⊤
+Tgt (b ∷ r) = (tbyte b ≡ true) × Tgt r
+
+pub hex-tbyte : (d : ℕ) → d < 16 → tbyte (hex_char d) ≡ true
+hex-tbyte d lt =
+    elim (bool-cases (ltb d 10)) [
+      | inl e ↦ rw e (grind (e))
+      | inr e ↦ rw e (grind (e, lt))
+    ]
+
+pub pct-tgt : (l : List ℕ) → Tgt (pct l)
+pct-tgt [] = tt
+pct-tgt (b ∷ r) =
+    elim (bool-cases (leb 33 b && leb b 126 && not (eqb b 93))) [
+      | inl e ↦ rw e (e, pct-tgt r)
+      | inr e ↦ rw e (refl, (hex-tbyte (b / 16 % 16) omega, (hex-tbyte (b % 16) omega, pct-tgt r)))
+    ]
+
+pub link-tgt : (base h : List ℕ) → Tgt (link_target base h)
+link-tgt base h = pct-tgt (resolve_url base (clean h))
+
+-- ---- What a reader sees of items: the bytes, marks removed
+
+abbrev pub unmark1 : ℕ → List ℕ
+unmark1 x = cond (ltb x 256) [ x ] []
+
+abbrev pub unmark : List ℕ → List ℕ
+unmark [] = []
+unmark (x ∷ r) = unmark1 x ++ unmark r
+
+abbrev pub unmarks : List (List ℕ) → List (List ℕ)
+unmarks [] = []
+unmarks (w ∷ r) = unmark w ∷ unmarks r
+
+pub unmark-append : (a b : List ℕ) → unmark (a ++ b) ≡ unmark a ++ unmark b
+unmark-append [] b = refl
+unmark-append (x ∷ a) b = ap (λ z. unmark1 x ++ z) (unmark-append a b) ∙ sym (append_assoc (unmark1 x) (unmark a) (unmark b))
+
+pub unmarks-append : (a b : List (List ℕ)) → unmarks (a ++ b) ≡ unmarks a ++ unmarks b
+unmarks-append [] b = refl
+unmarks-append (x ∷ a) b = ap (λ z. unmark x ∷ z) (unmarks-append a b)
+
+pub unmark-spaced : (ws : List (List ℕ)) → unmark (spaced ws) ≡ spaced (unmarks ws)
+unmark-spaced [] = refl
+unmark-spaced (w ∷ r) = ap (λ z. 32 ∷ z) (unmark-append w (spaced r) ∙ ap (λ z. unmark w ++ z) (unmark-spaced r))
+
+pub unmark-unwords : (ws : List (List ℕ)) → unmark (unwords ws) ≡ unwords (unmarks ws)
+unmark-unwords [] = refl
+unmark-unwords (w ∷ r) = unmark-append w (spaced r) ∙ ap (λ z. unmark w ++ z) (unmark-spaced r)
+
+pub unmark-tbytes : (t : List ℕ) → unmark (tbytes t) ≡ []
+unmark-tbytes [] = refl
+unmark-tbytes (b ∷ r) = rw (let e : ltb (512 + b) 256 ≡ false = grind in e) (unmark-tbytes r)
+
+-- ---- The automaton
+--
+-- States: 0 text outside a link, 1 inside a link's label (after a byte of it), 2 reading a target,
+-- 3 just after a target (a byte other than space, tab, CR must come), 4 refused (absorbing). It
+-- refuses a line feed, and every mark where doc would read it otherwise. It collects the targets
+-- (`ls`), reading each one in `tg`.
+pub record MS : Type 0 where
+  pub q : ℕ
+  pub tg : List ℕ
+  pub ls : List (List ℕ)
+
+abbrev pub ms0 : MS
+ms0 = record { q = 0; tg = []; ls = [] }
+
+abbrev pub bad : MS → MS
+bad m = record m { q = 4 }
+
+abbrev pub astep : MS → ℕ → MS
+astep m x =
+  cond (eqb m.q 4) m
+  (cond (ltb x 256)
+    (cond (eqb x 10) (bad m)
+      (cond (eqb m.q 0 || eqb m.q 1) m
+        (cond (eqb m.q 3) (cond (blank x) (bad m) (record m { q = 1 })) (bad m))))
+  (cond (eqb x 256 || eqb x 257 || eqb x 258) (cond (eqb m.q 0 || eqb m.q 1) m (bad m))
+  (cond (eqb x 259) (cond (eqb m.q 1) (record m { q = 0 }) (bad m))
+  (cond (eqb x 260) (cond (eqb m.q 0) (record m { q = 2; tg = [] }) (bad m))
+  (cond (eqb x 261) (cond (eqb m.q 2) (record m { q = 3; ls = m.ls ++ [ m.tg ] }) (bad m))
+  (cond (eqb m.q 2 && leb 512 x && tbyte ((x - 512) % 256)) (record m { tg = m.tg ++ [ (x - 512) % 256 ] }) (bad m)))))))
+
+abbrev pub afold : List ℕ → MS
+afold xs = foldl astep ms0 xs
+
+pub absorb : (xs : List ℕ) (m : MS) → m.q ≡ 4 → (foldl astep m xs).q ≡ 4
+absorb [] m e = e
+absorb (x ∷ xs) m e = absorb xs (astep m x) (rw e refl)
+
+pub refute : {n : ℕ} → eqb n 4 ≡ false → n ≡ 4 → ⊥
+refute nb e = grind (nb, e)
+
+pub not-bad-head : (x : ℕ) (xs : List ℕ) (m : MS) → eqb (foldl astep m (x ∷ xs)).q 4 ≡ false → eqb (astep m x).q 4 ≡ false
+not-bad-head x xs m nb =
+    elim (bool-cases (eqb (astep m x).q 4)) [
+      | inl e ↦ absurd (refute nb (absorb xs (astep m x) (grind (e))))
+      | inr e ↦ e
+    ]
+
+-- A space: kept in states 0 and 1, refused elsewhere.
+pub a32 : (m : MS) → astep m 32 ≡ cond (eqb m.q 0 || eqb m.q 1) m (bad m)
+a32 m =
+    elim (bool-cases (eqb m.q 4)) [
+      | inl e ↦ rw (e, let z : (eqb m.q 0 || eqb m.q 1) ≡ false = grind (e) in z) (ap (λ k. record m { q = k }) (sym (grind (e))))
+      | inr e ↦
+    elim (bool-cases (eqb m.q 0 || eqb m.q 1)) [
+      | inl f ↦ rw (e, f) refl
+      | inr f ↦ elim (bool-cases (eqb m.q 3)) [
+          | inl g ↦ rw (e, f, g) refl
+          | inr g ↦ rw (e, f, g) refl
+        ]
+    ] ]
+
+pub sp32 : (m : MS) → astep (astep m 32) 32 ≡ astep m 32
+sp32 m =
+    elim (bool-cases (eqb m.q 0 || eqb m.q 1)) [
+      | inl f ↦ rw (a32 m, f) (rw (a32 m, f) refl)
+      | inr f ↦ rw (a32 m, f) (rw (a32 (bad m)) refl)
+    ]
+
+-- In states 0 and 1, a space and a byte of text (no white space) change nothing.
+pub calm-32 : (m : MS) → m.q < 2 → astep m 32 ≡ m
+calm-32 m lt = rw (a32 m, let z : (eqb m.q 0 || eqb m.q 1) ≡ true = grind (lt) in z) refl
+
+pub calm-byte : (m : MS) (c : ℕ) → m.q < 2 → c < 256 → is_ws c ≡ false → astep m c ≡ m
+calm-byte m c lt lc w =
+    let e4 : eqb m.q 4 ≡ false = grind (lt) in
+    let e01 : (eqb m.q 0 || eqb m.q 1) ≡ true = grind (lt) in
+    let l2 : ltb c 256 ≡ true = grind (lc) in
+    let n10 : eqb c 10 ≡ false = grind (w) in
+    rw (e4, l2, n10, e01) refl
+
+-- ---- doc's machine follows the automaton
+
+-- How an ink state stands to a state of the automaton (L: the links before the text).
+abbrev pub Rel : List (List ℕ) → MS → Ink → Type 0
+Rel L m i = (i.links ≡ L ++ m.ls) × (m.q < 4)
+    × (m.q ≡ 0 → (i.mode ≡ 0) × (i.link ≡ 0))
+    × (m.q ≡ 1 → (i.mode ≡ 0) × (eqb i.link 0 ≡ false) × (i.seen ≡ true))
+    × (m.q ≡ 2 → (i.mode ≡ 2) × (i.tgt ≡ m.tg))
+    × (m.q ≡ 3 → (i.mode ≡ 0) × (eqb i.link 0 ≡ false) × (i.seen ≡ false))
+
+abbrev pub Step : List (List ℕ) → MS → Ink → ℕ → Type 0
+Step L m i x = Rel L (astep m x) (foldl ink_step i (rnd x)) × ((foldl ink_step i (rnd x)).raw ≡ i.raw ++ unmark1 x)
+
+pub rel-mode : (L : List (List ℕ)) (m : MS) (i : Ink) → Rel L m i → m.q < 2 → i.mode ≡ 0
+rel-mode L m i r lt =
+    elim (bool-cases (eqb m.q 0)) [
+      | inl z ↦ let e : m.q ≡ 0 = grind (z) in (r.2 e).0
+      | inr z ↦ let e : m.q ≡ 1 = grind (z, lt) in (r.3 e).0
+    ]
+
+-- A byte of text, escaped if doc reads it as mark-up, in a state where doc reads text.
+pub ink-byte : (i : Ink) (x : ℕ) → i.mode ≡ 0 → ltb x 256 ≡ true
+    → (foldl ink_step i (rnd x)).raw ≡ i.raw ++ [ x ] × (foldl ink_step i (rnd x)).mode ≡ 0
+    × (foldl ink_step i (rnd x)).link ≡ i.link × (foldl ink_step i (rnd x)).seen ≡ (i.seen || not (blank x))
+    × (foldl ink_step i (rnd x)).links ≡ i.links
+ink-byte i x md lt =
+    elim (bool-cases (special x)) [
+      | inl e ↦ rw (lt, e, md) (refl, refl, refl, refl, refl)
+      | inr e ↦
+          let n92 : eqb x 92 ≡ false = grind (e) in
+          let n42 : eqb x 42 ≡ false = grind (e) in
+          let n95 : eqb x 95 ≡ false = grind (e) in
+          let n96 : eqb x 96 ≡ false = grind (e) in
+          let n91 : eqb x 91 ≡ false = grind (e) in
+          let n93 : eqb x 93 ≡ false = grind (e) in
+          rw (lt, e, md, n92, n42, n95, n96, n91, n93) (refl, refl, refl, refl, refl)
+    ]
+
+pub step-byte : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → ltb x 256 ≡ true
+    → Step L m i x
+step-byte L m i x r nb lt =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    let u : unmark1 x ≡ [ x ] = rw lt refl in
+    elim (bool-cases (eqb x 10)) [
+      | inl e10 ↦ absurd (refute nb (rw (e4, lt, e10) refl))
+      | inr e10 ↦
+    elim (bool-cases (eqb m.q 0 || eqb m.q 1)) [
+      | inl e01 ↦
+          let am : astep m x ≡ m = rw (e4, lt, e10, e01) refl in
+          let q1 : m.q < 2 = grind (e01) in
+          let md : i.mode ≡ 0 = rel-mode L m i r q1 in
+          let k = ink-byte i x md lt in
+          rw am
+            ((k.4 ∙ r.0, r.1,
+              λ z. (k.1, k.2 ∙ (r.2 z).1),
+              λ z. (k.1, rw k.2 ((r.3 z).1), rw (k.3, (r.3 z).2) refl),
+              λ z. absurd (omega (q1, z)),
+              λ z. absurd (omega (q1, z))),
+             k.0 ∙ ap (λ y. i.raw ++ y) (sym u))
+      | inr e01 ↦
+    elim (bool-cases (eqb m.q 3)) [
+      | inl e3 ↦
+          let q3 : m.q ≡ 3 = grind (e3) in
+          elim (bool-cases (blank x)) [
+            | inl bl ↦ absurd (refute nb (rw (e4, lt, e10, e01, e3, bl) refl))
+            | inr bl ↦
+                let am : astep m x ≡ record m { q = 1 } = rw (e4, lt, e10, e01, e3, bl) refl in
+                let k = ink-byte i x (r.5 q3).0 lt in
+                rw am
+                  ((k.4 ∙ r.0, omega,
+                    λ z. absurd (omega (z)),
+                    λ z. (k.1, rw k.2 ((r.5 q3).1), rw (k.3, (r.5 q3).2, bl) refl),
+                    λ z. absurd (omega (z)),
+                    λ z. absurd (omega (z))),
+                   k.0 ∙ ap (λ y. i.raw ++ y) (sym u))
+          ]
+      | inr e3 ↦ absurd (refute nb (rw (e4, lt, e10, e01, e3) refl))
+    ] ] ]
+
+-- A style mark (`*`, `_`, `` ` ``): doc closes its text and flips a style.
+pub step-style : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false
+    → (eqb x 256 || eqb x 257 || eqb x 258) ≡ true → Step L m i x
+step-style L m i x r nb ex =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    let ge : ltb x 256 ≡ false = grind (ex) in
+    let u : unmark1 x ≡ [] = rw ge refl in
+    elim (bool-cases (eqb m.q 0 || eqb m.q 1)) [
+      | inl e01 ↦
+          let am : astep m x ≡ m = rw (e4, ge, ex, e01) refl in
+          let q1 : m.q < 2 = grind (e01) in
+          let md : i.mode ≡ 0 = rel-mode L m i r q1 in
+          let same : (j : Ink) → j.raw ≡ i.raw → j.mode ≡ i.mode → j.link ≡ i.link → j.seen ≡ i.seen → j.links ≡ i.links
+                → Rel L m j × (j.raw ≡ i.raw ++ []) =
+              λ j a b c d f. ((f ∙ r.0, r.1,
+                  λ z. (b ∙ (r.2 z).0, c ∙ (r.2 z).1),
+                  λ z. (b ∙ (r.3 z).0, rw c ((r.3 z).1), d ∙ (r.3 z).2),
+                  λ z. absurd (omega (q1, z)),
+                  λ z. absurd (omega (q1, z))), a ∙ sym (append-nil i.raw)) in
+          let res : Rel L m (foldl ink_step i (rnd x)) × ((foldl ink_step i (rnd x)).raw ≡ i.raw ++ []) =
+              elim (bool-cases (eqb x 256)) [
+                | inl a ↦ let xa : x ≡ 256 = grind (a) in
+                    subst (λ y. Rel L m (foldl ink_step i (rnd y)) × ((foldl ink_step i (rnd y)).raw ≡ i.raw ++ []))
+                    (sym xa) (subst (λ j. Rel L m j × (j.raw ≡ i.raw ++ [])) (sym (let st : foldl ink_step i (rnd 256) ≡ record (close i) { bold = not i.bold } = rw md refl in st)) (same (record (close i) { bold = not i.bold }) refl refl refl refl refl))
+                | inr a ↦ elim (bool-cases (eqb x 257)) [
+                    | inl b ↦ let xb : x ≡ 257 = grind (b) in
+                        subst (λ y. Rel L m (foldl ink_step i (rnd y)) × ((foldl ink_step i (rnd y)).raw ≡ i.raw ++ []))
+                        (sym xb) (subst (λ j. Rel L m j × (j.raw ≡ i.raw ++ [])) (sym (let st : foldl ink_step i (rnd 257) ≡ record (close i) { italic = not i.italic } = rw md refl in st)) (same (record (close i) { italic = not i.italic }) refl refl refl refl refl))
+                    | inr b ↦ let xc : x ≡ 258 = grind (ex, a, b) in
+                        subst (λ y. Rel L m (foldl ink_step i (rnd y)) × ((foldl ink_step i (rnd y)).raw ≡ i.raw ++ []))
+                        (sym xc) (subst (λ j. Rel L m j × (j.raw ≡ i.raw ++ [])) (sym (let st : foldl ink_step i (rnd 258) ≡ record (close i) { code = not i.code } = rw md refl in st)) (same (record (close i) { code = not i.code }) refl refl refl refl refl))
+                  ]
+              ] in
+          rw (am, u) res
+      | inr e01 ↦ absurd (refute nb (rw (e4, ge, ex, e01) refl))
+    ]
+
+pub step-259 : (L : List (List ℕ)) (m : MS) (i : Ink) → Rel L m i → eqb (astep m 259).q 4 ≡ false → Step L m i 259
+step-259 L m i r nb =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    elim (bool-cases (eqb m.q 1)) [
+      | inl e1 ↦
+          let q1 : m.q ≡ 1 = grind (e1) in
+          let r1 = r.3 q1 in
+          rw (e4, e1, r1.0, r1.1, r1.2)
+            ((r.0, omega, λ _. (refl, refl), λ z. absurd (omega (z)), λ z. absurd (omega (z)), λ z. absurd (omega (z))),
+             sym (append-nil i.raw))
+      | inr e1 ↦ absurd (refute nb (rw (e4, e1) refl))
+    ]
+
+pub step-260 : (L : List (List ℕ)) (m : MS) (i : Ink) → Rel L m i → eqb (astep m 260).q 4 ≡ false → Step L m i 260
+step-260 L m i r nb =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    elim (bool-cases (eqb m.q 0)) [
+      | inl e0 ↦
+          let q0 : m.q ≡ 0 = grind (e0) in
+          let r0 = r.2 q0 in
+          rw (e4, e0, r0.0, r0.1)
+            ((r.0, omega, λ z. absurd (omega (z)), λ z. absurd (omega (z)), λ _. (refl, refl), λ z. absurd (omega (z))),
+             sym (append-nil i.raw))
+      | inr e0 ↦ absurd (refute nb (rw (e4, e0) refl))
+    ]
+
+pub step-261 : (L : List (List ℕ)) (m : MS) (i : Ink) → Rel L m i → eqb (astep m 261).q 4 ≡ false → Step L m i 261
+step-261 L m i r nb =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    elim (bool-cases (eqb m.q 2)) [
+      | inl e2 ↦
+          let q2 : m.q ≡ 2 = grind (e2) in
+          let r2 = r.4 q2 in
+          rw (e4, e2, r2.0)
+            ((ap (λ z. z ++ [ i.tgt ]) r.0 ∙ append_assoc L m.ls [ i.tgt ] ∙ ap (λ t. L ++ (m.ls ++ [ t ])) r2.1, omega,
+              λ z. absurd (omega (z)), λ z. absurd (omega (z)), λ z. absurd (omega (z)),
+              λ _. (refl, grind, refl)),
+             sym (append-nil i.raw))
+      | inr e2 ↦ absurd (refute nb (rw (e4, e2) refl))
+    ]
+
+pub step-tgt : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → 261 < x → Step L m i x
+step-tgt L m i x r nb gt =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    let n1 : ltb x 256 ≡ false = grind (gt) in
+    let n2 : (eqb x 256 || eqb x 257 || eqb x 258) ≡ false = grind (gt) in
+    let m256 : eqb x 256 ≡ false = grind (gt) in
+    let m257 : eqb x 257 ≡ false = grind (gt) in
+    let m258 : eqb x 258 ≡ false = grind (gt) in
+    let n3 : eqb x 259 ≡ false = grind (gt) in
+    let n4 : eqb x 260 ≡ false = grind (gt) in
+    let n5 : eqb x 261 ≡ false = grind (gt) in
+    let c = (x - 512) % 256 in
+    elim (bool-cases (eqb m.q 2 && leb 512 x && tbyte c)) [
+      | inl ok ↦
+          let q2 : m.q ≡ 2 = grind (ok) in
+          let r2 = r.4 q2 in
+          let c32 : eqb c 32 ≡ false = grind (ok) in
+          let c93 : eqb c 93 ≡ false = grind (ok) in
+          rw (n1, m256, m257, m258, n3, n4, n5, e4, ok, r2.0, c32, c93)
+            ((r.0, r.1, λ z. absurd (grind (z, ok)), λ z. absurd (grind (z, ok)),
+              λ _. (refl, ap (λ t. t ++ [ c ]) r2.1), λ z. absurd (grind (z, ok))),
+             sym (append-nil i.raw))
+      | inr nok ↦ absurd (refute nb (rw (e4, n1, n2, n3, n4, n5, nok) refl))
+    ]
+
+pub sim-step : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → Step L m i x
+sim-step L m i x r nb =
+    elim (bool-cases (ltb x 256)) [
+      | inl lt ↦ step-byte L m i x r nb lt
+      | inr ge ↦
+    elim (bool-cases (eqb x 256 || eqb x 257 || eqb x 258)) [
+      | inl st ↦ step-style L m i x r nb st
+      | inr st ↦
+    elim (bool-cases (eqb x 259)) [
+      | inl a ↦ let xa : x ≡ 259 = grind (a) in subst (λ y. eqb (astep m y).q 4 ≡ false → Step L m i y) (sym xa) (step-259 L m i r) nb
+      | inr a ↦
+    elim (bool-cases (eqb x 260)) [
+      | inl b ↦ let xb : x ≡ 260 = grind (b) in subst (λ y. eqb (astep m y).q 4 ≡ false → Step L m i y) (sym xb) (step-260 L m i r) nb
+      | inr b ↦
+    elim (bool-cases (eqb x 261)) [
+      | inl c ↦ let xc : x ≡ 261 = grind (c) in subst (λ y. eqb (astep m y).q 4 ≡ false → Step L m i y) (sym xc) (step-261 L m i r) nb
+      | inr c ↦ let gt : 261 < x = grind (ge, st, a, b, c) in step-tgt L m i x r nb gt
+    ] ] ] ] ]
+
+pub sim : (L : List (List ℕ)) (xs : List ℕ) (m : MS) (i : Ink) → Rel L m i → eqb (foldl astep m xs).q 4 ≡ false
+    → Rel L (foldl astep m xs) (foldl ink_step i (render xs)) × ((foldl ink_step i (render xs)).raw ≡ i.raw ++ unmark xs)
+sim L [] m i r nb = (r, sym (append-nil i.raw))
+sim L (x ∷ xs) m i r nb =
+    let st = sim-step L m i x r (not-bad-head x xs m nb) in
+    let j = foldl ink_step i (rnd x) in
+    let k = sim L xs (astep m x) j st.0 nb in
+    subst (λ z. Rel L (foldl astep (astep m x) xs) z × (z.raw ≡ i.raw ++ unmark (x ∷ xs)))
+        (sym (foldl-append ink_step i (rnd x) (render xs)))
+        (k.0, k.1 ∙ ap (λ z. z ++ unmark xs) st.1 ∙ append_assoc i.raw (unmark1 x) (unmark xs))
+
+-- At the end of the text, in state 0 or 1, doc adds nothing to what it shows.
+pub end-ok : (L : List (List ℕ)) (m : MS) (i : Ink) → Rel L m i → m.q < 2 → ((ink_end i).raw ≡ i.raw) × ((ink_end i).links ≡ i.links)
+end-ok L m i r lt =
+    elim (bool-cases (eqb m.q 0)) [
+      | inl z ↦ let e : m.q ≡ 0 = grind (z) in let a = r.2 e in rw (a.0, a.1) (refl, refl)
+      | inr z ↦ let e : m.q ≡ 1 = grind (z, lt) in let a = r.3 e in rw (a.0, a.1, a.2) (refl, refl)
+    ]
+
+-- Items the automaton accepts, ending in state 0 or 1, read by doc's inline machine after the links
+-- L: it shows exactly their bytes, and its links are L then the automaton's targets.
+pub inline-render : (L : List (List ℕ)) (xs : List ℕ) → (afold xs).q < 2
+    → ((inline L (render xs)).raw ≡ unmark xs) × ((inline L (render xs)).links ≡ L ++ (afold xs).ls)
+inline-render L xs lt =
+    let r0 : Rel L ms0 (ink_start L) =
+        (sym (append-nil L), omega, λ _. (refl, refl), λ z. absurd (omega (z)), λ z. absurd (omega (z)), λ z. absurd (omega (z))) in
+    let k = sim L xs ms0 (ink_start L) r0 (grind (lt)) in
+    let e = end-ok L (afold xs) (foldl ink_step (ink_start L) (render xs)) k.0 lt in
+    (e.0 ∙ k.1, e.1 ∙ k.0.0)
+
+-- ---- Accepted items render on one line
+
+pub one-step : (m : MS) (x : ℕ) → eqb (astep m x).q 4 ≡ false → OneLine (rnd x)
+one-step m x nb =
+    elim (bool-cases (eqb m.q 4)) [
+      | inl e4 ↦ absurd (refute nb (rw e4 (let q4 : m.q ≡ 4 = grind (e4) in q4)))
+      | inr e4 ↦
+    elim (bool-cases (ltb x 256)) [
+      | inl lt ↦
+          elim (bool-cases (eqb x 10)) [
+            | inl e10 ↦ absurd (refute nb (rw (e4, lt, e10) refl))
+            | inr e10 ↦ elim (bool-cases (special x)) [
+                | inl sp ↦ rw (lt, sp) (refl, (e10, tt))
+                | inr sp ↦ rw (lt, sp) (e10, tt)
+              ]
+          ]
+      | inr ge ↦
+    elim (bool-cases (eqb x 256)) [ | inl a ↦ rw (ge, a) (refl, tt) | inr a ↦
+    elim (bool-cases (eqb x 257)) [ | inl b ↦ rw (ge, a, b) (refl, tt) | inr b ↦
+    elim (bool-cases (eqb x 258)) [ | inl c ↦ rw (ge, a, b, c) (refl, tt) | inr c ↦
+    elim (bool-cases (eqb x 259)) [ | inl d ↦ rw (ge, a, b, c, d) (refl, tt) | inr d ↦
+    elim (bool-cases (eqb x 260)) [ | inl f ↦ rw (ge, a, b, c, d, f) (refl, tt) | inr f ↦
+    elim (bool-cases (eqb x 261)) [ | inl g ↦ rw (ge, a, b, c, d, f, g) (refl, tt) | inr g ↦
+    elim (bool-cases (eqb m.q 2 && leb 512 x && tbyte ((x - 512) % 256))) [
+      | inl ok ↦ rw (ge, a, b, c, d, f, g) (grind (ok), tt)
+      | inr nok ↦
+          let st : (eqb x 256 || eqb x 257 || eqb x 258) ≡ false = rw (a, b, c) refl in
+          absurd (refute nb (rw (e4, ge, st, d, f, g, nok) refl))
+    ] ] ] ] ] ] ] ] ]
+
+pub one-run : (xs : List ℕ) (m : MS) → eqb (foldl astep m xs).q 4 ≡ false → OneLine (render xs)
+one-run [] m _ = tt
+one-run (x ∷ xs) m nb = one-append (rnd x) (render xs) (one-step m x (not-bad-head x xs m nb)) (one-run xs (astep m x) nb)

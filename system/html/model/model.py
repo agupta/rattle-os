@@ -56,12 +56,35 @@ def link_target(base, href):
     while h and h[-1] <= 32:
         h = h[:-1]
     t = urljoin(base, h.decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape")
-    return b"".join(bytes([c]) if 33 <= c <= 126 else b"%%%02X" % c for c in t)
+    return b"".join(bytes([c]) if 33 <= c <= 126 and c != 0x5D else b"%%%02X" % c for c in t)
 
 
-def esc(t):
-    """Bytes doc's inline mark-up reads as mark-up get a backslash in front."""
-    return b"".join(b"\\" + bytes([c]) if c in b"\\*_`[]" else bytes([c]) for c in t)
+BOLD = {"b", "strong"}
+ITALIC = {"i", "em", "cite", "var"}
+CODE = {"code", "kbd", "samp", "tt"}
+
+
+def esc(items):
+    """A word's items as doc text: a byte doc reads as mark-up gets a backslash in front; a mark
+    (a bytes object) is written as it is."""
+    out = b""
+    for c in items:
+        if isinstance(c, bytes):
+            out += c
+        elif c in b"\\*_`[]":
+            out += b"\\" + bytes([c])
+        else:
+            out += bytes([c])
+    return out
+
+
+def join(ws):
+    out = []
+    for i, w in enumerate(ws):
+        if i:
+            out.append(32)
+        out += w
+    return out
 
 
 def guard(line):
@@ -84,11 +107,17 @@ class Model(HTMLParser):
     def __init__(self, base):
         super().__init__(convert_charrefs=True)
         self.base = base
-        self.blocks, self.links, self.lines, self.words, self.word = [], [], [], [], b""
+        self.blocks, self.links, self.lines, self.words, self.word = [], [], [], [], []
         self.kind, self.pre, self.prebuf = 0, False, b""
         self.head = self.title = self.in_a = False
         self.target, self.label = b"", b""
         self.cdata = False
+        # Styles asked for by the tags, and those the marks written in this block have on.
+        self.want = {"*": False, "_": False, "`": False}
+        self.have = {"*": False, "_": False, "`": False}
+        # The open link's span is open in this block; a span's close waits for the next byte; the
+        # open link has had a span.
+        self.span = self.close_pending = self.spanned = False
 
     # The self-closing slash means nothing in HTML: <br/> is one start tag.
     def handle_startendtag(self, tag, attrs):
@@ -97,7 +126,7 @@ class Model(HTMLParser):
     def cut(self):
         if self.word:
             self.words.append(self.word)
-        self.word = b""
+        self.word = []
 
     def end_line(self):
         self.cut()
@@ -113,7 +142,7 @@ class Model(HTMLParser):
         else:
             self.end_line()
             if self.lines:
-                flat = esc(b" ".join(w for ws in self.lines for w in ws))
+                flat = esc(join([w for ws in self.lines for w in ws]))
                 if self.kind == 1:
                     made.append(("h1", flat))
                 elif self.kind == 2:
@@ -121,9 +150,14 @@ class Model(HTMLParser):
                 elif self.kind == 3:
                     made.append(("li", flat))
                 else:
-                    made.append(("p", [guard(esc(b" ".join(ws))) for ws in self.lines]))
+                    made.append(("p", [guard(esc(join(ws))) for ws in self.lines]))
         self.blocks += made + self.links
-        self.links, self.lines, self.words, self.word = [], [], [], b""
+        self.links, self.lines, self.words, self.word = [], [], [], []
+        # Styles end at the end of their block; doc closes spans there, and an open link's span
+        # opens again in the next block.
+        self.want = {"*": False, "_": False, "`": False}
+        self.have = {"*": False, "_": False, "`": False}
+        self.span = self.close_pending = False
         self.pre, self.prebuf = False, b""
         if self.in_a:
             self.label += b" "
@@ -138,8 +172,25 @@ class Model(HTMLParser):
 
     def close_link(self):
         if self.in_a:
-            self.links.append(("link", self.target, b" ".join(words(self.label))))
+            if not self.spanned:
+                self.links.append(("link", self.target, b" ".join(words(self.label))))
+            # A span ends at the end of the word being read, else in front of the next byte.
+            if self.span and self.word:
+                self.word.append(b"]")
+            else:
+                self.close_pending = self.span or self.close_pending
+            self.span = self.spanned = False
             self.in_a, self.target, self.label = False, b"", b""
+
+    def marks(self):
+        """The mark-up to write in front of the next byte shown in a text block."""
+        m = [b"]"] if self.close_pending else []
+        for k in ("*", "_", "`"):
+            if self.want[k] != self.have[k]:
+                m.append(k.encode())
+        if self.in_a and not self.span:
+            m.append(b"[" + self.target + b" ")
+        return m
 
     def handle_starttag(self, tag, attrs):
         if tag in ("script", "style"):
@@ -163,6 +214,17 @@ class Model(HTMLParser):
                 self.title = True
             elif tag == "pre":
                 self.pre = True
+        else:
+            self.style(tag, True)
+
+    def style(self, tag, on):
+        for names, k in ((BOLD, "*"), (ITALIC, "_"), (CODE, "`")):
+            if tag in names:
+                # A style shown ends at the end of the word being read, if any.
+                if not on and self.have[k] and self.word:
+                    self.word.append(k.encode())
+                    self.have[k] = False
+                self.want[k] = on
 
     def handle_endtag(self, tag):
         if tag in ("script", "style"):
@@ -179,6 +241,8 @@ class Model(HTMLParser):
                 self.head = False
             elif tag == "title":
                 self.title = False
+        else:
+            self.style(tag, False)
 
     def handle_data(self, data):
         if self.cdata or (self.head and not self.title):
@@ -187,11 +251,19 @@ class Model(HTMLParser):
         if self.pre:
             self.prebuf += a
         else:
+            m = self.marks()
+            written = not m
             for c in a:
                 if c in WS:
                     self.cut()
                 else:
-                    self.word += bytes([c])
+                    self.word += m + [c]
+                    m, written = [], True
+            if written:
+                self.close_pending = False
+                self.have = dict(self.want)
+                self.span = self.in_a
+                self.spanned = self.spanned or self.in_a
         if self.in_a:
             self.label += a
 
