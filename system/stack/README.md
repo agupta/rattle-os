@@ -283,7 +283,9 @@ This is in netd's style, in `demo/src/main.rt` and `demo/specs/Lib.antt`.
   dropped 21 frames, and every byte still came through. The run passes on 1 and on 2 CPUs.
   `/big` under loss took 23.5 s before the tcp2 work, 17.8 s with several segments per event and
   RTO backoff, and 14.6 s with the reassembly queue (fetch's lossy `/big`: 15.7 s, 16.5 s,
-  10.6 s). See "Performance" below for why it is not about a second.
+  10.6 s). After tcp3 (congestion window, RTT estimator, resets, ARP expiry, port
+  unreachable): `/big` 14.5 s, fetch's 10.5 s, unchanged within noise, as expected with our side
+  the receiver. See "Performance" below for why it is not about a second.
 
 ## What is not established
 
