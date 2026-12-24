@@ -15,7 +15,8 @@ Certificates are made on the spot with openssl in build/https-certs/:
 Servers (Python's ssl, TLS 1.3 only), all reached as 10.0.2.2 by the guest, at these ports (the
 demo has them compiled in, system/fetch/https); on the host each listens on a free port chosen at
 run time, and the relay rewrites the port in the TCP frames (tests/fetch.py's `remap`):
-  8443  RSA chain (leaf + intermediate)      /small, /to-http (302 to http://10.0.2.2:8092/small)
+  8443  RSA chain (leaf + intermediate)      /small, /to-http (302 to http://10.0.2.2:8092/small),
+                                              /gzip (Content-Encoding: gzip, 20000 bytes decoded)
   8444  P-256 chain                           /big (40000 bytes), /close (no Content-Length:
                                               the body ends with close_notify)
   8445  the expired leaf
@@ -28,7 +29,8 @@ The demo fetches the two roots, then (each on a fresh stack):
   https://ec.https.test:8444/close, http://10.0.2.2:8092/to-https,
   https://rsa.https.test:8443/to-http, https://wrong.https.test:8443/small (the RSA server
   under another name), https://expired.https.test:8445/small,
-  https://untrusted.https.test:8446/small, http://10.0.2.2:8092/small
+  https://untrusted.https.test:8446/small, http://10.0.2.2:8092/small,
+  https://rsa.https.test:8443/gzip
 and prints status, body length and FNV-1a hash (or the error) and the time for each.
 
 Checks: each line; the decrypted requests each TLS server received, exactly (none on the
@@ -36,6 +38,7 @@ failing ones: the handshake must fail before any request); the plain requests; D
 It prints the times. HTTPS_RSA_BITS=4096 makes the RSA keys 4096 bits (default 2048). The
 serial log is build/https.log. Exit status 0 on a pass.
 """
+import gzip
 import os
 import re
 import socket
@@ -56,6 +59,7 @@ NAMES = {n: bytes([10, 0, 2, 2]) for n in
 SMALL_BODY = bytes((i * 11 + 3) % 251 for i in range(300))
 BIG_BODY = bytes((i * 17 + 1) % 256 for i in range(40000))
 CLOSE_BODY = bytes((i * 5 + 2) % 256 for i in range(3000))
+GZIP_TEXT = b"".join(b"secure line %05d, gzipped\n" % i for i in range(20000 // 26 + 1))[:20000]
 CERTS = "build/https-certs"
 
 
@@ -194,7 +198,8 @@ def main():
     servers = {
         8443: TlsServer(8443, *chains["rsa"], {
             "/small": small,
-            "/to-http": (response(b"302 Found", b"", b"Location: http://10.0.2.2:8092/small\r\n"), False)}),
+            "/to-http": (response(b"302 Found", b"", b"Location: http://10.0.2.2:8092/small\r\n"), False),
+            "/gzip": (response(b"200 OK", gzip.compress(GZIP_TEXT, mtime=0), b"Content-Encoding: gzip\r\n"), False)}),
         8444: TlsServer(8444, *chains["ec"], {
             "/big": (response(b"200 OK", BIG_BODY), False),
             "/close": (response(b"200 OK", CLOSE_BODY, b"Connection: close\r\n", length=False), True)}),
@@ -214,22 +219,24 @@ def main():
         ("https://expired.https.test:8445/small", "TlsFailed(42)"),
         ("https://untrusted.https.test:8446/small", "TlsFailed(42)"),
         ("http://10.0.2.2:8092/small", (200, SMALL_BODY)),
+        ("https://rsa.https.test:8443/gzip", (200, GZIP_TEXT)),
     ]
     tls_requests = {
-        8443: [b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n",
-               b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n",
-               b"GET /to-http HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\n\r\n"],
-        8444: [b"GET /big HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\n\r\n",
-               b"GET /close HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\n\r\n"],
+        8443: [b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+               b"GET /small HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+               b"GET /to-http HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+               b"GET /gzip HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
+        8444: [b"GET /big HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+               b"GET /close HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
         8445: [],
         8446: [],
     }
     plain_requests = [
-        b"GET /rsa-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
-        b"GET /ec-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
-        b"GET /to-https HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
-        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
-        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\n\r\n",
+        b"GET /rsa-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        b"GET /ec-root.der HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        b"GET /to-https HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        b"GET /small HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
     ]
     stop = threading.Event()
     counts = {"dropped": 0}
