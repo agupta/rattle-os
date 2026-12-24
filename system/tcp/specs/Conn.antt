@@ -534,10 +534,75 @@ acked_new t u = not (eqb u.una t.una)
 abbrev pub ends : Tcb → Bool → Tcb → Bool
 ends t tick u = is_time_wait u.state && (is_time_wait t.state && (tick && leb t.timer 1))
 
--- The timeout: doubled when the timer goes off, back to the floor when something new is
--- acknowledged (there is no RTT estimate: see the README).
+-- The event is the third duplicate ACK in a row: fast retransmit.
+abbrev pub third_dup : Tcb → Bool → Bool
+third_dup t dup = dup && eqb t.dupacks 2
+
+-- ---- The round-trip time estimator (RFC 6298), in ticks
+--
+-- One measurement at a time: it begins when new data is sent and none is running (its end is
+-- SND.NXT then), counts ticks, and ends with the first ACK that covers that number (a sample of
+-- `rtt_ticks` ticks). Karn's rule (RFC 6298 3): a retransmission (the timer going off, or fast
+-- retransmit) abandons the running measurement, and none begins on that event, so no sample
+-- times a retransmitted segment. SRTT is kept times 8 and RTTVAR times 4.
+
+-- The largest sample counted, and the ceilings of the estimates (8 and 4 times it).
+abbrev pub rtt_cap : ℕ
+rtt_cap = 65535
+
+-- This step's ACK covers the timed number, and the step is not a timeout: a sample.
+abbrev pub sample : Tcb → Bool → Tcb → Bool
+sample t tick u =
+    t.rtt_on && (acked_new t u && (not (fired t tick) && leb (seq_diff t.rtt_seq t.una) (seq_diff u.una t.una)))
+
+-- RFC 6298 2.2 (the first sample R: SRTT = R) and 2.3 (SRTT = 7/8 SRTT + 1/8 R), times 8.
+abbrev pub new_srtt : Tcb → Bool → Tcb → ℕ
+new_srtt t tick u =
+    cond (sample t tick u)
+        (min (cond t.measured (t.srtt - t.srtt / 8 + t.rtt_ticks) (8 * t.rtt_ticks)) 524280)
+        t.srtt
+
+-- The distance between two numbers.
+abbrev pub dist : ℕ → ℕ → ℕ
+dist a b = (a - b) + (b - a)
+
+-- RFC 6298 2.2 (RTTVAR = R/2) and 2.3 (RTTVAR = 3/4 RTTVAR + 1/4 |SRTT - R|), times 4.
+abbrev pub new_rttvar : Tcb → Bool → Tcb → ℕ
+new_rttvar t tick u =
+    cond (sample t tick u)
+        (min (cond t.measured (t.rttvar - t.rttvar / 4 + dist t.srtt (8 * t.rtt_ticks) / 8) (2 * t.rtt_ticks)) 262140)
+        t.rttvar
+
+-- RTO = SRTT + max(G, 4 RTTVAR), with a clock granularity G of one tick (RFC 6298 2.2, 2.3),
+-- within the floor and the ceiling (2.4, 2.5); from the scaled estimates.
+abbrev pub rto_of : ℕ → ℕ → ℕ
+rto_of srtt rttvar = min (max rto_min (srtt / 8 + max 1 rttvar)) rto_max
+
+-- The timeout: doubled when the timer goes off (5.5); when something new is acknowledged,
+-- computed from the estimate (with the new sample, if this ACK gave one), or the floor if there
+-- is none yet; else as it was.
 abbrev pub new_rto : Tcb → Bool → Tcb → ℕ
-new_rto t tick u = cond (fired t tick) (backoff t.rto) (cond (acked_new t u) rto_min u.rto)
+new_rto t tick u =
+    cond (fired t tick) (backoff t.rto)
+    (cond (acked_new t u)
+        (cond (t.measured || sample t tick u) (rto_of (new_srtt t tick u) (new_rttvar t tick u)) rto_min)
+        t.rto)
+
+-- The measurement goes on: it was running, and this step is no retransmission and no sample.
+abbrev pub rtt_running : Tcb → Bool → Bool → Tcb → Bool
+rtt_running t tick dup u = t.rtt_on && not (fired t tick || (third_dup t dup || sample t tick u))
+
+-- New data went out: SND.NXT moved further from SND.UNA.
+abbrev pub sent_new : Tcb → Tcb → Bool
+sent_new t u = ltb (seq_diff (snd_nxt t) u.una) (seq_diff (snd_nxt u) u.una)
+
+-- A measurement begins: none goes on, this step is no retransmission, and it sent new data.
+abbrev pub rtt_starts : Tcb → Bool → Bool → Tcb → Bool
+rtt_starts t tick dup u =
+    not (rtt_running t tick dup u) && (not (fired t tick || third_dup t dup) && sent_new t u)
+
+abbrev pub rtt_count : Tcb → Bool → ℕ
+rtt_count t tick = min (t.rtt_ticks + bit tick) rtt_cap
 
 -- The timer: in TIME-WAIT, 2MSL from entering it, one less each tick; otherwise off while
 -- nothing is in flight, restarted at the (new) timeout when it went off, when something new is
@@ -562,7 +627,13 @@ arm t tick dup u = record u {
   state = cond (ends t tick u) Ended u.state;
   timer = new_timer t tick u;
   rto = new_rto t tick u;
-  dupacks = new_dups t tick dup u }
+  dupacks = new_dups t tick dup u;
+  srtt = new_srtt t tick u;
+  rttvar = new_rttvar t tick u;
+  measured = t.measured || sample t tick u;
+  rtt_on = rtt_running t tick dup u || rtt_starts t tick dup u;
+  rtt_seq = cond (rtt_starts t tick dup u) (snd_nxt u) t.rtt_seq;
+  rtt_ticks = cond (rtt_starts t tick dup u) 0 (rtt_count t tick) }
 
 -- ---- The reassembly queue (RFC 9293 3.10.7.4: segments that start after RCV.NXT, in the window,
 -- are kept to be delivered once the bytes before them arrive)
@@ -655,10 +726,6 @@ reacks n (s ∷ rest) = reack n s ∷ reacks n rest
 abbrev pub half_flight : Tcb → ℕ
 half_flight t = max (t.flight / 2) (2 * send_mss)
 
--- The event is the third duplicate ACK in a row: fast retransmit.
-abbrev pub third_dup : Tcb → Bool → Bool
-third_dup t dup = dup && eqb t.dupacks 2
-
 -- Before the machine's step, on an event that is a tick or not, a duplicate ACK or not: when the
 -- retransmission timer goes off, ssthresh is halved and the window is one segment (loss window,
 -- 3.1); on the third duplicate ACK, ssthresh is halved and the window is ssthresh plus the three
@@ -701,4 +768,4 @@ abbrev pub fresh : ℕ → ℕ → ℕ → Tcb
 fresh local remote iss = record {
   state = Closed; local_port = local; remote_port = remote; iss = iss; una = iss; wnd = 0; flight = 0;
   fin_sent = false; irs = 0; nxt = 0; timer = 0; rto = rto_min; dupacks = 0; cwnd = init_cwnd;
-  ssthresh = ssthresh_init }
+  ssthresh = ssthresh_init; srtt = 0; rttvar = 0; measured = false; rtt_on = false; rtt_seq = 0; rtt_ticks = 0 }

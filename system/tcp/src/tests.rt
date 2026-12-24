@@ -529,6 +529,9 @@ fn rto_backoff() {
     let mut acks = drain(&mut back);
     deliver_all(&mut acks, false, &mut a, &mut out, &mut got);
     assert!(a.tcb.rto == 5 && a.tcb.timer == 0 && a.tcb.flight == 0);
+    // Karn: the only data segment was retransmitted, so its ACK gave no sample; the estimate is
+    // still the handshake's (0 ticks).
+    assert!(a.tcb.measured && a.tcb.srtt == 0 && !a.tcb.rtt_on);
 }
 
 /// The first of four segments is lost; the three after it each draw a duplicate ACK, and the
@@ -842,4 +845,41 @@ fn recovery_burst() {
     assert!(at(&r.sent, 4) == 7 && at(&r.sent, 5) == 1 && at(&r.sent, 6) == 0);
     assert!(at(&r.ssthresh, 2) == 6432 && at(&r.cwnd, 3) == 6432);
     assert!(at(&r.ssthresh, 4) == 7924 && at(&r.cwnd, 4) == 11676 && at(&r.cwnd, 5) == 7924);
+}
+
+/// The round-trip time estimator (RFC 6298), in ticks. The handshake gives a first sample of 0
+/// ticks. Then four times, one segment's ACK comes back 4 ticks after it was sent: SRTT (times 8)
+/// goes 4, 8, 11, 14, RTTVAR (times 4) 4, 6, 8, 8, and RTO = SRTT + max(1, 4 RTTVAR), at least 5:
+/// 5, 7, 9, 9.
+#[test]
+#[partial]
+fn rtt_estimate() {
+    let mut a = Conn::new(49152, 80, 1000);
+    let mut b = Conn::new(80, 0, 5000);
+    establish(&mut a, &mut b);
+    assert!(a.tcb.measured && a.tcb.srtt == 0 && a.tcb.rttvar == 0 && a.tcb.rto == 5);
+    let want_srtt: [u32; 4] = [4, 8, 11, 14];
+    let want_var: [u32; 4] = [4, 6, 8, 8];
+    let want_rto: [u32; 4] = [5, 7, 9, 9];
+    let mut k: usize = 0;
+    while k < 4 {
+        let mut out = Vec::new();
+        let _ = step(&mut a, Event::Send(stream(100, k as u64)), &mut out);
+        assert!(out.len() == 1 && a.tcb.rtt_on);
+        let mut i = 0;
+        while i < 4 {
+            let _ = step(&mut a, Event::Tick, &mut out);
+            i += 1;
+        }
+        assert!(out.len() == 1 && a.tcb.rtt_ticks == 4);
+        let mut segs = drain(&mut out);
+        let mut back = Vec::new();
+        let mut got = Vec::new();
+        deliver_all(&mut segs, true, &mut b, &mut back, &mut got);
+        let mut acks = drain(&mut back);
+        deliver_all(&mut acks, false, &mut a, &mut out, &mut got);
+        assert!(!a.tcb.rtt_on && a.tcb.flight == 0);
+        assert!(a.tcb.srtt == want_srtt[k] && a.tcb.rttvar == want_var[k] && a.tcb.rto == want_rto[k]);
+        k += 1;
+    }
 }
