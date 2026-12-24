@@ -350,7 +350,7 @@ static void irq(u64 vec) {
 
 /* The disk: one request at a time, through one bounce buffer. */
 #define WINDOW 65536UL                /* a request stays inside one aligned window */
-#define NRX 16                        /* receive buffers */
+#define NRX 256                       /* receive buffers, at most the queue's size */
 static u8 bounce[WINDOW] __attribute__((aligned(4096))), rxbuf[NRX][2048] __attribute__((aligned(4096)));
 static u8 txbuf[2048], mac[6];
 static struct { u32 type, zero; u64 sector; u8 status; } blkreq;
@@ -368,7 +368,7 @@ static void devices_init(void) {
         }
         if (id == 0x10001AF4 && !net.io && virtio(&net, s, 1 << 5, 2)) {  /* net, MAC */
             for (int i = 0; i < 6; i++) mac[i] = inb(net.io + 20 + i);
-            for (u16 i = 0; i < NRX; i++) {
+            for (u16 i = 0; i < NRX && i < net.q[0].size; i++) {
                 ((struct desc *)net.q[0].mem)[i] = (struct desc){ (u64)rxbuf[i], 2048, 2, 0 };
                 post(&net, 0, i);
             }
@@ -995,6 +995,7 @@ static u32 tss[NCPU][26] __attribute__((aligned(16)));
 static u64 idt[112] __attribute__((aligned(16)));
 static u8 idle_stacks[NCPU][256] __attribute__((aligned(16)));
 static u64 xcr0, lapic_period;
+static volatile int joined, go;       /* other CPUs that are up; may they run tasks */
 
 static u64 rdmsr(u32 m) { u32 lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return lo | (u64)hi << 32; }
 static void wrmsr(u32 m, u64 v) { __asm__ volatile("wrmsr" : : "c"(m), "a"((u32)v), "d"((u32)(v >> 32))); }
@@ -1060,8 +1061,27 @@ void ap_main(int c) {
     LAPIC(0x380) = (u32)lapic_period;
     lock();
     puts("[nucleus] CPU "); putn(c); puts(" up\n");
+    joined++;
     unlock();
+    while (!go) __asm__ volatile("pause");
     run();
+}
+
+/* The number of enabled CPUs in the ACPI MADT (at most NCPU), or 0 if none is found. */
+static int acpi_cpus(void) {
+    for (u64 p = 0xE0000; p < 0x100000; p += 16) {
+        if (*(u64 *)p != 0x2052545020445352UL) continue;   /* "RSD PTR " */
+        u32 *rsdt = (u32 *)(u64)*(u32 *)(p + 16);
+        for (u32 i = 0; i < (rsdt[1] - 36) / 4; i++) {
+            u8 *t = (u8 *)(u64)rsdt[9 + i];
+            if (*(u32 *)t != 0x43495041) continue;   /* "APIC" */
+            int n = 0;                /* processor local APIC entries, enabled */
+            for (u8 *e = t + 44; e + 8 <= t + *(u32 *)(t + 4) && e[1]; e += e[1]) n += !e[0] && (e[4] & 1);
+            return n < NCPU ? n : NCPU;
+        }
+        return 0;
+    }
+    return 0;
 }
 
 static void start_cpus(void) {
@@ -1078,7 +1098,9 @@ static void start_cpus(void) {
         while (LAPIC(0x300) & 0x1000) {}
         pit_wait(i ? 200 : 10000);
     }
-    pit_wait(50000);
+    /* Programs start only once every CPU has joined (or after 5 s), so all take part from the start. */
+    for (int i = 0, n = acpi_cpus(); i < 100 && (!i || joined + 1 < n); i++) pit_wait(50000);
+    go = 1;
 }
 
 void kmain(u32 *mbi) {

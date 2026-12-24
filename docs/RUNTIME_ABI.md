@@ -256,8 +256,8 @@ functions in `io/vectored.rt` (`read_vectored_at` and so on) that nothing in `st
   returns 0, a write starting there is `ENOSPC`, one crossing it is cut at the end. A
   device status other than OK is `EIO`. If the process whose call owns the device dies,
   its request is left to finish and the next caller frees the device.
-- **`/net`**: the first legacy virtio-net device (1af4:1000). 16 receive buffers of
-  2 KiB; while all are full and unread the device drops frames, and the oldest frames are
+- **`/net`**: the first legacy virtio-net device (1af4:1000). 256 receive buffers of
+  2 KiB (fewer if its receive queue is shorter; QEMU's has 256); while all are full and unread the device drops frames, and the oldest frames are
   read first. A `read` returns one frame without the 10-byte virtio header, cut to the
   buffer. A `write` of at most 1514 bytes queues one frame (`EMSGSIZE` above) and returns
   once it is queued; one frame is in flight at a time. No checksum offload, no merged
