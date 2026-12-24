@@ -798,3 +798,51 @@ the code point, links are tracked per span).
 - If the whole cannot be finished with proofs, finish `doc`+`browse` spans completely before
   starting the html elements, and report where it stands; no unproved code on the branch.
 - You own `doc`, `html`, `browse`, `nav`; `desktop` only where a signature forces it.
+
+# Stage 5, wave 13 interfaces
+
+## lazy2: the shell on the lazy store (crates `system/image`, `system/imagelib`, `system/store`, branch `lazy2`)
+
+`lazy` built and proved the pieces (`store::Index`, `Lazy::plan`/`commit` with `commit-holds`,
+`read_exact`, `fetch` with `hashed`, the boot `scan` with `Scanned`, the I/O statements restated
+to allow reads) and wrote the plan in `system/image/README.md` ("A store bigger than memory:
+where it stands"). Not done: using them.
+- Wire `Lazy` into `run_command`, `set_named`, `save_named`, `run_named`, `handle_line`,
+  `serve` and `run` (boot calls `scan`); `get`, `cat`, `ls` sizes, `save`/`rm` directory reads
+  go through `fetch`. Re-answer the goals in `Run.antt`, `Named.antt`, `Session.antt` and the
+  `Serving` invariant; `ran-disk`, `save-disk`, `save-boots` and the session theorem hold in
+  their restated forms. `host.rt`'s `Shell` (desktop terminals, editor, files window, the
+  worker's `store:` pages) moves to the lazy store too: the worker makes no system calls, so
+  the main thread fetches and hands bytes over, as it already hands objects.
+- Do it in steps that each build with proofs (boot scan first with objects still cached; then
+  one command at a time), committing each; if it cannot all be finished, stop at a step where
+  everything on the branch is proved and used, and say which commands still use the cache.
+- Measure with `tests/bigdisk.py`/`tests/bigboot.py`: boot time and the smallest `-m` that
+  boots, before (6 s at 256M, fails at 128M) and after; add the big-disk boot to `make test`
+  only if it runs in under a minute.
+- Roots history (`roots`, `checkout ROOT`) only if the above is done.
+- You own `image`, `imagelib`, `store`; `desktop`, `edit/demo` only where a signature forces it.
+
+## htmlrich: real pages with style (crate `system/html`, branch `htmlrich`)
+
+`rich` gave `doc` inline spans (bold, italic, code, link) and `browse` links as spans, and
+made `html` escape doc's mark-up bytes. Not done: `html` producing spans. Its README ("Not
+established") has the planned design, and the reverted work in progress is at
+`/tmp/claude-1000/s/640752285673/scratchpad/rich/html-part3-wip.patch` (may be gone; then
+start from the README).
+- Inline: `b/strong`, `i/em/cite/var`, `code/kbd/samp/tt` to spans; `a href` to a link span
+  inside its paragraph (no more separate link lines for inline links; a link outside any text
+  block still gets its own line). Nested and unclosed tags handled totally (a style ends at
+  its block's end). The `links` theorem restated: the document's link spans, in order, are
+  the page's `a href` targets resolved against the base; the `text` theorem: visible words
+  preserved in order, mark-up adds none.
+- Blocks: `h1..h6`; `ul`, `ol` (numbered from `start`, nested with indentation); `blockquote`
+  (prefix); `pre` (verbatim); `hr`; `br`; `dl/dt/dd`; tables as one line per row, cells joined
+  by ` | `, `th` bold; `img` as a link span `[image: ALT]` to the resolved `src` (until images
+  are drawn); `title` exposed as the page title (nav uses it if present); `head`, `script`,
+  `style`, `template`, `noscript` content dropped. The text theorem states exactly which
+  words are added (list numbers, bars, quote prefixes, the image label).
+- Python html model and `tests/web.py`'s served HTML page kept in step, with a page using
+  every element above, pixel-checked.
+- Inline first, fully proved, before blocks. You own `html`; `nav` only for the title;
+  `doc`/`browse` additions only if a needed lemma is missing.
