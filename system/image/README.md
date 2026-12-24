@@ -99,6 +99,34 @@ that command, as `line`'s, and also: from any disk `d` with `length d ≡ size` 
 (appended s cmd))` (`ran-disk`). Its clause `state`: the store after is the one before or
 `next_state s cmd` (`ran-state`, `proofs/Host.antt`).
 
+## Named files: `src/files.rt` (wave 10)
+
+`image::files` is the store's named files, shared by `system/edit`'s demo and `system/desktop`
+(moved here from the demo). The store's root is the hash of a directory object (`names::Dir`'s
+encoding) that binds each name to the hash of the file's bytes.
+
+| Item | Contract |
+|---|---|
+| `root_dir(store)`, `current_dir(store)` | `≡ specs.root_dir s` / `specs.current_dir s` (the empty directory if the root names none) |
+| `open_file(store, name)` | `≡ specs.open_file s name` |
+| `holds(store, hash, object)` | true → `lookup s hash ≡ Some object` |
+| `set_dir(shell, dir, shown)` | `set`: true → store `≡ specs.dir_store old dir` (`put` of `print dir`, then `set-root` to its hash) |
+| `save(shell, dir, name, text, shown)` | `saved`: true → store `≡ specs.save_store old name text dir` and `dir' ≡ specs.saved_dir dir name text` |
+| `ls_text(store)`, `cat_text(store, name)` | `≡ specs.ls_text s` (the names in order, each then LF), `≡ specs.cat_text s name` (the bytes then LF, or `not found`) |
+| `ls(shell, shown)`, `cat(shell, name, shown)` | `io`: true → `specs.Said None (ls_text s)` (resp. `cat_text s name`): exactly the calls of one shell message, the store untouched (`&Shell`); false → `Says` |
+| `push_dec`, `push_decimal` | `out' ≡ out ++ specs.dec fuel n` / `specs.decimal n` |
+| `Shell::say(text, shown)` (in `host.rt`) | `say_shown`'s contract: `Said None text` / `Says text` |
+
+`proofs/Files.antt`: `put-keeps`, `put-finds`, `put-held`, `open-put`, `save-root`, `open-save`
+(from the demo), and `save-chain`, the save as one statement: from a store `s`, for a valid
+directory and name and no hash collision (`NoClash`, a hypothesis), the stores after the first and
+the second `put` keep the root and open every file `s` opened with the same bytes, and the store
+after the save has the new directory's hash as root and opens `name` as `text`. What it does not
+say: that the disk is carried through the three commands (each command's disk clause, `ran-disk`,
+starts from a disk of the journal's size; that a command's calls keep the disk's length is not
+stated, so the three clauses are not chained in one theorem). The shell's own line commands
+(`main.rt`'s `serve`) do not include `ls`/`cat`/`save`: `system/desktop` runs them for its terminals.
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,

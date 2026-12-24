@@ -51,6 +51,7 @@ web = module("webtest", "tests/web.py")                     # the site, its answ
 fetchrig = web.fetchrig                                      # the relay and the DNS answers
 bm = web.model                                               # the browse demo's model (layout, font, keys)
 deskm = module("deskmodel", "system/desk/demo/session.py")   # the desk
+edm = module("editmodel", "system/edit/demo/session.py")    # the editor (system/edit/README.md)
 _gfx = open("system/gfx/demo/check.py").read()
 _ns = {"__file__": "system/gfx/demo/check.py"}
 exec(compile(_gfx[:_gfx.index("W, H = 1024, 768")], "system/gfx/demo/check.py", "exec"), _ns)
@@ -65,6 +66,13 @@ HELP = b'commands: put "TEXT", get HASH, root, set-root HASH, help, halt\n'
 TEXT = b"hello desktop"
 HASH = hashlib.sha256(TEXT).hexdigest()
 SITE = web.SITE
+ED_W, ED_H, ED_X, ED_Y = 640, 448, 160, 40                  # an editor window: 80 x 27 cells and its status line
+FILES_W, FILES_H, FILES_X, FILES_Y = 384, 320, 600, 120     # a files window: 48 x 20 cells
+FILES_FG, FILES_BG = 0xe5e9f0, 0x2e3440
+NOTES = b"notes.txt"
+NOTES_TEXT = b"hello\nworld"
+# The editor model draws at module size: an editor window's.
+edm.W, edm.H, edm.ROWS, edm.COLS, edm.NAME = ED_W, ED_H, ED_H // 16 - 1, ED_W // 8, NOTES
 
 
 def crlf(b):
@@ -74,8 +82,47 @@ def crlf(b):
 class Shell:
     """The store and the shell's commands (system/shell/README.md), as tests/imagecheck.py has them."""
 
-    def __init__(self, objects):
-        self.objects, self.root, self.ended = dict(objects), None, False
+    def __init__(self, objects, root=None):
+        self.objects, self.root, self.ended = dict(objects), root, False
+
+    def dir(self):
+        """The root directory (system/names): name to hash, from the object the root names."""
+        d, b = {}, self.objects.get(self.root, b"") if self.root else b""
+        if b[:4] == b"RDIR":
+            i = 4
+            while i < len(b):
+                n = b[i]
+                d[b[i + 1:i + 1 + n]] = b[i + 1 + n:i + 33 + n]
+                i += 33 + n
+        return d
+
+    def set_dir(self, d):
+        """The directory printed ("RDIR", then each entry in name order: length, name, hash), put,
+        and made the root (image's `files::set_dir`)."""
+        b = b"RDIR" + b"".join(bytes([len(n)]) + n + d[n] for n in sorted(d))
+        self.root = hashlib.sha256(b).digest()
+        self.objects[self.root] = b
+
+    def save(self, name, text):
+        """An editor's Save (image's `files::save`): the text, then the directory with the name bound to it."""
+        h = hashlib.sha256(text).digest()
+        self.objects[h] = text
+        d = self.dir()
+        d[name] = h
+        self.set_dir(d)
+
+    def unbind(self, name):
+        d = self.dir()
+        d.pop(name, None)
+        self.set_dir(d)
+
+    def text(self, name):
+        h = self.dir().get(name)
+        return self.objects.get(h) if h is not None else None
+
+    def listing(self):
+        d = self.dir()
+        return [(n, len(self.objects.get(d[n], b""))) for n in sorted(d)]
 
     def run(self, line):
         if self.ended:
@@ -90,13 +137,22 @@ class Shell:
         if words[0] == b"get":
             h = bytes.fromhex(arg.decode())
             return self.objects[h] + b"\n" if h in self.objects else b"not found\n"
+        if words[0] == b"ls" and arg == b"":
+            return b"".join(n + b"\n" for n, _ in self.listing())
+        if words[0] == b"cat":
+            t = self.text(arg)
+            return t + b"\n" if t is not None else b"not found\n"
+        if words[0] == b"save" and b" " in arg:
+            name, text = arg.split(b" ", 1)
+            self.save(name, text)
+            return b"saved %s\n" % name
         if words[0] == b"halt":
             self.ended = True
             return b"bye\n"
         raise SystemExit("the model knows no command %r" % line)
 
     def banner(self):
-        return b"rattle image: %d objects, root none\n" % len(self.objects)
+        return b"rattle image: %d objects, root %s\n" % (len(self.objects), self.root.hex().encode() if self.root else b"none")
 
 
 class Term:
@@ -236,6 +292,53 @@ class Browser(web.Web):
         return s
 
 
+class Pic:
+    def __init__(self, w, h, p):
+        self.w, self.h, self.p = w, h, p
+
+
+class EdWin:
+    """An editor window: system/edit's editor (the edit demo's model) drawn at the window's size,
+    80 x 27 cells and its status line; Ctrl-S saves its text as its name through the shell."""
+
+    def __init__(self, text):
+        self.e = edm.Editor(text)
+
+    def key(self, b):
+        self.e.key(b)
+
+    def picture(self):
+        return Pic(ED_W, ED_H, self.e.picture())
+
+
+class FilesWin:
+    """A files window: the root directory's names in order with their sizes, one a row, "> " before
+    the selected one, as text on a 48 x 20 grid (term's screen) with its cursor after the text."""
+
+    def __init__(self, entries):
+        self.entries, self.sel, self.top = entries, 0, 0
+
+    def relist(self, entries):
+        self.entries = entries
+        self.sel = min(self.sel, max(len(entries), 1) - 1)
+
+    def selected(self):
+        return self.entries[self.sel][0] if self.sel < len(self.entries) else None
+
+    def picture(self):
+        rows = FILES_H // 16
+        g = Grid(FILES_W // 8, rows)
+        shown = self.entries[self.top:self.top + rows]
+        text = b"\r\n".join((b"> " if self.top + k == self.sel else b"  ") + n + b"  " + b"%d" % size
+                             for k, (n, size) in enumerate(shown))
+        for b in text:
+            g.put(b)
+        s = GSurface(FILES_W, FILES_H, FILES_BG)
+        g.render(s, FILES_FG, FILES_BG)
+        s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, FILES_FG)
+        return s
+
+
 class Size:
     def __init__(self, w, h):
         self.w, self.h = w, h
@@ -244,9 +347,10 @@ class Size:
 class Model:
     """The desktop: the desk, the program of each window, the shell, the counts."""
 
-    def __init__(self, objects):
-        self.d, self.shell = deskm.Desk(DESK_H), Shell(objects)
+    def __init__(self, objects, root=None):
+        self.d, self.shell = deskm.Desk(DESK_H), Shell(objects, root)
         self.terms, self.webs, self.sessions, self.terminals = {}, {}, 1, 0
+        self.eds, self.files, self.editors = {}, {}, 0
         self.keys, self.presses, self.cycles = 0, 0, 0
         self.mx, self.my = 512, 384                      # the mouse decoder's position (screen)
         self.laid = []                                   # log lines of browsers laid out again, to wait for
@@ -265,11 +369,58 @@ class Model:
         wid = self.d.open(b"browser %d" % n, 0, 0, Size(WEB_W, WEB_H))
         self.webs[wid] = (n, Browser(self.shell))
 
+    def open_editor(self, name):
+        """F3 (on notes.txt) or Enter in a files window: an editor on the name's text (empty if none)."""
+        k = self.editors % 8
+        self.editors += 1
+        text = self.shell.text(name) or b""
+        wid = self.d.open(b"edit " + name, ED_X + 32 * k, ED_Y + 32 * k, Size(ED_W, ED_H))
+        self.eds[wid] = EdWin(text)
+        return "desktop: open editor %d on %s (%d bytes)\n" % (wid, name.decode(), len(text))
+
+    def open_files(self):
+        wid = self.d.open(b"files", FILES_X, FILES_Y, Size(FILES_W, FILES_H))
+        self.files[wid] = FilesWin(self.shell.listing())
+        return "desktop: open files %d (%d names)\n" % (wid, len(self.files[wid].entries))
+
+    def store_changed(self):
+        for f in self.files.values():
+            f.relist(self.shell.listing())
+
+    def special(self, k):
+        """A key the keyboard thread sends apart (arrows, Delete, Ctrl-S) to the focused window."""
+        self.keys += 1
+        f = self.d.focus() if self.d.wins else None
+        if f in self.eds and k == "save":
+            self.shell.save(NOTES, self.eds[f].e.text)
+            self.eds[f].e.modified = False
+            self.store_changed()
+            return ["desktop: saved notes.txt, root %s\n" % self.shell.root.hex()]
+        if f in self.files:
+            w = self.files[f]
+            if k == "down":
+                w.sel = min(w.sel + 1, max(len(w.entries), 1) - 1)
+            elif k == "up":
+                w.sel = max(w.sel - 1, 0)
+            elif k == "delete" and w.selected() is not None:
+                name = w.selected()
+                self.shell.unbind(name)
+                self.store_changed()
+                return ["desktop: unbound %s, root %s\n" % (name.decode(), self.shell.root.hex())]
+        return []
+
     def deliver(self, events):
         for wid, e in events:
             if e[0] == "closed":
                 self.terms.pop(wid, None)
                 self.webs.pop(wid, None)
+                self.eds.pop(wid, None)
+                self.files.pop(wid, None)
+            elif wid in self.eds and e[0] == "typed":
+                self.eds[wid].key(e[1])
+            elif wid in self.files and e[0] == "typed":
+                if e[1] == 10 and self.files[wid].selected() is not None:
+                    self.laid.append(self.open_editor(self.files[wid].selected()))
             elif e[0] == "resized":                 # the program draws itself at the new size
                 if wid in self.terms:
                     self.d.find(wid).s = self.terms[wid].resize(e[1], e[2])
@@ -318,7 +469,14 @@ class Model:
             title = self.webs[w.id][1].title() if w.id in self.webs else w.title
             desk.fill_rect(w.x, w.y, w.s.w + 4, w.s.h + 24, col)
             desk.text(w.x + 6, w.y + 4, title[:max(0, w.s.w - 28) // 8], deskm.TITLE_FG, col)
-            pic = self.terms[w.id].picture() if w.id in self.terms else self.webs[w.id][1].window()
+            if w.id in self.terms:
+                pic = self.terms[w.id].picture()
+            elif w.id in self.eds:
+                pic = self.eds[w.id].picture()
+            elif w.id in self.files:
+                pic = self.files[w.id].picture()
+            else:
+                pic = self.webs[w.id][1].window()
             desk.blit(pic, w.x + 2, w.y + 22)
             desk.fill_rect(w.x + w.s.w - 6, w.y + w.s.h + 14, 10, 10, col)     # the resize grip
             desk.fill_rect(w.x + w.s.w - 16, w.y + 4, 16, 16, deskm.CLOSE_BG)
@@ -331,7 +489,7 @@ class Model:
 
 def bar_text(secs):
     day = secs % 86400
-    return b"rattle-os   %02d:%02d:%02d UTC   F1 terminal   F2 browser   Alt-Tab next window   Esc stop loading" % (
+    return b"rattle-os   %02d:%02d:%02d UTC   F1 terminal   F2 browser   F3 editor   F4 files   Alt-Tab next window   Esc stop loading" % (
         day // 3600, day // 60 % 60, day % 60)
 
 
@@ -414,12 +572,55 @@ def first_session():
     ]
 
 
+def notes_root(text):
+    """The root after notes.txt is saved with `text` in an empty directory."""
+    d = b"RDIR" + bytes([len(NOTES)]) + NOTES + hashlib.sha256(text).digest()
+    return hashlib.sha256(d).hexdigest()
+
+
 def second_session():
     return [
         ("dump", "a"),
         ("keys", ["alt-tab"] + ["g"] + typed("store:" + HASH) + ["ret"],
          ["desktop: web 1: page store:%s (%s) local\n" % (HASH, TEXT.decode())]),
         ("dump", "b"),
+        # F3: an editor on notes.txt, which is not there yet; typed into; Ctrl-S saves it.
+        ("keys", ["f3"], ["desktop: open editor 3 on notes.txt (0 bytes)\n"]),
+        ("keys", typed("hello") + ["ret"] + typed("world"), []),
+        ("dump", "c"),
+        ("keys", ["ctrl-s"], ["desktop: saved notes.txt, root %s\n" % notes_root(NOTES_TEXT),
+                              "desktop: web: the store has 3 objects"]),
+        ("dump", "d"),
+        # F4: the files window lists it; Enter opens it in a second editor.
+        ("keys", ["f4"], ["desktop: open files 4 (1 names)\n"]),
+        ("dump", "e"),
+        ("keys", ["ret"], ["desktop: open editor 5 on notes.txt (11 bytes)\n"]),
+        ("dump", "f"),
+    ]
+
+
+def third_session():
+    """After a reboot: the saved file is listed, opens with its text, and Delete unbinds it."""
+    return [
+        ("dump", "a"),
+        ("keys", ["f4"], ["desktop: open files 3 (1 names)\n"]),
+        ("keys", ["ret"], ["desktop: open editor 4 on notes.txt (11 bytes)\n"]),
+        ("dump", "b"),
+        # The terminal's commands over names: ls, cat NAME, save NAME TEXT (the files window relists).
+        ("focus", 2),
+        ("keys", typed("ls") + ["ret"], ["notes.txt\n"]),
+        ("keys", typed("cat notes.txt") + ["ret"], ["world\n"]),
+        ("keys", typed("save b.txt hi there") + ["ret"],
+         ["saved b.txt\n", "desktop: saved b.txt, root ", "desktop: web: the store has 5 objects"]),
+        ("dump", "c"),
+        # Delete in the files window unbinds the name selected: notes.txt, one down.
+        ("focus", 3),
+        ("keys", ["down", "delete"], ["desktop: unbound notes.txt, root ", "desktop: web: the store has 6 objects"]),
+        ("dump", "d"),
+        ("focus", 2),
+        ("keys", typed("ls") + ["ret"], ["b.txt\n"]),
+        ("keys", typed("cat notes.txt") + ["ret"], ["not found\n"]),
+        ("dump", "e"),
     ]
 
 
@@ -438,6 +639,12 @@ def apply(m, step):
                 m.open_terminal(b"")
             elif k == "f2":
                 m.open_browser()
+            elif k == "f3":
+                m.laid.append(m.open_editor(NOTES))
+            elif k == "f4":
+                m.laid.append(m.open_files())
+            elif k in ("ctrl-s", "up", "down", "delete"):
+                m.laid += m.special({"ctrl-s": "save"}.get(k, k))
             elif k in ("pgup", "pgdn"):
                 f = m.d.focus()
                 if f in m.terms:
@@ -535,7 +742,7 @@ def compare(path, m, when):
     return good
 
 
-def boot(name, disk, steps, objects, net):
+def boot(name, disk, steps, objects, net, root=None):
     """One boot: drive the steps, dump and compare. Returns whether all went as the model says."""
     sock, log_path = "build/%s.qmp" % name, "build/%s.log" % name
     cmd = ["timeout", "900", "qemu-system-x86_64", "-cpu", "max", "-m", "256M",
@@ -558,7 +765,7 @@ def boot(name, disk, steps, objects, net):
 
     reader = threading.Thread(target=read_serial, daemon=True)
     reader.start()
-    m = Model(objects)
+    m = Model(objects, root)
     ok = True
     try:
         ok = (wait(lines, "desktop: ready\n") and wait(lines, "desktop: web 1: open about:home\n")
@@ -629,6 +836,8 @@ def main():
     try:
         ok1, text1, m1 = boot("desktop1", disk, first_session(), {}, net)
         ok2, text2, m2 = boot("desktop2", disk, second_session(), m1.shell.objects, net) if ok1 else (False, "", None)
+        ok3, text3, m3 = (boot("desktop3", disk, third_session(), m2.shell.objects, net, m2.shell.root)
+                          if ok2 else (False, "", None))
     finally:
         stop.set()
         relayer.join(2)
@@ -638,8 +847,11 @@ def main():
     checks = [
         (ok1, "the first boot went as the model says"),
         (ok2, "the second boot went as the model says"),
+        (ok3, "the third boot went as the model says"),
         ("rattle image: 0 objects, root none" in text1, "the first boot found a blank store"),
         ("rattle image: 1 objects, root none" in text2, "the second boot found the object on the disk"),
+        ("rattle image: 3 objects, root %s" % notes_root(NOTES_TEXT) in text3,
+         "the third boot found the saved file's text and directory, and the root naming it"),
         (server.requests == requests, "the server's requests, with the User-Agent header: %d" % len(requests)),
         (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries) and {q[0] for q in dns.queries} == {"www.web.test"},
          "DNS asked only for www.web.test, A queries"),
@@ -650,7 +862,7 @@ def main():
         ok = ok and good
     if server.requests != requests:
         print("  the server got: %r" % server.requests)
-    print("PASS desktop" if ok else "FAIL desktop (logs: build/desktop1.log, build/desktop2.log)")
+    print("PASS desktop" if ok else "FAIL desktop (logs: build/desktop1.log, build/desktop2.log, build/desktop3.log)")
     return 0 if ok else 1
 
 

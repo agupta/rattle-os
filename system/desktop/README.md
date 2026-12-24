@@ -9,9 +9,16 @@
 - **browser windows**, each a `nav::Session` drawn by `browse::Browser::draw_window` at 1016 × 720
   (with its frame, the desk's full height), all of them on one `stack::Stack` that a network thread
   owns;
+- **editor windows** (wave 10): `edit::Editor` at 640 × 448 (80 × 27 cells and its status line),
+  drawn at the window's size after a resize; its Save (Ctrl-S) is performed by the main thread
+  through the shell's store: the text, then the directory with the name bound, then the root
+  (`image::files`);
+- **files windows** (wave 10): the root directory's names in order with their sizes, one a row,
+  `> ` before the selected one, at 384 × 320 (48 × 20 cells of `term`'s screen);
 - a **top bar** (24 pixel rows): the time of day (UTC) and the keys.
 
-Keys: **F1** opens a terminal, **F2** a browser, **F11** maximizes the top window (or restores
+Keys: **F1** opens a terminal, **F2** a browser, **F3** an editor on `notes.txt` (empty if the
+root directory has no such name), **F4** a files window, **F11** maximizes the top window (or restores
 it), **Alt-Tab** gives the focus to the next window, **Esc** stops the focused browser's load,
 **PageUp** / **PageDown** move the focused terminal's view a screenful back through the lines
 that scrolled off its top (`term::History`, the last 1000) or forward again (logged as
@@ -25,6 +32,15 @@ editor and screen and syncs the shell's disk (`desktop: closed terminal N (disk 
 a browser drops its session in the network thread, with any connection its load held. With every
 window closed the bar, F1 and F2 still work. The serial console types to the first terminal. `halt`
 in any terminal ends the shell (the disk is synced); the windows stay.
+
+In an editor the arrows, Home, End, Backspace, Enter and printable keys edit (`system/edit`), and
+Ctrl-S saves: `desktop: saved NAME, root HEX` in the log, the status line's `[+]` gone, and every
+files window listed again. In a files window Up/Down select, Enter opens the name selected (a
+`.doc` or `.html` name in a new browser at the `store:` address of its object, any other in a new
+editor), Delete unbinds it (a new directory and root; the object stays). In a terminal, besides
+the shell's commands: `edit NAME` opens an editor on NAME; `ls` prints the root directory's names,
+one a line; `cat NAME` prints the file (or `not found`); `save NAME TEXT` stores the rest of the
+line as NAME (`saved NAME`).
 
 ```
 make build/desktop.elf
@@ -116,6 +132,35 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
     with no cursor. And
     when `show_terminal` answers true the desk is `desk`'s `replace_win` of window `id` with that
     picture (so the window shows that terminal's screen).
+- **Editor and files windows** (wave 10; `specs/Programs.antt`, `specs/Apps.antt`,
+  `specs/Pictures.antt`; proofs in `proofs/Programs.antt`, `proofs/Apps.antt`):
+  - `ProgSteps` gains two cases. A byte typed to an editor is `EdKey`: the editor becomes exactly
+    `edit`'s `step` of `byte_key b` (10 Enter, 8 Backspace, else the character), the window's size
+    kept, and the effects are exactly `save_fx (save_of …)`: a `SaveFile(name, text)` when the
+    editor's step hands back a save, none otherwise. `Resized w h` on an editor is `EdResized`: the
+    editor becomes `edit`'s `resized e (h/16 - 1) (w/8)` (new `Editor::resize`), size `w × h`. A
+    byte typed to a files window is `FilesTyped`: Enter (10) is exactly `OpenFile` of the name
+    selected (none on an empty list), anything else nothing; a click selects the row under it
+    (`FilesClicked`); `Resized` is `files_resized` (the selection kept in view, `follow`).
+  - `Apps::special(id, k)` (arrows, Home, End, Ctrl-S, Delete): `only`, and `Specialed`
+    (`ProgSpecial`): to an editor, `step` of the key with `save_fx` as above; to a files window,
+    Up/Down move the selection (kept in view), Delete is exactly `Unbind` of the name selected;
+    terminals and browsers do not change and ask nothing.
+  - `Apps::saved(id)` (`SavedAt`, `ProgSaved`): an editor is marked clean (`edit`'s `saved`), nothing
+    else changes. `Apps::list(id, l)` (`ListedAt`, `ProgListed`): a files window takes the list,
+    its selection clamped and kept in view (`relisted`), nothing else changes. Both with `only`.
+  - Pictures: `EdPicture`: an editor's picture is `w × h`, every pixel `edit`'s `edit_px`.
+    `FilesPicture`: a files window's picture is `w × h`, every pixel `term`'s `screen_px` of
+    `foldl put (blank_grid w h) (files_text f)` in the files colours, where `files_text` is the
+    rows shown (from `top`, at most `min(max(h/16, 1), 48)`), each `"> "` or two spaces, the name,
+    two spaces, the size in decimal (`image`'s `decimal`), joined by CR LF (`apps-files_text`,
+    `piece`, `row_text`, `marker` prove the text, `files_picture` the pixels).
+  - The main thread's store changes (`src/main.rt`): `save_file(shell, name, text)`, clause `saved`:
+    when it answers true the shell's store is exactly `save_store old name text (current_dir old)`
+    (`image::files::save`: the text put, the directory with the name bound put, the root set).
+    `unbind_file(shell, name)`: when true, the store is `dir_store old (unbind (current_dir old)
+    name)`. `ls` and `cat NAME` are `image::files::ls` / `cat` (their `Said` contracts: exactly one
+    message of the shell, `ls_text` / `cat_text` of the store, the store untouched).
 - **The bar** (`specs/Pictures.antt`, `proofs/Pictures.antt`): `bar_picture(text)` is 1024 × 24, every
   pixel `gfx`'s `text_px 8 4 text` on the bar's colour (`BarPicture`).
 - **`/net`** (`specs/Io.antt`, as `browse/web`): `send_frames(net, frames)` writes each non-empty
@@ -140,6 +185,10 @@ instead of the echo (`apps-term_key`); the bar's text one row lower; `stack_turn
 frame; `fetch_turn` adding an empty frame; `send_frames` skipping every other frame; the
 User-Agent value changed (`fetch`'s `machine-user_agent`); `Screen::draw`'s cursor a row higher;
 `draw_window`'s status line a row lower; `run_command_shown` answering `Some(5)` for a full disk.
+Wave 10 (`tools/rbuild build //desktop` or `//edit`, each failing, then restored): the selected
+row's marker `*` instead of `>` (`apps-marker`); `SaveFile(text, name)` (`apps-save_fx`); Enter in a
+files window tested as 13 (`apps-files_typed`); `unbind_file` unbinding another name
+(`unbind_file`); `Editor::resize` swapping rows and columns (`editor-impl-Editor-resize`).
 Wave 8 (`tools/rbuild run //desktop:desktop.dev`, each reported unproved goals, then restored): a
 resized terminal not fed its transcript; columns and rows swapped on a resize; the transcript cut
 one byte too many; a browser told `h × w`; `Apps::remove` keeping the entry; `page_title` taking a
@@ -150,7 +199,7 @@ PageUp moving the view `rows + 1` lines (`page_prog`'s `TermPaged`); a terminal'
 
 ## What is only tested
 
-`tests/desktop.py` (in `make test`): two boots on one blank disk, driven over QMP, with this
+`tests/desktop.py` (in `make test`): three boots on one blank disk, driven over QMP, with this
 script's DNS answers and `tests/web.py`'s site served on the host. The first boot: `put "hello
 desktop"` in the terminal; Alt-Tab; the browser opens `store:` of the new object, then
 `http://www.web.test:8092/index.doc` by address, then a link by a click; Alt-Tab; the terminal
@@ -164,9 +213,15 @@ second terminal (`closed … (disk synced)` in the log); the first terminal made
 PageUp again; `halt` (the key brings the view back to the bottom); the first terminal and the first
 browser closed, leaving the bar alone; F1, `get`, F2 still work. Browser windows' titles are their
 pages' first lines. The second boot: the banner counts the object, and the browser opens it by
-`store:` again. Sixteen screendumps,
+`store:` again; F3 opens an editor on `notes.txt` (0 bytes), `hello`, Enter, `world` typed, Ctrl-S
+saves it (the root logged is the hash of the directory the model prints; the store has 3 objects);
+F4 lists it (`> notes.txt  11`); Enter opens it in a second editor. The third boot: the banner
+counts 3 objects and names that root; F4 and Enter open `notes.txt` with its 11 bytes; in the
+terminal `ls`, `cat notes.txt`, `save b.txt hi there` (the files window lists both); Down and Delete
+in the files window unbind `notes.txt`; `ls` shows `b.txt`, `cat notes.txt` says `not found`.
+Twenty-seven screendumps,
 every pixel below the bar equal to a model written in the test from the READMEs (desk, browse, term,
-shell), and the bar showing a time near the dump's; a frame line after each step as the model says;
+shell, edit: the edit demo's model drawn at 640 × 448, names' encoding for the directory), and the bar showing a time near the dump's; a frame line after each step as the model says;
 the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A queries for the test name.
 
 ## What is not established
@@ -192,3 +247,14 @@ the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A 
 - A terminal's history is made again from its transcript on a resize, and the transcript keeps
   only its last 8192 to 16384 bytes, so after a resize the history holds only what that text
   scrolls off.
+- Wave 10: that the keyboard thread turns E0-prefixed arrows/Home/End/Delete and Ctrl-S into
+  `Special` messages, that F3/F4 open the windows, that a `SaveFile` effect reaches `save_file` and
+  its success `Apps::saved` and a relist of every files window, that `OpenFile` opens a browser at
+  `store:HEX` for `.doc`/`.html` (by typing `g`, the address and Enter to the new session) or an
+  editor otherwise, and the parsing of `edit NAME`, `ls`, `cat NAME`, `save NAME TEXT` lines are
+  main-loop code, tested in QEMU, not proved. `save` from a terminal and from an editor run the
+  same `save_file`. Files windows are not told about a store change made by the serial console's
+  terminal lines other than through `store_changed` (every path that changes the store calls it).
+- The save is not one disk-level theorem: each of its three commands has `image`'s disk clause
+  (`Shell::command`), and `image`'s `save-chain` joins what the four possible stores open, but
+  the disk is not carried through the three commands in one statement (see `system/image/README.md`).

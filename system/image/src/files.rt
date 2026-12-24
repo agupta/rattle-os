@@ -1,0 +1,220 @@
+//! Named files in the store (`specs/Files.antt`): the store's root is the hash of a directory object
+//! (`names::Dir`'s encoding), which binds each file's name to the hash of its bytes. Reading a file
+//! is `open_file`; changing the directory is two commands through the journal, in this order: `put`
+//! the new directory, then `set-root` to its hash (`set_dir`). Saving a file puts its text first
+//! (`save`). Each command is one atomic append (`Journal`'s two-write commit) and only the last
+//! changes the root, so a crash before it leaves the old root, whose directory and files are still
+//! stored (a `put` only adds).
+//!
+//! Moved here from `system/edit/demo` (wave 10) so that the editor demo and the desktop share it.
+
+use crate::host::Shell;
+use names::{cmp, Dir};
+use shell::Command;
+use store::{sha256, Store};
+
+ghost { from native.List use get_or };
+
+/// Whether two byte strings are the same.
+#[total]
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    cmp(a, b) == 1
+}
+
+/// The directory the store's root names, if the root is the hash of a stored directory.
+#[total]
+pub fn root_dir(store: &Store) -> Option<Dir>
+    ensures { result ≡ specs.root_dir store.now }
+{
+    match store.root() {
+        Some(r) => match store.get(&r) {
+            Some(bytes) => Dir::parse(bytes),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The directory the store's root names, or the empty one (`specs.current_dir`).
+#[total]
+pub fn current_dir(store: &Store) -> Dir
+    ensures { result ≡ specs.current_dir store.now }
+{
+    match root_dir(store) {
+        Some(d) => d,
+        None => Dir::new(),
+    }
+}
+
+/// The bytes of the file `name` in the root directory, if there are any.
+#[total]
+pub fn open_file(store: &Store, name: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.open_file store.now name.now }
+{
+    match root_dir(store) {
+        Some(d) => match d.lookup(name) {
+            Some(h) => match store.get(&h) {
+                Some(bytes) => {
+                    let mut v = Vec::new();
+                    v.extend_from_bytes(bytes);
+                    Some(v)
+                }
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Appends the decimal digits of `n` (at most `fuel + 1` of them: `specs.dec`).
+#[total]
+pub fn push_dec(out: &mut Vec<u8>, fuel: usize, n: usize)
+    ensures { out.new ≡ out.old ++ specs.dec fuel n }
+{
+    if fuel > 0 && n >= 10 {
+        push_dec(out, fuel - 1, n / 10);
+    }
+    out.push(48 + (n % 10) as u8);
+}
+
+/// Appends the decimal digits of `n` (`specs.decimal`).
+#[total]
+pub fn push_decimal(out: &mut Vec<u8>, n: usize)
+    ensures { out.new ≡ out.old ++ specs.decimal n }
+{
+    push_dec(out, 20, n);
+}
+
+/// Whether the store holds `object` under `hash`.
+#[total]
+pub fn holds(store: &Store, hash: &[u8; 32], object: &[u8]) -> bool
+    ensures { result ≡ true → specs.lookup store.now.0 hash.now ≡ Some object.now }
+{
+    match store.get(hash) {
+        Some(bytes) => same(bytes, object),
+        None => false,
+    }
+}
+
+/// Makes `dir` the root directory: `put` its encoding, then `set-root` to its hash, each through
+/// the journal. True only if both are in the store: then the store is `specs.dir_store` of the store
+/// before and `dir`.
+pub fn set_dir(shell: &mut Shell, dir: &Dir, shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures set { result ≡ true → shell.new.journal.0 ≡ specs.dir_store shell.old.journal.0 dir.now }
+{
+    let bytes = dir.print();
+    let dh = sha256(bytes.as_slice());
+    match shell.command(Command::Put(bytes.as_slice().to_vec()), shown) {
+        Some(_) => return false,
+        None => {}
+    }
+    if !holds(shell.store(), &dh, bytes.as_slice()) {
+        return false;
+    }
+    match shell.command(Command::SetRoot(dh), shown) {
+        Some(_) => return false,
+        None => {}
+    }
+    match shell.store().root() {
+        Some(r) => same(&r, &dh),
+        None => false,
+    }
+}
+
+/// Saves `text` as `name`: `put` the text, `put` the directory `dir` with `name` bound to the text's
+/// hash, `set-root` to that directory's hash, in that order, each through the journal. True only if
+/// all three are in the store: then the store is `specs.save_store` of the store before, and `dir`
+/// is the new directory.
+pub fn save(shell: &mut Shell, dir: &mut Dir, name: &[u8], text: &[u8], shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures saved {
+        result ≡ true
+        → (shell.new.journal.0 ≡ specs.save_store shell.old.journal.0 name.now text.now dir.old)
+          × (dir.new ≡ specs.saved_dir dir.old name.now text.now)
+    }
+{
+    let h = sha256(text);
+    match shell.command(Command::Put(text.to_vec()), shown) {
+        Some(_) => return false,
+        None => {}
+    }
+    if !holds(shell.store(), &h, text) {
+        return false;
+    }
+    if !dir.bind(name, h) {
+        return false;
+    }
+    set_dir(shell, dir, shown)
+}
+
+// ---- Commands over names: `ls`, `cat NAME` (and `save NAME TEXT`, which is `save`)
+
+/// Line `k` of `ls`: the name, then LF.
+fn name_line(names: &Vec<Vec<u8>>, k: usize) -> Vec<u8>
+    requires { k < length names.now }
+    ensures { result ≡ get_or names.now k [] ++ [ 10 ] }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(names[k].as_slice());
+    out.push(10);
+    out
+}
+
+/// What `ls` prints: the root directory's names in order, one a line (`specs.ls_text`).
+pub fn ls_text(store: &Store) -> Vec<u8>
+    ensures { result ≡ specs.ls_text store.now }
+{
+    let names = current_dir(store).names();
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < names.len() {
+        let line = name_line(&names, k);
+        out.extend_from_bytes(line.as_slice());
+        k += 1;
+    }
+    out
+}
+
+/// What `cat NAME` prints: the file's bytes and LF, or `not found` (`specs.cat_text`).
+pub fn cat_text(store: &Store, name: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.cat_text store.now name.now }
+{
+    match open_file(store, name) {
+        Some(t) => {
+            let mut t = t;
+            t.push(10);
+            t
+        }
+        None => b"not found\n".to_vec(),
+    }
+}
+
+/// `ls`: prints the root directory's names, one a line, as a message of the shell; the store and
+/// the disk are untouched. True if every byte was written.
+pub fn ls(shell: &Shell, shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures io {
+        (result ≡ true → specs.Said None (specs.ls_text shell.now.journal.0) io.old io.new)
+        × (result ≡ false → specs.Says (specs.ls_text shell.now.journal.0) io.old io.new)
+    }
+{
+    let text = ls_text(shell.store());
+    shell.say(text.as_slice(), shown)
+}
+
+/// `cat NAME`: prints the file's bytes (or `not found`) as a message of the shell; the store and
+/// the disk are untouched. True if every byte was written.
+pub fn cat(shell: &Shell, name: &[u8], shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures io {
+        (result ≡ true → specs.Said None (specs.cat_text shell.now.journal.0 name.now) io.old io.new)
+        × (result ≡ false → specs.Says (specs.cat_text shell.now.journal.0 name.now) io.old io.new)
+    }
+{
+    let text = cat_text(shell.store(), name);
+    shell.say(text.as_slice(), shown)
+}
