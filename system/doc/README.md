@@ -8,6 +8,64 @@ never to panic, for every argument. `demo/` is a binary that draws a built-in do
 The layout result is plain data, for a browser shell to use directly: a `Vec<Line>`, each line
 with its style (block kind), prefix, text, a `joined` flag and its link target.
 
+## Wave 12 (`rich`): inline spans — the data model and the plan
+
+Written before the code, as the brief asks; the sections below are updated as each part lands.
+
+**Mark-up stays in the block's bytes.** `Block` is unchanged and so are `parse`, `print`,
+`Normal` and their theorems (`value`, `normal`, `round_trip`): a span is bytes inside a heading,
+subheading, paragraph or item text. Preformatted text and the old `=> TARGET LABEL` link lines
+hold no mark-up. Inline syntax, read left to right by a byte machine (`specs/Inline.antt`):
+
+| Bytes | Meaning |
+|---|---|
+| `\x` | the byte `x` itself (any byte; how the specials below are written as text) |
+| `*` | bold on / off |
+| `_` | italic on / off |
+| `` ` `` | code on / off |
+| `[TARGET LABEL]` | a link to `TARGET` (up to the first space) showing `LABEL`; `[TARGET]`, or a label with no byte other than space, tab, CR, shows `TARGET` |
+| `[` inside a link, `]` outside one | themselves |
+
+A paragraph's lines are read as one text, each line followed by a space. A link or a style left
+open at the end of a block ends there; an unclosed `[TARGET` is a link showing its target.
+
+**Cells.** Each visible character is one *cell*, a number packing the code point and its mark:
+`cell = cp + 2^21 · mark`, `mark = bold + 2·italic + 4·code + 8·link`, where `link` is 0 or
+`k + 1` for the document's `k`-th link (counted from 0 over the whole document, in order: inline
+links and old link lines alike). Mark-up takes no cells. Text between two changes of mark is
+decoded as UTF-8 on its own (a character cut by mark-up gives U+FFFD).
+
+**Lines.** `Line { style, prefix: Vec<u32>, text: Vec<u32>, cells: Vec<u128>, joined, target }`:
+`cells` is new (the packed cells of the text), `text` stays the code points (`text = map cell_cp
+cells`), so readers of a line's text (`browse::line_chars`, `line_bytes`, the desktop's window
+title) are unchanged. `target` stays the old link line's target. `links(&Document) ->
+Vec<Vec<u8>>` gives the targets of the document's links in order (`specs.links`).
+
+**Drawing a cell** (an addition to `gfx`: `styled_px`, `Surface::draw_styled`): the glyph, OR its
+copy one pixel to the right if bold; in the link colour and underlined (pixel row 15) if a link,
+else the code colour if code, else the italic colour if italic, else the line's colour; a cell of
+the selected link (`View::draw_sel(s, Some(k))`) in the mark colours.
+
+Theorems kept as they are: `parse` (`value`, `normal`), `print` (`value`, `round_trip`), the
+view's scrolling, `block_of`, `block_start` and their lemmas. Restated, with the reason (cells):
+- `layout`'s `value` (its spec reads each text block through the inline machine, numbering links
+  across blocks), `fits` (over `cells`), `blocks` (`Faithful`: the lines' cells joined back are
+  the words of the block's cells, each line's `text` is `map cell_cp` of its `cells`);
+  `layout-gaps` over the new layout.
+- `View::draw`'s `pixels` (`band_px` draws the prefix with `chars_px` and the cells styled;
+  `draw_sel` adds the selected link); `hit`/`target_at` (a link *line* under the point) become
+  `link_at` (the link of the cell under the point).
+New: `links`' value; an inline round trip (`specs.spans_out` prints spans, the machine reads
+them back as their cells and targets, for spans whose targets hold no space or `]` and whose
+linked text has a non-space byte).
+
+In `browse`, the selection becomes a link number: `SelOk` is `k < length links`; `n`/`p` step
+to the next/previous link in document order (with none selected, the first link at or after the
+view's top line / the last before its bottom); Enter and a click on a link's cell follow it; the
+link-target theorem (`IsLinkOf`) says a load is the target of link `k` of the page's links;
+`SelKept` becomes "the selection is unchanged" (a relayout keeps link numbers); the mark layer
+is drawn by doc's `draw_sel`.
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
