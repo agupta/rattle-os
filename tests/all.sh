@@ -27,7 +27,8 @@ SMP=4 t smp4_shoot 0 'CPU 1 up;dropping now;shoot ok' build/shoot.elf
 SMP=4 t smp4_shoot_unmap 139 'CPU 1 up;unmapping now;vector 14 (#PF)' build/shoot_unmap.elf
 # the same on several CPUs
 SMP=2 t smp2_threads 0 'CPU 1 up;counter 18000, lock waits that slept;threads ok' build/threads.elf
-SMP=4 t smp4_multi 0 'CPU 3 up;hello from;memory ok;threads ok;preempt: 60 turns' \
+# (programs on different CPUs print at once, so a line's separate writes can interleave: match one write)
+SMP=4 t smp4_multi 0 'CPU 3 up;hello from;memory ok;threads ok;60 turns (forced by the timer' \
     build/hello.elf build/memory.elf build/threads.elf build/preempt.elf
 SMP=4 t smp4_fault_threads 139 'CPU 1 up;spinners running;stopping;(build/memory.elf) exited with status 0;(build/threads.elf) exited with status 0' \
     build/fault_threads.elf build/memory.elf build/threads.elf
