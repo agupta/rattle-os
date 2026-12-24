@@ -1,0 +1,155 @@
+#![targets("x86_64-linux")]
+
+//! Reads JPEG files from the disk (`/disk`) and shows them on `/fb`. The disk holds "RJPG", the
+//! number of files (one byte), then each file's length (4 bytes, little-endian) and the file. Each
+//! is decoded with `jpeg::decode`, made a surface with `jpeg::to_surface` and blitted side by side
+//! onto a 1024 × 768 screen. Decoding and drawing are proved (by `jpeg`'s and `gfx`'s contracts);
+//! here the I/O is merely proved safe. demo/check.py writes the disk and checks the screendump
+//! against its own model (gen/jpegspec.py, a transliteration of jpeg's spec), every pixel.
+
+use gfx::{to_bgrx, Surface};
+use std::io;
+use std::os::linux;
+
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`.
+const READ_ONLY: u32 = 0x80100;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`.
+const READ_WRITE: u32 = 0x80102;
+/// How many bytes are read from the disk at once (the nucleus's window).
+const WINDOW: usize = 65536;
+/// The most the disk is read: enough for the files here.
+const MOST: usize = 1 << 20;
+
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 768;
+const BACKGROUND: u32 = 0x1e2430;
+/// The frame around each image.
+const FRAME: u32 = 0xd8dee9;
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+/// The disk from byte 0, until a read returns nothing or `MOST` bytes are read.
+fn read_disk(disk: u32) -> Option<Vec<u8>>
+    always io { ⊤ }
+{
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < MOST {
+        let answer = linux::pread64(disk, buffer.as_mut_slice(), bytes.len());
+        if answer < 0 {
+            return None;
+        }
+        let count = answer as usize;
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+    Some(bytes)
+}
+
+/// The screen: each file on the disk decoded, framed and blitted from
+/// the left, 32 pixels apart, at y = 64. None if the disk's layout is wrong or a file is refused.
+#[total]
+fn picture(disk: &[u8]) -> Option<Surface> {
+    let mut screen = match Surface::new(WIDTH, HEIGHT, BACKGROUND) {
+        Some(s) => s,
+        None => return None,
+    };
+    if disk.len() < 5 || disk[0] != b'R' || disk[1] != b'J' || disk[2] != b'P' || disk[3] != b'G' {
+        return None;
+    }
+    let count = disk[4] as usize;
+    let mut at: usize = 5;
+    let mut x: usize = 32;
+    for _ in 0..count {
+        if at > disk.len() || disk.len() - at < 4 {
+            return None;
+        }
+        let n = disk[at] as usize + disk[at + 1] as usize * 256 + disk[at + 2] as usize * 65536
+            + disk[at + 3] as usize * 16777216;
+        if disk.len() - at - 4 < n {
+            return None;
+        }
+        let img = match jpeg::decode(&disk[at + 4..at + 4 + n], WIDTH * HEIGHT) {
+            Some(img) => img,
+            None => return None,
+        };
+        let s = match jpeg::to_surface(&img) {
+            Some(s) => s,
+            None => return None,
+        };
+        if x >= 2 && x < WIDTH && s.width < WIDTH && s.height < HEIGHT {
+            screen.fill_rect(x - 2, 62, s.width + 4, s.height + 4, FRAME);
+            screen.blit(&s, x, 64);
+            x = x + s.width + 32;
+        }
+        at = at + 4 + n;
+    }
+    Some(screen)
+}
+
+/// Writes the picture to `/fb`, one row at a time at its offset.
+fn to_fb(fb: u32, s: &Surface) -> bool
+    always io { ⊤ }
+{
+    let mut row = 0;
+    while row < s.height {
+        let bytes = to_bgrx(s, row);
+        let written = linux::pwrite64(fb, &bytes, row * s.width * 4);
+        if written < 0 || written as usize != bytes.len() {
+            return false;
+        }
+        row += 1;
+    }
+    true
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, b"/disk\0", READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        say(b"jpeg: no /disk\n");
+        return 1;
+    }
+    let disk = match read_disk(answer as u32) {
+        Some(d) => d,
+        None => {
+            say(b"jpeg: the disk can't be read\n");
+            return 1;
+        }
+    };
+    let screen = match picture(&disk) {
+        Some(s) => s,
+        None => {
+            say(b"jpeg: a file was refused\n");
+            return 1;
+        }
+    };
+    let fb = linux::openat(AT_FDCWD, b"/fb\0", READ_WRITE, 0);
+    if fb < 0 || fb > 0xffff {
+        say(b"jpeg: no /fb\n");
+        return 1;
+    }
+    if to_fb(fb as u32, &screen) {
+        say(b"jpeg: drawn on /fb\n");
+        0
+    } else {
+        say(b"jpeg: a write to /fb failed\n");
+        1
+    }
+}
