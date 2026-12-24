@@ -91,6 +91,14 @@ writable flag unchanged (`run_command_shown`, `handle_line_shown` and `say_shown
 named `image`, with `fn main` left out of its copy of `src/main.rt` (a crate with a `main` sets the
 program's allocator, and only one crate may).
 
+`shell.command(cmd, shown)` (added in wave 8 for `system/edit`'s demo) runs a command the caller
+built rather than parsed (a `put` of bytes no line could hold). Its clause `io` is `specs.Ran` for
+that command, as `line`'s, and also: from any disk `d` with `length d ≡ size` and
+`OnDisk d s e`, the calls lead to a disk `d2` (`io.old ++ calls ≡ io.new`, `disk_after disk d calls
+≡ d2`) with `OnDisk d2 s' e'`, or, with status 3, `OnDisk d2 (next_state s cmd) (e + length
+(appended s cmd))` (`ran-disk`). Its clause `state`: the store after is the one before or
+`next_state s cmd` (`ran-state`, `proofs/Host.antt`).
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,

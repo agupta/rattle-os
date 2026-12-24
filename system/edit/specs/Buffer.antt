@@ -1,0 +1,167 @@
+-- The text being edited: a byte string and a cursor, an index into it.
+--
+-- Characters are UTF-8: a byte 0x80 to 0xBF continues a character, every other byte starts one.
+-- The cursor is always on a character boundary: index 0, the end of the text, or an index whose
+-- byte starts a character. (For text that is not well-formed UTF-8 the same rule applies byte by
+-- byte: a stray continuation byte belongs to the character before it.) Lines end at byte 10.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.edit.types use Key, Char, Enter, Backspace, Left, Right, Up, Down, Home, End, Save
+
+-- ---- Characters
+
+abbrev pub cont : ℕ → Bool
+cont b = leb 128 b && ltb b 192
+
+abbrev pub boundary : List ℕ → ℕ → Bool
+boundary t i = eqb i 0 || eqb i (length t) || (ltb i (length t) && not (cont (get_or t i 0)))
+
+-- What the cursor always is.
+abbrev pub cursor_ok : List ℕ → ℕ → Bool
+cursor_ok t i = leb i (length t) && boundary t i
+
+-- The last boundary before i (0 if there is none).
+abbrev pub back : List ℕ → ℕ → ℕ
+back t zero = 0
+back t (suc j) = cond (boundary t j) j (back t j)
+
+-- The first boundary at or after i, looking at most `fuel` bytes further.
+abbrev pub snap_go : List ℕ → ℕ → ℕ → ℕ
+snap_go t i zero = i
+snap_go t i (suc fuel) = cond (boundary t i) i (snap_go t (i + 1) fuel)
+
+abbrev pub snap : List ℕ → ℕ → ℕ
+snap t i = snap_go t i (length t - i)
+
+-- ---- Lines
+
+-- Where the line holding index i starts: just after the last 10 before i, or 0.
+abbrev pub line_start : List ℕ → ℕ → ℕ
+line_start t zero = 0
+line_start t (suc j) = cond (eqb (get_or t j 0) 10) (suc j) (line_start t j)
+
+-- Where the line holding index i ends: the first 10 at or after i, or the end of the text.
+abbrev pub line_end_go : List ℕ → ℕ → ℕ → ℕ
+line_end_go t i zero = i
+line_end_go t i (suc fuel) = cond (eqb (get_or t i 0) 10) i (line_end_go t (i + 1) fuel)
+
+abbrev pub line_end : List ℕ → ℕ → ℕ
+line_end t i = line_end_go t i (length t - i)
+
+abbrev pub newlines : List ℕ → ℕ
+newlines [] = 0
+newlines (b ∷ rest) = cond (eqb b 10) 1 0 + newlines rest
+
+-- The cursor's line (from 0) and column (in bytes, which is cells on the screen).
+abbrev pub line_of : List ℕ → ℕ → ℕ
+line_of t i = newlines (take i t)
+
+abbrev pub col_of : List ℕ → ℕ → ℕ
+col_of t i = i - line_start t i
+
+-- ---- Moving the cursor
+
+abbrev pub go_left : List ℕ → ℕ → ℕ
+go_left t i = back t i
+
+abbrev pub go_right : List ℕ → ℕ → ℕ
+go_right t i = cond (ltb i (length t)) (snap t (i + 1)) i
+
+abbrev pub go_home : List ℕ → ℕ → ℕ
+go_home t i = snap t (line_start t i)
+
+abbrev pub go_end : List ℕ → ℕ → ℕ
+go_end t i = line_end t i
+
+-- Up: the same column of the line before (or its end, if it is shorter), on the first line no
+-- move.
+abbrev pub go_up : List ℕ → ℕ → ℕ
+go_up t i =
+    cond (eqb (line_start t i) 0) i
+      (snap t (min (line_start t (line_start t i - 1) + (i - line_start t i)) (line_start t i - 1)))
+
+-- Down: the same column of the next line (or its end), on the last line no move.
+abbrev pub go_down : List ℕ → ℕ → ℕ
+go_down t i =
+    cond (ltb (line_end t i) (length t))
+      (snap t (min (line_end t i + 1 + (i - line_start t i)) (line_end t (line_end t i + 1))))
+      i
+
+-- ---- Changing the text
+
+-- Byte b inserted at the cursor; the cursor goes after it (to the next boundary, should b be a
+-- continuation byte or the text start with one).
+abbrev pub insert : List ℕ → ℕ → ℕ → List ℕ
+insert t i b = take i t ++ (b ∷ drop i t)
+
+abbrev pub typed : List ℕ → ℕ → ℕ → List ℕ × ℕ
+typed t i b = (insert t i b, snap (insert t i b) (i + 1))
+
+-- Backspace: the character before the cursor removed, the cursor where it started. At the start
+-- of the text, nothing.
+abbrev pub erase : List ℕ → ℕ → List ℕ
+erase t i = take (back t i) t ++ drop i t
+
+abbrev pub backspace : List ℕ → ℕ → List ℕ × ℕ
+backspace t i = cond (eqb i 0) (t, i) (erase t i, back t i)
+
+-- A buffer loaded with some bytes: the cursor at the start.
+abbrev pub load : List ℕ → List ℕ × ℕ
+load b = (b, 0)
+
+-- ---- Keys
+
+-- Printable ASCII: what a typed character may be.
+abbrev pub printable : ℕ → Bool
+printable b = leb 32 b && leb b 126
+
+-- The text and the cursor after a key. Enter inserts a 10; a byte that is not printable, and
+-- Save, change nothing here.
+abbrev pub apply_key : List ℕ → ℕ → Key → List ℕ × ℕ
+apply_key t i (Char b) = cond (printable b) (typed t i b) (t, i)
+apply_key t i Enter = typed t i 10
+apply_key t i Backspace = backspace t i
+apply_key t i Left = (t, go_left t i)
+apply_key t i Right = (t, go_right t i)
+apply_key t i Up = (t, go_up t i)
+apply_key t i Down = (t, go_down t i)
+apply_key t i Home = (t, go_home t i)
+apply_key t i End = (t, go_end t i)
+apply_key t i Save = (t, i)
+
+-- Whether the key changes the text.
+abbrev pub changes : ℕ → Key → Bool
+changes i (Char b) = printable b
+changes i Enter = true
+changes i Backspace = not (eqb i 0)
+changes i Left = false
+changes i Right = false
+changes i Up = false
+changes i Down = false
+changes i Home = false
+changes i End = false
+changes i Save = false
+
+abbrev pub is_save : Key → Bool
+is_save (Char b) = false
+is_save Enter = false
+is_save Backspace = false
+is_save Left = false
+is_save Right = false
+is_save Up = false
+is_save Down = false
+is_save Home = false
+is_save End = false
+is_save Save = true

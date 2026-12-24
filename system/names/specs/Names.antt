@@ -1,0 +1,180 @@
+-- Names, directories and their encoding.
+--
+-- A directory is a finite map from names to object hashes. Its model is the list of its entries,
+-- `(name, hash)`, in strictly increasing order of name (byte by byte, as `cmp` says). A name is
+-- 1 to 255 bytes of well-formed UTF-8 (RFC 3629) with no `/`; a hash is 32 bytes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+from std.List use foldl, map
+
+-- ---- Comparing byte strings
+
+-- The order of byte strings, byte by byte, a proper prefix first: 0 if a comes before b, 1 if they
+-- are equal, 2 if a comes after b.
+abbrev pub cmp : List ℕ → List ℕ → ℕ
+cmp [] [] = 1
+cmp [] (_ ∷ _) = 0
+cmp (_ ∷ _) [] = 2
+cmp (x ∷ xs) (y ∷ ys) = cond (ltb x y) 0 (cond (ltb y x) 2 (cmp xs ys))
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same a b = eqb (cmp a b) 1
+
+abbrev pub before : List ℕ → List ℕ → Bool
+before a b = eqb (cmp a b) 0
+
+-- ---- Names
+
+-- UTF-8 (RFC 3629, section 4), read byte by byte. The state is (need, lo, hi, ok): how many
+-- continuation bytes are still to come, the range the next one must be in, and whether the bytes
+-- so far are a prefix of well-formed UTF-8.
+abbrev pub Utf8 : Type 0
+Utf8 = ℕ × ℕ × ℕ × Bool
+
+abbrev pub utf8_start : Utf8
+utf8_start = (0, 128, 191, true)
+
+abbrev pub utf8_bad : Utf8
+utf8_bad = (0, 0, 0, false)
+
+-- The first byte of a character: UTF8-1 is 00-7F; UTF8-2 is C2-DF then one tail (80-BF); UTF8-3 is
+-- E0 A0-BF tail, E1-EC 2tail, ED 80-9F tail, EE-EF 2tail; UTF8-4 is F0 90-BF 2tail, F1-F3 3tail,
+-- F4 80-8F 2tail. Every other byte (80-C1, F5-FF) can't start a character.
+abbrev pub utf8_lead : ℕ → Utf8
+utf8_lead b =
+    cond (ltb b 128) (0, 128, 191, true)
+    (cond (leb 194 b && leb b 223) (1, 128, 191, true)
+    (cond (eqb b 224) (2, 160, 191, true)
+    (cond ((leb 225 b && leb b 236) || (leb 238 b && leb b 239)) (2, 128, 191, true)
+    (cond (eqb b 237) (2, 128, 159, true)
+    (cond (eqb b 240) (3, 144, 191, true)
+    (cond (leb 241 b && leb b 243) (3, 128, 191, true)
+    (cond (eqb b 244) (3, 128, 143, true) utf8_bad)))))))
+
+abbrev pub utf8_step : Utf8 → ℕ → Utf8
+utf8_step s b =
+    cond (not s.3) s
+      (cond (eqb s.0 0) (utf8_lead b)
+        (cond (leb s.1 b && leb b s.2) (s.0 - 1, 128, 191, true) utf8_bad))
+
+abbrev pub utf8_end : Utf8 → Bool
+utf8_end s = s.3 && eqb s.0 0
+
+-- Well-formed UTF-8: every character complete and in range.
+abbrev pub utf8 : List ℕ → Bool
+utf8 bytes = utf8_end (foldl utf8_step utf8_start bytes)
+
+abbrev pub no_slash : List ℕ → Bool
+no_slash [] = true
+no_slash (b ∷ rest) = not (eqb b 47) && no_slash rest
+
+-- A name: 1 to 255 bytes, no `/`, well-formed UTF-8.
+abbrev pub name_ok : List ℕ → Bool
+name_ok n = ltb 0 (length n) && leb (length n) 255 && no_slash n && utf8 n
+
+-- ---- Directories
+
+abbrev pub Entry : Type 0
+Entry = List ℕ × List ℕ
+
+abbrev pub Dir : Type 0
+Dir = List Entry
+
+-- The hash bound to a name.
+abbrev pub lookup : Dir → List ℕ → Option (List ℕ)
+lookup [] _ = None
+lookup (e ∷ rest) n = cond (same n e.0) (Some e.1) (lookup rest n)
+
+-- How many entries come before name n: the place where n is, or would go.
+abbrev pub place : Dir → List ℕ → ℕ
+place [] _ = 0
+place (e ∷ rest) n = cond (eqb (cmp n e.0) 2) (suc (place rest n)) 0
+
+-- Whether entry k of d is n's.
+abbrev pub at_name : Dir → List ℕ → ℕ → Bool
+at_name d n k = ltb k (length d) && same n (get_or d k ([], [])).0
+
+-- n bound to h: replacing n's entry, or a new entry in its place in the order.
+abbrev pub bind : Dir → List ℕ → List ℕ → Dir
+bind [] n h = [ (n, h) ]
+bind (e ∷ rest) n h =
+    cond (eqb (cmp n e.0) 2) (e ∷ bind rest n h)
+      (cond (eqb (cmp n e.0) 1) ((n, h) ∷ rest) ((n, h) ∷ (e ∷ rest)))
+
+-- n's entry removed, if there is one.
+abbrev pub unbind : Dir → List ℕ → Dir
+unbind [] _ = []
+unbind (e ∷ rest) n = cond (same n e.0) rest (e ∷ unbind rest n)
+
+-- The names, in the directory's order.
+abbrev pub names : Dir → List (List ℕ)
+names [] = []
+names (e ∷ rest) = e.0 ∷ names rest
+
+-- After the name p, the names strictly increase.
+abbrev pub sorted_from : List ℕ → Dir → Bool
+sorted_from _ [] = true
+sorted_from p (e ∷ rest) = before p e.0 && sorted_from e.0 rest
+
+-- The names strictly increase.
+abbrev pub sorted : Dir → Bool
+sorted [] = true
+sorted (e ∷ rest) = sorted_from e.0 rest
+
+-- Every name is a name and every hash 32 bytes.
+abbrev pub entries_ok : Dir → Bool
+entries_ok [] = true
+entries_ok (e ∷ rest) = name_ok e.0 && eqb (length e.1) 32 && entries_ok rest
+
+-- What every `Dir` value is.
+abbrev pub dir_ok : Dir → Bool
+dir_ok d = entries_ok d && sorted d
+
+-- ---- The encoding
+--
+-- "RDIR", then each entry in order: the name's length (one byte), the name, the 32 bytes of the
+-- hash. Nothing else.
+
+abbrev pub magic : List ℕ
+magic = [ 82, 68, 73, 82 ]
+
+abbrev pub entry_bytes : Entry → List ℕ
+entry_bytes e = length e.0 ∷ (e.0 ++ e.1)
+
+abbrev pub body : Dir → List ℕ
+body [] = []
+body (e ∷ rest) = entry_bytes e ++ body rest
+
+abbrev pub print : Dir → List ℕ
+print d = magic ++ body d
+
+-- Bytes lo to hi of b.
+abbrev pub slice : List ℕ → ℕ → ℕ → List ℕ
+slice b lo hi = drop lo (take hi b)
+
+-- The entry whose name is n bytes long, at `at`.
+abbrev pub entry_at : List ℕ → ℕ → ℕ → Entry
+entry_at b at n = (slice b (at + 1) (at + 1 + n), slice b (at + 1 + n) (at + 33 + n))
+
+-- Reading entries from `at` to the end of b, after those in acc; `fuel` bounds their number.
+-- An entry with an empty name, or that runs past the end, is no directory.
+abbrev pub read : List ℕ → ℕ → ℕ → Dir → Option Dir
+read b zero at acc = None
+read b (suc fuel) at acc =
+    cond (leb (length b) at) (Some acc)
+      (cond (eqb (get_or b at 0) 0 || ltb (length b) (at + 33 + get_or b at 0)) None
+        (read b fuel (at + 33 + get_or b at 0) (acc ++ [ entry_at b at (get_or b at 0) ])))
+
+abbrev pub checked : Option Dir → Option Dir
+checked None = None
+checked (Some d) = cond (dir_ok d) (Some d) None
+
+-- The directory that b encodes, if it is one: the magic, entries to the end, and those entries a
+-- `Dir` (names valid and in order, hashes 32 bytes).
+abbrev pub parse : List ℕ → Option Dir
+parse b = cond (same (take 4 b) magic) (checked (read b (length b) 4 [])) None

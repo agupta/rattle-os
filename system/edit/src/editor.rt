@@ -1,0 +1,266 @@
+//! The editor: a buffer, a view of it, the file's name and a modified mark.
+
+use crate::Key;
+use crate::buffer::{Buffer, line_of, col_of};
+use gfx::Surface;
+use std::marker::Model;
+
+/// The text and the cursor (0xd8dee9) on the background (0x2e3440).
+const FG: u32 = 0xd8dee9;
+const BG: u32 = 0x2e3440;
+/// The status line: dark text on light blue (0x88c0d0).
+const STATUS_FG: u32 = 0x2e3440;
+const STATUS_BG: u32 = 0x88c0d0;
+
+/// An editor. Its model is `specs.EdState`. The view always shows the cursor.
+#[derive(Drop)]
+pub struct Editor {
+    buffer: Buffer,
+    top: usize,
+    left: usize,
+    rows: usize,
+    cols: usize,
+    name: Vec<u8>,
+    modified: bool,
+    ghost sides: { (0 < rows) × (rows ≤ specs.max_side) × (0 < cols) × (cols ≤ specs.max_side) },
+    ghost seen: { specs.in_view buffer.0 buffer.1 top left rows cols ≡ true },
+}
+
+impl Model for Editor {
+    ghost Value = { specs.EdState };
+    ghost Editor = {
+        λ buffer top left rows cols name modified.
+          record {
+            text = buffer.0; cursor = buffer.1; top = top; left = left; rows = rows; cols = cols;
+            name = name; modified = modified
+          }
+    };
+}
+
+/// `n`, but at least 1 and at most `specs.max_side`.
+fn clamp(n: usize) -> usize
+    ensures { result ≡ specs.clamp n }
+{
+    if n == 0 { 1 } else if n > 1024 { 1024 } else { n }
+}
+
+/// The first of `n` places shown that keeps `x` shown, moving `first` as little as possible.
+fn follow(first: usize, n: usize, x: usize) -> usize
+    requires { 0 < n }
+    ensures { result ≡ specs.follow first n x }
+{
+    if x < first {
+        x
+    } else if x - first >= n {
+        x - (n - 1)
+    } else {
+        first
+    }
+}
+
+fn printable(b: u8) -> bool
+    ensures { result ≡ specs.printable b }
+{
+    b >= 32 && b <= 126
+}
+
+/// The bytes of `t` before its first 10.
+fn upto_nl(t: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.upto_nl t.now }
+{
+    let mut j = 0;
+    while j < t.len() && t[j] != 10 {
+        j += 1;
+    }
+    t.split_at(j).0
+}
+
+/// The bytes of `t` after its first 10 (none if it has none).
+fn after_nl(t: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.after_nl t.now }
+{
+    let mut j = 0;
+    while j < t.len() && t[j] != 10 {
+        j += 1;
+    }
+    if j < t.len() { t.split_at(j + 1).1 } else { t.split_at(t.len()).1 }
+}
+
+/// The text from the start of line `k`.
+fn skip_lines(t: &[u8], k: usize) -> &[u8]
+    ensures { result.now ≡ specs.skip_lines t.now k }
+{
+    let mut rest = t;
+    let mut i = 0;
+    while i < k {
+        rest = after_nl(rest);
+        i += 1;
+    }
+    rest
+}
+
+impl Editor {
+    /// An editor on `bytes`, the contents of the file `name`, with a view of `rows` × `cols`
+    /// cells (each kept between 1 and 1024).
+    pub fn new(name: &[u8], bytes: &[u8], rows: usize, cols: usize) -> Editor
+        ensures { result ≡ specs.opened name.now bytes.now rows cols }
+    {
+        Editor {
+            buffer: Buffer::load(bytes),
+            top: 0,
+            left: 0,
+            rows: clamp(rows),
+            cols: clamp(cols),
+            name: name.to_vec(),
+            modified: false,
+        }
+    }
+
+    /// The text.
+    pub fn text(&self) -> &[u8]
+        ensures { result.now ≡ self.now.text }
+    {
+        self.buffer.text()
+    }
+
+    /// The file's name.
+    pub fn name(&self) -> &[u8]
+        ensures { result.now ≡ self.now.name }
+    {
+        self.name.as_slice()
+    }
+
+    /// Whether the text changed since it was loaded or saved.
+    pub fn modified(&self) -> bool
+        ensures { result ≡ self.now.modified }
+    {
+        self.modified
+    }
+
+    /// The cursor.
+    pub fn cursor(&self) -> usize
+        ensures { result ≡ self.now.cursor }
+    {
+        self.buffer.cursor()
+    }
+
+    /// The view: its first line and column, and its rows and columns.
+    pub fn view(&self) -> (usize, usize, usize, usize)
+        ensures { result ≡ (self.now.top, self.now.left, self.now.rows, self.now.cols) }
+        ensures shown { specs.visible self.now ≡ true }
+    {
+        (self.top, self.left, self.rows, self.cols)
+    }
+
+    /// The text was saved: it is no longer marked changed.
+    pub fn saved(&mut self)
+        ensures { self.new ≡ record self.old { modified = false } }
+    {
+        self.modified = false;
+    }
+
+    /// Takes one key. For Save, nothing changes and the name and the text to save are returned;
+    /// any other key edits or moves (`specs.step`), and the view follows the cursor.
+    pub fn step(&mut self, key: Key) -> Option<(Vec<u8>, Vec<u8>)>
+        ensures state { self.new ≡ specs.step self.old key }
+        ensures save { result ≡ specs.save_of self.old key }
+    {
+        match key {
+            Key::Save => {
+                return Some((self.name.as_slice().to_vec(), self.buffer.text().to_vec()));
+            }
+            Key::Char(b) => {
+                if printable(b) {
+                    self.buffer.insert(b);
+                    self.modified = true;
+                }
+            }
+            Key::Enter => {
+                self.buffer.insert(10);
+                self.modified = true;
+            }
+            Key::Backspace => {
+                if self.buffer.cursor() > 0 {
+                    self.buffer.backspace();
+                    self.modified = true;
+                }
+            }
+            Key::Left => self.buffer.left(),
+            Key::Right => self.buffer.right(),
+            Key::Up => self.buffer.up(),
+            Key::Down => self.buffer.down(),
+            Key::Home => self.buffer.home(),
+            Key::End => self.buffer.end(),
+        }
+        let t = self.buffer.text();
+        let i = self.buffer.cursor();
+        let line = line_of(t, i);
+        let col = col_of(t, i);
+        self.top = follow(self.top, self.rows, line);
+        self.left = follow(self.left, self.cols, col);
+        None
+    }
+
+    /// The status line's text: the name, and " [+]" if the text changed.
+    fn status(&self) -> Vec<u8>
+        ensures { result ≡ specs.status self.now }
+    {
+        let mut out = Vec::new();
+        out.extend_from_slice(self.name.as_slice());
+        if self.modified {
+            out.push(32);
+            out.push(91);
+            out.push(43);
+            out.push(93);
+        }
+        out
+    }
+
+    /// Draws the cells of the view: cell `(c, r)` at `(8c, 16r)`.
+    fn draw_cells(&self, s: &mut Surface)
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures pixels {
+            (px py : ℕ) → px < s.old.width → py < s.old.height →
+              specs.at s.new.width s.new.pixels px py ≡ specs.cells_px self.now px py (specs.at s.old.width s.old.pixels px py)
+        }
+    {
+        let mut rest = skip_lines(self.buffer.text(), self.top);
+        let mut r = 0;
+        while r < self.rows {
+            let line = upto_nl(rest);
+            let from = if self.left < line.len() { self.left } else { line.len() };
+            let shown = line.split_at(from).1;
+            let mut c = 0;
+            while c < self.cols {
+                let b = if c < shown.len() { shown[c] } else { 32 };
+                s.draw_glyph(8 * c, 16 * r, b, FG, BG);
+                c += 1;
+            }
+            rest = after_nl(rest);
+            r += 1;
+        }
+    }
+
+    /// Draws the editor on `s`, of any size: every point of `s` shows `specs.edit_px` (the text,
+    /// the cursor, the status line), cut at `s`'s edges.
+    pub fn draw(&self, s: &mut Surface)
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures pixels {
+            (px py : ℕ) → px < s.old.width → py < s.old.height →
+              specs.at s.new.width s.new.pixels px py ≡ specs.edit_px self.now s.old.width px py
+        }
+    {
+        let w = s.width;
+        let h = s.height;
+        s.fill_rect(0, 0, w, h, BG);
+        self.draw_cells(s);
+        let t = self.buffer.text();
+        let i = self.buffer.cursor();
+        let line = line_of(t, i);
+        let col = col_of(t, i);
+        s.fill_rect(8 * (col - self.left), 16 * (line - self.top) + 14, 8, 2, FG);
+        s.fill_rect(0, 16 * self.rows, w, 16, STATUS_BG);
+        let status = self.status();
+        s.draw_text(0, 16 * self.rows, status.as_slice(), STATUS_FG, STATUS_BG);
+    }
+}

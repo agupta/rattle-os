@@ -116,6 +116,12 @@ build/desk.elf: $(shell find system/desk system/browse/src system/gfx system/ter
 	timeout 1800 tools/rbuild build //desk/... //browse:browse
 	timeout 300 tools/rbuild fetch //desk/demo:demo $@
 test: build/desk.elf
+# The editor (system/edit/demo): notes.txt of the store on /disk, on /fb and /kbd; tests/editdemo.sh.
+build/edit.elf: $(shell find system/edit system/names system/image system/imagelib system/store system/shell system/gfx system/term system/chan system/cap -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //edit/... //names //imagelib:image
+	timeout 300 tools/rbuild fetch //edit/demo:demo $@
+test: build/edit.elf
 # One URL to bytes (system/fetch and its demo): tests/fetch.py serves HTTP and answers DNS on the host.
 build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net system/tcp system/chan -type f)
 	mkdir -p build

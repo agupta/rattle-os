@@ -1,0 +1,345 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Names for objects: a directory is a finite map from names to object hashes, kept in order of
+//! name, with one canonical byte encoding. A root directory's hash is a whole namespace; binding a
+//! name gives a new directory (so a new root) and leaves the old one as it was. Pure: nothing here
+//! does I/O or touches a store. The definitions are in `specs/Names.antt`.
+
+use std::marker::Model;
+
+ghost { from native.List use get_or };
+
+#[cfg(test)]
+mod tests;
+
+/// A directory: entries `(name, hash)` in strictly increasing order of name.
+#[derive(Drop)]
+pub struct Dir {
+    entries: Vec<(Vec<u8>, [u8; 32])>,
+    ghost ok: { specs.dir_ok entries ≡ true },
+}
+
+impl Model for Dir {
+    ghost Value = { specs.Dir };
+    ghost Dir = { λ entries. entries };
+}
+
+/// The order of byte strings: 0 if `a` comes first, 1 if they are equal, 2 if `b` comes first.
+pub fn cmp(a: &[u8], b: &[u8]) -> u8
+    ensures { result ≡ specs.cmp a.now b.now }
+{
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if a[i] < b[i] {
+            return 0;
+        }
+        if b[i] < a[i] {
+            return 2;
+        }
+        i += 1;
+    }
+    if i < b.len() {
+        0
+    } else if i < a.len() {
+        2
+    } else {
+        1
+    }
+}
+
+/// The first byte of a UTF-8 character: the state after it.
+fn utf8_lead(b: u8) -> (u8, u8, u8, bool)
+    ensures { result ≡ specs.utf8_lead b }
+{
+    if b < 128 {
+        (0, 128, 191, true)
+    } else if b >= 194 && b <= 223 {
+        (1, 128, 191, true)
+    } else if b == 224 {
+        (2, 160, 191, true)
+    } else if (b >= 225 && b <= 236) || (b >= 238 && b <= 239) {
+        (2, 128, 191, true)
+    } else if b == 237 {
+        (2, 128, 159, true)
+    } else if b == 240 {
+        (3, 144, 191, true)
+    } else if b >= 241 && b <= 243 {
+        (3, 128, 191, true)
+    } else if b == 244 {
+        (3, 128, 143, true)
+    } else {
+        (0, 0, 0, false)
+    }
+}
+
+fn utf8_step(s: (u8, u8, u8, bool), b: u8) -> (u8, u8, u8, bool)
+    ensures { result ≡ specs.utf8_step s b }
+{
+    let (need, lo, hi, ok) = s;
+    if !ok {
+        return s;
+    }
+    if need == 0 {
+        return utf8_lead(b);
+    }
+    if lo <= b && b <= hi {
+        (need - 1, 128, 191, true)
+    } else {
+        (0, 0, 0, false)
+    }
+}
+
+/// Whether `bytes` are well-formed UTF-8 (RFC 3629).
+pub fn is_utf8(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.utf8 bytes.now }
+{
+    let mut s: (u8, u8, u8, bool) = (0, 128, 191, true);
+    for &b in bytes {
+        s = utf8_step(s, b);
+    }
+    let (need, _, _, ok) = s;
+    ok && need == 0
+}
+
+fn no_slash(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.no_slash bytes.now }
+{
+    for &b in bytes {
+        if b == 47 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `name` is a name: 1 to 255 bytes of UTF-8 with no `/`.
+pub fn name_ok(name: &[u8]) -> bool
+    ensures { result ≡ specs.name_ok name.now }
+{
+    0 < name.len() && name.len() <= 255 && no_slash(name) && is_utf8(name)
+}
+
+/// How many entries come before `name`.
+fn place(entries: &[(Vec<u8>, [u8; 32])], name: &[u8]) -> usize
+    ensures { result ≡ specs.place entries.now name.now }
+{
+    let mut k = 0;
+    while k < entries.len() {
+        if cmp(name, entries[k].0.as_slice()) != 2 {
+            return k;
+        }
+        k += 1;
+    }
+    k
+}
+
+/// Whether entry `k` is `name`'s.
+fn found(entries: &[(Vec<u8>, [u8; 32])], name: &[u8], k: usize) -> bool
+    ensures { result ≡ specs.at_name entries.now name.now k }
+{
+    if k < entries.len() {
+        cmp(name, entries[k].0.as_slice()) == 1
+    } else {
+        false
+    }
+}
+
+fn bind_entries(entries: &mut Vec<(Vec<u8>, [u8; 32])>, name: &[u8], hash: [u8; 32])
+    ensures { entries.new ≡ specs.bind entries.old name.now hash }
+{
+    let k = place(entries.as_slice(), name);
+    if found(entries.as_slice(), name, k) {
+        entries[k] = (name.to_vec(), hash);
+    } else {
+        entries.insert(k, (name.to_vec(), hash));
+    }
+}
+
+fn unbind_entries(entries: &mut Vec<(Vec<u8>, [u8; 32])>, name: &[u8])
+    requires { specs.sorted entries.old ≡ true }
+    ensures { entries.new ≡ specs.unbind entries.old name.now }
+{
+    let k = place(entries.as_slice(), name);
+    if found(entries.as_slice(), name, k) {
+        let _gone = entries.remove(k);
+    }
+}
+
+impl Dir {
+    /// The empty directory.
+    pub fn new() -> Dir
+        ensures { result ≡ [] }
+    {
+        Dir { entries: Vec::new() }
+    }
+
+    /// How many names are bound.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.entries.len()
+    }
+
+    /// The hash bound to `name`, if any.
+    pub fn lookup(&self, name: &[u8]) -> Option<[u8; 32]>
+        ensures { result ≡ specs.lookup self.now name.now }
+    {
+        for e in self.entries.as_slice() {
+            if cmp(name, e.0.as_slice()) == 1 {
+                return Some(e.1);
+            }
+        }
+        None
+    }
+
+    /// Binds `name` to `hash`, replacing what it was bound to. Nothing changes, and the answer is
+    /// false, if `name` is not a name.
+    pub fn bind(&mut self, name: &[u8], hash: [u8; 32]) -> bool
+        ensures valid { result ≡ specs.name_ok name.now }
+        ensures model { self.new ≡ cond result (specs.bind self.old name.now hash) self.old }
+    {
+        if !name_ok(name) {
+            return false;
+        }
+        bind_entries(&mut self.entries, name, hash);
+        true
+    }
+
+    /// Removes `name`'s entry, if there is one.
+    pub fn unbind(&mut self, name: &[u8])
+        ensures { self.new ≡ specs.unbind self.old name.now }
+    {
+        unbind_entries(&mut self.entries, name);
+    }
+
+    /// The names, in order.
+    pub fn names(&self) -> Vec<Vec<u8>>
+        ensures { result ≡ specs.names self.now }
+    {
+        let mut out = Vec::new();
+        for e in self.entries.as_slice() {
+            out.push(e.0.to_vec());
+        }
+        out
+    }
+
+    /// The directory's bytes.
+    pub fn print(&self) -> Vec<u8>
+        ensures value { result ≡ specs.print self.now }
+        ensures round_trip { specs.parse result ≡ Some self.now }
+    {
+        let mut out = Vec::new();
+        out.push(82);
+        out.push(68);
+        out.push(73);
+        out.push(82);
+        for e in self.entries.as_slice() {
+            push_entry(&mut out, &e.0, &e.1);
+        }
+        out
+    }
+
+    /// The directory that `bytes` encode, if they encode one.
+    pub fn parse(bytes: &[u8]) -> Option<Dir>
+        ensures { result ≡ specs.parse bytes.now }
+    {
+        if bytes.len() < 4 || cmp(bytes.split_at(4).0, b"RDIR") != 1 {
+            return None;
+        }
+        let entries = match read_entries(bytes) {
+            Some(entries) => entries,
+            None => return None,
+        };
+        if !dir_ok(entries.as_slice()) {
+            return None;
+        }
+        Some(Dir { entries })
+    }
+}
+
+fn push_entry(out: &mut Vec<u8>, name: &[u8], hash: &[u8; 32])
+    requires { length name.now < 256 }
+    ensures { out.new ≡ out.old ++ specs.entry_bytes (name.now, hash.now) }
+{
+    out.push(name.len() as u8);
+    for &b in name {
+        out.push(b);
+    }
+    for &b in hash {
+        out.push(b);
+    }
+}
+
+/// The entries from byte 4 to the end (`specs.read`), if they are well formed.
+fn read_entries(bytes: &[u8]) -> Option<Vec<(Vec<u8>, [u8; 32])>>
+    ensures { result ≡ specs.read bytes.now (length bytes.now) 4 [] }
+{
+    let mut acc = Vec::new();
+    let mut at = 4;
+    let mut fuel = bytes.len();
+    while fuel > 0 {
+        fuel -= 1;
+        if bytes.len() <= at {
+            return Some(acc);
+        }
+        let n = bytes[at] as usize;
+        if n == 0 || bytes.len() - at < 33 + n {
+            return None;
+        }
+        let name = bytes.split_at(at + 1 + n).0.split_at(at + 1).1.to_vec();
+        let hash = hash_at(bytes, at + 1 + n);
+        acc.push((name, hash));
+        at = at + 33 + n;
+    }
+    None
+}
+
+/// The 32 bytes from `at`.
+fn hash_at(bytes: &[u8], at: usize) -> [u8; 32]
+    requires { at + 32 ≤ length bytes.now }
+    ensures { result ≡ specs.slice bytes.now at (at + 32) }
+{
+    let mut h = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        h[i] = bytes[at + i];
+        i += 1;
+    }
+    h
+}
+
+/// `specs.dir_ok`.
+fn dir_ok(entries: &[(Vec<u8>, [u8; 32])]) -> bool
+    ensures { result ≡ specs.dir_ok entries.now }
+{
+    entries_ok(entries) && sorted(entries)
+}
+
+fn entries_ok(entries: &[(Vec<u8>, [u8; 32])]) -> bool
+    ensures { result ≡ specs.entries_ok entries.now }
+{
+    for e in entries {
+        if !name_ok(e.0.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sorted(entries: &[(Vec<u8>, [u8; 32])]) -> bool
+    ensures { result ≡ specs.sorted entries.now }
+{
+    if entries.len() == 0 {
+        return true;
+    }
+    let (first, rest) = entries.split_at(1);
+    let mut prev: &[u8] = first[0].0.as_slice();
+    for e in rest {
+        if cmp(prev, e.0.as_slice()) != 0 {
+            return false;
+        }
+        prev = e.0.as_slice();
+    }
+    true
+}
