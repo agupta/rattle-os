@@ -1036,3 +1036,22 @@ From `image` on the display:
   may already be partly computed.
 - **Tuple projections are flat:** a value of `(j : A) × B × C × D` built as `(j, b, c, d)` is
   read as `.0 .1 .2 .3`, even when `D` is itself a pair (`Calm j`): `.3.0` is its first part.
+- **Proving a translator against another machine via an automaton** (html wave 13: marked words
+  rendered as doc mark-up): define a small automaton over your own items (a record `MS` with a
+  state number, plus the data the target machine collects), prove a one-item simulation
+  `Rel L m i → Rel L (astep m x) (foldl ink_step i (rnd x))` once, and lift it with induction.
+  The builder then only has to keep "the automaton accepts the current block and is in state
+  `cond flag 1 0`", which is cheap to re-establish per step, and every theorem about what the
+  other machine shows follows from `inline-render`.
+- **Projections of a `cond` do not compute:** `(cond c (record s {…}) (record s {…})).blocks`
+  stays stuck even when both branches have `s.blocks`. Case on `c` (`bool-cases`) and `rw` with
+  the case in every proof that looks at a field, or keep such `cond`s out of specs that many
+  invariants inspect. A Python generator for the repeated case split (one per style) saved
+  writing it five times.
+- **A field-irrelevant record update converts:** a proof of `P s` is accepted for
+  `P (record s { wb = on })` when the abbrev `P` never projects `wb`; but not when `P` is an
+  abstract family variable, so a generic eliminator over "updates P ignores" does not work.
+- **Shadowing `ap`:** a variable named `ap` in a lemma (an "a-paragraph" fact) silently shadows
+  std's `ap`; the error is "applied to an argument but has type …". Do not name variables `ap`.
+- **A variable named `d` in a generated case split** clashes with an outer `d` (the tokens read
+  so far): pick binder names that no caller uses (`cd`).
