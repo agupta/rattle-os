@@ -432,6 +432,13 @@ Authentication, as proved, rests on these, none of which is proved here:
 - **x509's leniencies** (see `system/x509/README.md`): names compared byte for byte, no name
   constraints, policies or extended key usage (a non-critical EKU is ignored, so a certificate
   for clientAuth only is accepted; a critical one makes the certificate unusable), no IP-address names, pathLen counting every certificate.
+- **Path building is a walk up the chain as sent.** The certificates are taken in the order the
+  server sent them, from the leaf, and the walk stops at the first one an anchor issued; nothing
+  reorders them, skips an unrelated one, chooses among several issuers, or fetches a missing
+  intermediate (AIA). A chain that needs any of these is refused. Every sent certificate, above
+  the stopping point too, must still parse strictly, so an unparsable extra certificate refuses
+  the chain (stricter than browsers). At each certificate every anchor is tried: the walk stops
+  there if any anchor, under its own subject, key and constraints, issued it.
 - **The leaf key's usage.** keyUsage digitalSignature on the leaf is not required for the
   CertificateVerify.
 - **Constant time.** Nothing is constant-time.
