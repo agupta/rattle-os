@@ -134,5 +134,8 @@ sh tests/image.sh || r=1
 # the system image on the display: keys over QMP, screendumps checked against a model, a reboot that
 # shows the object again; then tests/image.sh again with no display (tests/imagescreen.sh)
 sh tests/imagescreen.sh || r=1
+# the system as one program (system/desktop): a terminal on the persistent store and browsers on the
+# network in windows, over QMP; screendumps checked against a model; a reboot shows the object again
+timeout 900 python3 tests/desktop.py || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r
