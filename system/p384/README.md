@@ -46,8 +46,8 @@ The layout follows `system/p256`; only the sizes differ.
   fifteen columns of a limb product (held as 8 + 7, since a 15-tuple is not a plain product type
   in the logic) to the product; `KeyIs`, `IntIs`, `SigIs` relate the parsers' results to the spec's.
 
-The code uses affine coordinates and the same inversion `a^(p-2)` as the spec, so no step relies on
-p or n being prime.
+The code uses affine coordinates and computes the spec's inversion `a^(p-2)` exactly (since wave 9
+by an addition chain, still that power), so no step relies on p or n being prime.
 
 ## What is proved
 
@@ -73,6 +73,20 @@ For all inputs:
   `point r ≡ mul_steps (point q) K j`; `mul_steps-next`, `curve-scalar_mul-returns`).
 - `bit384 lo mid hi t` is bit t of lo + mid 2^128 + hi 2^256 (`field-bit384-returns*`, from
   `bit-high`/`bit-low` applied twice through `three-parts`); `pow` and `scalar_mul` both use it.
+- Inversion mod p (`inv`, wave 9) by an addition chain for p - 2 = 2^384 - 2^128 - 2^96 + 2^32 - 3:
+  with xk = a^(2^k - 1), the steps x2, x3, x6, x12, x15, x30, x32, x60, x120, x240, x255, then
+  x255·2^33 + x32, ·2^94 + x30, ·2^2 + 1, each a `sqmul` (a^(2^k) b, default tactic) over `sqn`
+  (k squarings; loop invariant `field-sqn loop-i`: `el acc ≡ el a ^ (2 ^ i) % modulus`,
+  `field-sqn-loop-i-preserved`). 385 squarings and 14 products, instead of 383 squarings and 318
+  products along the bits. `curve-inv-returns` composes the steps with `chain-step`
+  ((X^E1)^(2^k) X^E2 ≡ X^(E1 2^k + E2) mod P, from `mod-pow-mod`, `pow-mul-nat`, `pow-add`), the
+  exponent of each step checked by computation (`refl`), the last against `P - 2`; so `inv`'s
+  clause (`≡ finv`) is unchanged.
+- Squaring (`sqr`, wave 9): `columns_sq` computes the fifteen columns of a·a with 36 limb products
+  (a_i·2a_j for i < j, and the squares) and proves the same `Columns a a` as `columns` (default
+  tactic, with `mac2` for a doubled limb); `mont_sq`/`sqr` mirror `mont_mul`/`mul`
+  (`field-mont_sq-redc-requires`, `field-mont_sq-returns`, `field-sqr-returns` by `mul-case`).
+  `sqn`, the squaring step of `pow`, and the λ² and x² of `third`/`double` use it.
 - Field arithmetic: one generic Montgomery multiplication for both moduli, split into
   `columns` (default tactic), `redc` (`field-redc-returns`: h R ≡ t mod m and h < 2m, from one
   `omega only` over the 64 per-step facts, then `mont-bound`, `mont-cong`) and `sub_if_ge`.
@@ -100,7 +114,10 @@ semantics changed (`ecdsa-der_integer-returns`, at `leb n 48`), and reading a 49
 from byte 0 (`ecdsa-der_integer-returns`); `verify_der` swapping r and s (`ecdsa-verify_der`);
 `verify_raw` reading r as s (`ecdsa-verify_raw-returns`); `be16` in radix 255
 (`bytes-be16-loop-i-preserved`); `verify_rs_sha256` reading digest bytes 1..32
-(`ecdsa-verify_rs_sha256`).
+(`ecdsa-verify_rs_sha256`); the last step of `inv`'s chain multiplying by x2 instead of a
+(`curve-inv-returns`, at the step's `refl`/hypothesis); a square term a_2 a_1 for a_2 a_2 in
+column 4 of `columns_sq` (`field-columns_sq`); `sqn` squaring `a` instead of `acc` each time
+(`field-sqn-loop-i-preserved`).
 
 ## What is only tested
 
@@ -135,3 +152,25 @@ p, n, b and G as well.
   public data, but this is not a signing implementation.
 - Speed is measured, not proved: the 109 tests (about 90 full verifications) run in about 21 s on
   the build host (P-256's 113 take 5 s).
+
+## Speed (wave 9)
+
+`bench/` (`//p384/bench:bench`, its `main` unconfined, outside the proof) times `verify_der` on one
+valid signature three times and prints microseconds. Dev build (the level the OS programs use):
+
+| | Linux (this VPS, x86-64) | the nucleus under QEMU TCG (`tests/run.sh`, no KVM) |
+|---|---|---|
+| before (pow(p-2) along the bits, `mul` for squares) | 370–377 ms | 9.39–9.84 s |
+| addition-chain inversion | 208–214 ms | not measured separately |
+| + dedicated squaring | 201–203 ms | 5.30–5.67 s |
+
+(The same bench built with `o3 = True` before the change: 171–188 ms; the level is per binary,
+and web.elf is not built at O3.) Nearly all the time is the 1152 inversions of the affine
+formulas (two 384-bit scalar multiplications, a doubling and on average half an addition per
+bit, each one inversion): an inversion is now 399 field operations against about 8 for the rest
+of a point operation. The bigger wins all need facts that are not proved here, so they were not
+made: Jacobian or projective coordinates (one inversion per scalar multiplication) need z·z⁻¹ = 1,
+that is Fermat's little theorem for p, hence the primality of p; Shamir's trick (u1 G + u2 Q in
+one pass), windows or wNAF, and fixed-base tables for G need the associativity of the group law
+to equal the spec's binary method. Limbs of 56 bits (7 instead of 8) would cut the products by a
+quarter but change every field proof; not done.
