@@ -110,11 +110,11 @@ The pieces behind it are:
 
 `input ≡ Timer → (self.new.cache ≡ specs.age self.old.cache) × specs.Fresh self.new.cache`
 (`specs/Route.antt`): the timer makes every entry one input older and drops those that reach
-`arp_ttl` (300), so no entry is that old (`Fresh`). With the `frames` clause (frames go to the
-hardware address the new cache holds), no frame goes to an address learned 300 or more timer
-inputs ago... as long as only `Timer` and ARP change the cache: other inputs leave the age
-alone, and ARP to us resets it to 0 (`learn`); that is in the code (`on_kind`, `route::learn`)
-and not a separate clause. Pieces: `route::age` (clauses `returns` and `fresh`, lemma `age-fresh`
+`arp_ttl` (300), so no entry is that old (`Fresh`). The `frames` clause sends frames only to the
+hardware address the new cache holds. Not proved as one statement: that no frame ever goes to an
+address learned 300 or more timer inputs ago. That would also need "inputs other than `Timer` and
+ARP leave the cache alone" (true in the code: only `on_tick` and `route::learn` write it, and
+`learn` gives the new entry age 0), which has no clause. Pieces: `route::age` (clauses `returns` and `fresh`, lemma `age-fresh`
 in `lemmas/Route.antt`), `on_tick`, `on_timer`'s new `cache` clause (the cache is unchanged by
 the slots' ticks).
 
