@@ -57,7 +57,8 @@ PAGES = {b"about:home": HOME, b"about:help": const("HELP"), b"about:proofs": con
 class Page:
     def __init__(self, target, data, cols=COLUMNS, rows=ROWS):
         self.target, self.data, self.cols, self.rows = target, data, cols, rows
-        self.lines, self.top, self.sel = layout(parse(data), cols), 0, None
+        self.links = []
+        self.lines, self.top, self.sel = layout(parse(data), cols, self.links), 0, None
 
     def scroll(self, top):
         self.top = max(0, min(top, len(self.lines) - self.rows))
@@ -67,6 +68,17 @@ class Page:
             self.scroll(i)
         elif i >= self.top + self.rows:
             self.scroll(i + 1 - self.rows)
+
+    def reveal_link(self, k):
+        """Shows the first line with a cell of link k (browse's `reveal_link`)."""
+        found = [i for i, l in enumerate(self.lines) if any(m // 8 == k + 1 for _, m in l[4])]
+        if found:
+            self.reveal(found[0])
+
+
+def line_links(line):
+    """The links with cells on a line, in order (a link once per run of its cells)."""
+    return [m // 8 - 1 for _, m in line[4] if m // 8]
 
 
 def block_of(lines, i):
@@ -91,7 +103,7 @@ def fit(p, cols, rows):
     """Page p for cols x rows (browse's `fit`, README "resize"): unchanged if it has them; with only
     its rows changed if it has the columns (the top line kept unless the view must move up); else
     laid out again with the top line at the start of the block that held it (or the last
-    screenful), and the selection on its block's first line if that is a link line."""
+    screenful); the selection, a link's number, is kept."""
     q = copy.copy(p)
     if p.cols == cols:
         q.rows = rows
@@ -99,10 +111,6 @@ def fit(p, cols, rows):
         return q
     q.cols, q.rows, q.lines = cols, rows, layout(parse(p.data), cols)
     q.top = min(block_start(q.lines, block_of(p.lines, p.top)), max(0, len(q.lines) - rows))
-    q.sel = None
-    if p.sel is not None:
-        j = block_start(q.lines, block_of(p.lines, p.sel))
-        q.sel = j if j < len(q.lines) and q.lines[j][0] == "anchor" else None
     return q
 
 
@@ -141,20 +149,19 @@ class Browser:
         k = chr(c)
         if k in "jkdu":
             p.scroll(p.top + {"j": 1, "k": -1, "d": p.rows, "u": -p.rows}[k])
-        elif k == "n":
-            start = p.sel + 1 if p.sel is not None else p.top
-            found = [i for i in range(start, len(p.lines)) if p.lines[i][0] == "anchor"]
-            if found:
-                p.sel = found[0]
-                p.reveal(found[0])
-        elif k == "p":
-            end = p.sel if p.sel is not None else min(p.top + p.rows, len(p.lines))
-            found = [i for i in range(end) if p.lines[i][0] == "anchor"]
-            if found:
-                p.sel = found[-1]
-                p.reveal(found[-1])
+        elif k in "np":
+            if p.sel is not None:
+                found = p.sel + 1 if k == "n" else p.sel - 1
+            elif k == "n":
+                found = next((x for l in p.lines[p.top:] for x in line_links(l)), None)
+            else:
+                found = next((x for l in reversed(p.lines[:min(p.top + p.rows, len(p.lines))])
+                              for x in reversed(line_links(l))), None)
+            if found is not None and 0 <= found < len(p.links):
+                p.sel = found
+                p.reveal_link(found)
         elif c == 10 and p.sel is not None:
-            self.load(p.lines[p.sel][3])
+            self.load(p.links[p.sel])
         elif k == "b" and self.history:
             self.page = fit(self.history.pop(), getattr(self, "cols", COLUMNS), getattr(self, "rows", ROWS))
         elif k == "g":
@@ -168,9 +175,11 @@ class Browser:
             return
         p, row, col = self.page, (self.py - VIEW_Y) // 16, (self.px - VIEW_X) // 8
         i = p.top + row
-        if row < p.rows and i < len(p.lines) and p.lines[i][0] == "anchor" and col < len(p.lines[i][1] + p.lines[i][2]):
-            p.sel = i
-            self.load(p.lines[i][3])
+        if row < p.rows and i < len(p.lines) and len(p.lines[i][1]) <= col < len(p.lines[i][1]) + len(p.lines[i][4]):
+            m = p.lines[i][4][col - len(p.lines[i][1])][1]
+            if m // 8:
+                p.sel = m // 8 - 1
+                self.load(p.links[p.sel])
 
     def status(self):
         if self.editing:
@@ -178,7 +187,7 @@ class Browser:
         if self.missing is not None:
             return b"not found: " + self.missing
         if self.page.sel is not None:
-            return b"link: " + self.page.lines[self.page.sel][3]
+            return b"link: " + self.page.links[self.page.sel]
         return HELP_LINE
 
     def picture(self):
@@ -188,16 +197,8 @@ class Browser:
         view = Surface(COLUMNS * 8, ROWS * 16, PAGE)
         for r in range(ROWS):
             i = p.top + r
-            style, prefix, text, _ = p.lines[i] if i < len(p.lines) else ("gap", "", "", b"")
-            bg = CODE_BG if style == "code" else PAGE
-            view.fill_rect(0, 16 * r, view.w, 16, bg)
-            view.text(0, 16 * r, prefix + text, FG[style], bg)
+            view.row(16 * r, p.lines[i] if i < len(p.lines) else ("gap", "", "", b"", []), p.sel)
         s.blit(view, VIEW_X, VIEW_Y)
-        if p.sel is not None and p.top <= p.sel < p.top + ROWS:
-            y = VIEW_Y + 16 * (p.sel - p.top)
-            _, prefix, text, _ = p.lines[p.sel]
-            s.fill_rect(VIEW_X, y, COLUMNS * 8, 16, MARK_BG)
-            s.text(VIEW_X, y, prefix + text, MARK_FG, MARK_BG)
         s.fill_rect(0, H - 24, W, 24, BAR)
         s.text(8, H - 20, self.status(), BAR_TEXT, BAR)
         s.fill_rect(self.px, self.py, 6, 10, EDGE)

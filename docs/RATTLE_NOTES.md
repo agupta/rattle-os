@@ -1000,3 +1000,39 @@ From `image` on the display:
   splits `ReadsOk` into the part before the turn and the turn's reads.
 - **`rw (sym same)` on a tuple equation** fails with an undetermined implicit; derive each
   component's equation (`cc only (is)`) and `rw` with the three.
+## Wave 12 (`rich`: inline spans in doc, links as spans in browse)
+
+- **Keep the code's branches in the spec's `cond` order:** a byte machine (`specs/Inline.antt`'s
+  `ink_step`) whose code is an `if`/`else if` chain in exactly the spec's order is proved by the
+  default tactic with no answers at all, method by method (`put`, `begin`, `end_link`, `step`).
+- **Several values in one number:** a cell is `cp + 2^21 · mark` in a `u128`; the code reads
+  `c % 2097152` and `c / 2097152 / 8`, the spec `cell_cp`, `cell_link`. A `mark` method with a
+  second clause `ensures bound { result < 2 ^ 70 }` lets the caller's multiplication be shown not to
+  overflow without unfolding the mark.
+- **Turning a spec value into a `usize`:** `(link - 1) as usize` needs `link ≤ 2^64` in the spec as
+  well (`link_of c = cond (0 < l && l ≤ 2^64) (Some (l - 1)) None`); add the bound to the spec rather
+  than trying to prove it from elsewhere.
+- **Threading a counter through a layout:** when every block needs the count of what came before
+  (link numbers across a document), write the spec as `layout_from ls d` with `ls` threaded, and
+  the old name as `layout_from []`; the code's loop invariant is `now.out ++ layout_from now.links
+  now.rest ≡ layout now.d`, and every theorem gets a `_from` form proved by induction on `d`.
+- **A second `impl` block's names:** its goals and invariants are `MOD-impl-TYPE-2-FN` (gfx's
+  `chars-impl-Surface-2-draw_styled`), not `MOD-impl-TYPE-FN`.
+- **Run-time guards instead of lemmas:** proving that every link number a cell carries is below
+  `length links` would need a lemma through the whole inline machine; `browse` checks
+  `k < links.len()` where it selects or follows a link, and the spec has the same `cond`. The
+  invariant (`SelOk`) then holds for free.
+- **Check a pixel theorem's meaning with a model:** the doc demo's picture is compared, every
+  pixel, with `system/doc/demo/check.py`, which models the inline machine, the styled glyphs and
+  the underline from the README alone. Run the demo on Linux (`tools/rbuild fetch
+  //doc/demo:demo FILE` then `FILE out.ppm`) before any QEMU test: it is seconds, not minutes.
+- **Simulating a record-state machine over an encoding** (html's `esc-ink`: doc's `ink_step` over
+  escaped bytes): prove one step as a Σ, `(j : Ink) × (foldl ink_step i (esc (b ∷ r)) ≡ foldl
+  ink_step j (esc r)) × … × Calm j`, giving the next state by name (`put i b`, or
+  `record (put (record i { mode = 1 }) b) { mode = 0 }` after a `\`); `rw` with the state's
+  hypotheses (`i.mode ≡ 0`) and the byte's `eqb … ≡ false` facts (each by `grind` from `special
+  b ≡ false`) makes the `cond` chain compute, then `refl`. The induction moves the claim back
+  along the step's equation with `subst (λ x. P x) (sym e)`, not `rw`, since the goal's `foldl`
+  may already be partly computed.
+- **Tuple projections are flat:** a value of `(j : A) × B × C × D` built as `(j, b, c, d)` is
+  read as `.0 .1 .2 .3`, even when `D` is itself a pair (`Calm j`): `.3.0` is its first part.

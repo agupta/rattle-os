@@ -1,6 +1,6 @@
 //! A scrolled view of laid-out lines (`specs/Scroll.antt`).
 
-use crate::layout::{copy, copy_chars, gap, push_chars};
+use crate::layout::gap;
 use crate::{Line, Style};
 use gfx::Surface;
 use std::marker::Model;
@@ -37,20 +37,73 @@ fn colours(style: Style) -> (u32, u32)
     }
 }
 
-/// Draws `line` in the 16-pixel band from `y` (`specs.band_px`).
-fn draw_row(s: &mut Surface, y: usize, line: &Line)
+const LINK: u32 = 0x81a1c1;
+const CODE: u32 = 0xa3be8c;
+const ITALIC: u32 = 0xb48ead;
+const MARK_FG: u32 = 0x101418;
+const MARK_BG: u32 = 0x81a1c1;
+
+/// A cell's colours in a line of style `style`, `sel` being the selected link
+/// (`specs.cell_fg`, `specs.cell_bg`).
+fn cell_colours(style: Style, sel: Option<usize>, c: u128) -> (u32, u32)
+    ensures { (result.0 ≡ specs.cell_fg style sel c) × (result.1 ≡ specs.cell_bg style sel c) }
+{
+    let (fg, bg) = colours(style);
+    let m = c / 2097152;
+    let link = m / 8;
+    let marked = match sel {
+        Some(k) => link == (k as u128) + 1,
+        None => false,
+    };
+    if marked {
+        (MARK_FG, MARK_BG)
+    } else if link > 0 {
+        (LINK, bg)
+    } else if (m / 4) % 2 == 1 {
+        (CODE, bg)
+    } else if (m / 2) % 2 == 1 {
+        (ITALIC, bg)
+    } else {
+        (fg, bg)
+    }
+}
+
+/// Draws cells from `(x, y)`, 8 pixels apart, styled (`specs.cells_px`).
+fn draw_cells(s: &mut Surface, x: usize, y: usize, cells: &[u128], style: Style, sel: Option<usize>)
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
     ensures pixels {
         (px py : ℕ) → px < s.old.width → py < s.old.height →
-          at s.new.width s.new.pixels px py ≡ specs.band_px line.now y px py (at s.old.width s.old.pixels px py)
+          at s.new.width s.new.pixels px py ≡ specs.cells_px x y cells.now style sel px py (at s.old.width s.old.pixels px py)
+    }
+{
+    let mut cx = x;
+    for &c in cells {
+        if cx >= s.width {
+            return;
+        }
+        let (fg, bg) = cell_colours(style, sel, c);
+        let m = c / 2097152;
+        s.draw_styled(cx, y, (c % 2097152) as u32, fg, bg, m % 2 == 1, m / 8 > 0);
+        cx += 8;
+    }
+}
+
+/// Draws `line` in the 16-pixel band from `y`, `sel` being the selected link (`specs.band_px`).
+fn draw_row(s: &mut Surface, y: usize, line: &Line, sel: Option<usize>)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          at s.new.width s.new.pixels px py ≡ specs.band_px sel line.now y px py (at s.old.width s.old.pixels px py)
     }
 {
     let (fg, bg) = colours(line.style);
-    let mut bytes = copy_chars(line.prefix.as_slice());
-    push_chars(&mut bytes, line.text.as_slice());
     let w = s.width;
     s.fill_rect(0, y, w, 16, bg);
-    s.draw_chars(0, y, bytes.as_slice(), fg, bg);
+    s.draw_chars(0, y, line.prefix.as_slice(), fg, bg);
+    let pl = line.prefix.len();
+    if pl < w {
+        draw_cells(s, 8 * pl, y, line.cells.as_slice(), line.style, sel);
+    }
 }
 
 impl View {
@@ -148,24 +201,35 @@ impl View {
               at s.new.width s.new.pixels px py ≡ specs.view_px self.now px py (at s.old.width s.old.pixels px py)
         }
     {
+        self.draw_sel(s, None);
+    }
+
+    /// As `draw`, the cells of link `k` drawn in the mark colours if `sel` is `Some(k)`
+    /// (`specs.view_sel_px`).
+    pub fn draw_sel(&self, s: &mut Surface, sel: Option<usize>)
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures pixels {
+            (px py : ℕ) → px < s.old.width → py < s.old.height →
+              at s.new.width s.new.pixels px py ≡ specs.view_sel_px self.now sel px py (at s.old.width s.old.pixels px py)
+        }
+    {
         let shown = if self.rows <= s.height / 16 { self.rows } else { s.height / 16 + 1 };
         let blank = gap();
         let mut r = 0;
         while r < shown {
             let i = self.top + r;
             if i < self.lines.len() {
-                draw_row(s, 16 * r, &self.lines[i]);
+                draw_row(s, 16 * r, &self.lines[i], sel);
             } else {
-                draw_row(s, 16 * r, &blank);
+                draw_row(s, 16 * r, &blank, sel);
             }
             r += 1;
         }
     }
 
-    /// The index of the link line under the point `(x, y)`, if the point is on its text
-    /// (`specs.hit`).
-    pub fn hit(&self, x: usize, y: usize) -> Option<usize>
-        ensures { result ≡ specs.hit self.now x y }
+    /// The link of the cell under the point `(x, y)`, if any (`specs.link_at`).
+    pub fn link_at(&self, x: usize, y: usize) -> Option<usize>
+        ensures { result ≡ specs.link_at self.now x y }
     {
         let k = y / 16;
         if k >= self.rows {
@@ -176,30 +240,20 @@ impl View {
             return None;
         }
         let line = &self.lines[i];
-        match line.style {
-            Style::Anchor => {}
-            _ => return None,
+        let col = x / 8;
+        let pl = line.prefix.len();
+        if col < pl {
+            return None;
         }
-        if x / 8 < line.prefix.len() + line.text.len() {
-            Some(i)
+        let j = col - pl;
+        if j >= line.cells.len() {
+            return None;
+        }
+        let link = line.cells[j] / 2097152 / 8;
+        if link > 0 && link <= 18446744073709551616 {
+            Some((link - 1) as usize)
         } else {
             None
-        }
-    }
-
-    /// The target of the link under the point `(x, y)` (`specs.target_at`).
-    pub fn target_at(&self, x: usize, y: usize) -> Option<Vec<u8>>
-        ensures { result ≡ specs.target_at self.now x y }
-    {
-        match self.hit(x, y) {
-            Some(i) => {
-                if i < self.lines.len() {
-                    Some(copy(self.lines[i].target.as_slice()))
-                } else {
-                    None
-                }
-            }
-            None => None,
         }
     }
 }

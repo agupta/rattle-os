@@ -403,8 +403,11 @@ class Web(model.Browser):
         return line + " mark " + self.mark() + (" loading" if self.pending is not None else "")
 
     def link(self, target):
-        """The line index of the link to target on the page shown."""
-        return [i for i, l in enumerate(self.page.lines) if l[0] == "anchor" and l[3] == target][0]
+        """Where the first link to target on the page shown is: its first cell's line and column
+        (prefix included)."""
+        p = self.page
+        return [(i, len(l[1]) + j) for i, l in enumerate(p.lines) for j, (_, m) in enumerate(l[4])
+                if m // 8 and p.links[m // 8 - 1] == target][0]
 
 
 # ---- The session.
@@ -481,8 +484,8 @@ def run_model():
         elif step[0] == "esc":
             b.stop()
         elif step[0] == "click-link":
-            i = b.link(step[1])
-            x, y = model.VIEW_X + 12, model.VIEW_Y + 16 * (i - b.page.top) + 8
+            i, col = b.link(step[1])
+            x, y = model.VIEW_X + 8 * col + 4, model.VIEW_Y + 16 * (i - b.page.top) + 8
             extra = (x - b.px, y - b.py)
             b.mouse(x, y, False)
             clicks += 1

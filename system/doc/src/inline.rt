@@ -1,0 +1,202 @@
+//! Inline mark-up inside a block's text (`specs/Inline.antt`): a byte machine that turns text with
+//! styles and links into cells.
+
+use crate::format::push_all;
+use gfx::utf8::decode;
+use std::marker::Model;
+use std::mem;
+
+ghost { from std.List use foldl };
+
+/// The machine's state (`specs.Ink`): the cells so far, the text bytes not yet decoded, the styles,
+/// the link (0, or k + 1 inside link k's label), the mode (0 text, 1 after `\`, 2 reading a
+/// target), the target, whether the label has shown a byte other than space, tab, CR, and the
+/// targets of the links so far.
+#[derive(Drop)]
+pub(crate) struct Ink {
+    pub(crate) out: Vec<u128>,
+    raw: Vec<u8>,
+    cur: Vec<u8>,
+    bold: bool,
+    italic: bool,
+    code: bool,
+    link: usize,
+    mode: u8,
+    tgt: Vec<u8>,
+    seen: bool,
+    pub(crate) links: Vec<Vec<u8>>,
+}
+
+impl Model for Ink {
+    ghost Value = { specs.Ink };
+    ghost Ink = {
+        λ out raw cur bold italic code link mode tgt seen links.
+          record { out = out; raw = raw; cur = cur; bold = bold; italic = italic; code = code; link = link; mode = mode; tgt = tgt;
+                   seen = seen; links = links }
+    };
+}
+
+/// A copy of the bytes.
+fn copy_bytes(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ bytes.now }
+{
+    let mut out = Vec::new();
+    push_all(&mut out, bytes);
+    out
+}
+
+/// Appends the code points packed with mark `m` (`specs.packs`).
+pub(crate) fn push_packs(out: &mut Vec<u128>, cps: &[u32], m: u128)
+    requires { m < 2 ^ 100 }
+    ensures { out.new ≡ out.old ++ specs.packs m cps.now }
+{
+    for &c in cps {
+        out.push((c as u128) + 2097152 * m);
+    }
+}
+
+impl Ink {
+    /// The state before a text, the links `links` before it (`specs.ink_start`).
+    pub(crate) fn start(links: Vec<Vec<u8>>) -> Ink
+        ensures { result ≡ specs.ink_start links }
+    {
+        Ink {
+            out: Vec::new(),
+            raw: Vec::new(),
+            cur: Vec::new(),
+            bold: false,
+            italic: false,
+            code: false,
+            link: 0,
+            mode: 0,
+            tgt: Vec::new(),
+            seen: false,
+            links,
+        }
+    }
+
+    fn mark(&self) -> u128
+        ensures { result ≡ specs.mark self.now }
+        ensures bound { result < 2 ^ 70 }
+    {
+        let b: u128 = if self.bold { 1 } else { 0 };
+        let i: u128 = if self.italic { 2 } else { 0 };
+        let c: u128 = if self.code { 4 } else { 0 };
+        b + i + c + 8 * (self.link as u128)
+    }
+
+    fn close(&mut self)
+        ensures { self.new ≡ specs.close self.old }
+    {
+        let m = self.mark();
+        let cur = mem::replace(&mut self.cur, Vec::new());
+        push_packs(&mut self.out, decode(cur.as_slice()).as_slice(), m);
+    }
+
+    fn put(&mut self, b: u8)
+        ensures { self.new ≡ specs.put self.old b }
+    {
+        self.raw.push(b);
+        self.cur.push(b);
+        self.seen = self.seen || !(b == 32 || b == 9 || b == 13);
+    }
+
+    fn begin(&mut self)
+        ensures { self.new ≡ specs.begin self.old }
+    {
+        self.close();
+        let t = copy_bytes(self.tgt.as_slice());
+        self.links.push(t);
+        self.link = self.links.len();
+        self.mode = 0;
+        self.seen = false;
+    }
+
+    fn end_link(&mut self)
+        ensures { self.new ≡ specs.end_link self.old }
+    {
+        let seen = self.seen;
+        let m = self.mark();
+        self.close();
+        if !seen {
+            push_packs(&mut self.out, decode(self.tgt.as_slice()).as_slice(), m);
+            push_all(&mut self.raw, self.tgt.as_slice());
+        }
+        self.link = 0;
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.ink_step self.old b }
+    {
+        if self.mode == 1 {
+            self.put(b);
+            self.mode = 0;
+        } else if self.mode == 2 {
+            if b == 32 {
+                self.begin();
+            } else if b == 93 {
+                self.begin();
+                self.end_link();
+            } else {
+                self.tgt.push(b);
+            }
+        } else if b == 92 {
+            self.mode = 1;
+        } else if b == 42 {
+            self.close();
+            self.bold = !self.bold;
+        } else if b == 95 {
+            self.close();
+            self.italic = !self.italic;
+        } else if b == 96 {
+            self.close();
+            self.code = !self.code;
+        } else if b == 91 && self.link == 0 {
+            self.close();
+            self.mode = 2;
+            self.tgt = Vec::new();
+        } else if b == 93 && self.link != 0 {
+            self.end_link();
+        } else {
+            self.put(b);
+        }
+    }
+
+    /// The links, taken out (none are left).
+    pub(crate) fn take_links(&mut self) -> Vec<Vec<u8>>
+        ensures { result ≡ self.old.links }
+    {
+        mem::replace(&mut self.links, Vec::new())
+    }
+
+    fn feed(&mut self, text: &[u8])
+        ensures { self.new ≡ foldl specs.ink_step self.old text.now }
+    {
+        for &b in text {
+            self.step(b);
+        }
+    }
+
+    fn finish(&mut self)
+        ensures { self.new ≡ specs.ink_end self.old }
+    {
+        if self.mode == 2 {
+            self.begin();
+            self.end_link();
+        } else if self.link == 0 {
+            self.close();
+        } else {
+            self.end_link();
+        }
+    }
+}
+
+/// `text` read through the mark-up, the links `links` before it (`specs.inline`).
+pub(crate) fn inline(links: Vec<Vec<u8>>, text: &[u8]) -> Ink
+    ensures { result ≡ specs.inline links text.now }
+{
+    let mut ink = Ink::start(links);
+    ink.feed(text);
+    ink.finish();
+    ink
+}

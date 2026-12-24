@@ -1,33 +1,38 @@
 //! The browser's state machine (`specs/Browser.antt`): each function here is one spec function.
 
 use crate::{Command, Effect, Input, COLUMNS, MAX_ADDRESS, MAX_COLUMNS, MAX_ROWS, MIN_COLUMNS, MIN_ROWS, ROWS, VIEW_X, VIEW_Y};
-use doc::{block_of, block_start, layout, parse, Line, Style, View};
+use doc::{block_of, block_start, layout, links, parse, Line, View};
 use std::marker::Model;
 use std::mem;
 
 ghost { use Rattle.doc.specs as doc };
 ghost { from Rattle.doc.specs.Layout use gap, Each };
-ghost { from Rattle.doc.specs.Scroll use anchor };
+ghost { from Rattle.doc.specs.Scroll use link_of };
+ghost { from Rattle.doc.specs.Inline use cell_link };
+ghost { from std.List use foldl };
 ghost { from native.List use get_or };
 
 /// A page: where it was loaded from, the bytes, the columns it is laid out at, a view of them laid
-/// out, and the selected link line. Its model is `specs.Page`.
+/// out, the targets of its links, and the selected link (by number). Its model is `specs.Page`.
 #[derive(Drop)]
 pub struct Page {
     target: Vec<u8>,
     bytes: Vec<u8>,
     columns: usize,
     view: View,
+    links: Vec<Vec<u8>>,
     selected: Option<usize>,
     ghost laid: { view.lines ≡ doc.layout columns (doc.parse bytes) },
+    ghost linked: { links ≡ doc.links (doc.parse bytes) },
     ghost in_range: { view.top ≤ length view.lines - view.rows },
-    ghost chosen: { specs.SelOk selected view.lines },
+    ghost chosen: { specs.SelOk selected links },
 }
 
 impl Model for Page {
     ghost Value = { specs.Page };
     ghost Page = {
-        λ target bytes columns view selected. record { target = target; bytes = bytes; columns = columns; view = view; selected = selected }
+        λ target bytes columns view links selected.
+          record { target = target; bytes = bytes; columns = columns; view = view; links = links; selected = selected }
     };
 }
 
@@ -115,34 +120,100 @@ fn same(a: &[u8], b: &[u8]) -> bool
     true
 }
 
-fn is_anchor(line: &Line) -> bool
-    ensures { result ≡ anchor line.now.style }
+/// The link cell `c` is part of, if any (doc's `link_of`).
+fn link_of_cell(c: u128) -> Option<usize>
+    ensures { result ≡ link_of c }
 {
-    match line.style {
-        Style::Anchor => true,
-        _ => false,
-    }
-}
-
-fn is_anchor_at(lines: &[Line], j: usize) -> bool
-    ensures { result ≡ anchor (get_or lines.now j gap).style }
-{
-    if j < lines.len() {
-        is_anchor(&lines[j])
-    } else {
-        false
-    }
-}
-
-/// Line `j` selected if it is a link line (`specs.sel_at`).
-fn sel_at(lines: &[Line], j: usize) -> Option<usize>
-    ensures { result ≡ specs.sel_at lines.now j }
-{
-    if is_anchor_at(lines, j) {
-        Some(j)
+    let link = c / 2097152 / 8;
+    if link > 0 && link <= 18446744073709551616 {
+        Some((link - 1) as usize)
     } else {
         None
     }
+}
+
+/// The first link with a cell among `cells` (`specs.first_link`).
+fn first_in(cells: &[u128]) -> Option<usize>
+    ensures { result ≡ specs.first_link cells.now }
+{
+    for &c in cells {
+        match link_of_cell(c) {
+            Some(k) => return Some(k),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The last link with a cell among `cells` (`specs.last_link`).
+fn last_in(cells: &[u128]) -> Option<usize>
+    ensures { result ≡ specs.last_link cells.now }
+{
+    let mut found: Option<usize> = None;
+    for &c in cells {
+        match link_of_cell(c) {
+            Some(k) => found = Some(k),
+            None => {}
+        }
+    }
+    found
+}
+
+/// Whether link `k` has a cell among `cells` (`specs.has_link`).
+fn has_link(cells: &[u128], k: usize) -> bool
+    ensures { result ≡ specs.has_link cells.now k }
+{
+    for &c in cells {
+        if c / 2097152 / 8 == (k as u128) + 1 {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first link with a cell on line `i` or later (`specs.scan_next`).
+fn scan_next(lines: &[Line], i: usize) -> Option<usize>
+    ensures { result ≡ specs.scan_next lines.now i (length lines.now - i) }
+{
+    let mut j = i;
+    while j < lines.len() {
+        match first_in(lines[j].cells.as_slice()) {
+            Some(k) => return Some(k),
+            None => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The last link with a cell on a line before line `k` (`specs.scan_prev`).
+fn scan_prev(lines: &[Line], k: usize) -> Option<usize>
+    requires { k ≤ length lines.now }
+    ensures { result ≡ specs.scan_prev lines.now k }
+{
+    let mut j = k;
+    while j > 0 {
+        j -= 1;
+        match last_in(lines[j].cells.as_slice()) {
+            Some(l) => return Some(l),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The first line with a cell of link `k` (`specs.line_of`).
+fn line_of(lines: &[Line], k: usize) -> Option<usize>
+    ensures { result ≡ specs.line_of lines.now k 0 (length lines.now) }
+{
+    let mut i = 0;
+    while i < lines.len() {
+        if has_link(lines[i].cells.as_slice(), k) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// `c` kept between 3 and 126 (`specs.clamp_columns`).
@@ -228,8 +299,9 @@ impl Page {
     /// What the invariants say, as clauses (they hold of every `Page`).
     fn facts(&self)
         ensures laid { self.now.view.lines ≡ doc.layout self.now.columns (doc.parse self.now.bytes) }
+        ensures linked { self.now.links ≡ doc.links (doc.parse self.now.bytes) }
         ensures in_range { self.now.view.top ≤ length self.now.view.lines - self.now.view.rows }
-        ensures chosen { specs.SelOk self.now.selected self.now.view.lines }
+        ensures chosen { specs.SelOk self.now.selected self.now.links }
     {
         let _top = self.view.top();
     }
@@ -238,24 +310,32 @@ impl Page {
     fn fresh(target: Vec<u8>, bytes: Vec<u8>, c: usize, r: usize) -> Page
         ensures { result ≡ specs.fresh_at c r target bytes }
     {
-        let lines = layout(&parse(bytes.as_slice()), c);
-        Page { target, bytes, columns: c, view: View::new(lines, r), selected: None }
+        let d = parse(bytes.as_slice());
+        let lines = layout(&d, c);
+        let ls = links(&d);
+        Page { target, bytes, columns: c, view: View::new(lines, r), links: ls, selected: None }
     }
 
     /// The page laid out again at `c` columns, `r` rows high (`specs.relaid`).
     fn relaid(&self, c: usize, r: usize) -> Page
         ensures { result ≡ specs.relaid c r self.now }
     {
-        let lines = layout(&parse(self.bytes.as_slice()), c);
+        self.facts();
+        let d = parse(self.bytes.as_slice());
+        let lines = layout(&d, c);
+        let ls = links(&d);
         let old = self.view.lines();
         let top = block_start(lines.as_slice(), block_of(old, self.view.top()));
-        let selected = match self.selected {
-            None => None,
-            Some(i) => sel_at(lines.as_slice(), block_start(lines.as_slice(), block_of(old, i))),
-        };
         let mut view = View::new(lines, r);
         view.scroll_to(top);
-        Page { target: copy(self.target.as_slice()), bytes: copy(self.bytes.as_slice()), columns: c, view, selected }
+        Page {
+            target: copy(self.target.as_slice()),
+            bytes: copy(self.bytes.as_slice()),
+            columns: c,
+            view,
+            links: ls,
+            selected: self.selected,
+        }
     }
 
     /// The page for `c` columns and `r` rows (`specs.fit`).
@@ -275,48 +355,53 @@ impl Page {
         }
     }
 
-    /// The first link line after the selected one, or from the top line (`specs.next_link`).
+    /// The link after the selected one, or the first from the top line (`specs.next_link`).
     fn next_link(&self) -> Option<usize>
         ensures { result ≡ specs.next_link self.now }
-        ensures link { (i : ℕ) → result ≡ Some i → anchor (get_or self.now.view.lines i gap).style ≡ true }
     {
-        let lines = self.view.lines();
-        let start = match self.selected {
-            Some(i) => i + 1,
-            None => self.view.top(),
-        };
-        let mut i = start;
-        while i < lines.len() {
-            if is_anchor(&lines[i]) {
-                return Some(i);
+        match self.selected {
+            Some(k) => {
+                if k < self.links.len() {
+                    Some(k + 1)
+                } else {
+                    None
+                }
             }
-            i += 1;
+            None => scan_next(self.view.lines(), self.view.top()),
         }
-        None
     }
 
-    /// The last link line before the selected one, or before the bottom of the view
+    /// The link before the selected one, or the last above the bottom of the view
     /// (`specs.prev_link`).
     fn prev_link(&self) -> Option<usize>
         ensures { result ≡ specs.prev_link self.now }
-        ensures link { (i : ℕ) → result ≡ Some i → anchor (get_or self.now.view.lines i gap).style ≡ true }
     {
-        let lines = self.view.lines();
-        let end = match self.selected {
-            Some(i) => i,
-            None => {
-                let bottom = self.view.top() + self.view.rows();
-                if bottom < lines.len() { bottom } else { lines.len() }
+        match self.selected {
+            Some(k) => {
+                if k == 0 {
+                    None
+                } else {
+                    Some(k - 1)
+                }
             }
-        };
-        let mut k = end;
-        while k > 0 {
-            k -= 1;
-            if k < lines.len() && is_anchor(&lines[k]) {
-                return Some(k);
+            None => {
+                let lines = self.view.lines();
+                let bottom = self.view.top() + self.view.rows();
+                let end = if bottom < lines.len() { bottom } else { lines.len() };
+                scan_prev(lines, end)
             }
         }
-        None
+    }
+
+    /// The target of link `k` (empty if the page has no link `k`).
+    fn link(&self, k: usize) -> Vec<u8>
+        ensures { result ≡ get_or self.now.links k [] }
+    {
+        if k < self.links.len() {
+            copy(self.links[k].as_slice())
+        } else {
+            Vec::new()
+        }
     }
 
     /// The target of line `i` (empty past the last line).
@@ -350,7 +435,7 @@ impl Page {
         requires { 1 ≤ self.old.view.rows }
         ensures {
             self.new ≡ record { target = self.old.target; bytes = self.old.bytes; columns = self.old.columns; view = specs.reveal self.old.view i;
-                                selected = self.old.selected }
+                                links = self.old.links; selected = self.old.selected }
         }
     {
         let top = self.view.top();
@@ -359,6 +444,20 @@ impl Page {
             self.view.scroll_to(i);
         } else if i - top >= rows {
             self.view.scroll_to(i - (rows - 1));
+        }
+    }
+
+    /// Scrolls as little as needed to show the first line of link `k` (`specs.reveal_link`).
+    fn reveal_link(&mut self, k: usize)
+        requires { 1 ≤ self.old.view.rows }
+        ensures {
+            self.new ≡ record { target = self.old.target; bytes = self.old.bytes; columns = self.old.columns;
+                                view = specs.reveal_link self.old.view k; links = self.old.links; selected = self.old.selected }
+        }
+    {
+        match line_of(self.view.lines(), k) {
+            None => {}
+            Some(i) => self.reveal(i),
         }
     }
 }
@@ -415,7 +514,7 @@ impl Browser {
             × (self.new.page.view.rows ≡ self.new.rows)
         }
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
-        ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
+        ensures chosen { specs.SelOk self.new.page.selected self.new.page.links }
     {
         self.facts();
         self.resize_apply(columns, rows);
@@ -464,7 +563,7 @@ impl Browser {
         }
         ensures size { (self.new.columns ≡ self.old.columns) × (self.new.rows ≡ self.old.rows) × (self.new.page.columns ≡ self.new.columns) }
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
-        ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
+        ensures chosen { specs.SelOk self.new.page.selected self.new.page.links }
         ensures on_screen { (self.new.px ≤ 1023) × (self.new.py ≤ 767) }
     {
         self.facts();
@@ -482,7 +581,8 @@ impl Browser {
         ensures sized { self.now.page.columns ≡ self.now.columns }
         ensures bounds { (3 ≤ self.now.columns) × (self.now.columns ≤ 126) × (1 ≤ self.now.rows) × (self.now.rows ≤ 44) }
         ensures in_range { self.now.page.view.top ≤ length self.now.page.view.lines - self.now.page.view.rows }
-        ensures chosen { specs.SelOk self.now.page.selected self.now.page.view.lines }
+        ensures linked { self.now.page.links ≡ doc.links (doc.parse self.now.page.bytes) }
+        ensures chosen { specs.SelOk self.now.page.selected self.now.page.links }
         ensures on_screen { (self.now.px ≤ 1023) × (self.now.py ≤ 767) }
     {
         self.page.facts();
@@ -559,15 +659,19 @@ impl Browser {
     }
 
     fn select(&mut self, found: Option<usize>) -> Vec<Effect>
-        requires { (i : ℕ) → found ≡ Some i → anchor (get_or self.old.page.view.lines i gap).style ≡ true }
         ensures { (self.new, result) ≡ specs.select self.old found }
     {
+        self.facts();
         match found {
             None => Vec::new(),
-            Some(i) => {
-                self.page.reveal(i);
-                self.page.selected = Some(i);
-                redraw()
+            Some(k) => {
+                if k < self.page.links.len() {
+                    self.page.reveal_link(k);
+                    self.page.selected = Some(k);
+                    redraw()
+                } else {
+                    Vec::new()
+                }
             }
         }
     }
@@ -588,8 +692,8 @@ impl Browser {
     {
         match self.page.selected {
             None => Vec::new(),
-            Some(i) => {
-                let t = self.page.link_target(i);
+            Some(k) => {
+                let t = self.page.link(k);
                 self.issue(t)
             }
         }
@@ -649,12 +753,16 @@ impl Browser {
         if self.px < VIEW_X || self.py < VIEW_Y {
             return redraw();
         }
-        match self.page.view.hit(self.px - VIEW_X, self.py - VIEW_Y) {
+        match self.page.view.link_at(self.px - VIEW_X, self.py - VIEW_Y) {
             None => redraw(),
-            Some(i) => {
-                let t = self.page.link_target(i);
-                self.page.selected = Some(i);
-                self.issue(t)
+            Some(k) => {
+                if k < self.page.links.len() {
+                    let t = self.page.link(k);
+                    self.page.selected = Some(k);
+                    self.issue(t)
+                } else {
+                    redraw()
+                }
             }
         }
     }
@@ -702,7 +810,7 @@ impl Browser {
         }
         ensures size { (self.new.columns ≡ self.old.columns) × (self.new.rows ≡ self.old.rows) × (self.new.page.columns ≡ self.new.columns) }
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
-        ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
+        ensures chosen { specs.SelOk self.new.page.selected self.new.page.links }
         ensures on_screen { (self.new.px ≤ 1023) × (self.new.py ≤ 767) }
     {
         self.facts();
@@ -768,11 +876,25 @@ impl Browser {
         &self.page.view
     }
 
-    /// The selected link line of the page shown.
+    /// The selected link of the page shown, by its number.
     pub fn selected(&self) -> Option<usize>
         ensures { result ≡ self.now.page.selected }
     {
         self.page.selected
+    }
+
+    /// The target of link `k` of the page shown (empty if it has no link `k`).
+    pub fn link(&self, k: usize) -> Vec<u8>
+        ensures { result ≡ get_or self.now.page.links k [] }
+    {
+        self.page.link(k)
+    }
+
+    /// How many links the page shown has.
+    pub fn link_count(&self) -> usize
+        ensures { result ≡ length self.now.page.links }
+    {
+        self.page.links.len()
     }
 
     /// Whether the address line is being edited, and what it holds.

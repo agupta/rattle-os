@@ -26,9 +26,9 @@ impl Browser {
                                                     // the answer for `asked`, shown as `shown`
     pub fn cancel(&mut self)                        // stop waiting for the pending target
     pub fn pending(&self) -> Option<&[u8]>
-    // readers: target, view (a doc::View), selected, editing, address, missing,
-    // line_target(i), line_chars(i) (code points), line_bytes(i) (the same in UTF-8),
-    // pointer, depth (the history's length)
+    // readers: target, view (a doc::View), selected (a link number), link(k) (its target),
+    // link_count, editing, address, missing, line_target(i) (a link line's target),
+    // line_chars(i) (code points), line_bytes(i) (the same in UTF-8), pointer, depth
 }
 pub fn window_columns(w: usize) -> usize           // (w - 16) / 8: the columns of a window w wide
 pub fn window_rows(h: usize) -> usize              // (h - 56) / 16: the rows of a window h high
@@ -41,14 +41,18 @@ impl MouseDecoder {
 ```
 
 - `Key(c)`: a byte from `term::Keymap`. While browsing: `j`/`k` scroll a line, `d`/`u` a page
-  (the browser's rows, 44 for `new`), `n`/`p` select the next/previous link line (from the selection, or from the view's
-  top / bottom when there is none) and scroll it into view, Enter (10) follows the selected link,
+  (the browser's rows, 44 for `new`), `n`/`p` select the next/previous link in document order
+  (wave 12: links are spans, doc's `links`, inline links and link lines alike, several to a line;
+  with none selected, the first link with a cell on the view's top line or below / the last above
+  its bottom) and scroll the link's first line into view, Enter (10) follows the selected link,
   `b` goes back, `g` opens the address line, `q` gives `[Quit]`; other bytes do nothing. While
   editing the address line: printable ASCII is appended (up to 120 bytes), Backspace (8) removes
   the last byte (or, on an empty line, stops editing), Enter loads the address (or, on an empty
   line, stops editing).
 - `Mouse(x, y, click)`: the pointer moved to `(x, y)` (kept on the screen); `click` is a fresh
-  press of the left button. A click on a link's text (doc's `View::hit`) selects and follows it.
+  press of the left button. A click on a cell of a link (doc's `View::link_at`) selects and
+  follows that link; the space between two words of a link, the prefix and the cells past the
+  text are no link.
 - Following a link or loading the address gives `[Load(target), Redraw]` and records `target` as
   pending. `Loaded(target, Some(bytes))` for the pending target shows `bytes` laid out at the
   browser's columns and rows and pushes the page shown before (with its scroll position and selection) on the
@@ -64,11 +68,12 @@ impl MouseDecoder {
   `set_rows`: the top line kept unless the view must move up); otherwise the page's bytes are laid
   out again at `c` columns, the new top line is the first line of the block (paragraph, heading,
   list item, …; doc's `block_of`, `block_start`) that held the old top line, scrolled back if that
-  is past the last screenful, and the selection, if any, moves to its block's first line if that
-  is a link line, else is dropped. Pages in the history keep the size they had and are fitted the
+  is past the last screenful; the selection (a link number, the links depending on the bytes only)
+  is kept. Pages in the history keep the size they had and are fitted the
   same way when `b` brings one back. Pages loaded are laid out at the browser's size.
 - The screen (`specs/Screen.antt`): a 24-pixel title bar with the target; doc's view of the page,
-  columns × rows cells from (8, 32) (126 × 44 for `new`); the selected link's row drawn again in the mark colours; a
+  columns × rows cells from (8, 32) (126 × 44 for `new`), the selected link's cells, exactly, in
+  the mark colours (doc's `draw_sel`); a
   24-pixel status line ("go: ADDRESS_" while editing, else "not found: TARGET" after a failed
   load, else "link: TARGET" with a link selected, else the keys); the pointer, a 6 × 10 box.
 - `MouseDecoder::feed` takes `/mouse` bytes (PS/2 3-byte packets): a byte without bit 3 where a
@@ -99,8 +104,10 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
 - `Browser::step`:
   - `value`: `(self.new, result) ≡ specs.step self.old input`: the code is the spec function.
   - `loads`: `Each (specs.Allowed self.old) (specs.loads result)`: every `Load` is of the target
-    of a link line of the page shown before the step (`IsLinkOf`), or of the address line while
-    it was being edited. From lemma `step-loads`.
+    of a link of the page shown before the step (`IsLinkOf p t`: `t` is `p.links[k]` for some
+    `k < length p.links`, and `p.links` is doc's `links` of the page's bytes by the `Page`
+    invariant `linked`: the targets of its inline links and link lines, whose cells carry link
+    mark `k + 1`), or of the address line while it was being edited. From lemma `step-loads`.
   - `loaded`: the answer for the pending target shows `specs.fresh_in self.old t bytes` (the
     bytes parsed and laid out at the browser's columns and rows; `specs.fresh t bytes` when they
     are 126 × 44) and pushes the page before on the history (lemma `step-loaded`).
@@ -114,9 +121,10 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
   - `shown`, `in_range`, `chosen`, `on_screen`: the page's lines are always
     `doc.layout p.columns (doc.parse bytes)`, and the page shown has the browser's columns and
     rows (`sized`), which are within 3..126 × 1..44 (`bounds`); `top ≤ length lines - rows`; the
-    selection is none or a link line (`specs.SelOk`); the pointer is on the screen. These are the
-    struct invariants of `Page` and `Browser` (`laid`, `in_range`, `chosen`, `sized`, `bounds`,
-    `on_screen`).
+    page's links are `doc.links (doc.parse bytes)` (`linked`, a clause of `facts`); the selection
+    is none or a link of the page (`specs.SelOk`: `k < length links`); the pointer is on the
+    screen. These are the struct invariants of `Page` and `Browser` (`laid`, `linked`,
+    `in_range`, `chosen`, `sized`, `bounds`, `on_screen`).
 - `Browser::resize` (`specs.resize`, `specs.fit`, `specs.relaid`; lemmas in `lemmas/Relay.antt`):
   - `value`: `self.new ≡ specs.resize self.old columns rows`.
   - `top` (`specs.TopKept`, lemma `fit-top`): if the columns are unchanged, the lines are the same
@@ -124,9 +132,8 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
     changed, either the new top line starts a block (`StartsBlock`) and is in the same block as
     the old top line (`block_of`), or the view is at its last screenful and that block is not
     past the old one.
-  - `selection` (`specs.SelKept`, lemma `fit-sel`): none stays none; if the columns are unchanged
-    the selection is the same; else a selection is either dropped or moved to a link line that
-    starts the block the old selection was in.
+  - `selection` (`specs.SelKept`, lemma `fit-sel`): the selection is unchanged (wave 12; it is a
+    link number, and the links depend on the bytes only).
   - `shown`, `in_range`, `chosen` and the struct invariants as for `step`.
 - `Browser::arrive` (additions in `specs/State.antt`: `arrive`, `cancel`): `value` against
   `specs.arrive`. `arrived`: if `asked` is the pending target, the page shown is
@@ -137,13 +144,15 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
   `result ≡ specs.start_at columns rows target bytes` (the clamped size). `window_columns`,
   `window_rows`: `specs.window_columns`, `specs.window_rows`. `columns`, `rows`: the fields.
 - `Browser::draw`: `size`, and `pixels`: every pixel of the surface is
-  `specs.screen_px self.now px py`, stated with doc's `view_px` and gfx's `fill_px`, `text_px`,
-  `blit_px`, and (wave 11) `chars_px` for the selected link's row, whose lines are code points. (On a 1024 × 768 surface that is the screen; on another size, the same picture
-  clipped.) `Browser::status`: `result ≡ specs.status_text self.now`.
+  `specs.screen_px self.now px py`, stated with doc's `view_sel_px` (the page with the selected
+  link's cells in the mark colours; wave 12, was `view_px` plus a mark layer redrawing the
+  selected link line) and gfx's `fill_px`, `text_px`, `blit_px`. (On a 1024 × 768 surface that is
+  the screen; on another size, the same picture clipped.) `Browser::status`: `result ≡
+  specs.status_text self.now` ("link: " and `links[k]` with link `k` selected).
 - `MouseDecoder::feed`: `state` and `event` against `specs.mouse_step`; `on_screen` for the
   events. `new`: `specs.pointer_start`.
-- The readers: each its field (`target`, `view`, `selected`, `editing`, `address`, `missing`,
-  `line_target`, `line_chars`, `pointer`, `depth`); `line_bytes` is
+- The readers: each its field (`target`, `view`, `selected`, `link`, `link_count`, `editing`,
+  `address`, `missing`, `line_target`, `line_chars`, `pointer`, `depth`); `line_bytes` is
   `specs.utf8_encode` of `line_chars`'s value (gfx's `utf8::encode`, wave 11).
 
 Mutation checks (each change built with `tools/rbuild build //browse`, which failed, then
@@ -167,6 +176,24 @@ Wave 11 (UTF-8): the selected line is drawn with `chars_px`/`draw_chars` (its pr
 code points now); `line_bytes` is restated as `utf8_encode` of the line (was the bytes themselves),
 and `line_chars` added. Mutation checks: the mark row drawn 8 pixels right (`draw_mark` fails);
 `line_chars` copying the text where the prefix goes (its value fails).
+
+Wave 12 (links are spans). The state changes: `Page` gains `links` (doc's `links` of its bytes);
+`selected` is a link number. Restated, with the reason (a link is a span of cells, several to a
+line, and a link line is one such span): `SelOk` (`k < length links`, was "a link line");
+`next_link`/`prev_link` (the next/previous link number, or the first/last link with a cell from
+the view's top / above its bottom: `scan_next`/`scan_prev` over `first_link`/`last_link` of the
+lines' cells); `select` (only a link the page has; the view shows the link's first line,
+`reveal_link`); `follow`, `on_hit`, `click` (the link under the pointer by doc's `link_at`, the
+target `links[k]`); `IsLinkOf` (over `links`, see `loads`); `relaid` keeps the selection;
+`SelKept` (strengthened to "unchanged", was "in the same block or dropped"); `Screen`'s
+`page_px` (with `view_sel_px`) and `selected_text`; the mark layer `mark_px`/`mark_at`/`mark_row`
+is gone (`screen_px` and `window_px` lost that layer; its picture is in `page_px`). Lemmas gone
+with what they were about: `hit-anchor`, `anchor-in`, `scan_*-anchor`, `relaid-sel`,
+`sel_at-ok`. Mutation checks, each built (`tools/rbuild build //browse:browse`), failing, then
+restored: a click accepting `k = length links` (`browser-impl-Browser-click`); `p` giving `k`
+instead of `k - 1` (`prev_link`); `first_in` stopping at the first cell with no link
+(`first_in`); a relayout dropping the selection (`relaid`); the page drawn with no selection
+(`draw_page`'s pixel proof); Enter loading link `k + 1` (`follow`).
 
 Restated in wave 9 (strengthened, or the same at 126 × 44): `loaded` and `arrived` now say
 `fresh_in self.old` (equal to the old `fresh` when the browser is 126 × 44, as `new` makes it);
@@ -249,7 +276,10 @@ the channel, `/fb` and `/disk` carry no functional contract.
 
 - `src/tests.rt` (`tools/rbuild test //browse:all`): following and going back, scrolling, the
   address line, clicks on and off links, QEMU's mouse packets with resync, clamping and overflow,
-  a few pixels of a drawing.
+  a few pixels of a drawing (the selected link's cells marked, the other link's not); a page with
+  three inline links on one line and a link line: `n`/`p` in document order, the status text,
+  Enter, clicks on a link's cells, on the space before it and on plain text, a bold link showing
+  its target.
 - `demo/`: `make test` (tests/all.sh, `browse`): a QEMU session over QMP
   (`demo/session.py feed`) that scrolls, selects links, follows one with Enter, moves the pointer
   onto a link and clicks it, goes back, types a `store:` address with a slip corrected by

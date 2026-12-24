@@ -17,19 +17,24 @@ from Rattle.gfx.specs.Decode use utf8_decode
 
 
 
+from Rattle.doc.specs.Inline use Ink, ink_start, inline, packs, cps, cell_cp, blank
+
 from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Style, Title, Subtitle, Body,
     Bullet, Code, Anchor, Gap
 
 -- ---- What a laid-out line is
 --
 -- A line has the style of the block it comes from, a prefix drawn before its text (a list item's
--- marker or indent), the text (code points, one per cell: each block's UTF-8 text decoded by gfx's
--- `utf8_decode`, so an ill-formed sequence is one U+FFFD), whether it continues a word (or a preformatted line) that the line
--- before it had to cut, and the target of the link it shows (empty for other blocks).
+-- marker or indent), its text as code points, the same text as cells (code point and mark, see
+-- `Inline.antt`: each block's UTF-8 text read through the inline mark-up and decoded by gfx's
+-- `utf8_decode`, so an ill-formed sequence is one U+FFFD), whether it continues a word (or a
+-- preformatted line) that the line before it had to cut, and the target of the old kind of link
+-- line (`=> TARGET LABEL`; empty for other blocks).
 pub record Line : Type 0 where
   pub style : Style
   pub prefix : List ℕ
   pub text : List ℕ
+  pub cells : List ℕ
   pub joined : Bool
   pub target : List ℕ
 
@@ -42,7 +47,7 @@ Each P (x ∷ rest) = P x × Each P rest
 -- the line before it.
 abbrev pub rejoin : ℕ → List Line → List ℕ
 rejoin sep [] = []
-rejoin sep (l ∷ rest) = cond l.joined [] [ sep ] ++ (l.text ++ rejoin sep rest)
+rejoin sep (l ∷ rest) = cond l.joined [] [ sep ] ++ (l.cells ++ rejoin sep rest)
 
 -- Words (or lines) each preceded by `sep`.
 abbrev pub spaced : ℕ → List (List ℕ) → List ℕ
@@ -51,11 +56,11 @@ spaced sep (w ∷ rest) = sep ∷ (w ++ spaced sep rest)
 
 -- ---- Words
 --
--- The words of a text are its maximal runs of code points other than space (32), tab (9) and
--- carriage return (13).
+-- The words of a text of cells are its maximal runs of cells whose code point is not space (32),
+-- tab (9) or carriage return (13).
 
 abbrev pub is_space : ℕ → Bool
-is_space b = eqb b 32 || eqb b 9 || eqb b 13
+is_space c = blank (cell_cp c)
 
 -- The word being read, if any, is finished.
 abbrev pub cut : List (List ℕ) × List ℕ → List (List ℕ) × List ℕ
@@ -76,15 +81,33 @@ abbrev pub shown : List ℕ → List ℕ → List ℕ
 shown t [] = t
 shown t (b ∷ rest) = b ∷ rest
 
--- The source of each block's lines: the words of its decoded text, or for a preformatted block its
--- decoded lines. Layout counts in code points: one code point is one cell.
-abbrev pub source : Block → List (List ℕ)
-source (Heading t) = words (utf8_decode t)
-source (Subheading t) = words (utf8_decode t)
-source (Para ls) = foldl add_words [] (map utf8_decode ls)
-source (Item t) = words (utf8_decode t)
-source (Pre ls) = map utf8_decode ls
-source (Link t x) = words (utf8_decode (shown t x))
+-- A paragraph's lines read as one text, each followed by a space.
+abbrev pub para_bytes : List (List ℕ) → List ℕ
+para_bytes [] = []
+para_bytes (l ∷ rest) = l ++ (32 ∷ para_bytes rest)
+
+-- A block read with the links ls of the blocks before it: a heading's, subheading's, item's or
+-- paragraph's text through the inline mark-up; a link line's label (or target) as the cells of
+-- one new link, with no mark-up; a preformatted block adds no link (its cells are its decoded
+-- lines, below).
+abbrev pub ink_of : List (List ℕ) → Block → Ink
+ink_of ls (Heading t) = inline ls t
+ink_of ls (Subheading t) = inline ls t
+ink_of ls (Para l) = inline ls (para_bytes l)
+ink_of ls (Item t) = inline ls t
+ink_of ls (Pre l) = ink_start ls
+ink_of ls (Link t x) = record (ink_start (ls ++ [ t ])) { out = packs (8 * (length ls + 1)) (utf8_decode (shown t x)) }
+
+-- The links after block b.
+abbrev pub block_links : List (List ℕ) → Block → List (List ℕ)
+block_links ls b = (ink_of ls b).links
+
+-- The source of each block's lines: the words of its cells, or for a preformatted block its
+-- decoded lines (code points are cells with no mark). Layout counts in cells: one code point is
+-- one cell, and mark-up takes none.
+abbrev pub source : List (List ℕ) → Block → List (List ℕ)
+source ls (Pre l) = map utf8_decode l
+source ls b = words (ink_of ls b).out
 
 -- What separates them when the block's lines are joined back: a newline for a preformatted block,
 -- a space otherwise.
@@ -145,54 +168,73 @@ wrap w ws = flush_line (foldl (wrap_step w) ([], []) ws)
 -- The segments of a block at width w: a preformatted block's decoded lines are each cut into
 -- pieces of w code points (an empty line stays one empty segment); other blocks' words are
 -- wrapped, a list item's two columns narrower for its marker.
-abbrev pub segs : ℕ → Block → List (List ℕ × Bool)
-segs w (Heading t) = wrap w (words (utf8_decode t))
-segs w (Subheading t) = wrap w (words (utf8_decode t))
-segs w (Para ls) = wrap w (foldl add_words [] (map utf8_decode ls))
-segs w (Item t) = wrap (w - 2) (words (utf8_decode t))
-segs w (Pre ls) = foldl (split_word w) [] (map utf8_decode ls)
-segs w (Link t x) = wrap w (words (utf8_decode (shown t x)))
+abbrev pub segs_of : ℕ → Block → List ℕ → List (List ℕ × Bool)
+segs_of w (Pre l) cells = foldl (split_word w) [] (map utf8_decode l)
+segs_of w (Item t) cells = wrap (w - 2) (words cells)
+segs_of w b cells = wrap w (words cells)
+
+abbrev pub segs : ℕ → List (List ℕ) → Block → List (List ℕ × Bool)
+segs w ls b = segs_of w b (ink_of ls b).out
 
 -- Segments become lines: the k-th of a block gets the block's first prefix if k is 0, else its
 -- next prefix.
 abbrev pub dress : Block → ℕ → List (List ℕ × Bool) → List Line
 dress b k [] = []
 dress b k (s ∷ rest) =
-    record { style = style_of b; prefix = cond (eqb k 0) (first_prefix b) (next_prefix b); text = s.0; joined = s.1;
-             target = target b }
+    record { style = style_of b; prefix = cond (eqb k 0) (first_prefix b) (next_prefix b); text = cps s.0; cells = s.0;
+             joined = s.1; target = target b }
     ∷ dress b (k + 1) rest
 
 -- The empty line that follows each block.
 abbrev pub gap : Line
-gap = record { style = Gap; prefix = []; text = []; joined = false; target = [] }
+gap = record { style = Gap; prefix = []; text = []; cells = []; joined = false; target = [] }
 
 -- The width that `layout` wraps at: the columns asked for, but at least 3 (a list item's marker
 -- and one character).
 abbrev pub width : ℕ → ℕ
 width columns = max columns 3
 
-abbrev pub block_lines : ℕ → Block → List Line
-block_lines columns b = dress b 0 (segs (width columns) b) ++ [ gap ]
+abbrev pub block_lines : ℕ → List (List ℕ) → Block → List Line
+block_lines columns ls b = dress b 0 (segs (width columns) ls b) ++ [ gap ]
+
+-- The blocks laid out, the links ls of earlier blocks before them.
+abbrev pub layout_from : ℕ → List (List ℕ) → List Block → List Line
+layout_from columns ls [] = []
+layout_from columns ls (b ∷ rest) = block_lines columns ls b ++ layout_from columns (block_links ls b) rest
 
 abbrev pub layout : ℕ → List Block → List Line
-layout columns [] = []
-layout columns (b ∷ rest) = block_lines columns b ++ layout columns rest
+layout columns d = layout_from columns [] d
+
+-- The targets of the links of the blocks, in order, after ls.
+abbrev pub links_from : List (List ℕ) → List Block → List (List ℕ)
+links_from ls [] = ls
+links_from ls (b ∷ rest) = links_from (block_links ls b) rest
+
+-- The targets of a document's links, in order: link k's cells have mark link k + 1.
+abbrev pub links : List Block → List (List ℕ)
+links d = links_from [] d
 
 -- ---- What the layout is proved to be
 --
--- The lines of one block are faithful to it: joined back, they are exactly the block's source words
--- (or lines), in order, each preceded by its separator, so nothing is lost, duplicated or
--- reordered; and each line has the block's style and link target.
-abbrev pub Faithful : Block → List Line → Type 0
-Faithful b body = (rejoin (sep b) body ≡ spaced (sep b) (source b))
-    × Each (λ l. (l.style ≡ style_of b) × (l.target ≡ target b)) body
+-- The lines of one block are faithful to it: their cells joined back are exactly the block's source
+-- words (or lines), in order, each preceded by its separator, so nothing is lost, duplicated or
+-- reordered (the separator is a cell with no mark); each line's text is its cells' code points; and
+-- each line has the block's style and link-line target. (The source is read with the links ls of
+-- the blocks before.)
+abbrev pub Faithful : List (List ℕ) → Block → List Line → Type 0
+Faithful ls b body = (rejoin (sep b) body ≡ spaced (sep b) (source ls b))
+    × Each (λ l. (l.style ≡ style_of b) × (l.target ≡ target b) × (l.text ≡ cps l.cells)) body
 
 -- The lines are, block after block, some lines faithful to the block and then the empty line.
-abbrev pub Blocks : List Block → List Line → Type 0
-Blocks [] lines = lines ≡ []
-Blocks (b ∷ rest) lines =
-    (body : List Line) × (more : List Line) × (lines ≡ body ++ (gap ∷ more)) × Faithful b body × Blocks rest more
+abbrev pub BlocksFrom : List (List ℕ) → List Block → List Line → Type 0
+BlocksFrom ls [] lines = lines ≡ []
+BlocksFrom ls (b ∷ rest) lines =
+    (body : List Line) × (more : List Line) × (lines ≡ body ++ (gap ∷ more)) × Faithful ls b body
+    × BlocksFrom (block_links ls b) rest more
 
--- A line fits in w columns (cells: code points), its prefix included.
+abbrev pub Blocks : List Block → List Line → Type 0
+Blocks d lines = BlocksFrom [] d lines
+
+-- A line fits in w columns (cells), its prefix included.
 abbrev pub Fits : ℕ → Line → Type 0
-Fits w l = length l.prefix + length l.text ≤ w
+Fits w l = length l.prefix + length l.cells ≤ w
