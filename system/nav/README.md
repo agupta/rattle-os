@@ -259,13 +259,24 @@ clauses still held and only the property clauses could catch it.
 | `requested` (`FromRequest`) | the spec says the connection is held after the step | fails: the proof does not fit |
 | `requested` (`FromRequest`) | the spec says the address is the one first asked | fails: the proof does not fit |
 | `done-url` | `fetch`'s `done` clears the address, in fetch's spec and code | fails, but on a `grind_qf` step limit. It may be fetch's own proofs failing, so this is **not a clean check** of `done-url` |
+| `fetch_step`, `shown` | every response marked secure (`show(.., true)` for `show(.., tls)`) | fails: the proof of `returns-clause-shown` (the mark is no longer the transport) |
+| `fetch_step`, `https` | the "Not authenticated" check removed (`if false`) | fails: `returns-clause-https` |
+| `fetch_step`, `error` | error pages marked secure | fails: `returns-clause-error` |
+| `begin`, `https` | an `https:` target answered at once with a page instead of a fetch | fails: `begin`'s `returns-clause-https` |
+| `begin`, `https` (via `start`) | the fetch given no anchors (`Vec::new()` for the session's) | fails: `start`'s `clause-started` |
+| `show`, `arrived` (the mark) | the mark not set on arrival | fails: `show`'s `clause-arrived` |
+| `is_https`, `no` | `is_https` answers false for `https:` | fails: `is_https`'s own clause |
 
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //nav:all`, 8 tests):
+- **The mark of a page on the history.** `marks` is kept by the code (`show` pushes, `input` pops
+  one for each page the browser's history lost) and checked by the unit tests and by
+  `tests/web.py` (back three times over an https page, a plain page and error pages). Only the
+  mark of the page just shown is proved (`shown`, `https`, `answered`, `error`).
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //nav:all`, 10 tests):
   - every normal and abnormal example of RFC 3986 section 5.4 (the fragment dropped);
   - bases with a port, with no path, `https:`, and bases that are not web addresses;
   - `has_scheme`, `classify`;
@@ -280,8 +291,11 @@ bug would be caught.
     fragment) and an `https:` one classified `Https`;
   - `store_hash`;
   - a session through a real `Stack`: a relative link followed by key, its fetch stepped with the
-    peer's outputs given by hand, the page shown under the resolved address; back; an `https:`
-    link; a fetch cancelled; an `about:` page.
+    peer's outputs given by hand, the page shown under the resolved address and marked not secure;
+    back (the marks); an `https:` link starts a `Secure` fetch (not on TLS before it starts); a
+    fetch cancelled; an `about:` page;
+  - the error page for each class of TLS alert (`tls_error_pages`);
+  - an `https:` load with no randomness fails as "TLS connection failed" and is not secure.
 - **QEMU** (`tests/web.py`; see `system/browse/README.md`): the program, by keyboard and mouse,
   against a site served by the test. Three HTML pages written for the test: one sent as
   `text/html; charset=UTF-8` (head with `style` and `script`, headings, a paragraph, a list,
@@ -290,9 +304,18 @@ bug would be caught.
   `<b>`, `<br/>`, `<h3>` starting with `- `, `<pre>` with a fence line, a table, an unquoted
   `href`) reached by following the relative link with the keyboard, and one with no
   `Content-Type` (sniffed). Each dump is compared pixel by pixel with a model whose HTML pages
-  come from `system/html/model/model.py`; the `https:` link shows the "not supported yet" page.
+  come from `system/html/model/model.py`; the `https:` link (to a name that does not exist) shows
+  "No such host". Then `https:` (TLS servers on the host, Python's `ssl`, certificates made by
+  openssl under two test roots that the program adds to its anchors from the disk store): a
+  `text/x-doc` page from a server with an RSA-2048 chain, a link on it redirecting to `http:`
+  (not secure), an `http:` address redirecting back to `https:` (secure), an HTML page from a
+  server with an ECDSA P-256 chain, then the RSA server under a name its certificate lacks, a
+  server with an expired leaf, and a chain to an untrusted root ("Certificate not accepted" each,
+  not secure, no request decrypted), and back three times. Every screen, including the title
+  bar's mark, is compared pixel by pixel; each TLS server's decrypted requests are checked.
 - **By hand**: `http://example.com/` loaded through QEMU's user networking (real DNS and HTTP)
-  shows its title as a heading and its paragraph, as `html`'s model gives them.
+  shows its title as a heading and its paragraph, as `html`'s model gives them. Real `https:`
+  sites: see `system/browse/README.md` ("Real https sites").
 
 ## What is not established
 
@@ -314,8 +337,20 @@ bug would be caught.
   theorem; `begin`'s `answered` clause states it under the premise `pending ≡ Some asked`.
 - **The composition with `fetch` and `stack`** (for example "the bytes are the peer's stream") is
   `fetch`'s own, under its assumptions: the caller gives every stack output to the fetch in order,
-  and the peer is honest. Nothing authenticates the server (plain HTTP), and DNS answers are not
-  authenticated (`system/fetch/README.md`).
+  and the peer is honest. For `http:` nothing authenticates the server, and DNS answers are not
+  authenticated (`system/fetch/README.md`). For `https:` the server is authenticated as `trust`
+  says (`SecureDone`), under the anchors the caller put in the session: the built-in roots and
+  whatever the store adds. Nothing checks revocation, Certificate Transparency or HSTS.
+- **TLS steps of the fetch** are described only by `shown`, `https`, `error`, `goes` and `trust`.
+  The clauses carried over from the `http:`-only session (`done`, `html`, `requested`, `failed`,
+  `kept`, `stack`) now hold only of plain steps (`PlainStep`): `fetch::Secure` exports no
+  description of the machine's step when TLS is involved (its `plain` clause is the only one that
+  ties it to `react`), so in particular **which bytes go to the stack during a TLS connection is
+  not stated** (the program's `/net` contract holds only of plain steps; the same as `fetch`'s
+  https demo). This is weaker than the old `stack` clause, which held of every step.
+- **The page of an `https:` response against its body** (that the page shown is `render` of the
+  decrypted body) is stated by `shown` (`shown_for c.fetch.url r` with `r` from `SecureDone`'s
+  `parse_http` of the decrypted stream), not by `html`, which is for plain steps only.
 - **Resolution, not done**: percent-encoding is not normalised; a fragment is dropped, not kept;
   `//host/path` keeps its dot segments; schemes are compared in lower case only (`HTTP://` is an
   unknown address); a target with spaces cannot be a link (doc's link lines end the target at a

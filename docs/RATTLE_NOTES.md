@@ -542,3 +542,16 @@ From `image` on the display:
 - TLS interop on the host without `s_server`: Python's `ssl` (`SSLContext(PROTOCOL_TLS_SERVER)`,
   `minimum_version = TLSv1_3`) records the decrypted requests, and `conn.unwrap()` sends
   close_notify (`tests/https.py`).
+- No `include_bytes!`, and `rattle_library` globs only `src/**`: data such as a CA bundle must be
+  generated into a committed `.rt` file (`system/roots/gen/roots.py` writes `[&[u8]; N]` of byte
+  string literals; 500 KB of `\xNN` literals checked without trouble).
+- A private field of another crate's struct can still be named in your specs
+  (`l.fetch.core.fetch`), and that crate's struct invariant arrives as
+  `known.ranges.<arg>-invariant.bound` in a function taking `&Secure`: a function with an
+  empty-ish body (`let _ = f.is_tls();`) whose `ensures` is a lemma about the invariant is a way
+  to get the invariant into a proof in the caller's crate.
+- When an exported spec cannot give a fact on every path (here: an https page is on TLS), a
+  runtime guard plus a proved lemma that the guard is dead on the paths the old clauses cover
+  keeps both the strong clause and the old ones.
+- Mutation output: grep the build log for `clause-NAME` to see which theorem failed; a mutation in
+  a callee often fails at the callee's own clause (`start`'s `started`), not the caller's.
