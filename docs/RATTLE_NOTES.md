@@ -647,3 +647,36 @@ From `image` on the display:
   and `OnlyAt`-style clauses follow from `at_set_same`, `at_set_other` and `length-set`.
 - `stack::Output` is not `Clone`: with several sessions on one stack, decide whose each output is
   (the desktop runs one fetch at a time) rather than copying it to every session.
+
+## Wave 8: names and edit (tips)
+
+- **`elim` on an expression does not generalize it:** `elim (lookup s.0 k) [ None ↦ ?a | … ]` leaves
+  goals that still mention `lookup s.0 k`. Write a helper lemma over a variable `(o : Option …)` with
+  one clause per constructor (`put_new-root None s k t = refl`) and apply it to the expression.
+  `bool-cases b : (b ≡ true) ⊎ (b ≡ false)` then `rw` with the branch's equation is the same trick
+  for `cond`.
+- **A type without a printable literal:** `(a, b)` in a lemma's statement needs a known type; take
+  the pair as one argument (`(b : List ℕ × ℕ)`) and use `b.0`, `b.1`.
+- **`rw` on a hypothesis:** `rw e at h` rewrites the type of `h`; use it when the goal is not yet
+  determined (e.g. an argument of `agrees-ext` given as `_`) or when the equation's left side is in
+  the hypothesis, not the goal.
+- **`n + 1` vs `suc n`:** a lemma whose clauses match on `suc` doesn't fire on `j + 1`; state
+  `let one : j + 1 ≡ suc j = omega in` and put it first in the `rw` list.
+- **Tests in a `#![total]` crate** need `#[partial]` on each `#[test]` (their `assert!`s may abort).
+- **Nested structs in a model:** a field whose type has a `Model` (`buffer: Buffer`) appears in the
+  outer model's lambda and ghost invariants as that model (`buffer.0`, `buffer.1`); the inner
+  struct's own invariant is not visible outside, so export what callers need as an `ensures`
+  (`Buffer::cursor` ensures `ok { specs.cursor_ok text result ≡ true }`).
+- **Keep an invariant across a `&mut self` method:** a private helper method on `&mut self` would
+  need the struct's invariant at entry; code that breaks it for a moment (edit the buffer, then
+  move the view) belongs inline in the one public method, or in free functions on fields.
+- **Pixel loops:** `Rattle.gfx.specs.Lemmas.Grid`'s `render-step` is generic in the cell function,
+  so any cell grid drawn with `draw_glyph` reuses it: copy gfx's `drawn` and `loop-r`/`loop-c`
+  invariants with your own `cellf` (see `system/edit/proofs/Draw.antt`); `agrees-ext` closes a row.
+- **Contracts with `io`:** `io.old`/`io.new` can be named only inside an `ensures io { … }` clause;
+  to state something else about the calls (the disk they lead to), add it to that clause with `×`.
+  Other clauses go in the proof's `plain` record (`record { plain = record { state = … }; io = … }`).
+- **A store check that pins the state:** after a command whose contract says the store is `s` or
+  `next_state s c`, reading the store back (`get(hash) == Some(text)`, `root() == Some(h)`) pins it to
+  `next_state s c` in both cases, since `put` of a held object and `set_root` to the current root
+  change nothing. That's how `system/edit/demo`'s `save` proves which store a successful save left.

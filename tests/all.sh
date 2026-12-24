@@ -112,6 +112,8 @@ TIMEOUT=240 QARGS="-qmp unix:build/desk.qmp,server=on,wait=off" \
     FEED="python3 system/desk/demo/session.py feed build/desk.log build/desk.qmp build/desk" \
     t desk 0 'display: 1024x768x32 at;desk: ready;desk: bye' build/desk.elf
 python3 system/desk/demo/session.py check build/desk.log build/desk || r=1
+# the editor (system/edit/demo): three boots on one disk, a save, a reload, a torn save (tests/editdemo.sh)
+sh tests/editdemo.sh || r=1
 # a move right 10 and down 5 (PS/2 counts up as positive), a left press, a release
 QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
