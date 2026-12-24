@@ -119,6 +119,10 @@ instead of the echo (`apps-term_key`); the bar's text one row lower; `stack_turn
 frame; `fetch_turn` adding an empty frame; `send_frames` skipping every other frame; the
 User-Agent value changed (`fetch`'s `machine-user_agent`); `Screen::draw`'s cursor a row higher;
 `draw_window`'s status line a row lower; `run_command_shown` answering `Some(5)` for a full disk.
+Wave 8 (`tools/rbuild run //desktop:desktop.dev`, each reported unproved goals, then restored): a
+resized terminal not fed its transcript; columns and rows swapped on a resize; the transcript cut
+one byte too many; a browser told `h × w`; `Apps::remove` keeping the entry; `page_title` taking a
+one-byte first line for empty.
 
 ## What is only tested
 

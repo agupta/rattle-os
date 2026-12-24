@@ -123,7 +123,11 @@ translated past the border; a press on a title bar not starting a drag; Alt-Tab 
 `e0` prefix; `clamp_y` (code and spec) keeping any `y` (the `fit` invariant fails); the old pointer
 box left out of `changed`; the old window's rectangle pushed twice instead of the new one's; a focus
 change treated as no change; one index fewer compared; `repaint` patching nothing; `patch` copying
-half of each rectangle; `snapshot` not copying the title.
+half of each rectangle; `snapshot` not copying the title. Wave 8 (`tools/rbuild run //desk:desk.dev`, each
+reported unproved goals, then restored): a close press giving `Clicked`; a close press keeping the
+window, or removing the bottom one; the close button one pixel right; the grip one row short; the
+label cut at `(w - 20) / 8`; a restore asking for `h × w`; a maximize forgetting its restore
+rectangle; `fit_w`'s minimum 59; `retitle` clearing the title.
 
 ### Restated in wave 8 (close button, resize, maximize)
 
