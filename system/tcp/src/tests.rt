@@ -5,7 +5,7 @@
 //! `struct` and RFC 1071 section 4.1's folding, over the pseudo-header of RFC 9293 section 3.1),
 //! not by this crate. Addresses are QEMU user networking's: guest 10.0.2.15, gateway 10.0.2.2.
 
-use crate::conn::step;
+use crate::conn::{reset_for, reset_reply, step};
 use crate::{header, Conn, Event, Segment, State, TcpHeader};
 
 const GUEST: [u8; 4] = [10, 0, 2, 15];
@@ -882,4 +882,61 @@ fn rtt_estimate() {
         assert!(a.tcb.srtt == want_srtt[k] && a.tcb.rttvar == want_var[k] && a.tcb.rto == want_rto[k]);
         k += 1;
     }
+}
+
+/// RFC 9293 3.10.7.1: the reset answering a segment for no connection.
+#[test]
+#[partial]
+fn reset_closed() {
+    // A SYN with 3 bytes of data, no ACK: <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>, SEG.LEN = 4,
+    // wrapping mod 2^32.
+    let syn = TcpHeader { src_port: 40000, dst_port: 81, seq: 0xfffffffe, ack: 77, flags: 0x02, window: 8192 };
+    let data: [u8; 3] = [1, 2, 3];
+    match reset_reply(&syn, &data) {
+        Some(r) => assert!(r.src_port == 81 && r.dst_port == 40000 && r.seq == 0 && r.ack == 2 && r.flags == 20 && r.window == 0),
+        None => assert!(false),
+    }
+    // An ACK: <SEQ=SEG.ACK><CTL=RST>.
+    let ack = TcpHeader { src_port: 40000, dst_port: 81, seq: 5, ack: 0x1234, flags: 0x10, window: 8192 };
+    match reset_reply(&ack, &[]) {
+        Some(r) => assert!(r.seq == 0x1234 && r.ack == 0 && r.flags == 4),
+        None => assert!(false),
+    }
+    // A reset is never answered.
+    let rst = TcpHeader { src_port: 40000, dst_port: 81, seq: 5, ack: 0x1234, flags: 0x14, window: 0 };
+    assert!(reset_reply(&rst, &[]).is_none());
+    // A connection that is over answers as CLOSED.
+    let mut c = Conn::new(81, 40000, 9);
+    c.tcb.state = State::Ended;
+    assert!(reset_for(&c.tcb, &ack, &[]).is_some());
+}
+
+/// RFC 9293 3.10.7.2, 3.10.7.3: LISTEN resets any ACK; SYN-SENT an ACK not of our SYN.
+#[test]
+#[partial]
+fn reset_listen_synsent() {
+    let mut l = Conn::new(80, 0, 1000);
+    let mut out = Vec::new();
+    let _ = step(&mut l, Event::Listen, &mut out);
+    let ack = TcpHeader { src_port: 40000, dst_port: 80, seq: 5, ack: 0x777, flags: 0x10, window: 8192 };
+    match reset_for(&l.tcb, &ack, &[]) {
+        Some(r) => assert!(r.seq == 0x777 && r.flags == 4 && r.dst_port == 40000),
+        None => assert!(false),
+    }
+    let syn = TcpHeader { src_port: 40000, dst_port: 80, seq: 5, ack: 0, flags: 0x02, window: 8192 };
+    assert!(reset_for(&l.tcb, &syn, &[]).is_none());
+    let mut a = Conn::new(49152, 80, 1000);
+    let _ = step(&mut a, Event::Open, &mut out);
+    let bad = TcpHeader { src_port: 80, dst_port: 49152, seq: 5, ack: 999, flags: 0x12, window: 8192 };
+    match reset_for(&a.tcb, &bad, &[]) {
+        Some(r) => assert!(r.seq == 999 && r.flags == 4),
+        None => assert!(false),
+    }
+    let good = TcpHeader { src_port: 80, dst_port: 49152, seq: 5, ack: 1001, flags: 0x12, window: 8192 };
+    assert!(reset_for(&a.tcb, &good, &[]).is_none());
+    // Established: no reset from `reset_for`.
+    let mut b = Conn::new(80, 0, 5000);
+    let mut c = Conn::new(49152, 80, 1000);
+    establish(&mut c, &mut b);
+    assert!(reset_for(&c.tcb, &ack, &[]).is_none());
 }
