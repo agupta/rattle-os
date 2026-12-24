@@ -39,6 +39,7 @@ pub fn content_type(headers: &[Header]) -> Vec<u8>   // the first Content-Type v
 pub fn is_html(ct: &[u8], body: &[u8]) -> bool
 pub fn render(ct: &[u8], body: &[u8], url: &[u8]) -> Vec<u8>
 pub fn shown_for(url: &[u8], r: &HttpResponse) -> Vec<u8>
+pub fn title_for(ct: &[u8], body: &[u8], url: &[u8]) -> Vec<u8>   // an HTML page's title (wave 13)
 
 pub struct Session { pub browser: Browser, pub load: Option<Loading>, pub params: Params,
                      pub anchors: Vec<Vec<u8>>, pub now: u64, pub entropy: Vec<[u8; 32]>,
@@ -67,6 +68,10 @@ impl Session {
   Dot segments are removed (section 5.2.4) from the path, not from the query. Against any other
   base (`about:`, `store:`) a target without a scheme is left as it is, and loads as an unknown
   address.
+- **`title_for(ct, body, url)`** (wave 13): the title for a window showing that response: for
+  HTML (as `render` decides, a `.doc` path first) `html::page_title(body)`, the first `title`
+  element's text with white space collapsed; otherwise empty. Proved equal to `specs.title_for`.
+  The desktop does not call it yet (it titles a window by the page's first line).
 - **`render(ct, body, url)`**:
   - the body as it is, if the media type of `ct` (before `;`, blanks dropped, lower case) is
     `text/x-doc`, or if the URL's path (before `?` and `#`) ends in `.doc`;

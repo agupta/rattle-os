@@ -1,8 +1,9 @@
 # html: HTML to documents
 
 A reader's view of web pages. `html` turns the bytes of a page into a `doc::Document`: headings,
-paragraphs, list items, preformatted text, link lines, and inline styles and links. It is not a browser engine. It has no
-CSS, no scripts, no images and no forms. A pure crate with no `unsafe` and no axioms, `#![total]`.
+paragraphs, list items, preformatted text, link lines, inline styles and links, and block elements
+(quotes, numbered and nested lists, definition lists, tables as rows, rules, images as their alt
+text). It is not a browser engine. It has no CSS, no scripts, no image loading and no forms. A pure crate with no `unsafe` and no axioms, `#![total]`.
 
 ## API
 
@@ -12,6 +13,8 @@ pub fn decode(text: &[u8]) -> Vec<u8>            // character references; ≡ sp
 pub fn ascii(text: &[u8]) -> Vec<u8>             // UTF-8 to ASCII; ≡ specs.ascii
 pub fn to_document(toks: &[Token], base: &[u8]) -> Document   // value, normal, links, text, targets, order
 pub fn page(html: &[u8], base: &[u8]) -> Document             // to_document(&tokenize(html), base)
+pub fn title(toks: &[Token]) -> Vec<u8>                       // ≡ specs.title_of toks
+pub fn page_title(html: &[u8]) -> Vec<u8>                     // title(&tokenize(html))
 pub fn resolve_url(base: &[u8], r: &[u8]) -> Vec<u8>          // RFC 3986 §5.2; ≡ specs.resolve_url
 pub fn link_target(base: &[u8], href: &[u8]) -> Vec<u8>       // ≡ specs.link_target
 pub fn parts / recompose / remove_dots / transform           // the steps of RFC 3986 §5.2
@@ -76,16 +79,39 @@ other character, and any malformed or cut-off sequence, becomes `?`.
   target has no space and no `]` and no page byte can end it; the label's mark-up bytes are
   escaped. An `a` without `href` is ignored. A new `<a>` closes an open one.
 - Text in `head` is not shown, except in `title`. `head` ends at `</head>` or `<body>`.
+- Block elements (wave 13, part 4). The builder runs beside a block context (`Ctx`): depth in
+  `template`/`noscript`, depth in `blockquote`, the open lists, the *lead* (bytes of the
+  builder's own waiting for the current block's first text that is not all white space; they are
+  written with no style or link mark in front, so a style or link starts after them) and whether
+  the table row has a cell.
+  - `hr`: a block of its own holding twelve U+2500 (a rule line).
+  - `template`, `noscript`: everything inside is dropped (text and tags; nested ones counted);
+    an `<a>` inside only ends a link that was open.
+  - `blockquote`: a new block; each block inside is led by `> ` per level (at most 16).
+  - `ul`, `ol`: a new block and a list. `li` in a top-level `ul` (or in no list) is doc's item
+    (`- `); in an `ol` a paragraph led by its number and `. `, counted from `start` (one or
+    more digits, the value stopping at 1114112; else 1), one up per item; in a deeper list the
+    lead starts with two no-break spaces (U+00A0) per level past the first (at most 16), and a
+    deeper `ul` item is a paragraph led by `- `.
+  - `dt`: a new block in bold (closed at `</dt>`); `dd`: a new block led by four no-break spaces
+    and a space.
+  - Tables: `tr` starts a new block (one line per row; its start and end tags end the block);
+    `td`, `th` do not: a cell after the row's first is preceded by ` | `; `th` is bold until
+    `</th>` (or the block's end). `table`, `caption`, `thead`, `tbody`, `tfoot` end the block.
+  - `img`: if its `alt` has a byte other than white space, the text `[image: ALT]` where it
+    stands (inline; inside a link it is the link's text). Its `src` is not loaded and is no link.
+- `title`: `title(toks)` is the text of the first `title` element, white space collapsed (empty if
+  none). The document still shows it as its first heading, as before.
 
 ### Dropped
 
-CSS and `style` attributes; scripts; images (and their `alt` text); `table` layout (each cell is a
-paragraph); forms and their controls (any text inside them shows as text); `iframe`/`object`
+CSS and `style` attributes; scripts; image loading (`img` shows only its alt text); table layout
+(column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
+`type`, `li`'s `value`; forms and their controls (any text inside them shows as text); `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
 unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); character encodings
 other than UTF-8 and `<meta charset>`; named references outside the table, references without `;`,
-and the Windows-1252 mapping of `&#128;`–`&#159;`; `<base href>`; `<noscript>` (shown); the
-`hidden` attribute; `textarea`/`title` RCDATA (markup inside `<title>` is parsed as tags);
+and the Windows-1252 mapping of `&#128;`–`&#159;`; `<base href>`; the `hidden` attribute; `textarea`/`title` RCDATA (markup inside `<title>` is parsed as tags);
 resolution of internationalised host names.
 
 ## What is proved
@@ -129,7 +155,28 @@ The build checks all of this (`tools/rbuild build //html/...`).
     `visible` reads text as `bytes` (each `% 256`), which changes nothing for the tokenizer's
     tokens (bytes already) and lets the proof treat the builder's marks (from 256) apart.
     A "word" is a maximal run of bytes other than tab, LF, FF, CR and space (`hwords`).
-    So nothing is invented, dropped or reordered. Lemma `document-text`, `lemmas/Text.antt`.
+    So nothing is invented, dropped or reordered. Lemma `document-text`.
+    **Restated in wave 13 part 4** (the statement `doc_words result ≡ hwords (visible toks)` is
+    the same; `visible` changed): `visible` now folds `vstep` over a record `VS` (head, title,
+    the bytes, and the same block context `Ctx` as the builder). Old tags are read by the old
+    `vis_step`; besides, its bytes hold exactly what the builder adds: the lead (`qlead`: `> `
+    per quote level; `li_mark`: indentation, `- ` or `N. `; `dd_mark`) in front of a block's
+    first shown text that is not all white space, `rule` for `hr`, `bar` (` | `) before every
+    cell after a row's first, `img_label` for an image with alt text, a space for each new
+    block of the new tags; and text and tags inside `template`/`noscript` add nothing. The
+    reason: the document now has words the page's text does not have, and the theorem says
+    which.
+
+  All five are proved, since part 4, by `lemmas/Blocks.antt`: one invariant `Inv base d p v`
+  (the tokens `d` read so far; `AllOk`: links, `Good`, spans and targets; `TextOk` against the
+  visible text so far; the same context) kept by every token (`inv-tok`, `inv-fold`). Each
+  block element is a composition of steps proved once (`inv-newblk`, `inv-block`, `inv-say`,
+  `inv-bold`, `inv-cell`, `inv-img`; `raw-*` for the lead's bytes written with no marks, through
+  the automaton's `calm-byte`), and the tags of before go through the old lemmas
+  (`old-start-all`, `on-start-text`, …). The `links` clause is word for word as before; nav
+  imports the theorems from `Lemmas.Blocks` now.
+- `title`: `result ≡ specs.title_of toks` (a three-state fold: before, inside, after the first
+  `title` element; then `collapse`).
 
   How (wave 13): the builder's words hold items, bytes below 256 and marks (256 `*`, 257 `_`,
   258 `` ` ``, 259 `]`, 260 `[`, 261 the space after a target, 512 + b a target byte), and
@@ -145,14 +192,18 @@ The build checks all of this (`tools/rbuild build //html/...`).
 
 ## Only tested
 
-`src/tests.rt` and `src/pages.rt` (43 tests, `tools/rbuild test //html:all`).
+`src/tests.rt` and `src/pages.rt` (45 tests, `tools/rbuild test //html:all`).
 
 - All 42 normal and abnormal examples of RFC 3986 §5.4.
 - Eight pages written for the tests (`model/pages/`: an example.com-shaped page, nested lists
   and references, tag soup, a table with a form, `pre`, UTF-8, tokenizer edge cases, and
   `inline.html`: every inline style, nesting, overlapping and unclosed tags, glued and spaced
   styles, mark-up bytes in text, links with `]` and spaces in the href, back-to-back and nested
-  links, a link over a `<br>` and into the next paragraph, links with no text, links in `pre`).
+  links, a link over a `<br>` and into the next paragraph, links with no text, links in `pre`; and `blocks.html`: rules, `template`/`noscript` in head and
+  body (with a link across them), nested quotes with styles, links and a rule, `ol` with
+  `start` (valid, invalid, 0), lists nested three deep, a stray `li`, `dl`, a table with a
+  caption, `th`, empty and blank cells and a link, a quoted list and table, images with and
+  without alt text and inside a link).
   The test checks that `doc::print(&page(…))` equals the output of `model/model.py`, an
   independent model on Python's `html.parser` and `urljoin`. `model/gen_tests.py` regenerates
   `src/pages.rt`.
@@ -160,6 +211,7 @@ The build checks all of this (`tools/rbuild build //html/...`).
   uses the RFC's answer: `urljoin` keeps the dot segments of a reference with a scheme
   (`https://x.org/a/../b`), and RFC 3986 §5.2.2 removes them.
 - `inline_styles`, `inline_links`, `link_across_blocks`: printed text and `doc::links` order.
+- `blocks_small`: titles, `ol start`, `hr`, a quote, a table with unclosed `th`, a template, an image.
 
 The model avoids the places where `html.parser` differs from this crate by design: references
 without `;`, names outside the table, C1 numeric references, unfinished markup at the end of
@@ -180,5 +232,12 @@ the input.
 - That a link span's label is the link's text (it is in the tests); `order` speaks of targets.
   Link lines of links with no shown text come after their block, so they may come after spans
   of later links in doc's numbering; `order` covers spans only.
+- That the lead, numbers, bars and labels land where the README says (in front of the right
+  block, the right number): the text theorem says which bytes the visible text holds, in order,
+  and that the document shows exactly those words; that they match the HTML's meaning is only
+  tested. Likewise `th`/`dt` bold.
+- That the page's title is shown anywhere but in the document's first heading: `nav::title_for`
+  gives it, but the desktop still titles a browser window by the page's first line (which, for a
+  page whose `title` comes first, is that heading).
 - That the styles shown are those of the page's tags (tested only; the theorems say mark-up adds
   and drops no word and that spans come from hrefs in order).

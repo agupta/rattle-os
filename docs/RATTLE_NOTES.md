@@ -1055,3 +1055,24 @@ From `image` on the display:
   std's `ap`; the error is "applied to an argument but has type …". Do not name variables `ap`.
 - **A variable named `d` in a generated case split** clashes with an outer `d` (the tokens read
   so far): pick binder names that no caller uses (`cd`).
+
+## Wave 13 part 4 (`htmlblocks`: block elements in html)
+
+- **Extend a proved state machine with a second component instead of new fields.** The block
+  context went into a separate struct beside the builder (`(Builder, Ctx)`, specs over
+  `Builder × Ctx`), not into `Builder`. The old step functions (`on_start`, `flush`, …) and all
+  their lemmas stayed untouched; the new dispatcher is `(on_start p.0 n attrs, after_old n
+  p.1)`, whose projections compute. New fields would have needed `ensures keeps` clauses on every
+  method, since `(cond c (record s {…}) …).f` does not compute.
+- **One invariant, primitive step lemmas, then compositions.** `Inv base d p v` = links/normal/
+  spans (`AllOk`) × words (`TextOk` against the visible text) × same context. Prove it once per
+  primitive (new block, text, bold, cell, raw bytes) and each element is a one-line composition;
+  the default tactic proved all the code (`new_start`, `Ctx::li` with `pop`/`push`) with no
+  answers.
+- **A cond on a field that both machines share:** prove the lemma by clauses on a `Bool`
+  argument (`cell-at b`), then `subst (λ b. Inv … (cond b …)) e` to move it to the real field.
+  `rw (e, e')` there left `cond true …` terms that took over 200000 steps to compare.
+- **`rw e` on a goal also rewrites the result type of a lemma you pass**: give such a lemma's
+  result through `rw e at x` (`span-move` with `s.pre` in its type).
+- **Write the implicit `_` state arguments of a composed lemma yourself** (`inv-block base d
+  (say (block p) rule) (vtext (vblock v) rule) …`): records with many fields are not inferred.
