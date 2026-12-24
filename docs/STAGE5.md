@@ -609,3 +609,60 @@ The store is content-addressed: objects have hashes, not names. People need name
   measure `tests/fetch.py` / stack lossy times before and after.
 - Budget: the nucleus stays at or under 1,500 lines (`cat nucleus/* | wc -l`, now 1,374).
 - You own `nucleus/` and the nucleus tests in `tests/`. No `system/` changes.
+
+# Stage 5, wave 10 interfaces
+
+## apps: files and the editor on the desktop (crates `system/desktop`, `system/image`, `system/edit`, `system/names`, branch `apps`)
+
+- The editor is a desktop window (F3, or `edit NAME` in a terminal): `edit::Editor` as a
+  program in `Apps` (step, draw at the window's size, `Resized`), its `Save` performed by the
+  main thread through the shell's store in the order text, directory, root (the demo's `save`
+  and its `saved` clause, moved to a library module so the demo and the desktop share it).
+- A files window (F4): the root directory's names, sorted, with sizes; arrows select, Enter
+  opens in the editor (or the browser for a `.doc`/`.html` name via a `store:`/`file:NAME`
+  address), Delete unbinds (new root; the object stays, so old roots stay valid). Pure program
+  with a pixel-level `draw` contract like the others.
+- Shell commands over names in `image`: `ls`, `cat NAME`, `save NAME` (binds the last `put`
+  hash) or the shape that fits the shell's grammar best, each with its per-command I/O contract
+  like the existing commands.
+- Join the save chain: prove as one theorem what the edit README assembles in prose (after a
+  successful save, the next boot's root is the new directory; after a crash at any point, it is
+  the old or the new and the old text still opens). If `length d ≡ size` must be carried
+  between commands, carry it.
+- `tests/desktop.py` extended with its pixel model: create, save, list, reopen after reboot.
+- You own `desktop`, `image`, `imagelib`, `edit`, `names` (strengthen only).
+
+## flate + png: compressed pages and pictures (crates `system/flate`, `system/png`, branch `png`)
+
+- `system/flate` (pure, `#![total]`): DEFLATE decompression (RFC 1951: stored, fixed and dynamic
+  Huffman blocks), zlib (RFC 1950, Adler-32 checked) and gzip (RFC 1952, CRC-32 checked)
+  containers. Spec: a relational or functional definition of the format (`Encodes bits data`),
+  theorem: `inflate b ≡ Some d` exactly when `b` is a valid stream of `d` (soundness at least;
+  completeness and uniqueness of the decoding if reachable); output limit as a parameter (no
+  decompression bombs: stops at the limit with an error, proved); never reads out of bounds;
+  total. Tests: vectors made with Python's zlib at all levels, corrupted streams refused.
+- `system/png` (pure, `#![total]`, depends on `//flate`, `//gfx`): PNG decoding (chunks with
+  CRC, IHDR/PLTE/IDAT/IEND/tRNS, colour types 0, 2, 3, 4, 6 at 8 bits (16 and <8 bit depths if
+  cheap), the five filters, no interlace needed at first) to a `gfx::Surface` or pixel array,
+  alpha blended over a given background. Spec for filters and pixel unpacking; proved: decoded
+  pixels equal the spec's for a well-formed file; size limits enforced; malformed input gives
+  `None`, never a panic. Tests against images generated on the host (Python) incl. each filter.
+- A small demo binary showing a PNG from the disk on `/fb` with a QEMU screendump test.
+- New crates only; additions elsewhere. Wiring into `fetch` (Content-Encoding: gzip) and the
+  browser (images in pages) is the next wave: keep the APIs slice-in, value-out.
+
+## rig: tests that don't collide (`tests/`, `Makefile`, `docs/AGENT_RULES.md`, branch `rig`)
+
+Several worktrees run QEMU tests on one small machine; they collide on fixed host ports
+(8091, 8092, …: "Address already in use") and overlap in memory. Fix in the test rigs only:
+- One machine-wide lock: every QEMU started by `tests/run.sh` and by the Python rigs runs under
+  `flock` on one lock file outside the worktrees (e.g. `/tmp/rattle-os-qemu.lock`), so runs from
+  different worktrees queue instead of overlapping. Timeouts must count from when the lock is
+  held, not from when it was asked for.
+- Ports: each rig asks the OS for free ports (bind to port 0) and passes them to QEMU's
+  hostfwd/guestfwd and to the guest (if a guest program has a port compiled in, say so; a
+  rig-side relay on a free port is fine).
+- `make test` twice at once from two worktrees must pass both; show it.
+- Update `docs/AGENT_RULES.md`: the lock replaces "check pgrep first".
+- You own `tests/`, `Makefile`, the rig scripts under `system/*/demo/*.py|*.sh`; no `.rt`/`.antt`
+  changes, no nucleus changes.
