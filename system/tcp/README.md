@@ -37,6 +37,11 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - The caller writes each segment with `write` and feeds parsed segments back as `Event::Segment`.
     `Tick` is the clock: the retransmission timer and 2MSL count in ticks (the stack's demo
     ticks every 200 ms).
+- `reset_reply(h: &TcpHeader, p: &[u8]) -> Option<TcpHeader>`: the reset RFC 9293 sends (3.10.7.1,
+  CLOSED) in answer to segment `h` with data `p` when there is no connection for it, to be sent
+  with no data. `reset_for(t: &Tcb, h, p) -> Option<TcpHeader>`: the reset a connection owes the
+  segment (as CLOSED when it is `Closed` or `Ended`; LISTEN and SYN-SENT, below). Both return
+  `None` for a segment that carries RST. The stack calls them; `step` never sends a reset.
 - `State` has the RFC 9293 states, plus `Ended` for a connection that was reset, abandoned or fully
   closed. `Tcb` holds the variables:
   - `una`, our SND.UNA;
@@ -46,7 +51,10 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
   - `wnd`, the peer's window;
   - `timer`: the retransmission timer, or the 2MSL timer in TIME-WAIT, in ticks (0 = off);
   - `rto`, the retransmission timeout in ticks (5 to 300);
-  - `dupacks`, duplicate ACKs in a row (0 to 3).
+  - `dupacks`, duplicate ACKs in a row (0 to 3; 3 is fast recovery);
+  - `cwnd` and `ssthresh`, the congestion window and slow-start threshold in bytes (RFC 5681);
+  - `srtt` (in eighths of a tick), `rttvar` (in quarters), `measured`, and the running
+    measurement `rtt_on`, `rtt_seq`, `rtt_ticks` (RFC 6298).
 
   `Conn.buf` is the send buffer: the data not yet acknowledged, from SND.UNA on. `Conn.rq` is the
   reassembly queue: up to 32 received segments that start after RCV.NXT, in arrival order.
@@ -57,8 +65,8 @@ tools/rbuild test //tcp:all               # header vectors and the lossy-channel
 |---|---|
 | `specs/Header.antt` | The byte layout of a segment, the pseudo-header (`tcp_pseudo`) and the spec parser `tcp_parse` and writer `tcp_write`. |
 | `specs/Seq.antt` | `seq_add` and `seq_diff` over ℕ, and `SeqLt` and `InWindow` as "there is a d with ...". |
-| `specs/Conn.antt` | The machine's transition function `step : Tcb → List ℕ → Event → Tcb × List ℕ × List Segment × List ℕ` (new TCB, new send buffer, segments sent, bytes delivered), and the connection's step `conn_step : Conn → Event → Run` around it: the machine's step, the event's segment queued if it is ahead (`enqueue`), the queue drained into the stream (`drain`), the machine's segments re-acknowledging the final RCV.NXT (`reacks`), the fast retransmit (`fast_rtx`), new segments up to the peer's window (`push_all`), and the timers (`arm`). The code mirrors it function for function. |
-| `specs/Props.antt` | What the theorems say, written to be read on their own: `RecvInv`, `ConnRecvInv`, `SendInv`, `Honest`, `WellFormed` and `AckForward`. |
+| `specs/Conn.antt` | The machine's transition function `step : Tcb → List ℕ → Event → Tcb × List ℕ × List Segment × List ℕ` (new TCB, new send buffer, segments sent, bytes delivered), and the connection's step `conn_step : Conn → Event → Run` around it: the congestion window's reaction to a timeout or duplicate ACKs (`congest`), the machine's step, the event's segment queued if it is ahead (`enqueue`), the queue drained into the stream (`drain`), the machine's segments re-acknowledging the final RCV.NXT (`reacks`), the fast retransmit (`fast_rtx`), new segments up to the peer's window (`push_all`), and the timers (`arm`). The code mirrors it function for function. |
+| `specs/Props.antt` | What the theorems say, written to be read on their own: `RecvInv`, `ConnRecvInv`, `SendInv`, `Honest`, `WellFormed`, `AckForward` and `WinOk`. |
 
 ## What is proved
 
@@ -163,18 +171,51 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
 - **`time_wait_ends`**: the `Tick` that finds the timer at 1 or 0 in TIME-WAIT makes the state
   `Ended`. Lemma `tick-time-wait`.
 - **`backoff`** (RFC 6298 5.5): the `Tick` that finds the timer run out with something in flight
-  sets `rto` to `backoff old.rto = min (2 rto) rto_max`. Lemma `conn-backoff`. (When something
-  new is acknowledged `rto` goes back to `rto_min` = 5: that is in `spec`, `new_rto`, with no
-  separate clause.)
+  sets `rto` to `backoff old.rto = min (2 rto) rto_max`. Lemma `conn-backoff`.
+- **`rto_range`** (RFC 6298 2.4, 2.5): an `rto` within `rto_min` = 5 and `rto_max` = 300 ticks
+  stays within them. Lemma `rto-range`.
+- **`rto_estimate`** (RFC 6298 2.2, 2.3): after an ACK of new data (SND.UNA moved) on a step
+  that is not a timeout, `rto ≡ cond measured (rto_of srtt rttvar) rto_min` of the new control
+  block, where `rto_of s v = min (max rto_min (s/8 + max 1 v)) rto_max` is SRTT + max(G, 4·RTTVAR)
+  with G = 1 tick, from the scaled estimates. Lemma `rto-est`. (tcp2 reset `rto` to `rto_min`
+  on every new ACK; that is still what happens while nothing is measured.)
+- **`karn`** (RFC 6298 section 3, Karn's algorithm): a step on which the retransmission timer
+  goes off or the third duplicate ACK arrives (the only steps that resend data) leaves no
+  measurement running (`rtt_on ≡ false`); a measurement begins only on a step that is neither.
+  So no sample times a retransmitted segment. Lemma `karn-off`.
 - **`dup_acks`**: a duplicate ACK (`is_dup`: our ports, ACK only, no data, acknowledges exactly
   SND.UNA, same window, data in flight) counts `dupacks` up to 3; a non-duplicate that moves
-  SND.UNA resets it to 0. Lemma `conn-dups`.
+  SND.UNA resets it to 0. Lemma `conn-dups`. (tcp3: a timeout also resets it to 0, ending fast
+  recovery; the clause is unchanged.)
 - **`fast_retransmit`** (RFC 5681 3.2): the third duplicate ACK in a row (`dupacks` was 2), while
   data are in flight, makes the output, right after the machine's own segments, contain the
   segment at SND.UNA with the oldest unacknowledged bytes (`data_seg ... una (take (resend_size
   ...) buf)`). Lemma `conn-fast`, with `data-seg-eq`.
+
+  **Change of shape (tcp3).** The clause names the machine's step in its premises and in
+  `resend_size`. It used to say `specs.step conn.old.tcb conn.old.buf ev`; it now says
+  `specs.step (specs.congest conn.old.tcb (specs.is_tick ev) (specs.is_dup conn.old.tcb ev))
+  conn.old.buf ev`, the step the connection actually runs. `congest` changes only `cwnd` and
+  `ssthresh`, so the state in the premise is literally the same; the old text cannot be kept,
+  because on the third duplicate ACK the reduced window can stop a new segment that the old
+  window allowed, and then the old text's `flight` and segment count describe a step that does
+  not happen. The guarantee (the oldest data resent at once, right after the machine's
+  segments) is the same.
 - **`queue_bound`**: a queue of at most 32 stays at most 32. Lemma `conn-queue-bound`, with
   `enqueue-bound` and `drain-shrinks`.
+- **`window`** (RFC 5681 section 2: the sender must not send data beyond min(cwnd, rwnd)): if
+  the old bytes in flight are within the send buffer (part of `SendInv`), and this step sent any
+  data byte for the first time (`unsent new < unsent old + |queued|`: fewer bytes are left unsent
+  than before, counting those the event queued), then afterwards `flight ≤ min cwnd wnd`
+  (`WinOk`). Lemma `conn-window` (`lemmas/Window.antt`), from `win-step` (every machine branch
+  either sends no new data, so no fewer bytes are unsent, or ends with a data `push`, whose size
+  `next_size` is at most `min cwnd wnd − flight`: `win-push-data`) and `win-push-all`. No "one
+  extra MSS" allowance was needed: every new segment is within the window. The window is the one
+  that holds at the end of the step: the congestion stage (`congest`) runs before the machine,
+  the ACK's own window update (`take_ack`) before the machine's `push`, and nothing after the
+  last push changes `flight`, `cwnd` or `wnd`. (The peer's window can shrink, and a loss shrinks
+  `cwnd`, so `WinOk` is not an invariant of every step: after a reduction, data already in
+  flight may exceed the window until it is acknowledged, and no new data is sent until then.)
 - **`progress`** shows the safety theorems are not vacuous. In ESTABLISHED, take a segment that
   has only the ACK bit, sits at exactly RCV.NXT, acknowledges nothing new, and carries 1 to 16384
   bytes. Then:
@@ -199,9 +240,53 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   being empty). By induction over any run, the invariants hold after every step, provided each
   step's hypotheses hold.
 
+### Resets (`reset_reply`, `reset_for`; RFC 9293 3.10.7)
+
+- **`reset_reply`** has `result ≡ specs.reset_reply h p` and **`form`**: any reset it returns
+  has `ResetForm h p r` (`specs/Conn.antt`): the segment had no RST; the reset has the segment's
+  ports swapped, RST set, no SYN, no FIN, window 0; if the segment had ACK, `r.seq ≡ h.ack` and
+  no ACK (`<SEQ=SEG.ACK><CTL=RST>`), else `r.seq ≡ 0`, `r.ack ≡ seq_add h.seq (seg_len h p)`
+  (SEG.SEQ + SEG.LEN, SYN and FIN counted) and ACK set (`<SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>`).
+- **`reset_for`** has `result ≡ specs.reset_for t h p`, the same **`form`**, and **`quiet`**: if
+  it returns a reset, the machine's step on that segment is `stay t buf` for every buffer:
+  the control block, buffer, output and delivered bytes are all unchanged. So a caller that
+  sends the reset and also steps the connection (as the stack does) sends nothing else for it.
+  `reset_for` answers: `Closed` and `Ended` as `reset_reply`; LISTEN, a segment to our port
+  with ACK and without RST (3.10.7.2); SYN-SENT, a segment on our 4-tuple with ACK, without RST,
+  whose ACK is not of our SYN (3.10.7.3).
+- These were proved by the default tactic (no lemma needed).
+
+### The round-trip time estimator (RFC 6298), as specified
+
+`specs/Conn.antt`, section "The round-trip time estimator"; all of it is in `arm`. One
+measurement at a time: it begins on a step that sent new data (`sent_new`: SND.NXT moved further
+from SND.UNA) when none is running, with `rtt_seq` = SND.NXT; it counts ticks (`rtt_ticks`, at
+most 65535); the first ACK that covers `rtt_seq` on a step that is no timeout is a sample R =
+`rtt_ticks`. The first sample sets SRTT = R, RTTVAR = R/2; later ones RTTVAR = 3/4 RTTVAR + 1/4
+|SRTT − R| and SRTT = 7/8 SRTT + 1/8 R (2.2, 2.3), kept times 8 and 4 (the BSD scaling, integer
+division), capped at 8 and 4 times 65535. The handshake is measured too (our SYN is timed like
+data), so the first estimate usually comes from it. At the demo's 200 ms tick the samples on a
+local network are 0 ticks, so the RTO stays at its 1 s floor.
+
+### Congestion control (RFC 5681), as specified
+
+`specs/Conn.antt` states the policy; the code is proved equal to it (`spec`), but no clause
+restates it, so it is checked by the tests below rather than by a separate theorem.
+
+- Initial window 4 × 536 = 2144 bytes (3.1, SMSS ≤ 1095), ssthresh 65535, `cwnd` at most 65535.
+- On an ACK of new data (`take_ack`, `on_ack`): in fast recovery, cwnd = ssthresh (3.2 step 6);
+  else slow start below ssthresh, cwnd += min(acked, SMSS) (eq. 2); else congestion avoidance,
+  cwnd += max(1, SMSS²/cwnd) (eq. 3).
+- Before the machine's step (`congest`): when the retransmission timer goes off, ssthresh =
+  max(flight/2, 2·SMSS) (eq. 4) and cwnd = 1 SMSS (the loss window); on the third duplicate ACK,
+  ssthresh = max(flight/2, 2·SMSS) and cwnd = ssthresh + 3·SMSS (3.2 steps 2-3); on each further
+  duplicate in fast recovery, cwnd += SMSS (step 4).
+- Not done: limited transmit (RFC 3042), NewReno partial ACKs (RFC 6582), SACK, holding ssthresh
+  on a repeated timeout, cwnd validation after idle (RFC 7661).
+
 ## What is only tested
 
-`src/tests.rt`, 18 tests, all passing:
+`src/tests.rt`, 24 tests, all passing:
 
 - **Header vectors** (`syn_writes`, `syn_parses`, `data_round_trip`, `fin_odd_length`,
   `options_skipped`, `rejects`). The bytes and checksums come from an independent Python script
@@ -216,8 +301,9 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
   - the runs include 10 seeds with 25% loss and 15% duplication, and an ISN just below 2^32 so
     sequence numbers wrap.
 - **Sending and timers, counted in ticks:**
-  - `window_burst`: one `Send` of 40000 bytes sends 31 segments (16384 bytes, the peer's window)
-    at once; the ACKs for them release the next 16384 at once.
+  - `window_burst`: with the congestion window opened by hand (`cwnd = 65535`), one `Send` of
+    40000 bytes sends 31 segments (16384 bytes, the peer's window) at once; the ACKs for them
+    release the next 16384 at once. (`reordering` opens it the same way.)
   - `rto_backoff`: a lost segment is resent at ticks 5, 15, 35 and 75 (timeouts 5, 10, 20, 40);
     after the ACK, `rto` is 5 again and the timer is off.
   - `fast_retransmit`: 4 segments, the first lost; the third duplicate ACK resends it with no
@@ -231,6 +317,27 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     of the four is resent at the third duplicate ACK; each of the other three waits one timeout
     of 5 ticks (there is no NewReno partial-ACK retransmit, RFC 6582); everything after each hole
     was queued, so each resend is followed at once by all bytes up to the next hole.
+
+- **Resets:** `reset_closed` (a SYN with 3 data bytes and SEG.SEQ = 2^32 − 2 gets SEQ 0,
+  ACK 2, RST|ACK; an ACK gets SEQ = SEG.ACK, RST; an RST gets nothing; an `Ended` connection
+  answers as CLOSED) and `reset_listen_synsent` (LISTEN resets an ACK, not a SYN; SYN-SENT resets
+  a SYN|ACK acknowledging the wrong number, not the right one; ESTABLISHED gives none).
+- **RTT estimator:** `rtt_estimate`: after the handshake's sample of 0 ticks, four exchanges
+  whose ACK comes back 4 ticks after the segment give SRTT×8 = 4, 8, 11, 14, RTTVAR×4 = 4, 6, 8,
+  8 and RTO = 5, 7, 9, 9 ticks (worked out by hand from RFC 6298's formulas). `rto_backoff`
+  also checks Karn: the ACK of a retransmitted segment gives no sample.
+- **Congestion control, one round trip per tick** (`rounds`: each tick, a's segments reach b, b's
+  answers reach a, a's answers wait for the next tick; 40000 bytes):
+  - `slow_start`: a sends 4, 8, 16, 31 (b's window), 17 segments in the five round trips; cwnd
+    after each is 4288, 8576, 17152, 33536, 42144; ssthresh stays 65535.
+  - `recovery_one_loss` (segment 20 lost): ssthresh 6432 after the third duplicate ACK (24
+    segments in flight), cwnd 6432 + 3·536 inflated by four more duplicates to 10184, the
+    retransmission goes in the next round with 16 new segments, cwnd deflates to 6432 when the hole
+    is filled and then grows by congestion avoidance (6984, 7900, 8354): 6 round trips, no timeout.
+  - `recovery_burst` (segments 20–23 lost): two fast retransmits (the second drawn by the new data
+    sent after the first hole), then two timeouts: 19 round trips.
+  - The instantaneous-round tests above (`burst_none`, `burst_one`, `burst_four`: 0, 0, 15
+    ticks) are unchanged with the congestion window.
 
   That the two machines terminate, and how long recovery takes, are tested, not proved.
 
@@ -263,9 +370,8 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     window's worth of segments of our own MSS fits (at 16 segments, the tick tests showed
     window-sized bursts overflowing the queue and needing timeouts).
   - Send MSS 536. The MSS option is written on SYN (1460) but ignored on input.
-  - No congestion control (RFC 5681 slow start and congestion avoidance are not done: a sender
-    sends up to the peer's window at once), no SACK, urgent data, PUSH handling, Nagle or
-    zero-window probing. The peer's window is taken without the SND.WL1/WL2 checks.
+  - Congestion control as above; no SACK, urgent data, PUSH handling, Nagle or zero-window
+    probing. The peer's window is taken without the SND.WL1/WL2 checks.
 - **Sending.**
   - Each event sends up to 32 new segments, as far as the peer's window allows (`push_all`).
   - `Send` is refused (the bytes are dropped, and `queued` is empty) outside SYN-SENT, SYN-RECEIVED,
@@ -283,13 +389,18 @@ Everything below is checked by `tools/rbuild build //tcp/...`. There is no `unsa
     byte or starts within the window.
 - **Timers.**
   - The retransmission timeout starts at 5 ticks (1 s at the demo's 200 ms tick, RFC 6298's
-    initial value), doubles on each timeout up to 300, and returns to 5 when something new is
-    acknowledged. There is no RTT measurement (no SRTT/RTTVAR): RFC 6298's estimator is not done.
+    initial value), doubles on each timeout up to 300, and, when something new is acknowledged,
+    is recomputed from the RTT estimate (RFC 6298, above), which undoes the backoff (as BSD
+    does); 5 while nothing is measured. The clock granularity is one tick, so RTTs below a tick
+    measure as 0.
   - A timeout resends the oldest unacknowledged segment (data, then FIN; SYN while unacknowledged).
   - Fast retransmit on the third duplicate ACK; no fast recovery or NewReno.
   - TIME-WAIT lasts 300 ticks (2MSL with MSL = 30 s), then the connection is `Ended`.
 - **Resets.**
-  - No RST is ever sent.
+  - `step` sends no RST; `reset_reply` and `reset_for` give the resets of 3.10.7.1 to 3.10.7.3
+    for the caller to send. Not done: the reset for an unacceptable ACK in SYN-RECEIVED
+    (3.10.7.4: our machine answers it with an ACK and drops it), and resets on `Close` with
+    unread data or on abort.
   - An RST is accepted only at exactly RCV.NXT (RFC 5961); elsewhere, and for a SYN in a
     synchronized state, a challenge ACK is sent.
   - In SYN-SENT an RST is taken only with an acceptable ACK.
@@ -335,6 +446,20 @@ build //tcp/...` fail, then restored (`git checkout`):
 - **The machine's segments not re-acknowledged** (`reacks` dropped): `kept`/`progress` fail
   (output no longer matches; the segments acknowledge a stale RCV.NXT).
 - **No backoff** (`new_rto` keeps `rto` on a timeout): `conn-backoff` fails.
+
+Mutations for the tcp3 work (same procedure):
+
+- **The congestion window ignored** (`usable t = t.wnd`, spec and code): `window` fails at
+  `win-push-data`; `omega` finds cwnd = 0, wnd = 1, one byte sent.
+- **No RTO floor** (`rto_of` without `max rto_min`, spec and code): `rto_range` fails at
+  `rto-range` (`omega` finds a computed RTO below 5).
+- **Reset in LISTEN for any segment** (`reset_for` without the ACK test, spec and code): the
+  build fails, `quiet` and `form` unproved for `conn-reset_for` (a SYN in LISTEN starts a
+  connection, so the step is not `stay`).
+- **Reset ACK without SYN/FIN counted** (`length p` for `seg_len h p` in `reset_reply`, spec and
+  code): `form` fails for `conn-reset_reply`.
+- **Karn's rule broken** (a timeout no longer stops the measurement, spec and code): `karn`
+  fails at `karn-off`.
 
 Removing the `in_order` guard from `deliver` is not a real mutation. Out-of-order segments then
 deliver nothing anyway (`drop` past the end), and the build still passed.

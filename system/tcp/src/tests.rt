@@ -5,7 +5,7 @@
 //! `struct` and RFC 1071 section 4.1's folding, over the pseudo-header of RFC 9293 section 3.1),
 //! not by this crate. Addresses are QEMU user networking's: guest 10.0.2.15, gateway 10.0.2.2.
 
-use crate::conn::step;
+use crate::conn::{reset_for, reset_reply, step};
 use crate::{header, Conn, Event, Segment, State, TcpHeader};
 
 const GUEST: [u8; 4] = [10, 0, 2, 15];
@@ -462,14 +462,16 @@ fn is_established(s: State) -> bool {
     }
 }
 
-/// One `Send` sends as many segments as the peer's window takes (16384 bytes: 30 of 536 and one
-/// of 304), not one per event; the rest waits for an ACK.
+/// With the congestion window open, one `Send` sends as many segments as the peer's window takes
+/// (16384 bytes: 30 of 536 and one of 304), not one per event; the rest waits for an ACK.
 #[test]
 #[partial]
 fn window_burst() {
     let mut a = Conn::new(49152, 80, 1000);
     let mut b = Conn::new(80, 0, 5000);
     establish(&mut a, &mut b);
+    // Open the congestion window, so that only the peer's window limits the burst.
+    a.tcb.cwnd = 65535;
     let mut out = Vec::new();
     let data = stream(40000, 3);
     let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
@@ -527,6 +529,9 @@ fn rto_backoff() {
     let mut acks = drain(&mut back);
     deliver_all(&mut acks, false, &mut a, &mut out, &mut got);
     assert!(a.tcb.rto == 5 && a.tcb.timer == 0 && a.tcb.flight == 0);
+    // Karn: the only data segment was retransmitted, so its ACK gave no sample; the estimate is
+    // still the handshake's (0 ticks).
+    assert!(a.tcb.measured && a.tcb.srtt == 0 && !a.tcb.rtt_on);
 }
 
 /// The first of four segments is lost; the three after it each draw a duplicate ACK, and the
@@ -590,6 +595,7 @@ fn reordering() {
     let mut a = Conn::new(49152, 80, 1000);
     let mut b = Conn::new(80, 0, 5000);
     establish(&mut a, &mut b);
+    a.tcb.cwnd = 65535;
     let mut out = Vec::new();
     let data = stream(8 * 536, 11);
     let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
@@ -704,3 +710,233 @@ fn burst_four() {
     assert!(ticks_to_deliver(40000, 3, 6) == 15);
 }
 
+
+// ---- Congestion control, one round trip per tick
+
+/// What a round-trip simulation saw.
+#[derive(Drop)]
+struct Rounds {
+    /// Ticks until b had every byte (1000: never).
+    ticks: u32,
+    /// Data segments a sent in each tick, from tick 0 (retransmissions included).
+    sent: Vec<u32>,
+    /// a's congestion window and ssthresh at the end of each tick, before the tick event.
+    cwnd: Vec<u32>,
+    ssthresh: Vec<u32>,
+}
+
+/// Runs a one-way transfer of `size` bytes from a to b, one round trip per tick: in each tick,
+/// every segment a sent since the last tick reaches b (unless lost), b's answers reach a, and
+/// what a sends in answer waits for the next tick; then both get `Tick`. The data segments
+/// numbered `lose_from` to `lose_to` (counting a's data segments from 0, the first time each is
+/// sent) are lost.
+#[partial]
+fn rounds(size: usize, lose_from: u32, lose_to: u32) -> Rounds {
+    let mut a = Conn::new(49152, 80, 7000);
+    let mut b = Conn::new(80, 0, 9000);
+    establish(&mut a, &mut b);
+    let data = stream(size, 23);
+    let mut out = Vec::new();
+    let mut back = Vec::new();
+    let mut got: Vec<u8> = Vec::new();
+    let mut junk: Vec<u8> = Vec::new();
+    let mut sent_data: u32 = 0;
+    let mut highest: u32 = 0;
+    let mut r = Rounds { ticks: 1000, sent: Vec::new(), cwnd: Vec::new(), ssthresh: Vec::new() };
+    let _ = step(&mut a, Event::Send(copy(&data)), &mut out);
+    let mut tick: u32 = 0;
+    while tick < 1000 {
+        let mut to_b = drain(&mut out);
+        let mut n: u32 = 0;
+        while let Some(s) = to_b.pop() {
+            let off = s.header.seq.wrapping_sub(7001);
+            let mut lost = false;
+            if s.payload.len() > 0 {
+                if n < 100000 {
+                    n += 1;
+                }
+                if sent_data == 0 || off >= highest {
+                    lost = sent_data >= lose_from && sent_data <= lose_to;
+                    if sent_data < 100000 {
+                        sent_data += 1;
+                    }
+                    if s.payload.len() > 60000 {
+                        panic!();
+                    }
+                    highest = off.wrapping_add(s.payload.len() as u32);
+                }
+            }
+            if !lost {
+                let ev = arrive(&s, true);
+                let g = step(&mut b, ev, &mut back);
+                got.extend_from_bytes(&g);
+            }
+        }
+        let mut to_a = drain(&mut back);
+        deliver_all(&mut to_a, false, &mut a, &mut out, &mut junk);
+        r.sent.push(n);
+        r.cwnd.push(a.tcb.cwnd);
+        r.ssthresh.push(a.tcb.ssthresh);
+        if got.len() >= size {
+            assert!(same(&got, &data));
+            r.ticks = tick;
+            return r;
+        }
+        let _ = step(&mut a, Event::Tick, &mut out);
+        let g = step(&mut b, Event::Tick, &mut back);
+        got.extend_from_bytes(&g);
+        tick += 1;
+    }
+    r
+}
+
+#[partial]
+fn at(v: &[u32], i: usize) -> u32 {
+    if i < v.len() { v[i] } else { 999999 }
+}
+
+
+#[partial]
+fn same_u32(a: &[u32], b: &[u32]) -> bool {
+    a == b
+}
+
+/// No loss: slow start (RFC 5681 3.1). The initial window is 4 segments (2144 bytes); each ACK
+/// adds one segment, so a sends 4, 8, 16 segments in the first three round trips; the fourth is
+/// limited by b's window (16384 bytes: 31 segments), the fifth sends the rest. ssthresh never
+/// moves.
+#[test]
+#[partial]
+fn slow_start() {
+    let r = rounds(40000, 1000000, 1000000);
+    assert!(r.ticks == 4);
+    assert!(same_u32(&r.sent, &[4, 8, 16, 31, 17]));
+    assert!(same_u32(&r.cwnd, &[4288, 8576, 17152, 33536, 42144]));
+    assert!(same_u32(&r.ssthresh, &[65535, 65535, 65535, 65535, 65535]));
+}
+
+/// One lost segment (number 20, in the third round trip): the third duplicate ACK halves ssthresh
+/// to 6432 (24 segments were in flight) and sets cwnd to ssthresh + 3 segments, the four further
+/// duplicates inflate it by one segment each (10184), and the lost segment goes again at once (17
+/// segments in that round: 16 new and the retransmission). The ACK that covers the hole deflates
+/// cwnd to ssthresh; from then on it grows by about SMSS*SMSS/cwnd per ACK (congestion avoidance).
+/// Two round trips more than without loss, and no timeout.
+#[test]
+#[partial]
+fn recovery_one_loss() {
+    let r = rounds(40000, 20, 20);
+    assert!(r.ticks == 6);
+    assert!(same_u32(&r.sent, &[4, 8, 16, 17, 13, 24, 13]));
+    assert!(same_u32(&r.ssthresh, &[65535, 65535, 6432, 6432, 6432, 6432, 6432]));
+    assert!(same_u32(&r.cwnd, &[4288, 8576, 10184, 6432, 6984, 7900, 8354]));
+}
+
+/// Four lost segments in a row (20 to 23): the first is recovered by fast retransmit, and the ACK
+/// that covers it ends fast recovery (cwnd 6432). The new data sent then draws duplicate ACKs again,
+/// so the second is recovered by a second fast retransmit (ssthresh 7924). After that nothing is
+/// left to draw duplicates: the last two wait for the retransmission timer (there is no NewReno
+/// partial-ACK retransmit, RFC 6582). b has every byte after 19 round trips.
+#[test]
+#[partial]
+fn recovery_burst() {
+    let r = rounds(40000, 20, 23);
+    assert!(r.ticks == 19);
+    assert!(at(&r.sent, 0) == 4 && at(&r.sent, 1) == 8 && at(&r.sent, 2) == 16 && at(&r.sent, 3) == 17);
+    assert!(at(&r.sent, 4) == 7 && at(&r.sent, 5) == 1 && at(&r.sent, 6) == 0);
+    assert!(at(&r.ssthresh, 2) == 6432 && at(&r.cwnd, 3) == 6432);
+    assert!(at(&r.ssthresh, 4) == 7924 && at(&r.cwnd, 4) == 11676 && at(&r.cwnd, 5) == 7924);
+}
+
+/// The round-trip time estimator (RFC 6298), in ticks. The handshake gives a first sample of 0
+/// ticks. Then four times, one segment's ACK comes back 4 ticks after it was sent: SRTT (times 8)
+/// goes 4, 8, 11, 14, RTTVAR (times 4) 4, 6, 8, 8, and RTO = SRTT + max(1, 4 RTTVAR), at least 5:
+/// 5, 7, 9, 9.
+#[test]
+#[partial]
+fn rtt_estimate() {
+    let mut a = Conn::new(49152, 80, 1000);
+    let mut b = Conn::new(80, 0, 5000);
+    establish(&mut a, &mut b);
+    assert!(a.tcb.measured && a.tcb.srtt == 0 && a.tcb.rttvar == 0 && a.tcb.rto == 5);
+    let want_srtt: [u32; 4] = [4, 8, 11, 14];
+    let want_var: [u32; 4] = [4, 6, 8, 8];
+    let want_rto: [u32; 4] = [5, 7, 9, 9];
+    let mut k: usize = 0;
+    while k < 4 {
+        let mut out = Vec::new();
+        let _ = step(&mut a, Event::Send(stream(100, k as u64)), &mut out);
+        assert!(out.len() == 1 && a.tcb.rtt_on);
+        let mut i = 0;
+        while i < 4 {
+            let _ = step(&mut a, Event::Tick, &mut out);
+            i += 1;
+        }
+        assert!(out.len() == 1 && a.tcb.rtt_ticks == 4);
+        let mut segs = drain(&mut out);
+        let mut back = Vec::new();
+        let mut got = Vec::new();
+        deliver_all(&mut segs, true, &mut b, &mut back, &mut got);
+        let mut acks = drain(&mut back);
+        deliver_all(&mut acks, false, &mut a, &mut out, &mut got);
+        assert!(!a.tcb.rtt_on && a.tcb.flight == 0);
+        assert!(a.tcb.srtt == want_srtt[k] && a.tcb.rttvar == want_var[k] && a.tcb.rto == want_rto[k]);
+        k += 1;
+    }
+}
+
+/// RFC 9293 3.10.7.1: the reset answering a segment for no connection.
+#[test]
+#[partial]
+fn reset_closed() {
+    // A SYN with 3 bytes of data, no ACK: <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>, SEG.LEN = 4,
+    // wrapping mod 2^32.
+    let syn = TcpHeader { src_port: 40000, dst_port: 81, seq: 0xfffffffe, ack: 77, flags: 0x02, window: 8192 };
+    let data: [u8; 3] = [1, 2, 3];
+    match reset_reply(&syn, &data) {
+        Some(r) => assert!(r.src_port == 81 && r.dst_port == 40000 && r.seq == 0 && r.ack == 2 && r.flags == 20 && r.window == 0),
+        None => assert!(false),
+    }
+    // An ACK: <SEQ=SEG.ACK><CTL=RST>.
+    let ack = TcpHeader { src_port: 40000, dst_port: 81, seq: 5, ack: 0x1234, flags: 0x10, window: 8192 };
+    match reset_reply(&ack, &[]) {
+        Some(r) => assert!(r.seq == 0x1234 && r.ack == 0 && r.flags == 4),
+        None => assert!(false),
+    }
+    // A reset is never answered.
+    let rst = TcpHeader { src_port: 40000, dst_port: 81, seq: 5, ack: 0x1234, flags: 0x14, window: 0 };
+    assert!(reset_reply(&rst, &[]).is_none());
+    // A connection that is over answers as CLOSED.
+    let mut c = Conn::new(81, 40000, 9);
+    c.tcb.state = State::Ended;
+    assert!(reset_for(&c.tcb, &ack, &[]).is_some());
+}
+
+/// RFC 9293 3.10.7.2, 3.10.7.3: LISTEN resets any ACK; SYN-SENT an ACK not of our SYN.
+#[test]
+#[partial]
+fn reset_listen_synsent() {
+    let mut l = Conn::new(80, 0, 1000);
+    let mut out = Vec::new();
+    let _ = step(&mut l, Event::Listen, &mut out);
+    let ack = TcpHeader { src_port: 40000, dst_port: 80, seq: 5, ack: 0x777, flags: 0x10, window: 8192 };
+    match reset_for(&l.tcb, &ack, &[]) {
+        Some(r) => assert!(r.seq == 0x777 && r.flags == 4 && r.dst_port == 40000),
+        None => assert!(false),
+    }
+    let syn = TcpHeader { src_port: 40000, dst_port: 80, seq: 5, ack: 0, flags: 0x02, window: 8192 };
+    assert!(reset_for(&l.tcb, &syn, &[]).is_none());
+    let mut a = Conn::new(49152, 80, 1000);
+    let _ = step(&mut a, Event::Open, &mut out);
+    let bad = TcpHeader { src_port: 80, dst_port: 49152, seq: 5, ack: 999, flags: 0x12, window: 8192 };
+    match reset_for(&a.tcb, &bad, &[]) {
+        Some(r) => assert!(r.seq == 999 && r.flags == 4),
+        None => assert!(false),
+    }
+    let good = TcpHeader { src_port: 80, dst_port: 49152, seq: 5, ack: 1001, flags: 0x12, window: 8192 };
+    assert!(reset_for(&a.tcb, &good, &[]).is_none());
+    // Established: no reset from `reset_for`.
+    let mut b = Conn::new(80, 0, 5000);
+    let mut c = Conn::new(49152, 80, 1000);
+    establish(&mut c, &mut b);
+    assert!(reset_for(&c.tcb, &ack, &[]).is_none());
+}

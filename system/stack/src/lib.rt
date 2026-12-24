@@ -13,8 +13,8 @@ pub mod table;
 #[cfg(test)]
 mod tests;
 
-use net::{ipv4, respond, udp, Identity, Ipv4Header, UdpHeader};
-use tcp::{Conn, Event, State, TcpHeader};
+use net::{checksum, ipv4, respond, udp, Identity, Ipv4Header, UdpHeader};
+use tcp::{Conn, Event, Segment, State, TcpHeader};
 
 /// How many addresses the ARP cache holds.
 pub const ARP_SIZE: usize = 8;
@@ -33,11 +33,13 @@ pub struct Config {
     pub netmask: [u8; 4],
 }
 
-/// An ARP cache entry: `ip` is at hardware address `mac`.
+/// An ARP cache entry: `ip` is at hardware address `mac`, learned `age` timer inputs ago.
 #[derive(Clone, Copy)]
 pub struct ArpEntry {
     pub ip: [u8; 4],
     pub mac: [u8; 6],
+    /// Timer inputs since the entry was learned; it is dropped at `route::ARP_TTL`.
+    pub age: u32,
 }
 
 /// An IPv4 packet waiting for the hardware address of its next hop `hop`.
@@ -153,7 +155,7 @@ fn on_kind(st: &mut Stack, kind: Kind, out: &mut Vec<Vec<u8>>) -> Vec<Output>
             }
             outs
         }
-        Kind::TcpIn(src, h, p) => on_segment(st, src, h, p, out),
+        Kind::TcpIn(src, h, p) => on_tcp(st, src, h, p, out),
     }
 }
 
@@ -176,6 +178,111 @@ fn on_segment(st: &mut Stack, src: [u8; 4], h: TcpHeader, p: Vec<u8>, out: &mut 
     outs
 }
 
+/// Sends the reset `rst`, if any, to `dst`, with no data.
+fn send_reset(st: &mut Stack, dst: [u8; 4], rst: Option<TcpHeader>, out: &mut Vec<Vec<u8>>)
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures slots { st.new.slots ≡ st.old.slots }
+    ensures frames { specs.Sent st.old.cfg st.old.cache out.old out.new }
+{
+    match rst {
+        None => {}
+        Some(r) => {
+            let mut segs = Vec::new();
+            segs.push(Segment { header: r, payload: Vec::new() });
+            table::transmit(&st.cfg, &st.cache, &mut st.waiting, &mut st.ident, dst, segs, out);
+        }
+    }
+}
+
+/// A TCP segment from `src`: the reset it is owed, if any (`table::reset_owed`, decided before
+/// the step), and the step of the slot it names (`on_segment`); the reset goes after the step's
+/// segments.
+fn on_tcp(st: &mut Stack, src: [u8; 4], h: TcpHeader, p: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures frames { specs.Sent st.old.cfg st.old.cache out.old out.new }
+    ensures slots { specs.KindMoved st.old.slots st.new.slots (types.TcpIn src h p) result }
+    ensures told { result ≡ specs.frame_told st.old.ports st.old.slots (types.TcpIn src h p) }
+{
+    let rst = table::reset_owed(&st.slots, &src, &h, &p);
+    let outs = on_segment(st, src, h, p, out);
+    send_reset(st, src, rst, out);
+    outs
+}
+
+/// The ICMP destination unreachable message, code 3, quoting `q` (RFC 792).
+fn unreach_msg(q: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.unreach_msg q.now }
+{
+    let mut z = Vec::new();
+    z.extend_from_bytes(&[3u8, 3, 0, 0, 0, 0, 0, 0]);
+    z.extend_from_bytes(q);
+    let c = checksum(&z);
+    let mut m = Vec::new();
+    m.extend_from_bytes(&[3u8, 3, (c / 256) as u8, (c % 256) as u8, 0, 0, 0, 0]);
+    m.extend_from_bytes(q);
+    m
+}
+
+/// Whether `a` names one host: not 0/8, not 127/8, not 224 and up.
+fn unicast_src(a: &[u8; 4]) -> bool
+    ensures { result ≡ specs.unicast_src a.now }
+{
+    a[0] != 0 && a[0] != 127 && a[0] < 224
+}
+
+/// The port unreachable answer owed to frame `f`, which `classify` made `kind`: for a UDP
+/// datagram to a port nobody bound, from a host, its source address and the ICMP message.
+fn port_unreachable(ports: &[u16], kind: &Kind, f: &[u8]) -> Option<([u8; 4], Vec<u8>)>
+    ensures { result ≡ specs.port_unreachable ports.now kind.now f.now }
+{
+    match kind {
+        Kind::UdpIn(src, h, _) => udp_unreachable(ports, src, h.dst_port, f),
+        _ => None,
+    }
+}
+
+fn udp_unreachable(ports: &[u16], src: &[u8; 4], port: u16, f: &[u8]) -> Option<([u8; 4], Vec<u8>)>
+    ensures { result ≡ specs.udp_unreachable ports.now src.now port f.now }
+{
+    if bound(ports, port) || !unicast_src(src) || f.len() < 42 {
+        return None;
+    }
+    Some((*src, unreach_msg(&f[14..42])))
+}
+
+/// Sends the ICMP message `icmp`, if any, from our address to the address it names.
+fn send_icmp(st: &mut Stack, icmp: Option<([u8; 4], Vec<u8>)>, out: &mut Vec<Vec<u8>>)
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures slots { st.new.slots ≡ st.old.slots }
+    ensures ports { st.new.ports ≡ st.old.ports }
+    ensures frames { specs.Sent st.old.cfg st.old.cache out.old out.new }
+{
+    match icmp {
+        None => {}
+        Some((dst, m)) => {
+            if m.len() >= 1400 {
+                return;
+            }
+            let h = Ipv4Header {
+                tos: 0,
+                ident: st.ident,
+                flags_fragment: 0,
+                ttl: 64,
+                protocol: 1,
+                src: st.cfg.me.ip,
+                dst,
+            };
+            st.ident = st.ident.wrapping_add(1);
+            let mut p = Vec::new();
+            ipv4::write(&h, &m, &mut p);
+            route::route(&st.cfg, &st.cache, &mut st.waiting, p, true, out);
+        }
+    }
+}
+
 /// What a frame does: `respond`'s answer first, then what the stack does with it.
 fn on_frame(st: &mut Stack, f: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
     ensures config { st.new.cfg ≡ st.old.cfg }
@@ -191,7 +298,10 @@ fn on_frame(st: &mut Stack, f: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
         out.push(reply);
     }
     let kind = demux::classify(&st.cfg, &f);
-    on_kind(st, kind, out)
+    let icmp = port_unreachable(&st.ports, &kind, &f);
+    let outs = on_kind(st, kind, out);
+    send_icmp(st, icmp, out);
+    outs
 }
 
 /// The timer: every slot's connection gets `Tick`.
@@ -199,6 +309,7 @@ fn on_timer(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
     ensures config { st.new.cfg ≡ st.old.cfg }
     ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
     ensures slots { specs.Ticked st.old.slots st.new.slots result }
+    ensures cache { st.new.cache ≡ st.old.cache }
 {
     let mut outs = Vec::new();
     let mut k = 0;
@@ -208,6 +319,17 @@ fn on_timer(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
         k += 1;
     }
     outs
+}
+
+/// The timer: the ARP cache ages (`route::age`), then every slot's connection gets `Tick`.
+fn on_tick(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
+    ensures slots { specs.Ticked st.old.slots st.new.slots result }
+    ensures cache { (st.new.cache ≡ specs.age st.old.cache) × specs.Fresh st.new.cache }
+{
+    route::age(&mut st.cache);
+    on_timer(st, out)
 }
 
 /// Opens a connection to `ip`, `port` in the first free slot, from the next local port that no
@@ -314,10 +436,14 @@ fn dispatch(st: &mut Stack, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>
         (f : List ℕ) (src : List ℕ) (h : _) (p : List ℕ) → input ≡ types.Frame f
         → specs.classify st.old.cfg f ≡ types.TcpIn src h p → specs.HeaderOk h
     }
+    // The timer ages the ARP cache: every entry a tick older, none `arp_ttl` ticks old.
+    ensures arp_expiry {
+        input ≡ types.Timer → (st.new.cache ≡ specs.age st.old.cache) × specs.Fresh st.new.cache
+    }
 {
     match input {
         Input::Frame(f) => on_frame(st, f, out),
-        Input::Timer => on_timer(st, out),
+        Input::Timer => on_tick(st, out),
         Input::Connect(ip, port) => on_connect(st, ip, port, out),
         Input::Write(k, bytes) => on_slot(st, k, Event::Send(bytes), out),
         Input::Shutdown(k) => on_slot(st, k, Event::Close, out),
@@ -385,6 +511,12 @@ impl Stack {
         // application has been told for the slot keep satisfying tcp's `RecvInv` (a prefix of S,
         // each byte once, in order), unless `Connect` reused the slot.
         ensures in_order { specs.InOrder self.old.cfg input self.old.slots self.new.slots result }
+        // ARP expiry: the timer makes every cache entry a tick older and drops those that reach
+        // `arp_ttl` (300 timer inputs), so no entry is older than that and a dropped address is
+        // resolved again (an ARP request) when a packet next needs it.
+        ensures arp_expiry {
+            input ≡ types.Timer → (self.new.cache ≡ specs.age self.old.cache) × specs.Fresh self.new.cache
+        }
     {
         tcbs_ok(&self.slots);
         dispatch(self, input, out)

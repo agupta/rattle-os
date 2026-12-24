@@ -202,7 +202,9 @@ fn udp_received_only_on_bound_ports() {
         }
         _ => assert!(false),
     }
-    assert!(out.len() == 0);
+    // The datagram to the unbound port was answered with port unreachable, which waits for ARP
+    // (the cache is empty): one ARP request, and nothing for the bound port.
+    assert!(out.len() == 1 && is_arp_request_for(&out[0], PEER_IP) && st.waiting.len() == 1);
 }
 
 /// The response the peer sends: `n` bytes of a pattern.
@@ -501,4 +503,101 @@ fn slots_freed_after_time_wait() {
         assert!(is_state(&st, 0, 11));
         out = Vec::new();
     }
+}
+
+/// RFC 9293 3.10.7.1: a TCP segment that names no connection is answered with a reset (a SYN
+/// with <SEQ=0><ACK=SEG.SEQ+1><CTL=RST,ACK>, an ACK with <SEQ=SEG.ACK><CTL=RST>), and a reset
+/// is not answered.
+#[test]
+#[partial]
+fn closed_port_answered_with_reset() {
+    let mut st = Stack::new(config(), 7);
+    let mut out = Vec::new();
+    let _ = st.step(Input::Frame(peer_arp(2)), &mut out);
+    assert!(out.len() == 0);
+    let syn = tcp::TcpHeader { src_port: 40000, dst_port: 81, seq: 1000, ack: 0, flags: 0x02, window: 8192 };
+    let ack = tcp::TcpHeader { src_port: 40001, dst_port: 82, seq: 5, ack: 0x5555, flags: 0x10, window: 8192 };
+    let rst = tcp::TcpHeader { src_port: 40002, dst_port: 83, seq: 5, ack: 0, flags: 0x04, window: 0 };
+    let mut segs = Vec::new();
+    segs.push(Segment { header: syn, payload: Vec::new() });
+    segs.push(Segment { header: ack, payload: Vec::new() });
+    segs.push(Segment { header: rst, payload: Vec::new() });
+    for f in frames_of(segs) {
+        let told = st.step(Input::Frame(f), &mut out);
+        assert!(told.len() == 0);
+    }
+    assert!(out.len() == 2);
+    match segment_of(&out[0]) {
+        Some((h, p)) => assert!(h.src_port == 81 && h.dst_port == 40000 && h.seq == 0 && h.ack == 1001 && h.flags == 20 && p.len() == 0),
+        None => assert!(false),
+    }
+    match segment_of(&out[1]) {
+        Some((h, p)) => assert!(h.src_port == 82 && h.dst_port == 40001 && h.seq == 0x5555 && h.flags == 4 && p.len() == 0),
+        None => assert!(false),
+    }
+}
+
+/// ARP expiry: an entry lives 300 timer inputs; then the next packet to the address asks again
+/// and waits, and goes once the new reply comes.
+#[test]
+#[partial]
+fn arp_entry_expires_and_is_resolved_again() {
+    let mut st = Stack::new(config(), 7);
+    let mut out = Vec::new();
+    let _ = st.step(Input::Frame(peer_arp(2)), &mut out);
+    assert!(st.cache.len() == 1);
+    let mut i = 0;
+    while i < 299 {
+        let _ = st.step(Input::Timer, &mut out);
+        i += 1;
+    }
+    assert!(st.cache.len() == 1 && st.cache[0].age == 299);
+    let _ = st.step(Input::UdpSend(5000, PEER_IP, 53, copy(b"one")), &mut out);
+    assert!(out.len() == 1 && !is_arp_request_for(&out[0], PEER_IP));
+    let _ = st.step(Input::Timer, &mut out);
+    assert!(st.cache.len() == 0);
+    let _ = st.step(Input::UdpSend(5000, PEER_IP, 53, copy(b"two")), &mut out);
+    assert!(out.len() == 2 && is_arp_request_for(&out[1], PEER_IP) && st.waiting.len() == 1);
+    let _ = st.step(Input::Frame(peer_arp(2)), &mut out);
+    assert!(out.len() == 3 && !is_arp_request_for(&out[2], PEER_IP) && st.waiting.len() == 0);
+    assert!(st.cache.len() == 1 && st.cache[0].age == 0);
+}
+
+/// RFC 792 / RFC 1122 3.2.2.1: a UDP datagram to a port nobody bound is answered with ICMP
+/// destination unreachable, code 3, quoting its IP header and first 8 bytes; one to a bound
+/// port, or from a source that is no host, is not.
+#[test]
+#[partial]
+fn udp_to_unbound_port_answered_with_port_unreachable() {
+    let mut st = Stack::new(config(), 7);
+    let mut out = Vec::new();
+    let _ = st.step(Input::Frame(peer_arp(2)), &mut out);
+    let mut u = Vec::new();
+    udp::write(&UdpHeader { src_port: 53, dst_port: 5001 }, b"query", &mut u);
+    let frame = peer_ip(17, &u);
+    let told = st.step(Input::Frame(copy(&frame)), &mut out);
+    assert!(told.len() == 0 && out.len() == 1);
+    match ethernet::parse(&out[0]) {
+        None => assert!(false),
+        Some((e, packet)) => {
+            assert!(same(&e.dst, &PEER_MAC) && same(&e.src, &MAC) && e.ethertype == 0x0800);
+            match ipv4::parse(packet) {
+                None => assert!(false),
+                Some((ip, m)) => {
+                    assert!(ip.protocol == 1 && same(&ip.src, &IP) && same(&ip.dst, &PEER_IP));
+                    assert!(m.len() == 36 && m[0] == 3 && m[1] == 3 && net::checksum(m) == 0);
+                    assert!(m[4] == 0 && m[5] == 0 && m[6] == 0 && m[7] == 0);
+                    assert!(frame.len() >= 42);
+                    let mut i = 0;
+                    while i < 28 {
+                        assert!(m[8 + i] == frame[14 + i]);
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+    let _ = st.step(Input::Bind(5001), &mut out);
+    let _ = st.step(Input::Frame(frame), &mut out);
+    assert!(out.len() == 1);
 }

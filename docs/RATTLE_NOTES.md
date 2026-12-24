@@ -555,3 +555,35 @@ From `image` on the display:
   keeps both the strong clause and the old ones.
 - Mutation output: grep the build log for `clause-NAME` to see which theorem failed; a mutation in
   a callee often fails at the callee's own clause (`start`'s `started`), not the caller's.
+
+## From tcp3 (congestion window, RTT estimator, resets, ARP expiry, port unreachable)
+
+- **`rw` blows up (over 100000 nodes) when the term to rewrite also sits inside big stuck
+  terms** (here `fired t tick` inside every `congest` condition). Prove a small lemma over a
+  variable instead (`rto-fired : (t u) (tk) → fired t tk ≡ true → new_rto t tk u ≡ backoff
+  t.rto`) and apply it to the big term.
+- **A pre-stage that is a record update** (`congest t .. = record t { cwnd = ..; ssthresh = .. }`)
+  keeps every invariant that does not mention the updated fields by conversion: projections of
+  a record update compute, so `SendInv`, `TcbOk`, `RecvInv` of `congest t ..` need no proof. A
+  function that pattern-matches on the event (`queued (congest t ..) ev` vs `queued t ev`) does
+  get stuck: prove it equal by cases on `ev` (all `refl`).
+- **An "either a progress measure grew or the property holds" relation**
+  (`WinStep t buf n r = (unsent t buf + n ≤ unsent r.0 r.1) ⊎ WinOk r.0`) proved per spec
+  function with a few combinators (`win-cond`, `win-along`, `win-stay`) keeps a whole-machine
+  theorem to one small lemma per function.
+- **Pure helper functions with an extra semantic clause are often proved by the default
+  tactic alone** (`reset_for`'s `quiet`: the machine's step on the segment is `stay`): try the
+  build before writing lemmas, then confirm with a mutation that the clause is not vacuous.
+- **Adding work to a function whose other clauses are auto-proved:** wrap it in a new function
+  with the same clauses (`on_tcp` around `on_segment`, `on_tick` around `on_timer`) and call
+  that, so the old proofs and fact names stay; only the new function's frames clause needs a
+  `sent-trans`. To rewrite a mid-state field back to the final one in a fact, use
+  `rw (← known.f.ensures.cache) at fact`.
+- **A loop over a vector whose result is a spec function of the input** (`age`): keep the loop in
+  its own function with only `result ≡ spec input` (invariant `now.cache.old ++ age
+  now.e-iterator ≡ age now.args.cache.old`), and put the derived clause (`Fresh`) on a wrapper
+  that calls it; the loop's end state is otherwise hard to name.
+- **Slices in specs:** `&f[14..42]` after `if f.len() < 42 { return None }` matches
+  `take 28 (drop 14 f)` automatically; computed bounds (`min (len, 42)`) do not.
+- **Probing a value in a test without printing:** generate tests asserting each bit (or a few
+  bounds) of the value and read the ok/FAILED pattern from the test log.
