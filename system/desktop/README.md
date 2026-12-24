@@ -143,7 +143,10 @@ User-Agent value changed (`fetch`'s `machine-user_agent`); `Screen::draw`'s curs
 Wave 8 (`tools/rbuild run //desktop:desktop.dev`, each reported unproved goals, then restored): a
 resized terminal not fed its transcript; columns and rows swapped on a resize; the transcript cut
 one byte too many; a browser told `h × w`; `Apps::remove` keeping the entry; `page_title` taking a
-one-byte first line for empty.
+one-byte first line for empty. Wave 9 (`tools/rbuild build //desktop`, each failing, then
+restored): a key typed to a terminal not bringing its view to the bottom (`term_key`'s `TermKey`);
+PageUp moving the view `rows + 1` lines (`page_prog`'s `TermPaged`); a terminal's picture drawn by
+`Screen::draw` instead of `History::draw` (`term_picture`'s `TermPicture`).
 
 ## What is only tested
 
