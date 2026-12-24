@@ -40,4 +40,13 @@ FEED="sleep 2; printf 'put more\nset-root $H2\nget $H1\nhalt\n'" QARGS="$DISK" \
     t image_read_only 0 "rattle image: 3 objects, root $H1 (read-only);error: the disk is read-only here;hello world;bye" build/image-ro.elf
 after=$(python3 tests/imagelog.py sum build/image-disk.img)
 [ "$before" = "$after" ] && echo "PASS image_read_only: disk unchanged" || { echo "FAIL image_read_only: disk changed"; r=1; }
+# 6: the shell's commands over names (wave 11): save, ls, rm through the journal; "second" is stored
+# already, so its save appends only the new directory and the root
+B=$(python3 -c "import hashlib; print(hashlib.sha256(b'RDIR' + bytes([5]) + b'b.txt' + bytes.fromhex('$H2')).hexdigest())")
+FEED="sleep 2; printf 'save notes.txt hello there\nsave b.txt second\nls\nrm notes.txt\nrm notes.txt\nhalt\n'" QARGS="$DISK" \
+    t image_names 0 "rattle image: 3 objects, root $H1;saved notes.txt;saved b.txt;removed notes.txt;not found;bye" build/image.elf
+check 7 $B
+# 7: after a reboot the root directory names b.txt only
+FEED="sleep 2; printf 'cat b.txt\ncat notes.txt\nhalt\n'" QARGS="$DISK" \
+    t image_names_after 0 "rattle image: 7 objects, root $B;second;not found;bye" build/image.elf
 exit $r
