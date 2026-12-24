@@ -249,10 +249,39 @@ root. All 23 cases pass (OpenSSL 3.5):
 `openssl s_server` refuses a key that does not match its certificate, hence the rewriting bridge.
 Usage: `tools/rbuild fetch //trust/demo:demo DEMO; system/trust/demo/interop.sh DEMO WORKDIR [PORT]`.
 
+## Real https sites after wave 7 (by hand, 2026-12-24)
+
+`build/web.elf` (this branch) under QEMU TCG (`-m 256M`, QEMU user networking and its DNS, an
+empty store disk), `https://SITE/` typed into the address line, the browser's serial log read
+after each (`web: got`/`failed`, `web: took`). The chains were read on the host with
+`openssl s_client` restricted to TLS 1.3, ChaCha20-Poly1305 and X25519. Compare the table in
+`system/browse/README.md` (before wave 7).
+
+| Site | Result | Time | Chain, and why |
+|---|---|---|---|
+| www.debian.org | loaded, secure | 2.8 s | RSA, Let's Encrypt, ISRG Root X1; SHA-256 |
+| www.gnu.org | no answer in time | 60 s | the host could not reach it either at the time (curl over TLS 1.3 timed out after 30 s); not a TLS failure |
+| www.python.org | loaded, secure | 0.8 s | RSA, GlobalSign; SHA-256 |
+| www.google.com | loaded, secure | 3.4 s | P-256 leaf, RSA CAs |
+| www.rust-lang.org | redirected to https://rust-lang.org/, loaded, secure | 3.7 s | RSA, Let's Encrypt |
+| www.mozilla.org | loaded, secure | 2.4 s | RSA, Let's Encrypt |
+| www.kernel.org | **loaded, secure (new)** | 2.1 s | RSA leaf; GlobalSign Atlas R46 DV TLS CA and Root R46 signed sha384WithRSAEncryption |
+| example.com | Certificate not accepted | 2.0 s | Cloudflare TLS Issuing ECC CA 3 (P-256) is signed ecdsa-with-SHA384 by SSL.com TLS Transit ECC CA R2, a P-384 key |
+| github.com | Certificate not accepted | 2.1 s | Sectigo DV E36 (P-256) signed ecdsa-with-SHA384 by the P-384 root Sectigo E46 |
+| www.wikipedia.org | Certificate not accepted | 0.3 s | the leaf is signed ecdsa-with-SHA384 by Let's Encrypt YE1, a P-384 key |
+| www.cloudflare.com | Certificate not accepted | 2.0 s | GTS WE1 (P-256) signed ecdsa-with-SHA384 by GTS Root R4, a P-384 key |
+
+So SHA-384 and SHA-512 RSA chains now load (kernel.org); every remaining refusal has a P-384
+key signing a certificate of the chain, which `trust` does not verify yet (`system/p384` is not
+wired in), and those roots (Sectigo E46, GTS Root R4, ISRG Root X2) are dropped by `roots` for
+their P-384 keys.
+
 ## Not established
 
 Authentication, as proved, rests on these, none of which is proved here:
 
+- **P-384.** Certificate signatures by P-384 keys and ecdsa_secp384r1_sha384 CertificateVerify
+  are refused (no P-384 verifier in this crate yet).
 - **The trust anchors given.** `Authenticated` is relative to the anchors passed to `Trust::new`;
   anyone holding an anchor's key can impersonate any name. No anchor set is shipped.
 - **The clock value given.** Validity is checked against `now` as passed. Nothing checks that it
