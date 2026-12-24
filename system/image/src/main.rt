@@ -309,10 +309,63 @@ fn disk_size(disk: u32) -> Option<usize>
     Some(answer as usize)
 }
 
+/// How much the scan reads at a time when a record's bytes are not in its window: the 64 KiB
+/// aligned window the nucleus moves in one request (each request costs about the same whatever its
+/// size, and a larger buffer only costs more to fill).
+const SCAN_WINDOW: usize = 65536;
+
+/// The `len` bytes of the disk at `at`, and the scan's window after: from the window `(base, buf)`
+/// of bytes read before if they are in it, else read with `read_exact` from `at` rounded down to a
+/// multiple of `SCAN_WINDOW`, up to the next multiple, or further if the bytes asked for go further,
+/// or less if the disk (`rest` bytes from `at`) ends first; that read becomes the window. `io`: reads only,
+/// `len` bytes returned; and with every read right, if the window was the disk's bytes at `base`,
+/// the bytes returned are the disk's at `at`, and the window returned is the disk's bytes at its
+/// base.
+fn window_read(right: &DiskIn, disk: u32, base: usize, buf: Vec<u8>, at: usize, len: usize, rest: usize)
+    -> Option<(Vec<u8>, usize, Vec<u8>)>
+    requires { len ≤ rest }
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((r : List ℕ × ℕ × List ℕ) → result ≡ Some r
+          → (length r.0 ≡ len)
+            × ((d : List ℕ) → specs.ReadsOk disk d io.old io.new → buf ≡ specs.read d base (length buf)
+              → (r.0 ≡ specs.read d at len) × (r.2 ≡ specs.read d r.1 (length r.2))))
+    }
+{
+    if at >= base {
+        let k = at - base;
+        if k <= buf.len() {
+            if len <= buf.len() - k {
+                let part = files::copy(buf.as_slice().split_at(k).1.split_at(len).0);
+                return Some((part, base, buf));
+            }
+        }
+    }
+    let k = at % SCAN_WINDOW;
+    let start = at - k;
+    let need = match k.checked_add(len) {
+        Some(need) => need,
+        None => return None,
+    };
+    let left = match k.checked_add(rest) {
+        Some(left) => left,
+        None => return None,
+    };
+    let want = if need > SCAN_WINDOW { need } else if left < SCAN_WINDOW { left } else { SCAN_WINDOW };
+    let fresh = match read_exact(right, disk, start, want) {
+        Some(fresh) => fresh,
+        None => return None,
+    };
+    let part = files::copy(fresh.as_slice().split_at(k).1.split_at(len).0);
+    Some((part, start, fresh))
+}
+
 /// Reads the log of a disk of `size` bytes one record at a time and builds its index, keeping no
 /// object: for each record its first 9 bytes, then the whole record (whose checksum covers it),
-/// parsed as `Store::recover` parses it. It stops where no record parses; `None` if a read failed.
-/// `scanned`: with every read right, the index is the log's (`specs.Scanned`).
+/// parsed as `Store::recover` parses it, both through the window (`window_read`). It stops where no
+/// record parses; `None` if a read failed. `scanned`: with every read right, the index is the log's
+/// (`specs.Scanned`).
 fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
     always io { ⊤ }
     ensures io {
@@ -323,18 +376,22 @@ fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
 {
     let mut index = Index::new();
     let mut end: usize = 0;
+    let mut base: usize = 0;
+    let mut window: Vec<u8> = Vec::new();
     loop {
         let rem = size - end;
         let h = if rem < 9 { rem } else { 9 };
-        let header = match read_exact(right, disk, end, h) {
-            Some(header) => header,
+        let (header, base1, window1) = match window_read(right, disk, base, window, end, h, rem) {
+            Some(got) => got,
             None => return None,
         };
         let n = record_want(header.as_slice(), rem);
-        let bytes = match read_exact(right, disk, end, n) {
-            Some(bytes) => bytes,
+        let (bytes, base2, window2) = match window_read(right, disk, base1, window1, end, n, rem) {
+            Some(got) => got,
             None => return None,
         };
+        base = base2;
+        window = window2;
         match parse_record(bytes.as_slice()) {
             Some((Record::Put(data), used)) => {
                 let at = match end.checked_add(9) {
