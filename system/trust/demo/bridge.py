@@ -86,7 +86,10 @@ def rewrite_flight(recs, client_hello):
         if content[0] == 15 and mode.startswith("resign:"):
             signer = serialization.load_pem_private_key(open(mode.split(":")[1], "rb").read(), None)
             signed = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + hashlib.sha256(transcript).digest()
-            if isinstance(signer, ec.EllipticCurvePrivateKey):
+            if isinstance(signer, ec.EllipticCurvePrivateKey) and signer.curve.name == "secp384r1":
+                sig = signer.sign(signed, ec.ECDSA(hashes.SHA384()))
+                scheme = 0x0503
+            elif isinstance(signer, ec.EllipticCurvePrivateKey):
                 sig = signer.sign(signed, ec.ECDSA(hashes.SHA256()))
                 scheme = 0x0403
             else:

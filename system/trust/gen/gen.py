@@ -79,16 +79,18 @@ ecleaf = cert("www.ec.test", elk, "EC Intermediate", eik, 22, sans=["www.ec.test
 ec384sig = cert("sha384.ec.test", elk, "EC Intermediate", eik, 23, sans=["sha384.ec.test"], h=hashes.SHA384())
 # a P-384 leaf key under the P-256 intermediate
 p384leaf = cert("p384.ec.test", e384, "EC Intermediate", eik, 24, sans=["p384.ec.test"])
-# a P-384 intermediate under the P-256 root, and a leaf it signs: its key is not P-256
+# a P-384 intermediate under the P-256 root, and a leaf it signs with ecdsa-with-SHA256 (refused:
+# a P-384 key is accepted only with ecdsa-with-SHA384), and one it signs with ecdsa-with-SHA384
 p384inter = cert("EC 384 Intermediate", e384, "EC Root", erk, 25, ca=True, pathlen=0)
 p384child = cert("child.ec.test", elk, "EC 384 Intermediate", e384, 26, sans=["child.ec.test"])
+p384child384 = cert("child384.ec.test", elk, "EC 384 Intermediate", e384, 31, sans=["child384.ec.test"], h=hashes.SHA384())
 # mixed: a P-256 intermediate under the RSA root (RSA signature), an RSA leaf under it (ECDSA signature)
 minter = cert("Mixed Intermediate", eik, "Trust Root", rk, 27, ca=True, pathlen=0)
 mleaf = cert("mixed.trust.test", lk, "Mixed Intermediate", eik, 28, sans=["mixed.trust.test"])
 # an unknown P-256 root with the same name as ours, an intermediate and a leaf under it
 eoroot = cert("EC Root", eok, "EC Root", eok, 29, ca=True, pathlen=1)
 eointer = cert("EC Intermediate", eik, "EC Root", eok, 30, ca=True, pathlen=0)
-for c, k in [(eroot, erk), (einter, erk), (ecleaf, eik), (ec384sig, eik), (p384leaf, eik), (p384inter, erk), (p384child, e384),
+for c, k in [(eroot, erk), (einter, erk), (ecleaf, eik), (ec384sig, eik), (p384leaf, eik), (p384inter, erk), (p384child, e384), (p384child384, e384),
              (minter, rk), (mleaf, eik), (eoroot, eok), (eointer, eok)]:
     check(c, k)
 ebad = bytearray(der(ecleaf)); ebad[-3] ^= 1     # a byte of s in the ECDSA signature (DER, near the end)
@@ -124,6 +126,6 @@ for n, b in [("ROOT", der(root)), ("INTER", der(inter)), ("LEAF", der(leaf)), ("
              ("P384LEAF", der(p384leaf)), ("P384INTER", der(p384inter)), ("P384CHILD", der(p384child)),
              ("MINTER", der(minter)), ("MLEAF", der(mleaf)), ("EOROOT", der(eoroot)), ("EOINTER", der(eointer)),
              ("EBADSIG", bytes(ebad)), ("ECV", ecv), ("ECV_OTHER", ecv_other), ("ECV_384", ecv_384), ("ECV_ELEAF", ecv_eleaf),
-             ("SHA512", der(sha512)), ("INTER384", der(inter384)), ("LAXROOT", laxroot), ("CV384", cv384), ("CV512", cv512)]:
+             ("SHA512", der(sha512)), ("INTER384", der(inter384)), ("LAXROOT", laxroot), ("CV384", cv384), ("CV512", cv512), ("P384CHILD384", der(p384child384))]:
     out.append("pub const %s: &[u8] = %s;" % (n, lit(b)))
 print("\n".join(out))
