@@ -554,7 +554,7 @@ From `image` on the display:
   a record update compute, so `SendInv`, `TcbOk`, `RecvInv` of `congest t ..` need no proof. A
   function that pattern-matches on the event (`queued (congest t ..) ev` vs `queued t ev`) does
   get stuck: prove it equal by cases on `ev` (all `refl`).
-- **An inductive "either a progress measure grew or the property holds" relation**
+- **An "either a progress measure grew or the property holds" relation**
   (`WinStep t buf n r = (unsent t buf + n ≤ unsent r.0 r.1) ⊎ WinOk r.0`) proved per spec
   function with a few combinators (`win-cond`, `win-along`, `win-stay`) keeps a whole-machine
   theorem to one small lemma per function.
