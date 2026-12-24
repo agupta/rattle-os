@@ -773,3 +773,28 @@ object in memory.
   before and after.
 - Roots history (`roots`, `checkout ROOT`) only if the above is done.
 - You own `image`, `imagelib`, `store`; `desktop`, `edit/demo` only where a signature forces it.
+
+## rich: styled inline text and more of HTML (crates `system/doc`, `system/html`, `system/browse`, `system/nav`, branch `rich`)
+
+Parts 3 and 4 of `text`, not started there (its README notes sketch a plan: mark-up stays in
+the document bytes so the round trip is kept, style is packed into the cell value alongside
+the code point, links are tracked per span).
+- `doc`: inline spans within a block: bold, italic, code, link(target). Own-format syntax for
+  them with the parse/print round trip and `Normal` kept; layout wraps the visible characters
+  (mark-up takes no cells) with the wrap theorems over visible text; each laid-out cell carries
+  (code point, style, optional link index); the view's pixel theorem draws style (bold: the
+  glyph OR its copy shifted one pixel; italic and code: colour; link: colour and underline).
+- `browse`: links are spans; `n`/`p` walk links in document order (several per line), the
+  selected link is highlighted cell-exactly, Enter follows it, a mouse click on a link's cells
+  follows it; the link-target theorem restated per span. Link lines of the old kind still work.
+- `html`: `a` inline within its paragraph; `b/strong/i/em/code/kbd/samp/tt`; `h1..h6`; `ul`,
+  `ol` (numbered, nested with indentation), `blockquote` (prefix), `pre`, `hr`, `br`, `dl`;
+  tables as one row per line with cells joined by ` | `; `img` as `[image: ALT]` (a link to
+  the image address) until images are drawn; `title` to the page title. The text theorem
+  restated precisely: which words are added (numbers, bars, prefixes) and that all source
+  text is otherwise preserved in order.
+- Python models (`system/browse/demo`, `tests/web.py`, `tests/desktop.py`, the html model) kept
+  in step; the QEMU sessions gain a page exercising spans and several links on one line.
+- If the whole cannot be finished with proofs, finish `doc`+`browse` spans completely before
+  starting the html elements, and report where it stands; no unproved code on the branch.
+- You own `doc`, `html`, `browse`, `nav`; `desktop` only where a signature forces it.
