@@ -1,0 +1,115 @@
+/// `decode_body`'s result: 0 for `None`, 1 for `Some(d)` with `d == want`, 2 for another value.
+#[partial]
+fn decoded(lim: usize, c: Coding, b: &[u8], want: &[u8]) -> u8 {
+    match decode_body(lim, c, b) {
+        None => 0,
+        Some(d) => {
+            if same(&d, want) {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+#[test]
+#[partial]
+fn decode_vectors() {
+    // identity: the body itself, whatever the limit (the cap is the machine's check).
+    assert!(decoded(1, Coding::Identity, TEXT, TEXT) == 1);
+    assert!(decoded(100000, Coding::Gzip, GZ, TEXT) == 1);
+    assert!(decoded(100000, Coding::Deflate, ZL, TEXT) == 1);
+    // deflate sent as raw DEFLATE (no zlib wrapper) is accepted.
+    assert!(decoded(100000, Coding::Deflate, RAW, TEXT) == 1);
+    // A gzip body is not a zlib one, and the other way round.
+    assert!(decoded(100000, Coding::Gzip, ZL, TEXT) == 0);
+    assert!(decoded(100000, Coding::Deflate, GZ, TEXT) == 0);
+    // A bad CRC-32, an unknown coding.
+    assert!(decoded(100000, Coding::Gzip, BAD_GZ, TEXT) == 0);
+    assert!(decoded(100000, Coding::Unknown, GZ, TEXT) == 0);
+    // The limit is on the decoded size: at it, and one below it.
+    assert!(decoded(TEXT_LEN, Coding::Gzip, GZ, TEXT) == 1);
+    assert!(decoded(TEXT_LEN - 1, Coding::Gzip, GZ, TEXT) == 0);
+    assert!(decoded(TEXT_LEN, Coding::Deflate, ZL, TEXT) == 1);
+    assert!(decoded(TEXT_LEN - 1, Coding::Deflate, ZL, TEXT) == 0);
+    assert!(decoded(TEXT_LEN - 1, Coding::Deflate, RAW, TEXT) == 0);
+    // An empty body is empty in every coding.
+    assert!(decoded(0, Coding::Gzip, b"", b"") == 1);
+    assert!(decoded(0, Coding::Unknown, b"", b"") == 1);
+}
+
+/// The fetch's response to `bytes` (in one piece), with cap `cap`.
+#[partial]
+fn answer(cap: usize, response: &[u8]) -> crate::Fetch {
+    let mut p = params();
+    p.cap = cap;
+    let mut f = established(b"http://10.0.2.2/z", p);
+    act(&mut f, Event::Out(Output::Data(3, bytes(response))));
+    f
+}
+
+#[partial]
+fn body_is(f: &crate::Fetch, want: &[u8]) -> bool {
+    match &f.status {
+        Status::Done(r) => r.status == 200 && same(&r.body, want),
+        _ => false,
+    }
+}
+
+#[test]
+#[partial]
+fn decoded_responses() {
+    let g = answer(100000, R_GZIP);
+    assert!(body_is(&g, TEXT));
+    assert!(same(&kinds(&g), &[3]));
+    // The headers are kept as they came, Content-Encoding included.
+    match &g.status {
+        Status::Done(r) => {
+            assert!(r.headers.len() == 2);
+            assert!(same(&r.headers[0].value, b"gzip"));
+        }
+        _ => assert!(false),
+    }
+    assert!(body_is(&answer(100000, R_DEFLATE), TEXT));
+    assert!(body_is(&answer(100000, R_RAW), TEXT));
+    // Chunked transfer coding and gzip content coding together.
+    assert!(body_is(&answer(100000, R_CHUNKED_GZIP), TEXT));
+    // No Content-Encoding: the gzip bytes are the body.
+    assert!(body_is(&answer(100000, R_PLAIN_GZ), GZ));
+    // Decoded size at the cap, and over it (the bytes sent are under it).
+    assert!(body_is(&answer(TEXT_LEN, R_GZIP), TEXT));
+    let over = answer(TEXT_LEN - 1, R_GZIP);
+    assert!(error_kind(&over.status) == 14);
+    assert!(same(&kinds(&over), &[3]));
+    // An empty body under a coding we do not decode is fine.
+    let e = answer(10, R_EMPTY);
+    match &e.status {
+        Status::Done(r) => assert!(r.status == 204 && r.body.len() == 0),
+        _ => assert!(false),
+    }
+}
+
+#[test]
+#[partial]
+fn undecodable_responses() {
+    // br, a broken gzip body, two codings: never shown as they are.
+    let b = answer(100000, R_BR);
+    assert!(error_kind(&b.status) == 14);
+    assert!(same(&kinds(&b), &[3]));
+    assert!(b.phase == 5);
+    assert!(error_kind(&answer(100000, R_BAD).status) == 14);
+    assert!(error_kind(&answer(100000, R_TWICE).status) == 14);
+    // A redirect's own body is not decoded: it is dropped, and the redirect followed.
+    let r = answer(100000, R_REDIRECT_BR);
+    assert!(status_kind(&r.status) == 0);
+    assert!(r.phase == 2);
+    assert!(same(&kinds(&r), &[3, 1]));
+    // The same body through the peer's close.
+    let mut c = established(b"http://10.0.2.2/z", params());
+    act(&mut c, Event::Out(Output::Data(3, bytes(b"HTTP/1.0 200 OK\r\nContent-Encoding: gzip\r\n\r\n"))));
+    act(&mut c, Event::Out(Output::Data(3, bytes(GZ))));
+    assert!(status_kind(&c.status) == 0);
+    act(&mut c, Event::Out(Output::Status(3, State::CloseWait)));
+    assert!(body_is(&c, TEXT));
+}
