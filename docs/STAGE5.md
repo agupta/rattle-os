@@ -559,3 +559,53 @@ The store is content-addressed: objects have hashes, not names. People need name
   (PageUp/PageDown over the last N lines) if time allows.
 - Keep every existing theorem (strengthen, don't weaken); extend `tests/desktop.py` (close,
   resize, maximize, title) with the pixel model.
+
+# Stage 5, wave 9 interfaces
+
+## relayout: pages that fit their window (crates `system/doc`, `system/browse`, `system/nav`, `system/desktop`, `system/term`, branch `relayout`)
+
+- A browser window's page is laid out at the window's column count: layout width becomes a
+  parameter of the page (`browse`'s `Page` invariant restated over a width field instead of the
+  constant 126; the 126-column entry points stay as the instance at 126 with their theorems).
+  On `Resized`, the session re-lays-out the current page (and history entries lazily) with
+  `doc`'s wrap theorems at the new width; the scroll position keeps the same top source line
+  where possible (state exactly what is proved about it).
+- Terminal scrollback: `term` keeps the last N lines that scrolled off (N fixed, say 1000);
+  PageUp/PageDown move a view offset; any typed key snaps back to the bottom. Spec: the picture
+  at offset k is the grid of lines `[total−rows−k, total−k)` of the transcript's line list;
+  offset 0 is the existing `screen_px`.
+- `desktop` uses both; `tests/desktop.py` extended with its pixel model (resize a browser
+  narrower: text re-wraps; scroll a terminal back and forward).
+- You own `doc`, `browse`, `nav`, `term`, `desktop` (strengthen only). Not `desk`.
+
+## pki: chains as the web sends them (crates `system/trust`, `system/p384`, branch `pki`)
+
+- Path building: the server's chain is checked upward from the leaf and accepted at the first
+  certificate that is signed by a trust anchor *or is byte-equal to one / carries an anchor's
+  subject and key*, ignoring whatever the server sent above it (cross-signed roots: example.com
+  sends SSL.com's root cross-signed by a root outside the bundle). `Authenticated` keeps its
+  meaning: a chain of valid signatures from an anchor's key to the leaf key, names and dates
+  checked; say precisely what changed in `ChainOk`.
+- ecdsa-with-SHA256 signatures by P-384 keys.
+- P-384 speed: about 20 s per verification under QEMU TCG is too slow. Profile on Linux
+  (`perf`/timing of the test binary), then improve with proofs kept (windowed or wNAF scalar
+  multiplication, Shamir's trick for u1·G+u2·Q, mixed Jacobian-affine addition, fewer field
+  reductions). Report before/after times for `verify_der` on Linux and under TCG. The same
+  for `p256` only if cheap.
+- By hand at the end: the real-site table again with `build/web.elf` (ordinary `GET /` only).
+- You own `trust`, `p384`, `p256`, `x509`, `roots` (strengthen only). Nothing else.
+
+## nuc: nucleus upkeep (`nucleus/`, `tests/`, branch `nuc`)
+
+- `smp4_fault_threads` and `smp4_shoot_unmap` are timing-dependent (each failed once in
+  `make test`, pass alone most runs): the first expects "stopping N thread(s) on other CPUs",
+  which the kernel rightly omits when no sibling thread is RUNNING on another CPU at the fault.
+  Make the tests deterministic without weakening what they check (e.g. the test program waits
+  until its spinners are observed running on other CPUs before faulting; or accept both
+  outcomes but assert the stop when it applies). Find and explain the shoot_unmap failure; if
+  it is a kernel bug, fix it. Show 20 consecutive passes of each.
+- The e1000 receive ring is 16 buffers; bursts drop frames (the lossy-transfer times and the
+  netd ping issue noted in `system/netd/README.md`). Enlarge within the line budget and
+  measure `tests/fetch.py` / stack lossy times before and after.
+- Budget: the nucleus stays at or under 1,500 lines (`cat nucleus/* | wc -l`, now 1,374).
+- You own `nucleus/` and the nucleus tests in `tests/`. No `system/` changes.
