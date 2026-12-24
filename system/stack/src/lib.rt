@@ -33,11 +33,13 @@ pub struct Config {
     pub netmask: [u8; 4],
 }
 
-/// An ARP cache entry: `ip` is at hardware address `mac`.
+/// An ARP cache entry: `ip` is at hardware address `mac`, learned `age` timer inputs ago.
 #[derive(Clone, Copy)]
 pub struct ArpEntry {
     pub ip: [u8; 4],
     pub mac: [u8; 6],
+    /// Timer inputs since the entry was learned; it is dropped at `route::ARP_TTL`.
+    pub age: u32,
 }
 
 /// An IPv4 packet waiting for the hardware address of its next hop `hop`.
@@ -232,6 +234,7 @@ fn on_timer(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
     ensures config { st.new.cfg ≡ st.old.cfg }
     ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
     ensures slots { specs.Ticked st.old.slots st.new.slots result }
+    ensures cache { st.new.cache ≡ st.old.cache }
 {
     let mut outs = Vec::new();
     let mut k = 0;
@@ -241,6 +244,17 @@ fn on_timer(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
         k += 1;
     }
     outs
+}
+
+/// The timer: the ARP cache ages (`route::age`), then every slot's connection gets `Tick`.
+fn on_tick(st: &mut Stack, out: &mut Vec<Vec<u8>>) -> Vec<Output>
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures frames { specs.Sent st.old.cfg st.new.cache out.old out.new }
+    ensures slots { specs.Ticked st.old.slots st.new.slots result }
+    ensures cache { (st.new.cache ≡ specs.age st.old.cache) × specs.Fresh st.new.cache }
+{
+    route::age(&mut st.cache);
+    on_timer(st, out)
 }
 
 /// Opens a connection to `ip`, `port` in the first free slot, from the next local port that no
@@ -347,10 +361,14 @@ fn dispatch(st: &mut Stack, input: Input, out: &mut Vec<Vec<u8>>) -> Vec<Output>
         (f : List ℕ) (src : List ℕ) (h : _) (p : List ℕ) → input ≡ types.Frame f
         → specs.classify st.old.cfg f ≡ types.TcpIn src h p → specs.HeaderOk h
     }
+    // The timer ages the ARP cache: every entry a tick older, none `arp_ttl` ticks old.
+    ensures arp_expiry {
+        input ≡ types.Timer → (st.new.cache ≡ specs.age st.old.cache) × specs.Fresh st.new.cache
+    }
 {
     match input {
         Input::Frame(f) => on_frame(st, f, out),
-        Input::Timer => on_timer(st, out),
+        Input::Timer => on_tick(st, out),
         Input::Connect(ip, port) => on_connect(st, ip, port, out),
         Input::Write(k, bytes) => on_slot(st, k, Event::Send(bytes), out),
         Input::Shutdown(k) => on_slot(st, k, Event::Close, out),
@@ -418,6 +436,12 @@ impl Stack {
         // application has been told for the slot keep satisfying tcp's `RecvInv` (a prefix of S,
         // each byte once, in order), unless `Connect` reused the slot.
         ensures in_order { specs.InOrder self.old.cfg input self.old.slots self.new.slots result }
+        // ARP expiry: the timer makes every cache entry a tick older and drops those that reach
+        // `arp_ttl` (300 timer inputs), so no entry is older than that and a dropped address is
+        // resolved again (an ARP request) when a packet next needs it.
+        ensures arp_expiry {
+            input ≡ types.Timer → (self.new.cache ≡ specs.age self.old.cache) × specs.Fresh self.new.cache
+        }
     {
         tcbs_ok(&self.slots);
         dispatch(self, input, out)
