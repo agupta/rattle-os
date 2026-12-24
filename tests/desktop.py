@@ -29,7 +29,7 @@ system/desk/demo/session.py's model, drawn below a 24-pixel bar; a terminal is g
 browser (system/browse/demo/session.py, with tests/web.py's answers for its loads) drawn at its
 window's size (1016 x 720 at first) and laid out at its columns and rows without a pointer, its status line along the
 bottom, its window titled with the page's first line. The server's requests (with the
-User-Agent header) are checked too.
+User-Agent and Accept-Encoding headers) are checked too.
 
 The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
 """
@@ -842,7 +842,7 @@ def main():
         stop.set()
         relayer.join(2)
         server.close()
-    requests = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n\r\n" % p
+    requests = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p
                 for p in (b"/index.doc", b"/about.doc")]
     checks = [
         (ok1, "the first boot went as the model says"),
@@ -852,7 +852,7 @@ def main():
         ("rattle image: 1 objects, root none" in text2, "the second boot found the object on the disk"),
         ("rattle image: 3 objects, root %s" % notes_root(NOTES_TEXT) in text3,
          "the third boot found the saved file's text and directory, and the root naming it"),
-        (server.requests == requests, "the server's requests, with the User-Agent header: %d" % len(requests)),
+        (server.requests == requests, "the server's requests, with the User-Agent and Accept-Encoding headers: %d" % len(requests)),
         (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries) and {q[0] for q in dns.queries} == {"www.web.test"},
          "DNS asked only for www.web.test, A queries"),
     ]
