@@ -23,7 +23,6 @@ pub mod files;
 use authority::{ConsoleIn, DiskIn, DiskOut};
 use cap::{Cap, Rights, Table};
 use chan::{channel, Receiver, Sender};
-use journal::Journal;
 use lazy::Lazy;
 use names::Dir;
 use store::{parse_record, record_want, sha256, Index, Record};
@@ -36,6 +35,8 @@ use std::mem;
 use std::os::linux;
 use std::thread;
 use term::{Keymap, Screen, TEXT_COLS, TEXT_ROWS};
+
+ghost { use Rattle.shell.specs as shell };
 
 /// What a command writes to the disk (`Journal::plan`).
 #[derive(Drop)]
@@ -308,10 +309,63 @@ fn disk_size(disk: u32) -> Option<usize>
     Some(answer as usize)
 }
 
+/// How much the scan reads at a time when a record's bytes are not in its window: the 64 KiB
+/// aligned window the nucleus moves in one request (each request costs about the same whatever its
+/// size, and a larger buffer only costs more to fill).
+const SCAN_WINDOW: usize = 65536;
+
+/// The `len` bytes of the disk at `at`, and the scan's window after: from the window `(base, buf)`
+/// of bytes read before if they are in it, else read with `read_exact` from `at` rounded down to a
+/// multiple of `SCAN_WINDOW`, up to the next multiple, or further if the bytes asked for go further,
+/// or less if the disk (`rest` bytes from `at`) ends first; that read becomes the window. `io`: reads only,
+/// `len` bytes returned; and with every read right, if the window was the disk's bytes at `base`,
+/// the bytes returned are the disk's at `at`, and the window returned is the disk's bytes at its
+/// base.
+fn window_read(right: &DiskIn, disk: u32, base: usize, buf: Vec<u8>, at: usize, len: usize, rest: usize)
+    -> Option<(Vec<u8>, usize, Vec<u8>)>
+    requires { len ≤ rest }
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((r : List ℕ × ℕ × List ℕ) → result ≡ Some r
+          → (length r.0 ≡ len)
+            × ((d : List ℕ) → specs.ReadsOk disk d io.old io.new → buf ≡ specs.read d base (length buf)
+              → (r.0 ≡ specs.read d at len) × (r.2 ≡ specs.read d r.1 (length r.2))))
+    }
+{
+    if at >= base {
+        let k = at - base;
+        if k <= buf.len() {
+            if len <= buf.len() - k {
+                let part = files::copy(buf.as_slice().split_at(k).1.split_at(len).0);
+                return Some((part, base, buf));
+            }
+        }
+    }
+    let k = at % SCAN_WINDOW;
+    let start = at - k;
+    let need = match k.checked_add(len) {
+        Some(need) => need,
+        None => return None,
+    };
+    let left = match k.checked_add(rest) {
+        Some(left) => left,
+        None => return None,
+    };
+    let want = if need > SCAN_WINDOW { need } else if left < SCAN_WINDOW { left } else { SCAN_WINDOW };
+    let fresh = match read_exact(right, disk, start, want) {
+        Some(fresh) => fresh,
+        None => return None,
+    };
+    let part = files::copy(fresh.as_slice().split_at(k).1.split_at(len).0);
+    Some((part, start, fresh))
+}
+
 /// Reads the log of a disk of `size` bytes one record at a time and builds its index, keeping no
 /// object: for each record its first 9 bytes, then the whole record (whose checksum covers it),
-/// parsed as `Store::recover` parses it. It stops where no record parses; `None` if a read failed.
-/// `scanned`: with every read right, the index is the log's (`specs.Scanned`).
+/// parsed as `Store::recover` parses it, both through the window (`window_read`). It stops where no
+/// record parses; `None` if a read failed. `scanned`: with every read right, the index is the log's
+/// (`specs.Scanned`).
 fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
     always io { ⊤ }
     ensures io {
@@ -322,18 +376,22 @@ fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
 {
     let mut index = Index::new();
     let mut end: usize = 0;
+    let mut base: usize = 0;
+    let mut window: Vec<u8> = Vec::new();
     loop {
         let rem = size - end;
         let h = if rem < 9 { rem } else { 9 };
-        let header = match read_exact(right, disk, end, h) {
-            Some(header) => header,
+        let (header, base1, window1) = match window_read(right, disk, base, window, end, h, rem) {
+            Some(got) => got,
             None => return None,
         };
         let n = record_want(header.as_slice(), rem);
-        let bytes = match read_exact(right, disk, end, n) {
-            Some(bytes) => bytes,
+        let (bytes, base2, window2) = match window_read(right, disk, base1, window1, end, n, rem) {
+            Some(got) => got,
             None => return None,
         };
+        base = base2;
+        window = window2;
         match parse_record(bytes.as_slice()) {
             Some((Record::Put(data), used)) => {
                 let at = match end.checked_add(9) {
@@ -480,7 +538,7 @@ fn session(
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     kbd: Option<File>,
     input: ConsoleIn,
@@ -504,14 +562,86 @@ fn session(
 
 // ---- The shell
 
-/// Runs one command. `Some(status)` ends the shell. Its contract (`specs.Ran`) says every system call
-/// it makes, in order.
+/// What `get HASH` prints, read from the disk (`fetch`, which checks the hash): the object and a
+/// LF, or `not found` (`shell.found_text`); `None` if a read failed.
+fn get_text(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy, hash: &[u8; 32]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) (s : specs.State) → specs.Holds d journal.now s → specs.ReadsOk disk d io.old io.new
+          → (result ≡ None) ⊎ (result ≡ Some (shell.found_text (specs.lookup s.0 hash.now))))
+    }
+{
+    match fetch(table, disk_cap, disk, journal, hash) {
+        Some(Some(bytes)) => {
+            let mut text = bytes;
+            text.push(10);
+            Some(text)
+        }
+        Some(None) => Some(b"not found\n".to_vec()),
+        None => None,
+    }
+}
+
+/// Prints a text read from the disk, or, if a read failed (`None`), a message saying so.
+fn report(table: &Table, screen: &Cap, display: &mut Option<Display>, text: Option<Vec<u8>>) -> Option<u8>
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io {
+        ((t : List ℕ) → text ≡ Some t → specs.Prints (specs.fb_of display.old) t io.old io.new result)
+        × (text ≡ None → (bytes : List ℕ) × specs.Shows (specs.fb_of display.old) bytes io.old io.new result)
+    }
+{
+    match text {
+        Some(t) => {
+            if !say(table, screen, display, t.as_slice()) {
+                return Some(2);
+            }
+            return None;
+        }
+        None => {
+            if !say(table, screen, display, b"error: the disk read failed\n") {
+                return Some(2);
+            }
+            return None;
+        }
+    }
+}
+
+/// `get HASH` on the lazy journal: the object read from the disk and printed with a LF, or `not
+/// found`, or a message if the read failed (`specs.Reports`); the journal and the disk are untouched.
+fn run_get(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &Lazy,
+    display: &mut Option<Display>,
+    hash: &[u8; 32],
+) -> Option<u8>
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io {
+        specs.ForAll disk journal.now io.old io.new (λ s d'.
+            specs.Reports disk (specs.fb_of display.old) (shell.found_text (specs.lookup s.0 hash.now)) io.old io.new result
+            × specs.Holds d' journal.now s)
+    }
+{
+    let text = get_text(table, disk_cap, disk, journal, hash);
+    report(table, screen, display, text)
+}
+
+/// Runs one command. `Some(status)` ends the shell. Its contract (`specs.LazyRan`) says every system
+/// call it makes, in order, for every store the journal's index describes on the disk (`specs.Ran`),
+/// and that the disk then holds the journal after it. A `get` reads its object from the disk
+/// (`run_get`); every other command goes to `run_change`.
 fn run_command(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     cmd: Command,
 ) -> Option<u8>
@@ -520,8 +650,40 @@ fn run_command(
     ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
     ensures io {
-        specs.Ran disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
+        specs.LazyRan disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old cmd io.old io.new result journal.new
+        × (journal.new.2 ≡ journal.old.2)
+    }
+{
+    match cmd {
+        Command::Get(hash) => run_get(table, screen, disk_cap, disk, journal, display, &hash),
+        Command::Put(text) => run_change(table, screen, disk_cap, disk, journal, display, Command::Put(text)),
+        Command::Root => run_change(table, screen, disk_cap, disk, journal, display, Command::Root),
+        Command::SetRoot(hash) => run_change(table, screen, disk_cap, disk, journal, display, Command::SetRoot(hash)),
+        Command::Help => run_change(table, screen, disk_cap, disk, journal, display, Command::Help),
+        Command::Halt => run_change(table, screen, disk_cap, disk, journal, display, Command::Halt),
+    }
+}
+
+/// Runs one command other than `get`, through the journal: its record (if any) on the disk, synced,
+/// before its output (`specs.LazyRan`).
+fn run_change(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Lazy,
+    display: &mut Option<Display>,
+    cmd: Command,
+) -> Option<u8>
+    requires apart { specs.Apart disk (specs.fb_of display.old) }
+    requires other { specs.NotGet cmd }
+    ensures fits { specs.Fits cmd }
+    ensures kept { specs.Keeps display.old display.new }
+    always io { ⊤ }
+    ensures io {
+        specs.LazyRan disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old cmd io.old io.new result journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
@@ -680,16 +842,100 @@ fn line_of(prefix: &[u8], name: &[u8]) -> Vec<u8>
     out
 }
 
+/// Whether the disk holds `object` under `hash`: the object read back (`fetch`) and compared.
+/// `held`: with every read right, the store the index describes holds it.
+fn stored(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy, hash: &[u8; 32], object: &[u8]) -> bool
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) (s : specs.State) → specs.Holds d journal.now s → specs.ReadsOk disk d io.old io.new
+          → result ≡ true → specs.lookup s.0 hash.now ≡ Some object.now)
+    }
+{
+    match fetch(table, disk_cap, disk, journal, hash) {
+        Some(Some(bytes)) => files::same(bytes.as_slice(), object),
+        Some(None) => false,
+        None => false,
+    }
+}
+
+/// The root directory, read from the disk: the directory the root names, or the empty one if it
+/// names none (`specs.current_dir`); `None` if a read failed.
+fn read_dir(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy) -> Option<Dir>
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) (s : specs.State) → specs.Holds d journal.now s → specs.ReadsOk disk d io.old io.new
+          → (result ≡ None) ⊎ (result ≡ Some (specs.current_dir s)))
+    }
+{
+    let root = match journal.index().root() {
+        Some(root) => root,
+        None => return Some(Dir::new()),
+    };
+    match fetch(table, disk_cap, disk, journal, &root) {
+        Some(Some(bytes)) => match Dir::parse(bytes.as_slice()) {
+            Some(dir) => Some(dir),
+            None => Some(Dir::new()),
+        },
+        Some(None) => Some(Dir::new()),
+        None => None,
+    }
+}
+
+/// What `ls` prints, read from the disk (`specs.ls_text`); `None` if a read failed.
+fn ls_bytes(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy) -> Option<Vec<u8>>
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) (s : specs.State) → specs.Holds d journal.now s → specs.ReadsOk disk d io.old io.new
+          → (result ≡ None) ⊎ (result ≡ Some (specs.ls_text s)))
+    }
+{
+    match read_dir(table, disk_cap, disk, journal) {
+        Some(dir) => Some(files::ls_of(&dir)),
+        None => None,
+    }
+}
+
+/// What `cat NAME` prints, read from the disk (`specs.cat_text`); `None` if a read failed.
+fn cat_bytes(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy, name: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) (s : specs.State) → specs.Holds d journal.now s → specs.ReadsOk disk d io.old io.new
+          → (result ≡ None) ⊎ (result ≡ Some (specs.cat_text s name.now)))
+    }
+{
+    let dir = match read_dir(table, disk_cap, disk, journal) {
+        Some(dir) => dir,
+        None => return None,
+    };
+    let hash = match dir.lookup(name) {
+        Some(hash) => hash,
+        None => return Some(b"not found\n".to_vec()),
+    };
+    match fetch(table, disk_cap, disk, journal, &hash) {
+        Some(Some(bytes)) => {
+            let mut text = bytes;
+            text.push(10);
+            Some(text)
+        }
+        Some(None) => Some(b"not found\n".to_vec()),
+        None => None,
+    }
+}
+
 /// Makes `dir` the root directory, as `files::set_dir` does but in the shell's own loop: `put` its
-/// encoding, then, if that let the shell go on and the store holds it, `set-root` to its hash. The
-/// answer is the status of the command that stopped the shell, if one did, and whether the root is
-/// now the directory's hash (`specs.Sets`).
+/// encoding, then, if that let the shell go on and the disk holds it (read back), `set-root` to its
+/// hash. The answer is the status of the command that stopped the shell, if one did, and whether
+/// the root is now the directory's hash (`specs.LazySets`).
 fn set_named(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     dir: &Dir,
 ) -> (Option<u8>, bool)
@@ -697,8 +943,8 @@ fn set_named(
     ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
     ensures io {
-        specs.Sets disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 dir.now io.old io.new result.0 result.1 journal.new.0 journal.new.1
+        specs.LazySets disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old dir.now io.old io.new result.0 result.1 journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
@@ -708,29 +954,29 @@ fn set_named(
         Some(st) => return (Some(st), false),
         None => {}
     }
-    if !files::holds(journal.store(), &dh, bytes.as_slice()) {
+    if !stored(table, disk_cap, disk, journal, &dh, bytes.as_slice()) {
         return (None, false);
     }
     match run_command(table, screen, disk_cap, disk, journal, display, Command::SetRoot(dh)) {
         Some(st) => return (Some(st), false),
         None => {}
     }
-    match journal.store().root() {
+    match journal.index().root() {
         Some(r) => (None, files::same(&r, &dh)),
         None => (None, false),
     }
 }
 
 /// Saves `text` as `name` from the directory `dir`, as `files::save` does but in the shell's own
-/// loop: `put` the text; if that let the shell go on and the store holds it, bind the name to its
-/// hash and make that directory the root (`set_named`). The answer is as `set_named`'s
-/// (`specs.Saves`).
+/// loop: `put` the text; if that let the shell go on and the disk holds it (read back), bind the
+/// name to its hash and make that directory the root (`set_named`). The answer is as `set_named`'s
+/// (`specs.LazySaves`).
 fn save_named(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     dir: Dir,
     name: &[u8],
@@ -740,9 +986,8 @@ fn save_named(
     ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
     ensures io {
-        specs.Saves disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 name.now text.now dir io.old io.new result.0 result.1
-          journal.new.0 journal.new.1
+        specs.LazySaves disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old name.now text.now dir io.old io.new result.0 result.1 journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
@@ -751,7 +996,7 @@ fn save_named(
         Some(st) => return (Some(st), false),
         None => {}
     }
-    if !files::holds(journal.store(), &h, text) {
+    if !stored(table, disk_cap, disk, journal, &h, text) {
         return (None, false);
     }
     let mut dir = dir;
@@ -792,13 +1037,14 @@ fn finish(
     None
 }
 
-/// Runs a command over names (`specs.Did`). `Some(status)` ends the shell.
+/// Runs a command over names (`specs.LazyDid`): the root directory and files are read from the
+/// disk. `Some(status)` ends the shell.
 fn run_named(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     cmd: Named,
 ) -> Option<u8>
@@ -806,34 +1052,34 @@ fn run_named(
     ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
     ensures io {
-        specs.Did disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
+        specs.LazyDid disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old cmd io.old io.new result journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
     match cmd {
         Named::Ls => {
-            let text = files::ls_text(journal.store());
-            if !say(table, screen, display, text.as_slice()) {
-                return Some(2);
-            }
-            return None;
+            let text = ls_bytes(table, disk_cap, disk, journal);
+            return report(table, screen, display, text);
         }
         Named::Cat(name) => {
-            let text = files::cat_text(journal.store(), name.as_slice());
-            if !say(table, screen, display, text.as_slice()) {
-                return Some(2);
-            }
-            return None;
+            let text = cat_bytes(table, disk_cap, disk, journal, name.as_slice());
+            return report(table, screen, display, text);
         }
         Named::SaveAs(name, text) => {
-            let dir = files::current_dir(journal.store());
+            let dir = match read_dir(table, disk_cap, disk, journal) {
+                Some(dir) => dir,
+                None => return report(table, screen, display, None),
+            };
             let done = save_named(table, screen, disk_cap, disk, journal, display, dir, name.as_slice(), text.as_slice());
             let good = line_of(b"saved ", name.as_slice());
             return finish(table, screen, display, done.0, done.1, good.as_slice(), b"error: the save failed\n");
         }
         Named::Rm(name) => {
-            let mut dir = files::current_dir(journal.store());
+            let mut dir = match read_dir(table, disk_cap, disk, journal) {
+                Some(dir) => dir,
+                None => return report(table, screen, display, None),
+            };
             match dir.lookup(name.as_slice()) {
                 Some(_) => {}
                 None => {
@@ -851,13 +1097,13 @@ fn run_named(
     }
 }
 
-/// Runs one finished line. `Some(status)` ends the shell.
+/// Runs one finished line (`specs.LazyHandled`). `Some(status)` ends the shell.
 fn handle_line(
     table: &Table,
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     line: &[u8],
 ) -> Option<u8>
@@ -865,8 +1111,8 @@ fn handle_line(
     ensures kept { specs.Keeps display.old display.new }
     always io { ⊤ }
     ensures io {
-        specs.Handled disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 io.old io.new result journal.new.0 journal.new.1
+        specs.LazyHandled disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old io.old io.new result journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
@@ -894,15 +1140,15 @@ fn serve(
     screen: &Cap,
     disk_cap: &Cap,
     disk: u32,
-    journal: &mut Journal,
+    journal: &mut Lazy,
     display: &mut Option<Display>,
     input: &Receiver<Vec<u8>>,
 ) -> u8
     requires apart { specs.Apart disk (specs.fb_of display.old) }
     always io { ⊤ }
     ensures io {
-        specs.Served disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.2 io.old io.new journal.old.0 journal.old.1 result journal.new.0 journal.new.1
+        specs.LazyServed disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old io.old io.new result journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
@@ -944,18 +1190,18 @@ fn serve(
 }
 
 /// The banner: how many objects the store has, and its root.
-fn banner(table: &Table, screen: &Cap, display: &mut Option<Display>, journal: &Journal, read_only: bool) -> bool
+fn banner(table: &Table, screen: &Cap, display: &mut Option<Display>, journal: &Lazy, read_only: bool) -> bool
     always io { ⊤ }
 {
     let mut text = Vec::new();
     for &b in b"rattle image: " {
         text.push(b);
     }
-    push_decimal(&mut text, journal.store().len());
+    push_decimal(&mut text, journal.index().len());
     for &b in b" objects, root " {
         text.push(b);
     }
-    match journal.store().root() {
+    match journal.index().root() {
         Some(hash) => {
             let digits = encode_hash(&hash);
             for &b in digits.as_slice() {
@@ -1070,18 +1316,31 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &
             return 1;
         }
     };
-    let contents = match authority::disk_in(table, root_disk) {
-        Some(right) => read_disk(&right, disk),
-        None => None,
-    };
-    let bytes = match contents {
-        Some(bytes) => bytes,
+    let size = match disk_size(disk) {
+        Some(size) => size,
         None => {
             let _ = say(table, screen, &mut display, b"fatal: cannot read the disk\n");
             return 1;
         }
     };
-    let (mut journal, repair) = Journal::boot(bytes.as_slice());
+    let scanned = match authority::disk_in(table, root_disk) {
+        Some(right) => scan(&right, disk, size),
+        None => None,
+    };
+    let (index, end, repair) = match scanned {
+        Some(found) => found,
+        None => {
+            let _ = say(table, screen, &mut display, b"fatal: cannot read the disk\n");
+            return 1;
+        }
+    };
+    let mut journal = match Lazy::new(index, end, size) {
+        Some(journal) => journal,
+        None => {
+            let _ = say(table, screen, &mut display, b"fatal: cannot read the disk\n");
+            return 1;
+        }
+    };
     if repair && writable {
         if !repair_disk(table, root_disk, disk, journal.end()) {
             let _ = say(table, screen, &mut display, b"fatal: cannot write the disk\n");

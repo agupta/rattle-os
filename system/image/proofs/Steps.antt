@@ -1,0 +1,427 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Steps ⦃this_target : ThisTarget⦄ where
+
+-- Commands in a row on the lazy journal (wave 13): `LazySets` and `LazySaves` from `LazyRan` of
+-- each command and the reads between them. The disk after one command holds the journal after it
+-- (`LazyRan`'s last clause), and reads leave the disk as it was, so the next clause applies to the
+-- same disk and the store after the command.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌&&◌
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.store.specs.Log use State, lookup
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.names.specs.Names use Dir, print, name_ok
+from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
+from Rattle.image.specs.Disk use Fits
+from Rattle.image.specs.Io use All, Apart, DiskRead, Ran, Reads, disk_after
+from Rattle.image.specs.Session use Within
+from Rattle.image.specs.Save use Sets, Saves, Did, Ends, saved_text, removed_text, save_failed_text, change_failed_text
+from Rattle.image.specs.Io use Quiet, Segment, Prints, Shown
+from Rattle.image.specs.Files use current_dir
+from Rattle.names.specs.Names use unbind
+from Rattle.image.types use Named, Ls, Cat, SaveAs, Rm
+from Rattle.image.specs.Loop use LazyDid, LazyHandled, LazyServing, LazyServed
+from Rattle.image.specs.Session use Handled, Serves, Served, serves_start, serves_echo, serves_command
+from Rattle.image.specs.Io use Keeps, Closes, ConsoleWrite, fb_of
+from Rattle.image.types use Display
+from Rattle.image.crate.proofs.Session use keeps-apart, keeps-within
+from Rattle.image.crate.proofs.Model use segment-join
+from Rattle.image.crate.proofs.Named use ends-within, apart-within
+from Rattle.image.crate.proofs.Commands use quiet-keeps-all, prints-shown, shown-quiet
+from Rattle.image.specs.Files use saved_dir
+from Rattle.image.specs.Lazy use LazyModel, Holds, ReadsIn, ReadsOk
+from Rattle.image.specs.Loop use ForAll, LazyRan, LazySets, LazySaves
+from Rattle.image.crate.proofs.Model use disk_after-append
+from Rattle.image.crate.proofs.Lazy use reads-in-prefix, reads-in-suffix, reads-keep
+from Rattle.image.crate.proofs.Named use ran-within, sets-within
+from Rattle.image.crate.proofs.Loop use reads-ok-of, holds-root
+
+-- ---- Splitting the calls
+
+pub join2 : (a m b n1 n2 : List Exchange) → a ++ n1 ≡ m → m ++ n2 ≡ b → a ++ (n1 ++ n2) ≡ b
+join2 a m b n1 n2 e1 e2 = sym (append_assoc a n1 n2) ∙ ap (λ l. l ++ n2) e1 ∙ e2
+
+pub join3 : (a m m1 b n1 n2 n3 : List Exchange) → a ++ n1 ≡ m → m ++ n2 ≡ m1 → m1 ++ n3 ≡ b
+    → a ++ (n1 ++ (n2 ++ n3)) ≡ b
+join3 a m m1 b n1 n2 n3 e1 e2 e3 = join2 a m b n1 (n2 ++ n3) e1 (join2 m m1 b n2 n3 e2 e3)
+
+-- Calls, then reads: each part with every read right, and the disk after both is the disk after the
+-- calls.
+pub split2 : (f : ℕ) (d : List ℕ) (n1 nr : List Exchange) → All (DiskRead f) nr → ReadsIn f d (n1 ++ nr)
+    → ReadsIn f d n1 × ReadsIn f (disk_after f d n1) nr × (disk_after f d (n1 ++ nr) ≡ disk_after f d n1)
+split2 f d n1 nr all ri =
+    (reads-in-prefix f d n1 nr ri, reads-in-suffix f d n1 nr ri,
+      disk_after-append f d n1 nr ∙ reads-keep f (disk_after f d n1) nr all)
+
+-- Calls, reads, then calls.
+pub split3 : (f : ℕ) (d : List ℕ) (n1 nr n3 : List Exchange) → All (DiskRead f) nr → ReadsIn f d (n1 ++ (nr ++ n3))
+    → ReadsIn f d n1 × ReadsIn f (disk_after f d n1) nr × ReadsIn f (disk_after f d n1) n3
+      × (disk_after f d (n1 ++ (nr ++ n3)) ≡ disk_after f (disk_after f d n1) n3)
+split3 f d n1 nr n3 all ri =
+    let d1 = disk_after f d n1 in
+    let rest = reads-in-suffix f d n1 (nr ++ n3) ri in
+    let keep : disk_after f d1 nr ≡ d1 = reads-keep f d1 nr all in
+    (reads-in-prefix f d n1 (nr ++ n3) ri, reads-in-prefix f d1 nr n3 rest,
+      subst (λ q. ReadsIn f q n3) keep (reads-in-suffix f d1 nr n3 rest),
+      disk_after-append f d n1 (nr ++ n3) ∙ disk_after-append f d1 nr n3 ∙ ap (λ q. disk_after f q n3) keep)
+
+-- A command that let the shell go on leaves a disk that holds the journal after it.
+pub held-after : (d : List ℕ) (j : LazyModel) (s : State) (r : Option ℕ) → r ≡ None → (r ≡ Some 3) ⊎ Holds d j s → Holds d j s
+held-after d j s r rn (inl r3) = absurd (cc only (rn, r3))
+held-after d j s r rn (inr h) = h
+
+-- ---- The screen given up on the way
+
+pub lazy-within : (f : ℕ) (v v' : Option ℕ) → Within v v' → Apart f v → (w : Bool) (j : LazyModel) (c : Command)
+    (a b : List Exchange) (r : Option ℕ) (j' : LazyModel)
+    → LazyRan f v' w j c a b r j' → LazyRan f v w j c a b r j'
+lazy-within f v v' wi apt w j c a b r j' (n, is, k) =
+    (n, is, λ d s h ri. let (s', ran, out) = k d s h ri in (s', ran-within f v v' wi apt w s j.1 j.2 c a b r s' j'.1 ran, out))
+
+pub lazy-sets-within : (f : ℕ) (v v' : Option ℕ) → Within v v' → Apart f v → (w : Bool) (j : LazyModel) (nd : Dir)
+    (a b : List Exchange) (stop : Option ℕ) (ok : Bool) (j' : LazyModel)
+    → LazySets f v' w j nd a b stop ok j' → LazySets f v w j nd a b stop ok j'
+lazy-sets-within f v v' wi apt w j nd a b stop ok j' (n, is, k) =
+    (n, is, λ d s h ri. let (s', st, out) = k d s h ri in (s', sets-within f v v' wi apt w s j.1 j.2 nd a b stop ok s' j'.1 st, out))
+
+-- ---- Making a directory the root (`set_named`)
+
+-- The `put` of its encoding stopped the shell.
+pub lazy-sets-stop : (f : ℕ) (v : Option ℕ) (w : Bool) (j j1 : LazyModel) (nd : Dir) (t1 : List ℕ) (a b : List Exchange)
+    (r stop : Option ℕ) (ok : Bool)
+    → t1 ≡ print nd → Fits (Put t1) → LazyRan f v w j (Put t1) a b r j1 → stop ≡ r → ok ≡ false
+    → LazySets f v w j nd a b stop ok j1
+lazy-sets-stop f v w j j1 nd t1 a b r stop ok tp fits (n, is, k) sr nok =
+    (n, is, λ d s h ri.
+      let (s1, ran, out) = k d s h ri in
+      (s1, inl (r, subst (λ q. Fits (Put q)) tp fits, subst (λ q. Ran f v w s j.1 j.2 (Put q) a b r s1 j1.1) tp ran, sr, nok),
+        subst (λ q. (q ≡ Some 3) ⊎ Holds (disk_after f d n) j1 s1) (sym sr) out))
+
+-- The `put` went on, but the disk didn't hold the encoding when read back.
+pub lazy-sets-unchecked : (f : ℕ) (v : Option ℕ) (w : Bool) (j j1 : LazyModel) (nd : Dir) (t1 : List ℕ) (a m b : List Exchange)
+    (r1 stop : Option ℕ) (ok : Bool)
+    → t1 ≡ print nd → Fits (Put t1) → LazyRan f v w j (Put t1) a m r1 j1 → r1 ≡ None → Reads f m b
+    → stop ≡ None → ok ≡ false
+    → LazySets f v w j nd a b stop ok j1
+lazy-sets-unchecked f v w j j1 nd t1 a m b r1 stop ok tp fits (n1, is1, k1) rn (nr, isr, allr) sn nok =
+    (n1 ++ nr, join2 a m b n1 nr is1 isr, λ d s h ri.
+      let (ri1, rir, da) = split2 f d n1 nr allr ri in
+      let (s1, ran1, out1) = k1 d s h ri1 in
+      let h1 = held-after (disk_after f d n1) j1 s1 r1 rn out1 in
+      let ran1' : Ran f v w s j.1 j.2 (Put (print nd)) a m None s1 j1.1 =
+          subst (λ q. Ran f v w s j.1 j.2 (Put q) a m None s1 j1.1) tp (subst (λ q. Ran f v w s j.1 j.2 (Put t1) a m q s1 j1.1) rn ran1) in
+      (s1, inr (m, b, s1, j1.1, subst (λ q. Fits (Put q)) tp fits, ran1', (nr, isr, allr), inl (refl, refl, refl, sn, nok)),
+        inr (subst (λ q. Holds q j1 s1) (sym da) h1)))
+
+-- The `put`, the read back, then the `set-root` to its hash.
+pub lazy-sets-pair : (f : ℕ) (v v2 : Option ℕ) (w : Bool) (j j1 j2 : LazyModel) (nd : Dir) (t1 h : List ℕ)
+    (a m m1 b : List Exchange) (r1 r : Option ℕ) (ok : Bool)
+    → Within v v2 → Apart f v
+    → t1 ≡ print nd → Fits (Put t1) → LazyRan f v w j (Put t1) a m r1 j1 → r1 ≡ None → j1.2 ≡ j.2
+    → Reads f m m1 → ((d : List ℕ) (s : State) → Holds d j1 s → ReadsOk f d m m1 → lookup s.0 h ≡ Some (print nd))
+    → h ≡ sha256 (print nd) → Fits (SetRoot h) → LazyRan f v2 w j1 (SetRoot h) m1 b r j2
+    → (ok ≡ true → (r ≡ None) × (j2.0.1 ≡ Some h))
+    → LazySets f v w j nd a b r ok j2
+lazy-sets-pair f v v2 w j j1 j2 nd t1 h a m m1 b r1 r ok wi apt tp fits1 (n1, is1, k1) rn sz (nr, isr, allr) held hp fits2 (n3, is3, k3) okc =
+    (n1 ++ (nr ++ n3), join3 a m m1 b n1 nr n3 is1 isr is3, λ d s hd ri.
+      let d1 = disk_after f d n1 in
+      let (ri1, rir, ri3, da) = split3 f d n1 nr n3 allr ri in
+      let (s1, ran1, out1) = k1 d s hd ri1 in
+      let h1 = held-after d1 j1 s1 r1 rn out1 in
+      let got = held d1 s1 h1 (reads-ok-of f d1 m m1 nr isr rir) in
+      let (s2, ran2, out2) = k3 d1 s1 h1 ri3 in
+      let ran1' : Ran f v w s j.1 j.2 (Put (print nd)) a m None s1 j1.1 =
+          subst (λ q. Ran f v w s j.1 j.2 (Put q) a m None s1 j1.1) tp (subst (λ q. Ran f v w s j.1 j.2 (Put t1) a m q s1 j1.1) rn ran1) in
+      let ran2w = ran-within f v v2 wi apt w s1 j1.1 j1.2 (SetRoot h) m1 b r s2 j2.1 ran2 in
+      let ran2' : Ran f v w s1 j1.1 j.2 (SetRoot (sha256 (print nd))) m1 b r s2 j2.1 =
+          subst (λ q. Ran f v w s1 j1.1 j.2 (SetRoot q) m1 b r s2 j2.1) hp
+            (subst (λ q. Ran f v w s1 j1.1 q (SetRoot h) m1 b r s2 j2.1) sz ran2w) in
+      let okc' : ok ≡ true → (r ≡ None) × (s2.1 ≡ Some (sha256 (print nd))) = λ ty.
+          let (rn2, rt) = okc ty in
+          (rn2, holds-root (disk_after f d1 n3) j2 s2 (held-after (disk_after f d1 n3) j2 s2 r rn2 out2) ∙ rt ∙ ap Some hp) in
+      (s2, inr (m, m1, s1, j1.1, subst (λ q. Fits (Put q)) tp fits1, ran1', (nr, isr, allr),
+          inr (r, subst (λ q. lookup s1.0 q ≡ Some (print nd)) hp got, subst (λ q. Fits (SetRoot q)) hp fits2, ran2', refl, okc')),
+        subst (λ q. (r ≡ Some 3) ⊎ Holds q j2 s2) (sym da) out2))
+
+-- ---- A save (`save_named`)
+
+-- The `put` of the text stopped the shell.
+pub lazy-saves-stop : (f : ℕ) (v : Option ℕ) (w : Bool) (j j1 : LazyModel) (name text : List ℕ) (dir : Dir) (t1 : List ℕ)
+    (a b : List Exchange) (r stop : Option ℕ) (ok : Bool)
+    → t1 ≡ text → Fits (Put t1) → LazyRan f v w j (Put t1) a b r j1 → stop ≡ r → ok ≡ false
+    → LazySaves f v w j name text dir a b stop ok j1
+lazy-saves-stop f v w j j1 name text dir t1 a b r stop ok tp fits (n, is, k) sr nok =
+    (n, is, λ d s h ri.
+      let (s1, ran, out) = k d s h ri in
+      (s1, inl (r, subst (λ q. Fits (Put q)) tp fits, subst (λ q. Ran f v w s j.1 j.2 (Put q) a b r s1 j1.1) tp ran, sr, nok),
+        subst (λ q. (q ≡ Some 3) ⊎ Holds (disk_after f d n) j1 s1) (sym sr) out))
+
+-- The `put` went on, but the disk didn't hold the text when read back.
+pub lazy-saves-unchecked : (f : ℕ) (v : Option ℕ) (w : Bool) (j j1 : LazyModel) (name text : List ℕ) (dir : Dir) (t1 : List ℕ)
+    (a m b : List Exchange) (r1 stop : Option ℕ) (ok : Bool)
+    → t1 ≡ text → Fits (Put t1) → LazyRan f v w j (Put t1) a m r1 j1 → r1 ≡ None → Reads f m b
+    → stop ≡ None → ok ≡ false
+    → LazySaves f v w j name text dir a b stop ok j1
+lazy-saves-unchecked f v w j j1 name text dir t1 a m b r1 stop ok tp fits (n1, is1, k1) rn (nr, isr, allr) sn nok =
+    (n1 ++ nr, join2 a m b n1 nr is1 isr, λ d s h ri.
+      let (ri1, rir, da) = split2 f d n1 nr allr ri in
+      let (s1, ran1, out1) = k1 d s h ri1 in
+      let h1 = held-after (disk_after f d n1) j1 s1 r1 rn out1 in
+      let ran1' : Ran f v w s j.1 j.2 (Put text) a m None s1 j1.1 =
+          subst (λ q. Ran f v w s j.1 j.2 (Put q) a m None s1 j1.1) tp (subst (λ q. Ran f v w s j.1 j.2 (Put t1) a m q s1 j1.1) rn ran1) in
+      (s1, inr (m, b, s1, j1.1, subst (λ q. Fits (Put q)) tp fits, ran1', (nr, isr, allr), inl (refl, refl, refl, sn, nok)),
+        inr (subst (λ q. Holds q j1 s1) (sym da) h1)))
+
+-- The text put and read back, then the name, not a name: nothing more.
+pub lazy-saves-unnamed : (f : ℕ) (v : Option ℕ) (w : Bool) (j j1 : LazyModel) (name text : List ℕ) (dir : Dir) (t1 h : List ℕ)
+    (a m b : List Exchange) (r1 stop : Option ℕ) (ok : Bool)
+    → t1 ≡ text → Fits (Put t1) → LazyRan f v w j (Put t1) a m r1 j1 → r1 ≡ None
+    → Reads f m b → ((d : List ℕ) (s : State) → Holds d j1 s → ReadsOk f d m b → lookup s.0 h ≡ Some text) → h ≡ sha256 text
+    → name_ok name ≡ false → stop ≡ None → ok ≡ false
+    → LazySaves f v w j name text dir a b stop ok j1
+lazy-saves-unnamed f v w j j1 name text dir t1 h a m b r1 stop ok tp fits (n1, is1, k1) rn (nr, isr, allr) held hp bad sn nok =
+    (n1 ++ nr, join2 a m b n1 nr is1 isr, λ d s hd ri.
+      let d1 = disk_after f d n1 in
+      let (ri1, rir, da) = split2 f d n1 nr allr ri in
+      let (s1, ran1, out1) = k1 d s hd ri1 in
+      let h1 = held-after d1 j1 s1 r1 rn out1 in
+      let got = held d1 s1 h1 (reads-ok-of f d1 m b nr isr rir) in
+      let ran1' : Ran f v w s j.1 j.2 (Put text) a m None s1 j1.1 =
+          subst (λ q. Ran f v w s j.1 j.2 (Put q) a m None s1 j1.1) tp (subst (λ q. Ran f v w s j.1 j.2 (Put t1) a m q s1 j1.1) rn ran1) in
+      (s1, inr (m, b, s1, j1.1, subst (λ q. Fits (Put q)) tp fits, ran1', (nr, isr, allr),
+          inr (subst (λ q. lookup s1.0 q ≡ Some text) hp got, inl (bad, refl, refl, refl, sn, nok))),
+        inr (subst (λ q. Holds q j1 s1) (sym da) h1)))
+
+-- The text put and read back, then `Sets` for the directory with the name bound.
+pub lazy-saves-pair : (f : ℕ) (v v2 : Option ℕ) (w : Bool) (j j1 j2 : LazyModel) (name text : List ℕ) (dir nd : Dir)
+    (t1 h : List ℕ) (a m m1 b : List Exchange) (r1 stop : Option ℕ) (ok : Bool)
+    → Within v v2 → Apart f v
+    → t1 ≡ text → Fits (Put t1) → LazyRan f v w j (Put t1) a m r1 j1 → r1 ≡ None → j1.2 ≡ j.2
+    → Reads f m m1 → ((d : List ℕ) (s : State) → Holds d j1 s → ReadsOk f d m m1 → lookup s.0 h ≡ Some text) → h ≡ sha256 text
+    → nd ≡ saved_dir dir name text → LazySets f v2 w j1 nd m1 b stop ok j2
+    → LazySaves f v w j name text dir a b stop ok j2
+lazy-saves-pair f v v2 w j j1 j2 name text dir nd t1 h a m m1 b r1 stop ok wi apt tp fits1 (n1, is1, k1) rn sz (nr, isr, allr) held hp nn (n3, is3, k3) =
+    (n1 ++ (nr ++ n3), join3 a m m1 b n1 nr n3 is1 isr is3, λ d s hd ri.
+      let d1 = disk_after f d n1 in
+      let (ri1, rir, ri3, da) = split3 f d n1 nr n3 allr ri in
+      let (s1, ran1, out1) = k1 d s hd ri1 in
+      let h1 = held-after d1 j1 s1 r1 rn out1 in
+      let got = held d1 s1 h1 (reads-ok-of f d1 m m1 nr isr rir) in
+      let (s2, st, out2) = k3 d1 s1 h1 ri3 in
+      let ran1' : Ran f v w s j.1 j.2 (Put text) a m None s1 j1.1 =
+          subst (λ q. Ran f v w s j.1 j.2 (Put q) a m None s1 j1.1) tp (subst (λ q. Ran f v w s j.1 j.2 (Put t1) a m q s1 j1.1) rn ran1) in
+      let stw = sets-within f v v2 wi apt w s1 j1.1 j1.2 nd m1 b stop ok s2 j2.1 st in
+      let st' : Sets f v w s1 j1.1 j.2 (saved_dir dir name text) m1 b stop ok s2 j2.1 =
+          subst (λ q. Sets f v w s1 j1.1 j.2 q m1 b stop ok s2 j2.1) nn
+            (subst (λ q. Sets f v w s1 j1.1 q nd m1 b stop ok s2 j2.1) sz stw) in
+      (s2, inr (m, m1, s1, j1.1, subst (λ q. Fits (Put q)) tp fits1, ran1', (nr, isr, allr),
+          inr (subst (λ q. lookup s1.0 q ≡ Some text) hp got, inr st')),
+        subst (λ q. (stop ≡ Some 3) ⊎ Holds q j2 s2) (sym da) out2))
+
+-- ---- Commands over names (`run_named`)
+
+-- Calls that leave the disk and the journal as they were (reads, and what goes to the console and
+-- the screen): `Did` for every store the index describes, from a fact about it with every read right.
+pub lazy-did-quiet : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (n : Named) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Segment (Quiet f v) a b → j' ≡ j
+    → ((d : List ℕ) (s : State) → Holds d j s → ReadsOk f d a b → Did f v w s j.1 j.2 n a b r s j.1)
+    → LazyDid f v w j n a b r j'
+lazy-did-quiet f v w j j' n a b r apt (nq, is, all) jj k =
+    (nq, is, λ d s h ri.
+      let did = k d s h (reads-ok-of f d a b nq is ri) in
+      (s, subst (λ q. Did f v w s j.1 j.2 n a b r s q) (sym (ap (λ q. q.1) jj)) did,
+        inr (subst (λ q. Holds (disk_after f d nq) q s) (sym jj) (subst (λ q. Holds q j s) (sym (quiet-keeps-all f v apt d nq all)) h))))
+
+-- After a save or an `rm`: nothing but the console and the screen; status 3 only from a command.
+pub ends-quiet : (f : ℕ) (v : Option ℕ) (good bad : List ℕ) (stop : Option ℕ) (ok : Bool) (a b : List Exchange) (r : Option ℕ)
+    → Ends v good bad stop ok a b r → Segment (Quiet f v) a b
+ends-quiet f v good bad stop ok a b r (inl (st, _, same, _)) = ([], append-nil a ∙ same, tt)
+ends-quiet f v good bad stop ok a b r (inr (_, pr)) = shown-quiet f v a b (prints-shown v (cond ok good bad) a b r pr)
+
+pub ends-stop : (v : Option ℕ) (good bad : List ℕ) (stop : Option ℕ) (ok : Bool) (a b : List Exchange) (r : Option ℕ)
+    → Ends v good bad stop ok a b r → stop ≡ Some 3 → r ≡ Some 3
+ends-stop v good bad stop ok a b r (inl (st, e1, _, e2)) s3 = e2 ∙ sym e1 ∙ s3
+ends-stop v good bad stop ok a b r (inr (sn, _)) s3 = absurd (cc only (sn, s3))
+
+-- Reads, calls, then quiet calls: every read right in the first two parts; the disk after all of
+-- them is the disk after the middle part.
+pub rcq-reads : (f : ℕ) (d : List ℕ) (nr ns ne : List Exchange) → All (DiskRead f) nr → ReadsIn f d (nr ++ (ns ++ ne))
+    → ReadsIn f d nr × ReadsIn f d ns
+rcq-reads f d nr ns ne allr ri =
+    let rest = subst (λ q. ReadsIn f q (ns ++ ne)) (reads-keep f d nr allr) (reads-in-suffix f d nr (ns ++ ne) ri) in
+    (reads-in-prefix f d nr (ns ++ ne) ri, reads-in-prefix f d ns ne rest)
+
+pub rcq-disk : (f : ℕ) (v : Option ℕ) → Apart f v → (d : List ℕ) (nr ns ne : List Exchange) → All (DiskRead f) nr
+    → All (Quiet f v) ne → disk_after f d (nr ++ (ns ++ ne)) ≡ disk_after f d ns
+rcq-disk f v apt d nr ns ne allr alle =
+    disk_after-append f d nr (ns ++ ne) ∙ ap (λ q. disk_after f q (ns ++ ne)) (reads-keep f d nr allr)
+    ∙ disk_after-append f d ns ne ∙ quiet-keeps-all f v apt (disk_after f d ns) ne alle
+
+-- `save NAME TEXT`: the root directory read, a save from it, then `Ends`.
+pub lazy-did-save : (f : ℕ) (v v2 : Option ℕ) (w : Bool) (j j' : LazyModel) (name text : List ℕ) (dir : Dir)
+    (a m0 m b : List Exchange) (stop r : Option ℕ) (ok : Bool)
+    → Within v v2 → Apart f v → Reads f a m0
+    → ((d : List ℕ) (s : State) → Holds d j s → ReadsOk f d a m0 → dir ≡ current_dir s)
+    → LazySaves f v w j name text dir m0 m stop ok j'
+    → Ends v2 (saved_text name) save_failed_text stop ok m b r
+    → LazyDid f v w j (SaveAs name text) a b r j'
+lazy-did-save f v v2 w j j' name text dir a m0 m b stop r ok wi apt (nr, isr, allr) rd (ns, iss, ks) en =
+    let apt2 = apart-within f v v2 wi apt in
+    let (ne, ise, alle) = ends-quiet f v2 (saved_text name) save_failed_text stop ok m b r en in
+    (nr ++ (ns ++ ne), join3 a m0 m b nr ns ne isr iss ise, λ d s h ri.
+      let (rir, ris) = rcq-reads f d nr ns ne allr ri in
+      let dd = rd d s h (reads-ok-of f d a m0 nr isr rir) in
+      let (s', sv, out) = ks d s h ris in
+      let da = rcq-disk f v2 apt2 d nr ns ne allr alle in
+      (s', (m0, (nr, isr, allr), inr (m, stop, ok, subst (λ q. Saves f v w s j.1 j.2 name text q m0 m stop ok s' j'.1) dd sv,
+          ends-within v v2 wi (saved_text name) save_failed_text stop ok m b r en)),
+        elim out [
+          | inl s3 ↦ inl (ends-stop v2 (saved_text name) save_failed_text stop ok m b r en s3)
+          | inr hd ↦ inr (subst (λ q. Holds q j' s') (sym da) hd)
+        ]))
+
+-- `rm NAME`: the root directory read, the directory without the name made the root, then `Ends`.
+pub lazy-did-rm : (f : ℕ) (v v2 : Option ℕ) (w : Bool) (j j' : LazyModel) (name : List ℕ) (nd : Dir)
+    (a m0 m b : List Exchange) (stop r : Option ℕ) (ok : Bool)
+    → Within v v2 → Apart f v → Reads f a m0
+    → ((d : List ℕ) (s : State) → Holds d j s → ReadsOk f d a m0 → nd ≡ unbind (current_dir s) name)
+    → LazySets f v w j nd m0 m stop ok j'
+    → Ends v2 (removed_text name) change_failed_text stop ok m b r
+    → LazyDid f v w j (Rm name) a b r j'
+lazy-did-rm f v v2 w j j' name nd a m0 m b stop r ok wi apt (nr, isr, allr) rd (ns, iss, ks) en =
+    let apt2 = apart-within f v v2 wi apt in
+    let (ne, ise, alle) = ends-quiet f v2 (removed_text name) change_failed_text stop ok m b r en in
+    (nr ++ (ns ++ ne), join3 a m0 m b nr ns ne isr iss ise, λ d s h ri.
+      let (rir, ris) = rcq-reads f d nr ns ne allr ri in
+      let dd = rd d s h (reads-ok-of f d a m0 nr isr rir) in
+      let (s', st, out) = ks d s h ris in
+      let da = rcq-disk f v2 apt2 d nr ns ne allr alle in
+      (s', (m0, (nr, isr, allr), inr (inr (m, stop, ok, subst (λ q. Sets f v w s j.1 j.2 q m0 m stop ok s' j'.1) dd st,
+          ends-within v v2 wi (removed_text name) change_failed_text stop ok m b r en))),
+        elim out [
+          | inl s3 ↦ inl (ends-stop v2 (removed_text name) change_failed_text stop ok m b r en s3)
+          | inr hd ↦ inr (subst (λ q. Holds q j' s') (sym da) hd)
+        ]))
+
+-- `ls`, `cat`: from `Reports` for every store the index describes (`reports-all`).
+pub lazy-did-reports : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (n : Named) (a b : List Exchange) (r : Option ℕ)
+    (P : State → Type 0) → ForAll f j a b (λ s d'. P s × Holds d' j s) → j' ≡ j
+    → ((s : State) → P s → Did f v w s j.1 j.2 n a b r s j.1)
+    → LazyDid f v w j n a b r j'
+lazy-did-reports f v w j j' n a b r P (nq, is, k) jj mk =
+    (nq, is, λ d s h ri.
+      let (p, h2) = k d s h ri in
+      (s, subst (λ q. Did f v w s j.1 j.2 n a b r s q) (sym (ap (λ q. q.1) jj)) (mk s p),
+        inr (subst (λ q. Holds (disk_after f d nq) q s) (sym jj) h2)))
+
+-- What a read gave, when it gave something.
+pub some-eq : {A : Type 0} (o : Option A) (x y : A) → o ≡ Some x → (o ≡ None) ⊎ (o ≡ Some y) → x ≡ y
+some-eq {A} o x y e (inl n) = absurd (cc only (e, n))
+some-eq {A} o x y e (inr s) = cc only (e, s)
+
+-- ---- A finished line (`handle_line`)
+
+pub lazy-handled-command : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Fits c → LazyRan f v w j c a b r j' → LazyHandled f v w j a b r j'
+lazy-handled-command f v w j j' c a b r fits (n, is, k) =
+    (n, is, λ d s h ri. let (s', ran, out) = k d s h ri in (s', inl (c, fits, ran), out))
+
+pub lazy-handled-named : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (nm : Named) (a b : List Exchange) (r : Option ℕ)
+    → LazyDid f v w j nm a b r j' → LazyHandled f v w j a b r j'
+lazy-handled-named f v w j j' nm a b r (n, is, k) =
+    (n, is, λ d s h ri. let (s', did, out) = k d s h ri in (s', inr (inr (nm, did)), out))
+
+-- A line that is no command: a message, nothing else.
+pub lazy-handled-message : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Segment (Shown v) a b → (r ≡ None) ⊎ (r ≡ Some 2) → j' ≡ j → LazyHandled f v w j a b r j'
+lazy-handled-message f v w j j' a b r apt seg rr jj =
+    let (n, is, all) = shown-quiet f v a b seg in
+    (n, is, λ d s h ri.
+      (s, inr (inl (refl, ap (λ q. q.1) jj, apt, seg, rr)),
+        inr (subst (λ q. Holds (disk_after f d n) q s) (sym jj) (subst (λ q. Holds q j s) (sym (quiet-keeps-all f v apt d n all)) h))))
+
+-- ---- The shell loop (`serve`)
+
+pub lazy-serving-start : (f : ℕ) (w : Bool) (j : LazyModel) (before : List Exchange) (display : Option Display)
+    → Apart f (fb_of display) → LazyServing f (fb_of display) w j before display j before
+lazy-serving-start f w j before display apt =
+    (inl refl, apt, refl, ([], append-nil before, λ d s h ri. (s, serves_start, h)))
+
+-- Console and screen writes (the echo, its paint), the screen kept or given up.
+pub lazy-serving-shown : (f : ℕ) (v : Option ℕ) (w : Bool) (j0 j : LazyModel) (before m a : List Exchange)
+    (display display' : Option Display)
+    → LazyServing f v w j0 before display j m → Segment (Shown (fb_of display)) m a → Keeps display display'
+    → LazyServing f v w j0 before display' j a
+lazy-serving-shown f v w j0 j before m a display display' (wi, apt, sz, (n1, is1, k1)) seg kp =
+    let (n2, is2, all2) = shown-quiet f (fb_of display) m a seg in
+    (keeps-within display display' kp wi, keeps-apart display display' kp apt, sz,
+      (n1 ++ n2, join2 before m a n1 n2 is1 is2, λ d s h ri.
+        let (s1, sv, h1) = k1 d s h (reads-in-prefix f d n1 n2 ri) in
+        let da : disk_after f d (n1 ++ n2) ≡ disk_after f d n1 =
+            disk_after-append f d n1 n2 ∙ quiet-keeps-all f (fb_of display) apt (disk_after f d n1) n2 all2 in
+        (s1, serves_echo m a s1 j.1 (fb_of display) sv wi seg, subst (λ q. Holds q j s1) (sym da) h1)))
+
+-- A line handled, and the shell goes on.
+pub lazy-serving-command : (f : ℕ) (v : Option ℕ) (w : Bool) (j0 j1 j2 : LazyModel) (before m a : List Exchange)
+    (display display' : Option Display) (r : Option ℕ)
+    → LazyServing f v w j0 before display j1 m → LazyHandled f (fb_of display) w j1 m a r j2 → j2.2 ≡ j1.2 → r ≡ None
+    → Keeps display display'
+    → LazyServing f v w j0 before display' j2 a
+lazy-serving-command f v w j0 j1 j2 before m a display display' r (wi, apt, sz, (n1, is1, k1)) (n2, is2, k2) sz2 rn kp =
+    (keeps-within display display' kp wi, keeps-apart display display' kp apt, sz2 ∙ sz,
+      (n1 ++ n2, join2 before m a n1 n2 is1 is2, λ d s h ri.
+        let d1 = disk_after f d n1 in
+        let (s1, sv, h1) = k1 d s h (reads-in-prefix f d n1 n2 ri) in
+        let (s2, hd, out) = k2 d1 s1 h1 (reads-in-suffix f d n1 n2 ri) in
+        let hd' : Handled f (fb_of display) w s1 j1.1 j0.2 m a None s2 j2.1 =
+            subst (λ q. Handled f (fb_of display) w s1 j1.1 q m a None s2 j2.1) sz
+              (subst (λ q. Handled f (fb_of display) w s1 j1.1 j1.2 m a q s2 j2.1) rn hd) in
+        (s2, serves_command m a s1 j1.1 s2 j2.1 (fb_of display) sv wi hd',
+          subst (λ q. Holds q j2 s2) (sym (disk_after-append f d n1 n2)) (held-after (disk_after f d1 n2) j2 s2 r rn out))))
+
+-- The end: an echo that couldn't be written to the console.
+pub lazy-served-console : (f : ℕ) (v : Option ℕ) (w : Bool) (j0 j j' : LazyModel) (before m a : List Exchange)
+    (display : Option Display)
+    → LazyServing f v w j0 before display j m → Segment ConsoleWrite m a → j' ≡ j
+    → LazyServed f v w j0 before a 2 j' × (j'.2 ≡ j0.2)
+lazy-served-console f v w j0 j j' before m a display (wi, apt, sz, (n1, is1, k1)) (n2, is2, all2) jj =
+    ((n1 ++ n2, join2 before m a n1 n2 is1 is2, λ d s h ri.
+        let (s1, sv, h1) = k1 d s h (reads-in-prefix f d n1 n2 ri) in
+        (s1, (m, s1, j.1, sv, inl (refl, ap (λ q. q.1) jj, refl, (n2, is2, all2))))),
+      ap (λ q. q.2) jj ∙ sz)
+
+-- The end: a line that ended the shell.
+pub lazy-served-handled : (f : ℕ) (v : Option ℕ) (w : Bool) (j0 j1 j2 : LazyModel) (before m a : List Exchange)
+    (display : Option Display) (r : Option ℕ) (status : ℕ)
+    → LazyServing f v w j0 before display j1 m → LazyHandled f (fb_of display) w j1 m a r j2 → j2.2 ≡ j1.2 → r ≡ Some status
+    → LazyServed f v w j0 before a status j2 × (j2.2 ≡ j0.2)
+lazy-served-handled f v w j0 j1 j2 before m a display r status (wi, apt, sz, (n1, is1, k1)) (n2, is2, k2) sz2 rs =
+    ((n1 ++ n2, join2 before m a n1 n2 is1 is2, λ d s h ri.
+        let d1 = disk_after f d n1 in
+        let (s1, sv, h1) = k1 d s h (reads-in-prefix f d n1 n2 ri) in
+        let (s2, hd, out) = k2 d1 s1 h1 (reads-in-suffix f d n1 n2 ri) in
+        let hd' : Handled f (fb_of display) w s1 j1.1 j0.2 m a (Some status) s2 j2.1 =
+            subst (λ q. Handled f (fb_of display) w s1 j1.1 q m a (Some status) s2 j2.1) sz
+              (subst (λ q. Handled f (fb_of display) w s1 j1.1 j1.2 m a q s2 j2.1) rs hd) in
+        (s2, (m, s1, j1.1, sv, inr (inl (fb_of display, wi, hd'))))),
+      sz2 ∙ sz)
+
+-- The end: the input ended, then perhaps an `fsync`.
+pub lazy-served-closes : (f : ℕ) (v : Option ℕ) (w : Bool) (j0 j j' : LazyModel) (before m a : List Exchange)
+    (display : Option Display) (r : ℕ)
+    → LazyServing f v w j0 before display j m → Closes f w m a (Some r) → j' ≡ j
+    → LazyServed f v w j0 before a r j' × (j'.2 ≡ j0.2)
+lazy-served-closes f v w j0 j j' before m a display r (wi, apt, sz, (n1, is1, k1)) cl jj =
+    let tail : (n2 : List Exchange) × (m ++ n2 ≡ a) = elim cl [
+      | inl (_, it, _) ↦ ([ it.call ], it.is_next)
+      | inr (_, same, _) ↦ ([], append-nil m ∙ same)
+    ] in
+    ((n1 ++ tail.0, join2 before m a n1 tail.0 is1 tail.1, λ d s h ri.
+        let (s1, sv, h1) = k1 d s h (reads-in-prefix f d n1 tail.0 ri) in
+        (s1, (m, s1, j.1, sv, inr (inr (refl, ap (λ q. q.1) jj, cl))))),
+      ap (λ q. q.2) jj ∙ sz)
