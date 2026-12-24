@@ -1,0 +1,406 @@
+#![targets("x86_64-linux")]
+
+//! The editor on the nucleus: the file `notes.txt` of the persistent store on `/disk`, full screen
+//! on `/fb`, typed on `/kbd`. Ctrl-S saves; Esc ends (after a sync).
+//!
+//! Where a file is: the store's root (its last `set-root` record, which the journal recovers at
+//! boot) is the hash of a directory object (`names::Dir`'s encoding), which binds the name to the
+//! hash of the file's bytes. Saving is three commands through the journal, in this order: `put`
+//! the text, `put` the new directory (the old one with the name bound to the text's hash), then
+//! `set-root` to the new directory's hash. Each is one atomic append (`image`'s two-write commit),
+//! and only the last changes the root; so a crash before it leaves the old root (whose directory
+//! and file are still stored: a `put` only adds), and after it the new one. See `specs/Save.antt`
+//! for what is proved.
+//!
+//! A thread reads `/kbd` and turns scancodes into keys (`edit::KeyDecoder`); the main thread gives
+//! each to `Editor::step`, saves on Ctrl-S, draws with `Editor::draw` and writes to `/fb` only the
+//! pixel rows that changed. The serial console (fd 1) logs what happens, for the test.
+
+use chan::{channel, Receiver, Sender};
+use edit::{Editor, Key, KeyDecoder};
+use gfx::{to_bgrx, Surface};
+use image::host::Shell;
+use names::{cmp, Dir};
+use shell::Command;
+use std::fs::logged::Logged;
+use std::fs::File;
+use std::io;
+use std::os::linux;
+use std::thread;
+use store::{sha256, Store};
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDWR | O_NOCTTY | O_CLOEXEC`.
+const READ_WRITE: u32 = 0x80102;
+/// How many bytes the reader reads at most at once.
+const CHUNK: usize = 64;
+const ESC: u8 = 0x01;
+const WIDTH: usize = 1024;
+const HEIGHT: usize = 768;
+/// 47 text rows of 16 pixels and the status line fill the 768 rows; 128 columns of 8 the 1024.
+const ROWS: usize = 47;
+const COLS: usize = 128;
+
+/// What the keyboard thread sends.
+#[derive(Drop)]
+enum Message {
+    Press(Key),
+    Quit,
+}
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(b);
+    }
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+#[total]
+fn push_hex(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        let hi = b / 16;
+        let lo = b % 16;
+        out.push(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 });
+        out.push(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 });
+    }
+}
+
+// ---- Files in the store
+
+/// Whether two byte strings are the same.
+#[total]
+fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    cmp(a, b) == 1
+}
+
+/// The directory the store's root names, if the root is the hash of a stored directory.
+#[total]
+fn root_dir(store: &Store) -> Option<Dir>
+    ensures { result ≡ specs.root_dir store.now }
+{
+    match store.root() {
+        Some(r) => match store.get(&r) {
+            Some(bytes) => Dir::parse(bytes),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// The bytes of the file `name` in the root directory, if there are any.
+#[total]
+fn open_file(store: &Store, name: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.open_file store.now name.now }
+{
+    match root_dir(store) {
+        Some(d) => match d.lookup(name) {
+            Some(h) => match store.get(&h) {
+                Some(bytes) => Some(bytes.to_vec()),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Whether the store holds `object` under `hash`.
+#[total]
+fn holds(store: &Store, hash: &[u8; 32], object: &[u8]) -> bool
+    ensures { result ≡ true → specs.lookup store.now.0 hash.now ≡ Some object.now }
+{
+    match store.get(hash) {
+        Some(bytes) => same(bytes, object),
+        None => false,
+    }
+}
+
+/// Saves `text` as `name`: `put` the text, `put` the directory `dir` with `name` bound to the text's
+/// hash, `set-root` to that directory's hash, in that order, each through the journal. True only if
+/// all three are in the store: then the store is `specs.save_store` of the store before, and `dir`
+/// is the new directory.
+fn save(shell: &mut Shell, dir: &mut Dir, name: &[u8], text: &[u8], shown: &mut Vec<u8>) -> bool
+    always io { ⊤ }
+    ensures saved {
+        result ≡ true
+        → (shell.new.journal.0 ≡ specs.save_store shell.old.journal.0 name.now text.now dir.old)
+          × (dir.new ≡ specs.saved_dir dir.old name.now text.now)
+    }
+{
+    let h = sha256(text);
+    match shell.command(Command::Put(text.to_vec()), shown) {
+        Some(_) => return false,
+        None => {}
+    }
+    if !holds(shell.store(), &h, text) {
+        return false;
+    }
+    if !dir.bind(name, h) {
+        return false;
+    }
+    let bytes = dir.print();
+    let dh = sha256(bytes.as_slice());
+    match shell.command(Command::Put(bytes.as_slice().to_vec()), shown) {
+        Some(_) => return false,
+        None => {}
+    }
+    if !holds(shell.store(), &dh, bytes.as_slice()) {
+        return false;
+    }
+    match shell.command(Command::SetRoot(dh), shown) {
+        Some(_) => return false,
+        None => {}
+    }
+    match shell.store().root() {
+        Some(r) => same(&r, &dh),
+        None => false,
+    }
+}
+
+// ---- The screen
+
+/// Writes the rows of `shown` that differ from `before` (all of them if `before` is empty) to `/fb`,
+/// and keeps them in `before`.
+fn flush(fb: u32, shown: &Surface, before: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+{
+    let all = before.len() != shown.height;
+    if all {
+        before.clear();
+    }
+    let mut y = 0;
+    while y < shown.height {
+        let row = to_bgrx(shown, y);
+        let changed = all || y >= before.len() || !same(before[y].as_slice(), row.as_slice());
+        if changed {
+            let written = linux::pwrite64(fb, row.as_slice(), y * 4096);
+            if written < 0 || written as usize != row.len() {
+                return false;
+            }
+            if y < before.len() {
+                before[y] = row;
+            } else {
+                before.push(row);
+            }
+        }
+        y += 1;
+    }
+    true
+}
+
+// ---- The keyboard
+
+fn send_all(sender: &Sender<Message>, out: Vec<Message>) -> bool {
+    for m in out {
+        if sender.send(m).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads scancodes from `/kbd`; sends each key, and Quit for Esc.
+fn keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut decoder = KeyDecoder::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        let mut out = Vec::new();
+        for &code in buffer.split_at(count).0 {
+            if code == ESC {
+                out.push(Message::Quit);
+            } else {
+                match decoder.feed(code) {
+                    Some(k) => out.push(Message::Press(k)),
+                    None => {}
+                }
+            }
+        }
+        if !send_all(&sender, out) {
+            let _rest = sender.close();
+            return;
+        }
+    }
+}
+
+fn start_keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        keyboard(kbd, sender)
+    });
+}
+
+// ---- The main loop
+
+fn log_line(what: &[u8], e: &Editor)
+    always io { ⊤ }
+{
+    let mut line = b"edit: ".to_vec();
+    push_all(&mut line, what);
+    push_all(&mut line, b" cursor ");
+    push_number(&mut line, e.cursor());
+    push_all(&mut line, b" bytes ");
+    push_number(&mut line, e.text().len());
+    push_all(&mut line, if e.modified() { b" modified\n" } else { b" clean\n" });
+    say(line.as_slice());
+}
+
+fn serve(fb: u32, shell: &mut Shell, dir: &mut Dir, e: &mut Editor, receiver: &Receiver<Message>) -> u8
+    always io { ⊤ }
+{
+    let mut shown = match Surface::new(WIDTH, HEIGHT, 0) {
+        Some(s) => s,
+        None => return 1,
+    };
+    let mut before = Vec::new();
+    e.draw(&mut shown);
+    if !flush(fb, &shown, &mut before) {
+        say(b"edit: a write to /fb failed\n");
+        return 1;
+    }
+    log_line(b"ready", e);
+    let mut keys: usize = 0;
+    loop {
+        let m = match receiver.recv() {
+            Some(m) => m,
+            None => {
+                say(b"edit: the keyboard stopped\n");
+                return 2;
+            }
+        };
+        match m {
+            Message::Quit => {
+                let synced = shell.sync();
+                say(if synced { b"edit: bye\n" } else { b"edit: bye (the sync failed)\n" });
+                return if synced { 0 } else { 3 };
+            }
+            Message::Press(k) => {
+                keys = keys.wrapping_add(1);
+                match e.step(k) {
+                    Some((name, text)) => {
+                        let mut shown_text = Vec::new();
+                        if save(shell, dir, name.as_slice(), text.as_slice(), &mut shown_text) {
+                            e.saved();
+                            let mut line = b"edit: saved root ".to_vec();
+                            match shell.store().root() {
+                                Some(r) => push_hex(&mut line, &r),
+                                None => {}
+                            }
+                            push_all(&mut line, b"\n");
+                            say(line.as_slice());
+                        } else {
+                            say(b"edit: the save failed\n");
+                        }
+                    }
+                    None => {}
+                }
+                e.draw(&mut shown);
+                if !flush(fb, &shown, &mut before) {
+                    say(b"edit: a write to /fb failed\n");
+                    return 1;
+                }
+                let mut what = b"key ".to_vec();
+                push_number(&mut what, keys);
+                log_line(what.as_slice(), e);
+            }
+        }
+    }
+}
+
+fn run() -> u8
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, b"/fb\0", READ_WRITE, 0);
+    if answer < 0 || answer > 0xffff {
+        say(b"edit: no /fb (this runs on the nucleus with -vga std)\n");
+        return 1;
+    }
+    let fb = answer as u32;
+    let kbd = match File::open("/kbd") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"edit: no /kbd\n");
+            return 1;
+        }
+    };
+    let mut banner = Vec::new();
+    let mut shell = match Shell::boot(b"/disk", false, &mut banner) {
+        Ok(shell) => shell,
+        Err(status) => {
+            say(b"edit: the store could not start on /disk\n");
+            return status;
+        }
+    };
+    let name = b"notes.txt";
+    let mut dir = match root_dir(shell.store()) {
+        Some(d) => d,
+        None => Dir::new(),
+    };
+    let text = match open_file(shell.store(), name) {
+        Some(bytes) => {
+            say(b"edit: opened notes.txt\n");
+            bytes
+        }
+        None => {
+            say(b"edit: new file notes.txt\n");
+            Vec::new()
+        }
+    };
+    let mut e = Editor::new(name, text.as_slice(), ROWS, COLS);
+    let (sender, receiver) = channel::<Message>(64);
+    start_keyboard(kbd, sender);
+    let status = serve(fb, &mut shell, &mut dir, &mut e, &receiver);
+    let _rest = receiver.close();
+    shell.close();
+    status
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    run()
+}
