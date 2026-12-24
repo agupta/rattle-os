@@ -948,6 +948,7 @@ From `image` on the display:
   `length links` would need a lemma through the whole inline machine; `browse` checks
   `k < links.len()` where it selects or follows a link, and the spec has the same `cond`. The
   invariant (`SelOk`) then holds for free.
-- **Python models next to proofs:** a model that reads the same document as the demo and
-  draws it its own way (`system/doc/demo/check.py`) caught nothing here only because it was
-  updated first; update the model before running the demo, and compare every pixel.
+- **Check a pixel theorem's meaning with a model:** the doc demo's picture is compared, every
+  pixel, with `system/doc/demo/check.py`, which models the inline machine, the styled glyphs and
+  the underline from the README alone. Run the demo on Linux (`tools/rbuild fetch
+  //doc/demo:demo FILE` then `FILE out.ppm`) before any QEMU test: it is seconds, not minutes.
