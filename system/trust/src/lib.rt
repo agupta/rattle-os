@@ -14,11 +14,11 @@ mod tests;
 #[cfg(test)]
 mod vectors;
 
-use p256::verify_der;
-use rsa::{verify_pkcs1_v15_sha256, verify_pss_sha256};
+use p256::{verify_der, verify_der_sha384};
+use rsa::{verify_pkcs1_v15, verify_pkcs1_v15_sha256, verify_pss, verify_pss_sha256, Hash};
 use tls::{Client, Event, Verifier};
 use x509::bytes::{copy, same};
-use x509::{check_chain, parse_certificate, Certificate, RsaKey, SignatureCheck};
+use x509::{check_chain, parse_anchor, parse_certificate, Certificate, RsaKey, SignatureCheck};
 
 ghost { from Rattle.x509.types use Certificate as Cert };
 ghost { from Rattle.x509.specs.Chain use Accepted };
@@ -26,6 +26,15 @@ ghost { from Rattle.tls.specs.Client use VFacts, has_data };
 
 /// sha256WithRSAEncryption with NULL parameters, the whole DER AlgorithmIdentifier.
 const SHA256_WITH_RSA: [u8; 15] = [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 11, 5, 0];
+
+/// sha384WithRSAEncryption with NULL parameters.
+const SHA384_WITH_RSA: [u8; 15] = [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 12, 5, 0];
+
+/// sha512WithRSAEncryption with NULL parameters.
+const SHA512_WITH_RSA: [u8; 15] = [48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 13, 5, 0];
+
+/// ecdsa-with-SHA384 (parameters absent).
+const ECDSA_WITH_SHA384: [u8; 12] = [48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 3];
 
 /// ecdsa-with-SHA256 (parameters absent), the whole DER AlgorithmIdentifier.
 const ECDSA_WITH_SHA256: [u8; 12] = [48, 10, 6, 8, 42, 134, 72, 206, 61, 4, 3, 2];
@@ -35,6 +44,10 @@ const EC_P256: [u8; 21] = [48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 1
 
 /// The TLS 1.3 signature scheme rsa_pss_rsae_sha256 (RFC 8446 4.2.3).
 pub const RSA_PSS_RSAE_SHA256: usize = 0x0804;
+
+/// The TLS 1.3 signature schemes rsa_pss_rsae_sha384 and rsa_pss_rsae_sha512 (RFC 8446 4.2.3).
+pub const RSA_PSS_RSAE_SHA384: usize = 0x0805;
+pub const RSA_PSS_RSAE_SHA512: usize = 0x0806;
 
 /// The TLS 1.3 signature scheme ecdsa_secp256r1_sha256 (RFC 8446 4.2.3).
 pub const ECDSA_SECP256R1_SHA256: usize = 0x0403;
@@ -64,10 +77,10 @@ impl SignatureCheck for RsaCheck {
     }
 }
 
-/// x509's signature hook for both algorithms (`specs.verifies`): sha256WithRSAEncryption by an
-/// RSA key (`rsa::verify_pkcs1_v15_sha256`) and ecdsa-with-SHA256 by a P-256 key
-/// (`p256::verify_der`). Every other algorithm, and an algorithm with a key of the other kind, is
-/// refused.
+/// x509's signature hook (`specs.verifies`): sha256/384/512WithRSAEncryption by an RSA key
+/// (`rsa::verify_pkcs1_v15` with that hash) and ecdsa-with-SHA256 or ecdsa-with-SHA384 by a
+/// P-256 key (`p256::verify_der`, `p256::verify_der_sha384`). Every other algorithm, and an
+/// algorithm with a key of the other kind, is refused.
 #[derive(Drop)]
 pub struct SigCheck {}
 
@@ -78,10 +91,38 @@ impl SignatureCheck for SigCheck {
         if same(alg, &SHA256_WITH_RSA) {
             return pkcs1_by(&signer.rsa, signed, sig);
         }
+        if same(alg, &SHA384_WITH_RSA) {
+            return pkcs1_with(Hash::Sha384, &signer.rsa, signed, sig);
+        }
+        if same(alg, &SHA512_WITH_RSA) {
+            return pkcs1_with(Hash::Sha512, &signer.rsa, signed, sig);
+        }
         if same(alg, &ECDSA_WITH_SHA256) {
             return ecdsa_by(signer, signed, sig);
         }
+        if same(alg, &ECDSA_WITH_SHA384) {
+            return ecdsa384_by(signer, signed, sig);
+        }
         false
+    }
+}
+
+fn ecdsa384_by(signer: &Certificate, signed: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.ecdsa384_by (specs.ec_key signer.now) signed.now sig.now }
+{
+    if same(signer.key_alg.as_slice(), &EC_P256) {
+        verify_der_sha384(signer.key.as_slice(), signed, sig)
+    } else {
+        false
+    }
+}
+
+fn pkcs1_with(h: Hash, key: &Option<RsaKey>, signed: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.pkcs1_with h key.now signed.now sig.now }
+{
+    match key {
+        None => false,
+        Some(k) => verify_pkcs1_v15(h, k.modulus.as_slice(), k.exponent.as_slice(), signed, sig),
     }
 }
 
@@ -106,11 +147,26 @@ fn pkcs1_by(key: &Option<RsaKey>, signed: &[u8], sig: &[u8]) -> bool
 
 /// Each DER certificate parsed with `x509::parse_certificate`; `None` if one fails.
 pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>
-    ensures { result ≡ specs.parse_all ders.now }
+    ensures { result ≡ specs.parse_chain ders.now }
 {
     let mut out = Vec::new();
     for d in ders {
         match parse_certificate(d.as_slice()) {
+            None => return None,
+            Some(c) => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+/// Each DER trust anchor parsed with `x509::parse_anchor`; `None` if one fails
+/// (`specs.parse_all`).
+pub fn parse_anchors(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>
+    ensures { result ≡ specs.parse_all ders.now }
+{
+    let mut out = Vec::new();
+    for d in ders {
+        match parse_anchor(d.as_slice()) {
             None => return None,
             Some(c) => out.push(c),
         }
@@ -137,7 +193,7 @@ fn kept(cs: &[Certificate]) -> usize
 /// The server's chain (DER, leaf first) checked for `name` at `now` (YYYYMMDDHHMMSS) against
 /// the anchors: the parsed chain if `specs.ChainOk` holds, else `None`.
 pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Certificate>>
-    ensures accepted { (cs : List Cert) → result ≡ Some cs → specs.parse_all chain.now ≡ Some cs × Accepted specs.verifies (specs.strip cs) anchors.now name.now now }
+    ensures accepted { (cs : List Cert) → result ≡ Some cs → specs.parse_chain chain.now ≡ Some cs × Accepted specs.verifies (specs.strip cs) anchors.now name.now now }
 {
     let cs = match parse_all(chain) {
         None => return None,
@@ -169,15 +225,32 @@ fn leaf_key(cs: &[Certificate]) -> Option<LeafKey>
     }
 }
 
-/// Whether `sig` is a CertificateVerify signature of `content` by `key` with the scheme of the
-/// key's kind (`specs.cv_by`): rsa_pss_rsae_sha256 (RSASSA-PSS) for an RSA key,
+/// Whether `sig` is an rsa_pss_rsae_sha256, _sha384 or _sha512 signature of `content` by the RSA
+/// key `k` (`specs.pss_by`).
+fn pss_by(k: &RsaKey, scheme: usize, content: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.pss_by k.now scheme content.now sig.now }
+{
+    if scheme == RSA_PSS_RSAE_SHA256 {
+        return verify_pss_sha256(k.modulus.as_slice(), k.exponent.as_slice(), content, sig);
+    }
+    if scheme == RSA_PSS_RSAE_SHA384 {
+        return verify_pss(Hash::Sha384, k.modulus.as_slice(), k.exponent.as_slice(), content, sig);
+    }
+    if scheme == RSA_PSS_RSAE_SHA512 {
+        return verify_pss(Hash::Sha512, k.modulus.as_slice(), k.exponent.as_slice(), content, sig);
+    }
+    false
+}
+
+/// Whether `sig` is a CertificateVerify signature of `content` by `key` with a scheme of the
+/// key's kind (`specs.cv_by`): rsa_pss_rsae_sha256/384/512 (RSASSA-PSS) for an RSA key,
 /// ecdsa_secp256r1_sha256 (ECDSA, DER signature) for a P-256 key.
 pub fn cv_check(key: &Option<LeafKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool
     ensures { result ≡ specs.cv_by key.now scheme content.now sig.now }
 {
     match key {
         None => false,
-        Some(LeafKey::Rsa(k)) => scheme == RSA_PSS_RSAE_SHA256 && verify_pss_sha256(k.modulus.as_slice(), k.exponent.as_slice(), content, sig),
+        Some(LeafKey::Rsa(k)) => pss_by(k, scheme, content, sig),
         Some(LeafKey::Ec(q)) => scheme == ECDSA_SECP256R1_SHA256 && verify_der(q.as_slice(), content, sig),
     }
 }
@@ -202,13 +275,14 @@ pub struct Trust {
 }
 
 impl Trust {
-    /// A verifier for the trust anchors `anchors` (DER certificates) at the time `now`
-    /// (YYYYMMDDHHMMSS, UTC). `None` if an anchor does not parse.
+    /// A verifier for the trust anchors `anchors` (DER certificates, read with
+    /// `x509::parse_anchor`) at the time `now` (YYYYMMDDHHMMSS, UTC). `None` if an anchor does
+    /// not parse.
     pub fn new(anchors: &[Vec<u8>], now: u64) -> Option<Trust>
         ensures made { (t : types.Trust) → result ≡ Some t → specs.parse_all anchors.now ≡ Some t.anchors × t.now ≡ now }
         ensures refused { result ≡ None → specs.parse_all anchors.now ≡ None }
     {
-        match parse_all(anchors) {
+        match parse_anchors(anchors) {
             None => None,
             Some(a) => Some(Trust { anchors: a, now: now, leaf: None }),
         }
