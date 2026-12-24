@@ -19,6 +19,10 @@ and never to panic, for every argument. `demo/` is a binary that runs the shell 
 | `s.feed(bytes)` | `TextGrid::put_all` on the grid, marking the text rows that change. |
 | `s.flush() -> Vec<(usize, Vec<u8>)>` | Draws the grid and returns, for each pixel row of each marked text row, top to bottom, its `/fb` byte offset (`y * 4096`) and its 4096 bytes; then nothing is marked. |
 
+`s.draw(&mut surface)` (added in wave 7 for `system/desktop`) draws the grid and its cursor on a
+surface of any size, every point `specs.screen_px` of the grid (cut at the surface's edges); the
+screen's marks do not change.
+
 The keyboard (`specs/Keyboard.antt`): US layout, make codes 0x01 to 0x39 by a table (digits and
 their shifted symbols, letters, `-=[];'`\,./`, Backspace, Enter, space, keypad `*`); the shift keys
 (0x2a, 0x36) and caps lock (0x3a, which toggles on a press but not again on a repeat while held);
