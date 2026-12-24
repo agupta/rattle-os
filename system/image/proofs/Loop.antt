@@ -1,0 +1,383 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Loop ⦃this_target : ThisTarget⦄ where
+
+-- The shell's loop on the lazy journal (wave 13, `specs/Loop.antt`): from a command's calls as
+-- `Ran` for any store whose `appended` and root are the index's, `LazyRan` for the journal
+-- (`lazy-ran`): the calls are `Ran` for every store the index describes on the disk, and the disk
+-- after them holds the journal after (`ran-holds`), unless the shell stopped with status 3.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, drop, eqb, false, inl, inr, length, pos, refl,
+    take, true, ℕ, ℤ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌, ◌&&◌, min
+from std.Path use ap, subst, sym, ◌∙◌
+from std.List use append-nil, append_assoc
+from native.List use drop_left, take-take, length-append
+from Rattle.std.specs.System.Io use Exchange
+from Rattle.store.specs.Log use State, Entries, lookup
+from Rattle.store.specs.Index use Idx, view, view_slots, InLog
+from Rattle.store.specs.Lemmas.Index use view-agree, lookup-view
+from Rattle.store.specs.Index use find, read_at
+from Rattle.names.specs.Names use Dir, parse
+from Rattle.names.specs.Names use lookup as dir_lookup
+from Rattle.image.specs.Io use Reads, Reports, Shows, Shown
+from Rattle.image.specs.Files use current_dir, dir_or_new, root_dir, dir_at, parsed, file_in, object_at, cat_of, cat_text
+from Rattle.image.crate.proofs.Model use segment-join, segment-nil
+from Rattle.image.crate.proofs.Commands use reads-quiet, quiet-keeps-all
+from Rattle.image.crate.proofs.Lazy use reads-ok-split, reads-keep
+from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
+from Rattle.shell.specs.Exec use next_state, response, outcome
+from Rattle.shell.types use Continue, Exit, Outcome
+from Rattle.image.types use Write
+from Rattle.image.specs.Disk use Fits, OnDisk, appended, write, after_step, written, CommitsFor, PlannedFor
+from Rattle.image.types use Full
+from Rattle.image.specs.Io use
+    All, Answers, Apart, DiskRead, Persisted, Prints, PrintsAndCloses, Quiet, Ran, Segment, Syncs, disk_after, disk_step,
+    BodyFails, CommitFails, Echoing, Says, changes
+from Rattle.image.specs.Lazy use LazyModel, Holds, ReadsIn, ReadsOk, lazy_appended, next_index
+from Rattle.image.specs.Loop use ForAll, LazyRan, NotGet
+from Rattle.image.crate.proofs.Model use pwrote-model, pwriting-model, length-write, step-sync, disk_after-append
+from Rattle.image.crate.proofs.Disk use appended-nil, on_disk-keep, write-keeps
+from Rattle.image.crate.proofs.Commands use
+    Moves, moves-join, moves-none, moves-quiet, ran-above, shows-shown, shown-quiet, looks-quiet, answers-looks,
+    prints-closes-quiet, prints-shown, echoing-shown
+from Rattle.image.crate.proofs.Lazy use appended-view, appended-holds, commit-holds, next-index-nothing
+
+-- ---- The calls since a point
+
+-- The calls after `a` that lead to `b` are one list.
+pub same-new : (a b n1 n2 : List Exchange) → a ++ n1 ≡ b → a ++ n2 ≡ b → n1 ≡ n2
+same-new a b n1 n2 e1 e2 = sym (drop_left a n1) ∙ ap (λ l. drop (length a) l) (e1 ∙ sym e2) ∙ drop_left a n2
+
+pub reads-ok-of : (f : ℕ) (d : List ℕ) (a b n : List Exchange) → a ++ n ≡ b → ReadsIn f d n → ReadsOk f d a b
+reads-ok-of f d a b n e ri =
+    subst (λ l. ReadsIn f d l) (sym (ap (λ l. drop (length a) l) (sym e) ∙ drop_left a n)) ri
+
+pub reads-in-of : (f : ℕ) (d : List ℕ) (a b n : List Exchange) → a ++ n ≡ b → ReadsOk f d a b → ReadsIn f d n
+reads-in-of f d a b n e ro =
+    subst (λ l. ReadsIn f d l) (ap (λ l. drop (length a) l) (sym e) ∙ drop_left a n) ro
+
+-- A `Moves` names the disk after the calls.
+pub moves-at : (f : ℕ) (a b n : List Exchange) (d d' : List ℕ) → Moves f a b d d' → a ++ n ≡ b → disk_after f d n ≡ d'
+moves-at f a b n d d' (n2, e2, m2) e = ap (λ l. disk_after f d l) (same-new a b n n2 e e2) ∙ m2
+
+-- An `fsync` leaves the disk as it was.
+pub syncs-moves : (f : ℕ) (a b : List Exchange) (d : List ℕ) → Syncs f a b → Moves f a b d d
+syncs-moves f a b d it = ([ it.call ], it.is_next, step-sync f d it.call it.is_call.0)
+
+-- Both writes of a record and their syncs take the disk to `after_step`.
+pub persisted-moves : (f e tag : ℕ) (body : List ℕ) (a m : List Exchange) (d : List ℕ)
+    → Persisted f e tag body a m → e + 1 + length body ≤ length d
+    → Moves f a m d (after_step d (Write e tag body))
+persisted-moves f e tag body a m d (p1, p2, p3, pw1, sy1, pw2, sy2) room =
+    let d1 = write d (e + 1) body in
+    let l1 : length d1 ≡ length d = length-write d body (e + 1) room in
+    let (n1, is1, _, m1) = pwrote-model f body (e + 1) a p1 d pw1 room in
+    let (n3, is3, _, m3) = pwrote-model f [ tag ] e p2 p3 d1 pw2 (omega (l1, room)) in
+    moves-join (n1, is1, m1) (moves-join (syncs-moves f p1 p2 d1 sy1.0) (moves-join (n3, is3, m3) (syncs-moves f p3 m _ sy2.0)))
+
+-- ---- The journal after a command
+
+-- What the code's journal after a command is: the same index while the log's end stays, the
+-- command's next index once it moved.
+abbrev pub After : Idx → ℕ → Command → ℕ → Idx → Type 0
+After x e c e' x' = ((e' ≡ e) → x' ≡ x) × ((e < e') → x' ≡ next_index x e c)
+
+pub holds-same : (d : List ℕ) (x x' : Idx) (e e' size : ℕ) (s s' : State) → x' ≡ x → e' ≡ e → s' ≡ s
+    → Holds d (x, e, size) s → Holds d (x', e', size) s'
+holds-same d x x' e e' size s s' xx ee ss h = rw (xx, ee, ss) h
+
+-- A disk that agrees with `d` on the log and the byte after it, and has its length, holds the same
+-- journal.
+pub holds-below : (d d' : List ℕ) (x : Idx) (e size : ℕ) (s : State) → Holds d (x, e, size) s
+    → length d' ≡ length d → take (e + 1) d' ≡ take (e + 1) d → e < length d → Holds d' (x, e, size) s
+holds-below d d' x e size s h len same room =
+    let m : min e (e + 1) ≡ e = omega in
+    let head : take e d' ≡ take e d =
+        ap (λ k. take k d') (sym m) ∙ sym (take-take e (e + 1) d') ∙ ap (λ l. take e l) same
+        ∙ take-take e (e + 1) d ∙ ap (λ k. take k d) m in
+    (ap (λ es. (es, x.1)) (view-agree d d' x.0 e head h.2) ∙ h.0, on_disk-keep d d' s e h.1 room same, h.2, len ∙ h.3)
+
+-- The disk after a command's calls holds the journal after it, unless the shell stopped with
+-- status 3 (a failed commit, or a log end that can't move).
+pub ran-holds : (f : ℕ) (v : Option ℕ) (w : Bool) (x : Idx) (e size : ℕ) (c : Command) (a b : List Exchange)
+    (r : Option ℕ) (s s' : State) (e' : ℕ) (x' : Idx) (d : List ℕ) (n : List Exchange)
+    → Ran f v w s e size c a b r s' e' → Fits c → Holds d (x, e, size) s → After x e c e' x' → a ++ n ≡ b
+    → (r ≡ Some 3) ⊎ Holds (disk_after f d n) (x', e', size) s'
+ran-holds f v w x e size c a b r s s' e' x' d n (apart, ran) fits h aft is =
+    let quiet : Segment (Quiet f v) a b → Holds d (x', e', size) s' → (r ≡ Some 3) ⊎ Holds (disk_after f d n) (x', e', size) s' =
+        λ seg h2. inr (subst (λ q. Holds q (x', e', size) s') (sym (moves-at f a b n d d (moves-quiet f v apart a b d seg) is)) h2) in
+    elim ran [
+      | inl (ss, ee, _, _, bytes, sh) ↦
+          quiet (shown-quiet f v a b (shows-shown v bytes a b r sh)) (holds-same d x x' e e' size s s' (aft.0 ee) ee ss h)
+      | inr (inl (ss, ee, _, _, bytes, sh)) ↦
+          quiet (shown-quiet f v a b (shows-shown v bytes a b r sh)) (holds-same d x x' e e' size s s' (aft.0 ee) ee ss h)
+      | inr (inr (inl (ss, ee, none, _, an))) ↦
+          quiet (looks-quiet f v a b (answers-looks f v s c a b r an))
+            (holds-same d x x' e e' size s s' (aft.0 ee) ee (ss ∙ appended-nil s c none) h)
+      | inr (inr (inr (inl (ss, ee, none, _, pc)))) ↦
+          quiet (prints-closes-quiet f v w (response s c) a b r pc)
+            (holds-same d x x' e e' size s s' (aft.0 ee) ee (ss ∙ appended-nil s c none) h)
+      | inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, ps, pr))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, h.3) in
+          let lap : lazy_appended x c ≡ tag ∷ rest = sym (appended-holds d (x, e, size) s c h) ∙ app in
+          let req : CommitsFor (lazy_appended x c) e size (Write e tag body) = (refl, (rest, lap, refl), room) in
+          let after = commit-holds x e size c (Write e tag body) d s req fits h in
+          let mv = moves-join (persisted-moves f e tag body a middle d ps room1)
+              (moves-quiet f v apart middle b _ (shown-quiet f v middle b (prints-shown v (response s c) middle b r pr))) in
+          let xx : x' ≡ next_index x e c = aft.1 (omega (ee, length-append rest [ 0 ])) in
+          inr (subst (λ q. Holds q (x', e', size) s') (sym (moves-at f a b n d _ mv is))
+            (rw (xx, ee, ss) after))
+      | inr (inr (inr (inr (inr (inl (tag, rest, middle, ss, ee, app, room, _, bf, bytes, sh)))))) ↦
+          let body = rest ++ [ 0 ] in
+          let room1 : e + 1 + length body ≤ length d = omega (room, h.3) in
+          let tail = λ (d1 : List ℕ). moves-quiet f v apart middle b d1 (shown-quiet f v middle b (shows-shown v bytes middle b r sh)) in
+          let h' = holds-same d x x' e e' size s s' (aft.0 ee) ee ss h in
+          elim bf [
+            | inl pw ↦
+                let (n1, is1, _, below, len) = pwriting-model f body (e + 1) a middle d pw room1 in
+                let d1 = disk_after f d n1 in
+                let h1 : Holds d1 (x', e', size) s' =
+                    rw (aft.0 ee, ee) (holds-below d d1 x e size s' (rw ss h) len below (omega (room1))) in
+                inr (subst (λ q. Holds q (x', e', size) s') (sym (moves-at f a b n d d1 (moves-join (n1, is1, refl) (tail d1)) is)) h1)
+            | inr (m, pw1, sy1) ↦
+                let (n1, is1, _, m1) = pwrote-model f body (e + 1) a m d pw1 room1 in
+                let d1 = write d (e + 1) body in
+                let len : length d1 ≡ length d = length-write d body (e + 1) room1 in
+                let below : take (e + 1) d1 ≡ take (e + 1) d = write-keeps d body e (omega (room1)) in
+                let h1 : Holds d1 (x', e', size) s' =
+                    rw (aft.0 ee, ee) (holds-below d d1 x e size s' (rw ss h) len below (omega (room1))) in
+                let mv = moves-join (n1, is1, m1) (moves-join (syncs-moves f m middle d1 sy1) (tail d1)) in
+                inr (subst (λ q. Holds q (x', e', size) s') (sym (moves-at f a b n d d1 mv is)) h1)
+          ]
+      | inr (inr (inr (inr (inr (inr (inl (_, _, _, _, _, _, _, _, _, _, _, r3))))))) ↦ inl r3
+      | inr (inr (inr (inr (inr (inr (inr (_, _, _, _, r3))))))) ↦ inl r3
+    ]
+
+-- ---- `LazyRan` from `Ran`
+
+-- From the calls as `Ran` for any store whose `appended` for the command and root are the index's
+-- (`mk`), the command's `LazyRan`: the calls are a list fixed by the code (read off `Ran` for the
+-- store the index stands for on no disk at all), and for each store the index describes on a
+-- disk, they are its `Ran`, after which the disk holds the journal.
+pub lazy-ran : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Fits c → j'.2 ≡ j.2 → After j.0 j.1 c j'.1 j'.0
+    → ((s : State) → appended s c ≡ lazy_appended j.0 c → s.1 ≡ j.0.1 → (s' : State) × Ran f v w s j.1 j.2 c a b r s' j'.1)
+    → LazyRan f v w j c a b r j'
+lazy-ran f v w j j' c a b r fits sz aft mk =
+    let s0 = view [] j.0 in
+    let made0 = mk s0 (appended-view [] j.0 c) refl in
+    let (n, is, _) = ran-above f v w s0 j.1 j.2 c a b r made0.0 j'.1 made0.1 in
+    (n, is, λ d s h ri.
+        let made = mk s (appended-holds d j s c h) (sym (ap (λ q. q.1) h.0)) in
+        let out = ran-holds f v w j.0 j.1 j.2 c a b r s made.0 j'.1 j'.0 d n made.1 fits h aft is in
+        (made.0, made.1, elim out [
+          | inl r3 ↦ inl r3
+          | inr hd ↦ inr (subst (λ k. Holds (disk_after f d n) (j'.0, j'.1, k) made.0) (sym sz) hd)
+        ]))
+
+-- ---- What the code says, as `Ran` needs it
+
+-- What a command other than `get` prints depends on the store only through its root.
+pub response-root : (c : Command) → NotGet c → (s : State) (root : Option (List ℕ)) → s.1 ≡ root
+    → response s c ≡ response ([], root) c
+response-root (Get _) bad s root e = absurd bad
+response-root (Put _) _ s root e = refl
+response-root Root _ s root e = ap (λ q. response ([], q) Root) e
+response-root (SetRoot _) _ s root e = refl
+response-root Help _ s root e = refl
+response-root Halt _ s root e = refl
+
+-- Such a command answers by printing its response.
+pub answers-prints : (f : ℕ) (v : Option ℕ) (s : State) (c : Command) (a b : List Exchange) (r : Option ℕ) → NotGet c
+    → Prints v (response s c) a b r → Answers f v s c a b r
+answers-prints f v s (Get _) a b r bad _ = absurd bad
+answers-prints f v s (Put _) a b r _ p = p
+answers-prints f v s Root a b r _ p = p
+answers-prints f v s (SetRoot _) a b r _ p = p
+answers-prints f v s Help a b r _ p = p
+answers-prints f v s Halt a b r _ p = p
+
+-- ---- Reads of the disk, for every store the index describes
+
+pub option-cases : {A : Type 0} (o : Option A) → (o ≡ None) ⊎ ((t : A) × (o ≡ Some t))
+option-cases None = inl refl
+option-cases (Some t) = inr (t, refl)
+
+-- The store's root is the index's.
+pub holds-root : (d : List ℕ) (j : LazyModel) (s : State) → Holds d j s → s.1 ≡ j.0.1
+holds-root d j s h = sym (ap (λ q. q.1) h.0)
+
+-- A hash the index has no entry for has no object in the store.
+pub holds-absent : (d : List ℕ) (j : LazyModel) (s : State) (hash : List ℕ) → Holds d j s → find j.0.0 hash ≡ None
+    → lookup s.0 hash ≡ None
+holds-absent d j s hash h none =
+    ap (λ q. lookup q.0 hash) (sym h.0) ∙ lookup-view d j.0.0 hash ∙ ap (read_at d) none
+
+-- Two runs of reads are one, and every read right in both is every read right in each.
+pub reads-two : (f : ℕ) (a m b : List Exchange) → Reads f a m → Reads f m b → Reads f a b
+reads-two f a m b x y = segment-join (DiskRead f) a m b x y
+
+pub reads-ok-two : (f : ℕ) (d : List ℕ) (a m b : List Exchange) → Reads f a m → Reads f m b → ReadsOk f d a b
+    → ReadsOk f d a m × ReadsOk f d m b
+reads-ok-two f d a m b x y ok = reads-ok-split f d a m b x y.0 y.1 ok
+
+-- Calls that touch neither the disk's bytes nor the log, after which every store the index
+-- describes still is: `Q` of each such store, from a fact about it with every read right.
+pub forall-quiet : (f : ℕ) (v : Option ℕ) → Apart f v → (j : LazyModel) (a b : List Exchange) → Segment (Quiet f v) a b
+    → (Q : State → Type 0) → ((d : List ℕ) (s : State) → Holds d j s → ReadsOk f d a b → Q s)
+    → ForAll f j a b (λ s d'. Q s × Holds d' j s)
+forall-quiet f v apt j a b (n, is, all) Q k =
+    (n, is, λ d s h ri.
+      (k d s h (reads-ok-of f d a b n is ri), subst (λ q. Holds q j s) (sym (quiet-keeps-all f v apt d n all)) h))
+
+-- Reads of a text (`None` if one failed), then the text printed, or a message: `Reports` for every
+-- store the index describes, with the text `want s` the reads give for it.
+pub reports-all : (f : ℕ) (v : Option ℕ) → Apart f v → (j : LazyModel) (text : Option (List ℕ)) (a m b : List Exchange)
+    (r : Option ℕ) (want : State → List ℕ) → Reads f a m
+    → ((d : List ℕ) (s : State) → Holds d j s → ReadsOk f d a m → (text ≡ None) ⊎ (text ≡ Some (want s)))
+    → ((t : List ℕ) → text ≡ Some t → Prints v t m b r)
+    → (text ≡ None → (bytes : List ℕ) × Shows v bytes m b r)
+    → ForAll f j a b (λ s d'. Reports f v (want s) a b r × Holds d' j s)
+reports-all f v apt j text a m b r want rd got pr sh =
+    let shown : Segment (Shown v) m b = elim (option-cases text) [
+      | inl e ↦ let (bytes, it) = sh e in shows-shown v bytes m b r it
+      | inr (t, e) ↦ prints-shown v t m b r (pr t e)
+    ] in
+    forall-quiet f v apt j a b (segment-join (Quiet f v) a m b (reads-quiet f v a m rd) (shown-quiet f v m b shown))
+      (λ s. Reports f v (want s) a b r)
+      (λ d s h ok.
+        let okm = (reads-ok-split f d a m b rd shown.0 shown.1 ok).0 in
+        (m, rd, elim (got d s h okm) [
+          | inl e ↦ inr (sh e)
+          | inr e ↦ inl (pr (want s) e)
+        ]))
+
+-- The root directory of a store, from its root and what the store has under it.
+pub current-noroot : (s : State) → s.1 ≡ None → current_dir s ≡ []
+current-noroot s e = ap (λ q. dir_or_new (dir_at s.0 q)) e
+
+pub current-some : (s : State) (root bytes : List ℕ) → s.1 ≡ Some root → lookup s.0 root ≡ Some bytes
+    → current_dir s ≡ dir_or_new (parse bytes)
+current-some s root bytes e got = ap (λ q. dir_or_new (dir_at s.0 q)) e ∙ ap (λ q. dir_or_new (parsed q)) got
+
+pub current-none : (s : State) (root : List ℕ) → s.1 ≡ Some root → lookup s.0 root ≡ None → current_dir s ≡ []
+current-none s root e got = ap (λ q. dir_or_new (dir_at s.0 q)) e ∙ ap (λ q. dir_or_new (parsed q)) got
+
+-- A file is the object its name has in the root directory, the empty one if there is none.
+pub file-current : (es : Entries) (od : Option Dir) (name : List ℕ)
+    → file_in es od name ≡ object_at es (dir_lookup (dir_or_new od) name)
+file-current es None name = refl
+file-current es (Some dd) name = refl
+
+-- What `cat` prints, from the directory read and what the store has under the name's hash.
+pub cat-at : (s : State) (name : List ℕ) (dir : Dir) → dir ≡ current_dir s
+    → cat_text s name ≡ cat_of (object_at s.0 (dir_lookup dir name))
+cat-at s name dir e = ap cat_of (file-current s.0 (root_dir s) name) ∙ ap (λ q. cat_of (object_at s.0 (dir_lookup q name))) (sym e)
+
+-- ---- Each way `run_change` ends, as `LazyRan`
+
+pub after-same : (c : Command) (j j' : LazyModel) → j' ≡ j → After j.0 j.1 c j'.1 j'.0
+after-same c j j' jj = (λ _. ap (λ q. q.0) jj, λ lt. absurd (omega (lt, ap (λ q. q.1) jj)))
+
+pub after-commit : (c : Command) (j j' : LazyModel) (k : ℕ) → (k ≡ 0 → next_index j.0 j.1 c ≡ j.0)
+    → j' ≡ (next_index j.0 j.1 c, j.1 + k, j.2) → After j.0 j.1 c j'.1 j'.0
+after-commit c j j' k z jj =
+    (λ ee. ap (λ q. q.0) jj ∙ z (omega (ee, ap (λ q. q.1) jj)), λ lt. ap (λ q. q.0) jj)
+
+pub outcome-cases : (c : Command) → (outcome c ≡ Continue) ⊎ (outcome c ≡ Exit)
+outcome-cases (Put _) = inl refl
+outcome-cases (Get _) = inl refl
+outcome-cases Root = inl refl
+outcome-cases (SetRoot _) = inl refl
+outcome-cases Help = inl refl
+outcome-cases Halt = inr refl
+
+-- `put` or `set-root` where the disk may not be written: a message.
+pub lazy-read-only : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → j' ≡ j → changes c ≡ true → w ≡ false → (bytes : List ℕ) → Shows v bytes a b r
+    → LazyRan f v w j c a b r j'
+lazy-read-only f v w j j' c a b r apt fits jj ch wf bytes sh =
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-same c j j' jj)
+      (λ s app root. (s, (apt, inl (refl, ap (λ q. q.1) jj, ch, wf, bytes, sh))))
+
+-- The record doesn't fit: a message.
+pub lazy-full : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → j' ≡ j → PlannedFor (lazy_appended j.0 c) j.1 j.2 Full → (bytes : List ℕ) → Shows v bytes a b r
+    → LazyRan f v w j c a b r j'
+lazy-full f v w j j' c a b r apt fits jj pl bytes sh =
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-same c j j' jj)
+      (λ s app root. (s, (apt, inr (inl (refl, ap (λ q. q.1) jj, rw app pl.0, rw app pl.1, bytes, sh)))))
+
+-- A command other than `get` that appends nothing: its response, and for `halt` the sync.
+pub lazy-nothing : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → NotGet c → lazy_appended j.0 c ≡ [] → j' ≡ (next_index j.0 j.1 c, j.1 + 0, j.2)
+    → ((outcome c ≡ Continue) × Prints v (response ([], j.0.1) c) a b r)
+      ⊎ ((outcome c ≡ Exit) × PrintsAndCloses f v w (response ([], j.0.1) c) a b r)
+    → LazyRan f v w j c a b r j'
+lazy-nothing f v w j j' c a b r apt fits ng none jj out =
+    let ee : j'.1 ≡ j.1 = ap (λ q. q.1) jj ∙ omega in
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-commit c j j' 0 (λ _. next-index-nothing j.0 j.1 c none) jj)
+      (λ s app root.
+        let said : response ([], j.0.1) c ≡ response s c = sym (response-root c ng s j.0.1 root) in
+        (next_state s c, (apt, elim out [
+          | inl (oc, pr) ↦ inr (inr (inl (refl, ee, app ∙ none, oc, answers-prints f v s c a b r ng (rw said at pr))))
+          | inr (oc, pc) ↦ inr (inr (inr (inl (refl, ee, app ∙ none, oc, rw said at pc))))
+        ])))
+
+-- The record written and synced, then the response.
+pub lazy-persisted : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → NotGet c → (tag : ℕ) (rest : List ℕ) (middle : List Exchange)
+    → lazy_appended j.0 c ≡ tag ∷ rest → j.1 + 1 + length (rest ++ [ 0 ]) ≤ j.2 → w ≡ true
+    → Persisted f j.1 tag (rest ++ [ 0 ]) a middle → Prints v (response ([], j.0.1) c) middle b r
+    → j' ≡ (next_index j.0 j.1 c, j.1 + length (rest ++ [ 0 ]), j.2)
+    → LazyRan f v w j c a b r j'
+lazy-persisted f v w j j' c a b r apt fits ng tag rest middle app room wt ps pr jj =
+    let some : length (rest ++ [ 0 ]) ≡ 0 → next_index j.0 j.1 c ≡ j.0 =
+        λ z. absurd (omega (z, length-append rest [ 0 ])) in
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-commit c j j' (length (rest ++ [ 0 ])) some jj)
+      (λ s sa root.
+        let said : response ([], j.0.1) c ≡ response s c = sym (response-root c ng s j.0.1 root) in
+        (next_state s c, (apt, inr (inr (inr (inr (inl (tag, rest, middle, refl, ap (λ q. q.1) jj, sa ∙ app, room, wt, ps,
+          rw said at pr))))))))
+
+-- The body's write failed: a message.
+pub lazy-body-fails : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → j' ≡ j → (tag : ℕ) (rest : List ℕ) (middle : List Exchange)
+    → lazy_appended j.0 c ≡ tag ∷ rest → j.1 + 1 + length (rest ++ [ 0 ]) ≤ j.2 → w ≡ true
+    → BodyFails f j.1 (rest ++ [ 0 ]) a middle → (bytes : List ℕ) → Shows v bytes middle b r
+    → LazyRan f v w j c a b r j'
+lazy-body-fails f v w j j' c a b r apt fits jj tag rest middle app room wt bf bytes sh =
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-same c j j' jj)
+      (λ s sa root. (s, (apt, inr (inr (inr (inr (inr (inl (tag, rest, middle, refl, ap (λ q. q.1) jj, sa ∙ app, room, wt,
+        bf, bytes, sh)))))))))
+
+-- The commit's write failed: a message, status 3.
+pub lazy-commit-fails : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → j' ≡ j → (tag : ℕ) (rest : List ℕ) (middle : List Exchange)
+    → lazy_appended j.0 c ≡ tag ∷ rest → j.1 + 1 + length (rest ++ [ 0 ]) ≤ j.2 → w ≡ true
+    → CommitFails f j.1 tag (rest ++ [ 0 ]) a middle → (bytes : List ℕ) → Echoing v bytes middle b → r ≡ Some 3
+    → LazyRan f v w j c a b r j'
+lazy-commit-fails f v w j j' c a b r apt fits jj tag rest middle app room wt cf bytes ec r3 =
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-same c j j' jj)
+      (λ s sa root. (s, (apt, inr (inr (inr (inr (inr (inr (inl (tag, rest, middle, refl, ap (λ q. q.1) jj, sa ∙ app, room, wt,
+        cf, bytes, ec, r3))))))))))
+
+-- `e + 1` overflowed: no call, status 3.
+pub lazy-overflow : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (c : Command) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → Fits c → j' ≡ j → 0 < length (lazy_appended j.0 c) → a ≡ b → r ≡ Some 3
+    → LazyRan f v w j c a b r j'
+lazy-overflow f v w j j' c a b r apt fits jj some ab r3 =
+    lazy-ran f v w j j' c a b r fits (ap (λ q. q.2) jj) (after-same c j j' jj)
+      (λ s sa root. (s, (apt, inr (inr (inr (inr (inr (inr (inr (refl, ap (λ q. q.1) jj, rw sa some, ab, r3))))))))))
+
+-- `get`: the object read and printed (`Reports`), the journal and the disk as they were.
+pub lazy-get : (f : ℕ) (v : Option ℕ) (w : Bool) (j j' : LazyModel) (h : List ℕ) (a b : List Exchange) (r : Option ℕ)
+    → Apart f v → j' ≡ j
+    → ForAll f j a b (λ s d'. Reports f v (response s (Get h)) a b r × Holds d' j s)
+    → LazyRan f v w j (Get h) a b r j'
+lazy-get f v w j j' h a b r apt jj (n, is, k) =
+    (n, is, λ d s hd ri.
+      let (rep, hd2) = k d s hd ri in
+      (s, (apt, inr (inr (inl (refl, ap (λ q. q.1) jj, refl, refl, rep)))), inr (subst (λ q. Holds (disk_after f d n) q s) (sym jj) hd2)))
