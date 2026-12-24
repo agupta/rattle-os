@@ -1036,3 +1036,32 @@ From `image` on the display:
   may already be partly computed.
 - **Tuple projections are flat:** a value of `(j : A) × B × C × D` built as `(j, b, c, d)` is
   read as `.0 .1 .2 .3`, even when `D` is itself a pair (`Calm j`): `.3.0` is its first part.
+## Wave 13 (`lazy2`: the shell on the lazy store)
+
+- **Restating a loop's contracts for "every state the index describes":** wrap the old clause,
+  unchanged, in `ForAll f j before after (λ s d'. (s') × OLD … s … s' × (stopped ⊎ Holds d' j' s'))`
+  (`specs/Loop.antt`). Two lemmas do most of the work: `join2` (two calls' `ForAll`s, the second
+  for the journal the first left, give one for both, threading `Holds` through `disk_after`) and
+  `split2` (`ReadsIn` over `a ++ b` splits). Every old goal answer then becomes "open the `ForAll`s,
+  apply the old lemma, close": keep the old generic lemmas and re-answer only the goals.
+- **`elim (f x) [ … ]`:** an application under `elim` needs parentheses; `elim f x [` parses as
+  something else and fails with an unrelated error.
+- **A λ inside a `let` needs a type** (`let g : (d : List ℕ) → … = λ d ok. …`); without one,
+  inline the λ as an argument. The same for `let x = elim …`: annotate it.
+- **A constructor's name can't be a variable** (`zero`, `suc`): the pattern silently matches the
+  constructor; use `z`.
+- **Implicit text or screen arguments** (`{t}`, `_` for a `Within`'s screen) often can't be
+  inferred through a `ForAll`: make the lemma's arguments explicit and pass them.
+- **`omega` knows `%` by a literal:** `k ≡ at % 65536 → k ≤ at` and `(at - k) + k ≡ at` are
+  `omega (known.k.is)`; no mod lemma needed.
+- **Put a length outside the device assumption:** if a callee's clause gives `length r ≡ len` only
+  under `ReadsOk …`, the caller can't meet a `requires` on that length (`record_want`'s `≤ 9`);
+  state it unconditionally, `(r) → result ≡ Some r → (length r.0 ≡ len) × ((d) → ReadsOk … → …)`.
+- **A window of bytes read before** is a loop variable with invariant `(d) → ReadsOk f d before now →
+  w ≡ read d base (length w)`: a slice is `take len (drop k w)`, and `drop-take`, `take-take`,
+  `drop-drop` (native.List) turn it into `read d (base + k) len` (`proofs/Window.antt`'s
+  `window-slice`). The initial goal (`[]`) is proved by the default tactic.
+- **Nucleus disk cost:** under QEMU each disk request costs about 5 ms whatever its size up to the
+  64 KiB aligned window; a scan of small reads is slow (two reads a record: 30 s for 3000 records),
+  a large buffer that `read_exact` refills by `resize` is slower still (50 s for 1 MiB windows);
+  one aligned 64 KiB read at a time is best (13.7 s).
