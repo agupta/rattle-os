@@ -350,7 +350,7 @@ static void irq(u64 vec) {
 
 /* The disk: one request at a time, through one bounce buffer. */
 #define WINDOW 65536UL                /* a request stays inside one aligned window */
-#define NRX 16                        /* receive buffers */
+#define NRX 256                       /* receive buffers, at most the queue's size */
 static u8 bounce[WINDOW] __attribute__((aligned(4096))), rxbuf[NRX][2048] __attribute__((aligned(4096)));
 static u8 txbuf[2048], mac[6];
 static struct { u32 type, zero; u64 sector; u8 status; } blkreq;
@@ -368,7 +368,7 @@ static void devices_init(void) {
         }
         if (id == 0x10001AF4 && !net.io && virtio(&net, s, 1 << 5, 2)) {  /* net, MAC */
             for (int i = 0; i < 6; i++) mac[i] = inb(net.io + 20 + i);
-            for (u16 i = 0; i < NRX; i++) {
+            for (u16 i = 0; i < NRX && i < net.q[0].size; i++) {
                 ((struct desc *)net.q[0].mem)[i] = (struct desc){ (u64)rxbuf[i], 2048, 2, 0 };
                 post(&net, 0, i);
             }
