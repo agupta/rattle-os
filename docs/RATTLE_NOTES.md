@@ -952,3 +952,13 @@ From `image` on the display:
   pixel, with `system/doc/demo/check.py`, which models the inline machine, the styled glyphs and
   the underline from the README alone. Run the demo on Linux (`tools/rbuild fetch
   //doc/demo:demo FILE` then `FILE out.ppm`) before any QEMU test: it is seconds, not minutes.
+- **Simulating a record-state machine over an encoding** (html's `esc-ink`: doc's `ink_step` over
+  escaped bytes): prove one step as a Σ, `(j : Ink) × (foldl ink_step i (esc (b ∷ r)) ≡ foldl
+  ink_step j (esc r)) × … × Calm j`, giving the next state by name (`put i b`, or
+  `record (put (record i { mode = 1 }) b) { mode = 0 }` after a `\`); `rw` with the state's
+  hypotheses (`i.mode ≡ 0`) and the byte's `eqb … ≡ false` facts (each by `grind` from `special
+  b ≡ false`) makes the `cond` chain compute, then `refl`. The induction moves the claim back
+  along the step's equation with `subst (λ x. P x) (sym e)`, not `rw`, since the goal's `foldl`
+  may already be partly computed.
+- **Tuple projections are flat:** a value of `(j : A) × B × C × D` built as `(j, b, c, d)` is
+  read as `.0 .1 .2 .3`, even when `D` is itself a pair (`Calm j`): `.3.0` is its first part.
