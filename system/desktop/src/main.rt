@@ -1,12 +1,944 @@
 #![targets("x86_64-linux")]
 
-//! The system as one program (placeholder while the pure parts are built).
+//! The system as one program: the window system (`desk`) on `/fb`, `/kbd` and `/mouse`, hosting the
+//! persistent shell of `image` (its journal and commands on `/disk`) in terminal windows and the
+//! browser (`nav::Session`, drawn by `browse`) in browser windows, with a top bar that shows the
+//! clock and the keys.
+//!
+//! Threads: the keyboard (scancodes through `term::Keymap`; Alt-Tab is the focus chord, F1 opens a
+//! terminal, F2 a browser, Esc stops the focused browser's load), the mouse (`browse::MouseDecoder`),
+//! a ticker (every 200 ms), the serial console (typed to the first terminal), the `/net` reader
+//! (frames straight to the network thread) and the network thread (`worker.rt`: every session and
+//! the one `stack::Stack` they share). The main thread is the only one that writes `/fb`, `/net`
+//! and `/disk`: it routes each input with `Desk::route`, gives each event to the program of its
+//! window (`apps.rt`), runs the shell's lines, writes the frames the network thread sends, and after
+//! each batch writes to `/fb` only the rectangles `desk::repaint` returns (and the bar when its
+//! text changed).
+//!
+//! Proved here: the program table and the pictures (`apps.rt`, `picture.rt`), the `/net` writes
+//! (`send_frames`: exactly the frames of each batch, in order) and the network thread's stack steps
+//! (`worker::stack_turn`, `worker::fetch_turn`); the shell's commands carry `image`'s contracts
+//! (`image::host::Shell::line`). The rest is proved safe only (no panics, no overflow).
 
 mod apps;
 mod picture;
+mod worker;
 #[cfg(test)]
 mod tests;
 
-fn main() -> u8 {
-    0
+use apps::{Apps, Effect, Prog, Term};
+use browse::MouseDecoder;
+use chan::{channel, Receiver, Sender};
+use desk::{repaint, Desk, Event, FocusChord, Input, Rect};
+use gfx::{to_bgrx, Surface};
+use image::host::Shell;
+use net::Identity;
+use picture::{bar_picture, BAR_H};
+use shell::LineEditor;
+use stack::Config;
+use std::fs::logged::Logged;
+use std::fs::File;
+use std::io;
+use std::mem;
+use std::os::linux;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use term::{Keymap, Screen};
+use trust::time::x509_time;
+use worker::{ToWeb, Web, WEB_H};
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const TICK_MS: u64 = 200;
+/// How many bytes a reader thread reads at most at once.
+const CHUNK: usize = 64;
+/// Scancodes (PS/2 set 1) that `term::Keymap` does not give: Esc, F1 and F2.
+const ESC: u8 = 0x01;
+const F1: u8 = 0x3b;
+const F2: u8 = 0x3c;
+/// The desk is drawn below the bar: 1024 × 744.
+const DESK_W: usize = 1024;
+const DESK_H: usize = 744;
+/// A terminal: 96 columns by 28 rows of 8 × 16 cells (768 × 448).
+const TERM_COLS: usize = 96;
+const TERM_ROWS: usize = 28;
+const TERM_FG: u32 = 0xd8dee9;
+const TERM_BG: u32 = 0x1d2128;
+/// Where the first terminal opens; each next one 32 pixels lower and to the right.
+const TERM_X: usize = 120;
+const TERM_Y: usize = 80;
+/// The channels' room.
+const ROOM: usize = 256;
+
+/// What the threads send the main one.
+#[derive(Drop)]
+pub enum Message {
+    /// Bytes typed on the keyboard.
+    Keys(Vec<u8>),
+    /// Alt-Tab.
+    Cycle,
+    /// Esc.
+    Stop,
+    /// F1 (1): a new terminal; F2 (2): a new browser.
+    Launch(u8),
+    /// The pointer at `(x, y)` of the screen, and whether the left button is down.
+    Pointer(usize, usize, bool),
+    /// About `TICK_MS` passed.
+    Tick,
+    /// Bytes from the serial console.
+    Serial(Vec<u8>),
+    /// From the network thread: frames to write to `/net`, in order.
+    Frames(Vec<Vec<u8>>),
+    /// From the network thread: the picture of session n's window.
+    Picture(usize, Surface),
+    /// From the network thread: a line for the serial console.
+    Log(Vec<u8>),
+    /// From the network thread: it wants this many random values.
+    Want(usize),
+    /// From the network thread: session n's browser was told to quit.
+    Quit(usize),
+}
+
+// ---- The writes to /net (as in browse/web)
+
+/// Writes each non-empty frame to `net` with one `write`, in order. False after an error.
+fn send_frames(net: u32, frames: &[Vec<u8>]) -> bool
+    always io { specs.Own (specs.Sending net frames.now io.old) io.log }
+    ensures io { specs.SentFrames net frames.now io.old io.new result }
+{
+    let mut i = 0;
+    while i < frames.len() {
+        let frame: &[u8] = &frames[i];
+        if frame.len() > 0 {
+            match io::write(net, frame) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+// ---- Printing
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_bytes(bytes);
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+#[total]
+fn push_two(out: &mut Vec<u8>, n: usize) {
+    out.push(b'0' + (n / 10 % 10) as u8);
+    out.push(b'0' + (n % 10) as u8);
+}
+
+/// The bar's text: the system's name, the time of day (UTC) `secs` seconds after 1970, the keys.
+#[total]
+fn bar_text(secs: u64) -> Vec<u8> {
+    let day = (secs % 86400) as usize;
+    let mut out = Vec::new();
+    push_all(&mut out, b"rattle-os   ");
+    push_two(&mut out, day / 3600);
+    out.push(b':');
+    push_two(&mut out, day / 60 % 60);
+    out.push(b':');
+    push_two(&mut out, day % 60);
+    push_all(&mut out, b" UTC   F1 terminal   F2 browser   Alt-Tab next window   Esc stop loading");
+    out
+}
+
+fn now_secs() -> u64
+    always io { ⊤ }
+{
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+// ---- Writing to /fb
+
+/// Writes the part of `shown` inside `r` to `/fb`, `dy` rows down, row by row.
+fn write_rect(fb: u32, shown: &Surface, r: Rect, dy: usize) -> bool
+    always io { ⊤ }
+{
+    let x0 = if r.x < shown.width { r.x } else { shown.width };
+    let x1 = if r.w < shown.width - x0 { x0 + r.w } else { shown.width };
+    let y0 = if r.y < shown.height { r.y } else { shown.height };
+    let y1 = if r.h < shown.height - y0 { y0 + r.h } else { shown.height };
+    if x0 >= x1 || dy > 1024 {
+        return true;
+    }
+    let mut y = y0;
+    while y < y1 {
+        let row = to_bgrx(shown, y);
+        if x1 * 4 <= row.len() {
+            let part = row.as_slice().split_at(x1 * 4).0.split_at(x0 * 4).1;
+            let written = linux::pwrite64(fb, part, (y + dy) * 4096 + x0 * 4);
+            if written < 0 || written as usize != part.len() {
+                return false;
+            }
+        }
+        y += 1;
+    }
+    true
+}
+
+/// Writes the bar with `text` to the top `BAR_H` rows of `/fb`.
+fn write_bar(fb: u32, text: &[u8]) -> bool
+    always io { ⊤ }
+{
+    match bar_picture(text) {
+        Some(bar) => write_rect(fb, &bar, Rect { x: 0, y: 0, w: bar.width, h: bar.height }, 0),
+        None => false,
+    }
+}
+
+// ---- The threads
+
+fn send_all(sender: &Sender<Message>, messages: Vec<Message>) -> bool {
+    for m in messages {
+        if sender.send(m).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads scancodes from `/kbd`; sends the bytes typed, Alt-Tab, Esc, F1 and F2, in order.
+fn keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut keys = Keymap::new();
+    let mut chord = FocusChord::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        let mut out = Vec::new();
+        let mut typed = Vec::new();
+        for &code in buffer.split_at(count).0 {
+            let cycle = chord.feed(code);
+            let byte = keys.feed(code);
+            let special = if cycle {
+                Some(Message::Cycle)
+            } else if code == ESC {
+                Some(Message::Stop)
+            } else if code == F1 {
+                Some(Message::Launch(1))
+            } else if code == F2 {
+                Some(Message::Launch(2))
+            } else {
+                None
+            };
+            match special {
+                Some(m) => {
+                    if typed.len() > 0 {
+                        out.push(Message::Keys(mem::replace(&mut typed, Vec::new())));
+                    }
+                    out.push(m);
+                }
+                None => match byte {
+                    Some(b) => typed.push(b),
+                    None => {}
+                },
+            }
+        }
+        if typed.len() > 0 {
+            out.push(Message::Keys(typed));
+        }
+        if !send_all(&sender, out) {
+            let _rest = sender.close();
+            return;
+        }
+    }
+}
+
+/// Reads packets from `/mouse`; sends the pointer's position and the left button's state.
+fn mouse(device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut device = device;
+    let mut decoder = MouseDecoder::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut device, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        for &byte in buffer.split_at(count).0 {
+            match decoder.feed(byte) {
+                Some((x, y, _)) => {
+                    if sender.send(Message::Pointer(x, y, decoder.left())).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Reads frames from the card and sends each to the network thread.
+fn net_reader(net: File, sender: Sender<ToWeb>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut net = net;
+    loop {
+        let mut buffer = [0u8; 2048];
+        match Logged::read(&mut net, &mut buffer) {
+            Ok(count) => {
+                if count > 0 && count <= 2048 {
+                    if sender.send(ToWeb::Frame(buffer.split_at(count).0.to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _rest = sender.close();
+}
+
+/// Sends a tick about every `TICK_MS` milliseconds until the main thread has gone.
+fn ticker(sender: Sender<Message>) {
+    loop {
+        thread::park_timeout(Duration::from_millis(TICK_MS));
+        if sender.send(Message::Tick).is_err() {
+            break;
+        }
+    }
+    let _rest = sender.close();
+}
+
+/// Passes what the serial console's reader reads on as `Serial` messages.
+fn serial(input: Receiver<Vec<u8>>, sender: Sender<Message>) {
+    loop {
+        match input.recv() {
+            Some(bytes) => {
+                if sender.send(Message::Serial(bytes)).is_err() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let _rest = input.close();
+    let _rest2 = sender.close();
+}
+
+/// The network thread: runs `Web` until its channel closes.
+fn network(cfg: Config, seed: u32, input: Receiver<ToWeb>, out: Sender<Message>) {
+    let mut web = Web::new(cfg, seed, out);
+    web.serve(&input);
+    web.finish();
+    let _rest = input.close();
+}
+
+fn start_threads(kbd: File, device: File, frames: File, sender: Sender<Message>, to_web: Sender<ToWeb>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let keys = sender.clone();
+    let pointer = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        keyboard(kbd, keys)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        mouse(device, pointer)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        net_reader(frames, to_web)
+    });
+    thread::spawn_detached(move || ticker(sender));
+}
+
+// ---- The system's state
+
+/// Not `Drop`: the shell and the sender are given back at the end (`run`).
+struct Sys {
+    fb: u32,
+    net: u32,
+    random: u32,
+    d: Desk,
+    apps: Apps,
+    shell: Shell,
+    /// The shell's exit status once it ended (`halt`, or a failed write); then lines go unrun.
+    ended: Option<u8>,
+    to_web: Sender<ToWeb>,
+    /// Messages for the network thread that its channel had no room for yet, in order.
+    pending: Vec<ToWeb>,
+    /// The next browser session's number, and how many terminals were opened.
+    sessions: usize,
+    terminals: usize,
+    /// The terminals whose window must be drawn again.
+    dirty: Vec<usize>,
+    last: Instant,
+    bar: Vec<u8>,
+    keys: usize,
+    presses: usize,
+    cycles: usize,
+    down: bool,
+}
+
+impl Sys {
+    fn tell_web(&mut self, m: ToWeb) {
+        self.pending.push(m);
+    }
+
+    /// Sends what waits for the network thread, in order, as far as its channel has room; never waits.
+    fn flush_web(&mut self) {
+        while self.pending.len() > 0 {
+            let m = self.pending.remove(0);
+            match self.to_web.try_send(m) {
+                Ok(()) => {}
+                Err(m) => {
+                    self.pending.insert(0, m);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn mark(&mut self, id: usize) {
+        for &d in self.dirty.as_slice() {
+            if d == id {
+                return;
+            }
+        }
+        self.dirty.push(id);
+    }
+
+    /// Opens a terminal window (with `text` on its screen) on top; its id, or 0.
+    fn open_terminal(&mut self, text: &[u8])
+        always io { ⊤ }
+    {
+        let k = self.terminals % 8;
+        self.terminals = self.terminals.wrapping_add(1);
+        let mut t = Term { editor: LineEditor::new(), screen: Screen::new(TERM_COLS, TERM_ROWS, TERM_FG, TERM_BG) };
+        t.screen.feed(text);
+        let blank = match Surface::new(8 * TERM_COLS, 16 * TERM_ROWS, TERM_BG) {
+            Some(s) => s,
+            None => return,
+        };
+        let mut title = b"terminal ".to_vec();
+        push_number(&mut title, self.terminals);
+        match self.d.open(title, TERM_X + 32 * k, TERM_Y + 32 * k, blank) {
+            Some(id) => {
+                self.apps.add(id, Prog::Terminal(t));
+                self.mark(id);
+                let mut line = b"desktop: open terminal ".to_vec();
+                push_number(&mut line, id);
+                push_all(&mut line, b"\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+    }
+
+    /// Opens a browser window on top, for a new session of the network thread.
+    fn open_browser(&mut self)
+        always io { ⊤ }
+    {
+        let n = self.sessions;
+        self.sessions = self.sessions.wrapping_add(1);
+        let blank = match Surface::new(worker::WEB_W, WEB_H, 0xffffff) {
+            Some(s) => s,
+            None => return,
+        };
+        let mut title = b"browser ".to_vec();
+        push_number(&mut title, n);
+        match self.d.open(title, 0, 0, blank) {
+            Some(id) => {
+                self.apps.add(id, Prog::Browser(n));
+                self.tell_web(ToWeb::Open(n));
+                let mut line = b"desktop: open browser ".to_vec();
+                push_number(&mut line, id);
+                push_all(&mut line, b"\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+    }
+
+    /// Runs a line a terminal finished: the shell's messages go on that terminal's screen, and if
+    /// the store changed, the network thread gets its new log.
+    fn run_line(&mut self, id: usize, line: &[u8])
+        always io { ⊤ }
+    {
+        let mut shown = Vec::new();
+        match self.ended {
+            Some(_) => push_all(&mut shown, b"the shell has ended\r\n"),
+            None => {
+                let end = self.shell.end();
+                match self.shell.line(line, &mut shown) {
+                    Some(status) => {
+                        self.ended = Some(status);
+                        let synced = self.shell.sync();
+                        let mut log = b"desktop: the shell ended, status ".to_vec();
+                        push_number(&mut log, status as usize);
+                        push_all(&mut log, if synced { b" (disk synced)\n" } else { b" (sync failed)\n" });
+                        say(log.as_slice());
+                    }
+                    None => {}
+                }
+                if self.shell.end() != end {
+                    let log = self.shell.store().encode();
+                    self.tell_web(ToWeb::Store(log));
+                }
+            }
+        }
+        self.apps.feed(id, shown.as_slice());
+    }
+
+    /// What an event to a program asks of the rest of the system.
+    fn effects(&mut self, id: usize, fx: Vec<Effect>)
+        always io { ⊤ }
+    {
+        for e in fx {
+            match e {
+                Effect::Echo(bytes) => {
+                    let _ = self.shell.echo(bytes.as_slice());
+                    self.mark(id);
+                }
+                Effect::Line(line) => {
+                    self.run_line(id, line.as_slice());
+                    self.mark(id);
+                }
+                Effect::ToWeb(n, input) => self.tell_web(ToWeb::Input(n, input)),
+            }
+        }
+    }
+
+    fn deliver(&mut self, id: usize, ev: Event)
+        always io { ⊤ }
+    {
+        let fx = self.apps.deliver(id, ev);
+        self.effects(id, fx);
+    }
+
+    fn route(&mut self, input: Input)
+        always io { ⊤ }
+    {
+        let events = self.d.route(input);
+        for (id, ev) in events {
+            self.deliver(id, ev);
+        }
+    }
+
+    /// Random values for the network thread, from `/random`.
+    fn entropy(&mut self, k: usize)
+        always io { ⊤ }
+    {
+        let mut values = Vec::new();
+        let mut i = 0;
+        while i < k && i < 256 {
+            let mut bytes = [0u8; 32];
+            match io::read(self.random, &mut bytes) {
+                Ok(32) => values.push(bytes),
+                _ => break,
+            }
+            i += 1;
+        }
+        self.tell_web(ToWeb::Entropy(values));
+    }
+
+    /// One message. Returns whether it was input from the keyboard or the mouse.
+    fn apply(&mut self, m: Message) -> bool
+        always io { ⊤ }
+    {
+        match m {
+            Message::Keys(bytes) => {
+                for &b in bytes.as_slice() {
+                    self.keys = self.keys.wrapping_add(1);
+                    self.route(Input::Key(b));
+                }
+                true
+            }
+            Message::Cycle => {
+                self.cycles = self.cycles.wrapping_add(1);
+                self.route(Input::Cycle);
+                true
+            }
+            Message::Stop => {
+                match self.d.focus() {
+                    Some(id) => match self.apps.session(id) {
+                        Some(n) => self.tell_web(ToWeb::Stop(n)),
+                        None => {}
+                    },
+                    None => {}
+                }
+                true
+            }
+            Message::Launch(k) => {
+                if k == 1 {
+                    self.open_terminal(b"");
+                } else {
+                    self.open_browser();
+                }
+                true
+            }
+            Message::Pointer(x, y, left) => {
+                if left && !self.down {
+                    self.presses = self.presses.wrapping_add(1);
+                }
+                self.down = left;
+                let dy = if y > BAR_H { y - BAR_H } else { 0 };
+                self.route(Input::Pointer(x, dy, left));
+                true
+            }
+            Message::Tick => {
+                if self.last.elapsed() >= Duration::from_millis(TICK_MS * 3 / 4) {
+                    self.last = Instant::now();
+                    let secs = now_secs();
+                    self.tell_web(ToWeb::Tick(x509_time(secs)));
+                    let text = bar_text(secs);
+                    if text.as_slice() != self.bar.as_slice() {
+                        if write_bar(self.fb, text.as_slice()) {
+                            self.bar = text;
+                        }
+                    }
+                }
+                false
+            }
+            Message::Serial(bytes) => {
+                match self.apps.first_terminal() {
+                    Some(id) => {
+                        for &b in bytes.as_slice() {
+                            self.deliver(id, Event::Typed(b));
+                        }
+                    }
+                    None => {}
+                }
+                false
+            }
+            Message::Frames(frames) => {
+                let _ = send_frames(self.net, frames.as_slice());
+                false
+            }
+            Message::Picture(n, p) => {
+                match self.apps.window_of(n) {
+                    Some(id) => {
+                        let _ = self.d.replace(id, p);
+                    }
+                    None => {}
+                }
+                false
+            }
+            Message::Log(text) => {
+                say(text.as_slice());
+                false
+            }
+            Message::Want(k) => {
+                self.entropy(k);
+                false
+            }
+            Message::Quit(n) => {
+                match self.apps.window_of(n) {
+                    Some(id) => {
+                        let _ = self.d.close(id);
+                        self.apps.remove(id);
+                        self.tell_web(ToWeb::Close(n));
+                        let mut line = b"desktop: closed browser ".to_vec();
+                        push_number(&mut line, id);
+                        push_all(&mut line, b"\n");
+                        say(line.as_slice());
+                    }
+                    None => {}
+                }
+                true
+            }
+        }
+    }
+
+    /// Gives each terminal marked in this batch the picture of its screen.
+    fn show_terminals(&mut self) {
+        let dirty = mem::replace(&mut self.dirty, Vec::new());
+        for &id in dirty.as_slice() {
+            let _ = apps::show_terminal(&mut self.d, &self.apps, id);
+        }
+    }
+
+    /// The log line after a batch of input: the inputs so far, the focus, the pointer, the windows.
+    fn frame_line(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_all(&mut out, b"desktop: shown keys ");
+        push_number(&mut out, self.keys);
+        push_all(&mut out, b" presses ");
+        push_number(&mut out, self.presses);
+        push_all(&mut out, b" cycles ");
+        push_number(&mut out, self.cycles);
+        push_all(&mut out, b" focus ");
+        match self.d.focus() {
+            Some(id) => push_number(&mut out, id),
+            None => push_all(&mut out, b"none"),
+        }
+        let (x, y) = self.d.pointer_at();
+        push_all(&mut out, b" ptr ");
+        push_number(&mut out, x);
+        push_all(&mut out, b",");
+        push_number(&mut out, y);
+        push_all(&mut out, b" wins");
+        for &(id, wx, wy) in self.d.stack().as_slice() {
+            push_all(&mut out, b" ");
+            push_number(&mut out, id);
+            push_all(&mut out, b"@");
+            push_number(&mut out, wx);
+            push_all(&mut out, b",");
+            push_number(&mut out, wy);
+        }
+        push_all(&mut out, b"\n");
+        out
+    }
+}
+
+/// Runs the system until the keyboard, mouse and ticker have all gone.
+fn serve(sys: &mut Sys, receiver: &Receiver<Message>) -> u8
+    always io { ⊤ }
+{
+    let mut shown = match Surface::new(DESK_W, DESK_H, 0) {
+        Some(s) => s,
+        None => return 1,
+    };
+    sys.show_terminals();
+    sys.d.compose(&mut shown);
+    let secs = now_secs();
+    sys.bar = bar_text(secs);
+    if !write_rect(sys.fb, &shown, Rect { x: 0, y: 0, w: DESK_W, h: DESK_H }, BAR_H) || !write_bar(sys.fb, sys.bar.as_slice()) {
+        say(b"desktop: a write to /fb failed\n");
+        return 1;
+    }
+    sys.tell_web(ToWeb::Tick(x509_time(secs)));
+    sys.flush_web();
+    say(sys.frame_line().as_slice());
+    say(b"desktop: ready\n");
+    loop {
+        let first = match receiver.recv() {
+            Some(m) => m,
+            None => {
+                say(b"desktop: the readers stopped\n");
+                return 2;
+            }
+        };
+        let old = sys.d.snapshot();
+        let mut input = false;
+        let mut next = Some(first);
+        loop {
+            match next {
+                Some(m) => {
+                    input = sys.apply(m) || input;
+                }
+                None => break,
+            }
+            next = receiver.try_recv();
+        }
+        sys.show_terminals();
+        let rects = repaint(&mut shown, &old, &sys.d);
+        for &r in rects.as_slice() {
+            if !write_rect(sys.fb, &shown, r, BAR_H) {
+                say(b"desktop: a write to /fb failed\n");
+                return 1;
+            }
+        }
+        sys.flush_web();
+        if input {
+            say(sys.frame_line().as_slice());
+        }
+    }
+}
+
+// ---- Start
+
+/// Opens a device file of the nucleus, for reading and also for writing if `write`.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+fn run() -> u8
+    always io { ⊤ }
+{
+    let fb = match open(b"/fb\0", true) {
+        Some(f) => f,
+        None => {
+            say(b"desktop: no /fb (this runs on the nucleus with -vga std)\n");
+            return 1;
+        }
+    };
+    let mut mac = [0u8; 6];
+    let mac_file = match open(b"/net.mac\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"desktop: no /net.mac (no network card)\n");
+            return 1;
+        }
+    };
+    match io::read(mac_file, &mut mac) {
+        Ok(6) => {}
+        _ => {
+            say(b"desktop: /net.mac is not 6 bytes\n");
+            return 1;
+        }
+    }
+    let net = match open(b"/net\0", true) {
+        Some(file) => file,
+        None => {
+            say(b"desktop: no /net\n");
+            return 1;
+        }
+    };
+    let random = match open(b"/random\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"desktop: no /random\n");
+            return 1;
+        }
+    };
+    let kbd = match File::open("/kbd") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"desktop: no /kbd\n");
+            return 1;
+        }
+    };
+    let device = match File::open("/mouse") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"desktop: no /mouse\n");
+            return 1;
+        }
+    };
+    let frames = match File::open("/net") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"desktop: /net can't be opened for reading\n");
+            return 1;
+        }
+    };
+    let mut banner = Vec::new();
+    let shell = match Shell::boot(b"/disk", false, &mut banner) {
+        Ok(shell) => shell,
+        Err(status) => {
+            say(b"desktop: the shell could not start on /disk\n");
+            return status;
+        }
+    };
+    let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.subsec_nanos(),
+        Err(_) => 1,
+    };
+    let cfg = Config { me: Identity { mac, ip: [10, 0, 2, 15] }, gateway: GATEWAY, netmask: [255, 255, 255, 0] };
+    let (sender, receiver) = channel::<Message>(ROOM);
+    let (to_web, web_input) = channel::<ToWeb>(ROOM);
+    let web_out = sender.clone();
+    thread::spawn_detached(move || network(cfg, seed, web_input, web_out));
+    let (console_out, console_in) = channel::<Vec<u8>>(16);
+    let serial_out = sender.clone();
+    thread::spawn_detached(move || serial(console_in, serial_out));
+    let _reading = shell.read_console(console_out);
+    let web_frames = to_web.clone();
+    let store = shell.store().encode();
+    let mut sys = Sys {
+        fb,
+        net,
+        random,
+        d: Desk::new(),
+        apps: Apps::new(),
+        shell,
+        ended: None,
+        to_web,
+        pending: Vec::new(),
+        sessions: 1,
+        terminals: 0,
+        dirty: Vec::new(),
+        last: Instant::now(),
+        bar: Vec::new(),
+        keys: 0,
+        presses: 0,
+        cycles: 0,
+        down: false,
+    };
+    sys.tell_web(ToWeb::Store(store));
+    sys.open_browser();
+    sys.open_terminal(banner.as_slice());
+    start_threads(kbd, device, frames, sender, web_frames);
+    say(b"desktop: 10.0.2.15 up\n");
+    let status = serve(&mut sys, &receiver);
+    let _rest = receiver.close();
+    let Sys {
+        fb: _, net: _, random: _, d: _, apps: _, shell, ended: _, to_web, pending: _, sessions: _, terminals: _,
+        dirty: _, last: _, bar: _, keys: _, presses: _, cycles: _, down: _,
+    } = sys;
+    let _left = to_web.close();
+    let _ = shell.sync();
+    shell.close();
+    status
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    run()
 }

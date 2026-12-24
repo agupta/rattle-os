@@ -1,0 +1,697 @@
+//! The network thread: every browser session, the one `stack::Stack` they share, the store copy they
+//! read `store:` addresses from, and the trust anchors. It makes no system call (a thread can't):
+//! frames come in as messages from the `/net` reader, the time and randomness from the main thread,
+//! and what it sends back are messages: the frames to write to `/net` (each batch exactly what one
+//! `Stack::step` emitted, `stack_turn`, or the steps a fetch decided, `fetch_turn`), the browser
+//! windows' pictures, and log lines. So a TLS handshake here never holds up the pointer, the keys
+//! or the other windows.
+
+use crate::Message;
+use browse::{Browser, Input};
+use chan::{Receiver, Sender};
+use fetch::{Event, Params};
+use gfx::Surface;
+use nav::session::Outcome;
+use nav::{Loading, Progress, Session};
+use stack::{Config, Output, Stack};
+use store::Store;
+use std::mem;
+
+/// Random values each session keeps for its next load: two per TLS connection, so a start and five
+/// redirects (as `browse/web`).
+pub const ENTROPY: usize = 12;
+/// The browser windows' contents: 1016 × 720, so the window with its frame fills the desk.
+pub const WEB_W: usize = 1016;
+pub const WEB_H: usize = 720;
+/// The resolver's port for session n is `DNS_PORT + n`, so the sessions' answers stay apart.
+const DNS_PORT: u16 = 40053;
+const RESOLVER: [u8; 4] = [10, 0, 2, 3];
+/// The first line of a store object that holds a trust anchor.
+const ANCHOR_TAG: &[u8] = b"rattle-os trust anchor\n";
+const BAR_TEXT: u32 = 0xeceff4;
+const LOAD_BG: u32 = 0x5e81ac;
+const SECURE_BG: u32 = 0x2e7d32;
+const PLAIN_BG: u32 = 0xbf616a;
+
+/// What the main thread (and the `/net` reader) tell the network thread.
+#[derive(Drop)]
+pub enum ToWeb {
+    /// A new browser session, number n, showing `about:home`.
+    Open(usize),
+    /// An input for session n's browser.
+    Input(usize, Input),
+    /// Esc on session n's window: stop its load.
+    Stop(usize),
+    /// Session n's window closed.
+    Close(usize),
+    /// A frame from the card.
+    Frame(Vec<u8>),
+    /// About 200 ms passed; the time now (YYYYMMDDHHMMSS, UTC).
+    Tick(u64),
+    /// Random values from `/random`.
+    Entropy(Vec<[u8; 32]>),
+    /// The store's log as the shell has it now.
+    Store(Vec<u8>),
+}
+
+// ---- The stack's steps (what is written to /net)
+
+/// One input to the stack; the frames it emits (`Emitted`, from no frames) and what it tells.
+pub fn stack_turn(st: &mut Stack, input: stack::Input) -> (Vec<Vec<u8>>, Vec<Output>)
+    ensures frames { specs.Emitted st.old.cfg input st.new.cache [] result.0 }
+{
+    let mut out = Vec::new();
+    let told = st.step(input, &mut out);
+    (out, told)
+}
+
+/// One event to a session's fetch; the stack is stepped on the inputs its machine decides
+/// (`StackRan`, from no frames); what those steps tell is appended to `told`.
+pub fn fetch_turn(s: &mut Session, st: &mut Stack, ev: Event, told: &mut Vec<Output>) -> (Progress, Vec<Vec<u8>>)
+    ensures frames { specs.StackRan s.old.load ev st.old [] told.old st.new result.1 told.new }
+{
+    let mut out = Vec::new();
+    let p = s.fetch_step(st, ev, &mut out, told);
+    (p, out)
+}
+
+// ---- Text
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_bytes(bytes);
+}
+
+#[total]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && wire::bytes::starts(a, b)
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+/// The mark of the page shown: `secure` if it came over TLS, `not-secure` for any other web page,
+/// `local` for built-in and store pages.
+#[total]
+fn mark_text(s: &Session) -> &'static [u8] {
+    if s.secure {
+        return b"secure";
+    }
+    match nav::classify(s.browser.target()) {
+        nav::Kind::Web => b"not-secure",
+        nav::Kind::Https => b"not-secure",
+        _ => b"local",
+    }
+}
+
+// ---- The thread's state
+
+/// A session and its number.
+#[derive(Drop)]
+struct Tab {
+    n: usize,
+    s: Session,
+    /// Ticks since its load started.
+    ticks: usize,
+}
+
+/// Everything the network thread keeps. Not `Drop`: its sender is closed at the end (`finish`).
+pub struct Web {
+    tabs: Vec<Tab>,
+    st: Stack,
+    cfg: Config,
+    seed: u32,
+    /// The stack's outputs not yet given to the fetches, in the order the stack told them.
+    queue: Vec<Output>,
+    store: Store,
+    /// `roots`' anchors (parsed once), then the store's.
+    built_in: Vec<Vec<u8>>,
+    anchors: Vec<Vec<u8>>,
+    entropy: Vec<[u8; 32]>,
+    /// Values asked of the main thread and not yet come.
+    asked: usize,
+    now: u64,
+    out: Sender<Message>,
+    /// The sessions whose window must be drawn again.
+    dirty: Vec<usize>,
+    /// False once the main thread has gone.
+    live: bool,
+}
+
+/// The anchors of `roots` that x509 parses (a session with an anchor it can't parse fails).
+fn built_in_anchors() -> Vec<Vec<u8>> {
+    let mut kept = Vec::new();
+    for a in roots::anchors() {
+        match x509::parse_certificate(a.as_slice()) {
+            Some(_) => kept.push(a),
+            None => {}
+        }
+    }
+    kept
+}
+
+impl Web {
+    pub fn new(cfg: Config, seed: u32, out: Sender<Message>) -> Web {
+        let built_in = built_in_anchors();
+        let anchors = copy_all(&built_in);
+        Web {
+            tabs: Vec::new(),
+            st: Stack::new(cfg, seed),
+            cfg,
+            seed,
+            queue: Vec::new(),
+            store: Store::new(),
+            built_in,
+            anchors,
+            entropy: Vec::new(),
+            asked: 0,
+            now: 0,
+            out,
+            dirty: Vec::new(),
+            live: true,
+        }
+    }
+
+    /// Closes the channel to the main thread.
+    pub fn finish(self) {
+        let Web {
+            tabs: _, st: _, cfg: _, seed: _, queue: _, store: _, built_in: _, anchors: _, entropy: _, asked: _,
+            now: _, out, dirty: _, live: _,
+        } = self;
+        let _rest = out.close();
+    }
+
+    fn send(&mut self, m: Message) {
+        if self.live {
+            match self.out.send(m) {
+                Ok(()) => {}
+                Err(_) => self.live = false,
+            }
+        }
+    }
+
+    fn log(&mut self, text: Vec<u8>) {
+        self.send(Message::Log(text));
+    }
+
+    fn frames(&mut self, frames: Vec<Vec<u8>>) {
+        if frames.len() > 0 {
+            self.send(Message::Frames(frames));
+        }
+    }
+
+    fn mark(&mut self, n: usize) {
+        for &d in self.dirty.as_slice() {
+            if d == n {
+                return;
+            }
+        }
+        self.dirty.push(n);
+    }
+
+    fn find(&self, n: usize) -> Option<usize>
+        ensures { (i : ℕ) → result ≡ Some i → i < length self.now.tabs }
+    {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            if self.tabs[i].n == n {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn loading(&self) -> bool {
+        for t in self.tabs.as_slice() {
+            match &t.s.load {
+                Some(_) => return true,
+                None => {}
+            }
+        }
+        false
+    }
+
+    /// Asks the main thread for random values while the pool and the sessions' own fall short.
+    fn want(&mut self) {
+        let mut need = ENTROPY * 2;
+        for t in self.tabs.as_slice() {
+            if t.s.entropy.len() < ENTROPY && need < 4096 {
+                need += ENTROPY - t.s.entropy.len();
+            }
+        }
+        let have = self.entropy.len().saturating_add(self.asked);
+        if have < need {
+            let k = need - have;
+            self.asked = self.asked.saturating_add(k);
+            self.send(Message::Want(k));
+        }
+    }
+
+    /// Gives session i the time and random values from the pool, up to `ENTROPY`.
+    fn prepare(&mut self, i: usize) {
+        let now = self.now;
+        if i < self.tabs.len() {
+            prepare_tab(&mut self.tabs[i], &mut self.entropy, now);
+        }
+    }
+
+    // ---- The pictures
+
+    /// Session i's window: the browser drawn for the window's height, the mark of the page at the
+    /// right of its title bar, and the loading line over the status line while a load is under way.
+    fn picture(&self, i: usize) -> Option<Surface> {
+        if i >= self.tabs.len() {
+            return None;
+        }
+        let s = &self.tabs[i].s;
+        let mut frame = match Surface::new(WEB_W, WEB_H, 0) {
+            Some(f) => f,
+            None => return None,
+        };
+        s.browser.draw_window(&mut frame);
+        let mark = mark_text(s);
+        if !same(mark, b"local") {
+            let text: &[u8] = if s.secure { b"secure" } else { b"not secure" };
+            let bg = if s.secure { SECURE_BG } else { PLAIN_BG };
+            let width = 8 * text.len() + 16;
+            frame.fill_rect(WEB_W - width, 0, width, 24, bg);
+            frame.draw_text(WEB_W - width + 8, 4, text, BAR_TEXT, bg);
+        }
+        match &s.load {
+            Some(l) => {
+                frame.fill_rect(0, WEB_H - 24, WEB_W, 24, LOAD_BG);
+                let mut text = Vec::new();
+                push_all(&mut text, b"loading ");
+                push_all(&mut text, l.url.as_slice());
+                push_all(&mut text, b"   (Esc stops)");
+                frame.draw_text(8, WEB_H - 20, text.as_slice(), BAR_TEXT, LOAD_BG);
+            }
+            None => {}
+        }
+        Some(frame)
+    }
+
+    /// Sends the picture of every session marked since the last batch.
+    fn draw_dirty(&mut self) {
+        let dirty = mem::replace(&mut self.dirty, Vec::new());
+        for &n in dirty.as_slice() {
+            match self.find(n) {
+                Some(i) => match self.picture(i) {
+                    Some(p) => self.send(Message::Picture(n, p)),
+                    None => {}
+                },
+                None => {}
+            }
+        }
+    }
+
+    // ---- Loads
+
+    /// A log line: `web N: WHAT TARGET (the page's first line)`.
+    fn log_page(&mut self, i: usize, what: &[u8]) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web ");
+        push_number(&mut line, self.tabs[i].n);
+        push_all(&mut line, b": ");
+        push_all(&mut line, what);
+        push_all(&mut line, b" ");
+        push_all(&mut line, self.tabs[i].s.browser.target());
+        push_all(&mut line, b" (");
+        push_all(&mut line, self.tabs[i].s.browser.line_bytes(0).as_slice());
+        push_all(&mut line, b") ");
+        push_all(&mut line, mark_text(&self.tabs[i].s));
+        push_all(&mut line, b"\n");
+        self.log(line);
+    }
+
+    /// After a step of session i's fetch: logs a page shown or an error page, and marks the window.
+    fn after(&mut self, i: usize, p: Progress) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        match p {
+            Progress::Shown => {
+                self.log_page(i, b"got");
+                self.mark(n);
+            }
+            Progress::Failed => {
+                self.log_page(i, b"failed");
+                self.mark(n);
+            }
+            Progress::Idle => {}
+            Progress::Working => {}
+        }
+    }
+
+    /// One event to session i's fetch, and its frames out.
+    fn step_fetch(&mut self, i: usize, ev: Event) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let mut queue = mem::replace(&mut self.queue, Vec::new());
+        let (p, frames) = fetch_turn(&mut self.tabs[i].s, &mut self.st, ev, &mut queue);
+        self.queue = queue;
+        self.frames(frames);
+        self.after(i, p);
+    }
+
+    /// The session whose fetch is under way (started, not yet done), if any: one at a time, so
+    /// every output of the stack is its fetch's (the others wait, `start_next`).
+    fn active(&self) -> Option<usize>
+        ensures { (i : ℕ) → result ≡ Some i → i < length self.now.tabs }
+    {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            match &self.tabs[i].s.load {
+                Some(l) => {
+                    if l.fetch.phase() != fetch::IDLE {
+                        return Some(i);
+                    }
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Gives every output the stack has told to the fetch under way, in order (and the outputs those
+    /// steps tell, after them). With none under way, they are dropped.
+    fn pump(&mut self) {
+        while self.queue.len() > 0 {
+            let o = self.queue.remove(0);
+            match self.active() {
+                Some(i) => self.step_fetch(i, Event::Out(o)),
+                None => {}
+            }
+        }
+    }
+
+    /// One input to the stack, its frames out, and what it tells to the fetches.
+    fn turn(&mut self, input: stack::Input) {
+        let (frames, told) = stack_turn(&mut self.st, input);
+        self.frames(frames);
+        let mut told = told;
+        self.queue.append(&mut told);
+        self.pump();
+    }
+
+    /// Closes the connection of a load given up, if it holds one.
+    fn close_load(&mut self, dropped: Option<Loading>) {
+        match dropped {
+            Some(l) => {
+                let holds = l.fetch.phase() == fetch::OPENING || l.fetch.phase() == fetch::RECEIVING;
+                if holds {
+                    self.turn(stack::Input::Shutdown(l.fetch.slot()));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Starts the first load that waits, if no fetch is under way. Each fetch gets a new stack (as
+    /// `browse/web` does: a stack has a fixed number of connections in its lifetime).
+    fn start_next(&mut self) {
+        match self.active() {
+            Some(_) => return,
+            None => {}
+        }
+        let mut i = 0;
+        let mut found = None;
+        while i < self.tabs.len() {
+            match &self.tabs[i].s.load {
+                Some(_) => {
+                    if found.is_none() {
+                        found = Some(i);
+                    }
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        let i = match found {
+            Some(i) => i,
+            None => return,
+        };
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web ");
+        push_number(&mut line, n);
+        push_all(&mut line, b": fetch ");
+        match &self.tabs[i].s.load {
+            Some(l) => push_all(&mut line, l.url.as_slice()),
+            None => {}
+        }
+        push_all(&mut line, b"\n");
+        self.tabs[i].ticks = 0;
+        self.log(line);
+        self.seed = self.seed.wrapping_mul(1103515245).wrapping_add(12345);
+        let _old = mem::replace(&mut self.st, Stack::new(self.cfg, self.seed));
+        self.queue = Vec::new();
+        self.prepare(i);
+        self.mark(n);
+        self.step_fetch(i, Event::Start);
+        self.pump();
+    }
+
+    /// One input for session n's browser.
+    fn input(&mut self, n: usize, input: Input) {
+        let i = match self.find(n) {
+            Some(i) => i,
+            None => return,
+        };
+        self.prepare(i);
+        if i >= self.tabs.len() {
+            return;
+        }
+        let depth = self.tabs[i].s.browser.depth();
+        let target = wire::bytes::copy(self.tabs[i].s.browser.target());
+        let out: Outcome = self.tabs[i].s.input(input, &self.store);
+        if out.redraw {
+            self.mark(n);
+        }
+        if out.quit {
+            self.send(Message::Quit(n));
+        }
+        self.close_load(out.dropped);
+        if i >= self.tabs.len() {
+            return;
+        }
+        let moved = self.tabs[i].s.browser.depth() != depth || !same(self.tabs[i].s.browser.target(), target.as_slice());
+        if moved {
+            let pending = if i < self.tabs.len() {
+                match self.tabs[i].s.browser.pending() {
+                    Some(_) => true,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            if !pending {
+                self.log_page(i, b"page");
+            }
+            self.mark(n);
+        }
+        self.want();
+    }
+
+    fn open(&mut self, n: usize) {
+        let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
+        let params = Params {
+            resolver: RESOLVER,
+            dns_port: DNS_PORT.wrapping_add((n % 1000) as u16),
+            cap: 1 << 20,
+            // 60 s of 200 ms ticks; a DNS query is asked again after 1 s, 5 times in all.
+            deadline: 300,
+            retry: 5,
+            tries: 5,
+            seed: ((self.seed as usize).wrapping_add(n.wrapping_mul(7919)) % 65536) as u16,
+        };
+        let mut s = Session::new(browser, params);
+        s.anchors = copy_all(&self.anchors);
+        s.now = self.now;
+        self.tabs.push(Tab { n, s, ticks: 0 });
+        self.mark(n);
+        self.want();
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web ");
+        push_number(&mut line, n);
+        push_all(&mut line, b": open about:home\n");
+        self.log(line);
+    }
+
+    fn stop(&mut self, n: usize) {
+        let i = match self.find(n) {
+            Some(i) => i,
+            None => return,
+        };
+        let loading = match &self.tabs[i].s.load {
+            Some(_) => true,
+            None => false,
+        };
+        if !loading {
+            return;
+        }
+        let dropped = self.tabs[i].s.cancel();
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web ");
+        push_number(&mut line, n);
+        push_all(&mut line, b": stopped\n");
+        self.log(line);
+        self.close_load(dropped);
+        self.mark(n);
+    }
+
+    fn close(&mut self, n: usize) {
+        match self.find(n) {
+            Some(i) => {
+                let dropped = self.tabs[i].s.cancel();
+                self.close_load(dropped);
+                if i < self.tabs.len() {
+                    let _gone = self.tabs.remove(i);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn tick(&mut self, now: u64) {
+        self.now = now;
+        self.turn(stack::Input::Timer);
+        for t in self.tabs.as_mut_slice() {
+            t.s.now = now;
+        }
+        match self.active() {
+            Some(i) => {
+                self.tabs[i].ticks = self.tabs[i].ticks.wrapping_add(1);
+                self.step_fetch(i, Event::Tick);
+                self.pump();
+            }
+            None => {}
+        }
+    }
+
+    /// The store as the shell has it now; the sessions' anchors are `roots`' and the store's.
+    fn set_store(&mut self, log: &[u8]) {
+        self.store = Store::recover(log);
+        let mut anchors = copy_all(&self.built_in);
+        let built_in = anchors.len();
+        let mut i = 0;
+        while i < self.store.len() {
+            match self.store.object(i) {
+                Some(o) => {
+                    if o.len() > ANCHOR_TAG.len() && wire::bytes::starts(o, ANCHOR_TAG) {
+                        let der = o.split_at(ANCHOR_TAG.len()).1;
+                        match x509::parse_certificate(der) {
+                            Some(_) => anchors.push(der.to_vec()),
+                            None => {}
+                        }
+                    }
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web: the store has ");
+        push_number(&mut line, self.store.len());
+        push_all(&mut line, b" objects, ");
+        push_number(&mut line, anchors.len());
+        push_all(&mut line, b" trust anchors (");
+        push_number(&mut line, built_in);
+        push_all(&mut line, b" built in)\n");
+        self.log(line);
+        for t in self.tabs.as_mut_slice() {
+            t.s.anchors = copy_all(&anchors);
+        }
+        self.anchors = anchors;
+    }
+
+    /// One message.
+    fn handle(&mut self, m: ToWeb) {
+        match m {
+            ToWeb::Open(n) => self.open(n),
+            ToWeb::Input(n, input) => self.input(n, input),
+            ToWeb::Stop(n) => self.stop(n),
+            ToWeb::Close(n) => self.close(n),
+            ToWeb::Frame(f) => self.turn(stack::Input::Frame(f)),
+            ToWeb::Tick(now) => self.tick(now),
+            ToWeb::Entropy(values) => {
+                self.asked = if values.len() < self.asked { self.asked - values.len() } else { 0 };
+                for v in values {
+                    self.entropy.push(v);
+                }
+            }
+            ToWeb::Store(log) => self.set_store(log.as_slice()),
+        }
+    }
+
+    /// Runs until the main thread and the `/net` reader have gone.
+    pub fn serve(&mut self, input: &Receiver<ToWeb>) {
+        self.want();
+        loop {
+            let first = match input.recv() {
+                Some(m) => m,
+                None => return,
+            };
+            let mut next = Some(first);
+            loop {
+                match next {
+                    Some(m) => {
+                        self.handle(m);
+                        self.start_next();
+                    }
+                    None => break,
+                }
+                next = input.try_recv();
+            }
+            self.draw_dirty();
+            if !self.live {
+                return;
+            }
+        }
+    }
+}
+
+fn copy_all(list: &Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for a in list.as_slice() {
+        out.push(a.clone());
+    }
+    out
+}
+
+/// Gives a session the time and random values from the pool, up to `ENTROPY`.
+fn prepare_tab(t: &mut Tab, pool: &mut Vec<[u8; 32]>, now: u64) {
+    t.s.now = now;
+    while t.s.entropy.len() < ENTROPY {
+        match pool.pop() {
+            Some(e) => t.s.entropy.push(e),
+            None => break,
+        }
+    }
+}
