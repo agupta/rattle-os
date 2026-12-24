@@ -4,6 +4,7 @@
 use tls::Verifier;
 use crate::time::x509_time;
 use crate::vectors as v;
+use crate::paths as p;
 use crate::{parse_all, Trust, ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384, RSA_PSS_RSAE_SHA256, RSA_PSS_RSAE_SHA384, RSA_PSS_RSAE_SHA512};
 
 const NOW: u64 = 20261223120000;
@@ -39,6 +40,22 @@ fn list3(a: &[u8], b: &[u8], c: &[u8]) -> Vec<Vec<u8>> {
     let mut l = list2(a, b);
     l.push(bytes(c));
     l
+}
+
+fn list4(a: &[u8], b: &[u8], c: &[u8], d: &[u8]) -> Vec<Vec<u8>> {
+    let mut l = list3(a, b, c);
+    l.push(bytes(d));
+    l
+}
+
+/// Whether a fresh verifier for the two anchors accepts `chain` for `name` at `now`.
+#[partial]
+fn accepts2(a: &[u8], b: &[u8], now: u64, name: &[u8], chain: &Vec<Vec<u8>>) -> bool {
+    let mut t = match Trust::new(list2(a, b).as_slice(), now) {
+        Some(t) => t,
+        None => panic!(),
+    };
+    t.certificates(name, chain.as_slice())
 }
 
 #[partial]
@@ -267,4 +284,67 @@ fn ecdsa_certificate_verify() {
     assert!(m.certificates(b"mixed.trust.test", list2(v::MLEAF, v::MINTER).as_slice()));
     assert!(m.certificate_verify(RSA_PSS_RSAE_SHA256, v::CONTENT, v::CV));
     assert!(!m.certificate_verify(ECDSA_SECP256R1_SHA256, v::CONTENT, v::ECV));
+}
+
+/// Path building (`gen/gen_paths.py`): the chain is accepted at the first certificate an anchor
+/// issues; what was sent above it is ignored; a certificate is never taken for an anchor by its
+/// name: the certificate below it must be signed by the anchor's own key, under the anchor's own
+/// validity and constraints.
+#[test]
+#[partial]
+fn path_building() {
+    let n: &[u8] = b"www.pki.test";
+    // the ordinary chain, with and without the root sent along
+    assert!(accepts(p::A, NOW, n, &list2(p::L, p::I)));
+    assert!(accepts(p::A, NOW, n, &list3(p::L, p::I, p::A)));
+    // the anchor cross-signed by a root outside the anchors, sent above the intermediate (the
+    // shape of example.com's chain): accepted at the intermediate; before wave 9 refused
+    assert!(accepts(p::A, NOW, n, &list3(p::L, p::I, p::X)));
+    assert!(accepts(p::A, NOW, n, &list4(p::L, p::I, p::X, p::O)));
+    // ... whatever is sent above that point: an expired cross-signature, the anchor twice
+    assert!(accepts(p::A, NOW, n, &list3(p::L, p::I, p::XEXP)));
+    assert!(accepts(p::A, NOW, n, &list4(p::L, p::I, p::A, p::A)));
+    // with the outside root as the anchor, the same chain is accepted through the cross-signature,
+    // which is then checked (so an expired one refuses it)
+    assert!(accepts(p::O, NOW, n, &list3(p::L, p::I, p::X)));
+    assert!(accepts(p::O, NOW, n, &list4(p::L, p::I, p::X, p::O)));
+    assert!(!accepts(p::O, NOW, n, &list3(p::L, p::I, p::XEXP)));
+    assert!(!accepts(p::O, NOW, n, &list2(p::L, p::I)));
+    // a leaf issued by the anchor directly, with the cross-signed anchor sent after it
+    assert!(accepts(p::A, NOW, b"direct.pki.test", &list2(p::L2, p::X)));
+    assert!(accepts(p::A, NOW, b"direct.pki.test", &list1(p::L2)));
+    // the anchor's own constraints decide, not those of a copy the server sends: an anchor with
+    // pathLen 0 can't issue the intermediate, and the cross-signed copy (no pathLen) does not
+    // help; an anchor out of its validity refuses the chain though the copy is in time
+    assert!(!accepts(p::A0, NOW, n, &list3(p::L, p::I, p::X)));
+    assert!(!accepts(p::A0, NOW, n, &list3(p::L, p::I, p::A)));
+    assert!(!accepts(p::AEXP, NOW, n, &list3(p::L, p::I, p::X)));
+    assert!(!accepts(p::AEXP, NOW, n, &list2(p::L, p::I)));
+    // ... but a second anchor that issues the copy is a path of its own
+    assert!(accepts2(p::A0, p::O, NOW, n, &list3(p::L, p::I, p::X)));
+    // a fake root with the anchor's name and another key, and a chain under it: never accepted,
+    // whichever of the fake, the real anchor or its cross-signature is sent above it
+    assert!(!accepts(p::A, NOW, n, &list2(p::FL, p::FI)));
+    assert!(!accepts(p::A, NOW, n, &list3(p::FL, p::FI, p::F)));
+    assert!(!accepts(p::A, NOW, n, &list3(p::FL, p::FI, p::X)));
+    assert!(!accepts(p::A, NOW, n, &list3(p::FL, p::FI, p::A)));
+    assert!(!accepts(p::A, NOW, n, &list4(p::FL, p::FI, p::F, p::X)));
+    assert!(accepts(p::F, NOW, n, &list2(p::FL, p::FI)));
+    // the real leaf under the fake intermediate, the fake leaf under the real one
+    assert!(!accepts(p::A, NOW, n, &list3(p::L, p::FI, p::X)));
+    assert!(!accepts(p::A, NOW, n, &list3(p::FL, p::I, p::X)));
+    // wrong host, missing intermediate, wrong order, an anchor-only chain
+    assert!(!accepts(p::A, NOW, b"evil.pki.test", &list3(p::L, p::I, p::X)));
+    assert!(!accepts(p::A, NOW, n, &list2(p::L, p::X)));
+    assert!(!accepts(p::A, NOW, n, &list3(p::I, p::L, p::X)));
+    assert!(!accepts(p::A, NOW, n, &list2(p::X, p::A)));
+    // everything sent is still parsed strictly: an unparsable certificate above the stopping
+    // point refuses the chain
+    assert!(!accepts(p::A, NOW, n, &list3(p::L, p::I, b"\x30\x00")));
+    // P-384 root cross-signed with sha384WithRSAEncryption above a P-256 intermediate that the
+    // root signed with ecdsa-with-SHA384
+    let ecc = list3(p::EL, p::EI, p::EX);
+    assert!(accepts(p::E, NOW, b"ecc.pki.test", &ecc));
+    assert!(accepts(p::O, NOW, b"ecc.pki.test", &ecc));
+    assert!(!accepts(p::A, NOW, b"ecc.pki.test", &ecc));
 }

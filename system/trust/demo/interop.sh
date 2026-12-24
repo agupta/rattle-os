@@ -40,6 +40,15 @@
 #  24. an all-P-384 chain (root, intermediate, leaf) signed with ecdsa-with-SHA384,
 #      ecdsa_secp384r1_sha384: authenticated
 #  25. the P-384 leaf's CertificateVerify signed again by another P-384 key -> decrypt_error (51)
+# Path building (wave 9): `xroot` is the root's name and key certified by `outside`, a root the
+# client does not trust (the shape of example.com's chain):
+#  26. chain leaf + intermediate + xroot, anchor root: authenticated (refused before wave 9)
+#  27. the same chain, anchor outside: authenticated through the cross-signature
+#  28. leaf + intermediate + xroot + outside, anchor root: authenticated
+#  29. the fake chain under the second root with the same name (6), with xroot sent above it
+#                                                               -> bad_certificate (42)
+#  30. anchor: the root's name and key self-signed again with pathlen 0; chain leaf +
+#      intermediate + xroot: the anchor's own constraint refuses it  -> bad_certificate (42)
 # Usage: interop.sh DEMO-BINARY WORKDIR [PORT]
 set -eu
 demo=$1
@@ -110,6 +119,16 @@ openssl x509 -in root0.pem -outform der -out root0.der
 openssl x509 -in eroot.pem -outform der -out eroot.der
 openssl x509 -in root.pem -outform der -out root.der
 cat inter.pem root.pem >inter-root.pem
+# path building: an outside root, the root cross-signed by it, and the root with pathlen 0
+ca outside "/O=Rattle Interop/CN=Interop Outside Root" self "$(printf "$CA" 2)" -days 2 -set_serial 51
+openssl x509 -req -in root.csr -CA outside.pem -CAkey outside.key -out xroot.pem -extfile root.ext -sha256 -days 2 -set_serial 52 2>/dev/null
+printf "$CA" 0 >root-pl0.ext
+openssl x509 -req -in root.csr -key root.key -out root-pl0.pem -extfile root-pl0.ext -sha256 -days 2 -set_serial 53 2>/dev/null
+openssl x509 -in root-pl0.pem -outform der -out root-pl0.der
+openssl x509 -in outside.pem -outform der -out outside.der
+cat inter.pem xroot.pem >inter-xroot.pem
+cat inter.pem xroot.pem outside.pem >inter-xroot-outside.pem
+cat ointer.pem xroot.pem >ointer-xroot.pem
 fails=0
 run() {  # run LABEL WANT-STATUS CERT KEY CHAIN MODE HOST [ANCHOR]
     label=$1 want=$2 cert=$3 key=$4 chain=$5 mode=$6 host=$7 anchor=${8:-root.der}
@@ -213,5 +232,18 @@ run p384-other-key 1 pleaf.pem pleaf.key pinter.pem "resign:pother.key:keylog-p3
 expect p384-other-key "signed again with pother.key"
 expect p384-other-key "failed, sent alert 051"
 refuse p384-other-key
+run cross-signed 0 leaf.pem leaf.key inter-xroot.pem "" localhost
+expect cross-signed "server authenticated"
+expect cross-signed "received: elttar morf olleh"
+run cross-outside 0 leaf.pem leaf.key inter-xroot.pem "" localhost outside.der
+expect cross-outside "received: elttar morf olleh"
+run cross-and-outside 0 leaf.pem leaf.key inter-xroot-outside.pem "" localhost
+expect cross-and-outside "received: elttar morf olleh"
+run fake-with-cross 1 oleaf.pem oleaf.key ointer-xroot.pem "" localhost
+expect fake-with-cross "failed, sent alert 042"
+refuse fake-with-cross
+run anchor-pathlen 1 leaf.pem leaf.key inter-xroot.pem "" localhost root-pl0.der
+expect anchor-pathlen "failed, sent alert 042"
+refuse anchor-pathlen
 echo "failures: $fails"
 [ "$fails" = 0 ]

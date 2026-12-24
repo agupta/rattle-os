@@ -16,7 +16,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.x509.types use Certificate, Reason, Empty, HostMismatch, UnknownCritical, Expired, NameMismatch, NotCa,
     PathLength, BadSignature, NoAnchor
 from Rattle.x509.specs.Chain use Hook, cert_check, link_check, anchored, walk, check, ku_ok, path_ok, anchor_ok, host_ok,
-    Usable, InTime, Issues, Anchored, HostMatches, Linked, Accepted
+    Usable, InTime, Issues, Anchored, HostMatches, Linked, Accepted, climb, check_path
 from Rattle.x509.specs.Bytes use same
 from Rattle.x509.specs.Host use match_hostname
 from Rattle.x509.specs.Lemmas.Bytes use same-eq, same-refl
@@ -357,3 +357,124 @@ accepted-needs-anchor V (c ∷ rest) host now h =
 
 pub accepted-not-empty : (V : Hook) (A : List Certificate) (host : List ℕ) (now : ℕ) → Accepted V [] A host now → ⊥
 accepted-not-empty V A host now h = h
+
+-- ---- Path building: steps of `climb`, and `check_path` finds the shortest accepted prefix
+
+pub climb-err : (V : Hook) (A : List Certificate) (now k : ℕ) (c : Certificate) (rest : List Certificate) (r : Reason)
+    → cert_check now c ≡ Some r → climb V A now k (c ∷ rest) ≡ None
+climb-err V A now k c [] r e = rw e refl
+climb-err V A now k c (d ∷ rest) r e = rw e refl
+
+pub climb-stop : (V : Hook) (A : List Certificate) (now k : ℕ) (c : Certificate) (rest : List Certificate)
+    → cert_check now c ≡ None → anchored V A now k c ≡ true → climb V A now k (c ∷ rest) ≡ Some (k + 1)
+climb-stop V A now k c [] e t = rw (e, t) refl
+climb-stop V A now k c (d ∷ rest) e t = rw (e, t) refl
+
+pub climb-link-err : (V : Hook) (A : List Certificate) (now k : ℕ) (c d : Certificate) (rest : List Certificate) (r : Reason)
+    → cert_check now c ≡ None → anchored V A now k c ≡ false → link_check V k c d ≡ Some r
+    → climb V A now k (c ∷ (d ∷ rest)) ≡ None
+climb-link-err V A now k c d rest r e f g = rw (e, f, g) refl
+
+pub climb-next : (V : Hook) (A : List Certificate) (now k : ℕ) (c d : Certificate) (rest : List Certificate)
+    → cert_check now c ≡ None → anchored V A now k c ≡ false → link_check V k c d ≡ None
+    → climb V A now k (c ∷ (d ∷ rest)) ≡ climb V A now (k + 1) (d ∷ rest)
+climb-next V A now k c d rest e f g = rw (e, f, g) refl
+
+pub climb-last : (V : Hook) (A : List Certificate) (now k : ℕ) (c : Certificate)
+    → cert_check now c ≡ None → climb V A now k (c ∷ []) ≡ cond (anchored V A now k c) (Some (k + 1)) None
+climb-last V A now k c e = rw e refl
+
+pub none-some : {T : Type 0} (x : T) → None ≡ Some x → ⊥
+none-some x e = grind_qf only (e)
+
+-- What `climb` returns: m certificates from chain[k], m - k of them in the list, linked.
+pub climb-to : (V : Hook) (A : List Certificate) (now k : ℕ) (l : List Certificate) (m : ℕ) → climb V A now k l ≡ Some m
+    → (j : ℕ) × (m ≡ k + suc j) × (suc j ≤ length l) × Linked V A now k (take (suc j) l)
+climb-to V A now k [] m e = absurd (none-some m e)
+climb-to V A now k (c ∷ []) m e =
+    elim (opt-cases (cert_check now c)) [
+      | inr x ↦ absurd (none-some m (sym (climb-err V A now k c [] x.0 x.1) ∙ e))
+      | inl n ↦
+        elim (bool-cases (anchored V A now k c)) [
+          | inl t ↦
+            let mk : k + 1 ≡ m = cc (sym (climb-stop V A now k c [] n t) ∙ e) in
+            let ok = cert-ok-to now c n in
+            (zero, omega (mk), omega, (ok.0, ok.1, anchored-to V A now k c t))
+          | inr f ↦
+            let q : None ≡ climb V A now k (c ∷ []) =
+                ap (λ b. cond b (Some (k + 1)) None) (sym f) ∙ sym (climb-last V A now k c n) in
+            absurd (none-some m (q ∙ e))
+        ]
+    ]
+climb-to V A now k (c ∷ (d ∷ rest)) m e =
+    elim (opt-cases (cert_check now c)) [
+      | inr x ↦ absurd (none-some m (sym (climb-err V A now k c (d ∷ rest) x.0 x.1) ∙ e))
+      | inl n ↦
+        elim (bool-cases (anchored V A now k c)) [
+          | inl t ↦
+            let mk : k + 1 ≡ m = cc (sym (climb-stop V A now k c (d ∷ rest) n t) ∙ e) in
+            let ok = cert-ok-to now c n in
+            (zero, omega (mk), omega, (ok.0, ok.1, anchored-to V A now k c t))
+          | inr f ↦
+            elim (opt-cases (link_check V k c d)) [
+              | inr y ↦ absurd (none-some m (sym (climb-link-err V A now k c d rest y.0 n f y.1) ∙ e))
+              | inl g ↦
+                let ok = cert-ok-to now c n in
+                let r = climb-to V A now (k + 1) (d ∷ rest) m (sym (climb-next V A now k c d rest n f g) ∙ e) in
+                (suc r.0, omega (r.1), omega (r.2), (ok.0, ok.1, link-ok-to V k c d g, r.3))
+            ]
+        ]
+    ]
+
+-- If the first suc j certificates from chain[k] are linked, `climb` stops there or earlier.
+pub climb-from : (V : Hook) (A : List Certificate) (now k : ℕ) (l : List Certificate) (j : ℕ) → suc j ≤ length l
+    → Linked V A now k (take (suc j) l) → (m : ℕ) × (climb V A now k l ≡ Some m) × (m ≤ k + suc j)
+climb-from V A now k [] j le x = absurd (omega (le))
+climb-from V A now k (c ∷ []) zero le x =
+    let n = cert-ok-from now c (x.0, x.1) in
+    (k + 1, climb-last V A now k c n ∙ rw (anchored-from V A now k c x.2.0 x.2.1 x.2.2 (x.2.3, x.2.4, x.2.5)) refl, omega)
+climb-from V A now k (c ∷ []) (suc j) le x = absurd (omega (le))
+climb-from V A now k (c ∷ (d ∷ rest)) zero le x =
+    let n = cert-ok-from now c (x.0, x.1) in
+    (k + 1, climb-stop V A now k c (d ∷ rest) n (anchored-from V A now k c x.2.0 x.2.1 x.2.2 (x.2.3, x.2.4, x.2.5)), omega)
+climb-from V A now k (c ∷ (d ∷ rest)) (suc j) le x =
+    let n = cert-ok-from now c (x.0, x.1) in
+    elim (bool-cases (anchored V A now k c)) [
+      | inl t ↦ (k + 1, climb-stop V A now k c (d ∷ rest) n t, omega)
+      | inr f ↦
+        let r = climb-from V A now (k + 1) (d ∷ rest) j (omega (le)) x.3 in
+        (r.0, climb-next V A now k c d rest n f (link-ok-from V k c d x.2) ∙ r.1, omega (r.2))
+    ]
+
+pub take-nil-cert : (i : ℕ) → take i (let e : List Certificate = [] in e) ≡ []
+take-nil-cert zero = refl
+take-nil-cert (suc i) = refl
+
+-- `check_path … ≡ Some m`: the first m certificates are accepted.
+pub check_path-to : (V : Hook) (l A : List Certificate) (host : List ℕ) (now m : ℕ) → check_path V l A host now ≡ Some m
+    → (m ≤ length l) × Accepted V (take m l) A host now
+check_path-to V [] A host now m e = absurd (none-some m e)
+check_path-to V (c ∷ rest) A host now m e =
+    elim (bool-cases (host_ok c.ext.dns_names host)) [
+      | inl t ↦
+        let ce : check_path V (c ∷ rest) A host now ≡ climb V A now 0 (c ∷ rest) =
+            ap (λ b. cond b (climb V A now 0 (c ∷ rest)) None) t in
+        let r = climb-to V A now 0 (c ∷ rest) m (sym ce ∙ e) in
+        let mj : suc r.0 ≡ m = omega (r.1) in
+        subst (λ i. (i ≤ length (c ∷ rest)) × Accepted V (take i (c ∷ rest)) A host now) mj
+          (r.2, (host-to c.ext.dns_names host t, r.3))
+      | inr f ↦
+        let ce : check_path V (c ∷ rest) A host now ≡ None =
+            ap (λ b. cond b (climb V A now 0 (c ∷ rest)) None) f in
+        absurd (none-some m (sym ce ∙ e))
+    ]
+
+-- If the first m certificates are accepted, `check_path` finds m or a shorter prefix.
+pub check_path-from : (V : Hook) (l A : List Certificate) (host : List ℕ) (now m : ℕ) → m ≤ length l
+    → Accepted V (take m l) A host now → (m2 : ℕ) × (check_path V l A host now ≡ Some m2) × (m2 ≤ m)
+check_path-from V [] A host now m le x = absurd (accepted-not-empty V A host now (subst (λ t. Accepted V t A host now) (take-nil-cert m) x))
+check_path-from V (c ∷ rest) A host now zero le x = absurd x
+check_path-from V (c ∷ rest) A host now (suc j) le x =
+    let t = host-from c.ext.dns_names host x.0.0 x.0.1 x.0.2 x.0.3 in
+    let r = climb-from V A now 0 (c ∷ rest) j le x.1 in
+    (r.0, ap (λ b. cond b (climb V A now 0 (c ∷ rest)) None) t ∙ r.1, omega (r.2))
