@@ -11,8 +11,8 @@ the reason is printed for each one dropped:
   serial number 0, GeneralizedTime before 2050, a KeyUsage with trailing zero bits. The roots
   that need one of them are listed in src/dropped.rt as `ANCHOR_ONLY` (the tests check that
   `parse_certificate` refuses each);
-- its key is neither RSA (rsaEncryption) nor EC on P-256: `trust` checks signatures only by such
-  keys, so a root with another key (P-384, say) can never complete a chain;
+- its key is neither RSA (rsaEncryption) nor EC on P-256 or P-384: `trust` checks signatures
+  only by such keys, so a root with another key can never complete a chain;
 - it can't be an anchor as `x509::check_chain` requires (an unknown critical extension, not a
   CA, keyUsage without keyCertSign) or is outside its validity at the time given (default: now).
 
@@ -24,6 +24,7 @@ import sys, datetime
 # Whole AlgorithmIdentifier elements of subjectPublicKeyInfo.
 RSA = bytes.fromhex("300d06092a864886f70d0101010500")                  # rsaEncryption, NULL
 EC_P256 = bytes.fromhex("301306072a8648ce3d020106082a8648ce3d030107")  # id-ecPublicKey, prime256v1
+EC_P384 = bytes.fromhex("301006072a8648ce3d020106052b81040022")        # id-ecPublicKey, secp384r1
 
 
 def tlv(b, at, lim):
@@ -190,8 +191,8 @@ def check(der, now, lax=True):
         key_alg = whole(b, spki[0])
     except (ValueError, IndexError) as e:
         return "parse", str(e)
-    if key_alg not in (RSA, EC_P256):
-        return "key", "key is not RSA or EC P-256"
+    if key_alg not in (RSA, EC_P256, EC_P384):
+        return "key", "key is not RSA, EC P-256 or EC P-384"
     if unknown_critical:
         return "anchor", "unknown critical extension"
     if not is_ca:

@@ -4,7 +4,8 @@ A `tls::Verifier` that checks the server's certificate chain with `//x509` again
 given as DER certificates, with RSA certificate signatures (`//rsa`'s PKCS #1 v1.5 with SHA-256,
 SHA-384 or SHA-512) and ECDSA certificate signatures (`//p256`'s P-256 with SHA-256 or SHA-384),
 and the TLS 1.3 CertificateVerify signature under the leaf's key (rsa_pss_rsae_sha256/384/512 for
-an RSA leaf, ecdsa_secp256r1_sha256 for a P-256 leaf); and
+an RSA leaf, ecdsa_secp256r1_sha256 for a P-256 leaf, ecdsa_secp384r1_sha384 for a P-384
+leaf, with `//p384`; ecdsa-with-SHA384 certificate signatures by P-384 keys too); and
 `Connection`, a `tls::Client` kept together with that verifier, whose clauses say that
 application data is reported only once the server is authenticated. The crate is pure: no I/O,
 and the time is an argument.
@@ -20,7 +21,8 @@ pub const RSA_PSS_RSAE_SHA256: usize = 0x0804;
 pub const RSA_PSS_RSAE_SHA384: usize = 0x0805;
 pub const RSA_PSS_RSAE_SHA512: usize = 0x0806;
 pub const ECDSA_SECP256R1_SHA256: usize = 0x0403;
-pub enum LeafKey { Rsa(RsaKey), Ec(Vec<u8>) }  // a leaf's key; Ec is 04 ‖ X ‖ Y
+pub const ECDSA_SECP384R1_SHA384: usize = 0x0503;
+pub enum LeafKey { Rsa(RsaKey), Ec(Vec<u8>), Ec384(Vec<u8>) }  // Ec/Ec384: 04 ‖ X ‖ Y on P-256 / P-384
 pub struct SigCheck {}                       // x509::SignatureCheck: sha256/384/512WithRSAEncryption, ecdsa-with-SHA256/384 (P-256)
 pub struct RsaCheck {}                       // x509::SignatureCheck: sha256WithRSAEncryption only
 pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;      // x509::parse_certificate each (specs.parse_chain)
@@ -162,6 +164,8 @@ then the code was restored.
 | `pss_by` verifies 0x0805 with SHA-512 | `pss_by` |
 | `parse_anchors` uses `parse_certificate` | `parse_anchors` |
 | `ecdsa384_by` checks with `verify_der` (SHA-256) | `ecdsa384_by` |
+| `p384_by` checks the P-256 key algorithm instead of P-384 | `p384_by` |
+| `cv_check` accepts 0x0403 for a P-384 key | `cv_check` |
 | tls: chain recorded even when the verifier says no | tls `on_message` `facts` |
 | tls: CertificateVerify accepted even when the verifier says no | tls `on_message` `facts` |
 | tls: CertificateVerify content over the message, not the transcript | tls `on_message` (`auth_ok`) |
@@ -203,14 +207,15 @@ then the code was restored.
   another key, refused).
 - `ecdsa_certificate_verify`: no key before a chain; the right ECDSA signature; another key's,
   other content, a flipped byte, and the right signature under schemes 0x0804/0x0503/0x0807/0x0401
-  refused; a P-384 leaf gives no key (0x0403 and 0x0503 refused); the mixed chain's RSA leaf takes
+  refused; a P-384 leaf: 0x0503 by its key accepted, other content, a flipped byte, a P-256 signature and
+  0x0403/0x0805 refused; the mixed chain's RSA leaf takes
   PSS and refuses ECDSA.
 
 **Interop** (`demo/interop.sh`): `//trust/demo` (a Linux program: anchor DER file, host, message;
 time from `CLOCK_REALTIME`; randomness from `/dev/urandom`) bridged by `demo/bridge.py` to
 `openssl s_server -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups X25519 -rev` with RSA
 certificates the script makes on the spot (root, intermediate, leaves). The client trusts only the
-root. All 23 cases pass (OpenSSL 3.5):
+root. All 25 cases pass (OpenSSL 3.5):
 
 1. good chain: authenticated, a line sent, the reversed line received, close;
 2. the same with the server's bytes 7 at a time;
@@ -231,7 +236,8 @@ root. All 23 cases pass (OpenSSL 3.5):
 12. a P-256 leaf signed with RSA by an RSA intermediate under the P-256 root: authenticated;
 13. P-256 chain, wrong host: bad_certificate;
 14. a second P-256 root with the same name: bad_certificate;
-15. a P-384 leaf key: the server signs with ecdsa_secp384r1_sha384, refused: decrypt_error;
+15. a P-384 leaf key under the P-256 intermediate, CertificateVerify ecdsa_secp384r1_sha384:
+    authenticated (refused before P-384 was wired in);
 16. the CertificateVerify signed again (ECDSA) by another P-256 key, the Finished recomputed:
     decrypt_error, no connection;
 17. control for 16, signed again with the leaf's own key: authenticated;
@@ -244,7 +250,9 @@ root. All 23 cases pass (OpenSSL 3.5):
 22. the SHA-384 chain's CertificateVerify signed again (rsa_pss_rsae_sha384) by another RSA key,
     the Finished recomputed: decrypt_error, no connection;
 23. the root again with serial number 0 (`openssl x509 -set_serial 0`) as the only anchor, the
-    ordinary chain: authenticated.
+    ordinary chain: authenticated;
+24. an all-P-384 chain signed ecdsa-with-SHA384: authenticated;
+25. its CertificateVerify signed again by another P-384 key: decrypt_error, no connection.
 
 `openssl s_server` refuses a key that does not match its certificate, hence the rewriting bridge.
 Usage: `tools/rbuild fetch //trust/demo:demo DEMO; system/trust/demo/interop.sh DEMO WORKDIR [PORT]`.
@@ -280,8 +288,7 @@ their P-384 keys.
 
 Authentication, as proved, rests on these, none of which is proved here:
 
-- **P-384.** Certificate signatures by P-384 keys and ecdsa_secp384r1_sha384 CertificateVerify
-  are refused (no P-384 verifier in this crate yet).
+- **P-384 with SHA-256.** ecdsa-with-SHA256 by a P-384 key is refused (p384 verifies SHA-384 only).
 - **The trust anchors given.** `Authenticated` is relative to the anchors passed to `Trust::new`;
   anyone holding an anchor's key can impersonate any name. No anchor set is shipped.
 - **The clock value given.** Validity is checked against `now` as passed. Nothing checks that it
