@@ -22,8 +22,21 @@ same program against a file (the file's length is the disk's size; it is never g
 read-only if an argument is `--read-only` or the program's name, less `.elf`, ends in `-ro`. Then
 `put` and `set-root` print `error: the disk is read-only here` and nothing changes.
 
-`tools/rbuild build //image` checks all of it, with no axioms and no `#[unconfined]`. `make test` boots it five times on
-one disk image (`tests/image.sh`), then twice more with keys typed on the display's keyboard and the
+Besides the shell's commands (`//shell`: `put`, `get`, `root`, `set-root`, `halt`, ...), the loop
+runs four commands over the store's named files (wave 11; `src/files.rt`, below):
+
+| Line | Does | Prints |
+|---|---|---|
+| `ls` | nothing to the store | the root directory's names, each then LF |
+| `cat NAME` | nothing to the store | the file's bytes then LF, or `not found` |
+| `save NAME TEXT` | `put TEXT`, `put` of the new directory, `set-root` to its hash (`files::save`'s steps) | `saved NAME`, or `error: the save failed` (each failed step has printed its own message first) |
+| `rm NAME` | `put` of the directory without `NAME`, `set-root` to its hash | `removed NAME`, `not found` (nothing written), or `error: the change failed` |
+
+`NAME` is a name `names::name_ok` accepts (1 to 255 bytes of UTF-8, no `/`; for `save`, up to the
+first space); `TEXT` is the rest of the line after that space. A line that is none of these goes to the shell's parser as before.
+
+`tools/rbuild build //image` checks all of it, with no axioms and no `#[unconfined]`. `make test` boots it seven times on
+one disk image (`tests/image.sh`; boots 6 and 7 run `save`, `ls`, `rm`, `cat`, and check the log from the host), then twice more with keys typed on the display's keyboard and the
 screen checked pixel by pixel, and the five boots again with no display (`tests/imagescreen.sh`).
 
 ## The screen and the keyboard
@@ -96,7 +109,8 @@ built rather than parsed (a `put` of bytes no line could hold). Its clause `io` 
 that command, as `line`'s, and also: from any disk `d` with `length d ≡ size` and
 `OnDisk d s e`, the calls lead to a disk `d2` (`io.old ++ calls ≡ io.new`, `disk_after disk d calls
 ≡ d2`) with `OnDisk d2 s' e'`, or, with status 3, `OnDisk d2 (next_state s cmd) (e + length
-(appended s cmd))` (`ran-disk`). Its clause `state`: the store after is the one before or
+(appended s cmd))` (`ran-disk`), and `length d2 ≡ length d` (wave 11). Its clause `fits` (wave 11): `specs.Fits cmd`.
+Its clause `state`: the store after is the one before or
 `next_state s cmd` (`ran-state`, `proofs/Host.antt`).
 
 ## Named files: `src/files.rt` (wave 10)
@@ -118,14 +132,77 @@ encoding) that binds each name to the hash of the file's bytes.
 | `Shell::say(text, shown)` (in `host.rt`) | `say_shown`'s contract: `Said None text` / `Says text` |
 
 `proofs/Files.antt`: `put-keeps`, `put-finds`, `put-held`, `open-put`, `save-root`, `open-save`
-(from the demo), and `save-chain`, the save as one statement: from a store `s`, for a valid
-directory and name and no hash collision (`NoClash`, a hypothesis), the stores after the first and
-the second `put` keep the root and open every file `s` opened with the same bytes, and the store
-after the save has the new directory's hash as root and opens `name` as `text`. What it does not
-say: that the disk is carried through the three commands (each command's disk clause, `ran-disk`,
-starts from a disk of the journal's size; that a command's calls keep the disk's length is not
-stated, so the three clauses are not chained in one theorem). The shell's own line commands
-(`main.rt`'s `serve`) do not include `ls`/`cat`/`save`: `system/desktop` runs them for its terminals.
+(from the demo), and `save-chain`, the save as one statement about stores: from a store `s`, for a
+valid directory and name and no hash collision (`NoClash`, a hypothesis), the stores after the first
+and the second `put` keep the root and open every file `s` opened with the same bytes, and the store
+after the save has the new directory's hash as root and opens `name` as `text`. The same on the disk
+is `save-disk`, next section.
+
+Since wave 11 `set_dir` and `save` also have an `ensures io` clause: `specs.Sets` /
+`specs.Saves` (`specs/Save.antt`) for the journal before and after, `stop` the status a command
+stopped on, and the journal's writable flag, the disk, the table and the shell's capability
+unchanged. (`files::copy` replaces `to_vec` in both, so that the bytes put are named in a clause.)
+
+## The save on the disk (wave 11): `specs/Save.antt`, `proofs/Crash.antt`, `proofs/Save.antt`
+
+`Sets f v w s e size nd before after stop ok s' e'` is the calls of making directory `nd` the root:
+the `put` of `print nd` stopped (its `Ran`, `stop ≡ r`, `ok ≡ false`); or it went on (`Ran … None`),
+the bytes are held under their hash, and the `set-root` to `sha256 (print nd)` ran (`Ran`, `stop ≡
+r`; `ok ≡ true` only if it returned `None` and the root is that hash). `Saves … name text d …` is the
+`put text` that stopped, or went on, and then: the name was refused (nothing more, `ok ≡ false`), or
+`Sets` for `saved_dir d name text`. Each command's `Ran` is on the journal the previous one left.
+
+`Every f P d calls`: `P` holds of the modelled disk `d` and after each of the calls (`disk_step`).
+`Carries f P d before after d'`: `before ++ calls ≡ after`, `disk_after f d calls ≡ d'`, and
+`Every f P d calls`.
+
+- `ran-every` (`proofs/Crash.antt`): a `Ran` from a disk `d` of the journal's size with `OnDisk d s
+  e` and `Fits c` carries `BeforeOrAfter (length d) s e c` (every disk on the way, the intermediate
+  ones inside `persist`'s two writes included, has the same length and holds `OnDisk … s e` or
+  `OnDisk … (next_state s c) (e + length (appended s c))`) to a `d'` with `OnDisk d' s' e'`, or status
+  3 with the other journal. `ran-disk` is now derived from it and states also `length d' ≡ length d`
+  (an addition; the old proof in `proofs/Commands.antt` was replaced by this one).
+- `sets-disk` / `saves-disk` (`proofs/Save.antt`): a `Sets` / `Saves` from such a disk carries
+  `DirBoot s nd (length dk)` / `SaveBoot s name text d (length dk)` to a `dk'` with `OnDisk dk' s' e'`
+  or `stop ≡ Some 3`, and `ok ≡ true → s' ≡ dir_store s nd` / `save_store s name text d`. `SaveBoot`
+  says the disk has the length and `OnDisk` one of the four stores `SaveStage`: `s`, `put s text`,
+  `put (put s text) (print nd')`, `save_store s name text d`.
+- `save-disk`, the save as one theorem: the same, plus `length dk' ≡ length dk`, and `ok ≡ true →
+  s' ≡ save_store … × OnDisk dk' (save_store …) e'` (with `saves-ok-stop`: a save that answered true
+  stopped nothing).
+- `save-boots`: at any `SaveBoot` disk `x` (so at every disk the save passes through) there are
+  `s'`, `e'` with `recover x ≡ s'`; every `x'` that agrees with `x` on its first `e' + 1` bytes (a
+  later write torn anywhere) recovers `s'` too; every object of `s` is in `s'` (`Kept`); and either
+  the root is the old one and every file `s` opened opens in `s'` with the same bytes, or (the last
+  stage) for a valid directory and name, a 32-byte hash and no clash, `open_file s' name ≡ Some
+  text`. `dir-boots` is the same for `DirBoot` (`rm`, `set_dir`).
+
+So a crash at any point of a save leaves a disk whose boot gives the old root, with every old file
+opening as before, or the new root with the new file. The device assumptions are those of the I/O
+model below.
+
+## Commands over names in the loop (wave 11): `src/main.rt`, `proofs/Named.antt`
+
+`named(line)` parses the four lines above into `Named` (`Ls`, `Cat(name)`, `SaveAs(name, text)`,
+`Rm(name)`); `run_named` runs one. Its `ensures io` is `specs.Did disk v w s e size n before after r
+s' e'` and the journal's size unchanged, with these cases (`specs/Save.antt`):
+
+- `Ls`, `Cat name`: the journal unchanged, `Apart disk v`, and `Prints v (ls_text s)` / `Prints v
+  (cat_text s name)` (the text printed by `say`, or status 2 if the console write failed);
+- `SaveAs name text`: `Saves … (current_dir s) …`, then `Ends v (saved_text name)
+  save_failed_text stop ok`: if a command stopped the shell, nothing more and that status;
+  otherwise the success or failure line printed;
+- `Rm name`: the name not bound, the journal unchanged and `not found` printed; or `Sets … (unbind
+  (current_dir s) name) …` and `Ends v (removed_text name) change_failed_text …`.
+
+`set_named` and `save_named` are `files::set_dir` / `files::save` over the main loop's journal and
+display; their `io` clauses are `Sets` / `Saves` for the display at the start. A command may give
+the screen up, so the next runs with no screen; `ran-within`, `sets-within`, `ends-within` (and their
+kin for `Paints`, `Echoes`, `Shows`, `Prints`) say a call list with the screen `v'` (`Within v v'`:
+the same or none) is one with the screen `v`. `keeps-join` chains the screen's `Keeps`.
+`handle_line` tries `named` first; `Handled` gained a third case, `(n : Named) × Did …`, so `Serves`
+and `Served` cover the new commands with no other change (the session specs moved from
+`specs/Io.antt` to `specs/Session.antt`, as they now name `Did`).
 
 ## What is proved
 
@@ -224,7 +301,8 @@ s' e'`:
   `ran-read-only-console` (`Segment ConsoleWrite`), `ran-unchanged-no-screen` (console writes and
   `fsync`s) and `ran-above-no-screen` (console writes, `fsync`s, disk writes at `e` or later).
 - `ran-disk : … → length d ≡ size → OnDisk d s e → Fits c → (d' : List ℕ) × Moves disk before after
-  d d' × (OnDisk d' s' e' ⊎ ((r ≡ Some 3) × OnDisk d' (next_state s c) (e + length (appended s c))))`,
+  d d' × (OnDisk d' s' e' ⊎ ((r ≡ Some 3) × OnDisk d' (next_state s c) (e + length (appended s c))))
+  × (length d' ≡ length d)` (the last conjunct added in wave 11; proof in `proofs/Crash.antt`),
   where `Moves disk before after d d'` says the calls from `before` to `after` take the modelled disk
   (`disk_after`, below) from `d` to `d'`. So after every command the disk holds the journal after it:
   after a successful append `OnDisk d' (next_state s c) e'`; after a step-1 failure, however far
@@ -238,7 +316,8 @@ s' e'`:
 
 `handle_line`'s `ensures io` is `Handled disk v w s e size before after r s' e'`: a command `c`
 that `Fits`, with `Ran` for it; or a line that is no command, a message printed (console and
-screen writes only, `Segment (Shown v)`), the journal unchanged and `r` `None` or `Some 2`.
+screen writes only, `Segment (Shown v)`), the journal unchanged and `r` `None` or `Some 2`; or
+(wave 11) a command over names `n` with `Did` for it.
 
 `serve`'s `ensures io` is `Served disk v w size io.old io.new s e result s' e'`, with `(s, e)` the
 journal when it starts and `(s', e')` when it returns: the calls are `Serves … m s1 e1` up to some
@@ -304,6 +383,9 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   test` checks the disk from the host after each boot (`tests/imagelog.py`): the log parses to the
   expected objects and root, and a 0 follows it.
 - That the bytes the model says are on the disk are what the device holds (see the model above).
+- The commands over names on the nucleus (`tests/image.sh`, boots 6 and 7): `save` of a new and of a
+  stored text, `ls`, `rm` twice (the second prints `not found`), a reboot, `cat`; the log checked
+  from the host. A crash in the middle of a save is proved (`save-boots`), not tested on the nucleus.
 - The torn case on the nucleus: the test zeroes the second half of the last record, boots, sees the
   store before it, then a new `put` persists over the torn bytes.
 - Read-only on the nucleus: the disk capability is minted with only the read right, so `disk_out`
@@ -334,7 +416,10 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
 - Objects are at most what fits: the record (13 bytes plus the object) and the following 0 must fit
   between the log's end and the disk's end, and a line must be typed in one go on the console. No
   limit beyond that is enforced.
-- The read loop reads the whole disk into memory at boot (64 KiB at a time).
+- The read loop reads the whole disk into memory at boot (64 KiB at a time), and every object is
+  kept in memory. Reading objects on demand (STAGE5 storage, part 3) was not done.
+- `save-boots`'s second case needs `NoClash` (no two stored objects with one hash) as a hypothesis,
+  as `save-chain` does.
 - With a display, the end of the console's input no longer ends the shell while the keyboard thread
   still holds its sender (on the nucleus the console never ends; on Linux there is no display).
 - The screen redraws the whole 1024 × 768 picture for each `flush` (`term`'s README): fine for typing

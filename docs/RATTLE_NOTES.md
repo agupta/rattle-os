@@ -847,3 +847,23 @@ From `image` on the display:
 - **Reusing another demo's Python model at another size:** a model module whose picture reads
   module globals (`W`, `H`, `ROWS`, `COLS`) can be loaded with `importlib` and those globals set
   once (`edm.W, edm.H, … = 640, 448, …`) when every window of that kind has the same size.
+- **Chaining a per-call invariant through several commands (`Every` / `Carries`):** to say "every
+  intermediate disk satisfies P", define `Every f P d calls` by recursion on the calls (P of `d`,
+  then `Every f P (disk_step f d c) rest`) and pack `Carries f P d before after d' = (calls) ×
+  (before ++ calls ≡ after) × (disk_after f d calls ≡ d') × Every f P d calls`. Then
+  `carries-join` (append), `carries-map` (weaken P) and one lemma per call shape (`pwrites-every`)
+  compose like `Moves` does. When a case loses the fact that the last disk is the good one, prove
+  `Carries` for a stronger Q first and `carries-map` it down.
+- **A clause can't name a `Vec`'s `to_vec`:** when an `ensures io` must name the bytes a callee
+  was given, copy them with a one-line `fn copy(bytes: &[u8]) -> Vec<u8> ensures { result ≡
+  bytes.now }`; `to_vec`'s result is not tied to its input in a clause the tactic sees.
+- **Weakening a call list from screen `v'` to screen `v`:** when a callee may give the screen up
+  (`Within v v'`: `v' ≡ v` or `v' ≡ None`), map each segment predicate case by case: with
+  `v' ≡ None` the screen case `OnScreen None c` is `⊥`, so `segment-map` with `absurd` turns it into
+  any other. Write the `Ran` map by matching all 8 nested `inr` cases; give `prints-within` its text
+  explicitly (`response s c`, `cond ok good bad`): `_` is not inferred through the case split.
+- **`rw … at h` needs `h`'s type known:** `rw (…) at (f _ _ … x)` fails with "the hypothesis's type
+  is not yet determined"; rewrite the callee's fact first, then pass it to the lemma with a type
+  annotation on the `let`.
+- **A third case in a spec used by older answers:** turning `A ⊎ B` into `A ⊎ (B ⊎ C)` breaks every
+  answer `inr x`; they become `inr (inl x)`. Grep the proofs for the spec's name first.
