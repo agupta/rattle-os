@@ -1,0 +1,225 @@
+//! Input routed to the windows (`specs.route`): keys to the focused window, clicks to the topmost
+//! window under the pointer, title-bar drags, the focus chord.
+
+use crate::ops::{find_in, place_index, raise_index};
+use crate::{Desk, Drag, Event, Input, Window};
+use std::marker::Model;
+
+ghost { from native.List use get_elem? };
+
+/// Whether `w` covers the point (`specs.covers`).
+fn covers(w: &Window, px: usize, py: usize) -> bool
+    requires { specs.Fits w.now }
+    ensures { result ≡ specs.covers w.now px py }
+{
+    px >= w.x && px < w.x + w.surface.width + 4 && py >= w.y && py < w.y + w.surface.height + 24
+}
+
+/// Whether the point is on `w`'s title bar (`specs.on_bar`).
+fn on_bar(w: &Window, px: usize, py: usize) -> bool
+    requires { specs.Fits w.now }
+    ensures { result ≡ specs.on_bar w.now px py }
+{
+    px >= w.x + 2 && px < w.x + 2 + w.surface.width && py >= w.y + 2 && py < w.y + 2 + 20
+}
+
+/// Whether the point is on `w`'s contents (`specs.on_contents`).
+fn on_contents(w: &Window, px: usize, py: usize) -> bool
+    requires { specs.Fits w.now }
+    ensures { result ≡ specs.on_contents w.now px py }
+{
+    px >= w.x + 2 && px < w.x + 2 + w.surface.width && py >= w.y + 22 && py < w.y + 22 + w.surface.height
+}
+
+/// The index of the topmost window that covers the point.
+fn top_in(ws: &Vec<Window>, px: usize, py: usize) -> Option<usize>
+    requires { specs.Every specs.Fits ws.now }
+    ensures value { result ≡ specs.top_index ws.now px py }
+    ensures found { (i : ℕ) → result ≡ Some i → i < length ws.now }
+{
+    top_raw(ws, px, py)
+}
+
+fn top_raw(ws: &Vec<Window>, px: usize, py: usize) -> Option<usize>
+    requires { specs.Every specs.Fits ws.now }
+    ensures { result ≡ specs.top_index ws.now px py }
+{
+    let mut i = ws.len();
+    while i > 0 {
+        i -= 1;
+        if covers(&ws[i], px, py) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+impl Desk {
+    /// The focused window (the top one), if any.
+    pub fn focus(&self) -> Option<usize>
+        ensures { result ≡ specs.focus_of self.now.wins }
+    {
+        let n = self.windows.len();
+        if n == 0 {
+            return None;
+        }
+        Some(self.windows[n - 1].id)
+    }
+
+    /// Routes one input (`specs.route`); returns the events for the windows, each with its
+    /// window's id.
+    pub fn route(&mut self, input: Input) -> Vec<(usize, Event)>
+        ensures value { (self.new, result) ≡ specs.route self.old input }
+    {
+        match input {
+            Input::Key(b) => {
+                let mut out = Vec::new();
+                match self.focus() {
+                    Some(id) => out.push((id, Event::Typed(b))),
+                    None => {}
+                }
+                out
+            }
+            Input::Cycle => {
+                self.cycle();
+                Vec::new()
+            }
+            Input::Pointer(x, y, left) => self.pointer(x, y, left),
+        }
+    }
+
+    fn pointer(&mut self, x: usize, y: usize, left: bool) -> Vec<(usize, Event)>
+        ensures value { (self.new, result) ≡ specs.pointer_step self.old x y left }
+    {
+        let was = self.down;
+        self.px = if x > 1023 { 1023 } else { x };
+        self.py = if y > 767 { 767 } else { y };
+        self.down = left;
+        if left {
+            if was {
+                self.drag_move()
+            } else {
+                self.press()
+            }
+        } else {
+            self.drag = None;
+            Vec::new()
+        }
+    }
+
+    fn press(&mut self) -> Vec<(usize, Event)>
+        ensures value { (self.new, result) ≡ specs.press self.old }
+    {
+        let px = self.px;
+        let py = self.py;
+        match top_in(&self.windows, px, py) {
+            None => {
+                self.drag = None;
+                Vec::new()
+            }
+            Some(i) => {
+                let w = &self.windows[i];
+                let id = w.id;
+                let wx = w.x;
+                let wy = w.y;
+                let bar = on_bar(w, px, py);
+                let inner = on_contents(w, px, py);
+                raise_index(&mut self.windows, i);
+                let mut out = Vec::new();
+                if bar {
+                    self.drag = Some(Drag { id, gx: px - wx, gy: py - wy });
+                } else {
+                    self.drag = None;
+                    if inner {
+                        out.push((id, Event::Clicked(px - (wx + 2), py - (wy + 22))));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    fn drag_move(&mut self) -> Vec<(usize, Event)>
+        ensures value { (self.new, result) ≡ specs.drag_move self.old }
+    {
+        match self.drag {
+            None => Vec::new(),
+            Some(g) => match find_in(&self.windows, g.id) {
+                None => Vec::new(),
+                Some(i) => {
+                    let x = if self.px >= g.gx { self.px - g.gx } else { 0 };
+                    let y = if self.py >= g.gy { self.py - g.gy } else { 0 };
+                    place_index(&mut self.windows, i, x, y);
+                    Vec::new()
+                }
+            },
+        }
+    }
+}
+
+/// Watches `/kbd`'s scancodes for the focus chord, Alt-Tab (`specs.chord_step`). Its model is
+/// `specs.Chord`.
+#[derive(Drop)]
+pub struct FocusChord {
+    alt: bool,
+    ext: bool,
+}
+
+impl Model for FocusChord {
+    ghost Value = { specs.Chord };
+    ghost FocusChord = { λ alt ext. record { alt = alt; ext = ext } };
+}
+
+impl FocusChord {
+    /// No Alt key held.
+    pub fn new() -> FocusChord
+        ensures { result ≡ specs.chord_start }
+    {
+        FocusChord { alt: false, ext: false }
+    }
+
+    /// One scancode byte; `true` if it completes the chord (Tab pressed with an Alt key held).
+    pub fn feed(&mut self, code: u8) -> bool
+        ensures state { self.new ≡ (specs.chord_step self.old code).0 }
+        ensures chord { result ≡ (specs.chord_step self.old code).1 }
+    {
+        if code == 0xe0 {
+            self.ext = true;
+            return false;
+        }
+        let was_ext = self.ext;
+        self.ext = false;
+        if code == 0x38 {
+            self.alt = true;
+            return false;
+        }
+        if code == 0xb8 {
+            self.alt = false;
+            return false;
+        }
+        code == 0x0f && self.alt && !was_ext
+    }
+}
+
+impl Desk {
+    /// The windows, bottom to top: each one's id and corner (`specs.stack_of`).
+    pub fn stack(&self) -> Vec<(usize, usize, usize)>
+        ensures { result ≡ specs.stack_of self.now.wins }
+    {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.windows.len() {
+            let w = &self.windows[i];
+            out.push((w.id, w.x, w.y));
+            i += 1;
+        }
+        out
+    }
+
+    /// The pointer's position.
+    pub fn pointer_at(&self) -> (usize, usize)
+        ensures { (result.0 ≡ self.now.px) × (result.1 ≡ self.now.py) }
+    {
+        (self.px, self.py)
+    }
+}

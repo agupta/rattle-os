@@ -28,6 +28,7 @@ impl MouseDecoder {
     pub fn new() -> MouseDecoder                                // pointer at (512, 384)
     pub fn feed(&mut self, byte: u8) -> Option<(usize, usize, bool)>
     pub fn position(&self) -> (usize, usize)
+    pub fn left(&self) -> bool                                  // left button down in the last packet (≡ self.now.left)
 }
 ```
 

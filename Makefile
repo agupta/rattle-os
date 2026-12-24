@@ -110,6 +110,12 @@ build/browse.elf: $(shell find system/browse system/doc system/gfx system/term s
 	timeout 1800 tools/rbuild build //browse/...
 	timeout 300 tools/rbuild fetch //browse/demo:demo $@
 test: build/browse.elf
+# The desk (system/desk/demo): three windows on /fb, /kbd and /mouse, driven over QMP by its session script.
+build/desk.elf: $(shell find system/desk system/browse/src system/gfx system/term system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //desk/... //browse:browse
+	timeout 300 tools/rbuild fetch //desk/demo:demo $@
+test: build/desk.elf
 # One URL to bytes (system/fetch and its demo): tests/fetch.py serves HTTP and answers DNS on the host.
 build/fetch.elf: $(shell find system/fetch system/stack system/wire system/net system/tcp system/chan -type f)
 	mkdir -p build

@@ -1,0 +1,199 @@
+-- The desk: its windows, the pointer, and what each operation does to them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+
+from Rattle.desk.types use Window, Drag, Input, Key, Cycle, Pointer, Event, Typed, Clicked
+from Rattle.gfx.types use surface-Surface as Surface
+from Rattle.desk.specs.Windows use
+    Every, Unique, IdBelow, Fits, clamp_x, clamp_y, find_id, remove_at, raise_at, place_at, min_w,
+    top_index, on_bar, on_contents
+
+-- What a `Desk` is: its windows from the bottom one to the top one (the top one has the focus),
+-- the next id to give, the pointer and whether the left button is down, and the window being
+-- dragged by its title bar (its id, and where the bar was grabbed relative to its corner).
+pub record DeskState : Type 0 where
+  pub wins : List Window
+  pub next : ℕ
+  pub px : ℕ
+  pub py : ℕ
+  pub down : Bool
+  pub drag : Option Drag
+
+-- What every desk keeps: ids unique and below `next`; every window keeps its minimum visible
+-- area; the pointer on the screen.
+abbrev pub DeskOk : DeskState → Type 0
+DeskOk d = Unique d.wins × Every (IdBelow d.next) d.wins × Every Fits d.wins × (d.px < 1024) × (d.py < 768)
+
+-- The focused window: the top one, if any.
+abbrev pub focus_of : List Window → Option ℕ
+focus_of ws = elim (get_elem? ws (length ws - 1)) [ | None ↦ None | Some w ↦ Some w.id ]
+
+-- At start: no window, ids from 1, the pointer in the middle of the screen, no button down.
+abbrev pub start : DeskState
+start = record { wins = []; next = 1; px = 512; py = 384; down = false; drag = None }
+
+abbrev pub make_win : ℕ → ℕ → ℕ → List ℕ → Surface → Window
+make_win n x y t s = record { id = n; x = clamp_x x; y = clamp_y y; title = t; surface = s }
+
+-- `open`: a new window on top (so focused), titled t, its corner at (x, y) kept to its range, its
+-- contents s; refused (None) if s is narrower than min_w, or if the ids have run out.
+abbrev pub open_win : DeskState → List ℕ → ℕ → ℕ → Surface → DeskState × Option ℕ
+open_win d t x y s =
+    cond (ltb s.width min_w || leb 18446744073709551615 d.next) (d, None)
+      (record d { wins = d.wins ++ [ make_win d.next x y t s ]; next = d.next + 1 }, Some d.next)
+
+-- `close`: the window with id n goes (false if there is none).
+abbrev pub close_win : DeskState → ℕ → DeskState × Bool
+close_win d n = elim (find_id d.wins n) [
+    | None ↦ (d, false)
+    | Some i ↦ (record d { wins = remove_at d.wins i }, true)
+  ]
+
+-- `raise`: the window with id n goes on top, and so has the focus.
+abbrev pub raise_win : DeskState → ℕ → DeskState × Bool
+raise_win d n = elim (find_id d.wins n) [
+    | None ↦ (d, false)
+    | Some i ↦ (record d { wins = raise_at d.wins i }, true)
+  ]
+
+-- `move`: the window with id n gets its corner at (x, y), kept to its range.
+abbrev pub move_win : DeskState → ℕ → ℕ → ℕ → DeskState × Bool
+move_win d n x y = elim (find_id d.wins n) [
+    | None ↦ (d, false)
+    | Some i ↦ (record d { wins = place_at d.wins i x y }, true)
+  ]
+
+-- The window at i with new contents s.
+abbrev pub fill_at : List Window → ℕ → Surface → List Window
+fill_at ws i s = elim (get_elem? ws i) [ | None ↦ ws | Some w ↦ set ws i (record w { surface = s }) ]
+
+-- `replace`: the window with id n gets the contents s, of any size from min_w wide (this is how
+-- a client resizes its window, and how it shows a new picture).
+abbrev pub replace_win : DeskState → ℕ → Surface → DeskState × Bool
+replace_win d n s = cond (ltb s.width min_w) (d, false) (elim (find_id d.wins n) [
+    | None ↦ (d, false)
+    | Some i ↦ (record d { wins = fill_at d.wins i s }, true)
+  ])
+
+-- `cycle` (the focus chord): the bottom window goes on top, so the focus passes to it; with all
+-- windows cycled through in turn, each has had the focus once.
+abbrev pub cycle_win : DeskState → DeskState
+cycle_win d = cond (ltb 0 (length d.wins)) (record d { wins = raise_at d.wins 0 }) d
+
+-- ---- Tiling: the top k windows (k = 2 or 3) side by side across the screen
+
+-- The top k of n windows, the j-th of them (from the left) at (j × 1024 / k, 0), for j < m.
+abbrev pub tile_ws : List Window → ℕ → ℕ → ℕ → List Window
+tile_ws ws n k zero = ws
+tile_ws ws n k (suc j) = place_at (tile_ws ws n k j) (n - k + j) (j * (1024 / k)) 0
+
+-- What each tiled window's client is asked for: contents (1024 / k - 4) × 744, so that the frame
+-- fills its column of the screen.
+abbrev pub ask_of : List Window → ℕ → ℕ → List (ℕ × ℕ × ℕ)
+ask_of ws i k = elim (get_elem? ws i) [ | None ↦ [] | Some w ↦ [ (w.id, 1024 / k - 4, 744) ] ]
+
+abbrev pub tile_asks : List Window → ℕ → ℕ → ℕ → List (ℕ × ℕ × ℕ)
+tile_asks ws n k zero = []
+tile_asks ws n k (suc j) = tile_asks ws n k j ++ ask_of (tile_ws ws n k j) (n - k + j) k
+
+-- `tile`: with two windows or more, the top two or three side by side; the result asks each
+-- one's client for contents of the size that fills its column (the client answers with
+-- `replace`). With fewer than two windows, nothing.
+abbrev pub tile_win : DeskState → DeskState × List (ℕ × ℕ × ℕ)
+tile_win d = cond (ltb (min (length d.wins) 3) 2) (d, [])
+    (record d { wins = tile_ws d.wins (length d.wins) (min (length d.wins) 3) (min (length d.wins) 3) },
+     tile_asks d.wins (length d.wins) (min (length d.wins) 3) (min (length d.wins) 3))
+
+-- ---- Routing input to the windows
+
+-- A key typed goes to the focused window only (nowhere if there is none).
+abbrev pub key_events : List Window → ℕ → List (ℕ × Event)
+key_events ws b = elim (focus_of ws) [ | None ↦ [] | Some n ↦ [ (n, Typed b) ] ]
+
+abbrev pub grab : ℕ → ℕ → ℕ → Drag
+grab n gx gy = record { id = n; gx = gx; gy = gy }
+
+-- The left button pressed at the pointer (d's pointer): the topmost window there, if any, is
+-- raised (so it has the focus). On its title bar, a drag of it begins, held where the bar was
+-- grabbed; on its contents, it gets the click in its own coordinates (from the contents'
+-- top-left corner); on its border, nothing more.
+abbrev pub press : DeskState → DeskState × List (ℕ × Event)
+press d = elim (top_index d.wins d.px d.py) [
+    | None ↦ (record d { drag = None }, [])
+    | Some i ↦ elim (get_elem? d.wins i) [
+        | None ↦ (record d { drag = None }, [])
+        | Some w ↦ cond (on_bar w d.px d.py)
+            (record d { wins = raise_at d.wins i; drag = Some (grab w.id (d.px - w.x) (d.py - w.y)) }, [])
+            (cond (on_contents w d.px d.py)
+              (record d { wins = raise_at d.wins i; drag = None },
+               [ (w.id, Clicked (d.px - (w.x + 2)) (d.py - (w.y + 22))) ])
+              (record d { wins = raise_at d.wins i; drag = None }, []))
+      ]
+  ]
+
+-- The pointer moved with the button held: a window being dragged follows it, its corner kept at
+-- the same offset from the pointer as where its bar was grabbed (then kept to its range).
+abbrev pub drag_move : DeskState → DeskState × List (ℕ × Event)
+drag_move d = elim d.drag [
+    | None ↦ (d, [])
+    | Some g ↦ elim (find_id d.wins g.id) [
+        | None ↦ (d, [])
+        | Some i ↦ (record d { wins = place_at d.wins i (d.px - g.gx) (d.py - g.gy) }, [])
+      ]
+  ]
+
+-- The pointer at (x, y), kept on the screen, with the left button down or not: a press (down
+-- now, not before), a move with the button held, or with it up (which ends any drag).
+abbrev pub pointer_step : DeskState → ℕ → ℕ → Bool → DeskState × List (ℕ × Event)
+pointer_step d x y left =
+    cond left
+      (cond d.down
+        (drag_move (record d { px = min x 1023; py = min y 767; down = left }))
+        (press (record d { px = min x 1023; py = min y 767; down = left })))
+      (record d { px = min x 1023; py = min y 767; down = left; drag = None }, [])
+
+-- `route`: one input; the new desk, and the events for the windows (each with its window's id).
+-- The focus chord (Cycle) passes the focus to the bottom window (`cycle_win`).
+abbrev pub route : DeskState → Input → DeskState × List (ℕ × Event)
+route d (Key b) = (d, key_events d.wins b)
+route d Cycle = (cycle_win d, [])
+route d (Pointer x y left) = pointer_step d x y left
+
+-- ---- The focus chord on the keyboard: Alt-Tab
+--
+-- `term::Keymap` gives no byte for Alt or Tab, so the chord is read from /kbd's scancodes (PS/2
+-- set 1) beside it: whether an Alt key is held (left Alt 0x38, right Alt 0xE0 0x38; released
+-- 0xB8, 0xE0 0xB8), and whether an 0xE0 prefix was just seen. A press of Tab (0x0F, not after
+-- 0xE0) while an Alt key is held is the chord.
+pub record Chord : Type 0 where
+  pub alt : Bool
+  pub ext : Bool
+
+abbrev pub chord_start : Chord
+chord_start = record { alt = false; ext = false }
+
+abbrev pub chord_step : Chord → ℕ → Chord × Bool
+chord_step s c =
+    cond (eqb c 224) (record s { ext = true }, false)
+    (cond (eqb c 56) (record s { alt = true; ext = false }, false)
+    (cond (eqb c 184) (record s { alt = false; ext = false }, false)
+    (cond (eqb c 15) (record s { ext = false }, s.alt && not s.ext)
+    (record s { ext = false }, false))))
+
+-- The windows, bottom to top: each one's id and corner.
+abbrev pub stack_of : List Window → List (ℕ × ℕ × ℕ)
+stack_of [] = []
+stack_of (w ∷ rest) = (w.id, w.x, w.y) ∷ stack_of rest
