@@ -880,3 +880,31 @@ From `image` on the display:
   `elem-get : get_elem? l i ≡ Some x → get_or l i 0 ≡ x` (by `cc` with `get_elem?-eq-get_or` and
   `at_bound`) turns it into the form specs use; flate exports it as
   `Rattle.flate.specs.Lemmas.Huffman.elem-get`.
+
+## From gz (wave 12: content codings in fetch)
+
+- **A new case split inside a big machine: hide it behind an `unfoldable` field value.** Making
+  `done` decode (an `Option` result) blew up `grind_qf` in a dozen machine lemmas. Writing `done f r
+  = record (shut f) { phase = OVER; status = done_status f.params.cap r }` with `done_status`
+  `unfoldable pub` kept every field projection computing, so all the lemmas that don't look at the
+  status went through unchanged; the few that do get one lemma each (`done-finished`,
+  `done-answer`, with `unfolding done_status`).
+- **An `unfoldable` spec used by a code function:** put `NAME-is : NAME x ≡ body` (proved with
+  `unfolding NAME` and `refl`) in the crate's `default_tactic` ruleset (`proofs/Lib.antt`); the
+  code's goal is then proved by the tactic with no answer file.
+- **Show a callee's bound in your spec without checking it in your code.** `within lim (gzip lim
+  b)` (`Some d` only if `length d ≤ lim`) in the spec, plain `flate::gzip(b, lim)` in the code: the
+  tactic proves code = spec from flate's `limited` clause, and spec lemmas get the bound by cases
+  on `within`, with no lemma about flate's spec. Useful whenever a crate's property exists only
+  as a code clause.
+- **Restating a clause whose old form is false:** give the new relation a name with a function by
+  cases on the parser's result (`Decoded (Ok q) r cap = DecodedFrom q r cap`, `Decoded (Err _) _ _ =
+  ⊥`) rather than a Σ, so a `subst (λ x. Decoded x r cap) e a` moves it between `finish (feed …)`
+  and `parse_http …`, and add the lemma that recovers the old statement in the old case
+  (`decoded-identity`). Another crate that named the old type inside a `λ` (nav's `held-of` call)
+  breaks: grep dependents for the lemma's name first.
+- **`rw (a, c) at d` rewrites too much** when the test's function is also inside the other branch
+  (`complete` inside `finish`). Prove a shape lemma `after_feed f ≡ conclude f` by `rw (a, c) refl`
+  (both sides change alike) and move the fact with `ap (λ g. g.status) (sym shape) ∙ d`.
+- Test helpers in `tests.rt` can be shared with a second (generated) test module: mark them
+  `pub(crate)` and `use crate::tests::{…}`.
