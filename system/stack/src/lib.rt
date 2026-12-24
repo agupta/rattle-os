@@ -13,7 +13,7 @@ pub mod table;
 #[cfg(test)]
 mod tests;
 
-use net::{ipv4, respond, udp, Identity, Ipv4Header, UdpHeader};
+use net::{checksum, ipv4, respond, udp, Identity, Ipv4Header, UdpHeader};
 use tcp::{Conn, Event, Segment, State, TcpHeader};
 
 /// How many addresses the ARP cache holds.
@@ -211,6 +211,78 @@ fn on_tcp(st: &mut Stack, src: [u8; 4], h: TcpHeader, p: Vec<u8>, out: &mut Vec<
     outs
 }
 
+/// The ICMP destination unreachable message, code 3, quoting `q` (RFC 792).
+fn unreach_msg(q: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.unreach_msg q.now }
+{
+    let mut z = Vec::new();
+    z.extend_from_bytes(&[3u8, 3, 0, 0, 0, 0, 0, 0]);
+    z.extend_from_bytes(q);
+    let c = checksum(&z);
+    let mut m = Vec::new();
+    m.extend_from_bytes(&[3u8, 3, (c / 256) as u8, (c % 256) as u8, 0, 0, 0, 0]);
+    m.extend_from_bytes(q);
+    m
+}
+
+/// Whether `a` names one host: not 0/8, not 127/8, not 224 and up.
+fn unicast_src(a: &[u8; 4]) -> bool
+    ensures { result ≡ specs.unicast_src a.now }
+{
+    a[0] != 0 && a[0] != 127 && a[0] < 224
+}
+
+/// The port unreachable answer owed to frame `f`, which `classify` made `kind`: for a UDP
+/// datagram to a port nobody bound, from a host, its source address and the ICMP message.
+fn port_unreachable(ports: &[u16], kind: &Kind, f: &[u8]) -> Option<([u8; 4], Vec<u8>)>
+    ensures { result ≡ specs.port_unreachable ports.now kind.now f.now }
+{
+    match kind {
+        Kind::UdpIn(src, h, _) => udp_unreachable(ports, src, h.dst_port, f),
+        _ => None,
+    }
+}
+
+fn udp_unreachable(ports: &[u16], src: &[u8; 4], port: u16, f: &[u8]) -> Option<([u8; 4], Vec<u8>)>
+    ensures { result ≡ specs.udp_unreachable ports.now src.now port f.now }
+{
+    if bound(ports, port) || !unicast_src(src) || f.len() < 42 {
+        return None;
+    }
+    Some((*src, unreach_msg(&f[14..42])))
+}
+
+/// Sends the ICMP message `icmp`, if any, from our address to the address it names.
+fn send_icmp(st: &mut Stack, icmp: Option<([u8; 4], Vec<u8>)>, out: &mut Vec<Vec<u8>>)
+    ensures config { st.new.cfg ≡ st.old.cfg }
+    ensures cache { st.new.cache ≡ st.old.cache }
+    ensures slots { st.new.slots ≡ st.old.slots }
+    ensures ports { st.new.ports ≡ st.old.ports }
+    ensures frames { specs.Sent st.old.cfg st.old.cache out.old out.new }
+{
+    match icmp {
+        None => {}
+        Some((dst, m)) => {
+            if m.len() >= 1400 {
+                return;
+            }
+            let h = Ipv4Header {
+                tos: 0,
+                ident: st.ident,
+                flags_fragment: 0,
+                ttl: 64,
+                protocol: 1,
+                src: st.cfg.me.ip,
+                dst,
+            };
+            st.ident = st.ident.wrapping_add(1);
+            let mut p = Vec::new();
+            ipv4::write(&h, &m, &mut p);
+            route::route(&st.cfg, &st.cache, &mut st.waiting, p, true, out);
+        }
+    }
+}
+
 /// What a frame does: `respond`'s answer first, then what the stack does with it.
 fn on_frame(st: &mut Stack, f: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
     ensures config { st.new.cfg ≡ st.old.cfg }
@@ -226,7 +298,10 @@ fn on_frame(st: &mut Stack, f: Vec<u8>, out: &mut Vec<Vec<u8>>) -> Vec<Output>
         out.push(reply);
     }
     let kind = demux::classify(&st.cfg, &f);
-    on_kind(st, kind, out)
+    let icmp = port_unreachable(&st.ports, &kind, &f);
+    let outs = on_kind(st, kind, out);
+    send_icmp(st, icmp, out);
+    outs
 }
 
 /// The timer: every slot's connection gets `Tick`.
