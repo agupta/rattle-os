@@ -9,6 +9,9 @@ With LOG, also checks that the serial log names the first link on the screen.
 import os, re, sys
 
 here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(here, "..", "..", "gfx", "font"))
+sys.dont_write_bytecode = True
+import table
 W, H = 1024, 768
 COLUMNS, ROWS = 126, 45
 PAGE, BAR, BAR_TEXT, CODE_BG = 0x101418, 0x3b4252, 0xeceff4, 0x2e3440
@@ -86,25 +89,31 @@ def parse(text):
     return blocks
 
 
-# ---- Layout: lines are (style, prefix, text, target).
+# ---- Layout: lines are (style, prefix, text, target); prefix and text are str (code points: each
+# block's UTF-8 decoded, an ill-formed sequence becoming U+FFFD as Unicode's maximal subparts
+# rule, which Python's "replace" follows), target is bytes.
+def chars(b):
+    return b.decode("utf-8", "replace")
+
+
 def words(text):
-    return [w for w in re.split(rb"[ \t\r]", text) if w]
+    return [w for w in re.split(r"[ \t\r]", chars(text)) if w]
 
 
 def wrap(ws, w):
     """Greedy: a word that fits after a space joins the line; a word wider than w is cut into
     pieces of w on lines of their own; any other word starts a new line."""
-    out, cur = [], b""
+    out, cur = [], ""
     for word in ws:
         if len(word) > w:
             if cur:
                 out.append(cur)
-            cur = b""
+            cur = ""
             out += [word[i:i + w] for i in range(0, len(word), w)]
         elif not cur:
             cur = word
         elif len(cur) + 1 + len(word) <= w:
-            cur += b" " + word
+            cur += " " + word
         else:
             out.append(cur)
             cur = word
@@ -121,21 +130,22 @@ def layout(blocks, columns):
         if kind == "pre":
             texts = []
             for l in b[1]:
-                texts += [l[i:i + w] for i in range(0, len(l), w)] or [b""]
-            lines += [("code", b"", t, b"") for t in texts]
+                l = chars(l)
+                texts += [l[i:i + w] for i in range(0, len(l), w)] or [""]
+            lines += [("code", "", t, b"") for t in texts]
         elif kind == "item":
             texts = wrap(words(b[1]), w - 2)
-            lines += [("bullet", b"- " if i == 0 else b"  ", t, b"") for i, t in enumerate(texts)]
+            lines += [("bullet", "- " if i == 0 else "  ", t, b"") for i, t in enumerate(texts)]
         elif kind == "link":
             texts = wrap(words(b[2] or b[1]), w)
-            lines += [("anchor", b"", t, b[1]) for t in texts]
+            lines += [("anchor", "", t, b[1]) for t in texts]
         elif kind == "para":
             texts = wrap([x for l in b[1] for x in words(l)], w)
-            lines += [("body", b"", t, b"") for t in texts]
+            lines += [("body", "", t, b"") for t in texts]
         else:
             texts = wrap(words(b[1]), w)
-            lines += [("title" if kind == "heading" else "subtitle", b"", t, b"") for t in texts]
-        lines.append(("gap", b"", b"", b""))
+            lines += [("title" if kind == "heading" else "subtitle", "", t, b"") for t in texts]
+        lines.append(("gap", "", "", b""))
     return lines
 
 
@@ -154,6 +164,13 @@ class Surface:
                 self.set(xx, yy, c)
 
     def text(self, x, y, bs, fg, bg):
+        """Bytes in gfx's byte font (`draw_text`), or a str in its character font (`draw_chars`)."""
+        if isinstance(bs, str):
+            for i, c in enumerate(bs):
+                for gy in range(16):
+                    for gx in range(8):
+                        self.set(x + 8 * i + gx, y + gy, fg if table.on(ord(c), gx, gy) else bg)
+            return
         for i, b in enumerate(bs):
             g = FONT[b] if 0x20 <= b <= 0x7e else FONT[0x7f]
             for gy in range(16):
@@ -172,7 +189,7 @@ def picture(lines):
     s.text(8, 6, b"Rattle OS - doc demo: a document laid out at 126 columns", BAR_TEXT, BAR)
     page = Surface(COLUMNS * 8, ROWS * 16, PAGE)
     for r in range(ROWS):   # the view's top is line 0; rows past the last line are empty
-        style, prefix, text, _ = lines[r] if r < len(lines) else ("gap", b"", b"", b"")
+        style, prefix, text, _ = lines[r] if r < len(lines) else ("gap", "", "", b"")
         bg = CODE_BG if style == "code" else PAGE
         page.fill_rect(0, 16 * r, page.w, 16, bg)
         page.text(0, 16 * r, prefix + text, FG[style], bg)

@@ -1,0 +1,118 @@
+-- UTF-8 (RFC 3629): the decoder, and the encoding it is proved against.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.gfx.types use font-FONT
+from Rattle.gfx.specs.Surface use inside
+
+-- ---- What RFC 3629 says
+--
+-- A Unicode scalar value is a code point that is not a surrogate (U+D800..U+DFFF) and at most
+-- U+10FFFF: exactly the characters UTF-8 can encode (RFC 3629 §3).
+abbrev pub Scalar : ℕ → Type 0
+Scalar c = ((c < 55296) ⊎ (57343 < c)) × (c ≤ 1114111)
+
+abbrev pub AllScalar : List ℕ → Type 0
+AllScalar [] = ⊤
+AllScalar (c ∷ rest) = Scalar c × AllScalar rest
+
+-- The UTF-8 bytes of one scalar value, by the table of RFC 3629 §3, in its shortest form: 0xxxxxxx
+-- below U+0080; 110yyyyy 10xxxxxx below U+0800; 1110zzzz 10yyyyyy 10xxxxxx below U+10000;
+-- 11110uuu 10uuzzzz 10yyyyyy 10xxxxxx above (the `% 8` only matters for numbers past U+10FFFF,
+-- which are not scalar values; it keeps every result a byte).
+abbrev pub encode_char : ℕ → List ℕ
+encode_char c =
+    cond (ltb c 128) [ c ]
+    (cond (ltb c 2048) [ 192 + c / 64, 128 + c % 64 ]
+    (cond (ltb c 65536) [ 224 + c / 4096, 128 + c / 64 % 64, 128 + c % 64 ]
+    [ 240 + c / 262144 % 8, 128 + c / 4096 % 64, 128 + c / 64 % 64, 128 + c % 64 ]))
+
+abbrev pub utf8_encode : List ℕ → List ℕ
+utf8_encode [] = []
+utf8_encode (c ∷ rest) = encode_char c ++ utf8_encode rest
+
+-- ---- The decoder, one byte at a time
+--
+-- The state: the code points so far, how many continuation bytes the character being read still
+-- needs (0 between characters), its value so far, and the range the next byte must be in. The
+-- ranges are RFC 3629's UTF8-2/3/4 rules: after 0xE0 the next byte is 0xA0..0xBF (no overlong
+-- form), after 0xED 0x80..0x9F (no surrogate), after 0xF0 0x90..0xBF (no overlong form), after
+-- 0xF4 0x80..0x8F (nothing above U+10FFFF); otherwise 0x80..0xBF.
+--
+-- Invalid input: each maximal subpart of an ill-formed sequence becomes one U+FFFD (Unicode §3.9,
+-- "U+FFFD substitution of maximal subparts", which is also the WHATWG Encoding standard's UTF-8
+-- decoder): a byte that cannot start a character (0x80..0xC1, 0xF5..0xFF) is one U+FFFD; a
+-- character cut short by a byte outside the range is one U+FFFD and that byte is read again; a
+-- character cut short by the end of the text is one U+FFFD.
+pub record Dec : Type 0 where
+  pub out : List ℕ
+  pub need : ℕ
+  pub acc : ℕ
+  pub lo : ℕ
+  pub hi : ℕ
+
+abbrev pub replacement : ℕ
+replacement = 65533
+
+abbrev pub fresh : List ℕ → Dec
+fresh o = record { out = o; need = 0; acc = 0; lo = 128; hi = 191 }
+
+abbrev pub emit : Dec → ℕ → Dec
+emit s c = fresh (s.out ++ [ c ])
+
+abbrev pub expect : Dec → ℕ → ℕ → ℕ → ℕ → Dec
+expect s n a l h = record { out = s.out; need = n; acc = a; lo = l; hi = h }
+
+-- A byte where a character starts.
+abbrev pub lead : Dec → ℕ → Dec
+lead s b =
+    cond (ltb b 128) (emit s b)
+    (cond (leb 194 b && leb b 223) (expect s 1 (b - 192) 128 191)
+    (cond (eqb b 224) (expect s 2 0 160 191)
+    (cond (eqb b 237) (expect s 2 13 128 159)
+    (cond (leb 225 b && leb b 239) (expect s 2 (b - 224) 128 191)
+    (cond (eqb b 240) (expect s 3 0 144 191)
+    (cond (leb 241 b && leb b 243) (expect s 3 (b - 240) 128 191)
+    (cond (eqb b 244) (expect s 3 4 128 143)
+    (emit s replacement))))))))
+
+abbrev pub step : Dec → ℕ → Dec
+step s b =
+    cond (eqb s.need 0) (lead s b)
+    (cond (leb s.lo b && leb b s.hi)
+        (cond (eqb s.need 1) (emit s (s.acc * 64 + (b - 128)))
+            (record { out = s.out; need = s.need - 1; acc = s.acc * 64 + (b - 128); lo = 128; hi = 191 }))
+        (lead (emit s replacement) b))
+
+abbrev pub finish : Dec → List ℕ
+finish s = cond (eqb s.need 0) s.out (s.out ++ [ replacement ])
+
+-- `utf8::decode`.
+abbrev pub utf8_decode : List ℕ → List ℕ
+utf8_decode bytes = finish (foldl step (fresh []) bytes)
+
+-- ---- What the decoder keeps true (the struct invariant of `Utf8`)
+--
+-- The value so far is small, the range starts at 0x80 or above, and for each count of bytes still
+-- needed the value and range are those some valid prefix leaves, so that the character finished
+-- from them is a scalar value.
+abbrev pub dec_ok : ℕ → ℕ → ℕ → ℕ → Type 0
+dec_ok need acc lo hi =
+    (acc ≤ 17407) × (128 ≤ lo) × (need ≤ 3)
+    × (need ≡ 1 → (2 ≤ acc) × ((acc < 864) ⊎ (895 < acc)) × (lo ≡ 128) × (hi ≡ 191))
+    × (need ≡ 2 → ((acc ≡ 0) × (lo ≡ 160) × (hi ≡ 191)) ⊎ ((acc ≡ 13) × (lo ≡ 128) × (hi ≡ 159))
+                   ⊎ ((1 ≤ acc) × (acc ≤ 271) × (acc ≢ 13) × (lo ≡ 128) × (hi ≡ 191)))
+    × (need ≡ 3 → ((acc ≡ 0) × (lo ≡ 144) × (hi ≡ 191)) ⊎ ((1 ≤ acc) × (acc ≤ 3) × (lo ≡ 128) × (hi ≡ 191))
+                   ⊎ ((acc ≡ 4) × (lo ≡ 128) × (hi ≡ 143)))

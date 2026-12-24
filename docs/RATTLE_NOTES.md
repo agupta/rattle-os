@@ -900,3 +900,28 @@ From `image` on the display:
   annotation on the `let`.
 - **A third case in a spec used by older answers:** turning `A ⊎ B` into `A ⊎ (B ⊎ C)` breaks every
   answer `inr x`; they become `inr (inl x)`. Grep the proofs for the spec's name first.
+
+## Wave 11 (text: UTF-8, character font, edit by character)
+
+- **Large const tables in specs:** `types.MOD-NAME` only exists for a const array of at most
+  10000 integer entries. A 16-row glyph table of 706 glyphs (11296 bytes) is too large as
+  `[u8; N]`; pack each glyph into one `u128` (`[u128; 706]`) and read a row with
+  `v / 2 ^ (8 * (15 - row)) % 256` in the spec and `(v >> (8 * (15 - row))) % 256` in code. Proofs
+  use `MOD-NAME-value {𝓁}` from `Rattle.CRATE.crate.contracts`.
+- **A spec module must not share its name with a type or record** of the crate (`Utf8.antt` next to
+  `struct Utf8` clashes): name it for what it holds (`Decode.antt`).
+- **Byte machines over literal bytes:** to prove `foldl step s [0xE2, b1, b2] ≡ …` for symbolic
+  `b1`, `b2` in a range, collect the comparison facts as booleans (`leb 128 b1 ≡ true`,
+  `ltb b1 192 ≡ true`, `eqb b1 … ≡ false`) and write `rw (facts) refl`: the `cond`s fire one by one.
+- **An invariant through a `cond` chain:** a lemma `cond-good : (b : Bool) → P x → P y → P (cond b x y)`
+  (dependent on nothing else) keeps per-case proofs small; split with `bool-cases` only where the
+  branches' facts are needed.
+- **`Vec` results that are sliced:** after `let v = f(...)` (a `Vec`), `v.split_at(k)` goes
+  through `deref`: the known record has `known.deref.result.now` and `known.deref.ensures.value`
+  (`deref.result.now ≡ f-v.result`); lengths from `v.len()` are about `f-v.result`, so hand
+  `ap length known.deref.ensures.value` to `omega`.
+- **Counting loops and overflow:** a `for` loop that counts (`n += 1`) needs `n ≤ …` to rule out
+  overflow; a `while j < len` loop with invariant `n ≤ j` is easier than bounding through the
+  iterator.
+- **`rbuild run` runs remotely:** an output path given to a program run with `tools/rbuild run` is on
+  the build host; write to `/tmp/...` there and `scp` it back.

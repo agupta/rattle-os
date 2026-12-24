@@ -55,6 +55,16 @@ def glyph(b):
     return FONT[b] if 0x20 <= b <= 0x7e else FONT[0x7f]
 
 
+sys.path.insert(0, os.path.join(root, "system", "gfx", "font"))
+sys.dont_write_bytecode = True
+import table   # gfx's character font, read from its sources
+
+
+@__import__("functools").lru_cache(maxsize=None)
+def char_glyph(cp):
+    return [[table.on(cp, gx, gy) for gx in range(8)] for gy in range(16)]
+
+
 # ---- The editor, as its README describes it.
 def boundary(t, i):
     return i == 0 or i == len(t) or (i < len(t) and not (0x80 <= t[i] < 0xc0))
@@ -78,6 +88,38 @@ def snap(t, i):
     return i
 
 
+def cont(b):
+    return 0x80 <= b < 0xc0
+
+
+def at_char(l, k):
+    """Where character k of line l starts (a byte offset), or the line's end."""
+    for j, b in enumerate(l):
+        if not cont(b):
+            if k == 0:
+                return j
+            k -= 1
+    return len(l)
+
+
+def chars(l):
+    """The characters of a line, one a cell: a start byte and its continuations, shown as what
+    they decode to, or U+FFFD if that is not one character; continuations before any start show
+    nothing."""
+    out, cur = [], b""
+    for b in l:
+        if cont(b):
+            if cur:
+                cur += bytes([b])
+        else:
+            if cur:
+                out.append(cur)
+            cur = bytes([b])
+    if cur:
+        out.append(cur)
+    return [ord(d) if len(d) == 1 else 0xFFFD for d in (g.decode("utf-8", "replace") for g in out)]
+
+
 class Editor:
     def __init__(self, text):
         self.text, self.cursor, self.top, self.left, self.modified = bytes(text), 0, 0, 0, False
@@ -86,7 +128,9 @@ class Editor:
         return self.text[:self.cursor].count(10)
 
     def col(self):
-        return self.cursor - line_start(self.text, self.cursor)
+        """The cursor's column in characters (cells)."""
+        t = self.text
+        return sum(1 for b in t[line_start(t, self.cursor):self.cursor] if not cont(b))
 
     def key(self, k):
         t, i = self.text, self.cursor
@@ -98,7 +142,7 @@ class Editor:
         elif k == "down":
             e = line_end(t, i)
             if e < len(t):
-                self.cursor = snap(t, min(e + 1 + (i - line_start(t, i)), line_end(t, e + 1)))
+                self.cursor = snap(t, e + 1 + at_char(t[e + 1:line_end(t, e + 1)], self.col()))
         elif k == "end":
             self.cursor = line_end(t, i)
         elif k == "save":
@@ -114,10 +158,10 @@ class Editor:
         lines = self.text.split(b"\n")
         for r in range(ROWS):
             n = self.top + r
-            ln = lines[n] if n < len(lines) else b""
+            ln = chars(lines[n]) if n < len(lines) else []
             for c in range(COLS):
                 j = self.left + c
-                g = glyph(ln[j] if j < len(ln) else 32)
+                g = char_glyph(ln[j] if j < len(ln) else 32)
                 for gy in range(16):
                     row = (16 * r + gy) * W + 8 * c
                     for gx in range(8):

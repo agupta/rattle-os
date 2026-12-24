@@ -256,8 +256,8 @@ class Browser(web.Web):
         self.page = bm.fit(self.page, self.cols, self.rows)
 
     def title(self):
-        """The window's title: the page's first line (prefix and text), else its address."""
-        first = self.page.lines[0][1] + self.page.lines[0][2] if self.page.lines else b""
+        """The window's title: the page's first line (prefix and text, in UTF-8), else its address."""
+        first = (self.page.lines[0][1] + self.page.lines[0][2]).encode() if self.page.lines else b""
         return first if first else self.page.target
 
     def window(self):

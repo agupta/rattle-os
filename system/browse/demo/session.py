@@ -188,7 +188,7 @@ class Browser:
         view = Surface(COLUMNS * 8, ROWS * 16, PAGE)
         for r in range(ROWS):
             i = p.top + r
-            style, prefix, text, _ = p.lines[i] if i < len(p.lines) else ("gap", b"", b"", b"")
+            style, prefix, text, _ = p.lines[i] if i < len(p.lines) else ("gap", "", "", b"")
             bg = CODE_BG if style == "code" else PAGE
             view.fill_rect(0, 16 * r, view.w, 16, bg)
             view.text(0, 16 * r, prefix + text, FG[style], bg)

@@ -24,6 +24,11 @@ Drawing clips at the surface's edges. `demo/` is a binary that draws a picture w
 | `g.line(r) -> Vec<u8>` | A copy of line `r` (needs `r < rows`). Added in wave 9 for `term::History`. |
 | `render_lines(cols, &lines, &mut surface, fg, bg)` | As `render` of a grid `cols` wide with these lines (`cols`, `lines.len()` at most `MAX_SIDE`): byte `c` of line `r` at `(8c, 16r)`, a space past a short line's end, a long line cut at `cols`. Added in wave 9 for `term::History`. |
 | `to_bgrx(&surface, row) -> Vec<u8>` | One row in `/fb`'s order: per pixel blue, green, red, 0. |
+| `utf8::decode(&[u8]) -> Vec<u32>` | The code points of UTF-8 text (wave 11); each maximal subpart of an ill-formed sequence gives one U+FFFD. |
+| `utf8::encode(&[u32]) -> Vec<u8>` | The UTF-8 bytes of code points (RFC 3629 §3; `≡ specs.utf8_encode`). |
+| `GLYPHS: [u128; 706]`, `RANGES: [u32; 27]` | The character font (wave 11): glyph `g` is `GLYPHS[g]`, top row in the high byte; `RANGES` holds triples (first code point, count, first glyph). Glyphs 0..95 are those of `FONT`. |
+| `glyph_index(c) -> usize` | The glyph of code point `c`: its place in the first range holding it, else 95 (the box). |
+| `s.draw_char(x, y, c, fg, bg)`, `s.draw_chars(x, y, &[u32], fg, bg)` | As `draw_glyph`/`draw_text`, for code points: one 8 × 16 cell per code point. |
 
 Differences from the interface in `docs/STAGE5.md`: `render` also takes the two colours; offsets
 are `usize`, so a surface can hang off the right and bottom edges but not the left and top ones (to
@@ -92,9 +97,50 @@ instead of the top; scrolling one line early; `\r` also feeding a line; `render`
 pixels apart; byte 0x7f taken as printable. Wave 9: `render_lines` reading a line's last byte as
 a space (`c + 1 < len`): its loop proof fails.
 
+### Characters and UTF-8 (wave 11)
+
+- **`decode`** (`specs/Decode.antt`, `lemmas/Utf8.antt`): `value` (`result ≡ specs.utf8_decode
+  bytes`: a byte machine whose continuation ranges are RFC 3629's UTF8-2/3/4 rules: 0xA0..0xBF
+  after 0xE0, 0x80..0x9F after 0xED, 0x90..0xBF after 0xF0, 0x80..0x8F after 0xF4, else
+  0x80..0xBF); `valid` (for every list `cps` of scalar values, bytes equal to
+  `specs.utf8_encode cps`, RFC 3629 §3's table in shortest form, decode to exactly `cps`; lemma
+  `decode-encode`, from one lemma per row of the table, `one-byte` … `four-f4`, and
+  `encode-one`); `scalar` (every code point given is a Unicode scalar value: not a surrogate,
+  at most U+10FFFF; lemma `decode-scalar`, from `step-good` over the invariant `dec_ok`, which is
+  also `Utf8`'s struct invariant and bounds the arithmetic).
+  Ill-formed input: **one U+FFFD per maximal subpart** (Unicode §3.9, also the WHATWG decoder):
+  a byte that cannot start a character is one U+FFFD; a character cut short by a byte outside
+  its range is one U+FFFD and that byte is read again; one cut short by the end of the text is
+  one U+FFFD.
+- **`encode`**: `result ≡ specs.utf8_encode chars` (the same `utf8_encode` as in `decode`'s
+  `valid` clause, so `decode (encode cps) = cps` for scalar values).
+- **Character font** (`specs/Chars.antt`): `glyph_index` equals `specs.char_glyph`, the lookup
+  of `RANGES` (`lookup`: the first range holding the code point, else 95); `char_pixel` equals
+  `specs.char_px` (bit `7 - gx` of row `gy` of the glyph; a glyph index past the table reads as
+  0); `draw_char` and `draw_chars` have `size` and `pixels` clauses against `specs.char_at` and
+  `specs.chars_px`, as `draw_glyph`/`draw_text` do. One code point is one cell: combining marks
+  and wide (East Asian) characters are not treated specially; each takes one cell and, having no
+  glyph, shows the box.
+- Covered code points (`RANGES`, `font/unicode.py`): U+0020..U+007E, U+00A0..U+017F (Latin-1,
+  Latin Extended-A), U+0384..U+03CE (Greek), U+0400..U+045F (Cyrillic), U+2010..U+203E (dashes,
+  quotes, bullet, ellipsis, …), U+20AC, U+2122, U+2190..U+2195 (arrows), U+2500..U+259F (box
+  drawing, block elements); 24 code points of these ranges that no source font has show the box.
+
+Wave 11 mutation checks (each built with `tools/rbuild run //gfx:gfx.dev -- --only …`, which
+failed, then restored): the range after 0xF4 widened to 0x80..0x90 in code, spec and invariant
+(`scalar` fails: U+110000 reachable); the range after 0xED widened to 0x80..0xA0 likewise
+(`scalar` fails: surrogates reachable); the continuation step adding `b - 127` in code and spec
+(`valid` fails); the code alone accepting 0xA0 after 0xED (`value` fails); `encode` without the
+`% 8` (`encode`'s value fails); `glyph_index` stepping by 2 (its loop invariant fails);
+`char_pixel` reading the glyph's bits mirrored (`char_pixel`'s value fails). Not covered by a
+theorem: that overlong forms are rejected (it is in the definition of `utf8_decode`, and tested);
+no stated theorem rules out a decoder (code and spec together) that accepts 3-byte overlongs.
+
 ## What is only tested
 
-- `src/tests.rt` (14 tests; wave 9 adds `render_lines` equal to `render` of the same lines, one
+- `src/tests.rt` (19 tests; wave 11 adds UTF-8 decoding of valid text (every row end of RFC
+  3629's table) and of ill-formed text (Unicode's table 3-8 example, overlongs, surrogates, past
+  U+10FFFF), the glyph table, `draw_chars` of ASCII equal to `draw_text`, and U+00E9's pixels; wave 9 adds `render_lines` equal to `render` of the same lines, one
   short and one too long, and `line` reading a line back; `tools/rbuild test //gfx:all`): sizes and `None` from `new`; clipping of
   rectangles, blits and text at every edge and at `usize::MAX`; glyph pixels of `A` and the box
   against `font/glyphs.txt`; wrapping, scrolling, backspace, `\r` and ignored bytes; `render` equal
@@ -115,8 +161,36 @@ a space (`c + 1 < len`): its loop proof fails.
 
 ## The font
 
-Drawn for this project (by hand, in `font/glyphs.txt`) and placed in the public domain; it copies no
-other font. Run `python3 font/gen.py` after editing it, and `python3 font/gen.py --show` to print it.
+The ASCII glyphs and the box (`FONT`, and glyphs 0..95 of `GLYPHS`) were drawn for this project (by
+hand, in `font/glyphs.txt`) and placed in the public domain; they copy no other font.
+
+The other glyphs of `GLYPHS` (`font/unicode.txt`) come from the 8 × 16 "VGA" console fonts of
+Debian's `console-setup` package (`/usr/share/consolefonts/*-VGA16.psf.gz`, read on the build
+machine by `font/unicode.py`; nothing was downloaded). Their source is `u_vga16.bdf`, under this
+licence (from `/usr/share/doc/console-setup/copyright.fonts.gz`):
+
+> Copyright © 2000, 2001 by Dmitry Bolkhovityanov. All Rights Reserved.
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+> associated documentation files (the "Software"), to deal in the Software without restriction,
+> including without limitation the rights to use, copy, modify, merge, publish, distribute,
+> sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions: The above copyright notice and this
+> permission notice shall be included in all copies or substantial portions of the Software.
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+> NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+> NONINFRINGEMENT. IN NO EVENT SHALL THE XFREE86 PROJECT BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+> CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. Except as contained in
+> this notice, the name of Dmitry Bolkhovityanov shall not be used in advertising or otherwise to
+> promote the sale, use or other dealings in this Software without prior written authorization from
+> the Dmitry Bolkhovityanov.
+
+`unicode.py` moves those glyphs down one row to stand on the ASCII glyphs' baseline (not the box
+drawing block), and composes the few the fonts lack (Ĕĕ Ĭĭ Ĳĳ Ŀŀ ŉ Ŏŏ ſ ‣ ․ ‥ ‧ from other glyphs,
+the block elements U+2581..U+259F as patterns). Run `python3 font/unicode.py` (needs the fonts)
+and then `python3 font/gen.py` (writes `src/font.rt` and `src/glyphs.rt`); `font/table.py` is the
+same table for the Python models. `python3 font/gen.py --show` prints the byte font.
 
 ## Running the demo
 

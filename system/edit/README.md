@@ -17,8 +17,11 @@ always a **character boundary**: 0, the end, or an index whose byte starts a cha
 - Left goes to the last boundary before the cursor (`specs.back`); Right to the first boundary
   after the next byte (`specs.snap`).
 - Home goes to the start of the line, End to its 10 (or the end of the text).
-- Up/Down go to the same byte column of the line before/after, or that line's end if it is
-  shorter, then to the next boundary; on the first/last line they do nothing.
+- The cursor's **column** is in characters (wave 11; it was bytes): the characters that start on
+  its line before it (`specs.ccol_of`, bytes other than `0x80`–`0xbf`).
+- Up/Down go to the same character column of the line before/after (`specs.at_char`: where
+  that character starts), or that line's end if it is shorter; on the first/last line they do
+  nothing.
 - A typed printable byte (0x20–0x7e) or Enter (10) is inserted at the cursor, which goes after it.
   Backspace removes the whole character before the cursor; at the start it does nothing.
 - Save changes nothing: `step` returns the name and the text for the caller to store.
@@ -27,8 +30,12 @@ The view: its first line `top` and column `left`, and `rows` × `cols` text cell
 1..1024). After every key the view moves as little as possible to keep the cursor in it
 (`specs.follow`, `specs.scroll`).
 
-The picture (`specs.edit_px`): cell `(c, r)` at `(8c, 16r)` shows byte `left + c` of line `top + r`
-(a space past the end of the line) with gfx's font, `0xd8dee9` on `0x2e3440`; the cursor is an
+The picture (`specs.edit_px`): cell `(c, r)` at `(8c, 16r)` shows character `left + c` of line
+`top + r` (a space past the end of the line) with gfx's character font (`char_px`, wave 11). A
+character is a start byte and the continuations after it (`specs.cchars`), shown as the code point
+gfx's `utf8_decode` makes of them, or U+FFFD if they are not exactly one character; continuation
+bytes at the start of a line, before any start byte, show nothing (one code point is one cell:
+combining marks and wide characters are not shaped, and only ASCII can be typed). Colours `0xd8dee9` on `0x2e3440`; the cursor is an
 8 × 2 underline at the bottom of its cell; below the text rows a 16-pixel status band across the
 surface (`0x88c0d0`) holds the name and ` [+]` if the text changed, in `0x2e3440`.
 
@@ -58,7 +65,8 @@ panics or fails to terminate. In particular:
 
 - **The cursor is always on a character boundary inside the text**: a ghost invariant of `Buffer`
   (`ok`), exposed by `cursor()`. Kept by every operation through `lemmas/Moves.antt`:
-  `left-ok`, `right-ok`, `home-ok`, `end-ok`, `up-ok`, `down-ok`, `typed-ok`, `backspace-ok`
+  `left-ok`, `right-ok`, `home-ok`, `end-ok`, `up-ok`, `down-ok` (with `at_char-le`,
+  `span-at-le`: the character's start is inside the text), `typed-ok`, `backspace-ok`
   (with `erase-ok`: after removing a character the cursor lands on the byte that followed it,
   which starts a character), from `back-boundary`, `snap-ok`, `line_end-ok`.
 - **Load/save round trip**: `load-text` (`(load b).0 ≡ b`), `reload-text`, `load-ok`,
@@ -66,8 +74,9 @@ panics or fails to terminate. In particular:
 - **The view keeps the cursor visible**: a ghost invariant of `Editor` (`seen`), exposed by
   `view()`; and as lemmas in `lemmas/View.antt`: `follow-shows`, `scroll-visible`, `step-visible`.
 - **Drawing**: `draw`'s `pixels` clause, at every pixel of a surface of any size, composed from
-  gfx's `fill_rect`, `draw_glyph` and `draw_text` clauses (the cell loop in `proofs/Draw.antt`,
-  using gfx's `render-step`), with the lines of the text (`specs.line`) read by `upto_nl`,
+  gfx's `fill_rect`, `draw_char` and `draw_text` clauses (the cell loop in `proofs/Draw.antt`,
+  using gfx's `render-char-step`; the line's characters by `chars_of` ≡ `specs.cchars`, its loop
+  invariant a `foldl` of `cstep`), with the lines of the text (`specs.line`) read by `upto_nl`,
   `after_nl`, `skip_lines` against their specs (`lemmas/Lines.antt`: `upto-step`, `skip-after`,
   `shown-cell`).
 
@@ -79,9 +88,18 @@ marking the text modified; `step` not scrolling horizontally; and the spec `type
 cursor at `i + 1` (breaks `typed-ok`: inserting before a stray continuation byte would leave the
 cursor inside a character).
 
+Wave 11 (characters) mutation checks, each failing, then restored: `count_starts` counting
+continuation bytes; `at_char` one past the start; `chars_of` forgetting the last character; cells
+drawn a pixel right; the spec `at_char` stepping 2 over a continuation (`at_char-le` fails).
+Restated in wave 11, with the reason (columns were bytes): `go_up`, `go_down`, `scroll`,
+`in_view`, `cell`, `cells_px`, `cursor_px` now count characters (`ccol_of`, `at_char`, `cchars`).
+No theorem dropped.
+
 ## Tested only
 
-`src/tests.rt`: moving over a two-byte character and across lines, backspace over it; typing,
+`src/tests.rt`: moving over a two-byte character and across lines, backspace over it; Up and Down
+keeping the character column across lines of accented and Greek text, the view scrolling by
+characters, and a cell drawn as one Greek letter; typing,
 scrolling (both directions), Save and `saved`; three pixels of a drawn editor; the key decoder
 (letters, arrows, Ctrl-S, Enter, Backspace). `KeyDecoder` is tested, not specified.
 
