@@ -1,0 +1,402 @@
+//! The persistent shell for a program that shows it in a window of its own (`system/desktop`), not on
+//! `/fb`. The same journal, the same device permissions and the same order of system calls for each
+//! command as `main.rt`'s shell; the difference is where the screen's text goes. `main.rt` feeds it
+//! to a `term::Screen` that it writes to `/fb`; here each message printed in full on the console is
+//! also appended, as the console got it (`specs.crlf`), to a byte list the caller draws. So every
+//! command's calls are `specs.Ran` with no screen (`v ≡ None`): console writes, and the disk's.
+//!
+//! Additions only: the functions below call `main.rt`'s `say`, `persist`, `sync_if_writable` and
+//! `journal`, and their contracts are `main.rt`'s with `v ≡ None` (`proofs/Host.antt`).
+
+use crate::authority::{self, ConsoleIn};
+use crate::journal::Journal;
+use crate::{changes, message, persist, push_crlf, push_decimal, read_disk, repair_disk, say, sync_if_writable};
+use crate::{open_disk, Display, Step, Written};
+use cap::{Cap, Rights, Table};
+use chan::Sender;
+use shell::{encode_hash, parse, Command, Outcome};
+use std::io::{self, StdinSession};
+use std::thread;
+use store::Store;
+
+/// Prints `text` on the console, each LF as CR LF; if every byte was written, appends those bytes to
+/// `shown` too.
+fn say_shown(table: &Table, screen: &Cap, text: &[u8], shown: &mut Vec<u8>) -> bool
+    always io { specs.Own (specs.Saying None text.now io.old) io.log }
+    ensures io {
+        (result ≡ true → specs.Said None text.now io.old io.new) × (result ≡ false → specs.Says text.now io.old io.new)
+    }
+    ensures shown { shown.new ≡ shown.old ++ cond result (specs.crlf text.now) [] }
+{
+    let mut none: Option<Display> = None;
+    let ok = say(table, screen, &mut none, text);
+    let _gone = none;
+    if ok {
+        push_crlf(shown, text);
+    }
+    ok
+}
+
+/// `main.rt`'s `run_command`, with no screen, and with each message printed in full appended to
+/// `shown`. The same contract (`specs.Ran`, with `v ≡ None`).
+fn run_command_shown(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    cmd: Command,
+    shown: &mut Vec<u8>,
+) -> Option<u8>
+    ensures fits { specs.Fits cmd }
+    always io { ⊤ }
+    ensures io {
+        specs.Ran disk None (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
+{
+    if changes(&cmd) {
+        match authority::disk_out(table, disk_cap) {
+            Some(_) => {}
+            None => {
+                if !say_shown(table, screen, b"error: the disk is read-only here\n", shown) {
+                    return Some(2);
+                }
+                return None;
+            }
+        }
+    }
+    match journal.plan(&cmd) {
+        Step::Full => {
+            if !say_shown(table, screen, b"error: the disk is full; nothing changed\n", shown) {
+                return Some(2);
+            }
+            return None;
+        }
+        Step::Nothing => {
+            let mut out = Vec::new();
+            let outcome = journal.commit(cmd, Step::Nothing, &mut out);
+            if !say_shown(table, screen, out.as_slice(), shown) {
+                return Some(2);
+            }
+            match outcome {
+                Outcome::Exit => {
+                    if sync_if_writable(table, disk_cap, disk) {
+                        return Some(0);
+                    }
+                    return Some(3);
+                }
+                Outcome::Continue => return None,
+            }
+        }
+        Step::Write(at, tag, body) => {
+            let right = match authority::disk_out(table, disk_cap) {
+                Some(right) => right,
+                None => {
+                    if !say_shown(table, screen, b"error: the disk write failed; nothing changed\n", shown) {
+                        return Some(2);
+                    }
+                    return None;
+                }
+            };
+            let after = match at.checked_add(1) {
+                Some(after) => after,
+                None => return Some(3),
+            };
+            match persist(&right, disk, at, after, tag, body.as_slice()) {
+                Written::Done => {}
+                Written::BodyFailed => {
+                    if !say_shown(table, screen, b"error: the disk write failed; nothing changed\n", shown) {
+                        return Some(2);
+                    }
+                    return None;
+                }
+                Written::CommitFailed => {
+                    let _ = say_shown(table, screen, b"fatal: the disk write failed\n", shown);
+                    return Some(3);
+                }
+            }
+            let mut out = Vec::new();
+            let outcome = journal.commit(cmd, Step::Write(at, tag, body), &mut out);
+            if !say_shown(table, screen, out.as_slice(), shown) {
+                return Some(2);
+            }
+            match outcome {
+                Outcome::Exit => {
+                    if sync_if_writable(table, disk_cap, disk) {
+                        return Some(0);
+                    }
+                    return Some(3);
+                }
+                Outcome::Continue => return None,
+            }
+        }
+    }
+}
+
+/// `main.rt`'s `handle_line`, with no screen (`specs.Handled`, with `v ≡ None`).
+fn handle_line_shown(
+    table: &Table,
+    screen: &Cap,
+    disk_cap: &Cap,
+    disk: u32,
+    journal: &mut Journal,
+    line: &[u8],
+    shown: &mut Vec<u8>,
+) -> Option<u8>
+    always io { ⊤ }
+    ensures io {
+        specs.Handled disk None (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
+          journal.old.0 journal.old.1 journal.old.2 io.old io.new result journal.new.0 journal.new.1
+        × (journal.new.2 ≡ journal.old.2)
+    }
+{
+    match parse(line) {
+        Ok(cmd) => run_command_shown(table, screen, disk_cap, disk, journal, cmd, shown),
+        Err(error) => {
+            if !say_shown(table, screen, message(error), shown) {
+                return Some(2);
+            }
+            None
+        }
+    }
+}
+
+/// The shell's capabilities, the disk's descriptor and the journal: everything a command needs. The
+/// capabilities are minted as `main.rt`'s `main` mints them.
+pub struct Shell {
+    table: Table,
+    console: Cap,
+    root_disk: Cap,
+    keyboard: Cap,
+    screen: Cap,
+    shell_disk: Cap,
+    disk: u32,
+    journal: Journal,
+}
+
+/// The banner, as `main.rt`'s: how many objects the store has, and its root.
+fn banner_text(journal: &Journal, read_only: bool) -> Vec<u8> {
+    let mut text = Vec::new();
+    for &b in b"rattle image: " {
+        text.push(b);
+    }
+    push_decimal(&mut text, journal.store().len());
+    for &b in b" objects, root " {
+        text.push(b);
+    }
+    match journal.store().root() {
+        Some(hash) => {
+            let digits = encode_hash(&hash);
+            for &b in digits.as_slice() {
+                text.push(b);
+            }
+        }
+        None => {
+            for &b in b"none" {
+                text.push(b);
+            }
+        }
+    }
+    if read_only {
+        for &b in b" (read-only)" {
+            text.push(b);
+        }
+    }
+    text.push(10);
+    text
+}
+
+/// Gives back the capabilities.
+fn release(table: &mut Table, a: Cap, b: Cap, c: Option<Cap>, d: Option<Cap>, e: Option<Cap>) {
+    table.delete(a);
+    table.delete(b);
+    match c {
+        Some(c) => table.delete(c),
+        None => {}
+    }
+    match d {
+        Some(d) => table.delete(d),
+        None => {}
+    }
+    match e {
+        Some(e) => table.delete(e),
+        None => {}
+    }
+}
+
+impl Shell {
+    /// Boots the shell as `main.rt`'s `run` does, but with no screen: mints the capabilities (the disk
+    /// read-only if `read_only`), opens the disk at `path`, reads it, recovers the journal, writes
+    /// the 0 at the log's end if it is missing, and prints the banner (also to `shown`). On failure,
+    /// the exit status `run` would give.
+    pub fn boot(path: &[u8], read_only: bool, shown: &mut Vec<u8>) -> Result<Shell, u8>
+        always io { ⊤ }
+    {
+        let mut table = Table::new();
+        let console = table.mint(authority::CONSOLE, Rights::from_bits(authority::READ | authority::WRITE));
+        let disk_rights = if read_only { authority::READ } else { authority::READ | authority::WRITE };
+        let root_disk = table.mint(authority::DISK, Rights::from_bits(disk_rights));
+        let keyboard = table.derive(&console, Rights::from_bits(authority::READ));
+        let screen = table.derive(&console, Rights::from_bits(authority::WRITE));
+        let shell_disk = table.derive(&root_disk, Rights::from_bits(disk_rights));
+        let (keyboard, screen, shell_disk) = match (keyboard, screen, shell_disk) {
+            (Some(k), Some(s), Some(d)) => (k, s, d),
+            (k, s, d) => {
+                release(&mut table, console, root_disk, k, s, d);
+                return Err(1);
+            }
+        };
+        let writable = match authority::disk_out(&table, &root_disk) {
+            Some(_) => true,
+            None => false,
+        };
+        let disk = match open_disk(path, writable) {
+            Some(disk) => disk,
+            None => {
+                let _ = say_shown(&table, &screen, b"fatal: cannot open the disk\n", shown);
+                release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+                return Err(1);
+            }
+        };
+        let contents = match authority::disk_in(&table, &root_disk) {
+            Some(right) => read_disk(&right, disk),
+            None => None,
+        };
+        let bytes = match contents {
+            Some(bytes) => bytes,
+            None => {
+                let _ = say_shown(&table, &screen, b"fatal: cannot read the disk\n", shown);
+                release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+                return Err(1);
+            }
+        };
+        let (journal, repair) = Journal::boot(bytes.as_slice());
+        if repair && writable {
+            if !repair_disk(&table, &root_disk, disk, journal.end()) {
+                let _ = say_shown(&table, &screen, b"fatal: cannot write the disk\n", shown);
+                release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+                return Err(3);
+            }
+        }
+        let read_only_now = match authority::disk_out(&table, &shell_disk) {
+            Some(_) => false,
+            None => true,
+        };
+        let text = banner_text(&journal, read_only_now);
+        if !say_shown(&table, &screen, text.as_slice(), shown) {
+            release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+            return Err(2);
+        }
+        Ok(Shell { table, console, root_disk, keyboard, screen, shell_disk, disk, journal })
+    }
+
+    /// Runs one finished line as `main.rt`'s `handle_line` does, with no screen; each message
+    /// printed in full is appended to `shown`. `Some(status)`: the shell would end (`halt`, a failed
+    /// print, a failed commit). Its contract (`specs.Handled`) says every system call it makes.
+    pub fn line(&mut self, line: &[u8], shown: &mut Vec<u8>) -> Option<u8>
+        always io { ⊤ }
+        ensures io {
+            specs.Handled self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
+              self.old.journal.0 self.old.journal.1 self.old.journal.2 io.old io.new result
+              self.new.journal.0 self.new.journal.1
+            × (self.new.journal.2 ≡ self.old.journal.2) × (self.new.disk ≡ self.old.disk)
+            × (self.new.table ≡ self.old.table) × (self.new.shell_disk ≡ self.old.shell_disk)
+        }
+    {
+        handle_line_shown(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, line, shown)
+    }
+
+    /// Writes the line editor's echo to the console, as `main.rt`'s `serve` does: all of it if the
+    /// answer is `true`; console writes and nothing else in any case.
+    pub fn echo(&self, bytes: &[u8]) -> bool
+        always io { ⊤ }
+        ensures io {
+            (left : List ℕ) × specs.WritesOn 1 bytes.now io.old io.new left × (result ≡ true → left ≡ [])
+        }
+    {
+        match authority::console_out(&self.table, &self.screen) {
+            Some(right) => authority::write_console(&right, bytes),
+            None => false,
+        }
+    }
+
+    /// The store, as the journal has it now.
+    pub fn store(&self) -> &Store
+        ensures { result.now ≡ self.now.journal.0 }
+    {
+        self.journal.store()
+    }
+
+    /// Where the log ends on the disk: it moves exactly when a command appended a record.
+    pub fn end(&self) -> usize
+        ensures { result ≡ self.now.journal.1 }
+    {
+        self.journal.end()
+    }
+
+    /// Syncs the disk if the shell may write it (what `halt` and the end of input do). True if there
+    /// was nothing to sync or the sync answered 0.
+    pub fn sync(&self) -> bool
+        always io { ⊤ }
+    {
+        sync_if_writable(&self.table, &self.shell_disk, self.disk)
+    }
+
+    /// Starts a thread that reads the serial console and sends each piece it reads through `sender`
+    /// (as `main.rt`'s reader), until the input ends or the channel's receiver closes.
+    pub fn read_console(&self, sender: Sender<Vec<u8>>) -> bool
+        always io { ⊤ }
+    {
+        match authority::console_in(&self.table, &self.keyboard) {
+            Some(input) => {
+                let stdin = io::stdin_session();
+                thread::spawn_detached(move ||
+                    requires { specs.AnyCall StdinSession-ghosts.allows }
+                {
+                    console_reader(input, stdin, sender)
+                });
+                true
+            }
+            None => {
+                let _rest = sender.close();
+                false
+            }
+        }
+    }
+
+    /// Gives back the capabilities.
+    pub fn close(self) {
+        let Shell { table, console, root_disk, keyboard, screen, shell_disk, disk: _, journal: _ } = self;
+        let mut table = table;
+        release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+    }
+}
+
+/// Reads the console and sends each piece through the channel, until the input ends.
+fn console_reader(input: ConsoleIn, session: StdinSession, sender: Sender<Vec<u8>>)
+    requires any { specs.AnyCall StdinSession-ghosts.allows }
+{
+    let mut session = session;
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match authority::read_console(&input, &mut session, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > 4096 {
+            let _rest = sender.close();
+            session.end();
+            return;
+        }
+        match sender.send(buffer.split_at(count).0.to_vec()) {
+            Ok(()) => {}
+            Err(_) => {
+                let _rest = sender.close();
+                session.end();
+                return;
+            }
+        }
+    }
+}
