@@ -56,6 +56,10 @@ other character, and any malformed or cut-off sequence, becomes `?`.
   names in `is_break`) starts a new paragraph. `<br>` starts a new line of the paragraph.
 - Outside `pre`, white space collapses to single spaces. A paragraph line that would read back as
   another kind of doc line (`` ``` ``, `# `, `## `, `- `, `=> `) gets a leading space.
+- Since wave 12 (doc's inline mark-up), the bytes doc reads as mark-up in heading, item and
+  paragraph text (`\`, `*`, `_`, `` ` ``, `[`, `]`) get a `\` in front (`esc`), so the page's text
+  shows as itself, with no styles and no inline links. Preformatted text and link labels hold no
+  mark-up and are not escaped.
 - `<a href=…>` makes a link line after the block it ends in, labelled with the link's text
   collapsed. Its target is `link_target base href`: tab/LF/CR removed, leading and trailing
   spaces and controls trimmed, resolved against the page's URL by RFC 3986 §5.2 (strict), then
@@ -95,8 +99,14 @@ The build checks all of this (`tools/rbuild build //html/...`).
     words of the page's visible text. `visible toks` is defined apart from the builder: the
     bytes (UTF-8 kept; `ascii` until wave 11) of every `Text` token that is not inside `head` (unless inside `title`), with a space
     for each block tag and `<br>`. Comments and doctypes add nothing, and `script`/`style`
-    contents never become tokens. `doc_words` counts the words of headings, items, paragraph
-    lines and preformatted lines, and not link lines, whose labels repeat text already counted.
+    contents never become tokens. `doc_words` counts the words of headings, items, paragraphs
+    and preformatted lines, and not link lines, whose labels repeat text already counted.
+    Restated in wave 12, because doc now reads mark-up in text blocks: a heading's,
+    subheading's, item's or paragraph's words are those of the bytes doc's inline machine shows
+    (`hwords (inline [] t).raw`; a paragraph's lines read as one text, each followed by a space,
+    as doc reads them), not of its stored bytes, which hold escapes. The lemmas `esc-ink`,
+    `para-ink` (`lemmas/Text.antt`) show that escaped text read by doc's machine stays outside
+    links and styles and shows exactly the unescaped bytes.
     A "word" is a maximal run of bytes other than tab, LF, FF, CR and space (`hwords`).
     So nothing is invented, dropped or reordered, and an empty document cannot satisfy it for a
     page with visible text. Lemma `document-text`, `lemmas/Text.antt`.
@@ -130,10 +140,9 @@ the input.
   is not proved.
 - That link labels are the text of their link. Labels are excluded from `text`, and `links`
   speaks only of targets.
-- Wave 12 ("rich", `docs/STAGE5.md`) is **not done** for this crate. The converter still writes
-  links as link lines and drops b/strong/i/em/code, the block elements (h1..h6, lists,
-  blockquote, hr, dl, tables, img) and the page title as before; doc's inline mark-up bytes in
-  page text (`\ * _ ` [ ]`) are not escaped, so doc may read them as mark-up. The planned design:
+- Wave 12 ("rich", `docs/STAGE5.md`) is **not done** for this crate beyond escaping. The
+  converter still writes links as link lines and treats b/strong/i/em/code, the block elements
+  (h1..h6, lists, blockquote, hr, dl, tables, img) and the page title as before. The planned design:
   builder words become marked words (bytes < 256; marks 256 `*`, 257 `_`, 258 `` ` ``, 259 `]`,
   260 `[`, 261 the space after a target, 512 + b a target byte), marks put lazily in front of the
   next byte of the page (so no span is empty and styles never cross a block), special bytes

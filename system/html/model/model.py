@@ -59,6 +59,11 @@ def link_target(base, href):
     return b"".join(bytes([c]) if 33 <= c <= 126 else b"%%%02X" % c for c in t)
 
 
+def esc(t):
+    """Bytes doc's inline mark-up reads as mark-up get a backslash in front."""
+    return b"".join(b"\\" + bytes([c]) if c in b"\\*_`[]" else bytes([c]) for c in t)
+
+
 def guard(line):
     if line.startswith((b"```", b"# ", b"## ", b"- ", b"=> ")):
         return b" " + line
@@ -108,7 +113,7 @@ class Model(HTMLParser):
         else:
             self.end_line()
             if self.lines:
-                flat = b" ".join(w for ws in self.lines for w in ws)
+                flat = esc(b" ".join(w for ws in self.lines for w in ws))
                 if self.kind == 1:
                     made.append(("h1", flat))
                 elif self.kind == 2:
@@ -116,7 +121,7 @@ class Model(HTMLParser):
                 elif self.kind == 3:
                     made.append(("li", flat))
                 else:
-                    made.append(("p", [guard(b" ".join(ws)) for ws in self.lines]))
+                    made.append(("p", [guard(esc(b" ".join(ws))) for ws in self.lines]))
         self.blocks += made + self.links
         self.links, self.lines, self.words, self.word = [], [], [], b""
         self.pre, self.prebuf = False, b""
