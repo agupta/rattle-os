@@ -925,3 +925,29 @@ From `image` on the display:
   iterator.
 - **`rbuild run` runs remotely:** an output path given to a program run with `tools/rbuild run` is on
   the build host; write to `/tmp/...` there and `scp` it back.
+
+## Wave 12 (`rich`: inline spans in doc, links as spans in browse)
+
+- **Keep the code's branches in the spec's `cond` order:** a byte machine (`specs/Inline.antt`'s
+  `ink_step`) whose code is an `if`/`else if` chain in exactly the spec's order is proved by the
+  default tactic with no answers at all, method by method (`put`, `begin`, `end_link`, `step`).
+- **Several values in one number:** a cell is `cp + 2^21 · mark` in a `u128`; the code reads
+  `c % 2097152` and `c / 2097152 / 8`, the spec `cell_cp`, `cell_link`. A `mark` method with a
+  second clause `ensures bound { result < 2 ^ 70 }` lets the caller's multiplication be shown not to
+  overflow without unfolding the mark.
+- **Turning a spec value into a `usize`:** `(link - 1) as usize` needs `link ≤ 2^64` in the spec as
+  well (`link_of c = cond (0 < l && l ≤ 2^64) (Some (l - 1)) None`); add the bound to the spec rather
+  than trying to prove it from elsewhere.
+- **Threading a counter through a layout:** when every block needs the count of what came before
+  (link numbers across a document), write the spec as `layout_from ls d` with `ls` threaded, and
+  the old name as `layout_from []`; the code's loop invariant is `now.out ++ layout_from now.links
+  now.rest ≡ layout now.d`, and every theorem gets a `_from` form proved by induction on `d`.
+- **A second `impl` block's names:** its goals and invariants are `MOD-impl-TYPE-2-FN` (gfx's
+  `chars-impl-Surface-2-draw_styled`), not `MOD-impl-TYPE-FN`.
+- **Run-time guards instead of lemmas:** proving that every link number a cell carries is below
+  `length links` would need a lemma through the whole inline machine; `browse` checks
+  `k < links.len()` where it selects or follows a link, and the spec has the same `cond`. The
+  invariant (`SelOk`) then holds for free.
+- **Python models next to proofs:** a model that reads the same document as the demo and
+  draws it its own way (`system/doc/demo/check.py`) caught nothing here only because it was
+  updated first; update the model before running the demo, and compare every pixel.
