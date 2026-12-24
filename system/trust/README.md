@@ -5,7 +5,8 @@ given as DER certificates, with RSA certificate signatures (`//rsa`'s PKCS #1 v1
 SHA-384 or SHA-512) and ECDSA certificate signatures (`//p256`'s P-256 with SHA-256 or SHA-384),
 and the TLS 1.3 CertificateVerify signature under the leaf's key (rsa_pss_rsae_sha256/384/512 for
 an RSA leaf, ecdsa_secp256r1_sha256 for a P-256 leaf, ecdsa_secp384r1_sha384 for a P-384
-leaf, with `//p384`; ecdsa-with-SHA384 certificate signatures by P-384 keys too); and
+leaf, with `//p384`; ecdsa-with-SHA384 and (since wave 9) ecdsa-with-SHA256 certificate
+signatures by P-384 keys too); and
 `Connection`, a `tls::Client` kept together with that verifier, whose clauses say that
 application data is reported only once the server is authenticated. The crate is pure: no I/O,
 and the time is an argument.
@@ -23,11 +24,11 @@ pub const RSA_PSS_RSAE_SHA512: usize = 0x0806;
 pub const ECDSA_SECP256R1_SHA256: usize = 0x0403;
 pub const ECDSA_SECP384R1_SHA384: usize = 0x0503;
 pub enum LeafKey { Rsa(RsaKey), Ec(Vec<u8>), Ec384(Vec<u8>) }  // Ec/Ec384: 04 ‖ X ‖ Y on P-256 / P-384
-pub struct SigCheck {}                       // x509::SignatureCheck: sha256/384/512WithRSAEncryption, ecdsa-with-SHA256/384 (P-256)
+pub struct SigCheck {}                       // x509::SignatureCheck: sha256/384/512WithRSAEncryption, ecdsa-with-SHA256/384 (P-256 and P-384)
 pub struct RsaCheck {}                       // x509::SignatureCheck: sha256WithRSAEncryption only
 pub fn parse_all(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;      // x509::parse_certificate each (specs.parse_chain)
 pub fn parse_anchors(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>;  // x509::parse_anchor each (specs.parse_all)
-pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Certificate>>;
+pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Certificate>>;  // path building (x509::check_path)
 pub fn cv_check(key: &Option<LeafKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool;
 pub fn cv_ok(key: &Option<RsaKey>, scheme: usize, content: &[u8], sig: &[u8]) -> bool;   // RSA only
 
@@ -59,9 +60,45 @@ pub mod time { pub fn x509_time(unix: u64) -> u64; }   // seconds since 1970 →
 `docs/STAGE5.md`), and `time::x509_time` converts them. `random` and `private` must come from a
 source of randomness: `/random` on the nucleus, `/dev/urandom` on Linux.
 
-A chain the server sends may end with its root; a last self-issued certificate is dropped before
-checking (`kept`), since x509's `check_chain` refuses a chain that contains its anchor and a root
-sent by the server is never trusted for being sent.
+A chain the server sends is checked upward from the leaf and accepted at the first certificate
+that a trust anchor issues (path building, wave 9, below); what the server sent above that point
+(its root again, or a root cross-signed by another root) is parsed but takes no other part.
+
+**Wave 9 (ecdsa-with-SHA256 by P-384 keys).** `verifies` (hence `ChainOk`, `Authenticated` and
+`SigCheck`) also accepts ecdsa-with-SHA256 by a P-384 key, checked with p384's
+`verify_der_sha256` (`p384_sha256_by` of `ec384_key`); before, that pair was refused. Nothing
+else in the hook changed.
+
+**Wave 9 (path building), what changed in meaning.** `ChainOk anchors now name chain` was
+`(cs) × (parse_chain chain ≡ Some cs) × Accepted verifies (strip cs) anchors name now`: the
+prefix checked was fixed, the parsed chain without a last self-issued certificate. It is now
+`(cs) × (parse_chain chain ≡ Some cs) × PathOk anchors now name cs` with
+`PathOk anchors now name cs = (k : ℕ) × (k ≤ length cs) × Accepted verifies (take k cs) anchors name now`:
+*some* prefix of the parsed chain is accepted by x509's unchanged `Accepted` (leaf matches the
+name; each of the k certificates usable, in time and issued by the next; the k-th issued by an
+anchor). `strip cs` is such a prefix (`kept cs ≤ length cs`), so every chain accepted before is
+accepted now (lemma `chain-ok-strip`, `proofs/Path.antt`); `Authenticated` keeps its meaning, a
+chain of valid signatures (each by the spec of its algorithm) from an anchor's key to the leaf
+key with names, validity and CA constraints checked; only which certificates the server sent
+around that chain changed. `check_server`'s `accepted` clause is restated the same way (it said
+`Accepted verifies (strip cs) …`), and it gained `complete`: if any prefix of the parsed chain is
+`Accepted`, the chain is accepted. The code calls x509's new `check_path`, which returns the
+*shortest* accepted prefix (its clause `shortest`). The spec functions `kept` and `strip` stay,
+for the comparison lemma only; the code function `kept` was removed.
+
+What binds the stopping point to an anchor: a certificate the server sends is never itself
+taken as an anchor, by its name or otherwise. The anchor is always the certificate given to
+`Trust::new`, and the stopping certificate chain[k-1] must satisfy `Anchored`: its issuer name
+equals the anchor's subject byte for byte, its signature verifies under *the anchor's own key*
+(`verifies` reads the anchor's `rsa`/`key_alg`/`key`), and the anchor itself is usable and within
+its validity, a CA, with keyCertSign if it has keyUsage and its own pathLenConstraint met. So a
+server certificate carrying an anchor's subject and key (example.com's SSL.com root cross-signed
+by Comodo) is effectively accepted because the anchor's key signed the certificate below it, under
+the anchor's own constraints; the copy's validity, constraints and issuer are never consulted. A
+certificate with an anchor's name and another key (tests `path_building`, interop 29) gives a
+signature that fails under the anchor's key, so nothing stops there, and the chain has to reach a
+real anchor further up or is refused. Every certificate sent, above the stopping point too, must
+still parse strictly (`parse_chain`), as before.
 
 **Wave 7 (SHA-384), what changed in meaning.** These spec names keep their text in every clause
 that uses them, and their definitions were extended:
@@ -94,8 +131,10 @@ Specs: `specs/Trust.antt`. The end-to-end statement is `Authenticated anchors no
   `(c.cv_scheme, c.cv_sig)` (`CvIn`), with `c.cv_content` the RFC 8446 4.4.3 signed content over
   the SHA-256 of the transcript before it, and the CertificateVerify directly before the Finished;
 - `ChainOk anchors now c.name c.chain`: every DER certificate of the chain parses (x509's
-  `parse_certificate`), and the parsed chain, without a last self-issued certificate, satisfies
-  x509's `Accepted` for the client's server name at `now` with the hook `verifies`, which takes
+  `parse_certificate`), and some prefix of the parsed chain (`PathOk`: the first k certificates
+  for some k ≤ its length) satisfies x509's `Accepted` for the client's server name at `now` with
+  the hook `verifies` (originally RSA and P-256 with SHA-256; see the wave 7 and wave 9 notes for
+  the algorithms added since), which takes
   two algorithms, each checked by its own spec under a key of its own kind:
   sha256WithRSAEncryption with NULL parameters, checked with `rsassa_pkcs1_v15_verify` under the
   issuer's RSA key (`pkcs1_by`), and ecdsa-with-SHA256 with absent parameters, checked with
@@ -128,16 +167,19 @@ Clauses:
 | `Connection` | invariant `facts` | `tls`'s `VFacts` for `ChainOk`/`Pending`/`SignedBy`: what the client recorded as accepted was accepted by this verifier |
 | `Trust::new` | `made`, `refused` | the anchors are `parse_all` (x509's `parse_anchor` of each) of the DER given, the time is `now`; `None` exactly when an anchor does not parse |
 | `impl Verifier for Trust` | `accepted`, `signed`, `kept`, `unchanged` (the trait's clauses) | with `chain_ok = ChainOk anchors now`, `pending = Pending leaf` (the stored key is the parsed chain's `leaf_key`), `signed_by = SignedBy`, `same` = equal anchors and time |
-| `check_server` | `accepted` | `Some cs` → `parse_chain chain ≡ Some cs` and `Accepted verifies (strip cs) anchors name now` |
+| `check_server` | `accepted` | `Some cs` → `parse_chain chain ≡ Some cs` and `PathOk anchors now name cs`: `Accepted verifies (take k cs) anchors name now` for some `k ≤ length cs` |
+| `check_server` | `complete` | `parse_chain chain ≡ Some cs`, `k ≤ length cs` and `Accepted verifies (take k cs) …` → `Some cs` |
 | `SigCheck::verify` | (`SignatureCheck`) | `result ≡ verifies signer signed alg sig` |
 | `RsaCheck::verify` | (`SignatureCheck`) | `result ≡ rsa_verifies signer signed alg sig` (sha256WithRSAEncryption only) |
-| `parse_all`, `parse_anchors`, `kept`, `leaf_key`, `cv_check`, `cv_ok`, `pss_by`, `pkcs1_by`, `pkcs1_with`, `ecdsa_by`, `ecdsa384_by` | | equal their specs; `kept` also `within` (≤ length) |
+| `parse_all`, `parse_anchors`, `leaf_key`, `cv_check`, `cv_ok`, `pss_by`, `pkcs1_by`, `pkcs1_with`, `ecdsa_by`, `ecdsa384_by`, `p384_by`, `p384_sha256_by` | | equal their specs |
 
 `Authenticated` is proved through `tls`'s generic clauses (`facts`, `stays`, `checked` on
 `handshake_ok`, and the `auth_ok` invariant; see `system/tls/README.md`): the theorem rests on
 `tls` passing to the verifier exactly the chain and signed content it records, and on the
 verifier's clauses. The loop invariant for `parse_all` is in `proofs/Invariants.antt`; the
-ruleset in `proofs/Lib.antt` (`with_elements`, `append-nil`, `append_assoc`) proves the rest.
+ruleset in `proofs/Lib.antt` (`with_elements`, `append-nil`, `append_assoc`) proves the rest,
+except `check_server`'s `accepted` and `Trust::certificates`' `accepted` (by hand in
+`proofs/Server.antt`, from x509's `check_path` clauses).
 
 The statement is not vacuous: the interop tests below reach `authenticated() == true` and
 application data against OpenSSL.
@@ -155,7 +197,11 @@ then the code was restored.
 | `cv_check` accepts any scheme for a P-256 key | `cv_check` |
 | `leaf_key` copies the P-256 key of the last certificate instead of the first | `leaf_key` |
 | `Trust`'s ghost `signed_by` defined as `⊤` | `Connection::step` (`facts`) |
-| `check_server` checks the whole chain instead of `strip cs` | `check_server` `accepted` |
+| `check_server` checks the whole chain instead of `strip cs` (before wave 9) | `check_server` `accepted` |
+| `check_server` asks `check_path` for the host `localhost` instead of `name` (wave 9) | `check_server` `accepted` and `complete` |
+| `p384_sha256_by` checks with p384's `verify_der` (SHA-384) (wave 9) | `p384_sha256_by` |
+| x509 `check_path`: the stop test reads chain[k + 1] instead of chain[k] | x509 `chain-path` (`value`) |
+| x509 `climb` (spec, code and step lemmas together): the link below the stop checked at pathLen index k + 1 | x509 `climb-to`, `climb-from` (the lemmas behind `accepted` and `shortest`) |
 | `cv_ok` accepts any scheme | `cv_ok` |
 | `certificates` does not store the leaf key | `impl-Verifier-for-Trust-certificates` (`accepted`) |
 | `certificates` stores the key of a different certificate | `impl-Verifier-for-Trust-certificates` |
@@ -174,8 +220,8 @@ then the code was restored.
 
 ## Only tested
 
-`src/tests.rt`, run by `tools/rbuild test //trust:all` (6 tests), on chains made by
-`gen/gen.py` (Python `cryptography`; it also checks every signature it makes) into
+`src/tests.rt`, run by `tools/rbuild test //trust:all` (7 tests), on chains made by
+`gen/gen.py` and `gen/gen_paths.py` (into `src/paths.rt`) (Python `cryptography`; it also checks every signature it makes) into
 `src/vectors.rt`:
 
 - `times`: `x509_time` at 1970, 2000-02-29 (both ends), 1972-03-01, 2001, 2009, 2025/2027, 2038,
@@ -191,6 +237,21 @@ then the code was restored.
   leaves and an all-SHA-384 intermediate accepted (and refused for the wrong name or root), a P-256
   leaf under RSA CAs (chain accepted), a missing intermediate, only the root, empty, garbage,
   wrong order, no anchors.
+- `path_building` (`src/paths.rt`): the ordinary chain with and without its root; the anchor
+  cross-signed by an outside root sent above the intermediate (accepted at the intermediate;
+  refused before wave 9), with the outside root after it, with an expired cross-signature or the
+  anchor twice above (ignored); with the outside root as the only anchor, the same chain accepted
+  through the cross-signature, and refused when that one is expired or missing; a leaf issued by
+  the anchor directly with the cross-signed anchor after it; the anchor's own constraints decide:
+  the anchor re-issued with pathLen 0 refuses the chain even though the cross-signed copy (no
+  pathLen) or the root is sent, an anchor out of its validity refuses it though the copy is in
+  time, and a second anchor (the outside root) is a path of its own; a fake root with the
+  anchor's name and another key, and a chain under it, refused whether the fake, the anchor or
+  its cross-signature is sent above (and accepted under the fake as anchor); real and fake
+  certificates mixed; wrong host, missing intermediate, wrong order, the cross-signed copy as a
+  leaf; an unparsable certificate above the stopping point refuses (everything is still parsed
+  strictly); a P-384 root cross-signed with sha384WithRSAEncryption above a P-256 intermediate
+  signed ecdsa-with-SHA384 (example.com's shape), under the P-384 root and under the outside root.
 - `certificate_verify`: no key before a chain; the right PSS signature; another key's, a PKCS #1
   v1.5 signature, schemes 0x0401/0x0805/0x0809, other content and a flipped byte refused;
   rsa_pss_rsae_sha384 and _sha512 signatures accepted each under its own scheme only, refused
@@ -201,8 +262,9 @@ then the code was restored.
   wrong host, not yet valid, the RSA root as anchor, missing intermediate, an unknown P-256 root
   with the same name (and the right intermediate key under it), a flipped ECDSA signature byte,
   ecdsa-with-SHA384 by the P-256 intermediate accepted (and refused under the other
-  intermediate), a P-384 leaf key (chain accepted), a P-384 intermediate (its
-  signature refused), mixed chains (a P-256 intermediate under the RSA root signing an RSA leaf,
+  intermediate), a P-384 leaf key (chain accepted), a P-384 intermediate (its ecdsa-with-SHA256
+  and ecdsa-with-SHA384 signatures accepted since wave 9; the SHA-256 one refused before, with a
+  flipped signature byte, and under the other root), mixed chains (a P-256 intermediate under the RSA root signing an RSA leaf,
   accepted; under the wrong anchor, refused; an RSA leaf whose names chain to it but signed by
   another key, refused).
 - `ecdsa_certificate_verify`: no key before a chain; the right ECDSA signature; another key's,
@@ -215,7 +277,7 @@ then the code was restored.
 time from `CLOCK_REALTIME`; randomness from `/dev/urandom`) bridged by `demo/bridge.py` to
 `openssl s_server -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups X25519 -rev` with RSA
 certificates the script makes on the spot (root, intermediate, leaves). The client trusts only the
-root. All 25 cases pass (OpenSSL 3.5):
+root. All 31 cases pass (OpenSSL 3.5):
 
 1. good chain: authenticated, a line sent, the reversed line received, close;
 2. the same with the server's bytes 7 at a time;
@@ -252,7 +314,17 @@ root. All 25 cases pass (OpenSSL 3.5):
 23. the root again with serial number 0 (`openssl x509 -set_serial 0`) as the only anchor, the
     ordinary chain: authenticated;
 24. an all-P-384 chain signed ecdsa-with-SHA384: authenticated;
-25. its CertificateVerify signed again by another P-384 key: decrypt_error, no connection.
+25. its CertificateVerify signed again by another P-384 key: decrypt_error, no connection;
+26. (path building) leaf + intermediate + the root's name and key certified by an outside root
+    (`xroot`), anchor the root: authenticated (refused before wave 9);
+27. the same chain with the outside root as the anchor: authenticated through `xroot`;
+28. leaf + intermediate + `xroot` + the outside root, anchor the root: authenticated;
+29. the fake chain of case 6 (second root with the same name) with `xroot` sent above it:
+    bad_certificate;
+30. the anchor re-issued (same name and key) with pathlen 0, chain leaf + intermediate + `xroot`:
+    bad_certificate (the anchor's own constraint);
+31. a P-256 leaf signed ecdsa-with-SHA256 by the P-384 intermediate of case 24: authenticated
+    (refused before wave 9).
 
 `openssl s_server` refuses a key that does not match its certificate, hence the rewriting bridge.
 Usage: `tools/rbuild fetch //trust/demo:demo DEMO; system/trust/demo/interop.sh DEMO WORKDIR [PORT]`.
@@ -286,23 +358,60 @@ So SHA-384/512 RSA chains (kernel.org) and P-384 chains (github.com, wikipedia.o
 P-384 verification is slow under TCG: about 20 s per P-384 signature (field arithmetic on 8
 limbs with inverses as powers, not constant-time, unoptimised), during which the screen does not
 answer. What is left: path building to an anchor inside the sent chain (example.com), and speed
-(cloudflare.com, probably).
+(cloudflare.com, probably). Both done in wave 9: see the next section.
+
+## Real https sites after wave 9 (by hand, 2026-12-24)
+
+`build/web.elf` rebuilt at this branch's head (path building, ecdsa-with-SHA256 by P-384 keys,
+the faster P-384), the same 11 sites, `https://SITE/` typed into the address line under QEMU TCG
+(`-m 256M`, QEMU user networking and its DNS, an empty store disk), driven over QMP.
+
+**No HTTP request was sent to any site.** The browser's requests carry `User-Agent: rattle-os`
+(system/fetch, not changed here), so the guest's frames went through a relay that, on port 443,
+dropped the client's first TLS record of type 23 and everything the client sent after it on that
+connection. In TLS 1.3 that record is the client's encrypted Finished (or an encrypted alert), and
+the client sends it only after checking the server's chain and CertificateVerify; the servers saw
+a ClientHello (with the site's name) and nothing else. The relay logged the length of that first
+encrypted record: 53 is a Finished (4-byte header, 32 bytes of HMAC-SHA-256, the type byte, the
+16-byte tag), 19 would be an alert. So the verdict is read twice: the browser's log ("Certificate
+not accepted" for a refused chain) and the record the client tried to send. After a Finished, the
+browser then waits for an answer that cannot come: "No answer in time" (60 s) or "TLS connection
+failed" (the server gave up waiting for the Finished), so the times below are not load times.
+
+| Site | After wave 7 | Wave 9: the browser's verdict on the chain | Chain, and why |
+|---|---|---|---|
+| www.debian.org | loaded, secure | **accepted** (Finished; then TLS connection failed, 10.4 s) | RSA: leaf, Let's Encrypt YR1, Root YR, issued by ISRG Root X1 |
+| www.gnu.org | no answer in time | no handshake (no answer in time, 60.3 s) | the host could not complete a TLS handshake with it either (`openssl s_client`, 25 s): not a certificate failure |
+| www.python.org | loaded, secure | **accepted** (Finished; then no answer in time) | RSA, GlobalSign Atlas R3 DV TLS CA 2025 Q4, GlobalSign Root R3 |
+| www.google.com | loaded, secure | **accepted** (Finished; then TLS connection failed, 10.2 s) | P-256 leaf, WR2, GTS Root R1 cross-signed by GlobalSign Root CA |
+| www.rust-lang.org | loaded, secure | **accepted** (Finished; then no answer in time) | the leaf is for rust-lang.org and www.rust-lang.org; Let's Encrypt YR2, Root YR |
+| www.mozilla.org | loaded, secure | **accepted** (Finished; then no answer in time) | RSA, Let's Encrypt YR1, Root YR |
+| www.kernel.org | loaded, secure | **accepted** (Finished; then no answer in time) | GlobalSign Atlas R46 DV TLS CA 2026 Q3, Root R46 (sha384WithRSAEncryption), cross-signed by Root R3 |
+| github.com | loaded, secure, 23.3 s | **accepted** (Finished; 69.5 s in all, so about 9.5 s to the Finished) | Sectigo DV E36 (ecdsa-with-SHA384 by Sectigo Root E46, P-384) |
+| www.wikipedia.org | secure (the server's 403), 31.3 s | **accepted** (Finished; 78.3 s in all, so about 18 s to the Finished) | Let's Encrypt YE1, Root YE (P-384), ISRG Root X2 (P-384) |
+| example.com | Certificate not accepted | **accepted (new)** (Finished; then TLS connection failed, 15.0 s) | now leaf, Cloudflare TLS Issuing ECC CA 3, SSL.com TLS Transit ECC CA R2, and SSL.com TLS ECC Root CA 2022 cross-signed by Comodo AAA (not an anchor). Path building stops at Transit R2, which the anchor SSL.com TLS ECC Root CA 2022 issued (a P-384 signature under the anchor's own key); the cross-signed copy is never consulted |
+| www.cloudflare.com | TLS connection failed (handshake cut off) | **accepted (new)** (Finished; then TLS connection failed, 14.7 s) | WE6 (ecdsa-with-SHA384 by GTS Root R4, P-384); GTS Root R4 is an anchor, so the walk stops at WE6, and GTS Root R4 cross-signed by GlobalSign is not consulted. The handshake now finishes before the server gives up |
+
+So every reachable site's chain is accepted, including the two that failed after wave 7: example.com
+by path building, and cloudflare.com because P-384 verification is now fast enough (about 5.5 s
+per signature under TCG instead of about 9.5, measured in `system/p384/README.md`), and it stops at
+the first anchor. Whether each page then loads and renders was not checked, because no request
+was sent.
 
 ## Not established
 
 Authentication, as proved, rests on these, none of which is proved here:
 
-- **P-384 with SHA-256.** ecdsa-with-SHA256 by a P-384 key is refused (p384 verifies SHA-384 only).
 - **The trust anchors given.** `Authenticated` is relative to the anchors passed to `Trust::new`;
   anyone holding an anchor's key can impersonate any name. No anchor set is shipped.
 - **The clock value given.** Validity is checked against `now` as passed. Nothing checks that it
   is the real time; on the nucleus it is the CMOS RTC read at boot (assumed UTC) plus ticks, and
   `x509_time` is only tested.
-- **RSA and P-256 only.** Certificate signatures must be sha256WithRSAEncryption by an RSA key
-  or ecdsa-with-SHA256 by a P-256 key; the CertificateVerify rsa_pss_rsae_sha256 by an RSA leaf or
-  ecdsa_secp256r1_sha256 by a P-256 leaf. No P-384 (a chain signed with a P-384 key, or by
-  ecdsa-with-SHA384, is refused: many public CAs today use P-384 intermediates), no Ed25519, no
-  RSA-PSS certificate signatures, no SHA-384/512.
+- **These algorithms only.** Certificate signatures: sha256/384/512WithRSAEncryption by an RSA
+  key, ecdsa-with-SHA256 or ecdsa-with-SHA384 by a P-256 or P-384 key. CertificateVerify:
+  rsa_pss_rsae_sha256/384/512 by an RSA leaf, ecdsa_secp256r1_sha256 by a P-256 leaf,
+  ecdsa_secp384r1_sha384 by a P-384 leaf. No Ed25519, no RSA-PSS certificate signatures, no
+  P-521, no SHA-1.
 - **No revocation.** No CRLs, OCSP or stapling; a revoked certificate is accepted.
 - **The primitives' specs, not their security.** `rsassa_pkcs1_v15_verify`, `rsassa_pss_verify`,
   ECDSA `verify_der`, SHA-256 and HMAC are proved to be implemented as their specs (in `//rsa`,
@@ -323,6 +432,13 @@ Authentication, as proved, rests on these, none of which is proved here:
 - **x509's leniencies** (see `system/x509/README.md`): names compared byte for byte, no name
   constraints, policies or extended key usage (a non-critical EKU is ignored, so a certificate
   for clientAuth only is accepted; a critical one makes the certificate unusable), no IP-address names, pathLen counting every certificate.
+- **Path building is a walk up the chain as sent.** The certificates are taken in the order the
+  server sent them, from the leaf, and the walk stops at the first one an anchor issued; nothing
+  reorders them, skips an unrelated one, chooses among several issuers, or fetches a missing
+  intermediate (AIA). A chain that needs any of these is refused. Every sent certificate, above
+  the stopping point too, must still parse strictly, so an unparsable extra certificate refuses
+  the chain (stricter than browsers). At each certificate every anchor is tried: the walk stops
+  there if any anchor, under its own subject, key and constraints, issued it.
 - **The leaf key's usage.** keyUsage digitalSignature on the leaf is not required for the
   CertificateVerify.
 - **Constant time.** Nothing is constant-time.

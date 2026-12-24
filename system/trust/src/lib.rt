@@ -13,13 +13,16 @@ pub mod time;
 mod tests;
 #[cfg(test)]
 mod vectors;
+#[cfg(test)]
+mod paths;
 
 use p256::{verify_der, verify_der_sha384};
 use p384::verify_der as p384_verify_der;
+use p384::verify_der_sha256 as p384_verify_der_sha256;
 use rsa::{verify_pkcs1_v15, verify_pkcs1_v15_sha256, verify_pss, verify_pss_sha256, Hash};
 use tls::{Client, Event, Verifier};
 use x509::bytes::{copy, same};
-use x509::{check_chain, parse_anchor, parse_certificate, Certificate, RsaKey, SignatureCheck};
+use x509::{check_path, parse_anchor, parse_certificate, Certificate, RsaKey, SignatureCheck};
 
 ghost { from Rattle.x509.types use Certificate as Cert };
 ghost { from Rattle.x509.specs.Chain use Accepted };
@@ -87,7 +90,8 @@ impl SignatureCheck for RsaCheck {
 
 /// x509's signature hook (`specs.verifies`): sha256/384/512WithRSAEncryption by an RSA key
 /// (`rsa::verify_pkcs1_v15` with that hash) and ecdsa-with-SHA256 or ecdsa-with-SHA384 by a
-/// P-256 key (`p256::verify_der`, `p256::verify_der_sha384`). Every other algorithm, and an
+/// P-256 key (`p256::verify_der`, `p256::verify_der_sha384`) or a P-384 key
+/// (`p384::verify_der_sha256`, `p384::verify_der`). Every other algorithm, and an
 /// algorithm with a key of the other kind, is refused.
 #[derive(Drop)]
 pub struct SigCheck {}
@@ -106,7 +110,7 @@ impl SignatureCheck for SigCheck {
             return pkcs1_with(Hash::Sha512, &signer.rsa, signed, sig);
         }
         if same(alg, &ECDSA_WITH_SHA256) {
-            return ecdsa_by(signer, signed, sig);
+            return ecdsa_by(signer, signed, sig) || p384_sha256_by(signer, signed, sig);
         }
         if same(alg, &ECDSA_WITH_SHA384) {
             return ecdsa384_by(signer, signed, sig) || p384_by(signer, signed, sig);
@@ -130,6 +134,16 @@ fn p384_by(signer: &Certificate, signed: &[u8], sig: &[u8]) -> bool
 {
     if same(signer.key_alg.as_slice(), &EC_P384) {
         p384_verify_der(signer.key.as_slice(), signed, sig)
+    } else {
+        false
+    }
+}
+
+fn p384_sha256_by(signer: &Certificate, signed: &[u8], sig: &[u8]) -> bool
+    ensures { result ≡ specs.p384_sha256_by (specs.ec384_key signer.now) signed.now sig.now }
+{
+    if same(signer.key_alg.as_slice(), &EC_P384) {
+        p384_verify_der_sha256(signer.key.as_slice(), signed, sig)
     } else {
         false
     }
@@ -192,35 +206,29 @@ pub fn parse_anchors(ders: &[Vec<u8>]) -> Option<Vec<Certificate>>
     Some(out)
 }
 
-/// How many certificates of a parsed chain are checked: all but a last self-issued one.
-fn kept(cs: &[Certificate]) -> usize
-    ensures { result ≡ specs.kept cs.now }
-    ensures within { result ≤ length cs.now }
-{
-    let n = cs.len();
-    if n < 2 {
-        return n;
-    }
-    if same(cs[n - 1].subject.as_slice(), cs[n - 1].issuer.as_slice()) {
-        n - 1
-    } else {
-        n
-    }
-}
-
 /// The server's chain (DER, leaf first) checked for `name` at `now` (YYYYMMDDHHMMSS) against
-/// the anchors: the parsed chain if `specs.ChainOk` holds, else `None`.
+/// the anchors: the parsed chain if `specs.ChainOk` holds, else `None`. The chain is checked
+/// upward from the leaf and accepted at the first certificate that an anchor issues
+/// (`x509::check_path`); what the server sent above it is parsed but not otherwise used.
+///
+/// `accepted`: some prefix of the parsed chain is `Accepted`. `complete`: if some prefix is
+/// `Accepted`, the chain is accepted.
 pub fn check_server(anchors: &[Certificate], now: u64, name: &[u8], chain: &[Vec<u8>]) -> Option<Vec<Certificate>>
-    ensures accepted { (cs : List Cert) → result ≡ Some cs → specs.parse_chain chain.now ≡ Some cs × Accepted specs.verifies (specs.strip cs) anchors.now name.now now }
+    ensures accepted {
+        (cs : List Cert) → result ≡ Some cs → specs.parse_chain chain.now ≡ Some cs × specs.PathOk anchors.now now name.now cs
+    }
+    ensures complete {
+        (cs : List Cert) (k : ℕ) → specs.parse_chain chain.now ≡ Some cs → k ≤ length cs
+            → Accepted specs.verifies (take k cs) anchors.now name.now now → result ≡ Some cs
+    }
 {
     let cs = match parse_all(chain) {
         None => return None,
         Some(cs) => cs,
     };
-    let k = kept(cs.as_slice());
-    match check_chain(&cs[0..k], anchors, name, now, &SigCheck {}) {
-        Ok(()) => Some(cs),
-        Err(_) => None,
+    match check_path(cs.as_slice(), anchors, name, now, &SigCheck {}) {
+        Some(_) => Some(cs),
+        None => None,
     }
 }
 

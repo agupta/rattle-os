@@ -6,7 +6,7 @@ I/O, reads no clock (the time is an argument) and does no cryptography: signatur
 through a hook that the caller supplies. The crate is `#![total]`: every function ends on every
 input and cannot panic. No `unsafe`, axioms or unproved items.
 
-`tools/rbuild build //x509/...` proves everything. `tools/rbuild test //x509:all` runs 15 tests.
+`tools/rbuild build //x509/...` proves everything. `tools/rbuild test //x509:all` runs 16 tests.
 
 ## API
 
@@ -34,6 +34,8 @@ pub trait SignatureCheck {
 }
 pub fn check_chain<V: SignatureCheck>(chain: &[Certificate], anchors: &[Certificate],
                                       host: &[u8], now: u64, v: &V) -> Result<(), Reason>
+pub fn check_path<V: SignatureCheck>(chain: &[Certificate], anchors: &[Certificate],
+                                     host: &[u8], now: u64, v: &V) -> Option<usize>   // path building
 
 // the DER reader, module der: elements located by offsets into the buffer
 pub fn der::tlv(b: &[u8], at: usize, lim: usize) -> Option<Tlv>
@@ -157,6 +159,23 @@ Partial-label wildcards (`f*.example.com`) and `*` elsewhere match nothing.
   has keyUsage, keyCertSign is set; if `i` has a pathLenConstraint `p`, `k ≤ p` where `k` is the
   number of certificates between `c` and the leaf (`c` is chain[k]); and
   `V i c.tbs c.sig_alg c.signature ≡ true`.
+- `check_path` (path building, wave 9: a chain as servers send it, with their root again or a
+  root cross-signed by another root above the certificate an anchor issues). Spec
+  `specs.check_path`/`specs.climb`: the leaf must match the host; then from the leaf upward, each
+  certificate must pass `cert_check`, and the walk stops with `Some (k + 1)` at the first chain[k]
+  that an anchor issues (`anchored`, the same test as `check_chain`'s last step: the anchor's own
+  subject, key, usability, validity, CA, keyCertSign, pathLen); otherwise chain[k + 1] must pass
+  `link_check` for chain[k] and the walk goes on; the end of the chain or any failed check gives
+  `None`. Nothing above the stopping point is read. Clauses: `value` (`result ≡ specs.check_path
+  …`); `accepted`: `result ≡ Some m → m ≤ length chain × Accepted V (take m chain) anchors host now`
+  (lemma `check_path-to`, from `climb-to`); `shortest`: `m ≤ length chain → Accepted V (take m
+  chain) … → result ≡ Some m2` with `m2 ≤ m` (lemma `check_path-from`, from `climb-from`), so it
+  misses no accepted prefix and returns the shortest. A certificate in the chain is never taken
+  for an anchor: the anchor is the given certificate, and the certificate below the stopping point
+  must be signed by the anchor's own key. Step lemmas `climb-err`, `climb-stop`, `climb-link-err`,
+  `climb-next`, `climb-last`; loop invariant `chain-path` in `proofs/Invariants.antt`, answers in
+  `proofs/Path.antt`. Each signature is checked once (a single walk, not one `check_chain` per
+  prefix).
 - Implication lemmas, for `Accepted V l A host now` (chain[m] is `get_elem? l m`):
   `accepted-nonempty` (`0 < length l`), `accepted-host`, `accepted-each` (every certificate usable
   and in time), `accepted-issues` and its parts `accepted-names`, `accepted-ca`, `accepted-path`,
@@ -187,6 +206,11 @@ Partial-label wildcards (`f*.example.com`) and `*` elsewhere match nothing.
   outside; expired; wrong host; non-CA issuer; path length exceeded; unknown critical extension;
   chain out of order; no anchor; the wrong anchor; no anchors; an empty chain; a hook that
   verifies nothing (`BadSignature`) and one missing the root's signature (`NoAnchor`).
+- `paths`: `check_path` with the same hook: the good chain (2), the root sent along (2, where
+  `check_chain` refuses it for the root's pathLen), an expired certificate above the stopping
+  point (2); the leaf alone, out of order, wrong host, empty, a non-CA issuer, pathLen exceeded,
+  an unknown critical extension, an expired leaf, a hook that verifies nothing and one missing
+  the root's signature (all `None`).
 - DER lengths, primitives and times; host names (19 cases).
 - `src/anchor_tests.rt` (written by `gen/gen_anchors.py` from Debian's bundle): five roots refused
   by `parse_certificate` for form only (two with serial 0, Certum Trusted Network CA 2 with
@@ -194,6 +218,9 @@ Partial-label wildcards (`f*.example.com`) and `*` elsewhere match nothing.
   `parse_anchor` with serial, validity and keyUsage as `cryptography` reads them; a negative
   serial and a GeneralizedTime with month 13 are still refused; `ec_p384_key`/`ec_p256_key` on
   ISRG Root X2 and Amazon Root CA 3 give the X9.62 point and refuse the other curve.
+- Mutation checks (wave 9): `check_path`'s stop test reading chain[k + 1] (`chain-path`, value);
+  `climb` checking the link below the stop at pathLen index k + 1 in spec, code and step lemmas
+  (`climb-to`, `climb-from`).
 - Mutation checks: `serial_ok`'s lax branch accepting negative serials (`cert-serial_ok`);
   `parse_certificate` calling `parse_cert(true, …)` (`cert-parse_certificate`); a wrong
   secp384r1 OID octet (`keys-ec_p384_key`); `time_lax` reading the century from the wrong offset
@@ -231,8 +258,8 @@ Partial-label wildcards (`f*.example.com`) and `*` elsewhere match nothing.
     compared literally (a trailing dot is not removed).
 - Unsupported: name constraints, certificate policies and policy constraints/mappings (a critical
   one makes the certificate unusable through `unknown_critical`), extended key usage, CRLs and
-  OCSP (no revocation checking), authority/subject key identifiers (chains are built by the
-  caller, in order), IP address and other non-DNS subjectAltNames for matching, the subject
+  OCSP (no revocation checking), authority/subject key identifiers (chains are taken in the
+  order sent; `check_path` stops early but does not reorder or search other certificates), IP address and other non-DNS subjectAltNames for matching, the subject
   common name as a host name, internationalised names, and decoding of non-RSA keys (EC keys
   and others are exposed only as `key_alg` and the raw `key` bits). Performance and memory: the
   parser copies each field it returns.

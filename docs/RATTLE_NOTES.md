@@ -760,3 +760,33 @@ From `image` on the display:
   `next_state s c`, reading the store back (`get(hash) == Some(text)`, `root() == Some(h)`) pins it to
   `next_state s c` in both cases, since `put` of a held object and `set_root` to the current root
   change nothing. That's how `system/edit/demo`'s `save` proves which store a successful save left.
+## From pki (wave 9: path building, P-384 with SHA-256, P-384 speed)
+
+- **A walk that may stop early:** write the spec as a recursive `climb … k (c ∷ rest)` that returns
+  `Option ℕ` (where it stopped), prove step lemmas for each branch (`climb-stop`, `climb-next`, …),
+  and give the code's `while` loop the invariant `check_path … ≡ climb … k (drop k chain)`. The
+  meaning (`Some m` → the first m certificates are accepted; any accepted prefix → `Some m2` with
+  m2 ≤ it) is two induction lemmas over `climb` (`climb-to`, `climb-from`), kept apart from the
+  loop proof.
+- **`[] {A = T}` is refused in a `where` helper;** a top-level lemma with
+  `(let e : List T = [] in e)` states an empty list of a given type.
+- **When a restated clause stops closing by the default tactic,** give the nested Σ a name
+  (`abbrev PathOk … = (k) × (k ≤ length cs) × Accepted …`) and write the goal by hand: `elim` on
+  the `match-…branch` and rewrite with `known.end-self`. The tactic often found the old flat
+  clause but not the new existential.
+- **Addition chains are cheap to prove:** a helper `sqmul(a, k, b)` with the plain clause
+  `el result ≡ (el a ^ (2 ^ k) % P * el b) % P` closes by the default tactic; the chain itself is
+  one hand proof that threads `u ≡ X ^ E % P` through a lemma
+  `(X^E1 % P)^(2^k) (X^E2 % P) ≡ X^(E1 2^k + E2) mod P` with each exponent checked by `refl`
+  (closed 384-bit numerals compute). Each call gets its own fact name (`known.sqmul-x30`,
+  `known.sqmul` for the returned one).
+- `mod-pow-mod` in core's Unsigned lemmas is not `pub`; copy its five-line proof. `native.Nat` has
+  `pow-succ'`, `pow-add`, `pow-zero` but no `pow-one`/`pow-mul` for ℕ; derive them.
+- **Renaming a call renames its facts:** changing `mul(f, acc, acc)` to `sqr(f, acc)` turns
+  `known.mul-acc` into `known.sqr-acc`, and the other `mul` in the same loop, which had been
+  `known.mul-acc-then-bit384-eq1`, becomes plain `known.mul-acc`. Don't blanket-replace across
+  proofs.
+- **Timing a crate:** a `rattle_binary` with an unconfined `main` around `std::time::Instant`
+  measures on Linux; copy it to `build/NAME.elf` and run `tests/run.sh NAME 0 'marker' build/NAME.elf`
+  to time it on the nucleus under TCG. `o3` is per binary (`rattle_binary(o3 = True)`), not per
+  library. `perf` doesn't work on this VPS (`perf_event_paranoid` is 3).
