@@ -21,6 +21,8 @@ Drawing clips at the surface's edges. `demo/` is a binary that draws a picture w
 | `g.put(byte)`, `g.put_all(bytes)` | Terminal output: printable bytes, `\n`, `\r`, backspace, scrolling at the bottom. |
 | `g.cols()`, `g.rows()`, `g.cursor()`, `g.cell(c, r)` | Reading the grid. |
 | `render(&grid, &mut surface, fg, bg)` | Cell `(c, r)` shows its glyph at `(8c, 16r)`. |
+| `g.line(r) -> Vec<u8>` | A copy of line `r` (needs `r < rows`). Added in wave 9 for `term::History`. |
+| `render_lines(cols, &lines, &mut surface, fg, bg)` | As `render` of a grid `cols` wide with these lines (`cols`, `lines.len()` at most `MAX_SIDE`): byte `c` of line `r` at `(8c, 16r)`, a space past a short line's end, a long line cut at `cols`. Added in wave 9 for `term::History`. |
 | `to_bgrx(&surface, row) -> Vec<u8>` | One row in `/fb`'s order: per pixel blue, green, red, 0. |
 
 Differences from the interface in `docs/STAGE5.md`: `render` also takes the two colours; offsets
@@ -66,7 +68,12 @@ blits, the `/fb` byte order), `Font.antt` (glyphs and text) and `Terminal.antt` 
   (`p % 256`, `p / 256 % 256`, `p / 65536 % 256`, `0` each); no bytes for a row past the bottom.
 - **`TextGrid`**: the model is the record `specs.Term` (`cols`, `lines`: a list of rows, `col`,
   `row`). `put`: `self.new ≡ specs.put self.old b`; `put_all`: `≡ foldl specs.put`; `new`: blank
-  lines of the clamped sizes; `cols`, `rows`, `cursor`, `cell` read the model.
+  lines of the clamped sizes; `cols`, `rows`, `cursor`, `cell` read the model; `line`:
+  `result ≡ get_or self.now.lines r []`.
+- **`render_lines`** (wave 9): `size`, and `pixels`: every pixel equals `specs.render_px` of the
+  grid `record { cols = cols; lines = lines; col = 0; row = 0 }` over the old pixel (the same
+  clause as `render`'s, for lines that need not be `cols` long). Its loop invariants are `render`'s
+  (`drawn`); the cell step is `render-step` with the byte read as `get_or line c 32`.
 
 The main lemmas: `lemmas/Grid.antt` (`idx-below`, `idx-inj`: a point's index is in range and
 determines the point; `write-pixel`: writing one index changes one point; `paint-step`: the
@@ -82,11 +89,13 @@ the code was restored afterwards: `fill_rect` starting one column early; `fill_r
 `w + 1`; `blit` clipping rows by the source's width; glyph bits read right to left (`>> gx`);
 `draw_text` putting glyphs 7 apart; `to_bgrx` writing red first; scrolling that drops the bottom line
 instead of the top; scrolling one line early; `\r` also feeding a line; `render` putting cells 9
-pixels apart; byte 0x7f taken as printable.
+pixels apart; byte 0x7f taken as printable. Wave 9: `render_lines` reading a line's last byte as
+a space (`c + 1 < len`): its loop proof fails.
 
 ## What is only tested
 
-- `src/tests.rt` (13 tests, `tools/rbuild test //gfx:all`): sizes and `None` from `new`; clipping of
+- `src/tests.rt` (14 tests; wave 9 adds `render_lines` equal to `render` of the same lines, one
+  short and one too long, and `line` reading a line back; `tools/rbuild test //gfx:all`): sizes and `None` from `new`; clipping of
   rectangles, blits and text at every edge and at `usize::MAX`; glyph pixels of `A` and the box
   against `font/glyphs.txt`; wrapping, scrolling, backspace, `\r` and ignored bytes; `render` equal
   to the same glyphs drawn one by one; the `/fb` byte order of two pixels.

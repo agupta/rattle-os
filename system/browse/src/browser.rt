@@ -1,7 +1,7 @@
 //! The browser's state machine (`specs/Browser.antt`): each function here is one spec function.
 
-use crate::{Command, Effect, Input, COLUMNS, MAX_ADDRESS, ROWS, VIEW_X, VIEW_Y};
-use doc::{layout, parse, Line, Style, View};
+use crate::{Command, Effect, Input, COLUMNS, MAX_ADDRESS, MAX_COLUMNS, MAX_ROWS, MIN_COLUMNS, MIN_ROWS, ROWS, VIEW_X, VIEW_Y};
+use doc::{block_of, block_start, layout, parse, Line, Style, View};
 use std::marker::Model;
 use std::mem;
 
@@ -10,23 +10,25 @@ ghost { from Rattle.doc.specs.Layout use gap, Each };
 ghost { from Rattle.doc.specs.Scroll use anchor };
 ghost { from native.List use get_or };
 
-/// A page: where it was loaded from, the bytes, a view of them laid out, and the selected link
-/// line. Its model is `specs.Page`.
+/// A page: where it was loaded from, the bytes, the columns it is laid out at, a view of them laid
+/// out, and the selected link line. Its model is `specs.Page`.
 #[derive(Drop)]
 pub struct Page {
     target: Vec<u8>,
     bytes: Vec<u8>,
+    columns: usize,
     view: View,
     selected: Option<usize>,
-    ghost laid: { view.lines ≡ doc.layout types.COLUMNS (doc.parse bytes) },
-    ghost tall: { view.rows ≡ types.ROWS },
+    ghost laid: { view.lines ≡ doc.layout columns (doc.parse bytes) },
     ghost in_range: { view.top ≤ length view.lines - view.rows },
     ghost chosen: { specs.SelOk selected view.lines },
 }
 
 impl Model for Page {
     ghost Value = { specs.Page };
-    ghost Page = { λ target bytes view selected. record { target = target; bytes = bytes; view = view; selected = selected } };
+    ghost Page = {
+        λ target bytes columns view selected. record { target = target; bytes = bytes; columns = columns; view = view; selected = selected }
+    };
 }
 
 /// The browser. Its model is `specs.Browser`.
@@ -40,15 +42,19 @@ pub struct Browser {
     missing: Option<Vec<u8>>,
     px: usize,
     py: usize,
+    columns: usize,
+    rows: usize,
     ghost on_screen: { (px ≤ 1023) × (py ≤ 767) },
+    ghost sized: { (page.columns ≡ columns) × (page.view.rows ≡ rows) },
+    ghost bounds: { (3 ≤ columns) × (columns ≤ types.MAX_COLUMNS) × (1 ≤ rows) × (rows ≤ types.MAX_ROWS) },
 }
 
 impl Model for Browser {
     ghost Value = { specs.Browser };
     ghost Browser = {
-        λ page history editing address pending missing px py.
+        λ page history editing address pending missing px py columns rows.
           record { page = page; history = history; editing = editing; address = address; pending = pending;
-                   missing = missing; px = px; py = py }
+                   missing = missing; px = px; py = py; columns = columns; rows = rows }
     };
 }
 
@@ -98,6 +104,69 @@ fn is_anchor(line: &Line) -> bool
     }
 }
 
+fn is_anchor_at(lines: &[Line], j: usize) -> bool
+    ensures { result ≡ anchor (get_or lines.now j gap).style }
+{
+    if j < lines.len() {
+        is_anchor(&lines[j])
+    } else {
+        false
+    }
+}
+
+/// Line `j` selected if it is a link line (`specs.sel_at`).
+fn sel_at(lines: &[Line], j: usize) -> Option<usize>
+    ensures { result ≡ specs.sel_at lines.now j }
+{
+    if is_anchor_at(lines, j) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+/// `c` kept between 3 and 126 (`specs.clamp_columns`).
+fn clamp_columns(c: usize) -> usize
+    ensures { result ≡ specs.clamp_columns c }
+{
+    if c < MIN_COLUMNS {
+        MIN_COLUMNS
+    } else if c > MAX_COLUMNS {
+        MAX_COLUMNS
+    } else {
+        c
+    }
+}
+
+/// `r` kept between 1 and 44 (`specs.clamp_rows`).
+fn clamp_rows(r: usize) -> usize
+    ensures { result ≡ specs.clamp_rows r }
+{
+    if r < MIN_ROWS {
+        MIN_ROWS
+    } else if r > MAX_ROWS {
+        MAX_ROWS
+    } else {
+        r
+    }
+}
+
+/// The page's columns for a window `w` pixels wide (`specs.window_columns`): the page starts 8
+/// pixels in and keeps 8 pixels on its right.
+pub fn window_columns(w: usize) -> usize
+    ensures { result ≡ specs.window_columns w }
+{
+    if w >= 16 { (w - 16) / 8 } else { 0 }
+}
+
+/// The page's rows for a window `h` pixels high (`specs.window_rows`): from pixel row 32 to the
+/// status line (the bottom 24 rows).
+pub fn window_rows(h: usize) -> usize
+    ensures { result ≡ specs.window_rows h }
+{
+    if h >= 56 { (h - 56) / 16 } else { 0 }
+}
+
 fn redraw() -> Vec<Effect>
     ensures { result ≡ [ types.Redraw ] }
 {
@@ -138,20 +207,52 @@ fn command(c: u8) -> Command
 impl Page {
     /// What the invariants say, as clauses (they hold of every `Page`).
     fn facts(&self)
-        ensures laid { self.now.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.now.bytes) }
-        ensures tall { self.now.view.rows ≡ types.ROWS }
+        ensures laid { self.now.view.lines ≡ doc.layout self.now.columns (doc.parse self.now.bytes) }
         ensures in_range { self.now.view.top ≤ length self.now.view.lines - self.now.view.rows }
         ensures chosen { specs.SelOk self.now.selected self.now.view.lines }
     {
         let _top = self.view.top();
     }
 
-    /// The page loaded from `target` (`specs.fresh`).
-    fn fresh(target: Vec<u8>, bytes: Vec<u8>) -> Page
-        ensures { result ≡ specs.fresh target bytes }
+    /// The page loaded from `target`, for `c` columns and `r` rows (`specs.fresh_at`).
+    fn fresh(target: Vec<u8>, bytes: Vec<u8>, c: usize, r: usize) -> Page
+        ensures { result ≡ specs.fresh_at c r target bytes }
     {
-        let lines = layout(&parse(bytes.as_slice()), COLUMNS);
-        Page { target, bytes, view: View::new(lines, ROWS), selected: None }
+        let lines = layout(&parse(bytes.as_slice()), c);
+        Page { target, bytes, columns: c, view: View::new(lines, r), selected: None }
+    }
+
+    /// The page laid out again at `c` columns, `r` rows high (`specs.relaid`).
+    fn relaid(&self, c: usize, r: usize) -> Page
+        ensures { result ≡ specs.relaid c r self.now }
+    {
+        let lines = layout(&parse(self.bytes.as_slice()), c);
+        let old = self.view.lines();
+        let top = block_start(lines.as_slice(), block_of(old, self.view.top()));
+        let selected = match self.selected {
+            None => None,
+            Some(i) => sel_at(lines.as_slice(), block_start(lines.as_slice(), block_of(old, i))),
+        };
+        let mut view = View::new(lines, r);
+        view.scroll_to(top);
+        Page { target: copy(self.target.as_slice()), bytes: copy(self.bytes.as_slice()), columns: c, view, selected }
+    }
+
+    /// The page for `c` columns and `r` rows (`specs.fit`).
+    fn fit(self, c: usize, r: usize) -> Page
+        ensures { result ≡ specs.fit c r self }
+    {
+        if self.columns == c {
+            if self.view.rows() == r {
+                self
+            } else {
+                let mut p = self;
+                p.view.set_rows(r);
+                p
+            }
+        } else {
+            self.relaid(c, r)
+        }
     }
 
     /// The first link line after the selected one, or from the top line (`specs.next_link`).
@@ -226,8 +327,9 @@ impl Page {
 
     /// Scrolls as little as needed to show line `i` (`specs.reveal`).
     fn reveal(&mut self, i: usize)
+        requires { 1 ≤ self.old.view.rows }
         ensures {
-            self.new ≡ record { target = self.old.target; bytes = self.old.bytes; view = specs.reveal self.old.view i;
+            self.new ≡ record { target = self.old.target; bytes = self.old.bytes; columns = self.old.columns; view = specs.reveal self.old.view i;
                                 selected = self.old.selected }
         }
     {
@@ -247,7 +349,7 @@ impl Browser {
         ensures { result ≡ specs.start target bytes }
     {
         Browser {
-            page: Page::fresh(target, bytes),
+            page: Page::fresh(target, bytes, COLUMNS, ROWS),
             history: Vec::new(),
             editing: false,
             address: Vec::new(),
@@ -255,7 +357,73 @@ impl Browser {
             missing: None,
             px: 512,
             py: 384,
+            columns: COLUMNS,
+            rows: ROWS,
         }
+    }
+
+    /// The browser showing the page loaded from `target`, laid out at `columns` and showing `rows`
+    /// text rows (kept between 3 and 126 columns, 1 and 44 rows) (`specs.start_at`).
+    pub fn new_at(columns: usize, rows: usize, target: Vec<u8>, bytes: Vec<u8>) -> Browser
+        ensures { result ≡ specs.start_at columns rows target bytes }
+    {
+        let c = clamp_columns(columns);
+        let r = clamp_rows(rows);
+        Browser {
+            page: Page::fresh(target, bytes, c, r),
+            history: Vec::new(),
+            editing: false,
+            address: Vec::new(),
+            pending: None,
+            missing: None,
+            px: 512,
+            py: 384,
+            columns: c,
+            rows: r,
+        }
+    }
+
+    /// Lays the page shown out again for `columns` and `rows` (clamped as in `new_at`); pages on the
+    /// history are laid out again when they come back. The top line stays in its block, and the
+    /// selection on its link (`top`, `selection`).
+    pub fn resize(&mut self, columns: usize, rows: usize)
+        ensures value { self.new ≡ specs.resize self.old columns rows }
+        ensures top { specs.TopKept self.old.page self.new.page }
+        ensures selection { specs.SelKept self.old.page self.new.page }
+        ensures shown {
+            (self.new.page.view.lines ≡ doc.layout self.new.columns (doc.parse self.new.page.bytes))
+            × (self.new.page.view.rows ≡ self.new.rows)
+        }
+        ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
+        ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
+    {
+        self.facts();
+        self.resize_apply(columns, rows);
+        self.facts();
+    }
+
+    fn resize_apply(&mut self, columns: usize, rows: usize)
+        ensures { self.new ≡ specs.resize self.old columns rows }
+    {
+        let c = clamp_columns(columns);
+        let r = clamp_rows(rows);
+        let page = mem::replace(&mut self.page, Page::fresh(Vec::new(), Vec::new(), c, r));
+        self.page = page.fit(c, r);
+        self.columns = c;
+        self.rows = r;
+    }
+
+    /// The columns the page shown is laid out at, and the text rows it shows.
+    pub fn columns(&self) -> usize
+        ensures { result ≡ self.now.columns }
+    {
+        self.columns
+    }
+
+    pub fn rows(&self) -> usize
+        ensures { result ≡ self.now.rows }
+    {
+        self.rows
     }
 
     /// Takes one input, and returns the effects it asks for, in order.
@@ -264,16 +432,17 @@ impl Browser {
         ensures loads { Each (specs.Allowed self.old) (specs.loads result) }
         ensures loaded {
             (t bytes : List ℕ) → input ≡ types.Loaded t (Some bytes) → self.old.pending ≡ Some t
-              → (self.new.page ≡ specs.fresh t bytes) × (self.new.history ≡ self.old.history ++ [ self.old.page ])
+              → (self.new.page ≡ specs.fresh_in self.old t bytes) × (self.new.history ≡ self.old.history ++ [ self.old.page ])
         }
         ensures back {
             (h : List specs.Page) (p : specs.Page) → input ≡ types.Key 98 → self.old.editing ≡ false
-              → self.old.history ≡ h ++ [ p ] → (self.new.page ≡ p) × (self.new.history ≡ h)
+              → self.old.history ≡ h ++ [ p ] → (self.new.page ≡ specs.fit self.old.columns self.old.rows p) × (self.new.history ≡ h)
         }
         ensures shown {
-            (self.new.page.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.new.page.bytes))
-            × (self.new.page.view.rows ≡ types.ROWS)
+            (self.new.page.view.lines ≡ doc.layout self.new.columns (doc.parse self.new.page.bytes))
+            × (self.new.page.view.rows ≡ self.new.rows)
         }
+        ensures size { (self.new.columns ≡ self.old.columns) × (self.new.rows ≡ self.old.rows) × (self.new.page.columns ≡ self.new.columns) }
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
         ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
         ensures on_screen { (self.new.px ≤ 1023) × (self.new.py ≤ 767) }
@@ -287,9 +456,11 @@ impl Browser {
     /// What the invariants say, as clauses (they hold of every `Browser`).
     pub(crate) fn facts(&self)
         ensures shown {
-            (self.now.page.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.now.page.bytes))
-            × (self.now.page.view.rows ≡ types.ROWS)
+            (self.now.page.view.lines ≡ doc.layout self.now.columns (doc.parse self.now.page.bytes))
+            × (self.now.page.view.rows ≡ self.now.rows)
         }
+        ensures sized { self.now.page.columns ≡ self.now.columns }
+        ensures bounds { (3 ≤ self.now.columns) × (self.now.columns ≤ 126) × (1 ≤ self.now.rows) × (self.now.rows ≤ 44) }
         ensures in_range { self.now.page.view.top ≤ length self.now.page.view.lines - self.now.page.view.rows }
         ensures chosen { specs.SelOk self.now.page.selected self.now.page.view.lines }
         ensures on_screen { (self.now.px ≤ 1023) × (self.now.py ≤ 767) }
@@ -334,11 +505,13 @@ impl Browser {
                 redraw()
             }
             Command::PageDown => {
-                self.page.view.scroll_down(ROWS);
+                let rows = self.rows;
+                self.page.view.scroll_down(rows);
                 redraw()
             }
             Command::PageUp => {
-                self.page.view.scroll_up(ROWS);
+                let rows = self.rows;
+                self.page.view.scroll_up(rows);
                 redraw()
             }
             Command::NextLink => {
@@ -411,7 +584,7 @@ impl Browser {
         match self.history.pop() {
             None => Vec::new(),
             Some(p) => {
-                self.page = p;
+                self.page = p.fit(self.columns, self.rows);
                 redraw()
             }
         }
@@ -483,7 +656,7 @@ impl Browser {
                 redraw()
             }
             Some(bytes) => {
-                let fresh = Page::fresh(t, bytes);
+                let fresh = Page::fresh(t, bytes, self.columns, self.rows);
                 let old = mem::replace(&mut self.page, fresh);
                 self.history.push(old);
                 self.missing = None;
@@ -500,13 +673,14 @@ impl Browser {
         ensures value { (self.new, result) ≡ specs.arrive self.old asked.now shown bytes }
         ensures arrived {
             self.old.pending ≡ Some asked.now
-              → (self.new.page ≡ specs.fresh shown bytes) × (self.new.history ≡ self.old.history ++ [ self.old.page ])
+              → (self.new.page ≡ specs.fresh_in self.old shown bytes) × (self.new.history ≡ self.old.history ++ [ self.old.page ])
                 × (self.new.pending ≡ None)
         }
         ensures shown {
-            (self.new.page.view.lines ≡ doc.layout types.COLUMNS (doc.parse self.new.page.bytes))
-            × (self.new.page.view.rows ≡ types.ROWS)
+            (self.new.page.view.lines ≡ doc.layout self.new.columns (doc.parse self.new.page.bytes))
+            × (self.new.page.view.rows ≡ self.new.rows)
         }
+        ensures size { (self.new.columns ≡ self.old.columns) × (self.new.rows ≡ self.old.rows) × (self.new.page.columns ≡ self.new.columns) }
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
         ensures chosen { specs.SelOk self.new.page.selected self.new.page.view.lines }
         ensures on_screen { (self.new.px ≤ 1023) × (self.new.py ≤ 767) }
@@ -527,7 +701,7 @@ impl Browser {
         if !wanted {
             return Vec::new();
         }
-        let fresh = Page::fresh(shown, bytes);
+        let fresh = Page::fresh(shown, bytes, self.columns, self.rows);
         let old = mem::replace(&mut self.page, fresh);
         self.history.push(old);
         self.pending = None;

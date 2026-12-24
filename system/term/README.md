@@ -24,6 +24,18 @@ and never to panic, for every argument. `demo/` is a binary that runs the shell 
 surface of any size, every point `specs.screen_px` of the grid (cut at the surface's edges); the
 screen's marks do not change.
 
+Scrollback (wave 9, `src/history.rt`, `specs/History.antt`):
+
+| Item | What it does |
+|---|---|
+| `HISTORY` | 1000: the most lines a `History` keeps. |
+| `History::new()` | No lines, the view at the bottom (offset 0). |
+| `h.feed(&mut screen, bytes)` | `screen.feed(bytes)`, byte by byte, keeping each line that scrolls off the screen's top (the oldest dropped past 1000). The offset does not change. |
+| `h.page_up(n)`, `h.page_down(n)`, `h.to_bottom()` | The view goes `n` lines back (at most to the oldest line kept), `n` lines nearer the bottom (at most to it), or to the bottom. |
+| `h.len()`, `h.offset()` | The lines kept; how far back the view is. |
+| `h.draw(&screen, &mut surface)` | At offset 0, `screen.draw`; at offset k > 0, the transcript's lines `total - rows - k` to `total - k - 1` (transcript = the history, then the grid's lines; `rows` the grid's), in the screen's colours, with no cursor. |
+| `s.feed_byte(b)`, `s.size()` | Added to `Screen` for `History`: one byte as `feed`; the grid's columns and rows, with `Screen`'s bounds (1 to 128, 1 to 48). |
+
 The keyboard (`specs/Keyboard.antt`): US layout, make codes 0x01 to 0x39 by a table (digits and
 their shifted symbols, letters, `-=[];'`\,./`, Backspace, Enter, space, keypad `*`); the shift keys
 (0x2a, 0x36) and caps lock (0x3a, which toggles on a press but not again on a repeat while held);
@@ -90,6 +102,32 @@ outside), with the cursor drawn as an underline, the bottom two pixel rows of it
   and `say` are `always io { ⊤ }`: proved safe (no panic, no out-of-bounds access, the paths are C
   strings, the `openat` flags pass std's checks) but with no functional contract.
 
+- **`History`** (wave 9; specs `specs/History.antt`, lemmas `lemmas/History.antt`, answers
+  `proofs/History.antt`): invariants `short` (at most 1000 lines) and `within` (offset at most the
+  lines kept).
+  - `feed`: `grid` (the screen's grid is `foldl put` of the bytes, as `Screen::feed`), `lines`
+    (`(grid, lines)` after is `foldl specs.record_step` of the bytes from `(grid, lines)` before:
+    for each byte, `put` on the grid and `saved` on the history), `offset` (unchanged), `same`,
+    `still` (as `Screen::feed`). `saved h t b` is `keep (h ++ [top_line t b])` when `put t b`
+    scrolls (`scrolls t b`, the same test `Screen` uses for its marks), else `h`; `top_line` is the
+    grid's top line after the byte is written (a printable byte in the last cell of a one-line
+    grid is written into the line that goes); `keep` is the last 1000.
+  - Lemma `scroll-saves`: when `put t b` scrolls and the history is not full, the transcript after
+    is the transcript before (with the byte written) and one blank line: the line that leaves the
+    grid is the history's new last line, and no line is lost. Lemma `put-scroll-lines`: the lines
+    of `put t b` when it scrolls.
+  - `draw`: `size`, and `pixels`: every point is `specs.view_px h.lines h.offset grid fg bg`: at
+    offset 0 `screen_px` (the screen as `Screen::draw` shows it), else `render_px` of the grid
+    `view_term` (the grid's columns, the lines `view_lines`, no cursor) over the background.
+    `view_lines h t k = take rows (drop (length h - k) (h ++ t.lines))`. Lemmas: `view-bottom`
+    (at offset 0 these are the grid's lines), `view-length` (for `k ≤ length h`, exactly `rows`
+    lines), `view-line` (line i of the view is line `length h - k + i` of the transcript).
+  - `page_up`: offset `min (offset + n) (length lines)`; `page_down`: `offset - n` (truncated at
+    0); `to_bottom`: 0; the lines unchanged. `new`, `len`, `offset`: exact.
+- **`Screen::feed_byte`**: as `feed` of one byte (`grid`, `same`, `still`). **`Screen::size`**:
+  `cells` (the grid's columns and rows) and `bounds` (from the invariants `cols_fit`, `rows_fit`,
+  `grid_ok`).
+
 ### Mutation checks
 
 Each was applied alone; `tools/rbuild build //term` then failed (exit 1); the code was restored:
@@ -101,11 +139,21 @@ pixel row higher; the marks not cleared after `flush`; pixel rows written for te
 The two marking mutations fail in the hand-written proof steps that connect the marks to the
 cursor's rows (the claims those steps prove are false for the mutated code).
 
+Wave 9 (`History`), each built with `tools/rbuild build //term` and failing, then restored: the
+byte written into a scrolled-off one-line grid's line replaced by a space (`record`'s `lines`
+proof fails); `HISTORY` set to 1001 (the `short` invariant and `record`'s proof fail); the view's
+line index one further on (`view`'s loop proof fails); `saved` and the code both dropping the
+scrolled-off line (lemma `scroll-saves` fails).
+
 ## What is only tested
 
-- `src/tests.rt` (5 tests, `tools/rbuild test //term:all`): typing with shift, caps lock (and its
+- `src/tests.rt` (8 tests, `tools/rbuild test //term:all`): typing with shift, caps lock (and its
   repeat), keypad Enter and `/`, fake shifts, releases and ignored keys; which pixel rows `flush`
-  writes after a byte, a newline and a scroll; the bytes of the cursor row.
+  writes after a byte, a newline and a scroll; the bytes of the cursor row. Wave 9: a `History`
+  keeps the scrolled-off lines (including the last-cell scroll), pages up, down and to the bottom
+  with clamping; its view two lines back draws the picture of a screen holding those lines but
+  for the cursor, and at the bottom exactly `Screen::draw`'s picture; it keeps the last 1000 of
+  1200 lines.
 - QEMU (`tests/all.sh`, run by `make test`):
   - `gfxdemo`: `//gfx/demo:demo` on the nucleus draws on `/fb` and exits; `tests/hold.c` keeps the
     machine up until the host has taken a QMP screendump; `system/gfx/demo/check.py` then finds
@@ -130,6 +178,11 @@ cursor's rows (the claims those steps prove are false for the mutated code).
 - No key repeat handling beyond what the keyboard sends, no Ctrl/Alt, no arrows, no tabs, no ANSI
   escapes; output lines end in LF only (the grid's LF already returns to column 0).
 - Only one screen size is modelled (`/fb` at 1024 × 768, as in `docs/STAGE5.md`).
+- `History` keeps lines, not the text that made them: a screen made again at another width (as
+  `desktop` does on a resize) gets a new history from the bytes fed again, not a re-wrapped one.
+  While the view is back and new lines scroll off a full history, the view keeps its offset, so
+  what it shows moves by those lines. `flush` (the `/fb` path) always shows the bottom; only
+  `History::draw` shows the history.
 
 ## Running the demo
 

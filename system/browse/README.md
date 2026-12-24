@@ -13,7 +13,12 @@ pub enum Input { Key(u8), Mouse(usize, usize, bool), Loaded(Vec<u8>, Option<Vec<
 pub enum Effect { Load(Vec<u8>), Redraw, Quit }
 
 impl Browser {
-    pub fn new(target: Vec<u8>, bytes: Vec<u8>) -> Browser      // showing `bytes` as `target`
+    pub fn new(target: Vec<u8>, bytes: Vec<u8>) -> Browser      // showing `bytes` as `target`, 126 × 44
+    pub fn new_at(columns: usize, rows: usize, target: Vec<u8>, bytes: Vec<u8>) -> Browser
+                                                    // the same, laid out at columns × rows (clamped)
+    pub fn resize(&mut self, columns: usize, rows: usize)  // lay the page out again (see below)
+    pub fn columns(&self) -> usize                  // the layout width (3 to 126)
+    pub fn rows(&self) -> usize                     // the view's rows (1 to 44)
     pub fn step(&mut self, input: Input) -> Vec<Effect>
     pub fn draw(&self, s: &mut Surface)                         // the whole 1024 × 768 screen
     pub fn status(&self) -> Vec<u8>                             // the status line's text
@@ -24,6 +29,8 @@ impl Browser {
     // readers: target, view (a doc::View), selected, editing, address, missing,
     // line_target(i), line_bytes(i), pointer, depth (the history's length)
 }
+pub fn window_columns(w: usize) -> usize           // (w - 16) / 8: the columns of a window w wide
+pub fn window_rows(h: usize) -> usize              // (h - 56) / 16: the rows of a window h high
 impl MouseDecoder {
     pub fn new() -> MouseDecoder                                // pointer at (512, 384)
     pub fn feed(&mut self, byte: u8) -> Option<(usize, usize, bool)>
@@ -33,7 +40,7 @@ impl MouseDecoder {
 ```
 
 - `Key(c)`: a byte from `term::Keymap`. While browsing: `j`/`k` scroll a line, `d`/`u` a page
-  (44 rows), `n`/`p` select the next/previous link line (from the selection, or from the view's
+  (the browser's rows, 44 for `new`), `n`/`p` select the next/previous link line (from the selection, or from the view's
   top / bottom when there is none) and scroll it into view, Enter (10) follows the selected link,
   `b` goes back, `g` opens the address line, `q` gives `[Quit]`; other bytes do nothing. While
   editing the address line: printable ASCII is appended (up to 120 bytes), Backspace (8) removes
@@ -42,16 +49,25 @@ impl MouseDecoder {
 - `Mouse(x, y, click)`: the pointer moved to `(x, y)` (kept on the screen); `click` is a fresh
   press of the left button. A click on a link's text (doc's `View::hit`) selects and follows it.
 - Following a link or loading the address gives `[Load(target), Redraw]` and records `target` as
-  pending. `Loaded(target, Some(bytes))` for the pending target shows `bytes` laid out at 126
-  columns and pushes the page shown before (with its scroll position and selection) on the
+  pending. `Loaded(target, Some(bytes))` for the pending target shows `bytes` laid out at the
+  browser's columns and rows and pushes the page shown before (with its scroll position and selection) on the
   history; `Loaded(target, None)` shows "not found: TARGET" in the status line. An answer for
   any other target is ignored.
 - `arrive(asked, shown, bytes)` is `Loaded(asked, Some(bytes))`, except that the page shown gets
   the target `shown`. The network browser uses it to show a page under the address it resolved
   to, or under the last address of a chain of redirects. `cancel()` forgets the pending target,
   so a late answer is ignored; it gives `[Redraw]` if a target was pending.
+- Size (wave 9): a browser has a width in columns (3 to 126) and a height in rows (1 to 44); `new`
+  is `new_at(126, 44, …)`. `resize(c, r)` clamps `c`, `r` into those ranges and fits the page shown
+  to them (`specs.fit`): if its columns are already `c`, only the view's rows change (doc's
+  `set_rows`: the top line kept unless the view must move up); otherwise the page's bytes are laid
+  out again at `c` columns, the new top line is the first line of the block (paragraph, heading,
+  list item, …; doc's `block_of`, `block_start`) that held the old top line, scrolled back if that
+  is past the last screenful, and the selection, if any, moves to its block's first line if that
+  is a link line, else is dropped. Pages in the history keep the size they had and are fitted the
+  same way when `b` brings one back. Pages loaded are laid out at the browser's size.
 - The screen (`specs/Screen.antt`): a 24-pixel title bar with the target; doc's view of the page,
-  126 × 44 cells from (8, 32); the selected link's row drawn again in the mark colours; a
+  columns × rows cells from (8, 32) (126 × 44 for `new`); the selected link's row drawn again in the mark colours; a
   24-pixel status line ("go: ADDRESS_" while editing, else "not found: TARGET" after a failed
   load, else "link: TARGET" with a link selected, else the keys); the pointer, a 6 × 10 box.
 - `MouseDecoder::feed` takes `/mouse` bytes (PS/2 3-byte packets): a byte without bit 3 where a
@@ -70,8 +86,8 @@ the demo). The page shown is kept apart from the history of earlier pages.
 
 `b.draw_window(&mut s)` (added in wave 7 for `system/desktop`) draws the browser for a window of
 `s`'s size: no pointer of its own, the status line along the bottom 24 rows of `s`
-(`specs.window_px b h`, `specs.status_at`); the page keeps its 126 × 44 layout, cut by the surface
-and the status line. On 1024 × 768 it is `draw`'s picture without the pointer.
+(`specs.window_px b h`, `specs.status_at`); the page is drawn at its columns × rows, cut by the
+surface and the status line. On 1024 × 768 it is `draw`'s picture without the pointer.
 
 ## What is proved
 
@@ -84,21 +100,41 @@ Specs: `specs/State.antt` (the state and the transition function `specs.step`), 
   - `loads`: `Each (specs.Allowed self.old) (specs.loads result)`: every `Load` is of the target
     of a link line of the page shown before the step (`IsLinkOf`), or of the address line while
     it was being edited. From lemma `step-loads`.
-  - `loaded`: the answer for the pending target shows `specs.fresh t bytes` (the bytes parsed
-    and laid out) and pushes the page before on the history (lemma `step-loaded`).
-  - `back`: `b` with history `h ++ [p]` shows `p` exactly (target, layout, scroll position,
-    selection) and leaves `h` (lemma `step-back`). Lemma `follow-then-back`: after a load answered
-    and then `b`, the page and the history are the ones before.
+  - `loaded`: the answer for the pending target shows `specs.fresh_in self.old t bytes` (the
+    bytes parsed and laid out at the browser's columns and rows; `specs.fresh t bytes` when they
+    are 126 × 44) and pushes the page before on the history (lemma `step-loaded`).
+  - `back`: `b` with history `h ++ [p]` shows `specs.fit self.old.columns self.old.rows p` and
+    leaves `h` (lemma `step-back`); `fit` of a page already of that size is the page itself
+    (lemma `fit-same`), so with no resize between, `p` comes back exactly (target, layout, scroll
+    position, selection). Lemma `follow-then-back`: after a load answered and then `b`, the page
+    and the history are the ones before, given that the page shown had the browser's size (which
+    the `shown` clause gives for every reachable state).
+  - `size`: a step keeps the browser's columns and rows, and the page shown has those columns.
   - `shown`, `in_range`, `chosen`, `on_screen`: the page's lines are always
-    `doc.layout 126 (doc.parse bytes)` with 44 rows; `top ≤ length lines - rows`; the selection
-    is none or a link line (`specs.SelOk`); the pointer is on the screen. These are the struct
-    invariants of `Page` and `Browser` (`laid`, `tall`, `in_range`, `chosen`, `on_screen`).
+    `doc.layout p.columns (doc.parse bytes)`, and the page shown has the browser's columns and
+    rows (`sized`), which are within 3..126 × 1..44 (`bounds`); `top ≤ length lines - rows`; the
+    selection is none or a link line (`specs.SelOk`); the pointer is on the screen. These are the
+    struct invariants of `Page` and `Browser` (`laid`, `in_range`, `chosen`, `sized`, `bounds`,
+    `on_screen`).
+- `Browser::resize` (`specs.resize`, `specs.fit`, `specs.relaid`; lemmas in `lemmas/Relay.antt`):
+  - `value`: `self.new ≡ specs.resize self.old columns rows`.
+  - `top` (`specs.TopKept`, lemma `fit-top`): if the columns are unchanged, the lines are the same
+    and the top line is the same or the view's last screenful starts there (`max_top`); if they
+    changed, either the new top line starts a block (`StartsBlock`) and is in the same block as
+    the old top line (`block_of`), or the view is at its last screenful and that block is not
+    past the old one.
+  - `selection` (`specs.SelKept`, lemma `fit-sel`): none stays none; if the columns are unchanged
+    the selection is the same; else a selection is either dropped or moved to a link line that
+    starts the block the old selection was in.
+  - `shown`, `in_range`, `chosen` and the struct invariants as for `step`.
 - `Browser::arrive` (additions in `specs/State.antt`: `arrive`, `cancel`): `value` against
   `specs.arrive`. `arrived`: if `asked` is the pending target, the page shown is
   `specs.fresh shown bytes`, the page before is pushed on the history, and nothing is pending
   (lemma `arrive-pending`). Plus the struct invariants. `Browser::cancel`: `value`, and `none`
   (nothing is pending). `Browser::pending`: the field.
-- `Browser::new`: `result ≡ specs.start target bytes`.
+- `Browser::new`: `result ≡ specs.start target bytes`. `Browser::new_at`:
+  `result ≡ specs.start_at columns rows target bytes` (the clamped size). `window_columns`,
+  `window_rows`: `specs.window_columns`, `specs.window_rows`. `columns`, `rows`: the fields.
 - `Browser::draw`: `size`, and `pixels`: every pixel of the surface is
   `specs.screen_px self.now px py`, stated with doc's `view_px` and gfx's `fill_px`, `text_px`,
   `blit_px`. (On a 1024 × 768 surface that is the screen; on another size, the same picture
@@ -114,6 +150,25 @@ the address with a byte added, in both spec and code: lemmas `edit-loads`/`step-
 `follow-then-back` (the page pushed on the history with its selection dropped, in both spec and
 code), `value` (the address line allowed one byte too many), the mouse decoder (a left move off by
 one) and `draw` (the pointer's inner box a row taller; the page blitted a row low).
+
+Wave 9 (relayout) mutation checks, each built and failing, then restored:
+- the top line after a relayout one block further on, in both `specs.relaid` and the code: lemma
+  `relaid-top` (`fit-top`) fails;
+- the selection kept at its old index after a relayout (only checked to be a link line), in both
+  spec and code: lemma `relaid-sel` (`fit-sel`) fails;
+- the page surface one column wider than the browser's columns in `draw_page`: the `draw` proof
+  (`proofs/Draw.antt`) fails;
+- the column clamp raised to 127 in both `specs.clamp_columns` and the code: the `bounds`
+  invariant fails in `new_at` and `resize_apply`.
+
+Restated in wave 9 (strengthened, or the same at 126 × 44): `loaded` and `arrived` now say
+`fresh_in self.old` (equal to the old `fresh` when the browser is 126 × 44, as `new` makes it);
+`back` says `fit self.old.columns self.old.rows p` (equal to `p` when `p` has the browser's size,
+lemma `fit-same`); `shown` says `layout p.columns` and adds `sized`, `bounds` (was `layout 126`,
+44 rows); `follow-then-back` has the premise that the page shown has the browser's size (true
+of every reachable state); the `Page` invariant `tall` (rows ≡ 44) is gone, replaced by
+`Browser`'s `sized` and `bounds`; `d`/`u` scroll by the browser's rows; `Screen`'s `page_px` and
+`mark_px` use the browser's columns and rows. A new clause `size` on `step` and `arrive`.
 
 ## web: the browser on the network
 

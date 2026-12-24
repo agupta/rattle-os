@@ -10,7 +10,10 @@ desktop"`; Alt-Tab gives the browser the focus, which opens the new object by it
 then http://www.web.test:8092/index.doc by address, then a link on that page by a click; Alt-Tab
 back to the terminal, which is dragged by its title bar; F1 opens a second terminal, which runs `get`
 of the object; F2 opens a second browser, which F11 maximizes and a double click on its title bar
-restores; the second terminal is resized by its corner grip (drawn again at the new size); close
+restores; the second terminal is resized by its corner grip (drawn again at the new size); the
+second browser is made narrower by its grip (its page laid out again), scrolled, a link selected,
+and made narrower again (the top line's block kept on top); later the first terminal is made
+small by its grip, so lines scroll off, and PageUp shows them (term's History); close
 buttons then close the second browser and the second terminal (the disk synced); Alt-Tab to the
 first terminal, `halt`; its close button and the first browser's leave the desk empty, and F1 and F2
 still open a terminal and a browser. The second
@@ -24,7 +27,7 @@ clock in the top bar must show a time near the dump's). The model is written her
 system/desk/demo/session.py's model, drawn below a 24-pixel bar; a terminal is gfx's text grid
 (system/gfx/demo/check.py) of 96 x 28 cells; a browser window is the browse demo's model of the
 browser (system/browse/demo/session.py, with tests/web.py's answers for its loads) drawn at its
-window's size (1016 x 720 at first, its layout kept) without a pointer, its status line along the
+window's size (1016 x 720 at first) and laid out at its columns and rows without a pointer, its status line along the
 bottom, its window titled with the page's first line. The server's requests (with the
 User-Agent header) are checked too.
 
@@ -97,18 +100,42 @@ class Shell:
 
 
 class Term:
-    """A terminal: its line editor and the bytes on its screen."""
+    """A terminal: its line editor, the bytes on its screen, and how far back its view is (term's
+    `History`: the lines scrolled off the grid, at most 1000)."""
 
     def __init__(self, text):
         self.screen, self.line = text, b""
         self.cols, self.rows = TERM_COLS, TERM_ROWS
+        self.offset = 0
 
     def resize(self, w, h):
-        """Resized to contents w x h: a grid of w / 8 x h / 16 cells (1 to 128 x 48) takes the text again."""
+        """Resized to contents w x h: a grid of w / 8 x h / 16 cells (1 to 128 x 48) takes the text
+        again, and so does a new history, its view at the bottom."""
         self.cols, self.rows = min(max(w // 8, 1), 128), min(max(h // 16, 1), 48)
+        self.offset = 0
         return Size(8 * self.cols, 16 * self.rows)
 
+    def grid(self):
+        """The grid after the text, and the history: each line that scrolls off the top, after the
+        byte that scrolls it is written (term's `saved`, `top_line`), the last 1000."""
+        g, hist = Grid(self.cols, self.rows), []
+        for b in self.screen:
+            last = g.row + 1 >= len(g.lines)
+            if last and (b == 10 or (32 <= b <= 126 and g.col + 1 >= g.cols)):
+                top = list(g.lines[0])
+                if b != 10 and g.row == 0:
+                    top[g.col] = b
+                hist = (hist + [top])[-1000:]
+            g.put(b)
+        return g, hist
+
+    def page(self, up):
+        """PageUp / PageDown: the view goes the grid's rows back (at most to the oldest line) or forward."""
+        n = len(self.grid()[1])
+        self.offset = min(self.offset + self.rows, n) if up else max(self.offset - self.rows, 0)
+
     def key(self, shell, b):
+        self.offset = 0
         if b in (10, 13):
             self.screen += b"\r\n" + crlf(shell.run(self.line))
             self.line = b""
@@ -121,22 +148,41 @@ class Term:
             self.screen += bytes([b])
 
     def picture(self):
-        g = Grid(self.cols, self.rows)
-        for b in self.screen:
-            g.put(b)
+        """At the bottom the grid and its cursor; k lines back the transcript's lines k back, no cursor."""
+        g, hist = self.grid()
         s = GSurface(8 * self.cols, 16 * self.rows, TERM_BG)
-        g.render(s, TERM_FG, TERM_BG)
-        s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, TERM_FG)
+        if self.offset == 0:
+            g.render(s, TERM_FG, TERM_BG)
+            s.fill_rect(8 * g.col, 16 * g.row + 14, 8, 2, TERM_FG)
+        else:
+            view = Grid(self.cols, self.rows)
+            start = len(hist) - self.offset
+            view.lines = (hist + g.lines)[start:start + self.rows]
+            view.render(s, TERM_FG, TERM_BG)
         return s
 
 
+def cells(w, h):
+    """The columns and rows of a browser in a window w x h (browse's `window_columns`, `window_rows`,
+    clamped to 3..126 x 1..44 as `Browser::resize` does)."""
+    return (min(max((w - 16) // 8 if w >= 16 else 0, 3), 126), min(max((h - 56) // 16 if h >= 56 else 0, 1), 44))
+
+
 class Browser(web.Web):
-    """tests/web.py's browser, with `store:` answered from the shell's store."""
+    """tests/web.py's browser, with `store:` answered from the shell's store, its pages laid out at
+    its window's columns and rows (browse's `fit`, the browse demo model's `fit`)."""
 
     def __init__(self, shell):
         web.Web.__init__(self)
         self.shell = shell
         self.w, self.h = WEB_W, WEB_H              # the window's contents size
+        self.cols, self.rows = cells(WEB_W, WEB_H)
+        self.page = bm.fit(self.page, self.cols, self.rows)
+
+    def resize(self, w, h):
+        self.w, self.h = w, h
+        self.cols, self.rows = cells(w, h)
+        self.page = bm.fit(self.page, self.cols, self.rows)
 
     def load(self, target):
         url = web.resolve(self.page.target, target)
@@ -148,8 +194,10 @@ class Browser(web.Web):
             self.history.append(self.page)
             self.page = bm.Page(url, data if data is not None else web.error_page("Not in the store", url))
             self.page.secure = False
+            self.page = bm.fit(self.page, self.cols, self.rows)
             return
         web.Web.load(self, target)
+        self.page = bm.fit(self.page, self.cols, self.rows)
 
     def title(self):
         """The window's title: the page's first line (prefix and text), else its address."""
@@ -157,22 +205,23 @@ class Browser(web.Web):
         return first if first else self.page.target
 
     def window(self):
-        """The window's picture: the browser at its window's size (1016 x 720 at first), no pointer, the status line at the bottom."""
+        """The window's picture: the browser at its window's size (1016 x 720 at first), its page laid out
+        at the window's columns and rows, no pointer, the status line at the bottom."""
         p, s = self.page, bm.Surface(self.w, self.h, bm.PAGE)
         s.fill_rect(0, 0, self.w, 24, bm.BAR)
         s.text(8, 4, p.target, bm.BAR_TEXT, bm.BAR)
-        view = bm.Surface(bm.COLUMNS * 8, bm.ROWS * 16, bm.PAGE)
-        for r in range(bm.ROWS):
+        view = bm.Surface(p.cols * 8, p.rows * 16, bm.PAGE)
+        for r in range(p.rows):
             i = p.top + r
             style, prefix, text, _ = p.lines[i] if i < len(p.lines) else ("gap", b"", b"", b"")
             bg = bm.CODE_BG if style == "code" else bm.PAGE
             view.fill_rect(0, 16 * r, view.w, 16, bg)
             view.text(0, 16 * r, prefix + text, bm.FG[style], bg)
         s.blit(view, bm.VIEW_X, bm.VIEW_Y)
-        if p.sel is not None and p.top <= p.sel < p.top + bm.ROWS:
+        if p.sel is not None and p.top <= p.sel < p.top + p.rows:
             y = bm.VIEW_Y + 16 * (p.sel - p.top)
             _, prefix, text, _ = p.lines[p.sel]
-            s.fill_rect(bm.VIEW_X, y, bm.COLUMNS * 8, 16, bm.MARK_BG)
+            s.fill_rect(bm.VIEW_X, y, p.cols * 8, 16, bm.MARK_BG)
             s.text(bm.VIEW_X, y, prefix + text, bm.MARK_FG, bm.MARK_BG)
         s.fill_rect(0, self.h - 24, self.w, 24, bm.BAR)
         s.text(8, self.h - 20, self.status(), bm.BAR_TEXT, bm.BAR)
@@ -200,6 +249,7 @@ class Model:
         self.terms, self.webs, self.sessions, self.terminals = {}, {}, 1, 0
         self.keys, self.presses, self.cycles = 0, 0, 0
         self.mx, self.my = 512, 384                      # the mouse decoder's position (screen)
+        self.laid = []                                   # log lines of browsers laid out again, to wait for
         self.open_browser()
         self.open_terminal(crlf(self.shell.banner()))
 
@@ -224,8 +274,9 @@ class Model:
                 if wid in self.terms:
                     self.d.find(wid).s = self.terms[wid].resize(e[1], e[2])
                 elif wid in self.webs:
-                    b = self.webs[wid][1]
-                    b.w, b.h = e[1], e[2]
+                    n, b = self.webs[wid]
+                    b.resize(e[1], e[2])
+                    self.laid.append("desktop: web %d: laid out at %d x %d\n" % (n, b.cols, b.rows))
                     self.d.find(wid).s = Size(e[1], e[2])
             elif wid in self.terms and e[0] == "typed":
                 self.terms[wid].key(self.shell, e[1])
@@ -235,6 +286,10 @@ class Model:
                     b.key(e[1])
                 else:
                     b.mouse(e[1], e[2], True)
+
+    def take_laid(self):
+        laid, self.laid = self.laid, []
+        return laid
 
     def key(self, b):
         self.keys += 1
@@ -334,11 +389,21 @@ def first_session():
         ("grip", 3, -200, -100),                                       # resize terminal 3 by its corner
         ("dump", "f2"),
         ("focus", 4),                                                  # the browser on top again
+        ("grip", 4, -400, -300),                                       # narrower: laid out again
+        ("keys", ["j"] * 6 + ["n"], []),                               # scrolled, a link selected
+        ("dump", "f3"),
+        ("grip", 4, -250, 0),                                          # narrower again: same block on top
+        ("dump", "f4"),
         ("click-close", 4, ["desktop: closed browser 4\n"]),          # the second browser
         ("click-close", 3, ["desktop: closed terminal 3 (disk synced)\n"]),
         ("dump", "g"),
         ("focus", 2),
-        ("keys", typed("halt") + ["ret"], ["desktop: the shell ended, status 0 (disk synced)\n"]),
+        ("grip", 2, -600, -350),                                       # the first terminal made small: lines scroll off
+        ("keys", ["pgup"], []),                                        # its view goes back to them
+        ("dump", "g1"),
+        ("keys", ["pgdn"], []),                                        # and to the bottom again
+        ("keys", ["pgup"], []),
+        ("keys", typed("halt") + ["ret"], ["desktop: the shell ended, status 0 (disk synced)\n"]),  # a key: the bottom
         ("click-close", 2, ["desktop: closed terminal 2 (disk synced)\n"]),
         ("click-close", 1, ["desktop: closed browser 1\n"]),
         ("dump", "h"),                                                 # no window: the bar alone
@@ -373,6 +438,11 @@ def apply(m, step):
                 m.open_terminal(b"")
             elif k == "f2":
                 m.open_browser()
+            elif k in ("pgup", "pgdn"):
+                f = m.d.focus()
+                if f in m.terms:
+                    m.terms[f].page(k == "pgup")
+                    m.laid.append("desktop: terminal %d view %d lines back\n" % (f, m.terms[f].offset))
             else:
                 m.key(key_byte(k))
         return [("keys",) + tuple(step[1])]
@@ -510,7 +580,7 @@ def boot(name, disk, steps, objects, net):
                 continue
             for c in apply(m, step):
                 qmp(sock, c[0], *c[1:])
-            for text in (step[-1] if step[0] in ("keys", "click-link", "click-close") else []):
+            for text in (step[-1] if step[0] in ("keys", "click-link", "click-close") else []) + m.take_laid():
                 ok = ok and wait(lines, text)
             ok = ok and wait(lines, m.frame() + "\n")
             time.sleep(2)              # the network thread's pictures arrive after the frame line
