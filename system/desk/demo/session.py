@@ -24,9 +24,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 root = os.path.join(here, "..", "..", "..")
 
 W, H = 1024, 768
-DESK_BG, FOCUS, IDLE, TITLE_FG = 0x2e3440, 0x5e81ac, 0x3b4252, 0xeceff4
+DESK_BG, FOCUS, IDLE, TITLE_FG, CLOSE_BG = 0x2e3440, 0x5e81ac, 0x3b4252, 0xeceff4, 0xbf616a
 EDGE, FILL = 0x000000, 0xffffff
 MAX_X, MAX_Y = 960, 746
+MIN_W, MIN_H, MAX_W = 60, 40, 1020
 CLOCK = (200, 40, 0x434c5e, 0xebcb8b)
 ECHO = (400, 200, 0x242933, 0xa3be8c)
 ECHO_KEEP = 46
@@ -79,23 +80,25 @@ class Surface:
 
 
 # ---- The three toys' contents, as the demo's description says they look.
-def clock_surface(text):
+def clock_surface(text, size=None):
     w, h, bg, fg = CLOCK
+    w, h = size or (w, h)
     s = Surface(w, h, bg)
     s.text(8, 12, text, fg, bg)
     return s
 
 
-def echo_surface(kept, typed):
+def echo_surface(kept, typed, size=None):
     w, h, bg, fg = ECHO
+    w, h = size or (w, h)
     s = Surface(w, h, bg)
     s.text(8, 8, b"> " + kept, fg, bg)
     s.text(8, 32, b"typed %d" % typed, fg, bg)
     return s
 
 
-def pattern_surface(clicks):
-    s, k = Surface(*PATTERN, 0), clicks % 8
+def pattern_surface(clicks, size=None):
+    s, k = Surface(*(size or PATTERN), 0), clicks % 8
     for row in range(4):
         for col in range(8):
             r, g, b = (col + k) * 32 % 256, (row + k) * 64 % 256, (col + row) * 24 % 256
@@ -107,6 +110,7 @@ def pattern_surface(clicks):
 class Window:
     def __init__(self, wid, title, x, y, surface):
         self.id, self.title, self.x, self.y, self.s = wid, title, min(x, MAX_X), min(y, MAX_Y), surface
+        self.restore = None                       # while maximized: (x, y, w, h) to go back to
 
     def inside(self, x, y, w, h, px, py):
         return x <= px < x + w and y <= py < y + h
@@ -120,13 +124,47 @@ class Window:
     def on_contents(self, px, py):
         return self.inside(self.x + 2, self.y + 22, self.s.w, self.s.h, px, py)
 
+    def on_grip(self, px, py):
+        return self.s.w >= 16 and self.inside(self.x + self.s.w - 6, self.y + self.s.h + 14, 10, 10, px, py)
+
+    def on_close(self, px, py):
+        return self.s.w >= 16 and self.inside(self.x + self.s.w - 16, self.y + 4, 16, 16, px, py)
+
+    def draw(self, s, col):
+        """The frame and bar in col, the title (cut to leave room for the close button), the
+        contents, then the close button: a 16 x 16 square with an x."""
+        s.fill_rect(self.x, self.y, self.s.w + 4, self.s.h + 24, col)
+        s.text(self.x + 6, self.y + 4, self.title[:max(0, self.s.w - 28) // 8], TITLE_FG, col)
+        s.blit(self.s, self.x + 2, self.y + 22)
+        if self.s.w >= 16:
+            s.fill_rect(self.x + self.s.w - 6, self.y + self.s.h + 14, 10, 10, col)
+            s.fill_rect(self.x + self.s.w - 16, self.y + 4, 16, 16, CLOSE_BG)
+            s.text(self.x + self.s.w - 12, self.y + 4, b"x", TITLE_FG, CLOSE_BG)
+
 
 class Desk:
     """Windows bottom to top; the top one has the focus. The pointer, the button, a drag."""
 
-    def __init__(self):
+    def __init__(self, area_h=H):
         self.wins, self.next, self.px, self.py, self.down, self.drag = [], 1, 512, 384, False, None
+        self.sizing, self.click, self.area_h = None, None, area_h
         self.toys = {}
+
+    def new_step(self):
+        """Steps of a session are far apart in time: a title-bar press before one is forgotten."""
+        self.click = None
+
+    def maximize(self):
+        """The maximize key (or a double click): the top window maximized, or restored."""
+        if not self.wins:
+            return []
+        w = self.wins[-1]
+        if w.restore is None:
+            w.restore, w.x, w.y = (w.x, w.y, w.s.w, w.s.h), 0, 0
+            return [(w.id, ("resized", MAX_W, self.area_h - 24))]
+        x, y, rw, rh = w.restore
+        w.restore, w.x, w.y = None, min(x, MAX_X), min(y, MAX_Y)
+        return [(w.id, ("resized", rw, rh))]
 
     def open(self, title, x, y, surface):
         w = Window(self.next, title, x, y, surface)
@@ -154,22 +192,37 @@ class Desk:
     def pointer(self, x, y, left):
         was, self.px, self.py, self.down = self.down, min(x, W - 1), min(y, H - 1), left
         if not left:
-            self.drag = None
+            self.drag = self.sizing = None
             return []
         if was:
+            if self.sizing:
+                wid, gx, gy = self.sizing
+                w = self.find(wid)
+                rw = min(max(self.px + gx - (w.x + 4), MIN_W), MAX_W)
+                rh = min(max(self.py + gy - (w.y + 24), MIN_H), self.area_h - 24)
+                return [(w.id, ("resized", rw, rh))]
             if self.drag:
                 wid, gx, gy = self.drag
                 w = self.find(wid)
                 w.x, w.y = min(max(0, self.px - gx), MAX_X), min(max(0, self.py - gy), MAX_Y)
             return []
         tops = [w for w in self.wins if w.covers(self.px, self.py)]
-        self.drag = None
+        self.drag = self.sizing = None
+        click, self.click = self.click, None
         if not tops:
             return []
         w = tops[-1]
+        if w.on_close(self.px, self.py):
+            self.wins.remove(w)
+            return [(w.id, ("closed",))]
         self.raise_(w)
         if w.on_bar(self.px, self.py):
-            self.drag = (w.id, self.px - w.x, self.py - w.y)
+            if click == w.id:
+                return self.maximize()
+            self.drag, self.click = (w.id, self.px - w.x, self.py - w.y), w.id
+            return []
+        if w.on_grip(self.px, self.py):
+            self.sizing = (w.id, w.x + w.s.w + 4 - self.px, w.y + w.s.h + 24 - self.py)
             return []
         if w.on_contents(self.px, self.py):
             return [(w.id, ("clicked", self.px - (w.x + 2), self.py - (w.y + 22)))]
@@ -181,10 +234,7 @@ class Desk:
         s = Surface(W, H, DESK_BG)
         f = self.focus()
         for w in self.wins:
-            col = FOCUS if w.id == f else IDLE
-            s.fill_rect(w.x, w.y, w.s.w + 4, w.s.h + 24, col)
-            s.text(w.x + 6, w.y + 4, w.title[:(w.s.w - 8) // 8], TITLE_FG, col)
-            s.blit(w.s, w.x + 2, w.y + 22)
+            w.draw(s, FOCUS if w.id == f else IDLE)
         s.fill_rect(self.px, self.py, 6, 10, EDGE)
         s.fill_rect(self.px + 1, self.py + 1, 4, 8, FILL)
         return s
@@ -199,6 +249,7 @@ class Demo:
         self.echo = self.d.open(b"keys", 120, 160, echo_surface(b"", 0))
         self.pattern = self.d.open(b"colours", 480, 300, pattern_surface(0))
         self.kept, self.typed, self.clicks = b"", 0, 0
+        self.time, self.sizes = clock, {}
         self.keys, self.presses, self.cycles = 0, 0, 0
 
     def deliver(self, events):
@@ -212,10 +263,23 @@ class Demo:
                     self.kept = b""
                 else:
                     self.kept = (self.kept + bytes([b]))[-ECHO_KEEP:]
-                self.d.find(self.echo).s = echo_surface(self.kept, self.typed)
+                self.d.find(self.echo).s = echo_surface(self.kept, self.typed, self.sizes.get("echo"))
+            elif e[0] == "closed":
+                pass
+            elif e[0] == "resized":
+                size = e[1:]
+                if wid == self.clock:
+                    self.sizes["clock"] = size
+                    self.d.find(wid).s = clock_surface(self.time, size)
+                elif wid == self.echo:
+                    self.sizes["echo"] = size
+                    self.d.find(wid).s = echo_surface(self.kept, self.typed, size)
+                elif wid == self.pattern:
+                    self.sizes["pattern"] = size
+                    self.d.find(wid).s = pattern_surface(self.clicks, size)
             elif e[0] == "clicked" and wid == self.pattern:
                 self.clicks += 1
-                self.d.find(self.pattern).s = pattern_surface(self.clicks)
+                self.d.find(self.pattern).s = pattern_surface(self.clicks, self.sizes.get("pattern"))
 
     def key(self, b):
         self.keys += 1
@@ -227,7 +291,9 @@ class Demo:
         self.deliver(self.d.pointer(x, y, left))
 
     def set_clock(self, text):
-        self.d.find(self.clock).s = clock_surface(text)
+        if any(w.id == self.clock for w in self.d.wins):
+            self.d.find(self.clock).s = clock_surface(text, self.sizes.get("clock"))
+        self.time = text
 
     def frame(self):
         d = self.d
@@ -258,12 +324,40 @@ def session():
         ("move", 0, 60),               # onto its contents
         ("click",),
         ("dump", "c"),
+        ("close", "echo"),             # the key echo's close button: it goes, the focus passes on
+        ("dump", "d"),
+        ("grip", "pattern", 100, 40),  # resize the colour pattern by its corner
+        ("dump", "e"),
+        ("keys", ["f11"]),             # maximize it
+        ("dump", "f"),
+        ("dclick", 500, 12),           # a double click on its title bar restores it
+        ("dump", "g"),
         ("keys", ["esc"]),
     ]
 
 
-def steps(step):
-    """The QMP command lines of a step, and what each does to the model."""
+def close_move(m, step):
+    """The move from the pointer to the middle of the close button of the toy named in step."""
+    w = m.d.find(getattr(m, step[1]))
+    return ("move", w.x + w.s.w - 8 - m.d.px, w.y + 12 - m.d.py)
+
+
+def grip_move(m, step):
+    """The move from the pointer to 5 left of and above the corner of the toy named in step."""
+    w = m.d.find(getattr(m, step[1]))
+    return ("move", w.x + w.s.w + 4 - 5 - m.d.px, w.y + w.s.h + 24 - 5 - m.d.py)
+
+
+def steps(step, m=None):
+    """The QMP command lines of a step (on the model m before the step)."""
+    if step[0] == "grip":
+        mv = grip_move(m, step)
+        return [("move", str(mv[1]), str(mv[2])), ("press",), ("move", str(step[2]), str(step[3])), ("release",)]
+    if step[0] == "dclick":
+        return [("move", str(step[1] - m.d.px), str(step[2] - m.d.py)), ("dclick",)]
+    if step[0] == "close":
+        mv = close_move(m, step)
+        return [("move", str(mv[1]), str(mv[2])), ("click",)]
     if step[0] == "keys":
         return [("keys",) + tuple(step[1])]
     if step[0] == "move":
@@ -274,11 +368,14 @@ def steps(step):
 def apply(m, step):
     """Steps the model through one step of the session; returns whether it ends the demo."""
     kind = step[0]
+    m.d.new_step()
     if kind == "keys":
         for k in step[1]:
             if k == "esc":
                 return True
-            if k == "alt-tab":
+            if k == "f11":
+                m.deliver(m.d.maximize())
+            elif k == "alt-tab":
                 m.cycles += 1
                 m.d.cycle()
             else:
@@ -290,6 +387,19 @@ def apply(m, step):
             x, y = min(max(0, x + sx), W - 1), min(max(0, y + sy), H - 1)
             m.pointer(x, y, m.d.down)
             dx, dy = dx - sx, dy - sy
+    elif kind == "close":
+        mv = close_move(m, step)
+        apply(m, mv)
+        apply(m, ("click",))
+    elif kind == "grip":
+        apply(m, grip_move(m, step))
+        apply(m, ("press",))
+        apply(m, ("move", step[2], step[3]))
+        apply(m, ("release",))
+    elif kind == "dclick":
+        apply(m, ("move", step[1] - m.d.px, step[2] - m.d.py))
+        for down in (True, False, True, False):
+            m.pointer(m.d.px, m.d.py, down)
     elif kind == "click":
         m.pointer(m.d.px, m.d.py, True)
         m.pointer(m.d.px, m.d.py, False)
@@ -334,11 +444,14 @@ def feed(log, sock, prefix):
         return 1
     if not wait(log, Demo(b"").frame() + "\n"):
         return 1
-    for step, line, _ in run_model():
+    before = Demo(b"00:00:00")
+    for step, line, after in run_model():
         if step[0] == "dump":
             qmp("dump", sock, "%s-%s.ppm" % (prefix, step[1]))
             continue
-        for cmd in steps(step):
+        cmds = steps(step, before)
+        apply(before, step)
+        for cmd in cmds:
             qmp(cmd[0], sock, *cmd[1:])
         if not wait(log, (line + "\n") if line else "desk: bye"):
             return 1

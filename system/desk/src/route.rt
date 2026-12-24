@@ -1,8 +1,8 @@
 //! Input routed to the windows (`specs.route`): keys to the focused window, clicks to the topmost
 //! window under the pointer, title-bar drags, the focus chord.
 
-use crate::ops::{find_in, place_index, raise_index};
-use crate::{Desk, Drag, Event, Input, Window};
+use crate::ops::{find_in, place_index, raise_index, toggle_index};
+use crate::{Click, Desk, Drag, Event, Input, Window};
 use std::marker::Model;
 
 ghost { from native.List use get_elem? };
@@ -21,6 +21,76 @@ fn on_bar(w: &Window, px: usize, py: usize) -> bool
     ensures { result ≡ specs.on_bar w.now px py }
 {
     px >= w.x + 2 && px < w.x + 2 + w.surface.width && py >= w.y + 2 && py < w.y + 2 + 20
+}
+
+/// Whether the point is on `w`'s close button (`specs.on_close`).
+fn on_close(w: &Window, px: usize, py: usize) -> bool
+    requires { specs.Fits w.now }
+    ensures { result ≡ specs.on_close w.now px py }
+{
+    w.surface.width >= 16 && px >= w.x + w.surface.width - 16 && px < w.x + w.surface.width - 16 + 16
+        && py >= w.y + 4 && py < w.y + 4 + 16
+}
+
+/// Whether the point is on `w`'s resize grip (`specs.on_grip`).
+fn on_grip(w: &Window, px: usize, py: usize) -> bool
+    requires { specs.Fits w.now }
+    ensures { result ≡ specs.on_grip w.now px py }
+{
+    w.surface.width >= 16 && px >= w.x + w.surface.width - 6 && px < w.x + w.surface.width - 6 + 10
+        && py >= w.y + w.surface.height + 14 && py < w.y + w.surface.height + 14 + 10
+}
+
+/// Whether the last title-bar press was on window `id` (`specs.recent`).
+fn recent(c: Option<Click>, id: usize) -> bool
+    ensures { result ≡ specs.recent c id }
+{
+    match c {
+        None => false,
+        Some(k) => k.id == id,
+    }
+}
+
+/// The remembered press after a tick (`specs.tick_click`).
+fn tick_click(c: Option<Click>) -> Option<Click>
+    ensures { result ≡ specs.tick_click c }
+{
+    match c {
+        None => None,
+        Some(k) => {
+            if k.age < 2 {
+                Some(Click { id: k.id, age: k.age + 1 })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// The contents width a resize asks for with the pointer at column `px` and the grab `gx` to its
+/// right (`specs.fit_w`); in `u128`, so the sum can't overflow.
+fn fit_w(x: usize, px: usize, gx: usize) -> usize
+    ensures { result ≡ specs.fit_w x (px + gx) }
+{
+    let rx = (px as u128) + (gx as u128);
+    let base = (x as u128) + 4;
+    let w: u128 = if rx >= base { rx - base } else { 0 };
+    let w = if w < 60 { 60 } else { w };
+    let w = if w > 1020 { 1020 } else { w };
+    w as usize
+}
+
+/// The contents height a resize asks for (`specs.fit_h`), as `fit_w`.
+fn fit_h(a: usize, y: usize, py: usize, gy: usize) -> usize
+    ensures { result ≡ specs.fit_h a y (py + gy) }
+{
+    let ry = (py as u128) + (gy as u128);
+    let base = (y as u128) + 24;
+    let h: u128 = if ry >= base { ry - base } else { 0 };
+    let h = if h < 40 { 40 } else { h };
+    let top: u128 = if a >= 24 { (a - 24) as u128 } else { 0 };
+    let h = if h > top { top } else { h };
+    h as usize
 }
 
 /// Whether the point is on `w`'s contents (`specs.on_contents`).
@@ -85,7 +155,24 @@ impl Desk {
                 Vec::new()
             }
             Input::Pointer(x, y, left) => self.pointer(x, y, left),
+            Input::Maximize => self.toggle_top(),
+            Input::Tick => {
+                self.click = tick_click(self.click);
+                Vec::new()
+            }
         }
+    }
+
+    /// Maximizes the top window, or restores it (`specs.toggle_top`).
+    fn toggle_top(&mut self) -> Vec<(usize, Event)>
+        ensures value { (self.new, result) ≡ specs.toggle_top self.old }
+    {
+        let n = self.windows.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let a = self.area_h;
+        toggle_index(&mut self.windows, n - 1, a)
     }
 
     fn pointer(&mut self, x: usize, y: usize, left: bool) -> Vec<(usize, Event)>
@@ -97,14 +184,40 @@ impl Desk {
         self.down = left;
         if left {
             if was {
-                self.drag_move()
+                self.held()
             } else {
                 self.press()
             }
         } else {
             self.drag = None;
+            self.sizing = None;
             Vec::new()
         }
+    }
+
+    fn held(&mut self) -> Vec<(usize, Event)>
+        ensures value { (self.new, result) ≡ specs.held self.old }
+    {
+        match self.sizing {
+            None => self.drag_move(),
+            Some(g) => self.size_move(g),
+        }
+    }
+
+    fn size_move(&self, g: Drag) -> Vec<(usize, Event)>
+        ensures value { result ≡ (specs.size_move self.now g).1 }
+    {
+        let mut out = Vec::new();
+        match find_in(&self.windows, g.id) {
+            None => {}
+            Some(i) => {
+                let w = &self.windows[i];
+                let cw = fit_w(w.x, self.px, g.gx);
+                let ch = fit_h(self.area_h, w.y, self.py, g.gy);
+                out.push((w.id, Event::Resized(cw, ch)));
+            }
+        }
+        out
     }
 
     fn press(&mut self) -> Vec<(usize, Event)>
@@ -115,6 +228,8 @@ impl Desk {
         match top_in(&self.windows, px, py) {
             None => {
                 self.drag = None;
+                self.sizing = None;
+                self.click = None;
                 Vec::new()
             }
             Some(i) => {
@@ -122,17 +237,39 @@ impl Desk {
                 let id = w.id;
                 let wx = w.x;
                 let wy = w.y;
+                let ww = w.surface.width;
+                let wh = w.surface.height;
+                let close = on_close(w, px, py);
                 let bar = on_bar(w, px, py);
+                let grip = on_grip(w, px, py);
                 let inner = on_contents(w, px, py);
-                raise_index(&mut self.windows, i);
-                let mut out = Vec::new();
-                if bar {
-                    self.drag = Some(Drag { id, gx: px - wx, gy: py - wy });
-                } else {
+                if close {
+                    let _gone = self.windows.remove(i);
                     self.drag = None;
-                    if inner {
-                        out.push((id, Event::Clicked(px - (wx + 2), py - (wy + 22))));
+                    self.sizing = None;
+                    self.click = None;
+                    let mut out = Vec::new();
+                    out.push((id, Event::Closed));
+                    return out;
+                }
+                raise_index(&mut self.windows, i);
+                self.drag = None;
+                self.sizing = None;
+                if bar {
+                    if recent(self.click, id) {
+                        self.click = None;
+                        return self.toggle_top();
                     }
+                    self.drag = Some(Drag { id, gx: px - wx, gy: py - wy });
+                    self.click = Some(Click { id, age: 0 });
+                    return Vec::new();
+                }
+                self.click = None;
+                let mut out = Vec::new();
+                if grip {
+                    self.sizing = Some(Drag { id, gx: wx + ww + 4 - px, gy: wy + wh + 24 - py });
+                } else if inner {
+                    out.push((id, Event::Clicked(px - (wx + 2), py - (wy + 22))));
                 }
                 out
             }

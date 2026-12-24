@@ -31,6 +31,8 @@ const READ_WRITE: u32 = 0x80102;
 /// How many bytes a reader thread reads at most at once.
 const CHUNK: usize = 64;
 const ESC: u8 = 0x01;
+/// F11: the maximize key.
+const F11: u8 = 0x57;
 const TICK_MS: u64 = 500;
 
 const CLOCK_W: usize = 200;
@@ -51,6 +53,7 @@ const PATTERN_H: usize = 160;
 enum Message {
     Keys(Vec<u8>),
     Cycle,
+    Maximize,
     Quit,
     /// The pointer at `(x, y)`, and whether the left button is down.
     Pointer(usize, usize, bool),
@@ -114,13 +117,15 @@ fn clock_text(secs: u64) -> Vec<u8> {
 }
 
 fn draw_clock(s: &mut Surface, text: &[u8]) {
-    s.fill_rect(0, 0, CLOCK_W, CLOCK_H, CLOCK_BG);
+    let (w, h) = (s.width, s.height);
+    s.fill_rect(0, 0, w, h, CLOCK_BG);
     s.draw_text(8, 12, text, CLOCK_FG, CLOCK_BG);
 }
 
 /// The echo window: the bytes typed to it (the last `ECHO_KEEP`), and how many in all.
 fn draw_echo(s: &mut Surface, kept: &[u8], typed: usize) {
-    s.fill_rect(0, 0, ECHO_W, ECHO_H, ECHO_BG);
+    let (w, h) = (s.width, s.height);
+    s.fill_rect(0, 0, w, h, ECHO_BG);
     let mut line = Vec::new();
     push_all(&mut line, b"> ");
     push_all(&mut line, kept);
@@ -197,6 +202,10 @@ struct Toys {
     kept: Vec<u8>,
     typed: usize,
     clicks: usize,
+    /// Each toy's contents size (a resize or a maximize changes it).
+    clock_size: (usize, usize),
+    echo_size: (usize, usize),
+    pattern_size: (usize, usize),
 }
 
 /// The log line after a frame: the inputs so far, the focus, the pointer and the windows.
@@ -251,7 +260,7 @@ fn deliver(d: &mut Desk, toys: &mut Toys, id: usize, event: Event) {
                     }
                     toys.kept.push(b);
                 }
-                match blank(ECHO_W, ECHO_H) {
+                match blank(toys.echo_size.0, toys.echo_size.1) {
                     Some(s) => {
                         let mut s = s;
                         draw_echo(&mut s, toys.kept.as_slice(), toys.typed);
@@ -261,10 +270,31 @@ fn deliver(d: &mut Desk, toys: &mut Toys, id: usize, event: Event) {
                 }
             }
         }
+        Event::Closed => {}
+        Event::Resized(w, h) => {
+            // The toy draws itself at the size asked for, and the window takes it.
+            match blank(w, h) {
+                Some(s) => {
+                    let mut s = s;
+                    if id == toys.clock {
+                        toys.clock_size = (w, h);
+                        draw_clock(&mut s, toys.time.as_slice());
+                    } else if id == toys.echo {
+                        toys.echo_size = (w, h);
+                        draw_echo(&mut s, toys.kept.as_slice(), toys.typed);
+                    } else if id == toys.pattern {
+                        toys.pattern_size = (w, h);
+                        draw_pattern(&mut s, toys.clicks);
+                    }
+                    let _ = d.replace(id, s);
+                }
+                None => {}
+            }
+        }
         Event::Clicked(_, _) => {
             if id == toys.pattern {
                 toys.clicks = toys.clicks.wrapping_add(1);
-                match blank(PATTERN_W, PATTERN_H) {
+                match blank(toys.pattern_size.0, toys.pattern_size.1) {
                     Some(s) => {
                         let mut s = s;
                         draw_pattern(&mut s, toys.clicks);
@@ -289,7 +319,7 @@ fn tick(d: &mut Desk, toys: &mut Toys) -> bool
     if text.as_slice() == toys.time.as_slice() {
         return false;
     }
-    match blank(CLOCK_W, CLOCK_H) {
+    match blank(toys.clock_size.0, toys.clock_size.1) {
         Some(s) => {
             let mut s = s;
             draw_clock(&mut s, text.as_slice());
@@ -334,12 +364,12 @@ fn keyboard(kbd: File, sender: Sender<Message>)
         for &code in buffer.split_at(count).0 {
             let cycle = chord.feed(code);
             let byte = keys.feed(code);
-            if code == ESC || cycle {
+            if code == ESC || code == F11 || cycle {
                 if typed.len() > 0 {
                     out.push(Message::Keys(typed));
                     typed = Vec::new();
                 }
-                out.push(if cycle { Message::Cycle } else { Message::Quit });
+                out.push(if cycle { Message::Cycle } else if code == F11 { Message::Maximize } else { Message::Quit });
             } else {
                 match byte {
                     Some(b) => typed.push(b),
@@ -445,6 +475,11 @@ fn apply(d: &mut Desk, toys: &mut Toys, counts: &mut Counts, m: Message) -> (boo
             counts.cycles = counts.cycles.wrapping_add(1);
             let _ = d.route(Input::Cycle);
         }
+        Message::Maximize => {
+            for e in d.route(Input::Maximize) {
+                events.push(e);
+            }
+        }
         Message::Quit => return (true, false, true),
         Message::Pointer(x, y, left) => {
             if left && !counts.down {
@@ -455,7 +490,10 @@ fn apply(d: &mut Desk, toys: &mut Toys, counts: &mut Counts, m: Message) -> (boo
                 events.push(e);
             }
         }
-        Message::Tick => return (false, tick(d, toys), false),
+        Message::Tick => {
+            let _ = d.route(Input::Tick);
+            return (false, tick(d, toys), false);
+        }
     }
     for (id, e) in events {
         deliver(d, toys, id, e);
@@ -566,7 +604,10 @@ fn run() -> u8
         (Some(c), Some(e), Some(p)) => (c, e, p),
         _ => return 1,
     };
-    let mut toys = Toys { clock: 0, echo: 0, pattern: 0, time: Vec::new(), kept: Vec::new(), typed: 0, clicks: 0 };
+    let mut toys = Toys {
+        clock: 0, echo: 0, pattern: 0, time: Vec::new(), kept: Vec::new(), typed: 0, clicks: 0,
+        clock_size: (CLOCK_W, CLOCK_H), echo_size: (ECHO_W, ECHO_H), pattern_size: (PATTERN_W, PATTERN_H),
+    };
     let secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(t) => t.as_secs(),
         Err(_) => 0,
