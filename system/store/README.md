@@ -22,7 +22,32 @@ impl Store {
 }
 pub fn put_record(object: &[u8]) -> Vec<u8>;            // one record, as encode writes it
 pub fn root_record(hash: &[u8; 32]) -> Vec<u8>;
+pub fn parse_record(b: &[u8]) -> Option<(Record, usize)>; // the record at the start of b (wave 12)
+pub struct Index { /* entries: Vec<([u8; 32], usize, usize)>, root */ }  // wave 12
+impl Index {
+    pub fn new() -> Index;
+    pub fn find(&self, hash: &[u8; 32]) -> Option<(usize, usize)>;  // where the object's bytes are
+    pub fn add(&mut self, hash: [u8; 32], at: usize, len: usize);   // a put's entry
+    pub fn set_root(&mut self, hash: [u8; 32]);
+    pub fn root(&self) -> Option<[u8; 32]>;
+    pub fn len(&self) -> usize;
+}
 ```
+
+## The index (wave 12)
+
+`Index` is what a reader that keeps objects on the disk holds (`system/image`'s standalone shell):
+for each object its hash and where its bytes are, `(hash, at, len)`, in the order of the puts, and
+the root. Its model is `specs.Idx` (`specs/Index.antt`); `find` is `specs.find` (the first entry
+with the hash), `add` is `specs.index_add` (an entry unless the hash has one, as `put` keeps the
+first object of a hash), `set_root` is `specs.index_root`. `parse_record` is `specs.parse`.
+
+`view d x` is the store an index stands for on a disk whose bytes are `d`: each entry with the `len`
+bytes at `at` of `d`. `lemmas/Index.antt`: `lookup-view` (a look-up in `view d x` reads where `find`
+points), `view-add` (if the bytes at `at` are the object and the hash is its SHA-256, `view` of the
+index after `add` is `put` of the object), `view-root`, `view-agree` (two disks that agree below
+`e` give the same `view` of an index whose entries end by `e`, `InLog`), and `in-log-*` (`InLog` is
+kept by `add` of an entry that ends by `e`, and by a larger `e`). Tests in `src/tests.rt`.
 
 `recover_end` also ensures `Prefix (take end log) store` (`specs/Boundary.antt`: the bytes before
 `end` are complete records that replay to `store`, whatever follows them) and that nothing parses
