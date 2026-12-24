@@ -56,17 +56,24 @@ max_side = 16384
 abbrev pub channels : ℕ → ℕ
 channels t = cond (eqb t 0) 1 (cond (eqb t 2) 3 (cond (eqb t 3) 1 (cond (eqb t 4) 2 (cond (eqb t 6) 4 0))))
 
+abbrev pub depth_ok : ℕ → ℕ → Bool
+depth_ok ct d =
+    (eqb ct 0 && (eqb d 1 || eqb d 2 || eqb d 4 || eqb d 8 || eqb d 16))
+    || (eqb ct 3 && (eqb d 1 || eqb d 2 || eqb d 4 || eqb d 8))
+    || ((eqb ct 2 || eqb ct 4 || eqb ct 6) && (eqb d 8 || eqb d 16))
+
 -- 11.2.2 IHDR, which 5.6 puts first: 13 bytes at byte 8, the signature before it, its CRC right.
 -- Width and height (each at least 1; here at most max_side, and at most `lim` pixels in all), bit
 -- depth (here only 8), colour type (0, 2, 3, 4 or 6), compression method 0, filter method 0 and
--- interlace method 0 (Adam7 is not read here).
+-- interlace method 0 (Adam7 is not read here). Bit depths as table 11.1 allows them: 1, 2, 4, 8 or
+-- 16 for greyscale, 1, 2, 4 or 8 for indexed, 8 or 16 for the rest.
 abbrev pub header_ok : ℕ → List ℕ → Bool
 header_ok lim b =
     leb 33 (length b) && sig_ok b
     && eqb (be32 b 8) 13 && eqb (be32 b 12) IHDR && eqb (be32 b 29) (crc32 (piece b 12 17))
     && leb 1 (be32 b 16) && leb 1 (be32 b 20) && leb (be32 b 16) max_side && leb (be32 b 20) max_side
     && leb (be32 b 16 * be32 b 20) lim
-    && eqb (get_or b 24 0) 8 && not (eqb (channels (get_or b 25 0)) 0)
+    && depth_ok (get_or b 25 0) (get_or b 24 0)
     && eqb (get_or b 26 0) 0 && eqb (get_or b 27 0) 0 && eqb (get_or b 28 0) 0
 
 -- The state of the walk over the chunks after IHDR (the code's struct `Walk`): the next chunk's
@@ -129,9 +136,13 @@ chunk_step ct b w =
 abbrev pub chunks : ℕ → List ℕ → Option Walk
 chunks ct b = run (chunk_step ct b) (length b + 1) (walk 33 0 false [] [] [])
 
--- 7.2: bytes per complete pixel (bpp in 9.2, here one byte a sample), bytes per row.
-abbrev pub row_bytes : ℕ → ℕ → ℕ
-row_bytes w ct = w * channels ct
+-- 7.2: a row of w pixels of `channels ct` samples of d bits, padded to a whole byte; and bpp of
+-- 9.2, the bytes of a complete pixel, rounded up to 1.
+abbrev pub row_bytes : ℕ → ℕ → ℕ → ℕ
+row_bytes w ct d = (w * channels ct * d + 7) / 8
+
+abbrev pub pixel_bytes : ℕ → ℕ → ℕ
+pixel_bytes ct d = cond (leb 8 d) (channels ct * d / 8) 1
 
 -- 9.4: the Paeth predictor. With p = a + b - c, it picks a, b or c, whichever is nearest p,
 -- preferring a, then b. |p - a| = |b - c|, |p - b| = |a - c| and |p - c| = |a + b - 2c|.
@@ -185,30 +196,51 @@ unfilter bpp rb h raw = run (row_step bpp rb h raw) (h + 1) (rows 0 (replicate r
 abbrev pub be16 : List ℕ → ℕ → ℕ
 be16 d i = get_or d i 0 * 256 + get_or d (i + 1) 0
 
+-- 7.2: sample x of a row that starts at byte `start` of `o`: two bytes most significant first at
+-- depth 16, one byte at 8, and below 8 packed from the most significant bit of each byte.
+abbrev pub sample : ℕ → List ℕ → ℕ → ℕ → ℕ
+sample d o start x =
+    cond (eqb d 16) (get_or o (start + 2 * x) 0 * 256 + get_or o (start + 2 * x + 1) 0)
+    (cond (eqb d 8) (get_or o (start + x) 0)
+    (cond (eqb d 4) (get_or o (start + x / 2) 0 / 2 ^ (4 * (1 - x % 2)) % 16)
+    (cond (eqb d 2) (get_or o (start + x / 4) 0 / 2 ^ (2 * (3 - x % 4)) % 4)
+        (get_or o (start + x / 8) 0 / 2 ^ (7 - x % 8) % 2))))
+
+-- A sample as 8 bits: a 16-bit sample keeps its high byte; a sample of 1, 2 or 4 bits is scaled
+-- to 0 ... 255 (13.12: v · 255 / (2^d - 1), exact at these depths).
+abbrev pub to8 : ℕ → ℕ → ℕ
+to8 d v = cond (eqb d 16) (v / 256) (cond (eqb d 8) v (v * 255 / (2 ^ d - 1)))
+
 -- A pixel as a number 0xAARRGGBB.
 abbrev pub argb : ℕ → ℕ → ℕ → ℕ → ℕ
 argb a r g b = a * 16777216 + r * 65536 + g * 256 + b
 
--- Pixel i of the unfiltered rows `o`, by colour type (6.1, 11.3.2.1): greyscale and truecolour
--- are opaque unless they are the tRNS colour, which is transparent; an indexed pixel takes its
--- palette entry and its alpha from tRNS (255 past its end), and an index past the palette is an
--- error.
-abbrev pub pixel : ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → Option ℕ
-pixel ct pal tr trns o i =
+-- Pixel i (column i % w of row i / w; a row is rb bytes) of the unfiltered rows `o`, by colour
+-- type (6.1, 11.3.2.1): greyscale and truecolour are opaque unless their samples are the tRNS
+-- colour's (compared at full depth), which is transparent; an indexed pixel takes its palette
+-- entry and its alpha from tRNS (255 past its end), and an index past the palette is an error.
+abbrev pub pixel_at : ℕ → ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → ℕ → Option ℕ
+pixel_at ct d pal tr trns o start x =
     cond (eqb ct 0)
-        (Some (argb (cond (tr && eqb (be16 trns 0) (get_or o i 0)) 0 255) (get_or o i 0) (get_or o i 0) (get_or o i 0)))
+        (Some (argb (cond (tr && eqb (be16 trns 0) (sample d o start x)) 0 255)
+            (to8 d (sample d o start x)) (to8 d (sample d o start x)) (to8 d (sample d o start x))))
     (cond (eqb ct 2)
-        (Some (argb (cond (tr && eqb (be16 trns 0) (get_or o (3 * i) 0) && eqb (be16 trns 2) (get_or o (3 * i + 1) 0)
-                           && eqb (be16 trns 4) (get_or o (3 * i + 2) 0)) 0 255)
-            (get_or o (3 * i) 0) (get_or o (3 * i + 1) 0) (get_or o (3 * i + 2) 0)))
+        (Some (argb (cond (tr && eqb (be16 trns 0) (sample d o start (3 * x)) && eqb (be16 trns 2) (sample d o start (3 * x + 1))
+                           && eqb (be16 trns 4) (sample d o start (3 * x + 2))) 0 255)
+            (to8 d (sample d o start (3 * x))) (to8 d (sample d o start (3 * x + 1))) (to8 d (sample d o start (3 * x + 2)))))
     (cond (eqb ct 3)
-        (cond (ltb (3 * get_or o i 0) (length pal))
-            (Some (argb (get_or trns (get_or o i 0) 255) (get_or pal (3 * get_or o i 0) 0)
-                (get_or pal (3 * get_or o i 0 + 1) 0) (get_or pal (3 * get_or o i 0 + 2) 0)))
+        (cond (ltb (3 * sample d o start x) (length pal))
+            (Some (argb (get_or trns (sample d o start x) 255) (get_or pal (3 * sample d o start x) 0)
+                (get_or pal (3 * sample d o start x + 1) 0) (get_or pal (3 * sample d o start x + 2) 0)))
             None)
     (cond (eqb ct 4)
-        (Some (argb (get_or o (2 * i + 1) 0) (get_or o (2 * i) 0) (get_or o (2 * i) 0) (get_or o (2 * i) 0)))
-        (Some (argb (get_or o (4 * i + 3) 0) (get_or o (4 * i) 0) (get_or o (4 * i + 1) 0) (get_or o (4 * i + 2) 0))))))
+        (Some (argb (to8 d (sample d o start (2 * x + 1))) (to8 d (sample d o start (2 * x))) (to8 d (sample d o start (2 * x)))
+            (to8 d (sample d o start (2 * x)))))
+        (Some (argb (to8 d (sample d o start (4 * x + 3))) (to8 d (sample d o start (4 * x))) (to8 d (sample d o start (4 * x + 1)))
+            (to8 d (sample d o start (4 * x + 2))))))))
+
+abbrev pub pixel : ℕ → ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → Option ℕ
+pixel ct d w rb pal tr trns o i = pixel_at ct d pal tr trns o (i / w * rb) (i % w)
 
 -- The pixel state (the code's struct `Px`): the next pixel and the pixels so far.
 abbrev pub px : ℕ → List ℕ → Px
@@ -218,12 +250,12 @@ abbrev pub add_px : ℕ → List ℕ → Option ℕ → Option (Bool × Px)
 add_px i out None = None
 add_px i out (Some v) = Some (false, px (i + 1) (out ++ [ v ]))
 
-abbrev pub px_step : ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → Px → Option (Bool × Px)
-px_step ct pal tr trns o n s =
-    cond (eqb s.i n) (Some (true, s)) (add_px s.i s.out (pixel ct pal tr trns o s.i))
+abbrev pub px_step : ℕ → ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → Px → Option (Bool × Px)
+px_step ct d w rb pal tr trns o n s =
+    cond (eqb s.i n) (Some (true, s)) (add_px s.i s.out (pixel ct d w rb pal tr trns o s.i))
 
-abbrev pub pixels : ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → Option Px
-pixels ct pal tr trns o n = run (px_step ct pal tr trns o n) (n + 1) (px 0 [])
+abbrev pub pixels : ℕ → ℕ → ℕ → ℕ → List ℕ → Bool → List ℕ → List ℕ → ℕ → Option Px
+pixels ct d w rb pal tr trns o n = run (px_step ct d w rb pal tr trns o n) (n + 1) (px 0 [])
 
 -- The decoded image (the code's struct `Image`): width, height, and its pixels 0xAARRGGBB row
 -- after row.
@@ -234,27 +266,27 @@ abbrev pub image_of : ℕ → ℕ → Option Px → Option Image
 image_of w h None = None
 image_of w h (Some s) = Some (image w h s.out)
 
-abbrev pub from_rows : ℕ → ℕ → ℕ → Walk → Option Rows → Option Image
-from_rows ct w h k None = None
-from_rows ct w h k (Some r) = image_of w h (pixels ct k.pal k.tr k.trns r.out (w * h))
+abbrev pub from_rows : ℕ → ℕ → ℕ → ℕ → Walk → Option Rows → Option Image
+from_rows ct d w h k None = None
+from_rows ct d w h k (Some r) = image_of w h (pixels ct d w (row_bytes w ct d) k.pal k.tr k.trns r.out (w * h))
 
 -- 10: the IDAT data together are one zlib stream of exactly h · (1 + row bytes) bytes.
-abbrev pub from_data : ℕ → ℕ → ℕ → Walk → Option (List ℕ) → Option Image
-from_data ct w h k None = None
-from_data ct w h k (Some raw) =
-    cond (eqb (length raw) (h * (row_bytes w ct + 1)))
-        (from_rows ct w h k (unfilter (channels ct) (row_bytes w ct) h raw))
+abbrev pub from_data : ℕ → ℕ → ℕ → ℕ → Walk → Option (List ℕ) → Option Image
+from_data ct d w h k None = None
+from_data ct d w h k (Some raw) =
+    cond (eqb (length raw) (h * (row_bytes w ct d + 1)))
+        (from_rows ct d w h k (unfilter (pixel_bytes ct d) (row_bytes w ct d) h raw))
         None
 
-abbrev pub from_walk : ℕ → ℕ → ℕ → Option Walk → Option Image
-from_walk ct w h None = None
-from_walk ct w h (Some k) = from_data ct w h k (zlib (h * (row_bytes w ct + 1)) k.idat)
+abbrev pub from_walk : ℕ → ℕ → ℕ → ℕ → Option Walk → Option Image
+from_walk ct d w h None = None
+from_walk ct d w h (Some k) = from_data ct d w h k (zlib (h * (row_bytes w ct d + 1)) k.idat)
 
 -- The image of PNG file b, if it is well formed, of a kind read here, and of at most lim pixels.
 abbrev pub decode : ℕ → List ℕ → Option Image
 decode lim b =
     cond (header_ok lim b)
-        (from_walk (get_or b 25 0) (be32 b 16) (be32 b 20) (chunks (get_or b 25 0) b))
+        (from_walk (get_or b 25 0) (get_or b 24 0) (be32 b 16) (be32 b 20) (chunks (get_or b 25 0) b))
         None
 
 -- Compositing (12.2, 13.16): each channel of a pixel with alpha a over the background's channel g

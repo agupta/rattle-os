@@ -32,13 +32,33 @@ def filt(ft, row, prev, bpp):
     return out
 
 
-def raw_data(w, h, ct, samples, filters):
-    bpp = CHANNELS[ct]
-    rb = w * bpp
+def pack(row, depth):
+    """One row of samples as bytes (7.2): 16-bit samples most significant byte first; samples
+    below 8 bits packed from the most significant bit, the last byte padded with zeros."""
+    if depth == 16:
+        return [b for v in row for b in (v >> 8, v & 255)]
+    if depth == 8:
+        return list(row)
+    out, acc, n = [], 0, 0
+    for v in row:
+        acc = acc << depth | v
+        n += depth
+        if n == 8:
+            out.append(acc); acc, n = 0, 0
+    if n:
+        out.append(acc << (8 - n))
+    return out
+
+
+def raw_data(w, h, ct, samples, filters, depth=8):
+    c = CHANNELS[ct]
+    bpp = max(1, c * depth // 8)
+    rb = (w * c * depth + 7) // 8
     prev = [0] * rb
     out = bytearray()
     for y in range(h):
-        row = samples[y * rb:(y + 1) * rb]
+        row = pack(samples[y * w * c:(y + 1) * w * c], depth)
+        assert len(row) == rb
         ft = filters[y % len(filters)]
         out.append(ft)
         out += bytes(filt(ft, row, prev, bpp))
@@ -49,7 +69,7 @@ def raw_data(w, h, ct, samples, filters):
 def make(w, h, ct, samples, filters=(0,), plte=None, trns=None, idat_parts=1, extra=(), level=6,
          depth=8, interlace=0):
     ihdr = struct.pack('>IIBBBBB', w, h, depth, ct, 0, 0, interlace)
-    z = zlib.compress(raw_data(w, h, ct, samples, filters), level)
+    z = zlib.compress(raw_data(w, h, ct, samples, filters, depth), level)
     out = SIG + chunk(b'IHDR', ihdr)
     for t, d in extra:
         out += chunk(t, d)
@@ -64,17 +84,25 @@ def make(w, h, ct, samples, filters=(0,), plte=None, trns=None, idat_parts=1, ex
     return out + chunk(b'IEND', b'')
 
 
-def expect(w, h, ct, samples, plte=None, trns=None):
+def to8(v, depth):
+    """A sample as 8 bits: the high byte of 16; 1, 2 and 4 bits scaled to 0 ... 255 (13.12)."""
+    if depth == 16:
+        return v >> 8
+    return v * 255 // ((1 << depth) - 1)
+
+
+def expect(w, h, ct, samples, plte=None, trns=None, depth=8):
     """The pixels 0xAARRGGBB the specification gives (11.3.2.1 for tRNS)."""
     c = CHANNELS[ct]
     px = []
     for i in range(w * h):
-        s = samples[i * c:(i + 1) * c]
+        raw = samples[i * c:(i + 1) * c]
+        s = raw if ct == 3 else [to8(v, depth) for v in raw]
         if ct == 0:
-            a = 0 if trns is not None and struct.unpack('>H', trns)[0] == s[0] else 255
+            a = 0 if trns is not None and struct.unpack('>H', trns)[0] == raw[0] else 255
             r = g = b = s[0]
         elif ct == 2:
-            a = 0 if trns is not None and list(struct.unpack('>HHH', trns)) == list(s) else 255
+            a = 0 if trns is not None and list(struct.unpack('>HHH', trns)) == list(raw) else 255
             r, g, b = s
         elif ct == 3:
             r, g, b = plte[3 * s[0]:3 * s[0] + 3]
