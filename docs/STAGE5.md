@@ -713,3 +713,41 @@ Pages are shown as ASCII with one style per line kind. Real pages need more.
 - You own `image`, `imagelib`, `store`, `names`. `desktop`/`edit` only where a signature
   forces it. Existing disk format may change if the tests' host-side readers
   (`tests/imagelog.py`, `system/edit/demo/session.py disk`) change with it.
+
+# Stage 5, wave 12 interfaces
+
+## gz: compressed responses (crates `system/fetch`, `system/wire`, branch `gz`)
+
+- Requests carry `Accept-Encoding: gzip, deflate` (the request spec and `InputOk` Write clause
+  restated with the header, as was done for User-Agent). Responses with `Content-Encoding:
+  gzip` or `deflate` (zlib-wrapped per RFC 9110; raw DEFLATE accepted as the common deviation:
+  say so) are decoded with `//flate` under the fetch's body limit (the limit applies to the
+  decoded size, proved from flate's `limited` clause; the encoded size stays bounded as now).
+- Theorems restated: where fetch says the page bytes are the body the parser found
+  (`received ≡ D ++ E`, `parse_http D ≡ Ok …`), the result is now `decode_body encoding body`,
+  with `decode_body identity b ≡ b`; a body that fails to decode is an error
+  (`Error::BadEncoding`), never shown raw. `Secure`/`SecureDone` unchanged in meaning.
+- Unknown codings (`br`, `zstd`) → error (we do not ask for them).
+- Tests: unit vectors; `tests/fetch.py`, `tests/https.py`, `tests/web.py` host servers gain a
+  gzip-served page; expected request bytes updated for the new header.
+- You own `fetch`, `wire`; `nav` only for the new error's match arm.
+
+## jpeg: the web's photographs (crate `system/jpeg`, branch `jpeg`)
+
+- Pure, `#![total]`, depends on `//gfx`: baseline sequential JPEG (ITU T.81: SOF0, 8-bit,
+  Huffman, 1 or 3 components, sampling factors 1 or 2, restart intervals, JFIF/Adobe markers
+  for colour space, EXIF skipped), then progressive (SOF2) if time allows. Output like
+  `png::Image` (0xAARRGGBB pixels, alpha 255) with the same size-limit discipline.
+- Spec: marker/segment grammar; Huffman tables per Annex C; entropy decoding of DC/AC
+  coefficients (Annex F) with byte stuffing; dequantisation; zig-zag; an integer IDCT fixed by
+  the spec (state it as a function, e.g. the exact fixed-point algorithm, since T.81 only
+  bounds IDCT accuracy), level shift, upsampling (replication at first), YCbCr→RGB in fixed
+  point. Proved: `decode b lim ≡ specs.decode b lim` with the spec decoder-independent where
+  the standard is (Huffman code construction, coefficient decoding), total, no out-of-bounds,
+  sizes bounded. Tested: images written by the host (Pillow, several qualities, subsamplings,
+  grey, restart markers) within a stated per-pixel tolerance of Pillow's decode, and exact
+  against a Python transliteration of the spec; truncated and corrupted files refused or
+  decoded without panic.
+- A demo binary showing a JPEG from a disk on `/fb` with a QEMU screendump test (model: the
+  Python transliteration), like `png/demo`.
+- New crate only; additions elsewhere limited to your test's lines in `tests/all.sh`/`Makefile`.
