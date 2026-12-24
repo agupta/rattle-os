@@ -880,3 +880,35 @@ From `image` on the display:
   `elem-get : get_elem? l i ≡ Some x → get_or l i 0 ≡ x` (by `cc` with `get_elem?-eq-get_or` and
   `at_bound`) turns it into the form specs use; flate exports it as
   `Rattle.flate.specs.Lemmas.Huffman.elem-get`.
+
+## From jpeg (wave 12: baseline JPEG, Huffman by Annex C, integer IDCT)
+
+- **Checked reads make bounds disappear:** `at(b, i)` (`i < len ? b[i] : 0`, ensures `≡ get_or b i
+  0`) and `at2(b, a, c)` (the sum `a + c` taken in `u128`) let a decoder read headers at any offset
+  with no requirement on the offset; the spec reads with `get_or … 0` likewise. A `bit(d, p)` that
+  gives 0 past the end did the same for the entropy decoder (no `e ≤ 8 · length d` premise to carry).
+- **Signed fixed point is free:** `i32`/`i64` arithmetic appears as ℤ (`+ℤ`, `*ℤ`, `>>` as
+  `floor_div x (2^n)`); with a spec `Bound m x = (neg_ℤ (pos m) ≤ℤ x) × (x ≤ℤ pos m)` on inputs and
+  outputs of each small function (a butterfly, a descale), the default tactic proved every
+  overflow and equality of the IDCT and the colour conversion. Mutation checks on constants can
+  produce *equivalent* mutants (91881 → 91880 gives the same `>> 16` on the whole input range,
+  and the build rightly passes): mutate by more.
+- **Bounded products without hand proofs:** `fn mul16(a, c) requires { a ≤ 65536 } requires
+  { c ≤ 65536 } ensures value { result ≡ a * c } ensures small { result ≤ 2^32 }` (and a `div`
+  with `ensures small { result ≤ a }`) proved by the tactic; calling them turns every later
+  overflow goal of sums of products into a linear one. Likewise a 3-way `if c == 0 { x[0] } else
+  if c == 1 { x[1] } else { x[2] }` helper gives facts about `get_or x c 0` for a variable `c < 3`
+  from facts about entries 0, 1, 2 (a ghost invariant over literal indices).
+- **Ghost invariants on a decoder's geometry struct** (`Frame`: sampling factors 1 or 2, MCU
+  counts ≤ 2048, blocks per MCU ≤ 12) were proved at the struct literal by the tactic once the
+  values came from helpers with bound clauses (`prod`, `mcu_count` by cases `m == 1`/else, `max3`
+  with an implication clause), and then bound every index in every function taking `&Frame`.
+- **Destructuring a struct with a `get_elem?` read inside a long function** gives one
+  `element-…` fact per read joined over `if` branches; a function with many such reads in
+  branches (`frame_of`) failed on `returns` until each read was moved into a helper with an
+  `ensures { result ≡ get_or … }`.
+- **Annex C as the spec, puff as the code:** specify the Huffman decoder by HUFFSIZE/HUFFCODE
+  (C.1, C.2) and "the first index whose size and code match", and prove once (`find-all`, by
+  induction over the lengths, with `size-at`/`code-at` from `get_or-append(_right)` and the
+  `sizes_upto`/`codes_upto` growth lemmas) that the search finds exactly `first_code l + j`,
+  `j < BITS[l]`; the decoder's loop invariant is then flate's (`decode-hit`/`decode-miss`).
