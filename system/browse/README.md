@@ -163,6 +163,11 @@ Wave 9 (relayout) mutation checks, each built and failing, then restored:
 - the column clamp raised to 127 in both `specs.clamp_columns` and the code: the `bounds`
   invariant fails in `new_at` and `resize_apply`.
 
+Wave 11 (UTF-8): the selected line is drawn with `chars_px`/`draw_chars` (its prefix and text are
+code points now); `line_bytes` is restated as `utf8_encode` of the line (was the bytes themselves),
+and `line_chars` added. Mutation checks: the mark row drawn 8 pixels right (`draw_mark` fails);
+`line_chars` copying the text where the prefix goes (its value fails).
+
 Restated in wave 9 (strengthened, or the same at 126 × 44): `loaded` and `arrived` now say
 `fresh_in self.old` (equal to the old `fresh` when the browser is 126 × 44, as `new` makes it);
 `back` says `fit self.old.columns self.old.rows p` (equal to `p` when `p` has the browser's size,

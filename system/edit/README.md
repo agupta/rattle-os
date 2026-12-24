@@ -88,6 +88,13 @@ marking the text modified; `step` not scrolling horizontally; and the spec `type
 cursor at `i + 1` (breaks `typed-ok`: inserting before a stray continuation byte would leave the
 cursor inside a character).
 
+Wave 11 (characters) mutation checks, each failing, then restored: `count_starts` counting
+continuation bytes; `at_char` one past the start; `chars_of` forgetting the last character; cells
+drawn a pixel right; the spec `at_char` stepping 2 over a continuation (`at_char-le` fails).
+Restated in wave 11, with the reason (columns were bytes): `go_up`, `go_down`, `scroll`,
+`in_view`, `cell`, `cells_px`, `cursor_px` now count characters (`ccol_of`, `at_char`, `cchars`).
+No theorem dropped.
+
 ## Tested only
 
 `src/tests.rt`: moving over a two-byte character and across lines, backspace over it; Up and Down

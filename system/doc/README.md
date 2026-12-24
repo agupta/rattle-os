@@ -115,6 +115,14 @@ short, and a `flush` that adds an empty paragraph (`parse-normal`). Wave 9: `blo
 stepping its line index by 2 (its loop invariant fails), and `StartsBlock` asking for a line after
 a non-gap line (lemma `block_start-starts` fails).
 
+Wave 11 (layout in code points) mutation checks, each failing, then restored: the spec's paragraph
+source not decoded (the `Blocks` proof fails: the code decodes, so the theorem is tied to
+`utf8_decode`); a list item wrapped one column narrower only (`fits` fails); the view's characters
+drawn 8 pixels right (`draw`'s pixels fail). Restated in wave 11, with the reason (text is UTF-8):
+`source` and `segs` take each text through `utf8_decode`; `Line.prefix`/`text` are code points;
+`band_px` uses `chars_px` (was `text_px` over bytes). The theorems themselves (`fits`, `blocks`,
+`draw`) are unchanged in form.
+
 ## What is only tested
 
 - `src/tests.rt` (8 tests, `tools/rbuild test //doc:all`): each kind of line, odd lines, print and

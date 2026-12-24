@@ -126,6 +126,16 @@ a space (`c + 1 < len`): its loop proof fails.
   quotes, bullet, ellipsis, …), U+20AC, U+2122, U+2190..U+2195 (arrows), U+2500..U+259F (box
   drawing, block elements); 24 code points of these ranges that no source font has show the box.
 
+Wave 11 mutation checks (each built with `tools/rbuild run //gfx:gfx.dev -- --only …`, which
+failed, then restored): the range after 0xF4 widened to 0x80..0x90 in code, spec and invariant
+(`scalar` fails: U+110000 reachable); the range after 0xED widened to 0x80..0xA0 likewise
+(`scalar` fails: surrogates reachable); the continuation step adding `b - 127` in code and spec
+(`valid` fails); the code alone accepting 0xA0 after 0xED (`value` fails); `encode` without the
+`% 8` (`encode`'s value fails); `glyph_index` stepping by 2 (its loop invariant fails);
+`char_pixel` reading the glyph's bits mirrored (`char_pixel`'s value fails). Not covered by a
+theorem: that overlong forms are rejected (it is in the definition of `utf8_decode`, and tested);
+no stated theorem rules out a decoder (code and spec together) that accepts 3-byte overlongs.
+
 ## What is only tested
 
 - `src/tests.rt` (19 tests; wave 11 adds UTF-8 decoding of valid text (every row end of RFC
