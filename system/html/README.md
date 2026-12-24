@@ -2,8 +2,9 @@
 
 A reader's view of web pages. `html` turns the bytes of a page into a `doc::Document`: headings,
 paragraphs, list items, preformatted text, link lines, inline styles and links, and block elements
-(quotes, numbered and nested lists, definition lists, tables as rows, rules, images as their alt
-text). It is not a browser engine. It has no CSS, no scripts, no image loading and no forms. A pure crate with no `unsafe` and no axioms, `#![total]`.
+(quotes, numbered and nested lists, definition lists, tables as rows, rules, images as doc's image
+blocks). It is not a browser engine. It has no CSS, no scripts and no forms; it loads no image
+itself (the browser does, from doc's image blocks). A pure crate with no `unsafe` and no axioms, `#![total]`.
 
 ## API
 
@@ -11,7 +12,7 @@ text). It is not a browser engine. It has no CSS, no scripts, no image loading a
 pub fn tokenize(bytes: &[u8]) -> Vec<Token>      // ensures result ≡ specs.tokenize bytes
 pub fn decode(text: &[u8]) -> Vec<u8>            // character references; ≡ specs.decode
 pub fn ascii(text: &[u8]) -> Vec<u8>             // UTF-8 to ASCII; ≡ specs.ascii
-pub fn to_document(toks: &[Token], base: &[u8]) -> Document   // value, normal, links, text, targets, order
+pub fn to_document(toks: &[Token], base: &[u8]) -> Document   // value, normal, links, text, targets, order, images
 pub fn page(html: &[u8], base: &[u8]) -> Document             // to_document(&tokenize(html), base)
 pub fn title(toks: &[Token]) -> Vec<u8>                       // ≡ specs.title_of toks
 pub fn page_title(html: &[u8]) -> Vec<u8>                     // title(&tokenize(html))
@@ -58,7 +59,8 @@ other character, and any malformed or cut-off sequence, becomes `?`.
 - Every other block tag (`p`, `div`, `table`, `td`, `tr`, `blockquote`, `dl`, `section`, … 46
   names in `is_break`) starts a new paragraph. `<br>` starts a new line of the paragraph.
 - Outside `pre`, white space collapses to single spaces. A paragraph line that would read back as
-  another kind of doc line (`` ``` ``, `# `, `## `, `- `, `=> `) gets a leading space.
+  another kind of doc line (`` ``` ``, `# `, `## `, `- `, `=> `, and since wave 14 `!> `) gets a
+  leading space.
 - The page's own bytes that doc reads as mark-up (`\`, `*`, `_`, `` ` ``, `[`, `]`) get a `\` in
   front in heading, item and paragraph text (`render`), so the page's text shows as itself.
   Preformatted text and link-line labels hold no mark-up and are not escaped.
@@ -98,14 +100,21 @@ other character, and any malformed or cut-off sequence, becomes `?`.
   - Tables: `tr` starts a new block (one line per row; its start and end tags end the block);
     `td`, `th` do not: a cell after the row's first is preceded by ` | `; `th` is bold until
     `</th>` (or the block's end). `table`, `caption`, `thead`, `tbody`, `tfoot` end the block.
-  - `img`: if its `alt` has a byte other than white space, the text `[image: ALT]` where it
-    stands (inline; inside a link it is the link's text). Its `src` is not loaded and is no link.
+  - `img` (wave 14): with a `src` attribute (the first one), where text is shown (not in
+    `head`, unless in `title`), a new block and then doc's image block `!> TARGET ALT`: the
+    target is `link_target base src` (as a link's: resolved, percent-encoded, no space), the alt
+    text its first `alt` collapsed (none if missing). So an image ends the paragraph (or item,
+    heading, quote line, `pre`) it stands in, and the text after it starts a new paragraph (its
+    styles ended, an open link's span opened again; a list item's or `dd`'s lead is not
+    repeated, a quote's is). An `img` without `src`, if its `alt` has a byte other than white
+    space, is the text `[image: ALT]` where it stands, as before.
 - `title`: `title(toks)` is the text of the first `title` element, white space collapsed (empty if
   none). The document still shows it as its first heading, as before.
 
 ### Dropped
 
-CSS and `style` attributes; scripts; image loading (`img` shows only its alt text); table layout
+CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,
+`picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
 `type`, `li`'s `value`; forms and their controls (any text inside them shows as text); `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
@@ -131,7 +140,15 @@ The build checks all of this (`tools/rbuild build //html/...`).
   - `links`: `Each (LinkFrom base toks) result`: every `Link t _` block has `t ≡ link_target
     base h` for some `h` with `HrefIn h toks`, the value of the first `href` of an `a` start tag
     in the tokens. Lemma `document-links`, `lemmas/Links.antt`. Kept unchanged in wave 13 (nav
-    uses it); it speaks of link lines only, and `targets` covers the spans.
+    uses it); it speaks of link lines only, and `targets` covers the spans. The clause is word
+    for word the same in wave 14; `LinkFrom` gained its case for doc's new `Image t _` block (a
+    block that did not exist before, so no earlier meaning changed): `t ≡ link_target base h`
+    with `SrcIn h toks`, `h` the first `src` of an `img` start tag.
+  - `images` (wave 14): `Each (SrcOf base toks) (images result)`: every image of the document
+    (doc's `images`, in order) is `link_target base h` for the first `src` `h` of an `<img>`
+    start tag of the page (same shape as `targets`). Lemma `document-images` (from
+    `document-links` by `images-from`); the builder's step is `img-add` (`lemmas/Blocks.antt`):
+    an image block added between blocks keeps the whole invariant `Inv`.
   - `targets` (wave 13): `Each (HrefOf base toks) (links result)`. `links` is doc's own list of
     the document's links, in the order doc numbers them: the spans of text blocks as doc's
     inline machine reads them, and link lines. Every one is `link_target base h` for an href
@@ -166,6 +183,10 @@ The build checks all of this (`tools/rbuild build //html/...`).
     block of the new tags; and text and tags inside `template`/`noscript` add nothing. The
     reason: the document now has words the page's text does not have, and the theorem says
     which.
+    **Restated in wave 14** (statement unchanged; `visible` changed): for an `img` with a `src`
+    where text is shown, `vimg_src` adds a space, the `alt` value and a space (the image block's
+    words, `doc_words (Image _ x) = hwords x`, are its alt text's); `img_label` is added only for
+    an `img` without `src`.
 
   All five are proved, since part 4, by `lemmas/Blocks.antt`: one invariant `Inv base d p v`
   (the tokens `d` read so far; `AllOk`: links, `Good`, spans and targets; `TextOk` against the
@@ -203,7 +224,9 @@ The build checks all of this (`tools/rbuild build //html/...`).
   body (with a link across them), nested quotes with styles, links and a rule, `ol` with
   `start` (valid, invalid, 0), lists nested three deep, a stray `li`, `dl`, a table with a
   caption, `th`, empty and blank cells and a link, a quoted list and table, images with and
-  without alt text and inside a link).
+  without alt text and inside a link; and `images.html` (wave 14): images with and without `src`
+  and `alt`, in `head`, a heading, a paragraph, bold text, a list item, a quote, a link, `pre` and
+  a `template`, an empty and an absolute `src`, and a text line starting `!> `).
   The test checks that `doc::print(&page(…))` equals the output of `model/model.py`, an
   independent model on Python's `html.parser` and `urljoin`. `model/gen_tests.py` regenerates
   `src/pages.rt`.

@@ -88,7 +88,7 @@ def join(ws):
 
 
 def guard(line):
-    if line.startswith((b"```", b"# ", b"## ", b"- ", b"=> ")):
+    if line.startswith((b"```", b"# ", b"## ", b"- ", b"=> ", b"!> ")):
         return b" " + line
     return line
 
@@ -309,7 +309,14 @@ class Model(HTMLParser):
             self.cell = False
         elif tag == "img":
             alts = [v for (k, v) in attrs if k == "alt"]
-            if alts:
+            srcs = [v for (k, v) in attrs if k == "src"]
+            if srcs:
+                # An image with an address (wave 14): a block of its own, after a block boundary.
+                if not self.head or self.title:
+                    self.block()
+                    a = (alts[0] or "").encode("utf-8", "surrogateescape") if alts else b""
+                    self.blocks.append(("img", link_target(self.base, srcs[0] or ""), b" ".join(words(a))))
+            elif alts:
                 a = (alts[0] or "").encode("utf-8", "surrogateescape")
                 if any(c not in WS for c in a):
                     self.text(b"[image: " + a + b"]")
@@ -430,6 +437,8 @@ def render(blocks):
             out += b"".join(l + b"\n" for l in b[1]) + b"\n"
         elif b[0] == "pre":
             out += b"```\n" + b"".join(l + b"\n" for l in b[1]) + b"```\n\n"
+        elif b[0] == "img":
+            out += b"!> " + b[1] + (b" " + b[2] if b[2] else b"") + b"\n\n"
         else:
             out += b"=> " + b[1] + (b" " + b[2] if b[2] else b"") + b"\n\n"
     return out
