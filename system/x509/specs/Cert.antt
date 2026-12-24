@@ -20,7 +20,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.x509.types use Tlv, RsaKey, Extensions, Certificate
 from Rattle.x509.specs.Der use
     byte, tlv, tagged, expect, next, contents, whole, slice, is_true, int_ok, positive, magnitude,
-    oid_ok, octets_ok, bits, time
+    oid_ok, octets_ok, bits, time, time_lax
 from Rattle.x509.specs.Bytes use same
 
 -- ---- AlgorithmIdentifier (4.1.1.2)
@@ -71,19 +71,23 @@ version_ok b v =
 --   Time ::= CHOICE {
 --        utcTime        UTCTime,
 --        generalTime    GeneralizedTime }
-abbrev pub validity : List ℕ → Tlv → Option (ℕ × ℕ)
-validity b v =
+-- `lax` (anchors only): GeneralizedTime for any year (`time_lax`).
+abbrev pub cert_time : Bool → List ℕ → Tlv → Option ℕ
+cert_time lax b t = cond lax (time_lax b t) (time b t)
+
+abbrev pub validity : Bool → List ℕ → Tlv → Option (ℕ × ℕ)
+validity lax b v =
     elim (tlv b v.start (next v)) [
       | None ↦ None
       | Some x ↦
-        elim (time b x) [
+        elim (cert_time lax b x) [
           | None ↦ None
           | Some nb ↦
             elim (tlv b (next x) (next v)) [
               | None ↦ None
               | Some y ↦
                 cond (not (eqb (next y) (next v))) None
-                (elim (time b y) [
+                (elim (cert_time lax b y) [
                   | None ↦ None
                   | Some na ↦ Some (nb, na)
                 ])
@@ -199,8 +203,23 @@ basic b v st =
 abbrev pub ku_last : ℕ → ℕ → Bool
 ku_last u x = leb u 7 && eqb (x % 2 ^ u) 0 && eqb (x / 2 ^ u % 2) 1
 
-abbrev pub ku_bits : List ℕ → Tlv → Option ℕ
-ku_bits b k =
+-- `lax` (anchors only): the BER form is accepted too, that is trailing zero bits may remain
+-- (X.690 11.2.2 is a DER rule): the unused bits must still be zero, the value is the first two
+-- octets as written, and a list with no bit set is not refused.
+abbrev pub ku_last_lax : ℕ → ℕ → Bool
+ku_last_lax u x = leb u 7 && eqb (x % 2 ^ u) 0
+
+abbrev pub ku_bits_lax : List ℕ → Tlv → Option ℕ
+ku_bits_lax b k =
+    cond (eqb k.len 2)
+        (cond (ku_last_lax (byte b k.start) (byte b (k.start + 1))) (Some (byte b (k.start + 1) * 256)) None)
+    (cond (eqb k.len 3)
+        (cond (ku_last_lax (byte b k.start) (byte b (k.start + 2)))
+            (Some (byte b (k.start + 1) * 256 + byte b (k.start + 2))) None)
+    None)
+
+abbrev pub ku_bits_der : List ℕ → Tlv → Option ℕ
+ku_bits_der b k =
     cond (eqb k.len 2)
         (cond (ku_last (byte b k.start) (byte b (k.start + 1))) (Some (byte b (k.start + 1) * 256)) None)
     (cond (eqb k.len 3)
@@ -208,13 +227,16 @@ ku_bits b k =
             (Some (byte b (k.start + 1) * 256 + 128)) None)
     None)
 
-abbrev pub key_usage : List ℕ → Tlv → Extensions → Option Extensions
-key_usage b v st =
+abbrev pub ku_bits : Bool → List ℕ → Tlv → Option ℕ
+ku_bits lax b k = cond lax (ku_bits_lax b k) (ku_bits_der b k)
+
+abbrev pub key_usage : Bool → List ℕ → Tlv → Extensions → Option Extensions
+key_usage lax b v st =
     elim (expect b v.start (next v) 3) [
       | None ↦ None
       | Some k ↦
         cond (not (eqb (next k) (next v))) None
-        (elim (ku_bits b k) [
+        (elim (ku_bits lax b k) [
           | None ↦ None
           | Some u ↦ Some (record st { seen_ku = true; key_usage = Some u })
         ])
@@ -261,20 +283,20 @@ alt_name b v st =
     ]
 
 -- What one extension, with identifier contents `oid` and value `v`, does.
-abbrev pub ext_known : List ℕ → List ℕ → Bool → Tlv → Extensions → Option Extensions
-ext_known b oid crit v st =
+abbrev pub ext_known : Bool → List ℕ → List ℕ → Bool → Tlv → Extensions → Option Extensions
+ext_known lax b oid crit v st =
     cond (same oid ID_BASIC) (cond st.seen_bc None (basic b v st))
-    (cond (same oid ID_KEY_USAGE) (cond st.seen_ku None (key_usage b v st))
+    (cond (same oid ID_KEY_USAGE) (cond st.seen_ku None (key_usage lax b v st))
     (cond (same oid ID_ALT_NAME) (cond st.seen_san None (alt_name b v st))
     (Some (cond crit (record st { unknown_critical = true }) st))))
 
-abbrev pub ext_value : List ℕ → Tlv → Tlv → Bool → Tlv → Extensions → Option Extensions
-ext_value b e id crit v st =
-    cond (not (eqb (next v) (next e))) None (ext_known b (contents b id) crit v st)
+abbrev pub ext_value : Bool → List ℕ → Tlv → Tlv → Bool → Tlv → Extensions → Option Extensions
+ext_value lax b e id crit v st =
+    cond (not (eqb (next v) (next e))) None (ext_known lax b (contents b id) crit v st)
 
 -- One Extension SEQUENCE `e`.
-abbrev pub extension : List ℕ → Tlv → Extensions → Option Extensions
-extension b e st =
+abbrev pub extension : Bool → List ℕ → Tlv → Extensions → Option Extensions
+extension lax b e st =
     elim (expect b e.start (next e) 6) [
       | None ↦ None
       | Some id ↦
@@ -286,31 +308,31 @@ extension b e st =
                 (cond (not (is_true b t)) None
                     (elim (expect b (next t) (next e) 4) [
                       | None ↦ None
-                      | Some v ↦ ext_value b e id true v st
+                      | Some v ↦ ext_value lax b e id true v st
                     ]))
-                (cond (eqb t.tag 4) (ext_value b e id false t st) None)
+                (cond (eqb t.tag 4) (ext_value lax b e id false t st) None)
         ])
     ]
 
 -- The extensions from `at` to `lim`, applied to `st` in order (fuel as for `names`).
-abbrev pub ext_list : List ℕ → ℕ → ℕ → ℕ → Extensions → Option Extensions
-ext_list b zero at lim st = None
-ext_list b (suc f) at lim st =
+abbrev pub ext_list : Bool → List ℕ → ℕ → ℕ → ℕ → Extensions → Option Extensions
+ext_list lax b zero at lim st = None
+ext_list lax b (suc f) at lim st =
     cond (leb lim at) (Some st)
     (elim (expect b at lim 48) [
       | None ↦ None
       | Some e ↦
-        elim (extension b e st) [
+        elim (extension lax b e st) [
           | None ↦ None
-          | Some s ↦ ext_list b f (next e) lim s
+          | Some s ↦ ext_list lax b f (next e) lim s
         ]
     ])
 
 --   extensions      [3]  EXPLICIT Extensions OPTIONAL
 -- the last field of the TBSCertificate, from `at` to its end `lim`. The unique identifiers
 -- issuerUniqueID [1] and subjectUniqueID [2], which may come before it, are refused.
-abbrev pub extensions : List ℕ → ℕ → ℕ → Option Extensions
-extensions b at lim =
+abbrev pub extensions : Bool → List ℕ → ℕ → ℕ → Option Extensions
+extensions lax b at lim =
     cond (eqb at lim) (Some no_extensions)
     (elim (expect b at lim 163) [
       | None ↦ None
@@ -320,7 +342,7 @@ extensions b at lim =
           | None ↦ None
           | Some s ↦
             cond (not (eqb (next s) (next x) && leb 1 s.len)) None
-                (ext_list b s.len s.start (next s) no_extensions)
+                (ext_list lax b s.len s.start (next s) no_extensions)
         ])
     ])
 
@@ -362,8 +384,8 @@ cert_of b t a s n iss su vt ka kb r x = record {
   ext = x;
 }
 
-abbrev pub subject_key : List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Tlv → (ℕ × ℕ) → Tlv → Option Certificate
-subject_key b t a s n iss su vt pk =
+abbrev pub subject_key : Bool → List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Tlv → (ℕ × ℕ) → Tlv → Option Certificate
+subject_key lax b t a s n iss su vt pk =
     elim (alg_id b pk.start (next pk)) [
       | None ↦ None
       | Some ka ↦
@@ -374,7 +396,7 @@ subject_key b t a s n iss su vt pk =
             (elim (key_rsa b ka kb) [
               | None ↦ None
               | Some r ↦
-                elim (extensions b (next pk) (next t)) [
+                elim (extensions lax b (next pk) (next t)) [
                   | None ↦ None
                   | Some x ↦ Some (cert_of b t a s n iss su vt ka kb r x)
                 ]
@@ -382,15 +404,15 @@ subject_key b t a s n iss su vt pk =
         ]
     ]
 
-abbrev pub names_and_key : List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Option Certificate
-names_and_key b t a s n ia =
+abbrev pub names_and_key : Bool → List ℕ → Tlv → Tlv → Tlv → Tlv → Tlv → Option Certificate
+names_and_key lax b t a s n ia =
     elim (expect b (next ia) (next t) 48) [
       | None ↦ None
       | Some iss ↦
         elim (expect b (next iss) (next t) 48) [
           | None ↦ None
           | Some va ↦
-            elim (validity b va) [
+            elim (validity lax b va) [
               | None ↦ None
               | Some vt ↦
                 elim (expect b (next va) (next t) 48) [
@@ -398,15 +420,21 @@ names_and_key b t a s n ia =
                   | Some su ↦
                     elim (expect b (next su) (next t) 48) [
                       | None ↦ None
-                      | Some pk ↦ subject_key b t a s n iss su vt pk
+                      | Some pk ↦ subject_key lax b t a s n iss su vt pk
                     ]
                 ]
             ]
         ]
     ]
 
-abbrev pub tbs_fields : List ℕ → Tlv → Tlv → Tlv → Option Certificate
-tbs_fields b t a s =
+-- 4.1.2.2: the serial number is a positive INTEGER of at most 20 octets. `lax` (anchors only):
+-- zero is accepted too (the note of 4.1.2.2: "Certificate users SHOULD be prepared to gracefully
+-- handle such certificates"); it must still be minimal, not negative, and at most 20 octets.
+abbrev pub serial_ok : Bool → List ℕ → Tlv → Bool
+serial_ok lax b n = cond lax (int_ok b n && ltb (byte b n.start) 128 && leb n.len 20) (positive b n && leb n.len 20)
+
+abbrev pub tbs_fields : Bool → List ℕ → Tlv → Tlv → Tlv → Option Certificate
+tbs_fields lax b t a s =
     elim (expect b t.start (next t) 160) [
       | None ↦ None
       | Some v ↦
@@ -414,11 +442,11 @@ tbs_fields b t a s =
         (elim (expect b (next v) (next t) 2) [
           | None ↦ None
           | Some n ↦
-            cond (not (positive b n && leb n.len 20)) None
+            cond (not (serial_ok lax b n)) None
             (elim (alg_id b (next n) (next t)) [
               | None ↦ None
               | Some ia ↦
-                cond (not (same (whole b ia) (whole b a))) None (names_and_key b t a s n ia)
+                cond (not (same (whole b ia) (whole b a))) None (names_and_key lax b t a s n ia)
             ])
         ])
     ]
@@ -429,9 +457,12 @@ tbs_fields b t a s =
 --        signatureValue       BIT STRING  }
 --
 -- The Certificate must be the whole input: no bytes after it. The signature BIT STRING must have
--- no unused bits.
-abbrev pub parse_certificate : List ℕ → Option Certificate
-parse_certificate b =
+-- no unused bits. `lax` is false for every certificate a peer sends (`parse_certificate`), and
+-- true only for trust anchors (`parse_anchor`); it relaxes exactly three rules, each in one
+-- place: `serial_ok` (serial number 0), `cert_time` (GeneralizedTime before 2050) and `ku_bits`
+-- (a KeyUsage in BER form with trailing zero bits).
+abbrev pub parse_cert : Bool → List ℕ → Option Certificate
+parse_cert lax b =
     elim (expect b 0 (length b) 48) [
       | None ↦ None
       | Some c ↦
@@ -445,8 +476,17 @@ parse_certificate b =
                 elim (expect b (next a) (next c) 3) [
                   | None ↦ None
                   | Some s ↦
-                    cond (not (eqb (next s) (next c) && octets_ok b s)) None (tbs_fields b t a s)
+                    cond (not (eqb (next s) (next c) && octets_ok b s)) None (tbs_fields lax b t a s)
                 ]
             ]
         ])
     ]
+
+-- A certificate a peer sends (leaf or intermediate): every rule above, strictly.
+abbrev pub parse_certificate : List ℕ → Option Certificate
+parse_certificate b = parse_cert false b
+
+-- A trust anchor (RFC 5280 6.1.1 (d): the anchor's name, key and parameters are inputs to path
+-- validation, not something validated): the same rules, with the three leniencies of `lax`.
+abbrev pub parse_anchor : List ℕ → Option Certificate
+parse_anchor b = parse_cert true b

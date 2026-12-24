@@ -2,7 +2,7 @@
 //! ASN.1 is quoted.
 
 use crate::bytes::{copy, same};
-use crate::der::{bits, contents, expect, is_true, magnitude, octets_ok, oid_ok, positive, time, tlv, whole};
+use crate::der::{bits, contents, expect, int_ok, is_true, magnitude, octets_ok, oid_ok, positive, time, time_lax, tlv, whole};
 use crate::{Certificate, Extensions, RsaKey, Tlv};
 
 fn alg_params(b: &[u8], a: Tlv, o: Tlv) -> Option<Tlv>
@@ -58,17 +58,29 @@ fn version_ok(b: &[u8], v: Tlv) -> bool
     }
 }
 
+/// A time, for anchors (`lax`) in either form for any year (`specs.cert_time`).
+fn cert_time(lax: bool, b: &[u8], t: Tlv) -> Option<u64>
+    requires { t.start + t.len ≤ length b.now }
+    ensures { result ≡ specs.cert_time lax b.now t }
+{
+    if lax {
+        time_lax(b, t)
+    } else {
+        time(b, t)
+    }
+}
+
 /// The two times of a Validity `v` (`specs.validity`).
-fn validity(b: &[u8], v: Tlv) -> Option<(u64, u64)>
+fn validity(lax: bool, b: &[u8], v: Tlv) -> Option<(u64, u64)>
     requires { v.start + v.len ≤ length b.now }
-    ensures { result ≡ specs.validity b.now v }
+    ensures { result ≡ specs.validity lax b.now v }
 {
     let lim = v.start + v.len;
     let x = match tlv(b, v.start, lim) {
         None => return None,
         Some(x) => x,
     };
-    let nb = match time(b, x) {
+    let nb = match cert_time(lax, b, x) {
         None => return None,
         Some(nb) => nb,
     };
@@ -79,7 +91,7 @@ fn validity(b: &[u8], v: Tlv) -> Option<(u64, u64)>
     if y.start + y.len != lim {
         return None;
     }
-    match time(b, y) {
+    match cert_time(lax, b, y) {
         None => None,
         Some(na) => Some((nb, na)),
     }
@@ -227,10 +239,51 @@ fn ku_last(u: u8, x: u8) -> bool
     x % p == 0 && x / p % 2 == 1
 }
 
-/// The named bits of a KeyUsage BIT STRING `k` (`specs.ku_bits`).
-fn ku_bits(b: &[u8], k: Tlv) -> Option<u16>
+fn ku_last_lax(u: u8, x: u8) -> bool
+    ensures { result ≡ specs.ku_last_lax u x }
+{
+    if u > 7 {
+        return false;
+    }
+    x % pow2(u) == 0
+}
+
+/// The named bits of a KeyUsage BIT STRING `k` in BER form (`specs.ku_bits_lax`).
+fn ku_bits_lax(b: &[u8], k: Tlv) -> Option<u16>
     requires { k.start + k.len ≤ length b.now }
-    ensures { result ≡ specs.ku_bits b.now k }
+    ensures { result ≡ specs.ku_bits_lax b.now k }
+{
+    if k.len == 2 {
+        if ku_last_lax(b[k.start], b[k.start + 1]) {
+            return Some(b[k.start + 1] as u16 * 256);
+        }
+        return None;
+    }
+    if k.len == 3 {
+        if ku_last_lax(b[k.start], b[k.start + 2]) {
+            return Some(b[k.start + 1] as u16 * 256 + b[k.start + 2] as u16);
+        }
+        return None;
+    }
+    None
+}
+
+/// The named bits of a KeyUsage BIT STRING `k` (`specs.ku_bits`).
+fn ku_bits(lax: bool, b: &[u8], k: Tlv) -> Option<u16>
+    requires { k.start + k.len ≤ length b.now }
+    ensures { result ≡ specs.ku_bits lax b.now k }
+{
+    if lax {
+        ku_bits_lax(b, k)
+    } else {
+        ku_bits_der(b, k)
+    }
+}
+
+/// The named bits of a KeyUsage BIT STRING `k` in DER form (`specs.ku_bits_der`).
+fn ku_bits_der(b: &[u8], k: Tlv) -> Option<u16>
+    requires { k.start + k.len ≤ length b.now }
+    ensures { result ≡ specs.ku_bits_der b.now k }
 {
     if k.len == 2 {
         if ku_last(b[k.start], b[k.start + 1]) {
@@ -248,9 +301,9 @@ fn ku_bits(b: &[u8], k: Tlv) -> Option<u16>
 }
 
 /// KeyUsage in the extnValue `v` (`specs.key_usage`).
-fn key_usage(b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
+fn key_usage(lax: bool, b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
     requires { v.start + v.len ≤ length b.now }
-    ensures { result ≡ specs.key_usage b.now v st }
+    ensures { result ≡ specs.key_usage lax b.now v st }
 {
     let vend = v.start + v.len;
     let k = match expect(b, v.start, vend, 3) {
@@ -260,7 +313,7 @@ fn key_usage(b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
     if k.start + k.len != vend {
         return None;
     }
-    match ku_bits(b, k) {
+    match ku_bits(lax, b, k) {
         None => None,
         Some(u) => {
             let mut st = st;
@@ -334,9 +387,9 @@ fn alt_name(b: &[u8], v: Tlv, st: Extensions) -> Option<Extensions>
 }
 
 /// What one extension does (`specs.ext_known`).
-fn ext_known(b: &[u8], oid: &[u8], crit: bool, v: Tlv, st: Extensions) -> Option<Extensions>
+fn ext_known(lax: bool, b: &[u8], oid: &[u8], crit: bool, v: Tlv, st: Extensions) -> Option<Extensions>
     requires { v.start + v.len ≤ length b.now }
-    ensures { result ≡ specs.ext_known b.now oid.now crit v st }
+    ensures { result ≡ specs.ext_known lax b.now oid.now crit v st }
 {
     if same(oid, &[85, 29, 19]) {
         if st.seen_bc {
@@ -348,7 +401,7 @@ fn ext_known(b: &[u8], oid: &[u8], crit: bool, v: Tlv, st: Extensions) -> Option
         if st.seen_ku {
             return None;
         }
-        return key_usage(b, v, st);
+        return key_usage(lax, b, v, st);
     }
     if same(oid, &[85, 29, 17]) {
         if st.seen_san {
@@ -363,22 +416,22 @@ fn ext_known(b: &[u8], oid: &[u8], crit: bool, v: Tlv, st: Extensions) -> Option
     Some(st)
 }
 
-fn ext_value(b: &[u8], e: Tlv, id: Tlv, crit: bool, v: Tlv, st: Extensions) -> Option<Extensions>
+fn ext_value(lax: bool, b: &[u8], e: Tlv, id: Tlv, crit: bool, v: Tlv, st: Extensions) -> Option<Extensions>
     requires { id.start + id.len ≤ length b.now }
     requires { e.start + e.len ≤ length b.now }
     requires { v.start + v.len ≤ length b.now }
-    ensures { result ≡ specs.ext_value b.now e id crit v st }
+    ensures { result ≡ specs.ext_value lax b.now e id crit v st }
 {
     if v.start + v.len != e.start + e.len {
         return None;
     }
-    ext_known(b, contents(b, id), crit, v, st)
+    ext_known(lax, b, contents(b, id), crit, v, st)
 }
 
 /// One Extension SEQUENCE `e` (`specs.extension`).
-fn extension(b: &[u8], e: Tlv, st: Extensions) -> Option<Extensions>
+fn extension(lax: bool, b: &[u8], e: Tlv, st: Extensions) -> Option<Extensions>
     requires { e.start + e.len ≤ length b.now }
-    ensures { result ≡ specs.extension b.now e st }
+    ensures { result ≡ specs.extension lax b.now e st }
 {
     let eend = e.start + e.len;
     let id = match expect(b, e.start, eend, 6) {
@@ -398,19 +451,19 @@ fn extension(b: &[u8], e: Tlv, st: Extensions) -> Option<Extensions>
         }
         match expect(b, t.start + t.len, eend, 4) {
             None => None,
-            Some(v) => ext_value(b, e, id, true, v, st),
+            Some(v) => ext_value(lax, b, e, id, true, v, st),
         }
     } else if t.tag == 4 {
-        ext_value(b, e, id, false, t, st)
+        ext_value(lax, b, e, id, false, t, st)
     } else {
         None
     }
 }
 
 /// The Extension elements from `at` to `lim`, applied in order (`specs.ext_list`).
-fn ext_list(b: &[u8], fuel: usize, at: usize, lim: usize, st: Extensions) -> Option<Extensions>
+fn ext_list(lax: bool, b: &[u8], fuel: usize, at: usize, lim: usize, st: Extensions) -> Option<Extensions>
     requires { lim ≤ length b.now }
-    ensures { result ≡ specs.ext_list b.now fuel at lim st }
+    ensures { result ≡ specs.ext_list lax b.now fuel at lim st }
 {
     let mut f = fuel;
     let mut pos = at;
@@ -426,7 +479,7 @@ fn ext_list(b: &[u8], fuel: usize, at: usize, lim: usize, st: Extensions) -> Opt
             None => return None,
             Some(e) => e,
         };
-        cur = match extension(b, e, cur) {
+        cur = match extension(lax, b, e, cur) {
             None => return None,
             Some(s) => s,
         };
@@ -436,9 +489,9 @@ fn ext_list(b: &[u8], fuel: usize, at: usize, lim: usize, st: Extensions) -> Opt
 }
 
 /// The optional [3] Extensions from `at` to the end `lim` of the TBSCertificate (`specs.extensions`).
-fn extensions(b: &[u8], at: usize, lim: usize) -> Option<Extensions>
+fn extensions(lax: bool, b: &[u8], at: usize, lim: usize) -> Option<Extensions>
     requires { lim ≤ length b.now }
-    ensures { result ≡ specs.extensions b.now at lim }
+    ensures { result ≡ specs.extensions lax b.now at lim }
 {
     if at == lim {
         return Some(no_extensions());
@@ -457,11 +510,11 @@ fn extensions(b: &[u8], at: usize, lim: usize) -> Option<Extensions>
     if !(s.start + s.len == lim && s.len >= 1) {
         return None;
     }
-    ext_list(b, s.len, s.start, lim, no_extensions())
+    ext_list(lax, b, s.len, s.start, lim, no_extensions())
 }
 
 /// SubjectPublicKeyInfo `pk` and what follows it (`specs.subject_key`).
-fn subject_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, iss: Tlv, su: Tlv, vt: (u64, u64), pk: Tlv) -> Option<Certificate>
+fn subject_key(lax: bool, b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, iss: Tlv, su: Tlv, vt: (u64, u64), pk: Tlv) -> Option<Certificate>
     requires { t.at ≤ t.start }
     requires { t.start + t.len ≤ length b.now }
     requires { a.at ≤ a.start }
@@ -474,7 +527,7 @@ fn subject_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, iss: Tlv, su: Tlv, vt: 
     requires { su.at ≤ su.start }
     requires { su.start + su.len ≤ length b.now }
     requires { pk.start + pk.len ≤ t.start + t.len }
-    ensures { result ≡ specs.subject_key b.now t a s n iss su vt pk }
+    ensures { result ≡ specs.subject_key lax b.now t a s n iss su vt pk }
 {
     let pend = pk.start + pk.len;
     let ka = match alg_id(b, pk.start, pend) {
@@ -492,7 +545,7 @@ fn subject_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, iss: Tlv, su: Tlv, vt: 
         None => return None,
         Some(r) => r,
     };
-    match extensions(b, pend, t.start + t.len) {
+    match extensions(lax, b, pend, t.start + t.len) {
         None => None,
         Some(x) => Some(Certificate {
             tbs: copy(whole(b, t)),
@@ -512,7 +565,7 @@ fn subject_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, iss: Tlv, su: Tlv, vt: 
 }
 
 /// Issuer, validity, subject and key after the inner signature algorithm `ia` (`specs.names_and_key`).
-fn names_and_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, ia: Tlv) -> Option<Certificate>
+fn names_and_key(lax: bool, b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, ia: Tlv) -> Option<Certificate>
     requires { t.at ≤ t.start }
     requires { t.start + t.len ≤ length b.now }
     requires { a.at ≤ a.start }
@@ -521,7 +574,7 @@ fn names_and_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, ia: Tlv) -> Option<Ce
     requires { s.start + s.len ≤ length b.now }
     requires { n.start + n.len ≤ length b.now }
     requires { ia.start + ia.len ≤ t.start + t.len }
-    ensures { result ≡ specs.names_and_key b.now t a s n ia }
+    ensures { result ≡ specs.names_and_key lax b.now t a s n ia }
 {
     let tend = t.start + t.len;
     let iss = match expect(b, ia.start + ia.len, tend, 48) {
@@ -532,7 +585,7 @@ fn names_and_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, ia: Tlv) -> Option<Ce
         None => return None,
         Some(va) => va,
     };
-    let vt = match validity(b, va) {
+    let vt = match validity(lax, b, va) {
         None => return None,
         Some(vt) => vt,
     };
@@ -542,19 +595,31 @@ fn names_and_key(b: &[u8], t: Tlv, a: Tlv, s: Tlv, n: Tlv, ia: Tlv) -> Option<Ce
     };
     match expect(b, su.start + su.len, tend, 48) {
         None => None,
-        Some(pk) => subject_key(b, t, a, s, n, iss, su, vt, pk),
+        Some(pk) => subject_key(lax, b, t, a, s, n, iss, su, vt, pk),
+    }
+}
+
+/// The serial number rule (`specs.serial_ok`): positive, or for anchors (`lax`) also zero.
+fn serial_ok(lax: bool, b: &[u8], n: Tlv) -> bool
+    requires { n.start + n.len ≤ length b.now }
+    ensures { result ≡ specs.serial_ok lax b.now n }
+{
+    if lax {
+        int_ok(b, n) && b[n.start] < 128 && n.len <= 20
+    } else {
+        positive(b, n) && n.len <= 20
     }
 }
 
 /// The fields of the TBSCertificate `t` (`specs.tbs_fields`).
-fn tbs_fields(b: &[u8], t: Tlv, a: Tlv, s: Tlv) -> Option<Certificate>
+fn tbs_fields(lax: bool, b: &[u8], t: Tlv, a: Tlv, s: Tlv) -> Option<Certificate>
     requires { t.at ≤ t.start }
     requires { t.start + t.len ≤ length b.now }
     requires { a.at ≤ a.start }
     requires { a.start + a.len ≤ length b.now }
     requires { 1 ≤ s.len }
     requires { s.start + s.len ≤ length b.now }
-    ensures { result ≡ specs.tbs_fields b.now t a s }
+    ensures { result ≡ specs.tbs_fields lax b.now t a s }
 {
     let tend = t.start + t.len;
     let v = match expect(b, t.start, tend, 160) {
@@ -568,7 +633,7 @@ fn tbs_fields(b: &[u8], t: Tlv, a: Tlv, s: Tlv) -> Option<Certificate>
         None => return None,
         Some(n) => n,
     };
-    if !(positive(b, n) && n.len <= 20) {
+    if !serial_ok(lax, b, n) {
         return None;
     }
     let ia = match alg_id(b, n.start + n.len, tend) {
@@ -578,12 +643,13 @@ fn tbs_fields(b: &[u8], t: Tlv, a: Tlv, s: Tlv) -> Option<Certificate>
     if !same(whole(b, ia), whole(b, a)) {
         return None;
     }
-    names_and_key(b, t, a, s, n, ia)
+    names_and_key(lax, b, t, a, s, n, ia)
 }
 
-/// Parses a DER certificate that is the whole of `b` (`specs.parse_certificate`).
-pub fn parse_certificate(b: &[u8]) -> Option<Certificate>
-    ensures { result ≡ specs.parse_certificate b.now }
+/// Parses a DER certificate that is the whole of `b` (`specs.parse_cert`), strictly or, for a
+/// trust anchor, with the leniencies of `lax`.
+fn parse_cert(lax: bool, b: &[u8]) -> Option<Certificate>
+    ensures { result ≡ specs.parse_cert lax b.now }
 {
     let c = match expect(b, 0, b.len(), 48) {
         None => return None,
@@ -608,5 +674,21 @@ pub fn parse_certificate(b: &[u8]) -> Option<Certificate>
     if !(s.start + s.len == cend && octets_ok(b, s)) {
         return None;
     }
-    tbs_fields(b, t, a, s)
+    tbs_fields(lax, b, t, a, s)
+}
+
+/// Parses a DER certificate that is the whole of `b` (`specs.parse_certificate`): every rule,
+/// strictly. For certificates a peer sends.
+pub fn parse_certificate(b: &[u8]) -> Option<Certificate>
+    ensures { result ≡ specs.parse_certificate b.now }
+{
+    parse_cert(false, b)
+}
+
+/// Parses a trust anchor (`specs.parse_anchor`): as `parse_certificate`, except that a serial
+/// number of 0, GeneralizedTime before 2050 and a KeyUsage with trailing zero bits are accepted.
+pub fn parse_anchor(b: &[u8]) -> Option<Certificate>
+    ensures { result ≡ specs.parse_anchor b.now }
+{
+    parse_cert(true, b)
 }
