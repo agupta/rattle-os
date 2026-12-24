@@ -86,12 +86,18 @@ def rewrite_flight(recs, client_hello):
         if content[0] == 15 and mode.startswith("resign:"):
             signer = serialization.load_pem_private_key(open(mode.split(":")[1], "rb").read(), None)
             signed = b"\x20" * 64 + b"TLS 1.3, server CertificateVerify\x00" + hashlib.sha256(transcript).digest()
-            if isinstance(signer, ec.EllipticCurvePrivateKey):
+            if isinstance(signer, ec.EllipticCurvePrivateKey) and signer.curve.name == "secp384r1":
+                sig = signer.sign(signed, ec.ECDSA(hashes.SHA384()))
+                scheme = 0x0503
+            elif isinstance(signer, ec.EllipticCurvePrivateKey):
                 sig = signer.sign(signed, ec.ECDSA(hashes.SHA256()))
                 scheme = 0x0403
             else:
-                sig = signer.sign(signed, padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32), hashes.SHA256())
-                scheme = 0x0804
+                # with the scheme the server chose, if it is one of the rsa_pss_rsae ones
+                scheme = content[4] << 8 | content[5]
+                h = {0x0805: hashes.SHA384(), 0x0806: hashes.SHA512()}.get(scheme, hashes.SHA256())
+                scheme = {0x0805: 0x0805, 0x0806: 0x0806}.get(scheme, 0x0804)
+                sig = signer.sign(signed, padding.PSS(mgf=padding.MGF1(h), salt_length=h.digest_size), h)
             body = scheme.to_bytes(2, "big") + len(sig).to_bytes(2, "big") + sig
             content[4:] = body
             content[1:4] = len(body).to_bytes(3, "big")    # an ECDSA signature's length varies

@@ -6,7 +6,7 @@ I/O, reads no clock (the time is an argument) and does no cryptography: signatur
 through a hook that the caller supplies. The crate is `#![total]`: every function ends on every
 input and cannot panic. No `unsafe`, axioms or unproved items.
 
-`tools/rbuild build //x509/...` proves everything. `tools/rbuild test //x509:all` runs 7 tests.
+`tools/rbuild build //x509/...` proves everything. `tools/rbuild test //x509:all` runs 15 tests.
 
 ## API
 
@@ -23,7 +23,10 @@ pub struct Certificate { pub tbs: Vec<u8>, pub serial: Vec<u8>, pub sig_alg: Vec
 pub enum Reason { Empty, HostMismatch, UnknownCritical, Expired, NameMismatch, NotCa,
                   PathLength, BadSignature, NoAnchor }
 
-pub fn parse_certificate(b: &[u8]) -> Option<Certificate>
+pub fn parse_certificate(b: &[u8]) -> Option<Certificate>   // every rule, strictly
+pub fn parse_anchor(b: &[u8]) -> Option<Certificate>        // trust anchors: three leniencies (below)
+pub fn ec_p256_key(c: &Certificate) -> Option<Vec<u8>>      // point octets if key_alg is exactly P-256
+pub fn ec_p384_key(c: &Certificate) -> Option<Vec<u8>>      // point octets if key_alg is exactly P-384
 pub fn match_hostname(pattern: &[u8], host: &[u8]) -> bool
 pub trait SignatureCheck {
     ghost verifies: { Self → types.Certificate → List ℕ → List ℕ → List ℕ → Bool };
@@ -38,6 +41,7 @@ pub fn der::expect(b: &[u8], at: usize, lim: usize, tag: u8) -> Option<Tlv>
 pub fn der::contents(b: &[u8], t: Tlv) -> &[u8]      // and der::whole, der::bits, der::magnitude
 pub fn der::is_true / int_ok / positive / oid_ok / octets_ok(b: &[u8], t: Tlv) -> bool
 pub fn der::time(b: &[u8], t: Tlv) -> Option<u64>
+pub fn der::time_lax(b: &[u8], t: Tlv) -> Option<u64>   // GeneralizedTime for any year (anchors)
 ```
 
 - Times (`not_before`, `not_after`, `now`) are the number YYYYMMDDHHMMSS in UTC, for example
@@ -109,6 +113,28 @@ What the spec requires (all strict choices):
   empty; the other eight choices are skipped by tag; any other tag is refused.
 - An rsaEncryption key must decode as RSAPublicKey with two positive INTEGERs and nothing after.
 
+**Trust anchors** (`parse_anchor`, `specs.parse_anchor b = parse_cert true b`; `parse_certificate`
+is `parse_cert false b`, the same spec as before by computation). Every spec function on the
+path from `parse_cert` to the three rules takes the flag `lax`, and it changes exactly three
+things, each in one spec function:
+- `serial_ok`: strict is positive and at most 20 octets; lax also accepts zero (still a minimal,
+  non-negative INTEGER of at most 20 octets). RFC 5280 4.1.2.2: "Certificate users SHOULD be
+  prepared to gracefully handle such certificates."
+- `cert_time` (`der::time_lax`): lax accepts GeneralizedTime for any year (strict only from 2050;
+  UTCTime and the date checks are the same).
+- `ku_bits`: lax accepts a KeyUsage named bit list in BER form, with trailing zero bits (X.690
+  11.2.2 is a DER rule): unused count at most 7 and the unused bits zero; the value is the first
+  two octets as written; no bit set is not refused. Strict (`ku_bits_der`) is as before.
+Only `trust::Trust::new` calls `parse_anchor` (for the anchors it is given); every certificate a
+server sends goes through `parse_certificate`, so leaves and intermediates keep every strict
+rule. RFC 5280 6.1.1 (d): the anchor's name, key and parameters are inputs to path validation;
+they are not themselves validated by it.
+
+**EC keys** (`src/keys.rt`, `specs/Keys.antt`): `ec_p256_key`/`ec_p384_key` equal
+`specs.ec_p256_key`/`specs.ec_p384_key`: the key octets when `key_alg` is exactly
+id-ecPublicKey with namedCurve prime256v1 or secp384r1 (RFC 5480 2.1.1), else `None`. The point
+itself is checked by the verifier (`p256`, `p384`).
+
 **Host names** (`src/host.rt`, `specs/Host.antt`). `match_hostname` ensures
 `result ≡ specs.match_hostname pattern.now host.now`. Both are lower-cased (ASCII). The host must
 be non-empty and contain no `*`. A pattern without `*` matches the same bytes. A pattern
@@ -162,6 +188,16 @@ Partial-label wildcards (`f*.example.com`) and `*` elsewhere match nothing.
   chain out of order; no anchor; the wrong anchor; no anchors; an empty chain; a hook that
   verifies nothing (`BadSignature`) and one missing the root's signature (`NoAnchor`).
 - DER lengths, primitives and times; host names (19 cases).
+- `src/anchor_tests.rt` (written by `gen/gen_anchors.py` from Debian's bundle): five roots refused
+  by `parse_certificate` for form only (two with serial 0, Certum Trusted Network CA 2 with
+  GeneralizedTime 2011, both Trustwave Global ECC roots with a BER KeyUsage) are accepted by
+  `parse_anchor` with serial, validity and keyUsage as `cryptography` reads them; a negative
+  serial and a GeneralizedTime with month 13 are still refused; `ec_p384_key`/`ec_p256_key` on
+  ISRG Root X2 and Amazon Root CA 3 give the X9.62 point and refuse the other curve.
+- Mutation checks: `serial_ok`'s lax branch accepting negative serials (`cert-serial_ok`);
+  `parse_certificate` calling `parse_cert(true, …)` (`cert-parse_certificate`); a wrong
+  secp384r1 OID octet (`keys-ec_p384_key`); `time_lax` reading the century from the wrong offset
+  (`der-time_lax`).
 
 ## What is not established, leniencies and unsupported features
 
@@ -189,7 +225,7 @@ Partial-label wildcards (`f*.example.com`) and `*` elsewhere match nothing.
   - Path length counts every certificate between the issuer and the leaf, self-issued ones
     too (RFC 5280 6.1.4 (l) skips self-issued certificates). So a chain that includes the root
     itself is counted against the root's own pathLenConstraint; send chains without the root.
-  - Trust anchors are certificates, and are themselves required to be usable, within validity,
+  - Trust anchors are certificates (read by `parse_anchor`, with the three leniencies above), and are themselves required to be usable, within validity,
     CAs with keyCertSign (if keyUsage is present) and within their pathLenConstraint.
   - Wildcards: only a whole leftmost label, at least two labels after it; host names are
     compared literally (a trailing dot is not removed).

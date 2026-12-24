@@ -22,12 +22,24 @@
 #  12. mixed: a P-256 leaf signed (RSA) by an RSA intermediate under the P-256 root
 #  13. wrong host                                               -> bad_certificate (42)
 #  14. unknown P-256 root with the same name                    -> bad_certificate (42)
-#  15. a P-384 leaf key: the server signs with ecdsa_secp384r1_sha384, which the verifier
-#      refuses (a P-256 key and 0x0403 only)                    -> decrypt_error (51)
+#  15. a P-384 leaf key under the P-256 intermediate: the server signs its CertificateVerify
+#      with ecdsa_secp384r1_sha384: authenticated (refused before P-384 was wired in)
 #  16. the CertificateVerify signed again by a different P-256 key   -> decrypt_error (51)
 #  17. control for 16: signed again with the leaf's own key: authenticated
 #  18. an RSA leaf's CertificateVerify replaced by an ecdsa_secp256r1_sha256 signature (P-256
 #      key): the scheme does not match the key                  -> decrypt_error (51)
+# SHA-384 and SHA-512 (sha384/512WithRSAEncryption and ecdsa-with-SHA384 certificate signatures,
+# rsa_pss_rsae_sha384/512 CertificateVerify, forced with s_server -sigalgs):
+#  19. RSA root, intermediate and leaf all signed with SHA-384; rsa_pss_rsae_sha384
+#  20. the same with SHA-512; rsa_pss_rsae_sha512
+#  21. P-256 root, intermediate and leaf signed with ecdsa-with-SHA384; ecdsa_secp256r1_sha256
+#  22. the SHA-384 chain, CertificateVerify signed again (rsa_pss_rsae_sha384) by another RSA key
+#      over the right content                                  -> decrypt_error (51)
+#  23. a root with serial number 0 (a trust anchor x509 reads only with parse_anchor), the
+#      ordinary chain under it: authenticated
+#  24. an all-P-384 chain (root, intermediate, leaf) signed with ecdsa-with-SHA384,
+#      ecdsa_secp384r1_sha384: authenticated
+#  25. the P-384 leaf's CertificateVerify signed again by another P-384 key -> decrypt_error (51)
 # Usage: interop.sh DEMO-BINARY WORKDIR [PORT]
 set -eu
 demo=$1
@@ -42,9 +54,9 @@ ca() {  # ca NAME SUBJECT ISSUER EXT [x509 options]: a certificate NAME.pem with
     openssl req -new -newkey ${newkey:-rsa:2048} ${keyopt:-} -keyout $name.key -out $name.csr -nodes -subj "$subj" 2>/dev/null
     printf "$ext" >$name.ext
     if [ "$issuer" = self ]; then
-        openssl x509 -req -in $name.csr -key $name.key -out $name.pem -extfile $name.ext -sha256 "$@" 2>/dev/null
+        openssl x509 -req -in $name.csr -key $name.key -out $name.pem -extfile $name.ext -${md:-sha256} "$@" 2>/dev/null
     else
-        openssl x509 -req -in $name.csr -CA $issuer.pem -CAkey $issuer.key -out $name.pem -extfile $name.ext -sha256 "$@" 2>/dev/null
+        openssl x509 -req -in $name.csr -CA $issuer.pem -CAkey $issuer.key -out $name.pem -extfile $name.ext -${md:-sha256} "$@" 2>/dev/null
     fi
 }
 CA='basicConstraints=critical,CA:TRUE,pathlen:%s\nkeyUsage=critical,keyCertSign,cRLSign\n'
@@ -73,6 +85,28 @@ ca mleaf "/O=Rattle Interop/CN=localhost" minter "$LEAF" -days 2 -set_serial 19
 ca rinter "/O=Rattle Interop/CN=Interop RSA Intermediate" eroot "$(printf "$CA" 0)" -days 2 -set_serial 20
 newkey=ec keyopt=$P256 ca rleaf "/O=Rattle Interop/CN=localhost" rinter "$LEAF" -days 2 -set_serial 21
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out eother.key 2>/dev/null
+# SHA-384 and SHA-512 chains (RSA), and a P-256 chain with ecdsa-with-SHA384
+md=sha384 ca root384 "/O=Rattle Interop/CN=Interop Root 384" self "$(printf "$CA" 1)" -days 2 -set_serial 31
+md=sha384 ca inter384 "/O=Rattle Interop/CN=Interop Intermediate 384" root384 "$(printf "$CA" 0)" -days 2 -set_serial 32
+md=sha384 ca leaf384 "/O=Rattle Interop/CN=localhost" inter384 "$LEAF" -days 2 -set_serial 33
+md=sha512 ca root512 "/O=Rattle Interop/CN=Interop Root 512" self "$(printf "$CA" 1)" -days 2 -set_serial 34
+md=sha512 ca inter512 "/O=Rattle Interop/CN=Interop Intermediate 512" root512 "$(printf "$CA" 0)" -days 2 -set_serial 35
+md=sha512 ca leaf512 "/O=Rattle Interop/CN=localhost" inter512 "$LEAF" -days 2 -set_serial 36
+md=sha384 newkey=ec keyopt=$P256 ca eroot384 "/O=Rattle Interop/CN=Interop EC Root 384" self "$(printf "$CA" 1)" -days 2 -set_serial 37
+md=sha384 newkey=ec keyopt=$P256 ca einter384 "/O=Rattle Interop/CN=Interop EC Intermediate 384" eroot384 "$(printf "$CA" 0)" -days 2 -set_serial 38
+md=sha384 newkey=ec keyopt=$P256 ca eleaf384 "/O=Rattle Interop/CN=localhost" einter384 "$LEAF" -days 2 -set_serial 39
+openssl x509 -in root384.pem -outform der -out root384.der
+openssl x509 -in root512.pem -outform der -out root512.der
+openssl x509 -in eroot384.pem -outform der -out eroot384.der
+P384="-pkeyopt ec_paramgen_curve:P-384"
+md=sha384 newkey=ec keyopt=$P384 ca proot "/O=Rattle Interop/CN=Interop P-384 Root" self "$(printf "$CA" 1)" -days 2 -set_serial 41
+md=sha384 newkey=ec keyopt=$P384 ca pinter "/O=Rattle Interop/CN=Interop P-384 Intermediate" proot "$(printf "$CA" 0)" -days 2 -set_serial 42
+md=sha384 newkey=ec keyopt=$P384 ca pleaf "/O=Rattle Interop/CN=localhost" pinter "$LEAF" -days 2 -set_serial 43
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out pother.key 2>/dev/null
+openssl x509 -in proot.pem -outform der -out proot.der
+# the root again with serial number 0, same name and key (openssl x509 -set_serial 0)
+openssl x509 -req -in root.csr -key root.key -out root0.pem -extfile root.ext -sha256 -days 2 -set_serial 0 2>/dev/null
+openssl x509 -in root0.pem -outform der -out root0.der
 openssl x509 -in eroot.pem -outform der -out eroot.der
 openssl x509 -in root.pem -outform der -out root.der
 cat inter.pem root.pem >inter-root.pem
@@ -80,7 +114,7 @@ fails=0
 run() {  # run LABEL WANT-STATUS CERT KEY CHAIN MODE HOST [ANCHOR]
     label=$1 want=$2 cert=$3 key=$4 chain=$5 mode=$6 host=$7 anchor=${8:-root.der}
     rm -f keylog-$label.txt
-    openssl s_server -accept "127.0.0.1:$port" -cert $cert -key $key -cert_chain $chain \
+    openssl s_server -accept "127.0.0.1:$port" -cert $cert -key $key -cert_chain $chain ${sigalgs:+-sigalgs $sigalgs} \
         -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -groups X25519 -rev -naccept 1 \
         -keylogfile keylog-$label.txt >server-$label.log 2>&1 &
     server=$!
@@ -145,9 +179,9 @@ refuse ec-wrong-host
 run ec-unknown-root 1 eleaf2.pem eleaf2.key einter2.pem "" localhost eroot.der
 expect ec-unknown-root "failed, sent alert 042"
 refuse ec-unknown-root
-run p384-leaf 1 p384.pem p384.key einter.pem "" localhost eroot.der
-expect p384-leaf "failed, sent alert 051"
-refuse p384-leaf
+run p384-leaf 0 p384.pem p384.key einter.pem "" localhost eroot.der
+expect p384-leaf "server authenticated"
+expect p384-leaf "received: elttar morf olleh"
 run ec-other-key 1 eleaf.pem eleaf.key einter.pem "resign:eother.key:keylog-ec-other-key.txt" localhost eroot.der
 expect ec-other-key "signed again with eother.key"
 expect ec-other-key "failed, sent alert 051"
@@ -159,5 +193,25 @@ run scheme-mismatch 1 leaf.pem leaf.key inter.pem "resign:eother.key:keylog-sche
 expect scheme-mismatch "signed again with eother.key"
 expect scheme-mismatch "failed, sent alert 051"
 refuse scheme-mismatch
+sigalgs=rsa_pss_rsae_sha384 run sha384-chain 0 leaf384.pem leaf384.key inter384.pem "" localhost root384.der
+expect sha384-chain "server authenticated"
+expect sha384-chain "received: elttar morf olleh"
+sigalgs=rsa_pss_rsae_sha512 run sha512-chain 0 leaf512.pem leaf512.key inter512.pem "" localhost root512.der
+expect sha512-chain "received: elttar morf olleh"
+run ec-sha384-chain 0 eleaf384.pem eleaf384.key einter384.pem "" localhost eroot384.der
+expect ec-sha384-chain "received: elttar morf olleh"
+sigalgs=rsa_pss_rsae_sha384 run sha384-other-key 1 leaf384.pem leaf384.key inter384.pem "resign:other.key:keylog-sha384-other-key.txt" localhost root384.der
+expect sha384-other-key "signed again with other.key"
+expect sha384-other-key "failed, sent alert 051"
+refuse sha384-other-key
+run serial0-root 0 leaf.pem leaf.key inter.pem "" localhost root0.der
+expect serial0-root "received: elttar morf olleh"
+run p384-chain 0 pleaf.pem pleaf.key pinter.pem "" localhost proot.der
+expect p384-chain "server authenticated"
+expect p384-chain "received: elttar morf olleh"
+run p384-other-key 1 pleaf.pem pleaf.key pinter.pem "resign:pother.key:keylog-p384-other-key.txt" localhost proot.der
+expect p384-other-key "signed again with pother.key"
+expect p384-other-key "failed, sent alert 051"
+refuse p384-other-key
 echo "failures: $fails"
 [ "$fails" = 0 ]

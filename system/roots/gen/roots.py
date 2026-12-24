@@ -5,11 +5,14 @@
 
 Every certificate of the bundle (PEM) is kept as a trust anchor unless one of these holds, and
 the reason is printed for each one dropped:
-- x509's `parse_certificate` would refuse it (checked here by a reading of x509's README; the
-  unit tests of this crate check that each kept root parses and each root dropped for this
-  reason does not);
-- its key is neither RSA (rsaEncryption) nor EC on P-256: `trust` checks signatures only by such
-  keys, so a root with another key (P-384, say) can never complete a chain;
+- x509's `parse_anchor` would refuse it (checked here by a reading of x509's README; the unit
+  tests of this crate check that each kept root parses and each root dropped for this reason
+  does not). `parse_anchor` is `parse_certificate` with three leniencies for trust anchors:
+  serial number 0, GeneralizedTime before 2050, a KeyUsage with trailing zero bits. The roots
+  that need one of them are listed in src/dropped.rt as `ANCHOR_ONLY` (the tests check that
+  `parse_certificate` refuses each);
+- its key is neither RSA (rsaEncryption) nor EC on P-256 or P-384: `trust` checks signatures
+  only by such keys, so a root with another key can never complete a chain;
 - it can't be an anchor as `x509::check_chain` requires (an unknown critical extension, not a
   CA, keyUsage without keyCertSign) or is outside its validity at the time given (default: now).
 
@@ -21,6 +24,7 @@ import sys, datetime
 # Whole AlgorithmIdentifier elements of subjectPublicKeyInfo.
 RSA = bytes.fromhex("300d06092a864886f70d0101010500")                  # rsaEncryption, NULL
 EC_P256 = bytes.fromhex("301306072a8648ce3d020106082a8648ce3d030107")  # id-ecPublicKey, prime256v1
+EC_P384 = bytes.fromhex("301006072a8648ce3d020106052b81040022")        # id-ecPublicKey, secp384r1
 
 
 def tlv(b, at, lim):
@@ -71,7 +75,7 @@ def need(cond, why):
         raise ValueError(why)
 
 
-def time_ok(b, t):
+def time_ok(b, t, lax=False):
     v = body(b, t).decode("ascii", "replace")
     if t[0] == 0x17:
         need(len(v) == 13 and v.endswith("Z") and v[:12].isdigit(), "UTCTime form")
@@ -79,7 +83,7 @@ def time_ok(b, t):
         full = ("19" if yy >= 50 else "20") + v[:12]
     elif t[0] == 0x18:
         need(len(v) == 15 and v.endswith("Z") and v[:14].isdigit(), "GeneralizedTime form")
-        need(int(v[:4]) >= 2050, "GeneralizedTime before 2050")
+        need(lax or int(v[:4]) >= 2050, "GeneralizedTime before 2050")
         full = v[:14]
     else:
         raise ValueError("time tag")
@@ -97,8 +101,9 @@ def alg_ok(b, t):
     need(1 <= len(cs) <= 2 and cs[0][0] == 0x06, "AlgorithmIdentifier fields")
 
 
-def check(der, now):
-    """Returns (kind, reason): kind is None if kept, else 'parse', 'key' or 'anchor'."""
+def check(der, now, lax=True):
+    """Returns (kind, reason): kind is None if kept, else 'parse', 'key' or 'anchor'. `lax`:
+    read as x509's `parse_anchor` (else as `parse_certificate`)."""
     b = der
     try:
         top = tlv(b, 0, len(b))
@@ -114,14 +119,14 @@ def check(der, now):
         serial = f[1]
         need(serial[0] == 0x02, "serial")
         sc = body(b, serial)
-        need(int_ok(sc) and sc[0] < 0x80 and sc != b"\x00", "serial not positive and minimal")
+        need(int_ok(sc) and sc[0] < 0x80 and (lax or sc != b"\x00"), "serial not positive and minimal")
         need(len(sc) <= 20, "serial over 20 octets")
         alg_ok(b, f[2])
         need(whole(b, f[2]) == whole(b, alg), "inner and outer algorithms differ")
         need(f[3][0] == 0x30, "issuer")
         val = children(b, f[4])
         need(len(val) == 2, "validity")
-        nb, na = time_ok(b, val[0]), time_ok(b, val[1])
+        nb, na = time_ok(b, val[0], lax), time_ok(b, val[1], lax)
         need(f[5][0] == 0x30, "subject")
         spki = children(b, f[6])
         need(len(spki) == 2 and spki[1][0] == 0x03 and b[spki[1][2]] == 0, "key bits")
@@ -167,8 +172,13 @@ def check(der, now):
                     s = tlv(val, 0, len(val))
                     need(s[0] == 0x03 and s[2] + s[3] == len(val) and s[3] >= 2, "keyUsage")
                     c = body(val, s)
+                    need(len(c) <= 3, "keyUsage length")
                     unused, last = c[0], c[-1]
-                    need(unused < 8 and last != 0 and (last >> unused) & 1 == 1, "keyUsage not DER")
+                    if lax:
+                        need(unused < 8 and last % (1 << unused) == 0, "keyUsage unused bits")
+                    else:
+                        need(unused < 8 and last != 0 and (last >> unused) & 1 == 1, "keyUsage not DER")
+                        need(len(c) == 2 or (unused == 7 and last == 0x80), "keyUsage not DER")
                     ku = (c[1] << 8) | (c[2] if len(c) > 2 else 0)
                 elif oid == b"\x55\x1d\x11":  # subjectAltName
                     s = tlv(val, 0, len(val))
@@ -181,8 +191,8 @@ def check(der, now):
         key_alg = whole(b, spki[0])
     except (ValueError, IndexError) as e:
         return "parse", str(e)
-    if key_alg not in (RSA, EC_P256):
-        return "key", "key is not RSA or EC P-256"
+    if key_alg not in (RSA, EC_P256, EC_P384):
+        return "key", "key is not RSA, EC P-256 or EC P-384"
     if unknown_critical:
         return "anchor", "unknown critical extension"
     if not is_ca:
@@ -204,17 +214,21 @@ def main():
     path = sys.argv[1] if len(sys.argv) > 1 else "/etc/ssl/certs/ca-certificates.crt"
     now = int(sys.argv[2]) if len(sys.argv) > 2 else int(datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S"))
     certs = x509.load_pem_x509_certificates(open(path, "rb").read())
-    kept, dropped = [], []
+    kept, dropped, anchor_only = [], [], []
     for c in certs:
         der = c.public_bytes(Encoding.DER)
         kind, why = check(der, now)
         name = c.subject.rfc4514_string()
         if kind is None:
             kept.append((name, der))
+            k2, why2 = check(der, now, lax=False)
+            if k2 == "parse":
+                anchor_only.append((name, der, why2))
+                print("kept, as an anchor only: %s: %s" % (name, why2))
         else:
             dropped.append((kind, name, der, why))
             print("dropped (%s): %s: %s" % (kind, name, why))
-    print("kept %d of %d (%d bytes)" % (len(kept), len(certs), sum(len(d) for _, d in kept)))
+    print("kept %d of %d (%d bytes), %d of them anchors only" % (len(kept), len(certs), sum(len(d) for _, d in kept), len(anchor_only)))
     here = __file__.rsplit("/", 2)[0]
     with open(here + "/src/data.rt", "w") as out:
         out.write("//! Generated by gen/roots.py from %s at %d: %d of %d certificates kept.\n"
@@ -226,10 +240,15 @@ def main():
         out.write("];\n")
     with open(here + "/src/dropped.rt", "w") as out:
         out.write("//! Generated by gen/roots.py: the certificates of the bundle that were dropped because\n"
-                  "//! x509's `parse_certificate` refuses them (the unit tests check that it does).\n\n")
+                  "//! x509's `parse_anchor` refuses them, and the roots kept that x509's strict\n"
+                  "//! `parse_certificate` refuses (the unit tests check both).\n\n")
         ps = [d for d in dropped if d[0] == "parse"]
         out.write("pub const REFUSED: [&[u8]; %d] = [\n" % len(ps))
         for _, name, der, why in ps:
+            out.write("    // %s: %s\n    %s,\n" % (name, why, rust_bytes(der)))
+        out.write("];\n\n")
+        out.write("pub const ANCHOR_ONLY: [&[u8]; %d] = [\n" % len(anchor_only))
+        for name, der, why in anchor_only:
             out.write("    // %s: %s\n    %s,\n" % (name, why, rust_bytes(der)))
         out.write("];\n")
 

@@ -647,3 +647,54 @@ From `image` on the display:
   and `OnlyAt`-style clauses follow from `at_set_same`, `at_set_other` and `length-set`.
 - `stack::Output` is not `Clone`: with several sessions on one stack, decide whose each output is
   (the desktop runs one fetch at a time) rather than copying it to every session.
+## From `sha384` (SHA-384/512, generic RSA hashes, anchor leniencies)
+
+- **Generalising a proved function without breaking its theorem:** add a parameter (a `Hash`
+  enum, a `lax: bool`) to the spec functions on the path, give the old spec name its old meaning
+  as an instance (`parse_certificate b = parse_cert false b`, `verify_pss_sha256 = verify_pss
+  Sha256`), and keep the old public function as a one-line wrapper with its old `ensures`. A
+  closed instance usually reduces by computation, so the wrapper's proof is the default tactic
+  or `refl` after `unfolding`; enum-indexed arithmetic such as `hlen Sha256 * 2 + 2` computes too.
+- **Threading a flag through a spec chain:** a `Bool` first argument on every spec function
+  between the entry point and the rule it changes, and `cond lax (rule_lax …) (rule …)` in exactly
+  one function per relaxed rule, keeps the relaxations reviewable; the default tactic proves the
+  code functions that branch on the flag the same way. The loop invariant then mentions the flag
+  (`ext_list now.lax …`): loop variables are under `now.` by their Rattle names.
+- A spec function must be declared above its first use in the file (no forward references
+  outside `mutual`); the error says so plainly.
+- **A spec name another crate relies on:** if a dependent crate (here fetch) states a theorem
+  with a spec name of yours (`parse_all`), you can change that name's definition without touching
+  the dependent as long as its proofs use it opaquely; move the old meaning to a new name
+  (`parse_chain`) and update every clause of yours that meant the old one. Check with
+  `tools/rbuild build //DEPENDENT/...` before committing.
+- **Mutations that fail at the theorem:** change a literal or a callee argument in the code
+  (an OID byte, `Hash::Sha384` to `Hash::Sha512`, `parse_anchor` to `parse_certificate`); the
+  build then fails at the function's own goal. Changing a carried offset (`take` from the end)
+  can fail earlier, in a callee's `requires`, which proves less about the theorem.
+- **A 0-length const array** (`pub const REFUSED: [&[u8]; 0] = [];`) is accepted, and a `for` over
+  it type-checks in tests.
+
+## From p384 (`system/p384`)
+
+- Tuples of 15 components come out as `LongTuple (ℕ × (ℕ × …))` in goals and don't match a spec's
+  flat `ℕ × … × ℕ`; 8 components still work. Nest instead: `(Fe, (u128, …7))` in code is
+  `Fe × (ℕ × …)` in the spec, read as `t.0.3`, `t.1.6`.
+- Scaling p256's field code from 5 to 8 limbs needed no new proof ideas: `columns` (64 `mac`s)
+  is still proved by the default tactic, and one `omega only` over the 64 per-step facts of the
+  reduction closes `h R ≡ T + Q m` in seconds. Splitting `mont_mul` into `columns`, `redc` (whose
+  `ensures` is `h R ≡ t mod m`, `h < 2m` and seven limb bounds) and `sub_if_ge` means the big
+  equation is proved once, not once per goal. The inner `mac` facts are named `mac`, `mac-2`, …
+  in source order across the function; the outer one of `let uK = mac(…)` is `mac-uK`.
+- The default tactic proved P-256's `sub` (Montgomery `el` of a modular subtraction) but not
+  P-384's: `sub-el`/`fix-sub` in `system/p384/proofs/Field.antt` prove
+  `((A + (M - B)) % M) Ri % M ≡ (A Ri % M + M - B Ri % M) % M` by a two-case `omega` split.
+- A helper `bit384(lo, mid, hi, t)` with `ensures result ≡ ((lo + mid 2^128 + hi 2^256) / 2^t) % 2`
+  serves both `pow` and `scalar_mul`; its three return goals use p256's `bit-high`/`bit-low` twice
+  after rewriting with `lo + mid X + hi X² ≡ lo + (mid + hi X) X` (`three-parts`, by `omega`).
+- Which goals the default tactic proves can change once a module answers some of a function's
+  goals by hand: after writing proofs for two `parse_key` goals, a third (that p256 also answered
+  by hand) showed up as unproved. Copy the full set of hand proofs from the crate you follow.
+- Someone else may commit to your branch while you work, and leave other crates modified in the
+  tree: `git add` only your own paths, and never `git checkout` a directory.
+- For a mutation that renames a branch fact (`if len > 49` gives `if-len-gt49`), rename the name
+  in the proof too, so the build fails on the semantics and not on a missing field.

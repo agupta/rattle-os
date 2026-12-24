@@ -18,6 +18,8 @@ use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.store.specs.Sha256 use sha256
 from Rattle.rsa.specs.Octets use os2ip, i2osp, digits
+from Rattle.crypto.specs.Sha512 use sha384, sha512
+from Rattle.rsa.types use Hash, Sha256, Sha384, Sha512
 
 -- ---- general vocabulary
 
@@ -203,4 +205,97 @@ rsassa_pss_verify n e M S =
         (elim (rsavp1 n e (os2ip S)) [
             None ↦ false
           | Some m ↦ then_check (i2osp m ((modBits - 1 + 7) / 8)) (λ EM. emsa_pss_verify M EM (modBits - 1)) ])
+        false
+
+-- ---- The same, for a choice of hash: SHA-256, SHA-384 or SHA-512 (FIPS 180-4; SHA-384 and
+-- SHA-512 as //crypto defines them in crypto's specs/Sha512.antt), with hLen = 32, 48 or 64.
+-- Each definition below is the one above with `sha256` replaced by `hash H`, 32 by `hlen H` and
+-- the DigestInfo prefix by `digest_info_prefix H`; at H = Sha256 each computes to the one above
+-- (proved: `pkcs1-sha256` and `pss-sha256` in proofs/Generic.antt). For PSS, sLen = hLen and the
+-- mask generation function is MGF1 with the same hash, as TLS 1.3 requires for rsa_pss_rsae_*
+-- (RFC 8446 4.2.3) and as RFC 4055 recommends.
+
+abbrev pub hash : Hash → List ℕ → List ℕ
+hash Sha256 M = sha256 M
+hash Sha384 M = sha384 M
+hash Sha512 M = sha512 M
+
+abbrev pub hlen : Hash → ℕ
+hlen Sha256 = 32
+hlen Sha384 = 48
+hlen Sha512 = 64
+
+-- Note 1 of 9.2, the DER encoding T of the DigestInfo value, before the hash value H:
+--    SHA-256: (0x)30 31 30 0d 06 09 60 86 48 01 65 03 04 02 01 05 00 04 20 || H.
+--    SHA-384: (0x)30 41 30 0d 06 09 60 86 48 01 65 03 04 02 02 05 00 04 30 || H.
+--    SHA-512: (0x)30 51 30 0d 06 09 60 86 48 01 65 03 04 02 03 05 00 04 40 || H.
+abbrev pub digest_info_prefix : Hash → List ℕ
+digest_info_prefix Sha256 = sha256_digest_info_prefix
+digest_info_prefix Sha384 = [ 48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48 ]
+digest_info_prefix Sha512 = [ 48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64 ]
+
+-- 9.2 EMSA-PKCS1-v1_5-ENCODE (M, emLen) with the hash H (steps as above).
+abbrev pub emsa_pkcs1_v15_encode_with : Hash → List ℕ → ℕ → Option (List ℕ)
+emsa_pkcs1_v15_encode_with H M emLen =
+    let T = digest_info_prefix H ++ hash H M in
+    cond (ltb emLen (length T + 11)) None
+        (Some ([ 0, 1 ] ++ replicate (emLen - length T - 3) 255 ++ [ 0 ] ++ T))
+
+-- 8.2.2 RSASSA-PKCS1-V1_5-VERIFY ((n, e), M, S) with the hash H (steps as above).
+unfoldable pub rsassa_pkcs1_v15_verify_with : Hash → ℕ → ℕ → List ℕ → List ℕ → Bool
+rsassa_pkcs1_v15_verify_with H n e M S =
+    let k = octet_length n in
+    cond (eqb (length S) k)
+        (elim (rsavp1 n e (os2ip S)) [
+            None ↦ false
+          | Some m ↦ then_check (i2osp m k) (λ EM.
+                then_check (emsa_pkcs1_v15_encode_with H M k) (λ EM'. same EM EM')) ])
+        false
+
+-- B.2.1 MGF1 (mgfSeed, maskLen) with the hash H: "mask too long" if maskLen > 2^32 hLen; T is
+-- the hashes of seed ‖ C for counters 0 to ⌈maskLen / hLen⌉ - 1.
+abbrev pub mgf1_T_with : Hash → List ℕ → ℕ → List ℕ
+mgf1_T_with H seed zero = []
+mgf1_T_with H seed (suc c) = mgf1_T_with H seed c ++ hash H (seed ++ digits c 4)
+
+abbrev pub mgf1_with : Hash → List ℕ → ℕ → Option (List ℕ)
+mgf1_with H seed maskLen =
+    cond (ltb (4294967296 * hlen H) maskLen) None
+        (Some (take maskLen (mgf1_T_with H seed ((maskLen + (hlen H - 1)) / hlen H))))
+
+-- 9.1.2 EMSA-PSS-VERIFY steps 10 to 14 with the hash H and sLen = hLen.
+abbrev pub pss_finish_with : Hash → ℕ → List ℕ → List ℕ → List ℕ → Bool
+pss_finish_with Hf emLen H DB mHash =
+    let psLen = emLen - (2 * hlen Hf + 2) in
+    cond (all_zero (take psLen DB))
+        (cond (eqb (get_or DB psLen 0) 1)
+            (same H (hash Hf (replicate 8 0 ++ mHash ++ drop (length DB - hlen Hf) DB)))
+            false)
+        false
+
+-- 9.1.2 EMSA-PSS-VERIFY (M, EM, emBits) with the hash H, MGF1 with H, and sLen = hLen.
+unfoldable pub emsa_pss_verify_with : Hash → List ℕ → List ℕ → ℕ → Bool
+emsa_pss_verify_with Hf M EM emBits =
+    let emLen = (emBits + 7) / 8 in
+    let z = 8 * emLen - emBits in
+    let maskedDB = take (emLen - (hlen Hf + 1)) EM in
+    let H = take (hlen Hf) (drop (emLen - (hlen Hf + 1)) EM) in
+    cond (ltb emLen (2 * hlen Hf + 2)) false
+        (cond (eqb (get_or EM (emLen - 1) 0) 188)
+            (cond (ltb (get_or maskedDB 0 0) (2 ^ (8 - z)))
+                (then_check (mgf1_with Hf H (emLen - (hlen Hf + 1))) (λ dbMask.
+                    let DB = xor_bytes maskedDB dbMask in
+                    pss_finish_with Hf emLen H (set DB 0 (get_or DB 0 0 % 2 ^ (8 - z))) (hash Hf M)))
+                false)
+            false)
+
+-- 8.1.2 RSASSA-PSS-VERIFY ((n, e), M, S) with the hash H (steps as above).
+unfoldable pub rsassa_pss_verify_with : Hash → ℕ → ℕ → List ℕ → List ℕ → Bool
+rsassa_pss_verify_with Hf n e M S =
+    let k = octet_length n in
+    let modBits = bit_length n in
+    cond (eqb (length S) k)
+        (elim (rsavp1 n e (os2ip S)) [
+            None ↦ false
+          | Some m ↦ then_check (i2osp m ((modBits - 1 + 7) / 8)) (λ EM. emsa_pss_verify_with Hf M EM (modBits - 1)) ])
         false
