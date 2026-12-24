@@ -1,0 +1,107 @@
+-- Canonical Huffman codes (RFC 1951 section 3.2.2), and decoding one symbol with them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.specs.Bits use bit, has, code_bits
+
+-- A code is given by the code length of each symbol: `lens`, where symbol s has length
+-- get_or lens s 0 (0: the symbol does not occur). Code lengths are at most 15.
+
+-- The symbols below n whose code length is l, in increasing order.
+abbrev pub by_length_upto : List ℕ → ℕ → ℕ → List ℕ
+by_length_upto lens l zero = []
+by_length_upto lens l (suc s) = by_length_upto lens l s ++ cond (eqb (get_or lens s 0) l) [ s ] []
+
+-- All symbols whose code length is l, in increasing order.
+abbrev pub by_length : List ℕ → ℕ → List ℕ
+by_length lens l = by_length_upto lens l (length lens)
+
+-- 3.2.2 step 1: "Count the number of codes for each code length. Let bl_count[N] be the number
+-- of codes of length N, N >= 1." (and bl_count[0] = 0 in step 2).
+abbrev pub bl_count : List ℕ → ℕ → ℕ
+bl_count lens zero = 0
+bl_count lens (suc l) = length (by_length lens (suc l))
+
+-- 3.2.2 step 2: "Find the numerical value of the smallest code for each code length":
+--     code = 0; bl_count[0] = 0;
+--     for (bits = 1; bits <= MAX_BITS; bits++) {
+--         code = (code + bl_count[bits-1]) << 1;
+--         next_code[bits] = code; }
+abbrev pub next_code : List ℕ → ℕ → ℕ
+next_code lens zero = 0
+next_code lens (suc l) = 2 * (next_code lens l + bl_count lens l)
+
+-- 3.2.2 step 3: "Assign numerical values to all codes, using consecutive values for all codes of
+-- the same length with the base values determined at step 2." Symbols get them in increasing
+-- order, so symbol s of length l has the code next_code[l] plus the number of symbols before it
+-- that also have length l.
+abbrev pub code_of : List ℕ → ℕ → ℕ
+code_of lens s = next_code lens (get_or lens s 0) + length (by_length_upto lens (get_or lens s 0) s)
+
+abbrev pub or_else : Option ℕ → Option ℕ → Option ℕ
+or_else (Some s) _ = Some s
+or_else None o = o
+
+-- The first symbol below n of length l (l ≥ 1) whose code is c, if any.
+abbrev pub find_upto : List ℕ → ℕ → ℕ → ℕ → Option ℕ
+find_upto lens l c zero = None
+find_upto lens l c (suc s) =
+    or_else (find_upto lens l c s) (cond (eqb (get_or lens s 0) l && eqb (code_of lens s) c) (Some s) None)
+
+-- The symbol of length l whose code is c, if any (there is at most one: codes of one length
+-- are distinct).
+abbrev pub sym_with : List ℕ → ℕ → ℕ → Option ℕ
+sym_with lens l c = find_upto lens l c (length lens)
+
+abbrev pub hit : Option ℕ → ℕ → Option (ℕ × ℕ) → Option (ℕ × ℕ)
+hit (Some s) q _ = Some (s, q)
+hit None _ o = o
+
+-- Reading a code from bit p: having read k bits, read one more; if the stream has no more bits,
+-- there is no symbol; if the k + 1 bits read (first bit most significant, 3.1.1) are the code of a
+-- symbol of length k + 1, that symbol, and the code ends at bit p + k + 1; otherwise go on, up to
+-- length 15 (`f` counts the lengths left to try).
+abbrev pub scan : List ℕ → List ℕ → ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+scan lens b p zero k = None
+scan lens b p (suc f) k =
+    cond (has b p (suc k))
+        (hit (sym_with lens (suc k) (code_bits b p (suc k))) (p + suc k) (scan lens b p f (suc k)))
+        None
+
+-- The symbol whose code starts at bit p, and the position after it. With a prefix code (see
+-- `prefix_ok`) at most one code fits, so trying the lengths shortest first is no choice.
+abbrev pub decode : List ℕ → List ℕ → ℕ → Option (ℕ × ℕ)
+decode lens b p = scan lens b p 15 0
+
+-- The code lengths form a prefix code: Kraft's inequality, Σ_l bl_count[l] · 2^-l ≤ 1, here
+-- times 2^15. kraft_upto lens L is Σ_{1 ≤ l ≤ L} bl_count[l] · 2^(L - l), summed as Horner would. RFC 1951 does not say what a decoder does with code lengths that are
+-- "over-subscribed" (more codes than fit); like zlib, we refuse them. Incomplete codes are
+-- allowed: bits that are no code are an error when they are read.
+abbrev pub kraft_upto : List ℕ → ℕ → ℕ
+kraft_upto lens zero = 0
+kraft_upto lens (suc l) = 2 * kraft_upto lens l + bl_count lens (suc l)
+
+abbrev pub prefix_ok : List ℕ → Bool
+prefix_ok lens = leb (kraft_upto lens 15) 32768
+
+-- The decoder's tables (not part of the format; `decode-table` in proofs/Huffman.antt proves the
+-- table decoder equal to `decode`): bl_count for lengths 0 to l, and every symbol of length 1 to l,
+-- grouped by length, each group in increasing order.
+abbrev pub counts : List ℕ → ℕ → List ℕ
+counts lens zero = [ 0 ]
+counts lens (suc l) = counts lens l ++ [ bl_count lens (suc l) ]
+
+abbrev pub sorted : List ℕ → ℕ → List ℕ
+sorted lens zero = []
+sorted lens (suc l) = sorted lens l ++ by_length lens (suc l)
