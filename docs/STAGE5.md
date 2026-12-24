@@ -751,3 +751,25 @@ Pages are shown as ASCII with one style per line kind. Real pages need more.
 - A demo binary showing a JPEG from a disk on `/fb` with a QEMU screendump test (model: the
   Python transliteration), like `png/demo`.
 - New crate only; additions elsewhere limited to your test's lines in `tests/all.sh`/`Makefile`.
+
+## lazy: a store bigger than memory (crates `system/image`, `system/imagelib`, `system/store`, branch `lazy`)
+
+Parts 3 and 4 of `storage`, which were not attempted. Boot reads the whole disk and keeps every
+object in memory.
+- Boot reads record headers only (or a checkpointed index) and builds hash → (offset, length);
+  object bytes are read from `/disk` when asked for, and the hash is checked at read: proved,
+  a returned object hashes to the asked hash, or the read reports failure.
+- The model changes from "the store in memory equals the journal on disk" to "the index
+  describes the journal on disk"; `OnDisk`, `Ran`, `Handled`, `Did`, `Saves`, `save-disk`,
+  `save-boots` and the session theorem are restated over it, each with the reason. Commands
+  that read objects (`get`, `cat`, the browser's `store:` pages, the editor's open) gain disk
+  reads in their I/O contracts.
+- Plan the proof before coding: write the restated definitions and the list of theorems that
+  change into `system/image/README.md` first (commit it), then do the work in steps that each
+  build. If the full restatement cannot be finished, finish a smaller sound step instead
+  (for example: index built from headers at boot with bodies still cached, hash-checked) and
+  report exactly where it stands; never leave unproved code on the branch.
+- Test: a 64 MiB disk with a few thousand objects under QEMU `-m 256M`; boot time and memory
+  before and after.
+- Roots history (`roots`, `checkout ROOT`) only if the above is done.
+- You own `image`, `imagelib`, `store`; `desktop`, `edit/demo` only where a signature forces it.
