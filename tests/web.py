@@ -4,8 +4,8 @@
 Boots build/nucleus.elf with build/web.elf, a display, a disk whose store holds one object, and
 the network card on a UDP backend that this script relays to a user-network hub, answering DNS
 itself (as tests/fetch.py does: www.web.test is 10.0.2.2, any other name is NXDOMAIN). It serves
-linked .doc pages on 127.0.0.1:8092 (10.0.2.2:8092 for the guest), from its own sockets, and logs
-every request.
+linked .doc pages to the guest at 10.0.2.2:8092, from its own sockets, and logs every request (on
+the host the servers listen on free ports, which the relay maps to the guest's: see PORT).
 
 The session, by keyboard and mouse: open http://www.web.test:8092/index.doc by address; follow a
 relative link with Enter; click a link of the new page; go back twice; open a page that is not
@@ -55,10 +55,13 @@ fetchrig = module("fetchrig", "tests/fetch.py")          # the relay and the DNS
 model = module("session", "system/browse/demo/session.py")  # doc layout, font, browser keys, screen
 htmlmodel = module("htmlmodel", "system/html/model/model.py")  # HTML to doc text
 tlsrig = module("tlsrig", "tests/https.py")               # certificates and TLS servers
+qemulock = fetchrig.qemulock                              # the machine-wide QEMU lock, free ports
 TLS_NAMES = ("rsa.https.test", "ec.https.test", "wrong.https.test", "expired.https.test", "untrusted.https.test")
 fetchrig.NAMES = {n: bytes([10, 0, 2, 2]) for n in ("www.web.test",) + TLS_NAMES}
 
-PORT = 8092
+PORT = 8092      # the ports the guest sees at 10.0.2.2 (in the pages, the session's addresses and the
+REFUSED = 8099   # demo's start page); on the host the servers listen on free ports chosen at run
+                 # time, and the relay rewrites them in the TCP frames (tests/fetch.py's remap)
 SITE = "http://www.web.test:%d" % PORT
 LOAD_BG, BAR_TEXT = 0x5e81ac, 0xeceff4
 SECURE_BG, PLAIN_BG = 0x2e7d32, 0xbf616a
@@ -198,13 +201,11 @@ def tls_page(status, ctype, body, extra):
 
 
 class Server:
-    """HTTP/1.1 on 127.0.0.1:PORT; /slow.doc never answers (until the client closes)."""
+    """HTTP/1.1 for the guest's 10.0.2.2:PORT, on 127.0.0.1 at a free port (self.port); /slow.doc
+    never answers (until the client closes)."""
 
     def __init__(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", PORT))
-        self.sock.listen(8)
+        self.sock, self.port = qemulock.tcp_listener()
         self.requests = []
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -526,6 +527,7 @@ TLS_REQUESTS = {
 def main():
     log_path = "build/web.log"
     disk = "build/web-disk.img"
+    qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
     for name in "abcdefghijklmnop":
@@ -535,6 +537,7 @@ def main():
         server = Server()
         tls = {port: tlsrig.TlsServer(port, *chains[name], {path: tls_page(*page) for path, page in TLS_PAGES[port].items()})
                for port, name in ((8443, "rsa"), (8444, "ec"), (8445, "old"), (8446, "untrusted"))}
+        refused, refused_port = qemulock.closed_port()   # bound, not listening: connections refused
     except OSError as e:
         print("FAIL web: can't listen (%s)" % e)
         return 1
@@ -552,7 +555,8 @@ def main():
            "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
     relayer = threading.Thread(target=fetchrig.relay, daemon=True,
                                args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
-                                     stop, counts, dns, False))
+                                     stop, counts, dns, False,
+                                     {**{p: t.host_port for p, t in tls.items()}, PORT: server.port, REFUSED: refused_port}))
     relayer.start()
     sock = "build/web.qmp"
     cmd = ["timeout", "900", "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"), "-m", "256M",
@@ -562,7 +566,8 @@ def main():
            "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
            "-kernel", "build/nucleus.elf", "-initrd", "build/web.elf"]
     log = open(log_path, "w")
-    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
     lines = []
 
     def read_serial():
@@ -589,6 +594,7 @@ def main():
         relayer.join(2)
         reader.join(5)
         server.close()
+        refused.close()
         for t in tls.values():
             t.close()
         log.close()

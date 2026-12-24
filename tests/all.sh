@@ -1,5 +1,7 @@
 #!/bin/sh
 # Every test of `make test`. Exit statuses: 132 SIGILL, 133 SIGTRAP, 139 SIGSEGV.
+# Every QEMU runs under the machine-wide lock (tests/qlock.sh): tests/run.sh takes it itself; a
+# Python rig runs as `sh tests/qlock.sh timeout N python3 ...`, so its timeout starts once it holds it.
 # SMP=n runs on n CPUs (default 1).
 r=0
 t() { sh tests/run.sh "$@" || r=1; }
@@ -118,19 +120,19 @@ sh tests/editdemo.sh || r=1
 QARGS="-qmp unix:build/mouse.qmp,server=on,wait=off" FEED="python3 tests/qmp.py wait build/mouse.log 'mouse: reading' \
     && python3 tests/qmp.py mouse build/mouse.qmp" t mouse 0 'mouse: 28 0a fb 09 00 00 08 00 00;mouse ok' build/mouse.elf
 # netd answers ARP and ping on a UDP-backed card; the script stops QEMU itself
-timeout 200 python3 tests/netd.py || r=1
+sh tests/qlock.sh timeout 200 python3 tests/netd.py || r=1
 # the IP host fetches three pages over HTTP from the host, then again with frames dropped
-timeout 280 python3 tests/stack.py || r=1
-timeout 280 python3 tests/stack.py --lossy || r=1
+sh tests/qlock.sh timeout 280 python3 tests/stack.py || r=1
+sh tests/qlock.sh timeout 280 python3 tests/stack.py --lossy || r=1
 # URLs fetched by address and by name (DNS answered by the script), then again with frames dropped
-timeout 290 python3 tests/fetch.py || r=1
-timeout 290 python3 tests/fetch.py --lossy || r=1
+sh tests/qlock.sh timeout 290 python3 tests/fetch.py || r=1
+sh tests/qlock.sh timeout 290 python3 tests/fetch.py --lossy || r=1
 # the browser on the network (system/browse/web): a session over QMP against linked .doc pages served
 # by the script (DNS answered by it too), screendumps checked against its model, the requests logged
-timeout 420 python3 tests/web.py || r=1
+sh tests/qlock.sh timeout 420 python3 tests/web.py || r=1
 # https: fetch::Secure against TLS servers on the host (RSA and P-256 chains made on the spot;
 # wrong host, expired, untrusted root), redirects across http and https
-timeout 1600 python3 tests/https.py || r=1
+sh tests/qlock.sh timeout 1600 python3 tests/https.py || r=1
 # the system image, five boots on one disk (tests/image.sh)
 sh tests/image.sh || r=1
 # the system image on the display: keys over QMP, screendumps checked against a model, a reboot that
@@ -138,6 +140,6 @@ sh tests/image.sh || r=1
 sh tests/imagescreen.sh || r=1
 # the system as one program (system/desktop): a terminal on the persistent store and browsers on the
 # network in windows, over QMP; screendumps checked against a model; a reboot shows the object again
-timeout 900 python3 tests/desktop.py || r=1
+sh tests/qlock.sh timeout 900 python3 tests/desktop.py || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

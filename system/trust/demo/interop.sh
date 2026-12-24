@@ -51,11 +51,12 @@
 #      intermediate + xroot: the anchor's own constraint refuses it  -> bad_certificate (42)
 #  31. (wave 9) a P-256 leaf signed ecdsa-with-SHA256 by the P-384 intermediate: authenticated
 #      (refused before wave 9)
-# Usage: interop.sh DEMO-BINARY WORKDIR [PORT]
+# Usage: interop.sh DEMO-BINARY WORKDIR [PORT]  (PORT: the server's port on 127.0.0.1; by default a
+# free one, chosen at run time, so that runs at once from several worktrees do not collide)
 set -eu
 demo=$1
 work=$2
-port=${3:-48543}
+port=${3:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"
 cd "$work"

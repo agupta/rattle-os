@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """The stack demo on the nucleus: HTTP/1.0 GETs to a server on the host.
 
-Boots build/nucleus.elf with build/stack.elf as its program and the virtio-net
-card on QEMU's user networking, where the guest is 10.0.2.15 and 10.0.2.2:8089
-is the host's 127.0.0.1:8089. This script serves HTTP/1.0 there, from its own
-raw sockets so that it knows every byte it sends:
+Boots build/nucleus.elf with build/stack.elf as its program. The virtio-net card
+is on a UDP backend (QEMU's `dgram` netdev), and this script relays its frames to
+and from a user-network hub in the same QEMU (tests/fetch.py's relay), where the
+guest is 10.0.2.15 and 10.0.2.2 is the host. The demo has 10.0.2.2:8089 compiled
+in (system/stack/demo); this script serves HTTP/1.0 on a free host port chosen at
+run time, and the relay rewrites 8089 to it in the TCP frames, so that runs from
+several worktrees at once don't collide. It serves from its own raw sockets so
+that it knows every byte it sends:
 
   /small  a 200 response of about 300 bytes, then close;
   /big    a 200 response with a 40000-byte body (more than the guest's
@@ -15,9 +19,9 @@ The demo prints one line per GET with the byte count, the FNV-1a hash of the
 bytes, who closed first and whether the connection ended. The script checks
 each against what it sent, and that each request arrived intact.
 
-With --lossy the card is on a UDP backend (QEMU's `dgram` netdev) instead, and
-this script relays its frames to and from a user-network hub in the same QEMU,
-dropping every 7th frame in each direction, so the stack must retransmit.
+With --lossy the relay drops every 7th frame in each direction, so the stack must
+retransmit. (Before the rig's free ports, the run without --lossy put the card
+straight on QEMU's user networking; the frames the guest sees are the same.)
 
 The serial log is build/stack.log (build/stack_lossy.log with --lossy).
 Exit status 0 on a pass.
@@ -29,7 +33,12 @@ import sys
 import threading
 import time
 
-PORT = 8089
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qemulock  # noqa: E402  (the machine-wide QEMU lock, free ports)
+import fetch as rig  # noqa: E402  (the relay of tests/fetch.py)
+
+PORT = 8089  # the port the guest connects to at 10.0.2.2; the server's host port is chosen at run time
 SMALL_BODY = bytes((i * 7) % 251 for i in range(300 - 38))
 BIG_BODY = bytes((i * 13 + 5) % 256 for i in range(40000))
 
@@ -55,10 +64,7 @@ def fnv1a(data):
 
 class Server:
     def __init__(self):
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.sock.bind(("127.0.0.1", PORT))
-        self.sock.listen(8)
+        self.sock, self.port = qemulock.tcp_listener()
         self.requests = []
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
@@ -92,70 +98,38 @@ class Server:
         self.sock.close()
 
 
-def relay(card, hub, card_addr, hub_addr, stop, counts):
-    """Frames between the card's dgram netdev and the hub's, every 7th dropped each way."""
-    card.settimeout(0.05)
-    hub.settimeout(0.05)
-    n = {"out": 0, "in": 0}
-    while not stop.is_set():
-        for src, dst, addr, way in ((card, hub, hub_addr, "out"), (hub, card, card_addr, "in")):
-            try:
-                frame = src.recv(65536)
-            except socket.timeout:
-                continue
-            n[way] += 1
-            if n[way] % 7 == 0:
-                counts["dropped"] += 1
-                continue
-            dst.sendto(frame, addr)
-    counts.update(n)
-
-
-def free_udp():
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
-    return s, s.getsockname()[1]
-
-
-def free_port():
-    s, port = free_udp()
-    s.close()
-    return port
-
-
 def main(lossy):
     name = "stack_lossy" if lossy else "stack"
     log_path = "build/%s.log" % name
+    qemulock.hold()
     try:
         server = Server()
     except OSError as e:
-        print("FAIL %s: can't listen on 127.0.0.1:%d (%s)" % (name, PORT, e))
+        print("FAIL %s: can't listen (%s)" % (name, e))
         return 1
     stop = threading.Event()
     counts = {"dropped": 0}
-    relayer = None
-    card_net = ["-netdev", "user,id=n0"]
-    extra = []
-    if lossy:
-        card_sock, card_our = free_udp()
-        hub_sock, hub_our = free_udp()
-        card_qemu, hub_qemu = free_port(), free_port()
-        card_net = ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
-                    "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (card_qemu, card_our)]
-        extra = ["-netdev", "user,id=u0", "-netdev", "hubport,id=h0,hubid=1,netdev=u0",
-                 "-netdev", "dgram,id=d1,local.type=inet,local.host=127.0.0.1,local.port=%d,"
-                 "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (hub_qemu, hub_our),
-                 "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
-        relayer = threading.Thread(target=relay, daemon=True,
-                                   args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu), stop, counts))
-        relayer.start()
+    card_sock, card_our = rig.free_udp()
+    hub_sock, hub_our = rig.free_udp()
+    card_qemu, hub_qemu = rig.free_port(), rig.free_port()
+    card_net = ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+                "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (card_qemu, card_our)]
+    extra = ["-netdev", "user,id=u0", "-netdev", "hubport,id=h0,hubid=1,netdev=u0",
+             "-netdev", "dgram,id=d1,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+             "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (hub_qemu, hub_our),
+             "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
+    relayer = threading.Thread(target=rig.relay, daemon=True,
+                               args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
+                                     stop, counts, rig.Dns(), lossy, {PORT: server.port}))
+    relayer.start()
     cmd = ["timeout", "240", "qemu-system-x86_64", "-cpu", "max", "-smp", os.environ.get("SMP", "1"), "-m", "256M",
            "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none",
            "-device", "isa-debug-exit,iobase=0xf4,iosize=4"] + card_net + extra + [
            "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
            "-kernel", "build/nucleus.elf", "-initrd", "build/stack.elf"]
     log = open(log_path, "w")
-    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
     done = threading.Event()
     lines = []
 
@@ -209,8 +183,7 @@ def main(lossy):
             qemu.kill()
             qemu.wait()
         stop.set()
-        if relayer:
-            relayer.join(2)
+        relayer.join(2)
         reader.join(5)
         server.close()
         log.close()
