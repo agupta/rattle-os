@@ -1,0 +1,147 @@
+-- What the client writes to the transport (RFC 8446 section 5): a trace of record-layer actions
+-- on the write direction, and the bytes that trace puts on the wire.
+--
+-- The write direction is the pair (protected, write): `protected` says whether keys are installed
+-- (from ServerHello on), `write` is the record state (keys, sequence number, failed flag) of
+-- specs/Record.antt. An action is one of
+--   seal_act ty c   one record of type ty and content c, sealed by `seal_out`/`seal_next` (5.2: the
+--                   AEAD of c ‖ ty under the nonce of the current sequence number, which then goes
+--                   up by one; nothing once failed or at the last sequence number) and written;
+--   burn ty c       the same sealing, but the record is not written (the client sealed it and then
+--                   dropped it; its sequence number is used up all the same);
+--   install k       new keys k (7.3): the direction becomes `fresh k`, sequence number 0, and
+--                   protected from then on;
+--   clear b         bytes b written in the clear (a ClientHello record, or an alert before keys).
+-- A trace is legal (`Legal`) when every clear action comes before keys are installed and every
+-- seal comes after: so once keys are installed, every byte written is inside a record sealed under
+-- the current keys at the current sequence number.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Keys, RecordState, Phase, Start, Established
+from Rattle.tls.specs.Record use seal_out, seal_next, fresh
+from Rattle.tls.specs.Client use keyed_phase
+
+pub data Act : Type 0 where
+  seal_act : ℕ → List ℕ → Act
+  burn : ℕ → List ℕ → Act
+  install : Keys → Act
+  clear : List ℕ → Act
+
+-- The bytes of a sealing: the record, or nothing if the direction refused (failed, or used up).
+abbrev pub opt_bytes : Option (List ℕ) → List ℕ
+opt_bytes None = []
+opt_bytes (Some r) = r
+
+abbrev pub act_out : RecordState → Act → List ℕ
+act_out w (seal_act ty c) = opt_bytes (seal_out w ty c)
+act_out w (burn _ _) = []
+act_out w (install _) = []
+act_out w (clear b) = b
+
+abbrev pub act_w : RecordState → Act → RecordState
+act_w w (seal_act _ _) = seal_next w
+act_w w (burn _ _) = seal_next w
+act_w w (install k) = fresh k
+act_w w (clear _) = w
+
+abbrev pub act_p : Bool → Act → Bool
+act_p p (install _) = true
+act_p p _ = p
+
+-- A seal is legal only once keys are installed, with a content type (> 0) and at most 2^14 bytes
+-- of content (5.1, 5.2); clear bytes only before keys are installed.
+abbrev pub act_ok : Bool → Act → Type 0
+act_ok p (seal_act ty c) = (p ≡ true) × (0 < ty) × (length c ≤ 16384)
+act_ok p (burn ty c) = (p ≡ true) × (0 < ty) × (length c ≤ 16384)
+act_ok p (install _) = ⊤
+act_ok p (clear _) = p ≡ false
+
+-- Running a trace from (p, w): the bytes written, the final state, and whether it is legal.
+abbrev pub emit : Bool → RecordState → List Act → List ℕ
+emit p w [] = []
+emit p w (a ∷ rest) = act_out w a ++ emit (act_p p a) (act_w w a) rest
+
+abbrev pub end_w : RecordState → List Act → RecordState
+end_w w [] = w
+end_w w (a ∷ rest) = end_w (act_w w a) rest
+
+abbrev pub end_p : Bool → List Act → Bool
+end_p p [] = p
+end_p p (a ∷ rest) = end_p (act_p p a) rest
+
+abbrev pub Legal : Bool → List Act → Type 0
+Legal p [] = ⊤
+Legal p (a ∷ rest) = act_ok p a × Legal (act_p p a) rest
+
+-- One call of the client wrote exactly the bytes of a legal trace from its write direction
+-- (p0, w0) to (p1, w1): the output buffer went from o0 to o0 ++ emit p0 w0 acts.
+abbrev pub WireStep : Bool → RecordState → List ℕ → Bool → RecordState → List ℕ → Type 0
+WireStep p0 w0 o0 p1 w1 o1 =
+    (acts : List Act) × Legal p0 acts × (o1 ≡ o0 ++ emit p0 w0 acts) × (p1 ≡ end_p p0 acts)
+      × (w1 ≡ end_w w0 acts)
+
+-- The same, as a relation that composes by application: whatever trace led to (p1, w1, o1), the
+-- call extends it to a trace that leads to (p2, w2, o2). (`WireFrom` of one call implies its
+-- `WireStep`, from the empty trace; proofs/Wire.antt `from-ws`.)
+abbrev pub WireFrom : Bool → RecordState → List ℕ → Bool → RecordState → List ℕ → Type 0
+WireFrom p1 w1 o1 p2 w2 o2 =
+    (p : Bool) (w : RecordState) (o : List ℕ) → WireStep p w o p1 w1 o1 → WireStep p w o p2 w2 o2
+
+-- ---- Application data
+
+-- 5.1: application data is cut into fragments of at most 2^14 bytes, in order. `chunks_f` takes
+-- fuel; `chunks d` gives it the length of d, which is always enough.
+abbrev pub chunks_f : ℕ → List ℕ → List (List ℕ)
+chunks_f zero d = []
+chunks_f (suc f) d = cond (eqb (length d) 0) [] (take 16384 d ∷ chunks_f f (drop 16384 d))
+
+abbrev pub chunks : List ℕ → List (List ℕ)
+chunks d = chunks_f (length d) d
+
+-- The trace of sending application data d: one record of type application_data (23) per fragment.
+abbrev pub data_acts : List ℕ → List Act
+data_acts d = map (λ c. seal_act 23 c) (chunks d)
+
+-- The same records sealed and dropped (when sending fails part way, nothing is written).
+abbrev pub burn_acts : List ℕ → List Act
+burn_acts d = map (λ c. burn 23 c) (chunks d)
+
+-- What `send`'s loop keeps, at offset `at` into the data d, with output o so far and the write
+-- direction now at w (started at w0): what is left to seal, sealed from w, completes the trace of
+-- the whole data from w0 (written, or dropped).
+abbrev pub SendInv : RecordState → List ℕ → ℕ → List ℕ → RecordState → Type 0
+SendInv w0 d at o w =
+    (o ++ emit true w (map (λ c. seal_act 23 c) (chunks (drop at d))) ≡ emit true w0 (data_acts d))
+      × (end_w w (map (λ c. seal_act 23 c) (chunks (drop at d))) ≡ end_w w0 (data_acts d))
+      × (end_w w (map (λ c. burn 23 c) (chunks (drop at d))) ≡ end_w w0 (burn_acts d))
+
+-- The fragments, put back together.
+abbrev pub concat : List (List ℕ) → List ℕ
+concat [] = []
+concat (c ∷ cs) = c ++ concat cs
+
+-- ---- The third state invariant: when keys are installed
+
+-- Not yet started: no keys. Between ServerHello and the server's Finished: keys. Established: keys,
+-- and the server's Finished was checked (`verified`).
+abbrev pub start_phase : Phase → Bool
+start_phase Start = true
+start_phase _ = false
+
+abbrev pub est_phase : Phase → Bool
+est_phase Established = true
+est_phase _ = false
+
+abbrev pub WireOk : Phase → Bool → Bool → Type 0
+WireOk phase verified protected =
+    (start_phase phase ≡ true → protected ≡ false)
+      × (keyed_phase phase ≡ true → protected ≡ true)
+      × (est_phase phase ≡ true → (protected ≡ true) × (verified ≡ true))
