@@ -161,6 +161,9 @@ Clauses:
 | `Connection::step` | `authenticated` | once the client is `verified`, `Authenticated` holds, and `verified` is never reset |
 | `Connection::step` | `received`, `name` | `received` (a field: all the application data reported so far) grows by exactly `specs.app_data` of the returned events, in order; the server name is unchanged |
 | `Connection::authenticated` | | `result ≡ true → specs.Authenticated …` |
+| `Connection::authenticated` | `secure` | (wave 18, tlsproof) `result ≡ true → specs.Secure …`: `Authenticated` × `tls`'s `EstablishedOk` (the transcript is exactly ClientHello sent ‖ ServerHello ‖ EncryptedExtensions ‖ Certificate ‖ CertificateVerify ‖ Finished, and both directions use the RFC 8446 7.1/7.3 application traffic keys of the X25519 shared secret and that transcript) |
+| `Connection::is_connected` | `value`, `established` | (new, tlsproof) `result ≡ est_phase client.phase`; `result ≡ true → specs.Secure …`: reaching Established means `Secure` |
+| `Connection::step` | `secure` | (tlsproof) once the client is `verified`, `specs.Secure` holds |
 | `Connection::new` | `made`, `empty` | the verifier is the one given, the client's name is `host`, not verified; `received` is empty |
 | `Connection::start`, `send`, `close` | `same`, `kept` | the verifier is unchanged; the name and `received` are kept; `send` and `close` keep `Authenticated` |
 | `Connection::send` | `authenticated` | records come out only if `Authenticated` held before the call |
