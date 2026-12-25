@@ -210,6 +210,11 @@ builder:
   quote's lead, `lead_q`), in the builder and in `vstep` alike, so the text after a control in a
   blockquote does not get a second `> ` in the middle of its line.
 
+- (The style pass, `specs/Style.antt`.) A control with `display: block` or `list-item` is put
+  between `<p>` start tags: one before its start tag (`sy_vbs`), one after it if it is void
+  (`input`, `sy_vbv`), else after its end tag if it is still the innermost open element
+  (`sy_vbe`). So it is on a line of its own, as a browser shows a block-level control.
+
 So a control alone in its block (`<form><input name=q></form>`), a hidden input, a control outside
 every form, and a control whose block has no text before or after it are laid out on their own
 line, as before; a control that is a direct child of a form with text before it (`Query: <input>`)
@@ -242,10 +247,22 @@ buttons side by side, a heading with a control, a blockquote, a control alone, a
 `<br>` between two labelled fields, a control outside a form. The pages `forms.html`,
 `styled.html`, `table.html` changed (the controls beside their text are now joined).
 
-Not established: that the joins match a browser's inline formatting in general (no CSS `display`
-of a control is read: `display: block` on a control does not put it on its own line; a control
-with text before it is in that text's line whatever its parent element); a hidden input still ends
-the line of the text before it, as every control without a Field block ends its block.
+Proved of the style pass (`lemmas/Style.antt`: `fold-pass`, `href-pass`, `src-pass`,
+`targets-pass`, with the new `fbtog`, `hbtog`, `sbtog`, `tbtog`): the `<p>` tags add no link,
+picture, target or form, so the document's clauses through the pass keep their statements; the
+code (`vb1`, `vv1`, `vbe`, `btog2`, `step`) equals the spec. **Restated:** `sy_out` (the pass's
+output for one token) gains the three `<p>` toggles; `fold-pass` takes one more premise (a fold
+that leaves `<p>` tags alone), used by `forms-pass` with `fbtog`.
+
+Tested: `page_controls` also has a field with `display: block`, a textarea with `display:
+list-item` and a select whose class makes it a block (`model/model.py`'s style pass models the
+three toggles, and now reads `display: list-item` as 2, as css does).
+
+Not established: that the joins match a browser's inline formatting in general (only a control's
+own `display` is read; a control with text before it is in that text's line whatever its parent
+element; an inline element such as `<span>` with `display: block` around a control is not
+tested); a hidden input still ends the line of the text before it, as every control
+without a Field block ends its block.
 
 ### Checkboxes, radio buttons, passwords (wave 21, forms3 step 1)
 

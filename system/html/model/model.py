@@ -712,7 +712,7 @@ def css_value(k, v, par):
     if k == "white-space":
         return 1 if v in ("pre", "pre-wrap") else 0
     if k == "display":
-        return {"none": 3, "block": 1, "inline": 0}.get(v, 0)
+        return {"none": 3, "block": 1, "list-item": 2, "inline": 0}.get(v, 0)
     if k == "font-size":
         if v in SIZES:
             return SIZES[v]
@@ -844,6 +844,9 @@ def css_pass(events, ext=()):
             out.append(ev)
             continue
         vh = False
+        # (wave 31) the end of a non-void control with display: block or list-item, still innermost
+        ve = (kind == "end" and tag in ("textarea", "button", "select") and not hide and stack
+              and stack[-1][0][0] == tag and stack[-1][1]["display"] in (1, 2))
         if kind in ("start", "startend") and tag in ("template", "noscript"):
             hide += 1
         elif kind == "end" and tag in ("template", "noscript"):
@@ -860,9 +863,21 @@ def css_pass(events, ext=()):
             if tag in names:
                 del stack[len(names) - 1 - names[::-1].index(tag):]
         vh = vh and not shown_hidden
+        # (wave 31) a control with display: block or list-item between two <p> start tags
+        vb = False
+        if kind in ("start", "startend") and tag in ("input", "textarea", "button", "select") and not hide:
+            if tag in VOID:
+                d = style_of(tag, ev[2], stack)["display"]
+            else:
+                d = stack[-1][1]["display"] if stack else INITIAL["display"]
+            vb = d in (1, 2)
         if vh:
             out.append(("start", "template", []))
+        if vb:
+            out.append(("start", "p", []))
         out.append(ev)
+        if (vb and tag in VOID) or ve:
+            out.append(("start", "p", []))
         if vh:
             out.append(("end", "template"))
         now_hidden = any(st["display"] == 3 for _, st in stack)
