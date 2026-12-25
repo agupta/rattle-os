@@ -107,11 +107,12 @@ Scoping is ECMAScript's in strict mode: `let`/`const` per block with the tempora
 `let` binding per iteration of a `for`, closures capture their scope; assigning an undeclared
 name or a `const` throws.
 
-Built-ins (tested against node, not specified): `String`, `Number`, `parseInt`, `Error`,
-`TypeError`, `RangeError`, `Math.floor/ceil/abs/min/max/round`, `JSON.stringify` (plain data),
-`Object.keys`, `Array.isArray`; string methods `length indexOf slice substring split join`
-(arrays) `toUpperCase toLowerCase trim charAt charCodeAt includes concat toString`; array
-methods `length push pop map filter forEach concat join slice indexOf includes toString`.
+Built-ins: `String`, `Number`, `parseInt`, `Error`, `TypeError`, `RangeError`,
+`Math.floor/ceil/abs/min/max/round`, `JSON.stringify` (plain data), `Object.keys`,
+`Array.isArray`; string methods `length indexOf slice substring split toUpperCase toLowerCase
+trim charAt charCodeAt includes concat toString`; array methods `length push pop map filter
+forEach concat join slice indexOf includes toString`. Those with a spec are listed under "What
+is proved"; all are tested against node.
 
 ### Numbers
 
@@ -129,6 +130,70 @@ since `1 / -0` throws (node's `console.log` shows `-0`, but ECMAScript's ToStrin
 The corpus stays inside the range where this agrees with node.
 
 ## What is proved
+
+### The evaluator agrees with a big-step semantics
+
+`specs/Eval.antt` is a big-step semantics of the syntax tree over the heap model, with the three
+budgets as outcomes: expressions, variables and scopes (the dead zone of `let`/`const`, `var`
+hoisting, function declarations hoisted, closures), assignment, `if`, `while`, `do … while`,
+`for` (a fresh scope per round for `let`/`const`), `for … of`, `break`/`continue`/`return`,
+calls (closures, the host's functions through `Host::answer`, built-ins through
+`specs/Builtins.antt`), `throw`, `try`/`catch`/`finally`. `specs/Ops.antt` specifies the
+conversions (ToString, ToPrimitive, ToNumber), the operators (`+`, `==`, `<`, …) and property
+reads and writes. The spec is written against ECMAScript (with the departures below), not in
+terms of the code: an evaluation with `d` levels of depth left (`ev ans p d : Lv H`, a record of
+the program, the host's contract and the evaluation of an expression and of a statement) takes a
+level and a step, then evaluates the node; completions (`Done`) propagate with `then`.
+
+A spec result is `Sem H A = Option (St H × A)`: `Some (state, result)`, or `None` where the spec
+says nothing (UNSPECIFIED, marked so in the specs). The theorems are
+`Agrees (st.new, result) spec`, where `Agrees _ None = ⊤` and `Agrees x (Some y) = (x ≡ y)`:
+same result, same final heap and host state, same steps left, whenever the spec specifies the
+outcome. What is UNSPECIFIED is exactly: ToNumber of a string (StringToNumber, `specs/Ops.antt`
+`prim_number`, and the string cases of `==`), and the built-ins without a spec (below). Every
+other outcome is specified, so the theorems are `≡` for every program that converts no string to
+a number and calls none of those built-ins (the step, depth and heap budgets included).
+
+The clauses (all `ensures sem`, `src/eval.rt`), with `L = specs.ev H-Host.answer p.now d`:
+
+- `ev_expr`: `specs.Agrees (st.new, result) (L.expr st.old env e)`; `ev_stmt`: the same with
+  `L.stmt`. Stage 1 (expressions without calls) is the helpers `read_var`, `template`,
+  `ev_list`, `array_lit`, `object_lit`, `closure`, `unary`, `place`, `get_place`, `put_place`,
+  `update` (with `bump`), `binary`, `logic`, `assign`, `new_expr`, `make_error`.
+- Stage 2 (statements): `decl`, `declarator`, `block`, `run_list`, `hoist`, `hoist_decl`,
+  `has_lexical`, `while_loop`/`while_round`, `for_loop`/`for_init`/`for_rounds`/`for_round`/
+  `for_body`/`for_upd`, `copy_scope`, `for_of`/`for_of_rounds`/`of_round`/`of_scope`.
+- Stage 3 (calls and closures): `call`, `invoke`, `call_fun`, `bind_params`, `bind_vars`,
+  `host_call`, `run_program`.
+- Stage 4 (exceptions): `try_stmt`, `caught`, `catch_part`, `finally_part`.
+- The operators and conversions are `≡` their specs outright where the spec has no `None`
+  (`to_prim`, `to_text`, `put_text`, `arith`, `get_key`, `put_key`, `has_key`, …) and `Agrees`
+  for `to_number`, `loose_eq`, `less`, `plus`, `binop`.
+
+Loops are counted against the steps left when they start, plus one; each round takes a step, so
+the steps run out first and the count never decides an outcome. The lemmas for the loops and for
+`Agrees` through `then`, `with_ok`, rounds and `try` are in `proofs/Sem.antt` (`agrees-then`,
+`follows-then`, `follows-round`, `follows-ok`, `while_go-eq`, `while_next-pos`, …, in the default
+tactic); the hand proofs in `proofs/Eval.antt` (`ev-expr-at` unfolds a depth level).
+
+The `≡` reaches `ev_expr`, `ev_stmt`, `invoke`, `call_fun` and `run_program`; it does not reach
+`run`, `start` or `Engine` (their setup of the heap, the built-ins and the host table has no
+spec).
+
+### The built-ins with a spec
+
+`specs/Builtins.antt`, each proved (`ensures sem`, `src/builtins.rt`): `String` (`native_string`),
+`Number` (`native_number`), `parseInt` (`parse_int`, `parse_text`, `digit_run`, `radix_of`),
+`Error`/`TypeError`/`RangeError` (`make_error`), `Array.isArray` (`is_array`),
+`Math.floor`/`ceil`/`round`/`abs` (`math_round`), `Math.min`/`max` (`math_extremum`),
+`toString` (`call_method`), and on strings `indexOf`/`includes` (`str_search`, `find`,
+`matches_at`), `slice`/`substring` (`str_slice`), `charAt` (`str_char_at`), on arrays `join`
+(`array_join`, `join`); `native`, `call_method`, `string_method`, `array_method` agree with
+`specs.native_fn`/`method` and so with what the evaluator's spec calls. They read their numeric
+arguments with ToNumber, so they too are `Agrees` (exact unless an argument is a string that must
+become a number). `trimmed` (`specs.trim_bounds`) and `num` also have specs now.
+
+### The rest
 
 - **Totality** (`#![total]`): the lexer, parser, evaluator, built-ins, printer and entry points
   end on every input and never panic. Recursion is bounded by explicit depth budgets (sizes in
@@ -160,7 +225,14 @@ The corpus stays inside the range where this agrees with node.
   `specs.text_of` (`specs/Text.antt`); `Console`'s `call` equals its `answer` (`log_line`).
 - **The demo** is proved like any crate (its `main` with `always io { ⊤ }`).
 
-Mutation checks (each made the build fail, then restored): charging nothing in `charge`
+Mutation checks, this wave (each made the check of the named function fail, then restored):
+`null` evaluating to undefined (`eval-ev_expr`); `break` completing as `continue`
+(`eval-ev_stmt`); `finally` keeping its own normal completion (`eval-finally_part`); a `while`
+loop going back to its first-round form (`eval-while_loop`); `parseInt` dropping the sign
+(`builtins-parse_text`); no ToInt32 for the radix (`builtins-radix_of`); a call's normal end
+giving `null` (`eval-call_fun`); `find` skipping its last position (`builtins-find`).
+
+Earlier mutation checks (each made the build fail, then restored): charging nothing in `charge`
 (`heap-charge`); `new_str` charging one unit less, in code and spec together (`heap-new_str`:
 the `fits` invariant); `tick` taking no step (`heap-tick`); a `while` loop adding a step
 (`eval-while_loop`: `spent`); `global` raising the heap limit (`run-global`: `spent`); no depth
@@ -170,12 +242,16 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
 
 ## What is only tested
 
-- The evaluator's semantics: the corpus (`corpus/*.js`, 20 programs: arithmetic, strings,
+- That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
+  by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 20 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
   error). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
-- The built-ins (all of them).
+- The built-ins without a spec (`split`, `toUpperCase`, `toLowerCase`, `trim`, `charCodeAt`,
+  string `concat`, `push`, `pop`, `map`, `filter`, `forEach`, array `concat`, `slice`,
+  `indexOf`, `includes`, `JSON.stringify`, `Object.keys`) and StringToNumber (`str_number`).
 - The printer's round trip: for every corpus program, `print(parse(s))` parses, prints to the
   same text again, and runs with the same output. Not proved.
 - Budgets as outcomes (`budgets_are_outcomes`), the number model end to end (`exact_numbers`),
@@ -184,14 +260,25 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
 
 ## What is not established
 
-- **No big-step spec of the evaluator, and so no proof that the evaluator equals one.** The
-  brief asked for specs of expressions, variables, control flow and calls with the evaluator
-  proved equal; what is proved of the evaluator is totality, the bounds above, and that the
-  primitives it is built from (heap, numbers, truthiness, `typeof`, `===`) equal their specs.
-- The printer round trip is tested, not proved (`parse(print(a)) ≡ Some a` is not a theorem
-  here).
-- The built-ins and string-to-number conversion (`str_number`, `parseInt`, `Number`) have no
-  specs.
+- StringToNumber has no spec, so the evaluator's theorem is `Agrees`, not `≡`, wherever a
+  string becomes a number. The obstacle: `str_number` uses the lexer's `number`, which gives up
+  (RangeError) as soon as an intermediate value passes 2^53 - 1, where ECMAScript's value can
+  still be a safe integer: `Number("1000000000000000000000e-10")` is 100000000000 in node and a
+  RangeError here. A spec as ECMAScript reads it (the mathematical value of the literal) is not
+  what the code does; fixing the code needs exact big-number arithmetic on the digits. Left as a
+  known departure; no corpus program hits it.
+- The built-ins listed under "only tested" have no spec (UNSPECIFIED in `specs/Builtins.antt`).
+- **The printer round trip `parse(print(a)) ≡ Some a` is not proved.** The obstacle is in the
+  statement first: `Program` is an arena (`nodes`, `lists`, `atoms`, `root`), and `a` ranges over
+  every arena, including ones with unreachable nodes, another numbering of nodes or another
+  order of atoms, for which `parse(print(a))` (the parser's own numbering and interning) differs
+  from `a`; so as written it is false. A true statement is up to the tree denoted (or for `a` in
+  the image of `parse`), and proving that needs a spec of the parser as a grammar: precedence
+  climbing, automatic semicolon insertion (which depends on the lexer's newline tracking), the
+  order in which it allocates nodes, lists and atoms, and that the printer's parentheses and
+  separators re-parse to the same tree. None of that exists yet (the parser is proved total and
+  in bounds only); it is a project of its own, not attempted here.
+- `run`, `start` and `Engine` are not connected to the evaluator's spec (no spec of the setup).
 - The stack per depth unit is measured, not proved.
 - Time per step is not bounded by the step budget alone: string operations (`indexOf`, `split`,
   `+`) take time linear (or, for `indexOf`, the product of the lengths) in strings that the heap
@@ -201,7 +288,8 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
 
 - Numbers: the exact model above (RangeError instead of fractions, infinities and unsafe
   integers; no -0; `parseInt` past 2^53 - 1 throws; `==` with a numeric string outside the model
-  is false, `<` with one throws).
+  is false, `<` with one throws; converting a string whose digits pass 2^53 - 1 on the way, such
+  as `"1000000000000000000000e-10"`, throws even when the value is a safe integer).
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
   only; `trim` removes ASCII white space only.
@@ -230,6 +318,8 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
 `src/`: `lex.rt` (lexer), `parse.rt` (parser), `heap.rt` (state and heap primitives), `ops.rt`
 (conversions, operators, the number model), `eval.rt` (evaluator), `builtins.rt`, `run.rt`
 (`run`, `Engine`), `print.rt`, `tests.rt`, `corpus.rt` (generated). `specs/`: `Heap.antt`,
-`Numbers.antt`, `Text.antt`, `Impls.antt`. `proofs/`: `Invariants.antt` (loop invariants,
-sizes), `Heap.antt` (lemmas), `Console.antt`. `corpus/`: programs and node's outputs. `gen/`:
+`Numbers.antt`, `Text.antt`, `Ops.antt` (conversions, operators, properties), `Builtins.antt`,
+`Eval.antt` (the big-step semantics), `Impls.antt`. `proofs/`: `Invariants.antt` (loop
+invariants, sizes), `Heap.antt` (lemmas), `Sem.antt` (lemmas for `Agrees` and loops),
+`Eval.antt` (hand proofs), `Console.antt`. `corpus/`: programs and node's outputs. `gen/`:
 `corpus.py`. `demo/`: the Linux demo.

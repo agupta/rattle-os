@@ -1453,3 +1453,41 @@ From `image` on the display:
   `form_at fms n` finds is control `n - r + i` of `controls fms`) by recursion on `fms` with
   `nth-front`/`nth-back` over `++`; equalities of arithmetic like `n - r + i ≡ m` by `omega`
   given `r ≤ n` (`form-at-le`).
+
+## Proving an evaluator against a big-step spec (`system/script`, wave 22 scriptsem)
+
+- **A spec that leaves things open**: `Sem H A = Option (St H × A)` with `None` for UNSPECIFIED,
+  and theorems `Agrees (st.new, result) spec` (`Agrees _ None = ⊤`, `Agrees x (Some y) = x ≡ y`).
+  Sequencing is `then m k` (on `Done`) or `with_ok m k` (on `Result A Done`); one lemma per
+  combinator in the default ruleset, `Agrees (s, DNormal v) m → Agrees R (k s v) → Agrees R
+  (then m k)`, and the tactic proves whole evaluator functions.
+- **Depth levels as a record**: `Lv H` = { ans, prog, d, expr, stmt }, `ev ans p d = mk_lv ans p d
+  (evals ans p d)` with `evals` recursive on `d` and `mk_lv` not. If `ev` itself pattern-matches
+  on `d`, `(ev … d).d` is stuck and nothing about it is provable.
+- **Write every match arm as an explicit `return`**: a `match` whose arms join into one value
+  (`let r = match … ; … r`) gives the tactic one goal with a disjunction it does not split; the
+  same for `if c { a } else { b }` feeding a later call. Small helper functions with an `ensures`
+  (`is_string`, `not_halt`, `body_done`, `slice_bounds`) do better than inline matches to `bool`.
+- **A loop invariant for a spec with unspecified parts**: `Follows whole rest = (whole ≡ None) ⊎
+  (whole ≡ rest)`, i.e. `Follows (spec of the whole call) (spec from the current state)`. Lemmas
+  `follows-then : Agrees (s, DNormal v) m → Follows W (then m k) → Follows W (k s v)` and the like
+  in the ruleset make the steps automatic.
+- **Loops with fuel**: split the loop into a round function returning `Option Done` (or `Result
+  next Done`) and the loop; the spec `go f = round_then (round st) (λ st1. go (f - 1) st1)`
+  recursing on `zero`/`suc f`. The tactic does not unfold `go fuel` for a variable `fuel`: state
+  the invariant as `round_then (round …) (λ st1. next fuel st1)` with a separate `next zero =
+  halt; next (suc f) = go f`, and give the lemmas `go-eq : go f st ≡ round_then (round st) (next
+  f)` (refl by cases) and `next-pos : ¬ (f ≡ 0) → next f st ≡ go (f - 1) st`. A hand proof of
+  the `preserved` goal: `follows-round`, then `rw (next-pos …) at`, `rw (← fuel.is) at`, then
+  `rw (go-eq <all arguments given>) at` (with `_`s it rewrote the wrong occurrence).
+- An `elim` on a variable inside a lambda cannot recurse (`NotStructural`); write clauses.
+- Definitions are seen only below them in a file (or in a `mutual` block): order spec helpers
+  bottom-up, or pass the recursive call as a continuation (`var_one st sc name more`).
+- `rw e t` needs the right endpoint of `e` in the goal; to rewrite inside a hypothesis's type use
+  `subst (λ q. P q) e t` with the family written out.
+- An owned `Vec<T>` parameter is named plainly in a clause (`args`), a slice `&[T]` as
+  `args.now`; in a loop invariant a parameter `args` (clashing with the record of arguments) is
+  `now.args-2`.
+- The `for &x in s` loops' invariants over `now.x-iterator` (the rest of the list) are the easiest
+  to prove against a spec recursive on the list; replace `while i < len { … a[i] … }` with them
+  where the index is not needed.
