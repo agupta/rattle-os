@@ -1,0 +1,143 @@
+-- IEEE 754 binary64 ("double"), read from its 64 bits. This is the specification: every public
+-- function of the crate is stated as `result ≡` one of these functions (README.md, "What is
+-- proved"). It is written to be checked against IEEE 754-2019 sections 3.4 (binary interchange
+-- format), 4.3.1 (roundTiesToEven), 5.4.1, 5.10, 5.11, 6 (infinity, NaN, signed zero) and 7.4
+-- (overflow), and against ECMAScript's Number operations, without reading the code.
+--
+-- Every finite double is an integer multiple of 2^-1074, the smallest subnormal. So a finite
+-- value is given exactly as a sign and a natural number of these units (`mag`); an exact result
+-- of an operation is a sign and a nonnegative rational `p / q` of units, and `round` gives the
+-- double nearest to it. Every result is a bit pattern (a natural number below 2^64).
+
+from Prim.Native.Nat use log2, suc, zero
+from std.Bool use beq
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, max, min, not, refl,
+    true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- The sign bit, 2^63.
+abbrev pub TOP : ℕ
+TOP = 9223372036854775808
+
+-- The weight of the exponent field's lowest bit, 2^52 (also the hidden bit of a normal number).
+abbrev pub HID : ℕ
+HID = 4503599627370496
+
+-- +Infinity: exponent field 2047, fraction 0 (0x7FF0000000000000).
+abbrev pub INF : ℕ
+INF = 9218868437227405312
+
+-- The NaN every operation here returns when its result is NaN (0x7FF8000000000000, the quiet NaN
+-- with sign 0 and payload 0). IEEE 754 leaves the choice of NaN open (6.2.3).
+abbrev pub NAN : ℕ
+NAN = 9221120237041090560
+
+-- One unit is 2^-1074, so the number 1 is 2^1074 units.
+abbrev pub ONE : ℕ
+ONE = 2 ^ 1074
+
+-- The three fields of a pattern (3.4): sign, biased exponent (11 bits), trailing significand
+-- (52 bits).
+abbrev pub sign : ℕ → Bool
+sign b = leb TOP b
+
+abbrev pub field : ℕ → ℕ
+field b = b / HID % 2048
+
+abbrev pub frac : ℕ → ℕ
+frac b = b % HID
+
+abbrev pub is_nan : ℕ → Bool
+is_nan b = eqb (field b) 2047 && not (eqb (frac b) 0)
+
+abbrev pub is_inf : ℕ → Bool
+is_inf b = eqb (field b) 2047 && eqb (frac b) 0
+
+abbrev pub is_finite : ℕ → Bool
+is_finite b = not (eqb (field b) 2047)
+
+-- The magnitude of a finite pattern in units of 2^-1074 (3.4): a subnormal or zero (field 0) is
+-- frac * 2^-1074; a normal one is (1 + frac / 2^52) * 2^(field - 1023), which is
+-- (2^52 + frac) * 2^(field - 1) units. So the value of a finite b is
+-- (-1)^sign * mag b / 2^1074.
+abbrev pub mag : ℕ → ℕ
+mag b = cond (eqb (field b) 0) (frac b) ((HID + frac b) * 2 ^ (field b - 1))
+
+abbrev pub is_zero : ℕ → Bool
+is_zero b = is_finite b && eqb (mag b) 0
+
+-- The pattern with sign s and the given exponent field and fraction bits.
+abbrev pub sign_bit : Bool → ℕ
+sign_bit s = cond s TOP 0
+
+-- ±0 and ±Infinity.
+abbrev pub zero_of : Bool → ℕ
+zero_of s = sign_bit s
+
+abbrev pub inf_of : Bool → ℕ
+inf_of s = sign_bit s + INF
+
+---------------------------------------------------------------------------------------------------
+-- Rounding (4.3.1 roundTiesToEven, 7.4 overflow).
+
+-- p / d rounded to the nearest whole number; a tie goes to the even one. (d > 0.)
+unfoldable pub nearest : ℕ → ℕ → ℕ
+nearest p d =
+    cond (ltb (2 * (p % d)) d) (p / d) (cond (ltb d (2 * (p % d))) (p / d + 1) (p / d + p / d % 2))
+
+-- The double nearest to the exact value (-1)^s * (p / q) * 2^-1074 (q > 0), ties to even.
+--
+-- k is the exponent of the spacing of doubles (2^k units) around x = p / q: doubles in the
+-- binade [2^e, 2^(e+1)) of units are spaced 2^(e - 52) apart when e ≥ 52 (53 significant
+-- bits), and every whole number of units below 2^53 is a double (the subnormals and the first
+-- normal binade). So k = max(0, floor(log2 x) - 52), with `-` on ℕ stopping at 0, and the
+-- doubles around x are exactly the multiples r * 2^k with r ≤ 2^53. r is p / q / 2^k rounded
+-- to the nearest whole number, ties to the even r; an even r is a double whose last significand
+-- bit is 0 (also for r = 2^53, the next binade's first double).
+--
+-- The pattern of r * 2^k is k * 2^52 + r: for k = 0 that is r itself (a subnormal, or a normal
+-- with field 1), and for k > 0 (2^52 ≤ r ≤ 2^53) it has field k + 1 and fraction r - 2^52;
+-- r = 2^53 carries into the field. The largest finite double is 2045 * 2^52 + (2^53 - 1), so a
+-- pattern ≥ INF means the rounded value (with an unbounded exponent) is above the largest
+-- double, and the result is infinity (7.4). The sign of a zero result is s.
+unfoldable pub round : Bool → ℕ → ℕ → ℕ
+round s p q =
+    sign_bit s + min (((log2 (p / q) - 52) * HID) + nearest p (q * 2 ^ (log2 (p / q) - 52))) INF
+
+---------------------------------------------------------------------------------------------------
+-- Sign operations (5.5.1): they change only the sign bit, NaNs included.
+
+abbrev pub neg : ℕ → ℕ
+neg b = cond (sign b) (b - TOP) (b + TOP)
+
+abbrev pub abs : ℕ → ℕ
+abs b = cond (sign b) (b - TOP) b
+
+---------------------------------------------------------------------------------------------------
+-- Comparisons (5.11): NaN is unordered (every comparison false), -0 equals +0, -Infinity is
+-- below every other value and +Infinity above.
+
+-- The magnitude for comparing: an infinity counts as 2^2098 units (2^1024), above every finite
+-- magnitude (the largest is below 2^1024 * 2^1074).
+abbrev pub size : ℕ → ℕ
+size b = cond (is_inf b) (2 ^ 2098) (mag b)
+
+-- (-1)^s * x < (-1)^t * y for magnitudes x, y: a zero's sign doesn't count.
+abbrev pub below : Bool → ℕ → Bool → ℕ → Bool
+below false x false y = ltb x y
+below false x true y = false
+below true x false y = ltb 0 (x + y)
+below true x true y = ltb y x
+
+-- (-1)^s * x = (-1)^t * y.
+abbrev pub level : Bool → ℕ → Bool → ℕ → Bool
+level s x t y = eqb x y && (beq s t || eqb x 0)
+
+abbrev pub lt : ℕ → ℕ → Bool
+lt a b = not (is_nan a) && not (is_nan b) && below (sign a) (size a) (sign b) (size b)
+
+abbrev pub eq : ℕ → ℕ → Bool
+eq a b = not (is_nan a) && not (is_nan b) && level (sign a) (size a) (sign b) (size b)
+
+abbrev pub le : ℕ → ℕ → Bool
+le a b = lt a b || eq a b
