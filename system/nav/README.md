@@ -326,6 +326,31 @@ bytes` under `shown`; and the invariants), `Browser::cancel`, `Browser::pending`
 - **Taking the jar back**: after each step of the page's or the image's fetch, the session's jar
   becomes that fetch's jar (`Secure::jar`). So cookies set by a response, a redirect included,
   reach the next fetch.
+- **One jar for both fetches (wave 19, `specs.JarShared`, `specs.Merged`)**: after each step of
+  one fetch, the *other* fetch under way is given a copy of the session's new jar
+  (`Secure::set_jar`, an addition to `fetch`; `share_image`, `share_load`). So every fetch under
+  way always holds the session's jar, and each step starts from it: a cookie set on the image's
+  fetch is no longer lost when the page's fetch steps next, or the other way round. Clauses:
+  - `fetch_step` and `image_step`, **`shared`**: `JarShared self.new.jar self.new.load
+    self.new.image`: the page's fetch and the image's fetch (each if under way) hold exactly the
+    session's jar (`HeldBy j l`: `(machine l).jar ≡ j`).
+  - `fetch_step`, **`merged`**: `Merged self.old.load ev self.old.jar self.new.jar`: with no load
+    the jar is unchanged; on a plain step the new jar is `(settled (react (machine l) ev)).jar`,
+    the jar of the machine after the step, into which `fetch`'s `conclude_with` puts every
+    response's Set-Cookie headers (`jar_take`, redirects included). `image_step`, **`merged`**:
+    the same for the image's fetch (`self.old.image`).
+  - `begin`, `submit`, `cancel`, `resize`, `image_next`, `images_begin`, `images_stop`,
+    **`shared`**: `JarShared` before implies `JarShared` after (a fetch they start gets a copy of
+    the session's jar, and they change neither the jar nor the other fetch).
+  Together: from `Session::new` (no fetch: `JarShared` holds) through these methods, the machine
+  a step starts from holds the session's jar, so by `merged` the session's jar after the step is
+  the session's jar before it with the step's Set-Cookie headers applied. `input` (which calls
+  `begin`), `begin_wait` and `store_arrived` carry no `shared` clause (they start a fetch with a
+  copy of the jar, as `begin`, or none; not stated). On a TLS step `merged` says nothing (as for
+  the other clauses, `Secure` describes no TLS step of its machine), but `shared` still holds.
+  Mutation checks (built, failing, restored): `fetch_step` not sharing the jar with the image's
+  fetch (`shared` fails); `image_step` not taking the jar back from its fetch (`merged`/`held`
+  of `image_step_in` fail).
 - **`clock_of t`** reads t as YYYYMMDDHHMMSS and gives seconds since 1970, through wire's
   `civil_seconds`. It is 0 if a field is out of range. Proved `≡` the spec `clock_of`.
 - **Restated: `Started` and `Posted`**. Both gain the jar j:
@@ -475,17 +500,15 @@ bug would be caught.
   3. The redirect's GET carries exactly `Cookie: sid=abc123; par=1`, and so does `/secret` opened
      again later. The Secure cookie never goes over http, and `Domain=other.test` is refused.
   4. All five requests are checked byte for byte.
-- **The jar taken back after each step** is code only. No clause states it.
+- **The jar taken back after each step** is stated since wave 19 (`merged`, `shared`).
 
 ## What is not established
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an
   answer is shown under the resolved address is proved. Which error page goes with which `Error`
   is tested by `tests/web.py` (no such host, connection refused).
-- **Cookies when two fetches run at once** (wave 18): the page's and an image's fetch each start
-  from a copy, and the session keeps whichever was stepped last. A cookie set by one can be
-  lost if the other steps after it. A load that is given up (a new `begin`) gives back its jar
-  only up to its last step. Nothing is written to disk.
+- **Cookies when two fetches run at once**: fixed in wave 19 (`JarShared`, above): both fetches
+  hold the session's one jar between steps. Nothing is written to disk.
 - **Following an HTML page's links leaves them as they are.** `html`'s targets are resolved
   against the page's address, so they have a scheme, and `resolve`'s `absolute` clause then
   gives them back unchanged, without their fragment. That they have a scheme in nav's sense
