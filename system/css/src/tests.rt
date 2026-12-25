@@ -1,0 +1,433 @@
+//! Hand-written examples. They run, and are proved safe, but their assertions are only checked
+//! when they run. The generated cases against the Python model are in `model_tests.rt`.
+
+use crate::{parse, parse_declarations, Decl, Sheet};
+
+/// Declaration i of a list is (prop, kind, value, important).
+fn decl_is(d: &[Decl], i: usize, prop: u8, kind: u8, value: u32, important: bool) -> bool {
+    if i >= d.len() {
+        return false;
+    }
+    let x = d[i];
+    x.prop == prop && x.kind == kind && x.value == value && x.important == important
+}
+
+/// The declarations of rule r (none past the end).
+fn decls(s: &Sheet, r: usize) -> &[Decl] {
+    if r < s.rules.len() { s.rules[r].decls.as_slice() } else { &[] }
+}
+
+fn sels(s: &Sheet, r: usize) -> usize {
+    if r < s.rules.len() { s.rules[r].selectors.len() } else { 0 }
+}
+
+#[test]
+#[partial]
+fn simple_rule() {
+    let s = parse(b"p { color: red; font-weight: bold }");
+    assert!(s.rules.len() == 1);
+    assert!(sels(&s, 0) == 1);
+    let d = decls(&s, 0);
+    assert!(d.len() == 2);
+    assert!(decl_is(d, 0, 0, 0, 0xffff0000, false));
+    assert!(decl_is(d, 1, 2, 0, 700, false));
+}
+
+#[test]
+#[partial]
+fn comments_strings_and_at_rules() {
+    let s = parse(b"/* x { color: red } */ @import \"a;b\"; @font-face { src: url(x) } \
+        @media print { p { color: red } } @media screen, print { a { color: #0f0 } } \
+        b { background: url(\"}\") #123456 }");
+    assert!(s.rules.len() == 2);
+    assert!(decl_is(decls(&s, 0), 0, 0, 0, 0xff00ff00, false));
+    assert!(decl_is(decls(&s, 1), 0, 1, 0, 0xff123456, false));
+}
+
+#[test]
+#[partial]
+fn error_recovery() {
+    let s = parse(b"p { color: ; font-style: italic; margin-left: 3em; colour: red; color: rgb(1 2 3) !important }\
+        q { color: blue");
+    assert!(s.rules.len() == 2);
+    let d = decls(&s, 0);
+    assert!(d.len() == 3);
+    assert!(decl_is(d, 0, 3, 0, 1, false));
+    assert!(decl_is(d, 1, 8, 0, 48, false));
+    assert!(decl_is(d, 2, 0, 0, 0xff010203, true));
+    assert!(decl_is(decls(&s, 1), 0, 0, 0, 0xff0000ff, false));
+}
+
+#[test]
+#[partial]
+fn shorthands() {
+    let s = parse(b"h1 { margin: 1px 2px 3px 4px; padding: 0 5px; font: italic bold 12px/1.5 serif; background: inherit }");
+    let d = decls(&s, 0);
+    assert!(d.len() == 6);
+    assert!(decl_is(d, 0, 8, 0, 4, false));
+    assert!(decl_is(d, 1, 9, 0, 5, false));
+    assert!(decl_is(d, 2, 3, 0, 1, false));
+    assert!(decl_is(d, 3, 2, 0, 700, false));
+    assert!(decl_is(d, 4, 10, 0, 2, false));
+    assert!(decl_is(d, 5, 1, 1, 0, false));
+}
+
+#[test]
+#[partial]
+fn style_attribute() {
+    let v = parse_declarations(b"color: #0F0; background: url(x;y) blue } ; text-decoration: underline line-through");
+    let d = v.as_slice();
+    // background takes its one colour and does not check its other words, '}' included.
+    assert!(d.len() == 3);
+    assert!(decl_is(d, 0, 0, 0, 0xff00ff00, false));
+    assert!(decl_is(d, 1, 1, 0, 0xff0000ff, false));
+    assert!(decl_is(d, 2, 4, 0, 5, false));
+}
+
+use crate::{matches, specificity, Attr, El, Selector};
+use crate::bytes::{copy, tokens};
+use crate::matching::rule_match;
+
+/// An element: tag, id, classes (space separated), attributes ("name=value" separated by '|'),
+/// index.
+#[partial]
+pub(crate) fn el(tag: &[u8], id: &[u8], cls: &[u8], attrs: &[u8], index: usize) -> El {
+    let mut a = Vec::new();
+    let mut name = Vec::new();
+    let mut value = Vec::new();
+    let mut seen = false;
+    for &c in attrs {
+        if c == 124 {
+            a.push(Attr { name, value });
+            name = Vec::new();
+            value = Vec::new();
+            seen = false;
+        } else if !seen && c == 61 {
+            seen = true;
+        } else if seen {
+            value.push(c);
+        } else {
+            name.push(c);
+        }
+    }
+    if name.len() > 0 {
+        a.push(Attr { name, value });
+    }
+    El { tag: copy(tag), id: copy(id), classes: tokens(cls), attrs: a, index }
+}
+
+/// The selector list of `sel {}`.
+pub(crate) fn sel_list(sel: &[u8]) -> Vec<Selector> {
+    let mut text = copy(sel);
+    text.push(123);
+    text.push(125);
+    let s = parse(text.as_slice());
+    let crate::Sheet { rules } = s;
+    let mut out = Vec::new();
+    for r in rules {
+        let crate::Rule { selectors, decls: _ } = r;
+        for x in selectors {
+            out.push(x);
+        }
+    }
+    out
+}
+
+fn from(p: &[El], i: usize) -> &[El] {
+    if i <= p.len() { &p[i..] } else { &[] }
+}
+
+fn m(sel: &[u8], path: &[El]) -> bool {
+    let l = sel_list(sel);
+    if l.len() == 0 { false } else { matches(&l[0], path) }
+}
+
+fn spec(sel: &[u8]) -> u32 {
+    let l = sel_list(sel);
+    if l.len() == 0 { 99999999 } else { specificity(&l[0]) }
+}
+
+#[test]
+#[partial]
+fn specificity_examples() {
+    // Selectors 4, section 17's examples that use what is supported here.
+    assert!(spec(b"*") == 0);
+    assert!(spec(b"LI") == 1);
+    assert!(spec(b"UL LI") == 2);
+    assert!(spec(b"UL OL LI.red") == 1024 + 3);
+    assert!(spec(b"LI.red.level") == 2 * 1024 + 1);
+    assert!(spec(b"#x34y") == 1048576);
+    assert!(spec(b"a[href]:link > b:first-child") == 3 * 1024 + 2);
+}
+
+#[test]
+#[partial]
+fn matching_examples() {
+    let mut path = Vec::new();
+    path.push(el(b"li", b"", b"red level", b"lang=en-gb|data-x=a\tb", 0));
+    path.push(el(b"ol", b"", b"", b"", 2));
+    path.push(el(b"ul", b"top", b"", b"", 0));
+    path.push(el(b"body", b"", b"", b"", 1));
+    let p = path.as_slice();
+    assert!(m(b"li", p));
+    assert!(m(b"LI", p));
+    assert!(m(b"ul li", p));
+    assert!(m(b"ul > ol > li", p));
+    assert!(!m(b"ul > li", p));
+    assert!(m(b"body ol li:first-child", p));
+    assert!(!m(b"ol:first-child li", p));
+    assert!(m(b"#top li.red.level", p));
+    assert!(!m(b"#Top li", p));
+    assert!(m(b"[lang]", p));
+    assert!(m(b"[lang=\"en-gb\"]", p));
+    assert!(!m(b"[lang=en]", p));
+    assert!(m(b"li[DATA-X~=b]", p));
+    assert!(!m(b"li[data-x~=\"a b\"]", p));
+    assert!(m(b"*", p));
+    assert!(!m(b"li:hover", p));
+    assert!(!m(b"ol + li", p));
+    assert!(!m(b"li::before", p));
+    assert!(!m(b"ul ul li", p));
+    assert!(m(b"ul body", from(p, 3)) == false);
+    assert!(m(b"body ul ol", from(p, 1)));
+}
+
+#[test]
+#[partial]
+fn links_and_lists() {
+    let mut path = Vec::new();
+    path.push(el(b"a", b"", b"", b"href=/x", 3));
+    path.push(el(b"p", b"", b"", b"", 0));
+    let p = path.as_slice();
+    assert!(m(b"a:link", p));
+    assert!(m(b"p :LINK", p));
+    assert!(!m(b"area:link", p));
+    // The rest of a selector list counts when one of its selectors is not supported.
+    let l = sel_list(b"a:hover, p > a, a");
+    assert!(l.len() == 3);
+    assert!(rule_match(l.as_slice(), p) == Some(2));
+    let n = sel_list(b"a:visited, b");
+    assert!(rule_match(n.as_slice(), p) == None);
+}
+
+use crate::{computed, initial, Style};
+
+/// The computed style of the first element of `p` with one sheet and a style attribute, its
+/// parent's style computed the same way (without the attribute) up to the root.
+#[partial]
+fn style_of(sheet: &[u8], p: &[El], inline: &[u8]) -> Style {
+    let mut sheets = Vec::new();
+    sheets.push(parse(sheet));
+    let mut st = initial();
+    let mut k = p.len();
+    while k > 1 {
+        k -= 1;
+        st = computed(sheets.as_slice(), from(p, k), &[], &st);
+    }
+    let d = parse_declarations(inline);
+    computed(sheets.as_slice(), p, d.as_slice(), &st)
+}
+
+#[test]
+#[partial]
+fn cascade_order() {
+    let mut path = Vec::new();
+    path.push(el(b"em", b"e1", b"x", b"", 0));
+    path.push(el(b"p", b"", b"", b"", 1));
+    path.push(el(b"body", b"", b"", b"", 1));
+    let p = path.as_slice();
+    // Specificity beats source order; later wins among equals.
+    let s = style_of(b"#e1 { color: red } em { color: blue } .x { color: lime } em { color: navy }", p, b"");
+    assert!(s.color == 0xffff0000);
+    let s = style_of(b"em { color: blue } em { color: navy }", p, b"");
+    assert!(s.color == 0xff000080);
+    // The style attribute beats any selector; !important beats the style attribute; an
+    // important style attribute beats an important rule.
+    let s = style_of(b"#e1 { color: red }", p, b"color: blue");
+    assert!(s.color == 0xff0000ff);
+    let s = style_of(b"em { color: red !important }", p, b"color: blue");
+    assert!(s.color == 0xffff0000);
+    let s = style_of(b"#e1#e1 { color: red !important }", p, b"color: blue !important");
+    assert!(s.color == 0xff0000ff);
+    // Only matching rules count.
+    let s = style_of(b"div em { color: red } p > em { font-weight: bold }", p, b"");
+    assert!(s.color == 0xff000000);
+    assert!(s.weight == 700);
+}
+
+#[test]
+#[partial]
+fn inheritance() {
+    let mut path = Vec::new();
+    path.push(el(b"em", b"", b"", b"", 0));
+    path.push(el(b"p", b"", b"", b"", 1));
+    path.push(el(b"body", b"", b"", b"", 1));
+    let p = path.as_slice();
+    let sheet = b"body { color: green; background: yellow; margin-left: 10px; text-align: center; font-size: 20px }\
+        p { text-decoration: underline; white-space: pre; display: block; font-size: larger }";
+    let s = style_of(sheet, p, b"");
+    assert!(s.color == 0xff008000);
+    assert!(s.background == 0);
+    assert!(s.margin_left == 0);
+    assert!(s.align == 2);
+    assert!(s.white_space == 1);
+    assert!(s.display == 0);
+    assert!(s.decoration == 0);
+    assert!(s.lines == 1);
+    assert!(s.size == 5);
+    let s = style_of(sheet, p, b"background: inherit; color: initial; text-align: unset; font-size: smaller; text-decoration: line-through");
+    assert!(s.background == 0);
+    assert!(s.color == 0xff000000);
+    assert!(s.align == 2);
+    assert!(s.size == 4);
+    assert!(s.decoration == 4);
+    assert!(s.lines == 5);
+    let s = style_of(sheet, p, b"display: none; margin-left: inherit");
+    assert!(s.display == 3);
+    assert!(s.margin_left == 0);
+    let s = style_of(sheet, from(p, 1), b"margin-left: inherit; font: bold 12px serif");
+    assert!(s.margin_left == 10);
+    assert!(s.weight == 700);
+    assert!(s.size == 2);
+}
+
+use crate::print;
+use crate::bytes::same;
+use crate::{Part, Rule, Simple};
+
+fn simple_eq(a: &Simple, b: &Simple) -> bool {
+    match (a, b) {
+        (Simple::Tag(x), Simple::Tag(y)) => same(x.as_slice(), y.as_slice()),
+        (Simple::Universal, Simple::Universal) => true,
+        (Simple::Class(x), Simple::Class(y)) => same(x.as_slice(), y.as_slice()),
+        (Simple::Id(x), Simple::Id(y)) => same(x.as_slice(), y.as_slice()),
+        (Simple::HasAttr(x), Simple::HasAttr(y)) => same(x.as_slice(), y.as_slice()),
+        (Simple::AttrIs(x, v), Simple::AttrIs(y, w)) => same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice()),
+        (Simple::AttrIncludes(x, v), Simple::AttrIncludes(y, w)) => {
+            same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice())
+        }
+        (Simple::Link, Simple::Link) => true,
+        (Simple::FirstChild, Simple::FirstChild) => true,
+        (Simple::Never, Simple::Never) => true,
+        _ => false,
+    }
+}
+
+#[partial]
+fn part_eq(a: &Part, b: &Part) -> bool {
+    if a.comb != b.comb || a.simples.len() != b.simples.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.simples.len() {
+        if !simple_eq(&a.simples[i], &b.simples[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn sel_eq(a: &Selector, b: &Selector) -> bool {
+    if a.parts.len() != b.parts.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.parts.len() {
+        if !part_eq(&a.parts[i], &b.parts[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn rule_eq(a: &Rule, b: &Rule) -> bool {
+    if a.selectors.len() != b.selectors.len() || a.decls.len() != b.decls.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.selectors.len() {
+        if !sel_eq(&a.selectors[i], &b.selectors[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j = 0;
+    while j < a.decls.len() {
+        let x = a.decls[j];
+        let y = b.decls[j];
+        if !(x.prop == y.prop && x.kind == y.kind && x.value == y.value && x.important == y.important) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+#[partial]
+pub(crate) fn sheet_eq(a: &Sheet, b: &Sheet) -> bool {
+    if a.rules.len() != b.rules.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.rules.len() {
+        if !rule_eq(&a.rules[i], &b.rules[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// parse(print(parse(text))) is parse(text).
+#[partial]
+pub(crate) fn round_trips(text: &[u8]) -> bool {
+    let s = parse(text);
+    let t = parse(print(&s).as_slice());
+    sheet_eq(&s, &t)
+}
+
+#[test]
+#[partial]
+fn print_examples() {
+    let s = parse(b"UL > LI.a#B[X~=y][href='a\"b'] :hover, * { COLOR: RGB(10%, 0, 255) ! important; font: italic 1.5em/2 serif; margin: -3px 2em }");
+    let out = print(&s);
+    assert!(same(out.as_slice(), b"ul > li.a#B[x~=\"y\"][href='a\"b'] :never, *{color:#1a00ff!important;font-style:italic;font-weight:400;font-size:larger;margin-left:32px;}\n"));
+    assert!(round_trips(b"p{}"));
+    assert!(round_trips(b"a:link, a:first-child > b, c d e:visited {text-decoration: underline overline line-through; display: list-item}"));
+    assert!(round_trips(b"[a=\"x y;}{\"] { background: transparent; color: initial; font-size: 0; padding: inherit !important }"));
+    assert!(round_trips(b"@media screen { -x--y { white-space: pre-wrap; text-align: end; font-weight: 900 } } q{font-size:larger}"));
+    assert!(round_trips(b"a > > b, , [x='\\''], c { color: #fff }"));
+}
+
+/// The declarations printed as `print` prints them.
+pub(crate) fn decls_text(ds: &[Decl]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for d in ds {
+        crate::print::decl_text(&mut out, d);
+    }
+    out
+}
+
+/// The computed style of p[0] (its ancestors' computed in turn) is `want`, field by field in
+/// the order of `Style`.
+#[partial]
+pub(crate) fn styles_are(sheet: &[u8], p: &[El], inline: &[u8], want: &[u32]) -> bool {
+    let s = style_of(sheet, p, inline);
+    let got = [s.color, s.background, s.weight, s.italic, s.decoration, s.lines, s.align, s.display, s.white_space,
+        s.margin_left, s.padding_left, s.size];
+    if want.len() != 12 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 12 {
+        if got[i] != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

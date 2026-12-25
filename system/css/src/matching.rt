@@ -1,0 +1,162 @@
+//! Selector matching and specificity (`specs/Match.antt`).
+
+use crate::bytes::{copy, has_word, inc, is_ws, same, tokens};
+use crate::{Attr, El, Part, Selector, Simple};
+
+ghost { from native.List use get_or };
+
+fn attr_value(attrs: &[Attr], n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.attr_value attrs.now n.now }
+{
+    for a in attrs {
+        if same(a.name.as_slice(), n) {
+            return Some(copy(a.value.as_slice()));
+        }
+    }
+    None
+}
+
+fn has_attr(attrs: &[Attr], n: &[u8]) -> bool
+    ensures { result ≡ specs.has_attr attrs.now n.now }
+{
+    match attr_value(attrs, n) {
+        None => false,
+        Some(_) => true,
+    }
+}
+
+fn no_ws(v: &[u8]) -> bool
+    ensures { result ≡ specs.no_ws v.now }
+{
+    for &c in v {
+        if is_ws(c) {
+            return false;
+        }
+    }
+    true
+}
+
+fn simple_ok(x: &Simple, e: &El) -> bool
+    ensures { result ≡ specs.simple_ok x.now e.now }
+{
+    match x {
+        Simple::Tag(n) => same(n.as_slice(), e.tag.as_slice()),
+        Simple::Universal => true,
+        Simple::Class(n) => has_word(n.as_slice(), e.classes.as_slice()),
+        Simple::Id(n) => same(n.as_slice(), e.id.as_slice()),
+        Simple::HasAttr(n) => has_attr(e.attrs.as_slice(), n.as_slice()),
+        Simple::AttrIs(n, v) => match attr_value(e.attrs.as_slice(), n.as_slice()) {
+            None => false,
+            Some(a) => same(a.as_slice(), v.as_slice()),
+        },
+        Simple::AttrIncludes(n, v) => match attr_value(e.attrs.as_slice(), n.as_slice()) {
+            None => false,
+            Some(a) => 0 < v.len() && no_ws(v.as_slice()) && has_word(v.as_slice(), tokens(a.as_slice()).as_slice()),
+        },
+        Simple::Link => {
+            (same(e.tag.as_slice(), b"a") || same(e.tag.as_slice(), b"area")) && has_attr(e.attrs.as_slice(), b"href")
+        }
+        Simple::FirstChild => e.index == 0,
+        Simple::Never => false,
+    }
+}
+
+fn compound(xs: &[Simple], e: &El) -> bool
+    ensures { result ≡ specs.compound xs.now e.now }
+{
+    for x in xs {
+        if !simple_ok(x, e) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the first k compounds match at path[i..] (`specs.sel_k`).
+fn at(parts: &[Part], k: usize, path: &[El], i: usize) -> bool
+    requires { k ≤ length parts.now }
+    ensures { result ≡ specs.sel_k parts.now k (drop i path.now) }
+{
+    if k == 0 {
+        return true;
+    }
+    if i >= path.len() {
+        return false;
+    }
+    let p = &parts[k - 1];
+    if !compound(p.simples.as_slice(), &path[i]) {
+        return false;
+    }
+    if k == 1 {
+        return true;
+    }
+    if p.comb == 2 {
+        return at(parts, k - 1, path, i + 1);
+    }
+    let mut j = i + 1;
+    while j < path.len() {
+        if at(parts, k - 1, path, j) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Whether a complex selector matches the first element of a path (the element, then its
+/// ancestors): `specs.matches`.
+pub fn matches(sel: &Selector, path: &[El]) -> bool
+    ensures { result ≡ specs.matches sel.now path.now }
+{
+    at(sel.parts.as_slice(), sel.parts.len(), path, 0)
+}
+
+fn sp_step(s: (usize, usize, usize), x: &Simple) -> (usize, usize, usize)
+    ensures { result ≡ specs.sp_step s x.now }
+{
+    match x {
+        Simple::Id(_) => (inc(s.0), s.1, s.2),
+        Simple::Tag(_) => (s.0, s.1, inc(s.2)),
+        Simple::Universal => s,
+        _ => (s.0, inc(s.1), s.2),
+    }
+}
+
+fn small(n: usize) -> u32
+    ensures { result ≡ min n 1023 }
+{
+    if n < 1023 { n as u32 } else { 1023 }
+}
+
+/// The specificity of a complex selector, packed as a * 2^20 + b * 2^10 + c
+/// (`specs.specificity`).
+pub fn specificity(sel: &Selector) -> u32
+    ensures { result ≡ specs.specificity sel.now }
+    ensures { result < 1073741824 }
+{
+    let mut s = (0, 0, 0);
+    for p in sel.parts.as_slice() {
+        for x in p.simples.as_slice() {
+            s = sp_step(s, x);
+        }
+    }
+    small(s.0) * 1048576 + small(s.1) * 1024 + small(s.2)
+}
+
+/// The specificity of the most specific selector of the list that matches (`specs.rule_match`).
+pub(crate) fn rule_match(sels: &[Selector], path: &[El]) -> Option<u32>
+    ensures { result ≡ specs.rule_match sels.now path.now }
+    ensures { specs.small_opt result ≡ true }
+{
+    let mut b: Option<u32> = None;
+    for sel in sels {
+        if matches(sel, path) {
+            let sp = specificity(sel);
+            b = match b {
+                None => Some(sp),
+                Some(x) => Some(if x < sp { sp } else { x }),
+            };
+        }
+    }
+    b
+}

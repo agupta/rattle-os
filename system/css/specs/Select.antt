@@ -1,0 +1,215 @@
+-- Selector lists: the bytes of a rule's prelude to selectors (Selectors 4).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.css.specs.Words use k_color, k_background_color, k_font_weight, k_font_style, k_text_decoration,
+    k_text_align, k_display, k_white_space, k_margin_left, k_padding_left, k_font_size, k_background, k_margin,
+    k_padding, k_font, k_text_decoration_line, k_inherit, k_initial, k_unset, k_normal, k_bold, k_italic,
+    k_oblique, k_none, k_underline, k_overline, k_line_through, k_solid, k_double, k_dotted, k_dashed, k_wavy,
+    k_left, k_right, k_center, k_justify, k_start, k_end, k_inline, k_block, k_list_item, k_inline_block,
+    k_flex, k_grid, k_table, k_inline_flex, k_inline_grid, k_flow_root, k_contents, k_inline_table, k_pre,
+    k_pre_wrap, k_nowrap, k_pre_line, k_break_spaces, k_auto, k_px, k_em, k_rem, k_pt, k_xx_small, k_x_small,
+    k_small, k_medium, k_large, k_x_large, k_xx_large, k_xxx_large, k_smaller, k_larger, k_small_caps,
+    k_caption, k_icon, k_menu, k_message_box, k_small_caption, k_status_bar, k_link, k_first_child, k_never,
+    k_media, k_screen, k_all, k_only, k_not, k_important, k_transparent, k_a, k_area, k_href, k_rgb_open,
+    k_bang, k_comma, k_percent, k_cdo, k_cdc, k_black, k_silver, k_gray, k_grey, k_white, k_maroon, k_red,
+    k_purple, k_fuchsia, k_magenta, k_green, k_lime, k_olive, k_yellow, k_navy, k_blue, k_teal, k_aqua, k_cyan,
+    k_orange
+from Rattle.css.types use Simple, Tag, Universal, Class, Id, HasAttr, AttrIs, AttrIncludes, Link, FirstChild, Never,
+    Part, Selector, Sp
+from Rattle.css.specs.Bytes use is_ws, is_digit, is_letter, lower, is_start, is_name, ident_ok, eq_bytes, starts, byte, inc
+
+-- ---- What is read
+--
+-- A selector list is complex selectors separated by ',' (Selectors 4, 4.1). A complex selector
+-- is compound selectors joined by combinators: white space (descendant) or '>' (child), with
+-- white space allowed around '>'. A compound selector is an optional type selector (a name,
+-- read in lower case) or '*', then any of `.class`, `#id`, `[attr]`, `[attr=value]`,
+-- `[attr~=value]` (value an identifier or a quoted string; attribute names read in lower
+-- case) and pseudo-classes. `:link` and `:first-child` are supported; any other pseudo-class is
+-- `Never` and matches nothing. Names are identifiers without escapes (Bytes.ident_ok).
+--
+-- Anything else makes that complex selector invalid, and an invalid one becomes the selector
+-- `:never` (one compound holding `Never`), which matches nothing; the other selectors of the
+-- list still count. This covers: the sibling combinators `+` and `~`, a combinator with no
+-- compound on one side, pseudo-elements (`::x`), functional pseudo-classes (`:not(...)`), other
+-- attribute operators (`|=`, `^=`, `$=`, `*=`) and flags, namespaces, escapes, a string with an
+-- escape or a line feed, a type selector or `*` after another simple selector, and an empty
+-- selector.
+--
+-- The reader goes through the bytes once. Modes: 0 between simple selectors, 1 a type name,
+-- 2 a class name, 3 an id, 4 a pseudo-class name, 5 after '[', 6 an attribute name, 7 after
+-- it, 8 after '~', 9 before the value, 10 an unquoted value, 11 a quoted value, 12 after the
+-- value, 14 an invalid selector (skipped to the next ',' outside brackets, parentheses and
+-- strings; `depth` counts the brackets and parentheses open, `q` is the open string's quote).
+--
+-- `comb` is the combinator before the compound being read: 0 none yet (first compound),
+-- 1 white space seen after a compound, 2 '>' seen. `parts` holds the compounds read, `cur` the
+-- simple selectors of the compound being read.
+
+abbrev pub sp0 : List Selector → Sp
+sp0 out = record { out = out; parts = []; cur = []; comb = 0; mode = 0; buf = []; aname = []; aop = 0; q = 0; depth = 0 }
+
+abbrev pub never_sel : Selector
+never_sel = record { parts = [ record { comb = 0; simples = [ Never ] } ] }
+
+-- The compound being read is complete.
+abbrev pub push_part : Sp → Sp
+push_part s = cond (eqb (length s.cur) 0) s (record s { parts = s.parts ++ [ record { comb = s.comb; simples = s.cur } ]; cur = [] })
+
+-- The complex selector of the parts read (after push_part): invalid if it has no compound or
+-- ends with '>'.
+abbrev pub sel_of : Sp → Sp → Selector
+sel_of s t =
+    cond (eqb s.mode 14 || eqb (length t.parts) 0 || (eqb (length s.cur) 0 && eqb s.comb 2)) never_sel
+        (record { parts = t.parts })
+
+-- At ',' or the end: the selector is complete; the next starts.
+abbrev pub end_sel : Sp → Sp
+end_sel s = sp0 (s.out ++ [ sel_of s (push_part s) ])
+
+-- Into the invalid mode. Inside an attribute selector one bracket is open; inside a quoted
+-- value its string is.
+abbrev pub go_bad : Sp → Sp
+go_bad s = record s { mode = 14; depth = cond (leb 5 s.mode && leb s.mode 12) 1 0; q = cond (eqb s.mode 11) s.q 0 }
+
+abbrev pub bad_step : Sp → ℕ → Sp
+bad_step s b =
+    cond (ltb 0 s.q) (cond (eqb b s.q) (record s { q = 0 }) s)
+    (cond (eqb b 34 || eqb b 39) (record s { q = b })
+    (cond (eqb b 40 || eqb b 91) (record s { depth = inc s.depth })
+    (cond ((eqb b 41 || eqb b 93) && ltb 0 s.depth) (record s { depth = s.depth - 1 })
+    (cond (eqb b 44 && eqb s.depth 0) (end_sel s)
+    s))))
+
+abbrev pub bad : Sp → ℕ → Sp
+bad s b = bad_step (go_bad s) b
+
+-- '>': after a compound, or after the white space after one.
+abbrev pub child : Sp → ℕ → Sp
+child s b =
+    cond (ltb 0 (length s.cur)) (record (push_part s) { comb = 2 })
+    (cond (ltb 0 (length s.parts) && eqb s.comb 1) (record s { comb = 2 }) (bad s b))
+
+abbrev pub mode0 : Sp → ℕ → Sp
+mode0 s b =
+    cond (is_ws b) (cond (ltb 0 (length s.cur)) (record (push_part s) { comb = 1 }) s)
+    (cond (eqb b 62) (child s b)
+    (cond (eqb b 44) (end_sel s)
+    (cond (is_name b) (cond (eqb (length s.cur) 0) (record s { mode = 1; buf = [ lower b ] }) (bad s b))
+    (cond (eqb b 42) (cond (eqb (length s.cur) 0) (record s { cur = [ Universal ] }) (bad s b))
+    (cond (eqb b 46) (record s { mode = 2; buf = [] })
+    (cond (eqb b 35) (record s { mode = 3; buf = [] })
+    (cond (eqb b 58) (record s { mode = 4; buf = [] })
+    (cond (eqb b 91) (record s { mode = 5; aname = []; buf = []; aop = 0 })
+    (bad s b)))))))))
+
+-- After a simple selector, the byte that ended it is read again in mode 0 (or skipped as
+-- invalid).
+abbrev pub again : Sp → ℕ → Sp
+again s b = cond (eqb s.mode 14) (bad_step s b) (mode0 s b)
+
+abbrev pub simple_of : ℕ → List ℕ → Simple
+simple_of m n = cond (eqb m 1) (Tag n) (cond (eqb m 2) (Class n) (Id n))
+
+abbrev pub fin_name : Sp → Sp
+fin_name s = cond (ident_ok s.buf) (record s { mode = 0; buf = []; cur = s.cur ++ [ simple_of s.mode s.buf ] }) (go_bad s)
+
+-- Modes 1, 2, 3: a type selector's name is read in lower case, a class or id as it is.
+abbrev pub name_step : Sp → ℕ → Sp
+name_step s b = cond (is_name b) (record s { buf = s.buf ++ [ cond (eqb s.mode 1) (lower b) b ] }) (again (fin_name s) b)
+
+abbrev pub pseudo_of : List ℕ → Simple
+pseudo_of n = cond (eq_bytes n k_link) Link (cond (eq_bytes n k_first_child) FirstChild Never)
+
+abbrev pub fin_pseudo : Sp → Sp
+fin_pseudo s = cond (ident_ok s.buf) (record s { mode = 0; cur = s.cur ++ [ pseudo_of s.buf ] }) (go_bad s)
+
+-- Mode 4: a pseudo-class's name (ASCII case-insensitive); '(' makes it functional, which is not
+-- supported.
+abbrev pub pseudo_step : Sp → ℕ → Sp
+pseudo_step s b =
+    cond (is_name b) (record s { buf = s.buf ++ [ lower b ] })
+    (cond (eqb b 40) (bad s b) (again (fin_pseudo s) b))
+
+abbrev pub attr_of : ℕ → List ℕ → List ℕ → Simple
+attr_of op n v = cond (eqb op 1) (AttrIs n v) (AttrIncludes n v)
+
+-- Mode 12: after the value, only white space and ']'.
+abbrev pub attr12 : Sp → ℕ → Sp
+attr12 s b =
+    cond (is_ws b) s
+    (cond (eqb b 93 && ident_ok s.aname) (record s { mode = 0; aname = []; buf = []; cur = s.cur ++ [ attr_of s.aop s.aname s.buf ] })
+    (bad s b))
+
+-- Mode 7: after the attribute's name, ']', '=' or "~=".
+abbrev pub attr7 : Sp → ℕ → Sp
+attr7 s b =
+    cond (is_ws b) s
+    (cond (eqb b 93 && ident_ok s.aname) (record s { mode = 0; aname = []; cur = s.cur ++ [ HasAttr s.aname ] })
+    (cond (eqb b 61) (record s { mode = 9; aop = 1 })
+    (cond (eqb b 126) (record s { mode = 8 })
+    (bad s b))))
+
+abbrev pub attr_step : Sp → ℕ → Sp
+attr_step s b =
+    cond (eqb s.mode 5) (cond (is_ws b) s (cond (is_name b) (record s { mode = 6; aname = [ lower b ] }) (bad s b)))
+    (cond (eqb s.mode 6) (cond (is_name b) (record s { aname = s.aname ++ [ lower b ] }) (attr7 (record s { mode = 7 }) b))
+    (cond (eqb s.mode 7) (attr7 s b)
+    (cond (eqb s.mode 8) (cond (eqb b 61) (record s { mode = 9; aop = 2 }) (bad s b))
+    (cond (eqb s.mode 9)
+        (cond (is_ws b) s
+        (cond (eqb b 34 || eqb b 39) (record s { mode = 11; q = b; buf = [] })
+        (cond (is_name b) (record s { mode = 10; buf = [ b ] }) (bad s b))))
+    (cond (eqb s.mode 10)
+        (cond (is_name b) (record s { buf = s.buf ++ [ b ] })
+        (cond (ident_ok s.buf) (attr12 (record s { mode = 12 }) b) (bad s b)))
+    (cond (eqb s.mode 11)
+        (cond (eqb b s.q) (record s { mode = 12; q = 0 })
+        (cond (eqb b 92 || eqb b 10) (bad s b) (record s { buf = s.buf ++ [ b ] })))
+    (attr12 s b)))))))
+
+abbrev pub sel_step : Sp → ℕ → Sp
+sel_step s b =
+    cond (eqb s.mode 0) (mode0 s b)
+    (cond (leb s.mode 3) (name_step s b)
+    (cond (eqb s.mode 4) (pseudo_step s b)
+    (cond (leb s.mode 12) (attr_step s b)
+    (bad_step s b))))
+
+-- At the end of the bytes: a name being read is complete; inside an attribute selector the
+-- selector is invalid.
+abbrev pub sel_finish : Sp → Sp
+sel_finish s =
+    end_sel (cond (eqb s.mode 0 || eqb s.mode 14) s
+        (cond (leb s.mode 3) (fin_name s) (cond (eqb s.mode 4) (fin_pseudo s) (go_bad s))))
+
+-- `<!--` and `-->` (and white space) before a rule's prelude are dropped (CSS Syntax 3, 5.4.1:
+-- CDO and CDC tokens at the top level). `skip_junk f l i` is the position after them from i,
+-- with fuel f.
+abbrev pub skip_junk : ℕ → List ℕ → ℕ → ℕ
+skip_junk zero l i = i
+skip_junk (suc f) l i =
+    cond (ltb i (length l))
+        (cond (is_ws (byte l i)) (skip_junk f l (i + 1))
+        (cond (starts k_cdo (drop i l)) (skip_junk f l (min (i + 4) (length l)))
+        (cond (starts k_cdc (drop i l)) (skip_junk f l (min (i + 3) (length l))) i)))
+        i
+
+abbrev pub strip_cdo : List ℕ → List ℕ
+strip_cdo l = drop (skip_junk (length l) l 0) l
+
+-- The selector list of a prelude.
+abbrev pub selectors : List ℕ → List Selector
+selectors pre = (sel_finish (foldl sel_step (sp0 []) (strip_cdo pre))).out

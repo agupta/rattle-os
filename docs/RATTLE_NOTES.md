@@ -1354,3 +1354,30 @@ From `image` on the display:
   builder's fold state (`(Builder × Ctx) × (Bool × ℕ)`) and an invariant `FormOk` (the count is
   `length (ctl_list (foldl fstep fs0 d))`) let html prove "the field's number is its control's"
   with no second pass over the tokens.
+## CSS (wave 20, css)
+
+- **Code that mirrors its spec one function to one function proves itself**: in `css` (a byte
+  machine of ~15 fields, a selector machine, value parsers, matching, the cascade, a printer)
+  nearly every goal went to the default tactic once each `fn f` had `ensures { result ≡ specs.f
+  … }` (or `self.new ≡ specs.f self.old b`) with the same branches in the same order. The only
+  hand work was loop invariants of the form `foldl step now.acc now.x-iterator ≡ foldl step init
+  now.list.now`, and a few index lemmas in the ruleset (`drop_next`, `take_next`,
+  `set_of_length-le`, `take_of_length-le`, `drop_of_length-le`).
+- **`com` is a reserved word in AnTT**: a struct field named `com` breaks the generated specs.
+  So is a constructor name used as a variable: `inl` (from the prelude import) cannot name a
+  `bool` argument in a spec.
+- **`use Lib.specs.Words` brings no names, and a glob import of a sibling module is refused**:
+  list the names (a generated import line works), or put `pub from M use *` in `specs/Lib.antt`.
+  Two spec modules that both define a name (`hex6`, `value`, `add_rule`) clash as globs in the
+  generated files even if neither is used: keep spec names unique across the crate's modules.
+- **`replicate 11 x` does not normalise for the default tactic**; spell the list out
+  (`x ∷ x ∷ … ∷ []`) when the code pushes 11 times.
+- **A recursive function needs a `-size` measure** in `proofs/Invariants.antt` (`abbrev pub
+  M-f-size : M-f-size-type; M-f-size args… = k`), like a loop's measure.
+- **A lemma about a fold over a list of records is easiest by index, not membership**: state
+  "element i" as `i < length l` and `get_or l i x0` (no `Option` to invert), recurse on the list
+  and the index together, and pass the step's monotonicity and length invariance as arguments
+  (`proofs/Cascade.antt` `fold-has`). `grind_qf` with `get_or-set_same`, `get_or-set-ne` and
+  `set_of_length-le` at their arguments proved the step lemmas over `set` in one line each.
+- **Helpers that return a borrowed slice from an `Option`** (`Option<&[u8]>`) do not match the
+  spec's `Option (List ℕ)` (the reference wrapper shows up); return an owned copy instead.

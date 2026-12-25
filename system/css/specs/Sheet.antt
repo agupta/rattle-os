@@ -1,0 +1,234 @@
+-- Style sheets: bytes to rules (CSS Syntax 3, sections 4 and 5, with its error recovery).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.css.specs.Words use k_color, k_background_color, k_font_weight, k_font_style, k_text_decoration,
+    k_text_align, k_display, k_white_space, k_margin_left, k_padding_left, k_font_size, k_background, k_margin,
+    k_padding, k_font, k_text_decoration_line, k_inherit, k_initial, k_unset, k_normal, k_bold, k_italic,
+    k_oblique, k_none, k_underline, k_overline, k_line_through, k_solid, k_double, k_dotted, k_dashed, k_wavy,
+    k_left, k_right, k_center, k_justify, k_start, k_end, k_inline, k_block, k_list_item, k_inline_block,
+    k_flex, k_grid, k_table, k_inline_flex, k_inline_grid, k_flow_root, k_contents, k_inline_table, k_pre,
+    k_pre_wrap, k_nowrap, k_pre_line, k_break_spaces, k_auto, k_px, k_em, k_rem, k_pt, k_xx_small, k_x_small,
+    k_small, k_medium, k_large, k_x_large, k_xx_large, k_xxx_large, k_smaller, k_larger, k_small_caps,
+    k_caption, k_icon, k_menu, k_message_box, k_small_caption, k_status_bar, k_link, k_first_child, k_never,
+    k_media, k_screen, k_all, k_only, k_not, k_important, k_transparent, k_a, k_area, k_href, k_rgb_open,
+    k_bang, k_comma, k_percent, k_cdo, k_cdc, k_black, k_silver, k_gray, k_grey, k_white, k_maroon, k_red,
+    k_purple, k_fuchsia, k_magenta, k_green, k_lime, k_olive, k_yellow, k_navy, k_blue, k_teal, k_aqua, k_cyan,
+    k_orange
+from Rattle.css.types use Decl, Rule, Selector, Lx
+from Rattle.css.specs.Bytes use is_ws, lows, eq_bytes, starts, byte, words
+from Rattle.css.specs.Value use decl_of
+from Rattle.css.specs.Select use selectors, strip_cdo
+
+-- ---- Limits
+--
+-- A sheet keeps at most MAX_RULES rules (later ones are dropped) and a rule at most MAX_DECLS
+-- declarations (after shorthands are expanded; later ones are dropped). Nothing else is bounded
+-- except by the input: every other part of the result is made of the input's bytes.
+
+abbrev pub MAX_RULES : ℕ
+MAX_RULES = 10000
+
+abbrev pub MAX_DECLS : ℕ
+MAX_DECLS = 100
+
+-- ---- @media (Media Queries 4, 2 and 3)
+--
+-- The at-rule's name (after '@', in any case) is `media`, followed by white space, '(' or
+-- nothing.
+abbrev pub is_media : List ℕ → Bool
+is_media buf = starts k_media (lows buf) && (eqb (length buf) 5 || is_ws (byte buf 5) || eqb (byte buf 5) 40)
+
+-- Its query list applies to this screen if it is empty, or if one of its queries (separated by
+-- ',') starts, after an optional `only`, with the media type `screen` or `all`, or with a
+-- condition in parentheses (media type `all`). Media features are not evaluated: they are taken
+-- to hold. A query starting with `not`, or with any other media type (`print`, ...), does not
+-- apply. State: (applies so far, the query has a first word, that word was good, `only` seen).
+abbrev pub mq_step : Bool × Bool × Bool × Bool → List ℕ → Bool × Bool × Bool × Bool
+mq_step s w =
+    cond (eq_bytes w k_comma) (s.0 || (s.1 && s.2), false, false, false)
+    (cond (not s.1 && not s.3 && eq_bytes w k_only) (s.0, s.1, s.2, true)
+    (cond (not s.1) (s.0, true, eq_bytes w k_screen || eq_bytes w k_all || eqb (byte w 0) 40, s.3) s))
+
+abbrev pub mq_result : List (List ℕ) → Bool × Bool × Bool × Bool → Bool
+mq_result ws r = eqb (length ws) 0 || r.0 || (r.1 && r.2)
+
+abbrev pub media_ok : List ℕ → Bool
+media_ok buf = mq_result (words (drop 5 buf)) (foldl mq_step (false, false, false, false) (words (drop 5 buf)))
+
+-- ---- The reader
+--
+-- One pass over the bytes. Comments (`/* ... */`) are removed wherever they are outside
+-- strings; strings (between '"' or '\'') and escapes ('\' and the byte after it) are kept as they
+-- are but have no structural meaning; '(', '[' and '{' open blocks that run to the matching
+-- ')', ']' or '}' (a closer that does not match the innermost block is an ordinary byte), and
+-- inside a block nothing ends a rule or a declaration. `stack` holds the closers of the open
+-- blocks. An unescaped line feed ends a string (CSS Syntax 3, 4.3.5: a bad string).
+--
+-- Modes: 0 between rules, 1 a qualified rule's prelude (`buf`), 2 an at-rule's name and
+-- prelude (`buf`, after '@'), 3 a declaration's name (`buf`), 4 its value (`val`), 5 skipping an
+-- at-rule's block. `media` counts the `@media` blocks open whose rules are kept. `pre` is the
+-- prelude of the rule whose block is being read and `decls` its declarations so far. `inline`
+-- is set when reading a style attribute (a declaration list with no braces around it).
+--
+-- Error recovery (CSS Syntax 3, 5.4): a qualified rule ends at the '}' that closes its block;
+-- a prelude with no block (at the end of the input) is dropped; inside a kept @media block a
+-- '}' that closes the @media block drops a prelude being read; a declaration ends at ';' or at
+-- the '}' of its rule; a declaration without ':' is dropped, and so is one whose name or value
+-- `decl_of` does not accept; at the end of the input an open rule and its last declaration are
+-- kept. At-rules other than @media (and @media whose queries do not apply) are skipped whole:
+-- up to ';', or to the end of their block.
+
+abbrev pub lx0 : Lx
+lx0 = record { mode = 0; media = 0; inline = false; quote = 0; esc = false; incom = false; star = false; slash = false;
+    stack = []; buf = []; val = []; pre = []; decls = []; rules = [] }
+
+-- A byte goes to the text being read: the value in mode 4, `buf` in modes 1, 2, 3.
+abbrev pub put : Lx → ℕ → Lx
+put s b =
+    cond (eqb s.mode 4) (record s { val = s.val ++ [ b ] })
+    (cond (eqb s.mode 1 || eqb s.mode 2 || eqb s.mode 3) (record s { buf = s.buf ++ [ b ] }) s)
+
+-- A '/' that turned out to start a comment is taken back. If it was the first byte of a
+-- prelude, the reader is between rules again.
+abbrev pub unput : Lx → Lx
+unput s =
+    cond (eqb s.mode 4) (record s { val = take (length s.val - 1) s.val })
+    (cond (eqb s.mode 1 && eqb (length s.buf) 1) (record s { mode = 0; buf = [] })
+    (cond (eqb s.mode 1 || eqb s.mode 2 || eqb s.mode 3) (record s { buf = take (length s.buf - 1) s.buf }) s))
+
+abbrev pub closer : ℕ → ℕ
+closer b = cond (eqb b 40) 41 (cond (eqb b 91) 93 (cond (eqb b 123) 125 0))
+
+abbrev pub is_closer : ℕ → Bool
+is_closer b = eqb b 41 || eqb b 93 || eqb b 125
+
+abbrev pub last : List ℕ → ℕ
+last l = get_or l (length l - 1) 0
+
+-- After a block closes: a skipped at-rule's block that closed ends the skipping.
+abbrev pub after_pop : Lx → Lx
+after_pop t = cond (eqb t.mode 5 && eqb (length t.stack) 0) (record t { mode = 0 }) t
+
+abbrev pub popped : Lx → Lx
+popped s = after_pop (record s { stack = take (length s.stack - 1) s.stack })
+
+-- A byte with no meaning for the rule structure (or any byte inside a block).
+abbrev pub nested : Lx → ℕ → Lx
+nested s b =
+    cond (eqb b 34 || eqb b 39) (record (put s b) { quote = b })
+    (cond (eqb b 92) (record (put s b) { esc = true })
+    (cond (ltb 0 (closer b)) (record (put s b) { stack = s.stack ++ [ closer b ] })
+    (cond (is_closer b && ltb 0 (length s.stack) && eqb (last s.stack) b) (popped (put s b))
+    (put s b))))
+
+abbrev pub add_rule : List Rule → Rule → List Rule
+add_rule rs r = cond (ltb (length rs) MAX_RULES) (rs ++ [ r ]) rs
+
+abbrev pub rule_of : List ℕ → List Decl → Rule
+rule_of pre ds = record { selectors = selectors pre; decls = take MAX_DECLS ds }
+
+abbrev pub open_block : Lx → Lx
+open_block s = record s { mode = 3; pre = s.buf; buf = []; val = []; decls = [] }
+
+abbrev pub end_decl : Lx → Lx
+end_decl s = record s { mode = 3; decls = s.decls ++ decl_of s.buf s.val; buf = []; val = [] }
+
+abbrev pub close_rule : Lx → Lx
+close_rule s = record s { mode = 0; rules = add_rule s.rules (rule_of s.pre s.decls); pre = []; decls = []; buf = []; val = [] }
+
+abbrev pub close_media : Lx → Lx
+close_media s = record s { mode = 0; media = s.media - 1; buf = [] }
+
+-- '{' after an at-rule's prelude: a kept @media block (at most 1000 deep), or a block to skip.
+abbrev pub at_open : Lx → Lx
+at_open s =
+    cond (is_media s.buf && media_ok s.buf && ltb s.media 1000) (record s { mode = 0; media = s.media + 1; buf = [] })
+        (record s { mode = 5; buf = []; stack = [ 125 ] })
+
+abbrev pub prelude : Lx → ℕ → Lx
+prelude s b =
+    cond (eqb b 123) (open_block s)
+    (cond (eqb b 125 && ltb 0 s.media) (close_media s) (nested s b))
+
+abbrev pub top : Lx → ℕ → Lx
+top s b =
+    cond (is_ws b) s
+    (cond (eqb b 64) (record s { mode = 2; buf = [] })
+    (cond (eqb b 125 && ltb 0 s.media) (record s { media = s.media - 1 })
+    (prelude (record s { mode = 1; buf = [] }) b)))
+
+abbrev pub at : Lx → ℕ → Lx
+at s b =
+    cond (eqb b 59) (record s { mode = 0; buf = [] })
+    (cond (eqb b 123) (at_open s)
+    (cond (eqb b 125 && ltb 0 s.media) (close_media s) (nested s b)))
+
+abbrev pub name : Lx → ℕ → Lx
+name s b =
+    cond (eqb b 58) (record s { mode = 4; val = [] })
+    (cond (eqb b 59) (record s { buf = [] })
+    (cond (eqb b 125 && not s.inline) (close_rule s) (nested s b)))
+
+abbrev pub value : Lx → ℕ → Lx
+value s b =
+    cond (eqb b 59) (end_decl s)
+    (cond (eqb b 125 && not s.inline) (close_rule (end_decl s)) (nested s b))
+
+-- A byte outside comments, strings and escapes.
+abbrev pub structural : Lx → ℕ → Lx
+structural s b =
+    cond (eqb s.mode 0) (top s b)
+    (cond (ltb 0 (length s.stack) || eqb s.mode 5) (nested s b)
+    (cond (eqb s.mode 1) (prelude s b)
+    (cond (eqb s.mode 2) (at s b)
+    (cond (eqb s.mode 3) (name s b) (value s b)))))
+
+abbrev pub in_string : Lx → ℕ → Lx
+in_string s b =
+    cond s.esc (record (put s b) { esc = false })
+    (cond (eqb b 92) (record (put s b) { esc = true })
+    (cond (eqb b s.quote || eqb b 10) (record (put s b) { quote = 0 }) (put s b)))
+
+abbrev pub step : Lx → ℕ → Lx
+step s b =
+    cond s.incom (cond (s.star && eqb b 47) (record s { incom = false; star = false }) (record s { star = eqb b 42 }))
+    (cond (ltb 0 s.quote) (in_string s b)
+    (cond s.esc (record (put s b) { esc = false })
+    (cond (s.slash && eqb b 42) (record (unput s) { incom = true; star = false; slash = false })
+    (structural (record s { slash = eqb b 47 }) b))))
+
+-- The end of the input: an open rule (and its last declaration) is kept.
+abbrev pub finish : Lx → Lx
+finish s = cond (eqb s.mode 3) (close_rule s) (cond (eqb s.mode 4) (close_rule (end_decl s)) s)
+
+-- A UTF-8 byte order mark at the start is dropped (CSS Syntax 3, 3.2). (`@charset` is skipped
+-- like any other unsupported at-rule; other non-ASCII bytes are name bytes.)
+abbrev pub strip_bom : List ℕ → List ℕ
+strip_bom b = cond (starts [ 239, 187, 191 ] b) (drop 3 b) b
+
+-- The rules of a style sheet's bytes.
+abbrev pub parse : List ℕ → List Rule
+parse b = (finish (foldl step lx0 (strip_bom b))).rules
+
+-- A style attribute's declarations (CSS Style Attributes, 3): a declaration list without
+-- braces; a '}' is an ordinary byte here.
+abbrev pub lx_inline : Lx
+lx_inline = record lx0 { mode = 3; inline = true }
+
+abbrev pub finish_inline : Lx → Lx
+finish_inline s = cond (eqb s.mode 4) (end_decl s) s
+
+abbrev pub parse_declarations : List ℕ → List Decl
+parse_declarations b = take MAX_DECLS (finish_inline (foldl step lx_inline b)).decls
