@@ -598,6 +598,7 @@ def session():
         ("dump", "g"),
         ("keys", ["n", "ret"]),
         ("dump", "h"),
+        ("wait", "web: images done 0"),   # the tag soup's img is asked for (404) before the page is left
         ("keys", ["b", "n", "ret"]),
         ("dump", "i"),
         ("keys", ["b", "n", "ret"]),
