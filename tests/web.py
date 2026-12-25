@@ -21,7 +21,8 @@ have, a server with an expired leaf and one whose chain leads to a root the brow
 sent gzipped (Content-Encoding: gzip), shown decoded; then images (wave 14): an HTML page with a
 PNG wider than the page (scaled down), a baseline JPEG, an Adam7-interlaced PNG, an interlaced GIF
 placed on its screen with a transparent colour (wave 16), and a broken image (its alt label stays),
-and an https: page whose http: image is not fetched and whose https: JPEG is; quit.
+and an https: page whose http: image is not fetched and whose https: JPEG is; a page with a style
+sheet (wave 23: bold, italic, hidden elements and controls, headings by font-size); quit.
 
 The TLS servers and their certificates are those of tests/https.py (made on the spot with openssl,
 TLS 1.3 servers on Python's ssl). The two test roots (RSA and P-256) are added to the browser's
@@ -228,6 +229,9 @@ GIF_ARGS = dict(sw=48, sh=32, fw=40, fh=24, left=4, top=4,
                 gpal=GIF_PAL, trans=3, interlace=True)
 TILES_GIF = gifmake.make(**GIF_ARGS)
 TILES_PX = [p & 0xffffff if p >> 24 else 0x101418 for p in gifmake.expect(**GIF_ARGS)]
+# Wave 23: a page with a style sheet (classes, ids, display: none, font-size headings), html's
+# corpus page; the model converts it with model.py's own CSS model.
+STYLED_HTML = open("system/html/model/pages/styled.html", "rb").read()
 PICS_HTML = b"""<!DOCTYPE html><html><head><title>Pictures</title></head><body>
 <h1>Pictures</h1>
 <p>A PNG wider than the page:</p>
@@ -337,6 +341,7 @@ PAGES = {
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
+    "/styled.html": (b"200 OK", b"text/html", STYLED_HTML, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
     "/img/inter.png": (b"200 OK", b"image/png", INTER_PNG, b""),
@@ -755,6 +760,8 @@ def session():
         ("keys", ["g"] + typed("https://rsa.https.test:8443/pics.doc") + ["ret"]),
         ("wait", "web: images done 1"),
         ("dump", "s"),
+        ("keys", ["g"] + typed(SITE + "/styled.html") + ["ret"]),   # wave 23: style sheets
+        ("dump", "t"),
         ("keys", ["q"]),
     ]
 
@@ -824,7 +831,7 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/sub/x.png",   # wave 14: the tag soup's img (404: its alt label stays)
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
-             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png"]]
+             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html"]]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -839,7 +846,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefghijklmnopqrs":
+    for name in "abcdefghijklmnopqrst":
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

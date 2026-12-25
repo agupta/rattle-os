@@ -346,8 +346,9 @@ fail; bold at weight 700 in the code only: `style::marks` unproved; the subheadi
 `<input>` (`sy_hd`, spec and code): `fhd` fails (it would be a control).
 
 **A page without CSS gives exactly the document it did before**: checked, not proved, on the whole
-html test corpus (the 11 pages of `model/pages/` against the unchanged `model/model.py`, and every
-other test of `src/tests.rt`): 0 differences. The first run differed on one page
+html test corpus (the 11 pages of `model/pages/` against `model/model.py`, which then had no CSS,
+and every other test of `src/tests.rt`), and on the pages of the system rigs (`tests/web.py`,
+`tests/desktop.py`, `tests/forms.py` pixel-compare against their models): 0 differences. The first run differed on one page
 (`images.html`: an image inside `pre` ends the builder's preformatted block, so the text after it
 was given the code mark); `pre` was then added to the elements a block's end closes, and the corpus
 has no difference since. Not proved because the builder's style flags (`wb`, `wi`, `wc`, reset at
@@ -359,6 +360,15 @@ content becomes a `Comment` token; the clause `result ≡ specs.tokenize bytes` 
 `to_document`'s spec (through `styled`); `to_document`, `visible`, `FieldFrom`, `LinkFrom`,
 `FieldPair` moved from `specs/Doc.antt` to `specs/Page.antt` (same definitions; nav's imports
 follow).
+
+**Styled pages against a model:** `model/model.py` gained a small CSS model of its own
+(`css_pass`: type, class, id and descendant selectors, specificity and order, style attributes,
+the same built-in sheet, a plain stack of open elements; for pages whose elements nest properly),
+used for pages that have CSS. `model/pages/styled.html` (classes, an id, a descendant selector
+undoing the built-in italic, a later rule undoing bold, `display: none` on a span with a link, a
+div and an input, font-size headings, `white-space: pre`, a style attribute) is generated into
+`src/pages.rt` like the other pages and passes; the two corpus pages with (irrelevant) CSS are
+unchanged. `tests/web.py` opens the same page in the browser and compares the screen (dump `t`).
 
 Differences from CSS: the built-in sheet takes part in the cascade like the page's (no origins), so
 a page rule of lower specificity than a built-in one (`* {font-weight: normal}` against `b`) loses
