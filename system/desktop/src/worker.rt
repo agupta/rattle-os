@@ -15,7 +15,7 @@ use gfx::Surface;
 use nav::formview::{Act, FormView};
 use nav::session::Outcome;
 use nav::SubmitError;
-use nav::{Loading, Progress, Session};
+use nav::{Loading, Persist, Progress, Session};
 use stack::{Config, Output, Stack};
 use std::mem;
 
@@ -37,6 +37,9 @@ const BAR_TEXT: u32 = 0xeceff4;
 const LOAD_BG: u32 = 0x5e81ac;
 const SECURE_BG: u32 = 0x2e7d32;
 const PLAIN_BG: u32 = 0xbf616a;
+/// Wave 36: the profile is saved (if it changed) at most once in this many ticks (5 s), and when a
+/// browser window closes.
+const SAVE_TICKS: usize = 25;
 
 /// What the main thread (and the `/net` reader) tell the network thread.
 #[derive(Drop)]
@@ -63,6 +66,9 @@ pub enum ToWeb {
     /// Wave 16: the object with this hash that session n's `store:` load waits for, as the main
     /// thread read it from the disk (`None`: no such object, or the read failed).
     Object(usize, [u8; 32], Option<Vec<u8>>),
+    /// Wave 36: the browser's profile file as the main thread read it from the root directory at
+    /// start (`None`: there is none, so the profile is kept in memory and never saved).
+    Profile(Option<Vec<u8>>),
 }
 
 // ---- The stack's steps (what is written to /net)
@@ -184,6 +190,17 @@ pub struct Web {
     dirty: Vec<usize>,
     /// False once the main thread has gone.
     live: bool,
+    /// Wave 36: the one cookie jar and the one profile every browser window shares. They are lent
+    /// to the session being stepped (`hold`, `nav::Session::share_with`) and taken back before
+    /// another is stepped or the profile is saved (`release`); `holder` is the number of the
+    /// session that has them.
+    jar: jar::Jar,
+    persist: Persist,
+    holder: Option<usize>,
+    /// Whether the profile is saved (the root directory had the file at start), and the ticks
+    /// since the last save.
+    saving: bool,
+    since_save: usize,
 }
 
 /// The anchors of `roots` that x509 parses (a session with an anchor it can't parse fails).
@@ -217,6 +234,11 @@ impl Web {
             out,
             dirty: Vec::new(),
             live: true,
+            jar: jar::Jar::new(),
+            persist: Persist::fresh(),
+            holder: None,
+            saving: false,
+            since_save: 0,
         }
     }
 
@@ -224,9 +246,120 @@ impl Web {
     pub fn finish(self) {
         let Web {
             tabs: _, st: _, cfg: _, seed: _, queue: _, built_in: _, anchors: _, entropy: _, asked: _,
-            now: _, clock: _, out, dirty: _, live: _,
+            now: _, clock: _, out, dirty: _, live: _, jar: _, persist: _, holder: _, saving: _, since_save: _,
         } = self;
         let _rest = out.close();
+    }
+
+    /// Wave 36: takes the shared jar and profile back from the session that has them, if any.
+    fn release(&mut self) {
+        let h = match self.holder {
+            Some(h) => h,
+            None => return,
+        };
+        self.holder = None;
+        match self.find(h) {
+            Some(j) => {
+                if j < self.tabs.len() {
+                    self.tabs[j].s.share_with(&mut self.jar, &mut self.persist);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Wave 36: lends the shared jar and profile to session i (its fetches under way get copies
+    /// of the jar), so what it does (cookies set, pages shown, bookmarks) goes into them.
+    fn hold(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        match self.holder {
+            Some(h) => {
+                if h == n {
+                    return;
+                }
+            }
+            None => {}
+        }
+        self.release();
+        if i < self.tabs.len() {
+            self.tabs[i].s.share_with(&mut self.jar, &mut self.persist);
+            self.holder = Some(n);
+        }
+    }
+
+    /// Wave 36: the profile file the main thread read at start: decoded into the shared profile
+    /// (one that does not decode gives the empty profile, and the file is kept until a save), its
+    /// unexpired cookies into the shared jar; logged.
+    fn load_profile(&mut self, file: Option<Vec<u8>>) {
+        self.release();
+        self.saving = match &file {
+            Some(_) => true,
+            None => false,
+        };
+        let mut line = Vec::new();
+        match file {
+            None => push_all(&mut line, b"desktop: web: no profile file; the profile is not saved\n"),
+            Some(bytes) => {
+                let (p, ok) = Persist::from_file(bytes.as_slice());
+                if ok {
+                    self.persist = p;
+                } else {
+                    self.persist = Persist::fresh();
+                    push_all(&mut line, b"desktop: web: the profile file does not decode; starting empty (the file is kept)\n");
+                }
+            }
+        }
+        self.jar.cookies = self.persist.cookies_for(nav::session::clock_of(self.now));
+        push_all(&mut line, b"desktop: web: profile: ");
+        push_number(&mut line, self.persist.profile().history.len());
+        push_all(&mut line, b" visits, ");
+        push_number(&mut line, self.persist.profile().bookmarks.len());
+        push_all(&mut line, b" bookmarks, ");
+        push_number(&mut line, self.jar.cookies.len());
+        push_all(&mut line, b" cookies\n");
+        self.log(line);
+    }
+
+    /// Wave 36: if the profile is saved and changed since it was last written
+    /// (`Persist::save_bytes`), sends its new file to the main thread, which owns the disk and
+    /// saves it as `browser.profile` in the root directory.
+    fn save_profile(&mut self) {
+        self.since_save = 0;
+        if !self.saving {
+            return;
+        }
+        self.release();
+        match self.persist.save_bytes(self.jar.cookies.as_slice()) {
+            Some(bytes) => {
+                let copy = wire::bytes::copy(bytes.as_slice());
+                self.persist.wrote(bytes);
+                self.send(Message::Profile(copy));
+            }
+            None => {}
+        }
+    }
+
+    /// Wave 36: `m` on session i: bookmarks its page, or removes its bookmark; logged.
+    fn toggle_bookmark(&mut self, i: usize) {
+        self.hold(i);
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        let url = wire::bytes::copy(self.tabs[i].s.browser.target());
+        let given = wire::bytes::copy(self.tabs[i].s.page_title());
+        let title = if given.len() > 0 { given } else { self.tabs[i].s.browser.line_bytes(0) };
+        let added = self.tabs[i].s.persist.toggle_bookmark(url.as_slice(), title.as_slice());
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web ");
+        push_number(&mut line, n);
+        push_all(&mut line, if added { b": bookmark added " } else { b": bookmark removed " });
+        push_all(&mut line, url.as_slice());
+        push_all(&mut line, b"\n");
+        self.log(line);
     }
 
     fn send(&mut self, m: Message) {
@@ -429,6 +562,12 @@ impl Web {
             Progress::Shown => {
                 self.log_page(i, b"got");
                 self.mark(n);
+                // Wave 36: the page shown goes into the shared profile's history.
+                self.hold(i);
+                if i < self.tabs.len() {
+                    let t = nav::session::clock_of(self.now);
+                    self.tabs[i].s.record_shown(t);
+                }
             }
             Progress::Failed => {
                 self.log_page(i, b"failed");
@@ -450,6 +589,10 @@ impl Web {
         };
         if !paging {
             self.step_image(i, ev);
+            return;
+        }
+        self.hold(i);
+        if i >= self.tabs.len() {
             return;
         }
         let mut queue = mem::replace(&mut self.queue, Vec::new());
@@ -483,6 +626,10 @@ impl Web {
             Some(l) => wire::bytes::copy(l.url.as_slice()),
             None => return,
         };
+        self.hold(i);
+        if i >= self.tabs.len() {
+            return;
+        }
         let n = self.tabs[i].n;
         let mut queue = mem::replace(&mut self.queue, Vec::new());
         let mut out = Vec::new();
@@ -667,12 +814,20 @@ impl Web {
             None => return,
         };
         self.prepare(i);
+        self.hold(i);
         if i >= self.tabs.len() {
             return;
         }
         match &input {
             Input::Key(c) => {
                 if self.panel_key(i, *c) {
+                    return;
+                }
+                // Wave 36: m (outside the address line and the controls) toggles the bookmark.
+                if i < self.tabs.len() && *c == b'm' && !self.tabs[i].s.browser.editing()
+                    && self.tabs[i].s.browser.typing().is_none()
+                {
+                    self.toggle_bookmark(i);
                     return;
                 }
             }
@@ -903,6 +1058,7 @@ impl Web {
     }
 
     fn close(&mut self, n: usize) {
+        self.release();
         match self.find(n) {
             Some(i) => {
                 let dropped = self.tabs[i].s.cancel();
@@ -914,6 +1070,7 @@ impl Web {
                 if i < self.tabs.len() {
                     let _gone = self.tabs.remove(i);
                 }
+                self.save_profile();
             }
             None => {}
         }
@@ -930,12 +1087,20 @@ impl Web {
         let mut i = 0;
         while i < self.tabs.len() {
             let c = self.clock;
+            self.hold(i);
+            if i >= self.tabs.len() {
+                break;
+            }
             if self.tabs[i].s.script_tick(c) {
                 let n = self.tabs[i].n;
                 self.mark(n);
             }
             self.script_log(i);
             i += 1;
+        }
+        self.since_save = self.since_save.saturating_add(1);
+        if self.since_save >= SAVE_TICKS {
+            self.save_profile();
         }
         match self.active() {
             Some(i) => {
@@ -980,6 +1145,10 @@ impl Web {
             Some(i) => i,
             None => return,
         };
+        self.hold(i);
+        if i >= self.tabs.len() {
+            return;
+        }
         if self.tabs[i].s.store_arrived(&hash, object) {
             self.log_page(i, b"page");
             self.mark(n);
@@ -1004,6 +1173,7 @@ impl Web {
             }
             ToWeb::Anchors(count, found) => self.set_anchors(count, found),
             ToWeb::Object(n, hash, object) => self.object(n, hash, object),
+            ToWeb::Profile(file) => self.load_profile(file),
         }
     }
 

@@ -175,5 +175,8 @@ sh tests/imagescreen.sh || r=1
 # the system as one program (system/desktop): a terminal on the persistent store and browsers on the
 # network in windows, over QMP; screendumps checked against a model; a reboot shows the object again
 sh tests/qlock.sh timeout 900 python3 tests/desktop.py || r=1
+# two desktop browser windows share one profile (wave 36): history and cookies across windows, the
+# profile saved by the main thread when a window closes and loaded at the next boot
+sh tests/qlock.sh timeout 900 python3 tests/deskpersist.py || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

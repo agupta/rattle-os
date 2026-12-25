@@ -325,3 +325,42 @@ The web worker calls nav's `scripts_begin` when a browser window's page has been
 clock of 200 ms a tick (the worker gets the RTC only in seconds), and logs each window's script
 lines as `desktop: web N: console: LINE`. tests/desktop.py's third boot opens tests/web.py's
 `/script.html` in a browser window and presses its button (dumps desktop3-j, -k, pixel-checked).
+
+## One profile for all browser windows (wave 36, persist)
+
+- **Who owns what.** The network thread (`worker.rt`) owns the browsers' one cookie jar and one
+  profile (nav's `Persist`). It lends both to the session it is about to step (an input, a fetch
+  or image step, a `store:` object, a script tick, a bookmark): `Web::hold`, which first takes
+  them back from the session that had them (`Web::release`), with nav's `Session::share_with`
+  (clauses `traded`, `kept`, `shared`: the session's fetches under way then hold copies of the
+  jar it got, so `JarShared` holds as for one session, the model being wave 19's one jar for a
+  page and an image fetch). So every window's Set-Cookie headers, pages shown and bookmarks go
+  into the same jar and profile, and the next step of any window sees them: a cookie at once,
+  the history and bookmarks the next time a window opens `about:history`/`about:bookmarks`
+  (those pages are built when loaded).
+- **The file.** The main thread owns the disk. At start it reads `browser.profile` from the root
+  directory (`Shell::open_file`) and sends it to the network thread (`ToWeb::Profile`), which
+  decodes it (`desktop: web: profile: V visits, B bookmarks, C cookies`; one that does not
+  decode: logged, empty, the file kept). When the profile changed (`Persist::save_bytes`), at
+  most every 5 s and when a browser window closes, the network thread sends the new file
+  (`Message::Profile`) and the main thread saves it as an editor's Ctrl-S does (`save_file`,
+  its `LazyAfter` clause about the journal), logged `desktop: profile saved N bytes` and
+  `desktop: saved browser.profile, root …`.
+- **Only where the file is.** The desktop saves the profile only if the root directory had
+  `browser.profile` at start (from browse/web on the same disk, or made by hand); otherwise the
+  profile lives in memory only (`desktop: web: no profile file; the profile is not saved`). The
+  browser does not add a file to the user's store on its own; it also keeps tests/desktop.py's
+  store contents as they were.
+- `m` in a browser window toggles the bookmark (`desktop: web N: bookmark added|removed URL`).
+  The address-line completion (Tab) of browse/web is not in the desktop (Tab is not a key the
+  desktop passes to windows).
+
+Only tested: tests/deskpersist.py (two windows: the second window's `about:history` lists the
+first window's visit and its request carries the first window's cookies; `q` closes it and the
+profile is saved; at the next boot it is loaded with 3 visits, 1 bookmark and only the
+persistent cookie, which `about:bookmarks`' link then sends; all four requests checked byte for
+byte). tests/desktop.py still passes (its disk has no profile file). Not established: that the
+network thread lends the jar and profile before every step (the routing carries no clause), the
+order of the saves relative to other store changes, and a save lost if the main thread's write
+fails (the network thread counts it written).
+

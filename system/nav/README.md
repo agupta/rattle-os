@@ -162,6 +162,35 @@ unchanged (`browse/web` uses them).
     else a JPEG starting with SOI; at most 4 Mpx), the browser gets the picture (`add_picture`).
   - `pub fn decode_image(body) -> Option<Surface>`, `pub fn img_allowed(page, u) -> bool`.
 
+- **What the browser remembers (wave 36, persist: `src/persist.rt`, `specs/Persist.antt`,
+  `lemmas/Persist.antt`, `proofs/Persist.antt`).** `Session` has a new field `persist: Persist`:
+  the profile loaded at start (`base`), the visits of this session (`visits`, newest first), the
+  bookmark commands of this session (`cmds`, newest first: `MarkAdd(url, title)` /
+  `MarkRemove(url)`), the profile as it is now (`now`, for the pages and completion; the ghost
+  invariant `specs.Follows base visits cmds now` ties it to the other three), and the bytes last
+  written (`written`). The fields are private; the profile file format is system/profile's.
+  - `Persist::fresh()`: the empty profile (`base ≡ specs.no_profile`), nothing recorded,
+    `written ≡ specs.encoded base` (so with no activity nothing is saved).
+  - `Persist::from_file(b) -> (Persist, bool)`: `base ≡ specs.loaded_from b` (`profile::decode`
+    of the bytes, or the empty profile if they do not decode), the flag `≡ specs.decodes b`;
+    nothing recorded; `written ≡ specs.encoded base`.
+  - `profile()`, `cookies_for(now)` (`≡ specs.unexpired now base.cookies`: the loaded cookies
+    whose expiry is after `now`, for the session's jar), `visit(url, title, time)`,
+    `is_bookmarked(url)`, `toggle_bookmark(url, title) -> bool` (true if it added),
+    `complete(prefix)` (`≡ specs.completions now prefix 8`: profile's `complete`, newest first),
+    `save_bytes(jar) -> Option<Vec<u8>>` (the file to write, or `None` if it would be the bytes
+    last written), `wrote(bytes)`, `session_visits()`.
+  - `Session::record_shown(time)`: the page shown goes into the history (its address, the HTML
+    title or else its first line, the time in seconds since 1970).
+  - `Session::share_with(&mut jar, &mut persist)`: trades the session's jar and profile for the
+    caller's (the desktop keeps one of each for all its windows and lends them to the session it
+    steps); the fetches under way get copies of the jar the session got.
+  - `about:history` and `about:bookmarks` (in `begin`, like the other `about:` pages):
+    `history_page(p)` / `bookmarks_page(p)`, the printed `doc` documents `specs.history_doc p` /
+    `specs.bookmarks_doc p`: a heading (`History` / `Bookmarks`), then one link line per visit
+    (newest first) / bookmark (in order) with its title on one line (LF and CR become spaces);
+    an entry whose url has a space or a line break (it could not be a link line) is left out.
+
 ## What is proved
 
 ### Images (wave 14)
@@ -659,6 +688,48 @@ tactic stopped finding it once `Session` had the new field. Tested: `tests.rt`
 again: `user=bob&pw=s3cret&t=7&go=Sign+in`). Hidden inputs: `hidden-sent`
 (`lemmas/Shown.antt`): a hidden input's entry is its own name and value, whatever block is shown.
 
+### What the browser remembers (wave 36, persist)
+
+All in `src/persist.rt` and `src/session.rt`, proved by the build (`specs/Persist.antt`):
+
+- **What is written** (`Persist::save_bytes`, clause **`value`**): `result ≡ specs.save_due
+  (specs.saved_bytes base visits cmds jar) written`, where `saved_bytes` is `profile.encode` of
+  `specs.saved_profile`: the profile whose cookies are `profile.keep_cookies` (the newest 1000
+  that fit) of `specs.persistent jar` (the jar's cookies with an expiry: session cookies are not
+  saved), whose history is `specs.hist_after base.history visits` (the old history with this
+  session's visits recorded oldest first, profile's `record`), and whose bookmarks are
+  `specs.marks_after base.bookmarks cmds` (the old bookmarks edited by this session's commands in
+  the order given, profile's `add_bookmark`/`remove_bookmark`); `save_due` is `None` when those
+  bytes equal the bytes last written. The caller writes the bytes with
+  `profile::save_plan` (system/profile's theorems about the disk operations).
+- **Load then save with no activity writes nothing** (`save_bytes`, clause **`idle`**): with no
+  visits, no commands, the jar's persistent cookies kept equal to the loaded ones and `written`
+  the encoding of the loaded profile (as `fresh` and `from_file` leave it, clauses `start`), the
+  result is `None` (lemmas `saved-idle`, `save-idle`, proof `bytes_eq-refl`).
+- **What is loaded** (`from_file`, clauses **`base`**, **`ok`**, **`start`**): the profile is
+  `profile.decode` of the bytes read (`specs.loaded_from`), the empty profile if they do not
+  decode, and the flag says which.
+- **Recording** (`visit`, clause **`visits`**: `visits ≡ a_visit url title time ∷ old`;
+  `toggle_bookmark`, clause **`cmds`**: `cmds ≡ specs.toggle_cmd old.now.bookmarks url title ∷
+  old` (remove if the url is bookmarked, else add); both with **`kept`**: base, written and the
+  other list unchanged; `Session::record_shown`, clause **`recorded`**: the visit is the page's
+  address at `time`, with **`kept`**: browser, jar, load and mark unchanged).
+- **The pages** (`history_page`, `bookmarks_page`): clause **`value`**, the bytes are
+  `specs.doc_print (specs.history_doc p)` (`bookmarks_doc`); clause **`links`**:
+  `specs.page_links result ≡ specs.visit_urls p.history` (`mark_urls p.bookmarks`): parsing the
+  page back gives exactly the urls of the entries shown, in order (lemmas `history-normal`,
+  `history-links`, `bookmarks-normal`, `bookmarks-links`, `visit-blocks-links`,
+  `mark-blocks-links`, `one-line-ok`, `target-ok`).
+- **Cookies loaded** (`cookies_for`, clause unnamed): `≡ specs.unexpired now base.cookies`.
+- **Completion** (`complete`): `≡ specs.completions now prefix 8` (profile's `complete`).
+- **Sharing** (`Session::share_with`, clauses **`traded`**: the session has the caller's jar and
+  profile and the caller the session's; **`kept`**: browser and mark unchanged; **`shared`**:
+  `specs.JarShared self.new.jar self.new.load self.new.image`, so the session's fetches hold the
+  jar it got, and every later step keeps `JarShared` as before).
+
+No earlier clause changed wording: `Session` gained a field, and the clauses that say what a
+method keeps are stated with `record self.old { .. }` or list the fields they keep.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's
@@ -698,12 +769,26 @@ clauses still held and only the property clauses could catch it.
 | `scripts_begin`, `shown` (wave 29) | the page converted with the sheet texts instead of none | fails: `returns-clause-shown` |
 | `rerender`, `shown` (wave 29) | the last serialization converted instead of the new one | fails: `returns-clause-shown` |
 | `scripted` (`has_inline`, wave 29) | an external script counted as inline | fails: `scripts-has_inline` |
+| `persistent` (wave 36) | session cookies kept too | fails: `persist-persistent` |
+| `save_bytes`, `value`/`idle` (wave 36) | the history left out of the file | fails: `persist-impl-Persist-save_bytes` |
+| `save_bytes`, `value`/`idle` (wave 36) | the bytes returned even when they equal the bytes written | fails: `persist-impl-Persist-save_bytes` |
+| `toggle_bookmark`, `cmds` (wave 36) | a removal recorded as an add | fails: `persist-impl-Persist-toggle_bookmark` |
+| `history_doc` (wave 36) | the titles left out of the link lines | fails: `persist-history_doc` |
+| `bookmarks_doc` (wave 36) | the heading `Marks` | fails: `persist-bookmarks_doc` |
+| `record_shown`, `recorded` (wave 36) | the visit recorded a second later | fails: `session-impl-Session-record_shown` |
+| `share_with`, `shared` (wave 36) | the image fetch not given the new jar | fails: `session-impl-Session-share_with` |
 
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.
 
 ## What is only tested
 
+- (Wave 36) **What the browser remembers.** `remembered_between_boots` (`src/tests.rt`): a save
+  after visits and bookmark toggles decodes to the expected profile (session cookie dropped,
+  visits kept newest first though the clock went back), the same bytes are not written twice,
+  a reload with no activity writes nothing, expired cookies are not loaded, the pages' exact
+  bytes and links, a file with one byte changed decodes to nothing. On the nucleus:
+  tests/persist.py and tests/deskpersist.py (system/browse/README.md, system/desktop/README.md).
 - (Wave 29) **Scripts.** The mapping from a link or control to its element (`link_node`,
   `control_node`), the events dispatched and their order, `preventDefault` cancelling a load or a
   submission, the timers' clock and `rerender`'s field merge are tested: `scripts_of_a_page` and
@@ -770,6 +855,14 @@ bug would be caught.
 
 ## What is not established
 
+- (Wave 36) **What the browser remembers.** The title recorded for a page (`page_title` or its
+  first line) is not specified. `save_bytes` says which bytes are written, not that the program
+  calls it after every change: when to save (browse/web: every 5 s if changed and at quit;
+  desktop: every 5 s and when a window closes) is tested. `share_with` makes one jar and one
+  profile per program possible; that the desktop lends them before every step is tested
+  (tests/deskpersist.py), not proved. The time recorded comes from the RTC and is trusted.
+  A page shown from the history (back) or an `about:`/`store:`/error page is not recorded.
+
 - (Wave 29) **Scripts.** `input` has no clause about events; `script_note`, `script_after`,
   `script_tick`, `script_submit` and `script_typed` carry no `ensures`. The link rule picks the
   first of several links with the same target. `control_node`'s numbering is not proved to agree
@@ -784,7 +877,8 @@ bug would be caught.
   answer is shown under the resolved address is proved. Which error page goes with which `Error`
   is tested by `tests/web.py` (no such host, connection refused).
 - **Cookies when two fetches run at once**: fixed in wave 19 (`JarShared`, above): both fetches
-  hold the session's one jar between steps. Nothing is written to disk.
+  hold the session's one jar between steps. Since wave 36 the persistent cookies are saved with
+  the profile (above).
 - **Following an HTML page's links leaves them as they are.** `html`'s targets are resolved
   against the page's address, so they have a scheme, and `resolve`'s `absolute` clause then
   gives them back unchanged, without their fragment. That they have a scheme in nav's sense
