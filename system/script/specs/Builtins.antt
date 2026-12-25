@@ -1,10 +1,11 @@
 -- The built-in functions and methods this spec pins down, read against ECMAScript's definitions
--- (numbers are doubles, `specs/Numbers.antt`; characters are bytes): `String`,
--- `Number`, the error constructors, `Array.isArray`, `Math.floor`/`ceil`/`round`/`abs`/`min`/
--- `max`, `parseInt`, `toString`, and on strings `indexOf`, `includes`, `slice`, `substring`,
--- `charAt`, on arrays `join`. The rest are UNSPECIFIED (`None`): `split`, `toUpperCase`,
--- `toLowerCase`, `trim`, `charCodeAt`, `concat`, `push`, `pop`, `map`, `filter`, `forEach`,
--- array `concat`, `slice`, `indexOf`, `includes`, `JSON.stringify` and `Object.keys`.
+-- (numbers are doubles, `specs/Numbers.antt`; characters are bytes): `String`, `Number`,
+-- `isNaN`, `isFinite`, the error constructors, `Array.isArray`, `Math.floor`/`ceil`/`round`/
+-- `abs`/`sqrt`/`trunc`/`sign`/`min`/`max`, `Number.isInteger`/`isNaN`/`isFinite`, `parseInt`,
+-- `toString`, on strings `indexOf`, `includes`, `slice`, `substring`, `charAt`, `charCodeAt`,
+-- `toUpperCase`, `toLowerCase`, `trim`, `concat`, on arrays `join`, `push`, `pop`, `concat`,
+-- `slice`, `indexOf`, `includes`. The rest are UNSPECIFIED (`None`): `split`, `map`, `filter`,
+-- `forEach`, `JSON.stringify`, `Object.keys`, `toFixed`, `Math.random`.
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -20,13 +21,13 @@ from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, 
     N_STRING, N_NUMBER, N_PARSEINT, N_ERROR, N_TYPEERROR, N_RANGEERROR, N_FLOOR, N_CEIL, N_ROUND, N_ABS,
     N_MIN, N_MAX, N_STRINGIFY, N_KEYS, N_ISARRAY, N_SQRT, N_TRUNC, N_SIGN, N_ISINTEGER, N_NUM_ISNAN,
     N_NUM_ISFINITE, N_ISNAN, N_ISFINITE, N_RANDOM, A_TOFIXED
-from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at
-from Rattle.script.specs.Numbers use num_of
+from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at, alloc, push_elem, pop_elem, count
+from Rattle.script.specs.Numbers use num_of, strict_eq
 from Rattle.float.specs.Ieee use NAN, INF, TOP, neg, abs, lt, eq, is_nan, is_finite, sign, trunc, floor, ceil,
     round_half_up, sqrt, to_i64, to_int32, from_int, from_nat
 from Rattle.script.specs.Numbers use num_one
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, throw_error, type_error, range_error, string,
-    put_text, to_text, to_number, key_text_then
+    put_text, to_text, to_number, key_text_then, alloc_then, ok_then
 
 -- ---- Arguments and conversions
 
@@ -84,6 +85,34 @@ relative n len = cond (ltb_ℤ n (pos 0)) (len - min (min (magnitude n) 90071992
 -- A count as a number.
 abbrev pub count_num : ℕ → Value
 count_num n = VNum (from_nat n)
+
+-- ---- White space
+
+abbrev pub is_space : ℕ → Bool
+is_space c = eqb c 32 || eqb c 9 || eqb c 10 || eqb c 11 || eqb c 12 || eqb c 13
+
+-- The first index from i on (looking at n bytes) that is not white space.
+abbrev pub skip_space : List ℕ → ℕ → ℕ → ℕ
+skip_space _ i zero = i
+skip_space b i (suc n) = cond (ltb i (length b) && is_space (get_or b i 0)) (skip_space b (i + 1) n) i
+
+-- The end j moved back (looking at n bytes, not past i) over white space.
+abbrev pub back_space : List ℕ → ℕ → ℕ → ℕ → ℕ
+back_space _ _ j zero = j
+back_space b i j (suc n) = cond (ltb i j && is_space (get_or b (j - 1) 0)) (back_space b i (j - 1) n) j
+
+-- The bounds of b without white space at either end.
+abbrev pub trim_bounds : List ℕ → ℕ × ℕ
+trim_bounds b = (skip_space b 0 (length b), back_space b (skip_space b 0 (length b)) (length b) (length b))
+
+-- The radix from ToInt32 of the argument: 0 for none given, 1 for one outside 2..36 (NaN).
+abbrev pub cut_pair : List ℕ → ℕ × ℕ → List ℕ
+cut_pair s (i, j) = drop i (take j s)
+
+-- `v.toString()`: its text.
+abbrev pub text_string : {H : Type 0} → St H × Result (List ℕ) Done → St H × Done
+text_string (st, Ok t) = string st t
+text_string (st, Err e) = (st, e)
 
 -- ---- Searching bytes
 
@@ -155,13 +184,42 @@ str_char_at d st b args =
     cond (ltb_ℤ i (pos 0) || leb (length b) (magnitude i)) (Some (st1, DNormal (VStr A_EMPTY)))
         (Some (string st1 [ get_or b (magnitude i) 0 ])))
 
+-- `toUpperCase()` and `toLowerCase()`: ASCII letters changed, every other byte kept.
+abbrev pub case_byte : Bool → ℕ → ℕ
+case_byte up c = cond (up && leb 97 c && leb c 122) (c - 32) (cond (not up && leb 65 c && leb c 90) (c + 32) c)
+
+abbrev pub case_bytes : Bool → List ℕ → List ℕ
+case_bytes _ [] = []
+case_bytes up (c ∷ cs) = case_byte up c ∷ case_bytes up cs
+
+-- `charCodeAt(pos)`: the byte at pos as a number, NaN outside the string.
+abbrev pub str_char_code : {H : Type 0} → ℕ → St H → List ℕ → List Value → Sem H Done
+str_char_code d st b args =
+    with_ok (integer d st (arg_at args)) (λ st1 i.
+    cond (ltb_ℤ i (pos 0) || leb (length b) (magnitude i)) (Some (st1, DNormal (VNum NAN)))
+        (Some (st1, DNormal (VNum (from_nat (get_or b (magnitude i) 0))))))
+
+-- `concat(...args)`: the texts of the arguments appended, in order.
+abbrev pub concat_step : {H : Type 0} → St H × Result (List ℕ) Done → List ℕ → (St H → List ℕ → St H × Result (List ℕ) Done)
+    → St H × Result (List ℕ) Done
+concat_step (st, Ok x) out k = k st (out ++ x)
+concat_step (st, Err e) _ _ = (st, Err e)
+
+abbrev pub concat_go : {H : Type 0} → ℕ → St H → List ℕ → List Value → St H × Result (List ℕ) Done
+concat_go _ st out [] = (st, Ok out)
+concat_go d st out (a ∷ rest) = concat_step (text d st a) out (λ st1 out1. concat_go d st1 out1 rest)
+
 abbrev pub string_method : {H : Type 0} → ℕ → St H → List ℕ → ℕ → List Value → Sem H Done
 string_method d st b k args =
     cond (eqb k A_INDEXOF || eqb k A_INCLUDES) (str_search d st b args (eqb k A_INCLUDES))
     (cond (eqb k A_SLICE || eqb k A_SUBSTRING) (str_slice d st b args (eqb k A_SUBSTRING))
     (cond (eqb k A_CHARAT) (str_char_at d st b args)
-    -- UNSPECIFIED: split, toUpperCase, toLowerCase, trim, charCodeAt, concat.
-    None))
+    (cond (eqb k A_TOUPPERCASE || eqb k A_TOLOWERCASE) (Some (string st (case_bytes (eqb k A_TOUPPERCASE) b)))
+    (cond (eqb k A_TRIM) (Some (string st (cut_pair b (trim_bounds b))))
+    (cond (eqb k A_CHARCODEAT) (str_char_code d st b args)
+    (cond (eqb k A_CONCAT) (Some (text_string (concat_go d st b args)))
+    -- UNSPECIFIED: split.
+    None))))))
 
 -- ---- Array methods
 
@@ -202,18 +260,74 @@ array_join d st vs args =
     with_ok (Some (sep_arg d st (arg_at args))) (λ st1 sep.
     cond (eqb d 0) (Some (st1, DHalt H_DEPTH)) (Some (joined (join_go (d - 1) sep st1 [] true vs))))
 
+-- A new array of values.
+abbrev pub new_array : {H : Type 0} → St H → List Value → St H × Done
+new_array st vs = alloc_then (alloc st (CArr vs)) (λ st1 c. (st1, DNormal (VRef c)))
+
+-- `push(...args)`: each argument appended (a unit of heap each), then the new length.
+abbrev pub push_go : {H : Type 0} → St H → ℕ → List Value → Bool × St H
+push_go st _ [] = (true, st)
+push_go st c (v ∷ vs) = cond (push_elem st c v).0 (push_go (push_elem st c v).1 c vs) (false, (push_elem st c v).1)
+
+abbrev pub array_push : {H : Type 0} → St H → ℕ → List Value → St H × Done
+array_push st c args = ok_then (push_go st c args) (λ st1. (st1, DNormal (count_num (count st1 c))))
+
+-- `pop()`: the last element removed and given (undefined if empty).
+abbrev pub array_pop : {H : Type 0} → St H → ℕ → St H × Done
+array_pop st c = ((pop_elem st c).1, DNormal (pop_elem st c).0)
+
+-- The values from `from` to `to` (none if to ≤ from).
+abbrev pub cut_vals : List Value → ℕ → ℕ → List Value
+cut_vals vs from to = cond (ltb from to) (drop from (take to vs)) []
+
+-- `slice(start, end)` of an array: relative indices, as for strings.
+abbrev pub array_slice : {H : Type 0} → ℕ → St H → List Value → List Value → Sem H Done
+array_slice d st vs args =
+    with_ok (integer d st (arg_at args)) (λ st1 a.
+    with_ok (end_arg d st1 (arg1 args) (length vs)) (λ st2 e.
+    Some (new_array st2 (cut_vals vs (relative a (length vs)) (relative e (length vs))))))
+
+-- SameValueZero (for `includes`): `===`, but NaN equals NaN.
+abbrev pub same_zero : {H : Type 0} → St H → Value → Value → Bool
+same_zero st (VNum x) (VNum y) = (is_nan x && is_nan y) || strict_eq st (VNum x) (VNum y)
+same_zero st a b = strict_eq st a b
+
+-- The first of n positions from j whose element equals x (`===`, or SameValueZero).
+abbrev pub val_search : {H : Type 0} → St H → List Value → Value → Bool → ℕ → ℕ → Option ℕ
+val_search _ _ _ _ _ zero = None
+val_search st vs x incl j (suc n) =
+    cond (cond incl (same_zero st (get_or vs j VUndef) x) (strict_eq st (get_or vs j VUndef) x)) (Some j)
+        (val_search st vs x incl (j + 1) n)
+
+-- `indexOf(x, from)` and `includes(x, from)` of an array: from relative, as for `slice`.
+abbrev pub array_search : {H : Type 0} → ℕ → St H → List Value → List Value → Bool → Sem H Done
+array_search d st vs args incl =
+    with_ok (integer d st (arg1 args)) (λ st1 n.
+    Some (st1, DNormal (found_value incl
+        (val_search st1 vs (arg_at args) incl (relative n (length vs)) (length vs - relative n (length vs))))))
+
+-- `concat(...args)` of an array: an array argument's elements, any other argument itself.
+abbrev pub spread_arg : {H : Type 0} → St H → Value → List Value
+spread_arg st (VRef x) = cond (eqb (kind st x) K_ARR) (elems st x) [ VRef x ]
+spread_arg _ v = [ v ]
+
+abbrev pub spread : {H : Type 0} → St H → List Value → List Value
+spread _ [] = []
+spread st (w ∷ ws) = spread_arg st w ++ spread st ws
+
 abbrev pub array_method : {H : Type 0} → ℕ → St H → ℕ → ℕ → List Value → Sem H Done
 array_method d st c k args =
     cond (eqb k A_JOIN) (array_join d st (elems st c) args)
-    -- UNSPECIFIED: push, pop, map, filter, forEach, concat, slice, indexOf, includes.
-    None
+    (cond (eqb k A_PUSH) (Some (array_push st c args))
+    (cond (eqb k A_POP) (Some (array_pop st c))
+    (cond (eqb k A_CONCAT) (Some (new_array st (elems st c ++ spread st args)))
+    (cond (eqb k A_TOSTRING) (array_join d st (elems st c) args)
+    (cond (eqb k A_SLICE) (array_slice d st (elems st c) args)
+    (cond (eqb k A_INDEXOF || eqb k A_INCLUDES) (array_search d st (elems st c) args (eqb k A_INCLUDES))
+    -- UNSPECIFIED: map, filter, forEach (they call back into the script).
+    None))))))
 
 -- ---- Methods
-
--- `v.toString()`: its text.
-abbrev pub text_string : {H : Type 0} → St H × Result (List ℕ) Done → St H × Done
-text_string (st, Ok t) = string st t
-text_string (st, Err e) = (st, e)
 
 abbrev pub method_on : {H : Type 0} → ℕ → St H → Value → ℕ → List Value → Sem H Done
 method_on d st (VStr s) k args = string_method d st (str_at st s) k args
@@ -317,24 +431,6 @@ is_array _ _ = false
 -- with the sign (so "-0" gives -0). A value past 2^53 - 1 is UNSPECIFIED here (the code gives
 -- node's: correctly rounded for radix 10 and powers of two, V8's approximation otherwise;
 -- tested against node).
-abbrev pub is_space : ℕ → Bool
-is_space c = eqb c 32 || eqb c 9 || eqb c 10 || eqb c 11 || eqb c 12 || eqb c 13
-
--- The first index from i on (looking at n bytes) that is not white space.
-abbrev pub skip_space : List ℕ → ℕ → ℕ → ℕ
-skip_space _ i zero = i
-skip_space b i (suc n) = cond (ltb i (length b) && is_space (get_or b i 0)) (skip_space b (i + 1) n) i
-
--- The end j moved back (looking at n bytes, not past i) over white space.
-abbrev pub back_space : List ℕ → ℕ → ℕ → ℕ → ℕ
-back_space _ _ j zero = j
-back_space b i j (suc n) = cond (ltb i j && is_space (get_or b (j - 1) 0)) (back_space b i (j - 1) n) j
-
--- The bounds of b without white space at either end.
-abbrev pub trim_bounds : List ℕ → ℕ × ℕ
-trim_bounds b = (skip_space b 0 (length b), back_space b (skip_space b 0 (length b)) (length b) (length b))
-
--- The radix from ToInt32 of the argument: 0 for none given, 1 for one outside 2..36 (NaN).
 abbrev pub radix_of : ℤ → ℕ
 radix_of r = cond (eqb_ℤ r (pos 0)) 0 (cond (ltb_ℤ r (pos 2) || ltb_ℤ (pos 36) r) 1 (magnitude r))
 
@@ -393,9 +489,6 @@ abbrev pub parse_text : {H : Type 0} → St H → List ℕ → ℕ → Sem H Don
 parse_text st b r =
     cond (eqb r 1) (Some (st, DNormal (VNum NAN)))
         (parse_from st b r (hex_prefix b (cond (has_sign b) 1 0) r) (cond (has_sign b) 1 0))
-
-abbrev pub cut_pair : List ℕ → ℕ × ℕ → List ℕ
-cut_pair s (i, j) = drop i (take j s)
 
 abbrev pub parse_int : {H : Type 0} → ℕ → St H → List Value → Sem H Done
 parse_int d st args =

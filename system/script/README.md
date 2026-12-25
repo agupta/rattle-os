@@ -202,8 +202,12 @@ spec).
 `Math.sqrt`/`trunc`/`sign` (`math_round`, `round_num`, `sign_num`), `Number.isInteger`/`isNaN`/
 `isFinite` and `isNaN`/`isFinite` (`num_predicate`, `num_test`, `test_value`),
 `toString` (`call_method`), and on strings `indexOf`/`includes` (`str_search`, `find`,
-`matches_at`), `slice`/`substring` (`str_slice`), `charAt` (`str_char_at`), on arrays `join`
-(`array_join`, `join`); `native`, `call_method`, `string_method`, `array_method` agree with
+`matches_at`), `slice`/`substring` (`str_slice`), `charAt` (`str_char_at`), `toUpperCase`/
+`toLowerCase` (`case_map`, `case_byte`), `trim` (`trim_text`), `charCodeAt` (`str_char_code`),
+`concat` (`concat_texts`), on arrays `join` (`array_join`, `join`), `push` (`array_push`), `pop`,
+`concat` (`array_concat`, `spread_into`), `slice` (`array_slice`, `cut_vals`), `indexOf`/
+`includes` (`array_search`, `val_search`, `same_value_zero`; lemma `val_search-step` in
+`proofs/Builtins.antt`); `native`, `call_method`, `string_method`, `array_method` agree with
 `specs.native_fn`/`method` and so with what the evaluator's spec calls. They read their numeric
 arguments with ToNumber, so they too are `Agrees` (exact unless an argument is a string that must
 become a number). `trimmed` (`specs.trim_bounds`) also has a spec.
@@ -266,9 +270,8 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
   error). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
-- The built-ins without a spec (`split`, `toUpperCase`, `toLowerCase`, `trim`, `charCodeAt`,
-  string `concat`, `push`, `pop`, `map`, `filter`, `forEach`, array `concat`, `slice`,
-  `indexOf`, `includes`, `JSON.stringify`, `Object.keys`) and StringToNumber (`str_number`).
+- The built-ins without a spec (`split`, `map`, `filter`, `forEach`, `JSON.stringify`,
+  `Object.keys`, `toFixed`, `Math.random`) and StringToNumber (`str_number`, `float::parse`).
 - The printer's round trip: for every corpus program, `print(parse(s))` parses, prints to the
   same text again, and runs with the same output. Not proved.
 - Budgets as outcomes (`budgets_are_outcomes`), doubles end to end (`double_numbers`),

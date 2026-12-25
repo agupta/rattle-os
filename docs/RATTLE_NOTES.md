@@ -1515,3 +1515,35 @@ From `image` on the display:
   `λ now. ⊤` invariants and a measure; `for &c in slice` loops needed no given at all.
 - (float) Each test function seems to get about 120 s in `rattle_test` whatever the target's
   `size`; split a long random sweep across several test functions.
+
+## Doubles in the script engine (`system/script`, `system/float`, wave 24 scriptnum)
+
+- A value constructor holding the raw bits (`Value::VNum(u64)`, the bits of a `float::F64`)
+  keeps every number spec a function on ℕ and lets float's `ensures { result.bits ≡ specs.add
+  a.bits b.bits }` meet the caller's spec directly; a record field would bring record-eta goals.
+- Another crate's spec functions are imported by name (`from Rattle.float.specs.Ieee use add,
+  sub, …`) without `pub`: they stay out of the crate's own glob re-export, so they cannot clash
+  with its names (two globs that bring the same name are an error at every use).
+- `abbrev pub` unfolds transitively. A spec that ends in a long algorithm (float's `print_text`)
+  makes every goal that mentions it unprovable in practice; wrap it once as `unfoldable pub
+  num_text b = print_text b`, give the code wrapper `ensures { result ≡ specs.num_text b }`, and
+  answer its `returns` goal with `unfolding num_text` and `known.print.ensures.value`.
+- The same for recursive specs called at a literal count (`dec 19 n`, `search 17 …`): the
+  literal makes the tactic unfold all 19 levels. Wrap them (`unfoldable pub dec19 n = dec 19 n`)
+  and answer by hand.
+- Loops as recursions on a count with a `-size` measure in `proofs/Invariants.antt` (`λ … k. k`)
+  need no loop invariant; the tactic proves `result ≡ spec …` when the spec recurses the same
+  way.
+- A module-scoped ruleset `pub ruleset show-default_tactic = (auto, …)` applies to the functions
+  of `src/show.rt` only (the longest prefix wins), so lemmas that slow `grind` elsewhere stay out
+  of other modules' goals.
+- A search loop `while j < len { if hit(j) { return Some(j) } j += 1 }` against a spec recursive
+  on a count `len - j` needs a one-line step lemma (`val_search-step`: `len - j ≡ suc (len - (j
+  + 1))` by `omega`, then `rw`) in the default tactic, like `skip_space-step`.
+- A spec dispatch `cond … (cond … (cond … None))` with the first `cond` not parenthesized closes
+  with one `)` fewer than it has `cond`s; a wrong count is reported as "read as a continuation
+  of the declaration above".
+- Two mutually recursive functions through a third (`native` → `random` → `invoke` → `native`)
+  need sizes; calling the host directly (`host_call`) instead of `invoke` removed the cycle.
+- `1u64 << s` with `requires { s ≤ 32 }` proves `result ≡ 2 ^ s` and a bound by the default
+  tactic; a recursive `2 * two_pow(s - 1)` needs an overflow lemma.
