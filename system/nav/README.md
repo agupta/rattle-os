@@ -144,7 +144,8 @@ impl Session {
     is given up at once (returned for the caller to close), before a request goes there.
   - `take_image(target, body)`: if the page is still shown (same address and depth) and the body
     decodes (`decode_image`: PNG by its signature, composited on the page colour 0x101418, else a
-    JPEG starting with SOI; at most 4 Mpx), the browser gets the picture (`add_picture`).
+    GIF starting "GIF8" (its first frame, `gif::decode`) composited likewise by `png::to_surface`,
+    else a JPEG starting with SOI; at most 4 Mpx), the browser gets the picture (`add_picture`).
   - `pub fn decode_image(body) -> Option<Surface>`, `pub fn img_allowed(page, u) -> bool`.
 
 ## What is proved
@@ -154,8 +155,9 @@ impl Session {
 - **`take_image`, `shown`**: if it returns true there is a picture `q` with `q.target ≡ target`,
   `DecodedAs body q.image` and the new browser is `browse`'s `add_picture` of the old one with `q`.
   `DecodedAs body s`: if `body` starts with PNG's signature, `png`'s spec `decode 4194304 body` is
-  `Some img` and `s` is `img` composited on 0x101418 (`blend_upto`, its width and height); else
-  `body` starts with FF D8, `jpeg`'s `decode 4194304 body` is `Some img` and `s` has its colours
+  `Some img` and `s` is `img` composited on 0x101418 (`blend_upto`, its width and height); else if
+  it starts "GIF8", `gif`'s spec `decode 4194304 body` is `Some img` and `s` is `img` composited
+  likewise (wave 16); else `body` starts with FF D8, `jpeg`'s `decode 4194304 body` is `Some img` and `s` has its colours
   (`rgb_upto`). With browse's `pic_for` (the first picture for a target is the one drawn), the
   picture shown for a target is the decoded body taken for it. **`kept`**: if it returns false,
   the browser is unchanged.
@@ -171,10 +173,12 @@ impl Session {
   `Status::Done(r)`'s `r.body`, as the code reads; the fetch clauses for pages, `ShowsResponse`,
   were not repeated for images).
 - Mutation checks (built, failing, restored): compositing the PNG on 0 in the code
-  (`decode_image`'s proof fails); the spec letting an `https:` page load `http:` images
+  (`decode_image`'s proof fails; likewise the GIF arm's colour, its signature and its pixel
+  limit, wave 16); the spec letting an `https:` page load `http:` images
   (`img_allowed` fails); a failed image fetch resizing the browser (`image_step`'s `kept` fails).
-- Tested (`image_decoding`, `images_of_a_page`): a 4 × 2 PNG and a 16 × 8 baseline JPEG decoded,
-  a GIF and a cut PNG refused; the queue of a page (relative target resolved, `http:` skipped on an
+- Tested (`image_decoding`, `images_of_a_page`): a 4 × 2 PNG, a 2 × 2 GIF with a transparent
+  pixel (shown as the page colour) and a 16 × 8 baseline JPEG decoded, a broken GIF and a cut PNG
+  refused; the queue of a page (relative target resolved, `http:` skipped on an
   `https:` page, `about:` skipped, 32 of 40); a picture taken, a body that does not decode leaving
   the alt label.
 
