@@ -52,7 +52,7 @@ def main():
         "//! output, and whether it ends with an uncaught exception, equal node's.",
         "",
         "use crate::*;",
-        "use crate::tests::run_console;",
+        "use crate::tests::{printed, run_console};",
         "",
     ]
     for n in names:
@@ -67,6 +67,12 @@ def main():
             "    let (out, uncaught) = run_console(%s);" % literal(src),
             "    assert!(out.as_slice() == %s as &[u8]);" % literal(out),
             "    assert!(uncaught == %s);" % ("true" if uncaught else "false"),
+            "    // The printed program parses, prints the same again, and runs the same.",
+            "    let text = printed(%s);" % literal(src),
+            "    assert!(text.len() > 0);",
+            "    assert!(printed(text.as_slice()) == text);",
+            "    let (out2, uncaught2) = run_console(text.as_slice());",
+            "    assert!(out2 == out && uncaught2 == uncaught);",
             "}",
             "",
         ]

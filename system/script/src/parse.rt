@@ -19,6 +19,10 @@ pub struct Parser {
     lists: Vec<usize>,
     atoms: Vec<Vec<u8>>,
     vars: Vec<usize>,
+    /// How many loops enclose the current statement within the current function.
+    loops: usize,
+    /// Whether the current statement is in a function.
+    in_fn: bool,
 }
 
 /// The program of a source, or its first syntax error.
@@ -31,7 +35,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new() };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, in_fn: false };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -44,7 +48,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, in_fn: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
@@ -347,7 +351,7 @@ impl Parser {
                         Ok(c) => c,
                         Err(e) => return Err(e),
                     };
-                    let b = match self.stmt(d - 1) {
+                    let b = match self.loop_body(d - 1) {
                         Ok(b) => b,
                         Err(e) => return Err(e),
                     };
@@ -355,7 +359,7 @@ impl Parser {
                 }
                 if k == KW_DO {
                     self.bump();
-                    let b = match self.stmt(d - 1) {
+                    let b = match self.loop_body(d - 1) {
                         Ok(b) => b,
                         Err(e) => return Err(e),
                     };
@@ -375,6 +379,9 @@ impl Parser {
                     return self.for_stmt(d - 1);
                 }
                 if k == KW_RETURN || k == KW_THROW {
+                    if k == KW_RETURN && !self.in_fn {
+                        return Err(SynErr { at: self.at(), what: E_JUMP });
+                    }
                     self.bump();
                     let t = self.token();
                     let none = t.nl || is_punct(t.tok, P_SEMI) || is_punct(t.tok, P_RBRACE)
@@ -396,6 +403,9 @@ impl Parser {
                     };
                 }
                 if k == KW_BREAK || k == KW_CONTINUE {
+                    if self.loops == 0 {
+                        return Err(SynErr { at: self.at(), what: E_JUMP });
+                    }
                     self.bump();
                     return match self.semi() {
                         Ok(()) => Ok(self.add(if k == KW_BREAK { Node::Break } else { Node::Continue })),
@@ -509,6 +519,19 @@ impl Parser {
         Ok(self.add(Node::If(c, a, b)))
     }
 
+    /// A loop's body: a statement in which `break` and `continue` may stand.
+    fn loop_body(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.loops = self.loops.saturating_add(1);
+        let b = self.stmt(d - 1);
+        self.loops = self.loops.saturating_sub(1);
+        b
+    }
+
     fn for_stmt(&mut self, d: usize) -> Result<usize, SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
     {
@@ -551,7 +574,7 @@ impl Parser {
                 Ok(()) => {}
                 Err(e) => return Err(e),
             }
-            let b = match self.stmt(d - 1) {
+            let b = match self.loop_body(d - 1) {
                 Ok(b) => b,
                 Err(e) => return Err(e),
             };
@@ -599,7 +622,7 @@ impl Parser {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
-        let b = match self.stmt(d - 1) {
+        let b = match self.loop_body(d - 1) {
             Ok(b) => b,
             Err(e) => return Err(e),
         };
@@ -730,6 +753,10 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         let outer = mem::replace(&mut self.vars, Vec::new());
+        let outer_loops = self.loops;
+        let outer_in_fn = self.in_fn;
+        self.loops = 0;
+        self.in_fn = true;
         let body = if arrow && !is_punct(self.peek(), P_LBRACE) {
             match self.assign(d - 1) {
                 Ok(e) => {
@@ -755,6 +782,8 @@ impl Parser {
             l
         };
         let inner = mem::replace(&mut self.vars, outer);
+        self.loops = outer_loops;
+        self.in_fn = outer_in_fn;
         let mut ids: Vec<usize> = Vec::new();
         for &v in inner.as_slice() {
             let x = self.add(Node::Ident(v));
