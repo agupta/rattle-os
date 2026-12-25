@@ -1200,3 +1200,22 @@ From `image` on the display:
   `args.x.new` at the end, `known.borrow-CALL.new` right after the call.
 - **`--only` filters goals, not files**: an error in any proof module still shows, so `--only` is a
   quick check of all the proof files too.
+
+## Forms (wave 17)
+
+- **`open` is a reserved word in AnTT**; a record field called `open` fails to parse with an
+  unhelpful message. Glob imports (`from X use *`) clash silently on short names such as
+  `close`, `kind_of`, `on_start`: prefix a new spec's names.
+- **An invariant that is projected (`h.0`) must be `abbrev`**, not a plain definition, or the
+  projection does not reduce.
+- **`rw` cannot rewrite inside a hypothesis's list index**; `subst (λ l. …)` with an explicit
+  motive does. `subst (λ r. _)` cannot infer the hole: write the motive out.
+- **Big `grind_qf` machine lemmas hit their step limit when a definition gains a branch**: make
+  the definition `unfoldable pub` and add a `*-is` lemma to the crate's `default_tactic` ruleset
+  (fetch's `request-is`, `may-follow-is`, `refusal-is`), so code proofs still see inside it.
+- **After a `&mut self` call, a vector field's length is unknown again**: re-check `i <
+  self.tabs.len()` after each such call (even `self.log(...)`) before indexing.
+- **Drawing proved local by construction**: draw onto a `Surface::new` of the rectangle's size and
+  `blit` it; `blit`'s clause gives "every pixel outside the rectangle is unchanged" with no loop
+  invariant on the caller's side (`FormView::draw`). The painting helper needs only a
+  width/height-preserving clause (one loop invariant).
