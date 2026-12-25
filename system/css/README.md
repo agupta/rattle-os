@@ -23,6 +23,10 @@ pub fn parse_declarations(bytes: &[u8]) -> Vec<Decl>    // a style attribute's d
 pub fn matches(sel: &Selector, path: &[El]) -> bool     // path[0] is the element, then its parent, ...
 pub fn specificity(sel: &Selector) -> u32               // a * 2^20 + b * 2^10 + c, each count at most 1023
 pub fn computed(sheets: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
+pub fn computed_o(ua: &[Sheet], au: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
+                                                        // (wave 27) two origins: user agent, page
+pub fn computed_ua(sheets: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
+                                                        // computed_o (sheets[..1]) (sheets[1..])
 pub fn initial() -> Style                               // the root's parent: every initial value
 pub fn print(sheet: &Sheet) -> Vec<u8>
 
@@ -116,6 +120,15 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   is outranked or equalled by the final winner for its property, which is set (`has_at`). Their
   steps: `offer-le`, `offer-has`, `fold-has`, `rule-le`, `sheet-le`.
 - `print`: `result ≡ specs.print sheet.now` (`specs/Print.antt`).
+- (Wave 27, additions) `computed_o`: `result ≡ specs.computed_o ua.now au.now path.now
+  inline.now parent.now`; `computed_ua`: `≡ specs.computed_ua` (the first sheet the user agent's,
+  the rest the page's). In the spec (`pick_o`, `picks`, `wins_o`) each property's winner is
+  found in each origin with `wins` (the user agent's without the style attribute), and the user
+  agent's winner counts only if it is important (rank from 2^31) or the page declares nothing
+  for the property (Cascading 4, 6.2: origin before specificity). So a page rule of any
+  specificity beats every normal user agent declaration. `computed`, `wins` and their theorems
+  are unchanged; the maximality theorems hold within each origin by `wins-rule`/`wins-inline`
+  applied to each `wins` call (not restated as a combined theorem).
 
 ## Tested only
 
@@ -134,6 +147,9 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   generated paths; 30 computed styles down generated paths. The model shares the specs' reading
   of the standards, so this checks the code and the specs agree with a second implementation
   of the same reading, not with the standards.
+- Origins (`src/tests.rt` `origins`): `* {…}` of the page beats `b#x.k {…}` of the user agent; an
+  important user agent declaration beats an important page one; with nothing from the page the
+  user agent's counts; `computed` on the same list lets the more specific rule win.
 - Hand cases from the standards' examples (`src/tests.rt`): Selectors 4 section 17's
   specificity examples, child and descendant combinators, attribute selectors, `:link`,
   `:first-child`, unsupported pseudo-classes, the cascade's order (importance, style attribute,
@@ -143,6 +159,10 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 ## Not established, and differences from the standards
 
 - Not compared with any browser or reference engine (none is installed).
+- Origins: only two (user agent, author); no user origin, no cascade layers. An important page
+  declaration does not beat an important user agent one (Cascading 4 reverses importance across
+  origins only for the user origin's sake; for user agent vs author, user agent important wins,
+  which is what `pick_o` does).
 - Comments are removed rather than replaced by white space (so `a/**/b` reads as `ab`).
 - CSS nesting is not supported: a block inside a declaration block is skipped as part of the
   declaration it is in.

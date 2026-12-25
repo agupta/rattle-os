@@ -639,7 +639,7 @@ def css_decls(text):
     return out
 
 
-def css_rules(text, order0):
+def css_rules(text, order0, origin=1):
     """Selectors this model does not read (child combinators, pseudo-elements) are skipped: the
     corpus has them only with properties the builder does not show."""
     rules = []
@@ -655,17 +655,19 @@ def css_rules(text, order0):
                 if c == ">":
                     child = True
                     continue
-                m = re.fullmatch(r"([a-z0-9]*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
+                m = re.fullmatch(r"([a-z0-9]*|\*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
                 if m is None or (not m.group(1) and not m.group(2)):
                     comps = []
                     break
+                if m.group(1) == "*":   # (wave 27) the universal selector: any tag, no specificity
+                    m = re.fullmatch(r"()((?:[.#][-_a-zA-Z0-9]+)*)", c[1:])
                 tag, rest = m.group(1), re.findall(r"[.#][-_a-zA-Z0-9]+", m.group(2))
                 comps.append((tag, [r[1:] for r in rest if r[0] == "."], [r[1:] for r in rest if r[0] == "#"], child))
                 child = False
             if not comps:
                 continue
             spec = (sum(len(c[2]) for c in comps), sum(len(c[1]) for c in comps), sum(1 for c in comps if c[0]))
-            rules.append((comps, spec, order0 + len(rules), css_decls(body)))
+            rules.append((comps, (origin,) + spec, order0 + len(rules), css_decls(body)))
     return rules
 
 
@@ -731,9 +733,9 @@ def css_style(rules, path, inline, par):
         if k in NEW_PROPS:
             for prop, kind, value, imp in css_model.decl_of(k.encode(), v.encode()):
                 if prop in NEW_FIELDS:
-                    best2[prop] = (((9, 9, 9), 1 << 30), kind, value)
+                    best2[prop] = (((1, 9, 9, 9), 1 << 30), kind, value)
         else:
-            best[k] = (((9, 9, 9), 1 << 30), v)
+            best[k] = (((1, 9, 9, 9), 1 << 30), v)
     for k, (_, v) in best.items():
         if k in st:
             st[k] = css_value(k, v, par.get(k, 0))
@@ -750,10 +752,12 @@ def css_style(rules, path, inline, par):
 
 INITIAL = {"font-weight": 400, "font-style": 0, "white-space": 0, "font-size": 3, "display": 0}
 INITIAL.update(NEW_INITIAL)
+INITIAL["color"] = 1   # (wave 27) the root's parent: no colour (html's `sy_root`)
 
 
 def slot(c):
-    return 0 if c in (0, 0xFF000000) else (1 << 24) + c % (1 << 24)
+    """(wave 27) 1 is the root's no-colour (html's `sy_root`); a page's black is shown."""
+    return 0 if c in (0, 1) else (1 << 24) + c % (1 << 24)
 
 
 def paint_of(stack):
@@ -787,7 +791,7 @@ def has_css(events):
 
 
 def css_pass(events):
-    sheets, prev = css_rules(UA, 0), None
+    sheets, prev = css_rules(UA, 0, 0), None   # (wave 27) origin 0: any page rule beats it
     for ev in events:
         if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
             sheets += css_rules(ev[1], len(sheets))

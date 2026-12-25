@@ -416,6 +416,17 @@ to 13 bytes (w in 5 bytes); `pname-decode` and `av-small` are restated for the w
 cover the extra command. The corpus page `styled2.html` changes only in its slate paragraph's
 block mark (`\{B303848}`) and the `\{B}` after each other block mark.
 
+**(Wave 27) Origins and black.** Every element's style is now css's `computed_ua` (two origins)
+of the same sheets: the built-in sheet is the user agent's, so it loses to any page rule whatever
+the specificity (`* {font-style: normal}` makes `<i>` upright). The outermost element inherits from
+`sy_root`, css's initial style with colour 1 (a value no page can write), and `sy_slot` maps 0
+(transparent) and 1 to none; so a page's `color: black` is now shown black (`\{f000000}`)
+instead of being taken for doc's colour. Restated, with the reason: `sy_open`, `sy_vstyle` and
+`Chain` (hence `run-chain`'s meaning) say `computed_ua` for `computed` (the origin rule); `sy_par
+[]` is `sy_root` for `initial` and `sy_slot` tests 1 for 0xFF000000 (black). `run-chain`'s proof
+is unchanged. The corpus page `colours.html` changes (its black paragraph now shows black; the
+text was reworded); `styled3.html` is new. `color: initial` still gives css's initial black.
+
 **There is no contrast guard**: a page's colours are shown as they are on doc's dark background
 (dark text stays dark).
 
