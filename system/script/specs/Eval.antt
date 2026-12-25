@@ -29,7 +29,7 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, 
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED
 from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
     cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq
-from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not
+from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not, strict_eq
 from Rattle.float.specs.Ieee use neg, from_int, from_nat
 from Rattle.script.specs.Builtins use method, native_fn, make_error, thrown_as_value, error_with, arg_at, arg1, elems,
     new_array
@@ -143,10 +143,25 @@ template_go L st env out (x ∷ xs) =
 abbrev pub template : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
 template L st env s n = template_go L st env [] (items L.prog s n)
 
--- A list of expressions, left to right: their values, or the completion that stopped them.
+-- A list of expressions, left to right: their values, or the completion that stopped them. A
+-- spread `...e` gives the elements of e, an array (anything else is a TypeError: ECMAScript also
+-- spreads strings, by characters, and other iterables, which are not supported).
+abbrev pub spread_vals : {H : Type 0} → St H → Value → Option (List Value)
+spread_vals st (VRef c) = cond (eqb (kind st c) K_ARR) (Some (elems st c)) None
+spread_vals _ _ = None
+
+abbrev pub spread_then : {H A : Type 0} → St H → Option (List Value) → (List Value → Sem H (Result A Done)) → Sem H (Result A Done)
+spread_then _ (Some vs) k = k vs
+spread_then st None _ = Some (err_of (type_error st A_M_UNSUPPORTED))
+
+abbrev pub list_one : {H : Type 0} → Lv H → St H → ℕ → List Value → ℕ → Node → (St H → List Value → Sem H (Result (List Value) Done)) → Sem H (Result (List Value) Done)
+list_one L st env vals _ (Node.Spread e) more =
+    then_r (L.expr st env e) (λ st1 v. spread_then st1 (spread_vals st1 v) (λ vs. more st1 (vals ++ vs)))
+list_one L st env vals x _ more = then_r (L.expr st env x) (λ st1 v. more st1 (vals ++ [ v ]))
+
 abbrev pub list_go : {H : Type 0} → Lv H → St H → ℕ → List Value → List ℕ → Sem H (Result (List Value) Done)
 list_go _ st _ vals [] = Some (st, Ok vals)
-list_go L st env vals (x ∷ xs) = then_r (L.expr st env x) (λ st1 v. list_go L st1 env (vals ++ [ v ]) xs)
+list_go L st env vals (x ∷ xs) = list_one L st env vals x (node_at L.prog x) (λ st1 vals1. list_go L st1 env vals1 xs)
 
 abbrev pub ev_list : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H (Result (List Value) Done)
 ev_list L st env s n = list_go L st env [] (items L.prog s n)
@@ -473,6 +488,62 @@ block L st env s n =
          then (Some (hoist L.prog st1 sc s n)) (λ st2 _. run_list L st2 sc s n)))
         (run_list L st env s n)
 
+-- `switch (e) { … }`: e, then (in a scope of its own if the clauses declare something at their
+-- top, hoisted as in a block) the tests of the `case` clauses in order until one is strictly
+-- equal to e's value; the statements run from that clause's on (falling through the clauses
+-- after it), or from the `default` clause's if no test matched, or none. `break` ends the
+-- switch normally; any other abrupt completion passes on.
+abbrev pub case_one : {H : Type 0} → Lv H → St H → ℕ → Value → Node → (St H → Sem H (Result (Option ℕ) Done)) → Sem H (Result (Option ℕ) Done)
+case_one L st env v (Node.Case t at) more =
+    cond (eqb t 0) (more st)
+        (then_r (L.expr st env t) (λ st1 tv. cond (strict_eq st1 v tv) (Some (st1, Ok (Some at))) (more st1)))
+case_one _ st _ _ _ more = more st
+
+abbrev pub case_find : {H : Type 0} → Lv H → St H → ℕ → Value → List ℕ → Sem H (Result (Option ℕ) Done)
+case_find _ st _ _ [] = Some (st, Ok None)
+case_find L st env v (x ∷ xs) = case_one L st env v (node_at L.prog x) (λ st1. case_find L st1 env v xs)
+
+abbrev pub default_one : Node → Option ℕ → Option ℕ
+default_one (Node.Case t at) rest = cond (eqb t 0) (Some at) rest
+default_one _ rest = rest
+
+abbrev pub default_at : Program → List ℕ → Option ℕ
+default_at _ [] = None
+default_at p (x ∷ xs) = default_one (node_at p x) (default_at p xs)
+
+abbrev pub or_else : Option ℕ → Option ℕ → Option ℕ
+or_else (Some a) _ = Some a
+or_else None b = b
+
+abbrev pub switch_done : Done → Done
+switch_done DBreak = DNormal VUndef
+switch_done (DNormal v) = DNormal v
+switch_done (DReturn v) = DReturn v
+switch_done DContinue = DContinue
+switch_done (DThrow v) = DThrow v
+switch_done (DHalt h) = DHalt h
+
+abbrev pub switch_sem : {H : Type 0} → Sem H Done → Sem H Done
+switch_sem None = None
+switch_sem (Some (st, r)) = Some (st, switch_done r)
+
+abbrev pub switch_run : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Option ℕ → Sem H Done
+switch_run L st sc ss sn (Some at) = switch_sem (run_go L st sc (drop at (items L.prog ss sn)))
+switch_run _ st _ _ _ None = Some (st, DNormal VUndef)
+
+abbrev pub switch_in : {H : Type 0} → Lv H → St H → ℕ → Value → ℕ → ℕ → ℕ → ℕ → Sem H Done
+switch_in L st sc v cs cn ss sn =
+    with_ok (case_find L st sc v (items L.prog cs cn)) (λ st1 found.
+    switch_run L st1 sc ss sn (or_else found (default_at L.prog (items L.prog cs cn))))
+
+abbrev pub switch_stmt : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
+switch_stmt L st env e cs cn ss sn =
+    then (L.expr st env e) (λ st1 v.
+    cond (has_lexical L.prog ss sn)
+        (alloc_go (alloc st1 (CScope env [])) (λ st2 sc.
+         then (Some (hoist L.prog st2 sc ss sn)) (λ st3 _. switch_in L st3 sc v cs cn ss sn)))
+        (switch_in L st1 env v cs cn ss sn))
+
 -- What a loop body's completion does to the loop: break ends it normally, normal and continue
 -- go on (`None`), anything else (return, throw, a halt) ends it with that completion.
 abbrev pub body_done : Done → Option Done
@@ -654,12 +725,16 @@ abbrev pub ident_name : Node → ℕ
 ident_name (Node.Ident a) = a
 ident_name _ = 0
 
--- The parameters bound to the arguments in the function's scope sc (missing ones undefined).
+-- The parameters bound to the arguments in the function's scope sc (missing ones undefined); a
+-- rest parameter `...name` to a new array of the arguments left.
+abbrev pub param_bind : {H : Type 0} → Program → St H → ℕ → List Value → Node → Bool × St H
+param_bind p st sc args (Node.Spread x) =
+    elim_alloc (alloc st (CArr args)) (λ st1 c. add_bind st1 sc (mk_bind (ident_name (node_at p x)) (VRef c) false true))
+param_bind _ st sc args n = add_bind st sc (mk_bind (ident_name n) (arg_at args) false true)
+
 abbrev pub param_go : {H : Type 0} → Program → St H → ℕ → List Value → List ℕ → Bool × St H
 param_go _ st _ _ [] = (true, st)
-param_go p st sc args (x ∷ xs) =
-    bool_then (add_bind st sc (mk_bind (ident_name (node_at p x)) (arg_at args) false true)) (λ st1.
-    param_go p st1 sc (drop 1 args) xs)
+param_go p st sc args (x ∷ xs) = bool_then (param_bind p st sc args (node_at p x)) (λ st1. param_go p st1 sc (drop 1 args) xs)
 
 abbrev pub bind_params : {H : Type 0} → Program → St H → ℕ → ℕ → ℕ → List Value → Bool × St H
 bind_params p st sc s n args = param_go p st sc args (items p s n)
@@ -1020,6 +1095,7 @@ stmt_node _ st _ Node.Continue = Some (st, DContinue)
 stmt_node L st env (Node.Throw e) = then (L.expr st env e) (λ st1 v. Some (st1, DThrow v))
 stmt_node L st env (Node.Try b prm h f) = try_stmt L st env b prm h f
 stmt_node L st env (Node.Block s n) = block L st env s n
+stmt_node L st env (Node.Switch e cs cn ss sn) = switch_stmt L st env e cs cn ss sn
 stmt_node L st env (Node.Expr e) = L.expr st env e
 stmt_node _ st _ _ = Some (st, DNormal VUndef)
 

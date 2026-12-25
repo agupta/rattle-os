@@ -138,9 +138,26 @@ fn ev_list<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize,
 {
     let mut vals = Vec::new();
     for &x in items(p, s, n) {
-        match ev_expr(st, p, env, x, d) {
-            Done::DNormal(v) => vals.push(v),
-            other => return Err(other),
+        match node(p, x) {
+            Node::Spread(e) => {
+                let v = match ev_expr(st, p, env, e, d) {
+                    Done::DNormal(v) => v,
+                    other => return Err(other),
+                };
+                let c = match v {
+                    Value::VRef(c) => c,
+                    _ => return Err(type_error(st, A_M_UNSUPPORTED)),
+                };
+                if kind(st, c) != K_ARR {
+                    return Err(type_error(st, A_M_UNSUPPORTED));
+                }
+                let vs = elems_of(st, c);
+                vals.extend_from_slice(vs.as_slice());
+            }
+            _ => match ev_expr(st, p, env, x, d) {
+                Done::DNormal(v) => vals.push(v),
+                other => return Err(other),
+            },
         }
     }
     Ok(vals)
@@ -871,20 +888,47 @@ fn bind_params<H: Host>(st: &mut St<H>, p: &Program, sc: usize, s: usize, n: usi
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (result, st.new) ≡ specs.bind_params p.now st.old sc s n args.now }
 {
-    let mut i = 0;
+    let mut rest: Vec<Value> = Vec::new();
+    rest.extend_from_slice(args);
     for &x in items(p, s, n) {
-        let name = match node(p, x) {
-            Node::Ident(a) => a,
-            _ => 0,
-        };
-        let v = if i < args.len() { args[i] } else { Value::VUndef };
-        if !add_bind(st, sc, Bind { name, val: v, konst: false, ready: true }) {
+        if !bind_param(st, p, sc, rest.as_slice(), x) {
             return false;
         }
-        i = i.saturating_add(1);
+        rest = rest_args(rest.as_slice());
     }
     true
 }
+
+/// Binds parameter node x to argument i (a rest parameter to the arguments from i on).
+fn bind_param<H: Host>(st: &mut St<H>, p: &Program, sc: usize, args: &[Value], x: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.param_bind p.now st.old sc args.now (specs.node_at p.now x) ≡ (result, st.new) }
+{
+    match node(p, x) {
+        Node::Spread(y) => {
+            let name = match node(p, y) {
+                Node::Ident(a) => a,
+                _ => 0,
+            };
+            let mut all = Vec::new();
+            all.extend_from_slice(args);
+            let c = match alloc(st, Cell::CArr(all)) {
+                Some(c) => c,
+                None => return false,
+            };
+            return add_bind(st, sc, Bind { name, val: Value::VRef(c), konst: false, ready: true });
+        }
+        other => {
+            let name = match other {
+                Node::Ident(a) => a,
+                _ => 0,
+            };
+            let v = if args.len() > 0 { args[0] } else { Value::VUndef };
+            return add_bind(st, sc, Bind { name, val: v, konst: false, ready: true });
+        }
+    }
+}
+
 
 /// Binds each `var` name not yet bound in scope sc to undefined.
 fn bind_vars<H: Host>(st: &mut St<H>, p: &Program, sc: usize, s: usize, n: usize) -> bool
@@ -1126,6 +1170,7 @@ pub fn ev_stmt<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, d: us
         }
         Node::Try(b, prm, h, f) => return try_stmt(st, p, env, b, prm, h, f, d),
         Node::Block(s, n) => return block(st, p, env, s, n, d),
+        Node::Switch(e, cs, cn, ss, sn) => return switch_stmt(st, p, env, e, cs, cn, ss, sn, d),
         Node::Expr(e) => return ev_expr(st, p, env, e, d),
         _ => return Done::DNormal(Value::VUndef),
     }
@@ -1212,6 +1257,124 @@ fn block<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize, d
         other => return other,
     }
     run_list(st, p, sc, s, n, d)
+}
+
+fn switch_stmt<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, cs: usize, cn: usize, ss: usize, sn: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.switch_stmt (specs.ev H-Host.answer p.now d) st.old env e cs cn ss sn) }
+{
+    let v = match ev_expr(st, p, env, e, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    if !has_lexical(p, ss, sn) {
+        return switch_in(st, p, env, v, cs, cn, ss, sn, d);
+    }
+    let sc = match alloc(st, Cell::CScope(env, Vec::new())) {
+        Some(c) => c,
+        None => return Done::DHalt(H_HEAP),
+    };
+    match hoist(st, p, sc, ss, sn) {
+        Done::DNormal(_) => {}
+        other => return other,
+    }
+    switch_in(st, p, sc, v, cs, cn, ss, sn, d)
+}
+
+fn switch_in<H: Host>(st: &mut St<H>, p: &Program, sc: usize, v: Value, cs: usize, cn: usize, ss: usize, sn: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.switch_in (specs.ev H-Host.answer p.now d) st.old sc v cs cn ss sn) }
+{
+    let found = match case_find(st, p, sc, v, cs, cn, d) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let at = match found {
+        Some(a) => a,
+        None => match default_at(p, cs, cn) {
+            Some(a) => a,
+            None => return Done::DNormal(Value::VUndef),
+        },
+    };
+    let r = run_from(st, p, sc, ss, sn, at, d);
+    switch_done(r)
+}
+
+/// `break` ends a switch normally.
+fn switch_done(r: Done) -> Done
+    ensures { result ≡ specs.switch_done r }
+{
+    match r {
+        Done::DBreak => Done::DNormal(Value::VUndef),
+        other => other,
+    }
+}
+
+/// The first `case` clause (in order, skipping `default`) whose test is strictly equal to v.
+fn case_find<H: Host>(st: &mut St<H>, p: &Program, env: usize, v: Value, cs: usize, cn: usize, d: usize) -> Result<Option<usize>, Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.case_find (specs.ev H-Host.answer p.now d) st.old env v (specs.items p.now cs cn)) }
+{
+    for &x in items(p, cs, cn) {
+        match node(p, x) {
+            Node::Case(t, at) => {
+                if t != 0 {
+                    let tv = match ev_expr(st, p, env, t, d) {
+                        Done::DNormal(tv) => tv,
+                        other => return Err(other),
+                    };
+                    if strict_eq(st, v, tv) {
+                        return Ok(Some(at));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Where the `default` clause's statements start, if there is one.
+fn default_at(p: &Program, cs: usize, cn: usize) -> Option<usize>
+    ensures { result ≡ specs.default_at p.now (specs.items p.now cs cn) }
+{
+    for &x in items(p, cs, cn) {
+        match node(p, x) {
+            Node::Case(t, at) => {
+                if t == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The statements of list (s, n) from index `at` on.
+fn items_from<'a>(p: &'a Program, s: usize, n: usize, at: usize) -> &'a [usize]
+    ensures { result.now ≡ drop at (specs.items p.now s n) }
+{
+    let all = items(p, s, n);
+    if at < all.len() {
+        &all[at..all.len()]
+    } else {
+        &all[all.len()..all.len()]
+    }
+}
+
+/// Runs the statements of list (s, n) from index `at` on, stopping at an abrupt completion.
+fn run_from<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize, at: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.run_go (specs.ev H-Host.answer p.now d) st.old env (drop at (specs.items p.now s n))) }
+{
+    for &x in items_from(p, s, n, at) {
+        match ev_stmt(st, p, env, x, d) {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+    }
+    Done::DNormal(Value::VUndef)
 }
 
 /// What a loop body's completion means for the loop: `Some` of the loop's own result (break

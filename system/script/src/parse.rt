@@ -21,6 +21,8 @@ pub struct Parser {
     vars: Vec<usize>,
     /// How many loops enclose the current statement within the current function.
     loops: usize,
+    /// How many `switch` statements enclose it (within the current function).
+    switches: usize,
     /// Whether the current statement is in a function.
     in_fn: bool,
     /// Whether `this` occurs in the current function (in its body or in an arrow function in it).
@@ -28,6 +30,10 @@ pub struct Parser {
     /// Within the body of a class that extends another, the base class's name (0 elsewhere):
     /// `super` refers to it.
     base: usize,
+    /// The default values of the parameters just read (name, expression), and whether they use
+    /// `this`: the next function body starts with them.
+    defaults: Vec<(usize, usize)>,
+    defaults_this: bool,
 }
 
 /// The program of a source, or its first syntax error.
@@ -40,7 +46,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, in_fn: false, this_used: false, base: 0 };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -58,7 +64,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, in_fn: _, this_used: _, base: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
@@ -560,8 +566,11 @@ impl Parser {
                         Err(e) => Err(e),
                     };
                 }
+                if k == KW_SWITCH {
+                    return self.switch_stmt(d - 1);
+                }
                 if k == KW_BREAK || k == KW_CONTINUE {
-                    if self.loops == 0 {
+                    if self.loops == 0 && (k == KW_CONTINUE || self.switches == 0) {
                         return Err(SynErr { at: self.at(), what: E_JUMP });
                     }
                     self.bump();
@@ -678,6 +687,86 @@ impl Parser {
     }
 
     /// A loop's body: a statement in which `break` and `continue` may stand.
+    /// `switch (e) { case t: … default: … }`.
+    fn switch_stmt(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let e = match self.paren(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match self.expect(P_LBRACE) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let mut cases: Vec<usize> = Vec::new();
+        let mut body: Vec<usize> = Vec::new();
+        let mut seen_default = false;
+        self.switches = self.switches.saturating_add(1);
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            if self.eat(P_RBRACE) {
+                break;
+            }
+            let at = self.at();
+            let t = if is_kw(self.peek(), KW_CASE) {
+                self.bump();
+                match self.expr(d - 1) {
+                    Ok(t) => t,
+                    Err(e) => return Err(e),
+                }
+            } else if is_kw(self.peek(), KW_DEFAULT) && !seen_default {
+                self.bump();
+                seen_default = true;
+                0
+            } else {
+                return Err(unexpected(at));
+            };
+            match self.expect(P_COLON) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let c = self.add(Node::Case(t, body.len()));
+            cases.push(c);
+            match self.case_body(d - 1, &mut body) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.switches = self.switches.saturating_sub(1);
+        let cl = self.add_list(cases.as_slice());
+        let sl = self.add_list(body.as_slice());
+        Ok(self.add(Node::Switch(e, cl.0, cl.1, sl.0, sl.1)))
+    }
+
+    /// The statements of a `switch` clause, up to the next clause or the closing brace.
+    fn case_body(&mut self, d: usize, body: &mut Vec<usize>) -> Result<(), SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let t = self.peek();
+            if is_kw(t, KW_CASE) || is_kw(t, KW_DEFAULT) || is_punct(t, P_RBRACE) {
+                return Ok(());
+            }
+            match self.stmt(d - 1) {
+                Ok(s) => body.push(s),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     fn loop_body(&mut self, d: usize) -> Result<usize, SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
     {
@@ -864,7 +953,7 @@ impl Parser {
         if d == 0 {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
-        let params = match self.params() {
+        let params = match self.params(d - 1) {
             Ok(p) => p,
             Err(e) => return Err(e),
         };
@@ -872,28 +961,53 @@ impl Parser {
     }
 
     /// `( name, ... )`: the list of `Ident` nodes.
-    fn params(&mut self) -> Result<(usize, usize), SynErr>
+    /// A parameter is a name, `name = default` (the default kept in `self.defaults` for the
+    /// body) or, last, `...name` (a `Spread` of the name: the rest of the arguments).
+    fn params(&mut self, d: usize) -> Result<(usize, usize), SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
     {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
         match self.expect(P_LPAREN) {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
         let mut items: Vec<usize> = Vec::new();
+        let mut defs: Vec<(usize, usize)> = Vec::new();
+        let outer_this = self.this_used;
+        self.this_used = false;
         if self.eat(P_RPAREN) {
+            self.this_used = outer_this;
+            self.defaults = defs;
+            self.defaults_this = false;
             return Ok(self.add_list(items.as_slice()));
         }
         loop {
             if !self.tick() {
                 return Err(SynErr { at: self.at(), what: E_LONG });
             }
+            let rest = self.eat(P_ELLIPSIS);
             let n = match self.name() {
                 Ok(n) => n,
                 Err(e) => return Err(e),
             };
-            let x = self.add(Node::Ident(n));
+            let id = self.add(Node::Ident(n));
+            let x = if rest { self.add(Node::Spread(id)) } else { id };
             items.push(x);
+            if !rest && self.eat(P_ASSIGN) {
+                match self.assign(d - 1) {
+                    Ok(e) => defs.push((n, e)),
+                    Err(e) => return Err(e),
+                }
+            }
+            if rest && !is_punct(self.peek(), P_RPAREN) {
+                return Err(unexpected(self.at()));
+            }
             if self.eat(P_RPAREN) {
+                self.defaults_this = self.this_used;
+                self.this_used = outer_this;
+                self.defaults = defs;
                 return Ok(self.add_list(items.as_slice()));
             }
             match self.expect(P_COMMA) {
@@ -910,13 +1024,18 @@ impl Parser {
         if d == 0 {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
+        let defs = mem::replace(&mut self.defaults, Vec::new());
+        let defs_this = self.defaults_this;
+        self.defaults_this = false;
         let outer = mem::replace(&mut self.vars, Vec::new());
         let outer_loops = self.loops;
+        let outer_switches = self.switches;
+        self.switches = 0;
         let outer_in_fn = self.in_fn;
         let outer_this = self.this_used;
         self.loops = 0;
         self.in_fn = true;
-        self.this_used = false;
+        self.this_used = defs_this;
         let body = if arrow && !is_punct(self.peek(), P_LBRACE) {
             match self.assign(d - 1) {
                 Ok(e) => {
@@ -941,8 +1060,32 @@ impl Parser {
             }
             l
         };
+        // Each parameter's default: `if (typeof name === "undefined") name = default;` first.
+        let body = if defs.len() == 0 {
+            body
+        } else {
+            let mut all: Vec<usize> = Vec::new();
+            for &pair in defs.as_slice() {
+                let n = pair.0;
+                let e = pair.1;
+                let id = self.add(Node::Ident(n));
+                let t = self.add(Node::Unary(KW_TYPEOF + 100, id));
+                let u = self.add(Node::Str(A_UNDEFINED));
+                let test = self.add(Node::Bin(P_SEQ, t, u));
+                let id2 = self.add(Node::Ident(n));
+                let a = self.add(Node::Assign(P_ASSIGN, id2, e));
+                let x = self.add(Node::Expr(a));
+                let i = self.add(Node::If(test, x, 0));
+                all.push(i);
+            }
+            if body.0 <= self.lists.len() && body.1 <= self.lists.len() - body.0 {
+                all.extend_from_slice(&self.lists[body.0..body.0 + body.1]);
+            }
+            self.add_list(all.as_slice())
+        };
         let inner = mem::replace(&mut self.vars, outer);
         self.loops = outer_loops;
+        self.switches = outer_switches;
         self.in_fn = outer_in_fn;
         let uses_this = self.this_used;
         // An arrow's `this` is that of the function around it; any other function that uses
@@ -1042,7 +1185,7 @@ impl Parser {
             }
             (Tok::Punct(p), _) => {
                 if p == P_LPAREN && self.arrow_ahead() {
-                    let params = match self.params() {
+                    let params = match self.params(d - 1) {
                         Ok(p) => p,
                         Err(e) => return Err(e),
                     };
@@ -1212,10 +1355,12 @@ impl Parser {
             if self.eat(P_RPAREN) {
                 return Ok(self.add_list(items.as_slice()));
             }
+            let spread = self.eat(P_ELLIPSIS);
             let a = match self.assign(d - 1) {
                 Ok(a) => a,
                 Err(e) => return Err(e),
             };
+            let a = if spread { self.add(Node::Spread(a)) } else { a };
             items.push(a);
             if !is_punct(self.peek(), P_RPAREN) {
                 match self.expect(P_COMMA) {
@@ -1438,10 +1583,12 @@ impl Parser {
                 let l = self.add_list(items.as_slice());
                 return Ok(self.add(Node::Arr(l.0, l.1)));
             }
+            let spread = self.eat(P_ELLIPSIS);
             let a = match self.assign(d - 1) {
                 Ok(a) => a,
                 Err(e) => return Err(e),
             };
+            let a = if spread { self.add(Node::Spread(a)) } else { a };
             items.push(a);
             if !is_punct(self.peek(), P_RBRACKET) {
                 match self.expect(P_COMMA) {
