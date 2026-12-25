@@ -10,7 +10,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model
 
-N_TEXT = 2000
+N_TEXT = 3000
 SEED = 0x2545F4914F6CDD1D
 
 NODE_PRINT = r'''
