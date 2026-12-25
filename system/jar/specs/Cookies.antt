@@ -1,0 +1,292 @@
+-- The cookie jar: RFC 6265 section 5.3 (storage) and 5.4 (the Cookie header), in memory.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use foldl
+from Rattle.wire.types use Header, SetCookie
+from Rattle.jar.types use Cookie, Jar
+from Rattle.wire.specs.Bytes use all, eq_ci, is_digit, starts
+from Rattle.wire.specs.Cookie use cookie_line, lower_all, parse_set_cookie
+
+-- ---- Bytes
+
+-- Equal byte strings.
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq a b = eqb (length a) (length b) && starts a b
+
+-- Only digits and dots: taken for an IP address (section 5.1.3 suffix matching is for host
+-- names only).
+abbrev pub ip_chars : List ℕ → Bool
+ip_chars [] = true
+ip_chars (c ∷ r) = (is_digit c || eqb c 46) && ip_chars r
+
+abbrev pub has_dot : List ℕ → Bool
+has_dot [] = false
+has_dot (c ∷ r) = eqb c 46 || has_dot r
+
+-- ---- Domains (section 5.1.3)
+
+-- s domain-matches d: they are equal, or d is a suffix of s, the byte of s before it is '.',
+-- and s is a host name, not an IP address. (Both are in lower case: the jar lower-cases the
+-- request host, and wire lower-cases a Domain attribute.)
+abbrev pub domain_match : List ℕ → List ℕ → Bool
+domain_match s d =
+    bytes_eq s d
+    || (ltb (length d) (length s) && bytes_eq (drop (length s - length d) s) d
+        && eqb (get_or s (length s - length d - 1) 0) 46 && not (ip_chars s))
+
+-- A small built-in list of public suffixes with a dot. The full public suffix list is not
+-- included; single labels (`com`, `org`, `net`, `test`, ...) are refused by `settable`.
+abbrev pub public_suffix : List ℕ → Bool
+public_suffix d =
+    -- "co.uk"
+    bytes_eq d [ 99, 111, 46, 117, 107 ]
+    -- "org.uk"
+    || bytes_eq d [ 111, 114, 103, 46, 117, 107 ]
+    -- "ac.uk"
+    || bytes_eq d [ 97, 99, 46, 117, 107 ]
+    -- "gov.uk"
+    || bytes_eq d [ 103, 111, 118, 46, 117, 107 ]
+    -- "com.au"
+    || bytes_eq d [ 99, 111, 109, 46, 97, 117 ]
+    -- "net.au"
+    || bytes_eq d [ 110, 101, 116, 46, 97, 117 ]
+    -- "org.au"
+    || bytes_eq d [ 111, 114, 103, 46, 97, 117 ]
+    -- "co.jp"
+    || bytes_eq d [ 99, 111, 46, 106, 112 ]
+    -- "co.nz"
+    || bytes_eq d [ 99, 111, 46, 110, 122 ]
+    -- "com.br"
+    || bytes_eq d [ 99, 111, 109, 46, 98, 114 ]
+    -- "com.cn"
+    || bytes_eq d [ 99, 111, 109, 46, 99, 110 ]
+    -- "co.in"
+    || bytes_eq d [ 99, 111, 46, 105, 110 ]
+
+-- A domain a cookie may be set for with the Domain attribute: at least two labels, and not on
+-- the list of public suffixes.
+abbrev pub settable : List ℕ → Bool
+settable d = has_dot d && not (public_suffix d)
+
+-- ---- Paths (section 5.1.4)
+
+-- The request's path without its query: the bytes before the first '?'.
+abbrev pub qlen : List ℕ → ℕ
+qlen [] = 0
+qlen (c ∷ r) = cond (eqb c 63) 0 (suc (qlen r))
+
+abbrev pub path_part : List ℕ → List ℕ
+path_part p = take (qlen p) p
+
+-- The position of the last '/' (0 if none).
+abbrev pub slash_step : ℕ × ℕ → ℕ → ℕ × ℕ
+slash_step s c = (s.0 + 1, cond (eqb c 47) s.0 s.1)
+
+abbrev pub last_slash : List ℕ → ℕ
+last_slash p = (foldl slash_step (0, 0) p).1
+
+-- The default-path of a request path: "/" unless the path starts with '/' and has another '/';
+-- then the path up to (not including) its last '/'.
+abbrev pub default_path : List ℕ → List ℕ
+default_path p =
+    cond (starts [ 47 ] (path_part p) && ltb 0 (last_slash (path_part p)))
+        (take (last_slash (path_part p)) (path_part p)) [ 47 ]
+
+-- Request path r path-matches cookie path c: equal, or c is a prefix of r and either c ends in
+-- '/' or the byte of r after c is '/'.
+abbrev pub path_match : List ℕ → List ℕ → Bool
+path_match r c =
+    bytes_eq r c
+    || (starts c r
+        && ((ltb 0 (length c) && eqb (get_or c (length c - 1) 0) 47)
+            || (ltb (length c) (length r) && eqb (get_or r (length c) 0) 47)))
+
+-- ---- Expiry (section 5.3 step 3)
+
+abbrev pub MAX_TIME : ℕ
+MAX_TIME = 18446744073709551615
+
+-- now + d, at most MAX_TIME.
+abbrev pub sat_add : ℕ → ℕ → ℕ
+sat_add now d = cond (leb (MAX_TIME - now) d) MAX_TIME (now + d)
+
+-- Max-Age wins over Expires; a Max-Age of 0 (0 or less) is the earliest time; neither: a
+-- session cookie (None), kept until the session ends.
+abbrev pub expiry_from : ℕ → Option ℕ → Option ℕ → Option ℕ
+expiry_from now (Some d) _ = Some (cond (eqb d 0) 0 (sat_add now d))
+expiry_from now None e = e
+
+abbrev pub expiry_of : SetCookie → ℕ → Option ℕ
+expiry_of sc now = expiry_from now sc.max_age sc.expires
+
+-- Expired at time now: its expiry is not after now.
+abbrev pub past : ℕ → Option ℕ → Bool
+past now None = false
+past now (Some t) = leb t now
+
+abbrev pub expired : ℕ → Cookie → Bool
+expired now c = past now c.expiry
+
+-- ---- The cookie a Set-Cookie makes (section 5.3)
+
+abbrev pub path_from : List ℕ → Option (List ℕ) → List ℕ
+path_from p None = default_path p
+path_from p (Some q) = q
+
+abbrev pub cookie_of : SetCookie → Bool → List ℕ → List ℕ → ℕ → Cookie
+cookie_of sc host_only dom p now = record {
+  name = sc.name; value = sc.value; domain = dom; path = path_from p sc.path; host_only = host_only;
+  secure = sc.secure; http_only = sc.http_only; expiry = expiry_of sc now;
+}
+
+-- Steps 4 to 6, for a response from host h (lower case) to a request for path p. No Domain, or
+-- an empty one: host-only, for h. A Domain that is not settable (one label, or a public suffix):
+-- host-only if it is h itself, else the cookie is ignored. Any other Domain: the cookie is for
+-- that domain if h domain-matches it, else it is ignored.
+abbrev pub made_at : SetCookie → List ℕ → List ℕ → ℕ → List ℕ → Option Cookie
+made_at sc h p now d =
+    cond (eqb (length d) 0) (Some (cookie_of sc true h p now))
+    (cond (not (settable d)) (cond (bytes_eq d h) (Some (cookie_of sc true h p now)) None)
+    (cond (domain_match h d) (Some (cookie_of sc false d p now)) None))
+
+abbrev pub made_dom : SetCookie → List ℕ → List ℕ → ℕ → Option (List ℕ) → Option Cookie
+made_dom sc h p now None = Some (cookie_of sc true h p now)
+made_dom sc h p now (Some d) = made_at sc h p now d
+
+-- A cookie whose name and value are over 4096 bytes together is ignored.
+abbrev pub made : SetCookie → List ℕ → List ℕ → ℕ → Option Cookie
+made sc h p now = cond (ltb 4096 (length sc.name + length sc.value)) None (made_dom sc h p now sc.domain)
+
+-- ---- Storing (section 5.3 step 11, and eviction)
+
+-- The same cookie in the RFC's sense: same name, domain and path.
+abbrev pub same_key : Cookie → Cookie → Bool
+same_key a b = bytes_eq a.name b.name && bytes_eq a.domain b.domain && bytes_eq a.path b.path
+
+abbrev pub has_key : List Cookie → Cookie → Bool
+has_key [] _ = false
+has_key (x ∷ l) c = same_key x c || has_key l c
+
+-- Every cookie with c's key replaced by c, in place (it keeps the old one's creation order).
+abbrev pub swap_in : List Cookie → Cookie → List Cookie
+swap_in [] _ = []
+swap_in (x ∷ l) c = cond (same_key x c) c x ∷ swap_in l c
+
+abbrev pub drop_key : List Cookie → Cookie → List Cookie
+drop_key [] _ = []
+drop_key (x ∷ l) c = cond (same_key x c) (drop_key l c) (x ∷ drop_key l c)
+
+-- The cookies not expired at now.
+abbrev pub live : ℕ → List Cookie → List Cookie
+live _ [] = []
+live now (x ∷ l) = cond (expired now x) (live now l) (x ∷ live now l)
+
+abbrev pub count_dom : List Cookie → List ℕ → ℕ
+count_dom [] _ = 0
+count_dom (x ∷ l) d = cond (bytes_eq x.domain d) (suc (count_dom l d)) (count_dom l d)
+
+-- Without the first cookie for domain d (once `gone`, nothing more is dropped).
+abbrev pub drop_dom : Bool → List Cookie → List ℕ → List Cookie
+drop_dom _ [] _ = []
+drop_dom gone (x ∷ l) d =
+    cond (not gone && bytes_eq x.domain d) (drop_dom true l d) (x ∷ drop_dom gone l d)
+
+-- Limits: 50 cookies for one domain, 1000 in all; the oldest goes first. The jar's order is the
+-- order of creation: a new cookie goes at the end, a replaced one keeps its place.
+abbrev pub MAX_PER_DOMAIN : ℕ
+MAX_PER_DOMAIN = 50
+
+abbrev pub MAX_COOKIES : ℕ
+MAX_COOKIES = 1000
+
+abbrev pub evict_dom : List Cookie → List ℕ → List Cookie
+evict_dom l d = cond (ltb MAX_PER_DOMAIN (count_dom l d)) (drop_dom false l d) l
+
+abbrev pub evict_all : List Cookie → List Cookie
+evict_all l = cond (ltb MAX_COOKIES (length l)) (drop 1 l) l
+
+abbrev pub put : List Cookie → Cookie → List Cookie
+put l c = cond (has_key l c) (swap_in l c) (l ++ [ c ])
+
+-- An expired cookie only removes the one it would replace (that is how a server deletes one).
+-- Otherwise it is put in, the expired ones are dropped, and the limits are kept.
+abbrev pub store : ℕ → Cookie → List Cookie → List Cookie
+store now c l =
+    cond (expired now c) (live now (drop_key l c)) (evict_all (evict_dom (live now (put l c)) c.domain))
+
+abbrev pub store_made : ℕ → Option Cookie → Jar → Jar
+store_made _ None j = j
+store_made now (Some c) j = record j { cookies = store now c j.cookies }
+
+abbrev pub jar_empty : Jar
+jar_empty = record { cookies = [] }
+
+-- A Set-Cookie (already read by wire) in a response from host `host` to a request for `path`,
+-- at time now (seconds since 1970).
+abbrev pub jar_set : Jar → List ℕ → List ℕ → ℕ → SetCookie → Jar
+jar_set j host path now sc = store_made now (made sc (lower_all host) path now) j
+
+-- Every Set-Cookie header of a response, in order.
+abbrev pub set_cookie_word : List ℕ
+set_cookie_word = [ 115, 101, 116, 45, 99, 111, 111, 107, 105, 101 ]
+
+abbrev pub take_one : List ℕ → List ℕ → ℕ → Jar → Option SetCookie → Jar
+take_one host path now j None = j
+take_one host path now j (Some sc) = jar_set j host path now sc
+
+abbrev pub take_header : List ℕ → List ℕ → ℕ → Jar → Header → Jar
+take_header host path now j h =
+    cond (eq_ci h.name set_cookie_word) (take_one host path now j (parse_set_cookie h.value)) j
+
+abbrev pub jar_take : Jar → List ℕ → List ℕ → ℕ → List Header → Jar
+jar_take j host path now hs = foldl (take_header host path now) j hs
+
+-- ---- Sending (section 5.4)
+
+-- The cookie goes with a request to host h (lower case) for path p, on https or not, at now.
+abbrev pub matches : List ℕ → List ℕ → Bool → ℕ → Cookie → Bool
+matches h p https now c =
+    cond c.host_only (bytes_eq h c.domain) (domain_match h c.domain) && path_match (path_part p) c.path
+    && (not c.secure || https) && not (expired now c)
+
+abbrev pub matching : List ℕ → List ℕ → Bool → ℕ → List Cookie → List Cookie
+matching _ _ _ _ [] = []
+matching h p https now (c ∷ l) = cond (matches h p https now c) (c ∷ matching h p https now l) (matching h p https now l)
+
+-- The order of step 2: longer paths first; among equal lengths, the jar's (creation) order.
+abbrev pub with_len : ℕ → List Cookie → List Cookie
+with_len _ [] = []
+with_len n (c ∷ l) = cond (eqb (length c.path) n) (c ∷ with_len n l) (with_len n l)
+
+abbrev pub by_len : ℕ → List Cookie → List Cookie
+by_len zero l = with_len 0 l
+by_len (suc n) l = with_len (suc n) l ++ by_len n l
+
+abbrev pub max_path : List Cookie → ℕ
+max_path [] = 0
+max_path (c ∷ l) = max (length c.path) (max_path l)
+
+abbrev pub ordered : List Cookie → List Cookie
+ordered l = by_len (max_path l) l
+
+-- The cookies sent, in order.
+abbrev pub sent : Jar → List ℕ → List ℕ → Bool → ℕ → List Cookie
+sent j host path https now = ordered (matching (lower_all host) path https now j.cookies)
+
+abbrev pub pair_of : Cookie → Header
+pair_of c = record { name = c.name; value = c.value }
+
+abbrev pub pairs : List Cookie → List Header
+pairs [] = []
+pairs (c ∷ l) = pair_of c ∷ pairs l
+
+-- The Cookie header's value: wire's serialisation of the cookies sent, in order (empty: no
+-- cookie to send, and the header is left out).
+abbrev pub cookie_header : Jar → List ℕ → List ℕ → Bool → ℕ → List ℕ
+cookie_header j host path https now = cookie_line (pairs (sent j host path https now))

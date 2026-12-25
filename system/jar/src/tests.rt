@@ -1,0 +1,174 @@
+//! Examples. They run, and are proved safe, but their assertions are only checked when they run.
+
+use crate::{default_path, Jar};
+use wire::{parse_set_cookie, Header};
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[partial]
+fn set(j: &mut Jar, host: &[u8], path: &[u8], now: u64, text: &[u8]) {
+    match parse_set_cookie(text) {
+        Some(sc) => j.set(host, path, now, &sc),
+        None => panic!("not a cookie"),
+    }
+}
+
+fn sends(j: &Jar, host: &[u8], path: &[u8], https: bool, now: u64, want: &[u8]) -> bool {
+    same(j.header(host, path, https, now).as_slice(), want)
+}
+
+#[test]
+#[partial]
+fn host_only_cookies() {
+    let mut j = Jar::new();
+    set(&mut j, b"WWW.Site.TEST", b"/login", 0, b"sid=1");
+    assert!(j.len() == 1);
+    assert!(sends(&j, b"www.site.test", b"/", false, 0, b"sid=1"));
+    assert!(sends(&j, b"www.SITE.test", b"/any/where?q=1", false, 0, b"sid=1"));
+    assert!(sends(&j, b"site.test", b"/", false, 0, b""));
+    assert!(sends(&j, b"a.www.site.test", b"/", false, 0, b""));
+    assert!(sends(&j, b"evil.test", b"/", false, 0, b""));
+    // An IP address host.
+    set(&mut j, b"10.0.2.2", b"/", 0, b"ip=yes");
+    assert!(sends(&j, b"10.0.2.2", b"/", false, 0, b"ip=yes"));
+    assert!(sends(&j, b"110.0.2.2", b"/", false, 0, b""));
+}
+
+#[test]
+#[partial]
+fn domains() {
+    let mut j = Jar::new();
+    set(&mut j, b"www.site.test", b"/", 0, b"d=1; Domain=.Site.Test");
+    assert!(sends(&j, b"site.test", b"/", false, 0, b"d=1"));
+    assert!(sends(&j, b"a.b.site.test", b"/", false, 0, b"d=1"));
+    assert!(sends(&j, b"evilsite.test", b"/", false, 0, b""));
+    assert!(sends(&j, b"site.test.evil", b"/", false, 0, b""));
+    // A domain the host is not inside: refused.
+    set(&mut j, b"www.site.test", b"/", 0, b"x=1; Domain=other.test");
+    set(&mut j, b"www.site.test", b"/", 0, b"x=2; Domain=ww.site.test");
+    set(&mut j, b"site.test", b"/", 0, b"x=3; Domain=www.site.test");
+    assert!(j.len() == 1);
+    // One label, or a listed public suffix: refused unless it is the host itself (then host-only).
+    set(&mut j, b"www.site.test", b"/", 0, b"x=4; Domain=test");
+    set(&mut j, b"shop.co.uk", b"/", 0, b"x=5; Domain=co.uk");
+    assert!(j.len() == 1);
+    set(&mut j, b"co.uk", b"/", 0, b"h=6; Domain=co.uk");
+    assert!(j.len() == 2);
+    assert!(sends(&j, b"co.uk", b"/", false, 0, b"h=6"));
+    assert!(sends(&j, b"shop.co.uk", b"/", false, 0, b""));
+    // An IP address is no host name: no suffix match.
+    set(&mut j, b"10.0.2.2", b"/", 0, b"x=7; Domain=0.2.2");
+    assert!(j.len() == 2);
+}
+
+#[test]
+#[partial]
+fn secure_and_paths() {
+    let mut j = Jar::new();
+    set(&mut j, b"h.test", b"/", 0, b"s=1; Secure");
+    assert!(sends(&j, b"h.test", b"/", false, 0, b""));
+    assert!(sends(&j, b"h.test", b"/", true, 0, b"s=1"));
+    let mut k = Jar::new();
+    set(&mut k, b"h.test", b"/", 0, b"p=1; Path=/docs");
+    assert!(sends(&k, b"h.test", b"/docs", false, 0, b"p=1"));
+    assert!(sends(&k, b"h.test", b"/docs/a/b", false, 0, b"p=1"));
+    assert!(sends(&k, b"h.test", b"/docs?x", false, 0, b"p=1"));
+    assert!(sends(&k, b"h.test", b"/doc", false, 0, b""));
+    assert!(sends(&k, b"h.test", b"/docsx", false, 0, b""));
+    assert!(sends(&k, b"h.test", b"/", false, 0, b""));
+    set(&mut k, b"h.test", b"/", 0, b"q=1; Path=/docs/");
+    assert!(sends(&k, b"h.test", b"/docs/x", false, 0, b"q=1; p=1"));
+    assert!(sends(&k, b"h.test", b"/docs", false, 0, b"p=1"));
+    // Default paths.
+    assert!(same(default_path(b"/a/b/c?x=/y/z").as_slice(), b"/a/b"));
+    assert!(same(default_path(b"/a").as_slice(), b"/"));
+    assert!(same(default_path(b"").as_slice(), b"/"));
+    assert!(same(default_path(b"x/y").as_slice(), b"/"));
+    let mut d = Jar::new();
+    set(&mut d, b"h.test", b"/app/login", 0, b"a=1");
+    assert!(sends(&d, b"h.test", b"/app/home", false, 0, b"a=1"));
+    assert!(sends(&d, b"h.test", b"/apple", false, 0, b""));
+}
+
+#[test]
+#[partial]
+fn order_and_replace() {
+    let mut j = Jar::new();
+    set(&mut j, b"h.test", b"/", 0, b"a=1; Path=/");
+    set(&mut j, b"h.test", b"/", 0, b"b=2; Path=/x/y");
+    set(&mut j, b"h.test", b"/", 0, b"c=3; Path=/x");
+    set(&mut j, b"h.test", b"/", 0, b"d=4; Path=/");
+    assert!(sends(&j, b"h.test", b"/x/y/z", false, 0, b"b=2; c=3; a=1; d=4"));
+    // Replacing keeps the old place (its creation time).
+    set(&mut j, b"h.test", b"/", 0, b"a=new; Path=/");
+    assert!(j.len() == 4);
+    assert!(sends(&j, b"h.test", b"/", false, 0, b"a=new; d=4"));
+    // Same name, another path: another cookie.
+    set(&mut j, b"h.test", b"/", 0, b"a=x; Path=/x");
+    assert!(j.len() == 5);
+    assert!(sends(&j, b"h.test", b"/x", false, 0, b"c=3; a=x; a=new; d=4"));
+}
+
+#[test]
+#[partial]
+fn expiry() {
+    let mut j = Jar::new();
+    set(&mut j, b"h.test", b"/", 100, b"m=1; Max-Age=10");
+    set(&mut j, b"h.test", b"/", 100, b"e=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT");
+    set(&mut j, b"h.test", b"/", 100, b"s=1");
+    assert!(sends(&j, b"h.test", b"/", false, 105, b"m=1; e=1; s=1"));
+    assert!(sends(&j, b"h.test", b"/", false, 110, b"e=1; s=1"));
+    assert!(sends(&j, b"h.test", b"/", false, 1445412480, b"s=1"));
+    // Max-Age wins over Expires.
+    set(&mut j, b"h.test", b"/", 100, b"w=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT; Max-Age=5");
+    assert!(sends(&j, b"h.test", b"/", false, 104, b"m=1; e=1; s=1; w=1"));
+    assert!(sends(&j, b"h.test", b"/", false, 106, b"m=1; e=1; s=1"));
+    // Deleting: an expired cookie removes the one it replaces, and is not stored; the cookies
+    // expired by then (m and w) are dropped too.
+    assert!(j.len() == 4);
+    set(&mut j, b"h.test", b"/", 200, b"s=gone; Max-Age=0");
+    assert!(j.len() == 1);
+    assert!(sends(&j, b"h.test", b"/", false, 200, b"e=1"));
+    set(&mut j, b"h.test", b"/", 200, b"e=; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+    assert!(sends(&j, b"h.test", b"/", false, 200, b""));
+}
+
+#[test]
+#[partial]
+fn limits_and_headers() {
+    let mut j = Jar::new();
+    let mut i: u64 = 0;
+    while i < 51 {
+        let mut text = b"n".to_vec();
+        text.push(48 + (i / 10) as u8);
+        text.push(48 + (i % 10) as u8);
+        text.extend_from_slice(b"=v");
+        set(&mut j, b"h.test", b"/", 0, text.as_slice());
+        i += 1;
+    }
+    assert!(j.len() == 50);
+    // The oldest (n00) went.
+    let first = j.header(b"h.test", b"/", false, 0);
+    assert!(first.len() > 8 && first[0] == 110 && first[1] == 48 && first[2] == 49);
+    // Too large: name and value over 4096 bytes.
+    let mut big = b"big=".to_vec();
+    let mut k = 0;
+    while k < 4094 {
+        big.push(120);
+        k += 1;
+    }
+    set(&mut j, b"other.test", b"/", 0, big.as_slice());
+    assert!(j.len() == 50);
+    // Every Set-Cookie header of a response, in order; others ignored.
+    let mut hs = Vec::new();
+    hs.push(Header { name: b"Content-Type".to_vec(), value: b"text/html".to_vec() });
+    hs.push(Header { name: b"Set-Cookie".to_vec(), value: b"a=1".to_vec() });
+    hs.push(Header { name: b"set-cookie".to_vec(), value: b"bad".to_vec() });
+    hs.push(Header { name: b"SET-COOKIE".to_vec(), value: b"b=2; Secure".to_vec() });
+    let mut t = Jar::new();
+    t.take(b"x.test", b"/", 0, hs.as_slice());
+    assert!(t.len() == 2);
+    assert!(sends(&t, b"x.test", b"/", true, 0, b"a=1; b=2"));
+}
