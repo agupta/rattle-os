@@ -231,6 +231,11 @@ Proved (`image_next`, `image_step`, `take_sheet`, `sheets_end`, `sheets_begin`):
 - `take_sheet`: `texts`, `beyond`; `sheets_begin`: `aligned` (as many texts as targets), `idle`.
 - `kept`, `merged`, `shared` of `image_step` keep their statements.
 
+Mutation checks (each made the build fail, then restored): `take_sheet` storing an empty text
+(`take_sheet` `texts`); taking a text on a failed step (`image_step_in` `sheet`); relaying with no
+texts (`sheets_end` `done`); tagging the wrong sheet index (`image_next` `sheet`); browse's
+`restyle_apply` skipping `put_fields` (`value`).
+
 Only tested: the whole flow in `tests/web.py` (styled3.html's sheet over http, an https page's
 http sheet refused and its https sheet used, each screen pixel-checked) and `sheets_of_a_page`
 (`src/tests.rt`). Not established: a TLS step's body is taken the same way but `SheetTaken` is
