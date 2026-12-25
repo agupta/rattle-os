@@ -1,11 +1,13 @@
 //! Library functions without a spec (`specs.native_fn` leaves `N_FIRST_LIB` to `N_LAST_LIB`
-//! UNSPECIFIED): `RegExp`, the hidden functions of the parser's desugarings, and the rest of the
-//! library. Tested against node; proved total, within the budgets, never panicking.
+//! UNSPECIFIED): `RegExp`, the hidden functions of the parser's desugarings (`for … in`, the rest
+//! of an object pattern, `delete`, object spreads), and `Object.entries/values/assign/freeze/
+//! isFrozen/getOwnPropertyNames`, `Array.from`, `JSON.parse`, `Number.isSafeInteger`,
+//! `String.fromCharCode`. Tested against node; proved only total, within the budgets.
 
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::builtins::{arg, text, int, integer, new_array, bytes_of};
+use crate::builtins::{arg, text, int, integer, new_array, bytes_of, keys};
 
 /// Built-in function k, `N_FIRST_LIB` ≤ k ≤ `N_LAST_LIB`.
 pub fn library<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
@@ -14,5 +16,810 @@ pub fn library<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
     if k == N_REGEXP || k == N_REGEXP_LIT {
         return crate::rx::regexp_new(st, a, k == N_REGEXP_LIT, d);
     }
+    if k == N_ACCESSOR {
+        // The hidden `acc(get, set)` of a `get`/`set` property: an accessor.
+        let mut ps = Vec::new();
+        ps.push(Entry { key: A_GET, val: arg(a, 0) });
+        ps.push(Entry { key: A_SET, val: arg(a, 1) });
+        return match alloc(st, Cell::CInst(Value::VNative(N_ACCESSOR), ps)) {
+            Some(c) => Done::DNormal(Value::VRef(c)),
+            None => Done::DHalt(H_HEAP),
+        };
+    }
+    if k == N_FORIN {
+        return for_in_keys(st, arg(a, 0));
+    }
+    if k == N_OREST {
+        return object_rest(st, a, d);
+    }
+    if k == N_DELETE {
+        return delete_key(st, arg(a, 0), arg(a, 1), d);
+    }
+    if k == N_ASSIGN {
+        return assign(st, a, d);
+    }
+    if k == N_ENTRIES || k == N_VALUES {
+        return entries(st, arg(a, 0), k == N_ENTRIES);
+    }
+    if k == N_GETOWNPROPERTYNAMES {
+        return keys(st, arg(a, 0));
+    }
+    if k == N_FREEZE {
+        // No property is ever made read-only: `freeze` gives its argument back.
+        return Done::DNormal(arg(a, 0));
+    }
+    if k == N_ISFROZEN {
+        return match arg(a, 0) {
+            Value::VRef(_) => Done::DNormal(Value::VBool(false)),
+            _ => Done::DNormal(Value::VBool(true)),
+        };
+    }
+    if k == N_ARRAY_FROM {
+        return array_from(st, arg(a, 0), d);
+    }
+    if k == N_JSON_PARSE {
+        return json_parse(st, arg(a, 0), d);
+    }
+    if k == N_ISSAFEINTEGER {
+        return Done::DNormal(Value::VBool(safe_integer(arg(a, 0))));
+    }
+    if k == N_FROMCHARCODE {
+        return from_char_codes(st, a, d);
+    }
     type_error(st, A_M_NOT_FUNCTION)
+}
+
+/// Takes n steps for work proportional to n: false if they are not left (then none are).
+fn take_steps<H: Host>(st: &mut St<H>, n: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    if st.steps < n {
+        st.steps = 0;
+        return false;
+    }
+    st.steps -= n;
+    true
+}
+
+/// Whether two byte strings are equal.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    bytes_eq(a, b)
+}
+
+/// The own property keys of object c (as string values).
+fn own_keys<H: Host>(st: &St<H>, c: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let n = count(st, c);
+    let mut i = 0;
+    while i < n {
+        out.push(prop_at(st, c, i).key);
+        i += 1;
+    }
+    out
+}
+
+/// The keys `for (k in v)` runs over: those of `Object.keys`, then the keys of the objects on
+/// the prototype chain not seen yet but `constructor` (there is no enumerability: a class's
+/// methods count too); none for null and undefined.
+fn for_in_keys<H: Host>(st: &mut St<H>, v: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match v {
+        Value::VUndef => return new_array(st, Vec::new()),
+        Value::VNull => return new_array(st, Vec::new()),
+        Value::VRef(c) => c,
+        _ => return keys(st, v),
+    };
+    if kind(st, c) != K_OBJ {
+        return keys(st, v);
+    }
+    let mut seen: Vec<usize> = own_keys(st, c);
+    let mut at = proto(st, c);
+    let mut fuel = st.cells.len();
+    while fuel > 0 {
+        fuel -= 1;
+        let p = match at {
+            Value::VRef(p) => p,
+            _ => break,
+        };
+        if p >= st.cells.len() || kind(st, p) != K_OBJ {
+            break;
+        }
+        for k in own_keys(st, p) {
+            // A prototype's `constructor` is not enumerable in JavaScript.
+            let mut dup = same(str_of(st, k), b"constructor");
+            for &s in seen.as_slice() {
+                if same(str_of(st, s), str_of(st, k)) {
+                    dup = true;
+                }
+            }
+            if !dup {
+                seen.push(k);
+            }
+        }
+        at = proto(st, p);
+    }
+    let mut vals = Vec::new();
+    for &s in seen.as_slice() {
+        vals.push(Value::VStr(s));
+    }
+    new_array(st, vals)
+}
+
+/// The rest of an object pattern: a new object with the own properties of `args[0]` but those
+/// named by the other arguments.
+fn object_rest<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut i = 1;
+    while i < a.len() {
+        match text(st, a[i], d) {
+            Ok(t) => names.push(t),
+            Err(e) => return e,
+        }
+        i += 1;
+    }
+    let mut ps: Vec<Entry> = Vec::new();
+    match arg(a, 0) {
+        Value::VRef(c) => {
+            if kind(st, c) == K_OBJ {
+                let n = count(st, c);
+                let mut j = 0;
+                while j < n {
+                    let e = prop_at(st, c, j);
+                    let mut named = false;
+                    for t in names.as_slice() {
+                        if same(t.as_slice(), str_of(st, e.key)) {
+                            named = true;
+                        }
+                    }
+                    if !named {
+                        ps.push(e);
+                    }
+                    j += 1;
+                }
+            }
+        }
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => {}
+    }
+    let o = match alloc(st, Cell::CObj(Vec::new())) {
+        Some(o) => o,
+        None => return Done::DHalt(H_HEAP),
+    };
+    for e in ps {
+        if !set_prop(st, o, e.key, e.val) {
+            return Done::DHalt(H_HEAP);
+        }
+    }
+    Done::DNormal(Value::VRef(o))
+}
+
+/// The entries of ps but the one at i.
+fn without(ps: &[Entry], i: usize) -> Vec<Entry>
+    ensures { length result ≤ length ps.now }
+{
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j < ps.len() {
+        if j != i {
+            out.push(ps[j]);
+        }
+        j += 1;
+    }
+    out
+}
+
+/// Removes property i of object c.
+fn remove_prop<H: Host>(st: &mut St<H>, c: usize, i: usize)
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return;
+    }
+    match take_cell(st, c) {
+        Cell::CObj(ps) => {
+            let qs = without(ps.as_slice(), i);
+            put_cell(st, c, Cell::CObj(qs));
+        }
+        Cell::CInst(p, ps) => {
+            let qs = without(ps.as_slice(), i);
+            put_cell(st, c, Cell::CInst(p, qs));
+        }
+        Cell::CCtor(f, e, ps) => {
+            let qs = without(ps.as_slice(), i);
+            put_cell(st, c, Cell::CCtor(f, e, qs));
+        }
+        other => put_cell(st, c, other),
+    }
+}
+
+/// `delete o[k]`: removes own property k of an object (an array element becomes undefined);
+/// true.
+fn delete_key<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match o {
+        Value::VRef(c) => c,
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => return Done::DNormal(Value::VBool(true)),
+    };
+    let kt = match text(st, k, d) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    let kd = kind(st, c);
+    if kd == K_ARR {
+        match index_of_key(kt.as_slice()) {
+            Some(i) => {
+                if i < count(st, c) {
+                    set_elem(st, c, i, Value::VUndef);
+                }
+            }
+            None => {}
+        }
+        return Done::DNormal(Value::VBool(true));
+    }
+    match prop_in(st, c, kt.as_slice()) {
+        Some(i) => remove_prop(st, c, i),
+        None => {}
+    }
+    Done::DNormal(Value::VBool(true))
+}
+
+/// `Object.assign(target, ...sources)` (also an object literal with spreads): copies the own
+/// properties of each source object (the elements of an array, the characters of a string)
+/// onto the target; null and undefined sources are skipped.
+fn assign<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let target = arg(a, 0);
+    match target {
+        Value::VRef(_) => {}
+        _ => return type_error(st, A_M_UNSUPPORTED),
+    }
+    let mut i = 1;
+    while i < a.len() {
+        let src = a[i];
+        let mut pairs: Vec<(Value, Value)> = Vec::new();
+        match src {
+            Value::VRef(c) => {
+                let kd = kind(st, c);
+                if kd == K_OBJ || kd == K_FUN {
+                    let n = count(st, c);
+                    let mut j = 0;
+                    while j < n {
+                        let e = prop_at(st, c, j);
+                        pairs.push((Value::VStr(e.key), e.val));
+                        j += 1;
+                    }
+                } else if kd == K_ARR {
+                    let n = count(st, c);
+                    let mut j = 0;
+                    while j < n {
+                        pairs.push((int(j), elem_at(st, c, j)));
+                        j += 1;
+                    }
+                }
+            }
+            Value::VStr(s) => {
+                let b = bytes_of(st, s);
+                let mut j = 0;
+                while j < b.len() {
+                    let mut t = Vec::new();
+                    t.push(b[j]);
+                    match new_str(st, t) {
+                        Some(x) => pairs.push((int(j), Value::VStr(x))),
+                        None => return Done::DHalt(H_HEAP),
+                    }
+                    j += 1;
+                }
+            }
+            _ => {}
+        }
+        for (k, v) in pairs {
+            let key = match k {
+                Value::VNum(_) => {
+                    match text(st, k, d) {
+                        Ok(t) => match new_str(st, t) {
+                            Some(s) => Value::VStr(s),
+                            None => return Done::DHalt(H_HEAP),
+                        },
+                        Err(e) => return e,
+                    }
+                }
+                _ => k,
+            };
+            match put_key(st, target, key, v, d) {
+                Done::DNormal(_) => {}
+                other => return other,
+            }
+        }
+        i += 1;
+    }
+    Done::DNormal(target)
+}
+
+/// `Object.entries(v)` (`[key, value]` arrays) or `Object.values(v)`, in the order of
+/// `Object.keys`.
+fn entries<H: Host>(st: &mut St<H>, v: Value, pairs: bool) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut ks: Vec<Value> = Vec::new();
+    let mut vs: Vec<Value> = Vec::new();
+    match v {
+        Value::VRef(c) => {
+            let kd = kind(st, c);
+            if kd == K_OBJ {
+                let n = count(st, c);
+                let mut j = 0;
+                while j < n {
+                    let e = prop_at(st, c, j);
+                    ks.push(Value::VStr(e.key));
+                    vs.push(e.val);
+                    j += 1;
+                }
+            } else if kd == K_ARR {
+                let n = count(st, c);
+                let mut j = 0;
+                while j < n {
+                    let mut t = Vec::new();
+                    push_decimal(&mut t, j);
+                    match new_str(st, t) {
+                        Some(s) => ks.push(Value::VStr(s)),
+                        None => return Done::DHalt(H_HEAP),
+                    }
+                    vs.push(elem_at(st, c, j));
+                    j += 1;
+                }
+            }
+        }
+        Value::VStr(s) => {
+            let b = bytes_of(st, s);
+            let mut j = 0;
+            while j < b.len() {
+                let mut t = Vec::new();
+                push_decimal(&mut t, j);
+                match new_str(st, t) {
+                    Some(x) => ks.push(Value::VStr(x)),
+                    None => return Done::DHalt(H_HEAP),
+                }
+                let mut u = Vec::new();
+                u.push(b[j]);
+                match new_str(st, u) {
+                    Some(x) => vs.push(Value::VStr(x)),
+                    None => return Done::DHalt(H_HEAP),
+                }
+                j += 1;
+            }
+        }
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => {}
+    }
+    if !pairs {
+        return new_array(st, vs);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut j = 0;
+    while j < ks.len() && j < vs.len() {
+        let mut two = Vec::new();
+        two.push(ks[j]);
+        two.push(vs[j]);
+        match new_array(st, two) {
+            Done::DNormal(x) => out.push(x),
+            other => return other,
+        }
+        j += 1;
+    }
+    new_array(st, out)
+}
+
+/// `Array.from(v)`: the elements of an array, the characters of a string, or for any other
+/// object its `length` many values at "0", "1", … (`Array.from(v, f)` maps them through f: see
+/// `eval::invoke_this`).
+fn array_from<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut out: Vec<Value> = Vec::new();
+    match v {
+        Value::VRef(c) => {
+            let kd = kind(st, c);
+            if kd == K_ARR {
+                let n = count(st, c);
+                let mut j = 0;
+                while j < n {
+                    out.push(elem_at(st, c, j));
+                    j += 1;
+                }
+            } else {
+                let lv = match get_bytes(st, v, b"length") {
+                    Done::DNormal(x) => x,
+                    other => return other,
+                };
+                let n = match lv {
+                    Value::VUndef => 0,
+                    _ => match integer(st, lv, d) {
+                        Ok(n) => if n <= 0 { 0 } else { n as u64 as usize },
+                        Err(e) => return e,
+                    },
+                };
+                if !take_steps(st, n) {
+                    return Done::DHalt(H_STEPS);
+                }
+                let mut j = 0;
+                while j < n {
+                    let mut t = Vec::new();
+                    push_decimal(&mut t, j);
+                    let x = match get_bytes(st, v, t.as_slice()) {
+                        Done::DNormal(x) => x,
+                        other => return other,
+                    };
+                    out.push(x);
+                    j += 1;
+                }
+            }
+        }
+        Value::VStr(s) => {
+            let b = bytes_of(st, s);
+            let mut j = 0;
+            while j < b.len() {
+                // One character: a UTF-8 sequence.
+                let mut e = j + 1;
+                while e < b.len() && b[e] >= 128 && b[e] < 192 {
+                    e += 1;
+                }
+                let mut t = Vec::new();
+                t.extend_from_slice(&b[j..e]);
+                match new_str(st, t) {
+                    Some(x) => out.push(Value::VStr(x)),
+                    None => return Done::DHalt(H_HEAP),
+                }
+                j = e;
+            }
+        }
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => {}
+    }
+    new_array(st, out)
+}
+
+/// Whether v is a number that is an integer of magnitude at most 2^53 - 1.
+fn safe_integer(v: Value) -> bool {
+    match v {
+        Value::VNum(b) => {
+            let x = float::F64 { bits: b };
+            if float::is_nan(x) {
+                return false;
+            }
+            let t = float::trunc(x);
+            if t.bits != x.bits {
+                return false;
+            }
+            let lim = float::from_u64(9007199254740991);
+            !float::lt(lim, float::abs(x))
+        }
+        _ => false,
+    }
+}
+
+/// `String.fromCharCode(...codes)`: each code (ToUint16) as UTF-8 (a lone surrogate as its
+/// three-byte form, a pair as one character).
+fn from_char_codes<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut units: Vec<u16> = Vec::new();
+    for &v in a {
+        match integer(st, v, d) {
+            Ok(n) => {
+                let m = ((n % 65536) + 65536) % 65536;
+                units.push(m as u64 as u16);
+            }
+            Err(e) => return e,
+        }
+    }
+    string(st, regex::from_units(units.as_slice()))
+}
+
+// ---- JSON.parse
+
+/// `JSON.parse(text)`: a SyntaxError unless the whole text is one JSON value.
+fn json_parse<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let b = match text(st, v, d) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if !take_steps(st, b.len()) {
+        return Done::DHalt(H_STEPS);
+    }
+    match json_value(st, b.as_slice(), json_space(b.as_slice(), 0), 512) {
+        Ok(Some((x, end))) => {
+            if json_space(b.as_slice(), end) == b.len() {
+                Done::DNormal(x)
+            } else {
+                throw_error(st, A_SYNTAXERROR, A_M_JSON)
+            }
+        }
+        Ok(None) => throw_error(st, A_SYNTAXERROR, A_M_JSON),
+        Err(e) => e,
+    }
+}
+
+/// The index of the first byte from i that is not JSON white space.
+fn json_space(b: &[u8], i: usize) -> usize
+    ensures { result ≥ i }
+{
+    let mut j = i;
+    while j < b.len() && (b[j] == 32 || b[j] == 9 || b[j] == 10 || b[j] == 13) {
+        j += 1;
+    }
+    j
+}
+
+/// The JSON value at byte i (no white space before it) and the index after it; `Ok(None)` for a
+/// syntax error; nesting at most d deep.
+fn json_value<H: Host>(st: &mut St<H>, b: &[u8], i: usize, d: usize) -> Result<Option<(Value, usize)>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 || i >= b.len() {
+        return Ok(None);
+    }
+    let c = b[i];
+    if c == 123 {
+        let o = match alloc(st, Cell::CObj(Vec::new())) {
+            Some(o) => o,
+            None => return Err(Done::DHalt(H_HEAP)),
+        };
+        let mut j = json_space(b, i + 1);
+        if j < b.len() && b[j] == 125 {
+            return Ok(Some((Value::VRef(o), j + 1)));
+        }
+        let mut fuel = b.len();
+        while fuel > 0 {
+            fuel -= 1;
+            if j >= b.len() || b[j] != 34 {
+                return Ok(None);
+            }
+            let (k, after) = match json_string(b, j + 1) {
+                Some(r) => r,
+                None => return Ok(None),
+            };
+            let ks = match new_str(st, k) {
+                Some(s) => s,
+                None => return Err(Done::DHalt(H_HEAP)),
+            };
+            j = json_space(b, after);
+            if j >= b.len() || b[j] != 58 {
+                return Ok(None);
+            }
+            j = json_space(b, j + 1);
+            let (x, e) = match json_value(st, b, j, d - 1) {
+                Ok(Some(r)) => r,
+                other => return other,
+            };
+            if !set_prop(st, o, ks, x) {
+                return Err(Done::DHalt(H_HEAP));
+            }
+            j = json_space(b, e);
+            if j < b.len() && b[j] == 44 {
+                j = json_space(b, j + 1);
+            } else if j < b.len() && b[j] == 125 {
+                return Ok(Some((Value::VRef(o), j + 1)));
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(None);
+    }
+    if c == 91 {
+        let mut out: Vec<Value> = Vec::new();
+        let mut j = json_space(b, i + 1);
+        if j < b.len() && b[j] == 93 {
+            return match new_array(st, out) {
+                Done::DNormal(x) => Ok(Some((x, j + 1))),
+                other => Err(other),
+            };
+        }
+        let mut fuel = b.len();
+        while fuel > 0 {
+            fuel -= 1;
+            let (x, e) = match json_value(st, b, j, d - 1) {
+                Ok(Some(r)) => r,
+                other => return other,
+            };
+            out.push(x);
+            j = json_space(b, e);
+            if j < b.len() && b[j] == 44 {
+                j = json_space(b, j + 1);
+            } else if j < b.len() && b[j] == 93 {
+                return match new_array(st, out) {
+                    Done::DNormal(x) => Ok(Some((x, j + 1))),
+                    other => Err(other),
+                };
+            } else {
+                return Ok(None);
+            }
+        }
+        return Ok(None);
+    }
+    if c == 34 {
+        return match json_string(b, i + 1) {
+            Some((t, e)) => match new_str(st, t) {
+                Some(s) => Ok(Some((Value::VStr(s), e))),
+                None => Err(Done::DHalt(H_HEAP)),
+            },
+            None => Ok(None),
+        };
+    }
+    if json_word(b, i, b"true") {
+        return Ok(Some((Value::VBool(true), i.saturating_add(4))));
+    }
+    if json_word(b, i, b"false") {
+        return Ok(Some((Value::VBool(false), i.saturating_add(5))));
+    }
+    if json_word(b, i, b"null") {
+        return Ok(Some((Value::VNull, i.saturating_add(4))));
+    }
+    let e = json_number_end(b, i);
+    if e == i {
+        return Ok(None);
+    }
+    let mut t = Vec::new();
+    t.extend_from_slice(&b[i..e]);
+    Ok(Some((str_number(t.as_slice()), e)))
+}
+
+/// Whether word w stands at byte i.
+fn json_word(b: &[u8], i: usize, w: &[u8]) -> bool {
+    if i > b.len() || b.len() - i < w.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < w.len() {
+        if b[i + k] != w[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+/// The end of the JSON number at byte i (i itself if there is none): `-`? int frac? exp?.
+fn json_number_end(b: &[u8], i: usize) -> usize
+    ensures { (i ≤ result) × (result ≤ max i (length b.now)) }
+{
+    let mut j = i;
+    if j < b.len() && b[j] == 45 {
+        j += 1;
+    }
+    let ds = j;
+    if j < b.len() && b[j] == 48 {
+        j += 1;
+    } else {
+        while j < b.len() && b[j] >= 48 && b[j] <= 57 {
+            j += 1;
+        }
+    }
+    if j == ds {
+        return i;
+    }
+    if j < b.len() && b[j] == 46 {
+        let f = j + 1;
+        let mut k = f;
+        while k < b.len() && b[k] >= 48 && b[k] <= 57 {
+            k += 1;
+        }
+        if k == f {
+            return i;
+        }
+        j = k;
+    }
+    if j < b.len() && (b[j] == 101 || b[j] == 69) {
+        let mut k = j + 1;
+        if k < b.len() && (b[k] == 43 || b[k] == 45) {
+            k += 1;
+        }
+        let f = k;
+        while k < b.len() && b[k] >= 48 && b[k] <= 57 {
+            k += 1;
+        }
+        if k == f {
+            return i;
+        }
+        j = k;
+    }
+    j
+}
+
+/// The value of the hex digit c, 16 if it is none.
+fn hex(c: u8) -> usize {
+    if c >= 48 && c <= 57 {
+        (c - 48) as usize
+    } else if c >= 97 && c <= 102 {
+        (c - 87) as usize
+    } else if c >= 65 && c <= 70 {
+        (c - 55) as usize
+    } else {
+        16
+    }
+}
+
+/// The four hex digits at byte i as a code unit.
+fn hex4(b: &[u8], i: usize) -> Option<u16> {
+    if i > b.len() || b.len() - i < 4 {
+        return None;
+    }
+    let mut v: usize = 0;
+    let mut k = 0;
+    while k < 4 {
+        let h = hex(b[i + k]);
+        if h >= 16 {
+            return None;
+        }
+        v = (v * 16 + h) % 65536;
+        k += 1;
+    }
+    Some((v % 65536) as u16)
+}
+
+/// The JSON string whose body starts at byte i (after its `"`): its bytes and the index after
+/// the closing `"`, or None.
+fn json_string(b: &[u8], i: usize) -> Option<(Vec<u8>, usize)> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut units: Vec<u16> = Vec::new();
+    let mut j = i;
+    while j < b.len() {
+        let c = b[j];
+        if c == 34 {
+            out.extend_from_slice(regex::from_units(units.as_slice()).as_slice());
+            return Some((out, j + 1));
+        }
+        if c < 32 {
+            return None;
+        }
+        if c == 92 {
+            if j + 1 >= b.len() {
+                return None;
+            }
+            let e = b[j + 1];
+            if e == 117 {
+                match hex4(b, j + 2) {
+                    Some(u) => units.push(u),
+                    None => return None,
+                }
+                j = j.saturating_add(6);
+                continue;
+            }
+            out.extend_from_slice(regex::from_units(units.as_slice()).as_slice());
+            units = Vec::new();
+            if e == 34 || e == 92 || e == 47 {
+                out.push(e);
+            } else if e == 98 {
+                out.push(8);
+            } else if e == 102 {
+                out.push(12);
+            } else if e == 110 {
+                out.push(10);
+            } else if e == 114 {
+                out.push(13);
+            } else if e == 116 {
+                out.push(9);
+            } else {
+                return None;
+            }
+            j += 2;
+            continue;
+        }
+        out.extend_from_slice(regex::from_units(units.as_slice()).as_slice());
+        units = Vec::new();
+        out.push(c);
+        j += 1;
+    }
+    None
 }

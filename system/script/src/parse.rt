@@ -34,6 +34,20 @@ pub struct Parser {
     /// `this`: the next function body starts with them.
     defaults: Vec<(usize, usize)>,
     defaults_this: bool,
+    /// The statements that bind the destructuring parameters just read: the next function body
+    /// starts with them (after the defaults).
+    pre: Vec<usize>,
+    /// How many hidden names (`temp`) were made.
+    temps: usize,
+    /// The labels around the current statement (within the current function), and whether each
+    /// labels a loop.
+    labels: Vec<(usize, bool)>,
+    /// The label of the loop being read (0 if none): its body catches `continue label`.
+    label_next: usize,
+    /// How many array and object literals enclose the current expression (within the current
+    /// function): there `pattern = e` stays an assignment node, a default of an enclosing
+    /// pattern.
+    literal_depth: usize,
 }
 
 /// The program of a source, or its first syntax error.
@@ -46,7 +60,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0 };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -64,7 +78,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
@@ -115,7 +129,30 @@ fn is_assign_op(p: usize) -> bool {
         || p == P_MOD_ASSIGN
 }
 
+/// The operator of a compound assignment the parser writes out (`a op= b`), 0 for others.
+fn written_op(p: usize) -> usize {
+    if p == P_AND_ASSIGN { P_AND }
+    else if p == P_OR_ASSIGN { P_OR }
+    else if p == P_NULLISH_ASSIGN { P_NULLISH }
+    else if p == P_BITAND_ASSIGN { P_BITAND }
+    else if p == P_BITOR_ASSIGN { P_BITOR }
+    else if p == P_BITXOR_ASSIGN { P_BITXOR }
+    else if p == P_SHL_ASSIGN { P_SHL }
+    else if p == P_SHR_ASSIGN { P_SHR }
+    else { 0 }
+}
+
 impl Parser {
+    /// The token k places ahead (with its position and line break).
+    fn token_at(&self, k: usize) -> Token {
+        let i = self.pos.saturating_add(k);
+        if i < self.toks.len() {
+            self.toks[i]
+        } else {
+            Token { tok: Tok::Eof, at: 0, nl: true }
+        }
+    }
+
     fn token(&self) -> Token {
         if self.pos < self.toks.len() {
             self.toks[self.pos]
@@ -251,6 +288,431 @@ impl Parser {
         }
     }
 
+    // ---- Desugaring helpers
+
+    /// The node at index i (`Nothing` out of range).
+    fn node_at(&self, i: usize) -> Node {
+        if i < self.nodes.len() { self.nodes[i] } else { Node::Nothing }
+    }
+
+    /// The items of list (s, n) (none if out of range).
+    fn list_of(&self, s: usize, n: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        if s <= self.lists.len() && n <= self.lists.len() - s {
+            out.extend_from_slice(&self.lists[s..s + n]);
+        }
+        out
+    }
+
+    /// A fresh hidden name: U+E000, `t` and a number.
+    fn temp(&mut self) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let mut t: Vec<u8> = Vec::new();
+        t.push(0xEE);
+        t.push(0x80);
+        t.push(0x80);
+        t.push(116);
+        push_decimal(&mut t, self.temps);
+        self.temps = self.temps.saturating_add(1);
+        self.intern(t.as_slice())
+    }
+
+    /// The hidden text of a label's jumps (`break` if b, else `continue`): U+E000, `b` or `c`,
+    /// the label.
+    fn label_text(&mut self, label: usize, b: bool) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let mut t: Vec<u8> = Vec::new();
+        t.push(0xEE);
+        t.push(0x80);
+        t.push(0x80);
+        t.push(if b { 98 } else { 99 });
+        if label < self.atoms.len() {
+            let name = self.atoms[label].clone();
+            t.extend_from_slice(name.as_slice());
+        }
+        self.intern(t.as_slice())
+    }
+
+    /// The number literal n.
+    fn num(&mut self, n: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        self.add(Node::Num(float::from_u64(n as u64).bits))
+    }
+
+    /// `t === undefined ? dflt : t`.
+    fn or_default(&mut self, t: usize, dflt: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let a = self.add(Node::Ident(t));
+        let u = self.add(Node::Ident(A_UNDEFINED));
+        let test = self.add(Node::Bin(P_SEQ, a, u));
+        let b = self.add(Node::Ident(t));
+        self.add(Node::Cond(test, dflt, b))
+    }
+
+    /// A call of the function named f with the arguments.
+    fn call_of(&mut self, f: usize, args: &[usize]) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let c = self.add(Node::Ident(f));
+        let l = self.add_list(args);
+        self.add(Node::Call(c, l.0, l.1))
+    }
+
+    /// What binds name n to the value of v: a declarator (kind ≠ 0, a `var` name noted), or
+    /// (kind 0) the assignment `n = v`, n a hidden `var` name.
+    fn bind_to(&mut self, n: usize, v: usize, kind: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if kind == 0 || kind == KW_VAR {
+            self.vars.push(n);
+        }
+        if kind == 0 {
+            let x = self.add(Node::Ident(n));
+            return self.add(Node::Assign(P_ASSIGN, x, v));
+        }
+        self.add(Node::Declarator(n, v))
+    }
+
+    /// Takes pattern `pat` apart, the value of `src`: pushes to `out` the declarators (`kind` is
+    /// `var`, `let` or `const`) or, for kind 0 (a destructuring assignment), the assignments
+    /// that bind its names. A pattern is a name (or, in an assignment, any target), an array
+    /// literal `[p, , p, ...p]`, an object literal `{k: p, k, [e]: p, ...p}`, or `p = default`;
+    /// each value taken apart is first held by a hidden name. The rest of an array is
+    /// `t.slice(i)`, the rest of an object a copy without the keys named before it.
+    fn pat(&mut self, pat: usize, src: usize, kind: usize, at: usize, out: &mut Vec<usize>, d: usize) -> Result<(), SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at, what: E_DEEP });
+        }
+        match self.node_at(pat) {
+            Node::Ident(n) => {
+                if n == A_THIS || n == A_OPT {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                if kind == 0 {
+                    let x = self.add(Node::Assign(P_ASSIGN, pat, src));
+                    out.push(x);
+                    return Ok(());
+                }
+                let x = self.bind_to(n, src, kind);
+                out.push(x);
+                Ok(())
+            }
+            Node::Member(_, _) => {
+                if kind != 0 {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                let x = self.add(Node::Assign(P_ASSIGN, pat, src));
+                out.push(x);
+                Ok(())
+            }
+            Node::Index(_, _) => {
+                if kind != 0 {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                let x = self.add(Node::Assign(P_ASSIGN, pat, src));
+                out.push(x);
+                Ok(())
+            }
+            Node::Assign(op, p2, dflt) => {
+                if op != P_ASSIGN {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                let t = self.temp();
+                let x = self.bind_to(t, src, kind);
+                out.push(x);
+                let v = self.or_default(t, dflt);
+                self.pat(p2, v, kind, at, out, d - 1)
+            }
+            Node::Arr(s, n) => {
+                let t = self.temp();
+                let x = self.bind_to(t, src, kind);
+                out.push(x);
+                let items = self.list_of(s, n);
+                let mut i: usize = 0;
+                for &item in items.as_slice() {
+                    match self.node_at(item) {
+                        Node::Nothing => {}
+                        Node::Spread(p2) => {
+                            let a = self.add(Node::Ident(t));
+                            let m = self.add(Node::Member(a, A_SLICE));
+                            let k = self.num(i);
+                            let one = [k];
+                            let l = self.add_list(one.as_slice());
+                            let v = self.add(Node::Call(m, l.0, l.1));
+                            match self.pat(p2, v, kind, at, out, d - 1) {
+                                Ok(()) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        _ => {
+                            let a = self.add(Node::Ident(t));
+                            let k = self.num(i);
+                            let v = self.add(Node::Index(a, k));
+                            match self.pat(item, v, kind, at, out, d - 1) {
+                                Ok(()) => {}
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    i = i.saturating_add(1);
+                }
+                Ok(())
+            }
+            Node::Obj(s, n) => {
+                let t = self.temp();
+                let x = self.bind_to(t, src, kind);
+                out.push(x);
+                let mut keys: Vec<usize> = Vec::new();
+                self.obj_pat(t, s, n, kind, at, out, &mut keys, d - 1)
+            }
+            Node::Call(f, s, n) => {
+                // `{props, ...rest}`, which `object` wrote as a call of the hidden `assign`.
+                let is_rest = match self.node_at(f) {
+                    Node::Ident(a) => a == A_H_ASSIGN && n == 2,
+                    _ => false,
+                };
+                if !is_rest {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                let args = self.list_of(s, n);
+                if args.len() != 2 {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                let t = self.temp();
+                let x = self.bind_to(t, src, kind);
+                out.push(x);
+                let mut keys: Vec<usize> = Vec::new();
+                let first = self.node_at(args[0]);
+                match first {
+                    Node::Obj(s2, n2) => {
+                        match self.obj_pat(t, s2, n2, kind, at, out, &mut keys, d - 1) {
+                            Ok(()) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    _ => return Err(SynErr { at, what: E_TARGET }),
+                }
+                let a = self.add(Node::Ident(t));
+                let mut cargs: Vec<usize> = Vec::new();
+                cargs.push(a);
+                cargs.extend_from_slice(keys.as_slice());
+                let v = self.call_of(A_H_OREST, cargs.as_slice());
+                self.pat(args[1], v, kind, at, out, d - 1)
+            }
+            _ => Err(SynErr { at, what: E_TARGET }),
+        }
+    }
+
+    /// The properties (list s, n) of an object pattern whose value hidden name t holds; the key
+    /// expressions are pushed to `keys` (for a rest after them).
+    fn obj_pat(&mut self, t: usize, s: usize, n: usize, kind: usize, at: usize, out: &mut Vec<usize>, keys: &mut Vec<usize>, d: usize) -> Result<(), SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at, what: E_DEEP });
+        }
+        let items = self.list_of(s, n);
+        for &item in items.as_slice() {
+            match self.node_at(item) {
+                Node::Prop(key, v) => {
+                    let a = self.add(Node::Ident(t));
+                    let src = self.add(Node::Member(a, key));
+                    let k = self.add(Node::Str(key));
+                    keys.push(k);
+                    match self.pat(v, src, kind, at, out, d - 1) {
+                        Ok(()) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                Node::PropC(ke, v) => {
+                    let a = self.add(Node::Ident(t));
+                    let src = self.add(Node::Index(a, ke));
+                    keys.push(ke);
+                    match self.pat(v, src, kind, at, out, d - 1) {
+                        Ok(()) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                _ => return Err(SynErr { at, what: E_TARGET }),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `get`/`set` stands here as the start of an accessor (`get name() {…}`): 1 for
+    /// `get`, 2 for `set`, 0 otherwise.
+    fn accessor_ahead(&self) -> usize {
+        let which = match self.peek() {
+            Tok::Name(a) => if a == A_GET { 1 } else if a == A_SET { 2 } else { 0 },
+            _ => 0,
+        };
+        if which == 0 {
+            return 0;
+        }
+        match self.look(1) {
+            Tok::Name(_) => which,
+            Tok::Kw(_, _) => which,
+            Tok::Str(_) => which,
+            _ => 0,
+        }
+    }
+
+    /// `name() {…}` after `get`/`set`: the key and the function.
+    fn accessor_rest(&mut self, d: usize) -> Result<(usize, usize), SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let key = match self.peek() {
+            Tok::Str(a) => {
+                self.bump();
+                a
+            }
+            _ => match self.prop_name() {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            },
+        };
+        match self.function_rest(0, d - 1) {
+            Ok(f) => Ok((key, f)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Notes accessor function f (getter if `which` is 1) for key in `accs` (key, getter,
+    /// setter; 0 for none): the pairs `get k` and `set k` make one accessor.
+    fn note_accessor(accs: &mut Vec<(usize, usize, usize, usize)>, scope: usize, key: usize, which: usize, f: usize) -> bool {
+        let mut found = false;
+        let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for &(sc, k, g, s) in accs.as_slice() {
+            if sc == scope && k == key {
+                found = true;
+                out.push((sc, k, if which == 1 { f } else { g }, if which == 2 { f } else { s }));
+            } else {
+                out.push((sc, k, g, s));
+            }
+        }
+        if !found {
+            out.push((scope, key, if which == 1 { f } else { 0 }, if which == 2 { f } else { 0 }));
+        }
+        *accs = out;
+        !found
+    }
+
+    /// The properties `k: acc(getter, setter)` of an object literal's accessors, pushed to items.
+    fn literal_accessors(&mut self, accs: &[(usize, usize, usize, usize)], items: &mut Vec<usize>)
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        for &(_, k, g, s) in accs {
+            let v = self.accessor_value(g, s);
+            let x = self.add(Node::Prop(k, v));
+            items.push(x);
+        }
+    }
+
+    /// The statements `Name.prototype.k = acc(getter, setter)` (`Name.k = …` for static ones)
+    /// of a class's accessors, pushed to items.
+    fn class_accessors(&mut self, name: usize, accs: &[(usize, usize, usize, usize)], items: &mut Vec<usize>)
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        for &(sc, k, g, s) in accs {
+            let v = self.accessor_value(g, s);
+            let c = self.add(Node::Ident(name));
+            let target = if sc == 1 { c } else { self.add(Node::Member(c, A_PROTOTYPE)) };
+            let lhs = self.add(Node::Member(target, k));
+            let a = self.add(Node::Assign(P_ASSIGN, lhs, v));
+            let x = self.add(Node::Expr(a));
+            items.push(x);
+        }
+    }
+
+    /// The hidden `acc(getter, setter)` call making an accessor (0 for a missing function).
+    fn accessor_value(&mut self, g: usize, s: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let gv = if g == 0 { self.add(Node::Ident(A_UNDEFINED)) } else { g };
+        let sv = if s == 0 { self.add(Node::Ident(A_UNDEFINED)) } else { s };
+        let two = [gv, sv];
+        self.call_of(A_H_ACC, two.as_slice())
+    }
+
+    /// Whether node e can be read as a destructuring pattern (an array or object literal).
+    fn is_pattern(&self, e: usize) -> bool {
+        match self.node_at(e) {
+            Node::Arr(_, _) => true,
+            Node::Obj(_, _) => true,
+            Node::Call(f, _, n) => match self.node_at(f) {
+                Node::Ident(a) => a == A_H_ASSIGN && n == 2,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The destructuring assignment `pat = src` as an expression: `(t = src, …, t)`.
+    fn assign_pat(&mut self, pat: usize, src: usize, at: usize, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let t = self.temp();
+        let mut out: Vec<usize> = Vec::new();
+        let first = self.bind_to(t, src, 0);
+        let v = self.add(Node::Ident(t));
+        match self.pat(pat, v, 0, at, &mut out, d) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let mut e = first;
+        for &x in out.as_slice() {
+            e = self.add(Node::Comma(e, x));
+        }
+        let last = self.add(Node::Ident(t));
+        Ok(self.add(Node::Comma(e, last)))
+    }
+
+    /// A destructuring pattern where a declaration or parameter names one: an array or object
+    /// literal read as a pattern.
+    fn pattern(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        if is_punct(self.peek(), P_LBRACKET) {
+            self.array(d - 1)
+        } else {
+            self.object(d - 1)
+        }
+    }
+
+    /// Wraps statement s in a catch of one label's jumps (thrown hidden text `text`):
+    /// `try { s } catch (t) { if (t !== text) throw t; }`.
+    fn catch_jump(&mut self, s: usize, text: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let one = [s];
+        let l = self.add_list(one.as_slice());
+        let b = self.add(Node::Block(l.0, l.1));
+        let t = self.temp();
+        let a = self.add(Node::Ident(t));
+        let x = self.add(Node::Str(text));
+        let test = self.add(Node::Bin(P_SNE, a, x));
+        let a2 = self.add(Node::Ident(t));
+        let th = self.add(Node::Throw(a2));
+        let i = self.add(Node::If(test, th, 0));
+        let one2 = [i];
+        let l2 = self.add_list(one2.as_slice());
+        let h = self.add(Node::Block(l2.0, l2.1));
+        self.add(Node::Try(b, t, h, 0))
+    }
+
     // ---- Statements
 
     /// Statements up to `}` (not consumed), or to the end of the input if `top`.
@@ -330,6 +792,7 @@ impl Parser {
         self.base = base;
         let mut ctor = 0;
         let mut rest: Vec<usize> = Vec::new();
+        let mut accs: Vec<(usize, usize, usize, usize)> = Vec::new();
         loop {
             if !self.tick() {
                 return Err(SynErr { at: self.at(), what: E_LONG });
@@ -346,6 +809,17 @@ impl Parser {
             };
             if is_static {
                 self.bump();
+            }
+            let which = self.accessor_ahead();
+            if which != 0 {
+                // `get k() {…}` / `set k(v) {…}`: `Name.prototype.k = acc(getter, setter)`
+                // (`Name.k` if static), after the methods.
+                let (key, f) = match self.accessor_rest(d - 1) {
+                    Ok(r) => r,
+                    Err(e) => return Err(e),
+                };
+                Parser::note_accessor(&mut accs, if is_static { 1 } else { 0 }, key, which, f);
+                continue;
             }
             let at = self.at();
             let m = match self.prop_name() {
@@ -409,6 +883,7 @@ impl Parser {
             items.push(x2);
         }
         items.extend_from_slice(rest.as_slice());
+        self.class_accessors(name, accs.as_slice(), items);
         Ok(())
     }
 
@@ -477,6 +952,31 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         let at = self.at();
+        match (self.peek(), self.look(1)) {
+            (Tok::Name(label), Tok::Punct(c)) => {
+                if c == P_COLON {
+                    // `label: statement`: a labelled jump is a throw of the label's hidden text,
+                    // caught here (`break`) or around each round of the loop (`continue`).
+                    self.bump();
+                    self.bump();
+                    let is_loop = is_kw(self.peek(), KW_FOR) || is_kw(self.peek(), KW_WHILE) || is_kw(self.peek(), KW_DO);
+                    self.labels.push((label, is_loop));
+                    if is_loop {
+                        self.label_next = label;
+                    }
+                    let r = self.stmt(d - 1);
+                    self.label_next = 0;
+                    self.labels.pop();
+                    let s = match r {
+                        Ok(s) => s,
+                        Err(e) => return Err(e),
+                    };
+                    let text = self.label_text(label, true);
+                    return Ok(self.catch_jump(s, text));
+                }
+            }
+            _ => {}
+        }
         match self.peek() {
             Tok::Punct(p) => {
                 if p == P_LBRACE {
@@ -570,6 +1070,34 @@ impl Parser {
                     return self.switch_stmt(d - 1);
                 }
                 if k == KW_BREAK || k == KW_CONTINUE {
+                    let lt = self.token_at(1);
+                    match lt.tok {
+                        Tok::Name(label) => {
+                            if !lt.nl {
+                                // `break label` / `continue label`.
+                                let mut found = false;
+                                let mut is_loop = false;
+                                for &(l, lp) in self.labels.as_slice() {
+                                    if l == label {
+                                        found = true;
+                                        is_loop = lp;
+                                    }
+                                }
+                                if !found || (k == KW_CONTINUE && !is_loop) {
+                                    return Err(SynErr { at: self.at(), what: E_JUMP });
+                                }
+                                self.bump();
+                                self.bump();
+                                let text = self.label_text(label, k == KW_BREAK);
+                                let x = self.add(Node::Str(text));
+                                return match self.semi() {
+                                    Ok(()) => Ok(self.add(Node::Throw(x))),
+                                    Err(e) => Err(e),
+                                };
+                            }
+                        }
+                        _ => {}
+                    }
                     if self.loops == 0 && (k == KW_CONTINUE || self.switches == 0) {
                         return Err(SynErr { at: self.at(), what: E_JUMP });
                     }
@@ -632,6 +1160,30 @@ impl Parser {
                 return Err(SynErr { at: self.at(), what: E_LONG });
             }
             let at = self.at();
+            if is_punct(self.peek(), P_LBRACKET) || is_punct(self.peek(), P_LBRACE) {
+                // `[a, b] = init`, `{a, b: c} = init`.
+                let pt = match self.pattern(d - 1) {
+                    Ok(p) => p,
+                    Err(e) => return Err(e),
+                };
+                match self.expect(P_ASSIGN) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                let init = match self.assign(d - 1) {
+                    Ok(e) => e,
+                    Err(e) => return Err(e),
+                };
+                match self.pat(pt, init, kind, at, &mut items, d - 1) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                if !self.eat(P_COMMA) {
+                    let l = self.add_list(items.as_slice());
+                    return Ok(self.add(Node::Decl(kind, l.0, l.1)));
+                }
+                continue;
+            }
             let n = match self.name() {
                 Ok(n) => n,
                 Err(e) => return Err(e),
@@ -773,10 +1325,21 @@ impl Parser {
         if d == 0 {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
+        let label = self.label_next;
+        self.label_next = 0;
         self.loops = self.loops.saturating_add(1);
         let b = self.stmt(d - 1);
         self.loops = self.loops.saturating_sub(1);
-        b
+        if label == 0 {
+            return b;
+        }
+        match b {
+            Ok(s) => {
+                let text = self.label_text(label, false);
+                Ok(self.catch_jump(s, text))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn for_stmt(&mut self, d: usize) -> Result<usize, SynErr>
@@ -800,7 +1363,59 @@ impl Parser {
             (Tok::Name(_), Tok::Name(a)) => a == 1,
             _ => false,
         };
-        if of {
+        let is_in = match (self.look(skip), self.look(skip + 1)) {
+            (Tok::Name(_), Tok::Kw(k, _)) => k == KW_IN,
+            _ => false,
+        };
+        let label = self.label_next;
+        self.label_next = 0;
+        if kind != 0 && (is_punct(self.look(1), P_LBRACKET) || is_punct(self.look(1), P_LBRACE)) {
+            // `for (const [a, b] of e)`, `for (const {a} in e)`: a hidden name takes each value,
+            // and the body starts with the declaration of the pattern from it.
+            let at = self.at();
+            self.bump();
+            let pt = match self.pattern(d - 1) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            };
+            let pin = is_kw(self.peek(), KW_IN);
+            let pof = match self.peek() { Tok::Name(a) => a == 1, _ => false };
+            if !pin && !pof {
+                return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
+            }
+            self.bump();
+            let e = match self.assign(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            };
+            match self.expect(P_RPAREN) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let it = if pin { let one = [e]; self.call_of(A_H_FORIN, one.as_slice()) } else { e };
+            self.label_next = label;
+            let b = match self.loop_body(d - 1) {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            };
+            let t = self.temp();
+            if kind == KW_VAR {
+                self.vars.push(t);
+            }
+            let mut ds: Vec<usize> = Vec::new();
+            let v = self.add(Node::Ident(t));
+            match self.pat(pt, v, kind, at, &mut ds, d - 1) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let dl = self.add_list(ds.as_slice());
+            let decl = self.add(Node::Decl(kind, dl.0, dl.1));
+            let two = [decl, b];
+            let bl = self.add_list(two.as_slice());
+            let body = self.add(Node::Block(bl.0, bl.1));
+            return Ok(self.add(Node::ForOf(kind, t, it, body)));
+        }
+        if of || is_in {
             if kind != 0 {
                 self.bump();
             }
@@ -821,11 +1436,14 @@ impl Parser {
                 Ok(()) => {}
                 Err(e) => return Err(e),
             }
+            // `for (k in o)` runs over the keys the hidden `forin` gives.
+            let it = if is_in { let one = [e]; self.call_of(A_H_FORIN, one.as_slice()) } else { e };
+            self.label_next = label;
             let b = match self.loop_body(d - 1) {
                 Ok(b) => b,
                 Err(e) => return Err(e),
             };
-            return Ok(self.add(Node::ForOf(kind, name, e, b)));
+            return Ok(self.add(Node::ForOf(kind, name, it, b)));
         }
         let init = if is_punct(t, P_SEMI) {
             0
@@ -869,6 +1487,7 @@ impl Parser {
             Ok(()) => {}
             Err(e) => return Err(e),
         }
+        self.label_next = label;
         let b = match self.loop_body(d - 1) {
             Ok(b) => b,
             Err(e) => return Err(e),
@@ -906,6 +1525,32 @@ impl Parser {
                 Ok(h) => h,
                 Err(e) => return Err(e),
             };
+            if self.labels.len() > 0 {
+                // Within a labelled statement a catch passes on the labels' jumps.
+                if param == 0 {
+                    param = self.temp();
+                }
+                let mut guards: Vec<usize> = Vec::new();
+                let labels = self.labels.clone();
+                for &(l, _) in labels.as_slice() {
+                    let tb = self.label_text(l, true);
+                    let tc = self.label_text(l, false);
+                    let a = self.add(Node::Ident(param));
+                    let x = self.add(Node::Str(tb));
+                    let t1 = self.add(Node::Bin(P_SEQ, a, x));
+                    let a2 = self.add(Node::Ident(param));
+                    let y = self.add(Node::Str(tc));
+                    let t2 = self.add(Node::Bin(P_SEQ, a2, y));
+                    let test = self.add(Node::Logic(P_OR, t1, t2));
+                    let a3 = self.add(Node::Ident(param));
+                    let th = self.add(Node::Throw(a3));
+                    let i = self.add(Node::If(test, th, 0));
+                    guards.push(i);
+                }
+                guards.push(handler);
+                let gl = self.add_list(guards.as_slice());
+                handler = self.add(Node::Block(gl.0, gl.1));
+            }
         }
         let mut fin = 0;
         if is_kw(self.peek(), KW_FINALLY) {
@@ -975,10 +1620,12 @@ impl Parser {
         }
         let mut items: Vec<usize> = Vec::new();
         let mut defs: Vec<(usize, usize)> = Vec::new();
+        let mut pre: Vec<usize> = Vec::new();
         let outer_this = self.this_used;
         self.this_used = false;
         if self.eat(P_RPAREN) {
             self.this_used = outer_this;
+            self.pre = pre;
             self.defaults = defs;
             self.defaults_this = false;
             return Ok(self.add_list(items.as_slice()));
@@ -988,9 +1635,29 @@ impl Parser {
                 return Err(SynErr { at: self.at(), what: E_LONG });
             }
             let rest = self.eat(P_ELLIPSIS);
-            let n = match self.name() {
-                Ok(n) => n,
-                Err(e) => return Err(e),
+            let at = self.at();
+            let n = if is_punct(self.peek(), P_LBRACKET) || is_punct(self.peek(), P_LBRACE) {
+                // A destructuring parameter: a hidden parameter, taken apart first in the body.
+                let pt = match self.pattern(d - 1) {
+                    Ok(p) => p,
+                    Err(e) => return Err(e),
+                };
+                let t = self.temp();
+                let v = self.add(Node::Ident(t));
+                let mut ds: Vec<usize> = Vec::new();
+                match self.pat(pt, v, KW_LET, at, &mut ds, d - 1) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                let dl = self.add_list(ds.as_slice());
+                let decl = self.add(Node::Decl(KW_LET, dl.0, dl.1));
+                pre.push(decl);
+                t
+            } else {
+                match self.name() {
+                    Ok(n) => n,
+                    Err(e) => return Err(e),
+                }
             };
             let id = self.add(Node::Ident(n));
             let x = if rest { self.add(Node::Spread(id)) } else { id };
@@ -1007,6 +1674,7 @@ impl Parser {
             if self.eat(P_RPAREN) {
                 self.defaults_this = self.this_used;
                 self.this_used = outer_this;
+                self.pre = pre;
                 self.defaults = defs;
                 return Ok(self.add_list(items.as_slice()));
             }
@@ -1025,6 +1693,12 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         let defs = mem::replace(&mut self.defaults, Vec::new());
+        let pre = mem::replace(&mut self.pre, Vec::new());
+        let outer_labels = mem::replace(&mut self.labels, Vec::new());
+        let outer_label_next = self.label_next;
+        self.label_next = 0;
+        let outer_literal_depth = self.literal_depth;
+        self.literal_depth = 0;
         let defs_this = self.defaults_this;
         self.defaults_this = false;
         let outer = mem::replace(&mut self.vars, Vec::new());
@@ -1061,7 +1735,7 @@ impl Parser {
             l
         };
         // Each parameter's default: `if (typeof name === "undefined") name = default;` first.
-        let body = if defs.len() == 0 {
+        let body = if defs.len() == 0 && pre.len() == 0 {
             body
         } else {
             let mut all: Vec<usize> = Vec::new();
@@ -1078,12 +1752,16 @@ impl Parser {
                 let i = self.add(Node::If(test, x, 0));
                 all.push(i);
             }
+            all.extend_from_slice(pre.as_slice());
             if body.0 <= self.lists.len() && body.1 <= self.lists.len() - body.0 {
                 all.extend_from_slice(&self.lists[body.0..body.0 + body.1]);
             }
             self.add_list(all.as_slice())
         };
         let inner = mem::replace(&mut self.vars, outer);
+        self.labels = outer_labels;
+        self.label_next = outer_label_next;
+        self.literal_depth = outer_literal_depth;
         self.loops = outer_loops;
         self.switches = outer_switches;
         self.in_fn = outer_in_fn;
@@ -1205,6 +1883,36 @@ impl Parser {
         };
         match self.peek() {
             Tok::Punct(p) => {
+                if p == P_ASSIGN && self.is_pattern(c) {
+                    // `[a, b] = e`, `({a, b} = e)`.
+                    self.bump();
+                    let v = match self.assign(d - 1) {
+                        Ok(v) => v,
+                        Err(e) => return Err(e),
+                    };
+                    if self.literal_depth > 0 {
+                        return Ok(self.add(Node::Assign(P_ASSIGN, c, v)));
+                    }
+                    return self.assign_pat(c, v, at, d - 1);
+                }
+                let w = written_op(p);
+                if w != 0 {
+                    // `a &&= b` is `a && (a = b)`, `a |= b` is `a = a | b`.
+                    if !self.is_target(c) {
+                        return Err(SynErr { at, what: E_TARGET });
+                    }
+                    self.bump();
+                    let v = match self.assign(d - 1) {
+                        Ok(v) => v,
+                        Err(e) => return Err(e),
+                    };
+                    if w == P_AND || w == P_OR || w == P_NULLISH {
+                        let a = self.add(Node::Assign(P_ASSIGN, c, v));
+                        return Ok(self.add(Node::Logic(w, c, a)));
+                    }
+                    let b = self.add(Node::Bin(w, c, v));
+                    return Ok(self.add(Node::Assign(P_ASSIGN, c, b)));
+                }
                 if is_assign_op(p) {
                     if !self.is_target(c) {
                         return Err(SynErr { at, what: E_TARGET });
@@ -1293,11 +2001,39 @@ impl Parser {
         let t = self.peek();
         let op = match t {
             Tok::Punct(p) => if p == P_NOT || p == P_SUB || p == P_ADD || p == P_TILDE || p == P_INC || p == P_DEC { p } else { 0 },
-            Tok::Kw(k, _) => if k == KW_TYPEOF { KW_TYPEOF + 100 } else { 0 },
+            Tok::Kw(k, _) => if k == KW_TYPEOF { KW_TYPEOF + 100 } else if k == KW_DELETE || k == KW_VOID { k + 100 } else { 0 },
             _ => 0,
         };
         if op == 0 {
             return self.postfix(d - 1);
+        }
+        if op == KW_DELETE + 100 || op == KW_VOID + 100 {
+            self.bump();
+            let e = match self.unary(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            };
+            if op == KW_VOID + 100 {
+                // `void e` is `(e, undefined)`.
+                let u = self.add(Node::Ident(A_UNDEFINED));
+                return Ok(self.add(Node::Comma(e, u)));
+            }
+            // `delete o.k` and `delete o[k]` call the hidden `delete`; any other is true.
+            return match self.node_at(e) {
+                Node::Member(o, k) => {
+                    let ks = self.add(Node::Str(k));
+                    let two = [o, ks];
+                    Ok(self.call_of(A_H_DELETE, two.as_slice()))
+                }
+                Node::Index(o, k) => {
+                    let two = [o, k];
+                    Ok(self.call_of(A_H_DELETE, two.as_slice()))
+                }
+                _ => {
+                    let t = self.add(Node::Bool(true));
+                    Ok(self.add(Node::Comma(e, t)))
+                }
+            };
         }
         self.bump();
         let e = match self.unary(d - 1) {
@@ -1406,6 +2142,16 @@ impl Parser {
                 return Err(SynErr { at: self.at(), what: E_LONG });
             }
             let t = self.peek();
+            if is_punct(t, P_QDOT) && is_punct(self.look(1), P_LPAREN) {
+                // `f?.(args)`, `o.m?.(args)`: the call unless the callee is null or undefined.
+                self.bump();
+                let a = match self.args(d - 1) {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                };
+                e = self.opt_call(e, a);
+                continue;
+            }
             if is_punct(t, P_QDOT) {
                 self.bump();
                 return self.opt_chain(e, d - 1);
@@ -1440,6 +2186,33 @@ impl Parser {
         }
     }
 
+    /// `callee?.(args)`: `Opt(callee, ?.(args))`, or for a method `o.m?.(args)`
+    /// `Opt(o, ?.m == null ? undefined : ?.m(args))` (so the method gets `this`; `o` itself
+    /// null or undefined gives undefined too).
+    fn opt_call(&mut self, callee: usize, a: (usize, usize)) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let (base, key, computed) = match self.node_at(callee) {
+            Node::Member(o, m) => (o, m, false),
+            Node::Index(o, k) => (o, k, true),
+            _ => {
+                let hole = self.add(Node::Ident(A_OPT));
+                let c = self.add(Node::Call(hole, a.0, a.1));
+                return self.add(Node::Opt(callee, c));
+            }
+        };
+        let h1 = self.add(Node::Ident(A_OPT));
+        let f1 = if computed { self.add(Node::Index(h1, key)) } else { self.add(Node::Member(h1, key)) };
+        let nul = self.add(Node::Null);
+        let test = self.add(Node::Bin(P_EQ, f1, nul));
+        let u = self.add(Node::Ident(A_UNDEFINED));
+        let h2 = self.add(Node::Ident(A_OPT));
+        let f2 = if computed { self.add(Node::Index(h2, key)) } else { self.add(Node::Member(h2, key)) };
+        let c = self.add(Node::Call(f2, a.0, a.1));
+        let r = self.add(Node::Cond(test, u, c));
+        self.add(Node::Opt(base, r))
+    }
+
     /// The rest of an optional chain after `base?.`: its links, written on `Ident(A_OPT)`.
     fn opt_chain(&mut self, base: usize, d: usize) -> Result<usize, SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
@@ -1461,7 +2234,11 @@ impl Parser {
             }
             self.add(Node::Index(hole, i))
         } else if is_punct(t, P_LPAREN) {
-            return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
+            let a = match self.args(d - 1) {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            };
+            self.add(Node::Call(hole, a.0, a.1))
         } else {
             let n = match self.prop_name() {
                 Ok(n) => n,
@@ -1474,6 +2251,15 @@ impl Parser {
                 return Err(SynErr { at: self.at(), what: E_LONG });
             }
             let t = self.peek();
+            if is_punct(t, P_QDOT) && is_punct(self.look(1), P_LPAREN) {
+                self.bump();
+                let a = match self.args(d - 1) {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                };
+                e = self.opt_call(e, a);
+                break;
+            }
             if is_punct(t, P_QDOT) {
                 self.bump();
                 e = match self.opt_chain(e, d - 1) {
@@ -1661,6 +2447,18 @@ impl Parser {
         if d == 0 {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
+        self.literal_depth = self.literal_depth.saturating_add(1);
+        let r = self.array_items(d - 1);
+        self.literal_depth = self.literal_depth.saturating_sub(1);
+        r
+    }
+
+    fn array_items(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
         self.bump();
         let mut items: Vec<usize> = Vec::new();
         loop {
@@ -1670,6 +2468,11 @@ impl Parser {
             if self.eat(P_RBRACKET) {
                 let l = self.add_list(items.as_slice());
                 return Ok(self.add(Node::Arr(l.0, l.1)));
+            }
+            if self.eat(P_COMMA) {
+                // A hole: `undefined` in a literal, skipped in a pattern.
+                items.push(0);
+                continue;
             }
             let spread = self.eat(P_ELLIPSIS);
             let a = match self.assign(d - 1) {
@@ -1693,15 +2496,72 @@ impl Parser {
         if d == 0 {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
+        self.literal_depth = self.literal_depth.saturating_add(1);
+        let r = self.object_items(d - 1);
+        self.literal_depth = self.literal_depth.saturating_sub(1);
+        r
+    }
+
+    fn object_items(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
         self.bump();
         let mut items: Vec<usize> = Vec::new();
+        // With spreads, `{a, ...b, c}` is the hidden `assign({a}, b, {c})`: the parts so far.
+        let mut parts: Vec<usize> = Vec::new();
+        // `get k() {…}` / `set k(v) {…}`: each key's accessor, written at the end.
+        let mut accs: Vec<(usize, usize, usize, usize)> = Vec::new();
         loop {
             if !self.tick() {
                 return Err(SynErr { at: self.at(), what: E_LONG });
             }
+            let which = self.accessor_ahead();
+            if which != 0 {
+                let (key, f) = match self.accessor_rest(d - 1) {
+                    Ok(r) => r,
+                    Err(e) => return Err(e),
+                };
+                Parser::note_accessor(&mut accs, 0, key, which, f);
+                if !is_punct(self.peek(), P_RBRACE) {
+                    match self.expect(P_COMMA) {
+                        Ok(()) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                continue;
+            }
             if self.eat(P_RBRACE) {
+                self.literal_accessors(accs.as_slice(), &mut items);
                 let l = self.add_list(items.as_slice());
-                return Ok(self.add(Node::Obj(l.0, l.1)));
+                let o = self.add(Node::Obj(l.0, l.1));
+                if parts.len() == 0 {
+                    return Ok(o);
+                }
+                if items.len() > 0 {
+                    parts.push(o);
+                }
+                return Ok(self.call_of(A_H_ASSIGN, parts.as_slice()));
+            }
+            if self.eat(P_ELLIPSIS) {
+                let e = match self.assign(d - 1) {
+                    Ok(e) => e,
+                    Err(e) => return Err(e),
+                };
+                let l = self.add_list(items.as_slice());
+                let o = self.add(Node::Obj(l.0, l.1));
+                parts.push(o);
+                items = Vec::new();
+                parts.push(e);
+                if !is_punct(self.peek(), P_RBRACE) {
+                    match self.expect(P_COMMA) {
+                        Ok(()) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                continue;
             }
             if self.eat(P_LBRACKET) {
                 let ke = match self.assign(d - 1) {
@@ -1765,6 +2625,15 @@ impl Parser {
                     Ok(f) => f,
                     Err(e) => return Err(e),
                 }
+            } else if shorthand && is_punct(self.peek(), P_ASSIGN) {
+                // `{a = default}`: only a pattern has it (as a value it assigns).
+                self.bump();
+                let dv = match self.assign(d - 1) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                };
+                let id = self.add(Node::Ident(key));
+                self.add(Node::Assign(P_ASSIGN, id, dv))
             } else if shorthand {
                 self.add(Node::Ident(key))
             } else {
