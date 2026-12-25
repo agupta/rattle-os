@@ -19,12 +19,13 @@ from native.List use get_elem?, get_or, set
 from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
     VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
-    Reply, Program, Node, Place, PVar, PKey,
+    Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION,
     A_UNDEFINED, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
     A_ERROR, A_TYPEERROR, A_RANGEERROR, A_SYNTAXERROR, A_OBJECT, A_ARRAY,
     KW_TYPEOF, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
     P_ADD_ASSIGN, P_SUB_ASSIGN, P_MUL_ASSIGN, P_DIV_ASSIGN, P_MOD, P_MUL, P_DIV
-from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str
+from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
+    cell_at, parent, kind, count, str_at
 from Rattle.script.specs.Numbers use truthy, type_of
 from Rattle.script.specs.Ops use Sem, then, alloc_then, ok_then, throw_error, type_error, string, put_text,
     to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then
@@ -56,6 +57,25 @@ alloc_go (None, st) _ = Some (st, DHalt H_HEAP)
 abbrev pub ok_go : {H : Type 0} → Bool × St H → (St H → Sem H Done) → Sem H Done
 ok_go (true, st) k = k st
 ok_go (false, st) _ = Some (st, DHalt H_HEAP)
+
+abbrev pub elim_alloc : {H : Type 0} → Option ℕ × St H → (St H → ℕ → Bool × St H) → Bool × St H
+elim_alloc (Some c, st) k = k st c
+elim_alloc (None, st) _ = (false, st)
+
+abbrev pub elim_alloc_r : {H A : Type 0} → Option ℕ × St H → (St H → ℕ → St H × Result A Done) → St H × Result A Done
+elim_alloc_r (Some c, st) k = k st c
+elim_alloc_r (None, st) _ = (st, Err (DHalt H_HEAP))
+
+abbrev pub elim_ok_r : {H A : Type 0} → Bool × St H → (St H → St H × Result A Done) → St H × Result A Done
+elim_ok_r (true, st) k = k st
+elim_ok_r (false, st) _ = (st, Err (DHalt H_HEAP))
+
+abbrev pub normal_ok : {H A : Type 0} → St H × Done → A → St H × Result A Done
+normal_ok (st, DNormal _) x = (st, Ok x)
+normal_ok (st, r) _ = (st, Err r)
+
+abbrev pub err_of : {H A : Type 0} → St H × Done → St H × Result A Done
+err_of (st, r) = (st, Err r)
 
 abbrev pub thrown_as_value : {H : Type 0} → St H × Done → St H × Done
 thrown_as_value (st, DThrow v) = (st, DNormal v)
@@ -323,9 +343,303 @@ expr_node _ st _ _ _ = Some (st, DNormal VUndef)
 abbrev pub expr_at : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H Done
 expr_at L st env e = cond (tick st).0 (expr_node L (tick st).1 env e (node_at L.prog e)) (Some (st, DHalt H_STEPS))
 
--- UNSPECIFIED (stage 1): statements.
+-- ---- Scopes and hoisting
+
+abbrev pub bool_then : {H : Type 0} → Bool × St H → (St H → Bool × St H) → Bool × St H
+bool_then (true, st) k = k st
+bool_then (false, st) _ = (false, st)
+
+-- The name of a function node.
+abbrev pub fun_name : Node → ℕ
+fun_name (Node.Func name _ _ _ _ _ _ _) = name
+fun_name _ = 0
+
+-- `let` and `const` names bound in scope sc, uninitialized (in their dead zone); false if the
+-- heap ran out.
+abbrev pub name_decl : {H : Type 0} → ℕ → Bool → Node → St H → (St H → Bool × St H) → Bool × St H
+name_decl sc konst (Node.Declarator name _) st more = bool_then (add_bind st sc (mk_bind name VUndef konst false)) more
+name_decl _ _ _ st more = more st
+
+abbrev pub hoist_names : {H : Type 0} → Program → St H → ℕ → Bool → List ℕ → Bool × St H
+hoist_names _ st _ _ [] = (true, st)
+hoist_names p st sc konst (y ∷ ys) = name_decl sc konst (node_at p y) st (λ st1. hoist_names p st1 sc konst ys)
+
+abbrev pub hoist_decl : {H : Type 0} → Program → St H → ℕ → Bool → ℕ → ℕ → Bool × St H
+hoist_decl p st sc konst s n = hoist_names p st sc konst (items p s n)
+
+-- What a statement declares at the top of its list, bound in scope sc: a `let`/`const`
+-- declaration its names (uninitialized), a function declaration its name, to a closure in sc
+-- (so function declarations are hoisted: usable before they appear).
+abbrev pub hoist_one : {H : Type 0} → Program → St H → ℕ → Node → Bool × St H
+hoist_one p st sc (Node.Decl k ls ln) = cond (not (eqb k KW_VAR)) (hoist_decl p st sc (eqb k KW_CONST) ls ln) (true, st)
+hoist_one p st sc (Node.FunDecl f) = elim_alloc (alloc st (CFun f sc)) (λ st1 c. add_bind st1 sc (mk_bind (fun_name (node_at p f)) (VRef c) false true))
+hoist_one _ st _ _ = (true, st)
+
+abbrev pub hoist_go : {H : Type 0} → Program → St H → ℕ → List ℕ → St H × Done
+hoist_go _ st _ [] = (st, DNormal VUndef)
+hoist_go p st sc (x ∷ xs) = ok_then (hoist_one p st sc (node_at p x)) (λ st1. hoist_go p st1 sc xs)
+
+abbrev pub hoist : {H : Type 0} → Program → St H → ℕ → ℕ → ℕ → St H × Done
+hoist p st sc s n = hoist_go p st sc (items p s n)
+
+-- Whether a statement list declares something at its top that needs a scope of its own.
+abbrev pub is_lexical : Node → Bool
+is_lexical (Node.Decl k _ _) = not (eqb k KW_VAR)
+is_lexical (Node.FunDecl _) = true
+is_lexical _ = false
+
+abbrev pub lexical_in : Program → List ℕ → Bool
+lexical_in _ [] = false
+lexical_in p (x ∷ xs) = is_lexical (node_at p x) || lexical_in p xs
+
+abbrev pub has_lexical : Program → ℕ → ℕ → Bool
+has_lexical p s n = lexical_in p (items p s n)
+
+-- A copy of scope c (same parent, same variables): each round of a `for (let …)` loop gets one,
+-- so closures made in a round see that round's variables.
+abbrev pub binds_of_cell : Cell → List Bind
+binds_of_cell (CScope _ bs) = bs
+binds_of_cell _ = []
+
+abbrev pub binds_of : {H : Type 0} → St H → ℕ → List Bind
+binds_of st c = binds_of_cell (cell_at st c)
+
+abbrev pub copy_scope : {H : Type 0} → St H → ℕ → Option ℕ × St H
+copy_scope st c = alloc st (CScope (parent st c) (binds_of st c))
+
+-- ---- Statements
+
+-- A statement list, in order, until one completes abruptly.
+abbrev pub run_go : {H : Type 0} → Lv H → St H → ℕ → List ℕ → Sem H Done
+run_go _ st _ [] = Some (st, DNormal VUndef)
+run_go L st env (x ∷ xs) = then (L.stmt st env x) (λ st1 _. run_go L st1 env xs)
+
+abbrev pub run_list : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+run_list L st env s n = run_go L st env (items L.prog s n)
+
+-- A declarator of `var`: its initializer, if any, written to the variable (hoisted to the
+-- function's scope, so it is bound). Of `let`/`const`: the variable initialized (in the
+-- scope where it was hoisted, or added there), undefined without an initializer.
+abbrev pub declarator_parts : Node → ℕ × ℕ
+declarator_parts (Node.Declarator name init) = (name, init)
+declarator_parts _ = (0, 0)
+
+abbrev pub var_init : {H : Type 0} → ℕ → St H → ℕ → ℕ → Value → St H × Done
+var_init d st env name v = elim (lookup st env name) [
+    Some (c, i) ↦ put_place d st (PVar c i) v
+  | None ↦ reference_error st A_M_NOT_DEFINED ]
+
+abbrev pub let_init : {H : Type 0} → St H → ℕ → Bind → St H × Done
+let_init st env b = elim (bind_in st env b.name) [
+    Some i ↦ (set_bind st env i b, DNormal VUndef)
+  | None ↦ ok_then (add_bind st env b) (λ st1. (st1, DNormal VUndef)) ]
+
+abbrev pub let_value : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H Done
+let_value L st env init = cond (eqb init 0) (Some (st, DNormal VUndef)) (L.expr st env init)
+
+abbrev pub declarator_with : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ × ℕ → Sem H Done
+declarator_with L st env k (name, init) =
+    cond (eqb k KW_VAR)
+        (cond (eqb init 0) (Some (st, DNormal VUndef))
+            (then (L.expr st env init) (λ st1 v. Some (var_init L.d st1 env name v))))
+        (then (let_value L st env init) (λ st1 v. Some (let_init st1 env (mk_bind name v (eqb k KW_CONST) true))))
+
+abbrev pub declarator : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+declarator L st env k x = declarator_with L st env k (declarator_parts (node_at L.prog x))
+
+abbrev pub decl_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → List ℕ → Sem H Done
+decl_go _ st _ _ [] = Some (st, DNormal VUndef)
+decl_go L st env k (x ∷ xs) = then (declarator L st env k x) (λ st1 _. decl_go L st1 env k xs)
+
+abbrev pub decl : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+decl L st env k s n = decl_go L st env k (items L.prog s n)
+
+-- A block: a scope of its own if it declares `let`, `const` or functions at its top, with
+-- those hoisted; then its statements.
+abbrev pub block : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+block L st env s n =
+    cond (has_lexical L.prog s n)
+        (alloc_go (alloc st (CScope env [])) (λ st1 sc.
+         then (Some (hoist L.prog st1 sc s n)) (λ st2 _. run_list L st2 sc s n)))
+        (run_list L st env s n)
+
+-- What a loop body's completion does to the loop: break ends it normally, normal and continue
+-- go on (`None`), anything else (return, throw, a halt) ends it with that completion.
+abbrev pub body_done : Done → Option Done
+body_done DBreak = Some (DNormal VUndef)
+body_done (DNormal _) = None
+body_done DContinue = None
+body_done r = Some r
+
+-- A round of a loop gives `Some r` to end the loop with completion r, `None` to go on.
+abbrev pub body_round : {H : Type 0} → Sem H Done → Sem H (Option Done)
+body_round None = None
+body_round (Some (st, r)) = Some (st, body_done r)
+
+-- In a round: go on after a normal completion; any other ends the loop with it.
+abbrev pub then_o : {H : Type 0} → Sem H Done → (St H → Value → Sem H (Option Done)) → Sem H (Option Done)
+then_o None _ = None
+then_o (Some (st, DNormal v)) k = k st v
+then_o (Some (st, DReturn v)) _ = Some (st, Some (DReturn v))
+then_o (Some (st, DBreak)) _ = Some (st, Some DBreak)
+then_o (Some (st, DContinue)) _ = Some (st, Some DContinue)
+then_o (Some (st, DThrow v)) _ = Some (st, Some (DThrow v))
+then_o (Some (st, DHalt h)) _ = Some (st, Some (DHalt h))
+
+abbrev pub round_then : {H : Type 0} → Sem H (Option Done) → (St H → Sem H Done) → Sem H Done
+round_then None _ = None
+round_then (Some (st, Some r)) _ = Some (st, r)
+round_then (Some (st, None)) more = more st
+
+-- The rounds of a loop. Each round evaluates at least one statement, so takes a step; the
+-- rounds are counted against the steps left when the loop starts, plus one, which the steps run
+-- out before (so the count never decides the outcome).
+
+-- `while (c) b` (`do b while (c)` starts with the body).
+abbrev pub while_round : {H : Type 0} → Lv H → ℕ → ℕ → ℕ → Bool → St H → Sem H (Option Done)
+while_round L env c b first st =
+    cond first (body_round (L.stmt st env b))
+        (then_o (L.expr st env c) (λ st1 cv.
+            cond (truthy st1 cv) (body_round (L.stmt st1 env b)) (Some (st1, Some (DNormal VUndef)))))
+
+abbrev pub while_go : {H : Type 0} → Lv H → ℕ → ℕ → ℕ → Bool → ℕ → St H → Sem H Done
+while_go L env c b first zero st = round_then (while_round L env c b first st) (λ st1. Some (st1, DHalt H_STEPS))
+while_go L env c b first (suc f) st = round_then (while_round L env c b first st) (λ st1. while_go L env c b false f st1)
+
+-- After a round with f rounds left over.
+abbrev pub while_next : {H : Type 0} → Lv H → ℕ → ℕ → ℕ → ℕ → St H → Sem H Done
+while_next _ _ _ _ zero st = Some (st, DHalt H_STEPS)
+while_next L env c b (suc f) st = while_go L env c b false f st
+
+abbrev pub while_loop : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Bool → Sem H Done
+while_loop L st env c b first = while_go L env c b first st.steps st
+
+-- `for (init; test; upd) b`: the test (none: true), the body, for a lexical head a fresh copy
+-- of its scope, the update. A round gives `Ok` of the scope of the next round, or `Err r` to
+-- end the loop with r.
+abbrev pub body_r : {H A : Type 0} → Sem H Done → (St H → Sem H (Result A Done)) → Sem H (Result A Done)
+body_r None _ = None
+body_r (Some (st, r)) more = elim (body_done r) [ Some x ↦ Some (st, Err x) | None ↦ more st ]
+
+abbrev pub alloc_r : {H A : Type 0} → Option ℕ × St H → (St H → ℕ → Sem H (Result A Done)) → Sem H (Result A Done)
+alloc_r (Some c, st) k = k st c
+alloc_r (None, st) _ = Some (st, Err (DHalt H_HEAP))
+
+abbrev pub for_upd : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H (Result ℕ Done)
+for_upd L st sc upd = cond (eqb upd 0) (Some (st, Ok sc)) (then_r (L.expr st sc upd) (λ st1 _. Some (st1, Ok sc)))
+
+abbrev pub for_body : {H : Type 0} → Lv H → St H → ℕ → Bool → ℕ → ℕ → Sem H (Result ℕ Done)
+for_body L st sc lexical upd b =
+    body_r (L.stmt st sc b) (λ st1.
+        cond lexical (alloc_r (copy_scope st1 sc) (λ st2 c. for_upd L st2 c upd)) (for_upd L st1 sc upd))
+
+abbrev pub for_round : {H : Type 0} → Lv H → Bool → ℕ → ℕ → ℕ → St H → ℕ → Sem H (Result ℕ Done)
+for_round L lexical test upd b st sc =
+    cond (eqb test 0) (for_body L st sc lexical upd b)
+        (then_r (L.expr st sc test) (λ st1 cv.
+            cond (truthy st1 cv) (for_body L st1 sc lexical upd b) (Some (st1, Err (DNormal VUndef)))))
+
+abbrev pub for_go : {H : Type 0} → Lv H → Bool → ℕ → ℕ → ℕ → ℕ → St H → ℕ → Sem H Done
+for_go L lexical test upd b zero st sc = with_ok (for_round L lexical test upd b st sc) (λ st1 _. Some (st1, DHalt H_STEPS))
+for_go L lexical test upd b (suc f) st sc = with_ok (for_round L lexical test upd b st sc) (λ st1 sc1. for_go L lexical test upd b f st1 sc1)
+
+abbrev pub for_next : {H : Type 0} → Lv H → Bool → ℕ → ℕ → ℕ → ℕ → St H → ℕ → Sem H Done
+for_next _ _ _ _ _ zero st _ = Some (st, DHalt H_STEPS)
+for_next L lexical test upd b (suc f) st sc = for_go L lexical test upd b f st sc
+
+abbrev pub for_rounds : {H : Type 0} → Lv H → St H → ℕ → Bool → ℕ → ℕ → ℕ → Sem H Done
+for_rounds L st sc lexical test upd b = for_go L lexical test upd b st.steps st sc
+
+abbrev pub for_init : {H : Type 0} → Lv H → St H → ℕ → Bool → ℕ → ℕ → ℕ → ℕ → Sem H Done
+for_init L st sc lexical init test upd b =
+    then (cond (eqb init 0) (Some (st, DNormal VUndef)) (L.stmt st sc init)) (λ st1 _.
+    cond lexical (alloc_go (copy_scope st1 sc) (λ st2 c. for_rounds L st2 c true test upd b))
+        (for_rounds L st1 sc false test upd b))
+
+abbrev pub for_head : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Node → Sem H Done
+for_head L st env init test upd b (Node.Decl k ls ln) =
+    cond (not (eqb k KW_VAR))
+        (alloc_go (alloc st (CScope env [])) (λ st1 sc.
+         ok_go (hoist_decl L.prog st1 sc (eqb k KW_CONST) ls ln) (λ st2. for_init L st2 sc true init test upd b)))
+        (for_init L st env false init test upd b)
+for_head L st env init test upd b _ = for_init L st env false init test upd b
+
+abbrev pub for_loop : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
+for_loop L st env init test upd b = for_head L st env init test upd b (node_at L.prog init)
+
+-- `for (k name of it) b`: over an array's elements (read afresh each round, so the body may
+-- grow or shrink the array) or a string's one-byte strings; each round binds the element in a
+-- fresh scope (`let`, `const`) or writes the variable (`var`, a bare name).
+abbrev pub iterable : {H : Type 0} → St H → Value → Bool
+iterable st (VRef c) = eqb (kind st c) K_ARR
+iterable _ (VStr _) = true
+iterable _ _ = false
+
+abbrev pub src_len : {H : Type 0} → St H → Value → ℕ
+src_len st (VRef c) = count st c
+src_len st (VStr s) = length (str_at st s)
+src_len _ _ = 0
+
+abbrev pub of_scope : {H : Type 0} → ℕ → St H → ℕ → ℕ → ℕ → Value → St H × Result ℕ Done
+of_scope d st env k name elem =
+    cond (eqb k KW_LET || eqb k KW_CONST)
+        (elim_alloc_r (alloc st (CScope env [])) (λ st1 c.
+            elim_ok_r (add_bind st1 c (mk_bind name elem (eqb k KW_CONST) true)) (λ st2. (st2, Ok c))))
+        (elim (lookup st env name) [
+            Some (c, j) ↦ normal_ok (put_place d st (PVar c j) elem) env
+          | None ↦ err_of (reference_error st A_M_NOT_DEFINED) ])
+
+abbrev pub elim_o : {H : Type 0} → St H × Result ℕ Done → (St H → ℕ → Sem H (Option Done)) → Sem H (Option Done)
+elim_o (st, Ok c) k = k st c
+elim_o (st, Err r) _ = Some (st, Some r)
+
+abbrev pub of_round : {H : Type 0} → Lv H → ℕ → ℕ → ℕ → Value → ℕ → ℕ → St H → Sem H (Option Done)
+of_round L env k name src b i st =
+    cond (leb (src_len st src) i) (Some (st, Some (DNormal VUndef)))
+        (then_o (Some (get_key L.d st src (VInt (pos (cond (ltb i 9007199254740991) i 0))))) (λ st1 elem.
+         elim_o (of_scope L.d st1 env k name elem) (λ st2 sc. body_round (L.stmt st2 sc b))))
+
+abbrev pub of_go : {H : Type 0} → Lv H → ℕ → ℕ → ℕ → Value → ℕ → ℕ → ℕ → St H → Sem H Done
+of_go L env k name src b i zero st = round_then (of_round L env k name src b i st) (λ st1. Some (st1, DHalt H_STEPS))
+of_go L env k name src b i (suc f) st = round_then (of_round L env k name src b i st) (λ st1. of_go L env k name src b (i + 1) f st1)
+
+abbrev pub of_next : {H : Type 0} → Lv H → ℕ → ℕ → ℕ → Value → ℕ → ℕ → ℕ → St H → Sem H Done
+of_next _ _ _ _ _ _ _ zero st = Some (st, DHalt H_STEPS)
+of_next L env k name src b i (suc f) st = of_go L env k name src b (i + 1) f st
+
+abbrev pub for_of_rounds : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Value → ℕ → Sem H Done
+for_of_rounds L st env k name src b = of_go L env k name src b 0 st.steps st
+
+abbrev pub for_of : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
+for_of L st env k name it b =
+    then (L.expr st env it) (λ st1 iv.
+    cond (iterable st1 iv) (for_of_rounds L st1 env k name iv b) (Some (type_error st1 A_M_UNSUPPORTED)))
+
+-- One statement node, after its step.
+abbrev pub stmt_node : {H : Type 0} → Lv H → St H → ℕ → Node → Sem H Done
+stmt_node L st env (Node.Decl k ls ln) = decl L st env k ls ln
+stmt_node _ st _ (Node.FunDecl _) = Some (st, DNormal VUndef)
+stmt_node L st env (Node.Return e) =
+    cond (eqb e 0) (Some (st, DReturn VUndef)) (then (L.expr st env e) (λ st1 v. Some (st1, DReturn v)))
+stmt_node L st env (Node.If c a b) =
+    then (L.expr st env c) (λ st1 cv.
+        cond (truthy st1 cv) (L.stmt st1 env a) (cond (eqb b 0) (Some (st1, DNormal VUndef)) (L.stmt st1 env b)))
+stmt_node L st env (Node.While c b) = while_loop L st env c b false
+stmt_node L st env (Node.DoWhile b c) = while_loop L st env c b true
+stmt_node L st env (Node.For i t u b) = for_loop L st env i t u b
+stmt_node L st env (Node.ForOf k name it b) = for_of L st env k name it b
+stmt_node _ st _ Node.Break = Some (st, DBreak)
+stmt_node _ st _ Node.Continue = Some (st, DContinue)
+stmt_node L st env (Node.Throw e) = then (L.expr st env e) (λ st1 v. Some (st1, DThrow v))
+-- UNSPECIFIED (stage 2): try.
+stmt_node _ _ _ (Node.Try _ _ _ _) = None
+stmt_node L st env (Node.Block s n) = block L st env s n
+stmt_node L st env (Node.Expr e) = L.expr st env e
+stmt_node _ st _ _ = Some (st, DNormal VUndef)
+
+-- A statement: one step, then its node.
 abbrev pub stmt_at : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H Done
-stmt_at _ _ _ _ = None
+stmt_at L st env s = cond (tick st).0 (stmt_node L (tick st).1 env (node_at L.prog s)) (Some (st, DHalt H_STEPS))
 
 -- ---- The evaluators at each depth
 
