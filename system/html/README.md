@@ -406,6 +406,38 @@ by definition of `sy_pv` and `sy_av` (and every open element's style is css's co
   `margin-left` + `padding-left`, in cells of 8 pixels, at most 999. doc applies the last ones
   written in a block to the whole block.
 
+**(Wave 27) Block backgrounds.** The block attributes number also carries, from 4096, the
+background slot of the innermost open *block* element (`is_break`) that has a background,
+searching outwards past block elements without one and past inline elements, stopping at `html`
+and `body` (`sy_bbg`, `sy_bbgstep`). It is written as `\{BRRGGBB}` after `\{iNNN}`
+(`attr_text`; `\{B}` for none), so doc fills the block's whole lines. The paint tag's name grew
+to 13 bytes (w in 5 bytes); `pname-decode` and `av-small` are restated for the wider w
+(`w < 2^40`; reason: the new slot), `bbg-small` proves the slot fits, and `attr-keeps`/`big-one`
+cover the extra command. The corpus page `styled2.html` changes only in its slate paragraph's
+block mark (`\{B303848}`) and the `\{B}` after each other block mark.
+
+**(Wave 27) Origins and black.** Every element's style is now css's `computed_ua` (two origins)
+of the same sheets: the built-in sheet is the user agent's, so it loses to any page rule whatever
+the specificity (`* {font-style: normal}` makes `<i>` upright). The outermost element inherits from
+`sy_root`, css's initial style with colour 1 (a value no page can write), and `sy_slot` maps 0
+(transparent) and 1 to none; so a page's `color: black` is now shown black (`\{f000000}`)
+instead of being taken for doc's colour. Restated, with the reason: `sy_open`, `sy_vstyle` and
+`Chain` (hence `run-chain`'s meaning) say `computed_ua` for `computed` (the origin rule); `sy_par
+[]` is `sy_root` for `initial` and `sy_slot` tests 1 for 0xFF000000 (black). `run-chain`'s proof
+is unchanged. The corpus page `colours.html` changes (its black paragraph now shows black; the
+text was reworded); `styled3.html` is new. `color: initial` still gives css's initial black.
+
+**(Wave 27) Linked sheets.** `sheet_links(toks)` / `page_sheet_links(html)`: the `href` of each
+`<link rel=stylesheet href>` (the `rel` value in any case; `href` present), in document order, of
+the merged tokens (`specs.sheet_links`, `sy_slinks`). `to_document_x(toks, base, ext)` /
+`page_x(html, base, ext)`: the document with the linked sheets' texts `ext` in that order: each
+such link takes the next text, and the page's sheets are its `style` elements' and its links' in
+document order (`sy_lsheets`, `sy_xs`, `sy_sheets_x`, `styled_x`). Proved: every clause of
+`to_document` for `to_document_x` (`document-*-x`, `lemmas/Blocks.antt`; the text clause with
+`visible_x`), and `document-x-nil`: with no texts it is `to_document` (by `lsheets-nil`,
+`xs-nil`, `lemmas/Style.antt`), so a page shown before its sheets arrive is exactly the page of
+before. Tested: `linked_sheets` (`src/tests.rt`; the model's `page(…, ext)`, `links_of`).
+
 **There is no contrast guard**: a page's colours are shown as they are on doc's dark background
 (dark text stays dark).
 
@@ -434,6 +466,11 @@ and a coloured link) is in the corpus too, and `tests/web.py` opens it in the br
 every pixel of the screen with the models (dump `u`).
 
 ### Dropped
+
+(Wave 27) Form controls inside a line of text (styled3 step 3: not done; a control is still a
+block of its own, as before); a linked sheet's `media` attribute, `@import`, `<link
+rel="alternate stylesheet">` (only a `rel` that is exactly `stylesheet`, in any case, counts);
+`color: initial` gives css's initial black, not doc's colour.
 
 CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25); scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout

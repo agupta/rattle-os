@@ -96,8 +96,9 @@ def paint_text(p):
 
 
 def attr_text(a):
-    """(Wave 25) A block's alignment and indent as doc commands."""
-    return cmd({1: b"r", 2: b"c"}.get(a % 4, b"l")) + cmd(b"i", b"%03d" % min(a // 4, 999))
+    """(Wave 25) A block's alignment and indent as doc commands; (wave 27) and its background."""
+    return (cmd({1: b"r", 2: b"c"}.get(a % 4, b"l")) + cmd(b"i", b"%03d" % min(a // 4 % 1024, 999))
+            + cmd(b"B", slot_hex((a >> 12) % (1 << 25))))
 
 
 def join(ws):
@@ -638,7 +639,7 @@ def css_decls(text):
     return out
 
 
-def css_rules(text, order0):
+def css_rules(text, order0, origin=1):
     """Selectors this model does not read (child combinators, pseudo-elements) are skipped: the
     corpus has them only with properties the builder does not show."""
     rules = []
@@ -654,17 +655,19 @@ def css_rules(text, order0):
                 if c == ">":
                     child = True
                     continue
-                m = re.fullmatch(r"([a-z0-9]*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
+                m = re.fullmatch(r"([a-z0-9]*|\*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
                 if m is None or (not m.group(1) and not m.group(2)):
                     comps = []
                     break
+                if m.group(1) == "*":   # (wave 27) the universal selector: any tag, no specificity
+                    m = re.fullmatch(r"()((?:[.#][-_a-zA-Z0-9]+)*)", c[1:])
                 tag, rest = m.group(1), re.findall(r"[.#][-_a-zA-Z0-9]+", m.group(2))
                 comps.append((tag, [r[1:] for r in rest if r[0] == "."], [r[1:] for r in rest if r[0] == "#"], child))
                 child = False
             if not comps:
                 continue
             spec = (sum(len(c[2]) for c in comps), sum(len(c[1]) for c in comps), sum(1 for c in comps if c[0]))
-            rules.append((comps, spec, order0 + len(rules), css_decls(body)))
+            rules.append((comps, (origin,) + spec, order0 + len(rules), css_decls(body)))
     return rules
 
 
@@ -730,9 +733,9 @@ def css_style(rules, path, inline, par):
         if k in NEW_PROPS:
             for prop, kind, value, imp in css_model.decl_of(k.encode(), v.encode()):
                 if prop in NEW_FIELDS:
-                    best2[prop] = (((9, 9, 9), 1 << 30), kind, value)
+                    best2[prop] = (((1, 9, 9, 9), 1 << 30), kind, value)
         else:
-            best[k] = (((9, 9, 9), 1 << 30), v)
+            best[k] = (((1, 9, 9, 9), 1 << 30), v)
     for k, (_, v) in best.items():
         if k in st:
             st[k] = css_value(k, v, par.get(k, 0))
@@ -749,10 +752,12 @@ def css_style(rules, path, inline, par):
 
 INITIAL = {"font-weight": 400, "font-style": 0, "white-space": 0, "font-size": 3, "display": 0}
 INITIAL.update(NEW_INITIAL)
+INITIAL["color"] = 1   # (wave 27) the root's parent: no colour (html's `sy_root`)
 
 
 def slot(c):
-    return 0 if c in (0, 0xFF000000) else (1 << 24) + c % (1 << 24)
+    """(wave 27) 1 is the root's no-colour (html's `sy_root`); a page's black is shown."""
+    return 0 if c in (0, 1) else (1 << 24) + c % (1 << 24)
 
 
 def paint_of(stack):
@@ -765,12 +770,19 @@ def paint_of(stack):
         if st["background"] != 0:
             bg = slot(st["background"])
             break
+    bbg = 0   # (wave 27) the innermost block element's background, past those without one
+    for el, st in reversed(stack):
+        if el[0] in ("html", "body"):
+            break
+        if el[0] in BREAK and st["background"] != 0:
+            bbg = slot(st["background"])
+            break
     ind = 0
     for _, st in reversed(stack):
         ind = min(ind + st["margin_left"] + st["padding_left"], 8000)
     pv = slot(top["color"]) + (bg << 25) + ((top["lines"] & 1) << 50) + (((top["lines"] >> 2) & 1) << 51)
     al = top["align"] if top["align"] in (1, 2) else 0
-    return pv, al + 4 * min(ind // 8, 999)
+    return pv, al + 4 * min(ind // 8, 999) + (bbg << 12)
 
 
 def has_css(events):
@@ -778,11 +790,26 @@ def has_css(events):
                for ev in events)
 
 
-def css_pass(events):
-    sheets, prev = css_rules(UA, 0), None
+def is_slink(ev):
+    """(wave 27) `<link rel=stylesheet href=...>`, the rel in any case."""
+    if ev[0] not in ("start", "startend") or ev[1] != "link":
+        return False
+    d = dict(reversed(ev[2]))
+    return (d.get("rel") or "").lower() == "stylesheet" and any(k == "href" for k, _ in ev[2])
+
+
+def sheet_links(events):
+    return [dict(reversed(ev[2]))["href"] or "" for ev in events if is_slink(ev)]
+
+
+def css_pass(events, ext=()):
+    sheets, prev = css_rules(UA, 0, 0), None   # (wave 27) origin 0: any page rule beats it
+    ext = list(ext)
     for ev in events:
         if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
             sheets += css_rules(ev[1], len(sheets))
+        if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
+            sheets += css_rules(ext.pop(0), len(sheets))
         prev = ev
     out, stack, hide, shown_hidden = [], [], 0, False   # stack: (el, style), innermost last
 
@@ -835,14 +862,23 @@ def css_pass(events):
     return out
 
 
-def page(html_bytes, base):
+def links_of(html_bytes):
+    """(wave 27) The targets of the page's linked sheets, in document order."""
+    r = Recorder()
+    r.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    r.close()
+    return [t.encode("utf-8", "surrogateescape") for t in sheet_links(merge(r.events))]
+
+
+def page(html_bytes, base, ext=()):
     r = Recorder()
     r.feed(html_bytes.decode("utf-8", "surrogateescape"))
     r.close()
     m = Model(base)
     evs = merge(r.events)
-    if has_css(r.events):
-        evs = css_pass(evs)
+    ext = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in ext]
+    if has_css(r.events) or ext:
+        evs = css_pass(evs, ext)
     for ev in evs:
         if ev[0] == "start":
             m.handle_starttag(ev[1], ev[2])

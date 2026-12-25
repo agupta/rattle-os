@@ -7,7 +7,7 @@ use crate::{Kind, Loading, Progress, Session};
 use crate::resolve::{classify, resolve};
 use crate::session::{copy_all, is_https};
 use browse::Pic;
-use doc::{images, parse};
+use doc::{fields, images, parse, print};
 use fetch::{Event, Params, Secure, Status};
 use gfx::Surface;
 use stack::{Output, Stack};
@@ -16,7 +16,11 @@ use wire::bytes::{copy, starts};
 
 ghost { use Rattle.browse.specs as browse };
 ghost { from Rattle.doc.specs.Layout use Each };
+ghost { from native.List use set, get_elem? };
 
+/// (Wave 27) At most this many linked sheets of a page are fetched, each body at most this long.
+pub const MAX_SHEETS: usize = 16;
+pub const MAX_SHEET_BYTES: usize = 1048576;
 /// At most this many images of a page are fetched.
 pub const MAX_IMAGES: usize = 32;
 /// The largest image body fetched (the fetch's cap), and the most pixels decoded.
@@ -97,7 +101,86 @@ impl Session {
         self.images = image_targets(self.browser.bytes());
         self.images_for = copy(self.browser.target());
         self.images_depth = self.browser.depth();
+        self.sheets_begin();
         mem::replace(&mut self.image, None)
+    }
+
+    /// (Wave 27) Queues the linked sheets of the page shown, if it is the page whose HTML was
+    /// noted (`page_html`): its first `MAX_SHEETS` sheet targets, each with an empty text, and
+    /// the indices of those whose address may be fetched for the page (`img_allowed`).
+    fn sheets_begin(&mut self)
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures kept {
+            (self.new.images ≡ self.old.images) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar) × (self.new.load ≡ self.old.load)
+        }
+        ensures aligned { length self.new.sheet_texts ≡ length self.new.sheet_targets }
+        ensures idle { self.new.sheet_at ≡ None }
+    {
+        self.sheet_at = None;
+        self.sheets = Vec::new();
+        self.sheet_targets = Vec::new();
+        self.sheet_texts = Vec::new();
+        self.sheet_html = Vec::new();
+        if self.page_html.len() == 0 || self.title_page.as_slice() != self.browser.target() || self.title_depth != self.browser.depth() {
+            return;
+        }
+        let all = html::page_sheet_links(self.page_html.as_slice());
+        for t in all.as_slice() {
+            if self.sheet_targets.len() < MAX_SHEETS {
+                let u = resolve(self.images_for.as_slice(), t.as_slice());
+                if img_allowed(self.images_for.as_slice(), u.as_slice()) {
+                    self.sheets.push(self.sheet_targets.len());
+                }
+                self.sheet_targets.push(copy(t.as_slice()));
+                self.sheet_texts.push(Vec::new());
+            }
+        }
+        if self.sheets.len() > 0 {
+            self.sheet_html = copy(self.page_html.as_slice());
+        }
+    }
+
+    /// (Wave 27) Takes the body fetched for linked sheet `i`: it becomes that sheet's text.
+    pub fn take_sheet(&mut self, i: usize, body: &[u8])
+        ensures texts { i < length self.old.sheet_texts → self.new.sheet_texts ≡ set self.old.sheet_texts i body.now }
+        ensures beyond { length self.old.sheet_texts ≤ i → self.new.sheet_texts ≡ self.old.sheet_texts }
+        ensures kept { (self.new.sheet_html ≡ self.old.sheet_html) × (self.new.images_for ≡ self.old.images_for) }
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+    {
+        if i < self.sheet_texts.len() {
+            self.sheet_texts[i] = copy(body);
+        }
+    }
+
+    /// (Wave 27) After a sheet fetch has ended: if none is left to fetch and the page they are for
+    /// is still shown (same address and history depth), the page is converted again with the
+    /// texts got (`specs.restyled`) and the browser shows it (`Browser::restyle`, the controls
+    /// given the values they had if there are as many), once. True if it did.
+    fn sheets_end(&mut self) -> bool
+        ensures done {
+            result ≡ true → (fs : _)
+              × (self.new.browser ≡ browse.restyle self.old.browser (specs.restyled self.old.images_for self.old.sheet_texts self.old.sheet_html) fs)
+        }
+        ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+        ensures texts { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+    {
+        if self.sheets.len() > 0 || self.sheet_html.len() == 0 {
+            return false;
+        }
+        if self.browser.target() != self.images_for.as_slice() || self.browser.depth() != self.images_depth {
+            return false;
+        }
+        let d = html::page_x(self.sheet_html.as_slice(), self.images_for.as_slice(), self.sheet_texts.as_slice());
+        let bytes = print(&d);
+        let old = fields(&parse(self.browser.bytes()));
+        let now = fields(&d);
+        let fs = if old.len() == now.len() { old } else { Vec::new() };
+        self.browser.restyle(bytes, fs.as_slice());
+        self.sheet_html = Vec::new();
+        true
     }
 
     /// Gives up the image fetches (the one under way is returned).
@@ -106,6 +189,9 @@ impl Session {
         ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
     {
         self.images = Vec::new();
+        self.sheets = Vec::new();
+        self.sheet_html = Vec::new();
+        self.sheet_at = None;
         mem::replace(&mut self.image, None)
     }
 
@@ -118,6 +204,14 @@ impl Session {
             (l : _) → self.new.image ≡ Some l → self.old.image ≡ None
               → (l.url ≡ specs.resolve self.old.images_for l.asked) × (specs.img_allowed self.old.images_for l.url ≡ true)
         }
+        ensures sheet {
+            (i : ℕ) → self.new.sheet_at ≡ Some i → (l : _) → self.new.image ≡ Some l → self.old.image ≡ None
+              → get_elem? self.old.sheet_targets i ≡ Some l.asked
+        }
+        ensures sheets {
+            (self.new.sheet_targets ≡ self.old.sheet_targets) × (self.new.sheet_texts ≡ self.old.sheet_texts)
+              × (self.new.sheet_html ≡ self.old.sheet_html)
+        }
         ensures browser { self.new.browser ≡ self.old.browser }
         ensures page { self.new.images_for ≡ self.old.images_for }
         ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
@@ -126,6 +220,24 @@ impl Session {
             Some(_) => return false,
             None => {}
         }
+        while self.sheets.len() > 0 {
+            let i = self.sheets.remove(0);
+            if i < self.sheet_targets.len() {
+                let t = copy(self.sheet_targets[i].as_slice());
+                let u = resolve(self.images_for.as_slice(), t.as_slice());
+                if img_allowed(self.images_for.as_slice(), u.as_slice()) {
+                    let entropy = mem::replace(&mut self.entropy, Vec::new());
+                    let anchors = copy_all(self.anchors.as_slice());
+                    let params = Params { cap: MAX_SHEET_BYTES, ..self.params };
+                    let fetch = Secure::new(u.as_slice(), params, anchors, self.now, entropy)
+                        .with_cookies(self.jar.copy(), crate::session::clock_of(self.now));
+                    self.image = Some(Loading { asked: t, url: u, fetch });
+                    self.sheet_at = Some(i);
+                    return true;
+                }
+            }
+        }
+        self.sheet_at = None;
         while self.images.len() > 0 {
             let t = self.images.remove(0);
             let u = resolve(self.images_for.as_slice(), t.as_slice());
@@ -154,6 +266,7 @@ impl Session {
         }
         ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+        ensures sheets { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
     {
         if self.browser.target() != self.images_for.as_slice() || self.browser.depth() != self.images_depth {
             return false;
@@ -183,6 +296,12 @@ impl Session {
         ensures kept { result.0 ≢ types.Shown → self.new.browser ≡ self.old.browser }
         ensures merged { specs.Merged self.old.image ev self.old.jar self.new.jar }
         ensures shared { specs.JarShared self.new.jar self.new.load self.new.image }
+        ensures sheet { specs.SheetTaken self.old.image self.old.sheet_at ev self.old.images_for self.old.sheet_texts self.new.sheet_texts }
+        ensures restyled {
+            result.0 ≡ types.Shown → self.old.sheet_at ≢ None
+              → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
+                              (specs.restyled self.old.images_for self.new.sheet_texts self.old.sheet_html) fs)
+        }
     {
         let r = self.image_step_in(stack, ev, frames, told);
         self.share_load();
@@ -193,33 +312,72 @@ impl Session {
         ensures kept { result.0 ≢ types.Shown → self.new.browser ≡ self.old.browser }
         ensures merged { specs.Merged self.old.image ev self.old.jar self.new.jar }
         ensures held { specs.HeldBy self.new.jar self.new.image }
+        ensures sheet { specs.SheetTaken self.old.image self.old.sheet_at ev self.old.images_for self.old.sheet_texts self.new.sheet_texts }
+        ensures restyled {
+            result.0 ≡ types.Shown → self.old.sheet_at ≢ None
+              → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
+                              (specs.restyled self.old.images_for self.new.sheet_texts self.old.sheet_html) fs)
+        }
     {
         let mut l = match mem::replace(&mut self.image, None) {
             None => return (Progress::Idle, None),
             Some(l) => l,
         };
+        let sheet = mem::replace(&mut self.sheet_at, None);
         let status = l.fetch.step(stack, ev, frames, told);
         self.jar = l.fetch.jar();
         match status {
             Status::Pending => {
                 if !img_allowed(self.images_for.as_slice(), l.fetch.url()) {
+                    if sheet.is_some() && self.sheets_end() {
+                        return (Progress::Shown, Some(l));
+                    }
                     return (Progress::Failed, Some(l));
                 }
                 self.image = Some(l);
+                self.sheet_at = sheet;
                 (Progress::Working, None)
             }
             Status::Done(r) => {
                 let tls = l.fetch.is_tls();
                 let fine = r.status >= 200 && r.status < 300 && img_allowed(self.images_for.as_slice(), l.fetch.url())
                     && (tls || !is_https(l.fetch.url()));
-                if fine && self.take_image(l.asked, r.body.as_slice()) {
+                match sheet {
+                    Some(i) => {
+                        if fine {
+                            self.take_sheet(i, r.body.as_slice());
+                        }
+                        if self.sheets_end() {
+                            (Progress::Shown, None)
+                        } else if fine {
+                            (Progress::Working, None)
+                        } else {
+                            (Progress::Failed, None)
+                        }
+                    }
+                    None => {
+                        if fine && self.take_image(l.asked, r.body.as_slice()) {
+                            (Progress::Shown, None)
+                        } else {
+                            (Progress::Failed, None)
+                        }
+                    }
+                }
+            }
+            Status::Failed(_) => {
+                if sheet.is_some() && self.sheets_end() {
                     (Progress::Shown, None)
                 } else {
                     (Progress::Failed, None)
                 }
             }
-            Status::Failed(_) => (Progress::Failed, None),
-            Status::Over => (Progress::Idle, None),
+            Status::Over => {
+                if sheet.is_some() && self.sheets_end() {
+                    (Progress::Shown, None)
+                } else {
+                    (Progress::Idle, None)
+                }
+            }
         }
     }
 }

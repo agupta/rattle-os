@@ -313,8 +313,8 @@ def layout(blocks, columns, links=None, sizes=None):
     links = [] if links is None else links
     lines = []
 
-    def line(style, prefix, cells, target=b"", paint=0):
-        return (style, prefix, "".join(ch for ch, _ in cells), target, cells, paint)
+    def line(style, prefix, cells, target=b"", paint=0, indent=0):
+        return (style, prefix, "".join(ch for ch, _ in cells), target, cells, paint, indent)
 
     def placed(style, texts, first, nxt):
         """(wave 25) The block's lines with its attributes (ATTRS, from inline): each prefix is the
@@ -326,7 +326,7 @@ def layout(blocks, columns, links=None, sizes=None):
         for i, t in enumerate(texts):
             left = max(room - len(t), 0)
             pad = left // 2 if ATTRS["align"] == 2 else left if ATTRS["align"] == 1 else 0
-            out.append(line(style, " " * ind + (first if i == 0 else nxt) + " " * pad, t, b"", paint))
+            out.append(line(style, " " * ind + (first if i == 0 else nxt) + " " * pad, t, b"", paint, ind))
         return out
 
     for b in blocks:
@@ -374,6 +374,20 @@ def line_colours(style, lp):
     fg = f % (1 << 24) if f >= (1 << 24) else FG[style]
     bg = b % (1 << 24) if b >= (1 << 24) else CODE_BG if style == "code" else PAGE
     return fg, bg
+
+
+def filled(cells):
+    """(wave 27, doc's `filled`) The space the layout puts between two words (a space cell with no
+    mark) takes the background of the cells on both sides of it if they share one."""
+    out = []
+    for i, (ch, m) in enumerate(cells):
+        if ch == " " and m == 0 and 0 < i < len(cells) - 1:
+            pb = (paint_of_mark(cells[i - 1][1]) >> 25) % (1 << 25)
+            nb = (paint_of_mark(cells[i + 1][1]) >> 25) % (1 << 25)
+            if pb == nb and pb >= (1 << 24):
+                m = (pb << 25) << 54
+        out.append((ch, m))
+    return out
 
 
 class Surface:
@@ -430,13 +444,17 @@ class Surface:
 
     def row(self, y, line, sel=None):
         """One laid-out line in the 16-pixel band from y (doc's `band_px`); since wave 25 in the
-        block's colours if its line has them."""
+        block's colours if its line has them; since wave 27 a space between two words with the
+        same span background takes it (`filled`), and the columns left of the indent keep the
+        style's background."""
         style, prefix, cells = line[0], line[1], line[4]
         lp = line[5] if len(line) > 5 else 0
+        ind = line[6] if len(line) > 6 else 0
         fg, bg = line_colours(style, lp)
         self.fill_rect(0, y, self.w, 16, bg)
         self.text(0, y, prefix, fg, bg)
-        self.cells(8 * len(prefix), y, cells, style, sel, lp)
+        self.cells(8 * len(prefix), y, filled(cells), style, sel, lp)
+        self.fill_rect(0, y, 8 * ind, 16, CODE_BG if style == "code" else PAGE)
 
     def blit(self, src, dx, dy):
         for yy in range(src.h):
