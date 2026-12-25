@@ -443,32 +443,152 @@ pub(crate) fn block_lines(out: &mut Vec<Line>, b: &Block, columns: usize, links:
     ink.take_links()
 }
 
-fn lines_of(d: &Document, columns: usize) -> Vec<Line>
-    ensures { result ≡ specs.layout columns d.now }
+/// A copy of a list of targets.
+pub(crate) fn copy_links(ls: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ ls.now }
 {
     let mut out = Vec::new();
-    let mut links = Vec::new();
-    for b in d.blocks.as_slice() {
-        links = block_lines(&mut out, b, columns, links);
+    for l in ls {
+        out.push(copy(l.as_slice()));
     }
     out
 }
 
+/// Whether two byte lists are equal (`specs.eq_bytes`, wave 31).
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.eq_bytes a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The text starts with the join mark `\{+} ` (`specs.starts_j`, wave 31).
+fn starts_j(t: &[u8]) -> bool
+    ensures { result ≡ specs.starts_j t.now }
+{
+    let k = if t.len() < 5 { t.len() } else { 5 };
+    eq_bytes(t.split_at(k).0, &[92, 123, 43, 125, 32])
+}
+
+/// The text ends with the join mark: ` \{+} `, or is `\{+} ` (`specs.ends_j`, wave 31).
+fn ends_j(t: &[u8]) -> bool
+    ensures { result ≡ specs.ends_j t.now }
+{
+    let k = if t.len() < 6 { 0 } else { t.len() - 6 };
+    eq_bytes(t.split_at(k).1, &[32, 92, 123, 43, 125, 32]) || eq_bytes(t, &[92, 123, 43, 125, 32])
+}
+
+/// `t` followed by a space, as a test of its end (`specs.ends_j (t ++ [32])`).
+fn ends_j_sp(t: &[u8]) -> bool
+    ensures { result ≡ specs.ends_j (t.now ++ [ 32 ]) }
+{
+    let mut v = copy(t);
+    v.push(32);
+    ends_j(v.as_slice())
+}
+
+/// Whether text block `p` joins the control after it (`specs.joins_next`).
+fn joins_next(p: &Block) -> bool
+    ensures { result ≡ specs.joins_next p.now }
+{
+    match p {
+        Block::Heading(t) => ends_j_sp(t.as_slice()),
+        Block::Subheading(t) => ends_j_sp(t.as_slice()),
+        Block::Para(lines) => ends_j(para_bytes(lines.as_slice()).as_slice()),
+        Block::Item(t) => ends_j_sp(t.as_slice()),
+        _ => false,
+    }
+}
+
+/// Whether block `b`, right after `p`, is in `p`'s run (`specs.joined_to`, wave 31).
+pub(crate) fn joined_to(p: &Block, b: &Block) -> bool
+    ensures { result ≡ specs.joined_to p.now b.now }
+{
+    match b {
+        Block::Field(_, _) => joins_next(p),
+        Block::Para(lines) => match p {
+            Block::Field(_, _) => starts_j(para_bytes(lines.as_slice()).as_slice()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Appends copies of `ws` to `out`.
+fn push_words(out: &mut Vec<Vec<u128>>, ws: &[Vec<u128>])
+    ensures { out.new ≡ out.old ++ ws.now }
+{
+    for w in ws {
+        out.push(copy_cells(w.as_slice()));
+    }
+}
+
+/// Appends what block `b`, of ink `i`, adds to its run's flow (`specs.unit_ink`).
+fn add_unit(out: &mut Vec<Vec<u128>>, b: &Block, i: &Ink)
+    ensures { out.new ≡ out.old ++ specs.unit_ink b.now i.now }
+{
+    match b {
+        Block::Field(_, _) => {
+            if i.out.len() != 0 {
+                out.push(copy_cells(i.out.as_slice()));
+            }
+        }
+        _ => push_words(out, words_of(i.out.as_slice()).as_slice()),
+    }
+}
+
+/// The lines of a run of two or more blocks (`specs.run_lines`) appended to `out`, the links
+/// `links` before it; gives the links after it (wave 31).
+pub(crate) fn run_lines(out: &mut Vec<Line>, r: &[Block], columns: usize, links: Vec<Vec<u8>>) -> Vec<Vec<u8>>
+    requires { 2 ≤ length r.now }
+    ensures { (out.new ≡ out.old ++ specs.run_lines columns links r.now) × (result ≡ specs.links_from links r.now) }
+{
+    let w = if columns < 3 { 3 } else { columns };
+    let head = block_ink(&r[0], copy_links(links.as_slice()));
+    let mut units: Vec<Vec<u128>> = Vec::new();
+    let mut ls = links;
+    for b in r {
+        let mut ink = block_ink(b, ls);
+        add_unit(&mut units, b, &ink);
+        ls = ink.take_links();
+    }
+    let ind = indent_at(w, &head);
+    let mw = prefix_of(&r[0], true).len();
+    let rm = if w - ind >= mw { w - ind - mw } else { 0 };
+    let ss = wrap(units.as_slice(), rm);
+    dress(out, w, &r[0], &head, ss.as_slice());
+    out.push(gap());
+    ls
+}
+
 /// The lines of `d` laid out `columns` wide (`specs.layout`; at least 3 columns are used). Every
-/// line fits; and block after block, the result is lines faithful to the block (their cells joined
-/// back are its words, or lines, in order; each carries its style and link-line target, and its
-/// text is its cells' code points), then an empty line. (Wave 25) Each block's lines start at its
-/// indent, and a centred or right-aligned block's lines are placed as `specs.Placed` says; colours
-/// change no line: erasing each line's colours gives the layout of the document with its colour
-/// commands erased (`specs.decolour`).
+/// line fits; and run after run (wave 31: blocks joined by the `\{+}` mark into a run share their
+/// lines; with no joined blocks, block after block), the result is lines faithful to the run
+/// (their cells joined back are its words, or lines, in order; each carries its style and link-line
+/// target, and its text is its cells' code points), then an empty line. (Wave 25) Each run's
+/// lines start at its first block's indent, and a centred or right-aligned run's lines are placed as
+/// `specs.Placed` says; colours change no line: erasing each line's colours gives the layout of the
+/// document with its colour commands erased (`specs.decolour`). (Wave 31) A control in a run of
+/// two or more blocks lies whole on one line if it is no wider than the run's room.
 pub fn layout(d: &Document, columns: usize) -> Vec<Line>
     ensures value { result ≡ specs.layout columns d.now }
     ensures fits { specs.Each (specs.Fits (specs.width columns)) result }
     ensures blocks { specs.Blocks d.now result }
     ensures placed { specs.Placement (specs.width columns) d.now result }
     ensures uncoloured { specs.uncolour_lines result ≡ specs.layout columns (specs.decolour d.now) }
+    ensures whole { specs.Whole (specs.width columns) d.now result }
 {
-    lines_of(d, columns)
+    let none: Vec<(Vec<u8>, usize)> = Vec::new();
+    crate::pictures::layout_pics(d, columns, none.as_slice())
 }
 
 /// The targets of `d`'s links, in document order (`specs.links`): inline links and link lines

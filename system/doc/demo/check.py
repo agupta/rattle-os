@@ -306,6 +306,43 @@ def links_of(blocks):
     return links
 
 
+# ---- Runs (wave 31, doc README "Controls in the line of text"): a text block ending with the
+# word `\{+}` joins the control after it, a paragraph starting with it joins the control before
+# it; a run of joined blocks is laid out as one flow of words, each control one word.
+JMARK = b"\\{+} "
+
+
+def block_text(b):
+    if b[0] == "para":
+        return b"".join(l + b" " for l in b[1])
+    return b[1] + b" "
+
+
+def joins_next(b):
+    if b[0] not in ("heading", "subheading", "para", "item"):
+        return False
+    t = block_text(b)
+    return t[max(len(t) - 6, 0):] == b" " + JMARK or t == JMARK
+
+
+def joins_prev(b):
+    return b[0] == "para" and block_text(b)[:5] == JMARK
+
+
+def joined(p, b):
+    return (joins_next(p) and b[0] == "field") or (p[0] == "field" and joins_prev(b))
+
+
+def runs(blocks):
+    out = []
+    for i, b in enumerate(blocks):
+        if i > 0 and joined(blocks[i - 1], b):
+            out[-1].append(b)
+        else:
+            out.append([b])
+    return out
+
+
 def layout(blocks, columns, links=None, sizes=None):
     """`sizes` (wave 14, doc's `layout_pics`): image target -> rows of its picture."""
     w = max(columns, 3)
@@ -329,7 +366,37 @@ def layout(blocks, columns, links=None, sizes=None):
             out.append(line(style, " " * ind + (first if i == 0 else nxt) + " " * pad, t, b"", paint, ind))
         return out
 
-    for b in blocks:
+    def field_cells(b):
+        links.append(b"")
+        return [(ch, 8 * len(links)) for ch in chars(field_shown(b[1], b[2]))]
+
+    for run in runs(blocks):
+        if len(run) > 1:
+            # The run's words, at the room of its first block, which styles its lines.
+            units, head_attrs = [], None
+            for b in run:
+                if b[0] == "field":
+                    cells = field_cells(b)
+                    units += [cells] if cells else []
+                    attrs = dict(align=0, indent=0, bfg=0, bbg=0)
+                else:
+                    text = block_text(b)[:-1] if b[0] != "para" else block_text(b)
+                    units += words(inline(text, links))
+                    attrs = dict(ATTRS)
+                if head_attrs is None:
+                    head_attrs = attrs
+            ATTRS.clear()
+            ATTRS.update(head_attrs)
+            ind = min(ATTRS["indent"], w - 3)
+            head = run[0][0]
+            if head == "item":
+                lines += placed("bullet", wrap(units, max(w - 2 - ind, 0)), "- ", "  ")
+            else:
+                style = {"heading": "title", "subheading": "subtitle"}.get(head, "body")
+                lines += placed(style, wrap(units, w - ind), "", "")
+            lines.append(("gap", "", "", b"", [], 0))
+            continue
+        b = run[0]
         kind = b[0]
         if kind == "pre":
             texts = []
@@ -346,8 +413,7 @@ def layout(blocks, columns, links=None, sizes=None):
             cells = [(ch, 8 * len(links)) for ch in chars(b[2] or b[1])]
             lines += [line("anchor", "", t, b[1]) for t in wrap(words(cells), w)]
         elif kind == "field":   # wave 19: one link, target empty, its text `field_shown`
-            links.append(b"")
-            cells = [(ch, 8 * len(links)) for ch in chars(field_shown(b[1], b[2]))]
+            cells = field_cells(b)
             lines += [line("body", "", t) for t in wrap(words(cells), w)]
         elif kind == "image":
             if b[1] in sizes:

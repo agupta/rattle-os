@@ -283,6 +283,24 @@ Tested: `src/tests.rt` `fields_typed_in_place` (n/p order, typing, n and b typed
 resize while typing, Enter's `Submit`, the password, Esc, the button, a link still loading);
 `tests/forms.py` on the network (below).
 
+### Controls in the line of text (wave 31, inline)
+
+No code changed here. doc now lays a control joined to the text around it (`\{+}`, doc README
+"Controls in the line of text") in that text's line, so a page from html shows `Name: [ann]` on one
+line. Focus order (n/p: link numbers), typing, toggling, cycling, reset and submit work on the
+Field blocks and link numbers, which are unchanged; a line can now hold a control's cells among
+text, and `link_at`, the selection's colours and `reveal_link` already work cell by cell. A
+"block" of `block_of`/`block_start` (the relayout that keeps a page's place, `Relay.antt`, and the
+figure rows of `Screen.antt`) is now a run of joined blocks: doc's `layout-gaps` and
+`layout-pics-gaps` say `length (runs d)` gaps, the same for a page and its relayout (typing changes
+a Field's value, never which blocks are joined), so `block-fits`, `relaid-top`, `fit-top` and the other theorems keep
+their statements and proofs. Tested: tests/forms.py's `/sentence.html` (dumps forms-i before and
+forms-j after typing into a field in a sentence, cycling a select and checking a label's checkbox)
+and tests/web.py's `/controls.html` (dump web-ctl), each pixel-checked against session.py's model
+(doc's check.py with runs). The dumps forms-d, -e, -f (Name: and Password: beside their fields),
+forms-g, -h (each row of /checks.html on one line) and web-t (the styled page's Name: field and
+Go button beside their label) changed with it.
+
 ### Colours, alignment and indent (wave 25, styled2)
 
 The page's lines come from `doc::layout`, which since wave 25 reads colour, underline,

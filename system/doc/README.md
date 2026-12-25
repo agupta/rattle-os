@@ -199,6 +199,79 @@ lies left of the band). `layout.uncoloured` and every layout clause keep their s
 Tested: the demo's pixel check (`demo/check.py`, which models `filled` and the indent strip): 0
 pixels differ.
 
+## Controls in the line of text (wave 31, `inline`)
+
+**Joined blocks.** A control stays a `Field` block (so `fields`, `set_field`, `put_fields`,
+`field_link` and the numbering of links are unchanged), and the text around it says that it is
+joined to it with the mark `\{+}`, an inline command that changes nothing (the inline machine
+ignores an unknown command: no cell, no style). A heading's, subheading's, item's or paragraph's
+text *joins the next block* when it ends with the word `\{+}` (the text, a paragraph's lines read
+as one text each followed by a space, a heading's text followed by a space, ends with
+` \{+} `, or is exactly `\{+} `); a paragraph *joins the previous block* when its text starts
+with `\{+} `. Block p is joined to the next block b (`joined_to`) when p joins the next block and b
+is a control, or p is a control and b joins the previous block. The space before the mark is
+required so that a page's own text `\{+}`, which html writes escaped (`\\{+}`), joins nothing.
+
+**Runs.** `runs d` cuts the document into maximal runs of joined blocks (`runs_go`; lemma
+`runs-cover`: the runs, put back together, are the document). A run of one block is laid out
+exactly as before (`block_lines`). A longer run is one flow: its units (`units`) are the words of
+each text block's cells and, for each control, all its cells as **one** word (a control is never
+cut at a space); they are wrapped greedily (`wrap`) at the room of the run's first block (the width
+less its indent and marker) and dressed with that block's style, marker and attributes; then one
+`Gap` line. So a run of `Name \{+}`, `?> t0 Ann Lee`, `\{+} and age \{+}`, `?> t1 42`,
+`\{+} please.` is the one line `Name [Ann Lee] and age [42] please.` at 40 columns, and at 16:
+`Name [Ann Lee]` / `and age [42]` / `please.`: a control that does not fit in the rest of the line
+goes to the next line whole. `layout` is now `lay_runs columns [] (runs d)`, and
+`layout_pics` lays out run by run (`pics_runs`: a run of one block as before, an image's figure
+rows included; an image is never joined).
+
+**Proved** (clauses of `layout`, lemmas in `lemmas/Runs.antt`, `Place.antt`, `Pics.antt`):
+
+- `whole` (new): `Whole (width columns) d result`: in every run of more than one block, each
+  control's cells, if it shows any and they are no wider than the run's room, are a contiguous
+  slice of the cells of one line (`OnLine u body`: some line's cells are `a ++ u ++ z`; lemma
+  `layout-whole`).
+- `layout-no-joins` (new lemma): `NoJoins d → layout c d ≡ layout1 c d`, where `layout1` is the
+  layout before wave 31, word for word (`layout1_from`, block by block). A document none of whose
+  blocks is joined to the next (no text ending or starting with the mark next to a control) is
+  laid out exactly as before.
+- `value`, `fits` (every line at most the width), `uncoloured` (layout commutes with removing
+  colour) keep their statements.
+- `blocks`, `placed`: restated per run (below); for a document with no joins each run is one block
+  and they say what they said.
+- `layout-gaps`, `layout-pics-gaps`: one `Gap` line per run.
+- `layout-pics-nil` (no sizes: `layout_pics` is `layout`) keeps its statement.
+
+**Restated in wave 31** (old → new, with the reason: a run of joined blocks shares its lines and
+its one gap line, so "one body and one gap per block" no longer holds when there are joins):
+
+- `Blocks d lines`: was `BlocksFrom [] d lines` (per block: a body `Faithful` to the block, then
+  a gap); now `RunsFrom [] (runs d) lines` (per run: a body then a gap; for a run of one block the
+  body is `Faithful` to it as before; for a longer run the body's cells joined back with spaces are
+  exactly the run's units, `rejoin 32 body ≡ spaced 32 (units ls run)`, and every line has the
+  first block's style and target and `text ≡ cps cells`).
+- `Placement w d lines`: was `PlacedFrom w [] d lines` (each block's lines `Placed` by its own
+  ink); now `PlacedRuns w [] (runs d) lines` (each run's lines `Placed` by its first block's ink).
+- `layout-gaps`: was `gaps (layout c d) ≡ length d`; now `gaps (layout c d) ≡ length (runs d)`.
+  `block_of`/`block_start` therefore count runs; `browse`'s relayout (`Relay.antt`) keeps its
+  statement, since a page and its relayout have the same runs.
+- `layout-pics-gaps`: was `gaps (layout_pics c sz d) ≡ length d`; now `≡ length (runs d)`.
+- `specs.layout`, `specs.layout_pics`: defined run by run (`lay_runs`, `pics_runs`); the old
+  `layout_from`, `layout_pics_from` and their `_from` lemmas are gone, `layout1` keeps the old
+  definition for `layout-no-joins`. `lines_of` in `src/layout.rt` is gone: `layout` is
+  `layout_pics` with no sizes.
+
+**Tested** (`joined_runs` in `src/tests.rt`): the sentence above at 40, 16 and 10 columns (the
+control's cells keep its link mark, the control is still link 0 and field 0), a label and checkbox
+row (`[x] I agree`), a page's escaped `\\{+}` joining nothing, an item heading a run (its marker
+then two spaces), and a control typed into (`set_field`) relaid in place. `demo/check.py` models
+runs (`runs`, `joined`), used by browse's and the network rigs' models.
+
+**Not established**: a control on a line of its own (a run of one block) is wrapped by words as
+before (its cells may be cut at a space if the width is too small, and the space between its words
+has no link mark), so `whole` speaks of controls in runs; a control wider than the room is cut by
+`wrap` into pieces of the width. A `<br>` inside a run is not kept (a run is one flow of words).
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
@@ -241,7 +314,7 @@ for every document `parse` can give.
 | `print(&Document) -> Vec<u8>` | Writes text. |
 | `enum Style { Title, Subtitle, Body, Bullet, Code, Anchor, Gap }` | A line's kind: heading, subheading, paragraph, item, preformatted, link, the empty line after a block. |
 | `struct Line { style, prefix: Vec<u32>, text: Vec<u32>, cells: Vec<u128>, joined: bool, target: Vec<u8> }` | A laid-out line; `prefix` and `text` are code points (wave 11: they were bytes); `cells` are the text's cells (code point and mark, wave 12). `prefix` is an item's `"- "` or `"  "`; `joined` says the line continues a word (or preformatted line) the line before had to cut; `target` is a link line's (empty for others). |
-| `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap of the visible cells at `max(columns, 3)`; each block's lines then one `Gap` line. A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link line shows its label, or its target when the label is empty. |
+| `layout(&Document, columns) -> Vec<Line>` | Greedy word wrap of the visible cells at `max(columns, 3)`; each run's lines then one `Gap` line (wave 31: a run is a block, or blocks joined to controls by `\{+}`, laid out as one flow). A word longer than a line is cut into pieces of the width, one per line; a preformatted line is cut the same way. A link line shows its label, or its target when the label is empty. |
 | `layout_pics(&Document, columns, &[(Vec<u8>, usize)]) -> Vec<Line>` | `layout`, an image block with an entry for its target being that many `Figure` rows then its gap (wave 14). |
 | `images(&Document) -> Vec<Vec<u8>>` | The targets of the document's image blocks, in order (`specs.images`; wave 14). |
 | `links(&Document) -> Vec<Vec<u8>>` | The targets of the document's links (inline links and link lines), in order: link `k`'s cells have link mark `k + 1`. |
@@ -251,7 +324,7 @@ for every document `parse` can give.
 | `v.draw(&mut Surface)` | Text row `k` is the 16-pixel band from `y = 16k`, filled with the style's background, with the prefix drawn from `x = 0` in the style's colour and then the cells styled (above); rows past the last line are empty bands. Points below the `rows` rows keep their pixel. `draw` is `draw_sel(s, None)`. |
 | `v.draw_sel(&mut Surface, Option<usize>)` | The same with link `k`'s cells in the mark colours. |
 | `v.link_at(x, y) -> Option<usize>` | The number of the link whose cell is under the point (the prefix and the cells past the text are no link). |
-| `block_of(&[Line], i) -> usize` | The block line `i` is in: the number of `Gap` lines before it (wave 9). |
+| `block_of(&[Line], i) -> usize` | The block line `i` is in: the number of `Gap` lines before it (wave 9; since wave 31 a run of joined blocks is one such block). |
 | `block_start(&[Line], k) -> usize` | The first line of block `k`: 0 for block 0, else the line after the `k`-th `Gap` line (the number of lines if there are fewer gaps). |
 
 Differences from the interface in `docs/STAGE5.md`: `link_at` returns the link's number (its
@@ -339,6 +412,7 @@ of the cell under a point) — a link line is now a run of link cells, so `link_
 
 ## What is only tested
 
+- `joined_runs` (wave 31): controls in the line of text (above).
 - `commands_paint_and_place` (wave 25): each command's paint bits, bad colours, a space abandoning a
   command, centred, right, indented (and capped) blocks, an item's marker after its indent, block
   paint, and a drawn row compared with gfx's drawing plus the line-through row.

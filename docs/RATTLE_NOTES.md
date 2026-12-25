@@ -1784,3 +1784,28 @@ From `image` on the display:
   `take n (x ∷ v)`; `remove(i)` gives `take i v ++ drop (i + 1) v`; `split_off` gives a `drop`.
   Specs written with exactly those shapes (`without`, `insert_at`) needed no further lemmas for
   the code-equals-spec goals.
+### Wave 31 (inline)
+
+- **A new kind of output with the old theorems**: when a change only adds items that a proved
+  automaton already accepts and that show nothing (html's join item, a "big" mark), prove the new
+  output's words, links and normal form *equal to the old output's* (`jblock-words`,
+  `jblockof-links`), not from scratch: the old lemmas then finish the proof, and the existing
+  builder invariants (`Inv`, `UOk`, `MOk`) need no change, since the new items never enter the
+  builder's state, only `made`'s output.
+- **A field the invariant never reads**: after adding `jp`, `jn` to a builder record, an invariant
+  of `record s { jn = x }` typechecks from one of `s` by conversion:
+  `let i2 : Inv base d (record p.0 { jn = x }, p.1) v = i in`.
+- **Grouping a list into runs** (`runs_go cur p rest`, the current run and the previous element)
+  is structural and easy to reason about: `flat (runs d) ≡ d` by one induction with `cur`
+  generalised, and "no joins" gives singletons by another (`runs-go-singles`). A loop in the code
+  over indices `start < i` matches it with the invariant `out ++ pics_runs … (runs_go (drop start
+  (take i d)) (get_or d (i - 1) dflt) (drop i d)) ≡ spec d`; the step lemmas are `take_next`,
+  `drop_next`, `drop-append_of_le` and `get_elem?-eq-get_or`.
+- `omega` treats `length (take i d)` as an unknown: hand it `length-take i d`. To replace `n` in
+  `drop n (take i d)` use `subst (λ n. …) e`, since `rw` cannot find an implicit argument there.
+- A by-value parameter in an `ensures` is the value itself: `ensures { result ≡ specs.jt jp jn u }`
+  (`u.old` is an error: "`.old` projects from a record").
+- A nested `elim` inside a case arm must start on the arm's line (`| inr e ↦ elim (…) [`), with its
+  own arms indented further; a line at column 1 inside an open `[` is a parse error.
+- A fact about a concrete big constant in an automaton step (`astep m jitem ≡ m` when `m.q < 2`):
+  get the boolean facts by `grind (q)` and close with `rw (e4, e01) refl`; the constant computes.

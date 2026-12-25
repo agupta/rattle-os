@@ -188,6 +188,82 @@ no block), a control in `noscript`, outside a form, inside bold and inside a lin
 - `LinkFrom base toks (Field k v) = FieldFrom base toks k v` (doc's new block kind).
 - doc's `Plain` gained "does not start with `?> `" (`bad_start` includes it).
 
+### Controls in the line of text (wave 31, `inline`)
+
+A control with a Field block no longer takes its own line when text stands beside it: the text
+before it in its block ends with the join mark `\{+}` (doc README, "Controls in the line of
+text"), and the text after it in the same block starts with it, so doc lays the text, the control
+and the text after it out as one flow (`Name: [ann] and more`, `[x] I agree`). The rule, in the
+builder:
+
+- At a control start tag with a Field block (`jctl`), the block being read is marked `jn` (a
+  control follows it) when it has text (`has_text`: lines, words or a word) or follows a control
+  itself (`jp`); it is made (`made`, `jtext_block`) and the new block is marked `jp` (it follows a
+  control).
+- A made text block marked `jn` ends with the word `\{+}` (a heading, subheading or item: the
+  items ` ` and the join item after its text; a paragraph: a last line `\{+}`); one marked `jp`
+  starts with `\{+} ` (a first line `\{+}`). A block with no text marked both (two controls with
+  only white space between them) is the paragraph `\{+}`, which doc reads as joining both.
+- A `<br>` in a block marked `jp` with no text yet clears the mark (so `Name: <input><br>Email:
+  <input>` keeps two lines); every other block boundary clears both.
+- At any control start tag (Field block or not) the block context's lead is dropped (it was the
+  quote's lead, `lead_q`), in the builder and in `vstep` alike, so the text after a control in a
+  blockquote does not get a second `> ` in the middle of its line.
+
+- (The style pass, `specs/Style.antt`.) A control with `display: block` or `list-item` is put
+  between `<p>` start tags: one before its start tag (`sy_vbs`), one after it if it is void
+  (`input`, `sy_vbv`), else after its end tag if it is still the innermost open element
+  (`sy_vbe`). So it is on a line of its own, as a browser shows a block-level control.
+
+So a control alone in its block (`<form><input name=q></form>`), a hidden input, a control outside
+every form, and a control whose block has no text before or after it are laid out on their own
+line, as before; a control that is a direct child of a form with text before it (`Query: <input>`)
+is in the line of that text, as a browser shows it. The join is a new big item, `jitem = 2^56 - 1`
+(just below the paint marks; a block mark's value is below 2^37), which `rnd_big` writes as the
+doc command `\{+}`: the marks automaton keeps its state over it (`jcalm`), it shows no byte
+(`unmark1`), so every theorem below holds with its statement unchanged.
+
+Proved (lemmas `lemmas/Join.antt`: `jt-afold`, `pj-afold`, `hw-jt`, `hw-pj`, `para-j`,
+`jblock-words`, `jtext-words`, `jalone`, `jblockof-links`; `lemmas/Normal.antt`:
+`jtext-block-ok`; `lemmas/Links.antt`: `jtext-block-nolink`; `lemmas/Marks.antt`: `big-keeps` and
+`big-one` with the join's case): a joined block has exactly the words, link targets and spans of
+the block it joins and is in doc's normal form; so `normal`, `links`, `text`, `targets`, `order`,
+`images`, `fields` keep their statements and proofs (`made-ok`, `made-words`, `made-spans`,
+`made-nolink` now go through `jtext_block`; `inv-control` through `jctl`). The Rattle code
+(`jt`, `jlines`, `jblock_of`, `made`, `flush`, `line_break`, `control_start`, `render_big`) equals
+the spec.
+
+**Restated (wave 31):** no theorem's statement; these definitions changed: `made` (through
+`jtext_block`, with the builder's new `jp`/`jn`), `flush` (clears them), `line_break` (`jp` kept
+only if the block has a line), `control_blk` (was `block p` and the Field block; now `jctl` and the
+Field block, or `cblock p`, a block with the lead dropped), `rnd_big` (the join item first), and
+`vstep`'s control case (was `vblock v`, the quote's lead; now `vblk v (record v.ctx { lead = []
+})`). `text`'s visible bytes therefore differ from wave 29's only in a lead not repeated after a
+control.
+
+Tested: `page_controls` (`model/pages/controls.html` against `model/model.py`, which models `jp`,
+`jn` and the join): a sentence with two controls, a label beside its checkbox, a select and two
+buttons side by side, a heading with a control, a blockquote, a control alone, a hidden input, a
+`<br>` between two labelled fields, a control outside a form. The pages `forms.html`,
+`styled.html`, `table.html` changed (the controls beside their text are now joined).
+
+Proved of the style pass (`lemmas/Style.antt`: `fold-pass`, `href-pass`, `src-pass`,
+`targets-pass`, with the new `fbtog`, `hbtog`, `sbtog`, `tbtog`): the `<p>` tags add no link,
+picture, target or form, so the document's clauses through the pass keep their statements; the
+code (`vb1`, `vv1`, `vbe`, `btog2`, `step`) equals the spec. **Restated:** `sy_out` (the pass's
+output for one token) gains the three `<p>` toggles; `fold-pass` takes one more premise (a fold
+that leaves `<p>` tags alone), used by `forms-pass` with `fbtog`.
+
+Tested: `page_controls` also has a field with `display: block`, a textarea with `display:
+list-item` and a select whose class makes it a block (`model/model.py`'s style pass models the
+three toggles, and now reads `display: list-item` as 2, as css does).
+
+Not established: that the joins match a browser's inline formatting in general (only a control's
+own `display` is read; a control with text before it is in that text's line whatever its parent
+element; an inline element such as `<span>` with `display: block` around a control is not
+tested); a hidden input still ends the line of the text before it, as every control
+without a Field block ends its block.
+
 ### Checkboxes, radio buttons, passwords (wave 21, forms3 step 1)
 
 `FieldKind` gained `PasswordField` (`type=password`, was a text field), `CheckField`

@@ -51,6 +51,11 @@ again with it: dump v), and https://rsa.https.test:8443/sheet.html links an http
 the http server never sees a second request for it) and an https: one (dump w). The model fetches
 the sheets the same way (`Web.sheets`) and converts with model.py's `page(..., ext)`.
 
+Wave 31: /controls.html has controls in the line of text (a sentence with two controls, a label
+beside its checkbox, two controls side by side, a control too wide for the rest of its line, a
+heading and a list item with a control, a line break between two labelled fields, a field with
+`display: block` on a line of its own): dump ctl, pixel-checked like the others (doc's check.py lays each run of joined blocks out as one flow).
+
 The serial log is build/web.log. Exit status 0 on a pass.
 """
 import gzip, hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
@@ -315,6 +320,19 @@ INLINE_HTML = b"""<!DOCTYPE html><html><head><title>Sign in</title></head><body>
 </body></html>
 """
 
+# Wave 31: controls in the line of text.
+CONTROLS_HTML = b"""<!DOCTYPE html><html><head><title>Controls in lines</title></head><body>
+<form action="/echo" method="post"><h2>Search for <input name="q" value="tea"></h2>
+<p>Send <input name="n" value="2"> cups to <input name="to" value="the kitchen"> by noon.</p>
+<p><label><input type="checkbox" name="hot" checked> Hot</label> <label><input type="radio" name="s" value="b"> big</label></p>
+<ul><li>Sugar: <select name="sg"><option>none</option><option selected>one</option></select> lumps</li></ul>
+<p>Two side by side: <input type="submit" value="Order"><input type="reset" value="Clear"></p>
+<p>Comments, as long as you like: <textarea name="c">a comment long enough that it cannot stay on the line where its label starts, so it starts the next line</textarea></p>
+Name: <input name="nm"><br>Email: <input name="em">
+<p>A block field <input name="bk" value="own line" style="display: block"> between lines.</p>
+</form></body></html>
+"""
+
 # Its form as written, for the model's submissions: the action, POST, and its controls in order
 # (name, kind: t text, p password, h hidden, s submit; own value). Control number i of the page is
 # control i here (one form).
@@ -393,6 +411,7 @@ PAGES = {
     "/login.html": (b"200 OK", b"text/html", LOGIN_HTML, b""),
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
+    "/controls.html": (b"200 OK", b"text/html", CONTROLS_HTML, b""),
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/styled.html": (b"200 OK", b"text/html", STYLED_HTML, b""),
     "/styled2.html": (b"200 OK", b"text/html", STYLED2_HTML, b""),
@@ -996,6 +1015,8 @@ def session():
         ("keys", ["g"] + typed(SITE + "/index.doc") + ["ret"]),   # leave the scripted page, then back:
         ("keys", ["b"]),                                         # its scripts run again from its source
         ("dump", "back"),
+        ("keys", ["g"] + typed(SITE + "/controls.html") + ["ret"]),   # wave 31: controls in the line of text
+        ("dump", "ctl"),
         ("keys", ["q"]),
     ]
 
@@ -1066,7 +1087,7 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
              b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html",
-             b"/styled3.html", b"/s3.css", b"/script.html", b"/index.doc"]]
+             b"/styled3.html", b"/s3.css", b"/script.html", b"/index.doc", b"/controls.html"]]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -1081,7 +1102,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back"]:
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

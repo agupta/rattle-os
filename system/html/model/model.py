@@ -127,6 +127,8 @@ def pre_lines(buf):
 
 
 CAP = 1114112
+# (Wave 31) The join mark.
+JOIN = b"\\{+}"
 RULE = "\u2500".encode() * 12
 DD_MARK = "\u00a0".encode() * 4 + b" "
 CONTROLS = {"input", "textarea", "button", "select"}
@@ -185,6 +187,8 @@ class Model(HTMLParser):
         # Block context: template/noscript depth, blockquote depth, open lists (0 for ul, k + 1
         # for an ol whose next number is k), the lead still to write, and whether the row has a cell.
         self.hide, self.quote, self.lists, self.lead, self.cell = 0, 0, [], b"", False
+        # (Wave 31) The current block follows a control (jp); a control follows it (jn).
+        self.jp = self.jn = False
 
     # The self-closing slash means nothing in HTML: <br/> is one start tag.
     def handle_startendtag(self, tag, attrs):
@@ -210,6 +214,7 @@ class Model(HTMLParser):
             self.end_line()
             if self.lines:
                 flat = esc(join([w for ws in self.lines for w in ws]))
+                flat = (JOIN + b" " if self.jp else b"") + flat + (b" " + JOIN if self.jn else b"")
                 if self.kind == 1:
                     made.append(("h1", flat))
                 elif self.kind == 2:
@@ -217,8 +222,12 @@ class Model(HTMLParser):
                 elif self.kind == 3:
                     made.append(("li", flat))
                 else:
-                    made.append(("p", [guard(esc(join(ws))) for ws in self.lines]))
+                    made.append(("p", ([JOIN] if self.jp else []) + [guard(esc(join(ws))) for ws in self.lines]
+                                 + ([JOIN] if self.jn else [])))
+            elif self.jp and self.jn:
+                made.append(("p", [JOIN]))
         self.blocks += made + self.links
+        self.jp = self.jn = False
         self.links, self.lines, self.words, self.word = [], [], [], []
         # Styles end at the end of their block; doc closes spans there, and an open link's span
         # opens again in the next block.
@@ -235,6 +244,7 @@ class Model(HTMLParser):
             self.prebuf += b"\n"
         else:
             self.end_line()
+            self.jp = self.jp and bool(self.lines)
         if self.in_a:
             self.label += b" "
 
@@ -381,7 +391,6 @@ class Model(HTMLParser):
         # block: its kind letter and number, and its value on one line.
         if self.head and not self.title:
             return
-        self.block()
         def first(name):
             vs = [v for (k, v) in attrs if k == name]
             return (vs[0] or "").encode("utf-8", "surrogateescape") if vs else b""
@@ -425,8 +434,15 @@ class Model(HTMLParser):
             letter, tail = b"o", b"%04d" % (pick % 10000)
         else:
             letter = b"t"
+        # (Wave 31) A control with a field block joins the text before it in its block (or the
+        # control before it), and the text after it; the lead is dropped either way.
         if inform and nctl < 10000 and letter != b"h":
+            self.jn = self.jp or bool(self.lines or self.words or self.word)
+            self.block(0, b"")
+            self.jp = True
             self.blocks.append(("field", letter + b"%04d" % nctl + tail, shown.replace(b"\n", b" ")))
+        else:
+            self.block(0, b"")
 
     def handle_endtag(self, tag):
         if tag == "form":
@@ -696,7 +712,7 @@ def css_value(k, v, par):
     if k == "white-space":
         return 1 if v in ("pre", "pre-wrap") else 0
     if k == "display":
-        return {"none": 3, "block": 1, "inline": 0}.get(v, 0)
+        return {"none": 3, "block": 1, "list-item": 2, "inline": 0}.get(v, 0)
     if k == "font-size":
         if v in SIZES:
             return SIZES[v]
@@ -828,6 +844,9 @@ def css_pass(events, ext=()):
             out.append(ev)
             continue
         vh = False
+        # (wave 31) the end of a non-void control with display: block or list-item, still innermost
+        ve = (kind == "end" and tag in ("textarea", "button", "select") and not hide and stack
+              and stack[-1][0][0] == tag and stack[-1][1]["display"] in (1, 2))
         if kind in ("start", "startend") and tag in ("template", "noscript"):
             hide += 1
         elif kind == "end" and tag in ("template", "noscript"):
@@ -844,9 +863,21 @@ def css_pass(events, ext=()):
             if tag in names:
                 del stack[len(names) - 1 - names[::-1].index(tag):]
         vh = vh and not shown_hidden
+        # (wave 31) a control with display: block or list-item between two <p> start tags
+        vb = False
+        if kind in ("start", "startend") and tag in ("input", "textarea", "button", "select") and not hide:
+            if tag in VOID:
+                d = style_of(tag, ev[2], stack)["display"]
+            else:
+                d = stack[-1][1]["display"] if stack else INITIAL["display"]
+            vb = d in (1, 2)
         if vh:
             out.append(("start", "template", []))
+        if vb:
+            out.append(("start", "p", []))
         out.append(ev)
+        if (vb and tag in VOID) or ve:
+            out.append(("start", "p", []))
         if vh:
             out.append(("end", "template"))
         now_hidden = any(st["display"] == 3 for _, st in stack)
