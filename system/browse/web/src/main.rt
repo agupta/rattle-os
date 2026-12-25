@@ -30,7 +30,7 @@ use gfx::{to_bgrx, Surface};
 use nav::formview::{Act, FormView};
 use nav::session::Outcome;
 use nav::SubmitError;
-use nav::{Loading, Progress, Session};
+use nav::{Loading, Persist, Progress, Session};
 use net::Identity;
 use stack::{Config, Output, Stack};
 use std::fs::logged::Logged;
@@ -40,6 +40,8 @@ use std::mem;
 use std::os::linux;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use names::Dir;
+use profile::DiskOp;
 use store::Store;
 use term::Keymap;
 use trust::time::x509_time;
@@ -62,6 +64,12 @@ const DISK_LIMIT: usize = 16 << 20;
 const WINDOW: usize = 65536;
 /// The scancode of Esc (PS/2 set 1).
 const ESC: u8 = 0x01;
+/// Wave 36: the scancode of Tab, which `term::Keymap` does not give: take the completion.
+const TAB: u8 = 0x0f;
+/// Wave 36: the name of the profile's file in the store's root directory.
+const PROFILE_NAME: &[u8] = b"browser.profile";
+/// Wave 36: at most one save of the profile every this many milliseconds (and one at quit).
+const SAVE_MS: u64 = 5000;
 const BAR: u32 = 0x3b4252;
 const BAR_TEXT: u32 = 0xeceff4;
 const LOAD_BG: u32 = 0x5e81ac;
@@ -81,6 +89,8 @@ enum Message {
     Keys(Vec<u8>),
     /// Esc: stop the load under way.
     Stop,
+    /// Tab (wave 36): take the address line's completion.
+    Complete,
     /// The pointer at `(x, y)`; `true` for a press of the left button.
     Pointer(usize, usize, bool),
     /// A frame from the network card.
@@ -304,6 +314,20 @@ fn show(fb: u32, s: &Session, panel: &Option<FormView>, frame: &mut Surface, sho
         frame.fill_rect(1024 - width, 0, width, 24, bg);
         frame.draw_text(1024 - width + 8, 4, text, BAR_TEXT, bg);
     }
+    // Wave 36: while the address line is edited, the completion Tab would take, at the right of
+    // the status line.
+    match completion(s) {
+        Some(c) => {
+            let mut text = Vec::new();
+            push_all(&mut text, b"Tab: ");
+            push_all(&mut text, c.as_slice());
+            let width = if text.len() > 60 { 60 * 8 + 16 } else { 8 * text.len() + 16 };
+            frame.fill_rect(1024 - width, 744, width, 24, LOAD_BG);
+            let shown = if text.len() > 60 { text.split_at(60).0 } else { text.as_slice() };
+            frame.draw_text(1024 - width + 8, 748, shown, BAR_TEXT, LOAD_BG);
+        }
+        None => {}
+    }
     match &s.load {
         Some(l) => {
             frame.fill_rect(0, 744, 1024, 24, LOAD_BG);
@@ -367,6 +391,15 @@ struct Net {
     pics: bool,
     /// Wave 29: when the program started (the clock of page scripts' timers).
     epoch: Instant,
+    /// Wave 36: the disk, open for writing (none: the profile is not saved), where the store's
+    /// log ends, the root directory (the profile's file is bound in it), when the profile was
+    /// last saved, and whether saving is allowed (a log read in full, a root directory that
+    /// parses, no write failed).
+    disk: Option<u32>,
+    log_end: u64,
+    dir: Dir,
+    saved_at: Instant,
+    can_save: bool,
 }
 
 /// Logs how a step of the fetch ended, with the time since the load started; true if the screen
@@ -444,6 +477,8 @@ fn page_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
     let changed = after(s, n, p);
     match p {
         Progress::Shown => {
+            // Wave 36: the page shown goes on the profile's history.
+            s.record_shown(now_secs());
             if s.scripts_begin() {
                 log_page(s, b"scripted");
             }
@@ -688,6 +723,172 @@ fn input(s: &mut Session, store: &Store, n: &mut Net, i: Input) -> (bool, bool)
     (redraw || started, quit)
 }
 
+// ---- Wave 36: the profile (history, bookmarks, persistent cookies) on the disk
+
+/// CLOCK_REALTIME in seconds since 1970 (0 if it can't be read).
+fn now_secs() -> u64
+    always io { ⊤ }
+{
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// The completion the address line is offered: the newest url of the history that starts with
+/// what is typed and is longer, while the address line is edited and not empty.
+fn completion(s: &Session) -> Option<Vec<u8>> {
+    if !s.browser.editing() || s.browser.address().len() == 0 {
+        return None;
+    }
+    let typed = s.browser.address();
+    for c in s.persist.complete(typed) {
+        if c.len() > typed.len() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// The title a page is recorded or bookmarked with: its HTML title, else its first line.
+fn page_name(s: &Session) -> Vec<u8> {
+    let t = s.page_title();
+    if t.len() > 0 {
+        return wire::bytes::copy(t);
+    }
+    s.browser.line_bytes(0)
+}
+
+/// `m`: bookmarks the page shown, or removes its bookmark; logged.
+fn toggle_bookmark(s: &mut Session)
+    always io { ⊤ }
+{
+    let url = wire::bytes::copy(s.browser.target());
+    let title = page_name(s);
+    let added = s.persist.toggle_bookmark(url.as_slice(), title.as_slice());
+    let mut line = Vec::new();
+    push_all(&mut line, if added { b"web: bookmark added " } else { b"web: bookmark removed " });
+    push_all(&mut line, url.as_slice());
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+}
+
+/// Saves the profile if it changed since it was last written (`Persist::save_bytes`): the file,
+/// then a root directory that binds it, then the root, each record in two synced writes
+/// (`profile::save_plan`). Logs `web: profile saved N bytes (WHY)`, or why it failed (and saves
+/// no more after a failed write).
+fn save_profile(s: &mut Session, n: &mut Net, why: &[u8])
+    always io { ⊤ }
+{
+    n.saved_at = Instant::now();
+    if !n.can_save {
+        return;
+    }
+    let disk = match n.disk {
+        Some(d) => d,
+        None => return,
+    };
+    let bytes = match s.persist.save_bytes(s.jar.cookies.as_slice()) {
+        Some(b) => b,
+        None => return,
+    };
+    let mut dir = match Dir::parse(n.dir.print().as_slice()) {
+        Some(d) => d,
+        None => return,
+    };
+    if !dir.bind(PROFILE_NAME, store::sha256(bytes.as_slice())) {
+        return;
+    }
+    let dir_bytes = dir.print();
+    let end = n.log_end;
+    if end > (1u64 << 40) || bytes.len() > (1usize << 30) || dir_bytes.len() > (1usize << 30) {
+        say(b"web: profile not saved (too large)\n");
+        n.can_save = false;
+        return;
+    }
+    let plan = profile::save_plan(end, bytes.as_slice(), dir_bytes.as_slice());
+    for op in plan {
+        let ok = match op {
+            DiskOp::Write(at, data) => {
+                let written = linux::pwrite64(disk, data.as_slice(), at as usize);
+                written >= 0 && written as usize == data.len()
+            }
+            DiskOp::Sync => linux::fsync(disk) == 0,
+        };
+        if !ok {
+            say(b"web: profile not saved (a write to /disk failed)\n");
+            n.can_save = false;
+            return;
+        }
+    }
+    n.log_end = end + (bytes.len() as u64) + (dir_bytes.len() as u64) + 127;
+    n.dir = dir;
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: profile saved ");
+    push_number(&mut line, bytes.len());
+    push_all(&mut line, b" bytes, ");
+    push_number(&mut line, s.persist.profile().history.len());
+    push_all(&mut line, b" visits, ");
+    push_number(&mut line, s.persist.profile().bookmarks.len());
+    push_all(&mut line, b" bookmarks (");
+    push_all(&mut line, why);
+    push_all(&mut line, b")\n");
+    say(line.as_slice());
+    s.persist.wrote(bytes);
+}
+
+/// The profile's file in the store: the root directory (empty if there is no root; `None` if the
+/// root is not a directory), and the object it binds to `PROFILE_NAME`, if any.
+fn profile_file(store: &Store) -> (Option<Dir>, Option<Vec<u8>>) {
+    let root = match store.root() {
+        Some(r) => r,
+        None => return (Some(Dir::new()), None),
+    };
+    let dir = match store.get(&root) {
+        Some(o) => match Dir::parse(o) {
+            Some(d) => d,
+            None => return (None, None),
+        },
+        None => return (None, None),
+    };
+    let file = match dir.lookup(PROFILE_NAME) {
+        Some(h) => match store.get(&h) {
+            Some(o) => Some(wire::bytes::copy(o)),
+            None => None,
+        },
+        None => None,
+    };
+    (Some(dir), file)
+}
+
+/// Loads the profile into the session (its history and bookmarks, and its unexpired cookies
+/// into the jar) and logs what it found.
+fn load_profile(s: &mut Session, file: Option<Vec<u8>>)
+    always io { ⊤ }
+{
+    match file {
+        None => say(b"web: no profile on the disk; starting empty\n"),
+        Some(bytes) => {
+            let (p, ok) = Persist::from_file(bytes.as_slice());
+            if ok {
+                s.persist = p;
+            } else {
+                say(b"web: the profile on the disk does not decode; starting empty (the file is kept)\n");
+            }
+        }
+    }
+    s.jar.cookies = s.persist.cookies_for(now_secs());
+    let mut line = Vec::new();
+    push_all(&mut line, b"web: profile: ");
+    push_number(&mut line, s.persist.profile().history.len());
+    push_all(&mut line, b" visits, ");
+    push_number(&mut line, s.persist.profile().bookmarks.len());
+    push_all(&mut line, b" bookmarks, ");
+    push_number(&mut line, s.jar.cookies.len());
+    push_all(&mut line, b" cookies\n");
+    say(line.as_slice());
+}
+
 // ---- The reader threads
 
 /// Reads scancodes from `/kbd` and sends the bytes they give (and Esc as `Stop`), until a read
@@ -712,6 +913,20 @@ fn keyboard(kbd: File, sender: Sender<Message>)
         for &code in buffer.split_at(count).0 {
             if code == ESC {
                 stop = true;
+            }
+            if code == TAB {
+                // Wave 36: the keys before it first, then the completion, in order.
+                if typed.len() > 0 {
+                    let keys_so_far = mem::replace(&mut typed, Vec::new());
+                    if sender.send(Message::Keys(keys_so_far)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                if sender.send(Message::Complete).is_err() {
+                    let _rest = sender.close();
+                    return;
+                }
             }
             match keys.feed(code) {
                 Some(b) => typed.push(b),
@@ -901,6 +1116,9 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, panel: &mut Option<FormVi
                     };
                     if open {
                         redraw = panel_key(s, n, panel, c) || redraw;
+                    } else if c == 109 && !s.browser.editing() && s.browser.typing().is_none() {
+                        // Wave 36: m bookmarks the page (or removes its bookmark).
+                        toggle_bookmark(s);
                     } else if c == 102 && !s.browser.editing() && s.browser.typing().is_none() {
                         let fv = FormView::new(s.page_forms());
                         if fv.is_empty() {
@@ -933,6 +1151,15 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, panel: &mut Option<FormVi
                 *panel = None;
             }
             out
+        }
+        Message::Complete => {
+            match completion(s) {
+                Some(c) => {
+                    s.browser.set_address(c.as_slice());
+                    (true, false)
+                }
+                None => (false, false),
+            }
         }
         Message::Stop => {
             let loading = match &s.load {
@@ -992,6 +1219,10 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, panel: &mut Option<FormVi
                 }
             }
             changed = image_go(s, n) || changed;
+            // Wave 36: the profile, at most once every SAVE_MS.
+            if n.saved_at.elapsed() >= Duration::from_millis(SAVE_MS) {
+                save_profile(s, n, b"timer");
+            }
             // Wave 29: the timers of the page's scripts.
             let ms = n.epoch.elapsed().as_millis();
             if s.script_tick(if ms > 1000000000000 { 1000000000000 } else { ms as usize }) {
@@ -1045,6 +1276,7 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, receiver: &Receiv
             next = receiver.try_recv();
         }
         if quit {
+            save_profile(s, n, b"quit");
             say(b"web: bye\n");
             return 0;
         }
@@ -1077,15 +1309,16 @@ fn open(path: &[u8], write: bool) -> Option<u32>
 }
 
 /// The store on the disk (its log, from byte 0, read up to `DISK_LIMIT`), or an empty store if
-/// there is no disk.
-fn read_store() -> Store
+/// there is no disk; wave 36: also where the log ends (where a save appends), and whether the
+/// whole log was read (a save is made only then).
+fn read_store() -> (Store, u64, bool)
     always io { ⊤ }
 {
     let disk = match open(b"/disk\0", false) {
         Some(d) => d,
         None => {
             say(b"web: no /disk; the store is empty\n");
-            return Store::new();
+            return (Store::new(), 0, false);
         }
     };
     let mut bytes = Vec::new();
@@ -1098,13 +1331,14 @@ fn read_store() -> Store
         }
         bytes.extend_from_slice(buffer.split_at(answer as usize).0);
     }
-    let store = Store::recover(bytes.as_slice());
+    let whole = bytes.len() < DISK_LIMIT;
+    let (store, end) = Store::recover_end(bytes.as_slice());
     let mut line = Vec::new();
     push_all(&mut line, b"web: the store on /disk has ");
     push_number(&mut line, store.len());
     push_all(&mut line, b" objects\n");
     say(line.as_slice());
-    store
+    (store, end as u64, whole)
 }
 
 /// The trust anchors: `roots`' built-in set, then each store object that starts with
@@ -1208,7 +1442,17 @@ fn run() -> u8
             return 1;
         }
     };
-    let store = read_store();
+    let (store, log_end, whole) = read_store();
+    let (dir, file) = profile_file(&store);
+    let can_save = whole && dir.is_some();
+    let disk = if can_save { open(b"/disk\0", true) } else { None };
+    if !can_save {
+        say(b"web: the profile will not be saved (no disk, a log not read in full, or a root that is not a directory)\n");
+    }
+    let dir = match dir {
+        Some(d) => d,
+        None => Dir::new(),
+    };
     let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.subsec_nanos(),
         Err(_) => 1,
@@ -1225,10 +1469,12 @@ fn run() -> u8
         tries: 5,
         seed: (seed % 65536) as u16,
     };
-    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now(), pics: false, epoch: Instant::now() };
+    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now(), pics: false, epoch: Instant::now(),
+        disk, log_end, dir, saved_at: Instant::now(), can_save };
     let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
     let mut session = Session::new(browser, params);
     session.anchors = anchors(&store);
+    load_profile(&mut session, file);
     prepare(&mut session, &n);
     let mut line = Vec::new();
     push_all(&mut line, b"web: time ");

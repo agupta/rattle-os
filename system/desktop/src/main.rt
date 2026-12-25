@@ -52,6 +52,8 @@ use worker::{ToWeb, Web, ANCHOR_TAG, WEB_H};
 ghost { use Rattle.std.specs.System.Linux as calls };
 
 const OUTPUT: u32 = 1;
+/// Wave 36: the browser profile's name in the root directory.
+const PROFILE_NAME: &[u8] = b"browser.profile";
 const AT_FDCWD: u32 = 0xffff_ff9c;
 /// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
 const READ_ONLY: u32 = 0x80100;
@@ -147,6 +149,9 @@ pub enum Message {
     /// From the network thread (wave 16): session n's `store:` load waits for the object with this
     /// hash; the main thread reads it and answers with `ToWeb::Object`.
     Fetch(usize, [u8; 32]),
+    /// From the network thread (wave 36): the browser's profile changed; this is its new file,
+    /// which the main thread (the disk's owner) saves as `PROFILE_NAME` in the root directory.
+    Profile(Vec<u8>),
 }
 
 // ---- The writes to /net (as in browse/web)
@@ -897,6 +902,39 @@ impl Sys {
         self.tell_web(ToWeb::Anchors(count, copy));
     }
 
+    /// Wave 36: the browser's profile file (`PROFILE_NAME` in the root directory), read at start
+    /// for the network thread; with no such file the browsers' profile is not saved.
+    fn send_profile(&mut self)
+        always io { ⊤ }
+    {
+        let file = match self.shell.open_file(PROFILE_NAME) {
+            Some(f) => f,
+            None => {
+                say(b"desktop: the root directory could not be read from the disk; the profile is not loaded\n");
+                None
+            }
+        };
+        self.tell_web(ToWeb::Profile(file));
+    }
+
+    /// Wave 36: saves the browser's profile file as `PROFILE_NAME` in the root directory (as an
+    /// editor's Ctrl-S saves its text: `save_file`); logged.
+    fn save_profile(&mut self, bytes: &[u8])
+        always io { ⊤ }
+    {
+        let mut quiet = Vec::new();
+        if save_file(&mut self.shell, PROFILE_NAME, bytes, &mut quiet) {
+            let mut line = b"desktop: profile saved ".to_vec();
+            push_number(&mut line, bytes.len());
+            push_all(&mut line, b" bytes\n");
+            say(line.as_slice());
+            self.log_root(b"saved", PROFILE_NAME);
+            self.store_changed();
+        } else {
+            say(b"desktop: the profile could not be saved\n");
+        }
+    }
+
     /// The object a browser's `store:` load waits for, read from the store, to the network thread.
     fn fetch_object(&mut self, n: usize, hash: [u8; 32])
         always io { ⊤ }
@@ -1340,6 +1378,10 @@ impl Sys {
                 self.fetch_object(n, hash);
                 false
             }
+            Message::Profile(bytes) => {
+                self.save_profile(bytes.as_slice());
+                false
+            }
             Message::Quit(n) => {
                 match self.apps.window_of(n) {
                     Some(id) => {
@@ -1418,6 +1460,7 @@ fn serve(sys: &mut Sys, receiver: &Receiver<Message>) -> u8
         return 1;
     }
     sys.tell_web(ToWeb::Tick(x509_time(secs)));
+    sys.send_profile();
     sys.flush_web();
     say(sys.frame_line().as_slice());
     say(b"desktop: ready\n");

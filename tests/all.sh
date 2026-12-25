@@ -159,6 +159,11 @@ sh tests/qlock.sh timeout 600 python3 tests/forms.py || r=1
 # cookies (wave 18): a login form's POST sets cookies on a 303, the redirect and a later page carry
 # them; a Secure cookie is not sent over http, a cookie for another domain is refused
 sh tests/qlock.sh timeout 600 python3 tests/cookies.py || r=1
+# what the browser remembers (wave 36): two boots on one disk, the profile saved at quit and loaded
+# again: the persistent cookie sent, about:history and about:bookmarks and the address completion
+# pixel-checked; then a profile file that does not decode (started empty, kept until a save)
+sh tests/qlock.sh timeout 600 python3 tests/persist.py || r=1
+sh tests/qlock.sh timeout 600 python3 tests/persist.py --corrupt || r=1
 # https: fetch::Secure against TLS servers on the host (RSA and P-256 chains made on the spot;
 # wrong host, expired, untrusted root), redirects across http and https
 sh tests/qlock.sh timeout 1600 python3 tests/https.py || r=1
@@ -170,5 +175,8 @@ sh tests/imagescreen.sh || r=1
 # the system as one program (system/desktop): a terminal on the persistent store and browsers on the
 # network in windows, over QMP; screendumps checked against a model; a reboot shows the object again
 sh tests/qlock.sh timeout 900 python3 tests/desktop.py || r=1
+# two desktop browser windows share one profile (wave 36): history and cookies across windows, the
+# profile saved by the main thread when a window closes and loaded at the next boot
+sh tests/qlock.sh timeout 900 python3 tests/deskpersist.py || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

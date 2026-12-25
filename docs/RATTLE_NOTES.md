@@ -1828,3 +1828,26 @@ From `image` on the display:
 - **(dom2) A host that cannot read script objects can still read options objects**: define a
   tiny script function in a prelude (`engine.run_more`) and `engine.call` it from the embedder
   when the value is an object; `run_more` keeps the `Spent` budget clauses.
+
+### Wave 36 (persist)
+
+- `tools/rbuild run //X:X.dev -- --only NAME` prints its verdict and errors on **stderr**: a script
+  that checks a mutation must read both streams (`2>&1`), or every mutation "passes".
+- A `const` of the crate is not in scope in an `ensures`: write the literal (`completions now p 8`)
+  and say in the doc comment that it is the constant.
+- `from M use *` of two spec modules that both define a name (`decode`, `has_url`) gives a clash:
+  give the nav spec a wrapper with a new name (`loaded_from`, `has_mark`, `a_visit`) rather than
+  qualifying everywhere.
+- A clause about a page built in a loop (`links (parse (print doc)) ≡ urls`) does not come from the
+  loop facts directly: build the document in its own function whose clause is `result ≡
+  specs.the_doc p` (its loop invariant `out ++ f rest ≡ f all` in proofs/Invariants.antt), then
+  prove the page's clause from lemmas about `the_doc` (`print` round-trips a `Normal` document;
+  `links` of `Heading ∷ map Link` is the targets) with `grind (lemmas)`.
+- `rw` cannot rewrite a subterm that only appears after unfolding an abbrev (`saved_profile b []
+  [] jar` inside `saved_bytes`): prove the equality with `ap` chains (`ap encode (ap … e)`) instead.
+- After any call that takes `&mut self` (a helper that swaps fields, logs, etc.) an index `i` proved
+  `< self.tabs.len()` before is not known after: check `if i >= self.tabs.len() { return; }`
+  again, or the build asks for an `in_bounds` answer.
+- `mem::swap` of two fields of a record with an invariant-free type proves `traded` clauses
+  (`self.new.jar ≡ jar.old × jar.new ≡ self.old.jar`) with the default tactic; the clauses of
+  methods called after it (`share_load`'s `kept` and `held`) chain without help.

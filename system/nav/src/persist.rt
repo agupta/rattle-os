@@ -1,0 +1,272 @@
+//! Wave 36 (persist): what the browser remembers between boots. A `Persist` is made from the
+//! profile's file read at start (`from_file`, or `fresh` when there is none), records each page
+//! shown (`visit`) and each bookmark command (`toggle_bookmark`), and gives the bytes a save writes
+//! (`save_bytes`): `profile::encode` of the jar's persistent cookies, the loaded history with this
+//! session's visits recorded, and the loaded bookmarks with this session's commands applied
+//! (`specs/Persist.antt`). Pure: the caller reads and writes the file.
+
+use crate::{MarkCmd, Persist};
+use doc::{Block, Document};
+use jar::{copy_cookie, Cookie};
+use profile::{Bookmark, Profile, Visit};
+use std::mem;
+use wire::bytes::copy;
+
+ghost { from native.List use get_or };
+
+/// How many completions the address line is offered (the first is shown).
+pub const COMPLETIONS: usize = 8;
+
+fn copy_visits(vs: &[Visit]) -> Vec<Visit>
+    ensures { result ≡ vs.now }
+{
+    let mut out = Vec::new();
+    for v in vs {
+        out.push(Visit { url: copy(&v.url), title: copy(&v.title), time: v.time });
+    }
+    out
+}
+
+fn copy_marks(ms: &[Bookmark]) -> Vec<Bookmark>
+    ensures { result ≡ ms.now }
+{
+    let mut out = Vec::new();
+    for m in ms {
+        out.push(Bookmark { url: copy(&m.url), title: copy(&m.title) });
+    }
+    out
+}
+
+fn copy_profile(p: &Profile) -> Profile
+    ensures { result ≡ p.now }
+{
+    let mut cookies = Vec::new();
+    for c in &p.cookies {
+        cookies.push(copy_cookie(c));
+    }
+    Profile { cookies, history: copy_visits(&p.history), bookmarks: copy_marks(&p.bookmarks) }
+}
+
+/// The cookies of `cs` with an expiry time (the persistent ones), in order.
+fn persistent(cs: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ specs.persistent cs.now }
+{
+    let mut out = Vec::new();
+    for c in cs {
+        match c.expiry {
+            Some(_) => out.push(copy_cookie(c)),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Whether a bookmark of `ms` has the url `u`.
+fn has_url(u: &[u8], ms: &[Bookmark]) -> bool
+    ensures { result ≡ specs.has_mark u.now ms.now }
+{
+    for m in ms {
+        if jar::same(&m.url, u) {
+            return true;
+        }
+    }
+    false
+}
+
+impl Persist {
+    /// No file (or no disk): the empty profile, nothing written yet.
+    pub fn fresh() -> Persist
+        ensures base { result.base ≡ specs.no_profile }
+        ensures start { (result.visits ≡ []) × (result.cmds ≡ []) × (result.written ≡ specs.encoded result.base) }
+    {
+        let base = Profile::new();
+        let now = Profile::new();
+        let written = profile::encode(&base);
+        Persist { base, visits: Vec::new(), cmds: Vec::new(), now, written }
+    }
+
+    /// The profile in the file `b` read at start: `profile::decode` of it, or the empty profile
+    /// if it does not decode (the second result is then false; the file is left as it is and is
+    /// written over only by a later save, which happens only if something changed).
+    pub fn from_file(b: &[u8]) -> (Persist, bool)
+        ensures base { result.0.base ≡ specs.loaded_from b.now }
+        ensures ok { result.1 ≡ specs.decodes b.now }
+        ensures start { (result.0.visits ≡ []) × (result.0.cmds ≡ []) × (result.0.written ≡ specs.encoded result.0.base) }
+    {
+        let (base, ok) = match profile::decode(b) {
+            Ok(p) => (p, true),
+            Err(_) => (Profile::new(), false),
+        };
+        let now = copy_profile(&base);
+        let written = profile::encode(&base);
+        (Persist { base, visits: Vec::new(), cmds: Vec::new(), now, written }, ok)
+    }
+
+    /// The profile as it now is (its cookies are the loaded ones: the jar holds the live ones).
+    pub fn profile(&self) -> &Profile {
+        &self.now
+    }
+
+    /// The loaded profile's cookies that have not expired at `now` (seconds since 1970): what
+    /// goes into a session's jar at start.
+    pub fn cookies_for(&self, now: u64) -> Vec<Cookie>
+        ensures { result ≡ specs.unexpired now self.now.base.cookies }
+    {
+        let mut out = Vec::new();
+        for c in &self.base.cookies {
+            if !jar::expired(c, now) {
+                out.push(copy_cookie(c));
+            }
+        }
+        out
+    }
+
+    /// A page shown: `url`, its title, at `time` (seconds since 1970).
+    pub fn visit(&mut self, url: &[u8], title: &[u8], time: u64)
+        ensures visits { self.new.visits ≡ specs.a_visit url.now title.now time ∷ self.old.visits }
+        ensures kept { (self.new.base ≡ self.old.base) × (self.new.cmds ≡ self.old.cmds) × (self.new.written ≡ self.old.written) }
+    {
+        self.now.record_visit(url, title, time);
+        self.visits.insert(0, Visit { url: copy(url), title: copy(title), time });
+    }
+
+    /// Whether `url` is bookmarked.
+    pub fn is_bookmarked(&self, url: &[u8]) -> bool
+        ensures { result ≡ specs.has_mark url.now self.now.now.bookmarks }
+    {
+        has_url(url, &self.now.bookmarks)
+    }
+
+    /// The bookmark key: removes the bookmark of `url` if there is one, else adds `(url, title)`
+    /// at the end. True if a bookmark was added.
+    pub fn toggle_bookmark(&mut self, url: &[u8], title: &[u8]) -> bool
+        ensures cmds { self.new.cmds ≡ specs.toggle_cmd self.old.now.bookmarks url.now title.now ∷ self.old.cmds }
+        ensures kept { (self.new.base ≡ self.old.base) × (self.new.visits ≡ self.old.visits) × (self.new.written ≡ self.old.written) }
+    {
+        if has_url(url, &self.now.bookmarks) {
+            self.now.remove_bookmark(url);
+            self.cmds.insert(0, MarkCmd::MarkRemove(copy(url)));
+            false
+        } else {
+            let added = self.now.add_bookmark(url, title);
+            self.cmds.insert(0, MarkCmd::MarkAdd(copy(url), copy(title)));
+            added
+        }
+    }
+
+    /// Address completion: the urls of the history (newest first, with this session's visits)
+    /// that start with `prefix`, at most `COMPLETIONS`.
+    pub fn complete(&self, prefix: &[u8]) -> Vec<Vec<u8>>
+        ensures { result ≡ specs.completions self.now.now prefix.now 8 }
+    {
+        self.now.complete(prefix, COMPLETIONS)
+    }
+
+    /// The bytes a save writes now, given the jar's cookies `jar` (oldest first), or `None` if
+    /// they are the bytes last written (or, before any write, the loaded profile's encoding).
+    pub fn save_bytes(&self, jar: &[Cookie]) -> Option<Vec<u8>>
+        ensures value { result ≡ specs.save_due (specs.saved_bytes self.now.base self.now.visits self.now.cmds jar.now) self.now.written }
+        ensures idle {
+            self.now.visits ≡ [] → self.now.cmds ≡ [] → specs.kept_cookies (specs.persistent jar.now) ≡ self.now.base.cookies
+              → self.now.written ≡ specs.encoded self.now.base → result ≡ None
+        }
+    {
+        let ps = persistent(jar);
+        let mut kept = Profile::new();
+        kept.set_cookies(&ps);
+        let cookies = mem::replace(&mut kept.cookies, Vec::new());
+        let p = Profile { cookies, history: copy_visits(&self.now.history), bookmarks: copy_marks(&self.now.bookmarks) };
+        let bytes = profile::encode(&p);
+        if jar::same(&bytes, &self.written) {
+            None
+        } else {
+            Some(bytes)
+        }
+    }
+
+    /// The save of `bytes` reached the disk: they are the bytes last written.
+    pub fn wrote(&mut self, bytes: Vec<u8>)
+        ensures written { self.new.written ≡ bytes }
+        ensures kept { (self.new.base ≡ self.old.base) × (self.new.visits ≡ self.old.visits) × (self.new.cmds ≡ self.old.cmds) }
+    {
+        self.written = bytes;
+    }
+
+    /// The number of visits recorded in this session.
+    pub fn session_visits(&self) -> usize {
+        self.visits.len()
+    }
+}
+
+// ---- The pages `about:history` and `about:bookmarks`
+
+/// Whether `u` can be a link line's target (no space, no line feed).
+fn ok_target(u: &[u8]) -> bool
+    ensures { result ≡ specs.ok_target u.now }
+{
+    for &b in u {
+        if b == 10 || b == 32 {
+            return false;
+        }
+    }
+    true
+}
+
+/// `t` with each line feed and carriage return made a space.
+fn one_line(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.one_line t.now }
+{
+    let mut out = Vec::new();
+    for &b in t {
+        if b == 10 || b == 13 {
+            out.push(32);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// The document of `about:history`.
+fn history_doc(p: &Profile) -> Document
+    ensures { result ≡ specs.history_doc p.now }
+{
+    let mut blocks = Vec::new();
+    blocks.push(Block::Heading(copy(b"History")));
+    for v in &p.history {
+        if ok_target(&v.url) {
+            blocks.push(Block::Link(copy(&v.url), one_line(&v.title)));
+        }
+    }
+    Document { blocks }
+}
+
+/// The document of `about:bookmarks`.
+fn bookmarks_doc(p: &Profile) -> Document
+    ensures { result ≡ specs.bookmarks_doc p.now }
+{
+    let mut blocks = Vec::new();
+    blocks.push(Block::Heading(copy(b"Bookmarks")));
+    for m in &p.bookmarks {
+        if ok_target(&m.url) {
+            blocks.push(Block::Link(copy(&m.url), one_line(&m.title)));
+        }
+    }
+    Document { blocks }
+}
+
+/// `about:history`: a heading, then a link line for each visit of `p`, newest first.
+pub fn history_page(p: &Profile) -> Vec<u8>
+    ensures value { result ≡ specs.doc_print (specs.history_doc p.now) }
+    ensures links { specs.page_links result ≡ specs.visit_urls p.now.history }
+{
+    doc::print(&history_doc(p))
+}
+
+/// `about:bookmarks`: a heading, then a link line for each bookmark of `p`, in order.
+pub fn bookmarks_page(p: &Profile) -> Vec<u8>
+    ensures value { result ≡ specs.doc_print (specs.bookmarks_doc p.now) }
+    ensures links { specs.page_links result ≡ specs.mark_urls p.now.bookmarks }
+{
+    doc::print(&bookmarks_doc(p))
+}
