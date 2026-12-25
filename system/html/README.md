@@ -300,6 +300,15 @@ page-level definitions moved from `Doc.antt` because the pass uses `Doc`'s names
   tags for the innermost open element's style: `<b>`/`</b>` (weight 600 and above), `<i>`/`</i>`
   (italic or oblique), `<code>`/`</code>` (`white-space: pre`). So the builder's marks follow the
   sheets.
+- **`display: none`** (step 2): after each tag, if an open element has `display: none`
+  (`sy_hidden`), the builder is given `<template>` where the content becomes hidden and
+  `</template>` where it is shown again (`sy_htog`, `dn` in the state); inside, the builder shows
+  nothing (as for a page's own `template`). A void element (`img`, `input`, `br`, ...) whose own
+  style (`sy_vstyle`: computed as an open element's would be) has `display: none` is put between
+  `<template>` and `</template>` itself (`sy_vh`). A hidden control still counts in the page's
+  control numbering (and is still sent with its form, as in HTML). Tested (`display_none`), not
+  proved: that the hidden text is missing from the document follows from the builder's `hide`
+  handling, which no theorem states.
 
 Proved:
 - `styled` (code `style::styled`) equals its spec (every function of `src/style.rt` equals a spec
@@ -316,7 +325,13 @@ Proved:
   leaves alone (`vstep-marks`, `fstep-marks`, `marks-href`, `marks-src`, `marks-targets`), so
   `vis-pass` (the visible text is the same), `forms-pass` (the controls are the same),
   `href-pass`, `src-pass`, `targets-pass`, and the `*-pass` liftings carry the old lemmas over
-  (`lemmas/Blocks.antt`).
+  (`lemmas/Blocks.antt`). The `template` tags of `display: none` are neither link, image nor
+  control either (`ftmp`, `htmp`, `stmp`, `ttmp`; `out-fold`, `out-href`, `out-src`,
+  `out-targets` for one token's output).
+- **Restated for `display: none`:** `visible toks` is now `vis_raw (styled (merge_toks toks))`
+  (was `vis_raw (merge_toks toks)`): text that `display: none` hides is not visible. The `text`
+  clause keeps its words (`doc_words (to_document base toks) ≡ hwords (visible toks)`); nav's
+  `visible` statements keep their words and read the narrower text.
 
 Mutation checks (each made the build fail, then restored): an element's style computed with the
 initial style as parent instead of its parent's (`sy_put`, spec): `chain-push` fails; the style
