@@ -59,7 +59,12 @@ PROPS = ["color", "background-color", "background", "font-weight", "font-style",
          "font-size", "font", "COLOR", "border", "colour", "text-decoration-line"]
 VALUES = {
     "color": ["red", "#0f0", "#123456", "#12345", "rgb(1, 2, 3)", "rgb(10%,50%,100%)", "rgb(1 2 3)",
-              "transparent", "Navy", "orange", "notacolour", "rgb(300,0,-1)", "#ABCDEF"],
+              "transparent", "Navy", "orange", "notacolour", "rgb(300,0,-1)", "#ABCDEF",
+              "#f008", "#11223380", "#1234", "rgba(255, 0, 0, 0.5)", "rgb(0 128 255 / 25%)", "rgba(1,2,3,.125)",
+              "hsl(120, 100%, 50%)", "hsl(0 0% 50%)", "hsla(240deg, 50%, 25%, 0.75)", "hsl(-30, 40%, 60%)",
+              "hsl(200.5, 33.3%, 70%)", "rgba(9, 9, 9, 150%)", "rgba(1, 2, 3, -1)", "hsl(1, 2, 3)",
+              "currentColor", "rebeccapurple", "LightGoldenRodYellow", "darkslategrey", "papayawhip",
+              "rgb(1 2 3 / 0)", "rgba(1, 2, 3)"],
     "font-weight": ["bold", "normal", "100", "900", "450", "bolder"],
     "font-style": ["italic", "oblique", "normal", "slanted"],
     "text-decoration": ["underline", "none", "underline overline", "line-through red wavy", "blink",

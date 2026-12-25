@@ -74,10 +74,8 @@ SIZE = {b"xx-small": 0, b"x-small": 1, b"small": 2, b"medium": 3, b"large": 4, b
         b"xxx-large": 7, b"smaller": 8, b"larger": 9}
 LINE = {b"underline": 1, b"overline": 2, b"line-through": 4}
 DECO_STYLE = {b"solid", b"double", b"dotted", b"dashed", b"wavy"}
-COLOURS = {b"black": 0x000000, b"silver": 0xc0c0c0, b"gray": 0x808080, b"grey": 0x808080, b"white": 0xffffff,
-           b"maroon": 0x800000, b"red": 0xff0000, b"purple": 0x800080, b"fuchsia": 0xff00ff, b"magenta": 0xff00ff,
-           b"green": 0x008000, b"lime": 0x00ff00, b"olive": 0x808000, b"yellow": 0xffff00, b"navy": 0x000080,
-           b"blue": 0x0000ff, b"teal": 0x008080, b"aqua": 0x00ffff, b"cyan": 0x00ffff, b"orange": 0xffa500}
+from colours import NAMED
+COLOURS = dict(NAMED)
 OPAQUE = 0xff000000
 
 def wide(p, ws):
@@ -153,11 +151,55 @@ def weight_word(w):
     if len(w) == 3 and 49 <= w[0] <= 57 and w[1] == 48 and w[2] == 48: return (w[0] - 48) * 100
     return None
 
+def mixc(c, p, a): return min((c * a + p * (255 - a) + 127) // 255, 255)
+
+def over(c, a):
+    """Composite c (0xRRGGBB in its low bits) with alpha a over the page background 0x101418."""
+    if a == 0: return 0
+    return OPAQUE + mixc(c >> 16 & 255, 16, a) * 65536 + mixc(c >> 8 & 255, 20, a) * 256 + mixc(c & 255, 24, a)
+
+def alpha_word(w):
+    st, i, f, n, seen = 0, 0, 0, 0, 0
+    for c in w:
+        if st == 0 and is_digit(c): i, seen = digit_in(i, c - 48), 1
+        elif st == 0 and c == 46: st = 1
+        elif st == 1 and is_digit(c):
+            if n < 3: f, n = f * 10 + c - 48, n + 1
+            seen = 1
+        elif st <= 1 and c == 37: st = 2
+        else: st = 3
+    if seen == 0 or st == 3: return None
+    t = min(i, 1000) * 1000 + f * 10 ** (3 - n) if n else min(i, 1000) * 1000
+    if st == 2: t //= 100
+    return (min(t, 1000) * 255 + 500) // 1000
+
 def hash_colour(h):
     if not all(hex_val(c) < 16 for c in h): return None
     if len(h) == 3: return OPAQUE + sum(hex_val(h[i]) * 17 << (8 * (2 - i)) for i in range(3))
     if len(h) == 6: return OPAQUE + int(h.decode(), 16)
+    if len(h) == 4: return over(sum(hex_val(h[i]) * 17 << (8 * (2 - i)) for i in range(3)), hex_val(h[3]) * 17)
+    if len(h) == 8: return over(int(h[:6].decode(), 16), int(h[6:].decode(), 16))
     return None
+
+def hsl_rgb(h, s, l):
+    a = s * min(l, 100 - l)
+    def ch(n):
+        k = (n * 30 + h) % 360
+        if k < 90: f = l * 30000 + a * min(90 - k, 30) * 10
+        elif k > 270: f = l * 30000 + a * min(k - 270, 30) * 10
+        else: f = l * 30000 - a * min(k - 90, 270 - k, 30) * 10
+        return min((255 * f + 1500000) // 3000000, 255)
+    return OPAQUE + ch(0) * 65536 + ch(8) * 256 + ch(4)
+
+def hsl3(h, s, l):
+    nh, ns, nl = num(h), num(s), num(l)
+    if not (num_ok(nh) and nh[4] in (b"", b"deg")): return None
+    x = (360 - nh[2] % 360) % 360 if nh[1] else nh[2] % 360
+    ps = []
+    for n in (ns, nl):
+        if not (num_ok(n) and not n[1] and n[4] == b"%"): return None
+        ps.append(min(n[2], 100))
+    return hsl_rgb(x, ps[0], ps[1])
 
 def channel(c):
     if len(c) > 0 and all(is_digit(x) for x in c): return min(dec(c), 255)
@@ -175,16 +217,24 @@ def rgb3(r, g, b):
     if x is None or y is None or z is None: return None
     return OPAQUE + x * 65536 + y * 256 + z
 
-def rgb_args(a):
-    if len(a) == 5 and a[1] == b"," and a[3] == b",": return rgb3(a[0], a[2], a[4])
-    if len(a) == 3: return rgb3(a[0], a[1], a[2])
+def col_args(hsl, a):
+    def col(x, y, z, al):
+        c = hsl3(x, y, z) if hsl else rgb3(x, y, z)
+        if c is None or al is None: return None
+        return over(c, al)
+    if len(a) == 5 and a[1] == b"," and a[3] == b",": return col(a[0], a[2], a[4], 255)
+    if len(a) == 7 and a[1] == b"," and a[3] == b"," and a[5] == b",": return col(a[0], a[2], a[4], alpha_word(a[6]))
+    if len(a) == 3: return col(a[0], a[1], a[2], 255)
+    if len(a) == 5 and a[3] == b"/": return col(a[0], a[1], a[2], alpha_word(a[4]))
     return None
 
 def colour(w):
     if byte(w, 0) == 35: return hash_colour(w[1:])
-    if w.startswith(b"rgb("):
-        if len(w) >= 5 and w[-1] == 41: return rgb_args(words(w[4:len(w) - 1]))
-        return None
+    for name, hsl in ((b"rgb(", False), (b"rgba(", False), (b"hsl(", True), (b"hsla(", True)):
+        if w.startswith(name):
+            n = len(name)
+            if len(w) >= n + 1 and w[-1] == 41: return col_args(hsl, words(w[n:len(w) - 1]))
+            return None
     if w == b"transparent": return 0
     return OPAQUE + COLOURS[w] if w in COLOURS else None
 
@@ -208,7 +258,7 @@ def deco(ws):
 def val0(v): return None if v is None else (0, v)
 
 def long1(p, w):
-    if p in (0, 1): return val0(colour(w))
+    if p in (0, 1): return (3, 0) if w == b"currentcolor" else val0(colour(w))
     if p == 2: return val0(weight_word(w))
     if p == 3: return val0(STYLE.get(w))
     if p == 5: return val0(ALIGN.get(w))
@@ -633,7 +683,9 @@ def computed(sheets, path, inline, par):
     size = val(10, True, 3, par["size"])
     if size == 8: size = max(par["size"] - 1, 0)
     elif size == 9: size = min(par["size"] + 1, 7)
-    return dict(color=val(0, True, 0xff000000, par["color"]), background=val(1, False, 0, par["background"]),
+    def cur(p, v, c): return c if wins[p] is not None and wins[p][1] == 3 else v
+    color = cur(0, val(0, True, 0xff000000, par["color"]), par["color"])
+    return dict(color=color, background=cur(1, val(1, False, 0, par["background"]), color),
                 weight=val(2, True, 400, par["weight"]), italic=val(3, True, 0, par["italic"]), decoration=deco,
                 lines=par["lines"] | deco, align=val(5, True, 0, par["align"]),
                 display=val(6, False, 0, par["display"]), white_space=val(7, True, 0, par["white_space"]),
@@ -662,7 +714,7 @@ def value_text(p, v):
 def decl_text(d):
     p, k, v, imp = d
     if p >= 11: return b""
-    body = b"inherit" if k == 1 else (b"initial" if k == 2 else value_text(p, v))
+    body = b"inherit" if k == 1 else (b"initial" if k == 2 else (b"currentcolor" if k == 3 else value_text(p, v)))
     return NAMES[p] + b":" + body + (b"!important" if imp else b"") + b";"
 
 def simple_text(x):
