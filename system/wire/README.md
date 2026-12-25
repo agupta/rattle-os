@@ -5,7 +5,7 @@ reads DNS and HTTP responses. Each function is proved equal to a spec in `specs/
 against the RFC. The crate is `#![total]`: every function terminates on every input and cannot
 panic. No `unsafe`, axioms or unproved items.
 
-`tools/rbuild build //wire/...` checks everything. `tools/rbuild test //wire:all` runs 14 tests.
+`tools/rbuild build //wire/...` checks everything. `tools/rbuild test //wire:all` runs 18 tests.
 
 | Item | Code | Spec |
 |---|---|---|
@@ -18,6 +18,7 @@ panic. No `unsafe`, axioms or unproved items.
 | `ResponseParser`: `new`, `feed(&mut self, &[u8])`, `is_complete`, `finish(self) -> Result<HttpResponse, HttpError>`; `parse_http(&[u8])` | `src/response.rt` | `specs/Response.antt` |
 | Byte classes, decimal and hex values, ASCII case | `src/bytes.rt` | `specs/Bytes.antt` |
 | `content_coding(&[Header]) -> Coding`, `coding::coding_of(&[u8]) -> Coding` (wave 12) | `src/coding.rt` | `specs/Coding.antt` |
+| `parse_set_cookie(&[u8]) -> Option<SetCookie>`, `cookie_date(&[u8]) -> Option<u64>`, `cookie_line(&[Header]) -> Vec<u8>`, `cookie::civil_seconds(y, m, d, h, mi, s) -> u64` (wave 18) | `src/cookie.rt` | `specs/Cookie.antt` |
 
 `HttpResponse` holds `status: u16`, `headers: Vec<Header>` (in order, every header kept) and `body`
 (with the chunking removed). `HttpError` is `Malformed`, `TooLarge`, `Truncated` or `Unsupported`.
@@ -121,6 +122,35 @@ What the response spec accepts (RFC 9112):
   tactic proves it. A mutation (the one header's coding replaced by `Identity`) fails.
 - `coding_of` ensures `result ≡ specs.coding_of v.now`.
 
+**Cookies** (wave 18, RFC 6265; an addition: `rtrim_len` in `src/response.rt` became `pub`, nothing
+else changed).
+- `parse_set_cookie` ensures `result ≡ specs.parse_set_cookie v.now`. The spec is a byte machine
+  (`cookie_step`, folded over the header value, then `cookie_segment` for the last segment), written
+  after section 5.2: the value is cut at `;` into segments, the first is the name-value pair, the
+  rest are cookie-avs; a segment is cut at its first `=` (none: all name, empty value); names and
+  values are trimmed of SP and HTAB at both ends (`header_value`, the same trim as header values).
+  The header is ignored (`None`) when the pair has no `=` or its name is empty. Attributes, names
+  compared ignoring case, each the last of its name (as section 5.3 uses them): `Expires` (a
+  `cookie_date`, ignored if it does not parse), `Max-Age` (digits, capped at 10^10; `-` and digits
+  or `0` give 0, "expire now"; anything else ignored), `Domain` (empty ignored, one leading `.`
+  dropped, lower-cased), `Path` (`None`, the default path, unless the value starts with `/`),
+  `Secure`, `HttpOnly`, `SameSite` (`Strict` 1, `Lax` 2, `None` 3, other values ignored; recorded
+  only). `SetCookie` holds the result.
+- `cookie_date` ensures `result ≡ specs.cookie_date v.now`: section 5.1.1's algorithm (tokens cut at
+  the RFC's delimiters, each tried as time, day of month, month, year until each is found; two-digit
+  years 70–99 are 19xx and 0–69 20xx; refused unless all four are found, the date exists (day within
+  its month, leap years), year ≥ 1601, hour ≤ 23, minute and second ≤ 59), as seconds since
+  1970-01-01T00:00:00Z (`civil_seconds`, days by Hinnant's days-from-civil; 0 before 1970). It reads
+  the three HTTP date forms (RFC 9110 5.6.7), which the brief asks for, and the other forms the
+  RFC's algorithm accepts.
+- `civil_seconds` ensures `result ≡ specs.civil_seconds …` (requires the parts in range; `nav` uses
+  it for the session clock).
+- `cookie_line` ensures `result ≡ specs.cookie_line pairs.now`: each pair `name=value`, in order,
+  separated by `; ` (section 5.4 step 4).
+- Mutations (code only, each failed at its function's clause and was restored): two-digit years up
+  to 68 instead of 69 (`full_year`), the day count off by one (`civil_seconds`), the pair accepted
+  without `=` (`segment`), `;` without the space between pairs (`cookie_line`).
+
 ## What is only tested
 
 `src/tests.rt` checks the specs against real bytes. The proofs show the code equals the spec, and the
@@ -143,6 +173,14 @@ tests show the spec does what the RFCs say on these inputs.
 - **Content-Encoding** (`content_codings`): none, `gzip`, `GZip` with spaces, `x-gzip`, `deflate`,
   `identity`, `br`, `zstd`, `gzip, br`, an empty value, two headers, `Transfer-Encoding` alone and
   a header named `Content-Encodings`.
+
+- **Cookies** (`cookie_dates`, `set_cookies`, `cookie_lines`): the three date forms of RFC 9110's
+  example date, lower/upper case, 1970, 1999, 2000-02-29, 2038; two-digit years 69/70; refused:
+  1900-02-29, April 31, hour 24, minute 60, year 1600, a missing part, empty and text. Set-Cookie:
+  a plain pair, every attribute at once with odd case and white space, last-wins, the default
+  path, an empty Domain and a bad Expires ignored, Max-Age 0/-5/`5s`/`-`/empty/huge, an empty
+  value, unknown attributes, headers ignored (no `=`, empty name, empty). Cookie lines of 0, 1
+  and 3 pairs. Values are compared with Python's `calendar.timegm`.
 
 ## What is not established
 
@@ -174,3 +212,8 @@ tests show the spec does what the RFCs say on these inputs.
 - **Content-Encoding:** one coding only; a list of codings (RFC 9110 allows `gzip, deflate`
   applied in order) and two Content-Encoding headers are `Unknown`, as is `compress`. Decoding is
   not here: `fetch` does it with `flate`.
+- **Cookies:** the specs are read against RFC 6265 by eye and by the tests. Not done: the RFC's
+  4096-byte limits on a Set-Cookie value (the jar limits stored cookies); `Expires` and `Max-Age`
+  are recorded, and turning them into an expiry is the jar's (`system/jar`); a Max-Age over 10^10
+  seconds is capped; dates before 1970 are 0; SameSite is read and recorded only. A cookie name or
+  value may hold any byte a header value may (no check of RFC 6265 section 4.1's cookie-octet).
