@@ -1851,3 +1851,29 @@ From `image` on the display:
 - `mem::swap` of two fields of a record with an invariant-free type proves `traded` clauses
   (`self.new.jar ≡ jar.old × jar.new ≡ self.old.jar`) with the default tactic; the clauses of
   methods called after it (`share_load`'s `kept` and `held`) chain without help.
+
+### Wave 38 (netscript)
+
+- An existential clause about a step (`(c : Core) × (r : HttpResponse) × … × (ts' ≡ set ts i
+  r.body)`) is hard to prove inline in a large `match`: move the branch into a small helper whose
+  `requires` carries the facts the caller has (`transport ≡ Tls → SecureDone f.core r`) and whose
+  clause is the existential itself (nav `take_got`). The default tactic then finds the witnesses,
+  and the caller only chains the helper's clause.
+- Spec indexing with `get_elem?` gives goals the tactics cannot close: state list lookups with
+  `get_or xs k default` (and a named default record such as `no_el`) instead.
+- A new file in proofs/ must also be listed as `pub mod X` in proofs/Lib.antt, or the build says
+  the module is unknown.
+- Spec declarations are checked in order: an abbrev used by an earlier one (`method_rel3` in
+  `method_rel2`) fails as unknown; move the definition up.
+- A loop invariant that says "every entry is blank" (`(j : ℕ) → get_or now.texts j [] ≡ []`) needs
+  a hand lemma that pushing a blank keeps it (`get_or (xs ++ [[]]) j []`); grind does not split on
+  `j < length xs` by itself.
+- A function with several loops that mutate `self` needs an invariant for each `self` loop, which
+  costs much. Split the loop bodies into free functions with no `ensures` (`net_round`) and keep
+  the one loop in the method small, with an invariant that states only the clause fields
+  (`secure`, `marks`).
+- A `requires` added to a helper (`image ≡ None` on `req_status`) is often the cheapest way to prove
+  a `held` clause in the caller: the caller has just taken the field, so the default tactic shows
+  the precondition at once.
+- Unit tests are proved too: an index into a vector the test built (`scripts[0]`) needs an
+  `assert!(scripts.len() == 1)` before it, or the build asks for `in_bounds`.

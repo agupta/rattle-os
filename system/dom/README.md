@@ -127,6 +127,43 @@ What scripts can use, in ordinary syntax:
   `setInterval(fn, ms)` queues a repeating one; `clearTimeout(id)` and `clearInterval(id)` stop
   it.
 
+### Network, location and cookies (wave 38, `src/host.rt`, `src/page.rt`, `specs/Host.antt`)
+
+- `DomHost.net: Net { loc, cookie, sets, go, act, out, next }`: what the page's scripts ask of
+  the browser. `loc: Vec<Pair { k, v }>` holds `location`'s parts and `cookie` the text
+  `document.cookie` reads; both are given by the browser at load. `sets` holds the
+  `document.cookie = …` strings, `go` a `location.href = …` target (as written), `act` 1 for
+  `location.reload()` and 2 for `history.back()`, and `out: Vec<Req { id, method, url, body,
+  headers }>` the requests (`headers` as `Name: value` lines).
+- Globals `location` and `history` (and `window.location`, `window.history`,
+  `document.location`). `location.href`, `protocol`, `host`, `hostname`, `port`, `origin`,
+  `pathname`, `search`, `hash` read `loc` (undefined if not given). Setting `location.href`,
+  `location.assign(u)` and `location.replace(u)` set `go`; `location.reload()` and
+  `history.back()` set `act`. `document.cookie` reads `cookie`; setting it adds to `sets` (at most
+  `max_items`). `ID_NET` (`__net(method, url, body, headers)`) adds a request to `out` and returns
+  its number, or throws `TypeError` past `max_items`.
+- `load_start(limits, page, loc, cookie)` (was `load_start(limits, page)`) gives the page its
+  location and cookie text.
+- `take_net(engine) -> Net` takes the requests and asks (and leaves `loc`, `cookie` and `next`).
+  `set_cookie_text(engine, text)` updates what `document.cookie` reads.
+- `drain(engine, errors) -> exhausted` runs the promise jobs queued (`__drain()`); nav calls it
+  after every script, event and timer.
+- `net_done(engine, id, status, headers, body, url, why, errors) -> exhausted` answers request
+  `id`: status 0 means failed (`why` says why); then drains.
+- `NET_PRELUDE` (script source run after `PRELUDE` by `engine_for`): a job queue (`__job`,
+  `__drain`, at most 100,000 jobs a drain; a job that throws is logged `error: promise job: uncaught: …`); `Promise` (constructor with `resolve`/`reject`,
+  `then`, `catch`, `finally`, `Promise.resolve`, `Promise.reject`, `Promise.all`; a thenable
+  returned from a handler is followed); `JSON.parse` (`__json`: objects, arrays, strings with
+  escapes, numbers, `true`, `false`, `null`; throws `SyntaxError`); `Headers` (`get`, `has`, case
+  insensitive); `Response` (`status`, `ok`, `statusText`, `url`, `headers`, `text()`, `json()`,
+  promises); `fetch(url, { method, body, headers })`; `XMLHttpRequest` (`open(method, url)`,
+  `setRequestHeader`, `send(body)`, `readyState`, `status`, `responseText`, `onload`, `onerror`,
+  `onreadystatechange`, `addEventListener` for those three, `getResponseHeader`,
+  `getAllResponseHeaders`, `responseURL`). Asynchronous only; a failed request (status 0) rejects
+  `fetch` with `TypeError("Failed to fetch: WHY")` and calls `onerror`.
+- Keys added by `gen/keys.py`: `location`, `history`, `cookie`, `reload`, `assign`, `replace`,
+  `back`, `TypeError`.
+
 ### Demo (`demo/`)
 
 `demo` reads a page on stdin. It prints the page serialized after its scripts ran, then
@@ -412,6 +449,7 @@ with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the 
 | M21 (wave 35) | a fragment inserted as itself | `edit-impl-Dom-2-ins_any` fails |
 | M22 (wave 35) | `replaceChild` skips its NotFoundError check | `api-impl-Dom-replace_child` fails |
 | M23 (wave 35) | `innerHTML` read gives `outer_full` | `host-impl-DomHost-node_get2` fails |
+| M24 (wave 38) | `document.cookie = …` kept past `max_items` | `host-impl-DomHost-cookie_set` fails |
 
 ## Only tested
 
@@ -449,6 +487,15 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   equals `html::page(p)` on 9 of html's 12 model pages; on `blocks`, `inline` and `soup` the
   bold/italic marks close at other places (misnested inline elements are closed where the
   tree has them), which shows the same text. `load_keeps_engine` covers `load_page`.
+- (Wave 38) **The network prelude**: `page_network` (promise order: synchronous code, then
+  `then` handlers, `Promise.all`, `catch` of a rejection returned from a handler, `finally`;
+  `fetch` POST with body and header lines, `Response.json`, an XHR's `readyState`, `status`,
+  `responseText`, a failed request rejecting with `TypeError`; `document.cookie` written and
+  read; `location.pathname`; `location.href` set and `history.back()` noted), and nav's
+  `scripts_on_the_network` and tests/web.py's `/net/` pages. The host side (`location`, `history`,
+  `document.cookie`, `__net`) is within `Host`'s proved contract (`answer`, `h_set`: `net_send`,
+  `cookie_set`, `go_to`, `loc_get`), like every other binding; what the prelude's script code
+  does is only tested.
 - (Wave 29) **The wiring rules**: `link_node`, `control_node` and `key_number` are tested through
   nav's `scripts_of_a_page` and tests/web.py's scripted page (pixel-checked).
 
@@ -492,6 +539,10 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   agreeing with html's numbering of controls (`forms_of`) is not proved (html counts controls
   in the token stream, `control_node` in the tree, which the tree builder can reorder in
   misnested markup).
+- (Wave 38) **The prelude** (promises, `JSON.parse`, `fetch`, `Response`, `XMLHttpRequest`) is
+  script source with no spec: its order of jobs and its results are tested only. `async`/`await`
+  and synchronous XHR are not done; unhandled rejections are silent; `JSON.parse` gives `?` for a
+  `\u` escape of 128 or more (strings are bytes).
 - **No browser comparison.** No browser engine is on this machine. The JS reference DOM was
   written for this crate. It agrees with dom by construction on the deviations listed above, so
   it checks the binding and the script engine against node's JavaScript, not against a browser.

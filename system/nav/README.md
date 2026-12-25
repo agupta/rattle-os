@@ -280,7 +280,8 @@ another page. Scripts make no requests: the host has no network functions, and e
 
 - `scripts_begin()`, called by the shell when a page has been shown (before `images_begin`): if the
   page is the HTML page last noted from a 2xx response (`page_html`, same address and depth) and
-  has an inline script (`specs.scripted html = any_inline (html.specs.scripts (tokenize html))`),
+  has a script that runs (wave 38: `specs.scripted html = plan html` not empty; wave 29 had
+  `any_inline (html.specs.scripts (tokenize html))`),
   its tree is built and its scripts and `DOMContentLoaded`/`load` listeners run (`dom::load_page`,
   budgets `page_limits`), and the browser shows html's document of the tree's serialization in
   place of the source's (`Browser::restyle`). `page_html` and the page's forms become those of
@@ -295,8 +296,9 @@ another page. Scripts make no requests: the host has no network functions, and e
     returned tree, `specs.restyled` being `print (to_document_x url texts (tokenize html))`),
     `page_html` is that serialization, and the engine is within the page budgets
     (`steps ≤ specs.page_steps`, `limit ≡ specs.page_heap`);
-  - `kept`: the load, image fetch, jar and secure mark are unchanged (the padlock statements are
-    untouched: scripts never change `secure` or `marks`).
+  - `kept`: the load, image fetch and jar are unchanged (wave 29 also kept the secure mark; since
+    wave 38 the clause `padlock` says only `secure` after → `secure` before, since a refused
+    mixed script clears it).
   The tree is `DomOk` by dom's type invariant (a tree within its node and byte budgets).
 - `rerender()`: if the tree changed since it was last looked at, the browser shows html's
   document of the new serialization (with the sheet texts got so far) in place (`restyle`:
@@ -336,6 +338,108 @@ nodes, 1 MiB of tree bytes, 64 KiB of log, 1,000 listeners and 1,000 timers.
 
 What is proved and what is tested is listed below ("Mutation checks", "What is only tested",
 "What is not established").
+
+### Scripts in document order, and on the network (wave 38, netscript: `specs/Scripts.antt`, `specs/Images.antt`, `src/scripts.rt`, `src/images.rt`, `src/scriptnet.rt`)
+
+Wave 38 replaces wave 29's "scripts make no requests" and "external scripts are not run".
+
+**External scripts.** A page's script elements that run form its *plan* (`specs.plan html =
+runs (ns_scripts (tokenize html))`): every `script` start tag with no `type`, or a JavaScript
+one (`text/javascript`, `application/javascript`, `text/ecmascript`, `application/ecmascript`,
+`application/x-javascript`, `text/x-javascript`, in any case), in document order; one with
+`src` is external (its `src` as written), any other is inline (its text). nav builds the plan
+over html's tokens itself because html's script listing (`style::scripts`) has no `type`
+(reported). `async` and `defer` are ignored: every script runs in document order.
+`specs.scripted html` is now `plan html` not empty (was: `any_inline (scripts (tokenize html))`).
+
+- `scripts_begin()` builds the tree (`dom::load_start`, with `location`'s parts and
+  `document.cookie`), queues the external scripts (`js.queue`; at most `MAX_SCRIPTS` (16), later
+  ones are logged `script not fetched: URL (too many scripts)` and run empty) and runs what may
+  run (`run_ready`). An external script the page may not use (`img_allowed`: an `http:` one on an
+  `https:` page) is refused at once (`script refused: URL (not allowed on this page)`), runs empty
+  and takes the page's Secure mark away. Images and sheets wait until the scripts have run
+  (`images_begin` queues them only once `js.done`); the shell calls `images_begin` again when
+  `script_loaded()` says the load ended.
+- `run_one`/`run_ready`: the next script runs when the ones before it ran and it is ready (inline,
+  or its fetch ended); after the last, `DOMContentLoaded` and `load` (`dom::load_end`), once. A
+  budget running out ends the load.
+- `image_next` gives the image slot first to the script queue (`script_next`), then to the
+  requests (`req_next`), then to sheets and images. A script's fetch has the session's anchors,
+  time, randomness and jar and a cap of `MAX_SCRIPT_BYTES` (1 MiB). `image_step` takes the body of
+  a 2xx response at an allowed address (`take_got`) as the script's text, or logs why not
+  (`script failed: URL (...)`, `script refused: URL (redirected to an address not allowed)`,
+  the latter also taking the Secure mark away), and runs what may run (`script_ended`).
+
+Clauses (the ordering theorem, in the style of `SheetTaken`):
+
+- `run_one`, `ran`: `result ≡ true → js.ran' ≡ js.ran ++ [ specs.prog_at js.plan js.texts (length
+  js.ran) ]` and that entry was ready: the n-th program given to the engine is
+  `prog_at plan texts n` = the n-th plan entry's text if inline, else `texts[n]` (`specs.prog_at`).
+  `idle`: nothing ran → `ran` unchanged. So `ran` is always a prefix of the plan's programs, in
+  document order.
+- `scripts_begin`, `planned`: `result ≡ true → js.plan ≡ specs.plan page_html` (the plan is the
+  page's script elements that run, in document order); `fresh`: every text starts empty
+  (`get_or js.texts k [] ≡ []`, proof `proofs/Scripts.antt`).
+- `script_next`, `script`: when it sets up a fetch for entry k (`js.at ≡ Some k`), its target as
+  asked is the entry's `src` (`specs.src_at plan k ≡ Some l.asked`); `allowed`: the fetch's
+  address is that target resolved against the page (`images_for`) and allowed.
+- `image_step`, `script` (plain steps): `sheet_at ≡ None → SheetTaken image js.at ev images_for
+  js.texts js.texts'` (`SheetTaken` reused: a 2xx `Done r` at an allowed non-`https:` address sets
+  entry i to `r.body`; anything else leaves the texts).
+- `image_step`, `got` (plain and TLS steps alike): `sheet_at ≡ None → TextGot image js.at
+  images_for js.texts js.texts'`: the texts change only by entry i becoming the body of a 2xx
+  response r got by a fetch c (after the step) with the fetch's anchors and time, at an address
+  the page may use, an `https:` one only over TLS, and over TLS with `SecureDone c r` (the server
+  authenticated for the host of c's address, r parsed from the data it sent). This needs no
+  description of the TLS step beyond `Secure::step`'s `done` clause, so it holds of https steps;
+  the same lemma does not unblock `SheetTaken` for https (stated with `react`), but `got` is its
+  https counterpart for scripts and could be added for sheets the same way.
+
+Together: the program run for the n-th script element is its inline text, or empty, or the body
+of a 2xx response to a fetch of its `src` resolved against the page, plain or authenticated TLS.
+What is not one theorem: the composition across steps (that `js.at` names the entry whose fetch
+`script_next` set up, and that nothing else writes `js.texts`) is by the `js` clauses of the
+other functions (`rerender`, `run_ready`, `deliver`, `take_script`'s `beyond`), not by a stated
+session invariant.
+
+**`location`, `document.title`, `document.cookie`.** `location.href` (and `protocol`, `host`,
+`hostname`, `port`, `origin`, `pathname`, `search`, `hash`) are the page's address's parts,
+given to dom at load (`scriptnet::loc_pairs`). Setting `location.href` (or `assign`/`replace`),
+`location.reload()` and `history.back()` are taken by `script_net` and returned to the shell
+(`ScriptAsk::Go(url resolved)`, `Reload`, `Back`), which loads the address as if a link had been
+followed, or presses `b`. A title a script sets (`document.title = …`, dom's wave-35 binding) is
+the page's title (`page_title`) after each re-render; the shell logs `web: title T`; the page's
+history entry is recorded once its scripts have run, so it carries a title they set while
+loading (a later change is not recorded). `document.cookie` reads the jar's cookies for the page
+without the HttpOnly ones (`cookie_text`); writing it puts a Set-Cookie value into the session's
+jar as a response from the page would (`script_cookie`), except one marked HttpOnly or one with
+the name of an HttpOnly cookie sent to the page; the fetches under way get the new jar
+(`share_load`/`share_image`). Writes are taken after the task: a read in the same task does not
+see them.
+
+**`fetch` and `XMLHttpRequest`.** dom's prelude provides promises (a job queue drained after each
+task: script, event, timer, answer), `fetch` with `Response` and `XMLHttpRequest` (asynchronous),
+each request going to the browser through dom's `Net::out`. `script_net()` (the shell calls it
+after each message) takes them: a request is accepted onto `js.reqs` if it is GET or POST, of the
+page's origin (`same_origin`: scheme, host in any case, port with defaults), with only
+allow-listed headers (`Accept`, `Accept-Language`, `Content-Language`, `Content-Type`), and at
+most `MAX_REQS` (16) wait; otherwise it is refused: answered at once as failed (`dom::net_done`
+status 0: the promise rejects with `TypeError`, `onerror` runs), logged `fetch refused: URL
+(why)`, and the page loses its Secure mark. Accepted requests are fetched in order through the
+image slot with the session's jar (`req_next`: `Secure::new`/`new_post`), and the answer, with
+any status, its headers and body, goes to the page (`deliver`); one redirected to an address not
+of the page's origin is answered as failed (and the mark goes).
+
+Clauses:
+
+- `script_net`, `padlock`: `self.new.secure ≡ true → self.old.secure ≡ true` (a script request
+  never gives the mark); `refused`: `result.refused ≢ 0 → self.new.secure ≡ false`; `marks`
+  unchanged.
+- `scripts_begin`, `padlock` (the same; was `kept`'s `secure ≡`); `req_status` (the answer to a
+  request), `padlock`.
+- `image_step`'s other clauses (`merged`, `shared`, `sheet`, `restyled`, `script`, `got`, `kept`)
+  hold with the request branch: requests go through the same verified fetch path (`Secure`,
+  `JarShared`, `Merged`).
 
 ### Resolution (`specs/Resolve.antt`)
 
@@ -777,12 +881,36 @@ clauses still held and only the property clauses could catch it.
 | `bookmarks_doc` (wave 36) | the heading `Marks` | fails: `persist-bookmarks_doc` |
 | `record_shown`, `recorded` (wave 36) | the visit recorded a second later | fails: `session-impl-Session-record_shown` |
 | `share_with`, `shared` (wave 36) | the image fetch not given the new jar | fails: `session-impl-Session-share_with` |
+| `run_one`, `ran` (wave 38) | the program recorded as run is empty instead of `prog_at` | fails: `returns-clause-ran` |
+| `prog_at`, `value` (wave 38) | the external test negated (inline text for external entries) | fails: `scripts-prog_at` `returns` |
+| `take_got`, `got`/`taken` (wave 38) | the 2xx test loses its lower bound (`status < 300` only) | fails: `returns-clause-got`, `returns-clause-taken` |
+| `script_next`, `allowed` (wave 38) | a script's address fetched without `img_allowed` | fails: `returns-then-clause-allowed` |
+| `script_net`, `refused` (wave 38) | the mark cleared only past 1000 refusals | fails: `returns-clause-refused` |
+| `req_status`, `padlock` (wave 38) | a request redirected off the origin marks the page secure | fails: `returns-then-not-fine-clause-padlock` |
 
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.
 
 ## What is only tested
 
+- (Wave 38) **Scripts in order and on the network.** Unit tests: `external_scripts_in_order`
+  (inline and external scripts interleaved, answers arriving out of order, a failed fetch running
+  empty), `scripts_on_the_network` (a same-origin fetch queued and answered, a cross-origin one
+  refused with the mark cleared and the line logged, `document.cookie` with an HttpOnly write
+  ignored, `location`'s parts, `document.title`, `location.href` from a timer), and dom's
+  `page_network`. tests/web.py: `/ext.html` (dump `ext`: inline and external scripts in document
+  order, the requests for the scripts after the page and in order), `/mixed.html` on https (dump
+  `mixed`: the http script refused and logged, the page not secure), `/net/page.html` (dump `net`:
+  JSON fetched and rendered, status, ok and a header, an XHR, a POST, a refused cross-origin fetch
+  showing `TypeError`, `document.cookie` showing `seen=yes; js=1` and not the HttpOnly cookie,
+  which is still sent; `document.title` as the window title and logged), `/netx.html` on https
+  (dump `netx`: a refused fetch takes the mark away), `/net/go.html` (dump `go`: `location.href`
+  set from a timer loads the about page). Every request is checked byte for byte, in order,
+  with the Cookie header only under `/net`. All dumps are pixel-compared with the model.
+  Only tested: `same_origin`, the header allow-list, `cookie_text`'s HttpOnly filter,
+  `script_cookie`'s refusals, `loc_pairs`, the prelude's promises, JSON, `fetch` and XHR, and
+  the shells' handling of `ScriptAsk`. A request redirected off the origin (`req_status`) is
+  answered as failed by the code but no test redirects one.
 - (Wave 36) **What the browser remembers.** `remembered_between_boots` (`src/tests.rt`): a save
   after visits and bookmark toggles decodes to the expected profile (session cookie dropped,
   visits kept newest first though the clock went back), the same bytes are not written twice,
@@ -855,6 +983,30 @@ bug would be caught.
 
 ## What is not established
 
+- (Wave 38) **Scripts on the network.**
+  - The padlock: `padlock` (a script's request never gives the mark) is proved for
+    `scripts_begin`, `script_net` and `req_status`; that a refused request takes it away is
+    proved for `script_net` (`refused`). That a **refused mixed script** takes it away
+    (`scripts_begin`, `image_step`'s refusal of a redirected script) is done by the code and
+    tested (`web-mixed`), not stated.
+  - `req_next` states that the fetch's address is the request's resolved and allowed, not the
+    method or the body sent; `deliver` states only what it leaves unchanged. Which answer goes to
+    which promise is the prelude's (`__pending` by number), tested only.
+  - No ordering clause for requests (they are fetched one at a time in the order made, through the
+    image slot after the script queue; tested by the request log).
+  - Not done: `async`/`await` (need the script wave); synchronous XHR; CORS (cross-origin is
+    refused outright, never sent); request headers: the allow-listed ones are accepted and **not
+    sent** (fetch has no way to send custom headers; a POST is always
+    `application/x-www-form-urlencoded`); methods other than GET and POST are refused; `async`
+    and `defer` are ignored (document order for all); scripts run after the whole page is parsed
+    (they see elements after them; no `document.write`); a `document.cookie` write is seen by a
+    read only in a later task; the history records the title once, after the scripts that ran
+    while loading (later titles reach the window title only); unhandled rejections are silent;
+    `JSON.parse` turns a `\u` escape of 128 or more into `?`; response bodies are bytes, not
+    decoded text.
+  - The ordering theorem is per step (`run_one`'s `ran`, `image_step`'s `script`/`got`); no
+    session-wide invariant ties `js.at` to the entry whose fetch is under way.
+
 - (Wave 36) **What the browser remembers.** The title recorded for a page (`page_title` or its
   first line) is not specified. `save_bytes` says which bytes are written, not that the program
   calls it after every change: when to save (browse/web: every 5 s if changed and at quit;
@@ -870,8 +1022,7 @@ bug would be caught.
   history keeps the shown bytes) only for an instant: `script_back` then re-runs its scripts from
   the kept source and shows the new tree (tested: `scripts_of_a_page`, tests/web.py dump
   `back`); `script_back`, `leave_script` and `drop_kept` have only `kept` clauses (the browser,
-  load, image fetch, jar and mark untouched by the bookkeeping). The window title (desktop) is the source's title, not one a script set. External
-  scripts are not run.
+  load, image fetch, jar and mark untouched by the bookkeeping). (Wave 38: a title a script sets is the page's title, and external scripts run.)
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an
   answer is shown under the resolved address is proved. Which error page goes with which `Error`
