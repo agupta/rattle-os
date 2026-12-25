@@ -3,7 +3,8 @@
 
 use crate::bytes::{copy, is_ws, push_all, same, starts};
 use crate::url::link_target;
-use crate::{Attr, Builder, Ctx, Token};
+use crate::{Attr, Builder, Ctx, FieldKind, Token};
+use crate::forms::{attr_or, field_kind, is_control, lows};
 use crate::bytes::all_digits;
 use crate::entity::dec_value;
 use doc::{Block, Document};
@@ -1183,8 +1184,8 @@ fn end_tok(b: &mut Builder, c: &mut Ctx, n: &[u8])
     after_old(c, n);
 }
 
-fn tok_step(b: &mut Builder, c: &mut Ctx, t: &Token)
-    ensures { (b.new, c.new) ≡ specs.tok_step (b.old, c.old) t.now }
+fn tok_step0(b: &mut Builder, c: &mut Ctx, t: &Token)
+    ensures { (b.new, c.new) ≡ specs.tok_step0 (b.old, c.old) t.now }
 {
     match t {
         Token::Start(n, attrs) => start_tok(b, c, n.as_slice(), attrs.as_slice()),
@@ -1196,6 +1197,114 @@ fn tok_step(b: &mut Builder, c: &mut Ctx, t: &Token)
         }
         Token::Comment(_) => {}
         Token::Doctype(_) => {}
+    }
+}
+
+/// The forms reader's count beside the builder (`specs.fc_step`, wave 19).
+fn fc_step(inform: &mut bool, ctl: &mut usize, t: &Token)
+    requires { ctl.old < 18446744073709551615 }
+    ensures { (inform.new, ctl.new) ≡ specs.fc_step (inform.old, ctl.old) t.now }
+{
+    match t {
+        Token::Start(n, _) => {
+            if same(n.as_slice(), b"form") {
+                *inform = true;
+            } else if is_control(n.as_slice()) && *inform {
+                *ctl += 1;
+            }
+        }
+        Token::End(n) => {
+            if same(n.as_slice(), b"form") {
+                *inform = false;
+            }
+        }
+        Token::Text(_) => {}
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
+    }
+}
+
+fn is_password(n: &[u8], attrs: &[Attr]) -> bool
+    ensures { result ≡ specs.is_password n.now attrs.now }
+{
+    same(n, b"input") && same(lows(attr_or(b"type", attrs).as_slice()).as_slice(), b"password")
+}
+
+/// A control's letter (`specs.kind_letter`).
+fn kind_letter(n: &[u8], attrs: &[Attr]) -> u8
+    ensures { result ≡ specs.kind_letter n.now attrs.now }
+{
+    match field_kind(n, attrs) {
+        FieldKind::TextField => {
+            if is_password(n, attrs) {
+                112
+            } else {
+                116
+            }
+        }
+        FieldKind::HiddenField => 104,
+        FieldKind::SubmitField => 115,
+        FieldKind::ShownField => 118,
+    }
+}
+
+/// `v` on one line (`specs.oneline`).
+fn oneline(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.oneline v.now }
+{
+    let mut out = Vec::new();
+    for &b in v {
+        if b == 10 {
+            out.push(32);
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// A control's key (`specs.field_key`).
+fn field_key(n: &[u8], attrs: &[Attr], k: usize) -> Vec<u8>
+    ensures { result ≡ specs.field_key n.now attrs.now k }
+{
+    let mut key = Vec::new();
+    key.push(kind_letter(n, attrs));
+    key.push((48 + k / 1000 % 10) as u8);
+    key.push((48 + k / 100 % 10) as u8);
+    key.push((48 + k / 10 % 10) as u8);
+    key.push((48 + k % 10) as u8);
+    key
+}
+
+/// A control start tag, text not hidden (`specs.control_start`, wave 19).
+fn control_start(b: &mut Builder, c: &mut Ctx, inform: bool, ctl: usize, n: &[u8], attrs: &[Attr])
+    ensures { (b.new, c.new) ≡ specs.control_start (b.old, c.old) (inform, ctl) n.now attrs.now }
+{
+    if b.shows() {
+        let has = inform && ctl < 10000 && kind_letter(n, attrs) != 104;
+        block(b, c);
+        if has {
+            let key = field_key(n, attrs, ctl);
+            let v = oneline(attr_or(b"value", attrs).as_slice());
+            b.blocks.push(Block::Field(key, v));
+        }
+    }
+}
+
+/// One token for the builder (`specs.step_f`): a control start tag as `control_start`, any
+/// other as `tok_step0`.
+fn tok_step(b: &mut Builder, c: &mut Ctx, inform: bool, ctl: usize, t: &Token)
+    ensures { (b.new, c.new) ≡ specs.step_f (b.old, c.old) (inform, ctl) t.now }
+{
+    match t {
+        Token::Start(n, attrs) => {
+            if is_control(n.as_slice()) && c.hide == 0 {
+                control_start(b, c, inform, ctl, n.as_slice(), attrs.as_slice());
+            } else {
+                tok_step0(b, c, t);
+            }
+        }
+        _ => tok_step0(b, c, t),
     }
 }
 
@@ -1241,8 +1350,11 @@ pub(crate) fn blocks_of(toks: &[Token], base: &[u8]) -> Vec<Block>
 {
     let mut b = Builder::new(base);
     let mut c = Ctx::new();
+    let mut inform = false;
+    let mut ctl: usize = 0;
     for t in toks {
-        tok_step(&mut b, &mut c, t);
+        tok_step(&mut b, &mut c, inform, ctl, t);
+        fc_step(&mut inform, &mut ctl, t);
     }
     b.close_link();
     b.flush();
