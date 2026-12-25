@@ -473,8 +473,56 @@ frame line gains ` form K.I [TEXT]` (and ` typing`) while the panel is open. `Br
 (new; clause: only `pending` changes) is the browser's side. Tested by `tests/forms.py`; the
 routing in `main.rt` carries no clause of its own (as the rest of the loop).
 
+### What it remembers (wave 36, persist)
+
+`web` keeps a profile (system/profile's file; nav's `Persist`, system/nav/README.md) as the file
+`browser.profile` in the root directory of the store on `/disk`:
+
+- **At start** the store's log is read (`Store::recover_end`, which also says where the log
+  ends) and the root directory's `browser.profile` decoded: its history, bookmarks and the
+  cookies not yet expired (by the RTC) go into the session. The log says
+  `web: profile: V visits, B bookmarks, C cookies`. No file: `web: no profile on the disk;
+  starting empty`. A file that does not decode: `web: the profile on the disk does not decode;
+  starting empty (the file is kept)`; it stays on the disk until the next save replaces it.
+  Nothing on the disk is written at start.
+- **Saves** happen when `Persist::save_bytes` says the file changed: at most every 5 s (on a
+  tick) and at quit (`q`, before `web: bye`). A save is `profile::save_plan(log end, file,
+  directory)`: the file's `put` record, the root directory with `browser.profile` bound to the
+  file's hash, the `root` record, each written and synced in that order with `pwrite64` and
+  `fsync` on `/disk`; logged `web: profile saved N bytes, V visits, B bookmarks (WHY)`. Saves
+  are made only if the whole log was read (it is under the 16 MiB read limit) and the root is a
+  directory (or there is none); after a failed write no more saves are made this run.
+- **History.** Each page shown from a response is recorded (address, HTML title or first line,
+  RTC time). `about:history` lists the visits as links, newest first.
+- **Bookmarks.** `m` (outside the address line and the controls) bookmarks the page shown, or
+  removes its bookmark (`web: bookmark added|removed URL`). `about:bookmarks` lists them as links.
+- **Completion.** While the address line is edited and not empty, the newest url of the history
+  that starts with what is typed (and is longer) is shown at the right of the status line as
+  `Tab: URL` (on 0x5e81ac, at most 60 characters); Tab (the raw scancode 0x0f) puts it in the
+  address line (`Browser::set_address`, new: clause `value`, only the address changes, and only
+  while editing; cut at `max_address`). Enter then loads it.
+- **Cookies.** Session cookies (no expiry) are not saved; persistent ones are.
+
+What is proved: nav's theorems about which bytes are written and how the pages are built
+(system/nav/README.md, "What the browser remembers"); profile's about the disk operations of
+`save_plan`. That `main.rt` calls them as described, when it saves, and the log end it passes
+are only tested (tests/persist.py).
+
 ## Only tested
 
+- (Wave 36) **What the browser remembers.** tests/persist.py: two boots of build/web.elf on one
+  disk image. The first opens four pages, bookmarks two with `m`, gets a persistent and a
+  session cookie, and quits (the profile saved: 4 visits, 2 bookmarks). The second finds the
+  profile (4 visits, 2 bookmarks, 1 cookie); `about:history`, `about:bookmarks`, the address line
+  with the completion box and after Tab are dumped (build/persist-history.ppm,
+  build/persist-bookmarks.ppm, build/persist-complete.ppm, build/persist-completed.ppm) and
+  every pixel compared with tests/web.py's model given the pages built as `history_doc` and
+  `bookmarks_doc` specify; Enter loads the completed address and `/check` is opened: both
+  requests carry `Cookie: keep=yes` and not the session cookie (all six requests checked byte
+  for byte). `tests/persist.py --corrupt`: a disk whose profile file has one byte changed (a
+  valid store record): logged, started empty (`about:history` empty, pixel-checked), no write at
+  quit (the disk image byte for byte unchanged), still undecodable at the next boot, replaced by
+  the save after a visit, and loaded at the boot after.
 - `src/tests.rt` (`tools/rbuild test //browse:all`): following and going back, scrolling, the
   address line, clicks on and off links, QEMU's mouse packets with resync, clamping and overflow,
   a few pixels of a drawing (the selected link's cells marked, the other link's not); a page with
