@@ -384,7 +384,8 @@ old definition. Every `Agrees` theorem is still proved, unchanged in statement.
 
 ### Mutation checks
 
-Each check broke the code, confirmed that the proof check fails, and restored the code:
+Each check broke the code, confirmed that the proof check fails, and restored the code (wave 35's
+with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the build):
 
 | Check | Change | Result |
 | --- | --- | --- |
@@ -401,6 +402,16 @@ Each check broke the code, confirmed that the proof check fails, and restored th
 | M11 (wave 29) | `put_end` writes `<t>` without the `/` | `ser-put_end` fails (`end_tag`) |
 | M12 (wave 29) | `load_page` adds a step before `DOMContentLoaded` | `page-load_page` `budget` fails |
 | M13 (wave 29) | `run_timer` adds a step before the call | `page-run_timer` `spent` fails |
+| M14 (wave 35) | `closest` starts at the parent | `query-impl-Dom-2-closest` fails |
+| M15 (wave 35) | `has_all` (class test) negated | `query-impl-Dom-2-has_all` fails |
+| M16 (wave 35) | builder `strip_one` forgets the link to reopen | `build-impl-Builder-strip_one` fails |
+| M17 (wave 35) | `graft_one` attaches under the node's own copy, not its parent's | `edit-impl-Dom-2-graft_one` fails |
+| M18 (wave 35) | style declarations joined with `,` | `api-join_decls` fails |
+| M19 (wave 35) | `clearTimeout` stops every timer | `host-impl-DomHost-clear_timer` fails |
+| M20 (wave 35) | `removeEventListener` removes every match | `host-impl-DomHost-unlisten` fails |
+| M21 (wave 35) | a fragment inserted as itself | `edit-impl-Dom-2-ins_any` fails |
+| M22 (wave 35) | `replaceChild` skips its NotFoundError check | `api-impl-Dom-replace_child` fails |
+| M23 (wave 35) | `innerHTML` read gives `outer_full` | `host-impl-DomHost-node_get2` fails |
 
 ## Only tested
 
