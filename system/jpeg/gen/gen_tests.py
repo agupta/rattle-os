@@ -10,6 +10,7 @@ import io, os, random, struct, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import jpegspec
+import progenc
 from PIL import Image
 
 rnd = random.Random(1992)
@@ -110,6 +111,36 @@ add('P_RST_420', save(picture(40, 24, 30), quality=70, subsampling=2, restart_ma
 add('P_NOISY_444', save(picture(40, 32, 31, 90), quality=92, subsampling=0, **P), 0)
 add('P_OPT_420', save(picture(33, 20, 32, 30), quality=90, subsampling=2, optimize=True, **P), 16)
 
+# Progressive files with scan scripts Pillow does not write (gen/progenc.py rewrites a Pillow
+# baseline file's coefficients): Pillow decodes each exactly as the baseline file it came from.
+DC1 = [([c], 0, 0, 0, 0, 0) for c in range(3)]                 # a DC scan for each component
+AC1 = [([c], 1, 63, 0, 0, 0) for c in range(3)]
+SA = [([0], 0, 0, 0, 2, 2), ([1], 0, 0, 0, 2, 0), ([2], 0, 0, 0, 2, 1),     # DRI changed between scans
+      ([0], 1, 2, 0, 3, 0), ([0], 3, 9, 0, 3, 3), ([0], 10, 63, 0, 3, 0), ([1], 1, 63, 0, 2, 1),
+      ([2], 1, 63, 0, 2, 0), ([0], 0, 0, 2, 1, 0), ([1], 0, 0, 2, 1, 4), ([2], 0, 0, 2, 1, 0),
+      ([0], 0, 0, 1, 0, 1), ([1], 0, 0, 1, 0, 0), ([2], 0, 0, 1, 0, 0), ([0], 1, 2, 3, 2, 0),
+      ([0], 3, 63, 3, 2, 2), ([0], 1, 63, 2, 1, 0), ([0], 1, 63, 1, 0, 5), ([1], 1, 63, 2, 1, 0),
+      ([1], 1, 63, 1, 0, 0), ([2], 1, 63, 2, 1, 3), ([2], 1, 63, 1, 0, 0)]
+SB = ([([0, 1, 2], 0, 0, 0, 3, 1), ([0, 1, 2], 0, 0, 3, 2, 0), ([0, 1, 2], 0, 0, 2, 1, 2), ([0, 1, 2], 0, 0, 1, 0, 0)]
+      + [([c], k, k, 0, 1, 0) for c in range(3) for k in range(1, 64)] + [([c], 1, 63, 1, 0, c) for c in range(3)])
+SG = [([0], 0, 0, 0, 4, 0), ([0], 0, 0, 4, 3, 1), ([0], 0, 0, 3, 2, 0), ([0], 0, 0, 2, 1, 0), ([0], 0, 0, 1, 0, 0),
+      ([0], 1, 5, 0, 5, 0), ([0], 6, 63, 0, 4, 2), ([0], 1, 5, 5, 4, 0), ([0], 1, 5, 4, 3, 0), ([0], 1, 5, 3, 2, 1),
+      ([0], 6, 63, 4, 3, 0), ([0], 6, 63, 3, 2, 0), ([0], 1, 63, 2, 1, 0), ([0], 1, 63, 1, 0, 0)]
+
+
+def add_script(name, base, script, tol):
+    p = progenc.progressive(base, script)
+    assert pillow(p) == pillow(base), name
+    add(name, p, tol)
+
+
+add_script('S_DC1_444', save(picture(21, 11, 40, 40), quality=90, subsampling=0), DC1 + AC1, 0)
+add_script('S_DC1_420', save(picture(33, 20, 41, 40), quality=90, subsampling=2), DC1 + AC1, 16)
+add_script('S_SA_422', save(picture(40, 24, 42, 30), quality=95, subsampling=1), SA, 16)
+add_script('S_SA_420', save(picture(17, 9, 43, 12), quality=95, subsampling=2), SA, 16)
+add_script('S_SB_444', save(picture(19, 13, 44, 60), quality=85, subsampling=0), SB, 0)
+add_script('S_SG_GREY', save(picture(27, 19, 45, 90).convert('L'), quality=97), SG, 0)
+
 bad = []    # (name, bytes, the spec's result)
 
 
@@ -126,7 +157,7 @@ for i, b in enumerate(src):
         at = rnd.randrange(2, len(c))
         c[at] = rnd.randrange(256)
         add_bad('BYTE%d_%d_%d' % (i, at, c[at]), bytes(c))
-for i, b in enumerate(g[1] for g in good if g[0] in ('P_RGB_420_Q75', 'P_RST_420')):
+for i, b in enumerate(g[1] for g in good if g[0] in ('P_RGB_420_Q75', 'P_RST_420', 'S_SA_420')):
     for cut in (20, len(b) // 3, len(b) // 2, len(b) - 3, len(b) - 1):
         add_bad('PCUT%d_%d' % (i, cut), b[:cut])
     for k in range(8):

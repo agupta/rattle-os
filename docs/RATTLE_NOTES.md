@@ -1123,3 +1123,37 @@ From `image` on the display:
   overflow and offset goals can't be closed.
 - **A struct field with a ghost bound** (browse's `Pic` with `small`: sides ≤ 16384) is the easy
   way to make the arithmetic on an image's size fit in usize goals.
+
+## Stage 5 (progjpeg: progressive JPEG) tips
+
+- **Generalising a spec that another crate names.** nav's spec imports `jpeg.specs.Jpeg.decode`,
+  so changing `jpeg::decode`'s clause would have broken nav. Instead: `git mv` the old spec file
+  to a sibling (`specs/Baseline.antt`, `decode` renamed `baseline`), and redefine the old name in
+  the old module (`decode lim b = either_of (baseline lim b) (progressive lim b)`). The clause
+  text, and every crate that names it, stay unchanged. Keep the old contract on the old code
+  under a new name (`decode_baseline`), and add an `ensures baseline { specs.baseline … ≢ None →
+  result ≡ specs.baseline … }` clause to the new function.
+- **A glob `pub from X use *` works only for modules below the file's own.** A sibling module's
+  names have to be listed by name, or re-exported from the parent `Lib.antt`.
+- **A glob that clashes** (two modules exporting `or_else`) fails only where both are imported:
+  rename one (`either_of`).
+- **A writing helper that does nothing out of range** (`put`, the mirror of `set`) saves every
+  index-bound proof. To prove it, add native.List's `set_of_length-le` to the ruleset.
+- **ℤ products in i64**: a lemma `Bound m v → p ≤ n → Bound (m * n) (v *ℤ pos p)` (jpeg's
+  `bound-scale`, proved by `positive_part-mul`/`negative_part-mul` and `mul-le-mul`) in the
+  ruleset, and a helper fn (`scale`) whose `requires` states the bounds, turn every overflow goal
+  on `v as i64 * p as i64` into a linear one.
+- **Walk lemmas by fuel with a `where` helper on the step's result.** `on : (o : Option …) →
+  step w ≡ o → continue (run step f) o ≡ Some v → (IH for every u) → goal`, with the IH passed as
+  `λ u. lemma … f u v` (the λ fixes the quantifier order); `on None` is absurd and `on (Some r)`
+  is `grind_qf (step-lemma, ih r.1, h)`.
+- **A λ inside `grind_qf (…)` needs a type**: bind it first, `let k : A → B = λ x. … in
+  grind_qf (…, k)`.
+- **A goal the tactic leaves only for want of a lemma about the specs** (decode's `sequential`
+  clause): answer it in proofs/ by eliminating `known.match-….branch` and `cc` with each branch's
+  `is` and the callee's `ensures value`. It is simpler than putting the lemma in the ruleset,
+  where `grind` did not apply it to the goal.
+- **Mutation checks as a script**: a list of (file, exact text, mutated text), each applied,
+  `tools/rbuild run //crate:crate.dev -- --only MODULE`, then restored from the copy in memory
+  (never `git checkout` with other uncommitted edits). With `--only`, the 14 checks took about
+  as long as one full build.
