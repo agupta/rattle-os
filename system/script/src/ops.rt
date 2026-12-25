@@ -249,18 +249,19 @@ fn same_bytes(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// The text of a value (ToString), with arrays joined by commas (nested arrays to depth d);
-/// None if d runs out.
-pub fn to_text<H: Host>(st: &St<H>, v: Value, d: usize) -> Option<Vec<u8>> {
+/// `Err` of a halt (`H_DEPTH`, or `H_STEPS`: each array element costs a step).
+pub fn to_text<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Result<Vec<u8>, usize> {
     let mut out = Vec::new();
-    if put_text(st, &mut out, v, d) {
-        Some(out)
+    let h = put_text(st, &mut out, v, d);
+    if h == 0 {
+        Ok(out)
     } else {
-        None
+        Err(h)
     }
 }
 
-/// Appends the text of a value; false if the depth runs out.
-pub fn put_text<H: Host>(st: &St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> bool {
+/// Appends the text of a value: 0, or the halt that stopped it.
+pub fn put_text<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> usize {
     match v {
         Value::VUndef => out.extend_from_slice(str_of(st, A_UNDEFINED)),
         Value::VNull => out.extend_from_slice(str_of(st, A_NULL)),
@@ -272,11 +273,14 @@ pub fn put_text<H: Host>(st: &St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> b
             let k = kind(st, c);
             if k == K_ARR {
                 if d == 0 {
-                    return false;
+                    return H_DEPTH;
                 }
                 let n = count(st, c);
                 let mut i = 0;
                 while i < n {
+                    if !tick(st) {
+                        return H_STEPS;
+                    }
                     if i > 0 {
                         out.push(44);
                     }
@@ -285,8 +289,9 @@ pub fn put_text<H: Host>(st: &St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> b
                         Value::VUndef => {}
                         Value::VNull => {}
                         _ => {
-                            if !put_text(st, out, e, d - 1) {
-                                return false;
+                            let h = put_text(st, out, e, d - 1);
+                            if h != 0 {
+                                return h;
                             }
                         }
                     }
@@ -303,7 +308,7 @@ pub fn put_text<H: Host>(st: &St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> b
         }
         Value::VHost(_) => out.extend_from_slice(str_of(st, A_NATIVE_TEXT)),
     }
-    true
+    0
 }
 
 /// An error object `{ name, message }` thrown: `name` and `msg` are string indices.
@@ -341,16 +346,16 @@ pub fn string<H: Host>(st: &mut St<H>, b: Vec<u8>) -> Done {
 pub fn to_prim<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Done {
     match v {
         Value::VRef(_) => match to_text(st, v, d) {
-            Some(t) => string(st, t),
-            None => Done::DHalt(H_DEPTH),
+            Ok(t) => string(st, t),
+            Err(h) => Done::DHalt(h),
         },
         Value::VNative(_) => match to_text(st, v, d) {
-            Some(t) => string(st, t),
-            None => Done::DHalt(H_DEPTH),
+            Ok(t) => string(st, t),
+            Err(h) => Done::DHalt(h),
         },
         Value::VHost(_) => match to_text(st, v, d) {
-            Some(t) => string(st, t),
-            None => Done::DHalt(H_DEPTH),
+            Ok(t) => string(st, t),
+            Err(h) => Done::DHalt(h),
         },
         _ => Done::DNormal(v),
     }
@@ -551,11 +556,13 @@ pub fn plus<H: Host>(st: &mut St<H>, a: Value, b: Value, d: usize) -> Done {
     let sb = match pb { Value::VStr(_) => true, _ => false };
     if sa || sb {
         let mut t = Vec::new();
-        if !put_text(st, &mut t, pa, d) {
-            return Done::DHalt(H_DEPTH);
+        let h1 = put_text(st, &mut t, pa, d);
+        if h1 != 0 {
+            return Done::DHalt(h1);
         }
-        if !put_text(st, &mut t, pb, d) {
-            return Done::DHalt(H_DEPTH);
+        let h2 = put_text(st, &mut t, pb, d);
+        if h2 != 0 {
+            return Done::DHalt(h2);
         }
         return string(st, t);
     }
@@ -720,8 +727,8 @@ pub fn get_key<H: Host>(st: &mut St<H>, v: Value, key: Value, d: usize) -> Done 
         _ => {}
     }
     match to_text(st, key, d) {
-        Some(k) => get_bytes(st, v, k.as_slice()),
-        None => Done::DHalt(H_DEPTH),
+        Ok(k) => get_bytes(st, v, k.as_slice()),
+        Err(h) => Done::DHalt(h),
     }
 }
 
@@ -776,8 +783,8 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
             Value::VInt(i) => if i >= 0 { Some(i as usize) } else { None },
             _ => {
                 let k = match to_text(st, key, d) {
-                    Some(k) => k,
-                    None => return Done::DHalt(H_DEPTH),
+                    Ok(k) => k,
+                    Err(h) => return Done::DHalt(h),
                 };
                 if bytes_eq(k.as_slice(), b"length") {
                     return match val {
@@ -809,8 +816,8 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
         Value::VStr(s) => s,
         _ => {
             let k = match to_text(st, key, d) {
-                Some(k) => k,
-                None => return Done::DHalt(H_DEPTH),
+                Ok(k) => k,
+                Err(h) => return Done::DHalt(h),
             };
             match new_str(st, k) {
                 Some(s) => s,
@@ -828,8 +835,8 @@ pub fn has_key<H: Host>(st: &mut St<H>, key: Value, v: Value, d: usize) -> Done 
         _ => return type_error(st, A_M_UNSUPPORTED),
     };
     let k = match to_text(st, key, d) {
-        Some(k) => k,
-        None => return Done::DHalt(H_DEPTH),
+        Ok(k) => k,
+        Err(h) => return Done::DHalt(h),
     };
     let kd = kind(st, c);
     if kd == K_ARR {
