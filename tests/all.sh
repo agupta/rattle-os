@@ -156,6 +156,9 @@ sh tests/qlock.sh timeout 420 python3 tests/web.py || r=1
 # forms (wave 17): typing into a page's forms over QMP, GET and POST to the script's /echo, an https
 # page's form to http: refused; the server's requests checked byte for byte
 sh tests/qlock.sh timeout 600 python3 tests/forms.py || r=1
+# cookies (wave 18): a login form's POST sets cookies on a 303, the redirect and a later page carry
+# them; a Secure cookie is not sent over http, a cookie for another domain is refused
+sh tests/qlock.sh timeout 600 python3 tests/cookies.py || r=1
 # https: fetch::Secure against TLS servers on the host (RSA and P-256 chains made on the spot;
 # wrong host, expired, untrusted root), redirects across http and https
 sh tests/qlock.sh timeout 1600 python3 tests/https.py || r=1

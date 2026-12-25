@@ -283,7 +283,30 @@ FORM_HTML = b"""<!DOCTYPE html><html><head><title>Forms</title></head><body><h1>
 </body></html>
 """
 
+# Wave 18: cookies (tests/cookies.py). /login.html has a form that POSTs to /login, which answers
+# with a 303 to /secret and four Set-Cookie headers: a plain one, a Secure one (never sent over
+# http), one for another domain (refused) and one for the parent domain web.test (kept). /secret
+# says whether the request carried the session cookie.
+LOGIN_HTML = b"""<!DOCTYPE html><html><head><title>Log in</title></head><body><h1>Log in</h1>
+<form action="/login" method="post"><p>User: <input name="user" value="ann"></p><input type="submit" value="Go"></form>
+</body></html>
+"""
+LOGIN_SET = (b"Set-Cookie: sid=abc123; Path=/\r\nSet-Cookie: sec=s1; Secure; Path=/\r\n"
+             b"Set-Cookie: evil=1; Domain=other.test; Path=/\r\nSet-Cookie: par=1; Domain=web.test; Path=/\r\n")
+
+
+def cookie_answer(path, head):
+    """/login and /secret: the status line and headers after it, and the body."""
+    if path == "/login":
+        return b"303 See Other", LOGIN_SET + b"Location: %s/secret\r\n" % SITE.encode(), b""
+    m = re.search(rb"\r\ncookie: *([^\r]*)", head, re.I)
+    if m and b"sid=abc123" in m.group(1).split(b"; "):
+        return b"200 OK", b"Content-Type: text/x-doc\r\n", b"# Welcome back\n\nYou are logged in.\n"
+    return b"200 OK", b"Content-Type: text/x-doc\r\n", b"# Please log in\n"
+
+
 PAGES = {
+    "/login.html": (b"200 OK", b"text/html", LOGIN_HTML, b""),
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
@@ -377,6 +400,9 @@ class Server:
             if path.startswith("/echo"):
                 body = echo_page(data.split(b" ")[0], path.encode(), rest)
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/x-doc\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            elif path in ("/login", "/secret"):
+                status, extra, body = cookie_answer(path, head)
+                conn.sendall(b"HTTP/1.1 %s\r\n%sContent-Length: %d\r\n\r\n" % (status, extra, len(body)) + body)
             elif path != "/slow.doc":
                 status, ctype, body, extra = PAGES.get(path, NOT_FOUND)
                 typeline = b"" if ctype is None else b"Content-Type: %s\r\n" % ctype
