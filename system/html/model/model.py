@@ -3,7 +3,7 @@
 README.md for the document, printed in doc's text format. Written from the README's rules, not
 from the Rattle code or specs. Usage: model.py PAGE.html BASE_URL  (prints the document's text)."""
 
-import sys
+import re, sys
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
@@ -586,12 +586,179 @@ def merge(events):
     return out
 
 
+# ---- Style sheets (wave 23): a small CSS model of its own, for pages whose elements nest
+# properly (every element closed by its own end tag, no block inside an inline element). It reads
+# `<style>` sheets and `style` attributes with type, class, id and descendant selectors,
+# specificity and order (a style attribute over every sheet), and gives the builder after each
+# tag `<b>`/`</b>`, `<i>`/`</i>`, `<code>`/`</code>` for the innermost open element, `<template>`
+# and `</template>` around what `display: none` hides, and `<h1>`/`<h2>` after a large p or div.
+
+UA = "b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}"
+VOID = ("br", "img", "input", "hr", "meta", "link", "wbr", "area", "base", "col", "embed", "param", "source", "track")
+SIZES = {"xx-small": 0, "x-small": 1, "small": 2, "medium": 3, "large": 4, "x-large": 5, "xx-large": 6, "xxx-large": 7}
+INHERITED = ("font-weight", "font-style", "white-space", "font-size")
+
+
+def css_decls(text):
+    out = []
+    for d in text.split(";"):
+        if ":" in d:
+            k, v = d.split(":", 1)
+            out.append((k.strip().lower(), v.strip().lower()))
+    return out
+
+
+def css_rules(text, order0):
+    """Selectors this model does not read (child combinators, pseudo-elements) are skipped: the
+    corpus has them only with properties the builder does not show."""
+    rules = []
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    for part in text.split("}"):
+        if "{" not in part:
+            continue
+        sels, body = part.split("{", 1)
+        for sel in sels.split(","):
+            comps = []
+            for c in sel.split():
+                m = re.fullmatch(r"([a-z0-9]*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
+                if m is None:
+                    comps = []
+                    break
+                tag, rest = m.group(1), re.findall(r"[.#][-_a-zA-Z0-9]+", m.group(2))
+                comps.append((tag, [r[1:] for r in rest if r[0] == "."], [r[1:] for r in rest if r[0] == "#"]))
+            if not comps:
+                continue
+            spec = (sum(len(c[2]) for c in comps), sum(len(c[1]) for c in comps), sum(1 for c in comps if c[0]))
+            rules.append((comps, spec, order0 + len(rules), css_decls(body)))
+    return rules
+
+
+def css_match1(comp, el):
+    tag, classes, ids = comp
+    return (not tag or tag == el[0]) and all(c in el[1] for c in classes) and all(i == el[2] for i in ids)
+
+
+def css_match(comps, path):
+    """path innermost first; the last compound must match path[0], the others ancestors in order."""
+    if not css_match1(comps[-1], path[0]):
+        return False
+    i = 1
+    for comp in reversed(comps[:-1]):
+        while i < len(path) and not css_match1(comp, path[i]):
+            i += 1
+        if i == len(path):
+            return False
+        i += 1
+    return True
+
+
+def css_value(k, v, par):
+    if k == "font-weight":
+        return {"bold": 700, "normal": 400}.get(v, int(v) if v.isdigit() else par)
+    if k == "font-style":
+        return {"italic": 1, "oblique": 2, "normal": 0}.get(v, par)
+    if k == "white-space":
+        return 1 if v in ("pre", "pre-wrap") else 0
+    if k == "display":
+        return {"none": 3, "block": 1, "inline": 0}.get(v, 0)
+    if k == "font-size":
+        if v in SIZES:
+            return SIZES[v]
+        if v.endswith("px"):
+            return sum(1 for t in (9, 11, 14, 17, 21, 28, 40) if float(v[:-2]) >= t)
+    return par
+
+
+def css_style(rules, path, inline, par):
+    st = {k: par[k] for k in INHERITED}
+    st["display"] = 0
+    best = {}
+    for comps, spec, order, decls in rules:
+        if css_match(comps, path):
+            for k, v in decls:
+                if k not in best or (spec, order) >= best[k][0]:
+                    best[k] = ((spec, order), v)
+    for k, v in inline:
+        best[k] = (((9, 9, 9), 1 << 30), v)
+    for k, (_, v) in best.items():
+        if k in st:
+            st[k] = css_value(k, v, par.get(k, 0))
+    return st
+
+
+INITIAL = {"font-weight": 400, "font-style": 0, "white-space": 0, "font-size": 3, "display": 0}
+
+
+def has_css(events):
+    return any(ev[0] in ("start", "startend") and (ev[1] == "style" or any(k == "style" for k, _ in ev[2]))
+               for ev in events)
+
+
+def css_pass(events):
+    sheets, prev = css_rules(UA, 0), None
+    for ev in events:
+        if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
+            sheets += css_rules(ev[1], len(sheets))
+        prev = ev
+    out, stack, hide, shown_hidden = [], [], 0, False   # stack: (el, style), innermost last
+
+    def el_of(tag, attrs):
+        d = dict(reversed(attrs))
+        return (tag, (d.get("class") or "").split(), d.get("id") or "")
+
+    def style_of(tag, attrs, st):
+        path = [el_of(tag, attrs)] + [e for e, _ in reversed(st)]
+        inline = css_decls(dict(reversed(attrs)).get("style") or "")
+        return css_style(sheets, path, inline, st[-1][1] if st else INITIAL)
+
+    for ev in events:
+        kind, tag = ev[0], (ev[1] if ev[0] != "data" else None)
+        if kind == "data":
+            out.append(ev)
+            continue
+        vh = False
+        if kind in ("start", "startend") and tag in ("template", "noscript"):
+            hide += 1
+        elif kind == "end" and tag in ("template", "noscript"):
+            hide = max(hide - 1, 0)
+        elif hide:
+            pass
+        elif kind in ("start", "startend"):
+            if tag in VOID:
+                vh = style_of(tag, ev[2], stack)["display"] == 3
+            else:
+                stack.append((el_of(tag, ev[2]), style_of(tag, ev[2], stack)))
+        elif kind == "end":
+            names = [e[0] for e, _ in stack]
+            if tag in names:
+                del stack[len(names) - 1 - names[::-1].index(tag):]
+        vh = vh and not shown_hidden
+        if vh:
+            out.append(("start", "template", []))
+        out.append(ev)
+        if vh:
+            out.append(("end", "template"))
+        now_hidden = any(st["display"] == 3 for _, st in stack)
+        if now_hidden != shown_hidden:
+            out.append(("start", "template", []) if now_hidden else ("end", "template"))
+        shown_hidden = now_hidden
+        top = stack[-1][1] if stack else INITIAL
+        if kind in ("start", "startend") and tag in ("p", "div") and stack and stack[-1][0][0] == tag and top["font-size"] >= 5:
+            out.append(("start", "h1" if top["font-size"] >= 6 else "h2", []))
+        for on, name in ((top["font-weight"] >= 600, "b"), (top["font-style"] != 0, "i"), (top["white-space"] == 1, "code")):
+            out.append(("start", name, []) if on else ("end", name))
+    return out
+
+
 def page(html_bytes, base):
     r = Recorder()
     r.feed(html_bytes.decode("utf-8", "surrogateescape"))
     r.close()
     m = Model(base)
-    for ev in merge(r.events):
+    evs = merge(r.events)
+    if has_css(r.events):
+        evs = css_pass(evs)
+    for ev in evs:
         if ev[0] == "start":
             m.handle_starttag(ev[1], ev[2])
         elif ev[0] == "startend":
