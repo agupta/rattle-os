@@ -1,0 +1,433 @@
+-- Progressive JPEG (ITU T.81 Annex G; frame header SOF2, Huffman coding): what such a file means,
+-- from its bytes to its pixels. The frame, the tables, the entropy-coded data's restart intervals,
+-- Huffman codes, EXTEND/RECEIVE, the inverse DCT, the samples and the pixels are those of the
+-- baseline decoder (specs/Baseline.antt); what is new is that the coefficients are built up over
+-- several scans, each giving a band of zig-zag indices (spectral selection, Ss to Se) of one
+-- component, or the DC coefficients of every component, at one bit position (successive
+-- approximation: a first scan gives the coefficients divided by 2^Al, a refinement scan one more
+-- bit). Each step cites the part of T.81 it follows; where T.81 leaves a choice open, the IJG
+-- library's decoder (jdphuff.c) is followed.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleIntegers.Integer use neg_ℤ, floor_div, ltb_ℤ, leb_ℤ, magnitude
+from Rattle.jpeg.types use Hdr, Frame, Ecs, Image, Scan, Pdec, Pac, Rf, Scans
+from Rattle.jpeg.specs.Bits use bit, has, bits, run
+from Rattle.jpeg.specs.Huffman use hdecode
+from Rattle.jpeg.specs.Baseline use
+    byte, be16, hdr0, segment, then_next, comp_id, hs, vs, tq, td, ta, nf, frame_of, blocks, comp_of, bindex,
+    ecs_step, ecs0, extend, in16, plane, planes_then, Geom
+
+-- ---- Markers before the first scan (B.2.1, B.2.4, G.1.1.1)
+
+-- As `segment` (specs/Baseline.antt), but the frame header is SOF2 (progressive, Huffman coding), once;
+-- SOF0 and SOF1 are refused (the baseline decoder reads those).
+abbrev pub psegment : ℕ → List ℕ → ℕ → ℕ → Hdr → Option (Bool × Hdr)
+psegment m b s e w =
+    cond (eqb m 194 && eqb w.frame 0) (Some (false, record w { pos = e; frame = s }))
+        (cond (eqb m 192 || eqb m 193) None (segment m b s e w))
+
+-- As `seg_step`, with `psegment`.
+abbrev pub pseg_step : List ℕ → Hdr → Option (Bool × Hdr)
+pseg_step b w =
+    cond (eqb (byte b w.pos) 255 && leb (w.pos + 2) (length b))
+        (cond (eqb (byte b (w.pos + 1)) 255) (Some (false, record w { pos = w.pos + 1 }))
+            (cond (leb (w.pos + 4) (length b) && leb 2 (be16 b (w.pos + 2)) && leb (w.pos + 2 + be16 b (w.pos + 2)) (length b))
+                (psegment (byte b (w.pos + 1)) b (w.pos + 4) (w.pos + 2 + be16 b (w.pos + 2)) w)
+                None))
+        None
+
+-- SOI, then segments up to the first SOS.
+abbrev pub pheader : List ℕ → Option Hdr
+pheader b = cond (eqb (byte b 0) 255 && eqb (byte b 1) 216) (run (pseg_step b) (length b + 1) hdr0) None
+
+-- ---- Markers between scans (B.2.1, B.6)
+
+-- After a scan: DHT, DRI, APPn and COM as before the first scan, SOS starts the next scan; DQT is
+-- refused (the quantisation tables are those defined before the first scan; the IJG library takes
+-- each component's table when the component first appears in a scan), and so are SOFn and every
+-- other marker `segment` refuses.
+abbrev pub bsegment : ℕ → List ℕ → ℕ → ℕ → Hdr → Option (Bool × Hdr)
+bsegment m b s e w = cond (eqb m 219) None (segment m b s e w)
+
+-- EOI (0xFF 0xD9) ends the image: the walk then ends with pos = 0 (a scan's parameters never start
+-- at byte 0). Fill bytes, and segments, as in `seg_step`.
+abbrev pub bseg_step : List ℕ → Hdr → Option (Bool × Hdr)
+bseg_step b w =
+    cond (eqb (byte b w.pos) 255 && eqb (byte b (w.pos + 1)) 217) (Some (true, record w { pos = 0 }))
+    (cond (eqb (byte b w.pos) 255 && leb (w.pos + 2) (length b))
+        (cond (eqb (byte b (w.pos + 1)) 255) (Some (false, record w { pos = w.pos + 1 }))
+            (cond (leb (w.pos + 4) (length b) && leb 2 (be16 b (w.pos + 2)) && leb (w.pos + 2 + be16 b (w.pos + 2)) (length b))
+                (bsegment (byte b (w.pos + 1)) b (w.pos + 4) (w.pos + 2 + be16 b (w.pos + 2)) w)
+                None))
+        None)
+
+-- ---- The frame (B.2.2)
+
+-- Component i of the frame: sampling factors 1 or 2 (as read here) and its quantisation table
+-- defined before the first scan.
+abbrev pub qcomp_ok : List ℕ → Hdr → ℕ → Bool
+qcomp_ok b w i =
+    (eqb (hs b w.frame i) 1 || eqb (hs b w.frame i) 2) && (eqb (vs b w.frame i) 1 || eqb (vs b w.frame i) 2)
+    && ltb (tq b w.frame i) 4 && not (eqb (get_or w.q (tq b w.frame i) 0) 0)
+
+-- The frame as `frame_ok` (specs/Baseline.antt) wants it, without what it asks of the scan: 8-bit
+-- samples, sides from 1 to 16384, at most `lim` pixels, 1 or 3 components with distinct
+-- identifiers and at most 10 blocks in an MCU.
+abbrev pub pframe_ok : ℕ → List ℕ → Hdr → Bool
+pframe_ok lim b w =
+    not (eqb w.frame 0) && eqb (byte b w.frame) 8
+    && leb 1 (be16 b (w.frame + 1)) && leb (be16 b (w.frame + 1)) 16384
+    && leb 1 (be16 b (w.frame + 3)) && leb (be16 b (w.frame + 3)) 16384
+    && leb (be16 b (w.frame + 3) * be16 b (w.frame + 1)) lim
+    && (eqb (nf b w) 1 || eqb (nf b w) 3)
+    && eqb (be16 b (w.frame - 2)) (8 + 3 * nf b w)
+    && qcomp_ok b w 0
+    && (eqb (nf b w) 1
+        || (qcomp_ok b w 1 && qcomp_ok b w 2
+            && not (eqb (comp_id b w.frame 0) (comp_id b w.frame 1)) && not (eqb (comp_id b w.frame 0) (comp_id b w.frame 2))
+            && not (eqb (comp_id b w.frame 1) (comp_id b w.frame 2))
+            && leb (hs b w.frame 0 * vs b w.frame 0 + hs b w.frame 1 * vs b w.frame 1 + hs b w.frame 2 * vs b w.frame 2) 10))
+
+-- ---- A scan's header (B.2.3, G.1.1.1)
+
+-- The frame component whose identifier is `cid` (3: none).
+abbrev pub which : List ℕ → Frame → ℕ → ℕ → ℕ
+which b fr f cid =
+    cond (eqb (comp_id b f 0) cid) 0
+        (cond (eqb fr.nf 3 && eqb (comp_id b f 1) cid) 1 (cond (eqb fr.nf 3 && eqb (comp_id b f 2) cid) 2 3))
+
+-- A.2.2: component c alone has ceil(X · H_c / Hmax) samples across, so ceil of that / 8 blocks
+-- (likewise down). A scan of one component covers exactly these blocks, row after row.
+abbrev pub cdiv : ℕ → ℕ → ℕ
+cdiv a d = (a + d - 1) / d
+
+abbrev pub comp_w : Frame → ℕ → ℕ
+comp_w fr c = cdiv (cdiv (fr.width * get_or fr.h c 0) fr.hmax) 8
+
+abbrev pub comp_h : Frame → ℕ → ℕ
+comp_h fr c = cdiv (cdiv (fr.height * get_or fr.v c 0) fr.vmax) 8
+
+-- Scan component j's DC table (Td) or AC table (Ta) is defined.
+abbrev pub dc_ok : List ℕ → Hdr → ℕ → Bool
+dc_ok b w j = ltb (td b w.pos j) 4 && not (eqb (get_or w.h (td b w.pos j) 0) 0)
+
+abbrev pub ac_ok : List ℕ → Hdr → ℕ → Bool
+ac_ok b w j = ltb (ta b w.pos j) 4 && not (eqb (get_or w.h (4 + ta b w.pos j) 0) 0)
+
+-- The scan header's parameters at byte w.pos: Ns; Cs, Td/Ta for each scan component; Ss, Se, and
+-- Ah/Al (B.2.3).
+abbrev pub sns : List ℕ → Hdr → ℕ
+sns b w = byte b w.pos
+
+abbrev pub sss : List ℕ → Hdr → ℕ
+sss b w = byte b (w.pos + 1 + 2 * sns b w)
+
+abbrev pub sse : List ℕ → Hdr → ℕ
+sse b w = byte b (w.pos + 2 + 2 * sns b w)
+
+abbrev pub sah : List ℕ → Hdr → ℕ
+sah b w = byte b (w.pos + 3 + 2 * sns b w) / 16
+
+abbrev pub sal : List ℕ → Hdr → ℕ
+sal b w = byte b (w.pos + 3 + 2 * sns b w) % 16
+
+-- What every scan must be (G.1.1.1.1): Ns = 1, or (here) every component of the frame; the header's
+-- length 6 + 2 Ns; a DC scan has Ss = Se = 0, an AC scan 1 ≤ Ss ≤ Se ≤ 63 and one component;
+-- Al ≤ 13; a refinement scan (Ah ≠ 0) has Al = Ah - 1 (as the IJG library requires).
+abbrev pub scan_hdr_ok : List ℕ → Frame → Hdr → Bool
+scan_hdr_ok b fr w =
+    (eqb (sns b w) 1 || eqb (sns b w) fr.nf) && eqb (be16 b (w.pos - 2)) (6 + 2 * sns b w)
+    && ((eqb (sss b w) 0 && eqb (sse b w) 0)
+        || (leb 1 (sss b w) && leb (sss b w) (sse b w) && leb (sse b w) 63 && eqb (sns b w) 1))
+    && leb (sal b w) 13 && (eqb (sah b w) 0 || eqb (sah b w) (sal b w + 1))
+
+-- A scan as decoded (the code's struct `Scan`): its components (ns = 1: component c alone; ns = 3:
+-- all three, interleaved, in the frame's order); Ss, Se, Ah, Al; where the tables it uses start (DC
+-- by frame component, AC); the restart interval in force (DRI); and its blocks: `count` of them,
+-- `upm` to an MCU, and for one component `cw` across (1, unused, for three).
+abbrev pub scan1 : List ℕ → Frame → Hdr → ℕ → Scan
+scan1 b fr w c =
+    record { ns = 1; c = c; ss = sss b w; se = sse b w; ah = sah b w; al = sal b w;
+             dc = set [ 0, 0, 0 ] c (get_or w.h (td b w.pos 0) 0); ac = get_or w.h (4 + ta b w.pos 0) 0; ri = w.ri;
+             cw = comp_w fr c; count = comp_w fr c * comp_h fr c; upm = 1 }
+
+abbrev pub scan3 : List ℕ → Frame → Hdr → Scan
+scan3 b fr w =
+    record { ns = 3; c = 0; ss = sss b w; se = sse b w; ah = sah b w; al = sal b w;
+             dc = [ get_or w.h (td b w.pos 0) 0, get_or w.h (td b w.pos 1) 0, get_or w.h (td b w.pos 2) 0 ]; ac = 0;
+             ri = w.ri; cw = 1; count = blocks fr; upm = fr.bpm }
+
+-- One component: its identifier names a component of the frame; a DC first scan needs its DC
+-- table, an AC scan its AC table (a DC refinement reads no Huffman code). Every component: the
+-- identifiers in the frame's order, and a DC first scan needs every DC table.
+abbrev pub scan_of : List ℕ → Frame → Hdr → Option Scan
+scan_of b fr w =
+    cond (scan_hdr_ok b fr w)
+        (cond (eqb (sns b w) 1)
+            (cond (ltb (which b fr w.frame (byte b (w.pos + 1))) 3
+                   && (not (eqb (sss b w) 0) || not (eqb (sah b w) 0) || dc_ok b w 0)
+                   && (eqb (sss b w) 0 || ac_ok b w 0))
+                (Some (scan1 b fr w (which b fr w.frame (byte b (w.pos + 1))))) None)
+            (cond (eqb (byte b (w.pos + 1)) (comp_id b w.frame 0) && eqb (byte b (w.pos + 3)) (comp_id b w.frame 1)
+                   && eqb (byte b (w.pos + 5)) (comp_id b w.frame 2)
+                   && (not (eqb (sah b w) 0) || (dc_ok b w 0 && dc_ok b w 1 && dc_ok b w 2)))
+                (Some (scan3 b fr w)) None))
+        None
+
+-- Restart intervals (B.2.4.4): Ri MCUs each.
+abbrev pub sintervals : Scan → ℕ
+sintervals sc = cond (eqb sc.ri 0) 1 (cdiv (sc.count / sc.upm) sc.ri)
+
+-- ---- Decoding a scan's blocks (G.1.2)
+
+-- Block n of the scan is of frame component `scomp` and is kept as block `sindex` of the frame (the
+-- order of a baseline scan: MCU after MCU, specs/Baseline.antt), so that the coefficients of every
+-- scan accumulate in one list, 64 to a block in zig-zag order. Its restart interval is
+-- (n / upm) / Ri.
+abbrev pub scomp : Frame → Scan → ℕ → ℕ
+scomp fr sc n = cond (eqb sc.ns 1) sc.c (comp_of fr (n % fr.bpm))
+
+abbrev pub sindex : Frame → Scan → ℕ → ℕ
+sindex fr sc n = cond (eqb sc.ns 1) (bindex fr sc.c (n % sc.cw) (n / sc.cw)) n
+
+abbrev pub pinterval : Scan → ℕ → ℕ
+pinterval sc n = cond (eqb sc.ri 0) 0 (n / sc.upm / sc.ri)
+
+-- The decoding state (the code's struct `Pdec`): the next block, the bit position, each
+-- component's DC prediction, the end-of-band run (EOBRUN, G.1.2.2), and every coefficient.
+abbrev pub pdec0 : List ℤ → Pdec
+pdec0 cs = record { n = 0; pos = 0; preds = [ pos 0, pos 0, pos 0 ]; eob = 0; coefs = cs }
+
+abbrev pub then_pdec : Option Pdec → Option (Bool × Pdec)
+then_pdec None = None
+then_pdec (Some st) = Some (false, st)
+
+-- 2^Al as a signed number, and a coefficient's sign as a number.
+abbrev pub p1 : Scan → ℤ
+p1 sc = pos (2 ^ sc.al)
+
+-- G.1.2.1: a DC first scan codes the DC difference as a baseline scan does (T = DECODE, T ≤ 11,
+-- EXTEND(RECEIVE(T), T), added to the component's prediction), and the coefficient is the new
+-- prediction times 2^Al (the point transform, G.1.2.1). Both must fit in 16 bits.
+abbrev pub dcf_then : List ℕ → Scan → ℕ → ℕ → ℕ → Pdec → Option (ℕ × ℕ) → Option Pdec
+dcf_then d sc e c i st None = None
+dcf_then d sc e c i st (Some r) =
+    cond (leb r.0 11 && has e r.1 r.0 && in16 (get_or st.preds c (pos 0) +ℤ extend (bits d r.1 r.0) r.0)
+          && in16 ((get_or st.preds c (pos 0) +ℤ extend (bits d r.1 r.0) r.0) *ℤ p1 sc))
+        (Some (record st { n = st.n + 1; pos = r.1 + r.0;
+                           preds = set st.preds c (get_or st.preds c (pos 0) +ℤ extend (bits d r.1 r.0) r.0);
+                           coefs = set st.coefs i ((get_or st.preds c (pos 0) +ℤ extend (bits d r.1 r.0) r.0) *ℤ p1 sc) }))
+        None
+
+abbrev pub dc_first : List ℕ → Scan → List ℕ → ℕ → ℕ → ℕ → Pdec → Option Pdec
+dc_first b sc d e c i st = dcf_then d sc e c i st (hdecode b (get_or sc.dc c 0) d e st.pos)
+
+-- G.1.2.1: a DC refinement scan has one bit for each block, uncoded; 1 adds 2^Al to the DC
+-- coefficient. (The IJG library ORs the bit in; the two agree whenever bit Al of the coefficient
+-- is 0, which in a well-formed file, after first and refinement scans with Al one less each time,
+-- it always is.) The result must fit in 16 bits.
+abbrev pub dc_refine : List ℕ → Scan → ℕ → ℕ → Pdec → Option Pdec
+dc_refine d sc e i st =
+    cond (has e st.pos 1
+          && in16 (cond (eqb (bit d st.pos) 1) (get_or st.coefs i (pos 0) +ℤ p1 sc) (get_or st.coefs i (pos 0))))
+        (Some (record st { n = st.n + 1; pos = st.pos + 1;
+                           coefs = set st.coefs i (cond (eqb (bit d st.pos) 1) (get_or st.coefs i (pos 0) +ℤ p1 sc)
+                                                       (get_or st.coefs i (pos 0))) }))
+        None
+
+-- G.1.2.2, Figure G.3 (Decode_AC_coefficients for a first scan): the coefficients from index Ss to
+-- Se of one block (the code's struct `Pac`: the next index k, the bit position, the EOB run it
+-- ends with, every coefficient; the block's are from index base). RS = RRRR SSSS: SSSS ≠ 0 skips
+-- RRRR zeros and the next coefficient is EXTEND(RECEIVE(SSSS), SSSS) · 2^Al (SSSS ≤ 10, index ≤ Se,
+-- 16 bits, as in a baseline scan); ZRL (RRRR = 15, SSSS = 0) skips sixteen zeros (not past Se);
+-- EOBr (RRRR < 15, SSSS = 0) ends the band of this block and of the next EOBRUN - 1, where
+-- EOBRUN = 2^RRRR + RECEIVE(RRRR) (G.1.2.2, Table G.1).
+abbrev pub pac : ℕ → ℕ → ℕ → List ℤ → Pac
+pac k p eob cs = record { k = k; pos = p; eob = eob; coefs = cs }
+
+abbrev pub acf_rs : List ℕ → ℕ → Scan → ℕ → Pac → Option (ℕ × ℕ) → Option (Bool × Pac)
+acf_rs d e sc base s None = None
+acf_rs d e sc base s (Some r) =
+    cond (eqb (r.0 % 16) 0)
+        (cond (eqb (r.0 / 16) 15)
+            (cond (leb (s.k + 16) (sc.se + 1)) (Some (false, pac (s.k + 16) r.1 s.eob s.coefs)) None)
+            (cond (has e r.1 (r.0 / 16))
+                (Some (true, pac s.k (r.1 + r.0 / 16) (2 ^ (r.0 / 16) + bits d r.1 (r.0 / 16) - 1) s.coefs))
+                None))
+        (cond (leb (s.k + r.0 / 16) sc.se && leb (r.0 % 16) 10 && has e r.1 (r.0 % 16)
+               && in16 (extend (bits d r.1 (r.0 % 16)) (r.0 % 16) *ℤ p1 sc))
+            (Some (false, pac (s.k + r.0 / 16 + 1) (r.1 + r.0 % 16) s.eob
+                (set s.coefs (base + s.k + r.0 / 16) (extend (bits d r.1 (r.0 % 16)) (r.0 % 16) *ℤ p1 sc))))
+            None)
+
+abbrev pub acf_step : List ℕ → List ℕ → ℕ → Scan → ℕ → Pac → Option (Bool × Pac)
+acf_step b d e sc base s = cond (ltb sc.se s.k) (Some (true, s)) (acf_rs d e sc base s (hdecode b sc.ac d e s.pos))
+
+abbrev pub acf_done : Pdec → Option Pac → Option Pdec
+acf_done st None = None
+acf_done st (Some a) = Some (record st { n = st.n + 1; pos = a.pos; eob = a.eob; coefs = a.coefs })
+
+-- A block of an AC first scan: inside an EOB run it is skipped (the run is one shorter); otherwise
+-- its band is decoded.
+abbrev pub ac_first : List ℕ → Scan → List ℕ → ℕ → ℕ → Pdec → Option Pdec
+ac_first b sc d e base st =
+    cond (ltb 0 st.eob) (Some (record st { n = st.n + 1; eob = st.eob - 1 }))
+        (acf_done st (run (acf_step b d e sc base) 65 (pac sc.ss st.pos 0 st.coefs)))
+
+-- G.1.2.3: an AC refinement scan. Every coefficient of the band that is already nonzero gets one
+-- correction bit, read when the decoding passes it; 1 makes it 2^Al larger in magnitude. (The IJG
+-- library adds only when bit Al of the coefficient is 0, which in a well-formed file it always is.)
+-- The result must fit in 16 bits.
+abbrev pub corrected : ℤ → ℤ → ℤ
+corrected v q = cond (ltb_ℤ (pos 0) v) (v +ℤ q) (v -ℤ q)
+
+abbrev pub nonzero : ℤ → Bool
+nonzero v = ltb_ℤ v (pos 0) || ltb_ℤ (pos 0) v
+
+abbrev pub fixed : List ℕ → ℕ → ℤ → ℤ → ℤ
+fixed d p v q = cond (eqb (bit d p) 1) (corrected v q) v
+
+-- The state of a block of a refinement scan (the code's struct `Rf`): the next index k, the bit
+-- position, the EOB run, and `mode`: 0, the next RS is due; 1, `zeros` zero coefficients are still to
+-- be passed (the nonzero ones passed get their correction bits), then the next zero coefficient
+-- becomes `val`; 2, an end of band was read (or the block is inside an EOB run): the rest of the
+-- band has only correction bits, and the EOB run is one shorter after it. As in the IJG library's
+-- decode_mcu_AC_refine (jdphuff.c): RS with SSSS = 1 is a new coefficient ±2^Al after RRRR zeros
+-- (its sign is the next bit: 1 is positive); ZRL passes sixteen zeros; EOBr starts an EOB run of
+-- 2^RRRR + RECEIVE(RRRR) blocks, this one included. Any other SSSS is refused, and so is a new
+-- coefficient with no zero left for it in the band.
+abbrev pub rf : ℕ → ℕ → ℕ → ℕ → ℤ → ℕ → List ℤ → Rf
+rf k p eob r v m cs = record { k = k; pos = p; eob = eob; zeros = r; val = v; mode = m; coefs = cs }
+
+abbrev pub acr_rs : List ℕ → ℕ → Scan → Rf → Option (ℕ × ℕ) → Option (Bool × Rf)
+acr_rs d e sc s None = None
+acr_rs d e sc s (Some r) =
+    cond (eqb (r.0 % 16) 0)
+        (cond (eqb (r.0 / 16) 15) (Some (false, rf s.k r.1 s.eob 15 (pos 0) 1 s.coefs))
+            (cond (has e r.1 (r.0 / 16))
+                (Some (false, rf s.k (r.1 + r.0 / 16) (2 ^ (r.0 / 16) + bits d r.1 (r.0 / 16)) s.zeros s.val 2 s.coefs))
+                None))
+        (cond (eqb (r.0 % 16) 1 && has e r.1 1)
+            (Some (false, rf s.k (r.1 + 1) s.eob (r.0 / 16) (cond (eqb (bit d r.1) 1) (p1 sc) (neg_ℤ (p1 sc))) 1 s.coefs))
+            None)
+
+-- Passing coefficient base + k of the band: a nonzero one takes its correction bit; a zero one is
+-- counted (mode 1: the last one counted becomes `val`; mode 2: nothing).
+abbrev pub acr_pass : List ℕ → ℕ → Scan → ℕ → Rf → Option (Bool × Rf)
+acr_pass d e sc base s =
+    cond (nonzero (get_or s.coefs (base + s.k) (pos 0)))
+        (cond (has e s.pos 1 && in16 (fixed d s.pos (get_or s.coefs (base + s.k) (pos 0)) (p1 sc)))
+            (Some (false, record s { k = s.k + 1; pos = s.pos + 1;
+                                     coefs = set s.coefs (base + s.k) (fixed d s.pos (get_or s.coefs (base + s.k) (pos 0)) (p1 sc)) }))
+            None)
+        (cond (eqb s.mode 1)
+            (cond (eqb s.zeros 0) (Some (false, record s { k = s.k + 1; mode = 0; coefs = set s.coefs (base + s.k) s.val }))
+                (Some (false, record s { k = s.k + 1; zeros = s.zeros - 1 })))
+            (Some (false, record s { k = s.k + 1 })))
+
+abbrev pub acr_step : List ℕ → List ℕ → ℕ → Scan → ℕ → Rf → Option (Bool × Rf)
+acr_step b d e sc base s =
+    cond (eqb s.mode 0)
+        (cond (ltb sc.se s.k) (Some (true, s)) (acr_rs d e sc s (hdecode b sc.ac d e s.pos)))
+        (cond (ltb sc.se s.k)
+            (cond (eqb s.mode 1) (cond (nonzero s.val) None (Some (true, s))) (Some (true, record s { eob = s.eob - 1 })))
+            (acr_pass d e sc base s))
+
+abbrev pub acr_done : Pdec → Option Rf → Option Pdec
+acr_done st None = None
+acr_done st (Some a) = Some (record st { n = st.n + 1; pos = a.pos; eob = a.eob; coefs = a.coefs })
+
+-- Each step passes a coefficient or reads an RS that is followed by one, so 200 steps are more
+-- than a block of 64 coefficients needs.
+abbrev pub ac_refine : List ℕ → Scan → List ℕ → ℕ → ℕ → Pdec → Option Pdec
+ac_refine b sc d e base st =
+    acr_done st (run (acr_step b d e sc base) 200
+        (rf sc.ss st.pos st.eob 0 (pos 0) (cond (ltb 0 st.eob) 2 0) st.coefs))
+
+-- One block, its data before bit e: by the kind of scan.
+abbrev pub pblock : List ℕ → Frame → Scan → List ℕ → ℕ → Pdec → Option Pdec
+pblock b fr sc d e st =
+    cond (eqb sc.ss 0)
+        (cond (eqb sc.ah 0) (dc_first b sc d e (scomp fr sc st.n) (64 * sindex fr sc st.n) st)
+            (dc_refine d sc e (64 * sindex fr sc st.n) st))
+        (cond (eqb sc.ah 0) (ac_first b sc d e (64 * sindex fr sc st.n) st)
+            (ac_refine b sc d e (64 * sindex fr sc st.n) st))
+
+-- F.2.1.3.1, E.2.4, G.1.2.2: at the start of each restart interval decoding starts at the
+-- interval's first byte with every prediction 0 and no EOB run.
+abbrev pub prestart : Scan → List ℕ → Pdec → Pdec
+prestart sc cuts st =
+    cond (eqb (st.n % sc.upm) 0 && ltb 0 sc.ri && eqb (st.n / sc.upm % sc.ri) 0)
+        (record st { pos = 8 * get_or cuts (pinterval sc st.n) 0; preds = [ pos 0, pos 0, pos 0 ]; eob = 0 })
+        st
+
+abbrev pub pblk_step : List ℕ → Frame → Scan → List ℕ → List ℕ → Pdec → Option (Bool × Pdec)
+pblk_step b fr sc d cuts st =
+    cond (eqb st.n sc.count) (Some (true, st))
+        (then_pdec (pblock b fr sc d (8 * get_or cuts (pinterval sc st.n + 1) 0) (prestart sc cuts st)))
+
+-- ---- Scan after scan
+
+-- The state between scans (the code's struct `Scans`): the walk over the segments (at the next
+-- scan's parameters, or pos = 0 after EOI) and every coefficient so far.
+abbrev pub scans : Hdr → List ℤ → Scans
+scans w cs = record { hdr = w; coefs = cs }
+
+abbrev pub then_scans : List ℤ → Option Hdr → Option (Bool × Scans)
+then_scans cs None = None
+then_scans cs (Some w) = Some (false, scans w cs)
+
+-- After the blocks, the segments up to the next SOS or EOI, from the marker that ended the data.
+abbrev pub after_blocks : List ℕ → Hdr → Ecs → Option Pdec → Option (Bool × Scans)
+after_blocks b w x None = None
+after_blocks b w x (Some st) = then_scans st.coefs (run (bseg_step b) (length b + 1) (record w { pos = x.pos }))
+
+-- The scan's data (as a baseline scan's, B.1.1.5, E.1.4) must have exactly the intervals its MCUs
+-- need; its blocks are decoded over the coefficients so far.
+abbrev pub from_pecs : List ℕ → Frame → Hdr → Scan → List ℤ → Option Ecs → Option (Bool × Scans)
+from_pecs b fr w sc cs None = None
+from_pecs b fr w sc cs (Some x) =
+    cond (eqb (length x.cuts) (sintervals sc + 1))
+        (after_blocks b w x (run (pblk_step b fr sc x.bytes x.cuts) (sc.count + 1) (pdec0 cs)))
+        None
+
+abbrev pub from_scan : List ℕ → Frame → Hdr → List ℤ → Option Scan → Option (Bool × Scans)
+from_scan b fr w cs None = None
+from_scan b fr w cs (Some sc) = from_pecs b fr w sc cs (run (ecs_step b) (length b + 1) (ecs0 (w.pos + 4 + 2 * sc.ns)))
+
+abbrev pub scan_step : List ℕ → Frame → Scans → Option (Bool × Scans)
+scan_step b fr st = cond (eqb st.hdr.pos 0) (Some (true, st)) (from_scan b fr st.hdr st.coefs (scan_of b fr st.hdr))
+
+-- ---- The whole file
+
+abbrev pub from_scans : List ℕ → Frame → Option Scans → Option Image
+from_scans b fr None = None
+from_scans b fr (Some st) = Some (planes_then b fr st.coefs (plane b fr st.coefs 0))
+
+-- The frame's geometry is `frame_of`'s (its table fields, read from the first scan's header, are
+-- not used here); every coefficient starts at 0; the scans run up to EOI; then the samples and
+-- pixels are those of specs/Baseline.antt.
+abbrev pub pfrom_header : ℕ → List ℕ → Option Hdr → Option Image
+pfrom_header lim b None = None
+pfrom_header lim b (Some w) =
+    cond (pframe_ok lim b w)
+        (from_scans b (frame_of b w)
+            (run (scan_step b (frame_of b w)) (length b + 1) (scans w (replicate (64 * blocks (frame_of b w)) (pos 0)))))
+        None
+
+-- The image of progressive JPEG file b, if it is well formed, of the kind decoded here, and of at
+-- most lim pixels.
+abbrev pub progressive : ℕ → List ℕ → Option Image
+progressive lim b = pfrom_header lim b (pheader b)
