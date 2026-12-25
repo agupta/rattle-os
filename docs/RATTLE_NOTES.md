@@ -1413,3 +1413,27 @@ From `image` on the display:
 - To measure machine stack per unit of a depth budget: fetch the Linux binary (`tools/rbuild
   fetch`), and run it under `ulimit -s N` for decreasing N until it crashes instead of reporting
   the budget.
+- (float) **Number theory by "mirror, then theorem"**: let each code function ensure `result ≡
+  specs.X_algo …` (an `Algo.antt` mirror of the computation, proved by the default tactic), and
+  prove `X_algo ≡ X` as a plain AnTT theorem; answer the public function's goal by hand,
+  `known.X_bits.ensures.value ∙ X-ok …`. Putting such a theorem into `default_tactic` slowed
+  `grind` enough to break unrelated automatic goals.
+- (float) `x << d` on `u128` comes back as `x * 2 ^ d % 2^128` and its goals are hard; a helper
+  `pow2(d)` with `ensures { result ≡ 2 ^ d }` and `x * pow2(d)` gives plain products.
+- (float) `grind` proves ring identities at variables (`(2r+1)*(2r+1) ≡ 4*(r*r) + 4*r + 1`,
+  `(n*D)*(n*D) ≡ (n*n)*(D*D)`); `omega` does not. State them as small lemmas, then hand them
+  to `omega`.
+- (float) A pattern-matching spec (`root zero n = 0; root (suc k) n = …`) computes in other
+  modules only as `unfoldable pub` plus `unfolding root` under the lemma's signature;
+  `root-suc : root (suc k) n ≡ … = refl` then rewrites a step. `pow-suc` is about `n ^ suc m`:
+  for `2 ^ (j + 1)` go through `ap (λ x. 2 ^ x) (j + 1 ≡ suc j)`.
+- (float) An implicit argument is given by name: `mod-lt x {m = d} pd`, `sq-le {a = t} {b = u}`;
+  `{t}` alone is read as a universe level.
+- (float) `rsa::BigUint` is a usable verified bignum from another crate (`add`, `sub`, `mul`,
+  `lt`, `eq`, `mod_mul`, `mod_pow`, each `≡` the ℕ operation); the only constructor is
+  `from_be_bytes`, so build small values from a 16-byte vector.
+- (float) For a `#![total]` function that needs no contract, simple guards (`if x < CAP { x += 1
+  }`, clamping before a cast) make every overflow goal local, and while loops then need only
+  `λ now. ⊤` invariants and a measure; `for &c in slice` loops needed no given at all.
+- (float) Each test function seems to get about 120 s in `rattle_test` whatever the target's
+  `size`; split a long random sweep across several test functions.
