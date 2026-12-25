@@ -22,7 +22,9 @@ from Rattle.fetch.types use Pending
 from Rattle.wire.specs.Response use start, feed, finish, parse_http, step, complete
 from Rattle.fetch.specs.Machine use
     react, prepare, begin, conclude, conclude_with, redirect_to, shut, location, on_status, on_data, MAX_HOPS,
-    react_fail, OPENING, RECEIVING, OVER, done, done_status, status_of, is_redirect, after_feed, holds, incoming
+    react_fail, OPENING, RECEIVING, OVER, done, done_status, status_of, is_redirect, after_feed, holds, incoming,
+    request, keeps_method, may_follow, refusal, post_word, post_headers, get_word, request_headers
+from Rattle.wire.specs.Request use write_request, write_request_body
 from Rattle.fetch.types use Status, Transport, Plain, Tls
 from Rattle.wire.specs.Coding use content_coding
 from Rattle.fetch.specs.Decode use decode_body
@@ -32,10 +34,40 @@ from Rattle.net.specs.Lemmas.Shapes use bool-cases
 from Rattle.stack.specs.Table use state_code
 from Rattle.fetch.specs.Props use
     Inputs, Fed, Opens, Answer, Ticked, QueryKept, StatusOk, HoldsUrl, Got, conn, data_for, IsUp, IsDataOn, Keeps,
-    Finished, Decoded, DecodedFrom
+    Finished, Decoded, DecodedFrom, sent_request, sent_headers, Posting
+from Rattle.fetch.types use PostRedirect, TooManyRedirects
 from Rattle.net.specs.Lemmas.Same use same-eq
 
 -- ---- Pieces
+
+-- The request the machine writes is the one `Props` writes out (wave 17).
+pub request-sent : (f : Fetch) → request f ≡ sent_request f
+unfolding request sent_request
+request-sent f = refl
+
+pub request-is : (f : Fetch) → request f ≡ cond f.post (write_request_body post_word f.host f.path (post_headers (length f.body)) f.body)
+      (write_request get_word f.host f.path request_headers)
+unfolding request
+request-is f = refl
+
+pub may-follow-is : (f : Fetch) (r : HttpResponse) → may_follow f r ≡ (ltb f.hops MAX_HOPS && not (f.post && keeps_method r.status))
+unfolding may_follow
+may-follow-is f r = refl
+
+pub refusal-is : (f : Fetch) (r : HttpResponse) → refusal f r ≡ cond (f.post && keeps_method r.status) PostRedirect TooManyRedirects
+unfolding refusal
+refusal-is f r = refl
+
+pub sent-prepare : (f : Fetch) → sent_request (prepare f) ≡ sent_request f
+unfolding sent_request
+sent-prepare f = refl
+
+-- For a GET (every fetch `new` makes), the request is `write_request "GET" host path
+-- sent_headers`, the statement of `InputOk` before wave 17.
+pub sent-get : (f : Fetch) → f.post ≡ false → sent_request f ≡ write_request [ 71, 69, 84 ] f.host f.path sent_headers
+unfolding sent_request
+sent-get f e = rw e refl
+
 
 pub status-ticks : (f : Fetch) (j c : ℕ) → (on_status f j c).ticks ≡ f.ticks
 status-ticks f j c = grind_qf steps 12800000
@@ -45,8 +77,8 @@ begin-url f = grind_qf
 
 pub redirect-url : (f : Fetch) (loc : Option (List ℕ)) (r : HttpResponse) → HoldsUrl f → HoldsUrl (redirect_to f loc r)
 redirect-url f None r h = grind_qf
-redirect-url f (Some l) r h = elim (bool-cases (ltb f.hops MAX_HOPS)) [
-  | inl e ↦ rw e (begin-url (record (shut f) { hops = f.hops + 1; url = l }))
+redirect-url f (Some l) r h = elim (bool-cases (may_follow f r)) [
+  | inl e ↦ rw e (begin-url (record (shut f) { hops = f.hops + 1; url = l; post = false; body = [] }))
   | inr e ↦ rw e (grind_qf)
 ]
 
@@ -98,8 +130,8 @@ done-answer f q r lq d = status-of-answer q r (decode_body f.params.cap (content
 pub redirect-answer : (f : Fetch) (loc : Option (List ℕ)) (q r : HttpResponse) → f.status ≡ Pending
     → length q.body ≤ f.params.cap → (redirect_to f loc q).status ≡ Done r → DecodedFrom q r f.params.cap
 redirect-answer f None q r p lq d = done-answer f q r lq d
-redirect-answer f (Some l) q r p lq d = elim (bool-cases (ltb f.hops MAX_HOPS)) [
-  | inl e ↦ absurd (begin-no-response (record (shut f) { hops = f.hops + 1; url = l }) r p (rw e at d))
+redirect-answer f (Some l) q r p lq d = elim (bool-cases (may_follow f q)) [
+  | inl e ↦ absurd (begin-no-response (record (shut f) { hops = f.hops + 1; url = l; post = false; body = [] }) r p (rw e at d))
   | inr e ↦ absurd (grind_qf (e, d))
 ]
 
@@ -190,6 +222,15 @@ machine-kept f (Out (Data j b)) = grind_qf
 machine-kept f (Out (Told j s)) = grind_qf
 machine-kept f (Out (Udp a b c d)) = grind_qf
 
+pub machine-posting : (f : Fetch) (ev : Event) → Posting f (react f ev)
+machine-posting f Start = grind_qf
+machine-posting f Tick = grind_qf
+machine-posting f (Out (Opened k)) = grind_qf
+machine-posting f (Out Full) = grind_qf
+machine-posting f (Out (Data j b)) = grind_qf
+machine-posting f (Out (Told j s)) = grind_qf
+machine-posting f (Out (Udp a b c d)) = grind_qf
+
 pub machine-fed : (f : Fetch) (ev : Event) → Fed f ev (react f ev)
 machine-fed f ev = grind_qf
 
@@ -199,7 +240,7 @@ machine-inputs f Tick = grind_qf
 machine-inputs f (Out (Opened k)) = grind_qf
 machine-inputs f (Out Full) = grind_qf
 machine-inputs f (Out (Data j b)) = grind_qf
-machine-inputs f (Out (Told j s)) = grind_qf
+machine-inputs f (Out (Told j s)) = grind_qf (request-sent (prepare f), sent-prepare f)
 machine-inputs f (Out (Udp a b c d)) = grind (same-eq)
 
 pub machine-opens : (f : Fetch) (ev : Event) → Opens f ev (react f ev)
@@ -353,8 +394,8 @@ begin-not-done f r p d = grind_qf
 pub redirect-keeps : (f : Fetch) (loc : Option (List ℕ)) (r q : HttpResponse) → f.status ≡ Pending
     → (redirect_to f loc q).status ≡ Done r → Keeps f (redirect_to f loc q)
 redirect-keeps f None r q p d = grind_qf
-redirect-keeps f (Some l) r q p d = elim (bool-cases (ltb f.hops MAX_HOPS)) [
-  | inl e ↦ absurd (begin-not-done (record (shut f) { hops = f.hops + 1; url = l }) r p (rw e at d))
+redirect-keeps f (Some l) r q p d = elim (bool-cases (may_follow f q)) [
+  | inl e ↦ absurd (begin-not-done (record (shut f) { hops = f.hops + 1; url = l; post = false; body = [] }) r p (rw e at d))
   | inr e ↦ absurd (grind_qf (e, d))
 ]
 

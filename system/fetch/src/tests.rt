@@ -92,6 +92,7 @@ pub(crate) fn error_kind(s: &Status) -> u8 {
             Error::Timeout => 12,
             Error::TlsFailed(_) => 13,
             Error::BadEncoding => 14,
+            Error::PostRedirect => 15,
         },
         _ => 0,
     }
@@ -189,6 +190,68 @@ fn literal_request_and_response() {
     act(&mut f, Event::Tick);
     assert!(status_kind(&f.status) == 3);
     assert!(f.todo.len() == 0);
+}
+
+/// A POST fetch of `url` with `body`, told it holds slot 3 and is established.
+#[partial]
+fn established_post(url: &[u8], body: &[u8]) -> Fetch {
+    let mut f = Fetch::new_post(url, params(), body);
+    act(&mut f, Event::Start);
+    act(&mut f, Event::Out(Output::Opened(3)));
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    f
+}
+
+#[test]
+#[partial]
+fn post_request_and_redirects() {
+    let mut f = established_post(b"http://10.0.2.2:8090/echo", b"q=a+b%26c&n=1");
+    assert!(f.phase == 4);
+    match nth(&f, 0) {
+        Some(Input::Write(k, r)) => {
+            assert!(*k == 3);
+            assert!(same(r, b"POST /echo HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 13\r\n\r\nq=a+b%26c&n=1"));
+        }
+        _ => assert!(false),
+    }
+    // A 303 after a POST is followed as a GET without the body.
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 303 See Other\r\nLocation: http://10.0.2.2/done\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(status_kind(&f.status) == 0);
+    assert!(!f.post);
+    assert!(f.body.len() == 0);
+    act(&mut f, Event::Out(Output::Opened(4)));
+    act(&mut f, Event::Out(Output::Status(4, State::Established)));
+    match nth(&f, 0) {
+        Some(Input::Write(k, r)) => {
+            assert!(*k == 4);
+            assert!(same(r, b"GET /done HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"));
+        }
+        _ => assert!(false),
+    }
+    // A 302 too.
+    let mut g = established_post(b"http://10.0.2.2/f", b"a=1");
+    act(&mut g, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 302 Found\r\nLocation: http://10.0.2.2/g\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(status_kind(&g.status) == 0);
+    assert!(!g.post);
+    // A 307 or 308 after a POST is refused, with a Shutdown, never re-sent.
+    let mut h = established_post(b"http://10.0.2.2/f", b"a=1");
+    act(&mut h, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://10.0.2.2/g\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(error_kind(&h.status) == 15);
+    assert!(same(&kinds(&h), &[3]));
+    let mut i = established_post(b"http://10.0.2.2/f", b"a=1");
+    act(&mut i, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 308 Permanent Redirect\r\nLocation: http://10.0.2.2/g\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(error_kind(&i.status) == 15);
+    // After a GET, a 307 is followed as before.
+    let mut j = established(b"http://10.0.2.2/f", params());
+    act(&mut j, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://10.0.2.2/g\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(status_kind(&j.status) == 0);
+    assert!(j.hops == 1);
+    // An empty POST body says Content-Length: 0.
+    let e = established_post(b"http://10.0.2.2/f", b"");
+    match nth(&e, 0) {
+        Some(Input::Write(_, r)) => assert!(same(r, b"POST /f HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 0\r\n\r\n")),
+        _ => assert!(false),
+    }
 }
 
 #[test]
