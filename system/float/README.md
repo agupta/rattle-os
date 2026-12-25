@@ -37,11 +37,20 @@ pub fn from_i64(n: i64) -> F64;  pub fn from_u64(n: u64) -> F64;
 pub fn parse(s: &[u8]) -> F64;      // StringToNumber of UTF-8 text
 pub fn print(x: F64) -> Vec<u8>;    // Number::toString, ASCII; ≡ specs.print_text x.bits
 pub fn fixed(x: F64, f: u64) -> Vec<u8>;  // Number.prototype.toFixed(f), f ≤ 100; tested only
+
+// The elementary functions (src/transc.rt), ECMAScript's Math semantics, special cases exact;
+// total, results tested only (within one ulp of node, see "Only tested"):
+pub fn pow(x: F64, y: F64) -> F64;  // Number::exponentiate (`**`, Math.pow): 1 ** NaN is NaN
+pub fn exp(a: F64) -> F64;  pub fn log(a: F64) -> F64;  pub fn log2(a: F64) -> F64;
+pub fn log10(a: F64) -> F64;  pub fn cbrt(a: F64) -> F64;
+pub fn sin(a: F64) -> F64;  pub fn cos(a: F64) -> F64;  pub fn tan(a: F64) -> F64;
+pub fn atan(a: F64) -> F64;  pub fn atan2(y: F64, x: F64) -> F64;
+pub fn hypot(args: &[F64]) -> F64;  // any ±Infinity gives +Infinity, else any NaN gives NaN
 ```
 
 For a JavaScript engine: `sub` is `add(a, neg(b))`; `a > b` is `lt(b, a)`; `!=` is `!eq`;
 `a == b` on Numbers is `eq` (NaN unequal to itself, +0 equal to -0); `Object.is`-style identity
-is bit equality except NaN; Math.min/max and `**` are not here.
+is bit equality except NaN; Math.min/max are not here.
 
 ## The specification (`specs/Ieee.antt`)
 
@@ -149,7 +158,25 @@ absorbs (an equivalent mutant).
   by `gen/node_check.py`): a 33-operand directed table for each binary operation (all pairs) and
   48 operands for the unary ones, plus FNV checksums of 200000 random pairs per operation.
 
+- The elementary functions (`src/transc.rt`): proved total only (every operation wrapping or
+  guarded, every loop a bounded `for`). Each special case of ECMAScript's tables (NaN, ±0,
+  ±Infinity, negative bases, `(-1) ** ±Infinity`, `atan2`'s sixteen signed-zero/infinity cases,
+  `hypot`'s Infinity-beats-NaN) is handled before any arithmetic. The rest is computed in fixed
+  point with 120 fractional bits (log by 2·atanh, exp by its series after k·ln 2, pow as
+  exp(y·log|x|), cbrt as exp(log|x|/3), hypot as max · exp(log Σ(xᵢ/max)² / 2), sin/cos/tan after
+  Payne–Hanek reduction with 1280 bits of 2/π, atan after 1/x and π/6 reductions), then rounded
+  once by `pack`. Tests (`src/transc_tests.rt`, 5549 vectors from `gen/transc_vectors.js` under
+  node): every result within one ulp of node's; 252 differ by one ulp (4.5%). `gen/transc_model.py`
+  (the same steps in Python) shows where: on hypot, all 93 differences are pairs where node's
+  value is not the correctly rounded one and ours is; V8's `pow` is not correctly rounded either
+  (`10 ** -5` is 0.000009999999999999999 there, 0.00001 here). Exact cases come out exact
+  (`2 ** 10`, `log2(8)`, `log10(1000)`, `cbrt(27)`, `hypot(3, 4)`).
+
 ## Not established
+
+- That the elementary functions are correctly rounded, or within one ulp, on all inputs: the
+  fixed-point error analysis (about 2^-110 relative) is argued in comments, not proved, and a
+  result whose exact value lies within that distance of a rounding boundary may be one ulp off.
 
 - `parse` and `print` have no proved specification: correct rounding of `parse`, the
   shortest-digits and nearest-digits rules of `print`, and `parse(print(x)) ≡ x` are tested only.
@@ -161,5 +188,5 @@ absorbs (an equivalent mutant).
   anyway). Digit counts are tracked up to 2^40.
 - Speed: `parse` and `print` use big-number arithmetic for every input (on the order of a
   millisecond each in the test build); there is no fast path.
-- Not here: Math.min/max, `**`, fused multiply-add, other rounding modes, NaN payloads (every
+- Not here: Math.min/max, asin/acos/sinh/cosh/tanh/expm1/log1p, fused multiply-add, other rounding modes, NaN payloads (every
   NaN result is the canonical one), signalling NaNs, exception flags.

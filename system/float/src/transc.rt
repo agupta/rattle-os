@@ -1,0 +1,721 @@
+//! The elementary functions of ECMAScript's Math (and `**`): pow, exp, log, log2, log10, sin,
+//! cos, tan, atan, atan2, hypot, cbrt.
+//!
+//! What is proved here is only that each is a total function of the operands' bits (no panic,
+//! every loop bounded). Their accuracy is tested (`src/transc_tests.rt` against values node
+//! printed, and the script crate's corpus): each special case of ECMAScript's table is handled
+//! exactly; otherwise the result is computed in fixed point with about 115 correct bits, then
+//! rounded once to nearest (`round::pack`), so it is the correctly rounded value unless the exact
+//! value lies within about 2^-60 ulp of a rounding boundary (then it may be one ulp off). That is
+//! not established by proof.
+//!
+//! Fixed point: a `u128` x stands for x / 2^120 (`F = 120`); signs are kept apart. The
+//! reductions: exp by k·ln 2 (|r| ≤ ln 2 / 2) then its series; log by the exponent and √2, then
+//! 2·atanh(s), s = (m - 1)/(m + 1); pow as exp(y · log |x|); cbrt as exp(log |x| / 3); hypot as
+//! the largest magnitude times exp(log(Σ (xᵢ/max)²) / 2); sin, cos, tan by Payne–Hanek (x · 2/π
+//! with 1280 bits of 2/π) to |r| ≤ π/4, then the series; atan by 1/x past 1 and by π/6 past
+//! tan(π/12), then the series.
+
+use crate::F64;
+use crate::{NAN, INF, TOP};
+use crate::round::pack;
+
+const F: u64 = 120;
+const ONE: u128 = 1u128 << 120;
+const LO64: u128 = 0xFFFF_FFFF_FFFF_FFFF;
+
+const LN2_113: u128 = 0x162e42fefa39ef35793c7673007e5;
+const LN2_116: u128 = 0xb17217f7d1cf79abc9e3b39803f2f;
+const INVLN2: u128 = 0x171547652b82fe1777d0ffda0d23a7d;
+const INVLN10: u128 = 0x6f2dec549b9438ca9aadd557d699ee;
+const SQRT2: u128 = 0x16a09e667f3bcc908b2fb1366ea957d;
+const SQRT3: u128 = 0x1bb67ae8584caa73b25742d7078b83b;
+const TANPI12: u128 = 0x4498517a7b3558c4da8bd28f8747c5;
+const PI: u128 = 0x3243f6a8885a308d313198a2e037073;
+const PIO2: u128 = 0x1921fb54442d18469898cc51701b839;
+const PIO4: u128 = 0xc90fdaa22168c234c4c6628b80dc1c;
+const PIO6: u128 = 0x860a91c16b9b2c232dd99707ab3d68;
+
+/// The bits of 2/π after the point, most significant first: bit j (weight 2^-j, j ≥ 1) is bit
+/// 63 - (j - 1) % 64 of word (j - 1) / 64.
+const TWO_OVER_PI: [u64; 20] = [0xA2F9836E4E441529, 0xFC2757D1F534DDC0, 0xDB6295993C439041,
+    0xFE5163ABDEBBC561, 0xB7246E3A424DD2E0, 0x06492EEA09D1921C, 0xFE1DEB1CB129A73E,
+    0xE88235F52EBB4484, 0xE99C7026B45F7E41, 0x3991D639835339F4, 0x9C845F8BBDF9283B,
+    0x1FF897FFDE05980F, 0xEF2F118B5A0A6D1F, 0x6D367ECF27CB09B7, 0x4F463F669E5FEA2D,
+    0x7527BAC7EBE5F17B, 0x3D0739F78A5292EA, 0x6BFB5FB11F8D5D08, 0x56033046FC7B6BAB,
+    0xF0CFBC209AF4361D];
+
+// ---- Fixed-point helpers (wrapping operations throughout: the ranges are argued in comments,
+// not proved; a wrong argument shows as a wrong result, never as a panic)
+
+fn ad(a: i64, b: i64) -> i64 {
+    a.wrapping_add(b)
+}
+
+fn sb(a: i64, b: i64) -> i64 {
+    a.wrapping_sub(b)
+}
+
+/// a / b, or 0 when b is 0.
+fn dv(a: u128, b: u128) -> u128 {
+    if b == 0 { 0 } else { a / b }
+}
+
+/// x · 2^s (s may be negative; bits shifted out are lost).
+fn sh(x: u128, s: i64) -> u128 {
+    if s >= 0 {
+        if s >= 128 { 0 } else { x << ((s as u32) % 128) }
+    } else if s <= -128 {
+        0
+    } else {
+        x >> ((s.wrapping_neg() as u32) % 128)
+    }
+}
+
+/// The full product a · b as (high 128 bits, low 128 bits).
+fn mul_full(a: u128, b: u128) -> (u128, u128) {
+    let a1 = a >> 64;
+    let a0 = a & LO64;
+    let b1 = b >> 64;
+    let b0 = b & LO64;
+    let p00 = a0.wrapping_mul(b0);
+    let p01 = a0.wrapping_mul(b1);
+    let p10 = a1.wrapping_mul(b0);
+    let p11 = a1.wrapping_mul(b1);
+    let mid = (p00 >> 64).wrapping_add(p01 & LO64).wrapping_add(p10 & LO64);
+    let lo = (p00 & LO64) | (mid << 64);
+    let hi = p11.wrapping_add(p01 >> 64).wrapping_add(p10 >> 64).wrapping_add(mid >> 64);
+    (hi, lo)
+}
+
+/// a · b / 2^120, rounded down.
+fn mulf(a: u128, b: u128) -> u128 {
+    let (hi, lo) = mul_full(a, b);
+    (hi << 8) | (lo >> 120)
+}
+
+/// a · 2^120 / b rounded down, when b < 2^127 and a < 2b (so it is below 2^121).
+fn divf(a: u128, b: u128) -> u128 {
+    if b == 0 {
+        return 0;
+    }
+    let mut rem = a;
+    let mut q: u128 = 0;
+    for _i in 0..121u32 {
+        q = q << 1;
+        if rem >= b {
+            rem = rem.wrapping_sub(b);
+            q = q | 1;
+        }
+        rem = rem << 1;
+    }
+    q
+}
+
+/// The number of significant bits of x (0 for 0).
+fn bit_len(x: u128) -> i64 {
+    (128u32.wrapping_sub(x.leading_zeros())) as i64
+}
+
+/// x moved so that its top bit is bit 126 (x ≠ 0), and the shift used (x · 2^shift).
+fn top126(x: u128) -> (u128, i64) {
+    let s = sb(127, bit_len(x));
+    (sh(x, s), s)
+}
+
+/// A signed sum: (sign of a, |a|) + (sign of b, |b|).
+fn add_s(an: bool, a: u128, bn: bool, b: u128) -> (bool, u128) {
+    if an == bn {
+        return (an, a.wrapping_add(b));
+    }
+    if a >= b { (an, a.wrapping_sub(b)) } else { (bn, b.wrapping_sub(a)) }
+}
+
+/// The double nearest to (-1)^neg · v · 2^scale.
+fn to_f64(neg: bool, v: u128, scale: i64) -> u64 {
+    let sg: u64 = if neg { TOP } else { 0 };
+    if v == 0 {
+        return sg;
+    }
+    let w = ad(scale, 3122);
+    if w < 0 {
+        // Far below the least subnormal.
+        return pack(neg, sh(v, w), 0, true);
+    }
+    if w >= 65536 {
+        return sg | INF;
+    }
+    pack(neg, v, w as u64, false)
+}
+
+// ---- Doubles taken apart
+
+/// Whether bits is a NaN.
+fn nan(b: u64) -> bool {
+    (b & !TOP) > INF
+}
+
+/// Whether bits is ±Infinity.
+fn inf(b: u64) -> bool {
+    (b & !TOP) == INF
+}
+
+/// Whether bits is ±0.
+fn zero(b: u64) -> bool {
+    (b & !TOP) == 0
+}
+
+fn negative(b: u64) -> bool {
+    b & TOP != 0
+}
+
+/// A finite nonzero double's magnitude as m · 2^e (m < 2^53).
+fn parts(b: u64) -> (u128, i64) {
+    let field = ((b >> 52) & 0x7FF) as i64;
+    let frac = (b & 0xF_FFFF_FFFF_FFFF) as u128;
+    if field == 0 { (frac, -1074) } else { (frac | (1u128 << 52), sb(field, 1075)) }
+}
+
+/// The magnitude as q · 2^(d - 120) with q in [2^120, 2^121) (normalized), for nonzero m · 2^e.
+fn normal(m: u128, e: i64) -> (u128, i64) {
+    let l = bit_len(m);
+    (sh(m, sb(121, l)), sb(ad(e, l), 1))
+}
+
+/// Whether finite y is an integer, and whether it is an odd one.
+fn int_odd(y: u64) -> (bool, bool) {
+    if zero(y) {
+        return (true, false);
+    }
+    let (m, e) = parts(y);
+    if e >= 0 {
+        return (true, e == 0 && m & 1 == 1);
+    }
+    if e <= -64 {
+        return (false, false);
+    }
+    let k = e.wrapping_neg();
+    let low = m & (sh(1, k).wrapping_sub(1));
+    if low != 0 {
+        return (false, false);
+    }
+    (true, sh(m, e) & 1 == 1)
+}
+
+// ---- The cores
+
+/// e^x for x = (-1)^neg · x113 / 2^113, |x| < 746: (v, k) with e^x ≈ v · 2^(k - 120).
+fn exp_core(neg: bool, x113: u128) -> (u128, i64) {
+    let kk = x113.wrapping_add(LN2_113 >> 1) / LN2_113;
+    let base = kk.wrapping_mul(LN2_113);
+    let (rn0, r) = if x113 >= base { (false, x113.wrapping_sub(base)) } else { (true, base.wrapping_sub(x113)) };
+    let rneg = rn0 != neg;
+    let r120 = r << 7;
+    let mut term: u128 = ONE;
+    let mut pos: u128 = ONE;
+    let mut negs: u128 = 0;
+    let mut n: u128 = 1;
+    for _i in 0..40u32 {
+        term = dv(mulf(term, r120), n);
+        if rneg && n % 2 == 1 {
+            negs = negs.wrapping_add(term);
+        } else {
+            pos = pos.wrapping_add(term);
+        }
+        n = n.wrapping_add(1);
+    }
+    let v = pos.wrapping_sub(negs);
+    let k = if kk > 4096 { 4096 } else { kk as i64 };
+    (v, if neg { k.wrapping_neg() } else { k })
+}
+
+/// ln of m · 2^e (m ≠ 0, m < 2^127, |e| < 4096): (neg, mag, fb) with ln ≈ (-1)^neg · mag / 2^fb
+/// (fb = 120 when the binary exponent is 0, else 116).
+fn ln_core(m: u128, e: i64) -> (bool, u128, i64) {
+    let (q, d0) = normal(m, e);
+    // q / 2^120 in [1, 2): bring it to [1/√2, √2].
+    let (mm, d) = if q > SQRT2 { (q >> 1, ad(d0, 1)) } else { (q, d0) };
+    let (nn, num) = if mm >= ONE { (false, mm.wrapping_sub(ONE)) } else { (true, ONE.wrapping_sub(mm)) };
+    let den = mm.wrapping_add(ONE);
+    let s = divf(num, den);
+    let s2 = mulf(s, s);
+    let mut t = s;
+    let mut sum = s;
+    let mut k: u128 = 3;
+    for _i in 0..40u32 {
+        t = mulf(t, s2);
+        sum = sum.wrapping_add(dv(t, k));
+        k = k.wrapping_add(2);
+    }
+    let lnm = sum << 1;
+    if d == 0 {
+        return (nn, lnm, 120);
+    }
+    if d < -100000 || d > 100000 {
+        return (false, 0, 116);
+    }
+    let dm = (if d < 0 { 0 - d } else { d }) as u128;
+    let el = dm.wrapping_mul(LN2_116);
+    let (rn, r) = add_s(d < 0, el, nn, lnm >> 4);
+    (rn, r, 116)
+}
+
+/// (-1)^neg · mag / 2^fb as x113 for `exp_core`, or None when |x| ≥ 746.
+fn to113(mag: u128, fb: i64) -> Option<u128> {
+    let x = sh(mag, sb(113, fb));
+    if fb < 113 && (fb < -200 || ad(bit_len(mag), sb(113, fb)) > 126) {
+        return None;
+    }
+    if x >= 746u128 << 113 {
+        return None;
+    }
+    Some(x)
+}
+
+/// e^((-1)^neg · mag / 2^fb), times (-1)^sign.
+fn exp_of(sign: bool, neg: bool, mag: u128, fb: i64) -> u64 {
+    match to113(mag, fb) {
+        Some(x) => {
+            let (v, k) = exp_core(neg, x);
+            to_f64(sign, v, sb(k, 120))
+        }
+        None => {
+            if neg { if sign { TOP } else { 0 } } else if sign { TOP | INF } else { INF }
+        }
+    }
+}
+
+// ---- Exponentials and logarithms
+
+/// Math.exp.
+pub fn exp(a: F64) -> F64 {
+    let b = a.bits;
+    if nan(b) {
+        return F64 { bits: NAN };
+    }
+    if inf(b) {
+        return F64 { bits: if negative(b) { 0 } else { INF } };
+    }
+    if zero(b) {
+        return F64 { bits: 0x3FF0_0000_0000_0000 };
+    }
+    let (m, e) = parts(b);
+    if ad(e, bit_len(m)) <= -60 {
+        return F64 { bits: 0x3FF0_0000_0000_0000 };
+    }
+    F64 { bits: exp_of(false, negative(b), m, e.wrapping_neg()) }
+}
+
+/// ln, log2 or log10 (`base` 0, 2, 10) of a.
+fn log_base(a: F64, base: u64) -> F64 {
+    let b = a.bits;
+    if nan(b) {
+        return F64 { bits: NAN };
+    }
+    if zero(b) {
+        return F64 { bits: TOP | INF };
+    }
+    if negative(b) {
+        return F64 { bits: NAN };
+    }
+    if inf(b) {
+        return F64 { bits: INF };
+    }
+    let (m, e) = parts(b);
+    if base == 2 {
+        // e + log2(m'), exactly e for a power of two.
+        let (q, d0) = normal(m, e);
+        let (mm, d) = if q > SQRT2 { (q >> 1, ad(d0, 1)) } else { (q, d0) };
+        let (nn, l, _) = ln_core(mm, -120);
+        let t = mulf(l, INVLN2);
+        if d == 0 {
+            return F64 { bits: to_f64(nn, t, -120) };
+        }
+        if d < -100000 || d > 100000 {
+            return F64 { bits: NAN };
+        }
+        let dm = (if d < 0 { 0 - d } else { d }) as u128;
+        let (rn, r) = add_s(d < 0, dm << 116, nn, t >> 4);
+        return F64 { bits: to_f64(rn, r, -116) };
+    }
+    let (n, l, fb) = ln_core(m, e);
+    if base == 10 {
+        return F64 { bits: to_f64(n, mulf(l, INVLN10), fb.wrapping_neg()) };
+    }
+    F64 { bits: to_f64(n, l, fb.wrapping_neg()) }
+}
+
+/// Math.log.
+pub fn log(a: F64) -> F64 {
+    log_base(a, 0)
+}
+
+/// Math.log2.
+pub fn log2(a: F64) -> F64 {
+    log_base(a, 2)
+}
+
+/// Math.log10.
+pub fn log10(a: F64) -> F64 {
+    log_base(a, 10)
+}
+
+/// Number::exponentiate (`**`, Math.pow).
+pub fn pow(a: F64, y: F64) -> F64 {
+    let x = a.bits;
+    let yb = y.bits;
+    let one: u64 = 0x3FF0_0000_0000_0000;
+    if nan(yb) {
+        return F64 { bits: NAN };
+    }
+    if zero(yb) {
+        return F64 { bits: one };
+    }
+    if nan(x) {
+        return F64 { bits: NAN };
+    }
+    let ypos = !negative(yb);
+    if inf(yb) {
+        let ax = x & !TOP;
+        if ax == one {
+            return F64 { bits: NAN };
+        }
+        let big = ax > one;
+        return F64 { bits: if big == ypos { INF } else { 0 } };
+    }
+    let (yint, yodd) = int_odd(yb);
+    if inf(x) {
+        if !negative(x) {
+            return F64 { bits: if ypos { INF } else { 0 } };
+        }
+        let s: u64 = if yodd { TOP } else { 0 };
+        return F64 { bits: s | if ypos { INF } else { 0 } };
+    }
+    if zero(x) {
+        let s: u64 = if negative(x) && yodd { TOP } else { 0 };
+        return F64 { bits: s | if ypos { 0 } else { INF } };
+    }
+    if negative(x) && !yint {
+        return F64 { bits: NAN };
+    }
+    let sign = negative(x) && yodd;
+    let (mx, ex) = parts(x);
+    let (ln, lmag, fb) = ln_core(mx, ex);
+    if lmag == 0 {
+        return F64 { bits: if sign { TOP | one } else { one } };
+    }
+    let (my, ey) = parts(yb);
+    // y · ln|x| = my · lmag · 2^(ey - fb), as x113.
+    let (hi, lo) = mul_full(my, lmag);
+    let pneg = ln != negative(yb);
+    let s = ad(sb(ey, fb), 113);
+    let blen = if hi != 0 { ad(128, bit_len(hi)) } else { bit_len(lo) };
+    if ad(blen, s) > 123 {
+        // |y · ln|x|| ≥ 2^10: past e^746 or below e^-746.
+        return F64 { bits: if pneg { if sign { TOP } else { 0 } } else if sign { TOP | INF } else { INF } };
+    }
+    let p = if s >= 0 { sh(lo, s) } else if s <= -256 { 0 } else if s <= -128 { sh(hi, ad(s, 128)) } else { sh(lo, s) | sh(hi, ad(s, 128)) };
+    F64 { bits: exp_of(sign, pneg, p, 113) }
+}
+
+/// Math.cbrt.
+pub fn cbrt(a: F64) -> F64 {
+    let b = a.bits;
+    if nan(b) || inf(b) || zero(b) {
+        return a;
+    }
+    let (m, e) = parts(b);
+    let (n, l, fb) = ln_core(m, e);
+    F64 { bits: exp_of(negative(b), n, l / 3, fb) }
+}
+
+/// Math.hypot of the arguments (already numbers).
+pub fn hypot(args: &[F64]) -> F64 {
+    let mut any_inf = false;
+    let mut any_nan = false;
+    let mut top: u64 = 0;
+    for &x in args {
+        let b = x.bits;
+        if inf(b) {
+            any_inf = true;
+        } else if nan(b) {
+            any_nan = true;
+        } else if (b & !TOP) > top {
+            top = b & !TOP;
+        }
+    }
+    if any_inf {
+        return F64 { bits: INF };
+    }
+    if any_nan {
+        return F64 { bits: NAN };
+    }
+    if top == 0 {
+        return F64 { bits: 0 };
+    }
+    let (tm, te) = parts(top);
+    let (_, kmax) = normal(tm, te);
+    // Σ (xᵢ / 2^kmax)², each term below 4, as a sum / 2^110.
+    let mut sum: u128 = 0;
+    for &x in args {
+        let b = x.bits & !TOP;
+        if b != 0 {
+            let (m, e) = parts(b);
+            let (q, k) = normal(m, e);
+            let r = sh(q, sb(k, kmax));
+            sum = sum.saturating_add(mulf(r, r) >> 10);
+        }
+    }
+    let (n, l, fb) = ln_core(sum, -110);
+    match to113(l >> 1, fb) {
+        Some(x) => {
+            let (v, k) = exp_core(n, x);
+            F64 { bits: to_f64(false, v, ad(sb(k, 120), kmax)) }
+        }
+        None => F64 { bits: INF },
+    }
+}
+
+// ---- Trigonometry
+
+/// The bits j0 + 1 … j0 + 64 of 2/π as a word (bits at j ≤ 0 or past the table are 0); bit j0 + 1
+/// is the most significant.
+fn opi_word(j0: i64) -> u64 {
+    // j0 is the 0-based index of bit j0 + 1 in the bit string; |j0| < 2^20 here.
+    if j0 <= -64 || j0 >= 1280 {
+        return 0;
+    }
+    let p = j0 + 64;
+    let wi = p / 64 - 1;
+    let off = (p % 64) as u32;
+    let a = opi_at(wi);
+    let b = opi_at(ad(wi, 1));
+    if off == 0 {
+        a
+    } else {
+        (a << (off % 64)) | (b >> (64u32.wrapping_sub(off) % 64))
+    }
+}
+
+/// Word i of `TWO_OVER_PI` (0 outside it).
+fn opi_at(i: i64) -> u64 {
+    if i < 0 || i >= 20 {
+        return 0;
+    }
+    let k = (i as usize) % 20;
+    TWO_OVER_PI[k]
+}
+
+/// x = m · 2^e (m < 2^53, x ≥ 2^-27) reduced: (quadrant q, r's sign, |r|) with x = (q + f)·π/2,
+/// r = f·π/2, |f| ≤ 1/2, |r| as a fixed-point number.
+fn reduce(m: u128, e: i64) -> (u64, bool, u128) {
+    // The window of 2/π: bits j0 + 1 … j0 + 192, j0 = e - 2, so that the product m · W has
+    // weight 2^-190: bits 191, 190 are x · 2/π mod 4, bits 189 down the fraction.
+    let j0 = sb(e, 2);
+    let w0 = opi_word(j0) as u128;
+    let w1 = opi_word(ad(j0, 64)) as u128;
+    let w2 = opi_word(ad(j0, 128)) as u128;
+    // m · (w0 · 2^128 + w1 · 2^64 + w2), in 64-bit limbs.
+    let t2 = m.wrapping_mul(w2);
+    let t1 = m.wrapping_mul(w1).wrapping_add(t2 >> 64);
+    let t0 = m.wrapping_mul(w0).wrapping_add(t1 >> 64);
+    let p2 = t1 & LO64;
+    let p1 = t0 & LO64;
+    // bits 191..128 are p1, bits 127..64 are p2.
+    let q = ((p1 >> 62) & 3) as u64;
+    let frac = ((p1 & 0x3FFF_FFFF_FFFF_FFFF) << 58) | (p2 >> 6);
+    if frac >= 1u128 << 119 {
+        (q.wrapping_add(1) % 4, true, mulf(ONE.wrapping_sub(frac), PIO2))
+    } else {
+        (q, false, mulf(frac, PIO2))
+    }
+}
+
+/// sin r and cos r for 0 ≤ r ≤ π/4 (fixed point).
+fn sincos(r: u128) -> (u128, u128) {
+    let r2 = mulf(r, r);
+    let mut t = r;
+    let mut sp = r;
+    let mut sn: u128 = 0;
+    let mut k: u128 = 1;
+    for _i in 0..22u32 {
+        let k2 = k.wrapping_mul(2);
+        t = dv(mulf(t, r2), k2.wrapping_mul(k2.wrapping_add(1)));
+        if k % 2 == 1 { sn = sn.wrapping_add(t); } else { sp = sp.wrapping_add(t); }
+        k = k.wrapping_add(1);
+    }
+    let mut c = ONE;
+    let mut cp = ONE;
+    let mut cn: u128 = 0;
+    let mut j: u128 = 1;
+    for _i in 0..22u32 {
+        let j2 = j.wrapping_mul(2);
+        c = dv(mulf(c, r2), j2.wrapping_sub(1).wrapping_mul(j2));
+        if j % 2 == 1 { cn = cn.wrapping_add(c); } else { cp = cp.wrapping_add(c); }
+        j = j.wrapping_add(1);
+    }
+    (sp.wrapping_sub(sn), cp.wrapping_sub(cn))
+}
+
+/// sin, cos or tan (`which` 0, 1, 2).
+fn trig(a: F64, which: u64) -> F64 {
+    let b = a.bits;
+    if nan(b) || inf(b) {
+        return F64 { bits: NAN };
+    }
+    let (m, e) = parts(b & !TOP);
+    if zero(b) || ad(e, bit_len(m)) <= -27 {
+        return if which == 1 { F64 { bits: 0x3FF0_0000_0000_0000 } } else { a };
+    }
+    let xneg = negative(b);
+    let (q, rneg, r) = reduce(m, e);
+    let (s, c) = sincos(r);
+    // sin and cos of x as signed fixed-point numbers.
+    let (sinn, sinv, cosn, cosv) = if q == 0 {
+        (rneg, s, false, c)
+    } else if q == 1 {
+        (false, c, !rneg, s)
+    } else if q == 2 {
+        (!rneg, s, true, c)
+    } else {
+        (true, c, rneg, s)
+    };
+    if which == 0 {
+        return F64 { bits: to_f64(sinn != xneg, sinv, -120) };
+    }
+    if which == 1 {
+        return F64 { bits: to_f64(cosn, cosv, -120) };
+    }
+    if sinv == 0 || cosv == 0 {
+        return F64 { bits: to_f64(sinn != xneg, 0, 0) };
+    }
+    let (sn, ss) = top126(sinv);
+    let (cn2, cs) = top126(cosv);
+    let (sa, sh1) = if sn >= cn2 { (sn >> 1, sb(ss, 1)) } else { (sn, ss) };
+    let qv = divf(sa, cn2);
+    F64 { bits: to_f64((sinn != cosn) != xneg, qv, sb(sb(cs, sh1), 120)) }
+}
+
+/// Math.sin.
+pub fn sin(a: F64) -> F64 {
+    trig(a, 0)
+}
+
+/// Math.cos.
+pub fn cos(a: F64) -> F64 {
+    trig(a, 1)
+}
+
+/// Math.tan.
+pub fn tan(a: F64) -> F64 {
+    trig(a, 2)
+}
+
+/// atan of v = q · 2^(d - 120) (q in [2^120, 2^121)), in [0, π/2], fixed point (past 1 by
+/// atan v = π/2 - atan(1/v)).
+fn atan_q(q: u128, d: i64) -> u128 {
+    let inverted = d >= 1 || (d == 0 && q > ONE);
+    // t = v, or 1/v when v > 1 (then ≤ 1).
+    let t = if inverted {
+        let (qn, s) = top126(q);
+        sh(divf(1u128 << 126, qn), sb(sb(s, d), 6))
+    } else {
+        sh(q, d)
+    };
+    let reduced = t > TANPI12;
+    let (un, u) = if reduced {
+        let tm = mulf(t, SQRT3);
+        let (nn, num) = if tm >= ONE { (false, tm.wrapping_sub(ONE)) } else { (true, ONE.wrapping_sub(tm)) };
+        (nn, divf(num, t.wrapping_add(SQRT3)))
+    } else {
+        (false, t)
+    };
+    let u2 = mulf(u, u);
+    let mut term = u;
+    let mut pos = u;
+    let mut negs: u128 = 0;
+    let mut k: u128 = 3;
+    let mut i: u128 = 1;
+    for _j in 0..44u32 {
+        term = mulf(term, u2);
+        if i % 2 == 1 { negs = negs.wrapping_add(dv(term, k)); } else { pos = pos.wrapping_add(dv(term, k)); }
+        k = k.wrapping_add(2);
+        i = i.wrapping_add(1);
+    }
+    let series = pos.wrapping_sub(negs);
+    let base = if reduced {
+        if un { PIO6.wrapping_sub(series) } else { PIO6.wrapping_add(series) }
+    } else {
+        series
+    };
+    if inverted { PIO2.wrapping_sub(base) } else { base }
+}
+
+/// Math.atan.
+pub fn atan(a: F64) -> F64 {
+    let b = a.bits;
+    if nan(b) {
+        return F64 { bits: NAN };
+    }
+    let neg = negative(b);
+    if inf(b) {
+        return F64 { bits: to_f64(neg, PIO2, -120) };
+    }
+    let (m, e) = parts(b & !TOP);
+    if zero(b) || ad(e, bit_len(m)) <= -28 {
+        return a;
+    }
+    let (q, d) = normal(m, e);
+    F64 { bits: to_f64(neg, atan_q(q, d), -120) }
+}
+
+/// Math.atan2(y, x).
+pub fn atan2(y: F64, x: F64) -> F64 {
+    let yb = y.bits;
+    let xb = x.bits;
+    if nan(yb) || nan(xb) {
+        return F64 { bits: NAN };
+    }
+    let yn = negative(yb);
+    let xn = negative(xb);
+    if zero(yb) {
+        // ±0 when x is +0 or positive, ±π when x is -0 or negative.
+        if xn {
+            return F64 { bits: to_f64(yn, PI, -120) };
+        }
+        return F64 { bits: if yn { TOP } else { 0 } };
+    }
+    if zero(xb) {
+        return F64 { bits: to_f64(yn, PIO2, -120) };
+    }
+    if inf(yb) {
+        if inf(xb) {
+            let v = if xn { PIO2.wrapping_add(PIO4) } else { PIO4 };
+            return F64 { bits: to_f64(yn, v, -120) };
+        }
+        return F64 { bits: to_f64(yn, PIO2, -120) };
+    }
+    if inf(xb) {
+        if xn {
+            return F64 { bits: to_f64(yn, PI, -120) };
+        }
+        return F64 { bits: if yn { TOP } else { 0 } };
+    }
+    let (my, ey) = parts(yb & !TOP);
+    let (mx, ex) = parts(xb & !TOP);
+    let (qy, dy) = normal(my, ey);
+    let (qx, dx) = normal(mx, ex);
+    // |y / x| = r · 2^(d - 120), r in [2^120, 2^121).
+    let (ya, d) = if qy >= qx { (qy, sb(dy, dx)) } else { (qy << 1, sb(sb(dy, dx), 1)) };
+    let r = divf(ya >> 1, qx >> 1);
+    if d <= -60 {
+        // atan of a tiny ratio is the ratio.
+        if !xn {
+            return F64 { bits: to_f64(yn, r, sb(d, 120)) };
+        }
+        return F64 { bits: to_f64(yn, PI.wrapping_sub(sh(r, d)), -120) };
+    }
+    let a = atan_q(r, d);
+    let v = if xn { PI.wrapping_sub(a) } else { a };
+    F64 { bits: to_f64(yn, v, -120) }
+}
