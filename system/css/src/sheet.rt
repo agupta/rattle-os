@@ -1,0 +1,422 @@
+//! The sheet reader (`specs/Sheet.antt`). Each method equals the spec function of the same name.
+
+use crate::bytes::{at, is_ws, lows, same, starts, words};
+use crate::select::selectors;
+use crate::value::decl_of;
+use crate::{Decl, Lx, Rule, Sheet};
+use std::mem;
+
+ghost { from native.List use get_or };
+
+pub const MAX_RULES: usize = 10000;
+pub const MAX_DECLS: usize = 100;
+
+fn is_media(buf: &[u8]) -> bool
+    ensures { result ≡ specs.is_media buf.now }
+{
+    starts(b"media", lows(buf).as_slice()) && (buf.len() == 5 || is_ws(at(buf, 5)) || at(buf, 5) == 40)
+}
+
+fn mq_step(s: (bool, bool, bool, bool), w: &[u8]) -> (bool, bool, bool, bool)
+    ensures { result ≡ specs.mq_step s w.now }
+{
+    if same(w, b",") {
+        (s.0 || (s.1 && s.2), false, false, false)
+    } else if !s.1 && !s.3 && same(w, b"only") {
+        (s.0, s.1, s.2, true)
+    } else if !s.1 {
+        (s.0, true, same(w, b"screen") || same(w, b"all") || at(w, 0) == 40, s.3)
+    } else {
+        s
+    }
+}
+
+fn rest(l: &[u8], n: usize) -> &[u8]
+    requires { n ≤ length l.now }
+    ensures { result.now ≡ drop n l.now }
+{
+    &l[n..]
+}
+
+fn media_ok(buf: &[u8]) -> bool
+    ensures { result ≡ specs.media_ok buf.now }
+{
+    let ws = if 5 <= buf.len() { words(rest(buf, 5)) } else { words(b"") };
+    let mut s = (false, false, false, false);
+    for w in ws.as_slice() {
+        s = mq_step(s, w.as_slice());
+    }
+    ws.len() == 0 || s.0 || (s.1 && s.2)
+}
+
+fn closer(b: u8) -> u8
+    ensures { result ≡ specs.closer b }
+{
+    if b == 40 {
+        41
+    } else if b == 91 {
+        93
+    } else if b == 123 {
+        125
+    } else {
+        0
+    }
+}
+
+fn add_rule(rs: &mut Vec<Rule>, r: Rule)
+    ensures { rs.new ≡ specs.add_rule rs.old r }
+{
+    if rs.len() < MAX_RULES {
+        rs.push(r);
+    }
+}
+
+fn firsts(ds: Vec<Decl>, n: usize) -> Vec<Decl>
+    ensures { result ≡ take n ds }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n && i < ds.len() {
+        out.push(ds[i]);
+        i += 1;
+    }
+    out
+}
+
+fn rule_of(pre: &[u8], ds: Vec<Decl>) -> Rule
+    ensures { result ≡ specs.rule_of pre.now ds }
+{
+    Rule { selectors: selectors(pre), decls: firsts(ds, MAX_DECLS) }
+}
+
+impl Lx {
+    fn new() -> Lx
+        ensures { result ≡ specs.lx0 }
+    {
+        Lx {
+            mode: 0,
+            media: 0,
+            inline: false,
+            quote: 0,
+            esc: false,
+            incom: false,
+            star: false,
+            slash: false,
+            stack: Vec::new(),
+            buf: Vec::new(),
+            val: Vec::new(),
+            pre: Vec::new(),
+            decls: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, b: u8)
+        ensures { self.new ≡ specs.put self.old b }
+    {
+        let m = self.mode;
+        if m == 4 {
+            self.val.push(b);
+        } else if m == 1 || m == 2 || m == 3 {
+            self.buf.push(b);
+        }
+    }
+
+    fn unput(&mut self)
+        ensures { self.new ≡ specs.unput self.old }
+    {
+        let m = self.mode;
+        if m == 4 {
+            let n = self.val.len();
+            if n > 0 {
+                self.val.pop();
+            }
+        } else if m == 1 && self.buf.len() == 1 {
+            self.mode = 0;
+            self.buf = Vec::new();
+        } else if m == 1 || m == 2 || m == 3 {
+            let n = self.buf.len();
+            if n > 0 {
+                self.buf.pop();
+            }
+        }
+    }
+
+    fn popped(&mut self)
+        ensures { self.new ≡ specs.popped self.old }
+    {
+        let n = self.stack.len();
+        if n > 0 {
+            self.stack.pop();
+        }
+        if self.mode == 5 && self.stack.len() == 0 {
+            self.mode = 0;
+        }
+    }
+
+    fn last_closer(&self) -> u8
+        ensures { result ≡ specs.last self.now.stack }
+    {
+        let n = self.stack.len();
+        if n == 0 { 0 } else { self.stack[n - 1] }
+    }
+
+    fn nested(&mut self, b: u8)
+        ensures { self.new ≡ specs.nested self.old b }
+    {
+        if b == 34 || b == 39 {
+            self.put(b);
+            self.quote = b;
+        } else if b == 92 {
+            self.put(b);
+            self.esc = true;
+        } else if 0 < closer(b) {
+            self.put(b);
+            self.stack.push(closer(b));
+        } else if (b == 41 || b == 93 || b == 125) && 0 < self.stack.len() && self.last_closer() == b {
+            self.put(b);
+            self.popped();
+        } else {
+            self.put(b);
+        }
+    }
+
+    fn open_block(&mut self)
+        ensures { self.new ≡ specs.open_block self.old }
+    {
+        self.mode = 3;
+        self.pre = mem::replace(&mut self.buf, Vec::new());
+        self.val = Vec::new();
+        self.decls = Vec::new();
+    }
+
+    fn end_decl(&mut self)
+        ensures { self.new ≡ specs.end_decl self.old }
+    {
+        self.mode = 3;
+        decl_of(&mut self.decls, self.buf.as_slice(), self.val.as_slice());
+        self.buf = Vec::new();
+        self.val = Vec::new();
+    }
+
+    fn close_rule(&mut self)
+        ensures { self.new ≡ specs.close_rule self.old }
+    {
+        self.mode = 0;
+        let pre = mem::replace(&mut self.pre, Vec::new());
+        let ds = mem::replace(&mut self.decls, Vec::new());
+        add_rule(&mut self.rules, rule_of(pre.as_slice(), ds));
+        self.buf = Vec::new();
+        self.val = Vec::new();
+    }
+
+    fn close_media(&mut self)
+        ensures { self.new ≡ specs.close_media self.old }
+    {
+        self.mode = 0;
+        self.media = if self.media > 0 { self.media - 1 } else { 0 };
+        self.buf = Vec::new();
+    }
+
+    fn at_open(&mut self)
+        ensures { self.new ≡ specs.at_open self.old }
+    {
+        if is_media(self.buf.as_slice()) && media_ok(self.buf.as_slice()) && self.media < 1000 {
+            self.mode = 0;
+            self.media = self.media + 1;
+            self.buf = Vec::new();
+        } else {
+            self.mode = 5;
+            self.buf = Vec::new();
+            let mut st = Vec::new();
+            st.push(125);
+            self.stack = st;
+        }
+    }
+
+    fn prelude(&mut self, b: u8)
+        ensures { self.new ≡ specs.prelude self.old b }
+    {
+        if b == 123 {
+            self.open_block();
+        } else if b == 125 && 0 < self.media {
+            self.close_media();
+        } else {
+            self.nested(b);
+        }
+    }
+
+    fn top(&mut self, b: u8)
+        ensures { self.new ≡ specs.top self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 64 {
+            self.mode = 2;
+            self.buf = Vec::new();
+        } else if b == 125 && 0 < self.media {
+            self.media = self.media - 1;
+        } else {
+            self.mode = 1;
+            self.buf = Vec::new();
+            self.prelude(b);
+        }
+    }
+
+    fn at(&mut self, b: u8)
+        ensures { self.new ≡ specs.at self.old b }
+    {
+        if b == 59 {
+            self.mode = 0;
+            self.buf = Vec::new();
+        } else if b == 123 {
+            self.at_open();
+        } else if b == 125 && 0 < self.media {
+            self.close_media();
+        } else {
+            self.nested(b);
+        }
+    }
+
+    fn name(&mut self, b: u8)
+        ensures { self.new ≡ specs.name self.old b }
+    {
+        if b == 58 {
+            self.mode = 4;
+            self.val = Vec::new();
+        } else if b == 59 {
+            self.buf = Vec::new();
+        } else if b == 125 && !self.inline {
+            self.close_rule();
+        } else {
+            self.nested(b);
+        }
+    }
+
+    fn value(&mut self, b: u8)
+        ensures { self.new ≡ specs.value self.old b }
+    {
+        if b == 59 {
+            self.end_decl();
+        } else if b == 125 && !self.inline {
+            self.end_decl();
+            self.close_rule();
+        } else {
+            self.nested(b);
+        }
+    }
+
+    fn structural(&mut self, b: u8)
+        ensures { self.new ≡ specs.structural self.old b }
+    {
+        let m = self.mode;
+        if m == 0 {
+            self.top(b);
+        } else if 0 < self.stack.len() || m == 5 {
+            self.nested(b);
+        } else if m == 1 {
+            self.prelude(b);
+        } else if m == 2 {
+            self.at(b);
+        } else if m == 3 {
+            self.name(b);
+        } else {
+            self.value(b);
+        }
+    }
+
+    fn in_string(&mut self, b: u8)
+        ensures { self.new ≡ specs.in_string self.old b }
+    {
+        if self.esc {
+            self.put(b);
+            self.esc = false;
+        } else if b == 92 {
+            self.put(b);
+            self.esc = true;
+        } else if b == self.quote || b == 10 {
+            self.put(b);
+            self.quote = 0;
+        } else {
+            self.put(b);
+        }
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.step self.old b }
+    {
+        if self.incom {
+            if self.star && b == 47 {
+                self.incom = false;
+                self.star = false;
+            } else {
+                self.star = b == 42;
+            }
+        } else if 0 < self.quote {
+            self.in_string(b);
+        } else if self.esc {
+            self.put(b);
+            self.esc = false;
+        } else if self.slash && b == 42 {
+            self.unput();
+            self.incom = true;
+            self.star = false;
+            self.slash = false;
+        } else {
+            self.slash = b == 47;
+            self.structural(b);
+        }
+    }
+
+    fn finish(&mut self)
+        ensures { self.new ≡ specs.finish self.old }
+    {
+        if self.mode == 3 {
+            self.close_rule();
+        } else if self.mode == 4 {
+            self.end_decl();
+            self.close_rule();
+        }
+    }
+
+    fn finish_inline(&mut self)
+        ensures { self.new ≡ specs.finish_inline self.old }
+    {
+        if self.mode == 4 {
+            self.end_decl();
+        }
+    }
+}
+
+fn strip_bom(b: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.strip_bom b.now }
+{
+    if starts(b"\xef\xbb\xbf", b) { rest(b, 3) } else { b }
+}
+
+/// The style sheet of some bytes (`specs.parse`): every byte list is a sheet.
+pub fn parse(bytes: &[u8]) -> Sheet
+    ensures { result.rules ≡ specs.parse bytes.now }
+{
+    let mut s = Lx::new();
+    for &b in strip_bom(bytes) {
+        s.step(b);
+    }
+    s.finish();
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules } = s;
+    Sheet { rules }
+}
+
+/// The declarations of a `style` attribute's value (`specs.parse_declarations`).
+pub fn parse_declarations(bytes: &[u8]) -> Vec<Decl>
+    ensures { result ≡ specs.parse_declarations bytes.now }
+{
+    let mut s = Lx::new();
+    s.mode = 3;
+    s.inline = true;
+    for &b in bytes {
+        s.step(b);
+    }
+    s.finish_inline();
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _ } = s;
+    firsts(decls, MAX_DECLS)
+}
