@@ -1,0 +1,441 @@
+-- Conversions and operators on values, with the heap they read and write: ECMAScript's ToString,
+-- ToPrimitive, ToNumber, the operators, and property access, over this crate's values
+-- (`specs/Numbers.antt`) and heap (`specs/Heap.antt`).
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
+    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN,
+    Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
+    A_NAME, A_MESSAGE, A_RANGEERROR, A_TYPEERROR, A_M_RANGE, A_UNDEFINED, A_NULL, A_TRUE, A_FALSE, A_NAN,
+    A_FUNCTION_TEXT, A_OBJECT_TEXT, A_NATIVE_TEXT, N_FIRST_FN, A_M_NULL_PROP, A_M_UNSUPPORTED,
+    P_SEQ, P_SNE, P_EQ, P_NE, P_LT, P_GT, P_LE, P_GE, P_ADD, N_MATH, N_JSON, N_OBJECT, N_ARRAY,
+    N_FLOOR, N_CEIL, N_ABS, N_MIN, N_MAX, N_ROUND, N_STRINGIFY, N_KEYS, N_ISARRAY
+from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, magnitude
+from Rattle.script.specs.Heap use alloc, set_prop, new_str, str_at, tick, kind, count, elem_at, bytes_eq,
+    prop_in, prop_at, set_elem, push_elem, pop_elem
+from Rattle.script.specs.Text use int_text
+from Rattle.script.specs.Numbers use arith_value, strict_eq
+
+-- ---- Outcomes the spec leaves open
+--
+-- `Sem H A` is what a spec gives for an operation with result type A: `Some (st, r)`, the new state
+-- and the result, or `None` where this spec does not say what happens (calling a built-in it does
+-- not specify, converting a string to a number). The theorems say `Agrees (st.new, result) spec`:
+-- equal whenever the spec says something. Every `None` below is marked UNSPECIFIED.
+
+abbrev pub Sem : Type 0 → Type 0 → Type 0
+Sem H A = Option (St H × A)
+
+abbrev pub Agrees : {H A : Type 0} → St H × A → Sem H A → Type 0
+Agrees _ None = ⊤
+Agrees x (Some y) = x ≡ y
+
+-- Go on after a completion: with its value if it is normal; any other completion (return, break,
+-- continue, throw, halt) is the result.
+abbrev pub then : {H : Type 0} → Sem H Done → (St H → Value → Sem H Done) → Sem H Done
+then None _ = None
+then (Some (st, DNormal v)) k = k st v
+then (Some (st, DReturn v)) _ = Some (st, DReturn v)
+then (Some (st, DBreak)) _ = Some (st, DBreak)
+then (Some (st, DContinue)) _ = Some (st, DContinue)
+then (Some (st, DThrow v)) _ = Some (st, DThrow v)
+then (Some (st, DHalt h)) _ = Some (st, DHalt h)
+
+-- After an allocation: go on with the new cell or string, or halt (the heap budget is spent).
+abbrev pub alloc_then : {H : Type 0} → Option ℕ × St H → (St H → ℕ → St H × Done) → St H × Done
+alloc_then (Some c, st) k = k st c
+alloc_then (None, st) _ = (st, DHalt H_HEAP)
+
+-- After a write that may need heap: go on, or halt.
+abbrev pub ok_then : {H : Type 0} → Bool × St H → (St H → St H × Done) → St H × Done
+ok_then (true, st) k = k st
+ok_then (false, st) _ = (st, DHalt H_HEAP)
+
+-- Throwing a new error object `{ name, message }` (name and msg are strings of the heap).
+abbrev pub throw_error : {H : Type 0} → St H → ℕ → ℕ → St H × Done
+throw_error st name msg =
+    alloc_then (alloc st (CObj [])) (λ st1 c.
+    ok_then (set_prop st1 c A_NAME (VStr name)) (λ st2.
+    ok_then (set_prop st2 c A_MESSAGE (VStr msg)) (λ st3.
+    (st3, DThrow (VRef c)))))
+
+abbrev pub range_error : {H : Type 0} → St H → St H × Done
+range_error st = throw_error st A_RANGEERROR A_M_RANGE
+
+abbrev pub type_error : {H : Type 0} → St H → ℕ → St H × Done
+type_error st msg = throw_error st A_TYPEERROR msg
+
+-- A new string of bytes b as a value.
+abbrev pub string : {H : Type 0} → St H → List ℕ → St H × Done
+string st b = alloc_then (new_str st b) (λ st1 s. (st1, DNormal (VStr s)))
+
+-- The one-byte string at index i of string s; undefined past its end.
+abbrev pub char_at : {H : Type 0} → St H → ℕ → ℕ → St H × Done
+char_at st s i = cond (ltb i (length (str_at st s))) (string st [ get_or (str_at st s) i 0 ]) (st, DNormal VUndef)
+
+-- ToString, appending to `out`. The string heap starts with the program's atoms, which start with
+-- the known words (`lex::KNOWN`), so `str_at st A_UNDEFINED` is "undefined", `A_NULL` "null",
+-- `A_TRUE` "true", `A_FALSE` "false", `A_NAN` "NaN"; an object is "[object Object]", a closure
+-- "function () { [code] }" and a built-in or host function "function () { [native code] }".
+-- An array is its elements' texts joined by commas, undefined and null as empty (ECMAScript's
+-- Array.prototype.join), each element taking one step; arrays nest at most d deep (deeper is
+-- the halt `H_DEPTH`). The result is the new state, the text, and 0 or the halt that stopped it.
+
+-- What is appended for an element of an array, given the text of a value (`pt`).
+abbrev pub elem_text : {H : Type 0} → (St H → List ℕ → Value → St H × List ℕ × ℕ) → St H → List ℕ → Value
+    → St H × List ℕ × ℕ
+elem_text _ st out VUndef = (st, out, 0)
+elem_text _ st out VNull = (st, out, 0)
+elem_text pt st out v = pt st out v
+
+-- Go on after a part of a text: stop at a halt.
+abbrev pub text_then : {H : Type 0} → St H × List ℕ × ℕ → (St H → List ℕ → St H × List ℕ × ℕ) → St H × List ℕ × ℕ
+text_then (st, out, zero) k = k st out
+text_then (st, out, suc h) _ = (st, out, suc h)
+
+-- Elements i, i + 1, .. of array c, k of them, each after a step and (but the first) a comma.
+abbrev pub text_elems : {H : Type 0} → (St H → List ℕ → Value → St H × List ℕ × ℕ) → ℕ → St H → List ℕ → ℕ → ℕ
+    → St H × List ℕ × ℕ
+text_elems _ zero st out _ _ = (st, out, 0)
+text_elems pt (suc k) st out c i =
+    cond (tick st).0
+        (text_then (elem_text pt (tick st).1 (cond (ltb 0 i) (out ++ [ 44 ]) out) (elem_at (tick st).1 c i))
+            (λ st2 out2. text_elems pt k st2 out2 c (i + 1)))
+        (st, out, H_STEPS)
+
+-- The text of a value, with `arr` for arrays.
+abbrev pub text_with : {H : Type 0} → (St H → List ℕ → ℕ → St H × List ℕ × ℕ) → St H → List ℕ → Value
+    → St H × List ℕ × ℕ
+text_with _ st out VUndef = (st, out ++ str_at st A_UNDEFINED, 0)
+text_with _ st out VNull = (st, out ++ str_at st A_NULL, 0)
+text_with _ st out (VBool b) = (st, out ++ str_at st (cond b A_TRUE A_FALSE), 0)
+text_with _ st out (VInt n) = (st, out ++ int_text n, 0)
+text_with _ st out VNaN = (st, out ++ str_at st A_NAN, 0)
+text_with _ st out (VStr s) = (st, out ++ str_at st s, 0)
+text_with arr st out (VRef c) =
+    cond (eqb (kind st c) K_ARR) (arr st out c)
+        (cond (eqb (kind st c) K_FUN) (st, out ++ str_at st A_FUNCTION_TEXT, 0) (st, out ++ str_at st A_OBJECT_TEXT, 0))
+text_with _ st out (VNative k) = (st, out ++ str_at st (cond (leb N_FIRST_FN k) A_NATIVE_TEXT A_OBJECT_TEXT), 0)
+text_with _ st out (VHost _) = (st, out ++ str_at st A_NATIVE_TEXT, 0)
+
+-- An array's text, nested arrays at most d deep.
+abbrev pub array_text : {H : Type 0} → ℕ → St H → List ℕ → ℕ → St H × List ℕ × ℕ
+array_text zero st out _ = (st, out, H_DEPTH)
+array_text (suc d) st out c = text_elems (λ st1 out1 v. text_with (array_text d) st1 out1 v) (count st c) st out c 0
+
+abbrev pub put_text : {H : Type 0} → ℕ → St H → List ℕ → Value → St H × List ℕ × ℕ
+put_text d st out v = text_with (array_text d) st out v
+
+-- The text of a value: Err of a halt.
+abbrev pub text_result : {H : Type 0} → St H × List ℕ × ℕ → St H × Result (List ℕ) ℕ
+text_result (st, out, zero) = (st, Ok out)
+text_result (st, _, suc h) = (st, Err (suc h))
+
+abbrev pub to_text : {H : Type 0} → ℕ → St H → Value → St H × Result (List ℕ) ℕ
+to_text d st v = text_result (put_text d st [] v)
+
+-- The text of a value as a new string.
+abbrev pub text_value_of : {H : Type 0} → St H × Result (List ℕ) ℕ → St H × Done
+text_value_of (st, Ok t) = string st t
+text_value_of (st, Err h) = (st, DHalt h)
+
+abbrev pub text_value : {H : Type 0} → ℕ → St H → Value → St H × Done
+text_value d st v = text_value_of (to_text d st v)
+
+-- ToPrimitive: an object, array or function is its text (a new string); others stay.
+abbrev pub to_prim : {H : Type 0} → ℕ → St H → Value → St H × Done
+to_prim d st (VRef c) = text_value d st (VRef c)
+to_prim d st (VNative k) = text_value d st (VNative k)
+to_prim d st (VHost k) = text_value d st (VHost k)
+to_prim _ st v = (st, DNormal v)
+
+-- ToNumber of a primitive. UNSPECIFIED for a string (StringToNumber).
+abbrev pub prim_number : {H : Type 0} → St H → Value → Sem H Done
+prim_number st VUndef = Some (st, DNormal VNaN)
+prim_number st VNull = Some (st, DNormal (VInt (pos 0)))
+prim_number st (VBool b) = Some (st, DNormal (VInt (cond b (pos 1) (pos 0))))
+prim_number st (VInt n) = Some (st, DNormal (VInt n))
+prim_number st VNaN = Some (st, DNormal VNaN)
+prim_number _ (VStr _) = None
+prim_number st _ = Some (st, DNormal VNaN)
+
+-- ToNumber.
+abbrev pub to_number : {H : Type 0} → ℕ → St H → Value → Sem H Done
+to_number d st v = then (Some (to_prim d st v)) (λ st1 p. prim_number st1 p)
+
+-- An arithmetic operator on two numbers (`specs/Numbers.antt`): a RangeError where the exact
+-- result is no number of this engine.
+abbrev pub arith_done : {H : Type 0} → St H → Option Value → St H × Done
+arith_done st (Some v) = (st, DNormal v)
+arith_done st None = range_error st
+
+abbrev pub arith : {H : Type 0} → St H → ℕ → Value → Value → St H × Done
+arith st op a b = arith_done st (arith_value op a b)
+
+-- ---- Comparisons
+
+abbrev pub nullish : Value → Bool
+nullish VUndef = true
+nullish VNull = true
+nullish _ = false
+
+abbrev pub is_object : Value → Bool
+is_object (VRef _) = true
+is_object (VNative _) = true
+is_object (VHost _) = true
+is_object _ = false
+
+abbrev pub is_string : Value → Bool
+is_string (VStr _) = true
+is_string _ = false
+
+-- Byte-wise order of strings (ECMAScript compares code units; here strings are bytes).
+abbrev pub bytes_lt : List ℕ → List ℕ → Bool
+bytes_lt [] [] = false
+bytes_lt [] (_ ∷ _) = true
+bytes_lt (_ ∷ _) [] = false
+bytes_lt (x ∷ xs) (y ∷ ys) = cond (eqb x y) (bytes_lt xs ys) (ltb x y)
+
+-- A primitive as a number for `==`: None for a string. UNSPECIFIED (StringToNumber).
+abbrev pub eq_number : Value → Option Value
+eq_number (VStr _) = None
+eq_number (VBool b) = Some (VInt (cond b (pos 1) (pos 0)))
+eq_number v = Some v
+
+abbrev pub loose_nums : {H : Type 0} → St H → Option Value → Option Value → Sem H Done
+loose_nums st (Some x) (Some y) = Some (st, DNormal (VBool (strict_eq st x y)))
+loose_nums _ _ _ = None
+
+abbrev pub loose_prims : {H : Type 0} → St H → Value → Value → Sem H Done
+loose_prims st (VStr x) (VStr y) = Some (st, DNormal (VBool (bytes_eq (str_at st x) (str_at st y))))
+loose_prims st a b = loose_nums st (eq_number a) (eq_number b)
+
+-- `==` (IsLooselyEqual): undefined and null equal each other only; two objects by identity;
+-- otherwise both to primitives, two strings by their bytes, else both as numbers.
+abbrev pub loose_eq : {H : Type 0} → ℕ → St H → Value → Value → Sem H Done
+loose_eq d st a b =
+    cond (nullish a || nullish b) (Some (st, DNormal (VBool (nullish a && nullish b))))
+        (cond (is_object a && is_object b) (Some (st, DNormal (VBool (strict_eq st a b))))
+            (then (Some (to_prim d st a)) (λ st1 pa.
+             then (Some (to_prim d st1 b)) (λ st2 pb. loose_prims st2 pa pb))))
+
+abbrev pub less_nums : Value → Value → Value
+less_nums (VInt x) (VInt y) = VBool (ltb_ℤ x y)
+less_nums _ _ = VUndef
+
+abbrev pub less_prims : {H : Type 0} → St H → Value → Value → Sem H Done
+less_prims st (VStr x) (VStr y) = Some (st, DNormal (VBool (bytes_lt (str_at st x) (str_at st y))))
+less_prims st a b =
+    then (prim_number st a) (λ st1 na. then (prim_number st1 b) (λ st2 nb. Some (st2, DNormal (less_nums na nb))))
+
+-- IsLessThan: true or false, or undefined when a number is NaN.
+abbrev pub less : {H : Type 0} → ℕ → St H → Value → Value → Sem H Done
+less d st a b =
+    then (Some (to_prim d st a)) (λ st1 pa. then (Some (to_prim d st1 b)) (λ st2 pb. less_prims st2 pa pb))
+
+-- Go on after a text: halt if it did.
+abbrev pub halt_then : {H : Type 0} → St H × List ℕ × ℕ → (St H → List ℕ → St H × Done) → St H × Done
+halt_then (st, out, zero) k = k st out
+halt_then (st, _, suc h) _ = (st, DHalt (suc h))
+
+-- The two texts joined, as a new string.
+abbrev pub concat_text : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+concat_text d st a b =
+    halt_then (put_text d st [] a) (λ st1 t1. halt_then (put_text d st1 t1 b) (λ st2 t2. string st2 t2))
+
+-- `+`: both to primitives; a string on either side joins the texts, else both as numbers.
+abbrev pub plus : {H : Type 0} → ℕ → St H → Value → Value → Sem H Done
+plus d st a b =
+    then (Some (to_prim d st a)) (λ st1 pa.
+    then (Some (to_prim d st1 b)) (λ st2 pb.
+    cond (is_string pa || is_string pb) (Some (concat_text d st2 pa pb))
+        (then (prim_number st2 pa) (λ st3 na.
+         then (prim_number st3 pb) (λ st4 nb. Some (arith st4 P_ADD na nb))))))
+
+abbrev pub eq_result : {H : Type 0} → ℕ → Sem H Done → Sem H Done
+eq_result op (Some (st, DNormal (VBool x))) = Some (st, DNormal (VBool (cond (eqb op P_EQ) x (not x))))
+eq_result _ r = r
+
+-- a < b and a > b are IsLessThan(a, b) and (b, a); a >= b and a <= b their negations; undefined
+-- (a NaN) gives false.
+abbrev pub cmp_result : {H : Type 0} → ℕ → Sem H Done → Sem H Done
+cmp_result op (Some (st, DNormal (VBool x))) =
+    Some (st, DNormal (VBool (cond (eqb op P_LT || eqb op P_GT) x (not x))))
+cmp_result _ (Some (st, DNormal _)) = Some (st, DNormal (VBool false))
+cmp_result _ r = r
+
+-- A binary operator other than `in`, `&&`, `||`, `??`: `===`, `!==`, `==`, `!=`, `<`, `>`, `<=`,
+-- `>=`, `+`, and `-`, `*`, `/`, `%` on both operands as numbers.
+abbrev pub binop : {H : Type 0} → ℕ → St H → ℕ → Value → Value → Sem H Done
+binop d st op a b =
+    cond (eqb op P_SEQ) (Some (st, DNormal (VBool (strict_eq st a b))))
+    (cond (eqb op P_SNE) (Some (st, DNormal (VBool (not (strict_eq st a b)))))
+    (cond (eqb op P_EQ || eqb op P_NE) (eq_result op (loose_eq d st a b))
+    (cond (eqb op P_LT || eqb op P_GT || eqb op P_LE || eqb op P_GE)
+        (cmp_result op (cond (eqb op P_LT || eqb op P_GE) (less d st a b) (less d st b a)))
+    (cond (eqb op P_ADD) (plus d st a b)
+        (then (to_number d st a) (λ st1 na. then (to_number d st1 b) (λ st2 nb. Some (arith st2 op na nb))))))))
+
+-- ---- Property access
+
+-- The index a key names: decimal digits without a leading zero, at most 15 of them.
+abbrev pub key_digits : List ℕ → ℕ → Option ℕ
+key_digits [] v = Some v
+key_digits (c ∷ cs) v =
+    cond (leb 48 c && leb c 57) (key_digits cs ((v % 1000000000000000) * 10 + (c - 48))) None
+
+abbrev pub key_index : List ℕ → Option ℕ
+key_index k = cond (eqb (length k) 0 || ltb 15 (length k) || (ltb 1 (length k) && eqb (get_or k 0 0) 48))
+    None (key_digits k 0)
+
+-- A count as a number.
+abbrev pub count_value : ℕ → Value
+count_value n = VInt (pos (cond (ltb n 9007199254740991) n 0))
+
+-- The members of the built-in namespaces Math, JSON, Object and Array.
+abbrev pub native_member : ℕ → List ℕ → Value
+native_member ns k =
+    cond (eqb ns N_MATH)
+        (cond (bytes_eq k [ 102, 108, 111, 111, 114 ]) (VNative N_FLOOR)
+        (cond (bytes_eq k [ 99, 101, 105, 108 ]) (VNative N_CEIL)
+        (cond (bytes_eq k [ 97, 98, 115 ]) (VNative N_ABS)
+        (cond (bytes_eq k [ 109, 105, 110 ]) (VNative N_MIN)
+        (cond (bytes_eq k [ 109, 97, 120 ]) (VNative N_MAX)
+        (cond (bytes_eq k [ 114, 111, 117, 110, 100 ]) (VNative N_ROUND) VUndef))))))
+    (cond (eqb ns N_JSON)
+        (cond (bytes_eq k [ 115, 116, 114, 105, 110, 103, 105, 102, 121 ]) (VNative N_STRINGIFY) VUndef)
+    (cond (eqb ns N_OBJECT)
+        (cond (bytes_eq k [ 107, 101, 121, 115 ]) (VNative N_KEYS) VUndef)
+    (cond (eqb ns N_ARRAY)
+        (cond (bytes_eq k [ 105, 115, 65, 114, 114, 97, 121 ]) (VNative N_ISARRAY) VUndef)
+        VUndef)))
+
+abbrev pub length_key : List ℕ
+length_key = [ 108, 101, 110, 103, 116, 104 ]
+
+abbrev pub found_index : {H : Type 0} → St H → Option ℕ → (ℕ → St H × Done) → St H × Done
+found_index _ (Some i) k = k i
+found_index st None _ = (st, DNormal VUndef)
+
+abbrev pub prop_value : {H : Type 0} → St H → ℕ → Option ℕ → Value
+prop_value st c (Some i) = (prop_at st c i).val
+prop_value _ _ None = VUndef
+
+-- Property k (bytes) of a value: of a string its length and its one-byte strings by index, of
+-- an array its length and its elements, of an object its own property (there is no prototype),
+-- of a namespace its member; undefined otherwise; a TypeError on undefined and null.
+abbrev pub get_bytes : {H : Type 0} → St H → Value → List ℕ → St H × Done
+get_bytes st VUndef _ = type_error st A_M_NULL_PROP
+get_bytes st VNull _ = type_error st A_M_NULL_PROP
+get_bytes st (VStr s) k =
+    cond (bytes_eq k length_key) (st, DNormal (count_value (length (str_at st s))))
+        (found_index st (key_index k) (λ i. char_at st s i))
+get_bytes st (VRef c) k =
+    cond (eqb (kind st c) K_ARR)
+        (cond (bytes_eq k length_key) (st, DNormal (count_value (count st c)))
+            (found_index st (key_index k) (λ i. (st, DNormal (elem_at st c i)))))
+        (cond (eqb (kind st c) K_OBJ) (st, DNormal (prop_value st c (prop_in st c k))) (st, DNormal VUndef))
+get_bytes st (VNative ns) k = (st, DNormal (native_member ns k))
+get_bytes st _ _ = (st, DNormal VUndef)
+
+abbrev pub key_text_then : {H : Type 0} → St H × Result (List ℕ) ℕ → (St H → List ℕ → St H × Done) → St H × Done
+key_text_then (st, Ok k) f = f st k
+key_text_then (st, Err h) _ = (st, DHalt h)
+
+-- Property `key` (a value) of v: an integer key of an array or string directly, a string key by
+-- its bytes, any other key by its text.
+abbrev pub get_by_text : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+get_by_text d st v key = key_text_then (to_text d st key) (λ st1 k. get_bytes st1 v k)
+
+abbrev pub get_key : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+get_key d st (VRef c) (VInt i) =
+    cond (eqb (kind st c) K_ARR) (st, DNormal (cond (ltb_ℤ i (pos 0)) VUndef (elem_at st c (magnitude i))))
+        (get_by_text d st (VRef c) (VInt i))
+get_key d st (VStr s) (VInt i) =
+    cond (leb_ℤ (pos 0) i) (char_at st s (magnitude i)) (get_by_text d st (VStr s) (VInt i))
+get_key _ st (VStr s) (VStr ks) = get_bytes st (VStr s) (str_at st ks)
+get_key _ st (VRef c) (VStr ks) = get_bytes st (VRef c) (str_at st ks)
+get_key d st v key = get_by_text d st v key
+
+-- k undefined elements appended to array c, each for one unit of heap (false: the heap ran out).
+abbrev pub fill : {H : Type 0} → St H → ℕ → ℕ → Bool × St H
+fill st _ zero = (true, st)
+fill st c (suc k) = cond (push_elem st c VUndef).0 (fill (push_elem st c VUndef).1 c k) (false, (push_elem st c VUndef).1)
+
+-- Element i of array c set to v; past the end the array grows, the gap filled with undefined.
+abbrev pub put_index : {H : Type 0} → St H → ℕ → ℕ → Value → St H × Done
+put_index st c i v =
+    cond (ltb i (count st c)) (set_elem st c i v, DNormal v)
+        (cond (ltb (st.limit - st.used) (i - count st c)) (st, DHalt H_HEAP)
+            (ok_then (fill st c (i - count st c)) (λ st1. ok_then (push_elem st1 c v) (λ st2. (st2, DNormal v)))))
+
+-- k elements removed from the end of array c.
+abbrev pub pops : {H : Type 0} → St H → ℕ → ℕ → St H
+pops st _ zero = st
+pops st c (suc k) = pops (pop_elem st c).1 c k
+
+-- The length of array c set: longer fills with undefined, shorter drops elements.
+abbrev pub put_length : {H : Type 0} → St H → ℕ → ℕ → St H × Done
+put_length st c len =
+    cond (ltb (count st c) len) (put_index st c (len - 1) VUndef) (pops st c (count st c - len), DNormal VUndef)
+
+abbrev pub normal_as : {H : Type 0} → Value → St H × Done → St H × Done
+normal_as v (st, DNormal _) = (st, DNormal v)
+normal_as _ r = r
+
+abbrev pub index_put : {H : Type 0} → St H → ℕ → Option ℕ → Value → St H × Done
+index_put st c (Some i) v = put_index st c i v
+index_put st _ None _ = type_error st A_M_UNSUPPORTED
+
+-- `arr.length = v`: v a number of this engine at least 0, else a RangeError.
+abbrev pub length_put : {H : Type 0} → St H → ℕ → Value → St H × Done
+length_put st c (VInt n) = cond (ltb_ℤ n (pos 0)) (range_error st) (normal_as (VInt n) (put_length st c (magnitude n)))
+length_put st _ _ = range_error st
+
+-- A write to an array: by integer key, by `length`, or by a key that names an index.
+abbrev pub array_put : {H : Type 0} → ℕ → St H → ℕ → Value → Value → St H × Done
+array_put _ st c (VInt i) v = index_put st c (cond (leb_ℤ (pos 0) i) (Some (magnitude i)) None) v
+array_put d st c key v =
+    key_text_then (to_text d st key) (λ st1 k.
+        cond (bytes_eq k length_key) (length_put st1 c v) (index_put st1 c (key_index k) v))
+
+-- The key of an object write as a string of the heap: a string key itself, any other its text
+-- as a new string.
+abbrev pub obj_put : {H : Type 0} → St H → ℕ → ℕ → Value → St H × Done
+obj_put st c s v = ok_then (set_prop st c s v) (λ st1. (st1, DNormal v))
+
+abbrev pub object_put : {H : Type 0} → ℕ → St H → ℕ → Value → Value → St H × Done
+object_put _ st c (VStr s) v = obj_put st c s v
+object_put d st c key v =
+    key_text_then (to_text d st key) (λ st1 k. alloc_then (new_str st1 k) (λ st2 s. obj_put st2 c s v))
+
+-- `v[key] = val`: arrays and objects; a TypeError on undefined and null and anything else.
+abbrev pub put_key : {H : Type 0} → ℕ → St H → Value → Value → Value → St H × Done
+put_key d st (VRef c) key v =
+    cond (eqb (kind st c) K_ARR) (array_put d st c key v)
+        (cond (eqb (kind st c) K_OBJ) (object_put d st c key v) (type_error st A_M_UNSUPPORTED))
+put_key _ st VUndef _ _ = type_error st A_M_NULL_PROP
+put_key _ st VNull _ _ = type_error st A_M_NULL_PROP
+put_key _ st _ _ _ = type_error st A_M_UNSUPPORTED
+
+abbrev pub is_some : Option ℕ → Bool
+is_some (Some _) = true
+is_some None = false
+
+abbrev pub index_in : Option ℕ → ℕ → Bool
+index_in (Some i) n = ltb i n
+index_in None _ = false
+
+-- `key in v`: of an array its length and its indices, of an object its own properties; a
+-- TypeError if v is no object.
+abbrev pub has_key : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+has_key d st key (VRef c) =
+    key_text_then (to_text d st key) (λ st1 k.
+        cond (eqb (kind st1 c) K_ARR)
+            (st1, DNormal (VBool (bytes_eq k length_key || index_in (key_index k) (count st1 c))))
+            (st1, DNormal (VBool (is_some (prop_in st1 c k)))))
+has_key _ st _ _ = type_error st A_M_UNSUPPORTED

@@ -1,0 +1,357 @@
+-- What a script means: a big-step semantics of the syntax tree (`Program`, `Node` in src/lib.rt)
+-- over the heap (`specs/Heap.antt`) and the operators (`specs/Ops.antt`), with the three budgets
+-- as outcomes.
+--
+-- Read against ECMAScript (strict mode) with the departures listed in README.md. Each evaluation
+-- of an expression or a statement first takes one level of the depth budget `d` (none left: the
+-- halt `H_DEPTH`) and one step (none left: `H_STEPS`); running out of heap is `H_HEAP`. A halt
+-- is a completion that nothing catches.
+--
+-- The result of an evaluation is a completion (`Done`): normal with a value, return with a value,
+-- break, continue, throw with a value, or a halt. `then` (specs/Ops.antt) goes on after a normal
+-- completion and passes any other on, which is how abrupt completions propagate.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
+    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN,
+    Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
+    Reply, Program, Node, Place, PVar, PKey,
+    A_UNDEFINED, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
+    A_ERROR, A_TYPEERROR, A_RANGEERROR, A_SYNTAXERROR, A_OBJECT, A_ARRAY,
+    KW_TYPEOF, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
+    P_ADD_ASSIGN, P_SUB_ASSIGN, P_MUL_ASSIGN, P_DIV_ASSIGN, P_MOD, P_MUL, P_DIV
+from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str
+from Rattle.script.specs.Numbers use truthy, type_of
+from Rattle.script.specs.Ops use Sem, then, alloc_then, ok_then, throw_error, type_error, string, put_text,
+    to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then
+
+-- ---- The program
+
+-- Node i (`Nothing` out of range).
+abbrev pub node_at : Program → ℕ → Node
+node_at p i = get_or p.nodes i Node.Nothing
+
+-- The node indices of list (s, n) (empty if out of range).
+abbrev pub items : Program → ℕ → ℕ → List ℕ
+items p s n = cond (leb s (length p.lists) && leb n (length p.lists - s)) (drop s (take (s + n) p.lists)) []
+
+-- ---- Completions
+
+-- A completion as the result of an evaluation that may also give some other result.
+abbrev pub stop_with : {H A : Type 0} → St H → Done → Sem H (Result A Done)
+stop_with st r = Some (st, Err r)
+
+abbrev pub stop_pair : {H A : Type 0} → St H × Done → Sem H (Result A Done)
+stop_pair (st, r) = Some (st, Err r)
+
+-- After an allocation or a write that may need heap, in an evaluation.
+abbrev pub alloc_go : {H : Type 0} → Option ℕ × St H → (St H → ℕ → Sem H Done) → Sem H Done
+alloc_go (Some c, st) k = k st c
+alloc_go (None, st) _ = Some (st, DHalt H_HEAP)
+
+abbrev pub ok_go : {H : Type 0} → Bool × St H → (St H → Sem H Done) → Sem H Done
+ok_go (true, st) k = k st
+ok_go (false, st) _ = Some (st, DHalt H_HEAP)
+
+abbrev pub thrown_as_value : {H : Type 0} → St H × Done → St H × Done
+thrown_as_value (st, DThrow v) = (st, DNormal v)
+thrown_as_value r = r
+
+-- Go on after a completion that should be normal: with its value, or stop with it.
+abbrev pub then_r : {H A : Type 0} → Sem H Done → (St H → Value → Sem H (Result A Done)) → Sem H (Result A Done)
+then_r None _ = None
+then_r (Some (st, DNormal v)) k = k st v
+then_r (Some (st, DReturn v)) _ = stop_with st (DReturn v)
+then_r (Some (st, DBreak)) _ = stop_with st DBreak
+then_r (Some (st, DContinue)) _ = stop_with st DContinue
+then_r (Some (st, DThrow v)) _ = stop_with st (DThrow v)
+then_r (Some (st, DHalt h)) _ = stop_with st (DHalt h)
+
+-- Go on with a result, or end with the completion that stopped it.
+abbrev pub with_ok : {H A : Type 0} → Sem H (Result A Done) → (St H → A → Sem H Done) → Sem H Done
+with_ok None _ = None
+with_ok (Some (st, Ok x)) k = k st x
+with_ok (Some (st, Err r)) _ = Some (st, r)
+
+-- ---- Evaluators by depth
+--
+-- `Lv H` holds what an evaluation at depth budget `d` uses: the host's contract `ans`, the program,
+-- `d`, and the evaluation of an expression and of a statement with `d` levels left (each a
+-- function of the state, the scope and the node). `ev ans p d` is that record; it is defined by
+-- recursion on `d` below, from the functions that evaluate one node given `ev ans p d` for its
+-- parts.
+pub record Lv (H : Type 0) : Type 0 where
+  pub ans : H → ℕ → List Value → List (List ℕ) → H × Reply
+  pub prog : Program
+  pub d : ℕ
+  pub expr : St H → ℕ → ℕ → Sem H Done
+  pub stmt : St H → ℕ → ℕ → Sem H Done
+
+-- ---- Variables
+
+abbrev pub reference_error : {H : Type 0} → St H → ℕ → St H × Done
+reference_error st msg = throw_error st A_REFERENCEERROR msg
+
+-- Reading a variable: the nearest binding of the name in the scope chain; a ReferenceError if
+-- there is none, or if it is a `let`/`const` not yet initialized (the temporal dead zone).
+abbrev pub bound_value : {H : Type 0} → St H → Bind → St H × Done
+bound_value st b = cond b.ready (st, DNormal b.val) (reference_error st A_M_TDZ)
+
+abbrev pub read_found : {H : Type 0} → St H → Option (ℕ × ℕ) → St H × Done
+read_found st None = reference_error st A_M_NOT_DEFINED
+read_found st (Some (c, i)) = bound_value st (bind_at st c i)
+
+abbrev pub read_var : {H : Type 0} → St H → ℕ → ℕ → St H × Done
+read_var st env name = read_found st (lookup st env name)
+
+-- ---- Expressions
+
+-- A template literal: its pieces and the texts of its expressions, left to right, joined.
+abbrev pub text_go : {H : Type 0} → St H × List ℕ × ℕ → (St H → List ℕ → Sem H Done) → Sem H Done
+text_go (st, out, zero) k = k st out
+text_go (st, _, suc h) _ = Some (st, DHalt (suc h))
+
+abbrev pub template_go : {H : Type 0} → Lv H → St H → ℕ → List ℕ → List ℕ → Sem H Done
+template_go _ st _ out [] = Some (string st out)
+template_go L st env out (x ∷ xs) =
+    then (L.expr st env x) (λ st1 v. text_go (put_text L.d st1 out v) (λ st2 out2. template_go L st2 env out2 xs))
+
+abbrev pub template : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+template L st env s n = template_go L st env [] (items L.prog s n)
+
+-- A list of expressions, left to right: their values, or the completion that stopped them.
+abbrev pub list_go : {H : Type 0} → Lv H → St H → ℕ → List Value → List ℕ → Sem H (Result (List Value) Done)
+list_go _ st _ vals [] = Some (st, Ok vals)
+list_go L st env vals (x ∷ xs) = then_r (L.expr st env x) (λ st1 v. list_go L st1 env (vals ++ [ v ]) xs)
+
+abbrev pub ev_list : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H (Result (List Value) Done)
+ev_list L st env s n = list_go L st env [] (items L.prog s n)
+
+-- An array literal: a new array of the values.
+abbrev pub array_lit : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+array_lit L st env s n =
+    with_ok (ev_list L st env s n) (λ st1 vals. Some (alloc_then (alloc st1 (CArr vals)) (λ st2 c. (st2, DNormal (VRef c)))))
+
+-- An object literal: a new object, then each property's value set in order.
+abbrev pub prop_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → Node → (St H → Sem H Done) → Sem H Done
+prop_go L st env c (Node.Prop k e) more =
+    then (L.expr st env e) (λ st1 v. ok_go (set_prop st1 c k v) more)
+prop_go _ st _ _ _ more = more st
+
+abbrev pub props_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → List ℕ → Sem H Done
+props_go _ st _ c [] = Some (st, DNormal (VRef c))
+props_go L st env c (x ∷ xs) = prop_go L st env c (node_at L.prog x) (λ st1. props_go L st1 env c xs)
+
+abbrev pub object_lit : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+object_lit L st env s n = alloc_go (alloc st (CObj [])) (λ st1 c. props_go L st1 env c (items L.prog s n))
+
+-- A closure of function node e in scope env. A named function expression also gets a scope of
+-- its own that binds its name to the closure (constant).
+abbrev pub mk_bind : ℕ → Value → Bool → Bool → Bind
+mk_bind name v konst ready = record { name = name; val = v; konst = konst; ready = ready }
+
+abbrev pub closure : {H : Type 0} → St H → ℕ → ℕ → ℕ → St H × Done
+closure st e name env =
+    cond (eqb name 0)
+        (alloc_then (alloc st (CFun e env)) (λ st1 c. (st1, DNormal (VRef c))))
+        (alloc_then (alloc st (CScope env [])) (λ st1 sc.
+         alloc_then (alloc st1 (CFun e sc)) (λ st2 c.
+         ok_then (add_bind st2 sc (mk_bind name (VRef c) true true)) (λ st3. (st3, DNormal (VRef c))))))
+
+-- `typeof x` of a name bound nowhere is "undefined" (and x is not evaluated).
+abbrev pub unbound_in : {H : Type 0} → St H → ℕ → Node → Bool
+unbound_in st env (Node.Ident a) = elim (lookup st env a) [ None ↦ true | Some _ ↦ false ]
+unbound_in _ _ _ = false
+
+-- `typeof`, `!`, `-`, `+` of a value.
+abbrev pub unary_value : {H : Type 0} → ℕ → St H → ℕ → Value → Sem H Done
+unary_value d st op v =
+    cond (eqb op (KW_TYPEOF + 100)) (Some (st, DNormal (VStr (type_of st v))))
+    (cond (eqb op P_NOT) (Some (st, DNormal (VBool (not (truthy st v)))))
+        (then (to_number d st v) (λ st1 n. cond (eqb op P_SUB) (Some (arith st1 P_SUB (VInt (pos 0)) n)) (Some (st1, DNormal n)))))
+
+abbrev pub unary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
+unary L st env op x =
+    cond (eqb op (KW_TYPEOF + 100) && unbound_in st env (node_at L.prog x)) (Some (st, DNormal (VStr A_UNDEFINED)))
+        (then (L.expr st env x) (λ st1 v. unary_value L.d st1 op v))
+
+-- Where an assignment target writes: a variable (a ReferenceError if the name is bound nowhere),
+-- or a property of the value of an expression; anything else is a TypeError.
+abbrev pub place_of : {H : Type 0} → Lv H → St H → ℕ → Node → Sem H (Result Place Done)
+place_of _ st env (Node.Ident a) = elim (lookup st env a) [
+    Some (c, i) ↦ Some (st, Ok (PVar c i))
+  | None ↦ stop_pair (reference_error st A_M_NOT_DEFINED) ]
+place_of L st env (Node.Member o k) = then_r (L.expr st env o) (λ st1 v. Some (st1, Ok (PKey v (VStr k))))
+place_of L st env (Node.Index o i) =
+    then_r (L.expr st env o) (λ st1 ov. then_r (L.expr st1 env i) (λ st2 iv. Some (st2, Ok (PKey ov iv))))
+place_of _ st _ _ = stop_pair (type_error st A_M_UNSUPPORTED)
+
+abbrev pub place : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H (Result Place Done)
+place L st env t = place_of L st env (node_at L.prog t)
+
+-- Reading a place.
+abbrev pub get_place : {H : Type 0} → ℕ → St H → Place → St H × Done
+get_place _ st (PVar c i) = bound_value st (bind_at st c i)
+get_place d st (PKey o k) = get_key d st o k
+
+-- Writing a place: a variable in its dead zone is a ReferenceError, a constant a TypeError.
+abbrev pub put_var : {H : Type 0} → St H → ℕ → ℕ → Bind → Value → St H × Done
+put_var st c i b v =
+    cond b.ready
+        (cond b.konst (type_error st A_M_CONST) (set_bind st c i (mk_bind b.name v false true), DNormal v))
+        (reference_error st A_M_TDZ)
+
+abbrev pub put_place : {H : Type 0} → ℕ → St H → Place → Value → St H × Done
+put_place _ st (PVar c i) v = put_var st c i (bind_at st c i) v
+put_place d st (PKey o k) v = put_key d st o k v
+
+-- `++x`, `x++`, `--x`, `x--`: the old value as a number, one added or taken, written back; the
+-- value is the new number for a prefix, the old one for a postfix.
+abbrev pub step_op : ℕ → ℕ
+step_op op = cond (eqb op P_INC) P_ADD P_SUB
+
+abbrev pub normal_then : {H : Type 0} → St H × Done → (St H → Value → St H × Done) → St H × Done
+normal_then (st, DNormal v) k = k st v
+normal_then r _ = r
+
+abbrev pub bump : {H : Type 0} → ℕ → St H → Place → ℕ → Bool → Value → St H × Done
+bump d st pl op pre n =
+    normal_then (arith st (step_op op) n (VInt (pos 1))) (λ st1 new.
+    normal_then (put_place d st1 pl new) (λ st2 _. (st2, DNormal (cond pre new n))))
+
+abbrev pub update : {H : Type 0} → Lv H → St H → ℕ → ℕ → Bool → ℕ → Sem H Done
+update L st env op pre t =
+    with_ok (place L st env t) (λ st1 pl.
+    then (Some (get_place L.d st1 pl)) (λ st2 old.
+    then (to_number L.d st2 old) (λ st3 n. Some (bump L.d st3 pl op pre n))))
+
+-- A binary operator: both operands left to right, then `in` or the operator (specs/Ops.antt).
+abbrev pub binary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+binary L st env op a b =
+    then (L.expr st env a) (λ st1 va.
+    then (L.expr st1 env b) (λ st2 vb.
+    cond (eqb op OP_IN) (Some (has_key L.d st2 va vb)) (binop L.d st2 op va vb)))
+
+-- `&&`, `||`, `??`: the right operand only if the left one does not decide.
+abbrev pub nullish_value : Value → Bool
+nullish_value VUndef = true
+nullish_value VNull = true
+nullish_value _ = false
+
+abbrev pub logic : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+logic L st env op a b =
+    then (L.expr st env a) (λ st1 va.
+    cond (cond (eqb op P_AND) (truthy st1 va) (cond (eqb op P_OR) (not (truthy st1 va)) (nullish_value va)))
+        (L.expr st1 env b) (Some (st1, DNormal va)))
+
+-- The operator of a compound assignment.
+abbrev pub op_of : ℕ → ℕ
+op_of op = cond (eqb op P_ADD_ASSIGN) P_ADD (cond (eqb op P_SUB_ASSIGN) P_SUB (cond (eqb op P_MUL_ASSIGN) P_MUL
+    (cond (eqb op P_DIV_ASSIGN) P_DIV P_MOD)))
+
+-- `t = x`: the place first, then the value, then the write. `t op= x`: the place, its old value,
+-- the value of x, the operator, the write.
+abbrev pub assign : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+assign L st env op t x =
+    with_ok (place L st env t) (λ st1 pl.
+    cond (eqb op P_ASSIGN)
+        (then (L.expr st1 env x) (λ st2 v. Some (put_place L.d st2 pl v)))
+        (then (Some (get_place L.d st1 pl)) (λ st2 old.
+         then (L.expr st2 env x) (λ st3 v.
+         then (binop L.d st3 (op_of op) old v) (λ st4 r. Some (put_place L.d st4 pl r))))))
+
+-- An error object `{ name, message }` (not thrown), the message the text of the first argument
+-- (empty if it is missing or undefined).
+abbrev pub error_with : {H : Type 0} → St H → ℕ → ℕ → St H × Done
+error_with st name msg = thrown_as_value (throw_error st name msg)
+
+abbrev pub make_error : {H : Type 0} → ℕ → St H → ℕ → List Value → St H × Done
+make_error _ st name [] = error_with st name A_EMPTY
+make_error _ st name (VUndef ∷ _) = error_with st name A_EMPTY
+make_error _ st name (VStr s ∷ _) = error_with st name s
+make_error d st name (v ∷ _) = key_text_then (to_text d st v) (λ st1 t. alloc_then (new_str st1 t) (λ st2 s. error_with st2 name s))
+
+-- `new C(args)`: the error constructors, `Object` and `Array` (both ignore their arguments).
+abbrev pub new_with : {H : Type 0} → ℕ → St H → ℕ → List Value → St H × Done
+new_with d st a args =
+    cond (eqb a A_ERROR || eqb a A_TYPEERROR || eqb a A_RANGEERROR || eqb a A_REFERENCEERROR || eqb a A_SYNTAXERROR)
+        (make_error d st a args)
+    (cond (eqb a A_OBJECT) (alloc_then (alloc st (CObj [])) (λ st1 c. (st1, DNormal (VRef c))))
+    (cond (eqb a A_ARRAY) (alloc_then (alloc st (CArr [])) (λ st1 c. (st1, DNormal (VRef c))))
+        (type_error st A_M_UNSUPPORTED)))
+
+abbrev pub name_of : Node → ℕ
+name_of (Node.Ident a) = a
+name_of _ = 0
+
+abbrev pub new_expr : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+new_expr L st env c s n =
+    with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args))
+
+-- One expression node, after its step.
+abbrev pub expr_node : {H : Type 0} → Lv H → St H → ℕ → ℕ → Node → Sem H Done
+expr_node _ st _ _ (Node.Num v) = Some (st, DNormal (VInt v))
+expr_node _ st _ _ (Node.Str a) = Some (st, DNormal (VStr a))
+expr_node _ st _ _ (Node.Bool b) = Some (st, DNormal (VBool b))
+expr_node _ st _ _ Node.Null = Some (st, DNormal VNull)
+expr_node _ st env _ (Node.Ident a) = Some (read_var st env a)
+expr_node L st env _ (Node.Tpl s n) = template L st env s n
+expr_node L st env _ (Node.Arr s n) = array_lit L st env s n
+expr_node L st env _ (Node.Obj s n) = object_lit L st env s n
+expr_node _ st env e (Node.Func name _ _ _ _ _ _ _) = Some (closure st e name env)
+expr_node L st env _ (Node.Unary op x) = unary L st env op x
+expr_node L st env _ (Node.Update op pre t) = update L st env op pre t
+expr_node L st env _ (Node.Bin op a b) = binary L st env op a b
+expr_node L st env _ (Node.Logic op a b) = logic L st env op a b
+expr_node L st env _ (Node.Cond c a b) =
+    then (L.expr st env c) (λ st1 cv. cond (truthy st1 cv) (L.expr st1 env a) (L.expr st1 env b))
+expr_node L st env _ (Node.Assign op t x) = assign L st env op t x
+expr_node L st env _ (Node.Comma a b) = then (L.expr st env a) (λ st1 _. L.expr st1 env b)
+expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. Some (get_key L.d st1 ov (VStr k)))
+expr_node L st env _ (Node.Index o i) =
+    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. Some (get_key L.d st2 ov iv)))
+-- UNSPECIFIED (stage 1): calls.
+expr_node _ _ _ _ (Node.Call _ _ _) = None
+expr_node L st env _ (Node.New c s n) = new_expr L st env c s n
+expr_node _ st _ _ _ = Some (st, DNormal VUndef)
+
+-- An expression: one step, then its node.
+abbrev pub expr_at : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H Done
+expr_at L st env e = cond (tick st).0 (expr_node L (tick st).1 env e (node_at L.prog e)) (Some (st, DHalt H_STEPS))
+
+-- UNSPECIFIED (stage 1): statements.
+abbrev pub stmt_at : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H Done
+stmt_at _ _ _ _ = None
+
+-- ---- The evaluators at each depth
+
+abbrev pub halted : {H : Type 0} → St H → ℕ → ℕ → Sem H Done
+halted st _ _ = Some (st, DHalt H_DEPTH)
+
+abbrev pub Answer : Type 0 → Type 0
+Answer H = H → ℕ → List Value → List (List ℕ) → H × Reply
+
+abbrev pub Evals : Type 0 → Type 0
+Evals H = (St H → ℕ → ℕ → Sem H Done) × (St H → ℕ → ℕ → Sem H Done)
+
+abbrev pub mk_lv : {H : Type 0} → Answer H → Program → ℕ → Evals H → Lv H
+mk_lv ans p d fs = record { ans = ans; prog = p; d = d; expr = fs.0; stmt = fs.1 }
+
+-- The evaluation of an expression and of a statement with d levels of depth left.
+abbrev pub evals : {H : Type 0} → Answer H → Program → ℕ → Evals H
+evals _ _ zero = (halted, halted)
+evals ans p (suc d) =
+    (λ st env e. expr_at (mk_lv ans p d (evals ans p d)) st env e,
+     λ st env s. stmt_at (mk_lv ans p d (evals ans p d)) st env s)
+
+abbrev pub ev : {H : Type 0} → Answer H → Program → ℕ → Lv H
+ev ans p d = mk_lv ans p d (evals ans p d)
+
+-- Within an evaluation, an invariant of the loops: the spec of the whole is unspecified, or is
+-- the spec of what is left from the current state.
+abbrev pub Follows : {H A : Type 0} → Sem H A → Sem H A → Type 0
+Follows whole rest = (whole ≡ None) ⊎ (whole ≡ rest)
