@@ -17,7 +17,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
 from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, Value, VUndef, VNull, VBool, VNum,
-    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN, K_BOUND, A_THIS, A_OPT, A_CALL, A_APPLY, A_BIND,
+    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN, K_BOUND, A_THIS, A_OPT, A_FIND, A_FINDINDEX, A_SOME, A_EVERY, A_REDUCE, A_STARTSWITH, A_ENDSWITH, A_CALL, A_APPLY, A_BIND,
     M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN, OP_INSTANCEOF, A_HASOWNPROPERTY,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
@@ -31,7 +31,7 @@ from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind
     cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq
 from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not, strict_eq
 from Rattle.float.specs.Ieee use neg, from_int, from_nat
-from Rattle.script.specs.Builtins use method, native_fn, make_error, thrown_as_value, error_with, arg_at, arg1, elems,
+from Rattle.script.specs.Builtins use found_value, method, native_fn, make_error, thrown_as_value, error_with, arg_at, arg1, elems,
     new_array
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, ok_then, throw_error, type_error, range_error, string, put_text,
     to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value, instance_of,
@@ -711,12 +711,14 @@ abbrev pub is_method : {H : Type 0} → St H → Value → ℕ → Bool
 is_method _ (VStr _) k =
     eqb k A_INDEXOF || eqb k A_SLICE || eqb k A_SUBSTRING || eqb k A_SPLIT || eqb k A_TOUPPERCASE
         || eqb k A_TOLOWERCASE || eqb k A_TRIM || eqb k A_CHARAT || eqb k A_CHARCODEAT
-        || eqb k A_INCLUDES || eqb k A_CONCAT || eqb k A_TOSTRING
+        || eqb k A_INCLUDES || eqb k A_CONCAT || eqb k A_TOSTRING || eqb k A_STARTSWITH
+        || eqb k A_ENDSWITH
 is_method st (VRef c) k =
     cond (eqb (kind st c) K_ARR)
         (eqb k A_PUSH || eqb k A_POP || eqb k A_MAP || eqb k A_FILTER || eqb k A_FOREACH
             || eqb k A_CONCAT || eqb k A_JOIN || eqb k A_SLICE || eqb k A_INDEXOF
-            || eqb k A_INCLUDES || eqb k A_TOSTRING)
+            || eqb k A_INCLUDES || eqb k A_TOSTRING || eqb k A_FIND || eqb k A_FINDINDEX
+            || eqb k A_SOME || eqb k A_EVERY || eqb k A_REDUCE)
         (cond (eqb (kind st c) K_OBJ)
             (eqb k A_TOSTRING && is_none (prop_in st c [ 116, 111, 83, 116, 114, 105, 110, 103 ]))
             false)
@@ -818,6 +820,45 @@ each_go L k c f t (suc n) i out st =
 abbrev pub array_each : {H : Type 0} → Lv H → St H → ℕ → ℕ → Value → Value → Sem H Done
 array_each L st c k f t = each_go L k c f t (count st c) 0 [] st
 
+-- `a.find(f, t)`, `a.findIndex(f, t)`, `a.some(f, t)`, `a.every(f, t)` of array c: f is called
+-- as for `map`, in order, until its result's truthiness stops the search (truthy for find,
+-- findIndex and some; falsy for every). Stopped at element e of index i: find gives e (read
+-- before the call), findIndex i, some true, every false. Not stopped: undefined, -1, false, true.
+abbrev pub find_stop : ℕ → Bool → Bool
+find_stop k b = cond (eqb k A_EVERY) (not b) b
+
+abbrev pub find_hit : ℕ → Value → ℕ → Value
+find_hit k e i = cond (eqb k A_FIND) e (cond (eqb k A_FINDINDEX) (found_value false (Some i)) (VBool (not (eqb k A_EVERY))))
+
+abbrev pub find_miss : ℕ → Value
+find_miss k = cond (eqb k A_FIND) VUndef (cond (eqb k A_FINDINDEX) (found_value false None) (VBool (eqb k A_EVERY)))
+
+abbrev pub find_go : {H : Type 0} → Lv H → ℕ → ℕ → Value → Value → ℕ → ℕ → St H → Sem H Done
+find_go _ k _ _ _ zero _ st = Some (st, DNormal (find_miss k))
+find_go L k c f t (suc n) i st =
+    then (L.fn st f t (elem_at st c i ∷ count_value i ∷ VRef c ∷ [])) (λ st1 r.
+    cond (find_stop k (truthy st1 r)) (Some (st1, DNormal (find_hit k (elem_at st c i) i)))
+        (find_go L k c f t n (i + 1) st1))
+
+abbrev pub array_find : {H : Type 0} → Lv H → St H → ℕ → ℕ → Value → Value → Sem H Done
+array_find L st c k f t = find_go L k c f t (count st c) 0 st
+
+-- `a.reduce(f, init)`: f is called (with `this` undefined) with the accumulator, each element,
+-- its index and the array, for the indices below the starting length; the accumulator starts at
+-- init, or without one at the first element (from index 1; a TypeError for an empty array), and
+-- becomes each call's result.
+abbrev pub reduce_go : {H : Type 0} → Lv H → ℕ → Value → ℕ → ℕ → Value → St H → Sem H Done
+reduce_go _ _ _ zero _ acc st = Some (st, DNormal acc)
+reduce_go L c f (suc n) i acc st =
+    then (L.fn st f VUndef (acc ∷ elem_at st c i ∷ count_value i ∷ VRef c ∷ [])) (λ st1 r.
+    reduce_go L c f n (i + 1) r st1)
+
+abbrev pub array_reduce : {H : Type 0} → Lv H → St H → ℕ → List Value → Sem H Done
+array_reduce L st c args =
+    cond (leb 2 (length args)) (reduce_go L c (arg_at args) (count st c) 0 (arg1 args) st)
+        (cond (eqb (count st c) 0) (Some (type_error st A_M_UNSUPPORTED))
+            (reduce_go L c (arg_at args) (count st c - 1) 1 (elem_at st c 0) st))
+
 -- The methods of `specs/Builtins.antt` (`method`, which leaves some UNSPECIFIED).
 abbrev pub call_method : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
 call_method L st this k args = method L.d st this k args
@@ -827,7 +868,9 @@ abbrev pub array_call : {H : Type 0} → Lv H → St H → Value → ℕ → Lis
 array_call L st (VRef c) a args =
     cond (eqb (kind st c) K_ARR)
         (cond (eqb a A_MAP || eqb a A_FILTER || eqb a A_FOREACH) (array_each L st c a (arg_at args) (arg1 args))
-            (call_method L st (VRef c) a args))
+        (cond (eqb a A_FIND || eqb a A_FINDINDEX || eqb a A_SOME || eqb a A_EVERY) (array_find L st c a (arg_at args) (arg1 args))
+        (cond (eqb a A_REDUCE) (array_reduce L st c args)
+            (call_method L st (VRef c) a args))))
         (Some (type_error st A_M_NOT_FUNCTION))
 array_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
