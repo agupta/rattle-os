@@ -62,14 +62,21 @@ def _tokens(l):
 
 PROPS = {b"color": 0, b"background-color": 1, b"font-weight": 2, b"font-style": 3, b"text-decoration": 4,
          b"text-decoration-line": 4, b"text-align": 5, b"display": 6, b"white-space": 7, b"margin-left": 8,
-         b"padding-left": 9, b"font-size": 10, b"background": 11, b"margin": 12, b"padding": 13, b"font": 14}
-INHERITED = {0, 2, 3, 5, 7, 10}
+         b"padding-left": 9, b"font-size": 10, b"background": 11, b"margin": 12, b"padding": 13, b"font": 14,
+         b"text-transform": 15, b"visibility": 16, b"list-style-type": 17, b"margin-top": 18, b"margin-bottom": 19,
+         b"list-style": 21}
+INHERITED = {0, 2, 3, 5, 7, 10, 15, 16, 17}
+TRANSFORM = {b"none": 0, b"uppercase": 1, b"lowercase": 2, b"capitalize": 3}
+VIS = {b"visible": 0, b"hidden": 1, b"collapse": 1}
+LST = {b"disc": 0, b"circle": 0, b"square": 0, b"decimal": 1, b"decimal-leading-zero": 1, b"lower-roman": 1,
+       b"upper-roman": 1, b"lower-alpha": 1, b"upper-alpha": 1, b"lower-latin": 1, b"upper-latin": 1,
+       b"lower-greek": 1, b"none": 2}
 WEIGHT = {b"normal": 400, b"bold": 700}
 STYLE = {b"normal": 0, b"italic": 1, b"oblique": 2}
 ALIGN = {b"left": 0, b"start": 0, b"right": 1, b"end": 1, b"center": 2, b"justify": 3}
 DISPLAY = {b"inline": 0, b"block": 1, b"list-item": 2, b"none": 3, b"inline-block": 0, b"flex": 1, b"grid": 1,
            b"table": 1, b"inline-flex": 0, b"inline-grid": 0, b"flow-root": 1, b"contents": 0, b"inline-table": 0}
-WS = {b"normal": 0, b"nowrap": 0, b"pre-line": 0, b"pre": 1, b"pre-wrap": 1, b"break-spaces": 1}
+WS = {b"normal": 0, b"nowrap": 2, b"pre-line": 4, b"pre": 1, b"pre-wrap": 3, b"break-spaces": 3}
 SIZE = {b"xx-small": 0, b"x-small": 1, b"small": 2, b"medium": 3, b"large": 4, b"x-large": 5, b"xx-large": 6,
         b"xxx-large": 7, b"smaller": 8, b"larger": 9}
 LINE = {b"underline": 1, b"overline": 2, b"line-through": 4}
@@ -266,6 +273,10 @@ def long1(p, w):
     if p == 7: return val0(WS.get(w))
     if p == 8: return val0(margin_word(w))
     if p == 9: return val0(padding_word(w))
+    if p == 15: return val0(TRANSFORM.get(w))
+    if p == 16: return val0(VIS.get(w))
+    if p == 17: return val0(LST.get(w))
+    if p in (18, 19): return val0(margin_word(w))
     return size_word(w)
 
 def long(p, ws):
@@ -280,11 +291,19 @@ def background(ws):
     if len(ws) == 0 or n >= 2: return None
     return (0, c)
 
-def box(pad, ws):
+def box_at(pad, ws, i):
     if 1 <= len(ws) <= 4 and all(len_word(pad, w) is not None for w in ws):
-        side = 3 if len(ws) == 4 else (0 if len(ws) == 1 else 1)
-        return val0(len_word(pad, ws[side]))
+        return val0(len_word(pad, ws[i]))
     return None
+
+def box(pad, ws):
+    return box_at(pad, ws, 3 if len(ws) == 4 else (0 if len(ws) == 1 else 1))
+
+def list_style(ws):
+    if not ws: return None
+    for w in ws:
+        if w in LST: return (0, LST[w])
+    return (0, 0)
 
 def before_slash(w):
     i = w.find(b"/")
@@ -312,9 +331,12 @@ def opt_or(a, b): return a if a is not None else b
 
 def expand(c, ws, imp):
     def one(p, v): return [] if v is None else [(p, v[0], v[1], imp)]
-    if c < 11: return one(c, opt_or(wide(c, ws), long(c, ws)))
+    if c < 11 or 15 <= c < 20: return one(c, opt_or(wide(c, ws), long(c, ws)))
     if c == 11: return one(1, opt_or(wide(1, ws), background(ws)))
-    if c == 12: return one(8, opt_or(wide(8, ws), box(False, ws)))
+    if c == 12:
+        return (one(8, opt_or(wide(8, ws), box(False, ws))) + one(18, opt_or(wide(18, ws), box_at(False, ws, 0)))
+                + one(19, opt_or(wide(19, ws), box_at(False, ws, 2 if len(ws) >= 3 else 0))))
+    if c == 21: return one(17, opt_or(wide(17, ws), list_style(ws)))
     if c == 13: return one(9, opt_or(wide(9, ws), box(True, ws)))
     kv = wide(3, ws)
     if kv is not None: return [(3, kv[0], kv[1], imp), (2, kv[0], kv[1], imp), (10, kv[0], kv[1], imp)]
@@ -331,6 +353,61 @@ def decl_of(name, val):
     body = ws[:-2] if imp else ws
     if b"!" in body: return []
     return expand(c, body, imp)
+
+def utf8_of(c):
+    if c == 0 or 0xD800 <= c <= 0xDFFF or c > 0x10FFFF: c = 0xFFFD
+    return chr(c).encode("utf-8", "surrogatepass")
+
+def content_val(v):
+    """The text of a content value and whether it is important, or None (Value.antt, cv_step)."""
+    mode, quote, text, cp, nd, word, strs, kw = 0, 0, b"", 0, 0, b"", False, False
+    def fin_word():
+        nonlocal kw, word, mode
+        if word in (b"none", b"normal") and not strs and not kw: kw, word = True, b""
+        else: mode = 6
+    for b in v:
+        if mode == 0:
+            if is_ws(b): pass
+            elif b in (34, 39) and not kw: mode, quote = 1, b
+            elif b == 33: mode, word = 5, b""
+            elif is_letter(b): mode, word = 4, bytes([lower(b)])
+            else: mode = 6
+        elif mode in (1, 3):
+            if mode == 3:
+                if hex_val(b) < 16 and nd < 6:
+                    cp = min(cp * 16 + hex_val(b), 16777215); nd += 1; continue
+                mode = 1; text += utf8_of(cp)
+                if is_ws(b): continue
+            if b == quote: mode, strs = 0, True
+            elif b == 92: mode = 2
+            elif b == 10: mode = 6
+            else: text += bytes([b])
+        elif mode == 2:
+            if hex_val(b) < 16: mode, cp, nd = 3, hex_val(b), 1
+            elif b == 10: mode = 1
+            else: mode = 1; text += bytes([b])
+        elif mode == 4:
+            if is_letter(b) or b == 45: word += bytes([lower(b)])
+            else:
+                fin_word()
+                if mode != 6:
+                    mode = 0 if is_ws(b) else (5 if b == 33 else 6)
+        elif mode == 5:
+            if is_ws(b):
+                if word: mode = 7
+            elif is_letter(b): word += bytes([lower(b)])
+            else: mode = 6
+        elif mode == 7:
+            if not is_ws(b): mode = 6
+    if mode == 0: return (text, False) if strs or kw else None
+    if mode == 4:
+        return (text, False) if word in (b"none", b"normal") and not strs and not kw else None
+    if mode in (5, 7) and word == b"important" and (strs or kw): return (text, True)
+    return None
+
+def is_content(name):
+    nws = words(name)
+    return len(nws) == 1 and nws[0] == b"content"
 
 # ---- Select.antt
 
@@ -591,6 +668,7 @@ class Lx:
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
+        self.texts = []
 
     def put(self, b):
         if self.mode == 4: self.val += bytes([b])
@@ -610,15 +688,20 @@ class Lx:
             if self.mode == 5 and not self.stack: self.mode = 0
         else: self.put(b)
 
-    def open_block(self): self.mode, self.pre, self.buf, self.val, self.decls = 3, self.buf, b"", b"", []
+    def open_block(self): self.mode, self.pre, self.buf, self.val, self.decls, self.texts = 3, self.buf, b"", b"", [], []
 
     def end_decl(self):
-        self.mode = 3; self.decls = self.decls + decl_of(self.buf, self.val); self.buf = self.val = b""
+        c = content_val(self.val) if not self.inline and is_content(self.buf) else None
+        self.mode = 3; self.decls = self.decls + decl_of(self.buf, self.val)
+        if c is not None:
+            self.decls = self.decls + [(20, 0, len(self.texts), c[1])]
+            self.texts = self.texts + [c[0]]
+        self.buf = self.val = b""
 
     def close_rule(self):
         self.mode = 0
-        if len(self.rules) < MAX_RULES: self.rules.append((selectors(self.pre), self.decls[:MAX_DECLS]))
-        self.pre, self.decls, self.buf, self.val = b"", [], b"", b""
+        if len(self.rules) < MAX_RULES: self.rules.append((selectors(self.pre), self.decls[:MAX_DECLS], self.texts))
+        self.pre, self.decls, self.buf, self.val, self.texts = b"", [], b"", b"", []
 
     def close_media(self): self.mode, self.media, self.buf = 0, max(self.media - 1, 0), b""
 
@@ -801,25 +884,50 @@ def rule_match(sels, path, kin=()):
 # ---- Cascade.antt. A style is a dict of the twelve fields.
 
 FIELDS = ["color", "background", "weight", "italic", "decoration", "lines", "align", "display", "white_space",
-          "margin_left", "padding_left", "size"]
+          "margin_left", "padding_left", "size", "transform", "visibility", "list_style", "margin_top", "margin_bottom"]
 
 def initial():
     return dict(color=0xff000000, background=0, weight=400, italic=0, decoration=0, lines=0, align=0, display=0,
-                white_space=0, margin_left=0, padding_left=0, size=3)
+                white_space=0, margin_left=0, padding_left=0, size=3, transform=0, visibility=0, list_style=0,
+                margin_top=0, margin_bottom=0)
 
-def computed(sheets, path, inline, par, kin=()):
-    wins = [None] * 11  # (rank, kind, value)
+def rule_match_e(sels, path, kin, e):
+    best = None
+    for s in sels:
+        if s[1] == e and matches((s[0], 0), path, kin):
+            sp = specificity(s)
+            best = sp if best is None else max(best, sp)
+    return best
+
+def content_k(sheets, path, kin, e):
+    best = None
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match_e(sels, path, kin, e)
+            if sp is None: continue
+            for prop, kind, value, imp in decls:
+                if prop != 20: continue
+                r = (2 ** 31 if imp else 0) + sp
+                if best is None or best[0] <= r:
+                    best = (r, texts[value] if value < len(texts) else b"")
+    return None if best is None else best[1]
+
+def wins_k(sheets, path, inline, kin=()):
+    wins = [None] * 20  # (rank, kind, value)
     def offer(att, sp, d):
         prop, kind, value, imp = d
         r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
-        if prop < 11 and (wins[prop] is None or wins[prop][0] <= r):
+        if prop < 20 and (wins[prop] is None or wins[prop][0] <= r):
             wins[prop] = (r, kind, value)
     for rules in sheets:
-        for sels, decls in rules:
+        for sels, decls, *_ in rules:
             sp = rule_match(sels, path, kin)
             if sp is not None:
                 for d in decls: offer(False, sp, d)
     for d in inline: offer(True, 0, d)
+    return wins
+
+def resolve(wins, par):
     def val(p, inh, ini, pv):
         w = wins[p]
         if w is None: return pv if inh else ini
@@ -837,12 +945,25 @@ def computed(sheets, path, inline, par, kin=()):
                 lines=par["lines"] | deco, align=val(5, True, 0, par["align"]),
                 display=val(6, False, 0, par["display"]), white_space=val(7, True, 0, par["white_space"]),
                 margin_left=val(8, False, 0, par["margin_left"]), padding_left=val(9, False, 0, par["padding_left"]),
-                size=size)
+                size=size, transform=val(15, True, 0, par["transform"]), visibility=val(16, True, 0, par["visibility"]),
+                list_style=val(17, True, 0, par["list_style"]), margin_top=val(18, False, 0, par["margin_top"]),
+                margin_bottom=val(19, False, 0, par["margin_bottom"]))
+
+def computed(sheets, path, inline, par, kin=()):
+    return resolve(wins_k(sheets, path, inline, kin), par)
+
+def computed_ua(sheets, path, inline, par, kin=()):
+    """Cascade.antt computed_k: the first sheet is the user agent's origin (wave 27)."""
+    u = wins_k(sheets[:1], path, [], kin)
+    a = wins_k(sheets[1:], path, inline, kin)
+    return resolve([uw if (uw is not None and uw[0] >= 2 ** 31) else (aw if aw is not None else uw)
+                    for uw, aw in zip(u, a)], par)
 
 # ---- Print.antt
 
-NAMES = [b"color", b"background-color", b"font-weight", b"font-style", b"text-decoration", b"text-align",
-         b"display", b"white-space", b"margin-left", b"padding-left", b"font-size"]
+NAMES = {0: b"color", 1: b"background-color", 2: b"font-weight", 3: b"font-style", 4: b"text-decoration",
+         5: b"text-align", 6: b"display", 7: b"white-space", 8: b"margin-left", 9: b"padding-left", 10: b"font-size",
+         15: b"text-transform", 16: b"visibility", 17: b"list-style-type", 18: b"margin-top", 19: b"margin-bottom"}
 
 def value_text(p, v):
     if p < 2: return b"transparent" if v == 0 else b"#%06x" % (v % 2 ** 24)
@@ -853,14 +974,29 @@ def value_text(p, v):
         return b"".join(w + b" " for b_, w in ((1, b"underline"), (2, b"overline"), (4, b"line-through")) if has_bit(v, b_))
     if p == 5: return {1: b"right", 2: b"center", 3: b"justify"}.get(v, b"left")
     if p == 6: return {1: b"block", 2: b"list-item", 3: b"none"}.get(v, b"inline")
-    if p == 7: return b"pre" if v == 1 else b"normal"
-    if p < 10: return b"%dpx" % v
+    if p == 7: return {1: b"pre", 2: b"nowrap", 3: b"pre-wrap", 4: b"pre-line"}.get(v, b"normal")
+    if p == 15: return {1: b"uppercase", 2: b"lowercase", 3: b"capitalize"}.get(v, b"none")
+    if p == 16: return b"hidden" if v == 1 else b"visible"
+    if p == 17: return {1: b"decimal", 2: b"none"}.get(v, b"disc")
+    if p < 10 or p in (18, 19): return b"%dpx" % v
     return {0: b"xx-small", 1: b"x-small", 2: b"small", 4: b"large", 5: b"x-large", 6: b"xx-large", 7: b"xxx-large",
             8: b"smaller", 9: b"larger"}.get(v, b"medium")
 
+def str_text(t):
+    out = b'"'
+    for b in t:
+        out += {34: b"\\22 ", 92: b"\\5c ", 10: b"\\a "}.get(b, bytes([b]))
+    return out + b'"'
+
+def decl_text_t(texts, d):
+    p, k, v, imp = d
+    if p == 20:
+        return b"content:" + str_text(texts[v] if v < len(texts) else b"") + (b"!important" if imp else b"") + b";"
+    return decl_text(d)
+
 def decl_text(d):
     p, k, v, imp = d
-    if p >= 11: return b""
+    if p not in NAMES: return b""
     body = b"inherit" if k == 1 else (b"initial" if k == 2 else (b"currentcolor" if k == 3 else value_text(p, v)))
     return NAMES[p] + b":" + body + (b"!important" if imp else b"") + b";"
 
@@ -895,6 +1031,6 @@ def sel_text(sel):
 
 def print_sheet(rules):
     out = b""
-    for sels, decls in rules:
-        out += b", ".join(sel_text(s) for s in sels) + b"{" + b"".join(decl_text(d) for d in decls) + b"}\n"
+    for sels, decls, texts in rules:
+        out += b", ".join(sel_text(s) for s in sels) + b"{" + b"".join(decl_text_t(texts, d) for d in decls) + b"}\n"
     return out
