@@ -1,0 +1,552 @@
+-- Laying a document out in lines of a given width.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.gfx.specs.Decode use utf8_decode
+from native.List use length-append
+from std.List use foldl-append
+
+from Rattle.gfx.specs.Decode use Scalar, AllScalar
+from Rattle.gfx.specs.Lemmas.Utf8 use decode-scalar
+from Rattle.doc.specs.Inline use Ink, ink_step, ink_start, ink_end, inline, cell_cp, cell_mark, mark, paint, close, put,
+    begin, end_link, packs, pack, apply_cmd, cmd_step, cps, blank
+from Rattle.doc.specs.Layout use Line, dress, line_prefix, block_paint, style_of, first_prefix, next_prefix, target, gap,
+    block_lines, layout_from, layout, width, segs, segs_of, indent_at, is_space, cut, word_step, words, piece_step, split_word, flush_line, wrap_step, wrap, para_bytes, ink_of, block_links, shown, field_shown, img_shown
+from Rattle.doc.specs.Colour use colour_letter, dc_byte, dc_text, dc_lines, dc_block, dc_from, decolour, uncell, uncells,
+    uncolour, uncolour_lines
+from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Image, Field
+
+-- ---- Colours change no line (wave 25): the proof of `layout`'s clause `uncoloured`.
+
+pub bcs : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bcs true = inl refl
+bcs false = inr refl
+
+pub cb : (b : Bool) (k : ℕ) → cond b k 0 ≤ k
+cb true k = omega
+cb false k = omega
+
+-- ---- Cells
+
+pub uncell-pack : (m c : ℕ) → c < 2097152 → uncell (c + 2097152 * m) ≡ c + 2097152 * (m % 18014398509481984)
+uncell-pack m c lt =
+    let e1 : (c + 2097152 * m) % 2097152 ≡ c = omega in
+    let e2 : (c + 2097152 * m) / 2097152 ≡ m = omega in
+    rw (e1, e2) refl
+
+pub uncells-append : (a b : List ℕ) → uncells (a ++ b) ≡ uncells a ++ uncells b
+uncells-append [] b = refl
+uncells-append (x ∷ a) b = ap (λ z. uncell x ∷ z) (uncells-append a b)
+
+pub uncells-length : (a : List ℕ) → length (uncells a) ≡ length a
+uncells-length [] = refl
+uncells-length (x ∷ a) = grind (uncells-length a)
+
+pub uncells-packs : (m : ℕ) (cs : List ℕ) → AllScalar cs → uncells (packs m cs) ≡ packs (m % 18014398509481984) cs
+uncells-packs m [] h = refl
+uncells-packs m (c ∷ cs) h =
+    let lt : c < 2097152 = omega (h.0.1) in
+    ap (λ z. z ∷ uncells (packs m cs)) (uncell-pack m c lt) ∙ ap (λ z. pack (m % 18014398509481984) c ∷ z) (uncells-packs m cs h.1)
+
+pub uncell-small : (c : ℕ) → c < 2097152 → uncell c ≡ c
+uncell-small c lt =
+    let e1 : c % 2097152 ≡ c = omega in
+    let e2 : c / 2097152 ≡ 0 = omega in
+    rw (e1, e2) (omega)
+
+pub uncells-scalar : (cs : List ℕ) → AllScalar cs → uncells cs ≡ cs
+uncells-scalar [] h = refl
+uncells-scalar (c ∷ cs) h = ap (λ z. z ∷ uncells cs) (uncell-small c (omega (h.0.1))) ∙ ap (λ z. c ∷ z) (uncells-scalar cs h.1)
+
+pub cp-uncell : (c : ℕ) → cell_cp (uncell c) ≡ cell_cp c
+cp-uncell c = omega
+
+pub cps-uncells : (a : List ℕ) → cps (uncells a) ≡ cps a
+cps-uncells [] = refl
+cps-uncells (x ∷ a) = ap (λ z. z ∷ cps (uncells a)) (cp-uncell x) ∙ ap (λ z. cell_cp x ∷ z) (cps-uncells a)
+
+pub space-uncell : (c : ℕ) → is_space (uncell c) ≡ is_space c
+space-uncell c = ap blank (cp-uncell c)
+
+-- ---- The machine with its paint erased
+
+abbrev pub dc_cmd : List ℕ → List ℕ
+dc_cmd [] = []
+dc_cmd (c ∷ r) = cond (colour_letter c) (120 ∷ r) (c ∷ r)
+
+abbrev pub uc : Ink → Ink
+uc i = record i { out = uncells i.out; fg = 0; bg = 0; under = false; strike = false; bfg = 0; bbg = 0; cmd = dc_cmd i.cmd }
+
+pub mark-uc : (i : Ink) → mark (uc i) ≡ mark i % 18014398509481984
+mark-uc i =
+    let a = cond i.bold 1 0 + cond i.italic 2 0 + cond i.code 4 0 + 8 * (i.link % 2251799813685248) in
+    let small : a < 18014398509481984 = omega (cb i.bold 1, cb i.italic 2, cb i.code 4) in
+    let p0 : paint (uc i) ≡ 0 = refl in
+    let l : mark (uc i) ≡ a = rw p0 (omega) in
+    let r : mark i % 18014398509481984 ≡ a = omega (small) in
+    l ∙ sym r
+
+pub close-uc : (i : Ink) → close (uc i) ≡ uc (close i)
+close-uc i =
+    let sc = decode-scalar i.cur in
+    let e : uncells i.out ++ packs (mark (uc i)) (utf8_decode i.cur) ≡ uncells (i.out ++ packs (mark i) (utf8_decode i.cur)) =
+        ap (λ m. uncells i.out ++ packs m (utf8_decode i.cur)) (mark-uc i)
+        ∙ ap (λ z. uncells i.out ++ z) (sym (uncells-packs (mark i) (utf8_decode i.cur) sc))
+        ∙ sym (uncells-append i.out (packs (mark i) (utf8_decode i.cur))) in
+    ap (λ o. record (uc i) { out = o; cur = [] }) e
+
+pub put-uc : (i : Ink) (b : ℕ) → put (uc i) b ≡ uc (put i b)
+put-uc i b = refl
+
+pub begin-uc : (i : Ink) → begin (uc i) ≡ uc (begin i)
+begin-uc i = ap (λ z. record z { link = length i.links + 1; mode = 0; links = i.links ++ [ i.tgt ]; seen = false }) (close-uc i)
+
+pub end-uc : (i : Ink) → end_link (uc i) ≡ uc (end_link i)
+end-uc i =
+    let sc = decode-scalar i.tgt in
+    let co : (close (uc i)).out ≡ uncells (close i).out = ap (λ (z : Ink). z.out) (close-uc i) in
+    let ex : (close (uc i)).out ++ packs (mark (uc i)) (utf8_decode i.tgt)
+            ≡ uncells ((close i).out ++ packs (mark i) (utf8_decode i.tgt)) =
+        ap (λ z. z ++ packs (mark (uc i)) (utf8_decode i.tgt)) co
+        ∙ ap (λ m. uncells (close i).out ++ packs m (utf8_decode i.tgt)) (mark-uc i)
+        ∙ ap (λ z. uncells (close i).out ++ z) (sym (uncells-packs (mark i) (utf8_decode i.tgt) sc))
+        ∙ sym (uncells-append (close i).out (packs (mark i) (utf8_decode i.tgt))) in
+    let eo : cond i.seen (close (uc i)).out ((close (uc i)).out ++ packs (mark (uc i)) (utf8_decode i.tgt))
+            ≡ uncells (cond i.seen (close i).out ((close i).out ++ packs (mark i) (utf8_decode i.tgt))) =
+        elim (bcs i.seen) [
+          | inl t ↦ rw t co
+          | inr f ↦ rw f ex
+        ] in
+    ap (λ o. record (close (uc i)) { out = o; raw = cond i.seen i.raw (i.raw ++ i.tgt); link = 0 }) eo
+    ∙ ap (λ z. record z { out = uncells (cond i.seen (close i).out ((close i).out ++ packs (mark i) (utf8_decode i.tgt)));
+                          raw = cond i.seen i.raw (i.raw ++ i.tgt); link = 0 }) (close-uc i)
+
+-- A command applied to the machine with its paint erased: a colour command (its letter now `x`)
+-- does nothing, any other the same as before.
+pub apply-colour : (s : Ink) (x : ℕ) (r : List ℕ) → colour_letter x ≡ true → uc (apply_cmd s (x ∷ r)) ≡ uc s
+apply-colour s x r e =
+    elim (bcs (eqb x 102)) [
+      | inl a ↦ rw a refl
+      | inr a ↦ elim (bcs (eqb x 98)) [
+      | inl b ↦ rw (a, b) refl
+      | inr b ↦ elim (bcs (eqb x 70)) [
+      | inl c ↦ rw (a, b, c) refl
+      | inr c ↦ elim (bcs (eqb x 66)) [
+      | inl d ↦ rw (a, b, c, d) refl
+      | inr d ↦ elim (bcs (eqb x 117)) [
+      | inl f ↦ rw (a, b, c, d, f) refl
+      | inr f ↦ elim (bcs (eqb x 85)) [
+      | inl g ↦ rw (a, b, c, d, f, g) refl
+      | inr g ↦ elim (bcs (eqb x 115)) [
+      | inl h ↦ rw (a, b, c, d, f, g, h) refl
+      | inr h ↦ elim (bcs (eqb x 83)) [
+      | inl k ↦ rw (a, b, c, d, f, g, h, k) refl
+      | inr k ↦ absurd (grind (e, a, b, c, d, f, g, h, k))
+    ] ] ] ] ] ] ] ]
+
+pub apply-plain : (s : Ink) (x : ℕ) (r : List ℕ) → colour_letter x ≡ false → apply_cmd (uc s) (x ∷ r) ≡ uc (apply_cmd s (x ∷ r))
+apply-plain s x r e =
+    let a : eqb x 102 ≡ false = grind (e) in
+    let b : eqb x 98 ≡ false = grind (e) in
+    let c : eqb x 70 ≡ false = grind (e) in
+    let d : eqb x 66 ≡ false = grind (e) in
+    let f : eqb x 117 ≡ false = grind (e) in
+    let g : eqb x 85 ≡ false = grind (e) in
+    let h : eqb x 115 ≡ false = grind (e) in
+    let k : eqb x 83 ≡ false = grind (e) in
+    elim (bcs (eqb x 108)) [
+      | inl l1 ↦ rw (a, b, c, d, f, g, h, k, l1) refl
+      | inr l1 ↦ elim (bcs (eqb x 114)) [
+      | inl l2 ↦ rw (a, b, c, d, f, g, h, k, l1, l2) refl
+      | inr l2 ↦ elim (bcs (eqb x 99)) [
+      | inl l3 ↦ rw (a, b, c, d, f, g, h, k, l1, l2, l3) refl
+      | inr l3 ↦ elim (bcs (eqb x 105)) [
+      | inl l4 ↦ rw (a, b, c, d, f, g, h, k, l1, l2, l3, l4) refl
+      | inr l4 ↦ rw (a, b, c, d, f, g, h, k, l1, l2, l3, l4) refl
+    ] ] ] ]
+
+pub apply-uc : (s : Ink) (cm : List ℕ) → apply_cmd (uc s) (dc_cmd cm) ≡ uc (apply_cmd s cm)
+apply-uc s [] = refl
+apply-uc s (x ∷ r) =
+    elim (bcs (colour_letter x)) [
+      | inl e ↦ rw e (sym (apply-colour s x r e))
+      | inr e ↦ rw e (apply-plain s x r e)
+    ]
+
+-- A byte that is no colour letter stands for itself.
+pub dc-plain : (s : Ink) (b : ℕ) → colour_letter b ≡ false → dc_byte s b ≡ b
+dc-plain s b cl =
+    elim (bcs (eqb s.mode 3)) [
+      | inl x ↦ elim (bcs (eqb (length s.cmd) 0)) [
+          | inl y ↦ rw (x, y, cl) refl
+          | inr y ↦ rw (x, y) refl
+        ]
+      | inr x ↦ rw x refl
+    ]
+
+pub push-cmd : (c : List ℕ) (b : ℕ) → dc_cmd c ++ [ cond (eqb (length c) 0 && colour_letter b) 120 b ] ≡ dc_cmd (c ++ [ b ])
+push-cmd [] b =
+    elim (bcs (colour_letter b)) [
+      | inl e ↦ rw e refl
+      | inr e ↦ rw e refl
+    ]
+push-cmd (x ∷ r) b =
+    let n : eqb (length (x ∷ r)) 0 ≡ false = grind in
+    elim (bcs (colour_letter x)) [
+      | inl e ↦ rw (n, e) refl
+      | inr e ↦ rw (n, e) refl
+    ]
+
+-- One byte: the machine with its paint erased, reading the byte that stands for b, is the
+-- machine's next state with its paint erased.
+pub step-uc : (i : Ink) (b : ℕ) → ink_step (uc i) (dc_byte i b) ≡ uc (ink_step i b)
+step-uc i b =
+    elim (bcs (eqb i.mode 1)) [
+      | inl m1 ↦
+          let n3 : eqb i.mode 3 ≡ false = grind (m1) in
+          elim (bcs (eqb b 123)) [
+            | inl e ↦ rw (n3, m1, e) refl
+            | inr e ↦ rw (n3, m1, e) refl
+          ]
+      | inr m1 ↦ elim (bcs (eqb i.mode 2)) [
+      | inl m2 ↦
+          let n3 : eqb i.mode 3 ≡ false = grind (m2) in
+          elim (bcs (eqb b 32)) [
+            | inl e ↦ rw (n3, m1, m2, e) (begin-uc i)
+            | inr e ↦ elim (bcs (eqb b 93)) [
+                | inl f ↦ rw (n3, m1, m2, e, f) (ap end_link (begin-uc i) ∙ end-uc (begin i))
+                | inr f ↦ rw (n3, m1, m2, e, f) refl
+              ]
+          ]
+      | inr m2 ↦ elim (bcs (eqb i.mode 3)) [
+      | inl m3 ↦
+          elim (bcs (eqb b 125)) [
+            | inl e ↦
+                let cl : colour_letter b ≡ false = grind (e) in
+                rw (dc-plain i b cl, m1, m2, m3, e)
+                  (ap (λ z. record (apply_cmd z (dc_cmd i.cmd)) { mode = 0 }) (close-uc i)
+                   ∙ ap (λ z. record z { mode = 0 }) (apply-uc (close i) i.cmd))
+            | inr e ↦ elim (bcs (eqb b 32)) [
+                | inl f ↦
+                    let cl : colour_letter b ≡ false = grind (f) in
+                    rw (dc-plain i b cl, m1, m2, m3, e, f) refl
+                | inr f ↦
+                    let pc = push-cmd i.cmd b in
+                    elim (bcs (eqb (length i.cmd) 0 && colour_letter b)) [
+                      | inl g ↦
+                          let pc1 : dc_cmd i.cmd ++ [ 120 ] ≡ dc_cmd (i.cmd ++ [ b ]) = subst (λ z. dc_cmd i.cmd ++ [ cond z 120 b ] ≡ dc_cmd (i.cmd ++ [ b ])) g pc in
+                          rw (m3, g, m1, m2, e, f) (ap (λ c. record (uc i) { cmd = c }) pc1)
+                      | inr g ↦
+                          let pc1 : dc_cmd i.cmd ++ [ b ] ≡ dc_cmd (i.cmd ++ [ b ]) = subst (λ z. dc_cmd i.cmd ++ [ cond z 120 b ] ≡ dc_cmd (i.cmd ++ [ b ])) g pc in
+                          rw (m3, g, m1, m2, e, f) (ap (λ c. record (uc i) { cmd = c }) pc1)
+                    ]
+              ]
+          ]
+      | inr m3 ↦
+          elim (bcs (eqb b 92)) [
+            | inl e ↦ rw (m1, m2, m3, e) refl
+            | inr e92 ↦ elim (bcs (eqb b 42)) [
+            | inl e ↦ rw (m1, m2, m3, e92, e) (ap (λ z. record z { bold = not i.bold }) (close-uc i))
+            | inr e42 ↦ elim (bcs (eqb b 95)) [
+            | inl e ↦ rw (m1, m2, m3, e92, e42, e) (ap (λ z. record z { italic = not i.italic }) (close-uc i))
+            | inr e95 ↦ elim (bcs (eqb b 96)) [
+            | inl e ↦ rw (m1, m2, m3, e92, e42, e95, e) (ap (λ z. record z { code = not i.code }) (close-uc i))
+            | inr e96 ↦ elim (bcs (eqb b 91 && eqb i.link 0)) [
+            | inl e ↦ rw (m1, m2, m3, e92, e42, e95, e96, e) (ap (λ z. record z { mode = 2; tgt = [] }) (close-uc i))
+            | inr e91 ↦ elim (bcs (eqb b 93 && not (eqb i.link 0))) [
+            | inl e ↦ rw (m1, m2, m3, e92, e42, e95, e96, e91, e) (end-uc i)
+            | inr e ↦ rw (m1, m2, m3, e92, e42, e95, e96, e91, e) refl
+          ] ] ] ] ] ]
+    ] ] ]
+
+-- ---- A whole text
+
+pub fold-uc : (i : Ink) (t : List ℕ) → foldl ink_step (uc i) (dc_text i t) ≡ uc (foldl ink_step i t)
+fold-uc i [] = refl
+fold-uc i (b ∷ t) = ap (λ z. foldl ink_step z (dc_text (ink_step i b) t)) (step-uc i b) ∙ fold-uc (ink_step i b) t
+
+pub ink-end-uc : (i : Ink) → ink_end (uc i) ≡ uc (ink_end i)
+ink-end-uc i =
+    elim (bcs (eqb i.mode 2)) [
+      | inl m ↦ rw m (ap end_link (begin-uc i) ∙ end-uc (begin i))
+      | inr m ↦ elim (bcs (eqb i.link 0)) [
+          | inl l ↦ rw (m, l) (close-uc i)
+          | inr l ↦ rw (m, l) (end-uc i)
+        ]
+    ]
+
+pub start-uc : (ls : List (List ℕ)) → uc (ink_start ls) ≡ ink_start ls
+start-uc ls = refl
+
+pub inline-uc : (ls : List (List ℕ)) (t : List ℕ) → inline ls (dc_text (ink_start ls) t) ≡ uc (inline ls t)
+inline-uc ls t =
+    ap (λ z. ink_end (foldl ink_step z (dc_text (ink_start ls) t))) (sym (start-uc ls))
+    ∙ ap ink_end (fold-uc (ink_start ls) t)
+    ∙ ink-end-uc (foldl ink_step (ink_start ls) t)
+
+pub dc-text-append : (s : Ink) (a b : List ℕ) → dc_text s (a ++ b) ≡ dc_text s a ++ dc_text (foldl ink_step s a) b
+dc-text-append s [] b = refl
+dc-text-append s (x ∷ a) b = ap (λ z. dc_byte s x ∷ z) (dc-text-append (ink_step s x) a b)
+
+pub dc-space : (s : Ink) → dc_byte s 32 ≡ 32
+dc-space s = dc-plain s 32 refl
+
+pub para-dc : (s : Ink) (l : List (List ℕ)) → para_bytes (dc_lines s l) ≡ dc_text s (para_bytes l)
+para-dc s [] = refl
+para-dc s (x ∷ l) =
+    let s1 = foldl ink_step s x in
+    let tail : dc_text s1 (32 ∷ para_bytes l) ≡ 32 ∷ dc_text (ink_step s1 32) (para_bytes l) =
+        ap (λ z. z ∷ dc_text (ink_step s1 32) (para_bytes l)) (dc-space s1) in
+    let st : foldl ink_step s (x ++ [ 32 ]) ≡ ink_step s1 32 = foldl-append ink_step s x [ 32 ] in
+    let rec : para_bytes (dc_lines (foldl ink_step s (x ++ [ 32 ])) l) ≡ dc_text (ink_step s1 32) (para_bytes l) =
+        ap (λ z. para_bytes (dc_lines z l)) st ∙ para-dc (ink_step s1 32) l in
+    ap (λ z. dc_text s x ++ (32 ∷ z)) rec
+    ∙ ap (λ z. dc_text s x ++ z) (sym tail)
+    ∙ sym (dc-text-append s x (32 ∷ para_bytes l))
+
+pub small-mark : (n : ℕ) → (8 * (n % 2251799813685248)) % 18014398509481984 ≡ 8 * (n % 2251799813685248)
+small-mark n = omega
+
+pub ink-of-uc : (ls : List (List ℕ)) (b : Block) → ink_of ls (dc_block ls b) ≡ uc (ink_of ls b)
+ink-of-uc ls (Heading t) = inline-uc ls t
+ink-of-uc ls (Subheading t) = inline-uc ls t
+ink-of-uc ls (Para l) = ap (inline ls) (para-dc (ink_start ls) l) ∙ inline-uc ls (para_bytes l)
+ink-of-uc ls (Item t) = inline-uc ls t
+ink-of-uc ls (Pre l) = refl
+ink-of-uc ls (Link t x) =
+    let m = 8 * ((length ls + 1) % 2251799813685248) in
+    let e : packs m (utf8_decode (shown t x)) ≡ uncells (packs m (utf8_decode (shown t x))) =
+        sym (uncells-packs m (utf8_decode (shown t x)) (decode-scalar (shown t x))
+             ∙ ap (λ z. packs z (utf8_decode (shown t x))) (small-mark (length ls + 1))) in
+    ap (λ o. record (ink_start (ls ++ [ t ])) { out = o }) e
+ink-of-uc ls (Image t x) =
+    let e : packs 0 (utf8_decode (img_shown x)) ≡ uncells (packs 0 (utf8_decode (img_shown x))) =
+        sym (uncells-packs 0 (utf8_decode (img_shown x)) (decode-scalar (img_shown x))) in
+    ap (λ o. record (ink_start ls) { out = o }) e
+ink-of-uc ls (Field k v) =
+    let m = 8 * ((length ls + 1) % 2251799813685248) in
+    let e : packs m (utf8_decode (field_shown k v)) ≡ uncells (packs m (utf8_decode (field_shown k v))) =
+        sym (uncells-packs m (utf8_decode (field_shown k v)) (decode-scalar (field_shown k v))
+             ∙ ap (λ z. packs z (utf8_decode (field_shown k v))) (small-mark (length ls + 1))) in
+    ap (λ o. record (ink_start (ls ++ [ [] ])) { out = o }) e
+
+pub links-dc : (ls : List (List ℕ)) (b : Block) → block_links ls (dc_block ls b) ≡ block_links ls b
+links-dc ls b = ap (λ (z : Ink). z.links) (ink-of-uc ls b)
+
+-- ---- Words and wrapping see only code points and lengths
+
+abbrev pub uws : List (List ℕ) → List (List ℕ)
+uws [] = []
+uws (w ∷ rest) = uncells w ∷ uws rest
+
+abbrev pub usegs : List (List ℕ × Bool) → List (List ℕ × Bool)
+usegs [] = []
+usegs (s ∷ rest) = (uncells s.0, s.1) ∷ usegs rest
+
+pub uws-append : (a b : List (List ℕ)) → uws (a ++ b) ≡ uws a ++ uws b
+uws-append [] b = refl
+uws-append (x ∷ a) b = ap (λ z. uncells x ∷ z) (uws-append a b)
+
+pub usegs-append : (a b : List (List ℕ × Bool)) → usegs (a ++ b) ≡ usegs a ++ usegs b
+usegs-append [] b = refl
+usegs-append (x ∷ a) b = ap (λ z. (uncells x.0, x.1) ∷ z) (usegs-append a b)
+
+pub uncell-space : uncell 32 ≡ 32
+uncell-space = refl
+
+pub cut-u : (s : List (List ℕ) × List ℕ) → cut (uws s.0, uncells s.1) ≡ (uws (cut s).0, uncells (cut s).1)
+cut-u s =
+    let le = uncells-length s.1 in
+    elim (bcs (eqb (length s.1) 0)) [
+      | inl z ↦ let z2 : eqb (length (uncells s.1)) 0 ≡ true = rw le z in rw (z, z2) refl
+      | inr z ↦ let z2 : eqb (length (uncells s.1)) 0 ≡ false = rw le z in rw (z, z2) (ap (λ q. (q, [])) (sym (uws-append s.0 [ s.1 ])))
+    ]
+
+pub word-step-u : (s : List (List ℕ) × List ℕ) (b : ℕ)
+    → word_step (uws s.0, uncells s.1) (uncell b) ≡ (uws (word_step s b).0, uncells (word_step s b).1)
+word-step-u s b =
+    elim (bcs (is_space b)) [
+      | inl e ↦ let e2 : is_space (uncell b) ≡ true = space-uncell b ∙ e in rw (e, e2) (cut-u s)
+      | inr e ↦ let e2 : is_space (uncell b) ≡ false = space-uncell b ∙ e in
+          rw (e, e2) (ap (λ q. (uws s.0, q)) (sym (uncells-append s.1 [ b ])))
+    ]
+
+pub words-fold-u : (s : List (List ℕ) × List ℕ) (l : List ℕ)
+    → foldl word_step (uws s.0, uncells s.1) (uncells l) ≡ (uws (foldl word_step s l).0, uncells (foldl word_step s l).1)
+words-fold-u s [] = refl
+words-fold-u s (b ∷ l) = ap (λ z. foldl word_step z (uncells l)) (word-step-u s b) ∙ words-fold-u (word_step s b) l
+
+pub words-u : (l : List ℕ) → words (uncells l) ≡ uws (words l)
+words-u l =
+    let f = words-fold-u ([], []) l in
+    ap (λ z. (cut z).0) f ∙ ap (λ (z : List (List ℕ) × List ℕ). z.0) (cut-u (foldl word_step ([], []) l))
+
+abbrev pub u3 : List (List ℕ × Bool) × List ℕ × Bool → List (List ℕ × Bool) × List ℕ × Bool
+u3 s = (usegs s.0, uncells s.1, s.2)
+
+pub piece-u : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ × Bool) (b : ℕ) → piece_step w (u3 s) (uncell b) ≡ u3 (piece_step w s b)
+piece-u w s b =
+    let le = uncells-length s.1 in
+    elim (bcs (eqb (length s.1) w)) [
+      | inl z ↦ let z2 : eqb (length (uncells s.1)) w ≡ true = rw le z in
+          rw (z, z2) (ap (λ q. (q, [ uncell b ], true)) (sym (usegs-append s.0 [ (s.1, s.2) ])))
+      | inr z ↦ let z2 : eqb (length (uncells s.1)) w ≡ false = rw le z in
+          rw (z, z2) (ap (λ q. (usegs s.0, q, s.2)) (sym (uncells-append s.1 [ b ])))
+    ]
+
+pub pieces-u : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ × Bool) (l : List ℕ)
+    → foldl (piece_step w) (u3 s) (uncells l) ≡ u3 (foldl (piece_step w) s l)
+pieces-u w s [] = refl
+pieces-u w s (b ∷ l) = ap (λ z. foldl (piece_step w) z (uncells l)) (piece-u w s b) ∙ pieces-u w (piece_step w s b) l
+
+pub split-u : (w : ℕ) (done : List (List ℕ × Bool)) (word : List ℕ)
+    → split_word w (usegs done) (uncells word) ≡ usegs (split_word w done word)
+split-u w done word =
+    let s = foldl (piece_step w) (done, [], false) word in
+    let p : foldl (piece_step w) (usegs done, [], false) (uncells word) ≡ u3 s = pieces-u w (done, [], false) word in
+    ap (λ (z : List (List ℕ × Bool) × List ℕ × Bool). z.0 ++ [ (z.1, z.2) ]) p ∙ sym (usegs-append s.0 [ (s.1, s.2) ])
+
+pub flush-u : (s : List (List ℕ × Bool) × List ℕ) → flush_line (usegs s.0, uncells s.1) ≡ usegs (flush_line s)
+flush-u s =
+    let le = uncells-length s.1 in
+    elim (bcs (eqb (length s.1) 0)) [
+      | inl z ↦ let z2 : eqb (length (uncells s.1)) 0 ≡ true = rw le z in rw (z, z2) refl
+      | inr z ↦ let z2 : eqb (length (uncells s.1)) 0 ≡ false = rw le z in rw (z, z2) (sym (usegs-append s.0 [ (s.1, false) ]))
+    ]
+
+pub wrap-step-u : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) (word : List ℕ)
+    → wrap_step w (usegs s.0, uncells s.1) (uncells word) ≡ (usegs (wrap_step w s word).0, uncells (wrap_step w s word).1)
+wrap-step-u w s word =
+    let la = uncells-length s.1 in
+    let lb = uncells-length word in
+    elim (bcs (ltb w (length word))) [
+      | inl a ↦ let a2 : ltb w (length (uncells word)) ≡ true = rw lb a in
+          rw (a, a2) (ap (λ q. (split_word w q (uncells word), [])) (flush-u s) ∙ ap (λ q. (q, [])) (split-u w (flush_line s) word))
+      | inr a ↦ let a2 : ltb w (length (uncells word)) ≡ false = rw lb a in
+          elim (bcs (eqb (length s.1) 0)) [
+            | inl z ↦ let z2 : eqb (length (uncells s.1)) 0 ≡ true = rw la z in rw (a, a2, z, z2) refl
+            | inr z ↦ let z2 : eqb (length (uncells s.1)) 0 ≡ false = rw la z in
+                elim (bcs (leb (length s.1 + 1 + length word) w)) [
+                  | inl f ↦ let f2 : leb (length (uncells s.1) + 1 + length (uncells word)) w ≡ true = rw (la, lb) f in
+                      rw (a, a2, z, z2, f, f2) (ap (λ q. (usegs s.0, q)) (sym (uncells-append s.1 (32 ∷ word))))
+                  | inr f ↦ let f2 : leb (length (uncells s.1) + 1 + length (uncells word)) w ≡ false = rw (la, lb) f in
+                      rw (a, a2, z, z2, f, f2) (ap (λ q. (q, uncells word)) (sym (usegs-append s.0 [ (s.1, false) ])))
+                ]
+          ]
+    ]
+
+pub wrap-fold-u : (w : ℕ) (s : List (List ℕ × Bool) × List ℕ) (ws : List (List ℕ))
+    → foldl (wrap_step w) (usegs s.0, uncells s.1) (uws ws) ≡ (usegs (foldl (wrap_step w) s ws).0, uncells (foldl (wrap_step w) s ws).1)
+wrap-fold-u w s [] = refl
+wrap-fold-u w s (x ∷ ws) = ap (λ z. foldl (wrap_step w) z (uws ws)) (wrap-step-u w s x) ∙ wrap-fold-u w (wrap_step w s x) ws
+
+pub wrap-u : (w : ℕ) (ws : List (List ℕ)) → wrap w (uws ws) ≡ usegs (wrap w ws)
+wrap-u w ws = ap flush_line (wrap-fold-u w ([], []) ws) ∙ flush-u (foldl (wrap_step w) ([], []) ws)
+
+-- ---- Segments, lines and the layout
+
+pub uws-decode : (l : List (List ℕ)) → uws (map utf8_decode l) ≡ map utf8_decode l
+uws-decode [] = refl
+uws-decode (x ∷ l) =
+    ap (λ z. z ∷ uws (map utf8_decode l)) (uncells-scalar (utf8_decode x) (decode-scalar x))
+    ∙ ap (λ z. utf8_decode x ∷ z) (uws-decode l)
+
+pub pre-u : (w : ℕ) (acc : List (List ℕ × Bool)) (l : List (List ℕ))
+    → foldl (split_word w) (usegs acc) (uws l) ≡ usegs (foldl (split_word w) acc l)
+pre-u w acc [] = refl
+pre-u w acc (x ∷ l) = ap (λ z. foldl (split_word w) z (uws l)) (split-u w acc x) ∙ pre-u w (split_word w acc x) l
+
+pub wrap-ink : (n : ℕ) (ls : List (List ℕ)) (b : Block)
+    → wrap n (words (ink_of ls (dc_block ls b)).out) ≡ usegs (wrap n (words (ink_of ls b).out))
+wrap-ink n ls b =
+    let out : (ink_of ls (dc_block ls b)).out ≡ uncells (ink_of ls b).out = ap (λ (z : Ink). z.out) (ink-of-uc ls b) in
+    ap (λ z. wrap n (words z)) out ∙ ap (wrap n) (words-u (ink_of ls b).out) ∙ wrap-u n (words (ink_of ls b).out)
+
+pub ind-dc : (w : ℕ) (ls : List (List ℕ)) (b : Block) → indent_at w (ink_of ls (dc_block ls b)) ≡ indent_at w (ink_of ls b)
+ind-dc w ls b = ap (indent_at w) (ink-of-uc ls b)
+
+pub segs-u : (w : ℕ) (ls : List (List ℕ)) (b : Block) → segs w ls (dc_block ls b) ≡ usegs (segs w ls b)
+segs-u w ls (Heading t) = rw (ind-dc w ls (Heading t)) (wrap-ink (w - indent_at w (ink_of ls (Heading t))) ls (Heading t))
+segs-u w ls (Subheading t) = rw (ind-dc w ls (Subheading t)) (wrap-ink (w - indent_at w (ink_of ls (Subheading t))) ls (Subheading t))
+segs-u w ls (Para l) = rw (ind-dc w ls (Para l)) (wrap-ink (w - indent_at w (ink_of ls (Para l))) ls (Para l))
+segs-u w ls (Item t) = rw (ind-dc w ls (Item t)) (wrap-ink (w - 2 - indent_at w (ink_of ls (Item t))) ls (Item t))
+segs-u w ls (Pre l) = ap (foldl (split_word w) []) (sym (uws-decode l)) ∙ pre-u w [] (map utf8_decode l)
+segs-u w ls (Link t x) = rw (ind-dc w ls (Link t x)) (wrap-ink (w - indent_at w (ink_of ls (Link t x))) ls (Link t x))
+segs-u w ls (Image t x) = rw (ind-dc w ls (Image t x)) (wrap-ink (w - indent_at w (ink_of ls (Image t x))) ls (Image t x))
+segs-u w ls (Field t x) = rw (ind-dc w ls (Field t x)) (wrap-ink (w - indent_at w (ink_of ls (Field t x))) ls (Field t x))
+
+pub uncolour-append : (a b : List Line) → uncolour_lines (a ++ b) ≡ uncolour_lines a ++ uncolour_lines b
+uncolour-append [] b = refl
+uncolour-append (x ∷ a) b = ap (λ z. uncolour x ∷ z) (uncolour-append a b)
+
+pub dress-u : (w : ℕ) (b : Block) (a : Ink) (k : ℕ) (ss : List (List ℕ × Bool))
+    → uncolour_lines (dress w b a k ss) ≡ dress w b (uc a) k (usegs ss)
+dress-u w b a k [] = refl
+dress-u w b a k (s ∷ ss) =
+    let tx : cps s.0 ≡ cps (uncells s.0) = sym (cps-uncells s.0) in
+    let pf : line_prefix w b a k (length s.0) ≡ line_prefix w b (uc a) k (length (uncells s.0)) =
+        ap (line_prefix w b a k) (sym (uncells-length s.0)) in
+    let hd : uncolour (record { style = style_of b; prefix = line_prefix w b a k (length s.0); text = cps s.0; cells = s.0;
+                                joined = s.1; target = target b; paint = block_paint a })
+            ≡ record { style = style_of b; prefix = line_prefix w b (uc a) k (length (uncells s.0)); text = cps (uncells s.0);
+                       cells = uncells s.0; joined = s.1; target = target b; paint = block_paint (uc a) } =
+        ap (λ (q : List ℕ × List ℕ). record { style = style_of b; prefix = q.0; text = q.1; cells = uncells s.0;
+                                              joined = s.1; target = target b; paint = 0 }) (ap (λ p. (p, cps s.0)) pf ∙ ap (λ t. (line_prefix w b (uc a) k (length (uncells s.0)), t)) tx) in
+    let L : Line = record { style = style_of b; prefix = line_prefix w b (uc a) k (length (uncells s.0)); text = cps (uncells s.0);
+                       cells = uncells s.0; joined = s.1; target = target b; paint = block_paint (uc a) } in
+    ap (λ z. z ∷ uncolour_lines (dress w b a (k + 1) ss)) hd ∙ ap (λ z. L ∷ z) (dress-u w b a (k + 1) ss)
+
+pub dress-same : (w : ℕ) (b c : Block) (a : Ink) (k : ℕ) (ss : List (List ℕ × Bool)) → style_of b ≡ style_of c
+    → first_prefix b ≡ first_prefix c → next_prefix b ≡ next_prefix c → target b ≡ target c → dress w b a k ss ≡ dress w c a k ss
+dress-same w b c a k [] e1 e2 e3 e4 = refl
+dress-same w b c a k (s ∷ ss) e1 e2 e3 e4 =
+    let L : Line = record { style = style_of c; prefix = line_prefix w c a k (length s.0); text = cps s.0; cells = s.0;
+                            joined = s.1; target = target c; paint = block_paint a } in
+    let lp : line_prefix w b a k (length s.0) ≡ line_prefix w c a k (length s.0) = rw (e2, e3) refl in
+    rw (e1, e4, lp) (ap (λ z. L ∷ z) (dress-same w b c a (k + 1) ss e1 e2 e3 e4))
+
+pub dress-dc : (w : ℕ) (ls : List (List ℕ)) (b : Block) (a : Ink) (k : ℕ) (ss : List (List ℕ × Bool))
+    → dress w (dc_block ls b) a k ss ≡ dress w b a k ss
+dress-dc w ls (Heading t) a k ss = dress-same w (Heading (dc_text (ink_start ls) t)) (Heading t) a k ss refl refl refl refl
+dress-dc w ls (Subheading t) a k ss = dress-same w (Subheading (dc_text (ink_start ls) t)) (Subheading t) a k ss refl refl refl refl
+dress-dc w ls (Para l) a k ss = dress-same w (Para (dc_lines (ink_start ls) l)) (Para l) a k ss refl refl refl refl
+dress-dc w ls (Item t) a k ss = dress-same w (Item (dc_text (ink_start ls) t)) (Item t) a k ss refl refl refl refl
+dress-dc w ls (Pre l) a k ss = refl
+dress-dc w ls (Link t x) a k ss = refl
+dress-dc w ls (Image t x) a k ss = refl
+dress-dc w ls (Field t x) a k ss = refl
+
+pub block-lines-u : (c : ℕ) (ls : List (List ℕ)) (b : Block) → block_lines c ls (dc_block ls b) ≡ uncolour_lines (block_lines c ls b)
+block-lines-u c ls b =
+    let w = width c in
+    let a = ink_of ls b in
+    let ss = segs w ls b in
+    ap (λ z. dress w (dc_block ls b) z 0 (segs w ls (dc_block ls b)) ++ [ gap ]) (ink-of-uc ls b)
+    ∙ ap (λ z. dress w (dc_block ls b) (uc a) 0 z ++ [ gap ]) (segs-u w ls b)
+    ∙ ap (λ z. z ++ [ gap ]) (dress-dc w ls b (uc a) 0 (usegs ss))
+    ∙ ap (λ z. z ++ [ gap ]) (sym (dress-u w b a 0 ss))
+    ∙ sym (uncolour-append (dress w b a 0 ss) [ gap ])
+
+pub layout-u-from : (c : ℕ) (ls : List (List ℕ)) (d : List Block) → layout_from c ls (dc_from ls d) ≡ uncolour_lines (layout_from c ls d)
+layout-u-from c ls [] = refl
+layout-u-from c ls (b ∷ d) =
+    ap (λ z. block_lines c ls (dc_block ls b) ++ layout_from c z (dc_from (block_links ls b) d)) (links-dc ls b)
+    ∙ ap (λ z. z ++ layout_from c (block_links ls b) (dc_from (block_links ls b) d)) (block-lines-u c ls b)
+    ∙ ap (λ z. uncolour_lines (block_lines c ls b) ++ z) (layout-u-from c (block_links ls b) d)
+    ∙ sym (uncolour-append (block_lines c ls b) (layout_from c (block_links ls b) d))
+
+-- Colours change no line: the layout of a document with its colours erased is its layout with
+-- each line's colours erased.
+pub layout-uncoloured : (c : ℕ) (d : List Block) → uncolour_lines (layout c d) ≡ layout c (decolour d)
+layout-uncoloured c d = sym (layout-u-from c [] d)
