@@ -916,3 +916,15 @@ Today nothing proved says that an https request leaves the machine encrypted, or
 4. **Server authentication link**: the connection reaches the "application data may be sent" state only if the certificate path check accepted for the name asked and CertificateVerify verified under the leaf's key over that transcript and the server Finished verified. State this as one theorem on the state machine (`Established c → Authenticated c name`).
 5. A README section "What a padlock means here" listing exactly the assumptions left (crypto primitives' own security, not constant time, no revocation, DNS, the unverified nucleus and randomness source).
 Existing statements are kept. No behaviour change is expected; tests must pass unchanged.
+
+## forms2: fields in the page (branch `forms2`) — wave 19
+
+Wave 17 put a page's forms in a separate panel (`f`); the page shows only labels. Make forms part of the page.
+
+Owns: `system/doc`, `system/html` (form elements), `system/browse`, `system/nav` (formview, submit, the jar hand-back), desktop/web key routing and tests.
+
+1. **doc + html**: a field span/block kind so that `input` (text, search, password shown as dots, checkbox, radio, submit), `textarea`, `select`/`option` (shown as its chosen option; Enter cycles options) and `button` (with its own text) appear where they are in the page, in document order with links. `forms` (wave 17) keeps its theorem; add: the i-th field shown is the i-th control of `forms_of`.
+2. **browse**: n/p visit links and controls in page order; Enter on a text control edits in place (caret drawn, proved in bounds), Space/Enter toggles a checkbox, selects a radio (clearing its group), cycles a select; Enter on a submit control (or in a text field) submits. Values are per page and survive scrolling and relayout (`resize`), with a theorem like `SelKept`.
+3. **nav**: form data per the HTML rules (checked checkboxes/radios only, default value `on`, the chosen option's value or text, the activated submit button's name/value only); `submission` theorem extended, wave-17 statement kept for forms with only text/hidden/submit controls. Proved clause that the submitted values are the ones shown (wave 17 left this unproved). Remove the panel, or keep `f` as a list that jumps to a control.
+4. **jar hand-back**: today a page fetch and an image fetch each start from a copy of the session's jar and the session keeps whichever was stepped last, so a cookie can be lost. Make updates merge (apply each response's `Set-Cookie` to the session's jar) and state it as a clause.
+5. tests: `tests/forms.py` drives inline fields, a checkbox, a radio group, a select; screen dumps compared with the model (extend session.py's model); one form driven inside a desktop browser window (`tests/desktop.py`).
