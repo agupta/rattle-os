@@ -405,9 +405,128 @@ document.getElementById("stay").addEventListener("click", function (e) { e.preve
 """
 SCRIPT_PREVENTED = {"go", "stay"}   # the elements whose click listeners call preventDefault
 
+# Wave 38: external scripts run in document order with the inline ones (the page waits for each);
+# a script of a type that is not JavaScript is skipped; an https: page's http: script is refused.
+EXT_HTML = b"""<!DOCTYPE html><html><head><title>External scripts</title></head><body>
+<h1 id="h">Not built</h1>
+<p>The order the scripts ran in:</p>
+<ol id="order"></ol>
+<script>function note(t) { var li = document.createElement("li"); li.textContent = t; document.getElementById("order").appendChild(li); }
+note("inline one");</script>
+<script src="/js/ext-a.js"></script>
+<script>note("inline two, after " + fromA);</script>
+<script src="js/ext-b.js"></script>
+<script type="text/template">note("never: not JavaScript");</script>
+<script TYPE="Text/JavaScript">note("inline three");
+document.addEventListener("DOMContentLoaded", function () { note("DOMContentLoaded"); console.log("ext loaded"); });</script>
+</body></html>
+"""
+EXT_A_JS = b"""var fromA = "external a";
+note("external a");
+document.getElementById("h").textContent = "Built by external scripts";
+"""
+EXT_B_JS = b"""note("external b, after " + fromA);
+"""
+# Wave 38 (2, 4): fetch of same-origin JSON rendered into the page, an XMLHttpRequest, a POST, a
+# refused cross-origin fetch, document.cookie (an HttpOnly cookie stays invisible), location's
+# parts and document.title. The cookies have Path=/net, so only the requests under /net/ carry them.
+NET_HTML = b"""<!DOCTYPE html><html><head><title>Network scripts</title></head><body>
+<h1 id="h">Waiting for data</h1>
+<p id="cookie">-</p>
+<ul id="items"></ul>
+<p id="xhr">-</p>
+<p id="post">-</p>
+<p id="cross">-</p>
+<p id="loc">-</p>
+<script>
+document.title = "Fetched data";
+document.cookie = "js=1; Path=/net";
+document.getElementById("loc").textContent = "location: " + location.pathname + " on " + location.host + " (" + location.protocol + ")";
+fetch("data.json").then(function (r) {
+  document.getElementById("h").textContent = "Status " + r.status + (r.ok ? " ok" : " not ok") + ", " + r.headers.get("Content-Type");
+  return r.json();
+}).then(function (d) {
+  d.items.forEach(function (it) {
+    var li = document.createElement("li");
+    li.textContent = it.name + ": " + it.count;
+    document.getElementById("items").appendChild(li);
+  });
+  document.getElementById("cookie").textContent = "cookie: " + document.cookie;
+  console.log("net json done");
+}).catch(function (e) { console.log("net json failed: " + e); });
+var x = new XMLHttpRequest();
+x.open("GET", "/net/note.txt");
+x.onload = function () {
+  document.getElementById("xhr").textContent = "xhr " + x.readyState + " " + x.status + ": " + x.responseText;
+  console.log("net xhr done");
+};
+x.send();
+fetch("http://other.web.test:8092/net/data.json").then(function () { console.log("net cross not refused"); })
+  .catch(function (e) { document.getElementById("cross").textContent = "cross-origin: " + e.name; console.log("net cross refused"); });
+fetch("post.json", { method: "POST", body: "n=1", headers: { "Content-Type": "application/x-www-form-urlencoded" } })
+  .then(function (r) { return r.text(); })
+  .then(function (t) { document.getElementById("post").textContent = "post: " + t.trim(); console.log("net post done"); });
+</script></body></html>
+"""
+NET_FINAL = b"""<!DOCTYPE html><html><head><title>Fetched data</title></head><body>
+<h1 id="h">Status 200 ok, application/json</h1>
+<p id="cookie">cookie: seen=yes; js=1</p>
+<ul id="items"><li>apples: 3</li><li>pears: 5</li></ul>
+<p id="xhr">xhr 4 200: a note from the server</p>
+<p id="post">post: {"posted": true}</p>
+<p id="cross">cross-origin: TypeError</p>
+<p id="loc">location: /net/page.html on www.web.test:8092 (http:)</p>
+</body></html>
+"""
+NET_JSON = b"""{"items": [{"name": "apples", "count": 3}, {"name": "pears", "count": 5}], "note": "caf\\u00e9"}
+"""
+NET_SET = b"Set-Cookie: seen=yes; Path=/net\r\nSet-Cookie: secret=s3; Path=/net; HttpOnly\r\n"
+# Wave 38 (4): location.href set from a timer goes to another page.
+GO_HTML = b"""<!DOCTYPE html><html><head><title>Going</title></head><body>
+<p>This page goes on to the about page.</p>
+<script>setTimeout(function () { location.href = "/about.doc"; }, 50);</script>
+</body></html>
+"""
+# Wave 38 (3): an https page whose script fetches across origins: refused, and the page loses its
+# Secure mark.
+NETX_HTML = b"""<!DOCTYPE html><html><head><title>Secure fetch</title></head><body>
+<p id="p">Fetching across origins.</p>
+<script>fetch("http://www.web.test:8092/net/data.json").catch(function (e) {
+  document.getElementById("p").textContent = "Refused: " + e.name + "; the page is no longer marked secure.";
+  console.log("netx refused");
+});</script>
+</body></html>
+"""
+NETX_FINAL = b"""<!DOCTYPE html><html><head><title>Secure fetch</title></head><body>
+<p id="p">Refused: TypeError; the page is no longer marked secure.</p>
+</body></html>
+"""
+# The serialization the model shows for the pages whose scripts reach the network (refdom.js has
+# no fetch): the tree after every answer.
+FINAL = {b"http://www.web.test:8092/net/page.html": NET_FINAL, b"http://www.web.test:8092/net/go.html": GO_HTML,
+         b"https://rsa.https.test:8443/netx.html": NETX_FINAL}
+# The pages whose scripts take the Secure mark away (a refused mixed script or request).
+UNSECURED = {b"https://rsa.https.test:8443/mixed.html", b"https://rsa.https.test:8443/netx.html"}
+MIXED_HTML = b"""<!DOCTYPE html><html><head><title>Mixed script</title></head><body>
+<h1>A secure page with an http script</h1>
+<p id="p">The http script ran.</p>
+<script src="http://www.web.test:8092/js/ext-a.js"></script>
+<script>if (typeof fromA === "undefined") { document.getElementById("p").textContent = "The http script was refused; this inline one ran."; }
+console.log("mixed done");</script>
+</body></html>
+"""
+
 
 PAGES = {
     "/script.html": (b"200 OK", b"text/html", SCRIPT_HTML, b""),
+    "/ext.html": (b"200 OK", b"text/html", EXT_HTML, b""),
+    "/js/ext-a.js": (b"200 OK", b"text/javascript", EXT_A_JS, b""),
+    "/js/ext-b.js": (b"200 OK", b"application/javascript", EXT_B_JS, b""),
+    "/net/page.html": (b"200 OK", b"text/html", NET_HTML, NET_SET),
+    "/net/data.json": (b"200 OK", b"application/json", NET_JSON, b""),
+    "/net/note.txt": (b"200 OK", b"text/plain", b"a note from the server\n", b""),
+    "/net/post.json": (b"200 OK", b"application/json", b'{"posted": true}\n', b""),
+    "/net/go.html": (b"200 OK", b"text/html", GO_HTML, b""),
     "/login.html": (b"200 OK", b"text/html", LOGIN_HTML, b""),
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
@@ -454,6 +573,8 @@ TLS_PAGES = {
            "/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
            "/sheet.html": (b"200 OK", b"text/html", SHEET_HTML, b""),
            "/ok.css": (b"200 OK", b"text/css", OK_CSS, b""),
+           "/mixed.html": (b"200 OK", b"text/html", MIXED_HTML, b""),
+           "/netx.html": (b"200 OK", b"text/html", NETX_HTML, b""),
            "/to-http": (b"302 Found", b"text/plain", b"", b"Location: %s/about.doc\r\n" % SITE.encode())},
     8444: {"/page.html": (b"200 OK", b"text/html", TLS_HTML, b"")},
     8445: {},
@@ -579,27 +700,69 @@ def render(ct, body, url):
     return b"# This page can't be shown\n\nIt was sent as " + m + b", which is not text.\n"
 
 
-INLINE_SCRIPT = re.compile(rb"<!--[\s\S]*?(?:-->|$)|<style[\s\S]*?(?:</style|$)|<script(?=[\s>/])([^>]*)>", re.I)
+SCRIPT_EL = re.compile(rb"<!--[\s\S]*?(?:-->|$)|<style[\s\S]*?(?:</style|$)|<script(?=[\s>/])([^>]*)>([\s\S]*?)(?:</script|$)", re.I)
+JS_TYPES = {b"", b"text/javascript", b"application/javascript", b"text/ecmascript", b"application/ecmascript",
+            b"application/x-javascript", b"text/x-javascript"}
+
+
+def tag_attr(attrs, name):
+    """The value of a start tag's first attribute `name` (None if it has none; b"" for a bare one)."""
+    for m in re.finditer(rb"""([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*)))?""", attrs):
+        if m.group(1).lower() == name:
+            return m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(4) or b""
+    return None
+
+
+def script_plan(body):
+    """Wave 38: nav's `plan`: the page's script elements that run, in document order, as (external,
+    src or text): no type, or a JavaScript one (in any case)."""
+    out = []
+    for m in SCRIPT_EL.finditer(body):
+        if not m.group(0)[:7].lower() == b"<script":
+            continue
+        t = tag_attr(m.group(1) or b"", b"type")
+        if t is not None and t.lower() not in JS_TYPES:
+            continue
+        src = tag_attr(m.group(1) or b"", b"src")
+        out.append((True, src) if src is not None else (False, m.group(2)))
+    return out
 
 
 def has_inline_script(body):
-    """Wave 29: whether an HTML page has a script without a src (as refdom.js and html find them)."""
-    for m in INLINE_SCRIPT.finditer(body):
-        if m.group(0).startswith(b"<script") or m.group(0)[:7].lower() == b"<script":
-            if not re.search(rb"(^|\s)src(\s|=|$|/)", m.group(1) or b"", re.I):
-                return True
-    return False
+    """Wave 29, wave 38: whether an HTML page has a script that runs (inline or external)."""
+    return len(script_plan(body)) > 0
 
 
-def scripted_html(body, clicks):
+def script_programs(url, body):
+    """Wave 38: the program run for each entry of the plan: an inline script's text, or the body
+    of the 2xx response to an external one's resolved src if the page may fetch it (else empty)."""
+    progs = []
+    for external, t in script_plan(body):
+        if not external:
+            progs.append(t)
+            continue
+        u = resolve(url, t)
+        text = b""
+        if img_allowed(url, u):
+            status, _, b = raw_ct(u)
+            text = b if 200 <= status < 300 else b""
+        progs.append(text)
+    return progs
+
+
+def scripted_html(body, clicks, url):
     """Wave 29: the page's serialization after its scripts, load listeners and timers, then a click
     on each element named (by id), each followed by the timers it set: refdom.js on node, given the
-    tree dom's demo parses (build/domdemo)."""
+    tree dom's demo parses (build/domdemo). Wave 38: refdom runs the programs nav runs, in order
+    (external ones as fetched), given as inline scripts of a page of their own."""
+    if url in FINAL:
+        return FINAL[url]
     tmp = "build/web-refdom"
     os.makedirs(tmp, exist_ok=True)
     tree = subprocess.run(["build/domdemo"], input=b"#tree\n" + body, capture_output=True, check=True).stdout
     open(tmp + "/tree", "wb").write(tree)
-    open(tmp + "/page.html", "wb").write(body + b"".join(b"<!--click:%s-->" % c.encode() for c in clicks))
+    progs = b"".join(b"<script>" + p + b"</script>" for p in script_programs(url, body))
+    open(tmp + "/page.html", "wb").write(progs + b"".join(b"<!--click:%s-->" % c.encode() for c in clicks))
     out = subprocess.run(["node", "system/dom/gen/refdom.js", tmp + "/tree", tmp + "/page.html"],
                          capture_output=True, check=True).stdout
     # refdom.js reads the files as Latin-1 and node writes UTF-8: back to the page's bytes.
@@ -611,7 +774,7 @@ def shown_for(url, status, ct, body):
         path = urlsplit(url.decode()).path
         if media(ct) != b"text/x-doc" and not path.endswith(".doc"):
             # Wave 29: nav's `scripts_begin`: the page's scripts run, the serialization shown.
-            return htmlmodel.page(scripted_html(body, []), url.decode())
+            return htmlmodel.page(scripted_html(body, [], url), url.decode())
     page = render(ct, body, url)
     return page if 200 <= status < 300 else b"# HTTP %d\n\n" % status + page
 
@@ -730,7 +893,7 @@ class Web(model.Browser):
         if node_id is not None:
             clicks.append(node_id)
         p = self.page
-        page = model.Page(p.target, htmlmodel.page(scripted_html(body, clicks), url.decode()), p.cols, p.rows)
+        page = model.Page(p.target, htmlmodel.page(scripted_html(body, clicks, url), url.decode()), p.cols, p.rows)
         page.secure, page.top = p.secure, min(p.top, max(0, len(page.lines) - page.rows))
         page.sel = p.sel if p.sel is not None and p.sel < len(page.links) else None
         self.page = page
@@ -738,7 +901,7 @@ class Web(model.Browser):
 
     def script_html(self):
         url, body, clicks = self.js
-        return scripted_html(body, clicks)
+        return scripted_html(body, clicks, url)
 
     def link_id(self, target):
         """dom's `link_node` rule: the first a element with an href whose resolved href is target
@@ -785,7 +948,7 @@ class Web(model.Browser):
         self.leave_js()
         self.history.append(self.page)
         self.page = model.Page(got[0], got[1])
-        self.page.secure = got[2]
+        self.page.secure = got[2] and got[0] not in UNSECURED
         self.js = None
         if LAST[0] is not None and 200 <= LAST[0][0] < 300 and is_html(LAST[0][1], LAST[0][2]) \
                 and has_inline_script(LAST[0][2]) and not got[1].startswith(b"# HTTP"):
@@ -807,7 +970,7 @@ class Web(model.Browser):
         if not (200 <= status < 300) or media(ct) == b"text/x-doc" or path.endswith(".doc") or not is_html(ct, body):
             return
         if has_inline_script(body):
-            body = scripted_html(body, [])   # wave 29: the sheets of the document shown
+            body = scripted_html(body, [], p.target)   # wave 29: the sheets of the document shown
         targets = htmlmodel.links_of(body)[:16]
         allowed = [img_allowed(p.target, resolve(p.target, t)) for t in targets]
         if not any(allowed):
@@ -1015,6 +1178,21 @@ def session():
         ("keys", ["g"] + typed(SITE + "/index.doc") + ["ret"]),   # leave the scripted page, then back:
         ("keys", ["b"]),                                         # its scripts run again from its source
         ("dump", "back"),
+        ("keys", ["g"] + typed(SITE + "/ext.html") + ["ret"]),   # wave 38: external scripts, in order
+        ("wait", "web: console: ext loaded"),
+        ("dump", "ext"),
+        ("keys", ["g"] + typed("https://rsa.https.test:8443/mixed.html") + ["ret"]),   # an http script refused
+        ("wait", "web: console: mixed done"),
+        ("dump", "mixed"),
+        ("keys", ["g"] + typed(SITE + "/net/page.html") + ["ret"]),   # wave 38: fetch, XHR, cookies
+        ("wait", "web: console: net post done"),
+        ("dump", "net"),
+        ("keys", ["g"] + typed("https://rsa.https.test:8443/netx.html") + ["ret"]),   # a refused fetch
+        ("wait", "web: console: netx refused"),
+        ("dump", "netx"),
+        ("keys", ["g"] + typed(SITE + "/net/go.html") + ["ret"]),   # location.href = from a timer
+        ("load", "/about.doc", "web: script go " + SITE + "/about.doc"),
+        ("dump", "go"),
         ("keys", ["g"] + typed(SITE + "/controls.html") + ["ret"]),   # wave 31: controls in the line of text
         ("dump", "ctl"),
         ("keys", ["q"]),
@@ -1031,6 +1209,8 @@ def run_model():
                 quit = b.key(key_byte(k)) == "quit" or quit
         elif step[0] == "esc":
             b.stop()
+        elif step[0] == "load":   # wave 38: a load a page's script asked for
+            b.load(step[1].encode())
         elif step[0] == "click-link":
             i, col = b.link(step[1])
             x, y = model.VIEW_X + 8 * col + 4, model.VIEW_Y + 16 * (i - b.page.top) + 8
@@ -1068,6 +1248,12 @@ def drive(lines, sock):
                 return False
             time.sleep(1)   # the redraw after the last picture
             continue
+        if kind == "load":
+            if not wait(lines, step[2] + "\n", 120):
+                return False
+            if not wait(lines, (line + "\n") if line else "web: bye\n"):
+                return False
+            continue
         if kind == "keys":
             qmp(sock, "keys", *step[1])
         elif kind == "esc":
@@ -1087,9 +1273,27 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
              b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html",
-             b"/styled3.html", b"/s3.css", b"/script.html", b"/index.doc", b"/controls.html"]]
+             b"/styled3.html", b"/s3.css", b"/script.html", b"/index.doc",
+             b"/ext.html", b"/js/ext-a.js", b"/js/ext-b.js"]]   # wave 38: the scripts in order, after the page
+
+
+def net_request(method, path, cookie, body=b""):
+    """Wave 38: a request with the cookies of /net (none: no Cookie header) and, for a POST, its body."""
+    head = b"%s %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n" % (method, path)
+    if method == b"POST":
+        head += b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n" % len(body)
+    if cookie:
+        head += b"Cookie: %s\r\n" % cookie
+    return head + b"\r\n" + body
+
+
+NET_COOKIE = b"seen=yes; secret=s3; js=1"   # the HttpOnly one is sent, though scripts never see it
+REQUESTS += [net_request(b"GET", b"/net/page.html", b""), net_request(b"GET", b"/net/data.json", NET_COOKIE),
+             net_request(b"GET", b"/net/note.txt", NET_COOKIE), net_request(b"POST", b"/net/post.json", NET_COOKIE, b"n=1"),
+             net_request(b"GET", b"/net/go.html", NET_COOKIE), net_request(b"GET", b"/about.doc", b""),
+             net_request(b"GET", b"/controls.html", b"")]
 TLS_REQUESTS = {
-    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css")],
+    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css", b"/mixed.html", b"/netx.html")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
     8445: [],
     8446: [],
@@ -1102,7 +1306,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl"]:
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:
@@ -1190,6 +1394,14 @@ def main():
         ("web: 148 trust anchors (146 built in)" in text, "the 146 built-in anchors and the 2 test roots"),
         ("web: stopped %s/slow.doc" % SITE in text, "the slow page was stopped with Esc"),
         ("web: bye" in text, "web: bye"),
+        ("web: console: error: script refused: http://www.web.test:8092/js/ext-a.js (not allowed on this page)" in text,
+         "wave 38: the https page's http script was refused and logged"),
+        ("web: console: error: fetch refused: http://other.web.test:8092/net/data.json (cross-origin request refused)" in text,
+         "wave 38: the cross-origin fetch was refused and logged"),
+        ("web: console: error: fetch refused: http://www.web.test:8092/net/data.json (cross-origin request refused)" in text,
+         "wave 38: the https page's fetch of the http site was refused and logged"),
+        ("web: title Fetched data" in text, "wave 38: document.title set by the script is the page's title"),
+        ("web: script go %s/about.doc" % SITE in text, "wave 38: location.href = went to the about page"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
         (server.requests == REQUESTS, "the server's requests, in order: %d" % len(REQUESTS)),
         (all(q[3] and q[1] == 1 and q[2] == 1 for q in dns.queries), "every DNS query was one A query"),

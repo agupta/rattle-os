@@ -30,7 +30,7 @@ use gfx::{to_bgrx, Surface};
 use nav::formview::{Act, FormView};
 use nav::session::Outcome;
 use nav::SubmitError;
-use nav::{Loading, Persist, Progress, Session};
+use nav::{Loading, Persist, Progress, ScriptAsk, Session};
 use net::Identity;
 use stack::{Config, Output, Stack};
 use std::fs::logged::Logged;
@@ -400,6 +400,8 @@ struct Net {
     dir: Dir,
     saved_at: Instant,
     can_save: bool,
+    /// Wave 38: the page's title last logged (`web: title T` when it changes).
+    title: Vec<u8>,
 }
 
 /// Logs how a step of the fetch ended, with the time since the load started; true if the screen
@@ -477,15 +479,18 @@ fn page_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
     let changed = after(s, n, p);
     match p {
         Progress::Shown => {
-            // Wave 36: the page shown goes on the profile's history.
-            s.record_shown(now_secs());
             if s.scripts_begin() {
                 log_page(s, b"scripted");
+            }
+            // Wave 36: the page shown goes on the profile's history; (wave 38) once its scripts
+            // have run, so that a title they set is the one recorded.
+            if !s.script_loading() {
+                s.record_shown(now_secs());
             }
             script_log(s);
             let dropped = s.images_begin();
             close(n, dropped);
-            n.pics = s.images.len() > 0 || s.sheets.len() > 0;
+            n.pics = s.slot_wanted();
         }
         _ => {}
     }
@@ -503,6 +508,8 @@ fn image_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
         None => Vec::new(),
     };
     let sheet = s.sheet_at.is_some();
+    let script = s.js.at.is_some();
+    let request = s.js.req.is_some();
     let mut out = Vec::new();
     let mut queue = mem::replace(&mut n.queue, Vec::new());
     let (p, dropped) = s.image_step(&mut n.st, ev, &mut out, &mut queue);
@@ -519,7 +526,7 @@ fn image_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
         Progress::Shown => b"got",
         Progress::Failed => b"failed",
         Progress::Working => {
-            if sheet && ended { b"got" } else { b"" }
+            if (sheet || script || request) && ended { b"got" } else { b"" }
         }
         _ => b"",
     };
@@ -527,6 +534,10 @@ fn image_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
         let mut line = Vec::new();
         if sheet {
             push_all(&mut line, b"web: sheet ");
+        } else if script {
+            push_all(&mut line, b"web: script ");
+        } else if request {
+            push_all(&mut line, b"web: request ");
         } else {
             push_all(&mut line, b"web: image ");
         }
@@ -535,6 +546,17 @@ fn image_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
         push_all(&mut line, url.as_slice());
         push_all(&mut line, b"\n");
         say(line.as_slice());
+    }
+    // Wave 38: the scripts' log lines, and once the page's scripts have all run, its images and
+    // sheets (of the document they left) are queued.
+    script_log(s);
+    if s.script_loaded() {
+        log_page(s, b"scripts loaded");
+        s.record_shown(now_secs());
+        let dropped = s.images_begin();
+        close(n, dropped);
+        n.pics = s.slot_wanted();
+        return true;
     }
     match p {
         Progress::Shown => true,
@@ -568,6 +590,10 @@ fn image_go(s: &mut Session, n: &mut Net) -> bool
                 let mut line = Vec::new();
                 if s.sheet_at.is_some() {
                     push_all(&mut line, b"web: sheet fetch ");
+                } else if s.js.at.is_some() {
+                    push_all(&mut line, b"web: script fetch ");
+                } else if s.js.req.is_some() {
+                    push_all(&mut line, b"web: request fetch ");
                 } else {
                     push_all(&mut line, b"web: image fetch ");
                 }
@@ -588,7 +614,7 @@ fn image_go(s: &mut Session, n: &mut Net) -> bool
         (None, None) => true,
         _ => false,
     };
-    if n.pics && idle && s.images.len() == 0 && s.sheets.len() == 0 {
+    if n.pics && idle && !s.slot_wanted() {
         n.pics = false;
         let mut line = Vec::new();
         push_all(&mut line, b"web: images done ");
@@ -721,6 +747,69 @@ fn input(s: &mut Session, store: &Store, n: &mut Net, i: Input) -> (bool, bool)
     }
     let started = start(s, n);
     (redraw || started, quit)
+}
+
+/// Wave 38: what the page's scripts asked of the browser (`Session::script_net`): cookies and
+/// requests are the session's to take; going to an address or reloading starts a load as
+/// following a link does, going back is the `b` key. Logs `web: script go URL`, `web: script
+/// reload`, `web: script back`. Returns whether to redraw and whether to quit.
+fn net_turn(s: &mut Session, store: &Store, n: &mut Net) -> (bool, bool)
+    always io { ⊤ }
+{
+    let t = s.script_net();
+    script_log(s);
+    let mut redraw = t.redraw;
+    let mut quit = false;
+    match t.ask {
+        Some(ScriptAsk::Go(u)) => {
+            let mut line = Vec::new();
+            push_all(&mut line, b"web: script go ");
+            push_all(&mut line, u.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+            redraw = go(s, store, n, u) || redraw;
+        }
+        Some(ScriptAsk::Reload) => {
+            say(b"web: script reload\n");
+            let u = wire::bytes::copy(s.browser.target());
+            redraw = go(s, store, n, u) || redraw;
+        }
+        Some(ScriptAsk::Back) => {
+            say(b"web: script back\n");
+            if !s.browser.editing() {
+                let (r, q) = input(s, store, n, Input::Key(98));
+                redraw = redraw || r;
+                quit = q;
+            }
+        }
+        None => {}
+    }
+    let pictured = image_go(s, n);
+    if !same(s.page_title(), n.title.as_slice()) {
+        n.title = wire::bytes::copy(s.page_title());
+        let mut line = Vec::new();
+        push_all(&mut line, b"web: title ");
+        push_all(&mut line, n.title.as_slice());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+    (redraw || pictured, quit)
+}
+
+/// Wave 38: a load of `u` as if a link to it had been followed (the browser waits for it).
+fn go(s: &mut Session, store: &Store, n: &mut Net, u: Vec<u8>) -> bool
+    always io { ⊤ }
+{
+    prepare(s, n);
+    s.browser.expect(wire::bytes::copy(u.as_slice()));
+    let dropped = s.begin(u, store);
+    close(n, dropped);
+    let dropped = s.images_stop();
+    close(n, dropped);
+    n.pics = false;
+    let started = start(s, n);
+    let _ = started;
+    true
 }
 
 // ---- Wave 36: the profile (history, bookmarks, persistent cookies) on the disk
@@ -1273,6 +1362,11 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, receiver: &Receiv
                 redraw = redraw || r;
                 quit = quit || q;
             }
+            if !quit {
+                let (r, q) = net_turn(s, store, n);
+                redraw = redraw || r;
+                quit = quit || q;
+            }
             next = receiver.try_recv();
         }
         if quit {
@@ -1469,7 +1563,7 @@ fn run() -> u8
         tries: 5,
         seed: (seed % 65536) as u16,
     };
-    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now(), pics: false, epoch: Instant::now(),
+    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now(), pics: false, epoch: Instant::now(), title: Vec::new(),
         disk, log_end, dir, saved_at: Instant::now(), can_save };
     let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
     let mut session = Session::new(browser, params);

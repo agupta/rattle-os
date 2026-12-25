@@ -922,14 +922,146 @@ fn scripts_of_a_page() {
     assert!(same(s.browser.target(), url));
     assert!(s.script_live());
     assert!(has(s.browser.bytes(), b"# New\n"));
-    // A page without scripts: nothing happens.
-    let plain: &[u8] = b"<html><body><p>x</p><script src=a.js></script></body></html>";
+    // A page without scripts that run (wave 38: a JSON block and a module are not run): nothing
+    // happens.
+    let plain: &[u8] = b"<html><body><p>x</p><script type=application/json>{}</script><script type=module src=a.js></script></body></html>";
     let mut s2 = Session::new(Browser::new(bytes(url), doc::print(&html::page(plain, url))), params());
     s2.page_html = bytes(plain);
     s2.title_page = bytes(url);
     s2.title_depth = s2.browser.depth();
     assert!(!s2.scripts_begin());
     assert!(s2.script.is_none());
+}
+
+/// Wave 38: external scripts run in document order with the inline ones: the page waits for each
+/// external script before running the later ones; one an https: page links over http: is refused
+/// and runs empty; types that are not JavaScript are skipped.
+#[test]
+#[partial]
+fn external_scripts_in_order() {
+    let html: &[u8] = b"<html><body><p id=p>start</p>\
+        <script>console.log('one'); document.getElementById('p').textContent = 'one';</script>\
+        <script src=\"js/two.js\"></script>\
+        <script type=\"text/plain\">console.log('never');</script>\
+        <script TYPE=\"Text/JavaScript\">console.log('three'); document.addEventListener('DOMContentLoaded', function () { console.log('loaded'); });</script>\
+        <script src=http://other.test/four.js></script>\
+        </body></html>";
+    let url: &[u8] = b"http://h/p.html";
+    let mut s = Session::new(Browser::new(bytes(url), doc::print(&html::page(html, url))), params());
+    s.page_html = bytes(html);
+    s.title_page = bytes(url);
+    s.title_depth = s.browser.depth();
+    assert!(s.scripts_begin());
+    assert!(s.js.plan.len() == 4);
+    assert!(s.js.plan[1].external && same(s.js.plan[1].text.as_slice(), b"js/two.js"));
+    assert!(s.script_loading());
+    assert!(same(s.take_script_log().as_slice(), b"one\n"));
+    assert!(s.js.ran.len() == 1);
+    assert!(has(s.browser.bytes(), b"one"));
+    // Images and sheets wait for the scripts.
+    let _ = s.images_begin();
+    assert!(s.images.len() == 0 && s.sheets.len() == 0);
+    assert!(s.slot_wanted());
+    // The first external script's fetch is set up in the image slot for its resolved address.
+    assert!(s.image_next());
+    assert!(s.js.at == Some(1));
+    match &s.image {
+        Some(l) => assert!(same(l.url.as_slice(), b"http://h/js/two.js")),
+        None => assert!(false),
+    }
+    // Its body arrives: it runs, then the inline one after it; then the next external.
+    s.image = None;
+    s.js.at = None;
+    s.take_script(1, b"console.log('two'); document.getElementById('p').textContent = 'two';");
+    let _ = s.script_ended(1, Vec::new());
+    assert!(same(s.take_script_log().as_slice(), b"two\nthree\n"));
+    assert!(has(s.browser.bytes(), b"two"));
+    assert!(s.script_loading());
+    assert!(s.image_next());
+    assert!(s.js.at == Some(3));
+    s.image = None;
+    s.js.at = None;
+    // The fourth fails (say a 404): it runs empty, the load ends, the listeners run.
+    let _ = s.script_ended(3, bytes(b"script failed: http://other.test/four.js"));
+    assert!(!s.script_loading());
+    assert!(s.script_loaded());
+    assert!(!s.script_loaded());
+    assert!(same(s.take_script_log().as_slice(), b"loaded\nerror: script failed: http://other.test/four.js\n"));
+    assert!(s.js.ran.len() == 4);
+    assert!(same(s.js.ran[1].as_slice(), b"console.log('two'); document.getElementById('p').textContent = 'two';"));
+    assert!(s.js.ran[3].len() == 0);
+    // An https: page: its http: script is refused at once and runs empty.
+    let surl: &[u8] = b"https://h/p.html";
+    let mixed: &[u8] = b"<html><body><script src=http://h/x.js></script><script>console.log('after');</script></body></html>";
+    let mut t = Session::new(Browser::new(bytes(surl), doc::print(&html::page(mixed, surl))), params());
+    t.page_html = bytes(mixed);
+    t.title_page = bytes(surl);
+    t.title_depth = t.browser.depth();
+    assert!(t.scripts_begin());
+    assert!(!t.script_loading());
+    assert!(!t.slot_wanted());
+    assert!(same(t.take_script_log().as_slice(), b"after\nerror: script refused: http://h/x.js (not allowed on this page)\n"));
+}
+
+/// Wave 38: what a page's scripts ask of the network: a same-origin fetch waits for the image
+/// slot and its answer reaches the page; a cross-origin one is refused at once (the promise
+/// rejects, the page loses its Secure mark); document.cookie goes into the jar (HttpOnly ones
+/// stay invisible and cannot be set); location.href asks the shell to go; document.title is the
+/// page's title.
+#[test]
+#[partial]
+fn scripts_on_the_network() {
+    let html: &[u8] = b"<html><head><title>T</title></head><body><p id=a>-</p><p id=b>-</p><p id=c>-</p>\
+        <script>document.title = 'New title'; document.cookie = 'k=v; Path=/'; document.cookie = 'h=1; HttpOnly';\
+        document.getElementById('c').textContent = location.pathname + '|' + location.host;\
+        fetch('/d.json').then(function (r) { return r.json(); }).then(function (d) { document.getElementById('a').textContent = 'n=' + d.n; });\
+        fetch('http://elsewhere.test/d.json').catch(function (e) { document.getElementById('b').textContent = e.name; });\
+        setTimeout(function () { location.href = 'next.html'; }, 10);</script></body></html>";
+    let url: &[u8] = b"http://h:8080/dir/p.html";
+    let mut s = Session::new(Browser::new(bytes(url), doc::print(&html::page(html, url))), params());
+    s.page_html = bytes(html);
+    s.title_page = bytes(url);
+    s.title_depth = s.browser.depth();
+    s.secure = true;
+    assert!(s.scripts_begin());
+    assert!(same(s.page_title(), b"New title"));
+    let t = s.script_net();
+    assert!(t.refused == 1);
+    assert!(!s.secure);
+    assert!(t.redraw);
+    assert!(has(s.browser.bytes(), b"TypeError"));
+    assert!(has(s.browser.bytes(), b"/dir/p.html|h:8080"));
+    assert!(s.js.reqs.len() == 1);
+    assert!(same(s.js.reqs[0].url.as_slice(), b"/d.json"));
+    assert!(same(s.cookie_text(url).as_slice(), b"k=v"));
+    match t.ask {
+        None => {}
+        _ => assert!(false),
+    }
+    assert!(same(s.take_script_log().as_slice(), b"error: fetch refused: http://elsewhere.test/d.json (cross-origin request refused)\n"));
+    // The request's fetch is set up in the slot; its answer reaches the page.
+    assert!(s.image_next());
+    match &s.image {
+        Some(l) => assert!(same(l.url.as_slice(), b"http://h:8080/d.json")),
+        None => assert!(false),
+    }
+    let id = match &s.js.req {
+        Some(q) => q.id,
+        None => 99,
+    };
+    assert!(id == 0);
+    s.image = None;
+    s.js.req = None;
+    assert!(s.deliver(id, 200, b"Content-Type: application/json\n", b"{\"n\": 5}", b"http://h:8080/d.json", b""));
+    assert!(has(s.browser.bytes(), b"n=5"));
+    // The timer asks to go on.
+    let _ = s.script_tick(1000);
+    let _ = s.script_tick(1100);
+    let t = s.script_net();
+    match t.ask {
+        Some(crate::ScriptAsk::Go(u)) => assert!(same(u.as_slice(), b"http://h:8080/dir/next.html")),
+        _ => assert!(false),
+    }
 }
 
 /// Whether `needle` occurs in `hay`.

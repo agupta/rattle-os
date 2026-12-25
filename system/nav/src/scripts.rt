@@ -4,15 +4,20 @@
 //! place of the source's. Events (clicks, typing, submissions) and timers then run listeners in
 //! the same engine, and a tree they changed is shown again in place (`rerender`).
 
-use crate::{Scripted, Session};
+use crate::{ScriptEl, ScriptLoad, Scripted, Session};
+use crate::images::img_allowed;
+use crate::resolve::resolve;
+use crate::render::title_for;
 use browse::Input;
+use html::{Attr, Token};
 use doc::{fields, parse, print};
 use dom::{DomHost, PageLimits};
 use script::Limits;
 use std::mem;
-use wire::bytes::copy;
+use wire::bytes::{copy, starts};
 
 ghost { use Rattle.browse.specs as browse };
+ghost { from native.List use set, get_or };
 
 /// The budgets of a page's scripts: steps for loading (the scripts and the load listeners) and
 /// steps added for each event or timer round; the heap (units of script's `Limits`, shared by
@@ -42,23 +47,160 @@ pub fn page_limits() -> PageLimits
     }
 }
 
-/// Whether a page's HTML has an inline script (`specs.scripted`).
+/// (Wave 38) Whether a page's HTML has a script that runs (`specs.scripted`: its plan is not
+/// empty). Wave 29 asked for an inline one.
 pub fn scripted(html: &[u8]) -> bool
     ensures { result ≡ specs.scripted html.now }
 {
-    let all = html::page_scripts(html);
-    has_inline(all.as_slice())
+    let pl = plan_of(html);
+    pl.len() > 0
 }
 
-fn has_inline(v: &[(bool, Vec<u8>)]) -> bool
-    ensures { result ≡ specs.any_inline v.now }
+/// (Wave 38) The scripts of a page's HTML that run, in document order (`specs.plan`).
+pub fn plan_of(html: &[u8]) -> Vec<ScriptEl>
+    ensures { result ≡ specs.plan html.now }
 {
-    for s in v {
-        if !s.0 {
+    let toks = html::tokenize(html);
+    let all = ns_scripts(toks.as_slice());
+    runs(all.as_slice())
+}
+
+/// (Wave 38) No scripts being loaded.
+pub fn no_load() -> ScriptLoad {
+    ScriptLoad { plan: Vec::new(), texts: Vec::new(), ready: Vec::new(), ran: Vec::new(), queue: Vec::new(), at: None, done: true, loaded: false, reqs: Vec::new(), req: None }
+}
+
+fn js_low(c: u8) -> u8
+    ensures { result ≡ specs.js_low c }
+{
+    if c >= 65 && c <= 90 { c + 32 } else { c }
+}
+
+fn js_lows(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.js_lows v.now }
+{
+    let mut out = Vec::new();
+    for &c in v {
+        out.push(js_low(c));
+    }
+    out
+}
+
+/// (Wave 38) Whether a `type` attribute's value names classic JavaScript (`specs.js_type`).
+pub fn js_type(v: &[u8]) -> bool
+    ensures { result ≡ specs.js_type v.now }
+{
+    let l = js_lows(v);
+    let t = l.as_slice();
+    t.len() == 0 || same_name(t, b"text/javascript") || same_name(t, b"application/javascript")
+        || same_name(t, b"text/ecmascript") || same_name(t, b"application/ecmascript")
+        || same_name(t, b"application/x-javascript") || same_name(t, b"text/x-javascript")
+}
+
+fn same_name(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.same_name a.now b.now }
+{
+    starts(a, b) && starts(b, a)
+}
+
+fn el_has(n: &[u8], attrs: &[Attr]) -> bool
+    ensures { result ≡ specs.el_has n.now attrs.now }
+{
+    for a in attrs {
+        if same_name(a.name.as_slice(), n) {
             return true;
         }
     }
     false
+}
+
+fn el_attr(n: &[u8], attrs: &[Attr]) -> Vec<u8>
+    ensures { result ≡ specs.el_attr n.now attrs.now }
+{
+    for a in attrs {
+        if same_name(a.name.as_slice(), n) {
+            return copy(a.value.as_slice());
+        }
+    }
+    Vec::new()
+}
+
+fn runs_of(attrs: &[Attr]) -> bool
+    ensures { result ≡ specs.runs_of attrs.now }
+{
+    if !el_has(b"type", attrs) {
+        return true;
+    }
+    let v = el_attr(b"type", attrs);
+    js_type(v.as_slice())
+}
+
+/// (Wave 38) The script elements of a page's tokens, in document order (`specs.ns_scripts`).
+pub fn ns_scripts(toks: &[Token]) -> Vec<ScriptEl>
+    ensures { result ≡ specs.ns_scripts toks.now }
+{
+    let mut after = false;
+    let mut run = false;
+    let mut out: Vec<ScriptEl> = Vec::new();
+    for t in toks {
+        match t {
+            Token::Start(n, attrs) => {
+                let s = same_name(n.as_slice(), b"script");
+                let e = el_has(b"src", attrs.as_slice());
+                let r = runs_of(attrs.as_slice());
+                if s && e {
+                    out.push(ScriptEl { external: true, run: r, text: el_attr(b"src", attrs.as_slice()) });
+                }
+                after = s && !e;
+                run = r;
+            }
+            Token::End(_) => {
+                after = false;
+            }
+            Token::Text(_) => {
+                after = false;
+            }
+            Token::Comment(c) => {
+                if after {
+                    out.push(ScriptEl { external: false, run, text: copy(c.as_slice()) });
+                }
+                after = false;
+            }
+            Token::Doctype(_) => {
+                after = false;
+            }
+        }
+    }
+    out
+}
+
+/// (Wave 38) The script elements that run (`specs.runs`).
+fn runs(v: &[ScriptEl]) -> Vec<ScriptEl>
+    ensures { result ≡ specs.runs v.now }
+{
+    let mut out: Vec<ScriptEl> = Vec::new();
+    for e in v {
+        if e.run {
+            out.push(ScriptEl { external: e.external, run: e.run, text: copy(e.text.as_slice()) });
+        }
+    }
+    out
+}
+
+/// (Wave 38) The program for plan entry k (`specs.prog_at`): the text got for it if external, its
+/// own text if inline.
+pub fn prog_at(plan: &[ScriptEl], texts: &[Vec<u8>], k: usize) -> Vec<u8>
+    ensures { result ≡ specs.prog_at plan.now texts.now k }
+{
+    if k < plan.len() {
+        if plan[k].external {
+            if k < texts.len() { copy(texts[k].as_slice()) } else { Vec::new() }
+        } else {
+            copy(plan[k].text.as_slice())
+        }
+    } else {
+        Vec::new()
+    }
 }
 
 /// A field list the browser shows after a re-render: the new document's fields, except that a
@@ -93,13 +235,17 @@ fn merged(old: &[(Vec<u8>, Vec<u8>)], now: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8
 
 impl Session {
     /// Wave 29: runs the scripts of the page shown, if it is the HTML page last noted from a
-    /// response (`page_html`, same address and depth) and has an inline script
-    /// (`specs.scripted`): its tree is built, its scripts and load listeners run
-    /// (`dom::load_page`, budgets `page_limits`), and the browser shows html's document of the
-    /// tree's serialization (`dom::serialize_full`) in place of the source's, restyled
-    /// (`Browser::restyle`). The page's forms and `page_html` become those of that serialization,
-    /// so the sheets, images and forms used are those of the document shown. True if it did.
-    /// Any script state of an earlier page is dropped.
+    /// response (`page_html`, same address and depth) and has a script that runs
+    /// (`specs.scripted`; wave 38: inline or external): its tree is built (`dom::load_start`,
+    /// budgets `page_limits`) and its scripts are run in document order as far as they can be
+    /// (`run_ready`: inline ones at once; an external one waits for its fetch, after which the
+    /// later ones wait too); once all have run, the `DOMContentLoaded` and `load` listeners. The
+    /// browser shows html's document of the tree's serialization (`dom::serialize_full`) in place
+    /// of the source's, restyled (`Browser::restyle`). The page's forms and `page_html` become
+    /// those of that serialization, so the sheets, images and forms used are those of the
+    /// document shown. True if it did. Any script state of an earlier page is dropped. The
+    /// external scripts are queued (`js.queue`) for the image slot (`image_next`); one an
+    /// `https:` page links over `http:` is refused (an error line) and counts as fetched, empty.
     pub fn scripts_begin(&mut self) -> bool
         ensures plain { result ≡ false → self.new.browser ≡ self.old.browser }
         ensures none { specs.scripted self.old.page_html ≡ false → result ≡ false }
@@ -110,26 +256,76 @@ impl Session {
               × (self.new.page_html ≡ specs.ser_full sc.engine.st.host.dom.nodes sc.engine.st.host.dom.shape.kids)
               × (sc.engine.st.steps ≤ specs.page_steps) × (sc.engine.st.limit ≡ specs.page_heap)
         }
-        ensures kept {
-            (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar)
-              × (self.new.secure ≡ self.old.secure)
-        }
+        ensures kept { (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar) }
+        ensures padlock { self.new.secure ≡ true → self.old.secure ≡ true }
+        ensures planned { result ≡ true → self.new.js.plan ≡ specs.plan self.old.page_html }
+        ensures fresh { result ≡ true → (k : ℕ) → get_or self.new.js.texts k [] ≡ [] }
     {
         self.leave_script();
         self.drop_kept();
+        self.js = no_load();
         if self.page_html.len() == 0 || self.title_page.as_slice() != self.browser.target() || self.title_depth != self.browser.depth() {
             return false;
         }
-        if !scripted(self.page_html.as_slice()) {
+        let pl = plan_of(self.page_html.as_slice());
+        if pl.len() == 0 {
             return false;
         }
-        let source = copy(self.page_html.as_slice());
-        let (eo, out) = dom::load_page(page_limits(), self.page_html.as_slice());
-        let e = match eo {
+        let loc = crate::scriptnet::loc_pairs(self.browser.target());
+        let cookie = crate::scriptnet::cookie_text(&self.jar, self.now, self.browser.target());
+        let e = match dom::load_start(page_limits(), self.page_html.as_slice(), loc, cookie) {
             Some(e) => e,
             None => return false,
         };
-        let html = dom::serialize_full(&e.st.host.dom);
+        let source = copy(self.page_html.as_slice());
+        let url = copy(self.browser.target());
+        let mut texts: Vec<Vec<u8>> = Vec::new();
+        let mut ready: Vec<bool> = Vec::new();
+        let mut queue: Vec<usize> = Vec::new();
+        let mut errors: Vec<Vec<u8>> = Vec::new();
+        let mut mixed = false;
+        let mut k: usize = 0;
+        for s in pl.as_slice() {
+            texts.push(Vec::new());
+            if s.external {
+                let u = resolve(url.as_slice(), s.text.as_slice());
+                if queue.len() >= crate::images::MAX_SCRIPTS {
+                    let mut line = copy(b"script not fetched: ");
+                    line.extend_from_slice(u.as_slice());
+                    line.extend_from_slice(b" (too many scripts)");
+                    errors.push(line);
+                    ready.push(true);
+                } else if img_allowed(url.as_slice(), u.as_slice()) {
+                    queue.push(k);
+                    ready.push(false);
+                } else {
+                    let mut line = copy(b"script refused: ");
+                    line.extend_from_slice(u.as_slice());
+                    line.extend_from_slice(b" (not allowed on this page)");
+                    errors.push(line);
+                    ready.push(true);
+                    mixed = true;
+                }
+            } else {
+                ready.push(true);
+            }
+            k = k.saturating_add(1);
+        }
+        self.js = ScriptLoad { plan: pl, texts, ready, ran: Vec::new(), queue, at: None, done: false, loaded: false, reqs: Vec::new(), req: None };
+        if mixed {
+            // Wave 38: a script request refused (mixed content) takes the Secure mark away.
+            self.secure = false;
+        }
+        self.images_for = copy(url.as_slice());
+        self.images_depth = self.browser.depth();
+        let depth = self.browser.depth();
+        self.script = Some(Scripted { engine: e, url, depth, last: Vec::new(), taken: 0, errors, clock: 0, base: None, starts: Vec::new(), source, alert: None });
+        let _ = self.run_ready();
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let html = dom::serialize_full(&sc.engine.st.host.dom);
         let url = copy(self.browser.target());
         let none: Vec<Vec<u8>> = Vec::new();
         let d = html::page_x(html.as_slice(), url.as_slice(), none.as_slice());
@@ -139,13 +335,163 @@ impl Session {
         let toks = html::tokenize(html.as_slice());
         self.forms = html::forms(toks.as_slice(), url.as_slice());
         self.page_html = copy(html.as_slice());
-        let mut errors = Vec::new();
-        for x in out.errors.as_slice() {
-            errors.push(copy(x.as_slice()));
+        if self.title_page.as_slice() == url.as_slice() && self.title_depth == self.browser.depth() {
+            self.title = title_for(b"text/html", html.as_slice(), url.as_slice());
         }
-        let depth = self.browser.depth();
-        self.script = Some(Scripted { engine: e, url, depth, last: html, taken: 0, errors, clock: 0, base: None, starts: Vec::new(), source, alert: None });
+        sc.last = html;
+        self.script = Some(sc);
         true
+    }
+
+    /// (Wave 38) Runs the next script of the plan, if it may run now: the load has not ended, it
+    /// is the one after those run (`ran`), and it is ready (inline, or its fetch has ended or was
+    /// refused). The program given to the engine (`dom::run_script`) is `prog_at plan texts k`
+    /// (the body got for an external one, the text of an inline one), and it is recorded on
+    /// `ran`. A budget running out ends the load (nothing runs after it). True if it ran one.
+    fn run_one(&mut self) -> bool
+        ensures ran {
+            result ≡ true
+              → (self.new.js.ran ≡ self.old.js.ran ++ [ specs.prog_at self.old.js.plan self.old.js.texts (length self.old.js.ran) ])
+                × (get_or self.old.js.ready (length self.old.js.ran) false ≡ true)
+        }
+        ensures idle { result ≡ false → self.new.js.ran ≡ self.old.js.ran }
+        ensures js {
+            (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) × (self.new.js.ready ≡ self.old.js.ready)
+              × (self.new.js.queue ≡ self.old.js.queue) × (self.new.js.at ≡ self.old.js.at)
+        }
+        ensures kept {
+            (self.new.browser ≡ self.old.browser) × (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image)
+              × (self.new.jar ≡ self.old.jar) × (self.new.secure ≡ self.old.secure) × (self.new.marks ≡ self.old.marks)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.sheet_at ≡ self.old.sheet_at) × (self.new.sheet_html ≡ self.old.sheet_html)
+              × (self.new.images_for ≡ self.old.images_for) × (self.new.page_html ≡ self.old.page_html)
+        }
+        ensures budget { specs.InBudget self.old.script → specs.InBudget self.new.script }
+    {
+        if self.js.done {
+            return false;
+        }
+        let k = self.js.ran.len();
+        if k >= self.js.ready.len() || !self.js.ready[k] {
+            return false;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let prog = prog_at(self.js.plan.as_slice(), self.js.texts.as_slice(), k);
+        let x = dom::run_script(&mut sc.engine, prog.as_slice(), &mut sc.errors) || dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+        self.js.ran.push(prog);
+        if x {
+            self.js.done = true;
+        }
+        true
+    }
+
+    /// (Wave 38) Runs every script that may run now, in order (`run_one`), and once all have run
+    /// (or a budget ran out) the `DOMContentLoaded` and `load` listeners (`dom::load_end`), once.
+    /// True if anything ran.
+    fn run_ready(&mut self) -> bool
+        ensures js {
+            (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) × (self.new.js.ready ≡ self.old.js.ready)
+              × (self.new.js.queue ≡ self.old.js.queue) × (self.new.js.at ≡ self.old.js.at)
+        }
+        ensures kept {
+            (self.new.browser ≡ self.old.browser) × (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image)
+              × (self.new.jar ≡ self.old.jar) × (self.new.secure ≡ self.old.secure) × (self.new.marks ≡ self.old.marks)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.sheet_at ≡ self.old.sheet_at) × (self.new.sheet_html ≡ self.old.sheet_html)
+              × (self.new.images_for ≡ self.old.images_for) × (self.new.page_html ≡ self.old.page_html)
+        }
+        ensures budget { specs.InBudget self.old.script → specs.InBudget self.new.script }
+    {
+        let mut any = false;
+        let mut fuel = self.js.plan.len();
+        while fuel > 0 {
+            fuel -= 1;
+            if !self.run_one() {
+                break;
+            }
+            any = true;
+        }
+        if !self.js.done && self.js.ran.len() >= self.js.plan.len() {
+            match mem::replace(&mut self.script, None) {
+                Some(sc) => {
+                    let mut sc = sc;
+                    let _ = dom::load_end(&mut sc.engine, &mut sc.errors) || dom::drain(&mut sc.engine, &mut sc.errors);
+                    self.script = Some(sc);
+                }
+                None => {}
+            }
+            self.js.done = true;
+            any = true;
+        }
+        any
+    }
+
+    /// (Wave 38) Whether the page's scripts are still loading (an external one not yet run).
+    pub fn script_loading(&self) -> bool {
+        !self.js.done
+    }
+
+    /// (Wave 38) True once after the page's load ended on the arrival of an external script: the
+    /// shell then queues the images and sheets of the document as the scripts left it
+    /// (`images_begin`, which queues none while the scripts are loading).
+    pub fn script_loaded(&mut self) -> bool {
+        let l = self.js.loaded;
+        self.js.loaded = false;
+        l
+    }
+
+    /// (Wave 38) Whether the image slot has work queued: images, linked sheets, or external
+    /// scripts.
+    pub fn slot_wanted(&self) -> bool {
+        self.images.len() > 0 || self.sheets.len() > 0 || self.js.queue.len() > 0 || self.js.reqs.len() > 0
+    }
+
+    /// (Wave 38) Takes the body fetched for plan entry k (an external script): it becomes that
+    /// entry's text.
+    pub fn take_script(&mut self, k: usize, body: &[u8])
+        ensures texts { k < length self.old.js.texts → self.new.js.texts ≡ set self.old.js.texts k body.now }
+        ensures beyond { length self.old.js.texts ≤ k → self.new.js.texts ≡ self.old.js.texts }
+        ensures js {
+            (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.ready ≡ self.old.js.ready) × (self.new.js.ran ≡ self.old.js.ran)
+        }
+        ensures kept { self.new ≡ record self.old { js = self.new.js } }
+    {
+        if k < self.js.texts.len() {
+            self.js.texts[k] = copy(body);
+        }
+    }
+
+    /// (Wave 38) The fetch of plan entry k has ended (its body, if a success at an allowed
+    /// address, already taken by `take_script`; `why` the error line otherwise, or empty): it is
+    /// ready, the scripts that may run now run (`run_ready`), and the page is shown again if its
+    /// tree changed (`rerender`). Once the load has ended, `loaded` is set. True if the screen
+    /// changed.
+    pub(crate) fn script_ended(&mut self, k: usize, why: Vec<u8>) -> bool
+        ensures texts { self.new.js.texts ≡ self.old.js.texts }
+        ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+        ensures jar {
+            (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load)
+              × (self.new.secure ≡ self.old.secure) × (self.new.marks ≡ self.old.marks)
+        }
+        ensures sheets { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+    {
+        if why.len() > 0 {
+            match &mut self.script {
+                Some(sc) => sc.errors.push(why),
+                None => {}
+            }
+        }
+        if k < self.js.ready.len() {
+            self.js.ready[k] = true;
+        }
+        let was = self.js.done;
+        let _ = self.run_ready();
+        if !was && self.js.done {
+            self.js.loaded = true;
+        }
+        self.rerender()
     }
 
     /// Whether the scripts kept are those of the page shown (same address and depth).
@@ -168,6 +514,11 @@ impl Session {
                         (specs.ser_full sc.engine.st.host.dom.nodes sc.engine.st.host.dom.shape.kids)) fs)
         }
         ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+        ensures jar {
+            (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load)
+              × (self.new.secure ≡ self.old.secure) × (self.new.marks ≡ self.old.marks)
+        }
+        ensures sheets { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) × (self.new.js ≡ self.old.js) }
     {
         if !self.script_live() {
             return false;
@@ -255,7 +606,10 @@ impl Session {
             None => return false,
         };
         sc.engine.add_steps(EVENT_STEPS);
-        let (prevented, _) = dom::dispatch(&mut sc.engine, n, typ, &mut sc.errors);
+        let (prevented, x) = dom::dispatch(&mut sc.engine, n, typ, &mut sc.errors);
+        if !x {
+            let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        }
         self.script = Some(sc);
         prevented
     }
@@ -558,7 +912,7 @@ impl Session {
                 sc.engine.add_steps(EVENT_STEPS);
                 ran = true;
             }
-            let out = dom::run_timer(&mut sc.engine, b, &mut sc.errors);
+            let out = dom::run_timer(&mut sc.engine, b, &mut sc.errors) || dom::drain(&mut sc.engine, &mut sc.errors);
             note_starts(&mut sc);
             if out {
                 break;

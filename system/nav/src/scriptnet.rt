@@ -1,0 +1,361 @@
+//! Wave 38: what a page's scripts ask of the browser beyond their document (README: "Scripts and
+//! the network"): `location` and `history`, `document.cookie` through the session's jar, and the
+//! requests of `fetch` and `XMLHttpRequest` (same origin only, GET or POST), fetched through the
+//! image slot and answered to the page (`dom::net_done`).
+
+use crate::{NetReq, ScriptAsk, ScriptTurn, Session};
+use crate::resolve::resolve;
+use dom::Pair;
+use std::mem;
+use wire::bytes::{copy, decimal};
+use wire::url::parse_url;
+use wire::cookie::parse_set_cookie;
+
+/// At most this many requests of a page wait for the image slot; later ones are refused.
+pub const MAX_REQS: usize = 16;
+
+fn eq(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+fn pair(k: &[u8], v: &[u8]) -> Pair {
+    Pair { k: copy(k), v: copy(v) }
+}
+
+/// `location`'s parts of address `u` (`href` as it is; `protocol`, `host`, `hostname`, `port`,
+/// `origin`, `pathname`, `search`, `hash` of an `http:` or `https:` address).
+pub fn loc_pairs(u: &[u8]) -> Vec<Pair> {
+    let mut out = Vec::new();
+    out.push(pair(b"href", u));
+    let p = match parse_url(u) {
+        Some(p) => p,
+        None => return out,
+    };
+    let protocol: &[u8] = if p.https { b"https:" } else { b"http:" };
+    let mut host = copy(p.host.as_slice());
+    let mut port = Vec::new();
+    match p.port {
+        Some(n) => {
+            port = decimal(n as u64);
+            host.push(58);
+            host.extend_from_slice(port.as_slice());
+        }
+        None => {}
+    }
+    let mut origin = copy(protocol);
+    origin.extend_from_slice(b"//");
+    origin.extend_from_slice(host.as_slice());
+    // The path, its query (`?...`) and fragment (`#...`).
+    let mut pathname = Vec::new();
+    let mut search = Vec::new();
+    let mut hash = Vec::new();
+    let mut part = 0;
+    for &b in p.path.as_slice() {
+        if b == 35 && part < 2 {
+            part = 2;
+        } else if b == 63 && part == 0 {
+            part = 1;
+        }
+        if part == 0 {
+            pathname.push(b);
+        } else if part == 1 {
+            search.push(b);
+        } else {
+            hash.push(b);
+        }
+    }
+    if pathname.len() == 0 {
+        pathname.push(47);
+    }
+    out.push(pair(b"protocol", protocol));
+    out.push(pair(b"host", host.as_slice()));
+    out.push(pair(b"hostname", p.host.as_slice()));
+    out.push(pair(b"port", port.as_slice()));
+    out.push(pair(b"origin", origin.as_slice()));
+    out.push(pair(b"pathname", pathname.as_slice()));
+    out.push(pair(b"search", search.as_slice()));
+    out.push(pair(b"hash", hash.as_slice()));
+    out
+}
+
+/// The path of a URL's path part without its query and fragment (what cookies are matched on).
+fn bare_path(path: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in path {
+        if b == 63 || b == 35 {
+            break;
+        }
+        out.push(b);
+    }
+    if out.len() == 0 {
+        out.push(47);
+    }
+    out
+}
+
+/// Whether two addresses have the same origin: both `http:` or both `https:`, the same host
+/// (letters in either case) and the same port (80 and 443 when none is written).
+pub fn same_origin(a: &[u8], b: &[u8]) -> bool {
+    let x = match parse_url(a) {
+        Some(x) => x,
+        None => return false,
+    };
+    let y = match parse_url(b) {
+        Some(y) => y,
+        None => return false,
+    };
+    let dx: u16 = if x.https { 443 } else { 80 };
+    let dy: u16 = if y.https { 443 } else { 80 };
+    let px = match x.port {
+        Some(n) => n,
+        None => dx,
+    };
+    let py = match y.port {
+        Some(n) => n,
+        None => dy,
+    };
+    x.https == y.https && px == py && eq(wire::cookie::lower_all(x.host.as_slice()).as_slice(), wire::cookie::lower_all(y.host.as_slice()).as_slice())
+}
+
+/// Whether header line `l` (`Name: value`) names a header scripts may set: `Accept`,
+/// `Accept-Language`, `Content-Language`, `Content-Type` (letters in either case).
+fn allowed_header(l: &[u8]) -> bool {
+    let mut name = Vec::new();
+    for &b in l {
+        if b == 58 {
+            break;
+        }
+        name.push(b);
+    }
+    let n = wire::cookie::lower_all(name.as_slice());
+    let t = n.as_slice();
+    eq(t, b"accept") || eq(t, b"accept-language") || eq(t, b"content-language") || eq(t, b"content-type")
+}
+
+/// The first header line of `hs` (`Name: value` lines) not on the allow-list, if any.
+fn bad_header(hs: &[u8]) -> Option<Vec<u8>> {
+    let mut line = Vec::new();
+    for &b in hs {
+        if b == 10 {
+            if line.len() > 0 && !allowed_header(line.as_slice()) {
+                return Some(line);
+            }
+            line = Vec::new();
+        } else {
+            line.push(b);
+        }
+    }
+    if line.len() > 0 && !allowed_header(line.as_slice()) {
+        return Some(line);
+    }
+    None
+}
+
+/// `document.cookie` for the page at `u` from jar `jar` at time `now` (the session's clock): the
+/// cookies sent to it, but not those marked HttpOnly, as `name=value` pairs joined by `; `.
+pub fn cookie_text(jar: &jar::Jar, now: u64, u: &[u8]) -> Vec<u8> {
+    let p = match parse_url(u) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let path = bare_path(p.path.as_slice());
+    let cs = jar.sent(p.host.as_slice(), path.as_slice(), p.https, crate::session::clock_of(now));
+    let mut out = Vec::new();
+    for c in cs.as_slice() {
+        if c.http_only {
+            continue;
+        }
+        if out.len() > 0 {
+            out.extend_from_slice(b"; ");
+        }
+        out.extend_from_slice(c.name.as_slice());
+        out.push(61);
+        out.extend_from_slice(c.value.as_slice());
+    }
+    out
+}
+
+/// `document.cookie = t` on the page at `u`: t is a Set-Cookie value put into `jar` as a response
+/// from `u` would put it, except that one marked HttpOnly, or one whose name an HttpOnly cookie
+/// sent to `u` has, is ignored. True if the jar took it.
+fn script_cookie(jar: &mut jar::Jar, now: u64, u: &[u8], t: &[u8]) -> bool {
+    let p = match parse_url(u) {
+        Some(p) => p,
+        None => return false,
+    };
+    let sc = match parse_set_cookie(t) {
+        Some(sc) => sc,
+        None => return false,
+    };
+    if sc.http_only {
+        return false;
+    }
+    let path = bare_path(p.path.as_slice());
+    let cs = jar.sent(p.host.as_slice(), path.as_slice(), p.https, crate::session::clock_of(now));
+    for c in cs.as_slice() {
+        if c.http_only && eq(c.name.as_slice(), sc.name.as_slice()) {
+            return false;
+        }
+    }
+    jar.set(p.host.as_slice(), path.as_slice(), crate::session::clock_of(now), &sc);
+    true
+}
+
+/// Why request r of the page at `page` is refused (empty if it is not): a method other than GET
+/// or POST, another origin, a header not on the allow-list, too many waiting (`waiting`).
+fn refusal(page: &[u8], r: &dom::Req, waiting: usize) -> Vec<u8> {
+    let u = resolve(page, r.url.as_slice());
+    if !eq(r.method.as_slice(), b"POST") && !eq(r.method.as_slice(), b"GET") {
+        return copy(b"method not allowed");
+    }
+    if !same_origin(page, u.as_slice()) {
+        return copy(b"cross-origin request refused");
+    }
+    if bad_header(r.headers.as_slice()).is_some() {
+        return copy(b"header not on the allow-list");
+    }
+    if waiting >= MAX_REQS {
+        return copy(b"too many requests");
+    }
+    Vec::new()
+}
+
+/// One round of `script_net` on the page's scripts `sc` (page address `page`, the session's
+/// jar and clock): cookies set go into `jar`, requests are accepted onto `reqs` or refused
+/// (answered as failed, logged, counted in `turn.refused`), what was asked goes on `turn.ask`.
+/// Returns whether the jar took a cookie and whether any request was refused.
+fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, now: u64, reqs: &mut Vec<NetReq>, page: &[u8], turn: &mut ScriptTurn) -> (bool, bool) {
+    let net = dom::take_net(&mut sc.engine);
+    let mut took = false;
+    for t in net.sets.as_slice() {
+        if script_cookie(jar, now, page, t.as_slice()) {
+            took = true;
+        }
+    }
+    if took {
+        dom::set_cookie_text(&mut sc.engine, cookie_text(jar, now, page));
+    }
+    match net.go {
+        Some(t) => turn.ask = Some(ScriptAsk::Go(resolve(page, t.as_slice()))),
+        None => {}
+    }
+    if net.act == 1 {
+        turn.ask = Some(ScriptAsk::Reload);
+    } else if net.act == 2 {
+        turn.ask = Some(ScriptAsk::Back);
+    }
+    let mut any = false;
+    for r in net.out {
+        let why = refusal(page, &r, reqs.len());
+        if why.len() == 0 {
+            let post = eq(r.method.as_slice(), b"POST");
+            reqs.push(NetReq { id: r.id, post, url: r.url, body: r.body });
+            continue;
+        }
+        let u = resolve(page, r.url.as_slice());
+        let mut line = copy(b"fetch refused: ");
+        line.extend_from_slice(u.as_slice());
+        line.extend_from_slice(b" (");
+        line.extend_from_slice(why.as_slice());
+        line.push(41);
+        sc.errors.push(line);
+        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+        let _ = dom::net_done(&mut sc.engine, r.id, 0, b"", b"", u.as_slice(), why.as_slice(), &mut sc.errors);
+        turn.refused = turn.refused.saturating_add(1);
+        any = true;
+    }
+    (took, any)
+}
+
+impl Session {
+    /// `document.cookie` for the page at `u` (`cookie_text` of the session's jar).
+    pub fn cookie_text(&self, u: &[u8]) -> Vec<u8> {
+        cookie_text(&self.jar, self.now, u)
+    }
+
+    /// Wave 38: takes what the page's scripts asked of the browser since it last looked, and
+    /// does it: cookies set through `document.cookie` go into the jar (the fetches under way get
+    /// the new jar) and `document.cookie` follows; each request of `fetch` or `XMLHttpRequest`
+    /// is accepted (same origin as the page, GET or POST, only allow-listed headers, at most
+    /// `MAX_REQS` waiting) onto `js.reqs` for the image slot, or refused: then it is answered at
+    /// once as failed (the page's promise rejects with a `TypeError`, its `onerror` runs), an
+    /// error line says why, and the page loses its Secure mark (`refused`); a script request
+    /// never gives the mark (`padlock`). Going to an address, reloading or going back is
+    /// returned for the shell to do. The page is shown again if its tree changed. With no
+    /// scripts, nothing happens.
+    pub fn script_net(&mut self) -> ScriptTurn
+        ensures padlock { self.new.secure ≡ true → self.old.secure ≡ true }
+        ensures refused { result.refused ≢ 0 → self.new.secure ≡ false }
+        ensures marks { self.new.marks ≡ self.old.marks }
+    {
+        let mut turn = ScriptTurn { ask: None, redraw: false, refused: 0 };
+        if !self.script_live() {
+            return turn;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return turn,
+        };
+        let page = copy(self.browser.target());
+        let mut jar = mem::replace(&mut self.jar, jar::Jar::new());
+        let mut reqs = mem::replace(&mut self.js.reqs, Vec::new());
+        let mut cookies = false;
+        let mut fuel: usize = 8;
+        while fuel > 0 {
+            fuel -= 1;
+            let (took, any) = net_round(&mut sc, &mut jar, self.now, &mut reqs, page.as_slice(), &mut turn);
+            cookies = cookies || took;
+            if !any {
+                break;
+            }
+        }
+        self.jar = jar;
+        self.js.reqs = reqs;
+        self.script = Some(sc);
+        if turn.refused > 0 {
+            self.secure = false;
+        }
+        if cookies {
+            self.share_load();
+            self.share_image();
+        }
+        if self.rerender() {
+            turn.redraw = true;
+        }
+        turn
+    }
+
+    /// Wave 38: answers request `id` of the page's scripts (`dom::net_done`, with the steps of an
+    /// event), then shows the page again if its tree changed. True if the screen changed.
+    pub(crate) fn deliver(&mut self, id: usize, status: usize, headers: &[u8], body: &[u8], url: &[u8], why: &[u8]) -> bool
+        ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+        ensures jar {
+            (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load)
+              × (self.new.secure ≡ self.old.secure) × (self.new.marks ≡ self.old.marks)
+        }
+        ensures sheets { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) × (self.new.js ≡ self.old.js) }
+    {
+        match mem::replace(&mut self.script, None) {
+            Some(sc) => {
+                let mut sc = sc;
+                sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+                let _ = dom::net_done(&mut sc.engine, id, status, headers, body, url, why, &mut sc.errors);
+                self.script = Some(sc);
+            }
+            None => {}
+        }
+        self.rerender()
+    }
+}
+
+/// The headers of a response as `Name: value` lines.
+pub fn header_lines(hs: &[wire::Header]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for h in hs {
+        out.extend_from_slice(h.name.as_slice());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(h.value.as_slice());
+        out.push(10);
+    }
+    out
+}

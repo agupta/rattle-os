@@ -3,12 +3,13 @@
 //! An image that fails (not fetched, not decoded, too large) leaves its alt label; it never fails
 //! the page.
 
-use crate::{Kind, Loading, Progress, Session};
+use crate::{Kind, Loading, Progress, ScriptEl, Session};
 use crate::resolve::{classify, resolve};
 use crate::session::{copy_all, is_https};
 use browse::Pic;
 use doc::{fields, images, parse, print};
 use fetch::{Event, Params, Secure, Status};
+use wire::HttpResponse;
 use gfx::Surface;
 use stack::{Output, Stack};
 use std::mem;
@@ -17,10 +18,16 @@ use wire::bytes::{copy, starts};
 ghost { use Rattle.browse.specs as browse };
 ghost { from Rattle.doc.specs.Layout use Each };
 ghost { from native.List use set, get_elem? };
+ghost { from Rattle.fetch.specs.Secure use SecureDone };
+ghost { from Rattle.fetch.types use Tls };
 
 /// (Wave 27) At most this many linked sheets of a page are fetched, each body at most this long.
 pub const MAX_SHEETS: usize = 16;
 pub const MAX_SHEET_BYTES: usize = 1048576;
+/// (Wave 38) At most this many external scripts of a page are fetched (the later ones count as
+/// failed: they run empty), each body at most this long.
+pub const MAX_SCRIPTS: usize = 16;
+pub const MAX_SCRIPT_BYTES: usize = 1048576;
 /// At most this many images of a page are fetched.
 pub const MAX_IMAGES: usize = 32;
 /// The largest image body fetched (the fetch's cap), and the most pixels decoded.
@@ -73,6 +80,17 @@ pub fn decode_image(body: &[u8]) -> Option<Surface>
     }
 }
 
+/// (Wave 38) The `src` of plan entry k if it is an external script (`specs.src_at`).
+fn src_of(plan: &[ScriptEl], k: usize) -> Option<Vec<u8>>
+    ensures { result ≡ specs.src_at plan.now k }
+{
+    if k < plan.len() && plan[k].external {
+        Some(copy(plan[k].text.as_slice()))
+    } else {
+        None
+    }
+}
+
 /// The first `MAX_IMAGES` of the image targets of the document in `bytes`.
 fn image_targets(bytes: &[u8]) -> Vec<Vec<u8>>
     ensures { length result ≤ specs.max_images }
@@ -98,10 +116,19 @@ impl Session {
         ensures idle { self.new.image ≡ None }
         ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
     {
-        self.images = image_targets(self.browser.bytes());
         self.images_for = copy(self.browser.target());
         self.images_depth = self.browser.depth();
-        self.sheets_begin();
+        if self.js.done {
+            self.images = image_targets(self.browser.bytes());
+            self.sheets_begin();
+        } else {
+            // (Wave 38) The page's scripts are still loading: its images and sheets are queued
+            // when they have run (`script_loaded`), from the document they leave.
+            self.images = Vec::new();
+            self.sheets = Vec::new();
+            self.sheet_html = Vec::new();
+            self.sheet_at = None;
+        }
         mem::replace(&mut self.image, None)
     }
 
@@ -148,6 +175,7 @@ impl Session {
         ensures kept { (self.new.sheet_html ≡ self.old.sheet_html) × (self.new.images_for ≡ self.old.images_for) }
         ensures browser { self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+        ensures js { self.new.js ≡ self.old.js }
     {
         if i < self.sheet_texts.len() {
             self.sheet_texts[i] = copy(body);
@@ -166,6 +194,7 @@ impl Session {
         ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
         ensures texts { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+        ensures js { self.new.js ≡ self.old.js }
     {
         if self.sheets.len() > 0 || self.sheet_html.len() == 0 {
             return false;
@@ -215,10 +244,18 @@ impl Session {
         ensures browser { self.new.browser ≡ self.old.browser }
         ensures page { self.new.images_for ≡ self.old.images_for }
         ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
+        ensures script {
+            (k : ℕ) → self.new.js.at ≡ Some k → (l : _) → self.new.image ≡ Some l → self.old.image ≡ None
+              → specs.src_at self.old.js.plan k ≡ Some l.asked
+        }
+        ensures js { (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) }
     {
         match &self.image {
             Some(_) => return false,
             None => {}
+        }
+        if self.script_next() {
+            return true;
         }
         while self.sheets.len() > 0 {
             let i = self.sheets.remove(0);
@@ -233,11 +270,13 @@ impl Session {
                         .with_cookies(self.jar.copy(), crate::session::clock_of(self.now));
                     self.image = Some(Loading { asked: t, url: u, fetch });
                     self.sheet_at = Some(i);
+                    self.js.at = None;
                     return true;
                 }
             }
         }
         self.sheet_at = None;
+        self.js.at = None;
         while self.images.len() > 0 {
             let t = self.images.remove(0);
             let u = resolve(self.images_for.as_slice(), t.as_slice());
@@ -250,6 +289,102 @@ impl Session {
                 self.image = Some(Loading { asked: t, url: u, fetch });
                 return true;
             }
+        }
+        false
+    }
+
+    /// (Wave 38) With no fetch in the slot: sets up the fetch of the next queued external script
+    /// (plan entry k, its `src` resolved against the page's address, which `scripts_begin` made
+    /// `images_for`; one not allowed is skipped), not started, with the session's anchors, time,
+    /// randomness and jar and a cap of `MAX_SCRIPT_BYTES`; `js.at` says which entry. True if it
+    /// did.
+    fn script_next(&mut self) -> bool
+        requires { self.old.image ≡ None }
+        ensures allowed {
+            (l : _) → self.new.image ≡ Some l
+              → (l.url ≡ specs.resolve self.old.images_for l.asked) × (specs.img_allowed self.old.images_for l.url ≡ true)
+        }
+        ensures script {
+            (k : ℕ) → self.new.js.at ≡ Some k → (l : _) → self.new.image ≡ Some l → specs.src_at self.old.js.plan k ≡ Some l.asked
+        }
+        ensures none { result ≡ false → self.new.image ≡ None }
+        ensures sheet { result ≡ true → self.new.sheet_at ≡ None }
+        ensures js { (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) }
+        ensures kept {
+            (self.new.browser ≡ self.old.browser) × (self.new.images_for ≡ self.old.images_for) × (self.new.images ≡ self.old.images)
+              × (self.new.sheets ≡ self.old.sheets) × (self.new.sheet_targets ≡ self.old.sheet_targets)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.sheet_html ≡ self.old.sheet_html)
+              × (self.new.jar ≡ self.old.jar) × (self.new.load ≡ self.old.load) × (self.new.anchors ≡ self.old.anchors)
+              × (self.new.now ≡ self.old.now) × (self.new.params ≡ self.old.params)
+        }
+        ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
+    {
+        while self.js.queue.len() > 0 {
+            let k = self.js.queue.remove(0);
+            match src_of(self.js.plan.as_slice(), k) {
+                Some(t) => {
+                    let u = resolve(self.images_for.as_slice(), t.as_slice());
+                    if img_allowed(self.images_for.as_slice(), u.as_slice()) {
+                        let entropy = mem::replace(&mut self.entropy, Vec::new());
+                        let anchors = copy_all(self.anchors.as_slice());
+                        let params = Params { cap: MAX_SCRIPT_BYTES, ..self.params };
+                        let fetch = Secure::new(u.as_slice(), params, anchors, self.now, entropy)
+                            .with_cookies(self.jar.copy(), crate::session::clock_of(self.now));
+                        self.image = Some(Loading { asked: t, url: u, fetch });
+                        self.js.at = Some(k);
+                        self.sheet_at = None;
+                        return true;
+                    }
+                }
+                None => {}
+            }
+        }
+        self.req_next()
+    }
+
+    /// (Wave 38) With no fetch in the slot: sets up the fetch of the next request of the page's
+    /// scripts (`js.reqs`; its address resolved against the page's, which `scripts_begin` made
+    /// `images_for`; one not allowed or not of the page's origin is answered as failed), GET or
+    /// POST with its body, not started, with the session's anchors, time, randomness and jar;
+    /// `js.req` is that request. True if it did.
+    fn req_next(&mut self) -> bool
+        requires { self.old.image ≡ None }
+        ensures allowed {
+            (l : _) → self.new.image ≡ Some l
+              → (l.url ≡ specs.resolve self.old.images_for l.asked) × (specs.img_allowed self.old.images_for l.url ≡ true)
+        }
+        ensures script { (l : _) → self.new.image ≡ Some l → self.new.js.at ≡ None }
+        ensures none { result ≡ false → self.new.image ≡ None }
+        ensures sheet { result ≡ true → self.new.sheet_at ≡ None }
+        ensures js { (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) }
+        ensures kept {
+            (self.new.browser ≡ self.old.browser) × (self.new.images_for ≡ self.old.images_for) × (self.new.images ≡ self.old.images)
+              × (self.new.sheets ≡ self.old.sheets) × (self.new.sheet_targets ≡ self.old.sheet_targets)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.sheet_html ≡ self.old.sheet_html)
+              × (self.new.jar ≡ self.old.jar) × (self.new.load ≡ self.old.load) × (self.new.anchors ≡ self.old.anchors)
+              × (self.new.now ≡ self.old.now) × (self.new.params ≡ self.old.params)
+        }
+        ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
+    {
+        while self.js.reqs.len() > 0 {
+            let r = self.js.reqs.remove(0);
+            let u = resolve(self.images_for.as_slice(), r.url.as_slice());
+            if img_allowed(self.images_for.as_slice(), u.as_slice()) && crate::scriptnet::same_origin(self.images_for.as_slice(), u.as_slice()) {
+                let entropy = mem::replace(&mut self.entropy, Vec::new());
+                let anchors = copy_all(self.anchors.as_slice());
+                let fetch = if r.post {
+                    Secure::new_post(u.as_slice(), self.params, r.body.as_slice(), anchors, self.now, entropy)
+                } else {
+                    Secure::new(u.as_slice(), self.params, anchors, self.now, entropy)
+                };
+                let fetch = fetch.with_cookies(self.jar.copy(), crate::session::clock_of(self.now));
+                self.image = Some(Loading { asked: copy(r.url.as_slice()), url: u, fetch });
+                self.js.req = Some(r);
+                self.js.at = None;
+                self.sheet_at = None;
+                return true;
+            }
+            // Not reached: `script_net` accepts only requests of the page's origin.
         }
         false
     }
@@ -267,6 +402,7 @@ impl Session {
         ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
         ensures sheets { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+        ensures js { self.new.js ≡ self.old.js }
     {
         if self.browser.target() != self.images_for.as_slice() || self.browser.depth() != self.images_depth {
             return false;
@@ -302,6 +438,12 @@ impl Session {
               → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
                               (specs.restyled self.old.images_for self.new.sheet_texts self.old.sheet_html) fs)
         }
+        ensures script {
+            self.old.sheet_at ≡ None → specs.SheetTaken self.old.image self.old.js.at ev self.old.images_for self.old.js.texts self.new.js.texts
+        }
+        ensures got {
+            self.old.sheet_at ≡ None → specs.TextGot self.old.image self.old.js.at self.old.images_for self.old.js.texts self.new.js.texts
+        }
     {
         let r = self.image_step_in(stack, ev, frames, told);
         self.share_load();
@@ -318,24 +460,59 @@ impl Session {
               → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
                               (specs.restyled self.old.images_for self.new.sheet_texts self.old.sheet_html) fs)
         }
+        ensures script {
+            self.old.sheet_at ≡ None → specs.SheetTaken self.old.image self.old.js.at ev self.old.images_for self.old.js.texts self.new.js.texts
+        }
+        ensures got {
+            self.old.sheet_at ≡ None → specs.TextGot self.old.image self.old.js.at self.old.images_for self.old.js.texts self.new.js.texts
+        }
     {
         let mut l = match mem::replace(&mut self.image, None) {
             None => return (Progress::Idle, None),
             Some(l) => l,
         };
         let sheet = mem::replace(&mut self.sheet_at, None);
+        let at = match sheet {
+            Some(_) => {
+                self.js.at = None;
+                None
+            }
+            None => mem::replace(&mut self.js.at, None),
+        };
+        let req = match (&sheet, &at) {
+            (None, None) => mem::replace(&mut self.js.req, None),
+            _ => {
+                self.js.req = None;
+                None
+            }
+        };
         let status = l.fetch.step(stack, ev, frames, told);
         self.jar = l.fetch.jar();
+        match req {
+            Some(q) => return self.req_status(q, l, status),
+            None => {}
+        }
         match status {
             Status::Pending => {
                 if !img_allowed(self.images_for.as_slice(), l.fetch.url()) {
                     if sheet.is_some() && self.sheets_end() {
                         return (Progress::Shown, Some(l));
                     }
+                    match at {
+                        Some(k) => {
+                            self.secure = false;
+                            let why = why_line(b"script refused: ", l.fetch.url(), b" (redirected to an address not allowed)");
+                            if self.script_ended(k, why) {
+                                return (Progress::Shown, Some(l));
+                            }
+                        }
+                        None => {}
+                    }
                     return (Progress::Failed, Some(l));
                 }
                 self.image = Some(l);
                 self.sheet_at = sheet;
+                self.js.at = at;
                 (Progress::Working, None)
             }
             Status::Done(r) => {
@@ -355,29 +532,156 @@ impl Session {
                             (Progress::Failed, None)
                         }
                     }
-                    None => {
-                        if fine && self.take_image(l.asked, r.body.as_slice()) {
-                            (Progress::Shown, None)
-                        } else {
-                            (Progress::Failed, None)
+                    None => match at {
+                        Some(k) => {
+                            let fine = self.take_got(k, &l.fetch, &r);
+                            let changed = if fine {
+                                self.script_ended(k, Vec::new())
+                            } else {
+                                let why = why_line(b"script failed: ", l.fetch.url(), b" (not a success at an allowed address)");
+                                self.script_ended(k, why)
+                            };
+                            if changed {
+                                (Progress::Shown, None)
+                            } else if fine {
+                                (Progress::Working, None)
+                            } else {
+                                (Progress::Failed, None)
+                            }
                         }
-                    }
+                        None => {
+                            if fine && self.take_image(l.asked, r.body.as_slice()) {
+                                (Progress::Shown, None)
+                            } else {
+                                (Progress::Failed, None)
+                            }
+                        }
+                    },
                 }
             }
             Status::Failed(_) => {
                 if sheet.is_some() && self.sheets_end() {
-                    (Progress::Shown, None)
-                } else {
-                    (Progress::Failed, None)
+                    return (Progress::Shown, None);
                 }
+                match at {
+                    Some(k) => {
+                        let why = why_line(b"script failed: ", l.fetch.url(), b" (the fetch failed)");
+                        if self.script_ended(k, why) {
+                            return (Progress::Shown, None);
+                        }
+                    }
+                    None => {}
+                }
+                (Progress::Failed, None)
             }
             Status::Over => {
                 if sheet.is_some() && self.sheets_end() {
-                    (Progress::Shown, None)
-                } else {
-                    (Progress::Idle, None)
+                    return (Progress::Shown, None);
                 }
+                match at {
+                    Some(k) => {
+                        if self.script_ended(k, Vec::new()) {
+                            return (Progress::Shown, None);
+                        }
+                    }
+                    None => {}
+                }
+                (Progress::Idle, None)
             }
         }
     }
+}
+
+impl Session {
+    /// (Wave 38) After a step of the fetch of request q of the page's scripts: still under way at
+    /// an address of the page's origin it may use, it goes on; otherwise q is answered
+    /// (`deliver`): with the response (any status) if one came, at an address of the page's
+    /// origin it may use (an `https:` one only over TLS), else as failed (then, if the fetch was
+    /// redirected away, the page loses its Secure mark).
+    fn req_status(&mut self, q: crate::NetReq, l: Loading, status: Status) -> (Progress, Option<Loading>)
+        requires { self.old.image ≡ None }
+        ensures kept { result.0 ≢ types.Shown → self.new.browser ≡ self.old.browser }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.load ≡ self.old.load) }
+        ensures held { specs.HeldBy self.new.jar self.new.image }
+        ensures texts {
+            (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.js.texts ≡ self.old.js.texts)
+              × (self.new.images_for ≡ self.old.images_for)
+        }
+        ensures padlock { self.new.secure ≡ true → self.old.secure ≡ true }
+    {
+        let url = copy(l.fetch.url());
+        let fine = img_allowed(self.images_for.as_slice(), url.as_slice()) && crate::scriptnet::same_origin(self.images_for.as_slice(), url.as_slice());
+        match status {
+            Status::Pending => {
+                if !fine {
+                    self.secure = false;
+                    let changed = self.deliver(q.id, 0, b"", b"", url.as_slice(), b"redirected to an address not allowed");
+                    return (if changed { Progress::Shown } else { Progress::Failed }, Some(l));
+                }
+                self.image = Some(l);
+                self.js.req = Some(q);
+                self.share_image();
+                (Progress::Working, None)
+            }
+            Status::Done(r) => {
+                let tls = l.fetch.is_tls();
+                let changed = if fine && (tls || !is_https(url.as_slice())) {
+                    let hs = crate::scriptnet::header_lines(r.headers.as_slice());
+                    self.deliver(q.id, r.status as usize, hs.as_slice(), r.body.as_slice(), url.as_slice(), b"")
+                } else {
+                    self.deliver(q.id, 0, b"", b"", url.as_slice(), b"answered at an address not allowed")
+                };
+                (if changed { Progress::Shown } else { Progress::Working }, None)
+            }
+            Status::Failed(_) => {
+                let changed = self.deliver(q.id, 0, b"", b"", url.as_slice(), b"the fetch failed");
+                (if changed { Progress::Shown } else { Progress::Failed }, None)
+            }
+            Status::Over => {
+                let changed = self.deliver(q.id, 0, b"", b"", url.as_slice(), b"the fetch ended");
+                (if changed { Progress::Shown } else { Progress::Idle }, None)
+            }
+        }
+    }
+
+    /// (Wave 38) Takes the body of response r, which fetch f (after its step) got for external
+    /// script k, if it is a success at an address the page may use (an `https:` one only over
+    /// TLS). True if it did.
+    fn take_got(&mut self, k: usize, f: &Secure, r: &HttpResponse) -> bool
+        requires { f.now.core.fetch.transport ≡ Tls → SecureDone f.now.core r.now }
+        ensures got { specs.Got f.now.core.anchors f.now.core.now k self.old.images_for self.old.js.texts self.new.js.texts }
+        ensures taken {
+            result ≡ true
+              → (leb 200 r.now.status ≡ true) × (r.now.status < 300) × (specs.img_allowed self.old.images_for f.now.core.fetch.url ≡ true)
+                × (specs.classify f.now.core.fetch.url ≡ types.Https → f.now.core.fetch.transport ≡ Tls)
+                × (k < length self.old.js.texts → self.new.js.texts ≡ set self.old.js.texts k r.now.body)
+                × (length self.old.js.texts ≤ k → self.new.js.texts ≡ self.old.js.texts)
+        }
+        ensures left {
+            result ≡ false
+              → (self.new.js.texts ≡ self.old.js.texts)
+                × (leb 200 r.now.status ≡ true → r.now.status < 300 → specs.img_allowed self.old.images_for f.now.core.fetch.url ≡ true
+                     → specs.classify f.now.core.fetch.url ≢ types.Https → ⊥)
+        }
+        ensures js {
+            (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.ready ≡ self.old.js.ready) × (self.new.js.ran ≡ self.old.js.ran)
+        }
+        ensures kept { self.new ≡ record self.old { js = self.new.js } }
+    {
+        let tls = f.is_tls();
+        let fine = r.status >= 200 && r.status < 300 && img_allowed(self.images_for.as_slice(), f.url())
+            && (tls || !is_https(f.url()));
+        if fine {
+            self.take_script(k, r.body.as_slice());
+        }
+        fine
+    }
+}
+
+/// (Wave 38) An error line: `what`, the address, `why`.
+fn why_line(what: &[u8], u: &[u8], why: &[u8]) -> Vec<u8> {
+    let mut line = copy(what);
+    line.extend_from_slice(u);
+    line.extend_from_slice(why);
+    line
 }

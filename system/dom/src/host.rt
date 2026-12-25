@@ -239,6 +239,46 @@ impl DomHost {
             ev: Ev { target: 0, typ: Vec::new(), prevented: false, stopped: false, current: 0, immediate: false },
             max_log,
             max_items,
+            net: Net { loc: Vec::new(), cookie: Vec::new(), sets: Vec::new(), go: None, act: 0, out: Vec::new(), next: 0 },
+        }
+    }
+
+    /// (Wave 38) `document.cookie = t`: t is noted for the browser, if the budget allows
+    /// (`specs.cookie_set`).
+    fn cookie_set(&mut self, t: Vec<u8>)
+        ensures { self.new ≡ specs.cookie_set self.old t }
+    {
+        if self.net.sets.len() < self.max_items {
+            self.net.sets.push(t);
+        }
+    }
+
+    /// (Wave 38) `location.href = t` and the like: t is the address to go to (`specs.go_to`).
+    fn go_to(&mut self, t: Vec<u8>)
+        ensures { self.new ≡ specs.go_to self.old t }
+    {
+        self.net.go = Some(t);
+    }
+
+    /// (Wave 38) `__net(method, url, body, headers)`: the request is noted for the browser with
+    /// the next id, which is the value; past the budget a `TypeError` (`specs.net_send`).
+    fn net_send(&mut self, args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.net_send self.old args.now strs.now }
+    {
+        if self.net.out.len() < self.max_items {
+            let id = self.net.next;
+            let r = Req {
+                id,
+                method: text(argn(args, 0), strs),
+                url: text(argn(args, 1), strs),
+                body: text(argn(args, 2), strs),
+                headers: text(argn(args, 3), strs),
+            };
+            self.net.out.push(r);
+            self.net.next = id.saturating_add(1);
+            Reply::RVal(Value::VNum(float::from_u64(id as u64).bits))
+        } else {
+            Reply::RThrow(copy(b"TypeError"))
         }
     }
 
@@ -457,10 +497,25 @@ impl DomHost {
         }
         let y = x - HOST_OBJ;
         if y < CL_BASE {
+            if y == 0 && eq(k, b"cookie") {
+                return Reply::RStr(copy(self.net.cookie.as_slice()));
+            }
+            if y == 0 && eq(k, b"location") {
+                return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(L_REL)));
+            }
             return self.node_get(y, k);
         }
         if y == W_REL {
-            return if eq(k, b"document") { rnode(Some(0)) } else { Reply::RUndef };
+            if eq(k, b"document") {
+                return rnode(Some(0));
+            }
+            if eq(k, b"location") {
+                return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(L_REL)));
+            }
+            if eq(k, b"history") {
+                return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(H_REL)));
+            }
+            return Reply::RUndef;
         }
         if y == E_REL {
             return self.ev_get(k);
@@ -488,6 +543,9 @@ impl DomHost {
             }
             let kk = crate::api::kebab(k);
             return Reply::RStr(crate::api::st_get(st.as_slice(), kk.as_slice()));
+        }
+        if y == L_REL {
+            return loc_get(self.net.loc.as_slice(), k);
         }
         Reply::RUndef
     }
@@ -600,7 +658,11 @@ impl DomHost {
         match o {
             Value::VHost(x) => {
                 if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
-                    self.node_set(x - HOST_OBJ, k, v, strs);
+                    if x - HOST_OBJ == 0 && eq(k, b"cookie") {
+                        self.cookie_set(text(v, strs));
+                    } else {
+                        self.node_set(x - HOST_OBJ, k, v, strs);
+                    }
                 } else if x >= HOST_OBJ {
                     self.set2(x - HOST_OBJ, k, v, strs);
                 }
@@ -640,6 +702,10 @@ impl DomHost {
             let kk = crate::api::kebab(k);
             let nv = crate::api::st_put(st.as_slice(), kk.as_slice(), t.as_slice());
             self.style_set(n, nv.as_slice());
+            return;
+        }
+        if y == L_REL && eq(k, b"href") {
+            self.go_to(text(v, strs));
         }
     }
 
@@ -931,6 +997,20 @@ impl DomHost {
     fn method2(&mut self, y: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
         ensures { (self.new, result) ≡ specs.method_rel2 self.old y m.now args.now strs.now }
     {
+        if y == L_REL {
+            if eq(m, b"reload") {
+                self.net.act = 1;
+            } else if eq(m, b"assign") || eq(m, b"replace") {
+                self.go_to(text(argn(args, 0), strs));
+            }
+            return Reply::RUndef;
+        }
+        if y == H_REL {
+            if eq(m, b"back") {
+                self.net.act = 2;
+            }
+            return Reply::RUndef;
+        }
         if !(y >= ST_BASE && y < ST_BASE + CL_BASE) {
             return Reply::RUndef;
         }
@@ -995,8 +1075,23 @@ impl Host for DomHost {
             let rest = if args.len() >= 2 { args.split_at(2).1 } else { &[] };
             return self.method(argn(args, 0), m.as_slice(), rest, strs);
         }
+        if id == ID_NET {
+            return self.net_send(args, strs);
+        }
         Reply::RUndef
     }
+}
+
+/// (Wave 38) The part of `location` named k (`specs.loc_get`): the first pair with that name.
+fn loc_get(loc: &[Pair], k: &[u8]) -> Reply
+    ensures { result ≡ specs.loc_get loc.now k.now }
+{
+    for p in loc {
+        if eq(p.k.as_slice(), k) {
+            return Reply::RStr(copy(p.v.as_slice()));
+        }
+    }
+    Reply::RUndef
 }
 
 /// The line `console.log` writes (script's `specs.log_line`).
