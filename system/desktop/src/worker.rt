@@ -1,5 +1,6 @@
-//! The network thread: every browser session, the one `stack::Stack` they share, the store copy they
-//! read `store:` addresses from, and the trust anchors. It makes no system call (a thread can't):
+//! The network thread: every browser session, the one `stack::Stack` they share, and the trust
+//! anchors. A `store:` address waits for its object, which the main thread reads from the disk
+//! (wave 16: `Message::Fetch`, `ToWeb::Object`). It makes no system call (a thread can't):
 //! frames come in as messages from the `/net` reader, the time and randomness from the main thread,
 //! and what it sends back are messages: the frames to write to `/net` (each batch exactly what one
 //! `Stack::step` emitted, `stack_turn`, or the steps a fetch decided, `fetch_turn`), the browser
@@ -14,7 +15,6 @@ use gfx::Surface;
 use nav::session::Outcome;
 use nav::{Loading, Progress, Session};
 use stack::{Config, Output, Stack};
-use store::Store;
 use std::mem;
 
 ghost { from Rattle.doc.specs.Layout use gap };
@@ -30,7 +30,7 @@ pub const WEB_H: usize = 720;
 const DNS_PORT: u16 = 40053;
 const RESOLVER: [u8; 4] = [10, 0, 2, 3];
 /// The first line of a store object that holds a trust anchor.
-const ANCHOR_TAG: &[u8] = b"rattle-os trust anchor\n";
+pub const ANCHOR_TAG: &[u8] = b"rattle-os trust anchor\n";
 const BAR_TEXT: u32 = 0xeceff4;
 const LOAD_BG: u32 = 0x5e81ac;
 const SECURE_BG: u32 = 0x2e7d32;
@@ -55,8 +55,12 @@ pub enum ToWeb {
     Tick(u64),
     /// Random values from `/random`.
     Entropy(Vec<[u8; 32]>),
-    /// The store's log as the shell has it now.
-    Store(Vec<u8>),
+    /// Wave 16: how many objects the store has now, and the certificates of its objects that start
+    /// with `ANCHOR_TAG` (that line taken off), as the main thread read them from the disk.
+    Anchors(usize, Vec<Vec<u8>>),
+    /// Wave 16: the object with this hash that session n's `store:` load waits for, as the main
+    /// thread read it from the disk (`None`: no such object, or the read failed).
+    Object(usize, [u8; 32], Option<Vec<u8>>),
 }
 
 // ---- The stack's steps (what is written to /net)
@@ -162,7 +166,6 @@ pub struct Web {
     seed: u32,
     /// The stack's outputs not yet given to the fetches, in the order the stack told them.
     queue: Vec<Output>,
-    store: Store,
     /// `roots`' anchors (parsed once), then the store's.
     built_in: Vec<Vec<u8>>,
     anchors: Vec<Vec<u8>>,
@@ -199,7 +202,6 @@ impl Web {
             cfg,
             seed,
             queue: Vec::new(),
-            store: Store::new(),
             built_in,
             anchors,
             entropy: Vec::new(),
@@ -214,7 +216,7 @@ impl Web {
     /// Closes the channel to the main thread.
     pub fn finish(self) {
         let Web {
-            tabs: _, st: _, cfg: _, seed: _, queue: _, store: _, built_in: _, anchors: _, entropy: _, asked: _,
+            tabs: _, st: _, cfg: _, seed: _, queue: _, built_in: _, anchors: _, entropy: _, asked: _,
             now: _, out, dirty: _, live: _,
         } = self;
         let _rest = out.close();
@@ -625,7 +627,11 @@ impl Web {
         }
         let depth = self.tabs[i].s.browser.depth();
         let target = wire::bytes::copy(self.tabs[i].s.browser.target());
-        let out: Outcome = self.tabs[i].s.input(input, &self.store);
+        let out: Outcome = self.tabs[i].s.input_wait(input);
+        match out.fetch {
+            Some(hash) => self.send(Message::Fetch(n, hash)),
+            None => {}
+        }
         if out.redraw {
             self.mark(n);
         }
@@ -771,30 +777,20 @@ impl Web {
         }
     }
 
-    /// The store as the shell has it now; the sessions' anchors are `roots`' and the store's.
-    fn set_store(&mut self, log: &[u8]) {
-        self.store = Store::recover(log);
+    /// The trust anchors the main thread found in the store (`count` objects): the sessions' anchors
+    /// are `roots`' and those that x509 parses.
+    fn set_anchors(&mut self, count: usize, found: Vec<Vec<u8>>) {
         let mut anchors = copy_all(&self.built_in);
         let built_in = anchors.len();
-        let mut i = 0;
-        while i < self.store.len() {
-            match self.store.object(i) {
-                Some(o) => {
-                    if o.len() > ANCHOR_TAG.len() && wire::bytes::starts(o, ANCHOR_TAG) {
-                        let der = o.split_at(ANCHOR_TAG.len()).1;
-                        match x509::parse_anchor(der) {
-                            Some(_) => anchors.push(der.to_vec()),
-                            None => {}
-                        }
-                    }
-                }
+        for der in found {
+            match x509::parse_anchor(der.as_slice()) {
+                Some(_) => anchors.push(der),
                 None => {}
             }
-            i += 1;
         }
         let mut line = Vec::new();
         push_all(&mut line, b"desktop: web: the store has ");
-        push_number(&mut line, self.store.len());
+        push_number(&mut line, count);
         push_all(&mut line, b" objects, ");
         push_number(&mut line, anchors.len());
         push_all(&mut line, b" trust anchors (");
@@ -805,6 +801,19 @@ impl Web {
             t.s.anchors = copy_all(&anchors);
         }
         self.anchors = anchors;
+    }
+
+    /// The object session n's `store:` load waits for, read by the main thread: shown if it hashes
+    /// to `hash` (`nav::Session::store_arrived`), and the page logged.
+    fn object(&mut self, n: usize, hash: [u8; 32], object: Option<Vec<u8>>) {
+        let i = match self.find(n) {
+            Some(i) => i,
+            None => return,
+        };
+        if self.tabs[i].s.store_arrived(&hash, object) {
+            self.log_page(i, b"page");
+            self.mark(n);
+        }
     }
 
     /// One message.
@@ -823,7 +832,8 @@ impl Web {
                     self.entropy.push(v);
                 }
             }
-            ToWeb::Store(log) => self.set_store(log.as_slice()),
+            ToWeb::Anchors(count, found) => self.set_anchors(count, found),
+            ToWeb::Object(n, hash, object) => self.object(n, hash, object),
         }
     }
 

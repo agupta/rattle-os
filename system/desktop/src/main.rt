@@ -47,7 +47,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use term::{History, Keymap, Screen};
 use trust::time::x509_time;
-use worker::{ToWeb, Web, WEB_H};
+use worker::{ToWeb, Web, ANCHOR_TAG, WEB_H};
 
 ghost { use Rattle.std.specs.System.Linux as calls };
 
@@ -144,6 +144,9 @@ pub enum Message {
     Want(usize),
     /// From the network thread: session n's browser was told to quit.
     Quit(usize),
+    /// From the network thread (wave 16): session n's `store:` load waits for the object with this
+    /// hash; the main thread reads it and answers with `ToWeb::Object`.
+    Fetch(usize, [u8; 32]),
 }
 
 // ---- The writes to /net (as in browse/web)
@@ -487,52 +490,91 @@ fn start_threads(kbd: File, device: File, frames: File, sender: Sender<Message>,
 
 // ---- Files (wave 10)
 
-/// Saves `text` as `name` in the root directory, through the shell's store: `put` the text, `put`
-/// the directory with the name bound to its hash, `set-root` to that directory's hash, in that
-/// order, each through the journal (`image::files::save`). True only if all three are in the store:
-/// then the store is `save_store` of the store before, from its root directory (or the empty one).
+/// Saves `text` as `name` in the root directory, through the shell's journal: the root directory
+/// read from the disk, then `put` the text, `put` the directory with the name bound to its hash,
+/// `set-root` to that directory's hash, in that order (`image::files::save`). True only if all three
+/// are in the store: then (`io`, the clause `saved` before wave 16 under `specs.LazyAfter`, as
+/// lazy2 restated the image's clauses) for every store the index described on the disk, the disk
+/// after holds the journal after with `save_store` of the store before, from its root directory
+/// (or the empty one).
 fn save_file(shell: &mut Shell, name: &[u8], text: &[u8], shown: &mut Vec<u8>) -> bool
     always io { ⊤ }
-    ensures saved {
-        result ≡ true
-        → shell.new.journal.0 ≡ specs.save_store shell.old.journal.0 name.now text.now (specs.current_dir shell.old.journal.0)
+    ensures io {
+        specs.LazyAfter shell.old.disk shell.old.journal io.old io.new result shell.new.journal
+          (λ s s'. s' ≡ specs.save_store s name.now text.now (specs.current_dir s))
     }
 {
-    let mut dir = files::current_dir(shell.store());
-    files::save(shell, &mut dir, name, text, shown)
+    files::save_current(shell, name, text, shown)
 }
 
-/// Takes `name` out of the root directory: `put` the directory without it, then `set-root` to that
-/// directory's hash (`image::files::set_dir`). The objects stay in the store, so older roots still
-/// name them. True only if both are in the store.
+/// Takes `name` out of the root directory: the root directory read from the disk, then `put` the
+/// directory without it, then `set-root` to that directory's hash (`image::files::set_dir`). The
+/// objects stay in the store, so older roots still name them. True only if both are in the store:
+/// then (`io`, the clause `unbound` before wave 16, restated as `save_file`'s) the disk after holds
+/// the journal after with `dir_store` of the store before and its root directory without the name.
 fn unbind_file(shell: &mut Shell, name: &[u8], shown: &mut Vec<u8>) -> bool
     always io { ⊤ }
-    ensures unbound {
-        result ≡ true
-        → shell.new.journal.0 ≡ specs.dir_store shell.old.journal.0 (specs.unbind (specs.current_dir shell.old.journal.0) name.now)
+    ensures io {
+        specs.LazyAfter shell.old.disk shell.old.journal io.old io.new result shell.new.journal
+          (λ s s'. s' ≡ specs.dir_store s (specs.unbind (specs.current_dir s) name.now))
     }
 {
-    let mut dir = files::current_dir(shell.store());
-    dir.unbind(name);
-    files::set_dir(shell, &dir, shown)
+    files::unbind_current(shell, name, shown)
 }
 
 /// The root directory's names, in order, with the sizes of the objects they name (0 for a name
-/// whose object is missing).
-fn listing(store: &store::Store) -> Vec<Listed> {
-    let dir = files::current_dir(store);
+/// whose object is missing), the directory read from the disk and the sizes from the index; `None`
+/// if a read failed.
+fn listing(shell: &Shell) -> Option<Vec<Listed>>
+    always io { ⊤ }
+{
+    let dir = match shell.current_dir() {
+        Some(dir) => dir,
+        None => return None,
+    };
     let mut out = Vec::new();
     for name in dir.names() {
         let size = match dir.lookup(name.as_slice()) {
-            Some(h) => match store.get(&h) {
-                Some(bytes) => bytes.len(),
+            Some(h) => match shell.size_of(&h) {
+                Some(n) => n,
                 None => 0,
             },
             None => 0,
         };
         out.push(Listed { name, size });
     }
-    out
+    Some(out)
+}
+
+/// The longest object read to see whether it is a trust anchor: certificates are a few KiB, and a
+/// bigger object is not read at all (so a disk of big files is not read through at boot).
+const ANCHOR_MAX: usize = 65536;
+
+/// The certificates among the store's objects from the `from`-th on that start with `ANCHOR_TAG`,
+/// that line taken off, added to `found`; each object not longer than `ANCHOR_MAX` is read from the
+/// disk (one that can't be read is skipped).
+fn find_anchors(shell: &Shell, from: usize, found: &mut Vec<Vec<u8>>)
+    always io { ⊤ }
+{
+    let mut i = from;
+    while i < shell.count() {
+        match shell.object_at(i) {
+            Some((hash, len)) => {
+                if len > ANCHOR_TAG.len() && len <= ANCHOR_MAX {
+                    match shell.fetch(&hash) {
+                        Some(Some(o)) => {
+                            if o.len() > ANCHOR_TAG.len() && wire::bytes::starts(o.as_slice(), ANCHOR_TAG) {
+                                found.push(o.as_slice().split_at(ANCHOR_TAG.len()).1.to_vec());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
 }
 
 /// Whether `name` ends with `suffix`.
@@ -654,6 +696,9 @@ struct Sys {
     terminals: usize,
     /// How many editors were opened.
     editors: usize,
+    /// The trust anchors found among the store's objects, and how many objects were looked at.
+    anchors: Vec<Vec<u8>>,
+    seen: usize,
     /// The terminals, editors and files windows whose window must be drawn again.
     dirty: Vec<usize>,
     last: Instant,
@@ -770,9 +815,13 @@ impl Sys {
     fn open_editor(&mut self, name: &[u8])
         always io { ⊤ }
     {
-        let text = match files::open_file(self.shell.store(), name) {
-            Some(t) => t,
-            None => Vec::new(),
+        let text = match self.shell.open_file(name) {
+            Some(Some(t)) => t,
+            Some(None) => Vec::new(),
+            None => {
+                say(b"desktop: the file could not be read from the disk\n");
+                return;
+            }
         };
         let k = self.editors % 8;
         self.editors = self.editors.wrapping_add(1);
@@ -808,7 +857,13 @@ impl Sys {
             Some(s) => s,
             None => return,
         };
-        let entries = listing(self.shell.store());
+        let entries = match listing(&self.shell) {
+            Some(l) => l,
+            None => {
+                say(b"desktop: the root directory could not be read from the disk\n");
+                return;
+            }
+        };
         let count = entries.len();
         match self.d.open(b"files".to_vec(), FILES_X, FILES_Y, blank) {
             Some(id) => {
@@ -825,15 +880,52 @@ impl Sys {
         }
     }
 
-    /// After the store changed: the network thread gets its log, and every files window the new list.
-    fn store_changed(&mut self) {
-        let log = self.shell.store().encode();
-        self.tell_web(ToWeb::Store(log));
+    /// The network thread gets the store's trust anchors (the objects that start with `ANCHOR_TAG`).
+    /// Only the objects added since the last time are read.
+    fn send_anchors(&mut self)
+        always io { ⊤ }
+    {
+        let mut found = mem::replace(&mut self.anchors, Vec::new());
+        find_anchors(&self.shell, self.seen, &mut found);
+        self.seen = self.shell.count();
+        let mut copy = Vec::new();
+        for a in found.iter() {
+            copy.push(a.as_slice().to_vec());
+        }
+        self.anchors = found;
+        let count = self.shell.count();
+        self.tell_web(ToWeb::Anchors(count, copy));
+    }
+
+    /// The object a browser's `store:` load waits for, read from the store, to the network thread.
+    fn fetch_object(&mut self, n: usize, hash: [u8; 32])
+        always io { ⊤ }
+    {
+        let object = match self.shell.fetch(&hash) {
+            Some(found) => found,
+            None => {
+                say(b"desktop: an object could not be read from the disk\n");
+                None
+            }
+        };
+        self.tell_web(ToWeb::Object(n, hash, object));
+    }
+
+    /// After the store changed: the network thread gets its trust anchors, and every files window
+    /// the new list.
+    fn store_changed(&mut self)
+        always io { ⊤ }
+    {
+        self.send_anchors();
         let windows = self.apps.files_windows();
         for &id in windows.as_slice() {
-            let l = listing(self.shell.store());
-            self.apps.list(id, l);
-            self.mark(id);
+            match listing(&self.shell) {
+                Some(l) => {
+                    self.apps.list(id, l);
+                    self.mark(id);
+                }
+                None => say(b"desktop: the root directory could not be read from the disk\n"),
+            }
         }
     }
 
@@ -846,7 +938,7 @@ impl Sys {
         push_all(&mut line, b" ");
         push_all(&mut line, name);
         push_all(&mut line, b", root ");
-        match self.shell.store().root() {
+        match self.shell.root() {
             Some(r) => push_hex(&mut line, &r),
             None => push_all(&mut line, b"none"),
         }
@@ -906,7 +998,13 @@ impl Sys {
         always io { ⊤ }
     {
         if ends_with(name, b".doc") || ends_with(name, b".html") {
-            let dir = files::current_dir(self.shell.store());
+            let dir = match self.shell.current_dir() {
+                Some(dir) => dir,
+                None => {
+                    say(b"desktop: the root directory could not be read from the disk\n");
+                    return;
+                }
+            };
             match dir.lookup(name) {
                 Some(h) => {
                     let mut address = b"store:".to_vec();
@@ -926,10 +1024,10 @@ impl Sys {
     {
         match cmd {
             NameCmd::Ls => {
-                let _ = files::ls(&self.shell, shown);
+                let _ = files::ls(&mut self.shell, shown);
             }
             NameCmd::Cat(name) => {
-                let _ = files::cat(&self.shell, name.as_slice(), shown);
+                let _ = files::cat(&mut self.shell, name.as_slice(), shown);
             }
             NameCmd::Save(name, text) => {
                 let mut quiet = Vec::new();
@@ -1238,6 +1336,10 @@ impl Sys {
                 self.entropy(k);
                 false
             }
+            Message::Fetch(n, hash) => {
+                self.fetch_object(n, hash);
+                false
+            }
             Message::Quit(n) => {
                 match self.apps.window_of(n) {
                     Some(id) => {
@@ -1454,7 +1556,6 @@ fn run() -> u8
     thread::spawn_detached(move || serial(console_in, serial_out));
     let _reading = shell.read_console(console_out);
     let web_frames = to_web.clone();
-    let store = shell.store().encode();
     let mut sys = Sys {
         fb,
         net,
@@ -1468,6 +1569,8 @@ fn run() -> u8
         sessions: 1,
         terminals: 0,
         editors: 0,
+        anchors: Vec::new(),
+        seen: 0,
         dirty: Vec::new(),
         last: Instant::now(),
         bar: Vec::new(),
@@ -1476,7 +1579,7 @@ fn run() -> u8
         cycles: 0,
         down: false,
     };
-    sys.tell_web(ToWeb::Store(store));
+    sys.send_anchors();
     sys.open_browser();
     sys.open_terminal(banner.as_slice());
     start_threads(kbd, device, frames, sender, web_frames);
@@ -1485,7 +1588,7 @@ fn run() -> u8
     let _rest = receiver.close();
     let Sys {
         fb: _, net: _, random: _, d: _, apps: _, shell, ended: _, to_web, pending: _, sessions: _, terminals: _,
-        editors: _, dirty: _, last: _, bar: _, keys: _, presses: _, cycles: _, down: _,
+        editors: _, anchors: _, seen: _, dirty: _, last: _, bar: _, keys: _, presses: _, cycles: _, down: _,
     } = sys;
     let _left = to_web.close();
     let _ = shell.sync();

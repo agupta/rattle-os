@@ -90,6 +90,10 @@ the record is on the disk; the next boot recovers one or the other state.
 
 ## The shell in another program: `src/host.rt` and `//imagelib:image`
 
+(Since wave 16 the shell here is on the lazy journal, as `run`'s: see "The desktop's store on the
+disk (wave 16)" below, which supersedes what this section says of `Journal`, `store()` and the
+contracts.)
+
 `image::host::Shell` (added in wave 7 for `system/desktop`) is this program's shell as a value that a
 window system drives: `Shell::boot(path, read_only, shown)` does what `run` does before the loop
 (capabilities, opening and reading the disk, `Journal::boot`, the repair write, the banner) with no
@@ -448,10 +452,92 @@ scan still reads every 64 KiB window of the log when records are smaller than a 
 header is in each); a record longer than a window is now skipped without reading its middle. The
 big disk is still not in `make test` (its generation takes about 17 s).
 
+## The desktop's store on the disk (wave 16, `deskstore`)
+
+`host::Shell` is now `main.rt`'s shell itself on `Lazy`: the struct holds the capabilities, the
+disk's descriptor and the lazy journal (index, end, size), nothing of the disk but the index.
+`Shell::boot` does what `run` does before the loop with no screen (`disk_size`, `scan`, `Lazy::new`,
+the format-1 refusal, `repair_disk`, the banner from the index). Every command runs through
+`main.rt`'s own functions with the display `Display::Window(Vec<u8>)`: `Display` became an enum
+(`Fb(fb, Screen)` for `/fb`, `Window(bytes)` for a program with its own windows), `paint` appends to
+the window's bytes what it would show on `/fb`, and `specs.fb_of (Some (Window _)) ≡ None`, so a
+window display makes no system call and every clause of `main.rt` holds with `v ≡ None` (no screen,
+`Apart disk None` is `⊤`). The bytes collected are appended to `shown` (the caller's screen).
+`Journal` (the in-memory journal: `boot`, `plan`, `commit`), `proofs/Journal.antt`, `main.rt`'s
+`read_disk`, the copies `run_command_shown` / `handle_line_shown` and their proofs are gone; what
+`lazy.rt` uses of `journal.rt` (`tail_and_zero`) stays. Nothing in the image, the desktop or the
+editor's demo holds the store in memory now. (`files`' pure functions over a `&Store`, `root_dir`,
+`current_dir`, `open_file`, `holds`, `ls_text`, `cat_text`, stay: they are what the specs' functions
+are about, and nothing on a path from the disk calls them.)
+
+| `Shell::` | Through | Contract (`v ≡ None`, `f` the disk, `w` the shell's write permission) |
+|---|---|---|
+| `line(line, shown)` | `handle_line` | `LazyHandled f None w j io.old io.new r j'`, the size, the disk, the table, the capability unchanged |
+| `command(cmd, shown)` | `run_command` | `LazyRanThen … (λ s s'. old disk clause × old state clause)`, the same unchanged; `fits` |
+| `named(cmd, shown)` (new) | `run_named` | `LazyDid` |
+| `set_dir(dir, shown)` (new) | `set_named` | `LazySets` |
+| `save(dir, name, text, shown)` (new) | `save_named` (now `&mut Dir`, clause `bound`) | `LazySaves`; `bound`: true → `dir' ≡ saved_dir dir name text` |
+| `fetch(hash)` (new) | `fetch` | `fetch`'s `hashed`, `absent`, `io` |
+| `current_dir()` (new) | `read_dir` | reads; with every read right, `None` or `Some (current_dir s)` |
+| `open_file(name)` (new) | `read_dir`, `fetch` (`file_bytes`) | reads; with every read right, `None` or `Some (open_file s name)` |
+| `root()`, `count()`, `end()` | the index | `≡ j.0.1`, `≡ length j.0.0`, `≡ j.1` |
+| `size_of(hash)`, `object_at(i)` (new) | the index (`Index::entry`, added to `//store`) | none (sizes for the files window, the anchor scan) |
+| `say`, `echo`, `sync`, `read_console`, `close` | as before | as before |
+
+**Restated contracts** (the reason, as in wave 13: the store is no longer a field of the journal, so
+a clause that named `shell.journal.0` can't be stated; each old clause is kept word for word inside
+the wrapper that says "for every store `s` the index describes on the disk, with every read right",
+lazy2's pattern):
+
+- `Shell::line`: `specs.Handled …` → `specs.LazyHandled …` (`Handled` unchanged inside).
+- `Shell::command`: `specs.Ran …` and the disk clause and `state` → `specs.LazyRanThen f None w j cmd
+  io.old io.new r j' P` (new in `specs/Loop.antt`: `ForAll` of `Ran`, the disk after holding `j'` and
+  `s'` unless status 3, and `P s s'`), with `P` the old disk clause word for word (`shell.old.journal.0`
+  read as `s`, `shell.new.journal.0` as `s'`) and the old `state` clause (`s' ≡ s ⊎ s' ≡ next_state s
+  cmd`). Proved in `proofs/Desk.antt` from `run_command`'s `LazyRan` with `ran-disk` and `ran-state`
+  (`lazy-ran-then`).
+- `files::set_dir`, `files::save`: their `io` (`Sets` / `Saves`) → `LazySets` / `LazySaves`; their
+  `set` / `saved` clauses about the store after → `specs.LazyAfter f j io.old io.new ok j' (λ s s'.
+  s' ≡ dir_store s dir)` (resp. `save_store s name text dir`), new in `specs/Loop.antt`: if the
+  answer is true, the disk after holds `j'` with a store `s'` that the old clause names
+  (`lazy-sets-after`, `lazy-saves-after`, from `sets-ok-stop` / `sets-store` and the save's). The
+  `saved` clause's `dir' ≡ saved_dir dir name text` part is unchanged.
+- `files::ls`, `files::cat`: `Said None (ls_text s)` → `LazyDid … Ls` / `LazyDid … (Cat name)`: the
+  root directory is read from the disk, so a read can fail (a message then), and they take `&mut
+  Shell` (the journal is passed as `main.rt`'s `run_named` takes it; it is unchanged, `LazyDid`).
+- `files::save_current`, `files::unbind_current` (new, for the desktop): the root directory read, then
+  `save` / `set_dir` from it; `LazyAfter … (λ s s'. s' ≡ save_store s name text (current_dir s))` /
+  `(… dir_store s (unbind (current_dir s) name))` (`lazy-after-reads`). They carry the desktop's
+  `save_file` / `unbind_file` clauses (`saved`, `unbound`), restated the same way.
+
+Mutation-checked (each: the code or the statement changed, the check fails, undone): `command`'s
+`P` with `s' ≡ next_state s cmd` alone for the old `state` clause; `file_bytes` giving empty bytes
+for a file found; `files::set_dir`'s `LazyAfter` with `dir_store s []`; `save_current`'s with
+`save_store s name text []`; `Index::entry` giving `(e.0, e.1)`; in `nav`, `store_arrived` with the
+hash check taken out and `begin_wait` keeping the URL as `asked`.
+
+**Measured by hand** (not in `make test`): see "Measured (wave 16)" below.
+
+### Measured (wave 16): the desktop on a disk bigger than memory
+
+By hand, not in `make test`: `tests/bigdisk.py DISK 200 95 2097152` (a 200 MiB disk: 95 objects of
+2 MiB, the root set to the last one, log end 199233752), `build/desktop.elf` under QEMU `-m 128M`
+(the nucleus: "123 MiB free of 127 MiB"), `-vga std -display none`, a restricted user-mode network
+card, the QEMU lock held, lines typed on the serial console (the first terminal). The serial log:
+the banner `rattle image: 95 objects, root 42f6b65a…`, `desktop: 10.0.2.15 up` 0.3 s after QEMU
+started, `desktop: web: the store has 95 objects, 146 trust anchors` (no object read for anchors:
+each is over 64 KiB); `root` printed the root; `save note.txt hello big disk` read the root object
+(2 MiB, not a directory, so the empty directory), put the text and the directory, set the root
+(`desktop: saved note.txt, root 9b8d0e99…`, the store then 97 objects), about 6 s after it was
+typed; `cat note.txt` printed `hello big disk`; `ls` printed `note.txt`. Before wave 16 the
+desktop's `Shell::boot` read the whole disk into memory (`read_disk`), 200 MiB into 127 MiB; that
+was not run again here.
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,
-`proofs/Journal.antt` answers the goals of `src/journal.rt`, `proofs/Io.antt` and `proofs/Run.antt`
+`proofs/Journal.antt` answered the goals of `src/journal.rt` until wave 16 (`Journal` is gone; the
+theorems below about `Journal` describe what it proved, and `Disk.antt`'s lemmas remain), `proofs/Io.antt` and `proofs/Run.antt`
 answer the I/O goals of `src/authority.rt` and `src/main.rt`, `proofs/Model.antt` proves what each
 kind of call does to the modelled disk, and `proofs/Commands.antt` proves the theorems below about
 whole commands.
@@ -666,8 +752,8 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
 - Objects are at most what fits: the record (13 bytes plus the object) and the following 0 must fit
   between the log's end and the disk's end, and a line must be typed in one go on the console. No
   limit beyond that is enforced.
-- `host::Shell` (the desktop, the editor's demo) still reads the whole disk into memory at boot and
-  keeps every object in memory; the standalone shell does not (wave 13, above).
+- `host::Shell::boot`, like `run`, is unproved (the scan's theorems are; the boot's sequence is read
+  off the code). Since wave 16 the desktop and the editor's demo keep no object in memory.
 - That the scan is fast: it reads each 64 KiB window of the log that holds a record header once and
   hashes only the last record's object (wave 15), measured, not proved.
 - That the log's objects are intact (wave 15): the scan does not read them, so `Scanned` gives

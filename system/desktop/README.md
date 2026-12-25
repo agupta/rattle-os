@@ -56,7 +56,7 @@ make run INIT=build/desktop.elf SCREEN=gtk          # or SCREEN=vnc=:1
 |---|---|
 | `src/apps.rt` | The table from window ids to programs (`Prog::Terminal(Term)` or `Prog::Browser(session)`), what an event routed to a window does to its program and what it asks of the rest (`Effect::Echo`, `Line`, `ToWeb`), the shell's text put on a terminal, and a terminal's picture. Pure. |
 | `src/picture.rt` | The top bar's picture. Pure. |
-| `src/worker.rt` | The network thread: every browser session, the shared stack, a copy of the store (for `store:` addresses and trust anchors), random values and the time given by the main thread. It makes no system call. |
+| `src/worker.rt` | The network thread: every browser session, the shared stack, the trust anchors and the `store:` objects the main thread sends it (since wave 16 it holds no copy of the store), random values and the time given by the main thread. It makes no system call. |
 | `src/main.rt` | The threads and the main loop. |
 
 Threads: keyboard (scancodes through `term::Keymap`, `desk::FocusChord`, raw codes for Esc, F1,
@@ -64,8 +64,8 @@ F2), mouse (`browse::MouseDecoder`), ticker (200 ms), serial console (`Shell::re
 `/net` reader (frames straight to the network thread) and the network thread. The **main thread**
 is the only one that writes `/fb`, `/net` and `/disk`: it routes each input with `Desk::route`,
 gives each event to the program of its window (`Apps::deliver`), runs the lines a terminal finishes
-(`Shell::line`), sends the browser inputs, the time, random values and the store's log (after each
-command that changed it) to the network thread, writes the frames the network thread sends back
+(`Shell::line`), sends the browser inputs, the time, random values, the store's trust anchors (after
+each command that changed it) and each object a `store:` load asks for to the network thread, writes the frames the network thread sends back
 (`send_frames`), puts its pictures in their windows (`Desk::replace`), and after each batch writes
 only the rectangles `desk::repaint` returns (rows shifted 24 down, below the bar) and the bar when
 its text changed. It never waits on the network thread: messages to it go through `try_send` and a
@@ -155,12 +155,18 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
     rows shown (from `top`, at most `min(max(h/16, 1), 48)`), each `"> "` or two spaces, the name,
     two spaces, the size in decimal (`image`'s `decimal`), joined by CR LF (`apps-files_text`,
     `piece`, `row_text`, `marker` prove the text, `files_picture` the pixels).
-  - The main thread's store changes (`src/main.rt`): `save_file(shell, name, text)`, clause `saved`:
-    when it answers true the shell's store is exactly `save_store old name text (current_dir old)`
-    (`image::files::save`: the text put, the directory with the name bound put, the root set).
-    `unbind_file(shell, name)`: when true, the store is `dir_store old (unbind (current_dir old)
-    name)`. `ls` and `cat NAME` are `image::files::ls` / `cat` (their `Said` contracts: exactly one
-    message of the shell, `ls_text` / `cat_text` of the store, the store untouched).
+  - The main thread's store changes (`src/main.rt`): `save_file(shell, name, text)`, clause `saved`
+    (since wave 16 its `io` clause, `image::files::save_current`'s): when it answers true, for every
+    store `s` the index described on the disk (with every read right), the disk after holds the
+    journal after with the store `save_store s name text (current_dir s)` (`specs.LazyAfter`; the
+    root directory read from the disk, then `image::files::save`: the text put, the directory with
+    the name bound put, the root set). `unbind_file(shell, name)`: when true, the same with
+    `dir_store s (unbind (current_dir s) name)`. `ls` and `cat NAME` are `image::files::ls` / `cat`
+    (`LazyDid` of `Ls` / `Cat name`: the root directory and the file read from the disk, then
+    exactly one message of the shell, `ls_text` / `cat_text` of the store or a message if a read
+    failed, the journal untouched). Restated in wave 16 because the store is no longer a field of
+    the journal; the old clauses are inside the wrappers word for word (`system/image/README.md`,
+    "The desktop's store on the disk").
 - **The bar** (`specs/Pictures.antt`, `proofs/Pictures.antt`): `bar_picture(text)` is 1024 × 24, every
   pixel `gfx`'s `text_px 8 4 text` on the bar's colour (`BarPicture`).
 - **`/net`** (`specs/Io.antt`, as `browse/web`): `send_frames(net, frames)` writes each non-empty
@@ -170,8 +176,9 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
   `Emitted`) and `worker::fetch_turn` (exactly the frames of the steps the fetch decided, nav's
   `StackRan`).
 - **The shell's commands**: `image::host::Shell::line` (in `image`, built here as `//imagelib:image`)
-  carries `image`'s `Handled` contract for each line: every system call it makes, the disk after
-  them as the journal says, and the store as the command says (see `system/image/README.md`).
+  carries `image`'s `Handled` contract for each line, since wave 16 as `LazyHandled`: for every store
+  the index describes on the disk, every system call it makes, the disk after them holding the
+  journal after, and the store as the command says (see `system/image/README.md`).
 - **The screen pieces it uses**: `desk`'s contracts (routing, focus, composing, `repaint`), and the
   two sized draws above.
 - **The page title**: `worker::page_title(b)`: exactly the first laid-out line's prefix and text
@@ -267,3 +274,31 @@ the server's requests exactly `GET … Host: … User-Agent: rattle-os`; only A 
 - The save is not one disk-level theorem: each of its three commands has `image`'s disk clause
   (`Shell::command`), and `image`'s `save-chain` joins what the four possible stores open, but
   the disk is not carried through the three commands in one statement (see `system/image/README.md`).
+
+## The store on the disk (wave 16, `deskstore`)
+
+The desktop no longer holds the store in memory: `image::host::Shell` is on the lazy journal (only
+the index, 48 bytes an object, is in memory) and every object is read from `/disk` when needed.
+
+- Terminals: `Shell::line` (`main.rt`'s `handle_line`, with a window display whose painted bytes go
+  to the terminal). `ls`, `cat NAME`, `save NAME TEXT` typed in a terminal still go through the
+  desktop's own `names_request` and `image::files` (`ls`, `cat`, `save_current`), as before.
+- The files window: the names from the root directory read from the disk (`Shell::current_dir`),
+  the sizes from the index (`Shell::size_of`), no object read; a read failure is logged and the
+  window not opened (or not relisted).
+- The editor: `Shell::open_file` (read from the disk; on a failed read the editor is not opened, so
+  an empty buffer can't be saved over the file); Save is `save_current`.
+- `store:` pages: the network thread holds no store. A `store:HASH` load (`nav`'s
+  `Session::input_wait`) waits for its object; the worker sends `Message::Fetch(session, hash)` to the
+  main thread, which reads the object from the disk (`Shell::fetch`, the disk-owning thread) and
+  answers `ToWeb::Object(session, hash, object)`; `Session::store_arrived` shows it only if it
+  hashes to the hash asked (`nav`'s clause `arrived`, proved), else "Not in the store".
+- Trust anchors: the main thread looks at each object of the index once (only those added since,
+  after a change), reads those of at most 64 KiB, and sends the certificates of those that start
+  with `rattle-os trust anchor` (`ToWeb::Anchors`), so a disk of big files is not read through at
+  boot. The log line is the same as before.
+
+Tested by `tests/desktop.py` and `tests/web.py` (unchanged, they pass) and by hand on a disk larger
+than memory (`system/image/README.md`, "Measured (wave 16)"). Not proved: the message protocol
+between the threads (that every `Fetch` is answered), as the rest of the threads.
+
