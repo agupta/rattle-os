@@ -376,14 +376,77 @@ business (their READMEs: no revocation, the anchors given are trusted, the time 
 RSA/ECDSA verification proved against their specs only). It says nothing about the server holding
 the leaf's private key, which is the unforgeability of the signature scheme, assumed.
 
-#### The receive direction: not done
+#### Wave 28 (tlsrecv): the receive direction (`specs/Read.antt`, `proofs/Read.antt`, `proofs/ClientRead.antt`)
 
-The brief's optional receive-direction trace is not proved: nothing states that `hsbuf` holds the
-decrypted handshake records' contents in the order received, or that the `Data` events are the
-opened records' contents in order (what is proved: `consumed` relates `transcript ++ hsbuf` before
-and after each batch of messages, `open_record`'s `spec` says each record is opened under the
-current read sequence number, `keys_ok` says under which keys, and `trust`'s `received` says the
-application bytes a connection hands on are the `Data` events' contents in order).
+A ghost **read trace** (`RAct`, one action per record `step` took from the input, plus the
+actions that take none): `plain rec` (handled in the clear), `opened rec` (opened under the read
+keys), `bad rec` (did not open, or its content was refused: the connection ends), `refused rec`
+(refused without being opened: the connection ends), `dropped rec` (a change_cipher_spec record
+during the handshake), `rekey k` (the read direction keyed with `k`, sequence number 0), `halt`
+(the connection ended without a record). The trace starts from the read state `fresh k0` that
+`new` makes, in epoch 0 (clear), live.
+
+`RLegal e l r acts` says which traces can happen: only while live (`l`); plain records only in
+epoch 0, of type 21 or 22 and at least 5 bytes; opened and bad records only from epoch 1 (after
+ServerHello); an opened record's content type is 21 or 22, or 23 only in epoch 2 (after the
+server's Finished was checked); change_cipher_spec only before epoch 2; rekeys only before epoch
+2 (epoch 1: server handshake keys, epoch 2: server application keys). After an alert (plain, or
+opened of type 21), a refused or a bad record, or a halt, the trace is no longer live and no
+record follows. Each `opened`/`bad` record moves the read state by `open_next` (`specs/Record.antt`),
+so record i of an epoch was opened under `record_nonce iv i` of the current keys.
+
+**The statement** (`Received c B D`, clauses `recv` on `new`, `start`, `step`, `send`, `close`):
+there are `k0` and a trace `acts` with
+
+- `RLegal 0 true (fresh k0) acts`, and the client's epoch (from `protected`/`verified`), whether it
+  is live (not Closed) and its read state `c.read` are where the trace ends;
+- **records**: `B`, all the bytes `step` was ever given, is `recs acts ++ c.inbuf`: the records of
+  the trace, in order, then the unread rest;
+- **handshake stream** (`HsRead`): with `ch` the ClientHello sent and `s = hs_stream acts` the
+  concatenation of the contents of the handshake-type records (plain, or opened with inner type
+  22), the transcript is a prefix of `ch ++ s`, and during the handshake `transcript ++ hsbuf` is
+  exactly `ch ++ s` (before `start` all three are empty). The transcript is cut at message
+  boundaries by step 2's `consumed`; with step 4's `EstablishedOk`, the whole transcript, the
+  server's Finished at `fin_start` included, is a prefix of `ch ++ s`: the Finished that was
+  checked arrived in that stream;
+- **application data**: `D`, everything handed up as `Data` (trust's `received`), is exactly
+  `app_stream acts`, the concatenation of the contents of the records opened with inner type 23,
+  in order. Such a record is opened only in epoch 2, so never before the server's Finished was
+  checked; nothing comes from a record that failed to open (`bad` contributes nothing and ends the
+  trace), from a refused record, or from anything after an alert (close_notify or fatal) or after
+  the client ended the connection;
+- **keys** (`AppUnder`): every application-data record of the trace was opened under the current
+  read keys `c.read.keys`, which once `verified` are `traffic_keys (server_ap_secret shared
+  transcript)` (`EstablishedOk`'s `ApDirs`, clause `established` on `step`);
+- **sequence numbers** (`Counted`): every opened or bad record was opened at the read sequence
+  number that counts the records opened before it under the same keys (0 after each rekey): none
+  skipped, none repeated.
+
+`step`'s `recv`: from `Received self.old b d`, `Received self.new (b ++ input) (d ++ app_data
+events)`. `new` gives `Received result [] []`; `start`, `send` and `close` keep it. `trust` lifts it:
+`Connection`'s `new` gives `Received result.client [] result.received`, and `step` (and `start`,
+`send`, `close`) keep `Received c.client b c.received` with `b` grown by the input; so a
+`Connection`'s `received`, which fetch decodes, is the application-data stream of the records the
+server sent, opened under the server's application traffic keys.
+
+The proof goes through per-function clauses: `take_record` `whole` (a whole record is a prefix of
+the buffer), `on_record` `recv` (one record handled: a `Hist` with the record pending becomes one
+without), `on_content` `content` (`ContentStep`: the content used, or the connection stopped),
+`fail`/`on_alert` `stops` (`Stopped`), the handshake helpers `reads` (`HsQuiet`: no record taken,
+only rekeys and a halt) and `step`'s loop invariant. `AppUnder` and `Counted` follow from
+`RLegal` alone (`legal-under`, `legal-counted`).
+
+**What "opened under keys K" implies and what not.** It means `open_record` computed
+`open_out`: the AEAD (ChaCha20-Poly1305, specs/Aead) accepted the tag of the record under K with
+nonce `record_nonce K.iv seq`, and the content is the decryption. That the record was therefore
+made by the holder of K (the server, given the handshake) is AEAD integrity (INT-CTXT), assumed,
+not proved. It does not say the server meant those bytes for this connection beyond what the keys
+bind (the transcript), nor anything about record boundaries the server chose.
+
+**Not covered.** KeyUpdate: there is none; a KeyUpdate message ends the connection (it is not
+an accepted message after the handshake), so the trace never rekeys in epoch 2. NewSessionTicket
+and other post-handshake handshake messages are in `hs_stream` (the second conjunct of `HsRead`
+still holds), but they change nothing.
 
 ### What a padlock means here
 
@@ -413,7 +476,12 @@ that mark down to the bytes:
    transcript; **step 1** every byte written after ServerHello is inside an AEAD record under the
    write direction's current keys and sequence number, which never repeats under one key, and
    application data leaves only as `send`'s records (`app_sealed`: under the keys of
-   client_application_traffic_secret_0).
+   client_application_traffic_secret_0); **receive** (wave 28, `Received`, lifted to trust's
+   `Connection`): the bytes in `received` are exactly the contents of the application-data records
+   the server sent, in order, each opened (AEAD tag checked) under the server application traffic
+   keys of `shared` and that transcript at the sequence number counting the records before it,
+   none from a record that failed to open, before the Finished, or after an alert; the Finished
+   that was checked arrived in the decrypted handshake stream.
 
 fetch and nav state item 3 with `Authenticated`, not `Secure`: the link from their statement to
 items 4–5 for the same client is `established-ok` applied to that client's own invariants (true of
@@ -441,8 +509,12 @@ every `Client` value), not a clause restated in fetch or nav (those crates were 
   and the clock, moves bytes between the network stack and the session and draws the screen; it is
   proved total but has no functional theorem that, for instance, the entropy passed is what
   `/random` returned or that the bytes the session returned are the ones transmitted.
+- **AEAD integrity.** That a record that opens under the server's keys was sent by the server
+  (receive direction) is the AEAD's integrity, assumed; what is proved is that the tag was checked.
+- **fetch and nav do not restate the receive direction.** `trust`'s `Connection` carries
+  `Received` as clauses; fetch's `received` is the same field, but fetch does not state it.
 - **Not implemented**: see "Not established" (no HelloRetryRequest, PSK, 0-RTT, KeyUpdate, client
-  certificates), and the receive-direction trace above.
+  certificates).
 
 ### Mutation checks
 
@@ -492,6 +564,11 @@ was run. Each time the build failed on the clause shown, and then the code was r
 | step 4: `on_finished` reaches Established without setting `verified` | `on_finished` invariant (`state_ok`, `auth_ok`, `wire_ok`, `keys_ok`) |
 | step 4: `is_connected` also true in WaitFinished | `is_connected` `value` and `established` |
 | step 4 (trust): `Connection::is_connected` returns `true` | `Connection::is_connected` `established` |
+| tlsrecv: a record that fails to open is reported as `Data` before the alert | `on_record` `recv` (and `progress`) |
+| tlsrecv: decrypted handshake bytes also reported as `Data` | `on_content` `content` (and `progress`) |
+| tlsrecv: application data reported before `verified` instead of failing | `on_content` `content` |
+| tlsrecv: `open_record` called twice (a sequence number skipped) | `on_record` `recv` |
+| tlsrecv: close_notify does not close (records read after it) | `on_alert` `stops` |
 
 ## Only tested
 
@@ -527,8 +604,8 @@ Usage: `tools/rbuild fetch //tls/demo:demo DEMO; system/tls/demo/interop.sh DEMO
 - **Authentication.** Certificates and signatures are not checked here (see the top of this file).
   What is proved is only that the client records exactly what it gave the verifier and what the
   verifier accepted (`auth_ok`, `facts`); `//trust` supplies the checks.
-- **The transcript is what was really exchanged.** Steps 2 and 4 (above) state it for the
-  messages handled; the record-level receive path is not traced (see "The receive direction").
+- **The transcript is what was really exchanged.** Steps 2 and 4 and wave 28 state it for what
+  was received and decrypted; that the server sent it rests on AEAD integrity (assumed).
 - **The interop negative tests here corrupt records**, so the AEAD rejects them. A Finished that
   decrypts but has the wrong verify_data is tested in `//trust`'s interop (case 9, records
   re-encrypted with s_server's key log): the client sends decrypt_error.

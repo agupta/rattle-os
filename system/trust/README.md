@@ -166,6 +166,7 @@ Clauses:
 | `Connection::step` | `secure` | (tlsproof) once the client is `verified`, `specs.Secure` holds |
 | `Connection::new` | `made`, `empty` | the verifier is the one given, the client's name is `host`, not verified; `received` is empty |
 | `Connection::start`, `send`, `close` | `same`, `kept` | the verifier is unchanged; the name and `received` are kept; `send` and `close` keep `Authenticated` |
+| `Connection::new`, `start`, `step`, `send`, `close` | `recv` | (wave 28, tlsrecv) `tls`'s `specs.Received client b received`: made by `new` with `b = []`, kept by `start`, `send`, `close`, and by `step` with `b` grown by the input: `received` is exactly the contents of the application-data records in the bytes `b` received, in order, each opened (tag checked) under the client's read keys (once verified the server application traffic keys, `Secure`) at the sequence number counting the records before it; none from a record that failed to open, before the Finished, or after an alert (see `//tls`'s README, wave 28) |
 | `Connection::send` | `authenticated` | records come out only if `Authenticated` held before the call |
 | `Connection` | invariant `facts` | `tls`'s `VFacts` for `ChainOk`/`Pending`/`SignedBy`: what the client recorded as accepted was accepted by this verifier |
 | `Trust::new` | `made`, `refused` | the anchors are `parse_all` (x509's `parse_anchor` of each) of the DER given, the time is `now`; `None` exactly when an anchor does not parse |
@@ -426,12 +427,11 @@ Authentication, as proved, rests on these, none of which is proved here:
   computational sense.
 - **The transcript.** `HandshakeOk` ties the Finished check, the Certificate and the
   CertificateVerify to the client's stored `transcript`, and the handshake keys to `shared` and
-  that transcript. As in `//tls`, it is not proved that the stored transcript is the ClientHello
-  sent followed by the decrypted messages received (the code builds it that way), nor that
-  `shared` is X25519 of the client's key and the server's share, nor that the application traffic
-  keys used for the reported `Data` come from the same key schedule (a property of the code, not
-  a clause). So the proof says: what the client recorded as the handshake was authenticated; that
-  the recorded handshake is the one on the wire and protects the data is tested, not proved.
+  that transcript. `//tls`'s waves 18 and 28 (lifted here as `Secure` and the `recv` clauses)
+  add that the transcript is the ClientHello sent followed by the decrypted handshake stream
+  received, that `shared` is X25519 of the client's key and the server's share, and that the
+  reported `Data` was opened under the application traffic keys of that schedule. That a record
+  opening under those keys was sent by the server is AEAD integrity, assumed.
 - **x509's leniencies** (see `system/x509/README.md`): names compared byte for byte, no name
   constraints, policies or extended key usage (a non-critical EKU is ignored, so a certificate
   for clientAuth only is accepted; a critical one makes the certificate unusable), no IP-address names, pathLen counting every certificate.

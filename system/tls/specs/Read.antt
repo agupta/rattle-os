@@ -1,0 +1,332 @@
+-- What the client reads from the transport (RFC 8446 section 5), and what it hands up: a trace of
+-- the records taken from the server's bytes, in order, and what each one gave.
+--
+-- The read direction is the triple (epoch, live, read): `epoch` counts the keys installed for
+-- reading (0: none, records are in the clear; 1: the server handshake traffic keys, from
+-- ServerHello on; 2: the server application traffic keys, once the server's Finished is checked),
+-- `live` says the connection still reads, and `read` is the record state (keys, sequence number,
+-- failed flag) of specs/Record.antt. An action is one of
+--   plain rec     a whole record (header included) read in the clear, before any keys: a
+--                 handshake record (type 22) or an alert (21); its content is `drop 5 rec`;
+--   opened rec    a whole protected record opened by `open_out`/`open_next` (5.2: the AEAD
+--                 decryption of the fragment under the nonce of the current sequence number,
+--                 with the header as additional data, then the padding stripped; the sequence
+--                 number then goes up by one), and its content used: a handshake record (22),
+--                 an alert (21), or application data (23), the last only under the application
+--                 keys (epoch 2);
+--   bad rec       a protected record whose opening was tried (`open_next`) and which ended the
+--                 connection: it did not open, or what it held was refused; nothing of it is used;
+--   refused rec   a record that ended the connection without being opened (wrong type);
+--   dropped rec   a change_cipher_spec record dropped during the handshake (5: "MUST simply
+--                 drop it");
+--   rekey k       new read keys k (7.3): the record state becomes `fresh k` (sequence number 0)
+--                 and the epoch goes up by one;
+--   halt          the connection ends (a handshake message was refused, or another error).
+-- A trace is legal (`RLegal`) when every action happens while the connection is live, records in
+-- the clear come only before keys and opened records only after, application data only in epoch 2,
+-- and an alert record, a bad or refused record, or a halt ends the connection: nothing after them.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Keys, RecordState, Phase, Client, Event, Data, Start, Closed
+from Rattle.tls.types use WaitServerHello, WaitEncryptedExtensions, WaitCertificate, WaitCertificateVerify, WaitFinished
+from Rattle.tls.specs.Record use open_out, open_next, fresh
+from Rattle.tls.specs.Transcript use sent_hello, live_phase, Consumed
+
+pub data RAct : Type 0 where
+  plain : List ℕ → RAct
+  opened : List ℕ → RAct
+  bad : List ℕ → RAct
+  refused : List ℕ → RAct
+  dropped : List ℕ → RAct
+  rekey : Keys → RAct
+  halt : RAct
+
+-- The content type of an opening's result (0 when it did not open).
+abbrev pub got_type : Option (ℕ × List ℕ) → ℕ
+got_type None = 0
+got_type (Some p) = p.0
+
+-- What an action read: the content type and content of the record, when it is used.
+abbrev pub got : RecordState → RAct → Option (ℕ × List ℕ)
+got r (plain rec) = Some (get_or rec 0 0, drop 5 rec)
+got r (opened rec) = open_out r rec
+got r (bad rec) = None
+got r (refused rec) = None
+got r (dropped rec) = None
+got r (rekey k) = None
+got r halt = None
+
+-- The bytes of the record an action took from the input (nothing for rekey and halt).
+abbrev pub rec_of : RAct → List ℕ
+rec_of (plain rec) = rec
+rec_of (opened rec) = rec
+rec_of (bad rec) = rec
+rec_of (refused rec) = rec
+rec_of (dropped rec) = rec
+rec_of (rekey k) = []
+rec_of halt = []
+
+abbrev pub r_next : RecordState → RAct → RecordState
+r_next r (plain rec) = r
+r_next r (opened rec) = open_next r rec
+r_next r (bad rec) = open_next r rec
+r_next r (refused rec) = r
+r_next r (dropped rec) = r
+r_next r (rekey k) = fresh k
+r_next r halt = r
+
+abbrev pub e_next : ℕ → RAct → ℕ
+e_next e (plain rec) = e
+e_next e (opened rec) = e
+e_next e (bad rec) = e
+e_next e (refused rec) = e
+e_next e (dropped rec) = e
+e_next e (rekey k) = e + 1
+e_next e halt = e
+
+-- An alert (type 21) ends the connection: close_notify or a fatal alert (6.1, 6.2).
+abbrev pub l_next : Bool → RecordState → RAct → Bool
+l_next l r (plain rec) = l && not (eqb (get_or rec 0 0) 21)
+l_next l r (opened rec) = l && not (eqb (got_type (open_out r rec)) 21)
+l_next l r (bad rec) = false
+l_next l r (refused rec) = false
+l_next l r (dropped rec) = l
+l_next l r (rekey k) = l
+l_next l r halt = false
+
+-- The content types an opened record may have, by epoch: handshake and alert, and application
+-- data only under the application keys.
+abbrev pub type_ok : ℕ → ℕ → Type 0
+type_ok e ty = (ty ≡ 21) ⊎ (ty ≡ 22) ⊎ ((ty ≡ 23) × (e ≡ 2))
+
+abbrev pub opened_ok : ℕ → Option (ℕ × List ℕ) → Type 0
+opened_ok e None = false ≡ true
+opened_ok e (Some p) = type_ok e p.0
+
+abbrev pub r_ok : ℕ → Bool → RecordState → RAct → Type 0
+r_ok e l r (plain rec) = (l ≡ true) × (e ≡ 0) × (5 ≤ length rec) × ((get_or rec 0 0 ≡ 21) ⊎ (get_or rec 0 0 ≡ 22))
+r_ok e l r (opened rec) = (l ≡ true) × (1 ≤ e) × opened_ok e (open_out r rec)
+r_ok e l r (bad rec) = (l ≡ true) × (1 ≤ e)
+r_ok e l r (refused rec) = l ≡ true
+r_ok e l r (dropped rec) = (l ≡ true) × (e < 2) × (get_or rec 0 0 ≡ 20)
+r_ok e l r (rekey k) = (l ≡ true) × (e < 2)
+r_ok e l r halt = l ≡ true
+
+-- Running a trace from (e, l, r): the final state, whether it is legal, the records taken.
+abbrev pub end_e : ℕ → List RAct → ℕ
+end_e e [] = e
+end_e e (a ∷ rest) = end_e (e_next e a) rest
+
+abbrev pub end_l : Bool → RecordState → List RAct → Bool
+end_l l r [] = l
+end_l l r (a ∷ rest) = end_l (l_next l r a) (r_next r a) rest
+
+abbrev pub end_r : RecordState → List RAct → RecordState
+end_r r [] = r
+end_r r (a ∷ rest) = end_r (r_next r a) rest
+
+abbrev pub RLegal : ℕ → Bool → RecordState → List RAct → Type 0
+RLegal e l r [] = ⊤
+RLegal e l r (a ∷ rest) = r_ok e l r a × RLegal (e_next e a) (l_next l r a) (r_next r a) rest
+
+abbrev pub recs : List RAct → List ℕ
+recs [] = []
+recs (a ∷ rest) = rec_of a ++ recs rest
+
+-- The content of an action if it has type ty.
+abbrev pub pick : ℕ → Option (ℕ × List ℕ) → List ℕ
+pick ty None = []
+pick ty (Some p) = cond (eqb p.0 ty) p.1 []
+
+-- The contents of the records of type ty a trace read, in order: the handshake stream (22) and
+-- the application data stream (23).
+abbrev pub stream : ℕ → RecordState → List RAct → List ℕ
+stream ty r [] = []
+stream ty r (a ∷ rest) = pick ty (got r a) ++ stream ty (r_next r a) rest
+
+abbrev pub hs_stream : RecordState → List RAct → List ℕ
+hs_stream r acts = stream 22 r acts
+
+abbrev pub app_stream : RecordState → List RAct → List ℕ
+app_stream r acts = stream 23 r acts
+
+-- Every application data record of the trace was opened under keys k.
+abbrev pub app_at : Keys → RecordState → RAct → Type 0
+app_at k r (plain rec) = ⊤
+app_at k r (opened rec) = got_type (open_out r rec) ≡ 23 → r.keys ≡ k
+app_at k r (bad rec) = ⊤
+app_at k r (refused rec) = ⊤
+app_at k r (dropped rec) = ⊤
+app_at k r (rekey k2) = ⊤
+app_at k r halt = ⊤
+
+abbrev pub AppUnder : Keys → RecordState → List RAct → Type 0
+AppUnder k r [] = ⊤
+AppUnder k r (a ∷ rest) = app_at k r a × AppUnder k (r_next r a) rest
+
+-- ---- The client's read direction
+
+abbrev pub epoch : Bool → Bool → ℕ
+epoch protected verified = cond verified 2 (cond protected 1 0)
+
+abbrev pub up_phase : Phase → Bool
+up_phase Closed = false
+up_phase _ = true
+
+-- The phases in which handshake messages are read: after the ClientHello, before the server's
+-- Finished.
+abbrev pub hs_phase : Phase → Bool
+hs_phase WaitServerHello = true
+hs_phase WaitEncryptedExtensions = true
+hs_phase WaitCertificate = true
+hs_phase WaitCertificateVerify = true
+hs_phase WaitFinished = true
+hs_phase _ = false
+
+abbrev pub is_start : Phase → Bool
+is_start Start = true
+is_start _ = false
+
+-- The application data in a list of events, in order.
+abbrev pub ev_data : Event → List ℕ
+ev_data (Data d) = d
+ev_data _ = []
+
+abbrev pub app_data : List Event → List ℕ
+app_data [] = []
+app_data (e ∷ rest) = ev_data e ++ app_data rest
+
+-- The handshake stream s and the transcript t, handshake buffer b of a client in phase ph that
+-- sent the ClientHello ch: t is ch followed by the first bytes of s (whole messages: see
+-- `Appended`, `Consumed`), and while the handshake goes on nothing was skipped or added: t ++ b is
+-- ch followed by all of s. Before the ClientHello nothing was read.
+abbrev pub HsRead : Phase → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+HsRead ph ch t b s =
+    (is_start ph ≡ true → (t ≡ []) × (b ≡ []) × (s ≡ []))
+      × (t ≡ take (length t) (ch ++ s))
+      × (hs_phase ph ≡ true → t ++ b ≡ ch ++ s)
+
+-- Every record a trace opened was opened at the sequence number that counts the records opened
+-- before it under the same keys (n of them; a rekey starts again at 0): record i of an epoch was
+-- opened under the nonce `record_nonce iv i` (5.3), none skipped and none repeated.
+abbrev pub count_at : ℕ → RecordState → RAct → Type 0
+count_at n r (plain rec) = ⊤
+count_at n r (opened rec) = r.seq ≡ n
+count_at n r (bad rec) = r.seq ≡ n
+count_at n r (refused rec) = ⊤
+count_at n r (dropped rec) = ⊤
+count_at n r (rekey k) = ⊤
+count_at n r halt = ⊤
+
+abbrev pub n_next : ℕ → RAct → ℕ
+n_next n (plain rec) = n
+n_next n (opened rec) = n + 1
+n_next n (bad rec) = n + 1
+n_next n (refused rec) = n
+n_next n (dropped rec) = n
+n_next n (rekey k) = 0
+n_next n halt = n
+
+abbrev pub Counted : ℕ → RecordState → List RAct → Type 0
+Counted n r [] = ⊤
+Counted n r (a ∷ rest) = count_at n r a × Counted (n_next n a) (r_next r a) rest
+
+-- The history of a client c, part way through a call that has reported the events ev so far: a
+-- legal trace `acts` from a fresh read direction (keys k0, epoch 0, live) to c's read direction
+-- such that
+--   B, the bytes received, is the records of the trace, then `pr` (a record taken from the input
+--     and not yet handled), then the bytes still buffered (`inbuf`): every byte received is in
+--     exactly one record, in order, or still waiting;
+--   the handshake stream of the trace is what `HsRead` says of the transcript and buffer;
+--   the application data handed up, D (before the call) and then that of ev, is the application
+--     data stream of the trace: the contents of the application data records opened, in order.
+abbrev pub Trace : Client → List Event → List ℕ → List ℕ → List ℕ → Keys → List RAct → Type 0
+Trace c ev B D pr k0 acts =
+    RLegal 0 true (fresh k0) acts
+      × (epoch c.protected c.verified ≡ end_e 0 acts) × (up_phase c.phase ≡ end_l true (fresh k0) acts)
+      × (c.read ≡ end_r (fresh k0) acts)
+      × (B ≡ recs acts ++ pr ++ c.inbuf)
+      × HsRead c.phase (sent_hello c.random c.private c.name) c.transcript c.hsbuf (hs_stream (fresh k0) acts)
+      × (D ++ app_data ev ≡ app_stream (fresh k0) acts)
+
+abbrev pub Hist : Client → List Event → List ℕ → List ℕ → List ℕ → Type 0
+Hist c ev B D pr = (k0 : Keys) × (acts : List RAct) × Trace c ev B D pr k0 acts
+
+-- What a client has received and handed up (between calls): having received the bytes B it has
+-- handed up the application data D, and there is a trace as `Trace` says, in which moreover every
+-- application data record was opened under the keys the client reads with now (with
+-- specs/Schedule.antt's `KeysOk`, once verified: the traffic keys of
+-- server_application_traffic_secret_0), and every record was opened at the sequence number that
+-- counts the records before it under the same keys (`Counted`).
+abbrev pub Received : Client → List ℕ → List ℕ → Type 0
+Received c B D =
+    (k0 : Keys) × (acts : List RAct) × Trace c [] B D [] k0 acts
+      × AppUnder c.read.keys (fresh k0) acts × Counted 0 (fresh k0) acts
+
+-- ---- How the client's functions move the read direction
+
+-- Actions that take no record.
+abbrev pub quiet : RAct → Type 0
+quiet (plain rec) = false ≡ true
+quiet (opened rec) = false ≡ true
+quiet (bad rec) = false ≡ true
+quiet (refused rec) = false ≡ true
+quiet (dropped rec) = false ≡ true
+quiet (rekey k) = ⊤
+quiet halt = ⊤
+
+abbrev pub Quiet : List RAct → Type 0
+Quiet [] = ⊤
+Quiet (a ∷ rest) = quiet a × Quiet rest
+
+-- A legal trace of quiet actions from (e0, l0, r0) to (e1, l1, r1).
+abbrev pub RStep : ℕ → Bool → RecordState → ℕ → Bool → RecordState → Type 0
+RStep e0 l0 r0 e1 l1 r1 =
+    (acts : List RAct) × Quiet acts × RLegal e0 l0 r0 acts × (e1 ≡ end_e e0 acts) × (l1 ≡ end_l l0 r0 acts)
+      × (r1 ≡ end_r r0 acts)
+
+-- The same, in a form that composes by application (as specs/Wire.antt's `WireFrom`).
+abbrev pub RFrom : ℕ → Bool → RecordState → ℕ → Bool → RecordState → Type 0
+RFrom e1 l1 r1 e2 l2 r2 = (e : ℕ) (l : Bool) (r : RecordState) → RStep e l r e1 l1 r1 → RStep e l r e2 l2 r2
+
+-- What a call leaves alone: the bytes not yet read, and what the ClientHello is made of.
+abbrev pub Frame : Client → Client → Type 0
+Frame c d = (d.inbuf ≡ c.inbuf) × (d.random ≡ c.random) × (d.private ≡ c.private) × (d.name ≡ c.name)
+
+-- A call that reads no record (the handshake functions): the read direction moves only by rekey
+-- and halt actions, no application data is reported, and a started client stays started.
+abbrev pub HsQuiet : Client → List Event → Client → List Event → Type 0
+HsQuiet c ev d ev' =
+    Frame c d × (app_data ev' ≡ app_data ev)
+      × RFrom (epoch c.protected c.verified) (up_phase c.phase) c.read (epoch d.protected d.verified) (up_phase d.phase) d.read
+      × (is_start c.phase ≡ false → is_start d.phase ≡ false)
+
+-- A call that ends the connection and changes nothing else that is read (`fail`, `on_alert`).
+abbrev pub Stopped : Client → List Event → Client → List Event → Type 0
+Stopped c ev d ev' =
+    Frame c d × (app_data ev' ≡ app_data ev) × (up_phase d.phase ≡ false) × (d.read ≡ c.read)
+      × (d.protected ≡ c.protected) × (d.verified ≡ c.verified) × (d.transcript ≡ c.transcript) × (d.hsbuf ≡ c.hsbuf)
+
+-- The content x of type ty of a record just opened, used: a type the epoch allows; application
+-- data reported as it is; handshake bytes appended to the buffer and handled; an alert ends the
+-- connection.
+abbrev pub ContentUsed : Client → List Event → Client → List Event → ℕ → List ℕ → Type 0
+ContentUsed c ev d ev' ty x =
+    type_ok (epoch c.protected c.verified) ty
+      × (app_data ev' ≡ app_data ev ++ cond (eqb ty 23) x [])
+      × RFrom (epoch c.protected c.verified) (up_phase c.phase && not (eqb ty 21)) c.read
+          (epoch d.protected d.verified) (up_phase d.phase) d.read
+      × Consumed c.transcript (c.hsbuf ++ cond (eqb ty 22) x []) d.transcript d.hsbuf d.phase
+      × (live_phase c.phase ≡ false → (d.transcript ≡ c.transcript) × (live_phase d.phase ≡ false))
+      × Frame c d × (is_start c.phase ≡ false → is_start d.phase ≡ false)
+
+-- The content of a record just opened, handled: used, or refused, and then the connection ends.
+abbrev pub ContentStep : Client → List Event → Client → List Event → ℕ → List ℕ → Type 0
+ContentStep c ev d ev' ty x = ContentUsed c ev d ev' ty x ⊎ Stopped c ev d ev'

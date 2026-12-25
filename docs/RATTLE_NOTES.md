@@ -1654,3 +1654,23 @@ From `image` on the display:
 - **rbuild syncs the worktree at each call**: a mutation check run while a `make` is building
   in the background gets into that build (it failed on the mutant). Run mutations only when
   nothing else is building.
+
+## tlsrecv (wave 28)
+
+- `++` is left-associative: `a ++ b ++ c` is `(a ++ b) ++ c`. `append_assoc a b c` turns it into
+  `a ++ (b ++ c)`.
+- `×` tuples are flat, but an abbrev applied inside a `×` is one component: in
+  `(k : K) × (xs : L) × Trace …` the whole `Trace …` is `h.2`; take `let t = h.2 in t.0 …`.
+- `rw (e1, e2) t` rewrites the expected type, then checks `t`; to rewrite a fact instead, bind it
+  with a type: `let x : T = rw (e1, e2) fact in …`. An untyped `let x = rw … in` or `rw … h in`
+  as the head of an application is an error.
+- `_` for a `Client` (or any struct) argument often fails with "can't infer the `.f` component of
+  `_`" when the value is a record literal from the code. Pass the client explicitly, or state the
+  lemma with `d ≡ record c { phase = …; write = w }` and pass `known.end-self` for it: the code's
+  record literal is convertible with the `record c { … }` update.
+- A ghost trace for a receive path: one action per input record plus "quiet" actions (rekey,
+  halt) that take none; per-function clauses stating how the client moves along the trace
+  (`Stopped`, `HsQuiet`, `ContentStep`) let `step`'s loop invariant be one implication
+  `Received args.self.old b d → Hist now.self.old now.events (b ++ input) d []`. Facts that follow
+  from the legality of the trace alone (keys, sequence numbers) are proved once by induction over
+  the trace and added at the returns, not carried through every function.
