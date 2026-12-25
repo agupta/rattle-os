@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Writes ../src/model_tests.rt: generated style sheets, style attributes and element paths, with
+what css_model.py (a Python model written from specs/) makes of them, as tests the crate must pass:
+  - print(parse(text)) is the model's print_sheet(parse(text)), and parse(print(parse(text)))
+    is parse(text) (the round trip, on the crate's side);
+  - parse_declarations of a style attribute, printed as declarations;
+  - matches and specificity of each generated selector against generated paths;
+  - computed styles down a generated path, element by element.
+Seeded, so the output is the same on every run. Run from any directory; `--check N` instead
+runs the model's own round trip on N random sheets and writes nothing."""
+
+import os
+import random
+import sys
+
+import css_model as m
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+TAGS = ["p", "a", "em", "div", "li", "ul", "body", "h1", "area", "P", "Em", "-x", "_y", "x-1"]
+CLASSES = ["x", "Y", "big", "a-b", "\u00e9t\u00e9"]
+IDS = ["main", "M", "x2", "id-1"]
+ATTRS = ["href", "lang", "data-x", "TITLE", "class"]
+VALS = ["en", "a b", "x", "", "a\"b", "it's", "/*no*/", "{;}", "-->", "1"]
+PSEUDO = ["link", "first-child", "hover", "visited", "LINK", "nth-child(2)", "first-child(", "not(a)"]
+
+def ident(rng, l): return rng.choice(l)
+
+def simple(rng):
+    k = rng.randrange(9)
+    if k == 0: return ident(rng, TAGS)
+    if k == 1: return "*"
+    if k == 2: return "." + ident(rng, CLASSES)
+    if k == 3: return "#" + ident(rng, IDS)
+    if k == 4: return ":" + ident(rng, PSEUDO)
+    if k == 5: return "[" + ident(rng, ATTRS) + "]"
+    v = rng.choice(VALS)
+    q = rng.choice(['"', "'", ""])
+    if q == "" and not (v and all(c.isalnum() or c == "-" for c in v)): q = '"' if '"' not in v else "'"
+    if q and q in v: q = "'" if q == '"' else '"'
+    op = rng.choice(["=", "~=", " = ", "~ =", "|="])
+    return "[" + ident(rng, ATTRS) + op + q + v + q + "]"
+
+def compound(rng):
+    s = "".join(simple(rng) for _ in range(rng.randint(1, 3)))
+    return s
+
+def selector(rng):
+    out = compound(rng)
+    for _ in range(rng.randint(0, 3)):
+        out += rng.choice([" ", " > ", ">", "  ", " + ", "\t"]) + compound(rng)
+    return out
+
+def selector_list(rng):
+    return rng.choice([", ", ",", " ,"]).join(selector(rng) for _ in range(rng.randint(1, 3)))
+
+PROPS = ["color", "background-color", "background", "font-weight", "font-style", "text-decoration",
+         "text-align", "display", "white-space", "margin-left", "padding-left", "margin", "padding",
+         "font-size", "font", "COLOR", "border", "colour", "text-decoration-line"]
+VALUES = {
+    "color": ["red", "#0f0", "#123456", "#12345", "rgb(1, 2, 3)", "rgb(10%,50%,100%)", "rgb(1 2 3)",
+              "transparent", "Navy", "orange", "notacolour", "rgb(300,0,-1)", "#ABCDEF"],
+    "font-weight": ["bold", "normal", "100", "900", "450", "bolder"],
+    "font-style": ["italic", "oblique", "normal", "slanted"],
+    "text-decoration": ["underline", "none", "underline overline", "line-through red wavy", "blink",
+                        "underline underline", "none underline"],
+    "text-align": ["left", "right", "center", "justify", "start", "end", "middle"],
+    "display": ["block", "inline", "none", "list-item", "flex", "inline-block", "table-cell", "contents"],
+    "white-space": ["pre", "normal", "nowrap", "pre-wrap", "pre-line", "break-spaces", "wrap"],
+    "margin-left": ["10px", "1em", "-5px", "0", "auto", "12pt", "3", "1.5rem", "99999px", "10%"],
+    "margin": ["1px", "1px 2px", "1px 2px 3px", "1px 2px 3px 4px", "1px 2px 3px 4px 5px", "auto 2em"],
+    "font-size": ["small", "large", "xx-large", "12px", "2em", "80%", "100%", "smaller", "larger", "-1px"],
+    "font": ["bold 12px serif", "italic small-caps 1em/2 a, b", "12px", "caption", "bold italic large x"],
+    "background": ["red", "url(x) blue no-repeat", "none", "red blue", "url(\"a;b\")"],
+}
+
+def value_for(rng, p):
+    lp = p.lower()
+    key = {"background-color": "color", "padding-left": "margin-left", "padding": "margin",
+           "text-decoration-line": "text-decoration"}.get(lp, lp)
+    vals = VALUES.get(key, ["1px", "red", "x"])
+    v = rng.choice(vals + ["inherit", "initial", "unset"] if rng.random() < 0.2 else vals)
+    if rng.random() < 0.15: v += rng.choice([" !important", "!IMPORTANT", " ! important", " !imp"])
+    return v
+
+def declarations(rng):
+    out = []
+    for _ in range(rng.randint(0, 5)):
+        p = rng.choice(PROPS)
+        d = p + rng.choice([":", ": ", " : "]) + value_for(rng, p)
+        if rng.random() < 0.05: d = p + " " + value_for(rng, p)
+        out.append(d)
+    return rng.choice([";", "; ", ";;"]).join(out) + rng.choice(["", ";"])
+
+def rule(rng):
+    k = rng.random()
+    if k < 0.05: return "@import \"x;y\";"
+    if k < 0.08: return "@font-face { src: url(x) }"
+    if k < 0.14:
+        q = rng.choice(["screen", "print", "all", "screen, print", "only screen and (min-width: 1px)", "not screen"])
+        return "@media " + q + " { " + " ".join(rule(rng) for _ in range(rng.randint(0, 2))) + " }"
+    if k < 0.17: return "/* " + selector_list(rng) + " { color: red } */"
+    if k < 0.19: return "<!-- " + selector_list(rng) + " { color: red } -->"
+    if k < 0.21: return selector_list(rng) + " { a { color: red } " + declarations(rng) + " }"
+    if k < 0.23: return selector_list(rng) + " { color: \"}\"; " + declarations(rng) + " }"
+    return selector_list(rng) + rng.choice(["{", " { "]) + declarations(rng) + rng.choice(["}", " }"])
+
+def sheet(rng):
+    s = "\n".join(rule(rng) for _ in range(rng.randint(0, 6)))
+    if rng.random() < 0.1: s = s[:rng.randint(0, len(s))]
+    return s.encode()
+
+def element(rng, index):
+    attrs = []
+    for a in rng.sample(["href", "lang", "data-x", "title"], rng.randint(0, 2)):
+        attrs.append((a.encode(), rng.choice(VALS).encode()))
+    cls = [c.encode() for c in rng.sample(["x", "Y", "big", "a-b"], rng.randint(0, 2))]
+    return (rng.choice(["p", "a", "em", "div", "li", "ul", "area"]).encode(), rng.choice(["", "main", "M"]).encode(),
+            cls, attrs, index)
+
+def path(rng):
+    return [element(rng, rng.randint(0, 2)) for _ in range(rng.randint(1, 5))]
+
+def lit(b):
+    out = []
+    for c in b:
+        if c == 0x22: out.append('\\"')
+        elif c == 0x5C: out.append("\\\\")
+        elif c == 10: out.append("\\n")
+        elif c == 9: out.append("\\t")
+        elif 32 <= c < 127: out.append(chr(c))
+        else: out.append("\\x%02x" % c)
+    return 'b"' + "".join(out) + '"'
+
+def el_lit(e):
+    tag, eid, cls, attrs, index = e
+    return "el(%s, %s, %s, %s, %d)" % (lit(tag), lit(eid), lit(b" ".join(cls)),
+                                       lit(b"|".join(a + b"=" + v for a, v in attrs)), index)
+
+def check(n):
+    rng = random.Random(7)
+    bad = 0
+    for i in range(n):
+        t = sheet(rng)
+        s = m.parse(t)
+        if m.parse(m.print_sheet(s)) != s:
+            bad += 1
+            if bad < 5: print("round trip fails:", t, m.print_sheet(s))
+    print(n, "sheets,", bad, "round-trip failures")
+
+def main():
+    rng = random.Random(1)
+    lines = ["// Generated by model/gen_tests.py from model/css_model.py: do not edit.", "",
+             "use crate::tests::{decls_text, el, round_trips, sel_list, styles_are};",
+             "use crate::{matches, parse, parse_declarations, print, specificity};",
+             "use crate::bytes::same;", ""]
+    # Sheets: print(parse(text)) and the round trip.
+    for t in range(4):
+        lines += ["#[test]", "#[partial]", "fn sheets_%d() {" % t]
+        for _ in range(40):
+            text = sheet(rng)
+            want = m.print_sheet(m.parse(text))
+            lines.append("    assert!(same(print(&parse(%s)).as_slice(), %s));" % (lit(text), lit(want)))
+            lines.append("    assert!(round_trips(%s));" % lit(text))
+        lines += ["}", ""]
+    # Style attributes.
+    lines += ["#[test]", "#[partial]", "fn style_attributes() {"]
+    for _ in range(40):
+        text = declarations(rng).encode()
+        if rng.random() < 0.2: text += b" } p { color: red"
+        want = b"".join(m.decl_text(d) for d in m.parse_declarations(text))
+        lines.append("    assert!(same(decls_text(parse_declarations(%s).as_slice()).as_slice(), %s));"
+                     % (lit(text), lit(want)))
+    lines += ["}", ""]
+    # Selectors against paths.
+    for t in range(3):
+        lines += ["#[test]", "#[partial]", "fn selectors_%d() {" % t]
+        for _ in range(12):
+            p = path(rng)
+            lines.append("    let mut p = Vec::new();")
+            lines += ["    p.push(%s);" % el_lit(e) for e in p]
+            for _ in range(6):
+                text = selector(rng).encode()
+                sels = [s for sl, _ in m.parse(text + b"{}") for s in sl]
+                if not sels: continue
+                s0 = sels[0]
+                lines.append("    { let l = sel_list(%s); assert!(l.len() > 0 && matches(&l[0], p.as_slice()) == %s && specificity(&l[0]) == %d); }"
+                             % (lit(text), "true" if m.matches(s0, p) else "false", m.specificity(s0)))
+        lines += ["}", ""]
+    # Cascade down a path.
+    for t in range(3):
+        lines += ["#[test]", "#[partial]", "fn cascade_%d() {" % t]
+        for _ in range(10):
+            text = b"\n".join(rule_for_path(rng) for _ in range(rng.randint(1, 8)))
+            p = path(rng)
+            inline = declarations(rng).encode() if rng.random() < 0.5 else b""
+            st = m.initial()
+            rules = m.parse(text)
+            for k in range(len(p) - 1, 0, -1):
+                st = m.computed([rules], p[k:], [], st)
+            st = m.computed([rules], p, m.parse_declarations(inline), st)
+            want = ", ".join("%d" % st[f] for f in m.FIELDS)
+            lines.append("    let mut p = Vec::new();")
+            lines += ["    p.push(%s);" % el_lit(e) for e in p]
+            lines.append("    assert!(styles_are(%s, p.as_slice(), %s, &[%s]));" % (lit(text), lit(inline), want))
+        lines += ["}", ""]
+    with open(os.path.join(HERE, "..", "src", "model_tests.rt"), "w") as f:
+        f.write("\n".join(lines))
+
+def rule_for_path(rng):
+    sel = rng.choice(["p", "a", "em", "div", "li", "ul", "*", ".x", ".Y", "#main", "#M", "[href]", "a:link",
+                      ":first-child", "[lang=en]", "[data-x~=b]", "div p", "ul > li", "p em", "li a", "a:hover"])
+    if rng.random() < 0.3: sel += rng.choice([" ", " > "]) + rng.choice(["em", "a", "p", ".big", "*"])
+    return (sel + " { " + declarations(rng) + " }").encode()
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--check":
+        check(int(sys.argv[2]))
+    else:
+        main()

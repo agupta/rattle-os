@@ -600,3 +600,96 @@ def rule_match(sels, path):
             sp = specificity(s)
             best = sp if best is None else max(best, sp)
     return best
+
+# ---- Cascade.antt. A style is a dict of the twelve fields.
+
+FIELDS = ["color", "background", "weight", "italic", "decoration", "lines", "align", "display", "white_space",
+          "margin_left", "padding_left", "size"]
+
+def initial():
+    return dict(color=0xff000000, background=0, weight=400, italic=0, decoration=0, lines=0, align=0, display=0,
+                white_space=0, margin_left=0, padding_left=0, size=3)
+
+def computed(sheets, path, inline, par):
+    wins = [None] * 11  # (rank, kind, value)
+    def offer(att, sp, d):
+        prop, kind, value, imp = d
+        r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
+        if prop < 11 and (wins[prop] is None or wins[prop][0] <= r):
+            wins[prop] = (r, kind, value)
+    for rules in sheets:
+        for sels, decls in rules:
+            sp = rule_match(sels, path)
+            if sp is not None:
+                for d in decls: offer(False, sp, d)
+    for d in inline: offer(True, 0, d)
+    def val(p, inh, ini, pv):
+        w = wins[p]
+        if w is None: return pv if inh else ini
+        if w[1] == 1: return pv
+        if w[1] == 2: return ini
+        return w[2]
+    deco = val(4, False, 0, par["decoration"])
+    size = val(10, True, 3, par["size"])
+    if size == 8: size = max(par["size"] - 1, 0)
+    elif size == 9: size = min(par["size"] + 1, 7)
+    return dict(color=val(0, True, 0xff000000, par["color"]), background=val(1, False, 0, par["background"]),
+                weight=val(2, True, 400, par["weight"]), italic=val(3, True, 0, par["italic"]), decoration=deco,
+                lines=par["lines"] | deco, align=val(5, True, 0, par["align"]),
+                display=val(6, False, 0, par["display"]), white_space=val(7, True, 0, par["white_space"]),
+                margin_left=val(8, False, 0, par["margin_left"]), padding_left=val(9, False, 0, par["padding_left"]),
+                size=size)
+
+# ---- Print.antt
+
+NAMES = [b"color", b"background-color", b"font-weight", b"font-style", b"text-decoration", b"text-align",
+         b"display", b"white-space", b"margin-left", b"padding-left", b"font-size"]
+
+def value_text(p, v):
+    if p < 2: return b"transparent" if v == 0 else b"#%06x" % (v % 2 ** 24)
+    if p == 2: return b"%d" % v
+    if p == 3: return {1: b"italic", 2: b"oblique"}.get(v, b"normal")
+    if p == 4:
+        if v % 8 == 0: return b"none"
+        return b"".join(w + b" " for b_, w in ((1, b"underline"), (2, b"overline"), (4, b"line-through")) if has_bit(v, b_))
+    if p == 5: return {1: b"right", 2: b"center", 3: b"justify"}.get(v, b"left")
+    if p == 6: return {1: b"block", 2: b"list-item", 3: b"none"}.get(v, b"inline")
+    if p == 7: return b"pre" if v == 1 else b"normal"
+    if p < 10: return b"%dpx" % v
+    return {0: b"xx-small", 1: b"x-small", 2: b"small", 4: b"large", 5: b"x-large", 6: b"xx-large", 7: b"xxx-large",
+            8: b"smaller", 9: b"larger"}.get(v, b"medium")
+
+def decl_text(d):
+    p, k, v, imp = d
+    if p >= 11: return b""
+    body = b"inherit" if k == 1 else (b"initial" if k == 2 else value_text(p, v))
+    return NAMES[p] + b":" + body + (b"!important" if imp else b"") + b";"
+
+def simple_text(x):
+    k = x[0]
+    def quoted(v):
+        q = b"'" if b'"' in v else b'"'
+        return q + v + q
+    if k == "tag": return x[1]
+    if k == "any": return b"*"
+    if k == "class": return b"." + x[1]
+    if k == "id": return b"#" + x[1]
+    if k == "has": return b"[" + x[1] + b"]"
+    if k == "eq": return b"[" + x[1] + b"=" + quoted(x[2]) + b"]"
+    if k == "incl": return b"[" + x[1] + b"~=" + quoted(x[2]) + b"]"
+    if k == "link": return b":link"
+    if k == "first": return b":first-child"
+    return b":never"
+
+def sel_text(sel):
+    out = b""
+    for comb, simples in sel:
+        if out: out += b" > " if comb == 2 else b" "
+        out += b"".join(simple_text(x) for x in simples)
+    return out
+
+def print_sheet(rules):
+    out = b""
+    for sels, decls in rules:
+        out += b", ".join(sel_text(s) for s in sels) + b"{" + b"".join(decl_text(d) for d in decls) + b"}\n"
+    return out
