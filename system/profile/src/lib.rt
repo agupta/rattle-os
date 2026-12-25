@@ -1,0 +1,529 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! What a browser remembers, as bytes: cookies, the history of visits and the bookmarks
+//! (`Profile`), the operations on them, and the profile's file format (`encode`, `decode`).
+//! Pure: no I/O. `specs/Format.antt` is the model and the format, `specs/Ops.antt` the
+//! operations; README.md says what is proved.
+
+use jar::Cookie;
+use store::crc32c;
+
+#[cfg(test)]
+mod tests;
+
+/// One visit: the address, the page's title, and when (seconds since 1970, UTC).
+#[derive(Drop)]
+pub struct Visit {
+    pub url: Vec<u8>,
+    pub title: Vec<u8>,
+    pub time: u64,
+}
+
+/// One bookmark.
+#[derive(Drop)]
+pub struct Bookmark {
+    pub url: Vec<u8>,
+    pub title: Vec<u8>,
+}
+
+/// A profile: the jar's cookies (oldest first), the history (newest first) and the bookmarks
+/// (in the user's order).
+#[derive(Drop)]
+pub struct Profile {
+    pub cookies: Vec<Cookie>,
+    pub history: Vec<Visit>,
+    pub bookmarks: Vec<Bookmark>,
+}
+
+/// Why bytes are not a profile.
+#[derive(Copy, Clone, Drop)]
+pub enum Error {
+    /// Fewer than 9 bytes.
+    Short,
+    /// Not "RPRF".
+    Magic,
+    /// A version other than 1.
+    Version,
+    /// The checksum does not match.
+    Checksum,
+    /// The lists do not read, or do not end where the body does.
+    Malformed,
+    /// History not newest first, or two bookmarks with one url.
+    Invalid,
+}
+
+// ---- Encoding
+
+/// Appends the `count` low bytes of `n`, the lowest first.
+fn push_le(out: &mut Vec<u8>, n: u64, count: usize)
+    ensures { out.new ≡ out.old ++ specs.le_bytes count n }
+{
+    let mut v = n;
+    for i in 0..count {
+        out.push((v % 256) as u8);
+        v = v / 256;
+    }
+}
+
+fn push_str(out: &mut Vec<u8>, s: &[u8])
+    ensures { out.new ≡ out.old ++ specs.enc_str s.now }
+{
+    push_le(out, s.len() as u64, 4);
+    out.extend_from_bytes(s);
+}
+
+fn push_bool(out: &mut Vec<u8>, b: bool)
+    ensures { out.new ≡ out.old ++ specs.enc_bool b }
+{
+    if b {
+        out.push(1);
+    } else {
+        out.push(0);
+    }
+}
+
+fn push_cookie(out: &mut Vec<u8>, c: &Cookie)
+    ensures { out.new ≡ out.old ++ specs.enc_cookie c.now }
+{
+    push_str(out, &c.name);
+    push_str(out, &c.value);
+    push_str(out, &c.domain);
+    push_str(out, &c.path);
+    push_bool(out, c.host_only);
+    push_bool(out, c.secure);
+    push_bool(out, c.http_only);
+    match c.expiry {
+        None => out.push(0),
+        Some(t) => {
+            out.push(1);
+            push_le(out, t, 8);
+        }
+    }
+}
+
+fn push_visit(out: &mut Vec<u8>, v: &Visit)
+    ensures { out.new ≡ out.old ++ specs.enc_visit v.now }
+{
+    push_str(out, &v.url);
+    push_str(out, &v.title);
+    push_le(out, v.time, 8);
+}
+
+fn push_mark(out: &mut Vec<u8>, m: &Bookmark)
+    ensures { out.new ≡ out.old ++ specs.enc_mark m.now }
+{
+    push_str(out, &m.url);
+    push_str(out, &m.title);
+}
+
+fn push_cookies(out: &mut Vec<u8>, cs: &[Cookie])
+    ensures { out.new ≡ out.old ++ specs.enc_list specs.enc_cookie cs.now }
+{
+    push_le(out, cs.len() as u64, 4);
+    for c in cs {
+        push_cookie(out, c);
+    }
+}
+
+fn push_visits(out: &mut Vec<u8>, vs: &[Visit])
+    ensures { out.new ≡ out.old ++ specs.enc_list specs.enc_visit vs.now }
+{
+    push_le(out, vs.len() as u64, 4);
+    for v in vs {
+        push_visit(out, v);
+    }
+}
+
+fn push_marks(out: &mut Vec<u8>, ms: &[Bookmark])
+    ensures { out.new ≡ out.old ++ specs.enc_list specs.enc_mark ms.now }
+{
+    push_le(out, ms.len() as u64, 4);
+    for m in ms {
+        push_mark(out, m);
+    }
+}
+
+fn encode_body(p: &Profile) -> Vec<u8>
+    ensures { result ≡ specs.body p.now }
+{
+    let mut out = Vec::new();
+    out.push(82);
+    out.push(80);
+    out.push(82);
+    out.push(70);
+    out.push(1);
+    push_cookies(&mut out, &p.cookies);
+    push_visits(&mut out, &p.history);
+    push_marks(&mut out, &p.bookmarks);
+    out
+}
+
+fn encode_value(p: &Profile) -> Vec<u8>
+    ensures { result ≡ specs.encode p.now }
+{
+    let mut out = encode_body(p);
+    let crc = crc32c(&out);
+    push_le(&mut out, crc as u64, 4);
+    out
+}
+
+/// The profile's file.
+pub fn encode(p: &Profile) -> Vec<u8>
+    ensures value { result ≡ specs.encode p.now }
+{
+    encode_value(p)
+}
+
+// ---- Decoding
+
+/// The number whose bytes, lowest first, are `b`.
+fn read_le(b: &[u8]) -> u64
+    requires { length b.now ≤ 8 }
+    ensures { result ≡ specs.of_le b.now }
+{
+    let mut v: u64 = 0;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        v = v * 256 + b[i] as u64;
+    }
+    v
+}
+
+fn rd_num(d: &[u8], i: usize, k: usize) -> Option<(u64, usize)>
+    requires { k ≤ 8 }
+    ensures { result ≡ specs.rd_num d.now i k }
+{
+    if i <= d.len() && k <= d.len() - i {
+        Some((read_le(&d[i..i + k]), i + k))
+    } else {
+        None
+    }
+}
+
+fn rd_bytes(d: &[u8], i: usize, n: u64) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.rd_bytes d.now i n }
+{
+    if i <= d.len() && n <= (d.len() - i) as u64 {
+        let k = n as usize;
+        let mut v = Vec::new();
+        v.extend_from_bytes(&d[i..i + k]);
+        Some((v, i + k))
+    } else {
+        None
+    }
+}
+
+fn rd_str(d: &[u8], i: usize) -> Option<(Vec<u8>, usize)>
+    ensures { result ≡ specs.rd_str d.now i }
+{
+    match rd_num(d, i, 4) {
+        None => None,
+        Some((n, j)) => rd_bytes(d, j, n),
+    }
+}
+
+fn rd_byte(d: &[u8], i: usize) -> Option<(u8, usize)>
+    ensures { result ≡ specs.rd_byte d.now i }
+{
+    if i < d.len() {
+        Some((d[i], i + 1))
+    } else {
+        None
+    }
+}
+
+fn rd_bool(d: &[u8], i: usize) -> Option<(bool, usize)>
+    ensures { result ≡ specs.rd_bool d.now i }
+{
+    match rd_byte(d, i) {
+        None => None,
+        Some((x, j)) => {
+            if x == 0 {
+                Some((false, j))
+            } else if x == 1 {
+                Some((true, j))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn rd_expiry(d: &[u8], i: usize) -> Option<(Option<u64>, usize)>
+    ensures { result ≡ specs.rd_expiry d.now i }
+{
+    match rd_byte(d, i) {
+        None => None,
+        Some((x, j)) => {
+            if x == 0 {
+                Some((None, j))
+            } else if x == 1 {
+                match rd_num(d, j, 8) {
+                    None => None,
+                    Some((t, k)) => Some((Some(t), k)),
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn rd_cookie(d: &[u8], i: usize) -> Option<(Cookie, usize)>
+    ensures { result ≡ specs.rd_cookie d.now i }
+{
+    let (name, i1) = match rd_str(d, i) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (value, i2) = match rd_str(d, i1) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (domain, i3) = match rd_str(d, i2) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (path, i4) = match rd_str(d, i3) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (host_only, i5) = match rd_bool(d, i4) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (secure, i6) = match rd_bool(d, i5) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (http_only, i7) = match rd_bool(d, i6) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (expiry, i8) = match rd_expiry(d, i7) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Cookie { name, value, domain, path, host_only, secure, http_only, expiry }, i8))
+}
+
+fn rd_visit(d: &[u8], i: usize) -> Option<(Visit, usize)>
+    ensures { result ≡ specs.rd_visit d.now i }
+{
+    let (url, i1) = match rd_str(d, i) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (title, i2) = match rd_str(d, i1) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (time, i3) = match rd_num(d, i2, 8) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Visit { url, title, time }, i3))
+}
+
+fn rd_mark(d: &[u8], i: usize) -> Option<(Bookmark, usize)>
+    ensures { result ≡ specs.rd_mark d.now i }
+{
+    let (url, i1) = match rd_str(d, i) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (title, i2) = match rd_str(d, i1) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Bookmark { url, title }, i2))
+}
+
+fn rd_cookies(d: &[u8], i: usize) -> Option<(Vec<Cookie>, usize)>
+    ensures { result ≡ specs.rd_list specs.rd_cookie specs.max_cookies d.now i }
+{
+    let (n, start) = match rd_num(d, i, 4) {
+        None => return None,
+        Some(r) => r,
+    };
+    if n > 1000 {
+        return None;
+    }
+    let mut acc = Vec::new();
+    let mut at = start;
+    let mut left = n;
+    while left > 0 {
+        match rd_cookie(d, at) {
+            None => return None,
+            Some((c, next)) => {
+                acc.push(c);
+                at = next;
+            }
+        }
+        left -= 1;
+    }
+    Some((acc, at))
+}
+
+fn rd_visits(d: &[u8], i: usize) -> Option<(Vec<Visit>, usize)>
+    ensures { result ≡ specs.rd_list specs.rd_visit specs.max_history d.now i }
+{
+    let (n, start) = match rd_num(d, i, 4) {
+        None => return None,
+        Some(r) => r,
+    };
+    if n > 1000 {
+        return None;
+    }
+    let mut acc = Vec::new();
+    let mut at = start;
+    let mut left = n;
+    while left > 0 {
+        match rd_visit(d, at) {
+            None => return None,
+            Some((v, next)) => {
+                acc.push(v);
+                at = next;
+            }
+        }
+        left -= 1;
+    }
+    Some((acc, at))
+}
+
+fn rd_marks(d: &[u8], i: usize) -> Option<(Vec<Bookmark>, usize)>
+    ensures { result ≡ specs.rd_list specs.rd_mark specs.max_bookmarks d.now i }
+{
+    let (n, start) = match rd_num(d, i, 4) {
+        None => return None,
+        Some(r) => r,
+    };
+    if n > 1000 {
+        return None;
+    }
+    let mut acc = Vec::new();
+    let mut at = start;
+    let mut left = n;
+    while left > 0 {
+        match rd_mark(d, at) {
+            None => return None,
+            Some((m, next)) => {
+                acc.push(m);
+                at = next;
+            }
+        }
+        left -= 1;
+    }
+    Some((acc, at))
+}
+
+fn rd_profile(d: &[u8]) -> Option<(Profile, usize)>
+    ensures { result ≡ specs.rd_profile d.now }
+{
+    let (cookies, i) = match rd_cookies(d, 5) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (history, j) = match rd_visits(d, i) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (bookmarks, k) = match rd_marks(d, j) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Profile { cookies, history, bookmarks }, k))
+}
+
+/// Whether no visit is newer than the one before it.
+fn newest_first(vs: &[Visit]) -> bool
+    ensures { result ≡ specs.newest_first vs.now }
+{
+    let mut i = 1;
+    while i < vs.len() {
+        if vs[i].time > vs[i - 1].time {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether a bookmark of `ms` has the url `u`.
+fn has_url(u: &[u8], ms: &[Bookmark]) -> bool
+    ensures { result ≡ specs.has_url u.now ms.now }
+{
+    for m in ms {
+        if jar::same(&m.url, u) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether no two bookmarks have the same url.
+fn distinct_urls(ms: &[Bookmark]) -> bool
+    ensures { result ≡ specs.distinct_urls ms.now }
+{
+    let mut i = 0;
+    while i < ms.len() {
+        if has_url(&ms[i].url, &ms[i + 1..]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn valid(p: &Profile) -> bool
+    ensures { result ≡ specs.valid p.now }
+{
+    newest_first(&p.history) && distinct_urls(&p.bookmarks)
+}
+
+fn finish(d: &[u8], r: Option<(Profile, usize)>) -> Result<Profile, Error>
+    ensures { result ≡ specs.finish d.now r }
+{
+    match r {
+        None => Err(Error::Malformed),
+        Some((p, k)) => {
+            if k != d.len() {
+                Err(Error::Malformed)
+            } else if valid(&p) {
+                Ok(p)
+            } else {
+                Err(Error::Invalid)
+            }
+        }
+    }
+}
+
+fn decode_value(b: &[u8]) -> Result<Profile, Error>
+    ensures { result ≡ specs.decode b.now }
+{
+    if b.len() < 9 {
+        return Err(Error::Short);
+    }
+    if !(b[0] == 82 && b[1] == 80 && b[2] == 82 && b[3] == 70) {
+        return Err(Error::Magic);
+    }
+    if b[4] != 1 {
+        return Err(Error::Version);
+    }
+    let n = b.len() - 4;
+    let stored = read_le(&b[n..]);
+    let body = &b[..n];
+    if stored != crc32c(body) as u64 {
+        return Err(Error::Checksum);
+    }
+    finish(body, rd_profile(body))
+}
+
+/// The profile in a file, or why there is none.
+pub fn decode(b: &[u8]) -> Result<Profile, Error>
+    ensures value { result ≡ specs.decode b.now }
+{
+    decode_value(b)
+}

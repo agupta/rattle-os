@@ -1,0 +1,259 @@
+-- A browser profile and its bytes on disk.
+--
+-- A profile is the cookies (jar's `Cookie`, oldest first, as the jar keeps them), the history of
+-- visits (newest first) and the bookmarks (in the user's order). The file is
+--
+--   file      = body ++ crc                    crc: CRC-32C of body, 4 bytes little-endian
+--   body      = "RPRF" ++ [version] ++ list cookie ++ list visit ++ list bookmark
+--   list x    = count (4 bytes LE) ++ x ++ x ++ ...          (count items)
+--   str       = length (4 bytes LE) ++ the bytes
+--   cookie    = str name ++ str value ++ str domain ++ str path
+--               ++ bool host_only ++ bool secure ++ bool http_only ++ expiry
+--   bool      = one byte, 0 (false) or 1 (true)
+--   expiry    = 0 (none) | 1 ++ time (8 bytes LE)
+--   visit     = str url ++ str title ++ time (8 bytes LE)
+--   bookmark  = str url ++ str title
+--
+-- Numbers are `le_bytes`/`of_le` of the store crate (lowest byte first); the checksum is the store
+-- crate's `crc32c`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+from Rattle.jar.types use Cookie
+from Rattle.jar.specs.Cookies use bytes_eq
+from Rattle.profile.types use Profile, Visit, Bookmark, Error, Short, Magic, Version, Checksum, Malformed, Invalid
+from Rattle.store.specs.Log use le_bytes, of_le
+from Rattle.store.specs.Crc32c use crc32c
+
+-- ---- Limits
+
+-- A string's length must fit its 4-byte length field, a time its 8 bytes.
+abbrev pub str_limit : ℕ
+str_limit = 4294967296
+
+abbrev pub time_limit : ℕ
+time_limit = 18446744073709551616
+
+-- At most this many cookies (the jar's own limit), visits and bookmarks.
+abbrev pub max_cookies : ℕ
+max_cookies = 1000
+
+abbrev pub max_history : ℕ
+max_history = 1000
+
+abbrev pub max_bookmarks : ℕ
+max_bookmarks = 1000
+
+abbrev pub version : ℕ
+version = 1
+
+-- ---- Well-formed profiles
+
+abbrev pub all : {A : Type 0} → (A → Bool) → List A → Bool
+all f [] = true
+all f (x ∷ xs) = f x && all f xs
+
+abbrev pub fits_str : List ℕ → Bool
+fits_str s = ltb (length s) str_limit
+
+abbrev pub fits_expiry : Option ℕ → Bool
+fits_expiry None = true
+fits_expiry (Some t) = ltb t time_limit
+
+abbrev pub cookie_fits : Cookie → Bool
+cookie_fits c =
+    fits_str c.name && fits_str c.value && fits_str c.domain && fits_str c.path && fits_expiry c.expiry
+
+abbrev pub visit_fits : Visit → Bool
+visit_fits v = fits_str v.url && fits_str v.title && ltb v.time time_limit
+
+abbrev pub mark_fits : Bookmark → Bool
+mark_fits m = fits_str m.url && fits_str m.title
+
+-- No visit is newer than the one before it (the history is newest first).
+abbrev pub not_newer : ℕ → List Visit → Bool
+not_newer t [] = true
+not_newer t (v ∷ _) = leb v.time t
+
+abbrev pub newest_first : List Visit → Bool
+newest_first [] = true
+newest_first (v ∷ vs) = not_newer v.time vs && newest_first vs
+
+-- Whether a bookmark in the list has this url.
+abbrev pub has_url : List ℕ → List Bookmark → Bool
+has_url u [] = false
+has_url u (m ∷ ms) = bytes_eq m.url u || has_url u ms
+
+-- No two bookmarks have the same url.
+abbrev pub distinct_urls : List Bookmark → Bool
+distinct_urls [] = true
+distinct_urls (m ∷ ms) = not (has_url m.url ms) && distinct_urls ms
+
+-- What decoding checks beyond the format itself.
+abbrev pub valid : Profile → Bool
+valid p = newest_first p.history && distinct_urls p.bookmarks
+
+-- Well-formed: the limits, every field fits its encoding, and `valid`.
+abbrev pub wf : Profile → Bool
+wf p =
+    leb (length p.cookies) max_cookies && all cookie_fits p.cookies
+    && leb (length p.history) max_history && all visit_fits p.history
+    && leb (length p.bookmarks) max_bookmarks && all mark_fits p.bookmarks
+    && valid p
+
+-- ---- Encoding
+
+abbrev pub enc_str : List ℕ → List ℕ
+enc_str s = le_bytes 4 (length s) ++ s
+
+abbrev pub enc_bool : Bool → List ℕ
+enc_bool b = [ cond b 1 0 ]
+
+abbrev pub enc_expiry : Option ℕ → List ℕ
+enc_expiry None = [ 0 ]
+enc_expiry (Some t) = 1 ∷ le_bytes 8 t
+
+abbrev pub enc_cookie : Cookie → List ℕ
+enc_cookie c =
+    enc_str c.name ++ (enc_str c.value ++ (enc_str c.domain ++ (enc_str c.path
+    ++ (enc_bool c.host_only ++ (enc_bool c.secure ++ (enc_bool c.http_only ++ enc_expiry c.expiry))))))
+
+abbrev pub enc_visit : Visit → List ℕ
+enc_visit v = enc_str v.url ++ (enc_str v.title ++ le_bytes 8 v.time)
+
+abbrev pub enc_mark : Bookmark → List ℕ
+enc_mark m = enc_str m.url ++ enc_str m.title
+
+abbrev pub enc_all : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+enc_all f [] = []
+enc_all f (x ∷ xs) = f x ++ enc_all f xs
+
+abbrev pub enc_list : {A : Type 0} → (A → List ℕ) → List A → List ℕ
+enc_list f xs = le_bytes 4 (length xs) ++ enc_all f xs
+
+-- "RPRF", the version, then the three lists.
+abbrev pub body : Profile → List ℕ
+body p = 82 ∷ 80 ∷ 82 ∷ 70 ∷ version ∷ (enc_list enc_cookie p.cookies
+    ++ (enc_list enc_visit p.history ++ enc_list enc_mark p.bookmarks))
+
+abbrev pub seal : List ℕ → List ℕ
+seal d = d ++ le_bytes 4 (crc32c d % 2 ^ 32)
+
+abbrev pub encode : Profile → List ℕ
+encode p = seal (body p)
+
+-- ---- Decoding
+--
+-- A reader takes the bytes `d` and a position `i`, and gives what it read and the position after
+-- it, or `None`.
+
+abbrev pub bind : {A B : Type 0} → Option (A × ℕ) → (A → ℕ → Option (B × ℕ)) → Option (B × ℕ)
+bind None f = None
+bind (Some r) f = f r.0 r.1
+
+-- The number in the k bytes at i.
+abbrev pub rd_num : List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+rd_num d i k = cond (leb (i + k) (length d)) (Some (of_le (take k (drop i d)), i + k)) None
+
+-- The n bytes at i.
+abbrev pub rd_bytes : List ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+rd_bytes d i n = cond (leb (i + n) (length d)) (Some (take n (drop i d), i + n)) None
+
+abbrev pub rd_str : List ℕ → ℕ → Option (List ℕ × ℕ)
+rd_str d i = bind (rd_num d i 4) (λ n j. rd_bytes d j n)
+
+abbrev pub rd_byte : List ℕ → ℕ → Option (ℕ × ℕ)
+rd_byte d i = cond (ltb i (length d)) (Some (get_or d i 0, i + 1)) None
+
+abbrev pub bool_of : ℕ → ℕ → Option (Bool × ℕ)
+bool_of x j = cond (eqb x 0) (Some (false, j)) (cond (eqb x 1) (Some (true, j)) None)
+
+abbrev pub rd_bool : List ℕ → ℕ → Option (Bool × ℕ)
+rd_bool d i = bind (rd_byte d i) bool_of
+
+abbrev pub some_time : ℕ → ℕ → Option (Option ℕ × ℕ)
+some_time t k = Some (Some t, k)
+
+abbrev pub expiry_of : List ℕ → ℕ → ℕ → Option (Option ℕ × ℕ)
+expiry_of d x j = cond (eqb x 0) (Some (None, j)) (cond (eqb x 1) (bind (rd_num d j 8) some_time) None)
+
+abbrev pub rd_expiry : List ℕ → ℕ → Option (Option ℕ × ℕ)
+rd_expiry d i = bind (rd_byte d i) (expiry_of d)
+
+abbrev pub cookie_of : List ℕ → List ℕ → List ℕ → List ℕ → Bool → Bool → Bool → Option ℕ → Cookie
+cookie_of n v dm p h s o e = record {
+  name = n; value = v; domain = dm; path = p; host_only = h; secure = s; http_only = o; expiry = e;
+}
+
+-- The four strings and the flags of a cookie, read one after the other.
+abbrev pub rd_cookie : List ℕ → ℕ → Option (Cookie × ℕ)
+rd_cookie d i =
+    bind (rd_str d i) (λ n i1.
+    bind (rd_str d i1) (λ v i2.
+    bind (rd_str d i2) (λ dm i3.
+    bind (rd_str d i3) (λ p i4.
+    bind (rd_bool d i4) (λ h i5.
+    bind (rd_bool d i5) (λ s i6.
+    bind (rd_bool d i6) (λ o i7.
+    bind (rd_expiry d i7) (λ e i8. Some (cookie_of n v dm p h s o e, i8)))))))))
+
+abbrev pub visit_of : List ℕ → List ℕ → ℕ → Visit
+visit_of u t time = record { url = u; title = t; time = time }
+
+abbrev pub rd_visit : List ℕ → ℕ → Option (Visit × ℕ)
+rd_visit d i =
+    bind (rd_str d i) (λ u i1.
+    bind (rd_str d i1) (λ t i2.
+    bind (rd_num d i2 8) (λ time i3. Some (visit_of u t time, i3))))
+
+abbrev pub mark_of : List ℕ → List ℕ → Bookmark
+mark_of u t = record { url = u; title = t }
+
+abbrev pub rd_mark : List ℕ → ℕ → Option (Bookmark × ℕ)
+rd_mark d i = bind (rd_str d i) (λ u i1. bind (rd_str d i1) (λ t i2. Some (mark_of u t, i2)))
+
+-- n items, each after the last; `acc` holds those read so far.
+abbrev pub rd_items : {A : Type 0} → (List ℕ → ℕ → Option (A × ℕ)) → List ℕ → ℕ → ℕ → List A → Option (List A × ℕ)
+rd_items f d i zero acc = Some (acc, i)
+rd_items f d i (suc n) acc = bind (f d i) (λ x j. rd_items f d j n (acc ++ [ x ]))
+
+-- A count, at most `limit`, then that many items.
+abbrev pub rd_list : {A : Type 0} → (List ℕ → ℕ → Option (A × ℕ)) → ℕ → List ℕ → ℕ → Option (List A × ℕ)
+rd_list f limit d i = bind (rd_num d i 4) (λ n j. cond (leb n limit) (rd_items f d j n []) None)
+
+abbrev pub profile_of : List Cookie → List Visit → List Bookmark → Profile
+profile_of cs vs ms = record { cookies = cs; history = vs; bookmarks = ms }
+
+-- The three lists, after the 5 bytes of magic and version.
+abbrev pub rd_profile : List ℕ → Option (Profile × ℕ)
+rd_profile d =
+    bind (rd_list rd_cookie max_cookies d 5) (λ cs i.
+    bind (rd_list rd_visit max_history d i) (λ vs j.
+    bind (rd_list rd_mark max_bookmarks d j) (λ ms k. Some (profile_of cs vs ms, k))))
+
+-- The lists must end where the body does, and the profile must be `valid`.
+abbrev pub finish : List ℕ → Option (Profile × ℕ) → Result Profile Error
+finish d None = Err Malformed
+finish d (Some r) = cond (eqb r.1 (length d)) (cond (valid r.0) (Ok r.0) (Err Invalid)) (Err Malformed)
+
+abbrev pub magic_ok : List ℕ → Bool
+magic_ok b = eqb (get_or b 0 0) 82 && eqb (get_or b 1 0) 80 && eqb (get_or b 2 0) 82 && eqb (get_or b 3 0) 70
+
+-- All but the last 4 bytes, and whether those 4 are the checksum of the rest.
+abbrev pub body_of : List ℕ → List ℕ
+body_of b = take (length b - 4) b
+
+abbrev pub crc_ok : List ℕ → Bool
+crc_ok b = eqb (of_le (drop (length b - 4) b)) (crc32c (body_of b) % 2 ^ 32)
+
+abbrev pub decode : List ℕ → Result Profile Error
+decode b =
+    cond (ltb (length b) 9) (Err Short)
+    (cond (not (magic_ok b)) (Err Magic)
+    (cond (not (eqb (get_or b 4 0) version)) (Err Version)
+    (cond (not (crc_ok b)) (Err Checksum)
+    (finish (body_of b) (rd_profile (body_of b))))))
