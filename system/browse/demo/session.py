@@ -100,11 +100,82 @@ class Page:
         elif i >= self.top + self.rows:
             self.scroll(i + 1 - self.rows)
 
+    def typing(self):
+        """browse's `typing_in`: the selected control, if its key says it is being typed into."""
+        if self.sel is None:
+            return None
+        j = field_link(self.data, self.sel)
+        if j is None:
+            return None
+        return j if fields_of(self.data)[j][0][:1] in (b"T", b"P") else None
+
+    def set_field(self, j, key, value):
+        """browse's `with_field`: the text printed again with control j's key and value, laid out
+        again as `relaid` lays it out (the top line in its block), the selection kept."""
+        blocks, n = parse(self.data), -1
+        for i, b in enumerate(blocks):
+            if b[0] == "field":
+                n += 1
+                if n == j:
+                    blocks[i] = ("field", key, value)
+        self.data = print_doc(blocks)
+        links = []
+        lines = layout(parse(self.data), self.cols, links, sizes_of(self.cols, self.pics))
+        self.top = min(block_start(lines, block_of(self.lines, self.top)), max(0, len(lines) - self.rows))
+        self.lines, self.links = lines, links
+        if self.sel is not None and self.sel >= len(links):
+            self.sel = None
+
     def reveal_link(self, k):
         """Shows the first line with a cell of link k (browse's `reveal_link`)."""
         found = [i for i, l in enumerate(self.lines) if any(m // 8 == k + 1 for _, m in l[4])]
         if found:
             self.reveal(found[0])
+
+
+# ---- Form controls in the page (wave 19, browse README "Form controls"): a control is a field
+# block of the page's text, one link with an empty target; its value lives in the page's text.
+TYPING_HELP = b"typing: Enter submit  Esc stop  Backspace erase"
+CONTROL_HELP = b"control: Enter type or press"
+MAX_VALUE = 120
+
+
+def print_doc(blocks):
+    """doc's `print` of parsed blocks (what `parse` reads back as the same blocks)."""
+    out = b""
+    for b in blocks:
+        kind = b[0]
+        if kind == "heading":
+            out += b"# " + b[1] + b"\n\n"
+        elif kind == "subheading":
+            out += b"## " + b[1] + b"\n\n"
+        elif kind == "item":
+            out += b"- " + b[1] + b"\n\n"
+        elif kind == "para":
+            out += b"".join(l + b"\n" for l in b[1]) + b"\n"
+        elif kind == "pre":
+            out += b"```\n" + b"".join(l + b"\n" for l in b[1]) + b"```\n\n"
+        else:
+            mark = {"link": b"=> ", "image": b"!> ", "field": b"?> "}[kind]
+            out += mark + b[1] + (b" " + b[2] if b[2] else b"") + b"\n\n"
+    return out
+
+
+def fields_of(data):
+    return [(b[1], b[2]) for b in parse(data) if b[0] == "field"]
+
+
+def field_link(data, k):
+    """Which control link k is (doc's `field_link`), or None."""
+    links, j = [], 0
+    for b in parse(data):
+        before = len(links)
+        layout([b], 80, links)
+        if b[0] == "field":
+            if k == before:
+                return j
+            j += 1
+    return None
 
 
 def line_links(line):
@@ -181,8 +252,35 @@ class Browser:
             self.history.append(self.page)
             self.page = Page(target, found)
 
+    def submit(self, j):
+        """`Effect::Submit(j)`: the shell submits control j's form (a subclass answers it)."""
+
+    def activate(self, j):
+        p = self.page
+        key, value = fields_of(p.data)[j]
+        l = key[:1]
+        if l in (b"t", b"p"):
+            p.set_field(j, (b"T" if l == b"t" else b"P") + key[1:], value)
+        elif l == b"s":
+            self.submit(j)
+
+    def type_key(self, j, c):
+        p = self.page
+        key, value = fields_of(p.data)[j]
+        lower = {b"T": b"t", b"P": b"p"}.get(key[:1], key[:1])
+        if c in (10, 27):
+            p.set_field(j, lower + key[1:], value)
+            if c == 10:
+                self.submit(j)
+        elif c == 8:
+            p.set_field(j, key, value[:-1])
+        elif 32 <= c <= 126 and len(value) < MAX_VALUE:
+            p.set_field(j, key, value + bytes([c]))
+
     def key(self, c):
         p = self.page
+        if not self.editing and p.typing() is not None:
+            return self.type_key(p.typing(), c)
         if self.editing:
             if c == 10:
                 self.editing = False
@@ -211,7 +309,11 @@ class Browser:
                 p.sel = found
                 p.reveal_link(found)
         elif c == 10 and p.sel is not None:
-            self.load(p.links[p.sel])
+            j = field_link(p.data, p.sel)
+            if j is None:
+                self.load(p.links[p.sel])
+            else:
+                self.activate(j)
         elif k == "b" and self.history:
             self.page = fit(self.history.pop(), getattr(self, "cols", COLUMNS), getattr(self, "rows", ROWS))
         elif k == "g":
@@ -229,7 +331,11 @@ class Browser:
             m = p.lines[i][4][col - len(p.lines[i][1])][1]
             if m // 8:
                 p.sel = m // 8 - 1
-                self.load(p.links[p.sel])
+                j = field_link(p.data, p.sel)
+                if j is None:
+                    self.load(p.links[p.sel])
+                else:
+                    self.activate(j)
 
     def status(self):
         if self.editing:
@@ -237,6 +343,8 @@ class Browser:
         if self.missing is not None:
             return b"not found: " + self.missing
         if self.page.sel is not None:
+            if field_link(self.page.data, self.page.sel) is not None:
+                return TYPING_HELP if self.page.typing() is not None else CONTROL_HELP
             return b"link: " + self.page.links[self.page.sel]
         return HELP_LINE
 

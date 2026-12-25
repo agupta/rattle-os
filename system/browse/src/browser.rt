@@ -1,7 +1,7 @@
 //! The browser's state machine (`specs/Browser.antt`): each function here is one spec function.
 
 use crate::{Command, Effect, Input, COLUMNS, MAX_ADDRESS, MAX_COLUMNS, MAX_ROWS, MIN_COLUMNS, MIN_ROWS, ROWS, VIEW_X, VIEW_Y};
-use doc::{block_of, block_start, layout, layout_pics, links, parse, Line, View};
+use doc::{block_of, block_start, field_link, fields, layout, layout_pics, links, parse, print, set_field, Line, View};
 use gfx::Surface;
 use std::marker::Model;
 use std::mem;
@@ -366,6 +366,62 @@ pub fn window_rows(h: usize) -> usize
     if h >= 56 { (h - 56) / 16 } else { 0 }
 }
 
+/// A key's first byte (`specs.key_letter`).
+fn key_letter(k: &[u8]) -> u8
+    ensures { result ≡ specs.key_letter k.now }
+{
+    if k.len() == 0 { 0 } else { k[0] }
+}
+
+/// The key with first byte `l` (`specs.retag`).
+fn retag(k: &[u8], l: u8) -> Vec<u8>
+    ensures { result ≡ specs.retag k.now l }
+{
+    if k.len() == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    out.push(l);
+    push_all(&mut out, &k[1..]);
+    out
+}
+
+fn upper_of(l: u8) -> u8
+    ensures { result ≡ specs.upper_of l }
+{
+    if l == 116 { 84 } else if l == 112 { 80 } else { l }
+}
+
+fn lower_of(l: u8) -> u8
+    ensures { result ≡ specs.lower_of l }
+{
+    if l == 84 { 116 } else if l == 80 { 112 } else { l }
+}
+
+fn typing_key(k: &[u8]) -> bool
+    ensures { result ≡ specs.typing_key k.now }
+{
+    let l = key_letter(k);
+    l == 84 || l == 80
+}
+
+/// The selection kept if it is below `n` (`specs.keep_sel` for links of length `n`).
+fn keep_sel(s: Option<usize>, n: usize) -> Option<usize>
+    ensures value { (ls : List (List ℕ)) → n ≡ length ls → result ≡ specs.keep_sel s ls }
+    ensures ok { (ls : List (List ℕ)) → n ≡ length ls → specs.SelOk result ls }
+{
+    match s {
+        None => None,
+        Some(k) => {
+            if k < n {
+                Some(k)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn redraw() -> Vec<Effect>
     ensures { result ≡ [ types.Redraw ] }
 {
@@ -551,6 +607,64 @@ impl Page {
         }
     }
 
+    /// Which control link `k` is, if it is one (`specs.field_at`, wave 19).
+    fn field_at(&self, k: usize) -> Option<usize>
+        ensures { result ≡ specs.field_at self.now k }
+    {
+        let d = parse(self.bytes.as_slice());
+        field_link(&d, k)
+    }
+
+    /// Control `j`'s key and value (`specs.field_of`).
+    fn field_of(&self, j: usize) -> (Vec<u8>, Vec<u8>)
+        ensures { result ≡ specs.field_of self.now j }
+    {
+        let d = parse(self.bytes.as_slice());
+        let fs = fields(&d);
+        if j < fs.len() {
+            (copy(fs[j].0.as_slice()), copy(fs[j].1.as_slice()))
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
+    /// The control being typed into, if any (`specs.typing_in`).
+    fn typing_in(&self) -> Option<usize>
+        ensures { result ≡ specs.typing_in self.now }
+    {
+        match self.selected {
+            None => None,
+            Some(k) => match self.field_at(k) {
+                None => None,
+                Some(j) => {
+                    let (key, _) = self.field_of(j);
+                    if typing_key(key.as_slice()) {
+                        Some(j)
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    }
+
+    /// The page with control `j`'s key and value `k` and `v`, laid out again at `c` columns and `r`
+    /// rows (`specs.with_field`).
+    fn with_field(self, c: usize, r: usize, j: usize, k: &[u8], v: &[u8]) -> Page
+        requires { c ≤ 126 }
+        ensures { result ≡ specs.with_field c r self j k.now v.now }
+    {
+        self.facts();
+        let Page { target, bytes, columns: _, view, links: _, selected, pics } = self;
+        let d = parse(bytes.as_slice());
+        let d2 = set_field(&d, j, k, v);
+        let nb = print(&d2);
+        let nd = parse(nb.as_slice());
+        let nl = links(&nd);
+        let sel = keep_sel(selected, nl.len());
+        Page::relaid_parts(target, nb, &view, sel, pics, c, r)
+    }
+
     /// The link after the selected one, or the first from the top line (`specs.next_link`).
     fn next_link(&self) -> Option<usize>
         ensures { result ≡ specs.next_link self.now }
@@ -706,6 +820,7 @@ impl Browser {
         ensures value { self.new ≡ specs.resize self.old columns rows }
         ensures top { specs.TopKept self.old.page self.new.page }
         ensures selection { specs.SelKept self.old.page self.new.page }
+        ensures values { specs.ValuesKept self.old.page self.new.page }
         ensures shown {
             (self.new.page.view.lines ≡ specs.page_lines self.new.columns self.new.page.pics self.new.page.bytes)
             × (self.new.page.view.rows ≡ self.new.rows)
@@ -813,7 +928,7 @@ impl Browser {
         }
         ensures back {
             (h : List specs.Page) (p : specs.Page) → input ≡ types.Key 98 → self.old.editing ≡ false
-              → self.old.history ≡ h ++ [ p ] → (self.new.page ≡ specs.fit self.old.columns self.old.rows p) × (self.new.history ≡ h)
+              → specs.typing_in self.old.page ≡ None → self.old.history ≡ h ++ [ p ] → (self.new.page ≡ specs.fit self.old.columns self.old.rows p) × (self.new.history ≡ h)
         }
         ensures shown {
             (self.new.page.view.lines ≡ specs.page_lines self.new.columns self.new.page.pics self.new.page.bytes)
@@ -823,6 +938,10 @@ impl Browser {
         ensures in_range { self.new.page.view.top ≤ length self.new.page.view.lines - self.new.page.view.rows }
         ensures chosen { specs.SelOk self.new.page.selected self.new.page.links }
         ensures on_screen { (self.new.px ≤ 1023) × (self.new.py ≤ 767) }
+        ensures scrolled {
+            (c : ℕ) → input ≡ types.Key c → self.old.editing ≡ false → specs.typing_in self.old.page ≡ None
+              → (eqb c 106 || eqb c 107 || eqb c 100 || eqb c 117) ≡ true → specs.ValuesKept self.old.page self.new.page
+        }
     {
         self.facts();
         let out = self.apply(input);
@@ -854,8 +973,7 @@ impl Browser {
                 if self.editing {
                     self.edit_key(c)
                 } else {
-                    let cmd = command(c);
-                    self.run(cmd)
+                    self.keys(c)
                 }
             }
             Input::Mouse(x, y, c) => {
@@ -951,9 +1069,93 @@ impl Browser {
         match self.page.selected {
             None => Vec::new(),
             Some(k) => {
+                let f = self.page.field_at(k);
+                self.follow_at(k, f)
+            }
+        }
+    }
+
+    fn follow_at(&mut self, k: usize, f: Option<usize>) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.follow_at self.old k f }
+    {
+        match f {
+            None => {
                 let t = self.page.link(k);
                 self.issue(t)
             }
+            Some(j) => self.activate(j),
+        }
+    }
+
+    /// Control `j`'s key and value set to `k` and `v` (`specs.set_value`).
+    fn set_value(&mut self, j: usize, k: &[u8], v: &[u8])
+        ensures { self.new ≡ specs.set_value self.old j k.now v.now }
+    {
+        self.facts();
+        let c = self.columns;
+        let r = self.rows;
+        let page = mem::replace(&mut self.page, Page::fresh(Vec::new(), Vec::new(), c, r));
+        self.page = page.with_field(c, r, j, k, v);
+    }
+
+    /// Enter on control `j`, or a click on it (`specs.activate`).
+    fn activate(&mut self, j: usize) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.activate self.old j }
+    {
+        let (key, value) = self.page.field_of(j);
+        let l = key_letter(key.as_slice());
+        if l == 116 || l == 112 {
+            let nk = retag(key.as_slice(), upper_of(l));
+            self.set_value(j, nk.as_slice(), value.as_slice());
+            return redraw();
+        }
+        let mut out = Vec::new();
+        if l == 115 {
+            out.push(Effect::Submit(j));
+        }
+        out
+    }
+
+    /// A key while typing into control `j` (`specs.type_key`).
+    fn type_key(&mut self, j: usize, c: u8) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.type_key self.old j c }
+    {
+        let (key, value) = self.page.field_of(j);
+        if c == 10 || c == 27 {
+            let nk = retag(key.as_slice(), lower_of(key_letter(key.as_slice())));
+            self.set_value(j, nk.as_slice(), value.as_slice());
+            let mut out = Vec::new();
+            if c == 10 {
+                out.push(Effect::Submit(j));
+            }
+            out.push(Effect::Redraw);
+            return out;
+        }
+        if c == 8 {
+            let n = if value.len() == 0 { 0 } else { value.len() - 1 };
+            let nv = copy(&value[..n]);
+            self.set_value(j, key.as_slice(), nv.as_slice());
+            return redraw();
+        }
+        if c >= 32 && c <= 126 && value.len() < 120 {
+            let mut nv = value;
+            nv.push(c);
+            self.set_value(j, key.as_slice(), nv.as_slice());
+            return redraw();
+        }
+        Vec::new()
+    }
+
+    /// A key while browsing (`specs.keys`).
+    fn keys(&mut self, c: u8) -> Vec<Effect>
+        ensures { (self.new, result) ≡ specs.keys self.old c }
+    {
+        match self.page.typing_in() {
+            None => {
+                let cmd = command(c);
+                self.run(cmd)
+            }
+            Some(j) => self.type_key(j, c),
         }
     }
 
@@ -1016,9 +1218,9 @@ impl Browser {
             None => redraw(),
             Some(k) => {
                 if k < self.page.links.len() {
-                    let t = self.page.link(k);
+                    let f = self.page.field_at(k);
                     self.page.selected = Some(k);
-                    self.issue(t)
+                    self.follow_at(k, f)
                 } else {
                     redraw()
                 }
@@ -1156,6 +1358,31 @@ impl Browser {
         ensures { result ≡ get_or self.now.page.links k [] }
     {
         self.page.link(k)
+    }
+
+    /// Control `j` of the page shown: its key and value (`specs.field_of`, doc's `fields` of the
+    /// page's bytes; empty if it has no control `j`; wave 19).
+    pub fn field(&self, j: usize) -> (Vec<u8>, Vec<u8>)
+        ensures { result ≡ specs.field_of self.now.page j }
+    {
+        self.page.field_of(j)
+    }
+
+    /// Whether link `k` of the page shown is a control (`specs.opt_some (specs.field_at ...)`).
+    pub(crate) fn is_control(&self, k: usize) -> bool
+        ensures { result ≡ specs.opt_some (specs.field_at self.now.page k) }
+    {
+        match self.page.field_at(k) {
+            None => false,
+            Some(_) => true,
+        }
+    }
+
+    /// The control being typed into, if any (`specs.typing_in` of the page shown; wave 19).
+    pub fn typing(&self) -> Option<usize>
+        ensures { result ≡ specs.typing_in self.now.page }
+    {
+        self.page.typing_in()
     }
 
     /// How many links the page shown has.

@@ -239,7 +239,9 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
 
 A `Fetch` holds a cookie jar (`jar`, `system/jar`) and a clock (`clock`, seconds since 1970).
 `Fetch::new` gives an empty jar and clock 0; `Secure::with_cookies(jar, clock)` sets both;
-`Secure::jar()` copies the jar back out.
+`Secure::jar()` copies the jar back out. `Secure::set_jar(jar)` (wave 19, an addition; clause:
+the machine is `record old { jar = jar }`, anchors and time unchanged) replaces the jar of a fetch
+started or not, so that `nav`'s session can give each of its fetches its one jar before each step.
 
 - **The request** (`specs/Machine.antt`): `request f` appends `cookie_part f`, a `Cookie` header
   whose value is `jar`'s `cookie_header f.jar f.host f.path (is_https f.transport) f.clock`, or

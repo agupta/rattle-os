@@ -73,6 +73,31 @@ as in `layout`). Mutation check: a picture block without its Gap line (spec and 
 `layout-pics-gaps`. Tested (`image_blocks`): 3 `Figure` rows for a target listed twice (the first
 entry counts), the other image as before, no sizes giving `layout`'s lines.
 
+## Form controls (wave 19, `forms2`)
+
+`Block::Field(key, value)`, written `?> KEY VALUE` on a line of its own (split like a link line;
+`?> KEY` when the value is empty): a form control of the page where it stands. `?> ` started no
+kind of line before, so the only change to the format is that a paragraph line may not start with
+`?> ` (`Normal`'s `Plain` excludes it; html puts a space in front of such a line, as for the other
+kinds). Laid out by `layout`, a control is **one link**: its text `field_shown KEY VALUE`
+(`specs/Layout.antt`), decoded as UTF-8, as cells with the next link's mark, in the `Body` style,
+wrapped like a link line; its target in `links` is empty. So a browser selects, draws and clicks
+controls exactly as links, in page order with them. `field_shown` by the key's first byte: `t` a
+text field `[VALUE]`, `T` one being edited `[VALUE_]` (the `_` is the caret), `p`/`P` a password
+the same with one `*` per byte, `s` a submit button `<VALUE>`, `c`/`C` a checkbox `[ ]`/`[x]`,
+`r`/`R` a radio button `( )`/`(*)`, `o` a select `{VALUE}`; any other key shows its value.
+
+`specs/Fields.antt`, `src/fields.rt`: `fields(d)` (each Field's key and value, in order),
+`field_link(d, k)` (`Some(j)` if link `k` is the cells of the `j`-th control, `None` if it is a
+link), `set_field(d, i, key, value)` (the document with its `i`-th control replaced), each proved
+equal to its spec. Every earlier theorem keeps its statement; `parse`, `print` (round trip),
+`layout` (`fits`, `blocks`: a control's lines are faithful to its shown text, like a link line's),
+`links`, `layout_pics`, the gaps lemmas gained the new case in their proofs. **Restated**: `Plain`
+(a paragraph line may not start with `?> `), so `Normal` is narrower by exactly the lines that now
+read as controls, and `parse-normal`/`round_trip` keep their statements. Tested (`field_blocks`):
+every kind shown, link numbers and `field_link` across links and controls, the cells' link mark,
+print/read back, `set_field` (and out of range).
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
@@ -109,7 +134,7 @@ for every document `parse` can give.
 
 | Item | What it does |
 |---|---|
-| `enum Block { Heading(Vec<u8>), Subheading(Vec<u8>), Para(Vec<Vec<u8>>), Item(Vec<u8>), Pre(Vec<Vec<u8>>), Link(Vec<u8>, Vec<u8>), Image(Vec<u8>, Vec<u8>) }` | A block; `Link(target, label)`, `Image(target, alt)`. |
+| `enum Block { Heading(Vec<u8>), Subheading(Vec<u8>), Para(Vec<Vec<u8>>), Item(Vec<u8>), Pre(Vec<Vec<u8>>), Link(Vec<u8>, Vec<u8>), Image(Vec<u8>, Vec<u8>), Field(Vec<u8>, Vec<u8>) }` | A block; `Link(target, label)`, `Image(target, alt)`, `Field(key, value)` (wave 19). |
 | `struct Document { blocks: Vec<Block> }` | |
 | `parse(&[u8]) -> Document` | Reads text. |
 | `print(&Document) -> Vec<u8>` | Writes text. |

@@ -14,11 +14,12 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
-from Rattle.browse.types use Input, Key, Mouse, Loaded, Effect, Load, Redraw, Quit, Command, LineDown, LineUp,
+from Rattle.browse.types use Input, Key, Mouse, Loaded, Effect, Load, Redraw, Quit, Submit, Command, LineDown, LineUp,
     PageDown, PageUp, NextLink, PrevLink, Follow, Back, Go, Leave, Ignore
 from Rattle.doc.types use Style, Anchor
 from Rattle.doc.specs.Layout use Line, gap, layout, links, Each
-from Rattle.doc.specs.Format use parse
+from Rattle.doc.specs.Format use parse, print
+from Rattle.doc.specs.Fields use fields, field_link, set_field
 from Rattle.doc.specs.Inline use cell_link
 from Rattle.doc.specs.Scroll use View, scroll_down, scroll_up, scroll_to, set_rows, max_top, link_at, link_of
 from Rattle.doc.specs.Place use block_of, block_start, StartsBlock
@@ -262,9 +263,111 @@ select b (Some k) =
 abbrev pub issue : Browser → List ℕ → Browser × List Effect
 issue b t = (record b { pending = Some t; missing = None }, [ Load t, Redraw ])
 
--- Enter: follows the selected link, if any.
+abbrev pub printable : ℕ → Bool
+printable c = leb 32 c && leb c 126
+
+-- ---- Form controls in the page (wave 19, forms2)
+--
+-- A control is a doc `Field` block of the page's bytes: one link of the page (target empty), so
+-- n and p visit links and controls alike, in page order. Its key's first byte is its kind: `t` a
+-- text field, `p` a password, `s` a submit button (any other only shown); `T` and `P` are a text
+-- field or password being typed into (laid out with a caret `_` after its value). Values live in
+-- the page's bytes, so they stay with the page through scrolling, resizing and the history.
+
+-- The longest value typed into a control.
+abbrev pub max_value : ℕ
+max_value = 120
+
+-- Which control link k of page p is (doc's `field_link`), if it is one.
+abbrev pub field_at : Page → ℕ → Option ℕ
+field_at p k = field_link (parse p.bytes) k
+
+-- Control j's key and value (empty if the page has no control j).
+abbrev pub field_of : Page → ℕ → List ℕ × List ℕ
+field_of p j = get_or (fields (parse p.bytes)) j ([], [])
+
+abbrev pub key_letter : List ℕ → ℕ
+key_letter [] = 0
+key_letter (c ∷ _) = c
+
+-- Key k with first byte l.
+abbrev pub retag : List ℕ → ℕ → List ℕ
+retag [] l = []
+retag (c ∷ r) l = l ∷ r
+
+-- The letter of a text field or password being typed into, and of one not.
+abbrev pub upper_of : ℕ → ℕ
+upper_of l = cond (eqb l 116) 84 (cond (eqb l 112) 80 l)
+
+abbrev pub lower_of : ℕ → ℕ
+lower_of l = cond (eqb l 84) 116 (cond (eqb l 80) 112 l)
+
+abbrev pub typing_key : List ℕ → Bool
+typing_key k = eqb (key_letter k) 84 || eqb (key_letter k) 80
+
+-- The control being typed into: the selected link, if it is a control whose key says so.
+abbrev pub typing_in : Page → Option ℕ
+typing_in p =
+    elim p.selected [
+      None ↦ None
+    | Some k ↦ elim (field_at p k) [ None ↦ None | Some j ↦ cond (typing_key (field_of p j).0) (Some j) None ]
+    ]
+
+-- A selection kept if still a link of ls.
+abbrev pub keep_sel : Option ℕ → List (List ℕ) → Option ℕ
+keep_sel None ls = None
+keep_sel (Some k) ls = cond (ltb k (length ls)) (Some k) None
+
+-- The bytes of page p with control j's key and value k and v (doc's `set_field`, printed).
+abbrev pub field_bytes : Page → ℕ → List ℕ → List ℕ → List ℕ
+field_bytes p j k v = print (set_field (parse p.bytes) j k v)
+
+-- Page p with those bytes, laid out again at c × r as `relaid` lays a page out (its top line in
+-- the block that held it; target and pictures kept; the selection kept if still a link).
+abbrev pub with_field : ℕ → ℕ → Page → ℕ → List ℕ → List ℕ → Page
+with_field c r p j k v =
+    relaid c r (record p { bytes = field_bytes p j k v; selected = keep_sel p.selected (links (parse (field_bytes p j k v))) })
+
+abbrev pub set_value : Browser → ℕ → List ℕ → List ℕ → Browser
+set_value b j k v = record b { page = with_field b.columns b.rows b.page j k v }
+
+-- Enter on control j (or a click on it): a text field or password starts being typed into; a
+-- submit button asks the shell to submit its form with it (`Submit j`); any other does nothing.
+abbrev pub activate : Browser → ℕ → Browser × List Effect
+activate b j =
+    cond (eqb (key_letter (field_of b.page j).0) 116 || eqb (key_letter (field_of b.page j).0) 112)
+      (set_value b j (retag (field_of b.page j).0 (upper_of (key_letter (field_of b.page j).0))) (field_of b.page j).1, [ Redraw ])
+      (cond (eqb (key_letter (field_of b.page j).0) 115) (b, [ Submit j ]) (b, []))
+
+-- The keys while typing into control j: printable bytes are added to its value (up to 120),
+-- Backspace takes the last one off, Escape stops typing, Enter stops typing and asks the shell
+-- to submit the control's form (`Submit j`, no button pressed).
+abbrev pub type_key : Browser → ℕ → ℕ → Browser × List Effect
+type_key b j c =
+    cond (eqb c 10)
+      (set_value b j (retag (field_of b.page j).0 (lower_of (key_letter (field_of b.page j).0))) (field_of b.page j).1, [ Submit j, Redraw ])
+    (cond (eqb c 27)
+      (set_value b j (retag (field_of b.page j).0 (lower_of (key_letter (field_of b.page j).0))) (field_of b.page j).1, [ Redraw ])
+    (cond (eqb c 8)
+      (set_value b j (field_of b.page j).0 (take (length (field_of b.page j).1 - 1) (field_of b.page j).1), [ Redraw ])
+    (cond (printable c && ltb (length (field_of b.page j).1) max_value)
+      (set_value b j (field_of b.page j).0 ((field_of b.page j).1 ++ [ c ]), [ Redraw ])
+      (b, []))))
+
+-- Enter: follows the selected link, if any; on a control, activates it (wave 19).
+abbrev pub opt_some : Option ℕ → Bool
+opt_some None = false
+opt_some (Some _) = true
+
+abbrev pub opt_val : Option ℕ → ℕ
+opt_val None = 0
+opt_val (Some j) = j
+
+abbrev pub follow_at : Browser → ℕ → Option ℕ → Browser × List Effect
+follow_at b k o = cond (opt_some o) (activate b (opt_val o)) (issue b (get_or b.page.links k []))
+
 abbrev pub follow : Browser → Browser × List Effect
-follow b = elim b.page.selected [ None ↦ (b, []) | Some k ↦ issue b (get_or b.page.links k []) ]
+follow b = elim b.page.selected [ None ↦ (b, []) | Some k ↦ follow_at b k (field_at b.page k) ]
 
 abbrev pub blank : Page
 blank = record { target = []; bytes = []; columns = 0; view = record { lines = []; top = 0; rows = 0 }; links = [];
@@ -311,8 +414,6 @@ run b Ignore = (b, [])
 
 -- The keys while editing the address line: printable bytes are added (up to 120), Backspace takes
 -- the last one off, Enter asks for the address; Backspace or Enter on an empty line stops editing.
-abbrev pub printable : ℕ → Bool
-printable c = leb 32 c && leb c 126
 
 abbrev pub edit_key : Browser → ℕ → Browser × List Effect
 edit_key b c =
@@ -334,7 +435,7 @@ abbrev pub on_hit : Browser → Option ℕ → Browser × List Effect
 on_hit b None = (b, [ Redraw ])
 on_hit b (Some k) =
     cond (ltb k (length b.page.links))
-      (issue (record b { page = record b.page { selected = Some k } }) (get_or b.page.links k []))
+      (follow_at (record b { page = record b.page { selected = Some k } }) k (field_at b.page k))
       (b, [ Redraw ])
 
 abbrev pub click : Browser → Browser × List Effect
@@ -360,8 +461,12 @@ loaded b t r = elim b.pending [ None ↦ (b, []) | Some q ↦ cond (same q t) (a
 
 -- One input: a key byte, the pointer at (x, y) with a click (a press of the left button) or not,
 -- or the answer to a load.
+-- A key while browsing: typed into the control being typed into, if any (wave 19), else a command.
+abbrev pub keys : Browser → ℕ → Browser × List Effect
+keys b c = cond (opt_some (typing_in b.page)) (type_key b (opt_val (typing_in b.page)) c) (run b (command c))
+
 abbrev pub step : Browser → Input → Browser × List Effect
-step b (Key c) = cond b.editing (edit_key b c) (run b (command c))
+step b (Key c) = cond b.editing (edit_key b c) (keys b c)
 step b (Mouse x y c) = cond c (click (point b x y)) (point b x y, [ Redraw ])
 step b (Loaded t r) = loaded b t r
 
@@ -381,6 +486,7 @@ loads [] = []
 loads (Load t ∷ rest) = t ∷ loads rest
 loads (Redraw ∷ rest) = loads rest
 loads (Quit ∷ rest) = loads rest
+loads (Submit _ ∷ rest) = loads rest
 
 -- Target t is a link of page p: the target of one of its links (an inline link or a link line;
 -- the page's links are doc's `links` of its bytes, the `Page` type's invariant).
@@ -419,6 +525,11 @@ TopKept p q =
     × (eqb p.columns q.columns ≡ false
       → ((block_of q.view.lines q.view.top ≡ block_of p.view.lines p.view.top) × StartsBlock q.view.lines q.view.top)
         ⊎ ((q.view.top ≡ max_top q.view) × (block_of q.view.lines q.view.top ≤ block_of p.view.lines p.view.top)))
+
+-- Of the values of the page's controls (wave 19): the same bytes, so the same controls with the
+-- same keys and values.
+abbrev pub ValuesKept : Page → Page → Type 0
+ValuesKept p q = (q.bytes ≡ p.bytes) × (fields (parse q.bytes) ≡ fields (parse p.bytes))
 
 -- Of the selection: it is the same link (links are numbered in the bytes, whatever the columns).
 abbrev pub SelKept : Page → Page → Type 0

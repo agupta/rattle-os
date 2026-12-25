@@ -326,6 +326,31 @@ bytes` under `shown`; and the invariants), `Browser::cancel`, `Browser::pending`
 - **Taking the jar back**: after each step of the page's or the image's fetch, the session's jar
   becomes that fetch's jar (`Secure::jar`). So cookies set by a response, a redirect included,
   reach the next fetch.
+- **One jar for both fetches (wave 19, `specs.JarShared`, `specs.Merged`)**: after each step of
+  one fetch, the *other* fetch under way is given a copy of the session's new jar
+  (`Secure::set_jar`, an addition to `fetch`; `share_image`, `share_load`). So every fetch under
+  way always holds the session's jar, and each step starts from it: a cookie set on the image's
+  fetch is no longer lost when the page's fetch steps next, or the other way round. Clauses:
+  - `fetch_step` and `image_step`, **`shared`**: `JarShared self.new.jar self.new.load
+    self.new.image`: the page's fetch and the image's fetch (each if under way) hold exactly the
+    session's jar (`HeldBy j l`: `(machine l).jar ≡ j`).
+  - `fetch_step`, **`merged`**: `Merged self.old.load ev self.old.jar self.new.jar`: with no load
+    the jar is unchanged; on a plain step the new jar is `(settled (react (machine l) ev)).jar`,
+    the jar of the machine after the step, into which `fetch`'s `conclude_with` puts every
+    response's Set-Cookie headers (`jar_take`, redirects included). `image_step`, **`merged`**:
+    the same for the image's fetch (`self.old.image`).
+  - `begin`, `submit`, `cancel`, `resize`, `image_next`, `images_begin`, `images_stop`,
+    **`shared`**: `JarShared` before implies `JarShared` after (a fetch they start gets a copy of
+    the session's jar, and they change neither the jar nor the other fetch).
+  Together: from `Session::new` (no fetch: `JarShared` holds) through these methods, the machine
+  a step starts from holds the session's jar, so by `merged` the session's jar after the step is
+  the session's jar before it with the step's Set-Cookie headers applied. `input` (which calls
+  `begin`), `begin_wait` and `store_arrived` carry no `shared` clause (they start a fetch with a
+  copy of the jar, as `begin`, or none; not stated). On a TLS step `merged` says nothing (as for
+  the other clauses, `Secure` describes no TLS step of its machine), but `shared` still holds.
+  Mutation checks (built, failing, restored): `fetch_step` not sharing the jar with the image's
+  fetch (`shared` fails); `image_step` not taking the jar back from its fetch (`merged`/`held`
+  of `image_step_in` fail).
 - **`clock_of t`** reads t as YYYYMMDDHHMMSS and gives seconds since 1970, through wire's
   `civil_seconds`. It is 0 if a field is out of range. Proved `≡` the spec `clock_of`.
 - **Restated: `Started` and `Posted`**. Both gain the jar j:
@@ -374,7 +399,8 @@ button) and the programs' routing, by `tests/forms.py` (GET typed, GET by button
 by button, an https page's form to http refused) and `src/tests.rt` (`form_submissions`). The
 dumps `build/forms-{a,b,c}.ppm` are not compared with a model.
 
-Not established: that the values a submission sends are the ones the panel showed is by
+Not established (wave 17; wave 19 adds the in-page path, above, whose values are proved to be
+those shown): that the values a submission sends are the ones the panel showed is by
 construction (`request` passes the panel's values to `submission`), not a clause; the panel
 replaces the brief's "n/p selection inside the page": fields are listed in a panel, not drawn in
 the page's text (html's document has no field blocks, so a field's label text is in the page and
@@ -382,6 +408,46 @@ its box only in the panel). Not supported: `multipart/form-data`, `enctype`, che
 selects, files, a textarea's text content (its initial value is its `value` attribute), the
 button's own label text (a `<button>` shows its value), `formaction`, character sets other than
 the page's bytes.
+
+### Forms in the page (wave 19, forms2: `specs/Form.antt`, `lemmas/Shown.antt`, `src/form.rt`)
+
+The browser shows a page's controls in the page (html's field blocks, keys `l` + four-digit
+control number) and asks for a submission with `browse::Effect::Submit(j)` (Enter in a text field
+or on a submit button). `Session::input`/`input_wait` hand it to `Session::submit_field(j)`:
+`form::field_submission(page address, page_forms(), doc::fields of the bytes shown, key of control
+j)`; the request goes to `Session::submit` (so `Posted`, `pending`, the jar as for the panel), and
+`Outcome::submitted` (new field) carries a copy of the request, or the refusal, for the program's
+log.
+
+`field_submission page fms fs k` (spec): `key_num k` (the key's bytes 1-4 as digits) is the
+control number; `form_at fms n` walks the forms (control numbers form after form, as html's
+`controls (forms_of …)` counts them) to the form holding it and its place `r` there; the values
+are `vals_go`: for field `i` of that form, the value of the first field block whose number is
+`n - r + i` (`shown_of`), else the field's own value; the button pressed is `r` if the key's
+letter is `s`, else none. Then wave 17's `submission` (unchanged, so all its clauses apply: GET/
+POST, `NotWeb`, `Insecure`, `form_data`: checked boxes/hidden/... as before).
+
+Proved: `field_submission`, `value` (code = spec) and **`shown`**: `ShownSub page fms fs k res`:
+the result is `submission page fm vs p` for the form `fm` that `form_at` finds, `length vs ≡ length
+fm.fields`, and for every field `i` of the form shown in the page (`shown_of fs (n + i) r ≡ Some
+w`), `get_or vs i [] ≡ w`: **the value submitted for it is the value shown**. Lemmas `vals-len`,
+`vals-get`, `field-sub-shown`. With html's `fields` clause (a field block numbered `m` is the
+`m`-th control of `forms_of`, its value that control's at load) and browse's (only typing changes
+a value, in the bytes shown), this is "submitted = shown" from the page's HTML to the request.
+Mutation check: `vals_go` taking the field's own value even when one is shown: `vals-get` fails.
+
+The wave-17 statements are kept as they were (`submission`, `form_data`, `Posted`): the in-page
+path calls them unchanged, so for forms of text, hidden and submit controls only, the request is
+the wave-17 one with the values shown.
+
+Kept: the `f` panel (`formview`), as before (a second way to fill and submit a form).
+
+Tested: `src/tests.rt` `field_submissions` (two forms, a hidden field never shown, Enter in a
+text field, a button, a control of no form); `tests/forms.py` on the network.
+
+Not established: that `page_forms()` are the forms of the bytes shown (nav keeps the last
+response's forms; a page brought back by `b` has none, so its controls do not submit); checkboxes,
+radios, selects (html shows checkboxes/radios as controls only shown, with no state).
 
 ### Mutation checks
 
@@ -475,17 +541,15 @@ bug would be caught.
   3. The redirect's GET carries exactly `Cookie: sid=abc123; par=1`, and so does `/secret` opened
      again later. The Secure cookie never goes over http, and `Domain=other.test` is refused.
   4. All five requests are checked byte for byte.
-- **The jar taken back after each step** is code only. No clause states it.
+- **The jar taken back after each step** is stated since wave 19 (`merged`, `shared`).
 
 ## What is not established
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an
   answer is shown under the resolved address is proved. Which error page goes with which `Error`
   is tested by `tests/web.py` (no such host, connection refused).
-- **Cookies when two fetches run at once** (wave 18): the page's and an image's fetch each start
-  from a copy, and the session keeps whichever was stepped last. A cookie set by one can be
-  lost if the other steps after it. A load that is given up (a new `begin`) gives back its jar
-  only up to its last step. Nothing is written to disk.
+- **Cookies when two fetches run at once**: fixed in wave 19 (`JarShared`, above): both fetches
+  hold the session's one jar between steps. Nothing is written to disk.
 - **Following an HTML page's links leaves them as they are.** `html`'s targets are resolved
   against the page's address, so they have a scheme, and `resolve`'s `absolute` clause then
   gives them back unchanged, without their fragment. That they have a scheme in nav's sense

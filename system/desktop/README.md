@@ -309,5 +309,11 @@ A browser window's `f` opens nav's forms panel (`nav::formview`) over the lower 
 window, as in `browse/web`; the worker routes the window's keys to it while it is open, and a
 submission becomes the window's load (`nav::Session::submit`), started by `start_next` like any
 other. Proved: safe only (no panics, the tab index checked after each call that may change the
-tabs). Not tested on QEMU here: `tests/desktop.py` does not open a form; `tests/forms.py` drives
-`browse/web` only.
+tabs). The panel is not tested on QEMU here (`tests/forms.py` drives it in `browse/web`).
+
+Wave 19 (forms2): a page's controls are in the page (browse README, "Form controls in the page");
+Enter in a text field or on a submit button submits through `nav::Session::input_wait`
+(`Effect::Submit`), logged `desktop: web N: submit METHOD URL` (or `form refused`); `f` while
+typing into a control is typed, not the panel; Esc with nothing loading stops typing. Tested by
+`tests/desktop.py` (third boot: a text field typed into and submitted, two dumps compared with the
+model).

@@ -14,12 +14,16 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr, Builder, Ctx
-from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Image
-from Rattle.doc.specs.Format use starts, fence, heading_mark, subheading_mark, item_mark, link_mark, image_mark
+from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Image, Field
+from Rattle.doc.specs.Format use starts, fence, heading_mark, subheading_mark, item_mark, link_mark, image_mark, field_mark
 from Rattle.html.specs.Bytes use is_ws, same, all, is_digit
 from Rattle.html.specs.Entity use dec_value, CAP
 from Rattle.html.specs.Ascii use ascii
 from Rattle.html.specs.Url use link_target
+pub from Rattle.html.specs.Attrs use find_attr
+from Rattle.html.types use FieldKind, TextField, HiddenField, SubmitField, ShownField, Form
+from Rattle.html.types use Field as HField
+from Rattle.html.specs.Forms use f_form, f_input, f_type, f_value, f_password, is_control, field_kind, lows, attr_or, forms_of
 from Rattle.doc.specs.Inline use inline
 from Rattle.doc.specs.Layout use para_bytes, Each
 
@@ -238,10 +242,10 @@ collapse t = unwords (hwords t)
 -- ---- Blocks
 --
 -- A paragraph line that would start like another kind of doc line ("```", "# ", "## ", "- ",
--- "=> ", and since wave 14 "!> ") gets a space in front, which keeps its words and makes it read back as paragraph text.
+-- "=> ", since wave 14 "!> ", since wave 19 "?> ") gets a space in front, which keeps its words and makes it read back as paragraph text.
 abbrev pub bad_start : List ℕ → Bool
 bad_start l = starts fence l || starts heading_mark l || starts subheading_mark l || starts item_mark l || starts link_mark l
-    || starts image_mark l
+    || starts image_mark l || starts field_mark l
 
 abbrev pub guard : List ℕ → List ℕ
 guard l = cond (bad_start l) (32 ∷ l) l
@@ -553,10 +557,6 @@ abbrev pub ink : List ℕ → Bool
 ink [] = false
 ink (b ∷ r) = not (is_ws (b % 256)) || ink r
 
--- The value of the first attribute named n.
-abbrev pub find_attr : List ℕ → List Attr → Option (List ℕ)
-find_attr n [] = None
-find_attr n (a ∷ rest) = cond (same a.name n) (Some a.value) (find_attr n rest)
 
 -- An ol's first number: its `start` attribute if that is one or more digits (the value stops
 -- growing at 1114112), else 1.
@@ -727,12 +727,82 @@ end_tok p n =
 abbrev pub text_tok : Builder × Ctx → List ℕ → Builder × Ctx
 text_tok p t = cond (ltb 0 p.1.hide) p (say p t)
 
-abbrev pub tok_step : Builder × Ctx → Token → Builder × Ctx
-tok_step p (Start n attrs) = start_tok p n attrs
-tok_step p (End n) = end_tok p n
-tok_step p (Text t) = text_tok p t
-tok_step p (Comment _) = p
-tok_step p (Doctype _) = p
+abbrev pub tok_step0 : Builder × Ctx → Token → Builder × Ctx
+tok_step0 p (Start n attrs) = start_tok p n attrs
+tok_step0 p (End n) = end_tok p n
+tok_step0 p (Text t) = text_tok p t
+tok_step0 p (Comment _) = p
+tok_step0 p (Doctype _) = p
+
+-- ---- Form controls in the document (wave 19)
+--
+-- Beside the builder, what the forms reader (`forms_of`'s `fstep`) knows of the page so far:
+-- whether a form is open, and how many controls the page's forms have so far.
+abbrev pub fc0 : Bool × ℕ
+fc0 = (false, 0)
+
+abbrev pub fc_step : Bool × ℕ → Token → Bool × ℕ
+fc_step f (Start n attrs) = cond (same n f_form) (true, f.1) (cond (is_control n && f.0) (f.0, f.1 + 1) f)
+fc_step f (End n) = cond (same n f_form) (false, f.1) f
+fc_step f (Text _) = f
+fc_step f (Comment _) = f
+fc_step f (Doctype _) = f
+
+abbrev pub is_password : List ℕ → List Attr → Bool
+is_password n attrs = same n f_input && same (lows (attr_or f_type attrs)) f_password
+
+-- A control's key: a letter for its kind (doc's `field_shown` reads it: `t` a text field, `p` a
+-- password, `s` a submit button, `v` a control only shown; `h`, hidden, is never shown), then
+-- its number among the page's controls (form after form), in four decimal digits.
+abbrev pub letter_of : FieldKind → Bool → ℕ
+letter_of TextField pw = cond pw 112 116
+letter_of HiddenField pw = 104
+letter_of SubmitField pw = 115
+letter_of ShownField pw = 118
+
+abbrev pub kind_letter : List ℕ → List Attr → ℕ
+kind_letter n attrs = letter_of (field_kind n attrs) (is_password n attrs)
+
+abbrev pub num4 : ℕ → List ℕ
+num4 n = [ 48 + n / 1000 % 10, 48 + n / 100 % 10, 48 + n / 10 % 10, 48 + n % 10 ]
+
+abbrev pub field_key : List ℕ → List Attr → ℕ → List ℕ
+field_key n attrs k = kind_letter n attrs ∷ num4 k
+
+-- A value on one line: each line feed a space.
+abbrev pub oneline : List ℕ → List ℕ
+oneline [] = []
+oneline (b ∷ r) = cond (eqb b 10) 32 b ∷ oneline r
+
+-- Whether a control gets a Field block: a form is open, it is not hidden, and it is among the
+-- page's first 10000 controls.
+abbrev pub has_field : Bool × ℕ → List ℕ → List Attr → Bool
+has_field f n attrs = f.0 && ltb f.1 10000 && not (eqb (kind_letter n attrs) 104)
+
+-- A control start tag (input, textarea, button), text not hidden: if text is shown, a new block
+-- and then, if it has one, its Field block (its key, and its `value` attribute on one line).
+abbrev pub control_blk : Builder × Ctx → Bool × ℕ → List ℕ → List Attr → Builder × Ctx
+control_blk p f n attrs = cond (has_field f n attrs)
+    (record (block p).0 { blocks = (block p).0.blocks ++ [ Field (field_key n attrs f.1) (oneline (attr_or f_value attrs)) ] }, (block p).1)
+    (block p)
+
+abbrev pub control_start : Builder × Ctx → Bool × ℕ → List ℕ → List Attr → Builder × Ctx
+control_start p f n attrs = cond (shown p.0) (control_blk p f n attrs) p
+
+abbrev pub ctl_tag : Builder × Ctx → List ℕ → Bool
+ctl_tag p n = is_control n && not (ltb 0 p.1.hide)
+
+abbrev pub step_f : Builder × Ctx → Bool × ℕ → Token → Builder × Ctx
+step_f p f (Start n attrs) = cond (ctl_tag p n) (control_start p f n attrs) (tok_step0 p (Start n attrs))
+step_f p f (End n) = tok_step0 p (End n)
+step_f p f (Text t) = tok_step0 p (Text t)
+step_f p f (Comment c) = tok_step0 p (Comment c)
+step_f p f (Doctype c) = tok_step0 p (Doctype c)
+
+-- A token: the builder's step (a control start tag as above, any other as before wave 19), and
+-- the forms reader's.
+abbrev pub tok_step : (Builder × Ctx) × (Bool × ℕ) → Token → (Builder × Ctx) × (Bool × ℕ)
+tok_step q t = (step_f q.0 q.1 t, fc_step q.1 t)
 
 -- ---- The page's title (wave 13, part 4): the text of its first `title` element, white space
 -- collapsed; empty if it has none. The state: 0 before it, 1 inside it, 2 after it; its text.
@@ -748,7 +818,7 @@ title_of toks = collapse (foldl ti_step (0, []) toks).1
 
 -- The document of the tokens of a page at `base`.
 abbrev pub to_document : List ℕ → List Token → List Block
-to_document base toks = (flush (close_link (foldl tok_step (bstart base, ctx0) toks).0)).blocks
+to_document base toks = (flush (close_link (foldl tok_step ((bstart base, ctx0), fc0) toks).0.0)).blocks
 
 -- ---- What is proved about the document
 --
@@ -859,20 +929,29 @@ abbrev pub vold : VS → Token → VS
 vold v t = record v { head = (vis_step ((v.head, v.title), v.out) t).0.0; title = (vis_step ((v.head, v.title), v.out) t).0.1;
     out = (vis_step ((v.head, v.title), v.out) t).1 }
 
-abbrev pub vstep : VS → Token → VS
-vstep v (Start n attrs) =
+abbrev pub vstep0 : VS → Token → VS
+vstep0 v (Start n attrs) =
     cond (is_hider n) (vwith v (hide_in v.ctx))
     (cond (ltb 0 v.ctx.hide) v
     (cond (is_new_start n) (vnew_start v n attrs)
     (vwith (vold v (Start n attrs)) (after_old n v.ctx))))
-vstep v (End n) =
+vstep0 v (End n) =
     cond (is_hider n) (vwith v (hide_out v.ctx))
     (cond (ltb 0 v.ctx.hide) v
     (cond (is_new_end n) (vnew_end v n)
     (vwith (vold v (End n)) (after_old n v.ctx))))
-vstep v (Text t) = cond (ltb 0 v.ctx.hide) v (vtext v t)
-vstep v (Comment _) = v
-vstep v (Doctype _) = v
+vstep0 v (Text t) = cond (ltb 0 v.ctx.hide) v (vtext v t)
+vstep0 v (Comment _) = v
+vstep0 v (Doctype _) = v
+
+-- Wave 19: a control start tag where text is not hidden is a block boundary where text is shown
+-- (its Field block, if any, has no words: `block_words`); any other token as before.
+abbrev pub vstep : VS → Token → VS
+vstep v (Start n attrs) = cond (is_control n && not (ltb 0 v.ctx.hide)) (cond (vshown v) (vblock v) v) (vstep0 v (Start n attrs))
+vstep v (End n) = vstep0 v (End n)
+vstep v (Text t) = vstep0 v (Text t)
+vstep v (Comment c) = vstep0 v (Comment c)
+vstep v (Doctype c) = vstep0 v (Doctype c)
 
 abbrev pub visible : List Token → List ℕ
 visible toks = (foldl vstep vs0 toks).out
@@ -889,6 +968,7 @@ block_words (Item t) = hwords (inline [] t).raw
 block_words (Pre ls) = lines_words ls
 block_words (Link _ _) = []
 block_words (Image _ x) = hwords x
+block_words (Field _ _) = []
 
 abbrev pub doc_words : List Block → List (List ℕ)
 doc_words [] = []
@@ -920,6 +1000,32 @@ abbrev pub SrcIn : List ℕ → List Token → Type 0
 SrcIn h [] = ⊥
 SrcIn h (t ∷ rest) = ASrc h t ⊎ SrcIn h rest
 
+-- ---- Where a control comes from (wave 19)
+
+-- All the controls of the forms, form after form.
+abbrev pub controls : List Form → List HField
+controls [] = []
+controls (fm ∷ rest) = fm.fields ++ controls rest
+
+abbrev pub nth_ctl : List HField → ℕ → Option HField
+nth_ctl [] k = None
+nth_ctl (c ∷ r) zero = Some c
+nth_ctl (c ∷ r) (suc k) = nth_ctl r k
+
+abbrev pub LetterOk : ℕ → FieldKind → Type 0
+LetterOk l TextField = (l ≡ 116) ⊎ (l ≡ 112)
+LetterOk l HiddenField = ⊥
+LetterOk l SubmitField = l ≡ 115
+LetterOk l ShownField = l ≡ 118
+
+-- A Field block's key k and value v come from a control of the page: k is a letter for its kind
+-- and a number n < 10000 in four digits; the n-th control of the page's forms (`forms_of`, form
+-- after form, counted from 0) is c; and v is c's `value` attribute bytes on one line.
+abbrev pub FieldFrom : List ℕ → List Token → List ℕ → List ℕ → Type 0
+FieldFrom base toks k v = (n : ℕ) × (c : HField) × (n < 10000) × (nth_ctl (controls (forms_of base toks)) n ≡ Some c)
+    × ((l : ℕ) × (k ≡ l ∷ num4 n) × LetterOk l c.kind) × (v ≡ oneline c.value)
+
+
 -- (Since wave 14 an image block's target is likewise `link_target base h` for the `src` h of
 -- an <img> start tag of the page.)
 abbrev pub LinkFrom : List ℕ → List Token → Block → Type 0
@@ -930,6 +1036,7 @@ LinkFrom base toks (Para _) = ⊤
 LinkFrom base toks (Item _) = ⊤
 LinkFrom base toks (Pre _) = ⊤
 LinkFrom base toks (Image t _) = (h : List ℕ) × SrcIn h toks × (t ≡ link_target base h)
+LinkFrom base toks (Field k v) = FieldFrom base toks k v
 
 -- 4. Every link of the document, in a text block's mark-up (a span) or a link block (doc's
 --    `links`: the targets of the links in the order doc numbers them), is `link_target base h`
@@ -938,6 +1045,16 @@ LinkFrom base toks (Image t _) = (h : List ℕ) × SrcIn h toks × (t ≡ link_t
 
 abbrev pub HrefOf : List ℕ → List Token → List ℕ → Type 0
 HrefOf base toks t = (h : List ℕ) × HrefIn h toks × (t ≡ link_target base h)
+
+-- A control of the document (doc's `fields`: key and value) comes from a control of the page.
+abbrev pub FieldPair : List ℕ → List Token → List ℕ × List ℕ → Type 0
+FieldPair base toks kv = FieldFrom base toks kv.0 kv.1
+
+-- A stop of the document (wave 19): a link's target, which is an href of the page, or a
+-- control's, which is empty.
+abbrev pub StopOf : List ℕ → List Token → List ℕ → Type 0
+StopOf base toks t = HrefOf base toks t ⊎ (t ≡ [])
+
 
 -- 6. (wave 14) Every image of the document (doc's `images`) is the `src` of an <img> start tag of
 --    the page, resolved against the base.
@@ -974,6 +1091,7 @@ block_spans (Item t) = (inline [] t).links
 block_spans (Pre _) = []
 block_spans (Link _ _) = []
 block_spans (Image _ _) = []
+block_spans (Field _ _) = []
 
 abbrev pub span_links : List Block → List (List ℕ)
 span_links [] = []

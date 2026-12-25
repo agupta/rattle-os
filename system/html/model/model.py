@@ -106,6 +106,7 @@ def pre_lines(buf):
 CAP = 1114112
 RULE = "\u2500".encode() * 12
 DD_MARK = "\u00a0".encode() * 4 + b" "
+CONTROLS = {"input", "textarea", "button"}
 NEW_START = {"hr", "blockquote", "ul", "ol", "li", "dt", "dd", "tr", "img", "td", "th"}
 NEW_END = {"blockquote", "ul", "ol", "tr", "dt", "td", "th"}
 
@@ -148,6 +149,8 @@ class Model(HTMLParser):
         self.head = self.title = self.in_a = False
         self.target, self.label = b"", b""
         self.cdata = False
+        # Form controls (wave 19): whether a form is open, and how many controls the page's forms have so far.
+        self.inform, self.nctl = False, 0
         # Styles asked for by the tags, and those the marks written in this block have on.
         self.want = {"*": False, "_": False, "`": False}
         self.have = {"*": False, "_": False, "`": False}
@@ -232,6 +235,14 @@ class Model(HTMLParser):
         return m
 
     def handle_starttag(self, tag, attrs):
+        inform, nctl = self.inform, self.nctl
+        if tag == "form":
+            self.inform = True
+        elif tag in CONTROLS and self.inform:
+            self.nctl += 1
+        if tag in CONTROLS and not self.hide and not self.cdata:
+            self.control(tag, attrs, inform, nctl)
+            return
         if tag in ("script", "style"):
             self.cdata = True
             return
@@ -335,7 +346,33 @@ class Model(HTMLParser):
                     self.have[k] = False
                 self.want[k] = on
 
+    def control(self, tag, attrs, inform, nctl):
+        # A control: a block boundary, then (in a form, not hidden, among the first 10000) a field
+        # block: its kind letter and number, and its value on one line.
+        if self.head and not self.title:
+            return
+        self.block()
+        def first(name):
+            vs = [v for (k, v) in attrs if k == name]
+            return (vs[0] or "").encode("utf-8", "surrogateescape") if vs else b""
+        t = first("type").lower()
+        if tag == "input":
+            if t in (b"", b"text", b"search", b"password"):
+                letter = b"p" if t == b"password" else b"t"
+            elif t == b"hidden":
+                letter = b"h"
+            else:
+                letter = b"s" if t == b"submit" else b"v"
+        elif tag == "button":
+            letter = b"s" if t in (b"", b"submit") else b"v"
+        else:
+            letter = b"t"
+        if inform and nctl < 10000 and letter != b"h":
+            self.blocks.append(("field", letter + b"%04d" % nctl, first("value").replace(b"\n", b" ")))
+
     def handle_endtag(self, tag):
+        if tag == "form":
+            self.inform = False
         if tag in ("script", "style"):
             self.cdata = False
             return
@@ -437,6 +474,8 @@ def render(blocks):
             out += b"".join(l + b"\n" for l in b[1]) + b"\n"
         elif b[0] == "pre":
             out += b"```\n" + b"".join(l + b"\n" for l in b[1]) + b"```\n\n"
+        elif b[0] == "field":
+            out += b"?> " + b[1] + (b" " + b[2] if b[2] else b"") + b"\n\n"
         elif b[0] == "img":
             out += b"!> " + b[1] + (b" " + b[2] if b[2] else b"") + b"\n\n"
         else:

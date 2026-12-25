@@ -83,6 +83,10 @@ def parse(text):
             end_para()
             target, _, alt = line[3:].partition(b" ")
             blocks.append(("image", target, alt))
+        elif line.startswith(b"?> "):   # wave 19: a form control, its key and value split the same way
+            end_para()
+            key, _, value = line[3:].partition(b" ")
+            blocks.append(("field", key, value))
         elif line == b"":
             end_para()
         else:
@@ -203,6 +207,32 @@ def wrap(ws, w):
     return out
 
 
+def field_shown(k, v):
+    """A control's text (doc's `field_shown`, README "Form controls"): by its key's first byte."""
+    l = k[:1]
+    if l == b"t":
+        return b"[" + v + b"]"
+    if l == b"T":
+        return b"[" + v + b"_]"
+    if l == b"p":
+        return b"[" + b"*" * len(v) + b"]"
+    if l == b"P":
+        return b"[" + b"*" * len(v) + b"_]"
+    if l == b"s":
+        return b"<" + v + b">"
+    if l == b"c":
+        return b"[ ]"
+    if l == b"C":
+        return b"[x]"
+    if l == b"r":
+        return b"( )"
+    if l == b"R":
+        return b"(*)"
+    if l == b"o":
+        return b"{" + v + b"}"
+    return v
+
+
 def plain(text):
     return [(ch, 0) for ch in text]
 
@@ -239,6 +269,10 @@ def layout(blocks, columns, links=None, sizes=None):
             links.append(b[1])
             cells = [(ch, 8 * len(links)) for ch in chars(b[2] or b[1])]
             lines += [line("anchor", "", t, b[1]) for t in wrap(words(cells), w)]
+        elif kind == "field":   # wave 19: one link, target empty, its text `field_shown`
+            links.append(b"")
+            cells = [(ch, 8 * len(links)) for ch in chars(field_shown(b[1], b[2]))]
+            lines += [line("body", "", t) for t in wrap(words(cells), w)]
         elif kind == "image":
             if b[1] in sizes:
                 lines += [("figure", "", "", b[1], [])] * sizes[b[1]]

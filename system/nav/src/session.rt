@@ -4,6 +4,7 @@
 
 use crate::{pages, Kind, Loading, Progress, Session, StoreWait, Submission};
 use crate::render::{content_type, forms_for, shown_for, title_for};
+use crate::form::field_submission;
 use crate::resolve::{classify, resolve};
 use browse::{Browser, Effect, Input};
 use fetch::{Event, Params, Secure, Status};
@@ -27,6 +28,9 @@ pub struct Outcome {
     /// Wave 16 (`input_wait` only): a `store:` load now waits for the object with this hash; the
     /// caller reads it and gives it to `store_arrived`.
     pub fetch: Option<[u8; 32]>,
+    /// Wave 19: a form submitted from the page's controls (`Effect::Submit`): the request (a
+    /// copy; it is under way as the session's load) or why it was refused.
+    pub submitted: Option<Result<Submission, crate::SubmitError>>,
 }
 
 impl Session {
@@ -71,6 +75,7 @@ impl Session {
         }
         ensures params { self.new.params ≡ self.old.params }
         ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
+        ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
     {
         let dropped = mem::replace(&mut self.load, None);
         let url = resolve(self.browser.target(), asked.as_slice());
@@ -107,6 +112,7 @@ impl Session {
         ensures started { specs.Started self.new.load asked url self.old.params self.old.anchors self.old.now self.old.jar }
         ensures params { self.new.params ≡ self.old.params }
         ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) }
     {
         let entropy = mem::replace(&mut self.entropy, Vec::new());
         let anchors = copy_all(self.anchors.as_slice());
@@ -127,6 +133,7 @@ impl Session {
             (self.new.load ≡ self.old.load) × (self.new.params ≡ self.old.params)
               × (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now)
         }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) }
     {
         let depth = self.browser.depth();
         let _ = self.browser.arrive(asked, url, bytes);
@@ -151,7 +158,7 @@ impl Session {
             }
             gone -= 1;
         }
-        let mut out = Outcome { redraw: false, quit: false, dropped: None, fetch: None };
+        let mut out = Outcome { redraw: false, quit: false, dropped: None, fetch: None, submitted: None };
         for e in effects {
             match e {
                 Effect::Load(t) => {
@@ -164,6 +171,15 @@ impl Session {
                 }
                 Effect::Redraw => out.redraw = true,
                 Effect::Quit => out.quit = true,
+                Effect::Submit(j) => {
+                    let (dropped, what) = self.submit_field(j);
+                    match dropped {
+                        Some(l) => out.dropped = Some(l),
+                        None => {}
+                    }
+                    out.submitted = what;
+                    out.redraw = true;
+                }
             }
         }
         out
@@ -262,7 +278,7 @@ impl Session {
             }
             gone -= 1;
         }
-        let mut out = Outcome { redraw: false, quit: false, dropped: None, fetch: None };
+        let mut out = Outcome { redraw: false, quit: false, dropped: None, fetch: None, submitted: None };
         for e in effects {
             match e {
                 Effect::Load(t) => {
@@ -279,6 +295,15 @@ impl Session {
                 }
                 Effect::Redraw => out.redraw = true,
                 Effect::Quit => out.quit = true,
+                Effect::Submit(j) => {
+                    let (dropped, what) = self.submit_field(j);
+                    match dropped {
+                        Some(l) => out.dropped = Some(l),
+                        None => {}
+                    }
+                    out.submitted = what;
+                    out.redraw = true;
+                }
             }
         }
         out
@@ -294,6 +319,7 @@ impl Session {
               × (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now)
               × (self.new.secure ≡ self.old.secure) × (self.new.marks ≡ self.old.marks)
         }
+        ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
     {
         self.browser.resize(columns, rows);
     }
@@ -312,6 +338,7 @@ impl Session {
     pub fn cancel(&mut self) -> Option<Loading>
         ensures load { self.new.load ≡ None }
         ensures pending { self.new.browser.pending ≡ None }
+        ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
     {
         let _ = self.browser.cancel();
         mem::replace(&mut self.load, None)
@@ -335,10 +362,51 @@ impl Session {
         ensures kept { specs.Kept self.old.load ev self.old.browser self.new.browser self.new.load }
         ensures requested { specs.FromRequest self.old.load ev }
         ensures params { self.new.params ≡ self.old.params }
+        ensures merged { specs.Merged self.old.load ev self.old.jar self.new.jar }
+        ensures shared { specs.JarShared self.new.jar self.new.load self.new.image }
     {
         match mem::replace(&mut self.load, None) {
-            None => Progress::Idle,
-            Some(l) => self.step_load(l, stack, ev, frames, told),
+            None => {
+                self.share_image();
+                Progress::Idle
+            }
+            Some(l) => {
+                let p = self.step_load(l, stack, ev, frames, told);
+                self.share_image();
+                p
+            }
+        }
+    }
+
+    /// Wave 19: the image fetch under way, if any, gets a copy of the session's jar (nothing
+    /// else changes).
+    pub(crate) fn share_image(&mut self)
+        ensures kept { self.new ≡ record self.old { image = self.new.image } }
+        ensures held { specs.HeldBy self.old.jar self.new.image }
+    {
+        match mem::replace(&mut self.image, None) {
+            None => {}
+            Some(l) => {
+                let mut l = l;
+                l.fetch.set_jar(self.jar.copy());
+                self.image = Some(l);
+            }
+        }
+    }
+
+    /// Wave 19: the page's fetch under way, if any, gets a copy of the session's jar (nothing
+    /// else changes).
+    pub(crate) fn share_load(&mut self)
+        ensures kept { self.new ≡ record self.old { load = self.new.load } }
+        ensures held { specs.HeldBy self.old.jar self.new.load }
+    {
+        match mem::replace(&mut self.load, None) {
+            None => {}
+            Some(l) => {
+                let mut l = l;
+                l.fetch.set_jar(self.jar.copy());
+                self.load = Some(l);
+            }
         }
     }
 
@@ -355,6 +423,8 @@ impl Session {
         ensures kept { specs.Kept (Some l) ev self.old.browser self.new.browser self.new.load }
         ensures requested { specs.FromRequest (Some l) ev }
         ensures params { self.new.params ≡ self.old.params }
+        ensures merged { specs.Merged (Some l) ev self.old.jar self.new.jar }
+        ensures held { specs.HeldBy self.new.jar self.new.load }
     {
         let mut l = l;
         plain_url(&l.fetch, &ev);
@@ -399,6 +469,7 @@ impl Session {
             (self.new.browser ≡ self.old.browser) × (self.new.load ≡ self.old.load) × (self.new.secure ≡ self.old.secure)
               × (self.new.params ≡ self.old.params) × (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now)
         }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) }
     {
         let url = f.url();
         self.title = title_for(content_type(r.headers.as_slice()).as_slice(), r.body.as_slice(), url);
@@ -416,6 +487,27 @@ impl Session {
         &[]
     }
 
+    /// Submits the form of the page's control `j` (wave 19, `Effect::Submit` from the browser):
+    /// `form::field_submission` of the page's address, its forms (`page_forms`), the field blocks
+    /// of the bytes shown and control `j`'s key: the values submitted are those shown. A refused
+    /// submission (an action not `http:`/`https:`, or not `https:` from an `https:` page) or a
+    /// control of no form does nothing. Returns any load under way given up, and the request
+    /// (a copy) or why it was refused.
+    pub fn submit_field(&mut self, j: usize) -> (Option<Loading>, Option<Result<Submission, crate::SubmitError>>) {
+        let (key, _) = self.browser.field(j);
+        let d = doc::parse(self.browser.bytes());
+        let fs = doc::fields(&d);
+        let res = field_submission(self.browser.target(), self.page_forms(), fs.as_slice(), key.as_slice());
+        match res {
+            Some(Ok(sub)) => {
+                let shown = Submission { url: copy(sub.url.as_slice()), post: sub.post, body: copy(sub.body.as_slice()) };
+                (self.submit(sub), Some(Ok(shown)))
+            }
+            Some(Err(e)) => (None, Some(Err(e))),
+            None => (None, None),
+        }
+    }
+
     /// Starts the request of a form's submission `sub` (`form::submission`; wave 17). Any load
     /// under way is given up (and returned). The browser waits for the answer at the
     /// submission's address (`Browser::expect`), and a `Secure` fetch of that address is set up,
@@ -425,6 +517,7 @@ impl Session {
         ensures pending { self.new.browser ≡ record self.old.browser { pending = Some sub.url } }
         ensures params { self.new.params ≡ self.old.params }
         ensures trust { (self.new.anchors ≡ self.old.anchors) × (self.new.now ≡ self.old.now) }
+        ensures shared { specs.JarShared self.old.jar self.old.load self.old.image → specs.JarShared self.new.jar self.new.load self.new.image }
     {
         let dropped = mem::replace(&mut self.load, None);
         let Submission { url, post, body } = sub;

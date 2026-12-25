@@ -31,6 +31,10 @@ window's size (1016 x 720 at first) and laid out at its columns and rows without
 bottom, its window titled with the page's first line. The server's requests (with the
 User-Agent and Accept-Encoding headers) are checked too.
 
+Wave 19 (forms2), at the end of the third boot: the browser window opens
+http://www.web.test:8092/inline.html (a form whose controls html shows in the page), n and Enter
+type into its text field, Enter submits it: a POST of the values shown (dumps desktop3-f, -g).
+
 The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
 """
 import hashlib, importlib.util, os, re, subprocess, sys, threading, time
@@ -253,6 +257,10 @@ class Browser(web.Web):
             self.page = bm.fit(self.page, self.cols, self.rows)
             return
         web.Web.load(self, target)
+        self.page = bm.fit(self.page, self.cols, self.rows)
+
+    def submit(self, j):
+        web.Web.submit(self, j)
         self.page = bm.fit(self.page, self.cols, self.rows)
 
     def title(self):
@@ -614,6 +622,16 @@ def third_session():
         ("keys", typed("ls") + ["ret"], ["b.txt\n"]),
         ("keys", typed("cat notes.txt") + ["ret"], ["not found\n"]),
         ("dump", "e"),
+        # Wave 19: a form in the browser window, its controls in the page: type into the text
+        # field, Enter submits it (a POST of the values shown).
+        ("focus", 1),
+        ("keys", ["g"] + typed(SITE + "/inline.html") + ["ret"],
+         ["desktop: web 1: got %s/inline.html (Sign in) not-secure\n" % SITE]),
+        ("keys", ["n", "ret"] + typed("ie"), []),
+        ("dump", "f"),
+        ("keys", ["ret"], ["desktop: web 1: submit POST %s/echo\n" % SITE,
+                           "desktop: web 1: got %s/echo (ECHO POST /echo) not-secure\n" % SITE]),
+        ("dump", "g"),
     ]
 
 
@@ -836,7 +854,10 @@ def main():
         relayer.join(2)
         server.close()
     requests = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p
-                for p in (b"/index.doc", b"/about.doc")]
+                for p in (b"/index.doc", b"/about.doc", b"/inline.html")]
+    body = web.form_body([(b"user", b"annie"), (b"pw", b""), (b"t", b"7")])
+    requests.append(b"POST /echo HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n"
+                    b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
     checks = [
         (ok1, "the first boot went as the model says"),
         (ok2, "the second boot went as the model says"),

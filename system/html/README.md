@@ -12,7 +12,7 @@ itself (the browser does, from doc's image blocks). A pure crate with no `unsafe
 pub fn tokenize(bytes: &[u8]) -> Vec<Token>      // ensures result ≡ specs.tokenize bytes
 pub fn decode(text: &[u8]) -> Vec<u8>            // character references; ≡ specs.decode
 pub fn ascii(text: &[u8]) -> Vec<u8>             // UTF-8 to ASCII; ≡ specs.ascii
-pub fn to_document(toks: &[Token], base: &[u8]) -> Document   // value, normal, links, text, targets, order, images
+pub fn to_document(toks: &[Token], base: &[u8]) -> Document   // value, normal, links, text, targets, order, images, fields
 pub fn page(html: &[u8], base: &[u8]) -> Document             // to_document(&tokenize(html), base)
 pub fn title(toks: &[Token]) -> Vec<u8>                       // ≡ specs.title_of toks
 pub fn page_title(html: &[u8]) -> Vec<u8>                     // title(&tokenize(html))
@@ -118,8 +118,8 @@ other character, and any malformed or cut-off sequence, becomes `?`.
 ### Forms (wave 17, `specs/Forms.antt`, `src/forms.rt`)
 
 `forms(toks, base)` reads the page's forms beside the document; `to_document` is unchanged (a
-form's text shows as text, as before, and its controls show nothing in the document: the browser
-draws them from this list). A fold over the tokens (`fstep`):
+form's text shows as text, as before; in wave 17 its controls showed nothing in the document,
+since wave 19 they show as field blocks: see "Controls in the document" below). A fold over the tokens (`fstep`):
 - `<form>` opens a form (closing an open one: forms do not nest): its action is `link_target
   base A` for its first `action` attribute A (empty if missing, so the page itself), resolved and
   percent-encoded as a link's href; POST if its first `method` is `post` in any ASCII case, else
@@ -145,12 +145,52 @@ an action read from `name` each fail `forms-from`. Tested (`forms_of_a_page`): e
 in type and method, references in values, a control before and after the forms, a form without
 action, nested-looking forms, an unclosed form at the end.
 
+### Controls in the document (wave 19, forms2)
+
+Controls now show in the document, where they stand, as doc `Field` blocks (doc README, "Form
+controls"). The builder folds the forms reader's count beside it (`fc_step`: whether a form is
+open, and how many controls the page's forms have so far, form after form: the same count as
+`forms_of`'s). An `input`, `textarea` or `button` start tag, text not hidden (`template`,
+`noscript`), ends the block it stands in (as an `img` does) when text is shown; then, if a form is
+open, the control is not hidden (`type=hidden`) and it is among the first 10000 controls, the
+block `Field KEY VALUE`: KEY is a kind letter (`t` text field, `p` password, `s` submit button,
+`v` a control only shown: checkbox, radio, reset, a `button type=button` ...) and the control's
+number among the page's controls in four digits (so the i-th control of `forms_of`, counting
+hidden ones, is key number i); VALUE its first `value` attribute, line feeds as spaces. A
+`<button>`'s text stays text after its field. Controls outside every form show nothing, as
+before. `input type=password` is now a text field in `forms_of` (it was "only shown").
+
+Proved: clause **`fields`** of `to_document`: `Each (FieldPair base toks) (fields result)`: for
+every field block of the document (doc's `fields`: key and value, in page order), `FieldFrom`:
+its key is `l ∷ num4 n` with `n < 10000`, the n-th control of `controls (forms_of base toks)`
+is some control `c`, `l` names `c`'s kind (`LetterOk`: `t`/`p` a text field, `s` submit, `v`
+only shown), and the value is `oneline c.value`. So the i-th field shown is the control its
+key numbers, and what it shows is that control's value. Lemmas (`lemmas/Fields.antt`): the
+forms reader only appends controls (`ctl-step`, `ctl-fold`), so a prefix's n-th control is the
+page's (`controls-mono`, `fieldfrom-mono`); the count beside the builder is the number of
+controls read so far (`FormOk`, `fc-ok`); a control tag in a form is the next control
+(`field-from-tag`). In `lemmas/Blocks.antt`: `field-add` (a field block added between blocks
+keeps `Inv`), `inv-control`, the new `inv-tok`/`inv-fold` carrying `FormOk`, `document-fields`.
+Mutation check: the key numbered `f.1 + 1` (spec) fails `inv-control`. Tested (`page_forms`,
+`model/pages/forms.html` against `model/model.py`): every kind, password, hidden (number kept,
+no block), a control in `noscript`, outside a form, inside bold and inside a link.
+
+**Restated (wave 19):**
+- `targets` was `Each (HrefOf base toks) (links result)`; now `Each (StopOf base toks) (links
+  result)`, `StopOf base toks t = HrefOf base toks t ⊎ (t ≡ [])`: a field block is a link stop
+  of doc's with the empty target. Every non-empty target is still an href's target. Changed in one place (the clause and `SpanOk`'s first component), lemmas `stops-mono`,
+  `hrefs-stops`, `stop-app`.
+- `text`: the statement is the same; `visible` changed in that `vstep` reads a control start tag
+  (text not hidden) as a block boundary (`vblock`, like `img`), the old step renamed `vstep0`.
+- `LinkFrom base toks (Field k v) = FieldFrom base toks k v` (doc's new block kind).
+- doc's `Plain` gained "does not start with `?> `" (`bad_start` includes it).
+
 ### Dropped
 
 CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
-`type`, `li`'s `value`; form controls in the document (they are read by `forms`; text inside a form shows as text), `select`, `option`, a textarea's text, `form=`; `iframe`/`object`
+`type`, `li`'s `value`; controls outside forms, `select`, `option` (an `option`'s text shows as text), a textarea's text, `form=`; `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
 unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); character encodings
 other than UTF-8 and `<meta charset>`; named references outside the table, references without `;`,

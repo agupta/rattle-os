@@ -16,6 +16,19 @@ against the requests nav's spec derives (written out here from the URL Standard'
 `urlencode`), the echo page shown (the log's "got" line), and dumps the screen with the panel open
 (build/forms-a.ppm, the first form typed into) and after the POST (build/forms-b.ppm). The dumps
 are not compared with a model: the panel is not in session.py's model.
+
+Wave 19 (forms2), first: controls in the page. Open http://www.web.test:8092/inline.html (a text
+field "ann", a password, a hidden field, a submit button: html shows them in the page as doc field
+blocks), dump it (build/forms-d.ppm); select the text field with n, Enter, erase "ann" and type
+"bob", Esc; n to the password, Enter, type "s3cret" (shown as stars, with a caret), dump
+(build/forms-e.ppm); Enter submits the form with no button: a POST of the values shown; b goes back
+(the values still in the page, dump build/forms-f.ppm; a page brought back has no forms to submit:
+nav keeps only the forms of the last response, as in wave 17); load the page again, n n n to the
+button and Enter: the POST of its own values and the button. After every step the script waits for the frame line its model predicts, and compares
+the three dumps pixel by pixel with the model's picture: session.py's browser (its controls typed
+into in place) and doc's demo model (check.py: field blocks laid out as `field_shown`), the page
+from html's model (model.py: the controls as field blocks), and the submission's data computed
+here from the form as written (its controls in order, the values shown in the page).
 """
 import importlib.util, os, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
@@ -62,8 +75,46 @@ Q1 = data([(b"q", b"old tea & cake"), (b"h", b"x y")])
 Q2 = data([(b"q", b"old"), (b"h", b"x y"), (b"go", b"Find")])
 B3 = data([(b"msg", b"hi there!")])
 B4 = data([(b"msg", b""), (b"b", b"1")])
-REQUESTS = [get(b"/form.html"), get(b"/echo?" + Q1), get(b"/form.html"), get(b"/echo?" + Q2),
+INLINE = [("user", "t", b"ann"), ("pw", "p", b""), ("t", "h", b"7"), ("go", "s", b"Sign in")]
+I1 = data([(b"user", b"bob"), (b"pw", b"s3cret"), (b"t", b"7")])
+I2 = data([(b"user", b"ann"), (b"pw", b""), (b"t", b"7"), (b"go", b"Sign in")])
+REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), get(b"/inline.html"), post(b"/echo", I2),
+            get(b"/form.html"), get(b"/echo?" + Q1), get(b"/form.html"), get(b"/echo?" + Q2),
             get(b"/form.html"), post(b"/echo?drop=1", B3), get(b"/form.html"), post(b"/echo?drop=1", B4)]
+
+
+class Inline(web.Web):
+    """The model: tests/web.py's browser (its submissions computed from the inline page's form as
+    written, `web.INLINE_FORM`, and the values shown in the page)."""
+
+
+def inline_steps():
+    """Wave 19: ("keys", [...]), ("esc",), ("dump", name); each with the model's frame after it."""
+    return [
+        ("keys", ["g"] + web.typed(SITE + "/inline.html") + ["ret"]),
+        ("dump", "d"),
+        ("keys", ["n", "ret", "backspace", "backspace", "backspace"] + web.typed("bob")),
+        ("esc",),
+        ("keys", ["n", "ret"] + web.typed("s3cret")),
+        ("dump", "e"),
+        ("keys", ["ret"]),
+        ("keys", ["b"]),
+        ("dump", "f"),
+        ("keys", ["g"] + web.typed(SITE + "/inline.html") + ["ret"]),
+        ("keys", ["n", "n", "n", "ret"]),
+    ]
+
+
+def run_inline():
+    b, keys = Inline(), 0
+    for step in inline_steps():
+        if step[0] == "keys":
+            for k in step[1]:
+                keys += 1
+                b.key(web.key_byte(k))
+        elif step[0] == "esc":
+            b.key(27)
+        yield step, b.frame(keys, 0), b
 
 
 def session():
@@ -99,7 +150,7 @@ def main():
     web.qemulock.hold()
     ders, chains = web.tlsrig.make_certs()
     web.disk_image(disk, [web.STORE_DOC, web.ANCHOR_TAG + ders["rroot"], web.ANCHOR_TAG + ders["eroot"]])
-    for name in "abc":
+    for name in "abcdef":
         if os.path.exists("build/forms-%s.ppm" % name):
             os.remove("build/forms-%s.ppm" % name)
     server = web.Server()
@@ -143,6 +194,17 @@ def main():
     threading.Thread(target=read_serial, daemon=True).start()
     ok = web.wait(lines, "web: ready\n", 90)
     try:
+        for step, frame, _ in run_inline():
+            if not ok:
+                break
+            if step[0] == "dump":
+                time.sleep(1)
+                web.qmp(sock, "dump", "build/forms-%s.ppm" % step[1])
+                continue
+            web.qmp(sock, *(["keys"] + step[1] if step[0] == "keys" else ["keys", "esc"]))
+            if step[0] == "esc":
+                time.sleep(2)
+            ok = web.wait(lines, frame + "\n", 120)
         for step in session():
             if not ok:
                 break
@@ -171,13 +233,22 @@ def main():
     if not ok:
         sys.stdout.writelines(lines[-15:])
     text = "".join(lines).replace("\r", "")
+    model_ok = True
+    for step, _, b in run_inline():
+        if step[0] == "dump":
+            path = "build/forms-%s.ppm" % step[1]
+            if not os.path.exists(path) or not web.model.compare(path, b.picture()):
+                model_ok = False
     checks = [
+        (model_ok, "the inline dumps d, e, f match the model, pixel for pixel"),
+        ("web: submit POST %s/echo body %s\n" % (SITE, I1.decode()) in text, "Enter in the password: the values shown"),
+        ("web: submit POST %s/echo body %s\n" % (SITE, I2.decode()) in text, "the button: its own values and the button"),
         (server.requests == REQUESTS, "the server's requests, in order: %d" % len(REQUESTS)),
         ("web: submit GET %s/echo?%s\n" % (SITE, Q1.decode()) in text, "the typed GET submission"),
         ("web: submit POST %s/echo?drop=1 body %s\n" % (SITE, B3.decode()) in text, "the typed POST submission"),
         (len(tls.requests) == 1, "the https form page was fetched once, and its form not sent"),
         ("web: form refused" in text, "the https page's form to http: refused"),
-        (all(os.path.exists("build/forms-%s.ppm" % n) for n in "abc"), "three screen dumps"),
+        (all(os.path.exists("build/forms-%s.ppm" % n) for n in "abcdef"), "six screen dumps"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
     ]
     for good, what in checks:
