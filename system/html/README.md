@@ -406,6 +406,16 @@ by definition of `sy_pv` and `sy_av` (and every open element's style is css's co
   `margin-left` + `padding-left`, in cells of 8 pixels, at most 999. doc applies the last ones
   written in a block to the whole block.
 
+**(Wave 27) Block backgrounds.** The block attributes number also carries, from 4096, the
+background slot of the innermost open *block* element (`is_break`) that has a background,
+searching outwards past block elements without one and past inline elements, stopping at `html`
+and `body` (`sy_bbg`, `sy_bbgstep`). It is written as `\{BRRGGBB}` after `\{iNNN}`
+(`attr_text`; `\{B}` for none), so doc fills the block's whole lines. The paint tag's name grew
+to 13 bytes (w in 5 bytes); `pname-decode` and `av-small` are restated for the wider w
+(`w < 2^40`; reason: the new slot), `bbg-small` proves the slot fits, and `attr-keeps`/`big-one`
+cover the extra command. The corpus page `styled2.html` changes only in its slate paragraph's
+block mark (`\{B303848}`) and the `\{B}` after each other block mark.
+
 **There is no contrast guard**: a page's colours are shown as they are on doc's dark background
 (dark text stays dark).
 

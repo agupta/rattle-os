@@ -96,8 +96,9 @@ def paint_text(p):
 
 
 def attr_text(a):
-    """(Wave 25) A block's alignment and indent as doc commands."""
-    return cmd({1: b"r", 2: b"c"}.get(a % 4, b"l")) + cmd(b"i", b"%03d" % min(a // 4, 999))
+    """(Wave 25) A block's alignment and indent as doc commands; (wave 27) and its background."""
+    return (cmd({1: b"r", 2: b"c"}.get(a % 4, b"l")) + cmd(b"i", b"%03d" % min(a // 4 % 1024, 999))
+            + cmd(b"B", slot_hex((a >> 12) % (1 << 25))))
 
 
 def join(ws):
@@ -765,12 +766,19 @@ def paint_of(stack):
         if st["background"] != 0:
             bg = slot(st["background"])
             break
+    bbg = 0   # (wave 27) the innermost block element's background, past those without one
+    for el, st in reversed(stack):
+        if el[0] in ("html", "body"):
+            break
+        if el[0] in BREAK and st["background"] != 0:
+            bbg = slot(st["background"])
+            break
     ind = 0
     for _, st in reversed(stack):
         ind = min(ind + st["margin_left"] + st["padding_left"], 8000)
     pv = slot(top["color"]) + (bg << 25) + ((top["lines"] & 1) << 50) + (((top["lines"] >> 2) & 1) << 51)
     al = top["align"] if top["align"] in (1, 2) else 0
-    return pv, al + 4 * min(ind // 8, 999)
+    return pv, al + 4 * min(ind // 8, 999) + (bbg << 12)
 
 
 def has_css(events):

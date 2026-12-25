@@ -175,6 +175,30 @@ one (`dress-placed` fails); `\{f…}` also setting the indent (`apply-colour` fa
 change the layout); the code's centring pad off by one (`layout-line_prefix` fails); the
 line-through drawn on pixel row 9 (`view-draw_cell` fails).
 
+## Backgrounds that fill (wave 27, `styled3`)
+
+**Span backgrounds cover the spaces between their words.** When a line is drawn (`band_px`,
+`specs/Scroll.antt`), its cells are first passed through `filled` (`fill_go`, `gap_fill`): a space
+whose neighbours on both sides have the same span background (not none) is drawn with that
+background. The line's cells, links and selection are unchanged (`filled` is drawing only; the
+cell list `Line.cells` and `layout.uncoloured` are as before).
+
+**A block's background covers its whole lines.** `Line` has a new field `indent` (the cells of
+indent the line was placed at: `indent_at w a` for a text line, 0 for gaps, figure lines and
+controls), and `band_px` paints the band's left part, from the indent's start to x = 0, in the
+line style's background too (`fill_px 0 y (8·indent) 16 (bg_of style)`), so the block background
+`\{BRRGGBB}` runs from the left edge through the indent to the right edge of the column. The
+right part was already painted by the old band. Pages without `\{B}` look exactly as before: a
+line style's background with no block background is the page background (or the code
+background, which an indented line never has).
+
+Proved: `view::filled` equals `filled` (invariant `view-filled`, lemmas `fill-mid`, `fill-last`,
+`lemmas/View.antt`); `draw_row` equals `band_px` (`row-step` gets the fact that the indent strip
+lies left of the band). `layout.uncoloured` and every layout clause keep their statements; the
+`Line` records in `lemmas/Colour.antt` (`dress-u`, `dress-same`) gained the `indent` field.
+Tested: the demo's pixel check (`demo/check.py`, which models `filled` and the indent strip): 0
+pixels differ.
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
