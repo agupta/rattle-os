@@ -6,8 +6,9 @@
 //! Pure: no I/O. `specs/Format.antt` is the model and the format, `specs/Ops.antt` the
 //! operations; README.md says what is proved.
 
-use jar::Cookie;
+use jar::{copy_cookie, Cookie};
 use store::crc32c;
+use wire::bytes::{copy, starts};
 
 #[cfg(test)]
 mod tests;
@@ -171,6 +172,7 @@ fn encode_value(p: &Profile) -> Vec<u8>
 /// The profile's file.
 pub fn encode(p: &Profile) -> Vec<u8>
     ensures value { result ≡ specs.encode p.now }
+    ensures length { length result ≡ specs.size p.now }
     ensures round_trip { specs.wf p.now ≡ true → specs.decode result ≡ Ok p.now }
 {
     encode_value(p)
@@ -528,4 +530,175 @@ pub fn decode(b: &[u8]) -> Result<Profile, Error>
     ensures wf { (p : types.Profile) → result ≡ Ok p → specs.wf p ≡ true }
 {
     decode_value(b)
+}
+
+// ---- Operations
+
+/// The url of each visit whose url starts with `pre`, while there are fewer than `k`.
+fn complete_in(vs: &[Visit], pre: &[u8], k: usize) -> Vec<Vec<u8>>
+    ensures { result ≡ take k (specs.matching pre.now vs.now) }
+{
+    let mut out = Vec::new();
+    for v in vs {
+        if out.len() >= k {
+            return out;
+        }
+        if starts(&v.url, pre) {
+            out.push(copy(&v.url));
+        }
+    }
+    out
+}
+
+/// The index of the first bookmark with url `u`.
+fn find_url(ms: &[Bookmark], u: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.find_from 0 u.now ms.now }
+{
+    let mut i = 0;
+    for m in ms {
+        if jar::same(&m.url, u) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The cookies of `cs` that fit the file.
+fn fitting(cs: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ specs.filter specs.cookie_fits cs.now }
+{
+    let mut out = Vec::new();
+    for c in cs {
+        if cookie_fits(c) {
+            out.push(copy_cookie(c));
+        }
+    }
+    out
+}
+
+fn cookie_fits(c: &Cookie) -> bool
+    ensures { result ≡ specs.cookie_fits c.now }
+{
+    c.name.len() < 4294967296 && c.value.len() < 4294967296 && c.domain.len() < 4294967296
+        && c.path.len() < 4294967296
+}
+
+fn record_visit_value(p: &mut Profile, url: &[u8], title: &[u8], time: u64)
+    ensures { p.new ≡ specs.record_visit p.old url.now title.now time }
+{
+    if url.len() >= 4294967296 || title.len() >= 4294967296 {
+        return;
+    }
+    let newest = if p.history.len() > 0 { p.history[0].time } else { 0 };
+    let t = if time < newest { newest } else { time };
+    p.history.insert(0, Visit { url: copy(url), title: copy(title), time: t });
+    p.history.truncate(1000);
+}
+
+fn add_value(p: &mut Profile, url: &[u8], title: &[u8]) -> bool
+    ensures value { p.new ≡ specs.add_mark p.old url.now title.now }
+    ensures added { result ≡ specs.can_add p.old.bookmarks url.now title.now }
+{
+    if url.len() >= 4294967296 || title.len() >= 4294967296 {
+        return false;
+    }
+    if has_url(url, &p.bookmarks) || p.bookmarks.len() >= 1000 {
+        return false;
+    }
+    p.bookmarks.push(Bookmark { url: copy(url), title: copy(title) });
+    true
+}
+
+fn remove_value(p: &mut Profile, url: &[u8])
+    ensures { p.new ≡ specs.remove_mark p.old url.now }
+{
+    match find_url(&p.bookmarks, url) {
+        None => {}
+        Some(i) => {
+            let _ = p.bookmarks.remove(i);
+        }
+    }
+}
+
+fn move_value(p: &mut Profile, from: usize, to: usize)
+    ensures { p.new ≡ specs.move_mark p.old from to }
+{
+    if from < p.bookmarks.len() && to < p.bookmarks.len() {
+        let m = p.bookmarks.remove(from);
+        p.bookmarks.insert(to, m);
+    }
+}
+
+fn set_cookies_value(p: &mut Profile, cs: &[Cookie])
+    ensures { p.new ≡ specs.set_cookies p.old cs.now }
+{
+    let mut kept = fitting(cs);
+    if kept.len() > 1000 {
+        let k = kept.len() - 1000;
+        let newest = kept.split_off(k);
+        p.cookies = newest;
+    } else {
+        p.cookies = kept;
+    }
+}
+
+impl Profile {
+    /// No cookies, no history, no bookmarks.
+    pub fn new() -> Profile
+        ensures value { result ≡ specs.empty }
+        ensures wf { specs.wf result ≡ true }
+    {
+        Profile { cookies: Vec::new(), history: Vec::new(), bookmarks: Vec::new() }
+    }
+
+    /// A visit to `url`, whose page has the title `title`, at `time` (seconds since 1970).
+    pub fn record_visit(&mut self, url: &[u8], title: &[u8], time: u64)
+        ensures value { self.new ≡ specs.record_visit self.old url.now title.now time }
+        ensures wf { specs.wf self.old ≡ true → specs.wf self.new ≡ true }
+    {
+        record_visit_value(self, url, title, time)
+    }
+
+    /// Address completion: the urls (newest first) of at most `k` visits that start with `prefix`.
+    pub fn complete(&self, prefix: &[u8], k: usize) -> Vec<Vec<u8>>
+        ensures value { result ≡ specs.complete self.now prefix.now k }
+    {
+        complete_in(&self.history, prefix, k)
+    }
+
+    /// Adds a bookmark at the end; false (and nothing changes) if its url is already there, the
+    /// list is full or a field is too long.
+    pub fn add_bookmark(&mut self, url: &[u8], title: &[u8]) -> bool
+        ensures value { self.new ≡ specs.add_mark self.old url.now title.now }
+        ensures added { result ≡ specs.can_add self.old.bookmarks url.now title.now }
+        ensures wf { specs.wf self.old ≡ true → specs.wf self.new ≡ true }
+    {
+        add_value(self, url, title)
+    }
+
+    /// Removes the bookmark with url `url`, if there is one.
+    pub fn remove_bookmark(&mut self, url: &[u8])
+        ensures value { self.new ≡ specs.remove_mark self.old url.now }
+        ensures wf { specs.wf self.old ≡ true → specs.wf self.new ≡ true }
+    {
+        remove_value(self, url)
+    }
+
+    /// Moves the bookmark at index `from` to index `to`; nothing if either is out of range.
+    pub fn move_bookmark(&mut self, from: usize, to: usize)
+        ensures value { self.new ≡ specs.move_mark self.old from to }
+        ensures wf { specs.wf self.old ≡ true → specs.wf self.new ≡ true }
+    {
+        move_value(self, from, to)
+    }
+
+    /// The jar's cookies (oldest first, as `jar::Jar` keeps them): those that fit the file, the
+    /// newest 1000 of them, replace the profile's.
+    pub fn set_cookies(&mut self, cs: &[Cookie])
+        ensures value { self.new ≡ specs.set_cookies self.old cs.now }
+        ensures wf { specs.wf self.old ≡ true → specs.wf self.new ≡ true }
+    {
+        set_cookies_value(self, cs)
+    }
 }
