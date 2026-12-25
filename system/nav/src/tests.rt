@@ -1003,6 +1003,67 @@ fn external_scripts_in_order() {
     assert!(same(t.take_script_log().as_slice(), b"after\nerror: script refused: http://h/x.js (not allowed on this page)\n"));
 }
 
+/// Wave 38: what a page's scripts ask of the network: a same-origin fetch waits for the image
+/// slot and its answer reaches the page; a cross-origin one is refused at once (the promise
+/// rejects, the page loses its Secure mark); document.cookie goes into the jar (HttpOnly ones
+/// stay invisible and cannot be set); location.href asks the shell to go; document.title is the
+/// page's title.
+#[test]
+#[partial]
+fn scripts_on_the_network() {
+    let html: &[u8] = b"<html><head><title>T</title></head><body><p id=a>-</p><p id=b>-</p><p id=c>-</p>\
+        <script>document.title = 'New title'; document.cookie = 'k=v; Path=/'; document.cookie = 'h=1; HttpOnly';\
+        document.getElementById('c').textContent = location.pathname + '|' + location.host;\
+        fetch('/d.json').then(function (r) { return r.json(); }).then(function (d) { document.getElementById('a').textContent = 'n=' + d.n; });\
+        fetch('http://elsewhere.test/d.json').catch(function (e) { document.getElementById('b').textContent = e.name; });\
+        setTimeout(function () { location.href = 'next.html'; }, 10);</script></body></html>";
+    let url: &[u8] = b"http://h:8080/dir/p.html";
+    let mut s = Session::new(Browser::new(bytes(url), doc::print(&html::page(html, url))), params());
+    s.page_html = bytes(html);
+    s.title_page = bytes(url);
+    s.title_depth = s.browser.depth();
+    s.secure = true;
+    assert!(s.scripts_begin());
+    assert!(same(s.page_title(), b"New title"));
+    let t = s.script_net();
+    assert!(t.refused == 1);
+    assert!(!s.secure);
+    assert!(t.redraw);
+    assert!(has(s.browser.bytes(), b"TypeError"));
+    assert!(has(s.browser.bytes(), b"/dir/p.html|h:8080"));
+    assert!(s.js.reqs.len() == 1);
+    assert!(same(s.js.reqs[0].url.as_slice(), b"/d.json"));
+    assert!(same(s.cookie_text(url).as_slice(), b"k=v"));
+    match t.ask {
+        None => {}
+        _ => assert!(false),
+    }
+    assert!(same(s.take_script_log().as_slice(), b"error: fetch refused: http://elsewhere.test/d.json (cross-origin request refused)\n"));
+    // The request's fetch is set up in the slot; its answer reaches the page.
+    assert!(s.image_next());
+    match &s.image {
+        Some(l) => assert!(same(l.url.as_slice(), b"http://h:8080/d.json")),
+        None => assert!(false),
+    }
+    let id = match &s.js.req {
+        Some(q) => q.id,
+        None => 99,
+    };
+    assert!(id == 0);
+    s.image = None;
+    s.js.req = None;
+    assert!(s.deliver(id, 200, b"Content-Type: application/json\n", b"{\"n\": 5}", b"http://h:8080/d.json", b""));
+    assert!(has(s.browser.bytes(), b"n=5"));
+    // The timer asks to go on.
+    let _ = s.script_tick(1000);
+    let _ = s.script_tick(1100);
+    let t = s.script_net();
+    match t.ask {
+        Some(crate::ScriptAsk::Go(u)) => assert!(same(u.as_slice(), b"http://h:8080/dir/next.html")),
+        _ => assert!(false),
+    }
+}
+
 /// Whether `needle` occurs in `hay`.
 #[partial]
 fn has(hay: &[u8], needle: &[u8]) -> bool {

@@ -7,6 +7,7 @@
 use crate::{ScriptEl, ScriptLoad, Scripted, Session};
 use crate::images::img_allowed;
 use crate::resolve::resolve;
+use crate::render::title_for;
 use browse::Input;
 use html::{Attr, Token};
 use doc::{fields, parse, print};
@@ -66,7 +67,7 @@ pub fn plan_of(html: &[u8]) -> Vec<ScriptEl>
 
 /// (Wave 38) No scripts being loaded.
 pub fn no_load() -> ScriptLoad {
-    ScriptLoad { plan: Vec::new(), texts: Vec::new(), ready: Vec::new(), ran: Vec::new(), queue: Vec::new(), at: None, done: true, loaded: false }
+    ScriptLoad { plan: Vec::new(), texts: Vec::new(), ready: Vec::new(), ran: Vec::new(), queue: Vec::new(), at: None, done: true, loaded: false, reqs: Vec::new(), req: None }
 }
 
 fn js_low(c: u8) -> u8
@@ -255,10 +256,8 @@ impl Session {
               × (self.new.page_html ≡ specs.ser_full sc.engine.st.host.dom.nodes sc.engine.st.host.dom.shape.kids)
               × (sc.engine.st.steps ≤ specs.page_steps) × (sc.engine.st.limit ≡ specs.page_heap)
         }
-        ensures kept {
-            (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar)
-              × (self.new.secure ≡ self.old.secure)
-        }
+        ensures kept { (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar) }
+        ensures padlock { self.new.secure ≡ true → self.old.secure ≡ true }
         ensures planned { result ≡ true → self.new.js.plan ≡ specs.plan self.old.page_html }
         ensures fresh { result ≡ true → (k : ℕ) → get_or self.new.js.texts k [] ≡ [] }
     {
@@ -272,7 +271,9 @@ impl Session {
         if pl.len() == 0 {
             return false;
         }
-        let e = match dom::load_start(page_limits(), self.page_html.as_slice()) {
+        let loc = crate::scriptnet::loc_pairs(self.browser.target());
+        let cookie = crate::scriptnet::cookie_text(&self.jar, self.now, self.browser.target());
+        let e = match dom::load_start(page_limits(), self.page_html.as_slice(), loc, cookie) {
             Some(e) => e,
             None => return false,
         };
@@ -282,6 +283,7 @@ impl Session {
         let mut ready: Vec<bool> = Vec::new();
         let mut queue: Vec<usize> = Vec::new();
         let mut errors: Vec<Vec<u8>> = Vec::new();
+        let mut mixed = false;
         let mut k: usize = 0;
         for s in pl.as_slice() {
             texts.push(Vec::new());
@@ -302,13 +304,18 @@ impl Session {
                     line.extend_from_slice(b" (not allowed on this page)");
                     errors.push(line);
                     ready.push(true);
+                    mixed = true;
                 }
             } else {
                 ready.push(true);
             }
             k = k.saturating_add(1);
         }
-        self.js = ScriptLoad { plan: pl, texts, ready, ran: Vec::new(), queue, at: None, done: false, loaded: false };
+        self.js = ScriptLoad { plan: pl, texts, ready, ran: Vec::new(), queue, at: None, done: false, loaded: false, reqs: Vec::new(), req: None };
+        if mixed {
+            // Wave 38: a script request refused (mixed content) takes the Secure mark away.
+            self.secure = false;
+        }
         self.images_for = copy(url.as_slice());
         self.images_depth = self.browser.depth();
         let depth = self.browser.depth();
@@ -328,6 +335,9 @@ impl Session {
         let toks = html::tokenize(html.as_slice());
         self.forms = html::forms(toks.as_slice(), url.as_slice());
         self.page_html = copy(html.as_slice());
+        if self.title_page.as_slice() == url.as_slice() && self.title_depth == self.browser.depth() {
+            self.title = title_for(b"text/html", html.as_slice(), url.as_slice());
+        }
         sc.last = html;
         self.script = Some(sc);
         true
@@ -369,7 +379,7 @@ impl Session {
             None => return false,
         };
         let prog = prog_at(self.js.plan.as_slice(), self.js.texts.as_slice(), k);
-        let x = dom::run_script(&mut sc.engine, prog.as_slice(), &mut sc.errors);
+        let x = dom::run_script(&mut sc.engine, prog.as_slice(), &mut sc.errors) || dom::drain(&mut sc.engine, &mut sc.errors);
         self.script = Some(sc);
         self.js.ran.push(prog);
         if x {
@@ -407,7 +417,7 @@ impl Session {
             match mem::replace(&mut self.script, None) {
                 Some(sc) => {
                     let mut sc = sc;
-                    let _ = dom::load_end(&mut sc.engine, &mut sc.errors);
+                    let _ = dom::load_end(&mut sc.engine, &mut sc.errors) || dom::drain(&mut sc.engine, &mut sc.errors);
                     self.script = Some(sc);
                 }
                 None => {}
@@ -435,7 +445,7 @@ impl Session {
     /// (Wave 38) Whether the image slot has work queued: images, linked sheets, or external
     /// scripts.
     pub fn slot_wanted(&self) -> bool {
-        self.images.len() > 0 || self.sheets.len() > 0 || self.js.queue.len() > 0
+        self.images.len() > 0 || self.sheets.len() > 0 || self.js.queue.len() > 0 || self.js.reqs.len() > 0
     }
 
     /// (Wave 38) Takes the body fetched for plan entry k (an external script): it becomes that
@@ -596,7 +606,10 @@ impl Session {
             None => return false,
         };
         sc.engine.add_steps(EVENT_STEPS);
-        let (prevented, _) = dom::dispatch(&mut sc.engine, n, typ, &mut sc.errors);
+        let (prevented, x) = dom::dispatch(&mut sc.engine, n, typ, &mut sc.errors);
+        if !x {
+            let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        }
         self.script = Some(sc);
         prevented
     }
@@ -899,7 +912,7 @@ impl Session {
                 sc.engine.add_steps(EVENT_STEPS);
                 ran = true;
             }
-            let out = dom::run_timer(&mut sc.engine, b, &mut sc.errors);
+            let out = dom::run_timer(&mut sc.engine, b, &mut sc.errors) || dom::drain(&mut sc.engine, &mut sc.errors);
             note_starts(&mut sc);
             if out {
                 break;

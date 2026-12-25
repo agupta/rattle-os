@@ -148,6 +148,268 @@ fn flags_of(e: &mut Engine<DomHost>, o: Value) -> (usize, bool)
 /// (Wave 35) Defines `__dom_flags`, which reads an options object of `addEventListener`.
 const PRELUDE: &[u8] = b"function __dom_flags(o) { if (typeof o !== \"object\" || o === null) { return 0; } var f = 0; if (o.once) { f = f + 1; } if (o.capture) { f = f + 2; } return f; }";
 
+/// (Wave 38) Promises (`then`, `catch`, `finally`, `Promise.resolve/reject/all`) as a job queue
+/// the browser drains after each task (`drain`), `JSON.parse` (when the engine lets it be set;
+/// `__json` otherwise), `fetch` with `Response` (`status`, `ok`, `headers.get`, `text()`,
+/// `json()`) and `XMLHttpRequest` (asynchronous: `open`, `setRequestHeader`, `send`, `onload`,
+/// `onerror`, `onreadystatechange`, `readyState`, `status`, `responseText`): each request goes to
+/// the browser through the host function `__net`, and its answer comes back through `net_done`.
+const NET_PRELUDE: &[u8] = b"var __jobs = [];\n\
+var __jobs_at = 0;\n\
+function __job(f) { __jobs.push(f); }\n\
+function __drain() {\n\
+  var n = 0;\n\
+  while (__jobs_at < __jobs.length && n < 100000) {\n\
+    var f = __jobs[__jobs_at];\n\
+    __jobs[__jobs_at] = undefined;\n\
+    __jobs_at = __jobs_at + 1;\n\
+    n = n + 1;\n\
+    try { f(); } catch (e) { console.log(\"error: promise job: uncaught: \" + e); }\n\
+  }\n\
+  if (__jobs_at >= __jobs.length) { __jobs = []; __jobs_at = 0; }\n\
+}\n\
+function Promise(ex) {\n\
+  this.__s = 0;\n\
+  this.__v = undefined;\n\
+  this.__cbs = [];\n\
+  var p = this;\n\
+  var done = false;\n\
+  var res = function (v) { if (done) { return; } done = true; __settle(p, v, false); };\n\
+  var rej = function (e) { if (done) { return; } done = true; __settle(p, e, true); };\n\
+  try { ex(res, rej); } catch (e) { rej(e); }\n\
+}\n\
+function __thenable(v) { return v !== null && (typeof v === \"object\" || typeof v === \"function\") && typeof v.then === \"function\"; }\n\
+function __settle(p, v, bad) {\n\
+  if (!bad && v === p) { bad = true; v = new TypeError(\"a promise resolved with itself\"); }\n\
+  if (!bad && __thenable(v)) {\n\
+    __job(function () {\n\
+      var once = false;\n\
+      try {\n\
+        v.then(function (w) { if (once) { return; } once = true; __settle(p, w, false); },\n\
+               function (e) { if (once) { return; } once = true; __settle(p, e, true); });\n\
+      } catch (e) { if (!once) { once = true; __settle(p, e, true); } }\n\
+    });\n\
+    return;\n\
+  }\n\
+  p.__s = bad ? 2 : 1;\n\
+  p.__v = v;\n\
+  var cbs = p.__cbs;\n\
+  p.__cbs = [];\n\
+  for (var i = 0; i < cbs.length; i++) { __react(p, cbs[i]); }\n\
+}\n\
+function __react(p, cb) {\n\
+  __job(function () {\n\
+    var h = p.__s === 1 ? cb.f : cb.g;\n\
+    if (typeof h !== \"function\") { if (p.__s === 1) { cb.res(p.__v); } else { cb.rej(p.__v); } return; }\n\
+    var r;\n\
+    try { r = h(p.__v); } catch (e) { cb.rej(e); return; }\n\
+    cb.res(r);\n\
+  });\n\
+}\n\
+Promise.prototype.then = function (f, g) {\n\
+  var p = this;\n\
+  return new Promise(function (res, rej) {\n\
+    var cb = { f: f, g: g, res: res, rej: rej };\n\
+    if (p.__s === 0) { p.__cbs.push(cb); } else { __react(p, cb); }\n\
+  });\n\
+};\n\
+Promise.prototype[\"catch\"] = function (g) { return this.then(undefined, g); };\n\
+Promise.prototype[\"finally\"] = function (f) {\n\
+  return this.then(function (v) { f(); return v; }, function (e) { f(); throw e; });\n\
+};\n\
+Promise.resolve = function (v) { if (v instanceof Promise) { return v; } return new Promise(function (res) { res(v); }); };\n\
+Promise.reject = function (e) { return new Promise(function (res, rej) { rej(e); }); };\n\
+Promise.all = function (list) {\n\
+  return new Promise(function (res, rej) {\n\
+    var out = [];\n\
+    var left = list.length;\n\
+    for (var i = 0; i < list.length; i++) { out.push(undefined); }\n\
+    if (left === 0) { res(out); return; }\n\
+    list.forEach(function (x, i) {\n\
+      Promise.resolve(x).then(function (v) { out[i] = v; left = left - 1; if (left === 0) { res(out); } }, rej);\n\
+    });\n\
+  });\n\
+};\n\
+function __hex(c) { return \"0123456789abcdef\".indexOf(c.toLowerCase()); }\n\
+var __ascii = \"\\x00\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\x09\\x0a\\x0b\\x0c\\x0d\\x0e\\x0f\\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17\\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f !\\\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\\x7f\";\n\
+function __json(s) {\n\
+  s = String(s);\n\
+  var i = 0;\n\
+  var bad = function () { throw new SyntaxError(\"JSON.parse: unexpected input at \" + i); };\n\
+  var ws = function () {\n\
+    while (i < s.length) { var c = s.charAt(i); if (c === \" \" || c === \"\\n\" || c === \"\\r\" || c === \"\\t\") { i = i + 1; } else { return; } }\n\
+  };\n\
+  var str = function () {\n\
+    i = i + 1;\n\
+    var out = \"\";\n\
+    while (i < s.length) {\n\
+      var c = s.charAt(i);\n\
+      if (c === \"\\\"\") { i = i + 1; return out; }\n\
+      if (c === \"\\\\\") {\n\
+        var e = s.charAt(i + 1);\n\
+        i = i + 2;\n\
+        if (e === \"n\") { out = out + \"\\n\"; } else if (e === \"t\") { out = out + \"\\t\"; } else if (e === \"r\") { out = out + \"\\r\"; }\n\
+        else if (e === \"b\") { out = out + \"\\b\"; } else if (e === \"f\") { out = out + \"\\f\"; }\n\
+        else if (e === \"u\") {\n\
+          var h = 0;\n\
+          for (var j = 0; j < 4; j++) { var d = __hex(s.charAt(i + j)); if (d < 0) { bad(); } h = h * 16 + d; }\n\
+          i = i + 4;\n\
+          out = out + (h < 128 ? __ascii.charAt(h) : \"?\");\n\
+        } else { out = out + e; }\n\
+      } else { out = out + c; i = i + 1; }\n\
+    }\n\
+    bad();\n\
+  };\n\
+  var num = function () {\n\
+    var st = i;\n\
+    while (i < s.length && \"+-0123456789.eE\".indexOf(s.charAt(i)) >= 0) { i = i + 1; }\n\
+    if (st === i) { bad(); }\n\
+    var n = Number(s.substring(st, i));\n\
+    if (isNaN(n)) { bad(); }\n\
+    return n;\n\
+  };\n\
+  var val = function () {\n\
+    ws();\n\
+    if (i >= s.length) { bad(); }\n\
+    var c = s.charAt(i);\n\
+    if (c === \"{\") {\n\
+      i = i + 1;\n\
+      var o = {};\n\
+      ws();\n\
+      if (s.charAt(i) === \"}\") { i = i + 1; return o; }\n\
+      while (true) {\n\
+        ws();\n\
+        if (s.charAt(i) !== \"\\\"\") { bad(); }\n\
+        var k = str();\n\
+        ws();\n\
+        if (s.charAt(i) !== \":\") { bad(); }\n\
+        i = i + 1;\n\
+        o[k] = val();\n\
+        ws();\n\
+        var d = s.charAt(i);\n\
+        i = i + 1;\n\
+        if (d === \"}\") { return o; }\n\
+        if (d !== \",\") { bad(); }\n\
+      }\n\
+    }\n\
+    if (c === \"[\") {\n\
+      i = i + 1;\n\
+      var a = [];\n\
+      ws();\n\
+      if (s.charAt(i) === \"]\") { i = i + 1; return a; }\n\
+      while (true) {\n\
+        a.push(val());\n\
+        ws();\n\
+        var d2 = s.charAt(i);\n\
+        i = i + 1;\n\
+        if (d2 === \"]\") { return a; }\n\
+        if (d2 !== \",\") { bad(); }\n\
+      }\n\
+    }\n\
+    if (c === \"\\\"\") { return str(); }\n\
+    if (s.substring(i, i + 4) === \"true\") { i = i + 4; return true; }\n\
+    if (s.substring(i, i + 5) === \"false\") { i = i + 5; return false; }\n\
+    if (s.substring(i, i + 4) === \"null\") { i = i + 4; return null; }\n\
+    return num();\n\
+  };\n\
+  var v = val();\n\
+  ws();\n\
+  if (i < s.length) { bad(); }\n\
+  return v;\n\
+}\n\
+try { JSON.parse = __json; } catch (e) {}\n\
+function Headers(t) { this.__t = t; }\n\
+Headers.prototype.get = function (n) {\n\
+  var lines = this.__t.split(\"\\n\");\n\
+  var want = String(n).toLowerCase();\n\
+  for (var i = 0; i < lines.length; i++) {\n\
+    var l = lines[i];\n\
+    var c = l.indexOf(\":\");\n\
+    if (c > 0 && l.substring(0, c).trim().toLowerCase() === want) { return l.substring(c + 1).trim(); }\n\
+  }\n\
+  return null;\n\
+};\n\
+Headers.prototype.has = function (n) { return this.get(n) !== null; };\n\
+function Response(st, hd, body, url) {\n\
+  this.status = st;\n\
+  this.ok = st >= 200 && st < 300;\n\
+  this.statusText = \"\";\n\
+  this.headers = new Headers(hd);\n\
+  this.url = url;\n\
+  this.__b = body;\n\
+}\n\
+Response.prototype.text = function () { return Promise.resolve(this.__b); };\n\
+Response.prototype.json = function () { var b = this.__b; return new Promise(function (res) { res(__json(b)); }); };\n\
+var __pending = [];\n\
+function __headers_text(h) {\n\
+  if (h === undefined || h === null) { return \"\"; }\n\
+  if (h instanceof Headers) { return h.__t; }\n\
+  var t = \"\";\n\
+  var ks = Object.keys(h);\n\
+  for (var i = 0; i < ks.length; i++) { t = t + ks[i] + \": \" + h[ks[i]] + \"\\n\"; }\n\
+  return t;\n\
+}\n\
+function __net_done(id, st, hd, body, url, why) {\n\
+  for (var i = 0; i < __pending.length; i++) {\n\
+    var q = __pending[i];\n\
+    if (q !== null && q.id === id) { __pending[i] = null; q.f(st, hd, body, url, why); return; }\n\
+  }\n\
+}\n\
+function fetch(url, opts) {\n\
+  var o = (opts === undefined || opts === null) ? {} : opts;\n\
+  var m = (o.method === undefined) ? \"GET\" : String(o.method).toUpperCase();\n\
+  var b = (o.body === undefined || o.body === null) ? \"\" : String(o.body);\n\
+  var h = __headers_text(o.headers);\n\
+  return new Promise(function (res, rej) {\n\
+    var id = __net(m, String(url), b, h);\n\
+    __pending.push({ id: id, f: function (st, hd, body, u, why) {\n\
+      if (st === 0) { rej(new TypeError(\"Failed to fetch: \" + why)); } else { res(new Response(st, hd, body, u)); }\n\
+    } });\n\
+  });\n\
+}\n\
+function XMLHttpRequest() {\n\
+  this.readyState = 0;\n\
+  this.status = 0;\n\
+  this.statusText = \"\";\n\
+  this.responseText = \"\";\n\
+  this.response = \"\";\n\
+  this.responseURL = \"\";\n\
+  this.onload = null;\n\
+  this.onerror = null;\n\
+  this.onreadystatechange = null;\n\
+  this.__h = \"\";\n\
+  this.__rh = \"\";\n\
+}\n\
+XMLHttpRequest.prototype.open = function (m, u) {\n\
+  this.__m = String(m).toUpperCase();\n\
+  this.__u = String(u);\n\
+  this.__h = \"\";\n\
+  this.readyState = 1;\n\
+};\n\
+XMLHttpRequest.prototype.setRequestHeader = function (n, v) { this.__h = this.__h + n + \": \" + v + \"\\n\"; };\n\
+XMLHttpRequest.prototype.getResponseHeader = function (n) { return new Headers(this.__rh).get(n); };\n\
+XMLHttpRequest.prototype.getAllResponseHeaders = function () { return this.__rh; };\n\
+XMLHttpRequest.prototype.addEventListener = function (t, f) {\n\
+  if (t === \"load\") { this.onload = f; } else if (t === \"error\") { this.onerror = f; } else if (t === \"readystatechange\") { this.onreadystatechange = f; }\n\
+};\n\
+XMLHttpRequest.prototype.send = function (b) {\n\
+  var x = this;\n\
+  var id = __net(x.__m, x.__u, (b === undefined || b === null) ? \"\" : String(b), x.__h);\n\
+  __pending.push({ id: id, f: function (st, hd, body, u, why) {\n\
+    x.readyState = 4;\n\
+    x.status = st;\n\
+    x.__rh = hd;\n\
+    x.responseURL = u;\n\
+    if (st !== 0) { x.responseText = body; x.response = body; }\n\
+    if (typeof x.onreadystatechange === \"function\") { x.onreadystatechange({ type: \"readystatechange\", target: x }); }\n\
+    if (st === 0) { if (typeof x.onerror === \"function\") { x.onerror({ type: \"error\", target: x }); } }\n\
+    else if (typeof x.onload === \"function\") { x.onload({ type: \"load\", target: x }); }\n\
+  } });\n\
+};\n\
+XMLHttpRequest.UNSENT = 0;\n\
+XMLHttpRequest.OPENED = 1;\n\
+XMLHttpRequest.DONE = 4;\n";
+
 /// Whether an outcome is a budget running out.
 fn exhausted(o: &Outcome) -> bool {
     match o {
@@ -175,7 +437,8 @@ fn error_line(o: &Outcome, what: &[u8]) -> Option<Vec<u8>> {
     Some(line)
 }
 
-/// A page's engine: the page's host and its globals (`document`, `window`), no script run yet.
+/// A page's engine: the page's host and its globals (`document`, `window`; wave 38: `location`,
+/// `history`, and `NET_PRELUDE`'s), no script run yet.
 /// None if the heap budget is too small for that.
 pub fn engine_for(limits: Limits, host: DomHost) -> Option<Engine<DomHost>>
     ensures budget { (e : _) → result ≡ Some e → (e.st.steps ≤ limits.steps) × (e.st.limit ≡ limits.heap) }
@@ -191,7 +454,14 @@ pub fn engine_for(limits: Limits, host: DomHost) -> Option<Engine<DomHost>>
     if !e.set_global(b"document", hnode(0)) || !e.set_global(b"window", Value::VHost(HOST_OBJ.saturating_add(W_REL))) {
         return None;
     }
+    if !e.set_global(b"location", Value::VHost(HOST_OBJ.saturating_add(L_REL))) || !e.set_global(b"history", Value::VHost(HOST_OBJ.saturating_add(H_REL))) {
+        return None;
+    }
     match e.run_more(PRELUDE) {
+        Outcome::Finished => {}
+        _ => return None,
+    }
+    match e.run_more(NET_PRELUDE) {
         Outcome::Finished => Some(e),
         _ => None,
     }
@@ -439,14 +709,111 @@ pub fn load_page(limits: PageLimits, page: &[u8]) -> (Option<Engine<DomHost>>, P
 /// scripts and runs them in document order with the inline ones): its tree (`parse`) and its
 /// engine, no script run yet (None if the heap budget cannot hold the engine's globals). `budget`
 /// as `load_page`'s.
-pub fn load_start(limits: PageLimits, page: &[u8]) -> Option<Engine<DomHost>>
+/// (Wave 38) `loc`: `location`'s parts by name, `cookie`: `document.cookie`, as the browser gives
+/// them.
+pub fn load_start(limits: PageLimits, page: &[u8], loc: Vec<Pair>, cookie: Vec<u8>) -> Option<Engine<DomHost>>
     ensures budget {
         (e : _) → result ≡ Some e → (e.st.steps ≤ limits.script.steps) × (e.st.limit ≡ limits.script.heap)
     }
 {
     let dom = crate::build::parse(page, limits.max_nodes, limits.max_bytes);
-    let host = DomHost::new(dom, limits.max_log, limits.max_items);
+    let mut host = DomHost::new(dom, limits.max_log, limits.max_items);
+    host.net.loc = loc;
+    host.net.cookie = cookie;
     engine_for(limits.script, host)
+}
+
+/// (Wave 38) What the page's scripts asked of the browser since it last looked (cookies to set,
+/// an address to go to, a reload or going back, requests); the page keeps what the browser told
+/// it and its next request id.
+pub fn take_net(e: &mut Engine<DomHost>) -> Net
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    let out = Net {
+        loc: Vec::new(),
+        cookie: Vec::new(),
+        sets: core::mem::replace(&mut h.net.sets, Vec::new()),
+        go: core::mem::replace(&mut h.net.go, None),
+        act: h.net.act,
+        out: core::mem::replace(&mut h.net.out, Vec::new()),
+        next: h.net.next,
+    };
+    h.net.act = 0;
+    let _ = e.swap_host(h);
+    out
+}
+
+/// (Wave 38) `document.cookie` becomes `cookie` (the browser's cookies for the page after the
+/// scripts set some).
+pub fn set_cookie_text(e: &mut Engine<DomHost>, cookie: Vec<u8>)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.net.cookie = cookie;
+    let _ = e.swap_host(h);
+}
+
+/// (Wave 38) Runs the promise jobs queued (`__drain`). True if a budget ran out.
+pub fn drain(e: &mut Engine<DomHost>, errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let o = e.run_more(b"__drain();");
+    match error_line(&o, b"promise jobs") {
+        Some(line) => errors.push(line),
+        None => {}
+    }
+    exhausted(&o)
+}
+
+/// (Wave 38) The answer to request `id` (`__net`): its status (0: refused or failed, `why` says
+/// why), headers (`Name: value` lines), body and final address; the request's `fetch` promise or
+/// `XMLHttpRequest` handlers run, then the promise jobs. True if a budget ran out.
+pub fn net_done(e: &mut Engine<DomHost>, id: usize, status: usize, headers: &[u8], body: &[u8], url: &[u8], why: &[u8], errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut src = copy(b"__net_done(");
+    script::push_decimal(&mut src, id);
+    src.push(44);
+    script::push_decimal(&mut src, status);
+    src.push(44);
+    js_str(&mut src, headers);
+    src.push(44);
+    js_str(&mut src, body);
+    src.push(44);
+    js_str(&mut src, url);
+    src.push(44);
+    js_str(&mut src, why);
+    src.extend_from_slice(b"); __drain();");
+    let o = e.run_more(src.as_slice());
+    match error_line(&o, b"fetch") {
+        Some(line) => errors.push(line),
+        None => {}
+    }
+    exhausted(&o)
+}
+
+/// (Wave 38) `t` as a script string literal: quotes, backslashes and control bytes escaped, other
+/// bytes as they are.
+fn js_str(out: &mut Vec<u8>, t: &[u8]) {
+    out.push(34);
+    for &b in t {
+        if b == 34 || b == 92 {
+            out.push(92);
+            out.push(b);
+        } else if b < 32 || b == 127 {
+            out.extend_from_slice(b"\\x");
+            out.push(hex_digit(b / 16));
+            out.push(hex_digit(b % 16));
+        } else {
+            out.push(b);
+        }
+    }
+    out.push(34);
+}
+
+fn hex_digit(d: u8) -> u8 {
+    if d < 10 { 48 + d } else if d < 16 { 87 + d } else { 48 }
 }
 
 /// (Wave 38) Runs one script's text in the page's engine (`Engine::run_more`); a line for it
