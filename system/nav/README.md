@@ -74,7 +74,8 @@ impl Session {
 - **`Session::page_title()`** (wave 14): `title_for` of the response the page shown came from (noted
   by `step_load` when it shows a page, through `note_title`, whose `kept` clause says it changes
   nothing else, so `step_load`'s clauses are unchanged), while the browser still shows that page
-  (same target and depth); else empty. Which title is returned is only tested (desktop, web).
+  (same target and depth); else empty. Not proved and not tested yet: tests/desktop.py serves .doc
+  pages only, so its windows keep the first-line title (title_for is empty for them).
   The desktop does not call it yet (it titles a window by the page's first line).
 - **`render(ct, body, url)`**:
   - the body as it is, if the media type of `ct` (before `;`, blanks dropped, lower case) is

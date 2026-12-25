@@ -177,7 +177,8 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
 - **The page title**: `worker::page_title(b)`: exactly the first laid-out line's prefix and text
   of the page, else the page's address (`specs.title_of`). Wave 14: a window's title is nav's
   `Session::page_title` (`title_for` of the response the page shown came from: an HTML page's
-  `<title>`) when that is not empty, else `page_title(b)`; the choice itself is only tested.
+  `<title>`) when that is not empty, else `page_title(b)`. Not proved; tests/desktop.py covers only
+  the fallback (its pages are .doc), the HTML-title case is untested.
 - **Images (wave 14, only tested)**: after a page is shown from a response, the worker fetches its
   images (`nav`'s `images_begin`, `image_next`, `image_step`), one fetch at a time across all
   windows (`active` counts image fetches too; a page load waiting goes first, `start_next`), each
