@@ -1,0 +1,451 @@
+//! The heap: strings and cells, every allocation charged against the budget
+//! (`specs/Heap.antt`). Reads out of range see an empty string or an empty object; writes out of
+//! range do nothing.
+
+use crate::*;
+use std::mem;
+
+/// Spends one step: false (and no change) when none is left.
+pub fn tick<H: Host>(st: &mut St<H>) -> bool
+    ensures { (result, st.new) ≡ specs.tick st.old }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if st.steps == 0 {
+        return false;
+    }
+    st.steps -= 1;
+    true
+}
+
+/// Charges n units of heap: false (and no change) if that would pass the budget.
+pub fn charge<H: Host>(st: &mut St<H>, n: usize) -> bool
+    ensures { (result, st.new) ≡ specs.charge n st.old }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if n > st.limit.saturating_sub(st.used) {
+        return false;
+    }
+    st.used += n;
+    true
+}
+
+/// A new string; None (and no change) if the heap is full.
+pub fn new_str<H: Host>(st: &mut St<H>, b: Vec<u8>) -> Option<usize>
+    ensures { (result, st.new) ≡ specs.new_str st.old b }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if !charge(st, b.len() + 1) {
+        return None;
+    }
+    st.strs.push(b);
+    Some(st.strs.len() - 1)
+}
+
+/// The units a cell costs beyond its first: one per variable, property or element.
+pub fn cell_size(c: &Cell) -> usize
+    ensures { result ≡ specs.cell_size c.now }
+{
+    match c {
+        Cell::CScope(_, bs) => bs.len(),
+        Cell::CObj(ps) => ps.len(),
+        Cell::CArr(vs) => vs.len(),
+        Cell::CFun(_, _) => 0,
+    }
+}
+
+/// A new cell; None (and no change) if the heap is full.
+pub fn alloc<H: Host>(st: &mut St<H>, c: Cell) -> Option<usize>
+    ensures { (result, st.new) ≡ specs.alloc st.old c }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if !charge(st, cell_size(&c) + 1) {
+        return None;
+    }
+    st.cells.push(c);
+    Some(st.cells.len() - 1)
+}
+
+/// The bytes of string s.
+pub fn str_of<'a, H: Host>(st: &'a St<H>, s: usize) -> &'a [u8]
+    ensures { result.now ≡ specs.str_at st.now s }
+{
+    if s < st.strs.len() { st.strs[s].as_slice() } else { b"" }
+}
+
+/// Takes cell c out, leaving `CFun(0, 0)` in its place (an empty object if c is out of range).
+pub fn take_cell<H: Host>(st: &mut St<H>, c: usize) -> Cell
+    requires { c < length st.old.cells }
+    ensures { (result, st.new) ≡ specs.take_cell st.old c }
+    ensures spent { specs.Spent st.old st.new }
+{
+    mem::replace(&mut st.cells[c], Cell::CFun(0, 0))
+}
+
+/// Puts a cell at c.
+pub fn put_cell<H: Host>(st: &mut St<H>, c: usize, cell: Cell)
+    requires { c < length st.old.cells }
+    requires { specs.put_size st.old c cell ≤ st.old.used }
+    ensures { st.new ≡ specs.put_cell st.old c cell }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c < st.cells.len() {
+        st.cells[c] = cell;
+    }
+}
+
+/// What kind cell c is: `K_SCOPE`, `K_OBJ`, `K_ARR` or `K_FUN`.
+pub fn kind<H: Host>(st: &St<H>, c: usize) -> usize
+    ensures { result ≡ specs.kind st.now c }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CScope(_, _) => K_SCOPE,
+            Cell::CObj(_) => K_OBJ,
+            Cell::CArr(_) => K_ARR,
+            Cell::CFun(_, _) => K_FUN,
+        }
+    } else {
+        K_OBJ
+    }
+}
+
+/// The parent of scope c (c itself if it is no scope).
+pub fn parent<H: Host>(st: &St<H>, c: usize) -> usize
+    ensures { result ≡ specs.parent st.now c }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CScope(q, _) => *q,
+            _ => c,
+        }
+    } else {
+        c
+    }
+}
+
+/// The index of the first variable named `name` in a list of variables.
+fn find_bind(bs: &[Bind], name: usize) -> Option<usize>
+    ensures { result ≡ specs.find_bind bs.now name }
+{
+    let mut i = 0;
+    while i < bs.len() {
+        if bs[i].name == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of variable `name` in scope c, if c is a scope that has it.
+pub fn bind_in<H: Host>(st: &St<H>, c: usize, name: usize) -> Option<usize>
+    ensures { result ≡ specs.bind_in st.now c name }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CScope(_, bs) => find_bind(bs.as_slice(), name),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Variable i of scope c (an undefined, ready, mutable one if there is none).
+pub fn bind_at<H: Host>(st: &St<H>, c: usize, i: usize) -> Bind
+    ensures { result ≡ specs.bind_at st.now c i }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CScope(_, bs) => {
+                if i < bs.len() {
+                    bs[i]
+                } else {
+                    Bind { name: 0, val: Value::VUndef, konst: false, ready: true }
+                }
+            }
+            _ => Bind { name: 0, val: Value::VUndef, konst: false, ready: true },
+        }
+    } else {
+        Bind { name: 0, val: Value::VUndef, konst: false, ready: true }
+    }
+}
+
+/// Where variable `name` is, seen from scope env: the scope and the index, searching outward
+/// through at most `fuel` scopes and ending at the global scope (cell 0).
+pub fn lookup<H: Host>(st: &St<H>, env: usize, name: usize) -> Option<(usize, usize)>
+    ensures { result ≡ specs.lookup st.now env name }
+{
+    let mut c = env;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match bind_in(st, c, name) {
+            Some(i) => return Some((c, i)),
+            None => {}
+        }
+        if c == 0 {
+            return None;
+        }
+        c = parent(st, c);
+        fuel -= 1;
+    }
+    None
+}
+
+/// Sets variable i of scope c.
+pub fn set_bind<H: Host>(st: &mut St<H>, c: usize, i: usize, b: Bind)
+    ensures { st.new ≡ specs.set_bind st.old c i b }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return;
+    }
+    match take_cell(st, c) {
+        Cell::CScope(q, bs) => {
+            let mut bs = bs;
+            if i < bs.len() {
+                bs[i] = b;
+            }
+            put_cell(st, c, Cell::CScope(q, bs));
+        }
+        other => put_cell(st, c, other),
+    }
+}
+
+/// Adds a variable to scope c, charging one unit: false if the heap is full.
+pub fn add_bind<H: Host>(st: &mut St<H>, c: usize, b: Bind) -> bool
+    ensures { (result, st.new) ≡ specs.add_bind st.old c b }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return charge(st, 1);
+    }
+    if !charge(st, 1) {
+        return false;
+    }
+    match take_cell(st, c) {
+        Cell::CScope(q, bs) => {
+            let mut bs = bs;
+            bs.push(b);
+            put_cell(st, c, Cell::CScope(q, bs));
+        }
+        other => put_cell(st, c, other),
+    }
+    true
+}
+
+/// Byte-wise equality of two strings.
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_eq a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The index of the property with key bytes k among ps.
+fn find_prop<H: Host>(st: &St<H>, ps: &[Entry], k: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.find_prop st.now ps.now k.now }
+{
+    let mut i = 0;
+    while i < ps.len() {
+        if bytes_eq(str_of(st, ps[i].key), k) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The index of the property with key bytes k of object c, if c is an object that has it.
+pub fn prop_in<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.prop_in st.now c k.now }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CObj(ps) => find_prop(st, ps.as_slice(), k),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Property i of object c (undefined under key 0 if there is none).
+pub fn prop_at<H: Host>(st: &St<H>, c: usize, i: usize) -> Entry
+    ensures { result ≡ specs.prop_at st.now c i }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CObj(ps) => {
+                if i < ps.len() { ps[i] } else { Entry { key: 0, val: Value::VUndef } }
+            }
+            _ => Entry { key: 0, val: Value::VUndef },
+        }
+    } else {
+        Entry { key: 0, val: Value::VUndef }
+    }
+}
+
+/// The number of properties of object c, or of elements of array c (0 for other cells).
+pub fn count<H: Host>(st: &St<H>, c: usize) -> usize
+    ensures { result ≡ specs.count st.now c }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CObj(ps) => ps.len(),
+            Cell::CArr(vs) => vs.len(),
+            _ => 0,
+        }
+    } else {
+        0
+    }
+}
+
+/// Element i of array c (undefined if there is none).
+pub fn elem_at<H: Host>(st: &St<H>, c: usize, i: usize) -> Value
+    ensures { result ≡ specs.elem_at st.now c i }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CArr(vs) => if i < vs.len() { vs[i] } else { Value::VUndef },
+            _ => Value::VUndef,
+        }
+    } else {
+        Value::VUndef
+    }
+}
+
+/// The function node and scope of closure c (0, 0 if c is no closure).
+pub fn fun_at<H: Host>(st: &St<H>, c: usize) -> (usize, usize)
+    ensures { result ≡ specs.fun_at st.now c }
+{
+    if c < st.cells.len() {
+        match &st.cells[c] {
+            Cell::CFun(f, e) => (*f, *e),
+            _ => (0, 0),
+        }
+    } else {
+        (0, 0)
+    }
+}
+
+/// Sets property key s of object c to v: in place if it exists, else appended (one unit).
+/// False if the heap is full.
+pub fn set_prop<H: Host>(st: &mut St<H>, c: usize, s: usize, v: Value) -> bool
+    ensures { (result, st.new) ≡ specs.set_prop st.old c s v }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return charge(st, 1);
+    }
+    let k = {
+        let mut kb = Vec::new();
+        kb.extend_from_bytes(str_of(st, s));
+        kb
+    };
+    match prop_in(st, c, k.as_slice()) {
+        Some(i) => {
+            match take_cell(st, c) {
+                Cell::CObj(ps) => {
+                    let mut ps = ps;
+                    if i < ps.len() {
+                        ps[i] = Entry { key: s, val: v };
+                    }
+                    put_cell(st, c, Cell::CObj(ps));
+                }
+                other => put_cell(st, c, other),
+            }
+            true
+        }
+        None => {
+            if !charge(st, 1) {
+                return false;
+            }
+            match take_cell(st, c) {
+                Cell::CObj(ps) => {
+                    let mut ps = ps;
+                    ps.push(Entry { key: s, val: v });
+                    put_cell(st, c, Cell::CObj(ps));
+                }
+                other => put_cell(st, c, other),
+            }
+            true
+        }
+    }
+}
+
+/// Sets element i of array c (in range only).
+pub fn set_elem<H: Host>(st: &mut St<H>, c: usize, i: usize, v: Value)
+    ensures { st.new ≡ specs.set_elem st.old c i v }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return;
+    }
+    match take_cell(st, c) {
+        Cell::CArr(vs) => {
+            let mut vs = vs;
+            if i < vs.len() {
+                vs[i] = v;
+            }
+            put_cell(st, c, Cell::CArr(vs));
+        }
+        other => put_cell(st, c, other),
+    }
+}
+
+/// Appends an element to array c, charging one unit: false if the heap is full.
+pub fn push_elem<H: Host>(st: &mut St<H>, c: usize, v: Value) -> bool
+    ensures { (result, st.new) ≡ specs.push_elem st.old c v }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return charge(st, 1);
+    }
+    if !charge(st, 1) {
+        return false;
+    }
+    match take_cell(st, c) {
+        Cell::CArr(vs) => {
+            let mut vs = vs;
+            vs.push(v);
+            put_cell(st, c, Cell::CArr(vs));
+        }
+        other => put_cell(st, c, other),
+    }
+    true
+}
+
+/// Removes the last element of array c: it, or undefined if there is none.
+pub fn pop_elem<H: Host>(st: &mut St<H>, c: usize) -> Value
+    ensures { (result, st.new) ≡ specs.pop_elem st.old c }
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return Value::VUndef;
+    }
+    match take_cell(st, c) {
+        Cell::CArr(vs) => {
+            let mut vs = vs;
+            let v = match vs.pop() {
+                Some(x) => x,
+                None => Value::VUndef,
+            };
+            put_cell(st, c, Cell::CArr(vs));
+            v
+        }
+        other => {
+            put_cell(st, c, other);
+            Value::VUndef
+        }
+    }
+}

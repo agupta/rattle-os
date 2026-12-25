@@ -1,0 +1,234 @@
+//! Unit tests of the lexer, the parser and the engine.
+
+use crate::*;
+
+#[partial]
+fn parses(src: &[u8]) -> bool {
+    match parse(src) {
+        Ok(_) => true,
+        Err(_) => false,
+    }
+}
+
+#[partial]
+fn error(src: &[u8]) -> usize {
+    match parse(src) {
+        Ok(_) => 0,
+        Err(e) => e.what,
+    }
+}
+
+#[test]
+#[partial]
+fn parses_basics() {
+    assert!(parses(b"var x = 1 + 2 * 3; let y = x; const z = 'a\\n';"));
+    assert!(parses(b"function f(a, b) { return a + b } f(1, 2)"));
+    assert!(parses(b"if (x) { y() } else z()\nwhile (i < 10) i++\ndo { i-- } while (i > 0)"));
+    assert!(parses(b"for (let i = 0; i < 3; i++) { if (i) continue; else break }"));
+    assert!(parses(b"for (const x of [1, 2, 3]) console.log(x)"));
+    assert!(parses(b"try { throw new Error('x') } catch (e) { e.message } finally { 1 }"));
+    assert!(parses(b"const f = (a, b) => a * b; const g = x => { return x }; const h = () => 1;"));
+    assert!(parses(b"let o = { a: 1, 'b': 2, 3: 4, c, d() { return 5 }, if: 6 }; o.if + o['b']"));
+    assert!(parses(b"let s = `a${1 + 2}b${`c${3}`}d`;"));
+    assert!(parses(b"a = b ? c : d ? e : f; x += 1; x -= 1; x *= 2; x /= 2; x %= 3;"));
+    assert!(parses(b"typeof x === 'number' && !y || z ?? w; 'a' in o; -x; +y;"));
+    assert!(parses(b"var a = 1, b, c = 3\nlet d = 0x1F + 0o17 + 0b101 + 1e3 + 1.5e1 + 2.0"));
+    assert!(parses(b"// comment\n/* block\ncomment */ x"));
+    assert!(parses(b""));
+}
+
+#[test]
+#[partial]
+fn rejects() {
+    assert!(error(b"var = 1") == E_UNEXPECTED);
+    assert!(error(b"x = 1.5") == E_NUMBER);
+    assert!(error(b"x = 9007199254740992") == E_NUMBER);
+    assert!(error(b"x = 9007199254740991") == 0);
+    assert!(error(b"x = 1e400") == E_NUMBER);
+    assert!(error(b"'abc") == E_STRING);
+    assert!(error(b"a b") == E_SEMI);
+    assert!(error(b"1 = 2") == E_TARGET);
+    assert!(error(b"class A {}") == E_UNSUPPORTED);
+    assert!(error(b"/* x") == E_COMMENT);
+    assert!(error(b"x = `abc") == E_TEMPLATE);
+    assert!(error(b"x = a ** 2") == E_CHAR);
+    assert!(error(b"function f() { return\nx }") == 0);
+    assert!(error(b"throw\nx") == E_UNEXPECTED);
+}
+
+#[test]
+#[partial]
+fn deep_nesting_is_an_error() {
+    let mut src = Vec::new();
+    let mut i = 0;
+    while i < 100000 {
+        src.push(40);
+        i += 1;
+    }
+    assert!(error(src.as_slice()) == E_DEEP);
+    let mut src2 = Vec::new();
+    let mut j = 0;
+    while j < 100000 {
+        src2.push(123);
+        j += 1;
+    }
+    assert!(error(src2.as_slice()) == E_DEEP);
+    let mut src3 = Vec::new();
+    let mut k = 0;
+    while k < 30 {
+        src3.push(40);
+        k += 1;
+    }
+    src3.push(49);
+    let mut k2 = 0;
+    while k2 < 30 {
+        src3.push(41);
+        k2 += 1;
+    }
+    assert!(error(src3.as_slice()) == 0);
+}
+
+const NAMES: [&[u8]; 1] = [b"console.log"];
+
+/// Runs a script with generous budgets: its console output, and whether it threw.
+#[partial]
+pub fn run_console(src: &[u8]) -> (Vec<u8>, bool) {
+    let limits = Limits { steps: 10_000_000, heap: 1 << 24, depth: 2000 };
+    let (outcome, console) = run(limits, src, Console { out: Vec::new() }, &NAMES);
+    let uncaught = match outcome {
+        Outcome::Finished => false,
+        Outcome::Uncaught(_) => true,
+        _ => {
+            assert!(false);
+            false
+        }
+    };
+    (console.out, uncaught)
+}
+
+/// How a run with the given budgets ends: 0 finished, 1 uncaught, 2 steps, 3 heap, 4 depth,
+/// 5 syntax; and the uncaught text.
+#[partial]
+fn ending(src: &[u8], steps: usize, heap: usize, depth: usize) -> (usize, Vec<u8>) {
+    let limits = Limits { steps, heap, depth };
+    let (outcome, _) = run(limits, src, Console { out: Vec::new() }, &NAMES);
+    match outcome {
+        Outcome::Finished => (0, Vec::new()),
+        Outcome::Uncaught(t) => (1, t),
+        Outcome::OutOfSteps => (2, Vec::new()),
+        Outcome::OutOfHeap => (3, Vec::new()),
+        Outcome::TooDeep => (4, Vec::new()),
+        Outcome::Syntax(_) => (5, Vec::new()),
+    }
+}
+
+#[test]
+#[partial]
+fn budgets_are_outcomes() {
+    let big = 1 << 24;
+    assert!(ending(b"while (true) {}", 1000, big, 100).0 == 2);
+    assert!(ending(b"for (;;) { let a = 1 }", 100000, big, 100).0 == 2);
+    assert!(ending(b"let a = []; while (true) a.push('xxxx')", 10_000_000, 5000, 100).0 == 3);
+    assert!(ending(b"let s = 'x'; while (true) s = s + s", 10_000_000, 100000, 100).0 == 3);
+    assert!(ending(b"function f(n) { return f(n + 1) } f(0)", 10_000_000, big, 300).0 == 4);
+    assert!(ending(b"const a = [1, 2]; a[100000000] = 1", 10_000_000, 1000, 100).0 == 3);
+    // A halt is not an exception: try cannot catch it, and finally does not run.
+    assert!(ending(b"try { while (true) {} } catch (e) {} finally { x.y }", 1000, big, 100).0 == 2);
+    assert!(ending(b"1 +", 1000, big, 100).0 == 5);
+    // Texts and JSON of shared structure cost a step per element, so they cannot take
+    // exponential time.
+    assert!(ending(b"let a = [1]; for (let i = 0; i < 60; i++) a = [a, a]; String(a)", 100000, big, 100).0 == 2);
+    assert!(ending(b"let a = [1]; for (let i = 0; i < 60; i++) a = [a, a]; JSON.stringify(a)", 100000, big, 100).0 == 2);
+    assert!(ending(b"let a = [1]; for (let i = 0; i < 60; i++) a = [a, a]; a.join()", 100000, big, 100).0 == 2);
+    // Setting up the globals needs some heap.
+    assert!(ending(b"1", 1000, 10, 100).0 == 3);
+    assert!(ending(b"1", 1000, big, 100).0 == 0);
+    // The depth budget runs out before the machine stack does, however deep the nesting.
+    let mut deep = Vec::new();
+    let mut i = 0;
+    while i < 1000 {
+        deep.extend_from_slice(b"[");
+        i += 1;
+    }
+    assert!(ending(deep.as_slice(), 1000000, big, 1500).0 == 5 || ending(deep.as_slice(), 1000000, big, 1500).0 == 4);
+}
+
+#[test]
+#[partial]
+fn exact_numbers() {
+    let big = 1 << 24;
+    let (k, t) = ending(b"1 / 3", 1000, big, 100);
+    assert!(k == 1 && t.as_slice() == b"RangeError: number out of the exact range");
+    assert!(ending(b"9007199254740991 + 1", 1000, big, 100).0 == 1);
+    assert!(ending(b"-9007199254740991 - 1", 1000, big, 100).0 == 1);
+    assert!(ending(b"94906267 * 94906267", 1000, big, 100).0 == 1);
+    assert!(ending(b"1 / 0", 1000, big, 100).0 == 1);
+    assert!(ending(b"+'1.5'", 1000, big, 100).0 == 1);
+    assert!(ending(b"try { 1 / 2 } catch (e) { if (e.name !== 'RangeError') throw 0 }", 1000, big, 100).0 == 0);
+    assert!(ending(b"if (0 / 0 === 0 / 0 || 6 / 3 !== 2 || '1.5' == 1) throw 0", 1000, big, 100).0 == 0);
+    assert!(ending(b"if (parseInt('99999999999999999') !== 1) throw 0", 1000, big, 100).0 == 1);
+    let (k2, t2) = ending(b"throw new TypeError('bad')", 1000, big, 100);
+    assert!(k2 == 1 && t2.as_slice() == b"TypeError: bad");
+    let (k3, t3) = ending(b"throw 'plain'", 1000, big, 100);
+    assert!(k3 == 1 && t3.as_slice() == b"plain");
+}
+
+#[test]
+#[partial]
+fn embedding_calls_back() {
+    let limits = Limits { steps: 100000, heap: 1 << 20, depth: 200 };
+    let program = match parse(b"let count = 0; function handler(n) { count += n; console.log('got', n, count); return count * 2; }") {
+        Ok(p) => p,
+        Err(_) => {
+            assert!(false);
+            return;
+        }
+    };
+    let (mut engine, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
+    assert!(ok);
+    match engine.run_main() {
+        Outcome::Finished => {}
+        _ => assert!(false),
+    }
+    let handler = match engine.global(b"handler") {
+        Some(v) => v,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut args = Vec::new();
+    args.push(Value::VInt(5));
+    match engine.call(handler, args) {
+        (Outcome::Finished, Value::VInt(10)) => {}
+        _ => assert!(false),
+    }
+    let mut args2 = Vec::new();
+    args2.push(Value::VInt(2));
+    match engine.call(handler, args2) {
+        (Outcome::Finished, Value::VInt(14)) => {}
+        _ => assert!(false),
+    }
+    assert!(engine.st.host.out.as_slice() == b"got 5 5\ngot 2 7\n");
+}
+
+/// The printed text of a program (empty if it does not parse).
+#[partial]
+pub fn printed(src: &[u8]) -> Vec<u8> {
+    match parse(src) {
+        Ok(p) => print(&p),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[test]
+#[partial]
+fn jumps_need_loops_and_functions() {
+    assert!(error(b"break") == E_JUMP);
+    assert!(error(b"continue;") == E_JUMP);
+    assert!(error(b"return 1") == E_JUMP);
+    assert!(error(b"while (1) { function f() { break } }") == E_JUMP);
+    assert!(error(b"for (;;) { const g = () => { continue } }") == E_JUMP);
+    assert!(parses(b"while (1) { if (x) break; else continue } function f() { for (;;) return 1 }"));
+    assert!(parses(b"do { break } while (1); for (const x of a) { continue }"));
+}

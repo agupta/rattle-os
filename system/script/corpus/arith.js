@@ -1,0 +1,11 @@
+console.log(1 + 2 * 3, (1 + 2) * 3, 10 - 4 - 3, 2 * 3 % 4);
+console.log(7 / 7, 12 / 4, -12 / 4, 0 / 5);
+console.log(7 % 3, -7 % 3, 7 % -3, 0 % 3);
+console.log(0 / 0, 5 % 0, NaN + 1, undefined + 1);
+console.log(9007199254740991, -9007199254740991, 9007199254740990 + 1);
+console.log(1e3, 0x1f, 0o17, 0b101, 1.5e1, 10.0);
+console.log(-(-3), +"42", +"", +" 12 ", +"0x10", +"abc", -"5");
+let x = 5; x += 3; x -= 1; x *= 2; x %= 5; console.log(x);
+let y = 10; y /= 5; console.log(y);
+let i = 0; console.log(i++, i, ++i, i, i--, i, --i, i);
+console.log(2 - "1", "3" * "4", true + 1, null + 1, false * 3);

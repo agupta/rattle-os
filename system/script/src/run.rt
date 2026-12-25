@@ -1,0 +1,297 @@
+//! Running a script: `run(limits, source, host)`, and `Engine` for embedders that keep a
+//! script's state and call its functions later (event handlers).
+
+use crate::*;
+use crate::heap::*;
+use crate::ops::*;
+use crate::eval::{invoke, run_program};
+use crate::parse::parse;
+
+/// The budgets of a run.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    /// Expressions and statements evaluated, at most.
+    pub steps: usize,
+    /// Heap units allocated, at most: a string costs its length + 1, a scope, object, array or
+    /// closure 1 + its entries when made and 1 for each entry added later.
+    pub heap: usize,
+    /// Nested evaluations, at most (each takes a bounded machine-stack frame).
+    pub depth: usize,
+}
+
+/// How a run ended.
+#[derive(Drop)]
+pub enum Outcome {
+    /// The script ran to its end.
+    Finished,
+    /// The script threw a value it did not catch: its text (for an error object,
+    /// `name: message`).
+    Uncaught(Vec<u8>),
+    /// The step budget ran out.
+    OutOfSteps,
+    /// The heap budget ran out.
+    OutOfHeap,
+    /// The depth budget ran out.
+    TooDeep,
+    /// The source is not in the language.
+    Syntax(SynErr),
+}
+
+/// A script's state between calls: the program and its heap.
+#[derive(Drop)]
+pub struct Engine<H> {
+    pub program: Program,
+    pub st: St<H>,
+    pub depth: usize,
+}
+
+/// The text of an uncaught value: `name: message` for an object with both, else its text.
+pub fn uncaught_text<H: Host>(st: &mut St<H>, v: Value) -> Vec<u8>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut out = Vec::new();
+    match v {
+        Value::VRef(c) => {
+            if kind(st, c) == K_OBJ {
+                match (prop_in(st, c, b"name"), prop_in(st, c, b"message")) {
+                    (Some(i), Some(j)) => {
+                        let n = prop_at(st, c, i).val;
+                        let m = prop_at(st, c, j).val;
+                        let _ = put_text(st, &mut out, n, 4);
+                        let mb = match m {
+                            Value::VStr(s) => str_of(st, s).len(),
+                            _ => 1,
+                        };
+                        if mb > 0 {
+                            out.extend_from_slice(b": ");
+                            let _ = put_text(st, &mut out, m, 4);
+                        }
+                        return out;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    // Its text costs steps too; when they run out the text is cut short.
+    if put_text(st, &mut out, v, 64) != 0 {
+        out.extend_from_slice(b"...");
+    }
+    out
+}
+
+fn outcome<H: Host>(st: &mut St<H>, r: Done) -> Outcome
+    ensures spent { specs.Spent st.old st.new }
+{
+    match r {
+        Done::DHalt(h) => {
+            if h == H_STEPS { Outcome::OutOfSteps } else if h == H_HEAP { Outcome::OutOfHeap } else { Outcome::TooDeep }
+        }
+        Done::DThrow(v) => Outcome::Uncaught(uncaught_text(st, v)),
+        _ => Outcome::Finished,
+    }
+}
+
+/// Binds a global (in scope 0): false if the heap runs out.
+fn global<H: Host>(st: &mut St<H>, name: usize, v: Value) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    match bind_in(st, 0, name) {
+        Some(i) => {
+            set_bind(st, 0, i, Bind { name, val: v, konst: false, ready: true });
+            true
+        }
+        None => add_bind(st, 0, Bind { name, val: v, konst: false, ready: true }),
+    }
+}
+
+/// The atom of a name in the program's atom table, adding it to the string heap if new.
+fn name_atom<H: Host>(st: &mut St<H>, name: &[u8]) -> Option<usize>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut i = 0;
+    while i < st.strs.len() {
+        if bytes_eq(st.strs[i].as_slice(), name) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    let mut b = Vec::new();
+    b.extend_from_slice(name);
+    new_str(st, b)
+}
+
+/// Binds host function `id` under `name`: `a.b` makes (or reuses) a global object `a` with a
+/// property `b`. False if the heap runs out.
+fn bind_host<H: Host>(st: &mut St<H>, name: &[u8], id: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut dot = name.len();
+    let mut i = 0;
+    while i < name.len() {
+        if name[i] == 46 {
+            dot = i;
+            break;
+        }
+        i += 1;
+    }
+    if dot == name.len() {
+        return match name_atom(st, name) {
+            Some(a) => global(st, a, Value::VHost(id)),
+            None => false,
+        };
+    }
+    let a = match name_atom(st, &name[0..dot]) {
+        Some(a) => a,
+        None => return false,
+    };
+    let obj = match bind_in(st, 0, a) {
+        Some(j) => match bind_at(st, 0, j).val {
+            Value::VRef(c) => if kind(st, c) == K_OBJ { Some(c) } else { None },
+            _ => None,
+        },
+        None => None,
+    };
+    let c = match obj {
+        Some(c) => c,
+        None => match alloc(st, Cell::CObj(Vec::new())) {
+            Some(c) => {
+                if !global(st, a, Value::VRef(c)) {
+                    return false;
+                }
+                c
+            }
+            None => return false,
+        },
+    };
+    let k = match name_atom(st, &name[dot + 1..]) {
+        Some(k) => k,
+        None => return false,
+    };
+    set_prop(st, c, k, Value::VHost(id))
+}
+
+/// Sets up the heap for a program: its atoms as the first strings, the global scope as cell
+/// 0, the built-in globals, and the host functions (`names[i]` is host function i). The
+/// second part is false if the heap budget is too small for that.
+pub fn start<H: Host>(limits: Limits, program: Program, host: H, names: &[&[u8]]) -> (Engine<H>, bool) {
+    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host };
+    let ok = setup(&mut st, &program, names);
+    (Engine { program, st, depth: limits.depth }, ok)
+}
+
+fn setup<H: Host>(st: &mut St<H>, program: &Program, names: &[&[u8]]) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    for a in program.atoms.as_slice() {
+        let mut b = Vec::new();
+        b.extend_from_slice(a.as_slice());
+        if new_str(st, b).is_none() {
+            return false;
+        }
+    }
+    if alloc(st, Cell::CScope(0, Vec::new())).is_none() {
+        return false;
+    }
+    let globals = [
+        (A_UNDEFINED, Value::VUndef), (A_NAN, Value::VNaN), (A_MATH, Value::VNative(N_MATH)),
+        (A_JSON, Value::VNative(N_JSON)), (A_OBJECT, Value::VNative(N_OBJECT)),
+        (A_ARRAY, Value::VNative(N_ARRAY)), (A_STRING, Value::VNative(N_STRING)),
+        (A_NUMBER, Value::VNative(N_NUMBER)), (A_PARSEINT, Value::VNative(N_PARSEINT)),
+        (A_ERROR, Value::VNative(N_ERROR)), (A_TYPEERROR, Value::VNative(N_TYPEERROR)),
+        (A_RANGEERROR, Value::VNative(N_RANGEERROR)),
+    ];
+    for g in globals.iter() {
+        if !global(st, g.0, g.1) {
+            return false;
+        }
+    }
+    let mut id = 0;
+    for n in names {
+        if !bind_host(st, n, id) {
+            return false;
+        }
+        id = id.saturating_add(1);
+    }
+    true
+}
+
+/// Runs a script from source within the limits, calling `host` for host function i (named
+/// `names[i]`). Never panics; every way of ending is an `Outcome`.
+pub fn run<H: Host>(limits: Limits, source: &[u8], host: H, names: &[&[u8]]) -> (Outcome, H) {
+    let program = match parse(source) {
+        Ok(p) => p,
+        Err(e) => return (Outcome::Syntax(e), host),
+    };
+    let (mut engine, ok) = start(limits, program, host, names);
+    if !ok {
+        return (Outcome::OutOfHeap, engine.st.host);
+    }
+    let r = run_program(&mut engine.st, &engine.program, engine.depth);
+    let o = outcome(&mut engine.st, r);
+    (o, engine.st.host)
+}
+
+impl<H: Host> Engine<H> {
+    /// Runs the program's top level.
+    pub fn run_main(&mut self) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let r = run_program(&mut self.st, &self.program, self.depth);
+        outcome(&mut self.st, r)
+    }
+
+    /// Calls a function value (a closure kept by the host, e.g. an event handler) with
+    /// arguments, within the steps and heap left.
+    pub fn call(&mut self, f: Value, args: Vec<Value>) -> (Outcome, Value)
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        match invoke(&mut self.st, &self.program, f, args, self.depth) {
+            Done::DNormal(v) => (Outcome::Finished, v),
+            other => (outcome(&mut self.st, other), Value::VUndef),
+        }
+    }
+
+    /// The value of a global variable (one the script declared with `var`, `let`, `const` or
+    /// `function` at its top level, or a built-in), if there is one.
+    pub fn global(&self, name: &[u8]) -> Option<Value> {
+        let mut i = 0;
+        while i < self.st.strs.len() {
+            if bytes_eq(self.st.strs[i].as_slice(), name) {
+                return match bind_in(&self.st, 0, i) {
+                    Some(j) => {
+                        let b = bind_at(&self.st, 0, j);
+                        if b.ready { Some(b.val) } else { None }
+                    }
+                    None => None,
+                };
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Gives more steps.
+    pub fn add_steps(&mut self, n: usize) {
+        self.st.steps = self.st.steps.saturating_add(n);
+    }
+
+    /// A new string value, charged to the heap.
+    pub fn string(&mut self, b: Vec<u8>) -> Option<Value>
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        match new_str(&mut self.st, b) {
+            Some(s) => Some(Value::VStr(s)),
+            None => None,
+        }
+    }
+
+    /// The bytes of a string value (empty for others).
+    pub fn bytes(&self, v: Value) -> &[u8] {
+        match v {
+            Value::VStr(s) => str_of(&self.st, s),
+            _ => b"",
+        }
+    }
+}

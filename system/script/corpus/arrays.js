@@ -1,0 +1,17 @@
+const a = [1, 2, 3];
+a.push(4, 5);
+console.log(a.length, a.pop(), a.length, a.join("-"));
+console.log(a.map((x, i) => x * i).join(), a.filter(x => x % 2).join());
+let sum = 0; a.forEach(x => { sum += x; }); console.log(sum);
+console.log(a.concat([9, 8], 7).join(), a.slice(1, 3).join(), a.slice(-2).join());
+console.log(a.indexOf(3), a.indexOf(42), a.includes(2), [NaN].includes(NaN), [NaN].indexOf(NaN));
+console.log([].join(), [null, undefined, 1].join(), [[1, 2], [3]].join(";"));
+const b = []; b[3] = "x"; console.log(b.length, b[0], b.join("."));
+b.length = 1; console.log(b.length, b[3]);
+console.log(Array.isArray(b), Array.isArray("b"), typeof b);
+const m = [[1, 2], [3, 4]]; console.log(m[1][0], m.length);
+console.log(String([1, 2, 3]), [1, 2] + "", [] + [], [5] * 2);
+const words = ["b", "a", "c"]; let joined = ""; for (const w of words) joined += w; console.log(joined);
+console.log([1, 2, 3].map(String).join("|"), ["1", "2", "3"].map(Number).join("|"));
+console.log([1, 2, 3, 4].filter((x, i) => i > 1).map(x => x * x).join());
+console.log(2 in a, 10 in a, "length" in a);
