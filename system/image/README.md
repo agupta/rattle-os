@@ -35,8 +35,8 @@ runs four commands over the store's named files (wave 11; `src/files.rt`, below)
 `NAME` is a name `names::name_ok` accepts (1 to 255 bytes of UTF-8, no `/`; for `save`, up to the
 first space); `TEXT` is the rest of the line after that space. A line that is none of these goes to the shell's parser as before.
 
-`tools/rbuild build //image` checks all of it, with no axioms and no `#[unconfined]`. `make test` boots it seven times on
-one disk image (`tests/image.sh`; boots 6 and 7 run `save`, `ls`, `rm`, `cat`, and check the log from the host), then twice more with keys typed on the display's keyboard and the
+`tools/rbuild build //image` checks all of it, with no axioms and no `#[unconfined]`. `make test` boots it nine times on
+one disk image (`tests/image.sh`; boots 6 and 7 run `save`, `ls`, `rm`, `cat`, and check the log from the host; boot 4b tears a record's object, wave 15) and once on a disk of the old log format, which it refuses (boot 8), then twice more with keys typed on the display's keyboard and the
 screen checked pixel by pixel, and the five boots again with no display (`tests/imagescreen.sh`).
 
 ## The screen and the keyboard
@@ -336,7 +336,8 @@ The rest of wave 12 is used as described before it: `//store`'s `Index`, `parse_
 `record_want`; `src/lazy.rt`'s `Lazy` (`commit-holds`, `appended-holds`); `read_exact`
 (`read-into-ok`); `fetch` (`hashed` with no device assumption; `absent`; `io`); `disk_size`; and
 `scan`'s `Scanned d x e repair` (`proofs/Scan.antt`, `scan-record`, `scan-put`, `scan-stop`), with
-`recover-prefix` giving `recover d ≡ view d x`.
+`recover-prefix` giving `recover d ≡ view d x`. (Wave 15 restated `Scanned` and replaced those three
+lemmas: see "A boot that does not hash the disk".)
 
 **Measured.** 64 MiB disk, 3000 objects of 20000 bytes (`tests/bigdisk.py`, log end 60039037);
 QEMU under `tests/bigboot.py`, `get` of the last object then `halt`, on the shared build host (load
@@ -349,12 +350,103 @@ QEMU under `tests/bigboot.py`, `get` of the last object then `halt`, on the shar
 | Linux, max RSS | 126756 KB | 1904 KB | 1944 KB |
 | Linux, wall | 1.07 s | — | 0.99 s |
 
-The boot is still slower than reading the whole disk at 256M: the scan hashes every object (the put
-record carries no hash) and copies each record out of the window. Not added to `make test`: the
+The boot was still slower than reading the whole disk at 256M: the scan hashed every object (the put
+record carried no hash) and copied each record out of the window. Wave 15 (`puthash`, below) reads
+headers only. Not added to `make test`: the
 disk takes about 17 s to generate and the boot 10-14 s on a loaded host, too close to the 1-minute
 limit.
 
 Not started: the roots history (step 7 of `docs/STAGE5.md`'s `lazy2`).
+
+## A boot that does not hash the disk (wave 15, `puthash`)
+
+The log is in format 2 now (`system/store/README.md`): a put record is a 45-byte header (tag 3, the
+object's SHA-256, its length, the CRC-32C of those 41 bytes), then the object. So the standalone
+shell's scan at boot reads only headers: for each record the first 45 bytes at its start (through the
+window, as before), `store::parse_head`, then the next record starts after the object. It reads no
+object and hashes none, except the last record's (below). The index entry of a put is `(hash in
+the header, start + 45, length in the header)`; `next_index` and `Lazy::commit` use `end + 45` too.
+
+**What the scan's theorem gives now (restated).** `scan`'s clause `io` is as before: with every read
+right (`ReadsOk`) and a disk `d` of the size, a returned `(x, e, repair)` has `specs.Scanned d x e
+repair` (`specs/Lazy.antt`). `Scanned` changed:
+
+- `ScanAt d e x`: there is an `ok : Bool` with `Walk d e x ok`, an inductive family that says the
+  record headers read from byte 0 (`head (read d a 45) (length d - a)`, each whole and carrying its
+  checksum, each put's object inside the disk), one record after another, lead to `e` and give the
+  index `x`, with `ok` true exactly when every put among them has an object that hashes to its
+  header's hash; and `ok ≡ true → Prefix (take e d) (view d x)`; and `InLog x.0 e`. The index is
+  pinned to the headers whatever the objects hold; it is pinned to the store `recover` reads (the
+  wave-12 statement) only when every object on the way is intact, a fact about the disk the scan
+  does not check.
+- `e ≤ length d`, `parse (drop e d) ≡ None` (nothing `recover` would read at `e`: no header there,
+  or the last put's object does not hash right), and the repair clauses, as before.
+
+Before wave 15 `Scanned` had `Prefix (take e d) (view d x)` with no condition, because the scan
+hashed every object. The proofs: `scan-put-step`, `scan-root-step`, `scan-none`, `scan-bad`,
+`head-bytes`, `index-undo` (`proofs/Lazy.antt`), and the goal answers in `proofs/Scan.antt`, on
+`//store`'s `parse-head` and its corollaries (`lemmas/Heads.antt`).
+
+**Content is checked at fetch.** `fetch` was already the place where an object is checked: its
+clause `hashed` (no device assumption) says a returned object hashes to the asked hash, and `absent`
+that `None` from the index means no entry. A put whose object is corrupted (a header intact, its
+object's bytes changed) is indexed under its header's hash; `fetch` of that hash reads the bytes,
+finds they don't hash right and answers `None` (the shell prints `error: the disk read failed`);
+never a wrong object. Every other object is read as before, the records after it included (before
+wave 15 the scan stopped at such a record, and the repair then wrote a 0 over its tag, which cut
+off every record after it). What `fetch`'s clause `io` proves with `Holds` (the object is `lookup s
+h`'s) still needs `Holds`, which a disk with a corrupted object does not give for any store; `run`
+calls `Lazy::new` on the scan's result as before (the boot is unproved, `always io { ⊤ }`).
+
+**A torn write vs corruption.** Appends are as before: the record's bytes after its tag are written
+and synced, then the tag (`persist`). So a crash can't leave a committed record whose object is
+partly written, and every record but the last is followed by a record whose tag was written after
+it was synced. The scan therefore checks the last record's object, and only that one: when no
+header parses at `e`, `settle` (`src/main.rt`) reads the object of the last record if it was a put
+and compares its SHA-256 with the header's hash; if it differs (a write torn in it, or the device lost
+part of it), the log ends at that record's start instead, its entry is dropped (`Index::truncate` to
+the length before it), and `repair` is true, so the boot writes a 0 over its tag as for any torn
+record. `settle`'s contract: from `Stopped d x e repair last` (`Scanned` and `Pending`, which keeps
+the walk before the last put) it gives `Scanned` of what it returns. A record torn in its header
+fails `head` (its checksum, or too few bytes), as a torn record failed `parse` before. So the end of
+the log is repaired as before: `tests/image.sh` boot 4 still zeroes the second half of the last
+record (now its header's hash and length) and sees the store before it, and the new boot 4b zeroes
+the second half of the last record's object only (its header whole) and sees the same. A corrupted
+object in any other record is the case of the paragraph above.
+
+**An old disk is refused.** A format-1 log has a put (tag 1) at a record boundary unless it holds
+only roots (whose records are the same bytes in both formats, and read as such). The scan stops at
+that byte 1; `run` then reads the byte at the end (`old_format`) and, if it is 1, prints `fatal: the
+disk's log is in an old format (put records with tag 1); nothing was changed` and exits with status
+1 before the repair, so nothing is written (`tests/image.sh` boot 8 checks the image is unchanged).
+`host::Shell::boot` does the same from the bytes it read. Unproved, as the rest of the boot.
+
+**`host::Shell` and `Journal`.** They keep the in-memory store and read the disk with
+`Store::recover_end`, which reads format 2 (objects checked, as `recover` checks them). Their
+contracts and theorems are unchanged word for word: they are stated with `specs.put_record`,
+`specs.recover`, `appended`, `Prefix`, whose definitions changed with the format, and `//store`'s
+lemmas (`parse-put_record`, `put_record-length`, `prefix-put`, `parse-torn`, `crash-consistency`,
+`round-trip`) were re-proved for it. Nothing had to be restated there. One difference from the
+standalone shell remains: `Journal::boot` stops at a corrupted object (as `recover` does) and the
+repair then zeroes that record's tag, so the desktop and the editor's demo cut the log at a corrupted
+object where the standalone shell reads past it, as both did before wave 15 for any corrupted record.
+
+**Measured** (64 MiB disk, 3000 objects of 20000 bytes, `tests/bigdisk.py` (log end 60039037 in
+format 1, 60135037 in format 2), `tests/bigboot.py`, `get` of the last object then `halt`; the
+wave-14 image on a format-1 disk against this one on a format-2 disk, run one after the other on
+this machine at load about 1; seconds from QEMU's start):
+
+| | before (wave 14, every object hashed) | after (headers only, the last object hashed) |
+|---|---|---|
+| `-m 128M` banner | 5.1 s | 0.5 s |
+| `-m 256M` banner | 5.2 s (5.5 s in an earlier run) | 0.6 s |
+| Linux (`--read-only`, file in the page cache), wall | 0.98 s | 0.02 s |
+| Linux, max RSS | 1908 KB | 1896 KB |
+
+The wave-13 table below was taken under a load of 5 to 11 and is not comparable with these. The
+scan still reads every 64 KiB window of the log when records are smaller than a window, as here (a
+header is in each); a record longer than a window is now skipped without reading its middle. The
+big disk is still not in `make test` (its generation takes about 17 s).
 
 ## What is proved
 
@@ -543,7 +635,9 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   stored text, `ls`, `rm` twice (the second prints `not found`), a reboot, `cat`; the log checked
   from the host. A crash in the middle of a save is proved (`save-boots`), not tested on the nucleus.
 - The torn case on the nucleus: the test zeroes the second half of the last record, boots, sees the
-  store before it, then a new `put` persists over the torn bytes.
+  store before it, then a new `put` persists over the torn bytes. Since wave 15 also with only the
+  second half of the last record's object zeroed, its header whole (boot 4b, `imagelog.py
+  tear-object`): `settle` drops it the same way.
 - Read-only on the nucleus: the disk capability is minted with only the read right, so `disk_out`
   refuses it; the test checks the disk image is byte-for-byte unchanged.
 - The console reader thread, which sends what it reads through `chan`'s many-sender `channel`; the
@@ -574,8 +668,15 @@ that `fsync` acknowledged and on the one-byte commit write landing whole or not 
   limit beyond that is enforced.
 - `host::Shell` (the desktop, the editor's demo) still reads the whole disk into memory at boot and
   keeps every object in memory; the standalone shell does not (wave 13, above).
-- That the scan is fast: it reads each byte of the log once in 64 KiB windows and hashes each object
-  once, measured, not proved.
+- That the scan is fast: it reads each 64 KiB window of the log that holds a record header once and
+  hashes only the last record's object (wave 15), measured, not proved.
+- That the log's objects are intact (wave 15): the scan does not read them, so `Scanned` gives
+  `Prefix (take e d) (view d x)` (the wave-12 statement) only under `Walk d e x true`, every object
+  on the header walk hashing to its header's hash, which nothing checks at boot but for the last
+  record. A corrupted object is found when it is read (`fetch`'s `hashed`), and the session's
+  `Holds`-based clauses say nothing about a disk with one.
+- That a disk of log format 1 is refused (`old_format` in `run`, and in `host::Shell::boot`): read
+  off the code and tested (`tests/image.sh` boot 8), not proved; the boot is unproved.
 - `ReadsOk` (wave 12) is an assumption about the device, as `disk_step` is: a `pread64` or `lseek`
   on the disk answers the disk's bytes and size. `fetch`'s `hashed` clause does not need it.
 - `save-boots`'s second case needs `NoClash` (no two stored objects with one hash) as a hypothesis,
