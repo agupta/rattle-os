@@ -1,5 +1,6 @@
 """A line-by-line transliteration of the decoder's specification (specs/Bits.antt,
-specs/Huffman.antt, specs/Idct.antt, specs/Jpeg.antt) into Python, for the tests: what
+specs/Huffman.antt, specs/Idct.antt, specs/Baseline.antt, specs/Progressive.antt,
+specs/Jpeg.antt) into Python, for the tests: what
 `specs.decode lim b` is for a file b. Each function has the name of the spec's, and computes
 the same thing in the same way (lists are Python lists, `get_or` is `go`, ℤ is int, ℕ's
 subtraction is `sub`), so that the crate's tests check the code against the spec on real files."""
@@ -193,7 +194,7 @@ def idct(cs, base, b, qo):
     return out
 
 
-# ---- Jpeg.antt
+# ---- Baseline.antt
 
 def byte(b, i):
     return go(b, i, 0)
@@ -485,8 +486,8 @@ def pixel(fr, p0, p1, p2, i):
     return argb(s0, s1, s2) if fr['rgb'] else ycc(s0, s1, s2)
 
 
-def decode(lim, b):
-    """specs.decode lim b: None, or (width, height, pixels)."""
+def baseline(lim, b):
+    """specs.baseline lim b: None, or (width, height, pixels)."""
     _tables.clear()
     b = bytes(b)
     w = header(b)
@@ -508,3 +509,332 @@ def decode(lim, b):
         p1, p2 = plane(b, fr, cs, 1), plane(b, fr, cs, 2)
     n = fr['width'] * fr['height']
     return (fr['width'], fr['height'], [pixel(fr, p0, p1, p2, i) for i in range(n)])
+
+
+# ---- Progressive.antt (SOF2): spectral selection and successive approximation (Annex G)
+
+def psegment(m, b, s, e, w):
+    if m == 194 and w['frame'] == 0:
+        return (False, upd(w, pos=e, frame=s))
+    if m == 192 or m == 193:
+        return None
+    return segment(m, b, s, e, w)
+
+
+def pseg_step(b, w):
+    p = w['pos']
+    if byte(b, p) == 255 and p + 2 <= len(b):
+        if byte(b, p + 1) == 255:
+            return (False, upd(w, pos=p + 1))
+        if p + 4 <= len(b) and 2 <= be16(b, p + 2) and p + 2 + be16(b, p + 2) <= len(b):
+            return psegment(byte(b, p + 1), b, p + 4, p + 2 + be16(b, p + 2), w)
+        return None
+    return None
+
+
+def pheader(b):
+    if byte(b, 0) == 255 and byte(b, 1) == 216:
+        return run(lambda w: pseg_step(b, w), len(b) + 1, hdr0())
+    return None
+
+
+def bsegment(m, b, s, e, w):
+    if m == 219:
+        return None
+    return segment(m, b, s, e, w)
+
+
+def bseg_step(b, w):
+    p = w['pos']
+    if byte(b, p) == 255 and byte(b, p + 1) == 217:
+        return (True, upd(w, pos=0))
+    if byte(b, p) == 255 and p + 2 <= len(b):
+        if byte(b, p + 1) == 255:
+            return (False, upd(w, pos=p + 1))
+        if p + 4 <= len(b) and 2 <= be16(b, p + 2) and p + 2 + be16(b, p + 2) <= len(b):
+            return bsegment(byte(b, p + 1), b, p + 4, p + 2 + be16(b, p + 2), w)
+        return None
+    return None
+
+
+def qcomp_ok(b, w, i):
+    f = w['frame']
+    return (hs(b, f, i) in (1, 2)) and (vs(b, f, i) in (1, 2)) and tq(b, f, i) < 4 and go(w['q'], tq(b, f, i), 0) != 0
+
+
+def pframe_ok(lim, b, w):
+    f = w['frame']
+    n = nf(b, w)
+    return f != 0 and byte(b, f) == 8 \
+        and 1 <= be16(b, f + 1) <= 16384 and 1 <= be16(b, f + 3) <= 16384 \
+        and be16(b, f + 3) * be16(b, f + 1) <= lim \
+        and n in (1, 3) \
+        and be16(b, sub(f, 2)) == 8 + 3 * n \
+        and qcomp_ok(b, w, 0) \
+        and (n == 1 or (qcomp_ok(b, w, 1) and qcomp_ok(b, w, 2)
+                        and comp_id(b, f, 0) != comp_id(b, f, 1) and comp_id(b, f, 0) != comp_id(b, f, 2)
+                        and comp_id(b, f, 1) != comp_id(b, f, 2)
+                        and hs(b, f, 0) * vs(b, f, 0) + hs(b, f, 1) * vs(b, f, 1) + hs(b, f, 2) * vs(b, f, 2) <= 10))
+
+
+def which(b, fr_nf, f, cid):
+    # the frame component whose identifier is cid (3 if none)
+    if comp_id(b, f, 0) == cid:
+        return 0
+    if fr_nf == 3 and comp_id(b, f, 1) == cid:
+        return 1
+    if fr_nf == 3 and comp_id(b, f, 2) == cid:
+        return 2
+    return 3
+
+
+def ceil_div(a, d):
+    return nat_div(a + d - 1, d)
+
+
+def comp_w(fr, c):
+    # blocks across of component c alone: ceil(ceil(X * H_c / Hmax) / 8) (A.2.2)
+    return ceil_div(ceil_div(fr['width'] * go(fr['h'], c, 0), fr['hmax']), 8)
+
+
+def comp_h(fr, c):
+    return ceil_div(ceil_div(fr['height'] * go(fr['v'], c, 0), fr['vmax']), 8)
+
+
+def dc_ok(b, w, j):
+    return td(b, w['pos'], j) < 4 and go(w['h'], td(b, w['pos'], j), 0) != 0
+
+
+def ac_ok(b, w, j):
+    return ta(b, w['pos'], j) < 4 and go(w['h'], 4 + ta(b, w['pos'], j), 0) != 0
+
+
+def scan_of(b, fr, w):
+    """The scan header at w['pos'] checked against the frame: a dict, or None."""
+    p, f = w['pos'], w['frame']
+    ns = byte(b, p)
+    ss, se = byte(b, p + 1 + 2 * ns), byte(b, p + 2 + 2 * ns)
+    ah, al = byte(b, p + 3 + 2 * ns) // 16, byte(b, p + 3 + 2 * ns) % 16
+    if not ((ns == 1 or ns == fr['nf']) and be16(b, sub(p, 2)) == 6 + 2 * ns
+            and ((ss == 0 and se == 0) or (1 <= ss and ss <= se and se <= 63 and ns == 1))
+            and al <= 13 and (ah == 0 or ah == al + 1)):
+        return None
+    if ns == 1:
+        c = which(b, fr['nf'], f, byte(b, p + 1))
+        if not (c < 3 and (ss != 0 or ah != 0 or dc_ok(b, w, 0)) and (ss == 0 or ac_ok(b, w, 0))):
+            return None
+        return dict(ns=1, c=c, ss=ss, se=se, ah=ah, al=al, dc=setl([0, 0, 0], c, go(w['h'], td(b, p, 0), 0)),
+                    ac=go(w['h'], 4 + ta(b, p, 0), 0), ri=w['ri'], cw=comp_w(fr, c),
+                    count=comp_w(fr, c) * comp_h(fr, c), upm=1)
+    # every component, in the frame's order (interleaved; only DC scans)
+    if not (byte(b, p + 1) == comp_id(b, f, 0) and byte(b, p + 3) == comp_id(b, f, 1)
+            and byte(b, p + 5) == comp_id(b, f, 2)
+            and (ah != 0 or (dc_ok(b, w, 0) and dc_ok(b, w, 1) and dc_ok(b, w, 2)))):
+        return None
+    return dict(ns=3, c=0, ss=ss, se=se, ah=ah, al=al, dc=[go(w['h'], td(b, p, j), 0) for j in range(3)],
+                ac=0, ri=w['ri'], cw=1, count=blocks(fr), upm=fr['bpm'])
+
+
+def sintervals(sc):
+    return 1 if sc['ri'] == 0 else ceil_div(nat_div(sc['count'], sc['upm']), sc['ri'])
+
+
+def scomp(fr, sc, n):
+    return sc['c'] if sc['ns'] == 1 else comp_of(fr, nat_mod(n, fr['bpm']))
+
+
+def sindex(fr, sc, n):
+    return bindex(fr, sc['c'], nat_mod(n, sc['cw']), nat_div(n, sc['cw'])) if sc['ns'] == 1 else n
+
+
+def pinterval(sc, n):
+    return 0 if sc['ri'] == 0 else nat_div(nat_div(n, sc['upm']), sc['ri'])
+
+
+def at_z(cs, i):
+    return go(cs, i, 0)
+
+
+def sign_step(v, p1):
+    # a correction: |v| grows by p1
+    return v + p1 if v > 0 else v - p1
+
+
+def refine_at(d, e, pos, cs, i, p1):
+    """A nonzero coefficient's correction bit (G.1.2.3): (pos, cs) after it, or None."""
+    if not has(e, pos, 1):
+        return None
+    v = at_z(cs, i)
+    nv = sign_step(v, p1) if bit(d, pos) == 1 else v
+    if not in16(nv):
+        return None
+    return (pos + 1, setl(cs, i, nv))
+
+
+def dc_first(b, sc, d, e, c, base, st):
+    r = hdecode(b, go(sc['dc'], c, 0), d, e, st['pos'])
+    if r is None:
+        return None
+    t, q = r
+    if not (t <= 11 and has(e, q, t)):
+        return None
+    v = go(st['preds'], c, 0) + extend(bits(d, q, t), t)
+    if not (in16(v) and in16(v * 2 ** sc['al'])):
+        return None
+    return upd(st, n=st['n'] + 1, pos=q + t, preds=setl(st['preds'], c, v), coefs=setl(st['coefs'], base, v * 2 ** sc['al']))
+
+
+def dc_refine(sc, d, e, base, st):
+    if not has(e, st['pos'], 1):
+        return None
+    v = at_z(st['coefs'], base) + 2 ** sc['al'] if bit(d, st['pos']) == 1 else at_z(st['coefs'], base)
+    if not in16(v):
+        return None
+    return upd(st, n=st['n'] + 1, pos=st['pos'] + 1, coefs=setl(st['coefs'], base, v))
+
+
+def acf_step(b, o, d, e, sc, base, s):
+    # s: dict(k, pos, eob, coefs)
+    if sc['se'] < s['k']:
+        return (True, s)
+    r = hdecode(b, o, d, e, s['pos'])
+    if r is None:
+        return None
+    rs, q = r
+    rr, ss = rs // 16, rs % 16
+    if ss == 0:
+        if rr == 15:
+            if s['k'] + 16 <= sc['se'] + 1:
+                return (False, upd(s, k=s['k'] + 16, pos=q))
+            return None
+        if has(e, q, rr):
+            return (True, upd(s, pos=q + rr, eob=2 ** rr + bits(d, q, rr) - 1))
+        return None
+    if s['k'] + rr <= sc['se'] and ss <= 10 and has(e, q, ss) and in16(extend(bits(d, q, ss), ss) * 2 ** sc['al']):
+        return (False, upd(s, k=s['k'] + rr + 1, pos=q + ss,
+                           coefs=setl(s['coefs'], base + s['k'] + rr, extend(bits(d, q, ss), ss) * 2 ** sc['al'])))
+    return None
+
+
+def ac_first(b, sc, d, e, base, st):
+    if 0 < st['eob']:
+        return upd(st, n=st['n'] + 1, eob=st['eob'] - 1)
+    a = run(lambda s: acf_step(b, sc['ac'], d, e, sc, base, s), 65, dict(k=sc['ss'], pos=st['pos'], eob=0, coefs=st['coefs']))
+    if a is None:
+        return None
+    return upd(st, n=st['n'] + 1, pos=a['pos'], eob=a['eob'], coefs=a['coefs'])
+
+
+def acr_step(b, o, d, e, sc, base, s):
+    # s: dict(k, pos, eob, zeros, val, mode, coefs); mode 0: next RS; 1: passing `zeros` zeros, then
+    # `val` goes in; 2: the rest of the band after an end of band
+    p1 = 2 ** sc['al']
+    k = s['k']
+    if s['mode'] == 0:
+        if sc['se'] < k:
+            return (True, s)
+        r = hdecode(b, o, d, e, s['pos'])
+        if r is None:
+            return None
+        rs, q = r
+        rr, ss = rs // 16, rs % 16
+        if ss == 0:
+            if rr == 15:
+                return (False, upd(s, pos=q, zeros=15, val=0, mode=1))
+            if has(e, q, rr):
+                return (False, upd(s, pos=q + rr, eob=2 ** rr + bits(d, q, rr), mode=2))
+            return None
+        if ss == 1 and has(e, q, 1):
+            return (False, upd(s, pos=q + 1, zeros=rr, val=p1 if bit(d, q) == 1 else -p1, mode=1))
+        return None
+    if sc['se'] < k:
+        if s['mode'] == 1:
+            return (True, s) if s['val'] == 0 else None
+        return (True, upd(s, eob=s['eob'] - 1))
+    if at_z(s['coefs'], base + k) != 0:
+        x = refine_at(d, e, s['pos'], s['coefs'], base + k, p1)
+        if x is None:
+            return None
+        return (False, upd(s, k=k + 1, pos=x[0], coefs=x[1]))
+    if s['mode'] == 1:
+        if s['zeros'] == 0:
+            return (False, upd(s, k=k + 1, mode=0, coefs=setl(s['coefs'], base + k, s['val'])))
+        return (False, upd(s, k=k + 1, zeros=s['zeros'] - 1))
+    return (False, upd(s, k=k + 1))
+
+
+def ac_refine(b, sc, d, e, base, st):
+    a = run(lambda s: acr_step(b, sc['ac'], d, e, sc, base, s), 200,
+            dict(k=sc['ss'], pos=st['pos'], eob=st['eob'], zeros=0, val=0, mode=2 if 0 < st['eob'] else 0, coefs=st['coefs']))
+    if a is None:
+        return None
+    return upd(st, n=st['n'] + 1, pos=a['pos'], eob=a['eob'], coefs=a['coefs'])
+
+
+def pblock(b, fr, sc, d, e, st):
+    c = scomp(fr, sc, st['n'])
+    base = 64 * sindex(fr, sc, st['n'])
+    if sc['ss'] == 0:
+        return dc_first(b, sc, d, e, c, base, st) if sc['ah'] == 0 else dc_refine(sc, d, e, base, st)
+    return ac_first(b, sc, d, e, base, st) if sc['ah'] == 0 else ac_refine(b, sc, d, e, base, st)
+
+
+def prestart(sc, cuts, st):
+    if nat_mod(st['n'], sc['upm']) == 0 and 0 < sc['ri'] and nat_mod(nat_div(st['n'], sc['upm']), sc['ri']) == 0:
+        return upd(st, pos=8 * go(cuts, pinterval(sc, st['n']), 0), preds=[0, 0, 0], eob=0)
+    return st
+
+
+def pblk_step(b, fr, sc, d, cuts, st):
+    if st['n'] == sc['count']:
+        return (True, st)
+    r = pblock(b, fr, sc, d, 8 * go(cuts, pinterval(sc, st['n']) + 1, 0), prestart(sc, cuts, st))
+    return None if r is None else (False, r)
+
+
+def scan_step(b, fr, st):
+    # st: dict(hdr, coefs)
+    w = st['hdr']
+    if w['pos'] == 0:
+        return (True, st)
+    sc = scan_of(b, fr, w)
+    if sc is None:
+        return None
+    x = ecs(b, w['pos'] + 4 + 2 * sc['ns'])
+    if x is None or len(x['cuts']) != sintervals(sc) + 1:
+        return None
+    dd = run(lambda s: pblk_step(b, fr, sc, x['bytes'], x['cuts'], s), sc['count'] + 1,
+             dict(n=0, pos=0, preds=[0, 0, 0], eob=0, coefs=st['coefs']))
+    if dd is None:
+        return None
+    w2 = run(lambda v: bseg_step(b, v), len(b) + 1, upd(w, pos=x['pos']))
+    if w2 is None:
+        return None
+    return (False, dict(hdr=w2, coefs=dd['coefs']))
+
+
+def progressive(lim, b):
+    """specs.progressive lim b: None, or (width, height, pixels)."""
+    _tables.clear()
+    b = bytes(b)
+    w = pheader(b)
+    if w is None or not pframe_ok(lim, b, w):
+        return None
+    fr = frame_of(b, w)
+    st = run(lambda s: scan_step(b, fr, s), len(b) + 1, dict(hdr=w, coefs=[0] * (64 * blocks(fr))))
+    if st is None:
+        return None
+    cs = st['coefs']
+    p0 = plane(b, fr, cs, 0)
+    if fr['nf'] == 1:
+        p1 = p2 = []
+    else:
+        p1, p2 = plane(b, fr, cs, 1), plane(b, fr, cs, 2)
+    n = fr['width'] * fr['height']
+    return (fr['width'], fr['height'], [pixel(fr, p0, p1, p2, i) for i in range(n)])
+
+
+def decode(lim, b):
+    """specs.decode lim b: the baseline decoding if there is one, else the progressive one."""
+    r = baseline(lim, b)
+    return r if r is not None else progressive(lim, b)
