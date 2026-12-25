@@ -25,7 +25,7 @@ use cap::{Cap, Rights, Table};
 use chan::{channel, Receiver, Sender};
 use lazy::Lazy;
 use names::Dir;
-use store::{parse_record, record_want, sha256, Index, Record};
+use store::{parse_head, sha256, Head, Index};
 use shell::{encode_hash, parse, Command, LineEditor, Outcome, ParseError};
 use std::env;
 use std::fs::logged::Logged;
@@ -361,11 +361,11 @@ fn window_read(right: &DiskIn, disk: u32, base: usize, buf: Vec<u8>, at: usize, 
     Some((part, start, fresh))
 }
 
-/// Reads the log of a disk of `size` bytes one record at a time and builds its index, keeping no
-/// object: for each record its first 9 bytes, then the whole record (whose checksum covers it),
-/// parsed as `Store::recover` parses it, both through the window (`window_read`). It stops where no
-/// record parses; `None` if a read failed. `scanned`: with every read right, the index is the log's
-/// (`specs.Scanned`).
+/// Reads the log of a disk of `size` bytes one record header at a time and builds its index,
+/// reading no object: for each record its first 45 bytes (fewer at the disk's end) through the
+/// window (`window_read`), parsed by `parse_head`; then the next record starts after the object.
+/// It stops where no header parses, and `settle` checks the last record if it was a put. `None` if
+/// a read failed. `io`: with every read right, the index is the headers' (`specs.Scanned`).
 fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
     always io { ⊤ }
     ensures io {
@@ -378,43 +378,76 @@ fn scan(right: &DiskIn, disk: u32, size: usize) -> Option<(Index, usize, bool)>
     let mut end: usize = 0;
     let mut base: usize = 0;
     let mut window: Vec<u8> = Vec::new();
+    let mut last: Option<(usize, usize, [u8; 32], usize)> = None;
     loop {
         let rem = size - end;
-        let h = if rem < 9 { rem } else { 9 };
+        let h = if rem < 45 { rem } else { 45 };
         let (header, base1, window1) = match window_read(right, disk, base, window, end, h, rem) {
             Some(got) => got,
             None => return None,
         };
-        let n = record_want(header.as_slice(), rem);
-        let (bytes, base2, window2) = match window_read(right, disk, base1, window1, end, n, rem) {
-            Some(got) => got,
-            None => return None,
-        };
-        base = base2;
-        window = window2;
-        match parse_record(bytes.as_slice()) {
-            Some((Record::Put(data), used)) => {
-                let at = match end.checked_add(9) {
+        base = base1;
+        window = window1;
+        match parse_head(header.as_slice(), rem) {
+            Some(Head::PutHead(hash, n)) => {
+                let at = match end.checked_add(45) {
                     Some(at) => at,
                     None => return None,
                 };
-                index.add(sha256(data.as_slice()), at, data.len());
-                end = match end.checked_add(used) {
+                let k = index.len();
+                index.add(hash, at, n);
+                last = Some((end, n, hash, k));
+                end = match at.checked_add(n) {
                     Some(next) => next,
                     None => return None,
                 };
             }
-            Some((Record::Root(hash), used)) => {
+            Some(Head::RootHead(hash)) => {
                 index.set_root(hash);
-                end = match end.checked_add(used) {
+                last = None;
+                end = match end.checked_add(37) {
                     Some(next) => next,
                     None => return None,
                 };
             }
             None => {
                 let repair = if header.len() > 0 { header[0] != 0 } else { false };
-                return Some((index, end, repair));
+                return settle(right, disk, index, end, repair, last);
             }
+        }
+    }
+}
+
+/// Where the scan stopped: if the last record was a put, its object is read and checked against
+/// the hash in its header, and if it doesn't match (a write torn in it), the log ends at that
+/// record's start instead, which gets the repair. Every earlier record was followed by a record
+/// whose tag was written after it was synced (`persist`), so only the last can be torn.
+fn settle(right: &DiskIn, disk: u32, index: Index, end: usize, repair: bool, last: Option<(usize, usize, [u8; 32], usize)>)
+    -> Option<(Index, usize, bool)>
+    always io { ⊤ }
+    ensures io {
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) → specs.ReadsOk disk d io.old io.new → specs.Stopped d index end repair last
+          → (r : specs.Idx × ℕ × Bool) → result ≡ Some r → specs.Scanned d r.0 r.1 r.2 × specs.Settled d end last r.1)
+    }
+{
+    let mut kept = index;
+    match last {
+        None => Some((kept, end, repair)),
+        Some((at, n, hash, k)) => {
+            let start = match at.checked_add(45) {
+                Some(start) => start,
+                None => return None,
+            };
+            let object = match read_exact(right, disk, start, n) {
+                Some(object) => object,
+                None => return None,
+            };
+            if sha256(object.as_slice()) == hash {
+                return Some((kept, end, repair));
+            }
+            kept.truncate(k);
+            Some((kept, at, true))
         }
     }
 }
@@ -1341,6 +1374,10 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &
             return 1;
         }
     };
+    if repair && old_format(table, root_disk, disk, journal.end()) {
+        let _ = say(table, screen, &mut display, OLD_FORMAT);
+        return 1;
+    }
     if repair && writable {
         if !repair_disk(table, root_disk, disk, journal.end()) {
             let _ = say(table, screen, &mut display, b"fatal: cannot write the disk\n");
@@ -1363,6 +1400,32 @@ fn run(table: &Table, root_disk: &Cap, keyboard: &Cap, screen: &Cap, disk_cap: &
     };
     let mut shown = apart(display, disk);
     session(table, screen, disk_cap, disk, &mut journal, &mut shown, kbd, input)
+}
+
+/// What the image prints for a disk whose log is in format 1 (wave 15), before it stops.
+const OLD_FORMAT: &[u8] = b"fatal: the disk's log is in an old format (put records with tag 1); nothing was changed\n";
+
+/// Whether the byte at the log's end `at` is 1, the tag of a put record of log format 1 (before
+/// wave 15). A log of format 1 holds a put record at a record boundary unless it holds only roots,
+/// whose records the two formats share; the scan stops at its first put, and the image refuses the
+/// disk rather than repair it (which would write a 0 over that put and lose every object).
+fn old_format(table: &Table, disk_cap: &Cap, disk: u32, at: usize) -> bool
+    always io { ⊤ }
+{
+    let right = match authority::disk_in(table, disk_cap) {
+        Some(right) => right,
+        None => return false,
+    };
+    match read_exact(&right, disk, at, 1) {
+        Some(byte) => {
+            if byte.len() == 1 {
+                byte[0] == 1
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
 }
 
 /// At boot: a 0 at the log's end `at`, synced.

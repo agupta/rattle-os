@@ -42,14 +42,18 @@ before() {
     a=$(grep -nF -- "$2" build/$1.log | head -1 | cut -d: -f1) b=$(grep -nF -- "$3" build/$1.log | head -1 | cut -d: -f1)
     [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ] && echo "PASS $1: '$2' before '$3'" || { echo "FAIL $1: '$2' not before '$3'"; r=1; }
 }
-# console input arrives 6 s after boot; meanwhile the reader sleeps and another program runs
-# alone (spin.c fails if it loses the CPU); no devices are attached, so the paths are absent
-FEED='sleep 6; printf "hello world\n"; sleep 1; printf "xyz12\n"' \
+# console input arrives some seconds after the reader starts; meanwhile it sleeps and another program
+# runs alone (spin.c fails if it loses the CPU); no devices are attached, so the paths are absent.
+# The input is sent only once a program's first line is on the console (bytes that reach the UART
+# before the nucleus sets it up are lost, and a fixed sleep from QEMU's start was not always long
+# enough on a loaded host); the old log goes first, so the wait sees only this boot's.
+rm -f build/console.log build/clock.log
+FEED='python3 tests/qmp.py wait build/console.log "console: reading" && sleep 5; printf "hello world\n"; sleep 1; printf "xyz12\n"' \
     t console 0 'console: reading;spin ok;console ok' build/console.elf build/spin.elf
 before console 'spin ok' 'console: line after'
 before console '(build/spin.elf) exited with status 0' 'console: line after'
 # wall-clock time and /random (docs/STAGE5.md, trust): the host feeds its time, the guest compares
-FEED='sleep 2; date +%s' t clock 0 'clock: realtime within 5 s of the host;random ok;clock ok' build/clock.elf
+FEED='python3 tests/qmp.py wait build/clock.log "clock: reading" && date +%s' t clock 0 'clock: reading;clock: realtime within 5 s of the host;random ok;clock ok' build/clock.elf
 rm -f build/disk.img && truncate -s 2098688 build/disk.img
 SMP=4 QARGS="$DEVS_DISK" t smp4_disk 0 'virtio-blk: 2098688 bytes, flush;disk: pattern ok;disk: end ok;disk: two threads ok;disk ok' build/disk.elf
 python3 tests/diskimg.py 1 || r=1

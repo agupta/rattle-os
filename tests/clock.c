@@ -9,6 +9,7 @@ int main(u64 *sp) {
     (void)sp;
     char line[32];
     u64 got = 0, host = 0;
+    print("clock: reading\n");     /* the test feeds the time once this line is out */
     while (got == 0 || line[got - 1] != '\n') {
         i64 r = sys(0, 0, line + got, sizeof line - got);
         CHECK(r > 0);

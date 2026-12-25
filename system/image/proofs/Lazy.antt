@@ -19,8 +19,14 @@ from Rattle.store.specs.Log use State, lookup, put, set_root, put_record, root_r
 from Rattle.store.specs.Crc32c use crc32c
 from Rattle.store.specs.Sha256 use sha256
 from Rattle.store.specs.Index use Idx, Slots, find, index_add, index_root, add_new, read, read_at, view, view_slots, InLog
-from Rattle.store.specs.Lemmas.Index use lookup-view, view-add, view-agree, in-log-add, in-log-mono, parse-found, parse-want
-from Rattle.store.specs.Index use want
+from Rattle.store.specs.Lemmas.Index use lookup-view, view-add, view-agree, in-log-add, in-log-mono, parse-found
+from Rattle.store.specs.Lemmas.Heads use head-none, head-put, head-root, head-bad
+from Rattle.store.specs.Lemmas.Lookups use same-eq
+from Rattle.store.specs.Lemmas.Records use length-sha256
+from Rattle.store.specs.Index use head
+from Rattle.store.specs.Log use put_head, same
+from Rattle.store.types use PutHead, RootHead
+from Rattle.store.types use Root as RRoot
 from Rattle.store.specs.Log use parse, apply
 from Rattle.store.specs.Boundary use Prefix
 from Rattle.store.specs.Lemmas.Boundary use parse-reads, prefix-at
@@ -34,11 +40,11 @@ from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
 from Rattle.image.specs.Disk use
     Commits, CommitsFor, Fits, OnDisk, after_step, appended, put_bytes, write, written
 from Rattle.image.specs.Lazy use LazyModel, Holds, lazy_appended, put_bytes_at, next_index, ReadOk, ReadsIn, ReadsOk,
-    ReadInto, no_read_yet, one_more_read
+    ReadInto, no_read_yet, one_more_read, ScanAt, Walk, walk_put, walk_root
 from Rattle.image.specs.Io use All, Segment, DiskRead, Reads, disk_step, disk_after
 from Rattle.std.specs.System.Io use Exchange
 from Rattle.std.specs.System.Linux use Appends, request
-from native.List use get_or, take-add, drop_left
+from native.List use get_or, take-add, drop_left, take_left
 from Rattle.image.crate.proofs.Model use segment-join, segment-nil
 from Rattle.image.crate.proofs.Commands use step-read
 from Rattle.image.types use Full, Nothing, Step, Write
@@ -104,42 +110,46 @@ read-write-after d bs at p n past room =
 -- ---- A commit keeps `Holds`
 
 pub put-record-shape : (text : List ℕ) (tag : ℕ) (rest : List ℕ) → put_record text ≡ tag ∷ rest
-    → (rest ≡ le_bytes 8 (length text) ++ (text ++ le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32)))
+    → rest ≡ (sha256 text ++ (le_bytes 8 (length text) ++ le_bytes 4 (crc32c (put_head text) % 2 ^ 32))) ++ text
 put-record-shape text tag rest e =
-    let t : rest ≡ (le_bytes 8 (length text) ++ text) ++ le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32) =
-        grind only (e) in
-    t ∙ append_assoc (le_bytes 8 (length text)) text _
+    let s : put_record text ≡ 3 ∷ ((sha256 text ++ (le_bytes 8 (length text) ++ le_bytes 4 (crc32c (put_head text) % 2 ^ 32))) ++ text) =
+        simp (append_assoc) in
+    let both : tag ∷ rest ≡ 3 ∷ ((sha256 text ++ (le_bytes 8 (length text) ++ le_bytes 4 (crc32c (put_head text) % 2 ^ 32))) ++ text) =
+        sym e ∙ s in
+    grind only (both)
+
+-- The bytes before the object in a put record: the hash, the length, the checksum.
+pub put-mid-length : (text : List ℕ)
+    → length (sha256 text ++ (le_bytes 8 (length text) ++ le_bytes 4 (crc32c (put_head text) % 2 ^ 32))) ≡ 44
+put-mid-length text =
+    omega (lengths, length-sha256 text, length-le_bytes 8 (length text), length-le_bytes 4 (crc32c (put_head text) % 2 ^ 32))
 
 -- The object's bytes, read back after the step that wrote its record at `e`.
 pub read-put : (d text : List ℕ) (e tag : ℕ) (rest : List ℕ) → put_record text ≡ tag ∷ rest
     → e + 1 + length (rest ++ [ 0 ]) ≤ length d
-    → read (after_step d (Write e tag (rest ++ [ 0 ]))) (e + 9) (length text) ≡ text
+    → read (after_step d (Write e tag (rest ++ [ 0 ]))) (e + 45) (length text) ≡ text
 read-put d text e tag rest shape room =
     let body = rest ++ [ 0 ] in
-    let c = le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32) in
-    let rs = put-record-shape text tag rest shape in
-    let l8 : length (le_bytes 8 (length text)) ≡ 8 = length-le_bytes 8 (length text) in
-    let lc : length c ≡ 4 = length-le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32) in
-    let lr : length rest ≡ 8 + length text + 4 = rw rs (omega (lengths, l8, lc)) in
+    let mid = sha256 text ++ (le_bytes 8 (length text) ++ le_bytes 4 (crc32c (put_head text) % 2 ^ 32)) in
+    let rs : rest ≡ mid ++ text = put-record-shape text tag rest shape in
+    let lm : length mid ≡ 44 = put-mid-length text in
+    let lr : length rest ≡ 44 + length text = rw rs (omega (lengths, lm)) in
     let lb : length body ≡ length rest + 1 = omega (length-append rest [ 0 ]) in
     let d1 = write d (e + 1) body in
     let l1 : length d1 ≡ length d = length-write d body (e + 1) room in
-    let outer : read (write d1 e [ tag ]) (e + 9) (length text) ≡ read d1 (e + 9) (length text) =
-        read-write-after d1 [ tag ] e (e + 9) (length text) (omega) (omega (l1, room, lb)) in
-    let inner : read d1 ((e + 1) + 8) (length text) ≡ take (length text) (drop 8 body) =
-        read-write-in d body (e + 1) 8 (length text) (omega (lb, lr)) (omega (room, lb)) in
-    let nine : (e + 1) + 8 ≡ e + 9 = omega in
-    let body_is : body ≡ le_bytes 8 (length text) ++ (text ++ (c ++ [ 0 ])) =
-        ap (λ r. r ++ [ 0 ]) rs
-        ∙ append_assoc (le_bytes 8 (length text)) (text ++ c) [ 0 ]
-        ∙ ap (λ l. le_bytes 8 (length text) ++ l) (append_assoc text c [ 0 ]) in
-    let tail : take (length text) (drop 8 body) ≡ text =
-        ap (λ b. take (length text) (drop 8 b)) body_is
-        ∙ ap (λ l. take (length text) l) (drop-front (le_bytes 8 (length text)) (text ++ (c ++ [ 0 ])) 8 (sym l8))
-        ∙ take-front text (c ++ [ 0 ]) (length text) refl in
-    outer ∙ subst (λ k. read d1 k (length text) ≡ take (length text) (drop 8 body)) nine inner ∙ tail
+    let outer : read (write d1 e [ tag ]) (e + 45) (length text) ≡ read d1 (e + 45) (length text) =
+        read-write-after d1 [ tag ] e (e + 45) (length text) (omega) (omega (l1, room, lb)) in
+    let inner : read d1 ((e + 1) + 44) (length text) ≡ take (length text) (drop 44 body) =
+        read-write-in d body (e + 1) 44 (length text) (omega (lb, lr)) (omega (room, lb)) in
+    let off : (e + 1) + 44 ≡ e + 45 = omega in
+    let body_is : body ≡ mid ++ (text ++ [ 0 ]) =
+        ap (λ r. r ++ [ 0 ]) rs ∙ append_assoc mid text [ 0 ] in
+    let tail : take (length text) (drop 44 body) ≡ text =
+        ap (λ b. take (length text) (drop 44 b)) body_is
+        ∙ ap (λ l. take (length text) l) (drop-front mid (text ++ [ 0 ]) 44 (sym lm))
+        ∙ take-front text [ 0 ] (length text) refl in
+    outer ∙ subst (λ k. read d1 k (length text) ≡ take (length text) (drop 44 body)) off inner ∙ tail
 
--- The disk below the log's end, after a step that wrote at the end or later.
 pub step-below : (d : List ℕ) (e tag : ℕ) (body : List ℕ) → e + 1 + length body ≤ length d
     → take e (after_step d (Write e tag body)) ≡ take e d
 step-below d e tag body room =
@@ -214,15 +224,15 @@ commit-holds x e size c step d s req fits h =
                 let shape : put_record text ≡ tag ∷ rest = rw is at w.1.1 in
                 let bshape : body ≡ rest ++ [ 0 ] = w.1.2 in
                 let room2 : e + 1 + length (rest ++ [ 0 ]) ≤ length d = subst (λ b. e + 1 + length b ≤ length d) bshape (omega (w.2, h.3)) in
-                let back : read d' (e + 9) (length text) ≡ text = rw (w.0, bshape) (read-put d text e tag rest shape room2) in
-                let viewed : view d' (index_add x (sha256 text) (e + 9) (length text)) ≡ put (view d' x) text =
-                    view-add d' x (sha256 text) text (e + 9) (length text) back refl in
+                let back : read d' (e + 45) (length text) ≡ text = rw (w.0, bshape) (read-put d text e tag rest shape room2) in
+                let viewed : view d' (index_add x (sha256 text) (e + 45) (length text)) ≡ put (view d' x) text =
+                    view-add d' x (sha256 text) text (e + 45) (length text) back refl in
                 let same_old : view d' x ≡ s = ap (λ es. (es, x.1)) old ∙ h.0 in
-                let lr : length rest ≡ 8 + length text + 4 = rw (put-record-shape text tag rest shape)
-                    (omega (lengths, length-le_bytes 8 (length text), length-le_bytes 4 (crc32c (1 ∷ (le_bytes 8 (length text) ++ text)) % 2 ^ 32))) in
+                let lr : length rest ≡ 44 + length text = rw (put-record-shape text tag rest shape)
+                    (omega (lengths, put-mid-length text)) in
                 let lb : length body ≡ length rest + 1 = rw bshape (omega (length-append rest [ 0 ])) in
-                let inlog : InLog (index_add x (sha256 text) (e + 9) (length text)).0 (e + length body) =
-                    in-log-add x (sha256 text) (e + 9) (length text) (e + length body)
+                let inlog : InLog (index_add x (sha256 text) (e + 45) (length text)).0 (e + length body) =
+                    in-log-add x (sha256 text) (e + 45) (length text) (e + length body)
                       (in-log-mono x.0 e (e + length body) h.2 (omega)) (omega (lb, lr)) in
                 (viewed ∙ ap (λ q. put q text) same_old, on, inlog, len)
         by-command (SetRoot hash) w on below len old =
@@ -312,40 +322,7 @@ reads-ok-split f d a b c (n, an, all) m bm ok =
     (reads-ok-prefix f d a b c n an m bm ok,
       subst (λ l. ReadsIn f d l) (sym rest) (subst (λ q. ReadsIn f q m) (reads-keep f d n all) (reads-in-suffix f d n m r)))
 
--- ---- The scan at boot
-
--- A record parsed from the bytes read at `e` is the record of the log at `e`, and extends the
--- prefix by it.
-pub scan-record : (d : List ℕ) (s : State) (e n : ℕ) (bytes : List ℕ) (found : Record × ℕ)
-    → Prefix (take e d) s → bytes ≡ read d e n → parse bytes ≡ Some found
-    → (parse (drop e d) ≡ Some found) × Prefix (take (e + found.1) d) (apply s found.0)
-scan-record d s e n bytes found pre rd p =
-    let used = parse-consumes bytes found p in
-    let fits : found.1 ≤ n = omega (used.1, ap length rd, length-take n (drop e d)) in
-    let same : take found.1 (drop e d) ≡ take found.1 bytes =
-        sym (ap (λ l. take found.1 l) rd ∙ take-take found.1 n (drop e d) ∙ ap (λ k. take k (drop e d)) (let m : min found.1 n ≡ found.1 = omega (fits) in m)) in
-    let parsed : parse (drop e d) ≡ Some found = parse-reads bytes (drop e d) found p same in
-    (parsed, prefix-at d e s found pre parsed)
-
--- A put record at `e`: its entry points at the object's bytes, and lies inside the record.
-pub scan-put : (d : List ℕ) (x : Idx) (e : ℕ) (obj : List ℕ) (used : ℕ) → parse (drop e d) ≡ Some (RPut obj, used)
-    → InLog x.0 e
-    → (view d (index_add x (sha256 obj) (e + 9) (length obj)) ≡ put (view d x) obj)
-      × InLog (index_add x (sha256 obj) (e + 9) (length obj)).0 (e + used)
-scan-put d x e obj used p il =
-    let b = drop e d in
-    elim (parse-found b (RPut obj, used) p) [
-      | inl (_, is, long) ↦
-          let m = of_le (take 8 (drop 1 b)) in
-          let dat : obj ≡ take m (drop 9 b) = grind_qf only (is) in
-          let us : used ≡ 13 + m = grind_qf only (is) in
-          let ld : length obj ≡ m = ap length dat ∙ length-take_of_le m (drop 9 b) (omega (long, length-drop 9 b)) in
-          let back : read d (e + 9) (length obj) ≡ obj =
-              ap (λ k. take k (drop (e + 9) d)) ld ∙ ap (λ l. take m l) (sym (drop-drop 9 e d)) ∙ sym dat in
-          (view-add d x (sha256 obj) obj (e + 9) (length obj) back refl,
-            in-log-add x (sha256 obj) (e + 9) (length obj) (e + used) (in-log-mono x.0 e (e + used) il (omega)) (omega (ld, us)))
-      | inr (_, is, _) ↦ absurd (grind_qf only (is))
-    ]
+-- ---- The scan at boot (wave 15: record headers only)
 
 pub take-short : (l : List ℕ) (k : ℕ) → take k l ≡ take (min k (length l)) l
 take-short l k =
@@ -357,20 +334,73 @@ take-short l k =
     ]
 
 -- Where the scan stops: nothing parses from the bytes it read, so nothing parses at `e`.
-pub scan-stop : (d : List ℕ) (e h n : ℕ) (header bytes : List ℕ) → e ≤ length d
-    → h ≡ min 9 (length d - e) → header ≡ read d e h → n ≡ min (want header) (length d - e) → bytes ≡ read d e n
-    → parse bytes ≡ None → parse (drop e d) ≡ None
-scan-stop d e h n header bytes le hh rh nn rb none = by (parse (drop e d)) refl
+
+-- The first 45 bytes at `e`, as the scan reads them (fewer where the disk ends).
+pub head-bytes : (d : List ℕ) (e h : ℕ) (header : List ℕ) → h ≡ min 45 (length d - e) → header ≡ read d e h
+    → read d e 45 ≡ header
+head-bytes d e h header hh rh =
+    let ld : length (drop e d) ≡ length d - e = length-drop e d in
+    take-short (drop e d) 45 ∙ ap (λ k. take k (drop e d)) (let m : min 45 (length (drop e d)) ≡ h = omega (ld, hh) in m) ∙ sym rh
+
+-- `head` at `e` of the disk, as `head` at the start of what follows `e`.
+pub head-at : (d : List ℕ) (e : ℕ) → head (read d e 45) (length d - e) ≡ head (take 45 (drop e d)) (length (drop e d))
+head-at d e = ap (λ r. head (take 45 (drop e d)) r) (sym (length-drop e d))
+
+-- No header at `e`: nothing parses there.
+pub scan-none : (d : List ℕ) (e : ℕ) → head (read d e 45) (length d - e) ≡ None → parse (drop e d) ≡ None
+scan-none d e none = head-none (drop e d) (sym (head-at d e) ∙ none)
+
+-- A put's header at `e` whose object does not hash to its hash: nothing parses there.
+pub scan-bad : (d : List ℕ) (e n : ℕ) (h : List ℕ) → head (read d e 45) (length d - e) ≡ Some (PutHead h n)
+    → same (sha256 (read d (e + 45) n)) h ≡ false → parse (drop e d) ≡ None
+scan-bad d e n h hd bad =
+    let ob : take n (drop 45 (drop e d)) ≡ read d (e + 45) n = ap (λ l. take n l) (drop-drop 45 e d) in
+    head-bad (drop e d) h n (sym (head-at d e) ∙ hd) (ap (λ o. same (sha256 o) h) ob ∙ bad)
+
+pub and-left : (a b : Bool) → (a && b) ≡ true → a ≡ true
+and-left true b _ = refl
+and-left false b e = e
+
+pub and-right : (a b : Bool) → (a && b) ≡ true → b ≡ true
+and-right true b e = e
+and-right false b e = absurd (grind_qf only (e))
+
+-- One put header read at `e`: the walk goes on past its record.
+pub scan-put-step : (d : List ℕ) (e : ℕ) (x : Idx) (h : List ℕ) (n : ℕ) → ScanAt d e x
+    → head (read d e 45) (length d - e) ≡ Some (PutHead h n)
+    → ScanAt d (e + (45 + n)) (index_add x h (e + 45) n)
+scan-put-step d e x h n st hd =
+    let ok = st.0 in
+    let obj = read d (e + 45) n in
+    let ok2 = ok && same (sha256 obj) h in
+    let pre : ok2 ≡ true → Prefix (take (e + (45 + n)) d) (view d (index_add x h (e + 45) n)) = λ t.
+        let o1 : ok ≡ true = and-left ok (same (sha256 obj) h) t in
+        let sm : same (sha256 obj) h ≡ true = and-right ok (same (sha256 obj) h) t in
+        let ob : take n (drop 45 (drop e d)) ≡ obj = ap (λ l. take n l) (drop-drop 45 e d) in
+        let sm2 : same (sha256 (take n (drop 45 (drop e d)))) h ≡ true = ap (λ o. same (sha256 o) h) ob ∙ sm in
+        let parsed : parse (drop e d) ≡ Some (RPut obj, 45 + n) =
+            head-put (drop e d) h n (sym (head-at d e) ∙ hd) sm2 ∙ ap (λ o. Some (RPut o, 45 + n)) ob in
+        let p = prefix-at d e (view d x) (RPut obj, 45 + n) (st.2 o1) parsed in
+        let hk : h ≡ sha256 obj = sym (same-eq (sha256 obj) h sm) in
+        let vw : view d (index_add x h (e + 45) n) ≡ put (view d x) obj = view-add d x h obj (e + 45) n refl hk in
+        subst (λ q. Prefix (take (e + (45 + n)) d) q) (sym vw) p in
+    let il : InLog (index_add x h (e + 45) n).0 (e + (45 + n)) =
+        in-log-add x h (e + 45) n (e + (45 + n)) (in-log-mono x.0 e (e + (45 + n)) st.3 (omega)) (omega) in
+    (ok2, walk_put e x ok h n st.1 hd, pre, il)
+
+-- One root header read at `e`.
+pub scan-root-step : (d : List ℕ) (e : ℕ) (x : Idx) (h : List ℕ) → ScanAt d e x
+    → head (read d e 45) (length d - e) ≡ Some (RootHead h)
+    → ScanAt d (e + 37) (index_root x h)
+scan-root-step d e x h st hd =
+    let pre : st.0 ≡ true → Prefix (take (e + 37) d) (view d (index_root x h)) = λ t.
+        prefix-at d e (view d x) (RRoot h, 37) (st.2 t) (head-root (drop e d) h (sym (head-at d e) ∙ hd)) in
+    (st.0, walk_root e x st.0 h st.1 hd, pre, in-log-mono x.0 e (e + 37) st.3 (omega))
+
+-- The index before a put's entry, from the index after it and its length before.
+pub index-undo : (x0 : Idx) (h : List ℕ) (at n : ℕ) → (take (length x0.0) (index_add x0 h at n).0, (index_add x0 h at n).1) ≡ x0
+index-undo x0 h at n = by (find x0.0 h) refl
   where
-    by : (o : Option (Record × ℕ)) → parse (drop e d) ≡ o → parse (drop e d) ≡ None
-    by None is = is
-    by (Some found) is =
-        let ld : length (drop e d) ≡ length d - e = length-drop e d in
-        let used = parse-consumes (drop e d) found is in
-        let hdr : take 9 (drop e d) ≡ header =
-            take-short (drop e d) 9 ∙ ap (λ k. take k (drop e d)) (let m : min 9 (length (drop e d)) ≡ h = omega (ld, hh) in m) ∙ sym rh in
-        let w : found.1 ≡ want header = parse-want (drop e d) found is ∙ ap want hdr in
-        let fits : found.1 ≤ n = omega (w, nn, used.1, ld) in
-        let same : take found.1 bytes ≡ take found.1 (drop e d) =
-            ap (λ l. take found.1 l) rb ∙ take-take found.1 n (drop e d) ∙ ap (λ k. take k (drop e d)) (let m : min found.1 n ≡ found.1 = omega (fits) in m) in
-        absurd (cc only (sym none ∙ parse-reads (drop e d) bytes found is same))
+    by : (o : Option (ℕ × ℕ)) → find x0.0 h ≡ o → (take (length x0.0) (index_add x0 h at n).0, (index_add x0 h at n).1) ≡ x0
+    by None is = rw is (ap (λ l. (l, x0.1)) (take_left x0.0 [ (h, at, n) ]))
+    by (Some p) is = rw is (ap (λ l. (l, x0.1)) (take-length x0.0))

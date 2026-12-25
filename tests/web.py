@@ -94,8 +94,8 @@ def crc32c(data):
 def disk_image(path, objects):
     log = b""
     for o in objects:
-        body = b"\x01" + struct.pack("<Q", len(o)) + o
-        log += body + struct.pack("<I", crc32c(body))
+        head = b"\x03" + hashlib.sha256(o).digest() + struct.pack("<Q", len(o))
+        log += head + struct.pack("<I", crc32c(head)) + o
     open(path, "wb").write(log + bytes(1048576 - len(log)))
 
 

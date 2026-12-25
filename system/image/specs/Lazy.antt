@@ -20,7 +20,9 @@ from Rattle.std.specs.System.Linux use Appends, AreFilled, request
 from Rattle.store.specs.Log use put_record, root_record
 pub from Rattle.store.specs.Log use State
 pub from Rattle.store.specs.Sha256 use sha256
-from Rattle.store.specs.Index use index_add, index_root, view, InLog
+from Rattle.store.specs.Index use index_add, index_root, view, InLog, empty_index, head
+from Rattle.store.specs.Log use same
+from Rattle.store.types use Head, PutHead, RootHead
 pub from Rattle.store.specs.Index use read
 pub from Rattle.store.specs.Index use Idx, find
 from Rattle.shell.types use Command, Get, Halt, Help, Put, Root, SetRoot
@@ -51,9 +53,9 @@ lazy_appended _ Help = []
 lazy_appended _ Halt = []
 
 -- The index after a command whose record starts at `end`: a put's entry points past the record's
--- tag and length (9 bytes) at the object's bytes.
+-- header (45 bytes: tag, hash, length, checksum) at the object's bytes.
 abbrev pub next_index : Idx → ℕ → Command → Idx
-next_index x end (Put text) = index_add x (sha256 text) (end + 9) (length text)
+next_index x end (Put text) = index_add x (sha256 text) (end + 45) (length text)
 next_index x _ (Get _) = x
 next_index x _ Root = x
 next_index x _ (SetRoot hash) = index_root x hash
@@ -103,15 +105,60 @@ pub data ReadInto (f at : ℕ) (before : List Exchange) : (after : List Exchange
       → (k ≤ length (get_or it.call.received 0 []) → chunk ≡ take k (get_or it.call.received 0 []))
       → ReadInto f at before after (got ++ chunk)
 
--- ---- The scan at boot
+-- ---- The scan at boot (restated in wave 15, `puthash`: the scan reads record headers only)
 
--- What a scan of the log found on the disk `d`: the index `x` of a log that ends at `e` (its
--- records replay to the store the index stands for, and nothing parses at `e`), and whether the
--- byte at `e` must be set to 0 before anything is appended.
+-- `Walk d e x ok`: reading record headers from byte 0 of the disk `d` (`head`: a header that is
+-- whole and carries its checksum, a put's object inside the disk), one record after another,
+-- reaches byte `e`, and the index of those headers is `x` (a put's entry: the hash in its header,
+-- the object's place after the 45 bytes of the header, the length in its header). `ok` says
+-- whether the object of every put record on the way hashes to the hash in its header; no step
+-- reads an object, so `ok` is a fact about the disk that the scan does not know.
+pub data Walk (d : List ℕ) : (e : ℕ) (x : Idx) (ok : Bool) → Type 0 where
+  walk_start : Walk d 0 empty_index true
+  walk_put : (a : ℕ) (x : Idx) (ok : Bool) (h : List ℕ) (n : ℕ) → Walk d a x ok
+      → head (read d a 45) (length d - a) ≡ Some (PutHead h n)
+      → Walk d (a + (45 + n)) (index_add x h (a + 45) n) (ok && same (sha256 (read d (a + 45) n)) h)
+  walk_root : (a : ℕ) (x : Idx) (ok : Bool) (h : List ℕ) → Walk d a x ok
+      → head (read d a 45) (length d - a) ≡ Some (RootHead h)
+      → Walk d (a + 37) (index_root x h) ok
+
+-- What the scan knows of the disk `d` at byte `e` with the index `x`: the headers lead there and
+-- give `x`; if every object on the way hashes right, the records before `e` replay to the store
+-- the index stands for (as `recover` reads them, objects checked); every entry is before `e`.
+abbrev pub ScanAt : List ℕ → ℕ → Idx → Type 0
+ScanAt d e x = (ok : Bool) × Walk d e x ok × (ok ≡ true → Prefix (take e d) (view d x)) × InLog x.0 e
+
+-- The last record the scan passed, if it was a put: where it starts (`p.0`), its object's length
+-- (`p.1`) and hash (`p.2`), and how many entries the index had before it (`p.3`); and what held
+-- before it, so that the scan can go back to its start if its object is torn.
+abbrev pub Pending : List ℕ → Idx → ℕ → Option (ℕ × ℕ × List ℕ × ℕ) → Type 0
+Pending d x e None = ⊤
+Pending d x e (Some p) =
+    (e ≡ p.0 + (45 + p.1)) × (x0 : Idx) × ScanAt d p.0 x0 × (x ≡ index_add x0 p.2 (p.0 + 45) p.1)
+    × (p.3 ≡ length x0.0) × (head (read d p.0 45) (length d - p.0) ≡ Some (PutHead p.2 p.1))
+
+-- What a scan of the log found on the disk `d`: the index `x` of the record headers up to `e`
+-- (`ScanAt`: the index is pinned to the headers, and to the records' contents if every object
+-- hashes right), nothing that `recover` would read at `e` (no header there, or the last put's
+-- object does not hash to its header's hash), and whether the byte at `e` must be set to 0 before
+-- anything is appended.
 abbrev pub Scanned : List ℕ → Idx → ℕ → Bool → Type 0
 Scanned d x e repair =
-    Prefix (take e d) (view d x) × InLog x.0 e × (e ≤ length d) × (parse (drop e d) ≡ None)
+    ScanAt d e x × (e ≤ length d) × (parse (drop e d) ≡ None)
     × (repair ≡ true → e < length d) × (repair ≡ false → e < length d → get_or d e 0 ≡ 0)
+
+-- Where the scan's loop stops: `Scanned` for the headers read, and the last put still to check.
+abbrev pub Stopped : List ℕ → Idx → ℕ → Bool → Option (ℕ × ℕ × List ℕ × ℕ) → Type 0
+Stopped d x e repair last = Scanned d x e repair × Pending d x e last
+
+-- What `settle` decided about the last record, if it was a put `p` (the log's end was `e`, it is
+-- `e'` after): kept, its object hashing to its header's hash; or dropped, the log ending at its
+-- start, its object not hashing to it. With no last put, the end stays.
+abbrev pub Settled : List ℕ → ℕ → Option (ℕ × ℕ × List ℕ × ℕ) → ℕ → Type 0
+Settled d e None e' = e' ≡ e
+Settled d e (Some p) e' =
+    ((e' ≡ e) × (same (sha256 (read d (p.0 + 45) p.1)) p.2 ≡ true))
+    ⊎ ((e' ≡ p.0) × (same (sha256 (read d (p.0 + 45) p.1)) p.2 ≡ false))
 
 -- An `lseek` of the disk to its end, and its answer as a size.
 abbrev pub Sized : ℕ → Option ℕ → List Exchange → List Exchange → Type 0
@@ -124,11 +171,10 @@ abbrev pub WindowOk : ℕ → List Exchange → List Exchange → ℕ → List �
 WindowOk f before now base w = (d : List ℕ) → ReadsOk f d before now → w ≡ read d base (length w)
 
 -- What the scan's loop keeps: the log's end so far is inside the disk, the calls so far are reads
--- of it, and with every read right, the records before the end replay to the store the index
--- stands for, and every entry lies before the end; and (wave 13) the window is the disk's bytes at
--- its base.
-abbrev pub ScanInv : ℕ → ℕ → List Exchange → List Exchange → Idx → ℕ → ℕ → List ℕ → Type 0
-ScanInv f size before now x e base w =
+-- of it, and with every read right, `ScanAt` and `Pending` for the disk; and the window is the
+-- disk's bytes at its base.
+abbrev pub ScanInv : ℕ → ℕ → List Exchange → List Exchange → Idx → ℕ → ℕ → List ℕ → Option (ℕ × ℕ × List ℕ × ℕ) → Type 0
+ScanInv f size before now x e base w last =
     (e ≤ size) × Reads f before now
-    × ((d : List ℕ) → ReadsOk f d before now → length d ≡ size → Prefix (take e d) (view d x) × InLog x.0 e)
+    × ((d : List ℕ) → ReadsOk f d before now → length d ≡ size → ScanAt d e x × Pending d x e last)
     × WindowOk f before now base w

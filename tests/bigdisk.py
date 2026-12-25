@@ -1,4 +1,4 @@
-"""Writes a disk image whose log holds many objects (system/store/README.md, the log format).
+"""Writes a disk image whose log holds many objects (system/store/README.md, the log format, format 2).
   bigdisk.py DISK SIZE_MIB COUNT OBJECT_BYTES
       a disk of SIZE_MIB MiB: COUNT distinct objects of OBJECT_BYTES bytes each (object k is the line
       "object k" repeated), then a set_root to the last one, then zeros. Prints, one a line: the
@@ -38,10 +38,11 @@ def main():
         at = 0
         for k in range(count):
             o = obj(k, size)
-            rec = sealed(b"\x01" + struct.pack("<Q", len(o)) + o)
+            h = hashlib.sha256(o).digest()
+            rec = sealed(b"\x03" + h + struct.pack("<Q", len(o))) + o
             f.write(rec)
             at += len(rec)
-            hashes.append(hashlib.sha256(o).digest())
+            hashes.append(h)
         rec = sealed(b"\x02" + hashes[-1])
         f.write(rec)
         at += len(rec)
