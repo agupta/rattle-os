@@ -16,9 +16,9 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
-from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, Value, VUndef, VNull, VBool, VNum,
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, Value, VUndef, VNull, VBool, VNum,
     VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN, K_BOUND, A_THIS, A_CALL, A_APPLY, A_BIND,
-    M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN,
+    M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN, OP_INSTANCEOF, A_HASOWNPROPERTY,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
     A_UNDEFINED, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
@@ -28,13 +28,14 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, Value, 
     A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED
 from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
-    cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at
+    cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq
 from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not
 from Rattle.float.specs.Ieee use neg, from_int, from_nat
 from Rattle.script.specs.Builtins use method, native_fn, make_error, thrown_as_value, error_with, arg_at, arg1, elems,
     new_array
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, ok_then, throw_error, type_error, range_error, string, put_text,
-    to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value
+    to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value, instance_of,
+    get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some
 
 -- ---- The program
 
@@ -305,7 +306,8 @@ abbrev pub binary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → �
 binary L st env op a b =
     then (L.expr st env a) (λ st1 va.
     then (L.expr st1 env b) (λ st2 vb.
-    cond (eqb op OP_IN) (Some (has_key L.d st2 va vb)) (binop L.d st2 op va vb)))
+    cond (eqb op OP_IN) (Some (has_key L.d st2 va vb))
+        (cond (eqb op OP_INSTANCEOF) (Some (instance_of st2 va vb)) (binop L.d st2 op va vb))))
 
 -- `&&`, `||`, `??`: the right operand only if the left one does not decide.
 abbrev pub nullish_value : Value → Bool
@@ -350,9 +352,6 @@ abbrev pub name_of : Node → ℕ
 name_of (Node.Ident a) = a
 name_of _ = 0
 
-abbrev pub new_expr : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
-new_expr L st env c s n =
-    with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args))
 
 -- ---- Scopes and hoisting
 
@@ -793,11 +792,26 @@ fun_method L st a this args =
     (cond (eqb a A_BIND) (Some (bind_fn st this args))
         (call_method L st this a args)))
 
+-- A method of objects on `this`: `hasOwnProperty(k)` (an array's length and indices, a string's
+-- length and indices, an object's or closure's own properties; false for anything else), else
+-- `specs/Builtins.antt`.
+abbrev pub own_has : {H : Type 0} → St H → Value → List ℕ → Bool
+own_has st (VRef c) k =
+    cond (eqb (kind st c) K_ARR) (bytes_eq k length_key || index_in (key_index k) (count st c)) (is_some (prop_in st c k))
+own_has st (VStr s) k = bytes_eq k length_key || index_in (key_index k) (length (str_at st s))
+own_has _ _ _ = false
+
+abbrev pub object_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+object_call L st this a args =
+    cond (eqb a A_HASOWNPROPERTY)
+        (Some (key_text_then (to_text L.d st (arg_at args)) (λ st1 k. (st1, DNormal (VBool (own_has st1 this k))))))
+        (call_method L st this a args)
+
 -- Method value `VNative k` (k at least `M_STR`) called with `this`.
 abbrev pub native_method : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → Sem H Done
 native_method L st k this args =
     cond (leb M_FUN k) (fun_method L st (k - M_FUN) this args)
-    (cond (leb M_OBJ k) (call_method L st this (k - M_OBJ) args)
+    (cond (leb M_OBJ k) (object_call L st this (k - M_OBJ) args)
     (cond (leb M_NUM k) (call_method L st this (k - M_NUM) args)
     (cond (leb M_ARR k) (array_call L st this (k - M_ARR) args)
         (string_call L st this (k - M_STR) args))))
@@ -823,6 +837,55 @@ invoke_this _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 -- A plain call: `this` undefined.
 abbrev pub invoke : {H : Type 0} → Lv H → St H → Value → List Value → Sem H Done
 invoke L st f args = invoke_this L st f VUndef args
+
+-- The constructors of `new_with`, by name.
+abbrev pub builtin_ctor : ℕ → Bool
+builtin_ctor a = eqb a A_ERROR || eqb a A_TYPEERROR || eqb a A_RANGEERROR || eqb a A_REFERENCEERROR
+    || eqb a A_SYNTAXERROR || eqb a A_OBJECT || eqb a A_ARRAY
+
+-- `new f(args)` for a closure f that is no arrow function: a new object whose prototype is
+-- `f.prototype` (made if not yet read; a plain object if it is no object), f called with it as
+-- `this`, and the result that object unless f returned an object. Anything else is a TypeError.
+abbrev pub is_arrow : Node → Bool
+is_arrow (Node.Func _ _ _ _ _ _ _ a) = a
+is_arrow _ = false
+
+abbrev pub can_new : {H : Type 0} → Program → St H → Value → Bool
+can_new p st (VRef c) = eqb (kind st c) K_FUN && not (is_arrow (node_at p (fun_at st c).0))
+can_new _ _ _ = false
+
+abbrev pub inst_cell : {H : Type 0} → St H → Value → Cell
+inst_cell st (VRef p) = cond (eqb (kind st p) K_OBJ) (CInst (VRef p) []) (CObj [])
+inst_cell _ _ = CObj []
+
+abbrev pub new_done : Value → Done → Done
+new_done o (DNormal r) = DNormal (cond (is_object r) r o)
+new_done _ (DReturn r) = DReturn r
+new_done _ DBreak = DBreak
+new_done _ DContinue = DContinue
+new_done _ (DThrow v) = DThrow v
+new_done _ (DHalt h) = DHalt h
+
+abbrev pub new_sem : {H : Type 0} → Value → Sem H Done → Sem H Done
+new_sem _ None = None
+new_sem o (Some (st, r)) = Some (st, new_done o r)
+
+abbrev pub construct : {H : Type 0} → Lv H → St H → Value → List Value → Sem H Done
+construct L st f args =
+    cond (can_new L.prog st f)
+        (then (Some (get_bytes st f prototype_key)) (λ st1 pv.
+         alloc_go (alloc st1 (inst_cell st1 pv)) (λ st2 o.
+         new_sem (VRef o) (invoke_this L st2 f (VRef o) args))))
+        (Some (type_error st A_M_NOT_FUNCTION))
+
+-- `new C(args)`: a built-in constructor by its name (`new_with`, the arguments first, as before
+-- constructors of closures were supported), else the name's value, the arguments, then
+-- `construct`.
+abbrev pub new_expr : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+new_expr L st env c s n =
+    cond (builtin_ctor (name_of (node_at L.prog c)))
+        (with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args)))
+        (then (L.expr st env c) (λ st1 f. with_ok (ev_list L st1 env s n) (λ st2 args. construct L st2 f args)))
 
 -- A call expression: the callee, the arguments left to right, then the call. For `o.k(…)`: o,
 -- the arguments, then its property k called with `this` o (a host object's method is the host's

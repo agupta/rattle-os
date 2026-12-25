@@ -439,6 +439,9 @@ fn binary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, a: usize,
     if op == OP_IN {
         return has_key(st, va, vb, d);
     }
+    if op == OP_INSTANCEOF {
+        return instance_of(st, va, vb);
+    }
     binop(st, op, va, vb, d)
 }
 
@@ -706,7 +709,7 @@ fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, ar
         return fun_method(st, p, k - M_FUN, this, args, d);
     }
     if k >= M_OBJ {
-        return call_method(st, p, this, k - M_OBJ, args, d);
+        return object_call(st, p, this, k - M_OBJ, args, d);
     }
     if k >= M_NUM {
         return call_method(st, p, this, k - M_NUM, args, d);
@@ -718,6 +721,54 @@ fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, ar
         Value::VStr(_) => call_method(st, p, this, k.saturating_sub(M_STR), args, d),
         _ => type_error(st, A_M_NOT_FUNCTION),
     }
+}
+
+/// Whether v has own property k (`specs.own_has`).
+fn own_has<H: Host>(st: &St<H>, v: Value, k: &[u8]) -> bool
+    ensures { result ≡ specs.own_has st.now v k.now }
+{
+    match v {
+        Value::VRef(c) => {
+            if kind(st, c) == K_ARR {
+                if bytes_eq(k, b"length") {
+                    return true;
+                }
+                return match index_of_key(k) {
+                    Some(i) => i < count(st, c),
+                    None => false,
+                };
+            }
+            match prop_in(st, c, k) {
+                Some(_) => true,
+                None => false,
+            }
+        }
+        Value::VStr(s) => {
+            if bytes_eq(k, b"length") {
+                return true;
+            }
+            match index_of_key(k) {
+                Some(i) => i < str_of(st, s).len(),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A method of objects on `this`.
+fn object_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.object_call (specs.ev H-Host.answer p.now d) st.old this a args) }
+{
+    if a == A_HASOWNPROPERTY {
+        let k = match to_text(st, arg(args.as_slice(), 0), d) {
+            Ok(k) => k,
+            Err(h) => return Done::DHalt(h),
+        };
+        return Done::DNormal(Value::VBool(own_has(st, this, k.as_slice())));
+    }
+    call_method(st, p, this, a, args, d)
 }
 
 /// A method of arrays on `this`.
@@ -1534,6 +1585,19 @@ fn new_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize
         Node::Ident(a) => a,
         _ => 0,
     };
+    if !(a == A_ERROR || a == A_TYPEERROR || a == A_RANGEERROR || a == A_REFERENCEERROR || a == A_SYNTAXERROR
+        || a == A_OBJECT || a == A_ARRAY)
+    {
+        let f = match ev_expr(st, p, env, c, d) {
+            Done::DNormal(v) => v,
+            other => return other,
+        };
+        let args = match ev_list(st, p, env, s, n, d) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        return construct(st, p, f, args, d);
+    }
     let args = match ev_list(st, p, env, s, n, d) {
         Ok(v) => v,
         Err(e) => return e,
@@ -1554,6 +1618,54 @@ fn new_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize
         };
     }
     type_error(st, A_M_UNSUPPORTED)
+}
+
+/// `new f(args)` for a closure f (`specs.construct`).
+fn construct<H: Host>(st: &mut St<H>, p: &Program, f: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.construct (specs.ev H-Host.answer p.now d) st.old f args) }
+{
+    let c = match f {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    };
+    if kind(st, c) != K_FUN {
+        return type_error(st, A_M_NOT_FUNCTION);
+    }
+    let (fnode, _) = fun_at(st, c);
+    match node(p, fnode) {
+        Node::Func(_, _, _, _, _, _, _, true) => return type_error(st, A_M_NOT_FUNCTION),
+        _ => {}
+    }
+    let pv = match get_bytes(st, f, b"prototype") {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let cell = match pv {
+        Value::VRef(q) => if kind(st, q) == K_OBJ { Cell::CInst(Value::VRef(q), Vec::new()) } else { Cell::CObj(Vec::new()) },
+        _ => Cell::CObj(Vec::new()),
+    };
+    let o = match alloc(st, cell) {
+        Some(o) => o,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let r = invoke_this(st, p, f, Value::VRef(o), args, d);
+    new_done(Value::VRef(o), r)
+}
+
+/// What `new` gives: the object made, unless the constructor returned an object.
+fn new_done(o: Value, r: Done) -> Done
+    ensures { result ≡ specs.new_done o r }
+{
+    match r {
+        Done::DNormal(v) => match v {
+            Value::VRef(_) => Done::DNormal(v),
+            Value::VNative(_) => Done::DNormal(v),
+            Value::VHost(_) => Done::DNormal(v),
+            _ => Done::DNormal(o),
+        },
+        other => other,
+    }
 }
 
 /// An error object `{ name, message }`, the message the text of the first argument (empty if

@@ -13,15 +13,18 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_or
 from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, neg_ℤ, ◌%ℤ◌
-from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, VNull, VBool, VNum,
-    VStr, VRef, K_ARR, Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_DEPTH,
+from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, CInst, Value, VUndef, VNull, VBool, VNum,
+    VStr, VRef, VNative, VHost, K_ARR, K_OBJ, K_FUN, K_BOUND, N_FIRST_FN, N_OBJECT_PROTO, N_ARRAY_PROTO,
+    N_STRING_PROTO, N_FUNCTION_PROTO, N_NUMBER_PROTO, N_CREATE, N_GETPROTO, N_SETPROTO, A_M_NULL_PROP,
+    A_M_UNSUPPORTED, Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_DEPTH,
     A_EMPTY, A_ERROR, A_TYPEERROR, A_RANGEERROR, A_M_NOT_FUNCTION,
     A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN,
     N_STRING, N_NUMBER, N_PARSEINT, N_ERROR, N_TYPEERROR, N_RANGEERROR, N_FLOOR, N_CEIL, N_ROUND, N_ABS,
     N_MIN, N_MAX, N_STRINGIFY, N_KEYS, N_ISARRAY, N_SQRT, N_TRUNC, N_SIGN, N_ISINTEGER, N_NUM_ISNAN,
     N_NUM_ISFINITE, N_ISNAN, N_ISFINITE, N_RANDOM, A_TOFIXED
-from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at, alloc, push_elem, pop_elem, count
+from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at, alloc, push_elem, pop_elem, count, proto,
+    set_proto
 from Rattle.script.specs.Numbers use num_of, strict_eq
 from Rattle.float.specs.Ieee use NAN, INF, TOP, neg, abs, lt, eq, is_nan, is_finite, sign, trunc, floor, ceil,
     round_half_up, sqrt, to_i64, to_int32, from_int, from_nat
@@ -495,6 +498,61 @@ parse_int d st args =
     with_ok (Some (text d st (arg_at args))) (λ st1 s.
     with_ok (radix_arg d st1 (arg1 args)) (λ st2 r. parse_text st2 (cut_pair s (trim_bounds s)) r))
 
+-- ---- Prototypes (`specs/Ops.antt`, prototype chains)
+
+-- `Object.create(p)`: a new object with prototype p, an object (null: none; `Object.prototype`: a
+-- plain object); a TypeError for anything else (also for arrays and functions, which ECMAScript
+-- allows).
+abbrev pub create_cell : {H : Type 0} → St H → Value → Option Cell
+create_cell st (VRef p) = cond (eqb (kind st p) K_OBJ) (Some (CInst (VRef p) [])) None
+create_cell _ VNull = Some (CInst VNull [])
+create_cell _ (VNative n) = cond (eqb n N_OBJECT_PROTO) (Some (CObj [])) None
+create_cell _ _ = None
+
+abbrev pub create_with : {H : Type 0} → St H → Option Cell → St H × Done
+create_with st (Some x) = alloc_then (alloc st x) (λ st1 c. (st1, DNormal (VRef c)))
+create_with st None = type_error st A_M_UNSUPPORTED
+
+abbrev pub object_create : {H : Type 0} → St H → Value → St H × Done
+object_create st p = create_with st (create_cell st p)
+
+-- `Object.getPrototypeOf(v)`: of an object its prototype, of an array, a function, a string or a
+-- number the built-in prototype (`Object.prototype` for booleans and the built-in prototypes
+-- themselves, null for `Object.prototype`); a TypeError for undefined and null.
+abbrev pub proto_value : {H : Type 0} → St H → Value → Value
+proto_value st (VRef c) =
+    cond (eqb (kind st c) K_OBJ) (proto st c)
+    (cond (eqb (kind st c) K_ARR) (VNative N_ARRAY_PROTO)
+    (cond (eqb (kind st c) K_FUN || eqb (kind st c) K_BOUND) (VNative N_FUNCTION_PROTO) VNull))
+proto_value _ (VStr _) = VNative N_STRING_PROTO
+proto_value _ (VNum _) = VNative N_NUMBER_PROTO
+proto_value _ (VNative n) =
+    cond (leb N_FIRST_FN n) (VNative N_FUNCTION_PROTO) (cond (eqb n N_OBJECT_PROTO) VNull (VNative N_OBJECT_PROTO))
+proto_value _ (VHost h) = VNull
+proto_value _ (VBool _) = VNative N_OBJECT_PROTO
+proto_value _ VUndef = VNull
+proto_value _ VNull = VNull
+
+abbrev pub get_proto : {H : Type 0} → St H → Value → St H × Done
+get_proto st VUndef = type_error st A_M_NULL_PROP
+get_proto st VNull = type_error st A_M_NULL_PROP
+get_proto st v = (st, DNormal (proto_value st v))
+
+-- `Object.setPrototypeOf(o, p)`: o an object, p an object older than o (allocated before it),
+-- null or `Object.prototype`; anything else is refused with a TypeError. Refusing a p that is
+-- not older is what keeps every chain going to older cells, so no cycle can arise; ECMAScript
+-- refuses only a p whose chain reaches o, so this refuses some links it allows.
+abbrev pub proto_ok : {H : Type 0} → St H → ℕ → Value → Bool
+proto_ok st c (VRef p) = ltb p c && eqb (kind st p) K_OBJ
+proto_ok _ _ VNull = true
+proto_ok _ _ (VNative n) = eqb n N_OBJECT_PROTO
+proto_ok _ _ _ = false
+
+abbrev pub set_proto_of : {H : Type 0} → St H → Value → Value → St H × Done
+set_proto_of st (VRef c) p =
+    cond (eqb (kind st c) K_OBJ && proto_ok st c p) (set_proto st c p, DNormal (VRef c)) (type_error st A_M_UNSUPPORTED)
+set_proto_of st _ _ = type_error st A_M_UNSUPPORTED
+
 -- Built-in function k.
 abbrev pub native_fn : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
 native_fn d st k args =
@@ -513,4 +571,7 @@ native_fn d st k args =
         (num_predicate d st k args)
     -- UNSPECIFIED: Math.random (the host's).
     (cond (eqb k N_RANDOM) None
-        (Some (type_error st A_M_NOT_FUNCTION)))))))))))))
+    (cond (eqb k N_CREATE) (Some (object_create st (arg_at args)))
+    (cond (eqb k N_GETPROTO) (Some (get_proto st (arg_at args)))
+    (cond (eqb k N_SETPROTO) (Some (set_proto_of st (arg_at args) (arg1 args)))
+        (Some (type_error st A_M_NOT_FUNCTION))))))))))))))))

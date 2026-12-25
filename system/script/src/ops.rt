@@ -693,12 +693,20 @@ fn native_member(ns: usize, k: &[u8]) -> Value
         if bytes_eq(k, b"stringify") { return Value::VNative(N_STRINGIFY); }
     } else if ns == N_OBJECT {
         if bytes_eq(k, b"keys") { return Value::VNative(N_KEYS); }
+        if bytes_eq(k, b"create") { return Value::VNative(N_CREATE); }
+        if bytes_eq(k, b"getPrototypeOf") { return Value::VNative(N_GETPROTO); }
+        if bytes_eq(k, b"setPrototypeOf") { return Value::VNative(N_SETPROTO); }
+        if bytes_eq(k, b"prototype") { return Value::VNative(N_OBJECT_PROTO); }
     } else if ns == N_ARRAY {
         if bytes_eq(k, b"isArray") { return Value::VNative(N_ISARRAY); }
+        if bytes_eq(k, b"prototype") { return Value::VNative(N_ARRAY_PROTO); }
     } else if ns == N_NUMBER {
         if bytes_eq(k, b"isInteger") { return Value::VNative(N_ISINTEGER); }
         if bytes_eq(k, b"isNaN") { return Value::VNative(N_NUM_ISNAN); }
         if bytes_eq(k, b"isFinite") { return Value::VNative(N_NUM_ISFINITE); }
+        if bytes_eq(k, b"prototype") { return Value::VNative(N_NUMBER_PROTO); }
+    } else if ns == N_STRING {
+        if bytes_eq(k, b"prototype") { return Value::VNative(N_STRING_PROTO); }
     }
     Value::VUndef
 }
@@ -762,6 +770,7 @@ pub fn object_member<H: Host>(st: &St<H>, k: &[u8]) -> Value
     ensures { result ≡ specs.member_in st.now types.M_OBJ specs.object_methods k.now }
 {
     if bytes_eq(k, str_of(st, A_TOSTRING)) { return Value::VNative(M_OBJ + A_TOSTRING); }
+    if bytes_eq(k, str_of(st, A_HASOWNPROPERTY)) { return Value::VNative(M_OBJ + A_HASOWNPROPERTY); }
     Value::VUndef
 }
 
@@ -776,18 +785,149 @@ pub fn function_member<H: Host>(st: &St<H>, k: &[u8]) -> Value
     Value::VUndef
 }
 
+/// v, else (if it is undefined) the method of objects named k.
+fn or_object<H: Host>(st: &St<H>, k: &[u8], v: Value) -> Value
+    ensures { result ≡ specs.or_object st.now k.now v }
+{
+    match v {
+        Value::VUndef => object_member(st, k),
+        _ => v,
+    }
+}
+
 /// A member of a built-in namespace or function.
 fn native_get<H: Host>(st: &St<H>, ns: usize, k: &[u8]) -> Value
     ensures { result ≡ specs.native_get st.now ns k.now }
 {
     let m = native_member(ns, k);
     if ns < N_FIRST_FN {
+        if ns == N_OBJECT_PROTO {
+            return object_member(st, k);
+        }
+        if ns == N_ARRAY_PROTO {
+            return or_object(st, k, array_member(st, k));
+        }
+        if ns == N_STRING_PROTO {
+            return or_object(st, k, string_member(st, k));
+        }
+        if ns == N_FUNCTION_PROTO {
+            return or_object(st, k, function_member(st, k));
+        }
+        if ns == N_NUMBER_PROTO {
+            return or_object(st, k, number_member(st, k));
+        }
         return m;
     }
     match m {
-        Value::VUndef => function_member(st, k),
+        Value::VUndef => or_object(st, k, function_member(st, k)),
         _ => m,
     }
+}
+
+/// v as an `Option`: None for undefined.
+fn defined(v: Value) -> Option<Value>
+    ensures { result ≡ specs.defined v }
+{
+    match v {
+        Value::VUndef => None,
+        _ => Some(v),
+    }
+}
+
+/// Property k along the prototype chain from prototype v of cell c (`specs.chain_go`), following
+/// links only to older objects, at most (number of cells + 1) of them.
+fn chain_get<H: Host>(st: &St<H>, c: usize, v: Value, k: &[u8]) -> Option<Value>
+    ensures { result ≡ specs.chain_go (length st.now.cells + 1) st.now c v k.now }
+{
+    let mut cur = c;
+    let mut w = v;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match w {
+            Value::VRef(p) => {
+                if p < cur && kind(st, p) == K_OBJ {
+                    match prop_in(st, p, k) {
+                        Some(i) => return Some(prop_at(st, p, i).val),
+                        None => {}
+                    }
+                    w = proto(st, p);
+                    cur = p;
+                    fuel -= 1;
+                } else {
+                    return None;
+                }
+            }
+            Value::VNative(n) => return defined(native_get(st, n, k)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Property k of object c: its own, else along its prototype chain.
+pub fn obj_lookup<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> Option<Value>
+    ensures { result ≡ specs.obj_lookup st.now c k.now }
+{
+    match prop_in(st, c, k) {
+        Some(i) => Some(prop_at(st, c, i).val),
+        None => chain_get(st, c, proto(st, c), k),
+    }
+}
+
+/// Whether object t is on the prototype chain from prototype v of cell c (`specs.chain_has`).
+fn chain_has<H: Host>(st: &St<H>, c: usize, v: Value, t: usize) -> bool
+    ensures { result ≡ specs.chain_has (length st.now.cells + 1) st.now c v t }
+{
+    let mut cur = c;
+    let mut w = v;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match w {
+            Value::VRef(p) => {
+                if p < cur && kind(st, p) == K_OBJ {
+                    if p == t {
+                        return true;
+                    }
+                    w = proto(st, p);
+                    cur = p;
+                    fuel -= 1;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The `prototype` of closure c, made now: `{ constructor: c }`, stored on c.
+fn make_proto<H: Host>(st: &mut St<H>, c: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.make_proto st.old c }
+{
+    let mut ps = Vec::new();
+    ps.push(Entry { key: A_CONSTRUCTOR, val: Value::VRef(c) });
+    let o = match alloc(st, Cell::CObj(ps)) {
+        Some(o) => o,
+        None => return Done::DHalt(H_HEAP),
+    };
+    if set_prop(st, c, A_PROTOTYPE, Value::VRef(o)) { Done::DNormal(Value::VRef(o)) } else { Done::DHalt(H_HEAP) }
+}
+
+/// Property k of closure c: its own, else its `prototype` (made now), else a method of functions.
+fn fun_get<H: Host>(st: &mut St<H>, c: usize, k: &[u8]) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.fun_get st.old c k.now }
+{
+    match prop_in(st, c, k) {
+        Some(i) => return Done::DNormal(prop_at(st, c, i).val),
+        None => {}
+    }
+    if bytes_eq(k, b"prototype") {
+        return make_proto(st, c);
+    }
+    Done::DNormal(or_object(st, k, function_member(st, k)))
 }
 
 /// Reads property k (bytes) of v.
@@ -805,7 +945,7 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
             }
             match index_of_key(k) {
                 Some(i) => char_at(st, s, i),
-                None => Done::DNormal(string_member(st, k)),
+                None => Done::DNormal(or_object(st, k, string_member(st, k))),
             }
         }
         Value::VRef(c) => {
@@ -817,17 +957,20 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
                 }
                 return match index_of_key(k) {
                     Some(i) => Done::DNormal(elem_at(st, c, i)),
-                    None => Done::DNormal(array_member(st, k)),
+                    None => Done::DNormal(or_object(st, k, array_member(st, k))),
                 };
             }
             if kd == K_OBJ {
-                return match prop_in(st, c, k) {
-                    Some(i) => Done::DNormal(prop_at(st, c, i).val),
-                    None => Done::DNormal(object_member(st, k)),
+                return match obj_lookup(st, c, k) {
+                    Some(x) => Done::DNormal(x),
+                    None => Done::DNormal(Value::VUndef),
                 };
             }
-            if kd == K_FUN || kd == K_BOUND {
-                return Done::DNormal(function_member(st, k));
+            if kd == K_FUN {
+                return fun_get(st, c, k);
+            }
+            if kd == K_BOUND {
+                return Done::DNormal(or_object(st, k, function_member(st, k)));
             }
             Done::DNormal(Value::VUndef)
         }
@@ -836,10 +979,10 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
             if h >= HOST_OBJ {
                 return Done::DNormal(Value::VUndef);
             }
-            Done::DNormal(function_member(st, k))
+            Done::DNormal(or_object(st, k, function_member(st, k)))
         }
-        Value::VNum(_) => Done::DNormal(number_member(st, k)),
-        Value::VBool(_) => Done::DNormal(bool_member(st, k)),
+        Value::VNum(_) => Done::DNormal(or_object(st, k, number_member(st, k))),
+        Value::VBool(_) => Done::DNormal(or_object(st, k, bool_member(st, k))),
     }
 }
 
@@ -891,10 +1034,10 @@ pub fn get_key<H: Host>(st: &mut St<H>, v: Value, key: Value, d: usize) -> Done
             k.extend_from_slice(str_of(st, ks));
             return get_bytes(st, Value::VStr(s), k.as_slice());
         }
-        (Value::VRef(_), Value::VStr(ks)) => {
+        (Value::VRef(c), Value::VStr(ks)) => {
             let mut k = Vec::new();
             k.extend_from_slice(str_of(st, ks));
-            return get_bytes(st, v, k.as_slice());
+            return get_bytes(st, Value::VRef(c), k.as_slice());
         }
         _ => {}
     }
@@ -1001,7 +1144,7 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
             None => type_error(st, A_M_UNSUPPORTED),
         };
     }
-    if kd != K_OBJ {
+    if kd != K_OBJ && kd != K_FUN {
         return type_error(st, A_M_UNSUPPORTED);
     }
     let s = match key {
@@ -1043,8 +1186,96 @@ pub fn has_key<H: Host>(st: &mut St<H>, key: Value, v: Value, d: usize) -> Done
             None => Done::DNormal(Value::VBool(false)),
         };
     }
+    if kd == K_OBJ {
+        return match obj_lookup(st, c, k.as_slice()) {
+            Some(_) => Done::DNormal(Value::VBool(true)),
+            None => Done::DNormal(Value::VBool(false)),
+        };
+    }
     match prop_in(st, c, k.as_slice()) {
         Some(_) => Done::DNormal(Value::VBool(true)),
         None => Done::DNormal(Value::VBool(false)),
+    }
+}
+
+/// Whether v is an error object of the built-ins named for constructor n (`specs.error_named`).
+fn error_named<H: Host>(st: &St<H>, v: Value, n: usize) -> bool
+    ensures { result ≡ specs.error_named st.now v n }
+{
+    let c = match v {
+        Value::VRef(c) => c,
+        _ => return false,
+    };
+    if kind(st, c) != K_OBJ {
+        return false;
+    }
+    let name = match prop_in(st, c, str_of(st, A_NAME)) {
+        Some(i) => prop_at(st, c, i).val,
+        None => Value::VUndef,
+    };
+    match name {
+        Value::VStr(s) => {
+            if n == N_ERROR {
+                s == A_ERROR || s == A_TYPEERROR || s == A_RANGEERROR || s == A_REFERENCEERROR || s == A_SYNTAXERROR
+            } else if n == N_TYPEERROR {
+                s == A_TYPEERROR
+            } else {
+                s == A_RANGEERROR
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `v instanceof f`.
+pub fn instance_of<H: Host>(st: &mut St<H>, v: Value, f: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.instance_of st.old v f }
+{
+    match f {
+        Value::VRef(c) => {
+            if kind(st, c) != K_FUN {
+                return type_error(st, A_M_NOT_FUNCTION);
+            }
+            let pv = match get_bytes(st, Value::VRef(c), b"prototype") {
+                Done::DNormal(pv) => pv,
+                other => return other,
+            };
+            let t = match pv {
+                Value::VRef(t) => t,
+                _ => return type_error(st, A_M_UNSUPPORTED),
+            };
+            match v {
+                Value::VRef(o) => {
+                    if kind(st, o) != K_OBJ {
+                        return Done::DNormal(Value::VBool(false));
+                    }
+                    let b = chain_has(st, o, proto(st, o), t);
+                    Done::DNormal(Value::VBool(b))
+                }
+                _ => Done::DNormal(Value::VBool(false)),
+            }
+        }
+        Value::VNative(n) => {
+            let b = if n == N_ARRAY {
+                match v {
+                    Value::VRef(c) => kind(st, c) == K_ARR,
+                    _ => false,
+                }
+            } else if n == N_OBJECT {
+                match v {
+                    Value::VRef(_) => true,
+                    Value::VNative(_) => true,
+                    Value::VHost(_) => true,
+                    _ => false,
+                }
+            } else if n == N_ERROR || n == N_TYPEERROR || n == N_RANGEERROR {
+                error_named(st, v, n)
+            } else {
+                false
+            };
+            Done::DNormal(Value::VBool(b))
+        }
+        _ => type_error(st, A_M_NOT_FUNCTION),
     }
 }

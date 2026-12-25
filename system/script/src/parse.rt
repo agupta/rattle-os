@@ -25,6 +25,9 @@ pub struct Parser {
     in_fn: bool,
     /// Whether `this` occurs in the current function (in its body or in an arrow function in it).
     this_used: bool,
+    /// Within the body of a class that extends another, the base class's name (0 elsewhere):
+    /// `super` refers to it.
+    base: usize,
 }
 
 /// The program of a source, or its first syntax error.
@@ -37,7 +40,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, in_fn: false, this_used: false };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, in_fn: false, this_used: false, base: 0 };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -55,7 +58,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, in_fn: _, this_used: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, in_fn: _, this_used: _, base: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
@@ -96,7 +99,7 @@ fn binary_op(t: Tok) -> (usize, usize)
             else if p == P_MUL || p == P_DIV || p == P_MOD { (11, p) }
             else { (0, 0) }
         }
-        Tok::Kw(k, _) => if k == KW_IN { (8, OP_IN) } else { (0, 0) },
+        Tok::Kw(k, _) => if k == KW_IN { (8, OP_IN) } else if k == KW_INSTANCEOF { (8, OP_INSTANCEOF) } else { (0, 0) },
         _ => (0, 0),
     }
 }
@@ -270,11 +273,173 @@ impl Parser {
             if end {
                 return Ok(self.add_list(items.as_slice()));
             }
+            if is_kw(t, KW_CLASS) {
+                match self.class_decl(d - 1, &mut items) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
             match self.stmt(d - 1) {
                 Ok(s) => items.push(s),
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// `class Name [extends Base] { members }` (a statement of a list), as the statements it
+    /// stands for, pushed to `items`: `let Name = function Name(params) { body };` for the
+    /// constructor (`function Name() {}` if there is none; with a base,
+    /// `function Name($0, …, $7) { Base.call(this, $0, …, $7); }`), with a base
+    /// `Name.prototype = Object.create(Base.prototype); Name.prototype.constructor = Name;`, then
+    /// `Name.prototype.m = function (params) { body };` for each method and `Name.m = …` for each
+    /// static one. In the members `super(args)` is `Base.call(this, args)` and `super.m` is
+    /// `Base.prototype.m` (called with `this`). The base must be a name; fields, getters and
+    /// setters are not supported.
+    fn class_decl(&mut self, d: usize, items: &mut Vec<usize>) -> Result<(), SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let name = match self.name() {
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        };
+        let base = if is_kw(self.peek(), KW_EXTENDS) {
+            self.bump();
+            match self.name() {
+                Ok(n) => n,
+                Err(e) => return Err(e),
+            }
+        } else {
+            0
+        };
+        match self.expect(P_LBRACE) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let outer_base = self.base;
+        self.base = base;
+        let mut ctor = 0;
+        let mut rest: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            if self.eat(P_RBRACE) {
+                break;
+            }
+            if self.eat(P_SEMI) {
+                continue;
+            }
+            let is_static = match self.peek() {
+                Tok::Name(a) => a == A_STATIC && !is_punct(self.look(1), P_LPAREN),
+                _ => false,
+            };
+            if is_static {
+                self.bump();
+            }
+            let at = self.at();
+            let m = match self.prop_name() {
+                Ok(m) => m,
+                Err(e) => return Err(e),
+            };
+            if !is_punct(self.peek(), P_LPAREN) {
+                return Err(SynErr { at, what: E_UNSUPPORTED });
+            }
+            if !is_static && m == A_CONSTRUCTOR {
+                if ctor != 0 {
+                    return Err(unexpected(at));
+                }
+                ctor = match self.function_rest(name, d - 1) {
+                    Ok(f) => f,
+                    Err(e) => return Err(e),
+                };
+            } else {
+                let f = match self.function_rest(0, d - 1) {
+                    Ok(f) => f,
+                    Err(e) => return Err(e),
+                };
+                let c = self.add(Node::Ident(name));
+                let target = if is_static { c } else { self.add(Node::Member(c, A_PROTOTYPE)) };
+                let lhs = self.add(Node::Member(target, m));
+                let a = self.add(Node::Assign(P_ASSIGN, lhs, f));
+                let x = self.add(Node::Expr(a));
+                rest.push(x);
+            }
+        }
+        self.base = outer_base;
+        if ctor == 0 {
+            ctor = self.default_ctor(name, base);
+        }
+        let dc = self.add(Node::Declarator(name, ctor));
+        let one = [dc];
+        let dl = self.add_list(one.as_slice());
+        let decl = self.add(Node::Decl(KW_LET, dl.0, dl.1));
+        items.push(decl);
+        if base != 0 {
+            // Name.prototype = Object.create(Base.prototype);
+            let c = self.add(Node::Ident(name));
+            let cp = self.add(Node::Member(c, A_PROTOTYPE));
+            let o = self.add(Node::Ident(A_OBJECT));
+            let oc = self.add(Node::Member(o, A_CREATE));
+            let b = self.add(Node::Ident(base));
+            let bp = self.add(Node::Member(b, A_PROTOTYPE));
+            let al = [bp];
+            let l = self.add_list(al.as_slice());
+            let call = self.add(Node::Call(oc, l.0, l.1));
+            let a = self.add(Node::Assign(P_ASSIGN, cp, call));
+            let x = self.add(Node::Expr(a));
+            items.push(x);
+            // Name.prototype.constructor = Name;
+            let c2 = self.add(Node::Ident(name));
+            let cp2 = self.add(Node::Member(c2, A_PROTOTYPE));
+            let k = self.add(Node::Member(cp2, A_CONSTRUCTOR));
+            let c3 = self.add(Node::Ident(name));
+            let a2 = self.add(Node::Assign(P_ASSIGN, k, c3));
+            let x2 = self.add(Node::Expr(a2));
+            items.push(x2);
+        }
+        items.extend_from_slice(rest.as_slice());
+        Ok(())
+    }
+
+    /// The constructor of a class that has none: `function Name() {}`, or with a base
+    /// `function Name($0, …, $7) { Base.call(this, $0, …, $7); }` (eight arguments are passed on).
+    fn default_ctor(&mut self, name: usize, base: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let none: [usize; 0] = [];
+        if base == 0 {
+            let e = self.add_list(none.as_slice());
+            return self.add(Node::Func(name, e.0, 0, e.0, 0, e.0, 0, false));
+        }
+        let names: [&[u8]; 8] = [b"$0", b"$1", b"$2", b"$3", b"$4", b"$5", b"$6", b"$7"];
+        let mut params: Vec<usize> = Vec::new();
+        let th = self.add(Node::Ident(A_THIS));
+        let mut args: Vec<usize> = Vec::new();
+        args.push(th);
+        for &n in names.as_slice() {
+            let a = self.intern(n);
+            let x = self.add(Node::Ident(a));
+            params.push(x);
+            let y = self.add(Node::Ident(a));
+            args.push(y);
+        }
+        let b = self.add(Node::Ident(base));
+        let callee = self.add(Node::Member(b, A_CALL));
+        let al = self.add_list(args.as_slice());
+        let call = self.add(Node::Call(callee, al.0, al.1));
+        let st = self.add(Node::Expr(call));
+        let one = [st];
+        let body = self.add_list(one.as_slice());
+        let pl = self.add_list(params.as_slice());
+        let t = self.add(Node::Ident(A_THIS));
+        let tl = [t];
+        let vl = self.add_list(tl.as_slice());
+        self.add(Node::Func(name, pl.0, pl.1, body.0, body.1, vl.0, vl.1, false))
     }
 
     /// `{ statements }`.
@@ -408,8 +573,8 @@ impl Parser {
                 if k == KW_TRY {
                     return self.try_stmt(d - 1);
                 }
-                if k == KW_OTHER || k == KW_ELSE || k == KW_CATCH || k == KW_FINALLY {
-                    return Err(SynErr { at, what: if k == KW_OTHER { E_UNSUPPORTED } else { E_UNEXPECTED } });
+                if k == KW_OTHER || k == KW_CLASS || k == KW_EXTENDS || k == KW_ELSE || k == KW_CATCH || k == KW_FINALLY {
+                    return Err(SynErr { at, what: if k == KW_OTHER || k == KW_CLASS || k == KW_EXTENDS { E_UNSUPPORTED } else { E_UNEXPECTED } });
                 }
             }
             _ => {}
@@ -1163,7 +1328,10 @@ impl Parser {
                 if k == KW_FUNCTION {
                     return self.function(d - 1, false);
                 }
-                Err(SynErr { at, what: if k == KW_OTHER { E_UNSUPPORTED } else { E_UNEXPECTED } })
+                if k == KW_SUPER && self.base != 0 {
+                    return self.super_expr(d - 1);
+                }
+                Err(SynErr { at, what: if k == KW_OTHER || k == KW_CLASS || k == KW_EXTENDS || k == KW_SUPER { E_UNSUPPORTED } else { E_UNEXPECTED } })
             }
             Tok::Punct(p) => {
                 if p == P_LPAREN {
@@ -1179,6 +1347,49 @@ impl Parser {
             }
             Tok::Eof => Err(unexpected(at)),
         }
+    }
+
+    /// `super(args)`, `super.m(args)` or `super.m` in a class with base B (`self.base`):
+    /// `B.call(this, args)`, `B.prototype.m.call(this, args)`, `B.prototype.m`.
+    fn super_expr(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let b = self.add(Node::Ident(self.base));
+        let target = if is_punct(self.peek(), P_DOT) {
+            self.bump();
+            let m = match self.prop_name() {
+                Ok(m) => m,
+                Err(e) => return Err(e),
+            };
+            let bp = self.add(Node::Member(b, A_PROTOTYPE));
+            let bm = self.add(Node::Member(bp, m));
+            if !is_punct(self.peek(), P_LPAREN) {
+                return Ok(bm);
+            }
+            bm
+        } else if is_punct(self.peek(), P_LPAREN) {
+            b
+        } else {
+            return Err(unexpected(self.at()));
+        };
+        let a = match self.args(d - 1) {
+            Ok(a) => a,
+            Err(e) => return Err(e),
+        };
+        self.this_used = true;
+        let th = self.add(Node::Ident(A_THIS));
+        let mut items: Vec<usize> = Vec::new();
+        items.push(th);
+        if a.0 <= self.lists.len() && a.1 <= self.lists.len() - a.0 {
+            items.extend_from_slice(&self.lists[a.0..a.0 + a.1]);
+        }
+        let l = self.add_list(items.as_slice());
+        let callee = self.add(Node::Member(target, A_CALL));
+        Ok(self.add(Node::Call(callee, l.0, l.1)))
     }
 
     fn template(&mut self, d: usize) -> Result<usize, SynErr>
