@@ -518,6 +518,21 @@ hash check taken out and `begin_wait` keeping the URL as `asked`.
 
 **Measured by hand** (not in `make test`): see "Measured (wave 16)" below.
 
+### Measured (wave 16): the desktop on a disk bigger than memory
+
+By hand, not in `make test`: `tests/bigdisk.py DISK 200 95 2097152` (a 200 MiB disk: 95 objects of
+2 MiB, the root set to the last one, log end 199233752), `build/desktop.elf` under QEMU `-m 128M`
+(the nucleus: "123 MiB free of 127 MiB"), `-vga std -display none`, a restricted user-mode network
+card, the QEMU lock held, lines typed on the serial console (the first terminal). The serial log:
+the banner `rattle image: 95 objects, root 42f6b65a…`, `desktop: 10.0.2.15 up` 0.3 s after QEMU
+started, `desktop: web: the store has 95 objects, 146 trust anchors` (no object read for anchors:
+each is over 64 KiB); `root` printed the root; `save note.txt hello big disk` read the root object
+(2 MiB, not a directory, so the empty directory), put the text and the directory, set the root
+(`desktop: saved note.txt, root 9b8d0e99…`, the store then 97 objects), about 6 s after it was
+typed; `cat note.txt` printed `hello big disk`; `ls` printed `note.txt`. Before wave 16 the
+desktop's `Shell::boot` read the whole disk into memory (`read_disk`), 200 MiB into 127 MiB; that
+was not run again here.
+
 ## What is proved
 
 The specs are in `specs/Disk.antt` and `specs/Io.antt`. `proofs/Disk.antt` proves the disk lemmas,
