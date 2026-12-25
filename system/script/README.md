@@ -7,9 +7,9 @@ ordinary `Outcome`. The crate is `#![total]`: every function ends on every input
 panic, every index is proved in bounds. No `unsafe`, axioms or unproved items.
 
 `tools/rbuild build //script/...` proves everything (the crate and the demo).
-`tools/rbuild test //script:all` runs 27 tests: lexer and parser cases, budgets, the number
-model, embedding callbacks, and the 20 corpus programs (each also printed, re-parsed, printed
-again and run again).
+`tools/rbuild test //script:all` runs 43 tests: lexer and parser cases, budgets, the number
+model, embedding callbacks, prototype links, and the 34 corpus programs (each also printed,
+re-parsed, printed again and run again).
 `system/script/demo` runs a script from standard input on Linux (below).
 
 ## API
@@ -99,26 +99,31 @@ BYTE: CODE` (status 1), a budget as `out of steps`/`out of heap`/`too deep` (sta
 ## The language
 
 Statements: `var`/`let`/`const` (lists, initializers; `const` needs one), function
-declarations, `if`/`else`, `while`, `do … while`, classic `for` (with `var`, `let`/`const` or an
-expression in its head) and `for (… of …)` over arrays and strings, `return`, `break`,
-`continue`, `throw`, `try`/`catch` (with or without a binding)/`finally`, blocks, expression
-statements, empty statements. Automatic semicolon insertion at newlines, before `}` and at the
+declarations, `class` declarations (wave 30, below), `if`/`else`, `switch` (strict matching,
+fallthrough, `default` anywhere, `break`), `while`, `do … while`, classic `for` (with `var`,
+`let`/`const` or an expression in its head) and `for (… of …)` over arrays and strings,
+`return`, `break`, `continue`, `throw`, `try`/`catch` (with or without a binding)/`finally`,
+blocks, expression statements, empty statements. Automatic semicolon insertion at newlines, before `}` and at the
 end; the restricted productions `return`/`throw`/postfix `++`/`--`.
 
 Expressions: number literals (decimal with fraction and exponent, `.5`, `5.`, `0x`, `0o`, `0b`;
 no separators `1_000`, BigInts `1n` or legacy octals `012`), whose value is the nearest double
 (`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
 \uHHHH \u{H…}`, line continuations); untagged templates; `true`, `false`, `null`, `undefined`,
-`NaN`, `Infinity`; array and object literals (string, number and identifier keys, shorthand properties,
-method shorthand); function expressions (named or not) and arrows (expression or block body);
+`NaN`, `Infinity`; array and object literals (string, number, identifier and computed `[k]`
+keys, shorthand properties, method shorthand, `...spread` of arrays in array literals); function
+expressions (named or not) and arrows (expression or block body), with default parameters
+(`a = e`) and a rest parameter (`...r`); `this`;
 operators with ECMAScript precedence and associativity: `+ - * / %`, `& | ^ << >> >>>`,
 `== != === !==`, `< > <= >=`, `in`, `&& || ??` (short-circuit), `?:`, `= += -= *= /= %=`,
-prefix and postfix `++ --`, `! - + ~ typeof`, comma, `.name`, `[i]`, calls, and `new` of `Error`, `TypeError`,
-`RangeError`, `ReferenceError`, `SyntaxError`, `Object` and `Array`.
+prefix and postfix `++ --`, `! - + ~ typeof`, `instanceof`, comma, `.name`, `[i]`, optional
+chains `?.name` and `?.[i]`, calls (with `...spread` of arrays among the arguments), and `new`
+of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
+`ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (classes, `this`, regexps, spread and destructuring, default parameters, `switch`,
-labels, `delete`, `void`, `**`, the bitwise compound assignments `&= |= ^= <<= >>= >>>=`,
-getters, generators, `async`) is a syntax error
+Anything else (regexps, destructuring, `for … in`, labels, optional calls `f?.()`, `delete`,
+`void`, `**`, the bitwise compound assignments `&= |= ^= <<= >>= >>>=`, getters and setters,
+class fields, generators, `async`) is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
 (`E_DEEP`): 100 000 `(` give `E_DEEP`, never a crash.
@@ -131,9 +136,14 @@ name or a `const` throws.
 Built-ins: `String`, `Number`, `parseInt`, `isNaN`, `isFinite`, `Error`, `TypeError`,
 `RangeError`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random`,
 `Number.isInteger/isNaN/isFinite`, `JSON.stringify` (plain data), `Object.keys`,
-`Array.isArray`; the number methods `toString` and `toFixed`; string methods `length indexOf slice substring split toUpperCase toLowerCase
-trim charAt charCodeAt includes concat toString`; array methods `length push pop map filter
-forEach concat join slice indexOf includes toString`. Those with a spec are listed under "What
+`Object.create/getPrototypeOf/setPrototypeOf`, `Array.isArray`, the prototypes
+`Object.prototype`, `Array.prototype`, `String.prototype`, `Number.prototype` (and each
+function's own `prototype`); the number methods `toString` and `toFixed`; string methods
+`length indexOf slice substring split toUpperCase toLowerCase trim charAt charCodeAt includes
+concat toString startsWith endsWith`; array methods `length push pop map filter forEach find
+findIndex some every reduce concat join slice indexOf includes toString`; object methods
+`toString hasOwnProperty`; function methods `call apply bind toString`. Since wave 30 a method
+is a value (`const f = s.toUpperCase` is a function; `f.call(s)` runs it). Those with a spec are listed under "What
 is proved"; all are tested against node.
 
 ### Numbers
@@ -304,19 +314,114 @@ of the argument), `digits_done`/`parse_text` (UNSPECIFIED past 2^53 in place of 
 `is_method`, `native_member`. The `Agrees` clauses of the four stages (`ev_expr`, `ev_stmt`,
 calls, `run_program`) keep their statements; only the specs they refer to changed as listed.
 
+### Wave 30 (scriptobj): objects, `this`, prototypes, classes and more syntax
+
+Everything below is proved the same way as the rest of the evaluator: the clauses of
+`ev_expr`/`ev_stmt` (`specs.Agrees (st.new, result) (L.expr …)`/`L.stmt`) are unchanged and
+still proved, with the new cases in `expr_node`/`stmt_node` and new helpers, each with its own
+`ensures sem` clause against a named spec:
+
+- **`this` and method values** (step 1): `this` is the variable `Ident(A_THIS)`, put first in the
+  `var` list of a function that uses it and set by `bind_this` (`specs.bind_this`) on each call;
+  arrows see the enclosing one. A method of a built-in prototype is the value
+  `VNative(M_X + atom)` (`specs.member_in`, `string_methods`, `array_methods`,
+  `number_methods`, `object_methods`, `function_methods`); calling it runs it on its `this`
+  (`native_method`, `array_call`, `string_call`, `object_call`). `call`/`apply`/`bind`:
+  `fun_method`, `apply_args`, `apply_with`, `bind_fn` (a bound function is a `CBound` cell,
+  called through `invoke_bound`), `invoke_this`, `call_index`. `map`/`filter`/`forEach` moved
+  from `specs/Builtins.antt` to the evaluator (`array_each`, `each_go`, lemma `each_go-pos`),
+  so they now call script callbacks through `L.fn` with a spec.
+- **Prototypes, `new`, `instanceof`, classes** (step 2): an object with a prototype is
+  `CInst(proto, entries)`, a function with own properties `CCtor`; `F.prototype` is made on
+  first read (`make_proto`, `fun_get`). Property reads walk the chain (`obj_lookup`, `chain_go`,
+  `chain_link`; `in` through `chain_has`; lemmas `chain-next`, `has-next` in
+  `proofs/Heap.antt`). A link is followed only to an *older* cell (`p < c`), so the walk ends
+  by construction and a cycle cannot be made (`set_proto_of` refuses one, see departures). `new`:
+  `new_expr`, `construct`, `inst_cell`, `new_done`, `new_sem` (lemma `agrees-new`);
+  `instanceof`: `instance_of`, `on_chain`, `native_instance`, `error_named`. `Object.create`/
+  `getPrototypeOf`/`setPrototypeOf`: `object_create`, `get_proto`, `set_proto_of`
+  (`specs/Builtins.antt`); `hasOwnProperty`: `own_has`. `class` is desugared by the parser
+  (`class_decl`, `default_ctor`, `super_expr`) into a constructor function, methods set on its
+  `prototype` and `Object.setPrototypeOf` for `extends`; the evaluator sees ordinary nodes.
+- **Syntax** (step 3): rest parameters (`param_bind`, `param_go`), spread in argument and array
+  lists (`list_one`, `spread_vals`, `spread_then`), `switch` (`switch_stmt`, `switch_in`,
+  `case_find`, `default_at`, `switch_run`, `switch_done`, lemma `agrees-switch`), optional
+  chains (`opt_rest`: the rest of the chain is evaluated with a hidden name, atom `"?."`, which
+  no identifier spells, bound to the base's value; null/undefined short-circuits the whole
+  chain), computed keys (`prop_go`'s `PropC` case, through `put_key`). Default parameters are
+  desugared by the parser into `if (typeof a === "undefined") a = e;` at the top of the body
+  (so no spec change).
+- **Library** (step 4): `find`/`findIndex`/`some`/`every` (`array_find`, `find_go`,
+  `find_stop`, `find_hit`, `find_miss`, lemma `find_go-pos`), `reduce` (`array_reduce`,
+  `reduce_go`, lemma `reduce_go-pos`), `startsWith`/`endsWith` (`str_affix`, `occurs_in`,
+  `ends_at`).
+
+Hand proofs: `proofs/Ops.antt` (`ops-get_key-returns-in-VStr-clause-sem` and `-2-`, through
+`equal_appends`: a key copied out of the string heap is equal to the one in it),
+`proofs/Eval.antt` (`binary`, which needs `OP_INSTANCEOF` apart from the other operators).
+
+**Restated spec functions** (each now says what ECMAScript says of the new feature; none was
+weakened, and every theorem's statement is unchanged):
+
+- `specs/Heap.antt`: every `Cell` match (`cell_size`, `kind_of`, `parent_of`, `bind_in_cell`,
+  `bind_at_cell`, `set_bind_on`, `push_bind_on`, `prop_in_cell`, `prop_at_cell`, `count_of`,
+  `elem_of`, `fun_of`, `set_prop_on`, `push_prop_on`, `set_elem_on`, `push_elem_on`,
+  `pop_elem_on`) gained the `CBound`/`CInst`/`CCtor` cases; `push_prop_on` of a `CFun` now
+  makes a `CCtor` (functions carry properties). For the old cells each is the old definition.
+- `specs/Ops.antt`: `get_bytes` (reads go through the prototype chain, `fun_get` for functions,
+  method values from the built-in prototypes in place of undefined), `native_member` (the
+  `prototype`s, `Object.create`/`getPrototypeOf`/`setPrototypeOf`), `put_key` (functions take
+  properties), `has_key` (`in` sees the chain and the built-in methods), `text_with` (a bound
+  function's text is the native one).
+- `specs/Numbers.antt`: `type_of` (a bound function is "function").
+- `specs/Builtins.antt`: `native_fn` (`Object.create`/`getPrototypeOf`/`setPrototypeOf`),
+  `string_method` (`startsWith`/`endsWith`).
+- `specs/Eval.antt`: `binary` (`instanceof`), `new_expr` (script constructors; moved after
+  `invoke`), `is_method` (new methods), `list_go` (spread), `prop_go` (computed keys),
+  `param_go` (rest parameters), `call_body`/`call_node`/`call_fun` (they take `this`),
+  `invoke_fun`, `invoke`, `call_member`, `call_with` (calls pass `this`; method values,
+  bound functions, `call`/`apply`/`bind`), `expr_node` (`this`, `?.`, the new nodes),
+  `stmt_node` (`switch`), `Evals`/`mk_lv`/`evals` (the record `Lv` gained `fn`, the
+  evaluation of a call of a function value with a `this`, used by the callbacks).
+
+**Programs without the new features**: the semantics is unchanged as far as the corpus shows.
+The 24 corpus programs from before this wave, and their node outputs, are byte for byte the
+same and pass. It is not a proved reduction: the restated definitions reduce to the old ones
+for programs that use none of the new nodes, cells or methods, but that equivalence is not
+stated as a theorem. Two observable changes for old programs, both toward ECMAScript: a read of
+a built-in method name (`s.toUpperCase`, `o.hasOwnProperty`) gives a function, no longer
+undefined; and `"toString" in o` is now true.
+
+Mutation checks, wave 30 (each made the build fail with the named function's goal, then
+restored): the prototype walk following a link to a *not older* cell (`ops-chain_get`); `new`
+returning the instance when the constructor returns a native function (`eval-new_done`); `this`
+bound as a non-constant (`eval-bind_this`); `switch` turning `continue` instead of `break` into
+a normal completion (`eval-switch_done`); `some` with `every`'s stop rule (`eval-find_stop`);
+`?.` treating null as not nullish (`eval-nullish_value`); `endsWith` comparing at 0
+(`builtins-str_affix`); a parameter reading the second argument (`eval-bind_param`); `case`
+matching on *not* strictly equal (`eval-case_find`); `reduce` without an initial value
+starting at index 0 (`eval-array_reduce`); a computed key storing the key as its value
+(`eval-object_lit`); the optional chain's hidden binding not constant (`eval-opt_rest`).
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
   by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
-- The evaluator's behaviour: the corpus (`corpus/*.js`, 24 programs: arithmetic, strings,
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 34 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
   error; and from wave 24 `doubles` (fractions, NaN, Infinity, -0, rounding), `bitwise`,
   `math_more` (the new Math and Number functions, `toFixed`) and `formatting` (number to text
-  at the edges: exponents, 1e21, 5e-324, shortest digits)). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+  at the edges: exponents, 1e21, 5e-324, shortest digits); and from wave 30 `this_methods`,
+`prototypes`, `constructors`, `classes`, `spread_params`, `switch`, `optional`,
+`computed_keys`, `array_callbacks`, `string_affix`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
-- The built-ins without a spec (`split`, `map`, `filter`, `forEach`, `JSON.stringify`,
-  `Object.keys`, `toFixed`, `Math.random`) and StringToNumber (`str_number`, `float::parse`).
+- The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys`, `toFixed`,
+  `Math.random`) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
+  `forEach` have a spec since wave 30.)
+- The parser's desugarings (classes, default parameters, the optional chain's hidden name):
+  the evaluator is proved against the tree the parser builds; that the tree means the source
+  is tested by the corpus only.
 - The printer's round trip: for every corpus program, `print(parse(s))` parses, prints to the
   same text again, and runs with the same output. Not proved.
 - Budgets as outcomes (`budgets_are_outcomes`), doubles end to end (`double_numbers`),
@@ -344,6 +449,14 @@ calls, `run_program`) keep their statements; only the specs they refer to change
   separators re-parse to the same tree. None of that exists yet (the parser is proved total and
   in bounds only); it is a project of its own, not attempted here.
 - `run`, `start` and `Engine` are not connected to the evaluator's spec (no spec of the setup).
+- Wave 30's brief items not done (missing, a syntax error or undefined where they would be used):
+  `for … in`, destructuring, labelled `break`/`continue`, `**`, getters/setters, optional calls;
+  `JSON.parse`, `Array.from`, `Array.prototype.sort/reverse/splice/shift/unshift/fill/flat`,
+  `String.prototype.repeat/padStart/padEnd/replace/replaceAll/lastIndexOf`,
+  `Object.entries/values/assign/freeze`, `Number.prototype.toString(radix)`, `Date.now`; specs
+  for `split`, `JSON.stringify` and `Object.keys`. Regular expressions are not supported at all.
+- That programs not using wave 30's features behave as before is shown by the unchanged corpus,
+  not by a proved reduction.
 - The stack per depth unit is measured, not proved.
 - Time per step is not bounded by the step budget alone: string operations (`indexOf`, `split`,
   `+`) take time linear (or, for `indexOf`, the product of the lengths) in strings that the heap
@@ -356,12 +469,36 @@ calls, `run_program`) keep their statements; only the specs they refer to change
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
   only; `trim` removes ASCII white space only.
-- Objects keep insertion order for every key (ECMAScript puts integer-like keys first), have no
-  prototype (no inherited properties; `toString` of a plain object is dispatched by the engine),
-  and functions carry no properties (`f.name`, `f.length` are undefined).
-- Methods of strings and arrays exist only in call position (`s.toUpperCase()`;
-  `const f = s.toUpperCase` gives undefined). No `this`, so `obj.method()` of a script function
-  does not see `obj`.
+- Objects keep insertion order for every key (ECMAScript puts integer-like keys first). Every
+  property is an enumerable data property: no getters/setters, no property attributes,
+  `Object.freeze` and `Object.defineProperty` do not exist. Functions carry the properties
+  scripts set, and `prototype`; `f.name` and `f.length` are undefined.
+- Prototypes (wave 30): a prototype link may only point to an *older* object (made before), to
+  null or to `Object.prototype`. `Object.setPrototypeOf(o, p)` with a newer `p` throws a
+  TypeError (ECMAScript allows it unless it makes a cycle), so a cycle can never exist and every
+  chain walk ends; objects made by `new`, `Object.create` and `class` always satisfy this.
+  `Object.create` takes an object, null or `Object.prototype` (not an array or function). The
+  built-in prototypes are fixed values: a script cannot add methods to `Array.prototype` etc.
+  (writing a property of one is a TypeError), and `Object.create(null) instanceof Object` is
+  true. `x instanceof Error` (and the other error kinds) tests the object's `name`.
+- `class` is sugar the parser expands: methods are enumerable properties of the prototype (ES:
+  not enumerable), a class can be called without `new`, `extends` needs an identifier naming a
+  constructor and the global `Object` not shadowed, the default derived constructor passes at
+  most 8 arguments to the base, statics are not inherited, and there are no fields, getters,
+  setters, private names or computed method names. `super(...)` and `super.m(...)` work only in
+  a class with `extends`.
+- `new` takes a name (`new F(...)`, not `new (expr)(...)` or `new a.b()`); arrows are rejected
+  as constructors but still get a `prototype` property when it is read.
+- No ToPrimitive through user methods: `String(o)` and `o + ""` of an object do not call its
+  `toString`/`valueOf` (they give `[object Object]`); call `o.toString()`.
+- Spread (`...x`) takes arrays only (strings and other iterables throw a TypeError). Default
+  parameter expressions are evaluated at the top of the body, so they can see functions declared
+  in the body (ES: a separate parameter scope). `o.k(args)` evaluates the arguments before
+  reading `o.k` when `k` names a built-in method (as before this wave).
+- Optional calls `f?.()` and `o.m?.()` are syntax errors; `?.` covers property reads and calls
+  after them (`o?.m()`).
+- `find`/`some`/`every`/`reduce` with a callback that is not a function throw only when they call
+  it (an empty array returns the empty result).
 - Writing an array element past the end fills with `undefined` (no holes); `new Array(n)` ignores
   `n`; array keys are decimal numbers of at most 15 digits.
 - Errors are plain objects `{ name, message }` with the engine's own messages (not V8's), no
