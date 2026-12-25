@@ -290,8 +290,14 @@ another page. Scripts make no requests: the host has no network functions, and e
   `PAGE_TIMERS` (16) a tick, then `rerender`. A timer set by a listener counts from the last
   tick before it. `setInterval` is not provided.
 - `take_script_log()`: the log lines (`console.log`, `alert: …`) and error lines not yet taken;
-  web prints each as `web: console: LINE`, desktop as `desktop: web N: console: LINE`. `alert`
-  is a log line, not a status line (not done).
+  web prints each as `web: console: LINE`, desktop as `desktop: web N: console: LINE`. The last
+  `alert` taken is also kept (`script_alert()`) until the next input; web shows it on its status
+  line (`alert: TEXT`), desktop only logs it.
+- History: when the browser leaves a scripted page, its engine and tree are dropped and its
+  source is kept (`kept_scripts`: address, depth, source; the last 8; entries at or below a page
+  shown are dropped). Going back to it (`b`) reloads from that kept source: `scripts_begin` runs
+  its scripts again from the start, and the page the history kept is shown again from the new
+  tree (`restyle`: scroll and selection kept). Nothing is fetched again.
 
 Budgets (`src/scripts.rt`, for 256 MiB test machines): `PAGE_STEPS` 1,000,000 steps for loading;
 `EVENT_STEPS` 200,000 more steps for each event or tick that runs a timer; `PAGE_HEAP` 262,144
@@ -704,7 +710,9 @@ bug would be caught.
   `timer_delays` (`src/tests.rt`), and tests/web.py's `/script.html` (the script builds part of
   the page, a submit button's click listener changes the heading and sets a timer, a link's
   listener prevents following it; dumps x, y, z pixel-checked against the model, whose tree comes
-  from dom's `gen/refdom.js` under node), and tests/desktop.py (dumps desktop3-j, -k).
+  from dom's `gen/refdom.js` under node; then another page and back: dump `back`, the scripts run
+  again from the source), and tests/desktop.py (dumps desktop3-j, -k). The `alert` status line is
+  tested only by `scripts_of_a_page` (`script_alert`), not drawn in a rig.
 
 - **The mark of a page on the history.** `marks` is kept by the code (`show` pushes, `input` pops
   one for each page the browser's history lost) and checked by the unit tests and by
@@ -766,8 +774,10 @@ bug would be caught.
   `script_tick`, `script_submit` and `script_typed` carry no `ensures`. The link rule picks the
   first of several links with the same target. `control_node`'s numbering is not proved to agree
   with html's. Going back to a scripted page shows the document as it was left (the browser's
-  history keeps the shown bytes); its scripts are not run again (the brief's history reload is
-  not done). The window title (desktop) is the source's title, not one a script set. External
+  history keeps the shown bytes) only for an instant: `script_back` then re-runs its scripts from
+  the kept source and shows the new tree (tested: `scripts_of_a_page`, tests/web.py dump
+  `back`); `script_back`, `leave_script` and `drop_kept` have only `kept` clauses (the browser,
+  load, image fetch, jar and mark untouched by the bookkeeping). The window title (desktop) is the source's title, not one a script set. External
   scripts are not run.
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an

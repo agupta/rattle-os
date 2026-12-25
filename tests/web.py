@@ -681,18 +681,35 @@ class Web(model.Browser):
         self.px, self.py, self.loads, self.pending = 512, 384, [], None
         self.sheet_requests = []
         self.js = None   # wave 29: (address, source, clicks so far) of the scripted page shown
+        self.kept_js = {}  # wave 29: (address, depth) -> source of the scripted pages left
 
     def key(self, c):
-        if c == ord("b") and not self.editing and self.page.typing() is None:
-            self.js = None   # nav drops the scripts of a page left
-        return model.Browser.key(self, c)
+        back = c == ord("b") and not self.editing and self.page.typing() is None and self.history
+        if back:
+            self.leave_js()
+        out = model.Browser.key(self, c)
+        if back:
+            # nav's `script_back`: a scripted page gone back to runs its scripts again from its
+            # source; the page the history kept is shown again from the new tree (`restyle`).
+            body = self.kept_js.get((self.page.target, len(self.history)))
+            if body is not None:
+                self.js = (self.page.target, body, [])
+                self.script_click(None)
+        return out
+
+    def leave_js(self):
+        """nav's `leave_script`: the source of the scripted page left is kept, by address and depth."""
+        if self.js is not None:
+            self.kept_js[(self.js[0], len(self.history))] = self.js[1]
+        self.js = None
 
     def script_click(self, node_id):
         """Wave 29: `click` dispatched at the element with that id on the scripted page shown: the
         page shown again from the tree after it (and the timers it set), in place (browse's
         `restyle`: top line and selection kept). True if a listener prevented the default."""
         url, body, clicks = self.js
-        clicks.append(node_id)
+        if node_id is not None:
+            clicks.append(node_id)
         p = self.page
         page = model.Page(p.target, htmlmodel.page(scripted_html(body, clicks), url.decode()), p.cols, p.rows)
         page.secure, page.top = p.secure, min(p.top, max(0, len(page.lines) - page.rows))
@@ -746,6 +763,7 @@ class Web(model.Browser):
             self.pending = url
             return
         self.pending = None
+        self.leave_js()
         self.history.append(self.page)
         self.page = model.Page(got[0], got[1])
         self.page.secure = got[2]
@@ -975,6 +993,9 @@ def session():
         ("click-link", SITE.encode() + b"/nowhere.html"),   # the link: its listener cancels following it
         ("wait", "web: console: link prevented"),
         ("dump", "z"),
+        ("keys", ["g"] + typed(SITE + "/index.doc") + ["ret"]),   # leave the scripted page, then back:
+        ("keys", ["b"]),                                         # its scripts run again from its source
+        ("dump", "back"),
         ("keys", ["q"]),
     ]
 
@@ -1045,7 +1066,7 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
              b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html",
-             b"/styled3.html", b"/s3.css", b"/script.html"]]
+             b"/styled3.html", b"/s3.css", b"/script.html", b"/index.doc"]]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -1060,7 +1081,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefghijklmnopqrstuvwxyz":
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

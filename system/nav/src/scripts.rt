@@ -115,13 +115,15 @@ impl Session {
               × (self.new.secure ≡ self.old.secure)
         }
     {
-        self.script = None;
+        self.leave_script();
+        self.drop_kept();
         if self.page_html.len() == 0 || self.title_page.as_slice() != self.browser.target() || self.title_depth != self.browser.depth() {
             return false;
         }
         if !scripted(self.page_html.as_slice()) {
             return false;
         }
+        let source = copy(self.page_html.as_slice());
         let (eo, out) = dom::load_page(page_limits(), self.page_html.as_slice());
         let e = match eo {
             Some(e) => e,
@@ -142,7 +144,7 @@ impl Session {
             errors.push(copy(x.as_slice()));
         }
         let depth = self.browser.depth();
-        self.script = Some(Scripted { engine: e, url, depth, last: html, taken: 0, errors, clock: 0, base: None, starts: Vec::new() });
+        self.script = Some(Scripted { engine: e, url, depth, last: html, taken: 0, errors, clock: 0, base: None, starts: Vec::new(), source, alert: None });
         true
     }
 
@@ -404,6 +406,18 @@ impl Session {
                     out.extend_from_slice(&log[sc.taken..]);
                     sc.taken = log.len();
                 }
+                // The last `alert: ` line among them is shown on the status line.
+                let mut line_start = 0;
+                let mut i = 0;
+                for &b in out.as_slice() {
+                    if b == 10 {
+                        if i >= line_start && i - line_start >= 7 && i <= out.len() && &out[line_start..line_start + 7] == b"alert: " {
+                            sc.alert = Some(copy(&out[line_start + 7..i]));
+                        }
+                        line_start = i.saturating_add(1);
+                    }
+                    i = i.saturating_add(1);
+                }
                 for e in sc.errors.as_slice() {
                     out.extend_from_slice(b"error: ");
                     out.extend_from_slice(e.as_slice());
@@ -431,6 +445,10 @@ pub struct Before {
 impl Session {
     /// Wave 29: `script_before`, and what `script_after` needs.
     pub fn script_note(&mut self, input: &Input) -> Before {
+        match &mut self.script {
+            Some(sc) => sc.alert = None,
+            None => {}
+        }
         let (prevented, _) = self.script_before(input);
         let typing = self.browser.typing();
         let was = match typing {
@@ -449,8 +467,8 @@ impl Session {
     /// True if the screen changed.
     pub fn script_after(&mut self, b: &Before) -> bool {
         if !self.script_live() {
-            self.script = None;
-            return false;
+            self.leave_script();
+            return self.script_back();
         }
         if b.key {
             match b.typing {
@@ -551,5 +569,89 @@ impl Session {
             return false;
         }
         self.rerender()
+    }
+}
+
+impl Session {
+    /// Wave 29: the scripts kept are dropped; their page's source goes on `kept_scripts` (with
+    /// its address and depth; entries at that depth or deeper dropped; the last 8 kept).
+    fn leave_script(&mut self)
+        ensures kept {
+            (self.new.browser ≡ self.old.browser) × (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image)
+              × (self.new.jar ≡ self.old.jar) × (self.new.secure ≡ self.old.secure) × (self.new.page_html ≡ self.old.page_html)
+              × (self.new.title_page ≡ self.old.title_page) × (self.new.title_depth ≡ self.old.title_depth)
+        }
+    {
+        let sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return,
+        };
+        let mut kept = Vec::new();
+        for k in self.kept_scripts.as_slice() {
+            if k.1 < sc.depth {
+                kept.push((copy(k.0.as_slice()), k.1, copy(k.2.as_slice())));
+            }
+        }
+        if kept.len() >= 8 {
+            let _ = kept.remove(0);
+        }
+        kept.push((sc.url, sc.depth, sc.source));
+        self.kept_scripts = kept;
+    }
+
+    /// Kept sources at the browser's depth or deeper are dropped (a page shown there now).
+    fn drop_kept(&mut self)
+        ensures kept {
+            (self.new.browser ≡ self.old.browser) × (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image)
+              × (self.new.jar ≡ self.old.jar) × (self.new.secure ≡ self.old.secure) × (self.new.page_html ≡ self.old.page_html)
+              × (self.new.title_page ≡ self.old.title_page) × (self.new.title_depth ≡ self.old.title_depth)
+        }
+    {
+        let d = self.browser.depth();
+        let mut kept = Vec::new();
+        for k in self.kept_scripts.as_slice() {
+            if k.1 < d {
+                kept.push((copy(k.0.as_slice()), k.1, copy(k.2.as_slice())));
+            }
+        }
+        self.kept_scripts = kept;
+    }
+
+    /// Wave 29: going back to a scripted page left: with no scripts live, nothing loading, and a
+    /// kept source for the page shown (same address and depth), that source becomes the page's
+    /// HTML and `scripts_begin` runs its scripts again from the start (the page shown is the one
+    /// the browser's history kept, re-rendered from the new tree). True if it did.
+    fn script_back(&mut self) -> bool {
+        if self.script.is_some() || self.load.is_some() || self.browser.pending().is_some() {
+            return false;
+        }
+        let d = self.browser.depth();
+        let mut found: Option<Vec<u8>> = None;
+        for k in self.kept_scripts.as_slice() {
+            if k.1 == d && k.0.as_slice() == self.browser.target() {
+                found = Some(copy(k.2.as_slice()));
+            }
+        }
+        let source = match found {
+            Some(s) => s,
+            None => return false,
+        };
+        self.page_html = source;
+        self.title_page = copy(self.browser.target());
+        self.title_depth = d;
+        self.scripts_begin()
+    }
+}
+
+impl Session {
+    /// Wave 29: the text of the page's last `alert`, if it is to be shown (until the next input).
+    pub fn script_alert(&self) -> Option<&[u8]> {
+        match &self.script {
+            Some(sc) => match &sc.alert {
+                Some(a) => Some(a.as_slice()),
+                None => None,
+            },
+            None => None,
+        }
     }
 }

@@ -433,7 +433,10 @@ page with inline scripts is shown from its tree after them (nav's README, "Scrip
 `web: scripted URL (first line)`). Each tick calls `script_tick` with the milliseconds since the
 program started (`Instant`), which runs the page's timers that are due. After each input and
 tick the scripts' log lines are written to the serial log as `web: console: LINE` (`console.log`,
-`alert: …`, and `error: …` for a script, listener or timer that threw). Scripts make no requests.
+`alert: …`, and `error: …` for a script, listener or timer that threw). The last `alert` is
+also shown on the status line (`alert: TEXT`, the loading line's colours) until the next input.
+Going back to a scripted page runs its scripts again from its kept source (nav). Scripts make
+no requests.
 
 ### Forms (wave 17)
 
