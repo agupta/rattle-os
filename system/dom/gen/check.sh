@@ -10,7 +10,7 @@ tmp=$(mktemp -d)
 diffs=0
 for p in "$@"; do
   { printf '#tree\n'; cat "$p"; } | "$demo" > "$tmp/tree"
-  node "$(dirname "$0")/refdom.js" "$tmp/tree" "$p" > "$tmp/ref"
+  DOMDEMO=$demo node "$(dirname "$0")/refdom.js" "$tmp/tree" "$p" > "$tmp/ref"
   { printf '#full\n'; cat "$p"; } | "$demo" | sed '/^--- outcome$/,$d' > "$tmp/dom"
   cp "$tmp/ref" "${p%.html}.expected"
   if cmp -s "$tmp/ref" "$tmp/dom"; then echo "same: $p"; else echo "DIFFERENT: $p"; diff "$tmp/ref" "$tmp/dom" || true; diffs=$((diffs+1)); fi

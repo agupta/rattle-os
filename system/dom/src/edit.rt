@@ -330,7 +330,7 @@ impl Dom {
     }
 }
 
-fn copy_all(a: &[Attr]) -> Vec<Attr>
+pub(crate) fn copy_all(a: &[Attr]) -> Vec<Attr>
     ensures { result ≡ a.now }
 {
     let mut out = Vec::new();
@@ -349,7 +349,9 @@ fn copy_ids(a: &[usize]) -> Vec<usize>
 }
 
 /// A copy of node data.
-pub fn clone_data(d: &Data) -> Data {
+pub fn clone_data(d: &Data) -> Data
+    ensures { result ≡ d.now }
+{
     match d {
         Data::DDoc => Data::DDoc,
         Data::DEl(t, a) => Data::DEl(copy(t.as_slice()), copy_all(a.as_slice())),
@@ -372,50 +374,170 @@ impl Dom {
 
     /// `innerHTML = page`: node n's children are taken out, and the tree `build` makes of the
     /// fragment (within the budgets left) is copied in as its children. False if n holds no
-    /// children or a budget ran out (then only part of the fragment is in).
-    pub fn set_inner_html(&mut self, n: usize, page: &[u8]) -> bool {
+    /// children or a budget ran out (then only part of the fragment is in) (`specs.set_inner_s`).
+    pub fn set_inner_html(&mut self, n: usize, page: &[u8]) -> bool
+        ensures whole { (self.new, result) ≡ specs.set_inner_s self.old n page.now }
+    {
         if n >= self.nodes.len() || !container(&self.nodes[n]) {
             return false;
         }
         self.clear(n);
-        let room = self.max_nodes.saturating_sub(self.nodes.len()).saturating_add(1);
-        let bytes = self.max_bytes.saturating_sub(self.used).saturating_add(1);
-        let f = crate::build::parse(page, room, bytes);
+        let f = self.fragment(page);
         self.graft(&f, 0, n)
     }
 
-    /// Copies of the nodes under `from` in f, put under `to` in order. False if a budget ran out.
-    pub fn graft(&mut self, f: &Dom, from: usize, to: usize) -> bool {
-        let order = f.below(from);
+    /// The tree of a fragment, within the budgets left (`specs.frag_of`).
+    fn fragment(&self, page: &[u8]) -> Dom
+        ensures { result ≡ specs.frag_of self.now page.now }
+    {
+        let room = self.max_nodes.saturating_sub(self.nodes.len()).saturating_add(1);
+        let bytes = self.max_bytes.saturating_sub(self.used).saturating_add(1);
+        crate::build::parse(page, room, bytes)
+    }
+
+    /// One node k of f copied, at the end of the children of its parent's copy (`specs.gr_k`).
+    fn graft_one(&mut self, f: &Dom, k: usize, map: &mut Vec<usize>) -> bool
+        ensures { (self.new, map.new, result) ≡ specs.gr_k f.now.nodes f.now.ended k (specs.up_of f.now.shape.ups k) self.old map.old }
+    {
+        let p = match f.shape.up(k) {
+            Some(p) => p,
+            None => return false,
+        };
+        if k >= f.nodes.len() || p >= map.len() || k >= map.len() {
+            return false;
+        }
+        let mp = map[p];
+        let d = clone_data(&f.nodes[k]);
+        match self.add_node(d) {
+            Some(x) => {
+                map[k] = x;
+                self.set_ended(x, f.was_ended(k));
+                self.attach(mp, usize::MAX, x)
+            }
+            None => false,
+        }
+    }
+
+    /// Copies of the nodes under `from` in f, put under `to` in order. False if a budget ran out
+    /// (`specs.graft_s`).
+    pub fn graft(&mut self, f: &Dom, root: usize, dest: usize) -> bool
+        ensures { (self.new, result) ≡ specs.graft_s self.old f.now root dest }
+    {
+        let order = f.below(root);
         let mut map: Vec<usize> = Vec::new();
-        map.resize(f.nodes.len(), usize::MAX);
-        if from < map.len() {
-            map[from] = to;
+        map.resize_with_copies(f.nodes.len(), usize::MAX);
+        if root < map.len() {
+            map[root] = dest;
         }
+        let mut ok = true;
         for &k in order.as_slice() {
-            if k >= f.nodes.len() {
-                return false;
-            }
-            let p = match f.shape.up(k) {
-                Some(p) => p,
-                None => return false,
-            };
-            if p >= map.len() || k >= map.len() {
-                return false;
-            }
-            let mp = map[p];
-            let d = clone_data(&f.nodes[k]);
-            match self.add_node(d) {
-                Some(x) => {
-                    map[k] = x;
-                    self.set_ended(x, f.was_ended(k));
-                    if !self.attach(mp, usize::MAX, x) {
-                        return false;
-                    }
-                }
-                None => return false,
+            if ok {
+                ok = self.graft_one(f, k, &mut map);
             }
         }
-        true
+        ok
+    }
+
+    /// Each node of l put under p before r, in order (`specs.move_all`).
+    pub fn move_all(&mut self, p: usize, r: Option<usize>, l: &[usize]) -> bool
+        ensures { (self.new, result) ≡ specs.move_all p r l.now (self.old, true) }
+    {
+        let mut ok = true;
+        for &c in l {
+            if ok {
+                ok = self.insert_before(p, c, r);
+            }
+        }
+        ok
+    }
+
+    /// Whether node c is a fragment (`specs.is_frag`).
+    pub fn is_frag(&self, c: usize) -> bool
+        ensures { result ≡ specs.is_frag self.now c }
+    {
+        if c == 0 || c >= self.nodes.len() {
+            return false;
+        }
+        match &self.nodes[c] {
+            Data::DDoc => true,
+            _ => false,
+        }
+    }
+
+    /// `insertBefore(c, r)` on p for any node c: a fragment's children go in its place
+    /// (`specs.ins_any`).
+    pub fn ins_any(&mut self, p: usize, c: usize, r: Option<usize>) -> bool
+        ensures { (self.new, result) ≡ specs.ins_any self.old p c r }
+        ensures split { (self.new ≡ (specs.ins_any self.old p c r).0) × (result ≡ (specs.ins_any self.old p c r).1) }
+    {
+        if self.is_frag(c) {
+            let kids = copy_ids(self.shape.kids_of(c));
+            return self.move_all(p, r, kids.as_slice());
+        }
+        self.insert_before(p, c, r)
+    }
+
+    /// The node after n among p's children (`specs.after_x`).
+    pub fn next_after(&self, p: usize, n: usize) -> Option<usize>
+        ensures { result ≡ specs.after_x n (specs.kids_of self.now.shape.kids p) }
+    {
+        let mut hit = false;
+        for &k in self.shape.kids_of(p) {
+            if hit {
+                return Some(k);
+            }
+            if k == n {
+                hit = true;
+            }
+        }
+        None
+    }
+
+    /// Where `insertAdjacentHTML(pos, …)` on n puts the nodes (`specs.adj_where`).
+    fn adj_where(&self, n: usize, pos: &[u8]) -> Result<(usize, Option<usize>), Vec<u8>>
+        ensures { result ≡ specs.adj_where self.now n pos.now }
+    {
+        let lp = lower(pos);
+        if crate::attrs::eq(lp.as_slice(), b"beforebegin") {
+            return match self.shape.up(n) {
+                Some(p) => Ok((p, Some(n))),
+                None => Err(crate::names::copy(b"NoModificationAllowedError")),
+            };
+        }
+        if crate::attrs::eq(lp.as_slice(), b"afterend") {
+            return match self.shape.up(n) {
+                Some(p) => Ok((p, self.next_after(p, n))),
+                None => Err(crate::names::copy(b"NoModificationAllowedError")),
+            };
+        }
+        if crate::attrs::eq(lp.as_slice(), b"afterbegin") {
+            let ks = self.shape.kids_of(n);
+            return Ok((n, if ks.len() > 0 { Some(ks[0]) } else { None }));
+        }
+        if crate::attrs::eq(lp.as_slice(), b"beforeend") {
+            return Ok((n, None));
+        }
+        Err(crate::names::copy(b"SyntaxError"))
+    }
+
+    /// `insertAdjacentHTML(pos, page)` on n: the fragment's tree (within the budgets left) put
+    /// where pos says; the error's name if pos is not one of the four or n has no parent where
+    /// one is needed (`specs.adj_s`).
+    pub fn insert_adjacent_html(&mut self, n: usize, pos: &[u8], page: &[u8]) -> Option<Vec<u8>>
+        ensures { (self.new, result) ≡ specs.adj_s self.old n pos.now page.now }
+    {
+        let (p, r) = match self.adj_where(n, pos) {
+            Ok(x) => x,
+            Err(e) => return Some(e),
+        };
+        let fr = match self.add_node(Data::DDoc) {
+            Some(fr) => fr,
+            None => return None,
+        };
+        let f = self.fragment(page);
+        self.graft(&f, 0, fr);
+        let kids = copy_ids(self.shape.kids_of(fr));
+        self.move_all(p, r, kids.as_slice());
+        None
     }
 }

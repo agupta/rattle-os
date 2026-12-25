@@ -12,6 +12,11 @@
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
+const { execFileSync } = require('child_process');
+// (Wave 35) A fragment set by innerHTML or insertAdjacentHTML is parsed by dom's own tree builder
+// (the demo's `#tree` mode), as the page itself is: this reference checks the binding, not the
+// builder (README: "Tests").
+const DEMO = process.env.DOMDEMO || 'build/domdemo';
 
 const VOID = new Set(['br', 'img', 'input', 'hr', 'meta', 'link', 'wbr', 'area', 'base', 'col', 'embed',
   'param', 'source', 'track']);
@@ -126,9 +131,14 @@ function isAncestorOrSelf(a, n) {
   return false;
 }
 function insert(p, c, r) {
+  // (Wave 35) A fragment's children go in its place, in order, until one cannot.
+  if (c.kind === 'frag') {
+    for (const k of c.kids.slice()) if (!insert(p, k, r)) return false;
+    return true;
+  }
   // dom's rules (specs.ins_ok): p is an element or the document; c is not the document and not p
   // or above it; r, when given, is one of p's children and not c.
-  if (p.kind !== 'el' && p.kind !== 'doc') return false;
+  if (p.kind !== 'el' && p.kind !== 'doc' && p.kind !== 'frag') return false;
   if (c.kind === 'doc' || isAncestorOrSelf(c, p)) return false;
   if (r !== null && (r.parent !== p || r === c)) return false;
   detach(c);
@@ -136,6 +146,34 @@ function insert(p, c, r) {
   p.kids.splice(i, 0, c);
   c.parent = p;
   return true;
+}
+
+// (Wave 35) Fragments of HTML, innerHTML and outerHTML.
+function parseFragment(s) {
+  const out = execFileSync(DEMO, { input: Buffer.from('#tree\n' + s, 'latin1') });
+  const f = parseTree(out.toString('latin1'));
+  f.kind = 'frag';
+  return f;
+}
+function container(n) { return n.kind === 'el' || n.kind === 'doc' || n.kind === 'frag'; }
+function innerHTML(n) { return serialize(n, [], RAW.has(n.tag)).join(''); }
+function outerHTML(n) { return serialize({ kids: [n] }, [], false).join(''); }
+function setInner(n, s) {
+  if (!container(n)) return;
+  for (const k of n.kids.slice()) detach(k);
+  insert(n, parseFragment(s), null);
+}
+function adjacent(n, pos, s) {
+  const p = pos.toLowerCase();
+  let parent, ref;
+  if (p === 'beforebegin' || p === 'afterend') {
+    if (!n.parent) throw new Error('NoModificationAllowedError');
+    parent = n.parent;
+    ref = p === 'beforebegin' ? n : (parent.kids[parent.kids.indexOf(n) + 1] || null);
+  } else if (p === 'afterbegin') { parent = n; ref = n.kids[0] || null; }
+  else if (p === 'beforeend') { parent = n; ref = null; }
+  else throw new Error('SyntaxError');
+  insert(parent, parseFragment(s), ref);
 }
 
 // ---- Selectors: type, *, #id, .class, [a], [a=v], compound, descendant, child, comma.
@@ -252,6 +290,11 @@ function makeNode(n) {
   };
   o.removeChild = (c) => { const m = U(c); if (m === null || m.parent !== n) hierarchy(); detach(m); return c; };
   o.addEventListener = (t, f) => { listeners.push({ target: o, type: str(t), f }); };
+  // wave 35: HTML
+  prop('innerHTML', () => innerHTML(n), (v) => setInner(n, str(v)));
+  prop('outerHTML', () => outerHTML(n));
+  prop('innerText', () => textContent(n), (v) => setText(n, str(v)));
+  o.insertAdjacentHTML = (p, s) => adjacent(n, str(p), str(s));
   // wave 35: selectors
   const hit = (m, sels) => sels.some((st) => matchesSteps(m, st, st.length - 1));
   o.matches = (s) => n.kind === 'el' && hit(n, parseSelectors(str(s)));
