@@ -1,0 +1,322 @@
+// A tiny reference DOM for the corpus test (README: "Tests"): run with local node, offline.
+//
+//   node refdom.js TREE PAGE
+//
+// TREE is the page's tree before any script, as the demo writes it with every tag (`#tree`
+// mode); PAGE is the page. It parses TREE (canonical HTML: every tag written), runs the page's
+// inline scripts in order in one node `vm` context, then DOMContentLoaded and load listeners,
+// the timers, and a click at the element of each `<!--click:ID-->` comment, each followed by the
+// timers; it prints the tree with every tag, `--- log` and the log. The DOM here is written
+// from the DOM standard's behaviour for the members dom binds, with dom's documented
+// deviations (README: "Binding to scripts") copied where a page could see them.
+'use strict';
+const fs = require('fs');
+const vm = require('vm');
+
+const VOID = new Set(['br', 'img', 'input', 'hr', 'meta', 'link', 'wbr', 'area', 'base', 'col', 'embed',
+  'param', 'source', 'track']);
+const RAW = new Set(['script', 'style']);
+
+class N {
+  constructor(kind, tag, data) {
+    this.kind = kind; // 'doc' | 'el' | 'text' | 'comment'
+    this.tag = tag || '';
+    this.attrs = [];
+    this.data = data || '';
+    this.parent = null;
+    this.kids = [];
+  }
+}
+
+function unescape(s) {
+  return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+}
+
+function parseTree(src) {
+  const doc = new N('doc');
+  let cur = doc;
+  let i = 0;
+  while (i < src.length) {
+    if (src.startsWith('<!--', i)) {
+      const e = src.indexOf('-->', i + 4);
+      const c = new N('comment', '', src.slice(i + 4, e));
+      c.parent = cur; cur.kids.push(c);
+      i = e + 3;
+    } else if (src.startsWith('</', i)) {
+      const e = src.indexOf('>', i);
+      cur = cur.parent;
+      i = e + 1;
+    } else if (src[i] === '<') {
+      const m = /^<([^\s>]+)((?:\s[^\s=]+="[^"]*")*)>/.exec(src.slice(i));
+      const el = new N('el', m[1]);
+      const re = /\s([^\s=]+)="([^"]*)"/g;
+      let a;
+      while ((a = re.exec(m[2]))) el.attrs.push([a[1], unescape(a[2])]);
+      el.parent = cur; cur.kids.push(el);
+      i += m[0].length;
+      if (RAW.has(el.tag)) {
+        const e = src.indexOf('</' + el.tag + '>', i);
+        if (e > i) { const t = new N('text', '', src.slice(i, e)); t.parent = el; el.kids.push(t); }
+        i = e + el.tag.length + 3;
+      } else if (!VOID.has(el.tag)) {
+        cur = el;
+      }
+    } else {
+      let e = src.indexOf('<', i);
+      if (e < 0) e = src.length;
+      const t = new N('text', '', unescape(src.slice(i, e)));
+      t.parent = cur; cur.kids.push(t);
+      i = e;
+    }
+  }
+  return doc;
+}
+
+function serialize(n, out, raw) {
+  for (const k of n.kids) {
+    if (k.kind === 'text') {
+      out.push(raw ? k.data : k.data.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+    } else if (k.kind === 'comment') {
+      out.push('<!--' + k.data + '-->');
+    } else {
+      out.push('<' + k.tag + k.attrs.map(([a, v]) => ' ' + a + '="' + v.replace(/&/g, '&amp;').replace(/"/g, '&quot;') + '"').join('') + '>');
+      if (VOID.has(k.tag) && k.kids.length === 0) continue;
+      serialize(k, out, RAW.has(k.tag));
+      out.push('</' + k.tag + '>');
+    }
+  }
+  return out;
+}
+
+// ---- Tree helpers
+
+function below(n) {
+  const out = [];
+  const walk = (m) => { for (const k of m.kids) { out.push(k); walk(k); } };
+  walk(n);
+  return out;
+}
+function textContent(n) {
+  if (n.kind === 'text' || n.kind === 'comment') return n.data;
+  return below(n).filter((k) => k.kind === 'text').map((k) => k.data).join('');
+}
+function getAttr(n, a) {
+  if (n.kind !== 'el') return null;
+  for (const [k, v] of n.attrs) if (k === a) return v;
+  return null;
+}
+function setAttr(n, a, v) {
+  if (n.kind !== 'el') return;
+  for (const p of n.attrs) if (p[0] === a) { p[1] = v; return; }
+  n.attrs.push([a, v]);
+}
+function removeAttr(n, a) {
+  if (n.kind !== 'el') return;
+  n.attrs = n.attrs.filter(([k]) => k !== a);
+}
+function classes(n) {
+  const c = getAttr(n, 'class');
+  return c === null ? [] : c.split(/[ \t\n\f\r]+/).filter((w) => w.length > 0);
+}
+function detach(c) {
+  if (c.parent) { c.parent.kids.splice(c.parent.kids.indexOf(c), 1); c.parent = null; }
+}
+function isAncestorOrSelf(a, n) {
+  for (let m = n; m; m = m.parent) if (m === a) return true;
+  return false;
+}
+function insert(p, c, r) {
+  // dom's rules (specs.ins_ok): p is an element or the document; c is not the document and not p
+  // or above it; r, when given, is one of p's children and not c.
+  if (p.kind !== 'el' && p.kind !== 'doc') return false;
+  if (c.kind === 'doc' || isAncestorOrSelf(c, p)) return false;
+  if (r !== null && (r.parent !== p || r === c)) return false;
+  detach(c);
+  const i = r === null ? p.kids.length : p.kids.indexOf(r);
+  p.kids.splice(i, 0, c);
+  c.parent = p;
+  return true;
+}
+
+// ---- Selectors: type, *, #id, .class, [a], [a=v], compound, descendant, child, comma.
+
+function parseSelectors(s) {
+  return s.split(',').map((one) => {
+    const parts = one.trim().replace(/\s*>\s*/g, ' > ').split(/\s+/);
+    const steps = [];
+    let comb = ' ';
+    for (const p of parts) {
+      if (p === '>') { comb = '>'; continue; }
+      const simple = [];
+      const re = /([a-zA-Z][a-zA-Z0-9-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]/g;
+      let m;
+      while ((m = re.exec(p))) simple.push(m);
+      steps.push({ comb, simple });
+      comb = ' ';
+    }
+    return steps;
+  });
+}
+function matchesSimple(n, simple) {
+  if (n.kind !== 'el') return false;
+  for (const m of simple) {
+    if (m[1] && m[1] !== '*' && m[1].toLowerCase() !== n.tag) return false;
+    if (m[2] && getAttr(n, 'id') !== m[2]) return false;
+    if (m[3] && !classes(n).includes(m[3])) return false;
+    if (m[4] && (getAttr(n, m[4]) === null || (m[5] !== undefined && getAttr(n, m[4]) !== m[5]))) return false;
+  }
+  return true;
+}
+function matchesSteps(n, steps, i) {
+  if (!matchesSimple(n, steps[i].simple)) return false;
+  if (i === 0) return true;
+  if (steps[i].comb === '>') return n.parent !== null && matchesSteps(n.parent, steps, i - 1);
+  for (let a = n.parent; a; a = a.parent) if (matchesSteps(a, steps, i - 1)) return true;
+  return false;
+}
+function qsa(n, s) {
+  const sels = parseSelectors(s);
+  return below(n).filter((k) => sels.some((st) => matchesSteps(k, st, st.length - 1)));
+}
+
+// ---- The page
+
+const [treeFile, pageFile] = process.argv.slice(2);
+const doc = parseTree(fs.readFileSync(treeFile, 'latin1'));
+const page = fs.readFileSync(pageFile, 'latin1');
+let log = '';
+const listeners = [];
+const timers = [];
+const ev = { target: null, type: '', prevented: false, stopped: false };
+
+const wrappers = new Map();
+function W(n) {
+  if (n === null) return null;
+  if (!wrappers.has(n)) wrappers.set(n, makeNode(n));
+  return wrappers.get(n);
+}
+function U(v) {
+  for (const [n, w] of wrappers) if (w === v) return n;
+  return null;
+}
+// A host error reaches the script as an Error object whose message is the host's text (script's
+// host_call), so this throws the same.
+function hierarchy() { throw new Error('HierarchyRequestError'); }
+function body() { return below(doc).find((k) => k.kind === 'el' && k.tag === 'body') || doc; }
+function titleEl() { return below(doc).find((k) => k.kind === 'el' && k.tag === 'title') || null; }
+function setText(n, t) {
+  if (n.kind === 'text' || n.kind === 'comment') { n.data = t; return; }
+  for (const k of n.kids.slice()) detach(k);
+  if (t.length > 0) insert(n, new N('text', '', t), null);
+}
+function str(v) { return String(v); }
+
+function makeNode(n) {
+  const o = {};
+  const prop = (name, get, set) => Object.defineProperty(o, name, { get, set: set || (() => {}), enumerable: true });
+  prop('tagName', () => n.tag.toUpperCase());
+  prop('nodeName', () => n.tag.toUpperCase());
+  prop('id', () => getAttr(n, 'id') || '', (v) => setAttr(n, 'id', str(v)));
+  prop('className', () => getAttr(n, 'class') || '', (v) => setAttr(n, 'class', str(v)));
+  prop('textContent', () => textContent(n), (v) => setText(n, str(v)));
+  prop('parentNode', () => W(n.parent));
+  prop('children', () => n.kids.filter((k) => k.kind === 'el').map(W));
+  prop('childNodes', () => n.kids.map(W));
+  prop('firstChild', () => W(n.kids[0] || null));
+  prop('value', () => getAttr(n, 'value') || '', (v) => setAttr(n, 'value', str(v)));
+  prop('checked', () => getAttr(n, 'checked') !== null, (v) => (v ? setAttr(n, 'checked', '') : removeAttr(n, 'checked')));
+  const cl = {
+    add: (c) => { const ws = classes(n); if (!ws.includes(str(c))) ws.push(str(c)); setAttr(n, 'class', ws.join(' ')); },
+    remove: (c) => setAttr(n, 'class', classes(n).filter((w) => w !== str(c)).join(' ')),
+    contains: (c) => classes(n).includes(str(c)),
+    toggle: (c) => { if (cl.contains(c)) { cl.remove(c); return false; } cl.add(c); return true; },
+  };
+  prop('classList', () => cl);
+  prop('body', () => W(body()));
+  prop('title', () => (titleEl() ? textContent(titleEl()) : ''), (v) => { if (titleEl()) setText(titleEl(), str(v)); });
+  o.getElementById = (i) => W(below(doc).find((k) => getAttr(k, 'id') === str(i)) || null);
+  o.querySelector = (s) => W(qsa(n, str(s))[0] || null);
+  o.querySelectorAll = (s) => qsa(n, str(s)).map(W);
+  o.createElement = (t) => W(new N('el', str(t).toLowerCase()));
+  o.createTextNode = (t) => W(new N('text', '', str(t)));
+  o.getAttribute = (a) => getAttr(n, str(a));
+  o.setAttribute = (a, v) => setAttr(n, str(a), str(v));
+  o.removeAttribute = (a) => removeAttr(n, str(a));
+  o.hasAttribute = (a) => getAttr(n, str(a)) !== null;
+  o.appendChild = (c) => { const m = U(c); if (m === null || !insert(n, m, null)) hierarchy(); return c; };
+  o.insertBefore = (c, r) => {
+    const m = U(c);
+    const rr = r === null || r === undefined ? null : U(r);
+    if (m === null || (r !== null && r !== undefined && rr === null) || !insert(n, m, rr)) hierarchy();
+    return c;
+  };
+  o.removeChild = (c) => { const m = U(c); if (m === null || m.parent !== n) hierarchy(); detach(m); return c; };
+  o.addEventListener = (t, f) => { listeners.push({ target: o, type: str(t), f }); };
+  return o;
+}
+
+const windowObj = { addEventListener: (t, f) => listeners.push({ target: windowObj, type: str(t), f }) };
+Object.defineProperty(windowObj, 'document', { get: () => W(doc) });
+const event = {
+  get type() { return ev.type; },
+  get target() { return ev.target; },
+  get defaultPrevented() { return ev.prevented; },
+  preventDefault() { ev.prevented = true; },
+  stopPropagation() { ev.stopped = true; },
+};
+
+const ctx = vm.createContext({
+  document: W(doc),
+  window: windowObj,
+  console: { log: (...a) => { log += a.map(str).join(' ') + '\n'; } },
+  alert: (m) => { log += 'alert: ' + str(m) + '\n'; },
+  setTimeout: (f, ms) => { timers.push({ f, delay: typeof ms === 'number' && ms > 0 ? ms : 0, live: true }); return 0; },
+  clearTimeout: () => {},
+});
+
+function call(f) {
+  try { f(event); } catch (e) { /* reported by dom as an error line; not compared */ }
+}
+function dispatch(path, type) {
+  ev.target = path[0]; ev.type = type; ev.prevented = false; ev.stopped = false;
+  const ls = listeners.slice();
+  for (const o of path) {
+    for (const l of ls) if (l.target === o && l.type === type) call(l.f);
+    if (ev.stopped) break;
+  }
+}
+function pathOf(n) {
+  const p = [];
+  for (let m = n; m; m = m.parent) p.push(W(m));
+  p.push(windowObj);
+  return p;
+}
+function runTimers() {
+  for (;;) {
+    let best = -1;
+    timers.forEach((t, i) => { if (t.live && (best < 0 || t.delay < timers[best].delay)) best = i; });
+    if (best < 0) return;
+    timers[best].live = false;
+    const f = timers[best].f;
+    try { f(); } catch (e) { /* as above */ }
+  }
+}
+
+// The page's scripts, found as dom's `scripts_of` finds them.
+const re = /<!--[\s\S]*?(?:-->|$)|<style[\s\S]*?(?:<\/style|$)|<script(?=[\s>\/])([^>]*)>([\s\S]*?)(?:<\/script|$)/gi;
+let m;
+while ((m = re.exec(page))) {
+  if (m[0].startsWith('<!--') || /^<style/i.test(m[0])) continue;
+  if (/(^|\s)src(\s|=|$|\/)/i.test(m[1])) continue;
+  try { vm.runInContext(m[2], ctx); } catch (e) { /* as above */ }
+}
+dispatch(pathOf(doc), 'DOMContentLoaded');
+dispatch([windowObj], 'load');
+runTimers();
+for (const c of page.matchAll(/<!--click:([^-]*)/g)) {
+  const t = below(doc).find((k) => getAttr(k, 'id') === c[1]);
+  if (!t) continue;
+  dispatch(pathOf(t), 'click');
+  runTimers();
+}
+process.stdout.write(serialize(doc, [], false).join('') + '\n--- log\n' + log);

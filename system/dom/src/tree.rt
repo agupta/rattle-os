@@ -1,0 +1,256 @@
+//! The shape of the tree: new nodes, taking a node out, putting it in. Every change keeps
+//! `specs.Wf` (a tree), so every `Dom` is one.
+
+use crate::*;
+use std::mem;
+
+ghost { from native.List use set };
+
+/// The list without c (`specs.without`).
+fn without(l: &[usize], c: usize) -> Vec<usize>
+    ensures { result ≡ specs.without l.now c }
+{
+    let mut out = Vec::new();
+    for &x in l {
+        if x != c {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// c put in at index i (`specs.insert_at`).
+fn insert_at(l: &[usize], i: usize, c: usize) -> Vec<usize>
+    ensures { result ≡ specs.insert_at l.now i c }
+{
+    let mut out = Vec::new();
+    let k = if i < l.len() { i } else { l.len() };
+    out.extend_from_slice(&l[..k]);
+    out.push(c);
+    out.extend_from_slice(&l[k..]);
+    out
+}
+
+/// Whether the node holds children (`specs.container`).
+pub fn container(d: &Data) -> bool
+    ensures { result ≡ specs.container d.now }
+{
+    match d {
+        Data::DDoc => true,
+        Data::DEl(_, _) => true,
+        _ => false,
+    }
+}
+
+impl Shape {
+    /// The parent of node n (none past the end): `specs.up_of`.
+    pub fn up(&self, n: usize) -> Option<usize>
+        ensures { result ≡ specs.up_of self.now.ups n }
+    {
+        if n < self.ups.len() { self.ups[n] } else { None }
+    }
+
+    /// The children of node p (none past the end): `specs.kids_of`.
+    pub fn kids_of(&self, p: usize) -> &[usize]
+        ensures { result.now ≡ specs.kids_of self.now.kids p }
+    {
+        if p < self.kids.len() { self.kids[p].as_slice() } else { &[] }
+    }
+
+    /// Whether c is p or an ancestor of p (true also if the walk up were to run out, which in a
+    /// tree it does not): `specs.above`.
+    pub fn above(&self, c: usize, p: usize) -> bool
+        ensures { result ≡ specs.above self.now.ups c (length self.now.ups) (Some p) }
+    {
+        let mut cur = Some(p);
+        let mut fuel = self.ups.len();
+        loop {
+            let n = match cur {
+                None => return false,
+                Some(n) => n,
+            };
+            if fuel == 0 {
+                return true;
+            }
+            if n == c {
+                return true;
+            }
+            cur = self.up(n);
+            fuel -= 1;
+        }
+    }
+
+    fn push(&mut self)
+        ensures { self.new ≡ specs.push_s self.old }
+    {
+        self.ups.push(None);
+        self.kids.push(Vec::new());
+    }
+
+    fn detach(&mut self, c: usize)
+        ensures { self.new ≡ specs.detach_s self.old c }
+    {
+        match self.up(c) {
+            None => {}
+            Some(q) => {
+                if q < self.kids.len() {
+                    let l = without(self.kids[q].as_slice(), c);
+                    self.kids[q] = l;
+                }
+            }
+        }
+        if c < self.ups.len() {
+            self.ups[c] = None;
+        }
+    }
+
+    fn attach(&mut self, nodes: &[Data], p: usize, i: usize, c: usize) -> bool
+        ensures { result ≡ specs.can_attach nodes.now self.old.ups p c }
+        ensures { self.new ≡ cond result (specs.attach_s self.old p i c) self.old }
+    {
+        if c >= self.ups.len() || p >= self.ups.len() || c == 0 {
+            return false;
+        }
+        match self.ups[c] {
+            Some(_) => return false,
+            None => {}
+        }
+        if p >= nodes.len() || !container(&nodes[p]) {
+            return false;
+        }
+        if self.above(c, p) {
+            return false;
+        }
+        if p < self.kids.len() {
+            let l = insert_at(self.kids[p].as_slice(), i, c);
+            self.kids[p] = l;
+        }
+        self.ups[c] = Some(p);
+        true
+    }
+}
+
+impl Dom {
+    /// A document with nothing in it, within the budgets (at least the document node).
+    pub fn new(max_nodes: usize, max_bytes: usize) -> Dom
+        ensures { result.nodes ≡ [ types.DDoc ] }
+        ensures { result.shape.ups ≡ [ None ] }
+        ensures { result.shape.kids ≡ [ [] ] }
+    {
+        let mut nodes = Vec::new();
+        nodes.push(Data::DDoc);
+        let mut ups = Vec::new();
+        ups.push(None);
+        let mut kids = Vec::new();
+        kids.push(Vec::new());
+        Dom {
+            nodes,
+            shape: Shape { ups, kids },
+            used: 1,
+            max_nodes: if max_nodes < 1 { 1 } else { max_nodes },
+            max_bytes: if max_bytes < 1 { 1 } else { max_bytes },
+            ended: Vec::new(),
+        }
+    }
+
+    /// A new node with no parent and no children, charging its size (`specs.data_size`); None,
+    /// and no change, if a budget would be passed.
+    pub(crate) fn add_node(&mut self, d: Data) -> Option<usize>
+        ensures { result ≡ specs.add_res self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes d }
+        ensures { self.new.nodes ≡ specs.add_data self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes d }
+        ensures { self.new.shape ≡ specs.add_shape self.old.nodes self.old.shape self.old.used self.old.max_nodes self.old.max_bytes d }
+        ensures { self.new.used ≡ specs.add_used self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes d }
+        ensures { self.new.max_nodes ≡ self.old.max_nodes × self.new.max_bytes ≡ self.old.max_bytes }
+        ensures whole { (self.new, result) ≡ specs.add_s self.old d }
+    {
+        let cost = data_size(&d);
+        if self.nodes.len() >= self.max_nodes || cost > self.max_bytes.saturating_sub(self.used) {
+            return None;
+        }
+        self.used += cost;
+        self.nodes.push(d);
+        self.shape.push();
+        Some(self.nodes.len() - 1)
+    }
+
+    /// Whether node n's data can be replaced by d (`specs.can_replace`).
+    pub fn can_replace(&self, n: usize, d: &Data) -> bool
+        ensures { result ≡ specs.can_replace self.now.nodes self.now.used self.now.max_bytes n d.now }
+    {
+        if n >= self.nodes.len() {
+            return false;
+        }
+        let a = container(&self.nodes[n]);
+        let b = container(d);
+        if (a && !b) || (!a && b) {
+            return false;
+        }
+        data_size(d) <= self.max_bytes.saturating_sub(self.used)
+    }
+
+    /// Replaces node n's data by d, charging d's size, if n is a node, d holds children exactly
+    /// when the old data does, and the bytes left suffice (`specs.can_replace`); else nothing
+    /// changes.
+    pub fn replace(&mut self, n: usize, d: Data) -> bool
+        ensures { result ≡ specs.can_replace self.old.nodes self.old.used self.old.max_bytes n d }
+        ensures { self.new.nodes ≡ cond result (set self.old.nodes n d) self.old.nodes }
+        ensures { self.new.used ≡ cond result (self.old.used + specs.data_size d) self.old.used }
+        ensures { self.new.shape ≡ self.old.shape }
+        ensures { self.new.max_nodes ≡ self.old.max_nodes × self.new.max_bytes ≡ self.old.max_bytes }
+        ensures whole { (self.new, result) ≡ specs.replace_s self.old n d }
+    {
+        if !self.can_replace(n, &d) {
+            return false;
+        }
+        let cost = data_size(&d);
+        self.used += cost;
+        self.nodes[n] = d;
+        true
+    }
+
+    /// Takes node c out of its parent's children (nothing if it has no parent).
+    pub fn detach(&mut self, c: usize)
+        ensures { self.new.shape ≡ specs.detach_s self.old.shape c }
+        ensures { self.new.nodes ≡ self.old.nodes × self.new.used ≡ self.old.used }
+        ensures { self.new.max_nodes ≡ self.old.max_nodes × self.new.max_bytes ≡ self.old.max_bytes }
+        ensures whole { self.new ≡ specs.detach_d self.old c }
+    {
+        self.shape.detach(c);
+    }
+
+    /// Puts node c among p's children at index i (the end if past it), if c has no parent, is not
+    /// the document, p holds children and c is not p or an ancestor of p (`specs.can_attach`);
+    /// else nothing changes.
+    pub fn attach(&mut self, p: usize, i: usize, c: usize) -> bool
+        ensures { result ≡ specs.can_attach self.old.nodes self.old.shape.ups p c }
+        ensures { self.new.shape ≡ cond result (specs.attach_s self.old.shape p i c) self.old.shape }
+        ensures { self.new.nodes ≡ self.old.nodes × self.new.used ≡ self.old.used }
+        ensures { self.new.max_nodes ≡ self.old.max_nodes × self.new.max_bytes ≡ self.old.max_bytes }
+        ensures whole { (self.new, result) ≡ specs.attach_d self.old p i c }
+    {
+        self.shape.attach(self.nodes.as_slice(), p, i, c)
+    }
+}
+
+/// The cost of a node (`specs.data_size`).
+pub fn data_size(d: &Data) -> usize
+    ensures { result ≡ specs.data_size d.now }
+{
+    match d {
+        Data::DDoc => 1,
+        Data::DEl(t, a) => t.len().saturating_add(attrs_size(a.as_slice())).saturating_add(1),
+        Data::DText(t) => t.len().saturating_add(1),
+        Data::DComment(t) => t.len().saturating_add(1),
+    }
+}
+
+/// `specs.attrs_go 0`.
+fn attrs_size(attrs: &[Attr]) -> usize
+    ensures { result ≡ specs.attrs_go 0 attrs.now }
+{
+    let mut s: usize = 0;
+    for a in attrs {
+        s = s.saturating_add(a.name.len().saturating_add(a.value.len()).saturating_add(2));
+    }
+    s
+}

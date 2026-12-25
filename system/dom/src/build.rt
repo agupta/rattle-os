@@ -1,0 +1,318 @@
+//! The tree of a page's tokens, with html's nesting rules (README: "The tree").
+
+use crate::*;
+use crate::names::*;
+use html::Token;
+
+/// The builder: the document so far and its open elements, innermost last.
+#[derive(Drop)]
+pub struct Builder {
+    pub dom: Dom,
+    pub open: Vec<usize>,
+    /// A link (`a`) a block's end closed before its end tag: it is opened again (a copy) where
+    /// the next text or inline element goes, as html's builder carries the link on.
+    pub link: Option<usize>,
+}
+
+impl Dom {
+    /// The tag of node n if it is an element (empty otherwise).
+    pub fn tag(&self, n: usize) -> &[u8] {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DEl(t, _) => t.as_slice(),
+                _ => b"",
+            }
+        } else {
+            b""
+        }
+    }
+
+    /// The last child of node p, if any.
+    pub fn last_child(&self, p: usize) -> Option<usize> {
+        let k = self.shape.kids_of(p);
+        if k.len() == 0 { None } else { Some(k[k.len() - 1]) }
+    }
+
+    /// Node n's text if it is a text node.
+    pub fn text_of(&self, n: usize) -> Option<&[u8]> {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DText(t) => Some(t.as_slice()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Adds text at the end of p's children: to its last child if that is text, else as a new
+    /// text node. False if a budget ran out.
+    pub fn append_text(&mut self, p: usize, x: &[u8]) -> bool {
+        match self.last_child(p) {
+            Some(l) => match self.text_of(l) {
+                Some(t) => {
+                    let mut b = copy(t);
+                    b.extend_from_slice(x);
+                    return self.replace(l, Data::DText(b));
+                }
+                None => {}
+            },
+            None => {}
+        }
+        match self.add_node(Data::DText(copy(x))) {
+            Some(t) => self.attach(p, usize::MAX, t),
+            None => false,
+        }
+    }
+}
+
+impl Dom {
+    /// Whether element n's end tag was in the page (true for elements scripts made).
+    pub fn was_ended(&self, n: usize) -> bool {
+        if n < self.ended.len() { self.ended[n] } else { true }
+    }
+
+    /// Records whether element n's end tag was in the page.
+    pub fn set_ended(&mut self, n: usize, e: bool) {
+        if n >= self.nodes.len() {
+            return;
+        }
+        let mut f = n.saturating_add(1);
+        while self.ended.len() <= n && f > 0 {
+            self.ended.push(true);
+            f -= 1;
+        }
+        if n < self.ended.len() {
+            self.ended[n] = e;
+        }
+    }
+}
+
+impl Builder {
+    pub fn new(max_nodes: usize, max_bytes: usize) -> Builder {
+        Builder { dom: Dom::new(max_nodes, max_bytes), open: Vec::new(), link: None }
+    }
+
+    fn parent(&self) -> usize {
+        if self.open.len() == 0 { 0 } else { self.open[self.open.len() - 1] }
+    }
+
+    fn top_is(&self, n: &[u8]) -> bool {
+        if self.open.len() == 0 { false } else { same(self.dom.tag(self.open[self.open.len() - 1]), n) }
+    }
+
+    /// At a block's end the open elements that end with it close, innermost first.
+    /// (A link stays open at a start tag, as html's builder carries it on into the new block; at
+    /// an end tag it closes and is opened again later. An element of the name `n` of the end tag
+    /// being read is closed by that end tag.)
+    fn strip(&mut self, n: &[u8], at_start: bool) {
+        let mut f = self.open.len();
+        while f > 0 {
+            let t = self.parent();
+            if self.open.len() == 0 || keep(self.dom.tag(t)) || (at_start && same(self.dom.tag(t), b"a")) {
+                return;
+            }
+            if same(self.dom.tag(t), n) {
+                self.dom.set_ended(t, true);
+            } else if same(self.dom.tag(t), b"a") {
+                self.link = Some(t);
+            }
+            self.open.pop();
+            f -= 1;
+        }
+    }
+
+    /// Whether an `a` is open with no element that a block's end leaves open inside it.
+    fn link_on_top(&self) -> bool {
+        let mut k = self.open.len();
+        while k > 0 {
+            k -= 1;
+            let t = self.dom.tag(self.open[k]);
+            if same(t, b"a") {
+                return true;
+            }
+            if keep(t) {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Opens the link a block's end closed again, if any.
+    fn relink(&mut self) {
+        match self.link {
+            Some(l) => {
+                self.link = None;
+                let a = if l < self.dom.nodes.len() {
+                    match &self.dom.nodes[l] {
+                        Data::DEl(_, a) => copy_attrs(a.as_slice()),
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
+                if self.open.len() < DEPTH {
+                    match self.element(b"a", a.as_slice()) {
+                        Some(e) => self.open.push(e),
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A new element with this tag and these attributes at the end of the current parent's
+    /// children; its node, or None if a budget ran out.
+    fn element(&mut self, n: &[u8], a: &[Attr]) -> Option<usize> {
+        let parent = self.parent();
+        let e = match self.dom.add_node(Data::DEl(copy(n), copy_attrs(a))) {
+            Some(e) => e,
+            None => return None,
+        };
+        self.dom.attach(parent, usize::MAX, e);
+        self.dom.set_ended(e, false);
+        Some(e)
+    }
+
+    pub fn start(&mut self, n: &[u8], a: &[Attr]) {
+        if same(n, b"a") {
+            // A new link closes an open one (not one outside a block element, `template` or
+            // `noscript` that is open).
+            self.link = None;
+            if self.link_on_top() {
+                self.end(b"a");
+            }
+        }
+        if ends(n, a) {
+            self.strip(b"", true);
+        } else {
+            self.relink();
+        }
+        if autoclose(n) && self.top_is(n) {
+            self.open.pop();
+        }
+        match self.element(n, a) {
+            Some(e) => {
+                if !void(n) && self.open.len() < DEPTH {
+                    self.open.push(e);
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// An end tag closes the innermost open element of its name, if any; the formatting elements
+    /// open inside it are opened again (copies of them, in order) inside its parent.
+    pub fn end(&mut self, n: &[u8]) {
+        if same(n, b"a") {
+            // The page ends the link a block's end closed: its end tag is kept.
+            match self.link {
+                Some(l) => self.dom.set_ended(l, true),
+                None => {}
+            }
+            self.link = None;
+        }
+        if ends_end(n) {
+            self.strip(n, false);
+        }
+        let mut k = self.open.len();
+        let mut found = false;
+        while k > 0 {
+            k -= 1;
+            if same(self.dom.tag(self.open[k]), n) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return;
+        }
+        if k < self.open.len() {
+            let e = self.open[k];
+            self.dom.set_ended(e, true);
+        }
+        let mut again = Vec::new();
+        if k + 1 <= self.open.len() {
+            again.extend_from_slice(&self.open[k + 1..]);
+        }
+        let mut f = self.open.len();
+        while f > 0 && self.open.len() > k {
+            self.open.pop();
+            f -= 1;
+        }
+        for &x in again.as_slice() {
+            if !formatting(self.dom.tag(x)) {
+                continue;
+            }
+            let t = copy(self.dom.tag(x));
+            let a = match x < self.dom.nodes.len() {
+                true => match &self.dom.nodes[x] {
+                    Data::DEl(_, a) => copy_attrs(a.as_slice()),
+                    _ => Vec::new(),
+                },
+                false => Vec::new(),
+            };
+            match self.element(t.as_slice(), a.as_slice()) {
+                Some(e) => self.open.push(e),
+                None => {}
+            }
+        }
+    }
+
+    pub fn text(&mut self, x: &[u8]) {
+        let mut shown = false;
+        for &b in x {
+            if !(b == 32 || b == 9 || b == 10 || b == 12 || b == 13) {
+                shown = true;
+            }
+        }
+        if shown {
+            self.relink();
+        }
+        let p = self.parent();
+        self.dom.append_text(p, x);
+    }
+
+    /// A comment; inside `style` it is the style sheet (the tokenizer's way), kept as text.
+    pub fn comment(&mut self, x: &[u8]) {
+        if self.top_is(b"style") {
+            if x.len() > 0 {
+                self.text(x);
+            }
+            return;
+        }
+        let p = self.parent();
+        match self.dom.add_node(Data::DComment(copy(x))) {
+            Some(c) => {
+                self.dom.attach(p, usize::MAX, c);
+            }
+            None => {}
+        }
+    }
+
+    pub fn token(&mut self, t: &Token) {
+        match t {
+            Token::Start(n, a) => self.start(n.as_slice(), a.as_slice()),
+            Token::End(n) => self.end(n.as_slice()),
+            Token::Text(x) => self.text(x.as_slice()),
+            Token::Comment(x) => self.comment(x.as_slice()),
+            Token::Doctype(_) => {}
+        }
+    }
+}
+
+/// The tree of a page's tokens within the budgets (README: "The tree"). What does not fit is
+/// left out.
+pub fn build(toks: &[Token], max_nodes: usize, max_bytes: usize) -> Dom {
+    let mut b = Builder::new(max_nodes, max_bytes);
+    for t in toks {
+        b.token(t);
+    }
+    b.dom
+}
+
+/// The tree of a page's bytes: `build(&html::tokenize(page), ...)`.
+pub fn parse(page: &[u8], max_nodes: usize, max_bytes: usize) -> Dom {
+    build(html::tokenize(page).as_slice(), max_nodes, max_bytes)
+}

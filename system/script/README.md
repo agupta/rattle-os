@@ -32,6 +32,9 @@ impl<H: Host> Engine<H> {
     pub fn string(&mut self, b: Vec<u8>) -> Option<Value>                 // a new string, charged
     pub fn bytes(&self, v: Value) -> &[u8]
     pub fn add_steps(&mut self, n: usize)
+    pub fn run_more(&mut self, source: &[u8]) -> Outcome                 // another script, same globals
+    pub fn set_global(&mut self, name: &[u8], v: Value) -> bool          // bind a global
+    pub fn swap_host(&mut self, h: H) -> H                               // change the host between calls
 }
 
 pub trait Host {
@@ -39,7 +42,10 @@ pub trait Host {
     fn call(&mut self, id: usize, args: &[Value], strs: &[Vec<u8>]) -> Reply
         ensures { (self.new, result) ≡ answer self.old id args.now strs.now };
 }
-pub enum Reply { RUndef, RBool(bool), RInt(i64), RStr(Vec<u8>), RThrow(Vec<u8>), RNum(float::F64) }
+pub enum Reply { RUndef, RBool(bool), RInt(i64), RStr(Vec<u8>), RThrow(Vec<u8>), RNum(float::F64),
+                 RVal(Value), RArr(Vec<Value>) }
+pub const HOST_OBJ: usize = 1 << 32;  // VHost(k), k >= HOST_OBJ: a host object
+pub const HOST_GET: usize = HOST_OBJ - 3; pub const HOST_SET: usize = HOST_OBJ - 2; pub const HOST_METHOD: usize = HOST_OBJ - 1;
 pub enum Value { VUndef, VNull, VBool(bool), VNum(u64), VStr(usize), VRef(usize), VNative(usize), VHost(usize) }
 pub struct Console { pub out: Vec<u8> }        // a Host: id 0 is console.log
 pub fn text_of(v: Value, strs: &[Vec<u8>]) -> Vec<u8>   // a primitive's text, for hosts
@@ -65,11 +71,22 @@ a handler with `global` (or from a host function's arguments: a closure is a `Va
 and later calls it with `call`, within the budgets left (`add_steps` gives more steps). There is
 no garbage collector, so a value the host keeps stays valid for the engine's life.
 
-The value representation leaves room for host objects (the next wave): `Value::VHost(id)` is an
-opaque handle the host interprets (today: a host function). Member reads and writes on it and
-host replies carrying values (`Reply` with a `Value`, e.g. a script closure or a handle) are the
-planned additions; nothing in the evaluator assumes host handles are functions beyond `typeof`
-and calls.
+Host objects (added in wave 26, for `dom`): `Value::VHost(k)` with `k ≥ HOST_OBJ` is an object
+the host interprets. Reading a property of one is `Host::call(HOST_GET, [o, key])`, writing one is
+`Host::call(HOST_SET, [o, key, v])`, and `o.m(args…)` is `Host::call(HOST_METHOD, [o, "m",
+args…])`. `++`/`--` read and write the same way. The reply `RVal(v)` returns a value (a handle, a
+closure the script passed in), and `RArr(vs)` returns a new array. The specs are `is_hobj`,
+`key_get`, `key_put`, `get_at` and `put_at` in `specs/Eval.antt`.
+
+Four statements there were restated for this: `bump` (it now takes the host's `answer`), and
+`update`, `assign` and `call_member` (each gained a first case for host objects). Also,
+`expr_node`'s `Member`/`Index` now use `key_get`, `reply_done` gained `RVal`/`RArr`, and the host
+block moved above `bump`. For values that are not host objects each reduces to the old
+definition, and every `Agrees` theorem holds unchanged.
+
+`run_more` runs another source in the same engine (its atoms are mapped to the engine's, its
+nodes are relocated after the program's), under the `Spent` invariant. `set_global` binds a
+global such as `document`.
 
 ### The demo
 

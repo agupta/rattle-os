@@ -1,0 +1,323 @@
+-- The document as scripts see it: each change as a function of the whole Dom, and the binding's
+-- contract (`DomHost`'s `Host::answer`). README: "Binding to scripts".
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or, set
+from std.List use map
+
+from Rattle.html.types use Attr
+from Rattle.html.specs.Bytes use same
+from Rattle.html.specs.Style use sy_or
+from Rattle.script.types use Value, VUndef, VNull, VBool, VNum, VStr, VRef, VNative, VHost, Reply, HOST_OBJ,
+    HOST_GET, HOST_SET, HOST_METHOD
+from Rattle.script.specs.Text use text_of, log_line
+from Rattle.dom.types use Data, DDoc, DEl, DText, DComment, Shape, Dom, DomHost, Listener, Timer, Ev,
+    ID_LOG, ID_ALERT, ID_TIMEOUT, ID_CLEAR, CL_BASE, W_REL, E_REL
+from Rattle.dom.specs.Tree use up_of, kids_of
+from Rattle.dom.specs.Dom use data_at, add_data, add_shape, add_used, add_res, can_replace, data_size, can_attach,
+    detach_s, attach_s, sadd
+from Rattle.dom.specs.Ops use is_el, tag_of, attr_of, n_id, n_class, below, by_id, qsa, head_opt, els, text_content,
+    set_attr_d, drop_attr_d, class_add_d, class_remove_d, lower, ins_ok, ins_s, is_kid, clear_s, any_same,
+    classes_of, text_bytes, detach_all
+from Rattle.dom.specs.Keys use k_tagName, k_nodeName, k_id, k_className, k_textContent, k_parentNode,
+    k_parentElement, k_children, k_childNodes, k_firstChild, k_value, k_checked, k_classList, k_body, k_title,
+    k_getElementById, k_querySelector, k_querySelectorAll, k_createElement, k_createTextNode, k_getAttribute,
+    k_setAttribute, k_removeAttribute, k_hasAttribute, k_appendChild, k_insertBefore, k_removeChild,
+    k_addEventListener, k_add, k_remove, k_contains, k_toggle, k_type, k_target, k_defaultPrevented,
+    k_preventDefault, k_stopPropagation, k_document, k_HierarchyRequestError
+
+-- ---- Changes of a whole Dom
+
+abbrev pub add_s : Dom → Data → Dom × Option ℕ
+add_s d x =
+    (record d { nodes = add_data d.nodes d.used d.max_nodes d.max_bytes x;
+                shape = add_shape d.nodes d.shape d.used d.max_nodes d.max_bytes x;
+                used = add_used d.nodes d.used d.max_nodes d.max_bytes x },
+     add_res d.nodes d.used d.max_nodes d.max_bytes x)
+
+abbrev pub replace_s : Dom → ℕ → Data → Dom × Bool
+replace_s d n x =
+    (cond (can_replace d.nodes d.used d.max_bytes n x) (record d { nodes = set d.nodes n x; used = d.used + data_size x }) d,
+     can_replace d.nodes d.used d.max_bytes n x)
+
+abbrev pub detach_d : Dom → ℕ → Dom
+detach_d d c = record d { shape = detach_s d.shape c }
+
+abbrev pub attach_d : Dom → ℕ → ℕ → ℕ → Dom × Bool
+attach_d d p i c =
+    (cond (can_attach d.nodes d.shape.ups p c) (record d { shape = attach_s d.shape p i c }) d,
+     can_attach d.nodes d.shape.ups p c)
+
+-- An element's data replaced (attribute and class changes).
+abbrev pub edit_s : Dom → ℕ → Data → Dom × Bool
+edit_s d n x = cond (is_el (data_at d.nodes n)) (replace_s d n x) (d, false)
+
+abbrev pub insert_s : Dom → ℕ → ℕ → Option ℕ → Dom × Bool
+insert_s d p c r = cond (ins_ok d.nodes d.shape p c r) (record d { shape = ins_s d.shape p c r }, true) (d, false)
+
+abbrev pub remove_s : Dom → ℕ → ℕ → Dom × Bool
+remove_s d p c = cond (is_kid d.shape.ups p c) (record d { shape = detach_s d.shape c }, true) (d, false)
+
+abbrev pub detach_all_d : Dom → List ℕ → Dom
+detach_all_d d l = record d { shape = detach_all d.shape l }
+
+abbrev pub clear_d : Dom → ℕ → Dom
+clear_d d n = record d { shape = clear_s d.shape n }
+
+-- `textContent = t` (README: "Operations").
+abbrev pub tc_add : Dom × Option ℕ → ℕ → Dom × Bool
+tc_add (d, None) n = (d, false)
+tc_add (d, Some k) n = attach_d d n 18446744073709551615 k
+
+abbrev pub tc_rest : Dom → ℕ → List ℕ → Dom × Bool
+tc_rest d n t = cond (eqb (length t) 0) (d, true) (tc_add (add_s d (DText t)) n)
+
+abbrev pub tc_set : Dom → ℕ → List ℕ → Data → Dom × Bool
+tc_set d n t (DText _) = replace_s d n (DText t)
+tc_set d n t (DComment _) = replace_s d n (DComment t)
+tc_set d n t DDoc = tc_rest (clear_d d n) n t
+tc_set d n t (DEl _ _) = tc_rest (clear_d d n) n t
+
+abbrev pub set_text_s : Dom → ℕ → List ℕ → Dom × Bool
+set_text_s d n t = tc_set d n t (data_at d.nodes n)
+
+-- ---- Reading for the binding
+
+-- The first element of a tag name in a list of nodes.
+abbrev pub first_tag : List Data → List ℕ → List ℕ → Option ℕ
+first_tag ds t [] = None
+first_tag ds t (n ∷ r) = cond (is_el (data_at ds n) && same (tag_of (data_at ds n)) t) (Some n) (first_tag ds t r)
+
+abbrev pub opt_or : Option ℕ → ℕ → ℕ
+opt_or None d = d
+opt_or (Some n) _ = n
+
+-- `document.body`: the first `body` element; the document itself if there is none (README).
+abbrev pub body_of : Dom → ℕ
+body_of d = opt_or (first_tag d.nodes k_body (below d.nodes d.shape 0)) 0
+
+-- `document.title`: the text of the first `title` element (empty if none).
+abbrev pub title_text : Dom → Option ℕ → List ℕ
+title_text d None = []
+title_text d (Some t) = text_content d.nodes d.shape t
+
+abbrev pub title_of : Dom → List ℕ
+title_of d = title_text d (first_tag d.nodes k_title (below d.nodes d.shape 0))
+
+-- ASCII letters in upper case (`tagName`).
+abbrev pub upper : List ℕ → List ℕ
+upper [] = []
+upper (b ∷ r) = cond (leb 97 b && leb b 122) (b - 32) b ∷ upper r
+
+-- ---- Values
+
+abbrev pub argn : List Value → ℕ → Value
+argn args i = get_or args i VUndef
+
+-- A node's object: `VHost(HOST_OBJ + n)`.
+abbrev pub hnode : ℕ → Value
+hnode n = VHost (sadd HOST_OBJ n)
+
+abbrev pub rnode : Option ℕ → Reply
+rnode None = Reply.RVal VNull
+rnode (Some n) = Reply.RVal (hnode n)
+
+abbrev pub rlist : List ℕ → Reply
+rlist l = Reply.RArr (map hnode l)
+
+abbrev pub ropt : Option (List ℕ) → Reply
+ropt None = Reply.RVal VNull
+ropt (Some v) = Reply.RStr v
+
+abbrev pub is_some : Option (List ℕ) → Bool
+is_some None = false
+is_some (Some _) = true
+
+-- The node a value is the object of (none for other values).
+abbrev pub node_of : Value → Option ℕ
+node_of (VHost x) = cond (leb HOST_OBJ x && ltb (x - HOST_OBJ) CL_BASE) (Some (x - HOST_OBJ)) None
+node_of _ = None
+
+-- Whether a value is true, as a condition (strings by their bytes).
+abbrev pub truthy_v : Value → List (List ℕ) → Bool
+truthy_v VUndef _ = false
+truthy_v VNull _ = false
+truthy_v (VBool b) _ = b
+truthy_v (VNum b) _ = not (eqb (b % 9223372036854775808) 0) && leb (b % 9223372036854775808) 9218868437227405312
+truthy_v (VStr s) strs = not (eqb (length (get_or strs s [])) 0)
+truthy_v (VRef _) _ = true
+truthy_v (VNative _) _ = true
+truthy_v (VHost _) _ = true
+
+-- ---- The host's state
+
+abbrev pub put_log : DomHost → List ℕ → DomHost
+put_log h l = cond (leb (length h.log) h.max_log && leb (length l) (h.max_log - length h.log)) (record h { log = h.log ++ l }) h
+
+abbrev pub with_dom : DomHost → Dom × Bool → DomHost
+with_dom h r = record h { dom = r.0 }
+
+abbrev pub listen : DomHost → ℕ → List ℕ → Value → DomHost
+listen h x t f = cond (ltb (length h.listeners) h.max_items)
+    (record h { listeners = h.listeners ++ [ record { target = x; typ = t; f = f } ] }) h
+
+-- ---- Reading properties
+
+abbrev pub node_get : Dom → ℕ → List ℕ → Reply
+node_get d n k =
+    cond (same k k_tagName || same k k_nodeName) (Reply.RStr (upper (tag_of (data_at d.nodes n))))
+    (cond (same k k_id) (Reply.RStr (sy_or (attr_of d.nodes n n_id)))
+    (cond (same k k_className) (Reply.RStr (sy_or (attr_of d.nodes n n_class)))
+    (cond (same k k_textContent) (Reply.RStr (text_content d.nodes d.shape n))
+    (cond (same k k_parentNode) (rnode (up_of d.shape.ups n))
+    (cond (same k k_children) (rlist (els d.nodes (kids_of d.shape.kids n)))
+    (cond (same k k_childNodes) (rlist (kids_of d.shape.kids n))
+    (cond (same k k_firstChild) (rnode (head_opt (kids_of d.shape.kids n)))
+    (cond (same k k_value) (Reply.RStr (sy_or (attr_of d.nodes n k_value)))
+    (cond (same k k_checked) (Reply.RBool (is_some (attr_of d.nodes n k_checked)))
+    (cond (same k k_classList) (Reply.RVal (VHost (sadd (sadd HOST_OBJ CL_BASE) n)))
+    (cond (same k k_body) (rnode (Some (body_of d)))
+    (cond (same k k_title) (Reply.RStr (title_of d))
+    Reply.RUndef))))))))))))
+
+abbrev pub ev_get : Ev → List ℕ → Reply
+ev_get e k =
+    cond (same k k_type) (Reply.RStr e.typ)
+    (cond (same k k_target) (Reply.RVal (VHost e.target))
+    (cond (same k k_defaultPrevented) (Reply.RBool e.prevented)
+    Reply.RUndef))
+
+abbrev pub get_rel : DomHost → ℕ → List ℕ → Reply
+get_rel h y k =
+    cond (ltb y CL_BASE) (node_get h.dom y k)
+    (cond (eqb y W_REL) (cond (same k k_document) (rnode (Some 0)) Reply.RUndef)
+    (cond (eqb y E_REL) (ev_get h.ev k) Reply.RUndef))
+
+abbrev pub h_get : DomHost → Value → List ℕ → Reply
+h_get h (VHost x) k = cond (ltb x HOST_OBJ) Reply.RUndef (get_rel h (x - HOST_OBJ) k)
+h_get h _ k = Reply.RUndef
+
+-- ---- Writing properties
+
+abbrev pub title_set : DomHost → Option ℕ → List ℕ → DomHost
+title_set h None t = h
+title_set h (Some n) t = with_dom h (set_text_s h.dom n t)
+
+abbrev pub node_set : DomHost → ℕ → List ℕ → Value → List (List ℕ) → DomHost
+node_set h n k v strs =
+    cond (same k k_textContent) (with_dom h (set_text_s h.dom n (text_of v strs)))
+    (cond (same k k_id) (with_dom h (edit_s h.dom n (set_attr_d h.dom.nodes n n_id (text_of v strs))))
+    (cond (same k k_className) (with_dom h (edit_s h.dom n (set_attr_d h.dom.nodes n n_class (text_of v strs))))
+    (cond (same k k_value) (with_dom h (edit_s h.dom n (set_attr_d h.dom.nodes n k_value (text_of v strs))))
+    (cond (same k k_checked)
+        (cond (truthy_v v strs) (with_dom h (edit_s h.dom n (set_attr_d h.dom.nodes n k_checked [])))
+            (with_dom h (edit_s h.dom n (drop_attr_d h.dom.nodes n k_checked))))
+    (cond (same k k_title) (title_set h (first_tag h.dom.nodes k_title (below h.dom.nodes h.dom.shape 0)) (text_of v strs))
+    h)))))
+
+abbrev pub h_set : DomHost → Value → List ℕ → Value → List (List ℕ) → DomHost
+h_set h (VHost x) k v strs = cond (leb HOST_OBJ x && ltb (x - HOST_OBJ) CL_BASE) (node_set h (x - HOST_OBJ) k v strs) h
+h_set h _ k v strs = h
+
+-- ---- Methods
+
+abbrev pub add_reply : DomHost → Dom × Option ℕ → DomHost × Reply
+add_reply h r = (record h { dom = r.0 }, rnode r.1)
+
+-- `appendChild`/`insertBefore`/`removeChild`: the child, or an exception.
+abbrev pub moved_reply : DomHost → Value → Dom × Bool → DomHost × Reply
+moved_reply h c r = cond r.1 (record h { dom = r.0 }, Reply.RVal c) (h, Reply.RThrow k_HierarchyRequestError)
+
+abbrev pub opt_node : Option ℕ → (ℕ → DomHost × Reply) → DomHost → DomHost × Reply
+opt_node None k h = (h, Reply.RThrow k_HierarchyRequestError)
+opt_node (Some c) k h = k c
+
+-- The reference node of `insertBefore`: none for null or undefined.
+abbrev pub ref_of : Value → Option ℕ
+ref_of VUndef = None
+ref_of VNull = None
+ref_of v = node_of v
+
+abbrev pub node_method : DomHost → ℕ → ℕ → List ℕ → List Value → List (List ℕ) → DomHost × Reply
+node_method h x n m args strs =
+    cond (same m k_getElementById) (h, rnode (by_id h.dom.nodes h.dom.shape (text_of (argn args 0) strs)))
+    (cond (same m k_querySelector) (h, rnode (head_opt (qsa h.dom.nodes h.dom.shape n (text_of (argn args 0) strs))))
+    (cond (same m k_querySelectorAll) (h, rlist (qsa h.dom.nodes h.dom.shape n (text_of (argn args 0) strs)))
+    (cond (same m k_createElement) (add_reply h (add_s h.dom (DEl (lower (text_of (argn args 0) strs)) [])))
+    (cond (same m k_createTextNode) (add_reply h (add_s h.dom (DText (text_of (argn args 0) strs))))
+    (cond (same m k_getAttribute) (h, ropt (attr_of h.dom.nodes n (text_of (argn args 0) strs)))
+    (cond (same m k_setAttribute)
+        (with_dom h (edit_s h.dom n (set_attr_d h.dom.nodes n (text_of (argn args 0) strs) (text_of (argn args 1) strs))), Reply.RUndef)
+    (cond (same m k_removeAttribute)
+        (with_dom h (edit_s h.dom n (drop_attr_d h.dom.nodes n (text_of (argn args 0) strs))), Reply.RUndef)
+    (cond (same m k_hasAttribute) (h, Reply.RBool (is_some (attr_of h.dom.nodes n (text_of (argn args 0) strs))))
+    (cond (same m k_appendChild)
+        (opt_node (node_of (argn args 0)) (λ c. moved_reply h (argn args 0) (insert_s h.dom n c None)) h)
+    (cond (same m k_insertBefore)
+        (opt_node (node_of (argn args 0)) (λ c. moved_reply h (argn args 0) (insert_s h.dom n c (ref_of (argn args 1)))) h)
+    (cond (same m k_removeChild)
+        (opt_node (node_of (argn args 0)) (λ c. moved_reply h (argn args 0) (remove_s h.dom n c)) h)
+    (cond (same m k_addEventListener) (listen h x (text_of (argn args 0) strs) (argn args 1), Reply.RUndef)
+    (h, Reply.RUndef)))))))))))))
+
+abbrev pub class_method : DomHost → ℕ → List ℕ → List ℕ → DomHost × Reply
+class_method h n m c =
+    cond (same m k_add) (with_dom h (edit_s h.dom n (class_add_d h.dom.nodes n c)), Reply.RUndef)
+    (cond (same m k_remove) (with_dom h (edit_s h.dom n (class_remove_d h.dom.nodes n c)), Reply.RUndef)
+    (cond (same m k_contains) (h, Reply.RBool (any_same c (classes_of h.dom.nodes n)))
+    (cond (same m k_toggle)
+        (cond (any_same c (classes_of h.dom.nodes n))
+            (with_dom h (edit_s h.dom n (class_remove_d h.dom.nodes n c)), Reply.RBool false)
+            (with_dom h (edit_s h.dom n (class_add_d h.dom.nodes n c)), Reply.RBool true))
+    (h, Reply.RUndef))))
+
+abbrev pub ev_method : DomHost → List ℕ → DomHost
+ev_method h m =
+    cond (same m k_preventDefault) (record h { ev = record h.ev { prevented = true } })
+    (cond (same m k_stopPropagation) (record h { ev = record h.ev { stopped = true } }) h)
+
+abbrev pub method_rel : DomHost → ℕ → ℕ → List ℕ → List Value → List (List ℕ) → DomHost × Reply
+method_rel h x y m args strs =
+    cond (ltb y CL_BASE) (node_method h x y m args strs)
+    (cond (ltb y W_REL) (class_method h (y - CL_BASE) m (text_of (argn args 0) strs))
+    (cond (eqb y W_REL)
+        (cond (same m k_addEventListener) (listen h x (text_of (argn args 0) strs) (argn args 1), Reply.RUndef) (h, Reply.RUndef))
+    (cond (eqb y E_REL) (ev_method h m, Reply.RUndef) (h, Reply.RUndef))))
+
+abbrev pub h_method : DomHost → Value → List ℕ → List Value → List (List ℕ) → DomHost × Reply
+h_method h (VHost x) m args strs = cond (ltb x HOST_OBJ) (h, Reply.RUndef) (method_rel h x (x - HOST_OBJ) m args strs)
+h_method h _ m args strs = (h, Reply.RUndef)
+
+-- ---- Timers
+
+-- A timer's delay as a sort key: the bits of a double that is not negative (they sort as the
+-- numbers do), else 0.
+abbrev pub delay_key : Value → ℕ
+delay_key (VNum b) = cond (ltb b 9223372036854775808) b 0
+delay_key _ = 0
+
+abbrev pub add_timer : DomHost → Value → Value → DomHost × Reply
+add_timer h f t = cond (ltb (length h.timers) h.max_items)
+    (record h { timers = h.timers ++ [ record { id = length h.timers + 1; delay = delay_key t; f = f; live = true } ] },
+     Reply.RVal (VNum 0))
+    (h, Reply.RVal (VNum 0))
+
+-- ---- The contract
+
+-- Host function `ID_LOG` is `console.log` (a line in the log), `ID_ALERT` is `alert` (a line
+-- `alert: text`), `ID_TIMEOUT` is `setTimeout` (a timer queued), `ID_CLEAR` is `clearTimeout`
+-- (does nothing here: timers are cancelled by `run_timers`' budget only); the three host-object
+-- entries read and write properties and call methods.
+abbrev pub host-impl-Host-for-DomHost-answer : DomHost → ℕ → List Value → List (List ℕ) → DomHost × Reply
+host-impl-Host-for-DomHost-answer h id args strs =
+    cond (eqb id ID_LOG) (put_log h (log_line args strs), Reply.RUndef)
+    (cond (eqb id ID_ALERT) (put_log h ([ 97, 108, 101, 114, 116, 58, 32 ] ++ text_of (argn args 0) strs ++ [ 10 ]), Reply.RUndef)
+    (cond (eqb id ID_TIMEOUT) (add_timer h (argn args 0) (argn args 1))
+    (cond (eqb id HOST_GET) (h, h_get h (argn args 0) (text_of (argn args 1) strs))
+    (cond (eqb id HOST_SET) (h_set h (argn args 0) (text_of (argn args 1) strs) (argn args 2) strs, Reply.RUndef)
+    (cond (eqb id HOST_METHOD) (h_method h (argn args 0) (text_of (argn args 1) strs) (drop 2 args) strs)
+    (h, Reply.RUndef))))))

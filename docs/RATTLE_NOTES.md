@@ -1603,3 +1603,33 @@ From `image` on the display:
   a `Keeps` relation (the fields `Rel` reads are unchanged), proved once per command
   (`cmd-keeps`: read `\{`, the body accumulates while no byte is `}` or a space, `}` applies a
   command that changes none of them) and chained with `keeps-app`.
+
+## dom (wave 26)
+
+- Loop invariants (`abbrev pub NAME {𝓁} : NAME-given {𝓁, _}`) must all sit in
+  `proofs/Invariants.antt` (`mod invariants`). In any other module they count as answers to the
+  function's goals, and that is an error. Hand answers to single goals
+  (`NAME-loop-fuel-preserved known = …`) go in other proofs modules.
+- In a loop record, an owned local `Vec` is `now.v`, a slice parameter is `now.k.now` in an
+  invariant but `length now.k` in a measure, `&self` is `now.self.now`, `&mut self` is
+  `now.self.old`, a `&mut` parameter's current value is `now.out.old` and its starting value is
+  `now.args.out.old`. In a `for` loop, `now.x-iterator` is what is left and
+  `now.x-iterator-initial` is the whole. Parameter names that shadow the record's own (`args`,
+  `strs`) come as `now.args.args.now` and `now.args.strs.now`.
+- Branches inside a loop that contain a loop of their own get their own invariant fields, such
+  as `loop-j-then-tag-eq61` or `loop-j-else-q-eq39`. The "missing field(s)" error lists them.
+- To find the names and types of the `known.…` fields of a hand answer, write a wrong
+  `let z : 0 ≡ 1 = known.foo in`. The given/needs record names can be listed by grepping
+  `"name":"…"` in `bazel-bin/<crate>/<crate>.dev.state/theorem.cache/*.oantt`.
+- An `impl Trait for X` with a ghost member owes `<module>-impl-Trait-for-X-<member>`, exported
+  from `specs/Impls.antt`. That is a plain file with `pub from … use …`, not declared as
+  `mod Impls` in `specs/Lib.antt`.
+- A whole-state ensures (`ensures whole { (self.new, result) ≡ specs.f self.old … }`) beside the
+  per-field ensures lets callers compose operations as one function on the record. The tactic
+  proves it from the field ensures when `f` is a `record d { … }` update.
+- Constants a spec module imports from `Rattle.<crate>.types` must be `pub const` in `lib.rt`,
+  not in a submodule. `pub use sub::X` does not make them visible to specs.
+- Changing a field of a generic engine's host (`e.st.host.x = …`) from outside the crate breaks
+  the engine's `St` invariant goal. An engine method `swap_host(h) -> H` with a `Spent` ensures
+  avoids that: swap the host out, change it, swap it back.
+- In specs, `%` is the remainder (there is no `mod`), and `||` / `&&` are left-associative.

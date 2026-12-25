@@ -1,0 +1,295 @@
+//! Tests: the tree of pages, serializing, round trips.
+
+use crate::*;
+use crate::pages::{NAMES, PAGES, SCRIPT_NAMES, SCRIPT_PAGES, SCRIPT_EXPECTED};
+
+/// Whether the trees under a in da and b in db are the same (data and children, in order).
+#[partial]
+fn same_tree(da: &Dom, a: usize, db: &Dom, b: usize, depth: usize) -> bool {
+    if depth == 0 || a >= da.nodes.len() || b >= db.nodes.len() {
+        return false;
+    }
+    let same_data = match (&da.nodes[a], &db.nodes[b]) {
+        (Data::DDoc, Data::DDoc) => true,
+        (Data::DEl(t1, a1), Data::DEl(t2, a2)) => {
+            if t1.as_slice() != t2.as_slice() || a1.len() != a2.len() {
+                false
+            } else {
+                let mut ok = true;
+                let mut i = 0;
+                while i < a1.len() {
+                    if a1[i].name.as_slice() != a2[i].name.as_slice() || a1[i].value.as_slice() != a2[i].value.as_slice() {
+                        ok = false;
+                    }
+                    i += 1;
+                }
+                ok
+            }
+        }
+        (Data::DText(x), Data::DText(y)) => x.as_slice() == y.as_slice(),
+        (Data::DComment(x), Data::DComment(y)) => x.as_slice() == y.as_slice(),
+        _ => false,
+    };
+    if !same_data {
+        return false;
+    }
+    let ka = da.shape.kids_of(a);
+    let kb = db.shape.kids_of(b);
+    if ka.len() != kb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < ka.len() {
+        if !same_tree(da, ka[i], db, kb[i], depth - 1) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const N: usize = 100000;
+const B: usize = 10000000;
+
+#[test]
+#[partial]
+fn builds_a_tree() {
+    let d = parse(b"<p>a<b>b</p>c<div id=x class='y z'>d &amp; e</div><!-- c --><br><img src=i>", N, B);
+    let s = serialize_full(&d);
+    assert!(s.as_slice() == b"<p>a<b>b</b></p>c<div id=\"x\" class=\"y z\">d &amp; e</div><!-- c --><br><img src=\"i\">");
+}
+
+#[test]
+#[partial]
+fn nesting_rules() {
+    // An end tag reopens the elements inside it; a block start closes inline elements.
+    let s = serialize_full(&parse(b"<i>a <b>b</i> c</b><b>x<p>y</p>", N, B));
+    assert!(s.as_slice() == b"<i>a <b>b</b></i><b> c</b><b>x</b><p>y</p>");
+    // Serializing leaves out the end tags the page left out, where that gives the same tree.
+    let s = serialize(&parse(b"<i>a <b>b</i> c</b><b>x<p>y</p>", N, B));
+    assert!(s.as_slice() == b"<i>a <b>b</i> c</b><b>x<p>y</p>");
+    // A link a block's end closes is opened again for the next text.
+    let s = serialize_full(&parse(b"<p><a href=h>x<div>y</div>z</a></p>", N, B));
+    assert!(s.as_slice() == b"<p><a href=\"h\">x<div>y</div>z</a></p>");
+    let s = serialize_full(&parse(b"<a href=h>x</p>y", N, B));
+    assert!(s.as_slice() == b"<a href=\"h\">x</a><a href=\"h\">y</a>");
+    // li closes an open li; text merges where an ignored end tag stood between.
+    let s = serialize_full(&parse(b"<ul><li>a<li>b</ul>t</x>u", N, B));
+    assert!(s.as_slice() == b"<ul><li>a</li><li>b</li></ul>tu");
+    // Style text stays raw; script contents are not in the tree.
+    let s = serialize_full(&parse(b"<style>a>b{x:y}</style><script>if (a<b) x()</script>", N, B));
+    assert!(s.as_slice() == b"<style>a>b{x:y}</style><script></script>");
+}
+
+#[test]
+#[partial]
+fn budgets_hold() {
+    let d = parse(b"<p>a</p><p>b</p><p>c</p>", 4, B);
+    assert!(d.nodes.len() <= 4);
+    let d = parse(b"<p>aaaaaaaaaa</p>", 100, 8);
+    assert!(d.used <= 8);
+}
+
+#[test]
+#[partial]
+fn round_trip_corpus() {
+    let mut i = 0;
+    while i < PAGES.len() {
+        let d = parse(PAGES[i], N, B);
+        let s = serialize(&d);
+        let d2 = parse(s.as_slice(), N, B);
+        if !same_tree(&d, 0, &d2, 0, 100000) {
+            panic!("round trip differs");
+        }
+        i += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn page_unchanged_corpus() {
+    let base: &[u8] = b"http://example.com/dir/page.html";
+    let mut i = 0;
+    let mut bad: usize = 0;
+    while i < PAGES.len() {
+        let d = parse(PAGES[i], N, B);
+        let s = serialize(&d);
+        let a = doc::print(&html::page(PAGES[i], base));
+        let b = doc::print(&html::page(s.as_slice(), base));
+        if a.as_slice() != b.as_slice() {
+            bad = bad.saturating_add(1);
+        }
+        i += 1;
+    }
+    assert!(bad == 0);
+    let _ = NAMES;
+}
+
+/// Whether `o` holds the node.
+fn is(o: Option<usize>, n: usize) -> bool {
+    match o {
+        Some(x) => x == n,
+        None => false,
+    }
+}
+
+#[test]
+#[partial]
+fn queries() {
+    let d = parse(b"<div id=a class='x y'><p>one <b>two</b></p><ul><li>a<li id=l2>b</ul></div><p class=y>three", N, B);
+    let a = d.get_element_by_id(b"a").unwrap();
+    assert!(d.tag_name(a).as_slice() == b"div");
+    assert!(d.text_content(a).as_slice() == b"one twoab");
+    assert!(d.has_class(a, b"y") && !d.has_class(a, b"z"));
+    let l2 = d.get_element_by_id(b"l2").unwrap();
+    assert!(d.text_content(l2).as_slice() == b"b");
+    assert!(d.get_element_by_id(b"none").is_none());
+    // Selectors: descendant, child, class, first-child, a list.
+    assert!(d.query_selector_all(0, b"p").len() == 2);
+    assert!(d.query_selector_all(0, b"div > p").len() == 1);
+    assert!(d.query_selector_all(0, b".y").len() == 2);
+    let first = d.query_selector(0, b"li:first-child").unwrap();
+    assert!(d.text_content(first).as_slice() == b"a");
+    assert!(d.query_selector_all(0, b"b, #l2").len() == 2);
+    assert!(d.query_selector_all(a, b"p").len() == 1);
+    assert!(d.query_selector_all(0, b"p + p").len() == 0);
+    assert!(d.children(a).len() == 2);
+    assert!(is(d.parent(l2), d.query_selector(0, b"ul").unwrap()));
+    match d.get_attribute(a, b"class") {
+        Some(v) => assert!(v.as_slice() == b"x y"),
+        None => panic!("no class"),
+    }
+}
+
+#[test]
+#[partial]
+fn edits() {
+    let mut d = parse(b"<div id=a><p id=p>one</p></div>", N, B);
+    let a = d.get_element_by_id(b"a").unwrap();
+    let p = d.get_element_by_id(b"p").unwrap();
+    assert!(d.set_attribute(p, b"title", b"t\"<"));
+    assert!(d.set_attribute(p, b"id", b"q"));
+    assert!(d.get_element_by_id(b"p").is_none() && is(d.get_element_by_id(b"q"), p));
+    assert!(d.add_class(p, b"k") && d.add_class(p, b"m") && d.add_class(p, b"k"));
+    assert!(d.remove_class(p, b"k"));
+    assert!(serialize_full(&d).as_slice() == b"<div id=\"a\"><p id=\"q\" title=\"t&quot;<\" class=\"m\">one</p></div>");
+    assert!(d.remove_attribute(p, b"title"));
+    // New nodes, moved and removed.
+    let e = d.create_element(b"SPAN").unwrap();
+    let t = d.create_text_node(b"x<y").unwrap();
+    assert!(d.insert_before(e, t, None));
+    assert!(d.insert_before(a, e, Some(p)));
+    assert!(serialize_full(&d).as_slice() == b"<div id=\"a\"><span>x&lt;y</span><p id=\"q\" class=\"m\">one</p></div>");
+    // No cycles: a cannot go under its own child, nor the document anywhere, nor under text.
+    assert!(!d.insert_before(e, a, None));
+    assert!(!d.insert_before(a, 0, None));
+    assert!(!d.insert_before(t, p, None));
+    assert!(!d.insert_before(a, e, Some(t)));
+    // appendChild moves.
+    assert!(d.insert_before(p, e, None));
+    assert!(serialize_full(&d).as_slice() == b"<div id=\"a\"><p id=\"q\" class=\"m\">one<span>x&lt;y</span></p></div>");
+    assert!(d.remove_child(p, e) && !d.remove_child(p, e));
+    assert!(d.set_text_content(a, b"new & text"));
+    assert!(serialize_full(&d).as_slice() == b"<div id=\"a\">new &amp; text</div>");
+    assert!(d.set_inner_html(a, b"<i>i</i><p>q"));
+    assert!(d.inner_html(a).as_slice() == b"<i>i</i><p>q");
+    assert!(serialize_full(&d).as_slice() == b"<div id=\"a\"><i>i</i><p>q</p></div>");
+    assert!(d.text_content(0).as_slice() == b"iq");
+}
+
+#[test]
+#[partial]
+fn edit_budgets() {
+    // A full node budget refuses new nodes; a full byte budget refuses bigger data.
+    let mut d = parse(b"<p>a</p>", 3, 100);
+    assert!(d.create_element(b"b").is_none());
+    let mut d = parse(b"<p>a</p>", 100, 12);
+    assert!(!d.set_attribute(1, b"title", b"a long value that does not fit"));
+    assert!(d.nodes.len() <= 100 && d.used <= 12);
+}
+
+fn limits() -> PageLimits {
+    PageLimits {
+        script: script::Limits { steps: 1000000, heap: 1 << 20, depth: 100 },
+        max_nodes: 10000,
+        max_bytes: 1 << 20,
+        max_log: 1 << 16,
+        max_items: 100,
+        max_timers_run: 100,
+    }
+}
+
+#[test]
+#[partial]
+fn page_scripts() {
+    let (h, o) = run_page(limits(), b"<div id=d class=x>t</div><script>var d = document.getElementById('d'); d.classList.add('y'); d.setAttribute('title', 'T'); console.log(d.className, d.getAttribute('title'), d.classList.contains('x')); d.textContent = 'u'; var s = document.createElement('span'); s.appendChild(document.createTextNode('v')); d.parentNode.insertBefore(s, d); console.log(document.querySelectorAll('span, div').length, d.children.length);</script>");
+    assert!(o.ran == 1 && o.errors.len() == 0 && !o.exhausted);
+    assert!(h.log.as_slice() == b"x y T true\n2 0\n");
+    assert!(serialize_full(&h.dom).as_slice() == b"<span>v</span><div id=\"d\" class=\"x y\" title=\"T\">u</div><script></script>");
+}
+
+#[test]
+#[partial]
+fn page_events_and_errors() {
+    let page = b"<ul id=u><li id=a>a</li></ul><script>var log = []; document.getElementById('u').addEventListener('click', function (e) { console.log('ul', e.target.id); }); document.getElementById('a').addEventListener('click', function (e) { console.log('li', e.type); e.preventDefault(); });</script><script>nope(</script><script>undefinedName</script><script>setTimeout(function () { console.log('t2'); }, 20); setTimeout(function () { console.log('t1'); }, 10);</script>";
+    let lim = limits();
+    let dom = crate::build::parse(page, lim.max_nodes, lim.max_bytes);
+    let mut e = match engine_for(lim.script, DomHost::new(dom, lim.max_log, lim.max_items)) {
+        Some(e) => e,
+        None => panic!("no engine"),
+    };
+    let scripts = scripts_of(page);
+    assert!(scripts.len() == 4);
+    let mut errs = Vec::new();
+    for s in scripts.as_slice() {
+        let _ = e.run_more(s.text.as_slice());
+    }
+    let a = e.st.host.dom.get_element_by_id(b"a").unwrap();
+    let (prevented, out) = dispatch(&mut e, a, b"click", &mut errs);
+    assert!(prevented && !out);
+    assert!(!run_timers(&mut e, 10, &mut errs));
+    assert!(e.st.host.log.as_slice() == b"li click\nul a\nt1\nt2\n");
+    // Syntax errors and throws are reported, later scripts still run.
+    let (h, o) = run_page(limits(), page);
+    assert!(o.ran == 4 && o.errors.len() == 2 && !o.exhausted);
+    assert!(h.log.as_slice() == b"t1\nt2\n");
+}
+
+#[test]
+#[partial]
+fn page_budgets() {
+    // An endless loop runs out of steps; the scripts after it do not run.
+    let (h, o) = run_page(limits(), b"<p>x</p><script>while (true) {}</script><script>console.log('after')</script>");
+    assert!(o.exhausted && o.ran == 1 && h.log.len() == 0);
+    // Making nodes past the node budget fails without breaking the tree.
+    let mut lim = limits();
+    lim.max_nodes = 5;
+    let (h, o) = run_page(lim, b"<p>x</p><script>for (var i = 0; i < 100; i++) { var e = document.createElement('i'); if (e) document.body.appendChild(e); }</script>");
+    assert!(h.dom.nodes.len() <= 5);
+    assert!(o.ran == 1);
+    // External scripts are listed, not run.
+    let (_, o) = run_page(limits(), b"<script src='a.js'></script><SCRIPT SRC=b.js></SCRIPT>");
+    assert!(o.external.len() == 2 && o.ran == 0);
+}
+
+// Each page of corpus/script run with its clicks equals what the node reference DOM made of it
+// (gen/refdom.js): the tree with every tag, then the log.
+#[test]
+#[partial]
+fn script_corpus_matches_node() {
+    let mut differ: usize = 0;
+    let mut i = 0;
+    while i < SCRIPT_PAGES.len() {
+        let clicks = clicks_of(SCRIPT_PAGES[i]);
+        let (h, _) = run_page_clicks(limits(), SCRIPT_PAGES[i], clicks.as_slice());
+        let mut got = serialize_full(&h.dom);
+        got.extend_from_slice(b"\n--- log\n");
+        got.extend_from_slice(h.log.as_slice());
+        if got.as_slice() != SCRIPT_EXPECTED[i] {
+            let _ = SCRIPT_NAMES[i];
+            differ = differ.saturating_add(1);
+        }
+        i += 1;
+    }
+    assert!(differ == 0);
+}

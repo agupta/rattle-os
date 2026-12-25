@@ -281,6 +281,54 @@ impl<H: Host> Engine<H> {
         None
     }
 
+    /// Runs another script in the same state (the next `<script>` of a page): its top-level
+    /// names are the same globals, and the functions of both stay callable. Its atoms are found
+    /// in (or added to) the string heap, its nodes and lists appended to the program.
+    pub fn run_more(&mut self, source: &[u8]) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let p2 = match parse(source) {
+            Ok(p) => p,
+            Err(e) => return Outcome::Syntax(e),
+        };
+        let mut map: Vec<usize> = Vec::new();
+        for a in p2.atoms.as_slice() {
+            match name_atom(&mut self.st, a.as_slice()) {
+                Some(x) => map.push(x),
+                None => return Outcome::OutOfHeap,
+            }
+        }
+        let noff = self.program.nodes.len();
+        let loff = self.program.lists.len();
+        for &x in p2.lists.as_slice() {
+            self.program.lists.push(moved(x, noff));
+        }
+        for &n in p2.nodes.as_slice() {
+            self.program.nodes.push(relocate(n, noff, loff, map.as_slice()));
+        }
+        self.program.root = moved(p2.root, noff);
+        self.run_main()
+    }
+
+    /// Binds a global variable to a value (the host's objects, for example `document`): false if
+    /// the heap runs out.
+    pub fn set_global(&mut self, name: &[u8], v: Value) -> bool
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        match name_atom(&mut self.st, name) {
+            Some(a) => global(&mut self.st, a, v),
+            None => false,
+        }
+    }
+
+    /// The host's state swapped for h (for an embedder that changes it between calls, for
+    /// example to set up an event).
+    pub fn swap_host(&mut self, h: H) -> H
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        core::mem::replace(&mut self.st.host, h)
+    }
+
     /// Gives more steps.
     pub fn add_steps(&mut self, n: usize) {
         self.st.steps = self.st.steps.saturating_add(n);
@@ -302,5 +350,60 @@ impl<H: Host> Engine<H> {
             Value::VStr(s) => str_of(&self.st, s),
             _ => b"",
         }
+    }
+}
+
+/// Node index x of a program appended after `off` nodes (node 0, `Nothing`, stays 0).
+fn moved(x: usize, off: usize) -> usize {
+    if x == 0 { 0 } else { x.saturating_add(off) }
+}
+
+/// Atom a through the map (0 if past it).
+fn atom(a: usize, map: &[usize]) -> usize {
+    if a < map.len() { map[a] } else { 0 }
+}
+
+/// A node of a program appended after `no` nodes and `lo` list entries, its atoms mapped.
+fn relocate(n: Node, no: usize, lo: usize, map: &[usize]) -> Node {
+    match n {
+        Node::Nothing => Node::Nothing,
+        Node::Num(v) => Node::Num(v),
+        Node::Str(a) => Node::Str(atom(a, map)),
+        Node::Tpl(s, k) => Node::Tpl(s.saturating_add(lo), k),
+        Node::Bool(b) => Node::Bool(b),
+        Node::Null => Node::Null,
+        Node::Ident(a) => Node::Ident(atom(a, map)),
+        Node::Arr(s, k) => Node::Arr(s.saturating_add(lo), k),
+        Node::Obj(s, k) => Node::Obj(s.saturating_add(lo), k),
+        Node::Prop(a, v) => Node::Prop(atom(a, map), moved(v, no)),
+        Node::Func(name, ps, pn, bs, bn, vs, vn, arrow) => Node::Func(
+            atom(name, map), ps.saturating_add(lo), pn, bs.saturating_add(lo), bn, vs.saturating_add(lo), vn, arrow),
+        Node::Unary(op, x) => Node::Unary(op, moved(x, no)),
+        Node::Update(op, pre, t) => Node::Update(op, pre, moved(t, no)),
+        Node::Bin(op, a, b) => Node::Bin(op, moved(a, no), moved(b, no)),
+        Node::Logic(op, a, b) => Node::Logic(op, moved(a, no), moved(b, no)),
+        Node::Cond(c, a, b) => Node::Cond(moved(c, no), moved(a, no), moved(b, no)),
+        Node::Assign(op, t, x) => Node::Assign(op, moved(t, no), moved(x, no)),
+        Node::Comma(a, b) => Node::Comma(moved(a, no), moved(b, no)),
+        Node::Member(o, k) => Node::Member(moved(o, no), atom(k, map)),
+        Node::Index(o, i) => Node::Index(moved(o, no), moved(i, no)),
+        Node::Call(c, s, k) => Node::Call(moved(c, no), s.saturating_add(lo), k),
+        Node::New(c, s, k) => Node::New(moved(c, no), s.saturating_add(lo), k),
+        Node::Decl(kind, s, k) => Node::Decl(kind, s.saturating_add(lo), k),
+        Node::Declarator(a, init) => Node::Declarator(atom(a, map), moved(init, no)),
+        Node::FunDecl(f) => Node::FunDecl(moved(f, no)),
+        Node::Return(x) => Node::Return(moved(x, no)),
+        Node::If(c, a, b) => Node::If(moved(c, no), moved(a, no), moved(b, no)),
+        Node::While(c, b) => Node::While(moved(c, no), moved(b, no)),
+        Node::DoWhile(b, c) => Node::DoWhile(moved(b, no), moved(c, no)),
+        Node::For(i, t, u, b) => Node::For(moved(i, no), moved(t, no), moved(u, no), moved(b, no)),
+        Node::ForOf(kind, a, it, b) => Node::ForOf(kind, atom(a, map), moved(it, no), moved(b, no)),
+        Node::Break => Node::Break,
+        Node::Continue => Node::Continue,
+        Node::Throw(x) => Node::Throw(moved(x, no)),
+        Node::Try(b, a, h, f) => Node::Try(moved(b, no), atom(a, map), moved(h, no), moved(f, no)),
+        Node::Block(s, k) => Node::Block(s.saturating_add(lo), k),
+        Node::Expr(x) => Node::Expr(moved(x, no)),
+        Node::Empty => Node::Empty,
     }
 }
