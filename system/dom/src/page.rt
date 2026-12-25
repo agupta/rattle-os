@@ -56,27 +56,97 @@ fn set_event(e: &mut Engine<DomHost>, ev: Ev)
     let _ = e.swap_host(h);
 }
 
-/// Marks timer b as run.
+/// Marks timer b as run: (wave 35) a repeating one stays live with its period (at least 1 ms)
+/// added to its delay.
 fn end_timer(e: &mut Engine<DomHost>, b: usize)
     ensures spent { specs.Spent e.old.st e.new.st }
 {
     let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
     if b < h.timers.len() {
-        h.timers[b].live = false;
+        if h.timers[b].every {
+            let p = if h.timers[b].period < ONE_MS { ONE_MS } else { h.timers[b].period };
+            let d = float::add(float::F64 { bits: h.timers[b].delay as u64 }, float::F64 { bits: p as u64 });
+            h.timers[b].delay = d.bits as usize;
+        } else {
+            h.timers[b].live = false;
+        }
     }
     let _ = e.swap_host(h);
 }
 
-/// Listener i's function if it listens on x for typ.
+/// The key of 1 ms (the bits of the double 1).
+const ONE_MS: usize = 4607182418800017408;
+
+/// (Wave 35) Listener i stops listening (a `once` listener about to run).
+fn end_listener(e: &mut Engine<DomHost>, i: usize)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    if i < h.listeners.len() {
+        h.listeners[i].live = false;
+    }
+    let _ = e.swap_host(h);
+}
+
+/// (Wave 35) The object whose listeners run now (`currentTarget`).
+fn set_current(e: &mut Engine<DomHost>, x: usize)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.ev.current = x;
+    let _ = e.swap_host(h);
+}
+
+/// Listener i's function if it listens (still) on x for typ.
 fn hit(e: &Engine<DomHost>, i: usize, x: usize, typ: &[u8]) -> Option<Value> {
     if i < e.st.host.listeners.len() {
         let l = &e.st.host.listeners[i];
-        if l.target == x && l.typ.as_slice() == typ {
+        if l.live && l.target == x && l.typ.as_slice() == typ {
             return Some(l.f);
         }
     }
     None
 }
+
+/// (Wave 35) The flags of a listener's third argument: 1 `once`, 2 `capture`. `true` is
+/// `capture`; an object is read by the page's `__dom_flags` (set up by `engine_for`); anything
+/// else is neither. The second is whether a budget ran out.
+fn flags_of(e: &mut Engine<DomHost>, o: Value) -> (usize, bool)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    match o {
+        Value::VBool(b) => return (if b { 2 } else { 0 }, false),
+        Value::VRef(_) => {}
+        _ => return (0, false),
+    }
+    let g = match e.global(b"__dom_flags") {
+        Some(g) => g,
+        None => return (0, false),
+    };
+    let mut args = Vec::new();
+    args.push(o);
+    let (out, v) = e.call(g, args);
+    if exhausted(&out) {
+        return (0, true);
+    }
+    match v {
+        Value::VNum(b) => {
+            if b == 4607182418800017408 {
+                (1, false)
+            } else if b == 4611686018427387904 {
+                (2, false)
+            } else if b == 4613937818241073152 {
+                (3, false)
+            } else {
+                (0, false)
+            }
+        }
+        _ => (0, false),
+    }
+}
+
+/// (Wave 35) Defines `__dom_flags`, which reads an options object of `addEventListener`.
+const PRELUDE: &[u8] = b"function __dom_flags(o) { if (typeof o !== \"object\" || o === null) { return 0; } var f = 0; if (o.once) { f = f + 1; } if (o.capture) { f = f + 2; } return f; }";
 
 /// Whether an outcome is a budget running out.
 fn exhausted(o: &Outcome) -> bool {
@@ -121,19 +191,24 @@ pub fn engine_for(limits: Limits, host: DomHost) -> Option<Engine<DomHost>>
     if !e.set_global(b"document", hnode(0)) || !e.set_global(b"window", Value::VHost(HOST_OBJ.saturating_add(W_REL))) {
         return None;
     }
-    Some(e)
+    match e.run_more(PRELUDE) {
+        Outcome::Finished => Some(e),
+        _ => None,
+    }
 }
 
-/// Dispatches an event of type `typ` at node `target`: the listeners of that type on the target,
-/// then on each ancestor up to the document, then on `window` (bubbling; `stopPropagation` stops
-/// it after the current object's listeners), each called with the event object. The listeners
-/// added while dispatching do not run in it. Returns whether a listener called `preventDefault`,
-/// and whether a budget ran out. Errors go to `errors`.
+/// Dispatches an event of type `typ` at node `target` along its path: the target, each ancestor
+/// up to the document, then `window`. (Wave 35) First the capture phase: the `capture` listeners
+/// of that type on `window` down to the target's parent; then at the target its `capture`
+/// listeners and then the others; then bubbling: the other listeners on the parent up to
+/// `window`. `stopPropagation` stops it after the current object's listeners,
+/// `stopImmediatePropagation` at once; a `once` listener stops listening as it runs; a removed one
+/// does not run. Each is called with the event object, whose `currentTarget` is the object whose
+/// listeners run. The listeners added while dispatching do not run in it. Returns whether a
+/// listener called `preventDefault`, and whether a budget ran out. Errors go to `errors`.
 pub fn dispatch(e: &mut Engine<DomHost>, target: usize, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool)
     ensures spent { specs.Spent e.old.st e.new.st }
 {
-    set_event(e, Ev { target: HOST_OBJ.saturating_add(target), typ: copy(typ), prevented: false, stopped: false });
-    let count = e.st.host.listeners.len();
     let mut path: Vec<usize> = Vec::new();
     let mut n = target;
     let mut fuel = e.st.host.dom.nodes.len();
@@ -146,10 +221,76 @@ pub fn dispatch(e: &mut Engine<DomHost>, target: usize, typ: &[u8], errors: &mut
         fuel -= 1;
     }
     path.push(HOST_OBJ.saturating_add(W_REL));
-    for &x in path.as_slice() {
-        let mut i = 0;
-        while i < count && i < e.st.host.listeners.len() {
+    fire(e, path.as_slice(), typ, errors)
+}
+
+/// (Wave 35) An event along a path (target first; `dispatch`).
+fn fire(e: &mut Engine<DomHost>, path: &[usize], typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let t0 = if path.len() > 0 { path[0] } else { 0 };
+    set_event(e, Ev { target: t0, typ: copy(typ), prevented: false, stopped: false, current: t0, immediate: false });
+    let count = e.st.host.listeners.len();
+    // Each listener's flags, 4 marking one of this type.
+    let mut flags: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < count {
+        let mut fl = 0;
+        if i < e.st.host.listeners.len() && e.st.host.listeners[i].live && e.st.host.listeners[i].typ.as_slice() == typ {
+            let o = e.st.host.listeners[i].opts;
+            let (f, x) = flags_of(e, o);
+            if x {
+                return (e.st.host.ev.prevented, true);
+            }
+            fl = if f == 1 { 5 } else if f == 2 { 6 } else if f == 3 { 7 } else { 4 };
+        }
+        flags.push(fl);
+        i += 1;
+    }
+    let len = path.len();
+    let mut k = len;
+    while k > 1 {
+        k -= 1;
+        if run_at(e, path[k], typ, flags.as_slice(), true, errors) {
+            return (e.st.host.ev.prevented, true);
+        }
+        if e.st.host.ev.stopped {
+            return (e.st.host.ev.prevented, false);
+        }
+    }
+    if len > 0 {
+        if run_at(e, path[0], typ, flags.as_slice(), true, errors) {
+            return (e.st.host.ev.prevented, true);
+        }
+        if e.st.host.ev.stopped {
+            return (e.st.host.ev.prevented, false);
+        }
+    }
+    for &x in path {
+        if run_at(e, x, typ, flags.as_slice(), false, errors) {
+            return (e.st.host.ev.prevented, true);
+        }
+        if e.st.host.ev.stopped {
+            break;
+        }
+    }
+    (e.st.host.ev.prevented, false)
+}
+
+/// (Wave 35) The listeners on x for typ whose `capture` is `capture`, in order. True if a budget
+/// ran out.
+fn run_at(e: &mut Engine<DomHost>, x: usize, typ: &[u8], flags: &[usize], capture: bool, errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    set_current(e, x);
+    let mut i = 0;
+    while i < flags.len() {
+        let fl = flags[i];
+        if fl >= 4 && ((fl & 2) != 0) == capture {
             if let Some(f) = hit(e, i, x, typ) {
+                if (fl & 1) != 0 {
+                    end_listener(e, i);
+                }
                 let mut args = Vec::new();
                 args.push(Value::VHost(HOST_OBJ.saturating_add(E_REL)));
                 let (o, _) = e.call(f, args);
@@ -158,16 +299,16 @@ pub fn dispatch(e: &mut Engine<DomHost>, target: usize, typ: &[u8], errors: &mut
                     None => {}
                 }
                 if exhausted(&o) {
-                    return (e.st.host.ev.prevented, true);
+                    return true;
+                }
+                if e.st.host.ev.immediate {
+                    return false;
                 }
             }
-            i += 1;
         }
-        if e.st.host.ev.stopped {
-            break;
-        }
+        i += 1;
     }
-    (e.st.host.ev.prevented, false)
+    false
 }
 
 /// Runs the timers queued, in order of delay then of creation, each once, at most `max` of
@@ -330,26 +471,9 @@ pub fn run_page_clicks(limits: PageLimits, page: &[u8], clicks: &[Vec<u8>]) -> (
 pub fn dispatch_window(e: &mut Engine<DomHost>, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool)
     ensures spent { specs.Spent e.old.st e.new.st }
 {
-    let w = HOST_OBJ.saturating_add(W_REL);
-    set_event(e, Ev { target: w, typ: copy(typ), prevented: false, stopped: false });
-    let count = e.st.host.listeners.len();
-    let mut i = 0;
-    while i < count && i < e.st.host.listeners.len() {
-        if let Some(f) = hit(e, i, w, typ) {
-            let mut args = Vec::new();
-            args.push(Value::VHost(HOST_OBJ.saturating_add(E_REL)));
-            let (o, _) = e.call(f, args);
-            match error_line(&o, b"listener") {
-                Some(line) => errors.push(line),
-                None => {}
-            }
-            if exhausted(&o) {
-                return (e.st.host.ev.prevented, true);
-            }
-        }
-        i += 1;
-    }
-    (e.st.host.ev.prevented, false)
+    let mut path: Vec<usize> = Vec::new();
+    path.push(HOST_OBJ.saturating_add(W_REL));
+    fire(e, path.as_slice(), typ, errors)
 }
 
 /// The ids of the `<!--click:ID-->` comments of a page, in order (the demo and the corpus test

@@ -16,7 +16,7 @@ from Rattle.script.types use Value, VUndef, VNull, VBool, VNum, VStr, VRef, VNat
     HOST_GET, HOST_SET, HOST_METHOD
 from Rattle.script.specs.Text use text_of, log_line
 from Rattle.dom.types use Data, DDoc, DEl, DText, DComment, Shape, Dom, DomHost, Listener, Timer, Ev,
-    ID_LOG, ID_ALERT, ID_TIMEOUT, ID_CLEAR, CL_BASE, W_REL, E_REL
+    ID_LOG, ID_ALERT, ID_TIMEOUT, ID_CLEAR, ID_INTERVAL, ID_CLEAR_INTERVAL, CL_BASE, W_REL, E_REL
 from Rattle.dom.specs.Tree use up_of, kids_of
 from Rattle.dom.specs.Dom use data_at, add_data, add_shape, add_used, add_res, can_replace, data_size, can_attach,
     detach_s, attach_s, sadd
@@ -43,6 +43,7 @@ from Rattle.dom.specs.Api use next_sib, prev_sib, next_el, prev_el, last_kid, fi
     contains_s, type_of, rm_s, repl_s, clone_s, ds_name, kebab, st_get, st_put
 from Rattle.dom.specs.Build use last_opt
 from Rattle.dom.types use DS_BASE, ST_BASE
+from Rattle.dom.specs.Keys use k_removeEventListener, k_currentTarget, k_stopImmediatePropagation
 from Rattle.float.specs.Ieee use from_nat
 from Rattle.dom.specs.Ops use matches_s, closest, by_tag, by_class
 
@@ -125,9 +126,43 @@ put_log h l = cond (leb (length h.log) h.max_log && leb (length l) (h.max_log - 
 abbrev pub with_dom : DomHost → Dom × Bool → DomHost
 with_dom h r = record h { dom = r.0 }
 
-abbrev pub listen : DomHost → ℕ → List ℕ → Value → DomHost
-listen h x t f = cond (ltb (length h.listeners) h.max_items)
-    (record h { listeners = h.listeners ++ [ record { target = x; typ = t; f = f } ] }) h
+-- (Wave 35) Values compared as `===` compares objects and functions: the same kind and the same
+-- payload (strings by their place in the string heap).
+abbrev pub v_code : Value → ℕ × ℕ
+v_code VUndef = (0, 0)
+v_code VNull = (1, 0)
+v_code (VBool b) = (2, cond b 1 0)
+v_code (VNum n) = (3, n)
+v_code (VStr s) = (4, s)
+v_code (VRef c) = (5, c)
+v_code (VNative k) = (6, k)
+v_code (VHost k) = (7, k)
+
+abbrev pub same_v : Value → Value → Bool
+same_v a b = eqb (v_code a).0 (v_code b).0 && eqb (v_code a).1 (v_code b).1
+
+-- Listener l is a live one on x for type t with function f.
+abbrev pub l_is : Listener → ℕ → List ℕ → Value → Bool
+l_is l x t f = l.live && eqb l.target x && same l.typ t && same_v l.f f
+
+abbrev pub l_any : List Listener → ℕ → List ℕ → Value → Bool
+l_any [] x t f = false
+l_any (l ∷ r) x t f = l_is l x t f || l_any r x t f
+
+-- `addEventListener(t, f, o)` on x: added unless the same function listens there for t already
+-- (whatever o says), within the budget.
+abbrev pub listen : DomHost → ℕ → List ℕ → Value → Value → DomHost
+listen h x t f o = cond (ltb (length h.listeners) h.max_items && not (l_any h.listeners x t f))
+    (record h { listeners = h.listeners ++ [ record { target = x; typ = t; f = f; opts = o; live = true } ] }) h
+
+-- `removeEventListener(t, f)` on x: the first such listener stops listening (whatever its
+-- `capture`).
+abbrev pub ul_go : List Listener → ℕ → List ℕ → Value → List Listener
+ul_go [] x t f = []
+ul_go (l ∷ r) x t f = cond (l_is l x t f) (record l { live = false } ∷ r) (l ∷ ul_go r x t f)
+
+abbrev pub unlisten : DomHost → ℕ → List ℕ → Value → DomHost
+unlisten h x t f = record h { listeners = ul_go h.listeners x t f }
 
 -- ---- Reading properties
 
@@ -203,7 +238,8 @@ ev_get e k =
     cond (same k k_type) (Reply.RStr e.typ)
     (cond (same k k_target) (Reply.RVal (VHost e.target))
     (cond (same k k_defaultPrevented) (Reply.RBool e.prevented)
-    Reply.RUndef))
+    (cond (same k k_currentTarget) (Reply.RVal (VHost e.current))
+    Reply.RUndef)))
 
 -- (Wave 35) `dataset` (an absent attribute reads as undefined) and `style` objects.
 abbrev pub dsv : Option (List ℕ) → Reply
@@ -397,8 +433,9 @@ node_method h x n m args strs =
         (opt_node (node_of (argn args 0)) (λ c. moved_reply h (argn args 0) (ins_any h.dom n c (ref_of (argn args 1)))) h)
     (cond (same m k_removeChild)
         (opt_node (node_of (argn args 0)) (λ c. moved_reply h (argn args 0) (remove_s h.dom n c)) h)
-    (cond (same m k_addEventListener) (listen h x (text_of (argn args 0) strs) (argn args 1), Reply.RUndef)
-    (node_method2 h x n m args strs)))))))))))))
+    (cond (same m k_addEventListener) (listen h x (text_of (argn args 0) strs) (argn args 1) (argn args 2), Reply.RUndef)
+    (cond (same m k_removeEventListener) (unlisten h x (text_of (argn args 0) strs) (argn args 1), Reply.RUndef)
+    (node_method2 h x n m args strs))))))))))))))
 
 abbrev pub class_method : DomHost → ℕ → List ℕ → List ℕ → DomHost × Reply
 class_method h n m c =
@@ -414,7 +451,8 @@ class_method h n m c =
 abbrev pub ev_method : DomHost → List ℕ → DomHost
 ev_method h m =
     cond (same m k_preventDefault) (record h { ev = record h.ev { prevented = true } })
-    (cond (same m k_stopPropagation) (record h { ev = record h.ev { stopped = true } }) h)
+    (cond (same m k_stopPropagation) (record h { ev = record h.ev { stopped = true } })
+    (cond (same m k_stopImmediatePropagation) (record h { ev = record h.ev { stopped = true; immediate = true } }) h))
 
 -- (Wave 35) `style.getPropertyValue(name)`, `setProperty(name, value)`, `removeProperty(name)`
 -- (names as written in CSS).
@@ -434,7 +472,8 @@ method_rel h x y m args strs =
     cond (ltb y CL_BASE) (node_method h x y m args strs)
     (cond (ltb y W_REL) (class_method h (y - CL_BASE) m (text_of (argn args 0) strs))
     (cond (eqb y W_REL)
-        (cond (same m k_addEventListener) (listen h x (text_of (argn args 0) strs) (argn args 1), Reply.RUndef) (h, Reply.RUndef))
+        (cond (same m k_addEventListener) (listen h x (text_of (argn args 0) strs) (argn args 1) (argn args 2), Reply.RUndef)
+        (cond (same m k_removeEventListener) (unlisten h x (text_of (argn args 0) strs) (argn args 1), Reply.RUndef) (h, Reply.RUndef)))
     (cond (eqb y E_REL) (ev_method h m, Reply.RUndef) (method_rel2 h y m args strs))))
 
 abbrev pub h_method : DomHost → Value → List ℕ → List Value → List (List ℕ) → DomHost × Reply
@@ -449,24 +488,38 @@ abbrev pub delay_key : Value → ℕ
 delay_key (VNum b) = cond (ltb b 9223372036854775808) b 0
 delay_key _ = 0
 
-abbrev pub add_timer : DomHost → Value → Value → DomHost × Reply
-add_timer h f t = cond (ltb (length h.timers) h.max_items)
-    (record h { timers = h.timers ++ [ record { id = length h.timers + 1; delay = delay_key t; f = f; live = true } ] },
-     Reply.RVal (VNum 0))
+-- `setTimeout(f, t)` (`every` false) and (wave 35) `setInterval(f, t)` (`every` true): a timer
+-- queued within the budget; the reply is its number (its place in the list, from 1), 0 if none.
+abbrev pub add_timer : DomHost → Value → Value → Bool → DomHost × Reply
+add_timer h f t every = cond (ltb (length h.timers) h.max_items)
+    (record h { timers = h.timers ++ [ record { id = length h.timers + 1; delay = delay_key t; f = f; live = true;
+        every = every; period = delay_key t } ] },
+     Reply.RVal (VNum (from_nat (length h.timers + 1))))
     (h, Reply.RVal (VNum 0))
+
+-- (Wave 35) `clearTimeout(v)` and `clearInterval(v)`: the timers whose number is v stop.
+abbrev pub clr_go : List Timer → Value → List Timer
+clr_go [] v = []
+clr_go (t ∷ r) v = cond (same_v (VNum (from_nat t.id)) v) (record t { live = false }) t ∷ clr_go r v
+
+abbrev pub clear_timer : DomHost → Value → DomHost
+clear_timer h v = record h { timers = clr_go h.timers v }
 
 -- ---- The contract
 
 -- Host function `ID_LOG` is `console.log` (a line in the log), `ID_ALERT` is `alert` (a line
--- `alert: text`), `ID_TIMEOUT` is `setTimeout` (a timer queued), `ID_CLEAR` is `clearTimeout`
--- (does nothing here: timers are cancelled by `run_timers`' budget only); the three host-object
+-- `alert: text`), `ID_TIMEOUT` is `setTimeout` (a timer queued), `ID_INTERVAL` `setInterval` (a
+-- repeating one), `ID_CLEAR` and `ID_CLEAR_INTERVAL` are `clearTimeout` and `clearInterval` (wave
+-- 35: the timer with that number stops); the three host-object
 -- entries read and write properties and call methods.
 abbrev pub host-impl-Host-for-DomHost-answer : DomHost → ℕ → List Value → List (List ℕ) → DomHost × Reply
 host-impl-Host-for-DomHost-answer h id args strs =
     cond (eqb id ID_LOG) (put_log h (log_line args strs), Reply.RUndef)
     (cond (eqb id ID_ALERT) (put_log h ([ 97, 108, 101, 114, 116, 58, 32 ] ++ text_of (argn args 0) strs ++ [ 10 ]), Reply.RUndef)
-    (cond (eqb id ID_TIMEOUT) (add_timer h (argn args 0) (argn args 1))
+    (cond (eqb id ID_TIMEOUT) (add_timer h (argn args 0) (argn args 1) false)
+    (cond (eqb id ID_INTERVAL) (add_timer h (argn args 0) (argn args 1) true)
+    (cond (eqb id ID_CLEAR || eqb id ID_CLEAR_INTERVAL) (clear_timer h (argn args 0), Reply.RUndef)
     (cond (eqb id HOST_GET) (h, h_get h (argn args 0) (text_of (argn args 1) strs))
     (cond (eqb id HOST_SET) (h_set h (argn args 0) (text_of (argn args 1) strs) (argn args 2) strs, Reply.RUndef)
     (cond (eqb id HOST_METHOD) (h_method h (argn args 0) (text_of (argn args 1) strs) (drop 2 args) strs)
-    (h, Reply.RUndef))))))
+    (h, Reply.RUndef))))))))

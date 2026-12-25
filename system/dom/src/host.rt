@@ -236,7 +236,7 @@ impl DomHost {
             log: Vec::new(),
             listeners: Vec::new(),
             timers: Vec::new(),
-            ev: Ev { target: 0, typ: Vec::new(), prevented: false, stopped: false },
+            ev: Ev { target: 0, typ: Vec::new(), prevented: false, stopped: false, current: 0, immediate: false },
             max_log,
             max_items,
         }
@@ -251,22 +251,55 @@ impl DomHost {
         }
     }
 
-    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value)
-        ensures { self.new ≡ specs.listen self.old x t f }
+    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value, o: Value)
+        ensures { self.new ≡ specs.listen self.old x t f o }
     {
-        if self.listeners.len() < self.max_items {
-            self.listeners.push(Listener { target: x, typ: t, f });
+        if self.listeners.len() < self.max_items && !l_any(self.listeners.as_slice(), x, t.as_slice(), f) {
+            self.listeners.push(Listener { target: x, typ: t, f, opts: o, live: true });
         }
     }
 
-    fn add_timer(&mut self, f: Value, t: Value) -> Reply
-        ensures { (self.new, result) ≡ specs.add_timer self.old f t }
+    /// (Wave 35) `removeEventListener(t, f)` on x (`specs.unlisten`).
+    fn unlisten(&mut self, x: usize, t: &[u8], f: Value)
+        ensures { self.new ≡ specs.unlisten self.old x t.now f }
+    {
+        let old = core::mem::replace(&mut self.listeners, Vec::new());
+        let mut done = false;
+        let mut out = Vec::new();
+        for l in old {
+            if !done && l_is(&l, x, t, f) {
+                done = true;
+                out.push(Listener { target: l.target, typ: l.typ, f: l.f, opts: l.opts, live: false });
+            } else {
+                out.push(l);
+            }
+        }
+        self.listeners = out;
+    }
+
+    fn add_timer(&mut self, f: Value, t: Value, every: bool) -> Reply
+        ensures { (self.new, result) ≡ specs.add_timer self.old f t every }
     {
         if self.timers.len() < self.max_items {
             let id = self.timers.len() + 1;
-            self.timers.push(Timer { id, delay: delay_key(t), f, live: true });
+            let d = delay_key(t);
+            self.timers.push(Timer { id, delay: d, f, live: true, every, period: d });
+            return Reply::RVal(Value::VNum(float::from_u64(id as u64).bits));
         }
         Reply::RVal(Value::VNum(0))
+    }
+
+    /// (Wave 35) `clearTimeout(v)` and `clearInterval(v)` (`specs.clear_timer`).
+    fn clear_timer(&mut self, v: Value)
+        ensures { self.new ≡ specs.clear_timer self.old v }
+    {
+        let old = core::mem::replace(&mut self.timers, Vec::new());
+        let mut out = Vec::new();
+        for t in old {
+            let hit = same_v(Value::VNum(float::from_u64(t.id as u64).bits), v);
+            out.push(Timer { id: t.id, delay: t.delay, f: t.f, live: t.live && !hit, every: t.every, period: t.period });
+        }
+        self.timers = out;
     }
 
     fn node_get(&self, n: usize, k: &[u8]) -> Reply
@@ -405,6 +438,9 @@ impl DomHost {
         }
         if eq(k, b"defaultPrevented") {
             return Reply::RBool(self.ev.prevented);
+        }
+        if eq(k, b"currentTarget") {
+            return Reply::RVal(Value::VHost(self.ev.current));
         }
         Reply::RUndef
     }
@@ -694,7 +730,12 @@ impl DomHost {
         }
         if eq(m, b"addEventListener") {
             let t = text(a0, strs);
-            self.listen(x, t, argn(args, 1));
+            self.listen(x, t, argn(args, 1), argn(args, 2));
+            return Reply::RUndef;
+        }
+        if eq(m, b"removeEventListener") {
+            let t = text(a0, strs);
+            self.unlisten(x, t.as_slice(), argn(args, 1));
             return Reply::RUndef;
         }
         self.node_method2(x, n, m, args, strs)
@@ -843,6 +884,11 @@ impl DomHost {
         }
         if eq(m, b"stopPropagation") {
             self.ev.stopped = true;
+            return;
+        }
+        if eq(m, b"stopImmediatePropagation") {
+            self.ev.stopped = true;
+            self.ev.immediate = true;
         }
     }
 
@@ -867,7 +913,10 @@ impl DomHost {
         if y == W_REL {
             if eq(m, b"addEventListener") {
                 let t = text(argn(args, 0), strs);
-                self.listen(x, t, argn(args, 1));
+                self.listen(x, t, argn(args, 1), argn(args, 2));
+            } else if eq(m, b"removeEventListener") {
+                let t = text(argn(args, 0), strs);
+                self.unlisten(x, t.as_slice(), argn(args, 1));
             }
             return Reply::RUndef;
         }
@@ -923,7 +972,14 @@ impl Host for DomHost {
             return Reply::RUndef;
         }
         if id == ID_TIMEOUT {
-            return self.add_timer(argn(args, 0), argn(args, 1));
+            return self.add_timer(argn(args, 0), argn(args, 1), false);
+        }
+        if id == ID_INTERVAL {
+            return self.add_timer(argn(args, 0), argn(args, 1), true);
+        }
+        if id == ID_CLEAR || id == ID_CLEAR_INTERVAL {
+            self.clear_timer(argn(args, 0));
+            return Reply::RUndef;
         }
         if id == HOST_GET {
             let k = text(argn(args, 1), strs);
@@ -1029,4 +1085,48 @@ fn put_reply(ok: bool) -> Reply
     ensures { result ≡ specs.pr_of ok }
 {
     if ok { Reply::RUndef } else { Reply::RThrow(copy(b"HierarchyRequestError")) }
+}
+
+/// (Wave 35) A value's kind and payload (`specs.v_code`).
+fn v_code(v: Value) -> (usize, usize)
+    ensures { result ≡ specs.v_code v }
+{
+    match v {
+        Value::VUndef => (0, 0),
+        Value::VNull => (1, 0),
+        Value::VBool(b) => (2, if b { 1 } else { 0 }),
+        Value::VNum(n) => (3, n as usize),
+        Value::VStr(s) => (4, s),
+        Value::VRef(c) => (5, c),
+        Value::VNative(k) => (6, k),
+        Value::VHost(k) => (7, k),
+    }
+}
+
+/// (Wave 35) Values compared as `===` compares objects (`specs.same_v`).
+pub fn same_v(a: Value, b: Value) -> bool
+    ensures { result ≡ specs.same_v a b }
+{
+    let x = v_code(a);
+    let y = v_code(b);
+    x.0 == y.0 && x.1 == y.1
+}
+
+/// (Wave 35) Listener l is a live one on x for t with f (`specs.l_is`).
+fn l_is(l: &Listener, x: usize, t: &[u8], f: Value) -> bool
+    ensures { result ≡ specs.l_is l.now x t.now f }
+{
+    l.live && l.target == x && eq(l.typ.as_slice(), t) && same_v(l.f, f)
+}
+
+/// (Wave 35) Some listener of ls is such a one (`specs.l_any`).
+fn l_any(ls: &[Listener], x: usize, t: &[u8], f: Value) -> bool
+    ensures { result ≡ specs.l_any ls.now x t.now f }
+{
+    for l in ls {
+        if l_is(l, x, t, f) {
+            return true;
+        }
+    }
+    false
 }

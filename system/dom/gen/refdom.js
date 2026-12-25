@@ -225,7 +225,7 @@ const page = fs.readFileSync(pageFile, 'latin1');
 let log = '';
 const listeners = [];
 const timers = [];
-const ev = { target: null, type: '', prevented: false, stopped: false };
+const ev = { target: null, type: '', prevented: false, stopped: false, current: null, immediate: false };
 
 const wrappers = new Map();
 function W(n) {
@@ -289,7 +289,8 @@ function makeNode(n) {
     return c;
   };
   o.removeChild = (c) => { const m = U(c); if (m === null || m.parent !== n) hierarchy(); detach(m); return c; };
-  o.addEventListener = (t, f) => { listeners.push({ target: o, type: str(t), f }); };
+  o.addEventListener = (t, f, opts) => listen(o, t, f, opts);
+  o.removeEventListener = (t, f) => unlisten(o, t, f);
   // wave 35: HTML
   prop('innerHTML', () => innerHTML(n), (v) => setInner(n, str(v)));
   prop('outerHTML', () => outerHTML(n));
@@ -419,11 +420,30 @@ function stPut(s, k, v) {
   return ds.map(([a, b]) => a + ': ' + b).join('; ');
 }
 
-const windowObj = { addEventListener: (t, f) => listeners.push({ target: windowObj, type: str(t), f }) };
+// (Wave 35) Listeners: one per object, type and function; `capture` (true or an options object,
+// read as it is added here and as the event is dispatched by dom: the same unless changed in
+// between) and `once`; removing ignores `capture` (dom's deviation).
+function listen(o, t, f, opts) {
+  if (listeners.some((l) => l.live && l.target === o && l.type === str(t) && l.f === f)) return;
+  let once = false, capture = false;
+  if (opts === true) capture = true;
+  else if (typeof opts === 'object' && opts !== null) { once = !!opts.once; capture = !!opts.capture; }
+  listeners.push({ target: o, type: str(t), f, once, capture, live: true });
+}
+function unlisten(o, t, f) {
+  const l = listeners.find((l) => l.live && l.target === o && l.type === str(t) && l.f === f);
+  if (l) l.live = false;
+}
+const windowObj = {
+  addEventListener: (t, f, opts) => listen(windowObj, t, f, opts),
+  removeEventListener: (t, f) => unlisten(windowObj, t, f),
+};
 Object.defineProperty(windowObj, 'document', { get: () => W(doc) });
 const event = {
   get type() { return ev.type; },
   get target() { return ev.target; },
+  get currentTarget() { return ev.current; },
+  stopImmediatePropagation() { ev.stopped = true; ev.immediate = true; },
   get defaultPrevented() { return ev.prevented; },
   preventDefault() { ev.prevented = true; },
   stopPropagation() { ev.stopped = true; },
@@ -434,20 +454,34 @@ const ctx = vm.createContext({
   window: windowObj,
   console: { log: (...a) => { log += a.map(str).join(' ') + '\n'; } },
   alert: (m) => { log += 'alert: ' + str(m) + '\n'; },
-  setTimeout: (f, ms) => { timers.push({ f, delay: typeof ms === 'number' && ms > 0 ? ms : 0, live: true }); return 0; },
-  clearTimeout: () => {},
+  setTimeout: (f, ms) => addTimer(f, ms, false),
+  setInterval: (f, ms) => addTimer(f, ms, true),
+  clearTimeout: (id) => clearTimer(id),
+  clearInterval: (id) => clearTimer(id),
 });
 
 function call(f) {
   try { f(event); } catch (e) { /* reported by dom as an error line; not compared */ }
 }
+// (Wave 35) Capture phase from window down to the parent, then the target's capture and other
+// listeners, then bubbling; the listeners of this type when it starts.
 function dispatch(path, type) {
-  ev.target = path[0]; ev.type = type; ev.prevented = false; ev.stopped = false;
-  const ls = listeners.slice();
-  for (const o of path) {
-    for (const l of ls) if (l.target === o && l.type === type) call(l.f);
-    if (ev.stopped) break;
-  }
+  ev.target = path[0]; ev.type = type; ev.prevented = false; ev.stopped = false; ev.immediate = false;
+  const ls = listeners.filter((l) => l.live && l.type === type);
+  const runAt = (o, capture) => {
+    ev.current = o;
+    for (const l of ls) {
+      if (l.live && l.target === o && l.capture === capture) {
+        if (l.once) l.live = false;
+        call(l.f);
+        if (ev.immediate) return;
+      }
+    }
+  };
+  for (let k = path.length - 1; k > 0; k--) { runAt(path[k], true); if (ev.stopped) return; }
+  runAt(path[0], true);
+  if (ev.stopped) return;
+  for (const o of path) { runAt(o, false); if (ev.stopped) return; }
 }
 function pathOf(n) {
   const p = [];
@@ -455,14 +489,25 @@ function pathOf(n) {
   p.push(windowObj);
   return p;
 }
+// (Wave 35) Timers have numbers from 1; a repeating one stays with its period (at least 1)
+// added to its delay; at most MAX_TIMERS rounds a time (the demo's `max_timers_run`).
+const MAX_TIMERS = 10000;
+function addTimer(f, ms, every) {
+  const d = typeof ms === 'number' && ms > 0 ? ms : 0;
+  timers.push({ f, delay: d, live: true, every, period: d });
+  return timers.length;
+}
+function clearTimer(id) {
+  if (typeof id === 'number' && id >= 1 && id <= timers.length && Number.isInteger(id)) timers[id - 1].live = false;
+}
 function runTimers() {
-  for (;;) {
+  for (let r = 0; r < MAX_TIMERS; r++) {
     let best = -1;
     timers.forEach((t, i) => { if (t.live && (best < 0 || t.delay < timers[best].delay)) best = i; });
     if (best < 0) return;
-    timers[best].live = false;
-    const f = timers[best].f;
-    try { f(); } catch (e) { /* as above */ }
+    const t = timers[best];
+    if (t.every) t.delay += Math.max(t.period, 1); else t.live = false;
+    try { t.f(); } catch (e) { /* as above */ }
   }
 }
 
