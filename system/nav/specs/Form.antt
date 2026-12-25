@@ -1,0 +1,128 @@
+-- Submitting a form (wave 17): the form data set of a page's form and the user's values, its
+-- application/x-www-form-urlencoded serialization (the URL Standard's), and the request a
+-- submission makes.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.nav.types use Submission, SubmitError, Insecure, NotWeb
+from Rattle.html.types use Form, Field, FieldKind, TextField, HiddenField, SubmitField, ShownField
+from Rattle.wire.specs.Bytes use starts
+from Rattle.wire.specs.Url use http_scheme, https_scheme
+from Rattle.nav.specs.Resolve use before, web_base
+
+-- ---- The byte serializer (URL Standard, application/x-www-form-urlencoded, "urlencoded byte
+-- serializer"): 0x20 is "+"; *, -, ., 0-9, A-Z, _ and a-z are themselves; every other byte is
+-- "%" and its two hexadecimal digits in upper case.
+
+abbrev pub keep_byte : ℕ → Bool
+keep_byte c =
+    eqb c 42 || eqb c 45 || eqb c 46 || (leb 48 c && leb c 57) || (leb 65 c && leb c 90) || eqb c 95
+      || (leb 97 c && leb c 122)
+
+-- The upper-case hexadecimal digit of d < 16.
+abbrev pub hex_up : ℕ → ℕ
+hex_up d = cond (ltb d 10) (48 + d) (55 + d)
+
+abbrev pub enc_byte : ℕ → List ℕ
+enc_byte c = cond (eqb c 32) [ 43 ] (cond (keep_byte c) [ c ] [ 37, hex_up (c / 16), hex_up (c % 16) ])
+
+abbrev pub urlencode : List ℕ → List ℕ
+urlencode [] = []
+urlencode (c ∷ r) = enc_byte c ++ urlencode r
+
+-- ---- The parser's byte decoding (URL Standard: "+" is 0x20, then percent-decoding: "%" and two
+-- hexadecimal digits, of either case, is that byte; any other "%" is itself). Used only to
+-- state the round trip.
+
+abbrev pub is_hex : ℕ → Bool
+is_hex c = (leb 48 c && leb c 57) || (leb 65 c && leb c 70) || (leb 97 c && leb c 102)
+
+abbrev pub hex_val : ℕ → ℕ
+hex_val c = cond (leb c 57) (c - 48) (cond (leb c 70) (c - 55) (c - 87))
+
+-- At most n bytes decoded (the rest kept as they are when n runs out).
+abbrev pub dec_go : ℕ → List ℕ → List ℕ
+dec_go zero b = b
+dec_go (suc n) [] = []
+dec_go (suc n) (c ∷ r) =
+    cond (eqb c 43) (32 ∷ dec_go n r)
+      (cond (eqb c 37 && leb 2 (length r) && is_hex (get_or r 0 0) && is_hex (get_or r 1 0))
+          ((hex_val (get_or r 0 0) * 16 + hex_val (get_or r 1 0)) ∷ dec_go n (drop 2 r))
+          (c ∷ dec_go n r))
+
+abbrev pub urldecode : List ℕ → List ℕ
+urldecode b = dec_go (length b) b
+
+-- ---- The serializer of name-value pairs: name=value, joined by "&".
+
+abbrev pub pair_bytes : List ℕ × List ℕ → List ℕ
+pair_bytes p = urlencode p.0 ++ (61 ∷ urlencode p.1)
+
+abbrev pub ser_go : Bool → List (List ℕ × List ℕ) → List ℕ
+ser_go first [] = []
+ser_go first (p ∷ rest) = cond first [] [ 38 ] ++ (pair_bytes p ++ ser_go false rest)
+
+abbrev pub serialize : List (List ℕ × List ℕ) → List ℕ
+serialize ps = ser_go true ps
+
+-- ---- The form data set (HTML "constructing the entry list", for the controls html reads):
+-- in the order of the form's fields, each with a non-empty name gives: a text field its name and
+-- the user's value; a hidden field its name and its value; a submit button its name and value
+-- only if it is the one pressed; a field that is only shown nothing.
+
+abbrev pub kind_entry : FieldKind → Field → List ℕ → Bool → List (List ℕ × List ℕ)
+kind_entry TextField f v pressed = [ (f.name, v) ]
+kind_entry HiddenField f v pressed = [ (f.name, f.value) ]
+kind_entry SubmitField f v pressed = cond pressed [ (f.name, f.value) ] []
+kind_entry ShownField f v pressed = []
+
+abbrev pub entry : Field → List ℕ → Bool → List (List ℕ × List ℕ)
+entry f v pressed = cond (eqb (length f.name) 0) [] (kind_entry f.kind f v pressed)
+
+abbrev pub is_pressed : Option ℕ → ℕ → Bool
+is_pressed None i = false
+is_pressed (Some k) i = eqb k i
+
+-- Field i's value: the user's (values[i]) if there is one, else its own.
+abbrev pub value_at : List (List ℕ) → ℕ → Field → List ℕ
+value_at vs i f = get_or vs i f.value
+
+-- The entries of fields fs, the first being field number i.
+abbrev pub data_go : List Field → List (List ℕ) → ℕ → Option ℕ → List (List ℕ × List ℕ)
+data_go [] vs i p = []
+data_go (f ∷ fs) vs i p = entry f (value_at vs i f) (is_pressed p i) ++ data_go fs vs (i + 1) p
+
+abbrev pub form_data : Form → List (List ℕ) → Option ℕ → List (List ℕ × List ℕ)
+form_data fm vs p = data_go fm.fields vs 0 p
+
+-- ---- The submission
+
+-- The action without its fragment (before "#"), and without its query (before "?").
+abbrev pub no_frag : List ℕ → List ℕ
+no_frag a = before 0 a
+
+-- The request a submission makes, from the page's address, the form, the user's values (one per
+-- field, by number) and the submit button pressed (if any):
+-- - the action must be an http: or https: address (NotWeb); a form on an https: page never
+--   submits to an address that is not https: (Insecure);
+-- - GET: the action, its fragment and query dropped, then "?" and the serialized data (an empty
+--   query when there is none), no body;
+-- - POST: the action without its fragment, the serialized data as the body.
+abbrev pub submission : List ℕ → Form → List (List ℕ) → Option ℕ → Result Submission SubmitError
+submission page fm vs p =
+    cond (not (web_base fm.action)) (Err NotWeb)
+      (cond (starts https_scheme page && not (starts https_scheme fm.action)) (Err Insecure)
+        (cond fm.post
+            (Ok (record { url = no_frag fm.action; post = true; body = serialize (form_data fm vs p) }))
+            (Ok (record { url = before 1 (no_frag fm.action) ++ (63 ∷ serialize (form_data fm vs p)); post = false; body = [] }))))
