@@ -23,6 +23,8 @@ pub struct Parser {
     loops: usize,
     /// Whether the current statement is in a function.
     in_fn: bool,
+    /// Whether `this` occurs in the current function (in its body or in an arrow function in it).
+    this_used: bool,
 }
 
 /// The program of a source, or its first syntax error.
@@ -35,20 +37,25 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, in_fn: false };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, in_fn: false, this_used: false };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
     };
     let vars = mem::replace(&mut p.vars, Vec::new());
     let mut ids: Vec<usize> = Vec::new();
+    if p.this_used {
+        // Top-level `this` is undefined: bound as a `var` of the program (see `body`).
+        let x = p.add(Node::Ident(A_THIS));
+        ids.push(x);
+    }
     for &v in vars.as_slice() {
         let x = p.add(Node::Ident(v));
         ids.push(x);
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, in_fn: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, in_fn: _, this_used: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
@@ -741,8 +748,10 @@ impl Parser {
         let outer = mem::replace(&mut self.vars, Vec::new());
         let outer_loops = self.loops;
         let outer_in_fn = self.in_fn;
+        let outer_this = self.this_used;
         self.loops = 0;
         self.in_fn = true;
+        self.this_used = false;
         let body = if arrow && !is_punct(self.peek(), P_LBRACE) {
             match self.assign(d - 1) {
                 Ok(e) => {
@@ -770,7 +779,15 @@ impl Parser {
         let inner = mem::replace(&mut self.vars, outer);
         self.loops = outer_loops;
         self.in_fn = outer_in_fn;
+        let uses_this = self.this_used;
+        // An arrow's `this` is that of the function around it; any other function that uses
+        // `this` has it as a `var` name, which a call binds (`specs.bind_this`).
+        self.this_used = if arrow { outer_this || uses_this } else { outer_this };
         let mut ids: Vec<usize> = Vec::new();
+        if uses_this && !arrow {
+            let x = self.add(Node::Ident(A_THIS));
+            ids.push(x);
+        }
         for &v in inner.as_slice() {
             let x = self.add(Node::Ident(v));
             ids.push(x);
@@ -830,7 +847,7 @@ impl Parser {
     fn is_target(&self, e: usize) -> bool {
         if e < self.nodes.len() {
             match self.nodes[e] {
-                Node::Ident(_) => true,
+                Node::Ident(a) => a != A_THIS,
                 Node::Member(_, _) => true,
                 Node::Index(_, _) => true,
                 _ => false,
@@ -1137,6 +1154,11 @@ impl Parser {
                 if k == KW_NULL {
                     self.bump();
                     return Ok(self.add(Node::Null));
+                }
+                if k == KW_THIS {
+                    self.bump();
+                    self.this_used = true;
+                    return Ok(self.add(Node::Ident(A_THIS)));
                 }
                 if k == KW_FUNCTION {
                     return self.function(d - 1, false);
