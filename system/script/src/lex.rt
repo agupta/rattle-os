@@ -1,0 +1,670 @@
+//! The lexer: source bytes to tokens. Total: every input gives tokens or a `SynErr`.
+
+use crate::*;
+
+/// Atoms every program has, at these indices (see `A_*`).
+const KNOWN: [&[u8]; 54] = [
+    b"", b"of", b"length", b"undefined", b"NaN", b"Math", b"JSON", b"Object", b"String", b"Number",
+    b"parseInt", b"Error", b"message", b"name", b"floor", b"ceil", b"abs", b"min", b"max", b"round",
+    b"stringify", b"keys", b"indexOf", b"slice", b"substring", b"split", b"join", b"push", b"pop",
+    b"map", b"filter", b"forEach", b"concat", b"toUpperCase", b"toLowerCase", b"trim", b"charAt",
+    b"charCodeAt", b"includes", b"TypeError", b"RangeError", b"ReferenceError", b"SyntaxError",
+    b"Array", b"isArray", b"true", b"false", b"null", b"object", b"number", b"string", b"boolean",
+    b"function", b"toString",
+];
+
+/// Byte i, 0 past the end.
+fn at(b: &[u8], i: usize) -> u8
+    ensures { (i < length b.now) ⊎ (result ≡ 0) }
+{
+    if i < b.len() { b[i] } else { 0 }
+}
+
+/// Byte-wise equality.
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The index of `s` in the atom table, added at the end if it is new.
+pub fn intern(atoms: &mut Vec<Vec<u8>>, s: &[u8]) -> usize
+    ensures { result < length atoms.new }
+    ensures { length atoms.old ≤ length atoms.new }
+{
+    let mut i = 0;
+    while i < atoms.len() {
+        if same(atoms[i].as_slice(), s) {
+            return i;
+        }
+        i += 1;
+    }
+    let mut v = Vec::new();
+    v.extend_from_bytes(s);
+    atoms.push(v);
+    atoms.len() - 1
+}
+
+/// A table with the known atoms.
+pub fn known_atoms() -> Vec<Vec<u8>> {
+    let mut atoms = Vec::new();
+    for &k in KNOWN.as_slice() {
+        let mut v = Vec::new();
+        v.extend_from_bytes(k);
+        atoms.push(v);
+    }
+    atoms
+}
+
+fn is_digit(c: u8) -> bool
+    ensures { result ≡ (leb 48 c && leb c 57) }
+{
+    48 <= c && c <= 57
+}
+
+fn is_ident_start(c: u8) -> bool {
+    (97 <= c && c <= 122) || (65 <= c && c <= 90) || c == 95 || c == 36 || c >= 128
+}
+
+fn is_ident(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c)
+}
+
+/// The value of a hex digit, 16 for any other byte.
+fn hex_value(c: u8) -> usize
+    ensures { result ≤ 16 }
+{
+    if 48 <= c && c <= 57 {
+        (c - 48) as usize
+    } else if 97 <= c && c <= 102 {
+        (c - 87) as usize
+    } else if 65 <= c && c <= 70 {
+        (c - 55) as usize
+    } else {
+        16
+    }
+}
+
+/// Whether byte c is of a kind: 0 name bytes, 1 decimal digits, 2 not a line break.
+fn wanted(c: u8, kind: usize) -> bool {
+    if kind == 0 { is_ident(c) } else if kind == 1 { is_digit(c) } else { c != 10 && c != 13 }
+}
+
+/// The first index from j at which the byte is not of the kind (or the end).
+fn scan(b: &[u8], j: usize, kind: usize) -> usize
+    requires { j ≤ length b.now }
+    ensures { (j ≤ result) × (result ≤ length b.now) }
+{
+    let mut k = j;
+    while k < b.len() && wanted(b[k], kind) {
+        k += 1;
+    }
+    k
+}
+
+/// The keyword code of a word, 0 if it is a name.
+fn keyword(w: &[u8]) -> usize {
+    if same(w, b"var") { KW_VAR }
+    else if same(w, b"let") { KW_LET }
+    else if same(w, b"const") { KW_CONST }
+    else if same(w, b"function") { KW_FUNCTION }
+    else if same(w, b"return") { KW_RETURN }
+    else if same(w, b"if") { KW_IF }
+    else if same(w, b"else") { KW_ELSE }
+    else if same(w, b"while") { KW_WHILE }
+    else if same(w, b"do") { KW_DO }
+    else if same(w, b"for") { KW_FOR }
+    else if same(w, b"break") { KW_BREAK }
+    else if same(w, b"continue") { KW_CONTINUE }
+    else if same(w, b"throw") { KW_THROW }
+    else if same(w, b"try") { KW_TRY }
+    else if same(w, b"catch") { KW_CATCH }
+    else if same(w, b"finally") { KW_FINALLY }
+    else if same(w, b"true") { KW_TRUE }
+    else if same(w, b"false") { KW_FALSE }
+    else if same(w, b"null") { KW_NULL }
+    else if same(w, b"typeof") { KW_TYPEOF }
+    else if same(w, b"new") { KW_NEW }
+    else if same(w, b"in") { KW_IN }
+    else if same(w, b"class") || same(w, b"switch") || same(w, b"case") || same(w, b"default")
+        || same(w, b"delete") || same(w, b"instanceof") || same(w, b"this") || same(w, b"void")
+        || same(w, b"with") || same(w, b"yield") || same(w, b"await") || same(w, b"super")
+        || same(w, b"import") || same(w, b"export") || same(w, b"extends") || same(w, b"enum")
+        || same(w, b"debugger")
+    {
+        KW_OTHER
+    } else {
+        0
+    }
+}
+
+/// Appends the UTF-8 encoding of a code point (at most 0x10FFFF).
+fn push_utf8(out: &mut Vec<u8>, c: usize) {
+    if c < 0x80 {
+        out.push((c % 256) as u8);
+    } else if c < 0x800 {
+        out.push((0xC0 + (c / 64) % 32) as u8);
+        out.push((0x80 + c % 64) as u8);
+    } else if c < 0x10000 {
+        out.push((0xE0 + (c / 4096) % 16) as u8);
+        out.push((0x80 + (c / 64) % 64) as u8);
+        out.push((0x80 + c % 64) as u8);
+    } else {
+        out.push((0xF0 + (c / 262144) % 8) as u8);
+        out.push((0x80 + (c / 4096) % 64) as u8);
+        out.push((0x80 + (c / 64) % 64) as u8);
+        out.push((0x80 + c % 64) as u8);
+    }
+}
+
+/// The value of n ≤ 6 hex digits at byte i, or None.
+fn hex_digits(b: &[u8], i: usize, n: usize) -> Option<usize>
+    requires { n ≤ 6 }
+    ensures { (v : ℕ) → result ≡ Some v → v < 16777216 }
+{
+    let mut v: usize = 0;
+    let mut k = 0;
+    while k < n {
+        let h = hex_value(at(b, i.wrapping_add(k)));
+        if h >= 16 || v >= 1048576 {
+            return None;
+        }
+        v = v * 16 + h;
+        k += 1;
+    }
+    Some(v)
+}
+
+/// The length of the run of hex digits at byte i, at most 7.
+fn hex_run(b: &[u8], i: usize) -> usize
+    ensures { result ≤ 7 }
+{
+    let mut n = 0;
+    while n < 7 && hex_value(at(b, i.wrapping_add(n))) < 16 {
+        n += 1;
+    }
+    n
+}
+
+/// The escape after a backslash (byte i is the one after the backslash): appends its bytes and
+/// returns the index after it, or None for a bad escape.
+fn escape(b: &[u8], i: usize, out: &mut Vec<u8>) -> Option<usize>
+    ensures { (k : ℕ) → result ≡ Some k → (i < k) × (k ≤ length b.now) }
+{
+    if i >= b.len() {
+        return None;
+    }
+    let c = b[i];
+    let n = b.len() - i;
+    if c == 110 { out.push(10); return Some(i + 1); }
+    if c == 116 { out.push(9); return Some(i + 1); }
+    if c == 114 { out.push(13); return Some(i + 1); }
+    if c == 98 { out.push(8); return Some(i + 1); }
+    if c == 102 { out.push(12); return Some(i + 1); }
+    if c == 118 { out.push(11); return Some(i + 1); }
+    if c == 48 && !is_digit(at(b, i + 1)) { out.push(0); return Some(i + 1); }
+    if c == 10 { return Some(i + 1); }
+    if c == 120 {
+        if n < 3 {
+            return None;
+        }
+        match hex_digits(b, i + 1, 2) {
+            Some(v) => { push_utf8(out, v); return Some(i + 3); }
+            None => return None,
+        }
+    }
+    if c == 117 {
+        if at(b, i + 1) == 123 {
+            // \u{X..}: one to six hex digits.
+            let r = hex_run(b, i + 2);
+            if r == 0 || r > 6 || n < r + 3 {
+                return None;
+            }
+            match hex_digits(b, i + 2, r) {
+                Some(v) => {
+                    if at(b, i + 2 + r) != 125 || v > 0x10FFFF {
+                        return None;
+                    }
+                    push_utf8(out, v);
+                    return Some(i + 3 + r);
+                }
+                None => return None,
+            }
+        }
+        if n < 5 {
+            return None;
+        }
+        match hex_digits(b, i + 1, 4) {
+            Some(v) => { push_utf8(out, v); return Some(i + 5); }
+            None => return None,
+        }
+    }
+    if is_digit(c) {
+        return None;
+    }
+    out.push(c);
+    Some(i + 1)
+}
+
+/// The text of a quoted string or a template piece from byte i (just after the opening quote,
+/// backquote or `}`), up to the closing byte `q` (a quote, or 96 for a template, which also stops
+/// at `${`): the text, the index after the end, and whether it stopped at `${`.
+fn quoted(b: &[u8], i: usize, q: u8) -> Option<(Vec<u8>, usize, bool)>
+    requires { i ≤ length b.now }
+    ensures { (r : _) → result ≡ Some r → (i < r.1) × (r.1 ≤ length b.now) }
+{
+    let mut out = Vec::new();
+    let mut j = i;
+    while j < b.len() {
+        let c = b[j];
+        if c == q {
+            return Some((out, j + 1, false));
+        }
+        if q == 96 && c == 36 && at(b, j + 1) == 123 {
+            return Some((out, j + 2, true));
+        }
+        if q != 96 && (c == 10 || c == 13) {
+            return None;
+        }
+        if c == 92 {
+            match escape(b, j + 1, &mut out) {
+                Some(k) => j = k,
+                None => return None,
+            }
+        } else if c == 13 && at(b, j + 1) == 10 {
+            out.push(10);
+            j += 2;
+        } else if c == 13 {
+            out.push(10);
+            j += 1;
+        } else {
+            out.push(c);
+            j += 1;
+        }
+    }
+    None
+}
+
+/// The largest number literal: 2^53 - 1.
+pub const MAX_SAFE: u64 = 9007199254740991;
+
+/// Digits from byte j in a base (2, 8, 10 or 16) added to m: the value, the index after them and
+/// their count; None once the value passes 2^53 - 1.
+fn digits(b: &[u8], j: usize, base: u64, m: u64) -> Option<(u64, usize, usize)>
+    requires { j ≤ length b.now } requires { base ≤ 16 } requires { m ≤ 9007199254740991 }
+    ensures { (r : _) → result ≡ Some r → (j ≤ r.1) × (r.1 ≤ length b.now) × (r.0 ≤ 9007199254740991) }
+{
+    let mut v = m;
+    let mut k = j;
+    let mut n: usize = 0;
+    while k < b.len() && (hex_value(b[k]) as u64) < base {
+        v = v * base + hex_value(b[k]) as u64;
+        if v > MAX_SAFE {
+            return None;
+        }
+        k += 1;
+        n = 1;
+    }
+    Some((v, k, n))
+}
+
+/// m times 10^z, or None past 2^53 - 1.
+fn scale_up(m: u64, z: usize) -> Option<u64>
+    requires { m ≤ 9007199254740991 }
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ 9007199254740991 }
+{
+    let mut v = m;
+    let mut k = z;
+    while k > 0 {
+        if v > MAX_SAFE / 10 {
+            return None;
+        }
+        v *= 10;
+        k -= 1;
+    }
+    Some(v)
+}
+
+/// The fraction digits from byte j, added to m: the value, the number of digits it took in (its
+/// power of ten), and the index after them. Trailing zeros are not taken in; None once the value
+/// passes 2^53 - 1.
+fn fraction(b: &[u8], j: usize, m: u64) -> Option<(u64, usize, usize)>
+    requires { j ≤ length b.now } requires { m ≤ 9007199254740991 }
+    ensures { (r : _) → result ≡ Some r → (j ≤ r.2) × (r.2 ≤ length b.now) × (r.0 ≤ 9007199254740991) × (r.1 ≤ length b.now) }
+{
+    let mut v = m;
+    let mut down: usize = 0;
+    let mut zeros: usize = 0;
+    let mut k = j;
+    while k < b.len() && is_digit(b[k]) {
+        let d = b[k] - 48;
+        if d == 0 {
+            zeros += 1;
+        } else {
+            match scale_up(v, zeros + 1) {
+                Some(w) => {
+                    if w > MAX_SAFE - (d as u64) {
+                        return None;
+                    }
+                    v = w + d as u64;
+                }
+                None => return None,
+            }
+            down = down + zeros + 1;
+            zeros = 0;
+        }
+        k += 1;
+    }
+    Some((v, down, k))
+}
+
+/// m divided by 10^down, if that is exact.
+fn scale_down(m: u64, down: usize) -> Option<u64>
+    requires { m ≤ 9007199254740991 }
+    ensures { (v : ℕ) → result ≡ Some v → v ≤ 9007199254740991 }
+{
+    let mut v = m;
+    let mut k = down;
+    while k > 0 {
+        if v % 10 != 0 {
+            return None;
+        }
+        v /= 10;
+        k -= 1;
+    }
+    Some(v)
+}
+
+/// A number literal from byte i: its value and the index after it. Only integers of magnitude at
+/// most 2^53 - 1 are accepted (`1.5e1` is 15); anything else is an error, never a rounded value.
+fn number(b: &[u8], i: usize) -> Result<(i64, usize), SynErr>
+    requires { i < length b.now }
+    ensures { (r : _) → result ≡ Ok r → (i < r.1) × (r.1 ≤ length b.now) }
+{
+    let bad = SynErr { at: i, what: E_NUMBER };
+    let k = at(b, i + 1);
+    if b[i] == 48 && (k == 120 || k == 88 || k == 111 || k == 79 || k == 98 || k == 66) {
+        let base: u64 = if k == 120 || k == 88 { 16 } else if k == 111 || k == 79 { 8 } else { 2 };
+        if b.len() - i < 2 {
+            return Err(bad);
+        }
+        return match digits(b, i + 2, base, 0) {
+            Some((v, j, n)) => {
+                if n == 0 || is_ident(at(b, j)) { Err(bad) } else { Ok((v as i64, j)) }
+            }
+            None => Err(bad),
+        };
+    }
+    let (m, j, _) = match digits(b, i, 10, 0) {
+        Some(x) => x,
+        None => return Err(bad),
+    };
+    let (m, down, j) = if at(b, j) == 46 {
+        match fraction(b, j + 1, m) {
+            Some(x) => x,
+            None => return Err(bad),
+        }
+    } else {
+        (m, 0, j)
+    };
+    if j <= i || (j == i + 1 && b[i] == 46) {
+        return Err(bad);
+    }
+    let (up, down, j) = if at(b, j) == 101 || at(b, j) == 69 {
+        let s = at(b, j + 1);
+        let start = if s == 43 || s == 45 { j + 2 } else { j + 1 };
+        if start > b.len() {
+            return Err(bad);
+        }
+        let end = scan(b, start, 1);
+        if end == start || end - start > 6 {
+            return Err(bad);
+        }
+        let e = match digits(b, start, 10, 0) {
+            Some((e, _, _)) => e as usize,
+            None => return Err(bad),
+        };
+        if s == 45 { (0, down.saturating_add(e), end) } else { (e, down, end) }
+    } else {
+        (0, down, j)
+    };
+    if is_ident(at(b, j)) {
+        return Err(bad);
+    }
+    let v = if up >= down {
+        scale_up(m, up - down)
+    } else {
+        scale_down(m, down - up)
+    };
+    match v {
+        Some(v) => Ok((v as i64, j)),
+        None => Err(bad),
+    }
+}
+
+/// The punctuator at byte i and its length, or (0, 0).
+fn punct(b: &[u8], i: usize) -> (usize, usize)
+    requires { i < length b.now }
+    ensures { result.1 ≤ 3 }
+{
+    let c = at(b, i);
+    let d = at(b, i + 1);
+    let e = at(b, i + 2);
+    if c == 123 { return (P_LBRACE, 1); }
+    if c == 125 { return (P_RBRACE, 1); }
+    if c == 40 { return (P_LPAREN, 1); }
+    if c == 41 { return (P_RPAREN, 1); }
+    if c == 91 { return (P_LBRACKET, 1); }
+    if c == 93 { return (P_RBRACKET, 1); }
+    if c == 59 { return (P_SEMI, 1); }
+    if c == 44 { return (P_COMMA, 1); }
+    if c == 46 { return (P_DOT, 1); }
+    if c == 58 { return (P_COLON, 1); }
+    if c == 63 {
+        if d == 63 { return (P_NULLISH, 2); }
+        return (P_QUESTION, 1);
+    }
+    if c == 61 {
+        if d == 61 && e == 61 { return (P_SEQ, 3); }
+        if d == 61 { return (P_EQ, 2); }
+        if d == 62 { return (P_ARROW, 2); }
+        return (P_ASSIGN, 1);
+    }
+    if c == 33 {
+        if d == 61 && e == 61 { return (P_SNE, 3); }
+        if d == 61 { return (P_NE, 2); }
+        return (P_NOT, 1);
+    }
+    if c == 60 {
+        if d == 61 { return (P_LE, 2); }
+        return (P_LT, 1);
+    }
+    if c == 62 {
+        if d == 61 { return (P_GE, 2); }
+        return (P_GT, 1);
+    }
+    if c == 43 {
+        if d == 43 { return (P_INC, 2); }
+        if d == 61 { return (P_ADD_ASSIGN, 2); }
+        return (P_ADD, 1);
+    }
+    if c == 45 {
+        if d == 45 { return (P_DEC, 2); }
+        if d == 61 { return (P_SUB_ASSIGN, 2); }
+        return (P_SUB, 1);
+    }
+    if c == 42 {
+        if d == 61 { return (P_MUL_ASSIGN, 2); }
+        if d == 42 { return (0, 0); }
+        return (P_MUL, 1);
+    }
+    if c == 47 {
+        if d == 61 { return (P_DIV_ASSIGN, 2); }
+        return (P_DIV, 1);
+    }
+    if c == 37 {
+        if d == 61 { return (P_MOD_ASSIGN, 2); }
+        return (P_MOD, 1);
+    }
+    if c == 38 && d == 38 && e != 61 { return (P_AND, 2); }
+    if c == 124 && d == 124 && e != 61 { return (P_OR, 2); }
+    (0, 0)
+}
+
+/// Skips white space and comments from byte i: the index after them and whether they held a line
+/// break, or None for an unclosed comment.
+fn space(b: &[u8], i: usize) -> Option<(usize, bool)>
+    requires { i ≤ length b.now }
+    ensures { (r : _) → result ≡ Some r → (i ≤ r.0) × (r.0 ≤ length b.now) }
+{
+    let mut j = i;
+    let mut nl = false;
+    while j < b.len() {
+        let c = b[j];
+        if c == 10 || c == 13 {
+            nl = true;
+            j += 1;
+        } else if c == 32 || c == 9 || c == 11 || c == 12 {
+            j += 1;
+        } else if c == 47 && at(b, j + 1) == 47 {
+            j = scan(b, j + 1, 2);
+        } else if c == 47 && at(b, j + 1) == 42 {
+            match comment_end(b, j + 2) {
+                Some((k, n)) => {
+                    j = k;
+                    if n {
+                        nl = true;
+                    }
+                }
+                None => return None,
+            }
+        } else if c == 0xC2 && at(b, j + 1) == 0xA0 {
+            j += 2;
+        } else {
+            return Some((j, nl));
+        }
+    }
+    Some((j, nl))
+}
+
+/// The index after the `*/` that closes a comment whose text starts at byte j, and whether the
+/// comment holds a line break; None if it is not closed.
+fn comment_end(b: &[u8], j: usize) -> Option<(usize, bool)>
+    ensures { (r : _) → result ≡ Some r → (j < r.0) × (r.0 ≤ length b.now) }
+{
+    let mut k = j;
+    let mut nl = false;
+    while k < b.len() {
+        if b[k] == 42 && at(b, k + 1) == 47 {
+            return Some((k + 2, nl));
+        }
+        if b[k] == 10 || b[k] == 13 {
+            nl = true;
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The tokens of a source, ending with `Eof`, or the first syntax error.
+pub fn lex(b: &[u8]) -> Result<Lexed, SynErr> {
+    let mut toks: Vec<Token> = Vec::new();
+    let mut atoms = known_atoms();
+    // For each open `${` of a template, the number of `{` opened inside it and not yet closed.
+    let mut braces: Vec<usize> = Vec::new();
+    let mut i = 0;
+    let mut fuel = b.len() + 1;
+    loop {
+        if fuel == 0 {
+            return Err(SynErr { at: i, what: E_LONG });
+        }
+        fuel -= 1;
+        let (j, nl) = match space(b, i) {
+            Some(x) => x,
+            None => return Err(SynErr { at: i, what: E_COMMENT }),
+        };
+        i = j;
+        if i >= b.len() {
+            if braces.len() != 0 {
+                return Err(SynErr { at: i, what: E_TEMPLATE });
+            }
+            toks.push(Token { tok: Tok::Eof, at: i, nl: true });
+            return Ok(Lexed { toks, atoms });
+        }
+        let c = b[i];
+        if is_ident_start(c) {
+            let j = scan(b, i, 0);
+            let w = &b[i..j];
+            let a = intern(&mut atoms, w);
+            let k = keyword(w);
+            let tok = if k == 0 { Tok::Name(a) } else { Tok::Kw(k, a) };
+            toks.push(Token { tok, at: i, nl });
+            if j <= i {
+                return Err(SynErr { at: i, what: E_CHAR });
+            }
+            i = j;
+        } else if is_digit(c) || (c == 46 && is_digit(at(b, i + 1))) {
+            match number(b, i) {
+                Ok((v, j)) => {
+                    toks.push(Token { tok: Tok::Num(v), at: i, nl });
+                    i = j;
+                }
+                Err(e) => return Err(e),
+            }
+        } else if c == 34 || c == 39 {
+            match quoted(b, i + 1, c) {
+                Some((s, j, _)) => {
+                    let a = intern(&mut atoms, s.as_slice());
+                    toks.push(Token { tok: Tok::Str(a), at: i, nl });
+                    i = j;
+                }
+                None => return Err(SynErr { at: i, what: E_STRING }),
+            }
+        } else if c == 96 || (c == 125 && braces.len() != 0 && braces[braces.len() - 1] == 0) {
+            if c == 125 {
+                braces.pop();
+            }
+            match quoted(b, i + 1, 96) {
+                Some((s, j, more)) => {
+                    let a = intern(&mut atoms, s.as_slice());
+                    toks.push(Token { tok: Tok::Tpl(a, !more), at: i, nl });
+                    if more {
+                        braces.push(0);
+                    }
+                    i = j;
+                }
+                None => return Err(SynErr { at: i, what: E_TEMPLATE }),
+            }
+        } else {
+            let (p, n) = punct(b, i);
+            if p == 0 || n == 0 {
+                return Err(SynErr { at: i, what: E_CHAR });
+            }
+            let k = braces.len();
+            if k != 0 {
+                if p == P_LBRACE {
+                    let top = braces[k - 1];
+                    braces[k - 1] = top.saturating_add(1);
+                } else if p == P_RBRACE {
+                    let top = braces[k - 1];
+                    braces[k - 1] = top.saturating_sub(1);
+                }
+            }
+            toks.push(Token { tok: Tok::Punct(p), at: i, nl });
+            if b.len() - i < n {
+                return Err(SynErr { at: i, what: E_CHAR });
+            }
+            i += n;
+        }
+    }
+}

@@ -1,0 +1,1262 @@
+//! The parser: tokens to a syntax tree (an arena of `Node`s). Recursive descent in which every
+//! recursive call takes a depth budget one smaller than its caller's, so the machine stack holds
+//! at most `PARSE_DEPTH` parser frames; deeper input is the error `E_DEEP`. Every loop also
+//! spends one unit of a fuel that no call increases, so the parser ends on every input.
+
+use crate::*;
+use crate::lex::{intern, lex};
+use std::mem;
+
+/// The depth budget: nested parser calls (a parenthesis costs about eight).
+pub const PARSE_DEPTH: usize = 1600;
+
+#[derive(Drop)]
+pub struct Parser {
+    toks: Vec<Token>,
+    pos: usize,
+    fuel: usize,
+    nodes: Vec<Node>,
+    lists: Vec<usize>,
+    atoms: Vec<Vec<u8>>,
+    vars: Vec<usize>,
+}
+
+/// The program of a source, or its first syntax error.
+pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
+    let lexed = match lex(src) {
+        Ok(l) => l,
+        Err(e) => return Err(e),
+    };
+    let Lexed { toks, atoms } = lexed;
+    let fuel = toks.len().saturating_mul(4).saturating_add(64);
+    let mut nodes = Vec::new();
+    nodes.push(Node::Nothing);
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new() };
+    let body = match p.stmts(PARSE_DEPTH, true) {
+        Ok(b) => b,
+        Err(e) => return Err(e),
+    };
+    let vars = mem::replace(&mut p.vars, Vec::new());
+    let vl = p.add_list(vars.as_slice());
+    let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _ } = p;
+    Ok(Program { nodes, lists, atoms, root })
+}
+
+fn unexpected(at: usize) -> SynErr {
+    SynErr { at, what: E_UNEXPECTED }
+}
+
+fn is_punct(t: Tok, p: usize) -> bool {
+    match t {
+        Tok::Punct(q) => q == p,
+        _ => false,
+    }
+}
+
+fn is_kw(t: Tok, k: usize) -> bool {
+    match t {
+        Tok::Kw(q, _) => q == k,
+        _ => false,
+    }
+}
+
+/// The precedence of a binary operator token (higher binds tighter), 0 if it is none, and the
+/// operator code of `Node::Bin` or `Node::Logic`.
+fn binary_op(t: Tok) -> (usize, usize)
+    ensures { result.0 ≤ 11 }
+{
+    match t {
+        Tok::Punct(p) => {
+            if p == P_OR || p == P_NULLISH { (2, p) }
+            else if p == P_AND { (3, p) }
+            else if p == P_EQ || p == P_NE || p == P_SEQ || p == P_SNE { (7, p) }
+            else if p == P_LT || p == P_GT || p == P_LE || p == P_GE { (8, p) }
+            else if p == P_ADD || p == P_SUB { (10, p) }
+            else if p == P_MUL || p == P_DIV || p == P_MOD { (11, p) }
+            else { (0, 0) }
+        }
+        Tok::Kw(k, _) => if k == KW_IN { (8, OP_IN) } else { (0, 0) },
+        _ => (0, 0),
+    }
+}
+
+fn is_assign_op(p: usize) -> bool {
+    p == P_ASSIGN || p == P_ADD_ASSIGN || p == P_SUB_ASSIGN || p == P_MUL_ASSIGN || p == P_DIV_ASSIGN
+        || p == P_MOD_ASSIGN
+}
+
+/// The decimal digits of n.
+pub fn decimal(n: u64) -> Vec<u8> {
+    let mut rev = Vec::new();
+    rev.push((48 + n % 10) as u8);
+    let mut v = n / 10;
+    while v > 0 {
+        rev.push((48 + v % 10) as u8);
+        v /= 10;
+    }
+    let mut out = Vec::new();
+    let mut i = rev.len();
+    while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    out
+}
+
+impl Parser {
+    fn token(&self) -> Token {
+        if self.pos < self.toks.len() {
+            self.toks[self.pos]
+        } else {
+            Token { tok: Tok::Eof, at: 0, nl: true }
+        }
+    }
+
+    fn peek(&self) -> Tok {
+        self.token().tok
+    }
+
+    /// The token k places ahead.
+    fn look(&self, k: usize) -> Tok {
+        let i = self.pos.saturating_add(k);
+        if i < self.toks.len() { self.toks[i].tok } else { Tok::Eof }
+    }
+
+    fn at(&self) -> usize {
+        self.token().at
+    }
+
+    fn bump(&mut self)
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+    }
+
+    /// Spends one unit of fuel; false if none is left.
+    fn tick(&mut self) -> bool
+        ensures { (result ≡ true → self.new.fuel < self.old.fuel) × (self.new.fuel ≤ self.old.fuel) }
+    {
+        if self.fuel == 0 {
+            return false;
+        }
+        self.fuel -= 1;
+        true
+    }
+
+    fn add(&mut self, n: Node) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        self.nodes.push(n);
+        self.nodes.len() - 1
+    }
+
+    fn add_list(&mut self, items: &[usize]) -> (usize, usize)
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let start = self.lists.len();
+        self.lists.extend_from_slice(items);
+        (start, items.len())
+    }
+
+    fn intern(&mut self, s: &[u8]) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        intern(&mut self.atoms, s)
+    }
+
+    /// Consumes punctuator p or fails.
+    fn expect(&mut self, p: usize) -> Result<(), SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if is_punct(self.peek(), p) {
+            self.bump();
+            Ok(())
+        } else {
+            Err(unexpected(self.at()))
+        }
+    }
+
+    /// Consumes punctuator p if it is next.
+    fn eat(&mut self, p: usize) -> bool
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if is_punct(self.peek(), p) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The end of a statement: `;`, or (automatic semicolon insertion) before `}`, at the end, or
+    /// before a token on a new line.
+    fn semi(&mut self) -> Result<(), SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let t = self.token();
+        if is_punct(t.tok, P_SEMI) {
+            self.bump();
+            return Ok(());
+        }
+        if is_punct(t.tok, P_RBRACE) || t.nl {
+            return Ok(());
+        }
+        match t.tok {
+            Tok::Eof => Ok(()),
+            _ => Err(SynErr { at: t.at, what: E_SEMI }),
+        }
+    }
+
+    /// A name: its atom.
+    fn name(&mut self) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        match self.peek() {
+            Tok::Name(a) => {
+                self.bump();
+                Ok(a)
+            }
+            _ => Err(unexpected(self.at())),
+        }
+    }
+
+    /// A property name after `.` or in an object literal: a name or a keyword's spelling.
+    fn prop_name(&mut self) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        match self.peek() {
+            Tok::Name(a) => {
+                self.bump();
+                Ok(a)
+            }
+            Tok::Kw(_, a) => {
+                self.bump();
+                Ok(a)
+            }
+            _ => Err(unexpected(self.at())),
+        }
+    }
+
+    // ---- Statements
+
+    /// Statements up to `}` (not consumed), or to the end of the input if `top`.
+    fn stmts(&mut self, d: usize, top: bool) -> Result<(usize, usize), SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut items: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let t = self.peek();
+            let end = match t {
+                Tok::Eof => {
+                    if !top {
+                        return Err(unexpected(self.at()));
+                    }
+                    true
+                }
+                Tok::Punct(p) => p == P_RBRACE && !top,
+                _ => false,
+            };
+            if end {
+                return Ok(self.add_list(items.as_slice()));
+            }
+            match self.stmt(d - 1) {
+                Ok(s) => items.push(s),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// `{ statements }`.
+    fn block(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        match self.expect(P_LBRACE) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let l = match self.stmts(d - 1, false) {
+            Ok(l) => l,
+            Err(e) => return Err(e),
+        };
+        match self.expect(P_RBRACE) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(self.add(Node::Block(l.0, l.1)))
+    }
+
+    fn stmt(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        match self.peek() {
+            Tok::Punct(p) => {
+                if p == P_LBRACE {
+                    return self.block(d - 1);
+                }
+                if p == P_SEMI {
+                    self.bump();
+                    return Ok(self.add(Node::Empty));
+                }
+            }
+            Tok::Kw(k, _) => {
+                if k == KW_VAR || k == KW_LET || k == KW_CONST {
+                    self.bump();
+                    let s = match self.decl(k, d - 1) {
+                        Ok(s) => s,
+                        Err(e) => return Err(e),
+                    };
+                    return match self.semi() {
+                        Ok(()) => Ok(s),
+                        Err(e) => Err(e),
+                    };
+                }
+                if k == KW_FUNCTION {
+                    let f = match self.function(d - 1, true) {
+                        Ok(f) => f,
+                        Err(e) => return Err(e),
+                    };
+                    return Ok(self.add(Node::FunDecl(f)));
+                }
+                if k == KW_IF {
+                    return self.if_stmt(d - 1);
+                }
+                if k == KW_WHILE {
+                    self.bump();
+                    let c = match self.paren(d - 1) {
+                        Ok(c) => c,
+                        Err(e) => return Err(e),
+                    };
+                    let b = match self.stmt(d - 1) {
+                        Ok(b) => b,
+                        Err(e) => return Err(e),
+                    };
+                    return Ok(self.add(Node::While(c, b)));
+                }
+                if k == KW_DO {
+                    self.bump();
+                    let b = match self.stmt(d - 1) {
+                        Ok(b) => b,
+                        Err(e) => return Err(e),
+                    };
+                    if !is_kw(self.peek(), KW_WHILE) {
+                        return Err(unexpected(self.at()));
+                    }
+                    self.bump();
+                    let c = match self.paren(d - 1) {
+                        Ok(c) => c,
+                        Err(e) => return Err(e),
+                    };
+                    // `do ... while (c)` may end without a semicolon.
+                    self.eat(P_SEMI);
+                    return Ok(self.add(Node::DoWhile(b, c)));
+                }
+                if k == KW_FOR {
+                    return self.for_stmt(d - 1);
+                }
+                if k == KW_RETURN || k == KW_THROW {
+                    self.bump();
+                    let t = self.token();
+                    let none = t.nl || is_punct(t.tok, P_SEMI) || is_punct(t.tok, P_RBRACE)
+                        || match t.tok { Tok::Eof => true, _ => false };
+                    if none && k == KW_THROW {
+                        return Err(unexpected(t.at));
+                    }
+                    let e = if none {
+                        0
+                    } else {
+                        match self.expr(d - 1) {
+                            Ok(e) => e,
+                            Err(e) => return Err(e),
+                        }
+                    };
+                    return match self.semi() {
+                        Ok(()) => Ok(self.add(if k == KW_RETURN { Node::Return(e) } else { Node::Throw(e) })),
+                        Err(e) => Err(e),
+                    };
+                }
+                if k == KW_BREAK || k == KW_CONTINUE {
+                    self.bump();
+                    return match self.semi() {
+                        Ok(()) => Ok(self.add(if k == KW_BREAK { Node::Break } else { Node::Continue })),
+                        Err(e) => Err(e),
+                    };
+                }
+                if k == KW_TRY {
+                    return self.try_stmt(d - 1);
+                }
+                if k == KW_OTHER || k == KW_ELSE || k == KW_CATCH || k == KW_FINALLY {
+                    return Err(SynErr { at, what: if k == KW_OTHER { E_UNSUPPORTED } else { E_UNEXPECTED } });
+                }
+            }
+            _ => {}
+        }
+        let e = match self.expr(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match self.semi() {
+            Ok(()) => Ok(self.add(Node::Expr(e))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `( expression )`.
+    fn paren(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        match self.expect(P_LPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let e = match self.expr(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match self.expect(P_RPAREN) {
+            Ok(()) => Ok(e),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The declarators after `var`, `let` or `const` (already consumed).
+    fn decl(&mut self, kind: usize, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut items: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let at = self.at();
+            let n = match self.name() {
+                Ok(n) => n,
+                Err(e) => return Err(e),
+            };
+            let init = if self.eat(P_ASSIGN) {
+                match self.assign(d - 1) {
+                    Ok(e) => e,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                if kind == KW_CONST {
+                    return Err(unexpected(at));
+                }
+                0
+            };
+            if kind == KW_VAR {
+                self.vars.push(n);
+            }
+            let x = self.add(Node::Declarator(n, init));
+            items.push(x);
+            if !self.eat(P_COMMA) {
+                let l = self.add_list(items.as_slice());
+                return Ok(self.add(Node::Decl(kind, l.0, l.1)));
+            }
+        }
+    }
+
+    fn if_stmt(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let c = match self.paren(d - 1) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        let a = match self.stmt(d - 1) {
+            Ok(a) => a,
+            Err(e) => return Err(e),
+        };
+        let b = if is_kw(self.peek(), KW_ELSE) {
+            self.bump();
+            match self.stmt(d - 1) {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            }
+        } else {
+            0
+        };
+        Ok(self.add(Node::If(c, a, b)))
+    }
+
+    fn for_stmt(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        match self.expect(P_LPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let t = self.peek();
+        let kind = match t {
+            Tok::Kw(k, _) => if k == KW_VAR || k == KW_LET || k == KW_CONST { k } else { 0 },
+            _ => 0,
+        };
+        let skip = if kind == 0 { 0 } else { 1 };
+        let of = match (self.look(skip), self.look(skip + 1)) {
+            (Tok::Name(_), Tok::Name(a)) => a == 1,
+            _ => false,
+        };
+        if of {
+            if kind != 0 {
+                self.bump();
+            }
+            let name = match self.peek() {
+                Tok::Name(a) => a,
+                _ => return Err(unexpected(self.at())),
+            };
+            if kind == KW_VAR {
+                self.vars.push(name);
+            }
+            self.bump();
+            let e = match self.assign(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            };
+            match self.expect(P_RPAREN) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let b = match self.stmt(d - 1) {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            };
+            return Ok(self.add(Node::ForOf(kind, name, e, b)));
+        }
+        let init = if is_punct(t, P_SEMI) {
+            0
+        } else if kind != 0 {
+            self.bump();
+            match self.decl(kind, d - 1) {
+                Ok(s) => s,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.expr(d - 1) {
+                Ok(e) => self.add(Node::Expr(e)),
+                Err(e) => return Err(e),
+            }
+        };
+        match self.expect(P_SEMI) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let test = if is_punct(self.peek(), P_SEMI) {
+            0
+        } else {
+            match self.expr(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            }
+        };
+        match self.expect(P_SEMI) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let update = if is_punct(self.peek(), P_RPAREN) {
+            0
+        } else {
+            match self.expr(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            }
+        };
+        match self.expect(P_RPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let b = match self.stmt(d - 1) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        Ok(self.add(Node::For(init, test, update, b)))
+    }
+
+    fn try_stmt(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        self.bump();
+        let b = match self.block(d - 1) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        let mut param = 0;
+        let mut handler = 0;
+        if is_kw(self.peek(), KW_CATCH) {
+            self.bump();
+            if self.eat(P_LPAREN) {
+                param = match self.name() {
+                    Ok(n) => n,
+                    Err(e) => return Err(e),
+                };
+                match self.expect(P_RPAREN) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            handler = match self.block(d - 1) {
+                Ok(h) => h,
+                Err(e) => return Err(e),
+            };
+        }
+        let mut fin = 0;
+        if is_kw(self.peek(), KW_FINALLY) {
+            self.bump();
+            fin = match self.block(d - 1) {
+                Ok(f) => f,
+                Err(e) => return Err(e),
+            };
+        }
+        if handler == 0 && fin == 0 {
+            return Err(unexpected(at));
+        }
+        Ok(self.add(Node::Try(b, param, handler, fin)))
+    }
+
+    // ---- Functions
+
+    /// `function [name] (params) { body }`; the name is required for a declaration.
+    fn function(&mut self, d: usize, decl: bool) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let name = match self.peek() {
+            Tok::Name(a) => {
+                self.bump();
+                a
+            }
+            _ => {
+                if decl {
+                    return Err(unexpected(self.at()));
+                }
+                0
+            }
+        };
+        self.function_rest(name, d - 1)
+    }
+
+    /// `(params) { body }` of a function or method named `name`.
+    fn function_rest(&mut self, name: usize, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let params = match self.params() {
+            Ok(p) => p,
+            Err(e) => return Err(e),
+        };
+        self.body(name, params, false, d - 1)
+    }
+
+    /// `( name, ... )`: the list of `Ident` nodes.
+    fn params(&mut self) -> Result<(usize, usize), SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        match self.expect(P_LPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let mut items: Vec<usize> = Vec::new();
+        if self.eat(P_RPAREN) {
+            return Ok(self.add_list(items.as_slice()));
+        }
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let n = match self.name() {
+                Ok(n) => n,
+                Err(e) => return Err(e),
+            };
+            let x = self.add(Node::Ident(n));
+            items.push(x);
+            if self.eat(P_RPAREN) {
+                return Ok(self.add_list(items.as_slice()));
+            }
+            match self.expect(P_COMMA) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// A function body `{ ... }` (or, for an arrow, an expression), with its own `var` names.
+    fn body(&mut self, name: usize, params: (usize, usize), arrow: bool, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let outer = mem::replace(&mut self.vars, Vec::new());
+        let body = if arrow && !is_punct(self.peek(), P_LBRACE) {
+            match self.assign(d - 1) {
+                Ok(e) => {
+                    let r = self.add(Node::Return(e));
+                    let one = [r];
+                    self.add_list(one.as_slice())
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.expect(P_LBRACE) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let l = match self.stmts(d - 1, false) {
+                Ok(l) => l,
+                Err(e) => return Err(e),
+            };
+            match self.expect(P_RBRACE) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            l
+        };
+        let inner = mem::replace(&mut self.vars, outer);
+        let mut ids: Vec<usize> = Vec::new();
+        for &v in inner.as_slice() {
+            let x = self.add(Node::Ident(v));
+            ids.push(x);
+        }
+        let vl = self.add_list(ids.as_slice());
+        Ok(self.add(Node::Func(name, params.0, params.1, body.0, body.1, vl.0, vl.1, arrow)))
+    }
+
+    /// Whether the `(` here opens the parameters of an arrow function: its `)` is followed by `=>`.
+    fn arrow_ahead(&self) -> bool {
+        let mut depth: usize = 0;
+        let mut i = self.pos;
+        while i < self.toks.len() {
+            let t = self.toks[i].tok;
+            if is_punct(t, P_LPAREN) {
+                depth += 1;
+            } else if is_punct(t, P_RPAREN) {
+                if depth <= 1 {
+                    let j = i + 1;
+                    return j < self.toks.len() && is_punct(self.toks[j].tok, P_ARROW);
+                }
+                depth -= 1;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    // ---- Expressions
+
+    /// Expressions separated by commas.
+    fn expr(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut e = match self.assign(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            if !self.eat(P_COMMA) {
+                return Ok(e);
+            }
+            let r = match self.assign(d - 1) {
+                Ok(r) => r,
+                Err(e) => return Err(e),
+            };
+            e = self.add(Node::Comma(e, r));
+        }
+    }
+
+    fn is_target(&self, e: usize) -> bool {
+        if e < self.nodes.len() {
+            match self.nodes[e] {
+                Node::Ident(_) => true,
+                Node::Member(_, _) => true,
+                Node::Index(_, _) => true,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// An assignment, an arrow function or a conditional expression.
+    fn assign(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        match (self.look(0), self.look(1)) {
+            (Tok::Name(a), Tok::Punct(p)) => {
+                if p == P_ARROW {
+                    self.bump();
+                    self.bump();
+                    let x = self.add(Node::Ident(a));
+                    let one = [x];
+                    let params = self.add_list(one.as_slice());
+                    return self.body(0, params, true, d - 1);
+                }
+            }
+            (Tok::Punct(p), _) => {
+                if p == P_LPAREN && self.arrow_ahead() {
+                    let params = match self.params() {
+                        Ok(p) => p,
+                        Err(e) => return Err(e),
+                    };
+                    match self.expect(P_ARROW) {
+                        Ok(()) => {}
+                        Err(e) => return Err(e),
+                    }
+                    return self.body(0, params, true, d - 1);
+                }
+            }
+            _ => {}
+        }
+        let at = self.at();
+        let c = match self.cond(d - 1) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        match self.peek() {
+            Tok::Punct(p) => {
+                if is_assign_op(p) {
+                    if !self.is_target(c) {
+                        return Err(SynErr { at, what: E_TARGET });
+                    }
+                    self.bump();
+                    let v = match self.assign(d - 1) {
+                        Ok(v) => v,
+                        Err(e) => return Err(e),
+                    };
+                    return Ok(self.add(Node::Assign(p, c, v)));
+                }
+                Ok(c)
+            }
+            _ => Ok(c),
+        }
+    }
+
+    /// `a ? b : c`, or a binary expression.
+    fn cond(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let c = match self.binary(1, d - 1) {
+            Ok(c) => c,
+            Err(e) => return Err(e),
+        };
+        if !self.eat(P_QUESTION) {
+            return Ok(c);
+        }
+        let a = match self.assign(d - 1) {
+            Ok(a) => a,
+            Err(e) => return Err(e),
+        };
+        match self.expect(P_COLON) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let b = match self.assign(d - 1) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        Ok(self.add(Node::Cond(c, a, b)))
+    }
+
+    /// Binary operators of precedence at least `min`, left to right.
+    fn binary(&mut self, min: usize, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut e = match self.unary(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let (prec, op) = binary_op(self.peek());
+            if prec == 0 || prec < min {
+                return Ok(e);
+            }
+            self.bump();
+            let r = match self.binary(prec + 1, d - 1) {
+                Ok(r) => r,
+                Err(e) => return Err(e),
+            };
+            e = if op == P_AND || op == P_OR || op == P_NULLISH {
+                self.add(Node::Logic(op, e, r))
+            } else {
+                self.add(Node::Bin(op, e, r))
+            };
+        }
+    }
+
+    fn unary(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        let t = self.peek();
+        let op = match t {
+            Tok::Punct(p) => if p == P_NOT || p == P_SUB || p == P_ADD || p == P_INC || p == P_DEC { p } else { 0 },
+            Tok::Kw(k, _) => if k == KW_TYPEOF { KW_TYPEOF + 100 } else { 0 },
+            _ => 0,
+        };
+        if op == 0 {
+            return self.postfix(d - 1);
+        }
+        self.bump();
+        let e = match self.unary(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        if op == P_INC || op == P_DEC {
+            if !self.is_target(e) {
+                return Err(SynErr { at, what: E_TARGET });
+            }
+            return Ok(self.add(Node::Update(op, true, e)));
+        }
+        Ok(self.add(Node::Unary(op, e)))
+    }
+
+    fn postfix(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        let e = match self.call(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        let t = self.token();
+        if !t.nl && (is_punct(t.tok, P_INC) || is_punct(t.tok, P_DEC)) {
+            if !self.is_target(e) {
+                return Err(SynErr { at, what: E_TARGET });
+            }
+            self.bump();
+            let op = if is_punct(t.tok, P_INC) { P_INC } else { P_DEC };
+            return Ok(self.add(Node::Update(op, false, e)));
+        }
+        Ok(e)
+    }
+
+    /// Arguments `( a, ... )`.
+    fn args(&mut self, d: usize) -> Result<(usize, usize), SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        match self.expect(P_LPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let mut items: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            if self.eat(P_RPAREN) {
+                return Ok(self.add_list(items.as_slice()));
+            }
+            let a = match self.assign(d - 1) {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            };
+            items.push(a);
+            if !is_punct(self.peek(), P_RPAREN) {
+                match self.expect(P_COMMA) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    /// A primary expression or `new`, then member accesses, indexing and calls.
+    fn call(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut e = if is_kw(self.peek(), KW_NEW) {
+            self.bump();
+            let n = match self.name() {
+                Ok(n) => n,
+                Err(e) => return Err(e),
+            };
+            let c = self.add(Node::Ident(n));
+            let a = if is_punct(self.peek(), P_LPAREN) {
+                match self.args(d - 1) {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                (0, 0)
+            };
+            self.add(Node::New(c, a.0, a.1))
+        } else {
+            match self.primary(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            }
+        };
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let t = self.peek();
+            if is_punct(t, P_DOT) {
+                self.bump();
+                let n = match self.prop_name() {
+                    Ok(n) => n,
+                    Err(e) => return Err(e),
+                };
+                e = self.add(Node::Member(e, n));
+            } else if is_punct(t, P_LBRACKET) {
+                self.bump();
+                let i = match self.expr(d - 1) {
+                    Ok(i) => i,
+                    Err(e) => return Err(e),
+                };
+                match self.expect(P_RBRACKET) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+                e = self.add(Node::Index(e, i));
+            } else if is_punct(t, P_LPAREN) {
+                let a = match self.args(d - 1) {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                };
+                e = self.add(Node::Call(e, a.0, a.1));
+            } else {
+                return Ok(e);
+            }
+        }
+    }
+
+    fn primary(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        match self.peek() {
+            Tok::Num(v) => {
+                self.bump();
+                Ok(self.add(Node::Num(v)))
+            }
+            Tok::Str(a) => {
+                self.bump();
+                Ok(self.add(Node::Str(a)))
+            }
+            Tok::Name(a) => {
+                self.bump();
+                Ok(self.add(Node::Ident(a)))
+            }
+            Tok::Tpl(_, _) => self.template(d - 1),
+            Tok::Kw(k, _) => {
+                if k == KW_TRUE || k == KW_FALSE {
+                    self.bump();
+                    return Ok(self.add(Node::Bool(k == KW_TRUE)));
+                }
+                if k == KW_NULL {
+                    self.bump();
+                    return Ok(self.add(Node::Null));
+                }
+                if k == KW_FUNCTION {
+                    return self.function(d - 1, false);
+                }
+                Err(SynErr { at, what: if k == KW_OTHER { E_UNSUPPORTED } else { E_UNEXPECTED } })
+            }
+            Tok::Punct(p) => {
+                if p == P_LPAREN {
+                    return self.paren(d - 1);
+                }
+                if p == P_LBRACKET {
+                    return self.array(d - 1);
+                }
+                if p == P_LBRACE {
+                    return self.object(d - 1);
+                }
+                Err(unexpected(at))
+            }
+            Tok::Eof => Err(unexpected(at)),
+        }
+    }
+
+    fn template(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut items: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let (a, last) = match self.peek() {
+                Tok::Tpl(a, last) => (a, last),
+                _ => return Err(unexpected(self.at())),
+            };
+            self.bump();
+            let s = self.add(Node::Str(a));
+            items.push(s);
+            if last {
+                let l = self.add_list(items.as_slice());
+                return Ok(self.add(Node::Tpl(l.0, l.1)));
+            }
+            let e = match self.expr(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            };
+            items.push(e);
+        }
+    }
+
+    fn array(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let mut items: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            if self.eat(P_RBRACKET) {
+                let l = self.add_list(items.as_slice());
+                return Ok(self.add(Node::Arr(l.0, l.1)));
+            }
+            let a = match self.assign(d - 1) {
+                Ok(a) => a,
+                Err(e) => return Err(e),
+            };
+            items.push(a);
+            if !is_punct(self.peek(), P_RBRACKET) {
+                match self.expect(P_COMMA) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+
+    fn object(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        self.bump();
+        let mut items: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            if self.eat(P_RBRACE) {
+                let l = self.add_list(items.as_slice());
+                return Ok(self.add(Node::Obj(l.0, l.1)));
+            }
+            let t = self.peek();
+            let key = match t {
+                Tok::Str(a) => {
+                    self.bump();
+                    a
+                }
+                Tok::Num(v) => {
+                    self.bump();
+                    let text = decimal(if v < 0 { 0 } else { v as u64 });
+                    self.intern(text.as_slice())
+                }
+                _ => match self.prop_name() {
+                    Ok(a) => a,
+                    Err(e) => return Err(e),
+                },
+            };
+            let shorthand = match t {
+                Tok::Name(_) => true,
+                _ => false,
+            };
+            let v = if self.eat(P_COLON) {
+                match self.assign(d - 1) {
+                    Ok(v) => v,
+                    Err(e) => return Err(e),
+                }
+            } else if is_punct(self.peek(), P_LPAREN) {
+                match self.function_rest(key, d - 1) {
+                    Ok(f) => f,
+                    Err(e) => return Err(e),
+                }
+            } else if shorthand {
+                self.add(Node::Ident(key))
+            } else {
+                return Err(unexpected(self.at()));
+            };
+            let x = self.add(Node::Prop(key, v));
+            items.push(x);
+            if !is_punct(self.peek(), P_RBRACE) {
+                match self.expect(P_COMMA) {
+                    Ok(()) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}

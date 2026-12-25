@@ -1,0 +1,210 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A small script engine: the core of ECMAScript that page scripts use, run with hard bounds.
+//! See README.md for the language, the number model and what is proved.
+
+mod lex;
+mod parse;
+#[cfg(test)]
+mod tests;
+
+pub use lex::lex;
+pub use parse::parse;
+
+// ---- Tokens
+
+/// What a token is. Atoms are indices into the program's atom table (names and string texts).
+#[derive(Clone, Copy)]
+pub enum Tok {
+    Eof,
+    /// A number literal: always an integer of magnitude at most 2^53 - 1 (see README).
+    Num(i64),
+    /// A string literal: the atom of its text, escapes decoded.
+    Str(usize),
+    /// A name that is no keyword.
+    Name(usize),
+    /// A keyword (`KW_*`) and the atom of its spelling.
+    Kw(usize, usize),
+    /// A punctuator (`P_*`).
+    Punct(usize),
+    /// A piece of a template literal: the atom of its text, and whether it ends the template
+    /// (otherwise an expression and another piece follow).
+    Tpl(usize, bool),
+}
+
+/// A token, the byte offset where it starts, and whether a line break comes before it.
+#[derive(Clone, Copy)]
+pub struct Token {
+    pub tok: Tok,
+    pub at: usize,
+    pub nl: bool,
+}
+
+/// A syntax error: the byte offset and what is wrong (`E_*`).
+#[derive(Clone, Copy)]
+pub struct SynErr {
+    pub at: usize,
+    pub what: usize,
+}
+
+/// The tokens of a source and the atoms they name.
+#[derive(Drop)]
+pub struct Lexed {
+    pub toks: Vec<Token>,
+    pub atoms: Vec<Vec<u8>>,
+}
+
+pub const E_CHAR: usize = 1;
+pub const E_STRING: usize = 2;
+pub const E_NUMBER: usize = 3;
+pub const E_COMMENT: usize = 4;
+pub const E_TEMPLATE: usize = 5;
+pub const E_ESCAPE: usize = 6;
+pub const E_UNEXPECTED: usize = 7;
+pub const E_SEMI: usize = 8;
+pub const E_DEEP: usize = 9;
+pub const E_TARGET: usize = 10;
+pub const E_UNSUPPORTED: usize = 11;
+pub const E_LONG: usize = 12;
+
+// Keywords. `KW_OTHER` is a reserved word this engine does not support.
+pub const KW_VAR: usize = 1;
+pub const KW_LET: usize = 2;
+pub const KW_CONST: usize = 3;
+pub const KW_FUNCTION: usize = 4;
+pub const KW_RETURN: usize = 5;
+pub const KW_IF: usize = 6;
+pub const KW_ELSE: usize = 7;
+pub const KW_WHILE: usize = 8;
+pub const KW_DO: usize = 9;
+pub const KW_FOR: usize = 10;
+pub const KW_BREAK: usize = 11;
+pub const KW_CONTINUE: usize = 12;
+pub const KW_THROW: usize = 13;
+pub const KW_TRY: usize = 14;
+pub const KW_CATCH: usize = 15;
+pub const KW_FINALLY: usize = 16;
+pub const KW_TRUE: usize = 17;
+pub const KW_FALSE: usize = 18;
+pub const KW_NULL: usize = 19;
+pub const KW_TYPEOF: usize = 20;
+pub const KW_NEW: usize = 21;
+pub const KW_IN: usize = 22;
+pub const KW_OTHER: usize = 23;
+
+// Punctuators.
+pub const P_LBRACE: usize = 1;
+pub const P_RBRACE: usize = 2;
+pub const P_LPAREN: usize = 3;
+pub const P_RPAREN: usize = 4;
+pub const P_LBRACKET: usize = 5;
+pub const P_RBRACKET: usize = 6;
+pub const P_SEMI: usize = 7;
+pub const P_COMMA: usize = 8;
+pub const P_DOT: usize = 9;
+pub const P_QUESTION: usize = 10;
+pub const P_COLON: usize = 11;
+pub const P_ARROW: usize = 12;
+pub const P_ASSIGN: usize = 13;
+pub const P_ADD_ASSIGN: usize = 14;
+pub const P_SUB_ASSIGN: usize = 15;
+pub const P_MUL_ASSIGN: usize = 16;
+pub const P_DIV_ASSIGN: usize = 17;
+pub const P_MOD_ASSIGN: usize = 18;
+pub const P_EQ: usize = 19;
+pub const P_NE: usize = 20;
+pub const P_SEQ: usize = 21;
+pub const P_SNE: usize = 22;
+pub const P_LT: usize = 23;
+pub const P_GT: usize = 24;
+pub const P_LE: usize = 25;
+pub const P_GE: usize = 26;
+pub const P_ADD: usize = 27;
+pub const P_SUB: usize = 28;
+pub const P_MUL: usize = 29;
+pub const P_DIV: usize = 30;
+pub const P_MOD: usize = 31;
+pub const P_INC: usize = 32;
+pub const P_DEC: usize = 33;
+pub const P_NOT: usize = 34;
+pub const P_AND: usize = 35;
+pub const P_OR: usize = 36;
+pub const P_NULLISH: usize = 37;
+
+// ---- Syntax trees: an arena of nodes. Node 0 is `Nothing` and stands for an absent part. A list
+// (start, len) is `len` node indices in `Program::lists` from `start`.
+
+/// Binary operators: `P_*` codes of `==` .. `%` and `KW_IN` + 100 for `in`.
+pub const OP_IN: usize = 122;
+
+#[derive(Clone, Copy)]
+pub enum Node {
+    Nothing,
+    // Expressions
+    Num(i64),
+    Str(usize),
+    /// A template: a list alternating string pieces (`Str` nodes) and expressions, starting and
+    /// ending with a piece.
+    Tpl(usize, usize),
+    Bool(bool),
+    Null,
+    Ident(usize),
+    Arr(usize, usize),
+    /// An object literal: a list of `Prop` nodes.
+    Obj(usize, usize),
+    Prop(usize, usize),
+    /// A function: name atom (0 if none), parameter list (`Ident` nodes), body list (statements),
+    /// the `var` names declared in the body (`Ident` nodes), and whether it is an arrow.
+    Func(usize, usize, usize, usize, usize, usize, usize, bool),
+    /// A unary operator (`P_NOT`, `P_SUB`, `P_ADD`, or `KW_TYPEOF` + 100) and its operand.
+    Unary(usize, usize),
+    /// `++` (`P_INC`) or `--` (`P_DEC`), whether it is a prefix, and the target.
+    Update(usize, bool, usize),
+    Bin(usize, usize, usize),
+    /// `&&`, `||` or `??` (`P_AND`, `P_OR`, `P_NULLISH`).
+    Logic(usize, usize, usize),
+    Cond(usize, usize, usize),
+    /// An assignment (`P_ASSIGN` .. `P_MOD_ASSIGN`), its target and its value.
+    Assign(usize, usize, usize),
+    Comma(usize, usize),
+    Member(usize, usize),
+    Index(usize, usize),
+    Call(usize, usize, usize),
+    /// `new` of a name, with arguments.
+    New(usize, usize, usize),
+    // Statements
+    /// A declaration (`KW_VAR`, `KW_LET` or `KW_CONST`) of a list of `Declarator` nodes.
+    Decl(usize, usize, usize),
+    /// A declared name and its initializer (0 if none).
+    Declarator(usize, usize),
+    FunDecl(usize),
+    Return(usize),
+    If(usize, usize, usize),
+    While(usize, usize),
+    DoWhile(usize, usize),
+    /// init (a statement or 0), test (0 if none), update (0 if none), body.
+    For(usize, usize, usize, usize),
+    /// `for (kind name of iterable) body`: kind is `KW_VAR`/`KW_LET`/`KW_CONST`, or 0 for a bare
+    /// name.
+    ForOf(usize, usize, usize, usize),
+    Break,
+    Continue,
+    Throw(usize),
+    /// The block, the catch parameter atom (0 if none), the catch block (0 if no `catch`), the
+    /// finally block (0 if none).
+    Try(usize, usize, usize, usize),
+    Block(usize, usize),
+    Expr(usize),
+    Empty,
+}
+
+/// A parsed program: the arena, the lists, the atoms and the root, a `Func` node whose body is
+/// the program.
+#[derive(Drop)]
+pub struct Program {
+    pub nodes: Vec<Node>,
+    pub lists: Vec<usize>,
+    pub atoms: Vec<Vec<u8>>,
+    pub root: usize,
+}
