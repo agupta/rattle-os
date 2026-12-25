@@ -1,0 +1,259 @@
+-- The heap: strings and cells, every allocation charged against the budget. Reads out of range
+-- see an empty string or an empty object; writes out of range change nothing.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set, take_of_length-le
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
+    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN
+
+-- One step of the step budget: false when none is left.
+abbrev pub tick : {H : Type 0} → St H → Bool × St H
+tick st = cond (eqb st.steps 0) (false, st) (true, record st { steps = st.steps - 1 })
+
+-- Charging n units of heap: false (and no change) if the budget would be passed.
+abbrev pub charge : {H : Type 0} → ℕ → St H → Bool × St H
+charge n st = cond (leb n (st.limit - st.used)) (true, record st { used = st.used + n }) (false, st)
+
+-- A new string costs its length plus one.
+abbrev pub new_str : {H : Type 0} → St H → List ℕ → Option ℕ × St H
+new_str st b = cond (leb (length b + 1) (st.limit - st.used))
+    (Some (length st.strs), record st { used = st.used + (length b + 1); strs = st.strs ++ [ b ] })
+    (None, st)
+
+-- A cell costs one unit, plus one per variable, property or element.
+abbrev pub cell_size : Cell → ℕ
+cell_size (CScope _ bs) = length bs
+cell_size (CObj ps) = length ps
+cell_size (CArr vs) = length vs
+cell_size (CFun _ _) = 0
+
+abbrev pub alloc : {H : Type 0} → St H → Cell → Option ℕ × St H
+alloc st c = cond (leb (cell_size c + 1) (st.limit - st.used))
+    (Some (length st.cells), record st { used = st.used + (cell_size c + 1); cells = st.cells ++ [ c ] })
+    (None, st)
+
+abbrev pub str_at : {H : Type 0} → St H → ℕ → List ℕ
+str_at st s = get_or st.strs s []
+
+abbrev pub empty_obj : Cell
+empty_obj = CObj []
+
+abbrev pub cell_at : {H : Type 0} → St H → ℕ → Cell
+cell_at st c = get_or st.cells c empty_obj
+
+abbrev pub put_cell : {H : Type 0} → St H → ℕ → Cell → St H
+put_cell st c x = record st { cells = set st.cells c x }
+
+abbrev pub take_cell : {H : Type 0} → St H → ℕ → Cell × St H
+take_cell st c = (cell_at st c, put_cell st c (CFun 0 0))
+
+abbrev pub kind_of : Cell → ℕ
+kind_of (CScope _ _) = K_SCOPE
+kind_of (CObj _) = K_OBJ
+kind_of (CArr _) = K_ARR
+kind_of (CFun _ _) = K_FUN
+
+abbrev pub kind : {H : Type 0} → St H → ℕ → ℕ
+kind st c = kind_of (cell_at st c)
+
+abbrev pub parent_of : ℕ → Cell → ℕ
+parent_of _ (CScope q _) = q
+parent_of c (CObj _) = c
+parent_of c (CArr _) = c
+parent_of c (CFun _ _) = c
+
+abbrev pub parent : {H : Type 0} → St H → ℕ → ℕ
+parent st c = parent_of c (cell_at st c)
+
+-- The first variable named `name`, counting from index i.
+abbrev pub find_bind_from : ℕ → List Bind → ℕ → Option ℕ
+find_bind_from _ [] _ = None
+find_bind_from name (b ∷ bs) i = cond (eqb b.name name) (Some i) (find_bind_from name bs (i + 1))
+
+abbrev pub find_bind : List Bind → ℕ → Option ℕ
+find_bind bs name = find_bind_from name bs 0
+
+abbrev pub bind_in_cell : ℕ → Cell → Option ℕ
+bind_in_cell name (CScope _ bs) = find_bind bs name
+bind_in_cell _ (CObj _) = None
+bind_in_cell _ (CArr _) = None
+bind_in_cell _ (CFun _ _) = None
+
+abbrev pub bind_in : {H : Type 0} → St H → ℕ → ℕ → Option ℕ
+bind_in st c name = bind_in_cell name (cell_at st c)
+
+abbrev pub no_bind : Bind
+no_bind = record { name = 0; val = VUndef; konst = false; ready = true }
+
+abbrev pub bind_at_cell : ℕ → Cell → Bind
+bind_at_cell i (CScope _ bs) = get_or bs i no_bind
+bind_at_cell _ (CObj _) = no_bind
+bind_at_cell _ (CArr _) = no_bind
+bind_at_cell _ (CFun _ _) = no_bind
+
+abbrev pub bind_at : {H : Type 0} → St H → ℕ → ℕ → Bind
+bind_at st c i = bind_at_cell i (cell_at st c)
+
+-- Looking a name up from scope c outward, through at most f scopes, ending at the global scope.
+abbrev pub look_step : Option (ℕ × ℕ) → ℕ → Option ℕ → Option (ℕ × ℕ)
+look_step _ c (Some i) = Some (c, i)
+look_step rest c None = cond (eqb c 0) None rest
+
+abbrev pub look_go : {H : Type 0} → ℕ → St H → ℕ → ℕ → Option (ℕ × ℕ)
+look_go zero _ _ _ = None
+look_go (suc f) st c name = look_step (look_go f st (parent st c) name) c (bind_in st c name)
+
+abbrev pub lookup : {H : Type 0} → St H → ℕ → ℕ → Option (ℕ × ℕ)
+lookup st env name = look_go (length st.cells + 1) st env name
+
+abbrev pub set_bind_on : {H : Type 0} → St H → ℕ → ℕ → Bind → Cell → St H
+set_bind_on st c i b (CScope q bs) = put_cell st c (CScope q (set bs i b))
+set_bind_on st _ _ _ (CObj _) = st
+set_bind_on st _ _ _ (CArr _) = st
+set_bind_on st _ _ _ (CFun _ _) = st
+
+abbrev pub set_bind : {H : Type 0} → St H → ℕ → ℕ → Bind → St H
+set_bind st c i b = set_bind_on st c i b (cell_at st c)
+
+abbrev pub push_bind_on : {H : Type 0} → St H → ℕ → Bind → Cell → St H
+push_bind_on st c b (CScope q bs) = put_cell st c (CScope q (bs ++ [ b ]))
+push_bind_on st _ _ (CObj _) = st
+push_bind_on st _ _ (CArr _) = st
+push_bind_on st _ _ (CFun _ _) = st
+
+-- Adding a variable to a scope costs one unit.
+abbrev pub add_bind : {H : Type 0} → St H → ℕ → Bind → Bool × St H
+add_bind st c b = cond (leb 1 (st.limit - st.used))
+    (true, push_bind_on (record st { used = st.used + 1 }) c b (cell_at st c))
+    (false, st)
+
+abbrev pub bytes_eq : List ℕ → List ℕ → Bool
+bytes_eq [] [] = true
+bytes_eq [] (_ ∷ _) = false
+bytes_eq (_ ∷ _) [] = false
+bytes_eq (x ∷ xs) (y ∷ ys) = eqb x y && bytes_eq xs ys
+
+abbrev pub find_prop_from : {H : Type 0} → St H → List ℕ → List Entry → ℕ → Option ℕ
+find_prop_from _ _ [] _ = None
+find_prop_from st k (p ∷ ps) i = cond (bytes_eq (str_at st p.key) k) (Some i) (find_prop_from st k ps (i + 1))
+
+abbrev pub find_prop : {H : Type 0} → St H → List Entry → List ℕ → Option ℕ
+find_prop st ps k = find_prop_from st k ps 0
+
+abbrev pub prop_in_cell : {H : Type 0} → St H → List ℕ → Cell → Option ℕ
+prop_in_cell st k (CObj ps) = find_prop st ps k
+prop_in_cell _ _ (CScope _ _) = None
+prop_in_cell _ _ (CArr _) = None
+prop_in_cell _ _ (CFun _ _) = None
+
+abbrev pub prop_in : {H : Type 0} → St H → ℕ → List ℕ → Option ℕ
+prop_in st c k = prop_in_cell st k (cell_at st c)
+
+abbrev pub no_prop : Entry
+no_prop = record { key = 0; val = VUndef }
+
+abbrev pub prop_at_cell : ℕ → Cell → Entry
+prop_at_cell i (CObj ps) = get_or ps i no_prop
+prop_at_cell _ (CScope _ _) = no_prop
+prop_at_cell _ (CArr _) = no_prop
+prop_at_cell _ (CFun _ _) = no_prop
+
+abbrev pub prop_at : {H : Type 0} → St H → ℕ → ℕ → Entry
+prop_at st c i = prop_at_cell i (cell_at st c)
+
+abbrev pub count_of : Cell → ℕ
+count_of (CObj ps) = length ps
+count_of (CArr vs) = length vs
+count_of (CScope _ _) = 0
+count_of (CFun _ _) = 0
+
+abbrev pub count : {H : Type 0} → St H → ℕ → ℕ
+count st c = count_of (cell_at st c)
+
+abbrev pub elem_of : ℕ → Cell → Value
+elem_of i (CArr vs) = get_or vs i VUndef
+elem_of _ (CObj _) = VUndef
+elem_of _ (CScope _ _) = VUndef
+elem_of _ (CFun _ _) = VUndef
+
+abbrev pub elem_at : {H : Type 0} → St H → ℕ → ℕ → Value
+elem_at st c i = elem_of i (cell_at st c)
+
+abbrev pub fun_of : Cell → ℕ × ℕ
+fun_of (CFun f e) = (f, e)
+fun_of (CObj _) = (0, 0)
+fun_of (CScope _ _) = (0, 0)
+fun_of (CArr _) = (0, 0)
+
+abbrev pub fun_at : {H : Type 0} → St H → ℕ → ℕ × ℕ
+fun_at st c = fun_of (cell_at st c)
+
+abbrev pub set_prop_on : {H : Type 0} → St H → ℕ → ℕ → Entry → Cell → St H
+set_prop_on st c i p (CObj ps) = put_cell st c (CObj (set ps i p))
+set_prop_on st _ _ _ (CScope _ _) = st
+set_prop_on st _ _ _ (CArr _) = st
+set_prop_on st _ _ _ (CFun _ _) = st
+
+abbrev pub push_prop_on : {H : Type 0} → St H → ℕ → Entry → Cell → St H
+push_prop_on st c p (CObj ps) = put_cell st c (CObj (ps ++ [ p ]))
+push_prop_on st _ _ (CScope _ _) = st
+push_prop_on st _ _ (CArr _) = st
+push_prop_on st _ _ (CFun _ _) = st
+
+abbrev pub mk_prop : ℕ → Value → Entry
+mk_prop s v = record { key = s; val = v }
+
+-- Setting property s (a string index) of object c: in place if the key is there, else appended
+-- for one unit.
+abbrev pub set_prop_found : {H : Type 0} → St H → ℕ → ℕ → Value → Option ℕ → Bool × St H
+set_prop_found st c s v (Some i) = (true, set_prop_on st c i (mk_prop s v) (cell_at st c))
+set_prop_found st c s v None = cond (leb 1 (st.limit - st.used))
+    (true, push_prop_on (record st { used = st.used + 1 }) c (mk_prop s v) (cell_at st c))
+    (false, st)
+
+abbrev pub set_prop : {H : Type 0} → St H → ℕ → ℕ → Value → Bool × St H
+set_prop st c s v = set_prop_found st c s v (prop_in st c (str_at st s))
+
+abbrev pub set_elem_on : {H : Type 0} → St H → ℕ → ℕ → Value → Cell → St H
+set_elem_on st c i v (CArr vs) = put_cell st c (CArr (set vs i v))
+set_elem_on st _ _ _ (CObj _) = st
+set_elem_on st _ _ _ (CScope _ _) = st
+set_elem_on st _ _ _ (CFun _ _) = st
+
+abbrev pub set_elem : {H : Type 0} → St H → ℕ → ℕ → Value → St H
+set_elem st c i v = set_elem_on st c i v (cell_at st c)
+
+abbrev pub push_elem_on : {H : Type 0} → St H → ℕ → Value → Cell → St H
+push_elem_on st c v (CArr vs) = put_cell st c (CArr (vs ++ [ v ]))
+push_elem_on st _ _ (CObj _) = st
+push_elem_on st _ _ (CScope _ _) = st
+push_elem_on st _ _ (CFun _ _) = st
+
+abbrev pub push_elem : {H : Type 0} → St H → ℕ → Value → Bool × St H
+push_elem st c v = cond (leb 1 (st.limit - st.used))
+    (true, push_elem_on (record st { used = st.used + 1 }) c v (cell_at st c))
+    (false, st)
+
+abbrev pub last_or_undef : Option Value → Value
+last_or_undef None = VUndef
+last_or_undef (Some v) = v
+
+abbrev pub pop_elem_on : {H : Type 0} → St H → ℕ → Cell → Value × St H
+pop_elem_on st c (CArr vs) =
+    (last_or_undef (get_elem? vs (length vs - 1)), put_cell st c (CArr (take (length vs - 1) vs)))
+pop_elem_on st _ (CObj _) = (VUndef, st)
+pop_elem_on st _ (CScope _ _) = (VUndef, st)
+pop_elem_on st _ (CFun _ _) = (VUndef, st)
+
+abbrev pub pop_elem : {H : Type 0} → St H → ℕ → Value × St H
+pop_elem st c = pop_elem_on st c (cell_at st c)
