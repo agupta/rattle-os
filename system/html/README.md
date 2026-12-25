@@ -185,6 +185,28 @@ no block), a control in `noscript`, outside a form, inside bold and inside a lin
 - `LinkFrom base toks (Field k v) = FieldFrom base toks k v` (doc's new block kind).
 - doc's `Plain` gained "does not start with `?> `" (`bad_start` includes it).
 
+### Checkboxes, radio buttons, passwords (wave 21, forms3 step 1)
+
+`FieldKind` gained `PasswordField` (`type=password`, was a text field), `CheckField`
+(`type=checkbox`) and `RadioField` (`type=radio`), all in `forms_of` (`input_kind`); `Field`
+gained `on: bool`: whether the tag has a `checked` attribute (`has_attr`, first match by name,
+any value). Clause `forms`'s `AControl` states it: `f.on ≡ has_attr f_checked attrs`. A
+control's field block is now `Field (ctl_key n c) (ctl_value c)` (both exported, code =
+spec): `ctl_key n c = letter_of c ∷ num4 n` with `kind_letter`: `t` text, `p` password, `s`
+submit, `v` shown only, `c`/`C` a checkbox not checked/checked, `r`/`R` a radio button, `h`
+hidden (`has_field` excludes it: no block). Note: html cannot tell a missing `value` from
+`value=""` (`attr_or`), so nav sends `on` for both.
+
+**Restated (wave 21):** `FieldFrom base toks k v` was "`k = l ∷ num4 n`, `LetterOk l c`, `v =
+oneline c.value`"; now `(n) × (c) × (n < 10000) × (nth_ctl … n ≡ Some c) × (k ≡ ctl_key n c)
+× (v ≡ ctl_value c)`: the key is exactly the one the control's kind and checked state give
+(stronger: it implies the old `LetterOk`, which allowed `t` or `p` for a text field). Lemma
+`field-from-tag` restated the same way; `letter-ok` removed, `letter-target`/`key-target`
+over the new letters. Mutation check: `on` from the `value` attribute (spec and code): the
+`forms` clause fails (`AControl`, `f_checked` against `f_value`). Tested: `tests.rt` (a
+`CHECKED` checkbox: kind and `on`), `model/pages/forms.html` (checkbox, two radios, one
+checked) against `model/model.py`.
+
 ### Dropped
 
 CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,

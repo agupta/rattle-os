@@ -238,6 +238,18 @@ Proved (new clauses and lemmas, `lemmas/Steps.antt`):
 - Code against spec (`value` of `step`, through `keys`, `follow_at`, `activate`, `type_key`,
   `set_value`, `with_field`, `field_of`: hand proof `browser-impl-Page-field_of-returns`).
 
+Wave 21 (forms3 step 1): checkboxes and radio buttons. Space (`Command::Press`, `specs.press`)
+on a selected control, or Enter/click on one that is not a text field, password or submit button
+(`activate`'s last branch), is `specs.toggle`: a checkbox's key letter flips `c` ↔ `C` (in the
+page's bytes, `set_value`, `[Redraw]`); a radio button (`r`/`R`) or select (`o`) gives
+`[Choose(j)]` (new `Effect`): only the shell knows which radio buttons are one group (form and
+name) and a select's options. The shell answers with `Browser::put_fields(fs)` (new; `self.new ≡
+specs.put_value self.old fs`: doc's `put_fields` on the bytes, printed, laid out again as
+`with_field` does). Space on a link or nothing does nothing. Proved: `loads` (a `Choose` asks
+for no load; `toggle-loads`, `press-loads`), `size` (`toggle-size`, `press-size`), `value` of
+`step`/`put_fields`. Tested: `tests.rt` `checks_and_radios`; `tests/forms.py` (and session.py's
+model: `toggle`, Space).
+
 **Restated (wave 19):** `step`'s **`back`** gained the hypothesis `specs.typing_in self.old.page
 ≡ None` (while typing into a control, `b` is typed); lemma `step-back` likewise. In the old case
 (no control being typed into, which is every page without controls and every page freshly
@@ -483,8 +495,8 @@ repository.
 - `web/`: whether the program's loop does what the README says (live input during a load, Esc,
   the status line, one fetch at a time, the error page chosen). This is tested by `tests/web.py`,
   not proved. Lossy networks and the timeout page are covered by `fetch`'s own tests, not this one.
-- Wave 19: checkbox, radio and select/option controls (html shows checkboxes and radios as
-  controls only shown, `v`, and `select`/`option` not at all); a `<button>` shows its value
+- Wave 19: select/option controls (`select`/`option` not shown; checkboxes and radios have
+  state since wave 21); a `<button>` shows its value
   (`<VALUE>`) then its text; editing anywhere but at the end of a value; a click on another
   control while typing leaves the first one's caret drawn (its key stays `T`/`P` until it is
   selected and Enter/Esc pressed); submitting from a page brought back with `b` (nav keeps only

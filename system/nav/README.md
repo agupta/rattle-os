@@ -449,6 +449,41 @@ Not established: that `page_forms()` are the forms of the bytes shown (nav keeps
 response's forms; a page brought back by `b` has none, so its controls do not submit); checkboxes,
 radios, selects (html shows checkboxes/radios as controls only shown, with no state).
 
+### Checkboxes and radio buttons (wave 21, forms3 step 1)
+
+`form_data` (`kind_entry`): a `PasswordField` is sent like a text field; a `CheckField` or
+`RadioField` is sent only when `on`, as `(name, or_on value)` (`or_on`: an empty value is `on`;
+html cannot tell it from a missing one). `field_submission` now submits `shown_form fm fs n r`:
+the form with each checkbox/radio's `on` as its field block shows it (`key_on`: letter `C` or
+`R`), else as loaded (`ons_go`, code `shown_form`).
+
+**Restated (wave 21): `ShownSub page fms fs k res`** was "res is `submission page q.0 vs p`, `vs`
+the values shown"; now `res` is `submission page fm2 vs p` for a form `fm2` with `SameBut q.0
+fm2` (same action, method, and fields' kind, name, value; only `on` may differ) and, for every
+field `i` shown (`shown_key fs (n + i) r ≡ Some kk`), `(get_or fm2.fields i no_field).on ≡ key_on
+kk`, besides the old value clause: **the values and checked states submitted are those shown**.
+The wave-19 statement is kept as a proved reduction, lemma **`field-sub-plain`**: for a form with
+no checkbox or radio button (`plain_fields`), `res ≡ submission page q.0 vals p` exactly as
+before (`shown-plain`: `shown_form` changes nothing). Lemmas `ons-len`/`-kind`/`-name`/`-value`/
+`-on`, `shown-same`, `field-sub-shown`.
+
+Choosing a radio button: `Effect::Choose(j)` goes to `Session::choose_field(j)`: the field
+blocks of the bytes shown become `form::choose(page_forms(), fs, key of j)` and the browser
+shows them (`put_fields`). `choose` (`specs.choose`, `pick_one`, `in_group`): if the key is a
+radio button's (`r`/`R`) and `form_at` finds its form with a radio field there, the block
+numbered as the key becomes `R`, every other radio block of the same form (number within its
+range) whose field is a radio button with the same non-empty name becomes `r`, all else (and
+every value) unchanged; otherwise nothing changes. Proved: `value` and **`chosen`**
+(`ChooseOk`: as many blocks; each block as `PickOk` says; unchanged when the key is not a radio
+button's or no form holds it), lemmas `pick-ok`, `choose-ok`. Mutation checks: `on_of` ignoring
+the shown key (spec and code): `field-sub-shown`'s on-clause fails; the chosen block retagged `r`
+(spec and code): `pick-ok` fails. Tested: `tests.rt` `checks_and_radios_submitted`;
+`tests/forms.py` (`/checks.html`: the server got exactly the states shown, and as loaded).
+
+Not established: that the blocks shown are only ever changed by typing, toggling and `choose`
+(browse's and nav's steps are proved one by one, not as one statement over a session); `choose`
+assumes `page_forms()` are the forms of the bytes shown (see wave 19 above).
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

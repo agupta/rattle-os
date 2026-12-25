@@ -1354,3 +1354,19 @@ From `image` on the display:
   builder's fold state (`(Builder × Ctx) × (Bool × ℕ)`) and an invariant `FormOk` (the count is
   `length (ctl_list (foldl fstep fs0 d))`) let html prove "the field's number is its control's"
   with no second pass over the tokens.
+- **(forms3) A loop over a list with an index beside it (`put_in`) wants an index-based spec**:
+  `put_go blocks fs j` (take `get_or fs j`, then `j + 1`) gives the invariant `now.out ++ put_go
+  now.b-iterator now.fs.now now.j ≡ put_go now.blocks.now now.fs.now 0`; a `drop`-based spec
+  (`put_go blocks (drop j fs)`) did not go through. The preserved goal still needed a hand proof:
+  `rw known.in-Some.is at known.next.ensures.value.lower` turns the iterator step into `x ∷ rest`.
+- **`map` with a lambda in a code clause is not in scope** (`ensures { result ≡ map (specs.f …)
+  … }` fails): write the mapped spec as its own recursive function (`pick_all`) and give the loop
+  the invariant `now.out ++ pick_all … now.kv-iterator ≡ pick_all … now.fs.now`.
+- **Byte-list equality as a test**: `same_name a b = starts a b && starts b a` reuses `starts`
+  (proved by the tactic); `eqb (length a) (length b) && starts a b` left an unproved goal.
+- **A pure copy loop (`for kv in fs { out.push((copy(..), copy(..))) }`) needs the obvious
+  invariant `now.out ++ now.kv-iterator ≡ now.fs.now`** in `proofs/Invariants.antt`; the tactic
+  does not guess it.
+- **`Some a ≡ Some b → a ≡ b` for a pair type**: `ap (λ o. elim o as (λ _. A) [ | None ↦ a | Some
+  x ↦ x ]) e`, one helper per type (`some-inj2`); `rw fa at fq` turns `form_at … ≡ Some q2` into
+  `Some q ≡ Some q2` first.

@@ -98,6 +98,14 @@ read as controls, and `parse-normal`/`round_trip` keep their statements. Tested 
 every kind shown, link numbers and `field_link` across links and controls, the cells' link mark,
 print/read back, `set_field` (and out of range).
 
+Wave 21 (forms3): a chosen radio button `R` shows `(o)` (was `(*)`; the brief's form).
+`put_fields(d, fs)` (`specs.put_fields`, `put_go`): the document with its i-th control replaced
+by `Field fs[i].0 fs[i].1` for each i below `length fs`, everything else kept; code = spec (loop
+invariant `fields-put_in`, hand proof `proofs/Fields.antt`). Lemma **`fields-put`**
+(`lemmas/Fields.antt`): `length fs ≡ length (fields d) → fields (put_fields d fs) ≡ fs`, so the
+shell's new field blocks are exactly what the page then holds. Mutation check: `put_go` keeping
+the old value (spec): `fields-put` fails. Tested: `tests.rt` (`(o)`, `put_fields`).
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
