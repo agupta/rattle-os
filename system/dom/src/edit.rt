@@ -1,0 +1,385 @@
+//! Changing a document: attributes, classes, new nodes, moving and removing nodes, text
+//! (`specs/Ops.antt`). Every change keeps the Dom's invariant (`specs.DomOk`: a tree within its
+//! budgets), checked at the end of each `&mut` borrow.
+
+use crate::*;
+use crate::attrs::{eq, unwords};
+use crate::names::copy;
+use crate::query::any_same;
+use crate::tree::container;
+use crate::names::raw_text;
+ghost { from native.List use set };
+
+/// The index of the first attribute named `name` (`specs.attr_index`).
+fn attr_index(name: &[u8], a: &[Attr]) -> Option<usize>
+    ensures { result ≡ specs.attr_index name.now a.now }
+{
+    let mut i = 0;
+    while i < a.len() {
+        if eq(a[i].name.as_slice(), name) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `specs.set_attr`.
+fn set_attr(name: &[u8], v: &[u8], a: &[Attr]) -> Vec<Attr>
+    ensures { result ≡ specs.set_attr name.now v.now a.now }
+{
+    let mut b = copy_all(a);
+    match attr_index(name, a) {
+        Some(i) => {
+            if i < b.len() {
+                b[i] = Attr { name: copy(name), value: copy(v) };
+            }
+        }
+        None => b.push(Attr { name: copy(name), value: copy(v) }),
+    }
+    b
+}
+
+/// `specs.drop_attr`.
+fn drop_attr(name: &[u8], a: &[Attr]) -> Vec<Attr>
+    ensures { result ≡ specs.drop_attr name.now a.now }
+{
+    let mut b = Vec::new();
+    for x in a {
+        if !eq(x.name.as_slice(), name) {
+            b.push(Attr { name: copy(x.name.as_slice()), value: copy(x.value.as_slice()) });
+        }
+    }
+    b
+}
+
+/// `specs.not_same`.
+fn not_same(c: &[u8], ws: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.not_same c.now ws.now }
+{
+    let mut out = Vec::new();
+    for w in ws {
+        if !eq(w.as_slice(), c) {
+            out.push(copy(w.as_slice()));
+        }
+    }
+    out
+}
+
+/// `specs.lower`.
+fn lower(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.lower t.now }
+{
+    let mut out = Vec::new();
+    for &b in t {
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b });
+    }
+    out
+}
+
+/// The index of x in k, or k's length (`specs.index_of`).
+fn index_of(x: usize, k: &[usize]) -> usize
+    ensures { result ≡ specs.index_of x k.now }
+{
+    let mut i = 0;
+    while i < k.len() {
+        if k[i] == x {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+impl Dom {
+    /// Node n's data with attributes `a` (`specs.with_attrs`; none if n is no element).
+    fn with_attrs(&self, n: usize, a: Vec<Attr>) -> Data
+        ensures { result ≡ specs.with_attrs (specs.data_at self.now.nodes n) a }
+    {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DEl(t, _) => Data::DEl(copy(t.as_slice()), a),
+                Data::DText(t) => Data::DText(copy(t.as_slice())),
+                Data::DComment(t) => Data::DComment(copy(t.as_slice())),
+                Data::DDoc => Data::DDoc,
+            }
+        } else {
+            Data::DDoc
+        }
+    }
+
+    /// Node n's attributes (none for other nodes; `specs.attrs_of`).
+    fn attrs(&self, n: usize) -> Vec<Attr>
+        ensures { result ≡ specs.attrs_of (specs.data_at self.now.nodes n) }
+    {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DEl(_, a) => copy_all(a.as_slice()),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `setAttribute`: false (and no change) if n is no element or the byte budget has no room.
+    pub fn set_attribute(&mut self, n: usize, name: &[u8], v: &[u8]) -> bool
+        ensures { result ≡ specs.can_edit self.old.nodes self.old.used self.old.max_bytes n (specs.set_attr_d self.old.nodes n name.now v.now) }
+        ensures { self.new.nodes ≡ cond result (set self.old.nodes n (specs.set_attr_d self.old.nodes n name.now v.now)) self.old.nodes }
+        ensures { self.new.shape ≡ self.old.shape }
+    {
+        if !self.is_el(n) {
+            return false;
+        }
+        let a = self.attrs(n);
+        let d = self.with_attrs(n, set_attr(name, v, a.as_slice()));
+        self.replace(n, d)
+    }
+
+    /// `removeAttribute`: false (and no change) if n is no element or the byte budget has no
+    /// room (replacing data charges its size).
+    pub fn remove_attribute(&mut self, n: usize, name: &[u8]) -> bool
+        ensures { result ≡ specs.can_edit self.old.nodes self.old.used self.old.max_bytes n (specs.drop_attr_d self.old.nodes n name.now) }
+        ensures { self.new.nodes ≡ cond result (set self.old.nodes n (specs.drop_attr_d self.old.nodes n name.now)) self.old.nodes }
+        ensures { self.new.shape ≡ self.old.shape }
+    {
+        if !self.is_el(n) {
+            return false;
+        }
+        let a = self.attrs(n);
+        let d = self.with_attrs(n, drop_attr(name, a.as_slice()));
+        self.replace(n, d)
+    }
+
+    /// `classList.add`: the class attribute becomes the classes, plus c if absent, joined.
+    pub fn add_class(&mut self, n: usize, c: &[u8]) -> bool
+        ensures { result ≡ specs.can_edit self.old.nodes self.old.used self.old.max_bytes n (specs.class_add_d self.old.nodes n c.now) }
+        ensures { self.new.nodes ≡ cond result (set self.old.nodes n (specs.class_add_d self.old.nodes n c.now)) self.old.nodes }
+        ensures { self.new.shape ≡ self.old.shape }
+    {
+        let mut ws = self.classes(n);
+        if !any_same(c, ws.as_slice()) {
+            ws.push(copy(c));
+        }
+        let v = unwords(ws.as_slice());
+        self.set_attribute(n, b"class", v.as_slice())
+    }
+
+    /// `classList.remove`: the class attribute becomes the classes but c, joined.
+    pub fn remove_class(&mut self, n: usize, c: &[u8]) -> bool
+        ensures { result ≡ specs.can_edit self.old.nodes self.old.used self.old.max_bytes n (specs.class_remove_d self.old.nodes n c.now) }
+        ensures { self.new.nodes ≡ cond result (set self.old.nodes n (specs.class_remove_d self.old.nodes n c.now)) self.old.nodes }
+        ensures { self.new.shape ≡ self.old.shape }
+    {
+        let ws = self.classes(n);
+        let kept = not_same(c, ws.as_slice());
+        let v = unwords(kept.as_slice());
+        self.set_attribute(n, b"class", v.as_slice())
+    }
+
+    /// `createElement`: a new element with no parent (none past the budgets).
+    pub fn create_element(&mut self, tag: &[u8]) -> Option<usize>
+        ensures { result ≡ specs.add_res self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes (types.DEl (specs.lower tag.now) []) }
+        ensures { self.new.nodes ≡ specs.add_data self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes (types.DEl (specs.lower tag.now) []) }
+        ensures {
+            self.new.shape ≡ specs.add_shape self.old.nodes self.old.shape self.old.used self.old.max_nodes self.old.max_bytes (types.DEl (specs.lower tag.now) [])
+        }
+    {
+        self.add_node(Data::DEl(lower(tag), Vec::new()))
+    }
+
+    /// `createTextNode`: a new text node with no parent (none past the budgets).
+    pub fn create_text_node(&mut self, t: &[u8]) -> Option<usize>
+        ensures { result ≡ specs.add_res self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes (types.DText t.now) }
+        ensures { self.new.nodes ≡ specs.add_data self.old.nodes self.old.used self.old.max_nodes self.old.max_bytes (types.DText t.now) }
+        ensures {
+            self.new.shape ≡ specs.add_shape self.old.nodes self.old.shape self.old.used self.old.max_nodes self.old.max_bytes (types.DText t.now)
+        }
+    {
+        self.add_node(Data::DText(copy(t)))
+    }
+
+    /// Whether c can be moved under p (`specs.can_move`): checked without taking c out.
+    pub fn can_move(&self, p: usize, c: usize) -> bool
+        ensures { result ≡ specs.can_move self.now.nodes self.now.shape.ups p c }
+    {
+        c < self.shape.ups.len() && p < self.shape.ups.len() && p < self.nodes.len() && c != 0
+            && container(&self.nodes[p]) && !self.shape.above(c, p)
+    }
+
+    /// `insertBefore(c, r)` on p (`appendChild(c)` with r none): c is taken out of its parent
+    /// and put before r among p's children, or last. False, and no change, if c cannot go under
+    /// p (`specs.ins_ok`: c is p or an ancestor of p, c is the document, p holds no children)
+    /// or r is no child of p, or is c.
+    pub fn insert_before(&mut self, p: usize, c: usize, r: Option<usize>) -> bool
+        ensures { result ≡ specs.ins_ok self.old.nodes self.old.shape p c r }
+        ensures { self.new.shape ≡ cond result (specs.ins_s self.old.shape p c r) self.old.shape }
+        ensures { self.new.nodes ≡ self.old.nodes }
+    {
+        if !self.can_move(p, c) {
+            return false;
+        }
+        match r {
+            Some(x) => {
+                if x == c {
+                    return false;
+                }
+                match self.shape.up(x) {
+                    Some(q) => {
+                        if q != p {
+                            return false;
+                        }
+                    }
+                    None => return false,
+                }
+            }
+            None => {}
+        }
+        self.detach(c);
+        let i = match r {
+            None => usize::MAX,
+            Some(x) => index_of(x, self.shape.kids_of(p)),
+        };
+        self.attach(p, i, c)
+    }
+
+    /// `removeChild(c)` on p: false, and no change, if c is no child of p.
+    pub fn remove_child(&mut self, p: usize, c: usize) -> bool
+        ensures { result ≡ specs.is_kid self.old.shape.ups p c }
+        ensures { self.new.shape ≡ cond result (specs.detach_s self.old.shape c) self.old.shape }
+        ensures { self.new.nodes ≡ self.old.nodes }
+    {
+        match self.shape.up(c) {
+            Some(q) => {
+                if q != p {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+        self.detach(c);
+        true
+    }
+
+    /// Every child of n taken out (`specs.clear_s`).
+    pub fn clear(&mut self, n: usize)
+        ensures { self.new.shape ≡ specs.clear_s self.old.shape n }
+        ensures { self.new.nodes ≡ self.old.nodes }
+    {
+        let kids = copy_ids(self.shape.kids_of(n));
+        for &k in kids.as_slice() {
+            self.detach(k);
+        }
+    }
+
+    /// `textContent = t`: a text or comment node's text becomes t (false, and no change, past the
+    /// byte budget); an element's (or the document's) children are taken out, and a new text
+    /// node holding t (if t is not empty and fits) becomes its child.
+    pub fn set_text_content(&mut self, n: usize, t: &[u8]) -> bool {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DText(_) => return self.replace(n, Data::DText(copy(t))),
+                Data::DComment(_) => return self.replace(n, Data::DComment(copy(t))),
+                _ => {}
+            }
+        }
+        self.clear(n);
+        if t.len() == 0 {
+            return true;
+        }
+        match self.create_text_node(t) {
+            Some(k) => self.attach(n, usize::MAX, k),
+            None => false,
+        }
+    }
+}
+
+fn copy_all(a: &[Attr]) -> Vec<Attr>
+    ensures { result ≡ a.now }
+{
+    let mut out = Vec::new();
+    for x in a {
+        out.push(Attr { name: copy(x.name.as_slice()), value: copy(x.value.as_slice()) });
+    }
+    out
+}
+
+fn copy_ids(a: &[usize]) -> Vec<usize>
+    ensures { result ≡ a.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(a);
+    out
+}
+
+/// A copy of node data.
+pub fn clone_data(d: &Data) -> Data {
+    match d {
+        Data::DDoc => Data::DDoc,
+        Data::DEl(t, a) => Data::DEl(copy(t.as_slice()), copy_all(a.as_slice())),
+        Data::DText(t) => Data::DText(copy(t.as_slice())),
+        Data::DComment(t) => Data::DComment(copy(t.as_slice())),
+    }
+}
+
+impl Dom {
+    /// `innerHTML`: node n's children serialized (as `serialize` writes a document; the text in
+    /// `script` and `style` raw).
+    pub fn inner_html(&self, n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let raw = raw_text(self.tag(n));
+        for &k in self.shape.kids_of(n) {
+            self.put_node(&mut out, k, raw, false);
+        }
+        out
+    }
+
+    /// `innerHTML = page`: node n's children are taken out, and the tree `build` makes of the
+    /// fragment (within the budgets left) is copied in as its children. False if n holds no
+    /// children or a budget ran out (then only part of the fragment is in).
+    pub fn set_inner_html(&mut self, n: usize, page: &[u8]) -> bool {
+        if n >= self.nodes.len() || !container(&self.nodes[n]) {
+            return false;
+        }
+        self.clear(n);
+        let room = self.max_nodes.saturating_sub(self.nodes.len()).saturating_add(1);
+        let bytes = self.max_bytes.saturating_sub(self.used).saturating_add(1);
+        let f = crate::build::parse(page, room, bytes);
+        self.graft(&f, 0, n)
+    }
+
+    /// Copies of the nodes under `from` in f, put under `to` in order. False if a budget ran out.
+    pub fn graft(&mut self, f: &Dom, from: usize, to: usize) -> bool {
+        let order = f.below(from);
+        let mut map: Vec<usize> = Vec::new();
+        map.resize(f.nodes.len(), usize::MAX);
+        if from < map.len() {
+            map[from] = to;
+        }
+        for &k in order.as_slice() {
+            if k >= f.nodes.len() {
+                return false;
+            }
+            let p = match f.shape.up(k) {
+                Some(p) => p,
+                None => return false,
+            };
+            if p >= map.len() || k >= map.len() {
+                return false;
+            }
+            let mp = map[p];
+            let d = clone_data(&f.nodes[k]);
+            match self.add_node(d) {
+                Some(x) => {
+                    map[k] = x;
+                    self.set_ended(x, f.was_ended(k));
+                    if !self.attach(mp, usize::MAX, x) {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+}
