@@ -25,7 +25,7 @@ from Rattle.html.specs.Bytes use same
 from Rattle.html.specs.Attrs use find_attr
 from Rattle.html.specs.Lex use w_style
 from Rattle.html.specs.Forms use is_control
-from Rattle.html.specs.Doc use hwords, fl, is_break, is_hider, inc, n_b, n_i, n_code, n_th, n_td, n_dt, n_dd, n_p, n_li, n_tr, n_src, n_pre, n_div, n_h1, n_h2
+from Rattle.html.specs.Doc use hwords, fl, is_break, is_hider, inc, n_a, n_html, n_body, n_b, n_i, n_code, n_th, n_td, n_dt, n_dd, n_p, n_li, n_tr, n_src, n_pre, n_div, n_h1, n_h2
 
 -- ---- Names
 abbrev pub sy_n_br : List ℕ
@@ -71,7 +71,7 @@ sy_n_id = [ 105, 100 ]
 -- the `pre` tag itself):
 --   b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}
 abbrev pub sy_ua_text : List ℕ
-sy_ua_text = [ 98, 44, 115, 116, 114, 111, 110, 103, 44, 116, 104, 44, 100, 116, 123, 102, 111, 110, 116, 45, 119, 101, 105, 103, 104, 116, 58, 98, 111, 108, 100, 125, 105, 44, 101, 109, 44, 99, 105, 116, 101, 44, 118, 97, 114, 123, 102, 111, 110, 116, 45, 115, 116, 121, 108, 101, 58, 105, 116, 97, 108, 105, 99, 125, 99, 111, 100, 101, 44, 107, 98, 100, 44, 115, 97, 109, 112, 44, 116, 116, 44, 112, 114, 101, 123, 119, 104, 105, 116, 101, 45, 115, 112, 97, 99, 101, 58, 112, 114, 101, 125 ]
+sy_ua_text = [ 98, 44, 115, 116, 114, 111, 110, 103, 44, 116, 104, 44, 100, 116, 123, 102, 111, 110, 116, 45, 119, 101, 105, 103, 104, 116, 58, 98, 111, 108, 100, 125, 105, 44, 101, 109, 44, 99, 105, 116, 101, 44, 118, 97, 114, 123, 102, 111, 110, 116, 45, 115, 116, 121, 108, 101, 58, 105, 116, 97, 108, 105, 99, 125, 99, 111, 100, 101, 44, 107, 98, 100, 44, 115, 97, 109, 112, 44, 116, 116, 44, 112, 114, 101, 123, 119, 104, 105, 116, 101, 45, 115, 112, 97, 99, 101, 58, 112, 114, 101, 125, 97, 123, 99, 111, 108, 111, 114, 58, 116, 114, 97, 110, 115, 112, 97, 114, 101, 110, 116, 125 ]
 
 abbrev pub sy_sheet : List ℕ → Sheet
 sy_sheet b = record { rules = css_parse b }
@@ -313,9 +313,85 @@ sy_is_tag (Text _) = false
 sy_is_tag (Comment _) = false
 sy_is_tag (Doctype _) = false
 
+-- ---- (Wave 25) Colour, lines, alignment and indent
+--
+-- After every tag the builder is also given a paint tag (`sy_ptok`) for the innermost open
+-- element: the span paint (`sy_pv`) and the block's alignment and indent (`sy_av`), which the
+-- builder writes as doc commands in front of the next byte it shows if they changed
+-- (`Doc.antt`: `pending`, `paint_text`, `attr_text`). Each is a function of the computed styles
+-- of the open elements:
+--
+-- - text colour (`sy_fg`): the innermost element's `color`, as doc's colour slot (2^24 +
+--   0xRRGGBB); none (doc's own colour) if it is transparent or the initial black 0xFF000000. The
+--   built-in sheet gives `a` the colour `transparent`, so a link and the text inside it keep
+--   doc's link colour unless the page sets a colour on or inside the link;
+-- - background (`sy_bg`): the `background-color` of the innermost element that has one (not
+--   transparent), searching outwards but not into `html` or `body` (the page's own background
+--   is not drawn); as a span background;
+-- - underline and line-through: bits 1 and 4 of the innermost element's `lines` (the decoration
+--   lines in effect, propagated from ancestors);
+-- - alignment: the innermost element's `text-align` if right (1) or center (2), else left;
+-- - indent: the sum over the open elements of `margin-left` + `padding-left`, in cells of 8 pixels
+--   (rounded down), at most 999 (the sum stops growing at 8000 pixels).
+--
+-- No contrast guard: a page's colours are shown as they are, even where they are hard to read on
+-- doc's background.
+
+abbrev pub sy_slot : ℕ → ℕ
+sy_slot c = cond (eqb c 0 || eqb c 4278190080) 0 (16777216 + c % 16777216)
+
+-- The style of the i-th open element (innermost first; the initial style past the outermost).
+abbrev pub sy_ost : Option Frame → CStyle
+sy_ost None = initial
+sy_ost (Some f) = f.style
+
+abbrev pub sy_fg : List Frame → ℕ
+sy_fg fs = sy_slot (sy_par fs).color
+
+-- The background: the first open element (innermost first) with a background colour, unless an
+-- `html` or `body` element comes first. State: the slot found, the index, whether the search is
+-- over.
+abbrev pub sy_bgstep : List Frame → ℕ × ℕ × Bool → El → ℕ × ℕ × Bool
+sy_bgstep fs r e =
+    cond r.2 (r.0, r.1 + 1, true)
+    (cond (same e.tag n_html || same e.tag n_body) (0, r.1 + 1, true)
+    (cond (eqb (sy_ost (get_elem? fs r.1)).background 0) (0, r.1 + 1, false)
+    (sy_slot (sy_ost (get_elem? fs r.1)).background, r.1 + 1, true)))
+
+abbrev pub sy_bg : List El → List Frame → ℕ
+sy_bg es fs = (foldl (sy_bgstep fs) (0, 0, false) es).0
+
+-- Margins and paddings added up, in pixels, stopping at 8000 (1000 cells).
+abbrev pub sy_istep : ℕ → Frame → ℕ
+sy_istep a f = min (a + f.style.margin_left + f.style.padding_left) 8000
+
+abbrev pub sy_ind : List Frame → ℕ
+sy_ind fs = foldl sy_istep 0 fs
+
+abbrev pub sy_pv : Sty → ℕ
+sy_pv s = sy_fg s.frames + 33554432 * sy_bg s.path s.frames + 1125899906842624 * ((sy_par s.frames).lines % 2)
+    + 2251799813685248 * ((sy_par s.frames).lines / 4 % 2)
+
+abbrev pub sy_align : ℕ → ℕ
+sy_align a = cond (eqb a 1 || eqb a 2) a 0
+
+abbrev pub sy_av : Sty → ℕ
+sy_av s = sy_align (sy_par s.frames).align + 4 * min (sy_ind s.frames / 8) 999
+
+-- The paint tag's name: `P`, then v in 7 bytes and w in 2, most significant first.
+abbrev pub sy_pname : ℕ → ℕ → List ℕ
+sy_pname v w = [ 80, v / 281474976710656 % 256, v / 1099511627776 % 256, v / 4294967296 % 256, v / 16777216 % 256,
+                 v / 65536 % 256, v / 256 % 256, v % 256, w / 256 % 256, w % 256 ]
+
+abbrev pub sy_ptok : Sty → Token
+sy_ptok s = Start (sy_pname (sy_pv s) (sy_av s)) []
+
+abbrev pub sy_marks2 : Sty → List Token
+sy_marks2 s = sy_marks (sy_par s.frames) ++ [ sy_ptok s ]
+
 abbrev pub sy_out : List Sheet → Sty → Token → List Token
 sy_out sh s t = sy_htog false (sy_vh sh s t) ++ ([ t ] ++ (sy_htog (sy_vh sh s t) false
-    ++ cond (sy_is_tag t) (sy_htog s.dn (sy_next sh s t).dn ++ (sy_hs (sy_next sh s t) t ++ sy_marks (sy_par (sy_next sh s t).frames))) []))
+    ++ cond (sy_is_tag t) (sy_htog s.dn (sy_next sh s t).dn ++ (sy_hs (sy_next sh s t) t ++ sy_marks2 (sy_next sh s t))) []))
 
 abbrev pub sy_pass : List Sheet → Sty → List Token → List Token
 sy_pass sh s [] = []

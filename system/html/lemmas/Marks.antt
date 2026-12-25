@@ -19,10 +19,11 @@ from std.Path use ap, subst, sym, ◌∙◌
 from std.List use foldl-append
 from Rattle.doc.specs.Format use OneLine
 from Rattle.doc.specs.Lemmas.RoundTrip use one-append
-from Rattle.doc.specs.Inline use Ink, ink_step, ink_start, ink_end, inline, put, close, begin, end_link, blank
+from Rattle.doc.specs.Inline use Ink, ink_step, ink_start, ink_end, inline, put, close, begin, end_link, blank, apply_cmd, cmd_step
 from Rattle.html.specs.Bytes use is_ws
 from Rattle.html.specs.Url use pct, hex_char, link_target, resolve_url, clean
-from Rattle.html.specs.Doc use special, rnd, render, tbytes, spaced, unwords
+from Rattle.html.specs.Doc use special, rnd, render, tbytes, spaced, unwords, rnd_big, paint_text, attr_text, cmd, hex6, slot_hex, dec3,
+    paint_base
 from Rattle.html.specs.Lemmas.Words use bool-cases
 
 -- ---- Target bytes: vis_raw ASCII but `]`
@@ -87,6 +88,7 @@ unmark-tbytes (b ∷ r) = rw (let e : ltb (512 + b) 256 ≡ false = grind in e) 
 
 -- ---- The automaton
 --
+-- (Wave 25) A paint or block mark (from 1024) is kept in states 0 and 1, like a style mark.
 -- States: 0 text outside a link, 1 inside a link's label (after a byte of it), 2 reading a target,
 -- 3 just after a target (a byte other than space, tab, CR must come), 4 refused (absorbing). It
 -- refuses a line feed, and every mark where doc would read it otherwise. It collects the targets
@@ -113,7 +115,8 @@ astep m x =
   (cond (eqb x 259) (cond (eqb m.q 1) (record m { q = 0 }) (bad m))
   (cond (eqb x 260) (cond (eqb m.q 0) (record m { q = 2; tg = [] }) (bad m))
   (cond (eqb x 261) (cond (eqb m.q 2) (record m { q = 3; ls = m.ls ++ [ m.tg ] }) (bad m))
-  (cond (eqb m.q 2 && leb 512 x && tbyte ((x - 512) % 256)) (record m { tg = m.tg ++ [ (x - 512) % 256 ] }) (bad m)))))))
+  (cond (leb 1024 x) (cond (eqb m.q 0 || eqb m.q 1) m (bad m))
+  (cond (eqb m.q 2 && leb 512 x && tbyte ((x - 512) % 256)) (record m { tg = m.tg ++ [ (x - 512) % 256 ] }) (bad m))))))))
 
 abbrev pub afold : List ℕ → MS
 afold xs = foldl astep ms0 xs
@@ -324,8 +327,9 @@ step-261 L m i r nb =
       | inr e2 ↦ absurd (refute nb (rw (e4, e2) refl))
     ]
 
-pub step-tgt : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → 261 < x → Step L m i x
-step-tgt L m i x r nb gt =
+pub step-tgt : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → 261 < x → x < 1024 → Step L m i x
+step-tgt L m i x r nb gt sm =
+    let n1024 : leb 1024 x ≡ false = grind (sm) in
     let e4 : eqb m.q 4 ≡ false = grind (r.1) in
     let n1 : ltb x 256 ≡ false = grind (gt) in
     let n2 : (eqb x 256 || eqb x 257 || eqb x 258) ≡ false = grind (gt) in
@@ -342,11 +346,223 @@ step-tgt L m i x r nb gt =
           let r2 = r.4 q2 in
           let c32 : eqb c 32 ≡ false = grind (ok) in
           let c93 : eqb c 93 ≡ false = grind (ok) in
-          rw (n1, m256, m257, m258, n3, n4, n5, e4, ok, r2.0, c32, c93)
+          rw (n1, m256, m257, m258, n3, n4, n5, n1024, e4, ok, r2.0, c32, c93)
             ((r.0, r.1, λ z. absurd (grind (z, ok)), λ z. absurd (grind (z, ok)),
               λ _. (refl, ap (λ t. t ++ [ c ]) r2.1), λ z. absurd (grind (z, ok))),
              sym (append-nil i.raw))
-      | inr nok ↦ absurd (refute nb (rw (e4, n1, n2, n3, n4, n5, nok) refl))
+      | inr nok ↦ absurd (refute nb (rw (e4, n1, n2, n3, n4, n5, n1024, nok) refl))
+    ]
+
+-- ---- (Wave 25) Paint and block marks: doc commands that change no shown byte
+
+abbrev pub Calm : List ℕ → Type 0
+Calm [] = ⊤
+Calm (b ∷ r) = (eqb b 125 ≡ false) × (eqb b 32 ≡ false) × (eqb b 10 ≡ false) × Calm r
+
+pub calm-append : (a b : List ℕ) → Calm a → Calm b → Calm (a ++ b)
+calm-append [] b ca cb = cb
+calm-append (x ∷ a) b ca cb = (ca.0, ca.1, ca.2, calm-append a b ca.3 cb)
+
+pub calm-one : (l : List ℕ) → Calm l → OneLine l
+calm-one [] c = tt
+calm-one (x ∷ l) c = (c.2, calm-one l c.3)
+
+-- Reading a command's bytes (none of them `}` or a space) only collects them.
+pub cmd-body : (i : Ink) (body : List ℕ) → i.mode ≡ 3 → Calm body → foldl ink_step i body ≡ record i { cmd = i.cmd ++ body }
+cmd-body i [] md c = ap (λ z. record i { cmd = z }) (sym (append-nil i.cmd))
+cmd-body i (b ∷ r) md c =
+    let st : ink_step i b ≡ record i { cmd = i.cmd ++ [ b ] } =
+        let n1 : eqb i.mode 1 ≡ false = rw md refl in
+        let n2 : eqb i.mode 2 ≡ false = rw md refl in
+        let y3 : eqb i.mode 3 ≡ true = rw md refl in
+        rw (n1, n2, y3, c.0, c.1) refl in
+    let md2 : (record i { cmd = i.cmd ++ [ b ] }).mode ≡ 3 = md in
+    ap (λ z. foldl ink_step z r) st
+    ∙ cmd-body (record i { cmd = i.cmd ++ [ b ] }) r md2 c.3
+    ∙ ap (λ z. record i { cmd = z }) (append_assoc i.cmd [ b ] r)
+
+abbrev pub Keeps : Ink → Ink → Type 0
+Keeps i j = (j.raw ≡ i.raw) × (j.mode ≡ 0) × (j.link ≡ i.link) × (j.seen ≡ i.seen) × (j.links ≡ i.links)
+
+pub keeps-trans : (i j k : Ink) → Keeps i j → Keeps j k → Keeps i k
+keeps-trans i j k a b = (b.0 ∙ a.0, b.1, b.2 ∙ a.2, b.3 ∙ a.3, b.4 ∙ a.4)
+
+-- A command changes none of raw, link, seen, links.
+pub apply-keeps : (s : Ink) (c : List ℕ) → ((apply_cmd s c).raw ≡ s.raw) × ((apply_cmd s c).link ≡ s.link)
+    × ((apply_cmd s c).seen ≡ s.seen) × ((apply_cmd s c).links ≡ s.links)
+apply-keeps s [] = (refl, refl, refl, refl)
+apply-keeps s (x ∷ r) =
+    elim (bool-cases (eqb x 102)) [ | inl a ↦ rw a (refl, refl, refl, refl) | inr a ↦
+    elim (bool-cases (eqb x 98)) [ | inl b ↦ rw (a, b) (refl, refl, refl, refl) | inr b ↦
+    elim (bool-cases (eqb x 70)) [ | inl c ↦ rw (a, b, c) (refl, refl, refl, refl) | inr c ↦
+    elim (bool-cases (eqb x 66)) [ | inl d ↦ rw (a, b, c, d) (refl, refl, refl, refl) | inr d ↦
+    elim (bool-cases (eqb x 117)) [ | inl f ↦ rw (a, b, c, d, f) (refl, refl, refl, refl) | inr f ↦
+    elim (bool-cases (eqb x 85)) [ | inl g ↦ rw (a, b, c, d, f, g) (refl, refl, refl, refl) | inr g ↦
+    elim (bool-cases (eqb x 115)) [ | inl h ↦ rw (a, b, c, d, f, g, h) (refl, refl, refl, refl) | inr h ↦
+    elim (bool-cases (eqb x 83)) [ | inl k ↦ rw (a, b, c, d, f, g, h, k) (refl, refl, refl, refl) | inr k ↦
+    elim (bool-cases (eqb x 108)) [ | inl l1 ↦ rw (a, b, c, d, f, g, h, k, l1) (refl, refl, refl, refl) | inr l1 ↦
+    elim (bool-cases (eqb x 114)) [ | inl l2 ↦ rw (a, b, c, d, f, g, h, k, l1, l2) (refl, refl, refl, refl) | inr l2 ↦
+    elim (bool-cases (eqb x 99)) [ | inl l3 ↦ rw (a, b, c, d, f, g, h, k, l1, l2, l3) (refl, refl, refl, refl) | inr l3 ↦
+    elim (bool-cases (eqb x 105)) [ | inl l4 ↦ rw (a, b, c, d, f, g, h, k, l1, l2, l3, l4) (refl, refl, refl, refl)
+      | inr l4 ↦ rw (a, b, c, d, f, g, h, k, l1, l2, l3, l4) (refl, refl, refl, refl)
+    ] ] ] ] ] ] ] ] ] ] ] ]
+
+-- One command, read where doc reads text.
+pub cmd-keeps : (i : Ink) (c : ℕ) (body : List ℕ) → i.mode ≡ 0 → Calm (c ∷ body) → Keeps i (foldl ink_step i (cmd c body))
+cmd-keeps i c body md cl =
+    let n1 : eqb i.mode 1 ≡ false = rw md refl in
+    let n2 : eqb i.mode 2 ≡ false = rw md refl in
+    let n3 : eqb i.mode 3 ≡ false = rw md refl in
+    let i1 = record i { mode = 1 } in
+    let s1 : ink_step i 92 ≡ i1 = rw (n1, n2, n3) refl in
+    let i2 = record i1 { mode = 3; cmd = [] } in
+    let s2 : ink_step i1 123 ≡ i2 = refl in
+    let i3 = record i2 { cmd = [] ++ (c ∷ body) } in
+    let s3 : foldl ink_step i2 (c ∷ body) ≡ i3 = cmd-body i2 (c ∷ body) refl cl in
+    let i4 = record (apply_cmd (close i3) (c ∷ body)) { mode = 0 } in
+    let s4 : ink_step i3 125 ≡ i4 = refl in
+    let path : foldl ink_step i (cmd c body) ≡ i4 =
+        ap (λ z. foldl ink_step z (123 ∷ ((c ∷ body) ++ [ 125 ]))) s1
+        ∙ ap (λ z. foldl ink_step z ((c ∷ body) ++ [ 125 ])) s2
+        ∙ foldl-append ink_step i2 (c ∷ body) [ 125 ]
+        ∙ ap (λ z. ink_step z 125) s3 ∙ s4 in
+    let k = apply-keeps (close i3) (c ∷ body) in
+    subst (λ z. Keeps i z) (sym path) (k.0, refl, k.1, k.2, k.3)
+
+pub keeps-app : (i : Ink) (a b : List ℕ) → Keeps i (foldl ink_step i a) → ((j : Ink) → j.mode ≡ 0 → Keeps j (foldl ink_step j b))
+    → Keeps i (foldl ink_step i (a ++ b))
+keeps-app i a b ka kb =
+    let j = foldl ink_step i a in
+    subst (λ z. Keeps i z) (sym (foldl-append ink_step i a b)) (keeps-trans i j (foldl ink_step j b) ka (kb j ka.1))
+
+pub hex-calm : (d : ℕ) → d < 16 → Calm [ hex_char d ]
+hex-calm d lt =
+    elim (bool-cases (ltb d 10)) [
+      | inl e ↦ rw e (grind (e), grind (e), grind (e), tt)
+      | inr e ↦ rw e (grind (e, lt), grind (e, lt), grind (e, lt), tt)
+    ]
+
+pub hex6-calm : (v : ℕ) → Calm (hex6 v)
+hex6-calm v =
+    let a = hex-calm (v / 1048576 % 16) omega in
+    let b = hex-calm (v / 65536 % 16) omega in
+    let c = hex-calm (v / 4096 % 16) omega in
+    let d = hex-calm (v / 256 % 16) omega in
+    let e = hex-calm (v / 16 % 16) omega in
+    let f = hex-calm (v % 16) omega in
+    (a.0, a.1, a.2, (b.0, b.1, b.2, (c.0, c.1, c.2, (d.0, d.1, d.2, (e.0, e.1, e.2, (f.0, f.1, f.2, tt))))))
+
+pub slot-calm : (f : ℕ) → Calm (slot_hex f)
+slot-calm f = elim (bool-cases (ltb f 16777216)) [
+  | inl e ↦ rw e tt
+  | inr e ↦ rw e (hex6-calm ((f - 16777216) % 16777216))
+]
+
+pub dec3-calm : (n : ℕ) → Calm (dec3 n)
+dec3-calm n =
+    let d1 : 48 + n / 100 % 10 < 58 = omega in
+    let d2 : 48 + n / 10 % 10 < 58 = omega in
+    let d3 : 48 + n % 10 < 58 = omega in
+    (grind (d1), grind (d1), grind (d1), (grind (d2), grind (d2), grind (d2), (grind (d3), grind (d3), grind (d3), tt)))
+
+pub letter-calm : (c : ℕ) (body : List ℕ) → 33 ≤ c → c < 125 → Calm body → Calm (c ∷ body)
+letter-calm c body a b cb = (grind (b), grind (a), grind (a), cb)
+
+pub cmd-k : (c : ℕ) (body : List ℕ) → 33 ≤ c → c < 125 → Calm body → (j : Ink) → j.mode ≡ 0 → Keeps j (foldl ink_step j (cmd c body))
+cmd-k c body a b cb j md = cmd-keeps j c body md (letter-calm c body a b cb)
+
+pub cmd-one : (c : ℕ) (body : List ℕ) → 33 ≤ c → c < 125 → Calm body → OneLine (cmd c body)
+cmd-one c body a b cb =
+    let lc = letter-calm c body a b cb in
+    (refl, (refl, (lc.2, one-append body [ 125 ] (calm-one body lc.3) (refl, tt))))
+
+pub ul-range : (p : ℕ) (k : ℕ) (t f : ℕ) → 33 ≤ t → t < 125 → 33 ≤ f → f < 125 → (33 ≤ cond (eqb (p / k % 2) 1) t f) × (cond (eqb (p / k % 2) 1) t f < 125)
+ul-range p k t f a b c d = elim (bool-cases (eqb (p / k % 2) 1)) [ | inl e ↦ rw e (a, b) | inr e ↦ rw e (c, d) ]
+
+pub al-range : (a : ℕ) → (33 ≤ cond (eqb (a % 4) 1) 114 (cond (eqb (a % 4) 2) 99 108)) × (cond (eqb (a % 4) 1) 114 (cond (eqb (a % 4) 2) 99 108) < 125)
+al-range a = elim (bool-cases (eqb (a % 4) 1)) [
+  | inl e ↦ rw e (omega, omega)
+  | inr e ↦ elim (bool-cases (eqb (a % 4) 2)) [ | inl f ↦ rw (e, f) (omega, omega) | inr f ↦ rw (e, f) (omega, omega) ]
+]
+
+pub paint-keeps : (p : ℕ) (j : Ink) → j.mode ≡ 0 → Keeps j (foldl ink_step j (paint_text p))
+paint-keeps p j md =
+    let u = ul-range p 1125899906842624 117 85 omega omega omega omega in
+    let t = ul-range p 2251799813685248 115 83 omega omega omega omega in
+    let lu = cond (eqb (p / 1125899906842624 % 2) 1) 117 85 in
+    let ls = cond (eqb (p / 2251799813685248 % 2) 1) 115 83 in
+    let c1 = cmd 102 (slot_hex (p % 33554432)) in
+    let c2 = cmd 98 (slot_hex (p / 33554432 % 33554432)) in
+    let c3 = cmd lu [] in
+    let c4 = cmd ls [] in
+    keeps-app j c1 (c2 ++ (c3 ++ c4)) (cmd-k 102 (slot_hex (p % 33554432)) omega omega (slot-calm (p % 33554432)) j md)
+      (λ j2 m2. keeps-app j2 c2 (c3 ++ c4) (cmd-k 98 (slot_hex (p / 33554432 % 33554432)) omega omega (slot-calm (p / 33554432 % 33554432)) j2 m2)
+        (λ j3 m3. keeps-app j3 c3 c4 (cmd-k lu [] u.0 u.1 tt j3 m3)
+          (λ j4 m4. cmd-k ls [] t.0 t.1 tt j4 m4)))
+
+pub attr-keeps : (a : ℕ) (j : Ink) → j.mode ≡ 0 → Keeps j (foldl ink_step j (attr_text a))
+attr-keeps a j md =
+    let r = al-range a in
+    let la = cond (eqb (a % 4) 1) 114 (cond (eqb (a % 4) 2) 99 108) in
+    let dg = dec3 (min (a / 4) 999) in
+    keeps-app j (cmd la []) (cmd 105 dg) (cmd-k la [] r.0 r.1 tt j md)
+      (λ j2 m2. cmd-k 105 dg omega omega (dec3-calm (min (a / 4) 999)) j2 m2)
+
+pub big-keeps : (x : ℕ) (j : Ink) → j.mode ≡ 0 → Keeps j (foldl ink_step j (rnd_big x))
+big-keeps x j md = elim (bool-cases (leb paint_base x)) [
+  | inl e ↦ rw e (paint-keeps (x - paint_base) j md)
+  | inr e ↦ rw e (attr-keeps (x - 1024) j md)
+]
+
+pub big-one : (x : ℕ) → OneLine (rnd_big x)
+big-one x = elim (bool-cases (leb paint_base x)) [
+  | inl e ↦
+      let p = x - paint_base in
+      let u = ul-range p 1125899906842624 117 85 omega omega omega omega in
+      let t = ul-range p 2251799813685248 115 83 omega omega omega omega in
+      let lu = cond (eqb (p / 1125899906842624 % 2) 1) 117 85 in
+      let ls = cond (eqb (p / 2251799813685248 % 2) 1) 115 83 in
+      let c1 = cmd 102 (slot_hex (p % 33554432)) in
+      let c2 = cmd 98 (slot_hex (p / 33554432 % 33554432)) in
+      rw e (one-append c1 (c2 ++ (cmd lu [] ++ cmd ls [])) (cmd-one 102 (slot_hex (p % 33554432)) omega omega (slot-calm (p % 33554432)))
+             (one-append c2 (cmd lu [] ++ cmd ls []) (cmd-one 98 (slot_hex (p / 33554432 % 33554432)) omega omega (slot-calm (p / 33554432 % 33554432)))
+             (one-append (cmd lu []) (cmd ls []) (cmd-one lu [] u.0 u.1 tt) (cmd-one ls [] t.0 t.1 tt))))
+  | inr e ↦
+      let a = x - 1024 in
+      let r = al-range a in
+      let la = cond (eqb (a % 4) 1) 114 (cond (eqb (a % 4) 2) 99 108) in
+      let dg = dec3 (min (a / 4) 999) in
+      rw e (one-append (cmd la []) (cmd 105 dg) (cmd-one la [] r.0 r.1 tt) (cmd-one 105 dg omega omega (dec3-calm (min (a / 4) 999))))
+]
+
+pub step-big : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → leb 1024 x ≡ true → Step L m i x
+step-big L m i x r nb big =
+    let e4 : eqb m.q 4 ≡ false = grind (r.1) in
+    let n0 : ltb x 256 ≡ false = grind (big) in
+    let a1 : eqb x 256 ≡ false = grind (big) in
+    let a2 : eqb x 257 ≡ false = grind (big) in
+    let a3 : eqb x 258 ≡ false = grind (big) in
+    let a4 : eqb x 259 ≡ false = grind (big) in
+    let a5 : eqb x 260 ≡ false = grind (big) in
+    let a6 : eqb x 261 ≡ false = grind (big) in
+    let st3 : (eqb x 256 || eqb x 257 || eqb x 258) ≡ false = rw (a1, a2, a3) refl in
+    let u : unmark1 x ≡ [] = rw n0 refl in
+    let rx : rnd x ≡ rnd_big x = rw (n0, a1, a2, a3, a4, a5, a6, big) refl in
+    elim (bool-cases (eqb m.q 0 || eqb m.q 1)) [
+      | inl e01 ↦
+          let am : astep m x ≡ m = rw (e4, n0, st3, a4, a5, a6, big, e01) refl in
+          let q1 : m.q < 2 = grind (e01) in
+          let md : i.mode ≡ 0 = rel-mode L m i r q1 in
+          let k = big-keeps x i md in
+          let j = foldl ink_step i (rnd_big x) in
+          let res : Rel L m j × (j.raw ≡ i.raw ++ []) =
+              ((k.4 ∙ r.0, r.1,
+                λ z. (k.1, k.2 ∙ (r.2 z).1),
+                λ z. (k.1, rw k.2 ((r.3 z).1), k.3 ∙ (r.3 z).2),
+                λ z. absurd (omega (q1, z)),
+                λ z. absurd (omega (q1, z))), k.0 ∙ sym (append-nil i.raw)) in
+          rw (am, u, rx) res
+      | inr e01 ↦ absurd (refute nb (rw (e4, n0, st3, a4, a5, a6, big, e01) refl))
     ]
 
 pub sim-step : (L : List (List ℕ)) (m : MS) (i : Ink) (x : ℕ) → Rel L m i → eqb (astep m x).q 4 ≡ false → Step L m i x
@@ -365,7 +581,11 @@ sim-step L m i x r nb =
       | inr b ↦
     elim (bool-cases (eqb x 261)) [
       | inl c ↦ let xc : x ≡ 261 = grind (c) in subst (λ y. eqb (astep m y).q 4 ≡ false → Step L m i y) (sym xc) (step-261 L m i r) nb
-      | inr c ↦ let gt : 261 < x = grind (ge, st, a, b, c) in step-tgt L m i x r nb gt
+      | inr c ↦ let gt : 261 < x = grind (ge, st, a, b, c) in
+          elim (bool-cases (leb 1024 x)) [
+            | inl big ↦ step-big L m i x r nb big
+            | inr sm ↦ step-tgt L m i x r nb gt (grind (sm))
+          ]
     ] ] ] ] ]
 
 pub sim : (L : List (List ℕ)) (xs : List ℕ) (m : MS) (i : Ink) → Rel L m i → eqb (foldl astep m xs).q 4 ≡ false
@@ -421,12 +641,13 @@ one-step m x nb =
     elim (bool-cases (eqb x 259)) [ | inl d ↦ rw (ge, a, b, c, d) (refl, tt) | inr d ↦
     elim (bool-cases (eqb x 260)) [ | inl f ↦ rw (ge, a, b, c, d, f) (refl, tt) | inr f ↦
     elim (bool-cases (eqb x 261)) [ | inl g ↦ rw (ge, a, b, c, d, f, g) (refl, tt) | inr g ↦
+    elim (bool-cases (leb 1024 x)) [ | inl big ↦ rw (ge, a, b, c, d, f, g, big) (big-one x) | inr sm ↦
     elim (bool-cases (eqb m.q 2 && leb 512 x && tbyte ((x - 512) % 256))) [
-      | inl ok ↦ rw (ge, a, b, c, d, f, g) (grind (ok), tt)
+      | inl ok ↦ rw (ge, a, b, c, d, f, g, sm) (grind (ok), tt)
       | inr nok ↦
           let st : (eqb x 256 || eqb x 257 || eqb x 258) ≡ false = rw (a, b, c) refl in
-          absurd (refute nb (rw (e4, ge, st, d, f, g, nok) refl))
-    ] ] ] ] ] ] ] ] ]
+          absurd (refute nb (rw (e4, ge, st, d, f, g, sm, nok) refl))
+    ] ] ] ] ] ] ] ] ] ]
 
 pub one-run : (xs : List ℕ) (m : MS) → eqb (foldl astep m xs).q 4 ≡ false → OneLine (render xs)
 one-run [] m _ = tt

@@ -19,7 +19,7 @@ from Rattle.doc.specs.Format use starts, fence, heading_mark, subheading_mark, i
 from Rattle.html.specs.Bytes use is_ws, same, all, is_digit
 from Rattle.html.specs.Entity use dec_value, CAP
 from Rattle.html.specs.Ascii use ascii
-from Rattle.html.specs.Url use link_target
+from Rattle.html.specs.Url use link_target, hex_char
 pub from Rattle.html.specs.Attrs use find_attr
 from Rattle.html.types use FieldKind, TextField, HiddenField, SubmitField, ShownField, PasswordField, CheckField, RadioField, SelectField, ResetField, Form
 from Rattle.html.types use Field as HField
@@ -268,11 +268,46 @@ esc (b ∷ r) = cond (special b) (92 ∷ (b ∷ esc r)) (b ∷ esc r)
 -- span is empty). `render` writes items as doc text: a byte that doc reads as mark-up gets a `\`
 -- in front (`esc`), each mark becomes its byte of mark-up.
 
+-- (Wave 25) Two more kinds of mark, each written as doc commands (`\{…}`, doc's
+-- `specs/Inline.antt`): from 2^56, a span's paint `p` (`paint_text`: its text colour, background,
+-- underline and line-through), and from 1024 below that, a block's alignment and indent `a`
+-- (`attr_text`). A target byte (512 + b) is below 1024.
+abbrev pub paint_base : ℕ
+paint_base = 72057594037927936
+
+abbrev pub cmd : ℕ → List ℕ → List ℕ
+cmd c body = 92 ∷ (123 ∷ (c ∷ (body ++ [ 125 ])))
+
+-- Six hex digits of v (below 2^24).
+abbrev pub hex6 : ℕ → List ℕ
+hex6 v = [ hex_char (v / 1048576 % 16), hex_char (v / 65536 % 16), hex_char (v / 4096 % 16), hex_char (v / 256 % 16),
+           hex_char (v / 16 % 16), hex_char (v % 16) ]
+
+-- A colour slot (0 none, else 2^24 + 0xRRGGBB) as a command's argument.
+abbrev pub slot_hex : ℕ → List ℕ
+slot_hex f = cond (ltb f 16777216) [] (hex6 ((f - 16777216) % 16777216))
+
+abbrev pub paint_text : ℕ → List ℕ
+paint_text p =
+    cmd 102 (slot_hex (p % 33554432)) ++ (cmd 98 (slot_hex (p / 33554432 % 33554432))
+    ++ (cmd (cond (eqb (p / 1125899906842624 % 2) 1) 117 85) [] ++ cmd (cond (eqb (p / 2251799813685248 % 2) 1) 115 83) []))
+
+-- Three decimal digits of n (below 1000).
+abbrev pub dec3 : ℕ → List ℕ
+dec3 n = [ 48 + n / 100 % 10, 48 + n / 10 % 10, 48 + n % 10 ]
+
+abbrev pub attr_text : ℕ → List ℕ
+attr_text a = cmd (cond (eqb (a % 4) 1) 114 (cond (eqb (a % 4) 2) 99 108)) [] ++ cmd 105 (dec3 (min (a / 4) 999))
+
+abbrev pub rnd_big : ℕ → List ℕ
+rnd_big x = cond (leb paint_base x) (paint_text (x - paint_base)) (attr_text (x - 1024))
+
 abbrev pub rnd : ℕ → List ℕ
 rnd x =
     cond (ltb x 256) (cond (special x) [ 92, x ] [ x ])
     (cond (eqb x 256) [ 42 ] (cond (eqb x 257) [ 95 ] (cond (eqb x 258) [ 96 ]
-    (cond (eqb x 259) [ 93 ] (cond (eqb x 260) [ 91 ] (cond (eqb x 261) [ 32 ] [ (x - 512) % 256 ]))))))
+    (cond (eqb x 259) [ 93 ] (cond (eqb x 260) [ 91 ] (cond (eqb x 261) [ 32 ]
+    (cond (leb 1024 x) (rnd_big x) [ (x - 512) % 256 ])))))))
 
 abbrev pub render : List ℕ → List ℕ
 render [] = []
@@ -356,6 +391,7 @@ bstart base = record {
   blocks = []; links = []; lines = []; words = []; word = []; kind = 0; pre = false; prebuf = [];
   head = false; title = false; in_a = false; target = []; label = []; base = base;
   wb = false; wi = false; wc = false; hb = false; hi = false; hc = false; sp = false; pc = false; any = false;
+  wp = 0; hp = 0; wa = 0; ha = 0;
 }
 
 -- The mark m if a style asked for (w) is not the one the marks have on (h).
@@ -364,14 +400,20 @@ tog w h m = cond w (cond h [] [ m ]) (cond h [ m ] [])
 
 -- The marks to write in front of the next byte of the page: a pending close of a link's span,
 -- the styles that changed, and the open link's span if it is not open in this block yet.
+-- (Wave 25) A paint or block mark `base + w` if the one asked for (w, below 2^56) is not the one
+-- written (h).
+abbrev pub ptog : ℕ → ℕ → ℕ → List ℕ
+ptog w h base = cond (eqb w h || leb paint_base w) [] [ base + w ]
+
 abbrev pub pending : Builder → List ℕ
 pending s =
     cond s.pc [ 259 ] [] ++ (tog s.wb s.hb 256 ++ (tog s.wi s.hi 257 ++ (tog s.wc s.hc 258
-    ++ cond (s.in_a && not s.sp) (260 ∷ (tbytes s.target ++ [ 261 ])) [])))
+    ++ (ptog s.wp s.hp paint_base ++ (ptog s.wa s.ha 1024
+    ++ cond (s.in_a && not s.sp) (260 ∷ (tbytes s.target ++ [ 261 ])) [])))))
 
 -- Once they are written.
 abbrev pub emitted : Builder → Builder
-emitted s = record s { pc = false; sp = s.in_a; hb = s.wb; hi = s.wi; hc = s.wc; any = s.any || s.in_a }
+emitted s = record s { pc = false; sp = s.in_a; hb = s.wb; hi = s.wi; hc = s.wc; any = s.any || s.in_a; hp = s.wp; ha = s.wa }
 
 -- Text is read as bytes (each `% 256`; the tokenizer's text is bytes already, so this changes
 -- nothing for its tokens).
@@ -402,7 +444,7 @@ abbrev pub flush : Builder → Builder
 flush s = record s {
   blocks = s.blocks ++ (made s ++ s.links); links = []; lines = []; words = []; word = []; pre = false; prebuf = [];
   label = cond s.in_a (s.label ++ [ 32 ]) s.label; wb = false; wi = false; wc = false; hb = false; hi = false; hc = false;
-  sp = false; pc = false;
+  sp = false; pc = false; wp = 0; hp = 0; wa = 0; ha = 0;
 }
 
 -- <br>: a line feed in `pre`, else a new line of the block.
@@ -461,13 +503,31 @@ is_italic n = same n n_i || same n n_em || same n n_cite || same n n_var
 abbrev pub is_code : List ℕ → Bool
 is_code n = same n n_code || same n n_kbd || same n n_samp || same n n_tt
 
+-- (Wave 25) The style pass's paint tag (`Style.antt`, `sy_ptok`): a name of 10 bytes starting
+-- with `P` (80; the tokenizer writes tag names in lower case, so no page tag has it), then the
+-- span paint in 7 bytes and the block's alignment and indent in 2, most significant first.
+abbrev pub pb : List ℕ → ℕ → ℕ
+pb n i = get_or n i 0 % 256
+
+abbrev pub is_paint : List ℕ → Bool
+is_paint n = eqb (length n) 10 && eqb (pb n 0) 80
+
+abbrev pub paint_of : List ℕ → ℕ
+paint_of n = pb n 1 * 281474976710656 + pb n 2 * 1099511627776 + pb n 3 * 4294967296 + pb n 4 * 16777216
+    + pb n 5 * 65536 + pb n 6 * 256 + pb n 7
+
+abbrev pub attrs_of : List ℕ → ℕ
+attrs_of n = pb n 8 * 256 + pb n 9
+
 -- A style that ends while its marks have it on ends at the end of the word being read, if any.
+-- (Wave 25) The paint tag sets the paint and block marks asked for.
 abbrev pub style : Builder → List ℕ → Bool → Builder
 style s n on =
     cond (is_bold n) (cond (not on && s.hb && has_word s) (record s { wb = false; hb = false; word = s.word ++ [ 256 ] }) (record s { wb = on }))
     (cond (is_italic n) (cond (not on && s.hi && has_word s) (record s { wi = false; hi = false; word = s.word ++ [ 257 ] }) (record s { wi = on }))
     (cond (is_code n) (cond (not on && s.hc && has_word s) (record s { wc = false; hc = false; word = s.word ++ [ 258 ] }) (record s { wc = on }))
-    s))
+    (cond (is_paint n) (record s { wp = paint_of n; wa = attrs_of n })
+    s)))
 
 abbrev pub on_start : Builder → List ℕ → List Attr → Builder
 on_start s n attrs =
