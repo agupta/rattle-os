@@ -1,0 +1,204 @@
+#![targets("x86_64-linux")]
+
+//! `demo` writes the file of a sample profile (two cookies, three visits, two bookmarks) to
+//! standard output, after checking that it decodes to a profile that encodes to the same bytes.
+//! `demo dump` reads a profile's file (at most 16 MiB) from standard input and prints one line for
+//! each item, strings in hex: `cookie NAME VALUE DOMAIN PATH H S O EXPIRY` (`-` for none), `visit
+//! URL TITLE TIME`, `mark URL TITLE`; then `same` if encoding the profile again gives the input.
+//! A file that does not decode prints `error N` (1 short, 2 magic, 3 version, 4 checksum,
+//! 5 malformed, 6 invalid). Exit status 0, or 1 for an error, 2 for I/O.
+
+use jar::Cookie;
+use profile::{decode, encode, Error, Profile};
+use std::io;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const MAX_INPUT: usize = 1 << 24;
+
+fn write(fd: u32, text: &[u8]) -> bool
+    always io { ⊤ }
+{
+    match io::write_all(fd, text) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+#[partial]
+fn push_decimal(out: &mut Vec<u8>, n: u64) {
+    if n >= 10 {
+        push_decimal(out, n / 10);
+    }
+    out.push(48 + (n % 10) as u8);
+}
+
+#[partial]
+fn push_hex(out: &mut Vec<u8>, s: &[u8]) {
+    if s.len() == 0 {
+        out.push(46);
+    }
+    for &b in s {
+        let hi = b / 16;
+        let lo = b % 16;
+        out.push(if hi < 10 { 48 + hi } else { 87 + hi });
+        out.push(if lo < 10 { 48 + lo } else { 87 + lo });
+    }
+}
+
+#[partial]
+fn bytes(s: &[u8]) -> Vec<u8> {
+    let mut v = Vec::new();
+    v.extend_from_bytes(s);
+    v
+}
+
+#[partial]
+fn cookie(name: &[u8], value: &[u8], path: &[u8], secure: bool, expiry: Option<u64>) -> Cookie {
+    Cookie {
+        name: bytes(name),
+        value: bytes(value),
+        domain: bytes(b"site.test"),
+        path: bytes(path),
+        host_only: true,
+        secure,
+        http_only: !secure,
+        expiry,
+    }
+}
+
+#[partial]
+fn sample() -> Profile {
+    let mut p = Profile::new();
+    let mut cs = Vec::new();
+    cs.push(cookie(b"sid", b"31d4d96e407aad42", b"/", true, None));
+    cs.push(cookie(b"lang", b"en-US", b"/docs", false, Some(1_800_000_000)));
+    p.set_cookies(&cs);
+    p.record_visit(b"http://site.test/", b"Home", 1_700_000_000);
+    p.record_visit(b"http://site.test/docs", b"Docs", 1_700_000_100);
+    p.record_visit(b"https://other.test/", b"Other", 1_700_000_050);
+    p.add_bookmark(b"http://site.test/", b"Site");
+    p.add_bookmark(b"https://other.test/", b"Other \xe2\x80\x94 page");
+    p
+}
+
+#[partial]
+fn flag(out: &mut Vec<u8>, b: bool) {
+    out.push(32);
+    out.push(if b { 49 } else { 48 });
+}
+
+#[partial]
+fn dump(p: &Profile, out: &mut Vec<u8>) {
+    for c in p.cookies.as_slice() {
+        out.extend_from_slice(b"cookie ");
+        push_hex(out, &c.name);
+        out.push(32);
+        push_hex(out, &c.value);
+        out.push(32);
+        push_hex(out, &c.domain);
+        out.push(32);
+        push_hex(out, &c.path);
+        flag(out, c.host_only);
+        flag(out, c.secure);
+        flag(out, c.http_only);
+        out.push(32);
+        match c.expiry {
+            Some(t) => push_decimal(out, t),
+            None => out.push(45),
+        }
+        out.push(10);
+    }
+    for v in p.history.as_slice() {
+        out.extend_from_slice(b"visit ");
+        push_hex(out, &v.url);
+        out.push(32);
+        push_hex(out, &v.title);
+        out.push(32);
+        push_decimal(out, v.time);
+        out.push(10);
+    }
+    for m in p.bookmarks.as_slice() {
+        out.extend_from_slice(b"mark ");
+        push_hex(out, &m.url);
+        out.push(32);
+        push_hex(out, &m.title);
+        out.push(10);
+    }
+}
+
+#[partial]
+fn code(e: Error) -> u64 {
+    match e {
+        Error::Short => 1,
+        Error::Magic => 2,
+        Error::Version => 3,
+        Error::Checksum => 4,
+        Error::Malformed => 5,
+        Error::Invalid => 6,
+    }
+}
+
+#[partial]
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let dumping = match arguments.next_bytes() {
+        Some(a) => a == b"dump",
+        None => false,
+    };
+    if !dumping {
+        let p = sample();
+        let file = encode(&p);
+        let again = match decode(file.as_slice()) {
+            Ok(q) => encode(&q),
+            Err(_) => return 1,
+        };
+        if again.as_slice() != file.as_slice() {
+            return 1;
+        }
+        if !write(OUTPUT, file.as_slice()) {
+            return 2;
+        }
+        return 0;
+    }
+    let mut input = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            break;
+        }
+        if count > 4096 || input.len() > MAX_INPUT {
+            return 2;
+        }
+        input.extend_from_slice(buffer.split_at(count).0);
+    }
+    let mut out = Vec::new();
+    let status = match decode(input.as_slice()) {
+        Ok(p) => {
+            dump(&p, &mut out);
+            if encode(&p).as_slice() == input.as_slice() {
+                out.extend_from_slice(b"same\n");
+            } else {
+                out.extend_from_slice(b"differs\n");
+            }
+            0
+        }
+        Err(e) => {
+            out.extend_from_slice(b"error ");
+            push_decimal(&mut out, code(e));
+            out.push(10);
+            1
+        }
+    };
+    if !write(OUTPUT, out.as_slice()) {
+        return 2;
+    }
+    status
+}
