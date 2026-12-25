@@ -128,7 +128,7 @@ class Page:
 
     def reveal_link(self, k):
         """Shows the first line with a cell of link k (browse's `reveal_link`)."""
-        found = [i for i, l in enumerate(self.lines) if any(m // 8 == k + 1 for _, m in l[4])]
+        found = [i for i, l in enumerate(self.lines) if any(link_of_mark(m) == k + 1 for _, m in l[4])]
         if found:
             self.reveal(found[0])
 
@@ -180,7 +180,7 @@ def field_link(data, k):
 
 def line_links(line):
     """The links with cells on a line, in order (a link once per run of its cells)."""
-    return [m // 8 - 1 for _, m in line[4] if m // 8]
+    return [link_of_mark(m) - 1 for _, m in line[4] if link_of_mark(m)]
 
 
 def block_of(lines, i):
@@ -349,8 +349,8 @@ class Browser:
         i = p.top + row
         if row < p.rows and i < len(p.lines) and len(p.lines[i][1]) <= col < len(p.lines[i][1]) + len(p.lines[i][4]):
             m = p.lines[i][4][col - len(p.lines[i][1])][1]
-            if m // 8 and m // 8 - 1 < len(p.links):
-                k = m // 8 - 1
+            if link_of_mark(m) and link_of_mark(m) - 1 < len(p.links):
+                k = link_of_mark(m) - 1
                 j = field_link(p.data, k)
                 t = p.typing()
                 if j is not None and t is not None:
@@ -383,7 +383,7 @@ class Browser:
         view = Surface(COLUMNS * 8, ROWS * 16, PAGE)
         for r in range(ROWS):
             i = p.top + r
-            view.row(16 * r, p.lines[i] if i < len(p.lines) else ("gap", "", "", b"", []), p.sel)
+            view.row(16 * r, p.lines[i] if i < len(p.lines) else ("gap", "", "", b"", [], 0), p.sel)
             if i < len(p.lines) and p.lines[i][0] == "figure":
                 draw_pic_rows(view, p, i, 16 * r)
         s.blit(view, VIEW_X, VIEW_Y)

@@ -107,12 +107,61 @@ def chars(b):
     return b.decode("utf-8", "replace")
 
 
+def colour_of(r):
+    """A command's colour (wave 25): 2^24 + 0xRRGGBB for exactly six hex digits, else 0."""
+    if len(r) == 6 and all(chr(b) in "0123456789abcdefABCDEF" for b in r):
+        return (1 << 24) + int(r.decode(), 16)
+    return 0
+
+
+def indent_val(r):
+    if r and all(48 <= b <= 57 for b in r):
+        return min(int(r.decode()), 999)
+    return 0
+
+
+def link_of_mark(m):
+    """A mark's link number (0, or k + 1): 51 bits above the three style bits."""
+    return m // 8 % (1 << 51)
+
+
+def paint_of_mark(m):
+    return m >> 54
+
+
+ATTRS = {}   # inline() leaves the block's attributes here: align, indent, bfg, bbg
+
+
 def inline(text, links):
-    """The cells of a text with mark-up; the targets of its links are appended to `links`."""
-    st = {"out": [], "cur": b"", "b": 0, "i": 0, "c": 0, "link": 0, "mode": 0, "tgt": b"", "seen": False}
+    """The cells of a text with mark-up; the targets of its links are appended to `links`. Since
+    wave 25 a mark also holds the span's paint (fg, bg, underline, line-through) from bit 54, and
+    `\\{CMD}` commands set it and the block's attributes (left in ATTRS)."""
+    st = {"out": [], "cur": b"", "b": 0, "i": 0, "c": 0, "link": 0, "mode": 0, "tgt": b"", "seen": False,
+          "fg": 0, "bg": 0, "u": 0, "s": 0, "cmd": b""}
+    ATTRS.clear()
+    ATTRS.update(align=0, indent=0, bfg=0, bbg=0)
 
     def mark():
-        return st["b"] + 2 * st["i"] + 4 * st["c"] + 8 * st["link"]
+        paint = st["fg"] + (st["bg"] << 25) + (st["u"] << 50) + (st["s"] << 51)
+        return st["b"] + 2 * st["i"] + 4 * st["c"] + 8 * (st["link"] % (1 << 51)) + (paint << 54)
+
+    def apply(cmd):
+        if not cmd:
+            return
+        c, r = cmd[0], cmd[1:]
+        key = {102: "fg", 98: "bg"}.get(c)
+        if key:
+            st[key] = colour_of(r)
+        elif c in (70, 66):
+            ATTRS["bfg" if c == 70 else "bbg"] = colour_of(r)
+        elif c in (117, 85):
+            st["u"] = 1 if c == 117 else 0
+        elif c in (115, 83):
+            st["s"] = 1 if c == 115 else 0
+        elif c in (108, 114, 99):
+            ATTRS["align"] = {108: 0, 114: 1, 99: 2}[c]
+        elif c == 105:
+            ATTRS["indent"] = indent_val(r)
 
     def close():
         st["out"] += [(ch, mark()) for ch in chars(st["cur"])]
@@ -135,8 +184,21 @@ def inline(text, links):
 
     for b in text:
         if st["mode"] == 1:
-            put(b)
-            st["mode"] = 0
+            if b == 123:
+                st["mode"], st["cmd"] = 3, b""
+            else:
+                put(b)
+                st["mode"] = 0
+        elif st["mode"] == 3:
+            if b == 125:
+                close()
+                apply(st["cmd"])
+                st["mode"] = 0
+            elif b == 32:
+                put(b)
+                st["mode"] = 0
+            else:
+                st["cmd"] += bytes([b])
         elif st["mode"] == 2:
             if b == 32:
                 begin()
@@ -251,8 +313,21 @@ def layout(blocks, columns, links=None, sizes=None):
     links = [] if links is None else links
     lines = []
 
-    def line(style, prefix, cells, target=b""):
-        return (style, prefix, "".join(ch for ch, _ in cells), target, cells)
+    def line(style, prefix, cells, target=b"", paint=0):
+        return (style, prefix, "".join(ch for ch, _ in cells), target, cells, paint)
+
+    def placed(style, texts, first, nxt):
+        """(wave 25) The block's lines with its attributes (ATTRS, from inline): each prefix is the
+        indent (at most w - 3), the marker, then the alignment's spaces in the room left."""
+        ind = min(ATTRS["indent"], w - 3)
+        room = w - ind - len(first)
+        paint = (ATTRS["bfg"] % (1 << 25)) + ((ATTRS["bbg"] % (1 << 25)) << 25)
+        out = []
+        for i, t in enumerate(texts):
+            left = max(room - len(t), 0)
+            pad = left // 2 if ATTRS["align"] == 2 else left if ATTRS["align"] == 1 else 0
+            out.append(line(style, " " * ind + (first if i == 0 else nxt) + " " * pad, t, b"", paint))
+        return out
 
     for b in blocks:
         kind = b[0]
@@ -263,8 +338,9 @@ def layout(blocks, columns, links=None, sizes=None):
                 texts += [l[i:i + w] for i in range(0, len(l), w)] or [[]]
             lines += [line("code", "", t) for t in texts]
         elif kind == "item":
-            texts = wrap(words(inline(b[1], links)), w - 2)
-            lines += [line("bullet", "- " if i == 0 else "  ", t) for i, t in enumerate(texts)]
+            cells = inline(b[1], links)
+            texts = wrap(words(cells), max(w - 2 - min(ATTRS["indent"], w - 3), 0))
+            lines += placed("bullet", texts, "- ", "  ")
         elif kind == "link":
             links.append(b[1])
             cells = [(ch, 8 * len(links)) for ch in chars(b[2] or b[1])]
@@ -275,21 +351,31 @@ def layout(blocks, columns, links=None, sizes=None):
             lines += [line("body", "", t) for t in wrap(words(cells), w)]
         elif kind == "image":
             if b[1] in sizes:
-                lines += [("figure", "", "", b[1], [])] * sizes[b[1]]
+                lines += [("figure", "", "", b[1], [], 0)] * sizes[b[1]]
             else:
                 label = b"[image: " + b[2] + b"]" if b[2] else b"[image]"
                 lines += [line("body", "", t) for t in wrap(words(plain(chars(label))), w)]
         elif kind == "para":
-            texts = wrap(words(inline(b"".join(l + b" " for l in b[1]), links)), w)
-            lines += [line("body", "", t) for t in texts]
+            cells = inline(b"".join(l + b" " for l in b[1]), links)
+            texts = wrap(words(cells), w - min(ATTRS["indent"], w - 3))
+            lines += placed("body", texts, "", "")
         else:
-            texts = wrap(words(inline(b[1], links)), w)
-            lines += [line("title" if kind == "heading" else "subtitle", "", t) for t in texts]
-        lines.append(("gap", "", "", b"", []))
+            cells = inline(b[1], links)
+            texts = wrap(words(cells), w - min(ATTRS["indent"], w - 3))
+            lines += placed("title" if kind == "heading" else "subtitle", texts, "", "")
+        lines.append(("gap", "", "", b"", [], 0))
     return lines
 
 
 # ---- Pixels.
+def line_colours(style, lp):
+    """A line's text colour and background: the block's (its paint, wave 25) or the style's."""
+    f, b = lp % (1 << 25), (lp >> 25) % (1 << 25)
+    fg = f % (1 << 24) if f >= (1 << 24) else FG[style]
+    bg = b % (1 << 24) if b >= (1 << 24) else CODE_BG if style == "code" else PAGE
+    return fg, bg
+
+
 class Surface:
     def __init__(self, w, h, color):
         self.w, self.h, self.p = w, h, [color] * (w * h)
@@ -317,31 +403,40 @@ class Surface:
                 for gx in range(8):
                     self.set(x + 8 * i + gx, y + gy, fg if g[gy][gx] else bg)
 
-    def cells(self, x, y, cells, style, sel=None):
+    def cells(self, x, y, cells, style, sel=None, lp=0):
         """Cells drawn styled (doc's `cells_px`): bold is the glyph OR its copy one pixel right, a
-        link is underlined (the cell's bottom row); colours: the mark colours for a cell of the
-        selected link, else link, code, italic, or the line's colour."""
+        link (or, wave 25, an underlined span) is underlined (the cell's bottom row), a struck span
+        has row 8 drawn; colours: the mark colours for a cell of the selected link, else the span's
+        colour, else link, code, italic, or the line's colour; background: the span's or the line's."""
+        lfg, lbg = line_colours(style, lp)
         for i, (ch, m) in enumerate(cells):
-            link = m // 8
+            link = link_of_mark(m)
+            p = paint_of_mark(m)
+            pf, pb = p % (1 << 25), (p >> 25) % (1 << 25)
             if sel is not None and link == sel + 1:
                 fg, bg = MARK_FG, MARK_BG
             else:
-                bg = CODE_BG if style == "code" else PAGE
-                fg = LINK_FG if link else CODE_FG if m // 4 % 2 else ITALIC_FG if m // 2 % 2 else FG[style]
+                bg = pb % (1 << 24) if pb >= (1 << 24) else lbg
+                fg = (pf % (1 << 24) if pf >= (1 << 24) else LINK_FG if link else CODE_FG if m // 4 % 2
+                      else ITALIC_FG if m // 2 % 2 else lfg)
+            under = link > 0 or (p >> 50) % 2 == 1
+            strike = (p >> 51) % 2 == 1
             c = ord(ch)
             for gy in range(16):
                 for gx in range(8):
                     on = (table.on(c, gx, gy) or (m % 2 == 1 and gx > 0 and table.on(c, gx - 1, gy))
-                          or (link > 0 and gy == 15))
+                          or (under and gy == 15) or (strike and gy == 8))
                     self.set(x + 8 * i + gx, y + gy, fg if on else bg)
 
     def row(self, y, line, sel=None):
-        """One laid-out line in the 16-pixel band from y (doc's `band_px`)."""
-        style, prefix, _, _, cells = line
-        bg = CODE_BG if style == "code" else PAGE
+        """One laid-out line in the 16-pixel band from y (doc's `band_px`); since wave 25 in the
+        block's colours if its line has them."""
+        style, prefix, cells = line[0], line[1], line[4]
+        lp = line[5] if len(line) > 5 else 0
+        fg, bg = line_colours(style, lp)
         self.fill_rect(0, y, self.w, 16, bg)
-        self.text(0, y, prefix, FG[style], bg)
-        self.cells(8 * len(prefix), y, cells, style, sel)
+        self.text(0, y, prefix, fg, bg)
+        self.cells(8 * len(prefix), y, cells, style, sel, lp)
 
     def blit(self, src, dx, dy):
         for yy in range(src.h):
@@ -355,7 +450,7 @@ def picture(lines):
     s.text(8, 6, b"Rattle OS - doc demo: a document laid out at 126 columns", BAR_TEXT, BAR)
     page = Surface(COLUMNS * 8, ROWS * 16, PAGE)
     for r in range(ROWS):   # the view's top is line 0; rows past the last line are empty
-        page.row(16 * r, lines[r] if r < len(lines) else ("gap", "", "", b"", []))
+        page.row(16 * r, lines[r] if r < len(lines) else ("gap", "", "", b"", [], 0))
     s.blit(page, 8, 36)
     return s
 
@@ -370,7 +465,7 @@ def main():
     blocks = parse(document())
     links = []
     lines = layout(blocks, COLUMNS, links)
-    assert all(len(p) + len(t) <= COLUMNS for _, p, t, _, _ in lines)
+    assert all(len(l[1]) + len(l[2]) <= COLUMNS for l in lines)
     want = picture(lines)
     bad = 0
     for i, p in enumerate(want.p):
@@ -383,7 +478,7 @@ def main():
     ok = bad == 0
     if len(sys.argv) > 2:
         # the first row whose first column is a cell of a link (doc's `link_at` at x = 4)
-        first = next(links[l[4][0][1] // 8 - 1] for l in lines[:ROWS] if not l[1] and l[4] and l[4][0][1] // 8)
+        first = next(links[link_of_mark(l[4][0][1]) - 1] for l in lines[:ROWS] if not l[1] and l[4] and link_of_mark(l[4][0][1]))
         said = "doc: first link %s" % first.decode()
         log = open(sys.argv[2], errors="replace").read()
         if said in log:

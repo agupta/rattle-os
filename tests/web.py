@@ -691,7 +691,7 @@ class Web(model.Browser):
         (prefix included)."""
         p = self.page
         return [(i, len(l[1]) + j) for i, l in enumerate(p.lines) for j, (_, m) in enumerate(l[4])
-                if m // 8 and p.links[m // 8 - 1] == target][0]
+                if model.link_of_mark(m) and p.links[model.link_of_mark(m) - 1] == target][0]
 
 
 # ---- The session.

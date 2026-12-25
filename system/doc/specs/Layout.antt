@@ -29,7 +29,8 @@ from Rattle.doc.types use Block, Heading, Subheading, Para, Item, Pre, Link, Ima
 -- `Inline.antt`: each block's UTF-8 text read through the inline mark-up and decoded by gfx's
 -- `utf8_decode`, so an ill-formed sequence is one U+FFFD), whether it continues a word (or a
 -- preformatted line) that the line before it had to cut, and the target of the old kind of link
--- line (`=> TARGET LABEL`; empty for other blocks).
+-- line (`=> TARGET LABEL`; empty for other blocks); and (wave 25) its paint, the block's colours
+-- (`block_paint`: 0 for a block with none).
 pub record Line : Type 0 where
   pub style : Style
   pub prefix : List ℕ
@@ -37,6 +38,7 @@ pub record Line : Type 0 where
   pub cells : List ℕ
   pub joined : Bool
   pub target : List ℕ
+  pub paint : ℕ
 
 -- Every element of a list has property P.
 abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
@@ -201,26 +203,59 @@ wrap w ws = flush_line (foldl (wrap_step w) ([], []) ws)
 -- The segments of a block at width w: a preformatted block's decoded lines are each cut into
 -- pieces of w code points (an empty line stays one empty segment); other blocks' words are
 -- wrapped, a list item's two columns narrower for its marker.
-abbrev pub segs_of : ℕ → Block → List ℕ → List (List ℕ × Bool)
-segs_of w (Pre l) cells = foldl (split_word w) [] (map utf8_decode l)
-segs_of w (Item t) cells = wrap (w - 2) (words cells)
-segs_of w b cells = wrap w (words cells)
+-- wrapped, a list item's two columns narrower for its marker. (Wave 25) Wrapped `ind` columns
+-- narrower still: the block's indent.
+abbrev pub segs_of : ℕ → Block → List ℕ → ℕ → List (List ℕ × Bool)
+segs_of w (Pre l) cells ind = foldl (split_word w) [] (map utf8_decode l)
+segs_of w (Item t) cells ind = wrap (w - 2 - ind) (words cells)
+segs_of w b cells ind = wrap (w - ind) (words cells)
+
+-- ---- A block's attributes (wave 25), from the commands in its text (`Inline.antt`)
+
+-- The indent at width w: the block's, but at most w - 3 (so a list item keeps its marker and one
+-- column).
+abbrev pub indent_at : ℕ → Ink → ℕ
+indent_at w k = min k.indent (w - 3)
+
+-- The block's colours as a line's paint: its text colour slot plus 2^25 times its background
+-- slot (each 0 or 2^24 + 0xRRGGBB).
+abbrev pub block_paint : Ink → ℕ
+block_paint k = k.bfg % 33554432 + 33554432 * (k.bbg % 33554432)
+
+-- n spaces.
+abbrev pub spaces : ℕ → List ℕ
+spaces zero = []
+spaces (suc n) = 32 ∷ spaces n
+
+-- The columns a block's lines have at width w: w less the indent and a list item's marker.
+abbrev pub room : ℕ → Block → Ink → ℕ
+room w b k = w - indent_at w k - length (first_prefix b)
+
+-- The spaces put in front of a line of n cells to align it: none for left (0), the room left
+-- over for right (1), half of it (rounded down) for centred (2).
+abbrev pub pad : ℕ → Block → Ink → ℕ → ℕ
+pad w b k n = cond (eqb k.align 2) ((room w b k - n) / 2) (cond (eqb k.align 1) (room w b k - n) 0)
+
+-- The prefix of a block's k-th line of n cells: the indent, the block's first prefix if k is 0
+-- (else its next prefix), then the alignment's spaces.
+abbrev pub line_prefix : ℕ → Block → Ink → ℕ → ℕ → List ℕ
+line_prefix w b a k n = spaces (indent_at w a) ++ (cond (eqb k 0) (first_prefix b) (next_prefix b) ++ spaces (pad w b a n))
 
 abbrev pub segs : ℕ → List (List ℕ) → Block → List (List ℕ × Bool)
-segs w ls b = segs_of w b (ink_of ls b).out
+segs w ls b = segs_of w b (ink_of ls b).out (indent_at w (ink_of ls b))
 
--- Segments become lines: the k-th of a block gets the block's first prefix if k is 0, else its
--- next prefix.
-abbrev pub dress : Block → ℕ → List (List ℕ × Bool) → List Line
-dress b k [] = []
-dress b k (s ∷ rest) =
-    record { style = style_of b; prefix = cond (eqb k 0) (first_prefix b) (next_prefix b); text = cps s.0; cells = s.0;
-             joined = s.1; target = target b }
-    ∷ dress b (k + 1) rest
+-- Segments become lines at width w, `a` being the block's ink: the k-th gets `line_prefix`, and
+-- every one the block's paint.
+abbrev pub dress : ℕ → Block → Ink → ℕ → List (List ℕ × Bool) → List Line
+dress w b a k [] = []
+dress w b a k (s ∷ rest) =
+    record { style = style_of b; prefix = line_prefix w b a k (length s.0); text = cps s.0; cells = s.0;
+             joined = s.1; target = target b; paint = block_paint a }
+    ∷ dress w b a (k + 1) rest
 
 -- The empty line that follows each block.
 abbrev pub gap : Line
-gap = record { style = Gap; prefix = []; text = []; cells = []; joined = false; target = [] }
+gap = record { style = Gap; prefix = []; text = []; cells = []; joined = false; target = []; paint = 0 }
 
 -- The width that `layout` wraps at: the columns asked for, but at least 3 (a list item's marker
 -- and one character).
@@ -228,7 +263,7 @@ abbrev pub width : ℕ → ℕ
 width columns = max columns 3
 
 abbrev pub block_lines : ℕ → List (List ℕ) → Block → List Line
-block_lines columns ls b = dress b 0 (segs (width columns) ls b) ++ [ gap ]
+block_lines columns ls b = dress (width columns) b (ink_of ls b) 0 (segs (width columns) ls b) ++ [ gap ]
 
 -- The blocks laid out, the links ls of earlier blocks before them.
 abbrev pub layout_from : ℕ → List (List ℕ) → List Block → List Line
@@ -283,3 +318,25 @@ Blocks d lines = BlocksFrom [] d lines
 -- A line fits in w columns (cells), its prefix included.
 abbrev pub Fits : ℕ → Line → Type 0
 Fits w l = length l.prefix + length l.cells ≤ w
+
+-- ---- Where a block's lines are placed (wave 25)
+--
+-- A line of block b (`a` its ink) at width w is placed: its prefix starts with the block's indent
+-- (`indent_at`: the indent asked for, at most w - 3), so its cells start at the indent or right of
+-- it; if the block is centred (align 2), its prefix is the indent, the marker and half (rounded
+-- down) of the room its cells leave; if it is right-aligned (align 1), its cells end at the
+-- width.
+abbrev pub Placed : ℕ → Block → Ink → Line → Type 0
+Placed w b a l = ((r : List ℕ) × (l.prefix ≡ spaces (indent_at w a) ++ r))
+    × (a.align ≡ 2 → length l.prefix ≡ indent_at w a + length (first_prefix b) + (room w b a - length l.cells) / 2)
+    × (a.align ≡ 1 → length l.prefix + length l.cells ≡ w)
+
+-- Block after block, the lines of each block (before its Gap line) are placed.
+abbrev pub PlacedFrom : ℕ → List (List ℕ) → List Block → List Line → Type 0
+PlacedFrom w ls [] lines = lines ≡ []
+PlacedFrom w ls (b ∷ rest) lines =
+    (body : List Line) × (more : List Line) × (lines ≡ body ++ (gap ∷ more))
+    × Each (Placed w b (ink_of ls b)) body × PlacedFrom w (block_links ls b) rest more
+
+abbrev pub Placement : ℕ → List Block → List Line → Type 0
+Placement w d lines = PlacedFrom w [] d lines

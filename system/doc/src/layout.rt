@@ -282,8 +282,8 @@ pub(crate) fn block_ink(b: &Block, links: Vec<Vec<u8>>) -> Ink
 
 /// The segments of a block at width `w`, its cells being `cells` (`specs.segs_of`; the cells are
 /// not used for a preformatted block).
-fn segs(b: &Block, w: usize, cells: &[u128]) -> Vec<(Vec<u128>, bool)>
-    ensures { result ≡ specs.segs_of w b.now cells.now }
+fn segs(b: &Block, w: usize, cells: &[u128], ind: usize) -> Vec<(Vec<u128>, bool)>
+    ensures { result ≡ specs.segs_of w b.now cells.now ind }
 {
     match b {
         Block::Pre(lines) => {
@@ -294,10 +294,13 @@ fn segs(b: &Block, w: usize, cells: &[u128]) -> Vec<(Vec<u128>, bool)>
             out
         }
         Block::Item(_) => {
-            let narrow = if w >= 2 { w - 2 } else { 0 };
+            let narrow = if w >= 2 && w - 2 >= ind { w - 2 - ind } else { 0 };
             wrap(words_of(cells).as_slice(), narrow)
         }
-        _ => wrap(words_of(cells).as_slice(), w),
+        _ => {
+            let wide = if w >= ind { w - ind } else { 0 };
+            wrap(words_of(cells).as_slice(), wide)
+        }
     }
 }
 
@@ -343,19 +346,76 @@ fn prefix_of(b: &Block, first: bool) -> Vec<u32>
     }
 }
 
+/// Appends `n` spaces (`specs.spaces`).
+fn push_spaces(out: &mut Vec<u32>, n: usize)
+    ensures { out.new ≡ out.old ++ specs.spaces n }
+{
+    let mut i: usize = 0;
+    while i < n {
+        out.push(32);
+        i += 1;
+    }
+}
+
+/// The indent of a block at width `w` (`specs.indent_at`, wave 25).
+fn indent_at(w: usize, a: &Ink) -> usize
+    requires { 3 ≤ w }
+    ensures { result ≡ specs.indent_at w a.now }
+{
+    if a.indent < w - 3 {
+        a.indent
+    } else {
+        w - 3
+    }
+}
+
+/// The block's colours as a line's paint (`specs.block_paint`, wave 25).
+fn block_paint(a: &Ink) -> u64
+    ensures { result ≡ specs.block_paint a.now }
+{
+    (a.bfg as u64) % 33554432 + 33554432 * ((a.bbg as u64) % 33554432)
+}
+
+/// The prefix of the `k`-th line of block `b`, of `n` cells, at width `w` (`specs.line_prefix`,
+/// wave 25): the indent, the marker, the alignment's spaces.
+fn line_prefix(w: usize, b: &Block, a: &Ink, k: usize, n: usize) -> Vec<u32>
+    requires { 3 ≤ w }
+    ensures { result ≡ specs.line_prefix w b.now a.now k n }
+{
+    let ind = indent_at(w, a);
+    let mut p = Vec::new();
+    push_spaces(&mut p, ind);
+    let mark = prefix_of(b, k == 0);
+    push_chars(&mut p, mark.as_slice());
+    let ml = prefix_of(b, true).len();
+    let room = if w - ind >= ml { w - ind - ml } else { 0 };
+    let left = if room >= n { room - n } else { 0 };
+    let pad = if a.align == 2 {
+        left / 2
+    } else if a.align == 1 {
+        left
+    } else {
+        0
+    };
+    push_spaces(&mut p, pad);
+    p
+}
+
 /// Appends the lines that `segs` become (`specs.dress`).
-fn dress(out: &mut Vec<Line>, b: &Block, segs: &[(Vec<u128>, bool)])
-    ensures { out.new ≡ out.old ++ specs.dress b.now 0 segs.now }
+fn dress(out: &mut Vec<Line>, w: usize, b: &Block, a: &Ink, segs: &[(Vec<u128>, bool)])
+    requires { 3 ≤ w }
+    ensures { out.new ≡ out.old ++ specs.dress w b.now a.now 0 segs.now }
 {
     let mut k: usize = 0;
     for s in segs {
         let line = Line {
             style: style_of(b),
-            prefix: prefix_of(b, k == 0),
+            prefix: line_prefix(w, b, a, k, s.0.len()),
             text: cps_of(s.0.as_slice()),
             cells: copy_cells(s.0.as_slice()),
             joined: s.1,
             target: target_of(b),
+            paint: block_paint(a),
         };
         out.push(line);
         k += 1;
@@ -365,7 +425,7 @@ fn dress(out: &mut Vec<Line>, b: &Block, segs: &[(Vec<u128>, bool)])
 pub(crate) fn gap() -> Line
     ensures { result ≡ specs.gap }
 {
-    Line { style: Style::Gap, prefix: Vec::new(), text: Vec::new(), cells: Vec::new(), joined: false, target: Vec::new() }
+    Line { style: Style::Gap, prefix: Vec::new(), text: Vec::new(), cells: Vec::new(), joined: false, target: Vec::new(), paint: 0 }
 }
 
 /// Block `b`'s lines (`specs.block_lines`) appended to `out`, the links `links` before it; gives
@@ -375,8 +435,9 @@ pub(crate) fn block_lines(out: &mut Vec<Line>, b: &Block, columns: usize, links:
 {
     let w = if columns < 3 { 3 } else { columns };
     let mut ink = block_ink(b, links);
-    let ss = segs(b, w, ink.out.as_slice());
-    dress(out, b, ss.as_slice());
+    let ind = indent_at(w, &ink);
+    let ss = segs(b, w, ink.out.as_slice(), ind);
+    dress(out, w, b, &ink, ss.as_slice());
     out.push(gap());
     ink.take_links()
 }
@@ -395,11 +456,13 @@ fn lines_of(d: &Document, columns: usize) -> Vec<Line>
 /// The lines of `d` laid out `columns` wide (`specs.layout`; at least 3 columns are used). Every
 /// line fits; and block after block, the result is lines faithful to the block (their cells joined
 /// back are its words, or lines, in order; each carries its style and link-line target, and its
-/// text is its cells' code points), then an empty line.
+/// text is its cells' code points), then an empty line. (Wave 25) Each block's lines start at its
+/// indent, and a centred or right-aligned block's lines are placed as `specs.Placed` says.
 pub fn layout(d: &Document, columns: usize) -> Vec<Line>
     ensures value { result ≡ specs.layout columns d.now }
     ensures fits { specs.Each (specs.Fits (specs.width columns)) result }
     ensures blocks { specs.Blocks d.now result }
+    ensures placed { specs.Placement (specs.width columns) d.now result }
 {
     lines_of(d, columns)
 }

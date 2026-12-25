@@ -25,14 +25,24 @@ pub(crate) struct Ink {
     tgt: Vec<u8>,
     seen: bool,
     pub(crate) links: Vec<Vec<u8>>,
+    fg: u32,
+    bg: u32,
+    under: bool,
+    strike: bool,
+    pub(crate) bfg: u32,
+    pub(crate) bbg: u32,
+    pub(crate) align: u8,
+    pub(crate) indent: usize,
+    cmd: Vec<u8>,
 }
 
 impl Model for Ink {
     ghost Value = { specs.Ink };
     ghost Ink = {
-        λ out raw cur bold italic code link mode tgt seen links.
+        λ out raw cur bold italic code link mode tgt seen links fg bg under strike bfg bbg align indent cmd.
           record { out = out; raw = raw; cur = cur; bold = bold; italic = italic; code = code; link = link; mode = mode; tgt = tgt;
-                   seen = seen; links = links }
+                   seen = seen; links = links; fg = fg; bg = bg; under = under; strike = strike; bfg = bfg; bbg = bbg;
+                   align = align; indent = indent; cmd = cmd }
     };
 }
 
@@ -47,7 +57,7 @@ fn copy_bytes(bytes: &[u8]) -> Vec<u8>
 
 /// Appends the code points packed with mark `m` (`specs.packs`).
 pub(crate) fn push_packs(out: &mut Vec<u128>, cps: &[u32], m: u128)
-    requires { m < 2 ^ 100 }
+    requires { m < 2 ^ 106 }
     ensures { out.new ≡ out.old ++ specs.packs m cps.now }
 {
     for &c in cps {
@@ -72,17 +82,36 @@ impl Ink {
             tgt: Vec::new(),
             seen: false,
             links,
+            fg: 0,
+            bg: 0,
+            under: false,
+            strike: false,
+            bfg: 0,
+            bbg: 0,
+            align: 0,
+            indent: 0,
+            cmd: Vec::new(),
         }
+    }
+
+    fn paint(&self) -> u128
+        ensures { result ≡ specs.paint self.now }
+        ensures bound { result < 2 ^ 52 }
+    {
+        let u: u128 = if self.under { 1125899906842624 } else { 0 };
+        let s: u128 = if self.strike { 2251799813685248 } else { 0 };
+        (self.fg as u128) % 33554432 + 33554432 * ((self.bg as u128) % 33554432) + u + s
     }
 
     fn mark(&self) -> u128
         ensures { result ≡ specs.mark self.now }
-        ensures bound { result < 2 ^ 70 }
+        ensures bound { result < 2 ^ 106 }
     {
         let b: u128 = if self.bold { 1 } else { 0 };
         let i: u128 = if self.italic { 2 } else { 0 };
         let c: u128 = if self.code { 4 } else { 0 };
-        b + i + c + 8 * (self.link as u128)
+        let p = self.paint();
+        b + i + c + 8 * ((self.link as u128) % 2251799813685248) + 18014398509481984 * p
     }
 
     fn close(&mut self)
@@ -125,12 +154,70 @@ impl Ink {
         self.link = 0;
     }
 
+    /// Applies the command `cmd` (`specs.apply_cmd`).
+    fn apply(&mut self, cmd: &[u8])
+        ensures { self.new ≡ specs.apply_cmd self.old cmd.now }
+    {
+        if cmd.len() == 0 {
+            return;
+        }
+        let c = cmd[0];
+        let r = &cmd[1..];
+        if c == 102 {
+            self.fg = colour_of(r);
+        } else if c == 98 {
+            self.bg = colour_of(r);
+        } else if c == 70 {
+            self.bfg = colour_of(r);
+        } else if c == 66 {
+            self.bbg = colour_of(r);
+        } else if c == 117 {
+            self.under = true;
+        } else if c == 85 {
+            self.under = false;
+        } else if c == 115 {
+            self.strike = true;
+        } else if c == 83 {
+            self.strike = false;
+        } else if c == 108 {
+            self.align = 0;
+        } else if c == 114 {
+            self.align = 1;
+        } else if c == 99 {
+            self.align = 2;
+        } else if c == 105 {
+            self.indent = indent_val(r);
+        }
+    }
+
+    /// A byte while reading a command (`specs.cmd_step`).
+    fn cmd_step(&mut self, b: u8)
+        ensures { self.new ≡ specs.cmd_step self.old b }
+    {
+        if b == 125 {
+            self.close();
+            let cmd = copy_bytes(self.cmd.as_slice());
+            self.apply(cmd.as_slice());
+            self.mode = 0;
+        } else if b == 32 {
+            self.put(b);
+            self.mode = 0;
+        } else {
+            self.cmd.push(b);
+        }
+    }
+
     fn step(&mut self, b: u8)
         ensures { self.new ≡ specs.ink_step self.old b }
     {
         if self.mode == 1 {
-            self.put(b);
-            self.mode = 0;
+            if b == 123 {
+                self.mode = 3;
+                self.cmd = Vec::new();
+            } else {
+                self.put(b);
+                self.mode = 0;
+            }
         } else if self.mode == 2 {
             if b == 32 {
                 self.begin();
@@ -140,6 +227,8 @@ impl Ink {
             } else {
                 self.tgt.push(b);
             }
+        } else if self.mode == 3 {
+            self.cmd_step(b);
         } else if b == 92 {
             self.mode = 1;
         } else if b == 42 {
@@ -188,6 +277,61 @@ impl Ink {
         } else {
             self.end_link();
         }
+    }
+}
+
+/// The value of a hex digit, or 16 (`specs.hex_digit`).
+fn hex_digit(b: u8) -> u32
+    ensures { result ≡ specs.hex_digit b }
+{
+    if 48 <= b && b <= 57 {
+        (b - 48) as u32
+    } else if 97 <= b && b <= 102 {
+        (b - 87) as u32
+    } else if 65 <= b && b <= 70 {
+        (b - 55) as u32
+    } else {
+        16
+    }
+}
+
+/// A colour of a command (`specs.colour_of`): `2^24 + 0xRRGGBB` for six hex digits, else 0.
+fn colour_of(r: &[u8]) -> u32
+    ensures { result ≡ specs.colour_of r.now }
+{
+    let mut a: u32 = 0;
+    for &b in r {
+        let d = hex_digit(b);
+        if a < 16777216 && d < 16 {
+            a = a * 16 + d;
+        } else {
+            a = 33554432;
+        }
+    }
+    if r.len() == 6 && a < 16777216 {
+        16777216 + a
+    } else {
+        0
+    }
+}
+
+/// An indent of a command (`specs.indent_val`): its decimal digits' value, at most 999, else 0.
+fn indent_val(r: &[u8]) -> usize
+    ensures { result ≡ specs.indent_val r.now }
+{
+    let mut a: usize = 0;
+    for &b in r {
+        if a < 1000 && 48 <= b && b <= 57 {
+            let v = a * 10 + ((b - 48) as usize);
+            a = if v < 999 { v } else { 999 };
+        } else {
+            a = 1000;
+        }
+    }
+    if a < 1000 {
+        a
+    } else {
+        0
     }
 }
 
