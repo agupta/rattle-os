@@ -1,0 +1,292 @@
+//! A tree to HTML bytes (README: "Serializing").
+
+use crate::*;
+use crate::names::*;
+
+/// Text with `&`, `<` and `>` as character references.
+pub fn put_text(out: &mut Vec<u8>, t: &[u8]) {
+    for &b in t {
+        if b == 38 {
+            out.extend_from_slice(b"&amp;");
+        } else if b == 60 {
+            out.extend_from_slice(b"&lt;");
+        } else if b == 62 {
+            out.extend_from_slice(b"&gt;");
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+/// An attribute value with `&` and `"` as character references.
+pub fn put_value(out: &mut Vec<u8>, t: &[u8]) {
+    for &b in t {
+        if b == 38 {
+            out.extend_from_slice(b"&amp;");
+        } else if b == 34 {
+            out.extend_from_slice(b"&quot;");
+        } else {
+            out.push(b);
+        }
+    }
+}
+
+/// A start tag.
+pub fn put_start(out: &mut Vec<u8>, t: &[u8], attrs: &[Attr]) {
+    out.push(60);
+    out.extend_from_slice(t);
+    for a in attrs {
+        out.push(32);
+        out.extend_from_slice(a.name.as_slice());
+        out.extend_from_slice(b"=\"");
+        put_value(out, a.value.as_slice());
+        out.push(34);
+    }
+    out.push(62);
+}
+
+// What is on the walk's stack: a node to write (as text that is raw or not), or an end tag.
+const W_NODE: u8 = 0;
+const W_RAW: u8 = 1;
+const W_END: u8 = 2;
+
+impl Dom {
+    /// Node n and what is under it, as HTML, appended to out (the walk takes at most twice the
+    /// number of nodes rounds, enough for a tree). `full`: every start and end tag is written
+    /// (else end tags the page left out are left out where that gives the same tree).
+    pub fn put_node(&self, out: &mut Vec<u8>, n: usize, raw: bool, full: bool) {
+        let mut stack: Vec<(usize, u8)> = Vec::new();
+        stack.push((n, if raw { W_RAW } else { W_NODE }));
+        // Copies whose start tags are left out: the end tag before them opens them again.
+        let mut skip: Vec<bool> = Vec::new();
+        skip.resize(self.nodes.len(), false);
+        let mut fuel = self.nodes.len().saturating_mul(2).saturating_add(2);
+        while fuel > 0 {
+            fuel -= 1;
+            let (m, w) = match stack.pop() {
+                Some(x) => x,
+                None => return,
+            };
+            if m >= self.nodes.len() {
+                continue;
+            }
+            if w == W_END {
+                if full || !self.end_implied(m) {
+                    out.extend_from_slice(b"</");
+                    out.extend_from_slice(self.tag(m));
+                    out.push(62);
+                    let cs = if full { Vec::new() } else { self.copies(m) };
+                    for &c in cs.as_slice() {
+                        if c < skip.len() {
+                            skip[c] = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            match &self.nodes[m] {
+                Data::DDoc => {
+                    self.push_kids(&mut stack, m, W_NODE);
+                }
+                Data::DEl(t, a) => {
+                    if !(m < skip.len() && skip[m]) {
+                        put_start(out, t.as_slice(), a.as_slice());
+                    }
+                    let kids = self.shape.kids_of(m);
+                    if void(t.as_slice()) && kids.len() == 0 {
+                        continue;
+                    }
+                    stack.push((m, W_END));
+                    self.push_kids(&mut stack, m, if raw_text(t.as_slice()) { W_RAW } else { W_NODE });
+                }
+                Data::DText(t) => {
+                    if w == W_RAW {
+                        out.extend_from_slice(t.as_slice());
+                    } else {
+                        put_text(out, t.as_slice());
+                    }
+                }
+                Data::DComment(t) => {
+                    out.extend_from_slice(b"<!--");
+                    out.extend_from_slice(t.as_slice());
+                    out.extend_from_slice(b"-->");
+                }
+            }
+        }
+    }
+
+    /// Whether element m's end tag is left out (README: "Serializing"): the page left it out,
+    /// and what is written next closes m in the tree builder anyway.
+    pub fn end_implied(&self, m: usize) -> bool {
+        self.omit(m, self.nodes.len())
+    }
+
+    fn omit(&self, m: usize, fuel: usize) -> bool {
+        if fuel == 0 || self.was_ended(m) {
+            return false;
+        }
+        self.closed_after(m, m, false, fuel - 1)
+    }
+
+    /// Whether what is written after node n (and its children) closes element m, the innermost
+    /// open element at that point; `via`: end tags left out stand between.
+    fn closed_after(&self, m: usize, n: usize, via: bool, fuel: usize) -> bool {
+        let tm = self.tag(m);
+        match self.next_sibling(n) {
+            Some(s) => {
+                if s >= self.nodes.len() {
+                    return false;
+                }
+                return match &self.nodes[s] {
+                    Data::DEl(t, a) => {
+                        (ends(t.as_slice(), a.as_slice()) && !keep(tm))
+                            || (!via && autoclose(t.as_slice()) && same(t.as_slice(), tm))
+                    }
+                    _ => false,
+                };
+            }
+            None => {}
+        }
+        let p = match self.shape.up(n) {
+            Some(p) => p,
+            None => return false,
+        };
+        if p == 0 {
+            return true;
+        }
+        if fuel == 0 {
+            return false;
+        }
+        if self.omit(p, fuel) {
+            return self.closed_after(m, p, true, fuel - 1);
+        }
+        // `</p>` comes next: it closes m if a block's end strips m first, or if m is not
+        // opened again, or if the copy it opens again is the one in the tree; and m must not be
+        // of p's name.
+        let tp = self.tag(p);
+        if same(tm, tp) {
+            return false;
+        }
+        if (ends_end(tp) && !keep(tm)) || !formatting(tm) {
+            return true;
+        }
+        self.copies(p).len() > 0
+    }
+
+    /// The elements that `</p>` (p's end tag, written) opens again, if the tree has them right
+    /// after p, nested in order, with the same names and attributes; else none. The elements
+    /// open inside p at its end are the last-child path below p of elements whose end tags were
+    /// left out; the formatting ones among them are opened again. (Not for p that a block's end
+    /// strips before.)
+    pub fn copies(&self, p: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let tp = self.tag(p);
+        if ends_end(tp) {
+            return out;
+        }
+        let mut open: Vec<usize> = Vec::new();
+        let mut n = p;
+        let mut fuel = self.nodes.len();
+        while fuel > 0 {
+            fuel -= 1;
+            let c = match self.last_child(n) {
+                Some(c) => c,
+                None => break,
+            };
+            if c >= self.nodes.len() {
+                break;
+            }
+            let t = match &self.nodes[c] {
+                Data::DEl(t, _) => t.as_slice(),
+                _ => break,
+            };
+            if void(t) || raw_text(t) || self.was_ended(c) || same(t, tp) {
+                break;
+            }
+            if formatting(t) {
+                open.push(c);
+            }
+            n = c;
+        }
+        if open.len() == 0 {
+            return out;
+        }
+        let mut at = self.next_sibling(p);
+        for &x in open.as_slice() {
+            let c = match at {
+                Some(c) => c,
+                None => return Vec::new(),
+            };
+            if c >= self.nodes.len() || x >= self.nodes.len() {
+                return Vec::new();
+            }
+            let same_el = match (&self.nodes[c], &self.nodes[x]) {
+                (Data::DEl(t1, a1), Data::DEl(t2, a2)) => same(t1.as_slice(), t2.as_slice()) && same_attrs(a1.as_slice(), a2.as_slice()),
+                _ => false,
+            };
+            if !same_el {
+                return Vec::new();
+            }
+            out.push(c);
+            let k = self.shape.kids_of(c);
+            at = if k.len() > 0 { Some(k[0]) } else { None };
+        }
+        out
+    }
+
+    /// The child after n in its parent's children, if any.
+    pub fn next_sibling(&self, n: usize) -> Option<usize> {
+        let p = match self.shape.up(n) {
+            Some(p) => p,
+            None => return None,
+        };
+        let k = self.shape.kids_of(p);
+        let mut i = 0;
+        while i < k.len() {
+            if k[i] == n {
+                return if i + 1 < k.len() { Some(k[i + 1]) } else { None };
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn push_kids(&self, stack: &mut Vec<(usize, u8)>, m: usize, w: u8) {
+        let kids = self.shape.kids_of(m);
+        let mut i = kids.len();
+        while i > 0 {
+            i -= 1;
+            stack.push((kids[i], w));
+        }
+    }
+}
+
+/// The document as HTML (README: "Serializing"): what is under node 0.
+pub fn serialize(dom: &Dom) -> Vec<u8> {
+    let mut out = Vec::new();
+    dom.put_node(&mut out, 0, false, false);
+    out
+}
+
+/// The document as HTML with every element's start and end tag written (void elements with no
+/// children have no end tag): the tree's canonical form, for comparing trees.
+pub fn serialize_full(dom: &Dom) -> Vec<u8> {
+    let mut out = Vec::new();
+    dom.put_node(&mut out, 0, false, true);
+    out
+}
+
+/// Whether two attribute lists are the same.
+fn same_attrs(a: &[Attr], b: &[Attr]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() && i < b.len() {
+        if !same(a[i].name.as_slice(), b[i].name.as_slice()) || !same(a[i].value.as_slice(), b[i].value.as_slice()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
