@@ -6,8 +6,8 @@ root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 M = [
  ("empty-iteration-allowed", "system/regex/src/engine.rt", "if mn == 0 && s.pos == p {", "if mn == 0 && s.pos == p && false {"),
  ("parser-loop-fuel", "system/regex/src/parse.rt", "        fuel -= 1;\n", "", 2),
+ ("seq-order", "system/regex/src/engine.rt", "            k.push(Item::Run(j2));\n            k.push(Item::Run(j1));", "            k.push(Item::Run(j1));\n            k.push(Item::Run(j2));"),
  ("greedy-order", "system/regex/src/engine.rt", "    if q.greedy {\n        let saved", "    if !q.greedy {\n        let saved"),
- ("empty-iteration-check", "system/regex/src/engine.rt", "if mn == 0 && s.pos == p {", "if mn == 0 && s.pos == p + 1 {"),
  ("neg-lookahead", "system/regex/src/engine.rt", "        Res::Failed => {\n            if neg {\n                (Next::Go(s), left)", "        Res::Failed => {\n            if !neg {\n                (Next::Go(s), left)"),
  ("lookahead-keeps-pos", "system/regex/src/engine.rt", "                t.pos = s.pos;\n", ""),
  ("budget-reports-failed", "system/regex/src/engine.rt", "            return (Res::Exhausted, 0);", "            return (Res::Failed, 0);"),
