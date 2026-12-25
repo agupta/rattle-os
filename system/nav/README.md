@@ -71,6 +71,10 @@ impl Session {
 - **`title_for(ct, body, url)`** (wave 13): the title for a window showing that response: for
   HTML (as `render` decides, a `.doc` path first) `html::page_title(body)`, the first `title`
   element's text with white space collapsed; otherwise empty. Proved equal to `specs.title_for`.
+- **`Session::page_title()`** (wave 14): `title_for` of the response the page shown came from (noted
+  by `step_load` when it shows a page, through `note_title`, whose `kept` clause says it changes
+  nothing else, so `step_load`'s clauses are unchanged), while the browser still shows that page
+  (same target and depth); else empty. Which title is returned is only tested (desktop, web).
   The desktop does not call it yet (it titles a window by the page's first line).
 - **`render(ct, body, url)`**:
   - the body as it is, if the media type of `ct` (before `;`, blanks dropped, lower case) is
