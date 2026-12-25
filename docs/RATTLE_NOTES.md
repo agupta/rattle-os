@@ -1123,3 +1123,25 @@ From `image` on the display:
   overflow and offset goals can't be closed.
 - **A struct field with a ghost bound** (browse's `Pic` with `small`: sides ≤ 16384) is the easy
   way to make the arithmetic on an image's size fit in usize goals.
+
+## Wave 15: puthash (a log read from its headers)
+
+- **Restate an existential as a data family with the witness as an index.** `Scanned`'s "the index
+  came from the headers" is `Walk d e x ok` (`image/specs/Lazy.antt`), an inductive family whose
+  last index `ok : Bool` is ghost (what every object on the way would hash to). The loop invariant
+  carries `(ok) × Walk d e x ok × (ok ≡ true → ...)`: a step just builds `walk_put`/`walk_root` and
+  updates `ok` with `&&`, and no step has to decide anything about objects it didn't read.
+- **Split a parser into its header and the rest once, at spec level** (`store`'s `parse-head : parse
+  b ≡ after_head (head (take 45 b) (length b)) b`). Every header-only reader then rewrites with this
+  one lemma and its corollaries (`head-put`, `head-bad`, `head-none`) instead of opening `parse`.
+- **Pin field offsets with one fact about the hash.** `length-sha256` (unfold `sha256`, refl) is the
+  only place the theory looks inside `sha256`; everything else (`parse-put-at` and the like) stays
+  true for any 32-byte hash.
+- **`omega` can't see through an equality of a data value** (`head ... ≡ Some (PutHead h n)`):
+  `subst` `head_len` through it first to get a plain arithmetic hypothesis.
+- **`data` is a reserved word** in AnTT: name a variable `dat`.
+- **A rollback needs its own contract.** `Index::truncate`'s `self.new ≡ (take k self.old.0,
+  self.old.1)` plus a lemma that `take (length x0) (add x ...)` gives back `x` (`index-undo`) is all
+  a "drop the last entry" step needs.
+- **Mutation checks are cheap with a script**: apply a list of (file, old, new) edits, run `tools/rbuild
+  build //crate`, print the `-->` locations of the errors, `git checkout --` the files.
