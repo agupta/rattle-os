@@ -26,7 +26,7 @@ Builds and tests (run from the worktree root):
 
 ```
 tools/rbuild build //fetch/... //wire/... //stack/...  # the verdict: crate, tests, both demos
-tools/rbuild test //fetch:all                          # 16 unit tests
+tools/rbuild test //fetch:all                          # 17 unit tests
 make build/fetch.elf build/https.elf build/nucleus.elf # the demo binaries
 python3 tests/fetch.py                                 # the demo on QEMU: seven URLs
 python3 tests/fetch.py --lossy                         # the same, every 7th frame dropped
@@ -102,6 +102,17 @@ stepped), `Quad.antt` and `Decode.antt` (content codings; code in `src/decode.rt
   format), or, when the bytes are not a zlib stream, `flate::inflate` (raw DEFLATE, which some
   servers send: a deviation accepted on purpose); `Unknown` is `None`. The coding comes from
   `wire::content_coding` (`system/wire/README.md`).
+- **POST (wave 17).** `Fetch::new_post(url, params, body: &[u8]) -> Fetch` (clause `value`: `result
+  ≡ record (fresh url params) { post = true; body = body }`, and `url`) and `Secure::new_post(url,
+  params, body, anchors, now, entropy)` (clause `fresh`, as `new`'s with `post` and `body`). The
+  `Fetch` struct has two new fields, `post: bool` and `body: Vec<u8>` (`false` and empty from
+  `new`). A POST writes `POST path HTTP/1.1`, `Host`, `User-Agent`, `Accept-Encoding`, then
+  `Content-Type: application/x-www-form-urlencoded` and `Content-Length: n` (n = the body's
+  length, `wire::decimal`), the empty line, and the body (`wire::write_request_body`).
+  Redirects: every redirect followed is fetched as a GET without the body (so 303, and 301/302
+  after a POST, continue as GET); a 307 or 308 answering a POST fails with the new error
+  **`PostRedirect`** (with a `Shutdown`), never re-sent. A 307/308 after a GET is followed as
+  before. (`nav` shows `PostRedirect` as "Form not sent again".)
 - **`quad::literal(&[u8]) -> Option<[u8; 4]>`**: four decimal parts of 1–3 digits, each at most
   255, separated by single dots.
 - **Not in `wire` before**: `ResponseParser::body_len` (added to `wire`, with
@@ -156,10 +167,18 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
     - On any other event, a is the host itself, read as a dotted quad (`ipv4_literal g.host ≡
       Some a`).
   - **`Write k r`**: k is the connection the fetch held, which was still opening, so this is the
-    only write. r is exactly `wire::write_request "GET" host path sent_headers` for its host and
-    path, where `sent_headers` (`specs/Props.antt`, written out there, not taken from the machine)
-    is `User-Agent: rattle-os`, which names the system (added in wave 7 with `system/desktop`),
-    then `Accept-Encoding: gzip, deflate` (added in wave 12: the codings `decode_body` decodes).
+    only write. r is exactly `sent_request f` (`specs/Props.antt`): for a GET (`f.post` false,
+    every fetch `new` makes) `wire::write_request "GET" host path sent_headers` for its host and
+    path, where `sent_headers` (written out there, not taken from the machine) is `User-Agent:
+    rattle-os`, which names the system (added in wave 7 with `system/desktop`), then
+    `Accept-Encoding: gzip, deflate` (added in wave 12: the codings `decode_body` decodes); for a
+    POST, `wire::write_request_body "POST" host path (post_sent_headers (length body)) body`:
+    the same headers, `Content-Type: application/x-www-form-urlencoded`, `Content-Length:
+    decimal (length body)`, then exactly the body. **Restated in wave 17** (this one place): the
+    clause was the GET statement alone; lemma `sent-get` (`f.post ≡ false → sent_request f ≡
+    write_request "GET" …`) gives it back for every GET fetch. The machine's `request` is
+    `unfoldable` (lemma `request-sent`: it is `sent_request`), so the other machine lemmas see it
+    as one term.
   - **`Shutdown k`**: only of the connection the fetch held.
   - **`Bind p`**: only the DNS port.
   - **`UdpSend sp ip dp q`**: from the DNS port, to port 53 of the resolver. q is exactly
@@ -207,6 +226,14 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
   - no other event changes the count.
 
   So a started fetch is over after at most `deadline` ticks.
+
+- **`posting`** (wave 17, `machine-posting`): `Posting self.old g`: if g posts, then the fetch
+  before posted, with the same body and the same redirect count. So no step starts posting (a
+  `new` fetch never posts), and a `new_post` fetch sends its body only to its first URL: every
+  redirect followed is a GET without the body. Mutation: keeping `post` across a redirect (spec,
+  code and the lemma records) fails `machine-posting`. That a 307/308 after a POST *fails*
+  (rather than being followed as a GET) is the machine spec (`may_follow`, `refusal`, proved equal
+  to the code) and a unit test, not a property in `Props`.
 
 ### Content codings (wave 12)
 
@@ -337,7 +364,7 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
 
 ## What is only tested
 
-- **Unit tests** (`src/tests.rt`, `src/decode_tests.rt`, `tools/rbuild test //fetch:all`, 16
+- **Unit tests** (`src/tests.rt`, `src/decode_tests.rt`, `tools/rbuild test //fetch:all`, 17
   tests):
   - content codings (`src/decode_tests.rt`, generated by `gen/gen_decode_tests.py` from Python's
     gzip and zlib): `decode_body` on gzip, zlib and raw deflate, a gzip body under `deflate` and
@@ -347,6 +374,10 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
     `br`, a broken body and two Content-Encoding headers (`BadEncoding`, with a `Shutdown`), an
     empty 204 under `br`, a 302 under `br` (followed: its body is not decoded), and a gzip body
     ended by the peer's close;
+  - POST (wave 17): the exact request bytes with Content-Type, Content-Length and the body (and
+    `Content-Length: 0` for an empty body); a 303 and a 302 after a POST followed as a GET (the
+    exact GET bytes on the next connection); 307 and 308 after a POST fail with `PostRedirect`
+    and a `Shutdown`; a 307 after a GET is followed;
   - dotted quads, valid and invalid;
   - a literal URL: the `Connect`, outputs for other slots ignored, the exact request bytes, a
     response cut in three, then `Over`;

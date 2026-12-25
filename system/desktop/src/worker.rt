@@ -12,7 +12,9 @@ use browse::{Browser, Input};
 use chan::{Receiver, Sender};
 use fetch::{Event, Params};
 use gfx::Surface;
+use nav::formview::{Act, FormView};
 use nav::session::Outcome;
+use nav::SubmitError;
 use nav::{Loading, Progress, Session};
 use stack::{Config, Output, Stack};
 use std::mem;
@@ -156,6 +158,8 @@ struct Tab {
     /// The window's contents size.
     w: usize,
     h: usize,
+    /// Wave 17: the forms panel, while it is open (`f`).
+    panel: Option<FormView>,
 }
 
 /// Everything the network thread keeps. Not `Drop`: its sender is closed at the end (`finish`).
@@ -315,6 +319,15 @@ impl Web {
             None => return None,
         };
         s.browser.draw_window(&mut frame);
+        match &self.tabs[i].panel {
+            Some(p) => {
+                let top = h / 2;
+                if h > top + 48 && w > 16 {
+                    p.draw(&mut frame, 4, top, w - 8, h - top - 24);
+                }
+            }
+            None => {}
+        }
         let mark = mark_text(s);
         if !same(mark, b"local") {
             let text: &[u8] = if s.secure { b"secure" } else { b"not secure" };
@@ -625,6 +638,17 @@ impl Web {
         if i >= self.tabs.len() {
             return;
         }
+        match &input {
+            Input::Key(c) => {
+                if self.panel_key(i, *c) {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if i >= self.tabs.len() {
+            return;
+        }
         let depth = self.tabs[i].s.browser.depth();
         let target = wire::bytes::copy(self.tabs[i].s.browser.target());
         let out: Outcome = self.tabs[i].s.input_wait(input);
@@ -655,6 +679,9 @@ impl Web {
             return;
         }
         if moved {
+            if i < self.tabs.len() {
+                self.tabs[i].panel = None;
+            }
             let pending = if i < self.tabs.len() {
                 match self.tabs[i].s.browser.pending() {
                     Some(_) => true,
@@ -669,6 +696,81 @@ impl Web {
             self.mark(n);
         }
         self.want();
+    }
+
+    /// Wave 17: key `c` to session i's forms panel, if it is open (it takes every key), or `f`
+    /// (outside the address line) opening it. True if the key was the panel's. A submission
+    /// becomes the session's load (`nav::Session::submit`), started by `start_next`.
+    fn panel_key(&mut self, i: usize, c: u8) -> bool {
+        if i >= self.tabs.len() {
+            return false;
+        }
+        let n = self.tabs[i].n;
+        let act = match &mut self.tabs[i].panel {
+            Some(p) => p.key(c),
+            None => {
+                if c != 102 || self.tabs[i].s.browser.editing() {
+                    return false;
+                }
+                let fv = FormView::new(self.tabs[i].s.page_forms());
+                if fv.is_empty() {
+                    self.log(wire::bytes::copy(b"desktop: no form on this page\n"));
+                    return true;
+                }
+                self.tabs[i].panel = Some(fv);
+                self.mark(n);
+                return true;
+            }
+        };
+        match act {
+            Act::Stay => {}
+            Act::Redraw => self.mark(n),
+            Act::Close => {
+                self.tabs[i].panel = None;
+                self.mark(n);
+            }
+            Act::Submit(k, pressed) => {
+                let req = match &self.tabs[i].panel {
+                    Some(p) => p.request(self.tabs[i].s.browser.target(), k, pressed),
+                    None => None,
+                };
+                match req {
+                    Some(Ok(sub)) => {
+                        let mut line = Vec::new();
+                        push_all(&mut line, b"desktop: web ");
+                        push_number(&mut line, n);
+                        push_all(&mut line, if sub.post { b": submit POST " } else { b": submit GET " });
+                        push_all(&mut line, sub.url.as_slice());
+                        push_all(&mut line, b"\n");
+                        self.log(line);
+                        if i >= self.tabs.len() {
+                            return true;
+                        }
+                        self.tabs[i].panel = None;
+                        let dropped = self.tabs[i].s.submit(sub);
+                        self.close_load(dropped);
+                        if i < self.tabs.len() {
+                            let pictures = self.tabs[i].s.images_stop();
+                            self.close_load(pictures);
+                        }
+                        self.mark(n);
+                    }
+                    Some(Err(e)) => {
+                        let why: &[u8] = match e {
+                            SubmitError::Insecure => b"Not sent: this https page's form would go to an address that is not https.",
+                            SubmitError::NotWeb => b"Not sent: the form's action is not an http or https address.",
+                        };
+                        match &mut self.tabs[i].panel {
+                            Some(p) => p.set_message(why),
+                            None => {}
+                        }
+                        self.mark(n);
+                    }
+                    None => {}
+                }
+            }
+        }
+        true
     }
 
     fn open(&mut self, n: usize) {
@@ -687,7 +789,7 @@ impl Web {
         let mut s = Session::new(browser, params);
         s.anchors = copy_all(&self.anchors);
         s.now = self.now;
-        self.tabs.push(Tab { n, s, ticks: 0, w: WEB_W, h: WEB_H });
+        self.tabs.push(Tab { n, s, ticks: 0, w: WEB_W, h: WEB_H, panel: None });
         self.mark(n);
         self.want();
         let mut line = Vec::new();

@@ -20,7 +20,7 @@ Builds and tests (from the worktree root):
 
 ```
 tools/rbuild build //nav/... //browse/...   # the verdict: nav, browse, and the program
-tools/rbuild test //nav:all                 # 10 unit tests
+tools/rbuild test //nav:all                 # 15 unit tests
 make build/web.elf build/nucleus.elf        # the program
 python3 tests/web.py                        # the program on QEMU, driven over QMP
 ```
@@ -317,6 +317,52 @@ What `browse` adds for this (additions only; every earlier clause stays): `Brows
 bytes` under `shown`; and the invariants), `Browser::cancel`, `Browser::pending`, and the lemma
 `arrive-pending`.
 
+### Forms (wave 17, `specs/Form.antt`, `src/form.rt`, `src/formview.rt`)
+
+API: `form::submission(page, form, values, pressed) -> Result<Submission, SubmitError>` (with
+`urlencode`, `serialize`, `form_data`); `Session::page_forms()` (html's `forms` of the page shown,
+kept by `note_title` through `render::forms_for`, which is empty unless the page is HTML);
+`Session::submit(sub) -> Option<Loading>`; `formview::FormView` (the panel the programs open with
+`f`: `new`, `key`, `request`, `lines`, `draw`, `set_message`, `selected`, `value`, `editing`).
+
+Proved (each the default tactic on the code against the spec, or the lemma named):
+- `submission`, `value`: the request is exactly `specs.submission page form values pressed`. The
+  spec: an action that is not `http:`/`https:` is refused (`NotWeb`); an `https:` page whose form
+  goes to an address that is not `https:` is refused (`Insecure`); a POST goes to the action
+  without its fragment with the body `serialize (form_data …)`; a GET goes to the action without
+  its fragment and query, then `?` and the same serialization, with no body. `form_data` lists in
+  page order the text and hidden fields (name, the value typed or the field's own) and the submit
+  button pressed (no other button, no unnamed control, no shown-only control); `serialize` is the
+  URL Standard's `application/x-www-form-urlencoded` serializer (`name=value` joined by `&`; space
+  as `+`; `*-._`, digits and letters kept; any other byte `%XX`, upper-case hex).
+- `decode-encode` (`lemmas/Form.antt`): for any bytes `b`, `urldecode (urlencode b) ≡ b`, where
+  `urldecode` (spec only) reads `+` as space and `%XX` as its byte.
+- `Session::submit`: `started` (`Posted`): the new load is for the submission's address, its
+  fetch is the unstarted secure fetch of that address with `post` and the body (empty for a GET),
+  with the session's anchors and time; `pending`: the browser now waits for exactly that address
+  (`Browser::expect`), nothing else of it changes; `params`, `trust`.
+- `FormView::draw`, `outside`: no pixel of the surface outside the panel's rectangle changes
+  (from `gfx`'s `blit` clause); `size`.
+
+Mutation checks (each applied, built, restored): `+` added to the kept bytes (spec and code):
+`decode-encode` fails. The load made by `Session::submit` with `Secure::new` instead of
+`new_post` (a GET): `started` fails. The panel copied at `(y, x)`: `outside` fails.
+
+Only tested: the panel's keys and lines (`FormView::key`, `lines`: n/p round the controls, Enter
+edits a text field or submits by a button, typing and Backspace, Enter while typing submits with no
+button) and the programs' routing, by `tests/forms.py` (GET typed, GET by button, POST typed, POST
+by button, an https page's form to http refused) and `src/tests.rt` (`form_submissions`). The
+dumps `build/forms-{a,b,c}.ppm` are not compared with a model.
+
+Not established: that the values a submission sends are the ones the panel showed is by
+construction (`request` passes the panel's values to `submission`), not a clause; the panel
+replaces the brief's "n/p selection inside the page": fields are listed in a panel, not drawn in
+the page's text (html's document has no field blocks, so a field's label text is in the page and
+its box only in the panel). Not supported: `multipart/form-data`, `enctype`, checkboxes, radios,
+selects, files, a textarea's text content (its initial value is its `value` attribute), the
+button's own label text (a `<button>` shows its value), `formaction`, character sets other than
+the page's bytes.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's
@@ -361,7 +407,7 @@ bug would be caught.
   one for each page the browser's history lost) and checked by the unit tests and by
   `tests/web.py` (back three times over an https page, a plain page and error pages). Only the
   mark of the page just shown is proved (`shown`, `https`, `answered`, `error`).
-- **Unit tests** (`src/tests.rt`, `tools/rbuild test //nav:all`, 10 tests):
+- **Unit tests** (`src/tests.rt`, `tools/rbuild test //nav:all`, 15 tests):
   - every normal and abnormal example of RFC 3986 section 5.4 (the fragment dropped);
   - bases with a port, with no path, `https:`, and bases that are not web addresses;
   - `has_scheme`, `classify`;

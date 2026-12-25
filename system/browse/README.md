@@ -329,6 +329,17 @@ What is proved about `web/` itself: that contract, and safety. The program build
 `tools/rbuild build //browse/...` with no `unsafe`, no axioms and no `#[unconfined]`. Its threads,
 the channel, `/fb` and `/disk` carry no functional contract.
 
+### Forms (wave 17)
+
+`f` (outside the address line) opens nav's forms panel over the lower half of the page when the
+page has a form (`web: no form on this page` otherwise); while it is open it takes every key: `n`/`p`
+select, Enter types into a text field or submits by a button, Enter again submits, Backspace,
+`f` closes. A submission logs `web: submit METHOD URL [body BODY]`, gives up any load, and
+starts `Session::submit`'s load; a refused one shows why in the panel (`web: form refused`). The
+frame line gains ` form K.I [TEXT]` (and ` typing`) while the panel is open. `Browser::expect`
+(new; clause: only `pending` changes) is the browser's side. Tested by `tests/forms.py`; the
+routing in `main.rt` carries no clause of its own (as the rest of the loop).
+
 ## Only tested
 
 - `src/tests.rt` (`tools/rbuild test //browse:all`): following and going back, scrolling, the

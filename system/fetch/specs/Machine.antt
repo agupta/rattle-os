@@ -14,7 +14,7 @@ from RattleGenerated.Prelude use
 from Rattle.fetch.types use
     Fetch, Params, Event, Status, Transport, Plain, Tls, Start, Tick, Out, Pending, Done, Failed, Over,
     BadUrl, Https, BadName, NoAddress, DnsTimeout, NoSlot, Refused, Reset, Http, BodyTooLarge,
-    TooManyRedirects, Timeout, TlsFailed, BadEncoding
+    TooManyRedirects, Timeout, TlsFailed, BadEncoding, PostRedirect
 from Rattle.fetch.types use Error as FetchError
 from Rattle.stack.types use Input, Output, Connect, Write, Shutdown, Bind, UdpSend, Opened, Full, Data, Udp
 from Rattle.stack.types use Status as Told
@@ -23,7 +23,8 @@ from Rattle.net.specs.Respond use same
 from Rattle.wire.types use Header, HttpError, HttpResponse, Response, ARecord, Url
 from Rattle.wire.specs.Url use parse_url
 from Rattle.wire.specs.Dns use query, parse_response, name_at
-from Rattle.wire.specs.Request use write_request
+from Rattle.wire.specs.Request use write_request, write_request_body
+from Rattle.wire.specs.Bytes use decimal
 from Rattle.wire.specs.Response use start, feed, finish, complete
 from Rattle.wire.specs.Bytes use eq_ci
 from Rattle.wire.specs.Coding use content_coding
@@ -178,10 +179,36 @@ ae_header = record {
 abbrev pub request_headers : List Header
 request_headers = [ ua_header, ae_header ]
 
--- The request: `GET path HTTP/1.1`, `Host: host`, `User-Agent: rattle-os`, `Accept-Encoding:
--- gzip, deflate` (`wire`'s `write_request`).
-abbrev pub request : Fetch → Option (List ℕ)
-request f = write_request get_word f.host f.path request_headers
+-- "POST"
+abbrev pub post_word : List ℕ
+post_word = [ 80, 79, 83, 84 ]
+
+-- `Content-Type: application/x-www-form-urlencoded` (wave 17: the only body a fetch sends).
+abbrev pub ct_header : Header
+ct_header = record {
+  name = [ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101 ];
+  value = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 45, 119, 119, 119, 45, 102, 111, 114, 109,
+    45, 117, 114, 108, 101, 110, 99, 111, 100, 101, 100 ];
+}
+
+-- `Content-Length: n`, n in decimal.
+abbrev pub cl_header : ℕ → Header
+cl_header n = record { name = [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 110, 103, 116, 104 ]; value = decimal n }
+
+-- The headers of a POST after `Host`, for a body of n bytes: those of a GET, then the body's type
+-- and length.
+abbrev pub post_headers : ℕ → List Header
+post_headers n = [ ua_header, ae_header, ct_header, cl_header n ]
+
+-- The request: for a GET, `GET path HTTP/1.1`, `Host: host`, `User-Agent: rattle-os`,
+-- `Accept-Encoding: gzip, deflate` (`wire`'s `write_request`); for a POST (wave 17), `POST path
+-- HTTP/1.1` with the same headers, `Content-Type`, `Content-Length`, and then the body
+-- (`wire`'s `write_request_body`). (Unfoldable: the machine's lemmas see it as one term;
+-- `request-sent` in `lemmas/Machine.antt` says what it is.)
+unfoldable pub request : Fetch → Option (List ℕ)
+request f =
+    cond f.post (write_request_body post_word f.host f.path (post_headers (length f.body)) f.body)
+      (write_request get_word f.host f.path request_headers)
 
 abbrev pub send_with : Fetch → Option (List ℕ) → Fetch
 send_with f None = close_fail f BadUrl
@@ -204,12 +231,29 @@ location (h ∷ hs) = cond (eq_ci h.name location_word) (Some h.value) (location
 abbrev pub is_redirect : ℕ → Bool
 is_redirect s = eqb s 301 || eqb s 302 || eqb s 303 || eqb s 307 || eqb s 308
 
+-- 307 and 308 ask for the same method and body again (RFC 9110 15.4.8, 15.4.9).
+abbrev pub keeps_method : ℕ → Bool
+keeps_method s = eqb s 307 || eqb s 308
+
+-- A redirect r is followed if fewer than MAX_HOPS were, and it is not a 307 or 308 after a POST.
+unfoldable pub may_follow : Fetch → HttpResponse → Bool
+may_follow f r = ltb f.hops MAX_HOPS && not (f.post && keeps_method r.status)
+
+-- Why a redirect is not followed. (`may_follow` and `refusal` are unfoldable: the machine's lemmas
+-- see each as one term; `may-follow-is` and `refusal-is` in `lemmas/Machine.antt` open them.)
+unfoldable pub refusal : Fetch → HttpResponse → FetchError
+refusal f r = cond (f.post && keeps_method r.status) PostRedirect TooManyRedirects
+
 -- A redirect to the URL text l: close the connection and begin again, if fewer than MAX_HOPS
--- redirects were followed. A redirect without a Location is the answer itself.
+-- redirects were followed. A redirect without a Location is the answer itself. The redirect is
+-- followed as a GET without a body: after a POST, a 301, 302 or 303 becomes a GET (RFC 9110
+-- 15.4.2-15.4.4 allow it, and browsers do it). A 307 or 308 answering a POST asks for the body to
+-- be sent again to l, which a fetch never does by itself: it fails with `PostRedirect` (wave 17).
 abbrev pub redirect_to : Fetch → Option (List ℕ) → HttpResponse → Fetch
 redirect_to f None r = done f r
 redirect_to f (Some l) r =
-    cond (ltb f.hops MAX_HOPS) (begin (record (shut f) { hops = f.hops + 1; url = l })) (close_fail f TooManyRedirects)
+    cond (may_follow f r) (begin (record (shut f) { hops = f.hops + 1; url = l; post = false; body = [] }))
+      (close_fail f (refusal f r))
 
 -- The parser's result: an error, a body over the cap, a redirect, or the answer.
 abbrev pub conclude_with : Fetch → Result HttpResponse HttpError → Fetch
@@ -364,6 +408,6 @@ settled f = record f { todo = []; status = Pending }
 abbrev pub fresh : List ℕ → Params → Fetch
 fresh url params = record {
   params = params; url = url; phase = IDLE; host = []; port = 80; path = []; addr = replicate 4 0;
-  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; parser = start; todo = [];
+  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; parser = start; todo = [];
   status = Pending;
 }

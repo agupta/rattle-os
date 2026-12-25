@@ -302,3 +302,12 @@ Tested by `tests/desktop.py` and `tests/web.py` (unchanged, they pass) and by ha
 than memory (`system/image/README.md`, "Measured (wave 16)"). Not proved: the message protocol
 between the threads (that every `Fetch` is answered), as the rest of the threads.
 
+
+## Forms (wave 17)
+
+A browser window's `f` opens nav's forms panel (`nav::formview`) over the lower half of the
+window, as in `browse/web`; the worker routes the window's keys to it while it is open, and a
+submission becomes the window's load (`nav::Session::submit`), started by `start_next` like any
+other. Proved: safe only (no panics, the tab index checked after each call that may change the
+tabs). Not tested on QEMU here: `tests/desktop.py` does not open a form; `tests/forms.py` drives
+`browse/web` only.

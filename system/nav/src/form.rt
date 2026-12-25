@@ -1,0 +1,173 @@
+//! Submitting a form (`specs/Form.antt`, wave 17): the form data set, its urlencoded
+//! serialization and the request a submission makes. Each function equals the spec function of
+//! the same name.
+
+use crate::resolve::scan;
+use crate::{Submission, SubmitError};
+use html::{Field, FieldKind, Form};
+use wire::bytes::{copy, starts};
+
+fn keep_byte(c: u8) -> bool
+    ensures { result ≡ specs.keep_byte c }
+{
+    c == 42 || c == 45 || c == 46 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || c == 95
+        || (c >= 97 && c <= 122)
+}
+
+fn hex_up(d: u8) -> u8
+    requires { d < 16 }
+    ensures { result ≡ specs.hex_up d }
+{
+    if d < 10 { 48 + d } else { 55 + d }
+}
+
+fn push_enc(out: &mut Vec<u8>, c: u8)
+    ensures { out.new ≡ out.old ++ specs.enc_byte c }
+{
+    if c == 32 {
+        out.push(43);
+    } else if keep_byte(c) {
+        out.push(c);
+    } else {
+        out.push(37);
+        out.push(hex_up(c / 16));
+        out.push(hex_up(c % 16));
+    }
+}
+
+/// The URL Standard's urlencoded byte serializer: space as `+`, `*-._`, digits and letters as
+/// they are, every other byte `%XX` (upper case).
+pub fn urlencode(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.urlencode b.now }
+{
+    let mut out = Vec::new();
+    for &c in b {
+        push_enc(&mut out, c);
+    }
+    out
+}
+
+fn push_pair(out: &mut Vec<u8>, p: &(Vec<u8>, Vec<u8>))
+    ensures { out.new ≡ out.old ++ specs.pair_bytes p.now }
+{
+    let n = urlencode(p.0.as_slice());
+    out.extend_from_bytes(n.as_slice());
+    out.push(61);
+    let v = urlencode(p.1.as_slice());
+    out.extend_from_bytes(v.as_slice());
+}
+
+/// Name-value pairs as `name=value`, joined by `&`, each part urlencoded.
+pub fn serialize(ps: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8>
+    ensures { result ≡ specs.serialize ps.now }
+{
+    let mut out = Vec::new();
+    let mut first = true;
+    for p in ps {
+        if !first {
+            out.push(38);
+        }
+        push_pair(&mut out, p);
+        first = false;
+    }
+    out
+}
+
+fn kind_entry(k: FieldKind, f: &Field, v: Vec<u8>, pressed: bool, out: &mut Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { out.new ≡ out.old ++ specs.kind_entry k f.now v pressed }
+{
+    match k {
+        FieldKind::TextField => out.push((copy(f.name.as_slice()), v)),
+        FieldKind::HiddenField => out.push((copy(f.name.as_slice()), copy(f.value.as_slice()))),
+        FieldKind::SubmitField => {
+            if pressed {
+                out.push((copy(f.name.as_slice()), copy(f.value.as_slice())));
+            }
+        }
+        FieldKind::ShownField => {}
+    }
+}
+
+fn entry(f: &Field, v: Vec<u8>, pressed: bool, out: &mut Vec<(Vec<u8>, Vec<u8>)>)
+    ensures { out.new ≡ out.old ++ specs.entry f.now v pressed }
+{
+    if f.name.len() != 0 {
+        kind_entry(f.kind, f, v, pressed, out);
+    }
+}
+
+fn is_pressed(p: Option<usize>, i: usize) -> bool
+    ensures { result ≡ specs.is_pressed p i }
+{
+    match p {
+        None => false,
+        Some(k) => k == i,
+    }
+}
+
+fn value_at(vs: &[Vec<u8>], i: usize, f: &Field) -> Vec<u8>
+    ensures { result ≡ specs.value_at vs.now i f.now }
+{
+    if i < vs.len() {
+        copy(vs[i].as_slice())
+    } else {
+        copy(f.value.as_slice())
+    }
+}
+
+/// The form data set of `fm` with the user's values `vs` (one per field, by number; a field
+/// with no value given keeps its own) and the submit button `pressed`.
+pub fn form_data(fm: &Form, vs: &[Vec<u8>], pressed: Option<usize>) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.form_data fm.now vs.now pressed }
+{
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    for f in fm.fields.as_slice() {
+        let v = value_at(vs, i, f);
+        let pr = is_pressed(pressed, i);
+        entry(f, v, pr, &mut out);
+        i += 1;
+    }
+    out
+}
+
+fn no_frag(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.no_frag a.now }
+{
+    let n = scan(a, 0);
+    copy(&a[..n])
+}
+
+fn before_q(a: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.before 1 a.now }
+{
+    let n = scan(a, 1);
+    copy(&a[..n])
+}
+
+/// The request submitting `fm` makes, from a page at `page`, with the user's values `vs` and the
+/// submit button `pressed` (`specs.submission`): GET appends `?` and the data to the action
+/// (its query and fragment dropped); POST sends the data as the body; an action that is not
+/// `http:`/`https:` is refused, and so is any action not `https:` from an `https:` page.
+pub fn submission(page: &[u8], fm: &Form, vs: &[Vec<u8>], pressed: Option<usize>) -> Result<Submission, SubmitError>
+    ensures { result ≡ specs.submission page.now fm.now vs.now pressed }
+{
+    let a = fm.action.as_slice();
+    if !(starts(a, b"http://") || starts(a, b"https://")) {
+        return Err(SubmitError::NotWeb);
+    }
+    if starts(page, b"https://") && !starts(a, b"https://") {
+        return Err(SubmitError::Insecure);
+    }
+    let data = form_data(fm, vs, pressed);
+    let body = serialize(data.as_slice());
+    let base = no_frag(a);
+    if fm.post {
+        Ok(Submission { url: base, post: true, body })
+    } else {
+        let mut url = before_q(base.as_slice());
+        url.push(63);
+        url.extend_from_bytes(body.as_slice());
+        Ok(Submission { url, post: false, body: Vec::new() })
+    }
+}
