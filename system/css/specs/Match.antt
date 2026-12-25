@@ -1,0 +1,132 @@
+-- Selector matching and specificity (Selectors 4, sections 3, 14, 16 and 17).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.css.types use Simple, Tag, Universal, Class, Id, HasAttr, AttrIs, AttrIncludes, Link, FirstChild, Never,
+    Part, Selector, El, Attr
+from Rattle.css.specs.Bytes use is_ws, eq_bytes, has_word, tokens, inc
+from Rattle.css.specs.Words use k_a, k_area, k_href
+
+-- ---- An element
+--
+-- A selector is matched against a path: the element first, then its parent, its parent's
+-- parent, and so on to the root. Each element has its tag name, id, classes, attributes and its
+-- index among its parent's element children (0 for the first). The caller gives tag and
+-- attribute names in lower case (as html's tokenizer does); class, id and attribute values are
+-- compared exactly (case-sensitively, as in a document in no-quirks mode).
+
+-- The value of the first attribute with this name.
+abbrev pub attr_value : List Attr → List ℕ → Option (List ℕ)
+attr_value [] n = None
+attr_value (a ∷ r) n = cond (eq_bytes a.name n) (Some a.value) (attr_value r n)
+
+abbrev pub has_attr : List Attr → List ℕ → Bool
+has_attr attrs n = elim (attr_value attrs n) [ None ↦ false | Some _ ↦ true ]
+
+abbrev pub attr_eq : List Attr → List ℕ → List ℕ → Bool
+attr_eq attrs n v = elim (attr_value attrs n) [ None ↦ false | Some x ↦ eq_bytes x v ]
+
+abbrev pub no_ws : List ℕ → Bool
+no_ws [] = true
+no_ws (c ∷ r) = not (is_ws c) && no_ws r
+
+-- `[a~=v]` (Selectors 4, 6.1): the value is a list of white-space separated words, one of which
+-- is v. A v that is empty or holds white space matches nothing.
+abbrev pub attr_incl : List Attr → List ℕ → List ℕ → Bool
+attr_incl attrs n v =
+    elim (attr_value attrs n) [ None ↦ false | Some x ↦ ltb 0 (length v) && no_ws v && has_word v (tokens x) ]
+
+-- `:link` (Selectors 4, 8.2; HTML, 4.16.3): an `a` or `area` element with an `href` attribute.
+-- (No link counts as visited, so every such element is a `:link`.)
+abbrev pub is_link : El → Bool
+is_link e = (eq_bytes e.tag k_a || eq_bytes e.tag k_area) && has_attr e.attrs k_href
+
+abbrev pub simple_ok : Simple → El → Bool
+simple_ok (Tag n) e = eq_bytes n e.tag
+simple_ok Universal e = true
+simple_ok (Class n) e = has_word n e.classes
+simple_ok (Id n) e = eq_bytes n e.id
+simple_ok (HasAttr n) e = has_attr e.attrs n
+simple_ok (AttrIs n v) e = attr_eq e.attrs n v
+simple_ok (AttrIncludes n v) e = attr_incl e.attrs n v
+simple_ok Link e = is_link e
+simple_ok FirstChild e = eqb e.index 0
+simple_ok Never e = false
+
+-- A compound selector matches an element if each of its simple selectors does (Selectors 4, 3.1).
+abbrev pub compound : List Simple → El → Bool
+compound [] e = true
+compound (x ∷ r) e = simple_ok x e && compound r e
+
+-- Whether f holds of the path from some element of the list upwards.
+abbrev pub any_tail : (List El → Bool) → List El → Bool
+any_tail f [] = false
+any_tail f (a ∷ r) = f (a ∷ r) || any_tail f r
+
+abbrev pub no_part : Part
+no_part = record { comb = 0; simples = [] }
+
+-- The first k compounds of `parts` match at the start of `path`: compound k - 1 matches the
+-- path's first element, and if there is a compound before it, then for the child combinator
+-- (2) the first k - 1 compounds match at the parent, and for the descendant combinator at some
+-- ancestor (Selectors 4, 16.1 and 16.2).
+abbrev pub sel_k : List Part → ℕ → List El → Bool
+sel_k parts zero path = true
+sel_k parts (suc k) [] = false
+sel_k parts (suc k) (e ∷ up) =
+    compound (get_or parts k no_part).simples e
+    && (eqb k 0 || cond (eqb (get_or parts k no_part).comb 2) (sel_k parts k up) (any_tail (sel_k parts k) up))
+
+-- A complex selector matches the path's first element.
+abbrev pub matches : Selector → List El → Bool
+matches sel path = sel_k sel.parts (length sel.parts) path
+
+-- ---- Specificity (Selectors 4, 17)
+--
+-- (a, b, c): the number of id selectors; of class selectors, attribute selectors and
+-- pseudo-classes; of type selectors. `*` counts for nothing. Packed into one number as
+-- a * 2^20 + b * 2^10 + c, with each count above 1023 taken as 1023, so that comparing the
+-- numbers compares the triples in order.
+
+abbrev pub sp_step : ℕ × ℕ × ℕ → Simple → ℕ × ℕ × ℕ
+sp_step s (Id _) = (inc s.0, s.1, s.2)
+sp_step s (Tag _) = (s.0, s.1, inc s.2)
+sp_step s Universal = s
+sp_step s (Class _) = (s.0, inc s.1, s.2)
+sp_step s (HasAttr _) = (s.0, inc s.1, s.2)
+sp_step s (AttrIs _ _) = (s.0, inc s.1, s.2)
+sp_step s (AttrIncludes _ _) = (s.0, inc s.1, s.2)
+sp_step s Link = (s.0, inc s.1, s.2)
+sp_step s FirstChild = (s.0, inc s.1, s.2)
+sp_step s Never = (s.0, inc s.1, s.2)
+
+abbrev pub part_step : ℕ × ℕ × ℕ → Part → ℕ × ℕ × ℕ
+part_step s p = foldl sp_step s p.simples
+
+abbrev pub pack : ℕ × ℕ × ℕ → ℕ
+pack t = min t.0 1023 * 1048576 + min t.1 1023 * 1024 + min t.2 1023
+
+abbrev pub specificity : Selector → ℕ
+specificity sel = pack (foldl part_step (0, 0, 0) sel.parts)
+
+-- A rule's selector list against a path: the specificity of the most specific of its selectors
+-- that match (Selectors 4, 17: "the specificity of the most specific complex selector in the
+-- list that matches"), or None if none does.
+abbrev pub best_step : List El → Option ℕ → Selector → Option ℕ
+best_step path b sel =
+    cond (matches sel path)
+        (elim b [ None ↦ Some (specificity sel) | Some x ↦ Some (max x (specificity sel)) ]) b
+
+abbrev pub rule_match : List Selector → List El → Option ℕ
+rule_match sels path = foldl (best_step path) None sels
