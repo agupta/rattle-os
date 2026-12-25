@@ -35,7 +35,7 @@ pub fn to_uint32(a: F64) -> u32;    // ECMAScript ToUint32
 pub fn to_i64(a: F64) -> Option<i64>;  // Some exactly when a is a whole number in i64's range
 pub fn from_i64(n: i64) -> F64;  pub fn from_u64(n: u64) -> F64;
 pub fn parse(s: &[u8]) -> F64;      // StringToNumber of UTF-8 text
-pub fn print(x: F64) -> Vec<u8>;    // Number::toString, ASCII
+pub fn print(x: F64) -> Vec<u8>;    // Number::toString, ASCII; ≡ specs.print_text x.bits
 ```
 
 For a JavaScript engine: `sub` is `add(a, neg(b))`; `a > b` is `lt(b, a)`; `!=` is `!eq`;
@@ -98,7 +98,19 @@ theorem that the mirror is the spec is in `proofs/`:
 | `from_i64`, `from_u64` | `≡ specs.from_int n`, `≡ specs.from_nat n` | `from-int-ok`, `from-nat-ok` (Conv) |
 
 Also `round-self` (a finite pattern rounds to itself) and `isqrt-spec`. All of it for every
-input; `parse` and `print` only that they end and never panic.
+input.
+
+`print` has the clause `result ≡ specs.print_text x.bits` (`src/show.rt`, `specs/Show.antt`):
+`print_text` writes out the algorithm `print` follows (exact integers: the decimal exponent, the
+fewest digits whose value rounds back to x, the nearer candidate, ECMAScript's layout), so that a
+user of the crate (the script engine) can state what it gets. It is not a first-principles
+specification of Number::toString: that `print_text` is Number::toString is tested only (below).
+The loops are recursions on a count, each with a clause against its spec (`quot_go`, `est`,
+`search`, `strip`, `dec`, `zeros`, `layout`, …); the specs with a literal count (`quot`, `dec19`,
+`est6`, `search17`, `strip20`) are `unfoldable` so that callers do not unfold them; hand answers in
+`proofs/ShowAnswers.antt`, lemmas in `proofs/Show.antt`, the rule set `show-default_tactic`.
+`big n ≡ n`, `bpow b k ≡ b ^ k`, `quot n d bits ≡ specs.quot n d bits` are reusable. `parse` only
+that it ends and never panics.
 
 Mutation checks (each made `tools/rbuild build //float` fail; restored after):
 `lt` both-negative case (code and `lt_bits`); `pack-round`: ties to odd in `round_bits` and the

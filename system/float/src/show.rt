@@ -1,0 +1,470 @@
+//! Number::toString (`print`), every step with a clause: the function the code computes is
+//! written out in `specs/Show.antt` (`print_text`), so that a caller can state what it gets.
+//! That this function is ECMAScript's Number::toString (shortest digits that round-trip, its
+//! exponent rules) is tested against node, not proved (README.md).
+//!
+//! The work is done on exact integers (`rsa::BigUint`, whose operations are proved equal to those
+//! on ℕ); the loops are written as recursions on a count, as the spec is.
+
+use crate::F64;
+use crate::round::{mant, expo};
+use crate::arith::lead;
+use rsa::BigUint;
+
+/// 2^d, d ≤ 127.
+#[total]
+fn pow2w(d: u64) -> u128
+    requires { d ≤ 127 }
+    ensures { result ≡ 2 ^ d }
+{
+    1u128 << d
+}
+
+/// n as a big number.
+#[total]
+pub fn big(n: u128) -> BigUint
+    ensures { result ≡ n }
+{
+    if n < 256 {
+        let mut v: Vec<u8> = Vec::new();
+        v.push(n as u8);
+        return BigUint::from_be_bytes(&v);
+    }
+    let hi = big(n / 256);
+    let mut w: Vec<u8> = Vec::new();
+    w.push(1);
+    w.push(0);
+    let mut lo: Vec<u8> = Vec::new();
+    lo.push((n % 256) as u8);
+    hi.mul(&BigUint::from_be_bytes(&w)).add(&BigUint::from_be_bytes(&lo))
+}
+
+/// base^k.
+#[total]
+pub fn bpow(base: &BigUint, k: u64) -> BigUint
+    ensures { result ≡ base.now ^ k }
+{
+    if k == 0 {
+        return big(1);
+    }
+    let h = bpow(base, k / 2);
+    let h2 = h.mul(&h);
+    if k % 2 == 1 {
+        return h2.mul(base);
+    }
+    h2
+}
+
+/// floor(num / den) found bit by bit, bits k - 1 down to 0 added to q.
+#[total]
+fn quot_go(num: &BigUint, den: &BigUint, k: u64, q: u128) -> u128
+    requires { (k ≤ 67) × (q + 2 ^ k ≤ 2 ^ 67) }
+    ensures { result ≡ specs.quot_go num.now den.now k q }
+{
+    if k == 0 {
+        return q;
+    }
+    let c = q + pow2w(k - 1);
+    if num.lt(&big(c).mul(den)) {
+        return quot_go(num, den, k - 1, q);
+    }
+    quot_go(num, den, k - 1, c)
+}
+
+/// floor(num / den) when it is below 2^bits.
+#[total]
+pub fn quot(num: &BigUint, den: &BigUint, bits: u64) -> u128
+    requires { bits ≤ 67 }
+    ensures { result ≡ specs.quot num.now den.now bits }
+{
+    quot_go(num, den, bits, 0)
+}
+
+/// Appends the decimal digits of n (at most f + 1 of them).
+#[total]
+pub fn put_dec(out: &mut Vec<u8>, n: u64, f: u64)
+    ensures { out.new ≡ out.old ++ specs.dec f n }
+{
+    if f > 0 && n >= 10 {
+        put_dec(out, n / 10, f - 1);
+    }
+    out.push((48 + n % 10) as u8);
+}
+
+/// Appends the decimal digits of n.
+#[total]
+pub fn put_dec19(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ out.old ++ specs.dec19 n }
+{
+    put_dec(out, n, 19);
+}
+
+/// Appends c zeros ("0").
+#[total]
+fn push_zeros(out: &mut Vec<u8>, c: u64)
+    ensures { out.new ≡ out.old ++ specs.zeros c }
+{
+    if c > 0 {
+        out.push(48);
+        push_zeros(out, c - 1);
+    }
+}
+
+#[total]
+fn before(l: &[u8], n: usize) -> &[u8]
+    requires { n ≤ length l.now }
+    ensures { result.now ≡ take n l.now }
+{
+    &l[..n]
+}
+
+#[total]
+fn after(l: &[u8], n: usize) -> &[u8]
+    requires { n ≤ length l.now }
+    ensures { result.now ≡ drop n l.now }
+{
+    &l[n..]
+}
+
+/// floor(x * 10^(17 - n)) for x = mm / one and n = nn - 1000, if below 2^64.
+#[total]
+fn f17_at(mm: &BigUint, one: &BigUint, nn: u64) -> u128
+    ensures { result ≡ specs.f17_at mm.now one.now nn }
+{
+    if nn >= 1017 {
+        return quot(mm, &one.mul(&bpow(&big(10), nn - 1017)), 64);
+    }
+    quot(&mm.mul(&bpow(&big(10), 1017 - nn)), one, 64)
+}
+
+#[total]
+fn up(nn: u64) -> u64
+    ensures { result ≡ specs.up nn }
+{
+    if nn < 2000 { nn + 1 } else { nn }
+}
+
+#[total]
+fn down(nn: u64) -> u64
+    ensures { result ≡ specs.down nn }
+{
+    if nn > 0 { nn - 1 } else { nn }
+}
+
+/// The decimal exponent n (offset by 1000) with 10^(n-1) ≤ x < 10^n, corrected from the
+/// estimate nn at most t times, and F = floor(x * 10^(17 - n)) (17 digits; 0 if not found).
+#[total]
+fn est(mm: &BigUint, one: &BigUint, t: u64, nn: u64) -> (u64, u64)
+    ensures { result ≡ specs.est mm.now one.now t nn }
+{
+    if t == 0 {
+        return (nn, 0);
+    }
+    let fq = f17_at(mm, one, nn);
+    if fq >= 100000000000000000 {
+        return est(mm, one, t - 1, up(nn));
+    }
+    if fq < 10000000000000000 {
+        return est(mm, one, t - 1, down(nn));
+    }
+    (nn, fq as u64)
+}
+
+#[total]
+fn est6(mm: &BigUint, one: &BigUint, nn: u64) -> (u64, u64)
+    ensures { result ≡ specs.est6 mm.now one.now nn }
+{
+    est(mm, one, 6, nn)
+}
+
+/// The first estimate of n + 1000 from the bit length lm of x * 2^1074 (log10 2 ≈ 0.30103).
+#[total]
+fn first_nn(lm: u64) -> u64
+    requires { lm ≤ 3000 }
+    ensures { result ≡ specs.first_nn lm }
+{
+    if lm >= 1075 {
+        return 1001 + (lm - 1075) * 30103 / 100000;
+    }
+    1001 - ((1075 - lm) * 30103 / 100000 + 1)
+}
+
+/// Whether lo ≤ v ≤ hi (or lo < v < hi when not inclusive).
+#[total]
+fn within(lo: &BigUint, v: &BigUint, hi: &BigUint, incl: bool) -> bool
+    ensures { result ≡ specs.within lo.now v.now hi.now incl }
+{
+    if incl {
+        return !v.lt(lo) && !hi.lt(v);
+    }
+    lo.lt(v) && v.lt(hi)
+}
+
+/// Of the candidates f and f + 1, both or one in the interval: the nearer to x (2x is xn2, the
+/// midpoint mid), an even one on a tie.
+#[total]
+fn choose(xn2: &BigUint, mid: &BigUint, f: u64, in_f: bool, in_c: bool) -> u64
+    requires { f < 18446744073709551615 }
+    ensures { result ≡ specs.choose xn2.now mid.now f in_f in_c }
+{
+    if in_f && in_c {
+        if xn2.lt(mid) {
+            return f;
+        }
+        if mid.lt(xn2) {
+            return f + 1;
+        }
+        if f % 2 == 0 {
+            return f;
+        }
+        return f + 1;
+    }
+    if in_f {
+        return f;
+    }
+    f + 1
+}
+
+/// The first k (counting from k, t of them) with a k-digit candidate in the round-trip interval:
+/// the digits and the exponent n - k; (0, 0) if none.
+#[total]
+fn search(nn: u64, f17: u64, lo2: &BigUint, hi2: &BigUint, den2: &BigUint, den: &BigUint, xn2: &BigUint,
+    incl: bool, t: u64, k: u64, div: u64) -> (u64, u64)
+    requires { k + t ≤ 18 }
+    ensures { result ≡ specs.search nn f17 lo2.now hi2.now den2.now den.now xn2.now incl t k div }
+{
+    if t == 0 {
+        return (0, 0);
+    }
+    if div > 0 && nn >= k && f17 < 100000000000000000 {
+        let f = f17 / div;
+        let vf = big((f as u128) * (div as u128)).mul(den2);
+        let vc = big(((f + 1) as u128) * (div as u128)).mul(den2);
+        let in_f = within(lo2, &vf, hi2, incl);
+        let in_c = within(lo2, &vc, hi2, incl);
+        if in_f || in_c {
+            let mid = big((2 * (f as u128) + 1) * (div as u128)).mul(den);
+            return (choose(xn2, &mid, f, in_f, in_c), nn - k);
+        }
+    }
+    search(nn, f17, lo2, hi2, den2, den, xn2, incl, t - 1, k + 1, div / 10)
+}
+
+#[total]
+fn search17(nn: u64, f17: u64, lo2: &BigUint, hi2: &BigUint, den2: &BigUint, den: &BigUint, xn2: &BigUint,
+    incl: bool) -> (u64, u64)
+    ensures { result ≡ specs.search17 nn f17 lo2.now hi2.now den2.now den.now xn2.now incl }
+{
+    search(nn, f17, lo2, hi2, den2, den, xn2, incl, 17, 1, 10000000000000000)
+}
+
+/// Trailing zeros of the digits dropped (j rounds), the exponent raised for each.
+#[total]
+fn strip(j: u64, best: u64, e: u64) -> (u64, u64)
+    ensures { result ≡ specs.strip j best e }
+{
+    if j == 0 {
+        return (best, e);
+    }
+    if best % 10 == 0 && best > 0 && e < 100000 {
+        return strip(j - 1, best / 10, e + 1);
+    }
+    strip(j - 1, best, e)
+}
+
+#[total]
+fn strip20(best: u64, e: u64) -> (u64, u64)
+    ensures { result ≡ specs.strip20 best e }
+{
+    strip(20, best, e)
+}
+
+#[total]
+fn kd_of(len: usize) -> u64
+    ensures { result ≡ specs.kd_of len }
+{
+    if len < 64 { len as u64 } else { 64 }
+}
+
+#[total]
+fn first_len(len: usize) -> usize
+    ensures { result ≡ min 1 len }
+{
+    if len < 1 { len } else { 1 }
+}
+
+/// The text of digits ds times 10^e (e ≤ 100000), as Number::toString lays it out by the
+/// decimal exponent n = e + (number of digits), offset by 1000 here.
+#[total]
+fn layout(ds: &[u8], e: u64) -> Vec<u8>
+    requires { e ≤ 100000 }
+    ensures { result ≡ specs.layout ds.now e }
+{
+    let kd = kd_of(ds.len());
+    let n = e + kd;
+    let mut out: Vec<u8> = Vec::new();
+    if n >= 1000 + kd && n <= 1021 {
+        out.extend_from_slice(ds);
+        push_zeros(&mut out, n - (1000 + kd));
+        return out;
+    }
+    if n > 1000 && n <= 1021 {
+        let cut = (n - 1000) as usize;
+        out.extend_from_slice(before(ds, cut));
+        out.push(46);
+        out.extend_from_slice(after(ds, cut));
+        return out;
+    }
+    if n > 994 && n <= 1000 {
+        out.push(48);
+        out.push(46);
+        push_zeros(&mut out, 1000 - n);
+        out.extend_from_slice(ds);
+        return out;
+    }
+    out.extend_from_slice(before(ds, first_len(ds.len())));
+    out.extend_from_slice(point_rest(ds).as_slice());
+    out.push(101);
+    out.extend_from_slice(expo_text(n).as_slice());
+    out
+}
+
+/// "." and the digits after the first, if there are any.
+#[total]
+fn point_rest(ds: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.point_rest ds.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if ds.len() > 1 {
+        out.push(46);
+        out.extend_from_slice(after(ds, 1));
+    }
+    out
+}
+
+/// The exponent n - 1001 with its sign.
+#[total]
+fn expo_text(n: u64) -> Vec<u8>
+    ensures { result ≡ specs.expo_text n }
+{
+    let mut out: Vec<u8> = Vec::new();
+    if n >= 1001 {
+        out.push(43);
+        put_dec19(&mut out, n - 1001);
+        return out;
+    }
+    out.push(45);
+    put_dec19(&mut out, 1001 - n);
+    out
+}
+
+/// 2^(e-1) for the lower neighbour's gap at a power of two (m = 2^52, e ≥ 1), else 2^e.
+#[total]
+fn gap_low(m: u128, e: u64) -> BigUint
+    ensures { result ≡ specs.gap_low m e }
+{
+    if m == 0x10_0000_0000_0000 && e >= 1 {
+        return bpow(&big(2), e - 1);
+    }
+    bpow(&big(2), e)
+}
+
+/// At the scale 10^(17 - n), over the denominator den2: the denominators den2 and den, and
+/// 2x, the interval's ends lo and hi.
+#[total]
+fn scale_all(nn: u64, one: &BigUint, two_m: BigUint, lo: BigUint, hi: BigUint)
+    -> (BigUint, BigUint, BigUint, BigUint, BigUint)
+    ensures { result ≡ specs.scale_all nn one.now two_m lo hi }
+{
+    if nn >= 1017 {
+        let pw = bpow(&big(10), nn - 1017);
+        let a = one.mul(&pw);
+        let b = one.mul(&pw);
+        return (a.add(&b), one.mul(&pw), two_m, lo, hi);
+    }
+    let pw = bpow(&big(10), 1017 - nn);
+    (one.add(one), one.mul(&big(1)), two_m.mul(&pw), lo.mul(&pw), hi.mul(&pw))
+}
+
+#[total]
+fn nonzero(b: u64) -> u64
+    ensures { result ≡ specs.nonzero b }
+{
+    if b == 0 { 1 } else { b }
+}
+
+#[total]
+fn clamp_e(e: u64) -> u64
+    ensures { result ≡ specs.clamp_e e }
+    ensures small { result ≤ 100000 }
+{
+    if e > 100000 { 100000 } else { e }
+}
+
+/// The text of a finite nonzero |x|.
+#[total]
+fn fin_text(bits: u64) -> Vec<u8>
+    ensures { result ≡ specs.fin_text bits }
+{
+    let m = mant(bits);
+    let e = expo(bits);
+    let mm = big(m).mul(&bpow(&big(2), e));
+    let one = bpow(&big(2), 1074);
+    let two_m = mm.add(&mm);
+    let lo = two_m.sub(&gap_low(m, e));
+    let hi = two_m.add(&bpow(&big(2), e));
+    let incl = m % 2 == 0;
+    let lm = e + (53 - lead(bits));
+    let ef = est6(&mm, &one, first_nn(lm));
+    let nn = ef.0;
+    let f17 = ef.1;
+    let sc = scale_all(nn, &one, two_m, lo, hi);
+    let found = search17(nn, f17, &sc.3, &sc.4, &sc.0, &sc.1, &sc.2, incl);
+    let st = strip20(nonzero(found.0), found.1);
+    let mut ds: Vec<u8> = Vec::new();
+    put_dec19(&mut ds, st.0);
+    layout(ds.as_slice(), clamp_e(st.1))
+}
+
+/// The text of |x| for x not NaN or zero.
+#[total]
+fn unsigned_text(bits: u64) -> Vec<u8>
+    ensures { result ≡ specs.unsigned_text bits }
+{
+    if bits % 0x8000_0000_0000_0000 == 0x7FF0_0000_0000_0000 {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"Infinity");
+        return out;
+    }
+    fin_text(bits)
+}
+
+/// Number::toString(x) (ECMA-262 6.1.6.1.20) as ASCII: "NaN", "0" for either zero, "Infinity"
+/// with a sign; otherwise the shortest digits s (k of them) whose value s * 10^(n-k) rounds back
+/// to x, the one nearest x if several (ties to an even last digit), written as ECMAScript says
+/// for each range of n. The result is `specs.print_text x.bits` (that this is ECMAScript's
+/// Number::toString is tested).
+#[total]
+pub fn print(x: F64) -> Vec<u8>
+    ensures { result ≡ specs.print_text x.bits }
+{
+    let bits = x.bits;
+    let mb = bits % 0x8000_0000_0000_0000;
+    if mb > 0x7FF0_0000_0000_0000 {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"NaN");
+        return out;
+    }
+    if mb == 0 {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(48);
+        return out;
+    }
+    if bits >= 0x8000_0000_0000_0000 {
+        let mut out: Vec<u8> = Vec::new();
+        out.push(45);
+        out.extend_from_slice(unsigned_text(bits).as_slice());
+        return out;
+    }
+    unsigned_text(bits)
+}
