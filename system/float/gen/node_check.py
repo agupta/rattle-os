@@ -1,6 +1,7 @@
 import sys, json, subprocess
 sys.dont_write_bytecode = True
-sys.path.insert(0, '/home/anish/code/rattle-os-float/system/float/gen')
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import model
 r = model.Rng(12345)
 xs = [model.operand(r) for _ in range(20000)]

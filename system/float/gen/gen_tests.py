@@ -16,14 +16,14 @@ DIRECTED = [0x0000000000000000, 0x0000000000000001, 0x0000000000000003, 0x000800
             0x7FF8000000000000, 0x7FF0000000000001]
 OPERANDS = DIRECTED + [x | (1 << 63) for x in DIRECTED[:8] + [0x3FF0000000000000, 0x7FEFFFFFFFFFFFFF, 0x7FF0000000000000]]
 
-BINARY = [('ADD', model.add), ('SUB', model.sub), ('MUL', model.mul), ('DIV', model.div)]
+BINARY = [('ADD', model.add), ('SUB', model.sub), ('MUL', model.mul), ('DIV', model.div), ('REM', model.rem)]
 EXTRA = [0x3FE0000000000000, 0x3FF8000000000000, 0x4004000000000000, 0x3FDFFFFFFFFFFFFF,
          0x432FFFFFFFFFFFFF, 0x41E0000000000000, 0x41F0000000000000, 0x41EFFFFFFFE00000,
          0x43E0000000000000, 0x43DFFFFFFFFFFFFF, 0x7E37E43C8800759C, 0x4415AF1D78B58C40,
          0x3FEFFFFFFFFFFFFF, 0x4330000000000001, 0x41DFFFFFFFC00000, 0x41E0000000200000]
 UNARY_OPS = OPERANDS + EXTRA + [x | (1 << 63) for x in EXTRA]
 UNARY = [('TRUNC', model.trunc), ('FLOOR', model.floor), ('CEIL', model.ceil), ('ROUND', model.round_js),
-         ('TO_INT32', lambda a: model.to_int32(a) % (1 << 64)), ('TO_UINT32', model.to_uint32)]
+         ('TO_INT32', lambda a: model.to_int32(a) % (1 << 64)), ('TO_UINT32', model.to_uint32), ('SQRT', model.sqrt)]
 N_RANDOM = 200000
 SEED = 0x9E3779B97F4A7C15
 
