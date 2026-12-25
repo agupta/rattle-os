@@ -349,9 +349,17 @@ class Browser:
         i = p.top + row
         if row < p.rows and i < len(p.lines) and len(p.lines[i][1]) <= col < len(p.lines[i][1]) + len(p.lines[i][4]):
             m = p.lines[i][4][col - len(p.lines[i][1])][1]
-            if m // 8:
-                p.sel = m // 8 - 1
-                j = field_link(p.data, p.sel)
+            if m // 8 and m // 8 - 1 < len(p.links):
+                k = m // 8 - 1
+                j = field_link(p.data, k)
+                t = p.typing()
+                if j is not None and t is not None:
+                    # Wave 21: typing into a control stops before a click on a control.
+                    key, value = fields_of(p.data)[t]
+                    p.set_field(t, {b"T": b"t", b"P": b"p"}.get(key[:1], key[:1]) + key[1:], value)
+                    if k >= len(p.links):
+                        return
+                p.sel = k
                 if j is None:
                     self.load(p.links[p.sel])
                 else:

@@ -255,6 +255,13 @@ value or text, first selected, key and value; textarea text; button text and val
 `model/pages/forms.html` (a select, a textarea with text on two lines and a reference) against
 `model/model.py` (which now replays HTMLParser's events through the same `merge`).
 
+### Hidden inputs (wave 21, forms3 step 5)
+
+**Restated (strengthened) `FieldFrom0`/`FieldFrom`:** the control c a Field block comes from is
+also not hidden, `eqb (letter_of c) 104 ≡ false` (from `has_field`): **no block of the document
+is ever a hidden input's**. nav sends a hidden input with its own name and value
+(`hidden-sent`). Tested: `tests/forms.py` (`k=2`, `t=7` sent, never shown).
+
 ### Buttons and reset (wave 21, forms3 step 4)
 
 A `<button>` shows its own text alone (its one option, step 2). Its kind (`button_kind`): no type

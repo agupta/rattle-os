@@ -259,6 +259,16 @@ Wave 21 (forms3 step 4): Enter or Space on a reset button (`x`) also gives `[Cho
 shell puts back the form's initial blocks (nav's `choose`). A `button type=button` (`v`) does
 nothing; neither submits. Lemmas `toggle-loads`, `toggle-size` cover the new letter.
 
+Wave 21 (forms3 step 5): a click on a control while another is typed into stops the typing
+first (`on_hit` through `before_hit`, `stop_typing`: the typed control's letter back to `t`/`p`,
+as Esc), then selects and activates the control clicked; so only that control can show a caret.
+The click's link is checked again after the page is laid out again (`hit`). A click on a link
+while typing leaves the typing as it is (the link loads). `click`'s contract is unchanged
+(`(self.new, result) ≡ specs.click self.old`); `on_hit-loads`, `on_hit-size` cover it (helpers
+`hit-loads`, `hit-size`, `stop-size`). Proved: the code is the spec. Tested, not proved: "at
+most one caret" itself (that `with_field` keeps the other controls' keys is not stated):
+`tests.rt` `click_moves_the_caret`; `demo/session.py` follows the same rule.
+
 **Restated (wave 19):** `step`'s **`back`** gained the hypothesis `specs.typing_in self.old.page
 ≡ None` (while typing into a control, `b` is typed); lemma `step-back` likewise. In the old case
 (no control being typed into, which is every page without controls and every page freshly

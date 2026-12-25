@@ -534,6 +534,21 @@ Not established: that the blocks shown keep their numbers (browse only retags a 
 nav's `choose` keeps numbers, step by step; not stated over a session), and that `page_forms()`
 are the forms of the page shown (wave 19).
 
+### Forms kept with the history (wave 21, forms3 step 5)
+
+When the page shown is left for a new one (`show`, the history grows), its forms (`forms`, with
+the address and depth they belong to, `forms_at.page`, `forms_at.depth`) go on `forms_at.noted`
+(`note_left`), beside its mark on `marks`; going back pops them (`restore_one`, clause `popped`)
+as it pops marks. So a page brought back with `b` submits and resets again. **`page_forms`**'s new
+clause `shown`: the forms given are none, or `forms` with `forms_at.page` the address of the page
+shown and `forms_at.depth` its history depth. Not established: that `noted` stays as long as
+the history and in step with it (`input` pops one for each page the history loses, as for
+`marks`; tested). `take_image`'s `shown` clause is now proved by hand (`proofs/Images.antt`): the
+tactic stopped finding it once `Session` had the new field. Tested: `tests.rt`
+`forms_come_back_with_the_page`; `tests/forms.py` (the sign-in page, back with b, submitted
+again: `user=bob&pw=s3cret&t=7&go=Sign+in`). Hidden inputs: `hidden-sent`
+(`lemmas/Shown.antt`): a hidden input's entry is its own name and value, whatever block is shown.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

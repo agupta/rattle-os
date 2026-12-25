@@ -77,6 +77,7 @@ B3 = data([(b"msg", b"hi there!")])
 B4 = data([(b"msg", b""), (b"b", b"1")])
 INLINE = [("user", "t", b"ann"), ("pw", "p", b""), ("t", "h", b"7"), ("go", "s", b"Sign in")]
 I1 = data([(b"user", b"bob"), (b"pw", b"s3cret"), (b"t", b"7")])
+I1B = data([(b"user", b"bob"), (b"pw", b"s3cret"), (b"t", b"7"), (b"go", b"Sign in")])
 I2 = data([(b"user", b"ann"), (b"pw", b""), (b"t", b"7"), (b"go", b"Sign in")])
 # Wave 21 (forms3): checkboxes, radio buttons and a select in the page. The form as written: its
 # controls in order (name, kind: c checkbox, r radio, o select, h hidden, s submit; own value
@@ -103,7 +104,7 @@ web.PAGES["/checks.html"] = (b"200 OK", b"text/html", CHECKS_HTML, b"")
 C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"note", b"no sugar ok"), (b"k", b"2"), (b"go", b"Order")])
 C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"note", b"no sugar"), (b"k", b"2"), (b"go", b"Order")])
 
-REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), get(b"/inline.html"), post(b"/echo", I2),
+REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), post(b"/echo", I1B), get(b"/inline.html"), post(b"/echo", I2),
             get(b"/checks.html"), post(b"/echo", C1), get(b"/checks.html"), post(b"/echo", C2),
             get(b"/form.html"), get(b"/echo?" + Q1), get(b"/form.html"), get(b"/echo?" + Q2),
             get(b"/form.html"), post(b"/echo?drop=1", B3), get(b"/form.html"), post(b"/echo?drop=1", B4)]
@@ -193,6 +194,9 @@ def inline_steps():
         ("keys", ["ret"]),
         ("keys", ["b"]),
         ("dump", "f"),
+        # Wave 21: the page brought back with b submits again (its forms came back with it):
+        # the values it shows, by the button.
+        ("keys", ["n", "ret"]),
         ("keys", ["g"] + web.typed(SITE + "/inline.html") + ["ret"]),
         ("keys", ["n", "n", "n", "ret"]),
         # Wave 21: tea checked, size s chosen, Coffee and the note's text as loaded; clear tea with
