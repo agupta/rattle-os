@@ -27,7 +27,9 @@ use browse::{Browser, Input, MouseDecoder};
 use chan::{channel, Receiver, Sender};
 use fetch::{Event, Params};
 use gfx::{to_bgrx, Surface};
+use nav::formview::{Act, FormView};
 use nav::session::Outcome;
+use nav::SubmitError;
 use nav::{Loading, Progress, Session};
 use net::Identity;
 use stack::{Config, Output, Stack};
@@ -69,6 +71,8 @@ const PLAIN_BG: u32 = 0xbf616a;
 const ANCHOR_TAG: &[u8] = b"rattle-os trust anchor\n";
 /// Random values given to each load: two per TLS connection, so a start and five redirects.
 const ENTROPY: usize = 12;
+/// Wave 17: where the forms panel starts (it runs down to the status line).
+const PANEL_Y: usize = 424;
 
 /// What the threads send the main one.
 #[derive(Drop)]
@@ -179,7 +183,7 @@ fn push_number(out: &mut Vec<u8>, n: usize) {
 
 /// The log line after a frame: how many key bytes and clicks so far, what is shown, and whether a
 /// load is under way.
-fn frame_line(s: &Session, keys: usize, clicks: usize) -> Vec<u8> {
+fn frame_line(s: &Session, panel: &Option<FormView>, keys: usize, clicks: usize) -> Vec<u8> {
     let b = &s.browser;
     let mut out = Vec::new();
     push_all(&mut out, b"web: shown keys ");
@@ -204,6 +208,26 @@ fn frame_line(s: &Session, keys: usize, clicks: usize) -> Vec<u8> {
     push_all(&mut out, mark_text(s));
     match &s.load {
         Some(_) => push_all(&mut out, b" loading"),
+        None => {}
+    }
+    match panel {
+        Some(p) => {
+            push_all(&mut out, b" form ");
+            match p.selected() {
+                Some((k, i)) => {
+                    push_number(&mut out, k);
+                    push_all(&mut out, b".");
+                    push_number(&mut out, i);
+                    push_all(&mut out, b" [");
+                    push_all(&mut out, p.value(k, i));
+                    push_all(&mut out, b"]");
+                }
+                None => push_all(&mut out, b"none"),
+            }
+            if p.editing() {
+                push_all(&mut out, b" typing");
+            }
+        }
         None => {}
     }
     push_all(&mut out, b"\n");
@@ -243,10 +267,14 @@ fn log_page(s: &Session, what: &[u8])
 
 /// Draws the screen and writes the rows that differ from `shown` (the rows last written) to `/fb`.
 /// While a load is under way, the status line says so.
-fn show(fb: u32, s: &Session, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
+fn show(fb: u32, s: &Session, panel: &Option<FormView>, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
     always io { ⊤ }
 {
     s.browser.draw(frame);
+    match panel {
+        Some(p) => p.draw(frame, 8, PANEL_Y, 1008, 744 - PANEL_Y),
+        None => {}
+    }
     let mark = mark_text(s);
     if !same(mark, b"local") {
         let text: &[u8] = if s.secure { b"secure" } else { b"not secure" };
@@ -723,7 +751,69 @@ fn start_readers(kbd: File, device: File, frames: File, sender: Sender<Message>)
 // ---- The main loop
 
 /// One message. Returns whether to redraw and whether to quit; counts key bytes and clicks.
-fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut usize, clicks: &mut usize) -> (bool, bool)
+/// Wave 17: a key while the forms panel is open (it takes every key), or `f` opening it. True
+/// if the screen changed.
+fn panel_key(s: &mut Session, n: &mut Net, panel: &mut Option<FormView>, c: u8) -> bool
+    always io { ⊤ }
+{
+    let act = match panel {
+        Some(p) => p.key(c),
+        None => return false,
+    };
+    match act {
+        Act::Stay => false,
+        Act::Redraw => true,
+        Act::Close => {
+            *panel = None;
+            say(b"web: form panel closed\n");
+            true
+        }
+        Act::Submit(k, pressed) => {
+            let req = match panel {
+                Some(p) => p.request(s.browser.target(), k, pressed),
+                None => None,
+            };
+            match req {
+                Some(Ok(sub)) => {
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"web: submit ");
+                    push_all(&mut line, if sub.post { b"POST " } else { b"GET " });
+                    push_all(&mut line, sub.url.as_slice());
+                    if sub.post {
+                        push_all(&mut line, b" body ");
+                        push_all(&mut line, sub.body.as_slice());
+                    }
+                    push_all(&mut line, b"\n");
+                    say(line.as_slice());
+                    *panel = None;
+                    prepare(s, n);
+                    let dropped = s.submit(sub);
+                    close(n, dropped);
+                    let pictures = s.images_stop();
+                    close(n, pictures);
+                    n.pics = false;
+                    let _ = start(s, n);
+                    true
+                }
+                Some(Err(e)) => {
+                    let why: &[u8] = match e {
+                        SubmitError::Insecure => b"Not sent: this https page's form would go to an address that is not https.",
+                        SubmitError::NotWeb => b"Not sent: the form's action is not an http or https address.",
+                    };
+                    say(b"web: form refused\n");
+                    match panel {
+                        Some(p) => p.set_message(why),
+                        None => {}
+                    }
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+}
+
+fn handle(s: &mut Session, store: &Store, n: &mut Net, panel: &mut Option<FormView>, m: Message, keys: &mut usize, clicks: &mut usize) -> (bool, bool)
     always io { ⊤ }
 {
     match m {
@@ -733,9 +823,30 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut us
             for &c in bytes.as_slice() {
                 *keys = keys.wrapping_add(1);
                 if !quit {
-                    let (r, q) = input(s, store, n, Input::Key(c));
-                    redraw = redraw || r;
-                    quit = quit || q;
+                    let open = match panel {
+                        Some(_) => true,
+                        None => false,
+                    };
+                    if open {
+                        redraw = panel_key(s, n, panel, c) || redraw;
+                    } else if c == 102 && !s.browser.editing() {
+                        let fv = FormView::new(s.page_forms());
+                        if fv.is_empty() {
+                            say(b"web: no form on this page\n");
+                        } else {
+                            *panel = Some(fv);
+                            say(b"web: form panel open\n");
+                            redraw = true;
+                        }
+                    } else {
+                        let depth = s.browser.depth();
+                        let (r, q) = input(s, store, n, Input::Key(c));
+                        if s.browser.depth() != depth {
+                            *panel = None;
+                        }
+                        redraw = redraw || r;
+                        quit = quit || q;
+                    }
                 }
             }
             (redraw, quit)
@@ -744,7 +855,12 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut us
             if click {
                 *clicks = clicks.wrapping_add(1);
             }
-            input(s, store, n, Input::Mouse(x, y, click))
+            let depth = s.browser.depth();
+            let out = input(s, store, n, Input::Mouse(x, y, click));
+            if s.browser.depth() != depth {
+                *panel = None;
+            }
+            out
         }
         Message::Stop => {
             let loading = match &s.load {
@@ -816,11 +932,12 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, receiver: &Receiv
     let mut shown = Vec::new();
     let mut keys = 0;
     let mut clicks = 0;
-    if !show(fb, s, &mut frame, &mut shown) {
+    let mut panel: Option<FormView> = None;
+    if !show(fb, s, &panel, &mut frame, &mut shown) {
         say(b"web: a write to /fb failed\n");
         return 1;
     }
-    say(frame_line(s, keys, clicks).as_slice());
+    say(frame_line(s, &panel, keys, clicks).as_slice());
     say(b"web: ready\n");
     loop {
         let first = match receiver.recv() {
@@ -839,7 +956,7 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, receiver: &Receiv
                 None => break,
             };
             if !quit {
-                let (r, q) = handle(s, store, n, m, &mut keys, &mut clicks);
+                let (r, q) = handle(s, store, n, &mut panel, m, &mut keys, &mut clicks);
                 redraw = redraw || r;
                 quit = quit || q;
             }
@@ -850,11 +967,11 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, receiver: &Receiv
             return 0;
         }
         if redraw {
-            if !show(fb, s, &mut frame, &mut shown) {
+            if !show(fb, s, &panel, &mut frame, &mut shown) {
                 say(b"web: a write to /fb failed\n");
                 return 1;
             }
-            say(frame_line(s, keys, clicks).as_slice());
+            say(frame_line(s, &panel, keys, clicks).as_slice());
         }
     }
 }

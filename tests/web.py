@@ -244,7 +244,22 @@ def decoded(body):
     return None
 
 
+# Wave 17: forms. /echo answers any method with a doc page naming the method, the path (with the
+# query) and the body it got.
+def echo_page(method, path, body):
+    return b"# ECHO " + method + b" " + path + b"\n\nbody: " + body + b"\n"
+
+
+FORM_HTML = b"""<!DOCTYPE html><html><head><title>Forms</title></head><body><h1>Two forms</h1>
+<form action="/echo" method="get"><p>Search: <input name="q" value="old"></p>
+<input type="hidden" name="h" value="x y"><input type="submit" name="go" value="Find"></form>
+<form action="/echo?drop=1#f" method="POST"><p>Message: <textarea name="msg"></textarea></p>
+<input type="checkbox" name="c" value="on"><button name="b" value="1">Send</button></form>
+</body></html>
+"""
+
 PAGES = {
+    "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
@@ -322,9 +337,20 @@ class Server:
                 if not more:
                     break
                 data += more
+            head, _, rest = data.partition(b"\r\n\r\n")
+            m = re.search(rb"\r\ncontent-length: *(\d+)", head, re.I)
+            while m and len(rest) < int(m.group(1)):   # wave 17: a POST's body
+                more = conn.recv(4096)
+                if not more:
+                    break
+                rest += more
+                data += more
             self.requests.append(data)
             path = data.split(b" ")[1].decode() if data.count(b" ") >= 2 else ""
-            if path != "/slow.doc":
+            if path.startswith("/echo"):
+                body = echo_page(data.split(b" ")[0], path.encode(), rest)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/x-doc\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            elif path != "/slow.doc":
                 status, ctype, body, extra = PAGES.get(path, NOT_FOUND)
                 typeline = b"" if ctype is None else b"Content-Type: %s\r\n" % ctype
                 if b"Content-Encoding: gzip" in extra:

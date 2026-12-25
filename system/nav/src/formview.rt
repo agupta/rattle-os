@@ -1,0 +1,321 @@
+//! The forms of the page shown, as the user fills them in (wave 17): which control is selected,
+//! the text typed into each text field, and a panel that draws them. The program routes keys
+//! here while the panel is open (`f` opens and closes it); a submission's request is
+//! `form::submission` of the form and the values typed. Proved: total (never panics); `draw`
+//! changes no pixel outside its rectangle; the values a submission uses are the ones shown.
+
+use crate::form::submission;
+use crate::{Submission, SubmitError};
+use gfx::Surface;
+use html::{Field, FieldKind, Form};
+use std::mem;
+use wire::bytes::copy;
+
+/// The longest text a field takes.
+pub const MAX_VALUE: usize = 200;
+const PANEL_BG: u32 = 0x2e3440;
+const PANEL_FG: u32 = 0xeceff4;
+const SEL_BG: u32 = 0x81a1c1;
+const SEL_FG: u32 = 0x101418;
+const DIM_FG: u32 = 0x8f9aae;
+
+/// What a key did to the panel.
+#[derive(Drop)]
+pub enum Act {
+    /// Nothing changed.
+    Stay,
+    /// The panel changed: draw it again.
+    Redraw,
+    /// Close the panel.
+    Close,
+    /// Submit form `k`, by the submit button `pressed` (`None`: Enter in a text field).
+    Submit(usize, Option<usize>),
+}
+
+/// The page's forms and what the user typed: `values[k][i]` is field `i` of form `k`'s text
+/// (its `value` attribute at first); `items` are the controls the selection visits (text fields
+/// and submit buttons), as (form, field) pairs in page order; `sel` the selected item;
+/// `editing` whether keys type into it.
+#[derive(Drop)]
+pub struct FormView {
+    forms: Vec<Form>,
+    values: Vec<Vec<Vec<u8>>>,
+    items: Vec<(usize, usize)>,
+    sel: usize,
+    editing: bool,
+    message: Vec<u8>,
+}
+
+fn copy_field(f: &Field) -> Field {
+    Field { kind: f.kind, name: copy(f.name.as_slice()), value: copy(f.value.as_slice()) }
+}
+
+fn copy_form(f: &Form) -> Form {
+    let mut fields = Vec::new();
+    for x in f.fields.as_slice() {
+        fields.push(copy_field(x));
+    }
+    Form { action: copy(f.action.as_slice()), post: f.post, fields }
+}
+
+fn visited(k: FieldKind) -> bool {
+    match k {
+        FieldKind::TextField => true,
+        FieldKind::SubmitField => true,
+        FieldKind::HiddenField => false,
+        FieldKind::ShownField => false,
+    }
+}
+
+impl FormView {
+    /// The panel of `forms`, every field holding its own value, the first control selected.
+    pub fn new(forms: &[Form]) -> FormView {
+        let mut fs = Vec::new();
+        let mut values = Vec::new();
+        let mut items = Vec::new();
+        let mut k: usize = 0;
+        for f in forms {
+            let mut vs = Vec::new();
+            let mut i: usize = 0;
+            for x in f.fields.as_slice() {
+                vs.push(copy(x.value.as_slice()));
+                if visited(x.kind) {
+                    items.push((k, i));
+                }
+                i = i.wrapping_add(1);
+            }
+            values.push(vs);
+            fs.push(copy_form(f));
+            k = k.wrapping_add(1);
+        }
+        FormView { forms: fs, values, items, sel: 0, editing: false, message: Vec::new() }
+    }
+
+    /// Whether the page has a control to visit.
+    pub fn is_empty(&self) -> bool {
+        self.items.len() == 0
+    }
+
+    /// Shows `m` at the foot of the panel (a refused submission says why).
+    pub fn set_message(&mut self, m: &[u8]) {
+        self.message = copy(m);
+    }
+
+    /// Whether keys type into the selected field.
+    pub fn editing(&self) -> bool {
+        self.editing
+    }
+
+    /// The selected item, as (form, field).
+    pub fn selected(&self) -> Option<(usize, usize)> {
+        if self.sel < self.items.len() {
+            return Some(self.items[self.sel]);
+        }
+        None
+    }
+
+    /// The text of field `i` of form `k` (empty if there is none).
+    pub fn value(&self, k: usize, i: usize) -> &[u8] {
+        if k < self.values.len() && i < self.values[k].len() {
+            return self.values[k][i].as_slice();
+        }
+        &[]
+    }
+
+    /// The selected field's kind, if any.
+    fn sel_kind(&self) -> Option<FieldKind> {
+        match self.selected() {
+            Some((k, i)) => {
+                if k < self.forms.len() && i < self.forms[k].fields.len() {
+                    Some(self.forms[k].fields[i].kind)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        }
+    }
+
+    /// Types byte `c` into the selected field (`push`), or takes its last byte off (`pop`).
+    fn type_into(&mut self, c: u8, pop: bool) {
+        let (k, i) = match self.selected() {
+            Some(p) => p,
+            None => return,
+        };
+        if k < self.values.len() {
+            let mut vs = mem::replace(&mut self.values[k], Vec::new());
+            if i < vs.len() {
+                let mut v = mem::replace(&mut vs[i], Vec::new());
+                if pop {
+                    let _ = v.pop();
+                } else if v.len() < MAX_VALUE {
+                    v.push(c);
+                }
+                vs[i] = v;
+            }
+            self.values[k] = vs;
+        }
+    }
+
+    /// One key: `n`/`p` select the next/previous control (round the end), Enter on a text
+    /// field starts typing into it and on a submit button submits its form, `f` closes the
+    /// panel. While typing: printable ASCII is added (up to `MAX_VALUE` bytes), Backspace (8)
+    /// takes the last byte off, Enter submits the field's form (no button pressed).
+    pub fn key(&mut self, c: u8) -> Act {
+        if self.editing {
+            if c == 10 {
+                self.editing = false;
+                return match self.selected() {
+                    Some((k, _)) => Act::Submit(k, None),
+                    None => Act::Redraw,
+                };
+            }
+            if c == 8 {
+                self.type_into(0, true);
+                return Act::Redraw;
+            }
+            if c >= 32 && c <= 126 {
+                self.type_into(c, false);
+                return Act::Redraw;
+            }
+            return Act::Stay;
+        }
+        let n = self.items.len();
+        if c == 102 {
+            return Act::Close;
+        }
+        if n == 0 {
+            return Act::Stay;
+        }
+        if c == 110 {
+            self.sel = if self.sel < n - 1 { self.sel + 1 } else { 0 };
+            return Act::Redraw;
+        }
+        if c == 112 {
+            self.sel = if self.sel > 0 && self.sel <= n { self.sel - 1 } else { n - 1 };
+            return Act::Redraw;
+        }
+        if c == 10 {
+            return match self.sel_kind() {
+                Some(FieldKind::TextField) => {
+                    self.editing = true;
+                    Act::Redraw
+                }
+                Some(FieldKind::SubmitField) => match self.selected() {
+                    Some((k, i)) => Act::Submit(k, Some(i)),
+                    None => Act::Stay,
+                },
+                _ => Act::Stay,
+            };
+        }
+        Act::Stay
+    }
+
+    /// The request submitting form `k` makes from a page at `page`, by button `pressed`, with
+    /// the values typed: `form::submission(page, forms[k], values[k], pressed)`; `None` if
+    /// there is no form `k`.
+    pub fn request(&self, page: &[u8], k: usize, pressed: Option<usize>) -> Option<Result<Submission, SubmitError>> {
+        if k < self.forms.len() && k < self.values.len() {
+            return Some(submission(page, &self.forms[k], self.values[k].as_slice(), pressed));
+        }
+        None
+    }
+
+    /// The panel's lines: for each form a heading (`FORM n: METHOD action`), then each field
+    /// that is not hidden: a text field as `name: [text]` (`_` after the text while typing), a
+    /// submit button as `[ label ]` (its value, or `Submit`), any other as `(name)`. Each
+    /// line with whether it is the selected item.
+    pub fn lines(&self) -> Vec<(Vec<u8>, bool)> {
+        let mut out = Vec::new();
+        let mut k: usize = 0;
+        let sel = self.selected();
+        for f in self.forms.as_slice() {
+            let mut head = Vec::new();
+            head.extend_from_bytes(b"FORM ");
+            head.extend_from_bytes(if f.post { b"POST " } else { b"GET " });
+            head.extend_from_bytes(f.action.as_slice());
+            out.push((head, false));
+            let mut i: usize = 0;
+            for x in f.fields.as_slice() {
+                let here = match sel {
+                    Some((a, b)) => a == k && b == i,
+                    None => false,
+                };
+                let mut l = Vec::new();
+                l.extend_from_bytes(b"  ");
+                match x.kind {
+                    FieldKind::TextField => {
+                        l.extend_from_bytes(x.name.as_slice());
+                        l.extend_from_bytes(b": [");
+                        l.extend_from_bytes(self.value(k, i));
+                        if here && self.editing {
+                            l.push(95);
+                        }
+                        l.push(93);
+                        out.push((l, here));
+                    }
+                    FieldKind::SubmitField => {
+                        l.extend_from_bytes(b"[ ");
+                        if x.value.len() == 0 {
+                            l.extend_from_bytes(b"Submit");
+                        } else {
+                            l.extend_from_bytes(x.value.as_slice());
+                        }
+                        l.extend_from_bytes(b" ]");
+                        out.push((l, here));
+                    }
+                    FieldKind::ShownField => {
+                        l.push(40);
+                        l.extend_from_bytes(x.name.as_slice());
+                        l.push(41);
+                        out.push((l, false));
+                    }
+                    FieldKind::HiddenField => {}
+                }
+                i = i.wrapping_add(1);
+            }
+            k = k.wrapping_add(1);
+        }
+        if self.message.len() > 0 {
+            out.push((copy(self.message.as_slice()), false));
+        }
+        out
+    }
+
+    /// Draws the panel on a surface of its own (`w` × `h`, its lines 16 pixels apart, the
+    /// selected one in the mark colours) and copies it onto `s` at `(x, y)`.
+    /// Clause `outside`: no pixel of `s` outside that rectangle changes.
+    pub fn draw(&self, s: &mut Surface, x: usize, y: usize, w: usize, h: usize)
+        ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+        ensures outside {
+            (px py : ℕ) → px < s.old.width → py < s.old.height → specs.inside x y w h px py ≡ false
+              → specs.at s.new.width s.new.pixels px py ≡ specs.at s.old.width s.old.pixels px py
+        }
+    {
+        let mut panel = match Surface::new(w, h, PANEL_BG) {
+            Some(p) => p,
+            None => return,
+        };
+        paint(&mut panel, self.lines(), self.editing);
+        s.blit(&panel, x, y);
+    }
+}
+
+/// The lines on `panel`, from the top, 16 pixels apart.
+fn paint(panel: &mut Surface, lines: Vec<(Vec<u8>, bool)>, editing: bool)
+    ensures { (panel.new.width ≡ panel.old.width) × (panel.new.height ≡ panel.old.height) }
+{
+    let mut row: usize = 0;
+    for l in lines.as_slice() {
+        if row >= 2000 {
+            return;
+        }
+        let y = 4 + row * 16;
+        let (fg, bg) = if l.1 { (SEL_FG, SEL_BG) } else if editing { (DIM_FG, PANEL_BG) } else { (PANEL_FG, PANEL_BG) };
+        if l.1 {
+            panel.fill_rect(0, y, panel.width, 16, bg);
+        }
+        panel.draw_text(8, y, l.0.as_slice(), fg, bg);
+        row += 1;
+    }
+}
