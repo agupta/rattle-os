@@ -3,7 +3,8 @@
 A reader's view of web pages. `html` turns the bytes of a page into a `doc::Document`: headings,
 paragraphs, list items, preformatted text, link lines, inline styles and links, and block elements
 (quotes, numbered and nested lists, definition lists, tables as rows, rules, images as doc's image
-blocks), and, beside the document, the page's forms (wave 17). It is not a browser engine. It has no CSS and no scripts; it loads no image
+blocks), and, beside the document, the page's forms (wave 17). It is not a browser engine. Since wave 23
+it reads the page's style sheets (with `css`) for what the document can show; it has no scripts; it loads no image
 itself (the browser does, from doc's image blocks). A pure crate with no `unsafe` and no axioms, `#![total]`.
 
 ## API
@@ -36,8 +37,9 @@ A byte machine, total on any bytes: no input is an error. Tag and attribute name
 lower-cased. Attribute values may be double-quoted, single-quoted or unquoted, or missing.
 Character references are replaced in text and attribute values (`decode`). Comments
 (`<!-- -->`), declarations (`<!DOCTYPE …>`, `<!…>`) and bogus comments (`<?…>`, `</ …>`) become
-`Comment`/`Doctype` tokens. `script` and `style` contents are dropped up to the matching end tag
-(any case). Markup left unfinished at the end of the input is kept as text, except an unfinished
+`Comment`/`Doctype` tokens. `script` contents are dropped up to the matching end tag
+(any case); (wave 23) a `style` element's contents are the `Comment` token right after its start tag
+(nothing else can come between, so a style sheet is told from a comment by its place). Markup left unfinished at the end of the input is kept as text, except an unfinished
 `script`/`style`, which is dropped. A `<` not followed by a letter, `/`, `!` or `?` is text, and `</>` is dropped.
 
 ### Character references (`specs/Entity.antt`)
@@ -271,9 +273,111 @@ type=reset`), any other type (`button`) only shown (`v`). Only a submit button i
 (nav's `kind_entry`). Tested: `tests.rt` (`<button type=reset>`: kind 8), `model/pages/forms.html`
 (`input type=reset`).
 
+### Style sheets (wave 23, `styled`, `specs/Style.antt`, `src/style.rt`)
+
+`to_document` now reads the merged tokens through a **style pass** (`styled`) before the builder:
+`to_document base toks = build_doc base (styled (merge_toks toks))` (`specs/Page.antt`, where the
+page-level definitions moved from `Doc.antt` because the pass uses `Doc`'s names).
+
+- **The sheets** (`sy_sheets`): a built-in sheet first (`sy_ua_text`, CSS text in the crate:
+  `b,strong,th,dt{font-weight:bold} i,em,cite,var{font-style:italic}
+  code,kbd,samp,tt,pre{white-space:pre}`, which is exactly what the builder's tags showed), then
+  the content of each `style` element in document order (the tokenizer's `Comment` after a `style`
+  start tag), each read by `css::parse`. A sheet anywhere in the page applies to all of it.
+- **The elements** (`Sty`): the open elements, innermost first, each as `css::El` (tag, first
+  `id`, the words of its first `class`, all attributes, its index among its parent's element
+  children) with a frame (its computed style, the declarations of its first `style` attribute
+  read by `css::parse_declarations`, its child count). A start tag opens an element (void
+  elements such as `br`, `img`, `input` open none; at most 128 are open), its style
+  `css::computed(sheets, path, decls, parent's style)`. The tree is read tag by tag as the builder
+  reads it: an end tag closes the innermost open element of its name and opens again the ones that
+  were inside it (their styles computed again), so `<i>a <b>b</i> c</b>` leaves `c` bold; where the
+  builder ends a block (a block tag other than `td`/`th`, an image with `src`, a control) the
+  open elements that are not block elements (and `th`, `dt`, `pre`) close; `p`, `li`, `dd`,
+  `tr`, `td`, `option` close an open element of their own name on top. Tags inside
+  `template`/`noscript` open nothing.
+- **What the builder is given**: every token as it was, and after each tag the builder's own style
+  tags for the innermost open element's style: `<b>`/`</b>` (weight 600 and above), `<i>`/`</i>`
+  (italic or oblique), `<code>`/`</code>` (`white-space: pre`). So the builder's marks follow the
+  sheets.
+- **`display: none`** (step 2): after each tag, if an open element has `display: none`
+  (`sy_hidden`), the builder is given `<template>` where the content becomes hidden and
+  `</template>` where it is shown again (`sy_htog`, `dn` in the state); inside, the builder shows
+  nothing (as for a page's own `template`). A void element (`img`, `input`, `br`, ...) whose own
+  style (`sy_vstyle`: computed as an open element's would be) has `display: none` is put between
+  `<template>` and `</template>` itself (`sy_vh`). A hidden control still counts in the page's
+  control numbering (and is still sent with its form, as in HTML). Tested (`display_none`), not
+  proved: that the hidden text is missing from the document follows from the builder's `hide`
+  handling, which no theorem states.
+- **Font-size headings** (step 2): a `p` or `div` whose computed font-size class is 6 or 7
+  (`xx-large`, `xxx-large`, 28px and up) is given `<h1>` after its start tag, class 5 (`x-large`)
+  `<h2>` (`sy_hs`, `sy_hb`, `sy_hd`): the builder makes it a heading or subheading block (its end
+  tag ends the block as before). Other elements and smaller sizes are unchanged. Tested
+  (`font_size_headings`).
+
+Proved:
+- `styled` (code `style::styled`) equals its spec (every function of `src/style.rt` equals a spec
+  function; the default tactic proved them with four loop invariants and two fuel lemmas,
+  `strip-next`, `cl-next`).
+- **`run-chain`** (`lemmas/Style.antt`): after any tokens, the state satisfies `Styled`/`Chain`:
+  every open element's style is `computed` of the sheets in order, its path (it and the open
+  elements around it), the declarations of its own `style` attribute, and its parent's style (the
+  initial style for the outermost). Steps: `chain-push`, `chain-pop`, `chain-bump`, `chain-strip`,
+  `chain-cl`, `chain-next`. The text after a tag is given the innermost element's style
+  (`sy_out`, by definition).
+- The clauses of `to_document` keep their statements word for word (`normal`, `links`, `text`,
+  `targets`, `order`, `images`, `fields`): the pass only adds tags that every reader of them
+  leaves alone (`vstep-marks`, `fstep-marks`, `marks-href`, `marks-src`, `marks-targets`), so
+  `vis-pass` (the visible text is the same), `forms-pass` (the controls are the same),
+  `href-pass`, `src-pass`, `targets-pass`, and the `*-pass` liftings carry the old lemmas over
+  (`lemmas/Blocks.antt`). The `template` tags of `display: none` are neither link, image nor
+  control either (`ftmp`, `htmp`, `stmp`, `ttmp`; `out-fold`, `out-href`, `out-src`,
+  `out-targets` for one token's output).
+- **Restated for `display: none`:** `visible toks` is now `vis_raw (styled (merge_toks toks))`
+  (was `vis_raw (merge_toks toks)`): text that `display: none` hides is not visible. The `text`
+  clause keeps its words (`doc_words (to_document base toks) ≡ hwords (visible toks)`); nav's
+  `visible` statements keep their words and read the narrower text.
+
+Mutation checks (each made the build fail, then restored): an element's style computed with the
+initial style as parent instead of its parent's (`sy_put`, spec): `chain-push` fails; the style
+attribute read from `class` instead (`sy_decls`, spec and code): `chain-add` fails; the code
+toggle emitted as `<p>` (`sy_marks`, spec and code): `vstep-marks`, `fstep-marks`, `marks-href`
+fail; bold at weight 700 in the code only: `style::marks` unproved; the subheading tag made
+`<input>` (`sy_hd`, spec and code): `fhd` fails (it would be a control).
+
+**A page without CSS gives exactly the document it did before**: checked, not proved, on the whole
+html test corpus (the 11 pages of `model/pages/` against `model/model.py`, which then had no CSS,
+and every other test of `src/tests.rt`), and on the pages of the system rigs (`tests/web.py`,
+`tests/desktop.py`, `tests/forms.py` pixel-compare against their models): 0 differences. The first run differed on one page
+(`images.html`: an image inside `pre` ends the builder's preformatted block, so the text after it
+was given the code mark); `pre` was then added to the elements a block's end closes, and the corpus
+has no difference since. Not proved because the builder's style flags (`wb`, `wi`, `wc`, reset at
+every block end) and the tree of open elements are different machines; a proof would need an
+invariant relating them over every token.
+
+**Restated (wave 23):** `tokenize`'s spec (`raw_reset`, `raw_step`, `put_tag`: a `style` element's
+content becomes a `Comment` token; the clause `result ≡ specs.tokenize bytes` is the same);
+`to_document`'s spec (through `styled`); `to_document`, `visible`, `FieldFrom`, `LinkFrom`,
+`FieldPair` moved from `specs/Doc.antt` to `specs/Page.antt` (same definitions; nav's imports
+follow).
+
+**Styled pages against a model:** `model/model.py` gained a small CSS model of its own
+(`css_pass`: type, class, id and descendant selectors, specificity and order, style attributes,
+the same built-in sheet, a plain stack of open elements; for pages whose elements nest properly),
+used for pages that have CSS. `model/pages/styled.html` (classes, an id, a descendant selector
+undoing the built-in italic, a later rule undoing bold, `display: none` on a span with a link, a
+div and an input, font-size headings, `white-space: pre`, a style attribute) is generated into
+`src/pages.rt` like the other pages and passes; the two corpus pages with (irrelevant) CSS are
+unchanged. `tests/web.py` opens the same page in the browser and compares the screen (dump `t`).
+
+Differences from CSS: the built-in sheet takes part in the cascade like the page's (no origins), so
+a page rule of lower specificity than a built-in one (`* {font-weight: normal}` against `b`) loses
+to it; the tree is not HTML's (no implied end tags but the few above, no adoption agency); `media`
+attributes of `style` are not read.
+
 ### Dropped
 
-CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,
+CSS beyond bold, italic and `white-space: pre` (wave 23); scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
 `type`, `li`'s `value`; controls outside forms (a `select`'s options outside a form show as text), `multiple`, `optgroup`, `form=`; `iframe`/`object`

@@ -1515,3 +1515,24 @@ From `image` on the display:
   `λ now. ⊤` invariants and a measure; `for &c in slice` loops needed no given at all.
 - (float) Each test function seems to get about 120 s in `rattle_test` whatever the target's
   `size`; split a long random sweep across several test functions.
+- **(styled) A pass that only adds tokens keeps every old theorem through one generic fold lemma**:
+  html's style pass emits each token followed by synthetic `<b>`/`</b>`… toggles. `fold-pass`
+  (`foldl f a (sy_pass sh s toks) ≡ foldl f a toks` whenever `foldl f a (sy_marks st) ≡ a`)
+  instantiated at `vstep` and `fstep` gives the visible text and controls unchanged; `HrefIn`/`SrcIn`
+  need only a split over `++` and "no toggle is an `<a href>`/`<img src>`". `rw e` on `cond b x y`
+  after `elim (bcs b)` (`bcs : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)`) settles each toggle.
+- **A fuel-recursive spec needs a rewrite lemma for the tactic**: `f (suc k) …` matches but the
+  code's `fuel - 1` does not; a lemma `fuel ≠ 0 → f fuel … ≡ (body with f (fuel - 1))` (proved by
+  cases, `omega` for `suc k - 1 ≡ k` under `ap`), added to `default_tactic`, closed both
+  recursive functions.
+- **Two specs that need each other's names go in a third module**: `to_document` (Doc) now uses
+  `styled` (Style, which imports Doc's tag names); the page-level definitions moved to
+  `specs/Page.antt` with the same text, and the importers (nav) changed only their `from … use`.
+- **A `let` of a method result twice gets a numbered `known.` name**: two `as_slice()` calls in
+  one function are `known.as_slice` and `known.as_slice-2`; rewrite with the later one first.
+- **Parenthesise `++` chains in a spec that lemmas take apart**: `a ++ [ t ] ++ b ++ c` in a spec
+  did not unfold to the same term a lemma wrote with the same text in a `let`; writing
+  `a ++ ([ t ] ++ (b ++ c))` in both made `foldl-append`/`hsplit` steps line up.
+- **A scratch change to a `&mut` state that is undone keeps `s.new ≡ s.old`**: html's `vstyle`
+  prepends an element to `s.path` (to call `css::computed` on the longer path) and then
+  `remove(0)`s it; the tactic proves the state unchanged, so no copy of the path is needed.
