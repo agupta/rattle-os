@@ -11,7 +11,7 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_or
-from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, magnitude, neg_ℤ
+from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, neg_ℤ, ◌%ℤ◌
 from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
     VStr, VRef, K_ARR, Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_DEPTH,
     A_EMPTY, A_ERROR, A_TYPEERROR, A_RANGEERROR, A_M_NOT_FUNCTION,
@@ -273,13 +273,104 @@ abbrev pub is_array : {H : Type 0} → St H → Value → Bool
 is_array st (VRef c) = eqb (kind st c) K_ARR
 is_array _ _ = false
 
+-- `parseInt(string, radix)`. The radix is ToInt32 of the argument: 0 (or undefined) for
+-- 10 unless the digits start `0x`; outside 2..36, NaN. White space is trimmed first, then a sign;
+-- the digits are the longest run valid in the radix (none: NaN). A value past 2^53 - 1 throws a
+-- RangeError (ECMAScript gives an approximation).
+abbrev pub is_space : ℕ → Bool
+is_space c = eqb c 32 || eqb c 9 || eqb c 10 || eqb c 11 || eqb c 12 || eqb c 13
+
+-- The first index from i on (looking at n bytes) that is not white space.
+abbrev pub skip_space : List ℕ → ℕ → ℕ → ℕ
+skip_space _ i zero = i
+skip_space b i (suc n) = cond (ltb i (length b) && is_space (get_or b i 0)) (skip_space b (i + 1) n) i
+
+-- The end j moved back (looking at n bytes, not past i) over white space.
+abbrev pub back_space : List ℕ → ℕ → ℕ → ℕ → ℕ
+back_space _ _ j zero = j
+back_space b i j (suc n) = cond (ltb i j && is_space (get_or b (j - 1) 0)) (back_space b i (j - 1) n) j
+
+-- The bounds of b without white space at either end.
+abbrev pub trim_bounds : List ℕ → ℕ × ℕ
+trim_bounds b = (skip_space b 0 (length b), back_space b (skip_space b 0 (length b)) (length b) (length b))
+
+abbrev pub to_int32 : ℤ → ℤ
+to_int32 n =
+    cond (leb_ℤ (pos 2147483648) (((n %ℤ pos 4294967296) +ℤ pos 4294967296) %ℤ pos 4294967296))
+        ((((n %ℤ pos 4294967296) +ℤ pos 4294967296) %ℤ pos 4294967296) -ℤ pos 4294967296)
+        (((n %ℤ pos 4294967296) +ℤ pos 4294967296) %ℤ pos 4294967296)
+
+-- The radix: 0 for none given, 1 for one outside 2..36 (NaN).
+abbrev pub radix_of : ℤ → ℕ
+radix_of n = cond (eqb_ℤ (to_int32 n) (pos 0)) 0
+    (cond (ltb_ℤ (to_int32 n) (pos 2) || ltb_ℤ (pos 36) (to_int32 n)) 1 (magnitude (to_int32 n)))
+
+abbrev pub radix_result : {H : Type 0} → Sem H (Result ℤ Done) → Sem H (Result ℕ Done)
+radix_result None = None
+radix_result (Some (st, Ok n)) = Some (st, Ok (radix_of n))
+radix_result (Some (st, Err e)) = Some (st, Err e)
+
+abbrev pub radix_arg : {H : Type 0} → ℕ → St H → Value → Sem H (Result ℕ Done)
+radix_arg _ st VUndef = Some (st, Ok 0)
+radix_arg d st v = radix_result (integer d st v)
+
+-- The value of digit c in radix r: r if c is no digit of it.
+abbrev pub digit_value : ℕ → ℕ → ℕ
+digit_value c r =
+    cond (leb 48 c && leb c 57) (min (c - 48) r)
+    (cond (leb 97 c && leb c 122) (cond (ltb (c - 87) r) (c - 87) r)
+    (cond (leb 65 c && leb c 90) (cond (ltb (c - 55) r) (c - 55) r) r))
+
+-- The digits in radix r at the start of a list, added to v: the value and whether there was
+-- one; None past 2^53 - 1.
+abbrev pub digit_run : ℕ → List ℕ → ℕ → Bool → Option (ℕ × Bool)
+digit_run _ [] v any = Some (v, any)
+digit_run r (c ∷ cs) v any =
+    cond (ltb (digit_value c r) r)
+        (cond (ltb 9007199254740991 (v * r + digit_value c r)) None (digit_run r cs (v * r + digit_value c r) true))
+        (Some (v, any))
+
+abbrev pub digits_done : {H : Type 0} → St H → Bool → Option (ℕ × Bool) → St H × Done
+digits_done st _ None = range_error st
+digits_done st _ (Some (_, false)) = (st, DNormal VNaN)
+digits_done st neg (Some (v, true)) = (st, DNormal (VInt (cond neg (neg_ℤ (pos v)) (pos v))))
+
+-- Whether the trimmed text b has a sign (and it is `-`).
+abbrev pub has_sign : List ℕ → Bool
+has_sign b = ltb 0 (length b) && (eqb (get_or b 0 0) 43 || eqb (get_or b 0 0) 45)
+
+abbrev pub is_neg : List ℕ → Bool
+is_neg b = ltb 0 (length b) && eqb (get_or b 0 0) 45
+
+-- Whether a `0x` prefix follows index i, for radix r (0 or 16).
+abbrev pub hex_prefix : List ℕ → ℕ → ℕ → Bool
+hex_prefix b i r = (eqb r 0 || eqb r 16) && ltb (i + 1) (length b) && eqb (get_or b i 0) 48
+    && (eqb (get_or b (i + 1) 0) 120 || eqb (get_or b (i + 1) 0) 88)
+
+abbrev pub parse_from : {H : Type 0} → St H → List ℕ → ℕ → Bool → ℕ → St H × Done
+parse_from st b r hex i =
+    cond (ltb (cond hex 16 (cond (eqb r 0) 10 r)) 2) (st, DNormal VNaN)
+        (digits_done st (is_neg b) (digit_run (cond hex 16 (cond (eqb r 0) 10 r)) (drop (cond hex (i + 2) i) b) 0 false))
+
+abbrev pub parse_text : {H : Type 0} → St H → List ℕ → ℕ → St H × Done
+parse_text st b r =
+    cond (eqb r 1) (st, DNormal VNaN)
+        (parse_from st b r (hex_prefix b (cond (has_sign b) 1 0) r) (cond (has_sign b) 1 0))
+
+abbrev pub cut_pair : List ℕ → ℕ × ℕ → List ℕ
+cut_pair s (i, j) = drop i (take j s)
+
+abbrev pub parse_int : {H : Type 0} → ℕ → St H → List Value → Sem H Done
+parse_int d st args =
+    with_ok (Some (text d st (arg_at args))) (λ st1 s.
+    with_ok (radix_arg d st1 (arg1 args)) (λ st2 r. Some (parse_text st2 (cut_pair s (trim_bounds s)) r)))
+
 -- Built-in function k.
 abbrev pub native_fn : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
 native_fn d st k args =
     cond (eqb k N_STRING) (Some (native_string d st args))
     (cond (eqb k N_NUMBER) (native_number d st args)
-    -- UNSPECIFIED: parseInt.
-    (cond (eqb k N_PARSEINT) None
+    (cond (eqb k N_PARSEINT) (parse_int d st args)
     (cond (eqb k N_ERROR) (Some (make_error d st A_ERROR args))
     (cond (eqb k N_TYPEERROR) (Some (make_error d st A_TYPEERROR args))
     (cond (eqb k N_RANGEERROR) (Some (make_error d st A_RANGEERROR args))
