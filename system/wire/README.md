@@ -13,6 +13,8 @@ panic. No `unsafe`, axioms or unproved items.
 | `query(id: u16, name: &[u8]) -> Option<Vec<u8>>` (A, class IN, RD set) | `src/dns.rt` | `specs/Dns.antt` |
 | `parse_response(&[u8]) -> Option<Response>` (`id`, `rcode`, `truncated`, `answers: Vec<ARecord>`) | `src/dns.rt` | `specs/Dns.antt` |
 | `write_request(method, host, path, headers: &[Header]) -> Option<Vec<u8>>` | `src/request.rt` | `specs/Request.antt` |
+| `write_request_body(method, host, path, headers, body: &[u8]) -> Option<Vec<u8>>` (wave 17) | `src/request.rt` | `specs/Request.antt` |
+| `decimal(n: u64) -> Vec<u8>` (wave 17) | `src/bytes.rt` | `specs/Bytes.antt` |
 | `ResponseParser`: `new`, `feed(&mut self, &[u8])`, `is_complete`, `finish(self) -> Result<HttpResponse, HttpError>`; `parse_http(&[u8])` | `src/response.rt` | `specs/Response.antt` |
 | Byte classes, decimal and hex values, ASCII case | `src/bytes.rt` | `specs/Bytes.antt` |
 | `content_coding(&[Header]) -> Coding`, `coding::coding_of(&[u8]) -> Coding` (wave 12) | `src/coding.rt` | `specs/Coding.antt` |
@@ -58,6 +60,15 @@ Clause names are those in the source. Lemmas are in `lemmas/`.
   `METHOD SP path SP HTTP/1.1 CRLF Host: host CRLF (name: value CRLF)* CRLF`.
 - `write_request`, clause `lines`: the request has exactly `length headers + 3` LF bytes (lemma
   `write-lfs`). So no field can inject a line, whatever the caller passes.
+- `write_request_body` (wave 17, for POST): `result ≡ specs.write_request_body …`, which is `None`
+  exactly when `write_request` is, and otherwise `request_bytes_body m h p hs body = request_bytes m
+  h p hs ++ body`: the request as above, then exactly the body's bytes. The caller puts
+  Content-Length and Content-Type among the headers (`fetch` does). Lemma `request-body-empty`:
+  with an empty body it is `write_request`. Mutation: appending one more byte after the body fails
+  the clause.
+- `decimal` (wave 17): `result ≡ specs.decimal n`, `dec_digits 20 n`: the digits most significant
+  first, no leading zeros, "0" for zero; 21 digits of fuel cover every `u64`. Mutation: digit base
+  49 instead of 48 fails `push_digits`. Tested on 0, 7, 10, 65536 and 2^64 - 1.
 
 **HTTP response.** The spec is a byte-at-a-time machine, `specs.step`. `specs.feed s bytes` is
 `foldl step s bytes`, `specs.finish` reads off the result at end of input, and
