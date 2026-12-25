@@ -22,13 +22,19 @@ field "ann", a password, a hidden field, a submit button: html shows them in the
 blocks), dump it (build/forms-d.ppm); select the text field with n, Enter, erase "ann" and type
 "bob", Esc; n to the password, Enter, type "s3cret" (shown as stars, with a caret), dump
 (build/forms-e.ppm); Enter submits the form with no button: a POST of the values shown; b goes back
-(the values still in the page, dump build/forms-f.ppm; a page brought back has no forms to submit:
-nav keeps only the forms of the last response, as in wave 17); load the page again, n n n to the
+(the values still in the page, dump build/forms-f.ppm; wave 21: n and Enter on the button submit
+the page brought back, its forms kept with the history); load the page again, n n n to the
 button and Enter: the POST of its own values and the button. After every step the script waits for the frame line its model predicts, and compares
 the three dumps pixel by pixel with the model's picture: session.py's browser (its controls typed
 into in place) and doc's demo model (check.py: field blocks laid out as `field_shown`), the page
 from html's model (model.py: the controls as field blocks), and the submission's data computed
 here from the form as written (its controls in order, the values shown in the page).
+
+Wave 21 (forms3): /checks.html has every kind of control: checkboxes, radio buttons, a select, a
+textarea, a text field, a password, a hidden field, a button that only shows, a reset button and a
+<button> that submits. Each is changed (Space, Enter, typing), dumped (build/forms-g.ppm), and the
+button sends exactly the values shown; loaded again, changed, reset (build/forms-h.ppm: the values
+as loaded) and sent: the values as loaded.
 """
 import importlib.util, os, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
@@ -80,7 +86,8 @@ I1 = data([(b"user", b"bob"), (b"pw", b"s3cret"), (b"t", b"7")])
 I1B = data([(b"user", b"bob"), (b"pw", b"s3cret"), (b"t", b"7"), (b"go", b"Sign in")])
 I2 = data([(b"user", b"ann"), (b"pw", b""), (b"t", b"7"), (b"go", b"Sign in")])
 # Wave 21 (forms3): checkboxes, radio buttons and a select in the page. The form as written: its
-# controls in order (name, kind: c checkbox, r radio, o select, h hidden, s submit; own value
+# controls in order (name, kind: c checkbox, r radio, o select, t text, p password, h hidden,
+# v a button that only shows, x reset, s submit; own value
 # (a select's options: text, value); checked (a select's option chosen)).
 CHECKS_HTML = b"""<!DOCTYPE html><html><head><title>Order</title></head><body><h1>Order</h1>
 <form action="/echo" method="post"><p>Tea: <input type="checkbox" name="tea" checked>
@@ -91,18 +98,21 @@ Milk: <input type="checkbox" name="milk" value="yes"></p>
 <option selected>Coffee</option><option value="w">Water</option></select></p>
 <p>Note: <textarea name="note">no
 sugar</textarea></p>
-<input type="hidden" name="k" value="2"><button type="reset">Start again</button>
+<p>Name: <input name="who" value="me"> PIN: <input type="password" name="pin"></p>
+<input type="hidden" name="k" value="2"><button type="button">Help</button><button type="reset">Start again</button>
 <button name="go" value="Order">Send order</button></form>
 </body></html>
 """
 CHECKS_FORM = (b"/echo", True, [("tea", "c", b"", True), ("milk", "c", b"yes", False), ("size", "r", b"s", True),
                                 ("size", "r", b"l", False),
                                 ("drink", "o", [(b"Tea", b"t"), (b"Coffee", b"Coffee"), (b"Water", b"w")], 1),
-                                ("note", "t", b"no sugar", False),
-                                ("k", "h", b"2", False), ("", "x", b"", False), ("go", "s", b"Order", False)])
+                                ("note", "t", b"no sugar", False), ("who", "t", b"me", False), ("pin", "p", b"", False),
+                                ("k", "h", b"2", False), ("", "v", b"", False), ("", "x", b"", False), ("go", "s", b"Order", False)])
 web.PAGES["/checks.html"] = (b"200 OK", b"text/html", CHECKS_HTML, b"")
-C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"note", b"no sugar ok"), (b"k", b"2"), (b"go", b"Order")])
-C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"note", b"no sugar"), (b"k", b"2"), (b"go", b"Order")])
+C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"note", b"no sugar ok"), (b"who", b"us"),
+           (b"pin", b"42"), (b"k", b"2"), (b"go", b"Order")])
+C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"note", b"no sugar"), (b"who", b"me"), (b"pin", b""),
+           (b"k", b"2"), (b"go", b"Order")])
 
 REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), post(b"/echo", I1B), get(b"/inline.html"), post(b"/echo", I2),
             get(b"/checks.html"), post(b"/echo", C1), get(b"/checks.html"), post(b"/echo", C2),
@@ -201,18 +211,25 @@ def inline_steps():
         ("keys", ["n", "n", "n", "ret"]),
         # Wave 21: tea checked, size s chosen, Coffee and the note's text as loaded; clear tea with
         # Space, check milk with Enter, choose size l with Space (s cleared), Enter on the select
-        # (Water), type " ok" after the note's text (its two lines shown as one), Esc, dump;
-        # submit by the button.
+        # (Water), type " ok" after the note's text (its two lines shown as one), Esc; the name
+        # "me" becomes "us", the PIN "42"; dump; Enter on the Help button (nothing), then submit
+        # by the button: every control of the page, the server gets exactly the values shown.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
         ("keys", ["n", "spc", "n", "ret", "n", "n", "spc", "n", "ret", "n", "ret", "spc", "o", "k"]),
         ("esc",),
+        ("keys", ["n", "ret", "backspace", "backspace", "u", "s"]),
+        ("esc",),
+        ("keys", ["n", "ret", "4", "2"]),
+        ("esc",),
         ("dump", "g"),
-        ("keys", ["n", "n", "ret"]),
+        ("keys", ["n", "ret", "n", "n", "ret"]),
         # Load again; clear tea, Water, then the reset button (a <button type=reset>): the values
         # as loaded again; submitted by the button (a <button>, showing its own text): tea on,
         # size s, Coffee, the note's text.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
-        ("keys", ["n", "spc", "n", "n", "n", "n", "ret", "n", "n", "ret"]),
+        ("keys", ["n", "spc", "n", "n", "n", "n", "ret", "n", "n", "ret", "z"]),
+        ("esc",),
+        ("keys", ["n", "n", "n", "ret"]),
         ("dump", "h"),
         ("keys", ["n", "ret"]),
     ]

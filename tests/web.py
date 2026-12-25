@@ -297,6 +297,9 @@ INLINE_HTML = b"""<!DOCTYPE html><html><head><title>Sign in</title></head><body>
 # (name, kind: t text, p password, h hidden, s submit; own value). Control number i of the page is
 # control i here (one form).
 INLINE_FORM = (b"/echo", True, [("user", "t", b"ann"), ("pw", "p", b""), ("t", "h", b"7"), ("go", "s", b"Sign in")])
+# The pages whose forms the model knows (a test may add its own; wave 21: a control may carry its
+# checked state, a select its options (text, value) and the option chosen).
+FORMS = {b"/inline.html": INLINE_FORM}
 
 
 def form_body(pairs):
@@ -603,28 +606,54 @@ class Web(model.Browser):
                 self.pics += 1
 
     def submit(self, j):
-        """Wave 19: `Effect::Submit(j)` on a page whose form is known here (`INLINE_FORM`): the form
-        data from the controls' values shown in the page (field blocks: a key's number is its
-        control's), the button pressed if control j is one; answered by the echo page."""
-        if not self.page.target.endswith(b"/inline.html"):
+        """Wave 19: `Effect::Submit(j)` on a page whose form is known here (`FORMS`; one form a
+        page, control number i its control i): the form data from the controls' values and states
+        shown in the page (field blocks: a key's number is its control's; wave 21: a checkbox
+        checked when its letter is upper case, a select's option by its key's pick), the button
+        pressed if control j is one; answered by the echo page."""
+        f = self.page_form()
+        if f is None:
             return
-        action, post, controls = INLINE_FORM
+        action, post, controls = f
         fields = model.fields_of(self.page.data)
-        shown = {int(k[1:5]): v for k, v in fields}
+        shown = {int(k[1:5]): (k, v) for k, v in fields}
         key = fields[j][0]
         pressed = int(key[1:5]) if key[:1] == b"s" else None
         pairs = []
-        for i, (name, kind, own) in enumerate(controls):
+        for i, c in enumerate(controls):
+            name, kind, own = c[0], c[1], c[2]
+            on = c[3] if len(c) > 3 else False
             if kind in "tp":
-                pairs.append((name.encode(), shown.get(i, own)))
+                pairs.append((name.encode(), shown[i][1] if i in shown else own))
             elif kind == "h" or (kind == "s" and i == pressed):
                 pairs.append((name.encode(), own))
+            elif kind in "cr" and (shown[i][0][:1] in (b"C", b"R") if i in shown else on):
+                pairs.append((name.encode(), own or b"on"))
+            elif kind == "o":
+                pick = int(shown[i][0][5:9]) if i in shown else on
+                if pick < len(own):
+                    pairs.append((name.encode(), own[pick][1]))
         body = form_body(pairs)
         url = resolve(self.page.target, action)
         self.loads.append((action, url))
         self.history.append(self.page)
         self.page = model.Page(url, echo_page(b"POST", action, body))
         self.page.secure = False
+
+    def page_form(self):
+        return next((f for path, f in FORMS.items() if self.page.target.endswith(path)), None)
+
+    def choose(self, j):
+        """Wave 21: `Effect::Choose(j)` (nav's `form::choose`) for a select: its next option."""
+        f = self.page_form()
+        if f is None:
+            return
+        key = model.fields_of(self.page.data)[j][0]
+        n = int(key[1:5])
+        if key[:1] == b"o" and f[2][n][1] == "o" and f[2][n][2]:
+            opts = f[2][n][2]
+            pick = (int(key[5:9]) + 1) % len(opts)
+            self.page.set_field(j, b"o%04d%04d" % (n, pick), opts[pick][0])
 
     def mark(self):
         if self.page.secure:
