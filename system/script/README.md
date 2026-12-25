@@ -259,16 +259,44 @@ the `fits` invariant); `tick` taking no step (`heap-tick`); a `while` loop addin
 (`eval-while_loop`: `spent`); `global` raising the heap limit (`run-global`: `spent`); no depth
 check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parser-stmt`);
 `%` computed as `/` (`ops-int_op`); a `+` for the minus sign (`ops-put_int`); a comma between
-`console.log`'s arguments (`impl-Host-for-Console-call`).
+`console.log`'s arguments (`impl-Host-for-Console-call`). (`int_op` and `put_int` were the
+integer-model functions of waves 20-22; wave 24 replaced them by `num_op`/`bit_op` and
+`num_text`.)
+
+Wave 24 mutation checks (doubles; each made the build fail with the named goal, then restored
+and compared byte for byte): `*` computed as `+` (`ops-num_op`); `^` computed as `|`
+(`ops-bit_op`); `>>`'s sign bound 2^31 - 1 for 2^31 (`ops-sar32`); NaN truthy (`ops-truthy`);
+`<` as `<=` on numbers (`ops-less_nums`); `Math.min`'s choice between +0 and -0 reversed
+(`builtins-extremum_of`); unary minus as `0 - x`, which loses -0 (`eval-num_unary`);
+`Number.isInteger` without the finiteness test (`builtins-num_test`); `Math.sign(-0)` as +0
+(`builtins-sign_num`); `toLowerCase` changing `[` (`builtins-case_byte`); `includes` with `===`
+in place of SameValueZero (`builtins-val_search`); array `concat` spreading plain objects
+(`builtins-spread_into`). In float, `print`'s tie rule changed (`show-choose`).
+
+Restated in wave 24 (the number model changed from exact integers to doubles, as the brief
+asks; each statement now says what ECMAScript says of doubles, none was weakened to make a
+proof go through): `prim_number` (was integers, now doubles; strings stay UNSPECIFIED),
+`arith`/`arith_value` (was exact integer arithmetic with RangeError past 2^53, now IEEE `+ - *
+/ %`, total), `truthy` (NaN false), `strict_eq`/`loose_eq` on numbers (IEEE equality: NaN not
+equal to itself, +0 = -0), `less_nums` (NaN gives undefined), `count_value`,
+`get_key`/`array_put`/`length_put` (number keys through `num_index`), `text_with`/`text_of`
+(`num_text` = float's `print_text`), `unary_value` (`num_unary`), `bump`, `reply_done` (`RNum`
+added), `int_of`/`count_num`/`found_value`/`native_number`, `round_num`/`math_round` (doubles;
+sqrt/trunc/sign added), `math_extremum` (no RangeError; NaN and ±0 rules), `radix_of` (ToInt32
+of the argument), `digits_done`/`parse_text` (UNSPECIFIED past 2^53 in place of RangeError),
+`is_method`, `native_member`. The `Agrees` clauses of the four stages (`ev_expr`, `ev_stmt`,
+calls, `run_program`) keep their statements; only the specs they refer to changed as listed.
 
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
   by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
-- The evaluator's behaviour: the corpus (`corpus/*.js`, 20 programs: arithmetic, strings,
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 24 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
-  error). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+  error; and from wave 24 `doubles` (fractions, NaN, Infinity, -0, rounding), `bitwise`,
+  `math_more` (the new Math and Number functions, `toFixed`) and `formatting` (number to text
+  at the edges: exponents, 1e21, 5e-324, shortest digits)). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `map`, `filter`, `forEach`, `JSON.stringify`,
   `Object.keys`, `toFixed`, `Math.random`) and StringToNumber (`str_number`, `float::parse`).
@@ -283,8 +311,13 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
 - StringToNumber has no spec, so the evaluator's theorem is `Agrees`, not `≡`, wherever a
   string becomes a number (`float::parse` is tested against node, not specified).
 - The built-ins listed under "only tested" have no spec (UNSPECIFIED in `specs/Builtins.antt`).
-- **The printer round trip `parse(print(a)) ≡ Some a` is not proved.** The obstacle is in the
-  statement first: `Program` is an arena (`nodes`, `lists`, `atoms`, `root`), and `a` ranges over
+- **The printer round trip is not proved, in either form.** Wave 24 asked for the
+  arena-independent form `denote(parse(print(a))) ≡ denote(a)`, where `denote` reads the tree
+  an arena means from its root (forgetting node numbers, list placement and atom order). That
+  statement is true as far as the tests go, but its proof needs exactly the parser spec
+  described below, so neither `denote` nor the theorem was written (a definition with no
+  theorem about it would establish nothing). The first form, `parse(print(a)) ≡ Some a`, fails
+  in the statement: `Program` is an arena (`nodes`, `lists`, `atoms`, `root`), and `a` ranges over
   every arena, including ones with unreachable nodes, another numbering of nodes or another
   order of atoms, for which `parse(print(a))` (the parser's own numbering and interning) differs
   from `a`; so as written it is false. A true statement is up to the tree denoted (or for `a` in
