@@ -7,7 +7,7 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
-from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VNum,
     VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     A_NAME, A_MESSAGE, A_RANGEERROR, A_TYPEERROR, A_M_RANGE, A_UNDEFINED, A_NULL, A_TRUE, A_FALSE, A_NAN,
@@ -17,8 +17,9 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, 
 from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, magnitude
 from Rattle.script.specs.Heap use alloc, set_prop, new_str, str_at, tick, kind, count, elem_at, bytes_eq,
     prop_in, prop_at, set_elem, push_elem, pop_elem
-from Rattle.script.specs.Text use int_text
-from Rattle.script.specs.Numbers use arith_value, strict_eq
+from Rattle.script.specs.Numbers use arith_value, strict_eq, num_one
+from Rattle.float.specs.Ieee use NAN, is_nan, lt, to_i64, from_nat
+from Rattle.script.specs.Text use num_text
 
 -- ---- Outcomes the spec leaves open
 --
@@ -85,7 +86,8 @@ char_at st s i = cond (ltb i (length (str_at st s))) (string st [ get_or (str_at
 
 -- ToString, appending to `out`. The string heap starts with the program's atoms, which start with
 -- the known words (`lex::KNOWN`), so `str_at st A_UNDEFINED` is "undefined", `A_NULL` "null",
--- `A_TRUE` "true", `A_FALSE` "false", `A_NAN` "NaN"; an object is "[object Object]", a closure
+-- `A_TRUE` "true", `A_FALSE` "false"; a number is `num_text` of it (float's `print_text`, Number::toString;
+-- that `print_text` is Number::toString is tested, not proved: see float's README); an object is "[object Object]", a closure
 -- "function () { [code] }" and a built-in or host function "function () { [native code] }".
 -- An array is its elements' texts joined by commas, undefined and null as empty (ECMAScript's
 -- Array.prototype.join), each element taking one step; arrays nest at most d deep (deeper is
@@ -119,8 +121,7 @@ abbrev pub text_with : {H : Type 0} → (St H → List ℕ → ℕ → St H × L
 text_with _ st out VUndef = (st, out ++ str_at st A_UNDEFINED, 0)
 text_with _ st out VNull = (st, out ++ str_at st A_NULL, 0)
 text_with _ st out (VBool b) = (st, out ++ str_at st (cond b A_TRUE A_FALSE), 0)
-text_with _ st out (VInt n) = (st, out ++ int_text n, 0)
-text_with _ st out VNaN = (st, out ++ str_at st A_NAN, 0)
+text_with _ st out (VNum b) = (st, out ++ num_text b, 0)
 text_with _ st out (VStr s) = (st, out ++ str_at st s, 0)
 text_with arr st out (VRef c) =
     cond (eqb (kind st c) K_ARR) (arr st out c)
@@ -161,26 +162,20 @@ to_prim _ st v = (st, DNormal v)
 
 -- ToNumber of a primitive. UNSPECIFIED for a string (StringToNumber).
 abbrev pub prim_number : {H : Type 0} → St H → Value → Sem H Done
-prim_number st VUndef = Some (st, DNormal VNaN)
-prim_number st VNull = Some (st, DNormal (VInt (pos 0)))
-prim_number st (VBool b) = Some (st, DNormal (VInt (cond b (pos 1) (pos 0))))
-prim_number st (VInt n) = Some (st, DNormal (VInt n))
-prim_number st VNaN = Some (st, DNormal VNaN)
+prim_number st VUndef = Some (st, DNormal (VNum NAN))
+prim_number st VNull = Some (st, DNormal (VNum 0))
+prim_number st (VBool b) = Some (st, DNormal (VNum (cond b num_one 0)))
+prim_number st (VNum b) = Some (st, DNormal (VNum b))
 prim_number _ (VStr _) = None
-prim_number st _ = Some (st, DNormal VNaN)
+prim_number st _ = Some (st, DNormal (VNum NAN))
 
 -- ToNumber.
 abbrev pub to_number : {H : Type 0} → ℕ → St H → Value → Sem H Done
 to_number d st v = then (Some (to_prim d st v)) (λ st1 p. prim_number st1 p)
 
--- An arithmetic operator on two numbers (`specs/Numbers.antt`): a RangeError where the exact
--- result is no number of this engine.
-abbrev pub arith_done : {H : Type 0} → St H → Option Value → St H × Done
-arith_done st (Some v) = (st, DNormal v)
-arith_done st None = range_error st
-
+-- An arithmetic or bitwise operator on two numbers (`specs/Numbers.antt`).
 abbrev pub arith : {H : Type 0} → St H → ℕ → Value → Value → St H × Done
-arith st op a b = arith_done st (arith_value op a b)
+arith st op a b = (st, DNormal (arith_value op a b))
 
 -- ---- Comparisons
 
@@ -209,7 +204,7 @@ bytes_lt (x ∷ xs) (y ∷ ys) = cond (eqb x y) (bytes_lt xs ys) (ltb x y)
 -- A primitive as a number for `==`: None for a string. UNSPECIFIED (StringToNumber).
 abbrev pub eq_number : Value → Option Value
 eq_number (VStr _) = None
-eq_number (VBool b) = Some (VInt (cond b (pos 1) (pos 0)))
+eq_number (VBool b) = Some (VNum (cond b num_one 0))
 eq_number v = Some v
 
 abbrev pub loose_nums : {H : Type 0} → St H → Option Value → Option Value → Sem H Done
@@ -230,7 +225,7 @@ loose_eq d st a b =
              then (Some (to_prim d st1 b)) (λ st2 pb. loose_prims st2 pa pb))))
 
 abbrev pub less_nums : Value → Value → Value
-less_nums (VInt x) (VInt y) = VBool (ltb_ℤ x y)
+less_nums (VNum x) (VNum y) = cond (is_nan x || is_nan y) VUndef (VBool (lt x y))
 less_nums _ _ = VUndef
 
 abbrev pub less_prims : {H : Type 0} → St H → Value → Value → Sem H Done
@@ -275,7 +270,7 @@ cmp_result _ (Some (st, DNormal _)) = Some (st, DNormal (VBool false))
 cmp_result _ r = r
 
 -- A binary operator other than `in`, `&&`, `||`, `??`: `===`, `!==`, `==`, `!=`, `<`, `>`, `<=`,
--- `>=`, `+`, and `-`, `*`, `/`, `%` on both operands as numbers.
+-- `>=`, `+`, and `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `>>>` on both operands as numbers.
 abbrev pub binop : {H : Type 0} → ℕ → St H → ℕ → Value → Value → Sem H Done
 binop d st op a b =
     cond (eqb op P_SEQ) (Some (st, DNormal (VBool (strict_eq st a b))))
@@ -300,7 +295,7 @@ key_index k = cond (eqb (length k) 0 || ltb 15 (length k) || (ltb 1 (length k) &
 
 -- A count as a number.
 abbrev pub count_value : ℕ → Value
-count_value n = VInt (pos (cond (ltb n 9007199254740991) n 0))
+count_value n = VNum (from_nat n)
 
 -- The members of the built-in namespaces Math, JSON, Object and Array.
 abbrev pub native_member : ℕ → List ℕ → Value
@@ -352,17 +347,31 @@ abbrev pub key_text_then : {H : Type 0} → St H × Result (List ℕ) ℕ → (S
 key_text_then (st, Ok k) f = f st k
 key_text_then (st, Err h) _ = (st, DHalt h)
 
--- Property `key` (a value) of v: an integer key of an array or string directly, a string key by
--- its bytes, any other key by its text.
+-- The index a number names when it is a whole number at least 0 (-0 names 0).
+abbrev pub index_of_int : Option ℤ → Option ℕ
+index_of_int (Some i) = cond (leb_ℤ (pos 0) i) (Some (magnitude i)) None
+index_of_int None = None
+
+abbrev pub num_index : ℕ → Option ℕ
+num_index b = index_of_int (to_i64 b)
+
+-- Property `key` (a value) of v: a whole-number key of an array or string directly (it is the
+-- index its text names), a string key by its bytes, any other key by its text.
 abbrev pub get_by_text : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
 get_by_text d st v key = key_text_then (to_text d st key) (λ st1 k. get_bytes st1 v k)
 
+abbrev pub array_get : {H : Type 0} → ℕ → St H → ℕ → ℕ → Option ℕ → St H × Done
+array_get _ st c _ (Some i) = (st, DNormal (elem_at st c i))
+array_get d st c b None = get_by_text d st (VRef c) (VNum b)
+
+abbrev pub string_get : {H : Type 0} → ℕ → St H → ℕ → ℕ → Option ℕ → St H × Done
+string_get _ st s _ (Some i) = char_at st s i
+string_get d st s b None = get_by_text d st (VStr s) (VNum b)
+
 abbrev pub get_key : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
-get_key d st (VRef c) (VInt i) =
-    cond (eqb (kind st c) K_ARR) (st, DNormal (cond (ltb_ℤ i (pos 0)) VUndef (elem_at st c (magnitude i))))
-        (get_by_text d st (VRef c) (VInt i))
-get_key d st (VStr s) (VInt i) =
-    cond (leb_ℤ (pos 0) i) (char_at st s (magnitude i)) (get_by_text d st (VStr s) (VInt i))
+get_key d st (VRef c) (VNum b) =
+    cond (eqb (kind st c) K_ARR) (array_get d st c b (num_index b)) (get_by_text d st (VRef c) (VNum b))
+get_key d st (VStr s) (VNum b) = string_get d st s b (num_index b)
 get_key _ st (VStr s) (VStr ks) = get_bytes st (VStr s) (str_at st ks)
 get_key _ st (VRef c) (VStr ks) = get_bytes st (VRef c) (str_at st ks)
 get_key d st v key = get_by_text d st v key
@@ -397,14 +406,19 @@ abbrev pub index_put : {H : Type 0} → St H → ℕ → Option ℕ → Value �
 index_put st c (Some i) v = put_index st c i v
 index_put st _ None _ = type_error st A_M_UNSUPPORTED
 
--- `arr.length = v`: v a number of this engine at least 0, else a RangeError.
+-- `arr.length = v`: v a whole number in 0 .. 2^32 - 1 (ToUint32(v) = ToNumber(v)), else a
+-- RangeError. (A value that is not a number is a RangeError here; ECMAScript converts it.)
+abbrev pub length_to : {H : Type 0} → St H → ℕ → ℕ → Option ℕ → St H × Done
+length_to st c b (Some n) = cond (ltb n 4294967296) (normal_as (VNum b) (put_length st c n)) (range_error st)
+length_to st _ _ None = range_error st
+
 abbrev pub length_put : {H : Type 0} → St H → ℕ → Value → St H × Done
-length_put st c (VInt n) = cond (ltb_ℤ n (pos 0)) (range_error st) (normal_as (VInt n) (put_length st c (magnitude n)))
+length_put st c (VNum b) = length_to st c b (num_index b)
 length_put st _ _ = range_error st
 
 -- A write to an array: by integer key, by `length`, or by a key that names an index.
 abbrev pub array_put : {H : Type 0} → ℕ → St H → ℕ → Value → Value → St H × Done
-array_put _ st c (VInt i) v = index_put st c (cond (leb_ℤ (pos 0) i) (Some (magnitude i)) None) v
+array_put _ st c (VNum b) v = index_put st c (num_index b) v
 array_put d st c key v =
     key_text_then (to_text d st key) (λ st1 k.
         cond (bytes_eq k length_key) (length_put st1 c v) (index_put st1 c (key_index k) v))

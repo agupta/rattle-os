@@ -1,5 +1,5 @@
 -- The built-in functions and methods this spec pins down, read against ECMAScript's definitions
--- (with this engine's numbers, `specs/Numbers.antt`, and one-byte characters): `String`,
+-- (numbers are doubles, `specs/Numbers.antt`; characters are bytes): `String`,
 -- `Number`, the error constructors, `Array.isArray`, `Math.floor`/`ceil`/`round`/`abs`/`min`/
 -- `max`, `parseInt`, `toString`, and on strings `indexOf`, `includes`, `slice`, `substring`,
 -- `charAt`, on arrays `join`. The rest are UNSPECIFIED (`None`): `split`, `toUpperCase`,
@@ -12,7 +12,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_or
 from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, neg_ℤ, ◌%ℤ◌
-from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
+from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, VNull, VBool, VNum,
     VStr, VRef, K_ARR, Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_DEPTH,
     A_EMPTY, A_ERROR, A_TYPEERROR, A_RANGEERROR, A_M_NOT_FUNCTION,
     A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
@@ -20,7 +20,9 @@ from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, 
     N_STRING, N_NUMBER, N_PARSEINT, N_ERROR, N_TYPEERROR, N_RANGEERROR, N_FLOOR, N_CEIL, N_ROUND, N_ABS,
     N_MIN, N_MAX, N_STRINGIFY, N_KEYS, N_ISARRAY
 from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at
-from Rattle.script.specs.Numbers use parsed_value, exact
+from Rattle.script.specs.Numbers use num_of
+from Rattle.float.specs.Ieee use NAN, INF, TOP, neg, abs, lt, eq, is_nan, sign, trunc, floor, ceil, round_half_up,
+    to_i64, to_int32, from_int, from_nat
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, throw_error, type_error, range_error, string,
     put_text, to_text, to_number, key_text_then
 
@@ -43,9 +45,17 @@ abbrev pub text : {H : Type 0} → ℕ → St H → Value → St H × Result (Li
 text _ st (VStr s) = (st, Ok (str_at st s))
 text d st v = halt_err (to_text d st v)
 
--- ToIntegerOrInfinity: a number's integer (this engine's numbers are integers), NaN as 0.
+-- ToIntegerOrInfinity: a number's integer toward zero, NaN as 0; the infinities and integers
+-- outside i64 saturate to ±(2^63 - 1) (every index use clamps them to a length anyway).
+abbrev pub sat_int : ℕ → Option ℤ → ℤ
+sat_int _ (Some i) = i
+sat_int b None = cond (is_nan b) (pos 0) (cond (sign b) (neg_ℤ (pos 9223372036854775807)) (pos 9223372036854775807))
+
+abbrev pub num_int : ℕ → ℤ
+num_int b = sat_int b (to_i64 (trunc b))
+
 abbrev pub int_of : Value → ℤ
-int_of (VInt x) = x
+int_of (VNum b) = num_int b
 int_of _ = pos 0
 
 abbrev pub int_result : {H : Type 0} → Sem H Done → Sem H (Result ℤ Done)
@@ -71,7 +81,7 @@ relative n len = cond (ltb_ℤ n (pos 0)) (len - min (min (magnitude n) 90071992
 
 -- A count as a number.
 abbrev pub count_num : ℕ → Value
-count_num n = VInt (pos (min n 9007199254740991))
+count_num n = VNum (from_nat n)
 
 -- ---- Searching bytes
 
@@ -105,7 +115,7 @@ found_some None = false
 abbrev pub found_value : Bool → Option ℕ → Value
 found_value true at = VBool (found_some at)
 found_value false (Some i) = count_num i
-found_value false None = VInt (neg_ℤ (pos 1))
+found_value false None = VNum (from_int (neg_ℤ (pos 1)))
 
 abbrev pub str_search : {H : Type 0} → ℕ → St H → List ℕ → List Value → Bool → Sem H Done
 str_search d st b args includes =
@@ -236,38 +246,35 @@ native_string _ st [] = (st, DNormal (VStr A_EMPTY))
 native_string d st (v ∷ _) = text_string (text d st v)
 
 abbrev pub native_number : {H : Type 0} → ℕ → St H → List Value → Sem H Done
-native_number _ st [] = Some (st, DNormal (VInt (pos 0)))
+native_number _ st [] = Some (st, DNormal (VNum 0))
 native_number d st (v ∷ _) = to_number d st v
 
--- `Math.floor`, `ceil`, `round` (the identity on this engine's numbers) and `abs`.
-abbrev pub round_value : {H : Type 0} → St H → ℕ → Value → St H × Done
-round_value st k (VInt x) =
-    cond (eqb k N_ABS && ltb_ℤ x (pos 0))
-        (elim (parsed_value (exact (neg_ℤ x))) [ Some v ↦ (st, DNormal v) | None ↦ range_error st ])
-        (st, DNormal (VInt x))
-round_value st _ v = (st, DNormal v)
+-- `Math.floor`, `ceil`, `round` and `abs` (float's floor, ceil, round_half_up and abs).
+abbrev pub round_num : ℕ → ℕ → ℕ
+round_num k x = cond (eqb k N_FLOOR) (floor x) (cond (eqb k N_CEIL) (ceil x) (cond (eqb k N_ROUND) (round_half_up x) (abs x)))
 
 abbrev pub math_round : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
-math_round d st k args = then (to_number d st (arg_at args)) (λ st1 n. Some (round_value st1 k n))
+math_round d st k args = then (to_number d st (arg_at args)) (λ st1 n. Some (st1, DNormal (VNum (round_num k (num_of n)))))
 
--- `Math.min` and `Math.max`: every argument converted, NaN if any is NaN; no arguments is an
--- infinity, so a RangeError here.
-abbrev pub better : ℕ → Bool → ℤ → ℤ → Bool
-better k first x best = first || (eqb k N_MIN && ltb_ℤ x best) || (eqb k N_MAX && ltb_ℤ best x)
+-- `Math.min` and `Math.max` (ECMA-262 21.3.2.24-25): every argument converted in order; the
+-- result starts at +Infinity (min) or -Infinity (max), is NaN once any argument is NaN, and
+-- otherwise takes each argument that is below (min) or above (max) it, where -0 counts as
+-- below +0.
+abbrev pub better : ℕ → ℕ → ℕ → Bool
+better k x best =
+    cond (eqb k N_MIN) (lt x best || (eq x 0 && eq best 0 && sign x))
+        (lt best x || (eq x 0 && eq best 0 && not (sign x)))
 
-abbrev pub extremum_of : ℕ → Bool → ℤ → Bool → Value → ℤ × Bool
-extremum_of k first best nan (VInt x) = (cond (better k first x best) x best, nan)
-extremum_of _ _ best _ _ = (best, true)
+abbrev pub extremum_of : ℕ → ℕ → ℕ → ℕ
+extremum_of k best x = cond (is_nan best || is_nan x) NAN (cond (better k x best) x best)
 
-abbrev pub extremum_go : {H : Type 0} → ℕ → St H → ℕ → ℤ → Bool → Bool → List Value → Sem H Done
-extremum_go _ st _ best nan _ [] = Some (st, DNormal (cond nan VNaN (VInt best)))
-extremum_go d st k best nan first (a ∷ rest) =
-    then (to_number d st a) (λ st1 n.
-        extremum_go d st1 k (extremum_of k first best nan n).0 (extremum_of k first best nan n).1 false rest)
+abbrev pub extremum_go : {H : Type 0} → ℕ → St H → ℕ → ℕ → List Value → Sem H Done
+extremum_go _ st _ best [] = Some (st, DNormal (VNum best))
+extremum_go d st k best (a ∷ rest) =
+    then (to_number d st a) (λ st1 n. extremum_go d st1 k (extremum_of k best (num_of n)) rest)
 
 abbrev pub math_extremum : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
-math_extremum _ st _ [] = Some (range_error st)
-math_extremum d st k args = extremum_go d st k (pos 0) false true args
+math_extremum d st k args = extremum_go d st k (cond (eqb k N_MIN) INF (TOP + INF)) args
 
 abbrev pub is_array : {H : Type 0} → St H → Value → Bool
 is_array st (VRef c) = eqb (kind st c) K_ARR
@@ -275,8 +282,10 @@ is_array _ _ = false
 
 -- `parseInt(string, radix)`. The radix is ToInt32 of the argument: 0 (or undefined) for
 -- 10 unless the digits start `0x`; outside 2..36, NaN. White space is trimmed first, then a sign;
--- the digits are the longest run valid in the radix (none: NaN). A value past 2^53 - 1 throws a
--- RangeError (ECMAScript gives an approximation).
+-- the digits are the longest run valid in the radix (none: NaN), and the result is their value
+-- with the sign (so "-0" gives -0). A value past 2^53 - 1 is UNSPECIFIED here (the code gives
+-- node's: correctly rounded for radix 10 and powers of two, V8's approximation otherwise;
+-- tested against node).
 abbrev pub is_space : ℕ → Bool
 is_space c = eqb c 32 || eqb c 9 || eqb c 10 || eqb c 11 || eqb c 12 || eqb c 13
 
@@ -294,25 +303,22 @@ back_space b i j (suc n) = cond (ltb i j && is_space (get_or b (j - 1) 0)) (back
 abbrev pub trim_bounds : List ℕ → ℕ × ℕ
 trim_bounds b = (skip_space b 0 (length b), back_space b (skip_space b 0 (length b)) (length b) (length b))
 
-abbrev pub to_int32 : ℤ → ℤ
-to_int32 n =
-    cond (leb_ℤ (pos 2147483648) (((n %ℤ pos 4294967296) +ℤ pos 4294967296) %ℤ pos 4294967296))
-        ((((n %ℤ pos 4294967296) +ℤ pos 4294967296) %ℤ pos 4294967296) -ℤ pos 4294967296)
-        (((n %ℤ pos 4294967296) +ℤ pos 4294967296) %ℤ pos 4294967296)
-
--- The radix: 0 for none given, 1 for one outside 2..36 (NaN).
+-- The radix from ToInt32 of the argument: 0 for none given, 1 for one outside 2..36 (NaN).
 abbrev pub radix_of : ℤ → ℕ
-radix_of n = cond (eqb_ℤ (to_int32 n) (pos 0)) 0
-    (cond (ltb_ℤ (to_int32 n) (pos 2) || ltb_ℤ (pos 36) (to_int32 n)) 1 (magnitude (to_int32 n)))
+radix_of r = cond (eqb_ℤ r (pos 0)) 0 (cond (ltb_ℤ r (pos 2) || ltb_ℤ (pos 36) r) 1 (magnitude r))
 
-abbrev pub radix_result : {H : Type 0} → Sem H (Result ℤ Done) → Sem H (Result ℕ Done)
+abbrev pub radix_result : {H : Type 0} → Sem H Done → Sem H (Result ℕ Done)
 radix_result None = None
-radix_result (Some (st, Ok n)) = Some (st, Ok (radix_of n))
-radix_result (Some (st, Err e)) = Some (st, Err e)
+radix_result (Some (st, DNormal n)) = Some (st, Ok (radix_of (to_int32 (num_of n))))
+radix_result (Some (st, DReturn v)) = Some (st, Err (DReturn v))
+radix_result (Some (st, DBreak)) = Some (st, Err DBreak)
+radix_result (Some (st, DContinue)) = Some (st, Err DContinue)
+radix_result (Some (st, DThrow v)) = Some (st, Err (DThrow v))
+radix_result (Some (st, DHalt h)) = Some (st, Err (DHalt h))
 
 abbrev pub radix_arg : {H : Type 0} → ℕ → St H → Value → Sem H (Result ℕ Done)
 radix_arg _ st VUndef = Some (st, Ok 0)
-radix_arg d st v = radix_result (integer d st v)
+radix_arg d st v = radix_result (to_number d st v)
 
 -- The value of digit c in radix r: r if c is no digit of it.
 abbrev pub digit_value : ℕ → ℕ → ℕ
@@ -330,10 +336,10 @@ digit_run r (c ∷ cs) v any =
         (cond (ltb 9007199254740991 (v * r + digit_value c r)) None (digit_run r cs (v * r + digit_value c r) true))
         (Some (v, any))
 
-abbrev pub digits_done : {H : Type 0} → St H → Bool → Option (ℕ × Bool) → St H × Done
-digits_done st _ None = range_error st
-digits_done st _ (Some (_, false)) = (st, DNormal VNaN)
-digits_done st neg (Some (v, true)) = (st, DNormal (VInt (cond neg (neg_ℤ (pos v)) (pos v))))
+abbrev pub digits_done : {H : Type 0} → St H → Bool → Option (ℕ × Bool) → Sem H Done
+digits_done _ _ None = None
+digits_done st _ (Some (_, false)) = Some (st, DNormal (VNum NAN))
+digits_done st minus (Some (v, true)) = Some (st, DNormal (VNum (cond minus (neg (from_nat v)) (from_nat v))))
 
 -- Whether the trimmed text b has a sign (and it is `-`).
 abbrev pub has_sign : List ℕ → Bool
@@ -347,14 +353,14 @@ abbrev pub hex_prefix : List ℕ → ℕ → ℕ → Bool
 hex_prefix b i r = (eqb r 0 || eqb r 16) && ltb (i + 1) (length b) && eqb (get_or b i 0) 48
     && (eqb (get_or b (i + 1) 0) 120 || eqb (get_or b (i + 1) 0) 88)
 
-abbrev pub parse_from : {H : Type 0} → St H → List ℕ → ℕ → Bool → ℕ → St H × Done
+abbrev pub parse_from : {H : Type 0} → St H → List ℕ → ℕ → Bool → ℕ → Sem H Done
 parse_from st b r hex i =
-    cond (ltb (cond hex 16 (cond (eqb r 0) 10 r)) 2) (st, DNormal VNaN)
+    cond (ltb (cond hex 16 (cond (eqb r 0) 10 r)) 2) (Some (st, DNormal (VNum NAN)))
         (digits_done st (is_neg b) (digit_run (cond hex 16 (cond (eqb r 0) 10 r)) (drop (cond hex (i + 2) i) b) 0 false))
 
-abbrev pub parse_text : {H : Type 0} → St H → List ℕ → ℕ → St H × Done
+abbrev pub parse_text : {H : Type 0} → St H → List ℕ → ℕ → Sem H Done
 parse_text st b r =
-    cond (eqb r 1) (st, DNormal VNaN)
+    cond (eqb r 1) (Some (st, DNormal (VNum NAN)))
         (parse_from st b r (hex_prefix b (cond (has_sign b) 1 0) r) (cond (has_sign b) 1 0))
 
 abbrev pub cut_pair : List ℕ → ℕ × ℕ → List ℕ
@@ -363,7 +369,7 @@ cut_pair s (i, j) = drop i (take j s)
 abbrev pub parse_int : {H : Type 0} → ℕ → St H → List Value → Sem H Done
 parse_int d st args =
     with_ok (Some (text d st (arg_at args))) (λ st1 s.
-    with_ok (radix_arg d st1 (arg1 args)) (λ st2 r. Some (parse_text st2 (cut_pair s (trim_bounds s)) r)))
+    with_ok (radix_arg d st1 (arg1 args)) (λ st2 r. parse_text st2 (cut_pair s (trim_bounds s)) r))
 
 -- Built-in function k.
 abbrev pub native_fn : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
