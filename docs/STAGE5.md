@@ -959,3 +959,22 @@ What `forms2` left out (see its "Not done" in the html, browse and nav READMEs).
 4. **`<button>`** shows its own text alone; `type=submit` default, `type=button`/`reset` do not submit (`reset` restores the initial values, proved to equal the freshly loaded page's values).
 5. **Loose ends**: a second control clicked while typing moves the caret (only one caret drawn); a page brought back with `b` can submit (keep forms with the history entry, with the theorem that the form used is the one of the page shown); `hidden` inputs still submitted and never shown.
 6. tests: tests/forms.py gets a page with every control and checks the server received exactly the shown values; the desktop form test gains one checkbox and one select.
+
+## scriptsem: what a script means (crate `system/script`, branch `scriptsem`) — wave 22
+
+Wave 20 left the evaluator proved total and bounded but with no statement of what it computes.
+
+1. `specs/Eval.antt`: a big-step semantics with fuel over the crate's AST and heap model (the heap primitives already equal `specs/Heap.antt`): expressions, variables and scopes (TDZ, `var` hoisting, closures), assignment, control flow (`if`, loops, `break`/`continue`/`return`), calls, `throw`/`try`/`catch`/`finally`, and the budgets as outcomes. Written to be read against ECMAScript with the README's departures; built-ins enter as an abstract function of their arguments unless specified.
+2. The evaluator proved `≡` that spec (same outcome, same final heap, same steps), in stages: expressions without calls; statements; calls and closures; exceptions. Commit per stage; report exactly how far the `≡` reaches.
+3. Printer round trip `parse(print(a)) ≡ Some a` proved, or the precise obstacle.
+4. Specs for the pure built-ins that are cheap (`indexOf`, `slice`, `substring`, `charAt`, `includes`, `join`, `Math.*`, `parseInt`), each `≡`.
+No behaviour change except bug fixes the proofs uncover (list them, each with a corpus case checked against `node`). Do not change the number model: another agent is building `system/float` and a later wave swaps it in.
+
+## float: IEEE doubles as functions (new crate `system/float`, branch `float`) — wave 22
+
+A standalone software binary64, so that script numbers can be real doubles with results stated as functions.
+
+1. `F64` as its 64 bits. Spec (`specs/`): the value of a bit pattern as an exact rational (or ±inf/NaN), and `round` = round-to-nearest-even of an exact rational to binary64, including subnormals, overflow to infinity and signed zero.
+2. `add`, `sub`, `mul`, `div`, `rem` (ECMAScript `%`), `sqrt`, `neg`, `abs`, `floor`, `ceil`, `trunc`, `round` (ECMAScript `Math.round`), comparisons (`eq`, `lt`, `le` with NaN and ±0 rules), `from_i64`, `to_i64` (exact when integral and in range), `to_int32`/`to_uint32` (ECMAScript ToInt32/ToUint32). Each proved `≡` `round(exact op)` with the IEEE special cases spelled out in the spec; total, no panics.
+3. `parse(decimal bytes) -> F64` correctly rounded for every input (ECMAScript StringToNumber grammar: sign, digits, fraction, exponent, `Infinity`, hex/octal/binary integer literals), and `print(F64) -> bytes` = ECMAScript Number::toString (shortest digits that round-trip, its exponent rules). Proved: `parse(print(x)) ≡ x` for every non-NaN x if reachable; at least: both total, and print's digits parse back (state which is proved, which tested).
+4. Tests: against this machine's hardware doubles through Python `struct`/`float` and `node` (both local): directed edge cases (subnormals, ties, overflow, signed zero, NaN) and a few hundred thousand random operand pairs generated into test vectors of reasonable size (keep the checked-in vectors under 1 MB; a larger sweep may run from a script and be reported).
