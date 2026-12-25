@@ -1,0 +1,297 @@
+-- GIF (the GIF89a specification, W3C/CompuServe 1990, which also covers GIF87a): what the first
+-- frame of a file shows on the logical screen. Section numbers are the specification's.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.gif.types use Gw, Sub, Lzw
+from Rattle.png.types use Px, Image
+from Rattle.png.specs.Png use argb, piece, px, image
+from Rattle.flate.specs.Inflate use run, copy
+from Rattle.flate.specs.Bits use bits, has
+
+-- Byte i of b (0 past the end), and the unsigned 16-bit number at byte i, least significant byte
+-- first (4: "Unsigned").
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte b i = get_or b i 0
+
+abbrev pub le16 : List ℕ → ℕ → ℕ
+le16 b i = get_or b i 0 + get_or b (i + 1) 0 * 256
+
+-- Bit k (0 the least significant) of a byte.
+abbrev pub flag : ℕ → ℕ → Bool
+flag v k = eqb (v / 2 ^ k % 2) 1
+
+-- 17: the header, "GIF87a" or "GIF89a".
+abbrev pub sig_ok : List ℕ → Bool
+sig_ok b =
+    eqb (byte b 0) 71 && eqb (byte b 1) 73 && eqb (byte b 2) 70 && eqb (byte b 3) 56
+    && (eqb (byte b 4) 55 || eqb (byte b 4) 57) && eqb (byte b 5) 97
+
+-- 18: the logical screen descriptor, 7 bytes at byte 6: width, height, packed fields (bit 7:
+-- global colour table; bits 0 to 2: its size), background colour index, pixel aspect ratio.
+abbrev pub screen_w : List ℕ → ℕ
+screen_w b = le16 b 6
+
+abbrev pub screen_h : List ℕ → ℕ
+screen_h b = le16 b 8
+
+-- 18, 19: a colour table of 2^(size + 1) entries of 3 bytes (red, green, blue).
+abbrev pub table_len : ℕ → ℕ
+table_len v = 3 * 2 ^ (v % 8 + 1)
+
+abbrev pub gct_len : List ℕ → ℕ
+gct_len b = cond (flag (byte b 10) 7) (table_len (byte b 10)) 0
+
+-- 19: the global colour table follows the screen descriptor.
+abbrev pub gct : List ℕ → List ℕ
+gct b = piece b 13 (gct_len b)
+
+-- The largest screen side accepted (gfx's MAX_SIDE).
+abbrev pub max_side : ℕ
+max_side = 16384
+
+-- The header and screen descriptor: the whole file under 2^32 bytes, the signature, a screen of
+-- 1 to 16384 pixels each way and at most lim pixels in all, and the global colour table there.
+abbrev pub header_ok : ℕ → List ℕ → Bool
+header_ok lim b =
+    leb 13 (length b) && ltb (length b) 4294967296 && sig_ok b
+    && leb 1 (screen_w b) && leb 1 (screen_h b) && leb (screen_w b) max_side && leb (screen_h b) max_side
+    && leb (screen_w b * screen_h b) lim && leb (13 + gct_len b) (length b)
+
+-- 15: data sub-blocks: each a size byte k (1 to 255) and k bytes, ended by a block terminator
+-- (size 0). The state (the code's `Sub`): the next size byte's position and the data so far. A
+-- size byte or a block past the end of the file is an error.
+abbrev pub sub : ℕ → List ℕ → Sub
+sub p dat = record { pos = p; dat = dat }
+
+abbrev pub sub_step : List ℕ → Sub → Option (Bool × Sub)
+sub_step b s =
+    cond (ltb s.pos (length b))
+        (cond (eqb (byte b s.pos) 0) (Some (true, sub (s.pos + 1) s.dat))
+            (cond (leb (s.pos + 1 + byte b s.pos) (length b))
+                (Some (false, sub (s.pos + 1 + byte b s.pos) (s.dat ++ piece b (s.pos + 1) (byte b s.pos))))
+                None))
+        None
+
+-- The sub-blocks from byte p: each takes at least one byte, so length b + 1 steps suffice.
+abbrev pub subs : List ℕ → ℕ → Option Sub
+subs b p = run (sub_step b) (length b + 1) (sub p [])
+
+-- The walk over the blocks before the first image (the code's `Gw`): the next block's position,
+-- and the transparency of the last graphic control extension (23) seen: its flag and index.
+abbrev pub gw : ℕ → Bool → ℕ → Gw
+gw p tr ti = record { pos = p; tr = tr; ti = ti }
+
+abbrev pub after_ext : Option Sub → Bool → ℕ → Option (Bool × Gw)
+after_ext None tr ti = None
+after_ext (Some u) tr ti = Some (false, gw u.pos tr ti)
+
+-- One block: an image descriptor (separator 0x2C) ends the walk; an extension (introducer 0x21,
+-- then its label) is skipped over its sub-blocks. A graphic control extension (label 0xF9, 23)
+-- has a first sub-block of 4 bytes: packed fields (bit 0: transparency flag), delay time (2
+-- bytes), transparent colour index. Anything else (the trailer 0x3B before any image included)
+-- is an error.
+abbrev pub gw_step : List ℕ → Gw → Option (Bool × Gw)
+gw_step b s =
+    cond (eqb (byte b s.pos) 44) (cond (ltb s.pos (length b)) (Some (true, s)) None)
+    (cond (eqb (byte b s.pos) 33 && leb (s.pos + 2) (length b))
+        (cond (eqb (byte b (s.pos + 1)) 249)
+            (cond (eqb (byte b (s.pos + 2)) 4)
+                (after_ext (subs b (s.pos + 2)) (flag (byte b (s.pos + 3)) 0) (byte b (s.pos + 6)))
+                None)
+            (after_ext (subs b (s.pos + 2)) s.tr s.ti))
+        None)
+
+abbrev pub gws : List ℕ → Option Gw
+gws b = run (gw_step b) (length b + 1) (gw (13 + gct_len b) false 0)
+
+-- 20: the image descriptor at byte q, 10 bytes: separator, left, top, width, height, packed
+-- fields (bit 7: local colour table; bit 6: interlaced; bits 0 to 2: the table's size).
+abbrev pub left : List ℕ → ℕ → ℕ
+left b q = le16 b (q + 1)
+
+abbrev pub top : List ℕ → ℕ → ℕ
+top b q = le16 b (q + 3)
+
+abbrev pub frame_w : List ℕ → ℕ → ℕ
+frame_w b q = le16 b (q + 5)
+
+abbrev pub frame_h : List ℕ → ℕ → ℕ
+frame_h b q = le16 b (q + 7)
+
+abbrev pub lct_len : List ℕ → ℕ → ℕ
+lct_len b q = cond (flag (byte b (q + 9)) 7) (table_len (byte b (q + 9))) 0
+
+abbrev pub interlaced : List ℕ → ℕ → Bool
+interlaced b q = flag (byte b (q + 9)) 6
+
+-- 21: the local colour table follows the descriptor; the frame's colours are the local table if
+-- there is one, else the global one (none at all: no pixel can be opaque).
+abbrev pub palette : List ℕ → ℕ → List ℕ
+palette b q = cond (flag (byte b (q + 9)) 7) (piece b (q + 10) (lct_len b q)) (gct b)
+
+-- 22: then the LZW minimum code size, then the image data as sub-blocks.
+abbrev pub code_at : List ℕ → ℕ → ℕ
+code_at b q = q + 10 + lct_len b q
+
+-- The frame: the descriptor there, 1 to 65535 pixels each way and at most lim pixels in all,
+-- a minimum code size of 2 to 8 (appendix F).
+abbrev pub frame_ok : ℕ → List ℕ → ℕ → Bool
+frame_ok lim b q =
+    leb (q + 10) (length b) && leb 1 (frame_w b q) && leb 1 (frame_h b q) && leb (frame_w b q * frame_h b q) lim
+    && ltb (code_at b q) (length b) && leb 2 (byte b (code_at b q)) && leb (byte b (code_at b q)) 8
+
+-- ---- LZW (appendix F)
+--
+-- With minimum code size m, codes 0 to 2^m - 1 stand for themselves, 2^m is the clear code and
+-- 2^m + 1 the end of information code. Codes are read least significant bit first, at first
+-- m + 1 bits wide. Each code after the first (after a clear) adds an entry to the table, the
+-- string of the code before followed by the first byte of this code's string; when the table
+-- reaches 2^size entries the codes grow by one bit, up to 12; a table of 4096 entries takes no
+-- more entries (until a clear code).
+--
+-- An entry's string is always a piece of the output: it starts where the string of the code
+-- before started and is one byte longer. The table keeps that start and length for codes 2^m + 2
+-- on (`starts`, `lens`, code c at index c - 2^m - 2), and a code's string is copied from there
+-- byte by byte (flate's `copy`: when the code is the entry being made, its last byte is its first,
+-- which the copy has just written). The state (the code's `Lzw`): the bit position, the code
+-- size, the next code, whether a code came since the clear (`more`), the start and length of the
+-- string of the code before, the table, and the output.
+abbrev pub lzw : ℕ → ℕ → ℕ → Bool → ℕ → ℕ → List ℕ → List ℕ → List ℕ → Lzw
+lzw p size next more ps pl starts lens out =
+    record { pos = p; size = size; next = next; more = more; ps = ps; pl = pl; starts = starts; lens = lens; out = out }
+
+-- The state at the start and after a clear code.
+abbrev pub lzw_clear : ℕ → ℕ → List ℕ → Lzw
+lzw_clear m p out = lzw p (m + 1) (2 ^ m + 2) false 0 0 [] [] out
+
+-- Entry `next` is made (if the table has room) before the code is looked up, so that the code
+-- may be that entry.
+abbrev pub room : Lzw → Bool
+room s = s.more && ltb s.next 4096
+
+abbrev pub starts_of : Lzw → List ℕ
+starts_of s = cond (room s) (s.starts ++ [ s.ps ]) s.starts
+
+abbrev pub lens_of : Lzw → List ℕ
+lens_of s = cond (room s) (s.lens ++ [ s.pl + 1 ]) s.lens
+
+abbrev pub next_of : Lzw → ℕ
+next_of s = cond (room s) (s.next + 1) s.next
+
+abbrev pub size_of : Lzw → ℕ
+size_of s = cond (room s && eqb (s.next + 1) (2 ^ s.size) && ltb s.size 12) (s.size + 1) s.size
+
+-- Code c (neither clear nor end), read with the bits up to p: a root (below 2^m) outputs itself;
+-- a code below the next one outputs its entry's string. The output may not grow past n bytes
+-- (the frame's pixels).
+abbrev pub lzw_out : ℕ → ℕ → ℕ → ℕ → Lzw → Option (Bool × Lzw)
+lzw_out m n c p s =
+    cond (ltb c (2 ^ m))
+        (cond (leb (length s.out + 1) n)
+            (Some (false, lzw p (size_of s) (next_of s) true (length s.out) 1 (starts_of s) (lens_of s) (s.out ++ [ c ])))
+            None)
+        (cond (ltb c (next_of s) && leb (length s.out + get_or (lens_of s) (c - 2 ^ m - 2) 0) n)
+            (Some (false, lzw p (size_of s) (next_of s) true (length s.out) (get_or (lens_of s) (c - 2 ^ m - 2) 0)
+                (starts_of s) (lens_of s)
+                (copy s.out (length s.out - get_or (starts_of s) (c - 2 ^ m - 2) 0) (get_or (lens_of s) (c - 2 ^ m - 2) 0))))
+            None)
+
+-- One code of `size` bits at the bit position (none left: an error). After a clear code the
+-- first code must be a root.
+abbrev pub lzw_code : ℕ → ℕ → ℕ → Lzw → Option (Bool × Lzw)
+lzw_code m n c s =
+    cond (eqb c (2 ^ m)) (Some (false, lzw_clear m (s.pos + s.size) s.out))
+    (cond (eqb c (2 ^ m + 1)) (Some (true, s))
+    (cond (s.more || ltb c (2 ^ m)) (lzw_out m n c (s.pos + s.size) s) None))
+
+abbrev pub lzw_step : ℕ → ℕ → List ℕ → Lzw → Option (Bool × Lzw)
+lzw_step m n d s = cond (has d s.pos s.size) (lzw_code m n (bits d s.pos s.size) s) None
+
+-- Decoding up to the end of information code; each code takes at least 3 bits.
+abbrev pub lzw_all : ℕ → ℕ → List ℕ → Option Lzw
+lzw_all m n d = run (lzw_step m n d) (8 * length d + 1) (lzw_clear m 0 [])
+
+-- ---- The picture
+
+-- Appendix E: the rows of an interlaced frame are stored in four passes: every 8th row from row
+-- 0, every 8th from row 4, every 4th from row 2, every 2nd from row 1. Row y of a frame of h rows
+-- is stored row `row_at` (as stored, without interlacing).
+abbrev pub row_at : Bool → ℕ → ℕ → ℕ
+row_at il h y =
+    cond (not il) y
+    (cond (eqb (y % 8) 0) (y / 8)
+    (cond (eqb (y % 8) 4) ((h + 7) / 8 + y / 8)
+    (cond (eqb (y % 4) 2) ((h + 7) / 8 + (h + 3) / 8 + y / 4)
+        ((h + 7) / 8 + (h + 3) / 8 + (h + 1) / 4 + y / 2))))
+
+-- A colour index: the transparent index (if the flag is set) is transparent, 0x00000000; any
+-- other is its table entry, opaque; an index past the table is an error.
+abbrev pub colour : List ℕ → Bool → ℕ → ℕ → Option ℕ
+colour pal tr ti v =
+    cond (tr && eqb v ti) (Some 0)
+        (cond (ltb (3 * v + 2) (length pal))
+            (Some (argb 255 (get_or pal (3 * v) 0) (get_or pal (3 * v + 1) 0) (get_or pal (3 * v + 2) 0)))
+            None)
+
+-- Pixel i of the logical screen (column i % w, row i / w, w the screen's width): inside the frame
+-- (20: its left and top position on the screen; what lies past the screen is not shown) the
+-- frame's pixel, its colour index read from the decoded indices `idx` (row after row, as
+-- stored); outside, transparent (0x00000000).
+abbrev pub screen_px : List ℕ → ℕ → Bool → ℕ → List ℕ → ℕ → Option ℕ
+screen_px b q tr ti idx i =
+    cond (leb (left b q) (i % screen_w b) && ltb (i % screen_w b) (left b q + frame_w b q)
+          && leb (top b q) (i / screen_w b) && ltb (i / screen_w b) (top b q + frame_h b q))
+        (colour (palette b q) tr ti
+            (get_or idx (row_at (interlaced b q) (frame_h b q) (i / screen_w b - top b q) * frame_w b q
+                         + (i % screen_w b - left b q)) 0))
+        (Some 0)
+
+abbrev pub add_px : ℕ → List ℕ → Option ℕ → Option (Bool × Px)
+add_px i out None = None
+add_px i out (Some v) = Some (false, px (i + 1) (out ++ [ v ]))
+
+abbrev pub px_step : List ℕ → ℕ → Bool → ℕ → List ℕ → ℕ → Px → Option (Bool × Px)
+px_step b q tr ti idx n s = cond (eqb s.i n) (Some (true, s)) (add_px s.i s.out (screen_px b q tr ti idx s.i))
+
+abbrev pub pixels : List ℕ → ℕ → Bool → ℕ → List ℕ → ℕ → Option Px
+pixels b q tr ti idx n = run (px_step b q tr ti idx n) (n + 1) (px 0 [])
+
+abbrev pub image_of : ℕ → ℕ → Option Px → Option Image
+image_of w h None = None
+image_of w h (Some s) = Some (image w h s.out)
+
+-- The indices must be exactly the frame's pixels.
+abbrev pub from_lzw : List ℕ → Gw → Option Lzw → Option Image
+from_lzw b g None = None
+from_lzw b g (Some z) =
+    cond (eqb (length z.out) (frame_w b g.pos * frame_h b g.pos))
+        (image_of (screen_w b) (screen_h b)
+            (pixels b g.pos g.tr g.ti z.out (screen_w b * screen_h b)))
+        None
+
+abbrev pub from_subs : List ℕ → Gw → Option Sub → Option Image
+from_subs b g None = None
+from_subs b g (Some u) =
+    from_lzw b g (lzw_all (byte b (code_at b g.pos)) (frame_w b g.pos * frame_h b g.pos) u.dat)
+
+abbrev pub from_gw : ℕ → List ℕ → Option Gw → Option Image
+from_gw lim b None = None
+from_gw lim b (Some g) = cond (frame_ok lim b g.pos) (from_subs b g (subs b (code_at b g.pos + 1))) None
+
+-- The first frame of GIF file b on its logical screen, if the file is well formed up to the end
+-- of that frame's data (what follows is not read) and the screen and frame have at most lim
+-- pixels each.
+abbrev pub decode : ℕ → List ℕ → Option Image
+decode lim b = cond (header_ok lim b) (from_gw lim b (gws b)) None

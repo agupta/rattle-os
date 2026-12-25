@@ -19,7 +19,8 @@ an HTML page from a server with a P-256 chain, the RSA server under a name its c
 have, a server with an expired leaf and one whose chain leads to a root the browser does not trust
 (each an error page), and back three times (the secure mark comes back with its page); a page
 sent gzipped (Content-Encoding: gzip), shown decoded; then images (wave 14): an HTML page with a
-PNG wider than the page (scaled down), a baseline JPEG and a broken image (its alt label stays),
+PNG wider than the page (scaled down), a baseline JPEG, an Adam7-interlaced PNG, an interlaced GIF
+placed on its screen with a transparent colour (wave 16), and a broken image (its alt label stays),
 and an https: page whose http: image is not fetched and whose https: JPEG is; quit.
 
 The TLS servers and their certificates are those of tests/https.py (made on the spot with openssl,
@@ -40,7 +41,9 @@ from system/nav/src/pages.rt. The server's request log and the DNS queries are c
 Pictures in the model: the PNG is made here by png's independent writer (system/png/gen/pngmake.py)
 from known pixels; the JPEG is made with PIL and its pixels are those of jpeg's spec
 (system/jpeg/gen/jpegspec.py, a transliteration of the decoder's specification); the layout and
-drawing of pictures are session.py's model of browse's (`pic_w`, `pic_h`, nearest neighbour).
+drawing of pictures are session.py's model of browse's (`pic_w`, `pic_h`, nearest neighbour). The
+interlaced PNG is made by pngmake.py too; the GIF by gif's independent writer
+(system/gif/gen/gifmake.py), its pixels from known indices, transparent ones the page's colour.
 
 The serial log is build/web.log. Exit status 0 on a pass.
 """
@@ -65,6 +68,7 @@ htmlmodel = module("htmlmodel", "system/html/model/model.py")  # HTML to doc tex
 tlsrig = module("tlsrig", "tests/https.py")               # certificates and TLS servers
 pngmake = module("pngmake", "system/png/gen/pngmake.py")  # an independent PNG writer
 jpegspec = module("jpegspec", "system/jpeg/gen/jpegspec.py")  # jpeg's spec, in Python
+gifmake = module("gifmake", "system/gif/gen/gifmake.py")  # an independent GIF writer
 qemulock = fetchrig.qemulock                              # the machine-wide QEMU lock, free ports
 TLS_NAMES = ("rsa.https.test", "ec.https.test", "wrong.https.test", "expired.https.test", "untrusted.https.test")
 fetchrig.NAMES = {n: bytes([10, 0, 2, 2]) for n in ("www.web.test",) + TLS_NAMES}
@@ -212,12 +216,28 @@ def sea_jpeg():
 
 
 SEA_JPG = sea_jpeg()
+
+# Wave 16: a 64 x 40 Adam7-interlaced PNG (a gradient), and an interlaced GIF: a 48 x 32 screen with
+# a 40 x 24 frame at (4, 4), index 3 transparent; transparent pixels show the page's colour.
+INTER_PX = [((4 * x) << 16) | ((6 * y) << 8) | (255 - 3 * x) for y in range(40) for x in range(64)]
+INTER_PNG = pngmake.make(64, 40, 2, [v for c in INTER_PX for v in ((c >> 16) & 255, (c >> 8) & 255, c & 255)],
+                         filters=(4, 1, 2, 0, 3), interlace=1)
+GIF_PAL = bytes([230, 80, 60, 70, 170, 90, 60, 90, 200, 0, 0, 0])
+GIF_ARGS = dict(sw=48, sh=32, fw=40, fh=24, left=4, top=4,
+                idx=[3 if (x // 5 + y // 4) % 4 == 3 else (x // 5 + y // 4) % 4 for y in range(24) for x in range(40)],
+                gpal=GIF_PAL, trans=3, interlace=True)
+TILES_GIF = gifmake.make(**GIF_ARGS)
+TILES_PX = [p & 0xffffff if p >> 24 else 0x101418 for p in gifmake.expect(**GIF_ARGS)]
 PICS_HTML = b"""<!DOCTYPE html><html><head><title>Pictures</title></head><body>
 <h1>Pictures</h1>
 <p>A PNG wider than the page:</p>
 <img src="img/bands.png" alt="Colour bands">
 <p>A baseline JPEG:</p>
 <img src="/img/sea.jpg" alt="The sea">
+<p>An interlaced PNG:</p>
+<img src="img/inter.png" alt="Interlaced">
+<p>An interlaced GIF with a transparent colour:</p>
+<img src="img/tiles.gif" alt="Tiles">
 <p>A broken one:</p>
 <img src="img/broken.png" alt="Broken picture">
 <p>The end.</p>
@@ -234,9 +254,14 @@ The end.
 
 
 def decoded(body):
-    """The picture of an image body as nav decodes it (PNG by its signature, else JPEG), or None."""
+    """The picture of an image body as nav decodes it (PNG by its signature, else GIF, else JPEG), or
+    None."""
     if body == BANDS_PNG:
         return (1200, 60, BANDS_PX)
+    if body == INTER_PNG:
+        return (64, 40, INTER_PX)
+    if body == TILES_GIF:
+        return (48, 32, TILES_PX)
     if body.startswith(b"\xff\xd8"):
         r = jpegspec.decode(4194304, body)
         if r is not None:
@@ -248,6 +273,8 @@ PAGES = {
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
+    "/img/inter.png": (b"200 OK", b"image/png", INTER_PNG, b""),
+    "/img/tiles.gif": (b"200 OK", b"image/gif", TILES_GIF, b""),
     "/img/broken.png": (b"200 OK", b"image/png", b"this is not a PNG file", b""),
     "/index.doc": (b"200 OK", b"text/x-doc; charset=utf-8", INDEX, b""),
     "/about.doc": (b"200 OK", b"text/plain", ABOUT, b""),
@@ -592,7 +619,7 @@ def session():
         ("keys", ["g"] + typed(SITE + "/gz.doc") + ["ret"]),
         ("dump", "q"),
         ("keys", ["g"] + typed(SITE + "/pics.html") + ["ret"]),
-        ("wait", "web: images done 2"),
+        ("wait", "web: images done 4"),
         ("dump", "r"),
         ("keys", ["g"] + typed("https://rsa.https.test:8443/pics.doc") + ["ret"]),
         ("wait", "web: images done 1"),
@@ -666,7 +693,7 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/sub/x.png",   # wave 14: the tag soup's img (404: its alt label stays)
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
-             b"/img/broken.png"]]
+             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png"]]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],

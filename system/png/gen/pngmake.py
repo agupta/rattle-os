@@ -1,4 +1,4 @@
-"""A small PNG writer for tests: any colour type at 8 bits, a chosen filter for each row, and
+"""A small PNG writer for tests: any colour type and bit depth, Adam7 interlacing, a chosen filter for each row, and
 extra chunks. It filters with its own code from the PNG specification (9.2), so the decoder is
 checked against data made independently of it."""
 import struct, zlib
@@ -66,10 +66,29 @@ def raw_data(w, h, ct, samples, filters, depth=8):
     return bytes(out)
 
 
+# 8.2: the seven passes of Adam7, (first column, first row, column step, row step).
+ADAM7 = [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+
+
+def adam7_data(w, h, ct, samples, filters, depth=8):
+    """The passes one after another, each a reduced image filtered on its own (first row against
+    zeros); an empty pass contributes nothing."""
+    c = CHANNELS[ct]
+    out = b''
+    for x0, y0, dx, dy in ADAM7:
+        xs, ys = range(x0, w, dx), range(y0, h, dy)
+        if not xs or not ys:
+            continue
+        sub = [samples[(y * w + x) * c + k] for y in ys for x in xs for k in range(c)]
+        out += raw_data(len(xs), len(ys), ct, sub, filters, depth)
+    return out
+
+
 def make(w, h, ct, samples, filters=(0,), plte=None, trns=None, idat_parts=1, extra=(), level=6,
          depth=8, interlace=0):
     ihdr = struct.pack('>IIBBBBB', w, h, depth, ct, 0, 0, interlace)
-    z = zlib.compress(raw_data(w, h, ct, samples, filters, depth), level)
+    data = adam7_data if interlace == 1 else raw_data
+    z = zlib.compress(data(w, h, ct, samples, filters, depth), level)
     out = SIG + chunk(b'IHDR', ihdr)
     for t, d in extra:
         out += chunk(t, d)

@@ -1200,3 +1200,36 @@ From `image` on the display:
   `args.x.new` at the end, `known.borrow-CALL.new` right after the call.
 - **`--only` filters goals, not files**: an error in any proof module still shows, so `--only` is a
   quick check of all the proof files too.
+## Wave 16 (pix2: Adam7 PNG, GIF) tips
+
+- **Extend a decoder by a dispatching spec, and keep the old one by name.** png's old `decode` spec
+  became `plain` (word for word), and `decode lim b = cond (eqb (get_or b 28 0) 1) (interlaced
+  lim b) (plain lim b)`. The old statement is then a one-line clause (`eqb (byte b 28) 1 ≡ false
+  → result ≡ specs.plain lim b`) that the default tactic proves, and nav's clause, which names
+  `png.specs.decode`, covers the new files with no change.
+- **Reuse proved functions on a sub-image.** Each Adam7 pass is unfiltered and unpacked by the
+  existing `unfilter` and `pixels` on a slice `&raw[off..off + len]`; the only new facts were the
+  slice bound (a monotonicity lemma on the recursive offset spec, `pass_off-le`, by induction on
+  the second argument with an `omega` case split) and the length `ph * (rb + 1)`; three short
+  manual answers, everything else by the tactic.
+- **By-cases helpers need equality tests.** A code `if p <= 1 { .. } else if p == 2 ..` against a
+  spec of `cond (eqb p 1) ..` chains left the `≤` branch unproved; `if p == 0 .. else if p == 1 ..`
+  proves. If the last `else` stands for one value only, add `requires { p < 7 }`.
+- **A read helper makes a loop prove itself.** A copy loop with the "byte d back" read written
+  inline (two `if`s and an index) left `loop-i-preserved` open; moving the read into `fn back(out,
+  d) -> u8 ensures { result ≡ get_or out.now (length out.now - d) 0 }` closed it with no proof.
+- **LZW without a ∀-invariant over the table.** Keep each entry as (start, length) of its string in
+  the output and output a code by flate's `copy` (overlapping, so the KwKwK code is the same
+  copy): table reads go through a checked `entry(t, i)` (`get_or t i 0`) and the spec reads with
+  `get_or` too, so nothing about the table's contents has to be carried. Bounds that matter for
+  memory (`length starts ≤ next ≤ 4096`, `length out ≤ n`) go in the step's `kept` clause and
+  the loop invariant. Add flate's `copy-length` to the ruleset for the length after a copy.
+- **Field names past the truncation.** `w3.zzz` lists a record's fields, but a long record is cut
+  at about 3 KB; the names follow the call order with `-2`, `-3` (`starts-else-starts-2`,
+  `match-decode-then-starts-2`, `in-Some-decode-2`, `to_surface-in-Some-2`): guess, and the next
+  error shows the next level.
+- **Clause names outside your spec**: a clause sees only `specs.X` of its own crate; for another
+  crate's spec function write `ghost { from Rattle.png.specs.Png use piece, argb };` and use the
+  bare name (re-exporting from the spec module does not make `specs.piece` work).
+- **Equivalent mutants**: `z.out.len() != n` → `< n` passed the build, rightly: the output never
+  exceeds n (a proved invariant). Mutate to a non-equivalent value (`+ 1 < n`) instead.
