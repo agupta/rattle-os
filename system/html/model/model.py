@@ -385,10 +385,12 @@ class Model(HTMLParser):
                 letter = b"C" if checked else b"c"
             elif t == b"radio":
                 letter = b"R" if checked else b"r"
+            elif t == b"reset":
+                letter = b"x"
             else:
                 letter = b"s" if t == b"submit" else b"v"
         elif tag == "button":
-            letter = b"s" if t in (b"", b"submit") else b"v"
+            letter = b"s" if t in (b"", b"submit") else b"x" if t == b"reset" else b"v"
         elif tag == "select":
             letter, tail = b"o", b"%04d" % (pick % 10000)
         else:

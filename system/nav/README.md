@@ -510,6 +510,30 @@ sends the value shown (`vals_go`), so the initial text is submitted with its lin
 (as shown), and typed text is added on the same line. Tested: `tests/forms.py` (`/checks.html`'s
 note, two lines at load, " ok" typed: `note=no+sugar+ok`; as loaded `note=no+sugar`).
 
+### Reset (wave 21, forms3 step 4)
+
+html's `ResetField` (key `x`) is never sent (`kind_entry … = []`). Enter or Space on it gives
+`Choose(j)`; `form::choose` then resets its form: every block whose control is one of that form's
+(`in_form`: its number is within the form's range, by `form_at`) becomes html's block of that
+control as loaded, `(ctl_key m c, ctl_value c)` with `c` the form's field as `page_forms()` has it
+(`fresh_of`; `reset_one`, `reset_all`); blocks of other forms stay. `ChooseOk` gained the clause
+`RstOk` and its "nothing changes" clause the hypothesis `reset_key k ≡ false`. **`reset-fresh`**
+(`lemmas/Shown.antt`): if `form_at fms n` finds the form, a block `(k, v)` is a freshly loaded
+page's block (`FreshBlock fms k v`: `k = ctl_key m c`, `v = ctl_value c`, `c` the m-th control of
+`controls fms`, `m < 10000`, which is exactly html's `fields` clause (`FieldFrom`) when `fms =
+forms_of base toks`), and the block `kv` shown has the same number (`key_num kv.0 ≡ key_num k`)
+in that form, then `reset_one … kv ≡ (k, v)`: **after a reset, the form's blocks are the freshly
+loaded page's**. Lemmas `key-num-ctl` (html's key reads back as its number), `form-at-ctl` (field
+i of the form `form_at` finds is control `n - r + i` of `controls fms`), `form-at-le`,
+`choose-ok`, `rst-ok`. Mutation check: see the table. Tested: `tests.rt`
+`reset_restores_loaded_blocks` (typed, cleared, cycled, another form's block kept);
+`tests/forms.py` (`/checks.html`: changes, reset, dump `forms-h`, then the button sends the values
+as loaded).
+
+Not established: that the blocks shown keep their numbers (browse only retags a key's letter and
+nav's `choose` keeps numbers, step by step; not stated over a session), and that `page_forms()`
+are the forms of the page shown (wave 19).
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

@@ -84,7 +84,7 @@ kinds). Laid out by `layout`, a control is **one link**: its text `field_shown K
 wrapped like a link line; its target in `links` is empty. So a browser selects, draws and clicks
 controls exactly as links, in page order with them. `field_shown` by the key's first byte: `t` a
 text field `[VALUE]`, `T` one being edited `[VALUE_]` (the `_` is the caret), `p`/`P` a password
-the same with one `*` per byte, `s` a submit button `<VALUE>`, `c`/`C` a checkbox `[ ]`/`[x]`,
+the same with one `*` per byte, `s` a submit button (wave 21: also `x`, a reset button) `<VALUE>`, `c`/`C` a checkbox `[ ]`/`[x]`,
 `r`/`R` a radio button `( )`/`(o)`, `o` a select `{VALUE}`; any other key shows its value.
 
 `specs/Fields.antt`, `src/fields.rt`: `fields(d)` (each Field's key and value, in order),
@@ -98,7 +98,8 @@ read as controls, and `parse-normal`/`round_trip` keep their statements. Tested 
 every kind shown, link numbers and `field_link` across links and controls, the cells' link mark,
 print/read back, `set_field` (and out of range).
 
-Wave 21 (forms3): a chosen radio button `R` shows `(o)` (was `(*)`; the brief's form).
+Wave 21 (forms3): a reset button `x` shows `<VALUE>` like a submit button (`field_shown`;
+tested in `tests.rt`). A chosen radio button `R` shows `(o)` (was `(*)`; the brief's form).
 `put_fields(d, fs)` (`specs.put_fields`, `put_go`): the document with its i-th control replaced
 by `Field fs[i].0 fs[i].1` for each i below `length fs`, everything else kept; code = spec (loop
 invariant `fields-put_in`, hand proof `proofs/Fields.antt`). Lemma **`fields-put`**

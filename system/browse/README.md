@@ -255,6 +255,10 @@ its line feeds shown as spaces (`ctl_value`); it is typed into like any text fie
 at the end of its value: Enter submits, so a line feed cannot be typed, and the value submitted
 is the one shown, line feeds of the initial text included as spaces.
 
+Wave 21 (forms3 step 4): Enter or Space on a reset button (`x`) also gives `[Choose(j)]`; the
+shell puts back the form's initial blocks (nav's `choose`). A `button type=button` (`v`) does
+nothing; neither submits. Lemmas `toggle-loads`, `toggle-size` cover the new letter.
+
 **Restated (wave 19):** `step`'s **`back`** gained the hypothesis `specs.typing_in self.old.page
 ≡ None` (while typing into a control, `b` is typed); lemma `step-back` likewise. In the old case
 (no control being typed into, which is every page without controls and every page freshly

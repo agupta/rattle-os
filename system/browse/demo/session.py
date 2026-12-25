@@ -266,7 +266,7 @@ class Browser:
         l = key[:1]
         if l in (b"c", b"C"):
             p.set_field(j, (b"C" if l == b"c" else b"c") + key[1:], value)
-        elif l in (b"r", b"R", b"o"):
+        elif l in (b"r", b"R", b"o", b"x"):
             self.choose(j)
 
     def activate(self, j):

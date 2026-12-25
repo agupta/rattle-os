@@ -255,6 +255,14 @@ value or text, first selected, key and value; textarea text; button text and val
 `model/pages/forms.html` (a select, a textarea with text on two lines and a reference) against
 `model/model.py` (which now replays HTMLParser's events through the same `merge`).
 
+### Buttons and reset (wave 21, forms3 step 4)
+
+A `<button>` shows its own text alone (its one option, step 2). Its kind (`button_kind`): no type
+or `submit` a submit button (`s`), `reset` (new `ResetField`, letter `x`, also `input
+type=reset`), any other type (`button`) only shown (`v`). Only a submit button is ever sent
+(nav's `kind_entry`). Tested: `tests.rt` (`<button type=reset>`: kind 8), `model/pages/forms.html`
+(`input type=reset`).
+
 ### Dropped
 
 CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,

@@ -90,14 +90,15 @@ Milk: <input type="checkbox" name="milk" value="yes"></p>
 <option selected>Coffee</option><option value="w">Water</option></select></p>
 <p>Note: <textarea name="note">no
 sugar</textarea></p>
-<input type="hidden" name="k" value="2"><input type="submit" name="go" value="Order"></form>
+<input type="hidden" name="k" value="2"><button type="reset">Start again</button>
+<button name="go" value="Order">Send order</button></form>
 </body></html>
 """
 CHECKS_FORM = (b"/echo", True, [("tea", "c", b"", True), ("milk", "c", b"yes", False), ("size", "r", b"s", True),
                                 ("size", "r", b"l", False),
                                 ("drink", "o", [(b"Tea", b"t"), (b"Coffee", b"Coffee"), (b"Water", b"w")], 1),
                                 ("note", "t", b"no sugar", False),
-                                ("k", "h", b"2", False), ("go", "s", b"Order", False)])
+                                ("k", "h", b"2", False), ("", "x", b"", False), ("go", "s", b"Order", False)])
 web.PAGES["/checks.html"] = (b"200 OK", b"text/html", CHECKS_HTML, b"")
 C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"note", b"no sugar ok"), (b"k", b"2"), (b"go", b"Order")])
 C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"note", b"no sugar"), (b"k", b"2"), (b"go", b"Order")])
@@ -128,6 +129,14 @@ class Inline(web.Web):
         fields = web.model.fields_of(self.page.data)
         key = fields[j][0]
         n = int(key[1:5])
+        if key[:1] == b"x" and f[2][n][1] == "x":
+            # A reset (nav's reset_one): each block of the form as a freshly loaded page shows it.
+            fresh = {int(k[1:5]): (k, v) for k, v in web.model.fields_of(web.answer(self.page.target)[1])}
+            for i, (k, v) in enumerate(fields):
+                m = int(k[1:5])
+                if m < len(f[2]) and m in fresh:
+                    self.page.set_field(i, fresh[m][0], fresh[m][1])
+            return
         name, kind = f[2][n][0], f[2][n][1]
         if key[:1] == b"o" and kind == "o" and f[2][n][2]:
             opts = f[2][n][2]
@@ -194,10 +203,14 @@ def inline_steps():
         ("keys", ["n", "spc", "n", "ret", "n", "n", "spc", "n", "ret", "n", "ret", "spc", "o", "k"]),
         ("esc",),
         ("dump", "g"),
-        ("keys", ["n", "ret"]),
-        # As loaded, submitted by the button: tea on, size s, Coffee, the note's text.
+        ("keys", ["n", "n", "ret"]),
+        # Load again; clear tea, Water, then the reset button (a <button type=reset>): the values
+        # as loaded again; submitted by the button (a <button>, showing its own text): tea on,
+        # size s, Coffee, the note's text.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
-        ("keys", ["n", "n", "n", "n", "n", "n", "n", "ret"]),
+        ("keys", ["n", "spc", "n", "n", "n", "n", "ret", "n", "n", "ret"]),
+        ("dump", "h"),
+        ("keys", ["n", "ret"]),
     ]
 
 
@@ -246,7 +259,7 @@ def main():
     web.qemulock.hold()
     ders, chains = web.tlsrig.make_certs()
     web.disk_image(disk, [web.STORE_DOC, web.ANCHOR_TAG + ders["rroot"], web.ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefg":
+    for name in "abcdefgh":
         if os.path.exists("build/forms-%s.ppm" % name):
             os.remove("build/forms-%s.ppm" % name)
     server = web.Server()
@@ -336,9 +349,9 @@ def main():
             if not os.path.exists(path) or not web.model.compare(path, b.picture()):
                 model_ok = False
     checks = [
-        (model_ok, "the inline dumps d, e, f, g match the model, pixel for pixel"),
+        (model_ok, "the inline dumps d, e, f, g, h match the model, pixel for pixel"),
         ("web: submit POST %s/echo body %s\n" % (SITE, C1.decode()) in text, "checkboxes, radios, a select, a textarea: the states and text shown"),
-        ("web: submit POST %s/echo body %s\n" % (SITE, C2.decode()) in text, "checkboxes and radios as loaded (checked)"),
+        ("web: submit POST %s/echo body %s\n" % (SITE, C2.decode()) in text, "after a reset: the values as loaded (checked, selected, text)"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I1.decode()) in text, "Enter in the password: the values shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I2.decode()) in text, "the button: its own values and the button"),
         (server.requests == REQUESTS, "the server's requests, in order: %d" % len(REQUESTS)),
@@ -346,7 +359,7 @@ def main():
         ("web: submit POST %s/echo?drop=1 body %s\n" % (SITE, B3.decode()) in text, "the typed POST submission"),
         (len(tls.requests) == 1, "the https form page was fetched once, and its form not sent"),
         ("web: form refused" in text, "the https page's form to http: refused"),
-        (all(os.path.exists("build/forms-%s.ppm" % n) for n in "abcdefg"), "seven screen dumps"),
+        (all(os.path.exists("build/forms-%s.ppm" % n) for n in "abcdefgh"), "eight screen dumps"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
     ]
     for good, what in checks:
