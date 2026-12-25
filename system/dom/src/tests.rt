@@ -207,3 +207,67 @@ fn edit_budgets() {
     assert!(!d.set_attribute(1, b"title", b"a long value that does not fit"));
     assert!(d.nodes.len() <= 100 && d.used <= 12);
 }
+
+fn limits() -> PageLimits {
+    PageLimits {
+        script: script::Limits { steps: 1000000, heap: 1 << 20, depth: 100 },
+        max_nodes: 10000,
+        max_bytes: 1 << 20,
+        max_log: 1 << 16,
+        max_items: 100,
+        max_timers_run: 100,
+    }
+}
+
+#[test]
+#[partial]
+fn page_scripts() {
+    let (h, o) = run_page(limits(), b"<div id=d class=x>t</div><script>var d = document.getElementById('d'); d.classList.add('y'); d.setAttribute('title', 'T'); console.log(d.className, d.getAttribute('title'), d.classList.contains('x')); d.textContent = 'u'; var s = document.createElement('span'); s.appendChild(document.createTextNode('v')); d.parentNode.insertBefore(s, d); console.log(document.querySelectorAll('span, div').length, d.children.length);</script>");
+    assert!(o.ran == 1 && o.errors.len() == 0 && !o.exhausted);
+    assert!(h.log.as_slice() == b"x y T true\n2 0\n");
+    assert!(serialize_full(&h.dom).as_slice() == b"<span>v</span><div id=\"d\" class=\"x y\" title=\"T\">u</div><script></script>");
+}
+
+#[test]
+#[partial]
+fn page_events_and_errors() {
+    let page = b"<ul id=u><li id=a>a</li></ul><script>var log = []; document.getElementById('u').addEventListener('click', function (e) { console.log('ul', e.target.id); }); document.getElementById('a').addEventListener('click', function (e) { console.log('li', e.type); e.preventDefault(); });</script><script>nope(</script><script>undefinedName</script><script>setTimeout(function () { console.log('t2'); }, 20); setTimeout(function () { console.log('t1'); }, 10);</script>";
+    let lim = limits();
+    let dom = crate::build::parse(page, lim.max_nodes, lim.max_bytes);
+    let mut e = match engine_for(lim.script, DomHost::new(dom, lim.max_log, lim.max_items)) {
+        Some(e) => e,
+        None => panic!("no engine"),
+    };
+    let scripts = scripts_of(page);
+    assert!(scripts.len() == 4);
+    let mut errs = Vec::new();
+    for s in scripts.as_slice() {
+        let _ = e.run_more(s.text.as_slice());
+    }
+    let a = e.st.host.dom.get_element_by_id(b"a").unwrap();
+    let (prevented, out) = dispatch(&mut e, a, b"click", &mut errs);
+    assert!(prevented && !out);
+    assert!(!run_timers(&mut e, 10, &mut errs));
+    assert!(e.st.host.log.as_slice() == b"li click\nul a\nt1\nt2\n");
+    // Syntax errors and throws are reported, later scripts still run.
+    let (h, o) = run_page(limits(), page);
+    assert!(o.ran == 4 && o.errors.len() == 2 && !o.exhausted);
+    assert!(h.log.as_slice() == b"t1\nt2\n");
+}
+
+#[test]
+#[partial]
+fn page_budgets() {
+    // An endless loop runs out of steps; the scripts after it do not run.
+    let (h, o) = run_page(limits(), b"<p>x</p><script>while (true) {}</script><script>console.log('after')</script>");
+    assert!(o.exhausted && o.ran == 1 && h.log.len() == 0);
+    // Making nodes past the node budget fails without breaking the tree.
+    let mut lim = limits();
+    lim.max_nodes = 5;
+    let (h, o) = run_page(lim, b"<p>x</p><script>for (var i = 0; i < 100; i++) { var e = document.createElement('i'); if (e) document.body.appendChild(e); }</script>");
+    assert!(h.dom.nodes.len() <= 5);
+    assert!(o.ran == 1);
+    // External scripts are listed, not run.
+    let (_, o) = run_page(limits(), b"<script src='a.js'></script><SCRIPT SRC=b.js></SCRIPT>");
+    assert!(o.external.len() == 2 && o.ran == 0);
+}

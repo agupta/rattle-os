@@ -1,0 +1,642 @@
+//! The binding to `script`: `DomHost`, a `script::Host` whose host objects are the document's
+//! nodes (`specs/Host.antt`; README: "Binding to scripts").
+
+use crate::*;
+use crate::attrs::eq;
+use crate::names::copy;
+use crate::edit::{lower, set_attr, drop_attr, class_add_value, class_remove_value};
+use script::{Host, Reply, Value, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD};
+
+/// The value of node n (`specs.hnode`).
+pub fn hnode(n: usize) -> Value
+    ensures { result ≡ specs.hnode n }
+{
+    Value::VHost(HOST_OBJ.saturating_add(n))
+}
+
+fn rnode(o: Option<usize>) -> Reply
+    ensures { result ≡ specs.rnode o }
+{
+    match o {
+        Some(n) => Reply::RVal(hnode(n)),
+        None => Reply::RVal(Value::VNull),
+    }
+}
+
+fn rlist(l: &[usize]) -> Reply
+    ensures { result ≡ specs.rlist l.now }
+{
+    let mut out = Vec::new();
+    for &n in l {
+        out.push(hnode(n));
+    }
+    Reply::RArr(out)
+}
+
+fn ropt(o: Option<Vec<u8>>) -> Reply
+    ensures { result ≡ specs.ropt o }
+{
+    match o {
+        Some(v) => Reply::RStr(v),
+        None => Reply::RVal(Value::VNull),
+    }
+}
+
+fn is_some(o: &Option<Vec<u8>>) -> bool
+    ensures { result ≡ specs.is_some o.now }
+{
+    match o {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn argn(args: &[Value], i: usize) -> Value
+    ensures { result ≡ specs.argn args.now i }
+{
+    if i < args.len() { args[i] } else { Value::VUndef }
+}
+
+/// The node a value is the object of (`specs.node_of`).
+pub fn node_of(v: Value) -> Option<usize>
+    ensures { result ≡ specs.node_of v }
+{
+    match v {
+        Value::VHost(x) => {
+            if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE { Some(x - HOST_OBJ) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn ref_of(v: Value) -> Option<usize>
+    ensures { result ≡ specs.ref_of v }
+{
+    match v {
+        Value::VUndef => None,
+        Value::VNull => None,
+        _ => node_of(v),
+    }
+}
+
+fn truthy_v(v: Value, strs: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.truthy_v v strs.now }
+{
+    match v {
+        Value::VUndef => false,
+        Value::VNull => false,
+        Value::VBool(b) => b,
+        Value::VNum(b) => b != 0 && b != 9223372036854775808,
+        Value::VStr(s) => s < strs.len() && strs[s].len() != 0,
+        _ => true,
+    }
+}
+
+fn upper(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.upper t.now }
+{
+    let mut out = Vec::new();
+    for &b in t {
+        out.push(if b >= 97 && b <= 122 { b - 32 } else { b });
+    }
+    out
+}
+
+fn text(v: Value, strs: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ specs.text_of v strs.now }
+{
+    script::text_of(v, strs)
+}
+
+fn delay_key(v: Value) -> usize
+    ensures { result ≡ specs.delay_key v }
+{
+    match v {
+        Value::VNum(b) => if b < 9223372036854775808 { b as usize } else { 0 },
+        _ => 0,
+    }
+}
+
+impl Dom {
+    /// The first element of tag t among the nodes (`specs.first_tag`).
+    pub fn first_tag(&self, t: &[u8], l: &[usize]) -> Option<usize>
+        ensures { result ≡ specs.first_tag self.now.nodes t.now l.now }
+    {
+        for &n in l {
+            if self.is_el(n) {
+                let g = self.tag_name(n);
+                if eq(g.as_slice(), t) {
+                    return Some(n);
+                }
+            }
+        }
+        None
+    }
+
+    /// `document.body` (`specs.body_of`).
+    pub fn body(&self) -> usize
+        ensures { result ≡ specs.body_of self.now }
+    {
+        let all = self.below(0);
+        match self.first_tag(b"body", all.as_slice()) {
+            Some(n) => n,
+            None => 0,
+        }
+    }
+
+    /// `document.title` (`specs.title_of`).
+    pub fn title(&self) -> Vec<u8>
+        ensures { result ≡ specs.title_of self.now }
+    {
+        let all = self.below(0);
+        match self.first_tag(b"title", all.as_slice()) {
+            Some(t) => self.text_content(t),
+            None => Vec::new(),
+        }
+    }
+
+    /// An element's data replaced (`specs.edit_s`).
+    pub fn edit(&mut self, n: usize, d: Data) -> bool
+        ensures { (self.new, result) ≡ specs.edit_s self.old n d }
+    {
+        if !self.is_el(n) {
+            return false;
+        }
+        self.replace(n, d)
+    }
+
+    /// Node n's data with its attributes changed (`specs.with_attrs`).
+    fn with_new_attrs(&self, n: usize, a: Vec<Attr>) -> Data
+        ensures { result ≡ specs.with_attrs (specs.data_at self.now.nodes n) a }
+    {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DEl(t, _) => Data::DEl(copy(t.as_slice()), a),
+                Data::DText(t) => Data::DText(copy(t.as_slice())),
+                Data::DComment(t) => Data::DComment(copy(t.as_slice())),
+                Data::DDoc => Data::DDoc,
+            }
+        } else {
+            Data::DDoc
+        }
+    }
+
+    fn attrs_now(&self, n: usize) -> &[Attr]
+        ensures { result.now ≡ specs.attrs_of (specs.data_at self.now.nodes n) }
+    {
+        if n < self.nodes.len() {
+            match &self.nodes[n] {
+                Data::DEl(_, a) => a.as_slice(),
+                _ => &[],
+            }
+        } else {
+            &[]
+        }
+    }
+
+    /// `specs.set_attr_d`.
+    pub fn set_attr_d(&self, n: usize, name: &[u8], v: &[u8]) -> Data
+        ensures { result ≡ specs.set_attr_d self.now.nodes n name.now v.now }
+    {
+        self.with_new_attrs(n, set_attr(name, v, self.attrs_now(n)))
+    }
+
+    /// `specs.drop_attr_d`.
+    pub fn drop_attr_d(&self, n: usize, name: &[u8]) -> Data
+        ensures { result ≡ specs.drop_attr_d self.now.nodes n name.now }
+    {
+        self.with_new_attrs(n, drop_attr(name, self.attrs_now(n)))
+    }
+
+    /// `specs.class_add_d`.
+    pub fn class_add_d(&self, n: usize, c: &[u8]) -> Data
+        ensures { result ≡ specs.class_add_d self.now.nodes n c.now }
+    {
+        let ws = self.classes(n);
+        let v = class_add_value(ws.as_slice(), c);
+        self.set_attr_d(n, b"class", v.as_slice())
+    }
+
+    /// `specs.class_remove_d`.
+    pub fn class_remove_d(&self, n: usize, c: &[u8]) -> Data
+        ensures { result ≡ specs.class_remove_d self.now.nodes n c.now }
+    {
+        let ws = self.classes(n);
+        let v = class_remove_value(ws.as_slice(), c);
+        self.set_attr_d(n, b"class", v.as_slice())
+    }
+}
+
+impl DomHost {
+    /// A host for a document, with budgets for the log's bytes and for listeners and timers.
+    pub fn new(dom: Dom, max_log: usize, max_items: usize) -> DomHost {
+        DomHost {
+            dom,
+            log: Vec::new(),
+            listeners: Vec::new(),
+            timers: Vec::new(),
+            ev: Ev { target: 0, typ: Vec::new(), prevented: false, stopped: false },
+            max_log,
+            max_items,
+        }
+    }
+
+    /// A line in the log, if it fits (`specs.put_log`).
+    pub fn put_log(&mut self, line: &[u8])
+        ensures { self.new ≡ specs.put_log self.old line.now }
+    {
+        if self.log.len() <= self.max_log && line.len() <= self.max_log - self.log.len() {
+            self.log.extend_from_slice(line);
+        }
+    }
+
+    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value)
+        ensures { self.new ≡ specs.listen self.old x t f }
+    {
+        if self.listeners.len() < self.max_items {
+            self.listeners.push(Listener { target: x, typ: t, f });
+        }
+    }
+
+    fn add_timer(&mut self, f: Value, t: Value) -> Reply
+        ensures { (self.new, result) ≡ specs.add_timer self.old f t }
+    {
+        if self.timers.len() < self.max_items {
+            let id = self.timers.len() + 1;
+            self.timers.push(Timer { id, delay: delay_key(t), f, live: true });
+        }
+        Reply::RVal(Value::VNum(0))
+    }
+
+    fn node_get(&self, n: usize, k: &[u8]) -> Reply
+        ensures { result ≡ specs.node_get self.now.dom n k.now }
+    {
+        let d = &self.dom;
+        if eq(k, b"tagName") || eq(k, b"nodeName") {
+            return Reply::RStr(upper(d.tag_name(n).as_slice()));
+        }
+        if eq(k, b"id") {
+            return Reply::RStr(crate::attrs::or_empty(d.get_attribute(n, b"id")));
+        }
+        if eq(k, b"className") {
+            return Reply::RStr(crate::attrs::or_empty(d.get_attribute(n, b"class")));
+        }
+        if eq(k, b"textContent") {
+            return Reply::RStr(d.text_content(n));
+        }
+        if eq(k, b"parentNode") {
+            return rnode(d.parent(n));
+        }
+        if eq(k, b"children") {
+            let c = d.children(n);
+            return rlist(c.as_slice());
+        }
+        if eq(k, b"childNodes") {
+            return rlist(d.shape.kids_of(n));
+        }
+        if eq(k, b"firstChild") {
+            let ks = d.shape.kids_of(n);
+            return rnode(if ks.len() > 0 { Some(ks[0]) } else { None });
+        }
+        if eq(k, b"value") {
+            return Reply::RStr(crate::attrs::or_empty(d.get_attribute(n, b"value")));
+        }
+        if eq(k, b"checked") {
+            let a = d.get_attribute(n, b"checked");
+            return Reply::RBool(is_some(&a));
+        }
+        if eq(k, b"classList") {
+            return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(CL_BASE).saturating_add(n)));
+        }
+        if eq(k, b"body") {
+            return rnode(Some(d.body()));
+        }
+        if eq(k, b"title") {
+            return Reply::RStr(d.title());
+        }
+        Reply::RUndef
+    }
+
+    fn ev_get(&self, k: &[u8]) -> Reply
+        ensures { result ≡ specs.ev_get self.now.ev k.now }
+    {
+        if eq(k, b"type") {
+            return Reply::RStr(copy(self.ev.typ.as_slice()));
+        }
+        if eq(k, b"target") {
+            return Reply::RVal(Value::VHost(self.ev.target));
+        }
+        if eq(k, b"defaultPrevented") {
+            return Reply::RBool(self.ev.prevented);
+        }
+        Reply::RUndef
+    }
+
+    fn get(&self, o: Value, k: &[u8]) -> Reply
+        ensures { result ≡ specs.h_get self.now o k.now }
+    {
+        let x = match o {
+            Value::VHost(x) => x,
+            _ => return Reply::RUndef,
+        };
+        if x < HOST_OBJ {
+            return Reply::RUndef;
+        }
+        let y = x - HOST_OBJ;
+        if y < CL_BASE {
+            return self.node_get(y, k);
+        }
+        if y == W_REL {
+            return if eq(k, b"document") { rnode(Some(0)) } else { Reply::RUndef };
+        }
+        if y == E_REL {
+            return self.ev_get(k);
+        }
+        Reply::RUndef
+    }
+
+    fn set_text(&mut self, n: usize, t: &[u8])
+        ensures { self.new ≡ specs.with_dom self.old (specs.set_text_s self.old.dom n t.now) }
+    {
+        self.dom.set_text_content(n, t);
+    }
+
+    fn edit(&mut self, n: usize, d: Data)
+        ensures { self.new ≡ specs.with_dom self.old (specs.edit_s self.old.dom n d) }
+    {
+        self.dom.edit(n, d);
+    }
+
+    fn node_set(&mut self, n: usize, k: &[u8], v: Value, strs: &[Vec<u8>])
+        ensures { self.new ≡ specs.node_set self.old n k.now v strs.now }
+    {
+        if eq(k, b"textContent") {
+            let t = text(v, strs);
+            self.set_text(n, t.as_slice());
+            return;
+        }
+        if eq(k, b"id") {
+            let t = text(v, strs);
+            let d = self.dom.set_attr_d(n, b"id", t.as_slice());
+            self.edit(n, d);
+            return;
+        }
+        if eq(k, b"className") {
+            let t = text(v, strs);
+            let d = self.dom.set_attr_d(n, b"class", t.as_slice());
+            self.edit(n, d);
+            return;
+        }
+        if eq(k, b"value") {
+            let t = text(v, strs);
+            let d = self.dom.set_attr_d(n, b"value", t.as_slice());
+            self.edit(n, d);
+            return;
+        }
+        if eq(k, b"checked") {
+            let d = if truthy_v(v, strs) {
+                self.dom.set_attr_d(n, b"checked", b"")
+            } else {
+                self.dom.drop_attr_d(n, b"checked")
+            };
+            self.edit(n, d);
+            return;
+        }
+        if eq(k, b"title") {
+            let all = self.dom.below(0);
+            match self.dom.first_tag(b"title", all.as_slice()) {
+                Some(t) => {
+                    let s = text(v, strs);
+                    self.set_text(t, s.as_slice());
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn set(&mut self, o: Value, k: &[u8], v: Value, strs: &[Vec<u8>])
+        ensures { self.new ≡ specs.h_set self.old o k.now v strs.now }
+    {
+        match o {
+            Value::VHost(x) => {
+                if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
+                    self.node_set(x - HOST_OBJ, k, v, strs);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn add(&mut self, d: Data) -> Reply
+        ensures { (self.new, result) ≡ specs.add_reply self.old (specs.add_s self.old.dom d) }
+    {
+        let r = self.dom.add_node(d);
+        rnode(r)
+    }
+
+    fn moved(&mut self, c: Value, p: usize, k: usize, r: Option<usize>, remove: bool) -> Reply
+        ensures {
+            (self.new, result) ≡ specs.moved_reply self.old c
+                (cond remove (specs.remove_s self.old.dom p k) (specs.insert_s self.old.dom p k r))
+        }
+    {
+        let ok = if remove { self.dom.remove_child(p, k) } else { self.dom.insert_before(p, k, r) };
+        if ok { Reply::RVal(c) } else { Reply::RThrow(copy(b"HierarchyRequestError")) }
+    }
+
+    fn node_method(&mut self, x: usize, n: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.node_method self.old x n m.now args.now strs.now }
+    {
+        let a0 = argn(args, 0);
+        if eq(m, b"getElementById") {
+            let t = text(a0, strs);
+            return rnode(self.dom.get_element_by_id(t.as_slice()));
+        }
+        if eq(m, b"querySelector") {
+            let t = text(a0, strs);
+            return rnode(self.dom.query_selector(n, t.as_slice()));
+        }
+        if eq(m, b"querySelectorAll") {
+            let t = text(a0, strs);
+            let l = self.dom.query_selector_all(n, t.as_slice());
+            return rlist(l.as_slice());
+        }
+        if eq(m, b"createElement") {
+            let t = text(a0, strs);
+            return self.add(Data::DEl(lower(t.as_slice()), Vec::new()));
+        }
+        if eq(m, b"createTextNode") {
+            return self.add(Data::DText(text(a0, strs)));
+        }
+        if eq(m, b"getAttribute") {
+            let t = text(a0, strs);
+            return ropt(self.dom.get_attribute(n, t.as_slice()));
+        }
+        if eq(m, b"setAttribute") {
+            let t = text(a0, strs);
+            let v = text(argn(args, 1), strs);
+            let d = self.dom.set_attr_d(n, t.as_slice(), v.as_slice());
+            self.edit(n, d);
+            return Reply::RUndef;
+        }
+        if eq(m, b"removeAttribute") {
+            let t = text(a0, strs);
+            let d = self.dom.drop_attr_d(n, t.as_slice());
+            self.edit(n, d);
+            return Reply::RUndef;
+        }
+        if eq(m, b"hasAttribute") {
+            let t = text(a0, strs);
+            let a = self.dom.get_attribute(n, t.as_slice());
+            return Reply::RBool(is_some(&a));
+        }
+        if eq(m, b"appendChild") {
+            return match node_of(a0) {
+                Some(c) => self.moved(a0, n, c, None, false),
+                None => Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+        }
+        if eq(m, b"insertBefore") {
+            return match node_of(a0) {
+                Some(c) => self.moved(a0, n, c, ref_of(argn(args, 1)), false),
+                None => Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+        }
+        if eq(m, b"removeChild") {
+            return match node_of(a0) {
+                Some(c) => self.moved(a0, n, c, None, true),
+                None => Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+        }
+        if eq(m, b"addEventListener") {
+            let t = text(a0, strs);
+            self.listen(x, t, argn(args, 1));
+            return Reply::RUndef;
+        }
+        Reply::RUndef
+    }
+
+    fn class_method(&mut self, n: usize, m: &[u8], c: &[u8]) -> Reply
+        ensures { (self.new, result) ≡ specs.class_method self.old n m.now c.now }
+    {
+        if eq(m, b"add") {
+            let d = self.dom.class_add_d(n, c);
+            self.edit(n, d);
+            return Reply::RUndef;
+        }
+        if eq(m, b"remove") {
+            let d = self.dom.class_remove_d(n, c);
+            self.edit(n, d);
+            return Reply::RUndef;
+        }
+        if eq(m, b"contains") {
+            return Reply::RBool(self.dom.has_class(n, c));
+        }
+        if eq(m, b"toggle") {
+            if self.dom.has_class(n, c) {
+                let d = self.dom.class_remove_d(n, c);
+                self.edit(n, d);
+                return Reply::RBool(false);
+            }
+            let d = self.dom.class_add_d(n, c);
+            self.edit(n, d);
+            return Reply::RBool(true);
+        }
+        Reply::RUndef
+    }
+
+    fn ev_method(&mut self, m: &[u8])
+        ensures { self.new ≡ specs.ev_method self.old m.now }
+    {
+        if eq(m, b"preventDefault") {
+            self.ev.prevented = true;
+            return;
+        }
+        if eq(m, b"stopPropagation") {
+            self.ev.stopped = true;
+        }
+    }
+
+    fn method(&mut self, o: Value, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.h_method self.old o m.now args.now strs.now }
+    {
+        let x = match o {
+            Value::VHost(x) => x,
+            _ => return Reply::RUndef,
+        };
+        if x < HOST_OBJ {
+            return Reply::RUndef;
+        }
+        let y = x - HOST_OBJ;
+        if y < CL_BASE {
+            return self.node_method(x, y, m, args, strs);
+        }
+        if y < W_REL {
+            let c = text(argn(args, 0), strs);
+            return self.class_method(y - CL_BASE, m, c.as_slice());
+        }
+        if y == W_REL {
+            if eq(m, b"addEventListener") {
+                let t = text(argn(args, 0), strs);
+                self.listen(x, t, argn(args, 1));
+            }
+            return Reply::RUndef;
+        }
+        if y == E_REL {
+            self.ev_method(m);
+        }
+        Reply::RUndef
+    }
+}
+
+impl Host for DomHost {
+    fn call(&mut self, id: usize, args: &[Value], strs: &[Vec<u8>]) -> Reply {
+        if id == ID_LOG {
+            let line = script_log_line(args, strs);
+            self.put_log(line.as_slice());
+            return Reply::RUndef;
+        }
+        if id == ID_ALERT {
+            let mut line = copy(b"alert: ");
+            line.extend_from_slice(text(argn(args, 0), strs).as_slice());
+            line.push(10);
+            self.put_log(line.as_slice());
+            return Reply::RUndef;
+        }
+        if id == ID_TIMEOUT {
+            return self.add_timer(argn(args, 0), argn(args, 1));
+        }
+        if id == HOST_GET {
+            let k = text(argn(args, 1), strs);
+            return self.get(argn(args, 0), k.as_slice());
+        }
+        if id == HOST_SET {
+            let k = text(argn(args, 1), strs);
+            self.set(argn(args, 0), k.as_slice(), argn(args, 2), strs);
+            return Reply::RUndef;
+        }
+        if id == HOST_METHOD {
+            let m = text(argn(args, 1), strs);
+            let rest = if args.len() >= 2 { args.split_at(2).1 } else { &[] };
+            return self.method(argn(args, 0), m.as_slice(), rest, strs);
+        }
+        Reply::RUndef
+    }
+}
+
+/// The line `console.log` writes (script's `specs.log_line`).
+fn script_log_line(args: &[Value], strs: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ specs.log_line args.now strs.now }
+{
+    let mut out = Vec::new();
+    let mut first = true;
+    for &v in args {
+        if !first {
+            out.push(32);
+        }
+        out.extend_from_slice(text(v, strs).as_slice());
+        first = false;
+    }
+    out.push(10);
+    out
+}

@@ -19,7 +19,7 @@ from native.List use get_elem?, get_or, set
 from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VNum,
     VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
-    Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION,
+    Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
     A_UNDEFINED, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
     A_ERROR, A_TYPEERROR, A_RANGEERROR, A_SYNTAXERROR, A_OBJECT, A_ARRAY,
     KW_TYPEOF, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_TILDE, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
@@ -236,16 +236,64 @@ abbrev pub normal_then : {H : Type 0} → St H × Done → (St H → Value → S
 normal_then (st, DNormal v) k = k st v
 normal_then r _ = r
 
-abbrev pub bump : {H : Type 0} → ℕ → St H → Place → ℕ → Bool → Value → St H × Done
-bump d st pl op pre n =
+-- The host's contract (`Host::answer`).
+abbrev pub Answer : Type 0 → Type 0
+Answer H = H → ℕ → List Value → List (List ℕ) → H × Reply
+
+-- The host's reply to a call of its function k: its contract `ans` gives the host's new state and
+-- the reply, from the host's state, the arguments and the strings of the heap.
+abbrev pub reply_done : {H : Type 0} → St H → Reply → St H × Done
+reply_done st Reply.RUndef = (st, DNormal VUndef)
+reply_done st (Reply.RBool b) = (st, DNormal (VBool b))
+reply_done st (Reply.RInt n) = (st, DNormal (VNum (from_int n)))
+reply_done st (Reply.RNum x) = (st, DNormal (VNum x.bits))
+reply_done st (Reply.RStr b) = string st b
+reply_done st (Reply.RThrow b) = alloc_then (new_str st b) (λ st1 m. throw_error st1 A_ERROR m)
+reply_done st (Reply.RVal v) = (st, DNormal v)
+reply_done st (Reply.RArr vs) = alloc_then (alloc st (CArr vs)) (λ st1 c. (st1, DNormal (VRef c)))
+
+abbrev pub host_reply : {H : Type 0} → St H → H × Reply → St H × Done
+host_reply st (h, r) = reply_done (record st { host = h }) r
+
+abbrev pub host_call : {H : Type 0} → Answer H → St H → ℕ → List Value → St H × Done
+host_call ans st k args = host_reply st (ans st.host k args st.strs)
+
+
+-- Host objects (`VHost(k)` with k at least `HOST_OBJ`, for example a document's nodes): reading a
+-- property calls host function `HOST_GET` with the object and the key, writing one calls
+-- `HOST_SET` with the object, the key and the value (the assignment's value is the value
+-- written, unless the host throws), and a method call `o.k(…)` calls `HOST_METHOD` with the
+-- object, the name and the arguments.
+abbrev pub is_hobj : Value → Bool
+is_hobj (VHost k) = leb HOST_OBJ k
+is_hobj _ = false
+
+abbrev pub key_get : {H : Type 0} → Answer H → ℕ → St H → Value → Value → St H × Done
+key_get ans d st o k = cond (is_hobj o) (host_call ans st HOST_GET (o ∷ k ∷ [])) (get_key d st o k)
+
+abbrev pub key_put : {H : Type 0} → Answer H → ℕ → St H → Value → Value → Value → St H × Done
+key_put ans d st o k v =
+    cond (is_hobj o) (normal_then (host_call ans st HOST_SET (o ∷ k ∷ v ∷ [])) (λ st1 _. (st1, DNormal v)))
+        (put_key d st o k v)
+
+abbrev pub get_at : {H : Type 0} → Answer H → ℕ → St H → Place → St H × Done
+get_at ans d st (PVar c i) = get_place d st (PVar c i)
+get_at ans d st (PKey o k) = key_get ans d st o k
+
+abbrev pub put_at : {H : Type 0} → Answer H → ℕ → St H → Place → Value → St H × Done
+put_at ans d st (PVar c i) v = put_place d st (PVar c i) v
+put_at ans d st (PKey o k) v = key_put ans d st o k v
+
+abbrev pub bump : {H : Type 0} → Answer H → ℕ → St H → Place → ℕ → Bool → Value → St H × Done
+bump ans d st pl op pre n =
     normal_then (arith st (step_op op) n (VNum num_one)) (λ st1 new.
-    normal_then (put_place d st1 pl new) (λ st2 _. (st2, DNormal (cond pre new n))))
+    normal_then (put_at ans d st1 pl new) (λ st2 _. (st2, DNormal (cond pre new n))))
 
 abbrev pub update : {H : Type 0} → Lv H → St H → ℕ → ℕ → Bool → ℕ → Sem H Done
 update L st env op pre t =
     with_ok (place L st env t) (λ st1 pl.
-    then (Some (get_place L.d st1 pl)) (λ st2 old.
-    then (to_number L.d st2 old) (λ st3 n. Some (bump L.d st3 pl op pre n))))
+    then (Some (get_at L.ans L.d st1 pl)) (λ st2 old.
+    then (to_number L.d st2 old) (λ st3 n. Some (bump L.ans L.d st3 pl op pre n))))
 
 -- A binary operator: both operands left to right, then `in` or the operator (specs/Ops.antt).
 abbrev pub binary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
@@ -277,10 +325,10 @@ abbrev pub assign : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → �
 assign L st env op t x =
     with_ok (place L st env t) (λ st1 pl.
     cond (eqb op P_ASSIGN)
-        (then (L.expr st1 env x) (λ st2 v. Some (put_place L.d st2 pl v)))
-        (then (Some (get_place L.d st1 pl)) (λ st2 old.
+        (then (L.expr st1 env x) (λ st2 v. Some (put_at L.ans L.d st2 pl v)))
+        (then (Some (get_at L.ans L.d st1 pl)) (λ st2 old.
          then (L.expr st2 env x) (λ st3 v.
-         then (binop L.d st3 (op_of op) old v) (λ st4 r. Some (put_place L.d st4 pl r))))))
+         then (binop L.d st3 (op_of op) old v) (λ st4 r. Some (put_at L.ans L.d st4 pl r))))))
 
 -- An error object `{ name, message }` (not thrown), the message the text of the first argument
 -- (empty if it is missing or undefined).
@@ -573,10 +621,6 @@ for_of L st env k name it b =
     then (L.expr st env it) (λ st1 iv.
     cond (iterable st1 iv) (for_of_rounds L st1 env k name iv b) (Some (type_error st1 A_M_UNSUPPORTED)))
 
--- The host's contract (`Host::answer`).
-abbrev pub Answer : Type 0 → Type 0
-Answer H = H → ℕ → List Value → List (List ℕ) → H × Reply
-
 -- ---- Calls
 
 abbrev pub is_none : Option ℕ → Bool
@@ -605,22 +649,6 @@ is_method _ _ _ = false
 -- The built-in methods (`specs/Builtins.antt`, which leaves some UNSPECIFIED).
 abbrev pub call_method : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
 call_method L st this k args = method L.d st this k args
-
--- The host's reply to a call of its function k: its contract `ans` gives the host's new state and
--- the reply, from the host's state, the arguments and the strings of the heap.
-abbrev pub reply_done : {H : Type 0} → St H → Reply → St H × Done
-reply_done st Reply.RUndef = (st, DNormal VUndef)
-reply_done st (Reply.RBool b) = (st, DNormal (VBool b))
-reply_done st (Reply.RInt n) = (st, DNormal (VNum (from_int n)))
-reply_done st (Reply.RNum x) = (st, DNormal (VNum x.bits))
-reply_done st (Reply.RStr b) = string st b
-reply_done st (Reply.RThrow b) = alloc_then (new_str st b) (λ st1 m. throw_error st1 A_ERROR m)
-
-abbrev pub host_reply : {H : Type 0} → St H → H × Reply → St H × Done
-host_reply st (h, r) = reply_done (record st { host = h }) r
-
-abbrev pub host_call : {H : Type 0} → Answer H → St H → ℕ → List Value → St H × Done
-host_call ans st k args = host_reply st (ans st.host k args st.strs)
 
 abbrev pub ident_name : Node → ℕ
 ident_name (Node.Ident a) = a
@@ -698,8 +726,9 @@ abbrev pub call_member : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ 
 call_member L st env o k s n =
     then (L.expr st env o) (λ st1 this.
     with_ok (ev_list L st1 env s n) (λ st2 args.
-    cond (is_method st2 this k) (call_method L st2 this k args)
-        (then (Some (get_key L.d st2 this (VStr k))) (λ st3 f. invoke L st3 f args))))
+    cond (is_hobj this) (Some (host_call L.ans st2 HOST_METHOD (this ∷ VStr k ∷ args)))
+    (cond (is_method st2 this k) (call_method L st2 this k args)
+        (then (Some (get_key L.d st2 this (VStr k))) (λ st3 f. invoke L st3 f args)))))
 
 abbrev pub call_plain : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 call_plain L st env c s n =
@@ -743,9 +772,9 @@ expr_node L st env _ (Node.Cond c a b) =
     then (L.expr st env c) (λ st1 cv. cond (truthy st1 cv) (L.expr st1 env a) (L.expr st1 env b))
 expr_node L st env _ (Node.Assign op t x) = assign L st env op t x
 expr_node L st env _ (Node.Comma a b) = then (L.expr st env a) (λ st1 _. L.expr st1 env b)
-expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. Some (get_key L.d st1 ov (VStr k)))
+expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. Some (key_get L.ans L.d st1 ov (VStr k)))
 expr_node L st env _ (Node.Index o i) =
-    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. Some (get_key L.d st2 ov iv)))
+    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. Some (key_get L.ans L.d st2 ov iv)))
 expr_node L st env _ (Node.Call c s n) = call L st env c s n
 expr_node L st env _ (Node.New c s n) = new_expr L st env c s n
 expr_node _ st _ _ _ = Some (st, DNormal VUndef)

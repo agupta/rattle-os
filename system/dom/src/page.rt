@@ -1,0 +1,389 @@
+//! Running a page: its tree, its inline scripts in order, `DOMContentLoaded` and `load`, events
+//! and timers (README: "Running a page").
+
+use crate::*;
+use crate::names::copy;
+use script::{Engine, Limits, Outcome, Value, HOST_OBJ};
+
+/// The budgets of a page: the script engine's (shared by every script, listener and timer of the
+/// page), the tree's, the log's bytes, listeners and timers (each), and timer rounds.
+#[derive(Clone, Copy)]
+pub struct PageLimits {
+    pub script: Limits,
+    pub max_nodes: usize,
+    pub max_bytes: usize,
+    pub max_log: usize,
+    pub max_items: usize,
+    pub max_timers_run: usize,
+}
+
+/// How a page's scripts went: how many inline scripts ran, the `src` of each external script
+/// (not run), a line for each script, listener or timer that threw or did not parse, and whether
+/// a budget of the engine ran out (then nothing ran after it).
+#[derive(Drop)]
+pub struct PageOutcome {
+    pub ran: usize,
+    pub external: Vec<Vec<u8>>,
+    pub errors: Vec<Vec<u8>>,
+    pub exhausted: bool,
+}
+
+/// A script of a page: its text (inline) or its `src` (external).
+#[derive(Drop)]
+pub struct PageScript {
+    pub inline: bool,
+    pub text: Vec<u8>,
+}
+
+fn lower_at(b: &[u8], i: usize) -> u8 {
+    if i < b.len() {
+        let c = b[i];
+        if c >= 65 && c <= 90 { c + 32 } else { c }
+    } else {
+        0
+    }
+}
+
+/// Whether b at i starts with the lower-case word w (ASCII letters compared without case).
+fn starts_ci(b: &[u8], i: usize, w: &[u8]) -> bool {
+    let mut j = 0;
+    while j < w.len() {
+        if lower_at(b, i.saturating_add(j)) != w[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn is_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 12 || c == 13
+}
+
+/// The first index at or after i where b holds `w` (lower case, compared without case), or b's
+/// length.
+fn find_ci(b: &[u8], i: usize, w: &[u8]) -> usize
+    ensures { (leb i result || eqb result (length b.now)) ≡ true }
+{
+    let mut k = i;
+    while k < b.len() {
+        if starts_ci(b, k, w) {
+            return k;
+        }
+        k += 1;
+    }
+    b.len()
+}
+
+/// The value of attribute `src` in a start tag's text, if it has one.
+fn src_of(tag: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 7;
+    while i < tag.len() {
+        let before = if i > 0 { tag[i - 1] } else { 32 };
+        if is_space(before) && starts_ci(tag, i, b"src") {
+            let mut j = i + 3;
+            while j < tag.len() && is_space(tag[j]) {
+                j += 1;
+            }
+            if j < tag.len() && tag[j] == 61 {
+                j += 1;
+                while j < tag.len() && is_space(tag[j]) {
+                    j += 1;
+                }
+                let q = if j < tag.len() { tag[j] } else { 0 };
+                let mut v = Vec::new();
+                if q == 34 || q == 39 {
+                    j += 1;
+                    while j < tag.len() && tag[j] != q {
+                        v.push(tag[j]);
+                        j += 1;
+                    }
+                } else {
+                    while j < tag.len() && !is_space(tag[j]) && tag[j] != 62 {
+                        v.push(tag[j]);
+                        j += 1;
+                    }
+                }
+                return Some(v);
+            }
+            if j >= tag.len() || is_space(tag[j]) || tag[j] == 62 || tag[j] == 47 {
+                return Some(Vec::new());
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// A page's scripts in order: each `<script>` start tag (outside comments and `style`), its
+/// text up to the next `</script`. This copies the html lexer's rule for where a script's text
+/// ends (README: "Running a page").
+pub fn scripts_of(page: &[u8]) -> Vec<PageScript> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < page.len() {
+        if page[i] != 60 {
+            i += 1;
+            continue;
+        }
+        if starts_ci(page, i, b"<!--") {
+            let e = find_ci(page, i.saturating_add(4), b"-->");
+            i = e.saturating_add(3);
+            continue;
+        }
+        if starts_ci(page, i, b"<style") {
+            let e = find_ci(page, i.saturating_add(6), b"</style");
+            i = e.saturating_add(7);
+            continue;
+        }
+        let after = lower_at(page, i.saturating_add(7));
+        if starts_ci(page, i, b"<script") && (is_space(after) || after == 62 || after == 47) {
+            let close = find_ci(page, i, b">");
+            let tag = if close < page.len() { &page[i..close] } else { &page[i..] };
+            let start = close.saturating_add(1);
+            let end = find_ci(page, start, b"</script");
+            let text = if start < end && end <= page.len() { copy(&page[start..end]) } else { Vec::new() };
+            match src_of(tag) {
+                Some(s) => out.push(PageScript { inline: false, text: s }),
+                None => out.push(PageScript { inline: true, text }),
+            }
+            i = end.saturating_add(8);
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Sets the event being dispatched (the host is swapped out of the engine and back).
+fn set_event(e: &mut Engine<DomHost>, ev: Ev) {
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.ev = ev;
+    let _ = e.swap_host(h);
+}
+
+/// Marks timer b as run.
+fn end_timer(e: &mut Engine<DomHost>, b: usize) {
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    if b < h.timers.len() {
+        h.timers[b].live = false;
+    }
+    let _ = e.swap_host(h);
+}
+
+/// Listener i's function if it listens on x for typ.
+fn hit(e: &Engine<DomHost>, i: usize, x: usize, typ: &[u8]) -> Option<Value> {
+    if i < e.st.host.listeners.len() {
+        let l = &e.st.host.listeners[i];
+        if l.target == x && l.typ.as_slice() == typ {
+            return Some(l.f);
+        }
+    }
+    None
+}
+
+/// Whether an outcome is a budget running out.
+fn exhausted(o: &Outcome) -> bool {
+    match o {
+        Outcome::OutOfSteps => true,
+        Outcome::OutOfHeap => true,
+        Outcome::TooDeep => true,
+        _ => false,
+    }
+}
+
+/// The error line of an outcome, if any.
+fn error_line(o: &Outcome, what: &[u8]) -> Option<Vec<u8>> {
+    let mut line = copy(what);
+    match o {
+        Outcome::Uncaught(t) => {
+            line.extend_from_slice(b": uncaught: ");
+            line.extend_from_slice(t.as_slice());
+        }
+        Outcome::Syntax(_) => line.extend_from_slice(b": syntax error"),
+        Outcome::OutOfSteps => line.extend_from_slice(b": out of steps"),
+        Outcome::OutOfHeap => line.extend_from_slice(b": out of heap"),
+        Outcome::TooDeep => line.extend_from_slice(b": too deep"),
+        Outcome::Finished => return None,
+    }
+    Some(line)
+}
+
+/// A page's engine: the page's host and its globals (`document`, `window`), no script run yet.
+/// None if the heap budget is too small for that.
+pub fn engine_for(limits: Limits, host: DomHost) -> Option<Engine<DomHost>> {
+    let empty = match script::parse(b"") {
+        Ok(p) => p,
+        Err(_) => return None,
+    };
+    let (mut e, ok) = script::start(limits, empty, host, NAMES.as_slice());
+    if !ok {
+        return None;
+    }
+    if !e.set_global(b"document", hnode(0)) || !e.set_global(b"window", Value::VHost(HOST_OBJ.saturating_add(W_REL))) {
+        return None;
+    }
+    Some(e)
+}
+
+/// Dispatches an event of type `typ` at node `target`: the listeners of that type on the target,
+/// then on each ancestor up to the document, then on `window` (bubbling; `stopPropagation` stops
+/// it after the current object's listeners), each called with the event object. The listeners
+/// added while dispatching do not run in it. Returns whether a listener called `preventDefault`,
+/// and whether a budget ran out. Errors go to `errors`.
+pub fn dispatch(e: &mut Engine<DomHost>, target: usize, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool) {
+    set_event(e, Ev { target: HOST_OBJ.saturating_add(target), typ: copy(typ), prevented: false, stopped: false });
+    let count = e.st.host.listeners.len();
+    let mut path: Vec<usize> = Vec::new();
+    let mut n = target;
+    let mut fuel = e.st.host.dom.nodes.len();
+    while fuel > 0 {
+        path.push(HOST_OBJ.saturating_add(n));
+        match e.st.host.dom.parent(n) {
+            Some(p) => n = p,
+            None => break,
+        }
+        fuel -= 1;
+    }
+    path.push(HOST_OBJ.saturating_add(W_REL));
+    for &x in path.as_slice() {
+        let mut i = 0;
+        while i < count && i < e.st.host.listeners.len() {
+            if let Some(f) = hit(e, i, x, typ) {
+                let mut args = Vec::new();
+                args.push(Value::VHost(HOST_OBJ.saturating_add(E_REL)));
+                let (o, _) = e.call(f, args);
+                match error_line(&o, b"listener") {
+                    Some(line) => errors.push(line),
+                    None => {}
+                }
+                if exhausted(&o) {
+                    return (e.st.host.ev.prevented, true);
+                }
+            }
+            i += 1;
+        }
+        if e.st.host.ev.stopped {
+            break;
+        }
+    }
+    (e.st.host.ev.prevented, false)
+}
+
+/// Runs the timers queued, in order of delay then of creation, each once, at most `max` of
+/// them (timers queued by timers too). Returns whether a budget ran out.
+pub fn run_timers(e: &mut Engine<DomHost>, max: usize, errors: &mut Vec<Vec<u8>>) -> bool {
+    let mut rounds = 0;
+    while rounds < max {
+        let mut best: Option<usize> = None;
+        let mut i = 0;
+        while i < e.st.host.timers.len() {
+            if e.st.host.timers[i].live {
+                best = match best {
+                    None => Some(i),
+                    Some(b) => {
+                        if b < e.st.host.timers.len() && e.st.host.timers[i].delay < e.st.host.timers[b].delay {
+                            Some(i)
+                        } else {
+                            Some(b)
+                        }
+                    }
+                };
+            }
+            i += 1;
+        }
+        let b = match best {
+            Some(b) => b,
+            None => return false,
+        };
+        if b >= e.st.host.timers.len() {
+            return false;
+        }
+        let f = e.st.host.timers[b].f;
+        end_timer(e, b);
+        let (o, _) = e.call(f, Vec::new());
+        match error_line(&o, b"timer") {
+            Some(line) => errors.push(line),
+            None => {}
+        }
+        if exhausted(&o) {
+            return true;
+        }
+        rounds += 1;
+    }
+    false
+}
+
+/// Runs a page: its tree (`parse`), then each inline `<script>` in order in one engine (external
+/// ones are listed, not run), then the `DOMContentLoaded` listeners (at the document, bubbling to
+/// `window`) and `load` listeners (at `window`), then the timers. A script that throws or does
+/// not parse does not stop the next; a budget running out stops everything after it. Never
+/// panics; the tree keeps the Dom invariant (a tree within its budgets) throughout.
+pub fn run_page(limits: PageLimits, page: &[u8]) -> (DomHost, PageOutcome) {
+    let dom = crate::build::parse(page, limits.max_nodes, limits.max_bytes);
+    let host = DomHost::new(dom, limits.max_log, limits.max_items);
+    let mut out = PageOutcome { ran: 0, external: Vec::new(), errors: Vec::new(), exhausted: false };
+    let scripts = scripts_of(page);
+    let mut e = match engine_for(limits.script, host) {
+        Some(e) => e,
+        None => {
+            out.exhausted = true;
+            let dom = crate::build::parse(page, limits.max_nodes, limits.max_bytes);
+            return (DomHost::new(dom, limits.max_log, limits.max_items), out);
+        }
+    };
+    for s in scripts.as_slice() {
+        if !s.inline {
+            out.external.push(copy(s.text.as_slice()));
+            continue;
+        }
+        let o = e.run_more(s.text.as_slice());
+        out.ran = out.ran.saturating_add(1);
+        match error_line(&o, b"script") {
+            Some(line) => out.errors.push(line),
+            None => {}
+        }
+        if exhausted(&o) {
+            out.exhausted = true;
+            return (e.st.host, out);
+        }
+    }
+    let (_, x) = dispatch(&mut e, 0, b"DOMContentLoaded", &mut out.errors);
+    if x {
+        out.exhausted = true;
+        return (e.st.host, out);
+    }
+    let (_, x) = dispatch_window(&mut e, b"load", &mut out.errors);
+    if x {
+        out.exhausted = true;
+        return (e.st.host, out);
+    }
+    if run_timers(&mut e, limits.max_timers_run, &mut out.errors) {
+        out.exhausted = true;
+    }
+    (e.st.host, out)
+}
+
+/// An event at `window` only (`load`).
+pub fn dispatch_window(e: &mut Engine<DomHost>, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool) {
+    let w = HOST_OBJ.saturating_add(W_REL);
+    set_event(e, Ev { target: w, typ: copy(typ), prevented: false, stopped: false });
+    let count = e.st.host.listeners.len();
+    let mut i = 0;
+    while i < count && i < e.st.host.listeners.len() {
+        if let Some(f) = hit(e, i, w, typ) {
+            let mut args = Vec::new();
+            args.push(Value::VHost(HOST_OBJ.saturating_add(E_REL)));
+            let (o, _) = e.call(f, args);
+            match error_line(&o, b"listener") {
+                Some(line) => errors.push(line),
+                None => {}
+            }
+            if exhausted(&o) {
+                return (e.st.host.ev.prevented, true);
+            }
+        }
+        i += 1;
+    }
+    (e.st.host.ev.prevented, false)
+}
