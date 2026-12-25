@@ -317,6 +317,26 @@ What `browse` adds for this (additions only; every earlier clause stays): `Brows
 bytes` under `shown`; and the invariants), `Browser::cancel`, `Browser::pending`, and the lemma
 `arrive-pending`.
 
+### Cookies (wave 18, `specs/Session.antt`, `lemmas/Cookies.antt`)
+
+`Session` has a `jar` (`jar::Jar`, memory only, empty at `new`).
+- **Starting fetches**: every fetch the session starts gets a copy of the jar and the clock
+  `clock_of(now)` (`Secure::with_cookies`). That covers a page (`start`), a form's submission
+  (`submit`) and an image (`image_next`).
+- **Taking the jar back**: after each step of the page's or the image's fetch, the session's jar
+  becomes that fetch's jar (`Secure::jar`). So cookies set by a response, a redirect included,
+  reach the next fetch.
+- **`clock_of t`** reads t as YYYYMMDDHHMMSS and gives seconds since 1970, through wire's
+  `civil_seconds`. It is 0 if a field is out of range. Proved `≡` the spec `clock_of`.
+- **Restated: `Started` and `Posted`**. Both gain the jar j:
+  - the fetch is `record (fresh u p) { tls = true; jar = j; clock = clock_of t }`, with
+    `post`/`body` too for `Posted`;
+  - `begin` (`web`, `https`), `start` and `submit` state them with `self.old.jar`.
+- **Lemmas for the no-cookie case**: `started-no-cookies` and `posted-no-cookies`. With j empty,
+  the fetch's request is `sent_request_plain`, the wave-17 request, byte for byte.
+- **Mutation**: `start` giving the fetch `Jar::new()` instead of the session's jar fails
+  `session-impl-Session-start`.
+
 ### Forms (wave 17, `specs/Form.antt`, `src/form.rt`, `src/formview.rt`)
 
 API: `form::submission(page, form, values, pressed) -> Result<Submission, SubmitError>` (with
@@ -448,11 +468,24 @@ bug would be caught.
   shows its title as a heading and its paragraph, as `html`'s model gives them. Real `https:`
   sites: see `system/browse/README.md` ("Real https sites").
 
+- **Cookies on the network** (wave 18, `tests/cookies.py`, the web rig):
+  1. `/secret` without a cookie says "Please log in".
+  2. The login form's POST to `/login` is answered by a 303 to `/secret` with four Set-Cookie
+     headers.
+  3. The redirect's GET carries exactly `Cookie: sid=abc123; par=1`, and so does `/secret` opened
+     again later. The Secure cookie never goes over http, and `Domain=other.test` is refused.
+  4. All five requests are checked byte for byte.
+- **The jar taken back after each step** is code only. No clause states it.
+
 ## What is not established
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an
   answer is shown under the resolved address is proved. Which error page goes with which `Error`
   is tested by `tests/web.py` (no such host, connection refused).
+- **Cookies when two fetches run at once** (wave 18): the page's and an image's fetch each start
+  from a copy, and the session keeps whichever was stepped last. A cookie set by one can be
+  lost if the other steps after it. A load that is given up (a new `begin`) gives back its jar
+  only up to its last step. Nothing is written to disk.
 - **Following an HTML page's links leaves them as they are.** `html`'s targets are resolved
   against the page's address, so they have a scheme, and `resolve`'s `absolute` clause then
   gives them back unchanged, without their fragment. That they have a scheme in nav's sense

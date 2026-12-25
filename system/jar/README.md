@@ -27,6 +27,7 @@ impl Jar {
     pub fn sent(&self, host: &[u8], path: &[u8], https: bool, now: u64) -> Vec<Cookie>
     pub fn header(&self, host: &[u8], path: &[u8], https: bool, now: u64) -> Vec<u8>  // empty: none
     pub fn len(&self) -> usize
+    pub fn copy(&self) -> Jar                                                    // ≡ self
 }
 pub fn same, domain_match, settable, default_path, path_match, expired, copy_cookie
 ```
@@ -34,6 +35,10 @@ pub fn same, domain_match, settable, default_path, path_match, expired, copy_coo
 `host` is the request's host (any case; the jar lower-cases it), `path` the request's path as
 `wire::parse_url` gives it (the query, after `?`, is not part of it for cookies), `now` the session
 clock in seconds since 1970 (UTC).
+
+Users: `fetch` holds a jar in each `Fetch`. Each request carries `header(...)`, and each response
+(redirects included) goes through `take(...)`. `nav`'s `Session` keeps the jar between fetches.
+See those READMEs.
 
 The model (`specs/Cookies.antt`):
 - **The cookie a Set-Cookie makes** (`made`): name and value over 4096 bytes together: ignored. No
