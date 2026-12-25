@@ -525,7 +525,8 @@ forms_of base toks`), and the block `kv` shown has the same number (`key_num kv.
 in that form, then `reset_one … kv ≡ (k, v)`: **after a reset, the form's blocks are the freshly
 loaded page's**. Lemmas `key-num-ctl` (html's key reads back as its number), `form-at-ctl` (field
 i of the form `form_at` finds is control `n - r + i` of `controls fms`), `form-at-le`,
-`choose-ok`, `rst-ok`. Mutation check: see the table. Tested: `tests.rt`
+`choose-ok`, `rst-ok`. Mutation checks: `fresh_of` one field off (spec): `reset-fresh` fails;
+`reset_one` keeping the block (spec and code): `rst-ok` and `reset-fresh` fail. Tested: `tests.rt`
 `reset_restores_loaded_blocks` (typed, cleared, cycled, another form's block kept);
 `tests/forms.py` (`/checks.html`: changes, reset, dump `forms-h`, then the button sends the values
 as loaded).
@@ -545,7 +546,8 @@ shown and `forms_at.depth` its history depth. Not established: that `noted` stay
 the history and in step with it (`input` pops one for each page the history loses, as for
 `marks`; tested). `take_image`'s `shown` clause is now proved by hand (`proofs/Images.antt`): the
 tactic stopped finding it once `Session` had the new field. Tested: `tests.rt`
-`forms_come_back_with_the_page`; `tests/forms.py` (the sign-in page, back with b, submitted
+`forms_come_back_with_the_page`; mutation checks: `restore_one` dropping the forms fails its
+`popped` clause; `page_forms` ignoring the depth fails its `shown` clause; `tests/forms.py` (the sign-in page, back with b, submitted
 again: `user=bob&pw=s3cret&t=7&go=Sign+in`). Hidden inputs: `hidden-sent`
 (`lemmas/Shown.antt`): a hidden input's entry is its own name and value, whatever block is shown.
 
