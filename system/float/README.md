@@ -36,6 +36,7 @@ pub fn to_i64(a: F64) -> Option<i64>;  // Some exactly when a is a whole number 
 pub fn from_i64(n: i64) -> F64;  pub fn from_u64(n: u64) -> F64;
 pub fn parse(s: &[u8]) -> F64;      // StringToNumber of UTF-8 text
 pub fn print(x: F64) -> Vec<u8>;    // Number::toString, ASCII; ≡ specs.print_text x.bits
+pub fn fixed(x: F64, f: u64) -> Vec<u8>;  // Number.prototype.toFixed(f), f ≤ 100; tested only
 ```
 
 For a JavaScript engine: `sub` is `add(a, neg(b))`; `a > b` is `lt(b, a)`; `!=` is `!eq`;
@@ -129,6 +130,9 @@ absorbs (an equivalent mutant).
 
 ## Only tested
 
+- `fixed` (toFixed: the integer nearest x * 10^f on big integers, a tie to the larger, digits
+  and point): total, results tested only, through the script crate's corpus against node
+  (`system/script/corpus/math_more.js`).
 - `parse` and `print`. Not proved: their results. Tests (`src/text_tests.rt`, vectors from
   `gen/gen_text.py`): print of 61 directed doubles equals node's `String(x)`; 3000 random doubles:
   print's bytes match node (checksum) and `parse(print(x))` gives x back (NaN gives NaN, -0 gives
