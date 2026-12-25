@@ -332,7 +332,66 @@ impl DomHost {
         if eq(k, b"innerText") {
             return Reply::RStr(d.text_content(n));
         }
-        Reply::RUndef
+        if eq(k, b"parentElement") {
+            return rnode(d.parent_el(n));
+        }
+        if eq(k, b"lastChild") {
+            return rnode(d.last_kid(n));
+        }
+        if eq(k, b"nextSibling") {
+            return rnode(d.next_sib(n));
+        }
+        if eq(k, b"previousSibling") {
+            return rnode(d.prev_sib(n));
+        }
+        if eq(k, b"firstElementChild") {
+            return rnode(d.first_el(n));
+        }
+        if eq(k, b"lastElementChild") {
+            return rnode(d.last_el(n));
+        }
+        if eq(k, b"nextElementSibling") {
+            return rnode(d.next_el(n));
+        }
+        if eq(k, b"previousElementSibling") {
+            return rnode(d.prev_el(n));
+        }
+        if eq(k, b"childElementCount") {
+            let c = d.children(n);
+            return Reply::RVal(Value::VNum(float::from_u64(c.len() as u64).bits));
+        }
+        if eq(k, b"nodeType") {
+            return Reply::RVal(Value::VNum(float::from_u64(d.node_type(n) as u64).bits));
+        }
+        if eq(k, b"data") {
+            return if is_chars(d, n) { Reply::RStr(d.text_content(n)) } else { Reply::RUndef };
+        }
+        if eq(k, b"nodeValue") {
+            return if is_chars(d, n) { Reply::RStr(d.text_content(n)) } else { Reply::RVal(Value::VNull) };
+        }
+        if eq(k, b"dataset") {
+            return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(DS_BASE).saturating_add(n)));
+        }
+        if eq(k, b"style") {
+            return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(ST_BASE).saturating_add(n)));
+        }
+        if eq(k, b"documentElement") {
+            return rnode(d.first_el(0));
+        }
+        if eq(k, b"head") {
+            let all = d.below(0);
+            return rnode(d.first_tag(b"head", all.as_slice()));
+        }
+        match refl_s(k) {
+            Some(a) => Reply::RStr(crate::attrs::or_empty(d.get_attribute(n, a.as_slice()))),
+            None => match refl_b(k) {
+                Some(a) => {
+                    let v = d.get_attribute(n, a.as_slice());
+                    Reply::RBool(is_some(&v))
+                }
+                None => Reply::RUndef,
+            },
+        }
     }
 
     fn ev_get(&self, k: &[u8]) -> Reply
@@ -369,6 +428,30 @@ impl DomHost {
         }
         if y == E_REL {
             return self.ev_get(k);
+        }
+        self.get2(y, k)
+    }
+
+    /// (Wave 35) `dataset` and `style` objects (`specs.get_rel2`).
+    fn get2(&self, y: usize, k: &[u8]) -> Reply
+        ensures { result ≡ specs.get_rel2 self.now y k.now }
+    {
+        if y >= DS_BASE && y < DS_BASE + CL_BASE {
+            let n = y - DS_BASE;
+            let a = crate::api::ds_name(k);
+            return match self.dom.get_attribute(n, a.as_slice()) {
+                Some(v) => Reply::RStr(v),
+                None => Reply::RUndef,
+            };
+        }
+        if y >= ST_BASE && y < ST_BASE + CL_BASE {
+            let n = y - ST_BASE;
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            if eq(k, b"cssText") {
+                return Reply::RStr(st);
+            }
+            let kk = crate::api::kebab(k);
+            return Reply::RStr(crate::api::st_get(st.as_slice(), kk.as_slice()));
         }
         Reply::RUndef
     }
@@ -446,6 +529,32 @@ impl DomHost {
         if eq(k, b"innerText") {
             let t = text(v, strs);
             self.set_text(n, t.as_slice());
+            return;
+        }
+        if eq(k, b"data") || eq(k, b"nodeValue") {
+            if is_chars(&self.dom, n) {
+                let t = text(v, strs);
+                self.set_text(n, t.as_slice());
+            }
+            return;
+        }
+        match refl_s(k) {
+            Some(a) => {
+                let t = text(v, strs);
+                let d = self.dom.set_attr_d(n, a.as_slice(), t.as_slice());
+                self.edit(n, d);
+            }
+            None => match refl_b(k) {
+                Some(a) => {
+                    let d = if truthy_v(v, strs) {
+                        self.dom.set_attr_d(n, a.as_slice(), b"")
+                    } else {
+                        self.dom.drop_attr_d(n, a.as_slice())
+                    };
+                    self.edit(n, d);
+                }
+                None => {}
+            },
         }
     }
 
@@ -456,9 +565,45 @@ impl DomHost {
             Value::VHost(x) => {
                 if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
                     self.node_set(x - HOST_OBJ, k, v, strs);
+                } else if x >= HOST_OBJ {
+                    self.set2(x - HOST_OBJ, k, v, strs);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// (Wave 35) The style attribute of node n set to t.
+    fn style_set(&mut self, n: usize, t: &[u8])
+        ensures { self.new ≡ specs.style_set self.old n t.now }
+    {
+        let d = self.dom.set_attr_d(n, b"style", t);
+        self.edit(n, d);
+    }
+
+    /// (Wave 35) Writing `dataset.x` and `style.x` (`specs.set_rel3`).
+    fn set2(&mut self, y: usize, k: &[u8], v: Value, strs: &[Vec<u8>])
+        ensures { self.new ≡ specs.set_rel3 self.old y k.now v strs.now }
+    {
+        if y >= DS_BASE && y < DS_BASE + CL_BASE {
+            let n = y - DS_BASE;
+            let a = crate::api::ds_name(k);
+            let t = text(v, strs);
+            let d = self.dom.set_attr_d(n, a.as_slice(), t.as_slice());
+            self.edit(n, d);
+            return;
+        }
+        if y >= ST_BASE && y < ST_BASE + CL_BASE {
+            let n = y - ST_BASE;
+            let t = text(v, strs);
+            if eq(k, b"cssText") {
+                self.style_set(n, t.as_slice());
+                return;
+            }
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            let kk = crate::api::kebab(k);
+            let nv = crate::api::st_put(st.as_slice(), kk.as_slice(), t.as_slice());
+            self.style_set(n, nv.as_slice());
         }
     }
 
@@ -586,6 +731,77 @@ impl DomHost {
                 None => Reply::RUndef,
             };
         }
+        self.node_method3(n, m, args, strs)
+    }
+
+    /// (Wave 35) More node methods (`specs.node_method2`'s rest).
+    fn node_method3(&mut self, n: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.node_method3 self.old n m.now args.now strs.now }
+    {
+        let a0 = argn(args, 0);
+        if eq(m, b"createDocumentFragment") {
+            return self.add(Data::DDoc);
+        }
+        if eq(m, b"createComment") {
+            return self.add(Data::DComment(text(a0, strs)));
+        }
+        if eq(m, b"remove") {
+            self.dom.remove(n);
+            return Reply::RUndef;
+        }
+        if eq(m, b"contains") {
+            return Reply::RBool(match node_of(a0) {
+                Some(o) => self.dom.contains(n, o),
+                None => false,
+            });
+        }
+        if eq(m, b"cloneNode") {
+            let x = self.dom.clone_node(n, truthy_v(a0, strs));
+            return rnode(x);
+        }
+        if eq(m, b"replaceChild") {
+            let a1 = argn(args, 1);
+            let c = match node_of(a0) {
+                Some(c) => c,
+                None => return Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+            let o = match node_of(a1) {
+                Some(o) => o,
+                None => return Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+            return match self.dom.replace_child(n, c, o) {
+                Some(e) => Reply::RThrow(e),
+                None => Reply::RVal(a1),
+            };
+        }
+        if eq(m, b"append") {
+            let ok = put_all(&mut self.dom, n, None, args, strs);
+            return put_reply(ok);
+        }
+        if eq(m, b"prepend") {
+            let r = crate::api::first_of(self.dom.shape.kids_of(n));
+            let ok = put_all(&mut self.dom, n, r, args, strs);
+            return put_reply(ok);
+        }
+        if eq(m, b"before") {
+            return match self.dom.shape.up(n) {
+                Some(p) => {
+                    let ok = put_all(&mut self.dom, p, Some(n), args, strs);
+                    put_reply(ok)
+                }
+                None => Reply::RUndef,
+            };
+        }
+        if eq(m, b"after") {
+            return match self.dom.shape.up(n) {
+                Some(p) => {
+                    let r = self.dom.next_sib(n);
+                    let ok = put_all(&mut self.dom, p, r, args, strs);
+                    put_reply(ok)
+                }
+                None => Reply::RUndef,
+            };
+        }
         Reply::RUndef
     }
 
@@ -657,6 +873,36 @@ impl DomHost {
         }
         if y == E_REL {
             self.ev_method(m);
+            return Reply::RUndef;
+        }
+        self.method2(y, m, args, strs)
+    }
+
+    /// (Wave 35) The `style` object's methods (`specs.method_rel2`).
+    fn method2(&mut self, y: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.method_rel2 self.old y m.now args.now strs.now }
+    {
+        if !(y >= ST_BASE && y < ST_BASE + CL_BASE) {
+            return Reply::RUndef;
+        }
+        let n = y - ST_BASE;
+        let a0 = text(argn(args, 0), strs);
+        if eq(m, b"getPropertyValue") {
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            return Reply::RStr(crate::api::st_get(st.as_slice(), a0.as_slice()));
+        }
+        if eq(m, b"setProperty") {
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            let a1 = text(argn(args, 1), strs);
+            let nv = crate::api::st_put(st.as_slice(), a0.as_slice(), a1.as_slice());
+            self.style_set(n, nv.as_slice());
+            return Reply::RUndef;
+        }
+        if eq(m, b"removeProperty") {
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            let nv = crate::api::st_put(st.as_slice(), a0.as_slice(), &[]);
+            self.style_set(n, nv.as_slice());
+            return Reply::RUndef;
         }
         Reply::RUndef
     }
@@ -712,4 +958,75 @@ fn script_log_line(args: &[Value], strs: &[Vec<u8>]) -> Vec<u8>
     }
     out.push(10);
     out
+}
+
+/// (Wave 35) Whether node n is a text or comment node (`specs.is_chars`).
+fn is_chars(d: &Dom, n: usize) -> bool
+    ensures { result ≡ specs.is_chars (specs.data_at d.now.nodes n) }
+{
+    if n < d.nodes.len() {
+        match &d.nodes[n] {
+            Data::DText(_) => true,
+            Data::DComment(_) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// (Wave 35) The attribute a string property reflects (`specs.refl_s`).
+fn refl_s(k: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.refl_s k.now }
+{
+    if eq(k, b"href") || eq(k, b"src") || eq(k, b"name") || eq(k, b"alt") || eq(k, b"placeholder") || eq(k, b"rel") {
+        return Some(copy(k));
+    }
+    None
+}
+
+/// (Wave 35) The attribute a boolean property reflects (`specs.refl_b`).
+fn refl_b(k: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.refl_b k.now }
+{
+    if eq(k, b"readOnly") {
+        return Some(copy(b"readonly"));
+    }
+    if eq(k, b"disabled") || eq(k, b"hidden") || eq(k, b"required") || eq(k, b"multiple") || eq(k, b"selected") {
+        return Some(copy(k));
+    }
+    None
+}
+
+/// (Wave 35) One argument of `append` and the like put in (`specs.put_one`).
+fn put_one(d: &mut Dom, p: usize, r: Option<usize>, v: Value, strs: &[Vec<u8>]) -> bool
+    ensures { (d.new, result) ≡ specs.po2 p r (specs.an_go d.old v strs.now (specs.node_of v)) }
+{
+    let c = match node_of(v) {
+        Some(c) => c,
+        None => match d.create_text_node(text(v, strs).as_slice()) {
+            Some(c) => c,
+            None => return false,
+        },
+    };
+    d.ins_any(p, c, r)
+}
+
+/// (Wave 35) The arguments of `append` and the like put in, in order (`specs.put_all`).
+fn put_all(d: &mut Dom, p: usize, r: Option<usize>, args: &[Value], strs: &[Vec<u8>]) -> bool
+    ensures { (d.new, result) ≡ specs.put_all p r strs.now args.now (d.old, true) }
+{
+    let mut ok = true;
+    for &v in args {
+        if ok {
+            ok = put_one(d, p, r, v, strs);
+        }
+    }
+    ok
+}
+
+fn put_reply(ok: bool) -> Reply
+    ensures { result ≡ specs.pr_of ok }
+{
+    if ok { Reply::RUndef } else { Reply::RThrow(copy(b"HierarchyRequestError")) }
 }

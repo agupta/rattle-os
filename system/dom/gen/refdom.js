@@ -311,7 +311,112 @@ function makeNode(n) {
     const ws = str(c).split(/[ \t\n\f\r]+/).filter((w) => w.length > 0);
     return below(n).filter((k) => k.kind === 'el' && ws.length > 0 && ws.every((w) => classes(k).includes(w))).map(W);
   };
+  // wave 35: tree and attributes
+  const sibs = () => (n.parent ? n.parent.kids : []);
+  const after = () => { const s = sibs(); const i = s.indexOf(n); return i < 0 ? [] : s.slice(i + 1); };
+  const before = () => { const s = sibs(); const i = s.indexOf(n); return i < 0 ? [] : s.slice(0, i); };
+  const els = (l) => l.filter((k) => k.kind === 'el');
+  const last = (l) => (l.length ? l[l.length - 1] : null);
+  const chars = () => n.kind === 'text' || n.kind === 'comment';
+  prop('parentElement', () => W(n.parent && n.parent.kind === 'el' ? n.parent : null));
+  prop('lastChild', () => W(last(n.kids)));
+  prop('nextSibling', () => W(after()[0] || null));
+  prop('previousSibling', () => W(last(before())));
+  prop('firstElementChild', () => W(els(n.kids)[0] || null));
+  prop('lastElementChild', () => W(last(els(n.kids))));
+  prop('nextElementSibling', () => W(els(after())[0] || null));
+  prop('previousElementSibling', () => W(last(els(before()))));
+  prop('childElementCount', () => els(n.kids).length);
+  prop('nodeType', () => ({ el: 1, text: 3, comment: 8, frag: 11 }[n.kind] || (n === doc ? 9 : 11)));
+  prop('data', () => (chars() ? n.data : undefined), (v) => { if (chars()) n.data = str(v); });
+  prop('nodeValue', () => (chars() ? n.data : null), (v) => { if (chars()) n.data = str(v); });
+  prop('documentElement', () => W(els(doc.kids)[0] || null));
+  prop('head', () => W(below(doc).find((k) => k.kind === 'el' && k.tag === 'head') || null));
+  for (const a of ['href', 'src', 'name', 'alt', 'placeholder', 'rel']) {
+    prop(a, () => getAttr(n, a) || '', (v) => setAttr(n, a, str(v)));
+  }
+  for (const [p, a] of [['disabled', 'disabled'], ['hidden', 'hidden'], ['required', 'required'],
+    ['readOnly', 'readonly'], ['multiple', 'multiple'], ['selected', 'selected']]) {
+    prop(p, () => getAttr(n, a) !== null, (v) => (v ? setAttr(n, a, '') : removeAttr(n, a)));
+  }
+  const kebab = (k) => k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  const dataset = new Proxy({}, {
+    get: (t, k) => { const v = getAttr(n, 'data-' + kebab(String(k))); return v === null ? undefined : v; },
+    set: (t, k, v) => { setAttr(n, 'data-' + kebab(String(k)), str(v)); return true; },
+  });
+  prop('dataset', () => dataset);
+  const style = new Proxy({}, {
+    get: (t, k) => {
+      const st = getAttr(n, 'style') || '';
+      if (k === 'cssText') return st;
+      if (k === 'getPropertyValue') return (x) => stGet(st, str(x));
+      if (k === 'setProperty') return (x, v) => setAttr(n, 'style', stPut(getAttr(n, 'style') || '', str(x), str(v)));
+      if (k === 'removeProperty') return (x) => setAttr(n, 'style', stPut(getAttr(n, 'style') || '', str(x), ''));
+      return stGet(st, kebab(String(k)));
+    },
+    set: (t, k, v) => {
+      if (k === 'cssText') setAttr(n, 'style', str(v));
+      else setAttr(n, 'style', stPut(getAttr(n, 'style') || '', kebab(String(k)), str(v)));
+      return true;
+    },
+  });
+  prop('style', () => style);
+  o.createDocumentFragment = () => W(new N('frag'));
+  o.createComment = (t) => W(new N('comment', '', str(t)));
+  o.remove = () => detach(n);
+  o.contains = (x) => { const m = U(x); return m !== null && isAncestorOrSelf(n, m); };
+  o.cloneNode = (deep) => W(cloneOf(n, !!deep));
+  o.replaceChild = (c, old) => {
+    const m = U(c); const r = U(old);
+    if (m === null || r === null) hierarchy();
+    if (r.parent !== n) throw new Error('NotFoundError');
+    if (m === r) return old;
+    if (!insert(n, m, r)) hierarchy();
+    detach(r);
+    return old;
+  };
+  const putAll = (p, r, args) => {
+    for (const a of args) {
+      const m = U(a);
+      if (!insert(p, m === null ? new N('text', '', str(a)) : m, r)) hierarchy();
+    }
+  };
+  o.append = (...a) => putAll(n, null, a);
+  o.prepend = (...a) => putAll(n, n.kids[0] || null, a);
+  o.before = (...a) => { if (n.parent) putAll(n.parent, n, a); };
+  o.after = (...a) => { if (n.parent) putAll(n.parent, after()[0] || null, a); };
   return o;
+}
+
+// (Wave 35) cloneNode: a copy with no parent; with deep, copies of what is under it.
+function cloneOf(n, deep) {
+  const c = new N(n === doc ? 'frag' : n.kind, n.tag, n.data);
+  c.attrs = n.attrs.map(([k, v]) => [k, v]);
+  if (deep) for (const k of n.kids) { const x = cloneOf(k, true); x.parent = c; c.kids.push(x); }
+  return c;
+}
+// (Wave 35) The style attribute's declarations, as dom reads and writes them (specs.st_decls,
+// specs.st_put): `a: b; c: d`, names in lower case.
+const WS = /^[ \t\n\f\r]+|[ \t\n\f\r]+$/g;
+function stDecls(s) {
+  const out = [];
+  for (const part of s.split(';')) {
+    const i = part.indexOf(':');
+    const l = i < 0 ? part : part.slice(0, i);
+    const r = i < 0 ? '' : part.slice(i + 1);
+    const name = l.replace(WS, '').replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const value = r.replace(WS, '');
+    if (name.length > 0 && value.length > 0) out.push([name, value]);
+  }
+  return out;
+}
+function stGet(s, k) { const d = stDecls(s).find(([a]) => a === k); return d ? d[1] : ''; }
+function stPut(s, k, v) {
+  const ds = stDecls(s);
+  const tv = v.replace(WS, '');
+  const i = ds.findIndex(([a]) => a === k);
+  if (i >= 0) { if (tv.length) ds[i] = [k, tv]; else ds.splice(i, 1); } else if (tv.length) ds.push([k, tv]);
+  return ds.map(([a, b]) => a + ': ' + b).join('; ');
 }
 
 const windowObj = { addEventListener: (t, f) => listeners.push({ target: windowObj, type: str(t), f }) };
