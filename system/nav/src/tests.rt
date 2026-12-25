@@ -957,3 +957,68 @@ fn timer_delays() {
     assert!(crate::scripts::delay_ms(0) == 0);
     assert!(crate::scripts::delay_ms(9094988921128908188) == 1 << 40);
 }
+
+/// Wave 36: a profile loaded, visits and bookmarks recorded, what a save writes, completion, the
+/// about: pages, and a file that does not decode.
+#[test]
+#[partial]
+fn remembered_between_boots() {
+    use crate::persist::{bookmarks_page, history_page};
+    use crate::Persist;
+    let mut p = Persist::fresh();
+    // Nothing changed: nothing to write.
+    assert!(p.save_bytes(&[]).is_none());
+    p.visit(b"http://a.test/1", b"One", 100);
+    p.visit(b"http://a.test/2", b"Two\nlines", 90);   // the clock went back: kept newest first
+    assert!(p.toggle_bookmark(b"http://a.test/1", b"One"));
+    assert!(p.toggle_bookmark(b"http://a.test/2", b"Two"));
+    assert!(!p.toggle_bookmark(b"http://a.test/1", b"One"));   // removed
+    assert!(p.is_bookmarked(b"http://a.test/2"));
+    assert!(!p.is_bookmarked(b"http://a.test/1"));
+    let c = p.complete(b"http://a.test/");
+    assert!(c.len() == 2 && same(&c[0], b"http://a.test/2") && same(&c[1], b"http://a.test/1"));
+    // A persistent cookie is saved, a session cookie is not.
+    let keep = jar::Cookie { name: bytes(b"keep"), value: bytes(b"yes"), domain: bytes(b"a.test"), path: bytes(b"/"),
+                             host_only: true, secure: false, http_only: false, expiry: Some(5000) };
+    let sess = jar::Cookie { name: bytes(b"sess"), value: bytes(b"1"), domain: bytes(b"a.test"), path: bytes(b"/"),
+                             host_only: true, secure: false, http_only: false, expiry: None };
+    let file = match p.save_bytes(&[sess, keep]) {
+        Some(f) => f,
+        None => panic!(),
+    };
+    p.wrote(bytes(file.as_slice()));
+    let keep2 = jar::Cookie { name: bytes(b"keep"), value: bytes(b"yes"), domain: bytes(b"a.test"), path: bytes(b"/"),
+                              host_only: true, secure: false, http_only: false, expiry: Some(5000) };
+    assert!(p.save_bytes(&[keep2]).is_none());     // the same bytes again: nothing to write
+    let back = match profile::decode(file.as_slice()) {
+        Ok(q) => q,
+        Err(_) => panic!(),
+    };
+    assert!(back.cookies.len() == 1 && same(&back.cookies[0].name, b"keep"));
+    assert!(back.history.len() == 2 && back.history[0].time == 100 && back.history[1].time == 100);
+    assert!(back.bookmarks.len() == 1 && same(&back.bookmarks[0].url, b"http://a.test/2"));
+    // Loaded again: the same profile, nothing to write with the same jar; an expired cookie dropped.
+    let (q, ok) = Persist::from_file(file.as_slice());
+    assert!(ok);
+    assert!(q.cookies_for(4000).len() == 1);
+    assert!(q.cookies_for(6000).len() == 0);
+    let keep3 = jar::Cookie { name: bytes(b"keep"), value: bytes(b"yes"), domain: bytes(b"a.test"), path: bytes(b"/"),
+                              host_only: true, secure: false, http_only: false, expiry: Some(5000) };
+    assert!(q.save_bytes(&[keep3]).is_none());
+    // The about: pages.
+    assert!(same(history_page(q.profile()).as_slice(),
+        b"# History\n\n=> http://a.test/2 Two lines\n\n=> http://a.test/1 One\n\n"));
+    assert!(same(bookmarks_page(q.profile()).as_slice(), b"# Bookmarks\n\n=> http://a.test/2 Two\n\n"));
+    let links = doc::links(&doc::parse(history_page(q.profile()).as_slice()));
+    assert!(links.len() == 2 && same(&links[0], b"http://a.test/2") && same(&links[1], b"http://a.test/1"));
+    // A file with one byte changed does not decode: an empty profile.
+    let mut bad = bytes(file.as_slice());
+    assert!(bad.len() > 10);
+    if bad.len() > 10 {
+        bad[10] = bad[10] ^ 1;
+    }
+    let (e, ok2) = Persist::from_file(bad.as_slice());
+    assert!(!ok2);
+    assert!(e.profile().history.len() == 0);
+    assert!(e.save_bytes(&[]).is_none());
+}

@@ -1,0 +1,183 @@
+-- (Wave 36, persist) What the browser remembers between boots: the profile loaded at start, the
+-- visits and bookmark commands of this session, and the file a save writes.
+--
+-- A `Persist` (src/persist.rt) holds the profile loaded (`base`), the visits of this session and
+-- the bookmark commands given, each newest first, and the profile as it now is (`now`). Its
+-- invariant `Follows` says that `now`'s history is the loaded history with the session's visits
+-- recorded oldest first, and `now`'s bookmarks the loaded ones with the commands applied oldest
+-- first. A save writes `encode (saved_profile base visits cmds jar)`: the jar's persistent
+-- cookies, that history and those bookmarks.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+from std.List use map
+from Rattle.jar.types use Cookie
+from Rattle.jar.specs.Cookies use bytes_eq, expired
+from Rattle.profile.types use Profile, Visit, Bookmark, Error
+from Rattle.profile.specs.Format use fits_str, max_history, visit_of, mark_of, profile_of, encode, decode, has_url
+from Rattle.profile.specs.Ops use newest, can_add, find_from, without, keep_cookies, empty, complete
+from Rattle.nav.types use MarkCmd, MarkAdd, MarkRemove
+from Rattle.doc.types use Block, Heading, Link
+from Rattle.doc.specs.Format use print, parse
+from Rattle.doc.specs.Layout use links
+
+-- ---- History
+
+-- The history after one visit: profile's `record_visit`, on the history alone (lemma
+-- `record-visit-history`).
+abbrev pub hist_step : List Visit → List ℕ → List ℕ → ℕ → List Visit
+hist_step h u t time = cond (fits_str u && fits_str t) (take max_history (visit_of u t (max time (newest h)) ∷ h)) h
+
+-- The history h with the visits vs (newest first) recorded, the oldest first.
+abbrev pub hist_after : List Visit → List Visit → List Visit
+hist_after h [] = h
+hist_after h (v ∷ vs) = hist_step (hist_after h vs) v.url v.title v.time
+
+-- ---- Bookmarks
+
+abbrev pub rm_at : List Bookmark → Option ℕ → List Bookmark
+rm_at ms None = ms
+rm_at ms (Some i) = without ms i
+
+-- One command: profile's `add_mark` / `remove_mark`, on the bookmarks alone (lemmas
+-- `add-mark-bookmarks`, `remove-mark-bookmarks`).
+abbrev pub mark_step : List Bookmark → MarkCmd → List Bookmark
+mark_step ms (MarkAdd u t) = cond (can_add ms u t) (ms ++ [ mark_of u t ]) ms
+mark_step ms (MarkRemove u) = rm_at ms (find_from 0 u ms)
+
+-- The bookmarks ms with the commands cs (newest first) applied, the oldest first.
+abbrev pub marks_after : List Bookmark → List MarkCmd → List Bookmark
+marks_after ms [] = ms
+marks_after ms (c ∷ cs) = mark_step (marks_after ms cs) c
+
+-- The command a toggle gives: remove a bookmarked url, else add it.
+abbrev pub toggle_cmd : List Bookmark → List ℕ → List ℕ → MarkCmd
+toggle_cmd ms u t = cond (has_url u ms) (MarkRemove u) (MarkAdd u t)
+
+-- ---- Cookies
+
+abbrev pub is_set : Option ℕ → Bool
+is_set None = false
+is_set (Some _) = true
+
+-- The jar's persistent cookies (those with an expiry time), in the jar's order. Session cookies
+-- are not saved.
+abbrev pub persistent : List Cookie → List Cookie
+persistent [] = []
+persistent (c ∷ cs) = cond (is_set c.expiry) (c ∷ persistent cs) (persistent cs)
+
+-- The cookies of a loaded profile that have not expired at `now` (seconds since 1970).
+abbrev pub unexpired : ℕ → List Cookie → List Cookie
+unexpired now [] = []
+unexpired now (c ∷ cs) = cond (expired now c) (unexpired now cs) (c ∷ unexpired now cs)
+
+-- ---- Load and save
+
+-- The invariant of a `Persist`.
+abbrev pub Follows : Profile → List Visit → List MarkCmd → Profile → Type 0
+Follows b vs cs p = (p.history ≡ hist_after b.history vs) × (p.bookmarks ≡ marks_after b.bookmarks cs)
+
+-- The profile a file holds: `decode`'s, or the empty profile if it does not decode.
+abbrev pub of_result : Result Profile Error → Profile
+of_result (Ok p) = p
+of_result (Err _) = empty
+
+abbrev pub ok_of : Result Profile Error → Bool
+ok_of (Ok _) = true
+ok_of (Err _) = false
+
+abbrev pub decodes : List ℕ → Bool
+decodes f = ok_of (decode f)
+
+-- What a save writes: the jar's persistent cookies (those that fit the file, the newest 1000:
+-- profile's `keep_cookies`), the loaded history with the session's visits recorded, the loaded
+-- bookmarks with the session's commands applied.
+abbrev pub saved_profile : Profile → List Visit → List MarkCmd → List Cookie → Profile
+saved_profile b vs cs jar = profile_of (keep_cookies (persistent jar)) (hist_after b.history vs) (marks_after b.bookmarks cs)
+
+-- A save writes `bytes` unless they are the bytes last written (or, before any write, the loaded
+-- profile's encoding).
+abbrev pub save_due : List ℕ → List ℕ → Option (List ℕ)
+save_due bytes written = cond (bytes_eq bytes written) None (Some bytes)
+
+abbrev pub saved_bytes : Profile → List Visit → List MarkCmd → List Cookie → List ℕ
+saved_bytes b vs cs jar = encode (saved_profile b vs cs jar)
+
+abbrev pub encoded : Profile → List ℕ
+encoded p = encode p
+
+-- ---- Names the code's clauses use (profile's, under names that clash with nothing in nav)
+
+abbrev pub loaded_from : List ℕ → Profile
+loaded_from f = of_result (decode f)
+
+abbrev pub no_profile : Profile
+no_profile = empty
+
+abbrev pub has_mark : List ℕ → List Bookmark → Bool
+has_mark u ms = has_url u ms
+
+abbrev pub a_visit : List ℕ → List ℕ → ℕ → Visit
+a_visit u t time = visit_of u t time
+
+abbrev pub completions : Profile → List ℕ → ℕ → List (List ℕ)
+completions p pre k = complete p pre k
+
+abbrev pub kept_cookies : List Cookie → List Cookie
+kept_cookies cs = keep_cookies cs
+
+-- ---- The pages `about:history` and `about:bookmarks`
+--
+-- Each is a heading, then one link line per visit (newest first) or per bookmark (in order):
+-- target the url, label the title with line ends made spaces (a link line with an empty label
+-- shows its target). A url that cannot be a link line's target (it holds a space or a line feed)
+-- is left out. The page's bytes are doc's `print` of that document, and the links the browser
+-- finds on it are exactly the urls, in order (`history_page`'s and `bookmarks_page`'s `links`).
+
+abbrev pub ok_target : List ℕ → Bool
+ok_target [] = true
+ok_target (b ∷ r) = not (eqb b 10) && not (eqb b 32) && ok_target r
+
+abbrev pub one_line : List ℕ → List ℕ
+one_line [] = []
+one_line (b ∷ r) = cond (eqb b 10 || eqb b 13) 32 b ∷ one_line r
+
+abbrev pub visit_blocks : List Visit → List Block
+visit_blocks [] = []
+visit_blocks (v ∷ vs) = cond (ok_target v.url) (Link v.url (one_line v.title) ∷ visit_blocks vs) (visit_blocks vs)
+
+abbrev pub visit_urls : List Visit → List (List ℕ)
+visit_urls [] = []
+visit_urls (v ∷ vs) = cond (ok_target v.url) (v.url ∷ visit_urls vs) (visit_urls vs)
+
+abbrev pub mark_blocks : List Bookmark → List Block
+mark_blocks [] = []
+mark_blocks (m ∷ ms) = cond (ok_target m.url) (Link m.url (one_line m.title) ∷ mark_blocks ms) (mark_blocks ms)
+
+abbrev pub mark_urls : List Bookmark → List (List ℕ)
+mark_urls [] = []
+mark_urls (m ∷ ms) = cond (ok_target m.url) (m.url ∷ mark_urls ms) (mark_urls ms)
+
+-- "History", "Bookmarks"
+abbrev pub history_title : List ℕ
+history_title = [ 72, 105, 115, 116, 111, 114, 121 ]
+
+abbrev pub bookmarks_title : List ℕ
+bookmarks_title = [ 66, 111, 111, 107, 109, 97, 114, 107, 115 ]
+
+abbrev pub history_doc : Profile → List Block
+history_doc p = Heading history_title ∷ visit_blocks p.history
+
+abbrev pub bookmarks_doc : Profile → List Block
+bookmarks_doc p = Heading bookmarks_title ∷ mark_blocks p.bookmarks
+
+abbrev pub doc_print : List Block → List ℕ
+doc_print d = print d
+
+-- The links of a page's bytes, as the browser finds them (browse's `Page` invariant `linked`).
+abbrev pub page_links : List ℕ → List (List ℕ)
+page_links b = links (parse b)
