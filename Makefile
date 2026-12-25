@@ -144,11 +144,17 @@ build/fetch.elf: $(shell find system/fetch system/jar system/flate system/stack 
 test: build/fetch.elf
 # The browser on the network (system/browse/web): /fb, /kbd, /mouse, /net and /disk.
 # `make run INIT=build/web.elf SCREEN=gtk` to use it by hand; tests/web.py drives it over QMP.
-build/web.elf: $(shell find system/browse system/jar system/nav system/html system/css system/fetch system/flate system/png system/jpeg system/gif system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/roots -type f)
+build/web.elf: $(shell find system/browse system/jar system/nav system/html system/css system/dom system/script system/float system/fetch system/flate system/png system/jpeg system/gif system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/roots -type f)
 	mkdir -p build
 	timeout 1800 tools/rbuild build //browse/... //nav/...
 	timeout 300 tools/rbuild fetch //browse/web:web $@
 test: build/web.elf
+# Wave 29: dom's demo on Linux, which tests/web.py and tests/desktop.py give refdom.js its tree with.
+build/domdemo: $(shell find system/dom system/script system/html system/doc system/float -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //dom/demo:demo
+	timeout 300 tools/rbuild fetch //dom/demo:demo $@
+test: build/domdemo
 # https fetches (system/fetch's Secure, system/trust): tests/https.py runs TLS servers on the host.
 build/https.elf: $(shell find system/fetch system/jar system/flate system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/stack system/wire system/net system/tcp system/chan -type f)
 	mkdir -p build

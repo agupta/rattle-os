@@ -1,0 +1,555 @@
+//! Wave 29: pages that run their scripts (README: "Scripts"). When the page shown is HTML with
+//! inline scripts, `scripts_begin` builds its tree, runs its scripts (`dom::load_page`) under the
+//! page budgets, and shows html's document of the tree's serialization (`dom::serialize_full`) in
+//! place of the source's. Events (clicks, typing, submissions) and timers then run listeners in
+//! the same engine, and a tree they changed is shown again in place (`rerender`).
+
+use crate::{Scripted, Session};
+use browse::Input;
+use doc::{fields, parse, print};
+use dom::{DomHost, PageLimits};
+use script::Limits;
+use std::mem;
+use wire::bytes::copy;
+
+ghost { use Rattle.browse.specs as browse };
+
+/// The budgets of a page's scripts: steps for loading (the scripts and the load listeners) and
+/// steps added for each event or timer round; the heap (units of script's `Limits`, shared by
+/// everything the page runs, never given back), depth, tree nodes and bytes, log bytes, listeners
+/// and timers (each), and timers run per round.
+pub const PAGE_STEPS: usize = 1000000;
+pub const EVENT_STEPS: usize = 200000;
+pub const PAGE_HEAP: usize = 262144;
+pub const PAGE_DEPTH: usize = 200;
+pub const PAGE_NODES: usize = 20000;
+pub const PAGE_BYTES: usize = 1048576;
+pub const PAGE_LOG: usize = 65536;
+pub const PAGE_ITEMS: usize = 1000;
+pub const PAGE_TIMERS: usize = 16;
+
+/// The page budgets as dom takes them.
+pub fn page_limits() -> PageLimits
+    ensures { (result.script.steps ≡ specs.page_steps) × (result.script.heap ≡ specs.page_heap) }
+{
+    PageLimits {
+        script: Limits { steps: PAGE_STEPS, heap: PAGE_HEAP, depth: PAGE_DEPTH },
+        max_nodes: PAGE_NODES,
+        max_bytes: PAGE_BYTES,
+        max_log: PAGE_LOG,
+        max_items: PAGE_ITEMS,
+        max_timers_run: PAGE_TIMERS,
+    }
+}
+
+/// Whether a page's HTML has an inline script (`specs.scripted`).
+pub fn scripted(html: &[u8]) -> bool
+    ensures { result ≡ specs.scripted html.now }
+{
+    let all = html::page_scripts(html);
+    has_inline(all.as_slice())
+}
+
+fn has_inline(v: &[(bool, Vec<u8>)]) -> bool
+    ensures { result ≡ specs.any_inline v.now }
+{
+    for s in v {
+        if !s.0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// A field list the browser shows after a re-render: the new document's fields, except that a
+/// text field being typed into stays so (its letter's case), and a select keeps its choice, if
+/// the two documents have as many fields.
+fn merged(old: &[(Vec<u8>, Vec<u8>)], now: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    let same_count = old.len() == now.len();
+    let mut i: usize = 0;
+    for f in now {
+        let mut key = copy(f.0.as_slice());
+        let mut value = copy(f.1.as_slice());
+        if same_count && i < old.len() {
+            let ok = old[i].0.as_slice();
+            let ol = if ok.len() > 0 { ok[0] } else { 0 };
+            let nl = if key.len() > 0 { key[0] } else { 0 };
+            if (ol == 84 && nl == 116) || (ol == 80 && nl == 112) {
+                if key.len() > 0 {
+                    key[0] = ol;
+                }
+            }
+            if ol == 111 && nl == 111 {
+                key = copy(ok);
+                value = copy(old[i].1.as_slice());
+            }
+        }
+        out.push((key, value));
+        i = i.saturating_add(1);
+    }
+    out
+}
+
+impl Session {
+    /// Wave 29: runs the scripts of the page shown, if it is the HTML page last noted from a
+    /// response (`page_html`, same address and depth) and has an inline script
+    /// (`specs.scripted`): its tree is built, its scripts and load listeners run
+    /// (`dom::load_page`, budgets `page_limits`), and the browser shows html's document of the
+    /// tree's serialization (`dom::serialize_full`) in place of the source's, restyled
+    /// (`Browser::restyle`). The page's forms and `page_html` become those of that serialization,
+    /// so the sheets, images and forms used are those of the document shown. True if it did.
+    /// Any script state of an earlier page is dropped.
+    pub fn scripts_begin(&mut self) -> bool
+        ensures plain { result ≡ false → self.new.browser ≡ self.old.browser }
+        ensures none { specs.scripted self.old.page_html ≡ false → result ≡ false }
+        ensures shown {
+            result ≡ true → (sc : _) × (self.new.script ≡ Some sc)
+              × (self.new.browser ≡ browse.restyle self.old.browser
+                    (specs.restyled self.old.browser.page.target [] (specs.ser_full sc.engine.st.host.dom.nodes sc.engine.st.host.dom.shape.kids)) [])
+              × (self.new.page_html ≡ specs.ser_full sc.engine.st.host.dom.nodes sc.engine.st.host.dom.shape.kids)
+              × (sc.engine.st.steps ≤ specs.page_steps) × (sc.engine.st.limit ≡ specs.page_heap)
+        }
+        ensures kept {
+            (self.new.load ≡ self.old.load) × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar)
+              × (self.new.secure ≡ self.old.secure)
+        }
+    {
+        self.script = None;
+        if self.page_html.len() == 0 || self.title_page.as_slice() != self.browser.target() || self.title_depth != self.browser.depth() {
+            return false;
+        }
+        if !scripted(self.page_html.as_slice()) {
+            return false;
+        }
+        let (eo, out) = dom::load_page(page_limits(), self.page_html.as_slice());
+        let e = match eo {
+            Some(e) => e,
+            None => return false,
+        };
+        let html = dom::serialize_full(&e.st.host.dom);
+        let url = copy(self.browser.target());
+        let none: Vec<Vec<u8>> = Vec::new();
+        let d = html::page_x(html.as_slice(), url.as_slice(), none.as_slice());
+        let bytes = print(&d);
+        let fs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        self.browser.restyle(bytes, fs.as_slice());
+        let toks = html::tokenize(html.as_slice());
+        self.forms = html::forms(toks.as_slice(), url.as_slice());
+        self.page_html = copy(html.as_slice());
+        let mut errors = Vec::new();
+        for x in out.errors.as_slice() {
+            errors.push(copy(x.as_slice()));
+        }
+        let depth = self.browser.depth();
+        self.script = Some(Scripted { engine: e, url, depth, last: html, taken: 0, errors, clock: 0, base: None, starts: Vec::new() });
+        true
+    }
+
+    /// Whether the scripts kept are those of the page shown (same address and depth).
+    pub fn script_live(&self) -> bool {
+        match &self.script {
+            Some(sc) => sc.url.as_slice() == self.browser.target() && sc.depth == self.browser.depth(),
+            None => false,
+        }
+    }
+
+    /// Wave 29: if the page's tree changed since it was last looked at, the browser shows html's
+    /// document of its serialization again, with the linked sheets' texts got so far, in place
+    /// (`Browser::restyle`: scroll position and selection kept; the controls keep what is typed,
+    /// which `sync_fields` wrote into the tree, and a select its choice). True if it did.
+    pub fn rerender(&mut self) -> bool
+        ensures shown {
+            result ≡ true → (sc : _) × (self.new.script ≡ Some sc) × (fs : _)
+              × (self.new.browser ≡ browse.restyle self.old.browser
+                    (specs.restyled self.old.browser.page.target self.old.sheet_texts
+                        (specs.ser_full sc.engine.st.host.dom.nodes sc.engine.st.host.dom.shape.kids)) fs)
+        }
+        ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+    {
+        if !self.script_live() {
+            return false;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let html = dom::serialize_full(&sc.engine.st.host.dom);
+        if html.as_slice() == sc.last.as_slice() {
+            self.script = Some(sc);
+            return false;
+        }
+        let url = copy(self.browser.target());
+        let d = html::page_x(html.as_slice(), url.as_slice(), self.sheet_texts.as_slice());
+        let bytes = print(&d);
+        let old = fields(&parse(self.browser.bytes()));
+        let now = fields(&d);
+        let fs = merged(old.as_slice(), now.as_slice());
+        self.browser.restyle(bytes, fs.as_slice());
+        let toks = html::tokenize(html.as_slice());
+        self.forms = html::forms(toks.as_slice(), url.as_slice());
+        if self.sheet_html.len() > 0 {
+            self.sheet_html = copy(html.as_slice());
+        }
+        self.page_html = copy(html.as_slice());
+        sc.last = html;
+        self.script = Some(sc);
+        true
+    }
+
+    /// Wave 29: writes what the browser holds of each control into the tree (a text field's
+    /// value as its `value` attribute, a checkbox's or radio button's state as its `checked`
+    /// attribute), each control's element found by its number (`Dom::control_node`), so that
+    /// scripts read what the user typed and a re-render keeps it. Then notes the tree as looked at.
+    fn sync_fields(&mut self) {
+        let fs = fields(&parse(self.browser.bytes()));
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return,
+        };
+        let mut h = sc.engine.swap_host(DomHost::new(dom::Dom::new(1, 1), 0, 0));
+        for f in fs.as_slice() {
+            let key = f.0.as_slice();
+            if key.len() == 0 {
+                continue;
+            }
+            let n = match dom::key_number(key) {
+                Some(k) => match h.dom.control_node(k) {
+                    Some(n) => n,
+                    None => continue,
+                },
+                None => continue,
+            };
+            let l = key[0];
+            if l == 116 || l == 84 || l == 112 || l == 80 {
+                let same = match h.dom.get_attribute(n, b"value") {
+                    Some(v) => v.as_slice() == f.1.as_slice(),
+                    None => f.1.len() == 0,
+                };
+                if !same {
+                    let _ = h.dom.set_attribute(n, b"value", f.1.as_slice());
+                }
+            } else if l == 99 || l == 114 {
+                if h.dom.get_attribute(n, b"checked").is_some() {
+                    let _ = h.dom.remove_attribute(n, b"checked");
+                }
+            } else if l == 67 || l == 82 {
+                if h.dom.get_attribute(n, b"checked").is_none() {
+                    let _ = h.dom.set_attribute(n, b"checked", b"");
+                }
+            }
+        }
+        let _ = sc.engine.swap_host(h);
+        sc.last = dom::serialize_full(&sc.engine.st.host.dom);
+        self.script = Some(sc);
+    }
+
+    /// Wave 29: dispatches an event of type `typ` at node `n` of the page's tree (more steps
+    /// given first, `EVENT_STEPS`), then runs the timers it made due at once. True if a listener
+    /// called `preventDefault`.
+    fn dispatch_at(&mut self, n: usize, typ: &[u8]) -> bool {
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        sc.engine.add_steps(EVENT_STEPS);
+        let (prevented, _) = dom::dispatch(&mut sc.engine, n, typ, &mut sc.errors);
+        self.script = Some(sc);
+        prevented
+    }
+
+    /// The element of the page's control `j` (the browser's field `j`, by the number in its key).
+    fn control_element(&self, j: usize) -> Option<usize> {
+        let (key, _) = self.browser.field(j);
+        let k = match dom::key_number(key.as_slice()) {
+            Some(k) => k,
+            None => return None,
+        };
+        match &self.script {
+            Some(sc) => sc.engine.st.host.dom.control_node(k),
+            None => None,
+        }
+    }
+
+    /// Wave 29: before the browser takes `input`: if the page's scripts are live and the input
+    /// activates link or control `k` of the page shown (a press of the button on it, or Enter or
+    /// Space on the selected one while not editing the address or typing), `click` is dispatched
+    /// at its element (a link's by `Dom::link_node`, a control's by `Dom::control_node`), with the
+    /// fields synced first. Returns whether a listener prevented the default action, and whether
+    /// any event was dispatched.
+    pub fn script_before(&mut self, input: &Input) -> (bool, bool) {
+        if !self.script_live() {
+            return (false, false);
+        }
+        let k = match self.activated(input) {
+            Some(k) => k,
+            None => return (false, false),
+        };
+        self.sync_fields();
+        let d = parse(self.browser.bytes());
+        let node = match doc::field_link(&d, k) {
+            Some(j) => self.control_element(j),
+            None => {
+                let t = self.browser.link(k);
+                match &self.script {
+                    Some(sc) => sc.engine.st.host.dom.link_node(self.browser.target(), t.as_slice()),
+                    None => None,
+                }
+            }
+        };
+        match node {
+            Some(n) => (self.dispatch_at(n, b"click"), true),
+            None => (false, false),
+        }
+    }
+
+    /// The link or control of the page shown that `input` activates, if any (as the browser's
+    /// `click` and `follow` choose it).
+    fn activated(&self, input: &Input) -> Option<usize> {
+        match input {
+            Input::Mouse(x, y, press) => {
+                if !*press {
+                    return None;
+                }
+                let px = if *x > 1023 { 1023 } else { *x };
+                let py = if *y > 767 { 767 } else { *y };
+                if px < browse::VIEW_X || py < browse::VIEW_Y {
+                    return None;
+                }
+                match self.browser.view().link_at(px - browse::VIEW_X, py - browse::VIEW_Y) {
+                    Some(k) => {
+                        if k < self.browser.link_count() { Some(k) } else { None }
+                    }
+                    None => None,
+                }
+            }
+            Input::Key(c) => {
+                if (*c == 10 || *c == 32) && !self.browser.editing() && self.browser.typing().is_none() {
+                    match self.browser.selected() {
+                        Some(k) => {
+                            if *c == 32 && doc::field_link(&parse(self.browser.bytes()), k).is_none() {
+                                None
+                            } else {
+                                Some(k)
+                            }
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Input::Loaded(_, _) => None,
+        }
+    }
+
+    /// Wave 29: after the browser took a key while typing into control `j` (`was` its value
+    /// before): `input` is dispatched at the control's element if the value changed, and
+    /// `change` if typing stopped. True if an event was dispatched.
+    pub fn script_typed(&mut self, j: usize, was: &[u8]) -> bool {
+        if !self.script_live() {
+            return false;
+        }
+        let (_, now) = self.browser.field(j);
+        let stopped = match self.browser.typing() {
+            Some(t) => t != j,
+            None => true,
+        };
+        if now.as_slice() == was && !stopped {
+            return false;
+        }
+        self.sync_fields();
+        let n = match self.control_element(j) {
+            Some(n) => n,
+            None => return false,
+        };
+        if now.as_slice() != was {
+            let _ = self.dispatch_at(n, b"input");
+        }
+        if stopped {
+            let _ = self.dispatch_at(n, b"change");
+        }
+        true
+    }
+
+    /// Wave 29: before the form of control `j` is submitted: `submit` is dispatched at the
+    /// control's `form` element. True if a listener prevented the submission.
+    pub fn script_submit(&mut self, j: usize) -> bool {
+        if !self.script_live() {
+            return false;
+        }
+        self.sync_fields();
+        let n = match self.control_element(j) {
+            Some(n) => n,
+            None => return false,
+        };
+        let form = match &self.script {
+            Some(sc) => sc.engine.st.host.dom.ancestor(n, b"form"),
+            None => None,
+        };
+        match form {
+            Some(f) => self.dispatch_at(f, b"submit"),
+            None => false,
+        }
+    }
+
+    /// Wave 29: the log lines (`console.log`, and `alert: ` lines) and error lines of the page's
+    /// scripts not yet taken.
+    pub fn take_script_log(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match &mut self.script {
+            Some(sc) => {
+                let log = sc.engine.st.host.log.as_slice();
+                if sc.taken < log.len() {
+                    out.extend_from_slice(&log[sc.taken..]);
+                    sc.taken = log.len();
+                }
+                for e in sc.errors.as_slice() {
+                    out.extend_from_slice(b"error: ");
+                    out.extend_from_slice(e.as_slice());
+                    out.push(10);
+                }
+                sc.errors = Vec::new();
+            }
+            None => {}
+        }
+        out
+    }
+}
+
+/// Wave 29: what `script_after` needs of the time before an input: whether a listener prevented
+/// the activation's default, the control being typed into and its value, and whether the input
+/// is a key.
+#[derive(Drop)]
+pub struct Before {
+    pub prevented: bool,
+    pub typing: Option<usize>,
+    pub was: Vec<u8>,
+    pub key: bool,
+}
+
+impl Session {
+    /// Wave 29: `script_before`, and what `script_after` needs.
+    pub fn script_note(&mut self, input: &Input) -> Before {
+        let (prevented, _) = self.script_before(input);
+        let typing = self.browser.typing();
+        let was = match typing {
+            Some(j) => self.browser.field(j).1,
+            None => Vec::new(),
+        };
+        let key = match input {
+            Input::Key(_) => true,
+            _ => false,
+        };
+        Before { prevented, typing, was, key }
+    }
+
+    /// Wave 29: after an input's effects: `input`/`change` for typing, then the page re-rendered
+    /// if its tree changed; the scripts are dropped once the browser no longer shows their page.
+    /// True if the screen changed.
+    pub fn script_after(&mut self, b: &Before) -> bool {
+        if !self.script_live() {
+            self.script = None;
+            return false;
+        }
+        if b.key {
+            match b.typing {
+                Some(j) => {
+                    let _ = self.script_typed(j, b.was.as_slice());
+                }
+                None => {}
+            }
+        }
+        self.rerender()
+    }
+}
+
+/// Notes the time each timer set since the last note was set: the page's clock now.
+fn note_starts(sc: &mut Scripted) {
+    let n = sc.engine.st.host.timers.len();
+    let k = sc.starts.len();
+    let c = sc.clock;
+    for _i in k..n {
+        sc.starts.push(c);
+    }
+}
+
+/// A timer's delay in whole milliseconds: dom keeps the bits of the (non-negative) number given to
+/// `setTimeout` (an IEEE double, which orders as its bits do), 0 for anything else. Its integer
+/// part, at most 2^40 (some 35 years).
+pub fn delay_ms(bits: usize) -> usize {
+    let e = (bits >> 52) & 2047;
+    if e < 1023 {
+        return 0;
+    }
+    let shift = e - 1023;
+    if shift >= 40 {
+        return 1 << 40;
+    }
+    let m = (bits & ((1 << 52) - 1)) | (1 << 52);
+    m >> (52 - shift)
+}
+
+/// The live timer due soonest by the page's clock, if one is due (set time plus delay at most the
+/// clock; the first such of the soonest).
+fn due(sc: &Scripted) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    let mut best_at: usize = 0;
+    let mut i: usize = 0;
+    for t in sc.engine.st.host.timers.as_slice() {
+        if t.live && i < sc.starts.len() {
+            let at = sc.starts[i].saturating_add(delay_ms(t.delay));
+            if at <= sc.clock && (best.is_none() || at < best_at) {
+                best = Some(i);
+                best_at = at;
+            }
+        }
+        i = i.saturating_add(1);
+    }
+    best
+}
+
+impl Session {
+    /// Wave 29: the idle step of the page's scripts, `now` a clock in milliseconds (the RTC's
+    /// time, as the shell's clock gives it): the page's clock moves on, then the timers due run,
+    /// soonest first, at most `PAGE_TIMERS` of them (more steps given first, `EVENT_STEPS`), then
+    /// the page is shown again if its tree changed (`rerender`). A timer set by a listener is
+    /// counted from the last tick before it. True if the screen changed.
+    pub fn script_tick(&mut self, now: usize) -> bool {
+        if !self.script_live() {
+            return false;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        note_starts(&mut sc);
+        let base = match sc.base {
+            Some(b) => b,
+            None => now,
+        };
+        sc.base = Some(base);
+        sc.clock = now.saturating_sub(base);
+        let mut ran = false;
+        for _r in 0..PAGE_TIMERS {
+            let b = match due(&sc) {
+                Some(b) => b,
+                None => break,
+            };
+            if !ran {
+                sc.engine.add_steps(EVENT_STEPS);
+                ran = true;
+            }
+            let out = dom::run_timer(&mut sc.engine, b, &mut sc.errors);
+            note_starts(&mut sc);
+            if out {
+                break;
+            }
+        }
+        self.script = Some(sc);
+        if !ran {
+            return false;
+        }
+        self.rerender()
+    }
+}

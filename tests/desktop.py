@@ -36,7 +36,9 @@ http://www.web.test:8092/inline.html (a form whose controls html shows in the pa
 type into its text field, Enter submits it: a POST of the values shown (dumps desktop3-f, -g).
 Wave 21 (forms3): then /order.html, a form with a checkbox and a select: Space checks the box,
 Enter on the select gives its next option, the button sends exactly those values (dumps
-desktop3-h, -i).
+desktop3-h, -i). Wave 29 (pagescript): then tests/web.py's /script.html, a page whose script
+builds part of it; Enter on its button runs the click listener, which changes the heading and
+sets a timer the idle step runs (dumps desktop3-j, -k).
 
 The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
 """
@@ -655,6 +657,14 @@ def third_session():
         ("keys", ["n", "ret"], ["desktop: web 1: submit POST %s/echo\n" % SITE,
                                 "desktop: web 1: got %s/echo (ECHO POST /echo) not-secure\n" % SITE]),
         ("dump", "i"),
+        # Wave 29: a page that runs its scripts (tests/web.py's /script.html): its script builds
+        # part of it; the button's click listener changes the heading and sets a timer.
+        ("keys", ["g"] + typed(SITE + "/script.html") + ["ret"],
+         ["desktop: web 1: got %s/script.html (Scripts) not-secure\n" % SITE,
+          "desktop: web 1: scripted %s/script.html" % SITE, "desktop: web 1: console: built 3\n"]),
+        ("dump", "j"),
+        ("keys", ["n", "ret"], ["desktop: web 1: console: clicked\n", "desktop: web 1: console: timer\n"]),
+        ("dump", "k"),
     ]
 
 
@@ -886,6 +896,7 @@ def main():
     requests.append(b"GET /order.html HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n")
     # Wave 21: the checkbox checked, the select's second option: exactly the values shown.
     requests.append(post(web.form_body([(b"user", b"ann"), (b"milk", b"yes"), (b"drink", b"c"), (b"go", b"Order")])))
+    requests.append(b"GET /script.html HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n")
     checks = [
         (ok1, "the first boot went as the model says"),
         (ok2, "the second boot went as the model says"),

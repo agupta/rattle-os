@@ -317,3 +317,11 @@ Enter in a text field or on a submit button submits through `nav::Session::input
 typing into a control is typed, not the panel; Esc with nothing loading stops typing. Tested by
 `tests/desktop.py` (third boot: a text field typed into and submitted, two dumps compared with the
 model).
+
+## Scripts (wave 29)
+
+The web worker calls nav's `scripts_begin` when a browser window's page has been shown (logged
+`desktop: web N: scripted URL (first line)`), `script_tick` for every window each tick with a
+clock of 200 ms a tick (the worker gets the RTC only in seconds), and logs each window's script
+lines as `desktop: web N: console: LINE`. tests/desktop.py's third boot opens tests/web.py's
+`/script.html` in a browser window and presses its button (dumps desktop3-j, -k, pixel-checked).

@@ -177,6 +177,8 @@ pub struct Web {
     /// Values asked of the main thread and not yet come.
     asked: usize,
     now: u64,
+    /// Wave 29: the clock of page scripts' timers: 200 ms (the main thread's tick) a tick.
+    clock: usize,
     out: Sender<Message>,
     /// The sessions whose window must be drawn again.
     dirty: Vec<usize>,
@@ -211,6 +213,7 @@ impl Web {
             entropy: Vec::new(),
             asked: 0,
             now: 0,
+            clock: 0,
             out,
             dirty: Vec::new(),
             live: true,
@@ -221,7 +224,7 @@ impl Web {
     pub fn finish(self) {
         let Web {
             tabs: _, st: _, cfg: _, seed: _, queue: _, built_in: _, anchors: _, entropy: _, asked: _,
-            now: _, out, dirty: _, live: _,
+            now: _, clock: _, out, dirty: _, live: _,
         } = self;
         let _rest = out.close();
     }
@@ -391,6 +394,31 @@ impl Web {
         self.log(line);
     }
 
+    /// Wave 29: the log lines of session i's page scripts not yet taken (`console.log`, `alert: `,
+    /// errors), each logged as `desktop: web N: console: LINE`.
+    fn script_log(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        let log = self.tabs[i].s.take_script_log();
+        let mut line = Vec::new();
+        for &b in log.as_slice() {
+            if b == 10 {
+                let mut out = Vec::new();
+                push_all(&mut out, b"desktop: web ");
+                push_number(&mut out, n);
+                push_all(&mut out, b": console: ");
+                push_all(&mut out, line.as_slice());
+                push_all(&mut out, b"\n");
+                self.log(out);
+                line = Vec::new();
+            } else {
+                line.push(b);
+            }
+        }
+    }
+
     /// After a step of session i's fetch: logs a page shown or an error page, and marks the window.
     fn after(&mut self, i: usize, p: Progress) {
         if i >= self.tabs.len() {
@@ -431,6 +459,10 @@ impl Web {
         self.after(i, p);
         match p {
             Progress::Shown => {
+                if i < self.tabs.len() && self.tabs[i].s.scripts_begin() {
+                    self.log_page(i, b"scripted");
+                }
+                self.script_log(i);
                 if i < self.tabs.len() {
                     let dropped = self.tabs[i].s.images_begin();
                     self.close_load(dropped);
@@ -652,6 +684,7 @@ impl Web {
         let depth = self.tabs[i].s.browser.depth();
         let target = wire::bytes::copy(self.tabs[i].s.browser.target());
         let out: Outcome = self.tabs[i].s.input_wait(input);
+        self.script_log(i);
         match &out.submitted {
             Some(Ok(sub)) => {
                 let mut line = Vec::new();
@@ -888,9 +921,21 @@ impl Web {
 
     fn tick(&mut self, now: u64) {
         self.now = now;
+        self.clock = self.clock.saturating_add(200);
         self.turn(stack::Input::Timer);
         for t in self.tabs.as_mut_slice() {
             t.s.now = now;
+        }
+        // Wave 29: the timers of each window's page scripts.
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let c = self.clock;
+            if self.tabs[i].s.script_tick(c) {
+                let n = self.tabs[i].n;
+                self.mark(n);
+            }
+            self.script_log(i);
+            i += 1;
         }
         match self.active() {
             Some(i) => {

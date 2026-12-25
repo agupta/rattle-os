@@ -56,6 +56,13 @@ does not apply to the node, gives `None`, `false` or the empty value and changes
   event at `node`, bubbling up to `window`. `dispatch_window` is the same for an event at
   `window` only.
 - `run_timers(engine, max, errors) -> exhausted` runs the queued timers.
+- (Wave 29) `run_timer(engine, b, errors) -> exhausted` runs timer `b` alone, if it is live (a
+  browser picks which timer is due). A timer's `delay` is the bit pattern of the number given to
+  `setTimeout` (a non-negative IEEE double, which orders as its bits do), 0 for anything else.
+- (Wave 29) `load_page(PageLimits, page) -> (Option<Engine<DomHost>>, PageOutcome)` is
+  `run_page` without the timers and with the engine returned, for a browser that keeps it for
+  the page's life (None if the heap budget cannot hold the engine's globals). `run_page_clicks`
+  is built on it.
 - `run_page(PageLimits, page) -> (DomHost, PageOutcome)` runs a whole page.
   `run_page_clicks(limits, page, ids)` then clicks each id in turn.
   `scripts_of(page)` lists a page's scripts. `clicks_of(page)` reads the ids of its
@@ -92,6 +99,32 @@ the page. An input prefix selects another mode:
 - `#full\n`: every tag is written.
 - `#parse\n` or `#tree\n`: the tree only, with no scripts (`serialize` or `serialize_full`).
 - `#doc\n`: prints `doc::print(html::page(..))`.
+- (Wave 29) `#show URL\n`: what nav's browser shows for the page at URL: `load_page` under nav's
+  page budgets, then `doc::print(html::page_x(serialize_full(tree), URL, []))`. tests/web.py and
+  tests/desktop.py build the demo as `build/domdemo` to give `gen/refdom.js` its tree.
+
+### Serialization (`src/ser.rt`, `specs/Ser.antt`)
+
+`serialize(dom)` omits the end tags HTML implies; `serialize_full(dom)` writes every end tag but a
+void element's. (Wave 29) `serialize_full` has a functional spec: `result ≡ specs.ser_full nodes
+kids`. `ser_full` is a walk with fuel over a stack of items (node, raw text, end tag): an element
+gives its start tag (`start_tag`: name, then each attribute as ` name="value"` with `&`, `"`
+escaped, `esc_value`), then its children (text escaped with `&`, `<`, `>`, `esc_text`; raw under
+`script`/`style`, `sf_raw`), then its end tag unless it is one of the 14 void elements
+(`sf_void`). The fuel `2·nodes + 2` is enough for any tree (each node is pushed once and gives at
+most one end item); that it is enough is not proved, only that the code's loop computes the same
+walk with the same fuel. Lemma `sf-go-step` (proofs/Ser.antt) unfolds one step.
+
+### Browser wiring (`src/wire.rt`, wave 29)
+
+- `Dom::link_node(base, target)`: the element a followed link is: the first `a` element with an
+  `href`, in document order, whose `href` resolved against `base` (html's `link_target`) is
+  `target`.
+- `Dom::control_node(k)`: the element control number `k` is: the `k`-th (from 0) `input`,
+  `textarea`, `button` or `select` inside a `form`, in document order (html numbers a page's form
+  controls the same way; a control's field key holds its number).
+- `Dom::ancestor(n, tag)`: the nearest element with that tag at or above n.
+- `key_number(key)`: the number in a field key (`s0003` gives 3).
 
 ## The tree: nesting rules
 
@@ -144,21 +177,13 @@ Where these rules differ from the HTML standard (and so from a browser):
 - The byte budget charges every new value. Replacing an attribute adds the size of the new data,
   and nothing is given back.
 
-## Browser wiring (not done; the crate is standalone)
+## Browser wiring (wave 29: done in nav)
 
-A browser would do the following:
-
-- On load, call `run_page(limits, bytes)` and render `html::page(&serialize(&host.dom), url)` in
-  place of `html::page(bytes, url)`.
-- On a click on a box, map the box to its node and call `dispatch(engine, node, "click", ..)`,
-  then `run_timers`. If `prevented` is false, do the default action (follow the link). Then
-  render `html::page(serialize(dom))` again.
-- On a form submit, dispatch `submit` at the form the same way. Submit only when `prevented` is
-  false.
-
-For this the browser would keep the `Engine<DomHost>` (from `engine_for`) for the page's life,
-and keep a map from render boxes back to node numbers. html's boxes do not carry node numbers
-today.
+nav's `Session` keeps one `Engine<DomHost>` per page shown (`nav/src/scripts.rt`): `load_page` on
+load, `dispatch` for clicks, `submit`, `input` and `change`, `run_timer` from the idle step, and
+html's document of `serialize_full` shown. It maps what the browser shows back to nodes with
+`link_node` and `control_node` (the rules above), not with node numbers in html's boxes. See nav's
+README, "Scripts".
 
 ## What is proved
 
@@ -260,6 +285,22 @@ old definition. Every `Agrees` theorem is still proved, unchanged in statement.
 `run_more` has the `Spent` invariant (`run-impl-Engine-H-run_more` in script's
 `proofs/Invariants.antt`): it never adds steps or heap.
 
+(Wave 29) One more addition to script, a clause only: `start` (and so `Engine` creation)
+`ensures budget { (result.0.st.steps ≤ limits.steps) × (result.0.st.limit ≡ limits.heap) }`.
+
+### Wave 29 (pagescript) statements
+
+- `serialize_full`: `result ≡ specs.ser_full dom.now.nodes dom.now.shape.kids` (above), with
+  `put_text` (`esc_text`), `put_value` (`esc_value`), `put_start` (`start_tag`), `put_end`
+  (`end_tag`) and the invariants `ser-push_items`, `ser-impl-Dom-2-put_full` and the answer
+  `ser-impl-Dom-2-put_full-loop-fuel-preserved` (proofs/Ser.antt).
+- `spent` clauses (`specs.Spent e.old.st e.new.st`: steps never grow, the heap limit never
+  changes) on `set_event`, `end_timer`, `dispatch`, `dispatch_window`, `run_timers` and
+  `run_timer`.
+- `engine_for` `budget`: an engine made has at most `limits.steps` steps and heap limit
+  `limits.heap`. `load_page` `budget`: the engine returned has at most `limits.script.steps`
+  steps left and heap limit `limits.script.heap` (loop invariant `page-load_page`).
+
 ### Mutation checks
 
 Each check broke the code, confirmed that the proof check fails, and restored the code:
@@ -276,6 +317,9 @@ Each check broke the code, confirmed that the proof check fails, and restored th
 | M8 | `clicks_of` loses its bound | index goal fails |
 | M9 | the `alert` line loses its newline | `Host::call` against `answer` fails |
 | M10 | `querySelectorAll` searches from the document | `node_method` fails |
+| M11 (wave 29) | `put_end` writes `<t>` without the `/` | `ser-put_end` fails (`end_tag`) |
+| M12 (wave 29) | `load_page` adds a step before `DOMContentLoaded` | `page-load_page` `budget` fails |
+| M13 (wave 29) | `run_timer` adds a step before the call | `page-run_timer` `spent` fails |
 
 ## Only tested
 
@@ -297,6 +341,12 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   runs out of steps and stops later scripts; the node budget holds; external scripts are listed),
   plus `queries`, `edits`, `edit_budgets` and `budgets_hold`.
 - **innerHTML**: `inner_html` and `set_inner_html`.
+- (Wave 29) **Full serialization, same page**: `page_full_corpus`: `html::page(serialize_full(..))`
+  equals `html::page(p)` on 9 of html's 12 model pages; on `blocks`, `inline` and `soup` the
+  bold/italic marks close at other places (misnested inline elements are closed where the
+  tree has them), which shows the same text. `load_keeps_engine` covers `load_page`.
+- (Wave 29) **The wiring rules**: `link_node`, `control_node` and `key_number` are tested through
+  nav's `scripts_of_a_page` and tests/web.py's scripted page (pixel-checked).
 
 ## Not established
 
@@ -321,6 +371,13 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   html's `specs.scripts`), so it agrees with html's tokenizer by construction; that the text a
   script element holds in the tree is that same text is tested (`script_text_in_tree`).
 - **`set_inner_html` and `inner_html`** have no specs.
+- (Wave 29) **`serialize` (implied end tags omitted)** has no spec; the browser uses
+  `serialize_full`, which has one. That `ser_full`'s fuel suffices for every tree is not proved
+  (if it ran out, the walk would stop early: the spec states the code's output exactly either
+  way). `link_node`, `control_node`, `ancestor` and `key_number` are only tested; `control_node`
+  agreeing with html's numbering of controls (`forms_of`) is not proved (html counts controls
+  in the token stream, `control_node` in the tree, which the tree builder can reorder in
+  misnested markup).
 - **No browser comparison.** No browser engine is on this machine. The JS reference DOM was
   written for this crate. It agrees with dom by construction on the deviations listed above, so
   it checks the binding and the script engine against node's JavaScript, not against a browser.

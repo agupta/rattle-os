@@ -242,6 +242,66 @@ http sheet refused and its https sheet used, each screen pixel-checked) and `she
 stated for plain steps only (as `ShowsDone`); `@import` is not followed; sheets are not cached;
 going back to a page shows it as it was left (restyled), without fetching its sheets again.
 
+### Scripts (wave 29, pagescript: `specs/Scripts.antt`, `src/scripts.rt`)
+
+An HTML page with inline scripts runs them. The session keeps one script engine and tree
+(`Session.script: Option<Scripted>`) for the page shown, and drops it when the browser shows
+another page. Scripts make no requests: the host has no network functions, and external scripts
+(`src` set) are not fetched or run.
+
+- `scripts_begin()`, called by the shell when a page has been shown (before `images_begin`): if the
+  page is the HTML page last noted from a 2xx response (`page_html`, same address and depth) and
+  has an inline script (`specs.scripted html = any_inline (html.specs.scripts (tokenize html))`),
+  its tree is built and its scripts and `DOMContentLoaded`/`load` listeners run (`dom::load_page`,
+  budgets `page_limits`), and the browser shows html's document of the tree's serialization in
+  place of the source's (`Browser::restyle`). `page_html` and the page's forms become those of
+  the serialization, so the links, images, sheets and forms nav uses are those of the document
+  shown. Clauses:
+  - `plain`: `result ≡ false → self.new.browser ≡ self.old.browser`;
+  - `none`: `specs.scripted self.old.page_html ≡ false → result ≡ false` (a page without inline
+    scripts is shown exactly as before: with `plain`, the browser is untouched);
+  - `shown`: `result ≡ true →` the engine `sc` kept is `self.new.script`, the browser is
+    `browse.restyle old (specs.restyled target [] (specs.ser_full sc.engine.st.host.dom.nodes
+    sc.engine.st.host.dom.shape.kids)) []` (html's `page_x` of dom's full serialization of the
+    returned tree, `specs.restyled` being `print (to_document_x url texts (tokenize html))`),
+    `page_html` is that serialization, and the engine is within the page budgets
+    (`steps ≤ specs.page_steps`, `limit ≡ specs.page_heap`);
+  - `kept`: the load, image fetch, jar and secure mark are unchanged (the padlock statements are
+    untouched: scripts never change `secure` or `marks`).
+  The tree is `DomOk` by dom's type invariant (a tree within its node and byte budgets).
+- `rerender()`: if the tree changed since it was last looked at, the browser shows html's
+  document of the new serialization (with the sheet texts got so far) in place (`restyle`:
+  scroll and selection kept; a text field being typed into stays so, a select keeps its choice).
+  `shown`: `result ≡ true → … browser ≡ browse.restyle old (specs.restyled target sheet_texts
+  (ser_full …)) fs`; `kept`: `result ≡ false → browser unchanged`.
+- Events, through `Session::input`/`input_wait` (`script_note` before the browser's step,
+  `script_after` after it): an input that activates link or control `k` (a press of the button
+  on it; Enter, or Space on a control, on the selected one while not editing the address or
+  typing) first writes the browser's field values into the tree (`value`, `checked`) and
+  dispatches `click` at its element: a control's by its number (`dom::Dom::control_node`, the
+  number in its field key), a link's by `dom::Dom::link_node` (the first `a` whose resolved
+  `href` is the link's target). If a listener called `preventDefault`, a `Load` the step made is
+  cancelled (`Browser::cancel`) and a `Submit` is skipped; otherwise a `Submit` first dispatches
+  `submit` at the control's `form` element, and is skipped if that is prevented. Typing into a
+  text field dispatches `input` when the value changed and `change` when typing stops. After any
+  of these, `rerender`.
+- `script_tick(now)`: the idle step (web: every tick, the clock is the monotonic clock in ms;
+  desktop: 200 ms a tick). Timers due by the page's clock run, soonest first, at most
+  `PAGE_TIMERS` (16) a tick, then `rerender`. A timer set by a listener counts from the last
+  tick before it. `setInterval` is not provided.
+- `take_script_log()`: the log lines (`console.log`, `alert: …`) and error lines not yet taken;
+  web prints each as `web: console: LINE`, desktop as `desktop: web N: console: LINE`. `alert`
+  is a log line, not a status line (not done).
+
+Budgets (`src/scripts.rt`, for 256 MiB test machines): `PAGE_STEPS` 1,000,000 steps for loading;
+`EVENT_STEPS` 200,000 more steps for each event or tick that runs a timer; `PAGE_HEAP` 262,144
+heap units (script's `Limits`; shared by all a page runs and never given back); depth 200
+(script measured under ~400 B a level, so under 80 KiB of the 8 MiB main stack); 20,000 tree
+nodes, 1 MiB of tree bytes, 64 KiB of log, 1,000 listeners and 1,000 timers.
+
+What is proved and what is tested is listed below ("Mutation checks", "What is only tested",
+"What is not established").
+
 ### Resolution (`specs/Resolve.antt`)
 
 - **`resolve`, `value`**: `result ≡ specs.resolve base t`. Every helper (`scan`, `has_scheme`,
@@ -628,10 +688,23 @@ clauses still held and only the property clauses could catch it.
 | `show`, `arrived` (the mark) | the mark not set on arrival | fails: `show`'s `clause-arrived` |
 | `is_https`, `no` | `is_https` answers false for `https:` | fails: `is_https`'s own clause |
 
+| `scripts_begin`, `none` (wave 29) | the `scripted` test removed | fails: `returns-clause-none` |
+| `scripts_begin`, `shown` (wave 29) | the page converted with the sheet texts instead of none | fails: `returns-clause-shown` |
+| `rerender`, `shown` (wave 29) | the last serialization converted instead of the new one | fails: `returns-clause-shown` |
+| `scripted` (`has_inline`, wave 29) | an external script counted as inline | fails: `scripts-has_inline` |
+
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.
 
 ## What is only tested
+
+- (Wave 29) **Scripts.** The mapping from a link or control to its element (`link_node`,
+  `control_node`), the events dispatched and their order, `preventDefault` cancelling a load or a
+  submission, the timers' clock and `rerender`'s field merge are tested: `scripts_of_a_page` and
+  `timer_delays` (`src/tests.rt`), and tests/web.py's `/script.html` (the script builds part of
+  the page, a submit button's click listener changes the heading and sets a timer, a link's
+  listener prevents following it; dumps x, y, z pixel-checked against the model, whose tree comes
+  from dom's `gen/refdom.js` under node), and tests/desktop.py (dumps desktop3-j, -k).
 
 - **The mark of a page on the history.** `marks` is kept by the code (`show` pushes, `input` pops
   one for each page the browser's history lost) and checked by the unit tests and by
@@ -688,6 +761,14 @@ bug would be caught.
 - **The jar taken back after each step** is stated since wave 19 (`merged`, `shared`).
 
 ## What is not established
+
+- (Wave 29) **Scripts.** `input` has no clause about events; `script_note`, `script_after`,
+  `script_tick`, `script_submit` and `script_typed` carry no `ensures`. The link rule picks the
+  first of several links with the same target. `control_node`'s numbering is not proved to agree
+  with html's. Going back to a scripted page shows the document as it was left (the browser's
+  history keeps the shown bytes); its scripts are not run again (the brief's history reload is
+  not done). The window title (desktop) is the source's title, not one a script set. External
+  scripts are not run.
 
 - **The texts of the built-in and error pages** are not specified (`src/pages.rt`). Only that an
   answer is shown under the resolved address is proved. Which error page goes with which `Error`

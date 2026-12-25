@@ -231,6 +231,9 @@ become a number). `trimmed` (`specs.trim_bounds`) also has a spec.
 
 ### The rest
 
+(Wave 29, an addition for dom's `load_page`) `start` `ensures budget { (result.0.st.steps ≤
+limits.steps) × (result.0.st.limit ≡ limits.heap) }`: an engine starts within the budgets given.
+
 - **Totality** (`#![total]`): the lexer, parser, evaluator, built-ins, printer and entry points
   end on every input and never panic. Recursion is bounded by explicit depth budgets (sizes in
   `proofs/Invariants.antt`): the parser's (1600) and the evaluator's `Limits::depth`, which every
