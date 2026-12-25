@@ -26,3 +26,15 @@ with open('src/pages.rt', 'w') as f:
     for p in files:
         f.write('    %s,\n' % lit(open(p, 'rb').read()))
     f.write('];\n')
+    # Pages with scripts, and what the node reference DOM (gen/refdom.js, via gen/check.sh) made of them.
+    sp = sorted(glob.glob('corpus/script/*.html'))
+    f.write('\npub const SCRIPT_NAMES: [&[u8]; %d] = [\n' % len(sp))
+    for p in sp:
+        f.write('    %s,\n' % lit(os.path.basename(p).encode()))
+    f.write('];\n\npub const SCRIPT_PAGES: [&[u8]; %d] = [\n' % len(sp))
+    for p in sp:
+        f.write('    %s,\n' % lit(open(p, 'rb').read()))
+    f.write('];\n\npub const SCRIPT_EXPECTED: [&[u8]; %d] = [\n' % len(sp))
+    for p in sp:
+        f.write('    %s,\n' % lit(open(p[:-5] + '.expected', 'rb').read()))
+    f.write('];\n')
