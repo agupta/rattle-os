@@ -293,7 +293,7 @@ text, and `link_at`, the selection's colours and `reveal_link` already work cell
 "block" of `block_of`/`block_start` (the relayout that keeps a page's place, `Relay.antt`, and the
 figure rows of `Screen.antt`) is now a run of joined blocks: doc's `layout-gaps` and
 `layout-pics-gaps` say `length (runs d)` gaps, the same for a page and its relayout (typing changes
-a Field's value, never which blocks are joined), so `relaid-place` and the other theorems keep
+a Field's value, never which blocks are joined), so `block-fits`, `relaid-top`, `fit-top` and the other theorems keep
 their statements and proofs. Tested: tests/forms.py's `/sentence.html` (dumps forms-i before and
 forms-j after typing into a field in a sentence, cycling a select and checking a label's checkbox)
 and tests/web.py's `/controls.html` (dump web-ctl), each pixel-checked against session.py's model
