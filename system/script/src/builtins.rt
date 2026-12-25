@@ -5,11 +5,11 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::eval::{invoke, make_error, host_call};
+use crate::eval::{make_error, host_call};
 use float::F64;
 
 /// The `i`th argument, undefined if missing.
-fn arg(args: &[Value], i: usize) -> Value
+pub fn arg(args: &[Value], i: usize) -> Value
     ensures { result ≡ specs.arg_at (drop i args.now) }
 {
     if i < args.len() { args[i] } else { Value::VUndef }
@@ -86,7 +86,7 @@ fn clamp(n: i64, len: usize) -> usize
 }
 
 /// A new array of values.
-fn new_array<H: Host>(st: &mut St<H>, vals: Vec<Value>) -> Done
+pub fn new_array<H: Host>(st: &mut St<H>, vals: Vec<Value>) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.new_array st.old vals }
 {
@@ -97,7 +97,7 @@ fn new_array<H: Host>(st: &mut St<H>, vals: Vec<Value>) -> Done
 }
 
 /// The elements of array c.
-fn elems_of<H: Host>(st: &St<H>, c: usize) -> Vec<Value>
+pub fn elems_of<H: Host>(st: &St<H>, c: usize) -> Vec<Value>
     ensures { result ≡ specs.elems st.now c }
 {
     let mut out = Vec::new();
@@ -175,14 +175,16 @@ pub fn is_method<H: Host>(st: &St<H>, v: Value, k: usize) -> bool
         Value::VStr(_) => {
             k == A_INDEXOF || k == A_SLICE || k == A_SUBSTRING || k == A_SPLIT || k == A_TOUPPERCASE
                 || k == A_TOLOWERCASE || k == A_TRIM || k == A_CHARAT || k == A_CHARCODEAT
-                || k == A_INCLUDES || k == A_CONCAT || k == A_TOSTRING
+                || k == A_INCLUDES || k == A_CONCAT || k == A_TOSTRING || k == A_STARTSWITH
+                || k == A_ENDSWITH
         }
         Value::VRef(c) => {
             let kd = kind(st, c);
             if kd == K_ARR {
                 k == A_PUSH || k == A_POP || k == A_MAP || k == A_FILTER || k == A_FOREACH
                     || k == A_CONCAT || k == A_JOIN || k == A_SLICE || k == A_INDEXOF
-                    || k == A_INCLUDES || k == A_TOSTRING
+                    || k == A_INCLUDES || k == A_TOSTRING || k == A_FIND || k == A_FINDINDEX
+                    || k == A_SOME || k == A_EVERY || k == A_REDUCE
             } else if kd == K_OBJ {
                 k == A_TOSTRING && prop_in(st, c, b"toString").is_none()
             } else {
@@ -247,6 +249,9 @@ fn string_method<H: Host>(st: &mut St<H>, s: usize, k: usize, args: &[Value], d:
     if k == A_CHARAT {
         return str_char_at(st, b, args, d);
     }
+    if k == A_STARTSWITH || k == A_ENDSWITH {
+        return str_affix(st, b, args, k == A_ENDSWITH, d);
+    }
     if k == A_TOUPPERCASE || k == A_TOLOWERCASE {
         let t = case_map(b.as_slice(), k == A_TOUPPERCASE);
         return string(st, t);
@@ -284,8 +289,45 @@ fn str_search<H: Host>(st: &mut St<H>, b: Vec<u8>, args: &[Value], includes: boo
     Done::DNormal(found_value(includes, at))
 }
 
+/// `startsWith(search, position)` and `endsWith(search, endPosition)`.
+fn str_affix<H: Host>(st: &mut St<H>, b: Vec<u8>, args: &[Value], ends: bool, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.str_affix d st.old b args.now ends) }
+{
+    let needle = match text(st, arg(args, 0), d) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    if !ends {
+        let n = match integer(st, arg(args, 1), d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        return Done::DNormal(Value::VBool(occurs(b.as_slice(), needle.as_slice(), clamp(n, b.len()))));
+    }
+    let e = match end_arg(st, arg(args, 1), b.len(), d) {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    let at = clamp(e, b.len());
+    if at < needle.len() {
+        return Done::DNormal(Value::VBool(false));
+    }
+    Done::DNormal(Value::VBool(matches_at(b.as_slice(), needle.as_slice(), at - needle.len())))
+}
+
+/// Whether `needle` occurs in `hay` at i, fitting before its end.
+fn occurs(hay: &[u8], needle: &[u8], i: usize) -> bool
+    ensures { result ≡ specs.occurs_in hay.now needle.now i }
+{
+    if i <= hay.len() && needle.len() <= hay.len() - i {
+        return matches_at(hay, needle, i);
+    }
+    false
+}
+
 /// What `indexOf` or `includes` gives for where the search string was found.
-fn found_value(includes: bool, at: Option<usize>) -> Value
+pub fn found_value(includes: bool, at: Option<usize>) -> Value
     ensures { result ≡ specs.found_value includes at }
 {
     if includes {
@@ -666,35 +708,9 @@ fn array_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, c: usize, k: 
     if k == A_POP {
         return Done::DNormal(pop_elem(st, c));
     }
+    let _ = p;
+    let _ = this;
     let vs = elems_of(st, c);
-    let len = vs.len();
-    if k == A_MAP || k == A_FILTER || k == A_FOREACH {
-        let f = arg(args.as_slice(), 0);
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < len {
-            // An element the callback removed reads as undefined, as in ECMAScript.
-            let e = elem_at(st, c, i);
-            let mut call_args = Vec::new();
-            call_args.push(e);
-            call_args.push(int(i));
-            call_args.push(this);
-            let r = match invoke(st, p, f, call_args, d) {
-                Done::DNormal(v) => v,
-                other => return other,
-            };
-            if k == A_MAP {
-                out.push(r);
-            } else if k == A_FILTER && truthy(st, r) {
-                out.push(e);
-            }
-            i += 1;
-        }
-        if k == A_FOREACH {
-            return Done::DNormal(Value::VUndef);
-        }
-        return new_array(st, out);
-    }
     if k == A_CONCAT {
         return array_concat(st, vs, args.as_slice());
     }
@@ -793,8 +809,107 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     if k == N_RANDOM {
         return random(st);
     }
+    if k == N_CREATE {
+        return object_create(st, arg(a, 0));
+    }
+    if k == N_GETPROTO {
+        return get_proto(st, arg(a, 0));
+    }
+    if k == N_SETPROTO {
+        return set_proto_of(st, arg(a, 0), arg(a, 1));
+    }
     let _ = p;
     type_error(st, A_M_NOT_FUNCTION)
+}
+
+/// `Object.create(p)`.
+fn object_create<H: Host>(st: &mut St<H>, p: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.object_create st.old p }
+{
+    let cell = match p {
+        Value::VRef(q) => {
+            if kind(st, q) != K_OBJ {
+                return type_error(st, A_M_UNSUPPORTED);
+            }
+            Cell::CInst(Value::VRef(q), Vec::new())
+        }
+        Value::VNull => Cell::CInst(Value::VNull, Vec::new()),
+        Value::VNative(n) => {
+            if n != N_OBJECT_PROTO {
+                return type_error(st, A_M_UNSUPPORTED);
+            }
+            Cell::CObj(Vec::new())
+        }
+        _ => return type_error(st, A_M_UNSUPPORTED),
+    };
+    match alloc(st, cell) {
+        Some(c) => Done::DNormal(Value::VRef(c)),
+        None => Done::DHalt(H_HEAP),
+    }
+}
+
+/// `Object.getPrototypeOf(v)`.
+fn get_proto<H: Host>(st: &mut St<H>, v: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.get_proto st.old v }
+{
+    match v {
+        Value::VUndef => type_error(st, A_M_NULL_PROP),
+        Value::VNull => type_error(st, A_M_NULL_PROP),
+        Value::VRef(c) => {
+            let kd = kind(st, c);
+            if kd == K_OBJ {
+                return Done::DNormal(proto(st, c));
+            }
+            if kd == K_ARR {
+                return Done::DNormal(Value::VNative(N_ARRAY_PROTO));
+            }
+            if kd == K_FUN || kd == K_BOUND {
+                return Done::DNormal(Value::VNative(N_FUNCTION_PROTO));
+            }
+            Done::DNormal(Value::VNull)
+        }
+        Value::VStr(_) => Done::DNormal(Value::VNative(N_STRING_PROTO)),
+        Value::VNum(_) => Done::DNormal(Value::VNative(N_NUMBER_PROTO)),
+        Value::VNative(n) => {
+            if n >= N_FIRST_FN {
+                return Done::DNormal(Value::VNative(N_FUNCTION_PROTO));
+            }
+            if n == N_OBJECT_PROTO {
+                return Done::DNormal(Value::VNull);
+            }
+            Done::DNormal(Value::VNative(N_OBJECT_PROTO))
+        }
+        Value::VHost(_) => Done::DNormal(Value::VNull),
+        Value::VBool(_) => Done::DNormal(Value::VNative(N_OBJECT_PROTO)),
+    }
+}
+
+/// `Object.setPrototypeOf(o, p)`: refused unless o is an object and p an older object, null or
+/// `Object.prototype`.
+fn set_proto_of<H: Host>(st: &mut St<H>, o: Value, p: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.set_proto_of st.old o p }
+{
+    let c = match o {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_UNSUPPORTED),
+    };
+    if kind(st, c) != K_OBJ {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    let ok = match p {
+        Value::VRef(q) => q < c && kind(st, q) == K_OBJ,
+        Value::VNull => true,
+        Value::VNative(n) => n == N_OBJECT_PROTO,
+        _ => false,
+    };
+    if !ok {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    set_proto(st, c, p);
+    Done::DNormal(Value::VRef(c))
 }
 
 /// Whether v is an array.

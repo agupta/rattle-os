@@ -1726,3 +1726,35 @@ From `image` on the display:
 - **Node as the reference for regexps**: run every case with `lastIndex` and the `d` flag
   (`m.indices`) to get every group's span in UTF-16 units; adding `g` unless `y` is given makes
   `lastIndex` count. 1707 cases agreed with the proved engine on the first run.
+
+## scriptobj (wave 30)
+
+- **Wildcard fallthrough clauses block the tactic**: a spec like
+  `param_one p st (Node.Spread x) more = …; param_one _ st n more = …` that a loop invariant
+  must unfold for an arbitrary node did not reduce (`loop-x-preserved` stayed open). Splitting
+  the per-element step into its own function with its own clause
+  (`bind_param … ensures sem { specs.param_bind … ≡ (result, st.new) }`) and keeping the loop
+  spec a plain `bool_then (param_bind …) (λ st1. param_go …)` made it go through. Put the
+  spec on the left of `≡` when the code's value is a tuple the tactic must match.
+- **Index arithmetic in a loop invariant**: `drop i args` with `i.saturating_add(1)` did not
+  prove; carrying the remaining list itself (`rest = rest_args(rest)`) did. For a counted walk,
+  `(i + n ≡ len)` plus `i += 1; n -= 1` proves the bound.
+- **A fit check in the spec beats a list lemma**: `startsWith` needs "the needle does not fit,
+  so it does not occur". Stating `occurs_in b n i = cond (leb (i + length n) (length b))
+  (occurs_at b n i) false` (equally faithful) let the code call the existing `matches_at`
+  with its precondition, with no induction lemma.
+- **Measures take references bare**: in `loop-j-measure`, write `length now.needle`, not
+  `length now.needle.now` (the error says so).
+- **An owned `Vec` argument is not a reference**: in a clause write `args`, not `args.now`.
+- **Callee size below caller**: a helper called from `array_call` (size `8d+2`) that calls
+  `call_back` (size `8d`) must sit at `8d+1`; if it would need a further helper, inline the
+  loop instead.
+- **Mutual cycles in the heap**: a prototype chain walk proves its end by construction if links
+  may only point to older cells (`p < c`); the code checks it at each step and the spec says the
+  same, so no fuel argument about acyclicity is needed (fuel is still `length cells + 1`).
+- **Testing with node**: `tools/rbuild fetch //script/demo:demo OUT` then
+  `diff <(node - < f.js) <(OUT < f.js)` before writing the corpus; `--test_output=errors`
+  shows a failing corpus case's text.
+- **Several mutation checks in one build**: put each mutation in a different function and
+  check that every one of them is named in its own `error:` line; that is one build, not one per
+  mutant.

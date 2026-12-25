@@ -5,7 +5,7 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::builtins::{call_method, is_method, native};
+use crate::builtins::{call_method, native, arg, elems_of, new_array, found_value};
 
 /// Node i of the program (`Nothing` out of range).
 pub fn node(p: &Program, i: usize) -> Node
@@ -82,6 +82,16 @@ pub fn ev_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, d: us
             };
             return key_get(st, ov, Value::VStr(k), d);
         }
+        Node::Opt(o, r) => {
+            let v = match ev_expr(st, p, env, o, d) {
+                Done::DNormal(v) => v,
+                other => return other,
+            };
+            if nullish_value(v) {
+                return Done::DNormal(Value::VUndef);
+            }
+            return opt_rest(st, p, env, v, r, d);
+        }
         Node::Index(o, i) => {
             let ov = match ev_expr(st, p, env, o, d) {
                 Done::DNormal(v) => v,
@@ -138,9 +148,26 @@ fn ev_list<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize,
 {
     let mut vals = Vec::new();
     for &x in items(p, s, n) {
-        match ev_expr(st, p, env, x, d) {
-            Done::DNormal(v) => vals.push(v),
-            other => return Err(other),
+        match node(p, x) {
+            Node::Spread(e) => {
+                let v = match ev_expr(st, p, env, e, d) {
+                    Done::DNormal(v) => v,
+                    other => return Err(other),
+                };
+                let c = match v {
+                    Value::VRef(c) => c,
+                    _ => return Err(type_error(st, A_M_UNSUPPORTED)),
+                };
+                if kind(st, c) != K_ARR {
+                    return Err(type_error(st, A_M_UNSUPPORTED));
+                }
+                let vs = elems_of(st, c);
+                vals.extend_from_slice(vs.as_slice());
+            }
+            _ => match ev_expr(st, p, env, x, d) {
+                Done::DNormal(v) => vals.push(v),
+                other => return Err(other),
+            },
         }
     }
     Ok(vals)
@@ -177,6 +204,20 @@ fn object_lit<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usi
                 };
                 if !set_prop(st, c, k, v) {
                     return Done::DHalt(H_HEAP);
+                }
+            }
+            Node::PropC(ke, e) => {
+                let kv = match ev_expr(st, p, env, ke, d) {
+                    Done::DNormal(v) => v,
+                    other => return other,
+                };
+                let v = match ev_expr(st, p, env, e, d) {
+                    Done::DNormal(v) => v,
+                    other => return other,
+                };
+                match put_key(st, Value::VRef(c), kv, v, d) {
+                    Done::DNormal(_) => {}
+                    other => return other,
                 }
             }
             _ => {}
@@ -439,6 +480,9 @@ fn binary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, a: usize,
     if op == OP_IN {
         return has_key(st, va, vb, d);
     }
+    if op == OP_INSTANCEOF {
+        return instance_of(st, va, vb);
+    }
     binop(st, op, va, vb, d)
 }
 
@@ -526,15 +570,13 @@ fn call<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize, n:
                 all.extend_from_slice(args.as_slice());
                 return host_call(st, HOST_METHOD, all);
             }
-            if is_method(st, this, k) {
-                return call_method(st, p, this, k, args, d);
-            }
             let f = match get_key(st, this, Value::VStr(k), d) {
                 Done::DNormal(v) => v,
                 other => return other,
             };
-            invoke(st, p, f, args, d)
+            invoke_this(st, p, f, this, args, d)
         }
+        Node::Index(o, i) => call_index(st, p, env, o, i, s, n, d),
         _ => {
             let f = match ev_expr(st, p, env, c, d) {
                 Done::DNormal(v) => v,
@@ -549,23 +591,399 @@ fn call<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize, n:
     }
 }
 
-/// Calls a function value.
+/// `o[i](args)`: called with `this` o.
+fn call_index<H: Host>(st: &mut St<H>, p: &Program, env: usize, o: usize, i: usize, s: usize, n: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.call_index (specs.ev H-Host.answer p.now d) st.old env o i s n) }
+{
+    let ov = match ev_expr(st, p, env, o, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let iv = match ev_expr(st, p, env, i, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let f = match key_get(st, ov, iv, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let args = match ev_list(st, p, env, s, n, d) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    invoke_this(st, p, f, ov, args, d)
+}
+
+/// Calls a function value with `this` undefined.
 pub fn invoke<H: Host>(st: &mut St<H>, p: &Program, f: Value, args: Vec<Value>, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.invoke (specs.ev H-Host.answer p.now d) st.old f args) }
 {
+    invoke_this(st, p, f, Value::VUndef, args, d)
+}
+
+/// Calls a function value with `this`.
+pub fn invoke_this<H: Host>(st: &mut St<H>, p: &Program, f: Value, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.invoke_this (specs.ev H-Host.answer p.now d) st.old f this args) }
+{
     match f {
         Value::VRef(c) => {
-            if kind(st, c) != K_FUN {
-                return type_error(st, A_M_NOT_FUNCTION);
+            let kd = kind(st, c);
+            if kd == K_FUN {
+                let (fnode, fenv) = fun_at(st, c);
+                return call_fun(st, p, fnode, fenv, this, args, d);
             }
-            let (fnode, fenv) = fun_at(st, c);
-            call_fun(st, p, fnode, fenv, args, d)
+            if kd == K_BOUND {
+                let (g, t, bargs) = bound_at(st, c);
+                let mut all = bargs;
+                all.extend_from_slice(args.as_slice());
+                return call_back(st, p, g, t, all, d);
+            }
+            type_error(st, A_M_NOT_FUNCTION)
         }
-        Value::VNative(k) => native(st, p, k, args, d),
+        Value::VNative(k) => {
+            if k >= M_STR {
+                return native_method(st, p, k, this, args, d);
+            }
+            native(st, p, k, args, d)
+        }
         Value::VHost(k) => host_call(st, k, args),
         _ => type_error(st, A_M_NOT_FUNCTION),
     }
+}
+
+/// A call that takes a level of depth (`fn` of the evaluator's spec): built-ins that call back
+/// into the script call through it.
+pub fn call_back<H: Host>(st: &mut St<H>, p: &Program, f: Value, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) ((specs.ev H-Host.answer p.now d).fn st.old f this args) }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    invoke_this(st, p, f, this, args, d - 1)
+}
+
+/// The arguments after the first.
+fn rest_args(args: &[Value]) -> Vec<Value>
+    ensures { result ≡ drop 1 args.now }
+{
+    let mut out = Vec::new();
+    if args.len() > 1 {
+        out.extend_from_slice(&args[1..args.len()]);
+    }
+    out
+}
+
+/// Whether a value can be called.
+fn callable<H: Host>(st: &St<H>, f: Value) -> bool
+    ensures { result ≡ specs.callable st.now f }
+{
+    match f {
+        Value::VRef(c) => {
+            let kd = kind(st, c);
+            kd == K_FUN || kd == K_BOUND
+        }
+        Value::VNative(k) => k >= N_FIRST_FN,
+        Value::VHost(k) => k < HOST_OBJ,
+        _ => false,
+    }
+}
+
+/// The arguments `f.apply` passes: an array's elements, none for undefined or null.
+fn apply_args<H: Host>(st: &St<H>, v: Value) -> Option<Vec<Value>>
+    ensures { result ≡ specs.apply_args st.now v }
+{
+    match v {
+        Value::VUndef => Some(Vec::new()),
+        Value::VNull => Some(Vec::new()),
+        Value::VRef(c) => if kind(st, c) == K_ARR { Some(elems_of(st, c)) } else { None },
+        _ => None,
+    }
+}
+
+/// `f.bind(t, ...args)`.
+fn bind_fn<H: Host>(st: &mut St<H>, f: Value, args: &[Value]) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.bind_fn st.old f args.now }
+{
+    if !callable(st, f) {
+        return type_error(st, A_M_NOT_FUNCTION);
+    }
+    match alloc(st, Cell::CBound(f, arg(args, 0), rest_args(args))) {
+        Some(c) => Done::DNormal(Value::VRef(c)),
+        None => Done::DHalt(H_HEAP),
+    }
+}
+
+/// A method of functions (`call`, `apply`, `bind`, `toString`) on `this`.
+fn fun_method<H: Host>(st: &mut St<H>, p: &Program, a: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.fun_method (specs.ev H-Host.answer p.now d) st.old a this args) }
+{
+    if a == A_CALL {
+        let t = arg(args.as_slice(), 0);
+        let rest = rest_args(args.as_slice());
+        return call_back(st, p, this, t, rest, d);
+    }
+    if a == A_APPLY {
+        let t = arg(args.as_slice(), 0);
+        return match apply_args(st, arg(args.as_slice(), 1)) {
+            Some(list) => call_back(st, p, this, t, list, d),
+            None => type_error(st, A_M_UNSUPPORTED),
+        };
+    }
+    if a == A_BIND {
+        return bind_fn(st, this, args.as_slice());
+    }
+    call_method(st, p, this, a, args, d)
+}
+
+/// Method value `VNative(k)` called with `this`.
+fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.native_method (specs.ev H-Host.answer p.now d) st.old k this args) }
+{
+    if k >= M_FUN {
+        return fun_method(st, p, k - M_FUN, this, args, d);
+    }
+    if k >= M_OBJ {
+        return object_call(st, p, this, k - M_OBJ, args, d);
+    }
+    if k >= M_NUM {
+        return call_method(st, p, this, k - M_NUM, args, d);
+    }
+    if k >= M_ARR {
+        return array_call(st, p, this, k - M_ARR, args, d);
+    }
+    match this {
+        Value::VStr(_) => call_method(st, p, this, k.saturating_sub(M_STR), args, d),
+        _ => type_error(st, A_M_NOT_FUNCTION),
+    }
+}
+
+/// Whether v has own property k (`specs.own_has`).
+fn own_has<H: Host>(st: &St<H>, v: Value, k: &[u8]) -> bool
+    ensures { result ≡ specs.own_has st.now v k.now }
+{
+    match v {
+        Value::VRef(c) => {
+            if kind(st, c) == K_ARR {
+                if bytes_eq(k, b"length") {
+                    return true;
+                }
+                return match index_of_key(k) {
+                    Some(i) => i < count(st, c),
+                    None => false,
+                };
+            }
+            match prop_in(st, c, k) {
+                Some(_) => true,
+                None => false,
+            }
+        }
+        Value::VStr(s) => {
+            if bytes_eq(k, b"length") {
+                return true;
+            }
+            match index_of_key(k) {
+                Some(i) => i < str_of(st, s).len(),
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// A method of objects on `this`.
+fn object_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.object_call (specs.ev H-Host.answer p.now d) st.old this a args) }
+{
+    if a == A_HASOWNPROPERTY {
+        let k = match to_text(st, arg(args.as_slice(), 0), d) {
+            Ok(k) => k,
+            Err(h) => return Done::DHalt(h),
+        };
+        return Done::DNormal(Value::VBool(own_has(st, this, k.as_slice())));
+    }
+    call_method(st, p, this, a, args, d)
+}
+
+/// A method of arrays on `this`.
+fn array_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.array_call (specs.ev H-Host.answer p.now d) st.old this a args) }
+{
+    let c = match this {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    };
+    if kind(st, c) != K_ARR {
+        return type_error(st, A_M_NOT_FUNCTION);
+    }
+    if a == A_MAP || a == A_FILTER || a == A_FOREACH {
+        let f = arg(args.as_slice(), 0);
+        let t = arg(args.as_slice(), 1);
+        return array_each(st, p, c, a, f, t, d);
+    }
+    if a == A_FIND || a == A_FINDINDEX || a == A_SOME || a == A_EVERY {
+        let f = arg(args.as_slice(), 0);
+        let t = arg(args.as_slice(), 1);
+        return array_find(st, p, c, a, f, t, d);
+    }
+    if a == A_REDUCE {
+        return array_reduce(st, p, c, args, d);
+    }
+    call_method(st, p, this, a, args, d)
+}
+
+/// What `map`, `filter` or `forEach` keeps of element e whose callback gave r.
+fn each_out<H: Host>(st: &St<H>, k: usize, out: Vec<Value>, e: Value, r: Value) -> Vec<Value>
+    ensures { result ≡ specs.each_out st.now k out e r }
+{
+    let mut out = out;
+    if k == A_MAP {
+        out.push(r);
+    } else if k == A_FILTER {
+        if truthy(st, r) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// The result of `map`, `filter` or `forEach`.
+fn each_end<H: Host>(st: &mut St<H>, k: usize, out: Vec<Value>) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.each_end st.old k out }
+{
+    if k == A_FOREACH {
+        return Done::DNormal(Value::VUndef);
+    }
+    new_array(st, out)
+}
+
+/// `map`, `filter` or `forEach` (k) of array c with callback f and its `this` t.
+fn array_each<H: Host>(st: &mut St<H>, p: &Program, c: usize, k: usize, f: Value, t: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.array_each (specs.ev H-Host.answer p.now d) st.old c k f t) }
+{
+    let len = count(st, c);
+    let mut n = len;
+    let mut i: usize = 0;
+    let mut out: Vec<Value> = Vec::new();
+    while n > 0 {
+        let e = elem_at(st, c, i);
+        let mut cargs = Vec::new();
+        cargs.push(e);
+        cargs.push(count_value(i));
+        cargs.push(Value::VRef(c));
+        let r = match call_back(st, p, f, t, cargs, d) {
+            Done::DNormal(v) => v,
+            other => return other,
+        };
+        out = each_out(st, k, out, e, r);
+        i += 1;
+        n -= 1;
+    }
+    each_end(st, k, out)
+}
+
+/// `find`, `findIndex`, `some` or `every` (k) of array c with callback f and its `this` t.
+fn array_find<H: Host>(st: &mut St<H>, p: &Program, c: usize, k: usize, f: Value, t: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.array_find (specs.ev H-Host.answer p.now d) st.old c k f t) }
+{
+    let len = count(st, c);
+    let mut n = len;
+    let mut i: usize = 0;
+    while n > 0 {
+        let e = elem_at(st, c, i);
+        let mut cargs = Vec::new();
+        cargs.push(e);
+        cargs.push(count_value(i));
+        cargs.push(Value::VRef(c));
+        let r = match call_back(st, p, f, t, cargs, d) {
+            Done::DNormal(v) => v,
+            other => return other,
+        };
+        if find_stop(k, truthy(st, r)) {
+            return Done::DNormal(find_hit(k, e, i));
+        }
+        i += 1;
+        n -= 1;
+    }
+    Done::DNormal(find_miss(k))
+}
+
+fn find_stop(k: usize, b: bool) -> bool
+    ensures { result ≡ specs.find_stop k b }
+{
+    if k == A_EVERY { !b } else { b }
+}
+
+fn find_hit(k: usize, e: Value, i: usize) -> Value
+    ensures { result ≡ specs.find_hit k e i }
+{
+    if k == A_FIND {
+        e
+    } else if k == A_FINDINDEX {
+        found_value(false, Some(i))
+    } else {
+        Value::VBool(k != A_EVERY)
+    }
+}
+
+fn find_miss(k: usize) -> Value
+    ensures { result ≡ specs.find_miss k }
+{
+    if k == A_FIND {
+        Value::VUndef
+    } else if k == A_FINDINDEX {
+        found_value(false, None)
+    } else {
+        Value::VBool(k == A_EVERY)
+    }
+}
+
+/// `reduce(f, init)` of array c.
+fn array_reduce<H: Host>(st: &mut St<H>, p: &Program, c: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.array_reduce (specs.ev H-Host.answer p.now d) st.old c args) }
+{
+    let f = arg(args.as_slice(), 0);
+    let len = count(st, c);
+    let mut acc = Value::VUndef;
+    let mut i: usize = 0;
+    let mut n = len;
+    if args.len() >= 2 {
+        acc = arg(args.as_slice(), 1);
+    } else {
+        if len == 0 {
+            return type_error(st, A_M_UNSUPPORTED);
+        }
+        acc = elem_at(st, c, 0);
+        i = 1;
+        n = len - 1;
+    }
+    while n > 0 {
+        let e = elem_at(st, c, i);
+        let mut cargs = Vec::new();
+        cargs.push(acc);
+        cargs.push(e);
+        cargs.push(count_value(i));
+        cargs.push(Value::VRef(c));
+        acc = match call_back(st, p, f, Value::VUndef, cargs, d) {
+            Done::DNormal(v) => v,
+            other => return other,
+        };
+        i += 1;
+        n -= 1;
+    }
+    Done::DNormal(acc)
 }
 
 pub fn host_call<H: Host>(st: &mut St<H>, k: usize, args: Vec<Value>) -> Done
@@ -596,20 +1014,47 @@ fn bind_params<H: Host>(st: &mut St<H>, p: &Program, sc: usize, s: usize, n: usi
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (result, st.new) ≡ specs.bind_params p.now st.old sc s n args.now }
 {
-    let mut i = 0;
+    let mut rest: Vec<Value> = Vec::new();
+    rest.extend_from_slice(args);
     for &x in items(p, s, n) {
-        let name = match node(p, x) {
-            Node::Ident(a) => a,
-            _ => 0,
-        };
-        let v = if i < args.len() { args[i] } else { Value::VUndef };
-        if !add_bind(st, sc, Bind { name, val: v, konst: false, ready: true }) {
+        if !bind_param(st, p, sc, rest.as_slice(), x) {
             return false;
         }
-        i = i.saturating_add(1);
+        rest = rest_args(rest.as_slice());
     }
     true
 }
+
+/// Binds parameter node x to argument i (a rest parameter to the arguments from i on).
+fn bind_param<H: Host>(st: &mut St<H>, p: &Program, sc: usize, args: &[Value], x: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.param_bind p.now st.old sc args.now (specs.node_at p.now x) ≡ (result, st.new) }
+{
+    match node(p, x) {
+        Node::Spread(y) => {
+            let name = match node(p, y) {
+                Node::Ident(a) => a,
+                _ => 0,
+            };
+            let mut all = Vec::new();
+            all.extend_from_slice(args);
+            let c = match alloc(st, Cell::CArr(all)) {
+                Some(c) => c,
+                None => return false,
+            };
+            return add_bind(st, sc, Bind { name, val: Value::VRef(c), konst: false, ready: true });
+        }
+        other => {
+            let name = match other {
+                Node::Ident(a) => a,
+                _ => 0,
+            };
+            let v = if args.len() > 0 { args[0] } else { Value::VUndef };
+            return add_bind(st, sc, Bind { name, val: v, konst: false, ready: true });
+        }
+    }
+}
+
 
 /// Binds each `var` name not yet bound in scope sc to undefined.
 fn bind_vars<H: Host>(st: &mut St<H>, p: &Program, sc: usize, s: usize, n: usize) -> bool
@@ -633,10 +1078,21 @@ fn bind_vars<H: Host>(st: &mut St<H>, p: &Program, sc: usize, s: usize, n: usize
     true
 }
 
-/// Calls function node `fnode` closed over scope `fenv`.
-pub fn call_fun<H: Host>(st: &mut St<H>, p: &Program, fnode: usize, fenv: usize, args: Vec<Value>, d: usize) -> Done
+/// Sets `this` in the scope of a call, if the function uses it (has it as a `var` name).
+fn bind_this<H: Host>(st: &mut St<H>, sc: usize, this: Value)
     ensures spent { specs.Spent st.old st.new }
-    ensures sem { specs.Agrees (st.new, result) (specs.call_fun (specs.ev H-Host.answer p.now d) st.old fnode fenv args) }
+    ensures sem { st.new ≡ specs.bind_this st.old sc this }
+{
+    match bind_in(st, sc, A_THIS) {
+        Some(i) => set_bind(st, sc, i, Bind { name: A_THIS, val: this, konst: true, ready: true }),
+        None => {}
+    }
+}
+
+/// Calls function node `fnode` closed over scope `fenv`, with `this`.
+pub fn call_fun<H: Host>(st: &mut St<H>, p: &Program, fnode: usize, fenv: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.call_fun (specs.ev H-Host.answer p.now d) st.old fnode fenv this args) }
 {
     let (ps, pn, bs, bn, vs, vn) = match node(p, fnode) {
         Node::Func(_, ps, pn, bs, bn, vs, vn, _) => (ps, pn, bs, bn, vs, vn),
@@ -652,6 +1108,7 @@ pub fn call_fun<H: Host>(st: &mut St<H>, p: &Program, fnode: usize, fenv: usize,
     if !bind_vars(st, p, sc, vs, vn) {
         return Done::DHalt(H_HEAP);
     }
+    bind_this(st, sc, this);
     match hoist(st, p, sc, bs, bn) {
         Done::DNormal(_) => {}
         other => return other,
@@ -839,6 +1296,7 @@ pub fn ev_stmt<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, d: us
         }
         Node::Try(b, prm, h, f) => return try_stmt(st, p, env, b, prm, h, f, d),
         Node::Block(s, n) => return block(st, p, env, s, n, d),
+        Node::Switch(e, cs, cn, ss, sn) => return switch_stmt(st, p, env, e, cs, cn, ss, sn, d),
         Node::Expr(e) => return ev_expr(st, p, env, e, d),
         _ => return Done::DNormal(Value::VUndef),
     }
@@ -925,6 +1383,149 @@ fn block<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize, d
         other => return other,
     }
     run_list(st, p, sc, s, n, d)
+}
+
+fn switch_stmt<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, cs: usize, cn: usize, ss: usize, sn: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.switch_stmt (specs.ev H-Host.answer p.now d) st.old env e cs cn ss sn) }
+{
+    let v = match ev_expr(st, p, env, e, d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    if !has_lexical(p, ss, sn) {
+        return switch_in(st, p, env, v, cs, cn, ss, sn, d);
+    }
+    let sc = match alloc(st, Cell::CScope(env, Vec::new())) {
+        Some(c) => c,
+        None => return Done::DHalt(H_HEAP),
+    };
+    match hoist(st, p, sc, ss, sn) {
+        Done::DNormal(_) => {}
+        other => return other,
+    }
+    switch_in(st, p, sc, v, cs, cn, ss, sn, d)
+}
+
+fn switch_in<H: Host>(st: &mut St<H>, p: &Program, sc: usize, v: Value, cs: usize, cn: usize, ss: usize, sn: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.switch_in (specs.ev H-Host.answer p.now d) st.old sc v cs cn ss sn) }
+{
+    let found = match case_find(st, p, sc, v, cs, cn, d) {
+        Ok(f) => f,
+        Err(e) => return e,
+    };
+    let at = match found {
+        Some(a) => a,
+        None => match default_at(p, cs, cn) {
+            Some(a) => a,
+            None => return Done::DNormal(Value::VUndef),
+        },
+    };
+    let r = run_from(st, p, sc, ss, sn, at, d);
+    switch_done(r)
+}
+
+fn nullish_value(v: Value) -> bool
+    ensures { result ≡ specs.nullish_value v }
+{
+    match v {
+        Value::VUndef => true,
+        Value::VNull => true,
+        _ => false,
+    }
+}
+
+/// The rest r of an optional chain, with the hidden name A_OPT bound to v in a new scope.
+fn opt_rest<H: Host>(st: &mut St<H>, p: &Program, env: usize, v: Value, r: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.opt_rest (specs.ev H-Host.answer p.now d) st.old env v r) }
+{
+    let sc = match alloc(st, Cell::CScope(env, Vec::new())) {
+        Some(c) => c,
+        None => return Done::DHalt(H_HEAP),
+    };
+    if !add_bind(st, sc, Bind { name: A_OPT, val: v, konst: true, ready: true }) {
+        return Done::DHalt(H_HEAP);
+    }
+    ev_expr(st, p, sc, r, d)
+}
+
+/// `break` ends a switch normally.
+fn switch_done(r: Done) -> Done
+    ensures { result ≡ specs.switch_done r }
+{
+    match r {
+        Done::DBreak => Done::DNormal(Value::VUndef),
+        other => other,
+    }
+}
+
+/// The first `case` clause (in order, skipping `default`) whose test is strictly equal to v.
+fn case_find<H: Host>(st: &mut St<H>, p: &Program, env: usize, v: Value, cs: usize, cn: usize, d: usize) -> Result<Option<usize>, Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.case_find (specs.ev H-Host.answer p.now d) st.old env v (specs.items p.now cs cn)) }
+{
+    for &x in items(p, cs, cn) {
+        match node(p, x) {
+            Node::Case(t, at) => {
+                if t != 0 {
+                    let tv = match ev_expr(st, p, env, t, d) {
+                        Done::DNormal(tv) => tv,
+                        other => return Err(other),
+                    };
+                    if strict_eq(st, v, tv) {
+                        return Ok(Some(at));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Where the `default` clause's statements start, if there is one.
+fn default_at(p: &Program, cs: usize, cn: usize) -> Option<usize>
+    ensures { result ≡ specs.default_at p.now (specs.items p.now cs cn) }
+{
+    for &x in items(p, cs, cn) {
+        match node(p, x) {
+            Node::Case(t, at) => {
+                if t == 0 {
+                    return Some(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The statements of list (s, n) from index `at` on.
+fn items_from<'a>(p: &'a Program, s: usize, n: usize, at: usize) -> &'a [usize]
+    ensures { result.now ≡ drop at (specs.items p.now s n) }
+{
+    let all = items(p, s, n);
+    if at < all.len() {
+        &all[at..all.len()]
+    } else {
+        &all[all.len()..all.len()]
+    }
+}
+
+/// Runs the statements of list (s, n) from index `at` on, stopping at an abrupt completion.
+fn run_from<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize, at: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.run_go (specs.ev H-Host.answer p.now d) st.old env (drop at (specs.items p.now s n))) }
+{
+    for &x in items_from(p, s, n, at) {
+        match ev_stmt(st, p, env, x, d) {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+    }
+    Done::DNormal(Value::VUndef)
 }
 
 /// What a loop body's completion means for the loop: `Some` of the loop's own result (break
@@ -1298,6 +1899,19 @@ fn new_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize
         Node::Ident(a) => a,
         _ => 0,
     };
+    if !(a == A_ERROR || a == A_TYPEERROR || a == A_RANGEERROR || a == A_REFERENCEERROR || a == A_SYNTAXERROR
+        || a == A_OBJECT || a == A_ARRAY)
+    {
+        let f = match ev_expr(st, p, env, c, d) {
+            Done::DNormal(v) => v,
+            other => return other,
+        };
+        let args = match ev_list(st, p, env, s, n, d) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        return construct(st, p, f, args, d);
+    }
     let args = match ev_list(st, p, env, s, n, d) {
         Ok(v) => v,
         Err(e) => return e,
@@ -1318,6 +1932,54 @@ fn new_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize
         };
     }
     type_error(st, A_M_UNSUPPORTED)
+}
+
+/// `new f(args)` for a closure f (`specs.construct`).
+fn construct<H: Host>(st: &mut St<H>, p: &Program, f: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.construct (specs.ev H-Host.answer p.now d) st.old f args) }
+{
+    let c = match f {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    };
+    if kind(st, c) != K_FUN {
+        return type_error(st, A_M_NOT_FUNCTION);
+    }
+    let (fnode, _) = fun_at(st, c);
+    match node(p, fnode) {
+        Node::Func(_, _, _, _, _, _, _, true) => return type_error(st, A_M_NOT_FUNCTION),
+        _ => {}
+    }
+    let pv = match get_bytes(st, f, b"prototype") {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    let cell = match pv {
+        Value::VRef(q) => if kind(st, q) == K_OBJ { Cell::CInst(Value::VRef(q), Vec::new()) } else { Cell::CObj(Vec::new()) },
+        _ => Cell::CObj(Vec::new()),
+    };
+    let o = match alloc(st, cell) {
+        Some(o) => o,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let r = invoke_this(st, p, f, Value::VRef(o), args, d);
+    new_done(Value::VRef(o), r)
+}
+
+/// What `new` gives: the object made, unless the constructor returned an object.
+fn new_done(o: Value, r: Done) -> Done
+    ensures { result ≡ specs.new_done o r }
+{
+    match r {
+        Done::DNormal(v) => match v {
+            Value::VRef(_) => Done::DNormal(v),
+            Value::VNative(_) => Done::DNormal(v),
+            Value::VHost(_) => Done::DNormal(v),
+            _ => Done::DNormal(o),
+        },
+        other => other,
+    }
 }
 
 /// An error object `{ name, message }`, the message the text of the first argument (empty if

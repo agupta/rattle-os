@@ -16,8 +16,9 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
-from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, VNull, VBool, VNum,
-    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN,
+from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, Value, VUndef, VNull, VBool, VNum,
+    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN, K_BOUND, A_THIS, A_OPT, A_FIND, A_FINDINDEX, A_SOME, A_EVERY, A_REDUCE, A_STARTSWITH, A_ENDSWITH, A_CALL, A_APPLY, A_BIND,
+    M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN, OP_INSTANCEOF, A_HASOWNPROPERTY,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
     A_UNDEFINED, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
@@ -27,12 +28,14 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, Value, VUndef, 
     A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED
 from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
-    cell_at, parent, kind, count, str_at, prop_in, fun_at
-from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not
+    cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq
+from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not, strict_eq
 from Rattle.float.specs.Ieee use neg, from_int, from_nat
-from Rattle.script.specs.Builtins use method, native_fn, make_error, thrown_as_value, error_with, arg_at
+from Rattle.script.specs.Builtins use found_value, method, native_fn, make_error, thrown_as_value, error_with, arg_at, arg1, elems,
+    new_array
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, ok_then, throw_error, type_error, range_error, string, put_text,
-    to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then
+    to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value, instance_of,
+    get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some
 
 -- ---- The program
 
@@ -97,13 +100,16 @@ then_r (Some (st, DHalt h)) _ = stop_with st (DHalt h)
 -- `d`, and the evaluation of an expression and of a statement with `d` levels left (each a
 -- function of the state, the scope and the node). `ev ans p d` is that record; it is defined by
 -- recursion on `d` below, from the functions that evaluate one node given `ev ans p d` for its
--- parts.
+-- parts. `fn` calls a function value (`fn st f this args`) taking a level of depth (none left:
+-- `H_DEPTH`): built-ins that call back into the script (`f.call`, `f.apply`, bound functions,
+-- `map`, `filter`, `forEach`) call through it.
 pub record Lv (H : Type 0) : Type 0 where
   pub ans : H → ℕ → List Value → List (List ℕ) → H × Reply
   pub prog : Program
   pub d : ℕ
   pub expr : St H → ℕ → ℕ → Sem H Done
   pub stmt : St H → ℕ → ℕ → Sem H Done
+  pub fn : St H → Value → Value → List Value → Sem H Done
 
 -- ---- Variables
 
@@ -137,10 +143,25 @@ template_go L st env out (x ∷ xs) =
 abbrev pub template : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
 template L st env s n = template_go L st env [] (items L.prog s n)
 
--- A list of expressions, left to right: their values, or the completion that stopped them.
+-- A list of expressions, left to right: their values, or the completion that stopped them. A
+-- spread `...e` gives the elements of e, an array (anything else is a TypeError: ECMAScript also
+-- spreads strings, by characters, and other iterables, which are not supported).
+abbrev pub spread_vals : {H : Type 0} → St H → Value → Option (List Value)
+spread_vals st (VRef c) = cond (eqb (kind st c) K_ARR) (Some (elems st c)) None
+spread_vals _ _ = None
+
+abbrev pub spread_then : {H A : Type 0} → St H → Option (List Value) → (List Value → Sem H (Result A Done)) → Sem H (Result A Done)
+spread_then _ (Some vs) k = k vs
+spread_then st None _ = Some (err_of (type_error st A_M_UNSUPPORTED))
+
+abbrev pub list_one : {H : Type 0} → Lv H → St H → ℕ → List Value → ℕ → Node → (St H → List Value → Sem H (Result (List Value) Done)) → Sem H (Result (List Value) Done)
+list_one L st env vals _ (Node.Spread e) more =
+    then_r (L.expr st env e) (λ st1 v. spread_then st1 (spread_vals st1 v) (λ vs. more st1 (vals ++ vs)))
+list_one L st env vals x _ more = then_r (L.expr st env x) (λ st1 v. more st1 (vals ++ [ v ]))
+
 abbrev pub list_go : {H : Type 0} → Lv H → St H → ℕ → List Value → List ℕ → Sem H (Result (List Value) Done)
 list_go _ st _ vals [] = Some (st, Ok vals)
-list_go L st env vals (x ∷ xs) = then_r (L.expr st env x) (λ st1 v. list_go L st1 env (vals ++ [ v ]) xs)
+list_go L st env vals (x ∷ xs) = list_one L st env vals x (node_at L.prog x) (λ st1 vals1. list_go L st1 env vals1 xs)
 
 abbrev pub ev_list : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H (Result (List Value) Done)
 ev_list L st env s n = list_go L st env [] (items L.prog s n)
@@ -154,6 +175,9 @@ array_lit L st env s n =
 abbrev pub prop_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → Node → (St H → Sem H Done) → Sem H Done
 prop_go L st env c (Node.Prop k e) more =
     then (L.expr st env e) (λ st1 v. ok_go (set_prop st1 c k v) more)
+prop_go L st env c (Node.PropC ke e) more =
+    then (L.expr st env ke) (λ st1 kv. then (L.expr st1 env e) (λ st2 v.
+    then (Some (put_key L.d st2 (VRef c) kv v)) (λ st3 _. more st3)))
 prop_go _ st _ _ _ more = more st
 
 abbrev pub props_go : {H : Type 0} → Lv H → St H → ℕ → ℕ → List ℕ → Sem H Done
@@ -300,7 +324,8 @@ abbrev pub binary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → �
 binary L st env op a b =
     then (L.expr st env a) (λ st1 va.
     then (L.expr st1 env b) (λ st2 vb.
-    cond (eqb op OP_IN) (Some (has_key L.d st2 va vb)) (binop L.d st2 op va vb)))
+    cond (eqb op OP_IN) (Some (has_key L.d st2 va vb))
+        (cond (eqb op OP_INSTANCEOF) (Some (instance_of st2 va vb)) (binop L.d st2 op va vb))))
 
 -- `&&`, `||`, `??`: the right operand only if the left one does not decide.
 abbrev pub nullish_value : Value → Bool
@@ -345,9 +370,6 @@ abbrev pub name_of : Node → ℕ
 name_of (Node.Ident a) = a
 name_of _ = 0
 
-abbrev pub new_expr : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
-new_expr L st env c s n =
-    with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args))
 
 -- ---- Scopes and hoisting
 
@@ -468,6 +490,62 @@ block L st env s n =
         (alloc_go (alloc st (CScope env [])) (λ st1 sc.
          then (Some (hoist L.prog st1 sc s n)) (λ st2 _. run_list L st2 sc s n)))
         (run_list L st env s n)
+
+-- `switch (e) { … }`: e, then (in a scope of its own if the clauses declare something at their
+-- top, hoisted as in a block) the tests of the `case` clauses in order until one is strictly
+-- equal to e's value; the statements run from that clause's on (falling through the clauses
+-- after it), or from the `default` clause's if no test matched, or none. `break` ends the
+-- switch normally; any other abrupt completion passes on.
+abbrev pub case_one : {H : Type 0} → Lv H → St H → ℕ → Value → Node → (St H → Sem H (Result (Option ℕ) Done)) → Sem H (Result (Option ℕ) Done)
+case_one L st env v (Node.Case t at) more =
+    cond (eqb t 0) (more st)
+        (then_r (L.expr st env t) (λ st1 tv. cond (strict_eq st1 v tv) (Some (st1, Ok (Some at))) (more st1)))
+case_one _ st _ _ _ more = more st
+
+abbrev pub case_find : {H : Type 0} → Lv H → St H → ℕ → Value → List ℕ → Sem H (Result (Option ℕ) Done)
+case_find _ st _ _ [] = Some (st, Ok None)
+case_find L st env v (x ∷ xs) = case_one L st env v (node_at L.prog x) (λ st1. case_find L st1 env v xs)
+
+abbrev pub default_one : Node → Option ℕ → Option ℕ
+default_one (Node.Case t at) rest = cond (eqb t 0) (Some at) rest
+default_one _ rest = rest
+
+abbrev pub default_at : Program → List ℕ → Option ℕ
+default_at _ [] = None
+default_at p (x ∷ xs) = default_one (node_at p x) (default_at p xs)
+
+abbrev pub or_else : Option ℕ → Option ℕ → Option ℕ
+or_else (Some a) _ = Some a
+or_else None b = b
+
+abbrev pub switch_done : Done → Done
+switch_done DBreak = DNormal VUndef
+switch_done (DNormal v) = DNormal v
+switch_done (DReturn v) = DReturn v
+switch_done DContinue = DContinue
+switch_done (DThrow v) = DThrow v
+switch_done (DHalt h) = DHalt h
+
+abbrev pub switch_sem : {H : Type 0} → Sem H Done → Sem H Done
+switch_sem None = None
+switch_sem (Some (st, r)) = Some (st, switch_done r)
+
+abbrev pub switch_run : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Option ℕ → Sem H Done
+switch_run L st sc ss sn (Some at) = switch_sem (run_go L st sc (drop at (items L.prog ss sn)))
+switch_run _ st _ _ _ None = Some (st, DNormal VUndef)
+
+abbrev pub switch_in : {H : Type 0} → Lv H → St H → ℕ → Value → ℕ → ℕ → ℕ → ℕ → Sem H Done
+switch_in L st sc v cs cn ss sn =
+    with_ok (case_find L st sc v (items L.prog cs cn)) (λ st1 found.
+    switch_run L st1 sc ss sn (or_else found (default_at L.prog (items L.prog cs cn))))
+
+abbrev pub switch_stmt : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
+switch_stmt L st env e cs cn ss sn =
+    then (L.expr st env e) (λ st1 v.
+    cond (has_lexical L.prog ss sn)
+        (alloc_go (alloc st1 (CScope env [])) (λ st2 sc.
+         then (Some (hoist L.prog st2 sc ss sn)) (λ st3 _. switch_in L st3 sc v cs cn ss sn)))
+        (switch_in L st1 env v cs cn ss sn))
 
 -- What a loop body's completion does to the loop: break ends it normally, normal and continue
 -- go on (`None`), anything else (return, throw, a halt) ends it with that completion.
@@ -633,12 +711,14 @@ abbrev pub is_method : {H : Type 0} → St H → Value → ℕ → Bool
 is_method _ (VStr _) k =
     eqb k A_INDEXOF || eqb k A_SLICE || eqb k A_SUBSTRING || eqb k A_SPLIT || eqb k A_TOUPPERCASE
         || eqb k A_TOLOWERCASE || eqb k A_TRIM || eqb k A_CHARAT || eqb k A_CHARCODEAT
-        || eqb k A_INCLUDES || eqb k A_CONCAT || eqb k A_TOSTRING
+        || eqb k A_INCLUDES || eqb k A_CONCAT || eqb k A_TOSTRING || eqb k A_STARTSWITH
+        || eqb k A_ENDSWITH
 is_method st (VRef c) k =
     cond (eqb (kind st c) K_ARR)
         (eqb k A_PUSH || eqb k A_POP || eqb k A_MAP || eqb k A_FILTER || eqb k A_FOREACH
             || eqb k A_CONCAT || eqb k A_JOIN || eqb k A_SLICE || eqb k A_INDEXOF
-            || eqb k A_INCLUDES || eqb k A_TOSTRING)
+            || eqb k A_INCLUDES || eqb k A_TOSTRING || eqb k A_FIND || eqb k A_FINDINDEX
+            || eqb k A_SOME || eqb k A_EVERY || eqb k A_REDUCE)
         (cond (eqb (kind st c) K_OBJ)
             (eqb k A_TOSTRING && is_none (prop_in st c [ 116, 111, 83, 116, 114, 105, 110, 103 ]))
             false)
@@ -646,20 +726,20 @@ is_method _ (VNum _) k = eqb k A_TOSTRING || eqb k A_TOFIXED
 is_method _ (VBool _) k = eqb k A_TOSTRING
 is_method _ _ _ = false
 
--- The built-in methods (`specs/Builtins.antt`, which leaves some UNSPECIFIED).
-abbrev pub call_method : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
-call_method L st this k args = method L.d st this k args
-
 abbrev pub ident_name : Node → ℕ
 ident_name (Node.Ident a) = a
 ident_name _ = 0
 
--- The parameters bound to the arguments in the function's scope sc (missing ones undefined).
+-- The parameters bound to the arguments in the function's scope sc (missing ones undefined); a
+-- rest parameter `...name` to a new array of the arguments left.
+abbrev pub param_bind : {H : Type 0} → Program → St H → ℕ → List Value → Node → Bool × St H
+param_bind p st sc args (Node.Spread x) =
+    elim_alloc (alloc st (CArr args)) (λ st1 c. add_bind st1 sc (mk_bind (ident_name (node_at p x)) (VRef c) false true))
+param_bind _ st sc args n = add_bind st sc (mk_bind (ident_name n) (arg_at args) false true)
+
 abbrev pub param_go : {H : Type 0} → Program → St H → ℕ → List Value → List ℕ → Bool × St H
 param_go _ st _ _ [] = (true, st)
-param_go p st sc args (x ∷ xs) =
-    bool_then (add_bind st sc (mk_bind (ident_name (node_at p x)) (arg_at args) false true)) (λ st1.
-    param_go p st1 sc (drop 1 args) xs)
+param_go p st sc args (x ∷ xs) = bool_then (param_bind p st sc args (node_at p x)) (λ st1. param_go p st1 sc (drop 1 args) xs)
 
 abbrev pub bind_params : {H : Type 0} → Program → St H → ℕ → ℕ → ℕ → List Value → Bool × St H
 bind_params p st sc s n args = param_go p st sc args (items p s n)
@@ -691,44 +771,259 @@ abbrev pub fun_done : {H : Type 0} → Sem H Done → Sem H Done
 fun_done None = None
 fun_done (Some (st, r)) = Some (st, fun_result r)
 
--- A call of function node f closed over scope fenv: a new scope under fenv, with the
--- parameters, the `var` names and the hoisted declarations of the body, then the body.
-abbrev pub call_body : {H : Type 0} → Lv H → St H → ℕ → List Value → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
-call_body L st fenv args ps pn bs bn vs vn =
+-- `this` in a call: a function that uses `this` has it among its `var` names (the parser puts it
+-- there; an arrow function, whose `this` is that of the code around it, never has it), and the
+-- call sets it to the call's `this`. A function that does not use `this` is called as before.
+abbrev pub bind_this : {H : Type 0} → St H → ℕ → Value → St H
+bind_this st sc this = elim (bind_in st sc A_THIS) [
+    Some i ↦ set_bind st sc i (mk_bind A_THIS this true true)
+  | None ↦ st ]
+
+-- A call of function node f closed over scope fenv, with `this` and the arguments: a new scope
+-- under fenv, with the parameters, the `var` names (`this` set) and the hoisted declarations of
+-- the body, then the body.
+abbrev pub call_body : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
+call_body L st fenv this args ps pn bs bn vs vn =
     alloc_go (alloc st (CScope fenv [])) (λ st1 sc.
     ok_go (bind_params L.prog st1 sc ps pn args) (λ st2.
     ok_go (bind_vars L.prog st2 sc vs vn) (λ st3.
-    then (Some (hoist L.prog st3 sc bs bn)) (λ st4 _.
+    then (Some (hoist L.prog (bind_this st3 sc this) sc bs bn)) (λ st4 _.
     fun_done (run_list L st4 sc bs bn)))))
 
-abbrev pub call_node : {H : Type 0} → Lv H → St H → ℕ → List Value → Node → Sem H Done
-call_node L st fenv args (Node.Func _ ps pn bs bn vs vn _) = call_body L st fenv args ps pn bs bn vs vn
-call_node _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
+abbrev pub call_node : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → Node → Sem H Done
+call_node L st fenv this args (Node.Func _ ps pn bs bn vs vn _) = call_body L st fenv this args ps pn bs bn vs vn
+call_node _ st _ _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
-abbrev pub call_fun : {H : Type 0} → Lv H → St H → ℕ → ℕ → List Value → Sem H Done
-call_fun L st f fenv args = call_node L st fenv args (node_at L.prog f)
+abbrev pub call_fun : {H : Type 0} → Lv H → St H → ℕ → ℕ → Value → List Value → Sem H Done
+call_fun L st f fenv this args = call_node L st fenv this args (node_at L.prog f)
 
--- Calling a value: a closure, a built-in (`specs/Builtins.antt`), the host's function, or
--- a TypeError for anything else.
-abbrev pub invoke_fun : {H : Type 0} → Lv H → St H → List Value → ℕ × ℕ → Sem H Done
-invoke_fun L st args (f, fenv) = call_fun L st f fenv args
+-- ---- Methods of the built-in prototypes (`specs/Ops.antt`, `member_in`)
 
+-- `a.map(f, t)`, `a.filter(f, t)`, `a.forEach(f, t)` of array c: f is called (through `L.fn`,
+-- with `this` t) with each element, its index and the array, in order, for the indices below the
+-- length the array had when the method started (an element is read just before its call, so
+-- after what earlier calls did to the array; past the end it is undefined). `map` gives a new
+-- array of the results, `filter` one of the elements whose result is truthy, `forEach`
+-- undefined.
+abbrev pub each_out : {H : Type 0} → St H → ℕ → List Value → Value → Value → List Value
+each_out st k out e r = cond (eqb k A_MAP) (out ++ [ r ]) (cond (eqb k A_FILTER) (cond (truthy st r) (out ++ [ e ]) out) out)
+
+abbrev pub each_end : {H : Type 0} → St H → ℕ → List Value → St H × Done
+each_end st k out = cond (eqb k A_FOREACH) (st, DNormal VUndef) (new_array st out)
+
+abbrev pub each_go : {H : Type 0} → Lv H → ℕ → ℕ → Value → Value → ℕ → ℕ → List Value → St H → Sem H Done
+each_go _ k _ _ _ zero _ out st = Some (each_end st k out)
+each_go L k c f t (suc n) i out st =
+    then (L.fn st f t (elem_at st c i ∷ count_value i ∷ VRef c ∷ [])) (λ st1 r.
+    each_go L k c f t n (i + 1) (each_out st1 k out (elem_at st c i) r) st1)
+
+abbrev pub array_each : {H : Type 0} → Lv H → St H → ℕ → ℕ → Value → Value → Sem H Done
+array_each L st c k f t = each_go L k c f t (count st c) 0 [] st
+
+-- `a.find(f, t)`, `a.findIndex(f, t)`, `a.some(f, t)`, `a.every(f, t)` of array c: f is called
+-- as for `map`, in order, until its result's truthiness stops the search (truthy for find,
+-- findIndex and some; falsy for every). Stopped at element e of index i: find gives e (read
+-- before the call), findIndex i, some true, every false. Not stopped: undefined, -1, false, true.
+abbrev pub find_stop : ℕ → Bool → Bool
+find_stop k b = cond (eqb k A_EVERY) (not b) b
+
+abbrev pub find_hit : ℕ → Value → ℕ → Value
+find_hit k e i = cond (eqb k A_FIND) e (cond (eqb k A_FINDINDEX) (found_value false (Some i)) (VBool (not (eqb k A_EVERY))))
+
+abbrev pub find_miss : ℕ → Value
+find_miss k = cond (eqb k A_FIND) VUndef (cond (eqb k A_FINDINDEX) (found_value false None) (VBool (eqb k A_EVERY)))
+
+abbrev pub find_go : {H : Type 0} → Lv H → ℕ → ℕ → Value → Value → ℕ → ℕ → St H → Sem H Done
+find_go _ k _ _ _ zero _ st = Some (st, DNormal (find_miss k))
+find_go L k c f t (suc n) i st =
+    then (L.fn st f t (elem_at st c i ∷ count_value i ∷ VRef c ∷ [])) (λ st1 r.
+    cond (find_stop k (truthy st1 r)) (Some (st1, DNormal (find_hit k (elem_at st c i) i)))
+        (find_go L k c f t n (i + 1) st1))
+
+abbrev pub array_find : {H : Type 0} → Lv H → St H → ℕ → ℕ → Value → Value → Sem H Done
+array_find L st c k f t = find_go L k c f t (count st c) 0 st
+
+-- `a.reduce(f, init)`: f is called (with `this` undefined) with the accumulator, each element,
+-- its index and the array, for the indices below the starting length; the accumulator starts at
+-- init, or without one at the first element (from index 1; a TypeError for an empty array), and
+-- becomes each call's result.
+abbrev pub reduce_go : {H : Type 0} → Lv H → ℕ → Value → ℕ → ℕ → Value → St H → Sem H Done
+reduce_go _ _ _ zero _ acc st = Some (st, DNormal acc)
+reduce_go L c f (suc n) i acc st =
+    then (L.fn st f VUndef (acc ∷ elem_at st c i ∷ count_value i ∷ VRef c ∷ [])) (λ st1 r.
+    reduce_go L c f n (i + 1) r st1)
+
+abbrev pub array_reduce : {H : Type 0} → Lv H → St H → ℕ → List Value → Sem H Done
+array_reduce L st c args =
+    cond (leb 2 (length args)) (reduce_go L c (arg_at args) (count st c) 0 (arg1 args) st)
+        (cond (eqb (count st c) 0) (Some (type_error st A_M_UNSUPPORTED))
+            (reduce_go L c (arg_at args) (count st c - 1) 1 (elem_at st c 0) st))
+
+-- The methods of `specs/Builtins.antt` (`method`, which leaves some UNSPECIFIED).
+abbrev pub call_method : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+call_method L st this k args = method L.d st this k args
+
+-- A method of arrays on `this`: a TypeError unless `this` is an array.
+abbrev pub array_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+array_call L st (VRef c) a args =
+    cond (eqb (kind st c) K_ARR)
+        (cond (eqb a A_MAP || eqb a A_FILTER || eqb a A_FOREACH) (array_each L st c a (arg_at args) (arg1 args))
+        (cond (eqb a A_FIND || eqb a A_FINDINDEX || eqb a A_SOME || eqb a A_EVERY) (array_find L st c a (arg_at args) (arg1 args))
+        (cond (eqb a A_REDUCE) (array_reduce L st c args)
+            (call_method L st (VRef c) a args))))
+        (Some (type_error st A_M_NOT_FUNCTION))
+array_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
+
+-- A method of strings on `this`: a TypeError unless `this` is a string.
+abbrev pub string_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+string_call L st (VStr s) a args = call_method L st (VStr s) a args
+string_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
+
+-- Whether a value can be called: a closure, a bound function, a built-in or host function.
+abbrev pub callable : {H : Type 0} → St H → Value → Bool
+callable st (VRef c) = eqb (kind st c) K_FUN || eqb (kind st c) K_BOUND
+callable _ (VNative k) = leb N_FIRST_FN k
+callable _ (VHost k) = not (leb HOST_OBJ k)
+callable _ _ = false
+
+-- `f.apply(t, list)`: the arguments are the elements of an array list (none for undefined or
+-- null); anything else is a TypeError.
+abbrev pub apply_args : {H : Type 0} → St H → Value → Option (List Value)
+apply_args _ VUndef = Some []
+apply_args _ VNull = Some []
+apply_args st (VRef c) = cond (eqb (kind st c) K_ARR) (Some (elems st c)) None
+apply_args _ _ = None
+
+abbrev pub apply_with : {H : Type 0} → Lv H → St H → Value → Value → Option (List Value) → Sem H Done
+apply_with L st f t (Some args) = L.fn st f t args
+apply_with _ st _ _ None = Some (type_error st A_M_UNSUPPORTED)
+
+-- `f.bind(t, ...args)`: a new bound function (a TypeError if f cannot be called).
+abbrev pub bind_fn : {H : Type 0} → St H → Value → List Value → St H × Done
+bind_fn st f args =
+    cond (callable st f) (alloc_then (alloc st (CBound f (arg_at args) (drop 1 args))) (λ st1 c. (st1, DNormal (VRef c))))
+        (type_error st A_M_NOT_FUNCTION)
+
+-- The methods of functions on `this` (the function): `call(t, ...args)` calls it with `this` t,
+-- `apply(t, list)`, `bind(t, ...args)`, and `toString`.
+abbrev pub fun_method : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → Sem H Done
+fun_method L st a this args =
+    cond (eqb a A_CALL) (L.fn st this (arg_at args) (drop 1 args))
+    (cond (eqb a A_APPLY) (apply_with L st this (arg_at args) (apply_args st (arg1 args)))
+    (cond (eqb a A_BIND) (Some (bind_fn st this args))
+        (call_method L st this a args)))
+
+-- A method of objects on `this`: `hasOwnProperty(k)` (an array's length and indices, a string's
+-- length and indices, an object's or closure's own properties; false for anything else), else
+-- `specs/Builtins.antt`.
+abbrev pub own_has : {H : Type 0} → St H → Value → List ℕ → Bool
+own_has st (VRef c) k =
+    cond (eqb (kind st c) K_ARR) (bytes_eq k length_key || index_in (key_index k) (count st c)) (is_some (prop_in st c k))
+own_has st (VStr s) k = bytes_eq k length_key || index_in (key_index k) (length (str_at st s))
+own_has _ _ _ = false
+
+abbrev pub object_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+object_call L st this a args =
+    cond (eqb a A_HASOWNPROPERTY)
+        (Some (key_text_then (to_text L.d st (arg_at args)) (λ st1 k. (st1, DNormal (VBool (own_has st1 this k))))))
+        (call_method L st this a args)
+
+-- Method value `VNative k` (k at least `M_STR`) called with `this`.
+abbrev pub native_method : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → Sem H Done
+native_method L st k this args =
+    cond (leb M_FUN k) (fun_method L st (k - M_FUN) this args)
+    (cond (leb M_OBJ k) (object_call L st this (k - M_OBJ) args)
+    (cond (leb M_NUM k) (call_method L st this (k - M_NUM) args)
+    (cond (leb M_ARR k) (array_call L st this (k - M_ARR) args)
+        (string_call L st this (k - M_STR) args))))
+
+-- Calling a value with `this` and arguments: a closure, a bound function (its target, through
+-- `L.fn`, with its `this` and its arguments before the call's), a method value, a built-in
+-- (`specs/Builtins.antt`, which ignore `this`), the host's function, or a TypeError for anything
+-- else.
+abbrev pub invoke_fun : {H : Type 0} → Lv H → St H → Value → List Value → ℕ × ℕ → Sem H Done
+invoke_fun L st this args (f, fenv) = call_fun L st f fenv this args
+
+abbrev pub invoke_bound : {H : Type 0} → Lv H → St H → List Value → Value × Value × List Value → Sem H Done
+invoke_bound L st args (f, t, bargs) = L.fn st f t (bargs ++ args)
+
+abbrev pub invoke_this : {H : Type 0} → Lv H → St H → Value → Value → List Value → Sem H Done
+invoke_this L st (VRef c) this args =
+    cond (eqb (kind st c) K_FUN) (invoke_fun L st this args (fun_at st c))
+        (cond (eqb (kind st c) K_BOUND) (invoke_bound L st args (bound_at st c)) (Some (type_error st A_M_NOT_FUNCTION)))
+invoke_this L st (VNative k) this args = cond (leb M_STR k) (native_method L st k this args) (native_fn L.d st k args)
+invoke_this L st (VHost k) _ args = Some (host_call L.ans st k args)
+invoke_this _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
+
+-- A plain call: `this` undefined.
 abbrev pub invoke : {H : Type 0} → Lv H → St H → Value → List Value → Sem H Done
-invoke L st (VRef c) args =
-    cond (eqb (kind st c) K_FUN) (invoke_fun L st args (fun_at st c)) (Some (type_error st A_M_NOT_FUNCTION))
-invoke L st (VNative k) args = native_fn L.d st k args
-invoke L st (VHost k) args = Some (host_call L.ans st k args)
-invoke _ st _ _ = Some (type_error st A_M_NOT_FUNCTION)
+invoke L st f args = invoke_this L st f VUndef args
 
--- A call expression: the callee (for `o.k(…)`, o and then its property k, unless k is a
--- built-in method), then the arguments left to right, then the call.
+-- The constructors of `new_with`, by name.
+abbrev pub builtin_ctor : ℕ → Bool
+builtin_ctor a = eqb a A_ERROR || eqb a A_TYPEERROR || eqb a A_RANGEERROR || eqb a A_REFERENCEERROR
+    || eqb a A_SYNTAXERROR || eqb a A_OBJECT || eqb a A_ARRAY
+
+-- `new f(args)` for a closure f that is no arrow function: a new object whose prototype is
+-- `f.prototype` (made if not yet read; a plain object if it is no object), f called with it as
+-- `this`, and the result that object unless f returned an object. Anything else is a TypeError.
+abbrev pub is_arrow : Node → Bool
+is_arrow (Node.Func _ _ _ _ _ _ _ a) = a
+is_arrow _ = false
+
+abbrev pub can_new : {H : Type 0} → Program → St H → Value → Bool
+can_new p st (VRef c) = eqb (kind st c) K_FUN && not (is_arrow (node_at p (fun_at st c).0))
+can_new _ _ _ = false
+
+abbrev pub inst_cell : {H : Type 0} → St H → Value → Cell
+inst_cell st (VRef p) = cond (eqb (kind st p) K_OBJ) (CInst (VRef p) []) (CObj [])
+inst_cell _ _ = CObj []
+
+abbrev pub new_done : Value → Done → Done
+new_done o (DNormal r) = DNormal (cond (is_object r) r o)
+new_done _ (DReturn r) = DReturn r
+new_done _ DBreak = DBreak
+new_done _ DContinue = DContinue
+new_done _ (DThrow v) = DThrow v
+new_done _ (DHalt h) = DHalt h
+
+abbrev pub new_sem : {H : Type 0} → Value → Sem H Done → Sem H Done
+new_sem _ None = None
+new_sem o (Some (st, r)) = Some (st, new_done o r)
+
+abbrev pub construct : {H : Type 0} → Lv H → St H → Value → List Value → Sem H Done
+construct L st f args =
+    cond (can_new L.prog st f)
+        (then (Some (get_bytes st f prototype_key)) (λ st1 pv.
+         alloc_go (alloc st1 (inst_cell st1 pv)) (λ st2 o.
+         new_sem (VRef o) (invoke_this L st2 f (VRef o) args))))
+        (Some (type_error st A_M_NOT_FUNCTION))
+
+-- `new C(args)`: a built-in constructor by its name (`new_with`, the arguments first, as before
+-- constructors of closures were supported), else the name's value, the arguments, then
+-- `construct`.
+abbrev pub new_expr : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+new_expr L st env c s n =
+    cond (builtin_ctor (name_of (node_at L.prog c)))
+        (with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args)))
+        (then (L.expr st env c) (λ st1 f. with_ok (ev_list L st1 env s n) (λ st2 args. construct L st2 f args)))
+
+-- A call expression: the callee, the arguments left to right, then the call. For `o.k(…)`: o,
+-- the arguments, then its property k called with `this` o (a host object's method is the host's
+-- `HOST_METHOD`); for `o[i](…)`: o, i, the property, the arguments, then the call with `this` o.
 abbrev pub call_member : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
 call_member L st env o k s n =
     then (L.expr st env o) (λ st1 this.
     with_ok (ev_list L st1 env s n) (λ st2 args.
     cond (is_hobj this) (Some (host_call L.ans st2 HOST_METHOD (this ∷ VStr k ∷ args)))
-    (cond (is_method st2 this k) (call_method L st2 this k args)
-        (then (Some (get_key L.d st2 this (VStr k))) (λ st3 f. invoke L st3 f args)))))
+        (then (Some (get_key L.d st2 this (VStr k))) (λ st3 f. invoke_this L st3 f this args))))
+
+abbrev pub call_index : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
+call_index L st env o i s n =
+    then (L.expr st env o) (λ st1 ov.
+    then (L.expr st1 env i) (λ st2 iv.
+    then (Some (key_get L.ans L.d st2 ov iv)) (λ st3 f.
+    with_ok (ev_list L st3 env s n) (λ st4 args. invoke_this L st4 f ov args))))
 
 abbrev pub call_plain : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 call_plain L st env c s n =
@@ -737,6 +1032,7 @@ call_plain L st env c s n =
 
 abbrev pub call_with : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Node → Sem H Done
 call_with L st env _ s n (Node.Member o k) = call_member L st env o k s n
+call_with L st env _ s n (Node.Index o i) = call_index L st env o i s n
 call_with L st env c s n _ = call_plain L st env c s n
 
 abbrev pub call : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
@@ -754,6 +1050,13 @@ abbrev pub run_program : {H : Type 0} → Lv H → St H → Sem H Done
 run_program L st = program_node L st (node_at L.prog L.prog.root)
 
 -- One expression node, after its step.
+-- The rest r of an optional chain whose base has value v (not null or undefined): r evaluated
+-- in a new scope under env binding the hidden name A_OPT to v.
+abbrev pub opt_rest : {H : Type 0} → Lv H → St H → ℕ → Value → ℕ → Sem H Done
+opt_rest L st env v r =
+    alloc_go (alloc st (CScope env [])) (λ st1 sc.
+    ok_go (add_bind st1 sc (mk_bind A_OPT v true true)) (λ st2. L.expr st2 sc r))
+
 abbrev pub expr_node : {H : Type 0} → Lv H → St H → ℕ → ℕ → Node → Sem H Done
 expr_node _ st _ _ (Node.Num v) = Some (st, DNormal (VNum v))
 expr_node _ st _ _ (Node.Str a) = Some (st, DNormal (VStr a))
@@ -772,6 +1075,8 @@ expr_node L st env _ (Node.Cond c a b) =
     then (L.expr st env c) (λ st1 cv. cond (truthy st1 cv) (L.expr st1 env a) (L.expr st1 env b))
 expr_node L st env _ (Node.Assign op t x) = assign L st env op t x
 expr_node L st env _ (Node.Comma a b) = then (L.expr st env a) (λ st1 _. L.expr st1 env b)
+expr_node L st env _ (Node.Opt o r) =
+    then (L.expr st env o) (λ st1 v. cond (nullish_value v) (Some (st1, DNormal VUndef)) (opt_rest L st1 env v r))
 expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. Some (key_get L.ans L.d st1 ov (VStr k)))
 expr_node L st env _ (Node.Index o i) =
     then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. Some (key_get L.ans L.d st2 ov iv)))
@@ -845,6 +1150,7 @@ stmt_node _ st _ Node.Continue = Some (st, DContinue)
 stmt_node L st env (Node.Throw e) = then (L.expr st env e) (λ st1 v. Some (st1, DThrow v))
 stmt_node L st env (Node.Try b prm h f) = try_stmt L st env b prm h f
 stmt_node L st env (Node.Block s n) = block L st env s n
+stmt_node L st env (Node.Switch e cs cn ss sn) = switch_stmt L st env e cs cn ss sn
 stmt_node L st env (Node.Expr e) = L.expr st env e
 stmt_node _ st _ _ = Some (st, DNormal VUndef)
 
@@ -857,19 +1163,22 @@ stmt_at L st env s = cond (tick st).0 (stmt_node L (tick st).1 env (node_at L.pr
 abbrev pub halted : {H : Type 0} → St H → ℕ → ℕ → Sem H Done
 halted st _ _ = Some (st, DHalt H_DEPTH)
 
+abbrev pub halted_fn : {H : Type 0} → St H → Value → Value → List Value → Sem H Done
+halted_fn st _ _ _ = Some (st, DHalt H_DEPTH)
 
 abbrev pub Evals : Type 0 → Type 0
-Evals H = (St H → ℕ → ℕ → Sem H Done) × (St H → ℕ → ℕ → Sem H Done)
+Evals H = (St H → ℕ → ℕ → Sem H Done) × (St H → ℕ → ℕ → Sem H Done) × (St H → Value → Value → List Value → Sem H Done)
 
 abbrev pub mk_lv : {H : Type 0} → Answer H → Program → ℕ → Evals H → Lv H
-mk_lv ans p d fs = record { ans = ans; prog = p; d = d; expr = fs.0; stmt = fs.1 }
+mk_lv ans p d fs = record { ans = ans; prog = p; d = d; expr = fs.0; stmt = fs.1; fn = fs.2 }
 
--- The evaluation of an expression and of a statement with d levels of depth left.
+-- The evaluation of an expression and of a statement, and a call, with d levels of depth left.
 abbrev pub evals : {H : Type 0} → Answer H → Program → ℕ → Evals H
-evals _ _ zero = (halted, halted)
+evals _ _ zero = (halted, halted, halted_fn)
 evals ans p (suc d) =
     (λ st env e. expr_at (mk_lv ans p d (evals ans p d)) st env e,
-     λ st env s. stmt_at (mk_lv ans p d (evals ans p d)) st env s)
+     λ st env s. stmt_at (mk_lv ans p d (evals ans p d)) st env s,
+     λ st f this args. invoke_this (mk_lv ans p d (evals ans p d)) st f this args)
 
 abbrev pub ev : {H : Type 0} → Answer H → Program → ℕ → Lv H
 ev ans p d = mk_lv ans p d (evals ans p d)
