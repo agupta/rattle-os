@@ -3,17 +3,18 @@
 use crate::*;
 
 /// Atoms every program has, at these indices (see `A_*`).
-const KNOWN: [&[u8]; 66] = [
+const KNOWN: [&[u8]; 74] = [
     b"", b"of", b"length", b"undefined", b"NaN", b"Math", b"JSON", b"Object", b"String", b"Number",
     b"parseInt", b"Error", b"message", b"name", b"floor", b"ceil", b"abs", b"min", b"max", b"round",
     b"stringify", b"keys", b"indexOf", b"slice", b"substring", b"split", b"join", b"push", b"pop",
     b"map", b"filter", b"forEach", b"concat", b"toUpperCase", b"toLowerCase", b"trim", b"charAt",
     b"charCodeAt", b"includes", b"TypeError", b"RangeError", b"ReferenceError", b"SyntaxError",
     b"Array", b"isArray", b"true", b"false", b"null", b"object", b"number", b"string", b"boolean",
-    b"function", b"toString", b"number out of the exact range", b"not a function", b"is not defined",
+    b"function", b"toString", b"number out of range", b"not a function", b"is not defined",
     b"cannot read or set properties of undefined or null", b"assignment to a constant",
     b"variable used before its declaration", b"not supported", b"[object Object]",
     b"function () { [code] }", b"function () { [native code] }", b",", b"Infinity",
+    b"sqrt", b"trunc", b"sign", b"isInteger", b"isNaN", b"isFinite", b"random", b"toFixed",
 ];
 
 /// Byte i, 0 past the end.
@@ -298,161 +299,73 @@ fn quoted(b: &[u8], i: usize, q: u8) -> Option<(Vec<u8>, usize, bool)>
     None
 }
 
-/// The largest number literal: 2^53 - 1.
-pub const MAX_SAFE: u64 = 9007199254740991;
-
-/// Digits from byte j in a base (2, 8, 10 or 16) added to m: the value, the index after them and
-/// their count; None once the value passes 2^53 - 1.
-fn digits(b: &[u8], j: usize, base: u64, m: u64) -> Option<(u64, usize, usize)>
-    requires { j ≤ length b.now } requires { base ≤ 16 } requires { m ≤ 9007199254740991 }
-    ensures { (r : _) → result ≡ Some r → (j ≤ r.1) × (r.1 ≤ length b.now) × (r.0 ≤ 9007199254740991) }
+/// The index after the run of digits of a base (2, 8, 10 or 16) from byte j.
+fn digit_run(b: &[u8], j: usize, base: usize) -> usize
+    requires { j ≤ length b.now }
+    ensures { (j ≤ result) × (result ≤ length b.now) }
 {
-    let mut v = m;
     let mut k = j;
-    let mut n: usize = 0;
-    while k < b.len() && (hex_value(b[k]) as u64) < base {
-        v = v * base + hex_value(b[k]) as u64;
-        if v > MAX_SAFE {
-            return None;
-        }
-        k += 1;
-        n = 1;
-    }
-    Some((v, k, n))
-}
-
-/// m times 10^z, or None past 2^53 - 1.
-fn scale_up(m: u64, z: usize) -> Option<u64>
-    requires { m ≤ 9007199254740991 }
-    ensures { (v : ℕ) → result ≡ Some v → v ≤ 9007199254740991 }
-{
-    let mut v = m;
-    let mut k = z;
-    while k > 0 {
-        if v > MAX_SAFE / 10 {
-            return None;
-        }
-        v *= 10;
-        k -= 1;
-    }
-    Some(v)
-}
-
-/// The fraction digits from byte j, added to m: the value, the number of digits it took in (its
-/// power of ten), and the index after them. Trailing zeros are not taken in; None once the value
-/// passes 2^53 - 1.
-fn fraction(b: &[u8], j: usize, m: u64) -> Option<(u64, usize, usize)>
-    requires { j ≤ length b.now } requires { m ≤ 9007199254740991 }
-    ensures { (r : _) → result ≡ Some r → (j ≤ r.2) × (r.2 ≤ length b.now) × (r.0 ≤ 9007199254740991) × (r.1 ≤ length b.now) }
-{
-    let mut v = m;
-    let mut down: usize = 0;
-    let mut zeros: usize = 0;
-    let mut k = j;
-    while k < b.len() && is_digit(b[k]) {
-        let d = b[k] - 48;
-        if d == 0 {
-            zeros += 1;
-        } else {
-            match scale_up(v, zeros + 1) {
-                Some(w) => {
-                    if w > MAX_SAFE - (d as u64) {
-                        return None;
-                    }
-                    v = w + d as u64;
-                }
-                None => return None,
-            }
-            down = down + zeros + 1;
-            zeros = 0;
-        }
+    while k < b.len() && hex_value(b[k]) < base {
         k += 1;
     }
-    Some((v, down, k))
+    k
 }
 
-/// m divided by 10^down, if that is exact.
-fn scale_down(m: u64, down: usize) -> Option<u64>
-    requires { m ≤ 9007199254740991 }
-    ensures { (v : ℕ) → result ≡ Some v → v ≤ 9007199254740991 }
-{
-    let mut v = m;
-    let mut k = down;
-    while k > 0 {
-        if v % 10 != 0 {
-            return None;
-        }
-        v /= 10;
-        k -= 1;
-    }
-    Some(v)
-}
-
-/// A number literal from byte i: its value and the index after it. Only integers of magnitude at
-/// most 2^53 - 1 are accepted (`1.5e1` is 15); anything else is an error, never a rounded value.
-pub fn number(b: &[u8], i: usize) -> Result<(i64, usize), SynErr>
+/// A number literal from byte i: the bits of its value and the index after it. The literal is
+/// ECMAScript's NumericLiteral without separators, BigInt suffixes or legacy octal (`012`, `08`
+/// are errors, as in strict mode): `0x`/`0o`/`0b` digits, or decimal digits with an optional
+/// fraction and exponent. Its value is StringToNumber of its text (`float::parse`), which for
+/// these texts is the literal's mathematical value rounded to the nearest double.
+pub fn number(b: &[u8], i: usize) -> Result<(u64, usize), SynErr>
     requires { i < length b.now }
     ensures { (r : _) → result ≡ Ok r → (i < r.1) × (r.1 ≤ length b.now) }
 {
     let bad = SynErr { at: i, what: E_NUMBER };
     let k = at(b, i + 1);
+    let mut j = i;
     if b[i] == 48 && (k == 120 || k == 88 || k == 111 || k == 79 || k == 98 || k == 66) {
-        let base: u64 = if k == 120 || k == 88 { 16 } else if k == 111 || k == 79 { 8 } else { 2 };
+        let base: usize = if k == 120 || k == 88 { 16 } else if k == 111 || k == 79 { 8 } else { 2 };
         if b.len() - i < 2 {
             return Err(bad);
         }
-        return match digits(b, i + 2, base, 0) {
-            Some((v, j, n)) => {
-                if n == 0 || is_ident(at(b, j)) { Err(bad) } else { Ok((v as i64, j)) }
+        j = digit_run(b, i + 2, base);
+        if j == i + 2 {
+            return Err(bad);
+        }
+    } else {
+        if b[i] == 48 && is_digit(k) {
+            return Err(bad);
+        }
+        let a = scan(b, i, 1);
+        let mut any = a > i;
+        j = a;
+        if at(b, j) == 46 {
+            let f = scan(b, j + 1, 1);
+            if f > j + 1 {
+                any = true;
             }
-            None => Err(bad),
-        };
-    }
-    let (m, j, _) = match digits(b, i, 10, 0) {
-        Some(x) => x,
-        None => return Err(bad),
-    };
-    let (m, down, j) = if at(b, j) == 46 {
-        match fraction(b, j + 1, m) {
-            Some(x) => x,
-            None => return Err(bad),
+            j = f;
         }
-    } else {
-        (m, 0, j)
-    };
-    if j <= i || (j == i + 1 && b[i] == 46) {
-        return Err(bad);
-    }
-    let (up, down, j) = if at(b, j) == 101 || at(b, j) == 69 {
-        let s = at(b, j + 1);
-        let start = if s == 43 || s == 45 { j + 2 } else { j + 1 };
-        if start > b.len() {
+        if !any {
             return Err(bad);
         }
-        let end = scan(b, start, 1);
-        if end == start || end - start > 6 {
-            return Err(bad);
+        if at(b, j) == 101 || at(b, j) == 69 {
+            let s = at(b, j + 1);
+            let start = if s == 43 || s == 45 { j + 2 } else { j + 1 };
+            if start > b.len() {
+                return Err(bad);
+            }
+            let end = scan(b, start, 1);
+            if end == start {
+                return Err(bad);
+            }
+            j = end;
         }
-        let e = match digits(b, start, 10, 0) {
-            Some((e, _, _)) => e as usize,
-            None => return Err(bad),
-        };
-        if s == 45 { (0, down.saturating_add(e), end) } else { (e, down, end) }
-    } else {
-        (0, down, j)
-    };
-    if is_ident(at(b, j)) {
+    }
+    if j <= i || j > b.len() || is_ident(at(b, j)) {
         return Err(bad);
     }
-    let v = if up >= down {
-        scale_up(m, up - down)
-    } else {
-        scale_down(m, down - up)
-    };
-    match v {
-        Some(v) => Ok((v as i64, j)),
-        None => Err(bad),
-    }
+    Ok((float::parse(&b[i..j]).bits, j))
 }
 
 /// The punctuator at byte i and its length, or (0, 0).
@@ -490,10 +403,22 @@ fn punct(b: &[u8], i: usize) -> (usize, usize)
     }
     if c == 60 {
         if d == 61 { return (P_LE, 2); }
+        if d == 60 {
+            if e == 61 { return (0, 0); }
+            return (P_SHL, 2);
+        }
         return (P_LT, 1);
     }
     if c == 62 {
         if d == 61 { return (P_GE, 2); }
+        if d == 62 {
+            if e == 62 {
+                if at(b, i + 3) == 61 { return (0, 0); }
+                return (P_USHR, 3);
+            }
+            if e == 61 { return (0, 0); }
+            return (P_SHR, 2);
+        }
         return (P_GT, 1);
     }
     if c == 43 {
@@ -519,8 +444,27 @@ fn punct(b: &[u8], i: usize) -> (usize, usize)
         if d == 61 { return (P_MOD_ASSIGN, 2); }
         return (P_MOD, 1);
     }
-    if c == 38 && d == 38 && e != 61 { return (P_AND, 2); }
-    if c == 124 && d == 124 && e != 61 { return (P_OR, 2); }
+    if c == 38 {
+        if d == 38 {
+            if e == 61 { return (0, 0); }
+            return (P_AND, 2);
+        }
+        if d == 61 { return (0, 0); }
+        return (P_BITAND, 1);
+    }
+    if c == 124 {
+        if d == 124 {
+            if e == 61 { return (0, 0); }
+            return (P_OR, 2);
+        }
+        if d == 61 { return (0, 0); }
+        return (P_BITOR, 1);
+    }
+    if c == 94 {
+        if d == 61 { return (0, 0); }
+        return (P_BITXOR, 1);
+    }
+    if c == 126 { return (P_TILDE, 1); }
     (0, 0)
 }
 

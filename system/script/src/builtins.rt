@@ -5,7 +5,8 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::eval::{invoke, make_error};
+use crate::eval::{invoke, make_error, host_call};
+use float::F64;
 
 /// The `i`th argument, undefined if missing.
 fn arg(args: &[Value], i: usize) -> Value
@@ -18,7 +19,7 @@ fn arg(args: &[Value], i: usize) -> Value
 fn int(n: usize) -> Value
     ensures { result ≡ specs.count_num n }
 {
-    Value::VInt(if n <= 9007199254740991 { n as i64 } else { 9007199254740991 })
+    Value::VNum(float::from_u64(n as u64).bits)
 }
 
 /// ToIntegerOrInfinity of an argument, clamped to the range of i64 lengths: `Err` if
@@ -33,14 +34,28 @@ fn integer<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Result<i64, Done>
     }
 }
 
-/// A number's integer, NaN (or any other value) as 0.
+/// A number's integer (toward zero), NaN (or any other value) as 0, saturated to ±(2^63 - 1).
 fn int_of(v: Value) -> i64
     ensures { result ≡ specs.int_of v }
 {
     match v {
-        Value::VInt(n) => n,
+        Value::VNum(b) => num_int(b),
         _ => 0,
     }
+}
+
+fn num_int(b: u64) -> i64
+    ensures { result ≡ specs.num_int b }
+{
+    let x = F64 { bits: b };
+    match float::to_i64(float::trunc(x)) {
+        Some(i) => return i,
+        None => {}
+    }
+    if float::is_nan(x) {
+        return 0;
+    }
+    if b >= 0x8000_0000_0000_0000 { -9223372036854775807 } else { 9223372036854775807 }
 }
 
 /// A relative index (negative counts from the end), clamped to 0..=len.
@@ -73,6 +88,7 @@ fn clamp(n: i64, len: usize) -> usize
 /// A new array of values.
 fn new_array<H: Host>(st: &mut St<H>, vals: Vec<Value>) -> Done
     ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.new_array st.old vals }
 {
     match alloc(st, Cell::CArr(vals)) {
         Some(c) => Done::DNormal(Value::VRef(c)),
@@ -173,8 +189,7 @@ pub fn is_method<H: Host>(st: &St<H>, v: Value, k: usize) -> bool
                 false
             }
         }
-        Value::VInt(_) => k == A_TOSTRING,
-        Value::VNaN => k == A_TOSTRING,
+        Value::VNum(_) => k == A_TOSTRING || k == A_TOFIXED,
         Value::VBool(_) => k == A_TOSTRING,
         _ => false,
     }
@@ -194,8 +209,28 @@ pub fn call_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, k: usize, 
     match this {
         Value::VStr(s) => return string_method(st, s, k, args.as_slice(), d),
         Value::VRef(c) => return array_method(st, p, this, c, k, args, d),
+        Value::VNum(b) => {
+            if k == A_TOFIXED {
+                return to_fixed(st, b, args.as_slice(), d);
+            }
+            return type_error(st, A_M_NOT_FUNCTION);
+        }
         _ => return type_error(st, A_M_NOT_FUNCTION),
     }
+}
+
+/// `x.toFixed(digits)`: digits 0 to 100 (ToIntegerOrInfinity), else a RangeError.
+fn to_fixed<H: Host>(st: &mut St<H>, b: u64, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let f = match integer(st, arg(args, 0), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if f < 0 || f > 100 {
+        return range_error(st);
+    }
+    string(st, float::fixed(F64 { bits: b }, f as u64))
 }
 
 fn string_method<H: Host>(st: &mut St<H>, s: usize, k: usize, args: &[Value], d: usize) -> Done
@@ -211,6 +246,23 @@ fn string_method<H: Host>(st: &mut St<H>, s: usize, k: usize, args: &[Value], d:
     }
     if k == A_CHARAT {
         return str_char_at(st, b, args, d);
+    }
+    if k == A_TOUPPERCASE || k == A_TOLOWERCASE {
+        let t = case_map(b.as_slice(), k == A_TOUPPERCASE);
+        return string(st, t);
+    }
+    if k == A_TRIM {
+        let t = trim_text(b.as_slice());
+        return string(st, t);
+    }
+    if k == A_CHARCODEAT {
+        return str_char_code(st, b, args, d);
+    }
+    if k == A_CONCAT {
+        return match concat_texts(st, b, args, d) {
+            Ok(t) => string(st, t),
+            Err(e) => e,
+        };
     }
     string_rest(st, s, b, k, args, d)
 }
@@ -244,7 +296,7 @@ fn found_value(includes: bool, at: Option<usize>) -> Value
     }
     match at {
         Some(i) => int(i),
-        None => Value::VInt(-1),
+        None => Value::VNum(float::from_i64(-1).bits),
     }
 }
 
@@ -318,7 +370,7 @@ fn str_char_at<H: Host>(st: &mut St<H>, b: Vec<u8>, args: &[Value], d: usize) ->
     string(st, t)
 }
 
-/// The string methods without a spec here.
+/// The string methods without a spec here (`split`).
 fn string_rest<H: Host>(st: &mut St<H>, s: usize, b: Vec<u8>, k: usize, args: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
 {
@@ -381,60 +433,194 @@ fn string_rest<H: Host>(st: &mut St<H>, s: usize, b: Vec<u8>, k: usize, args: &[
         }
         return new_array(st, parts);
     }
-    if k == A_TOUPPERCASE || k == A_TOLOWERCASE {
-        let mut t = Vec::new();
-        for &ch in b.as_slice() {
-            if k == A_TOUPPERCASE && 97 <= ch && ch <= 122 {
-                t.push(ch - 32);
-            } else if k == A_TOLOWERCASE && 65 <= ch && ch <= 90 {
-                t.push(ch + 32);
-            } else {
-                t.push(ch);
-            }
-        }
-        return string(st, t);
-    }
-    if k == A_TRIM {
-        let (i, j) = trimmed(b.as_slice());
-        let mut t = Vec::new();
-        t.extend_from_slice(&b[i..j]);
-        return string(st, t);
-    }
-    if k == A_CHARAT || k == A_CHARCODEAT {
-        let i = match integer(st, arg(args, 0), d) {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
-        if i < 0 || i as u64 >= len as u64 {
-            return if k == A_CHARAT { Done::DNormal(Value::VStr(A_EMPTY)) } else { Done::DNormal(Value::VNaN) };
-        }
-        let c = b[i as u64 as usize];
-        if k == A_CHARCODEAT {
-            return Done::DNormal(Value::VInt(c as i64));
-        }
-        let mut t = Vec::new();
-        t.push(c);
-        return string(st, t);
-    }
-    if k == A_CONCAT {
-        let mut t = b;
-        for &a in args {
-            match text(st, a, d) {
-                Ok(x) => t.extend_from_slice(x.as_slice()),
-                Err(e) => return e,
-            }
-        }
-        return string(st, t);
-    }
+    let _ = len;
     type_error(st, A_M_NOT_FUNCTION)
 }
 
-/// SameValueZero, for `includes`.
-fn same_value_zero<H: Host>(st: &St<H>, a: Value, b: Value) -> bool {
-    match (a, b) {
-        (Value::VNaN, Value::VNaN) => true,
-        _ => strict_eq(st, a, b),
+/// `toUpperCase()` (up) and `toLowerCase()`.
+fn case_map(b: &[u8], up: bool) -> Vec<u8>
+    ensures { result ≡ specs.case_bytes up b.now }
+{
+    let mut t = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        t.push(case_byte(up, b[i]));
+        i += 1;
     }
+    t
+}
+
+fn case_byte(up: bool, c: u8) -> u8
+    ensures { result ≡ specs.case_byte up c }
+{
+    if up && 97 <= c && c <= 122 {
+        c - 32
+    } else if !up && 65 <= c && c <= 90 {
+        c + 32
+    } else {
+        c
+    }
+}
+
+/// `trim()`.
+fn trim_text(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.cut_pair b.now (specs.trim_bounds b.now) }
+{
+    let (i, j) = trimmed(b);
+    let mut t = Vec::new();
+    t.extend_from_slice(&b[i..j]);
+    t
+}
+
+/// `charCodeAt(pos)`.
+fn str_char_code<H: Host>(st: &mut St<H>, b: Vec<u8>, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.str_char_code d st.old b args.now) }
+{
+    let i = match integer(st, arg(args, 0), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if i < 0 || i as u64 >= b.len() as u64 {
+        return Done::DNormal(Value::VNum(NAN));
+    }
+    Done::DNormal(Value::VNum(float::from_u64(b[i as u64 as usize] as u64).bits))
+}
+
+/// `concat(...args)` of a string: its bytes, then the texts of the arguments.
+fn concat_texts<H: Host>(st: &mut St<H>, b: Vec<u8>, args: &[Value], d: usize) -> Result<Vec<u8>, Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.concat_go d st.old b args.now }
+{
+    let mut t = b;
+    for &a in args {
+        match text(st, a, d) {
+            Ok(x) => t.extend_from_slice(x.as_slice()),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(t)
+}
+
+
+/// SameValueZero, for `includes`.
+fn same_value_zero<H: Host>(st: &St<H>, a: Value, b: Value) -> bool
+    ensures { result ≡ specs.same_zero st.now a b }
+{
+    match (a, b) {
+        (Value::VNum(x), Value::VNum(y)) => {
+            if float::is_nan(F64 { bits: x }) && float::is_nan(F64 { bits: y }) {
+                return true;
+            }
+            return strict_eq(st, a, b);
+        }
+        _ => return strict_eq(st, a, b),
+    }
+}
+
+/// `push(...args)`.
+fn array_push<H: Host>(st: &mut St<H>, c: usize, args: &[Value]) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.array_push st.old c args.now }
+{
+    let mut i = 0;
+    while i < args.len() {
+        if !push_elem(st, c, args[i]) {
+            return Done::DHalt(H_HEAP);
+        }
+        i += 1;
+    }
+    let n = count(st, c);
+    Done::DNormal(int(n))
+}
+
+/// The values of vs from `from` to `to`.
+fn cut_vals(vs: &[Value], from: usize, to: usize) -> Vec<Value>
+    requires { to ≤ length vs.now }
+    ensures { result ≡ specs.cut_vals vs.now from to }
+{
+    let mut out = Vec::new();
+    if from < to {
+        out.extend_from_slice(&vs[from..to]);
+    }
+    out
+}
+
+/// `slice(start, end)` of an array with elements vs.
+fn array_slice<H: Host>(st: &mut St<H>, vs: Vec<Value>, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.array_slice d st.old vs args.now) }
+{
+    let len = vs.len();
+    let a = match integer(st, arg(args, 0), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let e = match end_arg(st, arg(args, 1), len, d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let out = cut_vals(vs.as_slice(), relative(a, len), relative(e, len));
+    new_array(st, out)
+}
+
+/// Where x first occurs in vs from j on (`===`, or SameValueZero for `includes`).
+fn val_search<H: Host>(st: &St<H>, vs: &[Value], x: Value, incl: bool, from: usize) -> Option<usize>
+    ensures { result ≡ specs.val_search st.now vs.now x incl from (length vs.now - from) }
+{
+    let mut j = from;
+    while j < vs.len() {
+        let hit = if incl { same_value_zero(st, vs[j], x) } else { strict_eq(st, vs[j], x) };
+        if hit {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// `indexOf(x, from)` and `includes(x, from)` of an array with elements vs.
+fn array_search<H: Host>(st: &mut St<H>, vs: Vec<Value>, args: &[Value], incl: bool, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.array_search d st.old vs args.now incl) }
+{
+    let n = match integer(st, arg(args, 1), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let at = val_search(st, vs.as_slice(), arg(args, 0), incl, relative(n, vs.len()));
+    Done::DNormal(found_value(incl, at))
+}
+
+/// The elements an argument of `concat` adds.
+fn spread_into<H: Host>(st: &St<H>, out: &mut Vec<Value>, w: Value)
+    ensures { out.new ≡ out.old ++ specs.spread_arg st.now w }
+{
+    match w {
+        Value::VRef(x) => {
+            if kind(st, x) == K_ARR {
+                let more = elems_of(st, x);
+                out.extend_from_slice(more.as_slice());
+            } else {
+                out.push(w);
+            }
+        }
+        _ => out.push(w),
+    }
+}
+
+/// `concat(...args)` of an array with elements vs.
+fn array_concat<H: Host>(st: &mut St<H>, vs: Vec<Value>, args: &[Value]) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.new_array st.old (vs ++ specs.spread st.old args.now) }
+{
+    let mut out = vs;
+    let mut i = 0;
+    while i < args.len() {
+        spread_into(st, &mut out, args[i]);
+        i += 1;
+    }
+    new_array(st, out)
 }
 
 /// The elements joined by `sep`, undefined and null as empty.
@@ -475,13 +661,7 @@ fn array_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, c: usize, k: 
         return array_join(st, vs, args.as_slice(), d);
     }
     if k == A_PUSH {
-        for &a in args.as_slice() {
-            if !push_elem(st, c, a) {
-                return Done::DHalt(H_HEAP);
-            }
-        }
-        let n = count(st, c);
-        return Done::DNormal(int(n));
+        return array_push(st, c, args.as_slice());
     }
     if k == A_POP {
         return Done::DNormal(pop_elem(st, c));
@@ -516,60 +696,16 @@ fn array_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, c: usize, k: 
         return new_array(st, out);
     }
     if k == A_CONCAT {
-        let mut out = vs;
-        for &w in args.as_slice() {
-            match w {
-                Value::VRef(x) => {
-                    if kind(st, x) == K_ARR {
-                        let more = elems_of(st, x);
-                        out.extend_from_slice(more.as_slice());
-                    } else {
-                        out.push(w);
-                    }
-                }
-                _ => out.push(w),
-            }
-        }
-        return new_array(st, out);
+        return array_concat(st, vs, args.as_slice());
     }
     if k == A_TOSTRING {
         return array_join(st, vs, args.as_slice(), d);
     }
     if k == A_SLICE {
-        let a = match integer(st, arg(args.as_slice(), 0), d) {
-            Ok(n) => n,
-            Err(e) => return e,
-        };
-        let e = match arg(args.as_slice(), 1) {
-            Value::VUndef => len as i64,
-            v => match integer(st, v, d) {
-                Ok(n) => n,
-                Err(e) => return e,
-            },
-        };
-        let from = relative(a, len);
-        let to = relative(e, len);
-        let mut out = Vec::new();
-        if from < to {
-            out.extend_from_slice(&vs[from..to]);
-        }
-        return new_array(st, out);
+        return array_slice(st, vs, args.as_slice(), d);
     }
     if k == A_INDEXOF || k == A_INCLUDES {
-        let x = arg(args.as_slice(), 0);
-        let from = match integer(st, arg(args.as_slice(), 1), d) {
-            Ok(n) => relative(n, len),
-            Err(e) => return e,
-        };
-        let mut j = from;
-        while j < len {
-            let hit = if k == A_INCLUDES { same_value_zero(st, vs[j], x) } else { strict_eq(st, vs[j], x) };
-            if hit {
-                return if k == A_INCLUDES { Done::DNormal(Value::VBool(true)) } else { Done::DNormal(int(j)) };
-            }
-            j += 1;
-        }
-        return if k == A_INCLUDES { Done::DNormal(Value::VBool(false)) } else { Done::DNormal(Value::VInt(-1)) };
+        return array_search(st, vs, args.as_slice(), k == A_INCLUDES, d);
     }
     type_error(st, A_M_NOT_FUNCTION)
 }
@@ -631,7 +767,7 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     if k == N_RANGEERROR {
         return make_error(st, A_RANGEERROR, a, d);
     }
-    if k == N_FLOOR || k == N_CEIL || k == N_ROUND || k == N_ABS {
+    if k == N_FLOOR || k == N_CEIL || k == N_ROUND || k == N_ABS || k == N_SQRT || k == N_TRUNC || k == N_SIGN {
         return math_round(st, k, a, d);
     }
     if k == N_MIN || k == N_MAX {
@@ -650,6 +786,12 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     }
     if k == N_ISARRAY {
         return Done::DNormal(Value::VBool(is_array(st, arg(a, 0))));
+    }
+    if k == N_ISINTEGER || k == N_NUM_ISNAN || k == N_NUM_ISFINITE || k == N_ISNAN || k == N_ISFINITE {
+        return num_predicate(st, k, a, d);
+    }
+    if k == N_RANDOM {
+        return random(st);
     }
     let _ = p;
     type_error(st, A_M_NOT_FUNCTION)
@@ -685,12 +827,73 @@ fn native_number<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
     ensures sem { specs.Agrees (st.new, result) (specs.native_number d st.old a.now) }
 {
     if a.len() == 0 {
-        return Done::DNormal(Value::VInt(0));
+        return Done::DNormal(Value::VNum(0));
     }
     to_number(st, a[0], d)
 }
 
-/// `Math.floor`, `ceil`, `round` and `abs`.
+/// `Number.isInteger`, `Number.isNaN`, `Number.isFinite`, `isNaN`, `isFinite`.
+fn num_predicate<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.num_predicate d st.old k a.now) }
+{
+    if k == N_ISNAN || k == N_ISFINITE {
+        return match to_number(st, arg(a, 0), d) {
+            Done::DNormal(n) => Done::DNormal(Value::VBool(num_test(k, num_of(n)))),
+            other => other,
+        };
+    }
+    Done::DNormal(Value::VBool(test_value(k, arg(a, 0))))
+}
+
+fn test_value(k: usize, v: Value) -> bool
+    ensures { result ≡ specs.test_value k v }
+{
+    match v {
+        Value::VNum(b) => num_test(k, F64 { bits: b }),
+        _ => false,
+    }
+}
+
+fn num_test(k: usize, x: F64) -> bool
+    ensures { result ≡ specs.num_test k x.bits }
+{
+    if k == N_ISINTEGER {
+        return float::is_finite(x) && float::eq(float::trunc(x), x);
+    }
+    if k == N_NUM_ISNAN || k == N_ISNAN {
+        return float::is_nan(x);
+    }
+    float::is_finite(x)
+}
+
+/// `Math.random()`: the host's function bound under the name "Math.random", called with no
+/// arguments; a TypeError if the host has none.
+fn random<H: Host>(st: &mut St<H>) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    match find_global(st, b"Math.random") {
+        Some(Value::VHost(k)) => return host_call(st, k, Vec::new()),
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    }
+}
+
+/// The value of the global bound under name (bytes), if any.
+fn find_global<H: Host>(st: &St<H>, name: &[u8]) -> Option<Value> {
+    let mut i = 0;
+    while i < st.strs.len() {
+        if bytes_eq(st.strs[i].as_slice(), name) {
+            return match bind_in(st, 0, i) {
+                Some(j) => Some(bind_at(st, 0, j).val),
+                None => None,
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `Math.floor`, `ceil`, `round`, `abs`, `sqrt`, `trunc` and `sign`.
 fn math_round<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.math_round d st.old k a.now) }
@@ -699,25 +902,45 @@ fn math_round<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
         Done::DNormal(v) => v,
         other => return other,
     };
-    round_value(st, k, n)
+    Done::DNormal(Value::VNum(round_num(k, num_of(n)).bits))
 }
 
-fn round_value<H: Host>(st: &mut St<H>, k: usize, n: Value) -> Done
-    ensures spent { specs.Spent st.old st.new }
-    ensures sem { (st.new, result) ≡ specs.round_value st.old k n }
+/// `Math.floor`, `ceil`, `round`, or else `abs`, of a double.
+fn round_num(k: usize, x: F64) -> F64
+    ensures { result.bits ≡ specs.round_num k x.bits }
 {
-    match n {
-        Value::VInt(x) => {
-            if k == N_ABS && x < 0 {
-                return match num(0 - (x as i128)) {
-                    Some(v) => Done::DNormal(v),
-                    None => range_error(st),
-                };
-            }
-            return Done::DNormal(Value::VInt(x));
-        }
-        other => return Done::DNormal(other),
+    if k == N_FLOOR {
+        return float::floor(x);
     }
+    if k == N_CEIL {
+        return float::ceil(x);
+    }
+    if k == N_ROUND {
+        return float::round(x);
+    }
+    if k == N_SQRT {
+        return float::sqrt(x);
+    }
+    if k == N_TRUNC {
+        return float::trunc(x);
+    }
+    if k == N_SIGN {
+        return sign_num(x);
+    }
+    float::abs(x)
+}
+
+/// `Math.sign`.
+fn sign_num(x: F64) -> F64
+    ensures { result.bits ≡ specs.sign_num x.bits }
+{
+    if float::is_nan(x) {
+        return F64 { bits: NAN };
+    }
+    if float::eq(x, F64 { bits: 0 }) {
+        return x;
+    }
+    if x.bits >= 0x8000_0000_0000_0000 { F64 { bits: 0x8000_0000_0000_0000 + ONE } } else { F64 { bits: ONE } }
 }
 
 /// `Math.min` and `Math.max`.
@@ -725,41 +948,33 @@ fn math_extremum<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Do
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.math_extremum d st.old k a.now) }
 {
-    if a.len() == 0 {
-        return range_error(st);
-    }
-    let mut best: i64 = 0;
-    let mut nan = false;
-    let mut first = true;
+    let mut best: u64 = if k == N_MIN { float::INF } else { 0x8000_0000_0000_0000 + float::INF };
     for &x in a {
         match to_number(st, x, d) {
-            Done::DNormal(n) => {
-                let (b2, nan2) = extremum_of(k, first, best, nan, n);
-                best = b2;
-                nan = nan2;
-            }
+            Done::DNormal(n) => best = extremum_of(k, best, num_of(n)),
             other => return other,
         }
-        first = false;
     }
-    if nan {
-        return Done::DNormal(Value::VNaN);
-    }
-    Done::DNormal(Value::VInt(best))
+    Done::DNormal(Value::VNum(best))
 }
 
-fn extremum_of(k: usize, first: bool, best: i64, nan: bool, n: Value) -> (i64, bool)
-    ensures { result ≡ specs.extremum_of k first best nan n }
+/// The extremum so far after one more number x: NaN once either is NaN; a zero of the
+/// favoured sign beats the other zero.
+fn extremum_of(k: usize, best: u64, x: F64) -> u64
+    ensures { result ≡ specs.extremum_of k best x.bits }
 {
-    match n {
-        Value::VInt(x) => {
-            if first || (k == N_MIN && x < best) || (k == N_MAX && x > best) {
-                return (x, nan);
-            }
-            return (best, nan);
-        }
-        _ => return (best, true),
+    let b = F64 { bits: best };
+    if float::is_nan(b) || float::is_nan(x) {
+        return NAN;
     }
+    let zeros = float::eq(x, F64 { bits: 0 }) && float::eq(b, F64 { bits: 0 });
+    let xneg = x.bits >= 0x8000_0000_0000_0000;
+    let take = if k == N_MIN {
+        float::lt(x, b) || (zeros && xneg)
+    } else {
+        float::lt(b, x) || (zeros && !xneg)
+    };
+    if take { x.bits } else { best }
 }
 
 /// The value of digit c in radix r, or r if it is none.
@@ -778,13 +993,11 @@ fn digit_value(c: u8, r: u64) -> u64
     if v < r { v } else { r }
 }
 
-/// The radix argument of `parseInt`, ToInt32 of it: 0 for none, 1 for one outside 2..36.
-fn radix_of(n: i64) -> u64
-    ensures { result ≡ specs.radix_of n }
+/// The radix argument of `parseInt` from ToInt32 of it: 0 for none, 1 for one outside 2..36.
+fn radix_of(r: i32) -> u64
+    ensures { result ≡ specs.radix_of r }
     ensures { result ≤ 36 }
 {
-    let m = ((n % 4294967296) + 4294967296) % 4294967296;
-    let r = if m >= 2147483648 { m - 4294967296 } else { m };
     if r == 0 {
         return 0;
     }
@@ -803,14 +1016,13 @@ fn radix_arg<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Result<u64, Done>
         Value::VUndef => return Ok(0),
         _ => {}
     }
-    match integer(st, v, d) {
-        Ok(n) => return Ok(radix_of(n)),
-        Err(e) => return Err(e),
+    match to_number(st, v, d) {
+        Done::DNormal(n) => return Ok(radix_of(float::to_int32(num_of(n)))),
+        other => return Err(other),
     }
 }
 
-/// `parseInt(string, radix)`: a value past 2^53 - 1 throws a RangeError (ECMAScript gives an
-/// approximation).
+/// `parseInt(string, radix)`.
 fn parse_int<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.parse_int d st.old a.now) }
@@ -831,30 +1043,109 @@ fn parse_int<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
 fn parse_text<H: Host>(st: &mut St<H>, b: &[u8], r: u64) -> Done
     requires { r ≤ 36 }
     ensures spent { specs.Spent st.old st.new }
-    ensures sem { (st.new, result) ≡ specs.parse_text st.old b.now r }
+    ensures sem { specs.Agrees (st.new, result) (specs.parse_text st.old b.now r) }
 {
     if r == 1 {
-        return Done::DNormal(Value::VNaN);
+        return Done::DNormal(Value::VNum(NAN));
     }
     let i = if b.len() > 0 && (b[0] == 43 || b[0] == 45) { 1 } else { 0 };
     let neg = b.len() > 0 && b[0] == 45;
     let hex = (r == 0 || r == 16) && i + 1 < b.len() && b[i] == 48 && (b[i + 1] == 120 || b[i + 1] == 88);
     let r2 = if hex { 16 } else if r == 0 { 10 } else { r };
     if r2 < 2 {
-        return Done::DNormal(Value::VNaN);
+        return Done::DNormal(Value::VNum(NAN));
     }
     let from = if hex { i + 2 } else { i };
-    match digit_run(b, from, r2) {
-        None => return range_error(st),
+    let x = match digit_run(b, from, r2) {
+        None => big_digits(b, from, r2),
         Some((v, any)) => {
             if !any {
-                return Done::DNormal(Value::VNaN);
+                return Done::DNormal(Value::VNum(NAN));
             }
-            let n = v as i64;
-            // parseInt("-0") is -0, which this engine reads as 0.
-            return Done::DNormal(Value::VInt(if neg { 0 - n } else { n }));
+            float::from_u64(v)
         }
+    };
+    let _ = st;
+    // parseInt("-0") is -0.
+    Done::DNormal(Value::VNum(if neg { float::neg(x).bits } else { x.bits }))
+}
+
+/// The end of the run of radix-r digits from i.
+fn digits_end(b: &[u8], i: usize, r: u64) -> usize
+    requires { i ≤ length b.now }
+    ensures { (i ≤ result) × (result ≤ length b.now) }
+{
+    let mut j = i;
+    while j < b.len() && digit_value(b[j], r) < r {
+        j += 1;
     }
+    j
+}
+
+/// Appends the w binary digits of d, most significant first.
+fn push_bits(t: &mut Vec<u8>, d: u64, w: u64) {
+    if w > 0 {
+        push_bits(t, d / 2, w - 1);
+        t.push(48 + (d % 2) as u8);
+    }
+}
+
+/// The value of the radix-r digits from index `from` of b when it passes 2^53 - 1, as node
+/// computes it: correctly rounded for radix 10 and the powers of two (ECMAScript requires that
+/// for 2, 4, 8, 10, 16 and 32), and for the other radices accumulated in doubles 32 bits of
+/// digits at a time (V8's NumberParseIntHelper; ECMAScript lets the value be an approximation).
+fn big_digits(b: &[u8], from: usize, r: u64) -> F64
+    requires { r ≤ 36 }
+{
+    if from > b.len() {
+        return F64 { bits: 0 };
+    }
+    let end = digits_end(b, from, r);
+    let ds = &b[from..end];
+    if r == 10 {
+        return float::parse(ds);
+    }
+    let w = if r == 2 { 1 } else if r == 4 { 2 } else if r == 8 { 3 } else if r == 16 { 4 } else if r == 32 { 5 } else { 0 };
+    if w > 0 {
+        let mut t = Vec::new();
+        t.push(48);
+        t.push(98);
+        for &c in ds {
+            push_bits(&mut t, digit_value(c, r), w);
+        }
+        return float::parse(t.as_slice());
+    }
+    fold_digits(ds, r)
+}
+
+/// Digits of radix r (2..36, none a power of two) accumulated as V8 does: parts whose
+/// multiplier stays below 2^32 / 36, each folded in as result * multiplier + part in doubles.
+fn fold_digits(b: &[u8], r: u64) -> F64
+    requires { r ≤ 36 }
+{
+    let mut result = F64 { bits: 0 };
+    let mut i = 0;
+    let mut fuel = b.len() + 1;
+    while fuel > 0 && i < b.len() {
+        fuel -= 1;
+        let mut part: u64 = 0;
+        let mut mult: u64 = 1;
+        while i < b.len() {
+            let m = mult * r;
+            if m > 119304647 {
+                break;
+            }
+            let dv = digit_value(b[i], r);
+            if dv >= r || part > 119304647 {
+                break;
+            }
+            part = part * r + dv;
+            mult = m;
+            i += 1;
+        }
+        result = float::add(float::mul(result, float::from_u64(mult)), float::from_u64(part));
+    }
+    result
 }
 
 /// The digits in radix r from index i of b: their value and whether there was one; None past
@@ -936,8 +1227,14 @@ fn stringify<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> 
         Value::VUndef => return Ok(false),
         Value::VNull => out.extend_from_slice(b"null"),
         Value::VBool(b) => out.extend_from_slice(if b { b"true" as &[u8] } else { b"false" as &[u8] }),
-        Value::VInt(n) => put_int(out, n),
-        Value::VNaN => out.extend_from_slice(b"null"),
+        Value::VNum(b) => {
+            let x = F64 { bits: b };
+            if float::is_finite(x) {
+                out.extend_from_slice(float::print(x).as_slice());
+            } else {
+                out.extend_from_slice(b"null");
+            }
+        }
         Value::VStr(s) => {
             let b = bytes_of(st, s);
             json_string(out, b.as_slice());
@@ -1017,7 +1314,7 @@ fn keys<H: Host>(st: &mut St<H>, v: Value) -> Done
                 let mut j = 0;
                 while j < n {
                     let mut t = Vec::new();
-                    put_int(&mut t, if j < 9007199254740991 { j as i64 } else { 0 });
+                    push_decimal(&mut t, j);
                     match new_str(st, t) {
                         Some(s) => out.push(Value::VStr(s)),
                         None => return Done::DHalt(H_HEAP),
@@ -1031,7 +1328,7 @@ fn keys<H: Host>(st: &mut St<H>, v: Value) -> Done
             let mut m = 0;
             while m < n {
                 let mut t = Vec::new();
-                put_int(&mut t, if m < 9007199254740991 { m as i64 } else { 0 });
+                push_decimal(&mut t, m);
                 match new_str(st, t) {
                     Some(x) => out.push(Value::VStr(x)),
                     None => return Done::DHalt(H_HEAP),

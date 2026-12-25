@@ -1,6 +1,6 @@
 # script: a small script engine
 
-A pure crate (no I/O, depends only on std) that runs a subset of ECMAScript: lexer, parser,
+A pure crate (no I/O, depends on std and the float crate) that runs a subset of ECMAScript: lexer, parser,
 evaluator with closures and exceptions, a set of built-ins, a host table of named native
 functions, and a printer. A run has three budgets (steps, heap, depth); running out of any is an
 ordinary `Outcome`. The crate is `#![total]`: every function ends on every input and cannot
@@ -39,7 +39,8 @@ pub trait Host {
     fn call(&mut self, id: usize, args: &[Value], strs: &[Vec<u8>]) -> Reply
         ensures { (self.new, result) ≡ answer self.old id args.now strs.now };
 }
-pub enum Reply { RUndef, RBool(bool), RInt(i64), RStr(Vec<u8>), RThrow(Vec<u8>) }
+pub enum Reply { RUndef, RBool(bool), RInt(i64), RStr(Vec<u8>), RThrow(Vec<u8>), RNum(float::F64) }
+pub enum Value { VUndef, VNull, VBool(bool), VNum(u64), VStr(usize), VRef(usize), VNative(usize), VHost(usize) }
 pub struct Console { pub out: Vec<u8> }        // a Host: id 0 is console.log
 pub fn text_of(v: Value, strs: &[Vec<u8>]) -> Vec<u8>   // a primitive's text, for hosts
 ```
@@ -54,7 +55,8 @@ Host function `i` is bound under `names[i]`: `"f"` binds a global `f`, `"a.b"` a
 global object `a` (made if missing). A call of it calls `Host::call(i, args, strs)`, where
 `args` are the script values and `strs` the string heap (a `VStr(s)` argument's bytes are
 `strs[s]`; `text_of` gives any primitive's text). The reply becomes a value: `RStr` a new string
-(charged), `RInt` a number (out of range: RangeError), `RThrow(m)` throws an `Error` with message
+(charged), `RInt(n)` the number n (rounded to the nearest double past 2^53), `RNum(x)` the
+double x, `RThrow(m)` throws an `Error` with message
 `m`. `answer` is the host's contract, so a host's behaviour is part of what its users can prove;
 `Console`'s is `specs/Impls.antt` (`log_line`).
 
@@ -86,18 +88,20 @@ expression in its head) and `for (… of …)` over arrays and strings, `return`
 statements, empty statements. Automatic semicolon insertion at newlines, before `}` and at the
 end; the restricted productions `return`/`throw`/postfix `++`/`--`.
 
-Expressions: number literals (decimal, `0x`, `0o`, `0b`, exponents) whose value is an exact
-integer of magnitude at most 2^53 - 1; strings with every escape (`\n \t \r \b \f \v \0 \xHH
+Expressions: number literals (decimal with fraction and exponent, `.5`, `5.`, `0x`, `0o`, `0b`;
+no separators `1_000`, BigInts `1n` or legacy octals `012`), whose value is the nearest double
+(`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
 \uHHHH \u{H…}`, line continuations); untagged templates; `true`, `false`, `null`, `undefined`,
-`NaN`; array and object literals (string, number and identifier keys, shorthand properties,
+`NaN`, `Infinity`; array and object literals (string, number and identifier keys, shorthand properties,
 method shorthand); function expressions (named or not) and arrows (expression or block body);
-operators with ECMAScript precedence and associativity: `+ - * / %`, `== != === !==`,
-`< > <= >=`, `in`, `&& || ??` (short-circuit), `?:`, `= += -= *= /= %=`, prefix and postfix
-`++ --`, `! - + typeof`, comma, `.name`, `[i]`, calls, and `new` of `Error`, `TypeError`,
+operators with ECMAScript precedence and associativity: `+ - * / %`, `& | ^ << >> >>>`,
+`== != === !==`, `< > <= >=`, `in`, `&& || ??` (short-circuit), `?:`, `= += -= *= /= %=`,
+prefix and postfix `++ --`, `! - + ~ typeof`, comma, `.name`, `[i]`, calls, and `new` of `Error`, `TypeError`,
 `RangeError`, `ReferenceError`, `SyntaxError`, `Object` and `Array`.
 
 Anything else (classes, `this`, regexps, spread and destructuring, default parameters, `switch`,
-labels, `delete`, `void`, bitwise operators, `**`, getters, generators, `async`) is a syntax error
+labels, `delete`, `void`, `**`, the bitwise compound assignments `&= |= ^= <<= >>= >>>=`,
+getters, generators, `async`) is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
 (`E_DEEP`): 100 000 `(` give `E_DEEP`, never a crash.
@@ -107,27 +111,35 @@ Scoping is ECMAScript's in strict mode: `let`/`const` per block with the tempora
 `let` binding per iteration of a `for`, closures capture their scope; assigning an undeclared
 name or a `const` throws.
 
-Built-ins: `String`, `Number`, `parseInt`, `Error`, `TypeError`, `RangeError`,
-`Math.floor/ceil/abs/min/max/round`, `JSON.stringify` (plain data), `Object.keys`,
-`Array.isArray`; string methods `length indexOf slice substring split toUpperCase toLowerCase
+Built-ins: `String`, `Number`, `parseInt`, `isNaN`, `isFinite`, `Error`, `TypeError`,
+`RangeError`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random`,
+`Number.isInteger/isNaN/isFinite`, `JSON.stringify` (plain data), `Object.keys`,
+`Array.isArray`; the number methods `toString` and `toFixed`; string methods `length indexOf slice substring split toUpperCase toLowerCase
 trim charAt charCodeAt includes concat toString`; array methods `length push pop map filter
 forEach concat join slice indexOf includes toString`. Those with a spec are listed under "What
 is proved"; all are tested against node.
 
 ### Numbers
 
-Rattle's `f64` is IEEE with a relational model (results are `IsSum`… relations, NaN payloads
-nondeterministic), with which an evaluator's results could not be stated as functions; so the
-engine uses an exact model instead (`specs/Numbers.antt`). A number is an integer of magnitude at
-most 2^53 - 1 or NaN: exactly the ECMAScript numbers that are integers in the safe range, plus NaN.
-Every operation whose ECMAScript result is such a number gives exactly that result; one whose
-result is NaN gives NaN (`0/0`, `x % 0`, `undefined + 1`, `Number("x")`); one whose result is any
-other number (a fraction such as `1/3`, an infinity such as `1/0`, an integer past 2^53 - 1)
-throws a `RangeError` ("number out of the exact range") instead of approximating. Literals
-outside the model (`1.5`, `1e400`, `9007199254740992`) are syntax errors (`E_NUMBER`); `1.0`,
-`1.5e1` are fine. -0 is not represented (it reads as 0): no operation here tells them apart,
-since `1 / -0` throws (node's `console.log` shows `-0`, but ECMAScript's ToString gives "0").
-The corpus stays inside the range where this agrees with node.
+A number is a double: `Value::VNum(b)` holds the 64 bits of a `float::F64`, the IEEE 754
+binary64 value an ECMAScript Number is. Every operation on numbers is the float crate's, whose
+public functions are proved equal to its specification of IEEE 754 (`float/specs/Ieee.antt`):
+`+ - * / %` are `add`, `sub`, `mul`, `div`, `rem` (Number::add ... ::remainder: correctly
+rounded, NaN, the infinities and -0 as ECMAScript says), comparisons are `lt`/`eq` (NaN
+unordered, -0 equal to +0), the bitwise operators go through `to_int32`/`to_uint32`, unary `-`
+is `neg` (so `-0` exists and `1 / -0` is `-Infinity`), `Math.floor/ceil/round/abs` are float's
+`floor`, `ceil`, `round_half_up`, `abs`. ToString of a number is `float::print`
+(`specs.print_text`; that it is Number::toString is tested, see float's README), StringToNumber
+is `float::parse` (tested, not specified). Where a number is used as an index or a count
+(`charAt`, `slice`, `substring`, `indexOf`, `parseInt`'s radix, ...) it goes through
+ToIntegerOrInfinity (`specs.int_of`: toward zero, NaN as 0, saturated to ±(2^63 - 1)) or, for the
+radix, ToInt32, both specified; a number key reads an array element or string byte directly
+when it is a whole number at least 0 (`specs.num_index`), else by its text, as ECMAScript does.
+`toFixed` is `float::fixed` (exact, on big integers; tested against node, not specified).
+`Math.random` calls the host function bound under the name `Math.random` (`names`), if any
+(a TypeError otherwise); the engine has no randomness of its own. The rounding is IEEE's because the code calls float's
+proved functions, not Rattle's `f64` (whose relational model could not state an evaluator's
+results as functions).
 
 ## What is proved
 
@@ -150,7 +162,8 @@ says nothing (UNSPECIFIED, marked so in the specs). The theorems are
 `Agrees (st.new, result) spec`, where `Agrees _ None = ⊤` and `Agrees x (Some y) = (x ≡ y)`:
 same result, same final heap and host state, same steps left, whenever the spec specifies the
 outcome. What is UNSPECIFIED is exactly: ToNumber of a string (StringToNumber, `specs/Ops.antt`
-`prim_number`, and the string cases of `==`), and the built-ins without a spec (below). Every
+`prim_number`, and the string cases of `==`), `parseInt` of digits whose value passes 2^53 - 1,
+`toFixed`, `Math.random` (the host's), and the built-ins without a spec (below). Every
 other outcome is specified, so the theorems are `≡` for every program that converts no string to
 a number and calls none of those built-ins (the step, depth and heap budgets included).
 
@@ -186,12 +199,18 @@ spec).
 `Number` (`native_number`), `parseInt` (`parse_int`, `parse_text`, `digit_run`, `radix_of`),
 `Error`/`TypeError`/`RangeError` (`make_error`), `Array.isArray` (`is_array`),
 `Math.floor`/`ceil`/`round`/`abs` (`math_round`), `Math.min`/`max` (`math_extremum`),
+`Math.sqrt`/`trunc`/`sign` (`math_round`, `round_num`, `sign_num`), `Number.isInteger`/`isNaN`/
+`isFinite` and `isNaN`/`isFinite` (`num_predicate`, `num_test`, `test_value`),
 `toString` (`call_method`), and on strings `indexOf`/`includes` (`str_search`, `find`,
-`matches_at`), `slice`/`substring` (`str_slice`), `charAt` (`str_char_at`), on arrays `join`
-(`array_join`, `join`); `native`, `call_method`, `string_method`, `array_method` agree with
+`matches_at`), `slice`/`substring` (`str_slice`), `charAt` (`str_char_at`), `toUpperCase`/
+`toLowerCase` (`case_map`, `case_byte`), `trim` (`trim_text`), `charCodeAt` (`str_char_code`),
+`concat` (`concat_texts`), on arrays `join` (`array_join`, `join`), `push` (`array_push`), `pop`,
+`concat` (`array_concat`, `spread_into`), `slice` (`array_slice`, `cut_vals`), `indexOf`/
+`includes` (`array_search`, `val_search`, `same_value_zero`; lemma `val_search-step` in
+`proofs/Builtins.antt`); `native`, `call_method`, `string_method`, `array_method` agree with
 `specs.native_fn`/`method` and so with what the evaluator's spec calls. They read their numeric
 arguments with ToNumber, so they too are `Agrees` (exact unless an argument is a string that must
-become a number). `trimmed` (`specs.trim_bounds`) and `num` also have specs now.
+become a number). `trimmed` (`specs.trim_bounds`) also has a spec.
 
 ### The rest
 
@@ -217,12 +236,14 @@ become a number). `trimmed` (`specs.trim_bounds`) and `num` also have specs now.
   `alloc`, `str_of`, `kind`, `parent`, `bind_in`, `bind_at`, `lookup` (scope chain walk),
   `set_bind`, `add_bind`, `bytes_eq`, `prop_in`, `prop_at`, `count`, `elem_at`, `fun_at`, `set_prop`
   (insertion ordered), `set_elem`, `push_elem`, `pop_elem`.
-- **The number model** (`specs/Numbers.antt`): `int_op` (ECMAScript's `- * / % +` on integers:
-  exact, NaN, or not representable) `≡ specs.int_op`, `exact ≡ specs.exact`; `arith` gives
-  `specs.arith_value`'s value whenever there is one (clause `exact`); `truthy`, `type_of`,
-  `strict_eq` (`===`) equal their specs.
-- **Texts**: `put_digits`, `put_int`, `text_of` equal `specs.digits`, `specs.int_text`,
-  `specs.text_of` (`specs/Text.antt`); `Console`'s `call` equals its `answer` (`log_line`).
+- **The numbers** (`specs/Numbers.antt`): `num_op` (`- * / %`, then `bit_op` for
+  `& | ^ << >> >>>` and `+`) `≡ specs.num_op`, `bit_not ≡ specs.bit_not`, `sar32`, `int32_num`,
+  `two_pow`; `arith ≡ specs.arith`; `truthy`, `type_of`, `strict_eq` (`===`), `less_nums`,
+  `count_value`, `num_index` equal their specs.
+- **Texts**: `put_digits`, `num_text` (`unfoldable` wrapper of float's `print_text`, answer
+  `ops-num_text-returns` in `proofs/Numbers.antt`), `text_of` equal `specs.digits`,
+  `specs.num_text`, `specs.text_of` (`specs/Text.antt`); `Console`'s `call` equals its `answer`
+  (`log_line`).
 - **The demo** is proved like any crate (its `main` with `always io { ⊤ }`).
 
 Mutation checks, this wave (each made the check of the named function fail, then restored):
@@ -238,38 +259,65 @@ the `fits` invariant); `tick` taking no step (`heap-tick`); a `while` loop addin
 (`eval-while_loop`: `spent`); `global` raising the heap limit (`run-global`: `spent`); no depth
 check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parser-stmt`);
 `%` computed as `/` (`ops-int_op`); a `+` for the minus sign (`ops-put_int`); a comma between
-`console.log`'s arguments (`impl-Host-for-Console-call`).
+`console.log`'s arguments (`impl-Host-for-Console-call`). (`int_op` and `put_int` were the
+integer-model functions of waves 20-22; wave 24 replaced them by `num_op`/`bit_op` and
+`num_text`.)
+
+Wave 24 mutation checks (doubles; each made the build fail with the named goal, then restored
+and compared byte for byte): `*` computed as `+` (`ops-num_op`); `^` computed as `|`
+(`ops-bit_op`); `>>`'s sign bound 2^31 - 1 for 2^31 (`ops-sar32`); NaN truthy (`ops-truthy`);
+`<` as `<=` on numbers (`ops-less_nums`); `Math.min`'s choice between +0 and -0 reversed
+(`builtins-extremum_of`); unary minus as `0 - x`, which loses -0 (`eval-num_unary`);
+`Number.isInteger` without the finiteness test (`builtins-num_test`); `Math.sign(-0)` as +0
+(`builtins-sign_num`); `toLowerCase` changing `[` (`builtins-case_byte`); `includes` with `===`
+in place of SameValueZero (`builtins-val_search`); array `concat` spreading plain objects
+(`builtins-spread_into`). In float, `print`'s tie rule changed (`show-choose`).
+
+Restated in wave 24 (the number model changed from exact integers to doubles, as the brief
+asks; each statement now says what ECMAScript says of doubles, none was weakened to make a
+proof go through): `prim_number` (was integers, now doubles; strings stay UNSPECIFIED),
+`arith`/`arith_value` (was exact integer arithmetic with RangeError past 2^53, now IEEE `+ - *
+/ %`, total), `truthy` (NaN false), `strict_eq`/`loose_eq` on numbers (IEEE equality: NaN not
+equal to itself, +0 = -0), `less_nums` (NaN gives undefined), `count_value`,
+`get_key`/`array_put`/`length_put` (number keys through `num_index`), `text_with`/`text_of`
+(`num_text` = float's `print_text`), `unary_value` (`num_unary`), `bump`, `reply_done` (`RNum`
+added), `int_of`/`count_num`/`found_value`/`native_number`, `round_num`/`math_round` (doubles;
+sqrt/trunc/sign added), `math_extremum` (no RangeError; NaN and ±0 rules), `radix_of` (ToInt32
+of the argument), `digits_done`/`parse_text` (UNSPECIFIED past 2^53 in place of RangeError),
+`is_method`, `native_member`. The `Agrees` clauses of the four stages (`ev_expr`, `ev_stmt`,
+calls, `run_program`) keep their statements; only the specs they refer to changed as listed.
 
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
   by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
-- The evaluator's behaviour: the corpus (`corpus/*.js`, 20 programs: arithmetic, strings,
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 24 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
-  error). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+  error; and from wave 24 `doubles` (fractions, NaN, Infinity, -0, rounding), `bitwise`,
+  `math_more` (the new Math and Number functions, `toFixed`) and `formatting` (number to text
+  at the edges: exponents, 1e21, 5e-324, shortest digits)). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
-- The built-ins without a spec (`split`, `toUpperCase`, `toLowerCase`, `trim`, `charCodeAt`,
-  string `concat`, `push`, `pop`, `map`, `filter`, `forEach`, array `concat`, `slice`,
-  `indexOf`, `includes`, `JSON.stringify`, `Object.keys`) and StringToNumber (`str_number`).
+- The built-ins without a spec (`split`, `map`, `filter`, `forEach`, `JSON.stringify`,
+  `Object.keys`, `toFixed`, `Math.random`) and StringToNumber (`str_number`, `float::parse`).
 - The printer's round trip: for every corpus program, `print(parse(s))` parses, prints to the
   same text again, and runs with the same output. Not proved.
-- Budgets as outcomes (`budgets_are_outcomes`), the number model end to end (`exact_numbers`),
+- Budgets as outcomes (`budgets_are_outcomes`), doubles end to end (`double_numbers`),
   callbacks through `Engine` (`embedding_calls_back`), syntax errors and depth (`rejects`,
   `deep_nesting_is_an_error`, `jumps_need_loops_and_functions`).
 
 ## What is not established
 
 - StringToNumber has no spec, so the evaluator's theorem is `Agrees`, not `≡`, wherever a
-  string becomes a number. The obstacle: `str_number` uses the lexer's `number`, which gives up
-  (RangeError) as soon as an intermediate value passes 2^53 - 1, where ECMAScript's value can
-  still be a safe integer: `Number("1000000000000000000000e-10")` is 100000000000 in node and a
-  RangeError here. A spec as ECMAScript reads it (the mathematical value of the literal) is not
-  what the code does; fixing the code needs exact big-number arithmetic on the digits. Left as a
-  known departure; no corpus program hits it.
+  string becomes a number (`float::parse` is tested against node, not specified).
 - The built-ins listed under "only tested" have no spec (UNSPECIFIED in `specs/Builtins.antt`).
-- **The printer round trip `parse(print(a)) ≡ Some a` is not proved.** The obstacle is in the
-  statement first: `Program` is an arena (`nodes`, `lists`, `atoms`, `root`), and `a` ranges over
+- **The printer round trip is not proved, in either form.** Wave 24 asked for the
+  arena-independent form `denote(parse(print(a))) ≡ denote(a)`, where `denote` reads the tree
+  an arena means from its root (forgetting node numbers, list placement and atom order). That
+  statement is true as far as the tests go, but its proof needs exactly the parser spec
+  described below, so neither `denote` nor the theorem was written (a definition with no
+  theorem about it would establish nothing). The first form, `parse(print(a)) ≡ Some a`, fails
+  in the statement: `Program` is an arena (`nodes`, `lists`, `atoms`, `root`), and `a` ranges over
   every arena, including ones with unreachable nodes, another numbering of nodes or another
   order of atoms, for which `parse(print(a))` (the parser's own numbering and interning) differs
   from `a`; so as written it is false. A true statement is up to the tree denoted (or for `a` in
@@ -286,10 +334,8 @@ check in `ev_expr` (`eval-ev_expr`) or in the parser's `stmt` (`parse-impl-Parse
 
 ## Departures from ECMAScript
 
-- Numbers: the exact model above (RangeError instead of fractions, infinities and unsafe
-  integers; no -0; `parseInt` past 2^53 - 1 throws; `==` with a numeric string outside the model
-  is false, `<` with one throws; converting a string whose digits pass 2^53 - 1 on the way, such
-  as `"1000000000000000000000e-10"`, throws even when the value is a safe integer).
+- Numbers are ECMAScript's doubles, with one NaN (no operation of the language tells NaN
+  patterns apart). `**` is not supported.
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
   only; `trim` removes ASCII white space only.

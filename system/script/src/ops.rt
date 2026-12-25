@@ -1,25 +1,32 @@
 //! Conversions and operators on values (`specs/Ops.antt`).
 //!
-//! Numbers are exact: an integer of magnitude at most 2^53 - 1, or NaN. An operation whose
-//! ECMAScript result is such a number gives it; one whose result is any other number (a fraction,
-//! an infinity, or an integer past 2^53 - 1) throws a RangeError instead of giving an
-//! approximation.
+//! Numbers are doubles (`Value::VNum`, the bits of a `float::F64`); every operation on them is the
+//! float crate's, which is proved equal to its IEEE 754 specification.
 
 use crate::*;
 use crate::heap::*;
-use crate::lex::number;
+use float::F64;
 
-/// The largest number: 2^53 - 1.
-pub const MAX_SAFE: i128 = 9007199254740991;
+/// The bits of the double 1.
+pub const ONE: u64 = 0x3FF0_0000_0000_0000;
+/// The bits of NaN (the one float returns).
+pub const NAN: u64 = 0x7FF8_0000_0000_0000;
 
-/// The value of an exact integer, if it is in range.
-pub fn num(n: i128) -> Option<Value>
-    ensures { result ≡ specs.parsed_value (specs.exact n) }
+/// A number value of a double.
+pub fn num_value(x: F64) -> Value
+    ensures { result ≡ types.Value.VNum x.bits }
 {
-    if n > MAX_SAFE || n < -MAX_SAFE {
-        return None;
+    Value::VNum(x.bits)
+}
+
+/// The double of a number value; anything else counts as NaN.
+pub fn num_of(v: Value) -> F64
+    ensures { result.bits ≡ specs.num_of v }
+{
+    match v {
+        Value::VNum(b) => F64 { bits: b },
+        _ => F64 { bits: NAN },
     }
-    Some(Value::VInt(n as i64))
 }
 
 /// ToBoolean.
@@ -30,8 +37,7 @@ pub fn truthy<H: Host>(st: &St<H>, v: Value) -> bool
         Value::VUndef => false,
         Value::VNull => false,
         Value::VBool(b) => b,
-        Value::VInt(n) => n != 0,
-        Value::VNaN => false,
+        Value::VNum(b) => !(float::is_nan(F64 { bits: b }) || float::eq(F64 { bits: b }, F64 { bits: 0 })),
         Value::VStr(s) => str_of(st, s).len() != 0,
         Value::VRef(_) => true,
         Value::VNative(_) => true,
@@ -47,8 +53,7 @@ pub fn type_of<H: Host>(st: &St<H>, v: Value) -> usize
         Value::VUndef => A_UNDEFINED,
         Value::VNull => A_OBJECT_T,
         Value::VBool(_) => A_BOOLEAN_T,
-        Value::VInt(_) => A_NUMBER_T,
-        Value::VNaN => A_NUMBER_T,
+        Value::VNum(_) => A_NUMBER_T,
         Value::VStr(_) => A_STRING_T,
         Value::VRef(c) => if kind(st, c) == K_FUN { A_FUNCTION_T } else { A_OBJECT_T },
         Value::VNative(k) => if k >= N_FIRST_FN { A_FUNCTION_T } else { A_OBJECT_T },
@@ -66,20 +71,15 @@ pub fn put_digits(out: &mut Vec<u8>, n: u64, f: usize)
     out.push((48 + n % 10) as u8);
 }
 
-/// Appends the decimal text of an integer.
-pub fn put_int(out: &mut Vec<u8>, n: i64)
-    ensures { out.new ≡ out.old ++ specs.int_text n }
+/// The text of a number (Number::toString, `float::print`).
+pub fn num_text(b: u64) -> Vec<u8>
+    ensures { result ≡ specs.num_text b }
 {
-    if n < 0 {
-        out.push(45);
-        put_digits(out, (-(n as i128)) as u64, 20);
-    } else {
-        put_digits(out, n as u64, 20);
-    }
+    float::print(F64 { bits: b })
 }
 
 /// The text of a primitive value (`specs.text_of`), for hosts: a string is its bytes, a number
-/// its decimal digits, an object `[object]`.
+/// its ECMAScript text (`float::print`), an object `[object]`.
 pub fn text_of(v: Value, strs: &[Vec<u8>]) -> Vec<u8>
     ensures { result ≡ specs.text_of v strs.now }
 {
@@ -88,8 +88,7 @@ pub fn text_of(v: Value, strs: &[Vec<u8>]) -> Vec<u8>
         Value::VUndef => out.extend_from_slice(b"undefined"),
         Value::VNull => out.extend_from_slice(b"null"),
         Value::VBool(b) => out.extend_from_slice(if b { b"true" as &[u8] } else { b"false" as &[u8] }),
-        Value::VInt(n) => put_int(&mut out, n),
-        Value::VNaN => out.extend_from_slice(b"NaN"),
+        Value::VNum(b) => out.extend_from_slice(num_text(b).as_slice()),
         Value::VStr(s) => {
             if s < strs.len() {
                 out.extend_from_slice(strs[s].as_slice());
@@ -129,119 +128,9 @@ fn is_digit(c: u8) -> bool
     48 <= c && c <= 57
 }
 
-fn is_hex(c: u8) -> bool {
-    is_digit(c) || (97 <= c && c <= 102) || (65 <= c && c <= 70)
-}
-
-/// The end of the run of digits at i.
-fn skip_digits(b: &[u8], i: usize) -> usize
-    requires { i ≤ length b.now }
-    ensures { (i ≤ result) × (result ≤ length b.now) }
-{
-    let mut j = i;
-    while j < b.len() && is_digit(b[j]) {
-        j += 1;
-    }
-    j
-}
-
-/// Whether b is the text of a decimal number: digits, an optional fraction, an optional
-/// exponent, at least one digit before the exponent.
-fn decimal_syntax(b: &[u8]) -> bool {
-    let a = skip_digits(b, 0);
-    let mut i = a;
-    let mut digits = a > 0;
-    if i < b.len() && b[i] == 46 {
-        let f = skip_digits(b, i + 1);
-        if f > i + 1 {
-            digits = true;
-        }
-        i = f;
-    }
-    if !digits {
-        return false;
-    }
-    if i < b.len() && (b[i] == 101 || b[i] == 69) {
-        i += 1;
-        if i < b.len() && (b[i] == 43 || b[i] == 45) {
-            i += 1;
-        }
-        let e = skip_digits(b, i);
-        if e == i {
-            return false;
-        }
-        i = e;
-    }
-    i == b.len()
-}
-
-fn all_hex(b: &[u8]) -> bool {
-    let mut i = 0;
-    while i < b.len() {
-        if !is_hex(b[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    b.len() != 0
-}
-
-/// StringToNumber, with this engine's numbers.
-pub fn str_number(s: &[u8]) -> Parsed {
-    let (i, j) = trimmed(s);
-    let b = &s[i..j];
-    if b.len() == 0 {
-        return Parsed::PInt(0);
-    }
-    if b.len() >= 3 && b[0] == 48 && (b[1] == 120 || b[1] == 88 || b[1] == 111 || b[1] == 79 || b[1] == 98 || b[1] == 66) {
-        let rest = &b[2..];
-        let ok = if b[1] == 120 || b[1] == 88 {
-            all_hex(rest)
-        } else {
-            let mut good = rest.len() != 0;
-            let top = if b[1] == 111 || b[1] == 79 { 55 } else { 49 };
-            for &c in rest {
-                if c < 48 || c > top {
-                    good = false;
-                }
-            }
-            good
-        };
-        if !ok {
-            return Parsed::PNaN;
-        }
-        return match number(b, 0) {
-            Ok((v, end)) => if end == b.len() { Parsed::PInt(v) } else { Parsed::PNaN },
-            Err(_) => Parsed::PInexact,
-        };
-    }
-    let neg = b[0] == 45;
-    let body = if b[0] == 45 || b[0] == 43 { &b[1..] } else { b };
-    if same_bytes(body, b"Infinity") {
-        return Parsed::PInexact;
-    }
-    if !decimal_syntax(body) {
-        return Parsed::PNaN;
-    }
-    if body.len() == 0 {
-        return Parsed::PNaN;
-    }
-    match number(body, 0) {
-        Ok((v, end)) => {
-            if end != body.len() {
-                Parsed::PInexact
-            } else if neg {
-                Parsed::PInt(if v < 0 { v } else { 0 - v })
-            } else {
-                Parsed::PInt(v)
-            }
-        }
-        Err(_) => Parsed::PInexact,
-    }
-}
-
-fn same_bytes(a: &[u8], b: &[u8]) -> bool {
-    bytes_eq(a, b)
+/// StringToNumber (`float::parse`).
+pub fn str_number(s: &[u8]) -> Value {
+    Value::VNum(float::parse(s).bits)
 }
 
 /// The text of a value (ToString), with arrays joined by commas (nested arrays to depth d);
@@ -277,12 +166,8 @@ pub fn put_text<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize) 
             out.extend_from_slice(str_of(st, if b { A_TRUE } else { A_FALSE }));
             return 0;
         }
-        Value::VInt(n) => {
-            put_int(out, n);
-            return 0;
-        }
-        Value::VNaN => {
-            out.extend_from_slice(str_of(st, A_NAN));
+        Value::VNum(b) => {
+            out.extend_from_slice(num_text(b).as_slice());
             return 0;
         }
         Value::VStr(s) => {
@@ -411,26 +296,18 @@ pub fn to_prim<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Done
     }
 }
 
-/// ToNumber of a primitive: `DNormal` of a number, or a RangeError.
+/// ToNumber of a primitive: `DNormal` of a number.
 pub fn prim_number<H: Host>(st: &mut St<H>, v: Value) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.prim_number st.old v) }
 {
     match v {
-        Value::VUndef => Done::DNormal(Value::VNaN),
-        Value::VNull => Done::DNormal(Value::VInt(0)),
-        Value::VBool(b) => Done::DNormal(Value::VInt(if b { 1 } else { 0 })),
-        Value::VInt(n) => Done::DNormal(Value::VInt(n)),
-        Value::VNaN => Done::DNormal(Value::VNaN),
-        Value::VStr(s) => {
-            let p = str_number(str_of(st, s));
-            match p {
-                Parsed::PInt(n) => Done::DNormal(Value::VInt(n)),
-                Parsed::PNaN => Done::DNormal(Value::VNaN),
-                Parsed::PInexact => range_error(st),
-            }
-        }
-        _ => Done::DNormal(Value::VNaN),
+        Value::VUndef => Done::DNormal(Value::VNum(NAN)),
+        Value::VNull => Done::DNormal(Value::VNum(0)),
+        Value::VBool(b) => Done::DNormal(Value::VNum(if b { ONE } else { 0 })),
+        Value::VNum(b) => Done::DNormal(Value::VNum(b)),
+        Value::VStr(s) => Done::DNormal(str_number(str_of(st, s))),
+        _ => Done::DNormal(Value::VNum(NAN)),
     }
 }
 
@@ -445,55 +322,94 @@ pub fn to_number<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Done
     }
 }
 
-/// An arithmetic operator (`P_SUB`, `P_MUL`, `P_DIV`, `P_MOD`, `P_ADD`) on two numbers.
+/// 2^s, for s ≤ 32.
+fn two_pow(s: u64) -> u64
+    requires { s ≤ 32 }
+    ensures { result ≡ 2 ^ s }
+    ensures small { result ≤ 4294967296 }
+{
+    1u64 << s
+}
+
+/// The int32 of a 32-bit pattern, as a double.
+fn int32_num(u: u64) -> F64
+    requires { u < 4294967296 }
+    ensures { result.bits ≡ specs.int32_num u }
+{
+    float::from_i64(if u < 2147483648 { u as i64 } else { u as i64 - 4294967296 })
+}
+
+/// x >> s on a 32-bit pattern read as signed.
+fn sar32(u: u64, s: u64) -> u64
+    requires { u < 4294967296 } requires { s < 32 }
+    ensures { result ≡ specs.sar32 u s }
+{
+    let q = u / two_pow(s);
+    (if u < 2147483648 { q } else { q + (4294967296 - two_pow(32 - s)) }) % 4294967296
+}
+
+/// A bitwise or shift operator on two doubles, else `+` (`specs.bit_num`).
+fn bit_op(op: usize, x: F64, y: F64) -> F64
+    ensures { result.bits ≡ specs.bit_num op x.bits y.bits }
+{
+    let a = float::to_uint32(x) as u64;
+    let b = float::to_uint32(y) as u64;
+    let s = b % 32;
+    if op == P_BITAND {
+        return int32_num(a & b);
+    }
+    if op == P_BITOR {
+        return int32_num(a | b);
+    }
+    if op == P_BITXOR {
+        return int32_num(a ^ b);
+    }
+    if op == P_SHL {
+        return int32_num((a * two_pow(s)) % 4294967296);
+    }
+    if op == P_SHR {
+        return int32_num(sar32(a, s));
+    }
+    if op == P_USHR {
+        return float::from_u64(a / two_pow(s));
+    }
+    float::add(x, y)
+}
+
+/// An arithmetic operator on two doubles (`specs.num_op`).
+pub fn num_op(op: usize, x: F64, y: F64) -> F64
+    ensures { result.bits ≡ specs.num_op op x.bits y.bits }
+{
+    if op == P_SUB {
+        return float::sub(x, y);
+    }
+    if op == P_MUL {
+        return float::mul(x, y);
+    }
+    if op == P_DIV {
+        return float::div(x, y);
+    }
+    if op == P_MOD {
+        return float::rem(x, y);
+    }
+    bit_op(op, x, y)
+}
+
+/// `~x`.
+pub fn bit_not(x: F64) -> F64
+    ensures { result.bits ≡ specs.bit_not x.bits }
+{
+    int32_num(4294967295 - float::to_uint32(x) as u64)
+}
+
+/// An arithmetic or bitwise operator (`P_SUB`, `P_MUL`, `P_DIV`, `P_MOD`, `P_BITAND`, ...,
+/// else `P_ADD`) on two numbers.
 pub fn arith<H: Host>(st: &mut St<H>, op: usize, a: Value, b: Value) -> Done
     ensures spent { specs.Spent st.old st.new }
-    ensures exact { (v : types.Value) → specs.arith_value op a b ≡ Some v → result ≡ types.Done.DNormal v }
     ensures sem { (st.new, result) ≡ specs.arith st.old op a b }
 {
-    let (x, y) = match (a, b) {
-        (Value::VInt(x), Value::VInt(y)) => (x, y),
-        _ => return Done::DNormal(Value::VNaN),
-    };
-    match int_op(op, x, y) {
-        Parsed::PInt(n) => Done::DNormal(Value::VInt(n)),
-        Parsed::PNaN => Done::DNormal(Value::VNaN),
-        Parsed::PInexact => range_error(st),
-    }
-}
-
-/// An arithmetic operator on two integers, as ECMAScript computes it (`specs.int_op`).
-pub fn int_op(op: usize, x: i64, y: i64) -> Parsed
-    ensures { result ≡ specs.int_op op x y }
-{
-    let x = x as i128;
-    let y = y as i128;
-    if op == P_DIV || op == P_MOD {
-        if y == 0 {
-            if op == P_MOD || x == 0 {
-                return Parsed::PNaN;
-            }
-            return Parsed::PInexact;
-        }
-        if op == P_MOD {
-            return exact(x % y);
-        }
-        if x % y != 0 {
-            return Parsed::PInexact;
-        }
-        return exact(x / y);
-    }
-    exact(if op == P_SUB { x - y } else if op == P_MUL { x * y } else { x + y })
-}
-
-/// An integer as a number of this engine (`specs.exact`).
-pub fn exact(n: i128) -> Parsed
-    ensures { result ≡ specs.exact n }
-{
-    if n > MAX_SAFE || n < -MAX_SAFE {
-        return Parsed::PInexact;
-    }
-    Parsed::PInt(n as i64)
+    let _ = st;
+    Done::DNormal(Value::VNum(num_op(op, num_of(a), num_of(b)).bits))
 }
 
 /// `===`.
@@ -504,7 +420,7 @@ pub fn strict_eq<H: Host>(st: &St<H>, a: Value, b: Value) -> bool
         (Value::VUndef, Value::VUndef) => true,
         (Value::VNull, Value::VNull) => true,
         (Value::VBool(x), Value::VBool(y)) => x == y,
-        (Value::VInt(x), Value::VInt(y)) => x == y,
+        (Value::VNum(x), Value::VNum(y)) => float::eq(F64 { bits: x }, F64 { bits: y }),
         (Value::VStr(x), Value::VStr(y)) => bytes_eq(str_of(st, x), str_of(st, y)),
         (Value::VRef(x), Value::VRef(y)) => x == y,
         (Value::VNative(x), Value::VNative(y)) => x == y,
@@ -568,23 +484,14 @@ pub fn loose_eq<H: Host>(st: &mut St<H>, a: Value, b: Value, d: usize) -> Done
         }
         _ => {}
     }
-    // Numbers: a string that reads as a number this engine cannot hold equals no number here.
     let na = match pa {
-        Value::VStr(s) => match str_number(str_of(st, s)) {
-            Parsed::PInt(n) => Value::VInt(n),
-            Parsed::PNaN => Value::VNaN,
-            Parsed::PInexact => return Done::DNormal(Value::VBool(false)),
-        },
-        Value::VBool(x) => Value::VInt(if x { 1 } else { 0 }),
+        Value::VStr(s) => str_number(str_of(st, s)),
+        Value::VBool(x) => Value::VNum(if x { ONE } else { 0 }),
         other => other,
     };
     let nb = match pb {
-        Value::VStr(s) => match str_number(str_of(st, s)) {
-            Parsed::PInt(n) => Value::VInt(n),
-            Parsed::PNaN => Value::VNaN,
-            Parsed::PInexact => return Done::DNormal(Value::VBool(false)),
-        },
-        Value::VBool(x) => Value::VInt(if x { 1 } else { 0 }),
+        Value::VStr(s) => str_number(str_of(st, s)),
+        Value::VBool(x) => Value::VNum(if x { ONE } else { 0 }),
         other => other,
     };
     Done::DNormal(Value::VBool(strict_eq(st, na, nb)))
@@ -632,9 +539,23 @@ pub fn less<H: Host>(st: &mut St<H>, a: Value, b: Value, d: usize) -> Done
         Done::DNormal(v) => v,
         other => return other,
     };
-    match (na, nb) {
-        (Value::VInt(x), Value::VInt(y)) => Done::DNormal(Value::VBool(x < y)),
-        _ => Done::DNormal(Value::VUndef),
+    Done::DNormal(less_nums(na, nb))
+}
+
+/// IsLessThan of two numbers: undefined if either is NaN.
+fn less_nums(a: Value, b: Value) -> Value
+    ensures { result ≡ specs.less_nums a b }
+{
+    match (a, b) {
+        (Value::VNum(x), Value::VNum(y)) => {
+            let fx = F64 { bits: x };
+            let fy = F64 { bits: y };
+            if float::is_nan(fx) || float::is_nan(fy) {
+                return Value::VUndef;
+            }
+            return Value::VBool(float::lt(fx, fy));
+        }
+        _ => return Value::VUndef,
     }
 }
 
@@ -746,7 +667,8 @@ fn char_at<H: Host>(st: &mut St<H>, s: usize, i: usize) -> Done
     string(st, t)
 }
 
-/// The member of a built-in namespace (`N_MATH`, `N_JSON`, `N_OBJECT`, `N_ARRAY`) named k.
+/// The member of a built-in namespace (`N_MATH`, `N_JSON`, `N_OBJECT`, `N_ARRAY`, `N_NUMBER`)
+/// named k.
 fn native_member(ns: usize, k: &[u8]) -> Value
     ensures { result ≡ specs.native_member ns k.now }
 {
@@ -757,12 +679,20 @@ fn native_member(ns: usize, k: &[u8]) -> Value
         if bytes_eq(k, b"min") { return Value::VNative(N_MIN); }
         if bytes_eq(k, b"max") { return Value::VNative(N_MAX); }
         if bytes_eq(k, b"round") { return Value::VNative(N_ROUND); }
+        if bytes_eq(k, b"sqrt") { return Value::VNative(N_SQRT); }
+        if bytes_eq(k, b"trunc") { return Value::VNative(N_TRUNC); }
+        if bytes_eq(k, b"sign") { return Value::VNative(N_SIGN); }
+        if bytes_eq(k, b"random") { return Value::VNative(N_RANDOM); }
     } else if ns == N_JSON {
         if bytes_eq(k, b"stringify") { return Value::VNative(N_STRINGIFY); }
     } else if ns == N_OBJECT {
         if bytes_eq(k, b"keys") { return Value::VNative(N_KEYS); }
     } else if ns == N_ARRAY {
         if bytes_eq(k, b"isArray") { return Value::VNative(N_ISARRAY); }
+    } else if ns == N_NUMBER {
+        if bytes_eq(k, b"isInteger") { return Value::VNative(N_ISINTEGER); }
+        if bytes_eq(k, b"isNaN") { return Value::VNative(N_NUM_ISNAN); }
+        if bytes_eq(k, b"isFinite") { return Value::VNative(N_NUM_ISFINITE); }
     }
     Value::VUndef
 }
@@ -778,7 +708,7 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
         Value::VStr(s) => {
             if bytes_eq(k, b"length") {
                 let n = str_of(st, s).len();
-                return Done::DNormal(Value::VInt(if n < 9007199254740991 { n as i64 } else { 0 }));
+                return Done::DNormal(count_value(n));
             }
             match index_of_key(k) {
                 Some(i) => char_at(st, s, i),
@@ -790,7 +720,7 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
             if kd == K_ARR {
                 if bytes_eq(k, b"length") {
                     let n = count(st, c);
-                    return Done::DNormal(Value::VInt(if n < 9007199254740991 { n as i64 } else { 0 }));
+                    return Done::DNormal(count_value(n));
                 }
                 return match index_of_key(k) {
                     Some(i) => Done::DNormal(elem_at(st, c, i)),
@@ -810,21 +740,47 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
     }
 }
 
-/// Reads property `key` (a value) of v: integer keys of arrays and strings directly, others by
-/// their text.
+/// A count as a number.
+pub fn count_value(n: usize) -> Value
+    ensures { result ≡ specs.count_value n }
+{
+    Value::VNum(float::from_u64(n as u64).bits)
+}
+
+/// The index a number names, if it is a whole number at least 0.
+pub fn num_index(b: u64) -> Option<usize>
+    ensures { result ≡ specs.num_index b }
+{
+    match float::to_i64(F64 { bits: b }) {
+        Some(i) => {
+            if i >= 0 {
+                return Some(i as u64 as usize);
+            }
+            return None;
+        }
+        None => return None,
+    }
+}
+
+/// Reads property `key` (a value) of v: whole-number keys of arrays and strings directly, others
+/// by their text.
 pub fn get_key<H: Host>(st: &mut St<H>, v: Value, key: Value, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.get_key d st.old v key }
 {
     match (v, key) {
-        (Value::VRef(c), Value::VInt(i)) => {
+        (Value::VRef(c), Value::VNum(b)) => {
             if kind(st, c) == K_ARR {
-                return Done::DNormal(if i < 0 { Value::VUndef } else { elem_at(st, c, i as usize) });
+                match num_index(b) {
+                    Some(i) => return Done::DNormal(elem_at(st, c, i)),
+                    None => {}
+                }
             }
         }
-        (Value::VStr(s), Value::VInt(i)) => {
-            if i >= 0 {
-                return char_at(st, s, i as usize);
+        (Value::VStr(s), Value::VNum(b)) => {
+            match num_index(b) {
+                Some(i) => return char_at(st, s, i),
+                None => {}
             }
         }
         (Value::VStr(_), Value::VStr(ks)) => {
@@ -888,6 +844,29 @@ fn put_length<H: Host>(st: &mut St<H>, c: usize, len: usize) -> Done
     Done::DNormal(Value::VUndef)
 }
 
+/// `arr.length = val`.
+fn length_put<H: Host>(st: &mut St<H>, c: usize, val: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.length_put st.old c val }
+{
+    let b = match val {
+        Value::VNum(b) => b,
+        _ => return range_error(st),
+    };
+    match num_index(b) {
+        Some(n) => {
+            if n >= 4294967296 {
+                return range_error(st);
+            }
+            match put_length(st, c, n) {
+                Done::DNormal(_) => return Done::DNormal(val),
+                other => return other,
+            }
+        }
+        None => return range_error(st),
+    }
+}
+
 /// `v[key] = val`.
 pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
@@ -902,26 +881,14 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
     let kd = kind(st, c);
     if kd == K_ARR {
         let idx = match key {
-            Value::VInt(i) => if i >= 0 { Some(i as usize) } else { None },
+            Value::VNum(b) => num_index(b),
             _ => {
                 let k = match to_text(st, key, d) {
                     Ok(k) => k,
                     Err(h) => return Done::DHalt(h),
                 };
                 if bytes_eq(k.as_slice(), b"length") {
-                    return match val {
-                        Value::VInt(n) => {
-                            if n < 0 {
-                                range_error(st)
-                            } else {
-                                match put_length(st, c, n as usize) {
-                                    Done::DNormal(_) => Done::DNormal(val),
-                                    other => other,
-                                }
-                            }
-                        }
-                        _ => range_error(st),
-                    };
+                    return length_put(st, c, val);
                 }
                 index_of_key(k.as_slice())
             }
