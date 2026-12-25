@@ -17,7 +17,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_elem?, get_or, set
 from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, Value, VUndef, VNull, VBool, VNum,
-    VStr, VRef, VNative, VHost, Bind, Entry, K_SCOPE, K_OBJ, K_ARR, K_FUN, K_BOUND, A_THIS, A_OPT, A_FIND, A_FINDINDEX, A_SOME, A_EVERY, A_REDUCE, A_STARTSWITH, A_ENDSWITH, A_CALL, A_APPLY, A_BIND,
+    VStr, VRef, VNative, VHost, Bind, Entry, Job, K_SCOPE, K_OBJ, K_ARR, K_FUN, K_BOUND, A_THIS, A_OPT, A_FIND, A_FINDINDEX, A_SOME, A_EVERY, A_REDUCE, A_STARTSWITH, A_ENDSWITH, A_CALL, A_APPLY, A_BIND,
     M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN, OP_INSTANCEOF, A_HASOWNPROPERTY,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
@@ -1243,3 +1243,49 @@ ev ans p d = mk_lv ans p d (evals ans p d)
 -- the spec of what is left from the current state.
 abbrev pub Follows : {H A : Type 0} → Sem H A → Sem H A → Type 0
 Follows whole rest = (whole ≡ None) ⊎ (whole ≡ rest)
+
+-- ---- The microtask queue
+--
+-- The jobs waiting are those of `jobs` from `head` on, oldest first (`queue`); a job joins at the
+-- end (`specs.enqueue`, `queueMicrotask` and the prelude's promises). After each entry into the
+-- engine (`Engine::run_main`, `call`, `run_more`, `settle`, `run_jobs`) the queue is drained, as
+-- ECMAScript's job queue and HTML's microtask checkpoint are: the oldest job is taken off and
+-- called, then the next, first in first out, until none is left, including the jobs the jobs
+-- themselves add.
+abbrev pub queue : {H : Type 0} → St H → List Job
+queue st = drop st.head st.jobs
+
+-- How a job's call ended, for the drain: a throw or a halt ends the drain with it (the jobs
+-- after it stay in the queue); any other end goes on to the next job.
+abbrev pub job_end : Done → Option Done
+job_end (DThrow v) = Some (DThrow v)
+job_end (DHalt h) = Some (DHalt h)
+job_end _ = None
+
+abbrev pub job_round : {H : Type 0} → Sem H Done → Sem H (Option Done)
+job_round None = None
+job_round (Some (st, r)) = Some (st, job_end r)
+
+-- One round of the drain: no job waiting, the drain ends normally (and the storage of the queue
+-- is emptied: `jobs` [], `head` 0); else a step (none left: the halt, the job still waiting),
+-- then the oldest job is taken off (`head` one further) and called with `this` undefined
+-- through `L.fn`.
+abbrev pub drain_round : {H : Type 0} → Lv H → St H → Sem H (Option Done)
+drain_round L st = elim (get_elem? st.jobs st.head) [
+    None ↦ Some (record st { jobs = []; head = 0 }, Some (DNormal VUndef))
+  | Some j ↦ cond (tick st).0
+        (job_round (L.fn (record (tick st).1 { head = st.head + 1 }) j.f VUndef j.args))
+        (Some (st, Some (DHalt H_STEPS))) ]
+
+-- The rounds, counted against the steps left when the drain starts, plus one (each round with a
+-- job takes a step, so the steps run out first).
+abbrev pub drain_go : {H : Type 0} → Lv H → ℕ → St H → Sem H Done
+drain_go L zero st = round_then (drain_round L st) (λ st1. Some (st1, DHalt H_STEPS))
+drain_go L (suc f) st = round_then (drain_round L st) (λ st1. drain_go L f st1)
+
+abbrev pub drain_next : {H : Type 0} → Lv H → ℕ → St H → Sem H Done
+drain_next _ zero st = Some (st, DHalt H_STEPS)
+drain_next L (suc f) st = drain_go L f st
+
+abbrev pub drain : {H : Type 0} → Lv H → St H → Sem H Done
+drain L st = drain_go L st.steps st
