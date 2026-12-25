@@ -232,6 +232,9 @@ TILES_PX = [p & 0xffffff if p >> 24 else 0x101418 for p in gifmake.expect(**GIF_
 # Wave 23: a page with a style sheet (classes, ids, display: none, font-size headings), html's
 # corpus page; the model converts it with model.py's own CSS model.
 STYLED_HTML = open("system/html/model/pages/styled.html", "rb").read()
+# Wave 25: colours, a background, centred, right-aligned and indented text, a line-through, an
+# underline, a plain and a coloured link (html's corpus page styled2.html).
+STYLED2_HTML = open("system/html/model/pages/styled2.html", "rb").read()
 PICS_HTML = b"""<!DOCTYPE html><html><head><title>Pictures</title></head><body>
 <h1>Pictures</h1>
 <p>A PNG wider than the page:</p>
@@ -342,6 +345,7 @@ PAGES = {
     "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/styled.html": (b"200 OK", b"text/html", STYLED_HTML, b""),
+    "/styled2.html": (b"200 OK", b"text/html", STYLED2_HTML, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
     "/img/inter.png": (b"200 OK", b"image/png", INTER_PNG, b""),
@@ -762,6 +766,8 @@ def session():
         ("dump", "s"),
         ("keys", ["g"] + typed(SITE + "/styled.html") + ["ret"]),   # wave 23: style sheets
         ("dump", "t"),
+        ("keys", ["g"] + typed(SITE + "/styled2.html") + ["ret"]),   # wave 25: colours and places
+        ("dump", "u"),
         ("keys", ["q"]),
     ]
 
@@ -831,7 +837,7 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/sub/x.png",   # wave 14: the tag soup's img (404: its alt label stays)
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
-             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html"]]
+             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html"]]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -846,7 +852,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefghijklmnopqrst":
+    for name in "abcdefghijklmnopqrstu":
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

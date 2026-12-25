@@ -1554,3 +1554,20 @@ From `image` on the display:
   reads (`style_of`, `first_prefix`, `next_prefix`, `target`), each `refl` per constructor.
 - **Wrapped `_` in an `ap (λ z. _ ∷ z)` cannot be inferred for a record**; name the head with a
   typed `let L : Line = record { … } in`.
+- **(styled2) Data for a consumer that only sees tag names can ride in the name**: html's builder
+  `style s n on` gets only the tag name, so the style pass's paint tag is a 10-byte name (`P`, 7
+  bytes of paint, 2 of block attributes); `pname-decode` (`omega` on the base-256 digits of a
+  literal list, read by `get_or`) proves the builder gets the numbers back exactly. An upper-case
+  first byte keeps page tags (lower-cased by the tokenizer) from forging it.
+- **Indexing a slice in code against `get_elem?` in the spec**: two small lemmas in the default
+  ruleset (`get_elem? fs i ≡ Some f → g (get_elem? fs i) ≡ …` and `length fs ≤ i → … ≡ default`,
+  the latter from `get_elem?-eq-none`) let the tactic prove `if i < len { fs[i].x } else { d }`
+  with no hand proof.
+- **A cascade rule can replace a path search**: "links keep doc's colour unless the page sets one"
+  became `a{color:transparent}` in the built-in sheet (transparent maps to "no colour"), instead
+  of finding the innermost `a` and its parent's colour in the open elements.
+- **A new kind of mark through an automaton proof**: when a converter's output is checked by
+  simulating the reader (`Rel`, `Step`), a new mark that the reader treats as a no-op needs only
+  a `Keeps` relation (the fields `Rel` reads are unchanged), proved once per command
+  (`cmd-keeps`: read `\{`, the body accumulates while no byte is `}` or a space, `}` applies a
+  command that changes none of them) and chained with `keeps-app`.

@@ -428,7 +428,10 @@ underline, centred and right-aligned blocks, an indent, a plain and a coloured l
 combinator, `color: black`) against `model/model.py`, which gained the paint marks and reads the
 new properties through css's own model (`system/css/model/css_model.py`) and `>` selectors; the
 earlier corpus pages are unchanged except `example.html`, whose `div > p { color: red }` now
-shows (its first paragraph is red).
+shows (its first paragraph is red). `model/pages/styled2.html` (readable colours on doc's dark
+background, centred, right-aligned and indented paragraphs, a line-through, an underline, a plain
+and a coloured link) is in the corpus too, and `tests/web.py` opens it in the browser and compares
+every pixel of the screen with the models (dump `u`).
 
 ### Dropped
 
