@@ -6,6 +6,7 @@ use crate::{quad, Error, Event, Fetch, Status, Transport};
 use stack::route::same;
 use stack::{Input, Output};
 use std::mem;
+use jar::Jar;
 use tcp::State;
 use wire::{ARecord, Header, HttpError, HttpResponse, Response, ResponseParser, Url};
 
@@ -193,12 +194,13 @@ impl Fetch {
     fn send_request(&mut self)
         ensures { self.new ≡ specs.send_request self.old }
     {
+        let c = self.cookie_value();
         if self.post {
-            let headers = post_headers(self.body.len());
+            let headers = with_cookies(post_headers(self.body.len()), c);
             let r = wire::write_request_body(b"POST", &self.host, &self.path, &headers, &self.body);
             self.send_with(r);
         } else {
-            let headers = request_headers();
+            let headers = with_cookies(request_headers(), c);
             let r = wire::write_request(b"GET", &self.host, &self.path, &headers);
             self.send_with(r);
         }
@@ -227,12 +229,33 @@ impl Fetch {
         }
     }
 
+    /// The jar's Cookie header value for this request (empty: none).
+    fn cookie_value(&self) -> Vec<u8>
+        ensures { result ≡ specs.cookie_header self.now.jar self.now.host self.now.path (specs.is_https self.now.transport) self.now.clock }
+    {
+        let https = match self.transport {
+            Transport::Tls => true,
+            Transport::Plain => false,
+        };
+        self.jar.header(&self.host, &self.path, https, self.clock)
+    }
+
+    /// The response's Set-Cookie headers into the jar, for this request's host and path.
+    fn take_cookies(&mut self, hs: &[Header])
+        ensures { self.new ≡ record self.old { jar = specs.jar_after self.old hs.now } }
+    {
+        let mut j = mem::replace(&mut self.jar, Jar::new());
+        j.take(&self.host, &self.path, self.clock, hs);
+        self.jar = j;
+    }
+
     fn conclude_with(&mut self, r: Result<HttpResponse, HttpError>)
         ensures { self.new ≡ specs.conclude_with self.old r }
     {
         match r {
             Err(e) => self.close_fail(Error::Http(e)),
             Ok(resp) => {
+                self.take_cookies(&resp.headers);
                 if resp.body.len() > self.params.cap {
                     self.close_fail(Error::BodyTooLarge);
                 } else if is_redirect(resp.status) {
@@ -532,6 +555,18 @@ fn request_headers() -> Vec<Header>
     headers.push(Header { name: b"User-Agent".to_vec(), value: b"rattle-os".to_vec() });
     headers.push(Header { name: b"Accept-Encoding".to_vec(), value: b"gzip, deflate".to_vec() });
     headers
+}
+
+/// The headers, then a `Cookie` header with the value `c` if it is not empty
+/// (`specs.cookies_of`).
+fn with_cookies(hs: Vec<Header>, c: Vec<u8>) -> Vec<Header>
+    ensures { result ≡ hs ++ specs.cookies_of c }
+{
+    let mut out = hs;
+    if c.len() > 0 {
+        out.push(Header { name: b"Cookie".to_vec(), value: c });
+    }
+    out
 }
 
 /// The headers of a POST after `Host`, for a body of `n` bytes: those of a GET, then
