@@ -1321,3 +1321,36 @@ From `image` on the display:
   `Connection::step` `secure`, `authenticated`'s `secure` and `is_connected` were proved by
   `trust`'s default tactic from `tls`'s new `step`/`handshake_ok`/`is_connected` clauses, with no
   proof file change.
+
+## From the script crate (`system/script`, wave 20)
+
+- **A heap bound as a struct invariant**: `St<H>` carries `ghost fits: { specs.Fits strs cells
+  used limit }` (what it holds ≤ what was charged ≤ the limit). Only the functions that write
+  the fields had goals; loops elsewhere that change the state only through calls needed nothing
+  for it. A take/put pattern (`mem::replace` of a cell, then put it back) keeps it if `take`
+  requires `c < length cells` and `put` requires `specs.put_size st c cell ≤ st.used`, with
+  `cells_size-set : c < length cs → cells_size (set cs c x) ≡ (cells_size cs - cell_size
+  (get_or cs c (CObj []))) + cell_size x` and `cell_size-lt` in the ruleset. Fix the default of
+  `get_or` in such a lemma: a variable that appears only on a rule's right side never matches.
+- **A clause on every function that takes the state**, added by a script: `ensures spent {
+  specs.Spent st.old st.new }` (`steps` never rises, `limit` stays), with `Spent now.args.st.old
+  now.st.old` in each loop's invariant. The default tactic proved all ~90 functions.
+- **Mutually recursive evaluator**: give every function in the cycle the same depth argument and
+  sizes `K * d + rank`: the two that test `d == 0` and pass `d - 1` have rank 0, a helper called
+  with the same `d` has a rank above every function it calls with that `d` (K larger than the
+  largest rank).
+- Two loops on the same variable name in one function share one `loop-i` given; for-loops over
+  slices with the same pattern variable get names like `loop-a-then-k-eq32` that want measures.
+  Rename the variables instead.
+- `extend_from_slice`'s `Appends` clause becomes `++` with `equal_appends` (from
+  `Rattle.core.specs.Lemmas.Traits.Clone`), or with the ruleset `with_exact_clones`.
+- `i128` arithmetic against a spec in `ℤ`: `/ℤ` rounds toward zero and `%ℤ` takes the dividend's
+  sign (ECMAScript's `%`); a spec with `eqb_ℤ`, `leb_ℤ`, `ltb_ℤ` and `magnitude` (from
+  `RattleIntegers.Integer`) was proved by the default tactic. `<ℤ` is a type, not a `Bool`.
+- A struct must not share its name with a variant of an enum of the crate (`Prop` and
+  `Node::Prop`): the generated names clash.
+- A trait's ghost member for an impl is `impl-Trait-for-Type-member` in `specs/Impls.antt`.
+- In a clause, quantify with a binder: `(v : types.Value) → … → result ≡ …` (`∀` is not a term).
+- To measure machine stack per unit of a depth budget: fetch the Linux binary (`tools/rbuild
+  fetch`), and run it under `ulimit -s N` for decreasing N until it crashes instead of reporting
+  the budget.
