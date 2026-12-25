@@ -15,7 +15,9 @@ use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
 from Rattle.html.specs.Lex use tokenize
-from Rattle.html.specs.Page use scripts
+from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr
+from Rattle.nav.types use ScriptEl, Scripted
+from Rattle.nav.specs.Form use same_name
 
 -- ---- Budgets of a page's scripts (README: "Scripts")
 abbrev pub page_steps : ℕ
@@ -24,11 +26,117 @@ page_steps = 1000000
 abbrev pub page_heap : ℕ
 page_heap = 262144
 
--- Whether a list of html's scripts (`(external, text)`) has an inline one.
-abbrev pub any_inline : List (Bool × List ℕ) → Bool
-any_inline [] = false
-any_inline (x ∷ r) = not x.0 || any_inline r
+-- ---- (Wave 38) The script elements of a page, and those that run
+--
+-- For each `script` start tag in document order, as html's `sc_scripts` lists them (an element
+-- with a `src` attribute is external, its `src` the value of its first one; one without is
+-- inline, its text the `Comment` token the tokenizer gives right after the start tag, and none if
+-- the input ended inside it), plus whether it runs: it has no `type` attribute, or the value, in
+-- ASCII lower case, is empty or one of the JavaScript types below (`js_type`). Anything else
+-- (`module`, `application/json`, a template type) is not run. White space around the value is
+-- not trimmed (a browser trims it). `defer` and `async` are not read: every script runs in
+-- document order, each external one when its fetch has ended (README: "External scripts").
 
--- Whether a page's HTML has an inline script: the dom path is taken for it, and only for it.
+
+abbrev pub n_script : List ℕ
+n_script = [ 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub n_src : List ℕ
+n_src = [ 115, 114, 99 ]
+
+abbrev pub n_type : List ℕ
+n_type = [ 116, 121, 112, 101 ]
+
+abbrev pub t_text_js : List ℕ
+t_text_js = [ 116, 101, 120, 116, 47, 106, 97, 118, 97, 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub t_app_js : List ℕ
+t_app_js = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 106, 97, 118, 97, 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub t_text_es : List ℕ
+t_text_es = [ 116, 101, 120, 116, 47, 101, 99, 109, 97, 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub t_app_es : List ℕ
+t_app_es = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 101, 99, 109, 97, 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub t_app_xjs : List ℕ
+t_app_xjs = [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 45, 106, 97, 118, 97, 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub t_text_xjs : List ℕ
+t_text_xjs = [ 116, 101, 120, 116, 47, 120, 45, 106, 97, 118, 97, 115, 99, 114, 105, 112, 116 ]
+
+-- ASCII upper case to lower case.
+abbrev pub js_low : ℕ → ℕ
+js_low c = cond (leb 65 c && leb c 90) (c + 32) c
+
+abbrev pub js_lows : List ℕ → List ℕ
+js_lows [] = []
+js_lows (c ∷ r) = js_low c ∷ js_lows r
+
+-- A `type` value that names classic JavaScript: empty, `text/javascript`,
+-- `application/javascript`, `text/ecmascript`, `application/ecmascript`,
+-- `application/x-javascript` or `text/x-javascript`, in any case.
+abbrev pub js_named : List ℕ → Bool
+js_named l = eqb (length l) 0 || same_name l t_text_js || same_name l t_app_js || same_name l t_text_es
+    || same_name l t_app_es || same_name l t_app_xjs || same_name l t_text_xjs
+
+abbrev pub js_type : List ℕ → Bool
+js_type v = js_named (js_lows v)
+
+-- Whether there is an attribute named n, and the value of the first one (empty if none).
+abbrev pub el_has : List ℕ → List Attr → Bool
+el_has n [] = false
+el_has n (a ∷ r) = same_name a.name n || el_has n r
+
+abbrev pub el_attr : List ℕ → List Attr → List ℕ
+el_attr n [] = []
+el_attr n (a ∷ r) = cond (same_name a.name n) a.value (el_attr n r)
+
+-- Whether a script element with these attributes runs.
+abbrev pub runs_of : List Attr → Bool
+runs_of a = not (el_has n_type a) || js_type (el_attr n_type a)
+
+-- The state: whether the token before was a `script` start tag with no `src`, whether that
+-- element runs, and the script elements so far.
+abbrev pub ns_step : Bool × Bool × List ScriptEl → Token → Bool × Bool × List ScriptEl
+ns_step p (Start n a) = (same_name n n_script && not (el_has n_src a), runs_of a,
+    p.2 ++ cond (same_name n n_script && el_has n_src a) [ record { external = true; run = runs_of a; text = el_attr n_src a } ] [])
+ns_step p (End _) = (false, p.1, p.2)
+ns_step p (Text _) = (false, p.1, p.2)
+ns_step p (Comment c) = (false, p.1, p.2 ++ cond p.0 [ record { external = false; run = p.1; text = c } ] [])
+ns_step p (Doctype _) = (false, p.1, p.2)
+
+abbrev pub ns_scripts : List Token → List ScriptEl
+ns_scripts toks = (foldl ns_step (false, false, []) toks).2
+
+-- The script elements that run, in document order.
+abbrev pub runs : List ScriptEl → List ScriptEl
+runs [] = []
+runs (e ∷ r) = cond e.run (e ∷ runs r) (runs r)
+
+-- The scripts of a page's HTML that run, in document order: its plan.
+abbrev pub plan : List ℕ → List ScriptEl
+plan html = runs (ns_scripts (tokenize html))
+
+-- Whether a page's HTML has a script that runs: the dom path is taken for it, and only for it.
+-- (Wave 38: was "has an inline script", `any_inline (scripts (tokenize html))`.)
 abbrev pub scripted : List ℕ → Bool
-scripted html = any_inline (scripts (tokenize html))
+scripted html = not (eqb (length (plan html)) 0)
+
+-- The program run for plan entry k: the text got for it if it is external (empty if none was
+-- got), its own text if it is inline.
+abbrev pub no_el : ScriptEl
+no_el = record { external = false; run = false; text = [] }
+
+abbrev pub prog_at : List ScriptEl → List (List ℕ) → ℕ → List ℕ
+prog_at pl ts k = cond (get_or pl k no_el).external (get_or ts k []) (get_or pl k no_el).text
+
+-- The `src` of plan entry k if it is external.
+abbrev pub src_at : List ScriptEl → ℕ → Option (List ℕ)
+src_at pl k = cond (get_or pl k no_el).external (Some (get_or pl k no_el).text) None
+
+-- The engine kept for the page is within the page budgets (steps left at most `page_steps`, heap
+-- limit `page_heap`): what `scripts_begin` establishes and every later run keeps.
+abbrev pub InBudget : Option Scripted → Type 0
+InBudget None = ⊤
+InBudget (Some sc) = (sc.engine.st.steps ≤ page_steps) × (sc.engine.st.limit ≡ page_heap)
