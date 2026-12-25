@@ -1,0 +1,85 @@
+-- Which keys the client uses (RFC 8446 7.1, 7.3): the fifth state invariant of the client, and
+-- what it gives for application data sent.
+--
+-- The key schedule itself is in specs/Keys.antt (`handshake_secret`, `client_hs_secret`,
+-- `server_hs_secret`, `client_ap_secret`, `server_ap_secret`, `traffic_keys`), written from the
+-- 7.1 diagram. `shared` is the (EC)DHE input: specs/Transcript.antt's `ShIn` (in `hs_ok`) says it
+-- is X25519 of the client's private key and the ServerHello's key share. The transcript prefixes
+-- used are those of 7.1:
+--   handshake traffic secrets:   Derive-Secret(Handshake Secret, "c/s hs traffic", ClientHello...ServerHello)
+--   application traffic secrets: Derive-Secret(Master Secret, "c/s ap traffic", ClientHello...server Finished)
+-- `take h t` is ClientHello...ServerHello (`h` = `hello_len`, by `ShIn`); once verified, `t` is
+-- the whole transcript, ClientHello...server Finished (by `FinishedChecked` in `state_ok`).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Keys, RecordState, Phase, Client
+from Rattle.tls.specs.Client use keyed_phase, HandshakeOk
+from Rattle.tls.specs.Transcript use ShIn, EeIn, sent_hello
+from Rattle.tls.specs.Keys use handshake_secret, client_hs_secret, server_hs_secret, client_ap_secret, server_ap_secret, traffic_keys
+from Rattle.tls.specs.Wire use emit, data_acts
+
+-- Between ServerHello and the server's Finished: the handshake secret (kept for the master
+-- secret) is HKDF-Extract of `shared`; the client handshake traffic secret (kept for the client's
+-- Finished) is the one over ClientHello...ServerHello; the write direction is keyed with the
+-- traffic keys (7.3) of client_handshake_traffic_secret and the read direction with those of
+-- server_handshake_traffic_secret, over the same prefix.
+abbrev pub HsDirs : List ℕ → ℕ → List ℕ → List ℕ → List ℕ → RecordState → RecordState → Type 0
+HsDirs t h shared hs c_hs read write =
+    (hs ≡ handshake_secret shared) × (c_hs ≡ client_hs_secret shared (take h t))
+      × (write.keys ≡ traffic_keys (client_hs_secret shared (take h t)))
+      × (read.keys ≡ traffic_keys (server_hs_secret shared (take h t)))
+
+-- Once the server's Finished is checked: the write direction is keyed with the traffic keys of
+-- client_application_traffic_secret_0 and the read direction with those of
+-- server_application_traffic_secret_0, over the whole transcript t.
+abbrev pub ApDirs : List ℕ → List ℕ → RecordState → RecordState → Type 0
+ApDirs t shared read write =
+    (write.keys ≡ traffic_keys (client_ap_secret shared t)) × (read.keys ≡ traffic_keys (server_ap_secret shared t))
+
+-- The fifth invariant. (Before ServerHello no keys are in use: `wire_ok` says the write direction
+-- is not protected, and records are read in the clear.)
+abbrev pub KeysOk : Phase → Bool → List ℕ → ℕ → List ℕ → List ℕ → List ℕ → RecordState → RecordState → Type 0
+KeysOk phase verified t h shared hs c_hs read write =
+    (keyed_phase phase ≡ true → HsDirs t h shared hs c_hs read write)
+      × (verified ≡ true → ApDirs t shared read write)
+
+-- Application data d sent as r: r is exactly the records of `data_acts d` (one application_data
+-- record per 2^14-byte fragment, in order) sealed from the write direction w, whose keys are the
+-- traffic keys of client_application_traffic_secret_0 for `shared` and the transcript t. With
+-- specs/Wire.antt's `emit`/`seal_out` this is: record i of r is
+-- `protect K (record_nonce K.iv (seq + i)) 23 fragment_i`, K = traffic_keys (client_ap_secret
+-- shared t), seq the write direction's sequence number before the call.
+abbrev pub AppSealed : List ℕ → List ℕ → RecordState → List ℕ → List ℕ → Type 0
+AppSealed shared t w d r =
+    (w.keys ≡ traffic_keys (client_ap_secret shared t)) × (r ≡ emit true w (data_acts d))
+
+-- ---- Established (tlsproof step 4)
+--
+-- What a connected client has done, over exactly which transcript. With `t` its transcript,
+-- `ch` = `sent_hello random private name` the ClientHello it sent, `h` = `hello_len`:
+--   t[0 .. |ch|]            is ch (`ShIn`);
+--   t[|ch| .. h]            is a ServerHello (type 2) whose key share gives `shared`, X25519 of
+--                           the private key and that share (`ShIn`);
+--   t[h .. cert_at]         is an EncryptedExtensions (type 8) the parser accepts (`EeIn`);
+--   t[cert_at .. cv_at]     is a Certificate (type 11) whose body parses to `chain`, the chain the
+--                           verifier accepted for `name` (`HandshakeOk`'s `CertIn`);
+--   t[cv_at .. cv_end]      is a CertificateVerify (type 15) whose body parses to (cv_scheme,
+--                           cv_sig), and cv_content is the 4.4.3 content over
+--                           SHA-256(t[0 .. cv_at]), the content the verifier checked (`CvIn`);
+--   t[cv_end ..], cv_end = fin_start, is the server's Finished: [20, 0, 0, 32] ++ verify_data
+--                           under server_handshake_traffic_secret (of shared and t[0 .. h]) over
+--                           t[0 .. fin_start] (`FinishedChecked`);
+-- and both directions are keyed with the application traffic keys of shared and the whole t
+-- (`ApDirs`). With `AppSealed` (on `send`), application data leaves only sealed under the
+-- traffic keys of client_application_traffic_secret_0 of this transcript.
+abbrev pub EstablishedOk : Client → Type 0
+EstablishedOk c =
+    HandshakeOk c
+      × ShIn c.transcript c.hello_len (sent_hello c.random c.private c.name) c.private c.shared
+      × EeIn c.transcript c.hello_len c.cert_at
+      × ApDirs c.transcript c.shared c.read c.write

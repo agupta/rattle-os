@@ -1295,3 +1295,29 @@ From `image` on the display:
   same way and `rw (w.end-self, w.end-out)` into a reflexivity lemma.
 - **`requires` on a private helper is free when the only caller has already checked the fact**
   (`on_server_hello` got `get_or msg.now 0 0 ≡ 2`, which `on_message` tests before calling).
+- **(tlsproof2) A new ghost field over a field that `&mut` record methods change** (`keys_ok`
+  over `read.keys`/`write.keys`): give the record methods a one-line clause (`ensures keys {
+  self.new.keys ≡ self.old.keys }`) and put two small lemmas in the ruleset (`ko-keys`: keys
+  equal → invariant kept; `ko-close`: an unkeyed new phase keeps it). Then every goal for `fail`,
+  `close`, `on_alert`, `on_record`, `on_content` and `send`'s exit was found by the default tactic;
+  only the phase-changing methods' hand-written `record { … }` needed a `keys_ok = …` line.
+- **A loop whose invariant restates the struct invariant (`step`'s `loop-fuel`) gets slower for
+  `grind` with every part added**: after adding an eleventh part, the old one-word `grind` answer
+  hit its split limit. Answer the tuple part by part, `(grind, …, grind, grind (k))`, with the new
+  part's fact named (`way.ranges-returned-self.self-invariant.keys_ok` after the call in the loop).
+- **`send`'s loop changes only `self.write`; a struct invariant over `write.keys` needs the loop
+  invariant to carry `now.self.old.write.keys ≡ now.args.self.old.write.keys`** (the other fields
+  are framed automatically).
+- **Every return of a loop is its own goal for a returns-clause** (`returns-in-Closed-…`,
+  `-in-More-`, `-in-Bad-`, and the end): the loop invariant is `known.loop-fuel.invariant` (the
+  current self is `known.loop-fuel.self`), after a call it is `known.ranges-returned-self.self-invariant`
+  (a record with the ghost field names), and a return after `self.inbuf` changed has `end-self`
+  equal to `record known.loop-fuel.self { inbuf = … }`, which a lemma over any `c : Client` takes
+  directly. State such a clause as a lemma over `(c : Client)` and the five invariants as
+  arguments; each goal is then one line.
+- **A spec name may clash with a constructor** (`Connected` is `Event::Connected` in `tls`):
+  pick another (`EstablishedOk`).
+- **A cross-crate clause built from another crate's clause can be free**: `trust`'s new
+  `Connection::step` `secure`, `authenticated`'s `secure` and `is_connected` were proved by
+  `trust`'s default tactic from `tls`'s new `step`/`handshake_ok`/`is_connected` clauses, with no
+  proof file change.

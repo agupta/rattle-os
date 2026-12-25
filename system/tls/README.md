@@ -292,15 +292,157 @@ are the decrypted handshake records in the order received is not proved (the `op
 says each one is the AEAD decryption under the current read sequence number). Nor that the
 transcript is minimal in any sense beyond the clauses above.
 
-#### Steps 3 to 5: not done
+#### Step 3: the key schedule (`specs/Schedule.antt`, `proofs/Schedule.antt`)
 
-The key-schedule link (installed `read`/`write` keys equal `traffic_keys` of the RFC 8446 7.1
-secrets of `shared` and the transcript), the server-authentication theorem (`Established c →
-Authenticated c name`) and the "What a padlock means here" section were not done in this wave.
-What exists towards them: `ClientOk` pins `s_hs` (the server handshake secret) to the 7.1
-derivation over `take hello_len transcript`; `hs_ok` says `shared` is X25519 of the private key and
-the ServerHello's key share; `wire_ok` says `Established → verified`; trust's `Connection.step`
-`authenticated` clause already gives `verified → Authenticated` for the connection a browser uses.
+A fifth ghost field `keys_ok : specs.KeysOk phase verified transcript hello_len shared hs c_hs
+read write` says which keys each record direction uses, in terms of `specs/Keys.antt` (the 7.1
+diagram, `traffic_keys` = 7.3):
+
+- in the phases between ServerHello and the server's Finished (`HsDirs`): `hs ≡ handshake_secret
+  shared`, `c_hs ≡ client_hs_secret shared (take hello_len transcript)`, the write direction's
+  keys are `traffic_keys (client_hs_secret shared (take hello_len transcript))` and the read
+  direction's are `traffic_keys (server_hs_secret shared (take hello_len transcript))`;
+- once `verified` (`ApDirs`): the write direction's keys are `traffic_keys (client_ap_secret shared
+  transcript)` and the read direction's `traffic_keys (server_ap_secret shared transcript)`.
+
+The prefixes are the RFC's: `take hello_len transcript` is ClientHello...ServerHello (by `hs_ok`'s
+`ShIn`, which also says `shared` is X25519 of the private key and the ServerHello's share), and a
+verified client's `transcript` is ClientHello...server Finished (by `state_ok`'s
+`FinishedChecked`, which says it ends with the server's Finished). The client's own Finished is not
+in it, as 7.1 says. Since the only write-direction actions that change keys are the `install k` of
+step 1's trace, and `seal_record`/`open_record` keep the keys (new clause `keys` on both), this pins
+every `install`: the one in `on_server_hello` installs `traffic_keys` of
+client_handshake_traffic_secret, the one in `on_finished` that of client_application_traffic_secret_0.
+
+| Function | Clause | Meaning |
+|---|---|---|
+| `send` | `app_sealed` | on `Some r`: `specs.AppSealed self.old.shared self.old.transcript self.old.write data r`, i.e. the write direction's keys are `traffic_keys (client_ap_secret shared transcript)` and `r ≡ emit true self.old.write (data_acts data)`: record i of `r` is `protect K (record_nonce K.iv (seq + i)) 23 fragment_i` with K those keys. This is step 1 and step 3 in one statement |
+| `seal_record`, `open_record` | `keys` | the keys are unchanged |
+
+Lemmas: `ko-unkeyed`, `ko-sh`, `ko-ext`, `ko-fin`, `ko-close`, `ko-keys` (the last two in the
+default ruleset, which is how `fail`, `close`, `on_alert`, `on_record`, `on_content` and `send`
+keep the invariant with no hand proof).
+
+What this step assumes and does not say: it is about which keys are *derived*, not about whether
+they are secret. That the derived keys are pseudorandom and pairwise distinct (client vs server,
+handshake vs application) is the security of HKDF/HMAC-SHA-256 with distinct labels, assumed and
+not proved; equally the security of X25519 (the secrecy of `shared`). Nor does it say the 32-byte
+arrays `hs`/`c_hs` are erased afterwards (they are not). The read direction's keys are pinned, but
+which records were opened under them is not traced (see "the receive direction" below).
+
+#### Step 4: Established means authenticated, over which transcript (`specs/Schedule.antt` `EstablishedOk`)
+
+`specs.EstablishedOk c` lists what a connected client has done, with `t` its transcript, `ch` =
+`sent_hello random private name` (the ClientHello it sent), `h` = `hello_len`:
+
+| bytes of `t` | are | from |
+|---|---|---|
+| `0 .. length ch` | `ch` | `ShIn` |
+| `length ch .. h` | a ServerHello (type 2) whose key share gives `shared` = X25519(private, share) | `ShIn` |
+| `h .. cert_at` | an EncryptedExtensions (type 8) the parser accepts | `EeIn` |
+| `cert_at .. cv_at` | a Certificate (type 11) whose body parses to `chain`, the chain the verifier accepted for `name` | `CertIn` (in `HandshakeOk`) |
+| `cv_at .. cv_end` | a CertificateVerify (type 15) parsing to `(cv_scheme, cv_sig)`; `cv_content` = `signed_content (sha256 (take cv_at t))` | `CvIn` |
+| `cv_end = fin_start ..` end | `[20, 0, 0, 32] ++ verify_data s_hs (take fin_start t)`, `s_hs = server_hs_secret shared (take h t)` | `FinishedChecked` |
+
+and both directions are keyed with the application traffic keys of `shared` and the whole `t`
+(`ApDirs`). So "the transcript" of every check is exactly: CertificateVerify over ClientHello ‖
+ServerHello ‖ EncryptedExtensions ‖ Certificate; server Finished over that ‖ CertificateVerify;
+application secrets over that ‖ Finished.
+
+| Function | Clause | Meaning |
+|---|---|---|
+| `is_connected` | `value` | `result ≡ est_phase self.phase` |
+| `is_connected` | `established` | `result ≡ true → specs.EstablishedOk self`: **a client in phase Established is `EstablishedOk`** |
+| `handshake_ok` | `connected` | `result ≡ true → specs.EstablishedOk self` (verified, so also after a close) |
+| `step` | `established` | `(est_phase self.new.phase ≡ true → self.new.verified ≡ true) × (self.new.verified ≡ true → specs.EstablishedOk self.new)` |
+
+Lemmas (`proofs/Client.antt`): `established-ok` (the five invariants and `verified` give
+`EstablishedOk`; it holds of every `Client` value, since a struct invariant is part of the type),
+`established-is-ok`, `est-ok-pair`.
+
+**The join with the verifier lives in `//trust`**, because `trust`'s `Trust` is the verifier whose
+ghost members say what was checked, and one crate's `proofs/` cannot be used from another. There,
+`specs.Secure anchors now c = Authenticated anchors now c × EstablishedOk c`, where `Authenticated`
+(wave 9) adds `ChainOk anchors now c.name c.chain` (the x509 path accepted for the name asked,
+under the anchors at time `now`) and `SignedBy c.chain c.cv_scheme c.cv_content c.cv_sig` (the
+signature verified under the leaf's key, by that key's algorithm, over `cv_content`). New clauses:
+`Connection::is_connected` (new function; `value`, and `established`: `result ≡ true →
+specs.Secure …`), `Connection::authenticated` `secure`, `Connection::step` `secure`
+(`self.new.client.verified ≡ true → specs.Secure …`). The name is the host given to
+`Connection::new` (`made`), kept by `step` (`name`).
+
+What step 4 assumes and does not say: what the verifier's checks mean is `trust`'s and `x509`'s
+business (their READMEs: no revocation, the anchors given are trusted, the time given is right,
+RSA/ECDSA verification proved against their specs only). It says nothing about the server holding
+the leaf's private key, which is the unforgeability of the signature scheme, assumed.
+
+#### The receive direction: not done
+
+The brief's optional receive-direction trace is not proved: nothing states that `hsbuf` holds the
+decrypted handshake records' contents in the order received, or that the `Data` events are the
+opened records' contents in order (what is proved: `consumed` relates `transcript ++ hsbuf` before
+and after each batch of messages, `open_record`'s `spec` says each record is opened under the
+current read sequence number, `keys_ok` says under which keys, and `trust`'s `received` says the
+application bytes a connection hands on are the `Data` events' contents in order).
+
+### What a padlock means here
+
+The browser (`system/browse`) draws `secure` in the title bar. The chain of proved statements from
+that mark down to the bytes:
+
+1. **browse** shows `secure` exactly when `nav`'s `secure` mark of the page shown is true (browse
+   README, "The secure mark").
+2. **nav** (`specs/Session.antt` `ShowsResponse`): a page is marked secure only if it came from a
+   fetch whose transport is TLS, and then `SecureDone c r` holds for the response `r` shown
+   (`HttpsSecure`: an `https:` page is always marked secure).
+3. **fetch** (`specs/Secure.antt` `SecureDone`, clause `done` of `Secure::step`): there is a
+   `trust::Connection` `c` on which `Authenticated c.trust.anchors c.trust.now c.client` holds,
+   with `c.client.name` the URL's host, the anchors and time those given, and the response decoded
+   from exactly the application bytes `c` received (`received`); the request was written only
+   after authentication (`request`, which rests on `trust`'s `send` `authenticated`).
+4. **trust**: `Authenticated` = `tls`'s `HandshakeOk` × `ChainOk` (x509 path accepted for the
+   host) × `SignedBy` (CertificateVerify verified under the leaf key). `Secure` (step 4) adds
+   `EstablishedOk` for the same client.
+5. **tls**, for that client value (which, being a `Client`, satisfies the five invariants;
+   `established-ok`, and stated as clauses on `is_connected`, `handshake_ok`, `step` and trust's
+   `Secure` clauses): **step 4** the transcript is exactly ClientHello sent ‖ ServerHello ‖
+   EncryptedExtensions ‖ Certificate ‖ CertificateVerify ‖ server Finished, the Finished MAC was
+   checked over the transcript before it; **step 2** those are the messages sent and received, in
+   order (`hello`, `appended`, `consumed`); **step 3** `shared` is X25519(private, server share),
+   and both directions are keyed with the 7.1/7.3 application traffic keys of `shared` and that
+   transcript; **step 1** every byte written after ServerHello is inside an AEAD record under the
+   write direction's current keys and sequence number, which never repeats under one key, and
+   application data leaves only as `send`'s records (`app_sealed`: under the keys of
+   client_application_traffic_secret_0).
+
+fetch and nav state item 3 with `Authenticated`, not `Secure`: the link from their statement to
+items 4–5 for the same client is `established-ok` applied to that client's own invariants (true of
+every `Client` value), not a clause restated in fetch or nav (those crates were not changed).
+
+**Assumptions left** (none of these is proved anywhere in the tree):
+
+- **Primitive security.** ChaCha20-Poly1305 is a secure AEAD, HKDF/HMAC-SHA-256 a PRF, SHA-256
+  collision-resistant, X25519 a secure key exchange (CDH), RSA-PSS/PKCS#1 v1.5 and ECDSA P-256/P-384
+  unforgeable. What is proved is only that the code computes these functions as their specs say.
+- **Distinctness of derived keys.** That the client/server, handshake/application traffic keys
+  differ (so a nonce is never reused across keys) follows from HKDF with distinct labels only as a
+  cryptographic assumption.
+- **Not constant time.** Nothing is constant time: X25519, the AEAD tag and Finished comparisons,
+  RSA and ECDSA (see `//crypto`, `//rsa`, `//p256`, `//p384`).
+- **No revocation** (no OCSP, CRL, or CT), and the anchors given (`system/roots` plus the store's)
+  are trusted as they are; the time is the clock's (CLOCK_REALTIME as given to `fetch`).
+- **DNS.** The host name is checked against the certificate, but name resolution is not
+  authenticated: a wrong address only leads to a failed check, never to a padlock for the wrong
+  name, but it can deny service.
+- **The unverified nucleus and the randomness.** The nucleus (`nucleus/`) and its drivers are not
+  proved; the ClientHello random and the X25519 private key come from `/random` (RDRAND), assumed
+  unpredictable; a weak private key breaks secrecy, not authentication.
+- **The unproved main-loop glue.** `browse/web`'s main loop (and `fetch/https`'s) reads `/random`
+  and the clock, moves bytes between the network stack and the session and draws the screen; it is
+  proved total but has no functional theorem that, for instance, the entropy passed is what
+  `/random` returned or that the bytes the session returned are the ones transmitted.
+- **Not implemented**: see "Not established" (no HelloRetryRequest, PSK, 0-RTT, KeyUpdate, client
+  certificates), and the receive-direction trace above.
 
 ### Mutation checks
 
@@ -339,6 +481,17 @@ was run. Each time the build failed on the clause shown, and then the code was r
 | CertificateVerify content over the message instead of the transcript | `on_message` (the `auth_ok` part of the invariant) |
 | after the Certificate, go straight to WaitFinished | `on_message` invariant (`auth_ok`) |
 | `cert_at` one past the message start | `on_message` invariant (`auth_ok`) |
+| step 3: `on_finished` keys the write direction with the client *handshake* secret (`traffic_keys(&self.c_hs)`) | `on_finished` invariant (`keys_ok`, `ko-fin`'s write-keys argument) |
+| step 3: client_application_traffic_secret_0 derived over the transcript without the server Finished | `on_finished` invariant (`keys_ok`) |
+| step 3: `on_server_hello` keys the write direction with the *server* handshake secret | `on_server_hello` invariant (`keys_ok`) |
+| step 3: the read direction keyed with the client application secret | `on_finished` invariant (`keys_ok`, read part) |
+| step 3: client_handshake_traffic_secret derived over the ClientHello only (no ServerHello) | `on_server_hello` invariant (`keys_ok`) |
+| step 3: master secret extracted from `shared` instead of the handshake secret | `on_finished` invariant (`keys_ok`, both directions) |
+| step 3: `send` re-keys the write direction with the handshake keys before sealing | `send` loop invariant (the write keys part, `loop-at-init`) |
+| step 4: server Finished comparison skipped (`if false && …`) | `on_finished` (the hand proof loses `same_bytes`; `state_ok`'s `FinishedChecked` cannot be built) |
+| step 4: `on_finished` reaches Established without setting `verified` | `on_finished` invariant (`state_ok`, `auth_ok`, `wire_ok`, `keys_ok`) |
+| step 4: `is_connected` also true in WaitFinished | `is_connected` `value` and `established` |
+| step 4 (trust): `Connection::is_connected` returns `true` | `Connection::is_connected` `established` |
 
 ## Only tested
 
@@ -374,11 +527,8 @@ Usage: `tools/rbuild fetch //tls/demo:demo DEMO; system/tls/demo/interop.sh DEMO
 - **Authentication.** Certificates and signatures are not checked here (see the top of this file).
   What is proved is only that the client records exactly what it gave the verifier and what the
   verifier accepted (`auth_ok`, `facts`); `//trust` supplies the checks.
-- **The transcript is what was really exchanged.** The invariant ties the keys and the Finished check
-  to the stored `transcript`. The code appends each handshake message to it as it is accepted, but no
-  clause states that the stored transcript is the concatenation of the ClientHello sent and the
-  messages received. The invariant also does not link `shared` to `x25519(private, server share)`.
-  The code computes it that way, and the interop and RFC 8448 tests exercise it.
+- **The transcript is what was really exchanged.** Steps 2 and 4 (above) state it for the
+  messages handled; the record-level receive path is not traced (see "The receive direction").
 - **The interop negative tests here corrupt records**, so the AEAD rejects them. A Finished that
   decrypts but has the wrong verify_data is tested in `//trust`'s interop (case 9, records
   re-encrypted with s_server's key log): the client sends decrypt_error.
