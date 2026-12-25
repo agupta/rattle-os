@@ -258,6 +258,11 @@ of every reachable state); the `Page` invariant `tall` (rows ≡ 44) is gone, re
 
 ## web: the browser on the network
 
+Wave 14: after a page is shown from a response, `web` fetches its images (nav's `images_begin`,
+`image_next`, `image_step`; one at a time, each on a new stack, a page load first) and logs
+`web: image fetch|got|failed URL`, then `web: images done N` (N pictures). Leaving the page (a new
+load, back) stops them; Esc stops a page load only. Only tested (`tests/web.py`).
+
 `web/` is a second program, the one meant for use. It is `demo/`'s browser plus `http:` pages,
 fetched with `fetch` over `stack`, and its targets are resolved by `nav` (`system/nav/README.md`).
 To use it by hand:

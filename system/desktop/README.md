@@ -175,7 +175,15 @@ The crate builds under `tools/rbuild build //desktop` with no axioms, `unsafe` o
 - **The screen pieces it uses**: `desk`'s contracts (routing, focus, composing, `repaint`), and the
   two sized draws above.
 - **The page title**: `worker::page_title(b)`: exactly the first laid-out line's prefix and text
-  of the page, else the page's address (`specs.title_of`).
+  of the page, else the page's address (`specs.title_of`). Wave 14: a window's title is nav's
+  `Session::page_title` (`title_for` of the response the page shown came from: an HTML page's
+  `<title>`) when that is not empty, else `page_title(b)`; the choice itself is only tested.
+- **Images (wave 14, only tested)**: after a page is shown from a response, the worker fetches its
+  images (`nav`'s `images_begin`, `image_next`, `image_step`), one fetch at a time across all
+  windows (`active` counts image fetches too; a page load waiting goes first, `start_next`), each
+  on a new stack; a picture that arrives redraws the window. Leaving the page (a new load, back,
+  closing the window) drops the image queue and closes the fetch under way. Log lines
+  `desktop: web N: image fetch|got|failed URL`.
 - **The request**: `fetch` sends `User-Agent: rattle-os` with each request; `fetch`'s `request` spec
   and its `InputOk` clause name the header, and `wire::write_request`'s theorem is unchanged.
 

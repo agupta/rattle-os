@@ -343,7 +343,8 @@ impl Web {
             match self.find(n) {
                 Some(i) => match self.picture(i) {
                     Some(p) => {
-                        let title = page_title(&self.tabs[i].s.browser);
+                        let t = self.tabs[i].s.page_title();
+                        let title = if t.len() > 0 { t.to_vec() } else { page_title(&self.tabs[i].s.browser) };
                         self.send(Message::Picture(n, p, title));
                     }
                     None => {}
@@ -400,11 +401,103 @@ impl Web {
         if i >= self.tabs.len() {
             return;
         }
+        let paging = match &self.tabs[i].s.load {
+            Some(_) => true,
+            None => false,
+        };
+        if !paging {
+            self.step_image(i, ev);
+            return;
+        }
         let mut queue = mem::replace(&mut self.queue, Vec::new());
         let (p, frames) = fetch_turn(&mut self.tabs[i].s, &mut self.st, ev, &mut queue);
         self.queue = queue;
         self.frames(frames);
         self.after(i, p);
+        match p {
+            Progress::Shown => {
+                if i < self.tabs.len() {
+                    let dropped = self.tabs[i].s.images_begin();
+                    self.close_load(dropped);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One event to session i's image fetch (wave 14, `nav::Session::image_step`), its frames out;
+    /// an image fetch given up is closed. Logs `desktop: web N: image got|failed URL`; a picture
+    /// that arrived marks the window.
+    fn step_image(&mut self, i: usize, ev: Event) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let url = match &self.tabs[i].s.image {
+            Some(l) => wire::bytes::copy(l.url.as_slice()),
+            None => return,
+        };
+        let n = self.tabs[i].n;
+        let mut queue = mem::replace(&mut self.queue, Vec::new());
+        let mut out = Vec::new();
+        let (p, dropped) = self.tabs[i].s.image_step(&mut self.st, ev, &mut out, &mut queue);
+        self.queue = queue;
+        self.frames(out);
+        self.close_load(dropped);
+        let what: &[u8] = match p {
+            Progress::Shown => b"got",
+            Progress::Failed => b"failed",
+            _ => b"",
+        };
+        if what.len() > 0 {
+            let mut line = Vec::new();
+            push_all(&mut line, b"desktop: web ");
+            push_number(&mut line, n);
+            push_all(&mut line, b": image ");
+            push_all(&mut line, what);
+            push_all(&mut line, b" ");
+            push_all(&mut line, url.as_slice());
+            push_all(&mut line, b"\n");
+            self.log(line);
+        }
+        match p {
+            Progress::Shown => self.mark(n),
+            _ => {}
+        }
+    }
+
+    /// Sets up and starts the next image fetch of the first session that has images queued (wave
+    /// 14), on a new stack, if no fetch is under way and no page load waits.
+    fn start_image(&mut self) {
+        let mut i = 0;
+        while i < self.tabs.len() {
+            let waiting = match (&self.tabs[i].s.load, &self.tabs[i].s.image) {
+                (None, None) => self.tabs[i].s.images.len() > 0,
+                _ => false,
+            };
+            if waiting {
+                self.prepare(i);
+                if i < self.tabs.len() && self.tabs[i].s.image_next() {
+                    let n = self.tabs[i].n;
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"desktop: web ");
+                    push_number(&mut line, n);
+                    push_all(&mut line, b": image fetch ");
+                    match &self.tabs[i].s.image {
+                        Some(l) => push_all(&mut line, l.url.as_slice()),
+                        None => {}
+                    }
+                    push_all(&mut line, b"\n");
+                    self.log(line);
+                    self.seed = self.seed.wrapping_mul(1103515245).wrapping_add(12345);
+                    let _old = mem::replace(&mut self.st, Stack::new(self.cfg, self.seed));
+                    self.queue = Vec::new();
+                    self.step_image(i, Event::Start);
+                    self.pump();
+                    return;
+                }
+            }
+            i += 1;
+        }
     }
 
     /// The session whose fetch is under way (started, not yet done), if any: one at a time, so
@@ -415,6 +508,14 @@ impl Web {
         let mut i = 0;
         while i < self.tabs.len() {
             match &self.tabs[i].s.load {
+                Some(l) => {
+                    if l.fetch.phase() != fetch::IDLE {
+                        return Some(i);
+                    }
+                }
+                None => {}
+            }
+            match &self.tabs[i].s.image {
                 Some(l) => {
                     if l.fetch.phase() != fetch::IDLE {
                         return Some(i);
@@ -483,7 +584,10 @@ impl Web {
         }
         let i = match found {
             Some(i) => i,
-            None => return,
+            None => {
+                self.start_image();
+                return;
+            }
         };
         if i >= self.tabs.len() {
             return;
@@ -533,6 +637,17 @@ impl Web {
             return;
         }
         let moved = self.tabs[i].s.browser.depth() != depth || !same(self.tabs[i].s.browser.target(), target.as_slice());
+        let loading = match &self.tabs[i].s.load {
+            Some(_) => true,
+            None => false,
+        };
+        if moved || loading {
+            let dropped = self.tabs[i].s.images_stop();
+            self.close_load(dropped);
+        }
+        if i >= self.tabs.len() {
+            return;
+        }
         if moved {
             let pending = if i < self.tabs.len() {
                 match self.tabs[i].s.browser.pending() {
@@ -628,6 +743,10 @@ impl Web {
             Some(i) => {
                 let dropped = self.tabs[i].s.cancel();
                 self.close_load(dropped);
+                if i < self.tabs.len() {
+                    let dropped = self.tabs[i].s.images_stop();
+                    self.close_load(dropped);
+                }
                 if i < self.tabs.len() {
                     let _gone = self.tabs.remove(i);
                 }
