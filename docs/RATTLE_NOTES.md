@@ -1105,3 +1105,21 @@ From `image` on the display:
   result through `rw e at x` (`span-move` with `s.pre` in its type).
 - **Write the implicit `_` state arguments of a composed lemma yourself** (`inv-block base d
   (say (block p) rule) (vtext (vblock v) rule) …`): records with many fields are not inferred.
+
+## Wave 14 (pageimg) tips
+
+- **Give the loop invariant and let `auto` do the rest.** With the invariant in
+  `proofs/Invariants.antt` and a couple of rewrite lemmas added to the crate's default ruleset
+  (`proofs/Lib.antt`, e.g. doc's `layout-pics-nil`, browse's `fig-pic-past`), most new goals of
+  `layout_pics`, `draw_pics` and nav's `image_*` were proved without a manual proof.
+- **Call names in knowns are numbered by call order** (`as_slice-in-Done-2`). Adding a call to a
+  function with a manual proof renames the knowns after it and breaks the proof; put the new calls in
+  a helper with a `kept` ensures clause (nav's `note_title`) and bridge with that clause instead.
+- **`↔` is a pair**: `.0` forward, `.1` backward (there is no `.2`).
+- **Several `requires` clauses are not a tuple**: to take `.0`/`.1` of the precondition, write it
+  as one clause `requires p { (a) × (b) }`.
+- **Guard the spec where the code guards**: a spec function used in a pixel formula (browse's
+  `fig_k`, `fig_on`) needs the same bound checks as the code (k ≤ 1100, block_start ≤ i), or the
+  overflow and offset goals can't be closed.
+- **A struct field with a ghost bound** (browse's `Pic` with `small`: sides ≤ 16384) is the easy
+  way to make the arithmetic on an image's size fit in usize goals.

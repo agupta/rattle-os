@@ -18,7 +18,9 @@ with an RSA chain, a link on it that redirects to http:, an http: address that r
 an HTML page from a server with a P-256 chain, the RSA server under a name its certificate does not
 have, a server with an expired leaf and one whose chain leads to a root the browser does not trust
 (each an error page), and back three times (the secure mark comes back with its page); a page
-sent gzipped (Content-Encoding: gzip), shown decoded; quit.
+sent gzipped (Content-Encoding: gzip), shown decoded; then images (wave 14): an HTML page with a
+PNG wider than the page (scaled down), a baseline JPEG and a broken image (its alt label stays),
+and an https: page whose http: image is not fetched and whose https: JPEG is; quit.
 
 The TLS servers and their certificates are those of tests/https.py (made on the spot with openssl,
 TLS 1.3 servers on Python's ssl). The two test roots (RSA and P-256) are added to the browser's
@@ -34,6 +36,11 @@ demo's separate model (system/doc/demo/check.py), HTML pages are converted by ht
 model on Python's html.parser (system/html/model/model.py), the browser's keys and screen are
 system/browse/demo/session.py's model. Only the texts of the built-in and error pages are read
 from system/nav/src/pages.rt. The server's request log and the DNS queries are checked too.
+
+Pictures in the model: the PNG is made here by png's independent writer (system/png/gen/pngmake.py)
+from known pixels; the JPEG is made with PIL and its pixels are those of jpeg's spec
+(system/jpeg/gen/jpegspec.py, a transliteration of the decoder's specification); the layout and
+drawing of pictures are session.py's model of browse's (`pic_w`, `pic_h`, nearest neighbour).
 
 The serial log is build/web.log. Exit status 0 on a pass.
 """
@@ -56,6 +63,8 @@ fetchrig = module("fetchrig", "tests/fetch.py")          # the relay and the DNS
 model = module("session", "system/browse/demo/session.py")  # doc layout, font, browser keys, screen
 htmlmodel = module("htmlmodel", "system/html/model/model.py")  # HTML to doc text
 tlsrig = module("tlsrig", "tests/https.py")               # certificates and TLS servers
+pngmake = module("pngmake", "system/png/gen/pngmake.py")  # an independent PNG writer
+jpegspec = module("jpegspec", "system/jpeg/gen/jpegspec.py")  # jpeg's spec, in Python
 qemulock = fetchrig.qemulock                              # the machine-wide QEMU lock, free ports
 TLS_NAMES = ("rsa.https.test", "ec.https.test", "wrong.https.test", "expired.https.test", "untrusted.https.test")
 fetchrig.NAMES = {n: bytes([10, 0, 2, 2]) for n in ("www.web.test",) + TLS_NAMES}
@@ -169,7 +178,77 @@ The server sent this page gzipped (Content-Encoding: gzip), as the browser's Acc
 => index.doc The start of the site
 """
 
+# ---- Images (wave 14). A 1200 x 60 PNG of eight colour bands with a darker lower half (wider
+# than the page's 1008 pixels: shown 1008 x 50, 4 rows), and a 96 x 40 baseline JPEG (3 rows).
+BAND_COLOURS = [0xbf616a, 0xd08770, 0xebcb8b, 0xa3be8c, 0x88c0d0, 0x5e81ac, 0xb48ead, 0xeceff4]
+
+
+def bands_pixels():
+    px = []
+    for y in range(60):
+        for x in range(1200):
+            c = BAND_COLOURS[x // 150]
+            if y >= 30:
+                c = (c >> 1) & 0x7f7f7f
+            px.append(c)
+    return px
+
+
+BANDS_PX = bands_pixels()
+BANDS_PNG = pngmake.make(1200, 60, 2, [v for c in BANDS_PX for v in ((c >> 16) & 255, (c >> 8) & 255, c & 255)],
+                         filters=(0, 1, 2, 3, 4))
+
+
+def sea_jpeg():
+    import io
+    from PIL import Image
+    im = Image.new("RGB", (96, 40))
+    for y in range(40):
+        for x in range(96):
+            im.putpixel((x, y), (20 + x, 60 + 2 * y, 200 - x))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=85, progressive=False, subsampling=0)
+    return out.getvalue()
+
+
+SEA_JPG = sea_jpeg()
+PICS_HTML = b"""<!DOCTYPE html><html><head><title>Pictures</title></head><body>
+<h1>Pictures</h1>
+<p>A PNG wider than the page:</p>
+<img src="img/bands.png" alt="Colour bands">
+<p>A baseline JPEG:</p>
+<img src="/img/sea.jpg" alt="The sea">
+<p>A broken one:</p>
+<img src="img/broken.png" alt="Broken picture">
+<p>The end.</p>
+</body></html>
+"""
+TLS_PICS = b"""# Pictures over TLS
+
+!> http://www.web.test:8092/img/bands.png Not fetched: an http image on an https page
+
+!> sea.jpg The sea, over TLS
+
+The end.
+"""
+
+
+def decoded(body):
+    """The picture of an image body as nav decodes it (PNG by its signature, else JPEG), or None."""
+    if body == BANDS_PNG:
+        return (1200, 60, BANDS_PX)
+    if body.startswith(b"\xff\xd8"):
+        r = jpegspec.decode(4194304, body)
+        if r is not None:
+            return (r[0], r[1], [p & 0xffffff for p in r[2]])
+    return None
+
+
 PAGES = {
+    "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
+    "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
+    "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
+    "/img/broken.png": (b"200 OK", b"image/png", b"this is not a PNG file", b""),
     "/index.doc": (b"200 OK", b"text/x-doc; charset=utf-8", INDEX, b""),
     "/about.doc": (b"200 OK", b"text/plain", ABOUT, b""),
     "/sub/page.doc": (b"200 OK", b"text/x-doc", SUB, b""),
@@ -198,6 +277,8 @@ the test's P-256 root.</p><p><a href="/page.html#again">This page</a> and
 """
 TLS_PAGES = {
     8443: {"/index.doc": (b"200 OK", b"text/x-doc", TLS_INDEX, b""),
+           "/pics.doc": (b"200 OK", b"text/x-doc", TLS_PICS, b""),
+           "/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
            "/to-http": (b"302 Found", b"text/plain", b"", b"Location: %s/about.doc\r\n" % SITE.encode())},
     8444: {"/page.html": (b"200 OK", b"text/html", TLS_HTML, b"")},
     8445: {},
@@ -354,6 +435,19 @@ def answer(url):
         return url, shown_for(url, int(status[:3]), ct or b"", body), tls
 
 
+def raw(url):
+    """The status and body an image address answers with (no redirects among the images)."""
+    p = urlsplit(url.decode())
+    pages = TLS_PAGES[TLS_HOSTS[p.hostname]] if p.scheme == "https" else PAGES
+    status, ct, body, extra = pages.get(p.path, NOT_FOUND)
+    return int(status[:3]), body
+
+
+def img_allowed(page, u):
+    """nav's `img_allowed`: an https: image, or an http: one on a page that is not https:."""
+    return u.startswith(b"https://") or (u.startswith(b"http://") and not page.startswith(b"https://"))
+
+
 def resolve(base, target):
     t = urldefrag(target.decode())[0]
     if base.startswith(b"http://") or base.startswith(b"https://") or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", t):
@@ -382,6 +476,27 @@ class Web(model.Browser):
         self.history.append(self.page)
         self.page = model.Page(got[0], got[1])
         self.page.secure = got[2]
+        if url.startswith((b"http://", b"https://")):
+            self.pictures()
+
+    def pictures(self):
+        """The page's images fetched in order (nav: the first 32, allowed addresses only), each
+        2xx body that decodes becoming a picture (browse's `add_picture`)."""
+        p = self.page
+        self.images = []
+        for b in model.parse(p.data):
+            if b[0] == "image" and len(self.images) < 32:
+                self.images.append(b[1])
+        self.pics = 0
+        for t in self.images:
+            u = resolve(p.target, t)
+            if not img_allowed(p.target, u):
+                continue
+            status, body = raw(u)
+            pic = decoded(body) if 200 <= status < 300 else None
+            if pic is not None:
+                p.add_picture(t, pic)
+                self.pics += 1
 
     def mark(self):
         if self.page.secure:
@@ -476,6 +591,12 @@ def session():
         ("dump", "p"),
         ("keys", ["g"] + typed(SITE + "/gz.doc") + ["ret"]),
         ("dump", "q"),
+        ("keys", ["g"] + typed(SITE + "/pics.html") + ["ret"]),
+        ("wait", "web: images done 2"),
+        ("dump", "r"),
+        ("keys", ["g"] + typed("https://rsa.https.test:8443/pics.doc") + ["ret"]),
+        ("wait", "web: images done 1"),
+        ("dump", "s"),
         ("keys", ["q"]),
     ]
 
@@ -522,6 +643,11 @@ def drive(lines, sock):
         if kind == "dump":
             qmp(sock, "dump", "build/web-%s.ppm" % step[1])
             continue
+        if kind == "wait":
+            if not wait(lines, step[1] + "\n", 120):
+                return False
+            time.sleep(1)   # the redraw after the last picture
+            continue
         if kind == "keys":
             qmp(sock, "keys", *step[1])
         elif kind == "esc":
@@ -536,10 +662,13 @@ def drive(lines, sock):
 
 REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in
             [b"/index.doc", b"/about.doc", b"/sub/page.doc", b"/missing.doc", b"/slow.doc", b"/plain.txt",
-             b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html", b"/html/bare",
-             b"/about.doc", b"/to-https", b"/gz.doc"]]
+             b"/redirect", b"/sub/page.doc", b"/html/index.html", b"/html/sub/two.html",
+             b"/html/sub/x.png",   # wave 14: the tag soup's img (404: its alt label stays)
+             b"/html/bare",
+             b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
+             b"/img/broken.png"]]
 TLS_REQUESTS = {
-    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc")],
+    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
     8445: [],
     8446: [],
@@ -552,7 +681,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefghijklmnopq":
+    for name in "abcdefghijklmnopqrs":
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:
