@@ -1,0 +1,1528 @@
+//! The continuation transform of async functions and generators (run by the parser on such a
+//! function's body, `parse::Parser::body`). The evaluator is proved against the tree this
+//! builds, as for the parser's other desugarings; that the tree means the source is tested.
+//!
+//! A body becomes a *region*: a function returning a *step* (an array, read by the prelude's
+//! drivers `@async`, `@gen` and `@try`, `gen/prelude.js`):
+//!
+//! - `[0, v, next]`: suspended at `await v` / `yield v`; `next(m, x)` goes on from there (m = 0:
+//!   the operand's value is x; 1: x is thrown there; 2: a `return x` happens there);
+//! - `[1, v]`: the function returns v;
+//! - `[2]`: a try, catch or finally block ended normally;
+//! - `[3, g]`: go on with `g()` (the code after a statement, a loop's next round), so a loop
+//!   costs no stack;
+//! - `[4, s]`: leave the try statement around (running its finally block), then do s.
+//!
+//! Statements without `await`/`yield` stay as they are, except that `return e` becomes
+//! `return [1, e]` and a `break`/`continue` of a loop that was transformed becomes a step. A
+//! statement with one is split there: what follows it (in its block, then after the block)
+//! becomes the body of `next`, nested inside, so every name in scope stays in scope. Expressions
+//! with `await`/`yield` are first flattened into hidden temporaries (`anf`), left to right.
+
+use crate::*;
+use crate::lex::intern;
+
+/// The depth budget of the transform's recursion (as the parser's).
+pub const CPS_DEPTH: usize = 1600;
+
+/// What the transform works on: the parser's arena, its atoms, the `var` names of the function
+/// being transformed (hidden temporaries are added there), and a counter for hidden names.
+#[derive(Drop)]
+pub struct Arena {
+    pub nodes: Vec<Node>,
+    pub lists: Vec<usize>,
+    pub atoms: Vec<Vec<u8>>,
+    pub vars: Vec<usize>,
+    pub next: usize,
+}
+
+/// The loops around a statement that were transformed (each: the names of its break and
+/// continue functions, and the try depth it is at), and the try depth: how many try statements
+/// transformed into `@try` regions are around it.
+#[derive(Drop)]
+struct Cx {
+    loops: Vec<(usize, usize, usize)>,
+    tries: usize,
+}
+
+fn cx_with_loop(cx: &Cx, brk: usize, cont: usize) -> Cx {
+    let mut loops = Vec::new();
+    loops.extend_from_slice(cx.loops.as_slice());
+    loops.push((brk, cont, cx.tries));
+    Cx { loops, tries: cx.tries }
+}
+
+fn cx_in_try(cx: &Cx) -> Cx {
+    let mut loops = Vec::new();
+    loops.extend_from_slice(cx.loops.as_slice());
+    Cx { loops, tries: cx.tries.saturating_add(1) }
+}
+
+// ---- Building nodes
+
+fn add(a: &mut Arena, n: Node) -> usize {
+    a.nodes.push(n);
+    a.nodes.len() - 1
+}
+
+fn add_list(a: &mut Arena, items: &[usize]) -> (usize, usize) {
+    let start = a.lists.len();
+    a.lists.extend_from_slice(items);
+    (start, items.len())
+}
+
+fn node_at(a: &Arena, i: usize) -> Node {
+    if i < a.nodes.len() { a.nodes[i] } else { Node::Nothing }
+}
+
+fn list_of(a: &Arena, s: usize, n: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    if s <= a.lists.len() && n <= a.lists.len() - s {
+        out.extend_from_slice(&a.lists[s..s + n]);
+    }
+    out
+}
+
+/// The atom of a hidden name of the prelude's: U+E000, `$`, then `name`.
+pub fn hidden(atoms: &mut Vec<Vec<u8>>, name: &[u8]) -> usize {
+    let mut t: Vec<u8> = Vec::new();
+    t.push(0xEE);
+    t.push(0x80);
+    t.push(0x80);
+    t.push(36);
+    t.extend_from_slice(name);
+    intern(atoms, t.as_slice())
+}
+
+/// The marker the parser writes for `await e` and `yield e` (a call of the hidden `@mark` with
+/// one argument): the transform replaces every one.
+pub fn mark_atom(atoms: &mut Vec<Vec<u8>>) -> usize {
+    hidden(atoms, b"mark")
+}
+
+/// A fresh hidden name: U+E000, `$k` and a number.
+fn fresh(a: &mut Arena) -> usize {
+    let mut t: Vec<u8> = Vec::new();
+    t.push(107);
+    push_decimal(&mut t, a.next);
+    a.next = a.next.saturating_add(1);
+    hidden(&mut a.atoms, t.as_slice())
+}
+
+/// A fresh hidden temporary: a `var` of the function transformed.
+fn temp(a: &mut Arena) -> usize {
+    let t = fresh(a);
+    a.vars.push(t);
+    t
+}
+
+fn word(a: &mut Arena, w: &[u8]) -> usize {
+    intern(&mut a.atoms, w)
+}
+
+fn ident(a: &mut Arena, x: usize) -> usize {
+    add(a, Node::Ident(x))
+}
+
+fn num(a: &mut Arena, k: usize) -> usize {
+    add(a, Node::Num(float::from_u64(k as u64).bits))
+}
+
+fn undef(a: &mut Arena) -> usize {
+    add(a, Node::Ident(A_UNDEFINED))
+}
+
+fn arr(a: &mut Arena, items: &[usize]) -> usize {
+    let l = add_list(a, items);
+    add(a, Node::Arr(l.0, l.1))
+}
+
+fn call(a: &mut Arena, f: usize, args: &[usize]) -> usize {
+    let l = add_list(a, args);
+    add(a, Node::Call(f, l.0, l.1))
+}
+
+fn call_hidden(a: &mut Arena, name: &[u8], args: &[usize]) -> usize {
+    let h = hidden(&mut a.atoms, name);
+    let f = add(a, Node::Ident(h));
+    call(a, f, args)
+}
+
+/// An arrow function with these parameter atoms and body statements.
+fn arrow(a: &mut Arena, params: &[usize], body: &[usize]) -> usize {
+    let mut ps: Vec<usize> = Vec::new();
+    for &p in params {
+        let x = add(a, Node::Ident(p));
+        ps.push(x);
+    }
+    let pl = add_list(a, ps.as_slice());
+    let bl = add_list(a, body);
+    let vl = add_list(a, &[]);
+    add(a, Node::Func(0, pl.0, pl.1, bl.0, bl.1, vl.0, vl.1, true))
+}
+
+fn ret(a: &mut Arena, e: usize) -> usize {
+    add(a, Node::Return(e))
+}
+
+fn expr_stmt(a: &mut Arena, e: usize) -> usize {
+    add(a, Node::Expr(e))
+}
+
+fn block(a: &mut Arena, items: &[usize]) -> usize {
+    let l = add_list(a, items);
+    add(a, Node::Block(l.0, l.1))
+}
+
+/// `x = e` as a statement.
+fn set_to(a: &mut Arena, x: usize, e: usize) -> usize {
+    let t = add(a, Node::Ident(x));
+    let s = add(a, Node::Assign(P_ASSIGN, t, e));
+    add(a, Node::Expr(s))
+}
+
+/// `kind x = e;` (kind `const`, `let` or `var`).
+fn declare(a: &mut Arena, kind: usize, x: usize, e: usize) -> usize {
+    let dc = add(a, Node::Declarator(x, e));
+    let l = add_list(a, &[dc]);
+    add(a, Node::Decl(kind, l.0, l.1))
+}
+
+/// The step `[k, x]`.
+fn step(a: &mut Arena, k: usize, x: usize) -> usize {
+    let kn = num(a, k);
+    arr(a, &[kn, x])
+}
+
+/// The step `[3, name]`: go on with the function `name`.
+fn go_on(a: &mut Arena, name: usize) -> usize {
+    let f = ident(a, name);
+    step(a, 3, f)
+}
+
+/// The statement of a suspension: `t = await e` (or `yield e`), as a call of the hidden `@susp`
+/// with the temporary and the operand; `t = yield* e` with a third argument.
+fn suspension(a: &mut Arena, t: usize, e: usize, star: bool) -> usize {
+    let m = hidden(&mut a.atoms, b"susp");
+    let f = add(a, Node::Ident(m));
+    let tv = add(a, Node::Ident(t));
+    let c = if star {
+        let n = add(a, Node::Null);
+        call(a, f, &[tv, e, n])
+    } else {
+        call(a, f, &[tv, e])
+    };
+    add(a, Node::Expr(c))
+}
+
+/// If statement s is a suspension, its temporary, operand, and whether it is a `yield*`.
+fn as_suspension(a: &mut Arena, s: usize) -> Option<(usize, usize, bool)> {
+    let m = hidden(&mut a.atoms, b"susp");
+    match node_at(a, s) {
+        Node::Expr(e) => match node_at(a, e) {
+            Node::Call(f, ls, ln) => match node_at(a, f) {
+                Node::Ident(x) => {
+                    if x != m || (ln != 2 && ln != 3) {
+                        return None;
+                    }
+                    let args = list_of(a, ls, ln);
+                    if args.len() < 2 {
+                        return None;
+                    }
+                    match node_at(a, args[0]) {
+                        Node::Ident(t) => Some((t, args[1], ln == 3)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// If expression e is the marker of `await x`/`yield x` (or of `yield* x`: three arguments), x
+/// and whether it is a `yield*`.
+fn as_mark(a: &mut Arena, e: usize) -> Option<(usize, bool)> {
+    let m = mark_atom(&mut a.atoms);
+    match node_at(a, e) {
+        Node::Call(f, ls, ln) => match node_at(a, f) {
+            Node::Ident(x) => {
+                if x != m || (ln != 1 && ln != 3) {
+                    return None;
+                }
+                let args = list_of(a, ls, ln);
+                if args.len() < 1 {
+                    return None;
+                }
+                Some((args[0], ln == 3))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---- Which nodes contain a suspension
+
+/// Whether node e (an expression or a statement, not looking into functions) contains an
+/// `await`/`yield` marker or a suspension (m: their atoms). Too deep counts as yes (the transform then fails).
+fn has_mark(a: &Arena, m: (usize, usize), e: usize, d: usize) -> bool {
+    if d == 0 {
+        return true;
+    }
+    match node_at(a, e) {
+        Node::Call(f, s, n) => {
+            match node_at(a, f) {
+                Node::Ident(x) => {
+                    if x == m.0 || x == m.1 {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            has_mark(a, m, f, d - 1) || list_has(a, m, s, n, d - 1)
+        }
+        Node::New(f, s, n) => has_mark(a, m, f, d - 1) || list_has(a, m, s, n, d - 1),
+        Node::Tpl(s, n) => list_has(a, m, s, n, d - 1),
+        Node::Arr(s, n) => list_has(a, m, s, n, d - 1),
+        Node::Obj(s, n) => list_has(a, m, s, n, d - 1),
+        Node::Block(s, n) => list_has(a, m, s, n, d - 1),
+        Node::Decl(_, s, n) => list_has(a, m, s, n, d - 1),
+        Node::Prop(_, v) => has_mark(a, m, v, d - 1),
+        Node::PropC(k, v) => has_mark(a, m, k, d - 1) || has_mark(a, m, v, d - 1),
+        Node::Unary(_, x) => has_mark(a, m, x, d - 1),
+        Node::Update(_, _, x) => has_mark(a, m, x, d - 1),
+        Node::Spread(x) => has_mark(a, m, x, d - 1),
+        Node::Member(o, _) => has_mark(a, m, o, d - 1),
+        Node::Return(x) => has_mark(a, m, x, d - 1),
+        Node::Throw(x) => has_mark(a, m, x, d - 1),
+        Node::Expr(x) => has_mark(a, m, x, d - 1),
+        Node::Declarator(_, x) => has_mark(a, m, x, d - 1),
+        Node::Case(t, _) => has_mark(a, m, t, d - 1),
+        Node::Bin(_, x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Logic(_, x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Assign(_, x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Comma(x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Index(x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Opt(x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::While(x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::DoWhile(x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Cond(x, y, z) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1) || has_mark(a, m, z, d - 1),
+        Node::If(x, y, z) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1) || has_mark(a, m, z, d - 1),
+        Node::For(w, x, y, z) => has_mark(a, m, w, d - 1) || has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1) || has_mark(a, m, z, d - 1),
+        Node::ForOf(_, _, x, y) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1),
+        Node::Try(x, _, y, z) => has_mark(a, m, x, d - 1) || has_mark(a, m, y, d - 1) || has_mark(a, m, z, d - 1),
+        Node::Switch(x, cs, cn, ss, sn) => has_mark(a, m, x, d - 1) || list_has(a, m, cs, cn, d - 1) || list_has(a, m, ss, sn, d - 1),
+        _ => false,
+    }
+}
+
+fn list_has(a: &Arena, m: (usize, usize), s: usize, n: usize, d: usize) -> bool {
+    if d == 0 {
+        return true;
+    }
+    if s > a.lists.len() || n > a.lists.len() - s {
+        return false;
+    }
+    for &x in &a.lists[s..s + n] {
+        if has_mark(a, m, x, d - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The atoms of the parser's marker and of a suspension.
+fn marks(a: &mut Arena) -> (usize, usize) {
+    let m = mark_atom(&mut a.atoms);
+    let ms = hidden(&mut a.atoms, b"susp");
+    (m, ms)
+}
+
+fn marked(a: &mut Arena, e: usize) -> bool {
+    let m = marks(a);
+    has_mark(a, m, e, CPS_DEPTH)
+}
+
+// ---- Expressions: flattening (`anf`)
+
+/// Whether evaluating e now or later gives the same (a literal or a function).
+fn is_const(a: &Arena, e: usize) -> bool {
+    match node_at(a, e) {
+        Node::Nothing => true,
+        Node::Num(_) => true,
+        Node::Str(_) => true,
+        Node::Bool(_) => true,
+        Node::Null => true,
+        Node::Func(_, _, _, _, _, _, _, _) => true,
+        _ => false,
+    }
+}
+
+/// e's value kept in a new temporary (`t = e` pushed to `pre`), unless e is a constant.
+fn save(a: &mut Arena, e: usize, pre: &mut Vec<usize>) -> usize {
+    if is_const(a, e) {
+        return e;
+    }
+    let t = temp(a);
+    let s = set_to(a, t, e);
+    pre.push(s);
+    ident(a, t)
+}
+
+/// e flattened if it contains a marker, else e.
+fn anf_or(a: &mut Arena, e: usize, pre: &mut Vec<usize>, d: usize) -> Result<usize, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    if marked(a, e) {
+        return anf(a, e, pre, d - 1);
+    }
+    Ok(e)
+}
+
+/// The binary operator of a compound assignment (0 for others).
+fn compound_op(op: usize) -> usize {
+    if op == P_ADD_ASSIGN { P_ADD }
+    else if op == P_SUB_ASSIGN { P_SUB }
+    else if op == P_MUL_ASSIGN { P_MUL }
+    else if op == P_DIV_ASSIGN { P_DIV }
+    else if op == P_MOD_ASSIGN { P_MOD }
+    else { 0 }
+}
+
+/// Flattens expression e, which contains a marker: pushes to `pre` the statements that
+/// evaluate its parts left to right into temporaries (each `await x` / `yield x` a suspension
+/// `t = await x`), and returns what is left, an expression without markers that reads them.
+/// The parts evaluated before the last one with a marker are kept in temporaries, so the order
+/// of evaluation is ECMAScript's (except that a method `o.m(…)` or a constructor is read after
+/// its arguments).
+fn anf(a: &mut Arena, e: usize, pre: &mut Vec<usize>, d: usize) -> Result<usize, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    match as_mark(a, e) {
+        Some((x, star)) => {
+            let x2 = match anf_or(a, x, pre, d - 1) {
+                Ok(x2) => x2,
+                Err(w) => return Err(w),
+            };
+            let t = temp(a);
+            let s = suspension(a, t, x2, star);
+            pre.push(s);
+            return Ok(ident(a, t));
+        }
+        None => {}
+    }
+    match node_at(a, e) {
+        Node::Bin(op, x, y) => {
+            if marked(a, y) {
+                let x1 = match anf_or(a, x, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let x2 = save(a, x1, pre);
+                let y2 = match anf(a, y, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                return Ok(add(a, Node::Bin(op, x2, y2)));
+            }
+            let x2 = match anf(a, x, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Bin(op, x2, y)))
+        }
+        Node::Logic(op, x, y) => {
+            if marked(a, y) {
+                // `x && y`: t = x; if (t) { …; t = y }  (`||`: if (!t); `??`: if (t == null)).
+                let x2 = match anf_or(a, x, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let t = temp(a);
+                let s = set_to(a, t, x2);
+                pre.push(s);
+                let mut inner: Vec<usize> = Vec::new();
+                let y2 = match anf(a, y, &mut inner, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let s2 = set_to(a, t, y2);
+                inner.push(s2);
+                let tv = ident(a, t);
+                let test = if op == P_AND {
+                    tv
+                } else if op == P_OR {
+                    add(a, Node::Unary(P_NOT, tv))
+                } else {
+                    let nl = add(a, Node::Null);
+                    add(a, Node::Bin(P_EQ, tv, nl))
+                };
+                let b = block(a, inner.as_slice());
+                let i = add(a, Node::If(test, b, 0));
+                pre.push(i);
+                return Ok(ident(a, t));
+            }
+            let x2 = match anf(a, x, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Logic(op, x2, y)))
+        }
+        Node::Cond(c, x, y) => {
+            if marked(a, x) || marked(a, y) {
+                let c2 = match anf_or(a, c, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let t = temp(a);
+                let mut ix: Vec<usize> = Vec::new();
+                let x2 = match anf_or(a, x, &mut ix, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let sx = set_to(a, t, x2);
+                ix.push(sx);
+                let mut iy: Vec<usize> = Vec::new();
+                let y2 = match anf_or(a, y, &mut iy, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let sy = set_to(a, t, y2);
+                iy.push(sy);
+                let bx = block(a, ix.as_slice());
+                let by = block(a, iy.as_slice());
+                let i = add(a, Node::If(c2, bx, by));
+                pre.push(i);
+                return Ok(ident(a, t));
+            }
+            let c2 = match anf(a, c, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Cond(c2, x, y)))
+        }
+        Node::Assign(op, tg, x) => anf_assign(a, op, tg, x, pre, d - 1),
+        Node::Unary(op, x) => {
+            let x2 = match anf(a, x, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Unary(op, x2)))
+        }
+        Node::Comma(x, y) => {
+            if marked(a, y) {
+                let x2 = match anf_or(a, x, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let s = expr_stmt(a, x2);
+                pre.push(s);
+                return anf(a, y, pre, d - 1);
+            }
+            let x2 = match anf(a, x, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Comma(x2, y)))
+        }
+        Node::Member(o, k) => {
+            let o2 = match anf(a, o, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Member(o2, k)))
+        }
+        Node::Index(o, i) => {
+            if marked(a, i) {
+                let o1 = match anf_or(a, o, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let o2 = save(a, o1, pre);
+                let i2 = match anf(a, i, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                return Ok(add(a, Node::Index(o2, i2)));
+            }
+            let o2 = match anf(a, o, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Index(o2, i)))
+        }
+        Node::Call(c, s, n) => {
+            let args = list_of(a, s, n);
+            let args_marked = list_marked(a, args.as_slice());
+            if !args_marked {
+                let c2 = match anf(a, c, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                return Ok(add(a, Node::Call(c2, s, n)));
+            }
+            // The callee's parts first (kept), then the arguments.
+            let c2 = match node_at(a, c) {
+                Node::Member(o, k) => {
+                    let o1 = match anf_or(a, o, pre, d - 1) {
+                        Ok(v) => v,
+                        Err(w) => return Err(w),
+                    };
+                    let o2 = save(a, o1, pre);
+                    add(a, Node::Member(o2, k))
+                }
+                Node::Index(o, i) => {
+                    let o1 = match anf_or(a, o, pre, d - 1) {
+                        Ok(v) => v,
+                        Err(w) => return Err(w),
+                    };
+                    let o2 = save(a, o1, pre);
+                    let i1 = match anf_or(a, i, pre, d - 1) {
+                        Ok(v) => v,
+                        Err(w) => return Err(w),
+                    };
+                    let i2 = save(a, i1, pre);
+                    add(a, Node::Index(o2, i2))
+                }
+                _ => {
+                    let c1 = match anf_or(a, c, pre, d - 1) {
+                        Ok(v) => v,
+                        Err(w) => return Err(w),
+                    };
+                    save(a, c1, pre)
+                }
+            };
+            let args2 = match anf_items(a, args.as_slice(), pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(call(a, c2, args2.as_slice()))
+        }
+        Node::New(c, s, n) => {
+            let args = list_of(a, s, n);
+            let args2 = match anf_items(a, args.as_slice(), pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let l = add_list(a, args2.as_slice());
+            Ok(add(a, Node::New(c, l.0, l.1)))
+        }
+        Node::Arr(s, n) => {
+            let xs = list_of(a, s, n);
+            let xs2 = match anf_items(a, xs.as_slice(), pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(arr(a, xs2.as_slice()))
+        }
+        Node::Tpl(s, n) => {
+            let xs = list_of(a, s, n);
+            let xs2 = match anf_items(a, xs.as_slice(), pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let l = add_list(a, xs2.as_slice());
+            Ok(add(a, Node::Tpl(l.0, l.1)))
+        }
+        Node::Obj(s, n) => {
+            let xs = list_of(a, s, n);
+            let xs2 = match anf_props(a, xs.as_slice(), pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let l = add_list(a, xs2.as_slice());
+            Ok(add(a, Node::Obj(l.0, l.1)))
+        }
+        Node::Opt(o, r) => {
+            if marked(a, r) {
+                return Err(E_UNSUPPORTED);
+            }
+            let o2 = match anf(a, o, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::Opt(o2, r)))
+        }
+        _ => Err(E_UNSUPPORTED),
+    }
+}
+
+fn list_marked(a: &mut Arena, xs: &[usize]) -> bool {
+    let m = marks(a);
+    for &x in xs {
+        if has_mark(a, m, x, CPS_DEPTH) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The index after the last item with a marker (0 if none).
+fn last_marked(a: &mut Arena, xs: &[usize]) -> usize {
+    let m = marks(a);
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    for &x in xs {
+        i = i.saturating_add(1);
+        if has_mark(a, m, x, CPS_DEPTH) {
+            last = i;
+        }
+    }
+    last
+}
+
+/// A list of expressions (arguments, elements, template parts; `...x` spreads) evaluated left to
+/// right: those before the last with a marker kept, that one flattened, the rest as they are.
+fn anf_items(a: &mut Arena, xs: &[usize], pre: &mut Vec<usize>, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let last = last_marked(a, xs);
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    for &x in xs {
+        i = i.saturating_add(1);
+        if i > last {
+            out.push(x);
+            continue;
+        }
+        let (inner, spread) = match node_at(a, x) {
+            Node::Spread(y) => (y, true),
+            _ => (x, false),
+        };
+        let y1 = match anf_or(a, inner, pre, d - 1) {
+            Ok(v) => v,
+            Err(w) => return Err(w),
+        };
+        let y2 = if i < last { save(a, y1, pre) } else { y1 };
+        let z = if spread { add(a, Node::Spread(y2)) } else { y2 };
+        out.push(z);
+    }
+    Ok(out)
+}
+
+/// The properties of an object literal, as `anf_items` (a computed key before its value).
+fn anf_props(a: &mut Arena, xs: &[usize], pre: &mut Vec<usize>, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let last = last_marked(a, xs);
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    for &x in xs {
+        i = i.saturating_add(1);
+        if i > last {
+            out.push(x);
+            continue;
+        }
+        match node_at(a, x) {
+            Node::Prop(k, v) => {
+                let v1 = match anf_or(a, v, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let v2 = if i < last { save(a, v1, pre) } else { v1 };
+                let p = add(a, Node::Prop(k, v2));
+                out.push(p);
+            }
+            Node::PropC(k, v) => {
+                let k1 = match anf_or(a, k, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let vm = marked(a, v);
+                let k2 = if i < last || vm { save(a, k1, pre) } else { k1 };
+                let v1 = match anf_or(a, v, pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let v2 = if i < last { save(a, v1, pre) } else { v1 };
+                let p = add(a, Node::PropC(k2, v2));
+                out.push(p);
+            }
+            _ => return Err(E_UNSUPPORTED),
+        }
+    }
+    Ok(out)
+}
+
+/// `tg op= x` with a marker in it: the target's parts, its old value for a compound assignment,
+/// then x, then the write.
+fn anf_assign(a: &mut Arena, op: usize, tg: usize, x: usize, pre: &mut Vec<usize>, d: usize) -> Result<usize, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let bop = compound_op(op);
+    if op != P_ASSIGN && bop == 0 {
+        return Err(E_UNSUPPORTED);
+    }
+    let target = match node_at(a, tg) {
+        Node::Ident(n) => {
+            if op != P_ASSIGN || !marked(a, x) {
+                tg
+            } else {
+                add(a, Node::Ident(n))
+            }
+        }
+        Node::Member(o, k) => {
+            let o1 = match anf_or(a, o, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let o2 = save(a, o1, pre);
+            add(a, Node::Member(o2, k))
+        }
+        Node::Index(o, i) => {
+            let o1 = match anf_or(a, o, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let o2 = save(a, o1, pre);
+            let i1 = match anf_or(a, i, pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let i2 = save(a, i1, pre);
+            add(a, Node::Index(o2, i2))
+        }
+        _ => return Err(E_UNSUPPORTED),
+    };
+    if op == P_ASSIGN {
+        let x2 = match anf_or(a, x, pre, d - 1) {
+            Ok(v) => v,
+            Err(w) => return Err(w),
+        };
+        return Ok(add(a, Node::Assign(P_ASSIGN, target, x2)));
+    }
+    // The old value is read before x.
+    let old = save_read(a, target, pre);
+    let x2 = match anf_or(a, x, pre, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let v = add(a, Node::Bin(bop, old, x2));
+    Ok(add(a, Node::Assign(P_ASSIGN, target, v)))
+}
+
+/// The value of a place (a name, or a member of kept parts) read now into a temporary.
+fn save_read(a: &mut Arena, place: usize, pre: &mut Vec<usize>) -> usize {
+    let t = temp(a);
+    let s = set_to(a, t, place);
+    pre.push(s);
+    ident(a, t)
+}
+
+// ---- Statements
+
+/// A statement without markers, with its returns made steps and its jumps to transformed loops
+/// made steps (`in_loop`/`in_switch`: inside a loop or switch of its own, which takes a plain
+/// `break`/`continue`).
+fn sync(a: &mut Arena, s: usize, cx: &Cx, in_loop: bool, in_switch: bool, d: usize) -> Result<usize, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    match node_at(a, s) {
+        Node::Return(e) => {
+            let v = if e == 0 { undef(a) } else { e };
+            let st = step(a, 1, v);
+            Ok(ret(a, st))
+        }
+        Node::Break => {
+            if in_loop || in_switch || cx.loops.len() == 0 {
+                return Ok(s);
+            }
+            let l = cx.loops[cx.loops.len() - 1];
+            Ok(jump(a, l.0, l.2, cx.tries))
+        }
+        Node::Continue => {
+            if in_loop || cx.loops.len() == 0 {
+                return Ok(s);
+            }
+            let l = cx.loops[cx.loops.len() - 1];
+            Ok(jump(a, l.1, l.2, cx.tries))
+        }
+        Node::If(c, x, y) => {
+            let x2 = match sync(a, x, cx, in_loop, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let y2 = if y == 0 {
+                0
+            } else {
+                match sync(a, y, cx, in_loop, in_switch, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                }
+            };
+            Ok(add(a, Node::If(c, x2, y2)))
+        }
+        Node::Block(ls, ln) => {
+            let xs = list_of(a, ls, ln);
+            let ys = match sync_list(a, xs.as_slice(), cx, in_loop, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(block(a, ys.as_slice()))
+        }
+        Node::While(c, b) => {
+            let b2 = match sync(a, b, cx, true, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::While(c, b2)))
+        }
+        Node::DoWhile(b, c) => {
+            let b2 = match sync(a, b, cx, true, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::DoWhile(b2, c)))
+        }
+        Node::For(i, t, u, b) => {
+            let b2 = match sync(a, b, cx, true, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::For(i, t, u, b2)))
+        }
+        Node::ForOf(k, x, it, b) => {
+            let b2 = match sync(a, b, cx, true, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            Ok(add(a, Node::ForOf(k, x, it, b2)))
+        }
+        Node::Switch(e, cs, cn, ss, sn) => {
+            let xs = list_of(a, ss, sn);
+            let ys = match sync_list(a, xs.as_slice(), cx, in_loop, true, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let l = add_list(a, ys.as_slice());
+            Ok(add(a, Node::Switch(e, cs, cn, l.0, l.1)))
+        }
+        Node::Try(b, p, h, f) => {
+            let b2 = match sync(a, b, cx, in_loop, in_switch, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let h2 = if h == 0 {
+                0
+            } else {
+                match sync(a, h, cx, in_loop, in_switch, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                }
+            };
+            let f2 = if f == 0 {
+                0
+            } else {
+                match sync(a, f, cx, in_loop, in_switch, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                }
+            };
+            Ok(add(a, Node::Try(b2, p, h2, f2)))
+        }
+        _ => Ok(s),
+    }
+}
+
+fn sync_list(a: &mut Arena, xs: &[usize], cx: &Cx, in_loop: bool, in_switch: bool, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    for &x in xs {
+        match sync(a, x, cx, in_loop, in_switch, d - 1) {
+            Ok(y) => out.push(y),
+            Err(w) => return Err(w),
+        }
+    }
+    Ok(out)
+}
+
+/// `return` of the step that goes on with function `target` (at try depth `at`) from try
+/// depth `now`: `[3, target]`, wrapped in `[4, …]` once per try statement left.
+fn jump(a: &mut Arena, target: usize, at: usize, now: usize) -> usize {
+    let mut st = go_on(a, target);
+    for _k in at..now {
+        st = step(a, 4, st);
+    }
+    ret(a, st)
+}
+
+/// Whether s is a function declaration (hoisted: it goes first in its region).
+fn is_fundecl(a: &Arena, s: usize) -> bool {
+    match node_at(a, s) {
+        Node::FunDecl(_) => true,
+        _ => false,
+    }
+}
+
+/// The statements of a region: `items` (those marked raw are the transform's own and are kept
+/// as they are), then `return tail`. Function declarations go first.
+fn region(a: &mut Arena, items: &[(usize, bool)], tail: usize, cx: &Cx, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let mut list: Vec<(usize, bool)> = Vec::new();
+    for &it in items {
+        if !it.1 && is_fundecl(a, it.0) {
+            list.push(it);
+        }
+    }
+    for &item in items {
+        if item.1 || !is_fundecl(a, item.0) {
+            list.push(item);
+        }
+    }
+    seq(a, list.as_slice(), tail, cx, d - 1)
+}
+
+/// The statements of a region (see `region`), in order.
+fn seq(a: &mut Arena, items: &[(usize, bool)], tail: usize, cx: &Cx, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    for &item in items {
+        i = i.saturating_add(1);
+        let s = item.0;
+        if item.1 {
+            out.push(s);
+            continue;
+        }
+        let is_susp = match as_suspension(a, s) {
+            Some(_) => true,
+            None => false,
+        };
+        if !is_susp && !marked(a, s) {
+            match sync(a, s, cx, false, false, d - 1) {
+                Ok(y) => out.push(y),
+                Err(w) => return Err(w),
+            }
+            continue;
+        }
+        let rest = items_from(items, i);
+        let more = match split(a, s, rest.as_slice(), tail, cx, d - 1) {
+            Ok(v) => v,
+            Err(w) => return Err(w),
+        };
+        out.extend_from_slice(more.as_slice());
+        return Ok(out);
+    }
+    let r = ret(a, tail);
+    out.push(r);
+    Ok(out)
+}
+
+/// The items from index k on.
+fn items_from(items: &[(usize, bool)], k: usize) -> Vec<(usize, bool)> {
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    if k <= items.len() {
+        out.extend_from_slice(&items[k..]);
+    }
+    out
+}
+
+/// The items `pre` (not raw), then `rest`.
+fn then_items(pre: &[usize], last: usize, rest: &[(usize, bool)]) -> Vec<(usize, bool)> {
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    for &x in pre {
+        out.push((x, false));
+    }
+    if last != 0 {
+        out.push((last, false));
+    }
+    out.extend_from_slice(rest);
+    out
+}
+
+/// `const K = () => { region of rest };`, and K.
+fn cont_fn(a: &mut Arena, rest: &[(usize, bool)], tail: usize, cx: &Cx, d: usize) -> Result<(usize, usize), usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let body = match seq(a, rest, tail, cx, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let k = fresh(a);
+    let f = arrow(a, &[], body.as_slice());
+    Ok((declare(a, KW_CONST, k, f), k))
+}
+
+/// What goes on after a statement followed by `rest`: the tail itself if rest is empty,
+/// otherwise `[3, K]` with K's declaration pushed to `out`.
+fn after(a: &mut Arena, rest: &[(usize, bool)], tail: usize, cx: &Cx, out: &mut Vec<usize>, d: usize) -> Result<usize, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    if rest.len() == 0 {
+        return Ok(tail);
+    }
+    let (decl, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    out.push(decl);
+    Ok(go_on(a, k))
+}
+
+/// The statements of a block node as items.
+fn block_items(a: &Arena, b: usize) -> Vec<(usize, bool)> {
+    let mut out: Vec<(usize, bool)> = Vec::new();
+    match node_at(a, b) {
+        Node::Block(s, n) => {
+            let xs = list_of(a, s, n);
+            for &x in xs.as_slice() {
+                out.push((x, false));
+            }
+        }
+        Node::Nothing => {}
+        _ => out.push((b, false)),
+    }
+    out
+}
+
+/// `if (!(c)) return [3, k];` (c already without markers).
+fn exit_unless(a: &mut Arena, c: usize, k: usize) -> usize {
+    let nc = add(a, Node::Unary(P_NOT, c));
+    let g = go_on(a, k);
+    let r = ret(a, g);
+    add(a, Node::If(nc, r, 0))
+}
+
+/// Statement s, which contains a marker (or is a suspension), followed by `rest`: statements
+/// that end in a return.
+fn split(a: &mut Arena, s: usize, rest: &[(usize, bool)], tail: usize, cx: &Cx, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    match as_suspension(a, s) {
+        Some((t, e, star)) => {
+            // return [0, e, (m, v) => { if (m === 1) throw v; if (m === 2) return [1, v]; t = v; … }]
+            // (for `yield* e`: [5, e, …], the driver delegating to e's iterator first)
+            let inner = match seq(a, rest, tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let m = hidden(&mut a.atoms, b"m");
+            let v = hidden(&mut a.atoms, b"v");
+            let mut body: Vec<usize> = Vec::new();
+            let m1 = ident(a, m);
+            let one = num(a, 1);
+            let t1 = add(a, Node::Bin(P_SEQ, m1, one));
+            let v1 = ident(a, v);
+            let th = add(a, Node::Throw(v1));
+            let i1 = add(a, Node::If(t1, th, 0));
+            body.push(i1);
+            let m2 = ident(a, m);
+            let two = num(a, 2);
+            let t2 = add(a, Node::Bin(P_SEQ, m2, two));
+            let v2 = ident(a, v);
+            let st = step(a, 1, v2);
+            let r2 = ret(a, st);
+            let i2 = add(a, Node::If(t2, r2, 0));
+            body.push(i2);
+            let v3 = ident(a, v);
+            let set = set_to(a, t, v3);
+            body.push(set);
+            body.extend_from_slice(inner.as_slice());
+            let k = arrow(a, &[m, v], body.as_slice());
+            let zero = num(a, if star { 5 } else { 0 });
+            let sv = arr(a, &[zero, e, k]);
+            let r = ret(a, sv);
+            let mut out: Vec<usize> = Vec::new();
+            out.push(r);
+            return Ok(out);
+        }
+        None => {}
+    }
+    let mut pre: Vec<usize> = Vec::new();
+    match node_at(a, s) {
+        Node::Expr(e) => {
+            let e2 = match anf(a, e, &mut pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let last = match node_at(a, e2) {
+                Node::Ident(_) => 0,
+                _ => expr_stmt(a, e2),
+            };
+            let items = then_items(pre.as_slice(), last, rest);
+            seq(a, items.as_slice(), tail, cx, d - 1)
+        }
+        Node::Return(e) => {
+            let e2 = match anf(a, e, &mut pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let last = ret(a, e2);
+            let items = then_items(pre.as_slice(), last, rest);
+            seq(a, items.as_slice(), tail, cx, d - 1)
+        }
+        Node::Throw(e) => {
+            let e2 = match anf(a, e, &mut pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let last = add(a, Node::Throw(e2));
+            let items = then_items(pre.as_slice(), last, rest);
+            seq(a, items.as_slice(), tail, cx, d - 1)
+        }
+        Node::Decl(kind, ls, ln) => {
+            // One declaration per declarator, each initializer flattened in turn.
+            let xs = list_of(a, ls, ln);
+            for &x in xs.as_slice() {
+                match node_at(a, x) {
+                    Node::Declarator(name, init) => {
+                        let init2 = match anf_or(a, init, &mut pre, d - 1) {
+                            Ok(v) => v,
+                            Err(w) => return Err(w),
+                        };
+                        let dc = declare(a, kind, name, init2);
+                        pre.push(dc);
+                    }
+                    _ => return Err(E_UNSUPPORTED),
+                }
+            }
+            let items = then_items(pre.as_slice(), 0, rest);
+            seq(a, items.as_slice(), tail, cx, d - 1)
+        }
+        Node::If(c, x, y) => {
+            if marked(a, c) {
+                let c2 = match anf(a, c, &mut pre, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                let last = add(a, Node::If(c2, x, y));
+                let items = then_items(pre.as_slice(), last, rest);
+                return seq(a, items.as_slice(), tail, cx, d - 1);
+            }
+            let mut out: Vec<usize> = Vec::new();
+            let tail2 = match after(a, rest, tail, cx, &mut out, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let xi = block_items(a, x);
+            let xs = match region(a, xi.as_slice(), tail2, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let bx = block(a, xs.as_slice());
+            let by = if y == 0 {
+                ret(a, tail2)
+            } else {
+                let yi = block_items(a, y);
+                let ys = match region(a, yi.as_slice(), tail2, cx, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                block(a, ys.as_slice())
+            };
+            let i = add(a, Node::If(c, bx, by));
+            out.push(i);
+            Ok(out)
+        }
+        Node::Block(_, _) => {
+            let mut out: Vec<usize> = Vec::new();
+            let tail2 = match after(a, rest, tail, cx, &mut out, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let bi = block_items(a, s);
+            let bs = match region(a, bi.as_slice(), tail2, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let b = block(a, bs.as_slice());
+            out.push(b);
+            Ok(out)
+        }
+        Node::While(c, b) => {
+            // const K = () => {rest}; const L = () => { if (!c) return [3, K]; body; return [3, L] }; return [3, L];
+            let mut out: Vec<usize> = Vec::new();
+            let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            out.push(kd);
+            let l = fresh(a);
+            let cx2 = cx_with_loop(cx, k, l);
+            let c2 = match anf_or(a, c, &mut pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let mut items = then_items(pre.as_slice(), 0, &[]);
+            let ex = exit_unless(a, c2, k);
+            items.push((ex, true));
+            let bi = block_items(a, b);
+            items.extend_from_slice(bi.as_slice());
+            let lt = go_on(a, l);
+            let lb = match region(a, items.as_slice(), lt, &cx2, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let lf = arrow(a, &[], lb.as_slice());
+            let ld = declare(a, KW_CONST, l, lf);
+            out.push(ld);
+            let g = go_on(a, l);
+            let r = ret(a, g);
+            out.push(r);
+            Ok(out)
+        }
+        Node::DoWhile(b, c) => {
+            // const L = () => { body; return [3, C] }; const C = () => { if (c) return [3, L]; return [3, K] };
+            let mut out: Vec<usize> = Vec::new();
+            let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            out.push(kd);
+            let l = fresh(a);
+            let cn = fresh(a);
+            let cx2 = cx_with_loop(cx, k, cn);
+            let bi = block_items(a, b);
+            let ct = go_on(a, cn);
+            let lb = match region(a, bi.as_slice(), ct, &cx2, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let lf = arrow(a, &[], lb.as_slice());
+            let ld = declare(a, KW_CONST, l, lf);
+            out.push(ld);
+            let c2 = match anf_or(a, c, &mut pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let mut items = then_items(pre.as_slice(), 0, &[]);
+            let g = go_on(a, l);
+            let r = ret(a, g);
+            let i = add(a, Node::If(c2, r, 0));
+            items.push((i, true));
+            let kt = go_on(a, k);
+            let cb = match seq(a, items.as_slice(), kt, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let cf = arrow(a, &[], cb.as_slice());
+            let cd = declare(a, KW_CONST, cn, cf);
+            out.push(cd);
+            let g2 = go_on(a, l);
+            let r2 = ret(a, g2);
+            out.push(r2);
+            Ok(out)
+        }
+        Node::For(init, test, upd, b) => {
+            // { init; const L = () => { if (!test) return [3, K]; body; return [3, U] };
+            //   const U = () => { upd; return [3, L] }; return [3, L]; }
+            let mut out: Vec<usize> = Vec::new();
+            let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            out.push(kd);
+            let l = fresh(a);
+            let u = fresh(a);
+            let cx2 = cx_with_loop(cx, k, u);
+            let mut litems: Vec<(usize, bool)> = Vec::new();
+            if test != 0 {
+                let mut tp: Vec<usize> = Vec::new();
+                let t2 = match anf_or(a, test, &mut tp, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                for &x in tp.as_slice() {
+                    litems.push((x, false));
+                }
+                let ex = exit_unless(a, t2, k);
+                litems.push((ex, true));
+            }
+            let bi = block_items(a, b);
+            litems.extend_from_slice(bi.as_slice());
+            let ut = go_on(a, u);
+            let lb = match region(a, litems.as_slice(), ut, &cx2, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let lf = arrow(a, &[], lb.as_slice());
+            let ld = declare(a, KW_CONST, l, lf);
+            let mut uitems: Vec<(usize, bool)> = Vec::new();
+            if upd != 0 {
+                let us = expr_stmt(a, upd);
+                uitems.push((us, false));
+            }
+            let lt = go_on(a, l);
+            let ub = match seq(a, uitems.as_slice(), lt, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let uf = arrow(a, &[], ub.as_slice());
+            let udecl = declare(a, KW_CONST, u, uf);
+            let mut bitems: Vec<(usize, bool)> = Vec::new();
+            if init != 0 {
+                bitems.push((init, false));
+            }
+            bitems.push((ld, true));
+            bitems.push((udecl, true));
+            let g = go_on(a, l);
+            let r = ret(a, g);
+            bitems.push((r, true));
+            let bs = match seq(a, bitems.as_slice(), tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let blk = block(a, bs.as_slice());
+            out.push(blk);
+            Ok(out)
+        }
+        Node::ForOf(kind, name, it, b) => {
+            // { const I = @iter(it); const L = () => { const R = I.next(); if (R.done) return [3, K];
+            //   kind name = R.value; body; return [3, L] }; return [3, L]; }
+            let mut out: Vec<usize> = Vec::new();
+            let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            out.push(kd);
+            let l = fresh(a);
+            let iv = fresh(a);
+            let rv = fresh(a);
+            let cx2 = cx_with_loop(cx, k, l);
+            let next_w = word(a, b"next");
+            let done_w = word(a, b"done");
+            let value_w = word(a, b"value");
+            let i1 = ident(a, iv);
+            let nx = add(a, Node::Member(i1, next_w));
+            let nc = call(a, nx, &[]);
+            let rd = declare(a, KW_CONST, rv, nc);
+            let r1 = ident(a, rv);
+            let dn = add(a, Node::Member(r1, done_w));
+            let g = go_on(a, k);
+            let gr = ret(a, g);
+            let ifd = add(a, Node::If(dn, gr, 0));
+            let r2 = ident(a, rv);
+            let val = add(a, Node::Member(r2, value_w));
+            let bind = if kind == KW_LET || kind == KW_CONST {
+                declare(a, kind, name, val)
+            } else {
+                set_to(a, name, val)
+            };
+            let mut litems: Vec<(usize, bool)> = Vec::new();
+            litems.push((rd, true));
+            litems.push((ifd, true));
+            litems.push((bind, true));
+            let bi = block_items(a, b);
+            litems.extend_from_slice(bi.as_slice());
+            let lt = go_on(a, l);
+            let lb = match region(a, litems.as_slice(), lt, &cx2, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let lf = arrow(a, &[], lb.as_slice());
+            let ld = declare(a, KW_CONST, l, lf);
+            let itc = call_hidden(a, b"iter", &[it]);
+            let idecl = declare(a, KW_CONST, iv, itc);
+            let mut bitems: Vec<(usize, bool)> = Vec::new();
+            bitems.push((idecl, false));
+            bitems.push((ld, true));
+            let g2 = go_on(a, l);
+            let r = ret(a, g2);
+            bitems.push((r, true));
+            let bs = match seq(a, bitems.as_slice(), tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let blk = block(a, bs.as_slice());
+            out.push(blk);
+            Ok(out)
+        }
+        Node::Try(b, prm, h, f) => {
+            // return @try(() => {b; return [2]}, (prm) => {h; return [2]}, () => {f; return [2]}, K);
+            let mut out: Vec<usize> = Vec::new();
+            let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            out.push(kd);
+            let cx2 = cx_in_try(cx);
+            let two = num(a, 2);
+            let end = arr(a, &[two]);
+            let bi = block_items(a, b);
+            let bs = match region(a, bi.as_slice(), end, &cx2, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let bf = arrow(a, &[], bs.as_slice());
+            let hf = if h == 0 {
+                undef(a)
+            } else {
+                let hi = block_items(a, h);
+                let hs = match region(a, hi.as_slice(), end, &cx2, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                if prm == 0 { arrow(a, &[], hs.as_slice()) } else { arrow(a, &[prm], hs.as_slice()) }
+            };
+            let ff = if f == 0 {
+                undef(a)
+            } else {
+                let fi = block_items(a, f);
+                let fs = match region(a, fi.as_slice(), end, &cx2, d - 1) {
+                    Ok(v) => v,
+                    Err(w) => return Err(w),
+                };
+                arrow(a, &[], fs.as_slice())
+            };
+            let kf = ident(a, k);
+            let c = call_hidden(a, b"try", &[bf, hf, ff, kf]);
+            let r = ret(a, c);
+            out.push(r);
+            Ok(out)
+        }
+        Node::Switch(e, cs, cn, ss, sn) => {
+            let m = marks(a);
+            if list_has(a, m, cs, cn, CPS_DEPTH) || list_has(a, m, ss, sn, CPS_DEPTH) {
+                return Err(E_UNSUPPORTED);
+            }
+            let e2 = match anf(a, e, &mut pre, d - 1) {
+                Ok(v) => v,
+                Err(w) => return Err(w),
+            };
+            let last = add(a, Node::Switch(e2, cs, cn, ss, sn));
+            let items = then_items(pre.as_slice(), last, rest);
+            seq(a, items.as_slice(), tail, cx, d - 1)
+        }
+        _ => Err(E_UNSUPPORTED),
+    }
+}
+
+/// The body (list (s, n)) of an async function (`kind` 1) or a generator (2) made a region
+/// passed to the prelude's driver: `return @async(() => { … })` (`@gen` for a generator).
+pub fn transform(a: &mut Arena, s: usize, n: usize, kind: usize) -> Result<(usize, usize), usize> {
+    let xs = list_of(a, s, n);
+    let mut items: Vec<(usize, bool)> = Vec::new();
+    for &x in xs.as_slice() {
+        items.push((x, false));
+    }
+    let cx = Cx { loops: Vec::new(), tries: 0 };
+    let u = undef(a);
+    let tail = step(a, 1, u);
+    let body = match region(a, items.as_slice(), tail, &cx, CPS_DEPTH) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let f = arrow(a, &[], body.as_slice());
+    let driver: &[u8] = if kind == 2 { b"gen" } else { b"async" };
+    let c = call_hidden(a, driver, &[f]);
+    let r = ret(a, c);
+    Ok(add_list(a, &[r]))
+}

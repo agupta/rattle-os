@@ -227,13 +227,86 @@ function @fr(r, then) {
   return s;
 }
 
-// The iterator `for … of` uses inside an async function or generator: an array's elements read
-// afresh each round, a string's bytes, or the object's own iterator.
+// `Symbol.iterator`: a hidden string key (there are no symbols).
+var Symbol = {iterator: "@iterator", asyncIterator: "@asyncIterator"};
+
+// The iterator of v (GetIterator): an array's elements read afresh each round, a string's
+// characters, or what v[Symbol.iterator]() gives.
 function @iter(v) {
+  if (v !== null && v !== undefined && typeof v["@iterator"] === "function") {
+    const it = v["@iterator"]();
+    if (it === null || (typeof it !== "object" && typeof it !== "function")) throw new TypeError("Result of the Symbol.iterator method is not an object");
+    return it;
+  }
   if (Array.isArray(v) || typeof v === "string") {
     let i = 0;
     return {next: () => i < v.length ? {value: v[i++], done: false} : {value: undefined, done: true}};
   }
-  if (v !== null && v !== undefined && typeof v.next === "function") return v;
   throw new TypeError("object is not iterable");
 }
+
+// A generator object: the body runs a step at a time, on next(x) / throw(x) / return(x).
+function @gen(body) {
+  // 0 not started, 1 suspended, 2 running, 3 done
+  let state = 0, next = null, deleg = null;
+  const step = f => {
+    state = 2;
+    let s;
+    try { s = @run(f); } catch (e) { state = 3; throw e; }
+    if (s[0] === 0) { state = 1; next = s[2]; return {value: s[1], done: false}; }
+    if (s[0] === 5) {
+      let it;
+      try { it = @iter(s[1]); } catch (e) { const n = s[2]; return step(() => n(1, e)); }
+      deleg = {it, k: s[2]};
+      return dstep(0, undefined);
+    }
+    state = 3;
+    return {value: s[1], done: true};
+  };
+  // `yield* e`: next/throw/return passed on to e's iterator until it is done.
+  const dstep = (m, x) => {
+    const it = deleg.it, k = deleg.k;
+    let r;
+    state = 2;
+    try {
+      if (m === 0) r = it.next(x);
+      else if (m === 1) {
+        if (typeof it.throw !== "function") {
+          if (typeof it.return === "function") it.return();
+          throw new TypeError("The iterator does not provide a 'throw' method");
+        }
+        r = it.throw(x);
+      } else {
+        if (typeof it.return !== "function") { deleg = null; return step(() => k(2, x)); }
+        r = it.return(x);
+      }
+      if (r === null || typeof r !== "object") throw new TypeError("Iterator result " + r + " is not an object");
+    } catch (e) { deleg = null; return step(() => k(1, e)); }
+    if (r.done) { deleg = null; return step(() => k(m === 2 ? 2 : 0, r.value)); }
+    state = 1;
+    return r;
+  };
+  const resume = (m, x) => {
+    if (state === 2) throw new TypeError("Generator is already running");
+    if (state === 0) {
+      if (m === 0) return step(body);
+      state = 3;
+    }
+    if (state === 3) {
+      if (m === 1) throw x;
+      return {value: m === 2 ? x : undefined, done: true};
+    }
+    if (deleg !== null) return dstep(m, x);
+    const n = next;
+    return step(() => n(m, x));
+  };
+  const g = new @G();
+  g["@resume"] = resume;
+  return g;
+}
+class @G {
+  next(x) { return this["@resume"](0, x); }
+  throw(x) { return this["@resume"](1, x); }
+  return(x) { return this["@resume"](2, x); }
+}
+@G.prototype["@iterator"] = function () { return this; };
