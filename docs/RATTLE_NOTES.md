@@ -1145,3 +1145,25 @@ From `image` on the display:
   a "drop the last entry" step needs.
 - **Mutation checks are cheap with a script**: apply a list of (file, old, new) edits, run `tools/rbuild
   build //crate`, print the `-->` locations of the errors, `git checkout --` the files.
+
+## Wave 16: deskstore (the desktop's shell on the lazy journal)
+
+- **Reuse a function's contract by giving it a display that makes no call.** Rather than a copy of
+  `handle_line` with no screen (as `handle_line_shown` was), `Display` became an enum with a
+  `Window(Vec<u8>)` case that only collects bytes, and `fb_of (Some (Window _)) ≡ None`. Every clause
+  already stated with `fb_of display` then holds with `v ≡ None`, and the copies and their proofs
+  could be deleted. `mem::replace(display, None)` then a `match` on the taken value is the pattern
+  that type-checks for updating an enum behind `&mut Option<_>`.
+- **A restatement that adds a clause about the store after** (the in-memory shell's `state` / disk
+  clauses) can be one abbrev with a `P : State → State → Type 0` argument (`LazyRanThen`,
+  `LazyAfter` in `image/specs/Loop.antt`); the lemma that proves it from the base form takes `P` and
+  a function from `Ran …` to `P s s'` (`lazy-ran-then`), so each caller only supplies that function.
+- **A crate's `proofs/` are not visible to another crate.** `from Rattle.image.crate.proofs...` fails
+  in `//desktop`. If a dependent crate needs a composition lemma, put the composed function in the
+  crate that has the lemma (`files::save_current`) so the dependent's contract is proved by the
+  default tactic from the callee's identical clause.
+- **The fields a `known` has**: write `known.zzz` as the proof; the error lists "the fields that can
+  be named here" (`--only NAME` keeps it fast). A `&mut` argument's value after the call is
+  `args.x.new` at the end, `known.borrow-CALL.new` right after the call.
+- **`--only` filters goals, not files**: an error in any proof module still shows, so `--only` is a
+  quick check of all the proof files too.

@@ -88,11 +88,15 @@ pub enum Named {
     Rm(Vec<u8>),
 }
 
-/// The screen, if `/fb` and `/kbd` opened at boot: `/fb`'s descriptor and the terminal drawn on it.
+/// Where the shell's text is shown besides the console. `Fb`: the screen, if `/fb` and `/kbd` opened
+/// at boot: `/fb`'s descriptor and the terminal drawn on it. `Window` (wave 16, `host::Shell`): no
+/// screen, and every byte that would be painted on one is appended to the list instead, for a
+/// program that draws it in a window of its own; that makes no system call, so its descriptor is
+/// none (`specs.fb_of`) and every contract stated for the display holds as for no screen.
 #[derive(Drop)]
-pub struct Display {
-    fb: u32,
-    screen: Screen,
+pub enum Display {
+    Fb(u32, Screen),
+    Window(Vec<u8>),
 }
 
 /// Appends `bytes` with each LF made CR LF, for a serial terminal.
@@ -179,12 +183,20 @@ fn paint(display: &mut Option<Display>, bytes: &[u8])
     ensures io { specs.Paints (specs.fb_of display.old) io.old io.new }
     ensures kept { specs.Keeps display.old display.new }
 {
-    let shown = match display {
-        Some(d) => show(d.fb, &mut d.screen, bytes),
-        None => true,
-    };
-    if !shown {
-        let _gone = mem::replace(display, None);
+    let taken = mem::replace(display, None);
+    match taken {
+        Some(Display::Fb(fb, screen)) => {
+            let mut screen = screen;
+            if show(fb, &mut screen, bytes) {
+                let _none = mem::replace(display, Some(Display::Fb(fb, screen)));
+            }
+        }
+        Some(Display::Window(log)) => {
+            let mut log = log;
+            log.extend_from_bytes(bytes);
+            let _none = mem::replace(display, Some(Display::Window(log)));
+        }
+        None => {}
     }
 }
 
@@ -208,28 +220,6 @@ fn say(table: &Table, screen: &Cap, display: &mut Option<Display>, text: &[u8]) 
     }
     paint(display, out.as_slice());
     true
-}
-
-/// The whole disk, read from byte 0 until a read returns nothing.
-fn read_disk(right: &DiskIn, disk: u32) -> Option<Vec<u8>>
-    always io { ⊤ }
-{
-    let mut bytes = Vec::new();
-    let mut buffer = Vec::new();
-    buffer.resize(WINDOW, 0);
-    loop {
-        let count = match authority::read_disk(right, disk, buffer.as_mut_slice(), bytes.len()) {
-            Some(count) => count,
-            None => return None,
-        };
-        if count == 0 {
-            return Some(bytes);
-        }
-        if count > buffer.len() {
-            return None;
-        }
-        bytes.extend_from_slice(buffer.split_at(count).0);
-    }
 }
 
 /// The `len` bytes of the disk at `at`, looping over short reads; `None` if a read failed or the disk
@@ -1003,7 +993,8 @@ fn set_named(
 /// Saves `text` as `name` from the directory `dir`, as `files::save` does but in the shell's own
 /// loop: `put` the text; if that let the shell go on and the disk holds it (read back), bind the
 /// name to its hash and make that directory the root (`set_named`). The answer is as `set_named`'s
-/// (`specs.LazySaves`).
+/// (`specs.LazySaves`). `bound` (wave 16, for `host::Shell::save`): if the answer is true, `dir` is
+/// the directory saved (`files::save`'s clause about `dir`).
 fn save_named(
     table: &Table,
     screen: &Cap,
@@ -1011,16 +1002,17 @@ fn save_named(
     disk: u32,
     journal: &mut Lazy,
     display: &mut Option<Display>,
-    dir: Dir,
+    dir: &mut Dir,
     name: &[u8],
     text: &[u8],
 ) -> (Option<u8>, bool)
     requires apart { specs.Apart disk (specs.fb_of display.old) }
     ensures kept { specs.Keeps display.old display.new }
+    ensures bound { result.1 ≡ true → dir.new ≡ specs.saved_dir dir.old name.now text.now }
     always io { ⊤ }
     ensures io {
         specs.LazySaves disk (specs.fb_of display.old) (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old name.now text.now dir io.old io.new result.0 result.1 journal.new
+          journal.old name.now text.now dir.old io.old io.new result.0 result.1 journal.new
         × (journal.new.2 ≡ journal.old.2)
     }
 {
@@ -1032,11 +1024,10 @@ fn save_named(
     if !stored(table, disk_cap, disk, journal, &h, text) {
         return (None, false);
     }
-    let mut dir = dir;
     if !dir.bind(name, h) {
         return (None, false);
     }
-    set_named(table, screen, disk_cap, disk, journal, display, &dir)
+    set_named(table, screen, disk_cap, disk, journal, display, dir)
 }
 
 /// After a save or an `rm`: the status of a command that stopped the shell, if one did; otherwise
@@ -1100,11 +1091,11 @@ fn run_named(
             return report(table, screen, display, text);
         }
         Named::SaveAs(name, text) => {
-            let dir = match read_dir(table, disk_cap, disk, journal) {
+            let mut dir = match read_dir(table, disk_cap, disk, journal) {
                 Some(dir) => dir,
                 None => return report(table, screen, display, None),
             };
-            let done = save_named(table, screen, disk_cap, disk, journal, display, dir, name.as_slice(), text.as_slice());
+            let done = save_named(table, screen, disk_cap, disk, journal, display, &mut dir, name.as_slice(), text.as_slice());
             let good = line_of(b"saved ", name.as_slice());
             return finish(table, screen, display, done.0, done.1, good.as_slice(), b"error: the save failed\n");
         }
@@ -1306,7 +1297,7 @@ fn open_display() -> Option<(Display, File)>
     }
     let fb = answer as u32;
     match File::open("/kbd") {
-        Ok(kbd) => Some((Display { fb, screen: Screen::new(TEXT_COLS, TEXT_ROWS, FG, BG) }, kbd)),
+        Ok(kbd) => Some((Display::Fb(fb, Screen::new(TEXT_COLS, TEXT_ROWS, FG, BG)), kbd)),
         Err(_) => None,
     }
 }
@@ -1317,13 +1308,14 @@ fn apart(display: Option<Display>, disk: u32) -> Option<Display>
     ensures { specs.Apart disk (specs.fb_of result) }
 {
     match display {
-        Some(d) => {
-            if d.fb == disk {
+        Some(Display::Fb(fb, screen)) => {
+            if fb == disk {
                 None
             } else {
-                Some(d)
+                Some(Display::Fb(fb, screen))
             }
         }
+        Some(Display::Window(log)) => Some(Display::Window(log)),
         None => None,
     }
 }

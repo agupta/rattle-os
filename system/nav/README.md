@@ -56,6 +56,20 @@ impl Session {
 }
 ```
 
+**Waiting for a `store:` object (wave 16, additions).** A program whose store is on a disk another
+thread owns (`system/desktop`) uses `input_wait(input)` / `begin_wait(asked)` in place of `input` /
+`begin`: a `store:` address with a hash starts no load and sets `store_wait` (`StoreWait { asked,
+url, hash }`; `Outcome::fetch` is the hash to ask for), any other address loads as `begin` does with
+an empty store. When the object comes back, `store_arrived(hash, object)` shows it. Contracts
+(proved): `begin_wait`'s `waits`: a wait set is for the address asked, resolved against the page,
+of kind `Store`, with no load and the browser unchanged; `store_arrived`'s `arrived`: for the wait
+of that hash with the browser's pending load the one asked, the page shown is `fresh_in` of the
+browser at the URL with some bytes, history grows by the old page, not secure, no wait left, and
+either the object was given with `sha256 o ≡ hash` and the bytes are it, or the object given (if
+any) does not hash to `hash` (then the page is "Not in the store"). Tested in
+`store_loads_wait_for_their_object` (`src/tests.rt`). `input` and `begin` over a `&Store` are
+unchanged (`browse/web` uses them).
+
 - **`resolve(base, t)`**. The fragment of `t` (from `#`) is dropped: the browser does not scroll to
   fragments. A target with a scheme (a letter, then letters, digits, `+`, `-`, `.`, then `:`) is
   used as it is. Against an `http://` or `https://` base:

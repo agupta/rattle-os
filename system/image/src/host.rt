@@ -1,23 +1,29 @@
-//! The persistent shell for a program that shows it in a window of its own (`system/desktop`), not on
-//! `/fb`. The same journal, the same device permissions and the same order of system calls for each
-//! command as `main.rt`'s shell; the difference is where the screen's text goes. `main.rt` feeds it
-//! to a `term::Screen` that it writes to `/fb`; here each message printed in full on the console is
-//! also appended, as the console got it (`specs.crlf`), to a byte list the caller draws. So every
-//! command's calls are `specs.Ran` with no screen (`v ≡ None`): console writes, and the disk's.
+//! The persistent shell for a program that shows it in a window of its own (`system/desktop`,
+//! `system/edit`'s demo), not on `/fb`. Since wave 16 it is `main.rt`'s shell itself on the lazy
+//! journal (`Lazy`: the index in memory, objects read from the disk when a command needs them, the
+//! header-only scan at boot), so it boots on a disk larger than memory. Each command runs through
+//! `main.rt`'s own functions (`handle_line`, `run_command`, `run_named`, `set_named`, `save_named`,
+//! `fetch`, `read_dir`) with the display `Display::Window`: no screen, and every byte that would be
+//! painted on one is collected and appended to `shown`, the caller's (as the console got it,
+//! `specs.crlf`). A window display makes no system call (`specs.fb_of` is `None`), so every
+//! command's calls are `main.rt`'s with no screen: console writes, and the disk's.
 //!
-//! Additions only: the functions below call `main.rt`'s `say`, `persist`, `sync_if_writable` and
-//! `journal`, and their contracts are `main.rt`'s with `v ≡ None` (`proofs/Host.antt`).
+//! The contracts are `main.rt`'s (`specs.LazyHandled`, `specs.LazyRan`, ... with `v ≡ None`): the
+//! clauses of the in-memory shell before wave 16, word for word, for every store the index
+//! describes on the disk (`specs.ForAll`), and the disk after the calls holds the journal after.
 
 use crate::authority::{self, ConsoleIn};
-use crate::journal::Journal;
-use crate::{changes, message, persist, push_crlf, push_decimal, read_disk, repair_disk, say, sync_if_writable};
-use crate::{open_disk, Display, Step, Written, OLD_FORMAT};
+use crate::lazy::Lazy;
+use crate::{
+    disk_size, fetch, handle_line, old_format, open_disk, push_crlf, push_decimal, read_dir, repair_disk, run_command,
+    run_named, save_named, say, scan, set_named, sync_if_writable, Display, Named, OLD_FORMAT,
+};
 use cap::{Cap, Rights, Table};
 use chan::Sender;
-use shell::{encode_hash, parse, Command, Outcome};
+use names::Dir;
+use shell::{encode_hash, Command};
 use std::io::{self, StdinSession};
 use std::thread;
-use store::Store;
 
 ghost { from Rattle.shell.specs.Exec use next_state };
 ghost { from Rattle.std.specs.System.Io use Exchange };
@@ -40,129 +46,38 @@ fn say_shown(table: &Table, screen: &Cap, text: &[u8], shown: &mut Vec<u8>) -> b
     ok
 }
 
-/// `main.rt`'s `run_command`, with no screen, and with each message printed in full appended to
-/// `shown`. The same contract (`specs.Ran`, with `v ≡ None`).
-fn run_command_shown(
-    table: &Table,
-    screen: &Cap,
-    disk_cap: &Cap,
-    disk: u32,
-    journal: &mut Journal,
-    cmd: Command,
-    shown: &mut Vec<u8>,
-) -> Option<u8>
-    ensures fits { specs.Fits cmd }
-    always io { ⊤ }
-    ensures io {
-        specs.Ran disk None (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 cmd io.old io.new result journal.new.0 journal.new.1
-        × (journal.new.2 ≡ journal.old.2)
-    }
-{
-    if changes(&cmd) {
-        match authority::disk_out(table, disk_cap) {
-            Some(_) => {}
-            None => {
-                if !say_shown(table, screen, b"error: the disk is read-only here\n", shown) {
-                    return Some(2);
-                }
-                return None;
-            }
-        }
-    }
-    match journal.plan(&cmd) {
-        Step::Full => {
-            if !say_shown(table, screen, b"error: the disk is full; nothing changed\n", shown) {
-                return Some(2);
-            }
-            return None;
-        }
-        Step::Nothing => {
-            let mut out = Vec::new();
-            let outcome = journal.commit(cmd, Step::Nothing, &mut out);
-            if !say_shown(table, screen, out.as_slice(), shown) {
-                return Some(2);
-            }
-            match outcome {
-                Outcome::Exit => {
-                    if sync_if_writable(table, disk_cap, disk) {
-                        return Some(0);
-                    }
-                    return Some(3);
-                }
-                Outcome::Continue => return None,
-            }
-        }
-        Step::Write(at, tag, body) => {
-            let right = match authority::disk_out(table, disk_cap) {
-                Some(right) => right,
-                None => {
-                    if !say_shown(table, screen, b"error: the disk write failed; nothing changed\n", shown) {
-                        return Some(2);
-                    }
-                    return None;
-                }
-            };
-            let after = match at.checked_add(1) {
-                Some(after) => after,
-                None => return Some(3),
-            };
-            match persist(&right, disk, at, after, tag, body.as_slice()) {
-                Written::Done => {}
-                Written::BodyFailed => {
-                    if !say_shown(table, screen, b"error: the disk write failed; nothing changed\n", shown) {
-                        return Some(2);
-                    }
-                    return None;
-                }
-                Written::CommitFailed => {
-                    let _ = say_shown(table, screen, b"fatal: the disk write failed\n", shown);
-                    return Some(3);
-                }
-            }
-            let mut out = Vec::new();
-            let outcome = journal.commit(cmd, Step::Write(at, tag, body), &mut out);
-            if !say_shown(table, screen, out.as_slice(), shown) {
-                return Some(2);
-            }
-            match outcome {
-                Outcome::Exit => {
-                    if sync_if_writable(table, disk_cap, disk) {
-                        return Some(0);
-                    }
-                    return Some(3);
-                }
-                Outcome::Continue => return None,
-            }
-        }
+/// Appends what a window display collected to `shown`.
+fn collect(display: Option<Display>, shown: &mut Vec<u8>) {
+    match display {
+        Some(Display::Window(log)) => shown.extend_from_bytes(log.as_slice()),
+        Some(Display::Fb(_, _)) => {}
+        None => {}
     }
 }
 
-/// `main.rt`'s `handle_line`, with no screen (`specs.Handled`, with `v ≡ None`).
-fn handle_line_shown(
-    table: &Table,
-    screen: &Cap,
-    disk_cap: &Cap,
-    disk: u32,
-    journal: &mut Journal,
-    line: &[u8],
-    shown: &mut Vec<u8>,
-) -> Option<u8>
+/// The bytes of the file `name` of the root directory, read from the disk: `Some(Some(bytes))`, or
+/// `Some(None)` if there is no such file, or `None` if a read failed. `io`: reads only, and with
+/// every read right, `specs.open_file` of the store the index describes.
+fn file_bytes(table: &Table, disk_cap: &Cap, disk: u32, journal: &Lazy, name: &[u8]) -> Option<Option<Vec<u8>>>
     always io { ⊤ }
     ensures io {
-        specs.Handled disk None (specs.permits table.now disk_cap.now specs.WRITE specs.DISK)
-          journal.old.0 journal.old.1 journal.old.2 io.old io.new result journal.new.0 journal.new.1
-        × (journal.new.2 ≡ journal.old.2)
+        specs.Reads disk io.old io.new
+        × ((d : List ℕ) (s : specs.State) → specs.Holds d journal.now s → specs.ReadsOk disk d io.old io.new
+          → (result ≡ None) ⊎ (result ≡ Some (specs.open_file s name.now)))
     }
 {
-    match parse(line) {
-        Ok(cmd) => run_command_shown(table, screen, disk_cap, disk, journal, cmd, shown),
-        Err(error) => {
-            if !say_shown(table, screen, message(error), shown) {
-                return Some(2);
-            }
-            None
-        }
+    let dir = match read_dir(table, disk_cap, disk, journal) {
+        Some(dir) => dir,
+        None => return None,
+    };
+    let hash = match dir.lookup(name) {
+        Some(hash) => hash,
+        None => return Some(None),
+    };
+    match fetch(table, disk_cap, disk, journal, &hash) {
+        Some(Some(bytes)) => Some(Some(bytes)),
+        Some(None) => Some(None),
+        None => None,
     }
 }
 
@@ -176,20 +91,20 @@ pub struct Shell {
     screen: Cap,
     shell_disk: Cap,
     disk: u32,
-    journal: Journal,
+    journal: Lazy,
 }
 
 /// The banner, as `main.rt`'s: how many objects the store has, and its root.
-fn banner_text(journal: &Journal, read_only: bool) -> Vec<u8> {
+fn banner_text(journal: &Lazy, read_only: bool) -> Vec<u8> {
     let mut text = Vec::new();
     for &b in b"rattle image: " {
         text.push(b);
     }
-    push_decimal(&mut text, journal.store().len());
+    push_decimal(&mut text, journal.index().len());
     for &b in b" objects, root " {
         text.push(b);
     }
-    match journal.store().root() {
+    match journal.index().root() {
         Some(hash) => {
             let digits = encode_hash(&hash);
             for &b in digits.as_slice() {
@@ -231,9 +146,11 @@ fn release(table: &mut Table, a: Cap, b: Cap, c: Option<Cap>, d: Option<Cap>, e:
 
 impl Shell {
     /// Boots the shell as `main.rt`'s `run` does, but with no screen: mints the capabilities (the disk
-    /// read-only if `read_only`), opens the disk at `path`, reads it, recovers the journal, writes
-    /// the 0 at the log's end if it is missing, and prints the banner (also to `shown`). On failure,
-    /// the exit status `run` would give.
+    /// read-only if `read_only`), opens the disk at `path`, finds its size, scans the log's record
+    /// headers into the index (`scan`: no object is read but the last record's), refuses a log of
+    /// format 1, writes the 0 at the log's end if it is missing, and prints the banner (also to
+    /// `shown`). On failure, the exit status `run` would give. Nothing of the disk is kept in memory
+    /// but the index.
     pub fn boot(path: &[u8], read_only: bool, shown: &mut Vec<u8>) -> Result<Shell, u8>
         always io { ⊤ }
     {
@@ -263,20 +180,35 @@ impl Shell {
                 return Err(1);
             }
         };
-        let contents = match authority::disk_in(&table, &root_disk) {
-            Some(right) => read_disk(&right, disk),
-            None => None,
-        };
-        let bytes = match contents {
-            Some(bytes) => bytes,
+        let size = match disk_size(disk) {
+            Some(size) => size,
             None => {
                 let _ = say_shown(&table, &screen, b"fatal: cannot read the disk\n", shown);
                 release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
                 return Err(1);
             }
         };
-        let (journal, repair) = Journal::boot(bytes.as_slice());
-        if repair && journal.end() < bytes.len() && bytes[journal.end()] == 1 {
+        let scanned = match authority::disk_in(&table, &root_disk) {
+            Some(right) => scan(&right, disk, size),
+            None => None,
+        };
+        let (index, end, repair) = match scanned {
+            Some(found) => found,
+            None => {
+                let _ = say_shown(&table, &screen, b"fatal: cannot read the disk\n", shown);
+                release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+                return Err(1);
+            }
+        };
+        let journal = match Lazy::new(index, end, size) {
+            Some(journal) => journal,
+            None => {
+                let _ = say_shown(&table, &screen, b"fatal: cannot read the disk\n", shown);
+                release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
+                return Err(1);
+            }
+        };
+        if repair && old_format(&table, &root_disk, disk, journal.end()) {
             let _ = say_shown(&table, &screen, OLD_FORMAT, shown);
             release(&mut table, console, root_disk, Some(keyboard), Some(screen), Some(shell_disk));
             return Err(1);
@@ -302,55 +234,184 @@ impl Shell {
 
     /// Runs one finished line as `main.rt`'s `handle_line` does, with no screen; each message
     /// printed in full is appended to `shown`. `Some(status)`: the shell would end (`halt`, a failed
-    /// print, a failed commit). Its contract (`specs.Handled`) says every system call it makes.
+    /// print, a failed commit). Its contract says every system call it makes: `specs.Handled` (the
+    /// clause of the in-memory shell, word for word) for every store the index describes on the
+    /// disk, and the disk after the calls holds the journal after (`specs.LazyHandled`).
     pub fn line(&mut self, line: &[u8], shown: &mut Vec<u8>) -> Option<u8>
         always io { ⊤ }
         ensures io {
-            specs.Handled self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
-              self.old.journal.0 self.old.journal.1 self.old.journal.2 io.old io.new result
-              self.new.journal.0 self.new.journal.1
+            specs.LazyHandled self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
+              self.old.journal io.old io.new result self.new.journal
             × (self.new.journal.2 ≡ self.old.journal.2) × (self.new.disk ≡ self.old.disk)
             × (self.new.table ≡ self.old.table) × (self.new.shell_disk ≡ self.old.shell_disk)
         }
     {
-        handle_line_shown(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, line, shown)
+        let mut display = Some(Display::Window(Vec::new()));
+        let result = handle_line(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, &mut display, line);
+        collect(display, shown);
+        result
     }
 
-    /// Runs one command that the caller built (not parsed from a line), as `line` runs a parsed one:
-    /// for a program that stores bytes no line could hold (`system/edit`'s demo stores a file, a
-    /// directory and a new root this way). `io` is `line`'s contract for that command (`specs.Ran`),
-    /// and: from any disk that holds the journal, the calls lead to one that holds the store after
-    /// (or, after a failed commit, status 3, to one that holds the command's next state), of the same
-    /// length (wave 11), so that the clauses of commands run one after another chain.
-    /// `state`: the store is as before or the command's next state.
+    /// Runs one command that the caller built (not parsed from a line), as `line` runs a parsed one.
+    /// `io` is `specs.LazyRanThen`: for every store `s` the index describes on the disk, `specs.Ran`
+    /// for that command (as `line`'s), the disk after holds the journal after with the store after
+    /// `s'` (unless status 3), and the two clauses of the in-memory shell, word for word: from any
+    /// disk that holds the journal, the calls lead to one that holds `s'` (or, after a failed commit,
+    /// status 3, to one that holds the command's next state), of the same length; and `s'` is `s` or
+    /// the command's next state (before wave 16 the clause `state`, which can't name the stores now
+    /// that they are on the disk).
     pub fn command(&mut self, cmd: Command, shown: &mut Vec<u8>) -> Option<u8>
         always io { ⊤ }
         ensures io {
-            specs.Ran self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
-              self.old.journal.0 self.old.journal.1 self.old.journal.2 cmd io.old io.new result
-              self.new.journal.0 self.new.journal.1
+            specs.LazyRanThen self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
+              self.old.journal cmd io.old io.new result self.new.journal
+              (λ s s'.
+                ((d : List ℕ) → length d ≡ self.old.journal.2 → specs.OnDisk d s self.old.journal.1
+                 → (d2 : List ℕ) × (calls : List Exchange) × (io.old ++ calls ≡ io.new)
+                   × (specs.disk_after self.old.disk d calls ≡ d2)
+                   × (specs.OnDisk d2 s' self.new.journal.1
+                      ⊎ ((result ≡ Some 3)
+                         × specs.OnDisk d2 (next_state s cmd) (self.old.journal.1 + length (specs.appended s cmd))))
+                   × (length d2 ≡ length d))
+                × ((s' ≡ s) ⊎ (s' ≡ next_state s cmd)))
             × (self.new.journal.2 ≡ self.old.journal.2) × (self.new.disk ≡ self.old.disk)
             × (self.new.table ≡ self.old.table) × (self.new.shell_disk ≡ self.old.shell_disk)
-            × ((d : List ℕ) → length d ≡ self.old.journal.2 → specs.OnDisk d self.old.journal.0 self.old.journal.1
-               → (d2 : List ℕ) × (calls : List Exchange) × (io.old ++ calls ≡ io.new)
-                 × (specs.disk_after self.old.disk d calls ≡ d2)
-                 × (specs.OnDisk d2 self.new.journal.0 self.new.journal.1
-                    ⊎ ((result ≡ Some 3)
-                       × specs.OnDisk d2 (next_state self.old.journal.0 cmd)
-                           (self.old.journal.1 + length (specs.appended self.old.journal.0 cmd))))
-                 × (length d2 ≡ length d))
-        }
-        ensures state {
-            (self.new.journal.0 ≡ self.old.journal.0) ⊎ (self.new.journal.0 ≡ next_state self.old.journal.0 cmd)
         }
         ensures fits { specs.Fits cmd }
     {
-        run_command_shown(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, cmd, shown)
+        let mut display = Some(Display::Window(Vec::new()));
+        let result = run_command(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, &mut display, cmd);
+        collect(display, shown);
+        result
+    }
+
+    /// Runs a command over names (`ls`, `cat NAME`, `save NAME TEXT`, `rm NAME`) as `main.rt`'s loop
+    /// does (`run_named`, `specs.LazyDid`): the root directory and the files are read from the disk.
+    pub fn named(&mut self, cmd: Named, shown: &mut Vec<u8>) -> Option<u8>
+        always io { ⊤ }
+        ensures io {
+            specs.LazyDid self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
+              self.old.journal cmd io.old io.new result self.new.journal
+            × (self.new.journal.2 ≡ self.old.journal.2) × (self.new.disk ≡ self.old.disk)
+            × (self.new.table ≡ self.old.table) × (self.new.shell_disk ≡ self.old.shell_disk)
+        }
+    {
+        let mut display = Some(Display::Window(Vec::new()));
+        let result = run_named(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, &mut display, cmd);
+        collect(display, shown);
+        result
+    }
+
+    /// Makes `dir` the root directory (`main.rt`'s `set_named`, `specs.LazySets`): `put` its encoding,
+    /// read it back, `set-root` to its hash. The status of a command that stopped the shell, if one
+    /// did, and whether the root is now the directory's hash.
+    pub fn set_dir(&mut self, dir: &Dir, shown: &mut Vec<u8>) -> (Option<u8>, bool)
+        always io { ⊤ }
+        ensures io {
+            specs.LazySets self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
+              self.old.journal dir.now io.old io.new result.0 result.1 self.new.journal
+            × (self.new.journal.2 ≡ self.old.journal.2) × (self.new.disk ≡ self.old.disk)
+            × (self.new.table ≡ self.old.table) × (self.new.shell_disk ≡ self.old.shell_disk)
+        }
+    {
+        let mut display = Some(Display::Window(Vec::new()));
+        let result = set_named(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, &mut display, dir);
+        collect(display, shown);
+        result
+    }
+
+    /// Saves `text` as `name` from the directory `dir` (`main.rt`'s `save_named`, `specs.LazySaves`):
+    /// `put` the text, read it back, bind the name in `dir` to its hash, then `set_dir`. If the
+    /// answer is true, `dir` is the directory saved.
+    pub fn save(&mut self, dir: &mut Dir, name: &[u8], text: &[u8], shown: &mut Vec<u8>) -> (Option<u8>, bool)
+        always io { ⊤ }
+        ensures bound { result.1 ≡ true → dir.new ≡ specs.saved_dir dir.old name.now text.now }
+        ensures io {
+            specs.LazySaves self.old.disk None (specs.permits self.old.table self.old.shell_disk specs.WRITE specs.DISK)
+              self.old.journal name.now text.now dir.old io.old io.new result.0 result.1 self.new.journal
+            × (self.new.journal.2 ≡ self.old.journal.2) × (self.new.disk ≡ self.old.disk)
+            × (self.new.table ≡ self.old.table) × (self.new.shell_disk ≡ self.old.shell_disk)
+        }
+    {
+        let mut display = Some(Display::Window(Vec::new()));
+        let result = save_named(&self.table, &self.screen, &self.shell_disk, self.disk, &mut self.journal, &mut display, dir, name, text);
+        collect(display, shown);
+        result
+    }
+
+    /// The object stored under `hash`, read from the disk (`main.rt`'s `fetch`): `Some(Some(bytes))`,
+    /// `Some(None)` if the index has no such object, `None` if a read failed or the bytes read don't
+    /// hash to `hash`. `hashed` holds whatever the device does; `io`: reads only, and with every
+    /// read right, the object is the store's.
+    pub fn fetch(&self, hash: &[u8; 32]) -> Option<Option<Vec<u8>>>
+        always io { ⊤ }
+        ensures hashed { (b : List ℕ) → result ≡ Some (Some b) → specs.sha256 b ≡ hash.now }
+        ensures absent { result ≡ Some None → specs.find self.now.journal.0.0 hash.now ≡ None }
+        ensures io {
+            specs.Reads self.now.disk io.old io.new
+            × ((d : List ℕ) (s : specs.State) → specs.Holds d self.now.journal s → specs.ReadsOk self.now.disk d io.old io.new
+              → (b : List ℕ) → result ≡ Some (Some b) → specs.lookup s.0 hash.now ≡ Some b)
+        }
+    {
+        fetch(&self.table, &self.shell_disk, self.disk, &self.journal, hash)
+    }
+
+    /// The root directory, read from the disk (`main.rt`'s `read_dir`): `specs.current_dir` of the
+    /// store, or `None` if a read failed.
+    pub fn current_dir(&self) -> Option<Dir>
+        always io { ⊤ }
+        ensures io {
+            specs.Reads self.now.disk io.old io.new
+            × ((d : List ℕ) (s : specs.State) → specs.Holds d self.now.journal s → specs.ReadsOk self.now.disk d io.old io.new
+              → (result ≡ None) ⊎ (result ≡ Some (specs.current_dir s)))
+        }
+    {
+        read_dir(&self.table, &self.shell_disk, self.disk, &self.journal)
+    }
+
+    /// The bytes of the file `name` of the root directory, read from the disk: `specs.open_file` of
+    /// the store as `Some`, or `None` if a read failed.
+    pub fn open_file(&self, name: &[u8]) -> Option<Option<Vec<u8>>>
+        always io { ⊤ }
+        ensures io {
+            specs.Reads self.now.disk io.old io.new
+            × ((d : List ℕ) (s : specs.State) → specs.Holds d self.now.journal s → specs.ReadsOk self.now.disk d io.old io.new
+              → (result ≡ None) ⊎ (result ≡ Some (specs.open_file s name.now)))
+        }
+    {
+        file_bytes(&self.table, &self.shell_disk, self.disk, &self.journal, name)
+    }
+
+    /// The store's root, from the index.
+    pub fn root(&self) -> Option<[u8; 32]>
+        ensures { result ≡ self.now.journal.0.1 }
+    {
+        self.journal.index().root()
+    }
+
+    /// How many objects the store has.
+    pub fn count(&self) -> usize
+        ensures { result ≡ length self.now.journal.0.0 }
+    {
+        self.journal.index().len()
+    }
+
+    /// The length of the object stored under `hash`, from the index (nothing is read).
+    pub fn size_of(&self, hash: &[u8; 32]) -> Option<usize> {
+        match self.journal.index().find(hash) {
+            Some((_, len)) => Some(len),
+            None => None,
+        }
+    }
+
+    /// The hash and length of the `i`-th object of the index, in log order, if there are more than `i`.
+    pub fn object_at(&self, i: usize) -> Option<([u8; 32], usize)> {
+        self.journal.index().entry(i)
     }
 
     /// Prints `text` on the console as a command's message, each LF as CR LF; if every byte was
-    /// written, appends those bytes to `shown` too (for `files`' commands over names). The calls are
-    /// a message's (`specs.Said` with no screen), as each command's own messages are.
+    /// written, appends those bytes to `shown` too. The calls are a message's (`specs.Said` with no
+    /// screen), as each command's own messages are.
     pub fn say(&self, text: &[u8], shown: &mut Vec<u8>) -> bool
         always io { specs.Own (specs.Saying None text.now io.old) io.log }
         ensures io {
@@ -373,13 +434,6 @@ impl Shell {
             Some(right) => authority::write_console(&right, bytes),
             None => false,
         }
-    }
-
-    /// The store, as the journal has it now.
-    pub fn store(&self) -> &Store
-        ensures { result.now ≡ self.now.journal.0 }
-    {
-        self.journal.store()
     }
 
     /// Where the log ends on the disk: it moves exactly when a command appended a record.

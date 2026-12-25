@@ -106,7 +106,13 @@ scrolling (both directions), Save and `saved`; three pixels of a drawn editor; t
 ## The demo: `demo/` (`make build/edit.elf`, `tests/editdemo.sh`)
 
 A full-screen editor on the nucleus for the file `notes.txt` of the persistent store on `/disk`
-(`image::host::Shell` through `//imagelib:image`), on `/fb` and `/kbd`. Ctrl-S saves, Esc syncs and
+(`image::host::Shell` through `//imagelib:image`), on `/fb` and `/kbd`. Since wave 16 the shell is on the lazy journal: the
+file and the root directory are read from the disk at start (`Shell::open_file`,
+`Shell::current_dir`; a failed read ends the demo with status 1), and no object is kept in memory.
+`save`'s clauses were restated then (`system/image/README.md`, "The desktop's store on the disk"):
+its `io` clause is `LazySaves`, and `saved`'s part about the store is `LazyAfter … (λ s s'. s' ≡
+save_store s name text d)`, for every store the index described on the disk; `Shell::command`'s
+clauses are inside `LazyRanThen` word for word. Ctrl-S saves, Esc syncs and
 ends. A thread turns scancodes into keys (`KeyDecoder`); the main thread steps the editor, draws it
 and writes to `/fb` only the pixel rows that changed.
 
