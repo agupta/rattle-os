@@ -292,6 +292,16 @@ are the decrypted handshake records in the order received is not proved (the `op
 says each one is the AEAD decryption under the current read sequence number). Nor that the
 transcript is minimal in any sense beyond the clauses above.
 
+#### Steps 3 to 5: not done
+
+The key-schedule link (installed `read`/`write` keys equal `traffic_keys` of the RFC 8446 7.1
+secrets of `shared` and the transcript), the server-authentication theorem (`Established c →
+Authenticated c name`) and the "What a padlock means here" section were not done in this wave.
+What exists towards them: `ClientOk` pins `s_hs` (the server handshake secret) to the 7.1
+derivation over `take hello_len transcript`; `hs_ok` says `shared` is X25519 of the private key and
+the ServerHello's key share; `wire_ok` says `Established → verified`; trust's `Connection.step`
+`authenticated` clause already gives `verified → Authenticated` for the connection a browser uses.
+
 ### Mutation checks
 
 For each check below, the code was broken on purpose and `tools/rbuild run //tls:tls.dev -- --only …`
