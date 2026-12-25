@@ -503,6 +503,13 @@ fails. Tested: `tests.rt` `selects_submitted_and_cycled`; `tests/forms.py` (`/ch
 select, cycled once, submitted as shown, and as loaded). The `f` panel shows a select as shown
 only and submits its option chosen at load.
 
+### Textareas (wave 21, forms3 step 3)
+
+Nothing new in nav: a textarea is a `TextField` whose value is its text (html); `field_submission`
+sends the value shown (`vals_go`), so the initial text is submitted with its line feeds as spaces
+(as shown), and typed text is added on the same line. Tested: `tests/forms.py` (`/checks.html`'s
+note, two lines at load, " ok" typed: `note=no+sugar+ok`; as loaded `note=no+sugar`).
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

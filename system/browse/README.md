@@ -250,6 +250,11 @@ for no load; `toggle-loads`, `press-loads`), `size` (`toggle-size`, `press-size`
 `step`/`put_fields`. Tested: `tests.rt` `checks_and_radios`; `tests/forms.py` (and session.py's
 model: `toggle`, Space).
 
+Wave 21 (forms3 step 3): a textarea is a text field (`t`) whose value is its text (html), with
+its line feeds shown as spaces (`ctl_value`); it is typed into like any text field, on one line,
+at the end of its value: Enter submits, so a line feed cannot be typed, and the value submitted
+is the one shown, line feeds of the initial text included as spaces.
+
 **Restated (wave 19):** `step`'s **`back`** gained the hypothesis `specs.typing_in self.old.page
 ≡ None` (while typing into a control, `b` is typed); lemma `step-back` likewise. In the old case
 (no control being typed into, which is every page without controls and every page freshly

@@ -88,16 +88,19 @@ Milk: <input type="checkbox" name="milk" value="yes"></p>
 <input type="radio" name="size" value="l"> large</p>
 <p>Drink: <select name="drink"><option value="t">Tea</option>
 <option selected>Coffee</option><option value="w">Water</option></select></p>
+<p>Note: <textarea name="note">no
+sugar</textarea></p>
 <input type="hidden" name="k" value="2"><input type="submit" name="go" value="Order"></form>
 </body></html>
 """
 CHECKS_FORM = (b"/echo", True, [("tea", "c", b"", True), ("milk", "c", b"yes", False), ("size", "r", b"s", True),
                                 ("size", "r", b"l", False),
                                 ("drink", "o", [(b"Tea", b"t"), (b"Coffee", b"Coffee"), (b"Water", b"w")], 1),
+                                ("note", "t", b"no sugar", False),
                                 ("k", "h", b"2", False), ("go", "s", b"Order", False)])
 web.PAGES["/checks.html"] = (b"200 OK", b"text/html", CHECKS_HTML, b"")
-C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"k", b"2"), (b"go", b"Order")])
-C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"k", b"2"), (b"go", b"Order")])
+C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"note", b"no sugar ok"), (b"k", b"2"), (b"go", b"Order")])
+C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"note", b"no sugar"), (b"k", b"2"), (b"go", b"Order")])
 
 REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), get(b"/inline.html"), post(b"/echo", I2),
             get(b"/checks.html"), post(b"/echo", C1), get(b"/checks.html"), post(b"/echo", C2),
@@ -183,16 +186,18 @@ def inline_steps():
         ("dump", "f"),
         ("keys", ["g"] + web.typed(SITE + "/inline.html") + ["ret"]),
         ("keys", ["n", "n", "n", "ret"]),
-        # Wave 21: tea checked, size s chosen and Coffee as loaded; clear tea with Space, check
-        # milk with Enter, choose size l with Space (s cleared), Enter on the select (Water),
-        # dump; submit by the button.
+        # Wave 21: tea checked, size s chosen, Coffee and the note's text as loaded; clear tea with
+        # Space, check milk with Enter, choose size l with Space (s cleared), Enter on the select
+        # (Water), type " ok" after the note's text (its two lines shown as one), Esc, dump;
+        # submit by the button.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
-        ("keys", ["n", "spc", "n", "ret", "n", "n", "spc", "n", "ret"]),
+        ("keys", ["n", "spc", "n", "ret", "n", "n", "spc", "n", "ret", "n", "ret", "spc", "o", "k"]),
+        ("esc",),
         ("dump", "g"),
         ("keys", ["n", "ret"]),
-        # As loaded, submitted by the button: tea on, size s, Coffee.
+        # As loaded, submitted by the button: tea on, size s, Coffee, the note's text.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
-        ("keys", ["n", "n", "n", "n", "n", "n", "ret"]),
+        ("keys", ["n", "n", "n", "n", "n", "n", "n", "ret"]),
     ]
 
 
@@ -332,7 +337,7 @@ def main():
                 model_ok = False
     checks = [
         (model_ok, "the inline dumps d, e, f, g match the model, pixel for pixel"),
-        ("web: submit POST %s/echo body %s\n" % (SITE, C1.decode()) in text, "checkboxes, radios and a select: the states shown"),
+        ("web: submit POST %s/echo body %s\n" % (SITE, C1.decode()) in text, "checkboxes, radios, a select, a textarea: the states and text shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, C2.decode()) in text, "checkboxes and radios as loaded (checked)"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I1.decode()) in text, "Enter in the password: the values shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I2.decode()) in text, "the button: its own values and the button"),
