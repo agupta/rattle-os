@@ -1536,3 +1536,21 @@ From `image` on the display:
 - **A scratch change to a `&mut` state that is undone keeps `s.new ≡ s.old`**: html's `vstyle`
   prepends an element to `s.path` (to call `css::computed` on the longer path) and then
   `remove(0)`s it; the tactic proves the state unchanged, so no copy of the path is needed.
+- **(styled2) "X does not change the result" as a lock-step simulation**: doc's theorem that
+  colours change no line runs the inline machine on the text and on its colour-erased copy
+  together: `ink_step (uc i) (dc_byte i b) ≡ uc (ink_step i b)` where `uc` erases the paint
+  fields of the state and `dc_byte` (defined from the state, not from the text) maps a colour
+  command's letter to `x`. Every later stage (words, wrapping, dressing) then only needs a
+  commutation lemma with a length-preserving map (`uncells`), each a short fold induction.
+- **Order matters in `rw (a, b, c) t`**: rewrites apply left to right, so a fact that only appears
+  after another rewrite has exposed it (`eqb s.mode 3` before the `cond` under `dc_byte` computes)
+  must come later in the list. `rw` rewrites the goal, never the term: to specialise a lemma
+  under a boolean fact use `subst (λ z. … cond z … ) g lemma`.
+- **`elim b [ … ]` does not refine the goal's `b`**; for a lemma over every constructor where the
+  goal names `b`, write clauses (`f (Heading t) = …`) instead.
+- **Two calls of a recursive function on different constructors of the same shape are not
+  convertible** with an abstract list argument (`dress w (Heading t) …` vs `dress w (Heading t')
+  …`): prove a `dress-same` lemma by induction over the list from the equalities of what it
+  reads (`style_of`, `first_prefix`, `next_prefix`, `target`), each `refl` per constructor.
+- **Wrapped `_` in an `ap (λ z. _ ∷ z)` cannot be inferred for a record**; name the head with a
+  typed `let L : Line = record { … } in`.

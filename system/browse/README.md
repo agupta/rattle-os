@@ -283,6 +283,14 @@ Tested: `src/tests.rt` `fields_typed_in_place` (n/p order, typing, n and b typed
 resize while typing, Enter's `Submit`, the password, Esc, the button, a link still loading);
 `tests/forms.py` on the network (below).
 
+### Colours, alignment and indent (wave 25, styled2)
+
+The page's lines come from `doc::layout`, which since wave 25 reads colour, underline,
+line-through, alignment and indent commands (`doc/README.md`); browse draws them through
+`doc::View` with no change of its own beyond the link number in a cell, now `cell_mark / 8 mod
+2^51` (`link_of_cell`, `has_link`; the paint bits sit above it). Every browse theorem keeps its
+statement. The rigs `tests/web.py`, `tests/forms.py`, `tests/desktop.py` check that pages without commands draw exactly as before.
+
 ### Pictures (wave 14)
 
 `pub struct Pic` (model `specs.Pic`: `target`, `image`, a `gfx::Surface` already composited on
