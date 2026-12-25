@@ -948,3 +948,14 @@ A standalone crate; nothing else is touched. The aim is the core of ECMAScript t
 3. **Bounds**: `run(limits, source, host) -> Outcome` with a step budget and a heap budget (cells and string bytes); running out of either is an ordinary outcome. Proved: total, never panics, the heap never exceeds the budget, steps never exceed the budget. No recursion deeper than a stated bound on the machine stack (an explicit stack or a depth budget).
 4. **Meaning**: a spec semantics in `specs/` (big-step with fuel is fine) for at least expressions, variables, control flow and calls, and the evaluator proved `≡` it; built-ins may be specified one by one or left tested, said which. State plainly where the semantics departs from ECMAScript.
 5. Tests: `node` may be on this machine (check; install nothing): a corpus of small programs whose output under the crate equals `node`'s, generated and hand written; without `node`, expected outputs written by hand from the standard. A demo binary `system/script/demo` that runs a script from stdin on Linux.
+
+## forms3: the rest of the controls (crates `system/html`, `system/doc`, `system/browse`, `system/nav`, `system/desktop`, branch `forms3`) — wave 21
+
+What `forms2` left out (see its "Not done" in the html, browse and nav READMEs).
+
+1. **Checkbox and radio**: state in the page (`[x]`/`[ ]`, `(o)`/`( )`), Enter or Space toggles a checkbox and chooses a radio (un-choosing the others of the same name in the same form), `checked` gives the initial state. Form data per the HTML standard: only checked ones, value defaulting to `on`. Extend the spec of `form_data` and the `shown` theorem (`ShownSub`) so that what is submitted is exactly what the page shows, including these; the wave-17 statement kept for forms without them (or a proved reduction).
+2. **select/option**: shown as `{CHOSEN}`, Enter cycles options (`selected` gives the initial one, else the first), submitted value is the chosen option's `value` or its text. Same theorem. `multiple` is shown and submitted as single-choice; say so.
+3. **textarea**: shown as a field with its text as the initial value, typed like a text field (one line; say so).
+4. **`<button>`** shows its own text alone; `type=submit` default, `type=button`/`reset` do not submit (`reset` restores the initial values, proved to equal the freshly loaded page's values).
+5. **Loose ends**: a second control clicked while typing moves the caret (only one caret drawn); a page brought back with `b` can submit (keep forms with the history entry, with the theorem that the form used is the one of the page shown); `hidden` inputs still submitted and never shown.
+6. tests: tests/forms.py gets a page with every control and checks the server received exactly the shown values; the desktop form test gains one checkbox and one select.
