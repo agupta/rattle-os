@@ -426,6 +426,18 @@ What is proved about `web/` itself: that contract, and safety. The program build
 `tools/rbuild build //browse/...` with no `unsafe`, no axioms and no `#[unconfined]`. Its threads,
 the channel, `/fb` and `/disk` carry no functional contract.
 
+### Scripts (wave 29)
+
+When a page has been shown, `web` calls nav's `scripts_begin` (before `images_begin`): an HTML
+page with inline scripts is shown from its tree after them (nav's README, "Scripts"; logged
+`web: scripted URL (first line)`). Each tick calls `script_tick` with the milliseconds since the
+program started (`Instant`), which runs the page's timers that are due. After each input and
+tick the scripts' log lines are written to the serial log as `web: console: LINE` (`console.log`,
+`alert: …`, and `error: …` for a script, listener or timer that threw). The last `alert` is
+also shown on the status line (`alert: TEXT`, the loading line's colours) until the next input.
+Going back to a scripted page runs its scripts again from its kept source (nav). Scripts make
+no requests.
+
 ### Forms (wave 17)
 
 Wave 19: the controls are also in the page (above): Enter in a text field or on a submit button

@@ -1674,3 +1674,21 @@ From `image` on the display:
   `Received args.self.old b d → Hist now.self.old now.events (b ++ input) d []`. Facts that follow
   from the legality of the trace alone (keys, sequence numbers) are proved once by induction over
   the trace and added at the returns, not carried through every function.
+### Wave 29 (pagescript)
+
+- **A tree walk with a spec**: write the spec as a stack machine with fuel (`sf_go ds ks fuel
+  stack`) whose step is exactly the code's loop body, and state the loop invariant as
+  `out.old ++ sf_go … fuel st ≡ args.out.old ++ spec …`. The `preserved` goal then needs a single
+  unfolding lemma (`sf-go-step`), with the "stack is not empty" test (`eqb (length (y ∷ ys)) 0`)
+  rewritten to `false` by `grind` and pushed through `ap (λ b. cond b [] …)`; `rw` with `refl`
+  did not reduce it.
+- **A clause about an engine's budget through a function that builds it**: `start`'s new
+  `budget` clause (steps ≤ limit, limit ≡ heap) plus the `Spent` clauses of each call after it
+  give the caller's budget clause; the loop that runs the page's scripts needs the bound as its
+  invariant (`steps ≤ limits.script.steps × limit ≡ heap`).
+- **Statements over a struct with a new field**: adding `script: Option<Scripted>` to nav's
+  `Session` broke no existing tactic proof (the record updates name the fields they change).
+- **A float's bits are not milliseconds**: dom's timer `delay` is the IEEE bit pattern (it only
+  orders timers); a browser needs its integer part (`nav::scripts::delay_ms`).
+- **Node writes UTF-8**: a node reference that reads its input as Latin-1 writes non-ASCII bytes
+  back double-encoded; decode its output as UTF-8 and encode as Latin-1 to get the bytes.

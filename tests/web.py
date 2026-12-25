@@ -354,7 +354,42 @@ def cookie_answer(path, head):
     return b"200 OK", b"Content-Type: text/x-doc\r\n", b"# Please log in\n"
 
 
+# Wave 29: a page that runs its scripts. Its script builds part of the page (the heading's text
+# and three paragraphs of a list); the form's submit button has a click listener that cancels
+# the submission, changes the heading and sets a timer that changes another paragraph; the link
+# has a click listener that cancels following it. The model gets the tree after the scripts from
+# the dom crate's reference DOM on node (system/dom/gen/refdom.js, given the tree dom's demo
+# parses) and converts its serialization with model.py.
+SCRIPT_HTML = b"""<!DOCTYPE html><html><head><title>Scripts</title></head><body>
+<h1 id="h">Not built</h1>
+<div id="list"></div>
+<p id="t">No timer has run.</p>
+<form action="/never"><p><button id="go">Change the heading</button></p></form>
+<p><a id="stay" href="/nowhere.html">A link that goes nowhere</a></p>
+<script>
+document.getElementById("h").textContent = "Built by a script";
+var list = document.getElementById("list");
+for (var i = 1; i <= 3; i = i + 1) {
+  var p = document.createElement("p");
+  p.textContent = "Item " + i + " of the list";
+  list.appendChild(p);
+}
+console.log("built " + list.children.length);
+document.getElementById("go").addEventListener("click", function (e) {
+  e.preventDefault();
+  document.getElementById("h").textContent = "Changed by a click";
+  console.log("clicked");
+  setTimeout(function () { document.getElementById("t").textContent = "The timer ran."; console.log("timer"); }, 300);
+});
+document.getElementById("stay").addEventListener("click", function (e) { e.preventDefault(); console.log("link prevented"); });
+</script>
+</body></html>
+"""
+SCRIPT_PREVENTED = {"go", "stay"}   # the elements whose click listeners call preventDefault
+
+
 PAGES = {
+    "/script.html": (b"200 OK", b"text/html", SCRIPT_HTML, b""),
     "/login.html": (b"200 OK", b"text/html", LOGIN_HTML, b""),
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
@@ -525,7 +560,39 @@ def render(ct, body, url):
     return b"# This page can't be shown\n\nIt was sent as " + m + b", which is not text.\n"
 
 
+INLINE_SCRIPT = re.compile(rb"<!--[\s\S]*?(?:-->|$)|<style[\s\S]*?(?:</style|$)|<script(?=[\s>/])([^>]*)>", re.I)
+
+
+def has_inline_script(body):
+    """Wave 29: whether an HTML page has a script without a src (as refdom.js and html find them)."""
+    for m in INLINE_SCRIPT.finditer(body):
+        if m.group(0).startswith(b"<script") or m.group(0)[:7].lower() == b"<script":
+            if not re.search(rb"(^|\s)src(\s|=|$|/)", m.group(1) or b"", re.I):
+                return True
+    return False
+
+
+def scripted_html(body, clicks):
+    """Wave 29: the page's serialization after its scripts, load listeners and timers, then a click
+    on each element named (by id), each followed by the timers it set: refdom.js on node, given the
+    tree dom's demo parses (build/domdemo)."""
+    tmp = "build/web-refdom"
+    os.makedirs(tmp, exist_ok=True)
+    tree = subprocess.run(["build/domdemo"], input=b"#tree\n" + body, capture_output=True, check=True).stdout
+    open(tmp + "/tree", "wb").write(tree)
+    open(tmp + "/page.html", "wb").write(body + b"".join(b"<!--click:%s-->" % c.encode() for c in clicks))
+    out = subprocess.run(["node", "system/dom/gen/refdom.js", tmp + "/tree", tmp + "/page.html"],
+                         capture_output=True, check=True).stdout
+    # refdom.js reads the files as Latin-1 and node writes UTF-8: back to the page's bytes.
+    return out.decode("utf-8").encode("latin-1").split(b"\n--- log\n")[0]
+
+
 def shown_for(url, status, ct, body):
+    if 200 <= status < 300 and is_html(ct, body) and has_inline_script(body):
+        path = urlsplit(url.decode()).path
+        if media(ct) != b"text/x-doc" and not path.endswith(".doc"):
+            # Wave 29: nav's `scripts_begin`: the page's scripts run, the serialization shown.
+            return htmlmodel.page(scripted_html(body, []), url.decode())
     page = render(ct, body, url)
     return page if 200 <= status < 300 else b"# HTTP %d\n\n" % status + page
 
@@ -613,8 +680,82 @@ class Web(model.Browser):
         self.editing, self.address, self.missing = False, b"", None
         self.px, self.py, self.loads, self.pending = 512, 384, [], None
         self.sheet_requests = []
+        self.js = None   # wave 29: (address, source, clicks so far) of the scripted page shown
+        self.kept_js = {}  # wave 29: (address, depth) -> source of the scripted pages left
+
+    def key(self, c):
+        back = c == ord("b") and not self.editing and self.page.typing() is None and self.history
+        if back:
+            self.leave_js()
+        out = model.Browser.key(self, c)
+        if back:
+            # nav's `script_back`: a scripted page gone back to runs its scripts again from its
+            # source; the page the history kept is shown again from the new tree (`restyle`).
+            body = self.kept_js.get((self.page.target, len(self.history)))
+            if body is not None:
+                self.js = (self.page.target, body, [])
+                self.script_click(None)
+        return out
+
+    def leave_js(self):
+        """nav's `leave_script`: the source of the scripted page left is kept, by address and depth."""
+        if self.js is not None:
+            self.kept_js[(self.js[0], len(self.history))] = self.js[1]
+        self.js = None
+
+    def script_click(self, node_id):
+        """Wave 29: `click` dispatched at the element with that id on the scripted page shown: the
+        page shown again from the tree after it (and the timers it set), in place (browse's
+        `restyle`: top line and selection kept). True if a listener prevented the default."""
+        url, body, clicks = self.js
+        if node_id is not None:
+            clicks.append(node_id)
+        p = self.page
+        page = model.Page(p.target, htmlmodel.page(scripted_html(body, clicks), url.decode()), p.cols, p.rows)
+        page.secure, page.top = p.secure, min(p.top, max(0, len(page.lines) - page.rows))
+        page.sel = p.sel if p.sel is not None and p.sel < len(page.links) else None
+        self.page = page
+        return node_id in SCRIPT_PREVENTED
+
+    def script_html(self):
+        url, body, clicks = self.js
+        return scripted_html(body, clicks)
+
+    def link_id(self, target):
+        """dom's `link_node` rule: the first a element with an href whose resolved href is target
+        (the test's pages give such links an id or have no listeners)."""
+        for m in re.finditer(rb"<a\b([^>]*)>", self.script_html()):
+            h = re.search(rb'href="([^"]*)"', m.group(1))
+            if h and resolve(self.page.target, h.group(1)) == target:
+                i = re.search(rb'id="([^"]*)"', m.group(1))
+                return i.group(1).decode() if i else None
+        return None
+
+    def control_id(self, j):
+        """dom's `control_node` rule: control number n (from field j's key) is the n-th input,
+        textarea, button or select inside a form in document order."""
+        n = int(model.fields_of(self.page.data)[j][0][1:5])
+        html = self.script_html()
+        found = []
+        for f in re.finditer(rb"<form\b[\s\S]*?</form>", html):
+            found += re.findall(rb"<(?:input|textarea|button|select)\b([^>]*)>", f.group(0))
+        if n < len(found):
+            i = re.search(rb'id="([^"]*)"', found[n])
+            return i.group(1).decode() if i else None
+        return None
+
+    def activate(self, j):
+        if self.js is not None and self.js[0] == self.page.target:
+            node_id = self.control_id(j)
+            if node_id is not None and self.script_click(node_id):
+                return
+        model.Browser.activate(self, j)
 
     def load(self, target):
+        if self.js is not None and self.js[0] == self.page.target and not self.editing:
+            node_id = self.link_id(resolve(self.page.target, target))
+            if node_id is not None and self.script_click(node_id):
+                return
         url = resolve(self.page.target, target)
         got = answer(url)
         self.loads.append((target, url))
@@ -622,9 +763,14 @@ class Web(model.Browser):
             self.pending = url
             return
         self.pending = None
+        self.leave_js()
         self.history.append(self.page)
         self.page = model.Page(got[0], got[1])
         self.page.secure = got[2]
+        self.js = None
+        if LAST[0] is not None and 200 <= LAST[0][0] < 300 and is_html(LAST[0][1], LAST[0][2]) \
+                and has_inline_script(LAST[0][2]) and not got[1].startswith(b"# HTTP"):
+            self.js = (got[0], LAST[0][2], [])
         if url.startswith((b"http://", b"https://")):
             self.sheets()
             self.pictures()
@@ -641,6 +787,8 @@ class Web(model.Browser):
         path = urlsplit(p.target.decode()).path
         if not (200 <= status < 300) or media(ct) == b"text/x-doc" or path.endswith(".doc") or not is_html(ct, body):
             return
+        if has_inline_script(body):
+            body = scripted_html(body, [])   # wave 29: the sheets of the document shown
         targets = htmlmodel.links_of(body)[:16]
         allowed = [img_allowed(p.target, resolve(p.target, t)) for t in targets]
         if not any(allowed):
@@ -836,6 +984,18 @@ def session():
         ("keys", ["g"] + typed("https://rsa.https.test:8443/sheet.html") + ["ret"]),   # wave 27: mixed content
         ("wait", "web: sheet got https://rsa.https.test:8443/ok.css"),
         ("dump", "w"),
+        ("keys", ["g"] + typed(SITE + "/script.html") + ["ret"]),   # wave 29: scripts
+        ("wait", "web: console: built 3"),
+        ("dump", "x"),
+        ("keys", ["n", "ret"]),                     # the button: its click listener cancels the submission
+        ("wait", "web: console: timer"),
+        ("dump", "y"),
+        ("click-link", SITE.encode() + b"/nowhere.html"),   # the link: its listener cancels following it
+        ("wait", "web: console: link prevented"),
+        ("dump", "z"),
+        ("keys", ["g"] + typed(SITE + "/index.doc") + ["ret"]),   # leave the scripted page, then back:
+        ("keys", ["b"]),                                         # its scripts run again from its source
+        ("dump", "back"),
         ("keys", ["q"]),
     ]
 
@@ -906,7 +1066,7 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
              b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html",
-             b"/styled3.html", b"/s3.css"]]
+             b"/styled3.html", b"/s3.css", b"/script.html", b"/index.doc"]]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -921,7 +1081,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefghijklmnopqrstu":
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:
