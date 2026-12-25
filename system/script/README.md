@@ -111,9 +111,10 @@ Scoping is ECMAScript's in strict mode: `let`/`const` per block with the tempora
 `let` binding per iteration of a `for`, closures capture their scope; assigning an undeclared
 name or a `const` throws.
 
-Built-ins: `String`, `Number`, `parseInt`, `Error`, `TypeError`, `RangeError`,
-`Math.floor/ceil/abs/min/max/round`, `JSON.stringify` (plain data), `Object.keys`,
-`Array.isArray`; string methods `length indexOf slice substring split toUpperCase toLowerCase
+Built-ins: `String`, `Number`, `parseInt`, `isNaN`, `isFinite`, `Error`, `TypeError`,
+`RangeError`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random`,
+`Number.isInteger/isNaN/isFinite`, `JSON.stringify` (plain data), `Object.keys`,
+`Array.isArray`; the number methods `toString` and `toFixed`; string methods `length indexOf slice substring split toUpperCase toLowerCase
 trim charAt charCodeAt includes concat toString`; array methods `length push pop map filter
 forEach concat join slice indexOf includes toString`. Those with a spec are listed under "What
 is proved"; all are tested against node.
@@ -129,7 +130,14 @@ unordered, -0 equal to +0), the bitwise operators go through `to_int32`/`to_uint
 is `neg` (so `-0` exists and `1 / -0` is `-Infinity`), `Math.floor/ceil/round/abs` are float's
 `floor`, `ceil`, `round_half_up`, `abs`. ToString of a number is `float::print`
 (`specs.print_text`; that it is Number::toString is tested, see float's README), StringToNumber
-is `float::parse` (tested, not specified). The rounding is IEEE's because the code calls float's
+is `float::parse` (tested, not specified). Where a number is used as an index or a count
+(`charAt`, `slice`, `substring`, `indexOf`, `parseInt`'s radix, ...) it goes through
+ToIntegerOrInfinity (`specs.int_of`: toward zero, NaN as 0, saturated to ±(2^63 - 1)) or, for the
+radix, ToInt32, both specified; a number key reads an array element or string byte directly
+when it is a whole number at least 0 (`specs.num_index`), else by its text, as ECMAScript does.
+`toFixed` is `float::fixed` (exact, on big integers; tested against node, not specified).
+`Math.random` calls the host function bound under the name `Math.random` (`names`), if any
+(a TypeError otherwise); the engine has no randomness of its own. The rounding is IEEE's because the code calls float's
 proved functions, not Rattle's `f64` (whose relational model could not state an evaluator's
 results as functions).
 
@@ -155,7 +163,7 @@ says nothing (UNSPECIFIED, marked so in the specs). The theorems are
 same result, same final heap and host state, same steps left, whenever the spec specifies the
 outcome. What is UNSPECIFIED is exactly: ToNumber of a string (StringToNumber, `specs/Ops.antt`
 `prim_number`, and the string cases of `==`), `parseInt` of digits whose value passes 2^53 - 1,
-and the built-ins without a spec (below). Every
+`toFixed`, `Math.random` (the host's), and the built-ins without a spec (below). Every
 other outcome is specified, so the theorems are `≡` for every program that converts no string to
 a number and calls none of those built-ins (the step, depth and heap budgets included).
 
@@ -191,6 +199,8 @@ spec).
 `Number` (`native_number`), `parseInt` (`parse_int`, `parse_text`, `digit_run`, `radix_of`),
 `Error`/`TypeError`/`RangeError` (`make_error`), `Array.isArray` (`is_array`),
 `Math.floor`/`ceil`/`round`/`abs` (`math_round`), `Math.min`/`max` (`math_extremum`),
+`Math.sqrt`/`trunc`/`sign` (`math_round`, `round_num`, `sign_num`), `Number.isInteger`/`isNaN`/
+`isFinite` and `isNaN`/`isFinite` (`num_predicate`, `num_test`, `test_value`),
 `toString` (`call_method`), and on strings `indexOf`/`includes` (`str_search`, `find`,
 `matches_at`), `slice`/`substring` (`str_slice`), `charAt` (`str_char_at`), on arrays `join`
 (`array_join`, `join`); `native`, `call_method`, `string_method`, `array_method` agree with

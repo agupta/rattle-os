@@ -5,7 +5,7 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::eval::{invoke, make_error};
+use crate::eval::{invoke, make_error, host_call};
 use float::F64;
 
 /// The `i`th argument, undefined if missing.
@@ -188,7 +188,7 @@ pub fn is_method<H: Host>(st: &St<H>, v: Value, k: usize) -> bool
                 false
             }
         }
-        Value::VNum(_) => k == A_TOSTRING,
+        Value::VNum(_) => k == A_TOSTRING || k == A_TOFIXED,
         Value::VBool(_) => k == A_TOSTRING,
         _ => false,
     }
@@ -208,8 +208,28 @@ pub fn call_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, k: usize, 
     match this {
         Value::VStr(s) => return string_method(st, s, k, args.as_slice(), d),
         Value::VRef(c) => return array_method(st, p, this, c, k, args, d),
+        Value::VNum(b) => {
+            if k == A_TOFIXED {
+                return to_fixed(st, b, args.as_slice(), d);
+            }
+            return type_error(st, A_M_NOT_FUNCTION);
+        }
         _ => return type_error(st, A_M_NOT_FUNCTION),
     }
+}
+
+/// `x.toFixed(digits)`: digits 0 to 100 (ToIntegerOrInfinity), else a RangeError.
+fn to_fixed<H: Host>(st: &mut St<H>, b: u64, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let f = match integer(st, arg(args, 0), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if f < 0 || f > 100 {
+        return range_error(st);
+    }
+    string(st, float::fixed(F64 { bits: b }, f as u64))
 }
 
 fn string_method<H: Host>(st: &mut St<H>, s: usize, k: usize, args: &[Value], d: usize) -> Done
@@ -650,7 +670,7 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     if k == N_RANGEERROR {
         return make_error(st, A_RANGEERROR, a, d);
     }
-    if k == N_FLOOR || k == N_CEIL || k == N_ROUND || k == N_ABS {
+    if k == N_FLOOR || k == N_CEIL || k == N_ROUND || k == N_ABS || k == N_SQRT || k == N_TRUNC || k == N_SIGN {
         return math_round(st, k, a, d);
     }
     if k == N_MIN || k == N_MAX {
@@ -669,6 +689,12 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     }
     if k == N_ISARRAY {
         return Done::DNormal(Value::VBool(is_array(st, arg(a, 0))));
+    }
+    if k == N_ISINTEGER || k == N_NUM_ISNAN || k == N_NUM_ISFINITE || k == N_ISNAN || k == N_ISFINITE {
+        return num_predicate(st, k, a, d);
+    }
+    if k == N_RANDOM {
+        return random(st);
     }
     let _ = p;
     type_error(st, A_M_NOT_FUNCTION)
@@ -709,7 +735,68 @@ fn native_number<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
     to_number(st, a[0], d)
 }
 
-/// `Math.floor`, `ceil`, `round` and `abs`.
+/// `Number.isInteger`, `Number.isNaN`, `Number.isFinite`, `isNaN`, `isFinite`.
+fn num_predicate<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.num_predicate d st.old k a.now) }
+{
+    if k == N_ISNAN || k == N_ISFINITE {
+        return match to_number(st, arg(a, 0), d) {
+            Done::DNormal(n) => Done::DNormal(Value::VBool(num_test(k, num_of(n)))),
+            other => other,
+        };
+    }
+    Done::DNormal(Value::VBool(test_value(k, arg(a, 0))))
+}
+
+fn test_value(k: usize, v: Value) -> bool
+    ensures { result ≡ specs.test_value k v }
+{
+    match v {
+        Value::VNum(b) => num_test(k, F64 { bits: b }),
+        _ => false,
+    }
+}
+
+fn num_test(k: usize, x: F64) -> bool
+    ensures { result ≡ specs.num_test k x.bits }
+{
+    if k == N_ISINTEGER {
+        return float::is_finite(x) && float::eq(float::trunc(x), x);
+    }
+    if k == N_NUM_ISNAN || k == N_ISNAN {
+        return float::is_nan(x);
+    }
+    float::is_finite(x)
+}
+
+/// `Math.random()`: the host's function bound under the name "Math.random", called with no
+/// arguments; a TypeError if the host has none.
+fn random<H: Host>(st: &mut St<H>) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    match find_global(st, b"Math.random") {
+        Some(Value::VHost(k)) => return host_call(st, k, Vec::new()),
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    }
+}
+
+/// The value of the global bound under name (bytes), if any.
+fn find_global<H: Host>(st: &St<H>, name: &[u8]) -> Option<Value> {
+    let mut i = 0;
+    while i < st.strs.len() {
+        if bytes_eq(st.strs[i].as_slice(), name) {
+            return match bind_in(st, 0, i) {
+                Some(j) => Some(bind_at(st, 0, j).val),
+                None => None,
+            };
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `Math.floor`, `ceil`, `round`, `abs`, `sqrt`, `trunc` and `sign`.
 fn math_round<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.math_round d st.old k a.now) }
@@ -734,7 +821,29 @@ fn round_num(k: usize, x: F64) -> F64
     if k == N_ROUND {
         return float::round(x);
     }
+    if k == N_SQRT {
+        return float::sqrt(x);
+    }
+    if k == N_TRUNC {
+        return float::trunc(x);
+    }
+    if k == N_SIGN {
+        return sign_num(x);
+    }
     float::abs(x)
+}
+
+/// `Math.sign`.
+fn sign_num(x: F64) -> F64
+    ensures { result.bits ≡ specs.sign_num x.bits }
+{
+    if float::is_nan(x) {
+        return F64 { bits: NAN };
+    }
+    if float::eq(x, F64 { bits: 0 }) {
+        return x;
+    }
+    if x.bits >= 0x8000_0000_0000_0000 { F64 { bits: 0x8000_0000_0000_0000 + ONE } } else { F64 { bits: ONE } }
 }
 
 /// `Math.min` and `Math.max`.
