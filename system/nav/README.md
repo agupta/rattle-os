@@ -490,9 +490,8 @@ html's `SelectField` has its options (text, value) and the one chosen (`pick`); 
 `o` + number + chosen option's number. `form_data` sends a select as `(name, value of the option
 chosen)` (`kind_entry`; nothing if it has no options). `shown_form` also sets a select's `pick`
 from its block's key (`sel_key`, `key_pick`: bytes 5-8; `pick_from`). `ShownSub` (restated above
-in this wave) gained `opts` in `SameBut` and the clause: for every field shown with key `kk`,
-`fm2`'s pick is `pick_from (Some kk) …` — **the option submitted is the one shown** (lemma
-`ons-pick`). Enter or Space on a select gives `Choose(j)`; `form::choose` then replaces the
+in this wave) gained `opts` in `SameBut` and the clause: for every field shown with a select's key `kk` (`sel_key kk`),
+`fm2`'s pick is `key_pick kk` — **the option submitted is the one shown** (lemma `ons-pick`). Enter or Space on a select gives `Choose(j)`; `form::choose` then replaces the
 select's block by html's block of the same control with its next option (`next_field`: `(p + 1)
 % length opts`; `cyc_one`, `cyc_all`; html's exported `ctl_key`/`ctl_value`). `ChooseOk` gained
 the clause `CycOk` (that block becomes `(ctl_key n c2, ctl_value c2)`, every other block stays),
