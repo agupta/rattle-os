@@ -47,7 +47,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use term::{History, Keymap, Screen};
 use trust::time::x509_time;
-use worker::{ToWeb, Web, WEB_H};
+use worker::{ToWeb, Web, ANCHOR_TAG, WEB_H};
 
 ghost { use Rattle.std.specs.System.Linux as calls };
 
@@ -144,6 +144,9 @@ pub enum Message {
     Want(usize),
     /// From the network thread: session n's browser was told to quit.
     Quit(usize),
+    /// From the network thread (wave 16): session n's `store:` load waits for the object with this
+    /// hash; the main thread reads it and answers with `ToWeb::Object`.
+    Fetch(usize, [u8; 32]),
 }
 
 // ---- The writes to /net (as in browse/web)
@@ -535,6 +538,24 @@ fn listing(store: &store::Store) -> Vec<Listed> {
     out
 }
 
+/// The certificates of the store's objects that start with `ANCHOR_TAG`, that line taken off.
+fn anchors(store: &store::Store) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < store.len() {
+        match store.object(i) {
+            Some(o) => {
+                if o.len() > ANCHOR_TAG.len() && wire::bytes::starts(o, ANCHOR_TAG) {
+                    found.push(o.split_at(ANCHOR_TAG.len()).1.to_vec());
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Whether `name` ends with `suffix`.
 #[total]
 fn ends_with(name: &[u8], suffix: &[u8]) -> bool {
@@ -825,10 +846,26 @@ impl Sys {
         }
     }
 
-    /// After the store changed: the network thread gets its log, and every files window the new list.
+    /// The network thread gets the store's trust anchors (the objects that start with `ANCHOR_TAG`).
+    fn send_anchors(&mut self) {
+        let found = anchors(self.shell.store());
+        let count = self.shell.store().len();
+        self.tell_web(ToWeb::Anchors(count, found));
+    }
+
+    /// The object a browser's `store:` load waits for, read from the store, to the network thread.
+    fn fetch_object(&mut self, n: usize, hash: [u8; 32]) {
+        let object = match self.shell.store().get(&hash) {
+            Some(bytes) => Some(bytes.to_vec()),
+            None => None,
+        };
+        self.tell_web(ToWeb::Object(n, hash, object));
+    }
+
+    /// After the store changed: the network thread gets its trust anchors, and every files window
+    /// the new list.
     fn store_changed(&mut self) {
-        let log = self.shell.store().encode();
-        self.tell_web(ToWeb::Store(log));
+        self.send_anchors();
         let windows = self.apps.files_windows();
         for &id in windows.as_slice() {
             let l = listing(self.shell.store());
@@ -1238,6 +1275,10 @@ impl Sys {
                 self.entropy(k);
                 false
             }
+            Message::Fetch(n, hash) => {
+                self.fetch_object(n, hash);
+                false
+            }
             Message::Quit(n) => {
                 match self.apps.window_of(n) {
                     Some(id) => {
@@ -1454,7 +1495,6 @@ fn run() -> u8
     thread::spawn_detached(move || serial(console_in, serial_out));
     let _reading = shell.read_console(console_out);
     let web_frames = to_web.clone();
-    let store = shell.store().encode();
     let mut sys = Sys {
         fb,
         net,
@@ -1476,7 +1516,7 @@ fn run() -> u8
         cycles: 0,
         down: false,
     };
-    sys.tell_web(ToWeb::Store(store));
+    sys.send_anchors();
     sys.open_browser();
     sys.open_terminal(banner.as_slice());
     start_threads(kbd, device, frames, sender, web_frames);

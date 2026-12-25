@@ -2,14 +2,14 @@
 //! store objects, error pages) or into a `fetch::Secure` fetch of the resolved address (`http:` or
 //! `https:`), and what each step of that fetch does to the browser and to the page's mark.
 
-use crate::{pages, Kind, Loading, Progress, Session};
+use crate::{pages, Kind, Loading, Progress, Session, StoreWait};
 use crate::render::{content_type, shown_for, title_for};
 use crate::resolve::{classify, resolve};
 use browse::{Browser, Effect, Input};
 use fetch::{Event, Params, Secure, Status};
 use stack::{Output, Stack};
 use std::mem;
-use store::Store;
+use store::{sha256, Store};
 use wire::bytes::copy;
 use wire::HttpResponse;
 
@@ -24,6 +24,9 @@ pub struct Outcome {
     pub quit: bool,
     /// A load was given up (superseded); the caller may close its connection.
     pub dropped: Option<Loading>,
+    /// Wave 16 (`input_wait` only): a `store:` load now waits for the object with this hash; the
+    /// caller reads it and gives it to `store_arrived`.
+    pub fetch: Option<[u8; 32]>,
 }
 
 impl Session {
@@ -37,7 +40,7 @@ impl Session {
         Session {
             browser, load: None, params, anchors: Vec::new(), now: 0, entropy: Vec::new(), secure: false, marks: Vec::new(),
             images: Vec::new(), image: None, images_for: Vec::new(), images_depth: 0,
-            title: Vec::new(), title_page: Vec::new(), title_depth: 0,
+            title: Vec::new(), title_page: Vec::new(), title_depth: 0, store_wait: None,
         }
     }
 
@@ -147,7 +150,7 @@ impl Session {
             }
             gone -= 1;
         }
-        let mut out = Outcome { redraw: false, quit: false, dropped: None };
+        let mut out = Outcome { redraw: false, quit: false, dropped: None, fetch: None };
         for e in effects {
             match e {
                 Effect::Load(t) => {
@@ -156,6 +159,121 @@ impl Session {
                         Some(l) => out.dropped = Some(l),
                         None => {}
                     }
+                    out.redraw = true;
+                }
+                Effect::Redraw => out.redraw = true,
+                Effect::Quit => out.quit = true,
+            }
+        }
+        out
+    }
+
+    /// Wave 16: `begin` for a caller that keeps no store in memory (the desktop, whose store is on the
+    /// disk of another thread). A `store:` address with a hash is not answered at once: the load
+    /// under way is given up (and returned) and the session waits (`store_wait`) for the caller to
+    /// read the object and give it to `store_arrived`; the browser keeps waiting meanwhile. Any other
+    /// target is `begin`'s (a `store:` address with no hash: "not a store address"), and nothing
+    /// waits then. `waits`: what waits is the target asked for, resolved against the address of the
+    /// page shown, a `store:` address; no fetch is under way and the browser is as it was.
+    pub fn begin_wait(&mut self, asked: Vec<u8>) -> Option<Loading>
+        ensures waits {
+            (w : _) → self.new.store_wait ≡ Some w
+              → (w.asked ≡ asked) × (w.url ≡ specs.resolve self.old.browser.page.target asked)
+                × (specs.classify w.url ≡ types.Store) × (self.new.load ≡ None)
+                × (self.new.browser ≡ self.old.browser)
+        }
+    {
+        let url = resolve(self.browser.target(), asked.as_slice());
+        let kind = classify(url.as_slice());
+        let hash = match kind {
+            Kind::Store => pages::store_hash(url.as_slice()),
+            Kind::About => None,
+            Kind::Web => None,
+            Kind::Https => None,
+            Kind::Unknown => None,
+        };
+        match hash {
+            Some(h) => {
+                let dropped = mem::replace(&mut self.load, None);
+                self.store_wait = Some(StoreWait { asked, url, hash: h });
+                dropped
+            }
+            None => {
+                let dropped = self.begin(asked, &Store::new());
+                self.store_wait = None;
+                dropped
+            }
+        }
+    }
+
+    /// Wave 16: the object the caller read for the `store:` load that waits, if it waits for `hash`
+    /// (`None`: the caller found no such object, or could not read it). It is shown as `begin` shows
+    /// a store object, under the resolved address and marked not secure, only if it hashes to
+    /// `hash`; otherwise the "not in the store" page is. True if the load waited for `hash`; then
+    /// nothing waits any more. `arrived`: if the browser was waiting for that target, the page shown
+    /// is the object given, which hashes to `hash`, or, if the object given (if any) does not hash
+    /// to `hash`, some other page (the error page; its bytes are read off the code).
+    pub fn store_arrived(&mut self, hash: &[u8; 32], object: Option<Vec<u8>>) -> bool
+        ensures arrived {
+            (w : _) → self.old.store_wait ≡ Some w → w.hash ≡ hash.now → self.old.browser.pending ≡ Some w.asked
+              → (bytes : List ℕ) × (self.new.browser.page ≡ browse.fresh_in self.old.browser w.url bytes)
+                × (self.new.browser.history ≡ self.old.browser.history ++ [ self.old.browser.page ])
+                × (self.new.secure ≡ false) × (self.new.store_wait ≡ None)
+                × (((o : List ℕ) × (object ≡ Some o) × (bytes ≡ o) × (specs.sha256 o ≡ hash.now))
+                  ⊎ ((o : List ℕ) → object ≡ Some o → specs.sha256 o ≢ hash.now))
+        }
+    {
+        let w = match mem::replace(&mut self.store_wait, None) {
+            Some(w) => w,
+            None => return false,
+        };
+        if w.hash != *hash {
+            self.store_wait = Some(w);
+            return false;
+        }
+        let StoreWait { asked, url, hash: _ } = w;
+        let bytes = match object {
+            Some(o) => {
+                if sha256(o.as_slice()) == *hash {
+                    o
+                } else {
+                    pages::no_object(url.as_slice(), true)
+                }
+            }
+            None => pages::no_object(url.as_slice(), true),
+        };
+        self.show(asked.as_slice(), url, bytes, false);
+        self.store_wait = None;
+        true
+    }
+
+    /// Wave 16: `input` with `begin_wait` for `begin`: a `store:` load waits for its object, whose
+    /// hash `Outcome::fetch` gives (the caller reads it and calls `store_arrived`).
+    pub fn input_wait(&mut self, input: Input) -> Outcome {
+        let depth = self.browser.depth();
+        let effects = self.browser.step(input);
+        let after = self.browser.depth();
+        let mut gone = if after < depth { depth - after } else { 0 };
+        while gone > 0 {
+            match self.marks.pop() {
+                Some(m) => self.secure = m,
+                None => self.secure = false,
+            }
+            gone -= 1;
+        }
+        let mut out = Outcome { redraw: false, quit: false, dropped: None, fetch: None };
+        for e in effects {
+            match e {
+                Effect::Load(t) => {
+                    let dropped = self.begin_wait(t);
+                    match dropped {
+                        Some(l) => out.dropped = Some(l),
+                        None => {}
+                    }
+                    out.fetch = match &self.store_wait {
+                        Some(w) => Some(w.hash),
+                        None => None,
+                    };
                     out.redraw = true;
                 }
                 Effect::Redraw => out.redraw = true,
