@@ -1,0 +1,511 @@
+//! Decoding the first frame of a GIF file, proved equal to `specs.decode`.
+
+use crate::{Gw, Lzw, Sub};
+use png::{Image, Px};
+
+ghost { from native.List use get_or };
+ghost { from Rattle.png.specs.Png use piece, argb };
+ghost { from Rattle.flate.specs.Inflate use copy };
+
+/// Byte i, 0 past the end (`specs.byte`).
+fn at(b: &[u8], i: usize) -> usize
+    ensures value { result ≡ specs.byte b.now i }
+    ensures small { result < 256 }
+{
+    if i < b.len() { b[i] as usize } else { 0 }
+}
+
+/// Entry i of a table, 0 past the end.
+fn entry(t: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or t.now i 0 }
+{
+    if i < t.len() { t[i] } else { 0 }
+}
+
+/// The 16-bit number at byte i, least significant byte first (`specs.le16`).
+fn le16(b: &[u8], i: usize) -> usize
+    requires { i < 18446744073709551615 }
+    ensures value { result ≡ specs.le16 b.now i }
+    ensures small { result < 65536 }
+{
+    at(b, i) + at(b, i + 1) * 256
+}
+
+/// Bit k of a byte (`specs.flag`).
+fn flag(v: usize, k: usize) -> bool
+    requires { k < 8 }
+    ensures { result ≡ specs.flag v k }
+{
+    (v >> k) % 2 == 1
+}
+
+/// n bytes of b from byte s (`png.specs.piece`).
+fn piece(b: &[u8], s: usize, n: usize) -> &[u8]
+    requires { s + n ≤ length b.now }
+    ensures { result.now ≡ piece b.now s n }
+{
+    &b[s..s + n]
+}
+
+fn sig_ok(b: &[u8]) -> bool
+    ensures { result ≡ specs.sig_ok b.now }
+{
+    at(b, 0) == 71 && at(b, 1) == 73 && at(b, 2) == 70 && at(b, 3) == 56 && (at(b, 4) == 55 || at(b, 4) == 57)
+        && at(b, 5) == 97
+}
+
+/// The bytes of a colour table (`specs.table_len`).
+fn table_len(v: usize) -> usize
+    ensures value { result ≡ specs.table_len v }
+    ensures small { result ≤ 768 }
+{
+    3 * (1 << (v % 8 + 1))
+}
+
+fn gct_len(b: &[u8]) -> usize
+    ensures value { result ≡ specs.gct_len b.now }
+    ensures small { result ≤ 768 }
+{
+    if flag(at(b, 10), 7) { table_len(at(b, 10)) } else { 0 }
+}
+
+/// The header and screen descriptor (`specs.header_ok`).
+fn header_ok(lim: usize, b: &[u8]) -> bool
+    ensures value { result ≡ specs.header_ok lim b.now }
+    ensures sized {
+        result ≡ true → (length b.now < 4294967296) × (1 ≤ specs.screen_w b.now) × (specs.screen_w b.now ≤ 16384)
+          × (1 ≤ specs.screen_h b.now) × (specs.screen_h b.now ≤ 16384) × (specs.screen_w b.now * specs.screen_h b.now ≤ lim)
+          × (13 + specs.gct_len b.now ≤ length b.now)
+    }
+{
+    if b.len() < 13 || b.len() >= 4294967296 || !sig_ok(b) {
+        return false;
+    }
+    let w = le16(b, 6);
+    let h = le16(b, 8);
+    1 <= w && 1 <= h && w <= 16384 && h <= 16384 && w * h <= lim && 13 + gct_len(b) <= b.len()
+}
+
+/// One sub-block (`specs.sub_step`).
+fn sub_step(b: &[u8], s: Sub) -> Option<(bool, Sub)>
+    requires { length b.now < 4294967296 }
+    requires { length s.dat ≤ s.pos } requires { s.pos ≤ length b.now + 1 }
+    ensures value { result ≡ specs.sub_step b.now s }
+    ensures kept { (r : _) → result ≡ Some r → (length r.1.dat ≤ r.1.pos) × (r.1.pos ≤ length b.now + 1) }
+{
+    if s.pos >= b.len() {
+        return None;
+    }
+    let k = at(b, s.pos);
+    if k == 0 {
+        let Sub { pos, dat } = s;
+        return Some((true, Sub { pos: pos + 1, dat }));
+    }
+    if s.pos + 1 + k <= b.len() {
+        let Sub { pos, mut dat } = s;
+        dat.extend_from_bytes(piece(b, pos + 1, k));
+        return Some((false, Sub { pos: pos + 1 + k, dat }));
+    }
+    None
+}
+
+/// The sub-blocks from byte p (`specs.subs`).
+fn subs(b: &[u8], p: usize) -> Option<Sub>
+    requires { length b.now < 4294967296 } requires { p ≤ length b.now + 1 }
+    ensures value { result ≡ specs.subs b.now p }
+    ensures kept { (u : _) → result ≡ Some u → (length u.dat ≤ u.pos) × (u.pos ≤ length b.now + 1) }
+{
+    let mut f = b.len() + 1;
+    let mut cur = Sub { pos: p, dat: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match sub_step(b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// One block before the first image (`specs.gw_step`).
+fn gw_step(b: &[u8], s: Gw) -> Option<(bool, Gw)>
+    requires { length b.now < 4294967296 } requires { s.pos ≤ length b.now + 1 }
+    ensures value { result ≡ specs.gw_step b.now s }
+    ensures kept { (r : _) → result ≡ Some r → r.1.pos ≤ length b.now + 1 }
+{
+    let p = s.pos;
+    if at(b, p) == 44 {
+        if p < b.len() {
+            return Some((true, s));
+        }
+        return None;
+    }
+    if at(b, p) == 33 && p + 2 <= b.len() {
+        if at(b, p + 1) == 249 {
+            if at(b, p + 2) == 4 {
+                let tr = flag(at(b, p + 3), 0);
+                let ti = at(b, p + 6);
+                return match subs(b, p + 2) {
+                    None => None,
+                    Some(u) => Some((false, Gw { pos: u.pos, tr, ti })),
+                };
+            }
+            return None;
+        }
+        return match subs(b, p + 2) {
+            None => None,
+            Some(u) => Some((false, Gw { pos: u.pos, tr: s.tr, ti: s.ti })),
+        };
+    }
+    None
+}
+
+/// The blocks up to the first image descriptor (`specs.gws`).
+fn gws(b: &[u8]) -> Option<Gw>
+    requires { length b.now < 4294967296 } requires { 13 + specs.gct_len b.now ≤ length b.now }
+    ensures value { result ≡ specs.gws b.now }
+    ensures kept { (g : _) → result ≡ Some g → g.pos ≤ length b.now + 1 }
+{
+    let mut f = b.len() + 1;
+    let mut cur = Gw { pos: 13 + gct_len(b), tr: false, ti: 0 };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match gw_step(b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+fn lct_len(b: &[u8], q: usize) -> usize
+    requires { q ≤ 4294967296 }
+    ensures value { result ≡ specs.lct_len b.now q }
+    ensures small { result ≤ 768 }
+{
+    if flag(at(b, q + 9), 7) { table_len(at(b, q + 9)) } else { 0 }
+}
+
+/// The frame's descriptor (`specs.frame_ok`).
+fn frame_ok(lim: usize, b: &[u8], q: usize) -> bool
+    requires { q ≤ 4294967296 }
+    ensures value { result ≡ specs.frame_ok lim b.now q }
+    ensures sized {
+        result ≡ true → (q + 10 ≤ length b.now) × (1 ≤ specs.frame_w b.now q) × (1 ≤ specs.frame_h b.now q)
+          × (specs.frame_w b.now q * specs.frame_h b.now q ≤ lim) × (specs.code_at b.now q < length b.now)
+          × (2 ≤ specs.byte b.now (specs.code_at b.now q)) × (specs.byte b.now (specs.code_at b.now q) ≤ 8)
+    }
+{
+    let r = q + 10 + lct_len(b, q);
+    q + 10 <= b.len() && 1 <= le16(b, q + 5) && 1 <= le16(b, q + 7) && le16(b, q + 5) * le16(b, q + 7) <= lim
+        && r < b.len() && 2 <= at(b, r) && at(b, r) <= 8
+}
+
+/// The frame's colour table (`specs.palette`).
+fn palette(b: &[u8], q: usize) -> &[u8]
+    requires { q ≤ 4294967296 } requires { specs.code_at b.now q < length b.now }
+    requires { 13 + specs.gct_len b.now ≤ length b.now }
+    ensures { result.now ≡ specs.palette b.now q }
+{
+    if flag(at(b, q + 9), 7) { piece(b, q + 10, lct_len(b, q)) } else { piece(b, 13, gct_len(b)) }
+}
+
+/// Appends n bytes, each the byte d back (flate's `specs.copy`).
+fn copy(out: &mut Vec<u8>, d: usize, n: usize)
+    ensures { out.new ≡ copy out.old d n }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let x = back(out.as_slice(), d);
+        out.push(x);
+        i += 1;
+    }
+}
+
+/// The byte d back from the end (`get_or out (length out - d) 0`).
+fn back(out: &[u8], d: usize) -> u8
+    ensures { result ≡ get_or out.now (length out.now - d) 0 }
+{
+    let j = if d <= out.len() { out.len() - d } else { 0 };
+    if j < out.len() { out[j] } else { 0 }
+}
+
+/// A non-clear, non-end code (`specs.lzw_out`).
+fn lzw_out(m: usize, n: usize, c: usize, p: usize, s: Lzw) -> Option<(bool, Lzw)>
+    requires { m ≤ 8 } requires { n ≤ 4294967296 } requires { c < 4096 }
+    requires { s.size ≤ 12 } requires { s.next ≤ 4096 } requires { length s.out ≤ n } requires { s.pl ≤ n }
+    requires { length s.starts ≤ s.next } requires { length s.lens ≤ s.next }
+    ensures value { result ≡ specs.lzw_out m n c p s }
+    ensures kept {
+        (r : _) → result ≡ Some r → (r.1.pos ≡ p) × (r.1.size ≤ 12) × (r.1.next ≤ 4096) × (length r.1.out ≤ n) × (r.1.pl ≤ n)
+          × (length r.1.starts ≤ r.1.next) × (length r.1.lens ≤ r.1.next)
+    }
+{
+    let Lzw { pos: _, size, next, more, ps, pl, mut starts, mut lens, mut out } = s;
+    let room = more && next < 4096;
+    let size2 = if room && next + 1 == (1 << size) && size < 12 { size + 1 } else { size };
+    let next2 = if room { next + 1 } else { next };
+    if room {
+        starts.push(ps);
+        lens.push(pl + 1);
+    }
+    let at = out.len();
+    if c < (1 << m) {
+        if at + 1 <= n {
+            out.push(c as u8);
+            return Some((false, Lzw { pos: p, size: size2, next: next2, more: true, ps: at, pl: 1, starts, lens, out }));
+        }
+        return None;
+    }
+    let e = if c >= (1 << m) + 2 { c - (1 << m) - 2 } else { 0 };
+    let ln = entry(&lens, e);
+    if c < next2 && ln <= n - at {
+        let st = entry(&starts, e);
+        copy(&mut out, if st <= at { at - st } else { 0 }, ln);
+        return Some((false, Lzw { pos: p, size: size2, next: next2, more: true, ps: at, pl: ln, starts, lens, out }));
+    }
+    None
+}
+
+/// One code (`specs.lzw_step`).
+fn lzw_step(m: usize, n: usize, d: &[u8], s: Lzw) -> Option<(bool, Lzw)>
+    requires { m ≤ 8 } requires { n ≤ 4294967296 } requires { length d.now ≤ 4294967296 }
+    requires { s.pos ≤ 8 * length d.now } requires { s.size ≤ 12 } requires { s.next ≤ 4096 }
+    requires { length s.out ≤ n } requires { s.pl ≤ n }
+    requires { length s.starts ≤ s.next } requires { length s.lens ≤ s.next }
+    ensures value { result ≡ specs.lzw_step m n d.now s }
+    ensures kept {
+        (r : _) → result ≡ Some r
+          → (r.1.pos ≤ 8 * length d.now) × (r.1.size ≤ 12) × (r.1.next ≤ 4096) × (length r.1.out ≤ n) × (r.1.pl ≤ n)
+            × (length r.1.starts ≤ r.1.next) × (length r.1.lens ≤ r.1.next)
+    }
+{
+    if s.pos + s.size > 8 * d.len() {
+        return None;
+    }
+    let c = flate::bits::bits(d, s.pos, s.size);
+    let p = s.pos + s.size;
+    if c == (1 << m) {
+        let Lzw { pos: _, size: _, next: _, more: _, ps: _, pl: _, starts: _, lens: _, out } = s;
+        return Some((false, Lzw { pos: p, size: m + 1, next: (1 << m) + 2, more: false, ps: 0, pl: 0,
+            starts: Vec::new(), lens: Vec::new(), out }));
+    }
+    if c == (1 << m) + 1 {
+        return Some((true, s));
+    }
+    if s.more || c < (1 << m) {
+        return lzw_out(m, n, c, p, s);
+    }
+    None
+}
+
+/// The codes up to the end of information code (`specs.lzw_all`).
+fn lzw_all(m: usize, n: usize, d: &[u8]) -> Option<Lzw>
+    requires { m ≤ 8 } requires { n ≤ 4294967296 } requires { length d.now ≤ 4294967296 }
+    ensures value { result ≡ specs.lzw_all m n d.now }
+    ensures bounded { (z : _) → result ≡ Some z → (length z.out ≤ n) × (length z.starts ≤ 4096) × (length z.lens ≤ 4096) }
+{
+    let mut f = 8 * d.len() + 1;
+    let mut cur = Lzw { pos: 0, size: m + 1, next: (1 << m) + 2, more: false, ps: 0, pl: 0,
+        starts: Vec::new(), lens: Vec::new(), out: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match lzw_step(m, n, d, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A product of numbers up to 2^16.
+fn mul16(a: usize, c: usize) -> usize
+    requires { a ≤ 65536 } requires { c ≤ 65536 }
+    ensures value { result ≡ a * c }
+    ensures small { result ≤ 4294967296 }
+{
+    a * c
+}
+
+/// A product of numbers up to 2^32 and 2^16.
+fn mul(a: usize, c: usize) -> usize
+    requires { a ≤ 4294967296 } requires { c ≤ 65536 }
+    ensures value { result ≡ a * c }
+    ensures small { result ≤ 281474976710656 }
+{
+    a * c
+}
+
+fn div(a: usize, c: usize) -> usize
+    requires { 1 ≤ c }
+    ensures value { result ≡ a / c }
+    ensures small { result ≤ a }
+{
+    a / c
+}
+
+/// The stored row of row y of a frame of h rows (`specs.row_at`).
+fn row_at(il: bool, h: usize, y: usize) -> usize
+    requires { h < 65536 } requires { y < 4294967296 }
+    ensures value { result ≡ specs.row_at il h y }
+    ensures small { result ≤ h + 3 + y }
+{
+    if !il {
+        y
+    } else if y % 8 == 0 {
+        y / 8
+    } else if y % 8 == 4 {
+        (h + 7) / 8 + y / 8
+    } else if y % 4 == 2 {
+        (h + 7) / 8 + (h + 3) / 8 + y / 4
+    } else {
+        (h + 7) / 8 + (h + 3) / 8 + (h + 1) / 4 + y / 2
+    }
+}
+
+fn argb(a: usize, r: usize, g: usize, b: usize) -> u32
+    requires { a < 256 } requires { r < 256 } requires { g < 256 } requires { b < 256 }
+    ensures { result ≡ argb a r g b }
+{
+    (a * 16777216 + r * 65536 + g * 256 + b) as u32
+}
+
+/// A colour index's pixel (`specs.colour`).
+fn colour(pal: &[u8], tr: bool, ti: usize, v: usize) -> Option<u32>
+    requires { v < 256 }
+    ensures { result ≡ specs.colour pal.now tr ti v }
+{
+    if tr && v == ti {
+        return Some(0);
+    }
+    if 3 * v + 2 < pal.len() {
+        return Some(argb(255, pal[3 * v] as usize, pal[3 * v + 1] as usize, pal[3 * v + 2] as usize));
+    }
+    None
+}
+
+/// Pixel i of the screen (`specs.screen_px`).
+fn screen_px(b: &[u8], q: usize, pal: &[u8], tr: bool, ti: usize, idx: &[u8], i: usize) -> Option<u32>
+    requires { q ≤ 4294967296 } requires { i < 4294967296 } requires { 1 ≤ specs.screen_w b.now }
+    requires { pal.now ≡ specs.palette b.now q }
+    ensures { result ≡ specs.screen_px b.now q tr ti idx.now i }
+{
+    let sw = le16(b, 6);
+    let x = i % sw;
+    let y = div(i, sw);
+    let l = le16(b, q + 1);
+    let t = le16(b, q + 3);
+    let fw = le16(b, q + 5);
+    let fh = le16(b, q + 7);
+    if l <= x && x < l + fw && t <= y && y < t + fh {
+        let row = row_at(flag(at(b, q + 9), 6), fh, y - t);
+        return colour(pal, tr, ti, at(idx, mul(row, fw) + (x - l)));
+    }
+    Some(0)
+}
+
+/// One pixel (`specs.px_step`).
+fn px_step(b: &[u8], q: usize, pal: &[u8], tr: bool, ti: usize, idx: &[u8], n: usize, s: Px) -> Option<(bool, Px)>
+    requires { q ≤ 4294967296 } requires { n ≤ 4294967296 } requires { 1 ≤ specs.screen_w b.now }
+    requires { pal.now ≡ specs.palette b.now q }
+    requires { s.i ≤ n } requires { length s.out ≡ s.i }
+    ensures value { result ≡ specs.px_step b.now q tr ti idx.now n s }
+    ensures kept { (r : _) → result ≡ Some r → (r.1.i ≤ n) × (length r.1.out ≡ r.1.i) × (r.0 ≡ true → r.1.i ≡ n) }
+{
+    if s.i == n {
+        return Some((true, s));
+    }
+    let v = match screen_px(b, q, pal, tr, ti, idx, s.i) {
+        None => return None,
+        Some(v) => v,
+    };
+    let Px { i, mut out } = s;
+    out.push(v);
+    Some((false, Px { i: i + 1, out }))
+}
+
+/// The screen's pixels (`specs.pixels`).
+fn pixels(b: &[u8], q: usize, pal: &[u8], tr: bool, ti: usize, idx: &[u8], n: usize) -> Option<Px>
+    requires { q ≤ 4294967296 } requires { n ≤ 4294967296 } requires { 1 ≤ specs.screen_w b.now }
+    requires { pal.now ≡ specs.palette b.now q }
+    ensures value { result ≡ specs.pixels b.now q tr ti idx.now n }
+    ensures all { (p : _) → result ≡ Some p → length p.out ≡ n }
+{
+    let mut f = n + 1;
+    let mut cur = Px { i: 0, out: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match px_step(b, q, pal, tr, ti, idx, n, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The first frame of GIF file `b` on its logical screen, if the file is well formed up to the
+/// end of that frame's data, the screen is at most 16384 pixels each way, and the screen and the
+/// frame have at most `lim` pixels each (`specs.decode`).
+pub fn decode(b: &[u8], lim: usize) -> Option<Image>
+    ensures value { result ≡ specs.decode lim b.now }
+    ensures sized {
+        (img : _) → result ≡ Some img
+          → (1 ≤ img.width) × (img.width ≤ 16384) × (1 ≤ img.height) × (img.height ≤ 16384)
+            × (img.width * img.height ≤ lim) × (length img.pixels ≡ img.width * img.height)
+    }
+{
+    if !header_ok(lim, b) {
+        return None;
+    }
+    let g = match gws(b) {
+        None => return None,
+        Some(g) => g,
+    };
+    let q = g.pos;
+    if !frame_ok(lim, b, q) {
+        return None;
+    }
+    let r = q + 10 + lct_len(b, q);
+    let u = match subs(b, r + 1) {
+        None => return None,
+        Some(u) => u,
+    };
+    let n = mul16(le16(b, q + 5), le16(b, q + 7));
+    let z = match lzw_all(at(b, r), n, &u.dat) {
+        None => return None,
+        Some(z) => z,
+    };
+    if z.out.len() != n {
+        return None;
+    }
+    let sw = le16(b, 6);
+    let sh = le16(b, 8);
+    match pixels(b, q, palette(b, q), g.tr, g.ti, &z.out, sw * sh) {
+        None => None,
+        Some(p) => Some(Image { width: sw, height: sh, pixels: p.out }),
+    }
+}
