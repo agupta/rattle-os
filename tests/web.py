@@ -283,6 +283,30 @@ FORM_HTML = b"""<!DOCTYPE html><html><head><title>Forms</title></head><body><h1>
 </body></html>
 """
 
+# Wave 19 (forms2): a form whose controls are typed into in the page (tests/forms.py): a text
+# field, a password, a hidden field and a submit button, posted to /echo.
+INLINE_HTML = b"""<!DOCTYPE html><html><head><title>Sign in</title></head><body><h1>Sign in</h1>
+<form action="/echo" method="post"><p>Name: <input name="user" value="ann"></p>
+<p>Password: <input type="password" name="pw"></p>
+<input type="hidden" name="t" value="7"><input type="submit" name="go" value="Sign in"></form>
+<p>Values stay in the page.</p>
+</body></html>
+"""
+
+# Its form as written, for the model's submissions: the action, POST, and its controls in order
+# (name, kind: t text, p password, h hidden, s submit; own value). Control number i of the page is
+# control i here (one form).
+INLINE_FORM = (b"/echo", True, [("user", "t", b"ann"), ("pw", "p", b""), ("t", "h", b"7"), ("go", "s", b"Sign in")])
+
+
+def form_body(pairs):
+    """The URL Standard's urlencoded serialization of name-value pairs."""
+    def enc(b):
+        return b"".join(b"+" if c == 32 else bytes([c]) if c in b"*-._" or chr(c).isalnum() and c < 128
+                        else b"%%%02X" % c for c in b)
+    return b"&".join(enc(n) + b"=" + enc(v) for n, v in pairs)
+
+
 # Wave 18: cookies (tests/cookies.py). /login.html has a form that POSTs to /login, which answers
 # with a 303 to /secret and four Set-Cookie headers: a plain one, a Secure one (never sent over
 # http), one for another domain (refused) and one for the parent domain web.test (kept). /secret
@@ -308,6 +332,7 @@ def cookie_answer(path, head):
 PAGES = {
     "/login.html": (b"200 OK", b"text/html", LOGIN_HTML, b""),
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
+    "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
@@ -576,6 +601,30 @@ class Web(model.Browser):
             if pic is not None:
                 p.add_picture(t, pic)
                 self.pics += 1
+
+    def submit(self, j):
+        """Wave 19: `Effect::Submit(j)` on a page whose form is known here (`INLINE_FORM`): the form
+        data from the controls' values shown in the page (field blocks: a key's number is its
+        control's), the button pressed if control j is one; answered by the echo page."""
+        if not self.page.target.endswith(b"/inline.html"):
+            return
+        action, post, controls = INLINE_FORM
+        fields = model.fields_of(self.page.data)
+        shown = {int(k[1:5]): v for k, v in fields}
+        key = fields[j][0]
+        pressed = int(key[1:5]) if key[:1] == b"s" else None
+        pairs = []
+        for i, (name, kind, own) in enumerate(controls):
+            if kind in "tp":
+                pairs.append((name.encode(), shown.get(i, own)))
+            elif kind == "h" or (kind == "s" and i == pressed):
+                pairs.append((name.encode(), own))
+        body = form_body(pairs)
+        url = resolve(self.page.target, action)
+        self.loads.append((action, url))
+        self.history.append(self.page)
+        self.page = model.Page(url, echo_page(b"POST", action, body))
+        self.page.secure = False
 
     def mark(self):
         if self.page.secure:

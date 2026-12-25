@@ -1272,3 +1272,36 @@ From `image` on the display:
 - **A consuming builder** (`fn with_cookies(self, …) -> Secure` with `let mut s = self; s.f.x = …;
   s`) proves `result.core.fetch ≡ record self.core.fetch { … }` with no hand proof. Callers can
   chain it onto a constructor without changing the constructor's clause.
+
+## Controls in the page (wave 19, forms2)
+
+- **`rw e` with `e : b.page.selected ≡ Some k` rewrites `b` itself**: the goal shows
+  `record b { page = record b.page { selected = Some k } }` afterwards. State the helper lemma for
+  that record (`let b2 = record b { … } in … follow_at-size b2 …`). If `rw` then complains that
+  the left side is gone, name the definition to unfold: `rw (e, follow) …`, not `rw (e, e) …`.
+- **An `elim` on an `Option` inside a spec function's body is hard for the tactic and for
+  `rw`**: write the branch as its own function by pattern (`follow_at b k None = …`,
+  `follow_at b k (Some j) = …`), or as `cond (opt_some o) … (… opt_val o …)`. Lemmas then take
+  `o` as an argument and need no equation. An `elim … as (λ o. …)` written inside a `rw (…)`
+  argument fails ("`elim` needs its type here"): give it a typed `let` or a helper lemma.
+- **One new branch in a transition function can stop the tactic proving a frame fact** (here
+  "a step keeps the columns") that it used to find alone. Prove it as a lemma
+  (`step-size`: one `bool-cases` per `cond`) and give the clause by hand: `ap (λ s. s.columns) n ∙
+  k.0`, with `n` from `known.end-self ∙ ap (λ r. r.0) known.apply-out.ensures.value`.
+- **Indexing a `Vec` of pairs**: the proof shape of `browser-impl-Page-field_of-returns`:
+  `rw way.deref.ensures.value at way.element-value.is` gives `get_elem? v j ≡ Some x`,
+  `found-get_or` turns it into `get_or`, the `inr` side is `get_or-eq_default`. A pair result is
+  built with two `ap (λ z. (z, …))` steps.
+- **Avoid `s + i` overflow goals by counting from the other end**: nav's `form_at` returns the
+  place `r` in the form instead of the form's first number, and `shown_of` matches
+  `key_num k + r ≡ n + i`; with `key_num` bounded by a clause (`small { result < 300000 }`) the
+  default tactic proves the additions.
+- **A wrapper function gives a second clause cheaply**: `field_submission` calls
+  `field_submission_in` (value clause only) and its `shown` clause is a hand proof from
+  `known.field_submission_in.ensures.value` and the lemma.
+- **Spec-only mutations are enough to check a lemma**: change the spec function (not the code) and
+  look for the lemma's error in the build output; the code's own clause fails too, but later.
+- **Reading a model builder's count beside a fold**: carrying the forms reader's count in the
+  builder's fold state (`(Builder × Ctx) × (Bool × ℕ)`) and an invariant `FormOk` (the count is
+  `length (ctl_list (foldl fstep fs0 d))`) let html prove "the field's number is its control's"
+  with no second pass over the tokens.

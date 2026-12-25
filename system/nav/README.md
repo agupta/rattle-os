@@ -399,7 +399,8 @@ button) and the programs' routing, by `tests/forms.py` (GET typed, GET by button
 by button, an https page's form to http refused) and `src/tests.rt` (`form_submissions`). The
 dumps `build/forms-{a,b,c}.ppm` are not compared with a model.
 
-Not established: that the values a submission sends are the ones the panel showed is by
+Not established (wave 17; wave 19 adds the in-page path, above, whose values are proved to be
+those shown): that the values a submission sends are the ones the panel showed is by
 construction (`request` passes the panel's values to `submission`), not a clause; the panel
 replaces the brief's "n/p selection inside the page": fields are listed in a panel, not drawn in
 the page's text (html's document has no field blocks, so a field's label text is in the page and
@@ -407,6 +408,46 @@ its box only in the panel). Not supported: `multipart/form-data`, `enctype`, che
 selects, files, a textarea's text content (its initial value is its `value` attribute), the
 button's own label text (a `<button>` shows its value), `formaction`, character sets other than
 the page's bytes.
+
+### Forms in the page (wave 19, forms2: `specs/Form.antt`, `lemmas/Shown.antt`, `src/form.rt`)
+
+The browser shows a page's controls in the page (html's field blocks, keys `l` + four-digit
+control number) and asks for a submission with `browse::Effect::Submit(j)` (Enter in a text field
+or on a submit button). `Session::input`/`input_wait` hand it to `Session::submit_field(j)`:
+`form::field_submission(page address, page_forms(), doc::fields of the bytes shown, key of control
+j)`; the request goes to `Session::submit` (so `Posted`, `pending`, the jar as for the panel), and
+`Outcome::submitted` (new field) carries a copy of the request, or the refusal, for the program's
+log.
+
+`field_submission page fms fs k` (spec): `key_num k` (the key's bytes 1-4 as digits) is the
+control number; `form_at fms n` walks the forms (control numbers form after form, as html's
+`controls (forms_of …)` counts them) to the form holding it and its place `r` there; the values
+are `vals_go`: for field `i` of that form, the value of the first field block whose number is
+`n - r + i` (`shown_of`), else the field's own value; the button pressed is `r` if the key's
+letter is `s`, else none. Then wave 17's `submission` (unchanged, so all its clauses apply: GET/
+POST, `NotWeb`, `Insecure`, `form_data`: checked boxes/hidden/... as before).
+
+Proved: `field_submission`, `value` (code = spec) and **`shown`**: `ShownSub page fms fs k res`:
+the result is `submission page fm vs p` for the form `fm` that `form_at` finds, `length vs ≡ length
+fm.fields`, and for every field `i` of the form shown in the page (`shown_of fs (n + i) r ≡ Some
+w`), `get_or vs i [] ≡ w`: **the value submitted for it is the value shown**. Lemmas `vals-len`,
+`vals-get`, `field-sub-shown`. With html's `fields` clause (a field block numbered `m` is the
+`m`-th control of `forms_of`, its value that control's at load) and browse's (only typing changes
+a value, in the bytes shown), this is "submitted = shown" from the page's HTML to the request.
+Mutation check: `vals_go` taking the field's own value even when one is shown: `vals-get` fails.
+
+The wave-17 statements are kept as they were (`submission`, `form_data`, `Posted`): the in-page
+path calls them unchanged, so for forms of text, hidden and submit controls only, the request is
+the wave-17 one with the values shown.
+
+Kept: the `f` panel (`formview`), as before (a second way to fill and submit a form).
+
+Tested: `src/tests.rt` `field_submissions` (two forms, a hidden field never shown, Enter in a
+text field, a button, a control of no form); `tests/forms.py` on the network.
+
+Not established: that `page_forms()` are the forms of the bytes shown (nav keeps the last
+response's forms; a page brought back by `b` has none, so its controls do not submit); checkboxes,
+radios, selects (html shows checkboxes/radios as controls only shown, with no state).
 
 ### Mutation checks
 

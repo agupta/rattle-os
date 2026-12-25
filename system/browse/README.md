@@ -202,6 +202,56 @@ instead of `k - 1` (`prev_link`); `first_in` stopping at the first cell with no 
 (`first_in`); a relayout dropping the selection (`relaid`); the page drawn with no selection
 (`draw_page`'s pixel proof); Enter loading link `k + 1` (`follow`).
 
+### Form controls in the page (wave 19, forms2)
+
+A control is a doc `Field` block of the page's bytes (html shows the controls of a page's forms
+that way; doc lays one out as one link whose target is empty, its text `field_shown`). So `n`/`p`
+visit links and controls alike, in page order, and a click selects either. `Effect::Submit(j)`
+(new) asks the shell to submit the form of the page's control `j` (doc's `fields` of the bytes,
+in order).
+- Enter on a selected control, or a click on it (`specs.activate`): a text field (key letter
+  `t`) or password (`p`) starts being typed into: its key letter becomes `T`/`P` (doc draws its
+  value with a caret `_` after it; a password's value as `*`s); a submit button (`s`) gives
+  `[Submit(j)]`; any other control does nothing.
+- While typing into control `j` (`specs.typing_in`: the selected link is a control whose key says
+  so) every key goes to it (`specs.type_key`): printable ASCII is appended to its value (up to
+  120 bytes), Backspace erases the last byte, Esc (27) stops typing, Enter stops typing and gives
+  `[Submit(j), Redraw]` (implicit submission, no button pressed). The value is changed in the
+  page's bytes (`specs.with_field`: doc's `set_field`, printed again) and the page is laid out
+  again as `relaid` lays it out (top line in its block; selection kept if still a link).
+- Values live in the page's bytes: they stay through scrolling, resizing and the history.
+- The status line: "typing: Enter submit  Esc stop  Backspace erase" while typing, "control:
+  Enter type or press" with another control selected (`Screen`'s `selected_text`).
+- Readers: `field(j)` (key and value, `specs.field_of`), `typing()` (`specs.typing_in`).
+
+Proved (new clauses and lemmas, `lemmas/Steps.antt`):
+- `loads` (statement unchanged): controls ask for no load (`activate-loads`, `type-loads`,
+  `follow_at-loads`, `keys-loads`); `loads` reads `Submit` as no load.
+- **`values`** of `resize` (`specs.ValuesKept old.page new.page`: the same bytes, so doc's
+  `fields` of them, the controls' keys and values, are the same; lemma `fit-values`), and
+  **`scrolled`** of `step`: `j`, `k`, `d`, `u` while browsing and typing into no control keep
+  them (`scroll-values`).
+- `size` (statement unchanged): now from lemma `step-size` (the tactic no longer finds it alone).
+- The caret: it is drawn by doc's layout of the page's bytes (`field_shown` of a `T`/`P` key), so
+  it is in the page's cells by construction; there is no caret position to keep in bounds (it is
+  always after the value; editing is at the end only).
+- Code against spec (`value` of `step`, through `keys`, `follow_at`, `activate`, `type_key`,
+  `set_value`, `with_field`, `field_of`: hand proof `browser-impl-Page-field_of-returns`).
+
+**Restated (wave 19):** `step`'s **`back`** gained the hypothesis `specs.typing_in self.old.page
+≡ None` (while typing into a control, `b` is typed); lemma `step-back` likewise. In the old case
+(no control being typed into, which is every page without controls and every page freshly
+loaded) it is the old statement; `follow-then-back` is unchanged (a fresh page types into
+nothing). `follow` and `on_hit` now go through `follow_at` (a control is activated, a link
+followed as before).
+
+Mutation checks (each built, failing, restored): `scroll-values` claimed for Enter too (fails:
+Enter changes the bytes); `relaid` keeping `drop 1` of the bytes (`fit-bytes` fails).
+
+Tested: `src/tests.rt` `fields_typed_in_place` (n/p order, typing, n and b typed, Backspace, a
+resize while typing, Enter's `Submit`, the password, Esc, the button, a link still loading);
+`tests/forms.py` on the network (below).
+
 ### Pictures (wave 14)
 
 `pub struct Pic` (model `specs.Pic`: `target`, `image`, a `gfx::Surface` already composited on
@@ -331,6 +381,12 @@ the channel, `/fb` and `/disk` carry no functional contract.
 
 ### Forms (wave 17)
 
+Wave 19: the controls are also in the page (above): Enter in a text field or on a submit button
+gives `Effect::Submit`, which `nav::Session::input` turns into the form's submission with the
+values shown (`web: submit ...` is logged the same way, `web: form refused` if refused); Esc with
+nothing loading stops typing (the keyboard reader sends Esc as `Stop`); `f` while typing is typed.
+The panel stays as it was.
+
 `f` (outside the address line) opens nav's forms panel over the lower half of the page when the
 page has a form (`web: no form on this page` otherwise); while it is open it takes every key: `n`/`p`
 select, Enter types into a text field or submits by a button, Enter again submits, Backspace,
@@ -427,5 +483,11 @@ repository.
 - `web/`: whether the program's loop does what the README says (live input during a load, Esc,
   the status line, one fetch at a time, the error page chosen). This is tested by `tests/web.py`,
   not proved. Lossy networks and the timeout page are covered by `fetch`'s own tests, not this one.
+- Wave 19: checkbox, radio and select/option controls (html shows checkboxes and radios as
+  controls only shown, `v`, and `select`/`option` not at all); a `<button>` shows its value
+  (`<VALUE>`) then its text; editing anywhere but at the end of a value; a click on another
+  control while typing leaves the first one's caret drawn (its key stays `T`/`P` until it is
+  selected and Enter/Esc pressed); submitting from a page brought back with `b` (nav keeps only
+  the last response's forms).
 - The history is unbounded; there is no forward, no history of addresses, no horizontal scroll.
 - Performance: a full redraw is about 800 k pixel writes per input batch.
