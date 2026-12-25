@@ -106,7 +106,7 @@ def pre_lines(buf):
 CAP = 1114112
 RULE = "\u2500".encode() * 12
 DD_MARK = "\u00a0".encode() * 4 + b" "
-CONTROLS = {"input", "textarea", "button"}
+CONTROLS = {"input", "textarea", "button", "select"}
 NEW_START = {"hr", "blockquote", "ul", "ol", "li", "dt", "dd", "tr", "img", "td", "th"}
 NEW_END = {"blockquote", "ul", "ol", "tr", "dt", "td", "th"}
 
@@ -357,6 +357,25 @@ class Model(HTMLParser):
             return (vs[0] or "").encode("utf-8", "surrogateescape") if vs else b""
         t = first("type").lower()
         checked = any(k == "checked" for (k, v) in attrs)
+        # Wave 21: a textarea's value is its text, a select's options and the one chosen, a
+        # button's text (all from the attributes `merge` added: specs/Forms.antt).
+        value = first(" t") if tag == "textarea" else first("value")
+        opts, pick = [], 0
+        if tag == "select":
+            last, chosen = b"", None
+            for (k, v) in attrs:
+                v = (v or "").encode("utf-8", "surrogateescape")
+                if k == " v":
+                    last = v
+                elif k in (" o", " O"):
+                    if k == " O" and chosen is None:
+                        chosen = len(opts)
+                    opts.append((v, last))
+            pick = chosen or 0
+        elif tag == "button":
+            opts = [(first(" t"), first("value"))]
+        shown = value if not opts else (opts[pick][0] if pick < len(opts) else b"")
+        tail = b""
         if tag == "input":
             if t in (b"", b"text", b"search", b"password"):
                 letter = b"p" if t == b"password" else b"t"
@@ -370,10 +389,12 @@ class Model(HTMLParser):
                 letter = b"s" if t == b"submit" else b"v"
         elif tag == "button":
             letter = b"s" if t in (b"", b"submit") else b"v"
+        elif tag == "select":
+            letter, tail = b"o", b"%04d" % (pick % 10000)
         else:
             letter = b"t"
         if inform and nctl < 10000 and letter != b"h":
-            self.blocks.append(("field", letter + b"%04d" % nctl, first("value").replace(b"\n", b" ")))
+            self.blocks.append(("field", letter + b"%04d" % nctl + tail, shown.replace(b"\n", b" ")))
 
     def handle_endtag(self, tag):
         if tag == "form":
@@ -488,9 +509,95 @@ def render(blocks):
     return out
 
 
+class Recorder(HTMLParser):
+    """The parser's events, in order, for `merge`."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.events = []
+
+    def handle_starttag(self, tag, attrs):
+        self.events.append(("start", tag, list(attrs)))
+
+    def handle_startendtag(self, tag, attrs):
+        self.events.append(("startend", tag, list(attrs)))
+
+    def handle_endtag(self, tag):
+        self.events.append(("end", tag))
+
+    def handle_data(self, data):
+        self.events.append(("data", data))
+
+
+CONTENT = ("select", "textarea", "button")
+
+
+def content_attrs(n, rest):
+    """Wave 21 (specs/Forms.antt `content_of`, `content_attrs`): control n's content read from the
+    events after its start tag up to its end tag."""
+    c = {"done": False, "out": [], "inopt": False, "sel": False, "hasval": False, "val": "", "text": ""}
+
+    def flush():
+        if not c["inopt"]:
+            return list(c["out"])
+        return c["out"] + [(" v", c["val"] if c["hasval"] else c["text"]), (" O" if c["sel"] else " o", c["text"])]
+
+    for ev in rest:
+        if ev[0] in ("start", "startend"):
+            if not (c["done"] or n != "select" or ev[1] != "option"):
+                c["out"] = flush()
+                c["inopt"] = True
+                c["sel"] = any(k == "selected" for (k, v) in ev[2])
+                vs = [v for (k, v) in ev[2] if k == "value"]
+                c["hasval"] = bool(vs)
+                c["val"] = (vs[0] or "") if vs else ""
+                c["text"] = ""
+        elif ev[0] == "end":
+            if not c["done"]:
+                if ev[1] == n:
+                    c["out"], c["done"], c["inopt"] = flush(), True, False
+                elif n == "select" and ev[1] == "option":
+                    c["out"], c["inopt"] = flush(), False
+        elif ev[0] == "data":
+            if not (c["done"] or (n == "select" and not c["inopt"])):
+                c["text"] += ev[1]
+    return flush() if n == "select" else [(" t", c["text"])]
+
+
+def merge(events):
+    """Wave 21 (specs/Forms.antt `mg`): inside a form, a select's, textarea's or button's content
+    read into its start tag, and its text dropped."""
+    out, inf, inc, cn = [], False, False, ""
+    for i, ev in enumerate(events):
+        if ev[0] in ("start", "startend"):
+            merges = not inc and inf and ev[1] in CONTENT
+            out.append((ev[0], ev[1], ev[2] + content_attrs(ev[1], events[i + 1:])) if merges else ev)
+            inf = inf or ev[1] == "form"
+            if merges:
+                inc, cn = True, ev[1]
+        elif ev[0] == "end":
+            out.append(ev)
+            inf = inf and ev[1] != "form"
+            inc = inc and ev[1] != cn
+        elif not inc:
+            out.append(ev)
+    return out
+
+
 def page(html_bytes, base):
+    r = Recorder()
+    r.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    r.close()
     m = Model(base)
-    m.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    for ev in merge(r.events):
+        if ev[0] == "start":
+            m.handle_starttag(ev[1], ev[2])
+        elif ev[0] == "startend":
+            m.handle_startendtag(ev[1], ev[2])
+        elif ev[0] == "end":
+            m.handle_endtag(ev[1])
+        else:
+            m.handle_data(ev[1])
     return render(m.document())
 
 

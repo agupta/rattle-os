@@ -484,6 +484,26 @@ Not established: that the blocks shown are only ever changed by typing, toggling
 (browse's and nav's steps are proved one by one, not as one statement over a session); `choose`
 assumes `page_forms()` are the forms of the bytes shown (see wave 19 above).
 
+### Selects (wave 21, forms3 step 2)
+
+html's `SelectField` has its options (text, value) and the one chosen (`pick`); its block's key is
+`o` + number + chosen option's number. `form_data` sends a select as `(name, value of the option
+chosen)` (`kind_entry`; nothing if it has no options). `shown_form` also sets a select's `pick`
+from its block's key (`sel_key`, `key_pick`: bytes 5-8; `pick_from`). `ShownSub` (restated above
+in this wave) gained `opts` in `SameBut` and the clause: for every field shown with key `kk`,
+`fm2`'s pick is `pick_from (Some kk) …` — **the option submitted is the one shown** (lemma
+`ons-pick`). Enter or Space on a select gives `Choose(j)`; `form::choose` then replaces the
+select's block by html's block of the same control with its next option (`next_field`: `(p + 1)
+% length opts`; `cyc_one`, `cyc_all`; html's exported `ctl_key`/`ctl_value`). `ChooseOk` gained
+the clause `CycOk` (that block becomes `(ctl_key n c2, ctl_value c2)`, every other block stays),
+and its "nothing changes" clause the hypothesis `sel_key k ≡ false`. Lemmas `cyc-ok`, `choose-ok`.
+`plain_fields` excludes selects (so `field-sub-plain`, the wave-19 statement, covers forms with
+text, password, hidden, submit and shown controls only). Mutation checks: `pick_from` ignoring the
+key (spec and code): `ons-pick` fails; `cyc_one` keeping the block (spec and code): `cyc-ok`
+fails. Tested: `tests.rt` `selects_submitted_and_cycled`; `tests/forms.py` (`/checks.html`'s
+select, cycled once, submitted as shown, and as loaded). The `f` panel shows a select as shown
+only and submits its option chosen at load.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

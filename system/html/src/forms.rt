@@ -1,9 +1,9 @@
 //! The forms of a page's tokens (`specs/Forms.antt`, wave 17). Each function equals the spec
 //! function of the same name.
 
-use crate::bytes::{copy, lower, same};
+use crate::bytes::{copy, lower, push_all, same};
 use crate::url::link_target;
-use crate::{Attr, Field, FieldKind, Form, FormsState, Token};
+use crate::{Attr, Content, Field, FieldKind, Form, FormsState, OptsState, Token};
 use std::mem;
 
 pub(crate) fn attr_or(n: &[u8], attrs: &[Attr]) -> Vec<u8>
@@ -66,6 +66,8 @@ pub(crate) fn field_kind(n: &[u8], attrs: &[Attr]) -> FieldKind
     } else if same(n, b"button") {
         let t = lows(attr_or(b"type", attrs).as_slice());
         button_kind(t.as_slice())
+    } else if same(n, b"select") {
+        FieldKind::SelectField
     } else {
         FieldKind::TextField
     }
@@ -74,7 +76,153 @@ pub(crate) fn field_kind(n: &[u8], attrs: &[Attr]) -> FieldKind
 pub(crate) fn is_control(n: &[u8]) -> bool
     ensures { result ≡ specs.is_control n.now }
 {
-    same(n, b"input") || same(n, b"textarea") || same(n, b"button")
+    same(n, b"input") || same(n, b"textarea") || same(n, b"button") || same(n, b"select")
+}
+
+fn is_content(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_content n.now }
+{
+    same(n, b"select") || same(n, b"textarea") || same(n, b"button")
+}
+
+fn ostep(s: &mut OptsState, a: &Attr)
+    ensures { s.new ≡ specs.ostep s.old a.now }
+{
+    if same(a.name.as_slice(), b" v") {
+        s.last = copy(a.value.as_slice());
+    } else if same(a.name.as_slice(), b" o") {
+        s.list.push((copy(a.value.as_slice()), copy(s.last.as_slice())));
+    } else if same(a.name.as_slice(), b" O") {
+        if s.pick.is_none() {
+            s.pick = Some(s.list.len());
+        }
+        s.list.push((copy(a.value.as_slice()), copy(s.last.as_slice())));
+    }
+}
+
+/// A select's options from the attributes `merge` gave its tag (`specs.opts_state`).
+fn opts_state(attrs: &[Attr]) -> OptsState
+    ensures { result ≡ specs.opts_state attrs.now }
+{
+    let mut s = OptsState { list: Vec::new(), last: Vec::new(), pick: None };
+    for a in attrs {
+        ostep(&mut s, a);
+    }
+    s
+}
+
+fn opts_of(n: &[u8], attrs: &[Attr]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.opts_of n.now attrs.now }
+{
+    if same(n, b"select") {
+        opts_state(attrs).list
+    } else if same(n, b"button") {
+        let mut out = Vec::new();
+        out.push((attr_or(b" t", attrs), attr_or(b"value", attrs)));
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+fn pick_of(n: &[u8], attrs: &[Attr]) -> usize
+    ensures { result ≡ specs.pick_of n.now attrs.now }
+{
+    if same(n, b"select") {
+        match opts_state(attrs).pick {
+            Some(x) => x,
+            None => 0,
+        }
+    } else {
+        0
+    }
+}
+
+fn value_of(n: &[u8], attrs: &[Attr]) -> Vec<u8>
+    ensures { result ≡ specs.value_of n.now attrs.now }
+{
+    if same(n, b"textarea") {
+        attr_or(b" t", attrs)
+    } else {
+        attr_or(b"value", attrs)
+    }
+}
+
+fn flush(c: &Content) -> Vec<Attr>
+    ensures { result ≡ specs.cflush c.now }
+{
+    let mut out = Vec::new();
+    for a in c.out.as_slice() {
+        out.push(Attr { name: copy(a.name.as_slice()), value: copy(a.value.as_slice()) });
+    }
+    if c.inopt {
+        let v = if c.hasval { copy(c.val.as_slice()) } else { copy(c.text.as_slice()) };
+        out.push(Attr { name: copy(b" v"), value: v });
+        let nm = if c.sel { copy(b" O") } else { copy(b" o") };
+        out.push(Attr { name: nm, value: copy(c.text.as_slice()) });
+    }
+    out
+}
+
+/// One token of control `n`'s content (`specs.cstep`).
+fn cstep(n: &[u8], c: &mut Content, t: &Token)
+    ensures { c.new ≡ specs.cstep n.now c.old t.now }
+{
+    match t {
+        Token::Start(m, attrs) => {
+            if !(c.done || !same(n, b"select") || !same(m.as_slice(), b"option")) {
+                c.out = flush(c);
+                c.inopt = true;
+                c.sel = has_attr(b"selected", attrs.as_slice());
+                c.hasval = has_attr(b"value", attrs.as_slice());
+                c.val = attr_or(b"value", attrs.as_slice());
+                c.text = Vec::new();
+            }
+        }
+        Token::End(m) => {
+            if !c.done {
+                if same(m.as_slice(), n) {
+                    c.out = flush(c);
+                    c.done = true;
+                    c.inopt = false;
+                } else if same(n, b"select") && same(m.as_slice(), b"option") {
+                    c.out = flush(c);
+                    c.inopt = false;
+                }
+            }
+        }
+        Token::Text(x) => {
+            if !(c.done || (same(n, b"select") && !c.inopt)) {
+                push_all(&mut c.text, x.as_slice());
+            }
+        }
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
+    }
+}
+
+/// Control `n`'s content: the tokens after its start tag read up to its end tag
+/// (`specs.content_of`).
+fn content_of(n: &[u8], rest: &[Token]) -> Content
+    ensures { result ≡ specs.content_of n.now rest.now }
+{
+    let mut c = Content { done: false, out: Vec::new(), inopt: false, sel: false, hasval: false, val: Vec::new(), text: Vec::new() };
+    for t in rest {
+        cstep(n, &mut c, t);
+    }
+    c
+}
+
+fn content_attrs(n: &[u8], c: &Content) -> Vec<Attr>
+    ensures { result ≡ specs.content_attrs n.now c.now }
+{
+    if same(n, b"select") {
+        flush(c)
+    } else {
+        let mut out = Vec::new();
+        out.push(Attr { name: copy(b" t"), value: copy(c.text.as_slice()) });
+        out
+    }
 }
 
 /// Whether `attrs` has an attribute named `n` (`specs.has_attr`).
@@ -94,9 +242,11 @@ pub(crate) fn field_of(n: &[u8], attrs: &[Attr]) -> Field
 {
     let kind = field_kind(n, attrs);
     let name = attr_or(b"name", attrs);
-    let value = attr_or(b"value", attrs);
+    let value = value_of(n, attrs);
     let on = has_attr(b"checked", attrs);
-    Field { kind, name, value, on }
+    let opts = opts_of(n, attrs);
+    let pick = pick_of(n, attrs);
+    Field { kind, name, value, on, opts, pick }
 }
 
 fn form_of(base: &[u8], attrs: &[Attr]) -> Form
@@ -167,13 +317,14 @@ fn fstep(base: &[u8], s: &mut FormsState, t: &Token)
 /// and every field's name and value are the attribute bytes of a control start tag of the page.
 pub fn forms(toks: &[Token], base: &[u8]) -> Vec<Form>
     ensures value { result ≡ specs.forms_of base.now toks.now }
-    ensures from { specs.AllForms base.now toks.now result }
+    ensures from { specs.AllForms base.now (specs.merge_toks toks.now) result }
 {
-    forms_text(toks, base)
+    let m = merge(toks);
+    forms_text(m.as_slice(), base)
 }
 
 fn forms_text(toks: &[Token], base: &[u8]) -> Vec<Form>
-    ensures { result ≡ specs.forms_of base.now toks.now }
+    ensures { result ≡ specs.forms0 base.now toks.now }
 {
     let mut s = FormsState { done: Vec::new(), cur: no_form(), inside: false };
     for t in toks {
@@ -181,4 +332,114 @@ fn forms_text(toks: &[Token], base: &[u8]) -> Vec<Form>
     }
     fclose(&mut s);
     s.done
+}
+
+fn copy_attrs(attrs: &[Attr], extra: &[Attr]) -> Vec<Attr>
+    ensures { result ≡ attrs.now ++ extra.now }
+{
+    let mut out = Vec::new();
+    for a in attrs {
+        out.push(Attr { name: copy(a.name.as_slice()), value: copy(a.value.as_slice()) });
+    }
+    for b in extra {
+        out.push(Attr { name: copy(b.name.as_slice()), value: copy(b.value.as_slice()) });
+    }
+    out
+}
+
+fn merges(inf: bool, inc: bool, n: &[u8]) -> bool
+    ensures { result ≡ specs.merges inf inc n.now }
+{
+    !inc && inf && is_content(n)
+}
+
+/// What token `t` becomes (`specs.mg_out`), the tokens after it being `rest`.
+fn mg_out(out: &mut Vec<Token>, inf: bool, inc: bool, t: &Token, rest: &[Token])
+    ensures { out.new ≡ out.old ++ specs.mg_out inf inc t.now rest.now }
+{
+    match t {
+        Token::Start(n, attrs) => {
+            if merges(inf, inc, n.as_slice()) {
+                let c = content_of(n.as_slice(), rest);
+                let extra = content_attrs(n.as_slice(), &c);
+                out.push(Token::Start(copy(n.as_slice()), copy_attrs(attrs.as_slice(), extra.as_slice())));
+            } else {
+                out.push(Token::Start(copy(n.as_slice()), copy_attrs(attrs.as_slice(), &[])));
+            }
+        }
+        Token::End(n) => out.push(Token::End(copy(n.as_slice()))),
+        Token::Text(x) => {
+            if !inc {
+                out.push(Token::Text(copy(x.as_slice())));
+            }
+        }
+        Token::Comment(x) => out.push(Token::Comment(copy(x.as_slice()))),
+        Token::Doctype(x) => out.push(Token::Doctype(copy(x.as_slice()))),
+    }
+}
+
+fn st_inf(inf: bool, t: &Token) -> bool
+    ensures { result ≡ specs.st_inf inf t.now }
+{
+    match t {
+        Token::Start(n, _) => inf || same(n.as_slice(), b"form"),
+        Token::End(n) => inf && !same(n.as_slice(), b"form"),
+        Token::Text(_) => inf,
+        Token::Comment(_) => inf,
+        Token::Doctype(_) => inf,
+    }
+}
+
+fn st_inc(inf: bool, inc: bool, cn: &[u8], t: &Token) -> bool
+    ensures { result ≡ specs.st_inc inf inc cn.now t.now }
+{
+    match t {
+        Token::Start(n, _) => inc || merges(inf, inc, n.as_slice()),
+        Token::End(n) => inc && !same(n.as_slice(), cn),
+        Token::Text(_) => inc,
+        Token::Comment(_) => inc,
+        Token::Doctype(_) => inc,
+    }
+}
+
+fn st_cn(inf: bool, inc: bool, cn: &[u8], t: &Token) -> Vec<u8>
+    ensures { result ≡ specs.st_cn inf inc cn.now t.now }
+{
+    match t {
+        Token::Start(n, _) => {
+            if merges(inf, inc, n.as_slice()) {
+                copy(n.as_slice())
+            } else {
+                copy(cn)
+            }
+        }
+        Token::End(_) => copy(cn),
+        Token::Text(_) => copy(cn),
+        Token::Comment(_) => copy(cn),
+        Token::Doctype(_) => copy(cn),
+    }
+}
+
+/// The page's tokens with each select's, textarea's and button's content inside a form read into
+/// its start tag, and its text dropped (`specs.merge`, wave 21).
+pub(crate) fn merge(toks: &[Token]) -> Vec<Token>
+    ensures { result ≡ specs.merge_toks toks.now }
+{
+    let mut out: Vec<Token> = Vec::new();
+    let mut inf = false;
+    let mut inc = false;
+    let mut cn: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        mg_out(&mut out, inf, inc, t, &toks[i + 1..]);
+        let inf2 = st_inf(inf, t);
+        let inc2 = st_inc(inf, inc, cn.as_slice(), t);
+        let cn2 = st_cn(inf, inc, cn.as_slice(), t);
+        inf = inf2;
+        inc = inc2;
+        cn = cn2;
+        i += 1;
+    }
+    out
 }

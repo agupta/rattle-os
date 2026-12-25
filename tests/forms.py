@@ -78,21 +78,26 @@ B4 = data([(b"msg", b""), (b"b", b"1")])
 INLINE = [("user", "t", b"ann"), ("pw", "p", b""), ("t", "h", b"7"), ("go", "s", b"Sign in")]
 I1 = data([(b"user", b"bob"), (b"pw", b"s3cret"), (b"t", b"7")])
 I2 = data([(b"user", b"ann"), (b"pw", b""), (b"t", b"7"), (b"go", b"Sign in")])
-# Wave 21 (forms3): checkboxes and radio buttons in the page. The form as written: its controls in
-# order (name, kind: c checkbox, r radio, h hidden, s submit; own value; checked).
+# Wave 21 (forms3): checkboxes, radio buttons and a select in the page. The form as written: its
+# controls in order (name, kind: c checkbox, r radio, o select, h hidden, s submit; own value
+# (a select's options: text, value); checked (a select's option chosen)).
 CHECKS_HTML = b"""<!DOCTYPE html><html><head><title>Order</title></head><body><h1>Order</h1>
 <form action="/echo" method="post"><p>Tea: <input type="checkbox" name="tea" checked>
 Milk: <input type="checkbox" name="milk" value="yes"></p>
 <p>Size: <input type="radio" name="size" value="s" checked> small
 <input type="radio" name="size" value="l"> large</p>
+<p>Drink: <select name="drink"><option value="t">Tea</option>
+<option selected>Coffee</option><option value="w">Water</option></select></p>
 <input type="hidden" name="k" value="2"><input type="submit" name="go" value="Order"></form>
 </body></html>
 """
 CHECKS_FORM = (b"/echo", True, [("tea", "c", b"", True), ("milk", "c", b"yes", False), ("size", "r", b"s", True),
-                                ("size", "r", b"l", False), ("k", "h", b"2", False), ("go", "s", b"Order", False)])
+                                ("size", "r", b"l", False),
+                                ("drink", "o", [(b"Tea", b"t"), (b"Coffee", b"Coffee"), (b"Water", b"w")], 1),
+                                ("k", "h", b"2", False), ("go", "s", b"Order", False)])
 web.PAGES["/checks.html"] = (b"200 OK", b"text/html", CHECKS_HTML, b"")
-C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"k", b"2"), (b"go", b"Order")])
-C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"k", b"2"), (b"go", b"Order")])
+C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"k", b"2"), (b"go", b"Order")])
+C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"k", b"2"), (b"go", b"Order")])
 
 REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), get(b"/inline.html"), post(b"/echo", I2),
             get(b"/checks.html"), post(b"/echo", C1), get(b"/checks.html"), post(b"/echo", C2),
@@ -121,6 +126,11 @@ class Inline(web.Web):
         key = fields[j][0]
         n = int(key[1:5])
         name, kind = f[2][n][0], f[2][n][1]
+        if key[:1] == b"o" and kind == "o" and f[2][n][2]:
+            opts = f[2][n][2]
+            pick = (int(key[5:9]) + 1) % len(opts)
+            self.page.set_field(j, b"o%04d%04d" % (n, pick), opts[pick][0])
+            return
         if key[:1] not in (b"r", b"R") or kind != "r":
             return
         for i, (k, v) in enumerate(fields):
@@ -147,6 +157,10 @@ class Inline(web.Web):
                 pairs.append((name.encode(), own))
             elif kind in "cr" and (shown[i][0][:1] in (b"C", b"R") if i in shown else on):
                 pairs.append((name.encode(), own or b"on"))
+            elif kind == "o":
+                pick = int(shown[i][0][5:9]) if i in shown else on
+                if pick < len(own):
+                    pairs.append((name.encode(), own[pick][1]))
         body = web.form_body(pairs)
         url = web.resolve(self.page.target, action)
         self.loads.append((action, url))
@@ -169,15 +183,16 @@ def inline_steps():
         ("dump", "f"),
         ("keys", ["g"] + web.typed(SITE + "/inline.html") + ["ret"]),
         ("keys", ["n", "n", "n", "ret"]),
-        # Wave 21: tea checked and size s chosen as loaded; clear tea with Space, check milk with
-        # Enter, choose size l with Space (s cleared), dump; submit by the button.
+        # Wave 21: tea checked, size s chosen and Coffee as loaded; clear tea with Space, check
+        # milk with Enter, choose size l with Space (s cleared), Enter on the select (Water),
+        # dump; submit by the button.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
-        ("keys", ["n", "spc", "n", "ret", "n", "n", "spc"]),
+        ("keys", ["n", "spc", "n", "ret", "n", "n", "spc", "n", "ret"]),
         ("dump", "g"),
         ("keys", ["n", "ret"]),
-        # As loaded, submitted by the button: tea on, size s.
+        # As loaded, submitted by the button: tea on, size s, Coffee.
         ("keys", ["g"] + web.typed(SITE + "/checks.html") + ["ret"]),
-        ("keys", ["n", "n", "n", "n", "n", "ret"]),
+        ("keys", ["n", "n", "n", "n", "n", "n", "ret"]),
     ]
 
 
@@ -317,7 +332,7 @@ def main():
                 model_ok = False
     checks = [
         (model_ok, "the inline dumps d, e, f, g match the model, pixel for pixel"),
-        ("web: submit POST %s/echo body %s\n" % (SITE, C1.decode()) in text, "checkboxes and radios: the states shown"),
+        ("web: submit POST %s/echo body %s\n" % (SITE, C1.decode()) in text, "checkboxes, radios and a select: the states shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, C2.decode()) in text, "checkboxes and radios as loaded (checked)"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I1.decode()) in text, "Enter in the password: the values shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I2.decode()) in text, "the button: its own values and the button"),

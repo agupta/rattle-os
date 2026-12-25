@@ -98,6 +98,11 @@ fn kind_entry(k: FieldKind, f: &Field, v: Vec<u8>, pressed: bool, out: &mut Vec<
                 out.push((copy(f.name.as_slice()), or_on(f.value.as_slice())));
             }
         }
+        FieldKind::SelectField => {
+            if f.pick < f.opts.len() {
+                out.push((copy(f.name.as_slice()), copy(f.opts[f.pick].1.as_slice())));
+            }
+        }
     }
 }
 
@@ -273,10 +278,26 @@ fn key_on(k: &[u8]) -> bool
     k.len() > 0 && (k[0] == 67 || k[0] == 82)
 }
 
-fn copy_field(f: &Field, on: bool) -> Field
-    ensures { result ≡ record f.now { on = on } }
+fn copy_field(f: &Field, on: bool, pick: usize) -> Field
+    ensures { result ≡ record f.now { on = on; pick = pick } }
 {
-    Field { kind: f.kind, name: copy(f.name.as_slice()), value: copy(f.value.as_slice()), on }
+    Field { kind: f.kind, name: copy(f.name.as_slice()), value: copy(f.value.as_slice()), on,
+            opts: copy_pairs(f.opts.as_slice()), pick }
+}
+
+/// Whether key `k` is a select's (`specs.sel_key`: `o`).
+fn sel_key(k: &[u8]) -> bool
+    ensures { result ≡ specs.sel_key k.now }
+{
+    k.len() > 0 && k[0] == 111
+}
+
+/// The option a select's key says is chosen (`specs.key_pick`: bytes 5 to 8 as digits).
+fn key_pick(k: &[u8]) -> usize
+    ensures { result ≡ specs.key_pick k.now }
+    ensures small { result < 300000 }
+{
+    digit_at(k, 5) * 1000 + digit_at(k, 6) * 100 + digit_at(k, 7) * 10 + digit_at(k, 8)
 }
 
 /// Form `fm` (holding control number `n` at place `r`) as the page shows it: its checkboxes and
@@ -289,11 +310,11 @@ fn shown_form(fm: &Form, fs: &[(Vec<u8>, Vec<u8>)], n: usize, r: usize) -> Form
     let mut fields = Vec::new();
     let mut i: usize = 0;
     for f in fm.fields.as_slice() {
-        let on = match shown_key(fs, n + i, r) {
-            None => f.on,
-            Some(k) => key_on(k.as_slice()),
+        let (on, pick) = match shown_key(fs, n + i, r) {
+            None => (f.on, f.pick),
+            Some(k) => (key_on(k.as_slice()), if sel_key(k.as_slice()) { key_pick(k.as_slice()) } else { f.pick }),
         };
-        fields.push(copy_field(f, on));
+        fields.push(copy_field(f, on, pick));
         i += 1;
     }
     Form { action: copy(fm.action.as_slice()), post: fm.post, fields }
@@ -353,6 +374,45 @@ fn is_radio(k: FieldKind) -> bool
         FieldKind::RadioField => true,
         _ => false,
     }
+}
+
+fn is_select(k: FieldKind) -> bool
+    ensures { result ≡ specs.is_select k }
+{
+    match k {
+        FieldKind::SelectField => true,
+        _ => false,
+    }
+}
+
+/// A select's next option after option `p` (`specs.next_field`).
+fn next_field(c: &Field, p: usize) -> Field
+    requires { 0 < length c.now.opts }
+    requires { p < 300000 }
+    ensures { result ≡ specs.next_field c.now p }
+{
+    copy_field(c, c.on, (p + 1) % c.opts.len())
+}
+
+fn cyc_one(n: usize, c2: &Field, kv: &(Vec<u8>, Vec<u8>)) -> (Vec<u8>, Vec<u8>)
+    ensures { result ≡ specs.cyc_one n c2.now kv.now }
+{
+    let k2 = kv.0.as_slice();
+    if sel_key(k2) && key_num(k2) == n {
+        (html::ctl_key(n, c2), html::ctl_value(c2))
+    } else {
+        (copy(k2), copy(kv.1.as_slice()))
+    }
+}
+
+fn cyc_all(n: usize, c2: &Field, fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)>
+    ensures { result ≡ specs.cyc_all n c2.now fs.now }
+{
+    let mut out = Vec::new();
+    for kv in fs {
+        out.push(cyc_one(n, c2, kv));
+    }
+    out
 }
 
 fn same_name(a: &[u8], b: &[u8]) -> bool
@@ -442,6 +502,9 @@ fn choose_in(fms: &[Form], fs: &[(Vec<u8>, Vec<u8>)], k: &[u8]) -> Vec<(Vec<u8>,
         Some((fm, r)) => {
             if r < fm.fields.len() && radio_key(k) && is_radio(fm.fields[r].kind) {
                 pick_all(fm, n, r, fm.fields[r].name.as_slice(), fs)
+            } else if r < fm.fields.len() && sel_key(k) && is_select(fm.fields[r].kind) && fm.fields[r].opts.len() > 0 {
+                let c2 = next_field(&fm.fields[r], key_pick(k));
+                cyc_all(n, &c2, fs)
             } else {
                 copy_pairs(fs)
             }
