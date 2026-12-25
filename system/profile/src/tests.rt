@@ -1,15 +1,199 @@
 //! Examples. They run, and are proved safe, but their assertions are only checked when they run.
 
-use crate::{decode, encode, Profile};
+use crate::{decode, encode, save_plan, DiskOp, Error, Profile};
+use jar::Cookie;
+
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[partial]
+fn cookie(name: &[u8], value: &[u8], expiry: Option<u64>) -> Cookie {
+    let mut n = Vec::new();
+    n.extend_from_bytes(name);
+    let mut v = Vec::new();
+    v.extend_from_bytes(value);
+    let mut d = Vec::new();
+    d.extend_from_bytes(b"site.test");
+    let mut p = Vec::new();
+    p.extend_from_bytes(b"/");
+    Cookie { name: n, value: v, domain: d, path: p, host_only: true, secure: false, http_only: true, expiry }
+}
+
+#[partial]
+fn sample() -> Profile {
+    let mut p = Profile::new();
+    let mut cs = Vec::new();
+    cs.push(cookie(b"sid", b"31d4d96e407aad42", None));
+    cs.push(cookie(b"lang", b"en-US", Some(1_800_000_000)));
+    p.set_cookies(&cs);
+    p.record_visit(b"http://site.test/", b"Home", 100);
+    p.record_visit(b"http://site.test/docs", b"Docs", 200);
+    p.record_visit(b"https://other.test/", b"Other", 150);
+    assert!(p.add_bookmark(b"http://site.test/", b"Site"));
+    assert!(p.add_bookmark(b"https://other.test/", b"Other"));
+    p
+}
+
+#[partial]
+fn error_code(r: Result<Profile, Error>) -> u8 {
+    match r {
+        Ok(_) => 0,
+        Err(Error::Short) => 1,
+        Err(Error::Magic) => 2,
+        Err(Error::Version) => 3,
+        Err(Error::Checksum) => 4,
+        Err(Error::Malformed) => 5,
+        Err(Error::Invalid) => 6,
+    }
+}
 
 #[test]
 #[partial]
 fn empty_round_trip() {
-    let p = Profile { cookies: Vec::new(), history: Vec::new(), bookmarks: Vec::new() };
+    let p = Profile::new();
     let b = encode(&p);
     assert!(b.len() == 21);
+    assert!(same(&b[0..5], b"RPRF\x01"));
     match decode(&b) {
-        Ok(q) => assert!(q.cookies.len() == 0),
+        Ok(q) => assert!(q.cookies.len() == 0 && q.history.len() == 0 && q.bookmarks.len() == 0),
         Err(_) => panic!("empty profile did not decode"),
+    }
+}
+
+#[test]
+#[partial]
+fn sample_round_trip() {
+    let p = sample();
+    let b = encode(&p);
+    match decode(&b) {
+        Ok(q) => {
+            assert!(q.cookies.len() == 2 && q.history.len() == 3 && q.bookmarks.len() == 2);
+            assert!(same(&q.cookies[0].value, b"31d4d96e407aad42"));
+            match q.cookies[1].expiry {
+                Some(t) => assert!(t == 1_800_000_000),
+                None => panic!("lost the expiry"),
+            }
+            assert!(same(&q.history[0].url, b"https://other.test/"));
+            assert!(q.history[0].time == 200);
+            assert!(same(&q.bookmarks[1].title, b"Other"));
+            assert!(same(&encode(&q), &b));
+        }
+        Err(_) => panic!("sample did not decode"),
+    }
+}
+
+#[test]
+#[partial]
+fn every_byte_flip_is_rejected() {
+    let b = encode(&sample());
+    let mut i = 0;
+    while i < b.len() {
+        let mut c = Vec::new();
+        c.extend_from_bytes(&b);
+        c[i] = c[i] ^ 0x5a;
+        assert!(error_code(decode(&c)) != 0);
+        i += 1;
+    }
+}
+
+#[test]
+#[partial]
+fn errors() {
+    assert!(error_code(decode(b"RPRF")) == 1);
+    let mut b = encode(&Profile::new());
+    b[0] = 0x51;
+    assert!(error_code(decode(&b)) == 2);
+    let mut b = encode(&Profile::new());
+    b[4] = 2;
+    assert!(error_code(decode(&b)) == 3);
+    let mut b = encode(&Profile::new());
+    b[20] = b[20] ^ 1;
+    assert!(error_code(decode(&b)) == 4);
+    let b = encode(&sample());
+    assert!(error_code(decode(&b[..b.len() - 1])) == 4);
+}
+
+#[test]
+#[partial]
+fn history() {
+    let mut p = Profile::new();
+    p.record_visit(b"a", b"A", 50);
+    p.record_visit(b"b", b"B", 40);
+    assert!(same(&p.history[0].url, b"b"));
+    assert!(p.history[0].time == 50);
+    let mut i = 0;
+    while i < 1005 {
+        p.record_visit(b"http://x.test/", b"X", 60);
+        i += 1;
+    }
+    assert!(p.history.len() == 1000);
+    assert!(same(&p.history[999].url, b"http://x.test/"));
+    let mut q = Profile::new();
+    q.record_visit(b"http://site.test/a", b"", 1);
+    q.record_visit(b"http://other.test/", b"", 2);
+    q.record_visit(b"http://site.test/b", b"", 3);
+    let c = q.complete(b"http://site", 5);
+    assert!(c.len() == 2 && same(&c[0], b"http://site.test/b") && same(&c[1], b"http://site.test/a"));
+    let c = q.complete(b"http://site", 1);
+    assert!(c.len() == 1 && same(&c[0], b"http://site.test/b"));
+    assert!(q.complete(b"ftp:", 3).len() == 0);
+}
+
+#[test]
+#[partial]
+fn bookmarks() {
+    let mut p = Profile::new();
+    assert!(p.add_bookmark(b"u1", b"one"));
+    assert!(p.add_bookmark(b"u2", b"two"));
+    assert!(p.add_bookmark(b"u3", b"three"));
+    assert!(!p.add_bookmark(b"u2", b"again"));
+    assert!(p.bookmarks.len() == 3);
+    p.move_bookmark(0, 2);
+    assert!(same(&p.bookmarks[0].url, b"u2") && same(&p.bookmarks[2].url, b"u1"));
+    p.move_bookmark(2, 0);
+    assert!(same(&p.bookmarks[0].url, b"u1"));
+    p.move_bookmark(0, 3);
+    assert!(same(&p.bookmarks[0].url, b"u1"));
+    p.remove_bookmark(b"u2");
+    assert!(p.bookmarks.len() == 2 && same(&p.bookmarks[1].url, b"u3"));
+    p.remove_bookmark(b"nope");
+    assert!(p.bookmarks.len() == 2);
+}
+
+#[test]
+#[partial]
+fn cookies_keep_the_newest() {
+    let mut cs = Vec::new();
+    let mut i: u64 = 0;
+    while i < 1002 {
+        cs.push(cookie(b"c", b"v", Some(i)));
+        i += 1;
+    }
+    let mut p = Profile::new();
+    p.set_cookies(&cs);
+    assert!(p.cookies.len() == 1000);
+    match p.cookies[0].expiry {
+        Some(t) => assert!(t == 2),
+        None => panic!("lost the expiry"),
+    }
+}
+
+#[test]
+#[partial]
+fn plan() {
+    let ops = save_plan(100, b"file", b"dir");
+    assert!(ops.len() == 12);
+    match &ops[0] {
+        DiskOp::Write(at, bytes) => assert!(*at == 101 && bytes.len() == 45 + 4),
+        DiskOp::Sync => panic!("a write first"),
+    }
+    match &ops[2] {
+        DiskOp::Write(at, bytes) => assert!(*at == 100 && bytes.len() == 1 && bytes[0] == 3),
+        DiskOp::Sync => panic!("the tag"),
+    }
+    match &ops[10] {
+        DiskOp::Write(at, bytes) => assert!(*at == 100 + 49 + 48 && bytes.len() == 1 && bytes[0] == 2),
+        DiskOp::Sync => panic!("the root's tag"),
     }
 }
