@@ -37,9 +37,10 @@ A byte machine, total on any bytes: no input is an error. Tag and attribute name
 lower-cased. Attribute values may be double-quoted, single-quoted or unquoted, or missing.
 Character references are replaced in text and attribute values (`decode`). Comments
 (`<!-- -->`), declarations (`<!DOCTYPE …>`, `<!…>`) and bogus comments (`<?…>`, `</ …>`) become
-`Comment`/`Doctype` tokens. `script` contents are dropped up to the matching end tag
-(any case); (wave 23) a `style` element's contents are the `Comment` token right after its start tag
-(nothing else can come between, so a style sheet is told from a comment by its place). Markup left unfinished at the end of the input is kept as text, except an unfinished
+`Comment`/`Doctype` tokens. (Wave 23) a `style` element's contents, and (wave 29) a `script`
+element's (until wave 29 they were dropped), are the `Comment` token right after its start tag, up to
+the matching end tag in any case (nothing else can come between, so a style sheet or a script is
+told from a comment by its place). Markup left unfinished at the end of the input is kept as text, except an unfinished
 `script`/`style`, which is dropped. A `<` not followed by a letter, `/`, `!` or `?` is text, and `</>` is dropped.
 
 ### Character references (`specs/Entity.antt`)
@@ -272,6 +273,23 @@ or `submit` a submit button (`s`), `reset` (new `ResetField`, letter `x`, also `
 type=reset`), any other type (`button`) only shown (`v`). Only a submit button is ever sent
 (nav's `kind_entry`). Tested: `tests.rt` (`<button type=reset>`: kind 8), `model/pages/forms.html`
 (`input type=reset`).
+
+### Scripts kept as tokens (wave 29, `pagescript`)
+
+The tokenizer now keeps a `script` element's content as the `Comment` token right after its start
+tag, as wave 23 did for `style` (`specs/Lex.antt` `raw_content`, restated: it was `[Comment body]`
+for `style` and `[]` for `script`; now `[Comment body]` for both, the only names that enter mode 18).
+`tokenize`'s clause `result ≡ specs.tokenize bytes` keeps its wording; every `to_document` clause
+keeps its wording (the builder, the forms reader, `merge_toks` and the style pass ignore a comment;
+the style pass takes a comment as a sheet only right after `style`), so a page's document is the
+same as before (tested: the whole corpus, `model/pages/edge.html` and `lists.html` have scripts).
+
+`scripts(toks)` / `page_scripts(html)` (`specs.scripts`, `sc_scripts`/`sc_step` in
+`specs/Style.antt`; code equals spec, `style::scripts`): for each `script` start tag in document
+order, `(true, src)` if it has a `src` attribute (the first one's value), else `(false, text)` with
+its text the `Comment` token right after it; a `script` the input ends inside of gives none. Read
+from the page's own tokens (not `merge_toks`), as `dom` builds its tree from them. Tested:
+`script_text_kept` (`src/tests.rt`).
 
 ### Style sheets (wave 23, `styled`, `specs/Style.antt`, `src/style.rt`)
 

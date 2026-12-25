@@ -101,10 +101,11 @@ The builder follows html's own nesting rules, the ones html's builder and style 
 - A start tag that ends a block closes the open elements that end with it. `p`, `li`, `dd`, `tr`,
   `td` and `option` close an open element of the same name on top.
 - Void elements never have children.
-- Raw text (`script`, `style`) comes as the tokenizer gives it. html's tokenizer does not hand
-  over script text, so in the tree a `<script>` element has no children. `run_page` reads the
-  script text from the page bytes (`scripts_of`, which copies the tokenizer's rule for where
-  script text ends).
+- Raw text (`script`, `style`) comes as the tokenizer gives it: (wave 29) html's tokenizer now
+  hands over a script's text as it does a style sheet's (the `Comment` token right after the start
+  tag), and the builder keeps it as the element's text child, written back raw by `serialize`, so
+  a page with scripts round-trips. `run_page` takes the scripts from html's tokens
+  (`scripts_of` = html's `page_scripts`).
 - An end tag closes the innermost open element of its name. The formatting elements open inside
   it are opened again, as copies.
 - A link (`a`) that a block's end closed is opened again before the next text or inline element.
@@ -119,7 +120,6 @@ Where these rules differ from the HTML standard (and so from a browser):
   adoption agency algorithm or its "list of active formatting elements" (no Noah's Ark clause).
 - `template` and `noscript` are kept open the way block elements are. html's style pass does not
   do this, because it hides their content.
-- Script text is not kept in the tree.
 
 ## The binding: what differs from a browser
 
@@ -317,8 +317,9 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   - the tree keeps `DomOk` throughout.
 
   Neither the order of runs nor the bubbling path is stated as a theorem. Both are tested only.
-- **`scripts_of` and `clicks_of`** are only tested. `scripts_of` follows html's rule for where
-  script text ends (copied); nothing proves that it agrees with html's tokenizer.
+- **`clicks_of`** is only tested. (Wave 29) `scripts_of` is html's `page_scripts` (proved equal to
+  html's `specs.scripts`), so it agrees with html's tokenizer by construction; that the text a
+  script element holds in the tree is that same text is tested (`script_text_in_tree`).
 - **`set_inner_html` and `inner_html`** have no specs.
 - **No browser comparison.** No browser engine is on this machine. The JS reference DOM was
   written for this crate. It agrees with dom by construction on the deviations listed above, so
