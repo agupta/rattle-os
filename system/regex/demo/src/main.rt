@@ -1,0 +1,162 @@
+#![targets("x86_64-linux")]
+
+//! `demo PATTERN [FLAGS [TEMPLATE]]` reads text (at most 1 MiB of UTF-8) from standard input.
+//! Without a template it prints each match, as `matchAll` finds them, on its own line:
+//! `START-END "TEXT"` then ` N:START-END` for each group that took part (offsets are bytes of
+//! the input). With a template it prints the input with the matches replaced as
+//! `String.prototype.replace` does (every match with the `g` flag, else the first).
+//! Exit status: 0 with a match, 1 with none, 2 for a bad pattern or an I/O error, 3 when the
+//! budget (10 000 000 steps a search) runs out.
+
+use regex::{compile, exec, from_units, replace_template, to_units, unit_to_byte, Outcome};
+use std::io;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const ERROR: u32 = 2;
+const MAX_INPUT: usize = 1 << 20;
+const STEPS: usize = 10_000_000;
+
+fn write(fd: u32, text: &[u8]) -> bool
+    always io { ⊤ }
+{
+    match io::write_all(fd, text) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+#[partial]
+fn push_decimal(out: &mut Vec<u8>, n: usize) {
+    if n >= 10 {
+        push_decimal(out, n / 10);
+    }
+    out.push(48 + (n % 10) as u8);
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let pattern = match arguments.next_bytes() {
+        Some(p) => p,
+        None => {
+            write(ERROR, b"usage: demo PATTERN [FLAGS [TEMPLATE]] < text\n");
+            return 2;
+        }
+    };
+    let empty: &[u8] = b"";
+    let flags = match arguments.next_bytes() {
+        Some(f) => f,
+        None => empty,
+    };
+    let template = arguments.next_bytes();
+    let re = match compile(pattern, flags) {
+        Ok(re) => re,
+        Err(e) => {
+            let mut m = Vec::new();
+            m.extend_from_slice(b"SyntaxError at ");
+            push_decimal(&mut m, e.at);
+            m.extend_from_slice(b": code ");
+            push_decimal(&mut m, e.code as usize);
+            m.push(10);
+            write(ERROR, m.as_slice());
+            return 2;
+        }
+    };
+    let mut text = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            break;
+        }
+        if count > 4096 || text.len() > MAX_INPUT {
+            write(ERROR, b"input too long\n");
+            return 2;
+        }
+        text.extend_from_slice(buffer.split_at(count).0);
+    }
+    let units = to_units(text.as_slice());
+    let u = units.as_slice();
+    let tu = match template {
+        Some(t) => Some(to_units(t)),
+        None => None,
+    };
+    let every = tu.is_none() || re.flags.global;
+    let mut out: Vec<u8> = Vec::new();
+    let mut replaced: Vec<u16> = Vec::new();
+    let mut copied = 0;
+    let mut found = false;
+    let mut start = 0;
+    while start <= u.len() {
+        let (a, e, groups) = match exec(&re, u, start, STEPS) {
+            Outcome::Match(a, e, groups) => (a, e, groups),
+            Outcome::NoMatch => break,
+            Outcome::OutOfSteps => {
+                write(ERROR, b"out of steps\n");
+                return 3;
+            }
+        };
+        found = true;
+        match &tu {
+            Some(t) => {
+                if copied <= a && a <= u.len() {
+                    replaced.extend_from_slice(&u[copied..a]);
+                }
+                let r = replace_template(t.as_slice(), u, a, e, groups.as_slice(), re.names.as_slice());
+                replaced.extend_from_slice(r.as_slice());
+                copied = e;
+            }
+            None => {
+                push_decimal(&mut out, unit_to_byte(text.as_slice(), a));
+                out.push(45);
+                push_decimal(&mut out, unit_to_byte(text.as_slice(), e));
+                out.extend_from_slice(b" \"");
+                if a <= e && e <= u.len() {
+                    out.extend_from_slice(from_units(&u[a..e]).as_slice());
+                }
+                out.push(34);
+                for i in 0..groups.len() {
+                    let n = i + 1;
+                    match groups[i] {
+                        Some((x, y)) => {
+                            out.push(32);
+                            push_decimal(&mut out, n);
+                            out.push(58);
+                            push_decimal(&mut out, unit_to_byte(text.as_slice(), x));
+                            out.push(45);
+                            push_decimal(&mut out, unit_to_byte(text.as_slice(), y));
+                        }
+                        None => {}
+                    }
+                }
+                out.push(10);
+            }
+        }
+        if !every {
+            break;
+        }
+        if e > a {
+            start = e;
+        } else if e < u.len() {
+            start = e + 1;
+        } else {
+            break;
+        }
+    }
+    if tu.is_some() {
+        if copied <= u.len() {
+            replaced.extend_from_slice(&u[copied..]);
+        }
+        out = from_units(replaced.as_slice());
+    }
+    if !write(OUTPUT, out.as_slice()) {
+        return 2;
+    }
+    if found { 0 } else { 1 }
+}

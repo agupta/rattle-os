@@ -1,0 +1,195 @@
+-- What a pattern matches: ECMAScript 2024's backtracking semantics (22.2.2, without the `u`
+-- and `v` flags) as a list of results.
+--
+-- The standard gives each pattern node a Matcher: a function of a state x and a continuation c
+-- that tries the node's ways of matching at x in priority order and returns the first c(y) that
+-- succeeds. Here a node instead gives the list of every state it can end in, in that same
+-- priority order (`ms`). The two agree: Matcher(m)(x, c) is the first success of c over
+-- `ms m x`. So `ms (NSeq a b) x` runs b from each end of a, in order; `NAlt a b` lists a's
+-- results before b's; a greedy quantifier lists "one more iteration" before "stop", a lazy one
+-- the other way round. The first element of `ms pattern (start state)` is the match.
+--
+-- Input is a list of UTF-16 code units (`w`); positions count code units.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or, replicate, set
+from std.List use map, reverse
+from Rattle.regex.types use St, Quant, Mode
+
+-- ---- Pattern trees
+
+-- What a pattern means is given on trees. `NSet neg ranges` is a class: the code units in one of
+-- the inclusive ranges, or (neg) the others. `NGroup k a` captures into slot k (group k + 1).
+-- `NRep q a` is a quantifier (Quant: min, max, unbounded, greedy, and the slots `first ..
+-- first + count` of the groups inside a). `NWord false` is `\b`, `NWord true` is `\B`.
+-- `NLook false a` is `(?=a)`, `NLook true a` is `(?!a)`.
+pub data Node : Type 0 where
+  NEmpty : Node
+  NChar : ℕ → Node
+  NSet : Bool → List (ℕ × ℕ) → Node
+  NAny : Node
+  NSeq : Node → Node → Node
+  NAlt : Node → Node → Node
+  NGroup : ℕ → Node → Node
+  NRep : Quant → Node → Node
+  NBol : Node
+  NEol : Node
+  NWord : Bool → Node
+  NBack : ℕ → Node
+  NLook : Bool → Node → Node
+
+-- ---- Characters (22.2.2.7.3 Canonicalize, 22.2.2.9.3 IsWordChar, line terminators)
+
+-- Case folding under the `i` flag. The standard maps each code unit to its toUppercase when that
+-- is one code unit and does not take a non-ASCII unit into ASCII. Here only the ASCII and
+-- Latin-1 letters are folded (a-z to A-Z; U+00E0..U+00FE except U+00F7 to U+00C0..U+00DE);
+-- other letters with case (U+00FF, U+00B5, Greek, Cyrillic, ...) are left as they are. This is a
+-- listed difference.
+abbrev pub upper : ℕ → ℕ
+upper c = cond ((leb 97 c && leb c 122) || (leb 224 c && leb c 254 && not (eqb c 247))) (c - 32) c
+
+abbrev pub canon : Mode → ℕ → ℕ
+canon fl c = cond fl.icase (upper c) c
+
+-- Every code unit whose `upper` is u, for a u that `upper` gives back (u itself and its lower
+-- case letter, if any).
+abbrev pub lowers : ℕ → List ℕ
+lowers u = cond ((leb 65 u && leb u 90) || (leb 192 u && leb u 222 && not (eqb u 215))) (u ∷ (u + 32) ∷ []) (u ∷ [])
+
+abbrev pub is_lt : ℕ → Bool
+is_lt c = eqb c 10 || eqb c 13 || eqb c 8232 || eqb c 8233
+
+abbrev pub is_word : ℕ → Bool
+is_word c = (leb 97 c && leb c 122) || (leb 65 c && leb c 90) || (leb 48 c && leb c 57) || eqb c 95
+
+abbrev pub in_ranges : List (ℕ × ℕ) → ℕ → Bool
+in_ranges [] c = false
+in_ranges (r ∷ rs) c = (leb r.0 c && leb c r.1) || in_ranges rs c
+
+abbrev pub any_in : List (ℕ × ℕ) → List ℕ → Bool
+any_in rs [] = false
+any_in rs (x ∷ xs) = in_ranges rs x || any_in rs xs
+
+-- 22.2.2.7.2 CharacterSetMatcher: some member a of the set has Canonicalize(a) equal to
+-- Canonicalize(c). Without `i` that is membership; with it, it is "one of the code units that
+-- fold to c's folding is in the set".
+abbrev pub in_class : Mode → List (ℕ × ℕ) → ℕ → Bool
+in_class fl rs c = cond fl.icase (any_in rs (lowers (upper c))) (in_ranges rs c)
+
+abbrev pub flip : Bool → Bool → Bool
+flip neg b = cond neg (not b) b
+
+-- ---- States
+
+abbrev pub close : ℕ → ℕ → St → St
+close k p s = record s { caps = set s.caps k (Some (p, s.pos)) }
+
+-- Captures `lo .. lo + n` set to undefined (RepeatMatcher, step 4).
+abbrev pub clear_caps : ℕ → ℕ → List (Option (ℕ × ℕ)) → List (Option (ℕ × ℕ))
+clear_caps lo zero cs = cs
+clear_caps lo (suc n) cs = clear_caps (suc lo) n (set cs lo None)
+
+abbrev pub clear : Quant → St → St
+clear q s = record s { caps = clear_caps q.first q.count s.caps }
+
+-- One code unit that passes `ok`, if there is one at the position.
+abbrev pub one : List ℕ → St → Bool → List St
+one w s ok = cond (ltb s.pos (length w) && ok) (record s { pos = s.pos + 1 } ∷ []) []
+
+-- ---- Assertions (22.2.2.6)
+
+abbrev pub at_bol : Mode → List ℕ → ℕ → Bool
+at_bol fl w p = eqb p 0 || (fl.multiline && is_lt (get_or w (p - 1) 0))
+
+abbrev pub at_eol : Mode → List ℕ → ℕ → Bool
+at_eol fl w p = eqb p (length w) || (fl.multiline && is_lt (get_or w p 0))
+
+abbrev pub at_boundary : List ℕ → ℕ → Bool
+at_boundary w p =
+  flip (not (eqb p 0) && is_word (get_or w (p - 1) 0)) (ltb p (length w) && is_word (get_or w p 0))
+
+abbrev pub test : Bool → St → List St
+test b s = cond b (s ∷ []) []
+
+-- ---- Backreferences (22.2.2.7.4 BackreferenceMatcher)
+
+abbrev pub same_ci : Mode → List ℕ → ℕ → ℕ → ℕ → Bool
+same_ci fl w a b zero = true
+same_ci fl w a b (suc n) = eqb (canon fl (get_or w a 0)) (canon fl (get_or w b 0)) && same_ci fl w (suc a) (suc b) n
+
+-- An undefined capture matches the empty string.
+abbrev pub back : Mode → List ℕ → Option (ℕ × ℕ) → St → List St
+back fl w None s = s ∷ []
+back fl w (Some c) s =
+  cond (leb (s.pos + (c.1 - c.0)) (length w) && same_ci fl w c.0 s.pos (c.1 - c.0))
+    (record s { pos = s.pos + (c.1 - c.0) } ∷ [])
+    []
+
+-- ---- Lookahead (22.2.2.4, (?= ) and (?! ))
+
+-- A positive lookahead keeps its body's first result's captures and the old position, and is
+-- never backtracked into; a negative one succeeds, unchanged, when the body has no result.
+abbrev pub look : Bool → St → List St → List St
+look false s [] = []
+look false s (r ∷ rs) = record r { pos = s.pos } ∷ []
+look true s [] = s ∷ []
+look true s (r ∷ rs) = []
+
+-- ---- Lists
+
+abbrev pub cmap : (St → List St) → List St → List St
+cmap f [] = []
+cmap f (x ∷ xs) = f x ++ cmap f xs
+
+abbrev pub first : List St → Option St
+first [] = None
+first (x ∷ xs) = Some x
+
+-- ---- Quantifiers (22.2.2.3.1 RepeatMatcher)
+
+-- `rep m q f mn mx s`: the results of repeating m (the body's results from a state) at least mn
+-- and at most mx times (any number if q.unbounded), from s. Each iteration first clears the
+-- captures of the groups inside; once mn iterations are done, an iteration that ends where it
+-- began is refused (step 2.b). Greedy lists the results with one more iteration first, lazy the
+-- result of stopping first.
+--
+-- f is a count of the iterations still allowed. Every iteration either lowers mn or moves
+-- strictly forward in the input, so `fuel` (mn plus what is left of the input, plus one) is never
+-- used up and the count does not change the result.
+abbrev pub rep : (St → List St) → Quant → ℕ → ℕ → ℕ → St → List St
+rep m q zero mn mx s = []
+rep m q (suc f) mn mx s =
+  cond (not q.unbounded && eqb mx 0) (s ∷ [])
+    (cond (not (eqb mn 0))
+      (cmap (λ y. cond (eqb mn 0 && eqb y.pos s.pos) [] (rep m q f (mn - 1) (mx - 1) y)) (m (clear q s)))
+      (cond q.greedy
+        (cmap (λ y. cond (eqb mn 0 && eqb y.pos s.pos) [] (rep m q f (mn - 1) (mx - 1) y)) (m (clear q s)) ++ (s ∷ []))
+        (s ∷ cmap (λ y. cond (eqb mn 0 && eqb y.pos s.pos) [] (rep m q f (mn - 1) (mx - 1) y)) (m (clear q s)))))
+
+-- After one iteration that began at p and ended in y: the rest of the repetition.
+abbrev pub after : (St → List St) → Quant → ℕ → ℕ → ℕ → ℕ → St → List St
+after m q f mn mx p y = cond (eqb mn 0 && eqb y.pos p) [] (rep m q f (mn - 1) (mx - 1) y)
+
+abbrev pub fuel : List ℕ → ℕ → St → ℕ
+fuel w mn s = mn + (length w - s.pos) + 1
+
+-- ---- The matcher
+
+abbrev pub ms : Mode → List ℕ → Node → St → List St
+ms fl w NEmpty s = s ∷ []
+ms fl w (NChar c) s = one w s (eqb (canon fl c) (canon fl (get_or w s.pos 0)))
+ms fl w (NSet neg rs) s = one w s (flip neg (in_class fl rs (get_or w s.pos 0)))
+ms fl w NAny s = one w s (fl.dotall || not (is_lt (get_or w s.pos 0)))
+ms fl w (NSeq a b) s = cmap (ms fl w b) (ms fl w a s)
+ms fl w (NAlt a b) s = ms fl w a s ++ ms fl w b s
+ms fl w (NGroup k a) s = map (close k s.pos) (ms fl w a s)
+ms fl w (NRep q a) s = rep (ms fl w a) q (fuel w q.min s) q.min q.max s
+ms fl w NBol s = test (at_bol fl w s.pos) s
+ms fl w NEol s = test (at_eol fl w s.pos) s
+ms fl w (NWord neg) s = test (flip neg (at_boundary w s.pos)) s
+ms fl w (NBack k) s = back fl w (get_or s.caps k None) s
+ms fl w (NLook neg a) s = look neg s (ms fl w a s)

@@ -1692,3 +1692,37 @@ From `image` on the display:
   orders timers); a browser needs its integer part (`nav::scripts::delay_ms`).
 - **Node writes UTF-8**: a node reference that reads its input as Latin-1 writes non-ASCII bytes
   back double-encoded; decode its output as UTF-8 and encode as Latin-1 to get the bytes.
+### Wave 32 (regex)
+
+- **A backtracking matcher as a list of results**: give each node the list of every end state in
+  priority order (`ms : Node → St → List St`, `cmap` for sequencing) instead of ECMAScript's
+  continuation-passing Matcher; they agree (Matcher(m)(x, c) is the first success of c over
+  `ms m x`), and the engine's invariant becomes one exact list equality, "results of the current
+  items ++ results of every saved frame ≡ results of the whole run". Push and pop then need only
+  `runk-snoc`/`pend-snoc` (what pushing onto a Vec means for the list), `cmap-assoc`,
+  `cmap-append` and `append_assoc`, all in the default tactic.
+- **Unbounded repetition in a spec needs fuel**: `rep` with fuel `min + (len - pos) + 1` (each
+  iteration lowers `min` or advances the position, since empty iterations are refused). The code
+  carries the fuel in its item (`u128`, so `+ 1` cannot overflow) and a separate lemma
+  (`rep-pos`) unfolds one step for `f ≠ 0`; then `cond-t`/`cond-f` with the branch facts pick the
+  arm. `rw (a, b) at r` on the unfolded `cond` did not reduce it.
+- **A tree spec over a flat program**: store nodes in a `Vec` with children before parents,
+  decode with fuel (`decode (suc i) i`), check well-formedness at runtime once (`check_wf`
+  ensures `WF ns rs`) and keep it as a ghost field of the compiled value; `tree-at` then turns
+  `node_at ns i ≡ FSeq a b` into `tree i ≡ NSeq (tree a) (tree b)`.
+- **Vec::pop in a proof**: `pop`'s `last`/`rest` clauses give `old ≡ new ++ [x]` through
+  `with_last` from `Rattle.core.specs.Lemmas.Unsafe.Elements`
+  (`with_last l (length l - 1) omega (sym found)`); its `some` clause plus a two-line `pop-none`
+  gives `old ≡ []`.
+- **Mutual recursion with a nested machine** (lookahead runs the whole machine again on the same
+  budget): sizes `4S+3 / 4S+2 / 4S+1 / 4S` for run_machine → step → run_node → look with `S` the
+  budget, and `look` passes `steps - 1`.
+- **Explicit `return` in every match arm** of a function with several `ensures` clauses gave the
+  tactic one small goal per arm (`returns-in-FGroup-clause-go`); a match used as the tail
+  expression produced goals it could not split.
+- **No `decide` for ℕ equality in proofs**: to split "j = i or j > i", restate the lemma over an
+  offset (`i + d`, pattern match on `d`) or write a three-line `eq-or-lt` by recursion; Bool
+  tests like `ltb (length w) start ≡ false` come from `grind only (facts)`, not `omega`.
+- **Node as the reference for regexps**: run every case with `lastIndex` and the `d` flag
+  (`m.indices`) to get every group's span in UTF-16 units; adding `g` unless `y` is given makes
+  `lastIndex` count. 1707 cases agreed with the proved engine on the first run.

@@ -1,0 +1,599 @@
+//! The engine: a backtracking machine over a compiled program, with a step budget. Every
+//! function here is proved against `specs/Machine.antt`, and `exec` against `specs/Exec.antt`.
+
+use crate::*;
+
+ghost { from native.List use get_or, set, replicate };
+ghost { from Rattle.regex.specs.Match use NChar, NSet, NAny, NBack, ms, one, rep };
+
+/// Node i (FEmpty past the end).
+fn node_at(ns: &[FNode], i: usize) -> FNode
+    ensures { result ≡ specs.node_at ns.now i }
+{
+    if i < ns.len() {
+        ns[i]
+    } else {
+        FNode::FEmpty
+    }
+}
+
+/// Code unit i of the input (0 past the end).
+fn unit(w: &[u16], i: usize) -> u32
+    ensures { result ≡ get_or w.now i 0 }
+{
+    if i < w.len() {
+        w[i] as u32
+    } else {
+        0
+    }
+}
+
+/// Code unit i of the input, for an index that may not fit a usize.
+fn unit_wide(w: &[u16], i: u128) -> u32
+    ensures { result ≡ get_or w.now i 0 }
+{
+    if i < (w.len() as u128) {
+        w[i as usize] as u32
+    } else {
+        0
+    }
+}
+
+fn upper(c: u32) -> u32
+    ensures { result ≡ specs.upper c }
+{
+    if (c >= 97 && c <= 122) || (c >= 224 && c <= 254 && c != 247) {
+        c - 32
+    } else {
+        c
+    }
+}
+
+fn canon(fl: Mode, c: u32) -> u32
+    ensures { result ≡ specs.canon fl c }
+{
+    if fl.icase {
+        upper(c)
+    } else {
+        c
+    }
+}
+
+fn is_lt(c: u32) -> bool
+    ensures { result ≡ specs.is_lt c }
+{
+    c == 10 || c == 13 || c == 8232 || c == 8233
+}
+
+fn is_word(c: u32) -> bool
+    ensures { result ≡ specs.is_word c }
+{
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn in_ranges(rs: &[(u32, u32)], c: u32) -> bool
+    ensures { result ≡ specs.in_ranges rs.now c }
+{
+    for &r in rs {
+        if r.0 <= c && c <= r.1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn in_class(fl: Mode, rs: &[(u32, u32)], c: u32) -> bool
+    ensures { result ≡ specs.in_class fl rs.now c }
+{
+    if fl.icase {
+        let u = upper(c);
+        if (u >= 65 && u <= 90) || (u >= 192 && u <= 222 && u != 215) {
+            in_ranges(rs, u) || in_ranges(rs, u + 32)
+        } else {
+            in_ranges(rs, u)
+        }
+    } else {
+        in_ranges(rs, c)
+    }
+}
+
+/// One code unit, if there is one at the state's position and `ok`.
+fn one_unit(w: &[u16], s: St, ok: bool) -> Option<St>
+    ensures { specs.gives (one w.now s ok) result }
+{
+    if s.pos < w.len() && ok {
+        let mut s = s;
+        s.pos = s.pos + 1;
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn char_step(fl: Mode, w: &[u16], c: u32, s: St) -> Option<St>
+    ensures { specs.gives (ms fl w.now (NChar c) s) result }
+{
+    let ok = canon(fl, c) == canon(fl, unit(w, s.pos));
+    one_unit(w, s, ok)
+}
+
+fn set_step(fl: Mode, w: &[u16], rs: &[(u32, u32)], neg: bool, a: usize, n: usize, s: St) -> Option<St>
+    requires { a + n ≤ length rs.now }
+    ensures { specs.gives (ms fl w.now (NSet neg (take n (drop a rs.now))) s) result }
+{
+    let cls = &rs[a..a + n];
+    let inside = in_class(fl, cls, unit(w, s.pos));
+    let ok = if neg { !inside } else { inside };
+    one_unit(w, s, ok)
+}
+
+fn any_step(fl: Mode, w: &[u16], s: St) -> Option<St>
+    ensures { specs.gives (ms fl w.now NAny s) result }
+{
+    let ok = fl.dotall || !is_lt(unit(w, s.pos));
+    one_unit(w, s, ok)
+}
+
+fn at_bol(fl: Mode, w: &[u16], p: usize) -> bool
+    ensures { result ≡ specs.at_bol fl w.now p }
+{
+    p == 0 || (fl.multiline && is_lt(unit(w, p - 1)))
+}
+
+fn at_eol(fl: Mode, w: &[u16], p: usize) -> bool
+    ensures { result ≡ specs.at_eol fl w.now p }
+{
+    p == w.len() || (fl.multiline && is_lt(unit(w, p)))
+}
+
+fn at_boundary(w: &[u16], p: usize) -> bool
+    ensures { result ≡ specs.at_boundary w.now p }
+{
+    let a = p != 0 && is_word(unit(w, p - 1));
+    let b = p < w.len() && is_word(unit(w, p));
+    if a {
+        !b
+    } else {
+        b
+    }
+}
+
+fn get_cap(caps: &[Option<(usize, usize)>], k: usize) -> Option<(usize, usize)>
+    ensures { result ≡ get_or caps.now k None }
+{
+    if k < caps.len() {
+        caps[k]
+    } else {
+        None
+    }
+}
+
+/// Whether n code units from a and from b are the same after case folding.
+fn same_ci(fl: Mode, w: &[u16], a: usize, b: usize, n: usize) -> bool
+    ensures { result ≡ specs.same_ci fl w.now a b n }
+{
+    let mut j = 0usize;
+    while j < n {
+        let x = canon(fl, unit_wide(w, (a as u128) + (j as u128)));
+        let y = canon(fl, unit_wide(w, (b as u128) + (j as u128)));
+        if x != y {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+fn back_step(fl: Mode, w: &[u16], s: St, k: usize) -> Option<St>
+    ensures { specs.gives (ms fl w.now (NBack k) s) result }
+{
+    match get_cap(s.caps.as_slice(), k) {
+        None => Some(s),
+        Some(c) => {
+            let len = if c.1 >= c.0 { c.1 - c.0 } else { 0 };
+            if len <= w.len() && s.pos <= w.len() - len && same_ci(fl, w, c.0, s.pos, len) {
+                let mut s = s;
+                s.pos = s.pos + len;
+                Some(s)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn close_st(s: St, k: usize, p: usize) -> St
+    ensures { result ≡ specs.close k p s }
+{
+    let mut s = s;
+    let e = s.pos;
+    if k < s.caps.len() {
+        s.caps[k] = Some((p, e));
+    }
+    s
+}
+
+fn clear_st(s: St, q: Quant) -> St
+    ensures { result ≡ specs.clear q s }
+{
+    let mut s = s;
+    let mut lo = q.first;
+    let mut n = q.count;
+    while n > 0 && lo < s.caps.len() {
+        s.caps[lo] = None;
+        lo += 1;
+        n -= 1;
+    }
+    s
+}
+
+fn copy_caps(cs: &[Option<(usize, usize)>]) -> Vec<Option<(usize, usize)>>
+    ensures { result ≡ cs.now }
+{
+    let mut out = Vec::new();
+    for &c in cs {
+        out.push(c);
+    }
+    out
+}
+
+fn copy_st(s: &St) -> St
+    ensures { result ≡ s.now }
+{
+    St { pos: s.pos, caps: copy_caps(s.caps.as_slice()) }
+}
+
+fn copy_items(k: &[Item]) -> Vec<Item>
+    ensures { result ≡ k.now }
+{
+    let mut out = Vec::new();
+    for &x in k {
+        out.push(x);
+    }
+    out
+}
+
+/// The repetition of node i (`FRep(q, j)`) with fuel f and counts mn, mx, from s.
+fn expand(
+    ns: &[FNode], rs: &[(u32, u32)], fl: Mode, w: &[u16], i: usize, q: Quant, j: usize, f: u128, mn: u32,
+    mx: u32, k: &mut Vec<Item>, s: St, stack: &mut Vec<Frame>,
+) -> Next
+    requires { specs.WF ns.now rs.now }
+    requires { specs.node_at ns.now i ≡ types.FRep q j }
+    ensures go {
+        (s2 : types.St) → result ≡ types.Go s2 →
+        specs.runk fl w.now ns.now rs.now k.new s2 ++ specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.cmap (specs.runk fl w.now ns.now rs.now k.old) (rep (ms fl w.now (specs.tree ns.now rs.now j)) q f mn mx s)
+          ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures back {
+        result ≡ types.Back →
+        specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.cmap (specs.runk fl w.now ns.now rs.now k.old) (rep (ms fl w.now (specs.tree ns.now rs.now j)) q f mn mx s)
+          ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+{
+    if f == 0 {
+        return Next::Back;
+    }
+    let f2 = f - 1;
+    if !q.unbounded && mx == 0 {
+        return Next::Go(s);
+    }
+    let p = s.pos;
+    if mn != 0 {
+        k.push(Item::Again(i, mn, mx, f2, p));
+        k.push(Item::Run(j));
+        return Next::Go(clear_st(s, q));
+    }
+    if q.greedy {
+        let saved = copy_items(k.as_slice());
+        let s_copy = copy_st(&s);
+        stack.push(Frame { k: saved, st: s_copy });
+        k.push(Item::Again(i, mn, mx, f2, p));
+        k.push(Item::Run(j));
+        return Next::Go(clear_st(s, q));
+    }
+    let mut k2 = copy_items(k.as_slice());
+    k2.push(Item::Again(i, mn, mx, f2, p));
+    k2.push(Item::Run(j));
+    let s1 = clear_st(copy_st(&s), q);
+    stack.push(Frame { k: k2, st: s1 });
+    Next::Go(s)
+}
+
+/// Fuel for a repetition with mn iterations still required, from position p.
+fn fuel(w: &[u16], mn: u32, p: usize) -> u128
+    ensures { result ≡ mn + (length w.now - p) + 1 }
+{
+    let rest = if p <= w.len() { w.len() - p } else { 0 };
+    (mn as u128) + (rest as u128) + 1
+}
+
+/// One step of the machine: do item `it` from state s, with the items k below it and the
+/// frames in `stack`.
+fn step(
+    ns: &[FNode], rs: &[(u32, u32)], fl: Mode, w: &[u16], it: Item, k: &mut Vec<Item>, s: St,
+    stack: &mut Vec<Frame>, steps: usize,
+) -> (Next, usize)
+    requires { specs.WF ns.now rs.now }
+    ensures go {
+        (s2 : types.St) → result.0 ≡ types.Go s2 →
+        specs.runk fl w.now ns.now rs.now k.new s2 ++ specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.here fl w.now ns.now rs.now k.old it s ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures back {
+        result.0 ≡ types.Back →
+        specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.here fl w.now ns.now rs.now k.old it s ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures used { result.1 ≤ steps }
+{
+    match it {
+        Item::Close(c, p) => return (Next::Go(close_st(s, c, p)), steps),
+        Item::Again(i, mn, mx, f, p) => return again(ns, rs, fl, w, i, mn, mx, f, p, k, s, stack, steps),
+        Item::Run(i) => return run_node(ns, rs, fl, w, i, k, s, stack, steps),
+    }
+}
+
+/// Going on with the repetition node i after an iteration that began at p.
+fn again(
+    ns: &[FNode], rs: &[(u32, u32)], fl: Mode, w: &[u16], i: usize, mn: u32, mx: u32, f: u128, p: usize,
+    k: &mut Vec<Item>, s: St, stack: &mut Vec<Frame>, steps: usize,
+) -> (Next, usize)
+    requires { specs.WF ns.now rs.now }
+    ensures go {
+        (s2 : types.St) → result.0 ≡ types.Go s2 →
+        specs.runk fl w.now ns.now rs.now k.new s2 ++ specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.cmap (specs.runk fl w.now ns.now rs.now k.old) (specs.rep_todo fl w.now f mn mx p (specs.tree ns.now rs.now i) s)
+          ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures back {
+        result.0 ≡ types.Back →
+        specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.cmap (specs.runk fl w.now ns.now rs.now k.old) (specs.rep_todo fl w.now f mn mx p (specs.tree ns.now rs.now i) s)
+          ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures used { result.1 ≤ steps }
+{
+    match node_at(ns, i) {
+        FNode::FRep(q, j) => {
+            if mn == 0 && s.pos == p {
+                return (Next::Back, steps);
+            }
+            let mn2 = if mn > 0 { mn - 1 } else { 0 };
+            let mx2 = if mx > 0 { mx - 1 } else { 0 };
+            return (expand(ns, rs, fl, w, i, q, j, f, mn2, mx2, k, s, stack), steps);
+        }
+        _ => return (Next::Back, steps),
+    }
+}
+
+fn opt_next(o: Option<St>) -> Next
+    ensures go { (s2 : types.St) → result ≡ types.Go s2 → o ≡ Some s2 }
+    ensures back { result ≡ types.Back → o ≡ None }
+{
+    match o {
+        Some(s) => Next::Go(s),
+        None => Next::Back,
+    }
+}
+
+/// What well-formedness says of node i.
+fn wf_at(ns: &[FNode], rs: &[(u32, u32)], i: usize)
+    requires { specs.WF ns.now rs.now }
+    ensures below { specs.below i (specs.node_at ns.now i) ≡ true }
+    ensures inside { specs.inside (length rs.now) (specs.node_at ns.now i) ≡ true }
+{
+}
+
+/// Matching node i from s.
+fn run_node(
+    ns: &[FNode], rs: &[(u32, u32)], fl: Mode, w: &[u16], i: usize, k: &mut Vec<Item>, s: St,
+    stack: &mut Vec<Frame>, steps: usize,
+) -> (Next, usize)
+    requires { specs.WF ns.now rs.now }
+    ensures go {
+        (s2 : types.St) → result.0 ≡ types.Go s2 →
+        specs.runk fl w.now ns.now rs.now k.new s2 ++ specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.cmap (specs.runk fl w.now ns.now rs.now k.old) (ms fl w.now (specs.dnode (specs.tree ns.now rs.now) rs.now (specs.node_at ns.now i)) s)
+          ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures back {
+        result.0 ≡ types.Back →
+        specs.pend fl w.now ns.now rs.now stack.new
+        ≡ specs.cmap (specs.runk fl w.now ns.now rs.now k.old) (ms fl w.now (specs.dnode (specs.tree ns.now rs.now) rs.now (specs.node_at ns.now i)) s)
+          ++ specs.pend fl w.now ns.now rs.now stack.old
+    }
+    ensures used { result.1 ≤ steps }
+{
+    wf_at(ns, rs, i);
+    match node_at(ns, i) {
+        FNode::FEmpty => return (Next::Go(s), steps),
+        FNode::FChar(c) => return (opt_next(char_step(fl, w, c, s)), steps),
+        FNode::FSet(neg, a, n) => return (opt_next(set_step(fl, w, rs, neg, a, n, s)), steps),
+        FNode::FAny => return (opt_next(any_step(fl, w, s)), steps),
+        FNode::FSeq(j1, j2) => {
+            k.push(Item::Run(j2));
+            k.push(Item::Run(j1));
+            return (Next::Go(s), steps);
+        }
+        FNode::FAlt(j1, j2) => {
+            let mut k2 = copy_items(k.as_slice());
+            k2.push(Item::Run(j2));
+            let s_copy = copy_st(&s);
+            stack.push(Frame { k: k2, st: s_copy });
+            k.push(Item::Run(j1));
+            return (Next::Go(s), steps);
+        }
+        FNode::FGroup(c, j) => {
+            let p = s.pos;
+            k.push(Item::Close(c, p));
+            k.push(Item::Run(j));
+            return (Next::Go(s), steps);
+        }
+        FNode::FRep(q, j) => {
+            let f = fuel(w, q.min, s.pos);
+            return (expand(ns, rs, fl, w, i, q, j, f, q.min, q.max, k, s, stack), steps);
+        }
+        FNode::FBol => {
+            if at_bol(fl, w, s.pos) {
+                return (Next::Go(s), steps);
+            }
+            return (Next::Back, steps);
+        }
+        FNode::FEol => {
+            if at_eol(fl, w, s.pos) {
+                return (Next::Go(s), steps);
+            }
+            return (Next::Back, steps);
+        }
+        FNode::FWord(neg) => {
+            let b = at_boundary(w, s.pos);
+            if (b && !neg) || (!b && neg) {
+                return (Next::Go(s), steps);
+            }
+            return (Next::Back, steps);
+        }
+        FNode::FBack(c) => return (opt_next(back_step(fl, w, s, c)), steps),
+        FNode::FLook(neg, j) => return look(ns, rs, fl, w, neg, j, s, steps),
+    }
+}
+
+/// A lookahead: run node j from s in a machine of its own.
+fn look(ns: &[FNode], rs: &[(u32, u32)], fl: Mode, w: &[u16], neg: bool, j: usize, s: St, steps: usize) -> (Next, usize)
+    requires { specs.WF ns.now rs.now }
+    ensures go {
+        (s2 : types.St) → result.0 ≡ types.Go s2 → specs.look neg s (ms fl w.now (specs.tree ns.now rs.now j) s) ≡ s2 ∷ []
+    }
+    ensures back { result.0 ≡ types.Back → specs.look neg s (ms fl w.now (specs.tree ns.now rs.now j) s) ≡ [] }
+    ensures used { result.1 ≤ steps }
+{
+    if steps == 0 {
+        return (Next::Halt, 0);
+    }
+    let mut sub = Vec::new();
+    sub.push(Item::Run(j));
+    let start = copy_st(&s);
+    let (r, left) = run_machine(ns, rs, fl, w, sub, start, steps - 1);
+    match r {
+        Res::Found(t) => {
+            if neg {
+                (Next::Back, left)
+            } else {
+                let mut t = t;
+                t.pos = s.pos;
+                (Next::Go(t), left)
+            }
+        }
+        Res::Failed => {
+            if neg {
+                (Next::Go(s), left)
+            } else {
+                (Next::Back, left)
+            }
+        }
+        Res::Exhausted => (Next::Halt, left),
+    }
+}
+
+/// Runs the machine from the items k0 (top last) and state s0 with a budget of `steps` items:
+/// the first final state of `runk k0 s0`, or that it has none, or that the budget ran out; and
+/// the budget left.
+pub fn run_machine(
+    ns: &[FNode], rs: &[(u32, u32)], fl: Mode, w: &[u16], k0: Vec<Item>, s0: St, steps: usize,
+) -> (Res, usize)
+    requires { specs.WF ns.now rs.now }
+    ensures found {
+        (r : types.St) → result.0 ≡ types.Found r → specs.first (specs.runk fl w.now ns.now rs.now k0 s0) ≡ Some r
+    }
+    ensures none { result.0 ≡ types.Failed → specs.runk fl w.now ns.now rs.now k0 s0 ≡ [] }
+    ensures used { result.1 ≤ steps }
+{
+    let mut k = k0;
+    let mut s = s0;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut left = steps;
+    loop {
+        if left == 0 {
+            return (Res::Exhausted, 0);
+        }
+        left -= 1;
+        match k.pop() {
+            None => return (Res::Found(s), left),
+            Some(it) => {
+                let (nx, l2) = step(ns, rs, fl, w, it, &mut k, s, &mut stack, left);
+                left = l2;
+                match nx {
+                    Next::Go(s2) => {
+                        s = s2;
+                    }
+                    Next::Back => match stack.pop() {
+                        None => return (Res::Failed, left),
+                        Some(fr) => {
+                            let Frame { k: fk, st } = fr;
+                            k = fk;
+                            s = st;
+                        }
+                    },
+                    Next::Halt => return (Res::Exhausted, left),
+                }
+            }
+        }
+    }
+}
+
+/// The state of an attempt at position i with n capture slots.
+fn init_st(n: usize, i: usize) -> St
+    ensures { result ≡ specs.init n i }
+{
+    let mut caps = Vec::new();
+    let mut j = 0usize;
+    while j < n {
+        caps.push(None);
+        j += 1;
+    }
+    St { pos: i, caps: caps }
+}
+
+/// The first match of the pattern in `input` (UTF-16 code units) starting at `start` or later
+/// (only at `start` under the `y` flag), within a budget of `steps` machine steps in all.
+pub fn exec(re: &Regex, input: &[u16], start: usize, steps: usize) -> Outcome
+    ensures matched {
+        (a e : ℕ) (g : List (Option (ℕ × ℕ))) → result ≡ types.Match a e g →
+        specs.exec_spec (specs.mode_of re.now.flags) input.now (specs.tree re.now.nodes re.now.ranges re.now.root)
+          re.now.groups re.now.flags.sticky start ≡ Some (a, e, g)
+    }
+    ensures none {
+        result ≡ types.NoMatch →
+        specs.exec_spec (specs.mode_of re.now.flags) input.now (specs.tree re.now.nodes re.now.ranges re.now.root)
+          re.now.groups re.now.flags.sticky start ≡ None
+    }
+{
+    let fl = Mode { icase: re.flags.icase, multiline: re.flags.multiline, dotall: re.flags.dotall };
+    if input.len() < start {
+        return Outcome::NoMatch;
+    }
+    let mut i = start;
+    let mut left = steps;
+    loop {
+        let mut k = Vec::new();
+        k.push(Item::Run(re.root));
+        let s0 = init_st(re.groups, i);
+        let (r, l2) = run_machine(re.nodes.as_slice(), re.ranges.as_slice(), fl, input, k, s0, left);
+        left = l2;
+        match r {
+            Res::Found(st) => {
+                let St { pos, caps } = st;
+                return Outcome::Match(i, pos, caps);
+            }
+            Res::Exhausted => return Outcome::OutOfSteps,
+            Res::Failed => {
+                if re.flags.sticky || i >= input.len() {
+                    return Outcome::NoMatch;
+                }
+                i += 1;
+            }
+        }
+    }
+}

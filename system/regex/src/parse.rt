@@ -1,0 +1,845 @@
+//! The pattern parser: JavaScript's grammar without the `u` flag, with the web-compatibility
+//! rules of Annex B (B.1.2): `]`, `{` and `}` may stand for themselves, `\c` without a letter is a
+//! backslash, a decimal escape larger than the group count is an octal escape (or the digit 8
+//! or 9), any other escaped character stands for itself, and a lookahead may be quantified.
+//!
+//! The parser reads UTF-16 code units and appends nodes to a program, children before
+//! parents. Every loop is bounded by a count it could only use up on an input it cannot read
+//! (it reports `E_INTERNAL` then), and nesting deeper than `MAX_DEPTH` groups is refused.
+
+use crate::*;
+
+/// A code unit past the end of the pattern.
+const END: u32 = 0x110000;
+
+pub const MAX_DEPTH: usize = 256;
+pub const MAX_GROUPS: usize = 65535;
+
+const C_BAR: u32 = 124;
+const C_LPAREN: u32 = 40;
+const C_RPAREN: u32 = 41;
+const C_LBRACKET: u32 = 91;
+const C_RBRACKET: u32 = 93;
+const C_LBRACE: u32 = 123;
+const C_RBRACE: u32 = 125;
+const C_BACKSLASH: u32 = 92;
+const C_STAR: u32 = 42;
+const C_PLUS: u32 = 43;
+const C_QUESTION: u32 = 63;
+const C_DOT: u32 = 46;
+const C_CARET: u32 = 94;
+const C_DOLLAR: u32 = 36;
+const C_COMMA: u32 = 44;
+const C_MINUS: u32 = 45;
+const C_COLON: u32 = 58;
+const C_EQUALS: u32 = 61;
+const C_BANG: u32 = 33;
+const C_LT: u32 = 60;
+const C_GT: u32 = 62;
+
+/// A group name and its capture slot.
+#[derive(Drop)]
+pub struct Name {
+    pub name: Vec<u16>,
+    pub slot: usize,
+}
+
+/// A named backreference waiting for the end of the pattern: its node, the name, where it is.
+#[derive(Drop)]
+pub(crate) struct NameRef {
+    node: usize,
+    name: Vec<u16>,
+    at: usize,
+}
+
+/// What the parser has built so far.
+#[derive(Drop)]
+pub struct Out {
+    pub nodes: Vec<FNode>,
+    pub ranges: Vec<(u32, u32)>,
+    /// Capturing groups opened so far.
+    pub groups: usize,
+    /// Capturing groups in the whole pattern (counted first).
+    pub total: usize,
+    /// Whether the pattern has a named group (then `\k` must be a named backreference).
+    pub named: bool,
+    pub names: Vec<Name>,
+    pub(crate) refs: Vec<NameRef>,
+}
+
+/// The code unit at i, or END.
+fn at(p: &[u16], i: usize) -> u32
+    ensures { result ≤ 1114112 }
+{
+    if i < p.len() {
+        p[i] as u32
+    } else {
+        END
+    }
+}
+
+/// i + 1, if i is inside the pattern.
+fn next(p: &[u16], i: usize) -> usize {
+    if i < p.len() {
+        i + 1
+    } else {
+        i
+    }
+}
+
+fn add(o: &mut Out, n: FNode) -> usize {
+    let i = o.nodes.len();
+    o.nodes.push(n);
+    i
+}
+
+fn err(at: usize, code: u8) -> Error {
+    Error { at: at, code: code }
+}
+
+fn is_digit(c: u32) -> bool
+    ensures { result ≡ (leb 48 c && leb c 57) }
+{
+    c >= 48 && c <= 57
+}
+
+fn hex_value(c: u32) -> u32
+    ensures { result ≤ 16 }
+{
+    if c >= 48 && c <= 57 {
+        c - 48
+    } else if c >= 97 && c <= 102 {
+        c - 87
+    } else if c >= 65 && c <= 70 {
+        c - 55
+    } else {
+        16
+    }
+}
+
+fn is_letter(c: u32) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fn is_name_start(c: u32) -> bool {
+    is_letter(c) || c == 95 || c == 36
+}
+
+fn is_name_char(c: u32) -> bool {
+    is_name_start(c) || is_digit(c)
+}
+
+/// Counts the capturing groups and notes whether any is named: every `(` outside a class that
+/// is not escaped and not followed by `?`, or followed by `?<` and a name.
+pub fn prescan(p: &[u16]) -> (usize, bool) {
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let mut named = false;
+    let mut in_class = false;
+    let mut fuel = p.len();
+    while fuel > 0 {
+        fuel -= 1;
+        if i >= p.len() {
+            break;
+        }
+        let c = at(p, i);
+        if c == C_BACKSLASH {
+            i = next(p, next(p, i));
+        } else if in_class {
+            if c == C_RBRACKET {
+                in_class = false;
+            }
+            i = next(p, i);
+        } else if c == C_LBRACKET {
+            in_class = true;
+            i = next(p, i);
+        } else if c == C_LPAREN {
+            let d = at(p, next(p, i));
+            if d != C_QUESTION {
+                if count < MAX_GROUPS {
+                    count += 1;
+                }
+            } else if at(p, next(p, next(p, i))) == C_LT {
+                let e = at(p, next(p, next(p, next(p, i))));
+                if e != C_EQUALS && e != C_BANG {
+                    if count < MAX_GROUPS {
+                        count += 1;
+                    }
+                    named = true;
+                }
+            }
+            i = next(p, i);
+        } else {
+            i = next(p, i);
+        }
+    }
+    (count, named)
+}
+
+/// Whether a braced quantifier `{n}`, `{n,}` or `{n,m}` starts at i: its numbers (saturated
+/// at 2^32 - 1), whether it is unbounded, and the position after `}`.
+fn braces(p: &[u16], i: usize) -> Option<(u32, u32, bool, usize)> {
+    if at(p, i) != C_LBRACE {
+        return None;
+    }
+    let mut j = next(p, i);
+    if !is_digit(at(p, j)) {
+        return None;
+    }
+    let mut lo = 0u32;
+    let mut fuel = p.len();
+    while fuel > 0 {
+        fuel -= 1;
+        let c = at(p, j);
+        if c < 48 || c > 57 {
+            break;
+        }
+        let d = c - 48;
+        if lo > 429496728 {
+            lo = 4294967295;
+        } else {
+            lo = lo * 10 + d;
+        }
+        j = next(p, j);
+    }
+    if at(p, j) == C_RBRACE {
+        return Some((lo, lo, false, next(p, j)));
+    }
+    if at(p, j) != C_COMMA {
+        return None;
+    }
+    j = next(p, j);
+    if at(p, j) == C_RBRACE {
+        return Some((lo, 0, true, next(p, j)));
+    }
+    if !is_digit(at(p, j)) {
+        return None;
+    }
+    let mut hi = 0u32;
+    let mut fuel2 = p.len();
+    while fuel2 > 0 {
+        fuel2 -= 1;
+        let c = at(p, j);
+        if c < 48 || c > 57 {
+            break;
+        }
+        let d = c - 48;
+        if hi > 429496728 {
+            hi = 4294967295;
+        } else {
+            hi = hi * 10 + d;
+        }
+        j = next(p, j);
+    }
+    if at(p, j) == C_RBRACE {
+        return Some((lo, hi, false, next(p, j)));
+    }
+    None
+}
+
+/// Whether a quantifier starts at i.
+fn quant_start(p: &[u16], i: usize) -> bool {
+    let c = at(p, i);
+    if c == C_STAR || c == C_PLUS || c == C_QUESTION {
+        return true;
+    }
+    match braces(p, i) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Pushes the ranges of `\d` (0), `\s` (1) or `\w` (2), or of their complements (`neg`).
+fn push_kind(o: &mut Out, kind: u8, neg: bool) {
+    if kind == 0 {
+        if neg {
+            o.ranges.push((0, 47));
+            o.ranges.push((58, 65535));
+        } else {
+            o.ranges.push((48, 57));
+        }
+    } else if kind == 1 {
+        if neg {
+            o.ranges.push((0, 8));
+            o.ranges.push((14, 31));
+            o.ranges.push((33, 159));
+            o.ranges.push((161, 5759));
+            o.ranges.push((5761, 8191));
+            o.ranges.push((8203, 8231));
+            o.ranges.push((8234, 8238));
+            o.ranges.push((8240, 8286));
+            o.ranges.push((8288, 12287));
+            o.ranges.push((12289, 65278));
+            o.ranges.push((65280, 65535));
+        } else {
+            o.ranges.push((9, 13));
+            o.ranges.push((32, 32));
+            o.ranges.push((160, 160));
+            o.ranges.push((5760, 5760));
+            o.ranges.push((8192, 8202));
+            o.ranges.push((8232, 8233));
+            o.ranges.push((8239, 8239));
+            o.ranges.push((8287, 8287));
+            o.ranges.push((12288, 12288));
+            o.ranges.push((65279, 65279));
+        }
+    } else {
+        if neg {
+            o.ranges.push((0, 47));
+            o.ranges.push((58, 64));
+            o.ranges.push((91, 94));
+            o.ranges.push((96, 96));
+            o.ranges.push((123, 65535));
+        } else {
+            o.ranges.push((48, 57));
+            o.ranges.push((65, 90));
+            o.ranges.push((95, 95));
+            o.ranges.push((97, 122));
+        }
+    }
+}
+
+/// The class kind of an escape letter: `d` 0, `s` 1, `w` 2 (lower case), 3 otherwise; and
+/// whether it is the upper-case complement.
+fn kind_of(c: u32) -> (u8, bool) {
+    if c == 100 {
+        (0, false)
+    } else if c == 68 {
+        (0, true)
+    } else if c == 115 {
+        (1, false)
+    } else if c == 83 {
+        (1, true)
+    } else if c == 119 {
+        (2, false)
+    } else if c == 87 {
+        (2, true)
+    } else {
+        (3, false)
+    }
+}
+
+/// `\x` with two hex digits or `\u` with four, at i (just after the letter): the value and the
+/// position after; None if the digits are not there.
+fn hex_escape(p: &[u16], i: usize, n: usize) -> Option<(u32, usize)> {
+    let mut v = 0u32;
+    let mut j = i;
+    let mut k = 0usize;
+    while k < n {
+        let h = hex_value(at(p, j));
+        if h >= 16 {
+            return None;
+        }
+        if v < 4096 {
+            v = v * 16 + h;
+        }
+        j = next(p, j);
+        k += 1;
+    }
+    Some((v, j))
+}
+
+/// A legacy octal escape (B.1.2) whose first digit is at i: up to three digits, at most 0o377.
+fn octal(p: &[u16], i: usize) -> (u32, usize) {
+    let c0 = at(p, i);
+    let d0 = if c0 >= 48 && c0 <= 55 { c0 - 48 } else { 0 };
+    let mut v = d0;
+    let mut j = next(p, i);
+    let c1 = at(p, j);
+    if c1 >= 48 && c1 <= 55 {
+        v = v * 8 + (c1 - 48);
+        j = next(p, j);
+        let c2 = at(p, j);
+        if d0 <= 3 && c2 >= 48 && c2 <= 55 {
+            v = v * 8 + (c2 - 48);
+            j = next(p, j);
+        }
+    }
+    (v, j)
+}
+
+/// A decimal number at i (saturated at 2^32 - 1) and the position after it.
+fn decimal(p: &[u16], i: usize) -> (usize, usize) {
+    let mut v = 0usize;
+    let mut j = i;
+    let mut fuel = p.len();
+    while fuel > 0 {
+        fuel -= 1;
+        let c = at(p, j);
+        if c < 48 || c > 57 {
+            break;
+        }
+        let d = (c - 48) as usize;
+        if v > 429496728 {
+            v = 4294967295;
+        } else {
+            v = v * 10 + d;
+        }
+        j = next(p, j);
+    }
+    (v, j)
+}
+
+/// A group name `name>` at i (after `<`): its code units and the position after `>`.
+fn group_name(p: &[u16], i: usize) -> Result<(Vec<u16>, usize), Error> {
+    let mut name = Vec::new();
+    if !is_name_start(at(p, i)) {
+        return Err(err(i, E_GROUP_NAME));
+    }
+    let mut j = i;
+    let mut fuel = p.len();
+    while fuel > 0 {
+        fuel -= 1;
+        let c = at(p, j);
+        if !is_name_char(c) || c >= 65536 {
+            break;
+        }
+        name.push(c as u16);
+        j = next(p, j);
+    }
+    if at(p, j) != C_GT {
+        return Err(err(j, E_GROUP_NAME));
+    }
+    Ok((name, next(p, j)))
+}
+
+fn same_name(a: &[u16], b: &[u16]) -> bool {
+    a == b
+}
+
+/// The slot of a named group, if there is one by that name.
+fn find_name(names: &[Name], name: &[u16]) -> Option<usize> {
+    for n in names {
+        if same_name(n.name.as_slice(), name) {
+            return Some(n.slot);
+        }
+    }
+    None
+}
+
+/// One element of a class, after `[` or between ranges: a code unit (`Ok(Ok(c))`) or a class
+/// escape kind (`Ok(Err((kind, neg)))`), and the position after it.
+fn class_atom(p: &[u16], i: usize) -> Result<(Result<u32, (u8, bool)>, usize), Error> {
+    let c = at(p, i);
+    if c == END {
+        return Err(err(i, E_CLASS));
+    }
+    if c != C_BACKSLASH {
+        return Ok((Ok(c), next(p, i)));
+    }
+    let j = next(p, i);
+    let e = at(p, j);
+    if e == END {
+        return Err(err(j, E_ESCAPE));
+    }
+    let (kind, neg) = kind_of(e);
+    if kind < 3 {
+        return Ok((Err((kind, neg)), next(p, j)));
+    }
+    if e == 98 {
+        return Ok((Ok(8), next(p, j)));
+    }
+    if e == 99 {
+        let x = at(p, next(p, j));
+        if is_letter(x) || is_digit(x) || x == 95 {
+            return Ok((Ok(x % 32), next(p, next(p, j))));
+        }
+        return Ok((Ok(C_BACKSLASH), j));
+    }
+    if e >= 48 && e <= 55 {
+        let (v, k) = octal(p, j);
+        return Ok((Ok(v), k));
+    }
+    match single_escape(p, j) {
+        Some((v, k)) => Ok((Ok(v), k)),
+        None => Ok((Ok(e), next(p, j))),
+    }
+}
+
+/// The escapes that mean one code unit in and out of classes: `\f \n \r \t \v`, `\xHH`, `\uHHHH`
+/// (j is at the letter).
+fn single_escape(p: &[u16], j: usize) -> Option<(u32, usize)> {
+    let e = at(p, j);
+    if e == 102 {
+        Some((12, next(p, j)))
+    } else if e == 110 {
+        Some((10, next(p, j)))
+    } else if e == 114 {
+        Some((13, next(p, j)))
+    } else if e == 116 {
+        Some((9, next(p, j)))
+    } else if e == 118 {
+        Some((11, next(p, j)))
+    } else if e == 120 {
+        hex_escape(p, next(p, j), 2)
+    } else if e == 117 {
+        hex_escape(p, next(p, j), 4)
+    } else {
+        None
+    }
+}
+
+/// A class `[...]` whose `[` is at i.
+fn class(p: &[u16], o: &mut Out, i: usize) -> Result<(usize, usize), Error> {
+    let mut j = next(p, i);
+    let mut neg = false;
+    if at(p, j) == C_CARET {
+        neg = true;
+        j = next(p, j);
+    }
+    let start = o.ranges.len();
+    let mut fuel = p.len();
+    while fuel > 0 {
+        fuel -= 1;
+        let c = at(p, j);
+        if c == END {
+            return Err(err(j, E_CLASS));
+        }
+        if c == C_RBRACKET {
+            let count = if o.ranges.len() >= start { o.ranges.len() - start } else { 0 };
+            let n = add(o, FNode::FSet(neg, start, count));
+            return Ok((n, next(p, j)));
+        }
+        let (a, k) = match class_atom(p, j) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        if at(p, k) == C_MINUS && at(p, next(p, k)) != C_RBRACKET && at(p, next(p, k)) != END {
+            let (b, k2) = match class_atom(p, next(p, k)) {
+                Ok(r) => r,
+                Err(e) => return Err(e),
+            };
+            match (a, b) {
+                (Ok(x), Ok(y)) => {
+                    if x > y {
+                        return Err(err(j, E_RANGE));
+                    }
+                    o.ranges.push((x, y));
+                }
+                (Ok(x), Err((kb, nb))) => {
+                    o.ranges.push((x, x));
+                    o.ranges.push((C_MINUS, C_MINUS));
+                    push_kind(o, kb, nb);
+                }
+                (Err((ka, na)), Ok(y)) => {
+                    push_kind(o, ka, na);
+                    o.ranges.push((C_MINUS, C_MINUS));
+                    o.ranges.push((y, y));
+                }
+                (Err((ka, na)), Err((kb, nb))) => {
+                    push_kind(o, ka, na);
+                    o.ranges.push((C_MINUS, C_MINUS));
+                    push_kind(o, kb, nb);
+                }
+            }
+            j = k2;
+        } else {
+            match a {
+                Ok(x) => o.ranges.push((x, x)),
+                Err((ka, na)) => push_kind(o, ka, na),
+            }
+            j = k;
+        }
+    }
+    Err(err(j, E_INTERNAL))
+}
+
+/// An escape outside a class, `\` at i.
+fn atom_escape(p: &[u16], o: &mut Out, i: usize) -> Result<(usize, usize), Error> {
+    let j = next(p, i);
+    let e = at(p, j);
+    if e == END {
+        return Err(err(j, E_ESCAPE));
+    }
+    let (kind, neg) = kind_of(e);
+    if kind < 3 {
+        let start = o.ranges.len();
+        push_kind(o, kind, false);
+        let count = if o.ranges.len() >= start { o.ranges.len() - start } else { 0 };
+        return Ok((add(o, FNode::FSet(neg, start, count)), next(p, j)));
+    }
+    if e == 99 {
+        let x = at(p, next(p, j));
+        if is_letter(x) {
+            return Ok((add(o, FNode::FChar(x % 32)), next(p, next(p, j))));
+        }
+        return Ok((add(o, FNode::FChar(C_BACKSLASH)), j));
+    }
+    if e == 107 && o.named {
+        if at(p, next(p, j)) != C_LT {
+            return Err(err(j, E_GROUP_NAME));
+        }
+        let (name, k) = match group_name(p, next(p, next(p, j))) {
+            Ok(r) => r,
+            Err(x) => return Err(x),
+        };
+        let n = add(o, FNode::FBack(0));
+        o.refs.push(NameRef { node: n, name: name, at: i });
+        return Ok((n, k));
+    }
+    if e == 48 {
+        if is_digit(at(p, next(p, j))) {
+            let (v, k) = octal(p, j);
+            return Ok((add(o, FNode::FChar(v)), k));
+        }
+        return Ok((add(o, FNode::FChar(0)), next(p, j)));
+    }
+    if is_digit(e) {
+        let (v, k) = decimal(p, j);
+        if v >= 1 && v <= o.total {
+            return Ok((add(o, FNode::FBack(v - 1)), k));
+        }
+        if e >= 56 {
+            return Ok((add(o, FNode::FChar(e)), next(p, j)));
+        }
+        let (v2, k2) = octal(p, j);
+        return Ok((add(o, FNode::FChar(v2)), k2));
+    }
+    match single_escape(p, j) {
+        Some((v, k)) => Ok((add(o, FNode::FChar(v)), k)),
+        None => Ok((add(o, FNode::FChar(e)), next(p, j))),
+    }
+}
+
+/// A group whose `(` is at i.
+fn group(p: &[u16], o: &mut Out, i: usize, depth: usize) -> Result<(usize, usize), Error> {
+    if depth == 0 {
+        return Err(err(i, E_TOO_DEEP));
+    }
+    let j = next(p, i);
+    if at(p, j) == C_QUESTION {
+        let k = next(p, j);
+        let c = at(p, k);
+        if c == C_COLON || c == C_EQUALS || c == C_BANG {
+            let (body, e) = match disjunction(p, o, next(p, k), depth - 1) {
+                Ok(r) => r,
+                Err(x) => return Err(x),
+            };
+            if at(p, e) != C_RPAREN {
+                return Err(err(e, E_PAREN));
+            }
+            if c == C_COLON {
+                return Ok((body, next(p, e)));
+            }
+            return Ok((add(o, FNode::FLook(c == C_BANG, body)), next(p, e)));
+        }
+        if c == C_LT {
+            let d = at(p, next(p, k));
+            if d == C_EQUALS || d == C_BANG {
+                return Err(err(i, E_LOOKBEHIND));
+            }
+            let (name, after) = match group_name(p, next(p, k)) {
+                Ok(r) => r,
+                Err(x) => return Err(x),
+            };
+            match find_name(o.names.as_slice(), name.as_slice()) {
+                Some(_) => return Err(err(next(p, k), E_DUPLICATE_NAME)),
+                None => {}
+            }
+            if o.groups >= MAX_GROUPS {
+                return Err(err(i, E_TOO_MANY_GROUPS));
+            }
+            let slot = o.groups;
+            o.groups += 1;
+            o.names.push(Name { name: name, slot: slot });
+            return capture(p, o, after, slot, depth);
+        }
+        return Err(err(k, E_GROUP));
+    }
+    if o.groups >= MAX_GROUPS {
+        return Err(err(i, E_TOO_MANY_GROUPS));
+    }
+    let slot = o.groups;
+    o.groups += 1;
+    capture(p, o, j, slot, depth)
+}
+
+/// The body of a capturing group into `slot`, from i, and its `)`.
+fn capture(p: &[u16], o: &mut Out, i: usize, slot: usize, depth: usize) -> Result<(usize, usize), Error> {
+    if depth == 0 {
+        return Err(err(i, E_TOO_DEEP));
+    }
+    let (body, e) = match disjunction(p, o, i, depth - 1) {
+        Ok(r) => r,
+        Err(x) => return Err(x),
+    };
+    if at(p, e) != C_RPAREN {
+        return Err(err(e, E_PAREN));
+    }
+    Ok((add(o, FNode::FGroup(slot, body)), next(p, e)))
+}
+
+/// An atom at i, which the caller knows is not an assertion, `|`, `)` or the end.
+fn atom(p: &[u16], o: &mut Out, i: usize, depth: usize) -> Result<(usize, usize), Error> {
+    let c = at(p, i);
+    if c == C_DOT {
+        return Ok((add(o, FNode::FAny), next(p, i)));
+    }
+    if c == C_LPAREN {
+        return group(p, o, i, depth);
+    }
+    if c == C_LBRACKET {
+        return class(p, o, i);
+    }
+    if c == C_BACKSLASH {
+        return atom_escape(p, o, i);
+    }
+    if c == C_STAR || c == C_PLUS || c == C_QUESTION {
+        return Err(err(i, E_NOTHING_TO_REPEAT));
+    }
+    if c == C_LBRACE {
+        match braces(p, i) {
+            Some(_) => return Err(err(i, E_NOTHING_TO_REPEAT)),
+            None => {}
+        }
+    }
+    if c == END || c == C_RPAREN || c == C_BAR {
+        return Err(err(i, E_INTERNAL));
+    }
+    Ok((add(o, FNode::FChar(c)), next(p, i)))
+}
+
+/// A term at i: an assertion, or an atom and its quantifier.
+fn term(p: &[u16], o: &mut Out, i: usize, depth: usize) -> Result<(usize, usize), Error> {
+    let c = at(p, i);
+    let mut assertion: Option<(FNode, usize)> = None;
+    if c == C_CARET {
+        assertion = Some((FNode::FBol, next(p, i)));
+    } else if c == C_DOLLAR {
+        assertion = Some((FNode::FEol, next(p, i)));
+    } else if c == C_BACKSLASH {
+        let e = at(p, next(p, i));
+        if e == 98 {
+            assertion = Some((FNode::FWord(false), next(p, next(p, i))));
+        } else if e == 66 {
+            assertion = Some((FNode::FWord(true), next(p, next(p, i))));
+        }
+    }
+    match assertion {
+        Some((n, k)) => {
+            if quant_start(p, k) {
+                return Err(err(k, E_NOTHING_TO_REPEAT));
+            }
+            return Ok((add(o, n), k));
+        }
+        None => {}
+    }
+    let g0 = o.groups;
+    let (a, k) = match atom(p, o, i, depth) {
+        Ok(r) => r,
+        Err(x) => return Err(x),
+    };
+    let q = at(p, k);
+    let mut min = 0u32;
+    let mut max = 0u32;
+    let mut unbounded = false;
+    let mut e = k;
+    if q == C_STAR {
+        unbounded = true;
+        e = next(p, k);
+    } else if q == C_PLUS {
+        min = 1;
+        unbounded = true;
+        e = next(p, k);
+    } else if q == C_QUESTION {
+        max = 1;
+        e = next(p, k);
+    } else {
+        match braces(p, k) {
+            Some((lo, hi, unb, after)) => {
+                if !unb && hi < lo {
+                    return Err(err(k, E_QUANT_ORDER));
+                }
+                min = lo;
+                max = hi;
+                unbounded = unb;
+                e = after;
+            }
+            None => return Ok((a, k)),
+        }
+    }
+    let mut greedy = true;
+    if at(p, e) == C_QUESTION {
+        greedy = false;
+        e = next(p, e);
+    }
+    let count = if o.groups >= g0 { o.groups - g0 } else { 0 };
+    let quant = Quant { min: min, max: max, unbounded: unbounded, greedy: greedy, first: g0, count: count };
+    Ok((add(o, FNode::FRep(quant, a)), e))
+}
+
+/// Alternatives separated by `|`, from i to the first `)` or the end.
+fn disjunction(p: &[u16], o: &mut Out, i: usize, depth: usize) -> Result<(usize, usize), Error> {
+    let mut alts: Option<usize> = None;
+    let mut seq: Option<usize> = None;
+    let mut j = i;
+    let mut fuel = p.len();
+    loop {
+        let c = at(p, j);
+        if c == END || c == C_RPAREN || c == C_BAR {
+            let s = match seq {
+                Some(s) => s,
+                None => add(o, FNode::FEmpty),
+            };
+            let whole = match alts {
+                Some(a) => add(o, FNode::FAlt(a, s)),
+                None => s,
+            };
+            if c == C_BAR {
+                alts = Some(whole);
+                seq = None;
+                j = next(p, j);
+            } else {
+                return Ok((whole, j));
+            }
+        } else {
+            let (t, k) = match term(p, o, j, depth) {
+                Ok(r) => r,
+                Err(x) => return Err(x),
+            };
+            seq = match seq {
+                Some(s) => Some(add(o, FNode::FSeq(s, t))),
+                None => Some(t),
+            };
+            j = k;
+        }
+        if fuel == 0 {
+            return Err(err(j, E_INTERNAL));
+        }
+        fuel -= 1;
+    }
+}
+
+/// Parses a whole pattern: the program's nodes and ranges, its root, the number of groups and
+/// the group names.
+pub fn parse(p: &[u16]) -> Result<(Out, usize), Error> {
+    let (total, named) = prescan(p);
+    let mut o = Out {
+        nodes: Vec::new(),
+        ranges: Vec::new(),
+        groups: 0,
+        total: total,
+        named: named,
+        names: Vec::new(),
+        refs: Vec::new(),
+    };
+    let (root, e) = match disjunction(p, &mut o, 0, MAX_DEPTH) {
+        Ok(r) => r,
+        Err(x) => return Err(x),
+    };
+    if at(p, e) != END {
+        return Err(err(e, E_PAREN));
+    }
+    // Resolving a name replaces a placeholder by another leaf, so children stay before parents.
+    let refs = core::mem::replace(&mut o.refs, Vec::new());
+    for r in refs {
+        let slot = match find_name(o.names.as_slice(), r.name.as_slice()) {
+            Some(s) => s,
+            None => return Err(err(r.at, E_GROUP_NAME)),
+        };
+        if r.node < o.nodes.len() {
+            o.nodes[r.node] = FNode::FBack(slot);
+        }
+    }
+    Ok((o, root))
+}
