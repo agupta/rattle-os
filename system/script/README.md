@@ -1,15 +1,15 @@
 # script: a small script engine
 
-A pure crate (no I/O, depends on std and the float crate) that runs a subset of ECMAScript: lexer, parser,
+A pure crate (no I/O, depends on std, the float crate and the regex crate) that runs a subset of ECMAScript: lexer, parser,
 evaluator with closures and exceptions, a set of built-ins, a host table of named native
 functions, and a printer. A run has three budgets (steps, heap, depth); running out of any is an
 ordinary `Outcome`. The crate is `#![total]`: every function ends on every input and cannot
 panic, every index is proved in bounds. No `unsafe`, axioms or unproved items.
 
 `tools/rbuild build //script/...` proves everything (the crate and the demo).
-`tools/rbuild test //script:all` runs 43 tests: lexer and parser cases, budgets, the number
-model, embedding callbacks, prototype links, and the 34 corpus programs (each also printed,
-re-parsed, printed again and run again).
+`tools/rbuild test //script:all` runs 51 tests: lexer and parser cases, budgets, the number
+model, embedding callbacks, prototype links, regex literals and budgets, the wave 34 syntax,
+and the 40 corpus programs (each also printed, re-parsed, printed again and run again).
 `system/script/demo` runs a script from standard input on Linux (below).
 
 ## API
@@ -101,7 +101,8 @@ BYTE: CODE` (status 1), a budget as `out of steps`/`out of heap`/`too deep` (sta
 Statements: `var`/`let`/`const` (lists, initializers; `const` needs one), function
 declarations, `class` declarations (wave 30, below), `if`/`else`, `switch` (strict matching,
 fallthrough, `default` anywhere, `break`), `while`, `do … while`, classic `for` (with `var`,
-`let`/`const` or an expression in its head) and `for (… of …)` over arrays and strings,
+`let`/`const` or an expression in its head), `for (… of …)` over arrays and strings and
+`for (… in …)` over keys (wave 34), labelled statements with `break L`/`continue L`,
 `return`, `break`, `continue`, `throw`, `try`/`catch` (with or without a binding)/`finally`,
 blocks, expression statements, empty statements. Automatic semicolon insertion at newlines, before `}` and at the
 end; the restricted productions `return`/`throw`/postfix `++`/`--`.
@@ -111,19 +112,22 @@ no separators `1_000`, BigInts `1n` or legacy octals `012`), whose value is the 
 (`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
 \uHHHH \u{H…}`, line continuations); untagged templates; `true`, `false`, `null`, `undefined`,
 `NaN`, `Infinity`; array and object literals (string, number, identifier and computed `[k]`
-keys, shorthand properties, method shorthand, `...spread` of arrays in array literals); function
-expressions (named or not) and arrows (expression or block body), with default parameters
-(`a = e`) and a rest parameter (`...r`); `this`;
+keys, shorthand properties, method shorthand, `get`/`set` accessors, `...spread` of arrays in
+array literals and of objects in object literals, holes `[a, , b]`); regular expression
+literals `/…/flags` (wave 34); function expressions (named or not) and arrows (expression or
+block body), with default parameters (`a = e`), a rest parameter (`...r`) and destructuring
+parameters; destructuring (array and object patterns with defaults, nesting and rests) in
+declarations, parameters, `for … of`/`in` heads and assignments; `this`;
 operators with ECMAScript precedence and associativity: `+ - * / %`, `& | ^ << >> >>>`,
-`== != === !==`, `< > <= >=`, `in`, `&& || ??` (short-circuit), `?:`, `= += -= *= /= %=`,
-prefix and postfix `++ --`, `! - + ~ typeof`, `instanceof`, comma, `.name`, `[i]`, optional
-chains `?.name` and `?.[i]`, calls (with `...spread` of arrays among the arguments), and `new`
+`== != === !==`, `< > <= >=`, `in`, `&& || ??` (short-circuit), `?:`, `= += -= *= /= %=
+&&= ||= ??= &= |= ^= <<= >>=`, prefix and postfix `++ --`, `! - + ~ typeof delete void`,
+`instanceof`, comma, `.name`, `[i]`, optional chains `?.name`, `?.[i]` and optional calls
+`f?.()`/`o.m?.()`, calls (with `...spread` of arrays among the arguments), and `new`
 of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (regexps, destructuring, `for … in`, labels, optional calls `f?.()`, `delete`,
-`void`, `**`, the bitwise compound assignments `&= |= ^= <<= >>= >>>=`, getters and setters,
-class fields, generators, `async`) is a syntax error
+Anything else (`**` and `**=`, `>>>=`, class fields, generators, `async`, tagged templates)
+is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
 (`E_DEEP`): 100 000 `(` give `E_DEEP`, never a crash.
@@ -134,15 +138,24 @@ Scoping is ECMAScript's in strict mode: `let`/`const` per block with the tempora
 name or a `const` throws.
 
 Built-ins: `String`, `Number`, `parseInt`, `isNaN`, `isFinite`, `Error`, `TypeError`,
-`RangeError`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random`,
-`Number.isInteger/isNaN/isFinite`, `JSON.stringify` (plain data), `Object.keys`,
-`Object.create/getPrototypeOf/setPrototypeOf`, `Array.isArray`, the prototypes
-`Object.prototype`, `Array.prototype`, `String.prototype`, `Number.prototype` (and each
-function's own `prototype`); the number methods `toString` and `toFixed`; string methods
-`length indexOf slice substring split toUpperCase toLowerCase trim charAt charCodeAt includes
-concat toString startsWith endsWith`; array methods `length push pop map filter forEach find
-findIndex some every reduce concat join slice indexOf includes toString`; object methods
-`toString hasOwnProperty`; function methods `call apply bind toString`. Since wave 30 a method
+`RangeError`, `RegExp`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random` and the
+constants `Math.PI/E/LN2/LN10/LOG2E/LOG10E/SQRT2/SQRT1_2`,
+`Number.isInteger/isNaN/isFinite/isSafeInteger` and `Number.MAX_SAFE_INTEGER/MIN_SAFE_INTEGER/
+EPSILON/MAX_VALUE/MIN_VALUE/POSITIVE_INFINITY/NEGATIVE_INFINITY`, `JSON.stringify` (plain
+data), `JSON.parse`, `Object.keys/entries/values/assign/freeze/isFrozen/getOwnPropertyNames`,
+`Object.create/getPrototypeOf/setPrototypeOf`, `Array.isArray/from`, `String.fromCharCode`,
+the prototypes `Object.prototype`, `Array.prototype`, `String.prototype`, `Number.prototype`
+(and each function's own `prototype`); the number methods `toString` (with a radix) and
+`toFixed`; string methods `length indexOf lastIndexOf slice substring split toUpperCase
+toLowerCase trim trimStart trimEnd trimLeft trimRight charAt charCodeAt codePointAt at
+includes concat toString startsWith endsWith repeat padStart padEnd localeCompare match
+matchAll replace replaceAll search`; array methods `length push pop shift unshift splice
+reverse sort fill flat flatMap map filter forEach find findIndex some every reduce concat join
+slice indexOf lastIndexOf includes at entries keys values toString`; regexp properties and
+methods `test exec toString lastIndex source flags global ignoreCase multiline sticky`; object
+methods `toString hasOwnProperty`; function methods `call apply bind toString`. `Date.now` is
+not built in: an embedder provides it as a host function named `Date.now` (the host table
+makes `Date` a namespace object, as for any dotted name; the demo binds only `console.log`). Since wave 30 a method
 is a value (`const f = s.toUpperCase` is a function; `f.call(s)` runs it). Those with a spec are listed under "What
 is proved"; all are tested against node.
 
@@ -406,6 +419,69 @@ matching on *not* strictly equal (`eval-case_find`); `reduce` without an initial
 starting at index 0 (`eval-array_reduce`); a computed key storing the key as its value
 (`eval-object_lit`); the optional chain's hidden binding not constant (`eval-opt_rest`).
 
+### Wave 34 (scriptlib): regular expressions, destructuring, accessors, the library
+
+What is proved, what the specs leave UNSPECIFIED, and what is only tested:
+
+- **Regular expressions** (`src/rx.rt`, bound to `//regex`). A literal `/…/flags` is lexed by
+  the previous-token rule (a `/` starts a regexp unless it follows a number, string, name,
+  regexp, `)`, `]`, `}`, `this`/`true`/`false`/`null`/`super`, a template end or `++`/`--`),
+  compiled by `regex::compile` at parse time (a bad pattern or flag is `E_REGEX`, 14), and
+  becomes a call of a hidden function making a regexp object; `new RegExp(p, f)` and
+  `RegExp(p, f)` compile at run time (a SyntaxError if bad). Matching goes through one function,
+  `rx::rx_exec`, which runs `regex::run_machine` on the engine's step budget and **is proved**:
+  `ensures matched` — if it returns `RHit(a, e, g)` then `regex::specs::exec_spec` (the regex
+  crate's spec of a search from `start`, sticky or not) gives `Some (a, e, g)`; `ensures none` —
+  if it returns `RMiss` the spec gives `None`; `ensures same` — only `steps` changes; `ensures
+  spent`. (`RHalt` means the step budget ran out: the run ends with `OutOfSteps`.) Everything
+  built on it (`test`, `exec`, `lastIndex` with `g`/`y`, `match`, `matchAll`, `search`,
+  `split`, `replace`/`replaceAll` with string or regexp patterns, `$&`, `$1`, `$<name>`, `$$`
+  templates through `regex::replace_template`, function replacements) is UNSPECIFIED in the
+  evaluator's spec (`rx_method`, `M_RE`, `N_REGEXP`) and tested against node
+  (`corpus/regex.js`, test `regex_literals_and_budget`).
+- **Syntax** (parser desugarings; the evaluator's theorem is about the tree they build, and
+  that the tree means the source is tested by the corpus: `destructuring.js`, `syntax_more.js`,
+  `accessors.js`, test `destructuring_labels_and_accessors_parse`):
+  destructuring binds through hidden names (`U+E000 t<n>`): `[a, , ...r] = v` reads `t[0]`,
+  `t.slice(2)`; `{k: p = d, ...r}` reads `t.k`, defaults on `=== undefined`, and the rest is
+  a hidden call copying the other own keys; `for (k in o)` iterates a hidden array of keys
+  (own, then inherited not seen yet, never `constructor`); `L: s` wraps `s` in a `try` that
+  catches the hidden text `break L` (a loop body also catches `continue L`), and `break L`/
+  `continue L` throw it (a `catch` inside rethrows it unseen); `f?.()` and `o.m?.()` are
+  optional chains whose last link is the call (`o.m == null ? undefined : o.m()`); `delete o.k`
+  is a hidden call, `void e` is `(e, undefined)`, `a op= b` for `&&= ||= ??=` short-circuits and
+  for `&= |= ^= <<= >>=` is `a = a op b`; object spread is a hidden `Object.assign`.
+- **Getters and setters** (`get k() {}`/`set k(v) {}` in object literals and classes, static
+  ones too): an accessor is an object whose prototype is the marker `VNative(N_ACCESSOR)`,
+  holding `get` and `set`. The evaluator's spec now says (`specs/Eval.antt`): a member read
+  `o.k`/`o[k]` is `got (key_get …)` — exactly the old read unless it yields an accessor, then
+  UNSPECIFIED (`eval-read_got` **proved** against `specs.got`); a plain `=` to a key whose own or
+  inherited value is an accessor is UNSPECIFIED (`setter_at`, `eval-setter_hit` **proved**);
+  every other read and assignment keeps its proved meaning (hand proofs
+  `eval-ev_expr-returns-in-Member/Index-clause-sem` in `proofs/Eval.antt`). Getters run with
+  `this` the object read, setters with the value assigned.
+- **Library** (`src/library.rt`, `src/methods.rt`): `JSON.parse` (strict JSON, depth 512,
+  SyntaxError otherwise), `Array.from` (arrays, strings by character, array-likes, a map
+  function), `Object.entries/values/assign/freeze/isFrozen/getOwnPropertyNames`,
+  `Number.isSafeInteger`, `String.fromCharCode`, and the array, string and number methods listed
+  under "The language" (`sort` is a stable merge sort; `toString(radix)` follows V8's
+  `DoubleToRadixCString`, checked on 400 doubles in every radix): UNSPECIFIED in the specs
+  (`N_FIRST_LIB`..`N_LAST_LIB` in `native_fn`, `lib_array`, `lib_string`, `radix_call`), proved
+  total within the budgets (each loop charges steps for its work), tested against node
+  (`library.js`, `library_edges.js`).
+- **New specs, proved**: `Object.keys` (`specs.object_keys`, `builtins-keys` `ensures sem`):
+  for an object, a new array of its own keys in insertion order (`key_values`); a TypeError for
+  null/undefined; an empty array for other non-array values; arrays and strings UNSPECIFIED. The
+  Math and Number constants (`specs.native_member`, exact bits). The predicates `is_array_lib`,
+  `is_string_lib`, `radix_call`, `is_accessor`, `setter_hit` agree with their specs.
+- The printer prints optional method calls and declares the hidden temporaries (`var t;`) of
+  destructuring assignments, so printed programs still parse back and run the same.
+
+Mutation checks (each made the build fail, then was undone): `rx_exec` returning `RHit(start,
+…)` instead of `RHit(i, …)` (`matched`); `keys` pushing key 0 every time (`loop-i`);
+`read_got` returning undefined for a plain value (`sem`); `setter_hit` true for a missing key;
+`Math.PI` one ulp off (`native_member`); `is_array_lib` without `values`.
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
@@ -417,10 +493,11 @@ starting at index 0 (`eval-array_reduce`); a computed key storing the key as its
   `math_more` (the new Math and Number functions, `toFixed`) and `formatting` (number to text
   at the edges: exponents, 1e21, 5e-324, shortest digits); and from wave 30 `this_methods`,
 `prototypes`, `constructors`, `classes`, `spread_params`, `switch`, `optional`,
-`computed_keys`, `array_callbacks`, `string_affix`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`computed_keys`, `array_callbacks`, `string_affix`; and from wave 34 `regex`, `destructuring`,
+`syntax_more`, `accessors`, `library`, `library_edges`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
-- The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys`, `toFixed`,
-  `Math.random`) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
+- The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
+  strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
   `forEach` have a spec since wave 30.)
 - The parser's desugarings (classes, default parameters, the optional chain's hidden name):
   the evaluator is proved against the tree the parser builds; that the tree means the source
@@ -452,12 +529,13 @@ starting at index 0 (`eval-array_reduce`); a computed key storing the key as its
   separators re-parse to the same tree. None of that exists yet (the parser is proved total and
   in bounds only); it is a project of its own, not attempted here.
 - `run`, `start` and `Engine` are not connected to the evaluator's spec (no spec of the setup).
-- Wave 30's brief items not done (missing, a syntax error or undefined where they would be used):
-  `for … in`, destructuring, labelled `break`/`continue`, `**`, getters/setters, optional calls;
-  `JSON.parse`, `Array.from`, `Array.prototype.sort/reverse/splice/shift/unshift/fill/flat`,
-  `String.prototype.repeat/padStart/padEnd/replace/replaceAll/lastIndexOf`,
-  `Object.entries/values/assign/freeze`, `Number.prototype.toString(radix)`, `Date.now`; specs
-  for `split`, `JSON.stringify` and `Object.keys`. Regular expressions are not supported at all.
+- Not done in wave 34: `**` and `**=` (the float crate has no `pow`, so an exact result is not
+  available; left out), `>>>=`, `Math.pow/log/exp/hypot` (no float support), specs for `split`
+  and `JSON.stringify` (still UNSPECIFIED). The regexp methods and the library functions are
+  specified only through `rx_exec` (matching) and not as whole operations.
+- Only `regex::exec_spec`'s meaning is relied on: `regex::exec` itself is not called, because it
+  does not report the steps it used (its `ensures` has no clause bounding or returning the
+  budget consumed), so `rx_exec` drives `regex::run_machine` directly.
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
 - The stack per depth unit is measured, not proved.
@@ -468,13 +546,21 @@ starting at index 0 (`eval-array_reduce`); a computed key storing the key as its
 ## Departures from ECMAScript
 
 - Numbers are ECMAScript's doubles, with one NaN (no operation of the language tells NaN
-  patterns apart). `**` is not supported.
+  patterns apart). `**` is not supported, nor `Math.pow/log/exp`.
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
-  only; `trim` removes ASCII white space only.
+  only; `trim` removes ASCII white space only. So do the wave 34 additions: `padStart`/
+  `padEnd`/`at`/`lastIndexOf`/`codePointAt` count bytes, regexp `index`, `lastIndex`,
+  `search` results are byte offsets (node: UTF-16 units; the same for ASCII), `sort` without
+  a comparator and `localeCompare` compare bytes (code point order; node compares UTF-16 units
+  and `localeCompare` uses the locale).
 - Objects keep insertion order for every key (ECMAScript puts integer-like keys first). Every
-  property is an enumerable data property: no getters/setters, no property attributes,
-  `Object.freeze` and `Object.defineProperty` do not exist. Functions carry the properties
+  property is an enumerable data property or (wave 34) an accessor; there are no property
+  attributes: `Object.freeze` returns its argument unchanged and `Object.isFrozen` is false
+  for objects; `Object.defineProperty` does not exist. Accessors are seen by reads and plain `=`
+  only: `JSON.stringify`, `Object.keys/entries/values`, spreads and compound assignments
+  (`+=`, `++`) see the accessor object itself; `for … in` lists class methods (they are
+  enumerable here). Functions carry the properties
   scripts set, and `prototype`; `f.name` and `f.length` are undefined.
 - Prototypes (wave 30): a prototype link may only point to an *older* object (made before), to
   null or to `Object.prototype`. `Object.setPrototypeOf(o, p)` with a newer `p` throws a
@@ -498,8 +584,14 @@ starting at index 0 (`eval-array_reduce`); a computed key storing the key as its
   parameter expressions are evaluated at the top of the body, so they can see functions declared
   in the body (ES: a separate parameter scope). `o.k(args)` evaluates the arguments before
   reading `o.k` when `k` names a built-in method (as before this wave).
-- Optional calls `f?.()` and `o.m?.()` are syntax errors; `?.` covers property reads and calls
-  after them (`o?.m()`).
+- `o.m?.()` with `o` null or undefined gives undefined (ES: a TypeError, since only the call is
+  optional). Labelled jumps are hidden exceptions: a `finally` between the jump and its label
+  runs (as in ES), and a `catch (e)` there rethrows them unseen. `matchAll` returns an array of
+  matches (not an iterator); match results are array-like objects (`Array.isArray` is false);
+  array `entries`/`keys`/`values` return arrays. `String(re)`/`re + ""` give `[object Object]`
+  (no ToPrimitive through methods; use `re.toString()` or `re.source`). `sort` with a
+  comparator that is not consistent may order differently from V8 (ES leaves the order
+  implementation-defined). `Array(n)` cannot be called and `new Array(n)` is empty.
 - `find`/`some`/`every`/`reduce` with a callback that is not a function throw only when they call
   it (an empty array returns the empty result).
 - Writing an array element past the end fills with `undefined` (no holes); `new Array(n)` ignores
@@ -519,10 +611,11 @@ starting at index 0 (`eval-array_reduce`); a computed key storing the key as its
 ## Layout
 
 `src/`: `lex.rt` (lexer), `parse.rt` (parser), `heap.rt` (state and heap primitives), `ops.rt`
-(conversions, operators, the number model), `eval.rt` (evaluator), `builtins.rt`, `run.rt`
+(conversions, operators, the number model), `eval.rt` (evaluator), `builtins.rt`, `rx.rt`
+(regular expressions), `library.rt` and `methods.rt` (wave 34's library), `run.rt`
 (`run`, `Engine`), `print.rt`, `tests.rt`, `corpus.rt` (generated). `specs/`: `Heap.antt`,
 `Numbers.antt`, `Text.antt`, `Ops.antt` (conversions, operators, properties), `Builtins.antt`,
 `Eval.antt` (the big-step semantics), `Impls.antt`. `proofs/`: `Invariants.antt` (loop
 invariants, sizes), `Heap.antt` (lemmas), `Sem.antt` (lemmas for `Agrees` and loops),
-`Eval.antt` (hand proofs), `Console.antt`. `corpus/`: programs and node's outputs. `gen/`:
+`Eval.antt` (hand proofs), `Console.antt`, `Rx.antt` (a lemma for the regexp binding). `corpus/`: programs and node's outputs. `gen/`:
 `corpus.py`. `demo/`: the Linux demo.

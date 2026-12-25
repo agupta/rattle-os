@@ -80,7 +80,8 @@ pub fn ev_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, d: us
                 Done::DNormal(v) => v,
                 other => return other,
             };
-            return key_get(st, ov, Value::VStr(k), d);
+            let r = key_get(st, ov, Value::VStr(k), d);
+            return read_got(st, p, ov, r, d);
         }
         Node::Opt(o, r) => {
             let v = match ev_expr(st, p, env, o, d) {
@@ -101,7 +102,8 @@ pub fn ev_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, d: us
                 Done::DNormal(v) => v,
                 other => return other,
             };
-            return key_get(st, ov, iv, d);
+            let r = key_get(st, ov, iv, d);
+            return read_got(st, p, ov, r, d);
         }
         Node::Call(c, s, n) => return call(st, p, env, c, s, n, d),
         Node::New(c, s, n) => return new_expr(st, p, env, c, s, n, d),
@@ -532,6 +534,15 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
             Done::DNormal(v) => v,
             other => return other,
         };
+        if setter_hit(st, pl) {
+            let (this, acc) = setter_of(st, pl);
+            let mut one = Vec::new();
+            one.push(v);
+            return match accessor_call(st, p, acc, 1, this, one, d) {
+                Done::DNormal(_) => Done::DNormal(v),
+                other => other,
+            };
+        }
         return put_at(st, pl, v, d);
     }
     let old = match get_at(st, pl, d) {
@@ -547,6 +558,75 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
         other => return other,
     };
     put_at(st, pl, r, d)
+}
+
+/// Whether v is an accessor (what a property defined with `get`/`set` holds).
+pub fn is_accessor<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.is_accessor st.now v }
+{
+    match v {
+        Value::VRef(c) => match proto(st, c) {
+            Value::VNative(n) => n == N_ACCESSOR,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether writing pl meets an accessor, own or inherited.
+fn setter_hit<H: Host>(st: &St<H>, pl: Place) -> bool
+    ensures { result ≡ specs.setter_at st.now pl }
+{
+    match pl {
+        Place::PKey(Value::VRef(c), Value::VStr(s)) => match obj_lookup(st, c, str_of(st, s)) {
+            Some(v) => is_accessor(st, v),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// The object written and the accessor met (`setter_hit`).
+fn setter_of<H: Host>(st: &St<H>, pl: Place) -> (Value, Value) {
+    match pl {
+        Place::PKey(Value::VRef(c), Value::VStr(s)) => match obj_lookup(st, c, str_of(st, s)) {
+            Some(v) => (Value::VRef(c), v),
+            None => (Value::VUndef, Value::VUndef),
+        },
+        _ => (Value::VUndef, Value::VUndef),
+    }
+}
+
+/// Calls the getter (`which` 0) or setter (1) of accessor acc with `this` and the arguments;
+/// undefined if it has none.
+fn accessor_call<H: Host>(st: &mut St<H>, p: &Program, acc: Value, which: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match acc {
+        Value::VRef(c) => c,
+        _ => return Done::DNormal(Value::VUndef),
+    };
+    let f = prop_at(st, c, which).val;
+    match f {
+        Value::VUndef => Done::DNormal(Value::VUndef),
+        _ => call_back(st, p, f, this, args, d),
+    }
+}
+
+/// A member read's outcome r, but for an accessor its getter's result (called with `this`).
+fn read_got<H: Host>(st: &mut St<H>, p: &Program, this: Value, r: Done, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.got (st.old, r)) }
+{
+    match r {
+        Done::DNormal(v) => {
+            if is_accessor(st, v) {
+                return accessor_call(st, p, v, 0, this, Vec::new(), d);
+            }
+            Done::DNormal(v)
+        }
+        other => other,
+    }
 }
 
 fn call<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize, n: usize, d: usize) -> Done
@@ -647,6 +727,19 @@ pub fn invoke_this<H: Host>(st: &mut St<H>, p: &Program, f: Value, this: Value, 
             if k >= M_STR {
                 return native_method(st, p, k, this, args, d);
             }
+            if k == N_ARRAY_FROM && args.len() >= 2 {
+                // `Array.from(v, f)` is `Array.from(v).map(f)`.
+                let f = args[1];
+                let mut one = Vec::new();
+                one.push(args[0]);
+                let arr = match native(st, p, k, one, d) {
+                    Done::DNormal(x) => x,
+                    other => return other,
+                };
+                let mut fa = Vec::new();
+                fa.push(f);
+                return array_call(st, p, arr, A_MAP, fa, d);
+            }
             native(st, p, k, args, d)
         }
         Value::VHost(k) => host_call(st, k, args),
@@ -746,6 +839,9 @@ fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, ar
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.native_method (specs.ev H-Host.answer p.now d) st.old k this args) }
 {
+    if k >= M_RE {
+        return crate::rx::regexp_call(st, this, k - M_RE, args.as_slice(), d);
+    }
     if k >= M_FUN {
         return fun_method(st, p, k - M_FUN, this, args, d);
     }
@@ -753,13 +849,31 @@ fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, ar
         return object_call(st, p, this, k - M_OBJ, args, d);
     }
     if k >= M_NUM {
+        if crate::methods::radix_call(k - M_NUM, this, args.as_slice()) {
+            return match this {
+                Value::VNum(b) => crate::methods::num_radix(st, b, args.as_slice(), d),
+                _ => type_error(st, A_M_NOT_FUNCTION),
+            };
+        }
         return call_method(st, p, this, k - M_NUM, args, d);
     }
     if k >= M_ARR {
         return array_call(st, p, this, k - M_ARR, args, d);
     }
     match this {
-        Value::VStr(_) => call_method(st, p, this, k.saturating_sub(M_STR), args, d),
+        Value::VStr(s) => {
+            let a = k.saturating_sub(M_STR);
+            if a == A_REPLACE || a == A_REPLACEALL {
+                return crate::rx::string_replace(st, p, s, args.as_slice(), a == A_REPLACEALL, d);
+            }
+            if a == A_MATCH || a == A_MATCHALL || a == A_SEARCH || a == A_SPLIT {
+                return crate::rx::string_rx(st, p, s, a, args, d);
+            }
+            if crate::methods::is_string_lib(a) {
+                return crate::methods::string_lib(st, s, a, args.as_slice(), d);
+            }
+            call_method(st, p, this, a, args, d)
+        }
         _ => type_error(st, A_M_NOT_FUNCTION),
     }
 }
@@ -836,6 +950,15 @@ fn array_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args:
     }
     if a == A_REDUCE {
         return array_reduce(st, p, c, args, d);
+    }
+    if crate::methods::is_array_lib(a) {
+        if a == A_SORT {
+            return crate::methods::sort(st, p, c, args.as_slice(), d);
+        }
+        if a == A_FLATMAP {
+            return crate::methods::flat_map(st, p, c, args.as_slice(), d);
+        }
+        return crate::methods::array_lib(st, c, a, args.as_slice(), d);
     }
     call_method(st, p, this, a, args, d)
 }

@@ -1,0 +1,882 @@
+//! Array, string and number methods without a spec (`specs.array_call`, `specs.string_call` and
+//! `specs.native_method` leave them UNSPECIFIED): `sort`, `reverse`, `splice`, `shift`,
+//! `unshift`, `fill`, `flat`, `flatMap`, `lastIndexOf`, `at`, `entries`, `keys`, `values` of
+//! arrays; `repeat`, `padStart`, `padEnd`, `lastIndexOf`, `trimStart`/`trimLeft`,
+//! `trimEnd`/`trimRight`, `at`, `codePointAt`, `localeCompare` of strings; `toString(radix)` of
+//! numbers. Tested against node; proved only total, within the budgets. Strings are bytes here
+//! as everywhere in the engine: indices and lengths count UTF-8 bytes.
+
+use crate::*;
+use crate::heap::*;
+use crate::ops::*;
+use crate::builtins::{arg, int, integer, new_array, elems_of, bytes_of, text, relative, find, matches_at};
+use float::F64;
+
+/// The bits of -1.
+const MINUS_ONE: u64 = 0xBFF0_0000_0000_0000;
+
+/// Whether array method a is one of this module's.
+pub fn is_array_lib(a: usize) -> bool
+    ensures { result ≡ specs.lib_array a }
+{
+    a == A_SORT || a == A_REVERSE || a == A_SPLICE || a == A_SHIFT || a == A_UNSHIFT || a == A_FILL
+        || a == A_FLAT || a == A_FLATMAP || a == A_LASTINDEXOF || a == A_AT || a == A_ENTRIES
+        || a == A_KEYS || a == A_VALUES
+}
+
+/// Whether string method a is one of this module's.
+pub fn is_string_lib(a: usize) -> bool
+    ensures { result ≡ specs.lib_string a }
+{
+    a == A_REPEAT || a == A_PADSTART || a == A_PADEND || a == A_LASTINDEXOF || a == A_TRIMSTART
+        || a == A_TRIMEND || a == A_TRIMLEFT || a == A_TRIMRIGHT || a == A_AT || a == A_CODEPOINTAT
+        || a == A_LOCALECOMPARE
+}
+
+/// Whether a call of number method a on `this` is `toString(radix)` with a radix given.
+pub fn radix_call(a: usize, this: Value, args: &[Value]) -> bool
+    ensures { result ≡ specs.radix_call a this args.now }
+{
+    match this {
+        Value::VNum(_) => {
+            if a != A_TOSTRING || args.len() == 0 {
+                return false;
+            }
+            match args[0] {
+                Value::VUndef => false,
+                _ => true,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Takes n steps for work proportional to n: false if they are not left (then none are).
+fn spend<H: Host>(st: &mut St<H>, n: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    if st.steps < n {
+        st.steps = 0;
+        return false;
+    }
+    st.steps -= n;
+    true
+}
+
+/// A length as an i64 (at most 2^53 - 1).
+fn len_i64(n: usize) -> i64 {
+    if n > 9007199254740991 { 9007199254740991 } else { n as u64 as i64 }
+}
+
+fn val_at(vs: &[Value], i: usize) -> Value {
+    if i < vs.len() { vs[i] } else { Value::VUndef }
+}
+
+fn idx_at(vs: &[usize], i: usize) -> usize {
+    if i < vs.len() { vs[i] } else { 0 }
+}
+
+/// Makes the elements of array c `vs` (growing it charges the heap): 0, or the halt code.
+fn rewrite<H: Host>(st: &mut St<H>, c: usize, vs: &[Value]) -> usize
+    ensures spent { specs.Spent st.old st.new }
+{
+    if !spend(st, vs.len()) {
+        return H_STEPS;
+    }
+    let mut fuel = vs.len();
+    while fuel > 0 && count(st, c) < vs.len() {
+        fuel -= 1;
+        if !push_elem(st, c, Value::VUndef) {
+            return H_HEAP;
+        }
+    }
+    let mut fuel2 = count(st, c);
+    while fuel2 > 0 && count(st, c) > vs.len() {
+        fuel2 -= 1;
+        pop_elem(st, c);
+    }
+    let mut i = 0;
+    while i < vs.len() {
+        set_elem(st, c, i, vs[i]);
+        i += 1;
+    }
+    0
+}
+
+/// `rewrite`, then v.
+fn rewritten<H: Host>(st: &mut St<H>, c: usize, vs: &[Value], v: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let h = rewrite(st, c, vs);
+    if h != 0 {
+        return Done::DHalt(h);
+    }
+    Done::DNormal(v)
+}
+
+/// An optional index argument: ToIntegerOrInfinity, `dflt` if undefined.
+fn index_arg<H: Host>(st: &mut St<H>, v: Value, dflt: i64, d: usize) -> Result<i64, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match v {
+        Value::VUndef => Ok(dflt),
+        _ => integer(st, v, d),
+    }
+}
+
+/// The array methods of this module but `sort` and `flatMap` (which call back into the script,
+/// `src/eval.rt`), on array c.
+pub fn array_lib<H: Host>(st: &mut St<H>, c: usize, a: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let vs = elems_of(st, c);
+    let len = vs.len();
+    if a == A_REVERSE {
+        let mut out = Vec::new();
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            out.push(val_at(vs.as_slice(), i));
+        }
+        return rewritten(st, c, out.as_slice(), Value::VRef(c));
+    }
+    if a == A_SHIFT {
+        if len == 0 {
+            return Done::DNormal(Value::VUndef);
+        }
+        let first = val_at(vs.as_slice(), 0);
+        let mut out = Vec::new();
+        let mut i = 1;
+        while i < len {
+            out.push(val_at(vs.as_slice(), i));
+            i += 1;
+        }
+        return rewritten(st, c, out.as_slice(), first);
+    }
+    if a == A_UNSHIFT {
+        let mut out = Vec::new();
+        out.extend_from_slice(args);
+        out.extend_from_slice(vs.as_slice());
+        let n = out.len();
+        return rewritten(st, c, out.as_slice(), int(n));
+    }
+    if a == A_SPLICE {
+        return splice(st, c, vs, args, d);
+    }
+    if a == A_FILL {
+        let s = match index_arg(st, arg(args, 1), 0, d) {
+            Ok(n) => relative(n, len),
+            Err(e) => return e,
+        };
+        let e = match index_arg(st, arg(args, 2), len_i64(len), d) {
+            Ok(n) => relative(n, len),
+            Err(e) => return e,
+        };
+        let v = arg(args, 0);
+        let mut out = vs;
+        let mut i = s;
+        while i < e && i < out.len() {
+            out[i] = v;
+            i += 1;
+        }
+        return rewritten(st, c, out.as_slice(), Value::VRef(c));
+    }
+    if a == A_FLAT {
+        let depth = match index_arg(st, arg(args, 0), 1, d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let mut out = Vec::new();
+        let h = flat_into(st, &mut out, vs.as_slice(), depth, d);
+        if h != 0 {
+            return Done::DHalt(h);
+        }
+        return new_array(st, out);
+    }
+    if a == A_LASTINDEXOF {
+        if len == 0 {
+            return Done::DNormal(Value::VNum(MINUS_ONE));
+        }
+        let last = if len > 9007199254740991 { 9007199254740990 } else { (len - 1) as u64 as i64 };
+        let from = match index_arg(st, arg(args, 1), last, d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let start = if from < 0 {
+            if from < -9007199254740991 {
+                return Done::DNormal(Value::VNum(MINUS_ONE));
+            }
+            let back = (0 - from) as u64 as usize;
+            if back > len {
+                return Done::DNormal(Value::VNum(MINUS_ONE));
+            }
+            len - back
+        } else if from as u64 >= len as u64 {
+            len - 1
+        } else {
+            from as u64 as usize
+        };
+        let x = arg(args, 0);
+        let mut i = start.saturating_add(1);
+        while i > 0 {
+            i -= 1;
+            if strict_eq(st, val_at(vs.as_slice(), i), x) {
+                return Done::DNormal(int(i));
+            }
+        }
+        return Done::DNormal(Value::VNum(MINUS_ONE));
+    }
+    if a == A_AT {
+        let n = match integer(st, arg(args, 0), d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        return Done::DNormal(rel_elem(vs.as_slice(), n));
+    }
+    if a == A_KEYS {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < len {
+            out.push(int(i));
+            i += 1;
+        }
+        return new_array(st, out);
+    }
+    if a == A_VALUES {
+        return new_array(st, vs);
+    }
+    if a == A_ENTRIES {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < len {
+            let mut pair = Vec::new();
+            pair.push(int(i));
+            pair.push(val_at(vs.as_slice(), i));
+            match new_array(st, pair) {
+                Done::DNormal(p) => out.push(p),
+                other => return other,
+            }
+            i += 1;
+        }
+        return new_array(st, out);
+    }
+    type_error(st, A_M_NOT_FUNCTION)
+}
+
+/// The element at relative index n (negative counts from the end), undefined if none.
+fn rel_elem(vs: &[Value], n: i64) -> Value {
+    let len = vs.len();
+    if n >= 0 {
+        if (n as u64) < len as u64 {
+            return val_at(vs, n as u64 as usize);
+        }
+        return Value::VUndef;
+    }
+    if n < -9007199254740991 {
+        return Value::VUndef;
+    }
+    let back = (0 - n) as u64;
+    if back > len as u64 {
+        return Value::VUndef;
+    }
+    val_at(vs, len - back as usize)
+}
+
+/// `splice(start, deleteCount, ...items)` on array c with elements vs: the removed elements.
+fn splice<H: Host>(st: &mut St<H>, c: usize, vs: Vec<Value>, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let len = vs.len();
+    let s = match integer(st, arg(args, 0), d) {
+        Ok(n) => relative(n, len),
+        Err(e) => return e,
+    };
+    let dc = if args.len() == 0 {
+        0
+    } else if args.len() == 1 {
+        len - s
+    } else {
+        match integer(st, args[1], d) {
+            Ok(n) => {
+                if n <= 0 {
+                    0
+                } else if n as u64 >= (len - s) as u64 {
+                    len - s
+                } else {
+                    n as u64 as usize
+                }
+            }
+            Err(e) => return e,
+        }
+    };
+    let mut removed = Vec::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < len {
+        if i == s {
+            let mut j = 2;
+            while j < args.len() {
+                out.push(args[j]);
+                j += 1;
+            }
+        }
+        let v = val_at(vs.as_slice(), i);
+        if i >= s && i - s < dc {
+            removed.push(v);
+        } else {
+            out.push(v);
+        }
+        i += 1;
+    }
+    if s >= len {
+        let mut j = 2;
+        while j < args.len() {
+            out.push(args[j]);
+            j += 1;
+        }
+    }
+    let h = rewrite(st, c, out.as_slice());
+    if h != 0 {
+        return Done::DHalt(h);
+    }
+    new_array(st, removed)
+}
+
+/// Appends the elements of vs to out, arrays among them flattened to `depth` levels: 0, or the
+/// halt code.
+fn flat_into<H: Host>(st: &mut St<H>, out: &mut Vec<Value>, vs: &[Value], depth: i64, d: usize) -> usize
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return H_DEPTH;
+    }
+    if !spend(st, vs.len()) {
+        return H_STEPS;
+    }
+    for &v in vs {
+        let mut nested = false;
+        if depth > 0 {
+            match v {
+                Value::VRef(x) => {
+                    if kind(st, x) == K_ARR {
+                        nested = true;
+                        let ws = elems_of(st, x);
+                        let h = flat_into(st, out, ws.as_slice(), depth - 1, d - 1);
+                        if h != 0 {
+                            return h;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !nested {
+            out.push(v);
+        }
+    }
+    0
+}
+
+/// Whether a comparator's result says its arguments are out of order (it is above 0).
+fn after<H: Host>(st: &mut St<H>, r: Value, d: usize) -> Result<bool, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match to_number(st, r, d) {
+        Done::DNormal(n) => Ok(float::lt(F64 { bits: 0 }, num_of(n))),
+        other => Err(other),
+    }
+}
+
+/// `sort(compare)` of array c: stable (a merge sort), undefined elements last; without a
+/// comparator the elements' texts in byte order (code point order: node compares UTF-16 units).
+pub fn sort<H: Host>(st: &mut St<H>, p: &Program, c: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let f = arg(args, 0);
+    let by_text = match f {
+        Value::VUndef => true,
+        Value::VRef(_) => false,
+        Value::VNative(_) => false,
+        Value::VHost(_) => false,
+        _ => return type_error(st, A_M_NOT_FUNCTION),
+    };
+    let vs = elems_of(st, c);
+    let mut defined: Vec<Value> = Vec::new();
+    let mut undefs: usize = 0;
+    let mut j = 0;
+    while j < vs.len() {
+        match vs[j] {
+            Value::VUndef => undefs = undefs.saturating_add(1),
+            v => defined.push(v),
+        }
+        j += 1;
+    }
+    let mut texts: Vec<Vec<u8>> = Vec::new();
+    if by_text {
+        let mut t = 0;
+        while t < defined.len() {
+            match text(st, defined[t], d) {
+                Ok(x) => texts.push(x),
+                Err(e) => return e,
+            }
+            t += 1;
+        }
+    }
+    let n = defined.len();
+    let mut order: Vec<usize> = Vec::new();
+    let mut k = 0;
+    while k < n {
+        order.push(k);
+        k += 1;
+    }
+    let mut width: usize = 1;
+    let mut rounds: usize = 64;
+    while width < n && rounds > 0 {
+        rounds -= 1;
+        let mut next: Vec<usize> = Vec::new();
+        let mut lo = 0;
+        while lo < n {
+            let mid = if width < n - lo { lo + width } else { n };
+            let hi = if width < n - mid { mid + width } else { n };
+            let mut i = lo;
+            let mut j = mid;
+            while i < mid || j < hi {
+                if i >= mid {
+                    next.push(idx_at(order.as_slice(), j));
+                    j += 1;
+                } else if j >= hi {
+                    next.push(idx_at(order.as_slice(), i));
+                    i += 1;
+                } else {
+                    let x = idx_at(order.as_slice(), i);
+                    let y = idx_at(order.as_slice(), j);
+                    let take_right = if by_text {
+                        if !spend(st, 1) {
+                            return Done::DHalt(H_STEPS);
+                        }
+                        let tx = if x < texts.len() { texts[x].as_slice() } else { b"" as &[u8] };
+                        let ty = if y < texts.len() { texts[y].as_slice() } else { b"" as &[u8] };
+                        bytes_lt(ty, tx)
+                    } else {
+                        let mut two = Vec::new();
+                        two.push(val_at(defined.as_slice(), x));
+                        two.push(val_at(defined.as_slice(), y));
+                        let r = match crate::eval::call_back(st, p, f, Value::VUndef, two, d) {
+                            Done::DNormal(r) => r,
+                            other => return other,
+                        };
+                        match after(st, r, d) {
+                            Ok(b) => b,
+                            Err(e) => return e,
+                        }
+                    };
+                    if take_right {
+                        next.push(y);
+                        j += 1;
+                    } else {
+                        next.push(x);
+                        i += 1;
+                    }
+                }
+            }
+            lo = hi;
+        }
+        order = next;
+        width = if width < n { width + width } else { n };
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut q = 0;
+    while q < order.len() {
+        out.push(val_at(defined.as_slice(), order[q]));
+        q += 1;
+    }
+    let mut u: usize = 0;
+    while u < undefs {
+        out.push(Value::VUndef);
+        u += 1;
+    }
+    rewritten(st, c, out.as_slice(), Value::VRef(c))
+}
+
+/// `flatMap(f, thisArg)` of array c: `map`, then `flat(1)`.
+pub fn flat_map<H: Host>(st: &mut St<H>, p: &Program, c: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let f = arg(args, 0);
+    let t = arg(args, 1);
+    let vs = elems_of(st, c);
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < vs.len() {
+        let mut three = Vec::new();
+        three.push(vs[i]);
+        three.push(int(i));
+        three.push(Value::VRef(c));
+        let r = match crate::eval::call_back(st, p, f, t, three, d) {
+            Done::DNormal(r) => r,
+            other => return other,
+        };
+        let inner = match r {
+            Value::VRef(x) => if kind(st, x) == K_ARR { Some(x) } else { None },
+            _ => None,
+        };
+        match inner {
+            Some(x) => {
+                let ws = elems_of(st, x);
+                if !spend(st, ws.len()) {
+                    return Done::DHalt(H_STEPS);
+                }
+                out.extend_from_slice(ws.as_slice());
+            }
+            None => out.push(r),
+        }
+        i += 1;
+    }
+    new_array(st, out)
+}
+
+/// The string methods of this module, on string s.
+pub fn string_lib<H: Host>(st: &mut St<H>, s: usize, a: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let b = bytes_of(st, s);
+    let len = b.len();
+    if a == A_REPEAT {
+        let n = match integer(st, arg(args, 0), d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if n < 0 || n == 9223372036854775807 {
+            return range_error(st);
+        }
+        if n >= 1073741824 {
+            return range_error(st);
+        }
+        let total = (n as u64 as usize).saturating_mul(len);
+        if total >= 1073741824 {
+            return range_error(st);
+        }
+        if !spend(st, total) {
+            return Done::DHalt(H_STEPS);
+        }
+        let times = n as u64 as usize;
+        let mut out = Vec::new();
+        if len > 0 {
+            let mut k = 0;
+            while k < times {
+                out.extend_from_slice(b.as_slice());
+                k += 1;
+            }
+        }
+        return string(st, out);
+    }
+    if a == A_PADSTART || a == A_PADEND {
+        let n = match integer(st, arg(args, 0), d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let pad = match arg(args, 1) {
+            Value::VUndef => {
+                let mut sp = Vec::new();
+                sp.push(32);
+                sp
+            }
+            v => match text(st, v, d) {
+                Ok(t) => t,
+                Err(e) => return e,
+            },
+        };
+        if n <= 0 || n as u64 <= len as u64 || pad.len() == 0 {
+            return Done::DNormal(Value::VStr(s));
+        }
+        if n >= 1073741824 {
+            return range_error(st);
+        }
+        let target = n as u64 as usize;
+        if !spend(st, target) {
+            return Done::DHalt(H_STEPS);
+        }
+        let fill = target - len;
+        let mut filler = Vec::new();
+        let mut k = 0;
+        while k < fill {
+            filler.push(pad[k % pad.len()]);
+            k += 1;
+        }
+        let mut out = Vec::new();
+        if a == A_PADSTART {
+            out.extend_from_slice(filler.as_slice());
+            out.extend_from_slice(b.as_slice());
+        } else {
+            out.extend_from_slice(b.as_slice());
+            out.extend_from_slice(filler.as_slice());
+        }
+        return string(st, out);
+    }
+    if a == A_LASTINDEXOF {
+        let needle = match text(st, arg(args, 0), d) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        // A NaN position (as undefined) means the end.
+        let from = match arg(args, 1) {
+            Value::VUndef => len,
+            v => match to_number(st, v, d) {
+                Done::DNormal(x) => {
+                    let f = num_of(x);
+                    if float::is_nan(f) {
+                        len
+                    } else {
+                        match integer(st, x, d) {
+                            Ok(n) => if n <= 0 { 0 } else if n as u64 >= len as u64 { len } else { n as u64 as usize },
+                            Err(e) => return e,
+                        }
+                    }
+                }
+                other => return other,
+            },
+        };
+        if needle.len() > len {
+            return Done::DNormal(Value::VNum(MINUS_ONE));
+        }
+        let last = len - needle.len();
+        let mut i = if from < last { from } else { last };
+        i = i.saturating_add(1);
+        if !spend(st, i) {
+            return Done::DHalt(H_STEPS);
+        }
+        while i > 0 {
+            i -= 1;
+            if matches_at(b.as_slice(), needle.as_slice(), i) {
+                return Done::DNormal(int(i));
+            }
+        }
+        return Done::DNormal(Value::VNum(MINUS_ONE));
+    }
+    if a == A_TRIMSTART || a == A_TRIMLEFT || a == A_TRIMEND || a == A_TRIMRIGHT {
+        let (i, j) = trimmed(b.as_slice());
+        let (from, to) = if a == A_TRIMSTART || a == A_TRIMLEFT {
+            if i == j { (len, len) } else { (i, len) }
+        } else {
+            if i == j { (0, 0) } else { (0, j) }
+        };
+        let mut out = Vec::new();
+        if from <= to && to <= len {
+            out.extend_from_slice(&b[from..to]);
+        }
+        return string(st, out);
+    }
+    if a == A_AT {
+        let n = match integer(st, arg(args, 0), d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let i = match rel_index(len, n) {
+            Some(i) => i,
+            None => return Done::DNormal(Value::VUndef),
+        };
+        let mut out = Vec::new();
+        if i < len {
+            out.push(b[i]);
+        }
+        return string(st, out);
+    }
+    if a == A_CODEPOINTAT {
+        let n = match integer(st, arg(args, 0), d) {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        if n < 0 || n as u64 >= len as u64 {
+            return Done::DNormal(Value::VUndef);
+        }
+        let i = n as u64 as usize;
+        return Done::DNormal(Value::VNum(float::from_u64(code_point(b.as_slice(), i)).bits));
+    }
+    if a == A_LOCALECOMPARE {
+        let other = match text(st, arg(args, 0), d) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let r = if bytes_lt(b.as_slice(), other.as_slice()) {
+            MINUS_ONE
+        } else if bytes_eq(b.as_slice(), other.as_slice()) {
+            0
+        } else {
+            float::from_u64(1).bits
+        };
+        return Done::DNormal(Value::VNum(r));
+    }
+    let _ = find;
+    type_error(st, A_M_NOT_FUNCTION)
+}
+
+/// A relative index (negative from the end) within 0..len, None if outside.
+fn rel_index(len: usize, n: i64) -> Option<usize> {
+    if n >= 0 {
+        if (n as u64) < len as u64 {
+            return Some(n as u64 as usize);
+        }
+        return None;
+    }
+    if n < -9007199254740991 {
+        return None;
+    }
+    let back = (0 - n) as u64;
+    if back > len as u64 {
+        return None;
+    }
+    Some(len - back as usize)
+}
+
+/// The code point of the UTF-8 sequence starting at byte i (the byte itself if it starts none).
+fn code_point(b: &[u8], i: usize) -> u64 {
+    if i >= b.len() {
+        return 0;
+    }
+    let c = b[i] as u64;
+    let (n, init) = if c >= 0xF0 && c < 0xF8 {
+        (3, c & 7)
+    } else if c >= 0xE0 && c < 0xF0 {
+        (2, c & 15)
+    } else if c >= 0xC0 && c < 0xE0 {
+        (1, c & 31)
+    } else {
+        return c;
+    };
+    if b.len() - i <= n {
+        return c;
+    }
+    let mut v = init;
+    let mut k = 1;
+    while k <= n {
+        let x = b[i + k] as u64;
+        if x < 0x80 || x >= 0xC0 {
+            return c;
+        }
+        v = (v << 6) | (x & 63);
+        k += 1;
+    }
+    v
+}
+
+/// The digit characters of radices up to 36.
+fn digit_char(k: u64) -> u8 {
+    if k < 10 { 48 + k as u8 } else if k < 36 { 87 + k as u8 } else { 63 }
+}
+
+fn digit_value(c: u8) -> u64
+    ensures { result < 36 }
+{
+    if c >= 48 && c <= 57 { (c - 48) as u64 } else if c >= 97 && c <= 122 { (c - 87) as u64 } else { 0 }
+}
+
+/// `x.toString(radix)`: radix 2 to 36 (ToIntegerOrInfinity), else a RangeError; radix 10 is the
+/// usual text. Other radices: V8's digits (`DoubleToRadixCString`): the fraction to the
+/// shortest digits that read back to x.
+pub fn num_radix<H: Host>(st: &mut St<H>, b: u64, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let r = match integer(st, arg(args, 0), d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if r < 2 || r > 36 {
+        return range_error(st);
+    }
+    let x = F64 { bits: b };
+    if r == 10 || float::is_nan(x) || !float::is_finite(x) {
+        return string(st, num_text(b));
+    }
+    let radix = r as u64;
+    let neg = float::lt(x, F64 { bits: 0 });
+    let v = float::abs(x);
+    let fr = float::from_u64(radix);
+    let mut integer_part = float::floor(v);
+    let mut fraction = float::sub(v, integer_part);
+    // Half the distance to the next double, at least the least positive double.
+    let next = F64 { bits: v.bits.saturating_add(1) };
+    let mut delta = float::mul(F64 { bits: 0x3FE0_0000_0000_0000 }, float::sub(next, v));
+    if float::lt(delta, F64 { bits: 1 }) {
+        delta = F64 { bits: 1 };
+    }
+    let mut frac: Vec<u8> = Vec::new();
+    if float::le(delta, fraction) {
+        let mut fuel: usize = 1100;
+        while fuel > 0 {
+            fuel -= 1;
+            fraction = float::mul(fraction, fr);
+            delta = float::mul(delta, fr);
+            let dg = float::floor(fraction);
+            let digit = match float::to_i64(dg) {
+                Some(k) => if k < 0 { 0 } else { k as u64 },
+                None => 0,
+            };
+            frac.push(digit_char(digit));
+            fraction = float::sub(fraction, dg);
+            let half = F64 { bits: 0x3FE0_0000_0000_0000 };
+            if float::lt(half, fraction) || (float::eq(fraction, half) && digit % 2 == 1) {
+                if float::lt(F64 { bits: 0x3FF0_0000_0000_0000 }, float::add(fraction, delta)) {
+                    // Round up, carrying into the digits before.
+                    let mut done = false;
+                    let mut back = frac.len();
+                    while back > 0 && !done {
+                        back -= 1;
+                        let c = match frac.pop() {
+                            Some(c) => c,
+                            None => 48,
+                        };
+                        let dv = digit_value(c);
+                        if dv + 1 < radix {
+                            frac.push(digit_char(dv + 1));
+                            done = true;
+                        }
+                    }
+                    if !done {
+                        integer_part = float::add(integer_part, F64 { bits: 0x3FF0_0000_0000_0000 });
+                    }
+                    break;
+                }
+            }
+            if !float::le(delta, fraction) {
+                break;
+            }
+        }
+    }
+    // The integer part: digits from the last; zeros while it is too large to be exact.
+    let mut ints: Vec<u8> = Vec::new();
+    let two53 = F64 { bits: 0x4340_0000_0000_0000 };
+    let mut fuel2: usize = 1100;
+    while fuel2 > 0 && float::le(two53, float::div(integer_part, fr)) {
+        fuel2 -= 1;
+        integer_part = float::div(integer_part, fr);
+        ints.push(48);
+    }
+    let mut fuel3: usize = 1100;
+    while fuel3 > 0 {
+        fuel3 -= 1;
+        let rem = float::rem(integer_part, fr);
+        let k = match float::to_i64(float::floor(rem)) {
+            Some(k) => if k < 0 { 0 } else { k as u64 },
+            None => 0,
+        };
+        ints.push(digit_char(k));
+        integer_part = float::div(float::sub(integer_part, rem), fr);
+        if !float::lt(F64 { bits: 0 }, integer_part) {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    if neg {
+        out.push(45);
+    }
+    let mut i = ints.len();
+    while i > 0 {
+        i -= 1;
+        out.push(ints[i]);
+    }
+    if frac.len() > 0 {
+        out.push(46);
+        out.extend_from_slice(frac.as_slice());
+    }
+    string(st, out)
+}

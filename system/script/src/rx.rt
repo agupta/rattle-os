@@ -1,0 +1,1002 @@
+//! Regular expressions: the `regex` crate bound to script values.
+//!
+//! A regexp object is an object whose prototype is the built-in `RegExp.prototype`
+//! (`VNative(N_REGEXP_PROTO)`), which no script can give to another object; its own properties
+//! are `lastIndex`, `source`, `flags`, `global`, `ignoreCase`, `multiline` and `sticky`. Every
+//! use compiles `source` with `flags` again (`regex::compile`); a match runs `regex`'s machine
+//! with the steps the engine has left and takes the steps it used from them (`rx_exec`).
+//!
+//! Strings are UTF-8 bytes and `regex` matches UTF-16 code units: the subject is converted with
+//! `regex::to_units`, and every index a script sees (`index`, `lastIndex`, `search`'s result) is
+//! a byte offset, the same unit as `length`, `slice` and `indexOf` use in this engine; a code
+//! unit index u is turned into bytes by `regex::unit_to_byte`, a byte offset k into code units by
+//! the length of `to_units` of the first k bytes.
+
+use crate::*;
+use crate::heap::*;
+use crate::ops::*;
+use crate::builtins::{arg, text, int, integer, new_array, bytes_of, find};
+use crate::eval::call_back;
+use regex::{Regex, Mode, Item, Res, Name};
+
+ghost { from Rattle.regex.specs use exec_spec, mode_of, tree, init };
+
+/// The state a match attempt at code unit i starts from: every capture undefined.
+fn init_at(n: usize, i: usize) -> regex::St
+    ensures { result ≡ init n i }
+{
+    let mut caps = Vec::new();
+    let mut j = 0usize;
+    while j < n {
+        caps.push(None);
+        j += 1;
+    }
+    regex::St { pos: i, caps: caps }
+}
+
+/// The first match of `re` in `w` from code unit `start` (only at `start` under `y`), run with
+/// the steps left: what `regex::exec` gives, and the steps the machine used are taken from
+/// `st.steps`. `RHalt` when they run out (the steps are then all spent).
+pub fn rx_exec<H: Host>(st: &mut St<H>, re: &Regex, w: &[u16], start: usize) -> RxOut
+    ensures spent { specs.Spent st.old st.new }
+    ensures same { st.new ≡ record st.old { steps = st.new.steps } }
+    ensures matched {
+        (a e : ℕ) (g : List (Option (ℕ × ℕ))) → result ≡ types.RHit a e g →
+        exec_spec (mode_of re.now.flags) w.now (tree re.now.nodes re.now.ranges re.now.root)
+          re.now.groups re.now.flags.sticky start ≡ Some (a, e, g)
+    }
+    ensures none {
+        result ≡ types.RMiss →
+        exec_spec (mode_of re.now.flags) w.now (tree re.now.nodes re.now.ranges re.now.root)
+          re.now.groups re.now.flags.sticky start ≡ None
+    }
+{
+    let fl = Mode { icase: re.flags.icase, multiline: re.flags.multiline, dotall: re.flags.dotall };
+    if w.len() < start {
+        return RxOut::RMiss;
+    }
+    let mut i = start;
+    let mut left = st.steps;
+    loop {
+        let mut k = Vec::new();
+        k.push(Item::Run(re.root));
+        let s0 = init_at(re.groups, i);
+        let (r, l2) = regex::run_machine(re.nodes.as_slice(), re.ranges.as_slice(), fl, w, k, s0, left);
+        left = l2;
+        match r {
+            Res::Found(s) => {
+                st.steps = left;
+                let regex::St { pos, caps } = s;
+                return RxOut::RHit(i, pos, caps);
+            }
+            Res::Exhausted => {
+                st.steps = 0;
+                return RxOut::RHalt;
+            }
+            Res::Failed => {
+                if re.flags.sticky || i >= w.len() {
+                    st.steps = left;
+                    return RxOut::RMiss;
+                }
+                i += 1;
+            }
+        }
+    }
+}
+
+/// The cell of a regexp object, if v is one.
+pub fn rx_cell<H: Host>(st: &St<H>, v: Value) -> Option<usize> {
+    match v {
+        Value::VRef(c) => {
+            if c >= st.cells.len() {
+                return None;
+            }
+            match proto(st, c) {
+                Value::VNative(n) => {
+                    if n == N_REGEXP_PROTO {
+                        Some(c)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The bytes of own property k of cell c if it is a string (empty otherwise).
+fn prop_text<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> Vec<u8> {
+    match prop_in(st, c, k) {
+        Some(i) => match prop_at(st, c, i).val {
+            Value::VStr(s) => bytes_of(st, s),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
+/// Takes n steps for work proportional to n (compiling a pattern, converting a string): false
+/// if they are not left (then none are).
+fn spend<H: Host>(st: &mut St<H>, n: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    if st.steps < n {
+        st.steps = 0;
+        return false;
+    }
+    st.steps -= n;
+    true
+}
+
+/// The pattern of regexp cell c compiled (with `y` dropped if `nosticky`): `Err` of a halt if the
+/// steps ran out, `Ok(None)` if it no longer compiles (its `source` or `flags` were changed).
+fn compiled<H: Host>(st: &mut St<H>, c: usize, nosticky: bool) -> Result<Option<Regex>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let src = prop_text(st, c, b"source");
+    let fl = prop_text(st, c, b"flags");
+    if !spend(st, src.len() + 1) {
+        return Err(Done::DHalt(H_STEPS));
+    }
+    let mut f2 = Vec::new();
+    for &b in fl.as_slice() {
+        if !(nosticky && b == 121) {
+            f2.push(b);
+        }
+    }
+    match regex::compile(src.as_slice(), f2.as_slice()) {
+        Ok(r) => Ok(Some(r)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The flags of a compiled pattern in the order of the `flags` property (`dgimsy`).
+fn flag_text(re: &Regex) -> Vec<u8> {
+    let mut f = Vec::new();
+    if re.flags.indices {
+        f.push(100);
+    }
+    if re.flags.global {
+        f.push(103);
+    }
+    if re.flags.icase {
+        f.push(105);
+    }
+    if re.flags.multiline {
+        f.push(109);
+    }
+    if re.flags.dotall {
+        f.push(115);
+    }
+    if re.flags.sticky {
+        f.push(121);
+    }
+    f
+}
+
+/// `source` of a pattern given as text: `/` written `\/`, line breaks as `\n` and `\r`, and the
+/// empty pattern as `(?:)`.
+fn escape_source(p: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if p.len() == 0 {
+        out.extend_from_slice(b"(?:)");
+        return out;
+    }
+    let mut esc = false;
+    let mut class = false;
+    for &b in p {
+        if esc {
+            out.push(b);
+            esc = false;
+        } else if b == 92 {
+            out.push(b);
+            esc = true;
+        } else if b == 47 && !class {
+            out.push(92);
+            out.push(47);
+        } else if b == 10 {
+            out.push(92);
+            out.push(110);
+        } else if b == 13 {
+            out.push(92);
+            out.push(114);
+        } else {
+            if b == 91 {
+                class = true;
+            } else if b == 93 {
+                class = false;
+            }
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// A new regexp object for `source` and flags: a SyntaxError if they do not compile.
+fn make_rx<H: Host>(st: &mut St<H>, src: Vec<u8>, flags: Vec<u8>) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if !spend(st, src.len() + 1) {
+        return Done::DHalt(H_STEPS);
+    }
+    let re = match regex::compile(src.as_slice(), flags.as_slice()) {
+        Ok(r) => r,
+        Err(_) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+    };
+    let ft = flag_text(&re);
+    let s = match new_str(st, src) {
+        Some(s) => s,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let f = match new_str(st, ft) {
+        Some(f) => f,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let mut ps = Vec::new();
+    ps.push(Entry { key: A_LASTINDEX, val: int(0) });
+    ps.push(Entry { key: A_SOURCE, val: Value::VStr(s) });
+    ps.push(Entry { key: A_FLAGS, val: Value::VStr(f) });
+    ps.push(Entry { key: A_GLOBAL, val: Value::VBool(re.flags.global) });
+    ps.push(Entry { key: A_IGNORECASE, val: Value::VBool(re.flags.icase) });
+    ps.push(Entry { key: A_MULTILINE, val: Value::VBool(re.flags.multiline) });
+    ps.push(Entry { key: A_STICKY, val: Value::VBool(re.flags.sticky) });
+    match alloc(st, Cell::CInst(Value::VNative(N_REGEXP_PROTO), ps)) {
+        Some(c) => Done::DNormal(Value::VRef(c)),
+        None => Done::DHalt(H_HEAP),
+    }
+}
+
+/// `RegExp(pattern, flags)` (also `new RegExp`, and a literal `/pattern/flags`, which the parser
+/// turns into a call of this function under a hidden name with the source text as written).
+/// A regexp as the pattern gives its source (and its flags unless flags are given).
+pub fn regexp_new<H: Host>(st: &mut St<H>, args: &[Value], literal: bool, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let a0 = arg(args, 0);
+    let a1 = arg(args, 1);
+    let (src, flags) = match rx_cell(st, a0) {
+        Some(c) => (prop_text(st, c, b"source"), prop_text(st, c, b"flags")),
+        None => {
+            let p = match a0 {
+                Value::VUndef => Vec::new(),
+                v => match text(st, v, d) {
+                    Ok(t) => t,
+                    Err(e) => return e,
+                },
+            };
+            if literal {
+                (p, Vec::new())
+            } else {
+                (escape_source(p.as_slice()), Vec::new())
+            }
+        }
+    };
+    let flags = match a1 {
+        Value::VUndef => flags,
+        v => match text(st, v, d) {
+            Ok(t) => t,
+            Err(e) => return e,
+        },
+    };
+    make_rx(st, src, flags)
+}
+
+/// The code units of the first k bytes of b.
+fn units_before(b: &[u8], k: usize) -> usize {
+    if k >= b.len() {
+        return regex::to_units(b).len();
+    }
+    regex::to_units(&b[0..k]).len()
+}
+
+/// The bytes of b between code units a and e.
+fn unit_slice(b: &[u8], a: usize, e: usize) -> Vec<u8> {
+    let x = regex::unit_to_byte(b, a);
+    let y = regex::unit_to_byte(b, e);
+    let mut out = Vec::new();
+    if x <= y && y <= b.len() {
+        out.extend_from_slice(&b[x..y]);
+    }
+    out
+}
+
+/// A string value of bytes, or a heap halt.
+fn str_value<H: Host>(st: &mut St<H>, t: Vec<u8>) -> Result<Value, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match new_str(st, t) {
+        Some(s) => Ok(Value::VStr(s)),
+        None => Err(Done::DHalt(H_HEAP)),
+    }
+}
+
+/// The string of a decimal number (a property key).
+fn key_of<H: Host>(st: &mut St<H>, n: usize) -> Option<usize>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut t = Vec::new();
+    push_decimal(&mut t, n);
+    new_str(st, t)
+}
+
+/// The value of group slot k of a match: its text, or undefined if it took no part.
+fn group_value<H: Host>(st: &mut St<H>, b: &[u8], g: &[Option<(usize, usize)>], k: usize) -> Result<Value, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if k < g.len() {
+        match g[k] {
+            Some((x, y)) => return str_value(st, unit_slice(b, x, y)),
+            None => return Ok(Value::VUndef),
+        }
+    }
+    Ok(Value::VUndef)
+}
+
+/// The `groups` object of a match (undefined if the pattern has no named groups).
+fn groups_object<H: Host>(st: &mut St<H>, b: &[u8], names: &[Name], g: &[Option<(usize, usize)>]) -> Result<Value, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if names.len() == 0 {
+        return Ok(Value::VUndef);
+    }
+    let c = match alloc(st, Cell::CInst(Value::VNull, Vec::new())) {
+        Some(c) => c,
+        None => return Err(Done::DHalt(H_HEAP)),
+    };
+    for n in names {
+        let k = match new_str(st, regex::from_units(n.name.as_slice())) {
+            Some(k) => k,
+            None => return Err(Done::DHalt(H_HEAP)),
+        };
+        let v = match group_value(st, b, g, n.slot) {
+            Ok(v) => v,
+            Err(e) => return Err(e),
+        };
+        if !set_prop(st, c, k, v) {
+            return Err(Done::DHalt(H_HEAP));
+        }
+    }
+    Ok(Value::VRef(c))
+}
+
+/// The result of a match [a, e) with groups g of the string s (bytes b): an array-like object
+/// (its prototype `Array.prototype`) with the match and each group under "0", "1", …, `index`
+/// (a byte offset), `input`, `groups` and `length`.
+fn match_result<H: Host>(st: &mut St<H>, s: usize, b: &[u8], names: &[Name], a: usize, e: usize, g: Vec<Option<(usize, usize)>>) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match alloc(st, Cell::CInst(Value::VNative(N_ARRAY_PROTO), Vec::new())) {
+        Some(c) => c,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let m = match str_value(st, unit_slice(b, a, e)) {
+        Ok(v) => v,
+        Err(x) => return x,
+    };
+    let k0 = match key_of(st, 0) {
+        Some(k) => k,
+        None => return Done::DHalt(H_HEAP),
+    };
+    if !set_prop(st, c, k0, m) {
+        return Done::DHalt(H_HEAP);
+    }
+    let n = g.len();
+    let mut j = 0;
+    while j < n {
+        let v = match group_value(st, b, g.as_slice(), j) {
+            Ok(v) => v,
+            Err(x) => return x,
+        };
+        let kj = match key_of(st, j + 1) {
+            Some(k) => k,
+            None => return Done::DHalt(H_HEAP),
+        };
+        if !set_prop(st, c, kj, v) {
+            return Done::DHalt(H_HEAP);
+        }
+        j += 1;
+    }
+    let gv = match groups_object(st, b, names, g.as_slice()) {
+        Ok(v) => v,
+        Err(x) => return x,
+    };
+    if !set_prop(st, c, A_INDEX, int(regex::unit_to_byte(b, a))) {
+        return Done::DHalt(H_HEAP);
+    }
+    if !set_prop(st, c, A_INPUT, Value::VStr(s)) {
+        return Done::DHalt(H_HEAP);
+    }
+    if !set_prop(st, c, A_GROUPS, gv) {
+        return Done::DHalt(H_HEAP);
+    }
+    if !set_prop(st, c, A_LENGTH, int(n + 1)) {
+        return Done::DHalt(H_HEAP);
+    }
+    Done::DNormal(Value::VRef(c))
+}
+
+/// `lastIndex` of regexp cell c as a byte offset (ToLength).
+fn last_index<H: Host>(st: &mut St<H>, c: usize, d: usize) -> Result<usize, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let v = match prop_in(st, c, b"lastIndex") {
+        Some(i) => prop_at(st, c, i).val,
+        None => Value::VUndef,
+    };
+    match integer(st, v, d) {
+        Ok(n) => {
+            if n <= 0 {
+                Ok(0)
+            } else {
+                Ok(n as u64 as usize)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Sets `lastIndex` of regexp cell c (a byte offset).
+fn set_last_index<H: Host>(st: &mut St<H>, c: usize, n: usize) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    set_prop(st, c, A_LASTINDEX, int(n))
+}
+
+/// The bytes of a string value.
+fn str_bytes<H: Host>(st: &St<H>, s: usize) -> Vec<u8> {
+    bytes_of(st, s)
+}
+
+/// The code units of b, the conversion's steps taken (one per byte).
+fn units_of<H: Host>(st: &mut St<H>, b: &[u8]) -> Option<Vec<u16>>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if !spend(st, b.len()) {
+        return None;
+    }
+    Some(regex::to_units(b))
+}
+
+/// RegExpBuiltinExec of regexp cell c on string s: the match (as `rx_exec` reports it, with its
+/// end) and `lastIndex` read and written as ECMAScript says for `g` and `y`. `Ok(None)`: no
+/// match.
+fn builtin_exec<H: Host>(st: &mut St<H>, c: usize, re: &Regex, b: &[u8], w: &[u16], d: usize) -> Result<Option<(usize, usize, Vec<Option<(usize, usize)>>)>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let keep = re.flags.global || re.flags.sticky;
+    let li = if keep {
+        match last_index(st, c, d) {
+            Ok(n) => n,
+            Err(e) => return Err(e),
+        }
+    } else {
+        0
+    };
+    if li > b.len() {
+        if keep && !set_last_index(st, c, 0) {
+            return Err(Done::DHalt(H_HEAP));
+        }
+        return Ok(None);
+    }
+    let start = units_before(b, li);
+    match rx_exec(st, re, w, start) {
+        RxOut::RHit(a, e, g) => {
+            if keep && !set_last_index(st, c, regex::unit_to_byte(b, e)) {
+                return Err(Done::DHalt(H_HEAP));
+            }
+            Ok(Some((a, e, g)))
+        }
+        RxOut::RMiss => {
+            if keep && !set_last_index(st, c, 0) {
+                return Err(Done::DHalt(H_HEAP));
+            }
+            Ok(None)
+        }
+        RxOut::RHalt => Err(Done::DHalt(H_STEPS)),
+    }
+}
+
+/// A method of regexp objects (`test`, `exec`, `toString`) on `this`.
+pub fn regexp_call<H: Host>(st: &mut St<H>, this: Value, a: usize, args: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match rx_cell(st, this) {
+        Some(c) => c,
+        None => return type_error(st, A_M_NOT_FUNCTION),
+    };
+    if a == A_TOSTRING {
+        let mut t = Vec::new();
+        t.push(47);
+        t.extend_from_slice(prop_text(st, c, b"source").as_slice());
+        t.push(47);
+        t.extend_from_slice(prop_text(st, c, b"flags").as_slice());
+        return string(st, t);
+    }
+    let s = match arg(args, 0) {
+        Value::VStr(s) => s,
+        v => {
+            let t = match text(st, v, d) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            match new_str(st, t) {
+                Some(s) => s,
+                None => return Done::DHalt(H_HEAP),
+            }
+        }
+    };
+    let re = match compiled(st, c, false) {
+        Ok(Some(r)) => r,
+        Ok(None) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+        Err(e) => return e,
+    };
+    let b = str_bytes(st, s);
+    let w = match units_of(st, b.as_slice()) {
+        Some(w) => w,
+        None => return Done::DHalt(H_STEPS),
+    };
+    let r = match builtin_exec(st, c, &re, b.as_slice(), w.as_slice(), d) {
+        Ok(r) => r,
+        Err(e) => return e,
+    };
+    if a == A_TEST {
+        return match r {
+            Some(_) => Done::DNormal(Value::VBool(true)),
+            None => Done::DNormal(Value::VBool(false)),
+        };
+    }
+    match r {
+        Some((x, y, g)) => match_result(st, s, b.as_slice(), regex::group_names(&re), x, y, g),
+        None => Done::DNormal(Value::VNull),
+    }
+}
+
+/// The code unit after u (AdvanceStringIndex without `u`).
+fn next_unit(u: usize) -> usize {
+    u.saturating_add(1)
+}
+
+/// `s.match(re)`: without `g` `exec`; with `g` the array of every match's text (null if none),
+/// `lastIndex` left at 0.
+fn rx_match<H: Host>(st: &mut St<H>, s: usize, c: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let re = match compiled(st, c, false) {
+        Ok(Some(r)) => r,
+        Ok(None) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+        Err(e) => return e,
+    };
+    let b = str_bytes(st, s);
+    let w = match units_of(st, b.as_slice()) {
+        Some(w) => w,
+        None => return Done::DHalt(H_STEPS),
+    };
+    if !re.flags.global {
+        return match builtin_exec(st, c, &re, b.as_slice(), w.as_slice(), d) {
+            Ok(Some((x, y, g))) => match_result(st, s, b.as_slice(), regex::group_names(&re), x, y, g),
+            Ok(None) => Done::DNormal(Value::VNull),
+            Err(e) => e,
+        };
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut at: usize = 0;
+    let mut fuel = w.len() + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        match rx_exec(st, &re, w.as_slice(), at) {
+            RxOut::RHit(x, y, _) => {
+                let v = match str_value(st, unit_slice(b.as_slice(), x, y)) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                };
+                out.push(v);
+                at = if y == x { next_unit(y) } else { y };
+            }
+            RxOut::RMiss => break,
+            RxOut::RHalt => return Done::DHalt(H_STEPS),
+        }
+    }
+    if !set_last_index(st, c, 0) {
+        return Done::DHalt(H_HEAP);
+    }
+    if out.len() == 0 {
+        return Done::DNormal(Value::VNull);
+    }
+    new_array(st, out)
+}
+
+/// `s.matchAll(re)` (`re` must have `g`): an array of every match's `exec` result (ECMAScript
+/// gives an iterator); `re`'s own `lastIndex` is where the search starts and is not changed.
+fn rx_match_all<H: Host>(st: &mut St<H>, s: usize, c: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let re = match compiled(st, c, false) {
+        Ok(Some(r)) => r,
+        Ok(None) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+        Err(e) => return e,
+    };
+    if !re.flags.global {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    let b = str_bytes(st, s);
+    let w = match units_of(st, b.as_slice()) {
+        Some(w) => w,
+        None => return Done::DHalt(H_STEPS),
+    };
+    let li = match last_index(st, c, d) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let mut at = units_before(b.as_slice(), li);
+    if li > b.len() {
+        at = w.len().saturating_add(1);
+    }
+    let mut fuel = w.len() + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        match rx_exec(st, &re, w.as_slice(), at) {
+            RxOut::RHit(x, y, g) => {
+                let v = match match_result(st, s, b.as_slice(), regex::group_names(&re), x, y, g) {
+                    Done::DNormal(v) => v,
+                    other => return other,
+                };
+                out.push(v);
+                at = if y == x { next_unit(y) } else { y };
+            }
+            RxOut::RMiss => break,
+            RxOut::RHalt => return Done::DHalt(H_STEPS),
+        }
+    }
+    new_array(st, out)
+}
+
+/// `s.search(re)`: the byte offset of the first match from the start (whatever `lastIndex` and
+/// `g` say), or -1.
+fn rx_search<H: Host>(st: &mut St<H>, s: usize, c: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let re = match compiled(st, c, false) {
+        Ok(Some(r)) => r,
+        Ok(None) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+        Err(e) => return e,
+    };
+    let b = str_bytes(st, s);
+    let w = match units_of(st, b.as_slice()) {
+        Some(w) => w,
+        None => return Done::DHalt(H_STEPS),
+    };
+    match rx_exec(st, &re, w.as_slice(), 0) {
+        RxOut::RHit(x, _, _) => Done::DNormal(int(regex::unit_to_byte(b.as_slice(), x))),
+        RxOut::RMiss => Done::DNormal(Value::VNum(float::from_i64(-1).bits)),
+        RxOut::RHalt => Done::DHalt(H_STEPS),
+    }
+}
+
+/// `s.split(re, limit)`: the pieces between matches, each match's groups spliced in after its
+/// piece (an empty match at the start of a piece does not split; an empty string gives `[]`
+/// if the pattern matches it, else `[""]`).
+fn rx_split<H: Host>(st: &mut St<H>, s: usize, c: usize, lim: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let limit = match lim {
+        Value::VUndef => 4294967295usize,
+        v => match integer(st, v, d) {
+            Ok(n) => {
+                if n < 0 || n > 4294967295 {
+                    4294967295usize
+                } else {
+                    n as u64 as usize
+                }
+            }
+            Err(e) => return e,
+        },
+    };
+    let re = match compiled(st, c, true) {
+        Ok(Some(r)) => r,
+        Ok(None) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+        Err(e) => return e,
+    };
+    let b = str_bytes(st, s);
+    let w = match units_of(st, b.as_slice()) {
+        Some(w) => w,
+        None => return Done::DHalt(H_STEPS),
+    };
+    let mut out: Vec<Value> = Vec::new();
+    if limit == 0 {
+        return new_array(st, out);
+    }
+    let size = w.len();
+    if size == 0 {
+        match rx_exec(st, &re, w.as_slice(), 0) {
+            RxOut::RHit(x, _, _) => {
+                if x == 0 {
+                    return new_array(st, out);
+                }
+            }
+            RxOut::RMiss => {}
+            RxOut::RHalt => return Done::DHalt(H_STEPS),
+        }
+        out.push(Value::VStr(s));
+        return new_array(st, out);
+    }
+    let mut p: usize = 0;
+    let mut q: usize = 0;
+    let mut fuel = size + 1;
+    while fuel > 0 && q < size {
+        fuel -= 1;
+        match rx_exec(st, &re, w.as_slice(), q) {
+            RxOut::RHit(x, e, g) => {
+                if x >= size {
+                    break;
+                }
+                let e = if e > size { size } else { e };
+                if e == p {
+                    q = next_unit(x);
+                } else {
+                    let v = match str_value(st, unit_slice(b.as_slice(), p, x)) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    out.push(v);
+                    if out.len() >= limit {
+                        return new_array(st, out);
+                    }
+                    let mut j = 0;
+                    while j < g.len() {
+                        let gv = match group_value(st, b.as_slice(), g.as_slice(), j) {
+                            Ok(v) => v,
+                            Err(e) => return e,
+                        };
+                        out.push(gv);
+                        if out.len() >= limit {
+                            return new_array(st, out);
+                        }
+                        j += 1;
+                    }
+                    p = e;
+                    q = p;
+                }
+            }
+            RxOut::RMiss => break,
+            RxOut::RHalt => return Done::DHalt(H_STEPS),
+        }
+    }
+    let v = match str_value(st, unit_slice(b.as_slice(), p, size)) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    out.push(v);
+    new_array(st, out)
+}
+
+/// What one match [a, e) (code units of w, bytes of b) is replaced with: the function f's
+/// result as text (called with the match, the groups, the byte offset, the string, and the
+/// `groups` object if the pattern has named groups), or the template t expanded
+/// (`regex::replace_template`).
+fn replacement<H: Host>(st: &mut St<H>, p: &Program, s: usize, b: &[u8], w: &[u16], a: usize, e: usize,
+    g: &[Option<(usize, usize)>], names: &[Name], f: Value, t: &[u16], d: usize) -> Result<Vec<u8>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match f {
+        Value::VUndef => {
+            if !spend(st, t.len()) {
+                return Err(Done::DHalt(H_STEPS));
+            }
+            let r = regex::replace_template(t, w, a, e, g, names);
+            return Ok(regex::from_units(r.as_slice()));
+        }
+        _ => {}
+    }
+    let mut cargs = Vec::new();
+    match str_value(st, unit_slice(b, a, e)) {
+        Ok(v) => cargs.push(v),
+        Err(x) => return Err(x),
+    }
+    let mut j = 0;
+    while j < g.len() {
+        match group_value(st, b, g, j) {
+            Ok(v) => cargs.push(v),
+            Err(x) => return Err(x),
+        }
+        j += 1;
+    }
+    cargs.push(int(regex::unit_to_byte(b, a)));
+    cargs.push(Value::VStr(s));
+    if names.len() > 0 {
+        match groups_object(st, b, names, g) {
+            Ok(v) => cargs.push(v),
+            Err(x) => return Err(x),
+        }
+    }
+    let r = match call_back(st, p, f, Value::VUndef, cargs, d) {
+        Done::DNormal(v) => v,
+        other => return Err(other),
+    };
+    text(st, r, d)
+}
+
+/// `s.replace(pattern, r)` and `s.replaceAll(pattern, r)` (`all`), for a regexp pattern (cell
+/// c) or a string pattern (`needle`), r a function or a template (`$&`, `$1`, `$<name>`, …).
+/// A regexp with `g` replaces every match (`replaceAll` needs `g`), else the first from 0 (from
+/// `lastIndex` with `y`, which it updates); a string pattern its first occurrence or, with
+/// `all`, every one.
+pub fn string_replace<H: Host>(st: &mut St<H>, p: &Program, s: usize, args: &[Value], all: bool, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let pat = arg(args, 0);
+    let rep = arg(args, 1);
+    let rc = rx_cell(st, pat);
+    let f = match rep {
+        Value::VRef(x) => {
+            let kd = kind(st, x);
+            if kd == K_FUN || kd == K_BOUND { rep } else { Value::VUndef }
+        }
+        Value::VNative(k) => if k >= N_FIRST_FN { rep } else { Value::VUndef },
+        Value::VHost(k) => if k < HOST_OBJ { rep } else { Value::VUndef },
+        _ => Value::VUndef,
+    };
+    let tb = match f {
+        Value::VUndef => match text(st, rep, d) {
+            Ok(t) => t,
+            Err(e) => return e,
+        },
+        _ => Vec::new(),
+    };
+    let b = str_bytes(st, s);
+    let w = match units_of(st, b.as_slice()) {
+        Some(w) => w,
+        None => return Done::DHalt(H_STEPS),
+    };
+    let t = regex::to_units(tb.as_slice());
+    let no_names: [Name; 0] = [];
+    let no_groups: [Option<(usize, usize)>; 0] = [];
+    let mut out: Vec<u8> = Vec::new();
+    let mut last: usize = 0;
+    let c = match rc {
+        Some(c) => c,
+        None => {
+            let needle = match text(st, pat, d) {
+                Ok(t) => t,
+                Err(e) => return e,
+            };
+            let nu = regex::to_units(needle.as_slice()).len();
+            let mut from: usize = 0;
+            let mut fuel = b.len() + 2;
+            while fuel > 0 {
+                fuel -= 1;
+                let at = match find(b.as_slice(), needle.as_slice(), from) {
+                    Some(i) => i,
+                    None => break,
+                };
+                if at > b.len() {
+                    break;
+                }
+                if !spend(st, 1) {
+                    return Done::DHalt(H_STEPS);
+                }
+                let ua = units_before(b.as_slice(), at);
+                let r = match replacement(st, p, s, b.as_slice(), w.as_slice(), ua, ua.saturating_add(nu), no_groups.as_slice(),
+                    no_names.as_slice(), f, t.as_slice(), d) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                if last <= at {
+                    out.extend_from_slice(&b[last..at]);
+                }
+                out.extend_from_slice(r.as_slice());
+                last = at + needle.len();
+                if !all {
+                    break;
+                }
+                from = if needle.len() == 0 { at + 1 } else { at + needle.len() };
+            }
+            if last <= b.len() {
+                out.extend_from_slice(&b[last..b.len()]);
+            }
+            return string(st, out);
+        }
+    };
+    let re = match compiled(st, c, false) {
+        Ok(Some(r)) => r,
+        Ok(None) => return throw_error(st, A_SYNTAXERROR, A_M_REGEX),
+        Err(e) => return e,
+    };
+    if all && !re.flags.global {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    let names = regex::group_names(&re);
+    if !re.flags.global {
+        let r = match builtin_exec(st, c, &re, b.as_slice(), w.as_slice(), d) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        return match r {
+            Some((x, y, g)) => {
+                let rt = match replacement(st, p, s, b.as_slice(), w.as_slice(), x, y, g.as_slice(), names, f, t.as_slice(), d) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                out.extend_from_slice(unit_slice(b.as_slice(), 0, x).as_slice());
+                out.extend_from_slice(rt.as_slice());
+                out.extend_from_slice(unit_slice(b.as_slice(), y, w.len()).as_slice());
+                string(st, out)
+            }
+            None => Done::DNormal(Value::VStr(s)),
+        };
+    }
+    let mut at: usize = 0;
+    let mut lastu: usize = 0;
+    let mut fuel = w.len() + 1;
+    while fuel > 0 {
+        fuel -= 1;
+        match rx_exec(st, &re, w.as_slice(), at) {
+            RxOut::RHit(x, y, g) => {
+                let rt = match replacement(st, p, s, b.as_slice(), w.as_slice(), x, y, g.as_slice(), names, f, t.as_slice(), d) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                if lastu <= x {
+                    out.extend_from_slice(unit_slice(b.as_slice(), lastu, x).as_slice());
+                }
+                out.extend_from_slice(rt.as_slice());
+                lastu = y;
+                at = if y == x { next_unit(y) } else { y };
+            }
+            RxOut::RMiss => break,
+            RxOut::RHalt => return Done::DHalt(H_STEPS),
+        }
+    }
+    out.extend_from_slice(unit_slice(b.as_slice(), lastu, w.len()).as_slice());
+    let _ = last;
+    if !set_last_index(st, c, 0) {
+        return Done::DHalt(H_HEAP);
+    }
+    string(st, out)
+}
+
+/// The string methods that take a regexp but call no function (`match`, `matchAll`, `search`,
+/// `split` with a regexp) on string s; `split` with any other separator is `call_method`'s.
+pub fn string_rx<H: Host>(st: &mut St<H>, p: &Program, s: usize, a: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let a0 = arg(args.as_slice(), 0);
+    let c = match rx_cell(st, a0) {
+        Some(c) => c,
+        None => {
+            if a == A_SPLIT {
+                return crate::builtins::call_method(st, p, Value::VStr(s), a, args, d);
+            }
+            // A pattern given as a string (or nothing) is `new RegExp(pattern)`; `matchAll`
+            // gives it the `g` flag.
+            let mut rargs = Vec::new();
+            match a0 {
+                Value::VUndef => rargs.push(Value::VStr(A_EMPTY)),
+                v => rargs.push(v),
+            }
+            if a == A_MATCHALL {
+                rargs.push(Value::VStr(A_G));
+            }
+            let rv = match regexp_new(st, rargs.as_slice(), false, d) {
+                Done::DNormal(v) => v,
+                other => return other,
+            };
+            match rx_cell(st, rv) {
+                Some(c) => c,
+                None => return type_error(st, A_M_UNSUPPORTED),
+            }
+        }
+    };
+    if a == A_MATCH {
+        return rx_match(st, s, c, d);
+    }
+    if a == A_MATCHALL {
+        return rx_match_all(st, s, c, d);
+    }
+    if a == A_SEARCH {
+        return rx_search(st, s, c);
+    }
+    rx_split(st, s, c, arg(args.as_slice(), 1), d)
+}

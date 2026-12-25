@@ -26,16 +26,20 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, 
     KW_TYPEOF, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_TILDE, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
     P_ADD_ASSIGN, P_SUB_ASSIGN, P_MUL_ASSIGN, P_DIV_ASSIGN, P_MOD, P_MUL, P_DIV,
     A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
-    A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED
+    A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED,
+    M_RE, A_MATCH, A_MATCHALL, A_REPLACE, A_REPLACEALL, A_SEARCH, N_ACCESSOR,
+    A_REPEAT, A_PADSTART, A_PADEND, A_LASTINDEXOF, A_TRIMSTART, A_TRIMEND, A_TRIMLEFT, A_TRIMRIGHT, A_AT,
+    A_CODEPOINTAT, A_LOCALECOMPARE, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT,
+    A_FLATMAP, A_ENTRIES, A_KEYS, A_VALUES
 from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
-    cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq
+    cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq, proto
 from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not, strict_eq
 from Rattle.float.specs.Ieee use neg, from_int, from_nat
 from Rattle.script.specs.Builtins use found_value, method, native_fn, make_error, thrown_as_value, error_with, arg_at, arg1, elems,
     new_array
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, ok_then, throw_error, type_error, range_error, string, put_text,
     to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value, instance_of,
-    get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some
+    get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some, obj_lookup
 
 -- ---- The program
 
@@ -346,11 +350,36 @@ op_of op = cond (eqb op P_ADD_ASSIGN) P_ADD (cond (eqb op P_SUB_ASSIGN) P_SUB (c
 
 -- `t = x`: the place first, then the value, then the write. `t op= x`: the place, its old value,
 -- the value of x, the operator, the write.
+-- An accessor: what a property defined with `get`/`set` (in an object literal or a class) holds,
+-- an object whose prototype is the hidden `VNative N_ACCESSOR` (`src/library.rt`).
+abbrev pub accessor_proto : Value → Bool
+accessor_proto (VNative n) = eqb n N_ACCESSOR
+accessor_proto _ = false
+
+abbrev pub is_accessor : {H : Type 0} → St H → Value → Bool
+is_accessor st (VRef c) = accessor_proto (proto st c)
+is_accessor _ _ = false
+
+-- A member read: UNSPECIFIED when it gives an accessor (its getter is called).
+abbrev pub got : {H : Type 0} → St H × Done → Sem H Done
+got (st, DNormal v) = cond (is_accessor st v) None (Some (st, DNormal v))
+got r = Some r
+
+abbrev pub found_accessor : {H : Type 0} → St H → Option Value → Bool
+found_accessor st (Some v) = is_accessor st v
+found_accessor _ None = false
+
+-- Whether writing place pl meets an accessor (own or inherited): then `=` is UNSPECIFIED (its
+-- setter is called).
+abbrev pub setter_at : {H : Type 0} → St H → Place → Bool
+setter_at st (PKey (VRef c) (VStr s)) = found_accessor st (obj_lookup st c (str_at st s))
+setter_at _ _ = false
+
 abbrev pub assign : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 assign L st env op t x =
     with_ok (place L st env t) (λ st1 pl.
     cond (eqb op P_ASSIGN)
-        (then (L.expr st1 env x) (λ st2 v. Some (put_at L.ans L.d st2 pl v)))
+        (then (L.expr st1 env x) (λ st2 v. cond (setter_at st2 pl) None (Some (put_at L.ans L.d st2 pl v))))
         (then (Some (get_at L.ans L.d st1 pl)) (λ st2 old.
          then (L.expr st2 env x) (λ st3 v.
          then (binop L.d st3 (op_of op) old v) (λ st4 r. Some (put_at L.ans L.d st4 pl r))))))
@@ -864,19 +893,44 @@ abbrev pub call_method : {H : Type 0} → Lv H → St H → Value → ℕ → Li
 call_method L st this k args = method L.d st this k args
 
 -- A method of arrays on `this`: a TypeError unless `this` is an array.
+-- The array methods of `src/methods.rt`: UNSPECIFIED here (tested against node).
+abbrev pub lib_array : ℕ → Bool
+lib_array a = eqb a A_SORT || eqb a A_REVERSE || eqb a A_SPLICE || eqb a A_SHIFT || eqb a A_UNSHIFT
+    || eqb a A_FILL || eqb a A_FLAT || eqb a A_FLATMAP || eqb a A_LASTINDEXOF || eqb a A_AT
+    || eqb a A_ENTRIES || eqb a A_KEYS || eqb a A_VALUES
+
 abbrev pub array_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
 array_call L st (VRef c) a args =
     cond (eqb (kind st c) K_ARR)
         (cond (eqb a A_MAP || eqb a A_FILTER || eqb a A_FOREACH) (array_each L st c a (arg_at args) (arg1 args))
         (cond (eqb a A_FIND || eqb a A_FINDINDEX || eqb a A_SOME || eqb a A_EVERY) (array_find L st c a (arg_at args) (arg1 args))
         (cond (eqb a A_REDUCE) (array_reduce L st c args)
-            (call_method L st (VRef c) a args))))
+        (cond (lib_array a) None
+            (call_method L st (VRef c) a args)))))
         (Some (type_error st A_M_NOT_FUNCTION))
 array_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
+-- The string methods that take a regular expression (`src/rx.rt`): UNSPECIFIED here (their
+-- matches are what `regex`'s `exec_spec` says, `rx::rx_exec`).
+abbrev pub rx_method : ℕ → Bool
+rx_method a = eqb a A_MATCH || eqb a A_MATCHALL || eqb a A_REPLACE || eqb a A_REPLACEALL || eqb a A_SEARCH
+
+-- The string methods of `src/methods.rt`: UNSPECIFIED here (tested against node).
+abbrev pub lib_string : ℕ → Bool
+lib_string a = eqb a A_REPEAT || eqb a A_PADSTART || eqb a A_PADEND || eqb a A_LASTINDEXOF
+    || eqb a A_TRIMSTART || eqb a A_TRIMEND || eqb a A_TRIMLEFT || eqb a A_TRIMRIGHT || eqb a A_AT
+    || eqb a A_CODEPOINTAT || eqb a A_LOCALECOMPARE
+
+-- A number's `toString(radix)` with a radix given: UNSPECIFIED here (`src/methods.rt`, V8's
+-- digits, tested against node).
+abbrev pub radix_call : ℕ → Value → List Value → Bool
+radix_call a (VNum _) (VUndef ∷ _) = false
+radix_call a (VNum _) (_ ∷ _) = eqb a A_TOSTRING
+radix_call _ _ _ = false
+
 -- A method of strings on `this`: a TypeError unless `this` is a string.
 abbrev pub string_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
-string_call L st (VStr s) a args = call_method L st (VStr s) a args
+string_call L st (VStr s) a args = cond (rx_method a || lib_string a) None (call_method L st (VStr s) a args)
 string_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
 -- Whether a value can be called: a closure, a bound function, a built-in or host function.
@@ -931,11 +985,13 @@ object_call L st this a args =
 -- Method value `VNative k` (k at least `M_STR`) called with `this`.
 abbrev pub native_method : {H : Type 0} → Lv H → St H → ℕ → Value → List Value → Sem H Done
 native_method L st k this args =
-    cond (leb M_FUN k) (fun_method L st (k - M_FUN) this args)
+    -- UNSPECIFIED: the methods of regexp objects (`test`, `exec`, `toString`; `src/rx.rt`).
+    cond (leb M_RE k) None
+    (cond (leb M_FUN k) (fun_method L st (k - M_FUN) this args)
     (cond (leb M_OBJ k) (object_call L st this (k - M_OBJ) args)
-    (cond (leb M_NUM k) (call_method L st this (k - M_NUM) args)
+    (cond (leb M_NUM k) (cond (radix_call (k - M_NUM) this args) None (call_method L st this (k - M_NUM) args))
     (cond (leb M_ARR k) (array_call L st this (k - M_ARR) args)
-        (string_call L st this (k - M_STR) args))))
+        (string_call L st this (k - M_STR) args)))))
 
 -- Calling a value with `this` and arguments: a closure, a bound function (its target, through
 -- `L.fn`, with its `this` and its arguments before the call's), a method value, a built-in
@@ -1077,9 +1133,9 @@ expr_node L st env _ (Node.Assign op t x) = assign L st env op t x
 expr_node L st env _ (Node.Comma a b) = then (L.expr st env a) (λ st1 _. L.expr st1 env b)
 expr_node L st env _ (Node.Opt o r) =
     then (L.expr st env o) (λ st1 v. cond (nullish_value v) (Some (st1, DNormal VUndef)) (opt_rest L st1 env v r))
-expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. Some (key_get L.ans L.d st1 ov (VStr k)))
+expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. got (key_get L.ans L.d st1 ov (VStr k)))
 expr_node L st env _ (Node.Index o i) =
-    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. Some (key_get L.ans L.d st2 ov iv)))
+    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. got (key_get L.ans L.d st2 ov iv)))
 expr_node L st env _ (Node.Call c s n) = call L st env c s n
 expr_node L st env _ (Node.New c s n) = new_expr L st env c s n
 expr_node _ st _ _ _ = Some (st, DNormal VUndef)
