@@ -3,7 +3,7 @@
 A reader's view of web pages. `html` turns the bytes of a page into a `doc::Document`: headings,
 paragraphs, list items, preformatted text, link lines, inline styles and links, and block elements
 (quotes, numbered and nested lists, definition lists, tables as rows, rules, images as doc's image
-blocks). It is not a browser engine. It has no CSS, no scripts and no forms; it loads no image
+blocks), and, beside the document, the page's forms (wave 17). It is not a browser engine. It has no CSS and no scripts; it loads no image
 itself (the browser does, from doc's image blocks). A pure crate with no `unsafe` and no axioms, `#![total]`.
 
 ## API
@@ -18,10 +18,14 @@ pub fn title(toks: &[Token]) -> Vec<u8>                       // ≡ specs.title
 pub fn page_title(html: &[u8]) -> Vec<u8>                     // title(&tokenize(html))
 pub fn resolve_url(base: &[u8], r: &[u8]) -> Vec<u8>          // RFC 3986 §5.2; ≡ specs.resolve_url
 pub fn link_target(base: &[u8], href: &[u8]) -> Vec<u8>       // ≡ specs.link_target
+pub fn forms(toks: &[Token], base: &[u8]) -> Vec<Form>       // value, from (wave 17)
 pub fn parts / recompose / remove_dots / transform           // the steps of RFC 3986 §5.2
 
 pub enum Token { Start(Vec<u8>, Vec<Attr>), End(Vec<u8>), Text(Vec<u8>), Comment(Vec<u8>), Doctype(Vec<u8>) }
 pub struct Attr { pub name: Vec<u8>, pub value: Vec<u8> }
+pub enum FieldKind { TextField, HiddenField, SubmitField, ShownField }
+pub struct Field { pub kind: FieldKind, pub name: Vec<u8>, pub value: Vec<u8> }
+pub struct Form { pub action: Vec<u8>, pub post: bool, pub fields: Vec<Field> }
 ```
 
 To show a page: `doc::print(&html::page(bytes, url))`, or lay it out with `doc`'s view.
@@ -111,12 +115,42 @@ other character, and any malformed or cut-off sequence, becomes `?`.
 - `title`: `title(toks)` is the text of the first `title` element, white space collapsed (empty if
   none). The document still shows it as its first heading, as before.
 
+### Forms (wave 17, `specs/Forms.antt`, `src/forms.rt`)
+
+`forms(toks, base)` reads the page's forms beside the document; `to_document` is unchanged (a
+form's text shows as text, as before, and its controls show nothing in the document: the browser
+draws them from this list). A fold over the tokens (`fstep`):
+- `<form>` opens a form (closing an open one: forms do not nest): its action is `link_target
+  base A` for its first `action` attribute A (empty if missing, so the page itself), resolved and
+  percent-encoded as a link's href; POST if its first `method` is `post` in any ASCII case, else
+  GET. `</form>` closes it; a form open at the end is closed there.
+- Inside an open form, `<input>`, `<textarea>` and `<button>` start tags are its fields, in
+  order: kind, first `name` and first `value` attribute (empty if missing). `input` of type
+  none, `text` or `search` (any case) is a text field, `hidden` hidden, `submit` a submit button,
+  any other type only shown (neither edited nor submitted); `textarea` a text field (its text is
+  not its initial value: it starts empty unless it has a `value` attribute); `button` of type
+  none or `submit` a submit button, else only shown. A control outside every form belongs to no
+  form (the `form=` attribute is not read).
+
+Proved: clause `value`, `result ≡ specs.forms_of base toks`; clause **`from`**, `AllForms base
+toks result`: every form's action and method are those of a `<form>` start tag of the page
+(`FormIn`: `action ≡ link_target base (first action or empty)`, `post ≡ (first method lowered ≡
+"post")`), and every field's kind, name and value are those of an `input`/`textarea`/`button`
+start tag of the page (`ControlIn`: the name and value are that tag's attribute bytes). Lemma
+`forms-from` (`lemmas/Forms.antt`): an invariant over the tokens read so far (`FInv`), kept by each
+token (`finv-step`, `finv-fold`). Not proved: that a field comes from inside *its* form's tags
+(the statement says "a control of the page"; the fold reads only controls inside an open form,
+and the test checks it). Mutation checks: a field's value read from `name` (spec and code) and
+an action read from `name` each fail `forms-from`. Tested (`forms_of_a_page`): every kind, case
+in type and method, references in values, a control before and after the forms, a form without
+action, nested-looking forms, an unclosed form at the end.
+
 ### Dropped
 
 CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
-`type`, `li`'s `value`; forms and their controls (any text inside them shows as text); `iframe`/`object`
+`type`, `li`'s `value`; form controls in the document (they are read by `forms`; text inside a form shows as text), `select`, `option`, a textarea's text, `form=`; `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
 unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); character encodings
 other than UTF-8 and `<meta charset>`; named references outside the table, references without `;`,
@@ -213,7 +247,7 @@ The build checks all of this (`tools/rbuild build //html/...`).
 
 ## Only tested
 
-`src/tests.rt` and `src/pages.rt` (45 tests, `tools/rbuild test //html:all`).
+`src/tests.rt` and `src/pages.rt` (46 tests, `tools/rbuild test //html:all`).
 
 - All 42 normal and abnormal examples of RFC 3986 §5.4.
 - Eight pages written for the tests (`model/pages/`: an example.com-shaped page, nested lists
