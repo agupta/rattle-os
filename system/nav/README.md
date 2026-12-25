@@ -449,6 +449,108 @@ Not established: that `page_forms()` are the forms of the bytes shown (nav keeps
 response's forms; a page brought back by `b` has none, so its controls do not submit); checkboxes,
 radios, selects (html shows checkboxes/radios as controls only shown, with no state).
 
+### Checkboxes and radio buttons (wave 21, forms3 step 1)
+
+`form_data` (`kind_entry`): a `PasswordField` is sent like a text field; a `CheckField` or
+`RadioField` is sent only when `on`, as `(name, or_on value)` (`or_on`: an empty value is `on`;
+html cannot tell it from a missing one). `field_submission` now submits `shown_form fm fs n r`:
+the form with each checkbox/radio's `on` as its field block shows it (`key_on`: letter `C` or
+`R`), else as loaded (`ons_go`, code `shown_form`).
+
+**Restated (wave 21): `ShownSub page fms fs k res`** was "res is `submission page q.0 vs p`, `vs`
+the values shown"; now `res` is `submission page fm2 vs p` for a form `fm2` with `SameBut q.0
+fm2` (same action, method, and fields' kind, name, value; only `on` may differ) and, for every
+field `i` shown (`shown_key fs (n + i) r ≡ Some kk`), `(get_or fm2.fields i no_field).on ≡ key_on
+kk`, besides the old value clause: **the values and checked states submitted are those shown**.
+The wave-19 statement is kept as a proved reduction, lemma **`field-sub-plain`**: for a form with
+no checkbox or radio button (`plain_fields`), `res ≡ submission page q.0 vals p` exactly as
+before (`shown-plain`: `shown_form` changes nothing). Lemmas `ons-len`/`-kind`/`-name`/`-value`/
+`-on`, `shown-same`, `field-sub-shown`.
+
+Choosing a radio button: `Effect::Choose(j)` goes to `Session::choose_field(j)`: the field
+blocks of the bytes shown become `form::choose(page_forms(), fs, key of j)` and the browser
+shows them (`put_fields`). `choose` (`specs.choose`, `pick_one`, `in_group`): if the key is a
+radio button's (`r`/`R`) and `form_at` finds its form with a radio field there, the block
+numbered as the key becomes `R`, every other radio block of the same form (number within its
+range) whose field is a radio button with the same non-empty name becomes `r`, all else (and
+every value) unchanged; otherwise nothing changes. Proved: `value` and **`chosen`**
+(`ChooseOk`: as many blocks; each block as `PickOk` says; unchanged when the key is not a radio
+button's or no form holds it), lemmas `pick-ok`, `choose-ok`. Mutation checks: `on_of` ignoring
+the shown key (spec and code): `field-sub-shown`'s on-clause fails; the chosen block retagged `r`
+(spec and code): `pick-ok` fails. Tested: `tests.rt` `checks_and_radios_submitted`;
+`tests/forms.py` (`/checks.html`: the server got exactly the states shown, and as loaded).
+
+Not established: that the blocks shown are only ever changed by typing, toggling and `choose`
+(browse's and nav's steps are proved one by one, not as one statement over a session); `choose`
+assumes `page_forms()` are the forms of the bytes shown (see wave 19 above).
+
+### Selects (wave 21, forms3 step 2)
+
+html's `SelectField` has its options (text, value) and the one chosen (`pick`); its block's key is
+`o` + number + chosen option's number. `form_data` sends a select as `(name, value of the option
+chosen)` (`kind_entry`; nothing if it has no options). `shown_form` also sets a select's `pick`
+from its block's key (`sel_key`, `key_pick`: bytes 5-8; `pick_from`). `ShownSub` (restated above
+in this wave) gained `opts` in `SameBut` and the clause: for every field shown with a select's key `kk` (`sel_key kk`),
+`fm2`'s pick is `key_pick kk` — **the option submitted is the one shown** (lemma `ons-pick`). Enter or Space on a select gives `Choose(j)`; `form::choose` then replaces the
+select's block by html's block of the same control with its next option (`next_field`: `(p + 1)
+% length opts`; `cyc_one`, `cyc_all`; html's exported `ctl_key`/`ctl_value`). `ChooseOk` gained
+the clause `CycOk` (that block becomes `(ctl_key n c2, ctl_value c2)`, every other block stays),
+and its "nothing changes" clause the hypothesis `sel_key k ≡ false`. Lemmas `cyc-ok`, `choose-ok`.
+`plain_fields` excludes selects (so `field-sub-plain`, the wave-19 statement, covers forms with
+text, password, hidden, submit and shown controls only). Mutation checks: `pick_from` ignoring the
+key (spec and code): `ons-pick` fails; `cyc_one` keeping the block (spec and code): `cyc-ok`
+fails. Tested: `tests.rt` `selects_submitted_and_cycled`; `tests/forms.py` (`/checks.html`'s
+select, cycled once, submitted as shown, and as loaded). The `f` panel shows a select as shown
+only and submits its option chosen at load.
+
+### Textareas (wave 21, forms3 step 3)
+
+Nothing new in nav: a textarea is a `TextField` whose value is its text (html); `field_submission`
+sends the value shown (`vals_go`), so the initial text is submitted with its line feeds as spaces
+(as shown), and typed text is added on the same line. Tested: `tests/forms.py` (`/checks.html`'s
+note, two lines at load, " ok" typed: `note=no+sugar+ok`; as loaded `note=no+sugar`).
+
+### Reset (wave 21, forms3 step 4)
+
+html's `ResetField` (key `x`) is never sent (`kind_entry … = []`). Enter or Space on it gives
+`Choose(j)`; `form::choose` then resets its form: every block whose control is one of that form's
+(`in_form`: its number is within the form's range, by `form_at`) becomes html's block of that
+control as loaded, `(ctl_key m c, ctl_value c)` with `c` the form's field as `page_forms()` has it
+(`fresh_of`; `reset_one`, `reset_all`); blocks of other forms stay. `ChooseOk` gained the clause
+`RstOk` and its "nothing changes" clause the hypothesis `reset_key k ≡ false`. **`reset-fresh`**
+(`lemmas/Shown.antt`): if `form_at fms n` finds the form, a block `(k, v)` is a freshly loaded
+page's block (`FreshBlock fms k v`: `k = ctl_key m c`, `v = ctl_value c`, `c` the m-th control of
+`controls fms`, `m < 10000`, which is exactly html's `fields` clause (`FieldFrom`) when `fms =
+forms_of base toks`), and the block `kv` shown has the same number (`key_num kv.0 ≡ key_num k`)
+in that form, then `reset_one … kv ≡ (k, v)`: **after a reset, the form's blocks are the freshly
+loaded page's**. Lemmas `key-num-ctl` (html's key reads back as its number), `form-at-ctl` (field
+i of the form `form_at` finds is control `n - r + i` of `controls fms`), `form-at-le`,
+`choose-ok`, `rst-ok`. Mutation checks: `fresh_of` one field off (spec): `reset-fresh` fails;
+`reset_one` keeping the block (spec and code): `rst-ok` and `reset-fresh` fail. Tested: `tests.rt`
+`reset_restores_loaded_blocks` (typed, cleared, cycled, another form's block kept);
+`tests/forms.py` (`/checks.html`: changes, reset, dump `forms-h`, then the button sends the values
+as loaded).
+
+Not established: that the blocks shown keep their numbers (browse only retags a key's letter and
+nav's `choose` keeps numbers, step by step; not stated over a session), and that `page_forms()`
+are the forms of the page shown (wave 19).
+
+### Forms kept with the history (wave 21, forms3 step 5)
+
+When the page shown is left for a new one (`show`, the history grows), its forms (`forms`, with
+the address and depth they belong to, `forms_at.page`, `forms_at.depth`) go on `forms_at.noted`
+(`note_left`), beside its mark on `marks`; going back pops them (`restore_one`, clause `popped`)
+as it pops marks. So a page brought back with `b` submits and resets again. **`page_forms`**'s new
+clause `shown`: the forms given are none, or `forms` with `forms_at.page` the address of the page
+shown and `forms_at.depth` its history depth. Not established: that `noted` stays as long as
+the history and in step with it (`input` pops one for each page the history loses, as for
+`marks`; tested). `take_image`'s `shown` clause is now proved by hand (`proofs/Images.antt`): the
+tactic stopped finding it once `Session` had the new field. Tested: `tests.rt`
+`forms_come_back_with_the_page`; mutation checks: `restore_one` dropping the forms fails its
+`popped` clause; `page_forms` ignoring the depth fails its `shown` clause; `tests/forms.py` (the sign-in page, back with b, submitted
+again: `user=bob&pw=s3cret&t=7&go=Sign+in`). Hidden inputs: `hidden-sent`
+(`lemmas/Shown.antt`): a hidden input's entry is its own name and value, whatever block is shown.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

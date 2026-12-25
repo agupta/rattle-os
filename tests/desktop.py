@@ -34,6 +34,9 @@ User-Agent and Accept-Encoding headers) are checked too.
 Wave 19 (forms2), at the end of the third boot: the browser window opens
 http://www.web.test:8092/inline.html (a form whose controls html shows in the page), n and Enter
 type into its text field, Enter submits it: a POST of the values shown (dumps desktop3-f, -g).
+Wave 21 (forms3): then /order.html, a form with a checkbox and a select: Space checks the box,
+Enter on the select gives its next option, the button sends exactly those values (dumps
+desktop3-h, -i).
 
 The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
 """
@@ -52,6 +55,17 @@ def module(name, path):
 
 
 web = module("webtest", "tests/web.py")                     # the site, its answers, the browser with loads
+# Wave 21 (forms3): a form with a checkbox and a select, for the third boot's browser window.
+ORDER_HTML = b"""<!DOCTYPE html><html><head><title>Order</title></head><body><h1>Order</h1>
+<form action="/echo" method="post"><p>Name: <input name="user" value="ann"></p>
+<p>Milk: <input type="checkbox" name="milk" value="yes">
+Drink: <select name="drink"><option>Tea</option><option value="c">Coffee</option></select></p>
+<input type="submit" name="go" value="Order"></form>
+</body></html>
+"""
+web.PAGES["/order.html"] = (b"200 OK", b"text/html", ORDER_HTML, b"")
+web.FORMS[b"/order.html"] = (b"/echo", True, [("user", "t", b"ann"), ("milk", "c", b"yes", False),
+                                              ("drink", "o", [(b"Tea", b"Tea"), (b"Coffee", b"c")], 0), ("go", "s", b"Order")])
 fetchrig = web.fetchrig                                      # the relay and the DNS answers
 bm = web.model                                               # the browse demo's model (layout, font, keys)
 deskm = module("deskmodel", "system/desk/demo/session.py")   # the desk
@@ -632,6 +646,15 @@ def third_session():
         ("keys", ["ret"], ["desktop: web 1: submit POST %s/echo\n" % SITE,
                            "desktop: web 1: got %s/echo (ECHO POST /echo) not-secure\n" % SITE]),
         ("dump", "g"),
+        # Wave 21 (forms3): a form with a checkbox and a select: n to each, Space checks the box,
+        # Enter on the select its next option (Coffee); the button sends the values shown.
+        ("keys", ["g"] + typed(SITE + "/order.html") + ["ret"],
+         ["desktop: web 1: got %s/order.html (Order) not-secure\n" % SITE]),
+        ("keys", ["n", "n", "spc", "n", "ret"], []),
+        ("dump", "h"),
+        ("keys", ["n", "ret"], ["desktop: web 1: submit POST %s/echo\n" % SITE,
+                                "desktop: web 1: got %s/echo (ECHO POST /echo) not-secure\n" % SITE]),
+        ("dump", "i"),
     ]
 
 
@@ -855,9 +878,14 @@ def main():
         server.close()
     requests = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p
                 for p in (b"/index.doc", b"/about.doc", b"/inline.html")]
-    body = web.form_body([(b"user", b"annie"), (b"pw", b""), (b"t", b"7")])
-    requests.append(b"POST /echo HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n"
-                    b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+
+    def post(body):
+        return (b"POST /echo HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n"
+                b"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    requests.append(post(web.form_body([(b"user", b"annie"), (b"pw", b""), (b"t", b"7")])))
+    requests.append(b"GET /order.html HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n")
+    # Wave 21: the checkbox checked, the select's second option: exactly the values shown.
+    requests.append(post(web.form_body([(b"user", b"ann"), (b"milk", b"yes"), (b"drink", b"c"), (b"go", b"Order")])))
     checks = [
         (ok1, "the first boot went as the model says"),
         (ok2, "the second boot went as the model says"),

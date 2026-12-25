@@ -238,6 +238,37 @@ Proved (new clauses and lemmas, `lemmas/Steps.antt`):
 - Code against spec (`value` of `step`, through `keys`, `follow_at`, `activate`, `type_key`,
   `set_value`, `with_field`, `field_of`: hand proof `browser-impl-Page-field_of-returns`).
 
+Wave 21 (forms3 step 1): checkboxes and radio buttons. Space (`Command::Press`, `specs.press`)
+on a selected control, or Enter/click on one that is not a text field, password or submit button
+(`activate`'s last branch), is `specs.toggle`: a checkbox's key letter flips `c` ↔ `C` (in the
+page's bytes, `set_value`, `[Redraw]`); a radio button (`r`/`R`) or select (`o`) gives
+`[Choose(j)]` (new `Effect`): only the shell knows which radio buttons are one group (form and
+name) and a select's options. The shell answers with `Browser::put_fields(fs)` (new; `self.new ≡
+specs.put_value self.old fs`: doc's `put_fields` on the bytes, printed, laid out again as
+`with_field` does). Space on a link or nothing does nothing. Proved: `loads` (a `Choose` asks
+for no load; `toggle-loads`, `press-loads`), `size` (`toggle-size`, `press-size`), `value` of
+`step`/`put_fields`. Tested: `tests.rt` `checks_and_radios`; `tests/forms.py` (and session.py's
+model: `toggle`, Space).
+
+Wave 21 (forms3 step 3): a textarea is a text field (`t`) whose value is its text (html), with
+its line feeds shown as spaces (`ctl_value`); it is typed into like any text field, on one line,
+at the end of its value: Enter submits, so a line feed cannot be typed, and the value submitted
+is the one shown, line feeds of the initial text included as spaces.
+
+Wave 21 (forms3 step 4): Enter or Space on a reset button (`x`) also gives `[Choose(j)]`; the
+shell puts back the form's initial blocks (nav's `choose`). A `button type=button` (`v`) does
+nothing; neither submits. Lemmas `toggle-loads`, `toggle-size` cover the new letter.
+
+Wave 21 (forms3 step 5): a click on a control while another is typed into stops the typing
+first (`on_hit` through `before_hit`, `stop_typing`: the typed control's letter back to `t`/`p`,
+as Esc), then selects and activates the control clicked; so only that control can show a caret.
+The click's link is checked again after the page is laid out again (`hit`). A click on a link
+while typing leaves the typing as it is (the link loads). `click`'s contract is unchanged
+(`(self.new, result) ≡ specs.click self.old`); `on_hit-loads`, `on_hit-size` cover it (helpers
+`hit-loads`, `hit-size`, `stop-size`). Proved: the code is the spec. Tested, not proved: "at
+most one caret" itself (that `with_field` keeps the other controls' keys is not stated):
+`tests.rt` `click_moves_the_caret`; `demo/session.py` follows the same rule.
+
 **Restated (wave 19):** `step`'s **`back`** gained the hypothesis `specs.typing_in self.old.page
 ≡ None` (while typing into a control, `b` is typed); lemma `step-back` likewise. In the old case
 (no control being typed into, which is every page without controls and every page freshly
@@ -483,8 +514,8 @@ repository.
 - `web/`: whether the program's loop does what the README says (live input during a load, Esc,
   the status line, one fetch at a time, the error page chosen). This is tested by `tests/web.py`,
   not proved. Lossy networks and the timeout page are covered by `fetch`'s own tests, not this one.
-- Wave 19: checkbox, radio and select/option controls (html shows checkboxes and radios as
-  controls only shown, `v`, and `select`/`option` not at all); a `<button>` shows its value
+- Wave 19: select/option controls (`select`/`option` not shown; checkboxes and radios have
+  state since wave 21); a `<button>` shows its value
   (`<VALUE>`) then its text; editing anywhere but at the end of a value; a click on another
   control while typing leaves the first one's caret drawn (its key stays `T`/`P` until it is
   selected and Enter/Esc pressed); submitting from a page brought back with `b` (nav keeps only

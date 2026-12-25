@@ -1413,3 +1413,43 @@ From `image` on the display:
 - To measure machine stack per unit of a depth budget: fetch the Linux binary (`tools/rbuild
   fetch`), and run it under `ulimit -s N` for decreasing N until it crashes instead of reporting
   the budget.
+- **(forms3) A loop over a list with an index beside it (`put_in`) wants an index-based spec**:
+  `put_go blocks fs j` (take `get_or fs j`, then `j + 1`) gives the invariant `now.out ++ put_go
+  now.b-iterator now.fs.now now.j ≡ put_go now.blocks.now now.fs.now 0`; a `drop`-based spec
+  (`put_go blocks (drop j fs)`) did not go through. The preserved goal still needed a hand proof:
+  `rw known.in-Some.is at known.next.ensures.value.lower` turns the iterator step into `x ∷ rest`.
+- **`map` with a lambda in a code clause is not in scope** (`ensures { result ≡ map (specs.f …)
+  … }` fails): write the mapped spec as its own recursive function (`pick_all`) and give the loop
+  the invariant `now.out ++ pick_all … now.kv-iterator ≡ pick_all … now.fs.now`.
+- **Byte-list equality as a test**: `same_name a b = starts a b && starts b a` reuses `starts`
+  (proved by the tactic); `eqb (length a) (length b) && starts a b` left an unproved goal.
+- **A pure copy loop (`for kv in fs { out.push((copy(..), copy(..))) }`) needs the obvious
+  invariant `now.out ++ now.kv-iterator ≡ now.fs.now`** in `proofs/Invariants.antt`; the tactic
+  does not guess it.
+- **`Some a ≡ Some b → a ≡ b` for a pair type**: `ap (λ o. elim o as (λ _. A) [ | None ↦ a | Some
+  x ↦ x ]) e`, one helper per type (`some-inj2`); `rw fa at fq` turns `form_at … ≡ Some q2` into
+  `Some q ≡ Some q2` first.
+- **(forms3) `open` is a reserved word in AnTT**: a struct field named `open` breaks its spec;
+  html's content state uses `inopt`.
+- **Glob imports clash on spec names from other crates**: html's `flush` (Doc) and `merge` (Url)
+  were taken; name the spec `cflush`, `merge_toks` (the code function may keep its own name,
+  `merge`), and know that a `known.` field takes the `let` binding's name (`known.merge-m`).
+- **Sigma projections of a `(h) × A × B` value are `.1`, `.2`**, not `.1.0`.
+- **A pre-pass over tokens keeps the old theorems**: html's `merge_toks` (select/textarea/button
+  content folded into synthetic attributes) is put in front of the old readers, which are kept
+  under `…0` names (`forms0`, `build_doc`, `FieldFrom0`); the public names become `old ∘
+  merge_toks`, and the lemmas about the old readers apply to `merge_toks toks` unchanged. Only
+  the facts about hrefs/srcs surviving the pass (`Merge.antt`) are new.
+- **State a contract clause independently of the helper it checks**: nav's `ShownSub` first said
+  a select's pick is `pick_from …`, the very helper the code calls; mutating `pick_from` then
+  broke nothing. Restated through `key_pick` (the digits of the key) the mutation fails.
+- **perl `\b` sees `-` as a word boundary**: renaming `merge` to `merge_toks` with `s/\bmerge\b/`
+  also renamed the lemma `stop-merge`. Match on `[^-\w]` around the name.
+- **A goal the tactic proved can stop being proved when a record grows**: nav's
+  `take_image` `shown` clause failed after `Session` gained a field (nothing else changed);
+  a short hand proof (`elim` on the two `match` branches, `ap (λ x. x.browser) known.end-self`)
+  fixed it. Bundling the new fields into one sub-struct did not help.
+- **To bound a nested index by a found place**: nav's `form-at-ctl` (field i of the form
+  `form_at fms n` finds is control `n - r + i` of `controls fms`) by recursion on `fms` with
+  `nth-front`/`nth-back` over `++`; equalities of arithmetic like `n - r + i ≡ m` by `omega`
+  given `r ≤ n` (`form-at-le`).

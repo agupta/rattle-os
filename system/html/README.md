@@ -185,12 +185,98 @@ no block), a control in `noscript`, outside a form, inside bold and inside a lin
 - `LinkFrom base toks (Field k v) = FieldFrom base toks k v` (doc's new block kind).
 - doc's `Plain` gained "does not start with `?> `" (`bad_start` includes it).
 
+### Checkboxes, radio buttons, passwords (wave 21, forms3 step 1)
+
+`FieldKind` gained `PasswordField` (`type=password`, was a text field), `CheckField`
+(`type=checkbox`) and `RadioField` (`type=radio`), all in `forms_of` (`input_kind`); `Field`
+gained `on: bool`: whether the tag has a `checked` attribute (`has_attr`, first match by name,
+any value). Clause `forms`'s `AControl` states it: `f.on ≡ has_attr f_checked attrs`. A
+control's field block is now `Field (ctl_key n c) (ctl_value c)` (both exported, code =
+spec): `ctl_key n c = letter_of c ∷ num4 n` with `kind_letter`: `t` text, `p` password, `s`
+submit, `v` shown only, `c`/`C` a checkbox not checked/checked, `r`/`R` a radio button, `h`
+hidden (`has_field` excludes it: no block). Note: html cannot tell a missing `value` from
+`value=""` (`attr_or`), so nav sends `on` for both.
+
+**Restated (wave 21):** `FieldFrom base toks k v` was "`k = l ∷ num4 n`, `LetterOk l c`, `v =
+oneline c.value`"; now `(n) × (c) × (n < 10000) × (nth_ctl … n ≡ Some c) × (k ≡ ctl_key n c)
+× (v ≡ ctl_value c)`: the key is exactly the one the control's kind and checked state give
+(stronger: it implies the old `LetterOk`, which allowed `t` or `p` for a text field). Lemma
+`field-from-tag` restated the same way; `letter-ok` removed, `letter-target`/`key-target`
+over the new letters. Mutation check: `on` from the `value` attribute (spec and code): the
+`forms` clause fails (`AControl`, `f_checked` against `f_value`). Tested: `tests.rt` (a
+`CHECKED` checkbox: kind and `on`), `model/pages/forms.html` (checkbox, two radios, one
+checked) against `model/model.py`.
+
+### Selects; a textarea's and a button's text (wave 21, forms3 steps 2-4)
+
+The content after a control's start tag is read by a pass over the tokens before the forms
+reader and the builder, **`merge_toks`** (`specs/Forms.antt`, code `forms::merge`; `mg`, one
+token at a time: `mg_out`, `st_inf`, `st_inc`, `st_cn`): inside a form (`<form>` to `</form>`,
+as the forms reader counts it), a `select`, `textarea` or `button` start tag gets its content as
+extra attributes, and the text tokens up to its end tag are dropped (shown in the control, not
+as text). The content (`content_of`: a fold `cstep` over the tokens after the tag, stopping at
+its end tag): a select's options (an `option` start tag opens one, closing the open one;
+`</option>` closes it; text inside goes to it), each as two attributes, `" v"` its value (its
+`value` attribute, else its text) and `" o"` its text (`" O"` if `selected`); a textarea's or
+button's text as `" t"`. The names start with a space, which no tokenizer attribute name has.
+Every other token is kept as it is. Controls outside every form and tags inside a control are
+read as before.
+
+`Field` gained `opts` (text, value) and `pick`; `FieldKind` gained `SelectField` (`field_kind`);
+`is_control` includes `select`. `field_of`: a select's options (`opts_state`, a fold `ostep`
+over the attributes) and the first `selected` one (else 0; several `selected` choose the first,
+where HTML chooses the last); a textarea's value is its text (`value_of`); a button's one option
+is (its text, its `value`). A select's block: key `o` + number + its chosen option's number (four
+digits each, `sel_tail`), value its chosen option's text (`shown_text`), on one line. A button's
+block shows its text alone (no longer its `value`, and its text is no longer page text after it).
+Option text and a textarea's text are the bytes as written (character references replaced), not
+white-space-collapsed (HTML strips and collapses an option's text); line feeds show as spaces.
+`multiple` is ignored: a `multiple` select is single-choice. `optgroup` is ignored (its options
+are the select's).
+
+**Restated (wave 21):** the public names now read the tokens through `merge_toks`:
+`to_document base toks = build_doc base (merge_toks toks)`, `visible toks = vis_raw (merge_toks
+toks)`, `forms_of base toks = forms0 base (merge_toks toks)`, `FieldFrom base toks = FieldFrom0
+base (merge_toks toks)`; the old definitions are `build_doc`, `vis_raw`, `forms0`, `FieldFrom0`,
+`LinkFrom0`, `FieldPair0`, and every old lemma is kept over any token list (renamed `document-*-0`).
+The clauses of `to_document` keep their statements word for word: `normal`, `fields` and
+`text` follow from the old lemmas over the merged tokens (`text`: the visible text of the merged
+tokens: a control's content inside a form is not page text, by the definition of `visible`);
+`links`, `targets`, `images` and `order` are lifted to the page's own tokens by
+`lemmas/Merge.antt`: `merge_toks` only drops text and adds attributes to select/textarea/button
+tags, which are neither `a` nor `img`, so every href and src of the merged tokens is the page's
+(`href-mg`, `src-mg`) and the `<a>` targets are the same list (`targets-mg`). Clause `from` of
+`forms` was `AllForms base toks result`; it is now `AllForms base (merge_toks toks) result`: the
+fields come from control tags of the merged tokens (whose added attributes are the content), and
+`AControl` states the value as `value_of`, the options as `opts_of` and the chosen one as
+`pick_of`. Mutation check: `merges` true for every tag in a form (spec and code): `merges-content`
+fails (the lifting needs only content controls to change). Tested: `tests.rt` (select: options,
+value or text, first selected, key and value; textarea text; button text and value),
+`model/pages/forms.html` (a select, a textarea with text on two lines and a reference) against
+`model/model.py` (which now replays HTMLParser's events through the same `merge`).
+
+### Hidden inputs (wave 21, forms3 step 5)
+
+**Restated (strengthened) `FieldFrom0`/`FieldFrom`:** the control c a Field block comes from is
+also not hidden, `eqb (letter_of c) 104 ≡ false` (from `has_field`): **no block of the document
+is ever a hidden input's**. nav sends a hidden input with its own name and value
+(`hidden-sent`). Mutation check: `has_field` without its hidden test (spec): `inv-control`
+fails. Tested: `tests/forms.py` (`k=2`, `t=7` sent, never shown).
+
+### Buttons and reset (wave 21, forms3 step 4)
+
+A `<button>` shows its own text alone (its one option, step 2). Its kind (`button_kind`): no type
+or `submit` a submit button (`s`), `reset` (new `ResetField`, letter `x`, also `input
+type=reset`), any other type (`button`) only shown (`v`). Only a submit button is ever sent
+(nav's `kind_entry`). Tested: `tests.rt` (`<button type=reset>`: kind 8), `model/pages/forms.html`
+(`input type=reset`).
+
 ### Dropped
 
 CSS and `style` attributes; scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
-`type`, `li`'s `value`; controls outside forms, `select`, `option` (an `option`'s text shows as text), a textarea's text, `form=`; `iframe`/`object`
+`type`, `li`'s `value`; controls outside forms (a `select`'s options outside a form show as text), `multiple`, `optgroup`, `form=`; `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
 unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); character encodings
 other than UTF-8 and `<meta charset>`; named references outside the table, references without `;`,

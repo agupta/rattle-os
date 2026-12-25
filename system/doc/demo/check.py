@@ -218,7 +218,7 @@ def field_shown(k, v):
         return b"[" + b"*" * len(v) + b"]"
     if l == b"P":
         return b"[" + b"*" * len(v) + b"_]"
-    if l == b"s":
+    if l in (b"s", b"x"):
         return b"<" + v + b">"
     if l == b"c":
         return b"[ ]"
@@ -227,7 +227,7 @@ def field_shown(k, v):
     if l == b"r":
         return b"( )"
     if l == b"R":
-        return b"(*)"
+        return b"(o)"
     if l == b"o":
         return b"{" + v + b"}"
     return v

@@ -255,6 +255,20 @@ class Browser:
     def submit(self, j):
         """`Effect::Submit(j)`: the shell submits control j's form (a subclass answers it)."""
 
+    def choose(self, j):
+        """(wave 21) `Effect::Choose(j)`: the shell chooses radio button or select j (a subclass
+        answers it: only the shell knows the page's forms)."""
+
+    def toggle(self, j):
+        """(wave 21) Space on control j, or Enter on a checkbox, radio button or select."""
+        p = self.page
+        key, value = fields_of(p.data)[j]
+        l = key[:1]
+        if l in (b"c", b"C"):
+            p.set_field(j, (b"C" if l == b"c" else b"c") + key[1:], value)
+        elif l in (b"r", b"R", b"o", b"x"):
+            self.choose(j)
+
     def activate(self, j):
         p = self.page
         key, value = fields_of(p.data)[j]
@@ -263,6 +277,8 @@ class Browser:
             p.set_field(j, (b"T" if l == b"t" else b"P") + key[1:], value)
         elif l == b"s":
             self.submit(j)
+        else:
+            self.toggle(j)
 
     def type_key(self, j, c):
         p = self.page
@@ -314,6 +330,10 @@ class Browser:
                 self.load(p.links[p.sel])
             else:
                 self.activate(j)
+        elif c == 32 and p.sel is not None:
+            j = field_link(p.data, p.sel)
+            if j is not None:
+                self.toggle(j)
         elif k == "b" and self.history:
             self.page = fit(self.history.pop(), getattr(self, "cols", COLUMNS), getattr(self, "rows", ROWS))
         elif k == "g":
@@ -329,9 +349,17 @@ class Browser:
         i = p.top + row
         if row < p.rows and i < len(p.lines) and len(p.lines[i][1]) <= col < len(p.lines[i][1]) + len(p.lines[i][4]):
             m = p.lines[i][4][col - len(p.lines[i][1])][1]
-            if m // 8:
-                p.sel = m // 8 - 1
-                j = field_link(p.data, p.sel)
+            if m // 8 and m // 8 - 1 < len(p.links):
+                k = m // 8 - 1
+                j = field_link(p.data, k)
+                t = p.typing()
+                if j is not None and t is not None:
+                    # Wave 21: typing into a control stops before a click on a control.
+                    key, value = fields_of(p.data)[t]
+                    p.set_field(t, {b"T": b"t", b"P": b"p"}.get(key[:1], key[:1]) + key[1:], value)
+                    if k >= len(p.links):
+                        return
+                p.sel = k
                 if j is None:
                     self.load(p.links[p.sel])
                 else:
