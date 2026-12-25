@@ -313,6 +313,17 @@ was run. Each time the build failed on the clause shown, and then the code was r
 | application data accepted in `WaitFinished` | `on_content` `progress` |
 | `send` without checking `verified` | `send` `sent_after_finished` |
 | `nonce-injective` without the last byte's equation | the lemma |
+| tlsproof step 1: `send` seals application data with content type 22 | `send` `sealed`/`wire` (hand proof: type 23 expected) |
+| step 1: `send` writes the plaintext fragment instead of the record | `send` loop invariant (`SendInv`) |
+| step 1: `send` puts the saved write state back after sealing (sequence number reuse) | `send` loop invariant |
+| step 1: `close` writes a clear close_notify while protected | `close` `wire` |
+| step 1: `fail` writes a clear alert when protected (condition flipped) | `fail` `wire` |
+| step 1: `on_finished` writes the client Finished in the clear | `on_finished` `wire` |
+| step 2: EncryptedExtensions not appended to the transcript | `on_message` `appended` (and the `hs_ok` invariant) |
+| step 2: ServerHello put before the ClientHello in the transcript | `on_server_hello` `appended` |
+| step 2: only the body of the Certificate message appended | `on_message` `appended` |
+| step 2: ClientHello record sent with version 3,3 in the header | `start` `hello` |
+| step 2: `take_message` drops one byte after each message | `take_message` `whole` |
 | WaitCertificate: the chain recorded even when `certificates` says no | `on_message` `facts` |
 | WaitCertificateVerify: accepted even when `certificate_verify` says no | `on_message` `facts` |
 | CertificateVerify content over the message instead of the transcript | `on_message` (the `auth_ok` part of the invariant) |
