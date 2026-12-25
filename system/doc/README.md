@@ -113,7 +113,8 @@ the old value (spec): `fields-put` fails. Tested: `tests.rt` (`(o)`, `put_fields
 command, read by the same byte machine (`Ink.mode` 3, `cmd_step`, `apply_cmd` in
 `specs/Inline.antt`). Before wave 25 `\{` meant the byte `{`; nothing writes that (html escapes
 only `\ * _ ` [ ]`, the demo and tests never used it), so every old document lays out as before
-(the old pixel tests are unchanged). Commands take no cells.
+(the old pixel tests are unchanged); since wave 25 html writes commands for a page's colours
+(`html/README.md`). Commands take no cells.
 
 | Command | Meaning |
 |---|---|
@@ -169,8 +170,10 @@ and span colours, the line-through); `push_packs` requires `m < 2^106`. `layout`
 `blocks`, `layout_pics`, `page_lines`, the field lemmas and the view's clauses keep their
 statements.
 
-**Mutation checks** (each made the build fail, then restored): see the wave-25 notes in
-`docs/RATTLE_NOTES.md` and the commit message.
+**Mutation checks** (each made the build fail, then restored): the spec's centring pad off by
+one (`dress-placed` fails); `\{f…}` also setting the indent (`apply-colour` fails: colours would
+change the layout); the code's centring pad off by one (`layout-line_prefix` fails); the
+line-through drawn on pixel row 9 (`view-draw_cell` fails).
 
 ## The format (`specs/Format.antt` has the exact rules)
 
