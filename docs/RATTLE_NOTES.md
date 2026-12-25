@@ -1252,3 +1252,23 @@ From `image` on the display:
   `blit` it; `blit`'s clause gives "every pixel outside the rectangle is unchanged" with no loop
   invariant on the caller's side (`FormView::draw`). The painting helper needs only a
   width/height-preserving clause (one loop invariant).
+
+## Cookies (wave 18)
+
+- **A new field on a machine record breaks every `record f {…}` lemma on the path it changes**.
+  Here `conclude_with` updates `jar`, and the cases of `conclude-with-answer` and
+  `conclude-with-url` had to be called on `record f { jar = … }`. Those records have the same
+  `status`, `params` and `url`, so the rest went through unchanged.
+- **`×` tuples project flat**: in `A × B × C × D`, h.2 is C, not `h.1.1.0`.
+- **Restating a theorem whose bytes change**: keep the old body as `X_plain` and prove
+  `premise → X ≡ X_plain`. Fetch's `sent-no-cookies` takes the premise
+  `sent_cookie_value f ≡ []` and is just `rw c refl`. After the rewrite, `cond (eqb (length [])
+  0) [] […]` and `l ++ []` both compute away, so do not add `append-nil` to the `rw` list (it
+  fails with "no occurrence").
+- **A crate's specs must re-export another crate's function before code clauses can name it as
+  `specs.f`**: add `pub from Rattle.jar.specs.Cookies use cookie_header` to `specs/Lib.antt`.
+- **Copy a `Vec` of structs with a loop**: `out.push(copy_x(x))`, invariant
+  `now.out ++ now.x-iterator ≡ now.l.now`. The default tactic closes it.
+- **A consuming builder** (`fn with_cookies(self, …) -> Secure` with `let mut s = self; s.f.x = …;
+  s`) proves `result.core.fetch ≡ record self.core.fetch { … }` with no hand proof. Callers can
+  chain it onto a constructor without changing the constructor's clause.

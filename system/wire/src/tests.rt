@@ -1,6 +1,6 @@
 //! Examples. They run, and are proved safe, but their assertions are only checked when they run.
 
-use crate::{content_coding, Coding, parse_http, parse_response, parse_url, print_url, query, write_request, write_request_body, decimal, Header, HttpError, HttpResponse, ResponseParser, Url};
+use crate::{cookie_date, cookie_line, parse_set_cookie, SetCookie, content_coding, Coding, parse_http, parse_response, parse_url, print_url, query, write_request, write_request_body, decimal, Header, HttpError, HttpResponse, ResponseParser, Url};
 
 fn same(a: &[u8], b: &[u8]) -> bool {
     a == b
@@ -500,4 +500,145 @@ fn content_codings() {
     // Transfer-Encoding is not a content coding.
     assert!(coding_in(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") == 0);
     assert!(coding_in(b"HTTP/1.1 200 OK\r\nContent-Encodings: gzip\r\nContent-Length: 0\r\n\r\n") == 0);
+}
+
+fn date_is(text: &[u8], t: u64) -> bool {
+    match cookie_date(text) {
+        Some(v) => v == t,
+        None => false,
+    }
+}
+
+fn date_bad(text: &[u8]) -> bool {
+    match cookie_date(text) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[test]
+#[partial]
+fn cookie_dates() {
+    // The three HTTP date forms of RFC 9110 section 5.6.7.
+    assert!(date_is(b"Sun, 06 Nov 1994 08:49:37 GMT", 784111777));
+    assert!(date_is(b"Sunday, 06-Nov-94 08:49:37 GMT", 784111777));
+    assert!(date_is(b"Sun Nov  6 08:49:37 1994", 784111777));
+    assert!(date_is(b"Wed, 21 Oct 2015 07:28:00 GMT", 1445412480));
+    assert!(date_is(b"wed, 21-OCT-2015 07:28:00 gmt", 1445412480));
+    assert!(date_is(b"Thu, 01 Jan 1970 00:00:00 GMT", 0));
+    assert!(date_is(b"Fri, 31 Dec 1999 23:59:59 GMT", 946684799));
+    assert!(date_is(b"Tue, 29 Feb 2000 12:00:00 GMT", 951825600));
+    assert!(date_is(b"Tue, 19 Jan 2038 03:14:08 GMT", 2147483648));
+    // Two-digit years: 70-99 are 19xx, 00-69 are 20xx.
+    assert!(date_is(b"01-Jan-69 00:00:00 GMT", 3124224000));
+    assert!(date_is(b"01-Jan-70 00:00:00 GMT", 0));
+    // Before 1970: 0.
+    assert!(date_is(b"Sat, 01 Jan 1960 00:00:00 GMT", 0));
+    // Refused: no such date, out of range, a part missing.
+    assert!(date_bad(b"Thu, 29 Feb 1900 00:00:00 GMT"));
+    assert!(date_bad(b"Fri, 31 Apr 2020 00:00:00 GMT"));
+    assert!(date_bad(b"Sun, 06 Nov 1994 24:00:00 GMT"));
+    assert!(date_bad(b"Sun, 06 Nov 1994 08:60:00 GMT"));
+    assert!(date_bad(b"Sun, 06 Nov 1600 08:49:37 GMT"));
+    assert!(date_bad(b"Sun, 06 Nov 08:49:37 GMT"));
+    assert!(date_bad(b"Sun, 06 1994 08:49:37 GMT"));
+    assert!(date_bad(b"Sun, Nov 1994 08:49:37 GMT"));
+    assert!(date_bad(b"Sun, 06 Nov 1994 GMT"));
+    assert!(date_bad(b""));
+    assert!(date_bad(b"tomorrow"));
+}
+
+fn opt_is(o: &Option<Vec<u8>>, want: &[u8]) -> bool {
+    match o {
+        Some(v) => same(v.as_slice(), want),
+        None => false,
+    }
+}
+
+fn opt_none(o: &Option<Vec<u8>>) -> bool {
+    match o {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn num_is(o: Option<u64>, want: u64) -> bool {
+    match o {
+        Some(v) => v == want,
+        None => false,
+    }
+}
+
+fn num_none(o: Option<u64>) -> bool {
+    match o {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+fn set_bad(text: &[u8]) -> bool {
+    match parse_set_cookie(text) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+#[partial]
+fn set_ok(text: &[u8]) -> SetCookie {
+    match parse_set_cookie(text) {
+        Some(c) => c,
+        None => panic!("refused"),
+    }
+}
+
+#[test]
+#[partial]
+fn set_cookies() {
+    let c = set_ok(b"sid=abc123");
+    assert!(same(c.name.as_slice(), b"sid") && same(c.value.as_slice(), b"abc123"));
+    assert!(num_none(c.expires) && num_none(c.max_age) && opt_none(&c.domain) && opt_none(&c.path));
+    assert!(!c.secure && !c.http_only && c.same_site == 0);
+
+    let c = set_ok(b" a b = x=y ; Path=/docs; DOMAIN=.Example.COM; secure; HttpOnly; Max-Age=3600; Expires=Wed, 21 Oct 2015 07:28:00 GMT; SameSite=Lax");
+    assert!(same(c.name.as_slice(), b"a b") && same(c.value.as_slice(), b"x=y"));
+    assert!(opt_is(&c.path, b"/docs") && opt_is(&c.domain, b"example.com"));
+    assert!(c.secure && c.http_only && c.same_site == 2);
+    assert!(num_is(c.max_age, 3600) && num_is(c.expires, 1445412480));
+
+    // The last attribute of a name wins; a Path not starting with '/' means the default.
+    let c = set_ok(b"n=v; Path=/a; Path=b; Domain=one.test; Domain=two.test; SameSite=Strict; SameSite=bogus");
+    assert!(opt_none(&c.path) && opt_is(&c.domain, b"two.test") && c.same_site == 1);
+    // An empty Domain is ignored; an unparsable Expires is ignored.
+    let c = set_ok(b"n=v; Domain=x.test; Domain=; Expires=soon");
+    assert!(opt_is(&c.domain, b"x.test") && num_none(c.expires));
+    // Max-Age: 0 or negative is 0; non-digits are ignored; a huge value is capped.
+    assert!(num_is(set_ok(b"n=v; Max-Age=0").max_age, 0));
+    assert!(num_is(set_ok(b"n=v; Max-Age=-5").max_age, 0));
+    assert!(num_none(set_ok(b"n=v; Max-Age=5s").max_age));
+    assert!(num_none(set_ok(b"n=v; Max-Age=-").max_age));
+    assert!(num_none(set_ok(b"n=v; Max-Age=").max_age));
+    assert!(num_is(set_ok(b"n=v; Max-Age=99999999999999999999999").max_age, 10000000000));
+    assert!(num_is(set_ok(b"n=v; Max-Age=10; Max-Age=x").max_age, 10));
+    // An empty value is a cookie; unknown attributes are ignored.
+    let c = set_ok(b"n=; Foo=bar; ;");
+    assert!(same(c.name.as_slice(), b"n") && same(c.value.as_slice(), b""));
+    // Ignored entirely: no '=', or an empty name.
+    assert!(set_bad(b"novalue"));
+    assert!(set_bad(b"novalue; a=b"));
+    assert!(set_bad(b"=v"));
+    assert!(set_bad(b"  =v; Path=/"));
+    assert!(set_bad(b""));
+}
+
+#[test]
+#[partial]
+fn cookie_lines() {
+    let none: Vec<Header> = Vec::new();
+    assert!(same(cookie_line(none.as_slice()).as_slice(), b""));
+    let mut hs = Vec::new();
+    hs.push(Header { name: b"a".to_vec(), value: b"1".to_vec() });
+    assert!(same(cookie_line(hs.as_slice()).as_slice(), b"a=1"));
+    hs.push(Header { name: b"sid".to_vec(), value: b"".to_vec() });
+    hs.push(Header { name: b"b".to_vec(), value: b"x y".to_vec() });
+    assert!(same(cookie_line(hs.as_slice()).as_slice(), b"a=1; sid=; b=x y"));
 }

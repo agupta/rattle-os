@@ -1,0 +1,311 @@
+-- Cookies (RFC 6265): reading a Set-Cookie header (section 5.2), the dates in it (section 5.1.1),
+-- and writing a Cookie header (section 5.4, step 4).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use foldl
+from Rattle.wire.types use Header, SetCookie, CookieScan, DateScan
+from Rattle.wire.specs.Bytes use all, dec_value, eq_ci, is_digit, lower, span, starts
+from Rattle.wire.specs.Response use header_value
+
+-- ---- Dates (RFC 6265 section 5.1.1)
+--
+-- The date is cut into tokens at delimiters; each token is tried, in this order, as a time
+-- (hh:mm:ss, one or two digits each), a day of the month (one or two digits), a month (its first
+-- three letters, any case) and a year (two to four digits), each only until one is found. Digits
+-- may be followed by anything that is not a digit ("non-digit *OCTET"). This reads the three
+-- HTTP date forms of RFC 9110 section 5.6.7 (IMF-fixdate, RFC 850, asctime).
+
+-- delimiter = %x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E
+abbrev pub is_delim : ℕ → Bool
+is_delim c =
+    eqb c 9 || (leb 32 c && leb c 47) || (leb 59 c && leb c 64) || (leb 91 c && leb c 96)
+    || (leb 123 c && leb c 126)
+
+-- The token starts with lo to hi digits (and then a byte that is not a digit, or its end).
+abbrev pub field_ok : ℕ → ℕ → List ℕ → Bool
+field_ok lo hi t = leb lo (span is_digit t) && leb (span is_digit t) hi
+
+-- The value of the digits at the front of the token (0 if there are more than 15, which
+-- `field_ok` never allows where the value is used).
+abbrev pub field_val : List ℕ → ℕ
+field_val t = cond (ltb 15 (span is_digit t)) 0 (dec_value (take (span is_digit t) t))
+
+-- The digits at the front are followed by ':'.
+abbrev pub colon_next : List ℕ → Bool
+colon_next t = starts [ 58 ] (drop (span is_digit t) t)
+
+-- What follows the digits at the front and the byte after them.
+abbrev pub next_field : List ℕ → List ℕ
+next_field t = cond (ltb (span is_digit t) (length t)) (drop (span is_digit t + 1) t) []
+
+-- time = hms-time ( non-digit *OCTET ); hms-time = time-field ":" time-field ":" time-field;
+-- time-field = 1*2DIGIT
+abbrev pub is_time : List ℕ → Bool
+is_time t =
+    field_ok 1 2 t && colon_next t && field_ok 1 2 (next_field t) && colon_next (next_field t)
+    && field_ok 1 2 (next_field (next_field t))
+
+abbrev pub month_jan : List ℕ
+month_jan = [ 106, 97, 110 ]
+
+abbrev pub month_feb : List ℕ
+month_feb = [ 102, 101, 98 ]
+
+abbrev pub month_mar : List ℕ
+month_mar = [ 109, 97, 114 ]
+
+abbrev pub month_apr : List ℕ
+month_apr = [ 97, 112, 114 ]
+
+abbrev pub month_may : List ℕ
+month_may = [ 109, 97, 121 ]
+
+abbrev pub month_jun : List ℕ
+month_jun = [ 106, 117, 110 ]
+
+abbrev pub month_jul : List ℕ
+month_jul = [ 106, 117, 108 ]
+
+abbrev pub month_aug : List ℕ
+month_aug = [ 97, 117, 103 ]
+
+abbrev pub month_sep : List ℕ
+month_sep = [ 115, 101, 112 ]
+
+abbrev pub month_oct : List ℕ
+month_oct = [ 111, 99, 116 ]
+
+abbrev pub month_nov : List ℕ
+month_nov = [ 110, 111, 118 ]
+
+abbrev pub month_dec : List ℕ
+month_dec = [ 100, 101, 99 ]
+-- The month a three-letter prefix names (ignoring case), 1 to 12, or 0.
+abbrev pub month_num : List ℕ → ℕ
+month_num p =
+    cond (eq_ci p month_jan) 1 (cond (eq_ci p month_feb) 2 (cond (eq_ci p month_mar) 3
+    (cond (eq_ci p month_apr) 4 (cond (eq_ci p month_may) 5 (cond (eq_ci p month_jun) 6
+    (cond (eq_ci p month_jul) 7 (cond (eq_ci p month_aug) 8 (cond (eq_ci p month_sep) 9
+    (cond (eq_ci p month_oct) 10 (cond (eq_ci p month_nov) 11 (cond (eq_ci p month_dec) 12 0)))))))))))
+
+-- month = ( "jan" / "feb" / ... / "dec" ) *OCTET
+abbrev pub month_of : List ℕ → ℕ
+month_of t = cond (ltb (length t) 3) 0 (month_num (take 3 t))
+
+-- One token, tried as the RFC's step 2 says.
+abbrev pub date_token : DateScan → List ℕ → DateScan
+date_token s t =
+    cond (not s.has_time && is_time t)
+        (record s { has_time = true; hour = field_val t; minute = field_val (next_field t);
+                    second = field_val (next_field (next_field t)) })
+    (cond (not s.has_day && field_ok 1 2 t) (record s { has_day = true; day = field_val t })
+    (cond (not s.has_month && not (eqb (month_of t) 0)) (record s { has_month = true; month = month_of t })
+    (cond (not s.has_year && field_ok 2 4 t) (record s { has_year = true; year = field_val t })
+    s)))
+
+-- The token read so far ends (at a delimiter, or at the end of the date). An empty token
+-- matches nothing.
+abbrev pub date_token_end : DateScan → DateScan
+date_token_end s = date_token (record s { tok = [] }) s.tok
+
+abbrev pub date_step : DateScan → ℕ → DateScan
+date_step s c = cond (is_delim c) (date_token_end s) (record s { tok = s.tok ++ [ c ] })
+
+abbrev pub date_start : DateScan
+date_start = record {
+  tok = []; has_time = false; hour = 0; minute = 0; second = 0; has_day = false; day = 0;
+  has_month = false; month = 0; has_year = false; year = 0;
+}
+
+-- Step 3 and 4: a two-digit year 70 to 99 is 19xx, 0 to 69 is 20xx.
+abbrev pub full_year : ℕ → ℕ
+full_year y = cond (leb 70 y && leb y 99) (y + 1900) (cond (leb y 69) (y + 2000) y)
+
+abbrev pub leap : ℕ → Bool
+leap y = (eqb (y % 4) 0 && not (eqb (y % 100) 0)) || eqb (y % 400) 0
+
+-- The days of month m of year y (Gregorian).
+abbrev pub month_days : ℕ → ℕ → ℕ
+month_days y m = cond (eqb m 2) (cond (leap y) 29 28) (cond (eqb m 4 || eqb m 6 || eqb m 9 || eqb m 11) 30 31)
+
+-- Step 5 and 6: day 1 to 31 and within its month (the date exists), year at least 1601, hour at
+-- most 23, minute and second at most 59. The year is at most 9999 and the month 1 to 12, which
+-- four digits and `month_of` always give.
+abbrev pub date_fits : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool
+date_fits h mi s d m y =
+    leb 1601 y && leb y 9999 && leb 1 m && leb m 12 && leb h 23 && leb mi 59 && leb s 59 && leb 1 d
+    && leb d 31 && leb d (month_days y m)
+
+-- Days from 1970-01-01 to the date (H. Hinnant's days_from_civil, with years starting in
+-- March), 0 for a date before 1970.
+abbrev pub era_days : ℕ → ℕ → ℕ → ℕ
+era_days y m d =
+    y / 400 * 146097 + (y % 400 * 365 + y % 400 / 4 - y % 400 / 100) + (153 * ((m + 9) % 12) + 2) / 5
+    + d - 1 - 719468
+
+abbrev pub civil_days : ℕ → ℕ → ℕ → ℕ
+civil_days y m d = era_days (cond (leb m 2) (y - 1) y) m d
+
+-- Seconds from 1970-01-01T00:00:00Z (UTC) to the date and time.
+abbrev pub civil_seconds : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+civil_seconds y m d h mi s = civil_days y m d * 86400 + h * 3600 + mi * 60 + s
+
+abbrev pub date_value : DateScan → Option ℕ
+date_value s =
+    cond (s.has_time && s.has_day && s.has_month && s.has_year
+          && date_fits s.hour s.minute s.second s.day s.month (full_year s.year))
+        (Some (civil_seconds (full_year s.year) s.month s.day s.hour s.minute s.second))
+        None
+
+-- The date a cookie-date string names, as seconds since 1970 (UTC), or None.
+abbrev pub cookie_date : List ℕ → Option ℕ
+cookie_date v = date_value (date_token_end (foldl date_step date_start v))
+
+-- ---- Set-Cookie (RFC 6265 section 5.2)
+--
+-- The header value is read one byte at a time. It is cut at ';' into segments; the first is the
+-- name-value pair, the others are cookie-avs. A segment is cut at its first '=' into a name and a
+-- value (a segment without '=' is all name). Name and value are trimmed of white space (SP and
+-- HTAB) at both ends.
+
+-- "expires"
+abbrev pub ck_expires_word : List ℕ
+ck_expires_word = [ 101, 120, 112, 105, 114, 101, 115 ]
+
+-- "max-age"
+abbrev pub ck_max_age_word : List ℕ
+ck_max_age_word = [ 109, 97, 120, 45, 97, 103, 101 ]
+
+-- "domain"
+abbrev pub ck_domain_word : List ℕ
+ck_domain_word = [ 100, 111, 109, 97, 105, 110 ]
+
+-- "path"
+abbrev pub ck_path_word : List ℕ
+ck_path_word = [ 112, 97, 116, 104 ]
+
+-- "secure"
+abbrev pub ck_secure_word : List ℕ
+ck_secure_word = [ 115, 101, 99, 117, 114, 101 ]
+
+-- "httponly"
+abbrev pub ck_httponly_word : List ℕ
+ck_httponly_word = [ 104, 116, 116, 112, 111, 110, 108, 121 ]
+
+-- "samesite"
+abbrev pub ck_samesite_word : List ℕ
+ck_samesite_word = [ 115, 97, 109, 101, 115, 105, 116, 101 ]
+
+-- "strict"
+abbrev pub ck_strict_word : List ℕ
+ck_strict_word = [ 115, 116, 114, 105, 99, 116 ]
+
+-- "lax"
+abbrev pub ck_lax_word : List ℕ
+ck_lax_word = [ 108, 97, 120 ]
+
+-- "none"
+abbrev pub ck_none_word : List ℕ
+ck_none_word = [ 110, 111, 110, 101 ]
+-- Max-Age values are capped at 10^10 seconds (about 317 years).
+abbrev pub MAX_AGE_CAP : ℕ
+MAX_AGE_CAP = 10000000000
+
+abbrev pub sat_step : ℕ → ℕ → ℕ
+sat_step a c = cond (ltb MAX_AGE_CAP (a * 10 + (c - 48))) MAX_AGE_CAP (a * 10 + (c - 48))
+
+-- The value of a list of digits, capped at MAX_AGE_CAP.
+abbrev pub sat_value : List ℕ → ℕ
+sat_value v = foldl sat_step 0 v
+
+abbrev pub lower_all : List ℕ → List ℕ
+lower_all [] = []
+lower_all (c ∷ r) = lower c ∷ lower_all r
+
+-- Nothing read yet: no attribute, not Secure, not HttpOnly, SameSite not given (0).
+abbrev pub cookie_blank : SetCookie
+cookie_blank = record {
+  name = []; value = []; expires = None; max_age = None; domain = None; path = None; secure = false;
+  http_only = false; same_site = 0;
+}
+
+-- 5.2.1 Expires: a date that does not parse is ignored.
+abbrev pub with_expires : SetCookie → Option ℕ → SetCookie
+with_expires got None = got
+with_expires got (Some t) = record got { expires = Some t }
+
+-- 5.2.2 Max-Age: digits, or '-' and digits; anything else is ignored. A value of 0 or less is
+-- recorded as 0 ("the earliest representable date and time").
+abbrev pub with_max_age : SetCookie → List ℕ → SetCookie
+with_max_age got v =
+    cond (ltb 0 (length v) && all is_digit v) (record got { max_age = Some (sat_value v) })
+    (cond (starts [ 45 ] v && ltb 1 (length v) && all is_digit (drop 1 v)) (record got { max_age = Some 0 })
+    got)
+
+-- 5.2.3 Domain: an empty value is ignored; a leading '.' is dropped; the rest in lower case.
+abbrev pub with_domain : SetCookie → List ℕ → SetCookie
+with_domain got v =
+    cond (eqb (length v) 0) got (record got { domain = Some (lower_all (cond (starts [ 46 ] v) (drop 1 v) v)) })
+
+-- SameSite (RFC 6265bis): recorded only: 1 Strict, 2 Lax, 3 None (any case); others ignored.
+abbrev pub same_site_of : List ℕ → ℕ → ℕ
+same_site_of v old =
+    cond (eq_ci v ck_strict_word) 1 (cond (eq_ci v ck_lax_word) 2 (cond (eq_ci v ck_none_word) 3 old))
+
+-- One cookie-av (name and value trimmed). Names are compared ignoring case. A later attribute
+-- replaces an earlier one of the same name (section 5.3 uses the last). 5.2.4 Path: a value
+-- that does not start with '/' means the default path (None).
+abbrev pub cookie_av : SetCookie → List ℕ → List ℕ → SetCookie
+cookie_av got n v =
+    cond (eq_ci n ck_expires_word) (with_expires got (cookie_date v))
+    (cond (eq_ci n ck_max_age_word) (with_max_age got v)
+    (cond (eq_ci n ck_domain_word) (with_domain got v)
+    (cond (eq_ci n ck_path_word) (record got { path = cond (starts [ 47 ] v) (Some v) None })
+    (cond (eq_ci n ck_secure_word) (record got { secure = true })
+    (cond (eq_ci n ck_httponly_word) (record got { http_only = true })
+    (cond (eq_ci n ck_samesite_word) (record got { same_site = same_site_of v got.same_site })
+    got))))))
+
+-- The scan: `first` while in the name-value pair; `eq` once the segment's '=' is read; `name`
+-- and `value` the segment's two parts so far; `ok` whether the pair had '=' and a name; `got`
+-- what was read.
+abbrev pub cookie_start : CookieScan
+cookie_start = record { first = true; eq = false; ok = false; name = []; value = []; got = cookie_blank }
+
+-- A segment ends. The pair (5.2 steps 2 to 5): ok only with '=' and a non-empty name.
+abbrev pub cookie_segment : CookieScan → CookieScan
+cookie_segment s =
+    cond s.first
+        (record s { first = false; eq = false; name = []; value = [];
+                    ok = s.eq && ltb 0 (length (header_value s.name));
+                    got = record s.got { name = header_value s.name; value = header_value s.value } })
+        (record s { first = false; eq = false; name = []; value = [];
+                    got = cookie_av s.got (header_value s.name) (header_value s.value) })
+
+abbrev pub cookie_step : CookieScan → ℕ → CookieScan
+cookie_step s c =
+    cond (eqb c 59) (cookie_segment s)
+    (cond s.eq (record s { value = s.value ++ [ c ] })
+    (cond (eqb c 61) (record s { eq = true }) (record s { name = s.name ++ [ c ] })))
+
+abbrev pub cookie_result : CookieScan → Option SetCookie
+cookie_result s = cond s.ok (Some s.got) None
+
+-- The cookie a Set-Cookie header value sets, or None when the RFC says to ignore it.
+abbrev pub parse_set_cookie : List ℕ → Option SetCookie
+parse_set_cookie v = cookie_result (cookie_segment (foldl cookie_step cookie_start v))
+
+-- ---- The Cookie header (section 5.4 step 4)
+--
+-- The pairs `name=value`, in order, separated by "; ".
+abbrev pub cookie_join : List ℕ × Bool → Header → List ℕ × Bool
+cookie_join s h = (s.0 ++ (cond s.1 [] [ 59, 32 ] ++ (h.name ++ (61 ∷ h.value))), false)
+
+abbrev pub cookie_line : List Header → List ℕ
+cookie_line hs = (foldl cookie_join ([], true) hs).0

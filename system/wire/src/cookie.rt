@@ -1,0 +1,438 @@
+//! Cookies (RFC 6265, wave 18): Set-Cookie headers (section 5.2), their dates (section 5.1.1)
+//! and the Cookie header's bytes (section 5.4). Each function is proved equal to its namesake in
+//! `specs/Cookie.antt`.
+
+use crate::bytes::{all, copy, dec_value, eq_ci, lower, span, starts, DIGIT, OWS};
+use crate::response::rtrim_len;
+use crate::{CookieScan, DateScan, Header, SetCookie};
+use std::mem;
+
+/// The largest Max-Age kept, in seconds.
+pub const MAX_AGE_CAP: u64 = 10000000000;
+
+// ---- Dates
+
+fn is_delim(c: u8) -> bool
+    ensures { result ≡ specs.is_delim c }
+{
+    c == 9 || (c >= 32 && c <= 47) || (c >= 59 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+}
+
+fn field_ok(t: &[u8], lo: usize, hi: usize) -> bool
+    ensures { result ≡ specs.field_ok lo hi t.now }
+{
+    let n = span(t, DIGIT);
+    n >= lo && n <= hi
+}
+
+fn field_val(t: &[u8]) -> u64
+    ensures { result ≡ specs.field_val t.now }
+{
+    let n = span(t, DIGIT);
+    if n > 15 {
+        return 0;
+    }
+    dec_value(&t[..n])
+}
+
+fn colon_next(t: &[u8]) -> bool
+    ensures { result ≡ specs.colon_next t.now }
+{
+    let n = span(t, DIGIT);
+    starts(&t[n..], b":")
+}
+
+fn next_field(t: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.next_field t.now }
+{
+    let n = span(t, DIGIT);
+    if n < t.len() {
+        return &t[n + 1..];
+    }
+    &t[..0]
+}
+
+fn is_time(t: &[u8]) -> bool
+    ensures { result ≡ specs.is_time t.now }
+{
+    field_ok(t, 1, 2) && colon_next(t) && field_ok(next_field(t), 1, 2) && colon_next(next_field(t))
+        && field_ok(next_field(next_field(t)), 1, 2)
+}
+
+fn month_num(p: &[u8]) -> u64
+    ensures { result ≡ specs.month_num p.now }
+{
+    if eq_ci(p, b"jan") { return 1; }
+    if eq_ci(p, b"feb") { return 2; }
+    if eq_ci(p, b"mar") { return 3; }
+    if eq_ci(p, b"apr") { return 4; }
+    if eq_ci(p, b"may") { return 5; }
+    if eq_ci(p, b"jun") { return 6; }
+    if eq_ci(p, b"jul") { return 7; }
+    if eq_ci(p, b"aug") { return 8; }
+    if eq_ci(p, b"sep") { return 9; }
+    if eq_ci(p, b"oct") { return 10; }
+    if eq_ci(p, b"nov") { return 11; }
+    if eq_ci(p, b"dec") { return 12; }
+    0
+}
+
+fn month_of(t: &[u8]) -> u64
+    ensures { result ≡ specs.month_of t.now }
+{
+    if t.len() < 3 {
+        return 0;
+    }
+    month_num(&t[..3])
+}
+
+fn full_year(y: u64) -> u64
+    ensures { result ≡ specs.full_year y }
+{
+    if y >= 70 && y <= 99 {
+        return y + 1900;
+    }
+    if y <= 69 {
+        return y + 2000;
+    }
+    y
+}
+
+fn leap(y: u64) -> bool
+    ensures { result ≡ specs.leap y }
+{
+    (y % 4 == 0 && !(y % 100 == 0)) || y % 400 == 0
+}
+
+fn month_days(y: u64, m: u64) -> u64
+    ensures { result ≡ specs.month_days y m }
+{
+    if m == 2 {
+        if leap(y) { return 29; }
+        return 28;
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30;
+    }
+    31
+}
+
+fn date_fits(h: u64, mi: u64, s: u64, d: u64, m: u64, y: u64) -> bool
+    ensures { result ≡ specs.date_fits h mi s d m y }
+{
+    y >= 1601 && y <= 9999 && m >= 1 && m <= 12 && h <= 23 && mi <= 59 && s <= 59 && d >= 1 && d <= 31
+        && d <= month_days(y, m)
+}
+
+/// Seconds from 1970-01-01T00:00:00Z to the given date and time (UTC); 0 before 1970.
+pub fn civil_seconds(y: u64, m: u64, d: u64, h: u64, mi: u64, s: u64) -> u64
+    requires year { y ≤ 9999 }
+    requires month { m ≤ 12 }
+    requires day { d ≤ 31 }
+    requires hour { h ≤ 23 }
+    requires minute { mi ≤ 59 }
+    requires second { s ≤ 59 }
+    ensures { result ≡ specs.civil_seconds y m d h mi s }
+{
+    let yy = if m <= 2 { if y == 0 { 0 } else { y - 1 } } else { y };
+    let era = yy / 400;
+    let yoe = yy % 400;
+    let total = era * 146097 + (yoe * 365 + yoe / 4 - yoe / 100) + (153 * ((m + 9) % 12) + 2) / 5 + d;
+    let days = if total < 719469 { 0 } else { total - 1 - 719468 };
+    days * 86400 + h * 3600 + mi * 60 + s
+}
+
+impl DateScan {
+    fn new() -> DateScan
+        ensures { result ≡ specs.date_start }
+    {
+        DateScan {
+            tok: Vec::new(),
+            has_time: false,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            has_day: false,
+            day: 0,
+            has_month: false,
+            month: 0,
+            has_year: false,
+            year: 0,
+        }
+    }
+
+    fn token_end(&mut self)
+        ensures { self.new ≡ specs.date_token_end self.old }
+    {
+        let tv = mem::replace(&mut self.tok, Vec::new());
+        let t = tv.as_slice();
+        if !self.has_time && is_time(t) {
+            self.has_time = true;
+            self.hour = field_val(t);
+            self.minute = field_val(next_field(t));
+            self.second = field_val(next_field(next_field(t)));
+            return;
+        }
+        if !self.has_day && field_ok(t, 1, 2) {
+            self.has_day = true;
+            self.day = field_val(t);
+            return;
+        }
+        let m = month_of(t);
+        if !self.has_month && !(m == 0) {
+            self.has_month = true;
+            self.month = m;
+            return;
+        }
+        if !self.has_year && field_ok(t, 2, 4) {
+            self.has_year = true;
+            self.year = field_val(t);
+        }
+    }
+
+    fn step(&mut self, c: u8)
+        ensures { self.new ≡ specs.date_step self.old c }
+    {
+        if is_delim(c) {
+            self.token_end();
+        } else {
+            self.tok.push(c);
+        }
+    }
+
+    fn value(&self) -> Option<u64>
+        ensures { result ≡ specs.date_value self.now }
+    {
+        if !(self.has_time && self.has_day && self.has_month && self.has_year) {
+            return None;
+        }
+        let y = full_year(self.year);
+        if !date_fits(self.hour, self.minute, self.second, self.day, self.month, y) {
+            return None;
+        }
+        Some(civil_seconds(y, self.month, self.day, self.hour, self.minute, self.second))
+    }
+}
+
+/// The date a cookie-date names (RFC 6265 section 5.1.1), in seconds since 1970 (UTC), or None.
+/// Reads the three HTTP date forms (IMF-fixdate, RFC 850, asctime).
+pub fn cookie_date(v: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.cookie_date v.now }
+{
+    let mut s = DateScan::new();
+    for &c in v {
+        s.step(c);
+    }
+    s.token_end();
+    s.value()
+}
+
+// ---- Set-Cookie
+
+/// The bytes without white space (SP, HTAB) at either end (`specs.header_value`).
+fn trim(v: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.header_value v.now }
+{
+    let lead = span(v, OWS);
+    let w = &v[lead..];
+    let k = rtrim_len(w);
+    &w[..k]
+}
+
+fn sat_step(a: u64, c: u8) -> u64
+    requires { a ≤ specs.MAX_AGE_CAP }
+    ensures value { result ≡ specs.sat_step a c }
+    ensures small { result ≤ specs.MAX_AGE_CAP }
+{
+    let d: u64 = if c >= 48 { (c - 48) as u64 } else { 0 };
+    let x = a * 10 + d;
+    if x > MAX_AGE_CAP { MAX_AGE_CAP } else { x }
+}
+
+fn sat_value(v: &[u8]) -> u64
+    ensures { result ≡ specs.sat_value v.now }
+{
+    let mut a: u64 = 0;
+    for &c in v {
+        a = sat_step(a, c);
+    }
+    a
+}
+
+pub fn lower_all(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.lower_all v.now }
+{
+    let mut out = Vec::new();
+    for &c in v {
+        out.push(lower(c));
+    }
+    out
+}
+
+fn with_max_age(got: &mut SetCookie, v: &[u8])
+    ensures { got.new ≡ specs.with_max_age got.old v.now }
+{
+    if v.len() > 0 && all(v, DIGIT) {
+        got.max_age = Some(sat_value(v));
+        return;
+    }
+    if starts(v, b"-") && v.len() > 1 && all(&v[1..], DIGIT) {
+        got.max_age = Some(0);
+    }
+}
+
+fn with_domain(got: &mut SetCookie, v: &[u8])
+    ensures { got.new ≡ specs.with_domain got.old v.now }
+{
+    if v.len() == 0 {
+        return;
+    }
+    if starts(v, b".") {
+        got.domain = Some(lower_all(&v[1..]));
+    } else {
+        got.domain = Some(lower_all(v));
+    }
+}
+
+fn same_site_of(v: &[u8], old: u8) -> u8
+    ensures { result ≡ specs.same_site_of v.now old }
+{
+    if eq_ci(v, b"strict") { return 1; }
+    if eq_ci(v, b"lax") { return 2; }
+    if eq_ci(v, b"none") { return 3; }
+    old
+}
+
+fn cookie_av(got: &mut SetCookie, n: &[u8], v: &[u8])
+    ensures { got.new ≡ specs.cookie_av got.old n.now v.now }
+{
+    if eq_ci(n, b"expires") {
+        match cookie_date(v) {
+            None => {}
+            Some(t) => got.expires = Some(t),
+        }
+        return;
+    }
+    if eq_ci(n, b"max-age") {
+        with_max_age(got, v);
+        return;
+    }
+    if eq_ci(n, b"domain") {
+        with_domain(got, v);
+        return;
+    }
+    if eq_ci(n, b"path") {
+        if starts(v, b"/") {
+            got.path = Some(copy(v));
+        } else {
+            got.path = None;
+        }
+        return;
+    }
+    if eq_ci(n, b"secure") {
+        got.secure = true;
+        return;
+    }
+    if eq_ci(n, b"httponly") {
+        got.http_only = true;
+        return;
+    }
+    if eq_ci(n, b"samesite") {
+        got.same_site = same_site_of(v, got.same_site);
+    }
+}
+
+impl CookieScan {
+    fn new() -> CookieScan
+        ensures { result ≡ specs.cookie_start }
+    {
+        CookieScan {
+            first: true,
+            eq: false,
+            ok: false,
+            name: Vec::new(),
+            value: Vec::new(),
+            got: SetCookie {
+                name: Vec::new(),
+                value: Vec::new(),
+                expires: None,
+                max_age: None,
+                domain: None,
+                path: None,
+                secure: false,
+                http_only: false,
+                same_site: 0,
+            },
+        }
+    }
+
+    fn segment(&mut self)
+        ensures { self.new ≡ specs.cookie_segment self.old }
+    {
+        let name = mem::replace(&mut self.name, Vec::new());
+        let value = mem::replace(&mut self.value, Vec::new());
+        let n = trim(name.as_slice());
+        let v = trim(value.as_slice());
+        if self.first {
+            self.ok = self.eq && n.len() > 0;
+            self.got.name = copy(n);
+            self.got.value = copy(v);
+        } else {
+            cookie_av(&mut self.got, n, v);
+        }
+        self.first = false;
+        self.eq = false;
+    }
+
+    fn step(&mut self, c: u8)
+        ensures { self.new ≡ specs.cookie_step self.old c }
+    {
+        if c == 59 {
+            self.segment();
+        } else if self.eq {
+            self.value.push(c);
+        } else if c == 61 {
+            self.eq = true;
+        } else {
+            self.name.push(c);
+        }
+    }
+}
+
+/// The cookie a Set-Cookie header value sets (RFC 6265 section 5.2), or None when the RFC says
+/// to ignore the header (no '=' in the name-value pair, or an empty name).
+pub fn parse_set_cookie(v: &[u8]) -> Option<SetCookie>
+    ensures { result ≡ specs.parse_set_cookie v.now }
+{
+    let mut s = CookieScan::new();
+    for &c in v {
+        s.step(c);
+    }
+    s.segment();
+    let CookieScan { first: _, eq: _, ok, name: _, value: _, got } = s;
+    if ok {
+        return Some(got);
+    }
+    None
+}
+
+// ---- The Cookie header
+
+/// The value of a Cookie header for these pairs (`name` and `value` of each): `name=value`, in
+/// order, separated by "; " (RFC 6265 section 5.4 step 4).
+pub fn cookie_line(pairs: &[Header]) -> Vec<u8>
+    ensures { result ≡ specs.cookie_line pairs.now }
+{
+    let mut out = Vec::new();
+    let mut first = true;
+    for h in pairs {
+        if !first {
+            out.extend_from_bytes(b"; ");
+        }
+        out.extend_from_bytes(h.name.as_slice());
+        out.push(61);
+        out.extend_from_bytes(h.value.as_slice());
+        first = false;
+    }
+    out
+}

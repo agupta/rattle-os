@@ -235,6 +235,39 @@ proved for every fetch and every event by a lemma in `lemmas/Machine.antt`. Most
   (rather than being followed as a GET) is the machine spec (`may_follow`, `refusal`, proved equal
   to the code) and a unit test, not a property in `Props`.
 
+### Cookies (wave 18)
+
+A `Fetch` holds a cookie jar (`jar`, `system/jar`) and a clock (`clock`, seconds since 1970).
+`Fetch::new` gives an empty jar and clock 0; `Secure::with_cookies(jar, clock)` sets both;
+`Secure::jar()` copies the jar back out.
+
+- **The request** (`specs/Machine.antt`): `request f` appends `cookie_part f`, a `Cookie` header
+  whose value is `jar`'s `cookie_header f.jar f.host f.path (is_https f.transport) f.clock`, or
+  nothing if that is empty. It goes after `Accept-Encoding` for a GET and after `Content-Length`
+  for a POST. So every request carries it: the first one, each redirect's, and a form's POST.
+- **The response**: `conclude_with` puts the response's Set-Cookie headers into the jar
+  (`jar_after f hs = jar_take f.jar f.host f.path f.clock hs`) before anything else. On a redirect,
+  the next request (to the `Location`) is written from the updated jar.
+- **Restated: `InputOk` (`Write`) through `sent_request`**. `sent_request f` now writes
+  `sent_headers ++ sent_cookies f` (GET) and `post_sent_headers n ++ sent_cookies f` (POST).
+  `sent_cookies f` is `Cookie: v` with v = `sent_cookie_value f`, or nothing if v is empty.
+  By `jar`'s theorems (a)–(c), v is exactly the serialisation of the jar's cookies that may go
+  with that request, longer paths first.
+- **Lemmas for the old statements**:
+  - `sent-no-cookies`: `sent_cookie_value f ≡ [] → sent_request f ≡ sent_request_plain f`, where
+    `sent_request_plain` is the wave-17 definition, word for word.
+  - `empty-no-cookies`: an empty jar has no cookie to send.
+  - `sent-get` (restated): now has the premise `sent_cookie_value f ≡ []`.
+  - So the old theorem holds for every fetch made by `new` or `new_post`.
+- `cookie_part` and `jar_after` are `unfoldable`, opened by `cookie-part-is` and `jar-after-is`
+  (both in the `default_tactic`), as `request` is.
+- **Mutation**: the request's Cookie header was taken with https always true, in the machine
+  spec and the code (not in `Props`). The build fails at `request-sent`: the request is not
+  `sent_request`.
+- **Not a theorem**: that responses update the jar is the machine spec, proved `≡` the code. No
+  `Props` property mentions the jar after a response, so dropping the update from spec and code
+  together would build.
+
 ### Content codings (wave 12)
 
 - **The machine** (`specs/Machine.antt`): a response the fetch ends with goes through `done`,
@@ -460,6 +493,11 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   as `a^(p-2)`) under TCG. RSA verification (e = 65537) is cheap: 2048-bit keys keep the suite
   short; 4096-bit keys work and add about a second per chain. The suite uses 2048.
 
+- **Cookies across a redirect** (wave 18, `cookies_across_redirects`): a POST answered by a 303
+  with three Set-Cookie headers (plain, Secure, another domain) keeps two. The redirect's GET
+  carries `Cookie: sid=abc`. A POST made with a copy of that jar carries it after
+  `Content-Length`; another host gets none. On the nucleus: `tests/cookies.py` (see nav).
+
 ## What is not established
 
 **What is assumed about the network.**
@@ -581,6 +619,10 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   stated, since `Secure`'s inputs to the stack are not described for TLS connections. Its
   control logic is not proved either. Each fetch runs on a fresh `Stack` (seeded so that ports
   differ), because a stack has 8 slots and closed connections stay in TIME-WAIT.
+
+- **Cookies** (wave 18): the jar is in memory only and lives as long as the caller keeps it (nav:
+  one browser session). The clock is whatever the caller gives (nav: the session's `now`
+  converted). A fetch's jar is not shared with others running at the same time.
 
 ## Mutation checks
 

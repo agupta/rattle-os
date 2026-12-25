@@ -1,0 +1,569 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! A cookie jar (RFC 6265 sections 5.3 and 5.4), in memory: the cookies a browser session was
+//! given, and the Cookie header for each request. Pure: no I/O. Each function is proved equal to
+//! its namesake in `specs/Cookies.antt`; the jar's guarantees are in `specs/Props.antt`.
+
+use wire::bytes::{copy, eq_ci, starts};
+use wire::cookie::{cookie_line, lower_all, parse_set_cookie};
+use wire::{Header, SetCookie};
+
+ghost { from Rattle.jar.specs.Props use Each, Mem, SendOk, Allowed, Sorted };
+ghost { from Rattle.jar.types use Cookie as CookieT };
+
+#[cfg(test)]
+mod tests;
+
+/// A stored cookie (section 5.3). `domain` is the request host for a host-only cookie, else the
+/// Domain attribute (lower case); `expiry` is in seconds since 1970 (UTC), None for a session
+/// cookie.
+#[derive(Drop)]
+pub struct Cookie {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+    pub domain: Vec<u8>,
+    pub path: Vec<u8>,
+    pub host_only: bool,
+    pub secure: bool,
+    pub http_only: bool,
+    pub expiry: Option<u64>,
+}
+
+/// The cookies, oldest first.
+#[derive(Drop)]
+pub struct Jar {
+    pub cookies: Vec<Cookie>,
+}
+
+/// Whether the two byte strings are equal.
+pub fn same(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.bytes_eq a.now b.now }
+{
+    a.len() == b.len() && starts(b, a)
+}
+
+fn ip_chars(s: &[u8]) -> bool
+    ensures { result ≡ specs.ip_chars s.now }
+{
+    for &c in s {
+        if !((c >= 48 && c <= 57) || c == 46) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_dot(s: &[u8]) -> bool
+    ensures { result ≡ specs.has_dot s.now }
+{
+    for &c in s {
+        if c == 46 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether host `s` domain-matches `d` (section 5.1.3).
+pub fn domain_match(s: &[u8], d: &[u8]) -> bool
+    ensures { result ≡ specs.domain_match s.now d.now }
+{
+    if same(s, d) {
+        return true;
+    }
+    if !(d.len() < s.len()) {
+        return false;
+    }
+    let k = s.len() - d.len();
+    same(&s[k..], d) && s[k - 1] == 46 && !ip_chars(s)
+}
+
+fn public_suffix(d: &[u8]) -> bool
+    ensures { result ≡ specs.public_suffix d.now }
+{
+    same(d, b"co.uk") || same(d, b"org.uk") || same(d, b"ac.uk") || same(d, b"gov.uk") || same(d, b"com.au")
+        || same(d, b"net.au") || same(d, b"org.au") || same(d, b"co.jp") || same(d, b"co.nz")
+        || same(d, b"com.br") || same(d, b"com.cn") || same(d, b"co.in")
+}
+
+/// Whether a Domain attribute may name `d`: two labels or more, not a listed public suffix.
+pub fn settable(d: &[u8]) -> bool
+    ensures { result ≡ specs.settable d.now }
+{
+    has_dot(d) && !public_suffix(d)
+}
+
+fn qlen(p: &[u8]) -> usize
+    ensures value { result ≡ specs.qlen p.now }
+    ensures within { result ≤ length p.now }
+{
+    let mut i: usize = 0;
+    for &c in p {
+        if c == 63 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn path_part(p: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.path_part p.now }
+{
+    &p[..qlen(p)]
+}
+
+fn last_slash(p: &[u8]) -> usize
+    ensures value { result ≡ specs.last_slash p.now }
+    ensures within { result ≤ length p.now }
+{
+    let mut i: usize = 0;
+    let mut last: usize = 0;
+    for &c in p {
+        if c == 47 {
+            last = i;
+        }
+        i += 1;
+    }
+    last
+}
+
+/// The default-path of a request path (section 5.1.4).
+pub fn default_path(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.default_path p.now }
+{
+    let q = path_part(p);
+    let k = last_slash(q);
+    if starts(q, b"/") && k > 0 {
+        return copy(&q[..k]);
+    }
+    copy(b"/")
+}
+
+/// Whether request path `r` path-matches cookie path `c` (section 5.1.4).
+pub fn path_match(r: &[u8], c: &[u8]) -> bool
+    ensures { result ≡ specs.path_match r.now c.now }
+{
+    if same(r, c) {
+        return true;
+    }
+    if !starts(r, c) {
+        return false;
+    }
+    (c.len() > 0 && c[c.len() - 1] == 47) || (c.len() < r.len() && r[c.len()] == 47)
+}
+
+fn sat_add(now: u64, d: u64) -> u64
+    ensures { result ≡ specs.sat_add now d }
+{
+    if d >= 18446744073709551615 - now {
+        return 18446744073709551615;
+    }
+    now + d
+}
+
+fn expiry_of(sc: &SetCookie, now: u64) -> Option<u64>
+    ensures { result ≡ specs.expiry_of sc.now now }
+{
+    match sc.max_age {
+        Some(d) => {
+            if d == 0 {
+                return Some(0);
+            }
+            Some(sat_add(now, d))
+        }
+        None => sc.expires,
+    }
+}
+
+/// Whether the cookie has expired at `now`.
+pub fn expired(c: &Cookie, now: u64) -> bool
+    ensures { result ≡ specs.expired now c.now }
+{
+    match c.expiry {
+        None => false,
+        Some(t) => t <= now,
+    }
+}
+
+fn path_from(p: &[u8], q: &Option<Vec<u8>>) -> Vec<u8>
+    ensures { result ≡ specs.path_from p.now q.now }
+{
+    match q {
+        None => default_path(p),
+        Some(v) => copy(v.as_slice()),
+    }
+}
+
+fn cookie_of(sc: &SetCookie, host_only: bool, dom: &[u8], p: &[u8], now: u64) -> Cookie
+    ensures { result ≡ specs.cookie_of sc.now host_only dom.now p.now now }
+{
+    Cookie {
+        name: copy(sc.name.as_slice()),
+        value: copy(sc.value.as_slice()),
+        domain: copy(dom),
+        path: path_from(p, &sc.path),
+        host_only,
+        secure: sc.secure,
+        http_only: sc.http_only,
+        expiry: expiry_of(sc, now),
+    }
+}
+
+fn made_at(sc: &SetCookie, h: &[u8], p: &[u8], now: u64, d: &[u8]) -> Option<Cookie>
+    ensures { result ≡ specs.made_at sc.now h.now p.now now d.now }
+{
+    if d.len() == 0 {
+        return Some(cookie_of(sc, true, h, p, now));
+    }
+    if !settable(d) {
+        if same(d, h) {
+            return Some(cookie_of(sc, true, h, p, now));
+        }
+        return None;
+    }
+    if domain_match(h, d) {
+        return Some(cookie_of(sc, false, d, p, now));
+    }
+    None
+}
+
+fn made(sc: &SetCookie, h: &[u8], p: &[u8], now: u64) -> Option<Cookie>
+    ensures { result ≡ specs.made sc.now h.now p.now now }
+{
+    if sc.name.len() > 4096 || sc.value.len() > 4096 - sc.name.len() {
+        return None;
+    }
+    match &sc.domain {
+        None => Some(cookie_of(sc, true, h, p, now)),
+        Some(d) => made_at(sc, h, p, now, d.as_slice()),
+    }
+}
+
+/// A copy of the cookie.
+pub fn copy_cookie(c: &Cookie) -> Cookie
+    ensures { result ≡ c.now }
+{
+    Cookie {
+        name: copy(c.name.as_slice()),
+        value: copy(c.value.as_slice()),
+        domain: copy(c.domain.as_slice()),
+        path: copy(c.path.as_slice()),
+        host_only: c.host_only,
+        secure: c.secure,
+        http_only: c.http_only,
+        expiry: c.expiry,
+    }
+}
+
+fn same_key(a: &Cookie, b: &Cookie) -> bool
+    ensures { result ≡ specs.same_key a.now b.now }
+{
+    same(a.name.as_slice(), b.name.as_slice()) && same(a.domain.as_slice(), b.domain.as_slice())
+        && same(a.path.as_slice(), b.path.as_slice())
+}
+
+fn has_key(l: &[Cookie], c: &Cookie) -> bool
+    ensures { result ≡ specs.has_key l.now c.now }
+{
+    for x in l {
+        if same_key(x, c) {
+            return true;
+        }
+    }
+    false
+}
+
+fn swap_in(l: &[Cookie], c: &Cookie) -> Vec<Cookie>
+    ensures { result ≡ specs.swap_in l.now c.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        if same_key(x, c) {
+            out.push(copy_cookie(c));
+        } else {
+            out.push(copy_cookie(x));
+        }
+    }
+    out
+}
+
+fn drop_key(l: &[Cookie], c: &Cookie) -> Vec<Cookie>
+    ensures { result ≡ specs.drop_key l.now c.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        if !same_key(x, c) {
+            out.push(copy_cookie(x));
+        }
+    }
+    out
+}
+
+/// A copy of the list `l`.
+fn copy_all(l: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ l.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        out.push(copy_cookie(x));
+    }
+    out
+}
+
+fn live(now: u64, l: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ specs.live now l.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        if !expired(x, now) {
+            out.push(copy_cookie(x));
+        }
+    }
+    out
+}
+
+fn count_dom(l: &[Cookie], d: &[u8]) -> usize
+    ensures value { result ≡ specs.count_dom l.now d.now }
+    ensures within { result ≤ length l.now }
+{
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    for x in l {
+        if same(x.domain.as_slice(), d) {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn drop_dom(l: &[Cookie], d: &[u8]) -> Vec<Cookie>
+    ensures { result ≡ specs.drop_dom false l.now d.now }
+{
+    let mut out = Vec::new();
+    let mut gone = false;
+    for x in l {
+        if !gone && same(x.domain.as_slice(), d) {
+            gone = true;
+        } else {
+            out.push(copy_cookie(x));
+        }
+    }
+    out
+}
+
+fn evict_dom(l: Vec<Cookie>, d: &[u8]) -> Vec<Cookie>
+    ensures { result ≡ specs.evict_dom l d.now }
+{
+    if count_dom(l.as_slice(), d) > 50 {
+        return drop_dom(l.as_slice(), d);
+    }
+    l
+}
+
+fn evict_all(l: Vec<Cookie>) -> Vec<Cookie>
+    ensures { result ≡ specs.evict_all l }
+{
+    if l.len() > 1000 {
+        let mut out = Vec::new();
+        for x in &l[1..] {
+            out.push(copy_cookie(x));
+        }
+        return out;
+    }
+    l
+}
+
+fn put(l: &[Cookie], c: Cookie) -> Vec<Cookie>
+    ensures { result ≡ specs.put l.now c }
+{
+    if has_key(l, &c) {
+        return swap_in(l, &c);
+    }
+    let mut out = Vec::new();
+    for x in l {
+        out.push(copy_cookie(x));
+    }
+    out.push(c);
+    out
+}
+
+fn store(now: u64, c: Cookie, l: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ specs.store now c l.now }
+{
+    if expired(&c, now) {
+        let kept = drop_key(l, &c);
+        return live(now, kept.as_slice());
+    }
+    let d = copy(c.domain.as_slice());
+    let p = put(l, c);
+    let alive = live(now, p.as_slice());
+    evict_all(evict_dom(alive, d.as_slice()))
+}
+
+fn matches(h: &[u8], p: &[u8], https: bool, now: u64, c: &Cookie) -> bool
+    ensures { result ≡ specs.matches h.now p.now https now c.now }
+{
+    let dom = if c.host_only { same(h, c.domain.as_slice()) } else { domain_match(h, c.domain.as_slice()) };
+    dom && path_match(path_part(p), c.path.as_slice()) && (!c.secure || https) && !expired(c, now)
+}
+
+fn matching(h: &[u8], p: &[u8], https: bool, now: u64, l: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ specs.matching h.now p.now https now l.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        if matches(h, p, https, now, x) {
+            out.push(copy_cookie(x));
+        }
+    }
+    out
+}
+
+fn push_with_len(out: &mut Vec<Cookie>, n: usize, l: &[Cookie])
+    ensures { out.new ≡ out.old ++ specs.with_len n l.now }
+{
+    for x in l {
+        if x.path.len() == n {
+            out.push(copy_cookie(x));
+        }
+    }
+}
+
+fn max_path(l: &[Cookie]) -> usize
+    ensures { result ≡ specs.max_path l.now }
+{
+    let mut m: usize = 0;
+    for x in l {
+        if x.path.len() > m {
+            m = x.path.len();
+        }
+    }
+    m
+}
+
+fn ordered(l: &[Cookie]) -> Vec<Cookie>
+    ensures { result ≡ specs.ordered l.now }
+{
+    let top = max_path(l);
+    let mut out = Vec::new();
+    let mut n = top;
+    loop {
+        push_with_len(&mut out, n, l);
+        if n == 0 {
+            return out;
+        }
+        n -= 1;
+    }
+}
+
+fn pairs(l: &[Cookie]) -> Vec<Header>
+    ensures { result ≡ specs.pairs l.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        out.push(Header { name: copy(x.name.as_slice()), value: copy(x.value.as_slice()) });
+    }
+    out
+}
+
+impl Jar {
+    /// An empty jar.
+    pub fn new() -> Jar
+        ensures { result ≡ specs.jar_empty }
+    {
+        Jar { cookies: Vec::new() }
+    }
+
+    /// Takes a Set-Cookie (read by `wire::parse_set_cookie`) from a response from `host` to a
+    /// request for `path`, at time `now` (seconds since 1970). Clause `stored` (theorem (b), the
+    /// storing half): every cookie afterwards was in the jar before, or host `host` (in lower
+    /// case) was allowed to set it (`Allowed`).
+    pub fn set(&mut self, host: &[u8], path: &[u8], now: u64, sc: &SetCookie)
+        ensures value { self.new ≡ specs.jar_set self.old host.now path.now now sc.now }
+        ensures stored { Each (λ c. Mem c self.old.cookies ⊎ Allowed (specs.lower_all host.now) c) self.new.cookies }
+    {
+        self.set_value(host, path, now, sc);
+    }
+
+    fn set_value(&mut self, host: &[u8], path: &[u8], now: u64, sc: &SetCookie)
+        ensures { self.new ≡ specs.jar_set self.old host.now path.now now sc.now }
+    {
+        let h = lower_all(host);
+        match made(sc, h.as_slice(), path, now) {
+            None => {}
+            Some(c) => {
+                let l = store(now, c, self.cookies.as_slice());
+                self.cookies = l;
+            }
+        }
+    }
+
+    /// Takes every Set-Cookie header of a response, in order.
+    pub fn take(&mut self, host: &[u8], path: &[u8], now: u64, headers: &[Header])
+        ensures value { self.new ≡ specs.jar_take self.old host.now path.now now headers.now }
+        ensures stored { Each (λ c. Mem c self.old.cookies ⊎ Allowed (specs.lower_all host.now) c) self.new.cookies }
+    {
+        self.take_value(host, path, now, headers);
+    }
+
+    fn take_value(&mut self, host: &[u8], path: &[u8], now: u64, headers: &[Header])
+        ensures { self.new ≡ specs.jar_take self.old host.now path.now now headers.now }
+    {
+        for hd in headers {
+            if eq_ci(hd.name.as_slice(), b"set-cookie") {
+                match parse_set_cookie(hd.value.as_slice()) {
+                    None => {}
+                    Some(sc) => self.set_value(host, path, now, &sc),
+                }
+            }
+        }
+    }
+
+    /// The cookies that go with a request to `host` for `path`, over https or not, at `now`, in
+    /// the RFC's order. Clause `ok` is theorem (a): each may go with the request (`SendOk`).
+    /// Clauses `sorted` and `complete` are theorem (c)'s order and coverage: longer paths first,
+    /// and every cookie of the jar that may go with the request is there.
+    pub fn sent(&self, host: &[u8], path: &[u8], https: bool, now: u64) -> Vec<Cookie>
+        ensures value { result ≡ specs.sent self.now host.now path.now https now }
+        ensures ok { Each (SendOk (specs.lower_all host.now) path.now https now) result }
+        ensures sorted { Sorted result }
+        ensures complete { (c : CookieT) → Mem c self.now.cookies → SendOk (specs.lower_all host.now) path.now https now c → Mem c result }
+    {
+        self.sent_list(host, path, https, now)
+    }
+
+    fn sent_list(&self, host: &[u8], path: &[u8], https: bool, now: u64) -> Vec<Cookie>
+        ensures { result ≡ specs.sent self.now host.now path.now https now }
+    {
+        let h = lower_all(host);
+        let m = matching(h.as_slice(), path, https, now, self.cookies.as_slice());
+        ordered(m.as_slice())
+    }
+
+    /// The Cookie header's value for that request (empty: send no Cookie header): theorem (c),
+    /// exactly wire's serialisation of the cookies `sent` gives, in that order.
+    pub fn header(&self, host: &[u8], path: &[u8], https: bool, now: u64) -> Vec<u8>
+        ensures value { result ≡ specs.cookie_header self.now host.now path.now https now }
+    {
+        let s = self.sent(host, path, https, now);
+        let ps = pairs(s.as_slice());
+        cookie_line(ps.as_slice())
+    }
+
+    /// How many cookies the jar holds.
+    /// A copy of the jar.
+    pub fn copy(&self) -> Jar
+        ensures { result ≡ self.now }
+    {
+        Jar { cookies: copy_all(self.cookies.as_slice()) }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.cookies }
+    {
+        self.cookies.len()
+    }
+}

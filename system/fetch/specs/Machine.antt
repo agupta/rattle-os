@@ -31,6 +31,8 @@ from Rattle.wire.specs.Coding use content_coding
 from Rattle.fetch.specs.Decode use decode_body
 from Rattle.fetch.specs.Quad use ipv4_literal
 from native.List use replicate
+from Rattle.jar.types use Jar
+from Rattle.jar.specs.Cookies use cookie_header, jar_take, jar_empty
 
 -- ---- Phases
 
@@ -200,15 +202,40 @@ cl_header n = record { name = [ 67, 111, 110, 116, 101, 110, 116, 45, 76, 101, 1
 abbrev pub post_headers : ℕ → List Header
 post_headers n = [ ua_header, ae_header, ct_header, cl_header n ]
 
+-- ---- Cookies (wave 18)
+
+-- "Cookie"
+abbrev pub cookie_word : List ℕ
+cookie_word = [ 67, 111, 111, 107, 105, 101 ]
+
+abbrev pub is_https : Transport → Bool
+is_https Plain = false
+is_https Tls = true
+
+-- A `Cookie` header with the value c, or no header if c is empty.
+abbrev pub cookies_of : List ℕ → List Header
+cookies_of c = cond (eqb (length c) 0) [] [ record { name = cookie_word; value = c } ]
+
+-- The Cookie header of f's request: the jar's header (`jar`'s `cookie_header`) for f's host and
+-- path, over https exactly on the TLS transport, at f's clock. (Unfoldable: `cookie-part-is`.)
+unfoldable pub cookie_part : Fetch → List Header
+cookie_part f = cookies_of (cookie_header f.jar f.host f.path (is_https f.transport) f.clock)
+
+-- The jar after a response with headers hs to f's request: its Set-Cookie headers taken for f's
+-- host and path at f's clock (`jar`'s `jar_take`). (Unfoldable: `jar-after-is`.)
+unfoldable pub jar_after : Fetch → List Header → Jar
+jar_after f hs = jar_take f.jar f.host f.path f.clock hs
+
 -- The request: for a GET, `GET path HTTP/1.1`, `Host: host`, `User-Agent: rattle-os`,
 -- `Accept-Encoding: gzip, deflate` (`wire`'s `write_request`); for a POST (wave 17), `POST path
 -- HTTP/1.1` with the same headers, `Content-Type`, `Content-Length`, and then the body
 -- (`wire`'s `write_request_body`). (Unfoldable: the machine's lemmas see it as one term;
 -- `request-sent` in `lemmas/Machine.antt` says what it is.)
+-- Wave 18: then the Cookie header, if the jar has cookies for the request (`cookie_part`).
 unfoldable pub request : Fetch → Option (List ℕ)
 request f =
-    cond f.post (write_request_body post_word f.host f.path (post_headers (length f.body)) f.body)
-      (write_request get_word f.host f.path request_headers)
+    cond f.post (write_request_body post_word f.host f.path (post_headers (length f.body) ++ cookie_part f) f.body)
+      (write_request get_word f.host f.path (request_headers ++ cookie_part f))
 
 abbrev pub send_with : Fetch → Option (List ℕ) → Fetch
 send_with f None = close_fail f BadUrl
@@ -255,12 +282,17 @@ redirect_to f (Some l) r =
     cond (may_follow f r) (begin (record (shut f) { hops = f.hops + 1; url = l; post = false; body = [] }))
       (close_fail f (refusal f r))
 
--- The parser's result: an error, a body over the cap, a redirect, or the answer.
-abbrev pub conclude_with : Fetch → Result HttpResponse HttpError → Fetch
-conclude_with f (Err e) = close_fail f (Http e)
-conclude_with f (Ok r) =
+-- A response r: a body over the cap, a redirect, or the answer.
+abbrev pub conclude_ok : Fetch → HttpResponse → Fetch
+conclude_ok f r =
     cond (ltb f.params.cap (length r.body)) (close_fail f BodyTooLarge)
         (cond (is_redirect r.status) (redirect_to f (location r.headers) r) (done f r))
+
+-- The parser's result: an error, or a response, whose Set-Cookie headers go into the jar first
+-- (wave 18: also a redirect's, before the next request is written).
+abbrev pub conclude_with : Fetch → Result HttpResponse HttpError → Fetch
+conclude_with f (Err e) = close_fail f (Http e)
+conclude_with f (Ok r) = conclude_ok (record f { jar = jar_after f r.headers }) r
 
 abbrev pub conclude : Fetch → Fetch
 conclude f = conclude_with (record f { parser = start }) (finish f.parser)
@@ -408,6 +440,6 @@ settled f = record f { todo = []; status = Pending }
 abbrev pub fresh : List ℕ → Params → Fetch
 fresh url params = record {
   params = params; url = url; phase = IDLE; host = []; port = 80; path = []; addr = replicate 4 0;
-  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; parser = start; todo = [];
+  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; jar = jar_empty; clock = 0; parser = start; todo = [];
   status = Pending;
 }
