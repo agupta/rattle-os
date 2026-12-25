@@ -302,6 +302,8 @@ struct Net {
     /// `/random`, and when the load under way was started.
     random: u32,
     began: Instant,
+    /// Wave 14: the images of the page shown are being fetched.
+    pics: bool,
 }
 
 /// Logs how a step of the fetch ended, with the time since the load started; true if the screen
@@ -352,12 +354,133 @@ fn pump(s: &mut Session, n: &mut Net) -> bool
             None => false,
         };
         if loading {
-            let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Out(o), &mut n.queue);
-            changed = after(s, n, p) || changed;
+            changed = page_turn(s, n, Event::Out(o)) || changed;
+        } else {
+            let imaging = match &s.image {
+                Some(_) => true,
+                None => false,
+            };
+            if imaging {
+                changed = image_turn(s, n, Event::Out(o)) || changed;
+            }
         }
     }
     changed
 }
+
+/// One event to the page's fetch (`fetch_turn`), logged (`after`); a page shown from a response
+/// has its images queued (`Session::images_begin`). True if the screen changed.
+fn page_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
+    always io { ⊤ }
+{
+    let mut queue = mem::replace(&mut n.queue, Vec::new());
+    let (p, _) = fetch_turn(s, &mut n.st, n.net, ev, &mut queue);
+    let mut rest = mem::replace(&mut n.queue, Vec::new());
+    queue.append(&mut rest);
+    n.queue = queue;
+    let changed = after(s, n, p);
+    match p {
+        Progress::Shown => {
+            let dropped = s.images_begin();
+            close(n, dropped);
+            n.pics = s.images.len() > 0;
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// One event to the image fetch under way (`Session::image_step`), its frames written to `net`;
+/// an image given up is closed. Logs `web: image got|failed URL`. True if the screen changed (a
+/// picture arrived).
+fn image_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
+    always io { ⊤ }
+{
+    let url = match &s.image {
+        Some(l) => wire::bytes::copy(l.url.as_slice()),
+        None => Vec::new(),
+    };
+    let mut out = Vec::new();
+    let mut queue = mem::replace(&mut n.queue, Vec::new());
+    let (p, dropped) = s.image_step(&mut n.st, ev, &mut out, &mut queue);
+    let mut rest = mem::replace(&mut n.queue, Vec::new());
+    queue.append(&mut rest);
+    n.queue = queue;
+    let _ = send_frames(n.net, &out);
+    close(n, dropped);
+    let what: &[u8] = match p {
+        Progress::Shown => b"got",
+        Progress::Failed => b"failed",
+        _ => b"",
+    };
+    if what.len() > 0 {
+        let mut line = Vec::new();
+        push_all(&mut line, b"web: image ");
+        push_all(&mut line, what);
+        push_all(&mut line, b" ");
+        push_all(&mut line, url.as_slice());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+    match p {
+        Progress::Shown => true,
+        _ => false,
+    }
+}
+
+/// Starts the next image fetch while no page load or image fetch is under way (each on a new
+/// stack, as `start` does for pages), and logs `web: images done N` (N pictures) when none is
+/// left. True if the screen changed.
+fn image_go(s: &mut Session, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let mut changed = false;
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        let busy = match (&s.load, &s.image) {
+            (None, None) => false,
+            _ => true,
+        };
+        if busy {
+            break;
+        }
+        prepare(s, n);
+        if !s.image_next() {
+            break;
+        }
+        match &s.image {
+            Some(l) => {
+                let mut line = Vec::new();
+                push_all(&mut line, b"web: image fetch ");
+                push_all(&mut line, l.url.as_slice());
+                push_all(&mut line, b"\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+        n.seed = n.seed.wrapping_mul(1103515245).wrapping_add(12345);
+        let old = mem::replace(&mut n.st, Stack::new(n.cfg, n.seed));
+        let _old = old;
+        n.queue = Vec::new();
+        changed = image_turn(s, n, Event::Start) || changed;
+        changed = pump(s, n) || changed;
+    }
+    let idle = match (&s.load, &s.image) {
+        (None, None) => true,
+        _ => false,
+    };
+    if n.pics && idle && s.images.len() == 0 {
+        n.pics = false;
+        let mut line = Vec::new();
+        push_all(&mut line, b"web: images done ");
+        push_number(&mut line, s.browser.pictures().len());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+    changed
+}
+
 
 /// Closes the connection of a load given up, if it holds one.
 fn close(n: &mut Net, dropped: Option<Loading>)
@@ -406,9 +529,10 @@ fn start(s: &mut Session, n: &mut Net) -> bool
     let _old = old;
     n.queue = Vec::new();
     n.began = Instant::now();
-    let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Start, &mut n.queue);
-    let changed = after(s, n, p);
-    pump(s, n) || changed
+    let changed = page_turn(s, n, Event::Start);
+    let pumped = pump(s, n);
+    let pictured = image_go(s, n);
+    changed || pumped || pictured
 }
 
 /// Gives the session the time (CLOCK_REALTIME as YYYYMMDDHHMMSS) and `ENTROPY` random values from
@@ -441,7 +565,17 @@ fn input(s: &mut Session, store: &Store, n: &mut Net, i: Input) -> (bool, bool)
     let redraw = out.redraw;
     let quit = out.quit;
     close(n, out.dropped);
-    if s.browser.depth() != depth || !same(s.browser.target(), target.as_slice()) {
+    let moved = s.browser.depth() != depth || !same(s.browser.target(), target.as_slice());
+    let loading = match &s.load {
+        Some(_) => true,
+        None => false,
+    };
+    if moved || loading {
+        let dropped = s.images_stop();
+        close(n, dropped);
+        n.pics = false;
+    }
+    if moved {
         let pending = match s.browser.pending() {
             Some(_) => true,
             None => false,
@@ -635,7 +769,8 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut us
             let mut queue = mem::replace(&mut n.queue, Vec::new());
             let _ = turn(&mut n.st, n.net, stack::Input::Frame(f), &mut queue);
             n.queue = queue;
-            (pump(s, n), false)
+            let pumped = pump(s, n);
+            (image_go(s, n) || pumped, false)
         }
         Message::Tick => {
             // A tick counts only once the clock says that most of a period has passed.
@@ -652,12 +787,19 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, m: Message, keys: &mut us
                 None => false,
             };
             if loading {
-                let mut queue = mem::replace(&mut n.queue, Vec::new());
-                let (p, _) = fetch_turn(s, &mut n.st, n.net, Event::Tick, &mut queue);
-                n.queue = queue;
-                changed = after(s, n, p) || changed;
+                changed = page_turn(s, n, Event::Tick) || changed;
                 changed = pump(s, n) || changed;
+            } else {
+                let imaging = match &s.image {
+                    Some(_) => true,
+                    None => false,
+                };
+                if imaging {
+                    changed = image_turn(s, n, Event::Tick) || changed;
+                    changed = pump(s, n) || changed;
+                }
             }
+            changed = image_go(s, n) || changed;
             (changed, false)
         }
     }
@@ -884,7 +1026,7 @@ fn run() -> u8
         tries: 5,
         seed: (seed % 65536) as u16,
     };
-    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now() };
+    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now(), pics: false };
     let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
     let mut session = Session::new(browser, params);
     session.anchors = anchors(&store);

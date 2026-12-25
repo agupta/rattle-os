@@ -17,7 +17,7 @@ COLUMNS, ROWS = 126, 45
 PAGE, BAR, BAR_TEXT, CODE_BG = 0x101418, 0x3b4252, 0xeceff4, 0x2e3440
 LINK_FG, CODE_FG, ITALIC_FG, MARK_FG, MARK_BG = 0x81a1c1, 0xa3be8c, 0xb48ead, 0x101418, 0x81a1c1
 FG = {"title": 0xebcb8b, "subtitle": 0x88c0d0, "body": 0xd8dee9, "bullet": 0xd8dee9,
-      "code": 0xa3be8c, "anchor": 0x81a1c1, "gap": 0xd8dee9}
+      "code": 0xa3be8c, "anchor": 0x81a1c1, "gap": 0xd8dee9, "figure": 0xd8dee9}
 
 
 def load_font():
@@ -79,6 +79,10 @@ def parse(text):
             end_para()
             target, _, label = line[3:].partition(b" ")
             blocks.append(("link", target, label))
+        elif line.startswith(b"!> "):   # wave 14: an image, split like a link line
+            end_para()
+            target, _, alt = line[3:].partition(b" ")
+            blocks.append(("image", target, alt))
         elif line == b"":
             end_para()
         else:
@@ -210,8 +214,10 @@ def links_of(blocks):
     return links
 
 
-def layout(blocks, columns, links=None):
+def layout(blocks, columns, links=None, sizes=None):
+    """`sizes` (wave 14, doc's `layout_pics`): image target -> rows of its picture."""
     w = max(columns, 3)
+    sizes = sizes or {}
     links = [] if links is None else links
     lines = []
 
@@ -233,6 +239,12 @@ def layout(blocks, columns, links=None):
             links.append(b[1])
             cells = [(ch, 8 * len(links)) for ch in chars(b[2] or b[1])]
             lines += [line("anchor", "", t, b[1]) for t in wrap(words(cells), w)]
+        elif kind == "image":
+            if b[1] in sizes:
+                lines += [("figure", "", "", b[1], [])] * sizes[b[1]]
+            else:
+                label = b"[image: " + b[2] + b"]" if b[2] else b"[image]"
+                lines += [line("body", "", t) for t in wrap(words(plain(chars(label))), w)]
         elif kind == "para":
             texts = wrap(words(inline(b"".join(l + b" " for l in b[1]), links)), w)
             lines += [line("body", "", t) for t in texts]

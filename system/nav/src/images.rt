@@ -1,0 +1,197 @@
+//! The images of the page shown (wave 14, `specs/Images.antt`): fetched one at a time after the
+//! page is shown, decoded by their content (PNG or JPEG), and given to the browser as pictures.
+//! An image that fails (not fetched, not decoded, too large) leaves its alt label; it never fails
+//! the page.
+
+use crate::{Kind, Loading, Progress, Session};
+use crate::resolve::{classify, resolve};
+use crate::session::{copy_all, is_https};
+use browse::Pic;
+use doc::{images, parse};
+use fetch::{Event, Params, Secure, Status};
+use gfx::Surface;
+use stack::{Output, Stack};
+use std::mem;
+use wire::bytes::{copy, starts};
+
+ghost { use Rattle.browse.specs as browse };
+ghost { from Rattle.doc.specs.Layout use Each };
+
+/// At most this many images of a page are fetched.
+pub const MAX_IMAGES: usize = 32;
+/// The largest image body fetched (the fetch's cap), and the most pixels decoded.
+pub const MAX_IMAGE_BYTES: usize = 4194304;
+pub const MAX_PIXELS: usize = 4194304;
+const PAGE_BG: u32 = 0x101418;
+const PNG_SIG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+const JPEG_SOI: &[u8] = &[255, 216];
+
+/// Whether an image of the page at `page` may be fetched from `u` (`specs.img_allowed`): `u` is
+/// `https:`, or `http:` and the page is not `https:`.
+pub fn img_allowed(page: &[u8], u: &[u8]) -> bool
+    ensures { result ≡ specs.img_allowed page.now u.now }
+{
+    match classify(u) {
+        Kind::Https => true,
+        Kind::Web => match classify(page) {
+            Kind::Https => false,
+            _ => true,
+        },
+        _ => false,
+    }
+}
+
+/// The picture of an image body (`specs.DecodedAs`): a PNG file (by its signature) decoded and
+/// composited on the page's colour, else a JPEG file (it must start with SOI) decoded; `None` if
+/// it is neither, does not decode, or has more than `MAX_PIXELS` pixels.
+pub fn decode_image(body: &[u8]) -> Option<Surface>
+    ensures { (s : _) → result ≡ Some s → specs.DecodedAs body.now s }
+{
+    if starts(body, PNG_SIG) {
+        match png::decode(body, MAX_PIXELS) {
+            Some(img) => png::to_surface(&img, PAGE_BG),
+            None => None,
+        }
+    } else if starts(body, JPEG_SOI) {
+        match jpeg::decode(body, MAX_PIXELS) {
+            Some(img) => jpeg::to_surface(&img),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// The first `MAX_IMAGES` of the image targets of the document in `bytes`.
+fn image_targets(bytes: &[u8]) -> Vec<Vec<u8>>
+    ensures { length result ≤ specs.max_images }
+{
+    let all = images(&parse(bytes));
+    let mut out = Vec::new();
+    for t in all.as_slice() {
+        if out.len() < MAX_IMAGES {
+            out.push(copy(t.as_slice()));
+        }
+    }
+    out
+}
+
+impl Session {
+    /// Queues the images of the page shown (its first `MAX_IMAGES` image targets), for that page
+    /// (its address and history depth). Any image fetch under way is given up and returned, so
+    /// that the caller can close its connection. The browser does not change.
+    pub fn images_begin(&mut self) -> Option<Loading>
+        ensures queued { length self.new.images ≤ specs.max_images }
+        ensures page { self.new.images_for ≡ self.old.browser.page.target }
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures idle { self.new.image ≡ None }
+    {
+        self.images = image_targets(self.browser.bytes());
+        self.images_for = copy(self.browser.target());
+        self.images_depth = self.browser.depth();
+        mem::replace(&mut self.image, None)
+    }
+
+    /// Gives up the image fetches (the one under way is returned).
+    pub fn images_stop(&mut self) -> Option<Loading>
+        ensures { (self.new.image ≡ None) × (self.new.images ≡ []) × (self.new.browser ≡ self.old.browser) }
+    {
+        self.images = Vec::new();
+        mem::replace(&mut self.image, None)
+    }
+
+    /// If no image fetch is under way, sets up the fetch of the next queued image whose address
+    /// (its target resolved against the page's address) may be fetched (`img_allowed`; the others
+    /// are skipped), not started, with the session's anchors, time and randomness and a cap of
+    /// `MAX_IMAGE_BYTES`. Returns whether it did.
+    pub fn image_next(&mut self) -> bool
+        ensures allowed {
+            (l : _) → self.new.image ≡ Some l → self.old.image ≡ None
+              → (l.url ≡ specs.resolve self.old.images_for l.asked) × (specs.img_allowed self.old.images_for l.url ≡ true)
+        }
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures page { self.new.images_for ≡ self.old.images_for }
+    {
+        match &self.image {
+            Some(_) => return false,
+            None => {}
+        }
+        while self.images.len() > 0 {
+            let t = self.images.remove(0);
+            let u = resolve(self.images_for.as_slice(), t.as_slice());
+            if img_allowed(self.images_for.as_slice(), u.as_slice()) {
+                let entropy = mem::replace(&mut self.entropy, Vec::new());
+                let anchors = copy_all(self.anchors.as_slice());
+                let params = Params { cap: MAX_IMAGE_BYTES, ..self.params };
+                let fetch = Secure::new(u.as_slice(), params, anchors, self.now, entropy);
+                self.image = Some(Loading { asked: t, url: u, fetch });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Takes the body fetched for image target `target`: if the page it was fetched for is still
+    /// shown (same address and history depth) and the body decodes (`decode_image`), the
+    /// picture goes to the browser (`Browser::add_picture`). The picture shown for `target` is
+    /// then exactly the decoded body (`shown`); otherwise the browser does not change (`kept`).
+    pub fn take_image(&mut self, target: Vec<u8>, body: &[u8]) -> bool
+        ensures shown {
+            result ≡ true
+              → (q : browse.Pic) × (q.target ≡ target) × specs.DecodedAs body.now q.image
+                × (self.new.browser ≡ browse.add_picture self.old.browser q)
+        }
+        ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+    {
+        if self.browser.target() != self.images_for.as_slice() || self.browser.depth() != self.images_depth {
+            return false;
+        }
+        match decode_image(body) {
+            None => false,
+            Some(s) => match Pic::new(target, s) {
+                None => false,
+                Some(q) => {
+                    self.browser.add_picture(q);
+                    true
+                }
+            },
+        }
+    }
+
+    /// One event for the image fetch under way (`Secure::step`, which steps `stack`): a response
+    /// (2xx, at an address that may be fetched for the page, over TLS if `https:`) is taken by
+    /// `take_image` (`Shown` if it gave a picture); a failure, or a fetch that moves (by a
+    /// redirect) to an address that may not be fetched for the page, gives `Failed` (the fetch is
+    /// given up and returned, so that the caller can close its connection) and leaves the
+    /// browser as it was.
+    pub fn image_step(&mut self, stack: &mut Stack, ev: Event, frames: &mut Vec<Vec<u8>>, told: &mut Vec<Output>) -> (Progress, Option<Loading>)
+        ensures kept { result.0 ≢ types.Shown → self.new.browser ≡ self.old.browser }
+    {
+        let mut l = match mem::replace(&mut self.image, None) {
+            None => return (Progress::Idle, None),
+            Some(l) => l,
+        };
+        let status = l.fetch.step(stack, ev, frames, told);
+        match status {
+            Status::Pending => {
+                if !img_allowed(self.images_for.as_slice(), l.fetch.url()) {
+                    return (Progress::Failed, Some(l));
+                }
+                self.image = Some(l);
+                (Progress::Working, None)
+            }
+            Status::Done(r) => {
+                let tls = l.fetch.is_tls();
+                let fine = r.status >= 200 && r.status < 300 && img_allowed(self.images_for.as_slice(), l.fetch.url())
+                    && (tls || !is_https(l.fetch.url()));
+                if fine && self.take_image(l.asked, r.body.as_slice()) {
+                    (Progress::Shown, None)
+                } else {
+                    (Progress::Failed, None)
+                }
+            }
+            Status::Failed(_) => (Progress::Failed, None),
+            Status::Over => (Progress::Idle, None),
+        }
+    }
+}

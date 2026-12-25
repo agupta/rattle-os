@@ -54,11 +54,42 @@ PAGES = {b"about:home": HOME, b"about:help": const("HELP"), b"about:proofs": con
 
 
 # ---- The browser.
+def pic_size(cols, pic):
+    """browse's `pic_w`, `pic_h` (wave 14): shown at the page's width (8 pixels a column) if wider,
+    scaled down by nearest neighbour."""
+    w, h = pic[0], pic[1]
+    return (w, h) if w <= 8 * cols else (8 * cols, h * (8 * cols) // w)
+
+
+def sizes_of(cols, pics):
+    """Each picture's rows at cols columns; the first picture for a target counts."""
+    out = {}
+    for t, pic in pics:
+        if t not in out:
+            out[t] = (pic_size(cols, pic)[1] + 15) // 16
+    return out
+
+
 class Page:
     def __init__(self, target, data, cols=COLUMNS, rows=ROWS):
         self.target, self.data, self.cols, self.rows = target, data, cols, rows
         self.links = []
+        self.pics = []   # wave 14: (target, (w, h, pixels 0xRRGGBB)), the earliest first
         self.lines, self.top, self.sel = layout(parse(data), cols, self.links), 0, None
+
+    def add_picture(self, target, pic):
+        """browse's `add_picture`: laid out again with the picture, the top line at the start of the
+        block that held it (or the last screenful)."""
+        self.pics.append((target, pic))
+        lines = layout(parse(self.data), self.cols, [], sizes_of(self.cols, self.pics))
+        self.top = min(block_start(lines, block_of(self.lines, self.top)), max(0, len(lines) - self.rows))
+        self.lines = lines
+
+    def pic_for(self, target):
+        for t, pic in self.pics:
+            if t == target:
+                return pic
+        return None
 
     def scroll(self, top):
         self.top = max(0, min(top, len(self.lines) - self.rows))
@@ -109,9 +140,28 @@ def fit(p, cols, rows):
         q.rows = rows
         q.top = min(p.top, max(0, len(p.lines) - rows))
         return q
-    q.cols, q.rows, q.lines = cols, rows, layout(parse(p.data), cols)
+    q.cols, q.rows, q.lines = cols, rows, layout(parse(p.data), cols, [], sizes_of(cols, p.pics))
     q.top = min(block_start(q.lines, block_of(p.lines, p.top)), max(0, len(q.lines) - rows))
     return q
+
+
+def draw_pic_rows(view, p, i, y0):
+    """Line i, a row of a picture, drawn from pixel row y0 of the view (browse's `fig_px`): the
+    k-th line of the picture's block shows its pixel rows 16k to 16k + 15, each point (x, yy) of
+    the picture shown sw x sh being the image's point (x w / sw, yy h / sh)."""
+    pic = p.pic_for(p.lines[i][3])
+    if pic is None:
+        return
+    w, h, px = pic
+    sw, sh = pic_size(p.cols, pic)
+    k = i - block_start(p.lines, block_of(p.lines, i))
+    for r in range(16):
+        yy = 16 * k + r
+        if yy >= sh:
+            break
+        sy = yy * h // sh
+        for x in range(sw):
+            view.set(x, y0 + r, px[sy * w + x * w // sw])
 
 
 class Browser:
@@ -198,6 +248,8 @@ class Browser:
         for r in range(ROWS):
             i = p.top + r
             view.row(16 * r, p.lines[i] if i < len(p.lines) else ("gap", "", "", b"", []), p.sel)
+            if i < len(p.lines) and p.lines[i][0] == "figure":
+                draw_pic_rows(view, p, i, 16 * r)
         s.blit(view, VIEW_X, VIEW_Y)
         s.fill_rect(0, H - 24, W, 24, BAR)
         s.text(8, H - 20, self.status(), BAR_TEXT, BAR)
