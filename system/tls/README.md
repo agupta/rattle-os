@@ -197,6 +197,111 @@ event is ever added unless verified). The supporting lemmas in `proofs/Client.an
 invariant), `finish-ok` (a checked Finished establishes `FinishedChecked`), and `step-ok`. The loop
 invariants for `step` and `on_handshake_bytes` are in `proofs/Invariants.antt`.
 
+### Wave 18 (tlsproof): what the TLS layer guarantees
+
+`docs/STAGE5.md` asks for five steps. Before them, this is what was proved (the sections above):
+the record functions equal the RFC 8446 section 5 spec (`seal_record`, `open_record`, `nonce`), the
+key-schedule functions equal section 7.1, the parsers and writers equal their specs, and the client
+kept two invariants: `ClientOk` (in the phases between ServerHello and the server's Finished the
+server handshake traffic secret `s_hs` is `server_hs_secret shared (take hello_len transcript)`;
+once `verified`, the stored transcript ends with a server Finished whose verify_data is the 4.4.4
+MAC under `s_hs` over the bytes before it) and `AuthOk` (where the Certificate and CertificateVerify
+messages the verifier accepted sit in the stored transcript). What was **not** stated:
+
+- anything about the bytes `start`, `step`, `send` and `close` return (`send` only had "returns
+  records only if verified"); in particular nothing said application data leaves only encrypted;
+- which keys the record directions use (`read`/`write` were unconstrained; only `s_hs` was pinned),
+  the client handshake secret, the application secrets, or that `shared` is X25519 of the private
+  key and the server's share;
+- that the stored `transcript` is the ClientHello sent followed by the messages received;
+- that `Established` implies `verified` (only the converse direction was in `ClientOk`).
+
+The brief's wording assumes a connection that "installs keys" and has a "write" operation; here the
+client is a pure state machine whose `step`/`send`/`close`/`start` return the bytes to write, and the
+write direction is the pair (`protected`, `write: RecordState`). The theorems below are stated
+against that structure.
+
+#### Step 1: the record layer (`specs/Wire.antt`, `proofs/Wire.antt`, `proofs/ClientWire.antt`)
+
+What a call writes is described as a **trace** of record-layer actions on the write direction
+(`Act`): `seal_act ty c` (one record sealed by `specs.seal_out`/`seal_next`, i.e. RFC 8446 5.2
+`AEAD-Encrypt(key, nonce(seq), header, c ‖ ty)` under the current sequence number, which then goes up
+by one, and written), `burn ty c` (sealed the same way but not written), `install k` (new keys,
+`specs.fresh k`: sequence number 0, protected from then on), `clear b` (bytes in the clear).
+`emit p w acts` is the bytes a trace writes, `end_w`/`end_p` the final state, and `Legal p acts`
+says that every `clear` comes before keys are installed and every seal after, with a content type
+`> 0` and at most 2^14 bytes of content.
+
+| Function | Clause | Meaning |
+|---|---|---|
+| `start`, `step`, `close` | `wire` | `WireStep self.old.protected self.old.write [] self.new.protected self.new.write out`: there is a legal trace from the write direction before the call to the one after, and the returned bytes are exactly the bytes it emits |
+| `send` | `wire` | the same for `opt_bytes result` (nothing when `None`; then the trace is the data's records sealed and dropped) |
+| `send` | `sealed` | on `Some r`: keys were installed, `r ≡ emit true self.old.write (data_acts data)` and `self.new.write ≡ end_w self.old.write (data_acts data)`, where `data_acts data` is one `seal_act 23 c` per 2^14-byte fragment `c` of `data`, in order (`chunks`; lemma `concat-chunks`: the fragments put back together are `data`), and that trace is legal |
+| `fail`, `on_server_hello`, `on_finished`, `on_message`, `on_handshake_bytes`, `on_record`, `on_content` | `wire` | `WireFrom`: the same relation in a form that composes by application (any trace that led to the state before is extended to one that leads to the state after) |
+| `on_alert` | `keep` | the write direction is unchanged |
+
+A third ghost field `wire_ok : specs.WireOk phase verified protected` says: in phase `Start` no
+keys are installed, in the phases between ServerHello and the server's Finished they are, and in
+`Established` they are and `verified` is true.
+
+So, after keys are installed (`protected`), every byte any call returns is inside a record
+`protect keys (record_nonce iv seq) ty content` with `seq` the write direction's current sequence
+number, which goes up by one per record (`seal_next`); a record the client drops still uses up its
+number; and a sequence number is never used twice under one installed key, because sealing only
+ever moves forward (`seal_next`, and `nonce-injective` with `LAST_SEQ` from the record layer), and the
+direction changes only by a seal or an `install`. Application data handed to `send` goes on the
+wire only as the records of `data_acts data`: `step`, `close` and `start` take no application data,
+and no trace contains a `clear` once keys are installed.
+
+What this step does not say: which keys are installed (that is step 3); that two installed keys
+differ (the client handshake and application keys come from HKDF with different labels; that they
+differ is an assumption on HKDF, not proved); anything about secrecy, which is the AEAD's job.
+
+#### Step 2: the transcript (`specs/Transcript.antt`, `proofs/Transcript.antt`)
+
+The code keeps the transcript as bytes (`transcript`). It hashes it when it checks a
+CertificateVerify (`signed_content (sha256 transcript)`, the transcript before that message), and
+the key schedule and the Finished check take prefixes of it (`derive`, `verify_data` hash the bytes
+they are given, as their specs say). The existing
+invariants `ClientOk`/`AuthOk` already say those checks are over the stored bytes; what was missing
+is that the stored bytes are the handshake messages sent and received, in order. The brief's "ghost
+transcript" is therefore the `transcript` field itself, and the theorems say what it holds:
+
+| Function | Clause | Meaning |
+|---|---|---|
+| `start` | `hello` | either nothing is written, or the phase becomes `WaitServerHello`, `transcript ≡ sent_hello random private name` (the ClientHello `client_hello random (x25519 private base_point) name`) and the bytes returned are exactly that ClientHello in one plaintext record |
+| `take_message` | `whole`, `more` | a message taken is a prefix of the buffer, at least 4 bytes, and the buffer keeps exactly the rest; `More` leaves the buffer alone |
+| `on_message`, `on_server_hello`, `on_finished` | `appended` | `Appended`: the transcript after is the transcript before followed by this message, or it is unchanged and the phase is one in which no more messages are added (`live_phase` false: failed or done) |
+| same | `frozen`, `hsbuf` | once no more messages are added the transcript stays and so does that; the handshake buffer is not touched |
+| `fail` | `closes` | transcript and buffer unchanged, phase not live |
+| `on_handshake_bytes` | `consumed` | `Consumed`: the new transcript is the old one followed by a prefix of the buffered bytes, and while the handshake goes on nothing was skipped: `transcript ++ hsbuf` is unchanged |
+
+A fourth ghost field `hs_ok : TranscriptOk ...` gives the structure: in `WaitServerHello` the
+transcript is exactly the ClientHello sent; from ServerHello on it starts with that ClientHello,
+then a ServerHello (type 2) ending at `hello_len` from which `shared_of private` (the X25519 of the
+private key and the server's key share) gives `shared`; from `WaitCertificate` on, an
+EncryptedExtensions message (type 8, accepted by the parser) follows at `hello_len`; once a
+Certificate was accepted (`auth ≥ 1`) it starts at `cert_at`, right after EncryptedExtensions.
+With `AuthOk` (Certificate at `cert_at`, CertificateVerify after it) and `ClientOk` (Finished at
+the end), the hash fed to each check is the hash of exactly ClientHello ‖ ServerHello ‖
+EncryptedExtensions [‖ Certificate [‖ CertificateVerify]] as sent and received.
+
+What this step does not say: the record-level receive path (`step` splitting records, decrypting
+them and appending handshake content to `hsbuf`) has no trace theorem: that the bytes in `hsbuf`
+are the decrypted handshake records in the order received is not proved (the `open_record` spec
+says each one is the AEAD decryption under the current read sequence number). Nor that the
+transcript is minimal in any sense beyond the clauses above.
+
+#### Steps 3 to 5: not done
+
+The key-schedule link (installed `read`/`write` keys equal `traffic_keys` of the RFC 8446 7.1
+secrets of `shared` and the transcript), the server-authentication theorem (`Established c →
+Authenticated c name`) and the "What a padlock means here" section were not done in this wave.
+What exists towards them: `ClientOk` pins `s_hs` (the server handshake secret) to the 7.1
+derivation over `take hello_len transcript`; `hs_ok` says `shared` is X25519 of the private key and
+the ServerHello's key share; `wire_ok` says `Established → verified`; trust's `Connection.step`
+`authenticated` clause already gives `verified → Authenticated` for the connection a browser uses.
+
 ### Mutation checks
 
 For each check below, the code was broken on purpose and `tools/rbuild run //tls:tls.dev -- --only …`
@@ -218,6 +323,17 @@ was run. Each time the build failed on the clause shown, and then the code was r
 | application data accepted in `WaitFinished` | `on_content` `progress` |
 | `send` without checking `verified` | `send` `sent_after_finished` |
 | `nonce-injective` without the last byte's equation | the lemma |
+| tlsproof step 1: `send` seals application data with content type 22 | `send` `sealed`/`wire` (hand proof: type 23 expected) |
+| step 1: `send` writes the plaintext fragment instead of the record | `send` loop invariant (`SendInv`) |
+| step 1: `send` puts the saved write state back after sealing (sequence number reuse) | `send` loop invariant |
+| step 1: `close` writes a clear close_notify while protected | `close` `wire` |
+| step 1: `fail` writes a clear alert when protected (condition flipped) | `fail` `wire` |
+| step 1: `on_finished` writes the client Finished in the clear | `on_finished` `wire` |
+| step 2: EncryptedExtensions not appended to the transcript | `on_message` `appended` (and the `hs_ok` invariant) |
+| step 2: ServerHello put before the ClientHello in the transcript | `on_server_hello` `appended` |
+| step 2: only the body of the Certificate message appended | `on_message` `appended` |
+| step 2: ClientHello record sent with version 3,3 in the header | `start` `hello` |
+| step 2: `take_message` drops one byte after each message | `take_message` `whole` |
 | WaitCertificate: the chain recorded even when `certificates` says no | `on_message` `facts` |
 | WaitCertificateVerify: accepted even when `certificate_verify` says no | `on_message` `facts` |
 | CertificateVerify content over the message instead of the transcript | `on_message` (the `auth_ok` part of the invariant) |

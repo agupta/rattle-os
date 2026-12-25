@@ -1272,3 +1272,26 @@ From `image` on the display:
 - **A consuming builder** (`fn with_cookies(self, …) -> Secure` with `let mut s = self; s.f.x = …;
   s`) proves `result.core.fetch ≡ record self.core.fetch { … }` with no hand proof. Callers can
   chain it onto a constructor without changing the constructor's clause.
+## TLS proofs (wave 18, tlsproof)
+
+- **Commit before any mutation script that restores with `git checkout`**: it also wipes your
+  own uncommitted edits to that file (a run here lost a set of new clauses that way).
+- **A relation that has to compose across calls: state it as an implication.** `WireStep p w o p'
+  w' o'` (Σ over a trace) was not found by the tactic when chaining `fail`, `on_message`, ... in a
+  loop; `WireFrom` ("every trace that led to the state before extends to one leading to the
+  state after") composes by application (`wf-trans`), and loop answers become `let w = wf-trans
+  ... inv.N call.ensures.wire in grind`.
+- **Adding a field to a loop invariant shifts every `inv.N` after it**; add new parts at the end.
+- **Adding a ghost field to a struct** makes every hand-written invariant record (`record {
+  state_ok = ..; .. }`) miss the field, and every function that builds the struct gets an
+  `invariant_of-*` goal; write a small `ts-*` lemma per phase change and give the record field
+  `rw (ext, ..) (ts-x ...)` where `ext` is the "new transcript ≡ old ++ msg" fact.
+- **`rw e t` fails when the term to rewrite sits in the type of `t`, not the goal**: use
+  `subst (λ x. P x) e t` with the motive written out.
+- **Proofs modules must not import each other in a cycle**: a lemma that `proofs/Client.antt`
+  also has, needed in a module that Client imports, has to be copied (or moved to the lower one).
+- **Hand answer for a `match` with many arms**: `elim known.match-phase.branch [ inl way ↦ ..
+  | inr (inl way) ↦ .. ]`; when `grind` gives up on one arm, split the nested `if` in that arm the
+  same way and `rw (w.end-self, w.end-out)` into a reflexivity lemma.
+- **`requires` on a private helper is free when the only caller has already checked the fact**
+  (`on_server_hello` got `get_or msg.now 0 0 ≡ 2`, which `on_message` tests before calling).

@@ -1,0 +1,97 @@
+-- The handshake transcript (RFC 8446 4.4.1): "the concatenation of each included handshake
+-- message, including the handshake message header carrying the handshake message type and length
+-- fields". For this client that is ClientHello, ServerHello, EncryptedExtensions, Certificate,
+-- CertificateVerify, Finished, in that order.
+--
+-- `TranscriptOk` is the fourth state invariant of the client: the stored transcript starts with the
+-- ClientHello the client sent, then the ServerHello (from which `shared` was computed), then the
+-- EncryptedExtensions; specs/Client.antt's `AuthOk` places the Certificate and CertificateVerify
+-- after it, and `FinishedChecked` the server's Finished.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Phase, Start, WaitServerHello, WaitEncryptedExtensions, WaitCertificate, WaitCertificateVerify, WaitFinished
+from Rattle.tls.specs.Client use keyed_phase, slice
+from Rattle.tls.specs.Messages use client_hello, server_hello, encrypted_extensions
+from Rattle.crypto.specs.X25519 use x25519
+
+-- The X25519 base point, u = 9 (RFC 7748 4.1), little-endian.
+abbrev pub base_point : List ℕ
+base_point = [ 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+
+-- The ClientHello this client sends: its random, its X25519 public key (the private key times the
+-- base point) and the server name.
+unfoldable pub sent_hello : List ℕ → List ℕ → List ℕ → List ℕ
+sent_hello random private name = client_hello random (x25519 private base_point) name
+
+-- 7.4.2: the shared secret is X25519 of our private key and the server's key share.
+abbrev pub shared_of : List ℕ → Option (List ℕ) → Option (List ℕ)
+shared_of p None = None
+shared_of p (Some key) = Some (x25519 p key)
+
+abbrev pub wsh_phase : Phase → Bool
+wsh_phase WaitServerHello = true
+wsh_phase _ = false
+
+abbrev pub wee_phase : Phase → Bool
+wee_phase WaitEncryptedExtensions = true
+wee_phase _ = false
+
+abbrev pub wcert_phase : Phase → Bool
+wcert_phase WaitCertificate = true
+wcert_phase _ = false
+
+-- The transcript starts with the ClientHello sent (its first k bytes, k its length), and bytes
+-- k .. h are a ServerHello message (msg_type server_hello (2), then a body `server_hello` accepts),
+-- whose key share gives `shared` (7.4.2: X25519 of our private key and the server's share).
+unfoldable pub ShIn : List ℕ → ℕ → List ℕ → List ℕ → List ℕ → Type 0
+ShIn t h ch private shared =
+    (take (length ch) t ≡ ch) × (length ch + 4 ≤ h) × (h ≤ length t) × (get_or t (length ch) 0 ≡ 2)
+      × (shared_of private (server_hello (slice (length ch + 4) h t)) ≡ Some shared)
+
+-- Bytes a .. b are an EncryptedExtensions message (msg_type 8, a body `encrypted_extensions`
+-- accepts).
+unfoldable pub EeIn : List ℕ → ℕ → ℕ → Type 0
+EeIn t a b = (a + 4 ≤ b) × (b ≤ length t) × (get_or t a 0 ≡ 8) × (encrypted_extensions (slice (a + 4) b t) ≡ true)
+
+-- The fourth invariant.
+unfoldable pub TranscriptOk : Phase → Bool → List ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ → List ℕ → List ℕ → Type 0
+TranscriptOk phase verified t h auth ca random private name shared =
+    let ch = sent_hello random private name in
+    (wsh_phase phase ≡ true → t ≡ ch)
+      × (keyed_phase phase ≡ true → ShIn t h ch private shared)
+      × (verified ≡ true → ShIn t h ch private shared)
+      × (wee_phase phase ≡ true → h ≡ length t)
+      × (wcert_phase phase ≡ true → EeIn t h (length t))
+      × (1 ≤ auth → EeIn t h ca)
+
+-- ---- Messages received, in order
+
+-- The phases in which handshake messages are still added to the transcript.
+abbrev pub live_phase : Phase → Bool
+live_phase Start = true
+live_phase WaitServerHello = true
+live_phase WaitEncryptedExtensions = true
+live_phase WaitCertificate = true
+live_phase WaitCertificateVerify = true
+live_phase WaitFinished = true
+live_phase _ = false
+
+-- One handshake message m handled: either appended to the transcript t0 (giving t1), or the
+-- transcript is unchanged and no more messages will be added (the connection failed, or the
+-- handshake is over).
+abbrev pub Appended : List ℕ → List ℕ → List ℕ → Phase → Type 0
+Appended t0 t1 m ph1 = (t1 ≡ t0 ++ m) ⊎ ((t1 ≡ t0) × (live_phase ph1 ≡ false))
+
+-- The buffered handshake bytes b0 handled: the new transcript t1 is t0 followed by a prefix of b0
+-- (whole messages, in the order received), and while messages are still being added, nothing was
+-- skipped: t1 ++ b1 (b1 the bytes still buffered) is t0 ++ b0.
+abbrev pub Consumed : List ℕ → List ℕ → List ℕ → List ℕ → Phase → Type 0
+Consumed t0 b0 t1 b1 ph1 =
+    (length t0 ≤ length t1) × (t1 ≡ take (length t1) (t0 ++ b0)) × (live_phase ph1 ≡ true → t1 ++ b1 ≡ t0 ++ b0)

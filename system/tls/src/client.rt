@@ -10,6 +10,8 @@ use crate::messages::{certificate, certificate_verify, client_hello, encrypted_e
 use crate::record::MAX_CONTENT;
 use crate::{Client, Event, Keys, Phase, RecordState, Verifier};
 
+ghost { from native.List use get_or };
+
 /// Alert descriptions (RFC 8446 6.2).
 pub const UNEXPECTED_MESSAGE: u8 = 10;
 pub const BAD_RECORD_MAC: u8 = 20;
@@ -63,7 +65,10 @@ fn take_record(buf: &mut Vec<u8>) -> Taken {
 }
 
 /// The next whole handshake message (header and body) at the front of `buf`, removed from it.
-fn take_message(buf: &mut Vec<u8>) -> Taken {
+fn take_message(buf: &mut Vec<u8>) -> Taken
+    ensures whole { (m : List ℕ) → result ≡ types.Whole m → (buf.old ≡ m ++ buf.new) × (4 ≤ length m) }
+    ensures more { result ≡ types.More → buf.new ≡ buf.old }
+{
     if buf.len() < 4 {
         return Taken::More;
     }
@@ -80,6 +85,7 @@ fn take_message(buf: &mut Vec<u8>) -> Taken {
 /// A record in the clear (RFC 8446 5.1).
 fn plain_record(ty: u8, minor: u8, content: &[u8]) -> Vec<u8>
     requires { length content.now ≤ 16384 }
+    ensures record { result ≡ [ ty, 3, minor, length content.now / 256, length content.now % 256 ] ++ content.now }
 {
     let mut r = Vec::new();
     r.push(ty);
@@ -170,6 +176,13 @@ impl Client {
     /// The ClientHello record. Empty unless the client has not started.
     pub fn start(&mut self) -> Vec<u8>
         ensures same_auth { specs.SameAuth self.old self.new }
+        ensures wire { specs.WireStep self.old.protected self.old.write [] self.new.protected self.new.write result }
+        ensures hello {
+            (result ≡ [])
+            ⊎ ((self.new.phase ≡ types.WaitServerHello)
+               × (self.new.transcript ≡ specs.sent_hello self.old.random self.old.private self.old.name)
+               × (result ≡ [ 22, 3, 1, length self.new.transcript / 256, length self.new.transcript % 256 ] ++ self.new.transcript))
+        }
     {
         match self.phase {
             Phase::Start => {}
@@ -199,6 +212,8 @@ impl Client {
     fn fail(&mut self, desc: u8, out: &mut Vec<u8>, events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
         ensures same_auth { specs.SameAuth self.old self.new }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
+        ensures closes { (self.new.transcript ≡ self.old.transcript) × (self.new.hsbuf ≡ self.old.hsbuf) × (specs.live_phase self.new.phase ≡ false) }
     {
         match self.phase {
             Phase::Closed => return,
@@ -218,9 +233,13 @@ impl Client {
 
     /// ServerHello: the shared secret, the handshake traffic keys.
     fn on_server_hello(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
-        requires { 4 ≤ length msg.now }
+        requires { (4 ≤ length msg.now) × (get_or msg.now 0 0 ≡ 2) }
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
         ensures same_auth { specs.SameAuth self.old self.new }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
+        ensures appended { specs.Appended self.old.transcript self.new.transcript msg.now self.new.phase }
+        ensures frozen { specs.live_phase self.old.phase ≡ false → (self.new.transcript ≡ self.old.transcript) × (specs.live_phase self.new.phase ≡ false) }
+        ensures hsbuf { self.new.hsbuf ≡ self.old.hsbuf }
     {
         match self.phase {
             Phase::WaitServerHello => {}
@@ -273,6 +292,10 @@ impl Client {
     fn on_finished(&mut self, msg: &[u8], out: &mut Vec<u8>, events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
         ensures same_auth { specs.SameAuth self.old self.new }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
+        ensures appended { specs.Appended self.old.transcript self.new.transcript msg.now self.new.phase }
+        ensures frozen { specs.live_phase self.old.phase ≡ false → (self.new.transcript ≡ self.old.transcript) × (specs.live_phase self.new.phase ≡ false) }
+        ensures hsbuf { self.new.hsbuf ≡ self.old.hsbuf }
     {
         match self.phase {
             Phase::WaitFinished => {}
@@ -329,6 +352,10 @@ impl Client {
         }
         ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
         ensures name { self.new.name ≡ self.old.name }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
+        ensures appended { specs.Appended self.old.transcript self.new.transcript msg.now self.new.phase }
+        ensures frozen { specs.live_phase self.old.phase ≡ false → (self.new.transcript ≡ self.old.transcript) × (specs.live_phase self.new.phase ≡ false) }
+        ensures hsbuf { self.new.hsbuf ≡ self.old.hsbuf }
     {
         let ty = msg[0];
         match self.phase {
@@ -427,6 +454,8 @@ impl Client {
         }
         ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
         ensures name { self.new.name ≡ self.old.name }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
+        ensures consumed { specs.Consumed self.old.transcript self.old.hsbuf self.new.transcript self.new.hsbuf self.new.phase }
     {
         let mut fuel = self.hsbuf.len();
         while fuel > 0 {
@@ -455,6 +484,7 @@ impl Client {
     fn on_alert(&mut self, content: &[u8], events: &mut Vec<Event>)
         ensures progress { specs.Progress self.old.verified self.new.verified events.old events.new }
         ensures same_auth { specs.SameAuth self.old self.new }
+        ensures keep { (self.new.write ≡ self.old.write) × (self.new.protected ≡ self.old.protected) }
     {
         self.phase = Phase::Closed;
         if content.len() == 2 && content[1] == 0 {
@@ -476,6 +506,7 @@ impl Client {
         }
         ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
         ensures name { self.new.name ≡ self.old.name }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
     {
         let ty = rec[0];
         let handshaking = match self.phase {
@@ -523,6 +554,7 @@ impl Client {
         }
         ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
         ensures name { self.new.name ≡ self.old.name }
+        ensures wire { specs.WireFrom self.old.protected self.old.write out.old self.new.protected self.new.write out.new }
     {
         if inner == 22 && content.len() > 0 {
             self.hsbuf.extend_from_bytes(&content);
@@ -559,6 +591,7 @@ impl Client {
         }
         ensures stays { (a : V) → V-Verifier.same a v.old → V-Verifier.same a v.new }
         ensures name { self.new.name ≡ self.old.name }
+        ensures wire { specs.WireStep self.old.protected self.old.write [] self.new.protected self.new.write result.0 }
     {
         let mut out = Vec::new();
         let mut events = Vec::new();
@@ -593,6 +626,13 @@ impl Client {
         ensures monotone { self.old.verified ≡ true → self.new.verified ≡ true }
         ensures sent_after_finished { (r : List ℕ) → result ≡ Some r → self.old.verified ≡ true }
         ensures same_auth { specs.SameAuth self.old self.new }
+        ensures wire { specs.WireStep self.old.protected self.old.write [] self.new.protected self.new.write (specs.opt_bytes result) }
+        ensures sealed {
+            (r : List ℕ) → result ≡ Some r →
+                (self.old.protected ≡ true) × (self.new.protected ≡ true) × specs.Legal true (specs.data_acts data.now)
+                × (r ≡ specs.emit true self.old.write (specs.data_acts data.now))
+                × (self.new.write ≡ specs.end_w self.old.write (specs.data_acts data.now))
+        }
     {
         match self.phase {
             Phase::Established => {}
@@ -621,6 +661,7 @@ impl Client {
     pub fn close(&mut self) -> Vec<u8>
         ensures same_auth { specs.SameAuth self.old self.new }
         ensures monotone { self.old.verified ≡ true → self.new.verified ≡ true }
+        ensures wire { specs.WireStep self.old.protected self.old.write [] self.new.protected self.new.write result }
     {
         let mut out = Vec::new();
         match self.phase {

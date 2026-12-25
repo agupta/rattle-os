@@ -1,0 +1,298 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Wire ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use append-nil, append_assoc, map
+from native.List use length-drop, length-take, take-append-drop, drop-take, drop-drop, take_of_length-le, drop_of_length-le
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.tls.types use Keys, RecordState, Phase, Established
+from Rattle.tls.specs.Client use keyed_phase
+from Rattle.tls.specs.Record use seal_out, seal_next, fresh
+from Rattle.tls.specs.Wire use
+    Act, seal_act, burn, install, clear, opt_bytes, act_out, act_w, act_p, act_ok, emit, end_w, end_p, Legal, WireStep, WireFrom, WireOk, start_phase, est_phase,
+    chunks_f, chunks, data_acts, burn_acts, concat, SendInv
+
+-- ---- Traces compose
+
+pub emit-append : (p : Bool) (w : RecordState) (xs ys : List Act)
+    → emit p w (xs ++ ys) ≡ emit p w xs ++ emit (end_p p xs) (end_w w xs) ys
+emit-append p w [] ys = refl
+emit-append p w (a ∷ xs) ys =
+    ap (λ e. act_out w a ++ e) (emit-append (act_p p a) (act_w w a) xs ys)
+    ∙ sym (append_assoc (act_out w a) (emit (act_p p a) (act_w w a) xs) (emit (end_p (act_p p a) xs) (end_w (act_w w a) xs) ys))
+
+pub end_w-append : (w : RecordState) (xs ys : List Act) → end_w w (xs ++ ys) ≡ end_w (end_w w xs) ys
+end_w-append w [] ys = refl
+end_w-append w (a ∷ xs) ys = end_w-append (act_w w a) xs ys
+
+pub end_p-append : (p : Bool) (xs ys : List Act) → end_p p (xs ++ ys) ≡ end_p (end_p p xs) ys
+end_p-append p [] ys = refl
+end_p-append p (a ∷ xs) ys = end_p-append (act_p p a) xs ys
+
+pub legal-append : (p : Bool) (xs ys : List Act) → Legal p xs → Legal (end_p p xs) ys → Legal p (xs ++ ys)
+legal-append p [] ys l1 l2 = l2
+legal-append p (a ∷ xs) ys l1 l2 = (l1.0, legal-append (act_p p a) xs ys l1.1 l2)
+
+-- ---- WireStep: reflexive, transitive, and one step per action
+
+pub ws-refl : (p : Bool) (w : RecordState) (o : List ℕ) → WireStep p w o p w o
+ws-refl p w o = ([], tt, sym (append-nil o), refl, refl)
+
+pub ws-trans : (p0 p1 p2 : Bool) (w0 w1 w2 : RecordState) (o0 o1 o2 : List ℕ)
+    → WireStep p0 w0 o0 p1 w1 o1 → WireStep p1 w1 o1 p2 w2 o2 → WireStep p0 w0 o0 p2 w2 o2
+ws-trans p0 p1 p2 w0 w1 w2 o0 o1 o2 s t =
+    let xs = s.0 in
+    let ys = t.0 in
+    let ep : end_p p0 xs ≡ p1 = sym s.3 in
+    let ew : end_w w0 xs ≡ w1 = sym s.4 in
+    let lg : Legal p0 (xs ++ ys) = legal-append p0 xs ys s.1 (subst (λ q. Legal q ys) (sym ep) t.1) in
+    let em : emit p0 w0 (xs ++ ys) ≡ emit p0 w0 xs ++ emit p1 w1 ys =
+        emit-append p0 w0 xs ys ∙ ap (λ q. emit p0 w0 xs ++ emit q (end_w w0 xs) ys) ep ∙ ap (λ v. emit p0 w0 xs ++ emit p1 v ys) ew in
+    let out : o2 ≡ o0 ++ emit p0 w0 (xs ++ ys) =
+        t.2 ∙ ap (λ o. o ++ emit p1 w1 ys) s.2 ∙ append_assoc o0 (emit p0 w0 xs) (emit p1 w1 ys) ∙ ap (λ e. o0 ++ e) (sym em) in
+    (xs ++ ys, lg, out, t.3 ∙ ap (λ q. end_p q ys) (sym ep) ∙ sym (end_p-append p0 xs ys),
+     t.4 ∙ ap (λ v. end_w v ys) (sym ew) ∙ sym (end_w-append w0 xs ys))
+
+-- One action, with the new state and output given by equations (so that answers need no `rw`).
+pub ws-one : (p p' : Bool) (w w' : RecordState) (o o' : List ℕ) (a : Act)
+    → act_ok p a → p' ≡ act_p p a → w' ≡ act_w w a → o' ≡ o ++ act_out w a → WireStep p w o p' w' o'
+ws-one p p' w w' o o' a ok ep ew eo =
+    ([ a ], (ok, tt), eo ∙ ap (λ e. o ++ e) (sym (append-nil (act_out w a))), ep, ew)
+
+pub ws-seal : (p p' : Bool) (w w' : RecordState) (o o' : List ℕ) (ty : ℕ) (c : List ℕ) (res : Option (List ℕ))
+    → p ≡ true → 0 < ty → length c ≤ 16384 → p' ≡ p → w' ≡ seal_next w → res ≡ seal_out w ty c
+    → o' ≡ o ++ opt_bytes res → WireStep p w o p' w' o'
+ws-seal p p' w w' o o' ty c res pt tp cl ep ew er eo =
+    ws-one p p' w w' o o' (seal_act ty c) (pt, tp, cl) ep ew (eo ∙ ap (λ r. o ++ opt_bytes r) er)
+
+pub ws-clear : (p p' : Bool) (w w' : RecordState) (o o' b : List ℕ)
+    → p ≡ false → p' ≡ p → w' ≡ w → o' ≡ o ++ b → WireStep p w o p' w' o'
+ws-clear p p' w w' o o' b pf ep ew eo = ws-one p p' w w' o o' (clear b) pf ep ew eo
+
+pub ws-install : (p p' : Bool) (w w' : RecordState) (o o' : List ℕ) (k : Keys)
+    → p' ≡ true → w' ≡ fresh k → o' ≡ o → WireStep p w o p' w' o'
+ws-install p p' w w' o o' k ep ew eo = ws-one p p' w w' o o' (install k) tt ep ew (eo ∙ sym (append-nil o))
+
+-- Nothing written, nothing changed.
+pub ws-same : (p p' : Bool) (w w' : RecordState) (o o' : List ℕ) → p' ≡ p → w' ≡ w → o' ≡ o → WireStep p w o p' w' o'
+ws-same p p' w w' o o' ep ew eo = ([], tt, eo ∙ sym (append-nil o), ep, ew)
+
+-- ---- The invariant WireOk across phase changes
+
+-- From one phase between ServerHello and the server's Finished to another.
+pub wire-keyed : (ph ph' : Phase) (v p : Bool) → keyed_phase ph ≡ true → keyed_phase ph' ≡ true → WireOk ph v p → WireOk ph' v p
+wire-keyed ph ph' v p k k' ok =
+    let pt : p ≡ true = ok.1 k in
+    (λ s. absurd (grind_qf only (s, k')), λ _. pt, λ e. absurd (grind_qf only (e, k')))
+
+-- From such a phase to Established, verified.
+pub wire-est : (ph : Phase) (v p : Bool) → keyed_phase ph ≡ true → WireOk ph v p → WireOk Established true p
+wire-est ph v p k ok =
+    let pt : p ≡ true = ok.1 k in
+    (λ s. absurd (grind_qf only (s)), λ k2. absurd (grind_qf only (k2)), λ _. (pt, refl))
+
+-- A sealing whose record was written (Some) or that refused (None).
+pub ws-seal-some : (p p' : Bool) (w w' : RecordState) (o o' : List ℕ) (ty : ℕ) (c : List ℕ) (res : Option (List ℕ)) (r : List ℕ)
+    → p ≡ true → 0 < ty → length c ≤ 16384 → p' ≡ p → w' ≡ seal_next w → res ≡ seal_out w ty c
+    → res ≡ Some r → o' ≡ o ++ r → WireStep p w o p' w' o'
+ws-seal-some p p' w w' o o' ty c res r pt tp cl ep ew er es eo =
+    ws-seal p p' w w' o o' ty c res pt tp cl ep ew er (eo ∙ ap (λ x. o ++ opt_bytes x) (sym es))
+
+pub ws-seal-none : (p p' : Bool) (w w' : RecordState) (o o' : List ℕ) (ty : ℕ) (c : List ℕ) (res : Option (List ℕ))
+    → p ≡ true → 0 < ty → length c ≤ 16384 → p' ≡ p → w' ≡ seal_next w → res ≡ seal_out w ty c
+    → res ≡ None → o' ≡ o → WireStep p w o p' w' o'
+ws-seal-none p p' w w' o o' ty c res pt tp cl ep ew er es eo =
+    ws-seal p p' w w' o o' ty c res pt tp cl ep ew er (eo ∙ sym (append-nil o) ∙ ap (λ x. o ++ opt_bytes x) (sym es))
+
+-- ---- WireFrom and WireStep
+
+pub ws-from : (p1 p2 : Bool) (w1 w2 : RecordState) (o1 o2 : List ℕ) → WireStep p1 w1 o1 p2 w2 o2 → WireFrom p1 w1 o1 p2 w2 o2
+ws-from p1 p2 w1 w2 o1 o2 s = λ p w o h. ws-trans p p1 p2 w w1 w2 o o1 o2 h s
+
+pub from-ws : (p1 p2 : Bool) (w1 w2 : RecordState) (o1 o2 : List ℕ) → WireFrom p1 w1 o1 p2 w2 o2 → WireStep p1 w1 o1 p2 w2 o2
+from-ws p1 p2 w1 w2 o1 o2 f = f p1 w1 o1 (ws-refl p1 w1 o1)
+
+pub wf-trans : (p0 p1 p2 : Bool) (w0 w1 w2 : RecordState) (o0 o1 o2 : List ℕ)
+    → WireFrom p0 w0 o0 p1 w1 o1 → WireFrom p1 w1 o1 p2 w2 o2 → WireFrom p0 w0 o0 p2 w2 o2
+wf-trans p0 p1 p2 w0 w1 w2 o0 o1 o2 f g = λ p w o h. g p w o (f p w o h)
+
+pub wf-refl : (p : Bool) (w : RecordState) (o : List ℕ) → WireFrom p w o p w o
+wf-refl p w o = λ p' w' o' h. h
+
+-- ---- Fragments of application data
+
+pub bool-split : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-split true = inl refl
+bool-split false = inr refl
+
+pub nil-of-length : (d : List ℕ) → length d ≡ 0 → d ≡ []
+nil-of-length [] e = refl
+nil-of-length (x ∷ xs) e = absurd (grind (e, lengths))
+
+pub chunks-step : (f : ℕ) (d : List ℕ) → chunks_f (suc f) d ≡ cond (eqb (length d) 0) [] (take 16384 d ∷ chunks_f f (drop 16384 d))
+chunks-step f d = refl
+
+pub chunks-fuel : (f g : ℕ) (d : List ℕ) → length d ≤ f → length d ≤ g → chunks_f f d ≡ chunks_f g d
+chunks-fuel zero zero d a b = refl
+chunks-fuel zero (suc g) d a b =
+    let e : eqb (length d) 0 ≡ true = grind (a) in
+    sym (ap (λ x. cond x [] (take 16384 d ∷ chunks_f g (drop 16384 d))) e)
+chunks-fuel (suc f) zero d a b =
+    let e : eqb (length d) 0 ≡ true = grind (b) in
+    ap (λ x. cond x [] (take 16384 d ∷ chunks_f f (drop 16384 d))) e
+chunks-fuel (suc f) (suc g) d a b =
+    let ld : length (drop 16384 d) ≡ length d - 16384 = length-drop 16384 d in
+    let ih : chunks_f f (drop 16384 d) ≡ chunks_f g (drop 16384 d) = chunks-fuel f g (drop 16384 d) (omega (ld, a)) (omega (ld, b)) in
+    ap (λ r. cond (eqb (length d) 0) [] (take 16384 d ∷ r)) ih
+
+pub chunks-cons-at : (d : List ℕ) (m : ℕ) → length d ≡ suc m → chunks d ≡ take 16384 d ∷ chunks (drop 16384 d)
+chunks-cons-at d m e =
+    let z : eqb (length d) 0 ≡ false = grind (e) in
+    let s1 : chunks_f (suc m) d ≡ take 16384 d ∷ chunks_f m (drop 16384 d) =
+        ap (λ x. cond x [] (take 16384 d ∷ chunks_f m (drop 16384 d))) z in
+    let ld : length (drop 16384 d) ≡ length d - 16384 = length-drop 16384 d in
+    let s2 : chunks_f m (drop 16384 d) ≡ chunks_f (length (drop 16384 d)) (drop 16384 d) =
+        chunks-fuel m (length (drop 16384 d)) (drop 16384 d) (omega (ld, e)) (omega) in
+    ap (λ k. chunks_f k d) e ∙ s1 ∙ ap (λ r. take 16384 d ∷ r) s2
+
+pub chunks-cons : (d : List ℕ) → 0 < length d → chunks d ≡ take 16384 d ∷ chunks (drop 16384 d)
+chunks-cons d p = chunks-cons-at d (length d - 1) (omega)
+
+pub chunks-empty : (d : List ℕ) → length d ≡ 0 → chunks d ≡ []
+chunks-empty d e = ap (λ k. chunks_f k d) e
+
+-- Every fragment has at most 2^14 bytes, so the traces are legal once keys are installed.
+pub legal-data-f : (f : ℕ) (d : List ℕ) → Legal true (map (λ c. seal_act 23 c) (chunks_f f d))
+legal-data-f zero d = tt
+legal-data-f (suc f) d =
+    elim (bool-split (eqb (length d) 0)) [
+      inl t ↦ rw (chunks-step f d, t) tt
+    | inr t ↦ rw (chunks-step f d, t) ((refl, omega, omega (length-take 16384 d)), legal-data-f f (drop 16384 d)) ]
+
+pub legal-burn-f : (f : ℕ) (d : List ℕ) → Legal true (map (λ c. burn 23 c) (chunks_f f d))
+legal-burn-f zero d = tt
+legal-burn-f (suc f) d =
+    elim (bool-split (eqb (length d) 0)) [
+      inl t ↦ rw (chunks-step f d, t) tt
+    | inr t ↦ rw (chunks-step f d, t) ((refl, omega, omega (length-take 16384 d)), legal-burn-f f (drop 16384 d)) ]
+
+pub legal-data : (d : List ℕ) → Legal true (data_acts d)
+legal-data d = legal-data-f (length d) d
+
+pub legal-burn : (d : List ℕ) → Legal true (burn_acts d)
+legal-burn d = legal-burn-f (length d) d
+
+-- The fragments put back together are the data.
+pub concat-chunks-f : (f : ℕ) (d : List ℕ) → length d ≤ f → concat (chunks_f f d) ≡ d
+concat-chunks-f zero d a = let e : d ≡ [] = nil-of-length d (omega) in sym e
+concat-chunks-f (suc f) d a =
+    elim (bool-split (eqb (length d) 0)) [
+      inl t ↦ rw (chunks-step f d, t) (sym (nil-of-length d (grind (t))))
+    | inr t ↦
+        let ld : length (drop 16384 d) ≡ length d - 16384 = length-drop 16384 d in
+        let nz : 0 < length d = grind (t) in
+        rw (chunks-step f d, t, concat-chunks-f f (drop 16384 d) (omega (ld, a, nz))) (take-append-drop 16384 d) ]
+
+pub concat-chunks : (d : List ℕ) → concat (chunks d) ≡ d
+concat-chunks d = concat-chunks-f (length d) d (omega)
+
+-- Once a direction has failed, sealing changes nothing.
+pub burn-failed : (w : RecordState) (cs : List (List ℕ)) → w.failed ≡ true → end_w w (map (λ c. burn 23 c) cs) ≡ w
+burn-failed w [] f = refl
+burn-failed w (c ∷ cs) f =
+    let s : seal_next w ≡ w = rw f refl in
+    ap (λ v. end_w v (map (λ c. burn 23 c) cs)) s ∙ burn-failed w cs f
+
+-- ---- send's loop
+
+-- The fragment the loop slices at offset `at`, n bytes long (2^14, or what is left), is the next
+-- fragment of the data from `at`, and the rest starts at at + n.
+pub slice-chunk : (d : List ℕ) (at n : ℕ) → at < length d
+    → ((n ≡ 16384) × (16384 < length d - at)) ⊎ ((n ≡ length d - at) × (length d - at ≤ 16384))
+    → (drop at (take (at + n) d) ≡ take 16384 (drop at d)) × (drop 16384 (drop at d) ≡ drop (at + n) d)
+slice-chunk d at n lt cases =
+    let dt : drop at (take (at + n) d) ≡ take (at + n - at) (drop at d) = drop-take at (at + n) d in
+    let ld : length (drop at d) ≡ length d - at = length-drop at d in
+    elim cases [
+      inl k ↦
+        let e1 : at + n - at ≡ 16384 = omega (k.0) in
+        let e2 : at + 16384 ≡ at + n = omega (k.0) in
+        (dt ∙ ap (λ i. take i (drop at d)) e1, drop-drop 16384 at d ∙ ap (λ i. drop i d) e2)
+    | inr k ↦
+        let e1 : at + n - at ≡ n = omega in
+        let t1 : take n (drop at d) ≡ drop at d = take_of_length-le (drop at d) {i = n} (omega (ld, k.0)) in
+        let t2 : take 16384 (drop at d) ≡ drop at d = take_of_length-le (drop at d) {i = 16384} (omega (ld, k.1)) in
+        let d1 : drop 16384 (drop at d) ≡ [] = drop_of_length-le (drop at d) {i = 16384} (omega (ld, k.1)) in
+        let d2 : drop (at + n) d ≡ [] = drop_of_length-le d {i = at + n} (omega (k.0)) in
+        (dt ∙ ap (λ i. take i (drop at d)) e1 ∙ t1 ∙ sym t2, d1 ∙ sym d2) ]
+
+pub chunks-next : (d c : List ℕ) (at n : ℕ) → at < length d
+    → ((n ≡ 16384) × (16384 < length d - at)) ⊎ ((n ≡ length d - at) × (length d - at ≤ 16384))
+    → c ≡ drop at (take (at + n) d) → chunks (drop at d) ≡ c ∷ chunks (drop (at + n) d)
+chunks-next d c at n lt cases ec =
+    let sl = slice-chunk d at n lt cases in
+    let ld : length (drop at d) ≡ length d - at = length-drop at d in
+    let cc : c ≡ take 16384 (drop at d) = ec ∙ sl.0 in
+    chunks-cons (drop at d) (omega (ld, lt))
+      ∙ ap (λ x. x ∷ chunks (drop 16384 (drop at d))) (sym cc) ∙ ap (λ y. c ∷ chunks y) sl.1
+
+-- One fragment sealed and written.
+pub send-step : (w0 w w' : RecordState) (d o r c : List ℕ) (at n : ℕ) → at < length d
+    → ((n ≡ 16384) × (16384 < length d - at)) ⊎ ((n ≡ length d - at) × (length d - at ≤ 16384))
+    → c ≡ drop at (take (at + n) d) → seal_out w 23 c ≡ Some r → w' ≡ seal_next w
+    → SendInv w0 d at o w → SendInv w0 d (at + n) (o ++ r) w'
+send-step w0 w w' d o r c at n lt cases ec es ew inv =
+    let rest = chunks (drop (at + n) d) in
+    let cs : chunks (drop at d) ≡ c ∷ rest = chunks-next d c at n lt cases ec in
+    let e0 : emit true w (map (λ x. seal_act 23 x) (chunks (drop at d))) ≡ r ++ emit true w' (map (λ x. seal_act 23 x) rest) =
+        ap (λ l. emit true w (map (λ x. seal_act 23 x) l)) cs
+          ∙ ap (λ q. opt_bytes q ++ emit true (seal_next w) (map (λ x. seal_act 23 x) rest)) es
+          ∙ ap (λ v. r ++ emit true v (map (λ x. seal_act 23 x) rest)) (sym ew) in
+    let e1 : end_w w (map (λ x. seal_act 23 x) (chunks (drop at d))) ≡ end_w w' (map (λ x. seal_act 23 x) rest) =
+        ap (λ l. end_w w (map (λ x. seal_act 23 x) l)) cs ∙ ap (λ v. end_w v (map (λ x. seal_act 23 x) rest)) (sym ew) in
+    let e2 : end_w w (map (λ x. burn 23 x) (chunks (drop at d))) ≡ end_w w' (map (λ x. burn 23 x) rest) =
+        ap (λ l. end_w w (map (λ x. burn 23 x) l)) cs ∙ ap (λ v. end_w v (map (λ x. burn 23 x) rest)) (sym ew) in
+    (append_assoc o r (emit true w' (map (λ x. seal_act 23 x) rest)) ∙ ap (λ e. o ++ e) (sym e0) ∙ inv.0,
+     sym e1 ∙ inv.1, sym e2 ∙ inv.2)
+
+-- emit, end_p of the traces of data.
+pub emit-burns : (p : Bool) (w : RecordState) (cs : List (List ℕ)) → emit p w (map (λ c. burn 23 c) cs) ≡ []
+emit-burns p w [] = refl
+emit-burns p w (c ∷ cs) = emit-burns p (seal_next w) cs
+
+pub end_p-burns : (p : Bool) (cs : List (List ℕ)) → end_p p (map (λ c. burn 23 c) cs) ≡ p
+end_p-burns p [] = refl
+end_p-burns p (c ∷ cs) = end_p-burns p cs
+
+pub end_p-seals : (p : Bool) (cs : List (List ℕ)) → end_p p (map (λ c. seal_act 23 c) cs) ≡ p
+end_p-seals p [] = refl
+end_p-seals p (c ∷ cs) = end_p-seals p cs
+
+-- Sending fails at offset `at` (the seal refused): nothing written; the trace is the whole data's
+-- records, sealed and dropped (the direction has failed, so sealing the rest changes nothing).
+pub send-fail : (w0 w w' : RecordState) (d o c : List ℕ) (at n : ℕ) (p : Bool) → at < length d
+    → ((n ≡ 16384) × (16384 < length d - at)) ⊎ ((n ≡ length d - at) × (length d - at ≤ 16384))
+    → c ≡ drop at (take (at + n) d) → w' ≡ seal_next w → w'.failed ≡ true → p ≡ true
+    → SendInv w0 d at o w → WireStep p w0 [] p w' []
+send-fail w0 w w' d o c at n p lt cases ec ew wf pt inv =
+    let rest = chunks (drop (at + n) d) in
+    let cs : chunks (drop at d) ≡ c ∷ rest = chunks-next d c at n lt cases ec in
+    let e2 : end_w w (map (λ x. burn 23 x) (chunks (drop at d))) ≡ w' =
+        ap (λ l. end_w w (map (λ x. burn 23 x) l)) cs ∙ ap (λ v. end_w v (map (λ x. burn 23 x) rest)) (sym ew)
+          ∙ burn-failed w' rest wf in
+    (burn_acts d, subst (λ q. Legal q (burn_acts d)) (sym pt) (legal-burn d), sym (emit-burns p w0 (chunks d)),
+     sym (end_p-burns p (chunks d)), sym e2 ∙ inv.2)
+
+-- The loop ends with all the data sent.
+pub send-done : (w0 w : RecordState) (d o : List ℕ) (at : ℕ) → length d ≤ at → SendInv w0 d at o w
+    → (o ≡ emit true w0 (data_acts d)) × (w ≡ end_w w0 (data_acts d))
+send-done w0 w d o at le inv =
+    let e : chunks (drop at d) ≡ [] = ap chunks (drop_of_length-le d {i = at} le) in
+    (sym (append-nil o) ∙ ap (λ l. o ++ emit true w (map (λ x. seal_act 23 x) l)) (sym e) ∙ inv.0,
+     ap (λ l. end_w w (map (λ x. seal_act 23 x) l)) (sym e) ∙ inv.1)
