@@ -883,3 +883,16 @@ Steps, each proved and committed: (1) `host::Shell` over `&mut Lazy` with its co
 2. **gif**: a new crate `system/gif` in the shape of `png`: `decode(limit, bytes) -> Option<Image>` (same `Image` type the browser takes from png/jpeg), GIF87a/89a, first frame only, global/local colour table, LZW with variable code size and clear/end codes, interlaced frames, transparency index composited like png's alpha (see how nav's `decode_image` composites), frame placed on the logical screen. Spec + Python model checked against Pillow on locally generated files; code proved `≡` spec, total, bounded memory, refuses everything else.
 3. **nav**: one added arm in `decode_image` (GIF signature) with its theorem extended the same way; touch nothing else in nav (another agent is editing nav's `store:` path).
 4. tests: add an interlaced PNG and a GIF to tests/web.py's picture page only if 1-3 are done.
+
+## forms: typing into pages (branch `forms`) — wave 17
+
+Goal: a page's `<form>` with text fields and a submit button works in the browser (standalone `browse/web` and desktop browser windows), for `method=get` and `method=post` with `application/x-www-form-urlencoded`.
+
+Owns: `system/html` (form elements only), `system/doc` (a field/button block or span kind), `system/browse` (focus and editing of a field, drawing), `system/nav` (submission), `system/fetch` + `system/wire` (request body for POST: `Content-Length`, `Content-Type`), desktop/web key routing only.
+
+Steps, each proved and committed:
+1. **wire/fetch**: POST with a body; request-bytes theorem extended (the bytes sent are exactly `request_bytes method target headers body`); GET statements unchanged. Redirect rules: 303 (and 301/302 after POST) continue as GET without the body; 307/308 after POST are refused (shown as an error), never re-sent silently.
+2. **doc + html**: `input type=text|search|hidden|submit` (others shown as a label, not submitted except `hidden`), `textarea` (single-line edit is acceptable), `button`, `form action method`. A new `forms doc` list: for each form its resolved action, method and ordered fields (name, initial value, kind). Theorem in the shape of `targets`: every form action is the resolved `action` of a `form` on the page; field names/values are the page's attribute bytes. Existing clauses keep their statements.
+3. **browse**: n/p selection also visits fields and submit buttons; Enter on a field starts editing (reuse `edit`'s proved line-editing by character if it fits), Enter again or on a button submits. Editing state is per page; drawing proved in bounds like pictures.
+4. **nav**: `submit` builds the urlencoded body (spec: exact percent-encoding per the URL standard's form-urlencoded serializer, proved `≡` spec; round-trip lemma decode∘encode = id), GET appends `?query` replacing any existing query, POST sends the body. Scheme rules as for navigation: a form on an https page never submits to http (refused with a message). Theorem: the request made is exactly the one the spec derives from the page's form and the user's field values.
+5. tests: `tests/web.py`'s server gets an echo endpoint for GET and POST; type into a field over QMP, submit, compare screen dumps with the model.
