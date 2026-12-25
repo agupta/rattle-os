@@ -1,6 +1,7 @@
 //! Selector lists (`specs/Select.antt`). Each method equals the spec function of the same name.
 
 use crate::bytes::{at, ident_ok, inc, is_name, is_ws, lower, same, starts};
+use crate::value::{all_digits, dec};
 use crate::{Part, Selector, Simple, Sp};
 use std::mem;
 
@@ -19,25 +20,36 @@ impl Sp {
             aop: 0,
             q: 0,
             depth: 0,
+            nots: Vec::new(),
+            elt: 0,
+            fname: Vec::new(),
         }
+    }
+
+    fn cempty(&self) -> bool
+        ensures { result ≡ specs.cempty self.now }
+    {
+        self.cur.len() == 0 && self.nots.len() == 0
     }
 
     fn push_part(&mut self)
         ensures { self.new ≡ specs.push_part self.old }
     {
-        if self.cur.len() != 0 {
+        if !self.cempty() {
             let simples = mem::replace(&mut self.cur, Vec::new());
-            self.parts.push(Part { comb: self.comb, simples });
+            let nots = mem::replace(&mut self.nots, Vec::new());
+            self.parts.push(Part { comb: self.comb, simples, nots });
         }
     }
 
     fn end_sel(&mut self)
         ensures { self.new ≡ specs.end_sel self.old }
     {
-        let invalid = self.mode == 14 || (self.cur.len() == 0 && self.comb == 2);
+        let invalid = self.mode == 14 || (self.cempty() && 2 <= self.comb);
+        let elt = self.elt;
         self.push_part();
         let parts = mem::replace(&mut self.parts, Vec::new());
-        let sel = if invalid || parts.len() == 0 { never_sel(parts) } else { Selector { parts } };
+        let sel = if invalid || parts.len() == 0 { never_sel(parts) } else { Selector { parts, elt } };
         let mut out = mem::replace(&mut self.out, Vec::new());
         out.push(sel);
         *self = Sp::new(out);
@@ -77,14 +89,14 @@ impl Sp {
         self.bad_step(b);
     }
 
-    fn child(&mut self, b: u8)
-        ensures { self.new ≡ specs.child self.old b }
+    fn comb_at(&mut self, b: u8, c: u8)
+        ensures { self.new ≡ specs.comb_at self.old b c }
     {
-        if 0 < self.cur.len() {
+        if !self.cempty() {
             self.push_part();
-            self.comb = 2;
+            self.comb = c;
         } else if 0 < self.parts.len() && self.comb == 1 {
-            self.comb = 2;
+            self.comb = c;
         } else {
             self.bad(b);
         }
@@ -93,17 +105,28 @@ impl Sp {
     fn mode0(&mut self, b: u8)
         ensures { self.new ≡ specs.mode0 self.old b }
     {
-        if is_ws(b) {
-            if 0 < self.cur.len() {
+        if 0 < self.elt {
+            if is_ws(b) {
+            } else if b == 44 {
+                self.end_sel();
+            } else {
+                self.bad(b);
+            }
+        } else if is_ws(b) {
+            if !self.cempty() {
                 self.push_part();
                 self.comb = 1;
             }
         } else if b == 62 {
-            self.child(b);
+            self.comb_at(b, 2);
+        } else if b == 43 {
+            self.comb_at(b, 3);
+        } else if b == 126 {
+            self.comb_at(b, 4);
         } else if b == 44 {
             self.end_sel();
         } else if is_name(b) {
-            if self.cur.len() == 0 {
+            if self.cempty() {
                 self.mode = 1;
                 let mut n = Vec::new();
                 n.push(lower(b));
@@ -112,7 +135,7 @@ impl Sp {
                 self.bad(b);
             }
         } else if b == 42 {
-            if self.cur.len() == 0 {
+            if self.cempty() {
                 let mut c = Vec::new();
                 c.push(Simple::Universal);
                 self.cur = c;
@@ -175,20 +198,30 @@ impl Sp {
         }
     }
 
+    fn set_elt(&mut self, e: u8)
+        ensures { self.new ≡ specs.set_elt self.old e }
+    {
+        if self.cempty() {
+            let mut c = Vec::new();
+            c.push(Simple::Universal);
+            self.cur = c;
+        }
+        self.mode = 0;
+        self.elt = e;
+    }
+
     fn fin_pseudo(&mut self)
         ensures { self.new ≡ specs.fin_pseudo self.old }
     {
         if ident_ok(self.buf.as_slice()) {
-            let n = self.buf.as_slice();
-            let x = if same(n, b"link") {
-                Simple::Link
-            } else if same(n, b"first-child") {
-                Simple::FirstChild
+            let e = elt_of(self.buf.as_slice());
+            if 0 < e {
+                self.set_elt(e);
             } else {
-                Simple::Never
-            };
-            self.cur.push(x);
-            self.mode = 0;
+                let x = pseudo_of(self.buf.as_slice());
+                self.cur.push(x);
+                self.mode = 0;
+            }
         } else {
             self.go_bad();
         }
@@ -199,11 +232,89 @@ impl Sp {
     {
         if is_name(b) {
             self.buf.push(lower(b));
+        } else if b == 58 && self.buf.len() == 0 {
+            self.mode = 16;
         } else if b == 40 {
-            self.bad(b);
+            if ident_ok(self.buf.as_slice()) {
+                let n = mem::replace(&mut self.buf, Vec::new());
+                self.fname = n;
+                self.mode = 15;
+                self.buf = Vec::new();
+                self.depth = 0;
+                self.q = 0;
+            } else {
+                self.bad(b);
+            }
         } else {
             self.fin_pseudo();
             self.again(b);
+        }
+    }
+
+    fn fin_pelt(&mut self)
+        ensures { self.new ≡ specs.fin_pelt self.old }
+    {
+        let e = elt_of(self.buf.as_slice());
+        if 0 < e {
+            self.set_elt(e);
+        } else {
+            self.go_bad();
+        }
+    }
+
+    fn pelt_step(&mut self, b: u8)
+        ensures { self.new ≡ specs.pelt_step self.old b }
+    {
+        if is_name(b) {
+            self.buf.push(lower(b));
+        } else {
+            self.fin_pelt();
+            self.again(b);
+        }
+    }
+
+    fn fin_fn(&mut self)
+        ensures { self.new ≡ specs.fin_fn self.old }
+    {
+        if same(self.fname.as_slice(), b"nth-child") {
+            match nth_of(self.buf.as_slice()) {
+                None => self.go_bad(),
+                Some(t) => {
+                    self.cur.push(Simple::Nth(t.0, t.1, t.2, t.3));
+                    self.mode = 0;
+                    self.buf = Vec::new();
+                }
+            }
+        } else if same(self.fname.as_slice(), b"not") {
+            self.go_bad();
+        } else {
+            self.cur.push(Simple::Never);
+            self.mode = 0;
+            self.buf = Vec::new();
+        }
+    }
+
+    fn fn_step(&mut self, b: u8)
+        ensures { self.new ≡ specs.fn_step self.old b }
+    {
+        if 0 < self.q {
+            self.buf.push(b);
+            if b == self.q {
+                self.q = 0;
+            }
+        } else if b == 34 || b == 39 {
+            self.buf.push(b);
+            self.q = b;
+        } else if b == 40 {
+            self.buf.push(b);
+            self.depth = inc(self.depth);
+        } else if b == 41 && 0 < self.depth {
+            self.buf.push(b);
+            self.depth = self.depth - 1;
+        } else if b == 41 {
+            self.fin_fn();
+        } else {
+            self.buf.push(b);
         }
     }
 
@@ -214,7 +325,20 @@ impl Sp {
         } else if b == 93 && ident_ok(self.aname.as_slice()) {
             let n = mem::replace(&mut self.aname, Vec::new());
             let v = mem::replace(&mut self.buf, Vec::new());
-            let x = if self.aop == 1 { Simple::AttrIs(n, v) } else { Simple::AttrIncludes(n, v) };
+            let op = self.aop;
+            let x = if op == 1 {
+                Simple::AttrIs(n, v)
+            } else if op == 2 {
+                Simple::AttrIncludes(n, v)
+            } else if op == 3 {
+                Simple::AttrPrefix(n, v)
+            } else if op == 4 {
+                Simple::AttrSuffix(n, v)
+            } else if op == 5 {
+                Simple::AttrSub(n, v)
+            } else {
+                Simple::AttrDash(n, v)
+            };
             self.cur.push(x);
             self.aname = Vec::new();
             self.buf = Vec::new();
@@ -238,6 +362,19 @@ impl Sp {
             self.aop = 1;
         } else if b == 126 {
             self.mode = 8;
+            self.aop = 2;
+        } else if b == 94 {
+            self.mode = 8;
+            self.aop = 3;
+        } else if b == 36 {
+            self.mode = 8;
+            self.aop = 4;
+        } else if b == 42 {
+            self.mode = 8;
+            self.aop = 5;
+        } else if b == 124 {
+            self.mode = 8;
+            self.aop = 6;
         } else {
             self.bad(b);
         }
@@ -269,7 +406,6 @@ impl Sp {
         } else if m == 8 {
             if b == 61 {
                 self.mode = 9;
-                self.aop = 2;
             } else {
                 self.bad(b);
             }
@@ -310,8 +446,8 @@ impl Sp {
         }
     }
 
-    fn step(&mut self, b: u8)
-        ensures { self.new ≡ specs.sel_step self.old b }
+    fn step1(&mut self, b: u8)
+        ensures { self.new ≡ specs.sel_step1 self.old b }
     {
         let m = self.mode;
         if m == 0 {
@@ -322,8 +458,35 @@ impl Sp {
             self.pseudo_step(b);
         } else if m <= 12 {
             self.attr_step(b);
+        } else if m == 15 {
+            self.fn_step(b);
+        } else if m == 16 {
+            self.pelt_step(b);
         } else {
             self.bad_step(b);
+        }
+    }
+
+    fn fin_not(&mut self)
+        ensures { self.new ≡ specs.fin_not self.old }
+    {
+        match alts_of(sel_list1(self.buf.as_slice())) {
+            None => self.go_bad(),
+            Some(a) => {
+                self.nots.push(a);
+                self.mode = 0;
+                self.buf = Vec::new();
+            }
+        }
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.sel_step self.old b }
+    {
+        if self.mode == 15 && b == 41 && self.depth == 0 && self.q == 0 && same(self.fname.as_slice(), b"not") {
+            self.fin_not();
+        } else {
+            self.step1(b);
         }
     }
 
@@ -337,13 +500,193 @@ impl Sp {
             me.fin_name();
         } else if m == 4 {
             me.fin_pseudo();
+        } else if m == 16 {
+            me.fin_pelt();
         } else {
             me.go_bad();
         }
         me.end_sel();
-        let Sp { out, parts: _, cur: _, comb: _, mode: _, buf: _, aname: _, aop: _, q: _, depth: _ } = me;
+        let Sp { out, parts: _, cur: _, comb: _, mode: _, buf: _, aname: _, aop: _, q: _, depth: _, nots: _, elt: _, fname: _ } = me;
         out
     }
+}
+
+fn pseudo_of(n: &[u8]) -> Simple
+    ensures { result ≡ specs.pseudo_of n.now }
+{
+    if same(n, b"link") {
+        Simple::Link
+    } else if same(n, b"first-child") {
+        Simple::FirstChild
+    } else if same(n, b"last-child") {
+        Simple::LastChild
+    } else if same(n, b"only-child") {
+        Simple::OnlyChild
+    } else if same(n, b"root") {
+        Simple::Root
+    } else if same(n, b"checked") {
+        Simple::Checked
+    } else if same(n, b"disabled") {
+        Simple::Disabled
+    } else {
+        Simple::Never
+    }
+}
+
+fn elt_of(n: &[u8]) -> u8
+    ensures { result ≡ specs.elt_of n.now }
+{
+    if same(n, b"before") {
+        1
+    } else if same(n, b"after") {
+        2
+    } else {
+        0
+    }
+}
+
+/// `:not()`'s argument read without `:not` (`specs.sel_list1`).
+fn sel_list1(b: &[u8]) -> Vec<Selector>
+    ensures { result ≡ specs.sel_list1 b.now }
+{
+    let mut s = Sp::new(Vec::new());
+    for &c in b {
+        s.step1(c);
+    }
+    s.finish()
+}
+
+fn alt_acc(acc: Option<Vec<Vec<Simple>>>, x: Selector) -> Option<Vec<Vec<Simple>>>
+    ensures { result ≡ specs.alt_acc acc x }
+{
+    match acc {
+        None => None,
+        Some(mut a) => {
+            if x.parts.len() == 1 && x.elt == 0 {
+                let Selector { parts, elt: _ } = x;
+                let mut ps = parts;
+                let p = ps.swap_remove(0);
+                let Part { comb: _, simples, nots: _ } = p;
+                a.push(simples);
+                Some(a)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn alts_of(v: Vec<Selector>) -> Option<Vec<Vec<Simple>>>
+    ensures { result ≡ specs.alts_of v }
+{
+    let mut acc: Option<Vec<Vec<Simple>>> = Some(Vec::new());
+    for x in v {
+        acc = alt_acc(acc, x);
+    }
+    acc
+}
+
+// ---- an+b
+
+fn nth_digits(neg: bool, d: &[u8]) -> Option<(bool, u32)>
+    ensures { result ≡ specs.nth_digits neg d.now }
+{
+    if 0 < d.len() && all_digits(d) { Some((neg, dec(d))) } else { None }
+}
+
+fn signed(t: &[u8]) -> Option<(bool, u32)>
+    ensures { result ≡ specs.signed t.now }
+{
+    if at(t, 0) == 43 {
+        return nth_digits(false, rest(t, 1));
+    }
+    if at(t, 0) == 45 {
+        return nth_digits(true, rest(t, 1));
+    }
+    nth_digits(false, t)
+}
+
+fn nth_a(t: &[u8]) -> Option<(bool, u32)>
+    ensures { result ≡ specs.nth_a t.now }
+{
+    if t.len() == 0 || same(t, b"+") {
+        return Some((false, 1));
+    }
+    if same(t, b"-") {
+        return Some((true, 1));
+    }
+    signed(t)
+}
+
+fn nth_b(u: &[u8]) -> Option<(bool, u32)>
+    ensures { result ≡ specs.nth_b u.now }
+{
+    if u.len() == 0 {
+        return Some((false, 0));
+    }
+    if at(u, 0) == 43 || at(u, 0) == 45 {
+        return signed(u);
+    }
+    None
+}
+
+fn no_space(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.no_space b.now }
+{
+    let mut out = Vec::new();
+    for &c in b {
+        if !is_ws(c) {
+            out.push(lower(c));
+        }
+    }
+    out
+}
+
+/// The position of the first 'n' (`specs.npos`).
+fn npos(t: &[u8]) -> usize
+    ensures { result ≡ specs.npos t.now }
+{
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == 110 {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn nth_ab(t: &[u8]) -> Option<(bool, u32, bool, u32)>
+    ensures { result ≡ specs.nth_ab t.now }
+{
+    if same(t, b"odd") {
+        return Some((false, 2, false, 1));
+    }
+    if same(t, b"even") {
+        return Some((false, 2, false, 0));
+    }
+    let k = npos(t);
+    if k < t.len() {
+        match nth_a(first(t, k)) {
+            None => None,
+            Some(a) => match nth_b(rest(t, k + 1)) {
+                None => None,
+                Some(b) => Some((a.0, a.1, b.0, b.1)),
+            },
+        }
+    } else {
+        match signed(t) {
+            None => None,
+            Some(b) => Some((false, 0, b.0, b.1)),
+        }
+    }
+}
+
+fn nth_of(b: &[u8]) -> Option<(bool, u32, bool, u32)>
+    ensures { result ≡ specs.nth_of b.now }
+{
+    let t = no_space(b);
+    nth_ab(t.as_slice())
 }
 
 /// `:never`; takes the parts to drop them.
@@ -354,8 +697,15 @@ fn never_sel(parts: Vec<Part>) -> Selector
     let mut simples = Vec::new();
     simples.push(Simple::Never);
     let mut ps = Vec::new();
-    ps.push(Part { comb: 0, simples });
-    Selector { parts: ps }
+    ps.push(Part { comb: 0, simples, nots: Vec::new() });
+    Selector { parts: ps, elt: 0 }
+}
+
+fn first(l: &[u8], n: usize) -> &[u8]
+    requires { n ≤ length l.now }
+    ensures { result.now ≡ take n l.now }
+{
+    &l[..n]
 }
 
 fn skip_junk(l: &[u8]) -> usize
