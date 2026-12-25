@@ -1,0 +1,291 @@
+-- The built-in functions and methods this spec pins down, read against ECMAScript's definitions
+-- (with this engine's numbers, `specs/Numbers.antt`, and one-byte characters): `String`,
+-- `Number`, the error constructors, `Array.isArray`, `Math.floor`/`ceil`/`round`/`abs`/`min`/
+-- `max`, `parseInt`, `toString`, and on strings `indexOf`, `includes`, `slice`, `substring`,
+-- `charAt`, on arrays `join`. The rest are UNSPECIFIED (`None`): `split`, `toUpperCase`,
+-- `toLowerCase`, `trim`, `charCodeAt`, `concat`, `push`, `pop`, `map`, `filter`, `forEach`,
+-- array `concat`, `slice`, `indexOf`, `includes`, `JSON.stringify` and `Object.keys`.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, magnitude, neg_ℤ
+from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, Value, VUndef, VNull, VBool, VInt, VNaN,
+    VStr, VRef, K_ARR, Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_DEPTH,
+    A_EMPTY, A_ERROR, A_TYPEERROR, A_RANGEERROR, A_M_NOT_FUNCTION,
+    A_INDEXOF, A_SLICE, A_SUBSTRING, A_SPLIT, A_TOUPPERCASE, A_TOLOWERCASE, A_TRIM, A_CHARAT, A_CHARCODEAT,
+    A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN,
+    N_STRING, N_NUMBER, N_PARSEINT, N_ERROR, N_TYPEERROR, N_RANGEERROR, N_FLOOR, N_CEIL, N_ROUND, N_ABS,
+    N_MIN, N_MAX, N_STRINGIFY, N_KEYS, N_ISARRAY
+from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at
+from Rattle.script.specs.Numbers use parsed_value, exact
+from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, throw_error, type_error, range_error, string,
+    put_text, to_text, to_number, key_text_then
+
+-- ---- Arguments and conversions
+
+-- Argument i, undefined if missing.
+abbrev pub arg_at : List Value → Value
+arg_at [] = VUndef
+arg_at (v ∷ _) = v
+
+abbrev pub arg1 : List Value → Value
+arg1 args = arg_at (drop 1 args)
+
+-- The text of a value (ToString): a string's own bytes, else `to_text`; Err of a halt.
+abbrev pub halt_err : {H : Type 0} → St H × Result (List ℕ) ℕ → St H × Result (List ℕ) Done
+halt_err (st, Ok t) = (st, Ok t)
+halt_err (st, Err h) = (st, Err (DHalt h))
+
+abbrev pub text : {H : Type 0} → ℕ → St H → Value → St H × Result (List ℕ) Done
+text _ st (VStr s) = (st, Ok (str_at st s))
+text d st v = halt_err (to_text d st v)
+
+-- ToIntegerOrInfinity: a number's integer (this engine's numbers are integers), NaN as 0.
+abbrev pub int_of : Value → ℤ
+int_of (VInt x) = x
+int_of _ = pos 0
+
+abbrev pub int_result : {H : Type 0} → Sem H Done → Sem H (Result ℤ Done)
+int_result None = None
+int_result (Some (st, DNormal v)) = Some (st, Ok (int_of v))
+int_result (Some (st, DReturn v)) = Some (st, Err (DReturn v))
+int_result (Some (st, DBreak)) = Some (st, Err DBreak)
+int_result (Some (st, DContinue)) = Some (st, Err DContinue)
+int_result (Some (st, DThrow v)) = Some (st, Err (DThrow v))
+int_result (Some (st, DHalt h)) = Some (st, Err (DHalt h))
+
+abbrev pub integer : {H : Type 0} → ℕ → St H → Value → Sem H (Result ℤ Done)
+integer d st v = int_result (to_number d st v)
+
+-- An index argument clamped to 0..len.
+abbrev pub clamp : ℤ → ℕ → ℕ
+clamp n len = cond (ltb_ℤ n (pos 0)) 0 (min (magnitude n) len)
+
+-- A relative index (a negative one counts back from len), clamped to 0..len. (Magnitudes past
+-- 2^53 - 1 count as 2^53 - 1: no length reaches that.)
+abbrev pub relative : ℤ → ℕ → ℕ
+relative n len = cond (ltb_ℤ n (pos 0)) (len - min (min (magnitude n) 9007199254740991) len) (min (magnitude n) len)
+
+-- A count as a number.
+abbrev pub count_num : ℕ → Value
+count_num n = VInt (pos (min n 9007199254740991))
+
+-- ---- Searching bytes
+
+-- Whether `needle` starts `hay`.
+abbrev pub starts_with : List ℕ → List ℕ → Bool
+starts_with _ [] = true
+starts_with [] (_ ∷ _) = false
+starts_with (h ∷ hs) (n ∷ ns) = eqb h n && starts_with hs ns
+
+abbrev pub occurs_at : List ℕ → List ℕ → ℕ → Bool
+occurs_at hay needle i = starts_with (drop i hay) needle
+
+-- The first of n positions from i where needle occurs.
+abbrev pub search : List ℕ → List ℕ → ℕ → ℕ → Option ℕ
+search _ _ _ zero = None
+search hay needle i (suc n) = cond (occurs_at hay needle i) (Some i) (search hay needle (i + 1) n)
+
+-- The first position at or after `from` where needle occurs in hay.
+abbrev pub find : List ℕ → List ℕ → ℕ → Option ℕ
+find hay needle from =
+    cond (ltb (length hay) (length needle)) None
+        (search hay needle from (suc (length hay - length needle) - from))
+
+abbrev pub found_some : Option ℕ → Bool
+found_some (Some _) = true
+found_some None = false
+
+-- ---- String methods (on the bytes b of the string)
+
+-- `indexOf(search, position)` and `includes(search, position)`.
+abbrev pub found_value : Bool → Option ℕ → Value
+found_value true at = VBool (found_some at)
+found_value false (Some i) = count_num i
+found_value false None = VInt (neg_ℤ (pos 1))
+
+abbrev pub str_search : {H : Type 0} → ℕ → St H → List ℕ → List Value → Bool → Sem H Done
+str_search d st b args includes =
+    with_ok (Some (text d st (arg_at args))) (λ st1 needle.
+    with_ok (integer d st1 (arg1 args)) (λ st2 n.
+    Some (st2, DNormal (found_value includes (find b needle (clamp n (length b)))))))
+
+-- The end argument of `slice` and `substring`: the length if undefined.
+abbrev pub end_arg : {H : Type 0} → ℕ → St H → Value → ℕ → Sem H (Result ℤ Done)
+end_arg _ st VUndef len = Some (st, Ok (pos (min len 9007199254740991)))
+end_arg d st v _ = integer d st v
+
+-- The bytes from `from` to `to` (none if to ≤ from).
+abbrev pub cut : List ℕ → ℕ → ℕ → List ℕ
+cut b from to = cond (ltb from to) (drop from (take to b)) []
+
+-- `slice(start, end)`: relative indices; `substring(start, end)`: clamped, in either order.
+abbrev pub slice_bounds : Bool → ℤ → ℤ → ℕ → ℕ × ℕ
+slice_bounds false a e len = (relative a len, relative e len)
+slice_bounds true a e len = (min (clamp a len) (clamp e len), max (clamp a len) (clamp e len))
+
+abbrev pub cut_bounds : List ℕ → ℕ × ℕ → List ℕ
+cut_bounds b (from, to) = cut b from to
+
+abbrev pub str_slice : {H : Type 0} → ℕ → St H → List ℕ → List Value → Bool → Sem H Done
+str_slice d st b args substring =
+    with_ok (integer d st (arg_at args)) (λ st1 a.
+    with_ok (end_arg d st1 (arg1 args) (length b)) (λ st2 e.
+    Some (string st2 (cut_bounds b (slice_bounds substring a e (length b))))))
+
+-- `charAt(pos)`: the one-byte string at pos, empty outside the string.
+abbrev pub str_char_at : {H : Type 0} → ℕ → St H → List ℕ → List Value → Sem H Done
+str_char_at d st b args =
+    with_ok (integer d st (arg_at args)) (λ st1 i.
+    cond (ltb_ℤ i (pos 0) || leb (length b) (magnitude i)) (Some (st1, DNormal (VStr A_EMPTY)))
+        (Some (string st1 [ get_or b (magnitude i) 0 ])))
+
+abbrev pub string_method : {H : Type 0} → ℕ → St H → List ℕ → ℕ → List Value → Sem H Done
+string_method d st b k args =
+    cond (eqb k A_INDEXOF || eqb k A_INCLUDES) (str_search d st b args (eqb k A_INCLUDES))
+    (cond (eqb k A_SLICE || eqb k A_SUBSTRING) (str_slice d st b args (eqb k A_SUBSTRING))
+    (cond (eqb k A_CHARAT) (str_char_at d st b args)
+    -- UNSPECIFIED: split, toUpperCase, toLowerCase, trim, charCodeAt, concat.
+    None))
+
+-- ---- Array methods
+
+abbrev pub elems_of_cell : Cell → List Value
+elems_of_cell (CArr vs) = vs
+elems_of_cell _ = []
+
+abbrev pub elems : {H : Type 0} → St H → ℕ → List Value
+elems st c = elems_of_cell (cell_at st c)
+
+-- `join(separator)`: the elements' texts (undefined and null as empty) between separators, each
+-- element a step; nested arrays to depth d.
+abbrev pub put_then : {H : Type 0} → St H × List ℕ × ℕ → (St H → List ℕ → St H × Result (List ℕ) ℕ) → St H × Result (List ℕ) ℕ
+put_then (st, out, h) k = cond (eqb h 0) (k st out) (st, Err h)
+
+abbrev pub join_elem : {H : Type 0} → ℕ → St H → List ℕ → Value → (St H → List ℕ → St H × Result (List ℕ) ℕ) → St H × Result (List ℕ) ℕ
+join_elem _ st out VUndef k = k st out
+join_elem _ st out VNull k = k st out
+join_elem d st out v k = put_then (put_text d st out v) k
+
+abbrev pub join_go : {H : Type 0} → ℕ → List ℕ → St H → List ℕ → Bool → List Value → St H × Result (List ℕ) ℕ
+join_go _ _ st out _ [] = (st, Ok out)
+join_go d sep st out first (v ∷ vs) =
+    cond (tick st).0
+        (join_elem d (tick st).1 (cond first out (out ++ sep)) v (λ st1 out1. join_go d sep st1 out1 false vs))
+        (st, Err H_STEPS)
+
+abbrev pub sep_arg : {H : Type 0} → ℕ → St H → Value → St H × Result (List ℕ) Done
+sep_arg _ st VUndef = (st, Ok [ 44 ])
+sep_arg d st v = text d st v
+
+abbrev pub joined : {H : Type 0} → St H × Result (List ℕ) ℕ → St H × Done
+joined (st, Ok t) = string st t
+joined (st, Err h) = (st, DHalt h)
+
+abbrev pub array_join : {H : Type 0} → ℕ → St H → List Value → List Value → Sem H Done
+array_join d st vs args =
+    with_ok (Some (sep_arg d st (arg_at args))) (λ st1 sep.
+    cond (eqb d 0) (Some (st1, DHalt H_DEPTH)) (Some (joined (join_go (d - 1) sep st1 [] true vs))))
+
+abbrev pub array_method : {H : Type 0} → ℕ → St H → ℕ → ℕ → List Value → Sem H Done
+array_method d st c k args =
+    cond (eqb k A_JOIN) (array_join d st (elems st c) args)
+    -- UNSPECIFIED: push, pop, map, filter, forEach, concat, slice, indexOf, includes.
+    None
+
+-- ---- Methods
+
+-- `v.toString()`: its text.
+abbrev pub text_string : {H : Type 0} → St H × Result (List ℕ) Done → St H × Done
+text_string (st, Ok t) = string st t
+text_string (st, Err e) = (st, e)
+
+abbrev pub method_on : {H : Type 0} → ℕ → St H → Value → ℕ → List Value → Sem H Done
+method_on d st (VStr s) k args = string_method d st (str_at st s) k args
+method_on d st (VRef c) k args = array_method d st c k args
+method_on _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
+
+-- Method k (one `is_method` recognizes) called on `this`.
+abbrev pub method : {H : Type 0} → ℕ → St H → Value → ℕ → List Value → Sem H Done
+method d st this k args =
+    cond (eqb k A_TOSTRING) (Some (text_string (text d st this))) (method_on d st this k args)
+
+-- ---- Functions
+
+-- An error object `{ name, message }` (not thrown), the message the text of the first argument
+-- (empty if it is missing or undefined).
+abbrev pub thrown_as_value : {H : Type 0} → St H × Done → St H × Done
+thrown_as_value (st, DThrow v) = (st, DNormal v)
+thrown_as_value r = r
+
+abbrev pub error_with : {H : Type 0} → St H → ℕ → ℕ → St H × Done
+error_with st name msg = thrown_as_value (throw_error st name msg)
+
+abbrev pub make_error : {H : Type 0} → ℕ → St H → ℕ → List Value → St H × Done
+make_error _ st name [] = error_with st name A_EMPTY
+make_error _ st name (VUndef ∷ _) = error_with st name A_EMPTY
+make_error _ st name (VStr s ∷ _) = error_with st name s
+make_error d st name (v ∷ _) = key_text_then (to_text d st v) (λ st1 t. alloc_then (new_str st1 t) (λ st2 s. error_with st2 name s))
+
+-- `String(v)` and `Number(v)` (no argument: "" and 0).
+abbrev pub native_string : {H : Type 0} → ℕ → St H → List Value → St H × Done
+native_string _ st [] = (st, DNormal (VStr A_EMPTY))
+native_string d st (v ∷ _) = text_string (text d st v)
+
+abbrev pub native_number : {H : Type 0} → ℕ → St H → List Value → Sem H Done
+native_number _ st [] = Some (st, DNormal (VInt (pos 0)))
+native_number d st (v ∷ _) = to_number d st v
+
+-- `Math.floor`, `ceil`, `round` (the identity on this engine's numbers) and `abs`.
+abbrev pub round_value : {H : Type 0} → St H → ℕ → Value → St H × Done
+round_value st k (VInt x) =
+    cond (eqb k N_ABS && ltb_ℤ x (pos 0))
+        (elim (parsed_value (exact (neg_ℤ x))) [ Some v ↦ (st, DNormal v) | None ↦ range_error st ])
+        (st, DNormal (VInt x))
+round_value st _ v = (st, DNormal v)
+
+abbrev pub math_round : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
+math_round d st k args = then (to_number d st (arg_at args)) (λ st1 n. Some (round_value st1 k n))
+
+-- `Math.min` and `Math.max`: every argument converted, NaN if any is NaN; no arguments is an
+-- infinity, so a RangeError here.
+abbrev pub better : ℕ → Bool → ℤ → ℤ → Bool
+better k first x best = first || (eqb k N_MIN && ltb_ℤ x best) || (eqb k N_MAX && ltb_ℤ best x)
+
+abbrev pub extremum_of : ℕ → Bool → ℤ → Bool → Value → ℤ × Bool
+extremum_of k first best nan (VInt x) = (cond (better k first x best) x best, nan)
+extremum_of _ _ best _ _ = (best, true)
+
+abbrev pub extremum_go : {H : Type 0} → ℕ → St H → ℕ → ℤ → Bool → Bool → List Value → Sem H Done
+extremum_go _ st _ best nan _ [] = Some (st, DNormal (cond nan VNaN (VInt best)))
+extremum_go d st k best nan first (a ∷ rest) =
+    then (to_number d st a) (λ st1 n.
+        extremum_go d st1 k (extremum_of k first best nan n).0 (extremum_of k first best nan n).1 false rest)
+
+abbrev pub math_extremum : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
+math_extremum _ st _ [] = Some (range_error st)
+math_extremum d st k args = extremum_go d st k (pos 0) false true args
+
+abbrev pub is_array : {H : Type 0} → St H → Value → Bool
+is_array st (VRef c) = eqb (kind st c) K_ARR
+is_array _ _ = false
+
+-- Built-in function k.
+abbrev pub native_fn : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
+native_fn d st k args =
+    cond (eqb k N_STRING) (Some (native_string d st args))
+    (cond (eqb k N_NUMBER) (native_number d st args)
+    -- UNSPECIFIED: parseInt.
+    (cond (eqb k N_PARSEINT) None
+    (cond (eqb k N_ERROR) (Some (make_error d st A_ERROR args))
+    (cond (eqb k N_TYPEERROR) (Some (make_error d st A_TYPEERROR args))
+    (cond (eqb k N_RANGEERROR) (Some (make_error d st A_RANGEERROR args))
+    (cond (eqb k N_FLOOR || eqb k N_CEIL || eqb k N_ROUND || eqb k N_ABS) (math_round d st k args)
+    (cond (eqb k N_MIN || eqb k N_MAX) (math_extremum d st k args)
+    -- UNSPECIFIED: JSON.stringify, Object.keys.
+    (cond (eqb k N_STRINGIFY || eqb k N_KEYS) None
+    (cond (eqb k N_ISARRAY) (Some (st, DNormal (VBool (is_array st (arg_at args)))))
+        (Some (type_error st A_M_NOT_FUNCTION)))))))))))
