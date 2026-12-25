@@ -18,9 +18,10 @@ from Rattle.gfx.specs.Decode use utf8_decode
 -- ---- Cells
 --
 -- A visible character is a cell: its code point and its mark packed in one number,
--- `cp + 2^21 * mark`. A mark is `bold + 2 * italic + 4 * code + 8 * link`, each style 0 or 1, and
--- `link` 0 (no link) or k + 1 for the document's k-th link (counted from 0). Code points are at
--- most U+10FFFF < 2^21, so the two parts can be read back.
+-- `cp + 2^21 * mark`. A mark is `bold + 2 * italic + 4 * code + 8 * link + 2^54 * paint`, each
+-- style 0 or 1, `link` 0 (no link) or k + 1 for the document's k-th link (counted from 0, kept
+-- modulo 2^51), and `paint` (wave 25) the span's colours and lines (below `2^52`; 0 for text with
+-- none). Code points are at most U+10FFFF < 2^21, so the parts can be read back.
 
 abbrev pub pack : ℕ → ℕ → ℕ
 pack m c = c + 2097152 * m
@@ -42,7 +43,26 @@ cell_code c = eqb (cell_mark c / 4 % 2) 1
 
 -- 0, or k + 1 for a cell of link k.
 abbrev pub cell_link : ℕ → ℕ
-cell_link c = cell_mark c / 8
+cell_link c = cell_mark c / 8 % 2251799813685248
+
+-- (wave 25) The cell's paint: above the link number, from bit 54 of the mark. A link number takes
+-- 51 bits (a document with 2^51 links or more would see link numbers wrap).
+abbrev pub cell_paint : ℕ → ℕ
+cell_paint c = cell_mark c / 18014398509481984
+
+-- The paint's parts: the text colour and the background, each 0 (none) or 2^24 + 0xRRGGBB; an
+-- underline; a line through.
+abbrev pub cell_fgp : ℕ → ℕ
+cell_fgp c = cell_paint c % 33554432
+
+abbrev pub cell_bgp : ℕ → ℕ
+cell_bgp c = cell_paint c / 33554432 % 33554432
+
+abbrev pub cell_under : ℕ → Bool
+cell_under c = eqb (cell_paint c / 1125899906842624 % 2) 1
+
+abbrev pub cell_strike : ℕ → Bool
+cell_strike c = eqb (cell_paint c / 2251799813685248 % 2) 1
 
 -- Code points, each packed with mark m.
 abbrev pub packs : ℕ → List ℕ → List ℕ
@@ -61,7 +81,8 @@ blank b = eqb b 32 || eqb b 9 || eqb b 13
 -- ---- The mark-up
 --
 -- Read left to right. Outside a link's target:
---   \x       the byte x itself (any byte)
+--   \{       (wave 25) a command, below
+--   \x       the byte x itself (any other byte)
 --   *        bold on or off
 --   _        italic on or off
 --   `        code on or off
@@ -93,13 +114,30 @@ pub record Ink : Type 0 where
   pub tgt : List ℕ
   pub seen : Bool
   pub links : List (List ℕ)
+  pub fg : ℕ
+  pub bg : ℕ
+  pub under : Bool
+  pub strike : Bool
+  pub bfg : ℕ
+  pub bbg : ℕ
+  pub align : ℕ
+  pub indent : ℕ
+  pub cmd : List ℕ
 
 abbrev pub ink_start : List (List ℕ) → Ink
 ink_start ls = record { out = []; raw = []; cur = []; bold = false; italic = false; code = false; link = 0; mode = 0; tgt = [];
-                        seen = false; links = ls }
+                        seen = false; links = ls; fg = 0; bg = 0; under = false; strike = false; bfg = 0; bbg = 0;
+                        align = 0; indent = 0; cmd = [] }
+
+-- The span's paint (wave 25): text colour, background (each 0 or 2^24 + 0xRRGGBB, kept to 25
+-- bits), underline (bit 50), line-through (bit 51).
+abbrev pub paint : Ink → ℕ
+paint s = s.fg % 33554432 + 33554432 * (s.bg % 33554432) + 1125899906842624 * cond s.under 1 0
+    + 2251799813685248 * cond s.strike 1 0
 
 abbrev pub mark : Ink → ℕ
-mark s = cond s.bold 1 0 + cond s.italic 2 0 + cond s.code 4 0 + 8 * s.link
+mark s = cond s.bold 1 0 + cond s.italic 2 0 + cond s.code 4 0 + 8 * (s.link % 2251799813685248)
+    + 18014398509481984 * paint s
 
 -- The text so far becomes cells with the current mark.
 abbrev pub close : Ink → Ink
@@ -119,17 +157,72 @@ abbrev pub end_link : Ink → Ink
 end_link s = record (close s) { out = cond s.seen (close s).out ((close s).out ++ packs (mark s) (utf8_decode s.tgt));
                                  raw = cond s.seen s.raw (s.raw ++ s.tgt); link = 0 }
 
+-- ---- Commands (wave 25)
+--
+-- `\{CMD}` (a `{` right after a `\`, which until wave 25 meant the byte `{` itself) is a command:
+-- the bytes up to the next `}` (a space before it abandons the command, and the space is text; a
+-- command left open at the end of the text does nothing). The text before it becomes cells with
+-- the mark so far (`close`, as for `*`), then the command takes effect, by its first byte:
+--   f RRGGBB   the span's text colour (six hex digits; anything else: none)
+--   b RRGGBB   the span's background
+--   u / U      underline on / off       s / S   line-through on / off
+--   F RRGGBB   the block's text colour  B RRGGBB   the block's background
+--   l / r / c  the block aligned left / right / centred
+--   i N        the block indented N cells (decimal, at most 999; anything else: 0)
+-- Any other command, and the empty one `\{}`, does nothing. A block's colours, alignment and
+-- indent are the last given in its text.
+
+-- The value of a hex digit, or 16 for any other byte.
+abbrev pub hex_digit : ℕ → ℕ
+hex_digit b = cond (leb 48 b && leb b 57) (b - 48) (cond (leb 97 b && leb b 102) (b - 87) (cond (leb 65 b && leb b 70) (b - 55) 16))
+
+-- Hex digits read so far (2^25 once a byte is not one).
+abbrev pub hex_step : ℕ → ℕ → ℕ
+hex_step a b = cond (ltb a 16777216 && ltb (hex_digit b) 16) (a * 16 + hex_digit b) 33554432
+
+abbrev pub colour_of : List ℕ → ℕ
+colour_of r = cond (eqb (length r) 6 && ltb (foldl hex_step 0 r) 16777216) (16777216 + foldl hex_step 0 r) 0
+
+abbrev pub dec_step : ℕ → ℕ → ℕ
+dec_step a b = cond (ltb a 1000 && leb 48 b && leb b 57) (min (a * 10 + (b - 48)) 999) 1000
+
+abbrev pub indent_val : List ℕ → ℕ
+indent_val r = cond (ltb (foldl dec_step 0 r) 1000) (foldl dec_step 0 r) 0
+
+abbrev pub apply_cmd : Ink → List ℕ → Ink
+apply_cmd s [] = s
+apply_cmd s (c ∷ r) =
+    cond (eqb c 102) (record s { fg = colour_of r })
+    (cond (eqb c 98) (record s { bg = colour_of r })
+    (cond (eqb c 70) (record s { bfg = colour_of r })
+    (cond (eqb c 66) (record s { bbg = colour_of r })
+    (cond (eqb c 117) (record s { under = true })
+    (cond (eqb c 85) (record s { under = false })
+    (cond (eqb c 115) (record s { strike = true })
+    (cond (eqb c 83) (record s { strike = false })
+    (cond (eqb c 108) (record s { align = 0 })
+    (cond (eqb c 114) (record s { align = 1 })
+    (cond (eqb c 99) (record s { align = 2 })
+    (cond (eqb c 105) (record s { indent = indent_val r }) s)))))))))))
+
+-- Mode 3: reading a command.
+abbrev pub cmd_step : Ink → ℕ → Ink
+cmd_step s b =
+    cond (eqb b 125) (record (apply_cmd (close s) s.cmd) { mode = 0 })
+    (cond (eqb b 32) (record (put s b) { mode = 0 }) (record s { cmd = s.cmd ++ [ b ] }))
+
 abbrev pub ink_step : Ink → ℕ → Ink
 ink_step s b =
-    cond (eqb s.mode 1) (record (put s b) { mode = 0 })
+    cond (eqb s.mode 1) (cond (eqb b 123) (record s { mode = 3; cmd = [] }) (record (put s b) { mode = 0 }))
     (cond (eqb s.mode 2) (cond (eqb b 32) (begin s) (cond (eqb b 93) (end_link (begin s)) (record s { tgt = s.tgt ++ [ b ] })))
+    (cond (eqb s.mode 3) (cmd_step s b)
     (cond (eqb b 92) (record s { mode = 1 })
     (cond (eqb b 42) (record (close s) { bold = not s.bold })
     (cond (eqb b 95) (record (close s) { italic = not s.italic })
     (cond (eqb b 96) (record (close s) { code = not s.code })
     (cond (eqb b 91 && eqb s.link 0) (record (close s) { mode = 2; tgt = [] })
     (cond (eqb b 93 && not (eqb s.link 0)) (end_link s)
-    (put s b))))))))
+    (put s b)))))))))
 
 abbrev pub ink_end : Ink → Ink
 ink_end s = cond (eqb s.mode 2) (end_link (begin s)) (cond (eqb s.link 0) (close s) (end_link s))

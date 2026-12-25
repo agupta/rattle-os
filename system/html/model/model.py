@@ -3,8 +3,11 @@
 README.md for the document, printed in doc's text format. Written from the README's rules, not
 from the Rattle code or specs. Usage: model.py PAGE.html BASE_URL  (prints the document's text)."""
 
-import re, sys
+import os, re, sys
 from html.parser import HTMLParser
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "css", "model"))
+import css_model  # noqa: E402
 from urllib.parse import urljoin
 
 WS = b"\t\n\x0c\r "
@@ -76,6 +79,25 @@ def esc(items):
         else:
             out += bytes([c])
     return out
+
+
+def cmd(c, body=b""):
+    return b"\\{" + c + body + b"}"
+
+
+def slot_hex(f):
+    return b"" if f < 1 << 24 else b"%06X" % ((f - (1 << 24)) % (1 << 24))
+
+
+def paint_text(p):
+    """(Wave 25) A span's paint as doc commands."""
+    return (cmd(b"f", slot_hex(p % (1 << 25))) + cmd(b"b", slot_hex((p >> 25) % (1 << 25)))
+            + cmd(b"u" if (p >> 50) & 1 else b"U") + cmd(b"s" if (p >> 51) & 1 else b"S"))
+
+
+def attr_text(a):
+    """(Wave 25) A block's alignment and indent as doc commands."""
+    return cmd({1: b"r", 2: b"c"}.get(a % 4, b"l")) + cmd(b"i", b"%03d" % min(a // 4, 999))
 
 
 def join(ws):
@@ -157,6 +179,8 @@ class Model(HTMLParser):
         # The open link's span is open in this block; a span's close waits for the next byte; the
         # open link has had a span.
         self.span = self.close_pending = self.spanned = False
+        # (Wave 25) The paint and block marks asked for by the style pass, and those written.
+        self.wp = self.hp = self.wa = self.ha = 0
         # Block context: template/noscript depth, blockquote depth, open lists (0 for ul, k + 1
         # for an ol whose next number is k), the lead still to write, and whether the row has a cell.
         self.hide, self.quote, self.lists, self.lead, self.cell = 0, 0, [], b"", False
@@ -200,6 +224,7 @@ class Model(HTMLParser):
         self.want = {"*": False, "_": False, "`": False}
         self.have = {"*": False, "_": False, "`": False}
         self.span = self.close_pending = False
+        self.wp = self.hp = self.wa = self.ha = 0
         self.pre, self.prebuf = False, b""
         if self.in_a:
             self.label += b" "
@@ -230,6 +255,10 @@ class Model(HTMLParser):
         for k in ("*", "_", "`"):
             if self.want[k] != self.have[k]:
                 m.append(k.encode())
+        if self.wp != self.hp and self.wp < 1 << 56:
+            m.append(paint_text(self.wp))
+        if self.wa != self.ha and self.wa < 1 << 56:
+            m.append(attr_text(self.wa))
         if self.in_a and not self.span:
             m.append(b"[" + self.target + b" ")
         return m
@@ -477,6 +506,7 @@ class Model(HTMLParser):
             if written:
                 self.close_pending = False
                 self.have = dict(self.want)
+                self.hp, self.ha = self.wp, self.wa
                 self.span = self.in_a
                 self.spanned = self.spanned or self.in_a
         if self.in_a:
@@ -593,7 +623,7 @@ def merge(events):
 # tag `<b>`/`</b>`, `<i>`/`</i>`, `<code>`/`</code>` for the innermost open element, `<template>`
 # and `</template>` around what `display: none` hides, and `<h1>`/`<h2>` after a large p or div.
 
-UA = "b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}"
+UA = "b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}a{color:transparent}"
 VOID = ("br", "img", "input", "hr", "meta", "link", "wbr", "area", "base", "col", "embed", "param", "source", "track")
 SIZES = {"xx-small": 0, "x-small": 1, "small": 2, "medium": 3, "large": 4, "x-large": 5, "xx-large": 6, "xxx-large": 7}
 INHERITED = ("font-weight", "font-style", "white-space", "font-size")
@@ -619,13 +649,18 @@ def css_rules(text, order0):
         sels, body = part.split("{", 1)
         for sel in sels.split(","):
             comps = []
-            for c in sel.split():
+            child = False
+            for c in sel.replace(">", " > ").split():
+                if c == ">":
+                    child = True
+                    continue
                 m = re.fullmatch(r"([a-z0-9]*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
-                if m is None:
+                if m is None or (not m.group(1) and not m.group(2)):
                     comps = []
                     break
                 tag, rest = m.group(1), re.findall(r"[.#][-_a-zA-Z0-9]+", m.group(2))
-                comps.append((tag, [r[1:] for r in rest if r[0] == "."], [r[1:] for r in rest if r[0] == "#"]))
+                comps.append((tag, [r[1:] for r in rest if r[0] == "."], [r[1:] for r in rest if r[0] == "#"], child))
+                child = False
             if not comps:
                 continue
             spec = (sum(len(c[2]) for c in comps), sum(len(c[1]) for c in comps), sum(1 for c in comps if c[0]))
@@ -634,22 +669,20 @@ def css_rules(text, order0):
 
 
 def css_match1(comp, el):
-    tag, classes, ids = comp
+    tag, classes, ids = comp[0], comp[1], comp[2]
     return (not tag or tag == el[0]) and all(c in el[1] for c in classes) and all(i == el[2] for i in ids)
 
 
 def css_match(comps, path):
-    """path innermost first; the last compound must match path[0], the others ancestors in order."""
-    if not css_match1(comps[-1], path[0]):
+    """path innermost first; the last compound must match path[0], the others ancestors in order
+    (a compound after `>` its parent)."""
+    if not path or not css_match1(comps[-1], path[0]):
         return False
-    i = 1
-    for comp in reversed(comps[:-1]):
-        while i < len(path) and not css_match1(comp, path[i]):
-            i += 1
-        if i == len(path):
-            return False
-        i += 1
-    return True
+    if len(comps) == 1:
+        return True
+    if comps[-1][3]:
+        return css_match(comps[:-1], path[1:])
+    return any(css_match(comps[:-1], path[i:]) for i in range(1, len(path)))
 
 
 def css_value(k, v, par):
@@ -669,24 +702,75 @@ def css_value(k, v, par):
     return par
 
 
+# (Wave 25) Colour, background, decoration lines, alignment and the left margin and padding: the
+# values as css reads them (css's own model, `system/css/model/css_model.py`), each property's
+# winner by specificity and order like the others.
+NEW_PROPS = ("color", "background-color", "background", "text-decoration", "text-align", "margin-left",
+             "padding-left", "margin", "padding")
+NEW_FIELDS = {0: "color", 1: "background", 4: "decoration", 5: "align", 8: "margin_left", 9: "padding_left"}
+NEW_INITIAL = {"color": 0xFF000000, "background": 0, "decoration": 0, "align": 0, "margin_left": 0, "padding_left": 0,
+               "lines": 0}
+
+
 def css_style(rules, path, inline, par):
     st = {k: par[k] for k in INHERITED}
     st["display"] = 0
     best = {}
+    best2 = {}
     for comps, spec, order, decls in rules:
         if css_match(comps, path):
             for k, v in decls:
-                if k not in best or (spec, order) >= best[k][0]:
+                if k in NEW_PROPS:
+                    for prop, kind, value, imp in css_model.decl_of(k.encode(), v.encode()):
+                        if prop in NEW_FIELDS and (prop not in best2 or (spec, order) >= best2[prop][0]):
+                            best2[prop] = ((spec, order), kind, value)
+                elif k not in best or (spec, order) >= best[k][0]:
                     best[k] = ((spec, order), v)
     for k, v in inline:
-        best[k] = (((9, 9, 9), 1 << 30), v)
+        if k in NEW_PROPS:
+            for prop, kind, value, imp in css_model.decl_of(k.encode(), v.encode()):
+                if prop in NEW_FIELDS:
+                    best2[prop] = (((9, 9, 9), 1 << 30), kind, value)
+        else:
+            best[k] = (((9, 9, 9), 1 << 30), v)
     for k, (_, v) in best.items():
         if k in st:
             st[k] = css_value(k, v, par.get(k, 0))
+    for prop, name in NEW_FIELDS.items():
+        inherited = prop in (0, 5)
+        if prop in best2:
+            _, kind, value = best2[prop]
+            st[name] = value if kind == 0 else (par[name] if kind == 1 else NEW_INITIAL[name])
+        else:
+            st[name] = par[name] if inherited else NEW_INITIAL[name]
+    st["lines"] = par["lines"] | st["decoration"]
     return st
 
 
 INITIAL = {"font-weight": 400, "font-style": 0, "white-space": 0, "font-size": 3, "display": 0}
+INITIAL.update(NEW_INITIAL)
+
+
+def slot(c):
+    return 0 if c in (0, 0xFF000000) else (1 << 24) + c % (1 << 24)
+
+
+def paint_of(stack):
+    """(Wave 25) The span paint and the block's alignment and indent for the innermost open element."""
+    top = stack[-1][1] if stack else INITIAL
+    bg = 0
+    for el, st in reversed(stack):
+        if el[0] in ("html", "body"):
+            break
+        if st["background"] != 0:
+            bg = slot(st["background"])
+            break
+    ind = 0
+    for _, st in reversed(stack):
+        ind = min(ind + st["margin_left"] + st["padding_left"], 8000)
+    pv = slot(top["color"]) + (bg << 25) + ((top["lines"] & 1) << 50) + (((top["lines"] >> 2) & 1) << 51)
+    al = top["align"] if top["align"] in (1, 2) else 0
+    return pv, al + 4 * min(ind // 8, 999)
 
 
 def has_css(events):
@@ -747,6 +831,7 @@ def css_pass(events):
             out.append(("start", "h1" if top["font-size"] >= 6 else "h2", []))
         for on, name in ((top["font-weight"] >= 600, "b"), (top["font-style"] != 0, "i"), (top["white-space"] == 1, "code")):
             out.append(("start", name, []) if on else ("end", name))
+        out.append(("paint",) + paint_of(stack))
     return out
 
 
@@ -765,6 +850,8 @@ def page(html_bytes, base):
             m.handle_startendtag(ev[1], ev[2])
         elif ev[0] == "end":
             m.handle_endtag(ev[1])
+        elif ev[0] == "paint":
+            m.wp, m.wa = ev[1], ev[2]
         else:
             m.handle_data(ev[1])
     return render(m.document())

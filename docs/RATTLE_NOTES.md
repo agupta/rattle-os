@@ -1568,3 +1568,38 @@ From `image` on the display:
   need sizes; calling the host directly (`host_call`) instead of `invoke` removed the cycle.
 - `1u64 << s` with `requires { s ≤ 32 }` proves `result ≡ 2 ^ s` and a bound by the default
   tactic; a recursive `2 * two_pow(s - 1)` needs an overflow lemma.
+- **(styled2) "X does not change the result" as a lock-step simulation**: doc's theorem that
+  colours change no line runs the inline machine on the text and on its colour-erased copy
+  together: `ink_step (uc i) (dc_byte i b) ≡ uc (ink_step i b)` where `uc` erases the paint
+  fields of the state and `dc_byte` (defined from the state, not from the text) maps a colour
+  command's letter to `x`. Every later stage (words, wrapping, dressing) then only needs a
+  commutation lemma with a length-preserving map (`uncells`), each a short fold induction.
+- **Order matters in `rw (a, b, c) t`**: rewrites apply left to right, so a fact that only appears
+  after another rewrite has exposed it (`eqb s.mode 3` before the `cond` under `dc_byte` computes)
+  must come later in the list. `rw` rewrites the goal, never the term: to specialise a lemma
+  under a boolean fact use `subst (λ z. … cond z … ) g lemma`.
+- **`elim b [ … ]` does not refine the goal's `b`**; for a lemma over every constructor where the
+  goal names `b`, write clauses (`f (Heading t) = …`) instead.
+- **Two calls of a recursive function on different constructors of the same shape are not
+  convertible** with an abstract list argument (`dress w (Heading t) …` vs `dress w (Heading t')
+  …`): prove a `dress-same` lemma by induction over the list from the equalities of what it
+  reads (`style_of`, `first_prefix`, `next_prefix`, `target`), each `refl` per constructor.
+- **Wrapped `_` in an `ap (λ z. _ ∷ z)` cannot be inferred for a record**; name the head with a
+  typed `let L : Line = record { … } in`.
+- **(styled2) Data for a consumer that only sees tag names can ride in the name**: html's builder
+  `style s n on` gets only the tag name, so the style pass's paint tag is a 10-byte name (`P`, 7
+  bytes of paint, 2 of block attributes); `pname-decode` (`omega` on the base-256 digits of a
+  literal list, read by `get_or`) proves the builder gets the numbers back exactly. An upper-case
+  first byte keeps page tags (lower-cased by the tokenizer) from forging it.
+- **Indexing a slice in code against `get_elem?` in the spec**: two small lemmas in the default
+  ruleset (`get_elem? fs i ≡ Some f → g (get_elem? fs i) ≡ …` and `length fs ≤ i → … ≡ default`,
+  the latter from `get_elem?-eq-none`) let the tactic prove `if i < len { fs[i].x } else { d }`
+  with no hand proof.
+- **A cascade rule can replace a path search**: "links keep doc's colour unless the page sets one"
+  became `a{color:transparent}` in the built-in sheet (transparent maps to "no colour"), instead
+  of finding the innermost `a` and its parent's colour in the open elements.
+- **A new kind of mark through an automaton proof**: when a converter's output is checked by
+  simulating the reader (`Rel`, `Step`), a new mark that the reader treats as a no-op needs only
+  a `Keeps` relation (the fields `Rel` reads are unchanged), proved once per command
+  (`cmd-keeps`: read `\{`, the body accumulates while no byte is `}` or a space, `}` applies a
+  command that changes none of them) and chained with `keeps-app`.

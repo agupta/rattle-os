@@ -375,9 +375,67 @@ a page rule of lower specificity than a built-in one (`* {font-weight: normal}` 
 to it; the tree is not HTML's (no implied end tags but the few above, no adoption agency); `media`
 attributes of `style` are not read.
 
+### Colour, lines, alignment and indent (wave 25, `styled2`)
+
+The style pass now also gives the builder, after every tag, a **paint tag** for the innermost open
+element (`sy_ptok`, `specs/Style.antt`): a start tag whose 10-byte name is `P` (the tokenizer
+writes tag names in lower case, so no page tag has it) then two numbers. The builder keeps them as
+the paint and block marks it is asked for (`style`: `wp`, `wa`) and, like the bold/italic/code
+marks, writes them in front of the next byte it shows if they changed (`pending`, `ptog`;
+`emitted`; reset at each block's end). A mark is written as doc commands (`rnd_big`,
+`paint_text`, `attr_text`, `specs/Doc.antt`): `\{fRRGGBB}\{bRRGGBB}\{u|U}\{s|S}` for the span
+paint (`\{f}`/`\{b}` for none) and `\{l|r|c}\{iNNN}` for the block. Items are now `u64` (marks
+from 1024 for the block, from 2^56 for the paint).
+
+**What each piece of text is given** — a function of the computed styles of the open elements,
+by definition of `sy_pv` and `sy_av` (and every open element's style is css's computed style, by
+`run-chain`):
+
+- text colour: the innermost element's `color` as doc's colour slot, except none (doc's own
+  colour) for `transparent` and for the initial black 0xFF000000 (so a page that sets `color:
+  black` gets doc's colour). The built-in sheet now has `a{color:transparent}`: **link colour
+  stays doc's unless the page sets one** on the link or inside it (a page's `body{color:…}` does
+  not reach links; `a.hot{color:red}` does);
+- background: the `background-color` of the innermost open element that has one, searching
+  outwards but stopping at `html` and `body` (the page background is not drawn); doc draws it
+  behind each cell of the text (a span background: the space between two words and the rest of
+  the line keep doc's background);
+- underline and line-through: bits 1 and 4 of the innermost element's `lines` (decorations
+  propagate from ancestors; overline is not shown);
+- alignment: `text-align` right or center, else left; indent: the sum over the open elements of
+  `margin-left` + `padding-left`, in cells of 8 pixels, at most 999. doc applies the last ones
+  written in a block to the whole block.
+
+**There is no contrast guard**: a page's colours are shown as they are on doc's dark background
+(dark text stays dark).
+
+Proved: the code equals the specs (`style::ptok`, `fg`, `bg`, `ind`, `slot`; builder `pending`,
+`ptog`, `render_big`, `style`); **`ptok-builder`** (`lemmas/Style.antt`): the builder reading the
+paint tag after a tag asks for exactly `sy_pv`/`sy_av` of the style pass's state and changes
+nothing else (`pname-decode`: the 10-byte name carries both numbers exactly; `pv-small`,
+`av-small`: they fit). Every clause of `to_document` keeps its statement word for word: the paint
+tag is no text, link, image or control (`fptok`, `hptok`, `sptok`, `tptok`, so `fold-pass`,
+`href-pass`, `src-pass`, `targets-pass` carry over), and the commands the builder writes change no
+byte doc shows, no link and no line (`Marks.antt`: `cmd-keeps`, `apply-keeps`, `big-keeps`,
+`step-big`, `big-one`; the automaton keeps a mark from 1024 in states 0 and 1), so `text`,
+`links`, `targets`, `order`, `normal` are unchanged. **Restated (forced):** `sy_ua_text` (the
+link rule), `sy_out` (the paint tag after the style tags, through `sy_marks2`), `rnd`, `astep`,
+`pending`, `emitted`, `flush`, `bstart`, `style` (the new marks), `step-tgt` (a target byte is
+below 1024).
+
+Tested: `model/pages/colours.html` (the corpus page with colours, a background, line-through,
+underline, centred and right-aligned blocks, an indent, a plain and a coloured link, a child
+combinator, `color: black`) against `model/model.py`, which gained the paint marks and reads the
+new properties through css's own model (`system/css/model/css_model.py`) and `>` selectors; the
+earlier corpus pages are unchanged except `example.html`, whose `div > p { color: red }` now
+shows (its first paragraph is red). `model/pages/styled2.html` (readable colours on doc's dark
+background, centred, right-aligned and indented paragraphs, a line-through, an underline, a plain
+and a coloured link) is in the corpus too, and `tests/web.py` opens it in the browser and compares
+every pixel of the screen with the models (dump `u`).
+
 ### Dropped
 
-CSS beyond bold, italic and `white-space: pre` (wave 23); scripts; images inline in text (an image is a block of its own), `srcset`,
+CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25); scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
 `type`, `li`'s `value`; controls outside forms (a `select`'s options outside a form show as text), `multiple`, `optgroup`, `form=`; `iframe`/`object`

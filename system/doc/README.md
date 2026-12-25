@@ -107,6 +107,74 @@ invariant `fields-put_in`, hand proof `proofs/Fields.antt`). Lemma **`fields-put
 shell's new field blocks are exactly what the page then holds. Mutation check: `put_go` keeping
 the old value (spec): `fields-put` fails. Tested: `tests.rt` (`(o)`, `put_fields`).
 
+## Colour, lines, alignment and indent (wave 25, `styled2`)
+
+**Commands.** A strict extension of the inline mark-up: `\{CMD}` (a backslash, then `{`) is a
+command, read by the same byte machine (`Ink.mode` 3, `cmd_step`, `apply_cmd` in
+`specs/Inline.antt`). Before wave 25 `\{` meant the byte `{`; nothing writes that (html escapes
+only `\ * _ ` [ ]`, the demo and tests never used it), so every old document lays out as before
+(the old pixel tests are unchanged); since wave 25 html writes commands for a page's colours
+(`html/README.md`). Commands take no cells.
+
+| Command | Meaning |
+|---|---|
+| `\{fRRGGBB}` / `\{bRRGGBB}` | the text colour / background of the cells that follow (`\{f}`, `\{b}`, or anything but 6 hex digits: none) |
+| `\{u}` / `\{U}` | underline on / off |
+| `\{s}` / `\{S}` | line-through on / off |
+| `\{FRRGGBB}` / `\{BRRGGBB}` | the block's text colour / background (its last setting counts) |
+| `\{l}` / `\{r}` / `\{c}` | the block's alignment: left (0), right (1), centred (2) |
+| `\{iN}` | the block's indent, N cells (decimal, at most 999; anything else 0) |
+| `\{}`, any other letter | nothing |
+
+A space inside a command abandons it (the space is text); a command not closed by the end of the
+block does nothing. Block attributes (`Ink.bfg bbg align indent`) are the block's final state;
+preformatted blocks, link lines, images and controls have none.
+
+**Cells.** `mark = bold + 2·italic + 4·code + 8·(link mod 2^51) + 2^54·paint`, `paint = fg +
+2^25·bg + 2^50·underline + 2^51·strike`, each colour 0 (none) or 2^24 + 0xRRGGBB. A link number is
+kept modulo 2^51 (a document has fewer links than that; `cell_link` masks). A cell without
+commands has paint 0, so it is the same number as before.
+
+**Lines.** `Line` gains `paint: u64`: the block's colours, `bfg + 2^25·bbg` (0 for gaps and
+figures). A line's prefix is `line_prefix`: the indent (`indent_at`: at most width - 3), the
+item marker (first line) or its two spaces, then the alignment's spaces (`pad`: none, the room
+left over, or half of it rounded down). A block is wrapped `indent` columns narrower.
+
+**Drawing.** A line with block colours draws its band and prefix in them; a cell's colour is the
+selection's, else its own text colour, else link, code, italic, the line's; its background the
+selection's, else its own, else the line's. Underlined if a link or `\{u}`; line-through is
+pixel row 8 in the cell's text colour (a `fill_rect` of 8×1).
+
+**Theorems** (`layout`'s new clauses, `lemmas/Wrap.antt`, `lemmas/Colour.antt`, `specs/Colour.antt`):
+
+- `placed` — `Placement (width columns) d result`: block by block, every line of block b (ink a)
+  has a prefix `spaces (indent_at w a) ++ r` (its cells start at the indent or right of it); if
+  centred, `length prefix = indent + length marker + (room - cells)/2`; if right-aligned,
+  `length prefix + length cells = w`. With `fits` (unchanged in statement), a centred or
+  right-aligned line still fits the window.
+- `uncoloured` — `uncolour_lines result ≡ layout columns (decolour d.now)`: colours change no
+  line. `decolour` replaces the letter of each colour command (`f b F B u U s S`) by `x` (a command
+  that does nothing), tracked by the machine itself; `uncolour` clears a line's paint and each
+  cell's paint bits. Proved by running the machine in lock step on the two texts
+  (`step-uc`), then words, wrapping and dressing commute with erasing the paint.
+- `fits` is still proved with the narrower room: `segs-fit` now says every segment fits
+  `room w b a`, and `dress-fits` that prefix plus cells fit `w`.
+
+**Restated (forced), with the reason:** `mark`, `cell_link` (the paint above the link; link mod
+2^51); `Ink` (new fields) and `ink_step` (mode 3; `\{` in mode 1); `ink_of` of a link line or
+control (link number mod 2^51, as in marks); `Line` (field `paint`); `segs_of` (indent argument),
+`segs` (indent), `dress` (width and ink arguments, `line_prefix`, `paint`), `gap`/`fig_line`
+(paint 0); `segs-fit`, `dress-fits`, `dress-rejoin`, `dress-tags`, `gaps-dress` (dress's new
+arguments; `segs-fit` with `room`); `cell_fg`, `cell_bg`, `cells_px`, `band_px` (the line's paint
+and span colours, the line-through); `push_packs` requires `m < 2^106`. `layout`'s `value`, `fits`,
+`blocks`, `layout_pics`, `page_lines`, the field lemmas and the view's clauses keep their
+statements.
+
+**Mutation checks** (each made the build fail, then restored): the spec's centring pad off by
+one (`dress-placed` fails); `\{f…}` also setting the indent (`apply-colour` fails: colours would
+change the layout); the code's centring pad off by one (`layout-line_prefix` fails); the
+line-through drawn on pixel row 9 (`view-draw_cell` fails).
+
 ## The format (`specs/Format.antt` has the exact rules)
 
 Text is read line by line (lines split at byte 10; *n* newlines make *n* + 1 lines). At the start
@@ -247,6 +315,9 @@ of the cell under a point) — a link line is now a run of link cells, so `link_
 
 ## What is only tested
 
+- `commands_paint_and_place` (wave 25): each command's paint bits, bad colours, a space abandoning a
+  command, centred, right, indented (and capped) blocks, an item's marker after its indent, block
+  paint, and a drawn row compared with gfx's drawing plus the line-through row.
 - `src/tests.rt` (10 tests, `tools/rbuild test //doc:all`): each kind of line, odd lines, print and
   read back, wrapping, wrapping by character (accented, Greek and a cut-short sequence), narrow widths, scrolling, a drawn view compared with gfx's own drawing
   (a link line underlined; with the link selected, in the mark colours), `link_at` on and off a
