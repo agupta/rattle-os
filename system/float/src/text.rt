@@ -1,0 +1,634 @@
+//! Decimal text: ECMAScript StringToNumber (`parse`) and Number::toString (`print`).
+//!
+//! Both work on exact integers (`rsa::BigUint`, whose operations are proved equal to those on ℕ)
+//! and end in `pack`, the rounding step every arithmetic operation uses. They are total (the build
+//! proves they end and never panic); their results are checked by tests against Python and node,
+//! not proved (see README.md).
+
+use crate::F64;
+use crate::round::{mant, expo, pack};
+use rsa::BigUint;
+
+/// n as a big number.
+fn big(n: u128) -> BigUint {
+    let mut v: Vec<u8> = Vec::new();
+    let mut i: u64 = 0;
+    while i < 16 {
+        v.push(((n >> (8 * (15 - i))) % 256) as u8);
+        i = i + 1;
+    }
+    BigUint::from_be_bytes(&v)
+}
+
+/// 2^j as a big number, for j < 2^20.
+fn bpow2(j: u64) -> BigUint
+    requires { j < 1048576 }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push((1u64 << (j % 8)) as u8);
+    let mut i: u64 = 0;
+    while i < j / 8 {
+        v.push(0);
+        i = i + 1;
+    }
+    BigUint::from_be_bytes(&v)
+}
+
+/// 10^k as a big number.
+fn pow10(k: u64) -> BigUint {
+    let mut r = big(1);
+    let mut b = big(10);
+    let mut e = k;
+    while e > 0 {
+        if e % 2 == 1 {
+            r = r.mul(&b);
+        }
+        e = e / 2;
+        if e > 0 {
+            b = b.mul(&b);
+        }
+    }
+    r
+}
+
+/// The least j with x < 2^j (for x < 2^(2^20)).
+fn bitlen(x: &BigUint) -> u64
+    ensures { result ≤ 2097152 }
+{
+    let mut hi: u64 = 64;
+    let mut i: u64 = 0;
+    while i < 15 {
+        if hi < 1048576 && !x.lt(&bpow2(hi)) {
+            hi = hi * 2;
+        }
+        i = i + 1;
+    }
+    let mut lo: u64 = 0;
+    i = 0;
+    while i < 22 {
+        if lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid < 1048576 && x.lt(&bpow2(mid)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if lo > 2097152 { 2097152 } else { lo }
+}
+
+/// floor(num / den), when it is below 2^bits.
+fn quot(num: &BigUint, den: &BigUint, bits: u64) -> u128
+    requires { bits ≤ 127 }
+{
+    let mut q: u128 = 0;
+    let mut i: u64 = 0;
+    while i < bits {
+        let c = q | (1u128 << (bits - 1 - i));
+        if !num.lt(&big(c).mul(den)) {
+            q = c;
+        }
+        i = i + 1;
+    }
+    q
+}
+
+/// The double nearest num/den units (a unit is 2^-1074), with sign neg; den > 0.
+fn ratio(neg: bool, num: &BigUint, den: &BigUint) -> u64 {
+    let s: u64 = if neg { 0x8000_0000_0000_0000 } else { 0 };
+    let ln = bitlen(num);
+    let ld = bitlen(den);
+    if ln == 0 || ld >= ln + 2 {
+        // below half a unit
+        return s;
+    }
+    if ln >= ld + 2100 {
+        return s + 0x7FF0_0000_0000_0000;
+    }
+    // num/den lies in (2^(ln-ld-1), 2^(ln-ld+1)); scale it into [2^63, 2^65).
+    if ln <= ld + 64 {
+        let t = ld + 64 - ln;
+        if t >= 1048576 {
+            return s;
+        }
+        let num2 = num.mul(&bpow2(t));
+        let q = quot(&num2, den, 67);
+        let st = !num2.eq(&big(q).mul(den));
+        if t > 2048 {
+            return s;
+        }
+        pack(neg, q, 2048 - t, st)
+    } else {
+        let t = ln - ld - 64;
+        if t >= 1048576 || t >= 60000 {
+            return s + 0x7FF0_0000_0000_0000;
+        }
+        let den2 = den.mul(&bpow2(t));
+        let q = quot(num, &den2, 67);
+        let st = !num.eq(&big(q).mul(&den2));
+        pack(neg, q, 2048 + t, st)
+    }
+}
+
+/// The length of the white space or line terminator (ECMA-262 WhiteSpace, LineTerminator) in
+/// UTF-8 at s[i], or 0.
+fn ws_at(s: &[u8], i: usize) -> usize {
+    let n = s.len();
+    if i >= n {
+        return 0;
+    }
+    let c = s[i];
+    if (c >= 9 && c <= 13) || c == 32 {
+        return 1;
+    }
+    if i + 1 >= n {
+        return 0;
+    }
+    let d = s[i + 1];
+    if c == 0xC2 && d == 0xA0 {
+        return 2;
+    }
+    if i + 2 >= n {
+        return 0;
+    }
+    let e = s[i + 2];
+    if c == 0xE1 && d == 0x9A && e == 0x80 {
+        return 3;
+    }
+    if c == 0xE2 && d == 0x80 && (e <= 0x8A || e == 0xA8 || e == 0xA9 || e == 0xAF) && e >= 0x80 {
+        return 3;
+    }
+    if c == 0xE2 && d == 0x81 && e == 0x9F {
+        return 3;
+    }
+    if c == 0xE3 && d == 0x80 && e == 0x80 {
+        return 3;
+    }
+    if c == 0xEF && d == 0xBB && e == 0xBF {
+        return 3;
+    }
+    0
+}
+
+/// The first index not in leading white space.
+fn skip_lead(s: &[u8]) -> usize {
+    let n = s.len();
+    let mut a: usize = 0;
+    while a < n {
+        let w = ws_at(s, a);
+        if w == 0 || w > n - a {
+            return a;
+        }
+        a = a + w;
+    }
+    a
+}
+
+/// The end of s less trailing white space, not below a.
+fn skip_trail(s: &[u8], a: usize) -> usize {
+    let mut b: usize = s.len();
+    while b > a {
+        let mut w: usize = 0;
+        if b >= 1 && ws_at(s, b - 1) == 1 {
+            w = 1;
+        } else if b >= 2 && ws_at(s, b - 2) == 2 {
+            w = 2;
+        } else if b >= 3 && ws_at(s, b - 3) == 3 {
+            w = 3;
+        }
+        if w == 0 || w > b - a {
+            return b;
+        }
+        b = b - w;
+    }
+    b
+}
+
+fn digit_of(c: u8, radix: u64) -> u64 {
+    let v: u64 = if c >= 48 && c <= 57 {
+        (c - 48) as u64
+    } else if c >= 97 && c <= 102 {
+        (c - 87) as u64
+    } else if c >= 65 && c <= 70 {
+        (c - 55) as u64
+    } else {
+        99
+    };
+    if v < radix { v } else { 99 }
+}
+
+/// The digits of a 0x / 0o / 0b literal (after the prefix): NaN unless each is a digit of the
+/// radix and there is at least one.
+fn radix_int(t: &[u8], radix: u64) -> u64 {
+    let mut v = big(0);
+    let r = big(radix as u128);
+    let mut bad = t.len() == 0;
+    for &c in t {
+        let d = digit_of(c, radix);
+        if d == 99 {
+            bad = true;
+        } else if !bad {
+            v = v.mul(&r).add(&big(d as u128));
+        }
+    }
+    if bad {
+        return 0x7FF8_0000_0000_0000;
+    }
+    let num = v.mul(&bpow2(1074));
+    ratio(false, &num, &big(1))
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+/// StrUnsignedDecimalLiteral: digits with an optional '.' and fraction, at least one digit, then
+/// an optional exponent ('e' or 'E', a sign, digits), nothing else; NaN if t does not match.
+fn decimal(t: &[u8], neg: bool) -> u64 {
+    let sb: u64 = if neg { 0x8000_0000_0000_0000 } else { 0 };
+    let cap: u64 = 1099511627776;
+    let mut d = big(0);
+    let mut acc: u64 = 0;
+    let mut cnt: u64 = 0;
+    let mut sig: u64 = 0;
+    let mut frac: u64 = 0;
+    let mut nd: u64 = 0;
+    let mut x: u64 = 0;
+    let mut xneg = false;
+    // 0: whole digits, 1: fraction digits, 2: after 'e', 3: after the exponent's sign,
+    // 4: exponent digits, 9: no match
+    let mut st: u64 = 0;
+    for &c in t {
+        if st == 0 || st == 1 {
+            if c >= 48 && c <= 57 {
+                let v = (c - 48) as u64;
+                if nd < cap {
+                    nd = nd + 1;
+                }
+                if st == 1 && frac < cap {
+                    frac = frac + 1;
+                }
+                if sig > 0 || v != 0 {
+                    if sig < cap {
+                        sig = sig + 1;
+                    }
+                    if acc < 100000000000000000 {
+                        acc = acc * 10 + v;
+                        if cnt < cap {
+                            cnt = cnt + 1;
+                        }
+                    } else {
+                        d = d.mul(&pow10(cnt)).add(&big(acc as u128));
+                        acc = v;
+                        cnt = 1;
+                    }
+                }
+            } else if c == 46 && st == 0 {
+                st = 1;
+            } else if (c == 101 || c == 69) && nd > 0 {
+                st = 2;
+            } else {
+                st = 9;
+            }
+        } else if st == 2 || st == 3 || st == 4 {
+            if c >= 48 && c <= 57 {
+                let v = (c - 48) as u64;
+                if x < 1000000000000 {
+                    x = x * 10 + v;
+                }
+                st = 4;
+            } else if st == 2 && c == 43 {
+                st = 3;
+            } else if st == 2 && c == 45 {
+                xneg = true;
+                st = 3;
+            } else {
+                st = 9;
+            }
+        }
+    }
+    if nd == 0 || !(st == 0 || st == 1 || st == 4) {
+        return 0x7FF8_0000_0000_0000;
+    }
+    d = d.mul(&pow10(cnt)).add(&big(acc as u128));
+    if sig == 0 {
+        return sb;
+    }
+    // value = d * 10^k, k = ±x - frac; its magnitude is in [10^(sig - 1 + k), 10^(sig + k)).
+    // Offset by 2^42, everything below is a natural number.
+    if x >= 1000000000000 && !xneg {
+        return sb + 0x7FF0_0000_0000_0000;
+    }
+    if x >= 1000000000000 || frac >= cap || sig >= cap {
+        return sb;
+    }
+    let base: u64 = 4398046511104;
+    let kk: u64 = if xneg { base - x - frac } else { base + x - frac };
+    // sig + k > 310: at least 10^310, above the largest double.
+    if sig + kk > base + 310 {
+        return sb + 0x7FF0_0000_0000_0000;
+    }
+    // sig + k < -325: below 10^-325, under half the least subnormal.
+    if sig + kk + 325 < base {
+        return sb;
+    }
+    let one = bpow2(1074);
+    if kk >= base {
+        let num = d.mul(&pow10(kk - base)).mul(&one);
+        ratio(neg, &num, &big(1))
+    } else {
+        let num = d.mul(&one);
+        ratio(neg, &num, &pow10(base - kk))
+    }
+}
+
+fn after(l: &[u8], n: usize) -> &[u8]
+    requires { n ≤ length l.now }
+    ensures { result.now ≡ drop n l.now }
+{
+    &l[n..]
+}
+
+fn before(l: &[u8], n: usize) -> &[u8]
+    requires { n ≤ length l.now }
+    ensures { result.now ≡ take n l.now }
+{
+    &l[..n]
+}
+
+/// StringToNumber (ECMA-262 7.1.4.1.1) of UTF-8 text: surrounding white space and line
+/// terminators are ignored; empty (or all white space) is +0; "Infinity" with an optional sign;
+/// 0x / 0o / 0b integers (no sign); otherwise a decimal literal with optional sign, fraction
+/// and exponent, correctly rounded (to nearest, ties to even). Anything else is NaN.
+pub fn parse(s: &[u8]) -> F64 {
+    let a = skip_lead(s);
+    let b = skip_trail(s, a);
+    if b > s.len() {
+        return F64 { bits: 0x7FF8_0000_0000_0000 };
+    }
+    let head = before(s, b);
+    if a > head.len() {
+        return F64 { bits: 0x7FF8_0000_0000_0000 };
+    }
+    let body = after(head, a);
+    let n = body.len();
+    if n == 0 {
+        return F64 { bits: 0 };
+    }
+    if n >= 3 && body[0] == 48 {
+        let p = body[1];
+        let radix: u64 = if p == 120 || p == 88 {
+            16
+        } else if p == 111 || p == 79 {
+            8
+        } else if p == 98 || p == 66 {
+            2
+        } else {
+            0
+        };
+        if radix > 0 {
+            return F64 { bits: radix_int(after(body, 2), radix) };
+        }
+    }
+    let mut i: usize = 0;
+    let mut neg = false;
+    if body[0] == 43 {
+        i = 1;
+    } else if body[0] == 45 {
+        neg = true;
+        i = 1;
+    }
+    let rest = after(body, i);
+    if rest.len() == 8 && rest[0] == 73 && rest[1] == 110 && rest[2] == 102 && rest[3] == 105
+        && rest[4] == 110 && rest[5] == 105 && rest[6] == 116 && rest[7] == 121 {
+        return F64 { bits: if neg { 0xFFF0_0000_0000_0000 } else { 0x7FF0_0000_0000_0000 } };
+    }
+    F64 { bits: decimal(rest, neg) }
+}
+
+fn push_all(out: &mut Vec<u8>, t: &[u8]) {
+    for &c in t {
+        out.push(c);
+    }
+}
+
+/// The decimal digits of n (n > 0), most significant first.
+fn digits(n: u64) -> Vec<u8> {
+    let mut p: u64 = 1;
+    let mut i: u64 = 0;
+    while i < 19 {
+        if p <= n / 10 {
+            p = p * 10;
+        }
+        i = i + 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    i = 0;
+    while i < 20 {
+        if p > 0 {
+            out.push((48 + (n / p) % 10) as u8);
+            p = p / 10;
+        }
+        i = i + 1;
+    }
+    out
+}
+
+/// Whether lo ≤ v ≤ hi (or lo < v < hi when not inclusive).
+fn within(lo: &BigUint, v: &BigUint, hi: &BigUint, incl: bool) -> bool {
+    if incl {
+        !v.lt(lo) && !hi.lt(v)
+    } else {
+        lo.lt(v) && v.lt(hi)
+    }
+}
+
+/// Number::toString(x) (ECMA-262 6.1.6.1.20) as ASCII: "NaN", "0" for either zero, "Infinity"
+/// with a sign; otherwise the shortest digits s (k of them) whose value s * 10^(n-k) rounds back
+/// to x, the one nearest x if several (ties to an even last digit), written as ECMAScript says
+/// for each range of n.
+pub fn print(x: F64) -> Vec<u8> {
+    let bits = x.bits;
+    let mut out: Vec<u8> = Vec::new();
+    let mb = bits % 0x8000_0000_0000_0000;
+    if mb > 0x7FF0_0000_0000_0000 {
+        push_all(&mut out, b"NaN");
+        return out;
+    }
+    if mb == 0 {
+        out.push(48);
+        return out;
+    }
+    if bits >= 0x8000_0000_0000_0000 {
+        out.push(45);
+    }
+    if mb == 0x7FF0_0000_0000_0000 {
+        push_all(&mut out, b"Infinity");
+        return out;
+    }
+    let m = mant(bits);
+    let e = expo(bits);
+    let mm = big(m).mul(&bpow2(e));
+    let one = bpow2(1074);
+    let gu = bpow2(e);
+    let gl = if m == 0x10_0000_0000_0000 && e >= 1 { bpow2(e - 1) } else { bpow2(e) };
+    let two_m = mm.add(&mm);
+    let lo = two_m.sub(&gl);
+    let hi = two_m.add(&gu);
+    let incl = m % 2 == 0;
+    // n, offset by 1000: the decimal exponent with 10^(n-1) ≤ x < 10^n. Start from an estimate
+    // (log10 2 ≈ 0.30103) and correct it until F = floor(x * 10^(17 - n)) has 17 digits.
+    // mm = m * 2^e with 0 < m < 2^53, so its bit length is e + (128 - leading zeros of m).
+    let lz = m.leading_zeros() as u64;
+    let lm: u64 = if lz <= 128 { e + (128 - lz) } else { e };
+    let mut nn: u64 = if lm >= 1075 {
+        if lm < 10000 { 1001 + (lm - 1075) * 30103 / 100000 } else { 1000 }
+    } else {
+        1001 - ((1075 - lm) * 30103 / 100000 + 1)
+    };
+    let mut f17: u64 = 0;
+    let mut t: u64 = 0;
+    while t < 6 {
+        let fq: u128 = if nn >= 1017 {
+            quot(&mm, &one.mul(&pow10(nn - 1017)), 64)
+        } else {
+            quot(&mm.mul(&pow10(1017 - nn)), &one, 64)
+        };
+        if fq >= 100000000000000000 {
+            if nn < 2000 {
+                nn = nn + 1;
+            }
+        } else if fq < 10000000000000000 {
+            if nn > 0 {
+                nn = nn - 1;
+            }
+        } else {
+            f17 = fq as u64;
+            t = 6;
+        }
+        t = t + 1;
+    }
+    // At the scale 10^(17 - n), over the denominator den2: x is xn2, the round-trip interval is
+    // [lo2, hi2] (inclusive iff the mantissa is even).
+    let pw = if nn >= 1017 { pow10(nn - 1017) } else { pow10(1017 - nn) };
+    let den2 = if nn >= 1017 { one.mul(&pw).add(&one.mul(&pw)) } else { one.add(&one) };
+    let den = if nn >= 1017 { one.mul(&pw) } else { one.mul(&big(1)) };
+    let xn2 = if nn >= 1017 { two_m.mul(&big(1)) } else { two_m.mul(&pw) };
+    let lo2 = if nn >= 1017 { lo.mul(&big(1)) } else { lo.mul(&pw) };
+    let hi2 = if nn >= 1017 { hi.mul(&big(1)) } else { hi.mul(&pw) };
+    // Digits: the first k (1..17) with a k-digit candidate in the interval; the candidates are
+    // F / 10^(17-k) and one more, times 10^(17-k).
+    let mut div: u64 = 10000000000000000;
+    let mut best: u64 = 0;
+    let mut best_e: u64 = 0;
+    let mut k: u64 = 1;
+    let mut found = false;
+    while k <= 17 && !found {
+        if div > 0 && nn >= k && f17 < 100000000000000000 {
+            let f = f17 / div;
+            let c = f + 1;
+            let vf = big((f as u128) * (div as u128)).mul(&den2);
+            let vc = big((c as u128) * (div as u128)).mul(&den2);
+            let in_f = within(&lo2, &vf, &hi2, incl);
+            let in_c = within(&lo2, &vc, &hi2, incl);
+            if in_f || in_c {
+                found = true;
+                best_e = nn - k;
+                if in_f && in_c {
+                    let mid = big((2 * (f as u128) + 1) * (div as u128)).mul(&den);
+                    if xn2.lt(&mid) {
+                        best = f;
+                    } else if mid.lt(&xn2) {
+                        best = c;
+                    } else if f % 2 == 0 {
+                        best = f;
+                    } else {
+                        best = c;
+                    }
+                } else if in_f {
+                    best = f;
+                } else {
+                    best = c;
+                }
+            }
+        }
+        k = k + 1;
+        div = div / 10;
+    }
+    if best == 0 {
+        best = 1;
+    }
+    // Drop trailing zeros.
+    let mut j: u64 = 0;
+    while j < 20 {
+        if best % 10 == 0 && best > 0 && best_e < 100000 {
+            best = best / 10;
+            best_e = best_e + 1;
+        }
+        j = j + 1;
+    }
+    if best_e > 100000 {
+        best_e = 100000;
+    }
+    let ds = digits(best);
+    let kd: u64 = if ds.len() < 64 { ds.len() as u64 } else { 64 };
+    // n + 1000 = e10 + 1000 + k
+    let n = best_e + kd;
+    if n >= 1000 + kd && n <= 1021 {
+        push_all(&mut out, &ds);
+        let mut z = 1000 + kd;
+        while z < n {
+            out.push(48);
+            z = z + 1;
+        }
+    } else if n > 1000 && n <= 1021 {
+        let cut = (n - 1000) as usize;
+        let mut q: usize = 0;
+        for &c in ds.as_slice() {
+            if q == cut {
+                out.push(46);
+            }
+            out.push(c);
+            if q < 1000 {
+                q = q + 1;
+            }
+        }
+    } else if n > 994 && n <= 1000 {
+        out.push(48);
+        out.push(46);
+        let mut z = n;
+        while z < 1000 {
+            out.push(48);
+            z = z + 1;
+        }
+        push_all(&mut out, &ds);
+    } else {
+        let mut q: usize = 0;
+        for &c in ds.as_slice() {
+            if q == 1 {
+                out.push(46);
+            }
+            out.push(c);
+            if q < 1000 {
+                q = q + 1;
+            }
+        }
+        out.push(101);
+        // exponent n - 1
+        if n >= 1001 {
+            out.push(43);
+            let ex = n - 1001;
+            if ex == 0 {
+                out.push(48);
+            } else {
+                push_all(&mut out, &digits(ex));
+            }
+        } else {
+            out.push(45);
+            push_all(&mut out, &digits(1001 - n));
+        }
+    }
+    out
+}

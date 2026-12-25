@@ -1,0 +1,298 @@
+-- IEEE 754 binary64 ("double"), read from its 64 bits. This is the specification: every public
+-- function of the crate is stated as `result ≡` one of these functions (README.md, "What is
+-- proved"). It is written to be checked against IEEE 754-2019 sections 3.4 (binary interchange
+-- format), 4.3.1 (roundTiesToEven), 5.4.1, 5.10, 5.11, 6 (infinity, NaN, signed zero) and 7.4
+-- (overflow), and against ECMAScript's Number operations, without reading the code.
+--
+-- Every finite double is an integer multiple of 2^-1074, the smallest subnormal. So a finite
+-- value is given exactly as a sign and a natural number of these units (`mag`); an exact result
+-- of an operation is a sign and a nonnegative rational `p / q` of units, and `round` gives the
+-- double nearest to it. Every result is a bit pattern (a natural number below 2^64).
+
+from Prim.Native.Nat use log2, suc, zero
+from std.Bool use beq
+from RattleIntegers.Integer use ltb_ℤ, magnitude, neg_ℤ, pos, ◌-ℤ◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, max, min, not, refl,
+    true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+-- The sign bit, 2^63.
+abbrev pub TOP : ℕ
+TOP = 9223372036854775808
+
+-- The weight of the exponent field's lowest bit, 2^52 (also the hidden bit of a normal number).
+abbrev pub HID : ℕ
+HID = 4503599627370496
+
+-- +Infinity: exponent field 2047, fraction 0 (0x7FF0000000000000).
+abbrev pub INF : ℕ
+INF = 9218868437227405312
+
+-- The NaN every operation here returns when its result is NaN (0x7FF8000000000000, the quiet NaN
+-- with sign 0 and payload 0). IEEE 754 leaves the choice of NaN open (6.2.3).
+abbrev pub NAN : ℕ
+NAN = 9221120237041090560
+
+-- One unit is 2^-1074, so the number 1 is 2^1074 units.
+abbrev pub ONE : ℕ
+ONE = 2 ^ 1074
+
+-- The three fields of a pattern (3.4): sign, biased exponent (11 bits), trailing significand
+-- (52 bits).
+abbrev pub sign : ℕ → Bool
+sign b = leb TOP b
+
+abbrev pub field : ℕ → ℕ
+field b = b / HID % 2048
+
+abbrev pub frac : ℕ → ℕ
+frac b = b % HID
+
+abbrev pub is_nan : ℕ → Bool
+is_nan b = eqb (field b) 2047 && not (eqb (frac b) 0)
+
+abbrev pub is_inf : ℕ → Bool
+is_inf b = eqb (field b) 2047 && eqb (frac b) 0
+
+abbrev pub is_finite : ℕ → Bool
+is_finite b = not (eqb (field b) 2047)
+
+-- The magnitude of a finite pattern in units of 2^-1074 (3.4): a subnormal or zero (field 0) is
+-- frac * 2^-1074; a normal one is (1 + frac / 2^52) * 2^(field - 1023), which is
+-- (2^52 + frac) * 2^(field - 1) units. So the value of a finite b is
+-- (-1)^sign * mag b / 2^1074.
+abbrev pub mag : ℕ → ℕ
+mag b = cond (eqb (field b) 0) (frac b) ((HID + frac b) * 2 ^ (field b - 1))
+
+abbrev pub is_zero : ℕ → Bool
+is_zero b = is_finite b && eqb (mag b) 0
+
+-- The pattern with sign s and the given exponent field and fraction bits.
+abbrev pub sign_bit : Bool → ℕ
+sign_bit s = cond s TOP 0
+
+-- ±0 and ±Infinity.
+abbrev pub zero_of : Bool → ℕ
+zero_of s = sign_bit s
+
+abbrev pub inf_of : Bool → ℕ
+inf_of s = sign_bit s + INF
+
+---------------------------------------------------------------------------------------------------
+-- Rounding (4.3.1 roundTiesToEven, 7.4 overflow).
+
+-- p / d rounded to the nearest whole number; a tie goes to the even one. (d > 0.)
+unfoldable pub nearest : ℕ → ℕ → ℕ
+nearest p d =
+    cond (ltb (2 * (p % d)) d) (p / d) (cond (ltb d (2 * (p % d))) (p / d + 1) (p / d + p / d % 2))
+
+-- The double nearest to the exact value (-1)^s * (p / q) * 2^-1074 (q > 0), ties to even.
+--
+-- k is the exponent of the spacing of doubles (2^k units) around x = p / q: doubles in the
+-- binade [2^e, 2^(e+1)) of units are spaced 2^(e - 52) apart when e ≥ 52 (53 significant
+-- bits), and every whole number of units below 2^53 is a double (the subnormals and the first
+-- normal binade). So k = max(0, floor(log2 x) - 52), with `-` on ℕ stopping at 0, and the
+-- doubles around x are exactly the multiples r * 2^k with r ≤ 2^53. r is p / q / 2^k rounded
+-- to the nearest whole number, ties to the even r; an even r is a double whose last significand
+-- bit is 0 (also for r = 2^53, the next binade's first double).
+--
+-- The pattern of r * 2^k is k * 2^52 + r: for k = 0 that is r itself (a subnormal, or a normal
+-- with field 1), and for k > 0 (2^52 ≤ r ≤ 2^53) it has field k + 1 and fraction r - 2^52;
+-- r = 2^53 carries into the field. The largest finite double is 2045 * 2^52 + (2^53 - 1), so a
+-- pattern ≥ INF means the rounded value (with an unbounded exponent) is above the largest
+-- double, and the result is infinity (7.4). The sign of a zero result is s.
+unfoldable pub round : Bool → ℕ → ℕ → ℕ
+round s p q =
+    sign_bit s + min (((log2 (p / q) - 52) * HID) + nearest p (q * 2 ^ (log2 (p / q) - 52))) INF
+
+---------------------------------------------------------------------------------------------------
+-- Sign operations (5.5.1): they change only the sign bit, NaNs included.
+
+abbrev pub neg : ℕ → ℕ
+neg b = cond (sign b) (b - TOP) (b + TOP)
+
+abbrev pub abs : ℕ → ℕ
+abs b = cond (sign b) (b - TOP) b
+
+---------------------------------------------------------------------------------------------------
+-- Comparisons (5.11): NaN is unordered (every comparison false), -0 equals +0, -Infinity is
+-- below every other value and +Infinity above.
+
+-- The magnitude for comparing: an infinity counts as 2^2098 units (2^1024), above every finite
+-- magnitude (the largest is below 2^1024 * 2^1074).
+abbrev pub size : ℕ → ℕ
+size b = cond (is_inf b) (2 ^ 2098) (mag b)
+
+-- (-1)^s * x < (-1)^t * y for magnitudes x, y: a zero's sign doesn't count.
+abbrev pub below : Bool → ℕ → Bool → ℕ → Bool
+below false x false y = ltb x y
+below false x true y = false
+below true x false y = ltb 0 (x + y)
+below true x true y = ltb y x
+
+-- (-1)^s * x = (-1)^t * y.
+abbrev pub level : Bool → ℕ → Bool → ℕ → Bool
+level s x t y = eqb x y && (beq s t || eqb x 0)
+
+abbrev pub lt : ℕ → ℕ → Bool
+lt a b = not (is_nan a) && not (is_nan b) && below (sign a) (size a) (sign b) (size b)
+
+abbrev pub eq : ℕ → ℕ → Bool
+eq a b = not (is_nan a) && not (is_nan b) && level (sign a) (size a) (sign b) (size b)
+
+abbrev pub le : ℕ → ℕ → Bool
+le a b = lt a b || eq a b
+
+---------------------------------------------------------------------------------------------------
+-- Addition and subtraction (5.4.1, 6.1, 6.2, 6.3).
+
+-- (-1)^s * x + (-1)^t * y for magnitudes x, y in units, rounded. An exact zero sum is +0, unless
+-- both terms are negative (then -0) (6.3).
+unfoldable pub sum : Bool → ℕ → Bool → ℕ → ℕ
+sum s x t y =
+    cond (beq s t) (round s (x + y) 1)
+      (cond (ltb x y) (round t (y - x) 1) (round (s && ltb y x) (x - y) 1))
+
+-- NaN if an operand is NaN or for (+Infinity) + (-Infinity) (7.2); an infinity plus anything
+-- else is that infinity; otherwise the exact sum, rounded.
+unfoldable pub add : ℕ → ℕ → ℕ
+add a b =
+    cond (is_nan a || is_nan b) NAN
+      (cond (is_inf a) (cond (is_inf b && not (beq (sign a) (sign b))) NAN a)
+        (cond (is_inf b) b (sum (sign a) (mag a) (sign b) (mag b))))
+
+-- a - b = a + (-b) (5.4.1).
+abbrev pub sub : ℕ → ℕ → ℕ
+sub a b = add a (neg b)
+
+---------------------------------------------------------------------------------------------------
+-- Multiplication and division (5.4.1, 6.1, 6.3, 7.2, 7.3).
+
+-- The sign of a product or quotient: the exclusive or of the signs (6.3), also for zeros,
+-- infinities and results that round to zero.
+abbrev pub xsign : ℕ → ℕ → Bool
+xsign a b = not (beq (sign a) (sign b))
+
+-- NaN if an operand is NaN, and for 0 * Infinity (7.2); Infinity times a nonzero is an infinity;
+-- otherwise the exact product (mag a / 2^1074) * (mag b / 2^1074), which is
+-- mag a * mag b / 2^1074 units, rounded.
+unfoldable pub mul : ℕ → ℕ → ℕ
+mul a b =
+    cond (is_nan a || is_nan b) NAN
+      (cond (is_inf a || is_inf b) (cond (is_zero a || is_zero b) NAN (inf_of (xsign a b)))
+        (round (xsign a b) (mag a * mag b) ONE))
+
+-- NaN if an operand is NaN, for Infinity / Infinity and 0 / 0 (7.2); Infinity / finite is an
+-- infinity; finite / Infinity is a zero; nonzero / 0 is an infinity (7.3); otherwise the exact
+-- quotient mag a / mag b, which is mag a * 2^1074 / mag b units, rounded.
+unfoldable pub div : ℕ → ℕ → ℕ
+div a b =
+    cond (is_nan a || is_nan b) NAN
+      (cond (is_inf a) (cond (is_inf b) NAN (inf_of (xsign a b)))
+        (cond (is_inf b) (zero_of (xsign a b))
+          (cond (is_zero b) (cond (is_zero a) NAN (inf_of (xsign a b)))
+            (round (xsign a b) (mag a * ONE) (mag b)))))
+
+---------------------------------------------------------------------------------------------------
+-- Integers (5.4.1 convertFromInt, 5.9 roundToIntegral, 5.8 convertToInteger) and ECMAScript's
+-- ToInt32 / ToUint32 (ECMA-262 7.1.6, 7.1.7) and Math.floor / ceil / trunc / round.
+
+-- The integer z as a double: z * 2^1074 units, rounded (exact up to 2^53).
+unfoldable pub from_int : ℤ → ℕ
+from_int z = round (ltb_ℤ z (pos 0)) (magnitude z * ONE) 1
+
+-- The natural number n as a double.
+unfoldable pub from_nat : ℕ → ℕ
+from_nat n = round false (n * ONE) 1
+
+-- A finite magnitude in whole ones, rounded down and up.
+abbrev pub ones_down : ℕ → ℕ
+ones_down b = mag b / ONE
+
+abbrev pub ones_up : ℕ → ℕ
+ones_up b = (mag b + ONE - 1) / ONE
+
+-- The whole number (-1)^(sign b) * f b as a double, for finite b; NaN gives NaN and an infinity
+-- itself. A zero result keeps b's sign (ECMAScript: Math.floor(-0) and Math.ceil(-0.5) are -0).
+abbrev pub integral : (ℕ → ℕ) → ℕ → ℕ
+integral f b = cond (is_nan b) NAN (cond (is_inf b) b (round (sign b) (f b * ONE) 1))
+
+-- Toward zero (Math.trunc), toward -Infinity (Math.floor), toward +Infinity (Math.ceil).
+unfoldable pub trunc : ℕ → ℕ
+trunc b = integral ones_down b
+
+unfoldable pub floor : ℕ → ℕ
+floor b = integral (λ x. cond (sign x) (ones_up x) (ones_down x)) b
+
+unfoldable pub ceil : ℕ → ℕ
+ceil b = integral (λ x. cond (sign x) (ones_down x) (ones_up x)) b
+
+-- Math.round: the whole number nearest to x, a tie going toward +Infinity. For x ≥ 0 that is
+-- floor(x + 1/2); for x < 0 it is -ceil(|x| - 1/2), whose magnitude in ones is
+-- floor((|x| * 2^1074 + 2^1073 - 1) / 2^1074). (2^1073 units is one half.)
+unfoldable pub round_half_up : ℕ → ℕ
+round_half_up b =
+    integral (λ x. cond (sign x) ((mag x + 2 ^ 1073 - 1) / ONE) ((mag x + 2 ^ 1073) / ONE)) b
+
+-- ToUint32: NaN and the infinities give 0; otherwise the whole number toward zero, modulo 2^32.
+abbrev pub to_uint32 : ℕ → ℕ
+to_uint32 b =
+    cond (is_finite b)
+      (cond (sign b) ((4294967296 - ones_down b % 4294967296) % 4294967296) (ones_down b % 4294967296)) 0
+
+-- ToInt32: ToUint32, less 2^32 if it is 2^31 or more.
+abbrev pub to_int32 : ℕ → ℤ
+to_int32 b = cond (ltb (to_uint32 b) 2147483648) (pos (to_uint32 b)) (pos (to_uint32 b) -ℤ pos 4294967296)
+
+-- (-1)^s * m as an integer.
+abbrev pub signed : Bool → ℕ → ℤ
+signed s m = cond s (neg_ℤ (pos m)) (pos m)
+
+-- The value as an i64 when it is a whole number in [-2^63, 2^63) (-0 gives 0); otherwise None.
+abbrev pub to_i64 : ℕ → Option ℤ
+to_i64 b =
+    cond (is_finite b && eqb (mag b % ONE) 0
+          && cond (sign b) (leb (ones_down b) 9223372036854775808) (ltb (ones_down b) 9223372036854775808))
+      (Some (signed (sign b) (ones_down b))) None
+
+---------------------------------------------------------------------------------------------------
+-- Remainder: ECMAScript's % (Number::remainder, ECMA-262 6.1.6.1.6), which is C's fmod and not
+-- IEEE's remainder. NaN if an operand is NaN, a is an infinity or b is a zero; a if b is an
+-- infinity; otherwise a - b * trunc(a / b) exactly, with a's sign: (mag a mod mag b) units,
+-- which is always a double, so `round` here is exact. (A zero a gives a.)
+unfoldable pub rem : ℕ → ℕ → ℕ
+rem a b =
+    cond (is_nan a || is_nan b || is_inf a || is_zero b) NAN
+      (cond (is_inf b) a (round (sign a) (mag a % mag b) 1))
+
+---------------------------------------------------------------------------------------------------
+-- Square root (IEEE 5.4.1 squareRoot, ECMAScript Math.sqrt).
+--
+-- `root k n` is the integer square root of n (the r with r*r ≤ n < (r+1)*(r+1)) when n < 4^k,
+-- found two bits at a time; with k = n it is always enough. (proofs/Sqrt.antt: isqrt-spec.)
+unfoldable pub root : ℕ → ℕ → ℕ
+root zero n = 0
+root (suc k) n = cond (leb ((2 * root k (n / 4) + 1) * (2 * root k (n / 4) + 1)) n) (2 * root k (n / 4) + 1) (2 * root k (n / 4))
+
+abbrev pub isqrt : ℕ → ℕ
+isqrt n = root n n
+
+-- A double x = m units has √x = √(m * 2^1074) units. With N = 4 * m * 2^1074 and t = isqrt N,
+-- t/2 ≤ √x < (t+1)/2 units, and √x = t/2 exactly when t*t = N. The rational
+-- (2t + δ)/4 units, δ = 0 if exact else 1, is √x when exact, and otherwise lies strictly inside
+-- the same open half-unit interval (t/2, (t+1)/2) as √x. Every rounding boundary (a midpoint
+-- between neighbouring doubles, which are at least one unit apart) is a multiple of a half
+-- unit, so rounding that rational rounds √x itself; and √x never overflows.
+abbrev pub sqrt_exact : ℕ → ℕ
+sqrt_exact b = 4 * mag b * ONE
+
+unfoldable pub sqrt_value : ℕ → ℕ
+sqrt_value b =
+    round false (2 * isqrt (sqrt_exact b) + cond (eqb (isqrt (sqrt_exact b) * isqrt (sqrt_exact b)) (sqrt_exact b)) 0 1) 4
+
+-- NaN for NaN and for anything below zero (-Infinity included); ±0 and +Infinity give themselves.
+unfoldable pub sqrt : ℕ → ℕ
+sqrt b =
+    cond (is_nan b) NAN
+      (cond (is_zero b) b
+        (cond (sign b) NAN (cond (is_inf b) b (sqrt_value b))))

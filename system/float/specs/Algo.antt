@@ -1,0 +1,206 @@
+-- How the code computes, one function per code function. Not part of the specification: the
+-- proofs show each of these equal to its counterpart in `Ieee`.
+
+from Prim.Native.Nat use log2, suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, ltb, max, min, not, refl,
+    true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌||◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.float.specs.Ieee use TOP, INF, HID, NAN, sign, sign_bit, signed, isqrt
+from RattleIntegers.Integer use neg_ℤ, pos
+from std.Bool use beq
+
+-- Comparisons on the bits: magnitudes as unsigned numbers (b % 2^63) are ordered as the values.
+abbrev pub lt_bits : ℕ → ℕ → Bool
+lt_bits a b =
+    cond (ltb INF (a % TOP) || ltb INF (b % TOP)) false
+      (cond (eqb (a % TOP + b % TOP) 0) false
+        (cond (leb TOP a) (cond (leb TOP b) (ltb (b % TOP) (a % TOP)) true)
+          (cond (leb TOP b) false (ltb (a % TOP) (b % TOP)))))
+
+abbrev pub eq_bits : ℕ → ℕ → Bool
+eq_bits a b =
+    cond (ltb INF (a % TOP) || ltb INF (b % TOP)) false
+      (cond (eqb a b) true (eqb (a % TOP + b % TOP) 0))
+
+---------------------------------------------------------------------------------------------------
+-- Rounding a value given as n * 2^w / 2^OFF units, plus a sticky bit. The callers below make n,
+-- w, st from their exact result p / q: n = p * 2^OFF / (q * 2^w), st = whether that division
+-- left a remainder. OFF keeps every exponent of the operations natural.
+
+abbrev pub OFF : ℕ
+OFF = 2048
+
+-- (n + δ) / 2^sh rounded to nearest, ties to even, where 0 < δ < 1 if st and δ = 0 otherwise
+-- (sh ≥ 1): the bits shifted out decide.
+abbrev pub round_bits : ℕ → ℕ → Bool → ℕ
+round_bits n sh st =
+    cond (ltb (2 ^ (sh - 1)) (n % 2 ^ sh)
+          || (eqb (n % 2 ^ sh) (2 ^ (sh - 1)) && (st || eqb (n / 2 ^ sh % 2) 1)))
+      (n / 2 ^ sh + 1) (n / 2 ^ sh)
+
+abbrev pub shift_round : ℕ → ℕ → Bool → ℕ
+shift_round n sh st = cond (eqb sh 0) n (cond (leb 128 sh) 0 (round_bits n sh st))
+
+abbrev pub shift_left : ℕ → ℕ → ℕ
+shift_left n j = cond (ltb j 128) (n * 2 ^ j % 340282366920938463463374607431768211456) 0
+
+-- The exponent of the spacing: max(0, floor(log2 (n * 2^w / 2^OFF)) - 52).
+abbrev pub spacing : ℕ → ℕ → ℕ
+spacing n w = log2 n + w - (OFF + 52)
+
+abbrev pub scaled : ℕ → ℕ → ℕ → Bool → ℕ
+scaled n w k st = cond (leb w (k + OFF)) (shift_round n (k + OFF - w) st) (shift_left n (w - (k + OFF)))
+
+abbrev pub pack : Bool → ℕ → ℕ → Bool → ℕ
+pack s n w st =
+    cond (eqb n 0) (sign_bit s)
+      (cond (leb 2047 (spacing n w)) (sign_bit s + INF)
+        (sign_bit s + min (spacing n w * HID + scaled n w (spacing n w) st) INF))
+
+---------------------------------------------------------------------------------------------------
+-- A finite pattern as mant * 2^expo units.
+
+abbrev pub mant : ℕ → ℕ
+mant b = cond (eqb (b / HID % 2048) 0) (b % HID) (HID + b % HID)
+
+abbrev pub expo : ℕ → ℕ
+expo b = b / HID % 2048 - 1
+
+-- Addition of finite a, b with |a| ≥ |b| (so expo a ≥ expo b): exact when the exponents differ
+-- by at most 64, otherwise b's bits below a's 64 extra places become the sticky bit.
+abbrev pub cut : ℕ → ℕ → ℕ
+cut a b = min (expo a - expo b - 64) 64
+
+abbrev pub lost : ℕ → ℕ → Bool
+lost a b = not (eqb (mant b % 2 ^ cut a b) 0)
+
+abbrev pub add_same : ℕ → ℕ → ℕ
+add_same a b =
+    cond (leb (expo a - expo b) 64)
+      (pack (leb TOP a) (mant a * 2 ^ (expo a - expo b) + mant b) (OFF + expo b) false)
+      (pack (leb TOP a) (mant a * 2 ^ 64 + mant b / 2 ^ cut a b) (OFF + expo a - 64) (lost a b))
+
+abbrev pub add_diff : ℕ → ℕ → ℕ
+add_diff a b =
+    cond (leb (expo a - expo b) 64)
+      (pack (cond (eqb (mant a * 2 ^ (expo a - expo b) - mant b) 0) false (leb TOP a))
+        (mant a * 2 ^ (expo a - expo b) - mant b) (OFF + expo b) false)
+      (pack (leb TOP a) (mant a * 2 ^ 64 - mant b / 2 ^ cut a b - cond (lost a b) 1 0) (OFF + expo a - 64) (lost a b))
+
+abbrev pub add_fin : ℕ → ℕ → ℕ
+add_fin a b = cond (beq (leb TOP a) (leb TOP b)) (add_same a b) (add_diff a b)
+
+abbrev pub add_bits : ℕ → ℕ → ℕ
+add_bits a b =
+    cond (ltb INF (a % TOP) || ltb INF (b % TOP)) NAN
+      (cond (eqb (a % TOP) INF) (cond (eqb (b % TOP) INF && not (beq (leb TOP a) (leb TOP b))) NAN a)
+        (cond (eqb (b % TOP) INF) b
+          (cond (leb (b % TOP) (a % TOP)) (add_fin a b) (add_fin b a))))
+
+---------------------------------------------------------------------------------------------------
+-- Multiplication: the product of the mantissas is exact in 106 bits.
+
+abbrev pub mul_fin : ℕ → ℕ → ℕ
+mul_fin a b = pack (not (beq (leb TOP a) (leb TOP b))) (mant a * mant b) (expo a + expo b + 974) false
+
+abbrev pub mul_bits : ℕ → ℕ → ℕ
+mul_bits a b =
+    cond (ltb INF (a % TOP) || ltb INF (b % TOP)) NAN
+      (cond (eqb (a % TOP) INF || eqb (b % TOP) INF)
+        (cond (eqb (a % TOP) 0 || eqb (b % TOP) 0) NAN (cond (not (beq (leb TOP a) (leb TOP b))) (TOP + INF) INF))
+        (mul_fin a b))
+
+-- Division: both mantissas shifted to 53 bits (a subnormal's by z = 52 - log2 m), then 64 more
+-- quotient bits than that, and the remainder as the sticky bit.
+abbrev pub lead : ℕ → ℕ
+lead b = 52 - log2 (mant b)
+
+abbrev pub norm : ℕ → ℕ
+norm b = mant b * 2 ^ lead b
+
+abbrev pub div_fin : ℕ → ℕ → ℕ
+div_fin a b =
+    pack (not (beq (leb TOP a) (leb TOP b))) (norm a * 2 ^ 64 / norm b) (expo a + lead b + 3058 - lead a - expo b)
+      (not (eqb (norm a * 2 ^ 64 % norm b) 0))
+
+abbrev pub div_bits : ℕ → ℕ → ℕ
+div_bits a b =
+    cond (ltb INF (a % TOP) || ltb INF (b % TOP)) NAN
+      (cond (eqb (a % TOP) INF) (cond (eqb (b % TOP) INF) NAN (cond (not (beq (leb TOP a) (leb TOP b))) (TOP + INF) INF))
+        (cond (eqb (b % TOP) INF) (cond (not (beq (leb TOP a) (leb TOP b))) TOP 0)
+          (cond (eqb (b % TOP) 0) (cond (eqb (a % TOP) 0) NAN (cond (not (beq (leb TOP a) (leb TOP b))) (TOP + INF) INF))
+            (div_fin a b))))
+
+---------------------------------------------------------------------------------------------------
+-- Integers. For expo b < 1074 the value is mant b / 2^(1074 - expo b); cutting at 64 bits at
+-- most gives the same whole part and fraction test, since mant b < 2^53.
+
+abbrev pub fsh : ℕ → ℕ
+fsh b = min (1074 - expo b) 64
+
+abbrev pub ipart : ℕ → ℕ
+ipart b = mant b / 2 ^ fsh b
+
+abbrev pub fpart : ℕ → ℕ
+fpart b = cond (eqb (mant b % 2 ^ fsh b) 0) 0 1
+
+abbrev pub whole_mag : ℕ → ℕ → ℕ
+whole_mag m b =
+    cond (eqb m 0) (ipart b)
+      (cond (eqb m 1) (cond (leb TOP b) (ipart b + fpart b) (ipart b))
+        (cond (eqb m 2) (cond (leb TOP b) (ipart b) (ipart b + fpart b))
+          (cond (leb TOP b) ((mant b + 2 ^ (fsh b - 1) - 1) / 2 ^ fsh b) ((mant b + 2 ^ (fsh b - 1)) / 2 ^ fsh b))))
+
+abbrev pub whole_bits : ℕ → ℕ → ℕ
+whole_bits m b =
+    cond (ltb INF (b % TOP)) NAN
+      (cond (eqb (b % TOP) INF) b
+        (cond (leb 1074 (expo b)) b (pack (leb TOP b) (whole_mag m b) 3122 false)))
+
+abbrev pub low32 : ℕ → ℕ
+low32 b =
+    cond (ltb (expo b) 1074) (ipart b % 4294967296)
+      (cond (leb 32 (expo b - 1074)) 0 (mant b * 2 ^ (expo b - 1074) % 4294967296))
+
+abbrev pub uint32_bits : ℕ → ℕ
+uint32_bits b =
+    cond (leb INF (b % TOP)) 0 (cond (leb TOP b) ((4294967296 - low32 b) % 4294967296) (low32 b))
+
+abbrev pub i64_bits : ℕ → Option ℤ
+i64_bits b =
+    cond (leb INF (b % TOP)) None
+      (cond (ltb (expo b) 1074) (cond (eqb (fpart b) 0) (Some (signed (leb TOP b) (ipart b))) None)
+        (cond (leb (expo b - 1074) 10) (Some (signed (leb TOP b) (mant b * 2 ^ (expo b - 1074))))
+          (cond (leb TOP b && eqb (mant b) HID && eqb (expo b) 1085) (Some (neg_ℤ (pos 9223372036854775808))) None)))
+
+---------------------------------------------------------------------------------------------------
+-- Remainder of finite a by finite nonzero b.
+
+abbrev pub rem_fin : ℕ → ℕ → ℕ
+rem_fin a b =
+    cond (ltb (expo a) (expo b)) a
+      (pack (leb TOP a) (mant a * 2 ^ (expo a - expo b) % mant b) (OFF + expo b) false)
+
+abbrev pub rem_bits : ℕ → ℕ → ℕ
+rem_bits a b =
+    cond (ltb INF (a % TOP) || ltb INF (b % TOP) || eqb (a % TOP) INF || eqb (b % TOP) 0) NAN
+      (cond (eqb (b % TOP) INF) a (rem_fin a b))
+
+---------------------------------------------------------------------------------------------------
+-- Square root of finite b > 0: 4 * mag b * 2^1074 = norm b * 2^E, E = 2h + E % 2; the root of
+-- A = norm b * 2^(E % 2 + 60) (at least 2^56) is that of the whole scaled down by 2^(h - 30).
+
+abbrev pub sq_e : ℕ → ℕ
+sq_e b = expo b + 1076 - lead b
+
+abbrev pub sq_a : ℕ → ℕ
+sq_a b = norm b * 2 ^ (sq_e b % 2 + 60)
+
+abbrev pub sqrt_fin : ℕ → ℕ
+sqrt_fin b = pack false (isqrt (sq_a b)) (OFF + sq_e b / 2 - 31) (not (eqb (isqrt (sq_a b) * isqrt (sq_a b)) (sq_a b)))
+
+abbrev pub sqrt_bits : ℕ → ℕ
+sqrt_bits b =
+    cond (ltb INF (b % TOP)) NAN
+      (cond (eqb (b % TOP) 0) b
+        (cond (leb TOP b) NAN (cond (eqb b INF) b (sqrt_fin b))))
