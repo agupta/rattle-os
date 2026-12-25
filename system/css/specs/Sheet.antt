@@ -26,9 +26,11 @@ from Rattle.css.specs.Words use k_color, k_background_color, k_font_weight, k_fo
     k_bang, k_comma, k_percent, k_cdo, k_cdc, k_black, k_silver, k_gray, k_grey, k_white, k_maroon, k_red,
     k_purple, k_fuchsia, k_magenta, k_green, k_lime, k_olive, k_yellow, k_navy, k_blue, k_teal, k_aqua, k_cyan,
     k_orange
-from Rattle.css.types use Decl, Rule, Selector, Lx
+from Rattle.css.specs.Words use k_min_width, k_max_width, k_width, k_prefers_color_scheme, k_dark, k_and, k_import,
+    k_url_open
+from Rattle.css.types use Decl, Rule, Selector, Lx, Mq
 from Rattle.css.specs.Bytes use is_ws, lows, eq_bytes, starts, byte, words
-from Rattle.css.specs.Value use decl_of, content_val, is_content
+from Rattle.css.specs.Value use decl_of, content_val, is_content, num, num_ok, px_of
 from Rattle.css.specs.Select use selectors, strip_cdo
 
 -- ---- Limits
@@ -50,22 +52,130 @@ MAX_DECLS = 100
 abbrev pub is_media : List ℕ → Bool
 is_media buf = starts k_media (lows buf) && (eqb (length buf) 5 || is_ws (byte buf 5) || eqb (byte buf 5) 40)
 
--- Its query list applies to this screen if it is empty, or if one of its queries (separated by
--- ',') starts, after an optional `only`, with the media type `screen` or `all`, or with a
--- condition in parentheses (media type `all`). Media features are not evaluated: they are taken
--- to hold. A query starting with `not`, or with any other media type (`print`, ...), does not
--- apply. State: (applies so far, the query has a first word, that word was good, `only` seen).
-abbrev pub mq_step : Bool × Bool × Bool × Bool → List ℕ → Bool × Bool × Bool × Bool
-mq_step s w =
-    cond (eq_bytes w k_comma) (s.0 || (s.1 && s.2), false, false, false)
-    (cond (not s.1 && not s.3 && eq_bytes w k_only) (s.0, s.1, s.2, true)
-    (cond (not s.1) (s.0, true, eq_bytes w k_screen || eq_bytes w k_all || eqb (byte w 0) 40, s.3) s))
+-- (Wave 37) Its query list (Media Queries 4, 2 and 3; the bytes after `media`) applies if it is
+-- empty, or if one of its queries (separated by ',' outside parentheses) holds. A query is
+-- words and conditions in parentheses: its first word may be `only` or `not` (`not` negates the
+-- query); the media types `screen` and `all` hold, any other word (`print`, `tv`, `or`, ...)
+-- does not, `and` is passed over; each condition must hold (`feat_ok`). An empty query, or one
+-- whose parentheses are not closed, does not hold, even after `not`. Until wave 37 media
+-- features were taken to hold and `not` made a query fail.
+--
+-- A condition is a feature's name and value (the bytes before and after its first ':', white
+-- space dropped, in any case): `min-width`, `max-width` and `width` compare a length (px, em and
+-- rem as 16px, pt; a number with no unit or a negative one does not hold) with the text column
+-- `w`, in CSS pixels (one character cell is 8 pixels wide: the browser's 126 columns are 1008,
+-- `column_px`); `prefers-color-scheme: dark` holds (the screen is dark), `light` does not; the
+-- feature `color` with no value holds; any other feature, and nested parentheses, do not.
 
-abbrev pub mq_result : List (List ℕ) → Bool × Bool × Bool × Bool → Bool
-mq_result ws r = eqb (length ws) 0 || r.0 || (r.1 && r.2)
+abbrev pub column_px : ℕ
+column_px = 1008
 
-abbrev pub media_ok : List ℕ → Bool
-media_ok buf = mq_result (words (drop 5 buf)) (foldl mq_step (false, false, false, false) (words (drop 5 buf)))
+abbrev pub fsplit : List ℕ × List ℕ × Bool → ℕ → List ℕ × List ℕ × Bool
+fsplit s c =
+    cond (is_ws c) s
+    (cond (not s.2 && eqb c 58) (s.0, s.1, true)
+    (cond s.2 (s.0, s.1 ++ [ c ], true) (s.0 ++ [ c ], s.1, false)))
+
+abbrev pub mlen : List ℕ → Option ℕ
+mlen v = cond (num_ok (num v) && not (num v).neg) (px_of (num v)) None
+
+abbrev pub min_ok : ℕ → Option ℕ → Bool
+min_ok w None = false
+min_ok w (Some x) = leb x w
+
+abbrev pub max_ok : ℕ → Option ℕ → Bool
+max_ok w None = false
+max_ok w (Some x) = leb w x
+
+abbrev pub eq_ok : ℕ → Option ℕ → Bool
+eq_ok w None = false
+eq_ok w (Some x) = eqb w x
+
+abbrev pub feat_nv : ℕ → List ℕ → List ℕ → Bool → Bool
+feat_nv w n v c =
+    cond (not c) (eq_bytes n k_color)
+    (cond (eq_bytes n k_min_width) (min_ok w (mlen v))
+    (cond (eq_bytes n k_max_width) (max_ok w (mlen v))
+    (cond (eq_bytes n k_width) (eq_ok w (mlen v))
+    (cond (eq_bytes n k_prefers_color_scheme) (eq_bytes v k_dark) false))))
+
+abbrev pub feat3 : ℕ → List ℕ × List ℕ × Bool → Bool
+feat3 w p = feat_nv w (lows p.0) (lows p.1) p.2
+
+abbrev pub feat_ok : ℕ → List ℕ → Bool
+feat_ok w f = feat3 w (foldl fsplit ([], [], false) f)
+
+-- The query reader's state (`Mq`): a query read so far held (`any`), the current one holds so
+-- far (`ok`), is negated (`neg`), has had no word yet (`first`), has a word or condition
+-- (`has`); parentheses open (`par`, at most 1000 counted), the word and the condition being read;
+-- a ',' was seen (`list`).
+abbrev pub mq0 : Mq
+mq0 = record { any = false; ok = true; neg = false; first = true; has = false; par = 0; word = []; feat = []; list = false }
+
+abbrev pub mq_good : Bool → List ℕ → Bool
+mq_good first w = eq_bytes w k_screen || eq_bytes w k_all || eq_bytes w k_and
+    || (first && (eq_bytes w k_only || eq_bytes w k_not))
+
+abbrev pub mq_word : Mq → Mq
+mq_word s =
+    cond (eqb (length s.word) 0) s
+    (record s { word = []; first = false; has = true; neg = s.neg || (s.first && eq_bytes (lows s.word) k_not);
+        ok = s.ok && mq_good s.first (lows s.word) })
+
+abbrev pub mq_end : Mq → Bool
+mq_end s = s.has && eqb s.par 0 && ((s.ok && not s.neg) || (not s.ok && s.neg))
+
+abbrev pub mq_step : ℕ → Mq → ℕ → Mq
+mq_step w s c =
+    cond (ltb 0 s.par)
+        (cond (eqb c 40) (record s { par = min (s.par + 1) 1000; feat = s.feat ++ [ c ] })
+        (cond (eqb c 41 && eqb s.par 1) (record s { par = 0; ok = s.ok && feat_ok w s.feat; feat = [] })
+        (cond (eqb c 41) (record s { par = s.par - 1; feat = s.feat ++ [ c ] })
+        (record s { feat = s.feat ++ [ c ] }))))
+    (cond (eqb c 40) (record (mq_word s) { par = 1; feat = []; has = true; first = false })
+    (cond (eqb c 44) (record mq0 { any = s.any || mq_end (mq_word s); list = true })
+    (cond (is_ws c) (mq_word s)
+    (record s { word = s.word ++ [ c ] }))))
+
+abbrev pub mq_fin : Mq → Bool
+mq_fin s = (not s.list && not (mq_word s).has) || s.any || mq_end (mq_word s)
+
+abbrev pub media_ok : ℕ → List ℕ → Bool
+media_ok w buf = mq_fin (foldl (mq_step w) mq0 (drop 5 buf))
+
+-- ---- @import (CSS Cascading 4, 2.1; wave 37)
+--
+-- `@import` followed by a string or `url(...)` (the string, or the bytes up to ')' or white
+-- space; escapes are not decoded), ended by ';', before any rule and outside @media: the
+-- address is listed in `imports` (it is not fetched here; a media list after it is not
+-- evaluated). Any other @import is skipped as before.
+
+abbrev pub is_import : List ℕ → Bool
+is_import buf = starts k_import (lows buf) && (eqb (length buf) 6 || is_ws (byte buf 6) || eqb (byte buf 6) 34
+    || eqb (byte buf 6) 39 || eqb (byte buf 6) 117 || eqb (byte buf 6) 85)
+
+abbrev pub dropws : List ℕ → List ℕ
+dropws [] = []
+dropws (c ∷ r) = cond (is_ws c) (dropws r) (c ∷ r)
+
+-- The bytes up to (not with) the first `q`, or (`q` = 41) the first ')' or white space.
+abbrev pub upto : ℕ → List ℕ → List ℕ
+upto q [] = []
+upto q (c ∷ r) = cond (eqb c q || (eqb q 41 && is_ws c)) [] (c ∷ upto q r)
+
+abbrev pub is_quote : ℕ → Bool
+is_quote c = eqb c 34 || eqb c 39
+
+abbrev pub url_in : List ℕ → List ℕ
+url_in r = cond (is_quote (byte r 0)) (upto (byte r 0) (drop 1 r)) (upto 41 r)
+
+abbrev pub iurl : List ℕ → List ℕ
+iurl r = cond (is_quote (byte r 0)) (upto (byte r 0) (drop 1 r))
+    (cond (starts k_url_open (lows r)) (url_in (dropws (drop 4 r))) [])
+
+abbrev pub add_import : Lx → List (List ℕ)
+add_import s = cond (is_import s.buf && eqb (length s.rules) 0 && eqb s.media 0 && ltb 0 (length (iurl (dropws (drop 6 s.buf)))))
+    (s.imps ++ [ iurl (dropws (drop 6 s.buf)) ]) s.imps
 
 -- ---- The reader
 --
@@ -92,7 +202,7 @@ media_ok buf = mq_result (words (drop 5 buf)) (foldl mq_step (false, false, fals
 
 abbrev pub lx0 : Lx
 lx0 = record { mode = 0; media = 0; inline = false; quote = 0; esc = false; incom = false; star = false; slash = false;
-    stack = []; buf = []; val = []; pre = []; decls = []; rules = []; texts = [] }
+    stack = []; buf = []; val = []; pre = []; decls = []; rules = []; texts = []; width = column_px; imps = [] }
 
 -- A byte goes to the text being read: the value in mode 4, `buf` in modes 1, 2, 3.
 abbrev pub put : Lx → ℕ → Lx
@@ -169,7 +279,7 @@ close_media s = record s { mode = 0; media = s.media - 1; buf = [] }
 -- '{' after an at-rule's prelude: a kept @media block (at most 1000 deep), or a block to skip.
 abbrev pub at_open : Lx → Lx
 at_open s =
-    cond (is_media s.buf && media_ok s.buf && ltb s.media 1000) (record s { mode = 0; media = s.media + 1; buf = [] })
+    cond (is_media s.buf && media_ok s.width s.buf && ltb s.media 1000) (record s { mode = 0; media = s.media + 1; buf = [] })
         (record s { mode = 5; buf = []; stack = [ 125 ] })
 
 abbrev pub prelude : Lx → ℕ → Lx
@@ -186,7 +296,7 @@ top s b =
 
 abbrev pub at : Lx → ℕ → Lx
 at s b =
-    cond (eqb b 59) (record s { mode = 0; buf = [] })
+    cond (eqb b 59) (record s { mode = 0; buf = []; imps = add_import s })
     (cond (eqb b 123) (at_open s)
     (cond (eqb b 125 && ltb 0 s.media) (close_media s) (nested s b)))
 
@@ -234,8 +344,16 @@ abbrev pub strip_bom : List ℕ → List ℕ
 strip_bom b = cond (starts [ 239, 187, 191 ] b) (drop 3 b) b
 
 -- The rules of a style sheet's bytes.
+abbrev pub parse_w : ℕ → List ℕ → List Rule
+parse_w w b = (finish (foldl step (record lx0 { width = w }) (strip_bom b))).rules
+
+-- (Wave 37) With the text column `column_px` (1008) pixels wide.
 abbrev pub parse : List ℕ → List Rule
-parse b = (finish (foldl step lx0 (strip_bom b))).rules
+parse b = parse_w column_px b
+
+-- (Wave 37) The addresses of the sheet's @import rules, in order.
+abbrev pub imports : List ℕ → List (List ℕ)
+imports b = (finish (foldl step lx0 (strip_bom b))).imps
 
 -- A style attribute's declarations (CSS Style Attributes, 3): a declaration list without
 -- braces; a '}' is an ordinary byte here.

@@ -652,19 +652,86 @@ MAX_RULES, MAX_DECLS = 10000, 100
 def is_media(buf):
     return lows(buf).startswith(b"media") and (len(buf) == 5 or is_ws(byte(buf, 5)) or byte(buf, 5) == 40)
 
-def media_ok(buf):
-    ws = words(buf[5:])
-    ok = seen = good = only = False
-    for w in ws:
-        if w == b",": ok, seen, good, only = ok or (seen and good), False, False, False
-        elif not seen and not only and w == b"only": only = True
-        elif not seen: seen, good = True, w in (b"screen", b"all") or byte(w, 0) == 40
-    return len(ws) == 0 or ok or (seen and good)
+COLUMN_PX = 1008
+
+def feat_ok(w, f):
+    f = bytes(c for c in f if not is_ws(c))
+    if b":" not in f: return lows(f) == b"color"
+    n, v = (lows(x) for x in f.split(b":", 1))
+    nm = num(v)
+    ln = px_of(nm) if num_ok(nm) and not nm[1] else None
+    if n == b"min-width": return ln is not None and ln <= w
+    if n == b"max-width": return ln is not None and w <= ln
+    if n == b"width": return ln is not None and w == ln
+    if n == b"prefers-color-scheme": return v == b"dark"
+    return False
+
+def query_ok(w, q):
+    """Words and parenthesised conditions; the first word may be only or not."""
+    toks, i, word = [], 0, b""
+    while i < len(q):
+        c = q[i]
+        if c == 40:
+            if word: toks.append(word); word = b""
+            depth, j = 1, i + 1
+            while j < len(q) and depth > 0:
+                if q[j] == 40: depth += 1
+                elif q[j] == 41: depth -= 1
+                j += 1
+            if depth > 0: return False
+            toks.append(("cond", q[i + 1:j - 1])); i = j; continue
+        if is_ws(c):
+            if word: toks.append(word); word = b""
+        else: word += bytes([c])
+        i += 1
+    if word: toks.append(word)
+    if not toks: return False
+    ok, neg = True, False
+    for k, t in enumerate(toks):
+        if isinstance(t, tuple): ok = ok and feat_ok(w, t[1]); continue
+        t = lows(t)
+        if k == 0 and t == b"not": neg = True
+        elif k == 0 and t == b"only": pass
+        elif t not in (b"screen", b"all", b"and"): ok = False
+    return ok != neg
+
+def media_ok(w, buf):
+    qs, depth, cur = [], 0, b""
+    for c in buf[5:]:
+        if depth == 0 and c == 44: qs.append(cur); cur = b""; continue
+        if c == 40: depth += 1
+        elif c == 41 and depth > 0: depth -= 1
+        cur += bytes([c])
+    qs.append(cur)
+    if len(qs) == 1 and not any(not is_ws(c) for c in qs[0]): return True
+    return any(query_ok(w, q) for q in qs)
+
+def dropws(r):
+    i = 0
+    while i < len(r) and is_ws(r[i]): i += 1
+    return r[i:]
+
+def is_import(buf):
+    return lows(buf).startswith(b"import") and (len(buf) == 6 or is_ws(byte(buf, 6)) or byte(buf, 6) in (34, 39, 117, 85))
+
+def iurl(r):
+    def upto(q, x):
+        out = b""
+        for c in x:
+            if c == q or (q == 41 and is_ws(c)): break
+            out += bytes([c])
+        return out
+    if r[:1] in (b'"', b"'"): return upto(r[0], r[1:])
+    if lows(r).startswith(b"url("):
+        r2 = dropws(r[4:])
+        return upto(r2[0], r2[1:]) if r2[:1] in (b'"', b"'") else upto(41, r2)
+    return b""
 
 CLOSER = {40: 41, 91: 93, 123: 125}
 
 class Lx:
-    def __init__(self):
+    def __init__(self, width=COLUMN_PX):
+        self.width, self.imps = width, []
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
@@ -720,9 +787,13 @@ class Lx:
         elif self.stack or m == 5: self.nested(b)
         elif m == 1: self.prelude(b)
         elif m == 2:
-            if b == 59: self.mode, self.buf = 0, b""
+            if b == 59:
+                if is_import(self.buf) and not self.rules and self.media == 0:
+                    u = iurl(dropws(self.buf[6:]))
+                    if u: self.imps.append(u)
+                self.mode, self.buf = 0, b""
             elif b == 123:
-                if is_media(self.buf) and media_ok(self.buf) and self.media < 1000:
+                if is_media(self.buf) and media_ok(self.width, self.buf) and self.media < 1000:
                     self.mode, self.media, self.buf = 0, self.media + 1, b""
                 else:
                     self.mode, self.buf, self.stack = 5, b"", [125]
@@ -754,13 +825,17 @@ class Lx:
             self.slash = b == 47
             self.structural(b)
 
-def parse(b):
+def run(b, width=COLUMN_PX):
     if b.startswith(b"\xef\xbb\xbf"): b = b[3:]
-    s = Lx()
+    s = Lx(width)
     for c in b: s.step(c)
     if s.mode == 3: s.close_rule()
     elif s.mode == 4: s.end_decl(); s.close_rule()
-    return s.rules
+    return s
+
+def parse_w(b, width): return run(b, width).rules
+def parse(b): return run(b).rules
+def imports(b): return run(b).imps
 
 def parse_declarations(b):
     s = Lx(); s.mode, s.inline = 3, True
