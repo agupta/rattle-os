@@ -1468,3 +1468,9 @@ From `image` on the display:
   `specs/Page.antt` with the same text, and the importers (nav) changed only their `from … use`.
 - **A `let` of a method result twice gets a numbered `known.` name**: two `as_slice()` calls in
   one function are `known.as_slice` and `known.as_slice-2`; rewrite with the later one first.
+- **Parenthesise `++` chains in a spec that lemmas take apart**: `a ++ [ t ] ++ b ++ c` in a spec
+  did not unfold to the same term a lemma wrote with the same text in a `let`; writing
+  `a ++ ([ t ] ++ (b ++ c))` in both made `foldl-append`/`hsplit` steps line up.
+- **A scratch change to a `&mut` state that is undone keeps `s.new ≡ s.old`**: html's `vstyle`
+  prepends an element to `s.path` (to call `css::computed` on the longer path) and then
+  `remove(0)`s it; the tactic proves the state unchanged, so no copy of the path is needed.
