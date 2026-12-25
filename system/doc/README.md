@@ -85,7 +85,7 @@ wrapped like a link line; its target in `links` is empty. So a browser selects, 
 controls exactly as links, in page order with them. `field_shown` by the key's first byte: `t` a
 text field `[VALUE]`, `T` one being edited `[VALUE_]` (the `_` is the caret), `p`/`P` a password
 the same with one `*` per byte, `s` a submit button `<VALUE>`, `c`/`C` a checkbox `[ ]`/`[x]`,
-`r`/`R` a radio button `( )`/`(*)`, `o` a select `{VALUE}`; any other key shows its value.
+`r`/`R` a radio button `( )`/`(o)`, `o` a select `{VALUE}`; any other key shows its value.
 
 `specs/Fields.antt`, `src/fields.rt`: `fields(d)` (each Field's key and value, in order),
 `field_link(d, k)` (`Some(j)` if link `k` is the cells of the `j`-th control, `None` if it is a

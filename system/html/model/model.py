@@ -356,11 +356,16 @@ class Model(HTMLParser):
             vs = [v for (k, v) in attrs if k == name]
             return (vs[0] or "").encode("utf-8", "surrogateescape") if vs else b""
         t = first("type").lower()
+        checked = any(k == "checked" for (k, v) in attrs)
         if tag == "input":
             if t in (b"", b"text", b"search", b"password"):
                 letter = b"p" if t == b"password" else b"t"
             elif t == b"hidden":
                 letter = b"h"
+            elif t == b"checkbox":
+                letter = b"C" if checked else b"c"
+            elif t == b"radio":
+                letter = b"R" if checked else b"r"
             else:
                 letter = b"s" if t == b"submit" else b"v"
         elif tag == "button":

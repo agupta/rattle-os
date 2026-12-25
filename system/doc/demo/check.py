@@ -227,7 +227,7 @@ def field_shown(k, v):
     if l == b"r":
         return b"( )"
     if l == b"R":
-        return b"(*)"
+        return b"(o)"
     if l == b"o":
         return b"{" + v + b"}"
     return v
