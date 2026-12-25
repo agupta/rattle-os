@@ -17,6 +17,13 @@ DIRECTED = [0x0000000000000000, 0x0000000000000001, 0x0000000000000003, 0x000800
 OPERANDS = DIRECTED + [x | (1 << 63) for x in DIRECTED[:8] + [0x3FF0000000000000, 0x7FEFFFFFFFFFFFFF, 0x7FF0000000000000]]
 
 BINARY = [('ADD', model.add), ('SUB', model.sub), ('MUL', model.mul), ('DIV', model.div)]
+EXTRA = [0x3FE0000000000000, 0x3FF8000000000000, 0x4004000000000000, 0x3FDFFFFFFFFFFFFF,
+         0x432FFFFFFFFFFFFF, 0x41E0000000000000, 0x41F0000000000000, 0x41EFFFFFFFE00000,
+         0x43E0000000000000, 0x43DFFFFFFFFFFFFF, 0x7E37E43C8800759C, 0x4415AF1D78B58C40,
+         0x3FEFFFFFFFFFFFFF, 0x4330000000000001, 0x41DFFFFFFFC00000, 0x41E0000000200000]
+UNARY_OPS = OPERANDS + EXTRA + [x | (1 << 63) for x in EXTRA]
+UNARY = [('TRUNC', model.trunc), ('FLOOR', model.floor), ('CEIL', model.ceil), ('ROUND', model.round_js),
+         ('TO_INT32', lambda a: model.to_int32(a) % (1 << 64)), ('TO_UINT32', model.to_uint32)]
 N_RANDOM = 200000
 SEED = 0x9E3779B97F4A7C15
 
@@ -38,6 +45,23 @@ def main():
         parts.append(table(name, rows))
         parts.append('pub(crate) const %s_SUM: u64 = 0x%016X;' % (name, model.checksum(op, SEED, N_RANDOM)))
         parts.append('')
+    parts.append(table('UNARY_OPS', [(x,) for x in UNARY_OPS]))
+    parts.append('pub(crate) const N_UNARY: usize = %d;' % len(UNARY_OPS))
+    for name, op in UNARY:
+        parts.append(table(name, [(op(a),) for a in UNARY_OPS]))
+        parts.append('pub(crate) const %s_SUM: u64 = 0x%016X;' % (name, model.checksum(op, SEED, N_RANDOM, unary=True)))
+        parts.append('')
+    rows = [model.to_i64(a) for a in UNARY_OPS]
+    parts.append(table('TO_I64', rows))
+    parts.append('pub(crate) const TO_I64_SUM: u64 = 0x%016X;' % model.checksum(lambda a: model.to_i64(a)[0] * 0x9E3779B97F4A7C15 ^ model.to_i64(a)[1], SEED, N_RANDOM, unary=True))
+    r = model.Rng(SEED)
+    h1 = h2 = 0xCBF29CE484222325
+    for _ in range(N_RANDOM):
+        m = model.int_operand(r)
+        h1 = model.fnv(h1, model.from_u64(m))
+        h2 = model.fnv(h2, model.from_i64(m - (1 << 63)))
+    parts.append('pub(crate) const FROM_U64_SUM: u64 = 0x%016X;' % h1)
+    parts.append('pub(crate) const FROM_I64_SUM: u64 = 0x%016X;' % h2)
     parts.append('pub(crate) const N_RANDOM: u64 = %d;' % N_RANDOM)
     parts.append('pub(crate) const SEED: u64 = 0x%016X;' % SEED)
     open(os.path.join(os.path.dirname(__file__), '..', 'src', 'vectors.rt'), 'w').write('\n'.join(parts) + '\n')

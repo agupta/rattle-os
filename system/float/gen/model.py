@@ -101,3 +101,51 @@ def checksum(op, seed, n, unary=False):
             b = second(r, a)
             h = fnv(h, op(a, b))
     return h
+
+from fractions import Fraction
+
+def _whole(a, rnd):
+    x = f(a)
+    if x != x:
+        return NAN
+    if x in (math.inf, -math.inf):
+        return a
+    q = Fraction(x)
+    n = rnd(q)
+    neg = math.copysign(1.0, x) < 0
+    if n == 0:
+        return bits(-0.0 if neg else 0.0)
+    return bits(float(n))
+
+def trunc(a): return _whole(a, lambda q: math.trunc(q))
+def floor(a): return _whole(a, lambda q: math.floor(q))
+def ceil(a): return _whole(a, lambda q: math.ceil(q))
+def round_js(a): return _whole(a, lambda q: math.floor(q + Fraction(1, 2)))
+
+def to_uint32(a):
+    x = f(a)
+    if x != x or x in (math.inf, -math.inf):
+        return 0
+    return math.trunc(Fraction(x)) % (1 << 32)
+
+def to_int32(a):
+    u = to_uint32(a)
+    return u - (1 << 32) if u >= (1 << 31) else u
+
+def to_i64(a):
+    """(1, v + 2^63) for Some(v), (0, 0) for None."""
+    x = f(a)
+    if x != x or x in (math.inf, -math.inf):
+        return (0, 0)
+    q = Fraction(x)
+    if q.denominator != 1 or not (-(1 << 63) <= q < (1 << 63)):
+        return (0, 0)
+    return (1, int(q) + (1 << 63))
+
+def from_i64(n): return bits(float(n))
+def from_u64(n): return bits(float(n))
+
+def int_operand(r):
+    k = r.next()
+    m = r.next()
+    return m >> (k % 64)
