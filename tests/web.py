@@ -53,8 +53,8 @@ the sheets the same way (`Web.sheets`) and converts with model.py's `page(..., e
 
 Wave 31: /controls.html has controls in the line of text (a sentence with two controls, a label
 beside its checkbox, two controls side by side, a control too wide for the rest of its line, a
-heading and a list item with a control, a line break between two labelled fields): dump ctl,
-pixel-checked like the others (doc's check.py lays each run of joined blocks out as one flow).
+heading and a list item with a control, a line break between two labelled fields, a field with
+`display: block` on a line of its own): dump ctl, pixel-checked like the others (doc's check.py lays each run of joined blocks out as one flow).
 
 The serial log is build/web.log. Exit status 0 on a pass.
 """
@@ -329,6 +329,7 @@ CONTROLS_HTML = b"""<!DOCTYPE html><html><head><title>Controls in lines</title><
 <p>Two side by side: <input type="submit" value="Order"><input type="reset" value="Clear"></p>
 <p>Comments, as long as you like: <textarea name="c">a comment long enough that it cannot stay on the line where its label starts, so it starts the next line</textarea></p>
 Name: <input name="nm"><br>Email: <input name="em">
+<p>A block field <input name="bk" value="own line" style="display: block"> between lines.</p>
 </form></body></html>
 """
 
