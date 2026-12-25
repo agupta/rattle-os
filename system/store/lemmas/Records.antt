@@ -15,9 +15,11 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.store.specs.Log use
-    IsRecord, Torn, checked, le_bytes, of_le, parse, parse_put, parse_put_sized, parse_root, put_body,
-    put_record, root_record, sealed
+    IsRecord, Torn, checked, le_bytes, of_le, parse, parse_put, parse_put_sized, parse_root, put_head,
+    put_record, root_record, sealed, same
 from Rattle.store.specs.Crc32c use crc32c
+from Rattle.store.specs.Sha256 use sha256
+from Rattle.store.specs.Lemmas.Lookups use same-refl
 from Rattle.store.specs.Lemmas.Bytes use length-le_bytes, of_le-le_bytes
 from Rattle.store.types use Put, Record, Root
 from native.List use take_left, drop_left, drop-take, take-take, get_or-take
@@ -33,17 +35,27 @@ drop-front s t n e = ap (λ m. drop m (s ++ t)) e ∙ drop_left s t
 
 -- ---- `parse` on any list, from a few facts about it
 
+-- The one fact about SHA-256 that the log's theory uses: a digest has 32 bytes.
+pub length-sha256 : (m : List ℕ) → length (sha256 m) ≡ 32
+unfolding sha256
+length-sha256 m = refl
+
 pub parse-put-at : (b object : List ℕ)
-    → get_or b 0 0 ≡ 1
-    → 13 + length object ≤ length b
-    → of_le (take 8 (drop 1 b)) ≡ length object
-    → of_le (take 4 (drop (9 + length object) b)) ≡ crc32c (take (9 + length object) b) % 2 ^ 32
-    → take (length object) (drop 9 b) ≡ object
-    → parse b ≡ Some (Put object, 13 + length object)
-parse-put-at b object tag long field sum content =
-    let rest : parse_put_sized b (length object) ≡ Some (Put object, 13 + length object) =
-        grind_qf only (long, sum, content) in
-    let put : parse_put b ≡ Some (Put object, 13 + length object) =
+    → get_or b 0 0 ≡ 3
+    → 45 + length object ≤ length b
+    → of_le (take 8 (drop 33 b)) ≡ length object
+    → of_le (take 4 (drop 41 b)) ≡ crc32c (take 41 b) % 2 ^ 32
+    → take (length object) (drop 45 b) ≡ object
+    → take 32 (drop 1 b) ≡ sha256 object
+    → parse b ≡ Some (Put object, 45 + length object)
+parse-put-at b object tag long field sum content hash =
+    let n = length object in
+    let ok : checked b 41 ≡ true = grind_qf only (sum) in
+    let hashes : same (sha256 (take n (drop 45 b))) (take 32 (drop 1 b)) ≡ true =
+        rw (content, hash) (same-refl (sha256 object)) in
+    let rest : parse_put_sized b n ≡ Some (Put object, 45 + n) =
+        grind_qf only (long, ok, hashes, content) in
+    let put : parse_put b ≡ Some (Put object, 45 + n) =
         grind_qf only (long, field, rest) in
     grind_qf only (tag, put)
 
@@ -58,12 +70,12 @@ parse-root-at b hash tag long sum content =
     grind_qf only (tag, root)
 
 pub parse-short-put : (t : List ℕ) (n : ℕ)
-    → get_or t 0 0 ≡ 1
-    → length t < 13 + n
-    → (13 ≤ length t → of_le (take 8 (drop 1 t)) ≡ n)
+    → get_or t 0 0 ≡ 3
+    → length t < 45 + n
+    → (45 ≤ length t → of_le (take 8 (drop 33 t)) ≡ n)
     → parse t ≡ None
 parse-short-put t n tag short field =
-    let cases : (length t < 13) ⊎ (13 ≤ length t) = omega in
+    let cases : (length t < 45) ⊎ (45 ≤ length t) = omega in
     let put : parse_put t ≡ None = elim cases [
       | inl few ↦ grind_qf only (few)
       | inr many ↦ let read = field many in grind_qf only (many, read, short)
@@ -78,42 +90,61 @@ parse-short-root t tag short =
 
 pub put-shape : (object tail : List ℕ)
     → put_record object ++ tail
-        ≡ 1 ∷ (le_bytes 8 (length object) ++ (object ++ (le_bytes 4 (crc32c (put_body object) % 2 ^ 32) ++ tail)))
+        ≡ 3 ∷ (sha256 object ++ (le_bytes 8 (length object) ++ (le_bytes 4 (crc32c (put_head object) % 2 ^ 32) ++ (object ++ tail))))
 put-shape object tail = simp (append_assoc)
 
+pub put-split : (object tail : List ℕ)
+    → put_record object ++ tail ≡ put_head object ++ (le_bytes 4 (crc32c (put_head object) % 2 ^ 32) ++ (object ++ tail))
+put-split object tail = simp (append_assoc)
+
+pub put-front : (object tail : List ℕ)
+    → put_record object ++ tail ≡ (put_head object ++ le_bytes 4 (crc32c (put_head object) % 2 ^ 32)) ++ (object ++ tail)
+put-front object tail = simp (append_assoc)
+
+pub put_head-length : (object : List ℕ) → length (put_head object) ≡ 41
+put_head-length object = grind (lengths, length-sha256 object, length-le_bytes 8 (length object))
+
 pub parse-put_record : (object tail : List ℕ) → length object < 2 ^ 64
-    → parse (put_record object ++ tail) ≡ Some (Put object, 13 + length object)
+    → parse (put_record object ++ tail) ≡ Some (Put object, 45 + length object)
 parse-put_record object tail short =
     let n = length object in
-    let c = crc32c (put_body object) % 2 ^ 32 in
+    let c = crc32c (put_head object) % 2 ^ 32 in
+    let hh = sha256 object in
     let b = put_record object ++ tail in
-    let shape : b ≡ 1 ∷ (le_bytes 8 n ++ (object ++ (le_bytes 4 c ++ tail))) = put-shape object tail in
-    let sealed_shape : b ≡ put_body object ++ (le_bytes 4 c ++ tail) = append_assoc (put_body object) (le_bytes 4 c) tail in
-    let body_length : length (put_body object) ≡ 9 + n = grind (lengths, length-le_bytes 8 n) in
-    let tag : get_or b 0 0 ≡ 1 = ap (λ l. get_or l 0 0) shape in
-    let long : 13 + n ≤ length b = grind (lengths, length-le_bytes 8 n, length-le_bytes 4 c) in
-    let after_tag : drop 1 b ≡ le_bytes 8 n ++ (object ++ (le_bytes 4 c ++ tail)) = ap (λ l. drop 1 l) shape in
-    let field_bytes : take 8 (drop 1 b) ≡ le_bytes 8 n =
-        ap (λ l. take 8 l) after_tag
-        ∙ take-front (le_bytes 8 n) (object ++ (le_bytes 4 c ++ tail)) 8 (sym (length-le_bytes 8 n)) in
-    let field : of_le (take 8 (drop 1 b)) ≡ n =
-        ap of_le field_bytes ∙ of_le-le_bytes 8 n (let big : 256 ^ 8 ≡ 2 ^ 64 = refl in omega) in
-    let sum_bytes : take 4 (drop (9 + n) b) ≡ le_bytes 4 c =
-        ap (λ l. take 4 (drop (9 + n) l)) sealed_shape
-        ∙ ap (λ l. take 4 l) (drop-front (put_body object) (le_bytes 4 c ++ tail) (9 + n) (sym body_length))
-        ∙ take-front (le_bytes 4 c) tail 4 (sym (length-le_bytes 4 c)) in
-    let body : take (9 + n) b ≡ put_body object =
-        ap (λ l. take (9 + n) l) sealed_shape ∙ take-front (put_body object) (le_bytes 4 c ++ tail) (9 + n) (sym body_length) in
-    let sum : of_le (take 4 (drop (9 + n) b)) ≡ crc32c (take (9 + n) b) % 2 ^ 32 =
+    let shape : b ≡ 3 ∷ (hh ++ (le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ tail)))) = put-shape object tail in
+    let split : b ≡ put_head object ++ (le_bytes 4 c ++ (object ++ tail)) = put-split object tail in
+    let front : b ≡ (put_head object ++ le_bytes 4 c) ++ (object ++ tail) = put-front object tail in
+    let lh : length hh ≡ 32 = length-sha256 object in
+    let l8 : length (le_bytes 8 n) ≡ 8 = length-le_bytes 8 n in
+    let l4 : length (le_bytes 4 c) ≡ 4 = length-le_bytes 4 c in
+    let head_length : length (put_head object) ≡ 41 = put_head-length object in
+    let tag : get_or b 0 0 ≡ 3 = ap (λ l. get_or l 0 0) shape in
+    let long : 45 + n ≤ length b = grind (lengths, lh, l8, l4) in
+    let after_tag : drop 1 b ≡ hh ++ (le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ tail))) = ap (λ l. drop 1 l) shape in
+    let after_hash : drop 33 b ≡ le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ tail)) =
+        ap (λ l. drop 33 l) shape
+        ∙ drop-front hh (le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ tail))) 32 (sym lh) in
+    let field : of_le (take 8 (drop 33 b)) ≡ n =
+        ap (λ l. of_le (take 8 l)) after_hash
+        ∙ ap of_le (take-front (le_bytes 8 n) (le_bytes 4 c ++ (object ++ tail)) 8 (sym l8))
+        ∙ of_le-le_bytes 8 n (let big : 256 ^ 8 ≡ 2 ^ 64 = refl in omega) in
+    let sum_bytes : take 4 (drop 41 b) ≡ le_bytes 4 c =
+        ap (λ l. take 4 (drop 41 l)) split
+        ∙ ap (λ l. take 4 l) (drop-front (put_head object) (le_bytes 4 c ++ (object ++ tail)) 41 (sym head_length))
+        ∙ take-front (le_bytes 4 c) (object ++ tail) 4 (sym l4) in
+    let body : take 41 b ≡ put_head object =
+        ap (λ l. take 41 l) split ∙ take-front (put_head object) (le_bytes 4 c ++ (object ++ tail)) 41 (sym head_length) in
+    let sum : of_le (take 4 (drop 41 b)) ≡ crc32c (take 41 b) % 2 ^ 32 =
         ap of_le sum_bytes
         ∙ of_le-le_bytes 4 c (let big : 256 ^ 4 ≡ 2 ^ 32 = refl in omega)
         ∙ ap (λ l. crc32c l % 2 ^ 32) (sym body) in
-    let header : b ≡ (1 ∷ le_bytes 8 n) ++ (object ++ (le_bytes 4 c ++ tail)) = shape in
-    let content : take n (drop 9 b) ≡ object =
-        ap (λ l. take n (drop 9 l)) header
-        ∙ ap (λ l. take n l) (drop-front (1 ∷ le_bytes 8 n) (object ++ (le_bytes 4 c ++ tail)) 9 (grind (length-le_bytes 8 n)))
-        ∙ take-front object (le_bytes 4 c ++ tail) n refl in
-    parse-put-at b object tag long field sum content
+    let content : take n (drop 45 b) ≡ object =
+        ap (λ l. take n (drop 45 l)) front
+        ∙ ap (λ l. take n l) (drop-front (put_head object ++ le_bytes 4 c) (object ++ tail) 45 (grind (lengths, head_length, l4)))
+        ∙ take-front object tail n refl in
+    let hash : take 32 (drop 1 b) ≡ hh =
+        ap (λ l. take 32 l) after_tag ∙ take-front hh (le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ tail))) 32 (sym lh) in
+    parse-put-at b object tag long field sum content hash
 
 pub root-shape : (hash tail : List ℕ)
     → root_record hash ++ tail ≡ (2 ∷ hash) ++ (le_bytes 4 (crc32c (2 ∷ hash) % 2 ^ 32) ++ tail)
@@ -143,8 +174,9 @@ parse-root_record hash tail size =
 
 -- ---- A torn record
 
-pub put_record-length : (object : List ℕ) → length (put_record object) ≡ 13 + length object
-put_record-length object = grind (lengths, length-le_bytes 8 (length object), length-le_bytes 4 (crc32c (put_body object) % 2 ^ 32))
+pub put_record-length : (object : List ℕ) → length (put_record object) ≡ 45 + length object
+put_record-length object =
+    grind (lengths, put_head-length object, length-le_bytes 4 (crc32c (put_head object) % 2 ^ 32))
 
 pub root_record-length : (hash : List ℕ) → length hash ≡ 32 → length (root_record hash) ≡ 37
 root_record-length hash size = grind (lengths, size, length-le_bytes 4 (crc32c (2 ∷ hash) % 2 ^ 32))
@@ -157,26 +189,29 @@ pub parse-torn-put : (t object : List ℕ) → length object < 2 ^ 64
 parse-torn-put t object short torn prefix =
     let r = put_record object in
     let n = length object in
+    let c = crc32c (put_head object) % 2 ^ 32 in
+    let hh = sha256 object in
     let m = length t in
     let whole : r ++ [] ≡ r = append-nil r in
     let cases : (m ≡ 0) ⊎ (0 < m) = omega in
     elim cases [
       | inl empty ↦ parse-empty t empty
       | inr some ↦
-          let tag_r : get_or r 0 0 ≡ 1 = ap (λ l. get_or l 0 0) (sym whole ∙ put-shape object []) in
-          let tag : get_or t 0 0 ≡ 1 =
+          let tag_r : get_or r 0 0 ≡ 3 = ap (λ l. get_or l 0 0) (sym whole ∙ put-shape object []) in
+          let tag : get_or t 0 0 ≡ 3 =
               ap (λ l. get_or l 0 0) prefix ∙ get_or-take m r 0 0 some ∙ tag_r in
-          let field : 13 ≤ m → of_le (take 8 (drop 1 t)) ≡ n = λ many.
-              let inner : take 8 (drop 1 t) ≡ take 8 (drop 1 r) =
-                  ap (λ l. take 8 (drop 1 l)) prefix
-                  ∙ ap (λ l. take 8 l) (drop-take 1 m r)
-                  ∙ take-take 8 (m - 1) (drop 1 r)
-                  ∙ ap (λ k. take k (drop 1 r)) (let eight : min 8 (m - 1) ≡ 8 = omega in eight) in
-              let after_tag : drop 1 r ≡ le_bytes 8 n ++ (object ++ (le_bytes 4 (crc32c (put_body object) % 2 ^ 32) ++ [])) =
-                  ap (λ l. drop 1 l) (sym whole ∙ put-shape object []) in
+          let field : 45 ≤ m → of_le (take 8 (drop 33 t)) ≡ n = λ many.
+              let inner : take 8 (drop 33 t) ≡ take 8 (drop 33 r) =
+                  ap (λ l. take 8 (drop 33 l)) prefix
+                  ∙ ap (λ l. take 8 l) (drop-take 33 m r)
+                  ∙ take-take 8 (m - 33) (drop 33 r)
+                  ∙ ap (λ k. take k (drop 33 r)) (let eight : min 8 (m - 33) ≡ 8 = omega in eight) in
+              let after_hash : drop 33 r ≡ le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ [])) =
+                  ap (λ l. drop 33 l) (sym whole ∙ put-shape object [])
+                  ∙ drop-front hh (le_bytes 8 n ++ (le_bytes 4 c ++ (object ++ []))) 32 (sym (length-sha256 object)) in
               ap of_le inner
-              ∙ ap (λ l. of_le (take 8 l)) after_tag
-              ∙ ap of_le (take-front (le_bytes 8 n) (object ++ (le_bytes 4 (crc32c (put_body object) % 2 ^ 32) ++ [])) 8 (sym (length-le_bytes 8 n)))
+              ∙ ap (λ l. of_le (take 8 l)) after_hash
+              ∙ ap of_le (take-front (le_bytes 8 n) (le_bytes 4 c ++ (object ++ [])) 8 (sym (length-le_bytes 8 n)))
               ∙ of_le-le_bytes 8 n (let big : 256 ^ 8 ≡ 2 ^ 64 = refl in omega) in
           parse-short-put t n tag (rw (put_record-length object) at torn) field
     ]

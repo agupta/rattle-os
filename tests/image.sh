@@ -1,5 +1,5 @@
 #!/bin/sh
-# The system image (system/image) on the nucleus, booted five times on one disk image.
+# The system image (system/image) on the nucleus, booted nine times on one disk image, and once on a disk of the old log format.
 # Needs build/image.elf (make build/image.elf fetches it from the build host).
 # All boots on the one disk image run as one session under the machine-wide QEMU lock (tests/qlock.sh).
 [ -n "$RATTLE_QEMU_LOCKED" ] || exec sh tests/qlock.sh sh "$0" "$@"
@@ -36,6 +36,14 @@ FEED="$(w image_torn) printf 'get $H3\nput fourth\nhalt\n'" QARGS="$DISK" \
 check 3 $H1
 FEED="$(w image_torn_after) printf 'get $H4\nhalt\n'" QARGS="$DISK" \
     t image_torn_after 0 "rattle image: 3 objects, root $H1;fourth;bye" build/image.elf
+# 4b (wave 15): the last record's object torn, its header whole: the scan reads only headers, then
+# checks the last put's object against its header's hash, so the boot again recovers the store
+# before it, and a new put persists over it
+python3 tests/imagelog.py tear-object build/image-disk.img
+check 2 $H1 torn
+FEED="$(w image_torn_object) printf 'get $H4\nput fourth\nhalt\n'" QARGS="$DISK" \
+    t image_torn_object 0 "rattle image: 2 objects, root $H1;not found;$H4;bye" build/image.elf
+check 3 $H1
 # 5: read-only (the program's name ends in -ro, so the disk capability lacks the write right):
 # put and set-root are refused, get works, and the disk is unchanged
 cp build/image.elf build/image-ro.elf
@@ -53,4 +61,11 @@ check 7 $B
 # 7: after a reboot the root directory names b.txt only
 FEED="$(w image_names_after) printf 'cat b.txt\ncat notes.txt\nhalt\n'" QARGS="$DISK" \
     t image_names_after 0 "rattle image: 7 objects, root $B;second;not found;bye" build/image.elf
+# 8 (wave 15): a disk whose log is in format 1 is refused, and left as it was
+OLD='-drive file=build/image-old.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-modern=on'
+rm -f build/image-old.img && truncate -s 1M build/image-old.img && python3 tests/imagelog.py old build/image-old.img
+before=$(python3 tests/imagelog.py sum build/image-old.img)
+QARGS="$OLD" t image_old 1 "fatal: the disk's log is in an old format" build/image.elf
+after=$(python3 tests/imagelog.py sum build/image-old.img)
+[ "$before" = "$after" ] && echo "PASS image_old: disk unchanged" || { echo "FAIL image_old: disk changed"; r=1; }
 exit $r
