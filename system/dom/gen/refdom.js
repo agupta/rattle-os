@@ -12,6 +12,11 @@
 'use strict';
 const fs = require('fs');
 const vm = require('vm');
+const { execFileSync } = require('child_process');
+// (Wave 35) A fragment set by innerHTML or insertAdjacentHTML is parsed by dom's own tree builder
+// (the demo's `#tree` mode), as the page itself is: this reference checks the binding, not the
+// builder (README: "Tests").
+const DEMO = process.env.DOMDEMO || 'build/domdemo';
 
 const VOID = new Set(['br', 'img', 'input', 'hr', 'meta', 'link', 'wbr', 'area', 'base', 'col', 'embed',
   'param', 'source', 'track']);
@@ -126,9 +131,14 @@ function isAncestorOrSelf(a, n) {
   return false;
 }
 function insert(p, c, r) {
+  // (Wave 35) A fragment's children go in its place, in order, until one cannot.
+  if (c.kind === 'frag') {
+    for (const k of c.kids.slice()) if (!insert(p, k, r)) return false;
+    return true;
+  }
   // dom's rules (specs.ins_ok): p is an element or the document; c is not the document and not p
   // or above it; r, when given, is one of p's children and not c.
-  if (p.kind !== 'el' && p.kind !== 'doc') return false;
+  if (p.kind !== 'el' && p.kind !== 'doc' && p.kind !== 'frag') return false;
   if (c.kind === 'doc' || isAncestorOrSelf(c, p)) return false;
   if (r !== null && (r.parent !== p || r === c)) return false;
   detach(c);
@@ -136,6 +146,34 @@ function insert(p, c, r) {
   p.kids.splice(i, 0, c);
   c.parent = p;
   return true;
+}
+
+// (Wave 35) Fragments of HTML, innerHTML and outerHTML.
+function parseFragment(s) {
+  const out = execFileSync(DEMO, { input: Buffer.from('#tree\n' + s, 'latin1') });
+  const f = parseTree(out.toString('latin1'));
+  f.kind = 'frag';
+  return f;
+}
+function container(n) { return n.kind === 'el' || n.kind === 'doc' || n.kind === 'frag'; }
+function innerHTML(n) { return serialize(n, [], RAW.has(n.tag)).join(''); }
+function outerHTML(n) { return serialize({ kids: [n] }, [], false).join(''); }
+function setInner(n, s) {
+  if (!container(n)) return;
+  for (const k of n.kids.slice()) detach(k);
+  insert(n, parseFragment(s), null);
+}
+function adjacent(n, pos, s) {
+  const p = pos.toLowerCase();
+  let parent, ref;
+  if (p === 'beforebegin' || p === 'afterend') {
+    if (!n.parent) throw new Error('NoModificationAllowedError');
+    parent = n.parent;
+    ref = p === 'beforebegin' ? n : (parent.kids[parent.kids.indexOf(n) + 1] || null);
+  } else if (p === 'afterbegin') { parent = n; ref = n.kids[0] || null; }
+  else if (p === 'beforeend') { parent = n; ref = null; }
+  else throw new Error('SyntaxError');
+  insert(parent, parseFragment(s), ref);
 }
 
 // ---- Selectors: type, *, #id, .class, [a], [a=v], compound, descendant, child, comma.
@@ -187,7 +225,7 @@ const page = fs.readFileSync(pageFile, 'latin1');
 let log = '';
 const listeners = [];
 const timers = [];
-const ev = { target: null, type: '', prevented: false, stopped: false };
+const ev = { target: null, type: '', prevented: false, stopped: false, current: null, immediate: false };
 
 const wrappers = new Map();
 function W(n) {
@@ -251,15 +289,161 @@ function makeNode(n) {
     return c;
   };
   o.removeChild = (c) => { const m = U(c); if (m === null || m.parent !== n) hierarchy(); detach(m); return c; };
-  o.addEventListener = (t, f) => { listeners.push({ target: o, type: str(t), f }); };
+  o.addEventListener = (t, f, opts) => listen(o, t, f, opts);
+  o.removeEventListener = (t, f) => unlisten(o, t, f);
+  // wave 35: HTML
+  prop('innerHTML', () => innerHTML(n), (v) => setInner(n, str(v)));
+  prop('outerHTML', () => outerHTML(n));
+  prop('innerText', () => textContent(n), (v) => setText(n, str(v)));
+  o.insertAdjacentHTML = (p, s) => adjacent(n, str(p), str(s));
+  // wave 35: selectors
+  const hit = (m, sels) => sels.some((st) => matchesSteps(m, st, st.length - 1));
+  o.matches = (s) => n.kind === 'el' && hit(n, parseSelectors(str(s)));
+  o.closest = (s) => {
+    const sels = parseSelectors(str(s));
+    for (let m = n; m && m.kind === 'el'; m = m.parent) if (hit(m, sels)) return W(m);
+    return null;
+  };
+  o.getElementsByTagName = (t) => {
+    const lt = str(t).toLowerCase();
+    return below(n).filter((k) => k.kind === 'el' && (lt === '*' || k.tag === lt)).map(W);
+  };
+  o.getElementsByClassName = (c) => {
+    const ws = str(c).split(/[ \t\n\f\r]+/).filter((w) => w.length > 0);
+    return below(n).filter((k) => k.kind === 'el' && ws.length > 0 && ws.every((w) => classes(k).includes(w))).map(W);
+  };
+  // wave 35: tree and attributes
+  const sibs = () => (n.parent ? n.parent.kids : []);
+  const after = () => { const s = sibs(); const i = s.indexOf(n); return i < 0 ? [] : s.slice(i + 1); };
+  const before = () => { const s = sibs(); const i = s.indexOf(n); return i < 0 ? [] : s.slice(0, i); };
+  const els = (l) => l.filter((k) => k.kind === 'el');
+  const last = (l) => (l.length ? l[l.length - 1] : null);
+  const chars = () => n.kind === 'text' || n.kind === 'comment';
+  prop('parentElement', () => W(n.parent && n.parent.kind === 'el' ? n.parent : null));
+  prop('lastChild', () => W(last(n.kids)));
+  prop('nextSibling', () => W(after()[0] || null));
+  prop('previousSibling', () => W(last(before())));
+  prop('firstElementChild', () => W(els(n.kids)[0] || null));
+  prop('lastElementChild', () => W(last(els(n.kids))));
+  prop('nextElementSibling', () => W(els(after())[0] || null));
+  prop('previousElementSibling', () => W(last(els(before()))));
+  prop('childElementCount', () => els(n.kids).length);
+  prop('nodeType', () => ({ el: 1, text: 3, comment: 8, frag: 11 }[n.kind] || (n === doc ? 9 : 11)));
+  prop('data', () => (chars() ? n.data : undefined), (v) => { if (chars()) n.data = str(v); });
+  prop('nodeValue', () => (chars() ? n.data : null), (v) => { if (chars()) n.data = str(v); });
+  prop('documentElement', () => W(els(doc.kids)[0] || null));
+  prop('head', () => W(below(doc).find((k) => k.kind === 'el' && k.tag === 'head') || null));
+  for (const a of ['href', 'src', 'name', 'alt', 'placeholder', 'rel']) {
+    prop(a, () => getAttr(n, a) || '', (v) => setAttr(n, a, str(v)));
+  }
+  for (const [p, a] of [['disabled', 'disabled'], ['hidden', 'hidden'], ['required', 'required'],
+    ['readOnly', 'readonly'], ['multiple', 'multiple'], ['selected', 'selected']]) {
+    prop(p, () => getAttr(n, a) !== null, (v) => (v ? setAttr(n, a, '') : removeAttr(n, a)));
+  }
+  const kebab = (k) => k.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+  const dataset = new Proxy({}, {
+    get: (t, k) => { const v = getAttr(n, 'data-' + kebab(String(k))); return v === null ? undefined : v; },
+    set: (t, k, v) => { setAttr(n, 'data-' + kebab(String(k)), str(v)); return true; },
+  });
+  prop('dataset', () => dataset);
+  const style = new Proxy({}, {
+    get: (t, k) => {
+      const st = getAttr(n, 'style') || '';
+      if (k === 'cssText') return st;
+      if (k === 'getPropertyValue') return (x) => stGet(st, str(x));
+      if (k === 'setProperty') return (x, v) => setAttr(n, 'style', stPut(getAttr(n, 'style') || '', str(x), str(v)));
+      if (k === 'removeProperty') return (x) => setAttr(n, 'style', stPut(getAttr(n, 'style') || '', str(x), ''));
+      return stGet(st, kebab(String(k)));
+    },
+    set: (t, k, v) => {
+      if (k === 'cssText') setAttr(n, 'style', str(v));
+      else setAttr(n, 'style', stPut(getAttr(n, 'style') || '', kebab(String(k)), str(v)));
+      return true;
+    },
+  });
+  prop('style', () => style);
+  o.createDocumentFragment = () => W(new N('frag'));
+  o.createComment = (t) => W(new N('comment', '', str(t)));
+  o.remove = () => detach(n);
+  o.contains = (x) => { const m = U(x); return m !== null && isAncestorOrSelf(n, m); };
+  o.cloneNode = (deep) => W(cloneOf(n, !!deep));
+  o.replaceChild = (c, old) => {
+    const m = U(c); const r = U(old);
+    if (m === null || r === null) hierarchy();
+    if (r.parent !== n) throw new Error('NotFoundError');
+    if (m === r) return old;
+    if (!insert(n, m, r)) hierarchy();
+    detach(r);
+    return old;
+  };
+  const putAll = (p, r, args) => {
+    for (const a of args) {
+      const m = U(a);
+      if (!insert(p, m === null ? new N('text', '', str(a)) : m, r)) hierarchy();
+    }
+  };
+  o.append = (...a) => putAll(n, null, a);
+  o.prepend = (...a) => putAll(n, n.kids[0] || null, a);
+  o.before = (...a) => { if (n.parent) putAll(n.parent, n, a); };
+  o.after = (...a) => { if (n.parent) putAll(n.parent, after()[0] || null, a); };
   return o;
 }
 
-const windowObj = { addEventListener: (t, f) => listeners.push({ target: windowObj, type: str(t), f }) };
+// (Wave 35) cloneNode: a copy with no parent; with deep, copies of what is under it.
+function cloneOf(n, deep) {
+  const c = new N(n === doc ? 'frag' : n.kind, n.tag, n.data);
+  c.attrs = n.attrs.map(([k, v]) => [k, v]);
+  if (deep) for (const k of n.kids) { const x = cloneOf(k, true); x.parent = c; c.kids.push(x); }
+  return c;
+}
+// (Wave 35) The style attribute's declarations, as dom reads and writes them (specs.st_decls,
+// specs.st_put): `a: b; c: d`, names in lower case.
+const WS = /^[ \t\n\f\r]+|[ \t\n\f\r]+$/g;
+function stDecls(s) {
+  const out = [];
+  for (const part of s.split(';')) {
+    const i = part.indexOf(':');
+    const l = i < 0 ? part : part.slice(0, i);
+    const r = i < 0 ? '' : part.slice(i + 1);
+    const name = l.replace(WS, '').replace(/[A-Z]/g, (c) => c.toLowerCase());
+    const value = r.replace(WS, '');
+    if (name.length > 0 && value.length > 0) out.push([name, value]);
+  }
+  return out;
+}
+function stGet(s, k) { const d = stDecls(s).find(([a]) => a === k); return d ? d[1] : ''; }
+function stPut(s, k, v) {
+  const ds = stDecls(s);
+  const tv = v.replace(WS, '');
+  const i = ds.findIndex(([a]) => a === k);
+  if (i >= 0) { if (tv.length) ds[i] = [k, tv]; else ds.splice(i, 1); } else if (tv.length) ds.push([k, tv]);
+  return ds.map(([a, b]) => a + ': ' + b).join('; ');
+}
+
+// (Wave 35) Listeners: one per object, type and function; `capture` (true or an options object,
+// read as it is added here and as the event is dispatched by dom: the same unless changed in
+// between) and `once`; removing ignores `capture` (dom's deviation).
+function listen(o, t, f, opts) {
+  if (listeners.some((l) => l.live && l.target === o && l.type === str(t) && l.f === f)) return;
+  let once = false, capture = false;
+  if (opts === true) capture = true;
+  else if (typeof opts === 'object' && opts !== null) { once = !!opts.once; capture = !!opts.capture; }
+  listeners.push({ target: o, type: str(t), f, once, capture, live: true });
+}
+function unlisten(o, t, f) {
+  const l = listeners.find((l) => l.live && l.target === o && l.type === str(t) && l.f === f);
+  if (l) l.live = false;
+}
+const windowObj = {
+  addEventListener: (t, f, opts) => listen(windowObj, t, f, opts),
+  removeEventListener: (t, f) => unlisten(windowObj, t, f),
+};
 Object.defineProperty(windowObj, 'document', { get: () => W(doc) });
 const event = {
   get type() { return ev.type; },
   get target() { return ev.target; },
+  get currentTarget() { return ev.current; },
+  stopImmediatePropagation() { ev.stopped = true; ev.immediate = true; },
   get defaultPrevented() { return ev.prevented; },
   preventDefault() { ev.prevented = true; },
   stopPropagation() { ev.stopped = true; },
@@ -270,20 +454,34 @@ const ctx = vm.createContext({
   window: windowObj,
   console: { log: (...a) => { log += a.map(str).join(' ') + '\n'; } },
   alert: (m) => { log += 'alert: ' + str(m) + '\n'; },
-  setTimeout: (f, ms) => { timers.push({ f, delay: typeof ms === 'number' && ms > 0 ? ms : 0, live: true }); return 0; },
-  clearTimeout: () => {},
+  setTimeout: (f, ms) => addTimer(f, ms, false),
+  setInterval: (f, ms) => addTimer(f, ms, true),
+  clearTimeout: (id) => clearTimer(id),
+  clearInterval: (id) => clearTimer(id),
 });
 
 function call(f) {
   try { f(event); } catch (e) { /* reported by dom as an error line; not compared */ }
 }
+// (Wave 35) Capture phase from window down to the parent, then the target's capture and other
+// listeners, then bubbling; the listeners of this type when it starts.
 function dispatch(path, type) {
-  ev.target = path[0]; ev.type = type; ev.prevented = false; ev.stopped = false;
-  const ls = listeners.slice();
-  for (const o of path) {
-    for (const l of ls) if (l.target === o && l.type === type) call(l.f);
-    if (ev.stopped) break;
-  }
+  ev.target = path[0]; ev.type = type; ev.prevented = false; ev.stopped = false; ev.immediate = false;
+  const ls = listeners.filter((l) => l.live && l.type === type);
+  const runAt = (o, capture) => {
+    ev.current = o;
+    for (const l of ls) {
+      if (l.live && l.target === o && l.capture === capture) {
+        if (l.once) l.live = false;
+        call(l.f);
+        if (ev.immediate) return;
+      }
+    }
+  };
+  for (let k = path.length - 1; k > 0; k--) { runAt(path[k], true); if (ev.stopped) return; }
+  runAt(path[0], true);
+  if (ev.stopped) return;
+  for (const o of path) { runAt(o, false); if (ev.stopped) return; }
 }
 function pathOf(n) {
   const p = [];
@@ -291,14 +489,25 @@ function pathOf(n) {
   p.push(windowObj);
   return p;
 }
+// (Wave 35) Timers have numbers from 1; a repeating one stays with its period (at least 1)
+// added to its delay; at most MAX_TIMERS rounds a time (the demo's `max_timers_run`).
+const MAX_TIMERS = 10000;
+function addTimer(f, ms, every) {
+  const d = typeof ms === 'number' && ms > 0 ? ms : 0;
+  timers.push({ f, delay: d, live: true, every, period: d });
+  return timers.length;
+}
+function clearTimer(id) {
+  if (typeof id === 'number' && id >= 1 && id <= timers.length && Number.isInteger(id)) timers[id - 1].live = false;
+}
 function runTimers() {
-  for (;;) {
+  for (let r = 0; r < MAX_TIMERS; r++) {
     let best = -1;
     timers.forEach((t, i) => { if (t.live && (best < 0 || t.delay < timers[best].delay)) best = i; });
     if (best < 0) return;
-    timers[best].live = false;
-    const f = timers[best].f;
-    try { f(); } catch (e) { /* as above */ }
+    const t = timers[best];
+    if (t.every) t.delay += Math.max(t.period, 1); else t.live = false;
+    try { t.f(); } catch (e) { /* as above */ }
   }
 }
 

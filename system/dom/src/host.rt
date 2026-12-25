@@ -236,7 +236,7 @@ impl DomHost {
             log: Vec::new(),
             listeners: Vec::new(),
             timers: Vec::new(),
-            ev: Ev { target: 0, typ: Vec::new(), prevented: false, stopped: false },
+            ev: Ev { target: 0, typ: Vec::new(), prevented: false, stopped: false, current: 0, immediate: false },
             max_log,
             max_items,
         }
@@ -251,22 +251,55 @@ impl DomHost {
         }
     }
 
-    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value)
-        ensures { self.new ≡ specs.listen self.old x t f }
+    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value, o: Value)
+        ensures { self.new ≡ specs.listen self.old x t f o }
     {
-        if self.listeners.len() < self.max_items {
-            self.listeners.push(Listener { target: x, typ: t, f });
+        if self.listeners.len() < self.max_items && !l_any(self.listeners.as_slice(), x, t.as_slice(), f) {
+            self.listeners.push(Listener { target: x, typ: t, f, opts: o, live: true });
         }
     }
 
-    fn add_timer(&mut self, f: Value, t: Value) -> Reply
-        ensures { (self.new, result) ≡ specs.add_timer self.old f t }
+    /// (Wave 35) `removeEventListener(t, f)` on x (`specs.unlisten`).
+    fn unlisten(&mut self, x: usize, t: &[u8], f: Value)
+        ensures { self.new ≡ specs.unlisten self.old x t.now f }
+    {
+        let old = core::mem::replace(&mut self.listeners, Vec::new());
+        let mut done = false;
+        let mut out = Vec::new();
+        for l in old {
+            if !done && l_is(&l, x, t, f) {
+                done = true;
+                out.push(Listener { target: l.target, typ: l.typ, f: l.f, opts: l.opts, live: false });
+            } else {
+                out.push(l);
+            }
+        }
+        self.listeners = out;
+    }
+
+    fn add_timer(&mut self, f: Value, t: Value, every: bool) -> Reply
+        ensures { (self.new, result) ≡ specs.add_timer self.old f t every }
     {
         if self.timers.len() < self.max_items {
             let id = self.timers.len() + 1;
-            self.timers.push(Timer { id, delay: delay_key(t), f, live: true });
+            let d = delay_key(t);
+            self.timers.push(Timer { id, delay: d, f, live: true, every, period: d });
+            return Reply::RVal(Value::VNum(float::from_u64(id as u64).bits));
         }
         Reply::RVal(Value::VNum(0))
+    }
+
+    /// (Wave 35) `clearTimeout(v)` and `clearInterval(v)` (`specs.clear_timer`).
+    fn clear_timer(&mut self, v: Value)
+        ensures { self.new ≡ specs.clear_timer self.old v }
+    {
+        let old = core::mem::replace(&mut self.timers, Vec::new());
+        let mut out = Vec::new();
+        for t in old {
+            let hit = same_v(Value::VNum(float::from_u64(t.id as u64).bits), v);
+            out.push(Timer { id: t.id, delay: t.delay, f: t.f, live: t.live && !hit, every: t.every, period: t.period });
+        }
+        self.timers = out;
     }
 
     fn node_get(&self, n: usize, k: &[u8]) -> Reply
@@ -315,7 +348,83 @@ impl DomHost {
         if eq(k, b"title") {
             return Reply::RStr(d.title());
         }
-        Reply::RUndef
+        self.node_get2(n, k)
+    }
+
+    /// (Wave 35) The properties the binding gained (`specs.node_get2`).
+    fn node_get2(&self, n: usize, k: &[u8]) -> Reply
+        ensures { result ≡ specs.node_get2 self.now.dom n k.now }
+    {
+        let d = &self.dom;
+        if eq(k, b"innerHTML") {
+            return Reply::RStr(d.inner_full(n));
+        }
+        if eq(k, b"outerHTML") {
+            return Reply::RStr(d.outer_full(n));
+        }
+        if eq(k, b"innerText") {
+            return Reply::RStr(d.text_content(n));
+        }
+        if eq(k, b"parentElement") {
+            return rnode(d.parent_el(n));
+        }
+        if eq(k, b"lastChild") {
+            return rnode(d.last_kid(n));
+        }
+        if eq(k, b"nextSibling") {
+            return rnode(d.next_sib(n));
+        }
+        if eq(k, b"previousSibling") {
+            return rnode(d.prev_sib(n));
+        }
+        if eq(k, b"firstElementChild") {
+            return rnode(d.first_el(n));
+        }
+        if eq(k, b"lastElementChild") {
+            return rnode(d.last_el(n));
+        }
+        if eq(k, b"nextElementSibling") {
+            return rnode(d.next_el(n));
+        }
+        if eq(k, b"previousElementSibling") {
+            return rnode(d.prev_el(n));
+        }
+        if eq(k, b"childElementCount") {
+            let c = d.children(n);
+            return Reply::RVal(Value::VNum(float::from_u64(c.len() as u64).bits));
+        }
+        if eq(k, b"nodeType") {
+            return Reply::RVal(Value::VNum(float::from_u64(d.node_type(n) as u64).bits));
+        }
+        if eq(k, b"data") {
+            return if is_chars(d, n) { Reply::RStr(d.text_content(n)) } else { Reply::RUndef };
+        }
+        if eq(k, b"nodeValue") {
+            return if is_chars(d, n) { Reply::RStr(d.text_content(n)) } else { Reply::RVal(Value::VNull) };
+        }
+        if eq(k, b"dataset") {
+            return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(DS_BASE).saturating_add(n)));
+        }
+        if eq(k, b"style") {
+            return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(ST_BASE).saturating_add(n)));
+        }
+        if eq(k, b"documentElement") {
+            return rnode(d.first_el(0));
+        }
+        if eq(k, b"head") {
+            let all = d.below(0);
+            return rnode(d.first_tag(b"head", all.as_slice()));
+        }
+        match refl_s(k) {
+            Some(a) => Reply::RStr(crate::attrs::or_empty(d.get_attribute(n, a.as_slice()))),
+            None => match refl_b(k) {
+                Some(a) => {
+                    let v = d.get_attribute(n, a.as_slice());
+                    Reply::RBool(is_some(&v))
+                }
+                None => Reply::RUndef,
+            },
+        }
     }
 
     fn ev_get(&self, k: &[u8]) -> Reply
@@ -329,6 +438,9 @@ impl DomHost {
         }
         if eq(k, b"defaultPrevented") {
             return Reply::RBool(self.ev.prevented);
+        }
+        if eq(k, b"currentTarget") {
+            return Reply::RVal(Value::VHost(self.ev.current));
         }
         Reply::RUndef
     }
@@ -352,6 +464,30 @@ impl DomHost {
         }
         if y == E_REL {
             return self.ev_get(k);
+        }
+        self.get2(y, k)
+    }
+
+    /// (Wave 35) `dataset` and `style` objects (`specs.get_rel2`).
+    fn get2(&self, y: usize, k: &[u8]) -> Reply
+        ensures { result ≡ specs.get_rel2 self.now y k.now }
+    {
+        if y >= DS_BASE && y < DS_BASE + CL_BASE {
+            let n = y - DS_BASE;
+            let a = crate::api::ds_name(k);
+            return match self.dom.get_attribute(n, a.as_slice()) {
+                Some(v) => Reply::RStr(v),
+                None => Reply::RUndef,
+            };
+        }
+        if y >= ST_BASE && y < ST_BASE + CL_BASE {
+            let n = y - ST_BASE;
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            if eq(k, b"cssText") {
+                return Reply::RStr(st);
+            }
+            let kk = crate::api::kebab(k);
+            return Reply::RStr(crate::api::st_get(st.as_slice(), kk.as_slice()));
         }
         Reply::RUndef
     }
@@ -412,6 +548,49 @@ impl DomHost {
                 }
                 None => {}
             }
+            return;
+        }
+        self.node_set2(n, k, v, strs);
+    }
+
+    /// (Wave 35) The properties scripts can set that the binding gained (`specs.node_set2`).
+    fn node_set2(&mut self, n: usize, k: &[u8], v: Value, strs: &[Vec<u8>])
+        ensures { self.new ≡ specs.node_set2 self.old n k.now v strs.now }
+    {
+        if eq(k, b"innerHTML") {
+            let t = text(v, strs);
+            self.dom.set_inner_html(n, t.as_slice());
+            return;
+        }
+        if eq(k, b"innerText") {
+            let t = text(v, strs);
+            self.set_text(n, t.as_slice());
+            return;
+        }
+        if eq(k, b"data") || eq(k, b"nodeValue") {
+            if is_chars(&self.dom, n) {
+                let t = text(v, strs);
+                self.set_text(n, t.as_slice());
+            }
+            return;
+        }
+        match refl_s(k) {
+            Some(a) => {
+                let t = text(v, strs);
+                let d = self.dom.set_attr_d(n, a.as_slice(), t.as_slice());
+                self.edit(n, d);
+            }
+            None => match refl_b(k) {
+                Some(a) => {
+                    let d = if truthy_v(v, strs) {
+                        self.dom.set_attr_d(n, a.as_slice(), b"")
+                    } else {
+                        self.dom.drop_attr_d(n, a.as_slice())
+                    };
+                    self.edit(n, d);
+                }
+                None => {}
+            },
         }
     }
 
@@ -422,9 +601,45 @@ impl DomHost {
             Value::VHost(x) => {
                 if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
                     self.node_set(x - HOST_OBJ, k, v, strs);
+                } else if x >= HOST_OBJ {
+                    self.set2(x - HOST_OBJ, k, v, strs);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// (Wave 35) The style attribute of node n set to t.
+    fn style_set(&mut self, n: usize, t: &[u8])
+        ensures { self.new ≡ specs.style_set self.old n t.now }
+    {
+        let d = self.dom.set_attr_d(n, b"style", t);
+        self.edit(n, d);
+    }
+
+    /// (Wave 35) Writing `dataset.x` and `style.x` (`specs.set_rel3`).
+    fn set2(&mut self, y: usize, k: &[u8], v: Value, strs: &[Vec<u8>])
+        ensures { self.new ≡ specs.set_rel3 self.old y k.now v strs.now }
+    {
+        if y >= DS_BASE && y < DS_BASE + CL_BASE {
+            let n = y - DS_BASE;
+            let a = crate::api::ds_name(k);
+            let t = text(v, strs);
+            let d = self.dom.set_attr_d(n, a.as_slice(), t.as_slice());
+            self.edit(n, d);
+            return;
+        }
+        if y >= ST_BASE && y < ST_BASE + CL_BASE {
+            let n = y - ST_BASE;
+            let t = text(v, strs);
+            if eq(k, b"cssText") {
+                self.style_set(n, t.as_slice());
+                return;
+            }
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            let kk = crate::api::kebab(k);
+            let nv = crate::api::st_put(st.as_slice(), kk.as_slice(), t.as_slice());
+            self.style_set(n, nv.as_slice());
         }
     }
 
@@ -438,10 +653,14 @@ impl DomHost {
     fn moved(&mut self, c: Value, p: usize, k: usize, r: Option<usize>, remove: bool) -> Reply
         ensures {
             (self.new, result) ≡ specs.moved_reply self.old c
-                (cond remove (specs.remove_s self.old.dom p k) (specs.insert_s self.old.dom p k r))
+                (cond remove (specs.remove_s self.old.dom p k) (specs.ins_any self.old.dom p k r))
         }
     {
-        let ok = if remove { self.dom.remove_child(p, k) } else { self.dom.insert_before(p, k, r) };
+        if remove {
+            let ok = self.dom.remove_child(p, k);
+            return if ok { Reply::RVal(c) } else { Reply::RThrow(copy(b"HierarchyRequestError")) };
+        }
+        let ok = self.dom.ins_any(p, k, r);
         if ok { Reply::RVal(c) } else { Reply::RThrow(copy(b"HierarchyRequestError")) }
     }
 
@@ -511,8 +730,118 @@ impl DomHost {
         }
         if eq(m, b"addEventListener") {
             let t = text(a0, strs);
-            self.listen(x, t, argn(args, 1));
+            self.listen(x, t, argn(args, 1), argn(args, 2));
             return Reply::RUndef;
+        }
+        if eq(m, b"removeEventListener") {
+            let t = text(a0, strs);
+            self.unlisten(x, t.as_slice(), argn(args, 1));
+            return Reply::RUndef;
+        }
+        self.node_method2(x, n, m, args, strs)
+    }
+
+    /// (Wave 35) The node methods the binding gained (`specs.node_method2`).
+    fn node_method2(&mut self, x: usize, n: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.node_method2 self.old x n m.now args.now strs.now }
+    {
+        let a0 = argn(args, 0);
+        if eq(m, b"matches") {
+            let t = text(a0, strs);
+            return Reply::RBool(self.dom.matches(n, t.as_slice()));
+        }
+        if eq(m, b"closest") {
+            let t = text(a0, strs);
+            return rnode(self.dom.closest(n, t.as_slice()));
+        }
+        if eq(m, b"getElementsByTagName") {
+            let t = text(a0, strs);
+            let l = self.dom.by_tag(n, t.as_slice());
+            return rlist(l.as_slice());
+        }
+        if eq(m, b"getElementsByClassName") {
+            let t = text(a0, strs);
+            let l = self.dom.by_class(n, t.as_slice());
+            return rlist(l.as_slice());
+        }
+        if eq(m, b"insertAdjacentHTML") {
+            let p = text(a0, strs);
+            let t = text(argn(args, 1), strs);
+            return match self.dom.insert_adjacent_html(n, p.as_slice(), t.as_slice()) {
+                Some(e) => Reply::RThrow(e),
+                None => Reply::RUndef,
+            };
+        }
+        self.node_method3(n, m, args, strs)
+    }
+
+    /// (Wave 35) More node methods (`specs.node_method2`'s rest).
+    fn node_method3(&mut self, n: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.node_method3 self.old n m.now args.now strs.now }
+    {
+        let a0 = argn(args, 0);
+        if eq(m, b"createDocumentFragment") {
+            return self.add(Data::DDoc);
+        }
+        if eq(m, b"createComment") {
+            return self.add(Data::DComment(text(a0, strs)));
+        }
+        if eq(m, b"remove") {
+            self.dom.remove(n);
+            return Reply::RUndef;
+        }
+        if eq(m, b"contains") {
+            return Reply::RBool(match node_of(a0) {
+                Some(o) => self.dom.contains(n, o),
+                None => false,
+            });
+        }
+        if eq(m, b"cloneNode") {
+            let x = self.dom.clone_node(n, truthy_v(a0, strs));
+            return rnode(x);
+        }
+        if eq(m, b"replaceChild") {
+            let a1 = argn(args, 1);
+            let c = match node_of(a0) {
+                Some(c) => c,
+                None => return Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+            let o = match node_of(a1) {
+                Some(o) => o,
+                None => return Reply::RThrow(copy(b"HierarchyRequestError")),
+            };
+            return match self.dom.replace_child(n, c, o) {
+                Some(e) => Reply::RThrow(e),
+                None => Reply::RVal(a1),
+            };
+        }
+        if eq(m, b"append") {
+            let ok = put_all(&mut self.dom, n, None, args, strs);
+            return put_reply(ok);
+        }
+        if eq(m, b"prepend") {
+            let r = crate::api::first_of(self.dom.shape.kids_of(n));
+            let ok = put_all(&mut self.dom, n, r, args, strs);
+            return put_reply(ok);
+        }
+        if eq(m, b"before") {
+            return match self.dom.shape.up(n) {
+                Some(p) => {
+                    let ok = put_all(&mut self.dom, p, Some(n), args, strs);
+                    put_reply(ok)
+                }
+                None => Reply::RUndef,
+            };
+        }
+        if eq(m, b"after") {
+            return match self.dom.shape.up(n) {
+                Some(p) => {
+                    let r = self.dom.next_sib(n);
+                    let ok = put_all(&mut self.dom, p, r, args, strs);
+                    put_reply(ok)
+                }
+                None => Reply::RUndef,
+            };
         }
         Reply::RUndef
     }
@@ -555,6 +884,11 @@ impl DomHost {
         }
         if eq(m, b"stopPropagation") {
             self.ev.stopped = true;
+            return;
+        }
+        if eq(m, b"stopImmediatePropagation") {
+            self.ev.stopped = true;
+            self.ev.immediate = true;
         }
     }
 
@@ -579,12 +913,45 @@ impl DomHost {
         if y == W_REL {
             if eq(m, b"addEventListener") {
                 let t = text(argn(args, 0), strs);
-                self.listen(x, t, argn(args, 1));
+                self.listen(x, t, argn(args, 1), argn(args, 2));
+            } else if eq(m, b"removeEventListener") {
+                let t = text(argn(args, 0), strs);
+                self.unlisten(x, t.as_slice(), argn(args, 1));
             }
             return Reply::RUndef;
         }
         if y == E_REL {
             self.ev_method(m);
+            return Reply::RUndef;
+        }
+        self.method2(y, m, args, strs)
+    }
+
+    /// (Wave 35) The `style` object's methods (`specs.method_rel2`).
+    fn method2(&mut self, y: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.method_rel2 self.old y m.now args.now strs.now }
+    {
+        if !(y >= ST_BASE && y < ST_BASE + CL_BASE) {
+            return Reply::RUndef;
+        }
+        let n = y - ST_BASE;
+        let a0 = text(argn(args, 0), strs);
+        if eq(m, b"getPropertyValue") {
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            return Reply::RStr(crate::api::st_get(st.as_slice(), a0.as_slice()));
+        }
+        if eq(m, b"setProperty") {
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            let a1 = text(argn(args, 1), strs);
+            let nv = crate::api::st_put(st.as_slice(), a0.as_slice(), a1.as_slice());
+            self.style_set(n, nv.as_slice());
+            return Reply::RUndef;
+        }
+        if eq(m, b"removeProperty") {
+            let st = crate::attrs::or_empty(self.dom.get_attribute(n, b"style"));
+            let nv = crate::api::st_put(st.as_slice(), a0.as_slice(), &[]);
+            self.style_set(n, nv.as_slice());
+            return Reply::RUndef;
         }
         Reply::RUndef
     }
@@ -605,7 +972,14 @@ impl Host for DomHost {
             return Reply::RUndef;
         }
         if id == ID_TIMEOUT {
-            return self.add_timer(argn(args, 0), argn(args, 1));
+            return self.add_timer(argn(args, 0), argn(args, 1), false);
+        }
+        if id == ID_INTERVAL {
+            return self.add_timer(argn(args, 0), argn(args, 1), true);
+        }
+        if id == ID_CLEAR || id == ID_CLEAR_INTERVAL {
+            self.clear_timer(argn(args, 0));
+            return Reply::RUndef;
         }
         if id == HOST_GET {
             let k = text(argn(args, 1), strs);
@@ -640,4 +1014,119 @@ fn script_log_line(args: &[Value], strs: &[Vec<u8>]) -> Vec<u8>
     }
     out.push(10);
     out
+}
+
+/// (Wave 35) Whether node n is a text or comment node (`specs.is_chars`).
+fn is_chars(d: &Dom, n: usize) -> bool
+    ensures { result ≡ specs.is_chars (specs.data_at d.now.nodes n) }
+{
+    if n < d.nodes.len() {
+        match &d.nodes[n] {
+            Data::DText(_) => true,
+            Data::DComment(_) => true,
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// (Wave 35) The attribute a string property reflects (`specs.refl_s`).
+fn refl_s(k: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.refl_s k.now }
+{
+    if eq(k, b"href") || eq(k, b"src") || eq(k, b"name") || eq(k, b"alt") || eq(k, b"placeholder") || eq(k, b"rel") {
+        return Some(copy(k));
+    }
+    None
+}
+
+/// (Wave 35) The attribute a boolean property reflects (`specs.refl_b`).
+fn refl_b(k: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.refl_b k.now }
+{
+    if eq(k, b"readOnly") {
+        return Some(copy(b"readonly"));
+    }
+    if eq(k, b"disabled") || eq(k, b"hidden") || eq(k, b"required") || eq(k, b"multiple") || eq(k, b"selected") {
+        return Some(copy(k));
+    }
+    None
+}
+
+/// (Wave 35) One argument of `append` and the like put in (`specs.put_one`).
+fn put_one(d: &mut Dom, p: usize, r: Option<usize>, v: Value, strs: &[Vec<u8>]) -> bool
+    ensures { (d.new, result) ≡ specs.po2 p r (specs.an_go d.old v strs.now (specs.node_of v)) }
+{
+    let c = match node_of(v) {
+        Some(c) => c,
+        None => match d.create_text_node(text(v, strs).as_slice()) {
+            Some(c) => c,
+            None => return false,
+        },
+    };
+    d.ins_any(p, c, r)
+}
+
+/// (Wave 35) The arguments of `append` and the like put in, in order (`specs.put_all`).
+fn put_all(d: &mut Dom, p: usize, r: Option<usize>, args: &[Value], strs: &[Vec<u8>]) -> bool
+    ensures { (d.new, result) ≡ specs.put_all p r strs.now args.now (d.old, true) }
+{
+    let mut ok = true;
+    for &v in args {
+        if ok {
+            ok = put_one(d, p, r, v, strs);
+        }
+    }
+    ok
+}
+
+fn put_reply(ok: bool) -> Reply
+    ensures { result ≡ specs.pr_of ok }
+{
+    if ok { Reply::RUndef } else { Reply::RThrow(copy(b"HierarchyRequestError")) }
+}
+
+/// (Wave 35) A value's kind and payload (`specs.v_code`).
+fn v_code(v: Value) -> (usize, usize)
+    ensures { result ≡ specs.v_code v }
+{
+    match v {
+        Value::VUndef => (0, 0),
+        Value::VNull => (1, 0),
+        Value::VBool(b) => (2, if b { 1 } else { 0 }),
+        Value::VNum(n) => (3, n as usize),
+        Value::VStr(s) => (4, s),
+        Value::VRef(c) => (5, c),
+        Value::VNative(k) => (6, k),
+        Value::VHost(k) => (7, k),
+    }
+}
+
+/// (Wave 35) Values compared as `===` compares objects (`specs.same_v`).
+pub fn same_v(a: Value, b: Value) -> bool
+    ensures { result ≡ specs.same_v a b }
+{
+    let x = v_code(a);
+    let y = v_code(b);
+    x.0 == y.0 && x.1 == y.1
+}
+
+/// (Wave 35) Listener l is a live one on x for t with f (`specs.l_is`).
+fn l_is(l: &Listener, x: usize, t: &[u8], f: Value) -> bool
+    ensures { result ≡ specs.l_is l.now x t.now f }
+{
+    l.live && l.target == x && eq(l.typ.as_slice(), t) && same_v(l.f, f)
+}
+
+/// (Wave 35) Some listener of ls is such a one (`specs.l_any`).
+fn l_any(ls: &[Listener], x: usize, t: &[u8], f: Value) -> bool
+    ensures { result ≡ specs.l_any ls.now x t.now f }
+{
+    for l in ls {
+        if l_is(l, x, t, f) {
+            return true;
+        }
+    }
+    false
 }

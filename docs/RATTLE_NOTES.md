@@ -1809,3 +1809,22 @@ From `image` on the display:
   own arms indented further; a line at column 1 inside an open `[` is a parse error.
 - A fact about a concrete big constant in an automaton step (`astep m jitem ≡ m` when `m.q < 2`):
   get the boolean facts by `grind (q)` and close with `rw (e4, e01) refl`; the constant computes.
+- **(dom2) A stateful builder gets a spec by mirroring it function for function**: write the
+  spec over a record of the builder's fields (`build-Builder`, module-prefixed type name), one
+  spec function per method, and give each method `ensures whole { (self.new, result) ≡ spec
+  self.old ... }`; the default tactic then closes nearly every goal. Fuel-recursive specs need a
+  one-line step lemma (`0 < f → s f ≡ body (f - 1)`) added to the ruleset in proofs/Lib.antt.
+- **(dom2) AnTT reserved words bite as field names**: `open` (rename the Rust field), `pos` (a
+  constructor: do not use it as a spec variable), and loop records have no `from`/`root`
+  shortcuts for arguments (use `now.args.x`). An `impl` block's goals are named
+  `MODULE-impl-TYPE-N-FN` for the N-th block of that type in the file (`query-impl-Dom-2-...`).
+- **(dom2) Rebuild a Vec of structs instead of writing a field in a loop**: take the vector with
+  `core::mem::replace(&mut self.v, Vec::new())`, loop `for x in old` by value, push a new
+  struct literal (field changed or not), assign back. The invariant `now.out ++ go now.x-iterator
+  ≡ go now.args.self.old.v` proves it with no lemma (note `now.args.self.old`: inside the loop
+  `self.old` is the already-emptied value).
+- **(dom2) Two spec modules glob-exported from specs/Lib.antt must not share a name** (the
+  build fails with "comes by two globs"); rename one (`cl_go` vs `clr_go`).
+- **(dom2) A host that cannot read script objects can still read options objects**: define a
+  tiny script function in a prelude (`engine.run_more`) and `engine.call` it from the embedder
+  when the value is an object; `run_more` keeps the `Spent` budget clauses.

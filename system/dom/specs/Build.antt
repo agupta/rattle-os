@@ -1,0 +1,400 @@
+-- (Wave 35) The tree builder as functions (`src/build.rt`, README: "The tree"): the builder's
+-- state is the document so far, its open elements (innermost last) and the link a block's end
+-- closed; each token changes it as below. `build_s toks mn mb` is the Dom `build` returns, so a
+-- fragment set by `innerHTML` has a statement in the logic.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or, set, replicate
+
+from Rattle.html.types use Attr, Token, Start, End, Text, Comment, Doctype
+from Rattle.html.specs.Bytes use same, is_ws
+from Rattle.html.specs.Lex use tokenize
+from Rattle.html.specs.Style use sy_keep, sy_ends, sy_ends_end, sy_autoclose, sy_void, sy_depth
+from Rattle.dom.types use Data, DDoc, DEl, DText, DComment, Shape, Dom, build-Builder
+from Rattle.dom.specs.Tree use kids_of
+from Rattle.dom.specs.Dom use data_at, container, sadd
+from Rattle.dom.specs.Tree use up_of
+from Rattle.dom.specs.Ops use tag_of, attrs_of, below, head_opt, lower
+from Rattle.dom.specs.Change use add_s, replace_s, attach_d, tc_add, clear_d, insert_s
+
+-- ---- Names
+
+abbrev pub w_a : List ℕ
+w_a = [ 97 ]
+
+abbrev pub w_template : List ℕ
+w_template = [ 116, 101, 109, 112, 108, 97, 116, 101 ]
+
+abbrev pub w_noscript : List ℕ
+w_noscript = [ 110, 111, 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub w_scr : List ℕ
+w_scr = [ 115, 99, 114, 105, 112, 116 ]
+
+abbrev pub w_sty : List ℕ
+w_sty = [ 115, 116, 121, 108, 101 ]
+
+-- Elements that stay open at a block's end: html's `sy_keep`, and `template` and `noscript`.
+abbrev pub keep_t : List ℕ → Bool
+keep_t n = sy_keep n || same n w_template || same n w_noscript
+
+-- HTML's formatting elements (HTML 13.2.4.3).
+abbrev pub fmt_t : List ℕ → Bool
+fmt_t n = same n w_a || same n [ 98 ] || same n [ 98, 105, 103 ] || same n [ 99, 111, 100, 101 ] || same n [ 101, 109 ]
+    || same n [ 102, 111, 110, 116 ] || same n [ 105 ] || same n [ 110, 111, 98, 114 ] || same n [ 115 ]
+    || same n [ 115, 109, 97, 108, 108 ] || same n [ 115, 116, 114, 105, 107, 101 ] || same n [ 115, 116, 114, 111, 110, 103 ]
+    || same n [ 116, 116 ] || same n [ 117 ]
+
+-- ---- The document
+
+-- An element's tag (empty for other nodes and past the end).
+abbrev pub tag_at : List Data → ℕ → List ℕ
+tag_at ds n = tag_of (data_at ds n)
+
+abbrev pub dom_new : ℕ → ℕ → Dom
+dom_new mn mb = record {
+  nodes = [ DDoc ]; shape = record { ups = [ None ]; kids = [ [] ] }; used = 1;
+  max_nodes = cond (ltb mn 1) 1 mn; max_bytes = cond (ltb mb 1) 1 mb; ended = [] }
+
+-- `set_ended`: the entry for node n (a node) set, the list grown with `true` to reach it.
+abbrev pub grow : List Bool → ℕ → List Bool
+grow l n = cond (leb (length l) n) (take (n + 1) l ++ replicate (n + 1 - length l) true) l
+
+abbrev pub set_ended_s : Dom → ℕ → Bool → Dom
+set_ended_s d n e = cond (leb (length d.nodes) n) d (record d { ended = set (grow d.ended n) n e })
+
+-- The last of a list.
+abbrev pub last_opt : List ℕ → Option ℕ
+last_opt l = cond (eqb (length l) 0) None (Some (get_or l (length l - 1) 0))
+
+abbrev pub text_at : Data → Option (List ℕ)
+text_at (DText t) = Some t
+text_at DDoc = None
+text_at (DEl _ _) = None
+text_at (DComment _) = None
+
+-- Text at the end of p's children: joined to the last child if that is text, else a new text
+-- node.
+abbrev pub new_text : Dom → ℕ → List ℕ → Dom × Bool
+new_text d p x = tc_add (add_s d (DText x)) p
+
+abbrev pub opt_app : Option (List ℕ) → List ℕ → Option (List ℕ)
+opt_app None x = None
+opt_app (Some t) x = Some (t ++ x)
+
+abbrev pub at_text : Dom → ℕ → List ℕ → ℕ → Option (List ℕ) → Dom × Bool
+at_text d p x l None = new_text d p x
+at_text d p x l (Some t) = replace_s d l (DText t)
+
+abbrev pub at_last : Dom → ℕ → List ℕ → Option ℕ → Dom × Bool
+at_last d p x None = new_text d p x
+at_last d p x (Some l) = at_text d p x l (opt_app (text_at (data_at d.nodes l)) x)
+
+abbrev pub append_text_s : Dom → ℕ → List ℕ → Dom × Bool
+append_text_s d p x = at_last d p x (last_opt (kids_of d.shape.kids p))
+
+-- ---- The builder
+
+abbrev pub b_new : ℕ → ℕ → build-Builder
+b_new mn mb = record { dom = dom_new mn mb; stack = []; link = None }
+
+abbrev pub b_top : List ℕ → ℕ
+b_top o = get_or o (length o - 1) 0
+
+-- The current parent: the innermost open element, else the document.
+abbrev pub b_parent : build-Builder → ℕ
+b_parent b = cond (eqb (length b.stack) 0) 0 (b_top b.stack)
+
+abbrev pub b_top_is : build-Builder → List ℕ → Bool
+b_top_is b n = cond (eqb (length b.stack) 0) false (same (tag_at b.dom.nodes (b_top b.stack)) n)
+
+abbrev pub b_pop : build-Builder → build-Builder
+b_pop b = record b { stack = take (length b.stack - 1) b.stack }
+
+abbrev pub with_dom_b : build-Builder → Dom → build-Builder
+with_dom_b b d = record b { dom = d }
+
+abbrev pub no_link : build-Builder → build-Builder
+no_link b = record b { link = None }
+
+-- One element closed at a block's end: its end tag counts as read if it is the end tag being
+-- read (n), and a link closed so is remembered.
+abbrev pub strip_one : build-Builder → List ℕ → ℕ → build-Builder
+strip_one b n t = cond (same (tag_at b.dom.nodes t) n) (with_dom_b b (set_ended_s b.dom t true))
+    (cond (same (tag_at b.dom.nodes t) w_a) (record b { link = Some t }) b)
+
+-- At a block's end the open elements that end with it close, innermost first, at most f.
+abbrev pub b_strip : build-Builder → List ℕ → Bool → ℕ → build-Builder
+b_strip b n at zero = b
+b_strip b n at (suc f) =
+    cond (eqb (length b.stack) 0 || keep_t (tag_at b.dom.nodes (b_parent b)) || (at && same (tag_at b.dom.nodes (b_parent b)) w_a)) b
+      (b_strip (b_pop (strip_one b n (b_parent b))) n at f)
+
+-- Whether a link is open with no element a block's end keeps open inside it (the open list
+-- read from index k down).
+abbrev pub lot_go : List Data → List ℕ → ℕ → Bool
+lot_go ds o zero = false
+lot_go ds o (suc k) =
+    cond (same (tag_at ds (get_or o k 0)) w_a) true (cond (keep_t (tag_at ds (get_or o k 0))) false (lot_go ds o k))
+
+abbrev pub link_on_top : build-Builder → Bool
+link_on_top b = lot_go b.dom.nodes b.stack (length b.stack)
+
+-- A new element at the end of the current parent's children (its end tag not read yet).
+abbrev pub el_attach : build-Builder → ℕ → Dom × Option ℕ → build-Builder × Option ℕ
+el_attach b p (d, None) = (with_dom_b b d, None)
+el_attach b p (d, Some e) = (with_dom_b b (set_ended_s (attach_d d p 18446744073709551615 e).0 e false), Some e)
+
+abbrev pub b_element : build-Builder → List ℕ → List Attr → build-Builder × Option ℕ
+b_element b n a = el_attach b (b_parent b) (add_s b.dom (DEl n a))
+
+abbrev pub push_opt : build-Builder × Option ℕ → build-Builder
+push_opt (b, None) = b
+push_opt (b, Some e) = record b { stack = b.stack ++ [ e ] }
+
+-- The link a block's end closed opened again (a copy), if any.
+abbrev pub rl_open : build-Builder → List Attr → build-Builder
+rl_open b a = cond (ltb (length b.stack) sy_depth) (push_opt (b_element b w_a a)) b
+
+abbrev pub rl : build-Builder → Option ℕ → build-Builder
+rl b None = b
+rl b (Some l) = rl_open (no_link b) (attrs_of (data_at b.dom.nodes l))
+
+abbrev pub b_relink : build-Builder → build-Builder
+b_relink b = rl b b.link
+
+-- The open element of name n nearest the top (the open list read from index k down).
+abbrev pub end_find : List Data → List ℕ → List ℕ → ℕ → Option ℕ
+end_find ds o n zero = None
+end_find ds o n (suc k) = cond (same (tag_at ds (get_or o k 0)) n) (Some k) (end_find ds o n k)
+
+-- The formatting elements among those an end tag closed, opened again in order.
+abbrev pub reopen_one : build-Builder → ℕ → build-Builder
+reopen_one b x = cond (fmt_t (tag_at b.dom.nodes x)) (push_opt (b_element b (tag_at b.dom.nodes x) (attrs_of (data_at b.dom.nodes x)))) b
+
+abbrev pub reopen : build-Builder → List ℕ → build-Builder
+reopen b [] = b
+reopen b (x ∷ r) = reopen (reopen_one b x) r
+
+abbrev pub with_open : build-Builder → List ℕ → build-Builder
+with_open b o = record b { stack = o }
+
+abbrev pub end_mark : build-Builder → ℕ → build-Builder
+end_mark b k = cond (ltb k (length b.stack)) (with_dom_b b (set_ended_s b.dom (get_or b.stack k 0) true)) b
+
+abbrev pub end_at : build-Builder → Option ℕ → build-Builder
+end_at b None = b
+end_at b (Some k) = reopen (with_open (end_mark b k) (take k b.stack)) (drop (k + 1) b.stack)
+
+abbrev pub end_link : build-Builder → Option ℕ → build-Builder
+end_link b None = b
+end_link b (Some l) = with_dom_b b (set_ended_s b.dom l true)
+
+abbrev pub end_b1 : build-Builder → List ℕ → build-Builder
+end_b1 b n = cond (same n w_a) (no_link (end_link b b.link)) b
+
+abbrev pub end_b2 : build-Builder → List ℕ → build-Builder
+end_b2 b n = cond (sy_ends_end n) (b_strip b n false (length b.stack)) b
+
+abbrev pub end_b3 : build-Builder → List ℕ → build-Builder
+end_b3 b n = end_at b (end_find b.dom.nodes b.stack n (length b.stack))
+
+-- An end tag closes the innermost open element of its name, if any; the formatting elements
+-- open inside it are opened again (copies, in order) inside its parent.
+abbrev pub b_end : build-Builder → List ℕ → build-Builder
+b_end b n = end_b3 (end_b2 (end_b1 b n) n) n
+
+-- A start tag: a new link closes an open one; a block start closes what ends with a block, else
+-- a closed link is opened again; `p`, `li`, ... close one of their name on top; then the element
+-- is added, and opened unless it is void or 128 are open.
+abbrev pub st_a : build-Builder → build-Builder
+st_a b = cond (link_on_top b) (b_end b w_a) b
+
+abbrev pub st_b1 : build-Builder → List ℕ → build-Builder
+st_b1 b n = cond (same n w_a) (st_a (no_link b)) b
+
+abbrev pub st_b2 : build-Builder → List ℕ → List Attr → build-Builder
+st_b2 b n a = cond (sy_ends n a) (b_strip b [] true (length b.stack)) (b_relink b)
+
+abbrev pub st_b3 : build-Builder → List ℕ → build-Builder
+st_b3 b n = cond (sy_autoclose n && b_top_is b n) (b_pop b) b
+
+abbrev pub st_el : List ℕ → build-Builder × Option ℕ → build-Builder
+st_el n (b, None) = b
+st_el n (b, Some e) = cond (not (sy_void n) && ltb (length b.stack) sy_depth) (record b { stack = b.stack ++ [ e ] }) b
+
+abbrev pub b_start : build-Builder → List ℕ → List Attr → build-Builder
+b_start b n a = st_el n (b_element (st_b3 (st_b2 (st_b1 b n) n a) n) n a)
+
+-- Text with a byte that is not a space opens a closed link again first.
+abbrev pub shown : List ℕ → Bool
+shown [] = false
+shown (c ∷ r) = not (eqb c 32 || eqb c 9 || eqb c 10 || eqb c 12 || eqb c 13) || shown r
+
+abbrev pub tx_b1 : build-Builder → List ℕ → build-Builder
+tx_b1 b x = cond (shown x) (b_relink b) b
+
+abbrev pub b_text : build-Builder → List ℕ → build-Builder
+b_text b x = with_dom_b (tx_b1 b x) (append_text_s (tx_b1 b x).dom (b_parent (tx_b1 b x)) x).0
+
+-- A comment; inside `style` or `script` it is the element's text.
+abbrev pub cm_attach : build-Builder → ℕ → Dom × Option ℕ → build-Builder
+cm_attach b p (d, None) = with_dom_b b d
+cm_attach b p (d, Some c) = with_dom_b b (attach_d d p 18446744073709551615 c).0
+
+abbrev pub b_comment : build-Builder → List ℕ → build-Builder
+b_comment b x = cond (b_top_is b w_sty || b_top_is b w_scr) (cond (eqb (length x) 0) b (b_text b x))
+    (cm_attach b (b_parent b) (add_s b.dom (DComment x)))
+
+abbrev pub b_token : build-Builder → Token → build-Builder
+b_token b (Start n a) = b_start b n a
+b_token b (End n) = b_end b n
+b_token b (Text x) = b_text b x
+b_token b (Comment x) = b_comment b x
+b_token b (Doctype _) = b
+
+abbrev pub b_toks : build-Builder → List Token → build-Builder
+b_toks b [] = b
+b_toks b (t ∷ r) = b_toks (b_token b t) r
+
+-- The tree of a page's tokens within the budgets (`build`), and of its bytes (`parse`).
+abbrev pub build_s : List Token → ℕ → ℕ → Dom
+build_s toks mn mb = (b_toks (b_new mn mb) toks).dom
+
+abbrev pub parse_s : List ℕ → ℕ → ℕ → Dom
+parse_s page mn mb = build_s (tokenize page) mn mb
+
+-- ---- (Wave 35) Fragments: `innerHTML = …`, `insertAdjacentHTML`, fragments moved in
+
+-- Whether element n's end tag was in the page (true past the list).
+abbrev pub ended_at : List Bool → ℕ → Bool
+ended_at l n = get_or l n true
+
+-- Copies of the nodes of a tree (data `fs`, parents `fu`, end tags `fe`) in the order given, each
+-- put at the end of the children of the copy of its parent (`m` maps a node of the tree to its
+-- copy, 2^64 - 1 for none yet). The flag turns false, and nothing more is copied, when a budget
+-- runs out or a node's parent has no copy.
+abbrev pub gr_att : Dom × Bool → List ℕ → Dom × List ℕ × Bool
+gr_att (d, ok) m = (d, m, ok)
+
+abbrev pub gr_add : List Bool → ℕ → ℕ → Dom × Option ℕ → List ℕ → Dom × List ℕ × Bool
+gr_add fe k mp (d, None) m = (d, m, false)
+gr_add fe k mp (d, Some x) m = gr_att (attach_d (set_ended_s d x (ended_at fe k)) mp 18446744073709551615 x) (set m k x)
+
+abbrev pub gr_k : List Data → List Bool → ℕ → Option ℕ → Dom → List ℕ → Dom × List ℕ × Bool
+gr_k fs fe k None d m = (d, m, false)
+gr_k fs fe k (Some p) d m = cond (ltb k (length fs) && ltb p (length m) && ltb k (length m))
+    (gr_add fe k (get_or m p 0) (add_s d (data_at fs k)) m) (d, m, false)
+
+abbrev pub gr_step : List Data → List (Option ℕ) → List Bool → ℕ → Dom × List ℕ × Bool → Dom × List ℕ × Bool
+gr_step fs fu fe k (d, m, ok) = cond ok (gr_k fs fe k (up_of fu k) d m) (d, m, false)
+
+abbrev pub gr_list : List Data → List (Option ℕ) → List Bool → List ℕ → Dom × List ℕ × Bool → Dom × List ℕ × Bool
+gr_list fs fu fe [] st = st
+gr_list fs fu fe (k ∷ r) st = gr_list fs fu fe r (gr_step fs fu fe k st)
+
+abbrev pub gr_map0 : ℕ → ℕ → ℕ → List ℕ
+gr_map0 len from to = cond (ltb from len) (set (replicate len 18446744073709551615) from to) (replicate len 18446744073709551615)
+
+abbrev pub gr_fin : Dom × List ℕ × Bool → Dom × Bool
+gr_fin (d, m, ok) = (d, ok)
+
+-- `graft`: copies of the nodes under `from` in tree f, in document order, put under `to` in
+-- order (`to`'s new children are copies of `from`'s children). False if a budget ran out (then
+-- only the nodes before it were copied).
+abbrev pub graft_s : Dom → Dom → ℕ → ℕ → Dom × Bool
+graft_s d f from to = gr_fin (gr_list f.nodes f.shape.ups f.ended (below f.nodes f.shape from) (d, gr_map0 (length f.nodes) from to, true))
+
+-- The budgets a fragment is parsed with: the nodes and bytes left, plus one each (the fragment's
+-- own document node, which is not copied).
+abbrev pub frag_of : Dom → List ℕ → Dom
+frag_of d page = parse_s page (sadd (d.max_nodes - length d.nodes) 1) (sadd (d.max_bytes - d.used) 1)
+
+-- `innerHTML = page` on node n: n's children taken out, then the tree the builder makes of the
+-- fragment (with the budgets left) copied in as n's children. False, and no change, if n is not
+-- a node that holds children; false if a budget ran out (then part of the fragment is in).
+abbrev pub set_inner_s : Dom → ℕ → List ℕ → Dom × Bool
+set_inner_s d n page = cond (ltb n (length d.nodes) && container (data_at d.nodes n))
+    (graft_s (clear_d d n) (frag_of (clear_d d n) page) 0 n) (d, false)
+
+-- Each node of the list put under p before r (at the end for none), in order (`insert_s`); the
+-- flag turns false at the first that cannot go, and nothing more moves.
+abbrev pub mv_step : ℕ → Option ℕ → ℕ → Dom × Bool → Dom × Bool
+mv_step p r c (d, ok) = cond ok (insert_s d p c r) (d, false)
+
+abbrev pub move_all : ℕ → Option ℕ → List ℕ → Dom × Bool → Dom × Bool
+move_all p r [] st = st
+move_all p r (c ∷ cs) st = move_all p r cs (mv_step p r c st)
+
+-- A fragment: a node that is a document but not node 0 (`createDocumentFragment`, and the
+-- holder of a parsed fragment). Inserting one inserts its children instead, in order.
+abbrev pub is_doc : Data → Bool
+is_doc DDoc = true
+is_doc (DEl _ _) = false
+is_doc (DText _) = false
+is_doc (DComment _) = false
+
+abbrev pub is_frag : Dom → ℕ → Bool
+is_frag d c = not (eqb c 0) && ltb c (length d.nodes) && is_doc (data_at d.nodes c)
+
+-- `insertBefore(c, r)` / `appendChild(c)` on p for any node c.
+abbrev pub ins_any : Dom → ℕ → ℕ → Option ℕ → Dom × Bool
+ins_any d p c r = cond (is_frag d c) (move_all p r (kids_of d.shape.kids c) (d, true)) (insert_s d p c r)
+
+-- The node after n among the list (none if n is last or absent): `nextSibling`.
+abbrev pub after_x : ℕ → List ℕ → Option ℕ
+after_x n [] = None
+after_x n (y ∷ r) = cond (eqb y n) (head_opt r) (after_x n r)
+
+abbrev pub w_beforebegin : List ℕ
+w_beforebegin = [ 98, 101, 102, 111, 114, 101, 98, 101, 103, 105, 110 ]
+
+abbrev pub w_afterbegin : List ℕ
+w_afterbegin = [ 97, 102, 116, 101, 114, 98, 101, 103, 105, 110 ]
+
+abbrev pub w_beforeend : List ℕ
+w_beforeend = [ 98, 101, 102, 111, 114, 101, 101, 110, 100 ]
+
+abbrev pub w_afterend : List ℕ
+w_afterend = [ 97, 102, 116, 101, 114, 101, 110, 100 ]
+
+abbrev pub w_SyntaxError : List ℕ
+w_SyntaxError = [ 83, 121, 110, 116, 97, 120, 69, 114, 114, 111, 114 ]
+
+abbrev pub w_NoModificationAllowedError : List ℕ
+w_NoModificationAllowedError = [ 78, 111, 77, 111, 100, 105, 102, 105, 99, 97, 116, 105, 111, 110, 65, 108, 108, 111, 119, 101, 100, 69, 114, 114, 111, 114 ]
+
+-- Where `insertAdjacentHTML(pos, …)` on n puts the nodes: under which parent, before which node
+-- (none: at the end); or the name of the error. `pos` is compared in lower case.
+abbrev pub adj_up : Option ℕ → (ℕ → Option ℕ) → Result (ℕ × Option ℕ) (List ℕ)
+adj_up None k = Err w_NoModificationAllowedError
+adj_up (Some p) k = Ok (p, k p)
+
+abbrev pub adj_where : Dom → ℕ → List ℕ → Result (ℕ × Option ℕ) (List ℕ)
+adj_where d n ps =
+    cond (same (lower ps) w_beforebegin) (adj_up (up_of d.shape.ups n) (λ p. Some n))
+    (cond (same (lower ps) w_afterend) (adj_up (up_of d.shape.ups n) (λ p. after_x n (kids_of d.shape.kids p)))
+    (cond (same (lower ps) w_afterbegin) (Ok (n, head_opt (kids_of d.shape.kids n)))
+    (cond (same (lower ps) w_beforeend) (Ok (n, None))
+    (Err w_SyntaxError))))
+
+abbrev pub adj_move : Dom × Bool → ℕ → ℕ → Option ℕ → Dom
+adj_move (d, ok) fr p r = (move_all p r (kids_of d.shape.kids fr) (d, true)).0
+
+abbrev pub adj_frag : Dom × Option ℕ → ℕ → Option ℕ → List ℕ → Dom
+adj_frag (d, None) p r page = d
+adj_frag (d, Some fr) p r page = adj_move (graft_s d (frag_of d page) 0 fr) fr p r
+
+abbrev pub adj_go : Result (ℕ × Option ℕ) (List ℕ) → Dom → List ℕ → Dom × Option (List ℕ)
+adj_go (Err e) d page = (d, Some e)
+adj_go (Ok (p, r)) d page = (adj_frag (add_s d DDoc) p r page, None)
+
+-- `insertAdjacentHTML(pos, page)` on n: the fragment parsed (with the budgets left) into a new
+-- fragment node, whose children then go where `pos` says. The error's name, if `pos` is not one
+-- of the four or n has no parent where one is needed (nothing changes then).
+abbrev pub adj_s : Dom → ℕ → List ℕ → List ℕ → Dom × Option (List ℕ)
+adj_s d n ps page = adj_go (adj_where d n ps) d page

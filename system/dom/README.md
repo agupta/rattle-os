@@ -21,7 +21,9 @@ installed or fetched.
   holds the invariant, so every `Dom` value satisfies it.
 - `parse(page, max_nodes, max_bytes) -> Dom` is the same as
   `build(&html::tokenize(page), max_nodes, max_bytes)`. Whatever does not fit the budgets is left
-  out. It never fails.
+  out. It never fails. (Wave 35) Both have functional specs: `build ≡ specs.build_s` and
+  `parse ≡ specs.parse_s` (`specs/Build.antt`, the builder written as functions over a
+  `Builder` record of tree, open stack and link to reopen).
 - `serialize(&Dom) -> Vec<u8>` writes HTML. It leaves out the end tags the page left out wherever
   the tree comes back the same without them.
 - `serialize_full(&Dom) -> Vec<u8>` writes every start and end tag. Void elements with no
@@ -40,8 +42,22 @@ does not apply to the node, gives `None`, `false` or the empty value and changes
 - Changing: `set_attribute`, `remove_attribute`, `add_class`, `remove_class`, `create_element`
   (lower-cases the tag), `create_text_node`, `insert_before(p, c, Option<r>)` (with `r = None`
   this is `appendChild`), `remove_child(p, c)`, `clear(n)`, `set_text_content(n, t)`.
-  `inner_html(n)` serializes n's children. `set_inner_html(n, html)` parses `html` as a fragment
-  within the budgets that are left and puts the result in place of n's children.
+  `inner_html(n)` serializes n's children (omitting implied end tags; no spec).
+  (Wave 35) `set_inner_html(n, html) ≡ specs.set_inner_s`: parses `html` with the page's builder
+  as a separate tree within the budgets left (`frag_of`), clears n and copies that tree's nodes
+  under n (`graft_s`). `inner_full(n) ≡ specs.inner_s` and `outer_full(n) ≡ specs.outer_s`
+  (every tag written, as `serialize_full`). `insert_adjacent_html(n, pos, html) ≡ specs.adj_s`
+  (the error name for a bad position or a missing parent).
+- (Wave 35) `matches(n, sel) ≡ matches_s`, `closest(n, sel) ≡ closest` (n and its ancestors,
+  stopping at the document or a non-element), `by_tag(root, t) ≡ by_tag` (`*` is every element,
+  names compared in lower case), `by_class(root, names) ≡ by_class` (elements with all the
+  white-space-separated names; none for an empty list), all in `specs/Ops.antt`.
+- (Wave 35, `src/api.rt`, `specs/Api.antt`) `next_sib`, `prev_sib`, `next_el`, `prev_el`,
+  `last_kid`, `first_el`, `last_el`, `parent_el`, `contains`, `node_type`, `remove(n)`,
+  `replace_child(p, new, old)`, `clone_node(n, deep)`, `snapshot()` (a copy of the whole Dom),
+  and on bytes `kebab`, `ds_name` (`dataset` names), `trim`, `st_get`/`st_put` (the style
+  attribute's declarations), each `≡` the spec of the same name. `ins_any(p, c, r)` (edit.rt)
+  inserts a fragment's children in its place.
 - `value` and `checked` are attributes. `value` is the `value` attribute. `checked` is whether
   the `checked` attribute is present.
 
@@ -50,12 +66,18 @@ does not apply to the node, gives `None`, `false` or the empty value and changes
 - `DomHost { dom, log, listeners, timers, ev, max_log, max_items }` implements `script::Host`.
   `DomHost::new(dom, max_log, max_items)` makes one.
 - `engine_for(limits, host) -> Option<Engine<DomHost>>` makes an engine with the globals
-  `document` and `window` bound. The host functions are `NAMES = [console.log, alert,
-  setTimeout, clearTimeout]`.
+  `document` and `window` bound, and (wave 35) runs a one-line prelude defining
+  `__dom_flags(o)`, which reads an `addEventListener` options object. The host functions are
+  `NAMES = [console.log, alert, setTimeout, clearTimeout, setInterval, clearInterval]`.
 - `dispatch(engine, node, type, errors) -> (prevented, exhausted)` runs the listeners for an
-  event at `node`, bubbling up to `window`. `dispatch_window` is the same for an event at
-  `window` only.
-- `run_timers(engine, max, errors) -> exhausted` runs the queued timers.
+  event at `node`: (wave 35) capture phase from `window` down to the parent, then the target's
+  capture listeners and its others, then bubbling up to `window`. `dispatch_window` is the same
+  for an event at `window` only.
+- (Wave 35) `Listener` has `opts` (the third argument) and `live`; `Timer` has `every`
+  (`setInterval`) and `period`; `Ev` has `current` and `immediate`.
+- `run_timers(engine, max, errors) -> exhausted` runs the queued timers. (Wave 35) A repeating
+  timer stays live after it runs, with its period (at least 1 ms) added to its `delay`; so nav's
+  "set time + delay" schedule repeats it unchanged.
 - (Wave 29) `run_timer(engine, b, errors) -> exhausted` runs timer `b` alone, if it is live (a
   browser picks which timer is due). A timer's `delay` is the bit pattern of the number given to
   `setTimeout` (a non-negative IEEE double, which orders as its bits do), 0 for anything else.
@@ -76,19 +98,34 @@ does not apply to the node, gives `None`, `false` or the empty value and changes
 What scripts can use, in ordinary syntax:
 
 - `document.getElementById`, `querySelector`, `querySelectorAll` (on `document` or on an
-  element), `createElement`, `createTextNode`.
-- `document.body`, `document.title` (get and set), and `window.document`.
-- On elements, to read: `tagName`, `nodeName`, `id`, `className`, `textContent`, `parentNode`,
-  `children`, `childNodes`, `firstChild`, `value`, `checked`, `classList`. To set: `id`,
-  `className`, `textContent`, `value`, `checked`.
-- Element methods: `getAttribute`, `setAttribute`, `removeAttribute`, `hasAttribute`,
-  `appendChild`, `insertBefore`, `removeChild`, `addEventListener(type, fn)`.
-- `classList.add`, `remove`, `contains`, `toggle`.
-- `window.addEventListener`.
+  element), `createElement`, `createTextNode`; (wave 35) `createDocumentFragment`,
+  `createComment`, `getElementsByTagName`, `getElementsByClassName` (arrays, not live).
+- `document.body`, `document.title` (get and set), and `window.document`; (wave 35)
+  `document.documentElement`, `document.head`.
+- On nodes, to read: `tagName`, `nodeName`, `id`, `className`, `textContent`, `parentNode`,
+  `children`, `childNodes`, `firstChild`, `value`, `checked`, `classList`; (wave 35)
+  `innerHTML`, `outerHTML`, `innerText`, `parentElement`, `lastChild`, `nextSibling`,
+  `previousSibling`, `firstElementChild`, `lastElementChild`, `nextElementSibling`,
+  `previousElementSibling`, `childElementCount`, `nodeType`, `data`, `nodeValue`, `dataset`,
+  `style`, and the reflected attributes `href`, `src`, `name`, `alt`, `placeholder`, `rel`
+  (strings) and `disabled`, `hidden`, `required`, `readOnly`, `multiple`, `selected` (booleans).
+  To set: `id`, `className`, `textContent`, `value`, `checked`; (wave 35) `innerHTML`,
+  `innerText`, `data`, `nodeValue`, the reflected attributes, `dataset.x`, `style.x`,
+  `style.cssText`.
+- Node methods: `getAttribute`, `setAttribute`, `removeAttribute`, `hasAttribute`,
+  `appendChild`, `insertBefore`, `removeChild`, `addEventListener(type, fn, opts)`; (wave 35)
+  `removeEventListener(type, fn)`, `matches`, `closest`, `insertAdjacentHTML`, `replaceChild`,
+  `remove`, `cloneNode(deep)`, `contains`, `append`, `prepend`, `before`, `after` (nodes or
+  strings, which become text nodes). A fragment inserted puts its children in its place.
+- `classList.add`, `remove`, `contains`, `toggle`; (wave 35) `style.getPropertyValue`,
+  `setProperty`, `removeProperty`.
+- `window.addEventListener`, (wave 35) `window.removeEventListener`.
 - The event object: `type`, `target`, `defaultPrevented`, `preventDefault()`,
-  `stopPropagation()`.
+  `stopPropagation()`; (wave 35) `currentTarget`, `stopImmediatePropagation()`.
 - `console.log(...)` adds a log line with the arguments joined by spaces. `alert(x)` adds
-  `alert: x`. `setTimeout(fn, ms)` queues a timer.
+  `alert: x`. `setTimeout(fn, ms)` queues a timer and (wave 35) returns its number;
+  `setInterval(fn, ms)` queues a repeating one; `clearTimeout(id)` and `clearInterval(id)` stop
+  it.
 
 ### Demo (`demo/`)
 
@@ -163,17 +200,35 @@ Where these rules differ from the HTML standard (and so from a browser):
 - A host error, such as `HierarchyRequestError` from `appendChild` when the move would make a
   cycle, reaches the script as an `Error` whose `message` is the name. It is not a DOMException.
 - `insertBefore(c, c)` throws (`specs.ins_ok` requires `r ≢ c`).
-- `setTimeout` returns 0 and `clearTimeout` does nothing.
+- (Wave 35) Timer numbers are positions in the timer list, from 1, shared by `setTimeout` and
+  `setInterval` (so `clearTimeout` stops an interval too, as in browsers). A repeating timer's
+  period is at least 1 ms (browsers clamp to 4 ms after nesting). `run_timers` runs at most
+  `max_timers_run` timers, so an interval never cleared stops there.
 - Timers run in order of their delay and then of creation, each at most once. A delay is not
   added to the time at which its timer was set, so a timer that a 100 ms timer queues with
   `10` runs before one queued at the start with `105`.
 - `setTimeout` without a delay, or with a non-number delay, uses 0. A negative or NaN delay
   sorts as 0.
-- Listeners added during a dispatch do not run in that dispatch. There is no capture phase.
-  `stopPropagation` stops the event after the current object's listeners.
-- `innerHTML` is not bound for scripts. It exists on `Dom` (`inner_html` and `set_inner_html`,
-  only tested). The host's `answer` must be a function on the abstract tree, and html's tokenizer
-  and the builder have no functional spec to put in it.
+- Listeners added during a dispatch do not run in that dispatch. `stopPropagation` stops the
+  event after the current object's listeners.
+- (Wave 35) An options object's `once` and `capture` are read when an event is dispatched, by the
+  global `__dom_flags` (a page could redefine it), not when the listener is added. Adding the
+  same function for the same type on the same object again is ignored whatever its `capture`,
+  and `removeEventListener` removes the first such listener whatever its `capture` (a browser
+  keeps capture and bubble registrations apart). `passive` and `signal` are ignored.
+- (Wave 35) HTML fragments (`innerHTML`, `outerHTML` reads, `insertAdjacentHTML`) are parsed by
+  dom's builder with the nesting rules above, not the standard's fragment parsing algorithm;
+  there is no context element (`innerHTML` of a `table` parses like anywhere else). Setting
+  `outerHTML` is not supported (ignored). `innerText` is `textContent` (no layout).
+- (Wave 35) `getElementsByTagName`/`ClassName` return arrays, not live collections. `dataset`
+  and `style` are host objects: `Object.keys`, `in` and enumeration do not see their
+  properties. `style` reads and writes the `style` attribute as declarations `name: value`
+  (`specs.st_decls`): no CSS parsing of values, no shorthand expansion, written back as
+  `a: b; c: d` (a browser writes a trailing `;`). `href` and `src` return the attribute as
+  written, not the resolved URL. `nodeName` of a text node is empty, not `#text`.
+- (Wave 35) `cloneNode` copies attributes and data, not listeners (as in browsers); a clone of
+  the document is a fragment. `append`/`prepend`/`before`/`after` with a string make a text node;
+  `after` takes the next sibling when called as its reference, so passing that sibling throws.
 - The byte budget charges every new value. Replacing an attribute adds the size of the new data,
   and nothing is given back.
 
@@ -233,6 +288,24 @@ Each operation has an `ensures` equal to a function on the abstract tree in `spe
   `remove_s`;
 - `clear ≡ clear_d`, and `set_text_content ≡ set_text_s` (`specs/Host.antt`);
 - `body ≡ body_of` and `title ≡ title_of`.
+- (Wave 35, selectors) `matches ≡ matches_s` (`any_match` of `css::matches` on the node's
+  `path`), `closest ≡ closest` (fuel walk `closest_go`; lemma `closest-step` in
+  proofs/Ops.antt), `by_tag ≡ by_tag`, `by_class ≡ by_class`; loop invariants
+  `query-impl-Dom-2-closest`, `-by_tag`, `-has_all`, `-by_class`. `querySelectorAll` was already
+  `qsa`. So each result is the document-order list of the nodes below root for which
+  `css::matches` holds (or the tag / class test), as the brief asks.
+- (Wave 35, builder) `build ≡ build_s` and `parse ≡ parse_s` (`specs/Build.antt`): every builder
+  step (`b_start`, `b_end`, `b_text`, `b_comment`, `b_strip`, `b_relink`, `reopen`, ...) has
+  its function, with lemmas `strip-step`, `lot-step`, `find-step` (proofs/Build.antt) and the
+  loop invariants `build-impl-Builder-strip`, `-end_close`, `-find_open`, `-link_on_top`,
+  `-shown`, `build-build`. The names in `src/names.rt` got `ensures` equal to html's specs.
+- (Wave 35, HTML) `set_inner_html ≡ set_inner_s`, `inner_full ≡ inner_s`,
+  `outer_full ≡ outer_s`, `insert_adjacent_html ≡ adj_s`, `graft ≡ graft_s` (invariant
+  `edit-impl-Dom-2-graft`), `ins_any` (a fragment's children moved, else `insert_s`).
+- (Wave 35, tree API) every function of `src/api.rt` `≡` its namesake in `specs/Api.antt`
+  (`next_sib`, `prev_sib`, `next_el`, `prev_el`, `last_kid`, `first_el`, `last_el`,
+  `parent_el`, `contains_s`, `type_of`, `rm_s`, `repl_s`, `clone_s`, `kebab`, `ds_name`,
+  `trim`, `st_get`, `st_put`), and `snapshot` returns the Dom itself (`result ≡ self.now`).
 
 ### The binding
 
@@ -248,6 +321,14 @@ That answer is written with the abstract operations above:
 - `alert`;
 - `setTimeout`: `add_timer`;
 - `addEventListener`: `listen`.
+- (Wave 35) property reads `node_get2` (HTML, siblings, `nodeType`, `data`, `dataset`/`style`
+  objects, `refl_get`) and `get_rel2` (`dataset.x`, `style.x`); writes `node_set2`
+  (`set_inner_s`, `set_text_s`, `refl_set`) and `set_rel3`; methods `node_method2`/`3`
+  (`matches_s`, `closest`, `by_tag`, `by_class`, `adj_s`, `repl_s`, `clone_s`, `rm_s`,
+  `put_all` for `append`/`prepend`/`before`/`after`) and `method_rel2` (`style` methods);
+  `setInterval`: `add_timer` with `every`; `clearTimeout`/`clearInterval`: `clear_timer`;
+  `removeEventListener`: `unlisten`; `listen` now skips duplicates (`l_any`);
+  `currentTarget` and `stopImmediatePropagation` in `ev_get`/`ev_method`.
 
 So the effect of each DOM call a script makes is proved, both on the tree and on the log,
 listener and timer lists. Combined with script's own `Agrees` theorems (still all proved), a
@@ -303,7 +384,8 @@ old definition. Every `Agrees` theorem is still proved, unchanged in statement.
 
 ### Mutation checks
 
-Each check broke the code, confirmed that the proof check fails, and restored the code:
+Each check broke the code, confirmed that the proof check fails, and restored the code (wave 35's
+with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the build):
 
 | Check | Change | Result |
 | --- | --- | --- |
@@ -320,6 +402,16 @@ Each check broke the code, confirmed that the proof check fails, and restored th
 | M11 (wave 29) | `put_end` writes `<t>` without the `/` | `ser-put_end` fails (`end_tag`) |
 | M12 (wave 29) | `load_page` adds a step before `DOMContentLoaded` | `page-load_page` `budget` fails |
 | M13 (wave 29) | `run_timer` adds a step before the call | `page-run_timer` `spent` fails |
+| M14 (wave 35) | `closest` starts at the parent | `query-impl-Dom-2-closest` fails |
+| M15 (wave 35) | `has_all` (class test) negated | `query-impl-Dom-2-has_all` fails |
+| M16 (wave 35) | builder `strip_one` forgets the link to reopen | `build-impl-Builder-strip_one` fails |
+| M17 (wave 35) | `graft_one` attaches under the node's own copy, not its parent's | `edit-impl-Dom-2-graft_one` fails |
+| M18 (wave 35) | style declarations joined with `,` | `api-join_decls` fails |
+| M19 (wave 35) | `clearTimeout` stops every timer | `host-impl-DomHost-clear_timer` fails |
+| M20 (wave 35) | `removeEventListener` removes every match | `host-impl-DomHost-unlisten` fails |
+| M21 (wave 35) | a fragment inserted as itself | `edit-impl-Dom-2-ins_any` fails |
+| M22 (wave 35) | `replaceChild` skips its NotFoundError check | `api-impl-Dom-replace_child` fails |
+| M23 (wave 35) | `innerHTML` read gives `outer_full` | `host-impl-DomHost-node_get2` fails |
 
 ## Only tested
 
@@ -330,7 +422,7 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   structural checks. `nesting_rules` and `builds_a_tree` cover the rules above.
 - **Same page**: `html::page(serialize(build(tokenize(p)))) == html::page(p)`. The test is
   `page_unchanged_corpus`, comparing `doc::print` text. There are 0 differences on the 12 pages.
-- **Scripts against node**: `script_corpus_matches_node` checks 16 script pages in
+- **Scripts against node**: `script_corpus_matches_node` checks 20 script pages in
   `corpus/script/` (text, attributes, classList, create/insert/remove, selectors, events with
   bubbling, preventDefault and stopPropagation, timer order, DOMContentLoaded and load, errors and
   external scripts, the tree rules, forms, children, a counter, a todo list, alert). Each page,
@@ -340,7 +432,19 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
 - **Hand cases**: `page_scripts`, `page_events_and_errors` and `page_budgets` (an endless loop
   runs out of steps and stops later scripts; the node budget holds; external scripts are listed),
   plus `queries`, `edits`, `edit_budgets` and `budgets_hold`.
-- **innerHTML**: `inner_html` and `set_inner_html`.
+- **innerHTML**: `inner_html` and `set_inner_html`; (wave 35) `edits` checks `inner_full`,
+  `outer_full`, `insert_adjacent_html` and fragment insertion; `tree_api` checks siblings,
+  `contains`, `cloneNode`, `replaceChild`, `remove`, the style declarations and `ds_name`.
+- (Wave 35) **Corpus pages 17-20** (`17-select`, `18-html`, `19-tree`, `20-events`) cover every
+  item of the wave against `gen/refdom.js` (now 20 pages, 0 differences): selectors; innerHTML
+  get/set, outerHTML, insertAdjacentHTML at the four positions, innerText; the tree and
+  attribute API, dataset, style, reflection, fragments, cloneNode, replaceChild; capture and
+  bubble order, once, removeEventListener, duplicates ignored, stopImmediatePropagation,
+  currentTarget, DOMContentLoaded and load after the scripts, setInterval with clearInterval,
+  clearTimeout, timer numbers. refdom parses HTML fragments with the demo's builder
+  (`DOMDEMO`, default `build/domdemo`), since that is dom's documented behaviour.
+- (Wave 35) **The order of listeners and timers** (capture phase, once, stopImmediatePropagation,
+  intervals re-armed) is only tested: `dispatch` and the timer runs have no functional spec.
 - (Wave 29) **Full serialization, same page**: `page_full_corpus`: `html::page(serialize_full(..))`
   equals `html::page(p)` on 9 of html's 12 model pages; on `blocks`, `inline` and `soup` the
   bold/italic marks close at other places (misnested inline elements are closed where the
@@ -370,7 +474,17 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
 - **`clicks_of`** is only tested. (Wave 29) `scripts_of` is html's `page_scripts` (proved equal to
   html's `specs.scripts`), so it agrees with html's tokenizer by construction; that the text a
   script element holds in the tree is that same text is tested (`script_text_in_tree`).
-- **`set_inner_html` and `inner_html`** have no specs.
+- **`inner_html`** (implied end tags omitted) has no spec. (Wave 35) `set_inner_html` has one
+  (`set_inner_s`), but **the round-trip theorem the brief asks for is not proved**: that after
+  `innerHTML = s`, reading `innerHTML` gives `ser_full`'s serialization of the parse of `s`, and
+  that the rest of the tree is unchanged. Both are stated by the specs (`set_inner_s` is
+  `graft_s` of `frag_of` after `clear_d`; `inner_s` is the `sf_go` walk), but the proof needs an
+  isomorphism lemma between the grafted copy and the fragment's tree (node numbers differ) and
+  that `sf_go`'s fuel suffices, neither of which exists. It is tested on corpus page 18 and in
+  `edits`.
+- (Wave 35) `outerHTML` set, `innerText` with layout, live collections, `passive`/`signal`
+  listener options, `MutationObserver`, `event.eventPhase`, `requestAnimationFrame`: not
+  done.
 - (Wave 29) **`serialize` (implied end tags omitted)** has no spec; the browser uses
   `serialize_full`, which has one. That `ser_full`'s fuel suffices for every tree is not proved
   (if it ran out, the walk would stop early: the spec states the code's output exactly either
