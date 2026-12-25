@@ -11,3 +11,6 @@ console.log([5, 3].concat([1]).sort((a, b) => a - b).reverse().join());
 console.log("abcabc".lastIndexOf("c", -5), "abcabc".lastIndexOf("abc", 100), "x".repeat(2.7), "ab".at(-3), "  \t x \n".trim().length);
 const arr = [4, 2]; arr.sort().push(1); console.log(arr.join());
 console.log([0, 1].flat().length, JSON.stringify([[], [[]]].flat()), [1, [2]].flatMap(v => v).join());
+console.log(Math.PI, Math.E, Math.LN2, Math.LN10, Math.LOG2E, Math.LOG10E, Math.SQRT2, Math.SQRT1_2);
+console.log(Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER, Number.EPSILON, Number.MAX_VALUE, Number.MIN_VALUE, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY);
+console.log(Object.keys({b: 1, a: 2}).join(), Object.keys([7, 8]).join(), Object.keys("hi").join(), Object.keys(5).length);

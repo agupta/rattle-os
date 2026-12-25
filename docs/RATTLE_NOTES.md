@@ -1758,3 +1758,31 @@ From `image` on the display:
 - **Several mutation checks in one build**: put each mutation in a different function and
   check that every one of them is named in its own `error:` line; that is one build, not one per
   mutant.
+
+## scriptlib (wave 34)
+
+- **A loop needs a record even when the error is only a goal dump**: "`f` has goals that
+  proofs/ doesn't answer" listing trivial `spent` goals means the tactic never ran, because
+  `f`'s `-given` record is missing; write `record { }` first and the next error lists the
+  exact field names (`loop-k`, `loop-k-then-a-eq116`, …).
+- **`for` over a local `Vec` needs a measure, over a slice parameter it does not**:
+  `for &x in v.as_slice()` asked for `loop-x-measure` (and `λ now. 0` is not smaller); turn it
+  into an index `while` or move it into a helper taking `&[T]`.
+- **Invariants say `now.b.now` for reference parameters, measures say `now.b`**; a parameter
+  named `args` appears as `now.args-2` (the record already has `args`).
+- **Writing `st.steps` directly before a loop broke the `St` invariant goal**: charge through a
+  small helper with `ensures spent` (`spend`, `take_steps`) instead.
+- **`float::to_i64` is `None` for a non-integer**: take `floor` first when a digit is wanted
+  (`toString(radix)` printed wrong digits until then).
+- **Spec restatements with `cond (…) None`**: leaving new behaviour UNSPECIFIED in an existing
+  spec (`string_call`, `array_call`, `native_method`, the member read via `got`) keeps every
+  old clause proved; the hand proofs of the touched `ev_expr` clauses only needed the new
+  helper's `sem` rewritten by the old helper's equation (`rw known.key_get-r.ensures.sem at
+  known.read_got.ensures.sem`) and `rw known.d.is` on each piece before `agrees-then`.
+- **Hidden names print**: names with U+E000 lex back as identifiers, so desugared programs
+  print and re-parse; hidden `var`s a desugaring adds to a function's list must be printed as
+  declarations (once: skip those a `var` statement already declares) or the reprinted program
+  hits a ReferenceError.
+- **A temporary debug switch in the demo** (print the parsed program when the input starts
+  with `//P`) located printer round-trip failures in minutes; the corpus test only says
+  "panicked". Restore the demo afterwards.
