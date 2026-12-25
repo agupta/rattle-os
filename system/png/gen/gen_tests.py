@@ -64,6 +64,27 @@ for d in (1, 2, 4):
     add('D%d_T3' % d, 11, 6, 3, il, filters=(4, 2), depth=d, plte=pl, trns=bytes([0, 128]))
     add('D%d_T0_TRNS' % d, 9, 3, 0, gl[:27], depth=d, trns=struct.pack('>H', gl[4]))
 add('T0_STORED', 30, 3, 0, smooth(30, 3, 1, 10), level=0)
+# Adam7 (8.2): every colour type, depths 1 to 16, tRNS, sizes with empty passes (below 5 × 5) and
+# sizes that are not multiples of 8
+for ct in (0, 2, 3, 4, 6):
+    for (w, h) in ((1, 1), (3, 2), (5, 7), (13, 11), (17, 9)):
+        if ct == 3:
+            add('I%d_%dX%d' % (ct, w, h), w, h, 3, [rnd.randrange(20) for _ in range(w * h)], filters=(0, 1, 2, 3, 4),
+                plte=pal, interlace=1)
+        else:
+            add('I%d_%dX%d' % (ct, w, h), w, h, ct, smooth(w, h, CHANNELS[ct], 60 + ct * 7 + w), filters=(4, 1, 0, 2, 3),
+                interlace=1)
+for d in (1, 2, 4):
+    add('I_D%d_T0' % d, 11, 10, 0, [rnd.randrange(1 << d) for _ in range(110)], filters=(1, 4), depth=d, interlace=1)
+    add('I_D%d_T3' % d, 10, 9, 3, [rnd.randrange(1 << d) for _ in range(90)], filters=(2, 3), depth=d,
+        plte=bytes(rnd.randrange(256) for _ in range(3 << d)), trns=bytes([7, 200]), interlace=1)
+add('I_D16_T6', 9, 9, 6, [(v * 257 + 5) % 65536 for v in smooth(9, 9, 4, 70)], filters=(0, 1, 2, 3, 4), depth=16, interlace=1)
+add('I_D16_T2', 6, 7, 2, [(v * 251) % 65536 for v in smooth(6, 7, 3, 71)], filters=(4,), depth=16, interlace=1)
+gi = smooth(12, 12, 1, 72)
+add('I_T0_TRNS', 12, 12, 0, gi, filters=(2,), trns=struct.pack('>H', gi[30]), interlace=1)
+add('I_T3_TRNS', 9, 8, 3, [rnd.randrange(20) for _ in range(72)], filters=(4,), plte=pal,
+    trns=bytes(rnd.randrange(256) for _ in range(12)), interlace=1)
+add('I_T6_SPLIT', 33, 20, 6, smooth(33, 20, 4, 73), filters=(4, 2, 1), idat_parts=4, level=9, interlace=1)
 
 good = make(4, 4, 2, smooth(4, 4, 3, 11), filters=(1,))
 bad = []
@@ -82,7 +103,8 @@ b = bytearray(good); b[-6] ^= 1; bad.append(('IEND type', bytes(b)))
 bad.append(('no IEND', good[:-12]))
 bad.append(('cut', good[:40]))
 for name, off, v in [('depth 4 in RGB', 24, 4), ('depth 3', 24, 3), ('colour type 5', 25, 5), ('compression', 26, 1),
-                     ('filter method', 27, 1), ('interlace', 28, 1), ('width 0', 16 + 3, 0)]:
+                     ('filter method', 27, 1), ('interlace 2', 28, 2), ('width 0', 16 + 3, 0),
+                     ('interlace 1, data not interlaced', 28, 1)]:
     b = bytearray(good); b[off] = v; bad.append((name, bytes(fix_crc(b, 8))))
 b = bytearray(good); b[16:20] = struct.pack('>I', 16385); bad.append(('width 16385', bytes(fix_crc(b, 8))))
 bad.append(('no IDAT', SIG + chunk(b'IHDR', good[16:29]) + chunk(b'IEND', b'')))
@@ -105,6 +127,23 @@ n1 = struct.unpack('>I', p[i1:i1 + 4])[0]
 split = p[:i1 + 12 + n1] + chunk(b'tEXt', b'a\0b') + p[i1 + 12 + n1:]
 bad.append(('IDAT split by tEXt', split))
 q = bytearray(good); i = q.index(b'IDAT') - 4; q[i + 9] ^= 1; bad.append(('IDAT CRC', bytes(q)))
+# interlaced files with the wrong amount of data: a pass short, a byte too many, an empty pass
+# given its filter byte; a bad filter type in the last pass; a palette index out of range in pass 7
+ii = smooth(6, 5, 3, 74)
+from pngmake import adam7_data, raw_data, ADAM7
+ihdr_i = struct.pack('>IIBBBBB', 6, 5, 8, 2, 0, 0, 1)
+araw = adam7_data(6, 5, 2, ii, (1,))
+def iwrap(raw, ihdr=ihdr_i):
+    return SIG + chunk(b'IHDR', ihdr) + chunk(b'IDAT', zlib.compress(raw)) + chunk(b'IEND', b'')
+bad.append(('interlaced, short', iwrap(araw[:-1])))
+bad.append(('interlaced, long', iwrap(araw + b'\0')))
+ihdr_s = struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 1)
+bad.append(('interlaced 1x1, empty pass with a filter byte', iwrap(bytes([0, 1, 2, 3, 0]), ihdr_s)))
+b = bytearray(araw); b[len(b) - (1 + 6 * 3) * 2] = 5; bad.append(('interlaced, bad filter in pass 7', iwrap(bytes(b))))
+ihdr_p = struct.pack('>IIBBBBB', 4, 4, 8, 3, 0, 0, 1)
+pr = adam7_data(4, 4, 3, [0] * 15 + [3], (0,))
+bad.append(('interlaced, index past palette', SIG + chunk(b'IHDR', ihdr_p) + chunk(b'PLTE', bytes(9))
+            + chunk(b'IDAT', zlib.compress(pr)) + chunk(b'IEND', b'')))
 
 out = []
 w = out.append

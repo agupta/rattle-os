@@ -1,0 +1,346 @@
+//! Adam7-interlaced PNG files (8.2), proved equal to `specs.interlaced`.
+
+use crate::{Image, Px, Walk};
+use crate::decode::{at, be32, channels, chunks, header_il, pixels, unfilter};
+
+/// A product of numbers up to 2^28 and 2^16.
+fn mul(a: usize, c: usize) -> usize
+    requires { a ≤ 268435456 } requires { c ≤ 65536 }
+    ensures value { result ≡ a * c }
+    ensures small { result ≤ 17592186044416 }
+{
+    a * c
+}
+
+fn div(a: usize, c: usize) -> usize
+    requires { 1 ≤ c }
+    ensures value { result ≡ a / c }
+    ensures small { result ≤ a }
+{
+    a / c
+}
+
+/// x0 of pass p (`specs.adam_x0`).
+fn adam_x0(p: usize) -> usize
+    ensures value { result ≡ specs.adam_x0 p }
+    ensures small { result ≤ 4 }
+{
+    if p == 1 {
+        4
+    } else if p == 3 {
+        2
+    } else if p == 5 {
+        1
+    } else {
+        0
+    }
+}
+
+/// y0 of pass p (`specs.adam_y0`).
+fn adam_y0(p: usize) -> usize
+    ensures value { result ≡ specs.adam_y0 p }
+    ensures small { result ≤ 4 }
+{
+    if p == 2 {
+        4
+    } else if p == 4 {
+        2
+    } else if p == 6 {
+        1
+    } else {
+        0
+    }
+}
+
+/// dx of pass p (`specs.adam_dx`).
+fn adam_dx(p: usize) -> usize
+    ensures value { result ≡ specs.adam_dx p }
+    ensures pos { 1 ≤ result }
+{
+    if p <= 1 {
+        8
+    } else if p <= 3 {
+        4
+    } else if p <= 5 {
+        2
+    } else {
+        1
+    }
+}
+
+/// dy of pass p (`specs.adam_dy`).
+fn adam_dy(p: usize) -> usize
+    ensures value { result ≡ specs.adam_dy p }
+    ensures pos { 1 ≤ result }
+{
+    if p <= 2 {
+        8
+    } else if p <= 4 {
+        4
+    } else {
+        2
+    }
+}
+
+/// The pass of the pixel at column x, row y (`specs.pass_of`).
+fn pass_of(x: usize, y: usize) -> usize
+    ensures value { result ≡ specs.pass_of x y }
+    ensures small { result < 7 }
+{
+    if y % 2 == 1 {
+        6
+    } else if x % 2 == 1 {
+        5
+    } else if y % 4 == 2 {
+        4
+    } else if x % 4 == 2 {
+        3
+    } else if y % 8 == 4 {
+        2
+    } else if x % 8 == 4 {
+        1
+    } else {
+        0
+    }
+}
+
+/// The columns of pass p (`specs.pass_w`).
+fn pass_w(w: usize, p: usize) -> usize
+    requires { w ≤ 16384 }
+    ensures value { result ≡ specs.pass_w w p }
+    ensures small { result ≤ w }
+{
+    if p == 0 {
+        (w + 7) / 8
+    } else if p == 1 {
+        (w + 3) / 8
+    } else if p == 2 {
+        (w + 3) / 4
+    } else if p == 3 {
+        (w + 1) / 4
+    } else if p == 4 {
+        (w + 1) / 2
+    } else if p == 5 {
+        w / 2
+    } else {
+        w
+    }
+}
+
+/// The rows of pass p (`specs.pass_h`).
+fn pass_h(h: usize, p: usize) -> usize
+    requires { h ≤ 16384 } requires { p < 7 }
+    ensures value { result ≡ specs.pass_h h p }
+    ensures small { result ≤ h }
+{
+    if p == 0 {
+        (h + 7) / 8
+    } else if p == 1 {
+        (h + 7) / 8
+    } else if p == 2 {
+        (h + 3) / 8
+    } else if p == 3 {
+        (h + 3) / 4
+    } else if p == 4 {
+        (h + 1) / 4
+    } else if p == 5 {
+        (h + 1) / 2
+    } else {
+        h / 2
+    }
+}
+
+/// The bytes of a row of w pixels (`specs.row_bytes`).
+fn row_bytes(w: usize, ct: usize, d: usize) -> usize
+    requires { w ≤ 16384 } requires { d ≤ 16 }
+    ensures value { result ≡ specs.row_bytes w ct d }
+    ensures small { result ≤ 131072 }
+{
+    let c = channels(ct);
+    (mul(w, c) * d + 7) / 8
+}
+
+/// The bytes of pass p (`specs.pass_len`).
+fn pass_len(ct: usize, d: usize, w: usize, h: usize, p: usize) -> usize
+    requires { w ≤ 16384 } requires { h ≤ 16384 } requires { d ≤ 16 } requires { p < 7 }
+    ensures value { result ≡ specs.pass_len ct d w h p }
+    ensures small { result ≤ 4294967296 }
+{
+    let pw = pass_w(w, p);
+    let ph = pass_h(h, p);
+    if mul(pw, ph) == 0 {
+        return 0;
+    }
+    mul(row_bytes(pw, ct, d) + 1, ph)
+}
+
+/// Where pass p starts in the decompressed data (`specs.pass_off`).
+fn pass_off(ct: usize, d: usize, w: usize, h: usize, p: usize) -> usize
+    requires { w ≤ 16384 } requires { h ≤ 16384 } requires { d ≤ 16 } requires { p ≤ 7 }
+    ensures value { result ≡ specs.pass_off ct d w h p }
+    ensures small { result ≤ 34359738368 }
+{
+    let mut acc: usize = 0;
+    let mut q: usize = 0;
+    while q < p {
+        acc += pass_len(ct, d, w, h, q);
+        q += 1;
+    }
+    acc
+}
+
+/// Where pass p's pixels start among all the passes' pixels (`specs.pass_first`).
+fn pass_first(w: usize, h: usize, p: usize) -> usize
+    requires { w ≤ 16384 } requires { h ≤ 16384 } requires { p ≤ 7 }
+    ensures value { result ≡ specs.pass_first w h p }
+    ensures small { result ≤ 1879048192 }
+{
+    let mut acc: usize = 0;
+    let mut q: usize = 0;
+    while q < p {
+        acc += mul(pass_w(w, q), pass_h(h, q));
+        q += 1;
+    }
+    acc
+}
+
+/// The bytes of a pixel, at least 1 (`specs.pixel_bytes`).
+fn pixel_bytes(ct: usize, d: usize) -> usize
+    requires { 1 ≤ specs.channels ct } requires { d ≤ 16 }
+    ensures value { result ≡ specs.pixel_bytes ct d }
+    ensures pos { 1 ≤ result }
+{
+    if d >= 8 {
+        channels(ct) * d / 8
+    } else {
+        1
+    }
+}
+
+/// One pass (`specs.pass_step`).
+fn pass_step(ct: usize, d: usize, bpp: usize, w: usize, h: usize, k: &Walk, raw: &[u8], s: Px) -> Option<(bool, Px)>
+    requires { w ≤ 16384 } requires { h ≤ 16384 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    requires { bpp ≡ specs.pixel_bytes ct d } requires { 1 ≤ bpp }
+    requires { s.i ≤ 7 }
+    requires { length raw.now ≡ specs.pass_off ct d w h 7 }
+    ensures value { result ≡ specs.pass_step ct d w h k.now raw.now s }
+    ensures kept { (r : _) → result ≡ Some r → r.1.i ≤ 7 }
+{
+    if s.i == 7 {
+        return Some((true, s));
+    }
+    let pw = pass_w(w, s.i);
+    let ph = pass_h(h, s.i);
+    let n = mul(pw, ph);
+    if n == 0 {
+        let Px { i, out } = s;
+        return Some((false, Px { i: i + 1, out }));
+    }
+    let rb = row_bytes(pw, ct, d);
+    let off = pass_off(ct, d, w, h, s.i);
+    let len = pass_len(ct, d, w, h, s.i);
+    let r = match unfilter(bpp, rb, ph, &raw[off..off + len]) {
+        None => return None,
+        Some(r) => r,
+    };
+    let q = match pixels(ct, d, pw, rb, k, &r.out, n) {
+        None => return None,
+        Some(q) => q,
+    };
+    let Px { i, mut out } = s;
+    out.extend_from_copies(&q.out);
+    Some((false, Px { i: i + 1, out }))
+}
+
+/// The seven passes (`specs.passes`).
+fn passes(ct: usize, d: usize, bpp: usize, w: usize, h: usize, k: &Walk, raw: &[u8]) -> Option<Px>
+    requires { w ≤ 16384 } requires { h ≤ 16384 }
+    requires { (d ≡ 1) ⊎ (d ≡ 2) ⊎ (d ≡ 4) ⊎ (d ≡ 8) ⊎ (d ≡ 16) }
+    requires { bpp ≡ specs.pixel_bytes ct d } requires { 1 ≤ bpp }
+    requires { length raw.now ≡ specs.pass_off ct d w h 7 }
+    ensures { result ≡ specs.passes ct d w h k.now raw.now }
+{
+    let mut f: usize = 8;
+    let mut cur = Px { i: 0, out: Vec::new() };
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match pass_step(ct, d, bpp, w, h, k, raw, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// Pixel i of the image, from its pass (`specs.place`).
+fn place_at(w: usize, h: usize, all: &[u32], i: usize) -> u32
+    requires { 1 ≤ w } requires { w ≤ 16384 } requires { h ≤ 16384 } requires { i < 268435456 }
+    ensures { result ≡ specs.place w h all.now i }
+{
+    let x = i % w;
+    let y = div(i, w);
+    let p = pass_of(x, y);
+    let j = pass_first(w, h, p) + mul(div(y - adam_y0(p), adam_dy(p)), pass_w(w, p)) + div(x - adam_x0(p), adam_dx(p));
+    if j < all.len() { all[j] } else { 0 }
+}
+
+/// The image's pixels from the passes' (`specs.place_upto`).
+fn place(w: usize, h: usize, all: &[u32]) -> Vec<u32>
+    requires { 1 ≤ w } requires { w ≤ 16384 } requires { h ≤ 16384 }
+    ensures value { result ≡ specs.place_upto w h all.now (w * h) }
+    ensures long { length result ≡ w * h }
+{
+    let n = mul(w, h);
+    let mut out: Vec<u32> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(place_at(w, h, all, i));
+        i += 1;
+    }
+    out
+}
+
+/// The image of an Adam7-interlaced PNG file `b` (interlace method 1), on the same terms as
+/// `decode_plain` (`specs.interlaced`).
+pub fn decode_adam7(b: &[u8], lim: usize) -> Option<Image>
+    ensures value { result ≡ specs.interlaced lim b.now }
+    ensures sized {
+        (img : _) → result ≡ Some img
+          → (1 ≤ img.width) × (img.width ≤ 16384) × (1 ≤ img.height) × (img.height ≤ 16384)
+            × (img.width * img.height ≤ lim) × (length img.pixels ≡ img.width * img.height)
+    }
+{
+    if !header_il(lim, b, 1) {
+        return None;
+    }
+    let ct = at(b, 25);
+    let w = be32(b, 16);
+    let h = be32(b, 20);
+    let k = match chunks(ct, b) {
+        None => return None,
+        Some(k) => k,
+    };
+    let d = at(b, 24);
+    let total = pass_off(ct, d, w, h, 7);
+    let raw = match flate::zlib(&k.idat, total) {
+        None => return None,
+        Some(raw) => raw,
+    };
+    if raw.len() != total {
+        return None;
+    }
+    let bpp = pixel_bytes(ct, d);
+    let s = match passes(ct, d, bpp, w, h, &k, &raw) {
+        None => return None,
+        Some(s) => s,
+    };
+    let px = place(w, h, &s.out);
+    Some(Image { width: w, height: h, pixels: px })
+}
