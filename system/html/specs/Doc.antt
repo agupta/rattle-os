@@ -301,8 +301,14 @@ abbrev pub attr_text : ℕ → List ℕ
 attr_text a = cmd (cond (eqb (a % 4) 1) 114 (cond (eqb (a % 4) 2) 99 108)) []
     ++ (cmd 105 (dec3 (min (a / 4 % 1024) 999)) ++ cmd 66 (slot_hex (a / 4096 % 33554432)))
 
+-- (Wave 31) The join item, just below the paint marks (no block mark comes near it: a block
+-- mark's value is below 2^37), is written `\{+}`: a doc command that changes nothing, which doc's
+-- layout reads as a join (doc's `joined_to`).
+abbrev pub jitem : ℕ
+jitem = 72057594037927935
+
 abbrev pub rnd_big : ℕ → List ℕ
-rnd_big x = cond (leb paint_base x) (paint_text (x - paint_base)) (attr_text (x - 1024))
+rnd_big x = cond (eqb x jitem) (cmd 43 []) (cond (leb paint_base x) (paint_text (x - paint_base)) (attr_text (x - 1024)))
 
 abbrev pub rnd : ℕ → List ℕ
 rnd x =
@@ -362,6 +368,29 @@ block_of k ls =
 abbrev pub text_block : ℕ → List (List (List ℕ)) → List Block
 text_block k ls = cond (eqb (length ls) 0) [] [ block_of k ls ]
 
+-- ---- (Wave 31) Controls in the line of text
+--
+-- A block of text cut by a control that has a Field block ends with the join `\{+}` (after a
+-- space), and the text after it in the same block starts with it (then a space): doc lays the
+-- text, the control and the text after it out in one flow. Two controls with no text between
+-- them have a paragraph of the join alone between them. `jp`: the block follows a control; `jn`:
+-- a control follows it.
+abbrev pub jt : Bool → Bool → List ℕ → List ℕ
+jt jp jn u = cond jp [ jitem, 32 ] [] ++ cond jn (u ++ [ 32, jitem ]) u
+
+abbrev pub jlines : Bool → Bool → List (List ℕ) → List (List ℕ)
+jlines jp jn ls = cond jp [ render [ jitem ] ] [] ++ cond jn (ls ++ [ render [ jitem ] ]) ls
+
+abbrev pub jblock_of : Bool → Bool → ℕ → List (List (List ℕ)) → Block
+jblock_of jp jn k ls =
+    cond (eqb k 1) (Heading (render (jt jp jn (unwords (concat ls)))))
+    (cond (eqb k 2) (Subheading (render (jt jp jn (unwords (concat ls)))))
+    (cond (eqb k 3) (Item (render (jt jp jn (unwords (concat ls)))))
+    (Para (jlines jp jn (plain_lines ls)))))
+
+abbrev pub jtext_block : Bool → Bool → ℕ → List (List (List ℕ)) → List Block
+jtext_block jp jn k ls = cond (eqb (length ls) 0) (cond (jp && jn) [ Para [ render [ jitem ] ] ] []) [ jblock_of jp jn k ls ]
+
 abbrev pub add_line : List (List (List ℕ)) → List (List ℕ) → List (List (List ℕ))
 add_line ls ws = cond (eqb (length ws) 0) ls (ls ++ [ ws ])
 
@@ -393,7 +422,7 @@ bstart base = record {
   blocks = []; links = []; lines = []; words = []; word = []; kind = 0; pre = false; prebuf = [];
   head = false; title = false; in_a = false; target = []; label = []; base = base;
   wb = false; wi = false; wc = false; hb = false; hi = false; hc = false; sp = false; pc = false; any = false;
-  wp = 0; hp = 0; wa = 0; ha = 0;
+  wp = 0; hp = 0; wa = 0; ha = 0; jp = false; jn = false;
 }
 
 -- The mark m if a style asked for (w) is not the one the marks have on (h).
@@ -437,7 +466,7 @@ put_text s r = cond (eqb (length r.1) 0) (record (emitted s) { words = r.0.0; wo
 
 -- The current block, if it has any text, then the waiting links, become blocks.
 abbrev pub made : Builder → List Block
-made s = cond s.pre (pre_block s.prebuf) (text_block s.kind (add_line s.lines (cut (s.words, s.word)).0))
+made s = cond s.pre (pre_block s.prebuf) (jtext_block s.jp s.jn s.kind (add_line s.lines (cut (s.words, s.word)).0))
 
 -- (Styles end at the end of their block: an unclosed tag styles no other block. doc ends a link's
 -- span at the end of its block too; a link still open has its span opened again in the next
@@ -446,7 +475,7 @@ abbrev pub flush : Builder → Builder
 flush s = record s {
   blocks = s.blocks ++ (made s ++ s.links); links = []; lines = []; words = []; word = []; pre = false; prebuf = [];
   label = cond s.in_a (s.label ++ [ 32 ]) s.label; wb = false; wi = false; wc = false; hb = false; hi = false; hc = false;
-  sp = false; pc = false; wp = 0; hp = 0; wa = 0; ha = 0;
+  sp = false; pc = false; wp = 0; hp = 0; wa = 0; ha = 0; jp = false; jn = false;
 }
 
 -- <br>: a line feed in `pre`, else a new line of the block.
@@ -454,7 +483,8 @@ abbrev pub line_break : Builder → Builder
 line_break s =
     cond s.pre (record s { prebuf = s.prebuf ++ [ 10 ]; label = cond s.in_a (s.label ++ [ 32 ]) s.label })
         (record s { lines = add_line s.lines (cut (s.words, s.word)).0; words = []; word = [];
-                    label = cond s.in_a (s.label ++ [ 32 ]) s.label })
+                    label = cond s.in_a (s.label ++ [ 32 ]) s.label;
+                    jp = s.jp && not (eqb (length (add_line s.lines (cut (s.words, s.word)).0)) 0) })
 
 -- A word is being read.
 abbrev pub has_word : Builder → Bool
@@ -873,10 +903,24 @@ has_field f c = f.0 && ltb f.1 10000 && not (eqb (letter_of c) 104)
 -- A control start tag (input, textarea, button), text not hidden: if text is shown, a new block
 -- and then, if it has one, the Field block of the control the tag is (`field_of`), numbered as
 -- the forms reader counts it.
+-- (Wave 31) The block boundary at a control: the lead is dropped (the text after a control in
+-- the same block goes on its line).
+abbrev pub cblock : Builder × Ctx → Builder × Ctx
+cblock p = newblk p 0 (record p.1 { lead = [] })
+
+-- Whether the current block has text.
+abbrev pub has_text : Builder → Bool
+has_text s = ltb 0 (length s.lines) || ltb 0 (length s.words) || ltb 0 (length s.word)
+
+-- (Wave 31) A control with a Field block joins the text before it in its block (or the control
+-- before it, with no text between), and the text after it in the same block.
+abbrev pub jctl : Builder × Ctx → Builder × Ctx
+jctl p = (record (cblock (record p.0 { jn = p.0.jp || has_text p.0 }, p.1)).0 { jp = true }, record p.1 { lead = [] })
+
 abbrev pub control_blk : Builder × Ctx → Bool × ℕ → List ℕ → List Attr → Builder × Ctx
 control_blk p f n attrs = cond (has_field f (field_of n attrs))
-    (record (block p).0 { blocks = (block p).0.blocks ++ [ Field (ctl_key f.1 (field_of n attrs)) (ctl_value (field_of n attrs)) ] }, (block p).1)
-    (block p)
+    (record (jctl p).0 { blocks = (jctl p).0.blocks ++ [ Field (ctl_key f.1 (field_of n attrs)) (ctl_value (field_of n attrs)) ] }, (jctl p).1)
+    (cblock p)
 
 abbrev pub control_start : Builder × Ctx → Bool × ℕ → List ℕ → List Attr → Builder × Ctx
 control_start p f n attrs = cond (shown p.0) (control_blk p f n attrs) p
@@ -1039,7 +1083,7 @@ vstep0 v (Doctype _) = v
 -- Wave 19: a control start tag where text is not hidden is a block boundary where text is shown
 -- (its Field block, if any, has no words: `block_words`); any other token as before.
 abbrev pub vstep : VS → Token → VS
-vstep v (Start n attrs) = cond (is_control n && not (ltb 0 v.ctx.hide)) (cond (vshown v) (vblock v) v) (vstep0 v (Start n attrs))
+vstep v (Start n attrs) = cond (is_control n && not (ltb 0 v.ctx.hide)) (cond (vshown v) (vblk v (record v.ctx { lead = [] })) v) (vstep0 v (Start n attrs))
 vstep v (End n) = vstep0 v (End n)
 vstep v (Text t) = vstep0 v (Text t)
 vstep v (Comment c) = vstep0 v (Comment c)
