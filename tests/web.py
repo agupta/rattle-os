@@ -46,6 +46,11 @@ drawing of pictures are session.py's model of browse's (`pic_w`, `pic_h`, neares
 interlaced PNG is made by pngmake.py too; the GIF by gif's independent writer
 (system/gif/gen/gifmake.py), its pixels from known indices, transparent ones the page's colour.
 
+Wave 27: /styled3.html links /s3.css (fetched after the page is shown, then the page is shown
+again with it: dump v), and https://rsa.https.test:8443/sheet.html links an http: sheet (refused:
+the http server never sees a second request for it) and an https: one (dump w). The model fetches
+the sheets the same way (`Web.sheets`) and converts with model.py's `page(..., ext)`.
+
 The serial log is build/web.log. Exit status 0 on a pass.
 """
 import gzip, hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
@@ -235,6 +240,16 @@ STYLED_HTML = open("system/html/model/pages/styled.html", "rb").read()
 # Wave 25: colours, a background, centred, right-aligned and indented text, a line-through, an
 # underline, a plain and a coloured link (html's corpus page styled2.html).
 STYLED2_HTML = open("system/html/model/pages/styled2.html", "rb").read()
+# Wave 27: html's corpus page styled3.html (the built-in sheet losing to `*`, black, filled
+# backgrounds) links /s3.css, which centres a paragraph in gold once it arrives; an https page links
+# an http: sheet (refused: never asked for) and an https: one.
+STYLED3_HTML = open("system/html/model/pages/styled3.html", "rb").read()
+S3_CSS = b".late { color: #ffcc00; text-align: center } .box { padding-left: 16px }"
+SHEET_HTML = b"""<!DOCTYPE html><html><head><title>Sheets over TLS</title>
+<link rel="stylesheet" href="http://www.web.test:8092/s3.css"><link rel=stylesheet href="/ok.css"></head>
+<body><p class="late">Not gold: the http sheet is refused.</p><p class="ok">Green from the https sheet.</p></body></html>
+"""
+OK_CSS = b".ok { color: #80ff80; background-color: #203020 }"
 PICS_HTML = b"""<!DOCTYPE html><html><head><title>Pictures</title></head><body>
 <h1>Pictures</h1>
 <p>A PNG wider than the page:</p>
@@ -346,6 +361,8 @@ PAGES = {
     "/pics.html": (b"200 OK", b"text/html", PICS_HTML, b""),
     "/styled.html": (b"200 OK", b"text/html", STYLED_HTML, b""),
     "/styled2.html": (b"200 OK", b"text/html", STYLED2_HTML, b""),
+    "/styled3.html": (b"200 OK", b"text/html", STYLED3_HTML, b""),
+    "/s3.css": (b"200 OK", b"text/css", S3_CSS, b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
     "/img/inter.png": (b"200 OK", b"image/png", INTER_PNG, b""),
@@ -381,6 +398,8 @@ TLS_PAGES = {
     8443: {"/index.doc": (b"200 OK", b"text/x-doc", TLS_INDEX, b""),
            "/pics.doc": (b"200 OK", b"text/x-doc", TLS_PICS, b""),
            "/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
+           "/sheet.html": (b"200 OK", b"text/html", SHEET_HTML, b""),
+           "/ok.css": (b"200 OK", b"text/css", OK_CSS, b""),
            "/to-http": (b"302 Found", b"text/plain", b"", b"Location: %s/about.doc\r\n" % SITE.encode())},
     8444: {"/page.html": (b"200 OK", b"text/html", TLS_HTML, b"")},
     8445: {},
@@ -511,9 +530,13 @@ def shown_for(url, status, ct, body):
     return page if 200 <= status < 300 else b"# HTTP %d\n\n" % status + page
 
 
+LAST = [None]   # (wave 27) the status, type and body of the response `answer` last showed, if any
+
+
 def answer(url):
     """The address shown, the bytes of the page and its mark (True: came over TLS), for a load of
     the resolved address url; None for a load that never ends."""
+    LAST[0] = None
     if url.startswith(b"about:"):
         return url, ABOUT_PAGES.get(url[6:]) or error_page("No such page", url), False
     if url.startswith(b"store:"):
@@ -548,7 +571,16 @@ def answer(url):
         if extra.startswith(b"Location: "):
             url = extra[10:].strip()
             continue
+        LAST[0] = (int(status[:3]), ct or b"", body)
         return url, shown_for(url, int(status[:3]), ct or b"", body), tls
+
+
+def raw_ct(url):
+    """The status, content type and body an address answers with (no redirects)."""
+    p = urlsplit(url.decode())
+    pages = TLS_PAGES[TLS_HOSTS[p.hostname]] if p.scheme == "https" else PAGES
+    status, ct, body, extra = pages.get(p.path, NOT_FOUND)
+    return int(status[:3]), ct or b"", body
 
 
 def raw(url):
@@ -580,6 +612,7 @@ class Web(model.Browser):
         self.page.secure = False
         self.editing, self.address, self.missing = False, b"", None
         self.px, self.py, self.loads, self.pending = 512, 384, [], None
+        self.sheet_requests = []
 
     def load(self, target):
         url = resolve(self.page.target, target)
@@ -593,7 +626,36 @@ class Web(model.Browser):
         self.page = model.Page(got[0], got[1])
         self.page.secure = got[2]
         if url.startswith((b"http://", b"https://")):
+            self.sheets()
             self.pictures()
+
+    def sheets(self):
+        """Wave 27: an HTML page shown from a success has its linked sheets fetched (the first 16,
+        allowed addresses only, before the images); then it is converted again with each 2xx body
+        as its link's text (empty for the others) and shown (browse's `restyle`: nothing was typed,
+        the top line was the first)."""
+        p = self.page
+        if LAST[0] is None:
+            return
+        status, ct, body = LAST[0]
+        path = urlsplit(p.target.decode()).path
+        if not (200 <= status < 300) or media(ct) == b"text/x-doc" or path.endswith(".doc") or not is_html(ct, body):
+            return
+        targets = htmlmodel.links_of(body)[:16]
+        allowed = [img_allowed(p.target, resolve(p.target, t)) for t in targets]
+        if not any(allowed):
+            return
+        texts = []
+        for t, ok in zip(targets, allowed):
+            text = b""
+            if ok:
+                s, _, b = raw_ct(resolve(p.target, t))
+                self.sheet_requests.append(resolve(p.target, t))
+                text = b if 200 <= s < 300 else b""
+            texts.append(text)
+        secure = p.secure
+        self.page = model.Page(p.target, htmlmodel.page(body, p.target.decode(), texts))
+        self.page.secure = secure
 
     def pictures(self):
         """The page's images fetched in order (nav: the first 32, allowed addresses only), each
@@ -768,6 +830,12 @@ def session():
         ("dump", "t"),
         ("keys", ["g"] + typed(SITE + "/styled2.html") + ["ret"]),   # wave 25: colours and places
         ("dump", "u"),
+        ("keys", ["g"] + typed(SITE + "/styled3.html") + ["ret"]),   # wave 27: origins, fills, a linked sheet
+        ("wait", "web: sheet got " + SITE + "/s3.css"),
+        ("dump", "v"),
+        ("keys", ["g"] + typed("https://rsa.https.test:8443/sheet.html") + ["ret"]),   # wave 27: mixed content
+        ("wait", "web: sheet got https://rsa.https.test:8443/ok.css"),
+        ("dump", "w"),
         ("keys", ["q"]),
     ]
 
@@ -837,9 +905,10 @@ REQUESTS = [b"GET %s HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\n
              b"/html/sub/x.png",   # wave 14: the tag soup's img (404: its alt label stays)
              b"/html/bare",
              b"/about.doc", b"/to-https", b"/gz.doc", b"/pics.html", b"/img/bands.png", b"/img/sea.jpg",
-             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html"]]
+             b"/img/inter.png", b"/img/tiles.gif", b"/img/broken.png", b"/styled.html", b"/styled2.html",
+             b"/styled3.html", b"/s3.css"]]
 TLS_REQUESTS = {
-    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg")],
+    8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
     8445: [],
     8446: [],

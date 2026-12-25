@@ -291,6 +291,14 @@ line-through, alignment and indent commands (`doc/README.md`); browse draws them
 2^51` (`link_of_cell`, `has_link`; the paint bits sit above it). Every browse theorem keeps its
 statement. The rigs `tests/web.py`, `tests/forms.py`, `tests/desktop.py` check that pages without commands draw exactly as before.
 
+### Restyling (wave 27, styled3)
+
+`Browser::restyle(bytes, fs)`: the page shown gets new bytes (the same page converted again once
+its linked sheets arrived), its controls then `fs` in order (doc's `put_fields`, printed), and is
+laid out again as `with_fields` lays a page out (`specs.restyle`, `restyle_bytes`). Proved:
+`value` (equal to the spec), `shown`, `in_range`, `chosen` (as for `add_picture`). Target,
+pictures, history, size stay; the top line stays in its block (by `relaid`).
+
 ### Pictures (wave 14)
 
 `pub struct Pic` (model `specs.Pic`: `target`, `image`, a `gfx::Surface` already composited on

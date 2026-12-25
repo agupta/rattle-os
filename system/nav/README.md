@@ -200,6 +200,43 @@ unchanged (`browse/web` uses them).
 `#[unconfined]`. Every clause below is checked; most are proved by the default tactic
 `(auto, with_elements, append-nil, append_assoc)`, the rest in `proofs/` and `lemmas/`.
 
+### Linked sheets (wave 27, styled3 step 4: `specs/Images.antt`, `src/images.rt`)
+
+An HTML page shown from a success has its HTML noted (`note_title`: `page_html`). `images_begin`
+then also queues its linked sheets (`sheets_begin`): html's `page_sheet_links` (`<link
+rel=stylesheet href>`, document order), the first `MAX_SHEETS` = 16 as `sheet_targets` with empty
+`sheet_texts` (aligned), and in `sheets` the indices of those whose address (resolved against the
+page's) `img_allowed` allows (an `http:` sheet on an `https:` page is never asked for). They go
+through the image slot, before the images (`image_next`, cap `MAX_SHEET_BYTES` = 1 MiB, the
+session's jar as for images; `sheet_at` says which sheet is under way), so `JarShared`, `Merged`,
+`HeldBy` and every image clause keep their statements. When the last queued sheet's fetch ends (got,
+failed, refused on a redirect, or over) and the page is still shown, `sheets_end` converts the
+noted HTML again with the texts (`html::page_x`) and the browser shows it (`Browser::restyle`;
+the controls get the values they had if there are as many), once; `image_step` then says `Shown`.
+
+Proved (`image_next`, `image_step`, `take_sheet`, `sheets_end`, `sheets_begin`):
+- `image_next` `sheet`: a sheet fetch set up for index i asks for `sheet_targets[i]`
+  (`get_elem? … ≡ Some l.asked`), and by `allowed` its address is that target resolved against
+  the page's and allowed for it; `sheets`: targets, texts and noted HTML unchanged.
+- `image_step` `sheet` (`SheetTaken`): on a plain step of the fetch of sheet i that returns a 2xx
+  response at an address allowed for the page (not `https:`), the text of sheet i becomes the
+  response's body; a plain step that goes on, fails or is over leaves the texts unchanged; with no
+  sheet under way they are unchanged.
+- `image_step` `restyled`: if a step of a sheet fetch gives `Shown`, the browser is
+  `browse.restyle` of the old one with `restyled url texts html` = the print of html's
+  `to_document_x url texts (tokenize html)`, the texts being those after the step, for some
+  control values `fs`. With `SheetTaken` and html's `to_document_x` (each link takes the next
+  text, in document order with the `style` elements): **the sheets used are the responses to the
+  page's sheet targets, in document order with its `<style>` blocks** (empty for those not got).
+- `take_sheet`: `texts`, `beyond`; `sheets_begin`: `aligned` (as many texts as targets), `idle`.
+- `kept`, `merged`, `shared` of `image_step` keep their statements.
+
+Only tested: the whole flow in `tests/web.py` (styled3.html's sheet over http, an https page's
+http sheet refused and its https sheet used, each screen pixel-checked) and `sheets_of_a_page`
+(`src/tests.rt`). Not established: a TLS step's body is taken the same way but `SheetTaken` is
+stated for plain steps only (as `ShowsDone`); `@import` is not followed; sheets are not cached;
+going back to a page shows it as it was left (restyled), without fetching its sheets again.
+
 ### Resolution (`specs/Resolve.antt`)
 
 - **`resolve`, `value`**: `result ≡ specs.resolve base t`. Every helper (`scan`, `has_scheme`,

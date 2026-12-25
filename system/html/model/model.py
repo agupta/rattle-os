@@ -790,11 +790,26 @@ def has_css(events):
                for ev in events)
 
 
-def css_pass(events):
+def is_slink(ev):
+    """(wave 27) `<link rel=stylesheet href=...>`, the rel in any case."""
+    if ev[0] not in ("start", "startend") or ev[1] != "link":
+        return False
+    d = dict(reversed(ev[2]))
+    return (d.get("rel") or "").lower() == "stylesheet" and any(k == "href" for k, _ in ev[2])
+
+
+def sheet_links(events):
+    return [dict(reversed(ev[2]))["href"] or "" for ev in events if is_slink(ev)]
+
+
+def css_pass(events, ext=()):
     sheets, prev = css_rules(UA, 0, 0), None   # (wave 27) origin 0: any page rule beats it
+    ext = list(ext)
     for ev in events:
         if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
             sheets += css_rules(ev[1], len(sheets))
+        if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
+            sheets += css_rules(ext.pop(0), len(sheets))
         prev = ev
     out, stack, hide, shown_hidden = [], [], 0, False   # stack: (el, style), innermost last
 
@@ -847,14 +862,23 @@ def css_pass(events):
     return out
 
 
-def page(html_bytes, base):
+def links_of(html_bytes):
+    """(wave 27) The targets of the page's linked sheets, in document order."""
+    r = Recorder()
+    r.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    r.close()
+    return [t.encode("utf-8", "surrogateescape") for t in sheet_links(merge(r.events))]
+
+
+def page(html_bytes, base, ext=()):
     r = Recorder()
     r.feed(html_bytes.decode("utf-8", "surrogateescape"))
     r.close()
     m = Model(base)
     evs = merge(r.events)
-    if has_css(r.events):
-        evs = css_pass(evs)
+    ext = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in ext]
+    if has_css(r.events) or ext:
+        evs = css_pass(evs, ext)
     for ev in evs:
         if ev[0] == "start":
             m.handle_starttag(ev[1], ev[2])

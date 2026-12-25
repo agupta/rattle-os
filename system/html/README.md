@@ -427,6 +427,17 @@ instead of being taken for doc's colour. Restated, with the reason: `sy_open`, `
 is unchanged. The corpus page `colours.html` changes (its black paragraph now shows black; the
 text was reworded); `styled3.html` is new. `color: initial` still gives css's initial black.
 
+**(Wave 27) Linked sheets.** `sheet_links(toks)` / `page_sheet_links(html)`: the `href` of each
+`<link rel=stylesheet href>` (the `rel` value in any case; `href` present), in document order, of
+the merged tokens (`specs.sheet_links`, `sy_slinks`). `to_document_x(toks, base, ext)` /
+`page_x(html, base, ext)`: the document with the linked sheets' texts `ext` in that order: each
+such link takes the next text, and the page's sheets are its `style` elements' and its links' in
+document order (`sy_lsheets`, `sy_xs`, `sy_sheets_x`, `styled_x`). Proved: every clause of
+`to_document` for `to_document_x` (`document-*-x`, `lemmas/Blocks.antt`; the text clause with
+`visible_x`), and `document-x-nil`: with no texts it is `to_document` (by `lsheets-nil`,
+`xs-nil`, `lemmas/Style.antt`), so a page shown before its sheets arrive is exactly the page of
+before. Tested: `linked_sheets` (`src/tests.rt`; the model's `page(…, ext)`, `links_of`).
+
 **There is no contrast guard**: a page's colours are shown as they are on doc's dark background
 (dark text stays dark).
 
@@ -455,6 +466,11 @@ and a coloured link) is in the corpus too, and `tests/web.py` opens it in the br
 every pixel of the screen with the models (dump `u`).
 
 ### Dropped
+
+(Wave 27) Form controls inside a line of text (styled3 step 3: not done; a control is still a
+block of its own, as before); a linked sheet's `media` attribute, `@import`, `<link
+rel="alternate stylesheet">` (only a `rel` that is exactly `stylesheet`, in any case, counts);
+`color: initial` gives css's initial black, not doc's colour.
 
 CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25); scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout

@@ -1603,3 +1603,25 @@ From `image` on the display:
   a `Keeps` relation (the fields `Rel` reads are unchanged), proved once per command
   (`cmd-keeps`: read `\{`, the body accumulates while no byte is `}` or a space, `}` applies a
   command that changes none of them) and chained with `keeps-app`.
+
+### Wave 27 (styled3)
+
+- **A slice cursor instead of an index**: a loop that consumes a list front to back while also
+  walking another list (`lsheets`: each `<link>` takes the next text) proves with no hand proof
+  when the code keeps `let mut rest: &[T] = xs;` and does `rest = &rest[1..]` after reading
+  `rest[0]`, and the spec's state holds `rest` itself (`drop 1`, `x ∷ _`). The same loop with an
+  index `k` and `drop k xs` in the invariant left a `preserved` goal the tactic could not close.
+- **Keep a new optional input off every old theorem**: give the spec a list parameter whose empty
+  value gives the old definition (`sy_lsheets [] toks ≡ sy_page_sheets toks`, by an induction
+  that keeps the step's other components equal), and prove the generic lemmas (`link-pass`,
+  `stop-pass`, ...) once for any sheets list: every old clause then holds of the new entry point
+  by a one-line copy.
+- **One fetch slot, two kinds of fetch**: sending a new kind of request (sheets) through an
+  existing slot (`image`) with a tag (`sheet_at`) kept every jar theorem (`JarShared`, `Merged`,
+  `HeldBy`) word for word; a separate slot would have changed `JarShared`'s statement.
+- **`Option` in a field the tactic must split on**: `mem::replace(&mut self.sheet_at, None)` at
+  the start of a step and putting it back on the path that keeps going made the clauses about
+  "a sheet was under way" provable by the tactic alone.
+- **rbuild syncs the worktree at each call**: a mutation check run while a `make` is building
+  in the background gets into that build (it failed on the mutant). Run mutations only when
+  nothing else is building.
