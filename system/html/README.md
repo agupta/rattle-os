@@ -309,6 +309,11 @@ page-level definitions moved from `Doc.antt` because the pass uses `Doc`'s names
   control numbering (and is still sent with its form, as in HTML). Tested (`display_none`), not
   proved: that the hidden text is missing from the document follows from the builder's `hide`
   handling, which no theorem states.
+- **Font-size headings** (step 2): a `p` or `div` whose computed font-size class is 6 or 7
+  (`xx-large`, `xxx-large`, 28px and up) is given `<h1>` after its start tag, class 5 (`x-large`)
+  `<h2>` (`sy_hs`, `sy_hb`, `sy_hd`): the builder makes it a heading or subheading block (its end
+  tag ends the block as before). Other elements and smaller sizes are unchanged. Tested
+  (`font_size_headings`).
 
 Proved:
 - `styled` (code `style::styled`) equals its spec (every function of `src/style.rt` equals a spec
@@ -337,7 +342,8 @@ Mutation checks (each made the build fail, then restored): an element's style co
 initial style as parent instead of its parent's (`sy_put`, spec): `chain-push` fails; the style
 attribute read from `class` instead (`sy_decls`, spec and code): `chain-add` fails; the code
 toggle emitted as `<p>` (`sy_marks`, spec and code): `vstep-marks`, `fstep-marks`, `marks-href`
-fail; bold at weight 700 in the code only: `style::marks` unproved.
+fail; bold at weight 700 in the code only: `style::marks` unproved; the subheading tag made
+`<input>` (`sy_hd`, spec and code): `fhd` fails (it would be a control).
 
 **A page without CSS gives exactly the document it did before**: checked, not proved, on the whole
 html test corpus (the 11 pages of `model/pages/` against the unchanged `model/model.py`, and every
