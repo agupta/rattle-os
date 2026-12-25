@@ -35,6 +35,13 @@ textarea, a text field, a password, a hidden field, a button that only shows, a 
 <button> that submits. Each is changed (Space, Enter, typing), dumped (build/forms-g.ppm), and the
 button sends exactly the values shown; loaded again, changed, reset (build/forms-h.ppm: the values
 as loaded) and sent: the values as loaded.
+
+Wave 31 (inline): /sentence.html has a sentence with two controls in it (a text field and a
+select), a label whose checkbox sits beside its text, and a text field too wide for the rest of
+its line (it goes to the next line whole). Dumped as loaded (build/forms-i.ppm), then the text
+field typed into (the rest of the sentence moves along its line), the select cycled and the
+checkbox checked (build/forms-j.ppm); both pixel-checked against the model (doc's check.py lays a
+run of joined blocks out as one flow); the button sends the values shown.
 """
 import importlib.util, os, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
@@ -114,14 +121,30 @@ C1 = data([(b"milk", b"yes"), (b"size", b"l"), (b"drink", b"w"), (b"note", b"no 
 C2 = data([(b"tea", b"on"), (b"size", b"s"), (b"drink", b"Coffee"), (b"note", b"no sugar"), (b"who", b"me"), (b"pin", b""),
            (b"k", b"2"), (b"go", b"Order")])
 
+# Wave 31 (inline): controls in the line of text.
+NOTE = b"a note that is far too long to fit after its label on the same line, so it moves down to the next line"
+SENTENCE_HTML = b"""<!DOCTYPE html><html><head><title>Sentence</title></head><body><h1>One line</h1>
+<form action="/echo" method="post">
+<p>My name is <input name="who" value="ann"> and I drink <select name="d"><option>tea</option><option>coffee</option></select> in the morning.</p>
+<p><label><input type="checkbox" name="ok"> I agree to the terms</label></p>
+<p>A long note, written out in full: <input name="note" value="%s"> (that is all).</p>
+<input type="submit" name="go" value="Send"></form>
+</body></html>
+""" % NOTE
+SENTENCE_FORM = (b"/echo", True, [("who", "t", b"ann", False), ("d", "o", [(b"tea", b"tea"), (b"coffee", b"coffee")], 0),
+                                  ("ok", "c", b"", False), ("note", "t", NOTE, False), ("go", "s", b"Send", False)])
+web.PAGES["/sentence.html"] = (b"200 OK", b"text/html", SENTENCE_HTML, b"")
+S1 = data([(b"who", b"ann lee"), (b"d", b"coffee"), (b"ok", b"on"), (b"note", NOTE), (b"go", b"Send")])
+
 REQUESTS = [get(b"/inline.html"), post(b"/echo", I1), post(b"/echo", I1B), get(b"/inline.html"), post(b"/echo", I2),
             get(b"/checks.html"), post(b"/echo", C1), get(b"/checks.html"), post(b"/echo", C2),
+            get(b"/sentence.html"), post(b"/echo", S1),
             get(b"/form.html"), get(b"/echo?" + Q1), get(b"/form.html"), get(b"/echo?" + Q2),
             get(b"/form.html"), post(b"/echo?drop=1", B3), get(b"/form.html"), post(b"/echo?drop=1", B4)]
 
 
 FORMS = {b"/inline.html": (web.INLINE_FORM[0], web.INLINE_FORM[1], [c + (False,) for c in web.INLINE_FORM[2]]),
-         b"/checks.html": CHECKS_FORM}
+         b"/checks.html": CHECKS_FORM, b"/sentence.html": SENTENCE_FORM}
 
 
 class Inline(web.Web):
@@ -232,6 +255,16 @@ def inline_steps():
         ("keys", ["n", "n", "n", "ret"]),
         ("dump", "h"),
         ("keys", ["n", "ret"]),
+        # Wave 31: the sentence as loaded; " lee" typed after "ann" (the select and the rest of the
+        # sentence move along the line), coffee chosen, the label's checkbox checked; then the
+        # button (past the long note) sends the values shown.
+        ("keys", ["g"] + web.typed(SITE + "/sentence.html") + ["ret"]),
+        ("dump", "i"),
+        ("keys", ["n", "ret", "spc", "l", "e", "e"]),
+        ("esc",),
+        ("keys", ["n", "ret", "n", "spc"]),
+        ("dump", "j"),
+        ("keys", ["n", "n", "ret"]),
     ]
 
 
@@ -280,7 +313,7 @@ def main():
     web.qemulock.hold()
     ders, chains = web.tlsrig.make_certs()
     web.disk_image(disk, [web.STORE_DOC, web.ANCHOR_TAG + ders["rroot"], web.ANCHOR_TAG + ders["eroot"]])
-    for name in "abcdefgh":
+    for name in "abcdefghij":
         if os.path.exists("build/forms-%s.ppm" % name):
             os.remove("build/forms-%s.ppm" % name)
     server = web.Server()
@@ -370,7 +403,8 @@ def main():
             if not os.path.exists(path) or not web.model.compare(path, b.picture()):
                 model_ok = False
     checks = [
-        (model_ok, "the inline dumps d, e, f, g, h match the model, pixel for pixel"),
+        (model_ok, "the inline dumps d, e, f, g, h, i, j match the model, pixel for pixel"),
+        ("web: submit POST %s/echo body %s\n" % (SITE, S1.decode()) in text, "controls in a sentence: the values shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, C1.decode()) in text, "checkboxes, radios, a select, a textarea: the states and text shown"),
         ("web: submit POST %s/echo body %s\n" % (SITE, C2.decode()) in text, "after a reset: the values as loaded (checked, selected, text)"),
         ("web: submit POST %s/echo body %s\n" % (SITE, I1.decode()) in text, "Enter in the password: the values shown"),
@@ -380,7 +414,7 @@ def main():
         ("web: submit POST %s/echo?drop=1 body %s\n" % (SITE, B3.decode()) in text, "the typed POST submission"),
         (len(tls.requests) == 1, "the https form page was fetched once, and its form not sent"),
         ("web: form refused" in text, "the https page's form to http: refused"),
-        (all(os.path.exists("build/forms-%s.ppm" % n) for n in "abcdefgh"), "eight screen dumps"),
+        (all(os.path.exists("build/forms-%s.ppm" % n) for n in "abcdefghij"), "ten screen dumps"),
         ("process 1 (build/web.elf) exited with status 0" in text, "the program exited with status 0"),
     ]
     for good, what in checks:
