@@ -252,6 +252,22 @@ function makeNode(n) {
   };
   o.removeChild = (c) => { const m = U(c); if (m === null || m.parent !== n) hierarchy(); detach(m); return c; };
   o.addEventListener = (t, f) => { listeners.push({ target: o, type: str(t), f }); };
+  // wave 35: selectors
+  const hit = (m, sels) => sels.some((st) => matchesSteps(m, st, st.length - 1));
+  o.matches = (s) => n.kind === 'el' && hit(n, parseSelectors(str(s)));
+  o.closest = (s) => {
+    const sels = parseSelectors(str(s));
+    for (let m = n; m && m.kind === 'el'; m = m.parent) if (hit(m, sels)) return W(m);
+    return null;
+  };
+  o.getElementsByTagName = (t) => {
+    const lt = str(t).toLowerCase();
+    return below(n).filter((k) => k.kind === 'el' && (lt === '*' || k.tag === lt)).map(W);
+  };
+  o.getElementsByClassName = (c) => {
+    const ws = str(c).split(/[ \t\n\f\r]+/).filter((w) => w.length > 0);
+    return below(n).filter((k) => k.kind === 'el' && ws.length > 0 && ws.every((w) => classes(k).includes(w))).map(W);
+  };
   return o;
 }
 
