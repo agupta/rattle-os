@@ -1726,3 +1726,29 @@ From `image` on the display:
 - **Node as the reference for regexps**: run every case with `lastIndex` and the `d` flag
   (`m.indices`) to get every group's span in UTF-16 units; adding `g` unless `y` is given makes
   `lastIndex` count. 1707 cases agreed with the proved engine on the first run.
+- **Index-style readers for a binary format** (`system/profile`): write each reader as
+  `rd_x : List ℕ → ℕ → Option (X × ℕ)` (data, position) chained with a `bind`, not as functions
+  of the rest of the list. The code then reads by index with no slicing in its invariants, and
+  the round trip is one lemma per reader of the form "`At d i (enc x) r → rd_x d i ≡ Some (x, i +
+  length (enc x))`" with `At d i s r = (drop i d ≡ s ++ r) × (i ≤ length d)`; `at-split` moves
+  `At` past a prefix, and `bind-some` lets the readers chain with `∙`. The other direction
+  (what a successful read gives) uses a three-line `bind-inv` that returns the intermediate
+  value with its two equations.
+- **`decode` well-formedness from the readers**: prove "every value a reader can return fits"
+  (`rd-cookie-fits`), lift it over the list reader with an accumulator invariant, and let the
+  final runtime `valid` check give the properties the readers cannot (order, distinct keys).
+  Such facts about byte lists need `Bytes b` (every element < 256); the code's slice gives it
+  from `known.ranges.b-items` with a short `bytes-of` lemma over `get_elem?`.
+- **CRC injectivity proof**: CRC-32C of `a ++ x ∷ c` and `a ++ y ∷ c` differ for `x ≠ y`, by
+  injectivity of one bit step (`crc_bit`: low bit decides the xor, the top bit recovers it),
+  of eight steps, of the byte step (`xor-lt` keeps everything < 2^32) and of the fold over the
+  suffix (`fold-inj`). About 130 lines in `system/profile/lemmas/Crc.antt`; reusable for any
+  crate that uses `store::crc32c`.
+- **A lemma with a hand answer instead of a ruleset entry**: adding a store lemma
+  (`put_record-length`) to the default ruleset broke an unrelated `push_cookie` goal the tactic
+  had closed before. Wrap the call in a small private function with its own `len` clause and
+  answer that one goal with `rw known.put_record.ensures.value (lemma ...)`.
+- **Vec contracts suffice for list operations**: `insert(0, x)` then `truncate(n)` proves
+  `take n (x ∷ v)`; `remove(i)` gives `take i v ++ drop (i + 1) v`; `split_off` gives a `drop`.
+  Specs written with exactly those shapes (`without`, `insert_at`) needed no further lemmas for
+  the code-equals-spec goals.
