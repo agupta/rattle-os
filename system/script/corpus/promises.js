@@ -1,0 +1,14 @@
+const log = [];
+const p = Promise.resolve(1);
+p.then(v => { log.push("a" + v); return Promise.resolve(2); }).then(v => log.push("b" + v));
+p.then(v => log.push("c" + v)).then(() => log.push("d")).then(() => log.push("e")).then(() => log.push("f"));
+queueMicrotask(() => log.push("q"));
+new Promise((res, rej) => rej(new Error("x"))).catch(e => log.push("caught " + e.message)).finally(() => log.push("fin"));
+Promise.all([1, Promise.resolve(2), new Promise(r => queueMicrotask(() => r(3)))]).then(v => log.push("all " + v.join()));
+Promise.allSettled([Promise.reject(1), 2]).then(v => log.push("as " + v.map(x => x.status + (x.value || x.reason)).join()));
+Promise.race([new Promise(r => queueMicrotask(() => r("slow"))), Promise.resolve("fast")]).then(v => log.push("race " + v));
+Promise.any([Promise.reject(1), Promise.reject(2)]).catch(e => log.push("any " + e.name + " " + e.errors.join()));
+const thenable = { then(r) { log.push("thenable called"); r(42); } };
+Promise.resolve(thenable).then(v => log.push("th " + v));
+Promise.resolve().then(() => log.push("g1")).then(() => log.push("g2")).then(() => log.push("g3")).then(() => log.push("g4")).then(() => log.push("g5")).then(() => console.log(log.join("\n")));
+log.push("sync end");

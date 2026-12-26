@@ -1,0 +1,22 @@
+// `**`, `**=`, `>>>=` and the elementary functions of Math (float's transc), against node.
+const show = (...xs) => console.log(xs.map(x => x === 0 && 1 / x < 0 ? "-0" : String(x)).join(" "));
+show(2 ** 10, 2 ** -1, (-2) ** 3, (-8) ** (1 / 3), 2 ** 3 ** 2, (2 ** 3) ** 2, 10 ** 21, 10 ** 3);
+show(0 ** 0, NaN ** 0, 1 ** NaN, (-1) ** Infinity, 0 ** -1, (-0) ** -3, (-0) ** 3, Infinity ** -1);
+show(4 ** 0.5, 2 ** 0.5, 1.5 ** 2.5, 7 ** 2, 3 ** 40, 2 ** 1024, 2 ** -1075, 2 ** -1074);
+let a = 3;
+a **= 2;
+let b = -16;
+b >>>= 28;
+let c = { v: 2 };
+c.v **= 5;
+show(a, b, c.v, "2" ** "3", [3] ** 2);
+let i = 2;
+show(++i ** 2, i++ ** 2, i);
+show(Math.pow(2, 8), Math.pow(-2, 0.5), Math.exp(1), Math.exp(-1), Math.exp(0), Math.exp(710), Math.exp(-746));
+show(Math.log(Math.E), Math.log(10), Math.log(0), Math.log(-1), Math.log(1), Math.log2(8), Math.log2(1024), Math.log2(3));
+show(Math.log10(1000), Math.log10(2), Math.log10(1e-7), Math.cbrt(27), Math.cbrt(-64), Math.cbrt(2), Math.cbrt(-0));
+show(Math.sin(0), Math.sin(-0), Math.sin(Math.PI / 2), Math.sin(1), Math.sin(1e10), Math.cos(0), Math.cos(Math.PI), Math.cos(2));
+show(Math.tan(0.5), Math.tan(-1), Math.atan(1), Math.atan(-Infinity), Math.atan(0.25), Math.atan(10));
+show(Math.atan2(1, 1), Math.atan2(0, -0), Math.atan2(-0, -1), Math.atan2(1, 0), Math.atan2(-Infinity, Infinity), Math.atan2(3, -4));
+show(Math.hypot(3, 4), Math.hypot(), Math.hypot(NaN, Infinity), Math.hypot(-5), Math.hypot(1, 2, 2), Math.hypot(1e200, 1e200));
+show(typeof Math.sin, Math.sin("0.5") === Math.sin(0.5), Math.pow("3", 2), Math.pow(true, 3));

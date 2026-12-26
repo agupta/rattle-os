@@ -156,6 +156,14 @@ fn ev_list<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize,
                     Done::DNormal(v) => v,
                     other => return Err(other),
                 };
+                if iter_obj(st, v) {
+                    // Another object: its iterator's values (UNSPECIFIED in the spec).
+                    match spread_iter(st, p, v, d) {
+                        Ok(vs) => vals.extend_from_slice(vs.as_slice()),
+                        Err(e) => return Err(e),
+                    }
+                    continue;
+                }
                 let c = match v {
                     Value::VRef(c) => c,
                     _ => return Err(type_error(st, A_M_UNSUPPORTED)),
@@ -1264,6 +1272,57 @@ pub fn run_program<H: Host>(st: &mut St<H>, p: &Program, d: usize) -> Done
     run_list(st, p, 0, bs, bn, d)
 }
 
+/// Drains the microtask queue (`specs.drain`): calls the oldest job, then the next, until none
+/// is left (or one throws, or a budget runs out). Each round takes a step, so the steps run out
+/// before the rounds counted here.
+pub fn drain<H: Host>(st: &mut St<H>, p: &Program, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.drain (specs.ev H-Host.answer p.now d) st.old) }
+{
+    let mut fuel = st.steps;
+    loop {
+        match drain_round(st, p, d) {
+            Some(x) => return x,
+            None => {}
+        }
+        if fuel == 0 {
+            return Done::DHalt(H_STEPS);
+        }
+        fuel -= 1;
+    }
+}
+
+/// One round of the drain: `Some` of its result if it ends, `None` to go on.
+fn drain_round<H: Host>(st: &mut St<H>, p: &Program, d: usize) -> Option<Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.drain_round (specs.ev H-Host.answer p.now d) st.old) }
+{
+    match first_job(st) {
+        Some((f, args)) => {
+            if !tick(st) {
+                return Some(Done::DHalt(H_STEPS));
+            }
+            next_job(st);
+            return job_end(call_back(st, p, f, Value::VUndef, args, d));
+        }
+        None => {
+            clear_jobs(st);
+            return Some(Done::DNormal(Value::VUndef));
+        }
+    }
+}
+
+/// What a job's end does to the drain.
+fn job_end(r: Done) -> Option<Done>
+    ensures { result ≡ specs.job_end r }
+{
+    match r {
+        Done::DThrow(v) => Some(Done::DThrow(v)),
+        Done::DHalt(h) => Some(Done::DHalt(h)),
+        _ => None,
+    }
+}
+
 /// The names declared by `let` or `const` (uninitialized) in scope sc.
 fn hoist_decl<H: Host>(st: &mut St<H>, p: &Program, sc: usize, konst: bool, s: usize, n: usize) -> bool
     ensures spent { specs.Spent st.old st.new }
@@ -1853,9 +1912,198 @@ fn for_of<H: Host>(st: &mut St<H>, p: &Program, env: usize, k: usize, name: usiz
         other => return other,
     };
     if !iterable(st, iv) {
+        if iter_obj(st, iv) {
+            return for_iter(st, p, env, k, name, iv, b, d);
+        }
         return type_error(st, A_M_UNSUPPORTED);
     }
     for_of_rounds(st, p, env, k, name, iv, b, d)
+}
+
+// ---- The iterator protocol (UNSPECIFIED in the spec; tested against node): `for … of` and
+// spread over an object that is not an array, through its `[Symbol.iterator]()` (the prelude's
+// `Symbol.iterator` is the hidden key `@iterator`; generator objects have it).
+
+/// Whether v is an object that is not an array.
+fn iter_obj<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.iter_obj st.now v }
+{
+    match v {
+        Value::VRef(c) => kind(st, c) != K_ARR,
+        _ => false,
+    }
+}
+
+/// The key `Symbol.iterator` stands for.
+const ITERATOR_KEY: &[u8] = b"\xEE\x80\x80$iterator";
+
+/// The string value with bytes k.
+fn key_value<H: Host>(st: &mut St<H>, k: &[u8]) -> Result<Value, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut b: Vec<u8> = Vec::new();
+    b.extend_from_slice(k);
+    match string(st, b) {
+        Done::DNormal(v) => Ok(v),
+        other => Err(other),
+    }
+}
+
+/// v's property named k.
+fn prop_of<H: Host>(st: &mut St<H>, v: Value, k: &[u8], d: usize) -> Result<Value, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let key = match key_value(st, k) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    match get_key(st, v, key, d) {
+        Done::DNormal(x) => Ok(x),
+        other => Err(other),
+    }
+}
+
+/// GetIterator: v's `[Symbol.iterator]()`, and that iterator's `next` method.
+fn get_iterator<H: Host>(st: &mut St<H>, p: &Program, v: Value, d: usize) -> Result<(Value, Value), Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Err(Done::DHalt(H_DEPTH));
+    }
+    let f = match prop_of(st, v, ITERATOR_KEY, d) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    if !callable(st, f) {
+        return Err(type_error(st, A_M_UNSUPPORTED));
+    }
+    let it = match call_back(st, p, f, v, Vec::new(), d - 1) {
+        Done::DNormal(x) => x,
+        other => return Err(other),
+    };
+    let next = match prop_of(st, it, b"next", d) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    Ok((it, next))
+}
+
+/// IteratorStep: `Some(value)` of the next result, `None` when it is done.
+fn iter_step<H: Host>(st: &mut St<H>, p: &Program, it: Value, next: Value, d: usize) -> Result<Option<Value>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Err(Done::DHalt(H_DEPTH));
+    }
+    let r = match call_back(st, p, next, it, Vec::new(), d - 1) {
+        Done::DNormal(x) => x,
+        other => return Err(other),
+    };
+    match r {
+        Value::VRef(_) => {}
+        _ => return Err(type_error(st, A_M_UNSUPPORTED)),
+    }
+    let done = match prop_of(st, r, b"done", d) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    if truthy(st, done) {
+        return Ok(None);
+    }
+    match prop_of(st, r, b"value", d) {
+        Ok(x) => Ok(Some(x)),
+        Err(e) => Err(e),
+    }
+}
+
+/// IteratorClose after a loop body ended with x (break, return or throw): the iterator's
+/// `return()` if it has one; a throw from it replaces x unless x is a throw.
+fn iter_close<H: Host>(st: &mut St<H>, p: &Program, it: Value, x: Done, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    let thrown = match x {
+        Done::DThrow(_) => true,
+        Done::DHalt(_) => return x,
+        _ => false,
+    };
+    let f = match prop_of(st, it, b"return", d) {
+        Ok(f) => f,
+        Err(e) => return if thrown { x } else { e },
+    };
+    if !callable(st, f) {
+        return x;
+    }
+    match call_back(st, p, f, it, Vec::new(), d - 1) {
+        Done::DHalt(h) => Done::DHalt(h),
+        Done::DThrow(v) => if thrown { x } else { Done::DThrow(v) },
+        _ => x,
+    }
+}
+
+/// The values of v's iterator, for a spread.
+fn spread_iter<H: Host>(st: &mut St<H>, p: &Program, v: Value, d: usize) -> Result<Vec<Value>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Err(Done::DHalt(H_DEPTH));
+    }
+    let (it, next) = match get_iterator(st, p, v, d - 1) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let mut fuel = st.steps;
+    loop {
+        match iter_step(st, p, it, next, d - 1) {
+            Ok(Some(x)) => out.push(x),
+            Ok(None) => return Ok(out),
+            Err(e) => return Err(e),
+        }
+        if fuel == 0 {
+            return Err(Done::DHalt(H_STEPS));
+        }
+        fuel -= 1;
+    }
+}
+
+/// `for (k name of iv) b` over an object's iterator; the iterator is closed when the body ends
+/// the loop early.
+fn for_iter<H: Host>(st: &mut St<H>, p: &Program, env: usize, k: usize, name: usize, iv: Value, b: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    let (it, next) = match get_iterator(st, p, iv, d - 1) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    let mut fuel = st.steps;
+    loop {
+        let x = match iter_step(st, p, it, next, d - 1) {
+            Ok(Some(x)) => x,
+            Ok(None) => return Done::DNormal(Value::VUndef),
+            Err(e) => return e,
+        };
+        let sc = match of_scope(st, env, k, name, x, d - 1) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        let r = ev_stmt(st, p, sc, b, d - 1);
+        match r {
+            Done::DNormal(_) => {}
+            Done::DContinue => {}
+            Done::DBreak => return iter_close(st, p, it, Done::DNormal(Value::VUndef), d - 1),
+            other => return iter_close(st, p, it, other, d - 1),
+        }
+        if fuel == 0 {
+            return Done::DHalt(H_STEPS);
+        }
+        fuel -= 1;
+    }
 }
 
 /// Whether `for … of` runs over v: an array or a string.

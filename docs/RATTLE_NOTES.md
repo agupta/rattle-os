@@ -1904,3 +1904,37 @@ From `image` on the display:
   the precondition at once.
 - Unit tests are proved too: an index into a vector the test built (`scripts[0]`) needs an
   `assert!(scripts.len() == 1)` before it, or the build asks for `in_bounds`.
+
+## From the script and float crates (wave 39, scriptasync)
+
+- **A recursive transform without fuel proofs**: move the arena out of the parser into a plain
+  struct (`cps::Arena { nodes, lists, atoms, vars, next }`, `mem::replace` out and back), and
+  give every function of the transform a depth argument that it tests and decrements; each
+  then needs only a `-size` entry `λ _ … d. d`. No `ensures` at all: the whole module (1500
+  lines) verified on the first try once the loops were `for &x in slice` and `i =
+  i.saturating_add(1)` (a `let mut i = 0` needs the type `usize` spelled out, or `saturating_add`
+  is "no method on `_`").
+- **`-size` arities count two hidden binders** for generic functions (`<H: Host>`): `call_back`
+  with six parameters has `λ _ _ _ _ _ _ _ d` (seven underscores). The error says "expected ℕ,
+  found Value" at the body when the count is off.
+- **Leave a new evaluator branch UNSPECIFIED with `cond (new_case …) None (old)`** in the
+  spec: an existing loop invariant `Follows whole rest` stays provable through the new branch
+  (whole becomes `None`), so `for_of` and `list_one` gained the iterator protocol with no new
+  proof. A helper called from a cycle function with the same depth must have a smaller size:
+  the new helpers test `d == 0` and pass `d - 1`, so `8 * d` is below every caller's `8 * d + r`.
+- **Total arithmetic without range proofs** (float's `transc.rt`): write `wrapping_*` for every
+  `+ - *` whose range is only argued, divide through a `dv(a, b)` that returns 0 for b = 0, shift
+  through `sh(x, s)` that tests the amount, and loop with `for _i in 0..40u32`. Casts are
+  range-checked: `(p % 64) as u32` on an `i64` failed (p % 64 may be negative) until the bound
+  came from plain `+` after guards (`if j0 <= -64 || j0 >= 1280 { return 0 } let p = j0 + 64;`).
+  `wrapping_neg() as u32` after `s > -128` was accepted.
+- **A Python model of fixed-point code** (`float/gen/transc_model.py`, the same steps on exact
+  integers masked to 128 bits) found the algorithmic bugs in seconds against node's vectors;
+  the Rattle build takes minutes per try.
+- **Code changed while `tools/rbuild` runs is not seen** (it rsyncs at the start), but a second
+  `rbuild` started meanwhile rsyncs the half-edited tree into the running build: run one at a
+  time and edit freely in between.
+- **A JS prelude run by the proved evaluator** is a cheap way to add library behaviour (Promise,
+  Map, async drivers): load it only when the program names one of its globals, so every old
+  program keeps its exact steps and heap. A class method named by a string (`"@k"() {}`) is not
+  supported by this parser: assign `C.prototype["@k"] = function () {…}` after the class.

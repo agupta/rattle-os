@@ -4,8 +4,9 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::eval::{invoke, run_program};
+use crate::eval::{invoke, run_program, drain};
 use crate::parse::parse;
+use crate::prelude::PRELUDE;
 
 /// The budgets of a run.
 #[derive(Clone, Copy)]
@@ -43,6 +44,8 @@ pub struct Engine<H> {
     pub program: Program,
     pub st: St<H>,
     pub depth: usize,
+    /// Whether the prelude (`src/prelude.rt`: Promise, async functions, generators) has been run.
+    pub prelude: bool,
 }
 
 /// The text of an uncaught value: `name: message` for an object with both, else its text.
@@ -186,9 +189,84 @@ fn bind_host<H: Host>(st: &mut St<H>, name: &[u8], id: usize) -> bool
 pub fn start<H: Host>(limits: Limits, program: Program, host: H, names: &[&[u8]]) -> (Engine<H>, bool)
     ensures budget { (result.0.st.steps ≤ limits.steps) × (result.0.st.limit ≡ limits.heap) }
 {
-    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host };
-    let ok = setup(&mut st, &program, names);
-    (Engine { program, st, depth: limits.depth }, ok)
+    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host, jobs: Vec::new(), head: 0 };
+    let ok = setup(&mut st, &program, names) && bind_pow(&mut st, &program);
+    let wants = wants_prelude(&program);
+    let mut e = Engine { program, st, depth: limits.depth, prelude: false };
+    if !ok {
+        return (e, false);
+    }
+    if wants && !e.load_prelude() {
+        return (e, false);
+    }
+    (e, true)
+}
+
+/// Whether a program needs the prelude: it names `Promise` or `queueMicrotask`, or a hidden name
+/// of the prelude's (U+E000 `$`, which the parser's transform of async functions and generators
+/// writes). A program that needs none runs exactly as before the prelude existed.
+fn wants_prelude(p: &Program) -> bool {
+    for &n in p.nodes.as_slice() {
+        match n {
+            Node::Ident(a) => {
+                if a < p.atoms.len() && prelude_name(p.atoms[a].as_slice()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The hidden name `**` calls (the parser writes `a ** b` as `@pow(a, b)`).
+const POW_NAME: &[u8] = b"\xEE\x80\x80pow";
+
+/// Binds the hidden `@pow` to Math.pow's native if program p uses it: false if the heap ran out.
+fn bind_pow<H: Host>(st: &mut St<H>, p: &Program) -> bool
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut uses = false;
+    for a in p.atoms.as_slice() {
+        if bytes_eq(a.as_slice(), POW_NAME) {
+            uses = true;
+        }
+    }
+    if !uses {
+        return true;
+    }
+    match name_atom(st, POW_NAME) {
+        Some(a) => global(st, a, Value::VNative(N_POW)),
+        None => false,
+    }
+}
+
+fn prelude_name(b: &[u8]) -> bool {
+    bytes_eq(b, b"Promise") || bytes_eq(b, b"queueMicrotask") || bytes_eq(b, b"Symbol")
+        || bytes_eq(b, b"Map") || bytes_eq(b, b"Set") || bytes_eq(b, b"WeakMap") || bytes_eq(b, b"WeakSet")
+        || (b.len() >= 4 && b[0] == 0xEE && b[1] == 0x80 && b[2] == 0x80 && b[3] == 36)
+}
+
+/// What a host's reply gives (as a host function's reply does in a call).
+fn reply_value<H: Host>(st: &mut St<H>, reply: Reply) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    match reply {
+        Reply::RUndef => Done::DNormal(Value::VUndef),
+        Reply::RBool(b) => Done::DNormal(Value::VBool(b)),
+        Reply::RInt(n) => Done::DNormal(Value::VNum(float::from_i64(n).bits)),
+        Reply::RNum(x) => Done::DNormal(Value::VNum(x.bits)),
+        Reply::RStr(b) => string(st, b),
+        Reply::RThrow(b) => match new_str(st, b) {
+            Some(m) => throw_error(st, A_ERROR, m),
+            None => Done::DHalt(H_HEAP),
+        },
+        Reply::RVal(v) => Done::DNormal(v),
+        Reply::RArr(vs) => match alloc(st, Cell::CArr(vs)) {
+            Some(c) => Done::DNormal(Value::VRef(c)),
+            None => Done::DHalt(H_HEAP),
+        },
+    }
 }
 
 fn setup<H: Host>(st: &mut St<H>, program: &Program, names: &[&[u8]]) -> bool
@@ -242,8 +320,7 @@ pub fn run<H: Host>(limits: Limits, source: &[u8], host: H, names: &[&[u8]]) -> 
     if !ok {
         return (Outcome::OutOfHeap, engine.st.host);
     }
-    let r = run_program(&mut engine.st, &engine.program, engine.depth);
-    let o = outcome(&mut engine.st, r);
+    let o = engine.run_main();
     (o, engine.st.host)
 }
 
@@ -252,8 +329,154 @@ impl<H: Host> Engine<H> {
     pub fn run_main(&mut self) -> Outcome
         ensures spent { specs.Spent self.old.st self.new.st }
     {
-        let r = run_program(&mut self.st, &self.program, self.depth);
+        match run_program(&mut self.st, &self.program, self.depth) {
+            Done::DNormal(_) => self.run_jobs(),
+            other => outcome(&mut self.st, other),
+        }
+    }
+
+    /// Runs the jobs of the microtask queue (`specs.drain`), first in first out, until none is
+    /// left, one throws (`Uncaught`; the jobs after it stay queued) or a budget runs out. Every
+    /// entry that runs script code (`run_main`, `call`, `run_more`, `settle`) ends with this
+    /// after a normal end.
+    pub fn run_jobs(&mut self) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let r = drain(&mut self.st, &self.program, self.depth);
         outcome(&mut self.st, r)
+    }
+
+    /// How many jobs wait in the microtask queue: none after an entry that ended normally.
+    pub fn pending_jobs(&self) -> usize {
+        self.st.jobs.len().saturating_sub(self.st.head)
+    }
+
+    /// Runs the prelude (once): binds the hidden `@q` to `queueMicrotask`'s native and runs
+    /// `PRELUDE`'s top level, keeping the program's root. False if a budget ran out.
+    fn load_prelude(&mut self) -> bool
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        if self.prelude {
+            return true;
+        }
+        self.prelude = true;
+        let q = match name_atom(&mut self.st, b"\xEE\x80\x80$q") {
+            Some(a) => a,
+            None => return false,
+        };
+        if !global(&mut self.st, q, Value::VNative(N_QUEUE)) {
+            return false;
+        }
+        let p2 = match parse(PRELUDE) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let root = self.program.root;
+        if !self.append(p2) {
+            return false;
+        }
+        let r = run_program(&mut self.st, &self.program, self.depth);
+        self.program.root = root;
+        match r {
+            Done::DNormal(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Appends a parsed program (its atoms found in or added to the string heap, its nodes and
+    /// lists relocated after the program's) and makes its root the root. False if the heap ran
+    /// out.
+    fn append(&mut self, p2: Program) -> bool
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let mut map: Vec<usize> = Vec::new();
+        for a in p2.atoms.as_slice() {
+            match name_atom(&mut self.st, a.as_slice()) {
+                Some(x) => map.push(x),
+                None => return false,
+            }
+        }
+        let noff = self.program.nodes.len();
+        let loff = self.program.lists.len();
+        for &x in p2.lists.as_slice() {
+            self.program.lists.push(moved(x, noff));
+        }
+        for &n in p2.nodes.as_slice() {
+            self.program.nodes.push(relocate(n, noff, loff, map.as_slice()));
+        }
+        self.program.root = moved(p2.root, noff);
+        true
+    }
+
+    /// The value of a hidden global of the prelude's (loading the prelude first).
+    fn prelude_fn(&mut self, name: &[u8]) -> Option<Value>
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        if !self.load_prelude() {
+            return None;
+        }
+        self.global(name)
+    }
+
+    /// A new pending promise that the host settles later (`settle`). None if a budget ran out.
+    pub fn new_promise(&mut self) -> Option<Value>
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let f = match self.prelude_fn(b"\xEE\x80\x80$hostPromise") {
+            Some(f) => f,
+            None => return None,
+        };
+        match invoke(&mut self.st, &self.program, f, Vec::new(), self.depth) {
+            Done::DNormal(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Settles a promise the host was handed (by `new_promise`, or as the first argument of a
+    /// function bound by `bind_async`): fulfilled with the reply's value (as a host function's
+    /// reply becomes a value), or for `RThrow(m)` rejected with an `Error` of message m; then
+    /// the microtask queue is drained (the script's reactions run). A value that is no such
+    /// promise, or one settled before, changes nothing but the drain.
+    pub fn settle(&mut self, p: Value, reply: Reply) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let f = match self.prelude_fn(b"\xEE\x80\x80$settle") {
+            Some(f) => f,
+            None => return Outcome::OutOfHeap,
+        };
+        let (ok, v) = match reply_value(&mut self.st, reply) {
+            Done::DNormal(v) => (true, v),
+            Done::DThrow(e) => (false, e),
+            other => return outcome(&mut self.st, other),
+        };
+        let mut args = Vec::new();
+        args.push(p);
+        args.push(Value::VBool(ok));
+        args.push(v);
+        match invoke(&mut self.st, &self.program, f, args, self.depth) {
+            Done::DNormal(_) => self.run_jobs(),
+            other => outcome(&mut self.st, other),
+        }
+    }
+
+    /// Binds the global `name` to an asynchronous form of host function `id`: a call makes a
+    /// pending promise, calls host function id with it before its own arguments, and returns
+    /// the promise, which the host settles later with `settle` (if host function id throws, the
+    /// promise is rejected). False if a budget ran out.
+    pub fn bind_async(&mut self, name: &[u8], id: usize) -> bool
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let f = match self.prelude_fn(b"\xEE\x80\x80$asyncHost") {
+            Some(f) => f,
+            None => return false,
+        };
+        let mut args = Vec::new();
+        args.push(Value::VHost(id));
+        let g = match invoke(&mut self.st, &self.program, f, args, self.depth) {
+            Done::DNormal(g) => g,
+            _ => return false,
+        };
+        self.set_global(name, g)
     }
 
     /// Calls a function value (a closure kept by the host, e.g. an event handler) with
@@ -262,7 +485,7 @@ impl<H: Host> Engine<H> {
         ensures spent { specs.Spent self.old.st self.new.st }
     {
         match invoke(&mut self.st, &self.program, f, args, self.depth) {
-            Done::DNormal(v) => (Outcome::Finished, v),
+            Done::DNormal(v) => (self.run_jobs(), v),
             other => (outcome(&mut self.st, other), Value::VUndef),
         }
     }
@@ -296,22 +519,15 @@ impl<H: Host> Engine<H> {
             Ok(p) => p,
             Err(e) => return Outcome::Syntax(e),
         };
-        let mut map: Vec<usize> = Vec::new();
-        for a in p2.atoms.as_slice() {
-            match name_atom(&mut self.st, a.as_slice()) {
-                Some(x) => map.push(x),
-                None => return Outcome::OutOfHeap,
-            }
+        if wants_prelude(&p2) && !self.load_prelude() {
+            return Outcome::OutOfHeap;
         }
-        let noff = self.program.nodes.len();
-        let loff = self.program.lists.len();
-        for &x in p2.lists.as_slice() {
-            self.program.lists.push(moved(x, noff));
+        if !bind_pow(&mut self.st, &p2) {
+            return Outcome::OutOfHeap;
         }
-        for &n in p2.nodes.as_slice() {
-            self.program.nodes.push(relocate(n, noff, loff, map.as_slice()));
+        if !self.append(p2) {
+            return Outcome::OutOfHeap;
         }
-        self.program.root = moved(p2.root, noff);
         self.run_main()
     }
 
