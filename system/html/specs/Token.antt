@@ -1,0 +1,561 @@
+-- The tokenizer as a state machine, after the HTML standard's tokenization section (13.2.5),
+-- one byte at a time (wave 55; it replaces the simpler machine of waves 1 to 54).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr, Lexer
+from Rattle.html.specs.Bytes use is_ws, is_letter, lower, same
+from Rattle.doc.specs.Format use starts
+from Rattle.html.specs.Entity use decode, decode_refs
+from Rattle.html.specs.Forms use lows
+
+-- ---- What the tokenizer gives
+--
+-- Tokens: a start tag (its name and attributes, names in ASCII lower case), an end tag (its
+-- name; attributes on an end tag are read and dropped), text, a comment, a DOCTYPE (its content
+-- as written after "<!", e.g. "DOCTYPE html"). The standard's input stream preprocessing is
+-- done on the way in (`step`): CR LF and a lone CR become LF. Character references are replaced
+-- in text and RCDATA (`decode`) and in attribute values (`decode_refs true`, with the
+-- attribute exception); `specs/Entity.antt` is the standard's character reference states. A
+-- NUL becomes U+FFFD everywhere except in data-state text (where the standard keeps it).
+--
+-- The standard leaves the switch into RCDATA, RAWTEXT, script data and PLAINTEXT to the tree
+-- builder; there being none here, a start tag switches by its name alone (`raw_mode`): `title`,
+-- `textarea` RCDATA; `style`, `xmp`, `iframe`, `noembed`, `noframes` RAWTEXT; `script` script
+-- data; `plaintext` PLAINTEXT (for a page, not for svg/math content, which is not told apart;
+-- `noscript` is read as markup, as with scripting off). The content of such an element up to
+-- its end tag ("an appropriate end tag": `</` its name, in any case, then white space, '/' or
+-- '>') becomes one token right after its start tag (`raw_tok`): RCDATA the text with references
+-- replaced; `xmp` and `plaintext` the text as written; the others (`style`, `script`, `iframe`,
+-- `noembed`, `noframes`) a `Comment` token, so that a style sheet or a script is the comment
+-- right after its start tag (as since waves 23 and 29) and fallback content is not shown.
+--
+-- The modes (the standard's states):
+--   0 data, 1 tag open, 2 end tag open, 3 tag name, 4 before attribute name, 5 attribute name,
+--   6 after attribute name, 7 before attribute value, 8 attribute value (double-quoted),
+--   9 (single-quoted), 10 (unquoted), 11 after attribute value (quoted), 12 self-closing start
+--   tag, 13 bogus comment, 14 markup declaration open, 15 comment start, 16 comment start dash,
+--   17 comment, 18 comment less-than sign, 19 ... bang, 20 ... bang dash, 21 ... bang dash dash,
+--   22 comment end dash, 23 comment end, 24 comment end bang, 25 DOCTYPE (to the first '>'),
+--   26 RCDATA, 27 RCDATA less-than sign, 28 RCDATA end tag open, 29 RCDATA end tag name,
+--   30-33 the same four for RAWTEXT, 34-37 for script data, 38 script data escape start,
+--   39 escape start dash, 40 escaped, 41 escaped dash, 42 escaped dash dash, 43 escaped
+--   less-than sign, 44 escaped end tag open, 45 escaped end tag name, 46 double escape start,
+--   47 double escaped, 48 double escaped dash, 49 double escaped dash dash, 50 double escaped
+--   less-than sign, 51 double escape end, 52 PLAINTEXT.
+-- The DOCTYPE states that read the name and identifiers are one state here: a DOCTYPE always ends
+-- at its first '>', and its content is kept as written. "<![CDATA[" (foreign content only, which
+-- is not told apart) is a bogus comment, as in HTML content.
+--
+-- The state (`Lexer`): the tokens so far; `text` the data-state text not yet a token (references
+-- not yet replaced); the tag being read (`name`, `is_end`, `attrs`) and its attribute being read
+-- (`aname`, `aval`; none while `aname` is empty); `body` a comment's or DOCTYPE's data, or a raw
+-- element's content; `buf` the standard's temporary buffer (an end tag's name as written, the
+-- bytes after "<!" so far, a script's double-escape word); `last` the name of the last start tag
+-- (the raw element's, for its appropriate end tag); `cr` whether the last byte was a CR.
+
+abbrev pub lstart : Lexer
+lstart = record {
+  mode = 0; toks = []; text = []; name = []; is_end = false; attrs = []; aname = []; aval = [];
+  body = []; buf = []; last = []; cr = false;
+}
+
+-- U+FFFD in UTF-8, and a byte with NUL replaced by it.
+abbrev pub REPL : List ℕ
+REPL = [ 239, 191, 189 ]
+
+abbrev pub nul : ℕ → List ℕ
+nul b = cond (eqb b 0) REPL [ b ]
+
+-- ---- Names
+
+abbrev pub w_script : List ℕ
+w_script = [ 115, 99, 114, 105, 112, 116 ]
+abbrev pub w_style : List ℕ
+w_style = [ 115, 116, 121, 108, 101 ]
+abbrev pub w_title : List ℕ
+w_title = [ 116, 105, 116, 108, 101 ]
+abbrev pub w_textarea : List ℕ
+w_textarea = [ 116, 101, 120, 116, 97, 114, 101, 97 ]
+abbrev pub w_xmp : List ℕ
+w_xmp = [ 120, 109, 112 ]
+abbrev pub w_iframe : List ℕ
+w_iframe = [ 105, 102, 114, 97, 109, 101 ]
+abbrev pub w_noembed : List ℕ
+w_noembed = [ 110, 111, 101, 109, 98, 101, 100 ]
+abbrev pub w_noframes : List ℕ
+w_noframes = [ 110, 111, 102, 114, 97, 109, 101, 115 ]
+abbrev pub w_plaintext : List ℕ
+w_plaintext = [ 112, 108, 97, 105, 110, 116, 101, 120, 116 ]
+-- "--" and "doctype"
+abbrev pub w_dashes : List ℕ
+w_dashes = [ 45, 45 ]
+abbrev pub w_doctype : List ℕ
+w_doctype = [ 100, 111, 99, 116, 121, 112, 101 ]
+
+abbrev pub is_rcdata : List ℕ → Bool
+is_rcdata n = same n w_title || same n w_textarea
+
+abbrev pub is_rawtext : List ℕ → Bool
+is_rawtext n = same n w_style || same n w_xmp || same n w_iframe || same n w_noembed || same n w_noframes
+
+-- The mode after a start tag of name n.
+abbrev pub raw_mode : List ℕ → ℕ
+raw_mode n = cond (is_rcdata n) 26 (cond (is_rawtext n) 30 (cond (same n w_script) 34 (cond (same n w_plaintext) 52 0)))
+
+-- The token of a raw element's content (see above).
+abbrev pub raw_tok : List ℕ → List ℕ → List Token
+raw_tok n body =
+    cond (is_rcdata n) (cond (eqb (length body) 0) [] [ Text (decode body) ])
+    (cond (same n w_xmp || same n w_plaintext) (cond (eqb (length body) 0) [] [ Text body ]) [ Comment body ])
+
+-- Whether p is a prefix of the lower-case word w, ignoring ASCII case in p.
+abbrev pub starts_ci : List ℕ → List ℕ → Bool
+starts_ci p w = starts (lows p) w
+
+-- An attribute list has an attribute of name n.
+abbrev pub has_name : List Attr → List ℕ → Bool
+has_name [] _ = false
+has_name (a ∷ r) n = same a.name n || has_name r n
+
+-- ---- Emitting tokens
+
+-- The data-state text read so far, if any, becomes a token.
+abbrev pub flush_text : Lexer → Lexer
+flush_text s = cond (eqb (length s.text) 0) s (record s { toks = s.toks ++ [ Text (decode s.text) ]; text = [] })
+
+-- The attribute being read, if any, joins the tag, unless the tag has one of the same name
+-- already (the standard's duplicate-attribute rule: the later one is dropped).
+abbrev pub push_attr : Lexer → Lexer
+push_attr s =
+    cond (eqb (length s.aname) 0) s
+    (cond (has_name s.attrs s.aname) (record s { aname = []; aval = [] })
+    (record s { attrs = s.attrs ++ [ record { name = s.aname; value = decode_refs true s.aval } ]; aname = []; aval = [] }))
+
+-- A new attribute whose name starts with b.
+abbrev pub start_attr : Lexer → ℕ → Lexer
+start_attr s b = record (push_attr s) { mode = 5; aname = nul (lower b); aval = [] }
+
+-- A finished tag: an end tag, or a start tag, after which the mode is `raw_mode` of its name.
+abbrev pub put_tag : Lexer → Lexer
+put_tag s =
+    cond s.is_end (record s { toks = s.toks ++ [ End s.name ]; mode = 0; name = []; attrs = []; is_end = false })
+    (record s { toks = s.toks ++ [ Start s.name s.attrs ]; mode = raw_mode s.name; last = s.name; body = []; name = []; attrs = [] })
+
+abbrev pub emit_tag : Lexer → Lexer
+emit_tag s = put_tag (flush_text (push_attr s))
+
+abbrev pub put_comment : Lexer → Lexer
+put_comment s = record s { toks = s.toks ++ [ Comment s.body ]; mode = 0; body = [] }
+
+abbrev pub emit_comment : Lexer → Lexer
+emit_comment s = put_comment (flush_text s)
+
+abbrev pub put_doctype : Lexer → Lexer
+put_doctype s = record s { toks = s.toks ++ [ Doctype s.body ]; mode = 0; body = [] }
+
+abbrev pub emit_doctype : Lexer → Lexer
+emit_doctype s = put_doctype (flush_text s)
+
+-- A raw element's appropriate end tag: its content becomes a token, and its end tag is read.
+abbrev pub raw_end : Lexer → Lexer
+raw_end s = record s { toks = s.toks ++ raw_tok s.last s.body; body = []; buf = []; is_end = true; name = s.last; attrs = [];
+                       aname = []; aval = [] }
+
+-- ---- Data, tags and attributes (modes 0 to 13)
+
+abbrev pub data_step : Lexer → ℕ → Lexer
+data_step s b = cond (eqb b 60) (record s { mode = 1 }) (record s { text = s.text ++ [ b ] })
+
+abbrev pub bogus : Lexer → ℕ → Lexer
+bogus s b = cond (eqb b 62) (emit_comment s) (record s { body = s.body ++ nul b })
+
+-- After '<': '!' markup declaration, '/' end tag, a letter a start tag, '?' a bogus comment
+-- (whose data starts with the '?'); anything else means the '<' was text.
+abbrev pub tag_open : Lexer → ℕ → Lexer
+tag_open s b =
+    cond (eqb b 33) (record s { mode = 14; buf = [] })
+    (cond (eqb b 47) (record s { mode = 2 })
+    (cond (is_letter b) (record s { mode = 3; name = [ lower b ]; is_end = false; attrs = []; aname = []; aval = [] })
+    (cond (eqb b 63) (bogus (record s { mode = 13; body = [] }) b)
+    (data_step (record s { mode = 0; text = s.text ++ [ 60 ] }) b))))
+
+-- After "</": a letter an end tag; "</>" is dropped; anything else a bogus comment.
+abbrev pub end_open : Lexer → ℕ → Lexer
+end_open s b =
+    cond (is_letter b) (record s { mode = 3; name = [ lower b ]; is_end = true; attrs = []; aname = []; aval = [] })
+    (cond (eqb b 62) (record s { mode = 0 })
+    (bogus (record s { mode = 13; body = [] }) b))
+
+abbrev pub tag_name : Lexer → ℕ → Lexer
+tag_name s b =
+    cond (is_ws b) (record s { mode = 4 })
+    (cond (eqb b 47) (record s { mode = 12 })
+    (cond (eqb b 62) (emit_tag s)
+    (record s { name = s.name ++ nul (lower b) })))
+
+-- ('=' here starts an attribute named "=", as anything else starts one.)
+abbrev pub before_attr : Lexer → ℕ → Lexer
+before_attr s b =
+    cond (is_ws b) s
+    (cond (eqb b 47) (record s { mode = 12 })
+    (cond (eqb b 62) (emit_tag s)
+    (start_attr s b)))
+
+abbrev pub attr_name : Lexer → ℕ → Lexer
+attr_name s b =
+    cond (is_ws b) (record s { mode = 6 })
+    (cond (eqb b 47) (record s { mode = 12 })
+    (cond (eqb b 62) (emit_tag s)
+    (cond (eqb b 61) (record s { mode = 7 })
+    (record s { aname = s.aname ++ nul (lower b) }))))
+
+abbrev pub after_attr_name : Lexer → ℕ → Lexer
+after_attr_name s b =
+    cond (is_ws b) s
+    (cond (eqb b 47) (record s { mode = 12 })
+    (cond (eqb b 61) (record s { mode = 7 })
+    (cond (eqb b 62) (emit_tag s)
+    (start_attr s b))))
+
+-- ('>' here ends the tag with the attribute's value empty.)
+abbrev pub before_value : Lexer → ℕ → Lexer
+before_value s b =
+    cond (is_ws b) s
+    (cond (eqb b 34) (record s { mode = 8 })
+    (cond (eqb b 39) (record s { mode = 9 })
+    (cond (eqb b 62) (emit_tag s)
+    (record s { mode = 10; aval = s.aval ++ nul b }))))
+
+abbrev pub quoted : ℕ → Lexer → ℕ → Lexer
+quoted q s b = cond (eqb b q) (record s { mode = 11 }) (record s { aval = s.aval ++ nul b })
+
+abbrev pub unquoted : Lexer → ℕ → Lexer
+unquoted s b =
+    cond (is_ws b) (record s { mode = 4 })
+    (cond (eqb b 62) (emit_tag s)
+    (record s { aval = s.aval ++ nul b }))
+
+-- (Anything else after a quoted value starts the next attribute: "a='1'b=2".)
+abbrev pub after_value : Lexer → ℕ → Lexer
+after_value s b =
+    cond (is_ws b) (record s { mode = 4 })
+    (cond (eqb b 47) (record s { mode = 12 })
+    (cond (eqb b 62) (emit_tag s)
+    (start_attr s b)))
+
+-- After '/' in a tag: '>' ends it (the self-closing flag is not kept: no token has it);
+-- anything else is read again before an attribute name.
+abbrev pub self_closing : Lexer → ℕ → Lexer
+self_closing s b = cond (eqb b 62) (emit_tag s) (before_attr (record s { mode = 4 }) b)
+
+abbrev pub tag_step : Lexer → ℕ → Lexer
+tag_step s b =
+    cond (eqb s.mode 0) (data_step s b)
+    (cond (eqb s.mode 1) (tag_open s b)
+    (cond (eqb s.mode 2) (end_open s b)
+    (cond (eqb s.mode 3) (tag_name s b)
+    (cond (eqb s.mode 4) (before_attr s b)
+    (cond (eqb s.mode 5) (attr_name s b)
+    (cond (eqb s.mode 6) (after_attr_name s b)
+    (cond (eqb s.mode 7) (before_value s b)
+    (cond (eqb s.mode 8) (quoted 34 s b)
+    (cond (eqb s.mode 9) (quoted 39 s b)
+    (cond (eqb s.mode 10) (unquoted s b)
+    (cond (eqb s.mode 11) (after_value s b)
+    (self_closing s b))))))))))))
+
+-- ---- Markup declarations, comments, DOCTYPE (modes 13 to 25)
+
+-- After "<!": the bytes so far are kept in `buf` while they can still be "--" or "DOCTYPE" (in
+-- any case); "--" starts a comment, "DOCTYPE" a DOCTYPE (its content starts with that word as
+-- written); anything else makes the bytes after "<!" the start of a bogus comment.
+abbrev pub mdo : Lexer → ℕ → Lexer
+mdo s b =
+    cond (same (s.buf ++ [ b ]) w_dashes) (record s { mode = 15; body = []; buf = [] })
+    (cond (eqb (length (s.buf ++ [ b ])) 7 && starts_ci (s.buf ++ [ b ]) w_doctype)
+        (record s { mode = 25; body = s.buf ++ [ b ]; buf = [] })
+    (cond (starts (s.buf ++ [ b ]) w_dashes || starts_ci (s.buf ++ [ b ]) w_doctype) (record s { buf = s.buf ++ [ b ] })
+    (bogus (record s { mode = 13; body = s.buf; buf = [] }) b)))
+
+abbrev pub comment : Lexer → ℕ → Lexer
+comment s b =
+    cond (eqb b 60) (record s { mode = 18; body = s.body ++ [ 60 ] })
+    (cond (eqb b 45) (record s { mode = 22 })
+    (record s { body = s.body ++ nul b }))
+
+abbrev pub comment_start : Lexer → ℕ → Lexer
+comment_start s b =
+    cond (eqb b 45) (record s { mode = 16 })
+    (cond (eqb b 62) (emit_comment s)
+    (comment (record s { mode = 17 }) b))
+
+abbrev pub comment_start_dash : Lexer → ℕ → Lexer
+comment_start_dash s b =
+    cond (eqb b 45) (record s { mode = 23 })
+    (cond (eqb b 62) (emit_comment s)
+    (comment (record s { mode = 17; body = s.body ++ [ 45 ] }) b))
+
+abbrev pub comment_lt : Lexer → ℕ → Lexer
+comment_lt s b =
+    cond (eqb b 33) (record s { mode = 19; body = s.body ++ [ 33 ] })
+    (cond (eqb b 60) (record s { body = s.body ++ [ 60 ] })
+    (comment (record s { mode = 17 }) b))
+
+abbrev pub comment_lt_bang : Lexer → ℕ → Lexer
+comment_lt_bang s b = cond (eqb b 45) (record s { mode = 20 }) (comment (record s { mode = 17 }) b)
+
+abbrev pub comment_end_dash : Lexer → ℕ → Lexer
+comment_end_dash s b =
+    cond (eqb b 45) (record s { mode = 23 })
+    (comment (record s { mode = 17; body = s.body ++ [ 45 ] }) b)
+
+-- "-->" ends a comment, and so does "--!>"; "--" followed by anything else is data.
+abbrev pub comment_end : Lexer → ℕ → Lexer
+comment_end s b =
+    cond (eqb b 62) (emit_comment s)
+    (cond (eqb b 33) (record s { mode = 24 })
+    (cond (eqb b 45) (record s { body = s.body ++ [ 45 ] })
+    (comment (record s { mode = 17; body = s.body ++ [ 45, 45 ] }) b)))
+
+abbrev pub comment_end_bang : Lexer → ℕ → Lexer
+comment_end_bang s b =
+    cond (eqb b 45) (record s { mode = 22; body = s.body ++ [ 45, 45, 33 ] })
+    (cond (eqb b 62) (emit_comment s)
+    (comment (record s { mode = 17; body = s.body ++ [ 45, 45, 33 ] }) b))
+
+abbrev pub comment_lt_bang_dash : Lexer → ℕ → Lexer
+comment_lt_bang_dash s b = cond (eqb b 45) (record s { mode = 21 }) (comment_end_dash (record s { mode = 22 }) b)
+
+abbrev pub comment_lt_bang_dash_dash : Lexer → ℕ → Lexer
+comment_lt_bang_dash_dash s b = comment_end (record s { mode = 23 }) b
+
+abbrev pub doctype : Lexer → ℕ → Lexer
+doctype s b = cond (eqb b 62) (emit_doctype s) (record s { body = s.body ++ nul b })
+
+abbrev pub comment_step : Lexer → ℕ → Lexer
+comment_step s b =
+    cond (eqb s.mode 13) (bogus s b)
+    (cond (eqb s.mode 14) (mdo s b)
+    (cond (eqb s.mode 15) (comment_start s b)
+    (cond (eqb s.mode 16) (comment_start_dash s b)
+    (cond (eqb s.mode 17) (comment s b)
+    (cond (eqb s.mode 18) (comment_lt s b)
+    (cond (eqb s.mode 19) (comment_lt_bang s b)
+    (cond (eqb s.mode 20) (comment_lt_bang_dash s b)
+    (cond (eqb s.mode 21) (comment_lt_bang_dash_dash s b)
+    (cond (eqb s.mode 22) (comment_end_dash s b)
+    (cond (eqb s.mode 23) (comment_end s b)
+    (cond (eqb s.mode 24) (comment_end_bang s b)
+    (doctype s b))))))))))))
+
+-- ---- RCDATA, RAWTEXT, script data, PLAINTEXT (modes 26 to 52)
+
+abbrev pub add_body : Lexer → ℕ → Lexer
+add_body s b = record s { body = s.body ++ nul b }
+
+-- The four "base" states: RCDATA (26), RAWTEXT (30), script data (34), script data escaped (40).
+-- ('&' in RCDATA is a character reference: the content is decoded when it becomes a token.)
+abbrev pub rcdata : Lexer → ℕ → Lexer
+rcdata s b = cond (eqb b 60) (record s { mode = 27 }) (add_body s b)
+
+abbrev pub rawtext : Lexer → ℕ → Lexer
+rawtext s b = cond (eqb b 60) (record s { mode = 31 }) (add_body s b)
+
+abbrev pub script : Lexer → ℕ → Lexer
+script s b = cond (eqb b 60) (record s { mode = 35 }) (add_body s b)
+
+abbrev pub escaped : Lexer → ℕ → Lexer
+escaped s b =
+    cond (eqb b 45) (record s { mode = 41; body = s.body ++ [ 45 ] })
+    (cond (eqb b 60) (record s { mode = 43 })
+    (add_body s b))
+
+-- b read again in the base state m.
+abbrev pub raw_base : ℕ → Lexer → ℕ → Lexer
+raw_base m s b =
+    cond (eqb m 26) (rcdata (record s { mode = 26 }) b)
+    (cond (eqb m 30) (rawtext (record s { mode = 30 }) b)
+    (cond (eqb m 34) (script (record s { mode = 34 }) b)
+    (escaped (record s { mode = 40 }) b)))
+
+-- RCDATA and RAWTEXT less-than sign (base m; m + 2 is its end tag open state).
+abbrev pub raw_lt : ℕ → Lexer → ℕ → Lexer
+raw_lt m s b = cond (eqb b 47) (record s { mode = m + 2; buf = [] }) (raw_base m (record s { body = s.body ++ [ 60 ] }) b)
+
+-- End tag open (base m, end tag name state k): a letter starts the name (in `name` in lower
+-- case, in `buf` as written); anything else means "</" was content.
+abbrev pub raw_end_open : ℕ → ℕ → Lexer → ℕ → Lexer
+raw_end_open m k s b =
+    cond (is_letter b) (record s { mode = k; name = [ lower b ]; buf = [ b ] })
+    (raw_base m (record s { body = s.body ++ [ 60, 47 ] }) b)
+
+-- End tag name (base m): white space, '/' or '>' after the raw element's own name ends the
+-- content; more letters extend the name; anything else means "</" and the name were content.
+abbrev pub raw_end_name : ℕ → Lexer → ℕ → Lexer
+raw_end_name m s b =
+    cond ((is_ws b || eqb b 47 || eqb b 62) && same s.name s.last)
+        (cond (is_ws b) (record (raw_end s) { mode = 4 })
+        (cond (eqb b 47) (record (raw_end s) { mode = 12 })
+        (emit_tag (raw_end s))))
+    (cond (is_letter b) (record s { name = s.name ++ [ lower b ]; buf = s.buf ++ [ b ] })
+    (raw_base m (record s { body = s.body ++ ([ 60, 47 ] ++ s.buf) }) b))
+
+abbrev pub script_lt : Lexer → ℕ → Lexer
+script_lt s b =
+    cond (eqb b 47) (record s { mode = 36; buf = [] })
+    (cond (eqb b 33) (record s { mode = 38; body = s.body ++ [ 60, 33 ] })
+    (script (record s { mode = 34; body = s.body ++ [ 60 ] }) b))
+
+abbrev pub escape_start : Lexer → ℕ → Lexer
+escape_start s b = cond (eqb b 45) (record s { mode = 39; body = s.body ++ [ 45 ] }) (script (record s { mode = 34 }) b)
+
+abbrev pub escape_start_dash : Lexer → ℕ → Lexer
+escape_start_dash s b = cond (eqb b 45) (record s { mode = 42; body = s.body ++ [ 45 ] }) (script (record s { mode = 34 }) b)
+
+abbrev pub escaped_dash : Lexer → ℕ → Lexer
+escaped_dash s b =
+    cond (eqb b 45) (record s { mode = 42; body = s.body ++ [ 45 ] })
+    (cond (eqb b 60) (record s { mode = 43 })
+    (add_body (record s { mode = 40 }) b))
+
+abbrev pub escaped_dash_dash : Lexer → ℕ → Lexer
+escaped_dash_dash s b =
+    cond (eqb b 45) (record s { body = s.body ++ [ 45 ] })
+    (cond (eqb b 60) (record s { mode = 43 })
+    (cond (eqb b 62) (record s { mode = 34; body = s.body ++ [ 62 ] })
+    (add_body (record s { mode = 40 }) b)))
+
+abbrev pub escaped_lt : Lexer → ℕ → Lexer
+escaped_lt s b =
+    cond (eqb b 47) (record s { mode = 44; buf = [] })
+    (cond (is_letter b) (record s { mode = 46; buf = [ lower b ]; body = s.body ++ [ 60, b ] })
+    (escaped (record s { mode = 40; body = s.body ++ [ 60 ] }) b))
+
+-- "<script" (in any case) inside "<!--" in a script: until "</script", "</script>" does not end
+-- the script.
+abbrev pub double_escape_start : Lexer → ℕ → Lexer
+double_escape_start s b =
+    cond (is_ws b || eqb b 47 || eqb b 62)
+        (record s { mode = cond (same s.buf w_script) 47 40; body = s.body ++ [ b ] })
+    (cond (is_letter b) (record s { buf = s.buf ++ [ lower b ]; body = s.body ++ [ b ] })
+    (escaped (record s { mode = 40 }) b))
+
+abbrev pub double_escaped : Lexer → ℕ → Lexer
+double_escaped s b =
+    cond (eqb b 45) (record s { mode = 48; body = s.body ++ [ 45 ] })
+    (cond (eqb b 60) (record s { mode = 50; body = s.body ++ [ 60 ] })
+    (add_body s b))
+
+abbrev pub double_escaped_dash : Lexer → ℕ → Lexer
+double_escaped_dash s b =
+    cond (eqb b 45) (record s { mode = 49; body = s.body ++ [ 45 ] })
+    (cond (eqb b 60) (record s { mode = 50; body = s.body ++ [ 60 ] })
+    (add_body (record s { mode = 47 }) b))
+
+abbrev pub double_escaped_dash_dash : Lexer → ℕ → Lexer
+double_escaped_dash_dash s b =
+    cond (eqb b 45) (record s { body = s.body ++ [ 45 ] })
+    (cond (eqb b 60) (record s { mode = 50; body = s.body ++ [ 60 ] })
+    (cond (eqb b 62) (record s { mode = 34; body = s.body ++ [ 62 ] })
+    (add_body (record s { mode = 47 }) b)))
+
+abbrev pub double_escaped_lt : Lexer → ℕ → Lexer
+double_escaped_lt s b =
+    cond (eqb b 47) (record s { mode = 51; buf = []; body = s.body ++ [ 47 ] })
+    (double_escaped (record s { mode = 47 }) b)
+
+abbrev pub double_escape_end : Lexer → ℕ → Lexer
+double_escape_end s b =
+    cond (is_ws b || eqb b 47 || eqb b 62)
+        (record s { mode = cond (same s.buf w_script) 40 47; body = s.body ++ [ b ] })
+    (cond (is_letter b) (record s { buf = s.buf ++ [ lower b ]; body = s.body ++ [ b ] })
+    (double_escaped (record s { mode = 47 }) b))
+
+abbrev pub script_step : Lexer → ℕ → Lexer
+script_step s b =
+    cond (eqb s.mode 34) (script s b)
+    (cond (eqb s.mode 35) (script_lt s b)
+    (cond (eqb s.mode 36) (raw_end_open 34 37 s b)
+    (cond (eqb s.mode 37) (raw_end_name 34 s b)
+    (cond (eqb s.mode 38) (escape_start s b)
+    (cond (eqb s.mode 39) (escape_start_dash s b)
+    (cond (eqb s.mode 40) (escaped s b)
+    (cond (eqb s.mode 41) (escaped_dash s b)
+    (cond (eqb s.mode 42) (escaped_dash_dash s b)
+    (cond (eqb s.mode 43) (escaped_lt s b)
+    (cond (eqb s.mode 44) (raw_end_open 40 45 s b)
+    (cond (eqb s.mode 45) (raw_end_name 40 s b)
+    (cond (eqb s.mode 46) (double_escape_start s b)
+    (cond (eqb s.mode 47) (double_escaped s b)
+    (cond (eqb s.mode 48) (double_escaped_dash s b)
+    (cond (eqb s.mode 49) (double_escaped_dash_dash s b)
+    (cond (eqb s.mode 50) (double_escaped_lt s b)
+    (double_escape_end s b)))))))))))))))))
+
+abbrev pub raw_step : Lexer → ℕ → Lexer
+raw_step s b =
+    cond (eqb s.mode 26) (rcdata s b)
+    (cond (eqb s.mode 27) (raw_lt 26 s b)
+    (cond (eqb s.mode 28) (raw_end_open 26 29 s b)
+    (cond (eqb s.mode 29) (raw_end_name 26 s b)
+    (cond (eqb s.mode 30) (rawtext s b)
+    (cond (eqb s.mode 31) (raw_lt 30 s b)
+    (cond (eqb s.mode 32) (raw_end_open 30 33 s b)
+    (cond (eqb s.mode 33) (raw_end_name 30 s b)
+    (cond (eqb s.mode 52) (add_body s b)
+    (script_step s b)))))))))
+
+-- ---- One byte, and the end of the input
+
+abbrev pub step1 : Lexer → ℕ → Lexer
+step1 s b = cond (ltb s.mode 13) (tag_step s b) (cond (ltb s.mode 26) (comment_step s b) (raw_step s b))
+
+-- The input stream's preprocessing: CR LF and a lone CR are read as LF.
+abbrev pub step : Lexer → ℕ → Lexer
+step s b =
+    cond (eqb b 13) (record (step1 s 10) { cr = true })
+    (cond (eqb b 10 && s.cr) (record s { cr = false })
+    (record (step1 s b) { cr = false }))
+
+-- At the end of the input (the standard's EOF in each state): "<" or "</" not followed by a tag
+-- is text; a tag not finished is dropped; a comment, a bogus comment or a DOCTYPE not finished
+-- is emitted as it is (after "<!" and not yet a comment, the bytes read are a bogus comment);
+-- RCDATA, RAWTEXT and PLAINTEXT content is emitted, with a partial end tag as content; a script
+-- not finished is dropped (a script the input ends inside of is never run: the tree builder
+-- marks it "already started").
+abbrev pub eof_text : Lexer → Lexer
+eof_text s =
+    cond (eqb s.mode 1) (record s { text = s.text ++ [ 60 ] })
+    (cond (eqb s.mode 2) (record s { text = s.text ++ [ 60, 47 ] }) s)
+
+abbrev pub raw_tail : ℕ → List ℕ → List ℕ
+raw_tail m buf =
+    cond (eqb m 27 || eqb m 31) [ 60 ]
+    (cond (eqb m 28 || eqb m 32) [ 60, 47 ]
+    (cond (eqb m 29 || eqb m 33) ([ 60, 47 ] ++ buf) []))
+
+-- The tokens at the end of the input in mode m, with `body`, `buf` and `last` as in the state.
+abbrev pub eof_toks : ℕ → List ℕ → List ℕ → List ℕ → List Token
+eof_toks m body buf last =
+    cond (eqb m 13 || (leb 15 m && leb m 24)) [ Comment body ]
+    (cond (eqb m 14) [ Comment buf ]
+    (cond (eqb m 25) [ Doctype body ]
+    (cond ((leb 26 m && leb m 33) || eqb m 52) (raw_tok last (body ++ raw_tail m buf)) [])))
+
+abbrev pub finish : Lexer → List Token
+finish s = (flush_text (eof_text s)).toks ++ eof_toks s.mode s.body s.buf s.last
+
+abbrev pub tokenize : List ℕ → List Token
+tokenize bytes = finish (foldl step lstart bytes)

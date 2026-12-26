@@ -1,0 +1,353 @@
+-- Encodings (wave 55): a page's bytes to UTF-8 before tokenizing, after the Encoding standard
+-- (decoders: UTF-8, windows-1252, UTF-16LE, UTF-16BE) and the HTML standard's encoding sniffing
+-- (byte order mark, the transport's charset, the <meta> prescan, then the default).
+--
+-- Encodings are numbers: 0 UTF-8, 1 windows-1252 (which the standard also uses for ISO-8859-1
+-- and US-ASCII), 2 UTF-16LE, 3 UTF-16BE. The standard's other encodings (the ISO-8859 family,
+-- KOI8, the other windows code pages, the CJK encodings, x-user-defined) are not decoded: their
+-- labels mean windows-1252 here (`is_other_label`). A label not known at all is ignored, as in
+-- the standard; the replacement encoding's labels are among those.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_or
+from std.List use foldl
+from Rattle.html.types use Token, Start, End, Text, Comment, Doctype, Attr, U8, U16, Cs
+from Rattle.html.specs.Bytes use is_ws, lower, same
+from Rattle.html.specs.Attrs use find_attr
+from Rattle.html.specs.Forms use lows
+from Rattle.html.specs.Entity use ent_cp, c1
+from Rattle.html.specs.Token use tokenize
+
+-- U+FFFD, the replacement character, in UTF-8.
+abbrev pub REPL8 : List ℕ
+REPL8 = [ 239, 191, 189 ]
+
+-- ---- UTF-8 (the Encoding standard's UTF-8 decoder)
+--
+-- The state: the output, how many continuation bytes the character being read still needs, its
+-- bytes so far, the bounds the next continuation byte must lie in (0x80 to 0xBF but for the
+-- second byte after E0, ED, F0, F4: the standard's "lower" and "upper boundary", which keep out
+-- overlong forms, surrogates and numbers past U+10FFFF), and whether an error has been met.
+-- A byte that cannot come where it is is an error: one U+FFFD, and a byte that cut a character
+-- short is read again. A character the input ends inside is one U+FFFD. A character read
+-- whole is written as its bytes. `seq` is empty whenever `need` is 0; the lead cases write
+-- `s.out ++ s.seq` for `s.out` so, which lets the identity theorem below go without an invariant.
+
+abbrev pub u8start : U8
+u8start = record { out = []; need = 0; seq = []; lo = 128; hi = 191; bad = false }
+
+abbrev pub u8lead : U8 → ℕ → U8
+u8lead s b =
+    cond (ltb b 128) (record s { out = s.out ++ s.seq ++ [ b ]; seq = [] })
+    (cond (leb 194 b && leb b 223) (record s { out = s.out ++ s.seq; need = 1; seq = [ b ]; lo = 128; hi = 191 })
+    (cond (leb 224 b && leb b 239)
+        (record s { out = s.out ++ s.seq; need = 2; seq = [ b ]; lo = cond (eqb b 224) 160 128; hi = cond (eqb b 237) 159 191 })
+    (cond (leb 240 b && leb b 244)
+        (record s { out = s.out ++ s.seq; need = 3; seq = [ b ]; lo = cond (eqb b 240) 144 128; hi = cond (eqb b 244) 143 191 })
+    (record s { out = s.out ++ s.seq ++ REPL8; seq = []; bad = true }))))
+
+abbrev pub u8step : U8 → ℕ → U8
+u8step s b =
+    cond (eqb s.need 0) (u8lead s b)
+    (cond (leb s.lo b && leb b s.hi)
+        (cond (eqb s.need 1)
+            (record s { out = s.out ++ s.seq ++ [ b ]; need = 0; seq = []; lo = 128; hi = 191 })
+            (record s { need = s.need - 1; seq = s.seq ++ [ b ]; lo = 128; hi = 191 }))
+        (u8lead (record s { out = s.out ++ REPL8; need = 0; seq = []; lo = 128; hi = 191; bad = true }) b))
+
+abbrev pub u8finish : U8 → List ℕ
+u8finish s = cond (eqb s.need 0) (s.out ++ s.seq) (s.out ++ REPL8)
+
+abbrev pub from_utf8 : List ℕ → List ℕ
+from_utf8 l = u8finish (foldl u8step u8start l)
+
+-- The decoder reads the bytes without an error: they are UTF-8 (tested against Python's strict
+-- UTF-8 decoder; `proofs/Encoding.antt` proves that such bytes come out as they are).
+abbrev pub utf8_ok : List ℕ → Bool
+utf8_ok l = not (foldl u8step u8start l).bad && eqb (foldl u8step u8start l).need 0
+
+-- ---- windows-1252: a byte is the character of its number, but 0x80 to 0x9F, which go through
+-- the table the HTML standard also uses for numeric references (`c1`; 0x81, 0x8D, 0x8F, 0x90,
+-- 0x9D are themselves).
+
+abbrev pub w_step : List ℕ → ℕ → List ℕ
+w_step out b = out ++ ent_cp (c1 b)
+
+abbrev pub from_1252 : List ℕ → List ℕ
+from_1252 l = foldl w_step [] l
+
+-- ---- UTF-16 (the Encoding standard's shared UTF-16 decoder)
+--
+-- The state: the output, whether a code unit's first byte has been read (and that byte), and a
+-- lead surrogate waiting for its trail (`hs`: 0 for none, else the lead's number less 0xD7FF).
+-- A trail surrogate without a lead, and a lead without a trail, are U+FFFD (a code unit that is
+-- not the trail is read again); so is an odd last byte or a lead surrogate at the end.
+
+abbrev pub u16start : U16
+u16start = record { out = []; half = false; b0 = 0; hs = 0 }
+
+abbrev pub is_lead : ℕ → Bool
+is_lead u = leb 55296 u && leb u 56319
+
+abbrev pub is_trail : ℕ → Bool
+is_trail u = leb 56320 u && leb u 57343
+
+abbrev pub u16unit : U16 → ℕ → U16
+u16unit s u =
+    cond (is_lead u) (record s { hs = u - 55295 })
+    (cond (is_trail u) (record s { out = s.out ++ REPL8 })
+    (record s { out = s.out ++ ent_cp u }))
+
+abbrev pub u16code : U16 → ℕ → U16
+u16code s u =
+    cond (eqb s.hs 0) (u16unit s u)
+    (cond (is_trail u)
+        (record s { out = s.out ++ ent_cp (65536 + (s.hs - 1) * 1024 + (u - 56320)); hs = 0 })
+        (u16unit (record s { out = s.out ++ REPL8; hs = 0 }) u))
+
+abbrev pub u16step : Bool → U16 → ℕ → U16
+u16step be s b =
+    cond (not s.half) (record s { half = true; b0 = b })
+    (u16code (record s { half = false }) (cond be (s.b0 * 256 + b) (b * 256 + s.b0)))
+
+abbrev pub u16finish : U16 → List ℕ
+u16finish s = cond (s.half || not (eqb s.hs 0)) (s.out ++ REPL8) s.out
+
+abbrev pub from_utf16 : Bool → List ℕ → List ℕ
+from_utf16 be l = u16finish (foldl (u16step be) u16start l)
+
+-- The bytes in encoding e, in UTF-8.
+abbrev pub decode_as : ℕ → List ℕ → List ℕ
+decode_as e l =
+    cond (eqb e 0) (from_utf8 l) (cond (eqb e 1) (from_1252 l) (from_utf16 (eqb e 3) l))
+
+-- ---- Labels (the Encoding standard's "get an encoding"): white space trimmed, ASCII
+-- case-insensitive.
+
+abbrev pub tr_step : List ℕ × List ℕ → ℕ → List ℕ × List ℕ
+tr_step s c =
+    cond (is_ws c) (cond (eqb (length s.0) 0) s (s.0, s.1 ++ [ c ])) (s.0 ++ s.1 ++ [ c ], [])
+
+-- The bytes without white space at either end.
+abbrev pub trim_ws : List ℕ → List ℕ
+trim_ws l = (foldl tr_step ([], []) l).0
+
+abbrev pub is_utf8_label : List ℕ → Bool
+is_utf8_label l =
+    same l [ 117, 110, 105, 99, 111, 100, 101, 45, 49, 45, 49, 45, 117, 116, 102, 45, 56 ]
+    || same l [ 117, 110, 105, 99, 111, 100, 101, 49, 49, 117, 116, 102, 56 ]
+    || same l [ 117, 110, 105, 99, 111, 100, 101, 50, 48, 117, 116, 102, 56 ]
+    || same l [ 117, 116, 102, 45, 56 ]
+    || same l [ 117, 116, 102, 56 ]
+    || same l [ 120, 45, 117, 110, 105, 99, 111, 100, 101, 50, 48, 117, 116, 102, 56 ]
+
+abbrev pub is_w1252_label : List ℕ → Bool
+is_w1252_label l =
+    same l [ 97, 110, 115, 105, 95, 120, 51, 46, 52, 45, 49, 57, 54, 56 ]
+    || same l [ 97, 115, 99, 105, 105 ]
+    || same l [ 99, 112, 49, 50, 53, 50 ]
+    || same l [ 99, 112, 56, 49, 57 ]
+    || same l [ 99, 115, 105, 115, 111, 108, 97, 116, 105, 110, 49 ]
+    || same l [ 105, 98, 109, 56, 49, 57 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 49 ]
+    || same l [ 105, 115, 111, 45, 105, 114, 45, 49, 48, 48 ]
+    || same l [ 105, 115, 111, 56, 56, 53, 57, 45, 49 ]
+    || same l [ 105, 115, 111, 56, 56, 53, 57, 49 ]
+    || same l [ 105, 115, 111, 95, 56, 56, 53, 57, 45, 49 ]
+    || same l [ 105, 115, 111, 95, 56, 56, 53, 57, 45, 49, 58, 49, 57, 56, 55 ]
+    || same l [ 108, 49 ]
+    || same l [ 108, 97, 116, 105, 110, 49 ]
+    || same l [ 117, 115, 45, 97, 115, 99, 105, 105 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 50 ]
+    || same l [ 120, 45, 99, 112, 49, 50, 53, 50 ]
+
+abbrev pub is_u16le_label : List ℕ → Bool
+is_u16le_label l =
+    same l [ 99, 115, 117, 110, 105, 99, 111, 100, 101 ]
+    || same l [ 105, 115, 111, 45, 49, 48, 54, 52, 54, 45, 117, 99, 115, 45, 50 ]
+    || same l [ 117, 99, 115, 45, 50 ]
+    || same l [ 117, 110, 105, 99, 111, 100, 101 ]
+    || same l [ 117, 110, 105, 99, 111, 100, 101, 102, 101, 102, 102 ]
+    || same l [ 117, 116, 102, 45, 49, 54 ]
+    || same l [ 117, 116, 102, 45, 49, 54, 108, 101 ]
+
+abbrev pub is_u16be_label : List ℕ → Bool
+is_u16be_label l =
+    same l [ 117, 110, 105, 99, 111, 100, 101, 102, 102, 102, 101 ]
+    || same l [ 117, 116, 102, 45, 49, 54, 98, 101 ]
+
+abbrev pub is_other_label : List ℕ → Bool
+is_other_label l =
+    same l [ 105, 98, 109, 56, 54, 54 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 50 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 51 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 52 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 53 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 54 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 55 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 56 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 56, 45, 105 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 49, 48 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 49, 51 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 49, 52 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 49, 53 ]
+    || same l [ 105, 115, 111, 45, 56, 56, 53, 57, 45, 49, 54 ]
+    || same l [ 107, 111, 105, 56, 45, 114 ]
+    || same l [ 107, 111, 105, 56, 45, 117 ]
+    || same l [ 109, 97, 99, 105, 110, 116, 111, 115, 104 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 56, 55, 52 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 48 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 49 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 51 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 52 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 53 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 54 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 55 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 56 ]
+    || same l [ 120, 45, 109, 97, 99, 45, 99, 121, 114, 105, 108, 108, 105, 99 ]
+    || same l [ 103, 98, 107 ]
+    || same l [ 103, 98, 49, 56, 48, 51, 48 ]
+    || same l [ 103, 98, 50, 51, 49, 50 ]
+    || same l [ 98, 105, 103, 53 ]
+    || same l [ 98, 105, 103, 53, 45, 104, 107, 115, 99, 115 ]
+    || same l [ 101, 117, 99, 45, 106, 112 ]
+    || same l [ 105, 115, 111, 45, 50, 48, 50, 50, 45, 106, 112 ]
+    || same l [ 115, 104, 105, 102, 116, 95, 106, 105, 115 ]
+    || same l [ 115, 106, 105, 115 ]
+    || same l [ 109, 115, 57, 51, 50 ]
+    || same l [ 119, 105, 110, 100, 111, 119, 115, 45, 51, 49, 106 ]
+    || same l [ 101, 117, 99, 45, 107, 114 ]
+    || same l [ 107, 115, 95, 99, 95, 53, 54, 48, 49, 45, 49, 57, 56, 55 ]
+    || same l [ 120, 45, 117, 115, 101, 114, 45, 100, 101, 102, 105, 110, 101, 100 ]
+    || same l [ 108, 97, 116, 105, 110, 50 ]
+    || same l [ 108, 97, 116, 105, 110, 57 ]
+    || same l [ 107, 111, 105, 56 ]
+    || same l [ 99, 112, 49, 50, 53, 49 ]
+
+abbrev pub label_of : List ℕ → Option ℕ
+label_of v =
+    cond (is_utf8_label (lows (trim_ws v))) (Some 0)
+    (cond (is_w1252_label (lows (trim_ws v))) (Some 1)
+    (cond (is_u16le_label (lows (trim_ws v))) (Some 2)
+    (cond (is_u16be_label (lows (trim_ws v))) (Some 3)
+    (cond (is_other_label (lows (trim_ws v))) (Some 1) None))))
+
+-- ---- The charset in a Content-Type value or a meta element's content (the HTML standard's
+-- "extract a character encoding from a meta element", used for both): the first "charset" (any
+-- case) followed by white space, '=', white space and a value, quoted or ending at white space
+-- or ';'. The state: 0 looking for "charset" (k of its letters matched; it has one 'c', so a
+-- mismatch starts again from 0, or 1 if the byte is 'c'), 1 after it, 2 after '=', 3 in a quoted
+-- value (q the quote), 4 in an unquoted value, 5 found, 6 failed.
+
+abbrev pub cs0 : Cs
+cs0 = record { mode = 0; k = 0; q = 0; val = [] }
+
+abbrev pub cs_letter : ℕ → ℕ
+cs_letter k =
+    cond (eqb k 0) 99 (cond (eqb k 1) 104 (cond (eqb k 2) 97 (cond (eqb k 3) 114 (cond (eqb k 4) 115
+    (cond (eqb k 5) 101 (cond (eqb k 6) 116 0))))))
+
+abbrev pub cs_find : Cs → ℕ → Cs
+cs_find s b =
+    cond (ltb s.k 7 && eqb (lower b) (cs_letter s.k))
+        (cond (eqb s.k 6) (record s { mode = 1; k = 0 }) (record s { k = s.k + 1 }))
+        (record s { k = cond (eqb (lower b) 99) 1 0 })
+
+abbrev pub cs_step : Cs → ℕ → Cs
+cs_step s b =
+    cond (eqb s.mode 0) (cs_find s b)
+    (cond (eqb s.mode 1) (cond (is_ws b) s (cond (eqb b 61) (record s { mode = 2 }) (cs_find (record s { mode = 0; k = 0 }) b)))
+    (cond (eqb s.mode 2)
+        (cond (is_ws b) s (cond (eqb b 34 || eqb b 39) (record s { mode = 3; q = b })
+        (cond (eqb b 59) (record s { mode = 6 }) (record s { mode = 4; val = [ b ] }))))
+    (cond (eqb s.mode 3) (cond (eqb b s.q) (record s { mode = 5 }) (record s { val = s.val ++ [ b ] }))
+    (cond (eqb s.mode 4) (cond (is_ws b || eqb b 59) (record s { mode = 5 }) (record s { val = s.val ++ [ b ] }))
+    s))))
+
+abbrev pub charset_in : List ℕ → Option (List ℕ)
+charset_in l = cond (eqb (foldl cs_step cs0 l).mode 4 || eqb (foldl cs_step cs0 l).mode 5) (Some (foldl cs_step cs0 l).val) None
+
+abbrev pub label_in : Option (List ℕ) → Option ℕ
+label_in None = None
+label_in (Some v) = label_of v
+
+-- The encoding a Content-Type value names (empty: none).
+abbrev pub ct_enc : List ℕ → Option ℕ
+ct_enc ct = label_in (charset_in ct)
+
+-- ---- The prescan (bounded: the first 1024 bytes), by html's own tokenizer: the first `meta`
+-- start tag with a `charset` attribute naming a known encoding, or with `http-equiv` (any case,
+-- white space trimmed) "content-type" and a `content` whose charset names one. UTF-16 found so
+-- means UTF-8 (the standard's rule: a page that can be prescanned is not UTF-16).
+
+abbrev pub w_meta : List ℕ
+w_meta = [ 109, 101, 116, 97 ]
+
+abbrev pub w_charset_attr : List ℕ
+w_charset_attr = [ 99, 104, 97, 114, 115, 101, 116 ]
+
+abbrev pub w_http_equiv : List ℕ
+w_http_equiv = [ 104, 116, 116, 112, 45, 101, 113, 117, 105, 118 ]
+
+abbrev pub w_content : List ℕ
+w_content = [ 99, 111, 110, 116, 101, 110, 116 ]
+
+abbrev pub w_content_type : List ℕ
+w_content_type = [ 99, 111, 110, 116, 101, 110, 116, 45, 116, 121, 112, 101 ]
+
+abbrev pub is_ct : Option (List ℕ) → Bool
+is_ct None = false
+is_ct (Some v) = same (lows (trim_ws v)) w_content_type
+
+abbrev pub charset_opt : Option (List ℕ) → Option (List ℕ)
+charset_opt None = None
+charset_opt (Some v) = charset_in v
+
+abbrev pub pragma : List Attr → Option ℕ
+pragma attrs = cond (is_ct (find_attr w_http_equiv attrs)) (label_in (charset_opt (find_attr w_content attrs))) None
+
+abbrev pub meta_enc : Option (List ℕ) → List Attr → Option ℕ
+meta_enc None attrs = pragma attrs
+meta_enc (Some v) attrs = label_of v
+
+abbrev pub pre_tok : Token → Option ℕ
+pre_tok (Start n attrs) = cond (same n w_meta) (meta_enc (find_attr w_charset_attr attrs) attrs) None
+pre_tok (End _) = None
+pre_tok (Text _) = None
+pre_tok (Comment _) = None
+pre_tok (Doctype _) = None
+
+abbrev pub pre_step : Option ℕ → Token → Option ℕ
+pre_step None t = pre_tok t
+pre_step (Some e) _ = Some e
+
+abbrev pub meta_fix : Option ℕ → Option ℕ
+meta_fix None = None
+meta_fix (Some e) = Some (cond (eqb e 2 || eqb e 3) 0 e)
+
+abbrev pub prescan : List ℕ → Option ℕ
+prescan l = meta_fix (foldl pre_step None (tokenize (take 1024 l)))
+
+-- ---- Sniffing: the encoding and how many bytes of byte order mark to skip. A byte order mark
+-- wins (EF BB BF UTF-8, FE FF UTF-16BE, FF FE UTF-16LE); then the transport's charset (the
+-- Content-Type value the caller passes; empty for none); then the prescan; then UTF-8.
+
+abbrev pub after_bom : Option ℕ → Option ℕ → ℕ × ℕ
+after_bom (Some e) _ = (e, 0)
+after_bom None (Some e) = (e, 0)
+after_bom None None = (0, 0)
+
+abbrev pub sniff : List ℕ → List ℕ → ℕ × ℕ
+sniff l ct =
+    cond (eqb (get_or l 0 0) 239 && eqb (get_or l 1 0) 187 && eqb (get_or l 2 0) 191) (0, 3)
+    (cond (eqb (get_or l 0 0) 254 && eqb (get_or l 1 0) 255) (3, 2)
+    (cond (eqb (get_or l 0 0) 255 && eqb (get_or l 1 0) 254) (2, 2)
+    (after_bom (ct_enc ct) (prescan l))))
+
+-- A page's bytes, with the Content-Type value it came with, in UTF-8.
+abbrev pub decode_page : List ℕ → List ℕ → List ℕ
+decode_page l ct = decode_as (sniff l ct).0 (drop (sniff l ct).1 l)

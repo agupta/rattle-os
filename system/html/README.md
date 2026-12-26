@@ -21,6 +21,18 @@ pub fn resolve_url(base: &[u8], r: &[u8]) -> Vec<u8>          // RFC 3986 §5.2;
 pub fn link_target(base: &[u8], href: &[u8]) -> Vec<u8>       // ≡ specs.link_target
 pub fn forms(toks: &[Token], base: &[u8]) -> Vec<Form>       // value, from (wave 17)
 pub fn parts / recompose / remove_dots / transform           // the steps of RFC 3986 §5.2
+// wave 55: encodings (specs/Encoding.antt); each ≡ its spec
+pub fn decode_page(html: &[u8], ct: &[u8]) -> Vec<u8>         // sniff, then decode to UTF-8
+pub fn sniff(html: &[u8], ct: &[u8]) -> (usize, usize)        // (encoding, BOM length)
+pub fn tokenize_ct(html: &[u8], ct: &[u8]) -> Vec<Token>      // tokenize(decode_page(html, ct))
+pub fn page_ct(html, ct, base, ext, imps, columns) -> Document // page_i of the decoded bytes
+pub fn from_utf8 / from_1252 / from_utf16 / decode_as / utf8_ok / label_of / charset_in / ct_enc / prescan
+// wave 55: head metadata (specs/Head.antt); each ≡ its spec; nothing resolved or fetched
+pub fn base_href(toks: &[Token]) -> Option<Vec<u8>>
+pub fn refresh(toks: &[Token]) -> Option<(usize, Vec<u8>)>    // parse_refresh(content)
+pub fn icons(toks: &[Token]) -> Vec<Vec<u8>>
+pub fn viewport(toks: &[Token]) -> Option<Vec<(Vec<u8>, Vec<u8>)>>  // parse_viewport(content)
+pub fn pick_source(srcset, sizes, src: &[u8], vw: usize, dpr: usize) -> Option<Vec<u8>>  // slot(sizes, vw)
 
 pub enum Token { Start(Vec<u8>, Vec<Attr>), End(Vec<u8>), Text(Vec<u8>), Comment(Vec<u8>), Doctype(Vec<u8>) }
 pub struct Attr { pub name: Vec<u8>, pub value: Vec<u8> }
@@ -31,24 +43,215 @@ pub struct Form { pub action: Vec<u8>, pub post: bool, pub fields: Vec<Field> }
 
 To show a page: `doc::print(&html::page(bytes, url))`, or lay it out with `doc`'s view.
 
-### The tokenizer (`specs/Lex.antt`)
+### The tokenizer (`specs/Token.antt`, wave 55)
 
-A byte machine, total on any bytes: no input is an error. Tag and attribute names are
-lower-cased. Attribute values may be double-quoted, single-quoted or unquoted, or missing.
-Character references are replaced in text and attribute values (`decode`). Comments
-(`<!-- -->`), declarations (`<!DOCTYPE …>`, `<!…>`) and bogus comments (`<?…>`, `</ …>`) become
-`Comment`/`Doctype` tokens. (Wave 23) a `style` element's contents, and (wave 29) a `script`
-element's (until wave 29 they were dropped), are the `Comment` token right after its start tag, up to
-the matching end tag in any case (nothing else can come between, so a style sheet or a script is
-told from a comment by its place). Markup left unfinished at the end of the input is kept as text, except an unfinished
-`script`/`style`, which is dropped. A `<` not followed by a letter, `/`, `!` or `?` is text, and `</>` is dropped.
+The HTML standard's tokenizer (section 13.2.5) as a byte machine: 53 modes, one per state of the
+standard (listed in the spec's header), each a spec function of the state and a byte
+(`data_step`, `tag_open`, ..., `double_escape_end`), grouped by `tag_step`, `comment_step`,
+`raw_step`, `script_step`; `step` adds the input stream preprocessing (CR LF and a lone CR are
+LF); `finish` is the standard's end of file in every state; `tokenize bytes = finish (foldl step
+lstart bytes)`. Every method of `src/lex.rt` equals the spec function of its name, and
+`tokenize`'s clause is still `result ≡ specs.tokenize bytes` (`specs/Lex.antt` now re-exports
+the names other modules import). Total on any bytes: no input is an error.
 
-### Character references (`specs/Entity.antt`)
+- Tag and attribute names are ASCII-lowercased; a NUL becomes U+FFFD everywhere but in data-state
+  text. Attribute values: double-quoted, single-quoted, unquoted or missing; `/` in a tag only
+  matters before `>`; a later attribute of a name the tag already has is dropped (the standard's
+  duplicate-attribute rule); `<a =b>` has an attribute named `=b`. Attributes of an end tag are
+  read and dropped.
+- `<` not followed by a letter, `!`, `/` or `?` is text; `</>` is dropped; `</` and a non-letter,
+  and `<?`, start a bogus comment (its data from the byte after `<`/`</`). After `<!`: `--`
+  starts a comment, `DOCTYPE` (any case) a DOCTYPE, anything else (`<!x>`, `<![CDATA[`) a bogus
+  comment. Comments end at `-->` or `--!>`; `<!-->` and `<!--->` are empty comments.
+- DOCTYPE: one state for the standard's eleven: it ends at its first `>`, and its token holds the
+  content after `<!` as written (`DOCTYPE html`), as before.
+- RCDATA (`title`, `textarea`), RAWTEXT (`style`, `xmp`, `iframe`, `noembed`, `noframes`), script
+  data with its escaped and double-escaped states (`<!--`, `<script>` inside, `-->`), PLAINTEXT:
+  entered after the start tag by its name (the standard leaves this to the tree builder; there is
+  none, so svg/math `title`/`style` are read so too, and `noscript` is markup, as with scripting
+  off). The content up to the appropriate end tag (`</` the element's name in any case, then
+  white space, `/` or `>`) is one token right after the start tag (`raw_tok`): RCDATA text with
+  references replaced; `xmp`, `plaintext` text as written; `style`, `script`, `iframe`,
+  `noembed`, `noframes` a `Comment` (a sheet or script is told from a comment by its place, as
+  since waves 23 and 29; fallback content is not shown).
+- End of input: `<` or `</` is text; a tag not finished is dropped; a comment, bogus comment or
+  DOCTYPE is emitted as it is; RCDATA, RAWTEXT, PLAINTEXT content is emitted (a partial end tag
+  included); a script not finished is dropped (the tree builder marks such a script "already
+  started", so it never runs).
+- Character references: in data-state text and RCDATA (`decode`) and in attribute values
+  (`decode_refs true`): see below.
 
-`&#NN;` and `&#xHH;` (0, surrogates and values past U+10FFFF become U+FFFD; huge numbers saturate),
-and a table of 21 names: `amp lt gt quot apos nbsp copy reg trade mdash ndash hellip lsquo rsquo
-ldquo rdquo laquo raquo middot bull times`. The `;` is required, and a reference longer than 32
-bytes, or not in the table, is kept as written.
+Proved: every function of `src/lex.rt` equals its spec function (the default tactic; loop
+invariants for `has_name` and `tokenize`'s fold). Tested: `src/toktests.rt`, 373 cases in
+html5lib's style (see "Conformance corpus" below), `attribute_refs`, and the page corpus.
+
+**Restated (wave 55):** `specs.tokenize` (a new machine; the old one, `specs/Lex.antt` of waves 1
+to 54, is gone). Differences of meaning from the old tokenizer: `title`/`textarea` content is text
+(was markup); `xmp`/`plaintext` content is text and `iframe`/`noembed`/`noframes` content a
+comment (were markup); `<!x>` is a comment (was a DOCTYPE token); `<?x>`'s comment keeps the `?`;
+a tag the input ends in is dropped (was text); CR LF is LF; NUL is U+FFFD outside text; duplicate
+attributes are dropped (were kept: `find_attr` read the first, so nothing that reads attributes
+changes); a script's `<!-- <script> -->` states; style content at the end of input is a comment
+(was dropped). The page corpus changed in one place: `model/pages/inline.html` has markup in its
+`title`, which is now shown as written (`# Inline <b>styles</b> and links`): that page relied on
+the old tokenizer reading markup in `title`.
+
+### Conformance corpus (`src/toktests.rt`, `model/reftok.py`, `model/gen_toktests.py`, wave 55)
+
+373 tokenizer cases in the style of html5lib's tokenizer tests (an input and the token list it
+gives), written here: html5lib is not on this machine and no case is copied from it.
+
+- 100 hand-worked cases (`HAND`): an input and the tokens worked out by hand from the
+  standard's tokenizer states, covering data, tag open, end tag open, tag name, the attribute
+  states (unquoted, quoted, missing values, `=` first, duplicates, `/`), bogus comments, the
+  comment states (`<!-->`, `<!--->`, `--!>`, `--!`, EOF after `-` and `--`), DOCTYPE, RCDATA,
+  RAWTEXT, script data with escapes, PLAINTEXT, NUL, CR and CRLF, references, and EOF in each.
+- 153 more inputs (`MORE`) whose tokens are those of `model/reftok.py`, and 120 random inputs
+  from HTML-like pieces (fixed seed).
+- `model/reftok.py` is a separate reference tokenizer, written from the standard's
+  tokenization section in another style (lookahead by position instead of a byte machine; its
+  character references read Python's `html.entities.html5` directly). The generator stops if a
+  hand-worked case disagrees with it. The Rattle test checks html's tokenizer against every
+  case (`tools/rbuild test //html:all`).
+- Informative only (not a gate): `python3 model/gen_toktests.py --compare` compares the
+  reference tokenizer with Python's `html.parser`. They differ on 139 of the 373 cases, all
+  where `html.parser` is not the standard's tokenizer: it keeps CR and NUL; keeps duplicate
+  attributes; reads markup inside `title`, `textarea`, `xmp`, `iframe`, `noembed`,
+  `noframes` and `plaintext`; gives `script`/`style` content as text (html gives a `Comment`
+  token by design); has no script escape states (`<!--<script>` inside a script); ends
+  comments only at `-->` (not `--!>`, `<!-->`); reads `</ x>` as an end tag and `<a\0b>` as
+  text; and treats unfinished markup at the end of the input in its own way.
+
+### Encodings (`specs/Encoding.antt`, `src/encoding.rt`, wave 55)
+
+A page's bytes are decoded to UTF-8 before tokenizing by the new entry points `decode_page`,
+`tokenize_ct` and `page_ct`, which take the HTTP Content-Type value the page came with (empty
+for none). The old entry points (`tokenize`, `page`, `page_c`, `page_i`, ...) are unchanged:
+they read the bytes as they come, as UTF-8 (nav still calls them; switching nav to `page_ct` is
+nav's change).
+
+- Sniffing (`sniff`), after the HTML standard's encoding sniffing algorithm: a byte order mark
+  wins (EF BB BF UTF-8, FE FF UTF-16BE, FF FE UTF-16LE; it is skipped); then the Content-Type's
+  `charset`; then the prescan; then UTF-8.
+- The prescan is bounded: the first 1024 bytes, read by html's own tokenizer (not the
+  standard's separate prescan algorithm): the first `meta` with a `charset` naming a known
+  encoding, or with `http-equiv` "content-type" and a `content` whose charset names one; UTF-16
+  found so means UTF-8. Where this differs from the standard's prescan: a `meta` inside
+  `script`/`style`/`title`/`textarea` content is not seen; attribute values have their
+  references replaced; when a `meta` has both, `charset` is used whatever the attribute order.
+- Charset in a Content-Type value or a meta `content` (`charset_in`): the standard's "extract a
+  character encoding from a meta element", used for both (so `text/html;xcharset=a` counts).
+- Labels (`label_of`): white space trimmed, ASCII case-insensitive; the Encoding standard's
+  labels of UTF-8, windows-1252 (incl. ISO-8859-1, US-ASCII), UTF-16LE (incl. "utf-16") and
+  UTF-16BE. **Fallback:** the labels of the standard's other encodings that are listed in
+  `is_other_label` (ISO-8859-2 to -16, KOI8, the other windows code pages, macintosh,
+  x-mac-cyrillic, GBK, gb18030, gb2312, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR,
+  x-user-defined, and a few aliases) mean windows-1252: those encodings are not decoded. Other
+  labels (the replacement encoding's among them) are ignored, as the standard ignores unknown
+  labels.
+- Decoders: UTF-8 (`from_utf8`: the Encoding standard's decoder: lower and upper boundaries,
+  one U+FFFD per error, the byte that cut a character short read again), windows-1252
+  (`from_1252`, the standard's table, 0x80 to 0x9F through the same table as numeric
+  references), UTF-16LE/BE (`from_utf16`: the shared UTF-16 decoder: unpaired surrogates and an
+  odd last byte are U+FFFD).
+
+Proved: every function equals its spec function, total (no `requires`, no `#[partial]`), so
+every input decodes. **The identity theorem** (`proofs/Encoding.antt`): `utf8-identity :
+utf8_ok l ≡ true → from_utf8 l ≡ l`: bytes that the decoder reads without an error come out as
+they are; `page-identity`: so does `decode_page l ct` when the transport and the prescan name
+UTF-8 or nothing and the bytes do not start with EF (a UTF-8 byte order mark, which is
+skipped); `utf8-not-fe-ff`: such bytes never start with a UTF-16 byte order mark. That
+`utf8_ok` is UTF-8's own well-formedness is tested, not proved (it is the decoder's "no error"):
+`src/enctests.rt` compares `utf8_ok` with Python's strict UTF-8 decoder and `from_utf8` with
+its `"replace"` decoding on 240 inputs, every byte of windows-1252 with Python's cp1252 (but the
+five bytes cp1252 leaves undefined), 228 UTF-16 inputs both ways with Python's, and 60
+hand-worked cases of labels, the charset extractor, sniffing and whole pages
+(`model/gen_enctests.py`).
+
+### Head metadata (`specs/Head.antt`, `src/head.rt`, wave 55)
+
+Helpers over the tokens for the browser: html itself shows none of this, and nothing here is
+resolved or fetched (the caller resolves each URL against the page's address, or against
+`base_href`).
+
+- `base_href`: the `href` of the first `base` element that has one.
+- `refresh` / `parse_refresh`: the first `meta http-equiv=refresh` (any case) whose content
+  parses, as (seconds, URL; empty for the page itself). After the standard's shared
+  declarative refresh steps: white space; digits (or a '.') then digits and dots, which are
+  skipped (`1.5` is 1 second); then the end, or white space or one ';' or ',' and the URL,
+  which may be written `url=` (any case, white space around '='); a URL that starts with a
+  quote ends at the next one. Departure: where the standard's steps read part of "url" and then
+  fail to find '=' (`2;urlx`), html keeps the whole rest as the URL.
+- `icons`: the `href` of every `link` whose `rel` has the word "icon" (so `shortcut icon`
+  counts), in order. `sizes` and `type` are not read.
+- `viewport` / `parse_viewport`: the first `meta name=viewport` content as key=value pairs,
+  split at ',' and ';' (keys in lower case, white space at the ends dropped). Values are not
+  interpreted (no `device-width` arithmetic).
+- `pick_source(srcset, sizes, src, vw, dpr)`: the URL an `img` shows for a viewport `vw` CSS
+  pixels wide and `dpr` hundredths of device pixels per CSS pixel. `srcset` is read after the
+  standard's "parse a srcset attribute", simplified: candidates are separated by commas, a URL
+  ends at white space (trailing commas end it with no descriptor), at most one descriptor `Nx`
+  or `Nw` (a candidate with another one, or two, is dropped). `sizes` (`slot`): the first entry
+  whose condition holds and whose length is valid; conditions are only `(max-width: L)` and
+  `(min-width: L)`; lengths are px, em (16px) and vw; none: 100vw. The choice (the standard
+  leaves it to the user agent): density in hundredths (a width candidate's is its width over
+  the slot width), the least density at least `dpr`, or failing that the greatest; the first of
+  equals; `src` is a 1x candidate after the srcset's.
+- **Missing:** `<picture>` and `<source>` (`media`, `type`, `srcset` on `source`) are not read:
+  a `picture` shows its `img` as any `img`. The document builder does not call `pick_source`
+  (doc's image blocks still take `src`).
+
+Proved: each function equals its spec function, total. Tested: `src/headtests.rt` (49
+hand-worked cases).
+
+### Character references (`specs/Entity.antt`, wave 55)
+
+`decode` is the HTML standard's character reference states as one function, `decode_refs a`
+(`a`: inside an attribute value), proved equal to the code (`entity::decode_refs`, total; the
+`decode` clause `result ≡ specs.decode text`, with `specs.decode = decode_refs false`).
+
+- Every `&` starts a reference (`ref_at a r`, `r` the bytes after it): what it becomes and how
+  many bytes it takes; the bytes after are read on. One that stands for nothing is the `&` alone,
+  so the bytes stay as written (the standard's "flush code points consumed" and "ambiguous
+  ampersand").
+- Numeric: `#` and decimal digits, or `#x`/`#X` and hex digits, as many as there are, then a `;`
+  if there is one (taken; missing, the reference still counts). The value saturates at 0x110000;
+  `fix`: 0, surrogates and values past U+10FFFF become U+FFFD, 0x80–0x9F go through the
+  standard's table (`c1`: `&#128;` is `€`; 0x81, 0x8D, 0x8F, 0x90, 0x9D have no row and stay),
+  everything else (noncharacters, other controls) stands for itself. `&#` or `&#x` without a
+  digit stands for nothing.
+- Named: the longest name of the standard's table that the input starts with (`longest`, a fold
+  over the entries). The table is the whole of the standard's list: 2,231 names, the 106 legacy
+  ones without `;` included (`&amp`, `&eacute`, `&not`, so `&notit;` is `¬it;`). In an attribute
+  value a name without `;` followed by `=` or a letter or digit stands for nothing (`?a=1&copy=2`
+  stays as written; in text it is `©=2`).
+- The table: `data/entities.txt` (one line per name, sorted: the name, then one or two code points
+  in hex) was written by `data/gen_entities.py list` from Python's `html.entities.html5` (the
+  standard's table as the Python standard library carries it; nothing was downloaded), sha256
+  `814f4a6e3879cf9b6111d38e34c12eb28a969260b71ec726a51557b2539dc745`. `gen_entities.py rt` writes
+  `src/enttab.rt` from it (names packed 16 bytes to a `u128`, two per entry; lengths; code
+  points) and `gen_entities.py check` checks both the checksum and that the committed files are
+  what the script writes. No entry was left out. The specs read the code's constants
+  (`enttab-NAMES`, `-LENS`, `-CP1`, `-CP2`), so the spec's table is the generated one by
+  definition; that it is the standard's rests on the generator and on the tests below.
+
+Proved (`proofs/Entity.antt`): every function of `src/entity.rt` equals its spec: the table
+reads, `ent_starts` (`starts (ent_name i) r`; lemma `starts-step`), `longest` (clauses `value`,
+`small`: the entry is below 2231, `hit`: the input starts with its name; lemmas `lm-take`,
+`lm-short`, `lm-miss`, `ent_upto-succ`), `num_part`, `named` (clause `fits`: a reference takes no
+more bytes than there are; `starts-length`, `length-ent_bytes`), `reference`, `decode_refs` (lemmas
+`dr-fuel`: the fuel of `dr` does not matter past the input's length; `decode_refs-amp`,
+`decode_refs-other`: one step of the input). Tested: `enttests.rt` (generated by
+`gen_entities.py tests`) decodes every one of the 2,231 names followed by a space and compares
+with Python's `html.unescape`; `decode_refs_rules` (numeric edge cases, the C1 table, saturation,
+leading zeros, legacy names, longest match, nested-looking references, cut-off references) and
+`attribute_refs` (the attribute exception through `tokenize`).
+
+**Restated (wave 55):** `specs.decode` (was a byte machine over `Refs` with a 21-name table, `;`
+required, references longer than 32 bytes kept); `tokenize`'s spec reads attribute values with
+`decode_refs true` (was `decode`). The struct `Refs` is gone. Downstream, no statement changed;
+only what `decode` returns on references the old table did not have (see "What changed
+downstream" below).
 
 ### UTF-8 to ASCII (`specs/Ascii.antt`)
 
@@ -774,21 +977,30 @@ block of its own, as before); a linked sheet's `media` attribute, `@import` (lis
 rel="alternate stylesheet">` (only a `rel` that is exactly `stylesheet`, in any case, counts);
 `color: initial` gives css's initial black, not doc's colour.
 
-CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25) and the wave 37 properties above; scripts; images inline in text (an image is a block of its own), `srcset`,
-`picture`, `width`/`height`; table layout
+CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25) and the wave 37 properties above; scripts; images inline in text (an image is a block of its own), `srcset` in the document (wave 55's
+`pick_source` chooses a candidate, but the builder still shows `src`), `picture`/`source`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
 `type`, `li`'s `value`; controls outside forms (a `select`'s options outside a form show as text), `multiple`, `optgroup`, `form=`; `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
-unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); character encodings
-other than UTF-8 and `<meta charset>`; named references outside the table, references without `;`,
-and the Windows-1252 mapping of `&#128;`–`&#159;`; `<base href>`; the `hidden` attribute; `textarea`/`title` RCDATA (markup inside `<title>` is parsed as tags);
+unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); encodings other than
+UTF-8, windows-1252 and UTF-16 (wave 55: their labels fall back to windows-1252), and any decoding
+at all on the old entry points (`tokenize`, `page*`: bytes as UTF-8); `<base href>` in the document
+(`base_href` gives it, links still resolve against the page's address); the `hidden` attribute;
 resolution of internationalised host names.
 
 ## What is proved
 
 The build checks all of this (`tools/rbuild build //html/...`).
 
-- `tokenize`: `result ≡ specs.tokenize bytes`, for every input (no `requires`).
+- `tokenize`: `result ≡ specs.tokenize bytes`, for every input (no `requires`); since wave 55
+  `specs.tokenize` is the standard's tokenizer states as a byte machine (`specs/Token.antt`,
+  above), and every method of `src/lex.rt` equals its spec function.
+- (Wave 55) Character references: `decode` and `decode_refs` equal `specs/Entity.antt`'s
+  `decode`/`decode_refs` over the standard's full table of 2231 names (longest match, the
+  attribute exception, numeric references with the C1 table): see "Character references".
+- (Wave 55) Encodings: every function of `src/encoding.rt` equals its spec; the identity theorems
+  `utf8-identity`, `page-identity`, `utf8-not-fe-ff` (`proofs/Encoding.antt`).
+- (Wave 55) Head metadata: every function of `src/head.rt` equals its spec (`specs/Head.antt`).
 - `decode`, `ascii`, `resolve_url`, `remove_dots`, `transform`, `parts`, `recompose`,
   `link_target`: each equal to its spec. `resolve_url` is the RFC's §5.2.2 algorithm, with
   §5.2.3 `merge` and §5.2.4 `remove_dot_segments` written as in the RFC (`specs/Url.antt`);
@@ -874,7 +1086,10 @@ The build checks all of this (`tools/rbuild build //html/...`).
 
 ## Only tested
 
-`src/tests.rt` and `src/pages.rt` (46 tests, `tools/rbuild test //html:all`).
+`src/tests.rt`, `src/pages.rt` and, since wave 55, `src/enttests.rt` (every name of the
+reference table), `src/toktests.rt` (373 tokenizer cases), `src/enctests.rt` (771 decoder and
+sniffing cases), `src/headtests.rt` (49 head metadata cases): 231 tests,
+`tools/rbuild test //html:all`.
 
 - All 42 normal and abnormal examples of RFC 3986 §5.4.
 - Eight pages written for the tests (`model/pages/`: an example.com-shaped page, nested lists
@@ -899,16 +1114,28 @@ The build checks all of this (`tools/rbuild build //html/...`).
 
 The model avoids the places where `html.parser` differs from this crate by design: references
 without `;`, names outside the table, C1 numeric references, unfinished markup at the end of
-the input.
+the input. Since wave 55 the model also reads `title`/`textarea` as RCDATA and `xmp`, `iframe`,
+`noembed`, `noframes` raw, as html's tokenizer does (html.parser reads only `script` and `style`
+so).
 
 ## Not established
 
-- That the spec tokenizer agrees with the HTML standard's tokenizer. It is simpler, and the
-  tests compare it with `html.parser` on the pages above only.
+- That the spec tokenizer (`specs/Token.antt`) is the HTML standard's tokenizer. It is written
+  from the standard's states, and checked against 373 cases (100 worked out by hand) and a
+  separate reference tokenizer, but not proved equal to the standard's text, which is prose. Known
+  departures: the eleven DOCTYPE states are one (a DOCTYPE token keeps its content as written,
+  with no name, public or system identifier and no force-quirks flag); with no tree builder, the
+  switch into RCDATA/RAWTEXT/script data/PLAINTEXT goes by the start tag's name alone (also in
+  svg/math, and `noscript` as with scripting off), and `<![CDATA[` is always a bogus comment
+  (the standard's answer outside foreign content); a script the input ends in is dropped; parse
+  errors are not reported.
+- That `utf8_ok` is UTF-8's well-formedness (it is the decoder's "no error"; tested against
+  Python's strict decoder), and that the label lists are the Encoding standard's (copied by
+  hand, not generated: there is no local copy of its table).
 - That `ascii`'s table is complete for "obvious equivalents". It is a choice (and since wave 11
   pages do not use it).
-- That a page's bytes are valid UTF-8: they are kept as they come, and doc's layout shows
-  ill-formed sequences as U+FFFD.
+- That a page's bytes are valid UTF-8 on the old entry points: they are kept as they come, and
+  doc's layout shows ill-formed sequences as U+FFFD (the wave 55 entry points decode them).
 - Anything about speed or memory. Work is linear in the page apart from `Vec` copies, but this
   is not proved.
 - That link-line labels are the text of their link. Labels are excluded from `text`, and
@@ -925,3 +1152,67 @@ the input.
   page whose `title` comes first, is that heading).
 - That the styles shown are those of the page's tags (tested only; the theorems say mark-up adds
   and drops no word and that spans come from hrefs in order).
+
+## What changed downstream (wave 55)
+
+Every public function keeps its signature and its `ensures`. These spec functions give other
+results now:
+
+- `specs.tokenize` (now `specs/Token.antt`; `specs/Lex.antt` re-exports it with `step`, `lstart`,
+  `w_style`, `w_script`). dom (`specs/Build.antt`, `specs/Lib.antt`) and nav (`lemmas/Html.antt`)
+  use it only as an opaque function, and their proofs go through unchanged. What it gives
+  differently is listed under the tokenizer above.
+- `specs.decode` and `specs.decode_refs` (the full reference table, the C1 table, the attribute
+  exception). `specs.tokenize` uses them, so text and attribute values with references
+  outside the old 21 names, or without `;`, decode differently.
+- Through `specs.tokenize`: `specs.to_document*`, `page*`, `title_of`, `forms`, `sheet_links`,
+  `scripts`, and the rest that read tokens, for pages that hit any of these differences.
+- Removed: the old tokenizer's spec functions in `specs/Lex.antt` and the `Refs` machine and
+  21-name table in `specs/Entity.antt` (no other crate imported them).
+
+Test outputs that moved: one, html's `pages::page_inline` (`model/pages/inline.html` has `<b>`
+inside its `title`, which is now RCDATA, so the first heading reads `# Inline <b>styles</b> and
+links`; `model/model.py` was taught RCDATA/RAWTEXT and `src/pages.rt` regenerated). dom, nav,
+render and desktop tests pass unchanged (`tools/rbuild test //...`), and so does `make test`
+(below).
+
+## Mutation checks (wave 55)
+
+Each was applied, checked, and undone (all caught):
+
+| # | Mutation | Kind | Caught by |
+|---|----------|------|-----------|
+| M1 | `c1`: 0x80 → U+20AD (code only) | code ≢ spec | `entity-c1` goals |
+| M2 | `longest`: `<` → `<=` (code only) | code ≢ spec | `entity-longest` loop goal |
+| M3 | `is_rcdata` without `textarea` (code only) | code ≢ spec | `lex-is_rcdata` goals |
+| M4 | UTF-8 lower boundary after E0: 0xA0 → 0x80 (code only) | code ≢ spec | `encoding-impl-U8-lead` goals |
+| M5 | `dens` ignores the slot width (code only) | code ≢ spec | `head-dens` goals |
+| M6 | UTF-8 error does not set `bad` (spec and code) | theorem | `proofs/Encoding.antt` (`lead-ok`/`step-ok` no longer type) |
+| M7 | `textarea` not RCDATA (spec and code) | meaning | `toktests::tokens_009` |
+| M8 | windows-1252 without the C1 table (spec and code) | meaning | `enctests::w1252_00`, `page_00` |
+| M9 | refresh URL: single quotes kept (spec and code) | meaning | `headtests::refresh_contents` |
+| M10 | duplicate attributes kept (spec and code) | meaning | `toktests::tokens_003` |
+
+## What dom's tree builder should do next
+
+html now gives the standard's tokens; dom's builder (dom `specs/Build.antt`) is still html's
+simple nesting rules (`sy_keep`, `sy_autoclose`, `sy_void`), not the standard's tree
+construction. Next, in order of what pages need:
+
+1. The implied `html`, `head` and `body` elements (the "initial", "before html", "before head",
+   "in head", "after head" modes): text and body elements before `<body>` open `body`; `meta`,
+   `link`, `title`, `style`, `script`, `base` go to `head`; a second `html`/`body` start tag
+   merges its attributes.
+2. The tokenizer switch driven by the tree builder: then RCDATA/RAWTEXT apply only in HTML
+   content (`svg`/`math` `title` and `style` are markup), `noscript` follows the scripting flag,
+   and `<![CDATA[` is CDATA in foreign content. This needs html's tokenizer to take the
+   builder's "adjusted current node" (a new entry point, e.g. a tokenizer step that takes the
+   switch from the caller).
+3. "in body": implied end tags (`p` closed by block starts, `li`/`dd`/`dt`/`option` closed by
+   their siblings), the list of active formatting elements and the adoption agency algorithm
+   (`<b><i></b></i>`), `isindex`/`image` oddities, foster parenting.
+4. "in table", "in table body", "in row", "in cell", "in caption", "in column group",
+   "in select", "in select in table", "in template", "in frameset", "after body",
+   "after after body": the insertion modes it lacks entirely.
+5. Quirks mode from the DOCTYPE (needs the DOCTYPE's name and identifiers, which html's single
+   DOCTYPE state does not split out yet).

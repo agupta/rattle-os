@@ -1,9 +1,100 @@
-//! The tokenizer (`specs/Lex.antt`). Each method equals the spec function of the same name.
+//! The tokenizer (`specs/Token.antt`): the HTML standard's tokenizer states, one byte at a time.
+//! Each method equals the spec function of the same name.
 
-use crate::bytes::{copy, is_letter, is_ws, lower, push_all, same};
-use crate::entity::decode;
+use crate::bytes::{copy, is_letter, is_ws, lower, push_all, same, starts};
+use crate::forms::lows;
+use crate::entity::{decode, decode_refs};
 use crate::{Attr, Lexer, Token};
 use std::mem;
+
+/// `v` with byte `b`, a NUL as U+FFFD (`specs.nul`).
+fn push_nul(v: &mut Vec<u8>, b: u8)
+    ensures { v.new ≡ v.old ++ specs.nul b }
+{
+    if b == 0 {
+        v.push(239);
+        v.push(191);
+        v.push(189);
+    } else {
+        v.push(b);
+    }
+}
+
+fn is_rcdata(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_rcdata n.now }
+{
+    same(n, b"title") || same(n, b"textarea")
+}
+
+fn is_rawtext(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_rawtext n.now }
+{
+    same(n, b"style") || same(n, b"xmp") || same(n, b"iframe") || same(n, b"noembed") || same(n, b"noframes")
+}
+
+fn raw_mode(n: &[u8]) -> usize
+    ensures { result ≡ specs.raw_mode n.now }
+{
+    if is_rcdata(n) {
+        return 26;
+    }
+    if is_rawtext(n) {
+        return 30;
+    }
+    if same(n, b"script") {
+        return 34;
+    }
+    if same(n, b"plaintext") {
+        return 52;
+    }
+    0
+}
+
+/// Appends the token of a raw element's content (`specs.raw_tok`).
+fn raw_tok(toks: &mut Vec<Token>, n: &[u8], body: Vec<u8>)
+    ensures { toks.new ≡ toks.old ++ specs.raw_tok n.now body }
+{
+    if is_rcdata(n) {
+        if body.len() != 0 {
+            toks.push(Token::Text(decode(body.as_slice())));
+        }
+        return;
+    }
+    if same(n, b"xmp") || same(n, b"plaintext") {
+        if body.len() != 0 {
+            toks.push(Token::Text(body));
+        }
+        return;
+    }
+    toks.push(Token::Comment(body));
+}
+
+fn starts_ci(p: &[u8], w: &[u8]) -> bool
+    ensures { result ≡ specs.starts_ci p.now w.now }
+{
+    let lp = lows(p);
+    starts(lp.as_slice(), w)
+}
+
+fn has_name(attrs: &[Attr], n: &[u8]) -> bool
+    ensures { result ≡ specs.has_name attrs.now n.now }
+{
+    for a in attrs {
+        if same(a.name.as_slice(), n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `bytes` followed by `b`.
+fn with(bytes: &[u8], b: u8) -> Vec<u8>
+    ensures { result ≡ bytes.now ++ [ b ] }
+{
+    let mut v = copy(bytes);
+    v.push(b);
+    v
+}
 
 impl Lexer {
     fn new() -> Lexer
@@ -13,17 +104,19 @@ impl Lexer {
             mode: 0,
             toks: Vec::new(),
             text: Vec::new(),
-            raw: Vec::new(),
             name: Vec::new(),
             is_end: false,
             attrs: Vec::new(),
             aname: Vec::new(),
             aval: Vec::new(),
-            dashes: 0,
             body: Vec::new(),
-            close: Vec::new(),
+            buf: Vec::new(),
+            last: Vec::new(),
+            cr: false,
         }
     }
+
+    // ---- Emitting tokens
 
     fn flush_text(&mut self)
         ensures { self.new ≡ specs.flush_text self.old }
@@ -34,35 +127,52 @@ impl Lexer {
         }
     }
 
+    fn push_attr(&mut self)
+        ensures { self.new ≡ specs.push_attr self.old }
+    {
+        if self.aname.len() == 0 {
+            return;
+        }
+        let name = mem::replace(&mut self.aname, Vec::new());
+        let v = mem::replace(&mut self.aval, Vec::new());
+        if has_name(self.attrs.as_slice(), name.as_slice()) {
+            return;
+        }
+        self.attrs.push(Attr { name, value: decode_refs(v.as_slice(), true) });
+    }
+
+    fn start_attr(&mut self, b: u8)
+        ensures { self.new ≡ specs.start_attr self.old b }
+    {
+        self.push_attr();
+        self.mode = 5;
+        let mut n = Vec::new();
+        push_nul(&mut n, lower(b));
+        self.aname = n;
+        self.aval = Vec::new();
+    }
+
     fn put_tag(&mut self)
         ensures { self.new ≡ specs.put_tag self.old }
     {
         let name = mem::replace(&mut self.name, Vec::new());
         let attrs = mem::replace(&mut self.attrs, Vec::new());
-        self.raw = Vec::new();
         if self.is_end {
             self.toks.push(Token::End(name));
             self.mode = 0;
+            self.is_end = false;
             return;
         }
-        if same(name.as_slice(), b"script") || same(name.as_slice(), b"style") {
-            let mut close = Vec::new();
-            close.push(60);
-            close.push(47);
-            push_all(&mut close, name.as_slice());
-            self.close = close;
-            self.toks.push(Token::Start(name, attrs));
-            self.mode = 18;
-            self.body = Vec::new();
-            return;
-        }
+        self.mode = raw_mode(name.as_slice());
+        self.last = copy(name.as_slice());
+        self.body = Vec::new();
         self.toks.push(Token::Start(name, attrs));
-        self.mode = 0;
     }
 
     fn emit_tag(&mut self)
         ensures { self.new ≡ specs.emit_tag self.old }
     {
+        self.push_attr();
         self.flush_text();
         self.put_tag();
     }
@@ -74,234 +184,39 @@ impl Lexer {
         let body = mem::replace(&mut self.body, Vec::new());
         self.toks.push(Token::Comment(body));
         self.mode = 0;
-        self.raw = Vec::new();
     }
 
-    fn emit_decl(&mut self)
-        ensures { self.new ≡ specs.emit_decl self.old }
+    fn emit_doctype(&mut self)
+        ensures { self.new ≡ specs.emit_doctype self.old }
     {
         self.flush_text();
         let body = mem::replace(&mut self.body, Vec::new());
         self.toks.push(Token::Doctype(body));
         self.mode = 0;
-        self.raw = Vec::new();
     }
 
-    fn push_attr(&mut self)
-        ensures { self.new ≡ specs.push_attr self.old }
+    fn raw_end(&mut self)
+        ensures { self.new ≡ specs.raw_end self.old }
     {
-        let name = mem::replace(&mut self.aname, Vec::new());
-        let v = mem::replace(&mut self.aval, Vec::new());
-        self.attrs.push(Attr { name, value: decode(v.as_slice()) });
-    }
-
-    fn new_attr(&mut self, b: u8)
-        ensures { self.new ≡ specs.new_attr self.old b }
-    {
-        self.mode = 4;
-        let mut n = Vec::new();
-        n.push(lower(b));
-        self.aname = n;
+        let body = mem::replace(&mut self.body, Vec::new());
+        raw_tok(&mut self.toks, self.last.as_slice(), body);
+        self.buf = Vec::new();
+        self.is_end = true;
+        self.name = copy(self.last.as_slice());
+        self.attrs = Vec::new();
+        self.aname = Vec::new();
         self.aval = Vec::new();
     }
+
+    // ---- Data, tags and attributes
 
     fn data_step(&mut self, b: u8)
         ensures { self.new ≡ specs.data_step self.old b }
     {
         if b == 60 {
             self.mode = 1;
-            let mut r = Vec::new();
-            r.push(60);
-            self.raw = r;
         } else {
             self.text.push(b);
-        }
-    }
-
-    fn tag_open(&mut self, b: u8)
-        ensures { self.new ≡ specs.tag_open self.old b }
-    {
-        if is_letter(b) {
-            self.mode = 2;
-            self.raw.push(b);
-            let mut n = Vec::new();
-            n.push(lower(b));
-            self.name = n;
-            self.is_end = false;
-            self.attrs = Vec::new();
-            return;
-        }
-        if b == 47 {
-            self.mode = 12;
-            self.raw.push(b);
-            return;
-        }
-        if b == 33 {
-            self.mode = 13;
-            self.raw.push(b);
-            return;
-        }
-        if b == 63 {
-            self.mode = 17;
-            self.raw.push(b);
-            self.body = Vec::new();
-            return;
-        }
-        self.mode = 0;
-        let r = mem::replace(&mut self.raw, Vec::new());
-        push_all(&mut self.text, r.as_slice());
-        self.data_step(b);
-    }
-
-    fn tag_name(&mut self, b: u8)
-        ensures { self.new ≡ specs.tag_name self.old b }
-    {
-        if is_ws(b) {
-            self.mode = 3;
-        } else if b == 47 {
-            self.mode = 11;
-        } else if b == 62 {
-            self.emit_tag();
-        } else {
-            self.name.push(lower(b));
-        }
-    }
-
-    fn before_attr(&mut self, b: u8)
-        ensures { self.new ≡ specs.before_attr self.old b }
-    {
-        if is_ws(b) {
-        } else if b == 47 {
-            self.mode = 11;
-        } else if b == 62 {
-            self.emit_tag();
-        } else {
-            self.new_attr(b);
-        }
-    }
-
-    fn attr_name(&mut self, b: u8)
-        ensures { self.new ≡ specs.attr_name self.old b }
-    {
-        if is_ws(b) {
-            self.mode = 5;
-        } else if b == 61 {
-            self.mode = 6;
-        } else if b == 47 {
-            self.push_attr();
-            self.mode = 11;
-        } else if b == 62 {
-            self.push_attr();
-            self.emit_tag();
-        } else {
-            self.aname.push(lower(b));
-        }
-    }
-
-    fn after_name(&mut self, b: u8)
-        ensures { self.new ≡ specs.after_name self.old b }
-    {
-        if is_ws(b) {
-        } else if b == 61 {
-            self.mode = 6;
-        } else if b == 47 {
-            self.push_attr();
-            self.mode = 11;
-        } else if b == 62 {
-            self.push_attr();
-            self.emit_tag();
-        } else {
-            self.push_attr();
-            self.new_attr(b);
-        }
-    }
-
-    fn before_value(&mut self, b: u8)
-        ensures { self.new ≡ specs.before_value self.old b }
-    {
-        if is_ws(b) {
-        } else if b == 34 {
-            self.mode = 7;
-        } else if b == 39 {
-            self.mode = 8;
-        } else if b == 62 {
-            self.push_attr();
-            self.emit_tag();
-        } else {
-            self.mode = 9;
-            let mut v = Vec::new();
-            v.push(b);
-            self.aval = v;
-        }
-    }
-
-    fn quoted(&mut self, q: u8, b: u8)
-        ensures { self.new ≡ specs.quoted q self.old b }
-    {
-        if b == q {
-            self.push_attr();
-            self.mode = 10;
-        } else {
-            self.aval.push(b);
-        }
-    }
-
-    fn unquoted(&mut self, b: u8)
-        ensures { self.new ≡ specs.unquoted self.old b }
-    {
-        if is_ws(b) {
-            self.push_attr();
-            self.mode = 3;
-        } else if b == 62 {
-            self.push_attr();
-            self.emit_tag();
-        } else {
-            self.aval.push(b);
-        }
-    }
-
-    fn after_value(&mut self, b: u8)
-        ensures { self.new ≡ specs.after_value self.old b }
-    {
-        if is_ws(b) {
-            self.mode = 3;
-        } else if b == 47 {
-            self.mode = 11;
-        } else if b == 62 {
-            self.emit_tag();
-        } else {
-            self.new_attr(b);
-        }
-    }
-
-    fn self_close(&mut self, b: u8)
-        ensures { self.new ≡ specs.self_close self.old b }
-    {
-        if b == 62 {
-            self.emit_tag();
-        } else {
-            self.before_attr(b);
-        }
-    }
-
-    fn end_open(&mut self, b: u8)
-        ensures { self.new ≡ specs.end_open self.old b }
-    {
-        if is_letter(b) {
-            self.mode = 2;
-            let mut n = Vec::new();
-            n.push(lower(b));
-            self.name = n;
-            self.is_end = true;
-            self.attrs = Vec::new();
-        } else if b == 62 {
-            self.mode = 0;
-            self.raw = Vec::new();
-        } else {
-            self.mode = 17;
-            let mut v = Vec::new();
-            v.push(b);
-            self.body = v;
         }
     }
 
@@ -311,174 +226,824 @@ impl Lexer {
         if b == 62 {
             self.emit_comment();
         } else {
-            self.body.push(b);
+            push_nul(&mut self.body, b);
         }
     }
 
-    fn decl(&mut self, b: u8)
-        ensures { self.new ≡ specs.decl self.old b }
+    fn new_tag(&mut self, b: u8, end: bool)
+        ensures { self.new ≡ record self.old { mode = 3; name = [ specs.lower b ]; is_end = end; attrs = []; aname = []; aval = [] } }
+    {
+        self.mode = 3;
+        let mut n = Vec::new();
+        n.push(lower(b));
+        self.name = n;
+        self.is_end = end;
+        self.attrs = Vec::new();
+        self.aname = Vec::new();
+        self.aval = Vec::new();
+    }
+
+    fn tag_open(&mut self, b: u8)
+        ensures { self.new ≡ specs.tag_open self.old b }
+    {
+        if b == 33 {
+            self.mode = 14;
+            self.buf = Vec::new();
+            return;
+        }
+        if b == 47 {
+            self.mode = 2;
+            return;
+        }
+        if is_letter(b) {
+            self.new_tag(b, false);
+            return;
+        }
+        if b == 63 {
+            self.mode = 13;
+            self.body = Vec::new();
+            self.bogus(b);
+            return;
+        }
+        self.mode = 0;
+        self.text.push(60);
+        self.data_step(b);
+    }
+
+    fn end_open(&mut self, b: u8)
+        ensures { self.new ≡ specs.end_open self.old b }
+    {
+        if is_letter(b) {
+            self.new_tag(b, true);
+            return;
+        }
+        if b == 62 {
+            self.mode = 0;
+            return;
+        }
+        self.mode = 13;
+        self.body = Vec::new();
+        self.bogus(b);
+    }
+
+    fn tag_name(&mut self, b: u8)
+        ensures { self.new ≡ specs.tag_name self.old b }
+    {
+        if is_ws(b) {
+            self.mode = 4;
+        } else if b == 47 {
+            self.mode = 12;
+        } else if b == 62 {
+            self.emit_tag();
+        } else {
+            push_nul(&mut self.name, lower(b));
+        }
+    }
+
+    fn before_attr(&mut self, b: u8)
+        ensures { self.new ≡ specs.before_attr self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 47 {
+            self.mode = 12;
+        } else if b == 62 {
+            self.emit_tag();
+        } else {
+            self.start_attr(b);
+        }
+    }
+
+    fn attr_name(&mut self, b: u8)
+        ensures { self.new ≡ specs.attr_name self.old b }
+    {
+        if is_ws(b) {
+            self.mode = 6;
+        } else if b == 47 {
+            self.mode = 12;
+        } else if b == 62 {
+            self.emit_tag();
+        } else if b == 61 {
+            self.mode = 7;
+        } else {
+            push_nul(&mut self.aname, lower(b));
+        }
+    }
+
+    fn after_attr_name(&mut self, b: u8)
+        ensures { self.new ≡ specs.after_attr_name self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 47 {
+            self.mode = 12;
+        } else if b == 61 {
+            self.mode = 7;
+        } else if b == 62 {
+            self.emit_tag();
+        } else {
+            self.start_attr(b);
+        }
+    }
+
+    fn before_value(&mut self, b: u8)
+        ensures { self.new ≡ specs.before_value self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 34 {
+            self.mode = 8;
+        } else if b == 39 {
+            self.mode = 9;
+        } else if b == 62 {
+            self.emit_tag();
+        } else {
+            self.mode = 10;
+            push_nul(&mut self.aval, b);
+        }
+    }
+
+    fn quoted(&mut self, q: u8, b: u8)
+        ensures { self.new ≡ specs.quoted q self.old b }
+    {
+        if b == q {
+            self.mode = 11;
+        } else {
+            push_nul(&mut self.aval, b);
+        }
+    }
+
+    fn unquoted(&mut self, b: u8)
+        ensures { self.new ≡ specs.unquoted self.old b }
+    {
+        if is_ws(b) {
+            self.mode = 4;
+        } else if b == 62 {
+            self.emit_tag();
+        } else {
+            push_nul(&mut self.aval, b);
+        }
+    }
+
+    fn after_value(&mut self, b: u8)
+        ensures { self.new ≡ specs.after_value self.old b }
+    {
+        if is_ws(b) {
+            self.mode = 4;
+        } else if b == 47 {
+            self.mode = 12;
+        } else if b == 62 {
+            self.emit_tag();
+        } else {
+            self.start_attr(b);
+        }
+    }
+
+    fn self_closing(&mut self, b: u8)
+        ensures { self.new ≡ specs.self_closing self.old b }
     {
         if b == 62 {
-            self.emit_decl();
+            self.emit_tag();
         } else {
-            self.body.push(b);
+            self.mode = 4;
+            self.before_attr(b);
         }
     }
 
-    fn bang(&mut self, b: u8)
-        ensures { self.new ≡ specs.bang self.old b }
+    fn tag_step(&mut self, b: u8)
+        ensures { self.new ≡ specs.tag_step self.old b }
     {
-        if b == 45 {
-            self.mode = 14;
-        } else if b == 62 {
-            self.body = Vec::new();
-            self.emit_decl();
-        } else {
-            self.mode = 16;
-            let mut v = Vec::new();
-            v.push(b);
-            self.body = v;
-        }
+        let m = self.mode;
+        if m == 0 { self.data_step(b); return; }
+        if m == 1 { self.tag_open(b); return; }
+        if m == 2 { self.end_open(b); return; }
+        if m == 3 { self.tag_name(b); return; }
+        if m == 4 { self.before_attr(b); return; }
+        if m == 5 { self.attr_name(b); return; }
+        if m == 6 { self.after_attr_name(b); return; }
+        if m == 7 { self.before_value(b); return; }
+        if m == 8 { self.quoted(34, b); return; }
+        if m == 9 { self.quoted(39, b); return; }
+        if m == 10 { self.unquoted(b); return; }
+        if m == 11 { self.after_value(b); return; }
+        self.self_closing(b);
     }
 
-    fn bang_dash(&mut self, b: u8)
-        ensures { self.new ≡ specs.bang_dash self.old b }
+    // ---- Markup declarations, comments, DOCTYPE
+
+    fn mdo(&mut self, b: u8)
+        ensures { self.new ≡ specs.mdo self.old b }
     {
-        if b == 45 {
+        let t = with(self.buf.as_slice(), b);
+        if same(t.as_slice(), b"--") {
             self.mode = 15;
             self.body = Vec::new();
-            self.dashes = 0;
-        } else {
-            self.mode = 17;
-            let mut v = Vec::new();
-            v.push(45);
-            self.body = v;
-            self.bogus(b);
+            self.buf = Vec::new();
+            return;
         }
+        if t.len() == 7 && starts_ci(t.as_slice(), b"doctype") {
+            self.mode = 25;
+            self.body = t;
+            self.buf = Vec::new();
+            return;
+        }
+        if starts(t.as_slice(), b"--") || starts_ci(t.as_slice(), b"doctype") {
+            self.buf = t;
+            return;
+        }
+        self.mode = 13;
+        let old = mem::replace(&mut self.buf, Vec::new());
+        self.body = old;
+        self.bogus(b);
     }
 
     fn comment(&mut self, b: u8)
         ensures { self.new ≡ specs.comment self.old b }
     {
-        if b == 62 && self.dashes >= 2 {
-            let n = self.body.len();
-            let k = if n >= 2 { n - 2 } else { 0 };
-            let kept = copy(&self.body[..k]);
-            self.body = kept;
-            self.emit_comment();
-            return;
-        }
-        self.body.push(b);
-        if b == 45 {
-            self.dashes = if self.dashes >= 1 { 2 } else { 1 };
+        if b == 60 {
+            self.mode = 18;
+            self.body.push(60);
+        } else if b == 45 {
+            self.mode = 22;
         } else {
-            self.dashes = 0;
+            push_nul(&mut self.body, b);
         }
     }
 
-    fn raw_reset(&mut self, b: u8)
-        ensures { self.new ≡ specs.raw_reset self.old b }
+    fn comment_start(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_start self.old b }
     {
-        let r0 = mem::replace(&mut self.raw, Vec::new());
-        push_all(&mut self.body, r0.as_slice());
-        if b != 60 {
-            self.body.push(b);
+        if b == 45 {
+            self.mode = 16;
+        } else if b == 62 {
+            self.emit_comment();
+        } else {
+            self.mode = 17;
+            self.comment(b);
         }
-        let mut r = Vec::new();
+    }
+
+    fn comment_start_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_start_dash self.old b }
+    {
+        if b == 45 {
+            self.mode = 23;
+        } else if b == 62 {
+            self.emit_comment();
+        } else {
+            self.mode = 17;
+            self.body.push(45);
+            self.comment(b);
+        }
+    }
+
+    fn comment_lt(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_lt self.old b }
+    {
+        if b == 33 {
+            self.mode = 19;
+            self.body.push(33);
+        } else if b == 60 {
+            self.body.push(60);
+        } else {
+            self.mode = 17;
+            self.comment(b);
+        }
+    }
+
+    fn comment_lt_bang(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_lt_bang self.old b }
+    {
+        if b == 45 {
+            self.mode = 20;
+        } else {
+            self.mode = 17;
+            self.comment(b);
+        }
+    }
+
+    fn comment_end_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_end_dash self.old b }
+    {
+        if b == 45 {
+            self.mode = 23;
+        } else {
+            self.mode = 17;
+            self.body.push(45);
+            self.comment(b);
+        }
+    }
+
+    fn comment_end(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_end self.old b }
+    {
+        if b == 62 {
+            self.emit_comment();
+        } else if b == 33 {
+            self.mode = 24;
+        } else if b == 45 {
+            self.body.push(45);
+        } else {
+            self.mode = 17;
+            self.body.push(45);
+            self.body.push(45);
+            self.comment(b);
+        }
+    }
+
+    fn comment_end_bang(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_end_bang self.old b }
+    {
+        if b == 45 {
+            self.mode = 22;
+            self.body.push(45);
+            self.body.push(45);
+            self.body.push(33);
+        } else if b == 62 {
+            self.emit_comment();
+        } else {
+            self.mode = 17;
+            self.body.push(45);
+            self.body.push(45);
+            self.body.push(33);
+            self.comment(b);
+        }
+    }
+
+    fn comment_lt_bang_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_lt_bang_dash self.old b }
+    {
+        if b == 45 {
+            self.mode = 21;
+        } else {
+            self.mode = 22;
+            self.comment_end_dash(b);
+        }
+    }
+
+    fn comment_lt_bang_dash_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_lt_bang_dash_dash self.old b }
+    {
+        self.mode = 23;
+        self.comment_end(b);
+    }
+
+    fn doctype(&mut self, b: u8)
+        ensures { self.new ≡ specs.doctype self.old b }
+    {
+        if b == 62 {
+            self.emit_doctype();
+        } else {
+            push_nul(&mut self.body, b);
+        }
+    }
+
+    fn comment_step(&mut self, b: u8)
+        ensures { self.new ≡ specs.comment_step self.old b }
+    {
+        let m = self.mode;
+        if m == 13 { self.bogus(b); return; }
+        if m == 14 { self.mdo(b); return; }
+        if m == 15 { self.comment_start(b); return; }
+        if m == 16 { self.comment_start_dash(b); return; }
+        if m == 17 { self.comment(b); return; }
+        if m == 18 { self.comment_lt(b); return; }
+        if m == 19 { self.comment_lt_bang(b); return; }
+        if m == 20 { self.comment_lt_bang_dash(b); return; }
+        if m == 21 { self.comment_lt_bang_dash_dash(b); return; }
+        if m == 22 { self.comment_end_dash(b); return; }
+        if m == 23 { self.comment_end(b); return; }
+        if m == 24 { self.comment_end_bang(b); return; }
+        self.doctype(b);
+    }
+
+    // ---- RCDATA, RAWTEXT, script data, PLAINTEXT
+
+    fn add_body(&mut self, b: u8)
+        ensures { self.new ≡ specs.add_body self.old b }
+    {
+        push_nul(&mut self.body, b);
+    }
+
+    fn rcdata(&mut self, b: u8)
+        ensures { self.new ≡ specs.rcdata self.old b }
+    {
         if b == 60 {
-            r.push(60);
+            self.mode = 27;
+        } else {
+            self.add_body(b);
         }
-        self.raw = r;
+    }
+
+    fn rawtext(&mut self, b: u8)
+        ensures { self.new ≡ specs.rawtext self.old b }
+    {
+        if b == 60 {
+            self.mode = 31;
+        } else {
+            self.add_body(b);
+        }
+    }
+
+    fn script(&mut self, b: u8)
+        ensures { self.new ≡ specs.script self.old b }
+    {
+        if b == 60 {
+            self.mode = 35;
+        } else {
+            self.add_body(b);
+        }
+    }
+
+    fn escaped(&mut self, b: u8)
+        ensures { self.new ≡ specs.escaped self.old b }
+    {
+        if b == 45 {
+            self.mode = 41;
+            self.body.push(45);
+        } else if b == 60 {
+            self.mode = 43;
+        } else {
+            self.add_body(b);
+        }
+    }
+
+    fn raw_base(&mut self, m: usize, b: u8)
+        ensures { self.new ≡ specs.raw_base m self.old b }
+    {
+        if m == 26 {
+            self.mode = 26;
+            self.rcdata(b);
+        } else if m == 30 {
+            self.mode = 30;
+            self.rawtext(b);
+        } else if m == 34 {
+            self.mode = 34;
+            self.script(b);
+        } else {
+            self.mode = 40;
+            self.escaped(b);
+        }
+    }
+
+    fn raw_lt(&mut self, m: usize, b: u8)
+        requires { m ≤ 40 }
+        ensures { self.new ≡ specs.raw_lt m self.old b }
+    {
+        if b == 47 {
+            self.mode = m + 2;
+            self.buf = Vec::new();
+        } else {
+            self.body.push(60);
+            self.raw_base(m, b);
+        }
+    }
+
+    fn raw_end_open(&mut self, m: usize, k: usize, b: u8)
+        ensures { self.new ≡ specs.raw_end_open m k self.old b }
+    {
+        if is_letter(b) {
+            self.mode = k;
+            let mut n = Vec::new();
+            n.push(lower(b));
+            self.name = n;
+            let mut w = Vec::new();
+            w.push(b);
+            self.buf = w;
+        } else {
+            self.body.push(60);
+            self.body.push(47);
+            self.raw_base(m, b);
+        }
+    }
+
+    fn raw_end_name(&mut self, m: usize, b: u8)
+        ensures { self.new ≡ specs.raw_end_name m self.old b }
+    {
+        if (is_ws(b) || b == 47 || b == 62) && same(self.name.as_slice(), self.last.as_slice()) {
+            self.raw_end();
+            if is_ws(b) {
+                self.mode = 4;
+            } else if b == 47 {
+                self.mode = 12;
+            } else {
+                self.emit_tag();
+            }
+            return;
+        }
+        if is_letter(b) {
+            self.name.push(lower(b));
+            self.buf.push(b);
+            return;
+        }
+        self.body.push(60);
+        self.body.push(47);
+        let w = mem::replace(&mut self.buf, Vec::new());
+        push_all(&mut self.body, w.as_slice());
+        self.buf = w;
+        self.raw_base(m, b);
+    }
+
+    fn script_lt(&mut self, b: u8)
+        ensures { self.new ≡ specs.script_lt self.old b }
+    {
+        if b == 47 {
+            self.mode = 36;
+            self.buf = Vec::new();
+        } else if b == 33 {
+            self.mode = 38;
+            self.body.push(60);
+            self.body.push(33);
+        } else {
+            self.mode = 34;
+            self.body.push(60);
+            self.script(b);
+        }
+    }
+
+    fn escape_start(&mut self, b: u8)
+        ensures { self.new ≡ specs.escape_start self.old b }
+    {
+        if b == 45 {
+            self.mode = 39;
+            self.body.push(45);
+        } else {
+            self.mode = 34;
+            self.script(b);
+        }
+    }
+
+    fn escape_start_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.escape_start_dash self.old b }
+    {
+        if b == 45 {
+            self.mode = 42;
+            self.body.push(45);
+        } else {
+            self.mode = 34;
+            self.script(b);
+        }
+    }
+
+    fn escaped_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.escaped_dash self.old b }
+    {
+        if b == 45 {
+            self.mode = 42;
+            self.body.push(45);
+        } else if b == 60 {
+            self.mode = 43;
+        } else {
+            self.mode = 40;
+            self.add_body(b);
+        }
+    }
+
+    fn escaped_dash_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.escaped_dash_dash self.old b }
+    {
+        if b == 45 {
+            self.body.push(45);
+        } else if b == 60 {
+            self.mode = 43;
+        } else if b == 62 {
+            self.mode = 34;
+            self.body.push(62);
+        } else {
+            self.mode = 40;
+            self.add_body(b);
+        }
+    }
+
+    fn escaped_lt(&mut self, b: u8)
+        ensures { self.new ≡ specs.escaped_lt self.old b }
+    {
+        if b == 47 {
+            self.mode = 44;
+            self.buf = Vec::new();
+        } else if is_letter(b) {
+            self.mode = 46;
+            let mut w = Vec::new();
+            w.push(lower(b));
+            self.buf = w;
+            self.body.push(60);
+            self.body.push(b);
+        } else {
+            self.mode = 40;
+            self.body.push(60);
+            self.escaped(b);
+        }
+    }
+
+    fn double_escape_start(&mut self, b: u8)
+        ensures { self.new ≡ specs.double_escape_start self.old b }
+    {
+        if is_ws(b) || b == 47 || b == 62 {
+            self.mode = if same(self.buf.as_slice(), b"script") { 47 } else { 40 };
+            self.body.push(b);
+        } else if is_letter(b) {
+            self.buf.push(lower(b));
+            self.body.push(b);
+        } else {
+            self.mode = 40;
+            self.escaped(b);
+        }
+    }
+
+    fn double_escaped(&mut self, b: u8)
+        ensures { self.new ≡ specs.double_escaped self.old b }
+    {
+        if b == 45 {
+            self.mode = 48;
+            self.body.push(45);
+        } else if b == 60 {
+            self.mode = 50;
+            self.body.push(60);
+        } else {
+            self.add_body(b);
+        }
+    }
+
+    fn double_escaped_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.double_escaped_dash self.old b }
+    {
+        if b == 45 {
+            self.mode = 49;
+            self.body.push(45);
+        } else if b == 60 {
+            self.mode = 50;
+            self.body.push(60);
+        } else {
+            self.mode = 47;
+            self.add_body(b);
+        }
+    }
+
+    fn double_escaped_dash_dash(&mut self, b: u8)
+        ensures { self.new ≡ specs.double_escaped_dash_dash self.old b }
+    {
+        if b == 45 {
+            self.body.push(45);
+        } else if b == 60 {
+            self.mode = 50;
+            self.body.push(60);
+        } else if b == 62 {
+            self.mode = 34;
+            self.body.push(62);
+        } else {
+            self.mode = 47;
+            self.add_body(b);
+        }
+    }
+
+    fn double_escaped_lt(&mut self, b: u8)
+        ensures { self.new ≡ specs.double_escaped_lt self.old b }
+    {
+        if b == 47 {
+            self.mode = 51;
+            self.buf = Vec::new();
+            self.body.push(47);
+        } else {
+            self.mode = 47;
+            self.double_escaped(b);
+        }
+    }
+
+    fn double_escape_end(&mut self, b: u8)
+        ensures { self.new ≡ specs.double_escape_end self.old b }
+    {
+        if is_ws(b) || b == 47 || b == 62 {
+            self.mode = if same(self.buf.as_slice(), b"script") { 40 } else { 47 };
+            self.body.push(b);
+        } else if is_letter(b) {
+            self.buf.push(lower(b));
+            self.body.push(b);
+        } else {
+            self.mode = 47;
+            self.double_escaped(b);
+        }
+    }
+
+    fn script_step(&mut self, b: u8)
+        ensures { self.new ≡ specs.script_step self.old b }
+    {
+        let m = self.mode;
+        if m == 34 { self.script(b); return; }
+        if m == 35 { self.script_lt(b); return; }
+        if m == 36 { self.raw_end_open(34, 37, b); return; }
+        if m == 37 { self.raw_end_name(34, b); return; }
+        if m == 38 { self.escape_start(b); return; }
+        if m == 39 { self.escape_start_dash(b); return; }
+        if m == 40 { self.escaped(b); return; }
+        if m == 41 { self.escaped_dash(b); return; }
+        if m == 42 { self.escaped_dash_dash(b); return; }
+        if m == 43 { self.escaped_lt(b); return; }
+        if m == 44 { self.raw_end_open(40, 45, b); return; }
+        if m == 45 { self.raw_end_name(40, b); return; }
+        if m == 46 { self.double_escape_start(b); return; }
+        if m == 47 { self.double_escaped(b); return; }
+        if m == 48 { self.double_escaped_dash(b); return; }
+        if m == 49 { self.double_escaped_dash_dash(b); return; }
+        if m == 50 { self.double_escaped_lt(b); return; }
+        self.double_escape_end(b);
     }
 
     fn raw_step(&mut self, b: u8)
         ensures { self.new ≡ specs.raw_step self.old b }
     {
-        let k = self.raw.len();
-        if k < self.close.len() {
-            if lower(b) == self.close[k] {
-                self.raw.push(b);
-            } else {
-                self.raw_reset(b);
-            }
-            return;
-        }
-        if is_ws(b) || b == 47 || b == 62 {
-            self.raw_content();
-            self.mode = 2;
-            self.raw.push(b);
-            self.is_end = true;
-            let name = if self.close.len() >= 2 { copy(&self.close[2..]) } else { Vec::new() };
-            self.name = name;
-            self.attrs = Vec::new();
-            self.tag_name(b);
-        } else {
-            self.raw_reset(b);
-        }
-    }
-
-    /// (wave 23) A `style` element's content, (wave 29) and a `script` element's, becomes a
-    /// `Comment` token (`specs.raw_content`).
-    fn raw_content(&mut self)
-        ensures { self.new ≡ record self.old { toks = self.old.toks ++ specs.raw_content self.old; body = [] } }
-    {
-        let bd = mem::replace(&mut self.body, Vec::new());
-        self.toks.push(Token::Comment(bd));
-    }
-
-    fn markup(&mut self, b: u8)
-        ensures { self.new ≡ specs.markup self.old b }
-    {
         let m = self.mode;
-        if m == 2 { self.tag_name(b); return; }
-        if m == 3 { self.before_attr(b); return; }
-        if m == 4 { self.attr_name(b); return; }
-        if m == 5 { self.after_name(b); return; }
-        if m == 6 { self.before_value(b); return; }
-        if m == 7 { self.quoted(34, b); return; }
-        if m == 8 { self.quoted(39, b); return; }
-        if m == 9 { self.unquoted(b); return; }
-        if m == 10 { self.after_value(b); return; }
-        if m == 11 { self.self_close(b); return; }
-        if m == 12 { self.end_open(b); return; }
-        if m == 13 { self.bang(b); return; }
-        if m == 14 { self.bang_dash(b); return; }
-        if m == 15 { self.comment(b); return; }
-        if m == 16 { self.decl(b); return; }
-        self.bogus(b);
+        if m == 26 { self.rcdata(b); return; }
+        if m == 27 { self.raw_lt(26, b); return; }
+        if m == 28 { self.raw_end_open(26, 29, b); return; }
+        if m == 29 { self.raw_end_name(26, b); return; }
+        if m == 30 { self.rawtext(b); return; }
+        if m == 31 { self.raw_lt(30, b); return; }
+        if m == 32 { self.raw_end_open(30, 33, b); return; }
+        if m == 33 { self.raw_end_name(30, b); return; }
+        if m == 52 { self.add_body(b); return; }
+        self.script_step(b);
+    }
+
+    // ---- One byte, and the end of the input
+
+    fn step1(&mut self, b: u8)
+        ensures { self.new ≡ specs.step1 self.old b }
+    {
+        if self.mode < 13 {
+            self.tag_step(b);
+        } else if self.mode < 26 {
+            self.comment_step(b);
+        } else {
+            self.raw_step(b);
+        }
     }
 
     fn step(&mut self, b: u8)
         ensures { self.new ≡ specs.step self.old b }
     {
-        let m = self.mode;
-        if m == 0 {
-            self.data_step(b);
-            return;
+        if b == 13 {
+            self.step1(10);
+            self.cr = true;
+        } else if b == 10 && self.cr {
+            self.cr = false;
+        } else {
+            self.step1(b);
+            self.cr = false;
         }
-        if m == 1 {
-            self.tag_open(b);
-            return;
+    }
+
+    fn eof_text(&mut self)
+        ensures { self.new ≡ specs.eof_text self.old }
+    {
+        if self.mode == 1 {
+            self.text.push(60);
+        } else if self.mode == 2 {
+            self.text.push(60);
+            self.text.push(47);
         }
-        if m == 18 {
-            self.raw_step(b);
-            return;
-        }
-        self.raw.push(b);
-        self.markup(b);
     }
 
     fn finish(self) -> Vec<Token>
         ensures { result ≡ specs.finish self }
     {
         let mut me = self;
-        if !(me.mode == 0 || me.mode == 18) {
-            let r = mem::replace(&mut me.raw, Vec::new());
-            push_all(&mut me.text, r.as_slice());
-        }
+        me.eof_text();
         me.flush_text();
-        let Lexer { mode: _, toks, text: _, raw: _, name: _, is_end: _, attrs: _, aname: _, aval: _, dashes: _, body: _, close: _ } = me;
-        toks
+        let Lexer { mode, toks, text: _, name: _, is_end: _, attrs: _, aname: _, aval: _, body, buf, last, cr: _ } = me;
+        let mut out = toks;
+        eof_toks(&mut out, mode, body, buf.as_slice(), last.as_slice());
+        out
+    }
+}
+
+fn raw_tail(m: usize, buf: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.raw_tail m buf.now }
+{
+    let mut v = Vec::new();
+    if m == 27 || m == 31 {
+        v.push(60);
+    } else if m == 28 || m == 32 {
+        v.push(60);
+        v.push(47);
+    } else if m == 29 || m == 33 {
+        v.push(60);
+        v.push(47);
+        push_all(&mut v, buf);
+    }
+    v
+}
+
+fn eof_toks(toks: &mut Vec<Token>, m: usize, body: Vec<u8>, buf: &[u8], last: &[u8])
+    ensures { toks.new ≡ toks.old ++ specs.eof_toks m body buf.now last.now }
+{
+    if m == 13 || (15 <= m && m <= 24) {
+        toks.push(Token::Comment(body));
+    } else if m == 14 {
+        toks.push(Token::Comment(copy(buf)));
+    } else if m == 25 {
+        toks.push(Token::Doctype(body));
+    } else if (26 <= m && m <= 33) || m == 52 {
+        let mut c = body;
+        let t = raw_tail(m, buf);
+        push_all(&mut c, t.as_slice());
+        raw_tok(toks, last, c);
     }
 }
 

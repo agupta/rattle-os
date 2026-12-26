@@ -1,0 +1,634 @@
+//! Encodings (wave 55, `specs/Encoding.antt`): a page's bytes to UTF-8 before tokenizing.
+
+use crate::*;
+use crate::bytes::{is_ws, lower, same, push_all};
+use crate::build::find_attr;
+use crate::forms::lows;
+use crate::entity::{c1, push_cp};
+use crate::lex::tokenize;
+
+ghost { from native.List use get_or };
+
+/// U+FFFD in UTF-8.
+fn push_repl(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.REPL8 }
+{
+    out.push(239);
+    out.push(191);
+    out.push(189);
+}
+
+/// `specs.ent_cp` of a number that may not fit 32 bits.
+fn push_cp64(out: &mut Vec<u8>, c: u64)
+    ensures { out.new ≡ out.old ++ specs.ent_cp c }
+{
+    if c < 1114112 {
+        push_cp(out, c as u32);
+    } else {
+        push_cp(out, 1114112);
+    }
+}
+
+// ---- UTF-8
+
+impl U8 {
+    fn new() -> U8
+        ensures { result ≡ specs.u8start }
+    {
+        U8 { out: Vec::new(), need: 0, seq: Vec::new(), lo: 128, hi: 191, bad: false }
+    }
+
+    fn flush_seq(&mut self)
+        ensures { self.new ≡ record self.old { out = self.old.out ++ self.old.seq; seq = [] } }
+    {
+        push_all(&mut self.out, self.seq.as_slice());
+        self.seq = Vec::new();
+    }
+
+    fn lead(&mut self, b: u8)
+        ensures { self.new ≡ specs.u8lead self.old b }
+    {
+        if b < 128 {
+            self.flush_seq();
+            self.out.push(b);
+        } else if b >= 194 && b <= 223 {
+            self.flush_seq();
+            self.need = 1;
+            self.seq.push(b);
+            self.lo = 128;
+            self.hi = 191;
+        } else if b >= 224 && b <= 239 {
+            self.flush_seq();
+            self.need = 2;
+            self.seq.push(b);
+            self.lo = if b == 224 { 160 } else { 128 };
+            self.hi = if b == 237 { 159 } else { 191 };
+        } else if b >= 240 && b <= 244 {
+            self.flush_seq();
+            self.need = 3;
+            self.seq.push(b);
+            self.lo = if b == 240 { 144 } else { 128 };
+            self.hi = if b == 244 { 143 } else { 191 };
+        } else {
+            self.flush_seq();
+            push_repl(&mut self.out);
+            self.bad = true;
+        }
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.u8step self.old b }
+    {
+        if self.need == 0 {
+            self.lead(b);
+            return;
+        }
+        if self.lo <= b && b <= self.hi {
+            if self.need == 1 {
+                self.seq.push(b);
+                self.flush_seq();
+                self.need = 0;
+            } else {
+                self.need -= 1;
+                self.seq.push(b);
+            }
+            self.lo = 128;
+            self.hi = 191;
+            return;
+        }
+        push_repl(&mut self.out);
+        self.need = 0;
+        self.seq = Vec::new();
+        self.lo = 128;
+        self.hi = 191;
+        self.bad = true;
+        self.lead(b);
+    }
+}
+
+fn u8finish(s: U8) -> Vec<u8>
+    ensures { result ≡ specs.u8finish s }
+{
+    let U8 { out: o, need, seq: q, lo: _, hi: _, bad: _ } = s;
+    let mut out = o;
+    if need == 0 {
+        push_all(&mut out, q.as_slice());
+    } else {
+        push_repl(&mut out);
+    }
+    out
+}
+
+/// UTF-8 bytes decoded as the Encoding standard says (`specs.from_utf8`): each error is U+FFFD.
+pub fn from_utf8(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.from_utf8 bytes.now }
+{
+    let mut s = U8::new();
+    for &b in bytes {
+        s.step(b);
+    }
+    u8finish(s)
+}
+
+/// Whether the bytes are UTF-8 (`specs.utf8_ok`).
+pub fn utf8_ok(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.utf8_ok bytes.now }
+{
+    let mut s = U8::new();
+    for &b in bytes {
+        s.step(b);
+    }
+    !s.bad && s.need == 0
+}
+
+// ---- windows-1252
+
+/// windows-1252 bytes in UTF-8 (`specs.from_1252`).
+pub fn from_1252(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.from_1252 bytes.now }
+{
+    let mut out = Vec::new();
+    for &b in bytes {
+        push_cp(&mut out, c1(b as u32));
+    }
+    out
+}
+
+// ---- UTF-16
+
+fn is_lead(u: u32) -> bool
+    ensures { result ≡ specs.is_lead u }
+{
+    u >= 55296 && u <= 56319
+}
+
+fn is_trail(u: u32) -> bool
+    ensures { result ≡ specs.is_trail u }
+{
+    u >= 56320 && u <= 57343
+}
+
+impl U16 {
+    fn new() -> U16
+        ensures { result ≡ specs.u16start }
+    {
+        U16 { out: Vec::new(), half: false, b0: 0, hs: 0 }
+    }
+
+    fn unit(&mut self, u: u32)
+        ensures { self.new ≡ specs.u16unit self.old u }
+    {
+        if is_lead(u) {
+            self.hs = u - 55295;
+        } else if is_trail(u) {
+            push_repl(&mut self.out);
+        } else {
+            push_cp(&mut self.out, u);
+        }
+    }
+
+    fn code(&mut self, u: u32)
+        ensures { self.new ≡ specs.u16code self.old u }
+    {
+        if self.hs == 0 {
+            self.unit(u);
+            return;
+        }
+        if is_trail(u) {
+            let c: u64 = 65536 + ((self.hs - 1) as u64) * 1024 + ((u - 56320) as u64);
+            push_cp64(&mut self.out, c);
+            self.hs = 0;
+            return;
+        }
+        push_repl(&mut self.out);
+        self.hs = 0;
+        self.unit(u);
+    }
+
+    fn step(&mut self, be: bool, b: u8)
+        ensures { self.new ≡ specs.u16step be self.old b }
+    {
+        if !self.half {
+            self.half = true;
+            self.b0 = b;
+            return;
+        }
+        self.half = false;
+        let u: u32 = if be { (self.b0 as u32) * 256 + (b as u32) } else { (b as u32) * 256 + (self.b0 as u32) };
+        self.code(u);
+    }
+}
+
+fn u16finish(s: U16) -> Vec<u8>
+    ensures { result ≡ specs.u16finish s }
+{
+    let U16 { out: o, half, b0: _, hs } = s;
+    let mut out = o;
+    if half || hs != 0 {
+        push_repl(&mut out);
+    }
+    out
+}
+
+/// UTF-16 bytes (big-endian if `be`) in UTF-8 (`specs.from_utf16`).
+pub fn from_utf16(be: bool, bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.from_utf16 be bytes.now }
+{
+    let mut s = U16::new();
+    for &b in bytes {
+        s.step(be, b);
+    }
+    u16finish(s)
+}
+
+/// The bytes in encoding `e` (0 UTF-8, 1 windows-1252, 2 UTF-16LE, 3 UTF-16BE) in UTF-8
+/// (`specs.decode_as`).
+pub fn decode_as(e: usize, bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.decode_as e bytes.now }
+{
+    if e == 0 {
+        from_utf8(bytes)
+    } else if e == 1 {
+        from_1252(bytes)
+    } else {
+        from_utf16(e == 3, bytes)
+    }
+}
+
+// ---- Labels
+
+pub(crate) fn trim_ws(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.trim_ws v.now }
+{
+    let mut o = Vec::new();
+    let mut p = Vec::new();
+    for &c in v {
+        if is_ws(c) {
+            if o.len() != 0 {
+                p.push(c);
+            }
+        } else {
+            push_all(&mut o, p.as_slice());
+            o.push(c);
+            p = Vec::new();
+        }
+    }
+    o
+}
+
+fn is_utf8_label(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_utf8_label l.now }
+{
+    same(l, b"unicode-1-1-utf-8")
+        || same(l, b"unicode11utf8")
+        || same(l, b"unicode20utf8")
+        || same(l, b"utf-8")
+        || same(l, b"utf8")
+        || same(l, b"x-unicode20utf8")
+}
+
+fn is_w1252_label(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_w1252_label l.now }
+{
+    same(l, b"ansi_x3.4-1968")
+        || same(l, b"ascii")
+        || same(l, b"cp1252")
+        || same(l, b"cp819")
+        || same(l, b"csisolatin1")
+        || same(l, b"ibm819")
+        || same(l, b"iso-8859-1")
+        || same(l, b"iso-ir-100")
+        || same(l, b"iso8859-1")
+        || same(l, b"iso88591")
+        || same(l, b"iso_8859-1")
+        || same(l, b"iso_8859-1:1987")
+        || same(l, b"l1")
+        || same(l, b"latin1")
+        || same(l, b"us-ascii")
+        || same(l, b"windows-1252")
+        || same(l, b"x-cp1252")
+}
+
+fn is_u16le_label(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_u16le_label l.now }
+{
+    same(l, b"csunicode")
+        || same(l, b"iso-10646-ucs-2")
+        || same(l, b"ucs-2")
+        || same(l, b"unicode")
+        || same(l, b"unicodefeff")
+        || same(l, b"utf-16")
+        || same(l, b"utf-16le")
+}
+
+fn is_u16be_label(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_u16be_label l.now }
+{
+    same(l, b"unicodefffe")
+        || same(l, b"utf-16be")
+}
+
+fn is_other_label(l: &[u8]) -> bool
+    ensures { result ≡ specs.is_other_label l.now }
+{
+    same(l, b"ibm866")
+        || same(l, b"iso-8859-2")
+        || same(l, b"iso-8859-3")
+        || same(l, b"iso-8859-4")
+        || same(l, b"iso-8859-5")
+        || same(l, b"iso-8859-6")
+        || same(l, b"iso-8859-7")
+        || same(l, b"iso-8859-8")
+        || same(l, b"iso-8859-8-i")
+        || same(l, b"iso-8859-10")
+        || same(l, b"iso-8859-13")
+        || same(l, b"iso-8859-14")
+        || same(l, b"iso-8859-15")
+        || same(l, b"iso-8859-16")
+        || same(l, b"koi8-r")
+        || same(l, b"koi8-u")
+        || same(l, b"macintosh")
+        || same(l, b"windows-874")
+        || same(l, b"windows-1250")
+        || same(l, b"windows-1251")
+        || same(l, b"windows-1253")
+        || same(l, b"windows-1254")
+        || same(l, b"windows-1255")
+        || same(l, b"windows-1256")
+        || same(l, b"windows-1257")
+        || same(l, b"windows-1258")
+        || same(l, b"x-mac-cyrillic")
+        || same(l, b"gbk")
+        || same(l, b"gb18030")
+        || same(l, b"gb2312")
+        || same(l, b"big5")
+        || same(l, b"big5-hkscs")
+        || same(l, b"euc-jp")
+        || same(l, b"iso-2022-jp")
+        || same(l, b"shift_jis")
+        || same(l, b"sjis")
+        || same(l, b"ms932")
+        || same(l, b"windows-31j")
+        || same(l, b"euc-kr")
+        || same(l, b"ks_c_5601-1987")
+        || same(l, b"x-user-defined")
+        || same(l, b"latin2")
+        || same(l, b"latin9")
+        || same(l, b"koi8")
+        || same(l, b"cp1251")
+}
+
+/// The encoding a label names (`specs.label_of`).
+pub fn label_of(v: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.label_of v.now }
+{
+    let l = lows(trim_ws(v).as_slice());
+    let l = l.as_slice();
+    if is_utf8_label(l) {
+        Some(0)
+    } else if is_w1252_label(l) {
+        Some(1)
+    } else if is_u16le_label(l) {
+        Some(2)
+    } else if is_u16be_label(l) {
+        Some(3)
+    } else if is_other_label(l) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+// ---- The charset in a Content-Type value or a meta element's content
+
+fn cs_letter(k: usize) -> u8
+    ensures { result ≡ specs.cs_letter k }
+{
+    if k == 0 { 99 } else if k == 1 { 104 } else if k == 2 { 97 } else if k == 3 { 114 }
+    else if k == 4 { 115 } else if k == 5 { 101 } else if k == 6 { 116 } else { 0 }
+}
+
+impl Cs {
+    fn find(&mut self, b: u8)
+        ensures { self.new ≡ specs.cs_find self.old b }
+    {
+        if self.k < 7 && lower(b) == cs_letter(self.k) {
+            if self.k == 6 {
+                self.mode = 1;
+                self.k = 0;
+            } else {
+                self.k += 1;
+            }
+        } else {
+            self.k = if lower(b) == 99 { 1 } else { 0 };
+        }
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.cs_step self.old b }
+    {
+        if self.mode == 0 {
+            self.find(b);
+        } else if self.mode == 1 {
+            if is_ws(b) {
+            } else if b == 61 {
+                self.mode = 2;
+            } else {
+                self.mode = 0;
+                self.k = 0;
+                self.find(b);
+            }
+        } else if self.mode == 2 {
+            if is_ws(b) {
+            } else if b == 34 || b == 39 {
+                self.mode = 3;
+                self.q = b;
+            } else if b == 59 {
+                self.mode = 6;
+            } else {
+                self.mode = 4;
+                let mut v = Vec::new();
+                v.push(b);
+                self.val = v;
+            }
+        } else if self.mode == 3 {
+            if b == self.q {
+                self.mode = 5;
+            } else {
+                self.val.push(b);
+            }
+        } else if self.mode == 4 {
+            if is_ws(b) || b == 59 {
+                self.mode = 5;
+            } else {
+                self.val.push(b);
+            }
+        }
+    }
+}
+
+/// The charset value in a Content-Type value or a meta element's content (`specs.charset_in`).
+pub fn charset_in(v: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.charset_in v.now }
+{
+    let mut s = Cs { mode: 0, k: 0, q: 0, val: Vec::new() };
+    for &b in v {
+        s.step(b);
+    }
+    let Cs { mode, k: _, q: _, val } = s;
+    if mode == 4 || mode == 5 { Some(val) } else { None }
+}
+
+fn label_in(o: Option<Vec<u8>>) -> Option<usize>
+    ensures { result ≡ specs.label_in o }
+{
+    match o {
+        None => None,
+        Some(v) => label_of(v.as_slice()),
+    }
+}
+
+/// The encoding a Content-Type value names (`specs.ct_enc`).
+pub fn ct_enc(ct: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.ct_enc ct.now }
+{
+    label_in(charset_in(ct))
+}
+
+// ---- The prescan
+
+fn is_ct(o: Option<Vec<u8>>) -> bool
+    ensures { result ≡ specs.is_ct o }
+{
+    match o {
+        None => false,
+        Some(v) => same(lows(trim_ws(v.as_slice()).as_slice()).as_slice(), b"content-type"),
+    }
+}
+
+fn charset_opt(o: Option<Vec<u8>>) -> Option<Vec<u8>>
+    ensures { result ≡ specs.charset_opt o }
+{
+    match o {
+        None => None,
+        Some(v) => charset_in(v.as_slice()),
+    }
+}
+
+fn pragma(attrs: &[Attr]) -> Option<usize>
+    ensures { result ≡ specs.pragma attrs.now }
+{
+    if is_ct(find_attr(b"http-equiv", attrs)) {
+        label_in(charset_opt(find_attr(b"content", attrs)))
+    } else {
+        None
+    }
+}
+
+fn meta_enc(c: Option<Vec<u8>>, attrs: &[Attr]) -> Option<usize>
+    ensures { result ≡ specs.meta_enc c attrs.now }
+{
+    match c {
+        None => pragma(attrs),
+        Some(v) => label_of(v.as_slice()),
+    }
+}
+
+fn pre_tok(t: &Token) -> Option<usize>
+    ensures { result ≡ specs.pre_tok t.now }
+{
+    match t {
+        Token::Start(n, attrs) => {
+            if same(n.as_slice(), b"meta") {
+                meta_enc(find_attr(b"charset", attrs.as_slice()), attrs.as_slice())
+            } else {
+                None
+            }
+        }
+        Token::End(_) => None,
+        Token::Text(_) => None,
+        Token::Comment(_) => None,
+        Token::Doctype(_) => None,
+    }
+}
+
+fn pre_step(acc: Option<usize>, t: &Token) -> Option<usize>
+    ensures { result ≡ specs.pre_step acc t.now }
+{
+    match acc {
+        None => pre_tok(t),
+        Some(e) => Some(e),
+    }
+}
+
+fn meta_fix(o: Option<usize>) -> Option<usize>
+    ensures { result ≡ specs.meta_fix o }
+{
+    match o {
+        None => None,
+        Some(e) => Some(if e == 2 || e == 3 { 0 } else { e }),
+    }
+}
+
+/// The encoding the first 1024 bytes' `meta` elements name (`specs.prescan`).
+pub fn prescan(bytes: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.prescan bytes.now }
+{
+    let n = if bytes.len() < 1024 { bytes.len() } else { 1024 };
+    let toks = tokenize(&bytes[..n]);
+    let mut acc: Option<usize> = None;
+    for t in toks.as_slice() {
+        acc = pre_step(acc, t);
+    }
+    meta_fix(acc)
+}
+
+// ---- Sniffing
+
+fn after_bom(c: Option<usize>, m: Option<usize>) -> (usize, usize)
+    ensures { result ≡ specs.after_bom c m }
+{
+    match c {
+        Some(e) => (e, 0),
+        None => match m {
+            Some(e) => (e, 0),
+            None => (0, 0),
+        },
+    }
+}
+
+fn byte_at(l: &[u8], i: usize) -> u8
+    ensures value { result ≡ get_or l.now i 0 }
+    ensures inside { 0 < result → i < length l.now }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// The encoding of a page's bytes and the length of its byte order mark (`specs.sniff`), given
+/// the Content-Type value it came with (empty for none).
+pub fn sniff(bytes: &[u8], ct: &[u8]) -> (usize, usize)
+    ensures value { result ≡ specs.sniff bytes.now ct.now }
+    ensures fits { result.1 ≤ length bytes.now }
+{
+    let b0 = byte_at(bytes, 0);
+    let b1 = byte_at(bytes, 1);
+    let b2 = byte_at(bytes, 2);
+    if b0 == 239 && b1 == 187 && b2 == 191 {
+        (0, 3)
+    } else if b0 == 254 && b1 == 255 {
+        (3, 2)
+    } else if b0 == 255 && b1 == 254 {
+        (2, 2)
+    } else {
+        after_bom(ct_enc(ct), prescan(bytes))
+    }
+}
+
+/// A page's bytes, with the Content-Type value it came with (empty for none), in UTF-8
+/// (`specs.decode_page`).
+pub fn decode_page(bytes: &[u8], ct: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.decode_page bytes.now ct.now }
+{
+    let s = sniff(bytes, ct);
+    decode_as(s.0, &bytes[s.1..])
+}
