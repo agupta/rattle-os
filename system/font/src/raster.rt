@@ -1,0 +1,239 @@
+//! The rasteriser (`specs/Raster.antt`).
+
+use crate::outline::glyph_edges;
+use crate::{Bitmap, Box, Edge, Face, Xg};
+
+const TOP: u64 = 281474976710656;
+const TOPV: u64 = 18446744073709551615;
+const MAXSIDE: u64 = 4096;
+const MAXEDGES: u64 = 1048576;
+
+fn min2(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+fn max2(a: u64, b: u64) -> u64
+    ensures { result ≡ max a b }
+{
+    if a < b { b } else { a }
+}
+
+fn grow(b: Box, e: Edge) -> Box
+    ensures { result ≡ specs.grow b e }
+{
+    Box {
+        x0: min2(b.x0, min2(e.x0, e.x1)),
+        y0: min2(b.y0, min2(e.y0, e.y1)),
+        x1: max2(b.x1, max2(e.x0, e.x1)),
+        y1: max2(b.y1, max2(e.y0, e.y1)),
+    }
+}
+
+/// The bounding box (`specs.bbox`).
+fn bbox(es: &[Edge]) -> Box
+    ensures { result ≡ specs.bbox es.now }
+{
+    let mut b = Box { x0: TOPV, y0: TOPV, x1: 0, y1: 0 };
+    for &e in es {
+        b = grow(b, e);
+    }
+    b
+}
+
+/// The box fits (`specs.fits`).
+fn fits(b: Box) -> bool
+    ensures value { result ≡ specs.fits b }
+    ensures small {
+        result ≡ true → (b.x0 ≤ b.x1) × (b.y0 ≤ b.y1) × (b.x1 ≤ 281474976710656) × (b.y1 ≤ 281474976710656)
+    }
+{
+    b.x0 <= b.x1 && b.y0 <= b.y1 && b.x1 <= TOP && b.y1 <= TOP && (b.x1 + 63) / 64 - b.x0 / 64 <= MAXSIDE
+        && (b.y1 + 63) / 64 - b.y0 / 64 <= MAXSIDE
+}
+
+/// The crossing's x (`specs.xat`).
+fn xat(xa: u64, ya: u64, xb: u64, yb: u64, sy: u64) -> u64
+    requires { ya ≤ sy }
+    requires { sy < yb }
+    ensures { result ≡ specs.xat xa ya xb yb sy }
+{
+    let t = (sy - ya) as u128;
+    let d = (yb - ya) as u128;
+    if xa <= xb {
+        let q = (xb - xa) as u128 * t / d;
+        xa + q as u64
+    } else {
+        let q = (xa - xb) as u128 * t / d;
+        xa - q as u64
+    }
+}
+
+/// The crossing of an edge with line sy (`specs.xing`).
+fn xing(e: Edge, sy: u64) -> Option<Xg>
+    ensures { result ≡ specs.xing e sy }
+{
+    if e.y0 <= sy && sy < e.y1 {
+        Some(Xg { x: xat(e.x0, e.y0, e.x1, e.y1, sy), up: true })
+    } else if e.y1 <= sy && sy < e.y0 {
+        Some(Xg { x: xat(e.x1, e.y1, e.x0, e.y0, sy), up: false })
+    } else {
+        None
+    }
+}
+
+/// The crossings of line sy (`specs.xings`).
+fn xings(es: &[Edge], sy: u64) -> Vec<Xg>
+    ensures { result ≡ specs.xings es.now sy }
+{
+    let mut out = Vec::new();
+    for &e in es {
+        match xing(e, sy) {
+            Some(c) => out.push(c),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Whether sample sx is inside (`specs.hit`).
+fn hit(l: &[Xg], sx: u64) -> u64
+    ensures value { result ≡ specs.hit l.now sx }
+    ensures small { result ≤ 1 }
+{
+    let mut u: u64 = 0;
+    let mut d: u64 = 0;
+    let mut i: usize = 0;
+    while i < l.len() {
+        let c = l[i];
+        if sx < c.x && c.up {
+            u += 1;
+        }
+        if sx < c.x && !c.up {
+            d += 1;
+        }
+        i += 1;
+    }
+    if u == d { 0 } else { 1 }
+}
+
+/// Samples inside on one line of pixel column px (`specs.c8`).
+fn c8(l: &[Xg], px: u64) -> u64
+    requires { px < 4398046511104 }
+    ensures value { result ≡ specs.c8 l.now px }
+    ensures small { result ≤ 8 }
+{
+    let b = 64 * px;
+    hit(l, b + 4) + hit(l, b + 12) + hit(l, b + 20) + hit(l, b + 28) + hit(l, b + 36) + hit(l, b + 44)
+        + hit(l, b + 52) + hit(l, b + 60)
+}
+
+/// A sample line added to a row's counts (`specs.addrow`).
+fn addrow(cs: &[u64], l: &[Xg], px: u64) -> Vec<u64>
+    requires { px + length cs.now ≤ 4398046511104 }
+    ensures value { result ≡ specs.addrow cs.now l.now px }
+    ensures len { length result ≡ length cs.now }
+{
+    let mut out = Vec::new();
+    let mut i: usize = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        let n = if c > 64 { 64 } else { min2(c + c8(l, px + i as u64), 64) };
+        out.push(n);
+        i += 1;
+    }
+    out
+}
+
+/// w zeros (`specs.zeros`).
+fn zeros(w: u64) -> Vec<u64>
+    ensures value { result ≡ specs.zeros w }
+    ensures len { length result ≡ w }
+{
+    let mut out = Vec::new();
+    let mut i: u64 = 0;
+    while i < w {
+        out.push(0);
+        i += 1;
+    }
+    out
+}
+
+/// A row's counts (`specs.rowacc` after 8 lines).
+fn row(es: &[Edge], lft: u64, w: u64, ty: u64) -> Vec<u64>
+    requires { lft + w ≤ 4398046511104 }
+    requires { 64 ≤ ty }
+    ensures value { result ≡ specs.rowacc es.now lft w ty 8 }
+    ensures len { length result ≡ w }
+{
+    let mut cs = zeros(w);
+    let mut i: u64 = 0;
+    while i < 8 {
+        let l = xings(es, ty - (8 * i + 4));
+        cs = addrow(&cs, &l, lft);
+        i += 1;
+    }
+    cs
+}
+
+/// Appends the coverages of counts (`specs.covs`).
+fn push_covs(alpha: &mut Vec<u8>, cs: &[u64])
+    ensures { alpha.new ≡ alpha.old ++ specs.covs cs.now }
+{
+    for &c in cs {
+        let k = if c > 64 { 64 } else { c };
+        alpha.push(((k * 255 + 32) / 64) as u8);
+    }
+}
+
+/// The bitmap of a polygon (`specs.raster_edges`); None if it is too large. It has a coverage
+/// for each of its w × h pixels (`dims`).
+pub fn raster_edges(es: &[Edge]) -> Option<Bitmap>
+    ensures value { result ≡ specs.raster_edges es.now }
+    ensures dims { (b : _) → result ≡ Some b → length b.alpha ≡ b.w * b.h }
+{
+    raster_go(es)
+}
+
+fn raster_go(es: &[Edge]) -> Option<Bitmap>
+    ensures { result ≡ specs.raster_edges es.now }
+{
+    if es.len() == 0 {
+        return Some(Bitmap { x0: 0, y0: 0, w: 0, h: 0, alpha: Vec::new() });
+    }
+    let b = bbox(es);
+    if !(fits(b) && es.len() as u64 <= MAXEDGES) {
+        return None;
+    }
+    let lft = b.x0 / 64;
+    let w = (b.x1 + 63) / 64 - lft;
+    let tp = (b.y1 + 63) / 64;
+    let h = tp - b.y0 / 64;
+    let mut alpha = Vec::new();
+    let mut y: u64 = 0;
+    while y < h {
+        let cs = row(es, lft, w, 64 * (tp - y));
+        push_covs(&mut alpha, &cs);
+        y += 1;
+    }
+    Some(Bitmap { x0: lft, y0: tp, w, h, alpha })
+}
+
+/// The bitmap of glyph g at px (`specs.glyph_bitmap`).
+pub fn glyph_bitmap(f: &Face, g: u64, px: u32) -> Option<Bitmap>
+    ensures { result ≡ specs.glyph_bitmap f.now g px }
+{
+    let es = glyph_edges(f, g, px);
+    raster_edges(&es)
+}
+
+/// The pen position's pixel in the biased pixel grid (`specs.zero_px`): a bitmap's left column is
+/// `x0 - zero_px` pixels right of the pen, its top row `y0 - zero_px` pixels above the baseline.
+pub fn zero_px(f: &Face, px: u32) -> u64
+    ensures value { result ≡ specs.zero_px f.now px }
+    ensures small { result < 281474976710656 }
+{
+    let s = if (px as u64) < 2048 { px as u64 } else { 2048 };
+    (1048576 / f.upem + 1) * s
+}

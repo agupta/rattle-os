@@ -1,0 +1,206 @@
+#![targets("x86_64-linux")]
+
+//! `font_demo dump FONT PX OUT`: parses FONT and writes, for each code point 32..=255, its glyph,
+//! advance and bitmap at PX pixels to OUT (`model/check.py` compares every byte with the Python
+//! model of the specs). Parsing, outlines and rasterising are proved by `font`'s contracts; here
+//! the I/O is merely proved safe.
+
+use std::io;
+use std::os::linux;
+
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`.
+const READ_ONLY: u32 = 0x80100;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+const WINDOW: usize = 65536;
+/// The most read from a file.
+const MOST: usize = 1 << 23;
+
+fn say(t: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, t) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+/// `name` with a zero byte after it, if that is a path the kernel takes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+/// A whole file, up to `MOST` bytes.
+fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fd = answer as u32;
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < MOST {
+        let got = linux::pread64(fd, buffer.as_mut_slice(), bytes.len());
+        if got < 0 {
+            return None;
+        }
+        let count = got as usize;
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+    Some(bytes)
+}
+
+fn create(path: &[u8]) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, CREATE, MODE);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+#[total]
+fn number(digits: &[u8]) -> u64
+    ensures { result < 1000000000 }
+{
+    let mut v: u64 = 0;
+    for &d in digits {
+        if d >= b'0' && d <= b'9' && v < 100000000 {
+            v = v * 10 + (d - b'0') as u64;
+        }
+    }
+    v
+}
+
+#[total]
+fn put32(out: &mut Vec<u8>, v: u64) {
+    let w = v % 4294967296;
+    out.push((w % 256) as u8);
+    out.push((w / 256 % 256) as u8);
+    out.push((w / 65536 % 256) as u8);
+    out.push((w / 16777216) as u8);
+}
+
+/// The dump: for each code point, glyph, advance (26.6), left and top (pixels, as two's
+/// complement 32-bit), width, height, then the coverage bytes; width and height 0xffffffff if the
+/// bitmap was refused.
+#[total]
+fn dump(face: &font::Face, px: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let z = font::zero_px(face, px);
+    let mut c: u32 = 32;
+    while c < 256 {
+        let g = font::glyph_id(face, c);
+        put32(&mut out, c as u64);
+        put32(&mut out, g);
+        put32(&mut out, font::advance64(face, g, px));
+        match font::glyph_bitmap(face, g, px) {
+            Some(b) => {
+                put32(&mut out, b.x0.wrapping_sub(z));
+                put32(&mut out, b.y0.wrapping_sub(z));
+                put32(&mut out, b.w);
+                put32(&mut out, b.h);
+                out.extend_from_slice(&b.alpha);
+            }
+            None => {
+                put32(&mut out, 0);
+                put32(&mut out, 0);
+                put32(&mut out, 4294967295);
+                put32(&mut out, 4294967295);
+            }
+        }
+        c += 1;
+    }
+    out
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let mode = match arguments.next_bytes() {
+        Some(m) => m,
+        None => {
+            say(b"font_demo: dump FONT PX OUT\n");
+            return 2;
+        }
+    };
+    if mode != b"dump" {
+        say(b"font_demo: dump FONT PX OUT\n");
+        return 2;
+    }
+    let (fname, pxs, oname) = match (arguments.next_bytes(), arguments.next_bytes(), arguments.next_bytes()) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => {
+            say(b"font_demo: dump FONT PX OUT\n");
+            return 2;
+        }
+    };
+    let fpath = match c_path(fname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let bytes = match read_file(&fpath) {
+        Some(b) => b,
+        None => {
+            say(b"font_demo: can't read the font\n");
+            return 1;
+        }
+    };
+    let face = match font::parse(bytes) {
+        Some(f) => f,
+        None => {
+            say(b"font_demo: the font is refused\n");
+            return 1;
+        }
+    };
+    let px = number(pxs) as u32;
+    let out = dump(&face, px);
+    let opath = match c_path(oname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let file = match create(&opath) {
+        Some(f) => f,
+        None => {
+            say(b"font_demo: can't create the output\n");
+            return 1;
+        }
+    };
+    match io::write_all(file, &out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

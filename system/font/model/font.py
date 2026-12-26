@@ -542,7 +542,7 @@ def raster_edges(es):
     left, right = xmin // 64, (xmax + 63) // 64
     bot, top = ymin // 64, (ymax + 63) // 64
     w, h = right - left, top - bot
-    if w > MAXSIDE or h > MAXSIDE:
+    if not (xmin <= xmax and ymin <= ymax and xmax <= TOP and ymax <= TOP and w <= MAXSIDE and h <= MAXSIDE):
         return None
     alpha = []
     for y in range(h):
@@ -550,19 +550,26 @@ def raster_edges(es):
         cs = [0] * w
         for i in range(8):
             l = xings(es, sub(ty, 8 * i + 4))
-            cs = [c + c8(l, left + x) for x, c in enumerate(cs)]
+            cs = [min(c + c8(l, left + x), 64) for x, c in enumerate(cs)]
         alpha += [cov(c) for c in cs]
     return (left, top, w, h, alpha)
+
+
+def zero_px(f, px):
+    return (FB // f.upem + 1) * size(px)
+
+
+def glyph_bitmap(f, g, px):
+    """raster_edges of the glyph's edges: (x0, y0, w, h, alpha), x0 and y0 biased by zero_px."""
+    return raster_edges(edges(f, g, px))
 
 
 def raster(f, g, px):
     """The glyph's bitmap: (left, top, w, h, alpha) with left and top in pixels from the pen
     position (top: rows above the baseline), or None if larger than MAXSIDE."""
-    r = raster_edges(edges(f, g, px))
+    r = glyph_bitmap(f, g, px)
     if r is None:
         return None
     left, top, w, h, alpha = r
-    z = zero64(f, px) // 64
-    if w == 0:
-        return (0, 0, 0, 0, [])
+    z = zero_px(f, px)
     return (left - z, top - z, w, h, alpha)

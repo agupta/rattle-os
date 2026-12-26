@@ -1,0 +1,148 @@
+-- The rasteriser: anti-aliased coverage of the polygon made by a glyph's edges, by the non-zero
+-- winding rule, sampled at 8 × 8 points per pixel.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.font.types use Face, Edge, Xg, Box, Bitmap
+from Rattle.font.specs.Metrics use size
+from Rattle.font.specs.Glyf use FB
+from Rattle.font.specs.Outline use TOP, glyph_edges
+
+-- THE PIXEL GRID. The bounding box of the edges' end points (26.6, biased, y up), and the whole
+-- pixels that cover it: columns [left, right), rows [bot, top) counted upwards.
+abbrev pub TOPV : ℕ
+TOPV = 18446744073709551615
+
+abbrev pub box0 : Box
+box0 = record { x0 = TOPV; y0 = TOPV; x1 = 0; y1 = 0 }
+
+abbrev pub grow : Box → Edge → Box
+grow b e = record { x0 = min b.x0 (min e.x0 e.x1); y0 = min b.y0 (min e.y0 e.y1);
+                    x1 = max b.x1 (max e.x0 e.x1); y1 = max b.y1 (max e.y0 e.y1) }
+
+abbrev pub box_go : Box → List Edge → Box
+box_go b [] = b
+box_go b (e ∷ es) = box_go (grow b e) es
+
+abbrev pub bbox : List Edge → Box
+bbox es = box_go box0 es
+
+abbrev pub left : Box → ℕ
+left b = b.x0 / 64
+
+abbrev pub right : Box → ℕ
+right b = (b.x1 + 63) / 64
+
+abbrev pub bot : Box → ℕ
+bot b = b.y0 / 64
+
+abbrev pub top : Box → ℕ
+top b = (b.y1 + 63) / 64
+
+-- Bitmaps are at most MAXSIDE pixels on a side, and a polygon at most MAXEDGES edges; larger ones
+-- are not drawn (raster gives None).
+abbrev pub MAXSIDE : ℕ
+MAXSIDE = 4096
+
+abbrev pub MAXEDGES : ℕ
+MAXEDGES = 1048576
+
+abbrev pub fits : Box → Bool
+fits b = leb b.x0 b.x1 && leb b.y0 b.y1 && leb b.x1 TOP && leb b.y1 TOP && leb (right b - left b) MAXSIDE
+    && leb (top b - bot b) MAXSIDE
+
+-- CROSSINGS. An edge crosses the horizontal line at height sy if sy is in [lower end, upper end):
+-- upwards if it rises from (x0, y0) to (x1, y1), downwards if it falls; the crossing's x is
+-- interpolated from the lower end and rounded towards it.
+abbrev pub xat : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+xat xa ya xb yb sy = cond (leb xa xb) (xa + (xb - xa) * (sy - ya) / (yb - ya)) (xa - (xa - xb) * (sy - ya) / (yb - ya))
+
+abbrev pub xing : Edge → ℕ → Option Xg
+xing e sy =
+    cond (leb e.y0 sy && ltb sy e.y1) (Some (record { x = xat e.x0 e.y0 e.x1 e.y1 sy; up = true }))
+      (cond (leb e.y1 sy && ltb sy e.y0) (Some (record { x = xat e.x1 e.y1 e.x0 e.y0 sy; up = false })) None)
+
+abbrev pub xings : List Edge → ℕ → List Xg
+xings [] sy = []
+xings (e ∷ es) sy = elim (xing e sy) [ | None ↦ xings es sy | Some c ↦ c ∷ xings es sy ]
+
+-- THE NON-ZERO WINDING RULE. A point (sx, sy) is inside if the crossings of its line to the right
+-- of it (x > sx) going up and going down differ in number: its winding number is not 0.
+abbrev pub ups : List Xg → ℕ → ℕ
+ups [] sx = 0
+ups (c ∷ cs) sx = cond (ltb sx c.x && c.up) 1 0 + ups cs sx
+
+abbrev pub downs : List Xg → ℕ → ℕ
+downs [] sx = 0
+downs (c ∷ cs) sx = cond (ltb sx c.x && not c.up) 1 0 + downs cs sx
+
+abbrev pub hit : List Xg → ℕ → ℕ
+hit l sx = cond (eqb (ups l sx) (downs l sx)) 0 1
+
+-- COVERAGE. Pixel column px spans [64 px, 64 px + 64); its samples on one line are at
+-- 64 px + 8 j + 4, j = 0 .. 7. On pixel row y (from the top) with top edge ty, sample line i is at
+-- ty - (8 i + 4). A pixel's count is how many of its 64 samples are inside; its coverage is
+-- 255 · count / 64, rounded.
+abbrev pub c8 : List Xg → ℕ → ℕ
+c8 l px =
+    hit l (64 * px + 4) + hit l (64 * px + 12) + hit l (64 * px + 20) + hit l (64 * px + 28)
+    + hit l (64 * px + 36) + hit l (64 * px + 44) + hit l (64 * px + 52) + hit l (64 * px + 60)
+
+-- Adding a sample line's counts to a row's (counts are kept at most 64, which they never pass).
+abbrev pub addrow : List ℕ → List Xg → ℕ → List ℕ
+addrow [] l px = []
+addrow (c ∷ cs) l px = min (c + c8 l px) 64 ∷ addrow cs l (px + 1)
+
+abbrev pub zeros : ℕ → List ℕ
+zeros zero = []
+zeros (suc n) = 0 ∷ zeros n
+
+-- The counts of a row of w pixels from column lft, after its first i sample lines.
+abbrev pub rowacc : List Edge → ℕ → ℕ → ℕ → ℕ → List ℕ
+rowacc es lft w ty zero = zeros w
+rowacc es lft w ty (suc i) = addrow (rowacc es lft w ty i) (xings es (ty - (8 * i + 4))) lft
+
+abbrev pub cov : ℕ → ℕ
+cov c = (min c 64 * 255 + 32) / 64
+
+abbrev pub covs : List ℕ → List ℕ
+covs [] = []
+covs (c ∷ cs) = cov c ∷ covs cs
+
+-- Rows y, y + 1, ... (k of them) of the bitmap, top row first.
+abbrev pub rows_go : List Edge → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+rows_go es lft w tp y zero = []
+rows_go es lft w tp y (suc k) = covs (rowacc es lft w (64 * (tp - y)) 8) ++ rows_go es lft w tp (y + 1) k
+
+-- THE BITMAP OF A POLYGON: its pixel box (left column and top row, biased whole pixels; width and
+-- height), and the coverage of each pixel, row after row from the top. No edges: an empty bitmap.
+abbrev pub empty_bm : Bitmap
+empty_bm = record { x0 = 0; y0 = 0; w = 0; h = 0; alpha = [] }
+
+abbrev pub bm_of : List Edge → Bitmap
+bm_of es = record {
+    x0 = left (bbox es); y0 = top (bbox es); w = right (bbox es) - left (bbox es); h = top (bbox es) - bot (bbox es);
+    alpha = rows_go es (left (bbox es)) (right (bbox es) - left (bbox es)) (top (bbox es)) 0 (top (bbox es) - bot (bbox es))
+  }
+
+abbrev pub raster_edges : List Edge → Option Bitmap
+raster_edges es =
+    cond (eqb (length es) 0) (Some empty_bm) (cond (fits (bbox es) && leb (length es) MAXEDGES) (Some (bm_of es)) None)
+
+-- THE BITMAP OF GLYPH g AT px. x0 and y0 are biased by zero_px f px: the pen position's pixel.
+abbrev pub zero_px : Face → ℕ → ℕ
+zero_px f px = (FB / f.upem + 1) * size px
+
+abbrev pub glyph_bitmap : Face → ℕ → ℕ → Option Bitmap
+glyph_bitmap f g px = raster_edges (glyph_edges f g px)
