@@ -1,0 +1,451 @@
+//! Wave 57: the session history within a document (`history.pushState`, `replaceState`, `back`,
+//! `forward`, `go`, fragment navigation, `popstate` and `hashchange`), and what the page's
+//! scripts learn of its layout and ask of its view (geometry, `scrollTo`).
+//!
+//! A same-document entry is an ordinary entry of the browser's history: a page with the bytes of
+//! the page shown, under its own address. The page's scripts keep running across such entries;
+//! `Scripted::entries` remembers which entries below the one shown are of the same document, so
+//! going back to one of them moves within the document (`popstate`) instead of leaving it.
+
+use crate::{ScriptAsk, Scripted, Session};
+use crate::render::forms_for;
+use crate::resolve::resolve;
+use std::mem;
+use wire::bytes::copy;
+
+/// Most history requests taken from the page per turn.
+pub const MAX_HIST: usize = 8;
+
+/// The fragment of t: from its first `#` (empty if it has none).
+pub fn frag(t: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == 35 {
+            return &t[i..];
+        }
+        i += 1;
+    }
+    &[]
+}
+
+/// u without its fragment.
+pub fn unfrag(u: &[u8]) -> &[u8] {
+    let n = u.len().saturating_sub(frag(u).len());
+    if n <= u.len() { &u[..n] } else { u }
+}
+
+/// `t` resolved against `base` (`resolve`, which drops fragments) with t's fragment kept: the
+/// address a link or `location` assignment to t goes to, fragment and all.
+pub fn url_join(base: &[u8], t: &[u8]) -> Vec<u8> {
+    let mut u = resolve(base, t);
+    u.extend_from_slice(frag(t));
+    u
+}
+
+/// Whether going from address a to b stays in the document: they differ at most in the
+/// fragment, and b has one (a fragment navigation).
+pub fn frag_move(a: &[u8], b: &[u8]) -> bool {
+    frag(b).len() > 0 && unfrag(a) == unfrag(b)
+}
+
+/// The decimal number at the start of t (and how many bytes it took), at most 10^15.
+fn number(t: &[u8]) -> (usize, usize) {
+    let mut n: usize = 0;
+    let mut i = 0;
+    while i < t.len() && t[i] >= 48 && t[i] <= 57 && n < 1000000000000000 {
+        n = n * 10 + (t[i] - 48) as usize;
+        i += 1;
+    }
+    (n, i)
+}
+
+/// A history request of the page (`__hist_take`): "p N URL" a push of state N at URL, "r N URL"
+/// a replacement, "g N" (N signed) a step through the history.
+#[derive(Drop)]
+pub enum HistReq {
+    Push(usize, Vec<u8>),
+    Replace(usize, Vec<u8>),
+    Step(bool, usize),
+}
+
+/// The request in t, if it is one.
+pub fn hist_req(t: &[u8]) -> Option<HistReq> {
+    if t.len() < 3 || t[1] != 32 {
+        return None;
+    }
+    let rest = &t[2..];
+    if t[0] == 103 {
+        let neg = rest.len() > 0 && rest[0] == 45;
+        let digits = if neg { &rest[1..] } else { rest };
+        let (n, k) = number(digits);
+        if k == 0 {
+            return None;
+        }
+        return Some(HistReq::Step(neg, n));
+    }
+    let (n, k) = number(rest);
+    if k == 0 || k >= rest.len() || rest[k] != 32 {
+        return None;
+    }
+    let url = copy(&rest[k + 1..]);
+    if t[0] == 112 {
+        Some(HistReq::Push(n, url))
+    } else if t[0] == 114 {
+        Some(HistReq::Replace(n, url))
+    } else {
+        None
+    }
+}
+
+impl Session {
+    /// The number of entries the page's `history.length` gives: those of the browser's history up
+    /// to the page shown, and the same-document ones ahead of it.
+    fn hist_len(&self, sc: &Scripted) -> usize {
+        self.browser.depth().saturating_add(1).saturating_add(sc.ahead.len())
+    }
+
+    /// The fields that go with the page shown's address and depth (its title, forms, images)
+    /// follow it to a new entry of the same document.
+    fn doc_fields(&mut self) {
+        let t = copy(self.browser.target());
+        let d = self.browser.depth();
+        self.title_page = copy(t.as_slice());
+        self.title_depth = d;
+        self.forms = forms_for(b"text/html", self.page_html.as_slice(), t.as_slice());
+        self.forms_at.page = copy(t.as_slice());
+        self.forms_at.depth = d;
+        self.images_for = t;
+        self.images_depth = d;
+    }
+
+    /// A new entry `u` of the document shown (state number `id`), after the one shown, or in its
+    /// place (`replace`): the browser shows the same bytes under `u` (`Browser::arrive`, so the
+    /// history grows by the page shown and its mark, as for any page arrived; or
+    /// `Browser::retarget`), and the page's scripts follow it.
+    fn doc_entry(&mut self, mut sc: Scripted, u: Vec<u8>, id: usize, replace: bool) -> Scripted {
+        if replace {
+            self.browser.retarget(u);
+        } else {
+            let old_url = copy(sc.url.as_slice());
+            let bytes = copy(self.browser.bytes());
+            self.browser.expect(copy(u.as_slice()));
+            self.show(u.as_slice(), copy(u.as_slice()), bytes, self.secure);
+            sc.entries.push((sc.depth, old_url, sc.hid));
+        }
+        sc.url = copy(self.browser.target());
+        sc.depth = self.browser.depth();
+        sc.hid = id;
+        self.doc_fields();
+        dom::set_loc(&mut sc.engine, crate::scriptnet::loc_pairs(self.browser.target()));
+        sc
+    }
+
+    /// Tells the page it moved from `old` to the entry shown (`__hmove`): kind 1 `popstate`, 2
+    /// `hashchange`, 4 the view scrolled to the fragment.
+    fn doc_told(&mut self, mut sc: Scripted, old: &[u8], kind: usize) -> Scripted {
+        let len = self.hist_len(&sc);
+        let mut texts = Vec::new();
+        texts.push(copy(old));
+        texts.push(copy(self.browser.target()));
+        let mut nums = Vec::new();
+        nums.push(sc.hid);
+        nums.push(len);
+        nums.push(kind);
+        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+        let _ = dom::call_entry(&mut sc.engine, b"__hmove", nums.as_slice(), texts.as_slice(), &mut sc.errors);
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        sc
+    }
+
+    /// A fragment navigation (a link to `#x`, `location.hash`): when `t`, resolved against the
+    /// page shown with its fragment (`url_join`), differs from the page's address only in a
+    /// fragment it has, and the page runs scripts, the browser goes to a new entry of the same
+    /// document under that address, the view scrolls to the element with that id (or to the top
+    /// for an empty fragment or `top`), and `hashchange` fires if the fragment changed. True if it
+    /// did; otherwise nothing changes and the shell loads `t` as before.
+    pub fn fragment_nav(&mut self, t: &[u8]) -> bool {
+        if !self.script_live() {
+            return false;
+        }
+        let u = url_join(self.browser.target(), t);
+        let old = copy(self.browser.target());
+        if !frag_move(old.as_slice(), u.as_slice()) {
+            return false;
+        }
+        let sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let same = u.as_slice() == old.as_slice();
+        let mut sc = if same { sc } else { self.doc_entry(sc, u, 0, false) };
+        if !same {
+            sc.ahead = Vec::new();
+        }
+        let kind = if same { 4 } else { 6 };
+        let sc = self.doc_told(sc, old.as_slice(), kind);
+        self.script = Some(sc);
+        true
+    }
+
+    /// The browser went back to an entry of the document whose scripts run (one of
+    /// `Scripted::entries`, at the browser's depth and address): the scripts follow it, the
+    /// entries left go on `ahead`, and `popstate` fires (and `hashchange` if only the fragment
+    /// changed). True if it did; otherwise nothing changes.
+    pub(crate) fn doc_back(&mut self) -> bool {
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let d = self.browser.depth();
+        let mut at: Option<usize> = None;
+        let mut i = 0;
+        while i < sc.entries.len() {
+            if sc.entries[i].0 == d && sc.entries[i].1.as_slice() == self.browser.target() {
+                at = Some(i);
+            }
+            i += 1;
+        }
+        let k = match at {
+            Some(k) => k,
+            None => {
+                self.script = Some(sc);
+                return false;
+            }
+        };
+        if d >= sc.depth {
+            self.script = Some(sc);
+            return false;
+        }
+        let old = copy(sc.url.as_slice());
+        sc.ahead.push((copy(sc.url.as_slice()), sc.hid));
+        while sc.entries.len() > k.saturating_add(1) {
+            match sc.entries.pop() {
+                Some(e) => sc.ahead.push((e.1, e.2)),
+                None => {}
+            }
+        }
+        let e = match sc.entries.pop() {
+            Some(e) => e,
+            None => (d, copy(self.browser.target()), 0),
+        };
+        sc.url = copy(self.browser.target());
+        sc.depth = d;
+        sc.hid = e.2;
+        self.doc_fields();
+        dom::set_loc(&mut sc.engine, crate::scriptnet::loc_pairs(self.browser.target()));
+        let kind = if frag_move(old.as_slice(), self.browser.target()) || (unfrag(old.as_slice()) == unfrag(self.browser.target()) && old.as_slice() != self.browser.target()) { 3 } else { 1 };
+        let sc = self.doc_told(sc, old.as_slice(), kind);
+        self.script = Some(sc);
+        true
+    }
+
+    /// Forward within the document (the shell's forward, `history.forward()`): the next entry
+    /// ahead (after going back within the document) comes back as a new entry, and `popstate`
+    /// fires. True if there was one.
+    pub fn script_forward(&mut self) -> bool {
+        if !self.script_live() {
+            return false;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let (u, id) = match sc.ahead.pop() {
+            Some(a) => a,
+            None => {
+                self.script = Some(sc);
+                return false;
+            }
+        };
+        let old = copy(self.browser.target());
+        let sc = self.doc_entry(sc, u, id, false);
+        let kind = if unfrag(old.as_slice()) == unfrag(self.browser.target()) && old.as_slice() != self.browser.target() { 3 } else { 1 };
+        let sc = self.doc_told(sc, old.as_slice(), kind);
+        self.script = Some(sc);
+        true
+    }
+
+    /// After `script_net`: what the page asked of the session history. Its `pushState` and
+    /// `replaceState` (to an address of the page's origin, resolved against the page's address
+    /// with its fragment; others are refused with an error line), `history.forward()` and
+    /// `go(n)` for n > 0 (within the document), a `go(n)` for n < 0 (one step back: the shell's),
+    /// and a fragment navigation asked as `ask` (`location.hash`, `location.href = "#x"`), which
+    /// is done here. Gives what is left for the shell to do and whether the page moved.
+    pub fn script_history(&mut self, ask: Option<ScriptAsk>) -> (Option<ScriptAsk>, bool) {
+        let mut ask = ask;
+        let mut moved = false;
+        let go_frag = match &ask {
+            Some(ScriptAsk::Go(u)) => frag(u.as_slice()).len() > 0 && self.fragment_nav(u.as_slice()),
+            _ => false,
+        };
+        if go_frag {
+            ask = None;
+            moved = true;
+        }
+        let mut fuel = MAX_HIST;
+        while fuel > 0 && self.script_live() {
+            fuel -= 1;
+            let mut sc = match mem::replace(&mut self.script, None) {
+                Some(sc) => sc,
+                None => break,
+            };
+            let t = match dom::take_text(&mut sc.engine, b"__hist_take") {
+                Some(t) => t,
+                None => {
+                    self.script = Some(sc);
+                    break;
+                }
+            };
+            match hist_req(t.as_slice()) {
+                Some(HistReq::Push(id, r)) => {
+                    let u = url_join(self.browser.target(), r.as_slice());
+                    if crate::scriptnet::same_origin(self.browser.target(), u.as_slice()) {
+                        let mut sc2 = self.doc_entry(sc, u, id, false);
+                        sc2.ahead = Vec::new();
+                        let len = self.hist_len(&sc2);
+                        let mut nums = Vec::new();
+                        nums.push(sc2.hid);
+                        nums.push(len);
+                        nums.push(0);
+                        let mut texts = Vec::new();
+                        texts.push(Vec::new());
+                        texts.push(Vec::new());
+                        let _ = dom::call_entry(&mut sc2.engine, b"__hmove", nums.as_slice(), texts.as_slice(), &mut sc2.errors);
+                        self.script = Some(sc2);
+                        moved = true;
+                    } else {
+                        sc.errors.push(copy(b"history.pushState: not the page's origin"));
+                        self.script = Some(sc);
+                    }
+                }
+                Some(HistReq::Replace(id, r)) => {
+                    let u = url_join(self.browser.target(), r.as_slice());
+                    if crate::scriptnet::same_origin(self.browser.target(), u.as_slice()) {
+                        let sc2 = self.doc_entry(sc, u, id, true);
+                        self.script = Some(sc2);
+                        moved = true;
+                    } else {
+                        sc.errors.push(copy(b"history.replaceState: not the page's origin"));
+                        self.script = Some(sc);
+                    }
+                }
+                Some(HistReq::Step(neg, n)) => {
+                    self.script = Some(sc);
+                    if neg {
+                        ask = Some(ScriptAsk::Back);
+                    } else {
+                        let mut k = n;
+                        while k > 0 && self.script_forward() {
+                            k -= 1;
+                            moved = true;
+                        }
+                    }
+                }
+                None => {
+                    self.script = Some(sc);
+                }
+            }
+        }
+        (ask, moved)
+    }
+
+    /// (Wave 57) A scroll the page asked for (`scrollTo`, `scrollBy`, `scrollIntoView`, a
+    /// fragment navigation): the page's y offset, taken.
+    pub fn script_take_scroll(&mut self) -> Option<usize> {
+        if !self.script_live() {
+            return None;
+        }
+        let t = match &mut self.script {
+            Some(sc) => dom::take_text(&mut sc.engine, b"__scroll_take"),
+            None => None,
+        };
+        match t {
+            Some(t) => {
+                let (n, k) = number(t.as_slice());
+                if k > 0 { Some(n) } else { None }
+            }
+            None => None,
+        }
+    }
+
+    /// (Wave 57) The page's layout for its scripts (`getBoundingClientRect`, `offsetWidth`, ...):
+    /// for each node of the tree laid out, the box around the frags of its own and of every node
+    /// below it, in page coordinates (`__geo`), with the page's width and height. `r` is the
+    /// layout of the page's tree as it is now (the shell lays it out again when it changes).
+    pub fn script_geometry(&mut self, r: &render::Rendered, w: usize, h: usize) {
+        if !self.script_live() {
+            return;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return,
+        };
+        let n = sc.engine.st.host.dom.nodes.len();
+        let mut boxes: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut seen: Vec<bool> = Vec::new();
+        let mut i = 0;
+        while i < n && i < MAX_GEO {
+            boxes.push((0, 0, 0, 0));
+            seen.push(false);
+            i += 1;
+        }
+        for f in r.layout.frags.as_slice() {
+            if f.src >= r.walk.idx.len() {
+                continue;
+            }
+            let mut m = r.walk.idx[f.src];
+            let mut up: usize = 0;
+            while m < boxes.len() && m < seen.len() && up < 64 {
+                let x1 = f.x.saturating_add(f.w);
+                let y1 = f.y.saturating_add(f.h);
+                if seen[m] {
+                    let b = boxes[m];
+                    let bx1 = b.0.saturating_add(b.2);
+                    let by1 = b.1.saturating_add(b.3);
+                    let nx = if f.x < b.0 { f.x } else { b.0 };
+                    let ny = if f.y < b.1 { f.y } else { b.1 };
+                    let nx1 = if x1 > bx1 { x1 } else { bx1 };
+                    let ny1 = if y1 > by1 { y1 } else { by1 };
+                    boxes[m] = (nx, ny, nx1 - nx, ny1 - ny);
+                } else {
+                    boxes[m] = (f.x, f.y, f.w, f.h);
+                    seen[m] = true;
+                }
+                m = match sc.engine.st.host.dom.parent(m) {
+                    Some(p) => p,
+                    None => break,
+                };
+                up += 1;
+            }
+        }
+        let mut text = Vec::new();
+        let mut j = 0;
+        while j < boxes.len() && j < seen.len() {
+            if seen[j] {
+                let b = boxes[j];
+                text.extend_from_slice(wire::bytes::decimal(j as u64).as_slice());
+                text.push(32);
+                text.extend_from_slice(wire::bytes::decimal(b.0 as u64).as_slice());
+                text.push(32);
+                text.extend_from_slice(wire::bytes::decimal(b.1 as u64).as_slice());
+                text.push(32);
+                text.extend_from_slice(wire::bytes::decimal(b.2 as u64).as_slice());
+                text.push(32);
+                text.extend_from_slice(wire::bytes::decimal(b.3 as u64).as_slice());
+                text.push(59);
+            }
+            j += 1;
+        }
+        let mut nums = Vec::new();
+        nums.push(w);
+        nums.push(h);
+        let mut texts = Vec::new();
+        texts.push(text);
+        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+        let _ = dom::call_entry(&mut sc.engine, b"__geo", nums.as_slice(), texts.as_slice(), &mut sc.errors);
+        self.script = Some(sc);
+    }
+}
+
+/// Most nodes whose boxes the scripts are given.
+pub const MAX_GEO: usize = 4096;

@@ -125,9 +125,31 @@ MOUSE = (b"<!doctype html><html><head><title>Mouse</title><style>body{font-famil
          b"document.addEventListener(\"mousemove\", function (e) {\n"
          b"  document.getElementById(\"h\").textContent = \"Pointer at \" + e.clientX + \", \" + e.clientY; });\n"
          b"</script>\n</body></html>")
+# (Wave 57) A page that moves through its own history: n pushes the next page (pushState),
+# popstate shows the entry's state; the address bar follows.
+SPA = (b"<!doctype html><html><head><title>SPA</title><style>body{font-family:sans-serif;font-size:22px}"
+       b" h1{color:#1c71d8}</style></head><body><h1 id=\"h\">%s</h1><p>Press n for the next page.</p>\n<script>\n"
+       b"var n = 1;\n"
+       b"function show(k) { document.getElementById(\"h\").textContent = \"Page \" + k; }\n"
+       b"document.addEventListener(\"keydown\", function (e) { if (e.key !== \"n\") return; e.preventDefault(); n = n + 1;\n"
+       b"  history.pushState({ n: n }, \"\", \"/spa/\" + n); show(n); console.log(\"pushed \" + n + \" \" + history.length); });\n"
+       b"window.addEventListener(\"popstate\", function (e) { n = e.state === null ? 1 : e.state.n; show(n);\n"
+       b"  console.log(\"popped \" + n + \" \" + location.pathname); });\n"
+       b"show(n);\n</script>\n</body></html>")
+# (Wave 57) A page reading its layout: r writes the box's getBoundingClientRect and whether the
+# view is at least 600 px wide (matchMedia).
+RECT = (b"<!doctype html><html><head><title>Rect</title><style>body{font-family:sans-serif;font-size:22px}"
+        b" .box{background:#dde7f5;margin:8px 20px;padding:10px;width:300px}</style></head><body><h1>Geometry</h1>"
+        b"<div class=\"box\" id=\"box\">A box</div><p id=\"out\">%s</p>\n<script>\n"
+        b"document.addEventListener(\"keydown\", function (e) { if (e.key !== \"r\") return; e.preventDefault();\n"
+        b"  var r = document.getElementById(\"box\").getBoundingClientRect();\n"
+        b"  document.getElementById(\"out\").textContent = \"Box at \" + r.left + \", \" + r.top + \" size \" + r.width + \" x \" + r.height\n"
+        b"    + (matchMedia(\"(min-width: 600px)\").matches ? \" wide\" : \" narrow\"); console.log(\"rect \" + r.top); });\n"
+        b"</script>\n</body></html>")
 ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
 EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted", "/keys.html": KEYS % (b"Not run", b"No key yet"),
          "/mouse.html": MOUSE % (b"No pointer yet", b"box", b"Move the pointer here"),
+         "/spa.html": SPA % b"Not run", "/rect.html": RECT % b"Press r",
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
@@ -152,6 +174,8 @@ VARIANTS = {
     "/script.html?card": SCRIPT % (b"Built by a script", ITEMS, b"box on", b"The box was clicked"),
     "/script.html?go": SCRIPT % (b"Changed by a click", ITEMS, b"box on", b"The box was clicked"),
     "/keys.html?3": KEYS % (b"Count 3", b"Last key k code KeyK"),
+    "/spa.html?2": SPA % b"Page 2",
+    "/spa.html?3": SPA % b"Page 3",
     "/store.html?1": STORE % b"Visit 1 of this page",
     "/store.html?2": STORE % b"Visit 2 of this page",
     "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
@@ -688,6 +712,36 @@ def session(rig, server, tls):
     rig.move(1016, 758)
     rig.quiet(1.0)
 
+    # 5c (wave 57): a pushState page: two pushes (the address bar follows), back and forward
+    # within the document (popstate), each pixel-checked; then a page reading its geometry.
+    pu = SITE + "/spa.html"
+    check(load(rig, pu), "loaded %s" % pu)
+    rig.keys(["n"])
+    rig.wait(r"^gweb: console: (log: )?pushed 2")
+    rig.keys(["n"])
+    check(rig.wait(r"^gweb: console: (log: )?pushed 3 4") is not None, "two pushState entries (history.length 4)")
+    rig.quiet(1.5)
+    check(check_dump(rig, "spa3", "/spa.html?3", SITE + "/spa/3", False, True, False), "dump spa3: the third page pushed, its address shown")
+    rig.keys(["b"])
+    check(rig.wait(r"^gweb: console: (log: )?popped 2 /spa/2") is not None, "back within the document: popstate with the entry's state")
+    rig.quiet(1.5)
+    check(check_dump(rig, "spa2", "/spa.html?2", SITE + "/spa/2", False, True, True), "dump spa2: back to the second page (forward on)")
+    rig.keys(["f"])
+    check(rig.wait(r"^gweb: console: (log: )?popped 3 /spa/3") is not None, "forward within the document: popstate")
+    rig.quiet(1.5)
+    check(check_dump(rig, "spa3b", "/spa.html?3", SITE + "/spa/3", False, True, False), "dump spa3b: forward to the third page again")
+    ru = SITE + "/rect.html"
+    check(load(rig, ru), "loaded %s" % ru)
+    rig.quiet(1.0)
+    rig.keys(["r"])
+    got = rig.wait(r"^gweb: console: (log: )?rect ")
+    check(got is not None, "the page read its box's rect")
+    rig.quiet(1.5)
+    want, _, _, _ = render_view("/rect.html", 0, "rect0")
+    bx = box_rect(want, (0xdd, 0xe7, 0xf5))
+    VARIANTS["/rect.html?got"] = RECT % (b"Box at %d, %d size %d x %d wide" % bx)
+    check(check_dump(rig, "rect", "/rect.html?got", ru, False, True, False), "dump rect: getBoundingClientRect equal to render_demo's box %r" % (bx,))
+
     # 6 (wave 54): a page that counts its visits in localStorage; quitting saves the profile, and
     # the second boot (store_session) finds the count.
     su = SITE + "/store.html"
@@ -717,6 +771,23 @@ def store_session(rig, server, tls):
     check(check_dump(rig, "store2", "/store.html?2", su, False, True, False),
           "dump store2: after the reboot, localStorage had the first visit (the second counted)")
     return results
+
+
+def box_rect(ppm, rgb):
+    """The extent (left, top, width, height) of the colour's pixels in render_demo's viewport."""
+    data = open(ppm, "rb").read()
+    body = data.split(maxsplit=4)[4]
+    c = bytes(rgb)
+    xs, ys = [], []
+    for y in range(VIEW_H):
+        row = body[3 * y * W:3 * (y + 1) * W]
+        for x in range(W):
+            if row[3 * x:3 * x + 3] == c:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        raise SystemExit("no box in %s" % ppm)
+    return (min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
 
 
 def card_y(ppm):

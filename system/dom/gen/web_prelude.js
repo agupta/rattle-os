@@ -235,6 +235,20 @@ function __mk(kind, type, bubbles, cancelable, a, b, c, d, e, f, g) {
 // EventTarget, and the methods of nodes whose work is a dispatch (the engine's host prototype:
 // a node's, the document's and window's names the host does not have are read here).
 var __ET = {
+  // (Wave 57) Geometry: the layout the browser last gave (`__geo`), in page coordinates.
+  getBoundingClientRect: function () { var r = __rect_of(this); return new DOMRect(r[0] - scrollX, r[1] - scrollY, r[2], r[3]); },
+  getClientRects: function () { return [this.getBoundingClientRect()]; },
+  scrollIntoView: function () { scrollTo(0, __rect_of(this)[1]); },
+  get offsetWidth() { return __rect_of(this)[2]; },
+  get offsetHeight() { return __rect_of(this)[3]; },
+  get offsetLeft() { return __rect_of(this)[0]; },
+  get offsetTop() { return __rect_of(this)[1]; },
+  get clientWidth() { return __is_root(this) ? innerWidth : __rect_of(this)[2]; },
+  get clientHeight() { return __is_root(this) ? innerHeight : __rect_of(this)[3]; },
+  get scrollWidth() { return __is_root(this) ? __doc_w : __rect_of(this)[2]; },
+  get scrollHeight() { return __is_root(this) ? __doc_h : __rect_of(this)[3]; },
+  get scrollTop() { return __is_root(this) ? scrollY : 0; },
+  get scrollLeft() { return __is_root(this) ? scrollX : 0; },
   addEventListener: function (type, f, o) {
     if (f === null || f === undefined) { return; }
     var once = false, capture = false, passive = false;
@@ -606,7 +620,95 @@ function __view(x, y, w, h) {
 // Run by `engine_for` once the host prototype is set (expandos made before it would not see
 // `__ET`): the focus at the body, each control's value and checkedness at load (for `reset`).
 function __init_page() {
+  __init_history();
   document.activeElement = document.body;
   var els = document.querySelectorAll("input, textarea, select");
   for (var i = 0; i < els.length; i++) { els[i].__dv = els[i].value; els[i].__dc = els[i].checked; }
+}
+
+// ---- (Wave 57) Geometry, the view and media queries.
+class DOMRect {
+  constructor(x, y, w, h) {
+    this.x = x || 0; this.y = y || 0; this.width = w || 0; this.height = h || 0;
+    this.left = this.x; this.top = this.y; this.right = this.x + this.width; this.bottom = this.y + this.height;
+  }
+  toJSON() { return { x: this.x, y: this.y, width: this.width, height: this.height, top: this.top, left: this.left, right: this.right, bottom: this.bottom }; }
+}
+var __rects = {}, __doc_w = 0, __doc_h = 0;
+// The browser's layout (`dom::call_entry`): the page's width and height, then per node laid out
+// "node x y w h", separated by ";" (its border box, or the box around what it holds).
+function __geo(dw, dh, s) {
+  __doc_w = dw; __doc_h = dh; __rects = {};
+  var parts = s.split(";");
+  for (var i = 0; i < parts.length; i++) {
+    var q = parts[i].split(" ");
+    if (q.length === 5) { __rects[q[0]] = [Number(q[1]), Number(q[2]), Number(q[3]), Number(q[4])]; }
+  }
+}
+function __is_root(el) { return el === document || el === document.documentElement || el === document.body; }
+function __rect_of(el) {
+  if (el === document) { return [0, 0, __doc_w, __doc_h]; }
+  var r = __rects[String(el.__id())];
+  return r === undefined ? [0, 0, 0, 0] : r;
+}
+// A scroll asked for (`scrollTo`, `scrollBy`, `scrollIntoView`), which the browser takes
+// (`__scroll_take`) and then reports through `__view`.
+var __scroll_q = null;
+function scrollTo(x, y) {
+  if (x !== null && typeof x === "object") { y = x.top !== undefined ? x.top : scrollY; }
+  var v = Math.floor(Number(y));
+  __scroll_q = v > 0 ? v : 0;
+}
+function scrollBy(x, y) {
+  if (x !== null && typeof x === "object") { y = x.top !== undefined ? x.top : 0; }
+  scrollTo(0, scrollY + (Number(y) || 0));
+}
+function scroll(x, y) { scrollTo(x, y); }
+function __scroll_take() { if (__scroll_q === null) { return null; } var v = String(__scroll_q); __scroll_q = null; return v; }
+function matchMedia(q) {
+  q = String(q);
+  return { media: q, matches: document.__media(q), onchange: null,
+           addListener: function () {}, removeListener: function () {},
+           addEventListener: function () {}, removeEventListener: function () {} };
+}
+// ---- (Wave 57) The session history: the states are kept here by entry number (0: the entry
+// the page was loaded as, state null); what is asked goes on `__hq` for the browser
+// (`__hist_take`: "p N URL" push, "r N URL" replace, "g N" a step of N); the browser reports a
+// move with `__hmove`.
+var __hst = [null], __hq = [];
+// (Set up in `__init_page`: an expando made before the host prototype is set has none.)
+function __init_history() {
+history.state = null; history.length = 1; history.scrollRestoration = "auto";
+history.pushState = function (s, t, u) {
+  var id = __hst.length; __hst.push(s === undefined ? null : s); history.state = __hst[id];
+  __hq.push("p " + id + " " + (u === undefined || u === null ? "" : String(u)));
+};
+history.replaceState = function (s, t, u) {
+  var id = __hst.length; __hst.push(s === undefined ? null : s); history.state = __hst[id];
+  __hq.push("r " + id + " " + (u === undefined || u === null ? "" : String(u)));
+};
+history.forward = function () { __hq.push("g 1"); };
+history.go = function (n) {
+  n = Math.trunc(Number(n) || 0);
+  if (n === 0) { location.reload(); return; }
+  if (n === -1) { history.back(); return; }
+  __hq.push("g " + n);
+};
+window.scrollTo = scrollTo; window.scrollBy = scrollBy; window.scroll = scroll; window.matchMedia = matchMedia;
+}
+function __hist_take() { return __hq.length > 0 ? __hq.shift() : null; }
+// The browser moved within the document to entry `id` (`len` entries in all). `kind`: 1
+// popstate (back or forward), 2 hashchange (the fragment changed), 4 scroll to the fragment.
+function __hmove(id, len, kind, oldU, newU) {
+  history.length = len;
+  if (kind & 1) {
+    history.state = id < __hst.length ? __hst[id] : null;
+    window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));
+  }
+  if (kind & 4) {
+    var h = newU.indexOf("#"), f = h < 0 ? "" : newU.slice(h + 1);
+    var el = f === "" ? null : document.getElementById(f);
+    if (el !== null) { el.scrollIntoView(); } else if (f === "" || f === "top") { scrollTo(0, 0); }
+  }
+  if (kind & 2) { window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: oldU, newURL: newU })); }
 }

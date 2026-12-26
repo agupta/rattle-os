@@ -245,7 +245,7 @@ let log = '';
 let readyState = 'loading';
 const listeners = [];
 const timers = [];
-const ev = { target: null, type: '', prevented: false, stopped: false, current: null, immediate: false };
+const ev = { target: null, type: '', prevented: false, stopped: false, current: null, immediate: false, phase: 0 };
 
 const wrappers = new Map();
 function W(n) {
@@ -319,7 +319,10 @@ function makeNode(n) {
   };
   o.removeChild = (c) => { const m = U(c); if (m === null || m.parent !== n) hierarchy(); detach(m); return c; };
   o.addEventListener = (t, f, opts) => listen(o, t, f, opts);
-  o.removeEventListener = (t, f) => unlisten(o, t, f);
+  o.removeEventListener = (t, f, opts) => unlisten(o, t, f, opts);
+  // (Wave 57) Event handler properties: one listener per object and type, kept in its place
+  // when replaced, removed by a value that is not a function.
+  for (const t of HANDLED) prop('on' + t, () => handlerGet(o, t), (v) => handlerSet(o, t, v));
   // wave 35: HTML
   prop('innerHTML', () => innerHTML(n), (v) => setInner(n, str(v)));
   prop('outerHTML', () => outerHTML(n));
@@ -453,15 +456,29 @@ function stPut(s, k, v) {
 // read as it is added here and as the event is dispatched by dom: the same unless changed in
 // between) and `once`; removing ignores `capture` (dom's deviation).
 function listen(o, t, f, opts) {
-  if (listeners.some((l) => l.live && l.target === o && l.type === str(t) && l.f === f)) return;
+  if (f === null || f === undefined) return;
   let once = false, capture = false;
   if (opts === true) capture = true;
   else if (typeof opts === 'object' && opts !== null) { once = !!opts.once; capture = !!opts.capture; }
-  listeners.push({ target: o, type: str(t), f, once, capture, live: true });
+  // (Wave 57) One per object, type, function and capture (the DOM standard's rule).
+  if (listeners.some((l) => l.live && !l.handler && l.target === o && l.type === str(t) && l.f === f && l.capture === capture)) return;
+  listeners.push({ target: o, type: str(t), f, once, capture, live: true, handler: false });
 }
-function unlisten(o, t, f) {
-  const l = listeners.find((l) => l.live && l.target === o && l.type === str(t) && l.f === f);
+function unlisten(o, t, f, opts) {
+  const capture = opts === true || (typeof opts === 'object' && opts !== null && !!opts.capture);
+  const l = listeners.find((l) => l.live && !l.handler && l.target === o && l.type === str(t) && l.f === f && l.capture === capture);
   if (l) l.live = false;
+}
+// (Wave 57) Event handlers (`onclick` properties and attributes).
+const HANDLED = ['click', 'dblclick', 'mousedown', 'mouseup', 'keydown', 'keyup', 'input', 'change', 'submit', 'load', 'focus', 'blur'];
+function handlerGet(o, t) {
+  const l = listeners.find((l) => l.live && l.handler && l.target === o && l.type === t);
+  return l ? l.f : null;
+}
+function handlerSet(o, t, v) {
+  const l = listeners.find((l) => l.live && l.handler && l.target === o && l.type === t);
+  if (typeof v !== 'function') { if (l) l.live = false; return; }
+  if (l) l.f = v; else listeners.push({ target: o, type: t, f: v, once: false, capture: false, live: true, handler: true });
 }
 const windowObj = {
   addEventListener: (t, f, opts) => listen(windowObj, t, f, opts),
@@ -519,6 +536,8 @@ const event = {
   get type() { return ev.type; },
   get target() { return ev.target; },
   get currentTarget() { return ev.current; },
+  get eventPhase() { return ev.phase; },
+  get bubbles() { return true; },
   stopImmediatePropagation() { ev.stopped = true; ev.immediate = true; },
   get defaultPrevented() { return ev.prevented; },
   preventDefault() { ev.prevented = true; },
@@ -553,8 +572,11 @@ vm.runInContext('globalThis.queueMicrotask = function (f) { Promise.resolve().th
 // The microtask checkpoint after a callback: an evaluation in the context drains its queue.
 function checkpoint() { vm.runInContext('', ctx); }
 
-function call(f) {
-  try { f(event); } catch (e) { /* reported by dom as an error line; not compared */ }
+function call(f, l) {
+  try {
+    const r = typeof f === 'function' ? f.call(ev.current, event) : f.handleEvent(event);
+    if (l && l.handler && r === false) ev.prevented = true;
+  } catch (e) { /* reported by dom as an error line; not compared */ }
   checkpoint();
 }
 // (Wave 35) Capture phase from window down to the parent, then the target's capture and other
@@ -562,20 +584,24 @@ function call(f) {
 function dispatch(path, type) {
   ev.target = path[0]; ev.type = type; ev.prevented = false; ev.stopped = false; ev.immediate = false;
   const ls = listeners.filter((l) => l.live && l.type === type);
-  const runAt = (o, capture) => {
-    ev.current = o;
+  const runAt = (o, capture, phase) => {
+    ev.current = o; ev.phase = phase;
     for (const l of ls) {
       if (l.live && l.target === o && l.capture === capture) {
         if (l.once) l.live = false;
-        call(l.f);
+        call(l.f, l);
         if (ev.immediate) return;
       }
     }
   };
-  for (let k = path.length - 1; k > 0; k--) { runAt(path[k], true); if (ev.stopped) return; }
-  runAt(path[0], true);
-  if (ev.stopped) return;
-  for (const o of path) { runAt(o, false); if (ev.stopped) return; }
+  const end = () => { ev.phase = 0; ev.current = null; };
+  for (let k = path.length - 1; k > 0; k--) { runAt(path[k], true, 1); if (ev.stopped) return end(); }
+  runAt(path[0], true, 2);
+  if (ev.stopped || ev.immediate) return end();
+  runAt(path[0], false, 2);
+  if (ev.stopped) return end();
+  for (const o of path.slice(1)) { runAt(o, false, 3); if (ev.stopped) return end(); }
+  end();
 }
 function pathOf(n) {
   const p = [];
@@ -606,6 +632,15 @@ function runTimers() {
   }
 }
 
+// (Wave 57) The handler attributes, compiled before the scripts run (dom's `compile_all`).
+for (const k of below(doc)) {
+  if (k.kind !== 'el') continue;
+  for (const t of HANDLED) {
+    const a = getAttr(k, 'on' + t);
+    if (a === null) continue;
+    try { handlerSet(W(k), t, vm.runInContext('(function (event) {' + a + '\n})', ctx)); } catch (e) { /* a syntax error: none */ }
+  }
+}
 // The page's scripts, found as dom's `scripts_of` finds them.
 const re = /<!--[\s\S]*?(?:-->|$)|<style[\s\S]*?(?:<\/style|$)|<script(?=[\s>\/])([^>]*)>([\s\S]*?)(?:<\/script|$)/gi;
 let m;
