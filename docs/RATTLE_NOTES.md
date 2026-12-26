@@ -2468,3 +2468,42 @@ From `image` on the display:
   `specs/Lib.antt`, or the files under it are "no module".
 - The demo of a crate builds the crate's `.tests` target too: a broken `src/tests.rt` fails the
   demo's build.
+
+## From svg (wave 60)
+
+- **A parser written as a byte machine proves with no hand proof at all.** Write the spec as a
+  record state, one spec function per mode, and `parse bytes = finish (foldl step start
+  bytes)`. Give each code method `ensures { self.new ≡ specs.f self.old b }`, write the loop as
+  `for &b in bytes { s.step(b) }`, and set the invariant to `loop-b = λ now. foldl step now.s
+  now.b-iterator ≡ foldl step start now.bytes.now`. The default tactic then proved the XML parser
+  (23 modes) and the SVG path grammar outright. The same shape works for a fold over a slice of
+  structs (`for d in decls { apply(parent, &mut ps, d) }` with `d-iterator`), and for a fold
+  whose step is itself a proved function (`computed` = `foldl cascade`).
+- **A `for k in 0..N` that builds a list proves against a spec recursive on ℕ.** The invariant is
+  `now.ps ≡ base parent now.k`, with `base _ zero = []` and `base p (suc n) = base p n ++ [entry
+  p n]`. `k + 1` meets `suc k` without help.
+- **Spec constants as literals.** For `MAXDEPTH` written as an `unfoldable pub` spec constant,
+  give the code a `fn maxdepth() -> usize ensures { result ≡ specs.MAXDEPTH }` and answer its
+  goal in `proofs/` with an `unfolding MAXDEPTH` line and `refl`.
+- **Named implicits.** `lemma {n₁ = 1}` must name the implicit: a positional `{1}` is read as a
+  universe level and fails with "numeral too large for universe level".
+- **Cheap safety for unproved helpers.**
+  - Wrap increments in `inc(x) = if x < MAX { x + 1 } else { x }`.
+  - Write `e - 1` as `e > s && e <= b.len() && … b[e - 1]`; the guard is the invariant.
+  - Clamp the result of float-to-int with a helper that ensures `(lo ≤ℤ result) × (result ≤ℤ
+    hi)`.
+  - Do products in u128 and saturate.
+
+  With these, ~2300 lines of renderer passed every overflow and index goal with a single loop
+  invariant (the output's length in `to_image`).
+- **Recursion through two functions with fuel.** Both `draw_el(…, fuel)` and `draw_symbol(…,
+  fuel)` call `fuel - 1` versions of each other, and the sizes `2*fuel+1` and `2*fuel` work.
+  The binder list for the `-size` abbrev is the function's argument names, in order.
+- **Guard the slice range.** In a range like `(s + 4)..v.len()`, `s + 4` overflows unless
+  guarded. Prefer testing `s < v.len() && v.len() - s >= 4` first.
+- **Chrome for a reference rendering, offline.** Use `google-chrome --headless=new
+  --host-resolver-rules="MAP * ~NOTFOUND" --proxy-server=127.0.0.1:9
+  --disable-background-networking --virtual-time-budget=3000 --screenshot=… file://page.html`.
+  Without `--virtual-time-budget`, an `<img>` of a local SVG is often not yet decoded when the
+  screenshot is taken, and the image comes out blank or half drawn. Make the window larger than
+  the image and crop it.
