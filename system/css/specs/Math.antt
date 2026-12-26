@@ -1,0 +1,261 @@
+-- (Wave 61) Math functions in values (CSS Values 4, 10): calc(), min(), max(), clamp(), with
+-- + - * /, nested parentheses and functions, mixed units.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.css.types use Mv, Mf, Ms, Tok, Mt
+from Rattle.css.specs.Bytes use is_ws, is_digit, is_letter, lower, eq_bytes, starts
+from Rattle.css.specs.Words use k_plus, k_minus
+from Rattle.css.specs.BoxVal use bnum, bn_ok, bmag
+from Rattle.css.specs.BoxWords use kb_px, kb_em, kb_rem, kb_percent, kb_pt, kb_pc, kb_in, kb_cm, kb_mm, kb_q, kb_ex,
+    kb_ch, kb_vw, kb_vh, kb_vmin, kb_vmax, kb_calc, kb_min, kb_max, kb_clamp
+
+-- ---- Values
+--
+-- A value (Mv) is a number or a length; a length is kept as p % + x px, where % is the
+-- percentage of whatever the property takes it of (the containing block, usually) and every
+-- other unit is turned into px with the element's context: `fs` its font size, `rfs` the root's
+-- (hundredths of a pixel), `vw`, `vh` the viewport (pixels). Magnitudes are in hundredths (of a
+-- unit, a percent, a pixel), each with a sign that is false for 0, and capped at 10^9 after every
+-- operation. `k`: 0 a number (in x), 1 a length, 2 min(p %, x px) and 3 max(p %, x px) (a min or
+-- max of a pure percentage and a pure length, which only the containing block decides), 9
+-- invalid (a type error, a division by zero, an unknown unit or function, bad syntax).
+
+abbrev pub mcap : ℕ → ℕ
+mcap n = min n 1000000000
+
+abbrev pub mv0 : Mv
+mv0 = record { k = 0; pn = false; p = 0; xn = false; x = 0 }
+
+abbrev pub mbad : Mv
+mbad = record mv0 { k = 9 }
+
+-- Booleans equal; exclusive or.
+abbrev pub beq : Bool → Bool → Bool
+beq a b = cond a b (not b)
+
+abbrev pub xr : Bool → Bool → Bool
+xr a b = cond a (not b) b
+
+-- The sum of (an, a) and (bn, b): its sign and its magnitude.
+abbrev pub sadd_n : Bool → ℕ → Bool → ℕ → Bool
+sadd_n an a bn b = cond (beq an bn) (an && ltb 0 (mcap (a + b))) (cond (leb b a) (an && ltb b a) (bn && ltb a b))
+
+abbrev pub sadd_m : Bool → ℕ → Bool → ℕ → ℕ
+sadd_m an a bn b = cond (beq an bn) (mcap (a + b)) (cond (leb b a) (a - b) (b - a))
+
+-- `a + b` (op 1) or `a - b` (op 2): numbers with numbers, lengths with lengths.
+abbrev pub madd : ℕ → Mv → Mv → Mv
+madd op a b =
+    let bp = cond (eqb op 2) (not b.pn && ltb 0 b.p) b.pn in
+    let bx = cond (eqb op 2) (not b.xn && ltb 0 b.x) b.xn in
+    cond (eqb a.k 0 && eqb b.k 0) (record mv0 { xn = sadd_n a.xn a.x bx b.x; x = sadd_m a.xn a.x bx b.x })
+    (cond (eqb a.k 1 && eqb b.k 1)
+        (record { k = 1; pn = sadd_n a.pn a.p bp b.p; p = sadd_m a.pn a.p bp b.p; xn = sadd_n a.xn a.x bx b.x;
+                  x = sadd_m a.xn a.x bx b.x })
+        mbad)
+
+-- A magnitude times (op 3) or divided by (op 4) a number's magnitude, both in hundredths.
+abbrev pub mopm : ℕ → ℕ → ℕ → ℕ
+mopm op a b = cond (eqb op 3) (mcap (a * b / 100)) (mcap (a * 100 / b))
+
+abbrev pub mscale : ℕ → Mv → Mv → Mv
+mscale op v n = record v {
+    pn = xr v.pn n.xn && ltb 0 (mopm op v.p n.x); p = mopm op v.p n.x;
+    xn = xr v.xn n.xn && ltb 0 (mopm op v.x n.x); x = mopm op v.x n.x }
+
+-- `a * b` (op 3), `a / b` (op 4): at least one side a number; a divisor is a number, not 0.
+abbrev pub mop : ℕ → Mv → Mv → Mv
+mop op a b =
+    cond (eqb b.k 0 && (eqb a.k 0 || eqb a.k 1) && (eqb op 3 || ltb 0 b.x)) (mscale op a b)
+    (cond (eqb op 3 && eqb a.k 0 && eqb b.k 1) (mscale 3 b a) mbad)
+
+-- (an, a) ≤ (bn, b) for normalised signs.
+abbrev pub sle : Bool → ℕ → Bool → ℕ → Bool
+sle an a bn b = cond an (cond bn (leb b a) true) (cond bn false (leb a b))
+
+abbrev pub lessx : Mv → Mv → Bool
+lessx a b = sle a.xn a.x b.xn b.x
+
+abbrev pub lessp : Mv → Mv → Bool
+lessp a b = sle a.pn a.p b.pn b.p
+
+-- min (f 2) or max (f 3) of two values of one type: numbers; lengths that are all px or all %;
+-- a pure % and a pure px give k = f (decided at layout).
+abbrev pub mmm : ℕ → Mv → Mv → Mv
+mmm f a b =
+    cond (eqb a.k 0 && eqb b.k 0) (cond (beq (lessx a b) (eqb f 2)) a b)
+    (cond (eqb a.k 1 && eqb b.k 1)
+        (cond (eqb a.p 0 && eqb b.p 0) (cond (beq (lessx a b) (eqb f 2)) a b)
+        (cond (eqb a.x 0 && eqb b.x 0) (cond (beq (lessp a b) (eqb f 2)) a b)
+        (cond (eqb a.p 0 && eqb b.x 0) (record { k = f; pn = b.pn; p = b.p; xn = a.xn; x = a.x })
+        (cond (eqb a.x 0 && eqb b.p 0) (record { k = f; pn = a.pn; p = a.p; xn = b.xn; x = b.x }) mbad))))
+    mbad)
+
+-- ---- A number with its unit (CSS Values 4, 6): the number as BoxVal.antt reads it (two fraction
+-- digits), then the unit: none (a number), %, px, em, rem, ex and ch (half an em), vw, vh,
+-- vmin, vmax, and the absolute units in px. (kind 0 number, 1 px, 2 %; magnitude)
+abbrev pub munit : ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ → Option (ℕ × ℕ)
+munit fs rfs vw vh u m =
+    cond (eqb (length u) 0) (Some (0, m))
+    (cond (eq_bytes u kb_percent) (Some (2, m))
+    (cond (eq_bytes u kb_px) (Some (1, m))
+    (cond (eq_bytes u kb_em) (Some (1, m * fs / 100))
+    (cond (eq_bytes u kb_rem) (Some (1, m * rfs / 100))
+    (cond (eq_bytes u kb_ex || eq_bytes u kb_ch) (Some (1, m * fs / 200))
+    (cond (eq_bytes u kb_vw) (Some (1, m * vw / 100))
+    (cond (eq_bytes u kb_vh) (Some (1, m * vh / 100))
+    (cond (eq_bytes u kb_vmin) (Some (1, m * min vw vh / 100))
+    (cond (eq_bytes u kb_vmax) (Some (1, m * max vw vh / 100))
+    (cond (eq_bytes u kb_pt) (Some (1, m * 4 / 3))
+    (cond (eq_bytes u kb_pc) (Some (1, m * 16))
+    (cond (eq_bytes u kb_in) (Some (1, m * 96))
+    (cond (eq_bytes u kb_cm) (Some (1, m * 4800 / 127))
+    (cond (eq_bytes u kb_mm) (Some (1, m * 480 / 127))
+    (cond (eq_bytes u kb_q) (Some (1, m * 120 / 127)) None)))))))))))))))
+
+abbrev pub mkv : Bool → Option (ℕ × ℕ) → Mv
+mkv n None = mbad
+mkv n (Some km) =
+    cond (eqb km.0 0) (record mv0 { xn = n && ltb 0 (mcap km.1); x = mcap km.1 })
+    (cond (eqb km.0 2) (record { k = 1; pn = n && ltb 0 (mcap km.1); p = mcap km.1; xn = false; x = 0 })
+        (record { k = 1; pn = false; p = 0; xn = n && ltb 0 (mcap km.1); x = mcap km.1 }))
+
+abbrev pub mnum : ℕ → ℕ → ℕ → ℕ → List ℕ → Mv
+mnum fs rfs vw vh w = cond (bn_ok (bnum w)) (mkv (bnum w).neg (munit fs rfs vw vh (bnum w).unit (bmag (bnum w)))) mbad
+
+-- ---- Tokens: words of letters, digits, '.', '%', '+' and '-' (a word "+" or "-" alone is the
+-- operator; a sign glued to digits is the number's, as in CSS Syntax, so `1px -2px` is two
+-- numbers and invalid), a word before '(' is a function's name (empty for a plain
+-- parenthesis), and ',' ')' '*' '/' each a token; white space separates; anything else makes
+-- the expression invalid. Letters are read in lower case.
+
+abbrev pub tok1 : ℕ → Tok
+tok1 t = record { t = t; b = [] }
+
+abbrev pub wtok : List ℕ → Tok
+wtok w = cond (eq_bytes w k_plus) (tok1 1) (cond (eq_bytes w k_minus) (tok1 2) (record { t = 0; b = w }))
+
+abbrev pub mt0 : Mt
+mt0 = record { out = []; cur = []; ok = true }
+
+abbrev pub mflush : Mt → Mt
+mflush s = cond (eqb (length s.cur) 0) s (record s { out = s.out ++ [ wtok s.cur ]; cur = [] })
+
+abbrev pub mpush : Mt → ℕ → Mt
+mpush s t = record (mflush s) { out = (mflush s).out ++ [ tok1 t ] }
+
+abbrev pub mt_step : Mt → ℕ → Mt
+mt_step s c =
+    cond (is_letter c || is_digit c || eqb c 46 || eqb c 37 || eqb c 43 || eqb c 45) (record s { cur = s.cur ++ [ lower c ] })
+    (cond (eqb c 40) (record s { out = s.out ++ [ record { t = 5; b = s.cur } ]; cur = [] })
+    (cond (is_ws c) (mflush s)
+    (cond (eqb c 44) (mpush s 6)
+    (cond (eqb c 41) (mpush s 7)
+    (cond (eqb c 42) (mpush s 3)
+    (cond (eqb c 47) (mpush s 4) (record s { ok = false })))))))
+
+abbrev pub mtoks : List ℕ → Mt
+mtoks w = mflush (foldl mt_step mt0 w)
+
+-- ---- The evaluator: a stack of open parentheses (Mf), the innermost last. In each, `*` and `/`
+-- bind tighter than `+` and `-` (CSS Values 4, 10.1), left to right; an operand is a number
+-- or a parenthesis (or function) closed. calc() and plain parentheses take one expression;
+-- min() and max() one or more, separated by commas; clamp(a, b, c) is max(a, min(b, c)).
+
+-- The function of a name: calc or none 0, min 2, max 3, clamp 4, others 9 (invalid).
+abbrev pub fcode : List ℕ → ℕ
+fcode b =
+    cond (eqb (length b) 0 || eq_bytes b kb_calc) 0
+    (cond (eq_bytes b kb_min) 2 (cond (eq_bytes b kb_max) 3 (cond (eq_bytes b kb_clamp) 4 9)))
+
+abbrev pub mf0 : ℕ → Mf
+mf0 f = record { f = f; n = 0; a1 = mv0; a2 = mv0; sum = mv0; sop = 0; prod = mv0; pop = 0; want = true }
+
+-- The expression read so far in a parenthesis.
+abbrev pub mfin : Mf → Mv
+mfin f = cond (eqb f.sop 0) f.prod (madd f.sop f.sum f.prod)
+
+abbrev pub feed : Mf → Mv → Mf
+feed f v = record f { prod = cond (eqb f.pop 0) v (mop f.pop f.prod v); want = false }
+
+abbrev pub mcomma : Mf → Mf
+mcomma f = record f {
+    n = min (f.n + 1) 3;
+    a1 = cond (eqb f.n 0) (mfin f) (cond (eqb f.f 4) f.a1 (mmm f.f f.a1 (mfin f)));
+    a2 = cond (eqb f.f 4 && eqb f.n 1) (mfin f) (cond (eqb f.f 4 && leb 2 f.n) mbad f.a2);
+    sum = mv0; sop = 0; prod = mv0; pop = 0; want = true }
+
+-- The value of a parenthesis at its ')'.
+abbrev pub fval : Mf → Mv
+fval f =
+    cond (eqb f.f 4) (cond (eqb f.n 2) (mmm 3 f.a1 (mmm 2 f.a2 (mfin f))) mbad)
+    (cond (eqb f.n 0) (mfin f) (cond (eqb f.f 0) mbad (mmm f.f f.a1 (mfin f))))
+
+abbrev pub ms0 : Ms
+ms0 = record { ok = true; st = [ mf0 0 ] }
+
+abbrev pub mfail : Ms → Ms
+mfail s = record { ok = false; st = [] }
+
+-- In m_tok the state's stack is without the innermost parenthesis f (taken off by m_step).
+abbrev pub mput : Ms → Mf → Ms
+mput s f = record s { st = s.st ++ [ f ] }
+
+-- ')' closes the innermost parenthesis f, whose value is an operand of the one around it (the
+-- last of the stack).
+abbrev pub mclose : Ms → Mf → Ms
+mclose s f =
+    elim (get_elem? s.st (length s.st - 1)) [
+      | None ↦ mfail s
+      | Some g ↦ cond g.want (record s { st = take (length s.st - 1) s.st ++ [ feed g (fval f) ] }) (mfail s) ]
+
+abbrev pub m_tok : ℕ → ℕ → ℕ → ℕ → Ms → Tok → Mf → Ms
+m_tok fs rfs vw vh s t f =
+    cond (eqb t.t 0) (cond f.want (mput s (feed f (mnum fs rfs vw vh t.b))) (mfail s))
+    (cond (eqb t.t 1 || eqb t.t 2) (cond f.want (mfail s) (mput s (record f { sum = mfin f; sop = t.t; pop = 0; want = true })))
+    (cond (eqb t.t 3 || eqb t.t 4) (cond f.want (mfail s) (mput s (record f { pop = t.t; want = true })))
+    (cond (eqb t.t 5) (cond (f.want && ltb (fcode t.b) 9) (record s { st = (s.st ++ [ f ]) ++ [ mf0 (fcode t.b) ] }) (mfail s))
+    (cond (eqb t.t 6) (cond (f.want || ltb f.f 2) (mfail s) (mput s (mcomma f)))
+    (cond f.want (mfail s) (mclose s f))))))
+
+-- A token: the innermost parenthesis takes it.
+abbrev pub m_step : ℕ → ℕ → ℕ → ℕ → Ms → Tok → Ms
+m_step fs rfs vw vh s t =
+    cond s.ok
+        (elim (get_elem? s.st (length s.st - 1)) [
+          | None ↦ mfail s
+          | Some f ↦ m_tok fs rfs vw vh (record s { st = take (length s.st - 1) s.st }) t f ])
+        s
+
+-- The value at the end: every parenthesis closed, the outer expression complete.
+abbrev pub mres : Ms → Mv
+mres s = elim (get_elem? s.st 0) [
+  | None ↦ mbad
+  | Some f ↦ cond (s.ok && eqb (length s.st) 1 && not f.want) (mfin f) mbad ]
+
+-- The value of a word (a number with a unit, or a math function) in the context.
+abbrev pub mval : ℕ → ℕ → ℕ → ℕ → List ℕ → Mv
+mval fs rfs vw vh w = cond (mtoks w).ok (mres (foldl (m_step fs rfs vw vh) ms0 (mtoks w).out)) mbad
+
+-- A word that is a math function, or a length in vmin or vmax (which only this evaluator reads).
+abbrev pub is_mword : List ℕ → Bool
+is_mword w = starts (kb_calc ++ [ 40 ]) w || starts (kb_min ++ [ 40 ]) w || starts (kb_max ++ [ 40 ]) w
+    || starts (kb_clamp ++ [ 40 ]) w
+    || (bn_ok (bnum w) && (eq_bytes (bnum w).unit kb_vmin || eq_bytes (bnum w).unit kb_vmax))
+
+abbrev pub has_math : List (List ℕ) → Bool
+has_math [] = false
+has_math (w ∷ r) = is_mword w || has_math r
