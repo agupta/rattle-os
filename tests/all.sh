@@ -181,5 +181,8 @@ sh tests/qlock.sh timeout 900 python3 tests/desktop.py || r=1
 # two desktop browser windows share one profile (wave 36): history and cookies across windows, the
 # profile saved by the main thread when a window closes and loaded at the next boot
 sh tests/qlock.sh timeout 900 python3 tests/deskpersist.py || r=1
+# wave 52: the graphical browser (system/browse/gweb) over QMP, its screens compared with
+# render_demo's (on Linux) and a model of its chrome; then its window in the desktop (F5)
+sh tests/qlock.sh timeout 1800 python3 tests/gweb.py || r=1
 [ $r = 0 ] && echo "all tests passed" || echo "some tests FAILED"
 exit $r

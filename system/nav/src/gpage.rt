@@ -1,0 +1,650 @@
+//! Wave 52 (gweb): what the graphical browser needs of the page shown, beside the cell
+//! document: its tree (the scripts' own tree, as a snapshot, while they run; else the HTML noted
+//! from the response parsed again), the controls' values the browser holds written into that tree
+//! (so `render` draws what is typed, checked and chosen), the sheet and imported texts already
+//! fetched, the decoded pictures of its `img` elements (`render::img_nodes` order; a missing one is
+//! a 1 × 1 grey picture so that ids stay aligned), and the layout `render::lay_out` makes of them.
+//! Painting (on scroll) is the caller's: `render::paint_page(&g.page, fonts, &g.pics, y, s)`.
+//! The page is laid out again only when one of its inputs changes (`Session::gpage_fresh`).
+
+use crate::Session;
+use crate::resolve::resolve;
+use boxes::{FontSet, Picture};
+use gfx::Surface;
+use doc::{fields, parse};
+use dom::Dom;
+use render::{Link, Rendered};
+use wire::bytes::{copy, starts};
+
+/// The most pixels the session keeps decoded for the graphical browser (`Session::rpics`).
+pub const MAX_KEPT_PIXELS: usize = 8388608;
+const PNG_SIG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+const JPEG_SOI: &[u8] = &[255, 216];
+const GIF_SIG: &[u8] = &[71, 73, 70, 56];
+
+/// A laid-out page of the graphical browser and what it was made from.
+#[derive(Drop)]
+pub struct Gpage {
+    /// The address and history depth of the page shown it is of.
+    pub url: Vec<u8>,
+    pub depth: usize,
+    /// The HTML it was made from (`Session::page_html`).
+    pub html: Vec<u8>,
+    /// How much of the sheets had arrived (`sheet_mark`), how many pictures were kept, and the
+    /// controls' values (doc's `fields` of the browser's page).
+    pub sheets: usize,
+    pub npics: usize,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The viewport it was laid out for, in pixels.
+    pub vw: u32,
+    pub vh: u32,
+    /// The tree laid out: with the scripts' tree, its node numbers are the engine's (`live`).
+    pub dom: Dom,
+    pub live: bool,
+    pub page: Rendered,
+    pub links: Vec<Link>,
+    pub pics: Vec<Picture>,
+}
+
+/// What a page of the graphical browser is laid out from, kept by the browser for the pages it
+/// leaves (going back shows the page from the cell browser's history, without its HTML): its
+/// address and depth, its HTML, and its sheet and imported texts.
+#[derive(Drop)]
+pub struct Gsource {
+    pub url: Vec<u8>,
+    pub depth: usize,
+    pub html: Vec<u8>,
+    pub sheets: Vec<Vec<u8>>,
+    pub imports: Vec<Vec<u8>>,
+}
+
+fn copy_texts(ts: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for t in ts {
+        out.push(copy(t.as_slice()));
+    }
+    out
+}
+
+/// How much of the sheets and imported sheets `ss`, `is` have arrived (as `Session::sheet_mark`).
+fn mark_of(ss: &[Vec<u8>], is: &[Vec<u8>]) -> usize {
+    let mut n: usize = ss.len().saturating_add(is.len());
+    for t in ss {
+        n = n.saturating_add(t.len());
+    }
+    for t in is {
+        n = n.saturating_add(t.len());
+    }
+    n
+}
+
+/// What a click at a point of a laid-out page does (`Session::gclick`): activates the browser's
+/// link or control number k (as selecting it and pressing Enter does), goes to the page's scripts
+/// as a click on tree node n, or nothing.
+#[derive(Drop)]
+pub enum Gclick {
+    Link(usize),
+    Script(usize),
+    Nothing,
+}
+
+/// A rectangle of a page (x0, y0 to x1, y1, ends excluded) and the right edge, top and bottom of
+/// its last word (where a caret goes).
+#[derive(Drop, Clone, Copy)]
+pub struct Gbox {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub cx: u32,
+    pub cy0: u32,
+    pub cy1: u32,
+}
+
+/// The focus ring's colour and the caret's.
+pub const FOCUS: u32 = 0x5e81ac;
+pub const CARET: u32 = 0x000000;
+
+/// The link area of `g` at page point (px, py), if any: its `href`.
+pub fn link_under(g: &Gpage, px: u32, py: u32) -> Option<Vec<u8>> {
+    for l in g.links.as_slice() {
+        if px >= l.x && px - l.x < l.w && py >= l.y && py - l.y < l.h {
+            return Some(copy(l.href.as_slice()));
+        }
+    }
+    None
+}
+
+/// The control element node `n` is in (itself, or an ancestor), if any.
+pub fn control_of(d: &Dom, n: usize) -> Option<usize> {
+    match d.ancestor(n, b"input") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    match d.ancestor(n, b"select") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    match d.ancestor(n, b"textarea") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    d.ancestor(n, b"button")
+}
+
+fn widen(b: Option<Gbox>, x: u32, y: u32, w: u32, h: u32) -> Gbox {
+    let r = x.saturating_add(w);
+    let bo = y.saturating_add(h);
+    match b {
+        Some(o) => Gbox {
+            x0: if x < o.x0 { x } else { o.x0 },
+            y0: if y < o.y0 { y } else { o.y0 },
+            x1: if r > o.x1 { r } else { o.x1 },
+            y1: if bo > o.y1 { bo } else { o.y1 },
+            cx: r,
+            cy0: y,
+            cy1: bo,
+        },
+        None => Gbox { x0: x, y0: y, x1: r, y1: bo, cx: r, cy0: y, cy1: bo },
+    }
+}
+
+/// The page rectangle around what node `n` shows: a link's areas (`link`: the `a` element's), or
+/// the words and images of `n` and the nodes inside it (a control's text). None if it shows nothing.
+pub fn node_box(g: &Gpage, n: usize, link: bool) -> Option<Gbox> {
+    let mut b: Option<Gbox> = None;
+    if link {
+        for l in g.links.as_slice() {
+            if l.node == n {
+                b = Some(widen(b, l.x, l.y, l.w, l.h));
+            }
+        }
+    } else {
+        let idx = g.page.walk.idx.as_slice();
+        for f in g.page.layout.frags.as_slice() {
+            if (f.kind == 2 || f.kind == 3) && f.src < idx.len() {
+                let m = idx[f.src];
+                if m == n || g.dom.contains(n, m) {
+                    b = Some(widen(b, f.x, f.y, f.w, f.h));
+                }
+            }
+        }
+    }
+    b
+}
+
+/// A light grey 1 × 1 picture, for a picture not (yet) there (as `render_demo` draws one).
+pub fn grey() -> Picture {
+    let mut px = Vec::new();
+    px.push(0xffd0d0d0);
+    Picture { w: 1, h: 1, px }
+}
+
+fn pic_of(w: usize, h: usize, px: Vec<u32>) -> Option<Picture> {
+    if w < 65536 && h < 65536 {
+        Picture::new(w as u32, h as u32, px)
+    } else {
+        None
+    }
+}
+
+/// An image body decoded for `render` (PNG, GIF or JPEG by its first bytes, as `decode_image`
+/// tells them apart), pixels 0xAARRGGBB with their alpha; at most `MAX_PIXELS` pixels.
+pub fn decode_picture(body: &[u8]) -> Option<Picture> {
+    if starts(body, PNG_SIG) {
+        match png::decode(body, crate::images::MAX_PIXELS) {
+            Some(i) => pic_of(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else if starts(body, GIF_SIG) {
+        match gif::decode(body, crate::images::MAX_PIXELS) {
+            Some(i) => pic_of(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else if starts(body, JPEG_SOI) {
+        match jpeg::decode(body, crate::images::MAX_PIXELS) {
+            Some(i) => pic_of(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn copy_pic(p: &Picture) -> Picture {
+    let mut px = Vec::new();
+    px.extend_from_slice(p.px.as_slice());
+    Picture { w: p.w, h: p.h, px }
+}
+
+fn is_tag(d: &Dom, n: usize, t: &[u8]) -> bool {
+    d.tag(n) == t
+}
+
+fn copy_fields(fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for f in fs {
+        out.push((copy(f.0.as_slice()), copy(f.1.as_slice())));
+    }
+    out
+}
+
+fn same_fields(a: &[(Vec<u8>, Vec<u8>)], b: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    for x in a {
+        if i >= b.len() {
+            return false;
+        }
+        if x.0.as_slice() != b[i].0.as_slice() || x.1.as_slice() != b[i].1.as_slice() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The pick of a select's key (`o` + control number + option number, html's `ctl_key`).
+fn key_pick(key: &[u8]) -> usize {
+    let end = if key.len() < 9 { key.len() } else { 9 };
+    if end <= 5 {
+        return 0;
+    }
+    let mut n: usize = 0;
+    for &c in &key[5..end] {
+        if c >= 48 && c <= 57 && n < 100000 {
+            n = n * 10 + (c - 48) as usize;
+        }
+    }
+    n
+}
+
+/// Writes the controls' values (doc `Field` blocks: key, value) into tree `d`: a text field's or
+/// password's value as its `value` attribute (a textarea's as its text), a checkbox's or radio
+/// button's state as `checked`, a select's choice as `selected` on that option alone. Each
+/// control's element is found by the number in its key (`Dom::control_node`), as nav's scripts
+/// find it.
+pub fn put_values(d: &mut Dom, fs: &[(Vec<u8>, Vec<u8>)]) {
+    for f in fs {
+        let key = f.0.as_slice();
+        if key.len() == 0 {
+            continue;
+        }
+        let n = match dom::key_number(key) {
+            Some(k) => match d.control_node(k) {
+                Some(n) => n,
+                None => continue,
+            },
+            None => continue,
+        };
+        let l = key[0];
+        if l == 116 || l == 84 || l == 112 || l == 80 {
+            if is_tag(d, n, b"textarea") {
+                let _ = d.set_text_content(n, f.1.as_slice());
+            } else {
+                let same = match d.get_attribute(n, b"value") {
+                    Some(v) => v.as_slice() == f.1.as_slice(),
+                    None => f.1.len() == 0,
+                };
+                if !same {
+                    let _ = d.set_attribute(n, b"value", f.1.as_slice());
+                }
+            }
+        } else if l == 99 || l == 114 {
+            if d.get_attribute(n, b"checked").is_some() {
+                let _ = d.remove_attribute(n, b"checked");
+            }
+        } else if l == 67 || l == 82 {
+            if d.get_attribute(n, b"checked").is_none() {
+                let _ = d.set_attribute(n, b"checked", b"");
+            }
+        } else if l == 111 {
+            let pick = key_pick(key);
+            let mut i: usize = 0;
+            for o in d.below(n) {
+                if is_tag(d, o, b"option") {
+                    if i == pick {
+                        let _ = d.set_attribute(o, b"selected", b"");
+                    } else if d.get_attribute(o, b"selected").is_some() {
+                        let _ = d.remove_attribute(o, b"selected");
+                    }
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Whether the HTML noted (`page_html`) is that of the page shown (same address and depth):
+    /// only then is there a page for the graphical browser to lay out.
+    pub fn gpage_source(&self) -> bool {
+        self.page_html.len() > 0 && self.title_page.as_slice() == self.browser.target() && self.title_depth == self.browser.depth()
+    }
+
+    /// How much of the page's sheets and imported sheets have arrived (bytes, counted once each).
+    pub fn sheet_mark(&self) -> usize {
+        mark_of(self.sheet_texts.as_slice(), self.import_texts.as_slice())
+    }
+
+    /// Keeps the decoded picture of image `target` (resolved against the page's address) for
+    /// the graphical browser, if the session keeps pictures (`keep_pics`). When more than `MAX_KEPT_PIXELS` would be kept, those kept before
+    /// are dropped. Nothing else changes.
+    pub fn keep_picture(&mut self, target: &[u8], body: &[u8])
+        ensures rest { self.new ≡ record self.old { rpics = self.new.rpics } }
+    {
+        if !self.keep_pics {
+            return;
+        }
+        let p = match decode_picture(body) {
+            Some(p) => p,
+            None => return,
+        };
+        let u = resolve(self.images_for.as_slice(), target);
+        let mut total: usize = p.px.len();
+        for e in self.rpics.as_slice() {
+            total = total.saturating_add(e.1.px.len());
+        }
+        if total > MAX_KEPT_PIXELS {
+            self.rpics = Vec::new();
+        }
+        self.rpics.push((u, p));
+    }
+
+    /// The picture kept last for address `u`, if any.
+    fn kept_picture(&self, u: &[u8]) -> Option<Picture> {
+        let mut found: Option<Picture> = None;
+        for e in self.rpics.as_slice() {
+            if e.0.as_slice() == u {
+                found = Some(copy_pic(&e.1));
+            }
+        }
+        found
+    }
+
+    /// Whether `g` is still the layout of the page shown at `vw` × `vh`: the same page, HTML,
+    /// sheets, pictures and controls' values.
+    pub fn gpage_fresh(&self, g: &Gpage, vw: u32, vh: u32) -> bool {
+        if g.vw != vw || g.vh != vh || g.url.as_slice() != self.browser.target() || g.depth != self.browser.depth() {
+            return false;
+        }
+        if g.html.as_slice() != self.page_html.as_slice() || g.sheets != self.sheet_mark() || g.npics != self.rpics.len() {
+            return false;
+        }
+        let fs = fields(&parse(self.browser.bytes()));
+        same_fields(fs.as_slice(), g.fields.as_slice())
+    }
+
+    /// What the page shown is laid out from, if its HTML is known (`gpage_source`).
+    pub fn gsource(&self) -> Option<Gsource> {
+        if !self.gpage_source() {
+            return None;
+        }
+        Some(Gsource {
+            url: copy(self.browser.target()),
+            depth: self.browser.depth(),
+            html: copy(self.page_html.as_slice()),
+            sheets: copy_texts(self.sheet_texts.as_slice()),
+            imports: copy_texts(self.import_texts.as_slice()),
+        })
+    }
+
+    /// Whether `g` is still the layout of the page shown at `vw` × `vh` made from `src` (a page
+    /// whose HTML the session no longer holds, as after going back): the same page, HTML, sheets,
+    /// pictures and controls' values.
+    pub fn gpage_fresh_from(&self, g: &Gpage, src: &Gsource, vw: u32, vh: u32) -> bool {
+        if g.vw != vw || g.vh != vh || g.url.as_slice() != self.browser.target() || g.depth != self.browser.depth() {
+            return false;
+        }
+        if src.url.as_slice() != self.browser.target() || src.depth != self.browser.depth() {
+            return false;
+        }
+        if g.html.as_slice() != src.html.as_slice() || g.sheets != mark_of(src.sheets.as_slice(), src.imports.as_slice()) || g.npics != self.rpics.len() {
+            return false;
+        }
+        let fs = fields(&parse(self.browser.bytes()));
+        same_fields(fs.as_slice(), g.fields.as_slice())
+    }
+
+    /// The page shown laid out for the graphical browser at `vw` × `vh` pixels with `fonts`, if
+    /// its HTML is known (`gpage_source`). The tree is a snapshot of the scripts' tree while they
+    /// run for this page (`script_live`), else `page_html` parsed (render's budgets); the
+    /// controls' values are written into it (`put_values`); the sheets are the UA's, then the
+    /// page's with the linked and imported texts fetched (`render::page_sheets`); the pictures are
+    /// those kept for each `img`'s `src` resolved against the page's address, else grey.
+    pub fn gpage(&self, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage> {
+        if !self.gpage_source() {
+            return None;
+        }
+        let live = self.script_live();
+        let d = match &self.script {
+            Some(sc) => {
+                if live { sc.engine.st.host.dom.snapshot() } else { dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES) }
+            }
+            None => dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES),
+        };
+        Some(self.lay(fonts, vw, vh, d, live, self.page_html.as_slice(), self.sheet_texts.as_slice(), self.import_texts.as_slice()))
+    }
+
+    /// The page shown laid out from `src` (as `gpage`, with `src`'s HTML parsed and its sheets),
+    /// if `src` is of the page shown (same address and depth).
+    pub fn gpage_from(&self, src: &Gsource, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage> {
+        if src.url.as_slice() != self.browser.target() || src.depth != self.browser.depth() {
+            return None;
+        }
+        let d = dom::parse(src.html.as_slice(), render::MAX_NODES, render::MAX_BYTES);
+        Some(self.lay(fonts, vw, vh, d, false, src.html.as_slice(), src.sheets.as_slice(), src.imports.as_slice()))
+    }
+
+    fn lay(&self, fonts: &FontSet, vw: u32, vh: u32, d: Dom, live: bool, html: &[u8], sheet_texts: &[Vec<u8>], import_texts: &[Vec<u8>]) -> Gpage {
+        let mut d = d;
+        let fs = fields(&parse(self.browser.bytes()));
+        put_values(&mut d, fs.as_slice());
+        let url = copy(self.browser.target());
+        let mut pics: Vec<Picture> = Vec::new();
+        for n in render::img_nodes(&d) {
+            let src = match d.get_attribute(n, b"src") {
+                Some(s) => s,
+                None => Vec::new(),
+            };
+            let u = resolve(url.as_slice(), src.as_slice());
+            match self.kept_picture(u.as_slice()) {
+                Some(p) => pics.push(p),
+                None => pics.push(grey()),
+            }
+        }
+        let sheets = render::page_sheets(&d, sheet_texts, import_texts, vw);
+        let sizes = render::sizes_of(pics.as_slice());
+        let page = render::lay_out(fonts, &d, sheets.as_slice(), sizes.as_slice(), vw, vh);
+        let links = render::links(&d, &page);
+        Gpage {
+            url,
+            depth: self.browser.depth(),
+            html: copy(html),
+            sheets: mark_of(sheet_texts, import_texts),
+            npics: self.rpics.len(),
+            fields: copy_fields(fs.as_slice()),
+            vw,
+            vh,
+            dom: d,
+            live,
+            page,
+            links,
+            pics,
+        }
+    }
+
+    /// The tree node of `g` that is the browser's link or control `k`, and whether it is a
+    /// control: a control's element by the number in its field's key (`Dom::control_node`), a
+    /// link's `a` element by its target (`Dom::link_node`).
+    pub fn glink_node(&self, g: &Gpage, k: usize) -> Option<(usize, bool)> {
+        let d = parse(self.browser.bytes());
+        match doc::field_link(&d, k) {
+            Some(j) => {
+                let (key, _) = self.browser.field(j);
+                match dom::key_number(key.as_slice()) {
+                    Some(cn) => match g.dom.control_node(cn) {
+                        Some(n) => Some((n, true)),
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+            None => {
+                let t = self.browser.link(k);
+                match g.dom.link_node(self.browser.target(), t.as_slice()) {
+                    Some(n) => Some((n, false)),
+                    None => None,
+                }
+            }
+        }
+    }
+
+    /// The focused link's or control's rectangle on page `g`.
+    pub fn gfocus(&self, g: &Gpage) -> Option<Gbox> {
+        let k = match self.browser.selected() {
+            Some(k) => k,
+            None => return None,
+        };
+        match self.glink_node(g, k) {
+            Some((n, ctl)) => node_box(g, n, !ctl),
+            None => None,
+        }
+    }
+
+    /// Whether the browser's link or control `k` is a control.
+    pub fn is_control(&self, k: usize) -> bool {
+        let d = parse(self.browser.bytes());
+        doc::field_link(&d, k).is_some()
+    }
+
+    /// The browser's link number of control element `c` of `g`: its number among the tree's
+    /// controls (`Dom::control_node`), the field with that number in its key, the link that is
+    /// that field (doc's `field_link`).
+    fn control_link(&self, g: &Gpage, c: usize) -> Option<usize> {
+        let mut cn: Option<usize> = None;
+        for i in 0..10000 {
+            match g.dom.control_node(i) {
+                Some(n) => {
+                    if n == c {
+                        cn = Some(i);
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let cn = match cn {
+            Some(v) => v,
+            None => return None,
+        };
+        let d = parse(self.browser.bytes());
+        let fs = fields(&d);
+        let mut j: usize = 0;
+        let mut field: Option<usize> = None;
+        for f in fs.as_slice() {
+            match dom::key_number(f.0.as_slice()) {
+                Some(v) => {
+                    if v == cn {
+                        field = Some(j);
+                        break;
+                    }
+                }
+                None => {}
+            }
+            j = j.saturating_add(1);
+        }
+        let field = match field {
+            Some(v) => v,
+            None => return None,
+        };
+        for k in 0..self.browser.link_count() {
+            match doc::field_link(&d, k) {
+                Some(v) => {
+                    if v == field {
+                        return Some(k);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// The browser's link number of a link with `href` on the page (its target as html resolves it).
+    fn link_number(&self, href: &[u8]) -> Option<usize> {
+        let t = html::link_target(self.browser.target(), href);
+        for k in 0..self.browser.link_count() {
+            if self.browser.link(k).as_slice() == t.as_slice() {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// What a click at page point (px, py) of `g` does: on a control (the element of the node
+    /// under it, `render::node_at`, or one of its ancestors) or a link area, activate that
+    /// control or link (its number in the browser); elsewhere on a page whose scripts run, a
+    /// click on the node under it; else nothing.
+    pub fn gclick(&self, g: &Gpage, px: u32, py: u32) -> Gclick {
+        let node = render::node_at(&g.page, px, py);
+        let mut k: Option<usize> = None;
+        match node {
+            Some(nd) => match control_of(&g.dom, nd) {
+                Some(c) => k = self.control_link(g, c),
+                None => {}
+            },
+            None => {}
+        }
+        if k.is_none() {
+            match link_under(g, px, py) {
+                Some(h) => k = self.link_number(h.as_slice()),
+                None => {}
+            }
+        }
+        match k {
+            Some(k) => return Gclick::Link(k),
+            None => {}
+        }
+        match node {
+            Some(nd) => {
+                if g.live {
+                    return Gclick::Script(nd);
+                }
+            }
+            None => {}
+        }
+        Gclick::Nothing
+    }
+
+    /// Paints `g` scrolled down `scroll` px into `view` (`render::paint_page`), with a ring
+    /// around the focused link or control and, while a control is typed into, the caret after
+    /// its last word.
+    pub fn gpaint(&self, g: &Gpage, fonts: &FontSet, scroll: u32, view: &mut Surface) {
+        render::paint_page(&g.page, fonts, g.pics.as_slice(), scroll, view);
+        let b = match self.gfocus(g) {
+            Some(b) => b,
+            None => return,
+        };
+        let vh = view.height as u32;
+        if b.y1 > scroll && b.y0 < scroll.saturating_add(vh) {
+            let top = b.y0.saturating_sub(scroll).saturating_sub(2) as usize;
+            let bot = b.y1.saturating_sub(scroll).saturating_add(2) as usize;
+            let left = b.x0.saturating_sub(2) as usize;
+            let right = b.x1.saturating_add(2) as usize;
+            let w = right.saturating_sub(left);
+            let h = bot.saturating_sub(top);
+            view.fill_rect(left, top, w, 2, FOCUS);
+            view.fill_rect(left, bot.saturating_sub(2), w, 2, FOCUS);
+            view.fill_rect(left, top, 2, h, FOCUS);
+            view.fill_rect(right.saturating_sub(2), top, 2, h, FOCUS);
+            if self.browser.typing().is_some() {
+                let ct = b.cy0.saturating_sub(scroll) as usize;
+                let ch = b.cy1.saturating_sub(b.cy0) as usize;
+                view.fill_rect(b.cx.saturating_add(1) as usize, ct, 2, ch, CARET);
+            }
+        }
+    }
+}

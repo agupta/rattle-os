@@ -191,6 +191,44 @@ unchanged (`browse/web` uses them).
     (newest first) / bookmark (in order) with its title on one line (LF and CR become spaces);
     an entry whose url has a space or a line break (it could not be a link line) is left out.
 
+### The graphical browser's page (wave 52, `src/gpage.rt`)
+
+```rust
+pub struct Gpage { pub url, pub depth, pub html, pub sheets: usize, pub npics: usize,
+                   pub fields, pub vw: u32, pub vh: u32, pub dom: Dom, pub live: bool,
+                   pub page: render::Rendered, pub links: Vec<render::Link>, pub pics: Vec<Picture> }
+pub struct Gsource { pub url, pub depth, pub html, pub sheets: Vec<Vec<u8>>, pub imports: Vec<Vec<u8>> }
+pub enum Gclick { Link(usize), Script(usize), Nothing }
+pub struct Gbox { pub x0, pub y0, pub x1, pub y1, pub cx, pub cy0, pub cy1: u32 }
+impl Session {
+    pub fn gpage_source(&self) -> bool                 // page_html is the page shown's
+    pub fn gpage(&self, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage>
+    pub fn gpage_fresh(&self, g: &Gpage, vw: u32, vh: u32) -> bool
+    pub fn gsource(&self) -> Option<Gsource>
+    pub fn gpage_from(&self, src: &Gsource, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage>
+    pub fn gpage_fresh_from(&self, g: &Gpage, src: &Gsource, vw: u32, vh: u32) -> bool
+    pub fn keep_picture(&mut self, target: &[u8], body: &[u8])   // only if keep_pics
+    pub fn glink_node(&self, g: &Gpage, k: usize) -> Option<(usize, bool)>
+    pub fn gfocus(&self, g: &Gpage) -> Option<Gbox>
+    pub fn gclick(&self, g: &Gpage, px: u32, py: u32) -> Gclick
+    pub fn gpaint(&self, g: &Gpage, fonts: &FontSet, scroll: u32, view: &mut Surface)
+    pub fn is_control(&self, k: usize) -> bool
+    pub fn script_click(&mut self, n: usize) -> bool  // a click event on node n of the scripts' tree
+}
+pub fn link_under(g: &Gpage, px: u32, py: u32) -> Option<Vec<u8>>
+pub fn node_box(g: &Gpage, n: usize, link: bool) -> Option<Gbox>
+pub fn control_of(d: &Dom, n: usize) -> Option<usize>
+pub fn decode_picture(body: &[u8]) -> Option<Picture>   // png, gif, jpeg by signature, with alpha
+```
+
+Beside the cell document the session keeps what `render` needs: `page_html` (the response's HTML,
+or the scripts' serialization), the sheet and import texts, and, when `keep_pics` is set (a
+graphical browser's session only), the pictures `take_image` decoded, again with alpha
+(`rpics`, at most `MAX_KEPT_PIXELS` = 8 Mpx; past it the older ones are dropped). `gpage` lays the
+page shown out from those: the scripts' tree (a snapshot) while they run, else `page_html` parsed;
+the browser's control values written into the tree (`put_values`); `render::page_sheets`; each
+`img` the picture kept for its resolved `src`, else a 1 × 1 grey one (ids stay aligned).
+
 ## What is proved
 
 ### Images (wave 14)
@@ -971,6 +1009,12 @@ All in `src/persist.rt` and `src/session.rt`, proved by the build (`specs/Persis
 No earlier clause changed wording: `Session` gained a field, and the clauses that say what a
 method keeps are stated with `record self.old { .. }` or list the fields they keep.
 
+### The graphical browser's pictures (wave 52)
+
+- `keep_picture`, `rest`: `self.new ≡ record self.old { rpics = self.new.rpics }`: keeping a
+  picture changes nothing else of the session; so `take_image`'s clauses (which now call it) are
+  proved as before (its proof gains the step through `rest`).
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's
@@ -1136,6 +1180,11 @@ bug would be caught.
      again later. The Secure cookie never goes over http, and `Domain=other.test` is refused.
   4. All five requests are checked byte for byte.
 - **The jar taken back after each step** is stated since wave 19 (`merged`, `shared`).
+
+- (Wave 52) **The graphical page** (`src/gpage.rt`): that `gpage` lays out what the cell
+  browser shows (same page, sheets, control values), that `gclick` picks the clicked link or
+  control's number, `gfocus` the focused one's rectangle and `gpaint` the ring and caret: tested by
+  `tests/gweb.py` (pixel-equal to `render_demo` of the same page with the values written in).
 
 ## What is not established
 

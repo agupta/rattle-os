@@ -15,10 +15,22 @@
   (`image::files`);
 - **files windows** (wave 10): the root directory's names in order with their sizes, one a row,
   `> ` before the selected one, at 384 × 320 (48 × 20 cells of `term`'s screen);
+- **graphical browser windows** (wave 52, F5): a `nav::Session` like a browser window's, with
+  the page laid out by `render` at the window's width (fonts: the DejaVu faces of the root
+  directory, read by the main thread at start and sent to the network thread) and drawn by
+  `nav::Session::gpaint` under `browse::compose`'s chrome (address bar with back button and the
+  padlock mark, status line; see `system/browse/README.md`, gweb). `j`/`k` scroll a line,
+  Space/`d`/`u` a page; a click on a link or control activates it (`nav::Session::gclick`), on the
+  back button goes back, on the address field opens the address line; a click elsewhere on a
+  scripted page goes to its listeners. A resize lays the page out again at the new width. Pages
+  that are not HTML are drawn in cells inside the viewport. Not done: forward, the pointer-over
+  status, scroll memory (gweb has them). Tested by `tests/gweb.py` (its window's contents equal
+  `render_demo` at 1016 px plus the chrome model); the bar's key list does not mention F5 (to keep
+  `tests/desktop.py`'s dumps unchanged);
 - a **top bar** (24 pixel rows): the time of day (UTC) and the keys.
 
 Keys: **F1** opens a terminal, **F2** a browser, **F3** an editor on `notes.txt` (empty if the
-root directory has no such name), **F4** a files window, **F11** maximizes the top window (or restores
+root directory has no such name), **F4** a files window, **F5** a graphical browser (wave 52), **F11** maximizes the top window (or restores
 it), **Alt-Tab** gives the focus to the next window, **Esc** stops the focused browser's load,
 **PageUp** / **PageDown** move the focused terminal's view a screenful back through the lines
 that scrolled off its top (`term::History`, the last 1000) or forward again (logged as

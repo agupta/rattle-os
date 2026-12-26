@@ -104,6 +104,11 @@ access. Main contracts:
   entity table is short) — an html gap.
 - Rendering: the 20 hand-written pages in `corpus/`, compared by eye with headless Chrome.
 
+- (Wave 52) `render_demo PAGE OUT WIDTH --vh H --scroll Y`: the viewport only (WIDTH × H),
+  painted scrolled down Y px, as the graphical browser paints it, and one line
+  `control X,Y WxH NODE NAME` per word or image inside a form control; `tests/gweb.py` compares
+  the browser's screens with this output.
+
 ## Not established
 
 - Anything about pixels beyond boxes' theorems (placement, coverage); that the UA sheet matches a
