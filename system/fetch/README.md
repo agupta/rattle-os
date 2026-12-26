@@ -501,7 +501,7 @@ keep their signatures, `ensures` and behaviour. A fetch is *modern* only if its 
   = 25 ticks or when the server closes it. A fetch on a reused connection is retried once on a
   fresh connection only if `may_retry`: the connection was reused, no response byte came, it was
   not retried already, and the method is idempotent and not a POST (`retryable`: GET, HEAD,
-  PUT). nav would keep one `Pool` per browser session for plain http fetches made modern
+  DELETE; PUT, which carries a body, is not). nav would keep one `Pool` per browser session for plain http fetches made modern
   (`Pool::new(Fetch::new(url, params).modern(), Some(copy))`), and step it instead of the fetch.
   https fetches keep using `Secure` (no reuse: see below).
 - `fetch::policy`: `retry_after(headers, now)` (Retry-After as seconds to wait),
