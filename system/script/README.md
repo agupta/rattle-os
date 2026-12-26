@@ -191,6 +191,22 @@ script, or dom's own prelude (`fetch`, `Headers`, `Response`, `XMLHttpRequest`, 
 count as a script's `var`/`function` names), declared now gets a SyntaxError for that script:
 none of dom's 22 pages or tests does (checked by `tools/rbuild test //dom:all //nav:all`).
 
+What is proved for wave 43: `run_program_as` `Agrees` with `specs.run_program_as` (the
+redeclaration checks `program_decls`, `lex_check`, `var_check`, `redeclared`; `name_decl` and
+`hoist_one` restated with `put_bind`); `track`/`untrack`/`drop_promise` `≡` their specs;
+`take_rejections` `≡ specs.unhandled` and leaves `specs.after_take`; the drain with
+`job_after`/`put_back`/`cut_job` `Agrees` with `specs.drain`; `queue_cut` `≡ specs.queue_cut`;
+`type_of` and `object_keys` restated for symbols. Only tested: `run_scripts`, `reject`,
+`enter_script`/`enter_call`/`finish`, `take_unhandled`'s texts, the prelude's tracking and cut
+handlers, and the continuation transform's new cases.
+
+Mutation checks, wave 43 (each made the named function's check fail, then restored):
+`hoist_one` with `add_bind` instead of `put_bind`; `lex_check` ignoring restricted names;
+`drop_promise` keeping the promise; `take_rejections` taking while jobs wait; `put_back` not
+setting `head`; `job_after` dropping the cut job; `cut_job` losing the arguments;
+`regex::exec_steps` reporting `start` as the match start, and returning one step more than
+given.
+
 ### Async functions and generators (wave 39)
 
 The parser rewrites the body of an `async` function (declaration, expression, arrow, object or
@@ -634,7 +650,9 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 `computed_keys`, `array_callbacks`, `string_affix`; and from wave 34 `regex`, `destructuring`,
 `syntax_more`, `accessors`, `library`, `library_edges`; and from wave 39 `promises`,
 `microtasks`, `async`, `generators` (also iterables, Map/Set/WeakMap) and `exponent` (`**`,
-the elementary Math functions)). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+the elementary Math functions); and from wave 43 the multi-script programs `redeclare`,
+`unhandled`, `checkpoint` (run by `run_scripts`, node by `gen/multi.js`) and `symbols`,
+`class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
@@ -684,6 +702,13 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   functions have no spec (UNSPECIFIED: `Agrees` holds trivially there).
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
+- Wave 43 leftovers not done (in the brief's order): async generators and `for await` (still
+  syntax errors); `Object.defineProperty` / `getOwnPropertyDescriptor` and property attributes
+  (enumerable, writable: class methods stay enumerable) and a real `Object.freeze`, which need
+  attributes in the heap's property record and every write's spec; `Array.prototype.findLast`,
+  `findLastIndex`, `toSorted` (`includes` with NaN and `String.prototype.at` already worked);
+  `String.prototype.normalize`; `Number.prototype.toPrecision` (absent) and specs of `toFixed` /
+  `toPrecision` (number formatting stays tested only); a symbol's `description`/`toString`.
 - The stack per depth unit is measured, not proved.
 - Time per step is not bounded by the step budget alone: string operations (`indexOf`, `split`,
   `+`) take time linear (or, for `indexOf`, the product of the lengths) in strings that the heap
@@ -719,7 +744,8 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   declared after an `await` in the same block is hoisted only within its region (it cannot be
   called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
   temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
-  Generators: a string's `for … of` runs over bytes. `Map`/`Set` iterators read entries by index,
+  Since wave 43 `for … of`, spread and `yield*` run over a string's characters by
+  code point (array destructuring of a string is not: it reads bytes by index, and a rest element throws) (UTF-8 sequences; UNSPECIFIED in the spec, `iter_obj`). `Map`/`Set` iterators read entries by index,
   so deleting an entry already visited during iteration skips the next one; lookups take linear
   time; weak collections hold keys strongly. Symbols (wave 43) are strings starting with U+E000
   (no source text can write one): `typeof` gives `"symbol"` (`specs.type_of`), `Object.keys`
@@ -730,6 +756,16 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   `s.description` is undefined; `new Symbol()` does not throw; `Symbol.for(k)` is the same
   symbol for the same k across the engine's life; the well-known symbols other than
   `iterator` are inert keys.
+- `Date` (wave 43, prelude): time values, `Date.UTC`, `Date.parse` of the ISO forms only
+  (other formats give NaN; node also reads RFC 2822 and its own forms), `toISOString`,
+  `toJSON`, the UTC getters, `getTime`/`setTime`. The clock is the host's
+  (`Engine::set_time(ms)`, 0 until set). The local time zone is UTC (the local getters are the
+  UTC ones, `getTimezoneOffset()` is 0); no setters but `setTime`, no `toString`/`toDateString`
+  /locale methods; `+d`, `d - e`, `String(d)` and `JSON.stringify(d)` do not reach
+  `valueOf`/`toString`/`toJSON` (no ToPrimitive through methods). `structuredClone` copies plain
+  objects, arrays, Dates, Maps and Sets (cycles kept); it throws an `Error` named
+  `DataCloneError` (node: a DOMException) for functions and symbols, and copies class instances
+  as plain objects (node: the same, own enumerable data only).
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
   only; `trim` removes ASCII white space only. So do the wave 34 additions: `padStart`/
@@ -764,7 +800,7 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   as constructors but still get a `prototype` property when it is read.
 - No ToPrimitive through user methods: `String(o)` and `o + ""` of an object do not call its
   `toString`/`valueOf` (they give `[object Object]`); call `o.toString()`.
-- Spread (`...x`) takes arrays and (wave 39) iterable objects; strings throw a TypeError. Default
+- Spread (`...x`) takes arrays, (wave 39) iterable objects and (wave 43) strings. Default
   parameter expressions are evaluated at the top of the body, so they can see functions declared
   in the body (ES: a separate parameter scope). `o.k(args)` evaluates the arguments before
   reading `o.k` when `k` names a built-in method (as before this wave).

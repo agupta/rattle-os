@@ -2004,3 +2004,27 @@ From `image` on the display:
 - **Measuring steps and heap**: a temporary demo mode that prints `e.st.steps`, `e.st.used` and
   `e.pending_jobs()` around a `run_script` told the cost of a loop iteration (about 6 steps) in
   one build, which sized the budget-cut tests; restore the demo afterwards.
+
+## From the script crate (wave 43, scriptfix)
+
+- **Growing a record the heap invariant mentions (`St`) can break a tactic proof elsewhere**
+  that only touched the record indirectly (`ops-put_array`'s loop after `St` gained fields):
+  move the loop body into its own function with an `ensures` stating its effect in spec terms
+  (`put_elem`), and if the loop step is still not found, a small hand answer in proofs/ with
+  `rw` of the body's facts closes it.
+- **Spec names are global across a crate's specs/ modules**: a new `abbrev pub fun_of` in
+  Eval.antt clashed with Heap's; grep `abbrev pub NAME` in every specs/ file before naming one.
+- **Moving a spec function to a lower module** (`is_hidden` from Eval to Numbers so `type_of`
+  can use it): delete it from the upper module and import it there; the code function can move
+  too (eval to ops) as long as its `ensures` names the spec.
+- **`--only PREFIX` runs a mutation check in about a minute** (`tools/rbuild run
+  //script:script.dev -- --only eval-lex_check`), against several minutes for the whole crate;
+  `git checkout -- system/script` (or a copied file) restores. Do not edit the crate while such a
+  loop runs.
+- **Byte-string literals in code compared against spec lists are hard to prove**; known atoms
+  (`lex::KNOWN`, `str_of(st, A_X)`) give spec-side `str_at st A_X` for free.
+- **Default parameters are evaluated per call in node's vm contexts too**: a closure capturing a
+  context-global that is deleted right after (`(f, r = __g) => …; delete globalThis.__g`) fails
+  at the first call; capture it with an IIFE instead (`(r => f => …)(__g)`).
+- **A recursive helper added to the continuation transform needs a `-size`** entry in
+  proofs/Invariants.antt even when it only passes `d - 1` on (`cps-switch_region-size`).
