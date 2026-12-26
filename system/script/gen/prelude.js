@@ -258,8 +258,25 @@ function @fr(r, then) {
   return s;
 }
 
-// `Symbol.iterator`: a hidden string key (there are no symbols).
-var Symbol = {iterator: "@iterator", asyncIterator: "@asyncIterator"};
+// Symbols (wave 43) are strings that start with U+E000 (no source text can write one):
+// `typeof` gives "symbol" and `Object.keys`, `for … in`, `Object.entries`/`values` and
+// `JSON.stringify` skip properties keyed by one. `Symbol(d)` is a new one each call;
+// `Symbol.for(k)` the same for the same k; the well-known ones are fixed.
+var @symbols = 0;
+function Symbol(d) {
+  @symbols++;
+  return "@sym " + @symbols + " " + (d === undefined ? "" : "" + d);
+}
+Symbol.iterator = "@iterator";
+Symbol.asyncIterator = "@asyncIterator";
+Symbol.hasInstance = "@hasInstance";
+Symbol.toPrimitive = "@toPrimitive";
+Symbol.toStringTag = "@toStringTag";
+Symbol.for = function (k) { return "@for " + k; };
+Symbol.keyFor = function (s) {
+  if (typeof s !== "symbol") throw new TypeError("not a symbol");
+  return s.startsWith("@for ") ? s.slice("@for ".length) : undefined;
+};
 
 // The iterator of v (GetIterator): an array's elements read afresh each round, a string's
 // characters, or what v[Symbol.iterator]() gives.

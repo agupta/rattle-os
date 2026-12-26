@@ -710,15 +710,24 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
 - A job cut short by a budget (wave 43) is not an ECMAScript notion: a reaction's promise is
   rejected with a RangeError and a `queueMicrotask` callback runs again from its start.
 - Promises and async (wave 39): a promise's hidden state
-  is own properties with hidden names (U+E000 `$…`), so `Object.keys`, `for … in` and
-  `JSON.stringify` of a promise or generator object show them. In an async function or generator: the `let` of a `for (let …)` head
+  is own properties with hidden names (U+E000 `$…`); since wave 43 `Object.keys`, `for … in`
+  and `JSON.stringify` skip them (they are symbols), but `Object.assign` and spreads copy them.
+  In an async function or generator: the `let` of a `for (let …)` head
   whose body awaits is one binding for the whole loop (not one per iteration); a function
   declared after an `await` in the same block is hoisted only within its region (it cannot be
   called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
   temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
   Generators: a string's `for … of` runs over bytes. `Map`/`Set` iterators read entries by index,
   so deleting an entry already visited during iteration skips the next one; lookups take linear
-  time; weak collections hold keys strongly. `Symbol` is only `{ iterator, asyncIterator }`.
+  time; weak collections hold keys strongly. Symbols (wave 43) are strings starting with U+E000
+  (no source text can write one): `typeof` gives `"symbol"` (`specs.type_of`), `Object.keys`
+  (`specs.object_keys`, proved), `for … in`, `Object.entries`/`values` and `JSON.stringify`
+  skip properties keyed by one (which also hides promises' and generators' hidden state from
+  them); `Object.assign` and object spread copy them (as in ES). Departures: `String(s)`,
+  `s.toString()` and `s + ""` give the hidden text (ES: `Symbol(d)`, and a TypeError for `+`);
+  `s.description` is undefined; `new Symbol()` does not throw; `Symbol.for(k)` is the same
+  symbol for the same k across the engine's life; the well-known symbols other than
+  `iterator` are inert keys.
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
   only; `trim` removes ASCII white space only. So do the wave 34 additions: `padStart`/
