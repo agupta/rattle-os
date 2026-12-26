@@ -1860,10 +1860,10 @@ def splice(base, subs):
     for f in base.frags:
         g = f.copy()
         k = sub_of(subs, f)
-        if k < len(subs):
+        if k < len(subs) and f.len == len(subs[k].lay.text):
             sb = subs[k]
             add_sub(out, sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), f.depth + 1, f.layer, s32(sb.src + 1), f.fix,
-                    sb.off)
+                    f.off)
             if sb.block:
                 continue
             g.kind = 7
@@ -2085,10 +2085,9 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
                     we.valign = 6
                 we.vbase = base
                 step(st, i, ('openx', ws, we), [])
-                off = st.ws
                 atom_run(i, st, mw, mh, ident, lay.text)
                 step(st, j, ('close',), [])
-                subs.append(Rec(lay=lay, id=ident, src=i, block=False, dx=dx, dy=dy, off=off))
+                subs.append(Rec(lay=lay, id=ident, src=i, block=False, dx=dx, dy=dy))
             elif k == 4:
                 cw = st.cur.cw
                 lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
@@ -2101,10 +2100,9 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
                 step(st, i, ('openx', ps, pe), [])
                 ident = add32(PH, nph)
                 nph = add32(nph, 1)
-                off = st.ws
                 push_token(st, i, ident, lay.text, lay.height)
                 step(st, j, ('close',), [])
-                subs.append(Rec(lay=lay, id=ident, src=i, block=True, dx=0, dy=0, off=off))
+                subs.append(Rec(lay=lay, id=ident, src=i, block=True, dx=0, dy=0))
             elif k in (2, 3):
                 blk = s.display in (1, 4, 5)
                 a = NOANC
