@@ -177,6 +177,8 @@ reader, and every old result, is unchanged (`decl_x false = decl_of`).
 pub fn parse_bw(bytes: &[u8], width: u32) -> Sheet               // box mode, @media at `width`
 pub fn parse_inline_b(bytes: &[u8]) -> (Vec<Decl>, Vec<Vec<u8>>) // a style attribute, box mode
 pub fn initial_box(vw: u32, vh: u32) -> BoxStyle                 // the root's parent; viewport in px
+pub fn ua_box() -> Sheet                                         // the user agent's box sheet
+pub fn ua_box_text() -> Vec<u8>                                  // its text
 pub fn computed_box(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl],
                     parent: &BoxStyle, env: &[Var]) -> BoxStyle  // sheets[0] the user agent's
 pub struct Len { pub kind: u32, pub neg: bool, pub v: u32 }      // 0 auto, 1 px, 2 %, 7 none, 8 number, 9 normal
@@ -185,7 +187,7 @@ pub struct BoxStyle { pub base: Style, pub display: u32, pub width: Len, ... }  
 
 From a page to `boxes` input, per element, root first: `env = env_k(sheets, path, kin, its, d,
 parent_env)` and `b = computed_box(sheets, path, kin, its, d, &parent_box, &env)`, where
-`sheets = [parse_bw(ua, w), parse_bw(page sheet, w), ...]`, `(d, its) = parse_inline_b(style
+`sheets = [ua_box(), parse_bw(page sheet, w), ...]`, `(d, its) = parse_inline_b(style
 attribute)` and `parent_box` is the parent's `b` (`initial_box(vw, vh)` for the root).
 
 Values (`specs/BoxVal.antt`). A declared length is `neg << 31 | kind << 24 | magnitude`, the
@@ -217,6 +219,19 @@ Font size (`bfs`): px as is; % and em of the parent's size; rem of the root's (1
 itself); vw, vh; larger and smaller the parent's times 6/5 and 5/6. line-height: % of the
 element's own font size in px; em in px; a number kept as a number (and inherited as one).
 Only the font properties are inherited.
+
+User agent sheet (item 3): `ua_box()` is `parse_bw(ua_box_text(), 1008)`, the text in
+`model/ua_box.css` (spec `specs/BoxUa.antt`, both written by `model/gen_ua.py`): HTML's
+rendering defaults (WHATWG HTML 15.3) that the properties here can say — display block, none
+(`head`, `script`, `style`, `[hidden]`, `dialog:not([open])` ...), list-item, table and its
+parts, inline-block form controls; body margin 8px; p, blockquote, figure, pre, lists 1em
+vertical margins (0 for nested lists); blockquote and figure 40px side margins, dd 40px left;
+ol, ul, menu, dir padding-left 40px; h1–h6 font sizes 2, 1.5, 1.17, 1, 0.83, 0.67em with their
+margins, bold; b, strong, th bold; i, em, cite, var, dfn, address italic; pre, code, kbd, samp,
+tt monospace; pre white-space pre; small, sub, sup smaller, big larger; u, ins underline, s,
+strike, del line-through; center and th centred; `a:link` blue and underlined; mark yellow; hr
+gray 1px inset border with margin 0.5em auto; fieldset 2px groove. It is a separate sheet from
+the cell browser's (html's `sy_ua_text`), which is unchanged.
 
 ## Proved
 

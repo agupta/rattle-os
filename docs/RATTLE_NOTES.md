@@ -2069,3 +2069,27 @@ From `image` on the display:
 - **(csskin) `rw` under a tuple's projections**: when the goal shows `(f p).0` and `(f p).1`
   separately, `rw (e)` with `e : f p ≡ q` fails; use
   `ap (λ (p : A × B). (…, p.0, p.1)) e` instead.
+- **(cssbox) Early `return`s against a nested `cond` spec**: a function written as
+  `if a { return x } if b { return y } …` whose spec is `cond c (cond a x (cond b y None)) None`
+  (the shared outer test first) left four `returns` goals the default tactic would not prove.
+  Rewriting the code as one `if c { if … } else { None }` / `else if` chain with the spec's
+  nesting proved by default.
+- **(cssbox) A caller whose goal blows up on a big spec**: mark the callee's spec `unfoldable`
+  (instead of `abbrev`); callers then see it as an opaque function and prove by default, and the
+  callee's own goal is answered in `proofs/` with `unfolding NAME` and `grind_qf`. Do this only
+  for the callees that choose between values (here `bwide`, `blong`, `qword`); making a
+  concatenating spec (`quad`, `bside`) opaque made its own `returns` goal unprovable by grind.
+- **(cssbox) Wider tables, same theorems**: the cascade's maximality theorems (`wins-inline`,
+  `wins-rule`) carried over to a 79-entry winners table by copying them with the length
+  constant changed, because their step lemmas (`offer-le`, `offer-has`, `fold-has`, `fold-le`,
+  `fold-length`) are generic in the list. A per-declaration map (`eff_b`) only needs a lemma that
+  it keeps the property and the importance (`cond-prop` over its `cond`).
+- **(cssbox) A second spec mode inside a reader without restating anything**: replace each call
+  `decl_of n v` in the step by `decl_x s.bx n v` with `decl_x b n v = cond b (decl_b n v)
+  (decl_of n v)`; the old initial states set `bx = false`, so every old spec reduces to what it
+  was and no old theorem changes statement.
+- **(cssbox) Generated Rattle from Python**: build the text with `str.replace` of placeholders,
+  not `%` formatting — Rattle code is full of `%` (modulo).
+- **(cssbox) A long byte string spec**: as html's `sy_ua_text`, spell the bytes out in the spec
+  (`[ 104, 116, … ]`, generated) and build the value with one `extend_from_bytes(b"…")` per line
+  of the source text; the default tactic proves `result ≡ specs.text` (here 1961 bytes).
