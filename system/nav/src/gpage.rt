@@ -1,0 +1,308 @@
+//! Wave 52 (gweb): what the graphical browser needs of the page shown, beside the cell
+//! document: its tree (the scripts' own tree, as a snapshot, while they run; else the HTML noted
+//! from the response parsed again), the controls' values the browser holds written into that tree
+//! (so `render` draws what is typed, checked and chosen), the sheet and imported texts already
+//! fetched, the decoded pictures of its `img` elements (`render::img_nodes` order; a missing one is
+//! a 1 × 1 grey picture so that ids stay aligned), and the layout `render::lay_out` makes of them.
+//! Painting (on scroll) is the caller's: `render::paint_page(&g.page, fonts, &g.pics, y, s)`.
+//! The page is laid out again only when one of its inputs changes (`Session::gpage_fresh`).
+
+use crate::Session;
+use crate::resolve::resolve;
+use boxes::{FontSet, Picture};
+use doc::{fields, parse};
+use dom::Dom;
+use render::{Link, Rendered};
+use wire::bytes::{copy, starts};
+
+/// The most pixels the session keeps decoded for the graphical browser (`Session::rpics`).
+pub const MAX_KEPT_PIXELS: usize = 8388608;
+const PNG_SIG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+const JPEG_SOI: &[u8] = &[255, 216];
+const GIF_SIG: &[u8] = &[71, 73, 70, 56];
+
+/// A laid-out page of the graphical browser and what it was made from.
+#[derive(Drop)]
+pub struct Gpage {
+    /// The address and history depth of the page shown it is of.
+    pub url: Vec<u8>,
+    pub depth: usize,
+    /// The HTML it was made from (`Session::page_html`).
+    pub html: Vec<u8>,
+    /// How much of the sheets had arrived (`sheet_mark`), how many pictures were kept, and the
+    /// controls' values (doc's `fields` of the browser's page).
+    pub sheets: usize,
+    pub npics: usize,
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The viewport it was laid out for, in pixels.
+    pub vw: u32,
+    pub vh: u32,
+    /// The tree laid out: with the scripts' tree, its node numbers are the engine's (`live`).
+    pub dom: Dom,
+    pub live: bool,
+    pub page: Rendered,
+    pub links: Vec<Link>,
+    pub pics: Vec<Picture>,
+}
+
+/// A light grey 1 × 1 picture, for a picture not (yet) there (as `render_demo` draws one).
+pub fn grey() -> Picture {
+    let mut px = Vec::new();
+    px.push(0xffd0d0d0);
+    Picture { w: 1, h: 1, px }
+}
+
+fn pic_of(w: usize, h: usize, px: Vec<u32>) -> Option<Picture> {
+    if w < 65536 && h < 65536 {
+        Picture::new(w as u32, h as u32, px)
+    } else {
+        None
+    }
+}
+
+/// An image body decoded for `render` (PNG, GIF or JPEG by its first bytes, as `decode_image`
+/// tells them apart), pixels 0xAARRGGBB with their alpha; at most `MAX_PIXELS` pixels.
+pub fn decode_picture(body: &[u8]) -> Option<Picture> {
+    if starts(body, PNG_SIG) {
+        match png::decode(body, crate::images::MAX_PIXELS) {
+            Some(i) => pic_of(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else if starts(body, GIF_SIG) {
+        match gif::decode(body, crate::images::MAX_PIXELS) {
+            Some(i) => pic_of(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else if starts(body, JPEG_SOI) {
+        match jpeg::decode(body, crate::images::MAX_PIXELS) {
+            Some(i) => pic_of(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn copy_pic(p: &Picture) -> Picture {
+    let mut px = Vec::new();
+    px.extend_from_slice(p.px.as_slice());
+    Picture { w: p.w, h: p.h, px }
+}
+
+fn is_tag(d: &Dom, n: usize, t: &[u8]) -> bool {
+    d.tag(n) == t
+}
+
+fn copy_fields(fs: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = Vec::new();
+    for f in fs {
+        out.push((copy(f.0.as_slice()), copy(f.1.as_slice())));
+    }
+    out
+}
+
+fn same_fields(a: &[(Vec<u8>, Vec<u8>)], b: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    for x in a {
+        if i >= b.len() {
+            return false;
+        }
+        if x.0.as_slice() != b[i].0.as_slice() || x.1.as_slice() != b[i].1.as_slice() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The pick of a select's key (`o` + control number + option number, html's `ctl_key`).
+fn key_pick(key: &[u8]) -> usize {
+    let end = if key.len() < 9 { key.len() } else { 9 };
+    if end <= 5 {
+        return 0;
+    }
+    let mut n: usize = 0;
+    for &c in &key[5..end] {
+        if c >= 48 && c <= 57 && n < 100000 {
+            n = n * 10 + (c - 48) as usize;
+        }
+    }
+    n
+}
+
+/// Writes the controls' values (doc `Field` blocks: key, value) into tree `d`: a text field's or
+/// password's value as its `value` attribute (a textarea's as its text), a checkbox's or radio
+/// button's state as `checked`, a select's choice as `selected` on that option alone. Each
+/// control's element is found by the number in its key (`Dom::control_node`), as nav's scripts
+/// find it.
+pub fn put_values(d: &mut Dom, fs: &[(Vec<u8>, Vec<u8>)]) {
+    for f in fs {
+        let key = f.0.as_slice();
+        if key.len() == 0 {
+            continue;
+        }
+        let n = match dom::key_number(key) {
+            Some(k) => match d.control_node(k) {
+                Some(n) => n,
+                None => continue,
+            },
+            None => continue,
+        };
+        let l = key[0];
+        if l == 116 || l == 84 || l == 112 || l == 80 {
+            if is_tag(d, n, b"textarea") {
+                let _ = d.set_text_content(n, f.1.as_slice());
+            } else {
+                let same = match d.get_attribute(n, b"value") {
+                    Some(v) => v.as_slice() == f.1.as_slice(),
+                    None => f.1.len() == 0,
+                };
+                if !same {
+                    let _ = d.set_attribute(n, b"value", f.1.as_slice());
+                }
+            }
+        } else if l == 99 || l == 114 {
+            if d.get_attribute(n, b"checked").is_some() {
+                let _ = d.remove_attribute(n, b"checked");
+            }
+        } else if l == 67 || l == 82 {
+            if d.get_attribute(n, b"checked").is_none() {
+                let _ = d.set_attribute(n, b"checked", b"");
+            }
+        } else if l == 111 {
+            let pick = key_pick(key);
+            let mut i: usize = 0;
+            for o in d.below(n) {
+                if is_tag(d, o, b"option") {
+                    if i == pick {
+                        let _ = d.set_attribute(o, b"selected", b"");
+                    } else if d.get_attribute(o, b"selected").is_some() {
+                        let _ = d.remove_attribute(o, b"selected");
+                    }
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+    }
+}
+
+impl Session {
+    /// Whether the HTML noted (`page_html`) is that of the page shown (same address and depth):
+    /// only then is there a page for the graphical browser to lay out.
+    pub fn gpage_source(&self) -> bool {
+        self.page_html.len() > 0 && self.title_page.as_slice() == self.browser.target() && self.title_depth == self.browser.depth()
+    }
+
+    /// How much of the page's sheets and imported sheets have arrived (bytes, counted once each).
+    pub fn sheet_mark(&self) -> usize {
+        let mut n: usize = self.sheet_texts.len().saturating_add(self.import_texts.len());
+        for t in self.sheet_texts.as_slice() {
+            n = n.saturating_add(t.len());
+        }
+        for t in self.import_texts.as_slice() {
+            n = n.saturating_add(t.len());
+        }
+        n
+    }
+
+    /// Keeps the decoded picture of image `target` (resolved against the page's address) for
+    /// the graphical browser. When more than `MAX_KEPT_PIXELS` would be kept, those kept before
+    /// are dropped. Nothing else changes.
+    pub fn keep_picture(&mut self, target: &[u8], body: &[u8])
+        ensures rest { self.new ≡ record self.old { rpics = self.new.rpics } }
+    {
+        let p = match decode_picture(body) {
+            Some(p) => p,
+            None => return,
+        };
+        let u = resolve(self.images_for.as_slice(), target);
+        let mut total: usize = p.px.len();
+        for e in self.rpics.as_slice() {
+            total = total.saturating_add(e.1.px.len());
+        }
+        if total > MAX_KEPT_PIXELS {
+            self.rpics = Vec::new();
+        }
+        self.rpics.push((u, p));
+    }
+
+    /// The picture kept last for address `u`, if any.
+    fn kept_picture(&self, u: &[u8]) -> Option<Picture> {
+        let mut found: Option<Picture> = None;
+        for e in self.rpics.as_slice() {
+            if e.0.as_slice() == u {
+                found = Some(copy_pic(&e.1));
+            }
+        }
+        found
+    }
+
+    /// Whether `g` is still the layout of the page shown at `vw` × `vh`: the same page, HTML,
+    /// sheets, pictures and controls' values.
+    pub fn gpage_fresh(&self, g: &Gpage, vw: u32, vh: u32) -> bool {
+        if g.vw != vw || g.vh != vh || g.url.as_slice() != self.browser.target() || g.depth != self.browser.depth() {
+            return false;
+        }
+        if g.html.as_slice() != self.page_html.as_slice() || g.sheets != self.sheet_mark() || g.npics != self.rpics.len() {
+            return false;
+        }
+        let fs = fields(&parse(self.browser.bytes()));
+        same_fields(fs.as_slice(), g.fields.as_slice())
+    }
+
+    /// The page shown laid out for the graphical browser at `vw` × `vh` pixels with `fonts`, if
+    /// its HTML is known (`gpage_source`). The tree is a snapshot of the scripts' tree while they
+    /// run for this page (`script_live`), else `page_html` parsed (render's budgets); the
+    /// controls' values are written into it (`put_values`); the sheets are the UA's, then the
+    /// page's with the linked and imported texts fetched (`render::page_sheets`); the pictures are
+    /// those kept for each `img`'s `src` resolved against the page's address, else grey.
+    pub fn gpage(&self, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage> {
+        if !self.gpage_source() {
+            return None;
+        }
+        let live = self.script_live();
+        let mut d = match &self.script {
+            Some(sc) => {
+                if live { sc.engine.st.host.dom.snapshot() } else { dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES) }
+            }
+            None => dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES),
+        };
+        let fs = fields(&parse(self.browser.bytes()));
+        put_values(&mut d, fs.as_slice());
+        let url = copy(self.browser.target());
+        let mut pics: Vec<Picture> = Vec::new();
+        for n in render::img_nodes(&d) {
+            let src = match d.get_attribute(n, b"src") {
+                Some(s) => s,
+                None => Vec::new(),
+            };
+            let u = resolve(url.as_slice(), src.as_slice());
+            match self.kept_picture(u.as_slice()) {
+                Some(p) => pics.push(p),
+                None => pics.push(grey()),
+            }
+        }
+        let sheets = render::page_sheets(&d, self.sheet_texts.as_slice(), self.import_texts.as_slice(), vw);
+        let sizes = render::sizes_of(pics.as_slice());
+        let page = render::lay_out(fonts, &d, sheets.as_slice(), sizes.as_slice(), vw, vh);
+        let links = render::links(&d, &page);
+        Some(Gpage {
+            url,
+            depth: self.browser.depth(),
+            html: copy(self.page_html.as_slice()),
+            sheets: self.sheet_mark(),
+            npics: self.rpics.len(),
+            fields: copy_fields(fs.as_slice()),
+            vw,
+            vh,
+            dom: d,
+            live,
+            page,
+            links,
+            pics,
+        })
+    }
+}
