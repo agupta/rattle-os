@@ -1,0 +1,78 @@
+-- From a code point to a glyph (OpenType "cmap" formats 4 and 12).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.font.types use Face
+from Rattle.font.specs.Bytes use u8at, u16at, u32at
+
+-- Format 4: segment i's endCode, startCode, idDelta and idRangeOffset (each array segCountX2 = x2
+-- bytes long, endCode from byte 14, startCode after a 2-byte pad).
+abbrev pub seg_end : List ℕ → ℕ → ℕ → ℕ
+seg_end b s i = u16at b (s + 14 + 2 * i)
+
+abbrev pub seg_start : List ℕ → ℕ → ℕ → ℕ → ℕ
+seg_start b s x2 i = u16at b (s + 16 + x2 + 2 * i)
+
+abbrev pub seg_delta : List ℕ → ℕ → ℕ → ℕ → ℕ
+seg_delta b s x2 i = u16at b (s + 16 + 2 * x2 + 2 * i)
+
+-- Where segment i's idRangeOffset is stored, and its value.
+abbrev pub seg_ro_at : ℕ → ℕ → ℕ → ℕ
+seg_ro_at s x2 i = s + 16 + 3 * x2 + 2 * i
+
+-- With idRangeOffset ro ≠ 0, the glyph is read from glyphIdArray at ro + 2 (c - start) bytes past
+-- the idRangeOffset entry itself; 0 if that is outside the subtable (byte s + its length field),
+-- else that value plus idDelta, modulo 65536, unless the value is 0 (missing).
+abbrev pub seg_array : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+seg_array b s x2 i c =
+    cond (leb (seg_ro_at s x2 i + u16at b (seg_ro_at s x2 i) + 2 * (c - seg_start b s x2 i) + 2) (s + u16at b (s + 2)))
+      (cond (eqb (u16at b (seg_ro_at s x2 i + u16at b (seg_ro_at s x2 i) + 2 * (c - seg_start b s x2 i))) 0) 0
+        ((u16at b (seg_ro_at s x2 i + u16at b (seg_ro_at s x2 i) + 2 * (c - seg_start b s x2 i)) + seg_delta b s x2 i) % 65536))
+      0
+
+-- The first segment whose endCode is at least c maps it, if its startCode is at most c: by
+-- idDelta (c + idDelta modulo 65536) when idRangeOffset is 0, else through glyphIdArray.
+abbrev pub seg_hit : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+seg_hit b s x2 i c =
+    cond (leb (seg_start b s x2 i) c)
+      (cond (eqb (u16at b (seg_ro_at s x2 i)) 0) ((c + seg_delta b s x2 i) % 65536) (seg_array b s x2 i c))
+      0
+
+abbrev pub seg_go : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+seg_go b s x2 c i zero = 0
+seg_go b s x2 c i (suc k) = cond (leb c (seg_end b s i)) (seg_hit b s x2 i c) (seg_go b s x2 c (i + 1) k)
+
+abbrev pub cmap4 : List ℕ → ℕ → ℕ → ℕ
+cmap4 b s c = cond (leb c 65535) (seg_go b s (u16at b (s + 6)) c 0 (u16at b (s + 6) / 2)) 0
+
+-- Format 12: the first group (startCharCode, endCharCode, startGlyphID, 12 bytes each from byte 16)
+-- holding c maps it to startGlyphID + (c - startCharCode).
+abbrev pub grp_go : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+grp_go b s c i zero = 0
+grp_go b s c i (suc k) =
+    cond (leb (u32at b (s + 16 + 12 * i)) c && leb c (u32at b (s + 20 + 12 * i)))
+      (u32at b (s + 24 + 12 * i) + (c - u32at b (s + 16 + 12 * i)))
+      (grp_go b s c (i + 1) k)
+
+abbrev pub cmap12 : List ℕ → ℕ → ℕ → ℕ
+cmap12 b s c = grp_go b s c 0 (u32at b (s + 12))
+
+-- A glyph number past the font's last glyph means glyph 0 (.notdef).
+abbrev pub in_font : ℕ → ℕ → ℕ
+in_font ng g = cond (ltb g ng) g 0
+
+-- THE GLYPH OF CODE POINT c, through the subtable that parse picked; 0 if it has none.
+abbrev pub glyph_id : Face → ℕ → ℕ
+glyph_id f c =
+    in_font f.ng (cond (eqb (u16at f.bytes f.csub) 12) (cmap12 f.bytes f.csub c) (cmap4 f.bytes f.csub c))
