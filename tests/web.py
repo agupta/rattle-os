@@ -61,13 +61,19 @@ inherit/initial/unset, !important), selectors.html (attribute selectors, :not(),
 :nth-child(), :root, :checked, :disabled; wave 42: `+`, `~`, :last-child, :only-child and
 :nth-last-child() with the siblings html now passes), props.html (text-transform, visibility, white-space, decoration, weights,
 margins, indents, list-style-type, display, ::before/::after content) and atrules.html (@media
-against the 1008-pixel text column, prefers-color-scheme: dark, @import listed but not fetched,
-unknown at-rules skipped): dumps c37v, c37s, c37p, c37a, pixel-checked through html's model, which
+against the 1008-pixel text column, prefers-color-scheme: dark, @import listed (wave 47: and
+fetched: its address answers 404, so it adds nothing), unknown at-rules skipped): dumps c37v, c37s, c37p, c37a, pixel-checked through html's model, which
 reads style sheets with css's model (system/css/model/css_model.py).
 Wave 41: /net/async.html awaits fetch and json() in an async function (the engine's promises,
 settled by dom when nav delivers the answer) with a class, a Map and regular expressions: dump
 async, its final tree given (refdom.js has no fetch) and checked against refdom.js with a stand-in
 fetch when the page was written.
+
+Wave 47: /imp/page.html's style element @imports /imp/one.css and its linked sheet /imp/two.css
+@imports deep/three.css (resolved against the linked sheet's address): fetched after the linked
+sheet, then the page is shown with all of them, imported sheets before the importing one in the
+cascade (dump imp; the model lists the imports with html's model and converts with its `imps`).
+The imported rules use sibling selectors (`h2 + p`, `h2 ~ p`, `li:last-child`, `p.x + p.y`).
 
 The serial log is build/web.log. Exit status 0 on a pass.
 """
@@ -265,6 +271,21 @@ STYLED3_HTML = open("system/html/model/pages/styled3.html", "rb").read()
 # Wave 37: html's corpus pages for the CSS values, selectors, properties and at-rules.
 CSS37 = {n: open("system/html/model/pages/%s.html" % n, "rb").read() for n in ("values", "selectors", "props", "atrules")}
 S3_CSS = b".late { color: #ffcc00; text-align: center } .box { padding-left: 16px }"
+# Wave 47: a page whose style element and linked sheet @import sheets (one level from each, and
+# the linked sheet's import resolved against the linked sheet's address), the imported rules using
+# sibling selectors.
+IMP_HTML = b"""<!DOCTYPE html><html><head><title>Imported sheets</title>
+<style>@import url(/imp/one.css); h1 { color: #ffffff }</style>
+<link rel=stylesheet href="/imp/two.css"></head>
+<body><h1>Imported sheets</h1><h2>Siblings</h2><p>Right after the heading: green, by h2 + p from one.css.</p>
+<p>A later sibling: underlined by h2 ~ p, from deep/three.css, which two.css imports.</p>
+<ul><li>one</li><li>two</li><li>the last item: bold, by li:last-child</li></ul>
+<p class=x>p.x</p><p class=y>Right after p.x: italic, by p.x + p.y from two.css.</p>
+<p class=gone>Hidden by one.css, then shown in gold by two.css, which comes after it.</p></body></html>
+"""
+IMP_ONE = b"h2 + p { color: #40c040 } li:last-child { font-weight: bold } .gone { display: none } h1 { color: #ff0000 }"
+IMP_TWO = b"@import \"deep/three.css\"; p.x + p.y { font-style: italic } .gone { display: block; color: #ffcc00 }"
+IMP_THREE = b"h2 ~ p { text-decoration: underline } h2 + p { text-decoration: none }"
 SHEET_HTML = b"""<!DOCTYPE html><html><head><title>Sheets over TLS</title>
 <link rel="stylesheet" href="http://www.web.test:8092/s3.css"><link rel=stylesheet href="/ok.css"></head>
 <body><p class="late">Not gold: the http sheet is refused.</p><p class="ok">Green from the https sheet.</p></body></html>
@@ -598,6 +619,10 @@ PAGES = {
     "/styled2.html": (b"200 OK", b"text/html", STYLED2_HTML, b""),
     "/styled3.html": (b"200 OK", b"text/html", STYLED3_HTML, b""),
     "/s3.css": (b"200 OK", b"text/css", S3_CSS, b""),
+    "/imp/page.html": (b"200 OK", b"text/html", IMP_HTML, b""),
+    "/imp/one.css": (b"200 OK", b"text/css", IMP_ONE, b""),
+    "/imp/two.css": (b"200 OK", b"text/css", IMP_TWO, b""),
+    "/imp/deep/three.css": (b"200 OK", b"text/css", IMP_THREE, b""),
     "/css37/values.html": (b"200 OK", b"text/html", CSS37["values"], b""),
     "/css37/selectors.html": (b"200 OK", b"text/html", CSS37["selectors"], b""),
     "/css37/props.html": (b"200 OK", b"text/html", CSS37["props"], b""),
@@ -1039,8 +1064,6 @@ class Web(model.Browser):
             body = scripted_html(body, [], p.target)   # wave 29: the sheets of the document shown
         targets = htmlmodel.links_of(body)[:16]
         allowed = [img_allowed(p.target, resolve(p.target, t)) for t in targets]
-        if not any(allowed):
-            return
         texts = []
         for t, ok in zip(targets, allowed):
             text = b""
@@ -1049,8 +1072,24 @@ class Web(model.Browser):
                 self.sheet_requests.append(resolve(p.target, t))
                 text = b if 200 <= s < 300 else b""
             texts.append(text)
+        # Wave 47: then the @imports of the page's sheets (html's sheet_imports with those texts),
+        # the first 16, each resolved against its sheet's address; the allowed ones fetched.
+        imps = []
+        for k, a in htmlmodel.imports_of(body, texts)[:16]:
+            base = p.target if k == 0 else resolve(p.target, targets[k - 1] if k - 1 < len(targets) else b"")
+            u = resolve(base, a.encode() if isinstance(a, str) else a)
+            text = b""
+            if img_allowed(p.target, u) and resolve(p.target, u) == u:
+                s, _, b = raw_ct(u)
+                self.sheet_requests.append(u)
+                text = b if 200 <= s < 300 else b""
+                imps.append((True, text))
+            else:
+                imps.append((False, text))
+        if not any(allowed) and not any(ok for ok, _ in imps):
+            return
         secure = p.secure
-        self.page = model.Page(p.target, htmlmodel.page(body, p.target.decode(), texts))
+        self.page = model.Page(p.target, htmlmodel.page(body, p.target.decode(), texts, imps=[t for _, t in imps]))
         self.page.secure = secure
 
     def pictures(self):
@@ -1271,7 +1310,11 @@ def session():
         ("keys", ["g"] + typed(SITE + "/css37/props.html") + ["ret"]),   # wave 37: properties
         ("dump", "c37p"),
         ("keys", ["g"] + typed(SITE + "/css37/atrules.html") + ["ret"]),   # wave 37: at-rules
+        ("wait", "web: import got " + SITE + "/css37/never-fetched.css"),   # wave 47: its @import (404)
         ("dump", "c37a"),
+        ("keys", ["g"] + typed(SITE + "/imp/page.html") + ["ret"]),   # wave 47: imported sheets
+        ("wait", "web: import got " + SITE + "/imp/deep/three.css"),
+        ("dump", "imp"),
         ("keys", ["q"]),
     ]
 
@@ -1370,7 +1413,9 @@ REQUESTS += [net_request(b"GET", b"/net/page.html", b""), net_request(b"GET", b"
              net_request(b"GET", b"/net/go.html", NET_COOKIE), net_request(b"GET", b"/about.doc", b""),
              net_request(b"GET", b"/net/async.html", NET_COOKIE), net_request(b"GET", b"/net/shelf.json", NET_COOKIE),
              net_request(b"GET", b"/controls.html", b"")]
-REQUESTS += [net_request(b"GET", p, b"") for p in (b"/css37/values.html", b"/css37/selectors.html", b"/css37/props.html", b"/css37/atrules.html")]   # wave 37
+REQUESTS += [net_request(b"GET", p, b"") for p in (b"/css37/values.html", b"/css37/selectors.html", b"/css37/props.html", b"/css37/atrules.html",
+                                                  b"/css37/never-fetched.css",   # wave 47: its @import is now fetched (404)
+                                                  b"/imp/page.html", b"/imp/two.css", b"/imp/one.css", b"/imp/deep/three.css")]   # wave 47
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css", b"/mixed.html", b"/netx.html")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -1385,7 +1430,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go", "c37v", "c37s", "c37p", "c37a", "async"]:
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go", "c37v", "c37s", "c37p", "c37a", "async", "imp"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

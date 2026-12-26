@@ -24,6 +24,9 @@ ghost { from Rattle.fetch.types use Tls };
 /// (Wave 27) At most this many linked sheets of a page are fetched, each body at most this long.
 pub const MAX_SHEETS: usize = 16;
 pub const MAX_SHEET_BYTES: usize = 1048576;
+/// (Wave 47) At most this many @import rules of a page's sheets are fetched (each body at most
+/// `MAX_SHEET_BYTES`).
+pub const MAX_IMPORTS: usize = 16;
 /// (Wave 38) At most this many external scripts of a page are fetched (the later ones count as
 /// failed: they run empty), each body at most this long.
 pub const MAX_SCRIPTS: usize = 16;
@@ -91,6 +94,29 @@ fn src_of(plan: &[ScriptEl], k: usize) -> Option<Vec<u8>>
     }
 }
 
+/// (Wave 47) The address of an @import of source `src` (html's `sheet_imports`: 0 for a `style`
+/// element, k + 1 for the k-th linked sheet) at `addr`, resolved against the sheet's address: the
+/// page's, or the k-th target resolved against the page's (`specs.imp_url`).
+fn imp_url(page: &[u8], targets: &[Vec<u8>], src: usize, addr: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.imp_url page.now targets.now (src, addr.now) }
+{
+    if src == 0 {
+        return resolve(page, addr);
+    }
+    let t = if src - 1 < targets.len() { copy(targets[src - 1].as_slice()) } else { Vec::new() };
+    let b = resolve(page, t.as_slice());
+    resolve(b.as_slice(), addr)
+}
+
+/// (Wave 47) Whether an imported sheet at the resolved address `u` is fetched for the page at
+/// `page`: allowed as a linked sheet (`img_allowed`), and resolving `u` against the page gives
+/// `u` again (so the fetch, which resolves its target against the page as every fetch of the
+/// slot does, asks for exactly `u`).
+fn import_ok(page: &[u8], u: &[u8]) -> bool {
+    let v = resolve(page, u);
+    img_allowed(page, v.as_slice()) && v.as_slice() == u
+}
+
 /// The first `MAX_IMAGES` of the image targets of the document in `bytes`.
 fn image_targets(bytes: &[u8]) -> Vec<Vec<u8>>
     ensures { length result ≤ specs.max_images }
@@ -128,6 +154,8 @@ impl Session {
             self.sheets = Vec::new();
             self.sheet_html = Vec::new();
             self.sheet_at = None;
+            self.imports = Vec::new();
+            self.import_at = None;
         }
         mem::replace(&mut self.image, None)
     }
@@ -149,6 +177,11 @@ impl Session {
         self.sheet_targets = Vec::new();
         self.sheet_texts = Vec::new();
         self.sheet_html = Vec::new();
+        self.import_urls = Vec::new();
+        self.import_texts = Vec::new();
+        self.imports = Vec::new();
+        self.import_at = None;
+        self.imports_listed = false;
         if self.page_html.len() == 0 || self.title_page.as_slice() != self.browser.target() || self.title_depth != self.browser.depth() {
             return;
         }
@@ -163,8 +196,152 @@ impl Session {
                 self.sheet_texts.push(Vec::new());
             }
         }
-        if self.sheets.len() > 0 {
-            self.sheet_html = copy(self.page_html.as_slice());
+        self.sheet_html = copy(self.page_html.as_slice());
+        if self.sheets.len() == 0 {
+            // (Wave 47) No linked sheet to fetch: the `style` elements' @imports are listed now.
+            self.imports_begin();
+            if self.imports.len() == 0 {
+                self.sheet_html = Vec::new();
+            }
+        }
+    }
+
+    /// (Wave 47) Lists the @import rules of the page's sheets (html's `page_sheet_imports` of
+    /// `sheet_html` with the linked sheets' texts): the first `MAX_IMPORTS` addresses, each
+    /// resolved against its sheet's address (`specs.imp_list`), each with an empty text, and
+    /// queues those `import_ok` allows.
+    pub(crate) fn imports_begin(&mut self)
+        ensures listed {
+            self.new.import_urls
+              ≡ specs.imp_list self.old.images_for self.old.sheet_targets (specs.sheet_imports self.old.sheet_texts (specs.tokenize self.old.sheet_html))
+        }
+        ensures aligned { length self.new.import_texts ≡ length self.new.import_urls }
+        ensures idle { (self.new.import_at ≡ None) × (self.new.imports_listed ≡ true) }
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures kept {
+            (self.new.images ≡ self.old.images) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar) × (self.new.load ≡ self.old.load)
+              × (self.new.sheets ≡ self.old.sheets) × (self.new.sheet_targets ≡ self.old.sheet_targets)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.sheet_html ≡ self.old.sheet_html)
+              × (self.new.sheet_at ≡ self.old.sheet_at) × (self.new.js ≡ self.old.js)
+        }
+    {
+        self.import_urls = Vec::new();
+        self.import_texts = Vec::new();
+        self.imports = Vec::new();
+        self.import_at = None;
+        self.imports_listed = true;
+        let all = html::page_sheet_imports(self.sheet_html.as_slice(), self.sheet_texts.as_slice());
+        for x in all.as_slice() {
+            if self.import_urls.len() < MAX_IMPORTS {
+                let u = imp_url(self.images_for.as_slice(), self.sheet_targets.as_slice(), x.0, x.1.as_slice());
+                if import_ok(self.images_for.as_slice(), u.as_slice()) {
+                    self.imports.push(self.import_urls.len());
+                }
+                self.import_urls.push(u);
+                self.import_texts.push(Vec::new());
+            }
+        }
+    }
+
+    /// (Wave 47) After a linked sheet's fetch has ended: if it was the last one queued, the
+    /// @imports of the page's sheets are listed (once).
+    fn sheet_ended(&mut self)
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures kept {
+            (self.new.images ≡ self.old.images) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.image ≡ self.old.image) × (self.new.jar ≡ self.old.jar) × (self.new.load ≡ self.old.load)
+              × (self.new.sheets ≡ self.old.sheets) × (self.new.sheet_targets ≡ self.old.sheet_targets)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.sheet_html ≡ self.old.sheet_html)
+              × (self.new.sheet_at ≡ self.old.sheet_at) × (self.new.js ≡ self.old.js)
+        }
+    {
+        if self.sheets.len() == 0 && !self.imports_listed && self.sheet_html.len() > 0 {
+            self.imports_begin();
+        }
+    }
+
+    /// (Wave 47) After the fetch of a linked sheet (`sheet`) or of an imported one (`imp`) has
+    /// ended: the @imports are listed if it was the last linked sheet (`sheet_ended`), and the page
+    /// is restyled if nothing is left to fetch (`sheets_end`). True if it was.
+    fn slot_ended(&mut self, sheet: bool, imp: bool) -> bool
+        ensures done {
+            result ≡ true → (fs : _)
+              × (self.new.browser ≡ browse.restyle self.old.browser
+                    (specs.restyled_i self.old.browser.columns self.old.images_for self.new.sheet_texts self.new.import_texts self.old.sheet_html) fs)
+        }
+        ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+        ensures texts { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+        ensures imports { sheet ≡ false → self.new.import_texts ≡ self.old.import_texts }
+        ensures js { self.new.js ≡ self.old.js }
+    {
+        if sheet {
+            self.sheet_ended();
+        }
+        if sheet || imp {
+            self.sheets_end()
+        } else {
+            false
+        }
+    }
+
+    /// (Wave 47) After a step of the fetch of linked sheet i (`imp` false) or imported sheet i
+    /// (`imp` true) that ended with a body that may be used (`fine`) or not: the body becomes that
+    /// sheet's text if `fine`, then `slot_ended`. `Shown` if the page was restyled, else
+    /// `Working` if the body was taken, else `Failed`.
+    fn sheet_fetched(&mut self, i: usize, imp: bool, fine: bool, body: &[u8]) -> Progress
+        ensures restyled {
+            result ≡ types.Shown → (fs : _)
+              × (self.new.browser ≡ browse.restyle self.old.browser
+                    (specs.restyled_i self.old.browser.columns self.old.images_for self.new.sheet_texts self.new.import_texts self.old.sheet_html) fs)
+        }
+        ensures kept { result ≢ types.Shown → self.new.browser ≡ self.old.browser }
+        ensures sheet {
+            imp ≡ false
+              → (fine ≡ true → i < length self.old.sheet_texts → self.new.sheet_texts ≡ set self.old.sheet_texts i body.now)
+                × (fine ≡ false → self.new.sheet_texts ≡ self.old.sheet_texts)
+        }
+        ensures import {
+            imp ≡ true
+              → (self.new.sheet_texts ≡ self.old.sheet_texts)
+                × (fine ≡ true → i < length self.old.import_texts → self.new.import_texts ≡ set self.old.import_texts i body.now)
+                × (fine ≡ false → self.new.import_texts ≡ self.old.import_texts)
+        }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+        ensures page { self.new.images_for ≡ self.old.images_for }
+        ensures js { self.new.js ≡ self.old.js }
+    {
+        if fine {
+            if imp {
+                self.take_import(i, body);
+            } else {
+                self.take_sheet(i, body);
+            }
+        }
+        if self.slot_ended(!imp, imp) {
+            Progress::Shown
+        } else if fine {
+            Progress::Working
+        } else {
+            Progress::Failed
+        }
+    }
+
+    /// (Wave 47) Takes the body fetched for imported sheet `j`: it becomes that sheet's text.
+    pub fn take_import(&mut self, j: usize, body: &[u8])
+        ensures texts { j < length self.old.import_texts → self.new.import_texts ≡ set self.old.import_texts j body.now }
+        ensures beyond { length self.old.import_texts ≤ j → self.new.import_texts ≡ self.old.import_texts }
+        ensures kept {
+            (self.new.sheet_html ≡ self.old.sheet_html) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.sheet_texts ≡ self.old.sheet_texts)
+        }
+        ensures browser { self.new.browser ≡ self.old.browser }
+        ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
+        ensures js { self.new.js ≡ self.old.js }
+    {
+        if j < self.import_texts.len() {
+            self.import_texts[j] = copy(body);
         }
     }
 
@@ -172,7 +349,10 @@ impl Session {
     pub fn take_sheet(&mut self, i: usize, body: &[u8])
         ensures texts { i < length self.old.sheet_texts → self.new.sheet_texts ≡ set self.old.sheet_texts i body.now }
         ensures beyond { length self.old.sheet_texts ≤ i → self.new.sheet_texts ≡ self.old.sheet_texts }
-        ensures kept { (self.new.sheet_html ≡ self.old.sheet_html) × (self.new.images_for ≡ self.old.images_for) }
+        ensures kept {
+            (self.new.sheet_html ≡ self.old.sheet_html) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.import_texts ≡ self.old.import_texts)
+        }
         ensures browser { self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
         ensures js { self.new.js ≡ self.old.js }
@@ -184,25 +364,32 @@ impl Session {
 
     /// (Wave 27) After a sheet fetch has ended: if none is left to fetch and the page they are for
     /// is still shown (same address and history depth), the page is converted again with the
-    /// texts got (`specs.restyled`) and the browser shows it (`Browser::restyle`, the controls
-    /// given the values they had if there are as many), once. True if it did.
+    /// texts got and the browser shows it (`Browser::restyle`, the controls given the values they
+    /// had if there are as many), once. True if it did. (Wave 47) The linked sheets and the
+    /// imported ones (none left to fetch of either), converted at the browser's columns
+    /// (`specs.restyled_i`; was `specs.restyled`, html's `to_document_x` at 126 columns).
     fn sheets_end(&mut self) -> bool
         ensures done {
             result ≡ true → (fs : _)
-              × (self.new.browser ≡ browse.restyle self.old.browser (specs.restyled self.old.images_for self.old.sheet_texts self.old.sheet_html) fs)
+              × (self.new.browser ≡ browse.restyle self.old.browser
+                    (specs.restyled_i self.old.browser.columns self.old.images_for self.old.sheet_texts self.old.import_texts self.old.sheet_html) fs)
         }
         ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
-        ensures texts { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+        ensures texts {
+            (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.import_texts ≡ self.old.import_texts)
+        }
         ensures js { self.new.js ≡ self.old.js }
     {
-        if self.sheets.len() > 0 || self.sheet_html.len() == 0 {
+        if self.sheets.len() > 0 || self.imports.len() > 0 || self.sheet_html.len() == 0 {
             return false;
         }
         if self.browser.target() != self.images_for.as_slice() || self.browser.depth() != self.images_depth {
             return false;
         }
-        let d = html::page_x(self.sheet_html.as_slice(), self.images_for.as_slice(), self.sheet_texts.as_slice());
+        let d = html::page_i(self.sheet_html.as_slice(), self.images_for.as_slice(), self.sheet_texts.as_slice(),
+                             self.import_texts.as_slice(), self.browser.columns());
         let bytes = print(&d);
         let old = fields(&parse(self.browser.bytes()));
         let now = fields(&d);
@@ -221,6 +408,8 @@ impl Session {
         self.sheets = Vec::new();
         self.sheet_html = Vec::new();
         self.sheet_at = None;
+        self.imports = Vec::new();
+        self.import_at = None;
         mem::replace(&mut self.image, None)
     }
 
@@ -249,6 +438,11 @@ impl Session {
               → specs.src_at self.old.js.plan k ≡ Some l.asked
         }
         ensures js { (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) }
+        ensures import {
+            (j : ℕ) → self.new.import_at ≡ Some j → (l : _) → self.new.image ≡ Some l → self.old.image ≡ None
+              → (get_elem? self.old.import_urls j ≡ Some l.asked) × (l.url ≡ l.asked)
+        }
+        ensures imports { (self.new.import_urls ≡ self.old.import_urls) × (self.new.import_texts ≡ self.old.import_texts) }
     {
         match &self.image {
             Some(_) => return false,
@@ -271,12 +465,32 @@ impl Session {
                     self.image = Some(Loading { asked: t, url: u, fetch });
                     self.sheet_at = Some(i);
                     self.js.at = None;
+                    self.import_at = None;
                     return true;
                 }
             }
         }
         self.sheet_at = None;
         self.js.at = None;
+        // (Wave 47) Then the imported sheets, through the same slot.
+        while self.imports.len() > 0 {
+            let j = self.imports.remove(0);
+            if j < self.import_urls.len() {
+                let t = copy(self.import_urls[j].as_slice());
+                let u = resolve(self.images_for.as_slice(), t.as_slice());
+                if img_allowed(self.images_for.as_slice(), u.as_slice()) && u.as_slice() == t.as_slice() {
+                    let entropy = mem::replace(&mut self.entropy, Vec::new());
+                    let anchors = copy_all(self.anchors.as_slice());
+                    let params = Params { cap: MAX_SHEET_BYTES, ..self.params };
+                    let fetch = Secure::new(u.as_slice(), params, anchors, self.now, entropy)
+                        .with_cookies(self.jar.copy(), crate::session::clock_of(self.now));
+                    self.image = Some(Loading { asked: t, url: u, fetch });
+                    self.import_at = Some(j);
+                    return true;
+                }
+            }
+        }
+        self.import_at = None;
         while self.images.len() > 0 {
             let t = self.images.remove(0);
             let u = resolve(self.images_for.as_slice(), t.as_slice());
@@ -308,8 +522,9 @@ impl Session {
             (k : ℕ) → self.new.js.at ≡ Some k → (l : _) → self.new.image ≡ Some l → specs.src_at self.old.js.plan k ≡ Some l.asked
         }
         ensures none { result ≡ false → self.new.image ≡ None }
-        ensures sheet { result ≡ true → self.new.sheet_at ≡ None }
+        ensures sheet { result ≡ true → (self.new.sheet_at ≡ None) × (self.new.import_at ≡ None) }
         ensures js { (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) }
+        ensures imports { (self.new.import_urls ≡ self.old.import_urls) × (self.new.import_texts ≡ self.old.import_texts) }
         ensures kept {
             (self.new.browser ≡ self.old.browser) × (self.new.images_for ≡ self.old.images_for) × (self.new.images ≡ self.old.images)
               × (self.new.sheets ≡ self.old.sheets) × (self.new.sheet_targets ≡ self.old.sheet_targets)
@@ -333,6 +548,7 @@ impl Session {
                         self.image = Some(Loading { asked: t, url: u, fetch });
                         self.js.at = Some(k);
                         self.sheet_at = None;
+                        self.import_at = None;
                         return true;
                     }
                 }
@@ -355,8 +571,9 @@ impl Session {
         }
         ensures script { (l : _) → self.new.image ≡ Some l → self.new.js.at ≡ None }
         ensures none { result ≡ false → self.new.image ≡ None }
-        ensures sheet { result ≡ true → self.new.sheet_at ≡ None }
+        ensures sheet { result ≡ true → (self.new.sheet_at ≡ None) × (self.new.import_at ≡ None) }
         ensures js { (self.new.js.plan ≡ self.old.js.plan) × (self.new.js.texts ≡ self.old.js.texts) }
+        ensures imports { (self.new.import_urls ≡ self.old.import_urls) × (self.new.import_texts ≡ self.old.import_texts) }
         ensures kept {
             (self.new.browser ≡ self.old.browser) × (self.new.images_for ≡ self.old.images_for) × (self.new.images ≡ self.old.images)
               × (self.new.sheets ≡ self.old.sheets) × (self.new.sheet_targets ≡ self.old.sheet_targets)
@@ -393,6 +610,7 @@ impl Session {
                 self.js.req = Some(r);
                 self.js.at = None;
                 self.sheet_at = None;
+                self.import_at = None;
                 return true;
             }
             // Not reached: `script_net` accepts only requests of the page's origin.
@@ -412,7 +630,10 @@ impl Session {
         }
         ensures kept { result ≡ false → self.new.browser ≡ self.old.browser }
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) × (self.new.load ≡ self.old.load) }
-        ensures sheets { (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for) }
+        ensures sheets {
+            (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.import_texts ≡ self.old.import_texts)
+        }
         ensures js { self.new.js ≡ self.old.js }
     {
         if self.browser.target() != self.images_for.as_slice() || self.browser.depth() != self.images_depth {
@@ -447,7 +668,16 @@ impl Session {
         ensures restyled {
             result.0 ≡ types.Shown → self.old.sheet_at ≢ None
               → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
-                              (specs.restyled self.old.images_for self.new.sheet_texts self.old.sheet_html) fs)
+                              (specs.restyled_i self.old.browser.columns self.old.images_for self.new.sheet_texts self.new.import_texts self.old.sheet_html) fs)
+        }
+        ensures import {
+            self.old.sheet_at ≡ None → self.old.js.at ≡ None
+              → specs.SheetTaken self.old.image self.old.import_at ev self.old.images_for self.old.import_texts self.new.import_texts
+        }
+        ensures imported {
+            result.0 ≡ types.Shown → self.old.sheet_at ≡ None → self.old.js.at ≡ None → self.old.import_at ≢ None
+              → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
+                              (specs.restyled_i self.old.browser.columns self.old.images_for self.new.sheet_texts self.new.import_texts self.old.sheet_html) fs)
         }
         ensures script {
             self.old.sheet_at ≡ None → specs.SheetTaken self.old.image self.old.js.at ev self.old.images_for self.old.js.texts self.new.js.texts
@@ -469,7 +699,16 @@ impl Session {
         ensures restyled {
             result.0 ≡ types.Shown → self.old.sheet_at ≢ None
               → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
-                              (specs.restyled self.old.images_for self.new.sheet_texts self.old.sheet_html) fs)
+                              (specs.restyled_i self.old.browser.columns self.old.images_for self.new.sheet_texts self.new.import_texts self.old.sheet_html) fs)
+        }
+        ensures import {
+            self.old.sheet_at ≡ None → self.old.js.at ≡ None
+              → specs.SheetTaken self.old.image self.old.import_at ev self.old.images_for self.old.import_texts self.new.import_texts
+        }
+        ensures imported {
+            result.0 ≡ types.Shown → self.old.sheet_at ≡ None → self.old.js.at ≡ None → self.old.import_at ≢ None
+              → (fs : _) × (self.new.browser ≡ browse.restyle self.old.browser
+                              (specs.restyled_i self.old.browser.columns self.old.images_for self.new.sheet_texts self.new.import_texts self.old.sheet_html) fs)
         }
         ensures script {
             self.old.sheet_at ≡ None → specs.SheetTaken self.old.image self.old.js.at ev self.old.images_for self.old.js.texts self.new.js.texts
@@ -490,8 +729,21 @@ impl Session {
             }
             None => mem::replace(&mut self.js.at, None),
         };
+        let imp = match (&sheet, &at) {
+            (None, None) => mem::replace(&mut self.import_at, None),
+            _ => {
+                self.import_at = None;
+                None
+            }
+        };
         let req = match (&sheet, &at) {
-            (None, None) => mem::replace(&mut self.js.req, None),
+            (None, None) => match &imp {
+                None => mem::replace(&mut self.js.req, None),
+                Some(_) => {
+                    self.js.req = None;
+                    None
+                }
+            },
             _ => {
                 self.js.req = None;
                 None
@@ -506,7 +758,7 @@ impl Session {
         match status {
             Status::Pending => {
                 if !img_allowed(self.images_for.as_slice(), l.fetch.url()) {
-                    if sheet.is_some() && self.sheets_end() {
+                    if self.slot_ended(is_some(&sheet), is_some(&imp)) {
                         return (Progress::Shown, Some(l));
                     }
                     match at {
@@ -524,6 +776,7 @@ impl Session {
                 self.image = Some(l);
                 self.sheet_at = sheet;
                 self.js.at = at;
+                self.import_at = imp;
                 (Progress::Working, None)
             }
             Status::Done(r) => {
@@ -531,18 +784,7 @@ impl Session {
                 let fine = r.status >= 200 && r.status < 300 && img_allowed(self.images_for.as_slice(), l.fetch.url())
                     && (tls || !is_https(l.fetch.url()));
                 match sheet {
-                    Some(i) => {
-                        if fine {
-                            self.take_sheet(i, r.body.as_slice());
-                        }
-                        if self.sheets_end() {
-                            (Progress::Shown, None)
-                        } else if fine {
-                            (Progress::Working, None)
-                        } else {
-                            (Progress::Failed, None)
-                        }
-                    }
+                    Some(i) => (self.sheet_fetched(i, false, fine, r.body.as_slice()), None),
                     None => match at {
                         Some(k) => {
                             let fine = self.take_got(k, &l.fetch, &r);
@@ -560,18 +802,21 @@ impl Session {
                                 (Progress::Failed, None)
                             }
                         }
-                        None => {
-                            if fine && self.take_image(l.asked, r.body.as_slice()) {
-                                (Progress::Shown, None)
-                            } else {
-                                (Progress::Failed, None)
+                        None => match imp {
+                            Some(j) => (self.sheet_fetched(j, true, fine, r.body.as_slice()), None),
+                            None => {
+                                if fine && self.take_image(l.asked, r.body.as_slice()) {
+                                    (Progress::Shown, None)
+                                } else {
+                                    (Progress::Failed, None)
+                                }
                             }
-                        }
+                        },
                     },
                 }
             }
             Status::Failed(_) => {
-                if sheet.is_some() && self.sheets_end() {
+                if self.slot_ended(is_some(&sheet), is_some(&imp)) {
                     return (Progress::Shown, None);
                 }
                 match at {
@@ -586,7 +831,7 @@ impl Session {
                 (Progress::Failed, None)
             }
             Status::Over => {
-                if sheet.is_some() && self.sheets_end() {
+                if self.slot_ended(is_some(&sheet), is_some(&imp)) {
                     return (Progress::Shown, None);
                 }
                 match at {
@@ -616,7 +861,7 @@ impl Session {
         ensures held { specs.HeldBy self.new.jar self.new.image }
         ensures texts {
             (self.new.sheet_texts ≡ self.old.sheet_texts) × (self.new.js.texts ≡ self.old.js.texts)
-              × (self.new.images_for ≡ self.old.images_for)
+              × (self.new.images_for ≡ self.old.images_for) × (self.new.import_texts ≡ self.old.import_texts)
         }
         ensures padlock { self.new.secure ≡ true → self.old.secure ≡ true }
     {
@@ -703,6 +948,16 @@ impl Session {
             self.take_script(k, r.body.as_slice());
         }
         fine
+    }
+}
+
+/// Whether an index is there (`Option::is_some` with a contract).
+fn is_some(o: &Option<usize>) -> bool
+    ensures { result ≡ true ↔ (o.now ≢ None) }
+{
+    match o {
+        Some(_) => true,
+        None => false,
     }
 }
 
