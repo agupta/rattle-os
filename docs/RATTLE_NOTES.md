@@ -2530,3 +2530,10 @@ From `image` on the display:
   the `.rt` (here `model/gen_x3.py`) keeps 100-entry keyword tables and their if-chains in step.
   Avoid spec names that clash with another module's (`ws_table` existed in Value.antt: two
   globs, one name).
+- **Keep a crate's growth out of its callers' proofs.** Adding box3 readers behind Sheet.antt's
+  reader (through `decl_3` and `needs_t`, both `abbrev`) broke html's proofs of functions that
+  only call css (`lsheets_i`, `move_`, `vh1`): their tactic unfolds the whole chain. Making the
+  boundary definitions `unfoldable pub` (as BoxVal.antt's `decl_b` already was) and answering
+  their own goals in `proofs/` (`unfolding decl_3` with the two `ensures` and `append_assoc`;
+  `unfolding needs_t` with `grind_qf`) fixed it. Build `//...` after every change to a spec
+  another crate reaches, not only at the end.
