@@ -1,18 +1,15 @@
-//! The tree of a page's tokens, with html's nesting rules (README: "The tree").
+//! The HTML standard's tree construction (13.2.6) over html's tokens (README: "The tree
+//! builder"). Every method equals the spec function `specs.t_NAME` of `specs/Build.antt`, which
+//! is the builder written as a state machine: insertion mode × stack of open elements × list of
+//! active formatting elements × token → the next state.
 
 use crate::*;
 use crate::names::*;
+use crate::words::*;
+use crate::tree::{without, insert_at};
+use crate::edit::{index_of, lower};
+use crate::attrs::{is_ws, find_attr, starts};
 use html::Token;
-
-/// The builder: the document so far and its open elements, innermost last.
-#[derive(Drop)]
-pub struct Builder {
-    pub dom: Dom,
-    pub stack: Vec<usize>,
-    /// A link (`a`) a block's end closed before its end tag: it is opened again (a copy) where
-    /// the next text or inline element goes, as html's builder carries the link on.
-    pub link: Option<usize>,
-}
 
 impl Dom {
     /// The tag of node n if it is an element (empty otherwise).
@@ -74,6 +71,38 @@ impl Dom {
             None => false,
         }
     }
+
+    /// The child of p just before r, if r is a child of p and not its first (`specs.kid_before`).
+    fn kid_before(&self, p: usize, r: usize) -> Option<usize>
+        ensures { result ≡ specs.kid_before self.now p r }
+    {
+        let k = self.shape.kids_of(p);
+        let i = index_of(r, k);
+        if 0 < i && i < k.len() { Some(k[i - 1]) } else { None }
+    }
+
+    /// Adds text before r among p's children: to the child before r if that is text, else as a
+    /// new text node there (`specs.text_before_s`).
+    fn text_before(&mut self, p: usize, r: usize, x: &[u8])
+        ensures { self.new ≡ specs.text_before_s self.old p r x.now }
+    {
+        match self.kid_before(p, r) {
+            Some(s) => match self.text_plus(s, x) {
+                Some(b) => {
+                    self.replace(s, Data::DText(b));
+                    return;
+                }
+                None => {}
+            },
+            None => {}
+        }
+        match self.add_node(Data::DText(copy(x))) {
+            Some(t) => {
+                self.insert_before(p, t, Some(r));
+            }
+            None => {}
+        }
+    }
 }
 
 impl Dom {
@@ -96,30 +125,719 @@ impl Dom {
         }
         self.ended[n] = e;
     }
+
+    /// (Wave 62) Node n's namespace: 0 HTML, 1 SVG, 2 MathML (`specs.ns_at`; 0 for nodes with no
+    /// entry, which are those scripts made and those that are not elements).
+    pub fn ns_at(&self, n: usize) -> u8
+        ensures { result ≡ specs.ns_at self.now.ns n }
+    {
+        if n < self.ns.len() { self.ns[n] } else { 0 }
+    }
+
+    /// Records node n's namespace (`specs.set_ns_s`).
+    pub fn set_ns(&mut self, n: usize, k: u8)
+        ensures { self.new ≡ specs.set_ns_s self.old n k }
+    {
+        if n >= self.nodes.len() {
+            return;
+        }
+        if self.ns.len() <= n {
+            self.ns.resize_with_copies(n + 1, 0);
+        }
+        self.ns[n] = k;
+    }
+}
+
+// ---- Bytes
+
+/// The number of white space bytes the text starts with (`specs.ws_len`).
+pub fn ws_len(x: &[u8]) -> usize
+    ensures { result ≡ specs.ws_len x.now }
+{
+    let mut n: usize = 0;
+    for &c in x {
+        if !is_ws(c) {
+            return n;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// The text without its NUL bytes (`specs.strip_nul`).
+pub fn strip_nul(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.strip_nul x.now }
+{
+    let mut out = Vec::new();
+    for &c in x {
+        if c != 0 {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The text with each NUL replaced by U+FFFD (`specs.nul_repl`).
+pub fn nul_repl(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.nul_repl x.now }
+{
+    let mut out = Vec::new();
+    for &c in x {
+        if c == 0 {
+            out.push(239);
+            out.push(191);
+            out.push(189);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The white space bytes of the text (`specs.only_ws`).
+pub fn only_ws(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.only_ws x.now }
+{
+    let mut out = Vec::new();
+    for &c in x {
+        if is_ws(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Whether some byte is not white space (`specs.shown`).
+pub fn shown(x: &[u8]) -> bool
+    ensures { result ≡ specs.shown x.now }
+{
+    for &b in x {
+        if !(b == 32 || b == 9 || b == 10 || b == 12 || b == 13) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The first k bytes, or all of them (`specs.prefix`).
+fn prefix(x: &[u8], k: usize) -> Vec<u8>
+    ensures { result ≡ specs.prefix x.now k }
+{
+    let mut out = Vec::new();
+    let m = if k < x.len() { k } else { x.len() };
+    out.extend_from_slice(&x[..m]);
+    out
+}
+
+/// The list without its entry at index k (`specs.remove_at`).
+fn remove_at(l: &[usize], k: usize) -> Vec<usize>
+    ensures { result ≡ specs.remove_at l.now k }
+{
+    let mut out = Vec::new();
+    let m = if k < l.len() { k } else { l.len() };
+    out.extend_from_slice(&l[..m]);
+    if m < l.len() {
+        out.extend_from_slice(&l[m + 1..]);
+    }
+    out
+}
+
+/// A name the scans compare with: `#h` any heading, `#c` a cell, `#s` a table section, `#d`
+/// dd or dt; any other name itself (`specs.t_nm`).
+fn nm(t: &[u8], n: &[u8]) -> bool
+    ensures { result ≡ specs.t_nm t.now n.now }
+{
+    if same(n, b"#h") {
+        return n_heading(t);
+    }
+    if same(n, b"#c") {
+        return n_cells(t);
+    }
+    if same(n, b"#s") {
+        return n_tsections(t);
+    }
+    if same(n, b"#d") {
+        return n_dddt(t);
+    }
+    same(t, n)
+}
+
+/// Attribute lists with the same attributes, in any order (`specs.attrs_same`).
+fn attrs_same(a: &[Attr], b: &[Attr]) -> bool
+    ensures { result ≡ specs.attrs_same a.now b.now }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    all_in(a, b)
+}
+
+/// The attributes of a whose names are not in h0 added after h0, in order (`specs.ma_add`).
+fn ma_add(h0: &[Attr], a: &[Attr]) -> Vec<Attr>
+    ensures { result ≡ specs.ma_add h0.now a.now }
+{
+    let mut have = copy_attrs(h0);
+    for x in a {
+        match find_attr(x.name.as_slice(), have.as_slice()) {
+            Some(_) => {}
+            None => have.push(Attr { name: copy(x.name.as_slice()), value: copy(x.value.as_slice()) }),
+        }
+    }
+    have
+}
+
+/// Whether the value is v (`specs.opt_same`; false for none).
+fn opt_same(o: Option<Vec<u8>>, v: &[u8]) -> bool
+    ensures { result ≡ specs.opt_same o v.now }
+{
+    match o {
+        Some(w) => same(w.as_slice(), v),
+        None => false,
+    }
+}
+
+/// Every attribute of a is in b with its value (`specs.all_in_a`).
+fn all_in(a: &[Attr], b: &[Attr]) -> bool
+    ensures { result ≡ specs.all_in_a a.now b.now }
+{
+    for x in a {
+        if !opt_same(find_attr(x.name.as_slice(), b), x.value.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A start tag's `type` attribute is `hidden` (ASCII case-insensitive) (`specs.t_hidden`).
+fn hidden(a: &[Attr]) -> bool
+    ensures { result ≡ specs.t_hidden a.now }
+{
+    match find_attr(b"type", a) {
+        Some(v) => same(lower(v.as_slice()).as_slice(), b"hidden"),
+        None => false,
+    }
+}
+
+/// A `font` start tag with `color`, `face` or `size` (`specs.font_attr`).
+fn font_attr(a: &[Attr]) -> bool
+    ensures { result ≡ specs.font_attr a.now }
+{
+    for x in a {
+        if n_font_attr(x.name.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// An attribute's name as the namespace k gives it (`specs.fix_name`).
+fn fix_name(n: &[u8], k: u8) -> Vec<u8>
+    ensures { result ≡ specs.fix_name n.now k }
+{
+    if k == 1 {
+        return fix_svg_attr(n);
+    }
+    if k == 2 && same(n, b"definitionurl") {
+        return copy(b"definitionURL");
+    }
+    copy(n)
+}
+
+/// The attributes with their names as the namespace k gives them (`specs.fix_attrs`).
+fn fix_attrs(a: &[Attr], k: u8) -> Vec<Attr>
+    ensures { result ≡ specs.fix_attrs a.now k }
+{
+    let mut out = Vec::new();
+    for x in a {
+        out.push(Attr { name: fix_name(x.name.as_slice(), k), value: copy(x.value.as_slice()) });
+    }
+    out
+}
+
+/// The text of a comment html's tokenizer gives for `<![CDATA[x]]>` (`[CDATA[x]]`): x
+/// (`specs.cdata_text`).
+fn cdata_text(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.cdata_text x.now }
+{
+    let l = x.len();
+    if l < 7 {
+        return Vec::new();
+    }
+    let y: &[u8] = &x[7..];
+    if l >= 9 && x[l - 2] == 93 && x[l - 1] == 93 {
+        return prefix(y, l - 9);
+    }
+    prefix(y, l - 7)
+}
+
+// ---- The DOCTYPE: its name and identifiers, and the quirks flag (13.2.6.4.1)
+
+/// The state of the DOCTYPE reader (`specs.Dt`): `st` 0 before the name, 1 the name, 2 after
+/// it, 3 the keyword (`kw`), 4 before the public identifier, 5 in it (quote `q`), 6 after it,
+/// 7 in the system identifier, 8 after it, 9 bogus, 10 before the system identifier; whether
+/// each identifier was given; force-quirks.
+#[derive(Drop)]
+pub struct Dt {
+    pub st: usize,
+    pub name: Vec<u8>,
+    pub kw: Vec<u8>,
+    pub has_pub: bool,
+    pub pubid: Vec<u8>,
+    pub has_sys: bool,
+    pub sysid: Vec<u8>,
+    pub q: u8,
+    pub force: bool,
+}
+
+fn is_quote(c: u8) -> bool
+    ensures { result ≡ specs.is_quote c }
+{
+    c == 34 || c == 39
+}
+
+fn low1(c: u8) -> u8
+    ensures { result ≡ specs.low1 c }
+{
+    if 65 <= c && c <= 90 { c + 32 } else { c }
+}
+
+impl Dt {
+    fn new() -> Dt
+        ensures { result ≡ specs.dt_new }
+    {
+        Dt { st: 0, name: Vec::new(), kw: Vec::new(), has_pub: false, pubid: Vec::new(), has_sys: false, sysid: Vec::new(), q: 0, force: false }
+    }
+
+    /// After the keyword's sixth byte.
+    fn keyword(&mut self)
+        ensures { self.new ≡ specs.dt_keyword self.old }
+    {
+        if same(self.kw.as_slice(), b"public") {
+            self.st = 4;
+        } else if same(self.kw.as_slice(), b"system") {
+            self.st = 10;
+        } else {
+            self.force = true;
+            self.st = 9;
+        }
+    }
+
+    fn step(&mut self, c: u8)
+        ensures { self.new ≡ specs.dt_step self.old c }
+    {
+        let s = self.st;
+        if s == 0 {
+            if !is_ws(c) {
+                self.name.push(low1(c));
+                self.st = 1;
+            }
+        } else if s == 1 {
+            if is_ws(c) {
+                self.st = 2;
+            } else {
+                self.name.push(low1(c));
+            }
+        } else if s == 2 {
+            if !is_ws(c) {
+                self.kw.push(low1(c));
+                self.st = 3;
+            }
+        } else if s == 3 {
+            self.kw.push(low1(c));
+            if self.kw.len() >= 6 {
+                self.keyword();
+            }
+        } else if s == 4 || s == 10 {
+            if is_quote(c) {
+                self.q = c;
+                if s == 4 {
+                    self.has_pub = true;
+                    self.st = 5;
+                } else {
+                    self.has_sys = true;
+                    self.st = 7;
+                }
+            } else if !is_ws(c) {
+                self.force = true;
+                self.st = 9;
+            }
+        } else if s == 5 {
+            if c == self.q {
+                self.st = 6;
+            } else {
+                self.pubid.push(c);
+            }
+        } else if s == 6 {
+            if is_quote(c) {
+                self.q = c;
+                self.has_sys = true;
+                self.st = 7;
+            } else if !is_ws(c) {
+                self.force = true;
+                self.st = 9;
+            }
+        } else if s == 7 {
+            if c == self.q {
+                self.st = 8;
+            } else {
+                self.sysid.push(c);
+            }
+        } else if s == 8 {
+            if !is_ws(c) {
+                self.st = 9;
+            }
+        }
+    }
+}
+
+/// The quirks flag a DOCTYPE token's content gives ("DOCTYPE html ..."): 0 no-quirks, 1 quirks,
+/// 2 limited-quirks (`specs.quirks_of`).
+pub fn quirks_of(x: &[u8]) -> u8
+    ensures { result ≡ specs.quirks_of x.now }
+{
+    let body: &[u8] = if x.len() >= 7 { &x[7..] } else { b"" };
+    let d = dt_read(body);
+    dt_quirks(&d)
+}
+
+/// The DOCTYPE reader run over the bytes after "DOCTYPE" (`specs.dt_read`).
+fn dt_read(body: &[u8]) -> Dt
+    ensures { result ≡ specs.dt_read body.now }
+{
+    let mut d = Dt::new();
+    for &c in body {
+        d.step(c);
+    }
+    d
+}
+
+/// The quirks flag of a DOCTYPE read to its end (`specs.dt_quirks`).
+fn dt_quirks(d: &Dt) -> u8
+    ensures { result ≡ specs.dt_quirks d.now }
+{
+    if dt_force(d) || !same(d.name.as_slice(), b"html") {
+        return 1;
+    }
+    let p = lower(d.pubid.as_slice());
+    let s = lower(d.sysid.as_slice());
+    dq2(d, p.as_slice(), s.as_slice())
+}
+
+/// A DOCTYPE read to its end in a state that forces quirks, or with the flag set
+/// (`specs.dt_force`).
+fn dt_force(d: &Dt) -> bool
+    ensures { result ≡ specs.dt_force d.now }
+{
+    d.force || d.st == 0 || d.st == 3 || d.st == 4 || d.st == 5 || d.st == 7 || d.st == 10
+}
+
+/// A public identifier (in lower case) that gives quirks (`specs.pub_quirky`).
+fn pub_quirky(p: &[u8]) -> bool
+    ensures { result ≡ specs.pub_quirky p.now }
+{
+    same(p, b"-//w3o//dtd w3 html strict 3.0//en//") || same(p, b"-/w3c/dtd html 4.0 transitional/en")
+        || same(p, b"html") || quirky_prefix(p)
+}
+
+/// HTML 4.01 frameset or transitional (`specs.h401`).
+fn h401(p: &[u8]) -> bool
+    ensures { result ≡ specs.h401 p.now }
+{
+    starts(b"-//w3c//dtd html 4.01 frameset//", p) || starts(b"-//w3c//dtd html 4.01 transitional//", p)
+}
+
+/// XHTML 1.0 frameset or transitional (`specs.xhtml_lq`).
+fn xhtml_lq(p: &[u8]) -> bool
+    ensures { result ≡ specs.xhtml_lq p.now }
+{
+    starts(b"-//w3c//dtd xhtml 1.0 frameset//", p) || starts(b"-//w3c//dtd xhtml 1.0 transitional//", p)
+}
+
+fn dq2(d: &Dt, p: &[u8], s: &[u8]) -> u8
+    ensures { result ≡ specs.dq2 d.now p.now s.now }
+{
+    if d.has_pub && pub_quirky(p) {
+        return 1;
+    }
+    if d.has_sys && same(s, b"http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd") {
+        return 1;
+    }
+    dq3(d, p, h401(p))
+}
+
+fn dq3(d: &Dt, p: &[u8], h: bool) -> u8
+    ensures { result ≡ specs.dq3 d.now p.now h }
+{
+    if !d.has_pub {
+        return 0;
+    }
+    if h {
+        return if d.has_sys { 2 } else { 1 };
+    }
+    if xhtml_lq(p) {
+        return 2;
+    }
+    0
+}
+
+/// The builder's state (`specs.Builder`): the document so far; the stack of open elements
+/// (innermost last); the list of active formatting elements (0 is a marker); the insertion mode
+/// (README: the numbers), the original insertion mode and the stack of template insertion
+/// modes; the head and form element pointers (0: none); frameset-ok; whether foster parenting
+/// is on; whether a line feed that starts the next text is dropped; a fragment's context element
+/// (0: none).
+#[derive(Drop)]
+pub struct Builder {
+    pub dom: Dom,
+    pub stack: Vec<usize>,
+    pub afe: Vec<usize>,
+    pub mode: usize,
+    pub orig: usize,
+    pub tmodes: Vec<usize>,
+    pub head: usize,
+    pub form: usize,
+    pub fs_ok: bool,
+    pub foster: bool,
+    pub skip_lf: bool,
+    pub ctx: usize,
 }
 
 impl Builder {
     pub fn new(max_nodes: usize, max_bytes: usize) -> Builder
-        ensures { result ≡ specs.b_new max_nodes max_bytes }
+        ensures { result ≡ specs.t_new max_nodes max_bytes }
     {
-        Builder { dom: Dom::new(max_nodes, max_bytes), stack: Vec::new(), link: None }
+        Builder {
+            dom: Dom::new(max_nodes, max_bytes),
+            stack: Vec::new(),
+            afe: Vec::new(),
+            mode: 0,
+            orig: 0,
+            tmodes: Vec::new(),
+            head: 0,
+            form: 0,
+            fs_ok: true,
+            foster: false,
+            skip_lf: false,
+            ctx: 0,
+        }
     }
 
-    fn parent(&self) -> usize
-        ensures { result ≡ specs.b_parent self.now }
+    // ---- Reading the state
+
+    /// The current node (the document if nothing is open).
+    fn cur(&self) -> usize
+        ensures { result ≡ specs.t_cur self.now }
     {
         if self.stack.len() == 0 { 0 } else { self.stack[self.stack.len() - 1] }
     }
 
-    fn top_is(&self, n: &[u8]) -> bool
-        ensures { result ≡ specs.b_top_is self.now n.now }
+    /// Entry k of the stack (the document past its end).
+    fn at(&self, k: usize) -> usize
+        ensures { result ≡ specs.t_at self.now k }
     {
-        if self.stack.len() == 0 { false } else { same(self.dom.tag(self.stack[self.stack.len() - 1]), n) }
+        if k < self.stack.len() { self.stack[k] } else { 0 }
     }
 
-    /// The innermost open element closed.
+    /// The bottom of the stack: the `html` element.
+    fn root(&self) -> usize
+        ensures { result ≡ specs.t_root self.now }
+    {
+        self.at(0)
+    }
+
+    /// The adjusted current node: the context element when only the root is open in a
+    /// fragment.
+    fn adjusted(&self) -> usize
+        ensures { result ≡ specs.t_adjusted self.now }
+    {
+        if self.ctx != 0 && self.stack.len() == 1 { self.ctx } else { self.cur() }
+    }
+
+    /// Element e is the HTML element n.
+    fn is_h(&self, e: usize, n: &[u8]) -> bool
+        ensures { result ≡ specs.t_is_h self.now e n.now }
+    {
+        self.dom.ns_at(e) == 0 && same(self.dom.tag(e), n)
+    }
+
+    /// Element e is in the standard's "special" category.
+    fn special(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_special self.now e }
+    {
+        let k = self.dom.ns_at(e);
+        if k == 0 {
+            n_special(self.dom.tag(e))
+        } else if k == 2 {
+            n_math_special(self.dom.tag(e))
+        } else {
+            n_svg_special(self.dom.tag(e))
+        }
+    }
+
+    /// e is a MathML text integration point.
+    fn math_ip(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_math_ip self.now e }
+    {
+        self.dom.ns_at(e) == 2 && n_math_ip(self.dom.tag(e))
+    }
+
+    /// An `annotation-xml` whose `encoding` is text/html or application/xhtml+xml.
+    fn enc_ok(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_enc_ok self.now e }
+    {
+        match self.dom.get_attribute(e, b"encoding") {
+            Some(v) => {
+                let l = lower(v.as_slice());
+                same(l.as_slice(), b"text/html") || same(l.as_slice(), b"application/xhtml+xml")
+            }
+            None => false,
+        }
+    }
+
+    /// e is an HTML integration point.
+    fn html_ip(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_html_ip self.now e }
+    {
+        let k = self.dom.ns_at(e);
+        if k == 2 {
+            return same(self.dom.tag(e), b"annotation-xml") && self.enc_ok(e);
+        }
+        k == 1 && n_svg_special(self.dom.tag(e))
+    }
+
+    /// e bounds "in scope" (the default scope's elements).
+    fn bound(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_bound self.now e }
+    {
+        let k = self.dom.ns_at(e);
+        if k == 0 {
+            n_scope(self.dom.tag(e))
+        } else if k == 2 {
+            n_math_special(self.dom.tag(e))
+        } else {
+            n_svg_special(self.dom.tag(e))
+        }
+    }
+
+    /// Whether a scan of kind `kind` (README: the kinds) stops at e with a find.
+    fn found(&self, kind: usize, e: usize, n: &[u8], x: usize) -> bool
+        ensures { result ≡ specs.t_found self.now kind e n.now x }
+    {
+        let h = self.dom.ns_at(e) == 0;
+        let t = self.dom.tag(e);
+        if kind <= 4 || kind == 10 || kind == 12 {
+            return h && nm(t, n);
+        }
+        if kind == 5 {
+            return !(h && n_implied(t) && !same(t, n));
+        }
+        if kind == 6 {
+            return !(h && n_implied_all(t));
+        }
+        if kind == 7 {
+            return h && n_ctx_table(t);
+        }
+        if kind == 8 {
+            return h && n_ctx_tbody(t);
+        }
+        if kind == 9 {
+            return h && n_ctx_row(t);
+        }
+        if kind == 11 {
+            return h || self.math_ip(e) || self.html_ip(e);
+        }
+        if kind == 13 {
+            return h && same(t, n);
+        }
+        if kind == 14 {
+            return h || same(lower(t).as_slice(), n);
+        }
+        e == x
+    }
+
+    /// Whether a scan of kind `kind` stops at e without a find.
+    fn stops(&self, kind: usize, e: usize) -> bool
+        ensures { result ≡ specs.t_stops self.now kind e }
+    {
+        if kind <= 2 || kind == 15 {
+            return self.bound(e) || (kind == 1 && (self.is_h(e, b"ol") || self.is_h(e, b"ul")))
+                || (kind == 2 && self.is_h(e, b"button"));
+        }
+        if kind == 3 {
+            return self.dom.ns_at(e) == 0 && n_ctx_table(self.dom.tag(e));
+        }
+        if kind == 4 {
+            return !(self.is_h(e, b"optgroup") || self.is_h(e, b"option"));
+        }
+        if kind == 12 {
+            return self.special(e) && !(self.dom.ns_at(e) == 0 && n_li_skip(self.dom.tag(e)));
+        }
+        if kind == 13 {
+            return self.special(e);
+        }
+        false
+    }
+
+    /// The stack read from the top: the index of the first element of a find, or None at a stop
+    /// or the bottom (`specs.t_scan_go`).
+    fn scan(&self, kind: usize, n: &[u8], x: usize) -> Option<usize>
+        ensures { result ≡ specs.t_scan_go self.now kind n.now x (length self.now.stack) }
+    {
+        let mut k = self.stack.len();
+        while k > 0 {
+            k -= 1;
+            let e = self.at(k);
+            if self.found(kind, e, n, x) {
+                return Some(k);
+            }
+            if self.stops(kind, e) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// An HTML element n (or of the class `#h`, `#c`, `#s`, `#d`) is in the scope of `kind`:
+    /// 0 default, 1 list item, 2 button, 3 table, 4 select.
+    fn in_scope(&self, n: &[u8], kind: usize) -> bool
+        ensures { result ≡ specs.t_in_scope self.now n.now kind }
+    {
+        match self.scan(kind, n, 0) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// Element x is in (default) scope.
+    fn el_in_scope(&self, x: usize) -> bool
+        ensures { result ≡ specs.t_el_in_scope self.now x }
+    {
+        match self.scan(15, b"", x) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    /// A `template` is open.
+    fn has_template(&self) -> bool
+        ensures { result ≡ specs.t_has_template self.now }
+    {
+        match self.scan(10, b"template", 0) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    // ---- The stack
+
+    fn push(&mut self, e: usize)
+        ensures { self.new ≡ specs.t_push self.old e }
+    {
+        self.stack.push(e);
+    }
+
     fn pop(&mut self)
-        ensures { self.new ≡ specs.b_pop self.old }
+        ensures { self.new ≡ specs.t_pop self.old }
     {
         let l = self.stack.len();
         if l == 0 {
@@ -128,83 +846,145 @@ impl Builder {
         self.stack.truncate(l - 1);
     }
 
-    /// Element t closed at a block's end (`specs.strip_one`).
-    fn strip_one(&mut self, n: &[u8], t: usize)
-        ensures { self.new ≡ specs.strip_one self.old n.now t }
+    /// The stack cut to its first k entries.
+    fn cut(&mut self, k: usize)
+        ensures { self.new ≡ specs.t_cut self.old k }
     {
-        if same(self.dom.tag(t), n) {
-            self.dom.set_ended(t, true);
-        } else if same(self.dom.tag(t), b"a") {
-            self.link = Some(t);
-        }
+        self.stack.truncate(k);
     }
 
-    /// At a block's end the open elements that end with it close, innermost first.
-    /// (A link stays open at a start tag, as html's builder carries it on into the new block; at
-    /// an end tag it closes and is opened again later. An element of the name `n` of the end tag
-    /// being read is closed by that end tag.) (`specs.b_strip`)
-    fn strip(&mut self, n: &[u8], at_start: bool)
-        ensures { self.new ≡ specs.b_strip self.old n.now at_start (length self.old.stack) }
+    /// Pops until an HTML element n (or of n's class) has been popped, if one is open.
+    fn pop_until(&mut self, n: &[u8])
+        ensures { self.new ≡ specs.t_pop_until self.old n.now }
     {
-        let mut f = self.stack.len();
-        while f > 0 {
-            let t = self.parent();
-            if self.stack.len() == 0 || keep(self.dom.tag(t)) || (at_start && same(self.dom.tag(t), b"a")) {
-                return;
-            }
-            self.strip_one(n, t);
-            self.pop();
-            f -= 1;
-        }
-    }
-
-    /// Whether an `a` is open with no element that a block's end leaves open inside it
-    /// (`specs.link_on_top`).
-    fn link_on_top(&self) -> bool
-        ensures { result ≡ specs.link_on_top self.now }
-    {
-        let mut k = self.stack.len();
-        while k > 0 {
-            k -= 1;
-            let t = self.dom.tag(self.stack[k]);
-            if same(t, b"a") {
-                return true;
-            }
-            if keep(t) {
-                return false;
-            }
-        }
-        false
-    }
-
-    /// Node e opened, if there is one (`specs.push_opt`).
-    fn push_opt(&mut self, e: Option<usize>)
-        ensures { self.new ≡ specs.push_opt (self.old, e) }
-    {
-        match e {
-            Some(e) => self.stack.push(e),
+        match self.scan(10, n, 0) {
+            Some(k) => self.cut(k),
             None => {}
         }
     }
 
-    /// Opens the link a block's end closed again, if any (`specs.b_relink`).
-    fn relink(&mut self)
-        ensures { self.new ≡ specs.b_relink self.old }
+    /// Generate implied end tags, except for n.
+    fn gen_implied(&mut self, n: &[u8])
+        ensures { self.new ≡ specs.t_gen_implied self.old n.now }
     {
-        match self.link {
-            Some(l) => {
-                self.link = None;
-                let a = self.attrs_of(l);
-                if self.stack.len() < DEPTH {
-                    let e = self.element(b"a", a.as_slice());
-                    self.push_opt(e);
+        match self.scan(5, n, 0) {
+            Some(k) => self.cut(k.saturating_add(1)),
+            None => {}
+        }
+    }
+
+    /// Generate all implied end tags thoroughly.
+    fn gen_all(&mut self)
+        ensures { self.new ≡ specs.t_gen_all self.old }
+    {
+        match self.scan(6, b"", 0) {
+            Some(k) => self.cut(k.saturating_add(1)),
+            None => {}
+        }
+    }
+
+    /// Pops until the current node is of the context of `kind` (7 table, 8 table body, 9 row),
+    /// or the html element (11).
+    fn clear_to(&mut self, kind: usize)
+        ensures { self.new ≡ specs.t_clear_to self.old kind }
+    {
+        match self.scan(kind, b"", 0) {
+            Some(k) => self.cut(k.saturating_add(1)),
+            None => {}
+        }
+    }
+
+    /// Close a p element.
+    fn close_p(&mut self)
+        ensures { self.new ≡ specs.t_close_p self.old }
+    {
+        self.gen_implied(b"p");
+        self.pop_until(b"p");
+    }
+
+    /// Close a p element if one is in button scope.
+    fn close_p_if(&mut self)
+        ensures { self.new ≡ specs.t_close_p_if self.old }
+    {
+        if self.in_scope(b"p", 2) {
+            self.close_p();
+        }
+    }
+
+    // ---- Where nodes go
+
+    /// The appropriate place for inserting a node, with target t: (parent, the child it goes
+    /// before or None for the end), foster parenting when it is on and t is a table element.
+    fn place(&self, t: usize) -> (usize, Option<usize>)
+        ensures { result ≡ specs.t_place self.now t }
+    {
+        if self.foster && self.dom.ns_at(t) == 0 && n_table_ish(self.dom.tag(t)) {
+            return self.foster_place();
+        }
+        (t, None)
+    }
+
+    /// The foster parent's place: inside the last template if it is above the last table, else
+    /// before the last table in its parent, else at the end of the element above it.
+    fn foster_place(&self) -> (usize, Option<usize>)
+        ensures { result ≡ specs.t_foster_place self.now }
+    {
+        let lt = self.scan(10, b"template", 0);
+        let lb = self.scan(10, b"table", 0);
+        match lt {
+            Some(i) => match lb {
+                Some(j) => {
+                    if i > j {
+                        return (self.at(i), None);
+                    }
+                }
+                None => return (self.at(i), None),
+            },
+            None => {}
+        }
+        match lb {
+            Some(j) => self.before_table(j),
+            None => (self.root(), None),
+        }
+    }
+
+    fn before_table(&self, j: usize) -> (usize, Option<usize>)
+        ensures { result ≡ specs.t_before_table self.now j }
+    {
+        let tb = self.at(j);
+        match self.dom.parent(tb) {
+            Some(p) => (p, Some(tb)),
+            None => {
+                if j > 0 {
+                    (self.at(j - 1), None)
+                } else {
+                    (self.root(), None)
                 }
             }
-            None => {}
         }
     }
 
-    /// A copy of node l's attributes (`specs.attrs_of`).
+    /// A new element (not yet in the tree) in namespace k; 0 if a budget ran out.
+    fn make(&mut self, n: &[u8], a: &[Attr], k: u8) -> usize
+        ensures { (self.new, result) ≡ specs.t_make self.old n.now a.now k }
+    {
+        match self.dom.add_node(Data::DEl(copy(n), copy_attrs(a))) {
+            Some(e) => {
+                self.dom.set_ns(e, k);
+                e
+            }
+            None => 0,
+        }
+    }
+
+    /// Node c put under p before r (at the end for None).
+    fn put(&mut self, p: usize, r: Option<usize>, c: usize)
+        ensures { self.new ≡ specs.t_put self.old p r c }
+    {
+        self.dom.insert_before(p, c, r);
+    }
+
+    /// A copy of node l's attributes.
     fn attrs_of(&self, l: usize) -> Vec<Attr>
         ensures { result ≡ specs.attrs_of (specs.data_at self.now.dom.nodes l) }
     {
@@ -218,224 +998,2315 @@ impl Builder {
         }
     }
 
-    /// A new element with this tag and these attributes at the end of the current parent's
-    /// children; its node, or None if a budget ran out (`specs.b_element`).
-    fn element(&mut self, n: &[u8], a: &[Attr]) -> Option<usize>
-        ensures { (self.new, result) ≡ specs.b_element self.old n.now a.now }
+    /// Insert an element (namespace k) at the appropriate place and push it; its node, 0 if a
+    /// budget ran out.
+    fn insert_el(&mut self, n: &[u8], a: &[Attr], k: u8) -> usize
+        ensures { (self.new, result) ≡ specs.t_insert_el self.old n.now a.now k }
     {
-        let parent = self.parent();
-        let e = match self.dom.add_node(Data::DEl(copy(n), copy_attrs(a))) {
-            Some(e) => e,
-            None => return None,
-        };
-        self.dom.attach(parent, usize::MAX, e);
-        self.dom.set_ended(e, false);
-        Some(e)
-    }
-
-    /// `specs.st_b1`.
-    fn start_a(&mut self, n: &[u8])
-        ensures { self.new ≡ specs.st_b1 self.old n.now }
-    {
-        if same(n, b"a") {
-            // A new link closes an open one (not one outside a block element, `template` or
-            // `noscript` that is open).
-            self.link = None;
-            if self.link_on_top() {
-                self.end(b"a");
-            }
+        let (p, r) = self.place(self.cur());
+        let e = self.make(n, a, k);
+        if e != 0 {
+            self.put(p, r, e);
+            self.push(e);
         }
+        e
     }
 
-    /// `specs.st_b2`.
-    fn start_block(&mut self, n: &[u8], a: &[Attr])
-        ensures { self.new ≡ specs.st_b2 self.old n.now a.now }
+    /// Insert an HTML element and push it.
+    fn insert(&mut self, n: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.t_insert self.old n.now a.now }
     {
-        if ends(n, a) {
-            self.strip(b"", true);
-        } else {
-            self.relink();
-        }
+        self.insert_el(n, a, 0);
     }
 
-    /// `specs.st_b3`.
-    fn start_auto(&mut self, n: &[u8])
-        ensures { self.new ≡ specs.st_b3 self.old n.now }
+    /// Insert an HTML element and pop it at once.
+    fn insert_void(&mut self, n: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.t_insert_void self.old n.now a.now }
     {
-        if autoclose(n) && self.top_is(n) {
+        let e = self.insert_el(n, a, 0);
+        if e != 0 {
             self.pop();
         }
     }
 
-    /// A start tag (`specs.b_start`).
-    pub fn start(&mut self, n: &[u8], a: &[Attr])
-        ensures { self.new ≡ specs.b_start self.old n.now a.now }
+    /// Insert a foreign element (namespace k, names adjusted), popped at once if self-closing.
+    fn insert_foreign(&mut self, n: &[u8], a: &[Attr], k: u8, sc: bool)
+        ensures { self.new ≡ specs.t_insert_foreign self.old n.now a.now k sc }
     {
-        self.start_a(n);
-        self.start_block(n, a);
-        self.start_auto(n);
-        match self.element(n, a) {
-            Some(e) => {
-                if !void(n) && self.stack.len() < DEPTH {
-                    self.stack.push(e);
-                }
+        let t = if k == 1 { fix_svg_tag(n) } else { copy(n) };
+        let fa = fix_attrs(a, k);
+        let e = self.insert_el(t.as_slice(), fa.as_slice(), k);
+        if sc && e != 0 {
+            self.pop();
+        }
+    }
+
+    /// Text at a place (not under the document; nothing for no text).
+    fn text_in(&mut self, p: usize, r: Option<usize>, x: &[u8])
+        ensures { self.new ≡ specs.t_text_in self.old p r x.now }
+    {
+        if x.len() == 0 || p == 0 {
+            return;
+        }
+        match r {
+            None => {
+                self.dom.append_text(p, x);
+            }
+            Some(q) => self.dom.text_before(p, q, x),
+        }
+    }
+
+    /// Insert text at the appropriate place.
+    fn text(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_text self.old x.now }
+    {
+        let (p, r) = self.place(self.cur());
+        self.text_in(p, r, x);
+    }
+
+    /// A comment at a place.
+    fn comment_in(&mut self, p: usize, r: Option<usize>, x: &[u8])
+        ensures { self.new ≡ specs.t_comment_in self.old p r x.now }
+    {
+        match self.dom.add_node(Data::DComment(copy(x))) {
+            Some(c) => {
+                self.dom.insert_before(p, c, r);
             }
             None => {}
         }
     }
 
-    /// The index in the open elements of the innermost one named n (`specs.end_find`).
-    fn find_open(&self, n: &[u8]) -> Option<usize>
-        ensures { result ≡ specs.end_find self.now.dom.nodes self.now.stack n.now (length self.now.stack) }
+    /// Insert a comment at the appropriate place.
+    fn comment(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_comment self.old x.now }
     {
-        let mut k = self.stack.len();
+        let (p, r) = self.place(self.cur());
+        self.comment_in(p, r, x);
+    }
+
+    /// The attributes of a not on element e added to it (an `html` or `body` start tag again).
+    fn merge_attrs(&mut self, e: usize, a: &[Attr])
+        ensures { self.new ≡ specs.t_merge_attrs self.old e a.now }
+    {
+        if e == 0 || e >= self.dom.nodes.len() {
+            return;
+        }
+        let h0 = self.attrs_of(e);
+        let have = ma_add(h0.as_slice(), a);
+        if have.len() != h0.len() {
+            let t = copy(self.dom.tag(e));
+            self.dom.replace(e, Data::DEl(t, have));
+        }
+    }
+
+    // ---- The list of active formatting elements
+
+    /// The index of the last entry after the last marker that is an element named n.
+    fn afe_find(&self, n: &[u8]) -> Option<usize>
+        ensures { result ≡ specs.t_afe_go self.now n.now (length self.now.afe) }
+    {
+        let mut k = self.afe.len();
         while k > 0 {
             k -= 1;
-            if same(self.dom.tag(self.stack[k]), n) {
+            let e = self.afe_at(k);
+            if e == 0 {
+                return None;
+            }
+            if same(self.dom.tag(e), n) {
                 return Some(k);
             }
         }
         None
     }
 
-    /// `specs.end_b1`.
-    fn end_a(&mut self, n: &[u8])
-        ensures { self.new ≡ specs.end_b1 self.old n.now }
+    fn afe_at(&self, k: usize) -> usize
+        ensures { result ≡ specs.t_afe_at self.now k }
     {
-        if same(n, b"a") {
-            // The page ends the link a block's end closed: its end tag is kept.
-            match self.link {
-                Some(l) => self.dom.set_ended(l, true),
-                None => {}
+        if k < self.afe.len() { self.afe[k] } else { 0 }
+    }
+
+    /// Elements a and b: same tag, namespace and attributes.
+    fn same_el(&self, a: usize, b: usize) -> bool
+        ensures { result ≡ specs.t_same_el self.now a b }
+    {
+        if self.dom.ns_at(a) != self.dom.ns_at(b) || !same(self.dom.tag(a), self.dom.tag(b)) {
+            return false;
+        }
+        let xa = self.attrs_of(a);
+        let xb = self.attrs_of(b);
+        attrs_same(xa.as_slice(), xb.as_slice())
+    }
+
+    /// The Noah's Ark clause: the earliest of three entries after the last marker like e, if
+    /// there are three.
+    fn noah(&self, e: usize) -> Option<usize>
+        ensures { result ≡ specs.t_noah self.now e }
+    {
+        let mut k = self.afe.len();
+        let mut c: usize = 0;
+        let mut first: usize = 0;
+        while k > 0 {
+            k -= 1;
+            let x = self.afe_at(k);
+            if x == 0 {
+                return noah_fin(c, first);
             }
-            self.link = None;
+            if self.same_el(x, e) {
+                if c < 3 {
+                    c += 1;
+                }
+                first = k;
+            }
         }
+        noah_fin(c, first)
     }
 
-    /// `specs.end_b2`.
-    fn end_block(&mut self, n: &[u8])
-        ensures { self.new ≡ specs.end_b2 self.old n.now }
+    /// Push element e onto the list (after the Noah's Ark clause).
+    fn afe_push(&mut self, e: usize)
+        ensures { self.new ≡ specs.t_afe_push self.old e }
     {
-        if ends_end(n) {
-            self.strip(n, false);
+        match self.noah(e) {
+            Some(k) => {
+                self.afe = remove_at(self.afe.as_slice(), k);
+            }
+            None => {}
         }
+        self.afe.push(e);
     }
 
-    /// Formatting element x opened again (a copy) (`specs.reopen_one`).
-    fn reopen_one(&mut self, x: usize)
-        ensures { self.new ≡ specs.reopen_one self.old x }
+    fn afe_marker(&mut self)
+        ensures { self.new ≡ specs.t_afe_marker self.old }
     {
-        if !formatting(self.dom.tag(x)) {
-            return;
+        self.afe.push(0);
+    }
+
+    /// Clear the list up to the last marker.
+    fn clear_afe(&mut self)
+        ensures { self.new ≡ specs.t_clear_afe self.old }
+    {
+        let mut k = self.afe.len();
+        while k > 0 {
+            k -= 1;
+            if self.afe_at(k) == 0 {
+                self.afe.truncate(k);
+                return;
+            }
         }
+        self.afe.truncate(0);
+    }
+
+    /// Element e is on the stack.
+    fn on_stack(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_on_stack self.now e }
+    {
+        index_of(e, self.stack.as_slice()) < self.stack.len()
+    }
+
+    /// Element e is in the list.
+    fn in_afe(&self, e: usize) -> bool
+        ensures { result ≡ specs.t_in_afe self.now e }
+    {
+        index_of(e, self.afe.as_slice()) < self.afe.len()
+    }
+
+    /// Where reconstruction starts: back from entry i to the entry after the last marker or
+    /// open element.
+    fn rewind(&self, i0: usize) -> usize
+        ensures { result ≡ specs.t_rewind self.now i0 i0 }
+    {
+        let mut i = i0;
+        let mut f = i0;
+        while f > 0 {
+            f -= 1;
+            if i == 0 {
+                return 0;
+            }
+            let x = self.afe_at(i - 1);
+            if x == 0 || self.on_stack(x) {
+                return i;
+            }
+            i -= 1;
+        }
+        i
+    }
+
+    /// Entry i opened again: a new element like it inserted, replacing it in the list.
+    fn reopen(&mut self, i: usize)
+        ensures { self.new ≡ specs.t_reopen self.old i }
+    {
+        let x = self.afe_at(i);
         let t = copy(self.dom.tag(x));
         let a = self.attrs_of(x);
-        let e = self.element(t.as_slice(), a.as_slice());
-        self.push_opt(e);
+        let k = self.dom.ns_at(x);
+        let e = self.insert_el(t.as_slice(), a.as_slice(), k);
+        if e != 0 && i < self.afe.len() {
+            self.afe[i] = e;
+        }
     }
 
-    /// `specs.end_b3`.
-    fn end_close(&mut self, n: &[u8])
-        ensures { self.new ≡ specs.end_b3 self.old n.now }
+    /// Reconstruct the active formatting elements.
+    fn reconstruct(&mut self)
+        ensures { self.new ≡ specs.t_reconstruct self.old }
     {
-        let k = match self.find_open(n) {
-            Some(k) => k,
-            None => return,
-        };
-        let mut again = Vec::new();
+        let l = self.afe.len();
+        if l == 0 {
+            return;
+        }
+        let last = self.afe_at(l - 1);
+        if last == 0 || self.on_stack(last) {
+            return;
+        }
+        let i0 = self.rewind(l - 1);
+        self.rc_loop(i0, l);
+    }
+
+    /// Entries from i0 on opened again, at most f0 of them.
+    fn rc_loop(&mut self, i0: usize, f0: usize)
+        ensures { self.new ≡ specs.t_rc_go self.old i0 f0 }
+    {
+        let mut i = i0;
+        let mut f = f0;
+        while f > 0 {
+            f -= 1;
+            if i >= self.afe.len() {
+                return;
+            }
+            self.reopen(i);
+            i += 1;
+        }
+    }
+
+    // ---- The adoption agency algorithm (13.2.6.4.7)
+
+    /// The first special element above index i of the stack.
+    fn special_above(&self, i: usize) -> Option<usize>
+        ensures { result ≡ specs.t_special_above self.now i }
+    {
+        if i >= self.stack.len() {
+            return None;
+        }
+        self.special_go(i + 1, self.stack.len() - (i + 1))
+    }
+
+    /// The stack read up from index j0, at most f0 entries: the first special element.
+    fn special_go(&self, j0: usize, f0: usize) -> Option<usize>
+        ensures { result ≡ specs.t_special_go self.now j0 f0 }
+    {
+        let mut j = j0;
+        let mut f = f0;
+        while f > 0 {
+            f -= 1;
+            if self.special(self.at(j)) {
+                return Some(j);
+            }
+            j = j.saturating_add(1);
+        }
+        None
+    }
+
+    /// Node x taken out of the list, the bookmark bm moved with it (`specs.t_afe_drop`).
+    fn afe_drop(&mut self, x: usize, bm: usize) -> usize
+        ensures { (self.new, result) ≡ specs.t_afe_drop self.old x bm }
+    {
+        let k = index_of(x, self.afe.as_slice());
+        if k >= self.afe.len() {
+            return bm;
+        }
+        self.afe = remove_at(self.afe.as_slice(), k);
+        if k < bm { bm - 1 } else { bm }
+    }
+
+    /// After the inner loop's third round, its node is taken out of the list
+    /// (`specs.t_drop_node`).
+    fn drop_node(&mut self, node: usize, inner: usize, bm: usize) -> usize
+        ensures { (self.new, result) ≡ specs.t_drop_node self.old node inner bm }
+    {
+        if inner <= 3 {
+            return bm;
+        }
+        self.afe_drop(node, bm)
+    }
+
+    /// Entry k of the list set to e, if there is one (`specs.t_set_afe`).
+    fn set_afe(&mut self, k: usize, e: usize)
+        ensures { self.new ≡ specs.t_set_afe self.old k e }
+    {
+        if k < self.afe.len() {
+            self.afe[k] = e;
+        }
+    }
+
+    /// Entry k of the stack set to e, if there is one (`specs.t_set_stack`).
+    fn set_stack(&mut self, k: usize, e: usize)
+        ensures { self.new ≡ specs.t_set_stack self.old k e }
+    {
         if k < self.stack.len() {
-            let e = self.stack[k];
-            self.dom.set_ended(e, true);
-            again.extend_from_slice(self.stack.split_at(k + 1).1);
-        }
-        self.stack.truncate(k);
-        for &x in again.as_slice() {
-            self.reopen_one(x);
+            self.stack[k] = e;
         }
     }
 
-    /// An end tag closes the innermost open element of its name, if any; the formatting elements
-    /// open inside it are opened again (copies of them, in order) inside its parent
-    /// (`specs.b_end`).
-    pub fn end(&mut self, n: &[u8])
-        ensures { self.new ≡ specs.b_end self.old n.now }
+    /// The rest of an inner round for the node at stack index ni (`specs.t_inner_rest`): a node
+    /// not in the list leaves the stack; else a copy of it replaces it in both, and the last node
+    /// goes under the copy.
+    fn inner_rest(&mut self, fb: usize, last: usize, ni: usize, inner: usize, node: usize, bm: usize) -> Aaa
+        ensures { (self.new, result) ≡ specs.t_inner_rest self.old fb last ni inner node bm }
     {
-        self.end_a(n);
-        self.end_block(n);
-        self.end_close(n);
+        let k = index_of(node, self.afe.as_slice());
+        if k >= self.afe.len() {
+            self.stack = remove_at(self.stack.as_slice(), ni);
+            return Aaa { ni, last, bm, inner, done: false };
+        }
+        let t = copy(self.dom.tag(node));
+        let a = self.attrs_of(node);
+        let ns = self.dom.ns_at(node);
+        let e = self.make(t.as_slice(), a.as_slice(), ns);
+        if e == 0 {
+            return Aaa { ni, last, bm, inner, done: true };
+        }
+        self.set_afe(k, e);
+        self.set_stack(ni, e);
+        let bm2 = if last == fb { k.saturating_add(1) } else { bm };
+        self.put(e, None, last);
+        Aaa { ni, last: e, bm: bm2, inner, done: false }
     }
 
-    /// Whether some byte is not a space (`specs.shown`).
-    fn shown(x: &[u8]) -> bool
-        ensures { result ≡ specs.shown x.now }
+    /// One round of the inner loop (state `st`: `ni` the node's index, `last` the last node, `bm`
+    /// the bookmark, `inner` the counter up to 4, `done`).
+    fn inner_step(&mut self, fe: usize, fb: usize, st: Aaa) -> Aaa
+        ensures { (self.new, result) ≡ specs.t_inner_step self.old fe fb st }
     {
-        for &b in x {
-            if !(b == 32 || b == 9 || b == 10 || b == 12 || b == 13) {
+        if st.ni == 0 {
+            return Aaa { ni: 0, last: st.last, bm: st.bm, inner: st.inner, done: true };
+        }
+        let ni = st.ni - 1;
+        let inner = if st.inner < 4 { st.inner + 1 } else { 4 };
+        let node = self.at(ni);
+        if node == fe {
+            return Aaa { ni, last: st.last, bm: st.bm, inner, done: true };
+        }
+        let bm = self.drop_node(node, inner, st.bm);
+        self.inner_rest(fb, st.last, ni, inner, node, bm)
+    }
+
+    /// The inner loop, from the furthest block at index j.
+    fn inner_loop(&mut self, fe: usize, fb: usize, j: usize, bm: usize) -> Aaa
+        ensures { (self.new, result) ≡ specs.t_inner_go self.old fe fb (specs.aaa0 j fb bm) (specs.sadd j 1) }
+    {
+        let mut st = Aaa { ni: j, last: fb, bm, inner: 0, done: false };
+        let mut f = j.saturating_add(1);
+        while f > 0 {
+            f -= 1;
+            if st.done {
+                return st;
+            }
+            st = self.inner_step(fe, fb, st);
+        }
+        st
+    }
+
+    /// The rest of a round once the furthest block (index j) is known.
+    fn aaa_fb(&mut self, fe: usize, fi: usize, j: usize) -> usize
+        ensures { (self.new, result) ≡ specs.t_aaa_fb self.old fe fi j }
+    {
+        let fb = self.at(j);
+        let ca = if fi > 0 { self.at(fi - 1) } else { self.root() };
+        let bm0 = index_of(fe, self.afe.as_slice());
+        let st = self.inner_loop(fe, fb, j, bm0);
+        let (p, r) = self.place(ca);
+        self.put(p, r, st.last);
+        let t = copy(self.dom.tag(fe));
+        let a = self.attrs_of(fe);
+        let ns = self.dom.ns_at(fe);
+        let e = self.make(t.as_slice(), a.as_slice(), ns);
+        if e == 0 {
+            return 0;
+        }
+        let ks = copy_ids(self.dom.shape.kids_of(fb));
+        self.move_all(e, ks.as_slice());
+        self.put(fb, None, e);
+        let bm = self.afe_drop(fe, st.bm);
+        self.aaa_finish(fe, fb, e, bm)
+    }
+
+    /// The new element e into the list at the bookmark and into the stack just below the
+    /// furthest block, the formatting element out of the stack (`specs.af6`).
+    fn aaa_finish(&mut self, fe: usize, fb: usize, e: usize, bm: usize) -> usize
+        ensures { (self.new, result) ≡ specs.af6 fb e fe self.old bm }
+    {
+        self.afe = insert_at(self.afe.as_slice(), bm, e);
+        self.stack = without(self.stack.as_slice(), fe);
+        let b = index_of(fb, self.stack.as_slice());
+        if b < self.stack.len() {
+            self.stack = insert_at(self.stack.as_slice(), b + 1, e);
+        }
+        2
+    }
+
+    /// Each node of ks moved to the end of e's children, in order.
+    fn move_all(&mut self, e: usize, ks: &[usize])
+        ensures { self.new ≡ specs.t_move_all self.old e ks.now }
+    {
+        for &c in ks {
+            self.put(e, None, c);
+        }
+    }
+
+    /// One round of the outer loop: 0 done, 1 act as "any other end tag", 2 go on.
+    fn aaa_round(&mut self, n: &[u8]) -> usize
+        ensures { (self.new, result) ≡ specs.t_aaa_round self.old n.now }
+    {
+        let i = match self.afe_find(n) {
+            Some(i) => i,
+            None => return 1,
+        };
+        let fe = self.afe_at(i);
+        let fi = index_of(fe, self.stack.as_slice());
+        if fi >= self.stack.len() {
+            self.afe = without(self.afe.as_slice(), fe);
+            return 0;
+        }
+        if !self.el_in_scope(fe) {
+            return 0;
+        }
+        match self.special_above(fi) {
+            Some(j) => self.aaa_fb(fe, fi, j),
+            None => {
+                self.cut(fi);
+                self.afe = without(self.afe.as_slice(), fe);
+                0
+            }
+        }
+    }
+
+    /// The adoption agency algorithm for the name n; true: act as "any other end tag".
+    fn adoption(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_adoption self.old n.now }
+    {
+        let c = self.cur();
+        if self.is_h(c, n) && !self.in_afe(c) {
+            self.pop();
+            return false;
+        }
+        self.aaa_loop(n)
+    }
+
+    fn aaa_loop(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_aaa_go self.old n.now 8 }
+    {
+        let mut f: usize = 8;
+        while f > 0 {
+            f -= 1;
+            let r = self.aaa_round(n);
+            if r == 1 {
                 return true;
+            }
+            if r == 0 {
+                return false;
             }
         }
         false
     }
 
-    /// Text (`specs.b_text`).
-    pub fn text(&mut self, x: &[u8])
-        ensures { self.new ≡ specs.b_text self.old x.now }
+    // ---- Resetting the insertion mode (13.2.4.1)
+
+    /// The mode a select at index k gives.
+    fn reset_select(&self, last: bool, k: usize) -> usize
+        ensures { result ≡ specs.t_rsel_go self.now last k }
     {
-        if Builder::shown(x) {
-            self.relink();
+        if last {
+            return 14;
         }
-        let p = self.parent();
-        self.dom.append_text(p, x);
+        self.rsel_loop(k)
     }
 
-    /// A comment; inside `style` it is the style sheet, (wave 29) inside `script` the script (the
-    /// tokenizer's way), kept as text (`specs.b_comment`).
-    pub fn comment(&mut self, x: &[u8])
-        ensures { self.new ≡ specs.b_comment self.old x.now }
+    /// The stack read down from index k: a template gives 14, a table 15.
+    fn rsel_loop(&self, k: usize) -> usize
+        ensures { result ≡ specs.t_rsel_loop self.now k }
     {
-        if self.top_is(b"style") || self.top_is(b"script") {
-            if x.len() > 0 {
-                self.text(x);
+        let mut j = k;
+        while j > 0 {
+            j -= 1;
+            let a = self.at(j);
+            if self.is_h(a, b"template") {
+                return 14;
             }
+            if self.is_h(a, b"table") {
+                return 15;
+            }
+        }
+        14
+    }
+
+    /// The mode node gives (99: look further down).
+    fn reset_one(&self, node: usize, last: bool, k: usize) -> usize
+        ensures { result ≡ specs.t_reset_one self.now node last k }
+    {
+        if self.dom.ns_at(node) != 0 {
+            return if last { 6 } else { 99 };
+        }
+        let t = self.dom.tag(node);
+        if same(t, b"select") {
+            return self.reset_select(last, k);
+        }
+        if n_cells(t) && !last {
+            return 13;
+        }
+        if same(t, b"tr") {
+            return 12;
+        }
+        if n_tsections(t) {
+            return 11;
+        }
+        if same(t, b"caption") {
+            return 9;
+        }
+        if same(t, b"colgroup") {
+            return 10;
+        }
+        if same(t, b"table") {
+            return 8;
+        }
+        if same(t, b"template") {
+            let l = self.tmodes.len();
+            return if l == 0 { 16 } else { self.tmodes[l - 1] };
+        }
+        if same(t, b"head") && !last {
+            return 3;
+        }
+        if same(t, b"body") {
+            return 6;
+        }
+        if same(t, b"frameset") {
+            return 18;
+        }
+        if same(t, b"html") {
+            return if self.head == 0 { 2 } else { 5 };
+        }
+        if last { 6 } else { 99 }
+    }
+
+    fn reset_go(&self) -> usize
+        ensures { result ≡ specs.t_reset_go self.now (length self.now.stack) }
+    {
+        let mut k = self.stack.len();
+        while k > 0 {
+            k -= 1;
+            let last = k == 0;
+            let node = if last && self.ctx != 0 { self.ctx } else { self.at(k) };
+            let m = self.reset_one(node, last, k);
+            if m != 99 {
+                return m;
+            }
+        }
+        6
+    }
+
+    /// Reset the insertion mode appropriately.
+    fn reset_mode(&mut self)
+        ensures { self.new ≡ specs.t_reset_mode self.old }
+    {
+        self.mode = self.reset_go();
+    }
+
+    /// Enter the text mode (the element's content is the next token).
+    fn to_text(&mut self)
+        ensures { self.new ≡ specs.t_to_text self.old }
+    {
+        self.orig = self.mode;
+        self.mode = 7;
+    }
+
+    // ---- Rules shared by several modes
+
+    /// "in body"'s `html` start tag: its attributes added to the root.
+    fn body_html(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_html self.old a.now }
+    {
+        if self.has_template() {
             return;
         }
-        let p = self.parent();
-        match self.dom.add_node(Data::DComment(copy(x))) {
-            Some(c) => {
-                self.dom.attach(p, usize::MAX, c);
+        let r = self.root();
+        self.merge_attrs(r, a);
+    }
+
+    /// "in head"'s rules for `base`, `basefont`, `bgsound`, `link`, `meta`, `title`, `noframes`,
+    /// `style`, `script`, `noscript`, `template` and `head` start tags.
+    fn head_rules(&mut self, n: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.t_head_rules self.old n.now a.now }
+    {
+        if n_head_void(n) {
+            self.insert_void(n, a);
+            return;
+        }
+        if n_head_raw(n) {
+            self.insert(n, a);
+            self.to_text();
+            return;
+        }
+        if same(n, b"noscript") {
+            self.insert(n, a);
+            self.mode = 4;
+            return;
+        }
+        if same(n, b"template") {
+            self.insert(n, a);
+            self.afe_marker();
+            self.fs_ok = false;
+            self.mode = 16;
+            self.tmodes.push(16);
+        }
+    }
+
+    /// "in head"'s `template` end tag.
+    fn tmpl_end(&mut self)
+        ensures { self.new ≡ specs.t_tmpl_end self.old }
+    {
+        if !self.has_template() {
+            return;
+        }
+        self.gen_all();
+        self.pop_until(b"template");
+        self.clear_afe();
+        let l = self.tmodes.len();
+        if l > 0 {
+            self.tmodes.truncate(l - 1);
+        }
+        self.reset_mode();
+    }
+
+    /// "in template"'s end of the input: true to reprocess.
+    fn tmpl_eof(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_tmpl_eof self.old }
+    {
+        if !self.has_template() {
+            return false;
+        }
+        self.pop_until(b"template");
+        self.clear_afe();
+        let l = self.tmodes.len();
+        if l > 0 {
+            self.tmodes.truncate(l - 1);
+        }
+        self.reset_mode();
+        true
+    }
+
+    /// "in body"'s text.
+    fn body_text(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_body_text self.old x.now }
+    {
+        let y = strip_nul(x);
+        if y.len() == 0 {
+            return;
+        }
+        self.reconstruct();
+        self.text(y.as_slice());
+        if shown(y.as_slice()) {
+            self.fs_ok = false;
+        }
+    }
+
+    /// The end of the input in body: true to reprocess.
+    fn body_eof(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_body_eof self.old }
+    {
+        if self.tmodes.len() > 0 {
+            return self.tmpl_eof();
+        }
+        false
+    }
+
+    /// A formatting element inserted and pushed onto the list.
+    fn fmt_insert(&mut self, n: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.t_fmt_insert self.old n.now a.now }
+    {
+        let e = self.insert_el(n, a, 0);
+        if e != 0 {
+            self.afe_push(e);
+        }
+    }
+
+    // ---- "in body" start tags (13.2.6.4.7)
+
+    fn body_body(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_body self.old a.now }
+    {
+        if self.stack.len() < 2 || !self.is_h(self.at(1), b"body") || self.has_template() {
+            return;
+        }
+        self.fs_ok = false;
+        let b = self.at(1);
+        self.merge_attrs(b, a);
+    }
+
+    fn body_frameset(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_frameset self.old a.now }
+    {
+        if self.stack.len() < 2 || !self.is_h(self.at(1), b"body") || !self.fs_ok {
+            return;
+        }
+        let b = self.at(1);
+        self.dom.detach(b);
+        self.cut(1);
+        self.insert(b"frameset", a);
+        self.mode = 18;
+    }
+
+    fn body_form(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_form self.old a.now }
+    {
+        if self.form != 0 && !self.has_template() {
+            return;
+        }
+        self.close_p_if();
+        let e = self.insert_el(b"form", a, 0);
+        if !self.has_template() {
+            self.form = e;
+        }
+    }
+
+    /// `li` (key `li`) and `dd`/`dt` (key `#d`).
+    fn body_li(&mut self, n: &[u8], a: &[Attr], key: &[u8])
+        ensures { self.new ≡ specs.t_body_li self.old n.now a.now key.now }
+    {
+        self.fs_ok = false;
+        match self.scan(12, key, 0) {
+            Some(k) => {
+                let t = copy(self.dom.tag(self.at(k)));
+                self.gen_implied(t.as_slice());
+                self.pop_until(t.as_slice());
+            }
+            None => {}
+        }
+        self.close_p_if();
+        self.insert(n, a);
+    }
+
+    fn body_button(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_button self.old a.now }
+    {
+        if self.in_scope(b"button", 0) {
+            self.gen_implied(b"");
+            self.pop_until(b"button");
+        }
+        self.reconstruct();
+        self.insert(b"button", a);
+        self.fs_ok = false;
+    }
+
+    fn body_a(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_a self.old a.now }
+    {
+        match self.afe_find(b"a") {
+            Some(i) => {
+                let x = self.afe_at(i);
+                self.adoption(b"a");
+                self.afe = without(self.afe.as_slice(), x);
+                self.stack = without(self.stack.as_slice(), x);
+            }
+            None => {}
+        }
+        self.reconstruct();
+        self.fmt_insert(b"a", a);
+    }
+
+    fn body_nobr(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_nobr self.old a.now }
+    {
+        self.reconstruct();
+        if self.in_scope(b"nobr", 0) {
+            self.adoption(b"nobr");
+            self.reconstruct();
+        }
+        self.fmt_insert(b"nobr", a);
+    }
+
+    fn body_table(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_table self.old a.now }
+    {
+        if self.dom.quirks != 1 {
+            self.close_p_if();
+        }
+        self.insert(b"table", a);
+        self.fs_ok = false;
+        self.mode = 8;
+    }
+
+    fn body_select(&mut self, a: &[Attr])
+        ensures { self.new ≡ specs.t_body_select self.old a.now }
+    {
+        self.reconstruct();
+        self.insert(b"select", a);
+        self.fs_ok = false;
+        let m = self.mode;
+        if m == 8 || m == 9 || m == 11 || m == 12 || m == 13 {
+            self.mode = 15;
+        } else {
+            self.mode = 14;
+        }
+    }
+
+    fn body_heading(&mut self, n: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.t_body_heading self.old n.now a.now }
+    {
+        self.close_p_if();
+        let c = self.cur();
+        if self.dom.ns_at(c) == 0 && n_heading(self.dom.tag(c)) {
+            self.pop();
+        }
+        self.insert(n, a);
+    }
+
+    /// `pre`, `listing`, `textarea` (k: 1 textarea), `xmp` (2), `iframe` (3), `noembed` (4),
+    /// `plaintext` (5).
+    fn body_raw(&mut self, n: &[u8], a: &[Attr], k: usize)
+        ensures { self.new ≡ specs.t_body_raw self.old n.now a.now k }
+    {
+        if k == 0 || k == 2 || k == 5 {
+            self.close_p_if();
+        }
+        if k == 2 {
+            self.reconstruct();
+        }
+        self.insert(n, a);
+        if k == 0 || k == 1 {
+            self.skip_lf = true;
+        }
+        if k != 4 && k != 5 {
+            self.fs_ok = false;
+        }
+        if k != 0 && k != 5 {
+            self.to_text();
+        }
+    }
+
+    fn body_option(&mut self, n: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.t_body_option self.old n.now a.now }
+    {
+        if self.is_h(self.cur(), b"option") {
+            self.pop();
+        }
+        self.reconstruct();
+        self.insert(n, a);
+    }
+
+    fn body_ruby(&mut self, n: &[u8], a: &[Attr], ex: &[u8])
+        ensures { self.new ≡ specs.t_body_ruby self.old n.now a.now ex.now }
+    {
+        if self.in_scope(b"ruby", 0) {
+            self.gen_implied(ex);
+        }
+        self.insert(n, a);
+    }
+
+    /// `area`, `br`, `embed`, `img`, `keygen`, `wbr`, `input` (fs: whether it clears
+    /// frameset-ok).
+    fn body_void(&mut self, n: &[u8], a: &[Attr], fs: bool)
+        ensures { self.new ≡ specs.t_body_void self.old n.now a.now fs }
+    {
+        self.reconstruct();
+        self.insert_void(n, a);
+        if fs {
+            self.fs_ok = false;
+        }
+    }
+
+    fn body_start2(&mut self, n: &[u8], a: &[Attr], sc: bool)
+        ensures { self.new ≡ specs.t_body_start2 self.old n.now a.now sc }
+    {
+        if same(n, b"a") {
+            self.body_a(a);
+        } else if same(n, b"nobr") {
+            self.body_nobr(a);
+        } else if formatting(n) {
+            self.reconstruct();
+            self.fmt_insert(n, a);
+        } else if n_aao(n) {
+            self.reconstruct();
+            self.insert(n, a);
+            self.afe_marker();
+            self.fs_ok = false;
+        } else if same(n, b"table") {
+            self.body_table(a);
+        } else if n_body_void(n) {
+            self.body_void(n, a, true);
+        } else if same(n, b"input") {
+            self.body_void(n, a, !hidden(a));
+        } else if n_frameset_ok_keep(n) {
+            self.insert_void(n, a);
+        } else if same(n, b"hr") {
+            self.close_p_if();
+            self.insert_void(n, a);
+            self.fs_ok = false;
+        } else if same(n, b"image") {
+            self.body_void(b"img", a, true);
+        } else if same(n, b"textarea") {
+            self.body_raw(n, a, 1);
+        } else if same(n, b"xmp") {
+            self.body_raw(n, a, 2);
+        } else if same(n, b"iframe") {
+            self.body_raw(n, a, 3);
+        } else if same(n, b"noembed") {
+            self.body_raw(n, a, 4);
+        } else if same(n, b"select") {
+            self.body_select(a);
+        } else if same(n, b"optgroup") || same(n, b"option") {
+            self.body_option(n, a);
+        } else if n_ruby_base(n) {
+            self.body_ruby(n, a, b"");
+        } else if n_ruby_text(n) {
+            self.body_ruby(n, a, b"rtc");
+        } else if same(n, b"math") {
+            self.reconstruct();
+            self.insert_foreign(n, a, 2, sc);
+        } else if same(n, b"svg") {
+            self.reconstruct();
+            self.insert_foreign(n, a, 1, sc);
+        } else if n_body_ignore(n) {
+        } else {
+            self.reconstruct();
+            self.insert(n, a);
+        }
+    }
+
+    /// "in body"'s start tags.
+    fn body_start(&mut self, n: &[u8], a: &[Attr], sc: bool)
+        ensures { self.new ≡ specs.t_body_start self.old n.now a.now sc }
+    {
+        if same(n, b"html") {
+            self.body_html(a);
+        } else if n_head_start(n) {
+            self.head_rules(n, a);
+        } else if same(n, b"body") {
+            self.body_body(a);
+        } else if same(n, b"frameset") {
+            self.body_frameset(a);
+        } else if n_blocks(n) {
+            self.close_p_if();
+            self.insert(n, a);
+        } else if n_heading(n) {
+            self.body_heading(n, a);
+        } else if same(n, b"pre") || same(n, b"listing") {
+            self.body_raw(n, a, 0);
+        } else if same(n, b"form") {
+            self.body_form(a);
+        } else if same(n, b"li") {
+            self.body_li(n, a, b"li");
+        } else if n_dddt(n) {
+            self.body_li(n, a, b"#d");
+        } else if same(n, b"plaintext") {
+            self.body_raw(n, a, 5);
+        } else if same(n, b"button") {
+            self.body_button(a);
+        } else {
+            self.body_start2(n, a, sc);
+        }
+    }
+
+    // ---- "in body" end tags
+
+    fn body_end_form(&mut self)
+        ensures { self.new ≡ specs.t_body_end_form self.old }
+    {
+        if !self.has_template() {
+            let node = self.form;
+            self.form = 0;
+            if node == 0 || !self.el_in_scope(node) {
+                return;
+            }
+            self.gen_implied(b"");
+            self.stack = without(self.stack.as_slice(), node);
+            return;
+        }
+        if !self.in_scope(b"form", 0) {
+            return;
+        }
+        self.gen_implied(b"");
+        self.pop_until(b"form");
+    }
+
+    /// Close an element n if one is in scope of `kind` (after generating implied end tags
+    /// except `ex`).
+    fn close_named(&mut self, n: &[u8], kind: usize, ex: &[u8])
+        ensures { self.new ≡ specs.t_close_named self.old n.now kind ex.now }
+    {
+        if self.in_scope(n, kind) {
+            self.gen_implied(ex);
+            self.pop_until(n);
+        }
+    }
+
+    /// "any other end tag".
+    fn other_end(&mut self, n: &[u8])
+        ensures { self.new ≡ specs.t_other_end self.old n.now }
+    {
+        match self.scan(13, n, 0) {
+            Some(k) => {
+                self.gen_implied(n);
+                self.cut(k);
             }
             None => {}
         }
     }
 
-    pub fn token(&mut self, t: &Token)
-        ensures { self.new ≡ specs.b_token self.old t.now }
+    /// "in body"'s end tags: true to reprocess.
+    fn body_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_body_end self.old n.now }
+    {
+        if same(n, b"template") {
+            self.tmpl_end();
+            return false;
+        }
+        if same(n, b"body") || same(n, b"html") {
+            if self.in_scope(b"body", 0) {
+                self.mode = 17;
+                return same(n, b"html");
+            }
+            return false;
+        }
+        if n_end_blocks(n) {
+            self.close_named(n, 0, b"");
+            return false;
+        }
+        if same(n, b"form") {
+            self.body_end_form();
+            return false;
+        }
+        if same(n, b"p") {
+            if !self.in_scope(b"p", 2) {
+                self.insert(b"p", &[]);
+            }
+            self.close_p();
+            return false;
+        }
+        if same(n, b"li") {
+            self.close_named(n, 1, n);
+            return false;
+        }
+        if n_dddt(n) {
+            self.close_named(n, 0, n);
+            return false;
+        }
+        if n_heading(n) {
+            self.close_named(b"#h", 0, b"");
+            return false;
+        }
+        if formatting(n) {
+            if self.adoption(n) {
+                self.other_end(n);
+            }
+            return false;
+        }
+        if n_aao(n) {
+            if self.in_scope(n, 0) {
+                self.gen_implied(b"");
+                self.pop_until(n);
+                self.clear_afe();
+            }
+            return false;
+        }
+        if same(n, b"br") {
+            self.body_void(b"br", &[], true);
+            return false;
+        }
+        self.other_end(n);
+        false
+    }
+
+    // ---- "in table" and the modes inside tables (13.2.6.4.9 to 13.2.6.4.15)
+
+    fn foster_text(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_foster_text self.old x.now }
+    {
+        self.foster = true;
+        self.body_text(x);
+        self.foster = false;
+    }
+
+    fn foster_start(&mut self, n: &[u8], a: &[Attr], sc: bool)
+        ensures { self.new ≡ specs.t_foster_start self.old n.now a.now sc }
+    {
+        self.foster = true;
+        self.body_start(n, a, sc);
+        self.foster = false;
+    }
+
+    fn foster_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_foster_end self.old n.now }
+    {
+        self.foster = true;
+        let r = self.body_end(n);
+        self.foster = false;
+        r
+    }
+
+    fn table_text(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_table_text self.old x.now }
+    {
+        let c = self.cur();
+        if self.dom.ns_at(c) == 0 && (n_table_ish(self.dom.tag(c)) || same(self.dom.tag(c), b"template")) {
+            let y = strip_nul(x);
+            if y.len() == 0 {
+                return;
+            }
+            if shown(y.as_slice()) {
+                self.foster_text(y.as_slice());
+            } else {
+                self.text(y.as_slice());
+            }
+            return;
+        }
+        self.foster_text(x);
+    }
+
+    /// Clear to the table context, insert n (attributes a), switch to mode m.
+    fn table_open(&mut self, n: &[u8], a: &[Attr], m: usize)
+        ensures { self.new ≡ specs.t_table_open self.old n.now a.now m }
+    {
+        self.clear_to(7);
+        self.insert(n, a);
+        self.mode = m;
+    }
+
+    fn table_start(&mut self, n: &[u8], a: &[Attr], sc: bool) -> bool
+        ensures { (self.new, result) ≡ specs.t_table_start self.old n.now a.now sc }
+    {
+        if same(n, b"caption") {
+            self.clear_to(7);
+            self.afe_marker();
+            self.insert(n, a);
+            self.mode = 9;
+            return false;
+        }
+        if same(n, b"colgroup") {
+            self.table_open(n, a, 10);
+            return false;
+        }
+        if same(n, b"col") {
+            self.table_open(b"colgroup", &[], 10);
+            return true;
+        }
+        if n_tsections(n) {
+            self.table_open(n, a, 11);
+            return false;
+        }
+        if n_cells(n) || same(n, b"tr") {
+            self.table_open(b"tbody", &[], 11);
+            return true;
+        }
+        if same(n, b"table") {
+            if !self.in_scope(b"table", 3) {
+                return false;
+            }
+            self.pop_until(b"table");
+            self.reset_mode();
+            return true;
+        }
+        if same(n, b"style") || same(n, b"script") || same(n, b"template") {
+            self.head_rules(n, a);
+            return false;
+        }
+        if same(n, b"input") && hidden(a) {
+            self.insert_void(n, a);
+            return false;
+        }
+        if same(n, b"form") {
+            if self.has_template() || self.form != 0 {
+                return false;
+            }
+            let e = self.insert_el(n, a, 0);
+            self.form = e;
+            if e != 0 {
+                self.pop();
+            }
+            return false;
+        }
+        self.foster_start(n, a, sc);
+        false
+    }
+
+    fn table_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_table_end self.old n.now }
+    {
+        if same(n, b"table") {
+            if self.in_scope(b"table", 3) {
+                self.pop_until(b"table");
+                self.reset_mode();
+            }
+            return false;
+        }
+        if n_table_end_ignore(n) {
+            return false;
+        }
+        if same(n, b"template") {
+            self.tmpl_end();
+            return false;
+        }
+        self.foster_end(n)
+    }
+
+    /// Close the caption: true if one was in table scope.
+    fn caption_close(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_caption_close self.old }
+    {
+        if !self.in_scope(b"caption", 3) {
+            return false;
+        }
+        self.gen_implied(b"");
+        self.pop_until(b"caption");
+        self.clear_afe();
+        self.mode = 8;
+        true
+    }
+
+    /// "in column group"'s anything else: true to reprocess.
+    fn cg_any(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_cg_any self.old }
+    {
+        if !self.is_h(self.cur(), b"colgroup") {
+            return false;
+        }
+        self.pop();
+        self.mode = 8;
+        true
+    }
+
+    /// Close the table section: true if one was in table scope.
+    fn tb_close(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_tb_close self.old }
+    {
+        if !self.in_scope(b"#s", 3) {
+            return false;
+        }
+        self.clear_to(8);
+        self.pop();
+        self.mode = 8;
+        true
+    }
+
+    /// Close the row: true if one was in table scope.
+    fn row_close(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_row_close self.old }
+    {
+        if !self.in_scope(b"tr", 3) {
+            return false;
+        }
+        self.clear_to(9);
+        self.pop();
+        self.mode = 11;
+        true
+    }
+
+    fn close_cell(&mut self)
+        ensures { self.new ≡ specs.t_close_cell self.old }
+    {
+        self.gen_implied(b"");
+        self.pop_until(b"#c");
+        self.clear_afe();
+        self.mode = 12;
+    }
+
+    // ---- "in select" (13.2.6.4.16, 13.2.6.4.17)
+
+    fn select_pop(&mut self, n: &[u8])
+        ensures { self.new ≡ specs.t_select_pop self.old n.now }
+    {
+        if self.is_h(self.cur(), n) {
+            self.pop();
+        }
+    }
+
+    /// Close the select: true if one was in select scope.
+    fn select_close(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_select_close self.old }
+    {
+        if !self.in_scope(b"select", 4) {
+            return false;
+        }
+        self.pop_until(b"select");
+        self.reset_mode();
+        true
+    }
+
+    fn select_start(&mut self, n: &[u8], a: &[Attr]) -> bool
+        ensures { (self.new, result) ≡ specs.t_select_start self.old n.now a.now }
+    {
+        if same(n, b"html") {
+            self.body_html(a);
+            return false;
+        }
+        if same(n, b"option") {
+            self.select_pop(b"option");
+            self.insert(n, a);
+            return false;
+        }
+        if same(n, b"optgroup") || same(n, b"hr") {
+            self.select_pop(b"option");
+            self.select_pop(b"optgroup");
+            if same(n, b"hr") {
+                self.insert_void(n, a);
+            } else {
+                self.insert(n, a);
+            }
+            return false;
+        }
+        if same(n, b"select") {
+            self.select_close();
+            return false;
+        }
+        if n_select_reprocess(n) {
+            return self.select_close();
+        }
+        if same(n, b"script") || same(n, b"template") {
+            self.head_rules(n, a);
+        }
+        false
+    }
+
+    fn select_end(&mut self, n: &[u8])
+        ensures { self.new ≡ specs.t_select_end self.old n.now }
+    {
+        if same(n, b"optgroup") {
+            let l = self.stack.len();
+            if self.is_h(self.cur(), b"option") && l >= 2 && self.is_h(self.at(l - 2), b"optgroup") {
+                self.pop();
+            }
+            self.select_pop(b"optgroup");
+        } else if same(n, b"option") {
+            self.select_pop(b"option");
+        } else if same(n, b"select") {
+            self.select_close();
+        } else if same(n, b"template") {
+            self.tmpl_end();
+        }
+    }
+
+    // ---- The insertion modes, by token kind (README: the mode numbers)
+
+    /// The anything-else rules of the first modes, which create what is missing and reprocess.
+    fn implied(&mut self, m: usize)
+        ensures { self.new ≡ specs.t_implied self.old m }
+    {
+        if m == 0 {
+            self.dom.quirks = 1;
+            self.mode = 1;
+        } else if m == 1 {
+            let e = self.make(b"html", &[], 0);
+            if e != 0 {
+                self.put(0, None, e);
+                self.push(e);
+            }
+            self.mode = 2;
+        } else if m == 2 {
+            let e = self.insert_el(b"head", &[], 0);
+            self.head = e;
+            self.mode = 3;
+        } else if m == 3 {
+            self.pop();
+            self.mode = 5;
+        } else if m == 4 {
+            self.pop();
+            self.mode = 3;
+        } else {
+            self.insert(b"body", &[]);
+            self.mode = 6;
+        }
+    }
+
+    /// Text in a mode: None when done, Some(k) to reprocess the text after its first k bytes.
+    fn mode_text(&mut self, x: &[u8]) -> Option<usize>
+        ensures { (self.new, result) ≡ specs.t_mode_text self.old x.now }
+    {
+        let m = self.mode;
+        if m <= 5 || m == 10 || m == 17 || m == 20 {
+            let k = ws_len(x);
+            if k > 0 {
+                if m == 3 || m == 4 || m == 5 || m == 10 {
+                    self.text(prefix(x, k).as_slice());
+                } else if m == 17 || m == 20 {
+                    self.body_text(prefix(x, k).as_slice());
+                }
+                return Some(k);
+            }
+            if m <= 5 {
+                self.implied(m);
+                return Some(0);
+            }
+            if m == 10 {
+                return if self.cg_any() { Some(0) } else { None };
+            }
+            self.mode = 6;
+            return Some(0);
+        }
+        if m == 7 || m == 14 || m == 15 {
+            if m == 7 {
+                self.text(x);
+            } else {
+                self.text(strip_nul(x).as_slice());
+            }
+            return None;
+        }
+        if m == 8 || m == 11 || m == 12 {
+            self.table_text(x);
+            return None;
+        }
+        if m == 18 || m == 19 || m == 21 {
+            let w = only_ws(x);
+            if m == 21 {
+                self.body_text(w.as_slice());
+            } else {
+                self.text(w.as_slice());
+            }
+            return None;
+        }
+        self.body_text(x);
+        None
+    }
+
+    fn mode_comment(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_mode_comment self.old x.now }
+    {
+        let m = self.mode;
+        if m <= 1 || m == 20 || m == 21 {
+            self.comment_in(0, None, x);
+        } else if m == 17 {
+            let r = self.root();
+            self.comment_in(r, None, x);
+        } else if m == 7 {
+            self.text(x);
+        } else {
+            self.comment(x);
+        }
+    }
+
+    /// A DOCTYPE: only the initial mode reads it.
+    fn mode_doctype(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_mode_doctype self.old x.now }
+    {
+        if self.mode == 0 {
+            self.dom.quirks = quirks_of(x);
+            self.mode = 1;
+        }
+    }
+
+    /// A start tag in the current mode: true to go again.
+    fn mode_start(&mut self, n: &[u8], a: &[Attr], sc: bool) -> bool
+        ensures { (self.new, result) ≡ specs.t_mode_start self.old n.now a.now sc }
+    {
+        self.mode_start_go(n, a, sc)
+    }
+
+    fn mode_start_go(&mut self, n: &[u8], a: &[Attr], sc: bool) -> bool
+        ensures { (self.new, result) ≡ specs.t_mode_start_go self.old n.now a.now sc }
+    {
+        let m = self.mode;
+        if m <= 5 {
+            return self.early_start(n, a);
+        }
+        if m == 6 || m == 13 {
+            if m == 13 && n_cellish(n) {
+                if !self.in_scope(b"#c", 3) {
+                    return false;
+                }
+                self.close_cell();
+                return true;
+            }
+            self.body_start(n, a, sc);
+            return false;
+        }
+        if m == 7 {
+            self.pop();
+            self.mode = self.orig;
+            return true;
+        }
+        if m == 9 {
+            if n_cellish(n) {
+                return self.caption_close();
+            }
+            self.body_start(n, a, sc);
+            return false;
+        }
+        if m == 10 {
+            if same(n, b"html") {
+                self.body_html(a);
+                return false;
+            }
+            if same(n, b"col") {
+                self.insert_void(n, a);
+                return false;
+            }
+            if same(n, b"template") {
+                self.head_rules(n, a);
+                return false;
+            }
+            return self.cg_any();
+        }
+        if m == 11 {
+            if same(n, b"tr") {
+                self.clear_to(8);
+                self.insert(n, a);
+                self.mode = 12;
+                return false;
+            }
+            if n_cells(n) {
+                self.clear_to(8);
+                self.insert(b"tr", &[]);
+                self.mode = 12;
+                return true;
+            }
+            if n_tbody_start_close(n) {
+                return self.tb_close();
+            }
+            return self.table_start(n, a, sc);
+        }
+        if m == 12 {
+            if n_cells(n) {
+                self.clear_to(9);
+                self.insert(n, a);
+                self.mode = 13;
+                self.afe_marker();
+                return false;
+            }
+            if n_row_start_close(n) {
+                return self.row_close();
+            }
+            return self.table_start(n, a, sc);
+        }
+        if m == 8 {
+            return self.table_start(n, a, sc);
+        }
+        if m == 14 || m == 15 {
+            if m == 15 && n_select_table(n) {
+                self.pop_until(b"select");
+                self.reset_mode();
+                return true;
+            }
+            return self.select_start(n, a);
+        }
+        if m == 16 {
+            return self.tmpl_start(n, a);
+        }
+        self.late_start(n, a, sc)
+    }
+
+    /// Start tags in the modes before body (0 to 5).
+    fn early_start(&mut self, n: &[u8], a: &[Attr]) -> bool
+        ensures { (self.new, result) ≡ specs.t_early_start self.old n.now a.now }
+    {
+        let m = self.mode;
+        if m >= 2 && same(n, b"html") {
+            self.body_html(a);
+            return false;
+        }
+        if m == 1 && same(n, b"html") {
+            let e = self.make(n, a, 0);
+            if e != 0 {
+                self.put(0, None, e);
+                self.push(e);
+            }
+            self.mode = 2;
+            return false;
+        }
+        if m == 2 && same(n, b"head") {
+            let e = self.insert_el(n, a, 0);
+            self.head = e;
+            self.mode = 3;
+            return false;
+        }
+        if m == 3 && (n_head_start(n) || same(n, b"noscript") || same(n, b"head")) {
+            self.head_rules(n, a);
+            return false;
+        }
+        if m == 4 && n_noscript_head(n) {
+            self.head_rules(n, a);
+            return false;
+        }
+        if m == 4 && (same(n, b"head") || same(n, b"noscript")) {
+            return false;
+        }
+        if m == 5 {
+            return self.ahead_start(n, a);
+        }
+        self.implied(m);
+        true
+    }
+
+    fn ahead_start(&mut self, n: &[u8], a: &[Attr]) -> bool
+        ensures { (self.new, result) ≡ specs.t_ahead_start self.old n.now a.now }
+    {
+        if same(n, b"body") {
+            self.insert(n, a);
+            self.fs_ok = false;
+            self.mode = 6;
+            return false;
+        }
+        if same(n, b"frameset") {
+            self.insert(n, a);
+            self.mode = 18;
+            return false;
+        }
+        if n_head_start(n) {
+            let h = self.head;
+            self.push(h);
+            self.head_rules(n, a);
+            self.stack = without(self.stack.as_slice(), h);
+            return false;
+        }
+        if same(n, b"head") {
+            return false;
+        }
+        self.implied(5);
+        true
+    }
+
+    fn tmpl_start(&mut self, n: &[u8], a: &[Attr]) -> bool
+        ensures { (self.new, result) ≡ specs.t_tmpl_start self.old n.now a.now }
+    {
+        if n_head_start(n) {
+            self.head_rules(n, a);
+            return false;
+        }
+        let m = if n_tmpl_table(n) {
+            8
+        } else if same(n, b"col") {
+            10
+        } else if same(n, b"tr") {
+            11
+        } else if n_cells(n) {
+            12
+        } else {
+            6
+        };
+        let l = self.tmodes.len();
+        if l > 0 {
+            self.tmodes.truncate(l - 1);
+        }
+        self.tmodes.push(m);
+        self.mode = m;
+        true
+    }
+
+    /// Start tags in the modes after body (17 to 21).
+    fn late_start(&mut self, n: &[u8], a: &[Attr], sc: bool) -> bool
+        ensures { (self.new, result) ≡ specs.t_late_start self.old n.now a.now sc }
+    {
+        let m = self.mode;
+        if same(n, b"html") {
+            self.body_html(a);
+            return false;
+        }
+        if m == 17 || m == 20 {
+            self.mode = 6;
+            return true;
+        }
+        if same(n, b"noframes") {
+            self.head_rules(n, a);
+            return false;
+        }
+        if m == 18 && same(n, b"frameset") {
+            self.insert(n, a);
+            return false;
+        }
+        if m == 18 && same(n, b"frame") {
+            self.insert_void(n, a);
+            return false;
+        }
+        false
+    }
+
+    /// An end tag in the current mode: true to go again.
+    fn mode_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_mode_end self.old n.now }
+    {
+        self.mode_end_go(n)
+    }
+
+    fn mode_end_go(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_mode_end_go self.old n.now }
+    {
+        let m = self.mode;
+        if m <= 5 {
+            return self.early_end(n);
+        }
+        if m == 6 {
+            return self.body_end(n);
+        }
+        if m == 7 {
+            self.pop();
+            self.mode = self.orig;
+            return false;
+        }
+        if m == 8 {
+            return self.table_end(n);
+        }
+        if m == 9 {
+            if same(n, b"caption") {
+                self.caption_close();
+                return false;
+            }
+            if same(n, b"table") {
+                return self.caption_close();
+            }
+            if n_caption_end_ignore(n) {
+                return false;
+            }
+            return self.body_end(n);
+        }
+        if m == 10 {
+            if same(n, b"colgroup") {
+                if self.is_h(self.cur(), b"colgroup") {
+                    self.pop();
+                    self.mode = 8;
+                }
+                return false;
+            }
+            if same(n, b"col") {
+                return false;
+            }
+            if same(n, b"template") {
+                self.tmpl_end();
+                return false;
+            }
+            return self.cg_any();
+        }
+        if m == 11 {
+            if n_tsections(n) {
+                if self.in_scope(n, 3) {
+                    self.clear_to(8);
+                    self.pop();
+                    self.mode = 8;
+                }
+                return false;
+            }
+            if same(n, b"table") {
+                return self.tb_close();
+            }
+            if n_tbody_end_ignore(n) {
+                return false;
+            }
+            return self.table_end(n);
+        }
+        if m == 12 {
+            if same(n, b"tr") {
+                self.row_close();
+                return false;
+            }
+            if same(n, b"table") {
+                return self.row_close();
+            }
+            if n_tsections(n) {
+                if !self.in_scope(n, 3) {
+                    return false;
+                }
+                return self.row_close();
+            }
+            if n_row_end_ignore(n) {
+                return false;
+            }
+            return self.table_end(n);
+        }
+        if m == 13 {
+            if n_cells(n) {
+                if self.in_scope(n, 3) {
+                    self.gen_implied(b"");
+                    self.pop_until(n);
+                    self.clear_afe();
+                    self.mode = 12;
+                }
+                return false;
+            }
+            if n_cell_end_ignore(n) {
+                return false;
+            }
+            if n_cell_end_close(n) {
+                if !self.in_scope(n, 3) {
+                    return false;
+                }
+                self.close_cell();
+                return true;
+            }
+            return self.body_end(n);
+        }
+        if m == 14 || m == 15 {
+            if m == 15 && n_select_table(n) {
+                if !self.in_scope(n, 3) {
+                    return false;
+                }
+                self.pop_until(b"select");
+                self.reset_mode();
+                return true;
+            }
+            self.select_end(n);
+            return false;
+        }
+        if m == 16 {
+            if same(n, b"template") {
+                self.tmpl_end();
+            }
+            return false;
+        }
+        self.late_end(n)
+    }
+
+    /// End tags in the modes before body (0 to 5).
+    fn early_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_early_end self.old n.now }
+    {
+        let m = self.mode;
+        if m == 0 {
+            self.implied(0);
+            return true;
+        }
+        if m <= 2 {
+            if n_before_end(n) {
+                self.implied(m);
+                return true;
+            }
+            return false;
+        }
+        if m == 3 && same(n, b"head") {
+            self.pop();
+            self.mode = 5;
+            return false;
+        }
+        if m == 4 && same(n, b"noscript") {
+            self.pop();
+            self.mode = 3;
+            return false;
+        }
+        if (m == 3 || m == 5) && same(n, b"template") {
+            self.tmpl_end();
+            return false;
+        }
+        if (m == 4 && same(n, b"br")) || (m != 4 && n_after_head_end(n)) {
+            self.implied(m);
+            return true;
+        }
+        false
+    }
+
+    /// End tags in the modes after body (17 to 21).
+    fn late_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_late_end self.old n.now }
+    {
+        let m = self.mode;
+        if m == 17 {
+            if same(n, b"html") {
+                if self.ctx == 0 {
+                    self.mode = 20;
+                }
+                return false;
+            }
+            self.mode = 6;
+            return true;
+        }
+        if m == 20 {
+            self.mode = 6;
+            return true;
+        }
+        if m == 18 && same(n, b"frameset") {
+            if self.stack.len() <= 1 {
+                return false;
+            }
+            self.pop();
+            if self.ctx == 0 && !self.is_h(self.cur(), b"frameset") {
+                self.mode = 19;
+            }
+            return false;
+        }
+        if m == 19 && same(n, b"html") {
+            self.mode = 21;
+        }
+        false
+    }
+
+    /// The end of the input: true to reprocess.
+    fn mode_eof(&mut self) -> bool
+        ensures { (self.new, result) ≡ specs.t_mode_eof self.old }
+    {
+        let m = self.mode;
+        if m <= 5 {
+            self.implied(m);
+            return true;
+        }
+        if m == 7 {
+            self.pop();
+            self.mode = self.orig;
+            return true;
+        }
+        if m == 16 {
+            return self.tmpl_eof();
+        }
+        if m == 6 || (m >= 8 && m <= 15) {
+            return self.body_eof();
+        }
+        false
+    }
+
+    // ---- Foreign content (13.2.6.5) and the dispatcher (13.2.6)
+
+    /// Whether a token of kind k (0 start tag named n, 1 text, 2 any other but the end of the
+    /// input) goes to the foreign content rules.
+    fn foreign_for(&self, k: usize, n: &[u8]) -> bool
+        ensures { result ≡ specs.t_foreign_for self.now k n.now }
+    {
+        if self.stack.len() == 0 {
+            return false;
+        }
+        let a = self.adjusted();
+        if self.dom.ns_at(a) == 0 {
+            return false;
+        }
+        if k == 0 {
+            if self.math_ip(a) && !same(n, b"mglyph") && !same(n, b"malignmark") {
+                return false;
+            }
+            if self.dom.ns_at(a) == 2 && same(self.dom.tag(a), b"annotation-xml") && same(n, b"svg") {
+                return false;
+            }
+            return !self.html_ip(a);
+        }
+        if k == 1 {
+            return !self.math_ip(a) && !self.html_ip(a);
+        }
+        true
+    }
+
+    fn f_start(&mut self, n: &[u8], a: &[Attr], sc: bool) -> bool
+        ensures { (self.new, result) ≡ specs.t_f_start self.old n.now a.now sc }
+    {
+        if n_breakout(n) || (same(n, b"font") && font_attr(a)) {
+            self.clear_to(11);
+            return self.mode_start(n, a, sc);
+        }
+        let k = self.dom.ns_at(self.adjusted());
+        self.insert_foreign(n, a, k, sc);
+        false
+    }
+
+    fn f_end(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_f_end self.old n.now }
+    {
+        if same(n, b"br") || same(n, b"p") {
+            self.clear_to(11);
+            return self.mode_end(n);
+        }
+        if self.stack.len() <= 1 {
+            return false;
+        }
+        if same(lower(self.dom.tag(self.cur())).as_slice(), n) {
+            self.pop();
+            return false;
+        }
+        match self.scan(14, n, 0) {
+            Some(k) => {
+                if self.dom.ns_at(self.at(k)) == 0 {
+                    return self.mode_end(n);
+                }
+                self.cut(k);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn f_text(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_f_text self.old x.now }
+    {
+        let y = nul_repl(x);
+        self.text(y.as_slice());
+        if shown(y.as_slice()) {
+            self.fs_ok = false;
+        }
+    }
+
+    fn f_comment(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_f_comment self.old x.now }
+    {
+        let t = self.dom.tag(self.cur());
+        if same(t, b"style") || same(t, b"script") {
+            self.text(x);
+        } else if starts(b"[CDATA[", x) {
+            self.text(cdata_text(x).as_slice());
+        } else {
+            self.comment(x);
+        }
+    }
+
+    /// One step of a start tag: true to reprocess.
+    fn start_step(&mut self, n: &[u8], a: &[Attr], sc: bool) -> bool
+        ensures { (self.new, result) ≡ specs.t_start_step self.old n.now a.now sc }
+    {
+        if self.foreign_for(0, n) {
+            return self.f_start(n, a, sc);
+        }
+        self.mode_start(n, a, sc)
+    }
+
+    fn end_step(&mut self, n: &[u8]) -> bool
+        ensures { (self.new, result) ≡ specs.t_end_step self.old n.now }
+    {
+        if self.foreign_for(2, b"") {
+            return self.f_end(n);
+        }
+        self.mode_end(n)
+    }
+
+    fn text_step(&mut self, x: &[u8]) -> Option<usize>
+        ensures { (self.new, result) ≡ specs.t_text_step self.old x.now }
+    {
+        if self.foreign_for(1, b"") {
+            self.f_text(x);
+            return None;
+        }
+        self.mode_text(x)
+    }
+
+    // ---- Tokens
+
+    pub fn start_tok(&mut self, n: &[u8], a: &[Attr], sc: bool)
+        ensures { self.new ≡ specs.t_start_go self.old n.now a.now sc specs.TFUEL }
+    {
+        let mut f: usize = fuel();
+        while f > 0 {
+            f -= 1;
+            if !self.start_step(n, a, sc) {
+                return;
+            }
+        }
+    }
+
+    pub fn end_tok(&mut self, n: &[u8])
+        ensures { self.new ≡ specs.t_end_go self.old n.now specs.TFUEL }
+    {
+        let mut f: usize = fuel();
+        while f > 0 {
+            f -= 1;
+            if !self.end_step(n) {
+                return;
+            }
+        }
+    }
+
+    pub fn text_tok(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_text_tok self.old x.now }
+    {
+        let skip = self.skip_lf && x.len() > 0 && x[0] == 10;
+        self.skip_lf = false;
+        let s: &[u8] = if skip { &x[1..] } else { x };
+        self.text_go(s, fuel());
+    }
+
+    /// Text s, gone over again from where a rule says, at most f0 times.
+    fn text_go(&mut self, s0: &[u8], f0: usize)
+        ensures { self.new ≡ specs.t_text_go self.old s0.now f0 }
+    {
+        let mut s: &[u8] = s0;
+        let mut f: usize = f0;
+        while f > 0 {
+            f -= 1;
+            if s.len() == 0 {
+                return;
+            }
+            let r = self.text_step(s);
+            if !is_some_n(&r) {
+                return;
+            }
+            let k = off_of(&r);
+            if k >= s.len() {
+                return;
+            }
+            s = &s[k..];
+        }
+    }
+
+    pub fn comment_tok(&mut self, x: &[u8])
+        ensures { self.new ≡ specs.t_comment_tok self.old x.now }
+    {
+        if self.foreign_for(2, b"") {
+            self.f_comment(x);
+        } else {
+            self.mode_comment(x);
+        }
+    }
+
+    /// The end of the input.
+    pub fn eof(&mut self)
+        ensures { self.new ≡ specs.t_eof_go self.old specs.TFUEL }
+    {
+        let mut f: usize = fuel();
+        while f > 0 {
+            f -= 1;
+            if !self.mode_eof() {
+                return;
+            }
+        }
+    }
+
+    /// A token (sc: a start tag's self-closing flag).
+    pub fn token(&mut self, t: &Token, sc: bool)
+        ensures { self.new ≡ specs.t_token self.old t.now sc }
     {
         match t {
-            Token::Start(n, a) => self.start(n.as_slice(), a.as_slice()),
-            Token::End(n) => self.end(n.as_slice()),
-            Token::Text(x) => self.text(x.as_slice()),
-            Token::Comment(x) => self.comment(x.as_slice()),
-            Token::Doctype(_) => {}
+            Token::Text(x) => self.text_tok(x.as_slice()),
+            Token::Start(n, a) => {
+                self.skip_lf = false;
+                self.start_tok(n.as_slice(), a.as_slice(), sc);
+            }
+            Token::End(n) => {
+                self.skip_lf = false;
+                self.end_tok(n.as_slice());
+            }
+            Token::Comment(x) => {
+                self.skip_lf = false;
+                self.comment_tok(x.as_slice());
+            }
+            Token::Doctype(x) => {
+                self.skip_lf = false;
+                if !self.foreign_for(2, b"") {
+                    self.mode_doctype(x.as_slice());
+                }
+            }
         }
+    }
+
+    /// A fragment's start (13.4): the root `html` element open, the context element made
+    /// (outside the tree), the template mode for a `template` context, the mode reset.
+    fn frag_start(&mut self, ct: &[u8], ck: u8)
+        ensures { self.new ≡ specs.t_frag_start self.old ct.now ck }
+    {
+        let r = self.make(b"html", &[], 0);
+        if r != 0 {
+            self.put(0, None, r);
+            self.push(r);
+        }
+        let c = self.make(ct, &[], ck);
+        self.ctx = c;
+        if ck == 0 && same(ct, b"template") {
+            self.tmodes.push(16);
+        }
+        self.reset_mode();
     }
 }
 
-/// The tree of a page's tokens within the budgets (README: "The tree"). What does not fit is
-/// left out.
-pub fn build(toks: &[Token], max_nodes: usize, max_bytes: usize) -> Dom
-    ensures { result ≡ specs.build_s toks.now max_nodes max_bytes }
+/// The Noah's Ark clause's answer from its count and earliest index (`specs.noah_fin`).
+fn noah_fin(c: usize, first: usize) -> Option<usize>
+    ensures { result ≡ specs.noah_fin c first }
 {
-    let mut b = Builder::new(max_nodes, max_bytes);
-    for t in toks {
-        b.token(t);
+    if c >= 3 { Some(first) } else { None }
+}
+
+/// The inner loop's state in the adoption agency algorithm (`specs.Aaa`).
+#[derive(Drop)]
+pub struct Aaa {
+    pub ni: usize,
+    pub last: usize,
+    pub bm: usize,
+    pub inner: usize,
+    pub done: bool,
+}
+
+fn copy_ids(a: &[usize]) -> Vec<usize>
+    ensures { result ≡ a.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_slice(a);
+    out
+}
+
+/// Whether there is an offset (`specs.is_some_n`).
+fn is_some_n(o: &Option<usize>) -> bool
+    ensures { result ≡ specs.is_some_n o.now }
+{
+    match o {
+        Some(_) => true,
+        None => false,
     }
+}
+
+/// The offset (0 for none) (`specs.off_of`).
+fn off_of(o: &Option<usize>) -> usize
+    ensures { result ≡ specs.off_of o.now }
+{
+    match o {
+        Some(k) => *k,
+        None => 0,
+    }
+}
+
+/// How many times a token may go again (`specs.TFUEL`): more than any chain of rules needs.
+fn fuel() -> usize
+    ensures { result ≡ specs.TFUEL }
+{
+    64
+}
+
+/// The first flag (false for none).
+fn flag0(fl: &[bool]) -> bool
+    ensures { result ≡ specs.flag0 fl.now }
+{
+    if fl.len() == 0 { false } else { fl[0] }
+}
+
+/// The tree of a page's tokens within the budgets, with each start tag's self-closing flag in
+/// `sc` (missing flags are false). What does not fit is left out.
+pub fn build_sc(toks: &[Token], sc: &[bool], max_nodes: usize, max_bytes: usize) -> Dom
+    ensures { result ≡ specs.build_sc toks.now sc.now max_nodes max_bytes }
+{
+    run(Builder::new(max_nodes, max_bytes), toks, sc)
+}
+
+/// The builder b given the tokens with their flags, then the end of the input
+/// (`specs.t_run`).
+fn run(b0: Builder, toks: &[Token], sc: &[bool]) -> Dom
+    ensures { result ≡ specs.t_run b0 toks.now sc.now }
+{
+    let mut b = b0;
+    let mut fl: &[bool] = sc;
+    for t in toks {
+        b.token(t, flag0(fl));
+        if fl.len() > 0 {
+            fl = &fl[1..];
+        }
+    }
+    b.eof();
     b.dom
 }
 
-/// The tree of a page's bytes: `build(&html::tokenize(page), ...)`.
+/// The tree of a page's tokens within the budgets, with no self-closing flags.
+pub fn build(toks: &[Token], max_nodes: usize, max_bytes: usize) -> Dom
+    ensures { result ≡ specs.build_s toks.now max_nodes max_bytes }
+{
+    build_sc(toks, &[], max_nodes, max_bytes)
+}
+
+/// The tree of a page's bytes: the tokens and self-closing flags of `html::tokenize_sc`.
 pub fn parse(page: &[u8], max_nodes: usize, max_bytes: usize) -> Dom
     ensures { result ≡ specs.parse_s page.now max_nodes max_bytes }
 {
-    build(html::tokenize(page).as_slice(), max_nodes, max_bytes)
+    let (toks, sc) = html::tokenize_sc(page);
+    build_sc(toks.as_slice(), sc.as_slice(), max_nodes, max_bytes)
+}
+
+/// (Wave 62) The HTML fragment parsing algorithm (13.4) with a context element of tag `ct` in
+/// namespace `ck`: the fragment is the root `html` element's children (node 1, if the budgets
+/// allowed it). A context whose content html's tokenizer cannot read as markup (`title`,
+/// `textarea`, `style`, `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext`) gets the
+/// input as one text node (references replaced for `title` and `textarea`).
+pub fn parse_frag(page: &[u8], ct: &[u8], ck: u8, max_nodes: usize, max_bytes: usize) -> Dom
+    ensures { result ≡ specs.frag_s page.now ct.now ck max_nodes max_bytes }
+{
+    let mut b = Builder::new(max_nodes, max_bytes);
+    b.frag_start(ct, ck);
+    if ck == 0 && n_raw_ctx(ct) {
+        let r = b.root();
+        if same(ct, b"title") || same(ct, b"textarea") {
+            b.text_in(r, None, html::decode(page).as_slice());
+        } else {
+            b.text_in(r, None, page);
+        }
+        return b.dom;
+    }
+    let (toks, sc) = html::tokenize_sc(page);
+    run(b, toks.as_slice(), sc.as_slice())
 }

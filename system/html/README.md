@@ -25,6 +25,7 @@ pub fn parts / recompose / remove_dots / transform           // the steps of RFC
 pub fn decode_page(html: &[u8], ct: &[u8]) -> Vec<u8>         // sniff, then decode to UTF-8
 pub fn sniff(html: &[u8], ct: &[u8]) -> (usize, usize)        // (encoding, BOM length)
 pub fn tokenize_ct(html: &[u8], ct: &[u8]) -> Vec<Token>      // tokenize(decode_page(html, ct))
+pub fn tokenize_sc(bytes: &[u8]) -> (Vec<Token>, Vec<bool>)  // (wave 62) tokens, and which start tags were self-closing (`/>`)
 pub fn page_ct(html, ct, base, ext, imps, columns) -> Document // page_i of the decoded bytes
 pub fn from_utf8 / from_1252 / from_utf16 / decode_as / utf8_ok / label_of / charset_in / ct_enc / prescan
 // wave 55: head metadata (specs/Head.antt); each ≡ its spec; nothing resolved or fetched
@@ -1216,3 +1217,12 @@ construction. Next, in order of what pages need:
    "after after body": the insertion modes it lacks entirely.
 5. Quirks mode from the DOCTYPE (needs the DOCTYPE's name and identifiers, which html's single
    DOCTYPE state does not split out yet).
+
+## Wave 62 (tree) addition
+
+`tokenize_sc(bytes)` gives `tokenize`'s tokens with a flag for each: `true` for a start tag written
+with `/>` (dom's tree builder needs it for foreign elements). The tokens are `tokenize`'s:
+`ScLexer` wraps the same `Lexer` steps and only notes the flag. Proved: `tokenize_sc ≡
+specs.tokenize_sc` (`specs/Token.antt`: `scl_step` folds `Lexer`'s step and marks the flag;
+invariant `lex-tokenize_sc`). Not proved: that the first list equals `tokenize bytes` (tested by
+dom's corpus, whose 402 cases parse through it). No existing signature or `ensures` changed.
