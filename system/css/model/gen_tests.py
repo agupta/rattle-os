@@ -423,7 +423,14 @@ def bvalue(rng, pr):
     if pr == "display": return rng.choice(["block", "inline", "inline-block", "none", "list-item", "table-cell", "flex",
                                            "contents", "run-in", "unset"])
     if pr == "color": return rng.choice(["red", "blue", "inherit"])
-    if pr == "font-size": return rng.choice(["20px", "2em", "small"])
+    if pr == "font-size": return rng.choice(["20px", "2em", "small", "larger", "smaller", "150%", "1.2rem", "xx-large",
+                                             "-1px", "medium", "inherit", "initial", "3vw", "0", "x"])
+    if pr == "line-height": return rng.choice(["normal", "1.5", "150%", "20px", "2em", "-1", "0", "inherit", "1.25rem"])
+    if pr == "font-family": return rng.choice(["serif", "Arial, sans-serif", "'Courier New', monospace", "\"Times\"",
+                                               "Foo, Bar", "inherit", "MONOSPACE", "a , cursive"])
+    if pr == "font": return rng.choice(["12px serif", "bold 1.5em/2 Arial, sans-serif", "italic small-caps 700 large/120% x",
+                                        "16px", "inherit", "caption", "bold", "normal normal 10px/normal monospace",
+                                        "2em/1x serif", "smaller 'Menlo'"])
     return rng.choice(BLENS)
 
 def bdeclarations(rng):
@@ -434,7 +441,8 @@ def bdeclarations(rng):
             out.append(rng.choice(["--l", "--w"]) + ": " + rng.choice(["4px", "1em", "auto", "x", "-3px"]))
             continue
         pr = rng.choice(BPROPS + ["border", "border-top", "border-left", "border-style", "border-color", "border-top-style",
-                                  "border-right-color", "box-sizing", "display", "color", "font-size"])
+                                  "border-right-color", "box-sizing", "display", "color", "font-size", "font-size",
+                                  "line-height", "font-family", "font"])
         d = pr + ": " + bvalue(rng, pr)
         if rng.random() < 0.15: d += " !important"
         out.append(d)
@@ -454,6 +462,8 @@ def box_nums(b):
     out += [b[f] for f in ["style_top", "style_right", "style_bottom", "style_left", "border_top", "border_right",
                            "border_bottom", "border_left", "colour_top", "colour_right", "colour_bottom", "colour_left",
                            "box_sizing", "font_size", "root_size"]]
+    k, n, v = b["line_height"]
+    out += [k, 1 if n else 0, v, b["font_family"]]
     return out
 
 if __name__ == "__main__":

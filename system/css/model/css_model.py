@@ -1345,7 +1345,12 @@ def lkw(c, w):
     if c == 2 and w == b"none": return 7 * 2 ** 24
     if c == 4: return BW.get(w)
     if c == 6 and w == b"normal": return 9 * 2 ** 24
+    if c == 7: return FSIZE.get(w)
     return None
+
+FSIZE = {b"xx-small": 2 ** 24 + 960, b"x-small": 2 ** 24 + 1200, b"small": 2 ** 24 + 1422, b"medium": 2 ** 24 + 1600,
+         b"large": 2 ** 24 + 1920, b"x-large": 2 ** 24 + 2400, b"xx-large": 2 ** 24 + 3200, b"xxx-large": 2 ** 24 + 4800,
+         b"larger": 11 * 2 ** 24, b"smaller": 12 * 2 ** 24}
 
 def bword(c, w): return opt_or(lkw(c, w), lval(c, bnum(w)))
 
@@ -1364,16 +1369,62 @@ def bclass(p):
     if p in (35, 37): return 2
     if p <= 41: return 0
     if p <= 45: return 3
-    return 4
+    if p <= 49: return 4
+    return 7 if p == 59 else 6
 
 def blong1(p, w):
     if p <= 49: return val0(bword(bclass(p), w))
     if p <= 53: return val0(BSTYLE.get(w))
     if p <= 57: return bcolour(w)
     if p == 58: return val0(BSIZING.get(w))
+    if p in (59, 60): return val0(bword(bclass(p), w))
     return val0(BDISPLAY.get(w))
 
-def blong(p, ws): return blong1(p, ws[0]) if len(ws) == 1 else None
+FAM = {b"serif": 1, b"sans-serif": 2, b"monospace": 3, b"cursive": 4, b"fantasy": 5, b"system-ui": 2, b"ui-serif": 1,
+       b"ui-sans-serif": 2, b"ui-monospace": 3, b"times": 1, b"georgia": 1, b"garamond": 1, b"cambria": 1,
+       b"palatino": 1, b"arial": 2, b"helvetica": 2, b"verdana": 2, b"tahoma": 2, b"segoe": 2, b"roboto": 2,
+       b"courier": 3, b"consolas": 3, b"menlo": 3, b"monaco": 3, b"-apple-system": 2, b"blinkmacsystemfont": 2}
+
+def unq(w):
+    if w[:1] in (b'"', b"'"): w = w[1:]
+    if w[-1:] in (b'"', b"'"): w = w[:-1]
+    return w
+
+def fam_step(a, w): return FAM.get(unq(w), 0) if a == 0 else a
+
+def bfamily(ws):
+    if not ws: return None
+    a = 0
+    for w in ws: a = fam_step(a, w)
+    return (0, a)
+
+def blong(p, ws):
+    if p == 61: return bfamily(ws)
+    return blong1(p, ws[0]) if len(ws) == 1 else None
+
+def is_fpre(w): return w in (b"normal", b"small-caps", b"italic", b"oblique") or weight_word(w) is not None
+
+def bfsz(w):
+    i = w.find(b"/")
+    z = bword(7, w if i < 0 else w[:i])
+    if z is None: return None
+    if i < 0: return (z, 9 * 2 ** 24)
+    l = bword(6, w[i + 1:])
+    return None if l is None else (z, l)
+
+def bfont(ws, imp):
+    kv = bwide(59, ws)
+    if kv is not None: return [(59, kv[0], kv[1], imp), (60, kv[0], kv[1], imp), (61, kv[0], kv[1], imp)]
+    st, z, l, f = 0, 0, 0, 0
+    for w in ws:
+        if st == 0:
+            if is_fpre(w): continue
+            r = bfsz(w)
+            if r is None: st = 3
+            else: st, z, l = 1, r[0], r[1]
+        elif st != 3:
+            st, f = 2, fam_step(f, w)
+    return [(59, 0, z, imp), (60, 0, l, imp), (61, 0, f, imp)] if st == 2 else []
 
 def binherited(p): return 59 <= p <= 62
 
@@ -1432,7 +1483,7 @@ BPROPS = {w: 32 + i for i, w in enumerate(
     b"border-right-color border-bottom-color border-left-color box-sizing".split())}
 BPROPS.update({b"display": 78, b"margin": 100, b"padding": 101, b"border": 102, b"border-top": 103, b"border-right": 104,
                b"border-bottom": 105, b"border-left": 106, b"border-width": 107, b"border-style": 108,
-               b"border-color": 109})
+               b"border-color": 109, b"font-size": 59, b"line-height": 60, b"font-family": 61, b"font": 111})
 
 def bexpand(c, ws, imp):
     if c < 100:
@@ -1444,7 +1495,8 @@ def bexpand(c, ws, imp):
     if c <= 106: return bside(c - 103, ws, imp)
     if c == 107: return quad(2, 46, ws, imp)
     if c == 108: return quad(3, 50, ws, imp)
-    return quad(4, 54, ws, imp)
+    if c == 109: return quad(4, 54, ws, imp)
+    return bfont(ws, imp)
 
 def box_of(name, val):
     nws = words(name)
@@ -1502,7 +1554,7 @@ def lcomp(v, fs, rfs, vw, vh):
     if base is not None: return mk_len(1, neg, capm(m * base // 100))
     return mk_len(k, neg, m)
 
-LAUTO, LNONE = (0, False, 0), (7, False, 0)
+LAUTO, LNONE, LNORMAL = (0, False, 0), (7, False, 0), (9, False, 0)
 def lpx(v): return (1, False, v)
 
 BOX_FIELDS = ["display", "width", "height", "min_width", "max_width", "min_height", "max_height", "margin_top",
@@ -1517,10 +1569,25 @@ def initial_box(vw, vh):
                 margin_left=lpx(0), padding_top=lpx(0), padding_right=lpx(0), padding_bottom=lpx(0),
                 padding_left=lpx(0), style_top=0, style_right=0, style_bottom=0, style_left=0, border_top=0,
                 border_right=0, border_bottom=0, border_left=0, colour_top=OPAQUE, colour_right=OPAQUE,
-                colour_bottom=OPAQUE, colour_left=OPAQUE, box_sizing=0, font_size=1600, root_size=1600, vw=vw, vh=vh)
+                colour_bottom=OPAQUE, colour_left=OPAQUE, box_sizing=0, font_size=1600, root_size=1600, vw=vw, vh=vh,
+                line_height=LNORMAL, font_family=0)
 
 def font_size_of(wins, par):
-    return par["font_size"]
+    w = wins[59]
+    pf = par["font_size"]
+    if w is None or w[1] == 1: return pf
+    if w[1] == 2: return 1600
+    v = w[2]
+    k, m = (v >> 24) & 127, v & 0xFFFFFF
+    if k == 1: return m
+    if k == 2: return capm(m * pf // 10000)
+    if k == 3: return capm(m * pf // 100)
+    if k == 4: return capm(m * par["root_size"] // 100)
+    if k == 5: return capm(m * par["vw"] // 100)
+    if k == 6: return capm(m * par["vh"] // 100)
+    if k == 11: return capm(pf * 6 // 5)
+    if k == 12: return capm(pf * 5 // 6)
+    return pf
 
 def resolve_b(wins, par, n):
     base = resolve(wins, par["base"])
@@ -1545,7 +1612,12 @@ def resolve_b(wins, par, n):
         if w[1] == 1: return pv
         return w[2]
     out = dict(base=base, display=val(78, False, 0, par["display"]), font_size=fs, root_size=rfs, vw=vw, vh=vh,
-               box_sizing=val(58, False, 0, par["box_sizing"]))
+               box_sizing=val(58, False, 0, par["box_sizing"]), font_family=val(61, True, 0, par["font_family"]))
+    w = wins[60]
+    if w is None or w[1] == 1: out["line_height"] = par["line_height"]
+    elif w[1] == 2: out["line_height"] = LNORMAL
+    elif (w[2] >> 24) & 127 == 2: out["line_height"] = mk_len(1, False, capm((w[2] & 0xFFFFFF) * fs // 10000))
+    else: out["line_height"] = lcomp(w[2], fs, rfs, vw, vh)
     for p, f, ini in [(32, "width", LAUTO), (33, "height", LAUTO), (34, "min_width", LAUTO), (35, "max_width", LNONE),
                       (36, "min_height", LAUTO), (37, "max_height", LNONE)]:
         out[f] = ln(p, False, ini, par[f])

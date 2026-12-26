@@ -200,10 +200,23 @@ values), border and border-top/right/bottom/left (a width, style and colour in a
 most once; missing parts reset to medium, none, currentcolor). `inherit`, `initial`, `unset` and
 var() as for the old properties.
 
+Fonts (item 2): `font-size` (props 59; the old prop 10 as before) in every unit above and the
+keywords xx-small 9.6px, x-small 12px, small 14.22px, medium 16px, large 19.2px, x-large 24px,
+xx-large 32px, xxx-large 48px, larger, smaller; `line-height` (60: normal, a number, a length,
+a %); `font-family` (61: the class of the first family in the list that is generic or known,
+quotes dropped: 0 none known, 1 serif, 2 sans-serif, 3 monospace, 4 cursive, 5 fantasy; known:
+the generics, system-ui, ui-*, Times, Georgia, Garamond, Cambria, Palatino, Arial, Helvetica,
+Verdana, Tahoma, Segoe, Roboto, -apple-system, BlinkMacSystemFont, Courier, Consolas, Menlo,
+Monaco); `font` (`[style variant weight] size[/line-height] family...`, setting all three; the
+old 2, 3, 10 as before). All three are inherited.
+
 Computed values (`specs/BoxCascade.antt`, `resolve_bx`): lengths in hundredths of a px (em of the
 element's font size, rem of the root's, vw/vh of `initial_box`'s viewport; % kept as %); a border
 width is 0 when its style is none or hidden; a border colour defaults to the element's `color`.
-None of the box properties is inherited.
+Font size (`bfs`): px as is; % and em of the parent's size; rem of the root's (16px for the root
+itself); vw, vh; larger and smaller the parent's times 6/5 and 5/6. line-height: % of the
+element's own font size in px; em in px; a number kept as a number (and inherited as one).
+Only the font properties are inherited.
 
 ## Proved
 
