@@ -301,7 +301,7 @@ All five keep their wording: `placed` (`specs.Placed vw result.frags`, `layout-p
   properties on random spans and blocks, CSS-sized images with the picture or the placeholder,
   automatic list numbers; wave 51: decorated and nested spans, `<br>` elements, thin-topped and
   thin-bottomed blocks, first-child blocks, empty blocks, `overflow` on blocks) and compares the
-  PPMs byte for byte: in wave 51, 100 pages (seeds 1-100) are identical (see the final report). The model has no TrueType rasteriser, so pages set in `FontSet` are only
+  PPMs byte for byte: in wave 51, 100 pages (seeds 1-100, 26608 frags) are identical. The model has no TrueType rasteriser, so pages set in `FontSet` are only
   looked at (the demo's DejaVu page).
 - Unit tests (`src/tests.rt`): widths and centring, margin collapsing, wrapping and right
   alignment, pre and images on the baseline, list markers and hits, painting with scroll; CSS
