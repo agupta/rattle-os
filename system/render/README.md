@@ -102,7 +102,17 @@ access. Main contracts:
   WIDTH corpus/*.html` agrees on 19 of the 20 corpus pages at widths 800 and 400 (items and the
   painted words). The one difference is html's tokenizer leaving `&eacute;` undecoded (its named
   entity table is short) — an html gap.
-- Rendering: the 20 hand-written pages in `corpus/`, compared by eye with headless Chrome.
+- Rendering: the 24 hand-written pages in `corpus/`, compared by eye with headless Chrome.
+  Wave 53 added four float pages (`21-two-column`, `22-float-image`, `23-nav`, `24-badge`):
+  `ext_of` now maps css's `float` (65) and `clear` (66) onto boxes' `Ext.float` (0 none, 1 left,
+  2 right) and `Ext.clear` (0 none, 1 left, 2 right, 3 both); other values give 0 (spec
+  `ext_of` in `specs/Items.antt`, proved equal as before). Compared with Chrome (a contact sheet
+  of the four pages, local `file://` pages only): floats beside text, clearing, a nav bar of
+  shrink-to-fit floats in an `overflow: hidden` bar that grows to hold them, and a floated tag
+  match up to fonts; two differences remain: a block with `overflow` other than visible goes
+  below the floats before it (Chrome narrows it beside them; CSS 2.1 9.5 allows either), and
+  `position` is not laid out (the badge stays in the flow). A floated `img` element itself is
+  not floated (render emits `Img` items, which carry no `Ext`): wrap it in a floated element.
 
 ## Not established
 
@@ -136,7 +146,8 @@ P6 PPM as tall as the page (at most 8192 px); it prints title, height, item coun
 
 ## What real pages need next (ranked)
 
-1. Floats (images beside text, old layouts, nav bars) — needs boxes support.
+1. Floats: done in wave 53 (boxes); a floated `img` needs an `Img` item with an `Ext` (or render
+   wrapping it in a floated box).
 2. Flex (most current site headers, toolbars and cards).
 3. Inline-block and inline box decoration (buttons, form controls, badges, link backgrounds).
 4. Tables as grids (data tables, many older sites' whole layout).
