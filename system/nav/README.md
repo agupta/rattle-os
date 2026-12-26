@@ -441,6 +441,36 @@ Clauses:
   hold with the request branch: requests go through the same verified fetch path (`Secure`,
   `JarShared`, `Merged`).
 
+### HTTP requests and the cache (wave 40, http2: `src/scriptnet.rt`, `src/images.rt`)
+
+**Requests.** A script's `fetch` or `XMLHttpRequest` may now use GET, POST, PUT, DELETE and PATCH
+(`verb_of`; HEAD is refused, "HEAD is not supported": `wire`'s parser frames a response by its
+headers, which a HEAD response's Content-Length does not describe). A body with GET is refused.
+Its headers are taken apart (`header_list`, `header_line`: a token name, a colon, a value of
+field bytes trimmed; a malformed line refuses the request, "header not allowed"), the
+Content-Type is set aside as the body's type, and a name that `fetch::forbidden` names (Host,
+Cookie, Content-Length, Connection, `Sec-`/`Proxy-` names, ...) refuses the request. An accepted
+request (`NetReq`) carries `verb`, `ctype` (a body with no type gets `text/plain;charset=UTF-8`,
+the Fetch standard's type for a string) and `headers`; `req_next` hands them to the fetch
+(`Secure::with_request`), whose `sent_request` theorem says what is written (fetch's README).
+
+**The cache.** `Session::cache` is a `fetch::Cache` (memory only, one per session), used for the
+page's scripts' GET requests (no body, method GET):
+- `script_net` (in `net_round`): a request whose address the cache holds a fresh response for
+  (`Cache::lookup` gives `Hit`, under the session's clock `clock_of(now)` and `tls` = the address
+  is `https:`) is answered at once with it (`dom::net_done`), without a fetch. By fetch's
+  `lookup-hit`, that response is one stored for that address less than its freshness lifetime
+  ago, not `no-cache`, and, for an `https:` address, fetched over TLS.
+- `req_next`: a request whose entry is stale or `no-cache` and has validators (`Revalidate`) is
+  fetched with them (`Secure::with_validators`: `If-None-Match`, `If-Modified-Since`).
+- `req_status`: for a GET answered at an address the page may use, a 304 renews the entry
+  (`Cache::renew`) and the script gets the stored response (by `renew-ok`: an entry for that
+  address, from TLS for an `https:` one); a 304 with no entry is given as is; any other response
+  is offered to the cache (`Cache::store`, under the final address after redirects and whether it
+  came over TLS).
+- `script_net`'s `padlock`, `refused` and `marks` clauses and `req_next`'s and `req_status`'s
+  clauses are unchanged in wording and still proved; a hit never gives the Secure mark.
+
 ### Resolution (`specs/Resolve.antt`)
 
 - **`resolve`, `value`**: `result ≡ specs.resolve base t`. Every helper (`scan`, `has_scheme`,
@@ -893,6 +923,16 @@ bug would be caught.
 
 ## What is only tested
 
+- (Wave 40) **Requests and the cache.** No clause states which method, type or headers a
+  `NetReq` carries (`header_list` and `verb_of` have no `ensures`), nor that `req_next` passes
+  them to the fetch; nor that a cache hit is delivered to the right request, or that `req_status`
+  stores and renews under the right address. Tested by tests/http.py on the nucleus (each
+  request byte for byte; the cache's hit with no request, revalidation with `If-None-Match` and
+  `If-Modified-Since` answered by a 304, `no-store` and `Vary: Cookie` fetched twice).
+- (Wave 40) **Not done.** Page loads, images, sheets and external scripts do not use the cache
+  (back and forward show the pages kept in the history, without a request, as before). The cache
+  key is the address alone: two GETs with different request headers share an entry.
+
 - (Wave 38) **Scripts in order and on the network.** Unit tests: `external_scripts_in_order`
   (inline and external scripts interleaved, answers arriving out of order, a failed fetch running
   empty), `scripts_on_the_network` (a same-origin fetch queued and answered, a cross-origin one
@@ -995,9 +1035,9 @@ bug would be caught.
   - No ordering clause for requests (they are fetched one at a time in the order made, through the
     image slot after the script queue; tested by the request log).
   - Not done: `async`/`await` (need the script wave); synchronous XHR; CORS (cross-origin is
-    refused outright, never sent); request headers: the allow-listed ones are accepted and **not
-    sent** (fetch has no way to send custom headers; a POST is always
-    `application/x-www-form-urlencoded`); methods other than GET and POST are refused; `async`
+    refused outright, never sent); (wave 40: request headers other than
+    the forbidden ones are sent, with the body's own type; PUT, DELETE and PATCH are accepted;
+    HEAD is refused); `async`
     and `defer` are ignored (document order for all); scripts run after the whole page is parsed
     (they see elements after them; no `document.write`); a `document.cookie` write is seen by a
     read only in a later task; the history records the title once, after the scripts that ran

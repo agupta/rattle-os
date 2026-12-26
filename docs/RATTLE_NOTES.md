@@ -1904,3 +1904,23 @@ From `image` on the display:
   the precondition at once.
 - Unit tests are proved too: an index into a vector the test built (`scripts[0]`) needs an
   `assert!(scripts.len() == 1)` before it, or the build asks for `in_bounds`.
+
+### Wave 40 (http2)
+
+- A spec name that is also in another spec module of the crate (`fresh` in both Machine and
+  Cache) breaks `specs/Lib.antt`'s globs ("comes by two globs"): rename one (`entry_fresh`).
+- A type used by the code (`Entry`, `Lookup`, `Cache`) must be declared in `src/lib.rt`, not in a
+  submodule, for specs to name it as `Rattle.<crate>.types.X`.
+- Property clauses about a loop's early return (`ensures hit { result ≡ Hit r → … }` on a method
+  that returns from inside a `for`) need an invariant strong enough for each property. It is far
+  cheaper to keep only the `value` clause (`result ≡ specs.f …`) on the method and prove the
+  property as a lemma over the spec (`lookup-hit`), by recursion on the list.
+- An invariant over a whole spec parser (`len_ok`, one `cond` per phase, as a `Bool`) went
+  through with one helper lemma per spec function and `bool-cases` splits on the phase only
+  where `step` dispatches; grind_qf closed each case given the helpers' results as hints.
+- `lengths` from native.List is a ruleset, not a lemma: pass `length-append xs ys` as a hint.
+- Adding fields to a struct that specs build as record literals (`record (fresh u p) { … }`,
+  redirect records in lemmas) breaks every such literal: grep the lemmas of the crate and of its
+  users (nav's `lemmas/Done.antt`) for the record and add the fields.
+- A small `unfoldable` spec with its `-is` lemma in `default_tactic` (`next_verb`) keeps grind
+  under its step limit where the same `cond` inline in a record update did not.
