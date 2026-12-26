@@ -88,6 +88,16 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
   order they were placed. `BoxPaint.layer`, `LSpan` (a line's top, left edge, width).
 - `hit(&layout, x, y) -> Option<usize>`: the item of the box under a point in the highest layer
   (a float over the flow), the deepest among those; `hit_frag`.
+- Wave 56: `layout_full(&fonts, items, vw, vh, root) -> Layout` (inline-blocks, tables,
+  positioning: see "Wave 56" below; `vh` is the viewport height fixed boxes are placed in);
+  `plain(items) -> bool` (`specs.plain`: none of those features is used, and then
+  `layout_full` is `layout_with`); `hit_at(&layout, x, y, scroll_y)`: `hit` with fixed boxes
+  where they are seen when the page is scrolled `scroll_y` (`x, y` page coordinates). `Ext` gains
+  `vbase`, `position`, `off_top/right/bottom/left`, `off_neg`, `z_index`, `colspan`, `bspace`
+  (`Ext::initial()`: all 0/auto); `Style.display` gains 5 table, 6 inline-table, 7 row group, 8
+  row, 9 cell, 10 caption, 11 column (group) (all read by `layout_full` only); `Frag.fix` and
+  `BoxPaint.fix` (fixed content: painted and hit without the scroll offset); frag kind 7 (a
+  placeholder: hit, never painted).
 - `display_list(&layout, &fonts, npics, scroll_y, w, h) -> DisplayList { ops, masks }`:
   operations cut to the viewport: kind 0 fill a rectangle, 1 blend glyph mask `m` in a colour,
   2 draw picture `m` of the caller's table scaled to the rectangle `fw × fh` of which the part from
@@ -269,6 +279,56 @@ b.y`), so no claim had to change (`f_top-facts`, `tb-facts`, `close-top` in `lem
 Items 5-7 of the wave (inline-block, positioning, negative margins) were not started: see "not
 established".
 
+## Wave 56 (boxpos): what changed
+
+`layout_with` and its theorems are unchanged. The new entry point `layout_full` lays a page out
+with three features `layout_with` does not know, by driving the same proved machine (`init`,
+`step`, `close_el`, `bound`, now `pub(crate)` in `flow.rt`) item by item and composing runs
+(`src/compose.rt`, about 1500 lines):
+
+1. **Inline-block** (`display` 2 without a float). Its width is shrink-to-fit (`fl_u`, the float
+   rule: `min(max(least, available), preferred)`) unless given; its contents are laid out by a
+   nested run as a block of that width; in the outer run it is an `Image` of its margin box in an
+   inline wrapper with `valign` 6 and `vbase` = the nested run's last line's baseline (CSS 2.1
+   §10.8.1; the bottom margin edge with no line or `overflow` 1-3; `overflow` 4 keeps the line's
+   baseline, which render uses for text fields). After the run the image frag becomes kind 7 and
+   the nested frags are spliced in just before it (moved, one level deeper, their box slots,
+   inline-box numbers and text offsets renumbered). `vertical-align` 1-5 apply as for images.
+2. **Tables** (`display` 5, inline-table 6; `table()`): anonymous rows and cells (§17.2.1:
+   cells outside a row, other content outside a cell; white space between parts dropped; row
+   groups looked through; columns skipped); automatic layout (§17.5.2.2 simplified): each cell's
+   least width (laid out at width 0) and preferred width (`fit_w`), a px cell `width` a floor;
+   spanning cells (`colspan`, at most 256 columns) add what they lack equally; the table width
+   is `min(preferred sum, available)` but at least the least sum (or its `width`, at least the
+   least sum); `distribute` shares it in integers (in proportion to the preferred widths above
+   them, else between least and preferred in proportion to the difference; the rounding
+   remainder to the last column). `border-spacing` (`bspace`) around every cell; cell padding,
+   borders and background; every cell stretched to its row's height (a px row `height` a floor);
+   `vertical-align` middle (2) and bottom (3) move the cell's content, others (baseline
+   included) stay at the top; captions above the table at its width. A table is a block
+   placeholder of the table's size in the flow, an inline-table an inline-block.
+3. **Positioning**. `relative` (and `sticky`, laid out as relative): the box (or an inline
+   element's pieces) moved by `left` (else `-right`) and `top` (else `-bottom`) after the run,
+   percentages of the containing block's width (vertical percentages count as 0), into layer
+   128 + z-index. `absolute` and `fixed`: taken out of the flow (a 0 × 0 placeholder on a line
+   marks the static position), laid out after the run against the padding box of the nearest
+   positioned ancestor (the box around its pieces for an inline ancestor), else the run's area
+   (the page: the viewport width × max(page height, viewport height)); `fixed` against the
+   viewport (in nested runs it acts as absolute). Horizontally §10.3.7: `left`+`width`, `right`
+   +`width`, `left`+`right` (width the rest), auto `width` with one side auto is shrink-to-fit,
+   both auto margins centre when `left`, `right` and `width` are all given, all auto keeps the
+   static position; vertically §10.6.4: `top`, else `bottom` (needs the height, laid out first),
+   else static; `top`+`bottom` with auto `height` stretch it; % heights against the containing
+   block. Positioned content is in layer 128 + clamp(z-index, -127..127) (z-index auto = 0), so
+   it paints over the flow and floats, higher z-index over lower, then in document order; hits
+   follow the same layers. Fixed content carries `fix` and is painted (`display_list`) and hit
+   (`hit_at`) without the scroll offset.
+
+The painter (`display_list`) now paints every layer up to the highest of boxes **and** frags
+(positioned content may hold no box), finds the inline boxes of a line only among that line's own
+pieces (depth exactly one more: an inline-block's nested lines are skipped), and never paints
+kind 7.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -310,6 +370,16 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   context, from `band-ok`, `clear-room`, `clear-none`, `clear-below`), `floats-fok` (recording a
   float that passes `fok` keeps `FloatsOk`), the chain `fi-emit` … `fi-final`.
 - `layout` (console font): the same four clauses.
+- Wave 56: `layout_full`'s clauses **`plain`**, **`placed`**, **`covered`**, **`floats`**,
+  **`clear`**, each conditional on `specs.plain items ≡ true` (`specs/Compose.antt`: no element
+  with `display` 2 or ≥ 5 and no `position` other than static): then the result is
+  `specs.layout fm items vw root` and the four theorems above hold for it. Proved by unfolding
+  (`plain ≡ specs.plain`, loop invariant `compose-plain`). **For pages that use the new
+  features nothing is proved about placement or coverage** (see "only tested").
+- Wave 56: `hit_at`'s clauses: `result ≡ specs.hit_at x y sy frags` (`= hit x y (fixed_all sy
+  frags)`, `fixed_all` moving each `fix` frag down `sy`) and **`deepest`**: `specs.Deepest x y
+  (fixed_all sy frags) result` (proof `hit-hit_at-returns-clause-deepest` in
+  `proofs/Paint.antt`, from `hit-deepest`).
 - `hit`'s clause **`deepest`** (`hit-deepest`, `lemmas/Paint.antt`), restated in wave 53 for
   layers: the frag returned contains the point, and every frag containing the point is
   `NotOver` it (in a lower layer, or in the same layer and not deeper).
@@ -331,6 +401,17 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
 Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's level is a forest
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
+
+### The theorems' wording, wave 53 → wave 56
+
+| clause | wave 53 | wave 56 |
+|---|---|---|
+| `layout_with`/`layout`: placed, covered, floats, clear | as below | unchanged (no restatement) |
+| `layout_full`: plain, placed, covered, floats, clear | did not exist | `specs.plain items ≡ true → …` (the `layout_with` statements) |
+| `hit`: deepest | `NotOver` over `frags` | unchanged |
+| `hit_at`: deepest | did not exist | `specs.Deepest x y (specs.fixed_all sy frags) result` |
+| `display_list`: inside | every op inside `w × h` | unchanged; now also covers fixed frags (painted with scroll 0), kind 7 (no op), all layers up to the highest of boxes and frags |
+| `Frag`/`BoxPaint` literals in the specs | | gain `fix = false` (`specs/Flow.antt`, `specs/Inline.antt`); `va_up` gains `valign` 6 (`min vbase h`) |
 
 ### The theorems' wording, wave 44 → wave 48
 
@@ -413,6 +494,25 @@ formatting context's root).
   - **shrink-to-fit**: that `fit_w` is the content's preferred width (it is defined as a scan of
     the items; the tests and the model agree with it, Chrome agrees on the corpus pages).
   - Float placement against browsers: render's corpus pages 21-24 against headless Chrome.
+- **Wave 56, only tested (no theorem)**: everything `layout_full` does on a page that is not
+  `plain`: that inline-blocks, tables, positioned boxes are placed as described above; that the
+  cells of a row do not overlap and stay inside the table horizontally, that rows do not overlap,
+  that every word of a cell lies in its cell; that every text byte is still shown once (the
+  `covered` statement) when nested runs are spliced; that a fixed box stays put under scroll
+  (painting with scroll 0 is in the code, not in a theorem); that `distribute` sums to the
+  table's inner width. Evidence:
+  - `model/model.py` ports `layout_full` (`drive`, `table`, `place_abs`, …) and the new painter;
+    `model/check.py` runs the demo's random pages from seed 1000000 on (inline-blocks with
+    nested inline-blocks and images, tables of 1-3 rows × 1-3 cells with captions, missing rows,
+    colspan 2, random valign and border-spacing, relative/absolute/fixed blocks with random
+    px/% offsets, negative offsets, z-index -2..2 and nested contents, the body relatively
+    positioned at times; painted scrolled 0, 150 or 300 px): **seeds 1000000-1000199 (164288
+    frags) identical byte for byte**, and seeds 1-100 still identical (`plain` pages).
+  - Unit tests `w56_inline_block` (shrink-to-fit width, position on the line, baseline),
+    `w56_table` (column widths, spacing, rows stacked, table size), `w56_distribute`,
+    `w56_relative`, `w56_absolute`, `w56_fixed`, `w56_hit_fixed`, `w56_hit_unscrolled`.
+  - render's corpus pages (form, data table, card grid, fixed header with badge, dropdown)
+    against headless Chrome (render's README).
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
@@ -429,16 +529,30 @@ formatting context's root).
   the same layer paints in document order.
 - **Clearance and containment are not theorems** (see "only tested"), nor is "a block
   formatting context's box misses the floats of its context".
-- **Positioning (item 5) and tables (item 6): missing** (not started). css's `position` (67),
-  `top/right/bottom/left` (68–71), `z-index` (72) have no counterpart.
-- **Inline-block (wave 53 item 5): missing**, not started (still laid out as inline, its box
-  properties ignored; decorated inline boxes give a similar look for single-line content). An atomic
-  inline-block needs a sub-layout of its contents (shrink-to-fit widths from two sub-layouts),
-  i.e. layout calling itself from inside `step`; the spec can take it as a fuel-indexed parameter,
-  but the code's `step → open_el → layout` recursion and the `placed` forest for a piece that
-  holds a forest (a `Pcs`/`Blocks` mutual inductive) were more than this wave had room for.
-- **Negative margins (wave 53 item 7): missing**, not started (boxes' `Len` has no sign; map
-  css's negative margins to 0). **Positioning (wave 53 item 6)** likewise not started.
+- **Wave 56: no theorem for the new features** (see "only tested"). `layout_full` has no spec
+  function for non-plain pages (it is not `specs.layout` of anything); a spec would need the
+  machine's state to carry nested runs (`Placed` with a forest inside a piece) and a `covered`
+  invariant across splicing. The theorems that stay unconditional are `hit`/`hit_at` `deepest`
+  and `display_list` `inside`.
+- **Tables, missing**: `rowspan` (cells span one row), `border-collapse` (always separate),
+  `table-layout: fixed` (always automatic), `vertical-align: baseline` for cells (laid out as
+  top), percentage cell/column widths (auto), `<col>` widths (columns are skipped), caption
+  side (always above), `empty-cells`, separate horizontal and vertical `border-spacing`.
+- **Positioning, simplifications**: `sticky` is relative; vertical % offsets of relative boxes
+  count as 0; an absolute box's containing block for an inline ancestor is the box around its
+  pieces (not the first/last fragment rule); `right`/`bottom` with an auto size are resolved
+  after shrink-to-fit; z-index makes no stacking contexts beyond layers (a positioned box inside
+  another adds 1 to the layer, an inner z-index does not escape); fixed boxes inside an
+  inline-block, table cell or absolute box act as absolute; `clip`, `overflow` on the
+  containing block does not clip positioned descendants by containing block (they are clipped
+  by their flow ancestors' frags); absolute frags come after the flow's (not in post-order).
+- **Inline-block, simplifications**: its preferred width uses `fl_u` (the float rule, with its
+  simplifications above); its baseline is its last line's in layer 0; `vertical-align` lengths
+  are absent.
+- **Negative margins: missing** (boxes' `Len` has no sign; render maps negative margins to 0).
+  **Floated `img`** (wave 56 item 5): done in render, not here: a floated `img` becomes a
+  floated block wrapper (the image's margins, its own size auto, no padding or borders) holding
+  the `Img` with its margins zeroed, so boxes' float rules apply unchanged.
 - Inline boxes: vertical-align applies to images only (text and markers stay on the baseline);
   no sub/super or lengths; the inline box's vertical extent is its font's em box (not the line
   height), drawn from the line's baseline; a decorated element that holds blocks is not split
@@ -511,6 +625,24 @@ Wave 53 (each built with `tools/rbuild build //boxes:boxes`, then reverted):
 | M7: a block formatting context's root is not grown around its floats (code, spec, lemma terms) | none | **builds**: containment is only tested |
 
 
+Wave 56 (each built with `tools/rbuild build //boxes:boxes`, then reverted; script
+`mut/run.py` in the scratch directory):
+
+| mutation | theorem | result |
+|---|---|---|
+| M1: `new_st` ignores `position` (code only) | `plain ≡ specs.plain` (the premise of every `layout_full` clause) | fails: goal of `compose-new_st` unproved |
+| M5: `layout_full` drives plain pages too (`if plain(items) && vw > 100000`) | `layout_full` `plain`, `placed`, … | fails: `compose-layout_full` goals unproved (`drive` has no spec) |
+| M2: `hit_at` picks over unshifted frags (code only) | `hit_at ≡ specs.hit_at` | fails: goal of `hit-hit_at_go` unproved |
+| M3: `fixup` does not move fixed frags (code only) | `fixup ≡ specs.fixup` | fails: goal of `hit-fixup` unproved |
+| M6: `hit_at` ignores fixed boxes in code, spec and loop invariant (`hit x y fs`) | `hit_at` `deepest` (stated over `fixed_all sy frags`) | fails: `proofs/Paint.antt` (`frags` expected, `map (fixup sy) frags` found) |
+| M4: `clip` does not cut the right edge (`x1 = xe`) | `display_list` `inside` | fails: goal of `paint-clip` unproved |
+| T1: table columns lose their `border-spacing` (`colx` without `sp`) | none | **builds**; unit test `w56_table` fails |
+| T2: relative offsets ignored for boxes (`shift_tree(l, q, 0, 0, zl)`) | none | **builds**; `w56_relative` and `w56_absolute` fail |
+| T3: an inline-block's baseline is its bottom edge | none | **builds**; `w56_inline_block` fails |
+
+T1-T3 show what "only tested" means here: nothing in the build checks the new layout; the unit
+tests and the model cross-check do.
+
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
 css (`system/css`) computes per element: `color`, `background`, `weight`, `italic`,
@@ -576,8 +708,9 @@ and `auto` for margins; `padding-top/right/bottom`; borders; `box-sizing`; `line
 
 - `src/`: `lib.rt` (types), `font.rt` (`Fonts`, `Console`), `fontset.rt` (`FontSet`), `width.rt`,
   `flow.rt` (block machine, floats, clear, shrink-to-fit), `float.rt` (float room and placement,
-  wave 53), `inline.rt` (inline formatting), `hit.rt`, `paint.rt`, `tests.rt`.
-- `specs/`: `Metrics` (`FM`, `console_fm`, `key_of`), `Fonts` (`fpick`, `fontset_fm`), `Width`,
+  wave 53), `inline.rt` (inline formatting), `compose.rt` (wave 56: `layout_full`, inline-blocks,
+  tables, positioning), `hit.rt`, `paint.rt`, `tests.rt`.
+- `specs/`: `Compose` (wave 56: `new_st`, `new_it`, `plain`), `Metrics` (`FM`, `console_fm`, `key_of`), `Fonts` (`fpick`, `fontset_fm`), `Width`,
   `Inline`, `Flow` (the machine), `Float` (wave 53: `band`, `fl_x`, `fok`, `cbot`), `Geometry`
   (`Placed`, `FloatsOk`, `LinesClear`), `Cover` (`visible`, `words_text`), `Hit`,
   `Paint` (`blend`, `mask_px`, `pic_px`, `paint_all`).

@@ -2342,3 +2342,43 @@ From `image` on the display:
   when `fok` (disjoint from every earlier float of its context, inside its containing block)
   holds makes `FloatsOk` an invariant proved by one fold lemma; how often the check fails is a
   test question (the model counts it: never, over 1429 floats in 199 random pages).
+
+## boxes and render wave 56 (boxpos)
+
+- **(boxpos) A new entry point with conditional clauses keeps old theorems without proving new
+  ones**: `layout_full = if plain(items) { layout_with(..) } else { drive(..) }` with clauses
+  `specs.plain items ≡ true → <layout_with's clause>` proves automatically (the `if` gives the
+  premise); callers restate their own clauses with the same premise (render's `laid`, `covered`,
+  `shown`: `λ pl. known.layout_full-l.ensures.covered (rw (known.as_slice.ensures.value, pl)
+  refl) ∙ …`). Keep the predicate (`plain`) a total spec function with a code twin and a
+  one-line loop invariant (`plain now.items.now ≡ plain now.it-iterator`).
+- **(boxpos) Driving the proved machine from outside**: making `init`, `step`, `close_el`,
+  `bound` `pub(crate)` and calling `step` item by item lets a new module intercept items
+  (substitute an `Image` placeholder, skip a subtree, rewrite a style) with no change to the
+  machine's proofs. Nested runs are then plain recursion with a fuel parameter.
+- **(boxpos) Mutual recursion needs one size abbrev per function, all with the same measure
+  shape**: `drive 4f+3`, `table 4f+2`, `place_abs 4f+2`, `drive_root 4f+1` (each calls the
+  others with `fuel - 1` or the same fuel and a smaller constant). The binder names and order in
+  `M-f-size` are copied from the error message's `given.M-f-size-type`.
+- **(boxpos) Saturating everything is the fastest way through overflow goals in layout code**:
+  `s32`, `add32`, `addi` (i64 with clamp), `cut40` (`min v 2^40`), `saturating_sub(1)` for
+  "last index", and clamped slice bounds (`let hi2 = min(a.hi, len); let lo2 = min(a.lo + 1,
+  hi2); &items[lo2..hi2]`); none of these needed a lemma.
+- **(boxpos) A clause about a mapped list needs an abbrev to name `map`**: `std.List.map` cannot
+  be written in an `ensures`; `abbrev pub fixed_all sy fs = map (fixup sy) fs` in a spec file
+  can, and the loop invariant is `foldl pick … (map (fixup now.sy) now.f-iterator)`.
+- **(boxpos) Proving a `deepest`-style clause for a variant**: split the function into a helper
+  with only the value clause (proved by the loop), and prove the property clause in
+  `proofs/*.antt` by `subst (λ r. Deepest x y (fixed_all sy frags) r) (sym
+  known.hit_at_go.ensures.value) (hit-deepest x y (fixed_all sy frags))`, reusing the old lemma
+  on the transformed list.
+- **(boxpos) A backward scan inside a loop needs its index bound in the invariant**:
+  `while pj > 0 && l.frags[pj - 1].depth > g.depth { pj -= 1; … }` needed `now.pj ≤ length
+  frags` in `loop-pj` (with measure `now.pj`) for the `pj - 1` index goal.
+- **(boxpos) Tests indexing results**: give a test helper `ensures { (result.0 < 2^32) × … }` so
+  sums in `assert!` have no overflow goals, and return the item rather than an index into a
+  `Vec` to avoid in-bounds goals (`hit_at` returns the item already).
+- **(boxpos) A Python port that mirrors the code line by line was pixel-identical on the first
+  run** for 1500 lines of composition code: port from the code (not the README), keep the
+  same names and the same saturations, and let `check.py` count the features exercised (frags
+  with `fix`, kind 7, layers ≥ 128, cells) so that "0 differ" is not vacuous.
