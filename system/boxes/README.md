@@ -613,6 +613,16 @@ formatting context's root).
     `w56_relative`, `w56_absolute`, `w56_fixed`, `w56_hit_fixed`, `w56_hit_unscrolled`.
   - render's corpus pages (form, data table, card grid, fixed header with badge, dropdown)
     against headless Chrome (render's README).
+- **Wave 59, only tested (no theorem)**: of item 3, the lemmas of `lemmas/Geom.antt` cover two
+  cells' slots in a row, rows stacked in order, an absolute box's left edge and given width; not
+  proved: that nested inline-block frags stay inside their kind 7 frame, that a fixed box ignores
+  scroll and a relative one is its static place shifted (stated in the spec, `fixup`,
+  `shift_tree`, not as lemmas), that the cells stay inside the table horizontally, that
+  `distribute` sums to the inner width, and that the flow around the new boxes still satisfies
+  `Placed`/`FloatsOk`/`LinesClear` (proved for plain pages only). Item 5's behaviour (a table
+  beside floats, the page height, the caption's centring) is tested: model and demo identical on
+  seeds 1-60 and 1000000-1000199 (0 of 189803 frags differ), and the corpus pages against headless
+  Chrome (`file://`, contact sheet in the wave's scratch directory).
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
@@ -645,6 +655,9 @@ formatting context's root).
   inline-block, table cell or absolute box act as absolute; `clip`, `overflow` on the
   containing block does not clip positioned descendants by containing block (they are clipped
   by their flow ancestors' frags); absolute frags come after the flow's (not in post-order).
+  Wave 59: a table beside floats has a placeholder with `overflow` 1, so an absolutely positioned
+  box inside it is clipped to the table's box; a table that does not fit beside the floats goes
+  below them all (Chrome may also place it lower beside a shorter float).
 - **Inline-block, simplifications**: its preferred width uses `fl_u` (the float rule, with its
   simplifications above); its baseline is its last line's in layer 0; `vertical-align` lengths
   are absent.
@@ -747,14 +760,15 @@ Wave 59 (code only, the spec left as it is, each checked with `tools/rbuild run
 
 | mutation | theorem | result |
 |---|---|---|
-| T1: `t_colx` without `sp` (`x = 0`, `x = cut40(sa(x, colw[j]))`) | `layout_full ≡ specs.layout_full` | T1_RESULT |
-| T2: `place_rel` calls `shift_tree(l, q, 0, 0, zl)` | `layout_full ≡ specs.layout_full` | T2_RESULT |
-| T3: an inline-block's baseline is its bottom (`last_base` replaced by `h`) | `layout_full ≡ specs.layout_full` | T3_RESULT |
+| T1: `t_colx` without `sp` (`x = 0`, `x = cut40(sa(x, colw[j]))`) | `layout_full ≡ specs.layout_full` | fails: goal of `compose-t_colx` unproved |
+| T2: `place_rel` calls `shift_tree(l, q, 0, 0, zl)` | `layout_full ≡ specs.layout_full` | fails: goal of `compose-place_rel` unproved |
+| T3: an inline-block's baseline is its bottom (`last_base` replaced by `h`) | `layout_full ≡ specs.layout_full` | fails: goal of `compose-nest` unproved |
 
 T1-T3 now fail the build: the code of every page equals the spec, so a change of the code alone
 leaves a goal unproved. A change made in code and spec together is caught only where a theorem
-speaks of it: T1 in both would break `cells-apart` and `colx-at` (`lemmas/Geom.antt`), T2 and T3
-in both would build (no theorem states relative offsets or inline-block baselines).
+speaks of it: T1 in both (`cx_step` and the code without the spacing after each column) fails
+in `cx-run` (`lemmas/Geom.antt`, which `colx-at` and `cells-apart` use); T2 and T3 in both would
+build (no theorem states relative offsets or inline-block baselines; not run).
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
