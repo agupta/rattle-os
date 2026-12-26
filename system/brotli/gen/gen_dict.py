@@ -41,5 +41,20 @@ for k in range(13):
         out.append('    ' + ', '.join(str(x) for x in ch[i:i + 32]) + ',')
     out.append('];')
     out.append('')
+# The transforms (Appendix B): the distinct prefixes and suffixes one after the other in AFF,
+# affix i being AFF[AFF_OFF[i]..AFF_OFF[i + 1]]; transform t is TR_PRE[t], TR_TYPE[t], TR_SUF[t].
+aff = sorted(set([a for a, _, _ in trs] + [c for _, _, c in trs]), key=lambda x: (len(x), x))
+offs = [0]
+for a in aff:
+    offs.append(offs[-1] + len(a))
+def arr(name, ty, xs, note):
+    out.append('/// ' + note)
+    out.append('pub const %s: [%s; %d] = [%s];' % (name, ty, len(xs), ', '.join(str(x) for x in xs)))
+    out.append('')
+arr('AFF', 'u8', b''.join(aff), 'The prefixes and suffixes of the transforms (Appendix B), one after the other.')
+arr('AFF_OFF', 'u8', offs, 'Where each of them starts in AFF; the last entry is the length of AFF.')
+arr('TR_PRE', 'u8', [aff.index(a) for a, _, _ in trs], 'The prefix of each transform.')
+arr('TR_TYPE', 'u8', [b for _, b, _ in trs], 'The type of each transform: 0 identity, 1 - 9 omit the last 1 - 9 bytes, 10 uppercase the first, 11 uppercase all, 12 - 20 omit the first 1 - 9 bytes.')
+arr('TR_SUF', 'u8', [aff.index(c) for _, _, c in trs], 'The suffix of each transform.')
 open(os.path.join(HERE, '..', 'src', 'dict.rt'), 'w').write('\n'.join(out))
 print('ok', len(data))
