@@ -1,0 +1,235 @@
+#![targets("x86_64-linux")]
+
+//! `vector_demo run CMDS OUT`: runs the drawing commands of the text file CMDS (one per line, a
+//! letter and decimal numbers, `model/cmds.py` documents them) and writes the pixmap to OUT: two
+//! little-endian u32 (width, height), then every pixel as a little-endian u32 (premultiplied
+//! 0xAARRGGBB). `model/check.py` runs the same commands through the Python model and compares
+//! every pixel.
+//!
+//! The drawing is proved by `vector`'s contracts; the parsing and file handling here are merely
+//! proved safe.
+
+use std::io;
+use std::os::linux;
+use vector::{Clip, Mat, Path, Pixmap, Shade};
+
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`.
+const READ_ONLY: u32 = 0x80100;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+const WINDOW: usize = 65536;
+/// The most read from a file.
+const MOST: usize = 1 << 26;
+
+fn say(t: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, t) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+/// `name` with a zero byte after it, if that is a path the kernel takes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// A whole file, up to `MOST` bytes.
+fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fd = answer as u32;
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < MOST {
+        let got = linux::pread64(fd, buffer.as_mut_slice(), bytes.len());
+        if got < 0 {
+            return None;
+        }
+        let count = got as usize;
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+    Some(bytes)
+}
+
+fn create(path: &[u8]) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, CREATE, MODE);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// A line's words: the first byte, then decimal numbers (each cut to u64).
+#[total]
+fn words(line: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut v: u64 = 0;
+    let mut inside = false;
+    let mut first = true;
+    for &b in line {
+        if first {
+            out.push(b as u64);
+            first = false;
+        } else if b >= b'0' && b <= b'9' {
+            let d = (b - b'0') as u64;
+            v = if v < 1_000_000_000_000_000_000 { v * 10 + d } else { v };
+            inside = true;
+        } else if inside {
+            out.push(v);
+            v = 0;
+            inside = false;
+        }
+    }
+    if inside {
+        out.push(v);
+    }
+    out
+}
+
+#[total]
+fn arg(w: &[u64], i: usize) -> u64 {
+    if i < w.len() { w[i] } else { 0 }
+}
+
+fn le32(out: &mut Vec<u8>, v: u64) {
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216 % 256) as u8);
+}
+
+/// Runs the commands; the final pixmap.
+fn run(text: &[u8]) -> Pixmap {
+    let mut pm = Pixmap::new(1, 1);
+    let mut m = Mat { a: 2147483648 + 65536, b: 2147483648, c: 2147483648, d: 2147483648 + 65536, e: 4294967296, f: 4294967296 };
+    let mut p = Path::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < text.len() {
+        if text[i] == b'\n' {
+            let w = words(text.split_at(i).0.split_at(start).1);
+            start = i + 1;
+            let op = arg(&w, 0);
+            if op == b'C' as u64 {
+                pm = Pixmap::new(arg(&w, 1) as usize, arg(&w, 2) as usize);
+            } else if op == b'M' as u64 {
+                m = Mat { a: arg(&w, 1), b: arg(&w, 2), c: arg(&w, 3), d: arg(&w, 4), e: arg(&w, 5), f: arg(&w, 6) };
+            } else if op == b'P' as u64 {
+                p = Path::new();
+            } else if op == b'm' as u64 {
+                p.move_to(&m, arg(&w, 1), arg(&w, 2));
+            } else if op == b'l' as u64 {
+                p.line_to(&m, arg(&w, 1), arg(&w, 2));
+            } else if op == b'q' as u64 {
+                p.quad_to(&m, arg(&w, 1), arg(&w, 2), arg(&w, 3), arg(&w, 4));
+            } else if op == b'c' as u64 {
+                p.cubic_to(&m, arg(&w, 1), arg(&w, 2), arg(&w, 3), arg(&w, 4), arg(&w, 5), arg(&w, 6));
+            } else if op == b'z' as u64 {
+                p.close();
+            } else if op == b'r' as u64 {
+                p.rect(&m, arg(&w, 1), arg(&w, 2), arg(&w, 3), arg(&w, 4));
+            } else if op == b'o' as u64 {
+                p.round_rect(&m, arg(&w, 1), arg(&w, 2), arg(&w, 3), arg(&w, 4), arg(&w, 5));
+            } else if op == b'a' as u64 {
+                p.arc(&m, arg(&w, 1), arg(&w, 2), arg(&w, 3), arg(&w, 4), arg(&w, 5), arg(&w, 6) != 0);
+            } else if op == b'e' as u64 {
+                p.ellipse(&m, arg(&w, 1), arg(&w, 2), arg(&w, 3), arg(&w, 4), arg(&w, 5), arg(&w, 6), arg(&w, 7), arg(&w, 8) != 0);
+            } else if op == b'F' as u64 {
+                let es = vector::fill_edges(&p.pts);
+                let cl = Clip { x: arg(&w, 4) as usize, y: arg(&w, 5) as usize, w: arg(&w, 6) as usize, h: arg(&w, 7) as usize };
+                let sh = Shade { color: (arg(&w, 2) % 4294967296) as u32, alpha: (arg(&w, 3) % 4294967296) as u32 };
+                let none: Vec<u8> = Vec::new();
+                vector::fill(&mut pm, &es, arg(&w, 1) != 0, cl, &none, &sh);
+            }
+        }
+        i += 1;
+    }
+    pm
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let (mode, iname, oname) = match (arguments.next_bytes(), arguments.next_bytes(), arguments.next_bytes()) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => {
+            say(b"vector_demo: run CMDS OUT\n");
+            return 2;
+        }
+    };
+    if mode != b"run" {
+        say(b"vector_demo: run CMDS OUT\n");
+        return 2;
+    }
+    let ipath = match c_path(&iname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let text = match read_file(&ipath) {
+        Some(b) => b,
+        None => {
+            say(b"vector_demo: can't read the commands\n");
+            return 1;
+        }
+    };
+    let pm = run(&text);
+    let mut out = Vec::new();
+    le32(&mut out, pm.width as u64);
+    le32(&mut out, pm.height as u64);
+    for &v in pm.pixels.as_slice() {
+        le32(&mut out, v as u64);
+    }
+    let opath = match c_path(&oname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let file = match create(&opath) {
+        Some(f) => f,
+        None => {
+            say(b"vector_demo: can't create the output\n");
+            return 1;
+        }
+    };
+    match io::write_all(file, &out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

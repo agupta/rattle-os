@@ -1,0 +1,253 @@
+-- PATHS. A path is a list of device points (24.8, biased by Z: specs/Geom.antt), each a move (kind
+-- 0, starts a subpath), a line (kind 1) or a close (kind 2, no coordinates); with its current
+-- point, its subpath's start and whether it has a current point. Methods take user coordinates
+-- and a transform; points are mapped at once (as the canvas does) and curves are flattened in
+-- device space into lines.
+--
+-- FLATTENING. A quadratic Bézier a, c, b is cut into n equal steps of t: the points
+-- ((n-k)² a + 2k(n-k) c + k² b) / n², k = 1..n, rounded to nearest; a cubic a, b, c, d likewise
+-- with ((n-k)³ a + 3k(n-k)² b + 3k²(n-k) c + k³ d) / n³ (each cut to LIM, which only acts on
+-- points that are not coordinates; every point a path makes is one). n is the least number in 1..1024 with
+-- D ≤ 128 n², where D = dd for a quadratic and 3 dd for a cubic, dd the largest second
+-- difference |p0 - 2 p1 + p2| of the control points over both coordinates (clause `fine` of
+-- `nseg`). The second derivative of a quadratic is 2 (a - 2c + b), of a cubic at most 6 · dd in
+-- size, per coordinate; the chord of a step of length 1/n then strays from the curve by at most
+-- max|B''| / (8 n²) per coordinate: dd / (4 n²) resp. 3 dd / (4 n²) ≤ 32 units = 1/8 pixel per
+-- coordinate, so ≤ √2 / 8 < 0.18 pixel, plus 1/512 pixel of rounding: under 1/4 pixel. (The
+-- interpolation bound is a fact about real functions; it is not formalised.) With n = 1024 (only
+-- for curves whose control polygon bends by over ~44 million units) the bound is D / (4 · 1024²).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.vector.types use Mat, Pt, CS, PP, Path, Edge
+from Rattle.vector.specs.Raster use absdiff
+from Rattle.vector.specs.Geom use K, K2, ZB, LIMB, cc, ck, cadd, apply, compose, translation, scaling, rotation, cossin
+
+abbrev pub origin : Pt
+origin = record { x = ZB; y = ZB }
+
+abbrev pub empty_path : Path
+empty_path = record { pts = []; cur = origin; start = origin; has = false }
+
+abbrev pub mv : Pt → PP
+mv p = record { x = p.x; y = p.y; kind = 0 }
+
+abbrev pub ln : Pt → PP
+ln p = record { x = p.x; y = p.y; kind = 1 }
+
+abbrev pub clp : PP
+clp = record { x = 0; y = 0; kind = 2 }
+
+-- On device points.
+abbrev pub dmove : Path → Pt → Path
+dmove p d = record { pts = p.pts ++ [ mv d ]; cur = d; start = d; has = true }
+
+abbrev pub dline : Path → Pt → Path
+dline p d = cond p.has (record { pts = p.pts ++ [ ln d ]; cur = d; start = p.start; has = true }) (dmove p d)
+
+abbrev pub dclose : Path → Path
+dclose p = cond p.has (record { pts = p.pts ++ [ clp ]; cur = p.start; start = p.start; has = true }) p
+
+abbrev pub ensure : Path → Pt → Path
+ensure p d = cond p.has p (dmove p d)
+
+-- THE NUMBER OF STEPS: the least n in n0 .. n0 + f with D ≤ 128 n² (or n0 + f).
+abbrev pub nsq : ℕ → ℕ → ℕ → ℕ
+nsq D n zero = n
+nsq D n (suc f) = cond (leb D (128 * n * n)) n (nsq D (n + 1) f)
+
+abbrev pub nseg : ℕ → ℕ
+nseg D = nsq D 1 1023
+
+abbrev pub sd : ℕ → ℕ → ℕ → ℕ
+sd a c b = absdiff (cc a + cc b) (2 * cc c)
+
+-- A QUADRATIC from a through c to b.
+abbrev pub qv : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+qv a c b n k = min (((n - k) * (n - k) * a + 2 * k * (n - k) * c + k * k * b + n * n / 2) / (n * n)) LIMB
+
+abbrev pub qgo : Pt → Pt → Pt → ℕ → ℕ → ℕ → List PP
+qgo a c b n k zero = []
+qgo a c b n k (suc f) = ln (record { x = qv a.x c.x b.x n k; y = qv a.y c.y b.y n k }) ∷ qgo a c b n (k + 1) f
+
+abbrev pub qn : Pt → Pt → Pt → ℕ
+qn a c b = nseg (max (sd a.x c.x b.x) (sd a.y c.y b.y))
+
+abbrev pub quad_pts : Pt → Pt → Pt → List PP
+quad_pts a c b = qgo a c b (qn a c b) 1 (qn a c b)
+
+abbrev pub qto : Path → Pt → Pt → Path
+qto p c b = record { pts = p.pts ++ quad_pts p.cur c b; cur = b; start = p.start; has = true }
+
+-- A CUBIC from a through b and c to d.
+abbrev pub cv : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+cv a b c d n k =
+    min (((n - k) * (n - k) * (n - k) * a + 3 * k * (n - k) * (n - k) * b + 3 * k * k * (n - k) * c + k * k * k * d
+       + n * n * n / 2) / (n * n * n)) LIMB
+
+abbrev pub cgo : Pt → Pt → Pt → Pt → ℕ → ℕ → ℕ → List PP
+cgo a b c d n k zero = []
+cgo a b c d n k (suc f) =
+    ln (record { x = cv a.x b.x c.x d.x n k; y = cv a.y b.y c.y d.y n k }) ∷ cgo a b c d n (k + 1) f
+
+abbrev pub cn : Pt → Pt → Pt → Pt → ℕ
+cn a b c d = nseg (3 * max (max (sd a.x b.x c.x) (sd b.x c.x d.x)) (max (sd a.y b.y c.y) (sd b.y c.y d.y)))
+
+abbrev pub cubic_pts : Pt → Pt → Pt → Pt → List PP
+cubic_pts a b c d = cgo a b c d (cn a b c d) 1 (cn a b c d)
+
+abbrev pub cto : Path → Pt → Pt → Pt → Path
+cto p b c d = record { pts = p.pts ++ cubic_pts p.cur b c d; cur = d; start = p.start; has = true }
+
+-- THE METHODS, on user coordinates under the transform m.
+abbrev pub move_to : Mat → Path → ℕ → ℕ → Path
+move_to m p x y = dmove p (apply m x y)
+
+abbrev pub line_to : Mat → Path → ℕ → ℕ → Path
+line_to m p x y = dline p (apply m x y)
+
+abbrev pub quad_to : Mat → Path → ℕ → ℕ → ℕ → ℕ → Path
+quad_to m p cx cy x y = qto (ensure p (apply m cx cy)) (apply m cx cy) (apply m x y)
+
+abbrev pub cubic_to : Mat → Path → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Path
+cubic_to m p bx by cx cy x y = cto (ensure p (apply m bx by)) (apply m bx by) (apply m cx cy) (apply m x y)
+
+abbrev pub close : Path → Path
+close p = dclose p
+
+-- rect(x, y, w, h), w and h lengths biased by Z (they may be negative): the four corners as a
+-- closed subpath, then a new subpath at (x, y).
+abbrev pub rect : Mat → Path → ℕ → ℕ → ℕ → ℕ → Path
+rect m p x y w h =
+    dmove (dclose (dline (dline (dline (dmove p (apply m x y)) (apply m (cadd x w) y)) (apply m (cadd x w) (cadd y h)))
+      (apply m x (cadd y h)))) (apply m x y)
+
+-- ARCS. Angles are 16.16 radians biased by K. The sweep (16.16, unbiased) of an arc from a0 to
+-- a1: clockwise (ccw false, angles increasing) it is a1 - a0 taken modulo TP = round(2π · 65536)
+-- into [0, TP), or a whole turn TP if a1 - a0 ≥ TP; anticlockwise the same with a0 - a1.
+abbrev pub TP : ℕ
+TP = 411775
+
+abbrev pub QT : ℕ
+QT = 102944
+
+abbrev pub sweep_of : ℕ → ℕ → ℕ
+sweep_of hi lo = cond (leb TP (ck hi - ck lo)) TP (((ck hi - ck lo) + (TP - (ck lo - ck hi) % TP)) % TP)
+
+abbrev pub sweep : ℕ → ℕ → Bool → ℕ
+sweep a0 a1 ccw = cond ccw (sweep_of a0 a1) (sweep_of a1 a0)
+
+-- The arc is cut into n ≤ 4 pieces of at most a quarter turn, each a cubic: the unit circle's
+-- points at the piece's ends, and control points along the tangents at distance h = 4/3 ·
+-- tan(φ / 4), φ the piece's angle (the usual approximation; its radial error is under 2.8 · 10^-4
+-- of the radius for a quarter turn).
+abbrev pub npieces : ℕ → ℕ
+npieces sw = min 4 (max 1 ((sw + QT - 1) / QT))
+
+abbrev pub handle : ℕ → ℕ
+handle phi =
+    (8 * ((cossin (K + phi / 4)).s - K) * 65536 + 3 * ((cossin (K + phi / 4)).c - K))
+      / (6 * ((cossin (K + phi / 4)).c - K))
+
+-- The point at angle t on the unit circle, in unit coordinates (1.0 = 2^16, biased by Z).
+abbrev pub upt : CS → Pt
+upt t = record { x = ck t.c + (ZB - K); y = ck t.s + (ZB - K) }
+
+-- h · v (v a 16.16 number biased by K) as a coordinate offset biased by Z, rounded; and minus it.
+abbrev pub hoff : ℕ → ℕ → ℕ
+hoff h v = ((ck h * ck v + ZB * 65536 + 32768) - ck h * K) / 65536
+
+abbrev pub negz : ℕ → ℕ
+negz o = (2 * ZB) - o
+
+abbrev pub ang : ℕ → Bool → ℕ → ℕ
+ang a0 cw d = cond cw (min (ck a0 + d) K2) (ck a0 - d)
+
+-- One piece from the unit point of ta to that of tb (cw: angles increasing), mapped by L.
+abbrev pub piece : Mat → Path → Bool → ℕ → CS → CS → Path
+piece L p cw h ta tb =
+    cto p
+      (apply L (cadd (upt ta).x (cond cw (negz (hoff h ta.s)) (hoff h ta.s))) (cadd (upt ta).y (cond cw (hoff h ta.c) (negz (hoff h ta.c)))))
+      (apply L (cadd (upt tb).x (cond cw (hoff h tb.s) (negz (hoff h tb.s)))) (cadd (upt tb).y (cond cw (negz (hoff h tb.c)) (hoff h tb.c))))
+      (apply L (upt tb).x (upt tb).y)
+
+abbrev pub arcs : Mat → Path → ℕ → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → Path
+arcs L p a0 cw phi sw h k zero = p
+arcs L p a0 cw phi sw h k (suc f) =
+    arcs L (piece L p cw h (cossin (ang a0 cw (k * phi))) (cossin (ang a0 cw (cond (eqb f 0) sw ((k + 1) * phi)))))
+      a0 cw phi sw h (k + 1) f
+
+-- The ellipse's matrix: m · translate(cx, cy) · rotate(rot) · scale(rx, ry). The unit circle has
+-- radius 2^16 units, so a radius r (24.8, cut to K) is the 16.16 scale factor r / 2^16, whose
+-- biased entry is K + r.
+abbrev pub emat : Mat → ℕ → ℕ → ℕ → ℕ → ℕ → Mat
+emat m cx cy rx ry rot =
+    compose (compose (compose m (translation cx cy)) (rotation (cossin rot))) (scaling (K + min rx K) (K + min ry K))
+
+-- ellipse(cx, cy, rx, ry, rotation, a0, a1, ccw): a line (or a move, with no current point) to
+-- the start, then the pieces.
+abbrev pub ellipse_with : Mat → Path → ℕ → ℕ → Bool → Path
+ellipse_with L p a0 sw cw =
+    arcs L (dline p (apply L (upt (cossin a0)).x (upt (cossin a0)).y)) a0 cw (sw / npieces sw) sw
+      (handle (sw / npieces sw)) 0 (npieces sw)
+
+abbrev pub ellipse : Mat → Path → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Path
+ellipse m p cx cy rx ry rot a0 a1 ccw = ellipse_with (emat m cx cy rx ry rot) p a0 (sweep a0 a1 ccw) (not ccw)
+
+abbrev pub arc : Mat → Path → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Path
+arc m p cx cy r a0 a1 ccw = ellipse m p cx cy r r K a0 a1 ccw
+
+-- ROUNDED RECTANGLES: roundRect(x, y, w, h, r) with one radius r (a 24.8 length) for all corners,
+-- cut to half the smaller side; the corners are quarter circles drawn as cubics with handles
+-- κ r, κ = 36195 / 65536 ≈ 4/3 (√2 - 1). The rectangle is normalised (x0 < x1, y0 < y1) and run
+-- clockwise from (x0 + r, y0); then a new subpath at (x, y).
+abbrev pub kap : ℕ → ℕ
+kap r = (r * 36195 + 32768) / 65536
+
+abbrev pub rr_go : Mat → Path → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Path
+rr_go m p x0 y0 x1 y1 r k =
+    dclose
+      (cto (dline
+        (cto (dline
+          (cto (dline
+            (cto (dline (dmove p (apply m (x0 + r) y0)) (apply m (x1 - r) y0))
+              (apply m ((x1 - r) + k) y0) (apply m x1 ((y0 + r) - k)) (apply m x1 (y0 + r)))
+            (apply m x1 (y1 - r)))
+            (apply m x1 ((y1 - r) + k)) (apply m ((x1 - r) + k) y1) (apply m (x1 - r) y1))
+          (apply m (x0 + r) y1))
+          (apply m ((x0 + r) - k) y1) (apply m x0 ((y1 - r) + k)) (apply m x0 (y1 - r)))
+        (apply m x0 (y0 + r)))
+        (apply m x0 ((y0 + r) - k)) (apply m ((x0 + r) - k) y0) (apply m (x0 + r) y0))
+
+abbrev pub rrad : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+rrad x0 y0 x1 y1 r = min (min r ((x1 - x0) / 2)) ((y1 - y0) / 2)
+
+abbrev pub round_rect_n : Mat → Path → ℕ → ℕ → ℕ → ℕ → ℕ → Path
+round_rect_n m p x0 y0 x1 y1 r = rr_go m p x0 y0 x1 y1 (rrad x0 y0 x1 y1 r) (kap (rrad x0 y0 x1 y1 r))
+
+abbrev pub round_rect : Mat → Path → ℕ → ℕ → ℕ → ℕ → ℕ → Path
+round_rect m p x y w h r =
+    dmove (round_rect_n m p (min (cc x) (cadd x w)) (min (cc y) (cadd y h)) (max (cc x) (cadd x w)) (max (cc y) (cadd y h)) (min r 4294967296))
+      (apply m x y)
+
+-- THE EDGES TO FILL: every line, and every subpath closed (a move or the end closes the subpath
+-- before it with an edge back to its start). A line with no current point starts a subpath.
+abbrev pub edge : Pt → Pt → Edge
+edge a b = record { x0 = a.x; y0 = a.y; x1 = b.x; y1 = b.y }
+
+abbrev pub ppt : PP → Pt
+ppt q = record { x = q.x; y = q.y }
+
+abbrev pub fe_go : Pt → Pt → Bool → List PP → List Edge
+fe_go s c h [] = cond h (edge c s ∷ []) []
+fe_go s c h (q ∷ qs) =
+    cond (eqb q.kind 0) (cond h (edge c s ∷ fe_go (ppt q) (ppt q) true qs) (fe_go (ppt q) (ppt q) true qs))
+      (cond (eqb q.kind 1) (cond h (edge c (ppt q) ∷ fe_go s (ppt q) true qs) (fe_go (ppt q) (ppt q) true qs))
+        (cond h (edge c s ∷ fe_go s s true qs) (fe_go s c h qs)))
+
+abbrev pub fill_edges : List PP → List Edge
+fill_edges qs = fe_go origin origin false qs

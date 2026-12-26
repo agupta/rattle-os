@@ -1,0 +1,453 @@
+//! Paths (`specs/Path.antt`): building under a transform, flattening curves, the edges to fill.
+
+use crate::geom::{apply, cadd, cc, ck, compose, cossin};
+use crate::{Edge, Mat, Path, Pt, CS, PP};
+
+const ZB: u64 = 4294967296;
+const K: u64 = 2147483648;
+
+fn absdiff(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.absdiff a b }
+{
+    if a < b { b - a } else { a - b }
+}
+
+fn max2(a: u64, b: u64) -> u64
+    ensures { result ≡ max a b }
+{
+    if a < b { b } else { a }
+}
+
+fn min2(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// `specs.sd`: a second difference of three coordinates.
+fn sd(a: u64, c: u64, b: u64) -> u64
+    ensures { result ≡ specs.sd a c b }
+    ensures small { result ≤ 17179869184 }
+{
+    absdiff(cc(a) + cc(b), 2 * cc(c))
+}
+
+/// The number of flattening steps (`specs.nseg`): the least n in 1..1024 with `dd ≤ 128 n²`.
+pub fn nseg(dd: u64) -> u64
+    ensures value { result ≡ specs.nseg dd }
+    ensures range { (1 ≤ result) × (result ≤ 1024) }
+    ensures fine { (dd ≤ 128 * result * result) ⊎ (result ≡ 1024) }
+{
+    let mut n: u64 = 1;
+    let mut f: u64 = 1023;
+    while f > 0 && dd > 128 * n * n {
+        n += 1;
+        f -= 1;
+    }
+    n
+}
+
+/// `specs.qv`.
+fn qv(a: u64, c: u64, b: u64, n: u64, k: u64) -> u64
+    requires { (1 ≤ n) × (n ≤ 1024) × (k ≤ n) }
+    ensures { result ≡ specs.qv a c b n k }
+{
+    let m = (n - k) as u128;
+    let k2 = k as u128;
+    let n2 = n as u128;
+    let v = (m * m * a as u128 + 2 * k2 * m * c as u128 + k2 * k2 * b as u128 + n2 * n2 / 2) / (n2 * n2);
+    if v < 8589934592 { v as u64 } else { 8589934592 }
+}
+
+/// `specs.cv`.
+fn cv(a: u64, b: u64, c: u64, d: u64, n: u64, k: u64) -> u64
+    requires { (1 ≤ n) × (n ≤ 1024) × (k ≤ n) }
+    ensures { result ≡ specs.cv a b c d n k }
+{
+    let m = (n - k) as u128;
+    let k2 = k as u128;
+    let n2 = n as u128;
+    let mm = m * m;
+    let kk = k2 * k2;
+    let nn = n2 * n2;
+    let w0 = mm * m;
+    let w1 = 3 * k2 * mm;
+    let w2 = 3 * kk * m;
+    let w3 = kk * k2;
+    let n3 = nn * n2;
+    prove! { (w0 ≤ 1073741824) × (w1 ≤ 3221225472) × (w2 ≤ 3221225472) × (w3 ≤ 1073741824) };
+    let t0 = w0 * a as u128;
+    let t1 = w1 * b as u128;
+    let t2 = w2 * c as u128;
+    let t3 = w3 * d as u128;
+    prove! { (t0 < 79228162514264337593543950336) × (t1 < 79228162514264337593543950336) × (t2 < 79228162514264337593543950336) × (t3 < 79228162514264337593543950336) };
+    let v = (t0 + t1 + t2 + t3 + n3 / 2) / n3;
+    if v < 8589934592 { v as u64 } else { 8589934592 }
+}
+
+/// Appends the flattened quadratic a, c, b (`specs.quad_pts`).
+fn push_quad(pts: &mut Vec<PP>, a: Pt, c: Pt, b: Pt)
+    ensures { pts.new ≡ pts.old ++ specs.quad_pts a c b }
+{
+    let n = nseg(max2(sd(a.x, c.x, b.x), sd(a.y, c.y, b.y)));
+    let mut k: u64 = 1;
+    while k <= n {
+        pts.push(PP { x: qv(a.x, c.x, b.x, n, k), y: qv(a.y, c.y, b.y, n, k), kind: 1 });
+        k += 1;
+    }
+}
+
+/// Appends the flattened cubic a, b, c, d (`specs.cubic_pts`).
+fn push_cubic(pts: &mut Vec<PP>, a: Pt, b: Pt, c: Pt, d: Pt)
+    ensures { pts.new ≡ pts.old ++ specs.cubic_pts a b c d }
+{
+    let dd = max2(max2(sd(a.x, b.x, c.x), sd(b.x, c.x, d.x)), max2(sd(a.y, b.y, c.y), sd(b.y, c.y, d.y)));
+    let n = nseg(3 * dd);
+    let mut k: u64 = 1;
+    while k <= n {
+        pts.push(PP { x: cv(a.x, b.x, c.x, d.x, n, k), y: cv(a.y, b.y, c.y, d.y, n, k), kind: 1 });
+        k += 1;
+    }
+}
+
+impl Path {
+    /// An empty path (`specs.empty_path`).
+    pub fn new() -> Path
+        ensures { result ≡ specs.empty_path }
+    {
+        Path { pts: Vec::new(), cur: Pt { x: ZB, y: ZB }, start: Pt { x: ZB, y: ZB }, has: false }
+    }
+
+    /// `specs.dmove`.
+    fn dmove(&mut self, d: Pt)
+        ensures { self.new ≡ specs.dmove self.old d }
+    {
+        self.pts.push(PP { x: d.x, y: d.y, kind: 0 });
+        self.cur = d;
+        self.start = d;
+        self.has = true;
+    }
+
+    /// `specs.dline`.
+    fn dline(&mut self, d: Pt)
+        ensures { self.new ≡ specs.dline self.old d }
+    {
+        if self.has {
+            self.pts.push(PP { x: d.x, y: d.y, kind: 1 });
+            self.cur = d;
+        } else {
+            self.dmove(d);
+        }
+    }
+
+    /// `specs.dclose`.
+    fn dclose(&mut self)
+        ensures { self.new ≡ specs.dclose self.old }
+    {
+        if self.has {
+            self.pts.push(PP { x: 0, y: 0, kind: 2 });
+            self.cur = self.start;
+        }
+    }
+
+    /// `specs.ensure`.
+    fn ensure(&mut self, d: Pt)
+        ensures { self.new ≡ specs.ensure self.old d }
+    {
+        if !self.has {
+            self.dmove(d);
+        }
+    }
+
+    /// `specs.qto`.
+    fn qto(&mut self, c: Pt, b: Pt)
+        ensures { self.new ≡ specs.qto self.old c b }
+    {
+        let a = self.cur;
+        push_quad(&mut self.pts, a, c, b);
+        self.cur = b;
+        self.has = true;
+    }
+
+    /// `specs.cto`.
+    fn cto(&mut self, b: Pt, c: Pt, d: Pt)
+        ensures { self.new ≡ specs.cto self.old b c d }
+    {
+        let a = self.cur;
+        push_cubic(&mut self.pts, a, b, c, d);
+        self.cur = d;
+        self.has = true;
+    }
+
+    /// moveTo(x, y) under `m` (`specs.move_to`).
+    pub fn move_to(&mut self, m: &Mat, x: u64, y: u64)
+        ensures { self.new ≡ specs.move_to m.now self.old x y }
+    {
+        self.dmove(apply(m, x, y));
+    }
+
+    /// lineTo(x, y) (`specs.line_to`).
+    pub fn line_to(&mut self, m: &Mat, x: u64, y: u64)
+        ensures { self.new ≡ specs.line_to m.now self.old x y }
+    {
+        self.dline(apply(m, x, y));
+    }
+
+    /// quadraticCurveTo(cx, cy, x, y) (`specs.quad_to`).
+    pub fn quad_to(&mut self, m: &Mat, cx: u64, cy: u64, x: u64, y: u64)
+        ensures { self.new ≡ specs.quad_to m.now self.old cx cy x y }
+    {
+        let c = apply(m, cx, cy);
+        self.ensure(c);
+        self.qto(c, apply(m, x, y));
+    }
+
+    /// bezierCurveTo(bx, by, cx, cy, x, y) (`specs.cubic_to`).
+    pub fn cubic_to(&mut self, m: &Mat, bx: u64, by: u64, cx: u64, cy: u64, x: u64, y: u64)
+        ensures { self.new ≡ specs.cubic_to m.now self.old bx by cx cy x y }
+    {
+        let b = apply(m, bx, by);
+        self.ensure(b);
+        self.cto(b, apply(m, cx, cy), apply(m, x, y));
+    }
+
+    /// closePath() (`specs.close`).
+    pub fn close(&mut self)
+        ensures { self.new ≡ specs.close self.old }
+    {
+        self.dclose();
+    }
+
+    /// rect(x, y, w, h), `w`, `h` biased by Z (`specs.rect`).
+    pub fn rect(&mut self, m: &Mat, x: u64, y: u64, w: u64, h: u64)
+        ensures { self.new ≡ specs.rect m.now self.old x y w h }
+    {
+        let x1 = cadd(x, w);
+        let y1 = cadd(y, h);
+        self.dmove(apply(m, x, y));
+        self.dline(apply(m, x1, y));
+        self.dline(apply(m, x1, y1));
+        self.dline(apply(m, x, y1));
+        self.dclose();
+        self.dmove(apply(m, x, y));
+    }
+
+    /// One arc piece (`specs.piece`).
+    fn piece(&mut self, l: &Mat, cw: bool, h: u64, ta: CS, tb: CS)
+        ensures { self.new ≡ specs.piece l.now self.old cw h ta tb }
+    {
+        let pa = upt(ta);
+        let pb = upt(tb);
+        let hsa = hoff(h, ta.s);
+        let hca = hoff(h, ta.c);
+        let hsb = hoff(h, tb.s);
+        let hcb = hoff(h, tb.c);
+        let b = apply(l, cadd(pa.x, if cw { negz(hsa) } else { hsa }), cadd(pa.y, if cw { hca } else { negz(hca) }));
+        let c = apply(l, cadd(pb.x, if cw { hsb } else { negz(hsb) }), cadd(pb.y, if cw { negz(hcb) } else { hcb }));
+        self.cto(b, c, apply(l, pb.x, pb.y));
+    }
+
+    /// The pieces of an arc (`specs.arcs`).
+    fn arcs(&mut self, l: &Mat, a0: u64, cw: bool, phi: u64, sw: u64, h: u64, n: u64)
+        requires { (n ≤ 4) × (phi ≤ 411775) × (sw ≤ 411775) }
+        ensures { self.new ≡ specs.arcs l.now self.old a0 cw phi sw h 0 n }
+    {
+        let mut k: u64 = 0;
+        while k < n {
+            let e = if k + 1 == n { sw } else { (k + 1) * phi };
+            self.piece(l, cw, h, cossin(ang(a0, cw, k * phi)), cossin(ang(a0, cw, e)));
+            k += 1;
+        }
+    }
+
+    /// `specs.ellipse_with`.
+    fn ellipse_with(&mut self, l: &Mat, a0: u64, sw: u64, cw: bool)
+        requires { sw ≤ 411775 }
+        ensures { self.new ≡ specs.ellipse_with l.now self.old a0 sw cw }
+    {
+        let n = npieces(sw);
+        let phi = sw / n;
+        let s = upt(cossin(a0));
+        self.dline(apply(l, s.x, s.y));
+        self.arcs(l, a0, cw, phi, sw, handle(phi), n);
+    }
+
+    /// ellipse(cx, cy, rx, ry, rotation, a0, a1, ccw): centre and radii 24.8 (the centre biased by
+    /// Z, the radii not), angles 16.16 radians biased by K (`specs.ellipse`).
+    pub fn ellipse(&mut self, m: &Mat, cx: u64, cy: u64, rx: u64, ry: u64, rot: u64, a0: u64, a1: u64, ccw: bool)
+        ensures { self.new ≡ specs.ellipse m.now self.old cx cy rx ry rot a0 a1 ccw }
+    {
+        let l = emat(m, cx, cy, rx, ry, rot);
+        self.ellipse_with(&l, a0, sweep(a0, a1, ccw), !ccw);
+    }
+
+    /// arc(cx, cy, r, a0, a1, ccw) (`specs.arc`).
+    pub fn arc(&mut self, m: &Mat, cx: u64, cy: u64, r: u64, a0: u64, a1: u64, ccw: bool)
+        ensures { self.new ≡ specs.arc m.now self.old cx cy r a0 a1 ccw }
+    {
+        self.ellipse(m, cx, cy, r, r, K, a0, a1, ccw);
+    }
+
+    /// roundRect(x, y, w, h, r) with one radius `r` (24.8, unbiased) (`specs.round_rect`).
+    pub fn round_rect(&mut self, m: &Mat, x: u64, y: u64, w: u64, h: u64, r: u64)
+        ensures { self.new ≡ specs.round_rect m.now self.old x y w h r }
+    {
+        let xa = cc(x);
+        let xb = cadd(x, w);
+        let ya = cc(y);
+        let yb = cadd(y, h);
+        let x0 = min2(xa, xb);
+        let x1 = max2(xa, xb);
+        let y0 = min2(ya, yb);
+        let y1 = max2(ya, yb);
+        let rq = min2(min2(min2(r, 4294967296), (x1 - x0) / 2), (y1 - y0) / 2);
+        let k = (rq * 36195 + 32768) / 65536;
+        self.dmove(apply(m, x0 + rq, y0));
+        self.dline(apply(m, x1 - rq, y0));
+        self.cto(apply(m, (x1 - rq) + k, y0), apply(m, x1, (y0 + rq) - sat(k, y0 + rq)), apply(m, x1, y0 + rq));
+        self.dline(apply(m, x1, y1 - rq));
+        self.cto(apply(m, x1, (y1 - rq) + k), apply(m, (x1 - rq) + k, y1), apply(m, x1 - rq, y1));
+        self.dline(apply(m, x0 + rq, y1));
+        self.cto(apply(m, (x0 + rq) - sat(k, x0 + rq), y1), apply(m, x0, (y1 - rq) + k), apply(m, x0, y1 - rq));
+        self.dline(apply(m, x0, y0 + rq));
+        self.cto(apply(m, x0, (y0 + rq) - sat(k, y0 + rq)), apply(m, (x0 + rq) - sat(k, x0 + rq), y0), apply(m, x0 + rq, y0));
+        self.dclose();
+        self.dmove(apply(m, x, y));
+    }
+}
+
+/// `min k v` (for monus).
+fn sat(k: u64, v: u64) -> u64
+    ensures { result ≡ min k v }
+{
+    if k < v { k } else { v }
+}
+
+/// The unit circle's point (`specs.upt`).
+fn upt(t: CS) -> Pt
+    ensures { result ≡ specs.upt t }
+{
+    Pt { x: ck(t.c) + (ZB - K), y: ck(t.s) + (ZB - K) }
+}
+
+/// `specs.hoff`.
+fn hoff(h: u64, v: u64) -> u64
+    ensures { result ≡ specs.hoff h v }
+{
+    let h2 = ck(h) as u128;
+    let p = h2 * ck(v) as u128 + 4294967296 * 65536 + 32768;
+    let n = h2 * 2147483648;
+    let q = if p > n { (p - n) / 65536 } else { 0 };
+    q as u64
+}
+
+/// `specs.negz`.
+fn negz(o: u64) -> u64
+    ensures { result ≡ specs.negz o }
+{
+    if o < 8589934592 { 8589934592 - o } else { 0 }
+}
+
+/// `specs.ang`.
+fn ang(a0: u64, cw: bool, d: u64) -> u64
+    ensures { result ≡ specs.ang a0 cw d }
+{
+    let a = ck(a0);
+    if cw {
+        let s = a as u128 + d as u128;
+        if s < 4294967296 { s as u64 } else { 4294967296 }
+    } else {
+        if a > d { a - d } else { 0 }
+    }
+}
+
+/// `specs.sweep`.
+fn sweep(a0: u64, a1: u64, ccw: bool) -> u64
+    ensures { result ≡ specs.sweep a0 a1 ccw }
+{
+    if ccw { sweep_of(a0, a1) } else { sweep_of(a1, a0) }
+}
+
+fn sweep_of(hi: u64, lo: u64) -> u64
+    ensures { result ≡ specs.sweep_of hi lo }
+    ensures small { result ≤ 411775 }
+{
+    let h = ck(hi);
+    let l = ck(lo);
+    let up = if h > l { h - l } else { 0 };
+    let dn = if l > h { l - h } else { 0 };
+    if 411775 <= up { 411775 } else { (up + (411775 - dn % 411775)) % 411775 }
+}
+
+/// `specs.npieces`.
+fn npieces(sw: u64) -> u64
+    requires { sw ≤ 411775 }
+    ensures { result ≡ specs.npieces sw }
+    ensures small { (1 ≤ result) × (result ≤ 4) }
+{
+    let q = (sw + 102944 - 1) / 102944;
+    min2(4, max2(1, q))
+}
+
+/// `specs.handle`.
+fn handle(phi: u64) -> u64
+    requires { phi ≤ 411775 }
+    ensures { result ≡ specs.handle phi }
+{
+    let t = cossin(K + phi / 4);
+    let s = if t.s > K { t.s - K } else { 0 };
+    let c = if t.c > K { t.c - K } else { 0 };
+    if c == 0 { 0 } else { (8 * s * 65536 + 3 * c) / (6 * c) }
+}
+
+/// The ellipse's matrix (`specs.emat`).
+fn emat(m: &Mat, cx: u64, cy: u64, rx: u64, ry: u64, rot: u64) -> Mat
+    ensures { result ≡ specs.emat m.now cx cy rx ry rot }
+{
+    let t = Mat { a: K + 65536, b: K, c: K, d: K + 65536, e: cc(cx), f: cc(cy) };
+    let cs = cossin(rot);
+    let r = Mat { a: cs.c, b: cs.s, c: 4294967296 - ck(cs.s), d: cs.c, e: ZB, f: ZB };
+    let s = Mat { a: ck(K + min2(rx, K)), b: K, c: K, d: ck(K + min2(ry, K)), e: ZB, f: ZB };
+    let m1 = compose(m, &t);
+    let m2 = compose(&m1, &r);
+    compose(&m2, &s)
+}
+
+/// The edges to fill (`specs.fill_edges`): every line, every subpath closed.
+pub fn fill_edges(qs: &[PP]) -> Vec<Edge>
+    ensures { result ≡ specs.fill_edges qs.now }
+{
+    let mut out = Vec::new();
+    let mut s = Pt { x: ZB, y: ZB };
+    let mut c = Pt { x: ZB, y: ZB };
+    let mut h = false;
+    for &q in qs {
+        let p = Pt { x: q.x, y: q.y };
+        if q.kind == 0 {
+            if h {
+                out.push(Edge { x0: c.x, y0: c.y, x1: s.x, y1: s.y });
+            }
+            s = p;
+            c = p;
+            h = true;
+        } else if q.kind == 1 {
+            if h {
+                out.push(Edge { x0: c.x, y0: c.y, x1: p.x, y1: p.y });
+                c = p;
+            } else {
+                s = p;
+                c = p;
+                h = true;
+            }
+        } else {
+            if h {
+                out.push(Edge { x0: c.x, y0: c.y, x1: s.x, y1: s.y });
+                c = s;
+            }
+        }
+    }
+    if h {
+        out.push(Edge { x0: c.x, y0: c.y, x1: s.x, y1: s.y });
+    }
+    out
+}
