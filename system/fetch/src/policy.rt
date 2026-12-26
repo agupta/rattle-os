@@ -1,0 +1,186 @@
+//! Wave 66: header rules a browser applies around a fetch, each proved equal to its namesake in
+//! `specs/Policy.antt`: Retry-After, the end-to-end headers (hop-by-hop ones and those a
+//! Connection header lists dropped), Referer under strict-origin-when-cross-origin, Origin on
+//! unsafe methods, and a redirect's Location keeping the fragment. The fetch machine does not
+//! call them (its behaviour is unchanged); a caller such as `nav` applies them.
+
+use crate::cache::{digits_value, first_value};
+use stack::route::same;
+use wire::bytes::{copy, eq_ci};
+use wire::cookie::cookie_date;
+use wire::{has_token, parse_url, print_url, Header, Url};
+
+/// The seconds to wait that the first Retry-After header gives at `now` (`specs.retry_after`):
+/// delay-seconds, or the time to an HTTP date (0 if past); none otherwise.
+pub fn retry_after(hs: &[Header], now: u64) -> Option<u64>
+    ensures { result ≡ specs.retry_after hs.now now }
+{
+    match first_value(b"retry-after", hs) {
+        None => None,
+        Some(v) => match digits_value(&v) {
+            Some(n) => Some(n),
+            None => match cookie_date(&v) {
+                None => None,
+                Some(d) => Some(if d > now { d - now } else { 0 }),
+            },
+        },
+    }
+}
+
+/// The hop-by-hop headers of RFC 9110 7.6.1 (`specs.fixed_hop`).
+pub fn fixed_hop(n: &[u8]) -> bool
+    ensures { result ≡ specs.fixed_hop n.now }
+{
+    eq_ci(n, b"connection")
+        || eq_ci(n, b"keep-alive")
+        || eq_ci(n, b"proxy-connection")
+        || eq_ci(n, b"te")
+        || eq_ci(n, b"trailer")
+        || eq_ci(n, b"transfer-encoding")
+        || eq_ci(n, b"upgrade")
+}
+
+/// Whether a Connection header of `all` lists the name `n` (`specs.listed`).
+pub fn listed(all: &[Header], n: &[u8]) -> bool
+    ensures { result ≡ specs.listed all.now n.now }
+{
+    for h in all {
+        if eq_ci(h.name.as_slice(), b"connection") && has_token(h.value.as_slice(), n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The end-to-end headers of `hs`, in order (`specs.end_to_end`).
+pub fn end_to_end(hs: &[Header]) -> Vec<Header>
+    ensures { result ≡ specs.end_to_end hs.now }
+{
+    let mut out = Vec::new();
+    for h in hs {
+        if !(fixed_hop(h.name.as_slice()) || listed(hs, h.name.as_slice())) {
+            out.push(Header { name: copy(&h.name), value: copy(&h.value) });
+        }
+    }
+    out
+}
+
+fn origin_port(https: bool, p: Option<u16>) -> u64
+    ensures { result ≡ specs.origin_port https p }
+{
+    match p {
+        None => if https { 443 } else { 80 },
+        Some(p) => p as u64,
+    }
+}
+
+/// Same scheme, host and port (`specs.same_origin`).
+pub fn same_origin(u: &Url, v: &Url) -> bool
+    ensures { result ≡ specs.same_origin u.now v.now }
+{
+    let scheme = if u.https { v.https } else { !v.https };
+    scheme && same(u.host.as_slice(), v.host.as_slice()) && origin_port(u.https, u.port) == origin_port(v.https, v.port)
+}
+
+/// The origin of `u` as text (`specs.origin_text`).
+pub fn origin_text(u: &Url) -> Vec<u8>
+    ensures { result ≡ specs.origin_text u.now }
+{
+    print_url(&Url { https: u.https, host: copy(&u.host), port: u.port, path: Vec::new() })
+}
+
+/// The text before the first '#' (`specs.no_fragment`).
+pub fn no_fragment(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.no_fragment v.now }
+{
+    let mut cut = false;
+    let mut out = Vec::new();
+    for &c in v {
+        if cut || c == 35 {
+            cut = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The fragment of `v`, '#' included, empty without one (`specs.fragment`).
+pub fn fragment(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.fragment v.now }
+{
+    let mut on = false;
+    let mut out = Vec::new();
+    for &c in v {
+        if on || c == 35 {
+            on = true;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The Referer for a request to `to` from the page at `from` under
+/// strict-origin-when-cross-origin (`specs.referer`); empty means none.
+pub fn referer(from: &[u8], to: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.referer from.now to.now }
+{
+    match parse_url(from) {
+        None => Vec::new(),
+        Some(u) => match parse_url(to) {
+            None => Vec::new(),
+            Some(v) => {
+                if u.https && !v.https {
+                    Vec::new()
+                } else if same_origin(&u, &v) {
+                    no_fragment(print_url(&u).as_slice())
+                } else {
+                    let mut o = origin_text(&u);
+                    o.push(47);
+                    o
+                }
+            }
+        },
+    }
+}
+
+/// A method other than GET and HEAD (`specs.unsafe_method`).
+pub fn unsafe_method(post: bool, verb: u8) -> bool
+    ensures { result ≡ specs.unsafe_method post verb }
+{
+    if verb == 1 {
+        false
+    } else {
+        post || verb == 2 || verb == 3 || verb == 4
+    }
+}
+
+/// The Origin header's value for a request from the page at `from` (`specs.origin_for`): its
+/// origin, `null` if it does not parse; none for GET and HEAD.
+pub fn origin_for(post: bool, verb: u8, from: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.origin_for post verb from.now }
+{
+    if unsafe_method(post, verb) {
+        match parse_url(from) {
+            None => Some(b"null".to_vec()),
+            Some(u) => Some(origin_text(&u)),
+        }
+    } else {
+        None
+    }
+}
+
+/// A redirect's Location `loc` from the URL `from`: without a fragment of its own, it takes
+/// `from`'s (`specs.location_fragment`).
+pub fn location_fragment(from: &[u8], loc: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.location_fragment from.now loc.now }
+{
+    if fragment(loc).len() > 0 {
+        copy(loc)
+    } else {
+        let mut out = copy(loc);
+        let mut f = fragment(from);
+        out.append(&mut f);
+        out
+    }
+}

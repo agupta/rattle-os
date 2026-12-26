@@ -1,0 +1,122 @@
+-- Wave 66: request and response header rules a browser applies around a fetch (`policy.rt`):
+-- Retry-After, hop-by-hop headers, Referer (strict-origin-when-cross-origin), Origin on unsafe
+-- methods, and a redirect's Location keeping the fragment.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use foldl
+from Rattle.wire.types use Header, Url
+from Rattle.wire.specs.Bytes use eq_ci
+from Rattle.wire.specs.Cookie use cookie_date
+from Rattle.wire.specs.Url use parse_url, print_url
+from Rattle.wire.specs.Coding use has_token, connection_word
+from Rattle.net.specs.Respond use same
+from Rattle.fetch.specs.Cache use first_named, age_digits, or_next
+
+-- ---- Retry-After (RFC 9110 10.2.3): seconds to wait, from delay-seconds or an HTTP-date
+
+abbrev pub ra_word : List ℕ
+ra_word = [ 114, 101, 116, 114, 121, 45, 97, 102, 116, 101, 114 ]
+
+abbrev pub date_left : Option ℕ → ℕ → Option ℕ
+date_left None now = None
+date_left (Some d) now = Some (d - now)
+
+abbrev pub ra_of : Option (List ℕ) → ℕ → Option ℕ
+ra_of None now = None
+ra_of (Some v) now = or_next (age_digits v) (date_left (cookie_date v) now)
+
+-- The first Retry-After header: 1 to 15 digits are that many seconds; an HTTP date is the
+-- seconds from `now` to it (0 if past); anything else, none.
+abbrev pub retry_after : List Header → ℕ → Option ℕ
+retry_after hs now = ra_of (first_named ra_word hs) now
+
+-- ---- Hop-by-hop headers (RFC 9110 7.6.1)
+
+-- connection, keep-alive, proxy-connection, te, trailer, transfer-encoding, upgrade
+abbrev pub fixed_hop : List ℕ → Bool
+fixed_hop n =
+    eq_ci n connection_word
+      || eq_ci n [ 107, 101, 101, 112, 45, 97, 108, 105, 118, 101 ]
+      || eq_ci n [ 112, 114, 111, 120, 121, 45, 99, 111, 110, 110, 101, 99, 116, 105, 111, 110 ]
+      || eq_ci n [ 116, 101 ]
+      || eq_ci n [ 116, 114, 97, 105, 108, 101, 114 ]
+      || eq_ci n [ 116, 114, 97, 110, 115, 102, 101, 114, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+      || eq_ci n [ 117, 112, 103, 114, 97, 100, 101 ]
+
+-- Whether a Connection header lists the name n.
+abbrev pub listed : List Header → List ℕ → Bool
+listed [] n = false
+listed (h ∷ hs) n = (eq_ci h.name connection_word && has_token h.value n) || listed hs n
+
+abbrev pub e2e_from : List Header → List Header → List Header
+e2e_from all [] = []
+e2e_from all (h ∷ hs) = cond (fixed_hop h.name || listed all h.name) (e2e_from all hs) (h ∷ e2e_from all hs)
+
+-- The end-to-end headers: all but the fixed hop-by-hop ones and those a Connection header lists,
+-- in order.
+abbrev pub end_to_end : List Header → List Header
+end_to_end hs = e2e_from hs hs
+
+-- ---- Origins, Referer, Origin
+
+abbrev pub origin_port : Bool → Option ℕ → ℕ
+origin_port https None = cond https 443 80
+origin_port https (Some p) = p
+
+-- Same scheme, host and port (the default port of the scheme when none is written).
+abbrev pub same_origin : Url → Url → Bool
+same_origin u v = cond u.https v.https (not v.https) && same u.host v.host && eqb (origin_port u.https u.port) (origin_port v.https v.port)
+
+-- The ASCII serialization of u's origin: scheme, host and the port as written.
+abbrev pub origin_text : Url → List ℕ
+origin_text u = print_url (record u { path = [] })
+
+-- The text before the first '#'.
+abbrev pub nf_step : Bool × List ℕ → ℕ → Bool × List ℕ
+nf_step s c = cond (s.0 || eqb c 35) (true, s.1) (false, s.1 ++ [ c ])
+
+abbrev pub no_fragment : List ℕ → List ℕ
+no_fragment v = (foldl nf_step (false, []) v).1
+
+-- The Referer for a request to `to` made from the page at `from`, under
+-- strict-origin-when-cross-origin (the default policy, W3C Referrer Policy 3.7): none ([]) from
+-- https to http, or if either does not parse; the whole URL without its fragment to the same
+-- origin; the origin followed by '/' to another.
+abbrev pub referer_urls : Option Url → Option Url → List ℕ
+referer_urls (Some u) (Some v) =
+    cond (u.https && not v.https) [] (cond (same_origin u v) (no_fragment (print_url u)) (origin_text u ++ [ 47 ]))
+referer_urls _ _ = []
+
+abbrev pub referer : List ℕ → List ℕ → List ℕ
+referer from to = referer_urls (parse_url from) (parse_url to)
+
+-- Methods other than GET and HEAD (verb 1 is HEAD; a request with a body is a POST or verb 2-4).
+abbrev pub unsafe_method : Bool → ℕ → Bool
+unsafe_method post v = cond (eqb v 1) false (post || eqb v 2 || eqb v 3 || eqb v 4)
+
+abbrev pub origin_value : Option Url → List ℕ
+origin_value None = [ 110, 117, 108, 108 ]
+origin_value (Some u) = origin_text u
+
+-- The Origin header's value for a request from the page at `from` (the Fetch standard: sent with
+-- every request whose method is neither GET nor HEAD): the page's origin, `null` if it does not
+-- parse; none for GET and HEAD.
+abbrev pub origin_for : Bool → ℕ → List ℕ → Option (List ℕ)
+origin_for post v from = cond (unsafe_method post v) (Some (origin_value (parse_url from))) None
+
+-- ---- A redirect's Location and the fragment (RFC 9110 10.2.2)
+
+abbrev pub fr_step : Bool × List ℕ → ℕ → Bool × List ℕ
+fr_step s c = cond (s.0 || eqb c 35) (true, s.1 ++ [ c ]) (false, s.1)
+
+-- The fragment, '#' included ([] without one).
+abbrev pub fragment : List ℕ → List ℕ
+fragment v = (foldl fr_step (false, []) v).1
+
+-- A Location without a fragment takes the fragment of the URL it redirects from.
+abbrev pub location_fragment : List ℕ → List ℕ → List ℕ
+location_fragment from loc = cond (ltb 0 (length (fragment loc))) loc (loc ++ fragment from)

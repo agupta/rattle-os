@@ -1069,3 +1069,83 @@ fn pool_drops_and_retries() {
     let (_, _, tries) = q.counts();
     assert!(tries == 0);
 }
+
+fn hdr(n: &[u8], v: &[u8]) -> Header {
+    Header { name: n.to_vec(), value: v.to_vec() }
+}
+
+#[test]
+#[partial]
+fn policy_rules() {
+    use crate::policy::*;
+    // Retry-After: seconds, or an HTTP date (Sun, 06 Nov 1994 08:49:37 GMT is 784111777).
+    let mut hs = Vec::new();
+    hs.push(hdr(b"Retry-After", b"120"));
+    assert!(retry_after(&hs, 0) == Some(120));
+    let mut hd = Vec::new();
+    hd.push(hdr(b"retry-after", b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    assert!(retry_after(&hd, 784111700) == Some(77));
+    assert!(retry_after(&hd, 784111800) == Some(0));
+    let mut hx = Vec::new();
+    hx.push(hdr(b"Retry-After", b"soon"));
+    assert!(retry_after(&hx, 0).is_none());
+    // End-to-end headers: hop-by-hop and Connection-listed ones dropped.
+    let mut e = Vec::new();
+    e.push(hdr(b"Connection", b"keep-alive, X-Secret"));
+    e.push(hdr(b"X-Secret", b"1"));
+    e.push(hdr(b"Content-Type", b"text/html"));
+    e.push(hdr(b"Keep-Alive", b"timeout=5"));
+    e.push(hdr(b"Trailer", b"X-T"));
+    let kept = end_to_end(&e);
+    assert!(kept.len() == 1);
+    assert!(same(&kept[0].name, b"Content-Type"));
+    // Referer under strict-origin-when-cross-origin.
+    assert!(same(&referer(b"https://a.test/p/q#frag", b"https://a.test/x"), b"https://a.test/p/q"));
+    assert!(same(&referer(b"https://a.test/p/q", b"https://b.test/x"), b"https://a.test/"));
+    assert!(referer(b"https://a.test/p/q", b"http://a.test/x").len() == 0);
+    assert!(same(&referer(b"http://a.test:8080/p", b"https://a.test/x"), b"http://a.test:8080/"));
+    assert!(same(&referer(b"http://a.test:80/p", b"http://a.test/x"), b"http://a.test:80/p"));
+    // Origin on unsafe methods only.
+    assert!(origin_for(false, 0, b"http://a.test/p").is_none());
+    assert!(origin_for(false, 1, b"http://a.test/p").is_none());
+    match origin_for(true, 0, b"https://a.test:8443/p") {
+        Some(o) => assert!(same(&o, b"https://a.test:8443")),
+        None => assert!(false),
+    }
+    match origin_for(false, 3, b"nonsense") {
+        Some(o) => assert!(same(&o, b"null")),
+        None => assert!(false),
+    }
+    // Location keeps the fragment of the URL it redirects from, unless it has its own.
+    assert!(same(&location_fragment(b"http://a.test/p#top", b"/q"), b"/q#top"));
+    assert!(same(&location_fragment(b"http://a.test/p#top", b"/q#end"), b"/q#end"));
+    assert!(same(&location_fragment(b"http://a.test/p", b"/q"), b"/q"));
+}
+
+#[test]
+#[partial]
+fn freshness_rules() {
+    use crate::cache::{current_age, fresh_left, fresh_life};
+    // Explicit: max-age.
+    let mut a = Vec::new();
+    a.push(hdr(b"Cache-Control", b"max-age=60"));
+    a.push(hdr(b"Age", b"10"));
+    assert!(fresh_life(&a, 1000) == 60);
+    assert!(current_age(&a, 1000, 1020) == 30);
+    assert!(fresh_left(&a, 1000, 1020) == 30);
+    assert!(fresh_left(&a, 1000, 1100) == 0);
+    // Heuristic: 10% of Date - Last-Modified (1000 s), bounded by a day.
+    let mut h = Vec::new();
+    h.push(hdr(b"Date", b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    h.push(hdr(b"Last-Modified", b"Sun, 06 Nov 1994 08:32:57 GMT"));
+    assert!(fresh_life(&h, 0) == 100);
+    let mut old = Vec::new();
+    old.push(hdr(b"Date", b"Sun, 06 Nov 1994 08:49:37 GMT"));
+    old.push(hdr(b"Last-Modified", b"Sun, 06 Nov 1984 08:49:37 GMT"));
+    assert!(fresh_life(&old, 0) == 86400);
+    // An Expires header, even one in the past, is explicit: no heuristic.
+    let mut x = Vec::new();
+    x.push(hdr(b"Expires", b"0"));
+    x.push(hdr(b"Last-Modified", b"Sun, 06 Nov 1984 08:49:37 GMT"));
+    assert!(fresh_life(&x, 5) == 0);
+}
