@@ -1219,3 +1219,17 @@ bug would be caught.
   `//host/path` keeps its dot segments; schemes are compared in lower case only (`HTTP://` is an
   unknown address); a target with spaces cannot be a link (doc's link lines end the target at a
   space). Redirects to a relative `Location` are refused by `fetch` (`BadUrl`).
+
+### `:focus` and `:hover` (wave 47, wirecss item 5): not done
+
+css parses `:focus` and `:hover` (and `:link`, `:active`) as `:never`: its `El` has no state and
+`matches`/`matches_k` take none, so no element can match them whatever nav passes; html's
+conversion (`to_document_*`, `page_*`) takes no focused element either. nav knows the focused
+element (the browser's selected link or control, `Page.selected`, which html's controls number
+in document order), so the wiring would be: css keeps `:focus`/`:hover` as their own simple
+selectors (not `:never`) and gives `El` a state (e.g. `focus : Bool`, `hover : Bool`) that
+`matches_k` tests; html's style pass sets that state on the element whose control or link number
+is the one given, through new entry points `page_f(html, base, ext, imps, columns, focused:
+Option<usize>)` (and its spec `to_document_f`, equal to `to_document_i` for `None`); nav would
+then convert with the browser's selection and restyle on each selection change. None of this is
+in css or html, which this wave does not change.
