@@ -2238,3 +2238,33 @@ From `image` on the display:
 - **(render) `#[partial]` test helpers still get overflow and bounds goals**: use
   `saturating_add`, `Vec::get`, and give counters a type (`let mut n: usize = 0`, otherwise it is
   `i32` and `saturating_add` "has no method").
+
+## boxes wave 51 (boxflow)
+
+- **(boxflow) `rw e t` searches only the goal**, not the hypotheses: to use `eqb p.va 1 ≡ true`
+  on a hypothesis about `hmax_step m p`, state small lemmas whose *goal* mentions the `cond`
+  (`step-va : is_va p ≡ true → hmax_step m p ≡ max m p.bh := rw e refl`) and hand their results
+  to `omega`. `omega` treats `cond (is_va p) …` as an atom and does not split it.
+- **(boxflow) State facts about the record projection the goal will show**, e.g.
+  `(piece_frag b y A H d p).y`, not about the helper it unfolds to (`ptop y A H p`): `omega`
+  matched atoms by how they print and failed with the helper's name, although both reduce to the
+  same term.
+- **(boxflow) `_` for the branches of `cond-prop`/`inv-cond` is not always inferable** when the
+  term is a nested `cond` produced by an `abbrev` (`add_piece`): name the branches with `let`
+  and pass them explicitly.
+- **(boxflow) Adding a parameter to the machine's `step`** (`rest`, for lookahead) is cheap: the
+  `run` loop's invariant `run fm i st (drop i items)` already matches `step … &items[i]
+  &items[i + 1..]`; only the lemma signatures change.
+- **(boxflow) Recursive code functions over a slice** (`fc_go(m, &items[1..])`) need
+  `abbrev pub MODULE-fn-size : ℕ → RefValue (List Item) → ℕ` in `proofs/Invariants.antt` (one
+  argument per parameter; `RefValue` from `RattleOwnership.References`); the default tactic then
+  proves each branch equal to the spec's clause.
+- **(boxflow) A `while` whose condition reads a `Vec` is named after it** (`loop-stk` for
+  `while stk.len() > 0 && …`), and every loop of a function with given records needs an entry,
+  even `⊤`, plus a `-measure`.
+- **(boxflow) Keep `usize` additions out of contracts and tests**: `r.ox + cut` needed a bound
+  `Win` does not give; compute the offset from `u64` values you have bounds for
+  (`max(nx, BIAS) - bx`). In `#[partial]` tests, a `for` loop over ops with `o.y + o.h` also
+  needed a loop invariant; index a few ops and compare `o.h <= 10 - o.y` instead.
+- **(boxflow) Generalise a closing lemma over what the invariant does not read**: `close-top`
+  takes the pending margin `P` as a parameter, so new margin rules did not touch its proof.

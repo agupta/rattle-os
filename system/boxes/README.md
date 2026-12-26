@@ -143,6 +143,77 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
 - display: none hides an element and everything in it; inline-block is laid out as inline (its
   box properties are ignored); blocks nested deeper than `MAXD = 65535` are laid out as inline.
 
+## Wave 51 (boxflow): what changed
+
+### Inline boxes, forced breaks, vertical-align against the line box (item 1)
+
+* **Decorated inline elements** (an inline element with padding, borders or a background,
+  `specs.deco_inl`): opening one adds a *start piece* (frag kind 5, as wide as its left border and
+  padding, with the soft wrap opportunity of the white space before it), closing it an *end piece*
+  (kind 6, right padding and border, no wrap opportunity before it). The element gets a number
+  (`TS.ib`, from 1); every piece inside carries the innermost number (`Frag.ib`) and
+  `Layout.ibs[n - 1]` (`IBox`) holds its paint: enclosing element, background and border colours,
+  border widths, vertical padding, its font's ascent and descent. The painter
+  (`display_list`, between block boxes and text) draws, for every line box and every element with
+  a piece on it (outer elements first), the element's border box: horizontally over its pieces
+  on that line, vertically from the line's baseline (`Frag.base` of the line box) up by ascent +
+  top padding + top border and down by descent + bottom padding + bottom border; the left border
+  only on the line of its start piece, the right one only on that of its end piece (CSS 2.1 8.6:
+  `box-decoration-break: slice`). Vertical padding and borders do not change line heights
+  (CSS 2.1 10.8.1).
+* **Forced line breaks**: `Ext.line_break` (`<br>`): where such an element opens, the line being
+  filled is emitted, even an empty one (a strut-high line), and pending white space is dropped.
+* **vertical-align top / bottom** (`Ext.valign` 1, 3) on images are now aligned with the finished
+  line box (CSS 2.1 10.8): the baseline-aligned pieces and the strut set A and D; the line box is
+  `max(A + D, heights of top/bottom pieces)` high; top pieces start at its top, bottom pieces end
+  at its bottom. (Wave 48 placed them against the strut.)
+* Line frags now record `base` (A, the baseline's distance from the line top) and `want` (the
+  width of their pieces before the text-align offset); block frags record their background,
+  border colour and border widths (`Frag.bg`, `bc`, `bt`, `br`, `bb`, `bl`), for later waves'
+  frag-driven painting.
+* **Inline-block** is still laid out as inline (see "missing").
+
+### Margin collapsing (item 2, CSS 2.1 8.3.1)
+
+* **Parent and first child**: a `display: block` element with no top border or padding whose
+  first content (past white-space-only text that makes nothing: a collapsing mode that does not
+  keep line feeds) is a block starts below the largest of its own top margin and the chain of top
+  margins of that block and, while each is `display: block` with no top border or padding, of its
+  first block in turn (`specs.fc_go`); the child then starts at the parent's content top
+  (`Cur.ab`). Only pixel margins collapse so: a percentage top margin ends the chain (not
+  collapsed). A list item contributes its margin but its children are not looked at.
+* **Parent and last child**: a block with no bottom padding or border and no specified height
+  (`specs.bthru`) ends at its last child's bottom border edge and passes the larger of its own
+  and that child's bottom margin on as the pending margin. (A `min-height` that enlarges it does
+  not stop the collapse: a simplification.)
+* **Collapsing through**: a block with no frags in it, no vertical padding or borders and used
+  height 0 (`specs.thru`) gets a 0-high frag at the cursor where it opened; the cursor stays and
+  the pending margin becomes the largest of the one before, its top margin (unless already
+  counted in its parent's top) and its bottom margin. (Its bottom margin does not also join its
+  parent's top margin when it is a first child.)
+* **Negative margins: missing.** boxes' `Len` has no sign (css's `Len.neg`); css's `to_boxes`
+  maps negative margins to 0.
+
+`placed` keeps its wording: each of these places a box at or below the previous bottom (`hi ≤
+b.y`), so no claim had to change (`f_top-facts`, `tb-facts`, `close-top` in `lemmas/Block.antt`).
+
+### Overflow clipping (item 3)
+
+* `Ext.overflow` other than 0 (css: hidden 1, auto 2, scroll 3, clip 4; all read as hidden, no
+  scrolling or scrollbars) clips everything painted inside the block (its descendants' boxes,
+  inline decorations, words, images, markers) to its padding box, nested clips intersecting.
+  The block's own background and borders are clipped only by the blocks around it.
+  `display_list` reads the frags from the last back (a block frag comes after everything in it)
+  with a stack of clip windows, giving every frag and every box (through `Frag.slot`) its window;
+  `push_op` cuts each operation to its window before `clip` cuts it to the surface, keeping
+  `ox`, `oy` (how much was cut at the left and top) and `fw`, `fh` (the whole size), so glyph
+  masks and scaled pictures stay in place.
+* Proved: `inside` (`display_list`'s every operation lies in the surface) keeps its wording.
+  **Not proved**: that every operation lies inside its clip window (tested: the model's painter
+  clips the same way and the pixel cross-check covers it; unit test `overflow_clips`).
+* Explicit `height`, `min-height` and `max-height` with overflow: heights were already laid out
+  (wave 44); content taller than the box now paints clipped when `overflow` is set.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -201,6 +272,25 @@ ending at its cursor, the innermost level too, and the line being filled fits or
 | inside | `display_list(l, sy, w, h)`: `AllIn w h result` (rectangles) | `display_list(l, fonts, npics, sy, w, h)`: `AllIn w h result.ops` (operations) |
 | pixels | `paint_list(rs, s)`: pixel ≡ `fill_all rs px py old` (last rectangle containing it) | `paint_list(dl, pics, s)`: pixel ≡ `paint_all dl.masks pics dl.ops px py old` (fills, exact alpha blends of masks and pictures, in order) |
 
+### The theorems' wording, wave 48 → wave 51
+
+All five keep their wording: `placed` (`specs.Placed vw result.frags`, `layout-placed`),
+`covered` (`words_text result.text result.frags ≡ visible items`, `layout-covered`), `deepest`
+(`hit`), `inside` (`AllIn sw sh result.ops`), `pixels` (`paint_list`). What they now cover:
+
+- `placed`: start and end pieces of decorated inline elements are pieces of their line (kinds 5
+  and 6 satisfy `2 ≤ kind`), in order and inside the line box; pieces aligned top/bottom lie
+  inside the line box, which is `max(A + D, their heights)` high (`VB`, `Bnd`, `bnd-fold`, `vert`,
+  `words-pf` in `lemmas/Line.antt`); forced breaks emit lines like line feeds (`inv-open_el`);
+  absorbed first children start at the cursor, blocks collapsing through are 0 high at the cursor
+  where they opened, parents ending at their last child keep `hi ≤ b.y` (`f_top-facts`,
+  `tb-facts`, `close-top` in `lemmas/Block.antt`).
+- `covered`: start and end pieces carry no text (`ci-spacer`, `ci-end_inl`, `ci-open_inl` in
+  `lemmas/Cover.antt`); the `step` of every lemma takes the items after the current one (for the
+  first-child lookahead) and `visible` is unchanged.
+- `inside`: every operation, now cut to its clip window first, still lies in the surface
+  (`push_op`).
+
 ## What is only tested
 
 - Which operations the display list makes (glyph masks at the pen positions, decorations, marker
@@ -209,33 +299,50 @@ ending at its cursor, the innermost level too, and the line being filled fits or
   spec function with the console font and of the display list and painter; `model/check.py` runs
   the demo on random pages (seeded, generated identically in Rattle and Python: wave-48
   properties on random spans and blocks, CSS-sized images with the picture or the placeholder,
-  automatic list numbers) and compares the PPMs byte for byte: 100 pages (seeds 1-100, 18132
-  frags) are identical. The model has no TrueType rasteriser, so pages set in `FontSet` are only
+  automatic list numbers; wave 51: decorated and nested spans, `<br>` elements, thin-topped and
+  thin-bottomed blocks, first-child blocks, empty blocks, `overflow` on blocks) and compares the
+  PPMs byte for byte: in wave 51, 100 pages (seeds 1-100, 26608 frags) are identical. The model has no TrueType rasteriser, so pages set in `FontSet` are only
   looked at (the demo's DejaVu page).
 - Unit tests (`src/tests.rt`): widths and centring, margin collapsing, wrapping and right
   alignment, pre and images on the baseline, list markers and hits, painting with scroll; CSS
   image sizes, picture scaling and alpha, `blend`; text-indent, word/letter-spacing, decoration
-  fields, vertical-align top/bottom, visibility; list counters.
+  fields, vertical-align top/bottom, visibility; list counters; wave 51: `inline_boxes`,
+  `line_breaks`, `valign_line_box`, `margin_collapsing`, `overflow_clips`.
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
 ## What is not established or missing
 
-- **Inline boxes**: padding, borders and backgrounds of inline elements (split across lines) are
-  not laid out or painted; **inline-block** is still laid out as inline (its box properties are
-  ignored), not as an atomic box. vertical-align applies to images only (text and markers stay on
-  the baseline); top/bottom align to the strut, not to the finished line box; no sub/super or
-  lengths. Decorations are per word (spaces between words are not underlined) and placed from
-  the em box, not from the font's post-table underline metrics (the `Fonts` interface has none).
-  letter-spacing is not applied inside markers. Negative text-indent and spacing are not
-  representable (`u32`).
-- **Block gaps (wave 48 item 4)**: only list counters and visibility:hidden are done. Not done:
-  parent/first-child and last-child margin collapsing, collapse-through of empty blocks, negative
-  margins, overflow: hidden clipping (no clip stack), heights that overflow their content
-  (visible overflow is still all there is), outside list markers, opacity, border-radius (the
-  last four have `Ext` fields that nothing reads yet).
-- Floats, positioning, tables, flex, grid (out of scope); justify; hyphenation or breaking inside
-  words; % heights against auto heights (treated as auto); min/max sizes of images.
+- **Floats (wave 51 item 4): missing.** Obstacle: `placed` for floats needs (a) line boxes whose
+  left edge and width vary per line (shortened by floats): today `b_line` fixes `l.x ≡ cx`,
+  `l.w ≡ cw`, and `LOk`, `emit-top`, `words-pf` and the code's line filling all read the
+  context's `cx`/`cw`, so the line-filling invariant has to be redone against an available width
+  per line; and (b) a statement of float disjointness over a block formatting context, whose
+  floats sit at different depths of the frag forest: `Blocks` would have to carry the BFC's float
+  rectangles across nesting levels (or a second invariant over `St` would). Neither was started:
+  no float code is in this wave. `Ext` has no `float`/`clear` fields yet; css's `float` (65) and
+  `clear` (66) have no counterpart.
+- **Positioning (item 5) and tables (item 6): missing** (not started). css's `position` (67),
+  `top/right/bottom/left` (68–71), `z-index` (72) have no counterpart.
+- **Inline-block: missing** (still laid out as inline, its box properties ignored). An atomic
+  inline-block needs a sub-layout of its contents (shrink-to-fit widths from two sub-layouts),
+  i.e. layout calling itself from inside `step`; the spec can take it as a fuel-indexed parameter,
+  but the code's `step → open_el → layout` recursion and the `placed` forest for a piece that
+  holds a forest (a `Pcs`/`Blocks` mutual inductive) were more than this wave had room for.
+- **Negative margins: missing** (boxes' `Len` has no sign; map css's negative margins to 0).
+- Inline boxes: vertical-align applies to images only (text and markers stay on the baseline);
+  no sub/super or lengths; the inline box's vertical extent is its font's em box (not the line
+  height), drawn from the line's baseline; a decorated element that holds blocks is not split
+  around them. Decorations are per word and placed from the em box. Negative text-indent and
+  spacing are not representable (`u32`).
+- Margin collapsing: only pixel top margins join a parent's top margin (a percentage ends the
+  chain); a list item's children are not looked at; an empty first child's bottom margin does not
+  join its parent's top; `min-height` does not stop a parent/last-child collapse.
+- Overflow: every non-visible value clips like hidden (no scrolling, no scrollbars); that each
+  operation lies inside its clip window is only tested.
+- Outside list markers, opacity, border-radius (`Ext` fields nothing reads yet); flex, grid;
+  justify; hyphenation or breaking inside words; % heights against auto heights (treated as auto);
+  min/max sizes of images.
 - Vertical containment: a child may extend below its parent when the parent's height is fixed;
   nothing claims otherwise.
 - The glyphs a `Fonts` returns are not tied to its `width` by any theorem (only their bitmaps'
@@ -272,6 +379,16 @@ reverted):
 | the console glyph's alpha one byte longer than `w · h` | `GlyphMask`'s `fits` | `console_glyph`'s loop invariant `length alpha ≡ w · h` fails at entry |
 | `word_piece` ignores letter-spacing (code only) | `word_piece ≡ specs.word_piece` | goal `returns` of `word_piece` unproved |
 
+Wave 51:
+
+| mutation | theorem | how the build failed |
+|---|---|---|
+| `ptop` puts a vertical-align: top piece 1 px low (code only) | `ptop ≡ specs.ptop` | goal of `inline-ptop` unproved |
+| a vertical-align: bottom piece starts at the line box's bottom (`sadd y hh`, code and spec) | `placed` (pieces inside their line box) | omega in `vert` (`lemmas/Line.antt`): piece bottom `≤ sadd y H` fails |
+| an inline element's start piece is a word (kind 2, code, spec and lemmas) | `covered` | `ci-open_inl`: `eqb p.kind 2 ≡ false` is `true ≡ false` |
+| an absorbed first child starts 1 px above the cursor (`c.y - 1`, code and spec) | `placed` (siblings stacked) | omega in `f_top-facts`: `c.y ≤ f_top c s` fails |
+| `push_op` makes a clipped operation 1 px wider than `clip`'s window | `inside` | `AllIn` of the pushed op: `r.x + (r.w + 1) ≤ sw` does not follow |
+
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
@@ -295,6 +412,22 @@ css (`system/css`) computes per element: `color`, `background`, `weight`, `itali
 | `list_style` 0 disc, 1 numbered, 2 none | `list_style` 1, 2, 0; `list_number` 0 (boxes counts) |
 | `transform` | no counterpart (apply it to the text bytes before layout) |
 
+Wave 51 additions to the input types (all additive; `Ext::initial()` gives the defaults) and what
+css's `to_boxes` should map onto them:
+
+| boxes (wave 51) | default | css's `to_boxes` should map |
+|---|---|---|
+| `Ext.line_break: bool` | `false` | `true` for a `<br>` element (instead of `Text(b"\n")` in pre-line) |
+| `Ext.overflow: u8` (now read) | 0 | css `overflow` (64): 0 visible, 1 hidden, 2 auto, 3 scroll, 4 clip (all non-zero clip like hidden) |
+| `Ext.valign` 1 / 3 (now against the line box) | 0 | css `vertical-align` top → 1, bottom → 3 (others as in wave 48) |
+| `Style.padding_*`, `border_*`, `background`, `border_color` on `display: 0` elements (now read) | 0 | the inline element's computed padding, borders and colours (`to_boxes` dropped % paddings to 0: keep doing so, or resolve them against the containing block's width) |
+| `Style.margin_top`/`margin_bottom` kind 1 (px) on blocks | | as before; parent/child collapsing uses them (percentage top margins are not collapsed with a parent) |
+
+Output additions (not inputs): `Frag.ib`, `bg`, `bc`, `bt`, `br`, `bb`, `bl`, `ov`, `slot`;
+line frags' `base` and `want`; frag kinds 5 and 6; `Layout.ibs` (`IBox`). Nothing existing was
+renamed or re-shaped; `Style`, `Len`, `Item`, `layout_with`, `display_list`, `paint_list`, `hit`,
+`FontSet`, `Picture` are unchanged.
+
 css lacks, for a later wave: `font-family` (for `Ext.family`), `vertical-align`, `text-indent`,
 `letter-spacing`, `word-spacing`; `width`, `height`, `min-/max-*`; `margin-right`; percentages
 and `auto` for margins; `padding-top/right/bottom`; borders; `box-sizing`; `line-height`;
@@ -307,8 +440,8 @@ and `auto` for margins; `padding-top/right/bottom`; borders; `box-sizing`; `line
 2. A walk of the dom tree in document order emits `OpenX(style, ext)` for an element, `Text(bytes)`
    for a text node, `Img(style, w, h, id)` for `<img>` (intrinsic size from the decoded image,
    `width`/`height` attributes and CSS sizes in `style`, `id` its index in the page's pictures),
-   and `Close` after an element's children. `<br>` becomes `Text(b"\n")` inside an element with
-   `white_space` pre-line.
+   and `Close` after an element's children. `<br>` becomes `OpenX(style, ext)` with
+   `ext.line_break = true`, then `Close` (wave 51).
 3. Fonts: parse the system's faces once into a `FontSet` (`add(face, key_of(bold, family,
    italic))`); `layout_with(&fonts, items, viewport_width, root_style)`; keep the `Layout` and a
    table from item index to dom node, so `hit(x, y + scroll)` gives the node under the mouse.
