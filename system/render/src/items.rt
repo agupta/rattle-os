@@ -1,0 +1,528 @@
+//! The walk from a dom tree to boxes' items (`specs/Items.antt`): one function per spec function.
+
+use crate::*;
+use crate::text::*;
+use css::{BoxStyle, El, Kin, Sheet, Var};
+use dom::{Attr, Data, Dom};
+use boxes::{Ext, Item};
+
+ghost { from native.List use get_elem?, get_or };
+
+fn or0(o: Option<usize>) -> usize
+    ensures { result ≡ specs.or0 o }
+{
+    match o {
+        Some(p) => p,
+        None => 0,
+    }
+}
+
+/// Node n's attributes (none for other nodes).
+fn attrs_at(dom: &Dom, n: usize) -> &[Attr]
+    ensures { result.now ≡ specs.attrs_of (specs.data_at dom.now.nodes n) }
+{
+    if n < dom.nodes.len() {
+        match &dom.nodes[n] {
+            Data::DEl(_, a) => a.as_slice(),
+            _ => &[],
+        }
+    } else {
+        &[]
+    }
+}
+
+/// Node n's tag (empty for other nodes).
+fn tag_at(dom: &Dom, n: usize) -> &[u8]
+    ensures { result.now ≡ specs.tag_of (specs.data_at dom.now.nodes n) }
+{
+    if n < dom.nodes.len() {
+        match &dom.nodes[n] {
+            Data::DEl(t, _) => t.as_slice(),
+            _ => &[],
+        }
+    } else {
+        &[]
+    }
+}
+
+// ---- Kin
+
+fn pos_in(ks: &[usize], n: usize) -> usize
+    ensures { result ≡ specs.pos_in n ks.now }
+{
+    let mut i: usize = 0;
+    for &k in ks {
+        if k == n {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn cnt_els(dom: &Dom, ks: &[usize]) -> usize
+    ensures { result ≡ specs.cnt_els dom.now.nodes ks.now }
+{
+    let mut c: usize = 0;
+    for &k in ks {
+        if dom.is_el(k) {
+            c += 1;
+        }
+    }
+    c
+}
+
+/// The element siblings before position p, nearest first, at most 32 (`specs.bkc`).
+fn bkc(dom: &Dom, ks: &[usize], p: usize) -> Vec<El>
+    ensures { result ≡ specs.bkc dom.now.nodes dom.now.shape ks.now p specs.kin_cap }
+{
+    let mut out: Vec<El> = Vec::new();
+    let mut i = p;
+    let mut c: usize = 32;
+    while i > 0 && c > 0 {
+        i -= 1;
+        let k = if i < ks.len() { ks[i] } else { 0 };
+        if dom.is_el(k) {
+            out.push(dom.el_at(k));
+            c -= 1;
+        }
+    }
+    out
+}
+
+fn kin_at(dom: &Dom, n: usize) -> Kin
+    ensures { result ≡ specs.kin_at dom.now.nodes dom.now.shape n }
+{
+    let ks = dom.shape.kids_of(or0(dom.shape.up(n)));
+    Kin { before: bkc(dom, ks, pos_in(ks, n)), count: cnt_els(dom, ks) }
+}
+
+/// The kin of n and of its ancestors, as `Dom::path` lists them (`specs.kins`).
+fn kins(dom: &Dom, n: usize) -> Vec<Kin>
+    ensures { result ≡ specs.kins dom.now.nodes dom.now.shape n }
+{
+    let mut out = Vec::new();
+    let mut m = n;
+    let mut fuel = dom.nodes.len();
+    while fuel > 0 {
+        if m == 0 || !dom.is_el(m) {
+            return out;
+        }
+        out.push(kin_at(dom, m));
+        m = or0(dom.shape.up(m));
+        fuel -= 1;
+    }
+    out
+}
+
+// ---- Box styles
+
+fn frame0() -> Frame
+    ensures { result ≡ specs.frame0 }
+{
+    Frame { b: css::initial_box(0, 0), env: Vec::new() }
+}
+
+/// Element n's frame under its parent's (`specs.el_frame`).
+fn el_frame(sh: &[Sheet], dom: &Dom, n: usize, pf: &Frame) -> Frame
+    ensures { result ≡ specs.el_frame sh.now dom.now.nodes dom.now.shape n pf.now }
+{
+    let p = dom.path(n);
+    let ks = kins(dom, n);
+    let st = attr_or(b"style", attrs_at(dom, n));
+    let (d, its) = css::parse_inline_b(st.as_slice());
+    let env = css::env_k(sh, p.as_slice(), ks.as_slice(), its.as_slice(), d.as_slice(), pf.env.as_slice());
+    let b = css::computed_box(sh, p.as_slice(), ks.as_slice(), its.as_slice(), d.as_slice(), &pf.b, env.as_slice());
+    Frame { b, env }
+}
+
+fn li_before(dom: &Dom, n: usize, ks: &[usize]) -> bool
+    ensures { result ≡ specs.li_before dom.now.nodes n ks.now }
+{
+    for &k in ks {
+        if k == n {
+            return false;
+        }
+        if same(tag_at(dom, k), b"li") {
+            return true;
+        }
+    }
+    false
+}
+
+/// A list item's number (`specs.lnum`).
+fn lnum(dom: &Dom, n: usize) -> u32
+    ensures { result ≡ specs.lnum dom.now.nodes dom.now.shape n }
+{
+    let a = attrs_at(dom, n);
+    if has_attr(b"value", a) {
+        num_of(attr_or(b"value", a).as_slice()) as u32
+    } else {
+        let p = or0(dom.shape.up(n));
+        let pa = attrs_at(dom, p);
+        if same(tag_at(dom, p), b"ol") && has_attr(b"start", pa) && !li_before(dom, n, dom.shape.kids_of(p)) {
+            num_of(attr_or(b"start", pa).as_slice()) as u32
+        } else {
+            0
+        }
+    }
+}
+
+fn rpx(v: u32) -> u32
+    ensures { result ≡ specs.rpx v }
+{
+    ((v as u64 + 50) / 100) as u32
+}
+
+/// css's `blen`: a length as boxes holds it.
+fn blen(l: &css::Len) -> boxes::Len
+    ensures { result ≡ specs.blen l.now }
+{
+    if l.kind == 1 {
+        boxes::Len { kind: 1, v: if l.neg { 0 } else { rpx(l.v) } }
+    } else if l.kind == 2 {
+        boxes::Len { kind: 2, v: if l.neg { 0 } else { rpx(l.v) } }
+    } else {
+        boxes::Len { kind: 0, v: 0 }
+    }
+}
+
+fn fam_of(f: u32) -> u8
+    ensures { result ≡ specs.fam_of f }
+{
+    if f == 1 { 1 } else if f == 3 { 2 } else { 0 }
+}
+
+fn deco_of(l: u32) -> u8
+    ensures { result ≡ specs.deco_of l }
+{
+    (l % 2 + (l / 4 % 2) * 2 + (l / 2 % 2) * 4) as u8
+}
+
+fn va_of(l: &css::Len) -> u8
+    ensures { result ≡ specs.va_of l.now }
+{
+    if l.kind == 13 {
+        let v = l.v;
+        if v == 3 { 4 } else if v == 4 { 5 } else if v == 5 { 2 } else if v == 6 { 1 } else if v == 7 { 3 } else { 0 }
+    } else {
+        0
+    }
+}
+
+fn opa(v: u32) -> u8
+    ensures { result ≡ min (v * 255 / 100) 255 }
+{
+    let x = (v as u64) * 255 / 100;
+    if x < 255 { x as u8 } else { 255 }
+}
+
+/// What boxes' `Style` lacks, from the box style (`specs.ext_of`).
+pub fn ext_of(b: &BoxStyle) -> Ext
+    ensures { result ≡ specs.ext_of b.now }
+{
+    Ext {
+        family: fam_of(b.font_family),
+        italic: b.base.italic != 0,
+        valign: va_of(&b.vertical_align),
+        decoration: deco_of(b.base.lines),
+        text_indent: blen(&b.text_indent),
+        letter_spacing: 0,
+        word_spacing: 0,
+        overflow: if b.overflow == 0 { 0 } else { 1 },
+        hidden: b.base.visibility == 1,
+        opacity: opa(b.opacity),
+        radius: if b.radius_tl.kind == 1 { rpx(b.radius_tl.v) } else { 0 },
+        marker_outside: false,
+    }
+}
+
+// ---- Images
+
+fn imgs_in(dom: &Dom, ns: &[usize]) -> Vec<usize>
+    ensures { result ≡ specs.imgs_in dom.now.nodes ns.now }
+{
+    let mut out = Vec::new();
+    for &n in ns {
+        if same(tag_at(dom, n), b"img") {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The page's `img` elements in document order: picture table entry i is for the i-th
+/// (`specs.img_nodes`).
+pub fn img_nodes(dom: &Dom) -> Vec<usize>
+    ensures { result ≡ specs.img_nodes dom.now.nodes dom.now.shape }
+{
+    let all = dom.below(0);
+    imgs_in(dom, all.as_slice())
+}
+
+fn img_id(ims: &[usize], n: usize) -> u32
+    ensures { result ≡ specs.img_id ims.now n }
+{
+    let p = pos_in(ims, n);
+    if p < 4294967295 { p as u32 } else { 4294967295 }
+}
+
+fn isz(sz: &[(u32, u32)], i: u32) -> (u32, u32)
+    ensures { result ≡ specs.isz sz.now i }
+{
+    let k = i as usize;
+    if k < sz.len() { sz[k] } else { (0, 0) }
+}
+
+fn hint(a: &[Attr], nm: &[u8], l: boxes::Len) -> boxes::Len
+    ensures { result ≡ specs.hint a.now nm.now l }
+{
+    if l.kind == 0 && has_attr(nm, a) {
+        boxes::Len { kind: 1, v: num_of(attr_or(nm, a).as_slice()) as u32 }
+    } else {
+        l
+    }
+}
+
+fn img_style(bs: boxes::Style, a: &[Attr]) -> boxes::Style
+    ensures { result ≡ specs.img_style bs a.now }
+{
+    let mut s = bs;
+    s.width = hint(a, b"width", bs.width);
+    s.height = hint(a, b"height", bs.height);
+    s
+}
+
+// ---- Form controls
+
+fn first_opt(dom: &Dom, ks: &[usize]) -> Option<usize>
+    ensures { result ≡ specs.first_opt dom.now.nodes ks.now }
+{
+    for &k in ks {
+        if same(tag_at(dom, k), b"option") {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn sel_opt(dom: &Dom, ks: &[usize]) -> Option<usize>
+    ensures { result ≡ specs.sel_opt dom.now.nodes ks.now }
+{
+    for &k in ks {
+        if same(tag_at(dom, k), b"option") && has_attr(b"selected", attrs_at(dom, k)) {
+            return Some(k);
+        }
+    }
+    None
+}
+
+fn opt_txt(dom: &Dom, o: Option<usize>) -> Vec<u8>
+    ensures { result ≡ specs.opt_txt dom.now.nodes dom.now.shape o }
+{
+    match o {
+        None => Vec::new(),
+        Some(k) => dom.text_content(k),
+    }
+}
+
+/// The text a control shows (`specs.ctl_text`).
+fn ctl_text(dom: &Dom, n: usize, t: &[u8], a: &[Attr]) -> Vec<u8>
+    ensures { result ≡ specs.ctl_text dom.now.nodes dom.now.shape n t.now a.now }
+{
+    if same(t, b"input") {
+        let ty = lows(attr_or(b"type", a).as_slice());
+        input_text(ty.as_slice(), attr_or(b"value", a), attr_or(b"placeholder", a), has_attr(b"checked", a))
+    } else if same(t, b"select") {
+        let all = dom.below(n);
+        let o = match sel_opt(dom, all.as_slice()) {
+            Some(k) => Some(k),
+            None => first_opt(dom, all.as_slice()),
+        };
+        let mut v = opt_txt(dom, o);
+        v.extend_from_slice(b" \xe2\x96\xbe");
+        v
+    } else {
+        dom.text_content(n)
+    }
+}
+
+// ---- The walk
+
+/// `st` with tasks for the children `k` pushed back to front (`specs.kid_tasks`).
+fn push_tasks(st: &mut Vec<Task>, fi: usize, k: &[usize])
+    ensures { st.new ≡ st.old ++ specs.kid_tasks fi k.now }
+{
+    let mut i = k.len();
+    while i > 0 {
+        i -= 1;
+        st.push(Task { n: k[i], leave: false, fr: fi });
+    }
+}
+
+fn br_style(bs: boxes::Style) -> boxes::Style
+    ensures { result ≡ specs.br_style bs }
+{
+    let mut s = bs;
+    s.display = 0;
+    s.white_space = 4;
+    s
+}
+
+fn line_feed() -> Vec<u8>
+    ensures { result ≡ [ 10 ] }
+{
+    let mut v = Vec::new();
+    v.push(10);
+    v
+}
+
+impl Walk {
+    fn new(vw: u32, vh: u32) -> Walk
+        ensures { result ≡ specs.walk0 vw vh }
+    {
+        let mut todo = Vec::new();
+        todo.push(Task { n: 0, leave: false, fr: 0 });
+        let mut frames = Vec::new();
+        frames.push(Frame { b: css::initial_box(vw, vh), env: Vec::new() });
+        Walk { items: Vec::new(), idx: Vec::new(), todo, frames }
+    }
+
+    fn put(&mut self, it: Item, n: usize)
+        ensures { self.new ≡ specs.put self.old it n }
+    {
+        self.items.push(it);
+        self.idx.push(n);
+    }
+
+    fn put3(&mut self, o: Item, t: Item, n: usize)
+        ensures { self.new ≡ specs.put3 self.old o t n }
+    {
+        self.put(o, n);
+        self.put(t, n);
+        self.put(Item::Close, n);
+    }
+
+    fn open_el(&mut self, n: usize, fr: Frame, bs: boxes::Style, kids: &[usize])
+        ensures { self.new ≡ specs.open_el self.old n fr bs kids.now }
+    {
+        let e = ext_of(&fr.b);
+        let fi = self.frames.len();
+        self.frames.push(fr);
+        self.todo.push(Task { n, leave: true, fr: 0 });
+        push_tasks(&mut self.todo, fi, kids);
+        self.put(Item::OpenX(bs, e), n);
+    }
+
+    fn v_kind(&mut self, dom: &Dom, sz: &[(u32, u32)], ims: &[usize], n: usize, t: &[u8], a: &[Attr], fr: Frame, bs: boxes::Style)
+        ensures { self.new ≡ specs.v_kind dom.now.nodes dom.now.shape sz.now ims.now self.old n t.now a.now fr bs }
+    {
+        if same(t, b"img") {
+            let id = img_id(ims, n);
+            let p = isz(sz, id);
+            self.put(Item::Img(img_style(bs, a), p.0, p.1, id), n);
+        } else if same(t, b"br") {
+            self.put3(Item::OpenX(br_style(bs), ext_of(&fr.b)), Item::Text(line_feed()), n);
+        } else if is_ctl(t) {
+            let e = ext_of(&fr.b);
+            self.put3(Item::OpenX(bs, e), Item::Text(ctl_text(dom, n, t, a)), n);
+        } else {
+            self.open_el(n, fr, bs, dom.shape.kids_of(n));
+        }
+    }
+
+    fn v_box(&mut self, dom: &Dom, sz: &[(u32, u32)], ims: &[usize], n: usize, t: &[u8], a: &[Attr], fr: Frame)
+        ensures { self.new ≡ specs.v_box dom.now.nodes dom.now.shape sz.now ims.now self.old n t.now a.now fr }
+    {
+        let bs = css::to_boxes(&fr.b, lnum(dom, n));
+        if bs.display == 3 {
+        } else {
+            self.v_kind(dom, sz, ims, n, t, a, fr, bs);
+        }
+    }
+
+    /// The frame element n gets under frame fi (`specs.el_frame` of `specs.frame_at`).
+    fn frame_for(&self, sh: &[Sheet], dom: &Dom, n: usize, fi: usize) -> Frame
+        ensures { result ≡ specs.el_frame sh.now dom.now.nodes dom.now.shape n (specs.frame_at self.now.frames fi) }
+    {
+        if fi < self.frames.len() {
+            el_frame(sh, dom, n, &self.frames[fi])
+        } else {
+            el_frame(sh, dom, n, &frame0())
+        }
+    }
+
+    fn transform_at(&self, fi: usize) -> u32
+        ensures { result ≡ (specs.frame_at self.now.frames fi).b.base.transform }
+    {
+        if fi < self.frames.len() { self.frames[fi].b.base.transform } else { css::initial_box(0, 0).base.transform }
+    }
+
+    fn v_el(&mut self, sh: &[Sheet], dom: &Dom, sz: &[(u32, u32)], ims: &[usize], n: usize, fi: usize, t: &[u8], a: &[Attr])
+        ensures { self.new ≡ specs.v_el sh.now dom.now.nodes dom.now.shape sz.now ims.now self.old n fi t.now a.now }
+    {
+        if unrendered(t) {
+        } else {
+            let fr = self.frame_for(sh, dom, n, fi);
+            self.v_box(dom, sz, ims, n, t, a, fr);
+        }
+    }
+
+    fn v_node(&mut self, sh: &[Sheet], dom: &Dom, sz: &[(u32, u32)], ims: &[usize], n: usize, fi: usize)
+        ensures { self.new ≡ specs.v_node sh.now dom.now.nodes dom.now.shape sz.now ims.now self.old n fi (specs.data_at dom.now.nodes n) }
+    {
+        if n < dom.nodes.len() {
+            match &dom.nodes[n] {
+                Data::DDoc => push_tasks(&mut self.todo, fi, dom.shape.kids_of(n)),
+                Data::DEl(t, a) => self.v_el(sh, dom, sz, ims, n, fi, t.as_slice(), a.as_slice()),
+                Data::DText(x) => {
+                    let tr = self.transform_at(fi);
+                    self.put(Item::Text(tx(tr, x.as_slice())), n);
+                }
+                Data::DComment(_) => {}
+            }
+        } else {
+            push_tasks(&mut self.todo, fi, dom.shape.kids_of(n));
+        }
+    }
+
+    fn visit(&mut self, sh: &[Sheet], dom: &Dom, sz: &[(u32, u32)], ims: &[usize], t: Task)
+        ensures { self.new ≡ specs.visit sh.now dom.now.nodes dom.now.shape sz.now ims.now self.old t }
+    {
+        if t.leave {
+            self.put(Item::Close, t.n);
+        } else {
+            self.v_node(sh, dom, sz, ims, t.n, t.fr);
+        }
+    }
+
+    fn step(&mut self, sh: &[Sheet], dom: &Dom, sz: &[(u32, u32)], ims: &[usize])
+        ensures { self.new ≡ specs.wstep sh.now dom.now.nodes dom.now.shape sz.now ims.now self.old }
+    {
+        let t = match self.todo.pop() {
+            Some(t) => t,
+            None => Task { n: 0, leave: true, fr: 0 },
+        };
+        self.visit(sh, dom, sz, ims, t);
+    }
+}
+
+/// The page's items for a viewport `vw` × `vh` px (`specs.items_w`): `sheets[0]` is the user
+/// agent's sheet, the rest the page's in cascade order; picture table entry i (its intrinsic
+/// size in `sizes[i]`) is for the i-th `img` of `img_nodes`. `result.items` are boxes' items and
+/// `result.idx[i]` the node item i came from.
+pub fn items(dom: &Dom, sheets: &[Sheet], sizes: &[(u32, u32)], vw: u32, vh: u32) -> Walk
+    ensures { result ≡ specs.items_w sheets.now dom.now.nodes dom.now.shape sizes.now vw vh }
+{
+    let ims = img_nodes(dom);
+    let mut w = Walk::new(vw, vh);
+    let mut fuel = dom.nodes.len().saturating_add(dom.nodes.len()).saturating_add(2);
+    while fuel > 0 {
+        if w.todo.len() == 0 {
+            return w;
+        }
+        w.step(sheets, dom, sizes, ims.as_slice());
+        fuel -= 1;
+    }
+    w
+}
