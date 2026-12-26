@@ -1942,17 +1942,274 @@ def is_mword(w):
     n = bnum(w)
     return n[0] in (2, 4, 5) and n[5] in (b"vmin", b"vmax")
 
+
+# ---- (Wave 61) X3.antt: box3 mode's other properties. The keyword and name tables are shared with
+# model/gen_x3.py (data); the reading below is written again from the spec.
+import gen_x3 as _X
+X3NAMES = dict((n.encode(), c) for n, c in _X.names_table())
+X3KW = {t: {w.encode(): i for i, w in enumerate(ws)} for t, ws in _X.TABLES.items()}
+X3WS = {w.encode(): v for w, v in _X.WS}
+X3LONG = {c: r for c, _, r, _ in _X.LONG}
+X3INH = set(c for c, _, _, i in _X.LONG if i)
+X3T = set(c for c, _, r, _ in _X.LONG if r == "t")
+MPROP3 = set(_X.MPROPS3)
+
+def nnum(w):
+    n = bnum(w)
+    return capm(n[2] * 100 + n[3]) if n[0] in (2, 4, 5) and n[5] == b"" and not n[1] else None
+
+def iword(w):
+    n = bnum(w)
+    return lenv(n[1], 10, n[2]) if n[0] == 2 else None
+
+def basis_w(w): return 20 * 2 ** 24 if w == b"content" else bword(1, w)
+def gap_w(w): return 9 * 2 ** 24 if w == b"normal" else bword(3, w)
+def sp_w(w): return lval(4, bnum(w))
+def ostyle_w(w): return 10 if w == b"auto" else BSTYLE.get(w)
+
+def clamp_w(w):
+    if w == b"none": return 0
+    n = bnum(w)
+    return n[2] if n[0] == 2 and not n[1] and n[2] > 0 else None
+
+def kwf(p, w, o):
+    if o is None: return None
+    return None if w == b"auto" and p in (82, 151) else o
+
+def ratio(a, b): return capm(a * 10000 // b) if a > 0 and b > 0 else None
+
+def ar_ws(ws):
+    if len(ws) == 1:
+        if ws[0] == b"auto": return 0
+        a = nnum(ws[0])
+        return None if a is None else ratio(a, 100)
+    if len(ws) == 3 and ws[1] == b"/":
+        a, b = nnum(ws[0]), nnum(ws[2])
+        return None if a is None or b is None else ratio(a, b)
+    return None
+
+def gl_n(neg, n): return None if n == 0 or n >= 1000 else (1000 - n if neg else 1000 + n)
+
+def line1(w):
+    if w == b"auto": return 0
+    n = bnum(w)
+    return gl_n(n[1], n[2]) if n[0] == 2 else None
+
+def line_ws(ws):
+    if len(ws) == 1: return line1(ws[0])
+    if len(ws) == 2 and ws[0] == b"span":
+        n = bnum(ws[1])
+        if n[0] == 2 and not n[1] and 0 < n[2] < 1000: return 2000 + n[2]
+    return None
+
+def gflow_ws(ws):
+    t = X3KW["gflow"]
+    if len(ws) == 1: return t.get(ws[0])
+    if len(ws) == 2 and ws[0] in t and ws[1] in t:
+        a, b = t[ws[0]], t[ws[1]]
+        if a == 2 and b < 2: return b + 2
+        if b == 2 and a < 2: return a + 2
+    return None
+
+def x3long1(p, w):
+    r = X3LONG.get(p)
+    if r is None or r in ("ar", "line"): return None
+    if r == "t": return (5, 0)
+    if isinstance(r, tuple) and r[0] == "k": return val0(kwf(p, w, X3KW[r[1]].get(w)))
+    if isinstance(r, tuple) and r[0] == "l": return val0(bword(r[1], w))
+    if r == "colour": return bcolour(w)
+    return val0({"n": nnum, "i": iword, "basis": basis_w, "gapw": gap_w, "sp": sp_w, "ostyle": ostyle_w,
+                 "clamp": clamp_w}[r](w))
+
+def x3long(p, ws):
+    if p == 120: return val0(ar_ws(ws))
+    if 147 <= p <= 150: return val0(line_ws(ws))
+    if p == 144: return val0(gflow_ws(ws))
+    return x3long1(p, ws[0]) if len(ws) == 1 else None
+
+def binh3(p): return binherited(p) or p in X3INH
+
+def bwide3(p, ws):
+    if len(ws) != 1: return None
+    if ws[0] == b"inherit": return (1, 0)
+    if ws[0] == b"initial": return (2, 0)
+    if ws[0] == b"unset": return (1 if binh3(p) else 2, 0)
+    return None
+
+def one3(p, imp, v): return [] if v is None else [(p, v[0], v[1], imp)]
+
+def rword(r, i, w):
+    if r == 0: return bword(0, w)
+    if r == 1: return bword(3, w)
+    if r == 2: return gap_w(w)
+    if r == 3: return sp_w(w)
+    if r == 4: return X3KW["ac"].get(w) if i == 0 else X3KW["jc"].get(w)
+    if r == 5: return kwf(83, w, X3KW["ai"].get(w)) if i == 0 else kwf(152, w, X3KW["ji"].get(w))
+    return kwf(82, w, X3KW["ai"].get(w)) if i == 0 else kwf(151, w, X3KW["ji"].get(w))
+
+def pair3(r, a, b, ws, imp):
+    ok = (len(ws) == 1 and rword(r, 0, ws[0]) is not None and rword(r, 1, ws[0]) is not None) or \
+         (len(ws) == 2 and rword(r, 0, ws[0]) is not None and rword(r, 1, ws[1]) is not None)
+    va = val0(rword(r, 0, ws[0])) if ok else None
+    vb = val0(rword(r, 1, ws[0 if len(ws) == 1 else 1])) if ok else None
+    return one3(a, imp, opt_or(bwide3(a, ws), va)) + one3(b, imp, opt_or(bwide3(b, ws), vb))
+
+def slash_at(ws): return ws.index(b"/") if b"/" in ws else len(ws)
+
+def gline3(a, b, ws, imp):
+    kv = bwide3(a, ws)
+    if kv is not None: return one3(a, imp, kv) + one3(b, imp, kv)
+    i = slash_at(ws)
+    st = line_ws(ws[:i])
+    if st is None: return []
+    if i == len(ws): return one3(a, imp, (0, st)) + one3(b, imp, (0, 0))
+    e = line_ws(ws[i + 1:])
+    return [] if e is None else one3(a, imp, (0, st)) + one3(b, imp, (0, e))
+
+def garea3(ws, imp):
+    kv = bwide3(149, ws)
+    if kv is not None: return [(p, kv[0], kv[1], imp) for p in (149, 147, 150, 148)]
+    n = len(ws)
+    ok = all(w == b"/" or line1(w) is not None for w in ws) and n % 2 == 1 and n <= 7 and ws[0] != b"/" and \
+        all(ws[k] == b"/" for k in (1, 3, 5) if k < n)
+    if not ok: return []
+    return [(p, 0, line1(ws[2 * i]) if 2 * i < n else 0, imp) for i, p in enumerate((149, 147, 150, 148))] \
+        if all(2 * i >= n or line1(ws[2 * i]) is not None for i in range(4)) else []
+
+def fflow3(ws, imp):
+    kv = bwide3(79, ws)
+    if kv is not None: return one3(79, imp, kv) + one3(80, imp, kv)
+    D, W = X3KW["fdir"], X3KW["fwrap"]
+    ok = (len(ws) == 1 and (ws[0] in D or ws[0] in W)) or \
+         (len(ws) == 2 and ((ws[0] in D and ws[1] in W) or (ws[0] in W and ws[1] in D)))
+    if not ok: return []
+    d = next((D[w] for w in ws[:2] if w in D), 0)
+    wr = next((W[w] for w in ws[:2] if w in W), 0)
+    return [(79, 0, d, imp), (80, 0, wr, imp)]
+
+def flex3d(ws, imp):
+    kv = bwide3(85, ws)
+    if kv is not None: return [(p, kv[0], kv[1], imp) for p in (85, 86, 87)]
+    def f(g, sh, b): return [(85, 0, g, imp), (86, 0, sh, imp), (87, 0, b, imp)]
+    if len(ws) == 1 and ws[0] == b"none": return f(0, 0, 0)
+    if len(ws) == 1 and ws[0] == b"auto": return f(100, 100, 0)
+    cls = [1 if nnum(w) is not None else (2 if basis_w(w) is not None else 0) for w in ws]
+    N = lambda w: nnum(w) or 0
+    B = lambda w: basis_w(w) or 0
+    P = 2 * 2 ** 24
+    if cls == [1]: return f(N(ws[0]), 100, P)
+    if cls == [2]: return f(100, 100, B(ws[0]))
+    if cls == [1, 1]: return f(N(ws[0]), N(ws[1]), P)
+    if cls == [1, 2]: return f(N(ws[0]), 100, B(ws[1]))
+    if cls == [2, 1]: return f(N(ws[1]), 100, B(ws[0]))
+    if cls == [1, 1, 2]: return f(N(ws[0]), N(ws[1]), B(ws[2]))
+    if cls == [2, 1, 1]: return f(N(ws[1]), N(ws[2]), B(ws[0]))
+    return []
+
+def quad3m(q, p, ws, imp):
+    n = len(ws)
+    ok = 1 <= n <= 4 and all(qword(q, w) is not None for w in ws)
+    out = []
+    for k in range(4):
+        v = opt_or(bwide3(p + k, ws), qword(q, ws[qi(k, n)]) if ok else None)
+        out += one3(p + k, imp, v)
+    return out
+
+def radius3(ws, imp):
+    i = slash_at(ws)
+    if i < len(ws):
+        return quad3m(1, 74, ws[:i], imp) + quad3m(1, 91, ws[i + 1:], imp) if 0 < i and i + 1 < len(ws) else []
+    return quad3m(1, 91, ws, imp)
+
+def corner3(k, ws, imp):
+    if len(ws) == 2 and bword(3, ws[0]) is not None and bword(3, ws[1]) is not None:
+        return [(74 + k, 0, bword(3, ws[0]), imp), (91 + k, 0, bword(3, ws[1]), imp)]
+    v = val0(bword(3, ws[0])) if len(ws) == 1 else None
+    return one3(91 + k, imp, opt_or(bwide3(91 + k, ws), v))
+
+def outline3(ws, imp):
+    r = border_parts(ws)
+    out = []
+    for j, p in enumerate((123, 122, 124)):
+        out += one3(p, imp, opt_or(bwide3(p, ws), None if r is None else r[[0, 1, 2][j]]))
+    return out
+
+def wspace3(ws, imp):
+    kv = bwide3(129, ws)
+    if kv is not None: return one3(129, imp, kv) + one3(130, imp, kv)
+    if len(ws) == 1 and ws[0] in X3WS:
+        v = X3WS[ws[0]]
+        return [(129, 0, v // 10, imp), (130, 0, v % 10, imp)]
+    return []
+
+def x3expand(c, ws, imp):
+    if c < 79: return bexpand(c, ws, imp)
+    if c < 200: return one3(c, imp, opt_or(bwide3(c, ws), x3long(c, ws)))
+    if c == 200: return fflow3(ws, imp)
+    if c == 201: return flex3d(ws, imp)
+    if c == 204: return quad3m(0, 68, ws, imp)
+    if c == 211: return radius3(ws, imp)
+    if 212 <= c <= 215: return corner3(c - 212, ws, imp)
+    if c == 216: return outline3(ws, imp)
+    if c == 217: return wspace3(ws, imp)
+    if c == 220: return gline3(147, 148, ws, imp)
+    if c == 221: return gline3(149, 150, ws, imp)
+    if c == 222: return garea3(ws, imp)
+    if c in _X.PAIRS:
+        _, r, a, b = _X.PAIRS[c]
+        if r != 6: return pair3(r, a, b, ws, imp)
+    return []
+
+def x3_of(name, val):
+    nws = words(name)
+    if len(nws) != 1 or nws[0] not in X3NAMES: return []
+    ws = words(val)
+    imp = len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important"
+    body = ws[:-2] if imp else ws
+    if b"!" in body: return []
+    return x3expand(X3NAMES[nws[0]], body, imp)
+
+def bclass3(p):
+    if p < 79: return bclass(p)
+    if p == 87: return 1
+    if p in (95, 96, 123): return 4
+    if p == 125: return 5
+    return 3
+
+def lword_x3(c, p, ws):
+    n = len(ws)
+    if c == p and n == 1: return ws[0]
+    def q4(b):
+        return ws[qi(p - b, n)] if b <= p < b + 4 and 1 <= n <= 4 else None
+    if c == 204: return q4(68)
+    if c == 211: return q4(91) if slash_at(ws) == n else None
+    if 212 <= c <= 215:
+        if p == c - 121: return ws[0] if n == 1 else (ws[1] if n == 2 else None)
+        if p == c - 138 and n == 2: return ws[0]
+        return None
+    if c in _X.PAIRS and _X.PAIRS[c][1] <= 3:
+        _, r, a, b = _X.PAIRS[c]
+        if 1 <= n <= 2:
+            if p == a: return ws[0]
+            if p == b: return ws[0 if n == 1 else 1]
+    return None
+
 # ---- (Wave 61) Box3.antt and Cascade3.antt. Box3 lengths are (kind, neg, v, pc, pc_neg).
 
-def mprop(p): return 32 <= p <= 49 or p in (59, 60, 62, 63) or 68 <= p <= 71 or 74 <= p <= 77
+def mprop(p): return 32 <= p <= 49 or p in (59, 60, 62, 63) or 68 <= p <= 71 or 74 <= p <= 77 or p in MPROP3
 
 def math_name(n):
     ds = box_of(n, b"inherit")
-    return bool(ds) and all(mprop(d[0]) for d in ds)
+    xs = x3_of(n, b"inherit")
+    return (bool(ds) and all(mprop(d[0]) for d in ds)) or (bool(xs) and all(mprop(d[0]) for d in xs))
 
-def needs_t(n, v): return math_name(n) and any(is_mword(w) for w in words(v))
+def tname(n):
+    nws = words(n)
+    return len(nws) == 1 and X3NAMES.get(nws[0]) in X3T
 
-def decl_3(n, v): return decl_b(n, v)
+def needs_t(n, v): return (math_name(n) and any(is_mword(w) for w in words(v))) or tname(n)
+
+def decl_3(n, v): return decl_b(n, v) + x3_of(n, v)
 
 def parse_b3w(b, width): return run(b, width, True, True, True).rules
 
@@ -2004,6 +2261,7 @@ def qi(k, n): return [0, 0 if n == 1 else 1, 2 if n >= 3 else 0, 3 if n == 4 els
 
 def lword(p, name, ws):
     nws = words(name)
+    if len(nws) == 1 and nws[0] not in BPROPS and nws[0] in X3NAMES: return lword_x3(X3NAMES[nws[0]], p, ws)
     if len(nws) != 1 or nws[0] not in BPROPS: return None
     c = BPROPS[nws[0]]
     if c == p and len(ws) == 1: return ws[0]
@@ -2030,12 +2288,12 @@ def eff3(env, ts, d):
     return (prop, 2, 0, imp), (name, v)
 
 def wins3(env, sheets, path, kin, its, inline):
-    wins, txs = [None] * NBOX, [(b"", b"")] * NBOX
+    wins, txs = [None] * NBOX3, [(b"", b"")] * NBOX3
     def offer(att, sp, d0, ts):
         d, t = eff3(env, ts, d0)
         prop, kind, value, imp = d
         r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
-        if prop < NBOX and (wins[prop] is None or wins[prop][0] <= r):
+        if prop < NBOX3 and (wins[prop] is None or wins[prop][0] <= r):
             wins[prop] = (r, kind, value)
             txs[prop] = t
     for rules in sheets:
@@ -2076,7 +2334,7 @@ def initial_box3(vw, vh):
     b = initial_box(vw, vh)
     for _, f, _, _ in BOX3_LENS: b[f] = L5(b[f])
     b["line_height"] = L5(b["line_height"])
-    return dict(base=b)
+    return dict(base=b, **initial_x3())
 
 def resolve_b3(wins, txs, par, n):
     base = resolve(wins, par["base"])
@@ -2109,8 +2367,8 @@ def resolve_b3(wins, txs, par, n):
             word = tword(p, txs[p])
             r = None
             if word is not None:
-                v = bword(bclass(p), word)
-                r = L5(lcomp(v, *ctx)) if v is not None else mlen3(bclass(p), mval(ctx, word))
+                v = bword(bclass3(p), word)
+                r = L5(lcomp(v, *ctx)) if v is not None else mlen3(bclass3(p), mval(ctx, word))
             return r if r is not None else (pv if inh else L5(ini))
         return L5(lcomp(w[2], *ctx))
     def col(p, pv):
@@ -2141,6 +2399,30 @@ def resolve_b3(wins, txs, par, n):
         out["style_" + side] = st
         out["border_" + side] = 0 if st <= 1 else ln(46 + k, False, lpx(300), L5(lpx(par["border_" + side])))[2]
         out["colour_" + side] = col(54 + k, par["colour_" + side])
+    out["_fns"] = (val, ln, col)
+    return out
+
+NBOX3 = _X.NWIN
+def x3_init(f, how, ini):
+    if how != "l": return int(ini) if not isinstance(ini, tuple) else 0
+    return L5({"lauto": LAUTO, "lnormal": LNORMAL, "lpx 0": lpx(0), "mk_len 10 false 0": (10, False, 0)}[ini[0]])
+
+def initial_x3():
+    return {_X.LOW[st]: {f: x3_init(f, how, ini) for f, p, how, inh, ini in fs} for st, fs in _X.FIELDS.items()}
+
+def resolve_x3(b, par):
+    val, ln, col = b["_fns"]
+    out = {}
+    for st, fs in _X.FIELDS.items():
+        lo, pp, d = _X.LOW[st], par[_X.LOW[st]], {}
+        for f, p, how, inh, ini in fs:
+            if how == "v": d[f] = val(p, inh, int(ini), pp[f])
+            elif how == "l": d[f] = ln(p, inh, x3_init(f, how, ini), pp[f])
+            elif how == "w":
+                st_ = val(122, False, 0, pp["outline_style"])
+                d[f] = 0 if st_ <= 1 else ln(123, False, lpx(300), L5(lpx(pp["outline_width"])))[2]
+            else: d[f] = col(124, pp["outline_color"])
+        out[lo] = d
     return out
 
 def computed_box3(sheets, path, kin, its, inline, par, env):
@@ -2151,4 +2433,7 @@ def computed_box3(sheets, path, kin, its, inline, par, env):
         if uw is not None and uw[0] >= 2 ** 31: ws.append(uw); xs.append(utx)
         elif aw is not None: ws.append(aw); xs.append(atx)
         else: ws.append(uw); xs.append(utx)
-    return dict(base=resolve_b3(ws, xs, par["base"], len(path)))
+    b = resolve_b3(ws, xs, par["base"], len(path))
+    r = dict(base=b, **resolve_x3(b, par))
+    del b["_fns"]
+    return r

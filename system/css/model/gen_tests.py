@@ -418,6 +418,12 @@ def main():
         lines += ["#[test]", "#[partial]", "fn ua_box3_math_%d() {" % t]
         for _ in range(6): box3_lines(rng3, lines, ua3)
         lines += ["}", ""]
+    # (Wave 61) Box3: flexbox, grid lines, tables, outline, logical and other properties.
+    rngx = random.Random(62)
+    for t in range(4):
+        lines += ["#[test]", "#[partial]", "fn box3_x3_%d() {" % t]
+        for _ in range(8): box3_lines(rngx, lines, None, xdeclarations)
+        lines += ["}", ""]
     with open(os.path.join(HERE, "..", "src", "model_tests.rt"), "w") as f:
         f.write("\n".join(lines))
 
@@ -656,18 +662,52 @@ def box3_nums(b):
               "z_index", "radius_tl", "radius_tr", "radius_br", "radius_bl"]:
         v = b["base"][f]
         out += [v[3], 1 if v[4] else 0] if len(v) == 5 else [0, 0]
+    import gen_x3 as X
+    for st, fs in X.FIELDS.items():
+        for f, p, how, inh, ini in fs:
+            v = b[X.LOW[st]][f]
+            out += [v[0], 1 if v[1] else 0, v[2], v[3], 1 if v[4] else 0] if how == "l" else [v]
     return out
 
-def box3_lines(rng, lines, ua_rules=None):
+def xword(rng):
+    import gen_x3 as X
+    r = rng.random()
+    if r < 0.3:
+        t = rng.choice(list(X.TABLES.values()))
+        return rng.choice(t)
+    if r < 0.4: return rng.choice(["inherit", "initial", "unset", "/", "/", "span", "auto", "none", "content", "normal"])
+    if r < 0.5: return rng.choice(["thin", "solid", "dashed", "red", "currentcolor", "pre", "pre-wrap", "-webkit-box"])
+    if r < 0.6: return mexpr(rng)
+    return rng.choice(["0", "1", "2", "3", "-1", "-2", "1000", "1.5", "0.5", "16", "9", "10px", "2em", "5%", "-3px",
+                       "1rem", "3vw", "0%", "12.25px", "x"])
+
+def xdeclarations(rng):
+    import gen_x3 as X
+    names = [n for n, c in X.names_table()]
+    out = []
+    for _ in range(rng.randint(1, 5)):
+        if rng.random() < 0.15:
+            out.append(mdeclarations(rng))
+            continue
+        pr = rng.choice(names)
+        v = " ".join(xword(rng) for _ in range(rng.choice([1, 1, 1, 2, 2, 3, 4, 5])))
+        if rng.random() < 0.1: v = "var(--l)" if rng.random() < 0.5 else v + " var(--l)"
+        if rng.random() < 0.1: v += " !important"
+        out.append(pr + ": " + v)
+    if rng.random() < 0.3: out.append("--l: " + xword(rng))
+    return "; ".join(x for x in out if x)
+
+def box3_lines(rng, lines, ua_rules=None, decls=None):
+    if decls is None: decls = mdeclarations
     if ua_rules is None:
         ua = b"\n".join(rule_for_box(rng) for _ in range(rng.randint(0, 2)))
         uar = m.parse_b3w(ua, 1008)
     else:
         uar = ua_rules
-    text = b"\n".join(("%s { %s }" % (rng.choice(["p", "div", "*", "html", "div p", ".x", ":root"]), mdeclarations(rng))).encode()
+    text = b"\n".join(("%s { %s }" % (rng.choice(["p", "div", "*", "html", "div p", ".x", ":root"]), decls(rng))).encode()
                       for _ in range(rng.randint(1, 5)))
     p = path(rng) if ua_rules is None else ua_path(rng)
-    inline = mdeclarations(rng).encode() if rng.random() < 0.5 else b""
+    inline = decls(rng).encode() if rng.random() < 0.5 else b""
     vw, vh = (rng.choice([(1008, 700), (320, 480), (0, 0)]) if ua_rules is None else (1008, 700))
     sh = [uar, m.parse_b3w(text, 1008)]
     st, env = m.initial_box3(vw, vh), []
