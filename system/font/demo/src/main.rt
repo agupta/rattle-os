@@ -1,7 +1,8 @@
 #![targets("x86_64-linux")]
 
 //! `font_demo render OUT FONT...`: sets a paragraph at several sizes in each FONT and writes the
-//! page as a binary PPM (P6) file OUT.
+//! page as a binary PPM (P6) file OUT. A FONT written `b:PATH`, `o:PATH` or `bo:PATH` is set in
+//! synthetic bold, oblique or both.
 //!
 //! `font_demo dump FONT PX OUT`: parses FONT and writes, for each code point 32..=255, its glyph,
 //! advance and bitmap at PX pixels to OUT (`model/check.py` compares every byte with the Python
@@ -160,11 +161,53 @@ fn dump(face: &font::Face, px: u32) -> Vec<u8> {
         }
         c += 1;
     }
+    // synthetic styles: bold, oblique, both, for 32..=126
+    let mut style: u64 = 1;
+    while style < 4 {
+        let bold = style % 2 == 1;
+        let oblique = style >= 2;
+        let mut c: u32 = 32;
+        while c < 127 {
+            let g = font::glyph_id(face, c);
+            put32(&mut out, font::styled_advance64(face, g, px, bold));
+            match font::styled_bitmap(face, g, px, bold, oblique) {
+                Some(b) => {
+                    put32(&mut out, b.x0.wrapping_sub(z));
+                    put32(&mut out, b.y0.wrapping_sub(z));
+                    put32(&mut out, b.w);
+                    put32(&mut out, b.h);
+                    out.extend_from_slice(&b.alpha);
+                }
+                None => {
+                    put32(&mut out, 0);
+                    put32(&mut out, 0);
+                    put32(&mut out, 4294967295);
+                    put32(&mut out, 4294967295);
+                }
+            }
+            c += 1;
+        }
+        style += 1;
+    }
+    // the family name
+    let fam = font::family(face);
+    put32(&mut out, fam.len() as u64);
+    out.extend_from_slice(&fam);
+    // measures of the test texts
+    let texts: [&[u8]; 5] = [SAMPLE, b"", b"AVATAR To Wa Ty LT", b"\xff\xc3(\xe2\x82 \xf0\x9f\x98\x80 na\xc3\xafve", b"WAVE"];
+    let mut t: usize = 0;
+    while t < 5 {
+        let m = font::measure64(face, texts[t], px);
+        put32(&mut out, (m % 4294967296) as u64);
+        put32(&mut out, (m / 4294967296 % 4294967296) as u64);
+        put32(&mut out, font::measure(face, texts[t], px) as u64);
+        t += 1;
+    }
     out
 }
 
 const W: u64 = 1500;
-const H: u64 = 3100;
+const H: u64 = 4600;
 
 /// A page: grey levels, row after row.
 #[derive(Drop)]
@@ -229,7 +272,25 @@ fn width64(f: &font::Face, cps: &[u32], px: u32) -> i64 {
 
 /// Sets the code points in lines at most `right` pixels wide from x = `left`, starting with the
 /// baseline at `base`; returns the baseline after the last line.
-fn set_text(page: &mut Page, font: &mut font::Font, cps: &[u32], px: u32, left: u64, right: u64, base: u64) -> u64 {
+/// Glyph g at px in the style asked for: from the cache if plain.
+fn get_glyph(font: &mut font::Font, g: u64, px: u32, bold: bool, oblique: bool) -> Option<font::Glyph> {
+    if !bold && !oblique {
+        return font.glyph(g, px);
+    }
+    let z = font::zero_px(&font.face, px);
+    match font::styled_bitmap(&font.face, g, px, bold, oblique) {
+        Some(b) => {
+            if b.x0 < 281474976710656 && b.y0 < 281474976710656 && z < 281474976710656 {
+                Some(font::Glyph { left: b.x0 as i64 - z as i64, top: b.y0 as i64 - z as i64, w: b.w, h: b.h, alpha: b.alpha })
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn set_text(page: &mut Page, font: &mut font::Font, cps: &[u32], px: u32, left: u64, right: u64, base: u64, bold: bool, oblique: bool) -> u64 {
     let m = font::metrics(&font.face, px);
     if m.ascent > 10000 || m.descent > 10000 || m.line_gap > 10000 || left > 100000 || right > 100000 {
         return base;
@@ -270,7 +331,7 @@ fn set_text(page: &mut Page, font: &mut font::Font, cps: &[u32], px: u32, left: 
             if !first && kk > -100000000 && kk < 100000000 {
                 pen = pen + kk;
             }
-            match font.glyph(g, px) {
+            match get_glyph(font, g, px, bold, oblique) {
                 Some(b) => {
                     if pen >= 0 && pen < 1000000000 {
                         draw(page, &b, ((pen + 32) / 64) as u64, y);
@@ -279,7 +340,7 @@ fn set_text(page: &mut Page, font: &mut font::Font, cps: &[u32], px: u32, left: 
                 None => {}
             }
             if pen < 1000000000 && pen > -1000000000 {
-                pen = pen + font::advance64(&font.face, g, px) as i64;
+                pen = pen + font::styled_advance64(&font.face, g, px, bold) as i64;
             }
             prev = g;
             first = false;
@@ -299,7 +360,7 @@ fn digits(out: &mut Vec<u8>, v: u64) {
 
 const SAMPLE: &[u8] = b"The quick brown fox jumps over the lazy dog. Sphinx of black quartz, judge my vow! Kerning: AV, To, Wa, Ty, LT, P. \xe2\x80\x94 fa\xc3\xa7ade, na\xc3\xafve caf\xc3\xa9, r\xc3\xa9sum\xc3\xa9, \xc2\xabGr\xc3\xbc\xc3\x9fe\xc2\xbb, \xc2\xa9 2026, 0123456789 (\xc2\xbd + \xc2\xbc = \xc2\xbe) \xc2\xb1\xc2\xb5\xc2\xb6\xc2\xa7. Ill-formed UTF-8 shows as U+FFFD: [\xff].";
 
-fn render(out: &[u8], mut given: Vec<font::Font>, mut given_names: Vec<Vec<u8>>) -> bool
+fn render(out: &[u8], mut given: Vec<font::Font>, mut given_names: Vec<Vec<u8>>, mut given_styles: Vec<u64>) -> bool
     always io { ⊤ }
 {
     let mut page = new_page();
@@ -307,26 +368,39 @@ fn render(out: &[u8], mut given: Vec<font::Font>, mut given_names: Vec<Vec<u8>>)
     let sample = gfx::utf8::decode(SAMPLE);
     let mut fonts = Vec::new();
     let mut names = Vec::new();
+    let mut styles = Vec::new();
     loop {
-        match (given.pop(), given_names.pop()) {
-            (Some(a), Some(b)) => {
+        match (given.pop(), given_names.pop(), given_styles.pop()) {
+            (Some(a), Some(b), Some(c)) => {
                 fonts.push(a);
                 names.push(b);
+                styles.push(c);
             }
             _ => break,
         }
     }
     loop {
-        let (mut ft, name) = match (fonts.pop(), names.pop()) {
-            (Some(a), Some(b)) => (a, b),
+        let (mut ft, name, style) = match (fonts.pop(), names.pop(), styles.pop()) {
+            (Some(a), Some(b), Some(c)) => (a, b, c),
             _ => break,
         };
+        let bold = style % 2 == 1;
+        let oblique = style >= 2;
         if y >= 100000 {
             break;
         }
         let sizes: [u32; 4] = [12, 16, 24, 36];
         let mut label = Vec::new();
+        label.extend_from_slice(&font::family(&ft.face));
+        label.extend_from_slice(b" (");
         label.extend_from_slice(&name);
+        if bold {
+            label.extend_from_slice(b", synthetic bold");
+        }
+        if oblique {
+            label.extend_from_slice(b", synthetic oblique");
+        }
+        label.extend_from_slice(b")");
         label.extend_from_slice(b" \xe2\x80\x94 12, 16, 24 and 36 px; this label is 18 px and ");
         let lw = font::measure(&ft.face, &label, 18);
         digits(&mut label, lw as u64);
@@ -336,14 +410,14 @@ fn render(out: &[u8], mut given: Vec<font::Font>, mut given_names: Vec<Vec<u8>>)
         if m18.ascent < 1000 {
             y = y + m18.ascent;
         }
-        y = set_text(&mut page, &mut ft, &lcp, 18, 30, 1470, y);
+        y = set_text(&mut page, &mut ft, &lcp, 18, 30, 1470, y, bold, oblique);
         let mut s: usize = 0;
         while s < 4 && y < 100000 {
             let m = font::metrics(&ft.face, sizes[s]);
             if m.ascent < 1000 {
                 y = y + m.ascent;
             }
-            y = set_text(&mut page, &mut ft, &sample, sizes[s], 30, 1470, y);
+            y = set_text(&mut page, &mut ft, &sample, sizes[s], 30, 1470, y, bold, oblique);
             s += 1;
         }
         if y < 100000 {
@@ -398,10 +472,21 @@ fn main() -> u8
         };
         let mut fonts = Vec::new();
         let mut names = Vec::new();
+        let mut styles = Vec::new();
         loop {
-            let name = match arguments.next_bytes() {
+            let given = match arguments.next_bytes() {
                 Some(n) => n,
                 None => break,
+            };
+            // "b:", "o:" or "bo:" before a path asks for synthetic bold, oblique or both
+            let (style, name) = if given.starts_with(b"bo:") {
+                (3, given.split_at(3).1)
+            } else if given.starts_with(b"b:") {
+                (1, given.split_at(2).1)
+            } else if given.starts_with(b"o:") {
+                (2, given.split_at(2).1)
+            } else {
+                (0, given)
             };
             let path = match c_path(name) {
                 Some(p) => p,
@@ -418,6 +503,7 @@ fn main() -> u8
                 Some(face) => {
                     fonts.push(font::Font::new(face));
                     names.push(base_name(name));
+                    styles.push(style);
                 }
                 None => {
                     say(b"font_demo: a font is refused\n");
@@ -425,7 +511,7 @@ fn main() -> u8
                 }
             }
         }
-        return if render(out, fonts, names) { 0 } else { 1 };
+        return if render(out, fonts, names, styles) { 0 } else { 1 };
     }
     if mode != b"dump" {
         say(b"font_demo: dump FONT PX OUT\n");

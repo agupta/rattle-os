@@ -573,3 +573,121 @@ def raster(f, g, px):
     left, top, w, h, alpha = r
     z = zero_px(f, px)
     return (left - z, top - z, w, h, alpha)
+
+
+# ---- Text.antt ----------------------------------------------------------------------------------
+
+def kern_mag(f, l, r, px):
+    return fu64(f, mag16(kern_raw(f, l, r)), px)
+
+
+def kern_neg(f, l, r):
+    return neg16(kern_raw(f, l, r))
+
+
+def kerning(f, l, r, px):
+    m = kern_mag(f, l, r, px)
+    return -m if kern_neg(f, l, r) else m
+
+
+def utf8_decode(text):
+    """gfx's utf8_decode: each maximal subpart of an ill-formed sequence is one U+FFFD, which is
+    what Python's 'replace' error handler does too."""
+    return [ord(c) for c in bytes(text).decode('utf-8', errors='replace')]
+
+
+def measure64(f, text, px):
+    cps = utf8_decode(text)
+    a = p = n = 0
+    prev = None
+    for c in cps:
+        g = glyph_id(f, c)
+        a += advance64(f, g, px)
+        if prev is not None:
+            if kern_neg(f, prev, g):
+                n += kern_mag(f, prev, g, px)
+            else:
+                p += kern_mag(f, prev, g, px)
+        prev = g
+    return sub(a + p, n)
+
+
+def measure(f, text, px):
+    return min((measure64(f, text, px) + 32) // 64, 4294967295)
+
+
+# ---- Style.antt ---------------------------------------------------------------------------------
+
+def shear(z, x, y):
+    return min(sub(x + y * 13 // 64, z * 13 // 64), TOP)
+
+
+def slants(z, es):
+    return [(shear(z, x0, y0), y0, shear(z, x1, y1), y1) for x0, y0, x1, y1 in es]
+
+
+def smear_row(row):
+    out, p = [], 0
+    for a in row:
+        out.append(max(a, p))
+        p = a
+    return out + [p]
+
+
+def smear1(b):
+    x0, y0, w, h, alpha = b
+    out, rest = [], alpha
+    for _ in range(h):
+        out += smear_row(rest[:w])
+        rest = rest[w:]
+    return (x0, y0, w + 1, h, out)
+
+
+def bold_k(px):
+    return max(1, (size(px) + 16) // 32)
+
+
+def styled_bitmap(f, g, px, bold, obl):
+    es = edges(f, g, px)
+    if obl:
+        es = slants(zero64(f, px), es)
+    b = raster_edges(es)
+    if b is None:
+        return None
+    if bold:
+        for _ in range(bold_k(px)):
+            b = smear1(b)
+    return b
+
+
+def styled_advance64(f, g, px, bold):
+    return advance64(f, g, px) + (64 * bold_k(px) if bold else 0)
+
+
+# ---- Names.antt ---------------------------------------------------------------------------------
+
+NAME = 1851878757
+
+
+def family(f):
+    b = f.bytes
+    t = find(b, NAME)
+    if t is None:
+        return b''
+    t = t[0] if isinstance(t, tuple) else t
+    n = u16at(b, t + 2)
+    st = t + u16at(b, t + 4)
+    for i in range(n):
+        r = t + 6 + 12 * i
+        win = u16at(b, r) == 3 and u16at(b, r + 2) == 1
+        mac = u16at(b, r) == 1 and u16at(b, r + 2) == 0
+        if u16at(b, r + 6) == 1 and (win or mac):
+            p = st + u16at(b, r + 10)
+            ln = u16at(b, r + 8)
+            if win:
+                us = [u16at(b, p + 2 * k) for k in range(ln // 2)]
+                cs = [u if u < 55296 or u >= 57344 else 65533 for u in us]
+            else:
+                cs = [u8at(b, p + k) for k in range(ln)]
+            return ''.join(chr(c) for c in cs).encode('utf-8', errors='surrogatepass')
+    return b''
