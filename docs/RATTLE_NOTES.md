@@ -2582,3 +2582,49 @@ From `image` on the display:
   `compose-shift_range-returns-clause-moved-goal`); the clause states `l.old`/`l.new`.
 - **(boxcover) Multi-line antt in an ensures**: `ensures name {` then the text on the next lines
   and `}` alone; text on the `{` line is refused when it continues below.
+
+## Wave 64 (brotli, woff)
+
+- **The flate `run step fuel state` pattern scales to a whole format with almost no hand
+  proof.** Write each spec loop as `run (f_step ..) FUEL init` and the code as `let mut f = FUEL;
+  let mut cur = init; loop { if f == 0 {return None;} let (done, next) = match f_step(.., cur)
+  { None => return None, Some(x) => x }; if done {return Some(next);} cur = next; f -= 1; }`. The
+  invariant is `run step FUEL init ≡ run step now.f now.cur` plus the bounds the step needs, the
+  measure is `now.f`, and `run-stop`/`run-done`/`run-next` in the default tactic close the rest.
+  The whole woff crate needed one hand proof (a `Vec<Vec<u8>>` element assignment).
+- **A step's `requires` bounds must come back as its `within` clause**, e.g. `ensures within
+  { (r : _) → result ≡ Some r → r.1.0 ≤ n }`, so that the loop invariant can carry them. If not,
+  the invariant's preservation goal fails with no hint of the cause.
+- **Constant arrays: read them only through a helper**, `fn at8(l: &[u8], i: usize) -> usize
+  ensures value { result ≡ get_or l.now i 0 } { if i < l.len() { l[i] as usize } else { 0 } }`.
+  Call it as `at8(&TABLE, i)` and give the spec the same list as an abbrev. A direct `TABLE[i]`
+  leaves an element-value goal the tactic cannot close.
+- **Struct elements of a slice: spec them through `get_elem?`**, with `e_tl : Option Ent → ℕ`
+  (`e_tl None = 0`, `e_tl (Some e) = e.tl`) and two lemmas in the default ruleset:
+  `get_elem? es i ≡ Some e → e_tl (get_elem? es i) ≡ e.tl` (`rw h refl`) and
+  `length es ≤ i → e_tl (get_elem? es i) ≡ 0` (from `get_elem?-eq-none`). Then
+  `if i < es.len() { es[i].tl } else { 0 }` proves itself. A spec with `get_or (map (λ e. e.tl)
+  es) i 0` did not.
+- **`pad4` of an appended buffer is not the append of `pad4`**: `body.extend(d); pad4(&mut body)`
+  does not match a spec `body ++ pad4 d`, even when `body` is always 4-aligned. Pad a copy of `d`
+  and append that.
+- **Avoid sum-overflow goals by comparing against a difference.** Write `b <= c && a <= c - b`
+  for `a + b <= c`, and `tl <= len - off` for `off + tl <= len` (with `off ≤ len` from a
+  `requires`). The spec keeps the sum; the tactic sees that both are equal.
+- **Names the parser reserves**: `data` cannot be a binder in an `elim` arm (`Some data ↦`);
+  write `«data»` or rename it.
+- **A spec that uses another crate's spec in a code clause must re-export it**:
+  `pub from Rattle.font.specs use csum, dir_ok` in the crate's spec file. Otherwise
+  `specs.dir_ok` in `ensures` is "not nameable from here". The same holds for `run` from flate.
+- **A record type from code that is generic in a model type needs the parameter in specs**:
+  `Blk (ℕ × List ℕ)` when the struct holds a `Huffman` whose model is `ℕ × List ℕ`.
+- **Proof modules**: a `Vec<Vec<u8>>` `put` (`if i < v.len() { v[i] = x; }`) proves like the
+  `Vec<u8>` one. The `else` path's equation is named `way.end-<param>` (here `end-ds`, not
+  `end-v`), and the error message lists the field names.
+- **Mutation checks of a clause alone**: change the code and the spec the same way (e.g. the
+  size test to `lim + 1`). `value` still holds, so the build fails only on `limited`. Several
+  mutations in different functions can share one `tools/rbuild build --keep_going //a:a //b:b`,
+  since each failing function is reported separately.
+- **Don't wrap `tools/rbuild` in `timeout`**: killing the client leaves the remote build in an
+  unknown state. Run it in the background with its output redirected to a file, and poll the
+  file.
