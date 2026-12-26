@@ -28,8 +28,12 @@ var performance = { timeOrigin: __t0, now: function () { return Date.now() - __t
 })();
 function requestAnimationFrame(f) { return setTimeout(function () { f(performance.now()); }, 16); }
 function cancelAnimationFrame(id) { clearTimeout(id); }
+// ---- (Wave 57) Events: the classes, EventTarget's methods (the engine's host prototype, so
+// every node, the document and window have them) and dispatch. The order of listeners is the
+// host's (`__order`, proved equal to `dispatch_order`); this code runs it.
+function __opt(init) { return (init === undefined || init === null) ? {} : init; }
 function Event(type, init) {
-  var o = (init === undefined || init === null) ? {} : init;
+  var o = __opt(init);
   this.type = String(type);
   this.bubbles = !!o.bubbles;
   this.cancelable = !!o.cancelable;
@@ -38,17 +42,221 @@ function Event(type, init) {
   this.isTrusted = false;
   this.target = null;
   this.currentTarget = null;
+  this.srcElement = null;
+  this.eventPhase = 0;
+  this.returnValue = true;
+  this.cancelBubble = false;
   this.timeStamp = performance.now();
+  this.__stop = false;
+  this.__imm = false;
+  this.__passive = false;
+  this.__last = null;
+  this.__in = false;
 }
-Event.prototype.preventDefault = function () { if (this.cancelable) { this.defaultPrevented = true; } };
-Event.prototype.stopPropagation = function () { this.__stop = true; };
-Event.prototype.stopImmediatePropagation = function () { this.__stop = true; this.__imm = true; };
+Event.NONE = 0; Event.CAPTURING_PHASE = 1; Event.AT_TARGET = 2; Event.BUBBLING_PHASE = 3;
+Event.prototype.preventDefault = function () { if (this.cancelable && !this.__passive) { this.defaultPrevented = true; this.returnValue = false; } };
+Event.prototype.stopPropagation = function () { this.__stop = true; this.cancelBubble = true; };
+Event.prototype.stopImmediatePropagation = function () { this.__stop = true; this.__imm = true; this.cancelBubble = true; };
+Event.prototype.composedPath = function () { return this.__in && this.target !== null ? this.target.__path() : []; };
+Event.prototype.initEvent = function (type, bubbles, cancelable) {
+  if (this.__in) { return; }
+  this.type = String(type); this.bubbles = !!bubbles; this.cancelable = !!cancelable; this.defaultPrevented = false;
+};
+function __sub(C, P) { C.prototype = Object.create(P.prototype); C.prototype.constructor = C; }
 function CustomEvent(type, init) {
   Event.call(this, type, init);
-  this.detail = (init !== undefined && init !== null && init.detail !== undefined) ? init.detail : null;
+  var o = __opt(init);
+  this.detail = o.detail !== undefined ? o.detail : null;
 }
-CustomEvent.prototype = Object.create(Event.prototype);
-CustomEvent.prototype.constructor = CustomEvent;
+__sub(CustomEvent, Event);
+CustomEvent.prototype.initCustomEvent = function (type, bubbles, cancelable, detail) {
+  this.initEvent(type, bubbles, cancelable); this.detail = detail === undefined ? null : detail;
+};
+function UIEvent(type, init) {
+  Event.call(this, type, init);
+  var o = __opt(init);
+  this.detail = o.detail !== undefined ? o.detail : 0;
+  this.view = o.view !== undefined ? o.view : null;
+}
+__sub(UIEvent, Event);
+function __mods(e, o) {
+  e.ctrlKey = !!o.ctrlKey; e.shiftKey = !!o.shiftKey; e.altKey = !!o.altKey; e.metaKey = !!o.metaKey;
+}
+function MouseEvent(type, init) {
+  UIEvent.call(this, type, init);
+  var o = __opt(init);
+  this.screenX = o.screenX !== undefined ? +o.screenX : 0;
+  this.screenY = o.screenY !== undefined ? +o.screenY : 0;
+  this.clientX = o.clientX !== undefined ? +o.clientX : 0;
+  this.clientY = o.clientY !== undefined ? +o.clientY : 0;
+  this.pageX = this.clientX + (o.__sx !== undefined ? o.__sx : 0);
+  this.pageY = this.clientY + (o.__sy !== undefined ? o.__sy : 0);
+  this.x = this.clientX; this.y = this.clientY;
+  this.offsetX = o.__ox !== undefined ? o.__ox : 0;
+  this.offsetY = o.__oy !== undefined ? o.__oy : 0;
+  this.movementX = 0; this.movementY = 0;
+  this.button = o.button !== undefined ? o.button : 0;
+  this.buttons = o.buttons !== undefined ? o.buttons : 0;
+  this.relatedTarget = o.relatedTarget !== undefined ? o.relatedTarget : null;
+  __mods(this, o);
+}
+__sub(MouseEvent, UIEvent);
+MouseEvent.prototype.getModifierState = function (k) {
+  return k === "Control" ? this.ctrlKey : k === "Shift" ? this.shiftKey : k === "Alt" ? this.altKey : k === "Meta" ? this.metaKey : false;
+};
+function WheelEvent(type, init) {
+  MouseEvent.call(this, type, init);
+  var o = __opt(init);
+  this.deltaX = o.deltaX !== undefined ? o.deltaX : 0;
+  this.deltaY = o.deltaY !== undefined ? o.deltaY : 0;
+  this.deltaZ = 0;
+  this.deltaMode = 0;
+}
+__sub(WheelEvent, MouseEvent);
+function __key_code(k) {
+  if (k.length === 1) { var c = k.toUpperCase().charCodeAt(0); return c; }
+  var t = { Enter: 13, Tab: 9, Backspace: 8, Escape: 27, " ": 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40,
+            Delete: 46, Home: 36, End: 35, PageUp: 33, PageDown: 34, Shift: 16, Control: 17, Alt: 18 };
+  return t[k] !== undefined ? t[k] : 0;
+}
+function KeyboardEvent(type, init) {
+  UIEvent.call(this, type, init);
+  var o = __opt(init);
+  this.key = o.key !== undefined ? String(o.key) : "";
+  this.code = o.code !== undefined ? String(o.code) : "";
+  this.location = o.location !== undefined ? o.location : 0;
+  this.repeat = !!o.repeat;
+  this.isComposing = false;
+  this.keyCode = o.keyCode !== undefined ? o.keyCode : __key_code(this.key);
+  this.which = this.keyCode;
+  this.charCode = (type === "keypress" && this.key.length === 1) ? this.key.charCodeAt(0) : 0;
+  __mods(this, o);
+}
+__sub(KeyboardEvent, UIEvent);
+KeyboardEvent.prototype.getModifierState = MouseEvent.prototype.getModifierState;
+KeyboardEvent.DOM_KEY_LOCATION_STANDARD = 0;
+function FocusEvent(type, init) {
+  UIEvent.call(this, type, init);
+  this.relatedTarget = __opt(init).relatedTarget !== undefined ? __opt(init).relatedTarget : null;
+}
+__sub(FocusEvent, UIEvent);
+function InputEvent(type, init) {
+  UIEvent.call(this, type, init);
+  var o = __opt(init);
+  this.data = o.data !== undefined ? o.data : null;
+  this.inputType = o.inputType !== undefined ? o.inputType : "";
+  this.isComposing = false;
+}
+__sub(InputEvent, UIEvent);
+function SubmitEvent(type, init) {
+  Event.call(this, type, init);
+  this.submitter = __opt(init).submitter !== undefined ? __opt(init).submitter : null;
+}
+__sub(SubmitEvent, Event);
+function PopStateEvent(type, init) {
+  Event.call(this, type, init);
+  this.state = __opt(init).state !== undefined ? __opt(init).state : null;
+}
+__sub(PopStateEvent, Event);
+function HashChangeEvent(type, init) {
+  Event.call(this, type, init);
+  var o = __opt(init);
+  this.oldURL = o.oldURL !== undefined ? String(o.oldURL) : "";
+  this.newURL = o.newURL !== undefined ? String(o.newURL) : "";
+}
+__sub(HashChangeEvent, Event);
+var __ev_kinds = { event: Event, events: Event, htmlevents: Event, customevent: CustomEvent, uievent: UIEvent, uievents: UIEvent,
+                   mouseevent: MouseEvent, mouseevents: MouseEvent, keyboardevent: KeyboardEvent, focusevent: FocusEvent };
+// One listener of a dispatch (hit: the object cur, the function f, the phase ph, the listener's
+// number id): 0 if the event was stopped (nothing more runs), else 1. A listener removed since
+// the order was taken does not run; a `once` one stops listening as it runs.
+function __fire_one(ev, t, cur, f, ph, id) {
+  if (ev.__imm || (ev.__stop && ev.__last !== cur)) { return 0; }
+  var fl = cur.__alive(id);
+  if (fl === 0) { return 1; }
+  if (fl % 2 === 1) { cur.__end(id); }
+  ev.__last = cur;
+  ev.currentTarget = cur;
+  ev.eventPhase = cur === t ? 2 : ph;
+  ev.__passive = Math.floor(fl / 4) % 2 === 1;
+  var r;
+  if (typeof f === "function") { r = f.call(cur, ev); }
+  else if (f !== null && typeof f === "object" && typeof f.handleEvent === "function") { r = f.handleEvent(ev); }
+  ev.__passive = false;
+  if (Math.floor(fl / 8) % 2 === 1 && r === false) { ev.preventDefault(); }
+  return 1;
+}
+function __begin(ev, t) {
+  if (ev.__in) { throw new Error("InvalidStateError"); }
+  ev.__in = true; ev.target = t; ev.srcElement = t; ev.__stop = false; ev.__imm = false; ev.__last = null;
+  ev.defaultPrevented = false; ev.returnValue = true; ev.cancelBubble = false;
+  return t.__order(ev.type, ev.bubbles);
+}
+function __done(ev) { ev.__in = false; ev.currentTarget = null; ev.eventPhase = 0; ev.__stop = false; ev.__imm = false; return ev.defaultPrevented; }
+// `target.dispatchEvent(ev)` from a script: every listener in this one call; an exception in a
+// listener is reported (`Uncaught …` on the console line) and the next runs, as in browsers.
+function __dispatch(t, ev) {
+  if (ev === null || typeof ev !== "object" || typeof ev.type !== "string") { throw new TypeError("parameter 1 is not of type 'Event'."); }
+  var o = __begin(ev, t);
+  for (var i = 0; i + 3 < o.length; i += 4) {
+    var r = 1;
+    try { r = __fire_one(ev, t, o[i], o[i + 1], o[i + 2], o[i + 3]); }
+    catch (e) { console.error("Uncaught " + (e instanceof Error ? e.name + ": " + e.message : String(e))); }
+    if (r === 0) { break; }
+  }
+  return !__done(ev);
+}
+// An event the browser makes (`dom::dispatch_ev`): kind 0 Event, 1 MouseEvent, 2 KeyboardEvent,
+// 3 FocusEvent, 4 InputEvent, 5 UIEvent, 6 SubmitEvent, 7 PopStateEvent, 8 HashChangeEvent,
+// 9 WheelEvent; the rest by position.
+function __mk(kind, type, bubbles, cancelable, a, b, c, d, e, f, g) {
+  var i = { bubbles: bubbles, cancelable: cancelable };
+  var m = typeof e === "number" ? e : 0;
+  if (kind === 1 || kind === 9) {
+    i.clientX = a; i.clientY = b; i.button = c; i.buttons = d; i.detail = f; i.relatedTarget = g === undefined ? null : g;
+    i.ctrlKey = m % 2 === 1; i.shiftKey = Math.floor(m / 2) % 2 === 1; i.altKey = Math.floor(m / 4) % 2 === 1; i.metaKey = Math.floor(m / 8) % 2 === 1;
+    i.__sx = window.scrollX || 0; i.__sy = window.scrollY || 0;
+    if (kind === 9) { i.deltaY = c; i.button = 0; i.deltaX = 0; return new WheelEvent(type, i); }
+    return new MouseEvent(type, i);
+  }
+  if (kind === 2) {
+    i.key = a; i.code = b; i.repeat = !!c;
+    i.ctrlKey = m % 2 === 1; i.shiftKey = Math.floor(m / 2) % 2 === 1; i.altKey = Math.floor(m / 4) % 2 === 1; i.metaKey = Math.floor(m / 8) % 2 === 1;
+    return new KeyboardEvent(type, i);
+  }
+  if (kind === 3) { i.relatedTarget = g === undefined ? null : g; return new FocusEvent(type, i); }
+  if (kind === 4) { i.data = a; i.inputType = b; return new InputEvent(type, i); }
+  if (kind === 5) { return new UIEvent(type, i); }
+  if (kind === 6) { i.submitter = g === undefined ? null : g; return new SubmitEvent(type, i); }
+  if (kind === 7) { i.state = a; return new PopStateEvent(type, i); }
+  if (kind === 8) { i.oldURL = a; i.newURL = b; return new HashChangeEvent(type, i); }
+  return new Event(type, i);
+}
+// EventTarget, and the methods of nodes whose work is a dispatch (the engine's host prototype:
+// a node's, the document's and window's names the host does not have are read here).
+var __ET = {
+  addEventListener: function (type, f, o) {
+    if (f === null || f === undefined) { return; }
+    var once = false, capture = false, passive = false;
+    if (o === true) { capture = true; }
+    else if (o !== null && typeof o === "object") {
+      once = !!o.once; capture = !!o.capture; passive = !!o.passive;
+      if (o.signal !== undefined && o.signal !== null && o.signal.aborted) { return; }
+    }
+    this.__listen(String(type), f, once, capture, passive);
+  },
+  removeEventListener: function (type, f, o) {
+    var c = o === true || (o !== null && typeof o === "object" && !!o.capture);
+    this.__unlisten(String(type), f, c);
+  },
+  dispatchEvent: function (ev) { return __dispatch(this, ev); },
+  createEvent: function (name) {
+    var C = __ev_kinds[String(name).toLowerCase()];
+    if (C === undefined) { throw new Error("NotSupportedError"); }
+    var e = new C("");
+    return e;
+  }
+};
 // ---- Percent-encoding (strings are UTF-8 bytes: each byte past ASCII is escaped)
 var __hex = "0123456789ABCDEF";
 function __pct(s, keep) {
