@@ -58,6 +58,8 @@ pub struct Parser {
     knext: usize,
     /// Set while the operand of a unary operator is read (`unary` takes it).
     no_pow: bool,
+    /// (Wave 49) The raw texts of the template tokens (`Lexed.raws`).
+    raws: Vec<(usize, usize, bool)>,
 }
 
 /// The program of a source, or its first syntax error.
@@ -66,11 +68,11 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
         Ok(l) => l,
         Err(e) => return Err(e),
     };
-    let Lexed { toks, atoms } = lexed;
+    let Lexed { toks, atoms, raws } = lexed;
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0, fkind: 0, next_kind: 0, knext: 0, no_pow: false };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0, fkind: 0, next_kind: 0, knext: 0, no_pow: false, raws };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -88,12 +90,26 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _, fkind: _, next_kind: _, knext: _, no_pow: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _, fkind: _, next_kind: _, knext: _, no_pow: _, raws: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
 fn unexpected(at: usize) -> SynErr {
     SynErr { at, what: E_UNEXPECTED }
+}
+
+/// a[0], b[0], a[1], b[1], … (b one shorter).
+fn interleave(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for i in 0..a.len() {
+        if i < a.len() {
+            out.push(a[i]);
+        }
+        if i < b.len() {
+            out.push(b[i]);
+        }
+    }
+    out
 }
 
 fn is_punct(t: Tok, p: usize) -> bool {
@@ -410,8 +426,8 @@ impl Parser {
     /// `var`, `let` or `const`) or, for kind 0 (a destructuring assignment), the assignments
     /// that bind its names. A pattern is a name (or, in an assignment, any target), an array
     /// literal `[p, , p, ...p]`, an object literal `{k: p, k, [e]: p, ...p}`, or `p = default`;
-    /// each value taken apart is first held by a hidden name. The rest of an array is
-    /// `t.slice(i)`, the rest of an object a copy without the keys named before it.
+    /// each value taken apart is first held by a hidden name (an array pattern's, made an array
+    /// first, wave 49). The rest of an array is `t.slice(i)`, the rest of an object a copy without the keys named before it.
     fn pat(&mut self, pat: usize, src: usize, kind: usize, at: usize, out: &mut Vec<usize>, d: usize) -> Result<(), SynErr>
         ensures { self.new.fuel ≡ self.old.fuel }
     {
@@ -459,8 +475,29 @@ impl Parser {
                 self.pat(p2, v, kind, at, out, d - 1)
             }
             Node::Arr(s, n) => {
+                // (Wave 49) A value that is not an array is first made one from its iterator:
+                // `t = Array.isArray(t0) ? t0 : [...t0]` (all of it: a departure for an endless
+                // iterator).
+                let t0 = self.temp();
+                let x0 = self.bind_to(t0, src, kind);
+                out.push(x0);
+                let arr_w = self.intern(b"Array");
+                let isarr_w = self.intern(b"isArray");
+                let a0 = self.add(Node::Ident(arr_w));
+                let m0 = self.add(Node::Member(a0, isarr_w));
+                let i0 = self.add(Node::Ident(t0));
+                let one0 = [i0];
+                let l0 = self.add_list(one0.as_slice());
+                let test = self.add(Node::Call(m0, l0.0, l0.1));
+                let i1 = self.add(Node::Ident(t0));
+                let i2 = self.add(Node::Ident(t0));
+                let sp = self.add(Node::Spread(i2));
+                let one1 = [sp];
+                let l1 = self.add_list(one1.as_slice());
+                let copy = self.add(Node::Arr(l1.0, l1.1));
+                let conv = self.add(Node::Cond(test, i1, copy));
                 let t = self.temp();
-                let x = self.bind_to(t, src, kind);
+                let x = self.bind_to(t, conv, kind);
                 out.push(x);
                 let items = self.list_of(s, n);
                 let mut i: usize = 0;
@@ -647,7 +684,7 @@ impl Parser {
         }
     }
 
-    /// The statements `Name.prototype.k = acc(getter, setter)` (`Name.k = …` for static ones)
+    /// The statements `@defm(Name.prototype, "k", acc(getter, setter))` (`Name` for static ones)
     /// of a class's accessors, pushed to items.
     fn class_accessors(&mut self, name: usize, accs: &[(usize, usize, usize, usize)], items: &mut Vec<usize>)
         ensures { self.new.fuel ≡ self.old.fuel }
@@ -656,11 +693,20 @@ impl Parser {
             let v = self.accessor_value(g, s);
             let c = self.add(Node::Ident(name));
             let target = if sc == 1 { c } else { self.add(Node::Member(c, A_PROTOTYPE)) };
-            let lhs = self.add(Node::Member(target, k));
-            let a = self.add(Node::Assign(P_ASSIGN, lhs, v));
-            let x = self.add(Node::Expr(a));
+            let kn = self.add(Node::Str(k));
+            let x = self.define_member(target, kn, v);
             items.push(x);
         }
+    }
+
+    /// (Wave 49) The statement `@defm(target, key, v)`: property key of target defined as v,
+    /// writable, not enumerable, configurable (a class's methods, accessors and statics).
+    fn define_member(&mut self, target: usize, key: usize, v: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let three = [target, key, v];
+        let call = self.call_of(A_H_DEFM, three.as_slice());
+        self.add(Node::Expr(call))
     }
 
     /// The hidden `acc(getter, setter)` call making an accessor (0 for a missing function).
@@ -788,11 +834,12 @@ impl Parser {
     /// stands for, pushed to `items`: `let Name = function Name(params) { body };` for the
     /// constructor (`function Name() {}` if there is none; with a base,
     /// `function Name($0, …, $7) { Base.call(this, $0, …, $7); }`), with a base
-    /// `Name.prototype = Object.create(Base.prototype); Name.prototype.constructor = Name;`, then
-    /// `Name.prototype.m = function (params) { body };` for each method and `Name.m = …` for each
+    /// `Name.prototype = Object.create(Base.prototype); @defm(Name.prototype, "constructor", Name);`, then
+    /// `@defm(Name.prototype, "m", function (params) { body });` (wave 49: defined, not
+    /// enumerable) for each method and `@defm(Name, "m", …)` for each
     /// static one. In the members `super(args)` is `Base.call(this, args)` and `super.m` is
     /// `Base.prototype.m` (called with `this`). The base must be a name; fields are not
-    /// supported. (Wave 43) A computed name `[k]` gives `Name.prototype[k] = …`.
+    /// supported. (Wave 43) A computed name `[k]` gives `@defm(Name.prototype, k, …)`.
     fn class_decl(&mut self, d: usize, items: &mut Vec<usize>) -> Result<(), SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
     {
@@ -839,9 +886,27 @@ impl Parser {
             if is_static {
                 self.bump();
             }
+            if is_static && is_punct(self.peek(), P_LBRACE) {
+                // (Wave 49) `static { … }`: `(function () { … }).call(Name)`, in order with the
+                // methods.
+                let none = self.add_list(&[]);
+                self.next_kind = 0;
+                let f = match self.body(0, none, false, d - 1) {
+                    Ok(f) => f,
+                    Err(e) => return Err(e),
+                };
+                let m = self.add(Node::Member(f, A_CALL));
+                let c = self.add(Node::Ident(name));
+                let one = [c];
+                let l = self.add_list(one.as_slice());
+                let call = self.add(Node::Call(m, l.0, l.1));
+                let x = self.add(Node::Expr(call));
+                rest.push(x);
+                continue;
+            }
             let which = self.accessor_ahead();
             if which != 0 {
-                // `get k() {…}` / `set k(v) {…}`: `Name.prototype.k = acc(getter, setter)`
+                // `get k() {…}` / `set k(v) {…}`: `@defm(Name.prototype, "k", acc(getter, setter))`
                 // (`Name.k` if static), after the methods.
                 let (key, f) = match self.accessor_rest(d - 1) {
                     Ok(r) => r,
@@ -857,16 +922,13 @@ impl Parser {
                 mkind = 1;
             }
             if is_punct(self.peek(), P_MUL) {
-                // `*m() {…}`, a generator.
-                if mkind != 0 {
-                    return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
-                }
+                // `*m() {…}`, a generator; (wave 49) `async *m() {…}`, an async generator.
                 self.bump();
-                mkind = 2;
+                mkind = if mkind == 1 { 3 } else { 2 };
             }
             if self.eat(P_LBRACKET) {
                 // (Wave 43) `[key]() {…}`, `*[Symbol.iterator]() {…}`: a computed method name,
-                // `Name.prototype[key] = function …` (key evaluated with the class's other
+                // `@defm(Name.prototype, key, function …)` (key evaluated with the class's other
                 // members, in order).
                 let ke = match self.assign(d - 1) {
                     Ok(k) => k,
@@ -885,9 +947,7 @@ impl Parser {
                 };
                 let c = self.add(Node::Ident(name));
                 let target = if is_static { c } else { self.add(Node::Member(c, A_PROTOTYPE)) };
-                let lhs = self.add(Node::Index(target, ke));
-                let a = self.add(Node::Assign(P_ASSIGN, lhs, f));
-                let x = self.add(Node::Expr(a));
+                let x = self.define_member(target, ke, f);
                 rest.push(x);
                 continue;
             }
@@ -914,9 +974,8 @@ impl Parser {
                 };
                 let c = self.add(Node::Ident(name));
                 let target = if is_static { c } else { self.add(Node::Member(c, A_PROTOTYPE)) };
-                let lhs = self.add(Node::Member(target, m));
-                let a = self.add(Node::Assign(P_ASSIGN, lhs, f));
-                let x = self.add(Node::Expr(a));
+                let kn = self.add(Node::Str(m));
+                let x = self.define_member(target, kn, f);
                 rest.push(x);
             }
         }
@@ -943,13 +1002,12 @@ impl Parser {
             let a = self.add(Node::Assign(P_ASSIGN, cp, call));
             let x = self.add(Node::Expr(a));
             items.push(x);
-            // Name.prototype.constructor = Name;
+            // @defm(Name.prototype, "constructor", Name);
             let c2 = self.add(Node::Ident(name));
             let cp2 = self.add(Node::Member(c2, A_PROTOTYPE));
-            let k = self.add(Node::Member(cp2, A_CONSTRUCTOR));
+            let k = self.add(Node::Str(A_CONSTRUCTOR));
             let c3 = self.add(Node::Ident(name));
-            let a2 = self.add(Node::Assign(P_ASSIGN, k, c3));
-            let x2 = self.add(Node::Expr(a2));
+            let x2 = self.define_member(cp2, k, c3);
             items.push(x2);
         }
         items.extend_from_slice(rest.as_slice());
@@ -1421,6 +1479,111 @@ impl Parser {
         }
     }
 
+    /// (Wave 49) `for await (kind p of e) body` in an async function, after `for`:
+    /// `{ const I = @aiter(e); while (true) { const R = await I.next(); if (R.done) break;
+    /// kind p = R.value; body } }` (`kind` may be absent before a name: then `name = R.value`).
+    fn for_await(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        if self.fkind != 1 && self.fkind != 3 {
+            return Err(SynErr { at, what: E_UNSUPPORTED });
+        }
+        self.bump();
+        match self.expect(P_LPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let kind = match self.peek() {
+            Tok::Kw(k, _) => if k == KW_VAR || k == KW_LET || k == KW_CONST { k } else { 0 },
+            _ => 0,
+        };
+        if kind != 0 {
+            self.bump();
+        }
+        let pt = if kind != 0 && (is_punct(self.peek(), P_LBRACKET) || is_punct(self.peek(), P_LBRACE)) {
+            match self.pattern(d - 1) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.peek() {
+                Tok::Name(a) => {
+                    self.bump();
+                    self.add(Node::Ident(a))
+                }
+                _ => return Err(unexpected(self.at())),
+            }
+        };
+        let pof = match self.peek() { Tok::Name(a) => a == 1, _ => false };
+        if !pof {
+            return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
+        }
+        self.bump();
+        let e = match self.assign(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match self.expect(P_RPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let b = match self.loop_body(d - 1) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        let iv = self.temp();
+        let rv = self.temp();
+        let aiter = self.intern(b"\xEE\x80\x80$aiter");
+        let one = [e];
+        let ic = self.call_of(aiter, one.as_slice());
+        let idecl = self.bind_to(iv, ic, KW_CONST);
+        let id1 = [idecl];
+        let il = self.add_list(id1.as_slice());
+        let idl = self.add(Node::Decl(KW_CONST, il.0, il.1));
+        let next_w = self.intern(b"next");
+        let done_w = self.intern(b"done");
+        let value_w = self.intern(b"value");
+        let i1 = self.add(Node::Ident(iv));
+        let nx = self.add(Node::Member(i1, next_w));
+        let nl = self.add_list(&[]);
+        let nc = self.add(Node::Call(nx, nl.0, nl.1));
+        let aw = self.await_mark(nc);
+        let rdecl = self.bind_to(rv, aw, KW_CONST);
+        let rd1 = [rdecl];
+        let rl = self.add_list(rd1.as_slice());
+        let rdl = self.add(Node::Decl(KW_CONST, rl.0, rl.1));
+        let r1 = self.add(Node::Ident(rv));
+        let dn = self.add(Node::Member(r1, done_w));
+        let br = self.add(Node::Break);
+        let ifd = self.add(Node::If(dn, br, 0));
+        let r2 = self.add(Node::Ident(rv));
+        let val = self.add(Node::Member(r2, value_w));
+        let bind = if kind == 0 {
+            let x = self.add(Node::Assign(P_ASSIGN, pt, val));
+            self.add(Node::Expr(x))
+        } else {
+            let mut ds: Vec<usize> = Vec::new();
+            match self.pat(pt, val, kind, at, &mut ds, d - 1) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let dl = self.add_list(ds.as_slice());
+            self.add(Node::Decl(kind, dl.0, dl.1))
+        };
+        let four = [rdl, ifd, bind, b];
+        let bl = self.add_list(four.as_slice());
+        let body = self.add(Node::Block(bl.0, bl.1));
+        let tr = self.add(Node::Bool(true));
+        let w = self.add(Node::While(tr, body));
+        let two = [idl, w];
+        let ol = self.add_list(two.as_slice());
+        Ok(self.add(Node::Block(ol.0, ol.1)))
+    }
+
     fn for_stmt(&mut self, d: usize) -> Result<usize, SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
     {
@@ -1428,6 +1591,9 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         self.bump();
+        if is_kw(self.peek(), KW_AWAIT) {
+            return self.for_await(d - 1);
+        }
         match self.expect(P_LPAREN) {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -1656,10 +1822,8 @@ impl Parser {
         }
         self.bump();
         let star = self.eat(P_MUL);
-        if star && is_async {
-            return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
-        }
-        let kind = if star { 2 } else if is_async { 1 } else { 0 };
+        // (Wave 49) `async function*`: an async generator (kind 3).
+        let kind = if star && is_async { 3 } else if star { 2 } else if is_async { 1 } else { 0 };
         let name = match self.peek() {
             Tok::Name(a) => {
                 self.bump();
@@ -1704,6 +1868,20 @@ impl Parser {
             }
             _ => false,
         }
+    }
+
+    /// The marker of `await e`: in an async generator (wave 49) its operand wrapped by the
+    /// hidden `@aw`, so that the driver `@agen` tells it from a `yield`.
+    fn await_mark(&mut self, e: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if self.fkind == 3 {
+            let f = self.intern(b"\xEE\x80\x80$aw");
+            let one = [e];
+            let w = self.call_of(f, one.as_slice());
+            return self.mark_of(w, false);
+        }
+        self.mark_of(e, false)
     }
 
     /// The marker of `await e` / `yield e` (`cps::mark_atom`, a call with one argument), or of
@@ -1999,7 +2177,7 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         if is_kw(self.peek(), KW_YIELD) {
-            if self.fkind != 2 {
+            if self.fkind != 2 && self.fkind != 3 {
                 return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
             }
             self.bump();
@@ -2207,7 +2385,7 @@ impl Parser {
         // Whether this is the operand of a unary operator (then `**` may not follow it).
         let no_pow = mem::replace(&mut self.no_pow, false);
         if is_kw(t, KW_AWAIT) {
-            if self.fkind != 1 {
+            if self.fkind != 1 && self.fkind != 3 {
                 return Err(SynErr { at, what: E_UNSUPPORTED });
             }
             self.bump();
@@ -2216,7 +2394,7 @@ impl Parser {
                 Ok(e) => e,
                 Err(e) => return Err(e),
             };
-            return Ok(self.mark_of(e, false));
+            return Ok(self.await_mark(e));
         }
         let op = match t {
             Tok::Punct(p) => if p == P_NOT || p == P_SUB || p == P_ADD || p == P_TILDE || p == P_INC || p == P_DEC { p } else { 0 },
@@ -2424,10 +2602,92 @@ impl Parser {
                     Err(e) => return Err(e),
                 };
                 e = self.add(Node::Call(e, a.0, a.1));
+            } else if self.tpl_start(self.pos) {
+                e = match self.tagged(e, d - 1) {
+                    Ok(x) => x,
+                    Err(e) => return Err(e),
+                };
             } else {
                 return Ok(e);
             }
         }
+    }
+
+    /// The atom of the raw text of the template token at index k (its cooked text's if none).
+    fn raw_at(&self, k: usize, cooked: usize) -> usize {
+        for &(i, r, _) in self.raws.as_slice() {
+            if i == k {
+                return r;
+            }
+        }
+        cooked
+    }
+
+    /// Whether the token at index k starts a template (a backtick, not the `}` of a `${`).
+    fn tpl_start(&self, k: usize) -> bool {
+        for &(i, _, start) in self.raws.as_slice() {
+            if i == k {
+                return start;
+            }
+        }
+        false
+    }
+
+    /// (Wave 49) A tagged template ``tag`…${e}…` ``: `tag(strings, e, …)`, strings the array of
+    /// the cooked texts (it has no `raw`: arrays have no named properties here); for the tag
+    /// `String.raw`, the template of the raw texts.
+    fn tagged(&mut self, tag: usize, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let mut cooked: Vec<usize> = Vec::new();
+        let mut raw: Vec<usize> = Vec::new();
+        let mut subs: Vec<usize> = Vec::new();
+        loop {
+            if !self.tick() {
+                return Err(SynErr { at: self.at(), what: E_LONG });
+            }
+            let (a, last) = match self.peek() {
+                Tok::Tpl(a, last) => (a, last),
+                _ => return Err(unexpected(self.at())),
+            };
+            let r = self.raw_at(self.pos, a);
+            self.bump();
+            let s = self.add(Node::Str(a));
+            cooked.push(s);
+            let rs = self.add(Node::Str(r));
+            raw.push(rs);
+            if last {
+                break;
+            }
+            let e = match self.expr(d - 1) {
+                Ok(e) => e,
+                Err(e) => return Err(e),
+            };
+            subs.push(e);
+        }
+        let raw_w = self.intern(b"raw");
+        let is_raw = match self.node_at(tag) {
+            Node::Member(o, m) => m == raw_w && match self.node_at(o) {
+                Node::Ident(x) => x == A_STRING,
+                _ => false,
+            },
+            _ => false,
+        };
+        if is_raw {
+            let items = interleave(raw.as_slice(), subs.as_slice());
+            let l = self.add_list(items.as_slice());
+            return Ok(self.add(Node::Tpl(l.0, l.1)));
+        }
+        let sl = self.add_list(cooked.as_slice());
+        let strings = self.add(Node::Arr(sl.0, sl.1));
+        let mut args: Vec<usize> = Vec::new();
+        args.push(strings);
+        args.extend_from_slice(subs.as_slice());
+        let al = self.add_list(args.as_slice());
+        Ok(self.add(Node::Call(tag, al.0, al.1)))
     }
 
     /// `callee?.(args)`: `Opt(callee, ?.(args))`, or for a method `o.m?.(args)`
@@ -2793,12 +3053,9 @@ impl Parser {
                 }
             }
             if is_punct(self.peek(), P_MUL) {
-                // `*m() {…}`, a generator.
-                if mkind != 0 {
-                    return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
-                }
+                // `*m() {…}`, a generator; (wave 49) `async *m() {…}`, an async generator.
                 self.bump();
-                mkind = 2;
+                mkind = if mkind == 1 { 3 } else { 2 };
             }
             if mkind == 0 && self.eat(P_RBRACE) {
                 self.literal_accessors(accs.as_slice(), &mut items);

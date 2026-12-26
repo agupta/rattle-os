@@ -113,7 +113,7 @@ budget does not drain. `pending_jobs()` is what is left; after `add_steps`, `run
 names (async functions and generators use them). A program naming none of them runs exactly as
 before (no prelude, the same steps and heap). The prelude has: the constructor (executor run at
 once; a throw rejects), `then`/`catch`/`finally`, `Promise.resolve`/`reject`/`withResolvers`/
-`all`/`allSettled`/`race`/`any` (`AggregateError` is an `Error` named so, with `errors`), thenable
+`all`/`allSettled`/`race`/`any` (rejecting with an `AggregateError`, wave 49), thenable
 adoption in a separate job (NewPromiseResolveThenableJob), self-resolution as a TypeError, and
 the job ordering of ECMAScript (checked against node by `corpus/promises.js`,
 `corpus/microtasks.js`).
@@ -255,9 +255,9 @@ blocks, expression statements, empty statements. Automatic semicolon insertion a
 end; the restricted productions `return`/`throw`/postfix `++`/`--`.
 
 Expressions: number literals (decimal with fraction and exponent, `.5`, `5.`, `0x`, `0o`, `0b`;
-no separators `1_000`, BigInts `1n` or legacy octals `012`), whose value is the nearest double
-(`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
-\uHHHH \u{H…}`, line continuations); untagged templates; `true`, `false`, `null`, `undefined`,
+separators `1_000` since wave 49; no BigInts `1n` or legacy octals `012`), whose value is the
+nearest double (`float::parse`); strings with every escape (`\n \t \r \b \f \v \0 \xHH
+\uHHHH \u{H…}`, line continuations); templates, since wave 49 tagged ones too; `true`, `false`, `null`, `undefined`,
 `NaN`, `Infinity`; array and object literals (string, number, identifier and computed `[k]`
 keys, shorthand properties, method shorthand, `get`/`set` accessors, `...spread` of arrays in
 array literals and of objects in object literals, holes `[a, , b]`); regular expression
@@ -276,9 +276,8 @@ function) and `yield`/`yield*` (in a generator),
 of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (class fields, `for await`, `await` in a `switch`'s case tests (since wave 43 an
-`await` in a clause's statements is accepted: `cps::switch_region`) or in the rest of an
-optional chain, async generators, tagged templates)
+Anything else (class fields, `await` in the rest of an optional chain, `yield*` in an async
+generator (its call rejects with a TypeError), `with`, BigInt literals, class fields)
 is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
@@ -637,11 +636,111 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 `read_got` returning undefined for a plain value (`sem`); `setter_hit` true for a missing key;
 `Math.PI` one ulp off (`native_member`); `is_array_lib` without `values`.
 
+### Wave 49 (scriptprops): property attributes, ToPrimitive, errors, more library
+
+- **Property attributes** (`specs/Heap.antt`, `src/heap.rt`, `src/props.rt`): an `Entry` is
+  `{ key, val, writable, enumerable, configurable }`; `St.locks` lists integrity levels
+  (1 not extensible, 2 sealed, 3 frozen; a cell's level is the highest listed, `lock_level`).
+  Restated specs (`Agrees` kept for the whole evaluator): `mk_prop` (all three true),
+  `set_prop_found` (an overwrite keeps the entry's attributes, `keep_prop`), new `def_prop`,
+  `lock_level`, `extensible`, `add_lock`; in `specs/Ops.antt` `obj_put` (refused with a
+  TypeError when `put_refusal` says so: own non-writable, inherited non-writable data, or a new
+  key on a non-extensible object), `put_index`/`put_length` (frozen, sealed, non-extensible
+  arrays), `make_proto` (`constructor` not enumerable; `prototype` writable, not enumerable,
+  not configurable); in `specs/Builtins.antt` `array_push`/`array_pop` (refused on frozen /
+  sealed / non-extensible arrays), `shown_key` (`Object.keys` lists own enumerable string
+  keys, of functions too), new `def_method` (the hidden `@defm(o, k, v)` the parser emits for
+  class members: non-enumerable, writable, configurable); in `specs/Eval.antt` `update` and
+  compound `assign` read the old value through `got` (an accessor there is UNSPECIFIED; the code
+  calls the getter, then the setter through `set_through`, a getter-only accessor is a
+  TypeError). `Object.defineProperty/defineProperties/getOwnPropertyDescriptor(s)`,
+  `seal/preventExtensions/isSealed/isExtensible` (with `freeze`/`isFrozen` now real) are
+  library natives (`N_FIRST_LIB2`..`N_LAST_LIB2`, UNSPECIFIED), proved total and tested against
+  node (`attributes.js`). `for … in`, `Object.entries/values/assign`, object rest/spread and
+  `JSON.stringify` skip non-enumerable properties and call getters (tested only;
+  `JSON.stringify` also honours `toJSON(key)`); `delete` of a non-configurable property throws.
+  Every program behaves as strict: a refused write or delete throws in sloppy code too.
+
+- **ToPrimitive through methods** (`src/prim.rt`): `specs.user_prim` says when converting a
+  value would call a function of the script (an object whose `@@toPrimitive`, `valueOf` or
+  `toString`, own or inherited, is one). Restated specs, each UNSPECIFIED exactly there and
+  unchanged elsewhere: `binary` and compound `assign` use `binop_hooked` (`prim_hook`: `===`
+  never, `==` an object against a primitive, the others either operand), `unary_value`
+  (`+x`, `-x`, `~x`), `update` (`++`, `--`), `template_go`, `index_get` (`o[k]`), `place_of`
+  (`o[k] = v`), `native_fn` for `String` (`native_string_call`) and `Number`. The code then
+  runs ToPrimitive (`prim_call`: `@@toPrimitive(hint)`, else OrdinaryToPrimitive), proved
+  total, tested against node (`to_primitive.js`). Symbols (proved): `plus` and `template_go`
+  throw a TypeError for a symbol, `sym.description` (`get_bytes`, `sym_desc`) and
+  `String(sym)`/`sym.toString()` (`sym_string`, `sym_text`) give node's text; ToNumber of a
+  symbol throws (StringToNumber is UNSPECIFIED, so that is tested only). `Date` gained
+  `@@toPrimitive`, `toString`, `toDateString`, `toTimeString`, `toUTCString` in the prelude.
+
+- **Errors**: `St.errs` holds the error prototypes `run::setup` makes. Restated specs:
+  `throw_error` (an object whose prototype is its kind's, `err_proto`, with own `message` and
+  `stack`, `stack_text`, not enumerable; before, own enumerable `name` and `message`), so every
+  error the engine throws changes shape; `make_error` adds `cause` (`cause_on`);
+  `native_instance` uses `error_inst` (the prototype on the chain); `native_get` gives
+  `E.prototype` and `Error.captureStackTrace`; `text_with` gives an error's `name: message`
+  (`error_text`; `is_error`, `error_text` and `stack_text` are `unfoldable` with answers in
+  `proofs/Ops.antt`); `native_fn` has `ReferenceError`, `SyntaxError` (now global values) and
+  `captureStackTrace`; `invoke_this` of an error constructor with an error as `this` is
+  UNSPECIFIED (the code initializes it: `super(m)`). `AggregateError` is a prelude class
+  extending `Error`. Tested against node: `errors_wave49.js`.
+
+- **Async iteration** (only tested, as the rest of the continuation transform: the parser and
+  `cps` are proved total, the prelude's drivers are not proved): `async function*` and
+  `async *m()` (kind 3) are transformed like generators and run by the prelude's `@agen`, whose
+  requests (`next`/`throw`/`return`) queue and are each answered by a promise; an `await` in
+  one is marked by the hidden `@aw` so the driver tells it from a `yield`; `yield v` awaits v.
+  `yield*` in an async generator is missing (the call rejects with a TypeError).
+  `for await (p of e)` in an async function is parsed into `const I = @aiter(e); while (true)
+  { const R = await I.next(); if (R.done) break; p = R.value; … }` (`@aiter`: the object's
+  `Symbol.asyncIterator` method, else its iterator with each value awaited); leaving the loop
+  early (break, return, throw) does not call the iterator's `return` (ES does). An `await` in
+  a `switch`'s case test: the clause is chosen in a region (`cps::switch_region`), each test
+  evaluated only when the ones before it did not match. Array destructuring of a value that
+  is not an array takes all of its iterator first (`Array.isArray(t) ? t : [...t]`), so an
+  endless iterator never ends (ES takes only what the pattern needs). Tested against node:
+  `async_iter.js`.
+
+- **Numbers, strings, arrays** (`src/extras.rt`, only tested; their specs leave them
+  UNSPECIFIED: `method_on` for the number methods, `lib_array` for the array methods,
+  `N_FIRST_LIB2`..`N_LAST_LIB2` for the functions): `toPrecision` and `toExponential` round the
+  exact decimal value of the double (digits on base-10^9 big integers, a tie upwards, as
+  ECMAScript says), `toExponential()` uses `float::print`'s shortest digits; `toLocaleString`
+  of a number is its `toString` (node writes `1,234.5`); `parseFloat` and `Number.parseFloat`
+  (the longest StrDecimalLiteral prefix, then `float::parse`), `Number.parseInt` is
+  `parseInt`; `findLast`, `findLastIndex`, `toSorted`, `toReversed`, `with`; `Object.fromEntries`
+  (arrays as entries, or `"0"`/`"1"` of other objects; an iterable through the iterator);
+  `Array.of`; `String.raw` (also as a function on `{raw: [...]}`); `globalThis`, an object with
+  the built-in globals made at the start (not the script's own globals: a departure); static
+  blocks `static { … }` (`(function () { … }).call(Name)`); tagged templates call the tag with
+  the array of cooked strings and the substitutions (the array has no `raw`, arrays having no
+  named properties here, and is a new array at each call; ``String.raw`…` `` is written as a
+  template of the raw texts by the parser); numeric separators (`lex::digit_run`). Labelled
+  blocks and `catch` without a binding already worked. Tested against node:
+  `numbers_wave49.js`.
+
+Mutation checks for wave 49 (each made the check fail, then was undone): `put_refusal`
+ignoring `writable` (`ops-put_refusal`); `lock_in` keeping the lower level (`heap-lock_in`);
+`push_shown` ignoring `enumerable` (`builtins-push_shown`); `array_pop` allowing a sealed
+array (`builtins-array_pop`); `user_prim` ignoring `valueOf` (`prim-user_prim`); `plus` checking
+only its left operand for a symbol (`ops-plus`); `sym_desc` misreading the `$for ` prefix
+(`ops-sym_desc`); a template's symbol TypeError with another message (`eval-template`);
+`err_index` giving RangeError ReferenceError's index (`ops-err_index`); `error_inst` testing
+`Error.prototype` for every kind (`ops-error_inst`); `throw_error` making `message` enumerable
+(`ops-throw_error`); `cause_on` making `cause` enumerable (`eval-cause_on`); (item 3, only
+tested, so checked by the corpus) `@agen` answering a `yield` with `done: true` made
+`async_iter.js` differ from node; (item 4) `native_get` giving `Array.of` as
+`Object.fromEntries` (`ops-native_member`); `array_member` giving `toReversed` as `toSorted`
+(`ops-array_member`); (only tested) `round_to` rounding a 5 down made `numbers_wave49.js`
+differ from node.
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
   by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
-- The evaluator's behaviour: the corpus (`corpus/*.js`, 44 programs: arithmetic, strings,
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 59 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
   error; and from wave 24 `doubles` (fractions, NaN, Infinity, -0, rounding), `bitwise`,
@@ -653,7 +752,8 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 `microtasks`, `async`, `generators` (also iterables, Map/Set/WeakMap) and `exponent` (`**`,
 the elementary Math functions); and from wave 43 the multi-script programs `redeclare`,
 `unhandled`, `checkpoint` (run by `run_scripts`, node by `gen/multi.js`) and `symbols`,
-`class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`; and from wave 49
+`attributes`, `to_primitive`, `errors_wave49`, `async_iter`, `numbers_wave49`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
@@ -703,13 +803,12 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   functions have no spec (UNSPECIFIED: `Agrees` holds trivially there).
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
-- Wave 43 leftovers not done (in the brief's order): async generators and `for await` (still
-  syntax errors); `Object.defineProperty` / `getOwnPropertyDescriptor` and property attributes
-  (enumerable, writable: class methods stay enumerable) and a real `Object.freeze`, which need
-  attributes in the heap's property record and every write's spec; `Array.prototype.findLast`,
-  `findLastIndex`, `toSorted` (`includes` with NaN and `String.prototype.at` already worked);
-  `String.prototype.normalize`; `Number.prototype.toPrecision` (absent) and specs of `toFixed` /
-  `toPrecision` (number formatting stays tested only); a symbol's `description`/`toString`.
+- Missing (listed, wave 49): `String.prototype.normalize`; BigInt (`1n` is a syntax error,
+  there is no `BigInt`); `with` (a syntax error); `eval` (not defined: a ReferenceError);
+  `yield*` in an async generator; class fields. Specs of `toFixed`, `toPrecision`,
+  `toExponential` and of StringToNumber: number formatting and parsing stay tested only
+  (`float::fixed` and `float::parse` have no spec in `//float`; `float::print` is proved
+  `≡ specs.print_text`, and the engine's number-to-text is stated with `print_text`).
 - The stack per depth unit is measured, not proved.
 - Time per step is not bounded by the step budget alone: string operations (`indexOf`, `split`,
   `+`) take time linear (or, for `indexOf`, the product of the lengths) in strings that the heap
@@ -743,27 +842,30 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   whose body awaits is (since wave 43) one binding per iteration when the head declares plain
   names (a destructuring `let` head is still one binding for the loop); a function
   declared after an `await` in the same block is hoisted only within its region (it cannot be
-  called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
+  called before the `await`), and a function declared anywhere in it is hoisted to the region
+  it is in, so it does not see a `let`/`const` declared after an `await` that comes before
+  its declaration (a ReferenceError); `o.m(await x)` reads `o.m` after the arguments; the hidden
   temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
   Since wave 43 `for … of`, spread and `yield*` run over a string's characters by
-  code point (array destructuring of a string is not: it reads bytes by index, and a rest element throws) (UTF-8 sequences; UNSPECIFIED in the spec, `iter_obj`). `Map`/`Set` iterators read entries by index,
+  code point (and since wave 49 so does array destructuring of anything but an array) (UTF-8 sequences; UNSPECIFIED in the spec, `iter_obj`). `Map`/`Set` iterators read entries by index,
   so deleting an entry already visited during iteration skips the next one; lookups take linear
   time; weak collections hold keys strongly. Symbols (wave 43) are strings starting with U+E000
   (no source text can write one): `typeof` gives `"symbol"` (`specs.type_of`), `Object.keys`
   (`specs.object_keys`, proved), `for … in`, `Object.entries`/`values` and `JSON.stringify`
   skip properties keyed by one (which also hides promises' and generators' hidden state from
-  them); `Object.assign` and object spread copy them (as in ES). Departures: `String(s)`,
-  `s.toString()` and `s + ""` give the hidden text (ES: `Symbol(d)`, and a TypeError for `+`);
-  `s.description` is undefined; `new Symbol()` does not throw; `Symbol.for(k)` is the same
+  them); `Object.assign` and object spread copy them (as in ES). Since wave 49 `String(s)` and
+  `s.toString()` give `Symbol(d)`, `s.description` is d, and `s + ""`, `${s}`, `+s` and
+  `new Symbol()` throw TypeErrors. Departures: `Symbol.for(k)` is the same
   symbol for the same k across the engine's life; the well-known symbols other than
   `iterator` are inert keys.
 - `Date` (wave 43, prelude): time values, `Date.UTC`, `Date.parse` of the ISO forms only
   (other formats give NaN; node also reads RFC 2822 and its own forms), `toISOString`,
   `toJSON`, the UTC getters, `getTime`/`setTime`. The clock is the host's
   (`Engine::set_time(ms)`, 0 until set). The local time zone is UTC (the local getters are the
-  UTC ones, `getTimezoneOffset()` is 0); no setters but `setTime`, no `toString`/`toDateString`
-  /locale methods; `+d`, `d - e`, `String(d)` and `JSON.stringify(d)` do not reach
-  `valueOf`/`toString`/`toJSON` (no ToPrimitive through methods). `structuredClone` copies plain
+  UTC ones, `getTimezoneOffset()` is 0); no setters but `setTime`; `toString`, `toDateString`,
+  `toTimeString`, `toUTCString` (wave 49) print UTC as node does with `TZ=UTC`, and
+  `toLocaleString` is `toString`. Since wave 49 `+d`, `d - e`, `d + ""`, `String(d)` go through
+  `Date.prototype[Symbol.toPrimitive]`, and `JSON.stringify(d)` through `toJSON`. `structuredClone` copies plain
   objects, arrays, Dates, Maps and Sets (cycles kept); it throws an `Error` named
   `DataCloneError` (node: a DOMException) for functions and symbols, and copies class instances
   as plain objects (node: the same, own enumerable data only).
@@ -774,13 +876,17 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   `search` results are byte offsets (node: UTF-16 units; the same for ASCII), `sort` without
   a comparator and `localeCompare` compare bytes (code point order; node compares UTF-16 units
   and `localeCompare` uses the locale).
-- Objects keep insertion order for every key (ECMAScript puts integer-like keys first). Every
-  property is an enumerable data property or (wave 34) an accessor; there are no property
-  attributes: `Object.freeze` returns its argument unchanged and `Object.isFrozen` is false
-  for objects; `Object.defineProperty` does not exist. Accessors are seen by reads and plain `=`
-  only: `JSON.stringify`, `Object.keys/entries/values`, spreads and compound assignments
-  (`+=`, `++`) see the accessor object itself; `for … in` lists class methods (they are
-  enumerable here). Functions carry the properties
+- Objects keep insertion order for every key (ECMAScript puts integer-like keys first).
+  Property attributes (wave 49): an object's own properties are writable/enumerable/
+  configurable as ECMAScript says, but an array's elements carry no attributes of their own:
+  they are all writable, enumerable and configurable unless the array is sealed or frozen
+  (`Object.defineProperty` on an element or `length` with other attributes is a TypeError);
+  a non-extensible array refuses `a[n] = v` past its end and `push` with arguments but not
+  `a.length = n` growth. Integrity levels (`preventExtensions` < `seal` < `freeze`) never go
+  back down. A function's `prototype` object is made when first read, so
+  `Object.getOwnPropertyNames(f)` lists `prototype` only after that (or after
+  `defineProperty`/`getOwnPropertyDescriptor`). A failed write or delete throws a TypeError in
+  sloppy code too (every program behaves as strict here). Functions carry the properties
   scripts set, and `prototype`; `f.name` and `f.length` are undefined.
 - Prototypes (wave 30): a prototype link may only point to an *older* object (made before), to
   null or to `Object.prototype`. `Object.setPrototypeOf(o, p)` with a newer `p` throws a
@@ -789,9 +895,10 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   `Object.create` takes an object, null or `Object.prototype` (not an array or function). The
   built-in prototypes are fixed values: a script cannot add methods to `Array.prototype` etc.
   (writing a property of one is a TypeError), and `Object.create(null) instanceof Object` is
-  true. `x instanceof Error` (and the other error kinds) tests the object's `name`.
-- `class` is sugar the parser expands: methods are enumerable properties of the prototype (ES:
-  not enumerable), a class can be called without `new`, `extends` needs an identifier naming a
+  true. `x instanceof Error` (and the other error kinds) tests whether the kind's prototype is
+  on x's chain (wave 49; before, x's own `name`).
+- `class` is sugar the parser expands (methods are defined, not enumerable, by the hidden
+  `@defm`, wave 49), a class can be called without `new`, `extends` needs an identifier naming a
   constructor and the global `Object` not shadowed, the default derived constructor passes at
   most 8 arguments to the base, statics are not inherited, and there are no fields, getters,
   setters (accessors since wave 34) or private names. Computed method names (wave 43:
@@ -799,8 +906,12 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   a class with `extends`.
 - `new` takes a name (`new F(...)`, not `new (expr)(...)` or `new a.b()`); arrows are rejected
   as constructors but still get a `prototype` property when it is read.
-- No ToPrimitive through user methods: `String(o)` and `o + ""` of an object do not call its
-  `toString`/`valueOf` (they give `[object Object]`); call `o.toString()`.
+- ToPrimitive (wave 49) calls `@@toPrimitive`, `valueOf` and `toString` of plain objects and
+  class instances only when one of them is a function of the script (own or inherited); a
+  getter in their place is not called, and the built-in methods give the default text. An
+  array's text (`join`, `String(a)`, `a + ""`) gives each element's default text (ES: each
+  element's own `toString`), and functions' own `toString`/`valueOf` are not called. `o.k(…)`
+  with an object key `o[x](…)` uses x's default text.
 - Spread (`...x`) takes arrays, (wave 39) iterable objects and (wave 43) strings. Default
   parameter expressions are evaluated at the top of the body, so they can see functions declared
   in the body (ES: a separate parameter scope). `o.k(args)` evaluates the arguments before
@@ -810,15 +921,23 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   runs (as in ES), and a `catch (e)` there rethrows them unseen. `matchAll` returns an array of
   matches (not an iterator); match results are array-like objects (`Array.isArray` is false);
   array `entries`/`keys`/`values` return arrays. `String(re)`/`re + ""` give `[object Object]`
-  (no ToPrimitive through methods; use `re.toString()` or `re.source`). `sort` with a
+  (a regexp's `toString` is built in; use `re.toString()` or `re.source`). `sort` with a
   comparator that is not consistent may order differently from V8 (ES leaves the order
   implementation-defined). `Array(n)` cannot be called and `new Array(n)` is empty.
 - `find`/`some`/`every`/`reduce` with a callback that is not a function throw only when they call
   it (an empty array returns the empty result).
 - Writing an array element past the end fills with `undefined` (no holes); `new Array(n)` ignores
   `n`; array keys are decimal numbers of at most 15 digits.
-- Errors are plain objects `{ name, message }` with the engine's own messages (not V8's), no
-  `stack`; `String(f)` of a function is `function () { [code] }`.
+- Errors (wave 49) have the prototypes of their kinds (`Error.prototype`, `TypeError.prototype`,
+  …, made when the engine starts, `name` inherited), their own `message` and `stack` (not
+  enumerable) and the engine's own messages (not V8's); `stack` is the short text `NAME: MESSAGE`
+  then the line `    at <anonymous>` (no frames). `Error.captureStackTrace` does nothing.
+  `Error.call(o, m)` with an error o (what `super(m)` in a class extending an error constructor
+  becomes) gives o its `message`, `stack` and `cause` (ES: it makes a new error and leaves o
+  alone). `Object.prototype.toString.call(e)` is e's text (node: `[object Error]`); an error's
+  text uses its `name` and `message` only when they are strings. `new E(...)` of an error
+  constructor still goes by the name E (not its value). `String(f)` of a function is
+  `function () { [code] }`.
 - Strict-mode scoping only (assigning an undeclared name throws).
 - `JSON.stringify` takes one argument; a cyclic value runs out of depth (`TooDeep`) instead of
   throwing a TypeError. Converting a deeply nested array to text is bounded by the depth budget.

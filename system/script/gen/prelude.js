@@ -135,8 +135,7 @@ class @P {
     return new @P((res, rej) => {
       const items = @list(xs); const errs = []; let left = 1;
       const fail = () => {
-        const e = new Error("All promises were rejected");
-        e.name = "AggregateError"; e.errors = errs; rej(e);
+        rej(new AggregateError(errs, "All promises were rejected"));
       };
       for (let i = 0; i < items.length; i++) {
         errs.push(undefined); left++;
@@ -258,21 +257,33 @@ function @fr(r, then) {
   return s;
 }
 
+// AggregateError (wave 49): an Error with `errors`, the values of the iterable given.
+class AggregateError extends Error {
+  constructor(errors, message, options) {
+    super(message, options);
+    Object.defineProperty(this, "errors", { value: Array.from(errors), writable: true, configurable: true });
+  }
+}
+Object.defineProperty(AggregateError.prototype, "name", { value: "AggregateError", writable: true, configurable: true });
+
 // Symbols (wave 43) are strings that start with U+E000 (no source text can write one):
 // `typeof` gives "symbol" and `Object.keys`, `for … in`, `Object.entries`/`values` and
 // `JSON.stringify` skip properties keyed by one. `Symbol(d)` is a new one each call;
 // `Symbol.for(k)` the same for the same k; the well-known ones are fixed.
 var @symbols = 0;
+// (Wave 49) `Symbol()` (no description) leaves out the space before it; `new Symbol()` throws.
 function Symbol(d) {
+  if (this !== undefined) throw new TypeError("Symbol is not a constructor");
   @symbols++;
-  return "@sym " + @symbols + " " + (d === undefined ? "" : "" + d);
+  // (`concat`, not `+`: a symbol does not convert to a string.)
+  return "@sym ".concat(@symbols, d === undefined ? "" : " " + d);
 }
 Symbol.iterator = "@iterator";
 Symbol.asyncIterator = "@asyncIterator";
 Symbol.hasInstance = "@hasInstance";
 Symbol.toPrimitive = "@toPrimitive";
 Symbol.toStringTag = "@toStringTag";
-Symbol.for = function (k) { return "@for " + k; };
+Symbol.for = function (k) { return "@for ".concat(k); };
 Symbol.keyFor = function (s) {
   if (typeof s !== "symbol") throw new TypeError("not a symbol");
   return s.startsWith("@for ") ? s.slice("@for ".length) : undefined;
@@ -360,6 +371,90 @@ class @G {
   return(x) { return this["@resume"](2, x); }
 }
 @G.prototype["@iterator"] = function () { return this; };
+
+// (Wave 49) An async generator object: requests (next/throw/return) queue up, each answered by
+// a promise, one at a time (AsyncGeneratorEnqueue / AsyncGeneratorDrainQueue). The body's
+// `await e` is a suspension whose operand is wrapped (`@aw`); `yield v` awaits v, then answers
+// the request at the head of the queue with {value, done: false}; the body's end answers with
+// done: true; a throw rejects.
+class @AW { constructor(v) { this.v = v; } }
+function @aw(v) { return new @AW(v); }
+function @agen(body) {
+  // 0 not started, 1 suspended at a yield, 2 running, 3 done
+  let state = 0, next = null, busy = false;
+  const q = [];
+  const settle = (k, v) => {
+    busy = false;
+    const r = q.shift();
+    if (k === 0) r.res(v); else r.rej(v);
+    drain();
+  };
+  const fail = e => settle(1, e);
+  const run = f => {
+    state = 2;
+    let s;
+    try { s = @run(f); } catch (e) { state = 3; settle(1, e); return; }
+    if (s[0] === 0) {
+      const n = s[2];
+      if (s[1] instanceof @AW) {
+        @await(s[1].v, x => run(() => n(0, x)), e => run(() => n(1, e)), fail);
+        return;
+      }
+      @await(s[1], x => { state = 1; next = n; settle(0, {value: x, done: false}); }, e => run(() => n(1, e)), fail);
+      return;
+    }
+    if (s[0] === 5) { state = 3; settle(1, new TypeError("yield* is not supported in an async generator")); return; }
+    state = 3;
+    @await(s[1], x => settle(0, {value: x, done: true}), fail, fail);
+  };
+  const drain = () => {
+    if (busy || q.length === 0) return;
+    const r = q[0];
+    busy = true;
+    if (state === 0) {
+      if (r.m === 0) { run(body); return; }
+      state = 3;
+    }
+    if (state === 3) {
+      if (r.m === 0) settle(0, {value: undefined, done: true});
+      else if (r.m === 1) settle(1, r.x);
+      else @await(r.x, x => settle(0, {value: x, done: true}), fail, fail);
+      return;
+    }
+    const n = next;
+    run(() => n(r.m, r.x));
+  };
+  const g = new @AG();
+  g["@resume"] = (m, x) => new @P((res, rej) => { q.push({m, x, res, rej}); drain(); });
+  return g;
+}
+class @AG {
+  next(x) { return this["@resume"](0, x); }
+  throw(x) { return this["@resume"](1, x); }
+  return(x) { return this["@resume"](2, x); }
+}
+@AG.prototype["@asyncIterator"] = function () { return this; };
+
+// (Wave 49) The iterator of `for await (x of v)` (GetIterator(v, async)): v[Symbol.asyncIterator]()
+// or, failing that, v's iterator with each result's value awaited (CreateAsyncFromSyncIterator).
+function @aiter(v) {
+  if (v !== null && v !== undefined && typeof v["@asyncIterator"] === "function") {
+    const it = v["@asyncIterator"]();
+    if (it === null || (typeof it !== "object" && typeof it !== "function")) throw new TypeError("Result of the Symbol.asyncIterator method is not an object");
+    return it;
+  }
+  const it = @iter(v);
+  return {
+    next: x => {
+      const r = it.next(x);
+      return @P.resolve(r.value).then(value => ({value, done: r.done}));
+    },
+    return: x => {
+      if (typeof it.return !== "function") return @P.resolve({value: x, done: true});
+      return @P.resolve(it.return(x));
+    },
+  };
+}
 
 // ---- Map, Set, WeakMap, WeakSet: entries kept in insertion order in arrays (lookups take
 // linear time), keys compared by SameValueZero.
@@ -449,8 +544,9 @@ class WeakSet {
 
 // Date (wave 43): a time value, milliseconds since 1970-01-01 UTC (NaN: invalid). The clock is
 // the host's: `Engine::set_time(ms)` binds `@now` (0 until it is set). The local time zone is
-// UTC, so the local getters are the UTC ones. `+d`, `d - e` and `String(d)` do not reach
-// `valueOf`/`toString` (no ToPrimitive through methods): use `getTime()`.
+// UTC, so the local getters are the UTC ones. (Wave 49) `+d`, `d - e`, `d + ""`, `${d}` and
+// `String(d)` go through `@@toPrimitive` (the hint "number" gives the time value, the others the
+// text `toString` gives).
 function @clock() { return typeof @now === "number" ? @now : 0; }
 function @clip(t) { return isFinite(t) && Math.abs(t) <= 8.64e15 ? Math.trunc(t) + 0 : NaN; }
 function @fromCivil(y, m, d) {
@@ -528,7 +624,29 @@ class @Date {
       @pad(@part(this, 4), 2) + ":" + @pad(@part(this, 5), 2) + "." + @pad(@part(this, 6), 3) + "Z";
   }
   toJSON() { return this["@t"] === this["@t"] ? this.toISOString() : null; }
+  ["@toPrimitive"](hint) {
+    if (hint !== "default" && hint !== "string" && hint !== "number") throw new TypeError("Invalid hint: " + hint);
+    return hint === "number" ? this["@t"] : this.toString();
+  }
+  toString() { return this["@t"] === this["@t"] ? this.toDateString() + " " + this.toTimeString() : "Invalid Date"; }
+  toDateString() {
+    if (this["@t"] !== this["@t"]) return "Invalid Date";
+    return @days[@part(this, 7)] + " " + @months[@part(this, 1)] + " " + @pad(@part(this, 2), 2) + " " + @year(this);
+  }
+  toTimeString() {
+    if (this["@t"] !== this["@t"]) return "Invalid Date";
+    return @hms(this) + " GMT+0000 (Coordinated Universal Time)";
+  }
+  toUTCString() {
+    if (this["@t"] !== this["@t"]) return "Invalid Date";
+    return @days[@part(this, 7)] + ", " + @pad(@part(this, 2), 2) + " " + @months[@part(this, 1)] + " " + @year(this) + " " + @hms(this) + " GMT";
+  }
+  toLocaleString() { return this.toString(); }
 }
+var @days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var @months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function @year(d) { const y = @part(d, 0); return y < 0 ? "-" + @pad(-y, 6) : @pad(y, 4); }
+function @hms(d) { return @pad(@part(d, 3), 2) + ":" + @pad(@part(d, 4), 2) + ":" + @pad(@part(d, 5), 2); }
 @Date.now = () => @clock();
 @Date.UTC = (y, m, d, h, mi, s, ms) => @clip(@utc(y, m === undefined ? 0 : m, d === undefined ? 1 : d, h || 0, mi || 0, s || 0, ms || 0));
 // Date.parse: the ISO forms of ECMAScript's Date Time String Format (date-only forms are UTC,

@@ -206,6 +206,11 @@ pub fn put_text<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize) 
             } else if k == K_BOUND {
                 out.extend_from_slice(str_of(st, A_NATIVE_TEXT));
                 return 0;
+            } else if is_error(st, v) {
+                // (Wave 49) An error's text is `name: message`.
+                let t = error_text(st, c);
+                out.extend_from_slice(t.as_slice());
+                return 0;
             } else {
                 out.extend_from_slice(str_of(st, A_OBJECT_TEXT));
                 return 0;
@@ -267,17 +272,146 @@ pub fn throw_error<H: Host>(st: &mut St<H>, name: usize, msg: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.throw_error st.old name msg }
 {
-    let c = match alloc(st, Cell::CObj(Vec::new())) {
+    let text = stack_text(str_of(st, name), str_of(st, msg));
+    let s = match new_str(st, text) {
+        Some(s) => s,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let link = err_proto(st, name);
+    let mut ps = Vec::new();
+    ps.push(Entry { key: A_MESSAGE, val: Value::VStr(msg), writable: true, enumerable: false, configurable: true });
+    ps.push(Entry { key: A_STACK, val: Value::VStr(s), writable: true, enumerable: false, configurable: true });
+    let c = match alloc(st, Cell::CInst(link, ps)) {
         Some(c) => c,
         None => return Done::DHalt(H_HEAP),
     };
-    if !set_prop(st, c, A_NAME, Value::VStr(name)) {
-        return Done::DHalt(H_HEAP);
-    }
-    if !set_prop(st, c, A_MESSAGE, Value::VStr(msg)) {
-        return Done::DHalt(H_HEAP);
-    }
     Done::DThrow(Value::VRef(c))
+}
+
+/// (Wave 49) The index in `St.errs` of the prototype of the errors named a.
+fn err_index(a: usize) -> usize
+    ensures { result ≡ specs.err_index a }
+{
+    if a == A_TYPEERROR { 1 }
+    else if a == A_RANGEERROR { 2 }
+    else if a == A_REFERENCEERROR { 3 }
+    else if a == A_SYNTAXERROR { 4 }
+    else { 0 }
+}
+
+/// The prototype of the errors named a.
+pub fn err_proto<H: Host>(st: &St<H>, a: usize) -> Value
+    ensures { result ≡ specs.err_proto st.now a }
+{
+    let i = err_index(a);
+    if i < st.errs.len() { Value::VRef(st.errs[i]) } else { Value::VNative(N_OBJECT_PROTO) }
+}
+
+/// Whether v is an error (its chain reaches `Error.prototype`).
+pub fn is_error<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.is_error st.now v }
+{
+    if st.errs.len() == 0 {
+        return false;
+    }
+    on_chain(st, v, st.errs[0])
+}
+
+/// Whether object t is on v's chain (`specs.on_chain`).
+pub fn on_chain<H: Host>(st: &St<H>, v: Value, t: usize) -> bool
+    ensures { result ≡ specs.on_chain st.now v t }
+{
+    match v {
+        Value::VRef(o) => kind(st, o) == K_OBJ && chain_has(st, o, proto(st, o), t),
+        _ => false,
+    }
+}
+
+/// `name: message`, either alone if the other is empty.
+pub fn err_line(nb: &[u8], mb: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.err_line nb.now mb.now }
+{
+    let mut out = Vec::new();
+    if nb.len() == 0 {
+        out.extend_from_slice(mb);
+        return out;
+    }
+    if mb.len() == 0 {
+        out.extend_from_slice(nb);
+        return out;
+    }
+    out.extend_from_slice(nb);
+    out.push(58);
+    out.push(32);
+    out.extend_from_slice(mb);
+    out
+}
+
+/// An error's `stack` text.
+pub fn stack_text(nb: &[u8], mb: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.stack_text nb.now mb.now }
+{
+    let mut out = err_line(nb, mb);
+    out.extend_from_slice(b"\n    at <anonymous>");
+    out
+}
+
+/// Property k of object c along links to objects only (`specs.ref_lookup`).
+pub fn ref_lookup<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> Option<Value>
+    ensures { result ≡ specs.ref_lookup st.now c k.now }
+{
+    match prop_in(st, c, k) {
+        Some(i) => Some(prop_at(st, c, i).val),
+        None => ref_chain(st, c, proto(st, c), k),
+    }
+}
+
+fn ref_chain<H: Host>(st: &St<H>, c: usize, v: Value, k: &[u8]) -> Option<Value>
+    ensures { result ≡ specs.ref_go (length st.now.cells + 1) st.now c v k.now }
+{
+    let mut cur = c;
+    let mut w = v;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match w {
+            Value::VRef(p) => {
+                if p < cur && kind(st, p) == K_OBJ {
+                    match prop_in(st, p, k) {
+                        Some(i) => return Some(prop_at(st, p, i).val),
+                        None => {}
+                    }
+                    w = proto(st, p);
+                    cur = p;
+                    fuel -= 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The bytes of a string found, else b.
+fn str_or<H: Host>(st: &St<H>, f: Option<Value>, b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.str_or st.now f b.now }
+{
+    let mut out = Vec::new();
+    match f {
+        Some(Value::VStr(s)) => out.extend_from_slice(str_of(st, s)),
+        _ => out.extend_from_slice(b),
+    }
+    out
+}
+
+/// The text of error c (`specs.error_text`).
+pub fn error_text<H: Host>(st: &St<H>, c: usize) -> Vec<u8>
+    ensures { result ≡ specs.error_text st.now c }
+{
+    let nb = str_or(st, ref_lookup(st, c, str_of(st, A_NAME)), str_of(st, A_ERROR));
+    let mb = str_or(st, ref_lookup(st, c, str_of(st, A_MESSAGE)), b"");
+    err_line(nb.as_slice(), mb.as_slice())
 }
 
 pub fn range_error<H: Host>(st: &mut St<H>) -> Done
@@ -337,7 +471,14 @@ pub fn prim_number<H: Host>(st: &mut St<H>, v: Value) -> Done
         Value::VNull => Done::DNormal(Value::VNum(0)),
         Value::VBool(b) => Done::DNormal(Value::VNum(if b { ONE } else { 0 })),
         Value::VNum(b) => Done::DNormal(Value::VNum(b)),
-        Value::VStr(s) => Done::DNormal(str_number(str_of(st, s))),
+        Value::VStr(s) => {
+            // (Wave 49) A symbol does not convert to a number (UNSPECIFIED in the spec, which
+            // leaves StringToNumber open).
+            if is_hidden(str_of(st, s)) {
+                return type_error(st, A_M_SYMBOL_NUM);
+            }
+            Done::DNormal(str_number(str_of(st, s)))
+        }
         _ => Done::DNormal(Value::VNum(NAN)),
     }
 }
@@ -466,6 +607,15 @@ fn is_nullish(v: Value) -> bool
     match v {
         Value::VUndef => true,
         Value::VNull => true,
+        _ => false,
+    }
+}
+
+fn is_symbol_value<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.is_symbol st.now v }
+{
+    match v {
+        Value::VStr(s) => is_hidden(str_of(st, s)),
         _ => false,
     }
 }
@@ -603,6 +753,10 @@ pub fn plus<H: Host>(st: &mut St<H>, a: Value, b: Value, d: usize) -> Done
         Done::DNormal(v) => v,
         other => return other,
     };
+    // (Wave 49) A symbol does not convert to a string or a number.
+    if is_symbol_value(st, pa) || is_symbol_value(st, pb) {
+        return type_error(st, A_M_SYMBOL);
+    }
     if is_string(pa) || is_string(pb) {
         let mut t = Vec::new();
         let h1 = put_text(st, &mut t, pa, d);
@@ -749,10 +903,20 @@ fn native_member(ns: usize, k: &[u8]) -> Value
         if bytes_eq(k, b"getPrototypeOf") { return Value::VNative(N_GETPROTO); }
         if bytes_eq(k, b"setPrototypeOf") { return Value::VNative(N_SETPROTO); }
         if bytes_eq(k, b"prototype") { return Value::VNative(N_OBJECT_PROTO); }
+        if bytes_eq(k, b"defineProperty") { return Value::VNative(N_DEFINEPROPERTY); }
+        if bytes_eq(k, b"defineProperties") { return Value::VNative(N_DEFINEPROPERTIES); }
+        if bytes_eq(k, b"getOwnPropertyDescriptor") { return Value::VNative(N_GETOWNPROPDESC); }
+        if bytes_eq(k, b"getOwnPropertyDescriptors") { return Value::VNative(N_GETOWNPROPDESCS); }
+        if bytes_eq(k, b"seal") { return Value::VNative(N_SEAL); }
+        if bytes_eq(k, b"preventExtensions") { return Value::VNative(N_PREVENTEXT); }
+        if bytes_eq(k, b"isSealed") { return Value::VNative(N_ISSEALED); }
+        if bytes_eq(k, b"isExtensible") { return Value::VNative(N_ISEXTENSIBLE); }
+        if bytes_eq(k, b"fromEntries") { return Value::VNative(N_FROMENTRIES); }
     } else if ns == N_ARRAY {
         if bytes_eq(k, b"isArray") { return Value::VNative(N_ISARRAY); }
         if bytes_eq(k, b"from") { return Value::VNative(N_ARRAY_FROM); }
         if bytes_eq(k, b"prototype") { return Value::VNative(N_ARRAY_PROTO); }
+        if bytes_eq(k, b"of") { return Value::VNative(N_ARRAY_OF); }
     } else if ns == N_NUMBER {
         if bytes_eq(k, b"isInteger") { return Value::VNative(N_ISINTEGER); }
         if bytes_eq(k, b"isNaN") { return Value::VNative(N_NUM_ISNAN); }
@@ -766,9 +930,12 @@ fn native_member(ns: usize, k: &[u8]) -> Value
         if bytes_eq(k, b"MIN_VALUE") { return Value::VNum(0x0000000000000001); }
         if bytes_eq(k, b"POSITIVE_INFINITY") { return Value::VNum(0x7FF0000000000000); }
         if bytes_eq(k, b"NEGATIVE_INFINITY") { return Value::VNum(0xFFF0000000000000); }
+        if bytes_eq(k, b"parseFloat") { return Value::VNative(N_PARSEFLOAT); }
+        if bytes_eq(k, b"parseInt") { return Value::VNative(N_PARSEINT); }
     } else if ns == N_STRING {
         if bytes_eq(k, b"prototype") { return Value::VNative(N_STRING_PROTO); }
         if bytes_eq(k, b"fromCharCode") { return Value::VNative(N_FROMCHARCODE); }
+        if bytes_eq(k, b"raw") { return Value::VNative(N_STRING_RAW); }
     }
     Value::VUndef
 }
@@ -843,6 +1010,11 @@ pub fn array_member<H: Host>(st: &St<H>, k: &[u8]) -> Value
     if bytes_eq(k, str_of(st, A_ENTRIES)) { return Value::VNative(M_ARR + A_ENTRIES); }
     if bytes_eq(k, str_of(st, A_KEYS)) { return Value::VNative(M_ARR + A_KEYS); }
     if bytes_eq(k, str_of(st, A_VALUES)) { return Value::VNative(M_ARR + A_VALUES); }
+    if bytes_eq(k, str_of(st, A_FINDLAST)) { return Value::VNative(M_ARR + A_FINDLAST); }
+    if bytes_eq(k, str_of(st, A_FINDLASTINDEX)) { return Value::VNative(M_ARR + A_FINDLASTINDEX); }
+    if bytes_eq(k, str_of(st, A_TOSORTED)) { return Value::VNative(M_ARR + A_TOSORTED); }
+    if bytes_eq(k, str_of(st, A_TOREVERSED)) { return Value::VNative(M_ARR + A_TOREVERSED); }
+    if bytes_eq(k, str_of(st, A_WITH)) { return Value::VNative(M_ARR + A_WITH); }
     Value::VUndef
 }
 
@@ -852,6 +1024,9 @@ pub fn number_member<H: Host>(st: &St<H>, k: &[u8]) -> Value
 {
     if bytes_eq(k, str_of(st, A_TOSTRING)) { return Value::VNative(M_NUM + A_TOSTRING); }
     if bytes_eq(k, str_of(st, A_TOFIXED)) { return Value::VNative(M_NUM + A_TOFIXED); }
+    if bytes_eq(k, str_of(st, A_TOPRECISION)) { return Value::VNative(M_NUM + A_TOPRECISION); }
+    if bytes_eq(k, str_of(st, A_TOEXPONENTIAL)) { return Value::VNative(M_NUM + A_TOEXPONENTIAL); }
+    if bytes_eq(k, str_of(st, A_TOLOCALESTRING)) { return Value::VNative(M_NUM + A_TOLOCALESTRING); }
     Value::VUndef
 }
 
@@ -929,10 +1104,49 @@ fn native_get<H: Host>(st: &St<H>, ns: usize, k: &[u8]) -> Value
         }
         return m;
     }
+    if is_err_native(ns) && bytes_eq(k, b"prototype") {
+        return err_native_proto(st, ns);
+    }
+    if ns == N_ERROR && bytes_eq(k, str_of(st, A_CAPTURESTACK)) {
+        return Value::VNative(N_CAPTURESTACK);
+    }
     match m {
         Value::VUndef => or_object(st, k, function_member(st, k)),
         _ => m,
     }
+}
+
+/// (Wave 49) Whether n is an error constructor.
+pub fn is_err_native(n: usize) -> bool
+    ensures { result ≡ specs.is_err_native n }
+{
+    n == N_ERROR || n == N_TYPEERROR || n == N_RANGEERROR || n == N_REFERENCEERROR || n == N_SYNTAXERROR
+}
+
+fn err_native_index(n: usize) -> usize
+    ensures { result ≡ specs.err_native_index n }
+{
+    if n == N_TYPEERROR { 1 }
+    else if n == N_RANGEERROR { 2 }
+    else if n == N_REFERENCEERROR { 3 }
+    else if n == N_SYNTAXERROR { 4 }
+    else { 0 }
+}
+
+/// `E.prototype` for an error constructor E.
+fn err_native_proto<H: Host>(st: &St<H>, n: usize) -> Value
+    ensures { result ≡ specs.err_native_proto st.now n }
+{
+    let i = err_native_index(n);
+    if i < st.errs.len() { Value::VRef(st.errs[i]) } else { Value::VUndef }
+}
+
+/// `v instanceof E` for an error constructor E.
+fn error_inst<H: Host>(st: &St<H>, v: Value, n: usize) -> bool
+    ensures { result ≡ specs.error_inst st.now v n }
+{
+    let i = err_native_index(n);
+    i < st.errs.len() && on_chain(st, v, st.errs[i])
 }
 
 /// v as an `Option`: None for undefined.
@@ -1018,12 +1232,13 @@ fn make_proto<H: Host>(st: &mut St<H>, c: usize) -> Done
     ensures sem { (st.new, result) ≡ specs.make_proto st.old c }
 {
     let mut ps = Vec::new();
-    ps.push(Entry { key: A_CONSTRUCTOR, val: Value::VRef(c) });
+    ps.push(Entry { key: A_CONSTRUCTOR, val: Value::VRef(c), writable: true, enumerable: false, configurable: true });
     let o = match alloc(st, Cell::CObj(ps)) {
         Some(o) => o,
         None => return Done::DHalt(H_HEAP),
     };
-    if set_prop(st, c, A_PROTOTYPE, Value::VRef(o)) { Done::DNormal(Value::VRef(o)) } else { Done::DHalt(H_HEAP) }
+    let e = Entry { key: A_PROTOTYPE, val: Value::VRef(o), writable: true, enumerable: false, configurable: false };
+    if def_prop(st, c, e) { Done::DNormal(Value::VRef(o)) } else { Done::DHalt(H_HEAP) }
 }
 
 /// Property k of closure c: its own, else its `prototype` (made now), else a method of functions.
@@ -1042,6 +1257,74 @@ fn fun_get<H: Host>(st: &mut St<H>, c: usize, k: &[u8]) -> Done
 }
 
 /// Reads property k (bytes) of v.
+/// The bytes of b from index i on.
+fn bytes_from(b: &[u8], i: usize) -> Vec<u8>
+    ensures { result ≡ drop i b.now }
+{
+    let mut out = Vec::new();
+    if i < b.len() {
+        out.extend_from_slice(&b[i..]);
+    }
+    out
+}
+
+/// What follows the first space of b (none if it has none).
+fn after_space(b: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.after_space b.now }
+{
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == 32 {
+            return Some(bytes_from(b, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// (Wave 49) A symbol's description from its text (`specs.sym_desc`).
+pub fn sym_desc(b: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sym_desc b.now }
+{
+    if byte_at(b, 3) == 36 && byte_at(b, 4) == 115 && byte_at(b, 5) == 121 && byte_at(b, 6) == 109
+        && byte_at(b, 7) == 32
+    {
+        let rest = bytes_from(b, 8);
+        return after_space(rest.as_slice());
+    }
+    if byte_at(b, 3) == 36 && byte_at(b, 4) == 102 && byte_at(b, 5) == 111 && byte_at(b, 6) == 114
+        && byte_at(b, 7) == 32
+    {
+        return Some(bytes_from(b, 8));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Symbol.");
+    let rest = bytes_from(b, 4);
+    out.extend_from_slice(rest.as_slice());
+    Some(out)
+}
+
+/// `Symbol(description)` for the text b of a symbol (`specs.sym_text`).
+pub fn sym_text(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.sym_text b.now }
+{
+    let t = desc_or_empty(b);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Symbol(");
+    out.extend_from_slice(t.as_slice());
+    out.push(41);
+    out
+}
+
+fn desc_or_empty(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.or_empty (specs.sym_desc b.now) }
+{
+    match sym_desc(b) {
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
+
 pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.get_bytes st.old v k.now }
@@ -1050,6 +1333,14 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
         Value::VUndef => type_error(st, A_M_NULL_PROP),
         Value::VNull => type_error(st, A_M_NULL_PROP),
         Value::VStr(s) => {
+            if is_hidden(str_of(st, s)) && bytes_eq(k, b"description") {
+                // (Wave 49) A symbol's `description`.
+                let b = crate::builtins::bytes_of(st, s);
+                return match sym_desc(b.as_slice()) {
+                    None => Done::DNormal(Value::VUndef),
+                    Some(t) => string(st, t),
+                };
+            }
             if bytes_eq(k, b"length") {
                 let n = str_of(st, s).len();
                 return Done::DNormal(count_value(n));
@@ -1158,15 +1449,23 @@ pub fn get_key<H: Host>(st: &mut St<H>, v: Value, key: Value, d: usize) -> Done
     }
 }
 
-/// Sets element i of array c, appending (and filling with undefined) past the end.
+/// Sets element i of array c, appending (and filling with undefined) past the end; (wave 49)
+/// refused on a frozen array, and past the end on one that is not extensible.
 fn put_index<H: Host>(st: &mut St<H>, c: usize, i: usize, val: Value) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.put_index st.old c i val }
 {
+    let lv = lock_level(st, c);
+    if lv >= 3 {
+        return type_error(st, A_M_READ_ONLY);
+    }
     let n = count(st, c);
     if i < n {
         set_elem(st, c, i, val);
         return Done::DNormal(val);
+    }
+    if lv >= 1 {
+        return type_error(st, A_M_NOT_EXT);
     }
     if i - n > st.limit.saturating_sub(st.used) {
         return Done::DHalt(H_HEAP);
@@ -1184,7 +1483,8 @@ fn put_index<H: Host>(st: &mut St<H>, c: usize, i: usize, val: Value) -> Done
     Done::DNormal(val)
 }
 
-/// Sets the length of array c.
+/// Sets the length of array c; (wave 49) a frozen array's cannot change, a sealed one's cannot
+/// fall.
 fn put_length<H: Host>(st: &mut St<H>, c: usize, len: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.put_length st.old c len }
@@ -1192,6 +1492,10 @@ fn put_length<H: Host>(st: &mut St<H>, c: usize, len: usize) -> Done
     let n = count(st, c);
     if len > n {
         return put_index(st, c, len - 1, Value::VUndef);
+    }
+    let lv = lock_level(st, c);
+    if len < n && lv >= 2 {
+        return type_error(st, if lv >= 3 { A_M_READ_ONLY } else { A_M_NO_DELETE });
     }
     let mut k = n - len;
     while k > 0 {
@@ -1271,7 +1575,61 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
             }
         }
     };
+    let why = put_refusal(st, c, str_of(st, s));
+    if why != 0 {
+        return type_error(st, why);
+    }
     if set_prop(st, c, s, val) { Done::DNormal(val) } else { Done::DHalt(H_HEAP) }
+}
+
+/// (Wave 49) Whether the first property named k on the prototype chain from v (the prototype of
+/// cell c) is a data property that is not writable (`specs.chain_ro`, the walk of `chain_get`).
+fn chain_ro<H: Host>(st: &St<H>, c: usize, v: Value, k: &[u8]) -> bool
+    ensures { result ≡ specs.chain_ro (length st.now.cells + 1) st.now c v k.now }
+{
+    let mut cur = c;
+    let mut w = v;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match w {
+            Value::VRef(p) => {
+                if p < cur && kind(st, p) == K_OBJ {
+                    match prop_in(st, p, k) {
+                        Some(i) => return !prop_at(st, p, i).writable,
+                        None => {}
+                    }
+                    w = proto(st, p);
+                    cur = p;
+                    fuel -= 1;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// (Wave 49) Why writing property k of object c is refused (`specs.put_refusal`): 0 if it is
+/// not, else the message.
+pub fn put_refusal<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> usize
+    ensures { result ≡ specs.put_refusal st.now c k.now }
+{
+    match prop_in(st, c, k) {
+        Some(i) => {
+            if prop_at(st, c, i).writable { 0 } else { A_M_READ_ONLY }
+        }
+        None => {
+            if chain_ro(st, c, proto(st, c), k) {
+                A_M_READ_ONLY
+            } else if lock_level(st, c) == 0 {
+                0
+            } else {
+                A_M_NOT_EXT
+            }
+        }
+    }
 }
 
 /// `key in v`.
@@ -1309,34 +1667,6 @@ pub fn has_key<H: Host>(st: &mut St<H>, key: Value, v: Value, d: usize) -> Done
     }
 }
 
-/// Whether v is an error object of the built-ins named for constructor n (`specs.error_named`).
-fn error_named<H: Host>(st: &St<H>, v: Value, n: usize) -> bool
-    ensures { result ≡ specs.error_named st.now v n }
-{
-    let c = match v {
-        Value::VRef(c) => c,
-        _ => return false,
-    };
-    if kind(st, c) != K_OBJ {
-        return false;
-    }
-    let name = match prop_in(st, c, str_of(st, A_NAME)) {
-        Some(i) => prop_at(st, c, i).val,
-        None => Value::VUndef,
-    };
-    match name {
-        Value::VStr(s) => {
-            if n == N_ERROR {
-                s == A_ERROR || s == A_TYPEERROR || s == A_RANGEERROR || s == A_REFERENCEERROR || s == A_SYNTAXERROR
-            } else if n == N_TYPEERROR {
-                s == A_TYPEERROR
-            } else {
-                s == A_RANGEERROR
-            }
-        }
-        _ => false,
-    }
-}
 
 /// `v instanceof f`.
 pub fn instance_of<H: Host>(st: &mut St<H>, v: Value, f: Value) -> Done
@@ -1380,8 +1710,8 @@ pub fn instance_of<H: Host>(st: &mut St<H>, v: Value, f: Value) -> Done
                     Value::VHost(_) => true,
                     _ => false,
                 }
-            } else if n == N_ERROR || n == N_TYPEERROR || n == N_RANGEERROR {
-                error_named(st, v, n)
+            } else if is_err_native(n) {
+                error_inst(st, v, n)
             } else {
                 false
             };

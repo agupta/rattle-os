@@ -13,7 +13,7 @@ from RattleGenerated.Prelude use
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_or
 from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, eqb_ℤ, magnitude, neg_ℤ, ◌%ℤ◌
-from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, CInst, Value, VUndef, VNull, VBool, VNum,
+from Rattle.script.types use St, Entry, Cell, CArr, CObj, CScope, CFun, CInst, Value, VUndef, VNull, VBool, VNum,
     VStr, VRef, VNative, VHost, K_ARR, K_OBJ, K_FUN, K_BOUND, N_FIRST_FN, N_OBJECT_PROTO, N_ARRAY_PROTO,
     N_STRING_PROTO, N_FUNCTION_PROTO, N_NUMBER_PROTO, N_CREATE, N_GETPROTO, N_SETPROTO, A_M_NULL_PROP,
     A_M_UNSUPPORTED, Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_DEPTH,
@@ -22,16 +22,19 @@ from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, CInst, Value, V
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_STARTSWITH, A_ENDSWITH, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN,
     N_STRING, N_NUMBER, N_PARSEINT, N_ERROR, N_TYPEERROR, N_RANGEERROR, N_FLOOR, N_CEIL, N_ROUND, N_ABS,
     N_MIN, N_MAX, N_STRINGIFY, N_KEYS, N_ISARRAY, N_SQRT, N_TRUNC, N_SIGN, N_ISINTEGER, N_NUM_ISNAN,
-    N_NUM_ISFINITE, N_ISNAN, N_ISFINITE, N_RANDOM, A_TOFIXED, N_FIRST_LIB, N_LAST_LIB, N_QUEUE, N_TRACK, N_UNTRACK, N_QCUT, Job, HOST_OBJ
+    N_NUM_ISFINITE, N_ISNAN, N_ISFINITE, N_RANDOM, A_TOFIXED, A_TOPRECISION, A_TOEXPONENTIAL, A_TOLOCALESTRING, N_FIRST_LIB, N_LAST_LIB, N_QUEUE, N_TRACK, N_UNTRACK, N_QCUT, Job, HOST_OBJ,
+    A_M_READ_ONLY, A_M_NOT_EXT, A_M_NO_DELETE, N_DEFM, N_FIRST_LIB2, N_LAST_LIB2, A_CAUSE, N_REFERENCEERROR, A_REFERENCEERROR, A_SYNTAXERROR,
+    N_SYNTAXERROR, N_CAPTURESTACK
 from Rattle.script.specs.Heap use charge
 from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at, alloc, push_elem, pop_elem, count, proto,
-    set_proto, prop_at
+    set_proto, prop_at, lock_level, extensible, def_prop, attr_prop
 from Rattle.script.specs.Numbers use num_of, strict_eq, is_hidden
 from Rattle.float.specs.Ieee use NAN, INF, TOP, neg, abs, lt, eq, is_nan, is_finite, sign, trunc, floor, ceil,
     round_half_up, sqrt, to_i64, to_int32, from_int, from_nat
 from Rattle.script.specs.Numbers use num_one
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, throw_error, type_error, range_error, string,
-    put_text, to_text, to_number, key_text_then, alloc_then, ok_then
+    put_text, to_text, to_number, key_text_then, alloc_then, ok_then, user_prim, is_symbol, sym_text, obj_lookup,
+    or_undef
 
 -- ---- Arguments and conversions
 
@@ -292,12 +295,22 @@ abbrev pub push_go : {H : Type 0} → St H → ℕ → List Value → Bool × St
 push_go st _ [] = (true, st)
 push_go st c (v ∷ vs) = cond (push_elem st c v).0 (push_go (push_elem st c v).1 c vs) (false, (push_elem st c v).1)
 
+-- (Wave 49) Refused (TypeError, nothing changed) on a frozen array (its length is not
+-- writable, even for `push()` with no argument) and, when there is something to add, on one that
+-- is not extensible.
 abbrev pub array_push : {H : Type 0} → St H → ℕ → List Value → St H × Done
-array_push st c args = ok_then (push_go st c args) (λ st1. (st1, DNormal (count_num (count st1 c))))
+array_push st c args =
+    cond (leb 3 (lock_level st c)) (type_error st A_M_READ_ONLY)
+    (cond (leb 1 (lock_level st c) && ltb 0 (length args)) (type_error st A_M_NOT_EXT)
+        (ok_then (push_go st c args) (λ st1. (st1, DNormal (count_num (count st1 c))))))
 
--- `pop()`: the last element removed and given (undefined if empty).
+-- `pop()`: the last element removed and given (undefined if empty). (Wave 49) Refused on a
+-- frozen array (its length is not writable), and on a sealed one that has an element to delete.
 abbrev pub array_pop : {H : Type 0} → St H → ℕ → St H × Done
-array_pop st c = ((pop_elem st c).1, DNormal (pop_elem st c).0)
+array_pop st c =
+    cond (leb 3 (lock_level st c)) (type_error st A_M_READ_ONLY)
+    (cond (leb 2 (lock_level st c) && ltb 0 (count st c)) (type_error st A_M_NO_DELETE)
+        ((pop_elem st c).1, DNormal (pop_elem st c).0))
 
 -- The values from `from` to `to` (none if to ≤ from).
 abbrev pub cut_vals : List Value → ℕ → ℕ → List Value
@@ -352,17 +365,26 @@ array_method d st c k args =
 
 -- ---- Methods
 
+-- (Wave 49) `String(sym)`, `sym.toString()`: `Symbol(description)`.
+abbrev pub sym_string : {H : Type 0} → St H → Value → St H × Done
+sym_string st (VStr s) = string st (sym_text (str_at st s))
+sym_string st v = (st, DNormal v)
+
+-- `String(v)` (wave 49): a symbol's `Symbol(description)`; UNSPECIFIED when v converts through
+-- script methods (`user_prim`).
 abbrev pub method_on : {H : Type 0} → ℕ → St H → Value → ℕ → List Value → Sem H Done
 method_on d st (VStr s) k args = string_method d st (str_at st s) k args
 method_on d st (VRef c) k args = array_method d st c k args
--- UNSPECIFIED: `toFixed` (tested against node).
-method_on _ st (VNum _) k _ = cond (eqb k A_TOFIXED) None (Some (type_error st A_M_NOT_FUNCTION))
+-- UNSPECIFIED: `toFixed`, (wave 49) `toPrecision`, `toExponential`, `toLocaleString` (tested
+-- against node).
+method_on _ st (VNum _) k _ = cond (eqb k A_TOFIXED || eqb k A_TOPRECISION || eqb k A_TOEXPONENTIAL || eqb k A_TOLOCALESTRING) None (Some (type_error st A_M_NOT_FUNCTION))
 method_on _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
 -- Method k (one `is_method` recognizes) called on `this`.
 abbrev pub method : {H : Type 0} → ℕ → St H → Value → ℕ → List Value → Sem H Done
 method d st this k args =
-    cond (eqb k A_TOSTRING) (Some (text_string (text d st this))) (method_on d st this k args)
+    cond (eqb k A_TOSTRING) (Some (cond (is_symbol st this) (sym_string st this) (text_string (text d st this))))
+        (method_on d st this k args)
 
 -- ---- Functions
 
@@ -375,16 +397,39 @@ thrown_as_value r = r
 abbrev pub error_with : {H : Type 0} → St H → ℕ → ℕ → St H × Done
 error_with st name msg = thrown_as_value (throw_error st name msg)
 
+abbrev pub make_error_msg : {H : Type 0} → ℕ → St H → ℕ → List Value → St H × Done
+make_error_msg _ st name [] = error_with st name A_EMPTY
+make_error_msg _ st name (VUndef ∷ _) = error_with st name A_EMPTY
+make_error_msg _ st name (VStr s ∷ _) = error_with st name s
+make_error_msg d st name (v ∷ _) = key_text_then (to_text d st v) (λ st1 t. alloc_then (new_str st1 t) (λ st2 s. error_with st2 name s))
+
+abbrev pub value_found : Option Value → Bool
+value_found (Some _) = true
+value_found None = false
+
+-- (Wave 49) `new Error(m, { cause })`: the options' `cause` (own or inherited) becomes the
+-- error's own `cause` (not enumerable).
+abbrev pub cause_on : {H : Type 0} → St H × Done → Value → St H × Done
+cause_on (st, DNormal (VRef c)) (VRef o) =
+    cond (eqb (kind st o) K_OBJ && value_found (obj_lookup st o (str_at st A_CAUSE)))
+        (ok_then (def_prop st c (attr_prop A_CAUSE (or_undef (obj_lookup st o (str_at st A_CAUSE))) true false true))
+            (λ st1. (st1, DNormal (VRef c))))
+        (st, DNormal (VRef c))
+cause_on r _ = r
+
 abbrev pub make_error : {H : Type 0} → ℕ → St H → ℕ → List Value → St H × Done
-make_error _ st name [] = error_with st name A_EMPTY
-make_error _ st name (VUndef ∷ _) = error_with st name A_EMPTY
-make_error _ st name (VStr s ∷ _) = error_with st name s
-make_error d st name (v ∷ _) = key_text_then (to_text d st v) (λ st1 t. alloc_then (new_str st1 t) (λ st2 s. error_with st2 name s))
+make_error d st name args = cause_on (make_error_msg d st name args) (arg1 args)
 
 -- `String(v)` and `Number(v)` (no argument: "" and 0).
 abbrev pub native_string : {H : Type 0} → ℕ → St H → List Value → St H × Done
 native_string _ st [] = (st, DNormal (VStr A_EMPTY))
 native_string d st (v ∷ _) = text_string (text d st v)
+
+abbrev pub string_plain : {H : Type 0} → ℕ → St H → List Value → St H × Done
+string_plain d st args = cond (is_symbol st (arg_at args)) (sym_string st (arg_at args)) (native_string d st args)
+
+abbrev pub native_string_call : {H : Type 0} → ℕ → St H → List Value → Sem H Done
+native_string_call d st args = cond (user_prim st (arg_at args)) None (Some (string_plain d st args))
 
 abbrev pub native_number : {H : Type 0} → ℕ → St H → List Value → Sem H Done
 native_number _ st [] = Some (st, DNormal (VNum 0))
@@ -574,22 +619,23 @@ set_proto_of st (VRef c) p =
 set_proto_of st _ _ = type_error st A_M_UNSUPPORTED
 
 -- The first n own keys of object c, as string values.
--- (Wave 43) A key as `Object.keys` lists it: none for a symbol.
-abbrev pub shown_key : {H : Type 0} → St H → ℕ → List Value
-shown_key st k = cond (is_hidden (str_at st k)) [] [ VStr k ]
+-- (Wave 43) A key as `Object.keys` lists it: none for a symbol; (wave 49) none for a property
+-- that is not enumerable.
+abbrev pub shown_key : {H : Type 0} → St H → Entry → List Value
+shown_key st p = cond (is_hidden (str_at st p.key) || not p.enumerable) [] [ VStr p.key ]
 
 abbrev pub key_values : {H : Type 0} → St H → ℕ → ℕ → List Value
 key_values _ _ zero = []
-key_values st c (suc i) = key_values st c i ++ shown_key st (prop_at st c i).key
+key_values st c (suc i) = key_values st c i ++ shown_key st (prop_at st c i)
 
--- `Object.keys(v)`: for an object (a plain object or an instance), a new array of its own keys
--- in the order they were added (`delete` removes one); a TypeError for null and undefined; an
--- empty array for numbers, booleans, functions and built-ins (a departure: node lists a
--- function's own properties). UNSPECIFIED for arrays and strings: their indices, each a new
--- string of decimal digits (tested against node).
+-- `Object.keys(v)`: for an object (a plain object or an instance) and (wave 49) a function, a
+-- new array of its own enumerable string keys in the order they were added (`delete` removes
+-- one); a TypeError for null and undefined; an empty array for numbers, booleans, bound
+-- functions and built-ins. UNSPECIFIED for arrays and strings: their indices, each a new string
+-- of decimal digits (tested against node).
 abbrev pub object_keys : {H : Type 0} → St H → Value → Sem H Done
 object_keys st (VRef c) =
-    cond (eqb (kind st c) K_OBJ) (Some (new_array st (key_values st c (count st c))))
+    cond (eqb (kind st c) K_OBJ || eqb (kind st c) K_FUN) (Some (new_array st (key_values st c (count st c))))
         (cond (eqb (kind st c) K_ARR) None (Some (new_array st [])))
 object_keys _ (VStr _) = None
 object_keys st VUndef = Some (type_error st A_M_NULL_PROP)
@@ -659,6 +705,24 @@ track st args = ok_then (charge 1 st) (λ st1. (record st1 { rejected = st1.reje
 abbrev pub untrack : {H : Type 0} → St H → List Value → St H × Done
 untrack st args = (record st { rejected = drop_promise (arg_at args) st.rejected }, DNormal VUndef)
 
+-- ---- (Wave 49) `@defm(o, k, v)`: what the parser makes of a class's members (methods,
+-- accessors, statics, and a derived class's `constructor`). Property k (its ToPropertyKey: a
+-- string itself, any other key its text as a new string) of object or function o is defined as
+-- v: writable, not enumerable, configurable (ECMAScript's DefineMethodProperty with enumerable
+-- false), replacing a property with that key. The result is undefined; a TypeError if o is no
+-- object or function.
+abbrev pub def_at : {H : Type 0} → St H → ℕ → ℕ → Value → St H × Done
+def_at st c s v = ok_then (def_prop st c (attr_prop s v true false true)) (λ st1. (st1, DNormal VUndef))
+
+abbrev pub def_key : {H : Type 0} → ℕ → St H → ℕ → Value → Value → St H × Done
+def_key _ st c (VStr s) v = def_at st c s v
+def_key d st c key v = key_text_then (to_text d st key) (λ st1 k. alloc_then (new_str st1 k) (λ st2 s. def_at st2 c s v))
+
+abbrev pub def_method : {H : Type 0} → ℕ → St H → Value → Value → Value → St H × Done
+def_method d st (VRef c) key v =
+    cond (eqb (kind st c) K_OBJ || eqb (kind st c) K_FUN) (def_key d st c key v) (type_error st A_M_UNSUPPORTED)
+def_method _ st _ _ _ = type_error st A_M_UNSUPPORTED
+
 abbrev pub native_fn : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
 native_fn d st k args =
     -- UNSPECIFIED: `RegExp` and regular expression literals (`src/rx.rt`), the hidden functions of
@@ -667,12 +731,19 @@ native_fn d st k args =
     -- `isFrozen`/`getOwnPropertyNames`, `JSON.parse`, the accessor maker (`get`/`set`), `Number.isSafeInteger`,
     -- `String.fromCharCode`): `N_FIRST_LIB` to `N_LAST_LIB`.
     cond (leb N_FIRST_LIB k && leb k N_LAST_LIB) None
-    (cond (eqb k N_STRING) (Some (native_string d st args))
-    (cond (eqb k N_NUMBER) (native_number d st args)
+    -- (Wave 49) UNSPECIFIED: the library functions added in wave 49 (`Object.defineProperty`,
+    -- `getOwnPropertyDescriptor`, `seal`, `preventExtensions`, …): `N_FIRST_LIB2` to `N_LAST_LIB2`.
+    (cond (leb N_FIRST_LIB2 k && leb k N_LAST_LIB2) None
+    (cond (eqb k N_DEFM) (Some (def_method d st (arg_at args) (arg1 args) (arg_at (drop 2 args))))
+    (cond (eqb k N_STRING) (native_string_call d st args)
+    (cond (eqb k N_NUMBER) (cond (user_prim st (arg_at args)) None (native_number d st args))
     (cond (eqb k N_PARSEINT) (parse_int d st args)
     (cond (eqb k N_ERROR) (Some (make_error d st A_ERROR args))
     (cond (eqb k N_TYPEERROR) (Some (make_error d st A_TYPEERROR args))
     (cond (eqb k N_RANGEERROR) (Some (make_error d st A_RANGEERROR args))
+    (cond (eqb k N_REFERENCEERROR) (Some (make_error d st A_REFERENCEERROR args))
+    (cond (eqb k N_SYNTAXERROR) (Some (make_error d st A_SYNTAXERROR args))
+    (cond (eqb k N_CAPTURESTACK) (Some (st, DNormal VUndef))
     (cond (is_math1 k) (math_round d st k args)
     (cond (eqb k N_MIN || eqb k N_MAX) (math_extremum d st k args)
     -- UNSPECIFIED: JSON.stringify.
@@ -690,4 +761,4 @@ native_fn d st k args =
     (cond (eqb k N_TRACK) (Some (track st args))
     (cond (eqb k N_UNTRACK) (Some (untrack st args))
     (cond (eqb k N_QCUT) (Some (queue_cut st args))
-        (Some (type_error st A_M_NOT_FUNCTION))))))))))))))))))))))
+        (Some (type_error st A_M_NOT_FUNCTION)))))))))))))))))))))))))))

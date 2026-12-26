@@ -1,5 +1,6 @@
+"use strict";
 const o = { _v: 2, get v() { return this._v * 10; }, set v(x) { this._v = x; }, get only() { return "ro"; } };
-console.log(o.v); o.v = 5; console.log(o.v, o._v); o.only = 9; console.log(o.only);
+console.log(o.v); o.v = 5; console.log(o.v, o._v); try { o.only = 9; } catch (e) { console.log(e instanceof TypeError); } console.log(o.only);
 class Rect {
   constructor(w, h) { this.w = w; this.h = h; }
   get area() { return this.w * this.h; }

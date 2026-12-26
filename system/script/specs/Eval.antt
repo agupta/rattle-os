@@ -29,8 +29,8 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, 
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN, A_TOFIXED,
     M_RE, A_MATCH, A_MATCHALL, A_REPLACE, A_REPLACEALL, A_SEARCH, N_ACCESSOR,
     A_REPEAT, A_PADSTART, A_PADEND, A_LASTINDEXOF, A_TRIMSTART, A_TRIMEND, A_TRIMLEFT, A_TRIMRIGHT, A_AT,
-    A_CODEPOINTAT, A_LOCALECOMPARE, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT,
-    A_FLATMAP, A_ENTRIES, A_KEYS, A_VALUES
+    A_CODEPOINTAT, A_LOCALECOMPARE, A_FINDLAST, A_FINDLASTINDEX, A_TOSORTED, A_TOREVERSED, A_WITH, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT,
+    A_FLATMAP, A_ENTRIES, A_KEYS, A_VALUES, A_M_SYMBOL
 from Rattle.script.specs.Heap use tick, alloc, add_bind, set_bind, bind_at, bind_in, lookup, set_prop, new_str,
     cell_at, parent, kind, count, str_at, prop_in, fun_at, bound_at, elem_at, bytes_eq, proto
 from Rattle.script.specs.Numbers use truthy, type_of, num_of, num_one, bit_not, strict_eq, is_hidden
@@ -39,7 +39,8 @@ from Rattle.script.specs.Builtins use found_value, method, native_fn, make_error
     new_array
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, ok_then, throw_error, type_error, range_error, string, put_text,
     to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value, instance_of,
-    get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some, obj_lookup
+    get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some, obj_lookup,
+    binop_hooked, user_prim, is_symbol, is_err_native, is_error
 
 -- ---- The program
 
@@ -134,7 +135,8 @@ read_var st env name = read_found st (lookup st env name)
 
 -- ---- Expressions
 
--- A template literal: its pieces and the texts of its expressions, left to right, joined.
+-- A template literal: its pieces and the texts of its expressions, left to right, joined. (Wave
+-- 49) A symbol is a TypeError; an object that converts through script methods UNSPECIFIED.
 abbrev pub text_go : {H : Type 0} → St H × List ℕ × ℕ → (St H → List ℕ → Sem H Done) → Sem H Done
 text_go (st, out, zero) k = k st out
 text_go (st, _, suc h) _ = Some (st, DHalt (suc h))
@@ -142,7 +144,9 @@ text_go (st, _, suc h) _ = Some (st, DHalt (suc h))
 abbrev pub template_go : {H : Type 0} → Lv H → St H → ℕ → List ℕ → List ℕ → Sem H Done
 template_go _ st _ out [] = Some (string st out)
 template_go L st env out (x ∷ xs) =
-    then (L.expr st env x) (λ st1 v. text_go (put_text L.d st1 out v) (λ st2 out2. template_go L st2 env out2 xs))
+    then (L.expr st env x) (λ st1 v.
+    cond (is_symbol st1 v) (Some (type_error st1 A_M_SYMBOL))
+        (cond (user_prim st1 v) None (text_go (put_text L.d st1 out v) (λ st2 out2. template_go L st2 env out2 xs))))
 
 abbrev pub template : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
 template L st env s n = template_go L st env [] (items L.prog s n)
@@ -219,7 +223,8 @@ unbound_in st env (Node.Ident a) = elim (lookup st env a) [ None ↦ true | Some
 unbound_in _ _ _ = false
 
 -- `typeof`, `!`, `-`, `~`, `+` of a value: `-x` is Number::unaryMinus (the sign flipped, so
--- -0 for 0), `~x` Number::bitwiseNOT, `+x` ToNumber.
+-- -0 for 0), `~x` Number::bitwiseNOT, `+x` ToNumber (wave 49: UNSPECIFIED when x converts
+-- through script methods, `user_prim`).
 abbrev pub num_unary : ℕ → Value → Value
 num_unary op n = cond (eqb op P_SUB) (VNum (neg (num_of n))) (cond (eqb op P_TILDE) (VNum (bit_not (num_of n))) n)
 
@@ -227,7 +232,8 @@ abbrev pub unary_value : {H : Type 0} → ℕ → St H → ℕ → Value → Sem
 unary_value d st op v =
     cond (eqb op (KW_TYPEOF + 100)) (Some (st, DNormal (VStr (type_of st v))))
     (cond (eqb op P_NOT) (Some (st, DNormal (VBool (not (truthy st v)))))
-        (then (to_number d st v) (λ st1 n. Some (st1, DNormal (num_unary op n)))))
+        (cond (user_prim st v) None
+            (then (to_number d st v) (λ st1 n. Some (st1, DNormal (num_unary op n))))))
 
 abbrev pub unary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → Sem H Done
 unary L st env op x =
@@ -242,7 +248,7 @@ place_of _ st env (Node.Ident a) = elim (lookup st env a) [
   | None ↦ stop_pair (reference_error st A_M_NOT_DEFINED) ]
 place_of L st env (Node.Member o k) = then_r (L.expr st env o) (λ st1 v. Some (st1, Ok (PKey v (VStr k))))
 place_of L st env (Node.Index o i) =
-    then_r (L.expr st env o) (λ st1 ov. then_r (L.expr st1 env i) (λ st2 iv. Some (st2, Ok (PKey ov iv))))
+    then_r (L.expr st env o) (λ st1 ov. then_r (L.expr st1 env i) (λ st2 iv. cond (user_prim st2 iv) None (Some (st2, Ok (PKey ov iv)))))
 place_of _ st _ _ = stop_pair (type_error st A_M_UNSUPPORTED)
 
 abbrev pub place : {H : Type 0} → Lv H → St H → ℕ → ℕ → Sem H (Result Place Done)
@@ -321,6 +327,32 @@ abbrev pub put_at : {H : Type 0} → Answer H → ℕ → St H → Place → Val
 put_at ans d st (PVar c i) v = put_place d st (PVar c i) v
 put_at ans d st (PKey o k) v = key_put ans d st o k v
 
+-- An accessor: what a property defined with `get`/`set` (in an object literal or a class) holds,
+-- an object whose prototype is the hidden `VNative N_ACCESSOR` (`src/library.rt`).
+abbrev pub accessor_proto : Value → Bool
+accessor_proto (VNative n) = eqb n N_ACCESSOR
+accessor_proto _ = false
+
+abbrev pub is_accessor : {H : Type 0} → St H → Value → Bool
+is_accessor st (VRef c) = accessor_proto (proto st c)
+is_accessor _ _ = false
+
+-- A member read: UNSPECIFIED when it gives an accessor (its getter is called). (Wave 49) So is
+-- `++`/`--` (`update`) and a compound assignment (`assign`) whose place holds an accessor: the
+-- getter gives the old value and the setter takes the new one.
+abbrev pub got : {H : Type 0} → St H × Done → Sem H Done
+got (st, DNormal v) = cond (is_accessor st v) None (Some (st, DNormal v))
+got r = Some r
+
+-- `o[k]` for the values o and k (wave 49): UNSPECIFIED when k converts through script methods
+-- (ToPropertyKey calls them), else the read (`got`).
+abbrev pub index_get : {H : Type 0} → Answer H → ℕ → St H → Value → Value → Sem H Done
+index_get ans d st o k = cond (user_prim st k) None (got (key_get ans d st o k))
+
+abbrev pub found_accessor : {H : Type 0} → St H → Option Value → Bool
+found_accessor st (Some v) = is_accessor st v
+found_accessor _ None = false
+
 abbrev pub bump : {H : Type 0} → Answer H → ℕ → St H → Place → ℕ → Bool → Value → St H × Done
 bump ans d st pl op pre n =
     normal_then (arith st (step_op op) n (VNum num_one)) (λ st1 new.
@@ -329,16 +361,17 @@ bump ans d st pl op pre n =
 abbrev pub update : {H : Type 0} → Lv H → St H → ℕ → ℕ → Bool → ℕ → Sem H Done
 update L st env op pre t =
     with_ok (place L st env t) (λ st1 pl.
-    then (Some (get_at L.ans L.d st1 pl)) (λ st2 old.
-    then (to_number L.d st2 old) (λ st3 n. Some (bump L.ans L.d st3 pl op pre n))))
+    then (got (get_at L.ans L.d st1 pl)) (λ st2 old.
+    cond (user_prim st2 old) None (then (to_number L.d st2 old) (λ st3 n. Some (bump L.ans L.d st3 pl op pre n)))))
 
--- A binary operator: both operands left to right, then `in` or the operator (specs/Ops.antt).
+-- A binary operator: both operands left to right, then `in` or the operator (specs/Ops.antt;
+-- wave 49: UNSPECIFIED when an operand converts through script methods, `binop_hooked`).
 abbrev pub binary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 binary L st env op a b =
     then (L.expr st env a) (λ st1 va.
     then (L.expr st1 env b) (λ st2 vb.
     cond (eqb op OP_IN) (Some (has_key L.d st2 va vb))
-        (cond (eqb op OP_INSTANCEOF) (Some (instance_of st2 va vb)) (binop L.d st2 op va vb))))
+        (cond (eqb op OP_INSTANCEOF) (Some (instance_of st2 va vb)) (binop_hooked L.d st2 op va vb))))
 
 -- `&&`, `||`, `??`: the right operand only if the left one does not decide.
 abbrev pub nullish_value : Value → Bool
@@ -358,26 +391,9 @@ op_of op = cond (eqb op P_ADD_ASSIGN) P_ADD (cond (eqb op P_SUB_ASSIGN) P_SUB (c
     (cond (eqb op P_DIV_ASSIGN) P_DIV P_MOD)))
 
 -- `t = x`: the place first, then the value, then the write. `t op= x`: the place, its old value,
--- the value of x, the operator, the write.
--- An accessor: what a property defined with `get`/`set` (in an object literal or a class) holds,
--- an object whose prototype is the hidden `VNative N_ACCESSOR` (`src/library.rt`).
-abbrev pub accessor_proto : Value → Bool
-accessor_proto (VNative n) = eqb n N_ACCESSOR
-accessor_proto _ = false
-
-abbrev pub is_accessor : {H : Type 0} → St H → Value → Bool
-is_accessor st (VRef c) = accessor_proto (proto st c)
-is_accessor _ _ = false
-
--- A member read: UNSPECIFIED when it gives an accessor (its getter is called).
-abbrev pub got : {H : Type 0} → St H × Done → Sem H Done
-got (st, DNormal v) = cond (is_accessor st v) None (Some (st, DNormal v))
-got r = Some r
-
-abbrev pub found_accessor : {H : Type 0} → St H → Option Value → Bool
-found_accessor st (Some v) = is_accessor st v
-found_accessor _ None = false
-
+-- the value of x, the operator, the write. (Wave 49) As for `++`/`--` (`update`), an old value
+-- that is an accessor makes `t op= x` UNSPECIFIED (`got`: its getter, then its setter, are
+-- called).
 -- Whether writing place pl meets an accessor (own or inherited): then `=` is UNSPECIFIED (its
 -- setter is called).
 abbrev pub setter_at : {H : Type 0} → St H → Place → Bool
@@ -389,9 +405,9 @@ assign L st env op t x =
     with_ok (place L st env t) (λ st1 pl.
     cond (eqb op P_ASSIGN)
         (then (L.expr st1 env x) (λ st2 v. cond (setter_at st2 pl) None (Some (put_at L.ans L.d st2 pl v))))
-        (then (Some (get_at L.ans L.d st1 pl)) (λ st2 old.
+        (then (got (get_at L.ans L.d st1 pl)) (λ st2 old.
          then (L.expr st2 env x) (λ st3 v.
-         then (binop L.d st3 (op_of op) old v) (λ st4 r. Some (put_at L.ans L.d st4 pl r))))))
+         then (binop_hooked L.d st3 (op_of op) old v) (λ st4 r. Some (put_at L.ans L.d st4 pl r))))))
 
 -- An error object `{ name, message }` (not thrown), the message the text of the first argument
 -- (empty if it is missing or undefined).
@@ -917,6 +933,7 @@ abbrev pub lib_array : ℕ → Bool
 lib_array a = eqb a A_SORT || eqb a A_REVERSE || eqb a A_SPLICE || eqb a A_SHIFT || eqb a A_UNSHIFT
     || eqb a A_FILL || eqb a A_FLAT || eqb a A_FLATMAP || eqb a A_LASTINDEXOF || eqb a A_AT
     || eqb a A_ENTRIES || eqb a A_KEYS || eqb a A_VALUES
+    || eqb a A_FINDLAST || eqb a A_FINDLASTINDEX || eqb a A_TOSORTED || eqb a A_TOREVERSED || eqb a A_WITH
 
 abbrev pub array_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
 array_call L st (VRef c) a args =
@@ -1014,8 +1031,9 @@ native_method L st k this args =
 
 -- Calling a value with `this` and arguments: a closure, a bound function (its target, through
 -- `L.fn`, with its `this` and its arguments before the call's), a method value, a built-in
--- (`specs/Builtins.antt`, which ignore `this`), the host's function, or a TypeError for anything
--- else.
+-- (`specs/Builtins.antt`, which ignore `this`; wave 49: UNSPECIFIED for an error constructor
+-- called with an error as `this`, which `super(m)` in a class extending it does), the host's
+-- function, or a TypeError for anything else.
 abbrev pub invoke_fun : {H : Type 0} → Lv H → St H → Value → List Value → ℕ × ℕ → Sem H Done
 invoke_fun L st this args (f, fenv) = call_fun L st f fenv this args
 
@@ -1026,7 +1044,8 @@ abbrev pub invoke_this : {H : Type 0} → Lv H → St H → Value → Value → 
 invoke_this L st (VRef c) this args =
     cond (eqb (kind st c) K_FUN) (invoke_fun L st this args (fun_at st c))
         (cond (eqb (kind st c) K_BOUND) (invoke_bound L st args (bound_at st c)) (Some (type_error st A_M_NOT_FUNCTION)))
-invoke_this L st (VNative k) this args = cond (leb M_STR k) (native_method L st k this args) (native_fn L.d st k args)
+invoke_this L st (VNative k) this args = cond (leb M_STR k) (native_method L st k this args)
+    (cond (is_err_native k && is_error st this) None (native_fn L.d st k args))
 invoke_this L st (VHost k) _ args = Some (host_call L.ans st k args)
 invoke_this _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
@@ -1272,7 +1291,7 @@ expr_node L st env _ (Node.Opt o r) =
     then (L.expr st env o) (λ st1 v. cond (nullish_value v) (Some (st1, DNormal VUndef)) (opt_rest L st1 env v r))
 expr_node L st env _ (Node.Member o k) = then (L.expr st env o) (λ st1 ov. got (key_get L.ans L.d st1 ov (VStr k)))
 expr_node L st env _ (Node.Index o i) =
-    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. got (key_get L.ans L.d st2 ov iv)))
+    then (L.expr st env o) (λ st1 ov. then (L.expr st1 env i) (λ st2 iv. index_get L.ans L.d st2 ov iv))
 expr_node L st env _ (Node.Call c s n) = call L st env c s n
 expr_node L st env _ (Node.New c s n) = new_expr L st env c s n
 expr_node _ st _ _ _ = Some (st, DNormal VUndef)
