@@ -1,15 +1,17 @@
 # css: style sheets
 
-A pure crate for CSS: it reads a style sheet's bytes into rules (`parse`, total), reads a style
-attribute (`parse_declarations`), matches selectors against an element and its ancestors
-(`matches`, `specificity`), runs the cascade for the properties a page here can show
-(`computed`), and prints a sheet as text that reads back to the same sheet (`print`). It depends
-only on `std`. No I/O. The crate is `#![total]`: every function ends on every input and cannot
-panic; every index is proved in bounds. No `unsafe`, axioms or unproved items.
+A pure crate for CSS: it reads a style sheet's bytes into rules (`parse`, `parse_w`, total), lists
+its `@import` addresses (`imports`), reads a style attribute (`parse_declarations`), matches
+selectors against an element, its ancestors and (wave 37) its siblings (`matches`, `matches_k`,
+`specificity`), runs the cascade for the properties a page here can show (`computed`,
+`computed_ua`, `computed_k`), gives a pseudo-element's generated text (`content_k`), and prints a
+sheet as text that reads back to the same sheet (`print`). It depends only on `std`. No I/O. The
+crate is `#![total]`: every function ends on every input and cannot panic; every index is proved
+in bounds. No `unsafe`, axioms or unproved items.
 
 `tools/rbuild build //css/...` proves everything.
-`tools/rbuild test //css:all` runs 22 tests: 12 written by hand (`src/tests.rt`) and 10 generated
-from the Python model (`src/model_tests.rt`, about 590 assertions).
+`tools/rbuild test //css:all` runs the hand-written tests (`src/tests.rt`) and the tests
+generated from the Python model (`src/model_tests.rt`, about 1200 assertions).
 
 No reference CSS engine is installed on this machine, and none was used. The cross-check is
 `model/css_model.py`, a Python model written from `specs/`, function by function; it is as good
@@ -18,37 +20,47 @@ as the reading of the specs it was written from, and shares their choices.
 ## API
 
 ```rattle
-pub fn parse(bytes: &[u8]) -> Sheet                     // total; never panics
+pub fn parse(bytes: &[u8]) -> Sheet                     // total; = parse_w(bytes, COLUMN_PX)
+pub fn parse_w(bytes: &[u8], width: u32) -> Sheet       // (wave 37) @media against a column `width` CSS px wide
+pub const COLUMN_PX: u32 = 1008;                        // 126 cells of 8 px: the browser's text column
+pub fn imports(bytes: &[u8]) -> Vec<Vec<u8>>            // (wave 37) @import addresses, in order; not fetched
 pub fn parse_declarations(bytes: &[u8]) -> Vec<Decl>    // a style attribute's declarations
 pub fn matches(sel: &Selector, path: &[El]) -> bool     // path[0] is the element, then its parent, ...
+pub fn matches_k(sel: &Selector, path: &[El], kin: &[Kin]) -> bool   // (wave 37) with siblings
+pub fn matches_e(sel: &Selector, path: &[El], kin: &[Kin], e: u8) -> bool  // ::before (1), ::after (2)
 pub fn specificity(sel: &Selector) -> u32               // a * 2^20 + b * 2^10 + c, each count at most 1023
 pub fn computed(sheets: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
 pub fn computed_o(ua: &[Sheet], au: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
-                                                        // (wave 27) two origins: user agent, page
 pub fn computed_ua(sheets: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
-                                                        // computed_o (sheets[..1]) (sheets[1..])
+pub fn computed_k(sheets: &[Sheet], path: &[El], kin: &[Kin], inline: &[Decl], parent: &Style) -> Style
+pub fn content_k(sheets: &[Sheet], path: &[El], kin: &[Kin], e: u8) -> Option<Vec<u8>>
 pub fn initial() -> Style                               // the root's parent: every initial value
 pub fn print(sheet: &Sheet) -> Vec<u8>
 
 pub struct El { pub tag, pub id: Vec<u8>, pub classes: Vec<Vec<u8>>, pub attrs: Vec<Attr>, pub index: usize }
 pub struct Attr { pub name, pub value: Vec<u8> }
+pub struct Kin { pub before: Vec<El>, pub count: usize } // siblings before (nearest first), parent's child count
 pub struct Sheet { pub rules: Vec<Rule> }
-pub struct Rule { pub selectors: Vec<Selector>, pub decls: Vec<Decl> }
-pub struct Selector { pub parts: Vec<Part> }           // compounds, left to right
-pub struct Part { pub comb: u8, pub simples: Vec<Simple> }  // comb: 0 first, 1 descendant, 2 child
+pub struct Rule { pub selectors: Vec<Selector>, pub decls: Vec<Decl>, pub texts: Vec<Vec<u8>> }
+pub struct Selector { pub parts: Vec<Part>, pub elt: u8 }  // elt: 0 the element, 1 ::before, 2 ::after
+pub struct Part { pub comb: u8, pub simples: Vec<Simple>, pub nots: Vec<Vec<Vec<Simple>>> }
+                    // comb: 0 first, 1 descendant, 2 child, 3 next sibling (+), 4 later sibling (~)
 pub enum Simple { Tag(n), Universal, Class(n), Id(n), HasAttr(n), AttrIs(n, v), AttrIncludes(n, v),
-                  Link, FirstChild, Never }
+                  AttrPrefix(n, v), AttrSuffix(n, v), AttrSub(n, v), AttrDash(n, v), Link, FirstChild,
+                  LastChild, OnlyChild, Root, Checked, Disabled, Nth(a_neg, a, b_neg, b), Never }
 pub struct Decl { pub prop: u8, pub kind: u8, pub value: u32, pub important: bool }
 pub struct Style { pub color, background, weight, italic, decoration, lines, align, display,
-                   white_space, margin_left, padding_left, size: u32 }
-pub const P_COLOR .. P_SIZE: u8                         // 0 ..= 10, the properties of Decl
+                   white_space, margin_left, padding_left, size, transform, visibility, list_style,
+                   margin_top, margin_bottom: u32 }
 pub const MAX_RULES: usize = 10000; pub const MAX_DECLS: usize = 100;
 ```
 
 `El`: tag and attribute names in lower case (html's tokenizer gives them so); `index` is the
 element's position among its parent's element children, 0 for the first. Class, id and attribute
 values are compared exactly (as in a no-quirks document). The caller computes styles from the
-root down: `computed(sheets, &path[k..], inline_k, &parent_style)` with `initial()` for the root.
+root down: `computed_ua(sheets, &path[k..], inline_k, &parent_style)` with `initial()` (html: with
+colour 1) for the root. `matches`/`computed`/`computed_ua` are the `_k` forms with no kin: then
+`+`, `~`, `:last-child` and `:only-child` never match (html passes no kin yet; see "Later").
 
 ### The declarations and the style
 
@@ -61,27 +73,57 @@ root down: `computed(sheets, &path[k..], inline_k, &parent_style)` with `initial
 | 4 | text-decoration (line) | bits: 1 underline, 2 overline, 4 line-through | no | 0 |
 | 5 | text-align | 0 left/start, 1 right/end, 2 center, 3 justify | yes | 0 |
 | 6 | display | 0 inline, 1 block, 2 list-item, 3 none | no | 0 |
-| 7 | white-space | 0 normal (nowrap, pre-line), 1 pre (pre-wrap, break-spaces) | yes | 0 |
+| 7 | white-space | 0 normal, 1 pre, 2 nowrap, 3 pre-wrap (break-spaces), 4 pre-line (wave 37) | yes | 0 |
 | 8 | margin-left | pixels, 0 to 9999 | no | 0 |
 | 9 | padding-left | pixels, 0 to 9999 | no | 0 |
 | 10 | font-size | size class 0 xx-small .. 3 medium .. 7 xxx-large; 8 smaller, 9 larger | yes | 3 |
+| 15 | text-transform (wave 37) | 0 none, 1 uppercase, 2 lowercase, 3 capitalize | yes | 0 |
+| 16 | visibility | 0 visible, 1 hidden (collapse) | yes | 0 |
+| 17 | list-style-type (and `list-style`) | 0 disc (circle, square), 1 numbered (decimal, roman, alpha, ...), 2 none | yes | 0 |
+| 18 | margin-top (and `margin`) | pixels, 0 to 9999 | no | 0 |
+| 19 | margin-bottom (and `margin`) | pixels, 0 to 9999 | no | 0 |
+| 20 | content (rule blocks only) | the index of its text in `Rule.texts` (strings, `none`/`normal` as no text) | - | - |
+
+Kind 3 (wave 37) is `currentcolor` (the element's own `color`; for `color` itself, the parent's).
 
 `kind` 1 is `inherit`, 2 `initial` (`unset` reads as one of them). `Style.lines` is the
 decoration lines in effect: the parent's `lines` with the element's own `decoration` added (CSS
 Text Decoration 3, 2: decorations propagate to descendants). `Style.decoration` is the element's
 own value.
 
-Values read (`specs/Value.antt`): colours `#rgb`, `#rrggbb`, `rgb(r, g, b)` and `rgb(r g b)` with
-integers (clamped to 255) or percentages, `transparent`, and 20 names (CSS2.1's 17 plus grey,
-magenta, cyan; not all 148: the others are dropped as invalid). Lengths: `px`, `em`/`rem` (as
-16px), `pt`, and unitless 0; a negative margin reads as 0, a negative padding is invalid.
-`font-size`: keywords; lengths to the nearest class (thresholds 9, 11, 14, 17, 21, 28, 40 px);
-`em` and `%` relative: at least 1.2em/120% is `larger`, at most 0.85em/85% `smaller`, else
-`inherit`. display: flex, grid, table, flow-root read as block; inline-block, inline-flex,
-inline-grid, inline-table, contents as inline; anything else is invalid. Shorthands: `background`
-(its one colour, else transparent; other words are not checked), `margin` and `padding` (the left
-of 1 to 4 lengths), `font` (style, weight, size; small-caps and `normal` skipped; the family must
-follow; system fonts are dropped).
+Values read (`specs/Value.antt`): colours `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` (wave 37),
+`rgb()`/`rgba()`/`hsl()`/`hsla()` with commas or spaces and an optional alpha (`/ a`, a number or
+a percentage), the 148 named colours of CSS Color 4 (`specs/Named.antt`, generated from
+`model/colours.py`), `transparent` and `currentcolor`. A colour with alpha below 1 is composited
+over doc's page background 0x101418 when it is read (`over`, `mixc`: `(c * a + p * (255 - a) +
+127) / 255` per channel, exact integers; `hsl` by the CSS Color 4 algorithm in integer
+arithmetic, `hsl_rgb`). Lengths: `px`, `em`/`rem` (as 16px), `pt`, and unitless 0; a negative
+margin reads as 0, a negative padding is invalid. `inherit`, `initial`, `unset` for every
+property; `!important`. `font-size`: keywords; lengths to the nearest class (thresholds 9, 11,
+14, 17, 21, 28, 40 px); `em` and `%` relative: at least 1.2em/120% is `larger`, at most
+0.85em/85% `smaller`, else `inherit`. display: flex, grid, table, flow-root read as block;
+inline-block, inline-flex, inline-grid, inline-table, contents as inline. Shorthands:
+`background`, `margin` (left, top, bottom), `padding` (left), `font`, `list-style`.
+
+Custom properties (wave 37, `specs/Sheet.antt` `sub`): a custom property (`--name: value`)
+declared in a rule whose prelude is `:root` or `html` is a global variable for the rest of the
+sheet; every declaration's `var(--name)` / `var(--name, fallback)` is replaced when the
+declaration is read, at most `var_depth` (8) levels deep; a cycle, an unbound name without
+fallback, or a var( never closed makes the declaration `unset`.
+
+Selectors (wave 37, `specs/Select.antt`, `specs/Match.antt`): type, `*`, class, id; `[a]`,
+`[a=v]`, `[a~=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`, `[a|=v]` (quoted or not); `:not(list)` of
+compound selectors; `:first-child`, `:last-child`, `:only-child`, `:nth-child(an+b)` (and `odd`,
+`even`); `:root`; `:link`; `:checked` (an `input` with `checked`, an `option` with `selected`);
+`:disabled` (the `disabled` attribute on a form control); descendant, `>`, `+`, `~`; selector
+lists; `::before`/`::after` (and `:before`/`:after`) last. `:hover`, `:focus`, `:visited`,
+`:active` and every other pseudo-class parse and never match.
+
+At-rules (wave 37): `@media` query lists (Media Queries 4): `screen`, `all`, `only`, `not`,
+`and`, conditions `min-width`, `max-width`, `width` (px, em, rem, pt) compared with the text
+column (`parse_w`'s width; `parse`: 1008 px), `prefers-color-scheme: dark` true (`light` false),
+`color` true; `print`, other types and other features false. `@import "x"` / `@import url(x)`
+before any rule: listed by `imports`. Any other at-rule is skipped with brace matching.
 
 ### What doc can show (for the wave that maps `Style` onto doc)
 
@@ -130,6 +172,30 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   are unchanged; the maximality theorems hold within each origin by `wins-rule`/`wins-inline`
   applied to each `wins` call (not restated as a combined theorem).
 
+- (Wave 37) `matches_k`: `≡ specs.matches_k`; `matches ≡ specs.matches`, and `specs.matches sel
+  path = matches_k sel path []` (**restated**: `matches` was a function of its own; now the kin
+  form with no kin, `sk`, `any_up`, `any_bef` read compounds right to left with siblings);
+  `specificity` adds `:not()`'s most specific argument (Selectors 4). `matches_e`, `content_k`:
+  `≡` their specs. `computed_k`, `computed_ua`, `computed_o`: `≡` their specs; `computed_ua
+  sheets = computed_k sheets [] ...` (**restated** through `computed_k`).
+- **Restated theorems (wave 37)**: `wins-inline` and `wins-rule` (proofs/Cascade.antt) are now
+  over `wins_k sheets path ks inline` with the kin `ks` and `rule_match_k ... path ks` (were:
+  `wins sheets path inline`, `rule_match ... path`), and cover properties `< 20` (were `< 11`);
+  `wins = wins_k [] ` so the old statements are the case `ks = []`. Their steps `offer-le`,
+  `offer-has`, `fold-has`, `rule-le`, `sheet-le` take `ks` too.
+- (Wave 37) `parse_w`: `result.rules ≡ specs.parse_w width bytes.now`; `parse ≡ specs.parse`
+  (**restated**: `specs.parse b = parse_w column_px b`; @media queries are now evaluated:
+  `media_ok w buf`, `mq_step`, `feat_ok`); `imports`: `≡ specs.imports`.
+- (Wave 37) Unknown at-rules are skipped and change nothing (`proofs/Skip.antt`): `skip-rule`:
+  from a reader state between rules (`Rest`: mode 0, nothing pending, no open block), the bytes
+  `@`, a prelude `p` (bytes none of `" ' \ / ( ) [ ] { } ;`, `all_pb`, not `@media`) and a block
+  `{ b` whose brackets match and close at its last byte (`body_ok [125] b`; no `" ' \ /`) leave
+  the state exactly as it was. `skip-sheet`: inserting such a rule anywhere the reader is
+  between rules gives the same `finish` state, so the same rules, declarations and imports.
+  Steps: `at-byte`, `pre-byte`, `brace-byte`, `body-byte`, `pre-run`, `body-run`, `norm-eq`.
+  Totality of `parse`, `parse_w`, `imports`: each is a fold of the total `step` (and `#![total]`
+  for the code). `sub` (var()) is total by recursion on its fuel (`sub-suc`, proofs/Vars.antt).
+
 ## Tested only
 
 - **The round trip `parse(print(s)) ≡ s` is tested, not proved.** The brief asked for it for
@@ -150,6 +216,11 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 - Origins (`src/tests.rt` `origins`): `* {…}` of the page beats `b#x.k {…}` of the user agent; an
   important user agent declaration beats an important page one; with nothing from the page the
   user agent's counts; `computed` on the same list lets the more specific rule win.
+- (Wave 37) Hand tests `wave37_selectors`, `wave37_properties`, `wave37_at_rules`, `wave37_vars`
+  and the colour tests; generated tests for selectors with kin (`kin_selectors_*`), media queries
+  at several widths (`media_widths`), import lists (`import_lists`), generated content
+  (`content_is` in `cascade_*`), var() in generated sheets. Skipped at-rules with strings,
+  comments or parentheses in their prelude (outside `skip-rule`'s hypotheses) are only tested.
 - Hand cases from the standards' examples (`src/tests.rt`): Selectors 4 section 17's
   specificity examples, child and descendant combinators, attribute selectors, `:link`,
   `:first-child`, unsupported pseudo-classes, the cascade's order (importance, style attribute,
@@ -169,9 +240,15 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 - An invalid selector in a list becomes `:never` and the rest of the list counts (the brief's
   choice; Selectors 4 would drop the whole rule for a syntax error outside forgiving lists).
   Escapes in selectors make the selector invalid.
-- @media: media features are not evaluated (a condition in parentheses holds); `not` queries
-  and media types other than `screen` and `all` do not apply. Other at-rules are skipped whole.
-- 20 named colours, not 148; no `rgba`, `hsl`, `currentcolor` or 4/8-digit hex.
+- @media: the width is the text column's, given to `parse_w` (`parse` uses 1008); no height,
+  orientation, resolution, hover or range syntax (`width >= 600px`); nested conditions in
+  parentheses (`((a) or (b))`, `not (a)` inside parentheses) do not hold.
+- @import: the media list after the address is not evaluated; escapes in the address are kept as
+  written; an @import after a rule is skipped (not listed).
+- Custom properties are global variables of `:root`/`html` rules, not inherited per element;
+  custom properties in style attributes are not read; var() in `content` is not replaced;
+  `!important` inside a custom property's value is substituted as text.
+- Sibling selectors need the caller's `Kin`: html passes none yet.
 - `bolder`/`lighter` are invalid. `em` font sizes are approximate (one class up or down).
 - text-decoration: style and colour words are accepted and ignored; `blink` is invalid.
 - Declarations past `MAX_DECLS` in one rule and rules past `MAX_RULES` are dropped.
@@ -181,8 +258,8 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 ## Layout
 
 `src/`: `bytes.rt` (byte helpers), `value.rt` (declaration values), `select.rt` (selector lists),
-`sheet.rt` (the reader), `matching.rt`, `cascade.rt`, `print.rt`, `tests.rt`, `model_tests.rt`
+`sheet.rt` (the reader, @media, @import, var()), `matching.rt`, `cascade.rt`, `print.rt`, `tests.rt`, `model_tests.rt`
 (generated). `specs/`: one module per source file, plus `Words.antt` (the keywords as bytes).
 `proofs/`: loop invariants (`Invariants.antt`), the lemmas the default tactic uses, and
-`Cascade.antt` (the maximum theorems). `model/`: `css_model.py` and `gen_tests.py`
+`Cascade.antt` (the maximum theorems), `Skip.antt` (skipped at-rules), `Vars.antt`. `model/`: `css_model.py` and `gen_tests.py`
 (`python3 model/gen_tests.py` rewrites `src/model_tests.rt`).

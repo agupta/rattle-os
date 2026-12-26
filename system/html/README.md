@@ -559,14 +559,72 @@ background, centred, right-aligned and indented paragraphs, a line-through, an u
 and a coloured link) is in the corpus too, and `tests/web.py` opens it in the browser and compares
 every pixel of the screen with the models (dump `u`).
 
+### More CSS properties (wave 37, `css2`)
+
+The style pass (`specs/Style.antt`, section "(Wave 37) More properties"; `src/style.rt`) writes
+more of css's computed style into the tokens the builder reads; the builder and doc are
+unchanged. For each token (`sy_out`):
+
+- Text goes through `sy_text` in the innermost open element's style: `text-transform`
+  (`sy_case`: uppercase, lowercase, capitalize: ASCII letters, capitalize at the token's start
+  or after white space), `visibility: hidden` (`sy_hid`: every non-space character becomes one
+  U+00A0, a blank cell, so the space is kept and nothing shows), `white-space` (`sy_wsm`:
+  `nowrap` joins the words of a token with U+00A0, `pre-wrap` turns each line feed into `<br>`
+  and keeps runs of spaces as U+00A0, `pre-line` turns each line feed into `<br>`; `pre` is
+  doc's code mark as before).
+- Start and end tags of the elements the built-in sheet makes blocks (`sy_rnable`: address ...
+  ul, li; not `form`, whose tags the forms reader needs) are renamed by their style
+  (`sy_rename`): `display: inline` gives `span` (no block), an `li` with `display: block` or
+  `list-style-type: none` gives `p` (no marker), `ul`/`menu`/`dir` with a numbered
+  `list-style-type` gives `ol`, `ol` with `disc`/`circle`/`square` gives `ul`. Any element the
+  builder makes no block of with `display: block` or `list-item` is put between `<p>` tags as
+  controls were in wave 31 (`sy_bctl`, `sy_vb1`, `sy_vbe`, `sy_vv1`).
+- Margins (`sy_mt`, `sy_mb`, `sy_space`): an element shown as a block with `margin-top` or
+  `margin-bottom` of L = (pixels + 8) / 16 lines (rounded down; doc's line is 16 pixels) has
+  L blank lines on that side when L >= 3, written as a paragraph of U+00A0 lines (that
+  paragraph's own line plus the Gap line doc puts after every block); L = 2 shows as the one
+  Gap line doc already puts between blocks, L <= 1 as nothing extra. Margins do not collapse.
+- Generated content (`sy_cb`, `sy_ca`): the text of css's `content_k` for `::before` right after
+  the start tag's style tags, for `::after` right before the end tag, through `sy_text`.
+- The built-in sheet (`sy_ua_text`) gains `display: block` for the block elements, `display:
+  list-item` for `li`, and `list-style-type` disc for `ul, menu, dir` and decimal for `ol`.
+
+Kept: `run-chain` and every clause of `to_document` word for word. The pass lemmas
+(`lemmas/Style.antt`: `out-fold`, `fold-pass`, `forms-pass`, `out-href`, `href-pass`, `out-src`,
+`src-pass`, `out-targets`, `targets-pass`) were rewritten for the new `sy_out`: the added tokens
+are `Plain` (text, and start/end tags without attributes whose names are not `a`, `img`, `form`
+or a control: `plain-fstep`, `plain-href`, `plain-src`, `plain-targets`; `plain-text`,
+`plain-space`, `plain-lines`, `plain-mt`, `plain-mb`, `plain-cb`, `plain-ca`), and the token
+itself keeps its fold, links, images and targets (`tok-fstep`, `tok-href`, `tok-src`,
+`tok-targets`, through `rename-ok` and `rnable-safe`). **Restated (forced):** `sy_out` (now
+`sy_htog`, `sy_btog`, `sy_mt`, `sy_ca`, `sy_tok`, then `sy_rest`), `sy_vb1`/`sy_vbe`/`sy_vv1`
+(`sy_bctl` for `is_control`), `sy_ua_text`, `sy_ext` in the lemma file (with `sy_cb`).
+
+Only tested: the page `model/pages/props.html` against `model/model.py` (which now takes its
+cascade from css's model, `computed_ua`, and has the same token rewriting written in Python),
+and `tests/web.py` dump `c37p` (pixels). `values.html`, `selectors.html` and `atrules.html`
+are in the corpus too (dumps `c37v`, `c37s`, `c37a`). `edge.html`'s `p::before { content:
+"<b>" }` now shows `<b>` before each paragraph (it was dropped before).
+
+Not done: `text-decoration: overline` (doc has no overline: not painted); `list-style-type`
+markers other than doc's `- ` and `1.` (circle and square show as discs, roman and alpha
+styles as numbers); `capitalize` of non-ASCII letters; `white-space: pre-wrap` tabs are one
+cell; `display: inline` on `form`; sibling selectors (`+`, `~`, `:last-child`,
+`:only-child`) do not match here because the pass gives css no sibling kin: html (or dom)
+should pass, for each element, its preceding element siblings (nearest first) and its parent's
+element child count (`css::Kin`) to `css::computed_k`/`css::content_k`; the text column is
+taken as 1008 CSS pixels for @media (`css::parse`; a browser at c columns should pass 8c to
+`css::parse_w`); `@import`ed sheets are not fetched (`css::imports` lists them for nav to
+fetch).
+
 ### Dropped
 
 (Wave 27) Form controls inside a line of text (styled3 step 3: not done; a control is still a
-block of its own, as before); a linked sheet's `media` attribute, `@import`, `<link
+block of its own, as before); a linked sheet's `media` attribute, `@import` (listed by css, not fetched), `<link
 rel="alternate stylesheet">` (only a `rel` that is exactly `stylesheet`, in any case, counts);
 `color: initial` gives css's initial black, not doc's colour.
 
-CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25); scripts; images inline in text (an image is a block of its own), `srcset`,
+CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25) and the wave 37 properties above; scripts; images inline in text (an image is a block of its own), `srcset`,
 `picture`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
 `type`, `li`'s `value`; controls outside forms (a `select`'s options outside a form show as text), `multiple`, `optgroup`, `form=`; `iframe`/`object`

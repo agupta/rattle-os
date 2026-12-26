@@ -26,10 +26,10 @@ from Rattle.css.specs.Words use k_color, k_background_color, k_font_weight, k_fo
     k_bang, k_comma, k_percent, k_cdo, k_cdc, k_black, k_silver, k_gray, k_grey, k_white, k_maroon, k_red,
     k_purple, k_fuchsia, k_magenta, k_green, k_lime, k_olive, k_yellow, k_navy, k_blue, k_teal, k_aqua, k_cyan,
     k_orange
-from Rattle.css.specs.Words use k_min_width, k_max_width, k_width, k_prefers_color_scheme, k_dark, k_and, k_import,
+from Rattle.css.specs.Words use k_root_sel, k_html, k_var, k_unset, k_min_width, k_max_width, k_width, k_prefers_color_scheme, k_dark, k_and, k_import,
     k_url_open
-from Rattle.css.types use Decl, Rule, Selector, Lx, Mq
-from Rattle.css.specs.Bytes use is_ws, lows, eq_bytes, starts, byte, words
+from Rattle.css.types use Decl, Rule, Selector, Lx, Mq, Var, Vs
+from Rattle.css.specs.Bytes use is_ws, lows, eq_bytes, starts, byte, words, is_name
 from Rattle.css.specs.Value use decl_of, content_val, is_content, num, num_ok, px_of
 from Rattle.css.specs.Select use selectors, strip_cdo
 
@@ -177,6 +177,78 @@ abbrev pub add_import : Lx → List (List ℕ)
 add_import s = cond (is_import s.buf && eqb (length s.rules) 0 && eqb s.media 0 && ltb 0 (length (iurl (dropws (drop 6 s.buf)))))
     (s.imps ++ [ iurl (dropws (drop 6 s.buf)) ]) s.imps
 
+-- ---- (Wave 37) Custom properties and var() (CSS Custom Properties 1), as global variables
+--
+-- A declaration whose name is `--` and more (a custom property) in a rule whose prelude is
+-- `:root` or `html` (in any case, white space around it ignored) binds that name to its value's
+-- bytes, for the rest of the sheet (a later binding of the same name wins). Every declaration's
+-- value then has each `var(NAME)` or `var(NAME, FALLBACK)` (the name `var` in lower case,
+-- directly before '(') replaced, when it is read, by NAME's value, or if NAME is unbound by
+-- FALLBACK (the bytes after the first ',' up to the matching ')'); the replacement's own var()s
+-- are replaced in turn. Substitution goes at most `var_depth` (8) levels deep: a deeper chain,
+-- and so every cycle (`--a: var(--b); --b: var(--a)`), an unbound name without fallback, or a
+-- var( never closed makes the value invalid, and the declaration reads as `unset` (CSS: invalid
+-- at computed-value time). `sub` is total: it recurses on its fuel. A style attribute has no
+-- variables (only fallbacks apply). Custom properties do not cascade per element here.
+
+abbrev pub var_depth : ℕ
+var_depth = 8
+
+abbrev pub is_custom : List ℕ → Bool
+is_custom n = leb 3 (length n) && eqb (byte n 0) 45 && eqb (byte n 1) 45
+
+abbrev pub nw_step : List ℕ → ℕ → List ℕ
+nw_step acc c = cond (is_ws c) acc (acc ++ [ c ])
+
+abbrev pub drop_spaces : List ℕ → List ℕ
+drop_spaces p = foldl nw_step [] p
+
+abbrev pub is_root_pre : List ℕ → Bool
+is_root_pre p = eq_bytes (lows (drop_spaces p)) k_root_sel || eq_bytes (lows (drop_spaces p)) k_html
+
+-- The value bound to a name: the last binding.
+abbrev pub vl_step : List ℕ → Option (List ℕ) → Var → Option (List ℕ)
+vl_step n acc v = cond (eq_bytes v.name n) (Some v.value) acc
+
+abbrev pub vlook : List Var → List ℕ → Option (List ℕ)
+vlook env n = foldl (vl_step n) None env
+
+abbrev pub ends_var : List ℕ → Bool
+ends_var o = leb 3 (length o) && eq_bytes (lows (drop (length o - 3) o)) k_var
+    && (eqb (length o) 3 || not (is_name (byte o (length o - 4))))
+
+-- The substitution's state: the bytes so far, the mode (0 copying, 1 a name, 2 a fallback),
+-- the name, the fallback, the parentheses open in the fallback, and whether all went well.
+abbrev pub vs0 : Vs
+vs0 = record { out = []; mode = 0; name = []; fb = []; depth = 0; ok = true }
+
+abbrev pub vs_put : Vs → Option (List ℕ) → Vs
+vs_put s None = record s { ok = false; mode = 0; name = []; fb = [] }
+vs_put s (Some x) = record s { out = s.out ++ x; mode = 0; name = []; fb = [] }
+
+abbrev pub vs_step : (List ℕ → Option (List ℕ)) → List Var → Vs → ℕ → Vs
+vs_step r env s c =
+    cond (eqb s.mode 0)
+        (cond (eqb c 40 && ends_var s.out) (record s { out = take (length s.out - 3) s.out; mode = 1; name = [] })
+            (record s { out = s.out ++ [ c ] }))
+    (cond (eqb s.mode 1)
+        (cond (eqb c 41) (vs_put s (elim (vlook env (drop_spaces s.name)) [ None ↦ None | Some v ↦ r v ]))
+        (cond (eqb c 44) (record s { mode = 2; fb = []; depth = 0 }) (record s { name = s.name ++ [ c ] })))
+    (cond (eqb c 40) (record s { fb = s.fb ++ [ c ]; depth = min (s.depth + 1) 1000 })
+    (cond (eqb c 41 && eqb s.depth 0) (vs_put s (elim (vlook env (drop_spaces s.name)) [ None ↦ r s.fb | Some v ↦ r v ]))
+    (cond (eqb c 41) (record s { fb = s.fb ++ [ c ]; depth = s.depth - 1 }) (record s { fb = s.fb ++ [ c ] })))))
+
+abbrev pub vs_fin : Vs → Option (List ℕ)
+vs_fin s = cond (s.ok && eqb s.mode 0) (Some s.out) None
+
+abbrev pub sub : ℕ → List Var → List ℕ → Option (List ℕ)
+sub zero env v = None
+sub (suc f) env v = vs_fin (foldl (vs_step (sub f env) env) vs0 v)
+
+abbrev pub or_unset : Option (List ℕ) → List ℕ
+or_unset None = k_unset
+or_unset (Some v) = v
+
 -- ---- The reader
 --
 -- One pass over the bytes. Comments (`/* ... */`) are removed wherever they are outside
@@ -202,7 +274,7 @@ add_import s = cond (is_import s.buf && eqb (length s.rules) 0 && eqb s.media 0 
 
 abbrev pub lx0 : Lx
 lx0 = record { mode = 0; media = 0; inline = false; quote = 0; esc = false; incom = false; star = false; slash = false;
-    stack = []; buf = []; val = []; pre = []; decls = []; rules = []; texts = []; width = column_px; imps = [] }
+    stack = []; buf = []; val = []; pre = []; decls = []; rules = []; texts = []; width = column_px; imps = []; vars = []; root = false }
 
 -- A byte goes to the text being read: the value in mode 4, `buf` in modes 1, 2, 3.
 abbrev pub put : Lx → ℕ → Lx
@@ -250,7 +322,7 @@ abbrev pub rule_of : List ℕ → List Decl → List (List ℕ) → Rule
 rule_of pre ds ts = record { selectors = selectors pre; decls = take MAX_DECLS ds; texts = ts }
 
 abbrev pub open_block : Lx → Lx
-open_block s = record s { mode = 3; pre = s.buf; buf = []; val = []; decls = []; texts = [] }
+open_block s = record s { mode = 3; pre = s.buf; buf = []; val = []; decls = []; texts = []; root = is_root_pre s.buf }
 
 -- (Wave 37) A `content` declaration in a rule's block (not in a style attribute): property 20,
 -- its value the index of its text in the rule's `texts` (Value.antt, `content_val`).
@@ -265,9 +337,13 @@ ctext (Some tv) = [ tv.0 ]
 abbrev pub cval : Lx → Option (List ℕ × Bool)
 cval s = cond (not s.inline && is_content s.buf) (content_val s.val) None
 
+-- (Wave 37) A custom property declared in a `:root` or `html` rule.
+abbrev pub vbind : Lx → List Var
+vbind s = cond (s.root && not s.inline && is_custom (drop_spaces s.buf)) [ record { name = drop_spaces s.buf; value = s.val } ] []
+
 abbrev pub end_decl : Lx → Lx
-end_decl s = record s { mode = 3; decls = s.decls ++ decl_of s.buf s.val ++ cdecl s (cval s); texts = s.texts ++ ctext (cval s);
-    buf = []; val = [] }
+end_decl s = record s { mode = 3; decls = s.decls ++ decl_of s.buf (or_unset (sub var_depth s.vars s.val)) ++ cdecl s (cval s);
+    texts = s.texts ++ ctext (cval s); vars = s.vars ++ vbind s; buf = []; val = [] }
 
 abbrev pub close_rule : Lx → Lx
 close_rule s = record s { mode = 0; rules = add_rule s.rules (rule_of s.pre s.decls s.texts); pre = []; decls = []; buf = [];

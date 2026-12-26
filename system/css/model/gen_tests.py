@@ -100,6 +100,9 @@ def value_for(rng, p):
            "text-decoration-line": "text-decoration"}.get(lp, lp)
     vals = VALUES.get(key, ["1px", "red", "x"])
     v = rng.choice(vals + ["inherit", "initial", "unset"] if rng.random() < 0.2 else vals)
+    if rng.random() < 0.08:   # (wave 37) var()
+        v = rng.choice(["var(--c)", "var(--d)", "var(--nope, %s)" % v, "VAR( --c )", "var(--cyc)", "var(--c", "x var(--e) y",
+                        "var(--nope)", "var(--nope, var(--c))", "myvar(--c)"])
     if rng.random() < 0.15: v += rng.choice([" !important", "!IMPORTANT", " ! important", " !imp"])
     return v
 
@@ -117,6 +120,9 @@ def rule(rng):
     if k < 0.05: return rng.choice(["@import \"x;y\";", "@import url(a.css);", "@import url( 'b c' ) screen;", "@IMPORT'd';",
                                      "@import foo;", "@importx \"no\";"])
     if k < 0.08: return "@font-face { src: url(x) }"
+    if k < 0.11: return rng.choice([":root { --c: %s; --d: var(--c) }" % rng.choice(["red", "#00f", "bold", "12px", "italic"]),
+                                    "html { --e: %s; --cyc: var(--cyc2); --cyc2: var(--cyc) }" % rng.choice(["blue", "1em", "underline"]),
+                                    "p { --c: lime }"])
     if k < 0.14:
         q = rng.choice(["screen", "print", "all", "screen, print", "only screen and (min-width: 1px)", "not screen",
                         "(min-width: %dpx)" % rng.choice([600, 1008, 1009]), "(max-width: %dem)" % rng.choice([40, 63, 70]),

@@ -1,9 +1,9 @@
 //! The sheet reader (`specs/Sheet.antt`). Each method equals the spec function of the same name.
 
-use crate::bytes::{at, is_ws, lows, same, starts};
+use crate::bytes::{at, copy, is_name, is_ws, lows, push_all, same, starts};
 use crate::select::selectors;
 use crate::value::{content_val, decl_of, is_content, num, num_ok, px_of};
-use crate::{Decl, Lx, Mq, Rule, Sheet};
+use crate::{Decl, Lx, Mq, Rule, Sheet, Var, Vs};
 use std::mem;
 
 ghost { from native.List use get_or };
@@ -244,6 +244,154 @@ fn iurl(r: &[u8]) -> Vec<u8>
     }
 }
 
+// ---- (Wave 37) Custom properties and var() (`specs/Sheet.antt`: `sub`)
+
+fn drop_spaces(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.drop_spaces p.now }
+{
+    let mut out = Vec::new();
+    for &c in p {
+        if !is_ws(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_custom(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_custom n.now }
+{
+    3 <= n.len() && at(n, 0) == 45 && at(n, 1) == 45
+}
+
+fn is_root_pre(p: &[u8]) -> bool
+    ensures { result ≡ specs.is_root_pre p.now }
+{
+    let l = lows(drop_spaces(p).as_slice());
+    same(l.as_slice(), b":root") || same(l.as_slice(), b"html")
+}
+
+fn vlook(env: &[Var], n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.vlook env.now n.now }
+{
+    let mut r = None;
+    for v in env {
+        if same(v.name.as_slice(), n) {
+            r = Some(copy(v.value.as_slice()));
+        }
+    }
+    r
+}
+
+fn ends_var(o: &[u8]) -> bool
+    ensures { result ≡ specs.ends_var o.now }
+{
+    let n = o.len();
+    if n < 3 {
+        return false;
+    }
+    same(lows(after(o, n - 3)).as_slice(), b"var") && (n == 3 || !is_name(at(o, n - 4)))
+}
+
+fn cut3(v: &mut Vec<u8>)
+    ensures { v.new ≡ take (length v.old - 3) v.old }
+{
+    let n = v.len();
+    let k = if n >= 3 { n - 3 } else { 0 };
+    v.truncate(k);
+}
+
+impl Vs {
+    fn new() -> Vs
+        ensures { result ≡ specs.vs0 }
+    {
+        Vs { out: Vec::new(), mode: 0, name: Vec::new(), fb: Vec::new(), depth: 0, ok: true }
+    }
+
+    fn put(&mut self, r: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.vs_put self.old r }
+    {
+        match r {
+            None => {
+                self.ok = false;
+            }
+            Some(x) => {
+                push_all(&mut self.out, x.as_slice());
+            }
+        }
+        self.mode = 0;
+        self.name = Vec::new();
+        self.fb = Vec::new();
+    }
+
+    fn fin(self) -> Option<Vec<u8>>
+        ensures { result ≡ specs.vs_fin self }
+    {
+        let Vs { out, mode, name: _, fb: _, depth: _, ok } = self;
+        if ok && mode == 0 { Some(out) } else { None }
+    }
+}
+
+/// A value with its var()s replaced, `f` levels deep at most (`specs.sub`).
+fn sub(f: u32, env: &[Var], v: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sub f env.now v.now }
+{
+    if f == 0 {
+        return None;
+    }
+    let mut s = Vs::new();
+    for &c in v {
+        if s.mode == 0 {
+            if c == 40 && ends_var(s.out.as_slice()) {
+                cut3(&mut s.out);
+                s.mode = 1;
+                s.name = Vec::new();
+            } else {
+                s.out.push(c);
+            }
+        } else if s.mode == 1 {
+            if c == 41 {
+                let r = match vlook(env, drop_spaces(s.name.as_slice()).as_slice()) {
+                    None => None,
+                    Some(x) => sub(f - 1, env, x.as_slice()),
+                };
+                s.put(r);
+            } else if c == 44 {
+                s.mode = 2;
+                s.fb = Vec::new();
+                s.depth = 0;
+            } else {
+                s.name.push(c);
+            }
+        } else if c == 40 {
+            s.fb.push(c);
+            s.depth = if s.depth < 1000 { s.depth + 1 } else { 1000 };
+        } else if c == 41 && s.depth == 0 {
+            let r = match vlook(env, drop_spaces(s.name.as_slice()).as_slice()) {
+                None => sub(f - 1, env, s.fb.as_slice()),
+                Some(x) => sub(f - 1, env, x.as_slice()),
+            };
+            s.put(r);
+        } else if c == 41 {
+            s.fb.push(c);
+            s.depth = s.depth - 1;
+        } else {
+            s.fb.push(c);
+        }
+    }
+    s.fin()
+}
+
+fn or_unset(r: Option<Vec<u8>>) -> Vec<u8>
+    ensures { result ≡ specs.or_unset r }
+{
+    match r {
+        None => copy(b"unset"),
+        Some(v) => v,
+    }
+}
+
+
 fn closer(b: u8) -> u8
     ensures { result ≡ specs.closer b }
 {
@@ -312,6 +460,8 @@ impl Lx {
             texts: Vec::new(),
             width: COLUMN_PX,
             imps: Vec::new(),
+            vars: Vec::new(),
+            root: false,
         }
     }
 
@@ -389,6 +539,7 @@ impl Lx {
         ensures { self.new ≡ specs.open_block self.old }
     {
         self.mode = 3;
+        self.root = is_root_pre(self.buf.as_slice());
         self.pre = mem::replace(&mut self.buf, Vec::new());
         self.val = Vec::new();
         self.decls = Vec::new();
@@ -406,13 +557,20 @@ impl Lx {
     {
         self.mode = 3;
         let c = self.cval();
-        decl_of(&mut self.decls, self.buf.as_slice(), self.val.as_slice());
+        let v = or_unset(sub(8, self.vars.as_slice(), self.val.as_slice()));
+        decl_of(&mut self.decls, self.buf.as_slice(), v.as_slice());
         match c {
             None => {}
             Some(tv) => {
                 let (t, imp) = tv;
                 self.decls.push(Decl { prop: 20, kind: 0, value: small_len(self.texts.len()), important: imp });
                 self.texts.push(t);
+            }
+        }
+        if self.root && !self.inline {
+            let n = drop_spaces(self.buf.as_slice());
+            if is_custom(n.as_slice()) {
+                self.vars.push(Var { name: n, value: copy(self.val.as_slice()) });
             }
         }
         self.buf = Vec::new();
@@ -637,7 +795,7 @@ pub fn parse_w(bytes: &[u8], width: u32) -> Sheet
         s.step(b);
     }
     s.finish();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules, texts: _, width: _, imps: _ } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules, texts: _, width: _, imps: _, vars: _, root: _ } = s;
     Sheet { rules }
 }
 
@@ -658,7 +816,7 @@ pub fn imports(bytes: &[u8]) -> Vec<Vec<u8>>
         s.step(b);
     }
     s.finish();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules: _, texts: _, width: _, imps } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules: _, texts: _, width: _, imps, vars: _, root: _ } = s;
     imps
 }
 
@@ -673,6 +831,6 @@ pub fn parse_declarations(bytes: &[u8]) -> Vec<Decl>
         s.step(b);
     }
     s.finish_inline();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _, texts: _, width: _, imps: _ } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _, texts: _, width: _, imps: _, vars: _, root: _ } = s;
     firsts(decls, MAX_DECLS)
 }

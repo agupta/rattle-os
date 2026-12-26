@@ -653,6 +653,39 @@ def is_media(buf):
     return lows(buf).startswith(b"media") and (len(buf) == 5 or is_ws(byte(buf, 5)) or byte(buf, 5) == 40)
 
 COLUMN_PX = 1008
+VAR_DEPTH = 8
+
+def no_ws(b): return bytes(c for c in b if not is_ws(c))
+
+def sub(f, env, v):
+    """var() replaced from the global variables env (name -> value), f levels at most."""
+    if f == 0: return None
+    out, i = b"", 0
+    while i < len(v):
+        c = v[i]
+        if c == 40 and len(out) >= 3 and lows(out[-3:]) == b"var" and (len(out) == 3 or not is_name(out[-4])):
+            out = out[:-3]
+            j, depth, comma = i + 1, 0, None
+            while j < len(v):
+                if comma is None and v[j] == 41: break
+                if comma is None and v[j] == 44: comma = j
+                elif comma is not None and v[j] == 40: depth = min(depth + 1, 1000)
+                elif comma is not None and v[j] == 41:
+                    if depth == 0: break
+                    depth -= 1
+                j += 1
+            if j >= len(v): return None
+            name = no_ws(v[i + 1:comma if comma is not None else j])
+            if name in env: r = sub(f - 1, env, env[name])
+            elif comma is not None: r = sub(f - 1, env, v[comma + 1:j])
+            else: r = None
+            if r is None: return None
+            out += r
+            i = j + 1
+            continue
+        out += bytes([c])
+        i += 1
+    return out
 
 def feat_ok(w, f):
     f = bytes(c for c in f if not is_ws(c))
@@ -732,6 +765,7 @@ CLOSER = {40: 41, 91: 93, 123: 125}
 class Lx:
     def __init__(self, width=COLUMN_PX):
         self.width, self.imps = width, []
+        self.vars, self.root = {}, False
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
@@ -755,14 +789,19 @@ class Lx:
             if self.mode == 5 and not self.stack: self.mode = 0
         else: self.put(b)
 
-    def open_block(self): self.mode, self.pre, self.buf, self.val, self.decls, self.texts = 3, self.buf, b"", b"", [], []
+    def open_block(self):
+        self.root = lows(no_ws(self.buf)) in (b":root", b"html")
+        self.mode, self.pre, self.buf, self.val, self.decls, self.texts = 3, self.buf, b"", b"", [], []
 
     def end_decl(self):
         c = content_val(self.val) if not self.inline and is_content(self.buf) else None
-        self.mode = 3; self.decls = self.decls + decl_of(self.buf, self.val)
+        v = sub(VAR_DEPTH, self.vars, self.val)
+        self.mode = 3; self.decls = self.decls + decl_of(self.buf, b"unset" if v is None else v)
         if c is not None:
             self.decls = self.decls + [(20, 0, len(self.texts), c[1])]
             self.texts = self.texts + [c[0]]
+        n = no_ws(self.buf)
+        if self.root and not self.inline and len(n) >= 3 and n[:2] == b"--": self.vars[n] = self.val
         self.buf = self.val = b""
 
     def close_rule(self):

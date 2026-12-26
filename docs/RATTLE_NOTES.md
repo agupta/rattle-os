@@ -1828,3 +1828,24 @@ From `image` on the display:
 - **(dom2) A host that cannot read script objects can still read options objects**: define a
   tiny script function in a prelude (`engine.run_more`) and `engine.call` it from the embedder
   when the value is an object; `run_more` keeps the `Spent` budget clauses.
+- **(css2) `rw e t` computes the goal before it looks for `e`'s left side**: if `e : step s c ≡
+  X`, `rw o at e` unfolds `step s c` too and fails or explodes ("more than 200000 steps"). Prove
+  the small rewrite on the abbrev instead (`q : bnext s c ≡ record ... = rw o refl`) and chain
+  `e ∙ q`. Likewise `rw (h : eqb c 10 ≡ false)` also rewrites inside `is_ws c` (which contains
+  `eqb c 10`); use `ap (λ b. ... cond b ...) h` to rewrite one occurrence.
+- **(css2) `x || true` does not compute when `x` is stuck**: `||`/`&&` reduce on their first
+  argument. Give the tactic the fact for the first one (`ltb 0 (length s.stack) ≡ true`).
+- **(css2) Record eta is definitional**: `record s { f = s.f }` is `s`, so "the state is back to
+  what it was" can be proved as `s ≡ record s { mode = 0; stack = []; ... }` from the field
+  equations by `ap (λ m. record s { mode = m }) hm ∙ ...` (see css `proofs/Skip.antt`, `norm-eq`).
+- **(css2) Tuples project flatly**: in `a × b × c × d`, `p.2` is `c` and `p.3` is `d` (not
+  `p.2.1`). `cond` needs its type when it is under a projection: `cond {A = T} b x y`.
+- **(css2) A long `ensures` chain of appends that grind_qf will not close**: split the code into a
+  helper whose `ensures` is a named spec piece (`sy_rest`, `sy_ext2`) and define the big spec
+  through it; the abbrev unfolds definitionally, so lemmas over the old shape still check.
+- **(css2) A predicate used in a `pub` lemma's signature must be `abbrev pub`** (a plain
+  definition is private and opaque: tuples are then "not a × type" and grind sees nothing).
+- **(css2) Loop measures name references without `.now`**: `length now.r - now.i`, not
+  `length now.r.now - now.i`.
+- **(css2) Spec names are global across a crate's spec modules** (glob export): `no_ws` in Sheet
+  clashed with Match's; check with grep before adding a helper name.
