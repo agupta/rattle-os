@@ -4,7 +4,7 @@
 //! (so `render` draws what is typed, checked and chosen), the sheet and imported texts already
 //! fetched, the decoded pictures of its `img` elements (`render::img_nodes` order; a missing one is
 //! a 1 × 1 grey picture so that ids stay aligned), and the layout `render::lay_out` makes of them.
-//! Painting (on scroll) is the caller's: `render::paint_page(&g.page, fonts, &g.pics, y, s)`.
+//! Painting (on scroll) is `Session::gpaint` (render's `paint_page_f`).
 //! The page is laid out again only when one of its inputs changes (`Session::gpage_fresh`).
 
 use crate::Session;
@@ -18,6 +18,10 @@ use wire::bytes::{copy, starts};
 
 /// The most pixels the session keeps decoded for the graphical browser (`Session::rpics`).
 pub const MAX_KEPT_PIXELS: usize = 8388608;
+/// (Wave 62) The viewport width (CSS pixels) an image's `srcset` and `sizes` are chosen for, the
+/// same when its picture is fetched and when the page is laid out (so the one fetched is the one
+/// shown, whatever the window's width).
+pub const SRCSET_VW: usize = 1024;
 const PNG_SIG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
 const JPEG_SOI: &[u8] = &[255, 216];
 const GIF_SIG: &[u8] = &[71, 73, 70, 56];
@@ -115,9 +119,10 @@ pub fn link_under(g: &Gpage, px: u32, py: u32) -> Option<Vec<u8>> {
     None
 }
 
-/// (Wave 57) The node of the page's tree at page point (px, py), if any (`render::node_at`).
-pub fn node_under(g: &Gpage, px: u32, py: u32) -> Option<usize> {
-    render::node_at(&g.page, px, py)
+/// (Wave 57) The node of the page's tree at view point (x, vy) of the page scrolled `scroll`
+/// down, if any; (wave 62) by `render::node_at_s`, so a fixed box is hit where it is seen.
+pub fn node_under(g: &Gpage, x: u32, vy: u32, scroll: u32) -> Option<usize> {
+    render::node_at_s(&g.page, x, vy, scroll)
 }
 
 /// The control element node `n` is in (itself, or an ancestor), if any.
@@ -211,9 +216,258 @@ pub fn decode_picture(body: &[u8]) -> Option<Picture> {
             Some(i) => pic_of(i.width, i.height, i.pixels),
             None => None,
         }
+    } else if looks_svg(body) {
+        // (Wave 62) An SVG image, drawn by `svg` at its intrinsic size (no fonts: its text is
+        // not drawn).
+        let none: Vec<font::Face> = Vec::new();
+        svg_picture(body, none.as_slice())
     } else {
         None
     }
+}
+
+/// (Wave 62) Whether a body is SVG: after white space it starts with `<svg` or `<?xml`.
+fn looks_svg(body: &[u8]) -> bool {
+    let mut start: usize = 0;
+    let mut seen = false;
+    for k in 0..body.len() {
+        if !seen {
+            match body.get(k) {
+                Some(&c) => {
+                    if c == 32 || c == 9 || c == 10 || c == 13 {
+                        start = k.saturating_add(1);
+                    } else {
+                        seen = true;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    match body.get(start..) {
+        Some(rest) => starts(rest, b"<svg") || starts(rest, b"<?xml"),
+        None => false,
+    }
+}
+
+/// (Wave 62) An SVG document drawn by `svg` at its intrinsic size (`svg::size`), with `faces`
+/// for its text; none if it does not parse or has more than `MAX_PIXELS` pixels.
+pub fn svg_picture(body: &[u8], faces: &[font::Face]) -> Option<Picture> {
+    let doc = match svg::parse(body) {
+        Ok(d) => d,
+        Err(_) => return None,
+    };
+    let (w, h) = svg::size(&doc);
+    if w.saturating_mul(h) > crate::images::MAX_PIXELS {
+        return None;
+    }
+    let im = svg::render(&doc, w, h, faces);
+    pic_of(im.width, im.height, im.pixels)
+}
+
+/// The attribute names SVG writes in mixed case, which html's tokenizer lowers (the standard's
+/// "adjust SVG attributes" table, the common ones).
+const SVG_ATTRS: [&[u8]; 14] = [
+    b"viewBox", b"preserveAspectRatio", b"gradientUnits", b"gradientTransform", b"patternUnits",
+    b"patternContentUnits", b"patternTransform", b"markerWidth", b"markerHeight", b"refX", b"refY",
+    b"stdDeviation", b"textLength", b"clipPathUnits",
+];
+
+/// The serialization `s` of an inline `svg` element with the SVG attribute names in their case.
+fn svg_case(s: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut skip: usize = 0;
+    for i in 0..s.len() {
+        if skip > 0 {
+            skip = skip.saturating_sub(1);
+        } else {
+            let c = match s.get(i) {
+                Some(&c) => c,
+                None => 0,
+            };
+            let mut hit = false;
+            if c == 32 {
+                for name in SVG_ATTRS.iter() {
+                    if !hit && attr_at(s, i.saturating_add(1), name) {
+                        out.push(32);
+                        out.extend_from_slice(name);
+                        skip = name.len();
+                        hit = true;
+                    }
+                }
+            }
+            if !hit {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// Whether `s` has `name` (ASCII case ignored) at `at`, followed by `=`.
+fn attr_at(s: &[u8], at: usize, name: &[u8]) -> bool {
+    let mut ok = true;
+    for k in 0..name.len() {
+        let want = match name.get(k) {
+            Some(&b) => if b >= 65 && b <= 90 { b | 32 } else { b },
+            None => 0,
+        };
+        match s.get(at.saturating_add(k)) {
+            Some(&c) => {
+                if c != want {
+                    ok = false;
+                }
+            }
+            None => ok = false,
+        }
+    }
+    ok && s.get(at.saturating_add(name.len())) == Some(&61)
+}
+
+/// The prefix of the addresses given to inline `svg` elements made images (`inline_svgs`).
+const SVG_KEY: &[u8] = b"about:inline-svg/";
+
+/// (Wave 62) Each outermost inline `svg` element of `d` (SVG namespace) becomes an `img` (with
+/// its `width`, `height`, `class`, `id` and `style`) whose picture is the element serialized
+/// (`outer_full`, SVG attribute case restored) and drawn by `svg`, so render lays it out as a
+/// replaced element; the pictures, in order, with their keys (`about:inline-svg/N`).
+fn inline_svgs(d: &mut Dom, faces: &[font::Face]) -> Vec<(Vec<u8>, Picture)> {
+    let mut out: Vec<(Vec<u8>, Picture)> = Vec::new();
+    let mut found: Vec<usize> = Vec::new();
+    for n in d.below(0) {
+        if d.ns_at(n) == 1 && d.tag_name(n).as_slice() == b"svg" {
+            let outer = match d.parent(n) {
+                Some(p) => d.ns_at(p) != 1,
+                None => false,
+            };
+            if outer && found.len() < 64 {
+                found.push(n);
+            }
+        }
+    }
+    let mut k: usize = 0;
+    for n in found.as_slice() {
+        let n = *n;
+        let p = match d.parent(n) {
+            Some(p) => p,
+            None => continue,
+        };
+        let text = svg_case(d.outer_full(n).as_slice());
+        let pic = match svg_picture(text.as_slice(), faces) {
+            Some(x) => x,
+            None => continue,
+        };
+        let img = match d.create_element(b"img") {
+            Some(e) => e,
+            None => continue,
+        };
+        let mut key = copy(SVG_KEY);
+        push_num(&mut key, k);
+        k = k.saturating_add(1);
+        let _ = d.set_attribute(img, b"src", key.as_slice());
+        for a in [b"width" as &[u8], b"height", b"class", b"id", b"style"].iter() {
+            match d.get_attribute(n, a) {
+                Some(v) => {
+                    let _ = d.set_attribute(img, a, v.as_slice());
+                }
+                None => {}
+            }
+        }
+        if d.insert_before(p, img, Some(n)) {
+            d.remove(n);
+            out.push((key, pic));
+        }
+    }
+    out
+}
+
+fn push_num(out: &mut Vec<u8>, n: usize) {
+    let digits: &[u8] = b"0123456789";
+    if n >= 10 {
+        match digits.get(n / 10 % 10) {
+            Some(&c) => out.push(c),
+            None => {}
+        }
+    }
+    match digits.get(n % 10) {
+        Some(&c) => out.push(c),
+        None => {}
+    }
+}
+
+/// (Wave 62) The address an `img` element shows, not resolved: html's `pick_source` of its
+/// `srcset`, `sizes` and `src` (at `SRCSET_VW`, 1x; in a `picture`, of its first usable
+/// `source`'s `srcset` and `sizes`), else its `src`, else nothing. `loading=lazy` is ignored:
+/// every image is fetched.
+fn attr_or_empty(d: &Dom, n: usize, k: &[u8]) -> Vec<u8> {
+    match d.get_attribute(n, k) {
+        Some(v) => v,
+        None => Vec::new(),
+    }
+}
+
+/// (Wave 62) In a `picture`, the first `source` before the `img` that has a `srcset`, no `media`,
+/// and no `type` or a type of picture the browser decodes (PNG, JPEG, GIF): its `srcset` and
+/// `sizes`.
+fn picture_source(d: &Dom, n: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    let p = match d.parent(n) {
+        Some(p) => p,
+        None => return None,
+    };
+    if d.tag_name(p).as_slice() != b"picture" {
+        return None;
+    }
+    for c in d.children(p).as_slice() {
+        let c = *c;
+        if c == n {
+            return None;
+        }
+        if d.tag_name(c).as_slice() == b"source" {
+            let set = attr_or_empty(d, c, b"srcset");
+            let media = attr_or_empty(d, c, b"media");
+            let ty = attr_or_empty(d, c, b"type");
+            let t = ty.as_slice();
+            let known = t.len() == 0 || t == b"image/png" || t == b"image/jpeg" || t == b"image/gif";
+            if set.len() > 0 && media.len() == 0 && known {
+                return Some((set, attr_or_empty(d, c, b"sizes")));
+            }
+        }
+    }
+    None
+}
+
+pub fn img_src(d: &Dom, n: usize) -> Vec<u8> {
+    let (srcset, sizes) = match picture_source(d, n) {
+        Some(x) => x,
+        None => (attr_or_empty(d, n, b"srcset"), attr_or_empty(d, n, b"sizes")),
+    };
+    let src = attr_or_empty(d, n, b"src");
+    match html::pick_source(srcset.as_slice(), sizes.as_slice(), src.as_slice(), SRCSET_VW, 100) {
+        Some(u) => u,
+        None => src,
+    }
+}
+
+/// (Wave 62) A picture scaled to 16 × 16 by nearest pixel (the page's icon in the chrome).
+pub fn scale16(p: &Picture) -> Option<Picture> {
+    let pw = p.w as u64;
+    let ph = p.h as u64;
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let mut px: Vec<u32> = Vec::new();
+    for y in 0..16u64 {
+        let sy = y.saturating_mul(ph) / 16;
+        for x in 0..16u64 {
+            let sx = x.saturating_mul(pw) / 16;
+            let k = sy.saturating_mul(pw).saturating_add(sx) as usize;
+            px.push(match p.px.get(k) {
+                Some(v) => *v,
+                None => 0,
+            });
+        }
+    }
+    pic_of(16, 16, px)
 }
 
 fn copy_pic(p: &Picture) -> Picture {
@@ -369,6 +623,58 @@ impl Session {
         found
     }
 
+    /// (Wave 62) The addresses the graphical browser needs beyond the document's images: each
+    /// `img`'s chosen source (`img_src`) and the page's icon (`icon_url`), resolved against the
+    /// page's base URL; none if the page's HTML is not known.
+    pub fn extra_targets(&self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        if !self.gpage_source() {
+            return out;
+        }
+        let d = dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES);
+        let base = crate::render::doc_base(self.browser.target(), self.page_html.as_slice());
+        for n in render::img_nodes(&d) {
+            let src = img_src(&d, n);
+            if src.len() > 0 {
+                out.push(resolve(base.as_slice(), src.as_slice()));
+            }
+        }
+        match self.icon_url() {
+            Some(u) => out.push(u),
+            None => {}
+        }
+        out
+    }
+
+    /// (Wave 62) The page's icon: the first `link` whose `rel` has the word `icon` (html's
+    /// `icons`), resolved against the page's base URL; none if there is none or the page's HTML
+    /// is not known.
+    pub fn icon_url(&self) -> Option<Vec<u8>> {
+        if !self.gpage_source() {
+            return None;
+        }
+        let toks = html::tokenize(self.page_html.as_slice());
+        let all = html::icons(toks.as_slice());
+        if all.len() == 0 {
+            return None;
+        }
+        let base = crate::render::doc_base(self.browser.target(), self.page_html.as_slice());
+        Some(resolve(base.as_slice(), all[0].as_slice()))
+    }
+
+    /// (Wave 62) The page's icon as the chrome shows it: its picture, if fetched and decoded,
+    /// scaled to 16 × 16.
+    pub fn icon(&self) -> Option<Picture> {
+        let u = match self.icon_url() {
+            Some(u) => u,
+            None => return None,
+        };
+        match self.kept_picture(u.as_slice()) {
+            Some(p) => scale16(&p),
+            None => None,
+        }
+    }
+
     /// Whether `g` is still the layout of the page shown at `vw` × `vh`: the same page, HTML,
     /// sheets, pictures and controls' values.
     pub fn gpage_fresh(&self, g: &Gpage, vw: u32, vh: u32) -> bool {
@@ -448,13 +754,28 @@ impl Session {
         let fs = fields(&parse(self.browser.bytes()));
         put_values(&mut d, fs.as_slice());
         let url = copy(self.browser.target());
+        // (Wave 62) Image addresses are resolved against the page's base URL (a `base`
+        // element's `href`), and an image with a `srcset` shows the candidate `pick_source` chooses.
+        let base = crate::render::doc_base(url.as_slice(), html);
+        // (Wave 62) Inline SVG: each outermost `svg` element is drawn and shown as an image.
+        let svgs = inline_svgs(&mut d, fonts.faces.as_slice());
         let mut pics: Vec<Picture> = Vec::new();
         for n in render::img_nodes(&d) {
-            let src = match d.get_attribute(n, b"src") {
-                Some(s) => s,
-                None => Vec::new(),
-            };
-            let u = resolve(url.as_slice(), src.as_slice());
+            let src = img_src(&d, n);
+            if starts(src.as_slice(), SVG_KEY) {
+                let mut got: Option<Picture> = None;
+                for e in svgs.as_slice() {
+                    if e.0.as_slice() == src.as_slice() {
+                        got = Some(copy_pic(&e.1));
+                    }
+                }
+                match got {
+                    Some(p) => pics.push(p),
+                    None => pics.push(grey()),
+                }
+                continue;
+            }
+            let u = resolve(base.as_slice(), src.as_slice());
             match self.kept_picture(u.as_slice()) {
                 Some(p) => pics.push(p),
                 None => pics.push(grey()),
@@ -589,12 +910,15 @@ impl Session {
         None
     }
 
-    /// What a click at page point (px, py) of `g` does: on a control (the element of the node
-    /// under it, `render::node_at`, or one of its ancestors) or a link area, activate that
+    /// What a click at view point (px, vy) of `g` scrolled `scroll` down does: on a control (the
+    /// element of the node under it, `render::node_at_s`, or one of its ancestors) or a link area, activate that
     /// control or link (its number in the browser); elsewhere on a page whose scripts run, a
     /// click on the node under it; else nothing.
-    pub fn gclick(&self, g: &Gpage, px: u32, py: u32) -> Gclick {
-        let node = render::node_at(&g.page, px, py);
+    pub fn gclick(&self, g: &Gpage, px: u32, vy: u32, scroll: u32) -> Gclick {
+        // (Wave 62) The node by `render::node_at_s` (view point, so fixed boxes are hit where
+        // they are seen); link areas are in page points.
+        let node = render::node_at_s(&g.page, px, vy, scroll);
+        let py = vy.saturating_add(scroll);
         let mut k: Option<usize> = None;
         match node {
             Some(nd) => match control_of(&g.dom, nd) {
@@ -624,27 +948,42 @@ impl Session {
         Gclick::Nothing
     }
 
-    /// Paints `g` scrolled down `scroll` px into `view` (`render::paint_page`), with a ring
-    /// around the focused link or control and, while a control is typed into, the caret after
-    /// its last word.
+    /// Paints `g` scrolled down `scroll` px into `view`; (wave 62) by `render::paint_page_f`,
+    /// which draws the ring around a focused control's box (nav's own ring is kept for a focused
+    /// link, whose words render's `node_rect` does not cover), and while a control is typed
+    /// into, the caret after its last word.
     pub fn gpaint(&self, g: &Gpage, fonts: &FontSet, scroll: u32, view: &mut Surface) {
-        render::paint_page(&g.page, fonts, g.pics.as_slice(), scroll, view);
-        let b = match self.gfocus(g) {
+        let focused = match self.browser.selected() {
+            Some(k) => self.glink_node(g, k),
+            None => None,
+        };
+        let ctl = match focused {
+            Some((n, true)) => Some(n),
+            _ => None,
+        };
+        render::paint_page_f(&g.page, fonts, g.pics.as_slice(), scroll, ctl, view);
+        let (n, is_ctl) = match focused {
+            Some(f) => f,
+            None => return,
+        };
+        let b = match node_box(g, n, !is_ctl) {
             Some(b) => b,
             None => return,
         };
         let vh = view.height as u32;
         if b.y1 > scroll && b.y0 < scroll.saturating_add(vh) {
-            let top = b.y0.saturating_sub(scroll).saturating_sub(2) as usize;
-            let bot = b.y1.saturating_sub(scroll).saturating_add(2) as usize;
-            let left = b.x0.saturating_sub(2) as usize;
-            let right = b.x1.saturating_add(2) as usize;
-            let w = right.saturating_sub(left);
-            let h = bot.saturating_sub(top);
-            view.fill_rect(left, top, w, 2, FOCUS);
-            view.fill_rect(left, bot.saturating_sub(2), w, 2, FOCUS);
-            view.fill_rect(left, top, 2, h, FOCUS);
-            view.fill_rect(right.saturating_sub(2), top, 2, h, FOCUS);
+            if !is_ctl {
+                let top = b.y0.saturating_sub(scroll).saturating_sub(2) as usize;
+                let bot = b.y1.saturating_sub(scroll).saturating_add(2) as usize;
+                let left = b.x0.saturating_sub(2) as usize;
+                let right = b.x1.saturating_add(2) as usize;
+                let w = right.saturating_sub(left);
+                let h = bot.saturating_sub(top);
+                view.fill_rect(left, top, w, 2, FOCUS);
+                view.fill_rect(left, bot.saturating_sub(2), w, 2, FOCUS);
+                view.fill_rect(left, top, 2, h, FOCUS);
+                view.fill_rect(right.saturating_sub(2), top, 2, h, FOCUS);
+            }
             if self.browser.typing().is_some() {
                 let ct = b.cy0.saturating_sub(scroll) as usize;
                 let ch = b.cy1.saturating_sub(b.cy0) as usize;

@@ -402,3 +402,14 @@ layout gives the page its geometry (`script_geometry`); after `script_net`, `scr
 `ScriptAsk::Submit(j)` submits the form. Only tested: tests/desktop.py (unchanged, passing).
 Not established: the window has no keyup timing of its own (keyup follows keydown at once), no
 mousemove without a click (the desk sends clicks to windows).
+
+## Base URL, refresh, icon, SVG, render's paint and hit test (wave 62, tree)
+
+Only tested (the window tests of tests/gweb.py and tests/desktop.py), nothing new proved here:
+the graphical window draws the page's icon (`Session::icon`, 16 × 16) at the right end of the
+address field after `browse::compose` (whose proved clauses are unchanged: the icon is drawn over
+the frame they describe); each tick calls `Session::refresh_due` after the script turn and loads
+a due meta refresh with `script_go`, as a script's `location` would. Hit tests and the focus
+ring come from render (`node_at_s`, `paint_page_f`) through nav's `node_under`/`gclick`/`gpaint`.
+Not established: no pixel check of the icon or of a refresh in the desktop (gweb's step 5d checks
+both in gweb).
