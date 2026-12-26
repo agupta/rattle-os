@@ -7,7 +7,7 @@ import json, os, random, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import model
+import model, enc
 
 WORDS = [w for w in open('/usr/share/dict/words').read().split('\n') if w.isascii() and w][:20000]
 
@@ -81,6 +81,27 @@ def main():
     lines.append('fn encoder_vectors() {')
     for i, (c, d, e) in enumerate(keep):
         lines.append('    assert!(hashes(&V%d, %d, %d));' % (i, len(d), fnv(d)))
+    lines.append('}')
+    lines.append('')
+    # streams of the random writer gen/enc.py: block switching, context maps, all distance kinds,
+    # dictionary references with any transform, uncompressed and metadata meta-blocks
+    wv = []
+    for sd in range(1000):
+        c, d = enc.stream(sd)
+        assert model.decode(c, 1 << 30) == d
+        if len(c) <= 600:
+            wv.append((sd, c, d))
+        if len(wv) == 40:
+            break
+    for i, (sd, c, d) in enumerate(wv):
+        lines.append('// gen/enc.py seed %d, %d bytes' % (sd, len(d)))
+        lines.append('const E%d: [u8; %d] = [%s];' % (i, len(c), ', '.join(str(x) for x in c)))
+        lines.append('')
+    lines.append('#[test]')
+    lines.append('#[partial]')
+    lines.append('fn writer_vectors() {')
+    for i, (sd, c, d) in enumerate(wv):
+        lines.append('    assert!(hashes(&E%d, %d, %d));' % (i, len(d), fnv(d)))
     lines.append('}')
     open(os.path.join(HERE, '..', 'src', 'vectors_tests.rt'), 'w').write('\n'.join(lines) + '\n')
     print('vectors', len(keep), 'of', len(v), 'bytes', sum(len(c) for c, _, _ in keep))
