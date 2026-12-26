@@ -310,3 +310,87 @@ class @G {
   return(x) { return this["@resume"](2, x); }
 }
 @G.prototype["@iterator"] = function () { return this; };
+
+// ---- Map, Set, WeakMap, WeakSet: entries kept in insertion order in arrays (lookups take
+// linear time), keys compared by SameValueZero.
+function @idx(ks, k) {
+  for (let i = 0; i < ks.length; i++) {
+    const x = ks[i];
+    if (x === k || (x !== x && k !== k)) return i;
+  }
+  return -1;
+}
+// An iterator over a collection's entries as they are when it is read (kind 0 keys, 1 values,
+// 2 [key, value]).
+function @each(c, kind) {
+  let i = 0;
+  const it = {
+    next: () => {
+      const ks = c["@k"];
+      if (i >= ks.length) return {value: undefined, done: true};
+      const k = ks[i], v = c["@v"][i];
+      i++;
+      return {value: kind === 0 ? k : kind === 1 ? v : [k, v], done: false};
+    }
+  };
+  it["@iterator"] = () => it;
+  return it;
+}
+function @fill(c, it, add) {
+  if (it !== undefined && it !== null) for (const e of it) add(e);
+}
+class Map {
+  constructor(it) { this["@k"] = []; this["@v"] = []; @fill(this, it, e => this.set(e[0], e[1])); }
+  get size() { return this["@k"].length; }
+  get(k) { const i = @idx(this["@k"], k); return i < 0 ? undefined : this["@v"][i]; }
+  set(k, v) {
+    const i = @idx(this["@k"], k);
+    if (i < 0) { this["@k"].push(k === 0 ? 0 : k); this["@v"].push(v); } else this["@v"][i] = v;
+    return this;
+  }
+  has(k) { return @idx(this["@k"], k) >= 0; }
+  delete(k) {
+    const i = @idx(this["@k"], k);
+    if (i < 0) return false;
+    this["@k"].splice(i, 1);
+    this["@v"].splice(i, 1);
+    return true;
+  }
+  clear() { this["@k"].splice(0); this["@v"].splice(0); }
+  forEach(f, t) { const ks = this["@k"], vs = this["@v"]; for (let i = 0; i < ks.length; i++) f.call(t, vs[i], ks[i], this); }
+  keys() { return @each(this, 0); }
+  values() { return @each(this, 1); }
+  entries() { return @each(this, 2); }
+}
+Map.prototype["@iterator"] = Map.prototype.entries;
+class Set {
+  constructor(it) { this["@k"] = []; this["@v"] = this["@k"]; @fill(this, it, e => this.add(e)); }
+  get size() { return this["@k"].length; }
+  add(k) { if (@idx(this["@k"], k) < 0) this["@k"].push(k === 0 ? 0 : k); return this; }
+  has(k) { return @idx(this["@k"], k) >= 0; }
+  delete(k) { const i = @idx(this["@k"], k); if (i < 0) return false; this["@k"].splice(i, 1); return true; }
+  clear() { this["@k"].splice(0); }
+  forEach(f, t) { const ks = this["@k"]; for (let i = 0; i < ks.length; i++) f.call(t, ks[i], ks[i], this); }
+  values() { return @each(this, 1); }
+  keys() { return @each(this, 1); }
+  entries() { return @each(this, 2); }
+}
+Set.prototype["@iterator"] = Set.prototype.values;
+// Weak collections hold their keys strongly (there is no collector): only the key check differs.
+function @objkey(k) {
+  if (k === null || (typeof k !== "object" && typeof k !== "function")) throw new TypeError("Invalid value used as weak key");
+  return k;
+}
+class WeakMap {
+  constructor(it) { this["@m"] = new Map(); @fill(this, it, e => this.set(e[0], e[1])); }
+  get(k) { return this["@m"].get(k); }
+  set(k, v) { this["@m"].set(@objkey(k), v); return this; }
+  has(k) { return this["@m"].has(k); }
+  delete(k) { return this["@m"].delete(k); }
+}
+class WeakSet {
+  constructor(it) { this["@m"] = new Set(); @fill(this, it, e => this.add(e)); }
+  add(k) { this["@m"].add(@objkey(k)); return this; }
+  has(k) { return this["@m"].has(k); }
+  delete(k) { return this["@m"].delete(k); }
+}

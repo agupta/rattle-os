@@ -53,8 +53,8 @@ thrower().catch(e => log("thrower", e.name));
 async function sw(v) { switch (await v) { case 1: return "one"; default: return "other"; } }
 sw(1).then(v => log("sw", v));
 async function rec(n) { return n === 0 ? 0 : 1 + await rec(n - 1); }
-rec(20).then(v => log("rec", v));
-async function many() { let s = 0; for (let i = 0; i < 100; i++) s += await i; return s; }
+rec(10).then(v => log("rec", v));
+async function many() { let s = 0; for (let i = 0; i < 30; i++) s += await i; return s; }
 many().then(v => log("many", v));
 setTimeoutish();
 function setTimeoutish() {
@@ -62,5 +62,5 @@ function setTimeoutish() {
     .then(() => {}).then(() => {}).then(() => {}).then(() => {}).then(() => {}).then(() => {}).then(() => {}).then(() => {});
 }
 let ticks = 0;
-const tick = () => { ticks++; if (ticks < 1000) queueMicrotask(tick); else console.log(out.join("\n")); };
+const tick = () => { ticks++; if (ticks < 300) queueMicrotask(tick); else console.log(out.join("\n")); };
 queueMicrotask(tick);

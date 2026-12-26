@@ -52,7 +52,7 @@ fn rejects() {
     assert!(error(b"x = 1e") == E_NUMBER);
     assert!(error(b"x = 1e+") == E_NUMBER);
     assert!(error(b"x = 3in y") == E_NUMBER);
-    assert!(error(b"x >>>= 1") == E_CHAR);
+    assert!(error(b"x >>>= 1") == 0);
     assert!(error(b"'abc") == E_STRING);
     assert!(error(b"a b") == E_SEMI);
     assert!(error(b"1 = 2") == E_TARGET);
@@ -63,7 +63,8 @@ fn rejects() {
     assert!(error(b"if (x) class A {}") == E_UNSUPPORTED);
     assert!(error(b"/* x") == E_COMMENT);
     assert!(error(b"x = `abc") == E_TEMPLATE);
-    assert!(error(b"x = a ** 2") == E_CHAR);
+    assert!(error(b"x = a ** 2") == 0);
+    assert!(error(b"x = -a ** 2") == E_UNEXPECTED);
     assert!(error(b"function f() { return\nx }") == 0);
     assert!(error(b"throw\nx") == E_UNEXPECTED);
     assert!(error(b"this = 1") == E_TARGET);
@@ -186,11 +187,11 @@ fn double_numbers() {
     let (k1, t1) = ending(b"throw '' + (9007199254740991 + 2) + ' ' + 1 / 0 + ' ' + -1 / 0 + ' ' + 0 / 0", 1000, big, 100);
     assert!(k1 == 1 && t1.as_slice() == b"9007199254740992 Infinity -Infinity NaN");
     let (k2, t2) = ending(b"throw [0.1 + 0.2, 1e21, 1e-7, -0, 1 / -0, 5 % -3, -5 % 3, 2 ** 0].join()", 1000, big, 100);
-    assert!(k2 == 5 && t2.len() == 0);
+    assert!(k2 == 1 && t2.as_slice() == b"0.30000000000000004,1e+21,1e-7,0,-Infinity,2,-2,1");
     let (k3, t3) = ending(b"throw [0.1 + 0.2, 1e21, 1e-7, -0, 1 / -0, 5 % -3, -5 % 3, 5.5 % 2].join()", 1000, big, 100);
     assert!(k3 == 1 && t3.as_slice() == b"0.30000000000000004,1e+21,1e-7,0,-Infinity,2,-2,1.5");
     let (k4, t4) = ending(b"throw [5 & 3, 5 | 3, 5 ^ 3, ~5, 1 << 31, -8 >> 1, -8 >>> 28, 2 ** 1 | 0].join()", 1000, big, 100);
-    assert!(k4 == 5 && t4.len() == 0);
+    assert!(k4 == 1 && t4.as_slice() == b"1,7,6,-6,-2147483648,-4,15,2");
     let (k5, t5) = ending(b"throw [5 & 3, 5 | 3, 5 ^ 3, ~5, 1 << 31, -8 >> 1, -8 >>> 28, 4294967297 | 0, 1.9 | 0, -1.9 | 0].join()", 1000, big, 100);
     assert!(k5 == 1 && t5.as_slice() == b"1,7,6,-6,-2147483648,-4,15,1,1,-1");
     assert!(ending(b"if (0 / 0 === 0 / 0 || 6 / 3 !== 2 || '1.5' != 1.5 || -0 !== 0 || !(1 / 0 > 1e308)) throw 0", 1000, big, 100).0 == 0);
@@ -421,8 +422,8 @@ const NAMES2: [&[u8]; 2] = [b"console.log", b"nothing"];
 #[test]
 #[partial]
 fn jobs_wait_for_steps() {
-    let limits = Limits { steps: 12000, heap: 1 << 22, depth: 400 };
-    let program = match parse(b"var n = 0, queued = 0; for (let i = 0; i < 1000; i++) { queueMicrotask(() => { n++; }); queued++; }") {
+    let limits = Limits { steps: 400000, heap: 1 << 22, depth: 400 };
+    let program = match parse(b"var n = 0, queued = 0; for (let i = 0; i < 100; i++) { queueMicrotask(() => { n++; var j = 0; while (j < 1000) j++; }); queued++; }") {
         Ok(p) => p,
         Err(_) => {
             assert!(false);
@@ -431,12 +432,16 @@ fn jobs_wait_for_steps() {
     };
     let (mut engine, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
     assert!(ok);
+    // The prelude has run; now enough steps for the top level (100 short iterations) but not
+    // for its jobs (each at least 2000 steps). The job the budget cuts is not resumed (it was
+    // taken off the queue when it started), so each job counts itself first.
+    engine.st.steps = 20000;
     match engine.run_main() {
         Outcome::OutOfSteps => {}
         _ => assert!(false),
     }
     assert!(engine.pending_jobs() > 0);
-    engine.add_steps(100000);
+    engine.add_steps(10_000_000);
     match engine.run_jobs() {
         Outcome::Finished => {}
         _ => assert!(false),
@@ -464,4 +469,18 @@ fn async_syntax() {
     // An await inside a switch's cases, or in the rest of an optional chain.
     assert!(error(b"async function f(x) { switch (x) { case 1: await x } }") == E_UNSUPPORTED);
     assert!(error(b"async function f(x) { return x?.[await x] }") == E_UNSUPPORTED);
+}
+
+/// `**` binds tighter than the other binary operators, to the right, and not after a unary
+/// operator; `**=` and `>>>=` are written out.
+#[test]
+#[partial]
+fn exponent_syntax() {
+    assert!(parses(b"a ** b ** c; (-a) ** b; a ** -b; ++a ** 2; a++ ** 2; x **= 2; y >>>= 1"));
+    assert!(error(b"-a ** b") == E_UNEXPECTED);
+    assert!(error(b"typeof a ** b") == E_UNEXPECTED);
+    assert!(error(b"!a ** b") == E_UNEXPECTED);
+    let (out, threw) = run_console(b"console.log(2 * 3 ** 2, -(2 ** 2), 2 ** 3 ** 2, Math.hypot(3, 4))");
+    assert!(!threw);
+    assert!(out.as_slice() == b"18 -4 512 5\n");
 }

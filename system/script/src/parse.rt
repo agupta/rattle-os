@@ -56,6 +56,8 @@ pub struct Parser {
     next_kind: usize,
     /// How many hidden names the continuation transform (`cps`) made.
     knext: usize,
+    /// Set while the operand of a unary operator is read (`unary` takes it).
+    no_pow: bool,
 }
 
 /// The program of a source, or its first syntax error.
@@ -68,7 +70,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     let fuel = toks.len().saturating_mul(4).saturating_add(64);
     let mut nodes = Vec::new();
     nodes.push(Node::Nothing);
-    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0, fkind: 0, next_kind: 0, knext: 0 };
+    let mut p = Parser { toks, pos: 0, fuel, nodes, lists: Vec::new(), atoms, vars: Vec::new(), loops: 0, switches: 0, in_fn: false, this_used: false, base: 0, defaults: Vec::new(), defaults_this: false, pre: Vec::new(), temps: 0, labels: Vec::new(), label_next: 0, literal_depth: 0, fkind: 0, next_kind: 0, knext: 0, no_pow: false };
     let body = match p.stmts(PARSE_DEPTH, true) {
         Ok(b) => b,
         Err(e) => return Err(e),
@@ -86,7 +88,7 @@ pub fn parse(src: &[u8]) -> Result<Program, SynErr> {
     }
     let vl = p.add_list(ids.as_slice());
     let root = p.add(Node::Func(0, 0, 0, body.0, body.1, vl.0, vl.1, false));
-    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _, fkind: _, next_kind: _, knext: _ } = p;
+    let Parser { toks: _, pos: _, fuel: _, nodes, lists, atoms, vars: _, loops: _, switches: _, in_fn: _, this_used: _, base: _, defaults: _, defaults_this: _, pre: _, temps: _, labels: _, label_next: _, literal_depth: _, fkind: _, next_kind: _, knext: _, no_pow: _ } = p;
     Ok(Program { nodes, lists, atoms, root })
 }
 
@@ -155,6 +157,8 @@ fn written_op(p: usize) -> usize {
     else if p == P_BITXOR_ASSIGN { P_BITXOR }
     else if p == P_SHL_ASSIGN { P_SHL }
     else if p == P_SHR_ASSIGN { P_SHR }
+    else if p == P_USHR_ASSIGN { P_USHR }
+    else if p == P_POW_ASSIGN { P_POW }
     else { 0 }
 }
 
@@ -370,6 +374,15 @@ impl Parser {
     }
 
     /// A call of the function named f with the arguments.
+    /// `a ** b`: a call of the hidden `@pow` (Math.pow's native).
+    fn pow_of(&mut self, a: usize, b: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        let f = self.intern(b"\xEE\x80\x80pow");
+        let two = [a, b];
+        self.call_of(f, two.as_slice())
+    }
+
     fn call_of(&mut self, f: usize, args: &[usize]) -> usize
         ensures { self.new.fuel ≡ self.old.fuel }
     {
@@ -2075,7 +2088,7 @@ impl Parser {
                         let a = self.add(Node::Assign(P_ASSIGN, c, v));
                         return Ok(self.add(Node::Logic(w, c, a)));
                     }
-                    let b = self.add(Node::Bin(w, c, v));
+                    let b = if w == P_POW { self.pow_of(c, v) } else { self.add(Node::Bin(w, c, v)) };
                     return Ok(self.add(Node::Assign(P_ASSIGN, c, b)));
                 }
                 if is_assign_op(p) {
@@ -2164,11 +2177,14 @@ impl Parser {
         }
         let at = self.at();
         let t = self.peek();
+        // Whether this is the operand of a unary operator (then `**` may not follow it).
+        let no_pow = mem::replace(&mut self.no_pow, false);
         if is_kw(t, KW_AWAIT) {
             if self.fkind != 1 {
                 return Err(SynErr { at, what: E_UNSUPPORTED });
             }
             self.bump();
+            self.no_pow = true;
             let e = match self.unary(d - 1) {
                 Ok(e) => e,
                 Err(e) => return Err(e),
@@ -2180,11 +2196,41 @@ impl Parser {
             Tok::Kw(k, _) => if k == KW_TYPEOF { KW_TYPEOF + 100 } else if k == KW_DELETE || k == KW_VOID { k + 100 } else { 0 },
             _ => 0,
         };
-        if op == 0 {
-            return self.postfix(d - 1);
+        if op == 0 || op == P_INC || op == P_DEC {
+            // An update expression, then perhaps `** b` (right-associative: b is a unary
+            // expression, itself perhaps with `**`).
+            let e = if op == 0 {
+                match self.postfix(d - 1) {
+                    Ok(e) => e,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.bump();
+                let x = match self.postfix(d - 1) {
+                    Ok(e) => e,
+                    Err(e) => return Err(e),
+                };
+                if !self.is_target(x) {
+                    return Err(SynErr { at, what: E_TARGET });
+                }
+                self.add(Node::Update(op, true, x))
+            };
+            if !is_punct(self.peek(), P_POW) {
+                return Ok(e);
+            }
+            if no_pow {
+                return Err(unexpected(self.at()));
+            }
+            self.bump();
+            let b = match self.unary(d - 1) {
+                Ok(b) => b,
+                Err(e) => return Err(e),
+            };
+            return Ok(self.pow_of(e, b));
         }
         if op == KW_DELETE + 100 || op == KW_VOID + 100 {
             self.bump();
+            self.no_pow = true;
             let e = match self.unary(d - 1) {
                 Ok(e) => e,
                 Err(e) => return Err(e),
@@ -2212,16 +2258,11 @@ impl Parser {
             };
         }
         self.bump();
+        self.no_pow = true;
         let e = match self.unary(d - 1) {
             Ok(e) => e,
             Err(e) => return Err(e),
         };
-        if op == P_INC || op == P_DEC {
-            if !self.is_target(e) {
-                return Err(SynErr { at, what: E_TARGET });
-            }
-            return Ok(self.add(Node::Update(op, true, e)));
-        }
         Ok(self.add(Node::Unary(op, e)))
     }
 
