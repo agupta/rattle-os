@@ -90,6 +90,32 @@ changes); a script's `<!-- <script> -->` states; style content at the end of inp
 `title`, which is now shown as written (`# Inline <b>styles</b> and links`): that page relied on
 the old tokenizer reading markup in `title`.
 
+### Conformance corpus (`src/toktests.rt`, `model/reftok.py`, `model/gen_toktests.py`, wave 55)
+
+373 tokenizer cases in the style of html5lib's tokenizer tests (an input and the token list it
+gives), written here: html5lib is not on this machine and no case is copied from it.
+
+- 100 hand-worked cases (`HAND`): an input and the tokens worked out by hand from the
+  standard's tokenizer states, covering data, tag open, end tag open, tag name, the attribute
+  states (unquoted, quoted, missing values, `=` first, duplicates, `/`), bogus comments, the
+  comment states (`<!-->`, `<!--->`, `--!>`, `--!`, EOF after `-` and `--`), DOCTYPE, RCDATA,
+  RAWTEXT, script data with escapes, PLAINTEXT, NUL, CR and CRLF, references, and EOF in each.
+- 153 more inputs (`MORE`) whose tokens are those of `model/reftok.py`, and 120 random inputs
+  from HTML-like pieces (fixed seed).
+- `model/reftok.py` is a separate reference tokenizer, written from the standard's
+  tokenization section in another style (lookahead by position instead of a byte machine; its
+  character references read Python's `html.entities.html5` directly). The generator stops if a
+  hand-worked case disagrees with it. The Rattle test checks html's tokenizer against every
+  case (`tools/rbuild test //html:all`).
+- Informative only (not a gate): `python3 model/gen_toktests.py --compare` compares the
+  reference tokenizer with Python's `html.parser`. They differ on 139 of the 373 cases, all
+  where `html.parser` is not the standard's tokenizer: it keeps CR and NUL; keeps duplicate
+  attributes; reads markup inside `title`, `textarea`, `xmp`, `iframe`, `noembed`,
+  `noframes` and `plaintext`; gives `script`/`style` content as text (html gives a `Comment`
+  token by design); has no script escape states (`<!--<script>` inside a script); ends
+  comments only at `-->` (not `--!>`, `<!-->`); reads `</ x>` as an end tag and `<a\0b>` as
+  text; and treats unfinished markup at the end of the input in its own way.
+
 ### Encodings (`specs/Encoding.antt`, `src/encoding.rt`, wave 55)
 
 A page's bytes are decoded to UTF-8 before tokenizing by the new entry points `decode_page`,
