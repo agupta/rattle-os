@@ -338,13 +338,25 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 
 - (Wave 46) `parse_bw`: `result.rules ≡ specs.parse_bw width bytes.now`; `parse_inline_b`,
   `computed_box`, `initial_box`: `≡` their specs (`specs/Sheet.antt`, `specs/BoxVal.antt`,
-  `specs/BoxCascade.antt`). Totality as for wave 42 (folds of total steps). The old modes are
+  `specs/BoxCascade.antt`); `ua_box_text`: `result ≡ specs.ua_box_text`, `ua_box`:
+  `result.rules ≡ specs.parse_bw 1008 specs.ua_box_text` (`specs/BoxUa.antt`); `to_boxes`:
+  `result ≡ specs.to_boxes b.now list_number` (`specs/ToBoxes.antt`), total (no loops, every
+  cast proved in range). Totality as for wave 42 (folds of total steps). The old modes are
   untouched: the reader calls `decl_x s.bx` where it called `decl_of`, `decl_x false n v =
   decl_of n v`, and `lx0`, `lx_inline` have `bx = false`. **No theorem restated.** New theorems
   in `proofs/BoxCascade.antt`: `wins-inline-b` and `wins-rule-b`, the maximum theorems for
   the box cascade's winners table `wins_b` (79 properties), each declaration offered as read for
   the element (`eff_b`), which keeps its property and its importance (`eff_b-same`), so its rank
   (`eff_b-rank`).
+
+- (Wave 46) Mutation checks, each made alone and restored (`css.dev --only`, and a build for the
+  last): `blen_u` pt as 3/4 (`boxval-blen_u` goal fails); `lcomp` em of the root size
+  (`boxcascade-lcomp`); `fsv` larger as 5/4 (`boxcascade-fsv`); `rpx` with +49
+  (`toboxes-rpx`); `Lx::new` with `bx: true`, the old reader in box mode (`sheet-impl-Lx-new`);
+  the UA text with `body{margin:9px}` (`ua-ua_box_text`); `to_boxes` bold from 500
+  (`toboxes-to_boxes`); spec and code of `eff_b` both dropping a pending declaration's
+  importance (code ≡ spec still holds; `eff_b-same`, the step of `wins-inline-b` and
+  `wins-rule-b`, fails to check). All were caught.
 
 ## Tested only
 
@@ -384,6 +396,11 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   specificity, order of appearance), inheritance, `inherit`, `initial`, `unset`, `smaller`,
   `larger`, shorthands, error recovery.
 
+- (Wave 46) That the box specs say what CSS says (units, keyword sizes, shorthand expansion,
+  the font-size chain, the UA sheet's values, the `to_boxes` mapping) is checked only by the hand
+  tests (`box_values`, `box_cascade`, `box_fonts`, `ua_box_sheet`, `to_boxes_examples`,
+  `box_others`) and by the model, which was written from the specs.
+
 ## Not established, and differences from the standards
 
 - Not compared with any browser or reference engine (none is installed).
@@ -419,6 +436,16 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 - The style of an element whose ancestor has `display: none` is computed as usual; the caller
   decides not to show it.
 
+- (Wave 46) Not read: `calc()` and other functions; `font` with the line height as a separate
+  word (`12px / 1.5`: only `12px/1.5` glued); `overflow` with two values; the elliptical
+  `border-radius` (`a / b`); `font-size` and `line-height` keywords beyond those listed
+  (`math`, `-webkit-*`); `font-stretch` words in `font` (the declaration is dropped); system
+  fonts (`font: caption`); `ex`/`ch` are taken as 0.5em, not measured. Font families other than
+  the listed names are class 0. Border styles other than none/hidden are kept as their codes;
+  the caller decides how to draw them (boxes draws every border solid).
+- (Wave 46) `to_boxes` loses: negative margins (0), % paddings (0), `max-*: none` vs `auto`
+  (both boxes' auto), per-side border colours (one colour), border styles, line-height `normal`
+  (0), `visibility: hidden` (see above), and everything boxes has no field for.
 - (Wave 46) Box mode: `MAX_DECLS` (100) counts the old and the box declarations together, so a
   rule with many shorthands keeps fewer properties in box mode than it has. `calc()`, `min()`,
   `max()`, `clamp()` and other functions are not lengths (the declaration is dropped).
