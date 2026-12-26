@@ -1,9 +1,14 @@
 #![targets("x86_64-linux")]
 
+//! `font_demo render OUT FONT...`: sets a paragraph at several sizes in each FONT and writes the
+//! page as a binary PPM (P6) file OUT.
+//!
 //! `font_demo dump FONT PX OUT`: parses FONT and writes, for each code point 32..=255, its glyph,
 //! advance and bitmap at PX pixels to OUT (`model/check.py` compares every byte with the Python
-//! model of the specs). Parsing, outlines and rasterising are proved by `font`'s contracts; here
-//! the I/O is merely proved safe.
+//! model of the specs).
+//!
+//! Parsing, outlines, rasterising, kerning and measuring are proved by `font`'s contracts; the
+//! line breaking and compositing here are merely proved safe.
 
 use std::io;
 use std::os::linux;
@@ -103,6 +108,19 @@ fn number(digits: &[u8]) -> u64
     v
 }
 
+/// The part of a path after its last slash.
+fn base_name(p: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in p {
+        if b == b'/' {
+            out = Vec::new();
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
 #[total]
 fn put32(out: &mut Vec<u8>, v: u64) {
     let w = v % 4294967296;
@@ -145,6 +163,222 @@ fn dump(face: &font::Face, px: u32) -> Vec<u8> {
     out
 }
 
+const W: u64 = 1500;
+const H: u64 = 3100;
+
+/// A page: grey levels, row after row.
+#[derive(Drop)]
+struct Page {
+    px: Vec<u8>,
+}
+
+fn new_page() -> Page {
+    let mut px = Vec::new();
+    px.resize((W * H) as usize, 255);
+    Page { px }
+}
+
+/// Darkens the page under glyph g with its pen at (x, base).
+fn draw(page: &mut Page, g: &font::Glyph, x: u64, base: u64) {
+    if g.left < -100000 || g.left > 100000 || g.top < -100000 || g.top > 100000 || g.w > 4096 || g.h > 4096 {
+        return;
+    }
+    if x > 100000 || base > 100000 {
+        return;
+    }
+    let x0 = x as i64 + g.left;
+    let y0 = base as i64 - g.top;
+    let mut r: u64 = 0;
+    while r < g.h {
+        let mut c: u64 = 0;
+        while c < g.w {
+            let px = x0 + c as i64;
+            let py = y0 + r as i64;
+            let k = (r * g.w + c) as usize;
+            if px >= 0 && py >= 0 && (px as u64) < W && (py as u64) < H && k < g.alpha.len() {
+                let i = (py as u64 * W + px as u64) as usize;
+                if i < page.px.len() {
+                    let a = g.alpha[k] as u64;
+                    let v = page.px[i] as u64;
+                    page.px[i] = (v * (255 - a) / 255) as u8;
+                }
+            }
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+/// The width of the code points in 1/64 pixel, with kerning.
+fn width64(f: &font::Face, cps: &[u32], px: u32) -> i64 {
+    let mut w: i64 = 0;
+    let mut prev: u64 = 0;
+    let mut i: usize = 0;
+    while i < cps.len() && w < 1000000000 && w > -1000000000 {
+        let g = font::glyph_id(f, cps[i]);
+        w = w + font::advance64(f, g, px) as i64;
+        let k = font::kerning(f, prev, g, px);
+        if i > 0 && k > -100000000 && k < 100000000 {
+            w = w + k;
+        }
+        prev = g;
+        i += 1;
+    }
+    w
+}
+
+/// Sets the code points in lines at most `right` pixels wide from x = `left`, starting with the
+/// baseline at `base`; returns the baseline after the last line.
+fn set_text(page: &mut Page, font: &mut font::Font, cps: &[u32], px: u32, left: u64, right: u64, base: u64) -> u64 {
+    let m = font::metrics(&font.face, px);
+    if m.ascent > 10000 || m.descent > 10000 || m.line_gap > 10000 || left > 100000 || right > 100000 {
+        return base;
+    }
+    let line = m.ascent + m.descent + m.line_gap;
+    let mut y = base;
+    let mut pen: i64 = (left * 64) as i64;
+    let limit: i64 = (right * 64) as i64;
+    let mut prev: u64 = 0;
+    let mut first = true;
+    let mut i: usize = 0;
+    while i < cps.len() && y < 1000000 && pen < 100000000 && pen > -100000000 {
+        // the next word, with the spaces after it
+        let mut j = i;
+        while j < cps.len() && cps[j] != 32 {
+            j += 1;
+        }
+        while j < cps.len() && cps[j] == 32 {
+            j += 1;
+        }
+        if j > cps.len() || i > j {
+            return y;
+        }
+        let word = cps.split_at(j).0.split_at(i).1;
+        let ww = width64(&font.face, word, px);
+        if ww > 1000000000 || ww < -1000000000 {
+            return y;
+        }
+        if !first && pen + ww > limit {
+            y = y + line;
+            pen = (left * 64) as i64;
+            first = true;
+        }
+        let mut k: usize = 0;
+        while k < word.len() && pen < 100000000 && pen > -100000000 {
+            let g = font::glyph_id(&font.face, word[k]);
+            let kk = font::kerning(&font.face, prev, g, px);
+            if !first && kk > -100000000 && kk < 100000000 {
+                pen = pen + kk;
+            }
+            match font.glyph(g, px) {
+                Some(b) => {
+                    if pen >= 0 && pen < 1000000000 {
+                        draw(page, &b, ((pen + 32) / 64) as u64, y);
+                    }
+                }
+                None => {}
+            }
+            if pen < 1000000000 && pen > -1000000000 {
+                pen = pen + font::advance64(&font.face, g, px) as i64;
+            }
+            prev = g;
+            first = false;
+            k += 1;
+        }
+        i = j;
+    }
+    if y < 1000000 { y + line } else { y }
+}
+
+fn digits(out: &mut Vec<u8>, v: u64) {
+    if v >= 10 {
+        digits(out, v / 10);
+    }
+    out.push(b'0' + (v % 10) as u8);
+}
+
+const SAMPLE: &[u8] = b"The quick brown fox jumps over the lazy dog. Sphinx of black quartz, judge my vow! Kerning: AV, To, Wa, Ty, LT, P. \xe2\x80\x94 fa\xc3\xa7ade, na\xc3\xafve caf\xc3\xa9, r\xc3\xa9sum\xc3\xa9, \xc2\xabGr\xc3\xbc\xc3\x9fe\xc2\xbb, \xc2\xa9 2026, 0123456789 (\xc2\xbd + \xc2\xbc = \xc2\xbe) \xc2\xb1\xc2\xb5\xc2\xb6\xc2\xa7. Ill-formed UTF-8 shows as U+FFFD: [\xff].";
+
+fn render(out: &[u8], mut given: Vec<font::Font>, mut given_names: Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+{
+    let mut page = new_page();
+    let mut y: u64 = 40;
+    let sample = gfx::utf8::decode(SAMPLE);
+    let mut fonts = Vec::new();
+    let mut names = Vec::new();
+    loop {
+        match (given.pop(), given_names.pop()) {
+            (Some(a), Some(b)) => {
+                fonts.push(a);
+                names.push(b);
+            }
+            _ => break,
+        }
+    }
+    loop {
+        let (mut ft, name) = match (fonts.pop(), names.pop()) {
+            (Some(a), Some(b)) => (a, b),
+            _ => break,
+        };
+        if y >= 100000 {
+            break;
+        }
+        let sizes: [u32; 4] = [12, 16, 24, 36];
+        let mut label = Vec::new();
+        label.extend_from_slice(&name);
+        label.extend_from_slice(b" \xe2\x80\x94 12, 16, 24 and 36 px; this label is 18 px and ");
+        let lw = font::measure(&ft.face, &label, 18);
+        digits(&mut label, lw as u64);
+        label.extend_from_slice(b" px wide by measure()");
+        let lcp = gfx::utf8::decode(&label);
+        let m18 = font::metrics(&ft.face, 18);
+        if m18.ascent < 1000 {
+            y = y + m18.ascent;
+        }
+        y = set_text(&mut page, &mut ft, &lcp, 18, 30, 1470, y);
+        let mut s: usize = 0;
+        while s < 4 && y < 100000 {
+            let m = font::metrics(&ft.face, sizes[s]);
+            if m.ascent < 1000 {
+                y = y + m.ascent;
+            }
+            y = set_text(&mut page, &mut ft, &sample, sizes[s], 30, 1470, y);
+            s += 1;
+        }
+        if y < 100000 {
+            y = y + 30;
+        }
+    }
+    let file = match c_path(out) {
+        Some(p) => match create(&p) {
+            Some(x) => x,
+            None => return false,
+        },
+        None => return false,
+    };
+    let mut head = Vec::new();
+    head.extend_from_slice(b"P6\n");
+    digits(&mut head, W);
+    head.push(b' ');
+    digits(&mut head, H);
+    head.extend_from_slice(b"\n255\n");
+    match io::write_all(file, &head) {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    let mut rgb = Vec::new();
+    for &v in page.px.as_slice() {
+        rgb.push(v);
+        rgb.push(v);
+        rgb.push(v);
+    }
+    match io::write_all(file, &rgb) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
 fn main() -> u8
     always io { ⊤ }
 {
@@ -157,6 +391,42 @@ fn main() -> u8
             return 2;
         }
     };
+    if mode == b"render" {
+        let out = match arguments.next_bytes() {
+            Some(o) => o,
+            None => return 2,
+        };
+        let mut fonts = Vec::new();
+        let mut names = Vec::new();
+        loop {
+            let name = match arguments.next_bytes() {
+                Some(n) => n,
+                None => break,
+            };
+            let path = match c_path(name) {
+                Some(p) => p,
+                None => return 2,
+            };
+            let bytes = match read_file(&path) {
+                Some(b) => b,
+                None => {
+                    say(b"font_demo: can't read a font\n");
+                    return 1;
+                }
+            };
+            match font::parse(bytes) {
+                Some(face) => {
+                    fonts.push(font::Font::new(face));
+                    names.push(base_name(name));
+                }
+                None => {
+                    say(b"font_demo: a font is refused\n");
+                    return 1;
+                }
+            }
+        }
+        return if render(out, fonts, names) { 0 } else { 1 };
+    }
     if mode != b"dump" {
         say(b"font_demo: dump FONT PX OUT\n");
         return 2;
