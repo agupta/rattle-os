@@ -740,7 +740,7 @@ differ from node.
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
   by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
-- The evaluator's behaviour: the corpus (`corpus/*.js`, 44 programs: arithmetic, strings,
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 59 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
   error; and from wave 24 `doubles` (fractions, NaN, Infinity, -0, rounding), `bitwise`,
@@ -753,7 +753,7 @@ differ from node.
 the elementary Math functions); and from wave 43 the multi-script programs `redeclare`,
 `unhandled`, `checkpoint` (run by `run_scripts`, node by `gen/multi.js`) and `symbols`,
 `class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`; and from wave 49
-`attributes`, `to_primitive`, `errors_wave49`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`attributes`, `to_primitive`, `errors_wave49`, `async_iter`, `numbers_wave49`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
