@@ -1,0 +1,276 @@
+-- The item list of a page (README "The item list"): a walk of the dom tree in document order that
+-- computes each element's box style with css's cascade on the element's real path and kin, its
+-- style attribute, its parent's box style and custom properties, and writes boxes' items.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_or, set
+from std.List use foldl
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.html.types use Attr
+from Rattle.html.specs.Bytes use same
+from Rattle.html.specs.Forms use lows, attr_or, has_attr
+from Rattle.css.types use El, Kin, Sheet, Decl, Var, BoxStyle, Len
+from Rattle.css.specs.BoxCascade use computed_box, initial_box
+from Rattle.css.specs.Cascade use env_k
+from Rattle.css.specs.Sheet use parse_inline_b
+from Rattle.css.specs.ToBoxes use to_boxes, blen, rpx
+from Rattle.boxes.types use Style as BStyle, Len as BLen, Ext, Item, Open, OpenX, Close, Text, Image, Img
+from Rattle.dom.types use Data, DDoc, DEl, DText, DComment, Shape
+from Rattle.dom.specs.Tree use up_of, kids_of
+from Rattle.dom.specs.Dom use data_at, sadd
+from Rattle.dom.specs.Ops use is_el, tag_of, attrs_of, el_at, or0, path, below, text_content
+from Rattle.render.types use Task, Frame, Walk
+from Rattle.render.specs.Text use n_img, n_br, n_li, n_ol, n_option, n_style, a_value, a_start, a_width,
+    a_height, a_type, a_checked, a_selected, a_placeholder, unrendered, is_ctl, num_of, tx, input_text,
+    s_arrow, n_input, n_select
+
+-- ---- Siblings (css's `Kin`)
+--
+-- Node n's parent (the document if it has none) and the children of that parent.
+abbrev pub par_of : Shape → ℕ → ℕ
+par_of s n = or0 (up_of s.ups n)
+
+abbrev pub sibs : Shape → ℕ → List ℕ
+sibs s n = kids_of s.kids (par_of s n)
+
+-- The position of n in a list (its length if n is not there).
+abbrev pub pos_in : ℕ → List ℕ → ℕ
+pos_in n [] = 0
+pos_in n (k ∷ r) = cond (eqb k n) 0 (suc (pos_in n r))
+
+-- The element nodes among ks[0 .. i), nearest to i first, at most c of them.
+abbrev pub bkc : List Data → Shape → List ℕ → ℕ → ℕ → List El
+bkc ds s ks zero c = []
+bkc ds s ks (suc i) zero = []
+bkc ds s ks (suc i) (suc c) =
+    cond (is_el (data_at ds (get_or ks i 0))) (el_at ds s (get_or ks i 0) ∷ bkc ds s ks i c) (bkc ds s ks i (suc c))
+
+abbrev pub cnt_els : List Data → List ℕ → ℕ
+cnt_els ds [] = 0
+cnt_els ds (k ∷ r) = cond (is_el (data_at ds k)) (suc (cnt_els ds r)) (cnt_els ds r)
+
+-- At most this many siblings before an element are given to the selectors (as html's `sy_cap`).
+abbrev pub kin_cap : ℕ
+kin_cap = 32
+
+abbrev pub kin_at : List Data → Shape → ℕ → Kin
+kin_at ds s n = record { before = bkc ds s (sibs s n) (pos_in n (sibs s n)) kin_cap; count = cnt_els ds (sibs s n) }
+
+-- The kin of n and of each of its ancestors, as dom's `path` lists them (same walk, same fuel).
+abbrev pub kins_go : List Data → Shape → ℕ → ℕ → List Kin
+kins_go ds s zero n = []
+kins_go ds s (suc f) n =
+    cond (eqb n 0 || not (is_el (data_at ds n))) [] (kin_at ds s n ∷ kins_go ds s f (or0 (up_of s.ups n)))
+
+abbrev pub kins : List Data → Shape → ℕ → List Kin
+kins ds s n = kins_go ds s (length ds) n
+
+-- ---- The box style of an element
+--
+-- What the walk keeps for an element it has opened: its box style and custom properties.
+abbrev pub frame0 : Frame
+frame0 = record { b = initial_box 0 0; env = [] }
+
+abbrev pub frame_at : List Frame → ℕ → Frame
+frame_at fs i = get_or fs i frame0
+
+abbrev pub style_text : List Attr → List ℕ
+style_text a = attr_or n_style a
+
+abbrev pub mk_frame : List Sheet → List El → List Kin → List (List ℕ) → List Decl → BoxStyle → List Var → Frame
+mk_frame sh p ks its d pb e = record { b = computed_box sh p ks its d pb e; env = e }
+
+-- Element n's frame under its parent's frame pf (css README, "From a page to boxes input"):
+-- env = env_k(sheets, path, kin, its, d, parent env), b = computed_box(sheets, path, kin, its,
+-- d, parent box, env), with (d, its) = parse_inline_b(style attribute), path and kin n's own.
+unfoldable pub el_frame : List Sheet → List Data → Shape → ℕ → Frame → Frame
+el_frame sh ds s n pf =
+    mk_frame sh (path ds s n) (kins ds s n) (parse_inline_b (style_text (attrs_of (data_at ds n)))).1
+      (parse_inline_b (style_text (attrs_of (data_at ds n)))).0 pf.b
+      (env_k sh (path ds s n) (kins ds s n) (parse_inline_b (style_text (attrs_of (data_at ds n)))).1
+        (parse_inline_b (style_text (attrs_of (data_at ds n)))).0 pf.env)
+
+-- ---- List numbers: an `li` with a `value` attribute takes it; the first `li` of an `ol` with
+-- `start` takes that; else 0 (boxes counts on from the item before).
+abbrev pub li_before : List Data → ℕ → List ℕ → Bool
+li_before ds n [] = false
+li_before ds n (k ∷ r) = cond (eqb k n) false (cond (same (tag_of (data_at ds k)) n_li) true (li_before ds n r))
+
+abbrev pub lnum : List Data → Shape → ℕ → ℕ
+lnum ds s n =
+    cond (has_attr a_value (attrs_of (data_at ds n))) (num_of (attr_or a_value (attrs_of (data_at ds n))))
+      (cond (same (tag_of (data_at ds (par_of s n))) n_ol && has_attr a_start (attrs_of (data_at ds (par_of s n)))
+             && not (li_before ds n (sibs s n)))
+        (num_of (attr_or a_start (attrs_of (data_at ds (par_of s n))))) 0)
+
+-- ---- What boxes' `Style` lacks, from the box style (boxes' `Ext`)
+abbrev pub fam_of : ℕ → ℕ
+fam_of f = cond (eqb f 1) 1 (cond (eqb f 3) 2 0)
+
+-- css's lines (1 underline, 2 overline, 4 line-through) to boxes' (1, 4, 2).
+abbrev pub deco_of : ℕ → ℕ
+deco_of l = l % 2 + (l / 4 % 2) * 2 + (l / 2 % 2) * 4
+
+-- css's vertical-align keywords (0 baseline, 1 sub, 2 super, 3 text-top, 4 text-bottom, 5 middle,
+-- 6 top, 7 bottom) to boxes' (0 baseline, 1 top, 2 middle, 3 bottom, 4 text-top, 5 text-bottom);
+-- sub, super and lengths as baseline.
+abbrev pub va_code : ℕ → ℕ
+va_code v = cond (eqb v 3) 4 (cond (eqb v 4) 5 (cond (eqb v 5) 2 (cond (eqb v 6) 1 (cond (eqb v 7) 3 0))))
+
+abbrev pub va_of : Len → ℕ
+va_of l = cond (eqb l.kind 13) (va_code l.v) 0
+
+abbrev pub ext_of : BoxStyle → Ext
+ext_of b = record {
+    family = fam_of b.font_family;
+    italic = not (eqb b.base.italic 0);
+    valign = va_of b.vertical_align;
+    decoration = deco_of b.base.lines;
+    text_indent = blen b.text_indent;
+    letter_spacing = 0;
+    word_spacing = 0;
+    overflow = cond (eqb b.overflow 0) 0 1;
+    hidden = eqb b.base.visibility 1;
+    opacity = min (b.opacity * 255 / 100) 255;
+    radius = cond (eqb b.radius_tl.kind 1) (rpx b.radius_tl.v) 0;
+    marker_outside = false;
+  }
+
+-- ---- Images: id is the image's place among the page's `img` elements in document order (the
+-- order of `img_nodes`, which is the order the caller's picture table follows).
+abbrev pub imgs_in : List Data → List ℕ → List ℕ
+imgs_in ds [] = []
+imgs_in ds (n ∷ r) = cond (same (tag_of (data_at ds n)) n_img) (n ∷ imgs_in ds r) (imgs_in ds r)
+
+abbrev pub img_nodes : List Data → Shape → List ℕ
+img_nodes ds s = imgs_in ds (below ds s 0)
+
+abbrev pub img_id : List ℕ → ℕ → ℕ
+img_id ims n = min (pos_in n ims) 4294967295
+
+-- The picture's intrinsic size (0 × 0 if the table has no entry).
+abbrev pub isz : List (ℕ × ℕ) → ℕ → ℕ × ℕ
+isz sz i = get_or sz i (0, 0)
+
+-- HTML's `width` and `height` attributes, as pixels where the style leaves the size auto.
+abbrev pub hint : List Attr → List ℕ → BLen → BLen
+hint a nm l = cond (eqb l.kind 0 && has_attr nm a) (record { kind = 1; v = num_of (attr_or nm a) }) l
+
+abbrev pub img_style : BStyle → List Attr → BStyle
+img_style bs a = record bs { width = hint a a_width bs.width; height = hint a a_height bs.height }
+
+-- ---- Form controls: the text a control shows (static appearance).
+abbrev pub first_opt : List Data → List ℕ → Option ℕ
+first_opt ds [] = None
+first_opt ds (k ∷ r) = cond (same (tag_of (data_at ds k)) n_option) (Some k) (first_opt ds r)
+
+abbrev pub sel_opt : List Data → List ℕ → Option ℕ
+sel_opt ds [] = None
+sel_opt ds (k ∷ r) =
+    cond (same (tag_of (data_at ds k)) n_option && has_attr a_selected (attrs_of (data_at ds k))) (Some k) (sel_opt ds r)
+
+abbrev pub or_opt : Option ℕ → Option ℕ → Option ℕ
+or_opt None b = b
+or_opt (Some x) b = Some x
+
+abbrev pub opt_txt : List Data → Shape → Option ℕ → List ℕ
+opt_txt ds s None = []
+opt_txt ds s (Some k) = text_content ds s k
+
+-- An input's text by its type; a select's chosen option (the first with `selected`, else the
+-- first) and an arrow; a textarea's text.
+abbrev pub ctl_text : List Data → Shape → ℕ → List ℕ → List Attr → List ℕ
+ctl_text ds s n t a =
+    cond (same t n_input)
+      (input_text (lows (attr_or a_type a)) (attr_or a_value a) (attr_or a_placeholder a) (has_attr a_checked a))
+      (cond (same t n_select)
+        (opt_txt ds s (or_opt (sel_opt ds (below ds s n)) (first_opt ds (below ds s n))) ++ s_arrow)
+        (text_content ds s n))
+
+-- ---- The walk
+--
+-- A stack of tasks whose top is its last entry: visit node n under frame fr, or (leave) close
+-- element n. Visiting the document pushes its children; a text node writes its text (with its
+-- parent's text-transform); a comment nothing; an element: nothing if it is unrendered or its
+-- display is none; else an image writes `Img`, a `br` an inline pre-line element holding a line
+-- feed, a form control an element holding its text; any other element writes `OpenX`, keeps its
+-- frame, and pushes its leave task and then its children (the first on top).
+abbrev pub task0 : Task
+task0 = record { n = 0; leave = true; fr = 0 }
+
+abbrev pub top_t : List Task → Task
+top_t ts = get_or ts (length ts - 1) task0
+
+abbrev pub pop_t : Walk → Walk
+pop_t w = record w { todo = take (length w.todo - 1) w.todo }
+
+abbrev pub put : Walk → Item → ℕ → Walk
+put w it n = record w { items = w.items ++ [ it ]; idx = w.idx ++ [ n ] }
+
+abbrev pub put3 : Walk → Item → Item → ℕ → Walk
+put3 w o t n = put (put (put w o n) t n) Close n
+
+abbrev pub kid_tasks : ℕ → List ℕ → List Task
+kid_tasks fi [] = []
+kid_tasks fi (k ∷ ks) = kid_tasks fi ks ++ [ record { n = k; leave = false; fr = fi } ]
+
+abbrev pub open_el : Walk → ℕ → Frame → BStyle → List ℕ → Walk
+open_el w n fr bs kids =
+    put (record w { frames = w.frames ++ [ fr ];
+                    todo = (w.todo ++ [ record { n = n; leave = true; fr = 0 } ]) ++ kid_tasks (length w.frames) kids })
+      (OpenX bs (ext_of fr.b)) n
+
+abbrev pub br_style : BStyle → BStyle
+br_style bs = record bs { display = 0; white_space = 4 }
+
+abbrev pub v_kind : List Data → Shape → List (ℕ × ℕ) → List ℕ → Walk → ℕ → List ℕ → List Attr → Frame → BStyle → Walk
+v_kind ds s sz ims w n t a fr bs =
+    cond (same t n_img)
+      (put w (Img (img_style bs a) (isz sz (img_id ims n)).0 (isz sz (img_id ims n)).1 (img_id ims n)) n)
+      (cond (same t n_br) (put3 w (OpenX (br_style bs) (ext_of fr.b)) (Text [ 10 ]) n)
+        (cond (is_ctl t) (put3 w (OpenX bs (ext_of fr.b)) (Text (ctl_text ds s n t a)) n)
+          (open_el w n fr bs (kids_of s.kids n))))
+
+abbrev pub v_box : List Data → Shape → List (ℕ × ℕ) → List ℕ → Walk → ℕ → List ℕ → List Attr → Frame → Walk
+v_box ds s sz ims w n t a fr =
+    cond (eqb (to_boxes fr.b (lnum ds s n)).display 3) w (v_kind ds s sz ims w n t a fr (to_boxes fr.b (lnum ds s n)))
+
+abbrev pub v_el : List Sheet → List Data → Shape → List (ℕ × ℕ) → List ℕ → Walk → ℕ → ℕ → List ℕ → List Attr → Walk
+v_el sh ds s sz ims w n fi t a =
+    cond (unrendered t) w (v_box ds s sz ims w n t a (el_frame sh ds s n (frame_at w.frames fi)))
+
+abbrev pub v_node : List Sheet → List Data → Shape → List (ℕ × ℕ) → List ℕ → Walk → ℕ → ℕ → Data → Walk
+v_node sh ds s sz ims w n fi DDoc = record w { todo = w.todo ++ kid_tasks fi (kids_of s.kids n) }
+v_node sh ds s sz ims w n fi (DEl t a) = v_el sh ds s sz ims w n fi t a
+v_node sh ds s sz ims w n fi (DText x) = put w (Text (tx (frame_at w.frames fi).b.base.transform x)) n
+v_node sh ds s sz ims w n fi (DComment c) = w
+
+abbrev pub visit : List Sheet → List Data → Shape → List (ℕ × ℕ) → List ℕ → Walk → Task → Walk
+visit sh ds s sz ims w t = cond t.leave (put w Close t.n) (v_node sh ds s sz ims w t.n t.fr (data_at ds t.n))
+
+abbrev pub wstep : List Sheet → List Data → Shape → List (ℕ × ℕ) → List ℕ → Walk → Walk
+wstep sh ds s sz ims w = visit sh ds s sz ims (pop_t w) (top_t w.todo)
+
+abbrev pub wgo : List Sheet → List Data → Shape → List (ℕ × ℕ) → List ℕ → ℕ → Walk → Walk
+wgo sh ds s sz ims zero w = w
+wgo sh ds s sz ims (suc f) w = cond (eqb (length w.todo) 0) w (wgo sh ds s sz ims f (wstep sh ds s sz ims w))
+
+abbrev pub walk0 : ℕ → ℕ → Walk
+walk0 vw vh = record {
+    items = []; idx = [];
+    todo = [ record { n = 0; leave = false; fr = 0 } ];
+    frames = [ record { b = initial_box vw vh; env = [] } ];
+  }
+
+-- Each node is visited once and each element left once in a tree: twice the nodes and 2 more.
+abbrev pub wfuel : List Data → ℕ
+wfuel ds = sadd (sadd (length ds) (length ds)) 2
+
+-- The walk from the document with an empty stack of open elements, for viewport vw × vh px.
+abbrev pub items_w : List Sheet → List Data → Shape → List (ℕ × ℕ) → ℕ → ℕ → Walk
+items_w sh ds s sz vw vh = wgo sh ds s sz (img_nodes ds s) (wfuel ds) (walk0 vw vh)

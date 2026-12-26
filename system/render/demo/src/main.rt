@@ -1,0 +1,584 @@
+#![targets("x86_64-linux")]
+
+//! `render_demo PAGE.html OUT.ppm [WIDTH] [--fonts DIR] [--css FILE…] [--img FILE…]`
+//!
+//! Renders an HTML page with `render` (dom, css cascade, boxes layout and painting) and writes it
+//! as a binary PPM (P6) as tall as the page (at most 8192 px). WIDTH defaults to 800 px.
+//!
+//! - `--fonts DIR`: the DejaVu faces in DIR (`DejaVuSans.ttf`, `-Bold`, `-Oblique`,
+//!   `DejaVuSerif.ttf`, `DejaVuSansMono.ttf`, `-Bold`); without it, the console font.
+//! - `--css FILE…`: the texts of the page's linked sheets, in the order of `render::sheet_links`
+//!   (and then of their `@import`s, as `render::page_sheets` takes them); without it, each linked
+//!   sheet (and each `@import`) is read from the file its address names, relative to the page.
+//! - `--img FILE…`: the pictures of the page's `img` elements in document order; without it each
+//!   `src` is read relative to the page. PNG, JPEG and GIF are decoded; a picture that is missing
+//!   or does not decode is drawn as a grey square.
+//!
+//! It prints the page's title, height, item count and links to standard output. The work is
+//! proved by render's, boxes' and css's contracts; the I/O here is only proved safe.
+
+use boxes::{Console, FontSet, Fonts, Item, Picture};
+use css::Sheet;
+use dom::Dom;
+use gfx::{to_bgrx, Surface};
+use std::io;
+use std::os::linux;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const ERRORS: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`.
+const READ_ONLY: u32 = 0x80100;
+const WINDOW: usize = 65536;
+/// The most read from a file.
+const MOST: usize = 1 << 25;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+/// The most pixels a picture may have.
+const PIXELS: usize = 1 << 24;
+const TALLEST: u32 = 8192;
+
+fn say(file: u32, t: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(file, t) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+fn say_num(file: u32, v: u64)
+    always io { ⊤ }
+{
+    let mut digits: Vec<u8> = Vec::new();
+    let mut x = v;
+    let mut k = 0;
+    while k < 20 {
+        digits.push(b'0' + (x % 10) as u8);
+        x = x / 10;
+        k += 1;
+        if x == 0 {
+            k = 20;
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+    say(file, out.as_slice());
+}
+
+/// `name` with a zero byte after it, if that is a path the kernel takes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// A whole file, up to `MOST` bytes.
+fn read_path(path: &[u8]) -> Option<Vec<u8>>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fd = answer as u32;
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < MOST {
+        let got = linux::pread64(fd, buffer.as_mut_slice(), bytes.len());
+        if got < 0 {
+            return None;
+        }
+        let count = got as usize;
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+    Some(bytes)
+}
+
+fn read_file(name: &[u8]) -> Option<Vec<u8>>
+    always io { ⊤ }
+{
+    match c_path(name) {
+        Some(p) => read_path(&p),
+        None => None,
+    }
+}
+
+/// The folder part of a path, with its last slash ("" if none).
+fn dir_of(path: &[u8]) -> Vec<u8> {
+    let mut cut = 0;
+    let mut i = 0;
+    while i < path.len() {
+        if path[i] == b'/' {
+            cut = i + 1;
+        }
+        i += 1;
+    }
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j < cut && j < path.len() {
+        out.push(path[j]);
+        j += 1;
+    }
+    out
+}
+
+/// A page-relative address as a file name: `dir` + the address up to `?` or `#`; none for
+/// addresses with a scheme or that start with `/`.
+fn local(dir: &[u8], addr: &[u8]) -> Option<Vec<u8>> {
+    if addr.len() == 0 || addr[0] == b'/' {
+        return None;
+    }
+    let mut i = 0;
+    while i < addr.len() {
+        if addr[i] == b':' {
+            return None;
+        }
+        if addr[i] == b'/' || addr[i] == b'?' || addr[i] == b'#' {
+            i = addr.len();
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = dir.to_vec();
+    let mut j = 0;
+    while j < addr.len() {
+        if addr[j] == b'?' || addr[j] == b'#' {
+            j = addr.len();
+        } else {
+            out.push(addr[j]);
+            j += 1;
+        }
+    }
+    Some(out)
+}
+
+/// A light grey 1 × 1 picture, for one that is missing.
+fn grey() -> Option<Picture> {
+    let mut px = Vec::new();
+    px.push(0xffd0d0d0);
+    Picture::new(1, 1, px)
+}
+
+fn pic(w: usize, h: usize, px: Vec<u32>) -> Option<Picture> {
+    if w < 65536 && h < 65536 {
+        Picture::new(w as u32, h as u32, px)
+    } else {
+        None
+    }
+}
+
+/// Decodes PNG, JPEG or GIF bytes.
+fn decode(b: &[u8]) -> Option<Picture> {
+    if b.len() < 4 {
+        return None;
+    }
+    if b[0] == 0x89 && b[1] == b'P' {
+        match png::decode(b, PIXELS) {
+            Some(i) => pic(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else if b[0] == 0xff && b[1] == 0xd8 {
+        match jpeg::decode(b, PIXELS) {
+            Some(i) => pic(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else if b[0] == b'G' && b[1] == b'I' && b[2] == b'F' {
+        match gif::decode(b, PIXELS) {
+            Some(i) => pic(i.width, i.height, i.pixels),
+            None => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn picture_of(name: &[u8]) -> Option<Picture>
+    always io { ⊤ }
+{
+    match read_file(name) {
+        Some(b) => match decode(b.as_slice()) {
+            Some(p) => Some(p),
+            None => {
+                say(ERRORS, b"render_demo: a picture did not decode\n");
+                grey()
+            }
+        },
+        None => {
+            say(ERRORS, b"render_demo: a picture is missing\n");
+            grey()
+        }
+    }
+}
+
+fn add_face(fonts: &mut FontSet, dir: &[u8], name: &[u8], key: u8)
+    always io { ⊤ }
+{
+    let mut path: Vec<u8> = dir.to_vec();
+    if path.len() > 0 && path[path.len() - 1] != b'/' {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    match read_file(path.as_slice()) {
+        Some(bytes) => match font::parse(bytes) {
+            Some(face) => fonts.add(face, key),
+            None => say(ERRORS, b"render_demo: a font did not parse\n"),
+        },
+        None => say(ERRORS, b"render_demo: a font file is missing\n"),
+    }
+}
+
+fn load_faces(fonts: &mut FontSet, dir: &[u8])
+    always io { ⊤ }
+{
+    add_face(fonts, dir, b"DejaVuSans.ttf", 0);
+    add_face(fonts, dir, b"DejaVuSans-Oblique.ttf", 1);
+    add_face(fonts, dir, b"DejaVuSans-Bold.ttf", 2);
+    add_face(fonts, dir, b"DejaVuSerif.ttf", 4);
+    add_face(fonts, dir, b"DejaVuSansMono.ttf", 8);
+    add_face(fonts, dir, b"DejaVuSansMono-Bold.ttf", 10);
+}
+
+/// The decimal number in `digits`, at most 10^9.
+fn number(digits: &[u8]) -> u64 {
+    let mut v: u64 = 0;
+    for &d in digits {
+        if d >= b'0' && d <= b'9' && v < 100000000 {
+            v = v * 10 + (d - b'0') as u64;
+        }
+    }
+    v
+}
+
+fn create(path: &[u8]) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, CREATE, MODE);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// Writes the surface as a binary PPM.
+fn to_ppm(file: u32, s: &Surface) -> bool
+    always io { ⊤ }
+{
+    let mut head: Vec<u8> = Vec::new();
+    head.extend_from_slice(b"P6\n");
+    put_num(&mut head, s.width as u64);
+    head.push(b' ');
+    put_num(&mut head, s.height as u64);
+    head.extend_from_slice(b"\n255\n");
+    match io::write_all(file, &head) {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    let mut row = 0;
+    while row < s.height {
+        let bgrx = to_bgrx(s, row);
+        let mut rgb = Vec::new();
+        let mut i = 0;
+        while i + 4 <= bgrx.len() {
+            rgb.push(bgrx[i + 2]);
+            rgb.push(bgrx[i + 1]);
+            rgb.push(bgrx[i]);
+            i += 4;
+        }
+        match io::write_all(file, &rgb) {
+            Ok(()) => {}
+            Err(_) => return false,
+        }
+        row += 1;
+    }
+    true
+}
+
+fn put_num(out: &mut Vec<u8>, v: u64) {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut x = v;
+    let mut k = 0;
+    while k < 20 {
+        digits.push(b'0' + (x % 10) as u8);
+        x = x / 10;
+        k += 1;
+        if x == 0 {
+            k = 20;
+        }
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i -= 1;
+        out.push(digits[i]);
+    }
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+/// The non-white-space bytes of t.
+fn nonspace(t: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &b in t {
+        if !is_ws(b) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// For the model cross-check: a line `T <bytes>` per text item with non-white-space bytes, `I <id>`
+/// per image item, then `W <bytes>`: the bytes the word frags show.
+fn dump_items(page: &render::Rendered)
+    always io { ⊤ }
+{
+    for it in page.walk.items.as_slice() {
+        match it {
+            Item::Text(t) => {
+                let v = nonspace(t.as_slice());
+                if v.len() > 0 {
+                    say(OUTPUT, b"T ");
+                    say(OUTPUT, v.as_slice());
+                    say(OUTPUT, b"\n");
+                }
+            }
+            Item::Img(_, _, _, id) => {
+                say(OUTPUT, b"I ");
+                say_num(OUTPUT, *id as u64);
+                say(OUTPUT, b"\n");
+            }
+            _ => {}
+        }
+    }
+    let mut words: Vec<u8> = Vec::new();
+    let t = page.layout.text.as_slice();
+    for f in page.layout.frags.as_slice() {
+        if f.kind == 2 {
+            let mut i = f.off;
+            let mut k = 0;
+            while k < f.len && i < t.len() {
+                words.push(t[i]);
+                i += 1;
+                k += 1;
+            }
+        }
+    }
+    say(OUTPUT, b"W ");
+    say(OUTPUT, words.as_slice());
+    say(OUTPUT, b"\n");
+}
+
+/// Lays out and paints the page; prints what `PageInfo` says.
+fn show<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], pics: &[Picture], vw: u32, out: &[u8], dump: bool) -> u8
+    always io { ⊤ }
+{
+    let sz = render::sizes_of(pics);
+    let page = render::lay_out(fonts, dom, sheets, sz.as_slice(), vw, 600);
+    let h = if page.layout.height < 1 { 1 } else if page.layout.height > TALLEST { TALLEST } else { page.layout.height };
+    let mut screen = match Surface::new(vw as usize, h as usize, 0xffffff) {
+        Some(s) => s,
+        None => {
+            say(ERRORS, b"render_demo: no surface\n");
+            return 1;
+        }
+    };
+    render::paint_page(&page, fonts, pics, 0, &mut screen);
+    say(OUTPUT, b"title: ");
+    say(OUTPUT, dom.title().as_slice());
+    say(OUTPUT, b"\nheight: ");
+    say_num(OUTPUT, page.layout.height as u64);
+    say(OUTPUT, b"\nitems: ");
+    say_num(OUTPUT, page.walk.items.len() as u64);
+    say(OUTPUT, b"\n");
+    if dump {
+        dump_items(&page);
+    }
+    let ls = render::links(dom, &page);
+    for l in ls.as_slice() {
+        say(OUTPUT, b"link ");
+        say_num(OUTPUT, l.x as u64);
+        say(OUTPUT, b",");
+        say_num(OUTPUT, l.y as u64);
+        say(OUTPUT, b" ");
+        say_num(OUTPUT, l.w as u64);
+        say(OUTPUT, b"x");
+        say_num(OUTPUT, l.h as u64);
+        say(OUTPUT, b" ");
+        say(OUTPUT, l.href.as_slice());
+        say(OUTPUT, b"\n");
+    }
+    let path = match c_path(out) {
+        Some(path) => path,
+        None => {
+            say(ERRORS, b"render_demo: that file name can't be a path\n");
+            return 2;
+        }
+    };
+    let file = match create(&path) {
+        Some(file) => file,
+        None => {
+            say(ERRORS, b"render_demo: can't create the file\n");
+            return 1;
+        }
+    };
+    if to_ppm(file, &screen) { 0 } else { 1 }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let mut args: Vec<Vec<u8>> = Vec::new();
+    let mut k = 0;
+    while k < 1000 {
+        match arguments.next_bytes() {
+            Some(a) => args.push(a.to_vec()),
+            None => k = 1000,
+        }
+        k += 1;
+    }
+    if args.len() < 2 {
+        say(ERRORS, b"usage: render_demo PAGE.html OUT.ppm [WIDTH] [--fonts DIR] [--css FILE...] [--img FILE...]\n");
+        return 2;
+    }
+    let page_name = args[0].as_slice();
+    let out = args[1].as_slice();
+    let mut vw: u32 = 800;
+    let mut font_dir: Vec<u8> = Vec::new();
+    let mut css_files: Vec<Vec<u8>> = Vec::new();
+    let mut img_files: Vec<Vec<u8>> = Vec::new();
+    let mut have_css = false;
+    let mut have_img = false;
+    let mut dump = false;
+    let mut mode = 0;
+    let mut i = 2;
+    while i < args.len() {
+        let a = args[i].as_slice();
+        if render::same(a, b"--fonts") {
+            mode = 1;
+        } else if render::same(a, b"--css") {
+            mode = 2;
+            have_css = true;
+        } else if render::same(a, b"--dump") {
+            dump = true;
+        } else if render::same(a, b"--img") {
+            mode = 3;
+            have_img = true;
+        } else if mode == 1 {
+            font_dir = a.to_vec();
+            mode = 0;
+        } else if mode == 2 {
+            css_files.push(a.to_vec());
+        } else if mode == 3 {
+            img_files.push(a.to_vec());
+        } else {
+            let n = number(a);
+            if n >= 16 && n <= 4096 {
+                vw = n as u32;
+            }
+        }
+        i += 1;
+    }
+    let html = match read_file(page_name) {
+        Some(b) => b,
+        None => {
+            say(ERRORS, b"render_demo: can't read the page\n");
+            return 1;
+        }
+    };
+    let dir = dir_of(page_name);
+    let dom = dom::parse(html.as_slice(), render::MAX_NODES, render::MAX_BYTES);
+    // The page's sheets: the user agent's, then the page's in cascade order.
+    let ext_names: Vec<Vec<u8>> = if have_css {
+        css_files
+    } else {
+        let mut v: Vec<Vec<u8>> = Vec::new();
+        for h in render::sheet_links(&dom).as_slice() {
+            match local(dir.as_slice(), h.as_slice()) {
+                Some(f) => v.push(f),
+                None => v.push(Vec::new()),
+            }
+        }
+        v
+    };
+    let mut ext: Vec<Vec<u8>> = Vec::new();
+    for f in ext_names.as_slice() {
+        match read_file(f.as_slice()) {
+            Some(t) => ext.push(t),
+            None => ext.push(Vec::new()),
+        }
+    }
+    let mut imps: Vec<Vec<u8>> = Vec::new();
+    for a in render::page_imports(&dom, ext.as_slice()).as_slice() {
+        match local(dir.as_slice(), a.as_slice()) {
+            Some(f) => match read_file(f.as_slice()) {
+                Some(t) => imps.push(t),
+                None => imps.push(Vec::new()),
+            },
+            None => imps.push(Vec::new()),
+        }
+    }
+    let sheets = render::page_sheets(&dom, ext.as_slice(), imps.as_slice(), vw);
+    // The pictures, in the order of `img_nodes`.
+    let mut pics: Vec<Picture> = Vec::new();
+    if have_img {
+        for f in img_files.as_slice() {
+            match picture_of(f.as_slice()) {
+                Some(p) => pics.push(p),
+                None => {}
+            }
+        }
+    } else {
+        for n in render::img_nodes(&dom).as_slice() {
+            let src = match dom.get_attribute(*n, b"src") {
+                Some(s) => s,
+                None => Vec::new(),
+            };
+            let p = match local(dir.as_slice(), src.as_slice()) {
+                Some(f) => picture_of(f.as_slice()),
+                None => grey(),
+            };
+            match p {
+                Some(p) => pics.push(p),
+                None => {}
+            }
+        }
+    }
+    if font_dir.len() > 0 {
+        let mut fonts = FontSet::new();
+        load_faces(&mut fonts, font_dir.as_slice());
+        show(&fonts, &dom, sheets.as_slice(), pics.as_slice(), vw, out, dump)
+    } else {
+        show(&Console::new(), &dom, sheets.as_slice(), pics.as_slice(), vw, out, dump)
+    }
+}

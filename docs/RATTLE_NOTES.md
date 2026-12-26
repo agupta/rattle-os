@@ -2210,3 +2210,31 @@ From `image` on the display:
 - **(wirecss) Splitting one worktree's changes into per-item commits**: `git stash push
   --keep-index` leaves exactly the staged item in the tree, so its mutation checks and tests see
   no later item's edits; pop after the commit.
+- **(render) A tree walk proved equal to its spec in one loop**: mirror the spec as a stack
+  machine (`Walk { items, idx, todo, frames }`, spec `wstep`/`wgo` with fuel `2 × nodes + 2`);
+  `Vec::pop`'s ensures (`last`, `rest`) match spec `top_t`/`pop_t` written with `get_or` and
+  `take (length - 1)`. Children are pushed last-first (`kid_tasks fi (k ∷ ks) = kid_tasks fi ks ++
+  [task k]`) so the top of the stack is the first child. The whole invariant is `wgo … now.fuel
+  now.w ≡ wgo … (wfuel ds) (walk0 vw vh)` with measure `fuel`.
+- **(render) Inheritance without a parent pointer**: keep a table of frames (computed style +
+  custom properties) and put the frame index in each task; an element pushes its frame and gives
+  its children `fr = old frames.len()`. No frame is ever removed, so indices stay valid and the
+  spec is just `get_or frames fi frame0`.
+- **(render) A big spec made `unfoldable` and its goal answered by hand**: import the name from its
+  own module (`Rattle.render.specs.Items`), not a module that re-exports it, or `unfolding NAME`
+  is refused. When `grind_qf` hits its step limit (it unfolds css's specs), a `simp (…ensures…)
+  refl` chain over the callee ensures proves the same goal.
+- **(render) Concatenating a long byte literal**: `extend_from_slice(b"…")`'s ensures is `Appends
+  is_clone old other new` and `grind` with `with_exact_clones` runs out of steps on 300 bytes;
+  wrap it in a two-line helper `fn append(t: &mut Vec<u8>, b: &[u8]) ensures { t.new ≡ t.old ++
+  b.now }` (default tactic proves it) and use `known.append.ensures.value` directly.
+- **(render) Theorems about the output of a spec-level walk**: state a Bool predicate over the
+  output (`oks ds items idx`), prove each step keeps it (`cond-dep : (c ≡ true → P a) → (c ≡
+  false → P b) → P (cond c a b)` for each `cond` in the step, a lemma per spec function), induct on
+  fuel, and expose it as an extra clause of the *caller* of the walk function (`lay_out`), whose
+  known facts hold the walk's ensures: `subst (λ w. oks … w.items w.idx ≡ true) (sym
+  known.items-w.ensures.value) (items-ok …)`. A clause on the walk function itself would need the
+  loop invariant restated.
+- **(render) `#[partial]` test helpers still get overflow and bounds goals**: use
+  `saturating_add`, `Vec::get`, and give counters a type (`let mut n: usize = 0`, otherwise it is
+  `i32` and `saturating_add` "has no method").
