@@ -675,3 +675,126 @@ fn wave37_vars() {
     let d = parse_declarations(b"color: var(--x, blue); font-weight: var(--y)");
     assert!(d.len() == 2 && decl_is(&d, 0, 0, 0, 0xff0000ff, false) && decl_is(&d, 1, 2, 1, 0, false));
 }
+
+/// (Wave 42) Custom properties per element: a tree html > body > p (one sheet besides an empty
+/// user agent sheet), each element's environment computed from its parent's.
+#[test]
+#[partial]
+fn wave42_vars() {
+    use crate::{computed_v, content_v, env_k, initial, parse_inline_v, parse_v, Var};
+    let mut sheets = Vec::new();
+    sheets.push(parse_v(b""));
+    sheets.push(parse_v(b":root{--c: red; --k: var(--c)} body{--c: lime; --cyc: var(--cyc2); --cyc2: var(--cyc)} \
+        p{color: var(--c); background-color: var(--cyc, blue); font-weight: var(--w, bold)} \
+        q{color: var(--cyc)} p::before{content: var(--t, \"[\") \"x\"} p::after{content: var(--nope)}"));
+    let sh = sheets.as_slice();
+    let mut ph = Vec::new();
+    ph.push(el(b"html", b"", b"", b"", 0));
+    let none: Vec<Decl> = Vec::new();
+    let nots: Vec<Vec<u8>> = Vec::new();
+    let root: Vec<Var> = Vec::new();
+    let eh = env_k(sh, ph.as_slice(), &[], nots.as_slice(), none.as_slice(), root.as_slice());
+    assert!(eh.len() == 2);
+    let mut pb = Vec::new();
+    pb.push(el(b"body", b"", b"", b"", 1));
+    pb.push(el(b"html", b"", b"", b"", 0));
+    let eb = env_k(sh, pb.as_slice(), &[], nots.as_slice(), none.as_slice(), eh.as_slice());
+    // --k keeps the root's red (computed there), --c is lime, the cycle is unbound
+    assert!(eb.len() == 2);
+    let mut pp = Vec::new();
+    pp.push(el(b"p", b"", b"", b"", 0));
+    pp.push(el(b"body", b"", b"", b"", 1));
+    pp.push(el(b"html", b"", b"", b"", 0));
+    let (d, ts) = parse_inline_v(b"--t: \"<\"; --w: 300");
+    let ep = env_k(sh, pp.as_slice(), &[], ts.as_slice(), d.as_slice(), eb.as_slice());
+    let s = computed_v(sh, pp.as_slice(), &[], ts.as_slice(), d.as_slice(), &initial(), ep.as_slice());
+    assert!(s.color == 0xff00ff00 && s.background == 0xff0000ff && s.weight == 300);
+    match content_v(sh, pp.as_slice(), &[], 1, ep.as_slice()) {
+        Some(t) => assert!(same(t.as_slice(), b"<x")),
+        None => assert!(false),
+    }
+    match content_v(sh, pp.as_slice(), &[], 2, ep.as_slice()) {
+        Some(t) => assert!(t.len() == 0),
+        None => assert!(false),
+    }
+    // without the style attribute: the fallbacks
+    let s2 = computed_v(sh, pp.as_slice(), &[], nots.as_slice(), none.as_slice(), &initial(), eb.as_slice());
+    assert!(s2.weight == 700);
+    // a cyclic variable without fallback: invalid at computed-value time, so unset (inherit)
+    let mut pq = Vec::new();
+    pq.push(el(b"q", b"", b"", b"", 1));
+    pq.push(el(b"body", b"", b"", b"", 1));
+    pq.push(el(b"html", b"", b"", b"", 0));
+    let mut par = initial();
+    par.color = 0xff123456;
+    let s3 = computed_v(sh, pq.as_slice(), &[], nots.as_slice(), none.as_slice(), &par, eb.as_slice());
+    assert!(s3.color == 0xff123456);
+    // var() in a style attribute, important
+    let (d2, ts2) = parse_inline_v(b"color: var(--c) !important");
+    let s4 = computed_v(sh, pq.as_slice(), &[], ts2.as_slice(), d2.as_slice(), &par, eb.as_slice());
+    assert!(s4.color == 0xff00ff00);
+    // the old reader is unchanged: no custom property declarations kept
+    assert!(same(print(&parse(b"p{--a: 1; color: red}")).as_slice(), b"p{color:#ff0000;}\n"));
+}
+
+/// (Wave 42) Custom properties down the path: the environment and style of each ancestor from
+/// the root in turn (no style attribute), then p[0]'s with the style attribute `inline`; read in
+/// per-element mode after an empty user agent sheet. Its style is `want` (as `styles_are`).
+#[partial]
+fn tail(p: &[El], k: usize) -> &[El] {
+    if k <= p.len() { &p[k..] } else { &p[p.len()..] }
+}
+
+#[partial]
+fn env_down(sheet: &[u8], p: &[El], inline: &[u8]) -> (crate::Style, Vec<crate::Var>) {
+    use crate::{computed_v, env_k, initial, parse_inline_v, parse_v, Var};
+    let mut sheets = Vec::new();
+    sheets.push(parse_v(b""));
+    sheets.push(parse_v(sheet));
+    let none: Vec<Decl> = Vec::new();
+    let nots: Vec<Vec<u8>> = Vec::new();
+    let mut st = initial();
+    let mut env: Vec<Var> = Vec::new();
+    let mut k = p.len();
+    while k > 1 {
+        k -= 1;
+        let e2 = env_k(sheets.as_slice(), tail(p, k), &[], nots.as_slice(), none.as_slice(), env.as_slice());
+        st = computed_v(sheets.as_slice(), tail(p, k), &[], nots.as_slice(), none.as_slice(), &st, e2.as_slice());
+        env = e2;
+    }
+    let (d, ts) = parse_inline_v(inline);
+    let e2 = env_k(sheets.as_slice(), p, &[], ts.as_slice(), d.as_slice(), env.as_slice());
+    let s = computed_v(sheets.as_slice(), p, &[], ts.as_slice(), d.as_slice(), &st, e2.as_slice());
+    (s, e2)
+}
+
+#[partial]
+pub(crate) fn styles_v_are(sheet: &[u8], p: &[El], inline: &[u8], want: &[u32]) -> bool {
+    let (s, _) = env_down(sheet, p, inline);
+    let got = [s.color, s.background, s.weight, s.italic, s.decoration, s.lines, s.align, s.display, s.white_space,
+        s.margin_left, s.padding_left, s.size, s.transform, s.visibility, s.list_style, s.margin_top, s.margin_bottom];
+    if want.len() != 17 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 17 {
+        if got[i] != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+pub(crate) fn content_v_is(sheet: &[u8], p: &[El], inline: &[u8], e: u8, want: Option<&[u8]>) -> bool {
+    let (_, env) = env_down(sheet, p, inline);
+    let mut sheets = Vec::new();
+    sheets.push(crate::parse_v(b""));
+    sheets.push(crate::parse_v(sheet));
+    match (crate::content_v(sheets.as_slice(), p, &[], e, env.as_slice()), want) {
+        (None, None) => true,
+        (Some(t), Some(w)) => same(t.as_slice(), w),
+        _ => false,
+    }
+}

@@ -6,7 +6,7 @@ use crate::build::{find_attr, hwords, inc, is_break, is_hider};
 use crate::bytes::{copy, is_ws, same};
 use crate::forms::{attr_or, copy_attrs, has_attr, is_control, lows};
 use crate::{Attr, Frame, Sty, Token};
-use css::{Decl, El, Kin, Sheet, Style};
+use css::{Decl, El, Kin, Sheet, Style, Var};
 use std::mem;
 ghost { from native.List use get_elem?, set };
 
@@ -24,7 +24,7 @@ fn ua_text() -> Vec<u8>
 fn sheet_of(b: &[u8]) -> Sheet
     ensures { result ≡ specs.sy_sheet b.now }
 {
-    css::parse(b)
+    css::parse_v(b)
 }
 
 fn page_sheets(toks: &[Token]) -> Vec<Sheet>
@@ -214,7 +214,47 @@ fn decls_of(attrs: &[Attr]) -> Vec<Decl>
     ensures { result ≡ specs.sy_decls attrs.now }
 {
     let v = or_empty(find_attr(b"style", attrs));
-    css::parse_declarations(v.as_slice())
+    let (d, _) = css::parse_inline_v(v.as_slice());
+    d
+}
+
+/// (Wave 42) The texts of the style attribute's declarations (`specs.sy_its`).
+fn its_of(attrs: &[Attr]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.sy_its attrs.now }
+{
+    let v = or_empty(find_attr(b"style", attrs));
+    let (_, ts) = css::parse_inline_v(v.as_slice());
+    ts
+}
+
+fn cfind(n: &[u8], a: &[css::Attr]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sy_cfind n.now a.now }
+{
+    for x in a {
+        if same(x.name.as_slice(), n) {
+            return Some(copy(x.value.as_slice()));
+        }
+    }
+    None
+}
+
+/// (Wave 42) `specs.sy_ets`.
+fn ets(e: &El) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.sy_ets e.now }
+{
+    let v = or_empty(cfind(b"style", e.attrs.as_slice()));
+    let (_, ts) = css::parse_inline_v(v.as_slice());
+    ts
+}
+
+/// (Wave 42) `specs.sy_penv`.
+fn penv(frames: &[Frame]) -> &[Var]
+    ensures { result.now ≡ specs.sy_penv frames.now }
+{
+    if frames.len() == 0 {
+        return &[];
+    }
+    frames[0].env.as_slice()
 }
 
 fn par(frames: &[Frame]) -> Style
@@ -324,11 +364,11 @@ fn bump(s: &mut Sty, e: El)
         return;
     }
     let f = s.frames.remove(0);
-    let Frame { style, decls, kids, id, sibs } = f;
+    let Frame { style, env, decls, kids, id, sibs } = f;
     bump_fin(&mut s.fin, id, kids);
     let mut sb = sibs;
     cons_cap(e, &mut sb);
-    put_frame(Frame { style, decls, kids: inc(kids), id, sibs: sb }, &mut s.frames);
+    put_frame(Frame { style, env, decls, kids: inc(kids), id, sibs: sb }, &mut s.frames);
 }
 
 /// (Wave 42) The innermost open element's count in `fin` follows its new child (`specs.sy_fin`).
@@ -383,14 +423,16 @@ fn push(sh: &[Sheet], s: &mut Sty, e: El, d: Vec<Decl>)
     let k = kin_b(s);
     let El { tag, id, classes, attrs, index: _ } = e;
     let e1 = El { tag, id, classes, attrs, index: idx };
+    let ts = ets(&e1);
     bump(s, copy_el(&e1));
     put_el(e1, &mut s.path);
     put_kin(k, &mut s.kins);
     let p = par(s.frames.as_slice());
-    let st = css::computed_k(sh, s.path.as_slice(), s.kins.as_slice(), d.as_slice(), &p);
+    let env = css::env_k(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), penv(s.frames.as_slice()));
+    let st = css::computed_v(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), &p, env.as_slice());
     let fid = s.fin.len();
     s.fin.push(0);
-    put_frame(Frame { style: st, decls: d, kids: 0, id: fid, sibs: Vec::new() }, &mut s.frames);
+    put_frame(Frame { style: st, env, decls: d, kids: 0, id: fid, sibs: Vec::new() }, &mut s.frames);
 }
 
 fn pop(s: &mut Sty)
@@ -820,11 +862,13 @@ fn vstyle(sh: &[Sheet], s: &mut Sty, n: &[u8], attrs: &[Attr]) -> Style
     let idx = if k > 0 { k - 1 } else { 0 };
     let El { tag, id, classes, attrs: ea, index: _ } = el_of(n, attrs);
     let d = decls_of(attrs);
+    let ts = its_of(attrs);
     let p = par(s.frames.as_slice());
     let k = vkin(s);
     put_el(El { tag, id, classes, attrs: ea, index: idx }, &mut s.path);
     put_kin(k, &mut s.kins);
-    let st = css::computed_k(sh, s.path.as_slice(), s.kins.as_slice(), d.as_slice(), &p);
+    let env = css::env_k(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), penv(s.frames.as_slice()));
+    let st = css::computed_v(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), &p, env.as_slice());
     let _ = s.path.remove(0);
     let _ = s.kins.remove(0);
     st
@@ -1246,7 +1290,7 @@ fn cb(out: &mut Vec<Token>, sh: &[Sheet], s: &Sty, t: &Token)
     match t {
         Token::Start(n, _) => {
             if opened(s, n.as_slice()) && !s.dn {
-                ctoks(out, &par(s.frames.as_slice()), css::content_k(sh, s.path.as_slice(), s.kins.as_slice(), 1));
+                ctoks(out, &par(s.frames.as_slice()), css::content_v(sh, s.path.as_slice(), s.kins.as_slice(), 1, penv(s.frames.as_slice())));
             }
         }
         Token::End(_) => {}
@@ -1262,7 +1306,7 @@ fn ca(out: &mut Vec<Token>, sh: &[Sheet], s: &Sty, t: &Token)
     match t {
         Token::End(n) => {
             if opened(s, n.as_slice()) && !s.dn {
-                ctoks(out, &par(s.frames.as_slice()), css::content_k(sh, s.path.as_slice(), s.kins.as_slice(), 2));
+                ctoks(out, &par(s.frames.as_slice()), css::content_v(sh, s.path.as_slice(), s.kins.as_slice(), 2, penv(s.frames.as_slice())));
             }
         }
         Token::Start(_, _) => {}

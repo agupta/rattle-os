@@ -821,7 +821,7 @@ def css_pass(events, ext=()):
 
 def css_run(events, ext, fin, counts):
     def sheet(text):
-        return css_model.parse(text.encode("utf-8", "surrogateescape"))
+        return css_model.parse_v(text.encode("utf-8", "surrogateescape"))
     sheets, prev = [sheet(UA)], None
     ext = list(ext)
     for ev in events:
@@ -830,7 +830,7 @@ def css_run(events, ext, fin, counts):
         if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
             sheets.append(sheet(ext.pop(0)))
         prev = ev
-    # stack: [el, style, cel, kids, kin, id, sibs], innermost last; el = (tag, classes, id) as before
+    # stack: [el, style, cel, kids, kin, id, sibs, env], innermost last; el = (tag, classes, id) as before
     out, stack, hide, shown_hidden, top_kids, top_sibs, nid = [], [], 0, False, [0], [[]], [0]
 
     def cel_of(tag, attrs, index):
@@ -852,11 +852,16 @@ def css_run(events, ext, fin, counts):
             top_sibs[0] = [cel_of(tag, attrs, i)] + sibs[:32]
         return i, (sibs[:32], cnt)
 
-    def style_of(tag, attrs, st, index, kin):
+    def style_env(tag, attrs, st, index, kin):
+        """(Wave 42) The element's style and its custom properties (css_model env_k, from the parent's)."""
         path = [cel_of(tag, attrs, index)] + [e[2] for e in reversed(st)]
         kins = [kin] + [e[4] for e in reversed(st)]
-        inline = css_model.parse_declarations(((dict(reversed(attrs)).get("style")) or "").encode("utf-8", "surrogateescape"))
-        return alias(css_model.computed_ua(sheets, path, inline, st[-1][1] if st else INITIAL, kins))
+        inline, its = css_model.parse_inline_v(((dict(reversed(attrs)).get("style")) or "").encode("utf-8", "surrogateescape"))
+        env = css_model.env_k(sheets, path, kins, its, inline, st[-1][7] if st else [])
+        return alias(css_model.computed_v(sheets, path, kins, its, inline, st[-1][1] if st else INITIAL, env)), env
+
+    def style_of(tag, attrs, st, index, kin):
+        return style_env(tag, attrs, st, index, kin)[0]
 
     def par():
         return stack[-1][1] if stack else INITIAL
@@ -865,7 +870,8 @@ def css_run(events, ext, fin, counts):
         return hide == 0 and stack and stack[-1][0][0] == tag
 
     def content(e):
-        c = css_model.content_k(sheets, [x[2] for x in reversed(stack)], [x[4] for x in reversed(stack)], e)
+        c = css_model.content_v(sheets, [x[2] for x in reversed(stack)], [x[4] for x in reversed(stack)], e,
+                                stack[-1][7] if stack else [])
         return None if c is None else c.decode("utf-8", "surrogateescape")
 
     for ev in events:
@@ -900,7 +906,8 @@ def css_run(events, ext, fin, counts):
                 vstyle = style_of(tag, ev[2], stack, i, kin)
                 vh = vstyle["display"] == 3
             else:
-                stack.append([el_of(tag, ev[2]), style_of(tag, ev[2], stack, i, kin), cel_of(tag, ev[2], i), 0, kin, nid[0], []])
+                sty, env = style_env(tag, ev[2], stack, i, kin)
+                stack.append([el_of(tag, ev[2]), sty, cel_of(tag, ev[2], i), 0, kin, nid[0], [], env])
                 nid[0] += 1
         elif kind == "end":
             names = [e[0][0] for e in stack]

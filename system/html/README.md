@@ -670,6 +670,30 @@ Only tested: `model/pages/selectors.html` (siblings now match: `input:checked + 
 `p:nth-last-child(1)`) against `model/model.py`, which now runs its css pass twice the same way
 and gives css_model the kin; `tests/web.py` dump `c37s`.
 
+**2. Custom properties per element.** The page's sheets are read in css's per-element mode
+(`sy_sheet b = parse_v b`, was `parse b`) and each style attribute with `parse_inline_v` (was
+`parse_declarations`; `sy_decls`, `sy_its`). Each open element's frame holds its custom
+properties (`env`, a `Vec<css::Var>` beside its `Style`: css's `Style` is a fixed record of
+numbers, so the environment is carried beside it, not in it): `env_k` of the element over its
+parent's (`sy_penv`), and its style is `computed_v` with them (was `computed_k`); a void element's
+likewise (`sy_vstyle`), and `::before`/`::after` read `content_v` with the element's
+environment (`sy_cb`, `sy_ca`). So `--x` declared on any element (in a rule or its style
+attribute) is inherited by its descendants, `var()` resolves against the element's own
+environment, also in style attributes and in `content`; a cycle or an unbound name without
+fallback is invalid at computed-value time (`unset`), with substitution at most 8 deep.
+
+- **`run-chain` (restated again)**: `Chain` now says of each open element `f.style ≡
+  computed_v sh path ks (sy_ets e) f.decls (sy_par fs) f.env` and `f.env ≡ env_k sh path ks
+  (sy_ets e) f.decls (sy_penv fs)` (its parent's environment), and `f.decls ≡ sy_idecls (its
+  style attribute)` (was, wave 37: `f.style ≡ computed_ua sh path f.decls (sy_par fs)` and `f.decls
+  ≡ parse_declarations (its style attribute)`). Restated with it: `sy_sheet`, `sy_decls`,
+  `sy_put`, `sy_vstyle`, `sy_cb`, `sy_ca`, `chain-push`, `hd-decls`.
+- Only tested: `model/pages/values.html` gains inherited variables (a custom property on a
+  `div` used by a `span` inside, overridden on another span, used in `::before` content, a
+  cycle with and without fallback, custom properties and var() in style attributes) against
+  `model/model.py` (which now resolves custom properties per element with css's model) and
+  the dump `c37v` of `tests/web.py`.
+
 **What dom should call later** (dom is not changed here): its `querySelector` calls
 `css::matches(sel, path)`, which sees no siblings. It should call `css::matches_k(sel, path, kin)`
 with, for each element of `path` (the element, then its ancestors), a `css::Kin { before, count
