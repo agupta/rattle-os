@@ -17,7 +17,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.fetch.types use Fetch, Event, Tick, Start, Out, Done
 from Rattle.stack.types use Opened, Full, Data, Udp
 from Rattle.stack.types use Status as Told
-from Rattle.wire.types use HttpResponse, HttpError
+from Rattle.wire.types use HttpResponse, HttpError, ResponseParser
 from Rattle.fetch.types use Pending
 from Rattle.wire.specs.Response use start, feed, finish, parse_http, step, complete
 from Rattle.fetch.specs.Machine use
@@ -25,7 +25,7 @@ from Rattle.fetch.specs.Machine use
     react_fail, OPENING, RECEIVING, OVER, done, done_status, status_of, is_redirect, after_feed, holds, incoming,
     request, keeps_method, may_follow, refusal, post_word, post_headers, get_word, request_headers,
     cookie_part, cookies_of, jar_after, is_https, conclude_ok, body_headers, caller_part, next_verb,
-    body_of, asks_br, request_headers_for, body_headers_for
+    body_of, asks_br, request_headers_for, body_headers_for, parser_start
 from Rattle.fetch.specs.Headers use method_of, validators
 from Rattle.wire.types use Header
 from Rattle.jar.specs.Cookies use cookie_header, jar_take, jar_empty
@@ -33,6 +33,7 @@ from Rattle.wire.specs.Request use write_request, write_request_body
 from Rattle.fetch.types use Status, Transport, Plain, Tls
 from Rattle.wire.specs.Coding use content_coding
 from Rattle.fetch.specs.Decode use decode_body, decode_all
+from Rattle.fetch.specs.Lemmas.Framing use feed-head, feed-strict
 from Rattle.fetch.specs.Lemmas.Decode use decode-limited, decode-identity, decode-all-limited, decode-all-old
 from Rattle.wire.types use Identity
 from Rattle.net.specs.Lemmas.Shapes use bool-cases
@@ -40,7 +41,7 @@ from Rattle.stack.specs.Table use state_code
 from Rattle.fetch.specs.Props use
     Inputs, Fed, Opens, Answer, Ticked, QueryKept, StatusOk, HoldsUrl, Got, conn, data_for, IsUp, IsDataOn, Keeps,
     Finished, Decoded, DecodedFrom, sent_request, sent_headers, Posting, sent_cookie_value, sent_request_plain,
-    post_sent_headers, sent_request_w18, body_sent_headers, sent_request_w40, sent_request_w17, sent_headers_for
+    post_sent_headers, sent_request_w18, body_sent_headers, sent_request_w40, sent_request_w17, sent_headers_for, parse_from, mode_start
 from Rattle.fetch.types use PostRedirect, TooManyRedirects
 from Rattle.net.specs.Lemmas.Same use same-eq
 
@@ -344,26 +345,65 @@ machine-url f (Out (Udp a b c d)) = grind_qf
 
 -- ---- Over many steps: the response is the parser's result on exactly the bytes delivered
 
+-- Wave 66: the old wording. A fetch not made `modern` starts its parsers at `start`, and parses
+-- as `parse_http`.
+pub start-old : (f : Fetch) → f.modern ≡ false → parser_start f ≡ start
+start-old f m = rw m refl
+
+pub got-old : (f : Fetch) (k : ℕ) (D : List ℕ) → f.modern ≡ false → conn f ≡ Some k → Got f D → f.parser ≡ feed start D
+got-old f k D m c g =
+    let g1 = rw c at g in
+    let mo = g1.1 m in
+    let ms : mode_start f.parser ≡ start = rw (mo.0, mo.1) refl in
+    g1.0 ∙ ap (λ p. feed p D) ms
+
+pub parse-from-old : (f : Fetch) (k : ℕ) (D X : List ℕ) → f.modern ≡ false → conn f ≡ Some k → Got f D
+    → parse_from f X ≡ parse_http X
+parse-from-old f k D X m c g =
+    let mo = (rw c at g).1 m in
+    rw (mo.0, mo.1) refl
+
+-- No step makes a fetch `modern` or stops it being so.
+pub react-modern : (f : Fetch) (ev : Event) → (react f ev).modern ≡ f.modern
+react-modern f Start = grind_qf
+react-modern f Tick = grind_qf
+react-modern f (Out (Opened j)) = grind_qf
+react-modern f (Out Full) = grind_qf
+react-modern f (Out (Data j b)) = grind_qf
+react-modern f (Out (Told j s)) = grind_qf
+react-modern f (Out (Udp a b c d)) = grind_qf
+
+-- Feeding a parser keeps its mode.
+pub fed-mode : (p q : ResponseParser) (x : List ℕ) → q ≡ feed p x → (q.strict ≡ p.strict) × (q.head_only ≡ p.head_only)
+fed-mode p q x e = (ap (λ r. r.strict) e ∙ feed-strict p x, ap (λ r. r.head_only) e ∙ feed-head p x)
+
 -- A connection taken up has delivered nothing yet.
 pub got-open : (f : Fetch) (ev : Event) (k : ℕ) → conn f ≡ None → conn (react f ev) ≡ Some k → Got (react f ev) []
-got-open f ev k cf cg = rw cg (machine-opens f ev k cf cg).1
+got-open f ev k cf cg =
+    let o = (machine-opens f ev k cf cg).1 in
+    rw cg (rw o (refl, λ m. (m, rw m refl)))
 
 -- While the connection is held, what it delivered grows by the event's bytes on it.
 pub got-step : (f : Fetch) (ev : Event) (D : List ℕ) (k : ℕ) → conn f ≡ Some k → Got f D
     → conn (react f ev) ≡ Some k → Got (react f ev) (D ++ data_for k ev)
 got-step f ev D k cf gd cg =
-    let pf : f.parser ≡ feed start D = rw cf at gd in
-    rw cg (machine-fed f ev k cf cg ∙ ap (λ p. feed p (data_for k ev)) pf ∙ sym (foldl-append step start D (data_for k ev)))
+    let g1 = rw cf at gd in
+    let fed : (react f ev).parser ≡ feed f.parser (data_for k ev) = machine-fed f ev k cf cg in
+    let fm = fed-mode f.parser (react f ev).parser (data_for k ev) fed in
+    let ms : mode_start (react f ev).parser ≡ mode_start f.parser = rw (fm.0, fm.1) refl in
+    rw cg (fed ∙ ap (λ p. feed p (data_for k ev)) g1.0 ∙ sym (foldl-append step (mode_start f.parser) D (data_for k ev))
+             ∙ ap (λ p. feed p (D ++ data_for k ev)) (sym ms),
+           λ m. let r = g1.1 (sym (react-modern f ev) ∙ m) in (fm.0 ∙ r.0, fm.1 ∙ r.1))
 
 -- A response returned is `wire`'s `parse_http` of exactly what the connection delivered, the
 -- event's bytes included, decoded, within the cap (`Decoded`).
 pub got-answer : (f : Fetch) (ev : Event) (D : List ℕ) (k : ℕ) (r : HttpResponse) → conn f ≡ Some k → Got f D
-    → (react f ev).status ≡ Done r → Decoded (parse_http (D ++ data_for k ev)) r f.params.cap
+    → (react f ev).status ≡ Done r → Decoded (parse_from f (D ++ data_for k ev)) r f.params.cap
 got-answer f ev D k r cf gd done =
-    let pf : f.parser ≡ feed start D = rw cf at gd in
+    let pf : f.parser ≡ feed (mode_start f.parser) D = (rw cf at gd).0 in
     let a = rw cf at (machine-answer f ev r done) in
-    let e : parse_http (D ++ data_for k ev) ≡ finish (feed f.parser (data_for k ev)) =
-        ap finish (foldl-append step start D (data_for k ev) ∙ ap (λ p. feed p (data_for k ev)) (sym pf)) in
+    let e : parse_from f (D ++ data_for k ev) ≡ finish (feed f.parser (data_for k ev)) =
+        ap finish (foldl-append step (mode_start f.parser) D (data_for k ev) ∙ ap (λ p. feed p (data_for k ev)) (sym pf)) in
     subst (λ x. Decoded x r f.params.cap) (sym e) a
 
 -- With no Content-Encoding (or `identity`), the response is the parser's result itself.

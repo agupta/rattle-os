@@ -9,6 +9,8 @@ use std::mem;
 pub const MAX_LINE: usize = 8192;
 /// The most bytes of status line, headers and trailers.
 pub const MAX_HEAD: usize = 65536;
+/// The most header lines of one response head in strict mode (wave 66).
+pub const MAX_HEADERS: usize = 100;
 
 fn strip_cr(l: &[u8]) -> &[u8]
     ensures { result.now ≡ specs.strip_cr l.now }
@@ -121,7 +123,29 @@ impl ResponseParser {
             has_length: false,
             chunked: false,
             error: HttpError::Malformed,
+            strict: false,
+            head_only: false,
+            surplus: false,
         }
+    }
+
+    /// A parser that has read nothing, in a mode (wave 66, `specs.start_with`): `strict` skips
+    /// interim (1xx) responses, refuses 101, a Transfer-Encoding with a Content-Length, and more
+    /// than `MAX_HEADERS` header lines; `head_only` reads a response to HEAD (no body).
+    pub fn with_mode(strict: bool, head_only: bool) -> ResponseParser
+        ensures { result ≡ specs.start_with strict head_only }
+    {
+        let mut p = ResponseParser::new();
+        p.strict = strict;
+        p.head_only = head_only;
+        p
+    }
+
+    /// Whether a byte arrived after the response was complete (wave 66, `surplus`).
+    pub fn has_surplus(&self) -> bool
+        ensures { result ≡ self.now.surplus }
+    {
+        self.surplus
     }
 
     /// Reads the next piece of the response. Clause `cut`: a parser that has read `done` and is
@@ -161,7 +185,7 @@ impl ResponseParser {
     pub fn finish(self) -> Result<HttpResponse, HttpError>
         ensures { result ≡ specs.finish self }
     {
-        let ResponseParser { phase, line: _, head: _, status, headers, body, left: _, length: _, has_length: _, chunked: _, error } = self;
+        let ResponseParser { phase, line: _, head: _, status, headers, body, left: _, length: _, has_length: _, chunked: _, error, strict: _, head_only: _, surplus: _ } = self;
         if phase == 9 || phase == 3 {
             return Ok(HttpResponse { status, headers, body });
         }
@@ -197,6 +221,16 @@ impl ResponseParser {
     fn add_header(&mut self, h: Header)
         ensures { self.new ≡ specs.add_header self.old h }
     {
+        if self.strict && self.headers.len() >= MAX_HEADERS {
+            self.fail(HttpError::TooLarge);
+            return;
+        }
+        self.keep_header(h);
+    }
+
+    fn keep_header(&mut self, h: Header)
+        ensures { self.new ≡ specs.keep_header self.old h }
+    {
         let is_cl = eq_ci(h.name.as_slice(), b"content-length");
         let is_te = eq_ci(h.name.as_slice(), b"transfer-encoding");
         let cl = cl_value(h.value.as_slice());
@@ -219,10 +253,22 @@ impl ResponseParser {
         ensures { self.new ≡ specs.end_headers self.old }
     {
         if self.status < 200 {
-            self.fail(HttpError::Unsupported);
+            if self.strict && self.status != 101 {
+                self.phase = 0;
+                let _old = mem::replace(&mut self.headers, Vec::new());
+                self.has_length = false;
+                self.length = 0;
+                self.chunked = false;
+            } else {
+                self.fail(HttpError::Unsupported);
+            }
             return;
         }
-        if self.status == 204 || self.status == 304 {
+        if self.strict && self.chunked && self.has_length {
+            self.fail(HttpError::Malformed);
+            return;
+        }
+        if self.status == 204 || self.status == 304 || self.head_only {
             self.phase = 9;
             return;
         }
@@ -395,6 +441,10 @@ impl ResponseParser {
             } else {
                 self.fail(HttpError::Malformed);
             }
+            return;
+        }
+        if p == 9 {
+            self.surplus = true;
         }
     }
 }

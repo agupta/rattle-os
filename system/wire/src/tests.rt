@@ -679,3 +679,57 @@ fn cookie_lines() {
     hs.push(Header { name: b"b".to_vec(), value: b"x y".to_vec() });
     assert!(same(cookie_line(hs.as_slice()).as_slice(), b"a=1; sid=; b=x y"));
 }
+
+/// The parse of `bytes` in a mode (wave 66).
+fn parse_mode(strict: bool, head: bool, bytes: &[u8]) -> Result<HttpResponse, HttpError> {
+    let mut p = ResponseParser::with_mode(strict, head);
+    p.feed(bytes);
+    p.finish()
+}
+
+#[test]
+#[partial]
+fn strict_mode() {
+    // Interim responses: skipped in strict mode, their headers dropped; refused otherwise.
+    let r = parse_mode(true, false, b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert!(body_is(&r, 200, b"ok"));
+    match &r {
+        Ok(v) => assert!(v.headers.len() == 1),
+        Err(_) => assert!(false),
+    }
+    assert!(body_is(&parse_mode(true, false, b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"), 201, b""));
+    assert!(status_of(&parse_mode(false, false, b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")) == 1004);
+    // An interim response's Content-Length does not frame the final one.
+    assert!(body_is(&parse_mode(true, false, b"HTTP/1.1 103 Early Hints\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), 200, b"ok"));
+    // 101: refused in both modes.
+    assert!(status_of(&parse_mode(true, false, b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n")) == 1004);
+    // Transfer-Encoding and Content-Length together: Malformed in strict mode (chunked wins otherwise).
+    let both: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n";
+    assert!(status_of(&parse_mode(true, false, both)) == 1001);
+    assert!(body_is(&parse_mode(false, false, both), 200, b"abc"));
+    // Obs-fold is refused in every mode.
+    assert!(status_of(&parse_mode(true, false, b"HTTP/1.1 200 OK\r\nA: b\r\n folded\r\nContent-Length: 0\r\n\r\n")) == 1001);
+    // At most 100 header lines in strict mode.
+    let mut many = b"HTTP/1.1 200 OK\r\n".to_vec();
+    let mut j = 0;
+    while j < 100 {
+        many.extend_from_slice(b"A: 1\r\n");
+        j += 1;
+    }
+    let mut more = many.clone();
+    many.extend_from_slice(b"Content-Length: 0\r\n\r\n");
+    more.extend_from_slice(b"\r\n");
+    assert!(status_of(&parse_mode(true, false, many.as_slice())) == 1002);
+    assert!(status_of(&parse_mode(true, false, more.as_slice())) == 200);
+    assert!(status_of(&parse_mode(false, false, many.as_slice())) == 200);
+    // A response to HEAD has no body, whatever its Content-Length says.
+    assert!(body_is(&parse_mode(true, true, b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"), 200, b""));
+    assert!(status_of(&parse_mode(false, false, b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")) == 1003);
+    // Bytes after a complete response: ignored, and recorded.
+    let mut p = ResponseParser::with_mode(true, false);
+    p.feed(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert!(p.is_complete() && !p.has_surplus());
+    p.feed(b"HTTP/1.1 200 OK\r\n");
+    assert!(p.has_surplus());
+    assert!(body_is(&p.finish(), 200, b"ok"));
+}
