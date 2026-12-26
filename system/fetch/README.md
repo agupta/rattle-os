@@ -26,7 +26,7 @@ Builds and tests (run from the worktree root):
 
 ```
 tools/rbuild build //fetch/... //wire/... //stack/...  # the verdict: crate, tests, both demos
-tools/rbuild test //fetch:all                          # 17 unit tests
+tools/rbuild test //fetch:all                          # 19 unit tests
 make build/fetch.elf build/https.elf build/nucleus.elf # the demo binaries
 python3 tests/fetch.py                                 # the demo on QEMU: seven URLs
 python3 tests/fetch.py --lossy                         # the same, every 7th frame dropped
@@ -113,6 +113,40 @@ stepped), `Quad.antt` and `Decode.antt` (content codings; code in `src/decode.rt
   after a POST, continue as GET); a 307 or 308 answering a POST fails with the new error
   **`PostRedirect`** (with a `Shutdown`), never re-sent. A 307/308 after a GET is followed as
   before. (`nav` shows `PostRedirect` as "Form not sent again".)
+- **Methods, body types and caller headers (wave 40).** `Fetch` has five new fields: `verb: u8`
+  (0 GET, or POST when `post`; 1 HEAD, 2 PUT, 3 DELETE, 4 PATCH: `specs.method_of verb post`),
+  `ctype` (the body's Content-Type; empty: `application/x-www-form-urlencoded`), `extra` (the
+  caller's headers), `etag` and `since` (the cache's validators). `Fetch::with_request(verb,
+  ctype, headers)` (clause: `result ≡ record self { verb; ctype; extra }`) and
+  `Secure::with_request` / `Secure::with_validators(etag, since)` (record updates, anchors and
+  time unchanged) set them. `fetch::forbidden(name)` (`specs.forbidden`, `specs/Headers.antt`)
+  is true for a name scripts may not set: Accept-Charset, Accept-Encoding,
+  Access-Control-Request-Headers/-Method, Connection, Content-Length, Content-Type, Cookie,
+  Cookie2, Date, DNT, Expect, Host, If-Modified-Since, If-None-Match, Keep-Alive, Origin, Referer,
+  Set-Cookie, TE, Trailer, Transfer-Encoding, Upgrade, User-Agent, Via (any case), and every name
+  starting `proxy-` or `sec-`. The request is `METHOD path HTTP/1.1`, Host, User-Agent,
+  Accept-Encoding, then for a body Content-Type (`ctype` or the form type) and Content-Length,
+  then `allowed_only extra` (the caller's headers without the forbidden ones, in order), then the
+  validators (`If-None-Match: etag`, `If-Modified-Since: since`, each only if not empty), then
+  Cookie. Redirects: a 303 makes any method but HEAD a GET, and a redirect after a body is a GET
+  without it (`next_verb`); other methods are kept (a DELETE followed through a 301 is a
+  DELETE); the caller's headers are kept, the validators dropped. A 307/308 after a body still
+  fails with `PostRedirect`.
+- **The cache (wave 40, `src/cache.rt`, `specs/Cache.antt`).** `Cache::new()`,
+  `Cache::lookup(url, now, tls) -> Lookup` (`Hit(HttpResponse)`, `Revalidate(etag, modified)`,
+  `Miss`; clause `value`: `specs.lookup`), `Cache::store(url, &r, now, tls)` (`specs.store`),
+  `Cache::renew(url, now, tls) -> Option<HttpResponse>` (`specs.renew` and `specs.after_304`),
+  `Cache::len()`. `now` is clock seconds (nav: `clock_of` of the RTC); `tls` says the page is
+  `https:` (lookup, renew) or the response came over TLS (store). Rules (RFC 9111, a subset):
+  only 200 responses are stored, never with `Cache-Control: no-store`, never with a `Vary` other
+  than `Accept-Encoding`, only with a freshness lifetime above 0 or a validator (ETag or
+  Last-Modified), body at most `MAX_ENTRY` (128 KiB); the lifetime is `max-age`, else Expires
+  minus Date, else Expires minus the time received, else 0; a lookup finds the entry for the URL
+  (a new store replaces it); an `https:` lookup ignores entries fetched without TLS; an entry
+  without `no-cache` and younger than its lifetime is a `Hit`; otherwise one with validators is
+  `Revalidate`; otherwise `Miss`. A 304 (`renew`) makes the entry's age count from then. At most
+  `MAX_ENTRIES` (16) entries; the oldest goes first. `private` is ignored (the cache is a
+  browser's own).
 - **`quad::literal(&[u8]) -> Option<[u8; 4]>`**: four decimal parts of 1–3 digits, each at most
   255, separated by single dots.
 - **Not in `wire` before**: `ResponseParser::body_len` (added to `wire`, with
@@ -269,6 +303,45 @@ started or not, so that `nav`'s session can give each of its fetches its one jar
 - **Not a theorem**: that responses update the jar is the machine spec, proved `≡` the code. No
   `Props` property mentions the jar after a response, so dropping the update from spec and code
   together would build.
+
+### Requests, framing and the cache (wave 40)
+
+- **Restated: `sent_request`** (`specs/Props.antt`; `InputOk`'s `Write` case, so `machine-inputs`
+  and `request-sent` now prove it). Old wording (wave 18):
+  `sent_request f = cond f.post (write_request_body [80,79,83,84] f.host f.path (post_sent_headers
+  (length f.body) ++ sent_cookies f) f.body) (write_request [71,69,84] f.host f.path (sent_headers
+  ++ sent_cookies f))`. New wording: `sent_request f = cond f.post (write_request_body (method_of
+  f.verb true) f.host f.path (body_sent_headers f.ctype (length f.body) ++ allowed_only f.extra
+  ++ validators f.etag f.since ++ sent_cookies f) f.body) (write_request (method_of f.verb false)
+  f.host f.path (sent_headers ++ allowed_only f.extra ++ validators f.etag f.since ++ sent_cookies
+  f))`. So the bytes written are `render(method, target, headers, body)` with the caller's
+  headers filtered. The old definition is kept word for word as `sent_request_w18`, and lemma
+  **`sent-w18`**: `verb ≡ 0`, `ctype ≡ []`, `extra ≡ []`, `etag ≡ []`, `since ≡ []` give
+  `sent_request f ≡ sent_request_w18 f` (so the old theorem holds for every fetch not given a
+  method, type, header or validator).
+- **Restated: `sent-get`** (now also needs `verb ≡ 0`, `extra ≡ []`, `etag ≡ []`, `since ≡ []`)
+  and **`sent-no-cookies`** (now also needs `verb ≡ 0`, `ctype ≡ []`, `extra ≡ []`, `etag ≡ []`,
+  `since ≡ []`); nav's `lemmas/Cookies.antt` passes those facts.
+- **No forbidden header from the caller** (`lemmas/Headers.antt`): `allowed-only-ok`:
+  `AllAllowed (allowed_only hs)` (every header kept has `forbidden name ≡ false`);
+  `allowed-only-all`: a list with no forbidden name is kept whole.
+- **Never a short body** (`lemmas/Framing.antt`, against `wire`'s spec parser): `no-short-body`:
+  `parse_http bytes ≡ Ok r`, with the parser's `has_length` true, `chunked` false and a status
+  other than 204 and 304, gives `length r.body ≡` the Content-Length. Proved by an invariant
+  `len_ok` kept by every byte (`step-ok`, `feed-ok`). With the machine's `Answer` property (the
+  response is the parse of the bytes), a fetch never reports a body shorter than its
+  Content-Length: the parse ends in `Truncated` instead.
+- **The cache** (`lemmas/Cache.antt`): every function of `src/cache.rt` is proved `≡` its spec.
+  `lookup-hit`: `lookup es u now tls ≡ Hit r → HitOk es u now tls r`: some entry e of the cache
+  has `e.url ≡ u`, `e.resp ≡ r`, `now < e.stored + lifetime r.headers e.stored` (received or last
+  confirmed at `e.stored`, within the freshness lifetime its own headers give), no `no-cache`,
+  and `tls ≡ true → e.tls ≡ true` (an `https:` page is only served from a response fetched over
+  an authenticated connection). `lookup-check`: a `Revalidate et m` names the ETag and
+  Last-Modified of such an entry. `renew-ok`: what `renew` returns is the stored response of an
+  entry for the URL (from TLS when `tls`). `store-bounded`: `length es ≤ MAX_ENTRIES →
+  length (store es u r now tls) ≤ MAX_ENTRIES`. That `e.resp` is what a server sent for `u` is
+  what nav's `req_status` does (it stores the response the fetch got at that address), not a
+  clause.
 
 ### Content codings (wave 12)
 
@@ -500,6 +573,15 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   carries `Cookie: sid=abc`. A POST made with a copy of that jar carries it after
   `Content-Length`; another host gets none. On the nucleus: `tests/cookies.py` (see nav).
 
+- **Wave 40** (`methods_and_caller_headers`, `cache_rules`): a PUT with a JSON body and caller
+  headers (Host, a mixed-case Cookie, Content-Length, `Sec-` and `Proxy-` names dropped); a 303 to
+  GET keeping the caller's headers; a DELETE through a 301 and a 303; a PATCH with the form type;
+  the cache's max-age, Expires minus Date, no-store, 404, `Vary`, no-cache revalidation, renewal,
+  TLS rule and bound. On the nucleus, `tests/http.py` (see nav): every request byte for byte,
+  chunked, gzip, deflate, chunked gzip, a cut body and a cut chunked body (a `TypeError`, never a
+  short body), a 204, a redirect chain, a loop stopped after 5 redirects, a POST answered by a
+  303, and the cache.
+
 ## What is not established
 
 **What is assumed about the network.**
@@ -626,6 +708,19 @@ This is in `stack`'s demo style, in `demo/src/main.rt` and `demo/specs/Lib.antt`
   one browser session). The clock is whatever the caller gives (nav: the session's `now`
   converted). A fetch's jar is not shared with others running at the same time.
 
+- **Wave 40, not done.** 1xx responses are refused (`wire`'s `end_headers`: `Unsupported`), not
+  skipped; HEAD has no framing (nav refuses it); both would change `wire`'s parser spec, which
+  this wave does not change. Header limits are `wire`'s (a line at most 8192 bytes, status line,
+  headers and trailers at most 65536 bytes together), with no separate count limit. Redirects:
+  nothing new (up to 5, which also stops loops; `https:` to `http:` is followed for a page, which
+  then loses the padlock, and refused for a script's request by nav). Keep-alive is not done:
+  every fetch opens its own connection and closes it after the response; reusing one would need
+  the machine to outlive `Done` and the `Secure` wrapper to hand its session on, and
+  `SecureDone`/`Bound` are stated per fetch. The cache: `private`, `s-maxage`, `must-revalidate`,
+  heuristic freshness, `Age`, updating stored headers from a 304, and invalidation after an
+  unsafe method are not done; no theorem ties an entry to the server's bytes (only to what
+  `store` was given).
+
 ## Mutation checks
 
 Each mutation was applied, `tools/rbuild build //fetch/...` was run, and the file was then
@@ -659,6 +754,16 @@ restored. Changes to spec and code together test the theorems. A code-only chang
 | (wave 12) `decode_body`'s `limited` clause without its premise `length b ≤ lim` | fails | `decode_body` (an `identity` body is not bounded) |
 | (wave 12) code only: `deflate` drops a zlib result (`Some(_d) => None`) | fails | `deflate` (`value`) |
 | (wave 12) code only: `wire::content_coding` returns `Identity` for the one header found | fails | `wire`'s `content_coding` |
+| (wave 40) the caller's headers sent unfiltered (`caller_part f = f.extra`), machine spec and code | fails | `request-sent` (the request is not `sent_request`) |
+| (wave 40) code only: `allowed` replaced by a copy of every header | fails | `send_request` (code ≠ spec) |
+| (wave 40) the validators written after the Cookie header, machine spec only | fails | `request-sent`, `request-is` |
+| (wave 40) the GET-side method always GET (`method_of 0 false`), machine spec and code | fails | `request-sent`, `request-is` |
+| (wave 40) cache: freshness `≤` instead of `<`, spec and code | fails | `fresh-parts`, so `lookup-hit` |
+| (wave 40) cache: no TLS check in `decide`, spec and code | fails | `decide-hit`, `decide-check` (an `https:` page served from an entry fetched without TLS) |
+| (wave 40) cache: evict only above `MAX_ENTRIES + 1`, spec and code | fails | `room-len`, so `store-bounded` |
+| (wave 40) cache: a 304 renews every entry, not only the URL's, spec and code | **passes** | not caught: no theorem says what `renew` leaves of other entries |
+| (wave 40) framing invariant: phase 2 off by one (`length body + left + 1`) | fails | `ends-ok`, `byte-ok` |
+| (wave 40) `no-short-body` without the premise `chunked ≡ false` | fails | `finish-full` (false: a chunked body ignores Content-Length) |
 
 A first version of the request mutation passed: `InputOk` then said `request f ≡ Some r`, using
 the machine's own `request`, which the mutation changed too. `InputOk` now names

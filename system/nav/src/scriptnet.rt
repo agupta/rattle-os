@@ -117,38 +117,99 @@ pub fn same_origin(a: &[u8], b: &[u8]) -> bool {
     x.https == y.https && px == py && eq(wire::cookie::lower_all(x.host.as_slice()).as_slice(), wire::cookie::lower_all(y.host.as_slice()).as_slice())
 }
 
-/// Whether header line `l` (`Name: value`) names a header scripts may set: `Accept`,
-/// `Accept-Language`, `Content-Language`, `Content-Type` (letters in either case).
-fn allowed_header(l: &[u8]) -> bool {
-    let mut name = Vec::new();
-    for &b in l {
-        if b == 58 {
-            break;
-        }
-        name.push(b);
-    }
-    let n = wire::cookie::lower_all(name.as_slice());
-    let t = n.as_slice();
-    eq(t, b"accept") || eq(t, b"accept-language") || eq(t, b"content-language") || eq(t, b"content-type")
-}
-
-/// The first header line of `hs` (`Name: value` lines) not on the allow-list, if any.
-fn bad_header(hs: &[u8]) -> Option<Vec<u8>> {
+/// Wave 40: header lines `hs` (`Name: value`, one per line) as headers: the name before the
+/// first `:`, the value after it without white space at either end. `Content-Type` is taken
+/// apart (its value is returned first, the last one given). `Err` with the line that is not a
+/// header (no `:`, a name that is not a token, a value with a control byte) or that names a
+/// header scripts may not set (`fetch::forbidden`).
+fn header_list(hs: &[u8]) -> Result<(Vec<u8>, Vec<wire::Header>), Vec<u8>> {
+    let mut ctype = Vec::new();
+    let mut out = Vec::new();
+    let mut lines = Vec::new();
     let mut line = Vec::new();
     for &b in hs {
         if b == 10 {
-            if line.len() > 0 && !allowed_header(line.as_slice()) {
-                return Some(line);
-            }
-            line = Vec::new();
-        } else {
+            lines.push(mem::replace(&mut line, Vec::new()));
+        } else if b != 13 {
             line.push(b);
         }
     }
-    if line.len() > 0 && !allowed_header(line.as_slice()) {
-        return Some(line);
+    lines.push(line);
+    for l in lines {
+        if l.len() == 0 {
+            continue;
+        }
+        match header_line(l.as_slice()) {
+            None => return Err(l),
+            Some(h) => {
+                if wire::bytes::eq_ci(h.name.as_slice(), b"content-type") {
+                    ctype = h.value;
+                } else if fetch::forbidden(h.name.as_slice()) {
+                    return Err(l);
+                } else {
+                    out.push(h);
+                }
+            }
+        }
     }
-    None
+    Ok((ctype, out))
+}
+
+/// One header line `Name: value` (no CR or LF in it): the name is a token, the value is field
+/// bytes once the white space at either end is dropped.
+fn header_line(l: &[u8]) -> Option<wire::Header> {
+    let mut name = Vec::new();
+    let mut value = Vec::new();
+    let mut keep = 0;
+    let mut part = 0;
+    for &b in l {
+        if part == 0 {
+            if b == 58 {
+                part = 1;
+            } else {
+                name.push(b);
+            }
+        } else if part == 1 && (b == 32 || b == 9) {
+        } else {
+            part = 2;
+            value.push(b);
+            if b != 32 && b != 9 {
+                keep = value.len();
+            }
+        }
+    }
+    value.truncate(keep);
+    if part == 0 || name.len() == 0 {
+        return None;
+    }
+    if !wire::bytes::all(name.as_slice(), wire::bytes::TCHAR) || !wire::bytes::all(value.as_slice(), wire::bytes::FIELD) {
+        return None;
+    }
+    Some(wire::Header { name, value })
+}
+
+/// Wave 40: `fetch`'s verb for method `m` (`GET` and `POST` 0, `HEAD` 1, `PUT` 2, `DELETE` 3,
+/// `PATCH` 4), or none for any other method.
+fn verb_of(m: &[u8]) -> Option<u8> {
+    if eq(m, b"GET") || eq(m, b"POST") {
+        Some(0)
+    } else if eq(m, b"HEAD") {
+        Some(1)
+    } else if eq(m, b"PUT") {
+        Some(2)
+    } else if eq(m, b"DELETE") {
+        Some(3)
+    } else if eq(m, b"PATCH") {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+/// Wave 40: whether a request with method `m` and body `b` carries a body: POST, PUT and PATCH
+/// always (an empty one is sent with `Content-Length: 0`), DELETE when it is not empty.
+fn has_body(m: &[u8], b: &[u8]) -> bool {
+    eq(m, b"POST") || eq(m, b"PUT") || eq(m, b"PATCH") || (eq(m, b"DELETE") && b.len() > 0)
 }
 
 /// `document.cookie` for the page at `u` from jar `jar` at time `now` (the session's clock): the
@@ -201,18 +262,29 @@ fn script_cookie(jar: &mut jar::Jar, now: u64, u: &[u8], t: &[u8]) -> bool {
     true
 }
 
-/// Why request r of the page at `page` is refused (empty if it is not): a method other than GET
-/// or POST, another origin, a header not on the allow-list, too many waiting (`waiting`).
+/// Why request r of the page at `page` is refused (empty if it is not): a method other than
+/// GET, HEAD, POST, PUT, DELETE and PATCH (wave 40; wave 38 had GET and POST), a body with GET
+/// or HEAD, another origin, a header line that is not a header or names one scripts may not set
+/// (wave 40: `fetch::forbidden`; wave 38 had an allow-list and sent none), too many waiting
+/// (`waiting`). HEAD is refused (the response parser has no HEAD framing).
 fn refusal(page: &[u8], r: &dom::Req, waiting: usize) -> Vec<u8> {
     let u = resolve(page, r.url.as_slice());
-    if !eq(r.method.as_slice(), b"POST") && !eq(r.method.as_slice(), b"GET") {
+    if verb_of(r.method.as_slice()).is_none() {
         return copy(b"method not allowed");
+    }
+    // The response parser frames every response by its headers, which a HEAD response's
+    // Content-Length does not describe: HEAD is refused until it frames one.
+    if eq(r.method.as_slice(), b"HEAD") {
+        return copy(b"HEAD is not supported");
+    }
+    if r.body.len() > 0 && (eq(r.method.as_slice(), b"GET") || eq(r.method.as_slice(), b"HEAD")) {
+        return copy(b"a GET or HEAD request has no body");
     }
     if !same_origin(page, u.as_slice()) {
         return copy(b"cross-origin request refused");
     }
-    if bad_header(r.headers.as_slice()).is_some() {
-        return copy(b"header not on the allow-list");
+    if header_list(r.headers.as_slice()).is_err() {
+        return copy(b"header not allowed");
     }
     if waiting >= MAX_REQS {
         return copy(b"too many requests");
@@ -223,8 +295,12 @@ fn refusal(page: &[u8], r: &dom::Req, waiting: usize) -> Vec<u8> {
 /// One round of `script_net` on the page's scripts `sc` (page address `page`, the session's
 /// jar and clock): cookies set go into `jar`, requests are accepted onto `reqs` or refused
 /// (answered as failed, logged, counted in `turn.refused`), what was asked goes on `turn.ask`.
-/// Returns whether the jar took a cookie and whether any request was refused.
-fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, now: u64, reqs: &mut Vec<NetReq>, page: &[u8], turn: &mut ScriptTurn) -> (bool, bool) {
+/// Wave 40: a GET (no body, method GET) that the session's HTTP cache answers (`Cache::lookup`
+/// gives a hit: a response stored for its address within its freshness lifetime, from TLS for an
+/// `https:` address) is answered at once with it, without a fetch.
+/// Returns whether the jar took a cookie and whether any request was refused or answered from
+/// the cache.
+fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, cache: &fetch::Cache, now: u64, reqs: &mut Vec<NetReq>, page: &[u8], turn: &mut ScriptTurn) -> (bool, bool) {
     let net = dom::take_net(&mut sc.engine);
     let mut took = false;
     for t in net.sets.as_slice() {
@@ -248,8 +324,31 @@ fn net_round(sc: &mut crate::Scripted, jar: &mut jar::Jar, now: u64, reqs: &mut 
     for r in net.out {
         let why = refusal(page, &r, reqs.len());
         if why.len() == 0 {
-            let post = eq(r.method.as_slice(), b"POST");
-            reqs.push(NetReq { id: r.id, post, url: r.url, body: r.body });
+            let post = has_body(r.method.as_slice(), r.body.as_slice());
+            let verb = match verb_of(r.method.as_slice()) {
+                Some(v) => v,
+                None => 0,
+            };
+            let (ctype, headers) = match header_list(r.headers.as_slice()) {
+                Ok(p) => p,
+                Err(_) => (Vec::new(), Vec::new()),
+            };
+            // A body whose script gave no type is text (the Fetch standard's type for a string).
+            let ctype = if post && ctype.len() == 0 && r.body.len() > 0 { copy(b"text/plain;charset=UTF-8") } else { ctype };
+            if !post && verb == 0 {
+                let u = resolve(page, r.url.as_slice());
+                match cache.lookup(u.as_slice(), crate::session::clock_of(now), crate::session::is_https(u.as_slice())) {
+                    fetch::Lookup::Hit(c) => {
+                        let hs = header_lines(c.headers.as_slice());
+                        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+                        let _ = dom::net_done(&mut sc.engine, r.id, c.status as usize, hs.as_slice(), c.body.as_slice(), u.as_slice(), b"", &mut sc.errors);
+                        any = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            reqs.push(NetReq { id: r.id, post, url: r.url, body: r.body, verb, ctype, headers });
             continue;
         }
         let u = resolve(page, r.url.as_slice());
@@ -303,7 +402,7 @@ impl Session {
         let mut fuel: usize = 8;
         while fuel > 0 {
             fuel -= 1;
-            let (took, any) = net_round(&mut sc, &mut jar, self.now, &mut reqs, page.as_slice(), &mut turn);
+            let (took, any) = net_round(&mut sc, &mut jar, &self.cache, self.now, &mut reqs, page.as_slice(), &mut turn);
             cookies = cookies || took;
             if !any {
                 break;

@@ -195,13 +195,16 @@ impl Fetch {
         ensures { self.new ≡ specs.send_request self.old }
     {
         let c = self.cookie_value();
+        let caller = join(allowed(&self.extra), validators(&self.etag, &self.since));
         if self.post {
-            let headers = with_cookies(post_headers(self.body.len()), c);
-            let r = wire::write_request_body(b"POST", &self.host, &self.path, &headers, &self.body);
+            let headers = with_cookies(join(body_headers(&self.ctype, self.body.len()), caller), c);
+            let m = method_word(self.verb, true);
+            let r = wire::write_request_body(&m, &self.host, &self.path, &headers, &self.body);
             self.send_with(r);
         } else {
-            let headers = with_cookies(request_headers(), c);
-            let r = wire::write_request(b"GET", &self.host, &self.path, &headers);
+            let headers = with_cookies(join(request_headers(), caller), c);
+            let m = method_word(self.verb, false);
+            let r = wire::write_request(&m, &self.host, &self.path, &headers);
             self.send_with(r);
         }
     }
@@ -214,7 +217,11 @@ impl Fetch {
             Some(l) => {
                 let again = self.post && (r.status == 307 || r.status == 308);
                 if self.hops < 5 && !again {
+                    let v = next_verb(self.post, self.verb, r.status);
                     self.shut();
+                    self.verb = v;
+                    self.etag = Vec::new();
+                    self.since = Vec::new();
                     self.hops += 1;
                     self.url = l;
                     self.post = false;
@@ -569,14 +576,135 @@ fn with_cookies(hs: Vec<Header>, c: Vec<u8>) -> Vec<Header>
     out
 }
 
-/// The headers of a POST after `Host`, for a body of `n` bytes: those of a GET, then
-/// `Content-Type: application/x-www-form-urlencoded` and `Content-Length: n`
-/// (`specs.post_headers`).
-fn post_headers(n: usize) -> Vec<Header>
-    ensures { result ≡ specs.post_headers n }
+
+/// The verb after a redirect with status `s` (`specs.next_verb`): a request that had a body
+/// becomes a GET; a 303 makes every method but HEAD a GET; otherwise the method stays.
+fn next_verb(post: bool, verb: u8, s: u16) -> u8
+    ensures { result ≡ specs.next_verb post verb s }
+{
+    if post || (s == 303 && verb != 1) { 0 } else { verb }
+}
+
+/// The method word for verb `v`, with a body or not (`specs.method_of`).
+fn method_word(v: u8, body: bool) -> Vec<u8>
+    ensures { result ≡ specs.method_of v body }
+{
+    if v == 1 {
+        b"HEAD".to_vec()
+    } else if v == 2 {
+        b"PUT".to_vec()
+    } else if v == 3 {
+        b"DELETE".to_vec()
+    } else if v == 4 {
+        b"PATCH".to_vec()
+    } else if body {
+        b"POST".to_vec()
+    } else {
+        b"GET".to_vec()
+    }
+}
+
+/// Whether a caller may not set a header named `n` (`specs.forbidden`).
+pub fn forbidden(n: &[u8]) -> bool
+    ensures { result ≡ specs.forbidden n.now }
+{
+    let l = wire::cookie::lower_all(n);
+    named(n) || wire::bytes::starts(&l, b"proxy-") || wire::bytes::starts(&l, b"sec-")
+}
+
+/// Whether `n` is one of `specs.forbidden_names`, ignoring case.
+fn named(n: &[u8]) -> bool
+    ensures { result ≡ specs.named_in n.now specs.forbidden_names }
+{
+    if wire::bytes::eq_ci(n, b"accept-charset") { return true; }
+    if wire::bytes::eq_ci(n, b"accept-encoding") { return true; }
+    if wire::bytes::eq_ci(n, b"access-control-request-headers") { return true; }
+    if wire::bytes::eq_ci(n, b"access-control-request-method") { return true; }
+    if wire::bytes::eq_ci(n, b"connection") { return true; }
+    if wire::bytes::eq_ci(n, b"content-length") { return true; }
+    if wire::bytes::eq_ci(n, b"content-type") { return true; }
+    if wire::bytes::eq_ci(n, b"cookie") { return true; }
+    if wire::bytes::eq_ci(n, b"cookie2") { return true; }
+    if wire::bytes::eq_ci(n, b"date") { return true; }
+    if wire::bytes::eq_ci(n, b"dnt") { return true; }
+    if wire::bytes::eq_ci(n, b"expect") { return true; }
+    if wire::bytes::eq_ci(n, b"host") { return true; }
+    if wire::bytes::eq_ci(n, b"if-modified-since") { return true; }
+    if wire::bytes::eq_ci(n, b"if-none-match") { return true; }
+    if wire::bytes::eq_ci(n, b"keep-alive") { return true; }
+    if wire::bytes::eq_ci(n, b"origin") { return true; }
+    if wire::bytes::eq_ci(n, b"referer") { return true; }
+    if wire::bytes::eq_ci(n, b"set-cookie") { return true; }
+    if wire::bytes::eq_ci(n, b"te") { return true; }
+    if wire::bytes::eq_ci(n, b"trailer") { return true; }
+    if wire::bytes::eq_ci(n, b"transfer-encoding") { return true; }
+    if wire::bytes::eq_ci(n, b"upgrade") { return true; }
+    if wire::bytes::eq_ci(n, b"user-agent") { return true; }
+    wire::bytes::eq_ci(n, b"via")
+}
+
+fn copy_header(h: &Header) -> Header
+    ensures { result ≡ h.now }
+{
+    Header { name: wire::bytes::copy(&h.name), value: wire::bytes::copy(&h.value) }
+}
+
+/// A copy of the headers.
+pub(crate) fn copy_headers(l: &[Header]) -> Vec<Header>
+    ensures { result ≡ l.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        out.push(copy_header(x));
+    }
+    out
+}
+
+/// The caller's headers `l` without the forbidden ones, in order (`specs.allowed_only`).
+fn allowed(l: &[Header]) -> Vec<Header>
+    ensures { result ≡ specs.allowed_only l.now }
+{
+    let mut out = Vec::new();
+    for x in l {
+        if !forbidden(&x.name) {
+            out.push(copy_header(x));
+        }
+    }
+    out
+}
+
+/// `a` then `b`.
+fn join(a: Vec<Header>, b: Vec<Header>) -> Vec<Header>
+    ensures { result ≡ a ++ b }
+{
+    let mut out = a;
+    let mut b = b;
+    out.append(&mut b);
+    out
+}
+
+/// The headers of a request with a body of `n` bytes of type `c`, after `Host`
+/// (`specs.body_headers`).
+fn body_headers(c: &[u8], n: usize) -> Vec<Header>
+    ensures { result ≡ specs.body_headers c.now n }
 {
     let mut headers = request_headers();
-    headers.push(Header { name: b"Content-Type".to_vec(), value: b"application/x-www-form-urlencoded".to_vec() });
+    let v = if c.len() == 0 { b"application/x-www-form-urlencoded".to_vec() } else { wire::bytes::copy(c) };
+    headers.push(Header { name: b"Content-Type".to_vec(), value: v });
     headers.push(Header { name: b"Content-Length".to_vec(), value: wire::decimal(n as u64) });
     headers
+}
+
+/// The cache's validators as headers (`specs.validators`).
+fn validators(e: &[u8], m: &[u8]) -> Vec<Header>
+    ensures { result ≡ specs.validators e.now m.now }
+{
+    let mut out = Vec::new();
+    if e.len() > 0 {
+        out.push(Header { name: b"If-None-Match".to_vec(), value: wire::bytes::copy(e) });
+    }
+    if m.len() > 0 {
+        out.push(Header { name: b"If-Modified-Since".to_vec(), value: wire::bytes::copy(m) });
+    }
+    out
 }

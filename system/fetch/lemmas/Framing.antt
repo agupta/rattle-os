@@ -1,0 +1,127 @@
+-- Wave 40: a response framed by Content-Length is never accepted with a short body.
+--
+-- Against `wire`'s spec parser (`Rattle.wire.specs.Response`, which the code of
+-- `ResponseParser` is proved equal to): if `parse_http bytes` gives a response and the parser
+-- read a Content-Length (`has_length`) without chunked transfer coding, for a status other
+-- than 204 and 304, the body has exactly that many bytes. A connection that closes earlier gives
+-- `Truncated`, not a response (`finish`). The proof is an invariant (`len_ok`) kept by every
+-- byte.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use length-append
+from std.List use foldl
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.wire.types use Header, HttpError, HttpResponse, ResponseParser
+from Rattle.net.specs.Lemmas.Shapes use bool-cases
+from Rattle.wire.specs.Response use
+    step, feed, start, finish, parse_http, fail, with_length, add_header, end_headers, on_header_line,
+    on_chunk_size, end_line_with, end_line, line_byte, head_byte, length_byte, chunk_byte
+
+-- The invariant: before the body (phases 0, 1) nothing is in it; while a Content-Length body is
+-- read (phase 2) it is framed by Content-Length alone and its bytes so far and those still to
+-- come make the length; a body read to the close (3) has no length; chunked phases (4–8) are
+-- chunked; once done (9), a body framed by Content-Length alone has exactly the length.
+abbrev pub len_ok : ResponseParser → Bool
+len_ok s =
+    cond (leb s.phase 1) (eqb (length s.body) 0)
+    (cond (eqb s.phase 2)
+        (s.has_length && not s.chunked && not (eqb s.status 204 || eqb s.status 304) && ltb 0 s.left
+          && eqb (length s.body + s.left) s.length)
+    (cond (eqb s.phase 3) (not s.has_length)
+    (cond (leb s.phase 8) s.chunked
+    (cond (eqb s.phase 9)
+        (not s.has_length || s.chunked || eqb s.status 204 || eqb s.status 304 || eqb (length s.body) s.length)
+        true))))
+
+pub fail-ok : (s : ResponseParser) (e : HttpError) → len_ok (fail s e) ≡ true
+fail-ok s e = grind_qf
+
+pub length-ok : (s : ResponseParser) (v : Option ℕ) → leb s.phase 1 ≡ true → len_ok s ≡ true → len_ok (with_length s v) ≡ true
+length-ok s None p h = grind_qf
+length-ok s (Some n) p h = grind_qf (p, h)
+
+pub add-ok : (s : ResponseParser) (x : Header) → eqb s.phase 1 ≡ true → len_ok s ≡ true → len_ok (add_header s x) ≡ true
+add-ok s x p h =
+    let l = length-ok (record s { headers = s.headers ++ [ x ] }) (Rattle.wire.specs.Response.cl_value x.value) (grind_qf (p)) (grind_qf (p, h)) in
+    grind_qf (p, h, l)
+
+pub header-ok : (s : ResponseParser) (x : Option Header) → eqb s.phase 1 ≡ true → len_ok s ≡ true → len_ok (on_header_line s x) ≡ true
+header-ok s None p h = grind_qf
+header-ok s (Some x) p h = add-ok s x p h
+
+pub ends-ok : (s : ResponseParser) → eqb s.phase 1 ≡ true → len_ok s ≡ true → len_ok (end_headers s) ≡ true
+ends-ok s p h = grind_qf (p, h)
+
+pub size-ok : (s : ResponseParser) (n : Option ℕ) → eqb s.phase 4 ≡ true → len_ok s ≡ true → len_ok (on_chunk_size s n) ≡ true
+size-ok s None p h = grind_qf
+size-ok s (Some n) p h = grind_qf (p, h)
+
+pub end-with-ok : (s : ResponseParser) (l : List ℕ) → len_ok s ≡ true → len_ok (end_line_with s l) ≡ true
+end-with-ok s l h = elim (bool-cases (eqb s.phase 0)) [
+  | inl p0 ↦ grind_qf (p0, h)
+  | inr p0 ↦ elim (bool-cases (eqb s.phase 1)) [
+      | inl p1 ↦ grind_qf (p0, p1, h, ends-ok s p1 h, header-ok s (Rattle.wire.specs.Response.parse_header l) p1 h)
+      | inr p1 ↦ elim (bool-cases (eqb s.phase 4)) [
+          | inl p4 ↦ grind_qf (p0, p1, p4, h, size-ok s (Rattle.wire.specs.Response.chunk_size l) p4 h)
+          | inr p4 ↦ grind_qf (p0, p1, p4, h)
+        ]
+    ]
+]
+
+pub end-ok : (s : ResponseParser) → len_ok s ≡ true → len_ok (end_line s) ≡ true
+end-ok s h = end-with-ok (record s { line = [] }) (Rattle.wire.specs.Response.strip_cr s.line) (grind_qf (h))
+
+pub line-ok : (s : ResponseParser) (b : ℕ) → len_ok s ≡ true → len_ok (line_byte s b) ≡ true
+line-ok s b h = grind_qf (h, end-ok s h)
+
+pub head-ok : (s : ResponseParser) (b : ℕ) → len_ok s ≡ true → len_ok (head_byte s b) ≡ true
+head-ok s b h = grind_qf (h, line-ok (record s { head = s.head + 1 }) b (grind_qf (h)))
+
+pub byte-ok : (s : ResponseParser) (b : ℕ) → eqb s.phase 2 ≡ true → len_ok s ≡ true → len_ok (length_byte s b) ≡ true
+byte-ok s b p h = grind_qf (p, h, length-append s.body [ b ])
+
+pub chunk-ok : (s : ResponseParser) (b : ℕ) → eqb s.phase 5 ≡ true → len_ok s ≡ true → len_ok (chunk_byte s b) ≡ true
+chunk-ok s b p h = grind_qf (p, h)
+
+pub step-ok : (s : ResponseParser) (b : ℕ) → len_ok s ≡ true → len_ok (step s b) ≡ true
+step-ok s b h = elim (bool-cases (eqb s.phase 0 || eqb s.phase 1 || eqb s.phase 8)) [
+  | inl p ↦ grind_qf (p, head-ok s b h)
+  | inr p ↦ elim (bool-cases (eqb s.phase 4)) [
+      | inl p4 ↦ grind_qf (p, p4, line-ok s b h)
+      | inr p4 ↦ elim (bool-cases (eqb s.phase 2)) [
+          | inl p2 ↦ grind_qf (p, p4, p2, byte-ok s b p2 h)
+          | inr p2 ↦ elim (bool-cases (eqb s.phase 5)) [
+              | inl p5 ↦ grind_qf (p, p4, p2, p5, chunk-ok s b p5 h)
+              | inr p5 ↦ grind_qf (p, p4, p2, p5, h, length-append s.body [ b ])
+            ]
+        ]
+    ]
+]
+
+pub feed-ok : (s : ResponseParser) (bytes : List ℕ) → len_ok s ≡ true → len_ok (feed s bytes) ≡ true
+feed-ok s [] h = h
+feed-ok s (b ∷ bytes) h = feed-ok (step s b) bytes (step-ok s b h)
+
+pub finish-full : (s : ResponseParser) (r : HttpResponse) → len_ok s ≡ true → finish s ≡ Ok r
+    → s.has_length ≡ true → s.chunked ≡ false → eqb s.status 204 ≡ false → eqb s.status 304 ≡ false
+    → length r.body ≡ s.length
+finish-full s r h f l c n4 n3 = elim (bool-cases (eqb s.phase 9)) [
+  | inl p9 ↦ grind_qf (h, f, l, c, n4, n3, p9)
+  | inr p9 ↦ elim (bool-cases (eqb s.phase 3)) [
+      | inl p3 ↦ absurd (grind_qf (h, l, p3))
+      | inr p3 ↦ absurd (grind_qf (f, p9, p3))
+    ]
+]
+
+-- The theorem: a response parsed whole, framed by Content-Length alone (not chunked; not a 204
+-- or 304, which have no body), has exactly Content-Length bytes of body. So a short body is
+-- never accepted: the parse ends in `Truncated` (or another error) instead.
+pub no-short-body : (bytes : List ℕ) (r : HttpResponse) → parse_http bytes ≡ Ok r
+    → (feed start bytes).has_length ≡ true → (feed start bytes).chunked ≡ false
+    → eqb (feed start bytes).status 204 ≡ false → eqb (feed start bytes).status 304 ≡ false
+    → length r.body ≡ (feed start bytes).length
+no-short-body bytes r f l c n4 n3 = finish-full (feed start bytes) r (feed-ok start bytes refl) f l c n4 n3

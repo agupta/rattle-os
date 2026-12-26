@@ -1,0 +1,347 @@
+//! Wave 40: an HTTP cache in memory (RFC 9111) for GET responses, keyed by URL. Each function is
+//! proved equal to its namesake in `specs/Cache.antt`; `Cache::lookup`'s `hit` and `check`
+//! clauses say what a hit and a revalidation give.
+
+use crate::machine::copy_headers;
+use stack::route::same;
+use std::mem;
+use wire::bytes::{all, copy, dec_value, eq_ci, lower, starts, DIGIT};
+use wire::cookie::cookie_date;
+use wire::{Header, HttpResponse};
+use crate::{Cache, Entry, Lookup};
+
+/// At most this many entries (`specs.MAX_ENTRIES`).
+pub const MAX_ENTRIES: usize = 16;
+/// The longest body stored (`specs.MAX_ENTRY`).
+pub const MAX_ENTRY: usize = 131072;
+
+fn copy_resp(r: &HttpResponse) -> HttpResponse
+    ensures { result ≡ r.now }
+{
+    HttpResponse { status: r.status, headers: copy_headers(&r.headers), body: copy(&r.body) }
+}
+
+/// The directives of a Cache-Control or Vary value (`specs.directives`).
+fn directives(v: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.directives v.now }
+{
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for &b in v {
+        if b == 44 {
+            out.push(mem::replace(&mut cur, Vec::new()));
+        } else if b == 32 || b == 9 {
+        } else {
+            cur.push(lower(b));
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// The directives of every header named `n` (`specs.named_dirs`).
+fn named_dirs(n: &[u8], hs: &[Header]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.named_dirs n.now hs.now }
+{
+    let mut out = Vec::new();
+    for h in hs {
+        if eq_ci(&h.name, n) {
+            let mut d = directives(&h.value);
+            out.append(&mut d);
+        }
+    }
+    out
+}
+
+/// Whether `d` is among `ds` (`specs.has_dir`).
+fn has_dir(d: &[u8], ds: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.has_dir d.now ds.now }
+{
+    for x in ds {
+        if same(x, d) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `N` of 1 to 15 digits (`specs.age_digits`).
+fn age_digits(v: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.age_digits v.now }
+{
+    if v.len() == 0 || v.len() > 15 || !all(v, DIGIT) {
+        return None;
+    }
+    Some(dec_value(v))
+}
+
+/// `max-age=N` (`specs.age_of`).
+fn age_of(d: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.age_of d.now }
+{
+    if starts(d, b"max-age=") {
+        age_digits(&d[8..])
+    } else {
+        None
+    }
+}
+
+/// The first `max-age` (`specs.first_age`).
+fn first_age(ds: &[Vec<u8>]) -> Option<u64>
+    ensures { result ≡ specs.first_age ds.now }
+{
+    for x in ds {
+        match age_of(x) {
+            Some(n) => return Some(n),
+            None => {}
+        }
+    }
+    None
+}
+
+/// The value of the first header named `n` (`specs.first_named`).
+fn first_named(n: &[u8], hs: &[Header]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.first_named n.now hs.now }
+{
+    for h in hs {
+        if eq_ci(&h.name, n) {
+            return Some(copy(&h.value));
+        }
+    }
+    None
+}
+
+fn dated(v: Option<Vec<u8>>) -> Option<u64>
+    ensures { result ≡ specs.dated v }
+{
+    match v {
+        None => None,
+        Some(v) => cookie_date(&v),
+    }
+}
+
+fn or_empty(v: Option<Vec<u8>>) -> Vec<u8>
+    ensures { result ≡ specs.or_empty v }
+{
+    match v {
+        None => Vec::new(),
+        Some(v) => v,
+    }
+}
+
+fn explicit_life(a: Option<u64>, e: Option<u64>, d: Option<u64>, now: u64) -> u64
+    ensures { result ≡ specs.explicit_life a e d now }
+{
+    match a {
+        Some(a) => a,
+        None => match e {
+            None => 0,
+            Some(e) => match d {
+                Some(d) => if e > d { e - d } else { 0 },
+                None => if e > now { e - now } else { 0 },
+            },
+        },
+    }
+}
+
+/// The freshness lifetime of a response with headers `hs` received at `now` (`specs.lifetime`).
+pub fn lifetime(hs: &[Header], now: u64) -> u64
+    ensures { result ≡ specs.lifetime hs.now now }
+{
+    let ds = named_dirs(b"cache-control", hs);
+    let a = first_age(&ds);
+    let e = dated(first_named(b"expires", hs));
+    let d = dated(first_named(b"date", hs));
+    explicit_life(a, e, d, now)
+}
+
+fn vary_ok(ds: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.vary_ok ds.now }
+{
+    for x in ds {
+        if !same(x, b"accept-encoding") {
+            return false;
+        }
+    }
+    true
+}
+
+fn validated(hs: &[Header]) -> bool
+    ensures { result ≡ specs.validated hs.now }
+{
+    let e = or_empty(first_named(b"etag", hs));
+    let m = or_empty(first_named(b"last-modified", hs));
+    e.len() > 0 || m.len() > 0
+}
+
+/// Whether response `r` to a GET, received at `now`, is stored (`specs.storable`).
+pub fn storable(r: &HttpResponse, now: u64) -> bool
+    ensures { result ≡ specs.storable r.now now }
+{
+    if r.status != 200 {
+        return false;
+    }
+    let cc = named_dirs(b"cache-control", &r.headers);
+    if has_dir(b"no-store", &cc) {
+        return false;
+    }
+    let vary = named_dirs(b"vary", &r.headers);
+    if !vary_ok(&vary) {
+        return false;
+    }
+    if !(lifetime(&r.headers, now) > 0 || validated(&r.headers)) {
+        return false;
+    }
+    r.body.len() <= MAX_ENTRY
+}
+
+/// Whether entry `e` may be used without asking at `now` (`specs.entry_fresh`).
+fn entry_fresh(e: &Entry, now: u64) -> bool
+    ensures { result ≡ specs.entry_fresh e.now now }
+{
+    let cc = named_dirs(b"cache-control", &e.resp.headers);
+    if has_dir(b"no-cache", &cc) {
+        return false;
+    }
+    let life = lifetime(&e.resp.headers, e.stored);
+    if now < e.stored { true } else { now - e.stored < life }
+}
+
+/// What to do for a GET at `now` with entry `e` (`specs.decide (Some e)`).
+fn decide(e: &Entry, now: u64, tls: bool) -> Lookup
+    ensures { result ≡ specs.decide (Some e.now) now tls }
+{
+    if tls && !e.tls {
+        Lookup::Miss
+    } else if entry_fresh(e, now) {
+        Lookup::Hit(copy_resp(&e.resp))
+    } else if validated(&e.resp.headers) {
+        Lookup::Revalidate(or_empty(first_named(b"etag", &e.resp.headers)), or_empty(first_named(b"last-modified", &e.resp.headers)))
+    } else {
+        Lookup::Miss
+    }
+}
+
+/// The entries without those for `u` (`specs.drop_url`).
+fn drop_url(es: Vec<Entry>, u: &[u8]) -> Vec<Entry>
+    ensures { result ≡ specs.drop_url es u.now }
+{
+    let mut out = Vec::new();
+    for e in es {
+        if !same(&e.url, u) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+/// Room for one more entry (`specs.room`).
+fn room(es: Vec<Entry>) -> Vec<Entry>
+    ensures { result ≡ specs.room es }
+{
+    let mut es = es;
+    if es.len() >= MAX_ENTRIES {
+        let _old = es.remove(0);
+    }
+    es
+}
+
+fn renew_one(e: Entry, u: &[u8], now: u64) -> Entry
+    ensures { result ≡ specs.renew_one e u.now now }
+{
+    let mut e = e;
+    if same(&e.url, u) {
+        e.stored = now;
+    }
+    e
+}
+
+/// Every entry for `u` stored again as of `now` (`specs.renew`).
+fn renew_all(es: Vec<Entry>, u: &[u8], now: u64) -> Vec<Entry>
+    ensures { result ≡ specs.renew es u.now now }
+{
+    let mut out = Vec::new();
+    for e in es {
+        out.push(renew_one(e, u, now));
+    }
+    out
+}
+
+/// The response of the first entry for `u`, if fetched over TLS when `tls`
+/// (`specs.after_304 (specs.find es u) tls`).
+fn find_resp(es: &[Entry], u: &[u8], tls: bool) -> Option<HttpResponse>
+    ensures { result ≡ specs.after_304 (specs.find es.now u.now) tls }
+{
+    for e in es {
+        if same(&e.url, u) {
+            if tls && !e.tls {
+                return None;
+            }
+            return Some(copy_resp(&e.resp));
+        }
+    }
+    None
+}
+
+impl Cache {
+    /// An empty cache.
+    pub fn new() -> Cache
+        ensures { result.entries ≡ [] }
+    {
+        Cache { entries: Vec::new() }
+    }
+
+    /// What to do for a GET of `url` at `now` (clock seconds); `tls`: the request is for an
+    /// `https:` page (`specs.lookup`). By lemma `lookup-hit`, a hit is the stored response of an
+    /// entry for `url` within its freshness lifetime, never `no-cache`, and for an `https:` page
+    /// fetched over TLS (`specs.HitOk`); by `lookup-check`, a revalidation names the validators
+    /// of such an entry (`specs.RevalidateOk`).
+    pub fn lookup(&self, url: &[u8], now: u64, tls: bool) -> Lookup
+        ensures value { result ≡ specs.lookup self.now.entries url.now now tls }
+    {
+        for e in &self.entries {
+            if same(&e.url, url) {
+                return decide(e, now, tls);
+            }
+        }
+        Lookup::Miss
+    }
+
+    /// After response `r` to a GET of `url` received at `now` (over TLS: `tls`): any entry for
+    /// `url` goes, and `r` is stored, the newest, if `specs.storable` (the oldest entry going if
+    /// there are `MAX_ENTRIES`: lemma `store-bounded`).
+    pub fn store(&mut self, url: &[u8], r: &HttpResponse, now: u64, tls: bool)
+        ensures value { self.new.entries ≡ specs.store self.old.entries url.now r.now now tls }
+    {
+        let es = mem::replace(&mut self.entries, Vec::new());
+        let kept = drop_url(es, url);
+        if storable(r, now) {
+            let mut es = room(kept);
+            es.push(Entry { url: copy(url), resp: copy_resp(r), stored: now, tls });
+            self.entries = es;
+        } else {
+            self.entries = kept;
+        }
+    }
+
+    /// After a 304 to a GET of `url` at `now`: the entry for `url` is stored again as of now,
+    /// and its response is returned, if there is one (for an `https:` page, `tls`, only one
+    /// fetched over TLS; lemma `renew-ok`: `specs.RenewOk`).
+    pub fn renew(&mut self, url: &[u8], now: u64, tls: bool) -> Option<HttpResponse>
+        ensures value {
+            (self.new.entries ≡ specs.renew self.old.entries url.now now) × (result ≡ specs.after_304 (specs.find self.old.entries url.now) tls)
+        }
+    {
+        let found = find_resp(&self.entries, url, tls);
+        let es = mem::replace(&mut self.entries, Vec::new());
+        self.entries = renew_all(es, url, now);
+        found
+    }
+
+    /// How many entries there are.
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.entries }
+    {
+        self.entries.len()
+    }
+}
