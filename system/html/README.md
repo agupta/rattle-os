@@ -31,17 +31,58 @@ pub struct Form { pub action: Vec<u8>, pub post: bool, pub fields: Vec<Field> }
 
 To show a page: `doc::print(&html::page(bytes, url))`, or lay it out with `doc`'s view.
 
-### The tokenizer (`specs/Lex.antt`)
+### The tokenizer (`specs/Token.antt`, wave 55)
 
-A byte machine, total on any bytes: no input is an error. Tag and attribute names are
-lower-cased. Attribute values may be double-quoted, single-quoted or unquoted, or missing.
-Character references are replaced in text and attribute values (`decode`). Comments
-(`<!-- -->`), declarations (`<!DOCTYPE …>`, `<!…>`) and bogus comments (`<?…>`, `</ …>`) become
-`Comment`/`Doctype` tokens. (Wave 23) a `style` element's contents, and (wave 29) a `script`
-element's (until wave 29 they were dropped), are the `Comment` token right after its start tag, up to
-the matching end tag in any case (nothing else can come between, so a style sheet or a script is
-told from a comment by its place). Markup left unfinished at the end of the input is kept as text, except an unfinished
-`script`/`style`, which is dropped. A `<` not followed by a letter, `/`, `!` or `?` is text, and `</>` is dropped.
+The HTML standard's tokenizer (section 13.2.5) as a byte machine: 53 modes, one per state of the
+standard (listed in the spec's header), each a spec function of the state and a byte
+(`data_step`, `tag_open`, ..., `double_escape_end`), grouped by `tag_step`, `comment_step`,
+`raw_step`, `script_step`; `step` adds the input stream preprocessing (CR LF and a lone CR are
+LF); `finish` is the standard's end of file in every state; `tokenize bytes = finish (foldl step
+lstart bytes)`. Every method of `src/lex.rt` equals the spec function of its name, and
+`tokenize`'s clause is still `result ≡ specs.tokenize bytes` (`specs/Lex.antt` now re-exports
+the names other modules import). Total on any bytes: no input is an error.
+
+- Tag and attribute names are ASCII-lowercased; a NUL becomes U+FFFD everywhere but in data-state
+  text. Attribute values: double-quoted, single-quoted, unquoted or missing; `/` in a tag only
+  matters before `>`; a later attribute of a name the tag already has is dropped (the standard's
+  duplicate-attribute rule); `<a =b>` has an attribute named `=b`. Attributes of an end tag are
+  read and dropped.
+- `<` not followed by a letter, `!`, `/` or `?` is text; `</>` is dropped; `</` and a non-letter,
+  and `<?`, start a bogus comment (its data from the byte after `<`/`</`). After `<!`: `--`
+  starts a comment, `DOCTYPE` (any case) a DOCTYPE, anything else (`<!x>`, `<![CDATA[`) a bogus
+  comment. Comments end at `-->` or `--!>`; `<!-->` and `<!--->` are empty comments.
+- DOCTYPE: one state for the standard's eleven: it ends at its first `>`, and its token holds the
+  content after `<!` as written (`DOCTYPE html`), as before.
+- RCDATA (`title`, `textarea`), RAWTEXT (`style`, `xmp`, `iframe`, `noembed`, `noframes`), script
+  data with its escaped and double-escaped states (`<!--`, `<script>` inside, `-->`), PLAINTEXT:
+  entered after the start tag by its name (the standard leaves this to the tree builder; there is
+  none, so svg/math `title`/`style` are read so too, and `noscript` is markup, as with scripting
+  off). The content up to the appropriate end tag (`</` the element's name in any case, then
+  white space, `/` or `>`) is one token right after the start tag (`raw_tok`): RCDATA text with
+  references replaced; `xmp`, `plaintext` text as written; `style`, `script`, `iframe`,
+  `noembed`, `noframes` a `Comment` (a sheet or script is told from a comment by its place, as
+  since waves 23 and 29; fallback content is not shown).
+- End of input: `<` or `</` is text; a tag not finished is dropped; a comment, bogus comment or
+  DOCTYPE is emitted as it is; RCDATA, RAWTEXT, PLAINTEXT content is emitted (a partial end tag
+  included); a script not finished is dropped (the tree builder marks such a script "already
+  started", so it never runs).
+- Character references: in data-state text and RCDATA (`decode`) and in attribute values
+  (`decode_refs true`): see below.
+
+Proved: every function of `src/lex.rt` equals its spec function (the default tactic; loop
+invariants for `has_name` and `tokenize`'s fold). Tested: `src/toktests.rt`, 373 cases in
+html5lib's style (see "Conformance corpus" below), `attribute_refs`, and the page corpus.
+
+**Restated (wave 55):** `specs.tokenize` (a new machine; the old one, `specs/Lex.antt` of waves 1
+to 54, is gone). Differences of meaning from the old tokenizer: `title`/`textarea` content is text
+(was markup); `xmp`/`plaintext` content is text and `iframe`/`noembed`/`noframes` content a
+comment (were markup); `<!x>` is a comment (was a DOCTYPE token); `<?x>`'s comment keeps the `?`;
+a tag the input ends in is dropped (was text); CR LF is LF; NUL is U+FFFD outside text; duplicate
+attributes are dropped (were kept: `find_attr` read the first, so nothing that reads attributes
+changes); a script's `<!-- <script> -->` states; style content at the end of input is a comment
+(was dropped). The page corpus changed in one place: `model/pages/inline.html` has markup in its
+`title`, which is now shown as written (`# Inline <b>styles</b> and links`): that page relied on
+the old tokenizer reading markup in `title`.
 
 ### Character references (`specs/Entity.antt`, wave 55)
 

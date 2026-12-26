@@ -4,6 +4,7 @@ README.md for the document, printed in doc's text format. Written from the READM
 from the Rattle code or specs. Usage: model.py PAGE.html BASE_URL  (prints the document's text)."""
 
 import os, re, sys
+import html
 from html.parser import HTMLParser
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "css", "model"))
@@ -560,7 +561,14 @@ def render(blocks):
 
 
 class Recorder(HTMLParser):
-    """The parser's events, in order, for `merge`."""
+    """The parser's events, in order, for `merge`.
+
+    (Wave 55) html's tokenizer reads `title` and `textarea` as RCDATA (text, references replaced,
+    no tags), `xmp` as RAWTEXT shown as text, and `iframe`, `noembed`, `noframes` as RAWTEXT kept
+    as a comment (not shown); html.parser reads only `script` and `style` so. The recorder makes
+    it read all of them raw (its CDATA mode) and replaces the references of RCDATA itself."""
+
+    CDATA_CONTENT_ELEMENTS = ("script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes")
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -576,6 +584,11 @@ class Recorder(HTMLParser):
         self.events.append(("end", tag))
 
     def handle_data(self, data):
+        raw = self.cdata_elem
+        if raw in ("iframe", "noembed", "noframes"):
+            return
+        if raw in ("title", "textarea"):
+            data = html.unescape(data)
         self.events.append(("data", data))
 
 
