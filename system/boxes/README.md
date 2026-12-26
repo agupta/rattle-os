@@ -2,40 +2,90 @@
 
 `boxes` lays out a box tree in exact integer pixels by CSS 2.1 normal flow (block and inline
 formatting), hit-tests the result, makes a display list for a scrolled viewport and paints it on a
-`gfx::Surface`. It knows nothing of HTML or CSS text: its input is a box tree with computed styles
-(see "Wiring" for how html, css and dom feed it). No floats, positioning, tables, flex or grid.
+`gfx::Surface`: text in real fonts (UTF-8, alpha-blended glyphs), images scaled from pixel tables.
+It knows nothing of HTML or CSS text: its input is a box tree with computed styles (see "Wiring"
+for how html, css and dom feed it). No floats, positioning, tables, flex or grid.
 
 Units: whole pixels, `u32` coordinates. Every computed position and size saturates at
 `MAXC = 2^32 - 1` (`sat`, `sadd` in `specs/Metrics.antt`, `specs/Width.antt`); a stored size is
-"saturated end minus start", so `x + w` is always the saturated end. Font: gfx's 8 × 16 bitmap
-font, scaled by an integer `s = min 4 (max 1 ((font_size + 8) / 16))` (so 16, 32, 48, 64 px);
-advance `8s` for every byte, ascent `13s`, descent `3s`, em `16s`; bold is the glyph smeared one
-font pixel right (same advance). Text measurement is the spec function `measure`/`text_width`.
+"saturated end minus start", so `x + w` is always the saturated end.
+
+## Fonts (wave 48)
+
+Layout and painting take the font as a parameter: any `F: Fonts` (`src/font.rt`), a trait with a
+ghost member `fm : Self → specs.FM` (`specs/Metrics.antt`). `FM` is the font's meaning in the
+specs: `width key px text` (the advance of UTF-8 `text` set in one piece, kerning inside it
+included), `asc`, `desc`, `gap` (line gap) at `px` pixels for face key `key`. The trait's methods
+are `width` (`ensures result ≡ (fm self).width key px text`), `vmet` (ascent, descent, gap, each
+`≡` the `fm` value) and `glyphs` (the bitmaps to draw, `GlyphMask`: position, size and alpha bytes,
+whose type invariant `fits` says `length alpha ≡ w * h`). The face key is
+`key_of bold e = family × 4 + bold × 2 + italic` (family 0 sans, 1 serif, 2 mono).
+
+- `Console` is gfx's 8 × 16 character font (all of gfx's code points, others a box) scaled by
+  `s = min 4 (max 1 ((px + 8) / 16))`: advance `8s` per code point, ascent `13s`, descent `3s`, gap
+  0; bold is the glyph smeared one font pixel right. `layout(items, vw, root)` is
+  `layout_with(&Console::new(), …)`, so wave-44 pages lay out as before.
+- `FontSet` (`src/fontset.rt`, spec `specs/Fonts.antt`) holds `font` crate faces (`font::parse`)
+  for some of the 12 keys. A key without a face of its own is drawn by `fpick`'s first hit among:
+  the exact face; the face of the same family and weight, upright, with synthetic oblique; the
+  face of the same family and slant, regular weight, with synthetic bold; the family's regular
+  face with what is missing; the same four in sans-serif; the sans-serif regular face (key 0)
+  with what is missing; else the console font. Width is `font::measure` (words measured whole, so
+  kerning inside a word counts) plus, for synthetic bold, `bold_k px` per code point; vertical
+  metrics are `font::ascent`/`descent`/`line_gap`; glyphs come from `font::glyph_bitmap` or
+  `font::styled_bitmap` placed along the pen (`styled_advance64`, kerning between pairs). The
+  spec `fontset_fm` is written from `font`'s specs, and `FontSet`'s `width` and `vmet` are proved
+  equal to it (`fs_width`, `fs_met`), so the layout theorems apply to it as to any `Fonts`.
+- What `font` does not promise and `FontSet` checks at run time instead (no theorem depends on
+  it): `font::styled_bitmap` has only a `value` clause; it lacks
+  `ensures dims { (b : _) → result ≡ Some b → length b.alpha ≡ b.w * b.h }` and a `small` clause
+  bounding `w`, `h`, `x0`, `y0`, so a synthetic-style glyph is kept only if its alpha length is
+  `w · h` and its sizes are below 2^16 (else dropped). `font::glyph_bitmap`'s `small` bounds
+  `x0`, `y0`, `w` but not `h`, so `h < 2^16` is tested too.
+
+Vertical metrics: the em box is `asc + desc`; `line_height` 0 (normal) is the em box plus the
+line gap; a line height below the em box counts as the em box; half the leading goes above.
+
+Painting a word: `glyphs` gives one mask per code point, at the pen position relative to the
+word's left edge and baseline; each becomes a mask operation in the text colour (opaque), and the
+painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0..255) is
+`(s·a + d·(255 - a) + 127) / 255` (`specs.blend1`; `a = 255` gives `s`, `a = 0` gives `d`).
 
 ## API (src/lib.rt)
 
-- `Item`: the box tree as a list in document order: `Open(Style)`, `Close`, `Text(Vec<u8>)`,
-  `Image(w, h, id)` (a replaced box with its intrinsic size in px).
-- `Style`: `display` (0 inline, 1 block, 2 inline-block, 3 none, 4 list-item); `width`, `height`,
-  `min_*`, `max_*`, the four margins as `Len` (`kind` 0 auto, 1 px, 2 %); padding and border
-  widths per side (px); `border_box`; `text_align` (0 left, 1 right, 2 center, 3 justify = left);
-  `line_height` (px, 0 = normal = the font's em height; smaller values count as the em height);
-  `font_size` (px); `bold`; `white_space` (0 normal, 1 pre, 2 nowrap, 3 pre-wrap, 4 pre-line);
-  `color`, `background`, `border_color` (0xAARRGGBB, alpha 0 = transparent, else opaque);
-  `list_style` (0 none, 1 disc, 2 decimal) and `list_number`. Styles are computed: an inline
-  element's `Style` replaces the text style while it is open, so inherited values must already be
-  filled in by the caller.
-- `layout(items, vw, root) -> Layout { frags, boxes, text, height }`: `frags` in post-order (a
-  box after its contents) with `kind` 0 block box, 1 line box, 2 word, 3 image, 4 list marker,
-  `depth`, `src` (the item index of the `Open`/`Text`/`Image`), border box `x, y, w, h`, content
-  box `cx, cy, cw`, margin box edges `mx0, mx1`, `want`, `brk`, glyph `scale`/`bold`/`color`, and
-  a word's bytes as `text[off .. off + len]`; `boxes`: the block boxes' backgrounds and borders in
-  pre-order (outer first); `height`: the page height.
-- `hit(&layout, x, y) -> Option<usize>`: the item of the deepest box under a point;
-  `hit_frag` returns the frag.
-- `display_list(&layout, scroll_y, w, h) -> Vec<Rect>`: the rectangles to fill, cut to the
-  viewport; `paint_list(&rects, &mut surface)`; `paint(&layout, scroll_y, bg, &mut surface)`.
-- `clip`, `text_width`, `scale_of`, `advance`, `ascent`, `descent`, `em`, `line_gap`.
+- `Item`: the box tree as a list in document order: `Open(Style)`, `OpenX(Style, Ext)`, `Close`,
+  `Text(Vec<u8>)` (UTF-8), `Image(w, h, id)` (a replaced box of intrinsic size `w × h` px),
+  `Img(Style, w, h, id)` (an image sized by CSS: see below). `Open(s)` is `OpenX(s,
+  Ext::initial())`.
+- `Style` (unchanged from wave 44): `display` (0 inline, 1 block, 2 inline-block, 3 none, 4
+  list-item); `width`, `height`, `min_*`, `max_*`, the four margins as `Len` (`kind` 0 auto, 1 px,
+  2 %); padding and border widths per side (px); `border_box`; `text_align` (0 left, 1 right, 2
+  center, 3 justify = left); `line_height` (px, 0 = normal); `font_size` (px); `bold`;
+  `white_space` (0 normal, 1 pre, 2 nowrap, 3 pre-wrap, 4 pre-line); `color`, `background`,
+  `border_color` (0xAARRGGBB, alpha 0 = transparent, else opaque); `list_style` (0 none, 1 disc,
+  2 decimal) and `list_number` (0 = count automatically). Styles are computed: an inline
+  element's `Style` replaces the text style while it is open.
+- `Ext` (new in wave 48, `Ext::initial()` gives CSS's initial values): `family` (0 sans-serif, 1
+  serif, 2 monospace), `italic`, `valign` (0 baseline, 1 top, 2 middle, 3 bottom, 4 text-top, 5
+  text-bottom), `decoration` (bits: 1 underline, 2 line-through, 4 overline), `text_indent`
+  (`Len`), `letter_spacing`, `word_spacing` (px), `hidden` (visibility: hidden); and, read by
+  nothing yet, `overflow`, `opacity`, `radius`, `marker_outside`.
+- `layout_with(&fonts, items, vw, root) -> Layout { frags, boxes, text, height }` for any
+  `F: Fonts`; `layout(items, vw, root)` with the console font. `frags` in post-order (a box after
+  its contents) with `kind` 0 block box, 1 line box, 2 word, 3 image, 4 list marker, `depth`,
+  `src` (the item index), border box `x, y, w, h`, content box `cx, cy, cw`, margin box edges
+  `mx0, mx1`, `want`, `brk`, a word's face `key`, size `px`, baseline `base` (from its top),
+  `color`, `deco`, `ls` (letter-spacing), its bytes `text[off .. off + len]`, an image's `img`, a
+  marker's `num`.
+- `hit(&layout, x, y) -> Option<usize>`: the item of the deepest box under a point; `hit_frag`.
+- `display_list(&layout, &fonts, npics, scroll_y, w, h) -> DisplayList { ops, masks }`:
+  operations cut to the viewport: kind 0 fill a rectangle, 1 blend glyph mask `m` in a colour,
+  2 draw picture `m` of the caller's table scaled to the rectangle `fw × fh` of which the part from
+  `(ox, oy)` shows; `paint_list(&dl, pics, &mut surface)`; `paint(&layout, &fonts, pics,
+  scroll_y, bg, &mut surface)`. `Picture::new(w, h, pixels)` (0xAARRGGBB, row after row, as
+  `png::Image` holds them) checks the pixel count.
+- `Console`, `FontSet` (`new`, `add(face, key)`), `blend`, `clip`, `text_width`, `scale_of`,
+  `console_width`, `advance`, `ascent`, `descent`, `em`, `line_gap`.
 
 ## Layout rules (what the spec says)
 
@@ -56,10 +106,40 @@ font pixel right (same advance). Text measurement is the spec function `measure`
   wrap opportunities (white space, in `normal`, `pre-wrap`, `pre-line`); a word continued across
   inline elements is carried to the next line whole; a word wider than the line overflows.
   Line box height: the largest ascent plus the largest descent of its pieces and of the block's
-  own font (the strut), each with half the leading; every piece sits on the baseline
-  (vertical-align: baseline only). text-align left, right, center (justify = left). Images are
-  pieces of their intrinsic size on the baseline; a list item with a marker starts its first line
-  with an inside marker piece (disc, or the number's last three digits and a dot).
+  own font (the strut), each with half the leading; words and markers sit on the baseline.
+  text-align left, right, center (justify = left). A word is measured whole (`fm.width` of its
+  bytes: kerning inside it counts, none across white space or element boundaries). A list item
+  with a marker starts its first line with an inside marker piece (disc: a square a third of the
+  ascent high, centred in a space's width; decimal: the number's last three digits and a dot).
+- **Images (wave 48)**: `Image(w, h, id)` is `w × h`. `Img(s, iw, ih, id)` is sized by its style
+  (`img_w`, `img_h`, CSS 2.1 §10.3.2/§10.6.2 without min/max): `width` px or % of the containing
+  block's content width, `height` px (a % height counts as auto); one of them auto keeps the
+  intrinsic ratio `iw : ih` (rounded down; the intrinsic size if that side is 0); both auto give
+  `iw × ih`. HTML's `width`/`height` attributes map to `width`/`height` px. The painter draws
+  picture `id` of the table passed to `paint` scaled to the laid-out size by **nearest neighbour**
+  (column `c` of the drawing shows column `c · pw / w` of the picture, row likewise), each pixel's
+  alpha (times the operation's opacity, 255) blended exactly; an id not in the table is drawn as a
+  grey placeholder box.
+- **vertical-align (images)**: an image is placed by the `valign` of the innermost open element
+  (wrap it in `OpenX(inline, ext)` to give it one): baseline (bottom on the baseline); top / bottom:
+  the top / bottom of the block's strut (its own font's line, `t_a` above and `t_d` below the
+  baseline), which is the line box's top / bottom unless something taller is on the line; middle:
+  its centre half the x-height above the baseline, the x-height taken as half the ascent;
+  text-top / text-bottom: the font's ascent / descent. Text always sits on the baseline.
+- **text-indent**: a block's first line starts `text_indent` in (px, or % of its content width),
+  marker included.
+- **word-spacing, letter-spacing**: a space is `width(" ") + letter_spacing + word_spacing`; a
+  word is its measured width plus `letter_spacing` per code point, and the painter moves glyph `k`
+  of a word `k · letter_spacing` right.
+- **text-decoration**: each word with `deco` bits gets lines `t = max 1 (h / 16)` thick across its
+  width in its colour, from its em box (height `h`, baseline `base` below its top, descent
+  `d = h - base`): underline at `base + d / 3`, line-through at `base - base / 3`, overline at the
+  top. The gaps between words are not decorated.
+- **visibility: hidden**: the element keeps its boxes; its text, marker, images, background and
+  borders are not painted (colour 0).
+- **List numbers**: a list item with `list_number` 0 is numbered one more than the last list item
+  of the same containing block (each block's counter starts at 0, so each `<ol>` counts from 1);
+  a non-zero `list_number` (e.g. `<ol start>`, `<li value>`) is used and the count goes on from it.
 - display: none hides an element and everything in it; inline-block is laid out as inline (its
   box properties are ignored); blocks nested deeper than `MAXD = 65535` are laid out as inline.
 
@@ -68,69 +148,104 @@ font pixel right (same advance). Text measurement is the spec function `measure`
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
 `#![total]`: every function terminates and none can panic.
 
-- `layout`'s clause **`placed`** (`specs.Placed vw result.frags`, theorem `layout-placed` in
-  `lemmas/Block.antt`; predicate in `specs/Geometry.antt`): the frags are a forest `Blocks` in
-  the viewport, built only by
+- `layout_with`'s clause **`placed`** (`specs.Placed vw result.frags`, theorem `layout-placed fm`
+  in `lemmas/Block.antt`; predicate in `specs/Geometry.antt`), **for every font**: the theorem
+  takes the font's `FM` as a parameter and assumes nothing about it (every metric is cut at
+  `top_px` where it enters the layout, and the piece facts it needs, `up ≤ a` and
+  `bh ≤ up + dn`, hold by arithmetic for any ascent, descent, width and line height). The frags
+  are a forest `Blocks` in the viewport, built only by
   - `b_box`: a block box at depth d whose margin box starts at or right of its containing block's
     content left edge, whose border box lies in its margin box, and whose margin box ends at or
     left of the content right edge **unless** the containing width is less than what the style
-    asks for (`want`: margins that are not auto, padding, borders and the larger of width and
-    min-width); its top is at or below the bottom of the sibling before it (siblings do not
-    overlap vertically, and the first child starts at or below the parent's content top); its
-    children form a forest of the same kind in its own content box, one level deeper;
+    asks for (`want`); its top is at or below the bottom of the sibling before it; its children
+    form a forest of the same kind in its own content box, one level deeper;
   - `b_line`: a line box spanning its containing block's content width, at or below the sibling
-    before it (line boxes are ordered and disjoint, from each other and from block siblings),
-    whose pieces (words, images, markers) are in order left to right, each starting at or right of
-    the end of the one before, each inside the line box vertically (`Words`: glyph boxes lie in
-    their line box), and each ending at or left of the line's right edge **unless** no piece after
-    the first has a soft wrap opportunity before it (`NoBrk`: a single long word, nowrap, pre).
-  The widths part rests on `width-fits`: if `wanted s cw ≤ cw` then
-  `used_ml + (used_w + hpad) + used_mr ≡ cw`.
-- `layout`'s clause **`covered`** (`layout-covered`, `lemmas/Cover.antt`): `words_text
-  result.text result.frags ≡ visible items`: the words, in frag order, show exactly the
-  non-white-space bytes of the text runs outside display:none elements, each once, in order.
-- `hit`'s clause **`deepest`** (`hit-deepest`, `lemmas/Paint.antt`): if `hit` returns `Some(s)`,
-  some frag (not a line box) from item s contains the point and no frag containing the point is
-  deeper; if `None`, no frag contains it.
-- `clip`'s and `display_list`'s clauses **`inside`**: every rectangle of a display list lies
-  inside the `w × h` surface.
+    before it, whose pieces (words, images, markers) are in order left to right, each inside the
+    line box vertically (`Words`), and each ending at or left of the line's right edge **unless**
+    no piece after the first has a soft wrap opportunity before it (`NoBrk`). A first line
+    indented by `text_indent` and images placed by `vertical-align` are covered by the same
+    statement.
+- `layout_with`'s clause **`covered`** (`layout-covered fm`, `lemmas/Cover.antt`), for every
+  font: `words_text result.text result.frags ≡ visible items`: the words, in frag order, show
+  exactly the non-white-space bytes of the text runs outside display:none elements, each once, in
+  order (`Img` and `OpenX` items included; visibility:hidden text is still "shown", in colour 0).
+- `layout` (console font): the same two clauses.
+- `hit`'s clause **`deepest`** (`hit-deepest`, `lemmas/Paint.antt`), unchanged.
+- `clip`'s and `display_list`'s clauses **`inside`**: every operation of a display list (fills,
+  glyph masks, pictures, decorations) lies inside the `w × h` surface, for every font.
 - `paint_list`'s clauses **`size`** and **`pixels`**: the surface keeps its size, and pixel
-  `(px, py)` ends as the last rectangle containing it colours it (`fill_all`), else unchanged.
+  `(px, py)` ends as `paint_all masks pics ops px py old` says (`specs/Paint.antt`): the
+  operations folded over the old pixel in order, a fill setting `color % 2^24` inside its
+  rectangle, a mask blending the colour with coverage `cov_at · opacity / 255` (`mask_px`), a
+  picture blending its nearest-neighbour pixel with its alpha (`pic_px`), exactly; a mask or
+  picture index not in the lists changes nothing. Proved through `blend_mask`'s and `blend_pic`'s
+  own `pixels` clauses (loop invariants with gfx's `Agrees`/`painted`, `proofs/Paint.antt`).
   `paint` keeps the surface's size.
+- `FontSet`: `width ≡ fontset_fm.width`, `vmet ≡` the font's ascent/descent/line gap (cut at
+  `top_px`), from `font`'s `measure`, `ascent`, `descent`, `line_gap`, `bold_k` clauses; `pick ≡
+  fpick`. `Console`: `width ≡ cwidth`, `vmet` the console metrics. Every `GlyphMask` either one makes
+  satisfies `fits` (`length alpha ≡ w · h`).
 
 Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's level is a forest
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
 
+### The theorems' wording, wave 44 → wave 48
+
+| clause | wave 44 | wave 48 |
+|---|---|---|
+| value | `layout(items, vw, root)`: `result ≡ specs.layout items vw root` | `layout_with<F: Fonts>(fonts, items, vw, root)`: `result ≡ specs.layout (F-Fonts.fm fonts) items vw root`; `layout`: `result ≡ specs.layout specs.console_fm items vw root` |
+| placed | `specs.Placed vw result.frags` (lemma `layout-placed items vw s`) | the same clause, on both functions (lemma `layout-placed fm items vw s`, for every `fm : FM`) |
+| covered | `words_text result.text result.frags ≡ visible items` (`layout-covered items vw s`) | the same clause (`layout-covered fm items vw s`, for every `fm`); `visible` skips `Img` like `Image` and reads `OpenX` like `Open` |
+| deepest | `hit`: unchanged | unchanged |
+| inside | `display_list(l, sy, w, h)`: `AllIn w h result` (rectangles) | `display_list(l, fonts, npics, sy, w, h)`: `AllIn w h result.ops` (operations) |
+| pixels | `paint_list(rs, s)`: pixel ≡ `fill_all rs px py old` (last rectangle containing it) | `paint_list(dl, pics, s)`: pixel ≡ `paint_all dl.masks pics dl.ops px py old` (fills, exact alpha blends of masks and pictures, in order) |
+
 ## What is only tested
 
-- Which rectangles the display list draws (glyph runs, borders, image placeholders) and so the
-  pixels: only that they are inside the surface is proved. `model/model.py` is a Python model of
-  every spec function and of the painter; `model/check.py` runs the demo on random pages (seeded,
-  generated identically in Rattle and Python) and compares the PPMs byte for byte: 60 pages
-  (seeds 1–60, 10950 frags) are identical.
+- Which operations the display list makes (glyph masks at the pen positions, decorations, marker
+  squares, placeholders, the picture's placement): only that they are inside the surface is
+  proved, and what painting them does to each pixel. `model/model.py` is a Python model of every
+  spec function with the console font and of the display list and painter; `model/check.py` runs
+  the demo on random pages (seeded, generated identically in Rattle and Python: wave-48
+  properties on random spans and blocks, CSS-sized images with the picture or the placeholder,
+  automatic list numbers) and compares the PPMs byte for byte: 100 pages (seeds 1-100, 18132
+  frags) are identical. The model has no TrueType rasteriser, so pages set in `FontSet` are only
+  looked at (the demo's DejaVu page).
 - Unit tests (`src/tests.rt`): widths and centring, margin collapsing, wrapping and right
-  alignment, pre and images on the baseline, list markers and hits, painting with scroll.
+  alignment, pre and images on the baseline, list markers and hits, painting with scroll; CSS
+  image sizes, picture scaling and alpha, `blend`; text-indent, word/letter-spacing, decoration
+  fields, vertical-align top/bottom, visibility; list counters.
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
 ## What is not established or missing
 
-- Floats, positioning, tables, flex, grid (out of scope); inline-block as a box; padding, borders
-  and backgrounds of inline elements; vertical-align other than baseline; text-indent,
-  letter/word-spacing, justify; hyphenation or breaking inside words; outside list markers and
-  automatic list numbering (the caller passes `list_number`); negative margins; parent/child and
-  empty-block margin collapsing; % heights against auto heights (treated as auto).
-- Vertical containment: a child may extend below its parent when the parent's height is fixed
-  (overflow: visible); nothing claims otherwise.
-- Images are drawn as grey placeholders (boxes has no image data). Bytes outside 32..126 draw
-  gfx's box glyph; UTF-8 is not decoded (one byte, one glyph).
+- **Inline boxes**: padding, borders and backgrounds of inline elements (split across lines) are
+  not laid out or painted; **inline-block** is still laid out as inline (its box properties are
+  ignored), not as an atomic box. vertical-align applies to images only (text and markers stay on
+  the baseline); top/bottom align to the strut, not to the finished line box; no sub/super or
+  lengths. Decorations are per word (spaces between words are not underlined) and placed from
+  the em box, not from the font's post-table underline metrics (the `Fonts` interface has none).
+  letter-spacing is not applied inside markers. Negative text-indent and spacing are not
+  representable (`u32`).
+- **Block gaps (wave 48 item 4)**: only list counters and visibility:hidden are done. Not done:
+  parent/first-child and last-child margin collapsing, collapse-through of empty blocks, negative
+  margins, overflow: hidden clipping (no clip stack), heights that overflow their content
+  (visible overflow is still all there is), outside list markers, opacity, border-radius (the
+  last four have `Ext` fields that nothing reads yet).
+- Floats, positioning, tables, flex, grid (out of scope); justify; hyphenation or breaking inside
+  words; % heights against auto heights (treated as auto); min/max sizes of images.
+- Vertical containment: a child may extend below its parent when the parent's height is fixed;
+  nothing claims otherwise.
+- The glyphs a `Fonts` returns are not tied to its `width` by any theorem (only their bitmaps'
+  sizes are promised): a font could draw outside the advance it reported.
 - The demo's I/O is only proved safe.
 
 ## Mutation checks
 
-Each mutation changed the code and its spec together (so code ≡ spec still held) and the build
-was run; each failed in the theorem it targets, then the change was reverted:
+Wave 44: each mutation changed the code and its spec together (so code ≡ spec still held) and
+the build was run; each failed in the theorem it targets, then the change was reverted:
 
 | mutation (code and spec) | theorem | how the build failed |
 |---|---|---|
@@ -146,7 +261,19 @@ was run; each failed in the theorem it targets, then the change was reverted:
 The last two of the first six fail by structure rather than by a false inequality: the lemmas
 restate the spec's branches, so changing the spec breaks them where they are stated.
 
-## How css's `Style` maps onto boxes' `Style`, and what css lacks
+Wave 48 (code only unless said; each built with `tools/rbuild build //boxes:boxes`, then
+reverted):
+
+| mutation | theorem | how the build failed |
+|---|---|---|
+| `blend_mask` reads the mask one column to the right (`+ 1`) | `pixels` (mask blending) | `proofs/Paint.antt`: the column step's `vg` no longer matches `mask_v` (types differ at `ox + 1`) |
+| `clip` does not cut the right edge (`x1 = xe`) | `inside` | goal `returns-clause-inside` of `clip` unproved |
+| an image's descent 0 (`dn = 0`, code and spec) | `placed` (pieces inside their line box) | omega in `inv-image_run`: `bh ≤ up + dn` fails (`bh = 1`, `up = 0`) |
+| the console glyph's alpha one byte longer than `w · h` | `GlyphMask`'s `fits` | `console_glyph`'s loop invariant `length alpha ≡ w · h` fails at entry |
+| `word_piece` ignores letter-spacing (code only) | `word_piece ≡ specs.word_piece` | goal `returns` of `word_piece` unproved |
+
+
+## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
 css (`system/css`) computes per element: `color`, `background`, `weight`, `italic`,
 `decoration`, `lines`, `align`, `display`, `white_space`, `margin_left`, `padding_left`, `size`,
@@ -156,48 +283,53 @@ css (`system/css`) computes per element: `color`, `background`, `weight`, `itali
 |---|---|
 | `color`, `background` (0xAARRGGBB, 0 transparent) | `color`, `background` (same encoding) |
 | `weight` ≥ 600 | `bold` |
+| `italic` | `Ext.italic` |
+| `decoration` / `lines` | `Ext.decoration` (1 underline, 2 line-through, 4 overline) |
+| `visibility: hidden` | `Ext.hidden` |
 | `align` (0 left, 1 right, 2 center, 3 justify) | `text_align` (same codes; justify laid out as left) |
 | `display` 0 inline, 1 block, 2 list-item, 3 none | `display` 0, 1, 4, 3 |
 | `white_space` (0..4) | `white_space` (same codes) |
-| `size` (class 0..7, 8 smaller, 9 larger, resolved by css) | `font_size` in px through a table, e.g. 9, 10, 13, 16, 18, 24, 32, 48 (boxes then scales by `(px + 8) / 16`, 1..4) |
+| `size` (class 0..7, 8 smaller, 9 larger, resolved by css) | `font_size` in px through a table, e.g. 9, 10, 13, 16, 18, 24, 32, 48 |
 | `margin_left`, `margin_top`, `margin_bottom` (px) | `Len { kind: 1, v }` |
 | `padding_left` (px) | `padding_left` |
-| `list_style` 0 disc, 1 numbered, 2 none | `list_style` 1, 2, 0 |
-| `italic`, `decoration`/`lines`, `transform` | no counterpart (transform can be applied to the text bytes before layout) |
-| `visibility: hidden` | no counterpart: needs an "invisible" flag that keeps the space (later wave) |
+| `list_style` 0 disc, 1 numbered, 2 none | `list_style` 1, 2, 0; `list_number` 0 (boxes counts) |
+| `transform` | no counterpart (apply it to the text bytes before layout) |
 
-css lacks, for a later wave: `width`, `height`, `min-/max-width`, `min-/max-height`;
-`margin-right`; percentages and `auto` for margins (auto centring); `padding-top/right/bottom`;
-border widths, style and colour; `box-sizing`; `line-height`; `display: inline-block` (css reads
-it as inline); list counters for `<ol>`. Until then the caller fills those with the initial values
-(`auto`, 0, `line_height` 0).
+css lacks, for a later wave: `font-family` (for `Ext.family`), `vertical-align`, `text-indent`,
+`letter-spacing`, `word-spacing`; `width`, `height`, `min-/max-*`; `margin-right`; percentages
+and `auto` for margins; `padding-top/right/bottom`; borders; `box-sizing`; `line-height`;
+`display: inline-block`. Until then the caller fills those with the initial values.
 
 ## Wiring html + css + dom into boxes (plan)
 
-1. html parses into dom's tree; css's cascade gives each element its computed `Style` (with
-   inheritance done, as boxes expects).
-2. A walk of the dom tree in document order emits `Open(style)` for an element, `Text(bytes)` for
-   a text node, `Image(w, h, id)` for `<img>` (intrinsic size from the decoded image, `id` an
-   index into the page's images), and `Close` after an element's children. `<br>` becomes
-   `Text(b"\n")` inside an element with `white_space` pre-line, or a forced break piece (a later
-   addition). `list_number` is counted per `<ol>` during the walk.
-3. `layout(items, viewport_width, root_style)`; keep the `Layout` and a table from item index to
-   dom node, so `hit(x, y + scroll)` gives the node under the mouse (links, focus).
-4. `paint(layout, scroll, bg, surface)`, then blit images over the placeholder rectangles (a later
-   painter that takes image surfaces by id), and `layout.height` sets the scroll range.
+1. html parses into dom's tree; css's cascade gives each element its computed `Style` and `Ext`
+   (inheritance done, as boxes expects).
+2. A walk of the dom tree in document order emits `OpenX(style, ext)` for an element, `Text(bytes)`
+   for a text node, `Img(style, w, h, id)` for `<img>` (intrinsic size from the decoded image,
+   `width`/`height` attributes and CSS sizes in `style`, `id` its index in the page's pictures),
+   and `Close` after an element's children. `<br>` becomes `Text(b"\n")` inside an element with
+   `white_space` pre-line.
+3. Fonts: parse the system's faces once into a `FontSet` (`add(face, key_of(bold, family,
+   italic))`); `layout_with(&fonts, items, viewport_width, root_style)`; keep the `Layout` and a
+   table from item index to dom node, so `hit(x, y + scroll)` gives the node under the mouse.
+4. Decode images with `png` into `Picture::new(w, h, pixels)` (same 0xAARRGGBB layout), and
+   `paint(&layout, &fonts, &pictures, scroll, bg, &mut surface)`; `layout.height` sets the scroll
+   range.
 
 ## Files
 
-- `src/`: `lib.rt` (types), `font.rt`, `width.rt`, `flow.rt` (block machine), `inline.rt`
-  (inline formatting), `hit.rt`, `paint.rt`, `tests.rt`.
-- `specs/`: `Metrics`, `Width`, `Inline`, `Flow` (the machine), `Geometry` (`Placed`), `Cover`
-  (`visible`, `words_text`), `Hit`, `Paint`.
+- `src/`: `lib.rt` (types), `font.rt` (`Fonts`, `Console`), `fontset.rt` (`FontSet`), `width.rt`,
+  `flow.rt` (block machine), `inline.rt` (inline formatting), `hit.rt`, `paint.rt`, `tests.rt`.
+- `specs/`: `Metrics` (`FM`, `console_fm`, `key_of`), `Fonts` (`fpick`, `fontset_fm`), `Width`,
+  `Inline`, `Flow` (the machine), `Geometry` (`Placed`), `Cover` (`visible`, `words_text`), `Hit`,
+  `Paint` (`blend`, `mask_px`, `pic_px`, `paint_all`).
 - `lemmas/`: `Line` (line facts), `Block` (`width-fits`, `Inv`, `layout-placed`), `Cover`
-  (`layout-covered`), `Paint` (`hit-deepest`, `allin-snoc`).
-- `proofs/`: loop invariants and the clause answers.
-- `demo/`: `boxes_demo OUT.ppm [SEED]` lays out and paints the sample page (or a random page).
+  (`layout-covered`), `Paint` (`hit-deepest`, `allin-snoc`, `painted-here`).
+- `proofs/`: loop invariants and the clause answers (`Paint.antt`: the blending column steps).
+- `demo/`: `boxes_demo OUT.ppm [DIR/ | SEED]`: the sample page in the console font, in the DejaVu
+  faces of DIR (e.g. `system/font/data/`), or a random page.
 - `model/`: the Python model and the cross-check.
 
 Build: `tools/rbuild build //boxes/...`; tests: `tools/rbuild test //boxes:all`; demo:
-`tools/rbuild fetch //boxes/demo:boxes_demo D && D out.ppm`; cross-check:
-`python3 model/check.py D OUTDIR 1 60`.
+`tools/rbuild fetch //boxes/demo:boxes_demo D && D out.ppm system/font/data/`; cross-check:
+`python3 model/check.py D OUTDIR 1 100`.

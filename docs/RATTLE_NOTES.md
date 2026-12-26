@@ -2105,3 +2105,33 @@ From `image` on the display:
   the loop condition rather than invariants.
 - **String data with non-ASCII bytes**: `b"…\xc3\xa7…"` escapes work in byte strings; generate
   long ones with a script.
+
+## From the boxes crate (wave 48, boxtype)
+
+- **A trait as a spec parameter**: `pub trait Fonts { ghost fm: { Self → specs.FM }; fn width(&self,
+  …) -> u32 ensures { result ≡ (fm self.now).width key px text.now }; … }` with `FM` a spec
+  `record` of functions. A generic function's contract names the member `F-Fonts.fm fonts.now`;
+  an impl gives it with `ghost fm = { λ _. specs.console_fm };` (or `λ fs. specs.f fs.faces …`).
+  In `proofs/`, a generic function's clause goals take `generics known` (not `known`) and the
+  member is `generics.F-Fonts.fm known.args.fonts.now`; its loop invariants are
+  `abbrev pub f {𝓁} : (g : _) → f-given {𝓁, _} g` with `f = λ g. record { … g.F-Fonts.fm … }`.
+  Threading the spec record as an explicit argument (`run fm i st items`) through the lemmas cost
+  only mechanical edits; the geometric theorems needed no property of the font at all once every
+  metric is cut with `sat` where it enters.
+- **Types the specs name must live in the crate root**: a struct declared in `mod font` is
+  `types.font-GlyphMask` in specs and cannot be named as `Rattle.<crate>.types.GlyphMask`; moving
+  it to `lib.rt` was simplest.
+- **Pixel loops that read the old pixel** (alpha blending): gfx's `painted x y w h row col g old`
+  with a value function `g px py = blend … (old px py)` works unchanged: the point being written
+  is not yet painted, so `painted … col row ≡ old col row` (one `grind`), and the read pixel `d`
+  is `old col row` by `some-get_or` and the `Agrees` invariant. Then gfx's `paint-step` gives the
+  column step; the row step and the final `pixels` clause went through by the tactic.
+- **Record updates of a field an invariant does not read are free**: `Inv vw (record st { cur =
+  record st.cur { cnt = k } })` was accepted from `Inv vw st` as is (projections reduce).
+- **Shadowing a parameter** with a `let` of another type gives "expected `TS`, found `u64`" at a
+  later use of the parameter's name; rename one of them.
+- **Tests that index results**: `assert!(v.len() >= 3);` before `v[2]` discharges the bounds goal;
+  for `a - b == 12` in an `assert!`, write `a > b && a - b == 12` (the `&&` gives the fact).
+- **Overflow goals on coordinate products** (`r · w + c` with offsets from untrusted ops): take
+  the arguments as `u128` with a `requires` bound (`< 2^66`) and split the rare huge case (`r ≥
+  2^64`) into its own branch; cheaper than proving bounds from the callers.
