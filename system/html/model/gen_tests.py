@@ -52,6 +52,14 @@ def main():
         lines += ["#[test]", "#[partial]", "fn %s() {" % fn,
                   "    let d = page(%s, %s);" % (lit(src), lit(BASE.encode())),
                   "    assert!(doc::print(&d).as_slice() == %s);" % lit(want), "}", ""]
+    # (Wave 42) The at-rules page for other text column widths (page_c).
+    src = open(os.path.join(HERE, "pages", "atrules.html"), "rb").read()
+    for cols in (40, 74, 75, 80, 126, 127, 200):
+        want = model.page(src, BASE, (), cols)
+        lines += ["#[test]", "#[partial]", "fn page_atrules_c%d() {" % cols,
+                  "    let none: Vec<Vec<u8>> = Vec::new();",
+                  "    let d = page_c(%s, %s, none.as_slice(), %d);" % (lit(src), lit(BASE.encode()), cols),
+                  "    assert!(doc::print(&d).as_slice() == %s);" % lit(want), "}", ""]
     base = "http://a/b/c/d;p?q"
     for i, h in enumerate(HREFS):
         want = RFC.get(h) or model.link_target(base, h)

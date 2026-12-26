@@ -710,6 +710,22 @@ def sheet_links(events):
     return [dict(reversed(ev[2]))["href"] or "" for ev in events if is_slink(ev)]
 
 
+def sheet_imports(events, ext=()):
+    """(Wave 42) html's sheet_imports: for each page sheet in document order (style elements, and
+    linked sheets with a text in ext), its @import addresses, each with 0 (a style element: relative
+    to the page) or k + 1 (linked sheet k, relative to that sheet's address)."""
+    out, prev, ext, k = [], None, list(ext), 0
+    for ev in events:
+        if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
+            out += [(0, u) for u in css_model.imports(ev[1].encode("utf-8", "surrogateescape"))]
+        if is_slink(ev):
+            k += 1
+            if ext:
+                out += [(k, u) for u in css_model.imports(ext.pop(0).encode("utf-8", "surrogateescape"))]
+        prev = ev
+    return out
+
+
 # ---- (Wave 37) Properties written into the builder's tokens (html's specs/Style.antt, wave 37)
 
 NBSP = "\u00a0"
@@ -811,24 +827,34 @@ def bctl(n):
     return n in CONTROLS or n not in BREAK
 
 
-def css_pass(events, ext=()):
+def css_pass(events, ext=(), width=1008, imps=()):
     """(Wave 42) Two runs: the first counts every element's children (by its number), the second
     gives each element its parent's final count."""
     counts = {}
-    css_run(events, ext, counts, {})
-    return css_run(events, ext, {}, counts)
+    css_run(events, ext, counts, {}, width, imps)
+    return css_run(events, ext, {}, counts, width, imps)
 
 
-def css_run(events, ext, fin, counts):
+def css_run(events, ext, fin, counts, width=1008, imps=()):
     def sheet(text):
-        return css_model.parse_v(text.encode("utf-8", "surrogateescape"))
+        """(Wave 42) Read for a text column `width` CSS pixels wide."""
+        return css_model.parse_vw(text.encode("utf-8", "surrogateescape"), width)
     sheets, prev = [sheet(UA)], None
     ext = list(ext)
+    imps = list(imps)
+
+    def add(text):
+        """(Wave 42) A page sheet, after the sheets its @import rules name (the next texts of imps)."""
+        n = len(css_model.imports(text.encode("utf-8", "surrogateescape")))
+        for t in imps[:n]:
+            sheets.append(sheet(t))
+        del imps[:n]
+        sheets.append(sheet(text))
     for ev in events:
         if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
-            sheets.append(sheet(ev[1]))
+            add(ev[1])
         if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
-            sheets.append(sheet(ext.pop(0)))
+            add(ext.pop(0))
         prev = ev
     # stack: [el, style, cel, kids, kin, id, sibs, env], innermost last; el = (tag, classes, id) as before
     out, stack, hide, shown_hidden, top_kids, top_sibs, nid = [], [], 0, False, [0], [[]], [0]
@@ -967,15 +993,26 @@ def links_of(html_bytes):
     return [t.encode("utf-8", "surrogateescape") for t in sheet_links(merge(r.events))]
 
 
-def page(html_bytes, base, ext=()):
+def imports_of(html_bytes, ext=()):
+    """(Wave 42) html's page_sheet_imports: (source, address) of each @import of the page's sheets."""
+    r = Recorder()
+    r.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    r.close()
+    ext = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in ext]
+    return [(k, u) for k, u in sheet_imports(merge(r.events), ext)]
+
+
+def page(html_bytes, base, ext=(), columns=126, imps=()):
+    """(Wave 42) `columns`: the text column's width in cells (html's `page_c`; 8 CSS px a cell)."""
     r = Recorder()
     r.feed(html_bytes.decode("utf-8", "surrogateescape"))
     r.close()
     m = Model(base)
     evs = merge(r.events)
     ext = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in ext]
+    imps = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in imps]
     if has_css(r.events) or ext:
-        evs = css_pass(evs, ext)
+        evs = css_pass(evs, ext, 8 * min(columns, 536870911), imps)
     for ev in evs:
         if ev[0] == "start":
             m.handle_starttag(ev[1], ev[2])

@@ -694,6 +694,31 @@ fallback is invalid at computed-value time (`unset`), with substitution at most 
   `model/model.py` (which now resolves custom properties per element with css's model) and
   the dump `c37v` of `tests/web.py`.
 
+**3. The text column's width.** `to_document_c(toks, base, ext, columns)` and `page_c(html,
+base, ext, columns)` (new) read every sheet with `css::parse_vw(bytes, 8 * columns)` (columns
+capped at 536870911 so the width fits a `u32`), so @media queries see the browser's real column.
+The style functions take the width: `sy_sheet_w`, `sy_ss`, `sy_page_sheets_w`, `sy_sheets_w`,
+`sy_first`, `sy_xs`, `sy_lsheets_w`, `sy_sheets_xw`, `styled_w`, `styled_xw`; the old names are
+those at `column_px` (1008 = 8 x 126) by definition (`sy_sheet b = sy_sheet_w column_px b`, ...).
+
+- **`document-c-126` (proved, by computation):** `to_document_c 126 base ext toks ≡
+  to_document_x base ext toks`; and `to_document_x base [] toks ≡ to_document base toks`
+  (`document-x-nil`, kept): every old entry point is the new one at 126 columns.
+- Every clause of `to_document_x` holds of `to_document_c` at any width (`document-normal-c`,
+  `-links-c`, `-text-c` with `visible_c`, `-targets-c`, `-order-c`, `-images-c`, `-fields-c`).
+  Restated (forced, same meaning at 1008): `xs-nil` takes the width; `lsheets-nil-w` new.
+- Tested: `column_widths` (src/tests.rt: 126 columns equals `page_x`, 75 columns = 600 px meets
+  `max-width: 600px`, 76 does not, 127 meets `min-width: 1009px`, 2^40 columns is capped) and
+  `page_atrules_c*` (model/gen_tests.py: the at-rules page at 40, 74, 75, 80, 126, 127, 200
+  columns against `model.page(..., columns)`).
+- **What browse/desktop should pass** (not changed here): browse lays a page out at
+  `browse::COLUMNS` = 126 cells on the screen, and a browser in a window at its own columns
+  (`Browser::new_at`/`resize`, `browse::window_columns`, between `MIN_COLUMNS` and
+  `MAX_COLUMNS`). nav's conversion (`page_x`) should become `html::page_c(html, base, ext,
+  cols)` with that browser's current column count (126 full screen; the desktop's window's
+  `window_columns(width)`), and convert again when the window is resized, so a narrow window
+  gets the sheet's narrow-screen rules.
+
 **What dom should call later** (dom is not changed here): its `querySelector` calls
 `css::matches(sel, path)`, which sees no siblings. It should call `css::matches_k(sel, path, kin)`
 with, for each element of `path` (the element, then its ancestors), a `css::Kin { before, count
