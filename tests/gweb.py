@@ -492,8 +492,17 @@ def shown(rig, url, extra=""):
 
 def load(rig, url):
     rig.keys(["g"] + web.typed(url) + ["ret"])
-    if rig.wait(r"^gweb: (got|failed) " + re.escape(url)) is None:
+    got = rig.wait(r"^gweb: (got|failed) " + re.escape(url))
+    if got is None:
         return False
+    if got.startswith("gweb: got "):
+        # The layout can come more than `quiet`'s 2.5 s after the page (a profile save or a
+        # script in between): wait for it, without failing if it never names this address.
+        rx = re.compile(r"^gweb: laid out " + re.escape(url) + " ")
+        for _ in range(200):
+            if any(rx.search(l) for l in rig.lines[rig.mark:]):
+                break
+            time.sleep(0.1)
     rig.quiet()
     return True
 
@@ -652,7 +661,7 @@ def store_session(rig, server, tls):
     check(rig.wait(r"^gweb: shown .* target " + re.escape(su) + r" .* height [1-9]") is not None,
           "boot 2: the page was laid out and shown")
     rig.quiet()
-    check(check_dump(rig, "store2", "/store.html?2", su, False, False, False),
+    check(check_dump(rig, "store2", "/store.html?2", su, False, True, False),
           "dump store2: after the reboot, localStorage had the first visit (the second counted)")
     return results
 
