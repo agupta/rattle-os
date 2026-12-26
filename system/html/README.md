@@ -27,6 +27,12 @@ pub fn sniff(html: &[u8], ct: &[u8]) -> (usize, usize)        // (encoding, BOM 
 pub fn tokenize_ct(html: &[u8], ct: &[u8]) -> Vec<Token>      // tokenize(decode_page(html, ct))
 pub fn page_ct(html, ct, base, ext, imps, columns) -> Document // page_i of the decoded bytes
 pub fn from_utf8 / from_1252 / from_utf16 / decode_as / utf8_ok / label_of / charset_in / ct_enc / prescan
+// wave 55: head metadata (specs/Head.antt); each ≡ its spec; nothing resolved or fetched
+pub fn base_href(toks: &[Token]) -> Option<Vec<u8>>
+pub fn refresh(toks: &[Token]) -> Option<(usize, Vec<u8>)>    // parse_refresh(content)
+pub fn icons(toks: &[Token]) -> Vec<Vec<u8>>
+pub fn viewport(toks: &[Token]) -> Option<Vec<(Vec<u8>, Vec<u8>)>>  // parse_viewport(content)
+pub fn pick_source(srcset, sizes, src: &[u8], vw: usize, dpr: usize) -> Option<Vec<u8>>  // slot(sizes, vw)
 
 pub enum Token { Start(Vec<u8>, Vec<Attr>), End(Vec<u8>), Text(Vec<u8>), Comment(Vec<u8>), Doctype(Vec<u8>) }
 pub struct Attr { pub name: Vec<u8>, pub value: Vec<u8> }
@@ -161,6 +167,42 @@ its `"replace"` decoding on 240 inputs, every byte of windows-1252 with Python's
 five bytes cp1252 leaves undefined), 228 UTF-16 inputs both ways with Python's, and 60
 hand-worked cases of labels, the charset extractor, sniffing and whole pages
 (`model/gen_enctests.py`).
+
+### Head metadata (`specs/Head.antt`, `src/head.rt`, wave 55)
+
+Helpers over the tokens for the browser: html itself shows none of this, and nothing here is
+resolved or fetched (the caller resolves each URL against the page's address, or against
+`base_href`).
+
+- `base_href`: the `href` of the first `base` element that has one.
+- `refresh` / `parse_refresh`: the first `meta http-equiv=refresh` (any case) whose content
+  parses, as (seconds, URL; empty for the page itself). After the standard's shared
+  declarative refresh steps: white space; digits (or a '.') then digits and dots, which are
+  skipped (`1.5` is 1 second); then the end, or white space or one ';' or ',' and the URL,
+  which may be written `url=` (any case, white space around '='); a URL that starts with a
+  quote ends at the next one. Departure: where the standard's steps read part of "url" and then
+  fail to find '=' (`2;urlx`), html keeps the whole rest as the URL.
+- `icons`: the `href` of every `link` whose `rel` has the word "icon" (so `shortcut icon`
+  counts), in order. `sizes` and `type` are not read.
+- `viewport` / `parse_viewport`: the first `meta name=viewport` content as key=value pairs,
+  split at ',' and ';' (keys in lower case, white space at the ends dropped). Values are not
+  interpreted (no `device-width` arithmetic).
+- `pick_source(srcset, sizes, src, vw, dpr)`: the URL an `img` shows for a viewport `vw` CSS
+  pixels wide and `dpr` hundredths of device pixels per CSS pixel. `srcset` is read after the
+  standard's "parse a srcset attribute", simplified: candidates are separated by commas, a URL
+  ends at white space (trailing commas end it with no descriptor), at most one descriptor `Nx`
+  or `Nw` (a candidate with another one, or two, is dropped). `sizes` (`slot`): the first entry
+  whose condition holds and whose length is valid; conditions are only `(max-width: L)` and
+  `(min-width: L)`; lengths are px, em (16px) and vw; none: 100vw. The choice (the standard
+  leaves it to the user agent): density in hundredths (a width candidate's is its width over
+  the slot width), the least density at least `dpr`, or failing that the greatest; the first of
+  equals; `src` is a 1x candidate after the srcset's.
+- **Missing:** `<picture>` and `<source>` (`media`, `type`, `srcset` on `source`) are not read:
+  a `picture` shows its `img` as any `img`. The document builder does not call `pick_source`
+  (doc's image blocks still take `src`).
+
+Proved: each function equals its spec function, total. Tested: `src/headtests.rt` (49
+hand-worked cases).
 
 ### Character references (`specs/Entity.antt`, wave 55)
 
