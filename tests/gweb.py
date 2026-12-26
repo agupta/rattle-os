@@ -103,8 +103,31 @@ STORE = (b"<!doctype html><html><head><title>Stored</title><style>body{font-fami
          b"localStorage.setItem(\"visits\", String(n));\n"
          b"document.getElementById(\"h\").textContent = \"Visit \" + n + \" of this page\";\n"
          b"</script>\n</body></html>")
+# (Wave 57) A counter driven by the keyboard: keydown of k counts (its default, the browser's own
+# key, prevented), its key and code shown; any other key is the browser's.
+KEYS = (b"<!doctype html><html><head><title>Keys</title><style>body{font-family:sans-serif;font-size:22px}"
+        b" h1{color:#1c71d8}</style></head><body><h1 id=\"h\">%s</h1><p id=\"k\">%s</p>\n<script>\n"
+        b"var n = 0;\n"
+        b"document.addEventListener(\"keydown\", function (e) {\n"
+        b"  if (e.key !== \"k\") return; e.preventDefault(); n = n + 1;\n"
+        b"  document.getElementById(\"h\").textContent = \"Count \" + n;\n"
+        b"  document.getElementById(\"k\").textContent = \"Last key \" + e.key + \" code \" + e.code; console.log(\"key \" + n); });\n"
+        b"document.getElementById(\"h\").textContent = \"Count 0\";\n"
+        b"</script>\n</body></html>")
+# (Wave 57) A box that follows the mouse: mouseover/mouseout colour it, mousemove on the document
+# writes the pointer's client coordinates.
+MOUSE = (b"<!doctype html><html><head><title>Mouse</title><style>body{font-family:sans-serif;font-size:22px}"
+         b" .box{background:#dde7f5;padding:30px;margin:8px 0;border:2px solid #1c71d8} .on{background:#f6d32d;color:#7a1414}"
+         b"</style></head><body><h1 id=\"h\">%s</h1><div class=\"%s\" id=\"box\">%s</div><p>Below the box.</p>\n<script>\n"
+         b"var box = document.getElementById(\"box\");\n"
+         b"box.addEventListener(\"mouseover\", function (e) { box.className = \"box on\"; box.textContent = \"The pointer is in the box\"; });\n"
+         b"box.addEventListener(\"mouseout\", function (e) { box.className = \"box\"; box.textContent = \"The pointer left the box\"; });\n"
+         b"document.addEventListener(\"mousemove\", function (e) {\n"
+         b"  document.getElementById(\"h\").textContent = \"Pointer at \" + e.clientX + \", \" + e.clientY; });\n"
+         b"</script>\n</body></html>")
 ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
-EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted",
+EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted", "/keys.html": KEYS % (b"Not run", b"No key yet"),
+         "/mouse.html": MOUSE % (b"No pointer yet", b"box", b"Move the pointer here"),
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
@@ -128,6 +151,7 @@ VARIANTS = {
     "/script.html?built": SCRIPT % (b"Built by a script", ITEMS, b"box", b"Click this box"),
     "/script.html?card": SCRIPT % (b"Built by a script", ITEMS, b"box on", b"The box was clicked"),
     "/script.html?go": SCRIPT % (b"Changed by a click", ITEMS, b"box on", b"The box was clicked"),
+    "/keys.html?3": KEYS % (b"Count 3", b"Last key k code KeyK"),
     "/store.html?1": STORE % b"Visit 1 of this page",
     "/store.html?2": STORE % b"Visit 2 of this page",
     "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
@@ -634,6 +658,35 @@ def session(rig, server, tls):
     check(check_dump(rig, "script2", "/script.html?go", cu, False, True, False, status=b"control: Enter type or press", focus="go"),
           "dump script2: the heading changed by the button's listener (no submit)")
     check(not any(r.startswith(b"GET /never") for r in server.requests), "the prevented submit sent nothing")
+
+    # 5b (wave 57): input events. A key-driven counter: three k keys counted by its keydown
+    # listener (each prevented, so the browser does not take them), then a mouse-tracking box:
+    # mouseover/mouseout and mousemove's clientX/clientY, each pixel-checked.
+    ku = SITE + "/keys.html"
+    check(load(rig, ku), "loaded %s" % ku)
+    rig.keys(["k"])
+    rig.wait(r"^gweb: console: (log: )?key 1")
+    rig.keys(["k"])
+    rig.wait(r"^gweb: console: (log: )?key 2")
+    rig.keys(["k"])
+    check(rig.wait(r"^gweb: console: (log: )?key 3") is not None, "three keydown events went to the page's listener")
+    rig.quiet(1.5)
+    check(check_dump(rig, "keys", "/keys.html?3", ku, False, True, False), "dump keys: the counter driven by keydown (Count 3, key k, code KeyK)")
+    mu = SITE + "/mouse.html"
+    check(load(rig, mu), "loaded %s" % mu)
+    VARIANTS["/mouse.html?out"] = MOUSE % (b"Pointer at 0, 0", b"box", b"Move the pointer here")
+    want, _, _, _ = render_view("/mouse.html?out", 0, "mbox")
+    by = card_y(want)
+    rig.move(300, BAR_H + by)
+    rig.quiet(1.5)
+    VARIANTS["/mouse.html?in"] = MOUSE % (b"Pointer at %d, %d" % (300, by), b"box on", b"The pointer is in the box")
+    check(check_dump(rig, "mouse1", "/mouse.html?in", mu, False, True, False), "dump mouse1: mouseover coloured the box, mousemove wrote the pointer")
+    rig.move(1016, 700)
+    rig.quiet(1.5)
+    VARIANTS["/mouse.html?out"] = MOUSE % (b"Pointer at %d, %d" % (1016, 700 - BAR_H), b"box", b"The pointer left the box")
+    check(check_dump(rig, "mouse2", "/mouse.html?out", mu, False, True, False), "dump mouse2: mouseout uncoloured the box, the pointer below it")
+    rig.move(1016, 758)
+    rig.quiet(1.0)
 
     # 6 (wave 54): a page that counts its visits in localStorage; quitting saves the profile, and
     # the second boot (store_session) finds the count.
