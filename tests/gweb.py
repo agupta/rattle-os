@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""The graphical browser (system/browse/gweb, wave 52) on the nucleus, driven over QMP.
+
+Boots build/nucleus.elf with build/gweb.elf, a display, a disk whose store holds the six DejaVu
+faces of system/font/data bound by name in its root directory (and the two test trust anchors of
+tests/https.py), and the network card relayed to this script's servers as tests/web.py does
+(www.web.test is 10.0.2.2; rsa.https.test the TLS 1.3 server with tests/https.py's RSA chain).
+Both serve system/render/corpus under /c/ and the pages written below.
+
+After each step the script waits for the frame line the browser logs and dumps the screen at the
+points listed. A dump is compared pixel for pixel (tolerance zero) with the frame composed here:
+the viewport (rows 32 to 743) is `render_demo PAGE OUT 1024 --vh 712 --scroll Y --fonts
+system/font/data` of the same page file (render's own demo, on Linux, from the same sheets and
+pictures), the chrome is drawn by this script's model of system/browse/specs/Chrome.antt (doc's
+check.py font for the text), and the pointer (a 6 x 10 box with a 4 x 8 inside) on top.
+
+Steps: a styled corpus page over http (dump a), scrolled (dumps b, c) on a long page; ...
+
+The serial log is build/gweb.log. Exit status 0 on a pass.
+"""
+import hashlib, importlib.util, os, re, struct, subprocess, sys, threading, time
+sys.dont_write_bytecode = True
+
+root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+os.chdir(root)
+
+
+def module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+web = module("webrig", "tests/web.py")          # servers, relay, DNS, QMP helpers, TLS rig
+doccheck = web.model                            # session.py: doc's check.py Surface and font
+fetchrig, tlsrig, qemulock = web.fetchrig, web.tlsrig, web.qemulock
+fetchrig.NAMES = {n: bytes([10, 0, 2, 2]) for n in ("www.web.test", "rsa.https.test")}
+
+PORT = 8092
+SITE = "http://www.web.test:%d" % PORT
+TLS = "https://rsa.https.test:8443"
+OUT = "/tmp/claude-1000/s/640752285673/scratchpad/gweb"
+W, H, BAR_H, STATUS_H, VIEW_H = 1024, 768, 32, 24, 712
+CORPUS = "system/render/corpus"
+FONTS = "system/font/data"
+FACES = ["DejaVuSans.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-Bold.ttf", "DejaVuSerif.ttf",
+         "DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf"]
+HELP = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  f forward  g go to  q quit"
+
+# ---- Chrome colours (system/browse/specs/Chrome.antt)
+BAR, TEXT, LOAD = 0x3b4252, 0xeceff4, 0x5e81ac
+BTN, BTN_OFF, BTN_OFF_TEXT = 0x4c566a, 0x2e3440, 0x6b7385
+SECURE_BG, LOCK, PLAIN_BG, LOCAL_BG = 0x2e7d32, 0xfdd835, 0xbf616a, 0x434c5e
+FIELD, FIELD_TEXT = 0xeceff4, 0x2e3440
+EDGE, FILL = 0x000000, 0xffffff
+
+# ---- Pages written here
+LONG = (b"<!doctype html><html><head><title>Long</title><style>body{font-family:serif} p{margin:0 0 12px 0}"
+        b" h1{color:#204080}</style></head><body><h1>A long page</h1>"
+        + b"".join(b"<p>Paragraph %d: the quick brown fox jumps over the lazy dog, again and again.</p>" % i
+                   for i in range(1, 61))
+        + b"<p><a href=\"/c/01-plain.html\">the end</a></p></body></html>")
+EXTRA = {"/long.html": LONG}
+
+
+def page_file(path):
+    """The local file a path of the site names (for render_demo)."""
+    if path.startswith("/c/"):
+        return os.path.join(CORPUS, path[3:])
+    name = os.path.join(OUT, "site" + path.replace("/", "_"))
+    open(name, "wb").write(EXTRA[path])
+    return name
+
+
+def body_of(path):
+    if path.startswith("/c/"):
+        f = os.path.join(CORPUS, path[3:].split("?")[0])
+        if os.path.isfile(f):
+            return open(f, "rb").read()
+        return None
+    return EXTRA.get(path)
+
+
+def ctype(path):
+    p = path.split("?")[0]
+    for ext, t in ((".html", b"text/html"), (".css", b"text/css"), (".png", b"image/png"),
+                   (".jpg", b"image/jpeg"), (".gif", b"image/gif")):
+        if p.endswith(ext):
+            return t
+    return b"text/plain"
+
+
+class Server(web.Server):
+    """HTTP for the guest: the corpus under /c/ and the pages above; every request logged."""
+
+    def serve(self, conn):
+        conn.settimeout(60)
+        data = b""
+        try:
+            while b"\r\n\r\n" not in data:
+                more = conn.recv(4096)
+                if not more:
+                    break
+                data += more
+            head, _, rest = data.partition(b"\r\n\r\n")
+            m = re.search(rb"\r\ncontent-length: *(\d+)", head, re.I)
+            while m and len(rest) < int(m.group(1)):
+                more = conn.recv(4096)
+                if not more:
+                    break
+                rest += more
+                data += more
+            self.requests.append(data)
+            path = data.split(b" ")[1].decode() if data.count(b" ") >= 2 else ""
+            body = body_of(path)
+            if body is None:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nnot found")
+            else:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n" % (ctype(path), len(body)) + body)
+            while conn.recv(4096):
+                pass
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+def tls_pages():
+    pages = {}
+    for name in os.listdir(CORPUS):
+        body = open(os.path.join(CORPUS, name), "rb").read()
+        pages["/c/" + name] = web.tls_page(b"200 OK", ctype(name), body, b"")
+    for path, body in EXTRA.items():
+        pages[path] = web.tls_page(b"200 OK", ctype(path), body, b"")
+    return pages
+
+
+# ---- The disk: the faces bound by name in the root directory, and the test anchors
+def put_record(o):
+    head = b"\x03" + hashlib.sha256(o).digest() + struct.pack("<Q", len(o))
+    return head + struct.pack("<I", web.crc32c(head)) + o
+
+
+def root_record(h):
+    head = b"\x02" + h
+    return head + struct.pack("<I", web.crc32c(head))
+
+
+def directory(entries):
+    return b"RDIR" + b"".join(bytes([len(n)]) + n + h for n, h in sorted(entries))
+
+
+def disk_image(path, ders):
+    faces = [(n.encode(), open(os.path.join(FONTS, n), "rb").read()) for n in FACES]
+    d = directory([(n, hashlib.sha256(b).digest()) for n, b in faces])
+    objs = [b for _, b in faces] + [web.ANCHOR_TAG + ders["rroot"], web.ANCHOR_TAG + ders["eroot"], d]
+    log = b"".join(put_record(o) for o in objs) + root_record(hashlib.sha256(d).digest())
+    size = 8 << 20
+    open(path, "wb").write(log + bytes(size - len(log)))
+
+
+# ---- The model of the frame
+class Frame:
+    def __init__(self):
+        self.s = doccheck.Surface(W, H, 0)
+
+    def view(self, ppm):
+        """Rows 32.. from a render_demo viewport PPM (1024 x 712)."""
+        data = open(ppm, "rb").read()
+        parts = data.split(maxsplit=4)
+        assert parts[:4] == [b"P6", b"1024", b"712", b"255"], parts[:4]
+        body = parts[4]
+        for i in range(W * VIEW_H):
+            self.s.p[(BAR_H + i // W) * W + i % W] = (body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2]
+
+    def button(self, x, a, on):
+        bg, fg = (BTN, TEXT) if on else (BTN_OFF, BTN_OFF_TEXT)
+        self.s.fill_rect(x, 4, 24, 24, bg)
+        self.s.text(x + 8, 8, a, fg, bg)
+
+    def chrome(self, addr, status, secure, web_, back, fwd, busy):
+        s = self.s
+        s.fill_rect(0, 0, W, BAR_H, BAR)
+        self.button(4, b"<", back)
+        self.button(32, b">", fwd)
+        if secure:
+            s.fill_rect(60, 4, 24, 24, SECURE_BG)
+            s.fill_rect(66, 7, 12, 9, LOCK)
+            s.fill_rect(69, 10, 6, 6, SECURE_BG)
+            s.fill_rect(64, 15, 16, 11, LOCK)
+            s.fill_rect(71, 18, 2, 4, SECURE_BG)
+        elif web_:
+            s.fill_rect(60, 4, 24, 24, PLAIN_BG)
+            s.text(68, 8, b"!", TEXT, PLAIN_BG)
+        else:
+            s.fill_rect(60, 4, 24, 24, LOCAL_BG)
+            s.text(68, 8, b"i", TEXT, LOCAL_BG)
+        s.fill_rect(88, 4, W - 92, 24, FIELD)
+        s.text(92, 8, addr, FIELD_TEXT, FIELD)
+        bg = LOAD if busy else BAR
+        s.fill_rect(0, H - STATUS_H, W, STATUS_H, bg)
+        s.text(8, H - 20, status, TEXT, bg)
+
+    def pointer(self, x, y):
+        self.s.fill_rect(x, y, 6, 10, EDGE)
+        self.s.fill_rect(x + 1, y + 1, 4, 8, FILL)
+
+
+def render_view(path, scroll, name):
+    out = os.path.join(OUT, "want-%s.ppm" % name)
+    r = subprocess.run(["build/render_demo", page_file(path), out, "1024", "--vh", str(VIEW_H), "--scroll", str(scroll),
+                        "--fonts", FONTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    info = r.stdout.decode()
+    height = int(re.search(r"height: (\d+)", info).group(1))
+    return out, height
+
+
+def compare(path, frame, name):
+    data = open(path, "rb").read()
+    parts = data.split(maxsplit=4)
+    if parts[:4] != [b"P6", b"1024", b"768", b"255"] or len(parts[4]) != W * H * 3:
+        print("FAIL gweb: %s: not a 1024x768 P6 PPM" % path)
+        return False
+    body, bad = parts[4], 0
+    rows = set()
+    for i, p in enumerate(frame.s.p):
+        got = (body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2]
+        if got != p:
+            if bad < 8:
+                print("  %s: pixel (%d, %d): got %06x, want %06x" % (name, i % W, i // W, got, p))
+            bad += 1
+            rows.add(i // W)
+    print("  %s: %d of %d pixels differ%s" % (name, bad, W * H, (" (rows %d..%d)" % (min(rows), max(rows))) if rows else ""))
+    return bad == 0
+
+
+def to_png(ppm, png):
+    try:
+        from PIL import Image
+        Image.open(ppm).save(png)
+        return True
+    except Exception:
+        return False
+
+
+# ---- Driving
+class Rig:
+    def __init__(self, sock, lines):
+        self.sock, self.lines = sock, lines
+        self.px, self.py = 512, 384
+        self.mark = 0
+
+    def qmp(self, *args):
+        web.qmp(self.sock, *args)
+
+    def since(self):
+        return self.lines[self.mark:]
+
+    def keys(self, ks):
+        self.mark = len(self.lines)
+        self.qmp("keys", *ks)
+
+    def move(self, x, y):
+        x, y = max(0, min(W - 1, x)), max(0, min(H - 1, y))
+        self.mark = len(self.lines)
+        # PS/2 counts up as positive (the decoder moves the pointer down for a negative dy).
+        self.qmp("move", str(x - self.px), str(y - self.py))
+        self.px, self.py = x, y
+
+    def click(self):
+        self.mark = len(self.lines)
+        self.qmp("click")
+
+    def wait(self, pattern, seconds=120):
+        """Waits for a line (since the last action) that matches the regular expression."""
+        rx = re.compile(pattern)
+        for _ in range(seconds * 10):
+            for l in self.lines[self.mark:]:
+                if rx.search(l):
+                    return l
+            time.sleep(0.1)
+        print("FAIL gweb: %r never appeared" % pattern)
+        return None
+
+    def quiet(self, seconds=2.5, most=60):
+        """Waits until the log is still for `seconds` (the page's sheets and pictures in)."""
+        n, still = len(self.lines), 0.0
+        for _ in range(int(most * 10)):
+            time.sleep(0.1)
+            if len(self.lines) == n:
+                still += 0.1
+                if still >= seconds:
+                    return True
+            else:
+                n, still = len(self.lines), 0.0
+        return False
+
+    def last_frame(self):
+        for l in reversed(self.lines):
+            if l.startswith("gweb: shown "):
+                return l
+        return ""
+
+    def dump(self, name):
+        path = "build/gweb-%s.ppm" % name
+        if os.path.exists(path):
+            os.remove(path)
+        time.sleep(0.5)
+        self.qmp("dump", path)
+        return path
+
+
+def frame_info(line):
+    m = re.search(r"target (\S+) scroll (\d+) height (\d+) sel (\S+) ptr (\d+),(\d+) mark (\S+)", line)
+    return m.groups() if m else None
+
+
+def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=HELP, scroll=None):
+    """Dumps the screen and compares it with the frame composed from render_demo and the model."""
+    line = rig.last_frame()
+    info = frame_info(line)
+    if info is None:
+        print("FAIL gweb: no frame line before dump %s" % name)
+        return False
+    y = int(info[1]) if scroll is None else scroll
+    got = rig.dump(name)
+    want_view, height = render_view(path_on_site, y, name)
+    f = Frame()
+    f.view(want_view)
+    f.chrome(url.encode(), status, secure, url.startswith("http"), back, fwd, False)
+    f.pointer(rig.px, rig.py)
+    ok = compare(got, f, name)
+    if int(info[2]) != height:
+        print("FAIL gweb: %s: the browser's page height %s, render_demo's %d" % (name, info[2], height))
+        ok = False
+    to_png(got, os.path.join(OUT, "gweb-%s.png" % name))
+    return ok
+
+
+def load(rig, url):
+    rig.keys(["g"] + web.typed(url) + ["ret"])
+    if rig.wait(r"^gweb: (got|failed) " + re.escape(url)) is None:
+        return False
+    rig.quiet()
+    return True
+
+
+def session(rig, server, tls):
+    results = []
+
+    def check(good, what):
+        results.append((good, what))
+        print(("  ok: " if good else "FAIL gweb: ") + what)
+        return good
+
+    # Park the pointer on the status line's right end (no link under it).
+    rig.move(1016, 758)
+    # 1: a styled corpus page over http: viewport pixel-equal to render_demo, chrome to the model.
+    u = SITE + "/c/02-styled.html"
+    check(load(rig, u), "loaded %s" % u)
+    check(check_dump(rig, "a", "/c/02-styled.html", u, False, True, False), "dump a: 02-styled.html over http")
+    # A long page, scrolled by keys: j three times (120 px), then Space (a page), then k.
+    u = SITE + "/long.html"
+    check(load(rig, u), "loaded %s" % u)
+    rig.keys(["j", "j", "j"])
+    rig.wait(r"^gweb: shown .* scroll 120 ")
+    check(check_dump(rig, "b", "/long.html", u, False, True, False, scroll=120), "dump b: the long page scrolled 120 px")
+    rig.keys(["spc", "k"])
+    rig.wait(r"^gweb: shown .* scroll 752 ")
+    check(check_dump(rig, "c", "/long.html", u, False, True, False, scroll=752), "dump c: scrolled 752 px (a page, then a line up)")
+    return results
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    log_path = "build/gweb.log"
+    disk = "build/gweb-disk.img"
+    qemulock.hold()
+    ders, chains = tlsrig.make_certs()
+    disk_image(disk, ders)
+    try:
+        server = Server()
+        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+    except OSError as e:
+        print("FAIL gweb: can't listen (%s)" % e)
+        return 1
+    stop = threading.Event()
+    counts = {"dropped": 0}
+    dns = fetchrig.Dns()
+    card_sock, card_our = fetchrig.free_udp()
+    hub_sock, hub_our = fetchrig.free_udp()
+    card_qemu, hub_qemu = fetchrig.free_port(), fetchrig.free_port()
+    net = ["-netdev", "dgram,id=n0,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+           "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (card_qemu, card_our),
+           "-netdev", "user,id=u0", "-netdev", "hubport,id=h0,hubid=1,netdev=u0",
+           "-netdev", "dgram,id=d1,local.type=inet,local.host=127.0.0.1,local.port=%d,"
+           "remote.type=inet,remote.host=127.0.0.1,remote.port=%d" % (hub_qemu, hub_our),
+           "-netdev", "hubport,id=h1,hubid=1,netdev=d1"]
+    relayer = threading.Thread(target=fetchrig.relay, daemon=True,
+                               args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
+                                     stop, counts, dns, False, {8443: tls[8443].host_port, PORT: server.port}))
+    relayer.start()
+    sock = "build/gweb.qmp"
+    cmd = ["timeout", "1500", "qemu-system-x86_64", "-cpu", "max", "-smp", "1", "-m", "256M",
+           "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none", "-vga", "std",
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-qmp", "unix:%s,server=on,wait=off" % sock,
+           "-drive", "file=%s,format=raw,if=none,id=d0" % disk, "-device", "virtio-blk-pci,drive=d0,disable-modern=on"] + net + [
+           "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
+           "-kernel", "build/nucleus.elf", "-initrd", "build/gweb.elf"]
+    log = open(log_path, "w")
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
+    lines = []
+
+    def read_serial():
+        for raw in qemu.stdout:
+            line = raw.decode("utf-8", "replace").replace("\r", "")
+            lines.append(line)
+            log.write(line)
+            log.flush()
+
+    reader = threading.Thread(target=read_serial, daemon=True)
+    reader.start()
+    ok = True
+    results = []
+    try:
+        rig = Rig(sock, lines)
+        if rig.wait(r"^gweb: ready", 120) is None:
+            ok = False
+        else:
+            results = session(rig, server, tls)
+            rig.keys(["q"])
+            ok = rig.wait(r"^gweb: bye") is not None and ok
+            time.sleep(1)
+    finally:
+        qemu.terminate()
+        try:
+            qemu.wait(10)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+            qemu.wait()
+        stop.set()
+        relayer.join(2)
+        reader.join(5)
+        server.close()
+        for t in tls.values():
+            t.close()
+        log.close()
+    text = "".join(lines)
+    checks = [
+        ("gweb: 6 font faces from the store" in text, "the six DejaVu faces were read from the store"),
+        ("process 1 (build/gweb.elf) exited with status 0" in text, "the program exited with status 0"),
+    ]
+    for good, what in checks:
+        print(("  ok: " if good else "FAIL gweb: ") + what)
+    ok = ok and all(g for g, _ in results) and all(g for g, _ in checks)
+    if not ok:
+        sys.stdout.writelines(lines[-20:])
+    print("  layouts: " + "; ".join(l.strip()[6:] for l in lines if l.startswith("gweb: laid out")))
+    print(("PASS gweb" if ok else "FAIL gweb (log: %s)" % log_path))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

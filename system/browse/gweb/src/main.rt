@@ -1,0 +1,2170 @@
+#![targets("x86_64-linux")]
+
+//! Wave 52 (gweb): the graphical browser on the nucleus. The same session as `browse/web`
+//! (`nav::Session`: the cell browser's state, history, forms, scripts, jar, profile, fetches and
+//! the padlock), with the page drawn in pixels by `render` (`nav::gpage`: the page's tree, its
+//! sheets and pictures laid out with real type) in a viewport between an address bar (back and
+//! forward buttons, the padlock mark, the address) and a status line (`browse::compose`: the page
+//! cannot paint over either; the padlock only for a secure page). Links are followed by a click
+//! on their words or images or by Tab/n/p and Enter, controls are focused, typed into, toggled
+//! and submitted through the cell browser's own steps (the same field numbers), scripts' `click`
+//! goes to the tree node under the pointer, and the page is laid out again only when its tree,
+//! sheets, pictures, controls or width change; scrolling only paints.
+//!
+//! Fonts: the DejaVu faces bound by name in the root directory of the store on `/disk` (the
+//! console font if there are none). Everything else is as in `browse/web` (devices, threads,
+//! trust anchors, the profile): see that program. The I/O is proved safe only, as there; the
+//! writes to `/net` are those `Stack::step` emitted (`turn`, `fetch_turn`).
+
+use boxes::FontSet;
+use browse::{Browser, Chrome, Input, MouseDecoder, BAR_H};
+use chan::{channel, Receiver, Sender};
+use fetch::{Event, Params};
+use gfx::{to_bgrx, Surface};
+use nav::gpage::Gpage;
+use nav::session::Outcome;
+use nav::{Loading, Persist, Progress, ScriptAsk, Session};
+use net::Identity;
+use stack::{Config, Output, Stack};
+use std::fs::logged::Logged;
+use std::fs::File;
+use std::io;
+use std::mem;
+use std::os::linux;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use names::Dir;
+use profile::DiskOp;
+use store::Store;
+use term::Keymap;
+use trust::time::x509_time;
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+const OUTPUT: u32 = 1;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY` or `O_RDWR`, with `O_NOCTTY | O_CLOEXEC` as std's own opens have.
+const READ_ONLY: u32 = 0x80100;
+const READ_WRITE: u32 = 0x80102;
+const GATEWAY: [u8; 4] = [10, 0, 2, 2];
+const RESOLVER: [u8; 4] = [10, 0, 2, 3];
+const DNS_PORT: u16 = 40053;
+const TICK_MS: u64 = 200;
+/// How many bytes a reader thread reads at most at once.
+const CHUNK: usize = 64;
+/// How much of the disk is read for the store (the store's log starts at byte 0).
+const DISK_LIMIT: usize = 16 << 20;
+const WINDOW: usize = 65536;
+/// The scancode of Esc (PS/2 set 1).
+const ESC: u8 = 0x01;
+/// Wave 36: the scancode of Tab, which `term::Keymap` does not give: take the completion.
+const TAB: u8 = 0x0f;
+/// Wave 36: the name of the profile's file in the store's root directory.
+const PROFILE_NAME: &[u8] = b"browser.profile";
+/// Wave 36: at most one save of the profile every this many milliseconds (and one at quit).
+const SAVE_MS: u64 = 5000;
+/// The first line of a store object that holds a trust anchor.
+const ANCHOR_TAG: &[u8] = b"rattle-os trust anchor\n";
+/// Random values given to each load: two per TLS connection, so a start and five redirects.
+const ENTROPY: usize = 12;
+
+/// What the threads send the main one.
+#[derive(Drop)]
+enum Message {
+    /// Bytes typed.
+    Keys(Vec<u8>),
+    /// Esc: stop the load under way.
+    Stop,
+    /// Tab (wave 36): take the address line's completion.
+    Complete,
+    /// The pointer at `(x, y)`; `true` for a press of the left button.
+    Pointer(usize, usize, bool),
+    /// A frame from the network card.
+    Frame(Vec<u8>),
+    /// About `TICK_MS` passed.
+    Tick,
+}
+
+// ---- The writes to /net (as in fetch's demo)
+
+/// Writes each non-empty frame to `net` with one `write`, in order. False after an error.
+fn send_frames(net: u32, frames: &[Vec<u8>]) -> bool
+    always io { specs.Own (specs.Sending net frames.now io.old) io.log }
+    ensures io { specs.SentFrames net frames.now io.old io.new result }
+{
+    let mut i = 0;
+    while i < frames.len() {
+        let frame: &[u8] = &frames[i];
+        if frame.len() > 0 {
+            match io::write(net, frame) {
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One input to the stack (a frame, the timer, or closing a connection given up); the frames it
+/// emits are written to `net`, and what it tells is appended to `told`. False if a write failed.
+fn turn(st: &mut Stack, net: u32, input: stack::Input, told: &mut Vec<Output>) -> bool
+    always io { specs.Own (specs.Turning net st.old.cfg input io.old) io.log }
+    ensures io {
+        (frames : _) × specs.Emitted st.old.cfg input st.new.cache [] frames
+        × specs.SentFrames net frames io.old io.new result
+    }
+{
+    let mut out = Vec::new();
+    let mut outs = st.step(input, &mut out);
+    told.append(&mut outs);
+    send_frames(net, &out)
+}
+
+/// One event to the session's fetch; the stack is stepped on the inputs its machine decides, the
+/// frames those steps emit are written to `net`, and what they tell is appended to `told`. The
+/// second result is false if a write failed.
+fn fetch_turn(s: &mut Session, st: &mut Stack, net: u32, ev: Event, told: &mut Vec<Output>) -> (Progress, bool)
+    always io { specs.Own (specs.Fetching net st.old s.old.load ev told.old io.old) io.log }
+    ensures io {
+        (frames : _) × specs.StackRan s.old.load ev st.old [] told.old st.new frames told.new
+        × specs.SentFrames net frames io.old io.new result.1
+    }
+{
+    let mut out = Vec::new();
+    let p = s.fetch_step(st, ev, &mut out, told);
+    let ok = send_frames(net, &out);
+    (p, ok)
+}
+
+// ---- Printing
+
+fn say(text: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, text) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+#[total]
+fn push_all(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_bytes(bytes);
+}
+
+#[total]
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && wire::bytes::starts(a, b)
+}
+
+#[total]
+fn push_number(out: &mut Vec<u8>, n: usize) {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    let mut v = n;
+    loop {
+        digits[k] = b'0' + (v % 10) as u8;
+        k += 1;
+        v /= 10;
+        if v == 0 || k == 20 {
+            break;
+        }
+    }
+    while k > 0 {
+        k -= 1;
+        out.push(digits[k]);
+    }
+}
+
+/// Wave 29: the log lines of the page's scripts not yet taken (`console.log`, `alert: `, errors),
+/// each written as `gweb: console: LINE`.
+fn script_log(s: &mut Session)
+    always io { ⊤ }
+{
+    let log = s.take_script_log();
+    let mut line = Vec::new();
+    for &b in log.as_slice() {
+        if b == 10 {
+            let mut out = Vec::new();
+            push_all(&mut out, b"gweb: console: ");
+            push_all(&mut out, line.as_slice());
+            push_all(&mut out, b"\n");
+            say(out.as_slice());
+            line = Vec::new();
+        } else {
+            line.push(b);
+        }
+    }
+}
+
+/// The mark of the page shown: `secure` if it came over TLS (`s.secure`), `not secure` for any
+/// other web page, `local` for built-in and store pages.
+#[total]
+fn mark_text(s: &Session) -> &'static [u8] {
+    if s.secure {
+        return b"secure";
+    }
+    match nav::classify(s.browser.target()) {
+        nav::Kind::Web => b"not-secure",
+        nav::Kind::Https => b"not-secure",
+        _ => b"local",
+    }
+}
+
+/// A log line: `gweb: WHAT TEXT`, then the first line of the page shown in parentheses.
+fn log_page(s: &Session, what: &[u8])
+    always io { ⊤ }
+{
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: ");
+    push_all(&mut line, what);
+    push_all(&mut line, b" ");
+    push_all(&mut line, s.browser.target());
+    push_all(&mut line, b" (");
+    push_all(&mut line, s.browser.line_bytes(0).as_slice());
+    push_all(&mut line, b")\n");
+    say(line.as_slice());
+}
+
+// ---- The network
+
+/// The stack and what goes with it: the card's descriptor, the stack's outputs not yet given to
+/// the fetch (in the order the stack told them), our addresses, the seed for the next stack, and
+/// when the last tick counted.
+#[derive(Drop)]
+struct Net {
+    st: Stack,
+    net: u32,
+    queue: Vec<Output>,
+    cfg: Config,
+    seed: u32,
+    last: Instant,
+    /// `/random`, and when the load under way was started.
+    random: u32,
+    began: Instant,
+    /// Wave 14: the images of the page shown are being fetched.
+    pics: bool,
+    /// Wave 29: when the program started (the clock of page scripts' timers).
+    epoch: Instant,
+    /// Wave 36: the disk, open for writing (none: the profile is not saved), where the store's
+    /// log ends, the root directory (the profile's file is bound in it), when the profile was
+    /// last saved, and whether saving is allowed (a log read in full, a root directory that
+    /// parses, no write failed).
+    disk: Option<u32>,
+    log_end: u64,
+    dir: Dir,
+    saved_at: Instant,
+    can_save: bool,
+    /// Wave 38: the page's title last logged (`gweb: title T` when it changes).
+    title: Vec<u8>,
+}
+
+/// Logs how a step of the fetch ended, with the time since the load started; true if the screen
+/// changed.
+fn after(s: &Session, n: &Net, p: Progress) -> bool
+    always io { ⊤ }
+{
+    match p {
+        Progress::Shown => {
+            log_page(s, b"got");
+            log_time(s, n);
+            true
+        }
+        Progress::Failed => {
+            log_page(s, b"failed");
+            log_time(s, n);
+            true
+        }
+        Progress::Idle => false,
+        Progress::Working => false,
+    }
+}
+
+/// `gweb: took N ms MARK`: the time since the load started, and the mark of the page shown.
+fn log_time(s: &Session, n: &Net)
+    always io { ⊤ }
+{
+    let ms = n.began.elapsed().as_millis();
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: took ");
+    push_number(&mut line, if ms > 1000000000 { 1000000000 } else { ms as usize });
+    push_all(&mut line, b" ms ");
+    push_all(&mut line, mark_text(s));
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+}
+
+/// Gives every output the stack has told to the session's fetch, in order (and the outputs those
+/// steps tell, after them). With no load under way, they are dropped. True if the screen changed.
+fn pump(s: &mut Session, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let mut changed = false;
+    while n.queue.len() > 0 {
+        let o = n.queue.remove(0);
+        let loading = match &s.load {
+            Some(_) => true,
+            None => false,
+        };
+        if loading {
+            changed = page_turn(s, n, Event::Out(o)) || changed;
+        } else {
+            let imaging = match &s.image {
+                Some(_) => true,
+                None => false,
+            };
+            if imaging {
+                changed = image_turn(s, n, Event::Out(o)) || changed;
+            }
+        }
+    }
+    changed
+}
+
+/// One event to the page's fetch (`fetch_turn`), logged (`after`); a page shown from a response
+/// has its images queued (`Session::images_begin`). True if the screen changed.
+fn page_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
+    always io { ⊤ }
+{
+    let mut queue = mem::replace(&mut n.queue, Vec::new());
+    let (p, _) = fetch_turn(s, &mut n.st, n.net, ev, &mut queue);
+    let mut rest = mem::replace(&mut n.queue, Vec::new());
+    queue.append(&mut rest);
+    n.queue = queue;
+    let changed = after(s, n, p);
+    match p {
+        Progress::Shown => {
+            if s.scripts_begin() {
+                log_page(s, b"scripted");
+            }
+            // Wave 36: the page shown goes on the profile's history; (wave 38) once its scripts
+            // have run, so that a title they set is the one recorded.
+            if !s.script_loading() {
+                s.record_shown(now_secs());
+            }
+            script_log(s);
+            let dropped = s.images_begin();
+            close(n, dropped);
+            n.pics = s.slot_wanted();
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// One event to the image fetch under way (`Session::image_step`), its frames written to `net`;
+/// an image given up is closed. Logs `gweb: image got|failed URL`. True if the screen changed (a
+/// picture arrived).
+fn image_turn(s: &mut Session, n: &mut Net, ev: Event) -> bool
+    always io { ⊤ }
+{
+    let url = match &s.image {
+        Some(l) => wire::bytes::copy(l.url.as_slice()),
+        None => Vec::new(),
+    };
+    let sheet = s.sheet_at.is_some();
+    let import = s.import_at.is_some();
+    let script = s.js.at.is_some();
+    let request = s.js.req.is_some();
+    let mut out = Vec::new();
+    let mut queue = mem::replace(&mut n.queue, Vec::new());
+    let (p, dropped) = s.image_step(&mut n.st, ev, &mut out, &mut queue);
+    let mut rest = mem::replace(&mut n.queue, Vec::new());
+    queue.append(&mut rest);
+    n.queue = queue;
+    let _ = send_frames(n.net, &out);
+    close(n, dropped);
+    let ended = match &s.image {
+        Some(_) => false,
+        None => true,
+    };
+    let what: &[u8] = match p {
+        Progress::Shown => b"got",
+        Progress::Failed => b"failed",
+        Progress::Working => {
+            if (sheet || import || script || request) && ended { b"got" } else { b"" }
+        }
+        _ => b"",
+    };
+    if what.len() > 0 {
+        let mut line = Vec::new();
+        if sheet {
+            push_all(&mut line, b"gweb: sheet ");
+        } else if import {
+            push_all(&mut line, b"gweb: import ");
+        } else if script {
+            push_all(&mut line, b"gweb: script ");
+        } else if request {
+            push_all(&mut line, b"gweb: request ");
+        } else {
+            push_all(&mut line, b"gweb: image ");
+        }
+        push_all(&mut line, what);
+        push_all(&mut line, b" ");
+        push_all(&mut line, url.as_slice());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+    // Wave 38: the scripts' log lines, and once the page's scripts have all run, its images and
+    // sheets (of the document they left) are queued.
+    script_log(s);
+    if s.script_loaded() {
+        log_page(s, b"scripts loaded");
+        s.record_shown(now_secs());
+        let dropped = s.images_begin();
+        close(n, dropped);
+        n.pics = s.slot_wanted();
+        return true;
+    }
+    match p {
+        Progress::Shown => true,
+        _ => false,
+    }
+}
+
+/// Starts the next image fetch while no page load or image fetch is under way (each on a new
+/// stack, as `start` does for pages), and logs `gweb: images done N` (N pictures) when none is
+/// left. True if the screen changed.
+fn image_go(s: &mut Session, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let mut changed = false;
+    let mut budget: usize = 64;
+    while budget > 0 {
+        budget -= 1;
+        let busy = match (&s.load, &s.image) {
+            (None, None) => false,
+            _ => true,
+        };
+        if busy {
+            break;
+        }
+        prepare(s, n);
+        if !s.image_next() {
+            break;
+        }
+        match &s.image {
+            Some(l) => {
+                let mut line = Vec::new();
+                if s.sheet_at.is_some() {
+                    push_all(&mut line, b"gweb: sheet fetch ");
+                } else if s.import_at.is_some() {
+                    push_all(&mut line, b"gweb: import fetch ");
+                } else if s.js.at.is_some() {
+                    push_all(&mut line, b"gweb: script fetch ");
+                } else if s.js.req.is_some() {
+                    push_all(&mut line, b"gweb: request fetch ");
+                } else {
+                    push_all(&mut line, b"gweb: image fetch ");
+                }
+                push_all(&mut line, l.url.as_slice());
+                push_all(&mut line, b"\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+        n.seed = n.seed.wrapping_mul(1103515245).wrapping_add(12345);
+        let old = mem::replace(&mut n.st, Stack::new(n.cfg, n.seed));
+        let _old = old;
+        n.queue = Vec::new();
+        changed = image_turn(s, n, Event::Start) || changed;
+        changed = pump(s, n) || changed;
+    }
+    let idle = match (&s.load, &s.image) {
+        (None, None) => true,
+        _ => false,
+    };
+    if n.pics && idle && !s.slot_wanted() {
+        n.pics = false;
+        let mut line = Vec::new();
+        push_all(&mut line, b"gweb: images done ");
+        push_number(&mut line, s.browser.pictures().len());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+    changed
+}
+
+
+/// Closes the connection of a load given up, if it holds one.
+fn close(n: &mut Net, dropped: Option<Loading>)
+    always io { ⊤ }
+{
+    match dropped {
+        Some(l) => {
+            let holds = l.fetch.phase() == fetch::OPENING || l.fetch.phase() == fetch::RECEIVING;
+            if holds {
+                let mut told = Vec::new();
+                let _ = turn(&mut n.st, n.net, stack::Input::Shutdown(l.fetch.slot()), &mut told);
+            }
+            n.queue = Vec::new();
+        }
+        None => {}
+    }
+}
+
+/// Starts the session's fetch, if one was just set up. Each fetch gets a new stack: today a
+/// stack has 8 connections in its lifetime (a fetch takes one per redirect), so a fresh one
+/// keeps that limit per page. True if the screen changed.
+fn start(s: &mut Session, n: &mut Net) -> bool
+    always io { ⊤ }
+{
+    let fresh = match &s.load {
+        Some(l) => l.fetch.phase() == fetch::IDLE,
+        None => false,
+    };
+    if !fresh {
+        return false;
+    }
+    match &s.load {
+        Some(l) => {
+            let mut line = Vec::new();
+            push_all(&mut line, b"gweb: fetch ");
+            push_all(&mut line, l.url.as_slice());
+            push_all(&mut line, b" for ");
+            push_all(&mut line, l.asked.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+        }
+        None => {}
+    }
+    n.seed = n.seed.wrapping_mul(1103515245).wrapping_add(12345);
+    let old = mem::replace(&mut n.st, Stack::new(n.cfg, n.seed));
+    let _old = old;
+    n.queue = Vec::new();
+    n.began = Instant::now();
+    let changed = page_turn(s, n, Event::Start);
+    let pumped = pump(s, n);
+    let pictured = image_go(s, n);
+    changed || pumped || pictured
+}
+
+/// Gives the session the time (CLOCK_REALTIME as YYYYMMDDHHMMSS) and `ENTROPY` random values from
+/// `/random` for the next load, if it has fewer. A failed read leaves fewer, and a TLS
+/// connection without randomness fails.
+fn prepare(s: &mut Session, n: &Net)
+    always io { ⊤ }
+{
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => s.now = x509_time(d.as_secs()),
+        Err(_) => {}
+    }
+    while s.entropy.len() < ENTROPY {
+        let mut bytes = [0u8; 32];
+        match io::read(n.random, &mut bytes) {
+            Ok(32) => s.entropy.push(bytes),
+            _ => return,
+        }
+    }
+}
+
+/// One input for the browser, and what it leads to. Returns whether to redraw and whether to quit.
+fn input(s: &mut Session, store: &Store, n: &mut Net, i: Input) -> (bool, bool)
+    always io { ⊤ }
+{
+    prepare(s, n);
+    let depth = s.browser.depth();
+    let target = wire::bytes::copy(s.browser.target());
+    let out: Outcome = s.input(i, store);
+    script_log(s);
+    match &out.submitted {
+        Some(Ok(sub)) => {
+            let mut line = Vec::new();
+            push_all(&mut line, b"gweb: submit ");
+            push_all(&mut line, if sub.post { b"POST " } else { b"GET " });
+            push_all(&mut line, sub.url.as_slice());
+            if sub.post {
+                push_all(&mut line, b" body ");
+                push_all(&mut line, sub.body.as_slice());
+            }
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+        }
+        Some(Err(_)) => say(b"gweb: form refused\n"),
+        None => {}
+    }
+    let redraw = out.redraw;
+    let quit = out.quit;
+    close(n, out.dropped);
+    let moved = s.browser.depth() != depth || !same(s.browser.target(), target.as_slice());
+    let loading = match &s.load {
+        Some(_) => true,
+        None => false,
+    };
+    if moved || loading {
+        let dropped = s.images_stop();
+        close(n, dropped);
+        n.pics = false;
+    }
+    if moved {
+        let pending = match s.browser.pending() {
+            Some(_) => true,
+            None => false,
+        };
+        if !pending {
+            log_page(s, b"page");
+        }
+    }
+    let started = start(s, n);
+    (redraw || started, quit)
+}
+
+/// Wave 38: what the page's scripts asked of the browser (`Session::script_net`): cookies and
+/// requests are the session's to take; going to an address or reloading starts a load as
+/// following a link does, going back is the `b` key. Logs `gweb: script go URL`, `gweb: script
+/// reload`, `gweb: script back`. Returns whether to redraw and whether to quit.
+fn net_turn(s: &mut Session, store: &Store, n: &mut Net) -> (bool, bool)
+    always io { ⊤ }
+{
+    let t = s.script_net();
+    script_log(s);
+    let mut redraw = t.redraw;
+    let mut quit = false;
+    match t.ask {
+        Some(ScriptAsk::Go(u)) => {
+            let mut line = Vec::new();
+            push_all(&mut line, b"gweb: script go ");
+            push_all(&mut line, u.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+            redraw = go(s, store, n, u) || redraw;
+        }
+        Some(ScriptAsk::Reload) => {
+            say(b"gweb: script reload\n");
+            let u = wire::bytes::copy(s.browser.target());
+            redraw = go(s, store, n, u) || redraw;
+        }
+        Some(ScriptAsk::Back) => {
+            say(b"gweb: script back\n");
+            if !s.browser.editing() {
+                let (r, q) = input(s, store, n, Input::Key(98));
+                redraw = redraw || r;
+                quit = q;
+            }
+        }
+        None => {}
+    }
+    let pictured = image_go(s, n);
+    if !same(s.page_title(), n.title.as_slice()) {
+        n.title = wire::bytes::copy(s.page_title());
+        let mut line = Vec::new();
+        push_all(&mut line, b"gweb: title ");
+        push_all(&mut line, n.title.as_slice());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+    }
+    (redraw || pictured, quit)
+}
+
+/// Wave 38: a load of `u` as if a link to it had been followed (the browser waits for it).
+fn go(s: &mut Session, store: &Store, n: &mut Net, u: Vec<u8>) -> bool
+    always io { ⊤ }
+{
+    prepare(s, n);
+    s.browser.expect(wire::bytes::copy(u.as_slice()));
+    let dropped = s.begin(u, store);
+    close(n, dropped);
+    let dropped = s.images_stop();
+    close(n, dropped);
+    n.pics = false;
+    let started = start(s, n);
+    let _ = started;
+    true
+}
+
+// ---- Wave 36: the profile (history, bookmarks, persistent cookies) on the disk
+
+/// CLOCK_REALTIME in seconds since 1970 (0 if it can't be read).
+fn now_secs() -> u64
+    always io { ⊤ }
+{
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs(),
+        Err(_) => 0,
+    }
+}
+
+/// The completion the address line is offered: the newest url of the history that starts with
+/// what is typed and is longer, while the address line is edited and not empty.
+fn completion(s: &Session) -> Option<Vec<u8>> {
+    if !s.browser.editing() || s.browser.address().len() == 0 {
+        return None;
+    }
+    let typed = s.browser.address();
+    for c in s.persist.complete(typed) {
+        if c.len() > typed.len() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// The title a page is recorded or bookmarked with: its HTML title, else its first line.
+fn page_name(s: &Session) -> Vec<u8> {
+    let t = s.page_title();
+    if t.len() > 0 {
+        return wire::bytes::copy(t);
+    }
+    s.browser.line_bytes(0)
+}
+
+/// `m`: bookmarks the page shown, or removes its bookmark; logged.
+fn toggle_bookmark(s: &mut Session)
+    always io { ⊤ }
+{
+    let url = wire::bytes::copy(s.browser.target());
+    let title = page_name(s);
+    let added = s.persist.toggle_bookmark(url.as_slice(), title.as_slice());
+    let mut line = Vec::new();
+    push_all(&mut line, if added { b"gweb: bookmark added " } else { b"gweb: bookmark removed " });
+    push_all(&mut line, url.as_slice());
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+}
+
+/// Saves the profile if it changed since it was last written (`Persist::save_bytes`): the file,
+/// then a root directory that binds it, then the root, each record in two synced writes
+/// (`profile::save_plan`). Logs `gweb: profile saved N bytes (WHY)`, or why it failed (and saves
+/// no more after a failed write).
+fn save_profile(s: &mut Session, n: &mut Net, why: &[u8])
+    always io { ⊤ }
+{
+    n.saved_at = Instant::now();
+    if !n.can_save {
+        return;
+    }
+    let disk = match n.disk {
+        Some(d) => d,
+        None => return,
+    };
+    let bytes = match s.persist.save_bytes(s.jar.cookies.as_slice()) {
+        Some(b) => b,
+        None => return,
+    };
+    let mut dir = match Dir::parse(n.dir.print().as_slice()) {
+        Some(d) => d,
+        None => return,
+    };
+    if !dir.bind(PROFILE_NAME, store::sha256(bytes.as_slice())) {
+        return;
+    }
+    let dir_bytes = dir.print();
+    let end = n.log_end;
+    if end > (1u64 << 40) || bytes.len() > (1usize << 30) || dir_bytes.len() > (1usize << 30) {
+        say(b"gweb: profile not saved (too large)\n");
+        n.can_save = false;
+        return;
+    }
+    let plan = profile::save_plan(end, bytes.as_slice(), dir_bytes.as_slice());
+    for op in plan {
+        let ok = match op {
+            DiskOp::Write(at, data) => {
+                let written = linux::pwrite64(disk, data.as_slice(), at as usize);
+                written >= 0 && written as usize == data.len()
+            }
+            DiskOp::Sync => linux::fsync(disk) == 0,
+        };
+        if !ok {
+            say(b"gweb: profile not saved (a write to /disk failed)\n");
+            n.can_save = false;
+            return;
+        }
+    }
+    n.log_end = end + (bytes.len() as u64) + (dir_bytes.len() as u64) + 127;
+    n.dir = dir;
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: profile saved ");
+    push_number(&mut line, bytes.len());
+    push_all(&mut line, b" bytes, ");
+    push_number(&mut line, s.persist.profile().history.len());
+    push_all(&mut line, b" visits, ");
+    push_number(&mut line, s.persist.profile().bookmarks.len());
+    push_all(&mut line, b" bookmarks (");
+    push_all(&mut line, why);
+    push_all(&mut line, b")\n");
+    say(line.as_slice());
+    s.persist.wrote(bytes);
+}
+
+/// The profile's file in the store: the root directory (empty if there is no root; `None` if the
+/// root is not a directory), and the object it binds to `PROFILE_NAME`, if any.
+fn profile_file(store: &Store) -> (Option<Dir>, Option<Vec<u8>>) {
+    let root = match store.root() {
+        Some(r) => r,
+        None => return (Some(Dir::new()), None),
+    };
+    let dir = match store.get(&root) {
+        Some(o) => match Dir::parse(o) {
+            Some(d) => d,
+            None => return (None, None),
+        },
+        None => return (None, None),
+    };
+    let file = match dir.lookup(PROFILE_NAME) {
+        Some(h) => match store.get(&h) {
+            Some(o) => Some(wire::bytes::copy(o)),
+            None => None,
+        },
+        None => None,
+    };
+    (Some(dir), file)
+}
+
+/// Loads the profile into the session (its history and bookmarks, and its unexpired cookies
+/// into the jar) and logs what it found.
+fn load_profile(s: &mut Session, file: Option<Vec<u8>>)
+    always io { ⊤ }
+{
+    match file {
+        None => say(b"gweb: no profile on the disk; starting empty\n"),
+        Some(bytes) => {
+            let (p, ok) = Persist::from_file(bytes.as_slice());
+            if ok {
+                s.persist = p;
+            } else {
+                say(b"gweb: the profile on the disk does not decode; starting empty (the file is kept)\n");
+            }
+        }
+    }
+    s.jar.cookies = s.persist.cookies_for(now_secs());
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: profile: ");
+    push_number(&mut line, s.persist.profile().history.len());
+    push_all(&mut line, b" visits, ");
+    push_number(&mut line, s.persist.profile().bookmarks.len());
+    push_all(&mut line, b" bookmarks, ");
+    push_number(&mut line, s.jar.cookies.len());
+    push_all(&mut line, b" cookies\n");
+    say(line.as_slice());
+}
+
+// ---- The reader threads
+
+/// Reads scancodes from `/kbd` and sends the bytes they give (and Esc as `Stop`), until a read
+/// fails or the main thread has gone.
+fn keyboard(kbd: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut kbd = kbd;
+    let mut keys = Keymap::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut kbd, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        let mut typed = Vec::new();
+        let mut stop = false;
+        for &code in buffer.split_at(count).0 {
+            if code == ESC {
+                stop = true;
+            }
+            if code == TAB {
+                // Wave 36: the keys before it first, then the completion, in order.
+                if typed.len() > 0 {
+                    let keys_so_far = mem::replace(&mut typed, Vec::new());
+                    if sender.send(Message::Keys(keys_so_far)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                if sender.send(Message::Complete).is_err() {
+                    let _rest = sender.close();
+                    return;
+                }
+            }
+            match keys.feed(code) {
+                Some(b) => typed.push(b),
+                None => {}
+            }
+        }
+        if typed.len() > 0 {
+            if sender.send(Message::Keys(typed)).is_err() {
+                let _rest = sender.close();
+                return;
+            }
+        }
+        if stop {
+            if sender.send(Message::Stop).is_err() {
+                let _rest = sender.close();
+                return;
+            }
+        }
+    }
+}
+
+/// Reads packets from `/mouse` and sends the pointer events they give.
+fn mouse(device: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut device = device;
+    let mut decoder = MouseDecoder::new();
+    let mut buffer = [0u8; CHUNK];
+    loop {
+        let count = match Logged::read(&mut device, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => 0,
+        };
+        if count == 0 || count > CHUNK {
+            let _rest = sender.close();
+            return;
+        }
+        for &byte in buffer.split_at(count).0 {
+            match decoder.feed(byte) {
+                Some((x, y, click)) => {
+                    if sender.send(Message::Pointer(x, y, click)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+/// Reads frames from the card and sends each to the main thread, until the main thread is gone.
+fn reader(net: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let mut net = net;
+    loop {
+        let mut buffer = [0u8; 2048];
+        match Logged::read(&mut net, &mut buffer) {
+            Ok(count) => {
+                if count > 0 && count <= 2048 {
+                    if sender.send(Message::Frame(buffer.split_at(count).0.to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _rest = sender.close();
+}
+
+/// Sends a tick about every `TICK_MS` milliseconds, until the main thread is gone. It waits with
+/// `park_timeout`, which may return early: the main thread checks the clock.
+fn ticker(sender: Sender<Message>) {
+    loop {
+        thread::park_timeout(Duration::from_millis(TICK_MS));
+        if sender.send(Message::Tick).is_err() {
+            break;
+        }
+    }
+    let _rest = sender.close();
+}
+
+fn start_readers(kbd: File, device: File, frames: File, sender: Sender<Message>)
+    requires any { specs.AnyCall File-ghosts.allows }
+{
+    let keys = sender.clone();
+    let pointer = sender.clone();
+    let ticks = sender.clone();
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        keyboard(kbd, keys)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        mouse(device, pointer)
+    });
+    thread::spawn_detached(move ||
+        requires { specs.AnyCall File-ghosts.allows }
+    {
+        reader(frames, sender)
+    });
+    thread::spawn_detached(move || ticker(ticks));
+}
+
+// ---- Wave 52: the page in pixels
+
+/// The screen, the viewport (between the address bar and the status line) and the scroll steps.
+const W: usize = 1024;
+const H: usize = 768;
+const VIEW_H: usize = 712;
+const LINE: u32 = 40;
+const PAGE_STEP: u32 = 672;
+/// The cell view's background (a page that is not HTML is shown in cells), the focus ring, the
+/// caret and the pointer.
+const CELL_BG: u32 = 0x101418;
+const FOCUS: u32 = 0x5e81ac;
+const CARET: u32 = 0x000000;
+const POINTER_EDGE: u32 = 0x000000;
+const POINTER_FILL: u32 = 0xffffff;
+/// How many pages' scroll positions are remembered (for back).
+const SCROLLS: usize = 32;
+const HELP: &[u8] = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  f forward  g go to  q quit";
+const TYPING: &[u8] = b"typing: Enter submit  Esc stop  Backspace erase";
+const CONTROL: &[u8] = b"control: Enter type or press";
+/// What the graphical browser keeps beside the session: the fonts, the page laid out, how far
+/// it is scrolled, the pointer, the forward list (addresses left by going back), the scroll
+/// positions of pages left (address, depth, scroll), the page last drawn (address and depth),
+/// whether the next new page comes from going forward, and the frame's counters.
+#[derive(Drop)]
+struct G {
+    fonts: FontSet,
+    page: Option<Gpage>,
+    scroll: u32,
+    ptr_x: usize,
+    ptr_y: usize,
+    fwd: Vec<Vec<u8>>,
+    scrolls: Vec<(Vec<u8>, usize, u32)>,
+    at_url: Vec<u8>,
+    at_depth: usize,
+    forward: bool,
+    keys: usize,
+    clicks: usize,
+    layouts: usize,
+}
+
+/// Adds the face bound to `name` in directory `d` (an object of `store`) to `fonts` as key `k`,
+/// if it parses. True if it did.
+fn add_face(fonts: &mut FontSet, store: &Store, d: &Dir, name: &[u8], k: u8) -> bool {
+    match d.lookup(name) {
+        Some(h) => match store.get(&h) {
+            Some(o) => match font::parse(o.to_vec()) {
+                Some(face) => {
+                    fonts.add(face, k);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// The font set: the DejaVu faces bound in the store's root directory under their file names
+/// (`DejaVuSans.ttf`, `-Oblique`, `-Bold`, `DejaVuSerif.ttf`, `DejaVuSansMono.ttf`, `-Bold`, as
+/// keys 0, 1, 2, 4, 8, 10: family x 4 + bold x 2 + italic) and parsed; a key without a face is
+/// drawn with a face that has one or, with none at all, the console font.
+fn load_fonts(store: &Store) -> FontSet
+    always io { ⊤ }
+{
+    let mut fonts = FontSet::new();
+    let dir = match store.root() {
+        Some(r) => match store.get(&r) {
+            Some(o) => Dir::parse(o),
+            None => None,
+        },
+        None => None,
+    };
+    let mut n: usize = 0;
+    match dir {
+        Some(d) => {
+            if add_face(&mut fonts, store, &d, b"DejaVuSans.ttf", 0) { n += 1; }
+            if add_face(&mut fonts, store, &d, b"DejaVuSans-Oblique.ttf", 1) { n += 1; }
+            if add_face(&mut fonts, store, &d, b"DejaVuSans-Bold.ttf", 2) { n += 1; }
+            if add_face(&mut fonts, store, &d, b"DejaVuSerif.ttf", 4) { n += 1; }
+            if add_face(&mut fonts, store, &d, b"DejaVuSansMono.ttf", 8) { n += 1; }
+            if add_face(&mut fonts, store, &d, b"DejaVuSansMono-Bold.ttf", 10) { n += 1; }
+        }
+        None => {}
+    }
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: ");
+    push_number(&mut line, n);
+    push_all(&mut line, b" font faces from the store\n");
+    say(line.as_slice());
+    fonts
+}
+
+/// Whether the page at `t` is a web page (`http:` or `https:`).
+fn is_web(t: &[u8]) -> bool {
+    match nav::classify(t) {
+        nav::Kind::Web => true,
+        nav::Kind::Https => true,
+        _ => false,
+    }
+}
+
+/// The scroll position remembered for (`url`, `depth`), if any.
+fn recall(g: &G, url: &[u8], depth: usize) -> Option<u32> {
+    let mut found = None;
+    for e in g.scrolls.as_slice() {
+        if e.1 == depth && same(e.0.as_slice(), url) {
+            found = Some(e.2);
+        }
+    }
+    found
+}
+
+/// The page's height (0 with none laid out).
+fn page_height(g: &G) -> u32 {
+    match &g.page {
+        Some(p) => p.page.layout.height,
+        None => 0,
+    }
+}
+
+/// The furthest the page can be scrolled.
+fn max_scroll(g: &G) -> u32 {
+    page_height(g).saturating_sub(VIEW_H as u32)
+}
+
+/// Brings the graphical page up to date with the session: a new page shown (another address or
+/// depth) gets its remembered scroll position or the top (the page left is remembered; going back
+/// puts it on the forward list, a new page that does not come from going forward empties that
+/// list); the page is laid out again only if its inputs changed (`Session::gpage_fresh`): at most
+/// once per batch of inputs. True if the screen changed.
+fn refresh(s: &Session, g: &mut G) -> bool
+    always io { ⊤ }
+{
+    let target = s.browser.target();
+    let depth = s.browser.depth();
+    let mut changed = false;
+    if !(g.at_depth == depth && same(g.at_url.as_slice(), target)) {
+        let old_url = mem::replace(&mut g.at_url, wire::bytes::copy(target));
+        let old_depth = g.at_depth;
+        g.scrolls.push((wire::bytes::copy(old_url.as_slice()), old_depth, g.scroll));
+        if g.scrolls.len() > SCROLLS {
+            let _ = g.scrolls.remove(0);
+        }
+        if depth < old_depth {
+            if g.fwd.len() < SCROLLS {
+                g.fwd.push(old_url);
+            }
+        } else if depth > old_depth {
+            if g.forward {
+                g.forward = false;
+            } else {
+                g.fwd = Vec::new();
+            }
+        }
+        g.at_depth = depth;
+        g.scroll = match recall(g, target, depth) {
+            Some(y) => y,
+            None => 0,
+        };
+        changed = true;
+    }
+    let fresh = match &g.page {
+        Some(p) => s.gpage_fresh(p, W as u32, VIEW_H as u32),
+        None => !s.gpage_source(),
+    };
+    if !fresh {
+        let t0 = Instant::now();
+        g.page = s.gpage(&g.fonts, W as u32, VIEW_H as u32);
+        g.layouts = g.layouts.wrapping_add(1);
+        match &g.page {
+            Some(p) => {
+                let ms = t0.elapsed().as_millis();
+                let mut line = Vec::new();
+                push_all(&mut line, b"gweb: laid out ");
+                push_all(&mut line, p.url.as_slice());
+                push_all(&mut line, b" height ");
+                push_number(&mut line, p.page.layout.height as usize);
+                push_all(&mut line, b" items ");
+                push_number(&mut line, p.page.walk.items.len());
+                push_all(&mut line, b" links ");
+                push_number(&mut line, p.links.len());
+                push_all(&mut line, b" pics ");
+                push_number(&mut line, p.pics.len());
+                push_all(&mut line, b" in ");
+                push_number(&mut line, if ms > 1000000000 { 1000000000 } else { ms as usize });
+                push_all(&mut line, b" ms\n");
+                say(line.as_slice());
+            }
+            None => {}
+        }
+        changed = true;
+    }
+    let most = max_scroll(g);
+    if g.scroll > most {
+        g.scroll = most;
+        changed = true;
+    }
+    changed
+}
+
+/// The tree node of the browser's link or control `k` in the laid-out page's tree, and whether
+/// it is a control: a control's element by the number in its field's key (`Dom::control_node`),
+/// a link's `a` element by its target (`Dom::link_node`).
+fn node_of_link(s: &Session, p: &Gpage, k: usize) -> Option<(usize, bool)> {
+    let d = doc::parse(s.browser.bytes());
+    match doc::field_link(&d, k) {
+        Some(j) => {
+            let (key, _) = s.browser.field(j);
+            match dom::key_number(key.as_slice()) {
+                Some(cn) => match p.dom.control_node(cn) {
+                    Some(n) => Some((n, true)),
+                    None => None,
+                },
+                None => None,
+            }
+        }
+        None => {
+            let t = s.browser.link(k);
+            match p.dom.link_node(s.browser.target(), t.as_slice()) {
+                Some(n) => Some((n, false)),
+                None => None,
+            }
+        }
+    }
+}
+
+/// The page rectangle (x0, y0, x1, y1) around what node `n` shows: a link's areas (`links`), or
+/// the words and images whose item is `n` (a control's text); and the right edge and top and
+/// bottom of its last word (for a caret). None if it shows nothing.
+fn node_box(p: &Gpage, n: usize, link: bool) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
+    let mut x0: u32 = 4294967295;
+    let mut y0: u32 = 4294967295;
+    let mut x1: u32 = 0;
+    let mut y1: u32 = 0;
+    let mut last: (u32, u32, u32) = (0, 0, 0);
+    let mut any = false;
+    if link {
+        for l in p.links.as_slice() {
+            if l.node == n {
+                any = true;
+                x0 = if l.x < x0 { l.x } else { x0 };
+                y0 = if l.y < y0 { l.y } else { y0 };
+                let r = l.x.saturating_add(l.w);
+                let b = l.y.saturating_add(l.h);
+                x1 = if r > x1 { r } else { x1 };
+                y1 = if b > y1 { b } else { y1 };
+            }
+        }
+    } else {
+        let idx = p.page.walk.idx.as_slice();
+        for f in p.page.layout.frags.as_slice() {
+            if (f.kind == 2 || f.kind == 3) && f.src < idx.len() && idx[f.src] == n {
+                any = true;
+                x0 = if f.x < x0 { f.x } else { x0 };
+                y0 = if f.y < y0 { f.y } else { y0 };
+                let r = f.x.saturating_add(f.w);
+                let b = f.y.saturating_add(f.h);
+                x1 = if r > x1 { r } else { x1 };
+                y1 = if b > y1 { b } else { y1 };
+                last = (r, f.y, b);
+            }
+        }
+    }
+    if any { Some((x0, y0, x1, y1, last.0, last.1, last.2)) } else { None }
+}
+
+/// The focused link's or control's rectangle on the page, whether it is a control, and its caret.
+fn focus_box(s: &Session, p: &Gpage) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
+    let k = match s.browser.selected() {
+        Some(k) => k,
+        None => return None,
+    };
+    match node_of_link(s, p, k) {
+        Some((n, ctl)) => node_box(p, n, !ctl),
+        None => None,
+    }
+}
+
+/// Scrolls as little as needed to show the focused link or control.
+fn reveal_focus(s: &Session, g: &mut G) {
+    let b = match &g.page {
+        Some(p) => focus_box(s, p),
+        None => None,
+    };
+    match b {
+        Some((_, y0, _, y1, _, _, _)) => {
+            let view = VIEW_H as u32;
+            if y0 < g.scroll {
+                g.scroll = y0.saturating_sub(8);
+            } else if y1 > g.scroll.saturating_add(view) {
+                g.scroll = y1.saturating_add(8).saturating_sub(view);
+            }
+            let most = max_scroll(g);
+            if g.scroll > most {
+                g.scroll = most;
+            }
+        }
+        None => {}
+    }
+}
+
+/// Paints the viewport: the laid-out page scrolled (`render::paint_page`) with a ring around the
+/// focused link or control and the caret of the control typed into; or, for a page that is not
+/// HTML, the browser's cell view (`doc::View::draw_sel`) at (8, 0).
+fn paint_view(s: &Session, g: &G, view: &mut Surface) {
+    match &g.page {
+        Some(p) => {
+            render::paint_page(&p.page, &g.fonts, p.pics.as_slice(), g.scroll, view);
+            match focus_box(s, p) {
+                Some((x0, y0, x1, y1, cx, cy0, cy1)) => {
+                    let sy = g.scroll;
+                    if y1 > sy && y0 < sy.saturating_add(VIEW_H as u32) {
+                        let top = y0.saturating_sub(sy).saturating_sub(2) as usize;
+                        let bot = y1.saturating_sub(sy).saturating_add(2) as usize;
+                        let left = x0.saturating_sub(2) as usize;
+                        let right = x1.saturating_add(2) as usize;
+                        let w = right.saturating_sub(left);
+                        let h = bot.saturating_sub(top);
+                        view.fill_rect(left, top, w, 2, FOCUS);
+                        view.fill_rect(left, bot.saturating_sub(2), w, 2, FOCUS);
+                        view.fill_rect(left, top, 2, h, FOCUS);
+                        view.fill_rect(right.saturating_sub(2), top, 2, h, FOCUS);
+                        if s.browser.typing().is_some() {
+                            let ct = cy0.saturating_sub(sy) as usize;
+                            let ch = cy1.saturating_sub(cy0) as usize;
+                            view.fill_rect(cx.saturating_add(1) as usize, ct, 2, ch, CARET);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {
+            let w = view.width;
+            let h = view.height;
+            view.fill_rect(0, 0, w, h, CELL_BG);
+            let cols = s.browser.columns();
+            let rows = s.browser.rows();
+            if cols <= 126 && rows <= 44 {
+                match Surface::new(8 * cols, 16 * rows, CELL_BG) {
+                    Some(c) => {
+                        let mut c = c;
+                        s.browser.view().draw_sel(&mut c, s.browser.selected());
+                        view.blit(&c, 8, 0);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+}
+
+/// The link area under viewport point (x, y) (frame coordinates), if any: its `href`.
+fn link_under(g: &G, x: usize, y: usize) -> Option<Vec<u8>> {
+    let p = match &g.page {
+        Some(p) => p,
+        None => return None,
+    };
+    if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
+        return None;
+    }
+    let px = x as u32;
+    let py = ((y - BAR_H) as u32).saturating_add(g.scroll);
+    for l in p.links.as_slice() {
+        if px >= l.x && px - l.x < l.w && py >= l.y && py - l.y < l.h {
+            return Some(wire::bytes::copy(l.href.as_slice()));
+        }
+    }
+    None
+}
+
+/// The status line's text, and whether a load is under way.
+fn status_line(s: &Session, g: &G) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    if s.browser.editing() {
+        push_all(&mut out, b"go: ");
+        push_all(&mut out, s.browser.address());
+        push_all(&mut out, b"_");
+        match completion(s) {
+            Some(c) => {
+                push_all(&mut out, b"     Tab: ");
+                push_all(&mut out, c.as_slice());
+            }
+            None => {}
+        }
+        return (out, false);
+    }
+    match &s.load {
+        Some(l) => {
+            push_all(&mut out, b"loading ");
+            push_all(&mut out, l.url.as_slice());
+            push_all(&mut out, b"   (Esc stops)");
+            return (out, true);
+        }
+        None => {}
+    }
+    match s.script_alert() {
+        Some(a) => {
+            push_all(&mut out, b"alert: ");
+            push_all(&mut out, a);
+            return (out, false);
+        }
+        None => {}
+    }
+    if s.browser.typing().is_some() {
+        push_all(&mut out, TYPING);
+        return (out, false);
+    }
+    match link_under(g, g.ptr_x, g.ptr_y) {
+        Some(h) => {
+            push_all(&mut out, b"link: ");
+            push_all(&mut out, html::link_target(s.browser.target(), h.as_slice()).as_slice());
+            return (out, false);
+        }
+        None => {}
+    }
+    match s.browser.selected() {
+        Some(k) => {
+            let d = doc::parse(s.browser.bytes());
+            if doc::field_link(&d, k).is_some() {
+                push_all(&mut out, CONTROL);
+            } else {
+                push_all(&mut out, b"link: ");
+                push_all(&mut out, s.browser.link(k).as_slice());
+            }
+            return (out, false);
+        }
+        None => {}
+    }
+    match s.browser.missing() {
+        Some(t) => {
+            push_all(&mut out, b"not found: ");
+            push_all(&mut out, t);
+            return (out, false);
+        }
+        None => {}
+    }
+    push_all(&mut out, HELP);
+    (out, false)
+}
+
+/// The chrome of the frame (`browse::Chrome`): the mark from the session's `secure` (the page
+/// came over TLS, the server authenticated), the address (or the address line being typed).
+fn chrome_of(s: &Session, g: &G) -> Chrome {
+    let mut addr = Vec::new();
+    if s.browser.editing() {
+        push_all(&mut addr, s.browser.address());
+        push_all(&mut addr, b"_");
+    } else {
+        push_all(&mut addr, s.browser.target());
+    }
+    let (status, busy) = status_line(s, g);
+    Chrome {
+        secure: s.secure,
+        web: is_web(s.browser.target()),
+        back: s.browser.depth() > 0,
+        fwd: g.fwd.len() > 0,
+        addr,
+        status,
+        busy,
+    }
+}
+
+/// Draws the frame (the viewport painted, then `browse::compose` with the chrome, then the
+/// pointer) and writes the rows that differ from `shown` to `/fb`.
+fn show(fb: u32, s: &Session, g: &G, view: &mut Surface, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
+    always io { ⊤ }
+{
+    paint_view(s, g, view);
+    let c = chrome_of(s, g);
+    if frame.height < 56 {
+        return false;
+    }
+    browse::compose(frame, view, &c);
+    frame.fill_rect(g.ptr_x, g.ptr_y, 6, 10, POINTER_EDGE);
+    frame.fill_rect(g.ptr_x.saturating_add(1), g.ptr_y.saturating_add(1), 4, 8, POINTER_FILL);
+    let mut y = 0;
+    while y < frame.height {
+        let row = to_bgrx(frame, y);
+        let changed = if y < shown.len() { !same(shown[y].as_slice(), row.as_slice()) } else { true };
+        if changed {
+            let written = linux::pwrite64(fb, row.as_slice(), y * 4096);
+            if written < 0 || written as usize != row.len() {
+                return false;
+            }
+            if y < shown.len() {
+                shown[y] = row;
+            } else {
+                shown.push(row);
+            }
+        }
+        y += 1;
+    }
+    true
+}
+
+/// The log line after a frame: key bytes and clicks so far, the page shown, the scroll position
+/// and the page's height, the focused link, the pointer, the mark, a load under way, the control
+/// typed into.
+fn frame_line(s: &Session, g: &G) -> Vec<u8> {
+    let b = &s.browser;
+    let mut out = Vec::new();
+    push_all(&mut out, b"gweb: shown keys ");
+    push_number(&mut out, g.keys);
+    push_all(&mut out, b" clicks ");
+    push_number(&mut out, g.clicks);
+    push_all(&mut out, b" target ");
+    push_all(&mut out, b.target());
+    push_all(&mut out, b" scroll ");
+    push_number(&mut out, g.scroll as usize);
+    push_all(&mut out, b" height ");
+    push_number(&mut out, page_height(g) as usize);
+    push_all(&mut out, b" sel ");
+    match b.selected() {
+        Some(i) => push_number(&mut out, i),
+        None => push_all(&mut out, b"none"),
+    }
+    push_all(&mut out, b" ptr ");
+    push_number(&mut out, g.ptr_x);
+    push_all(&mut out, b",");
+    push_number(&mut out, g.ptr_y);
+    push_all(&mut out, b" mark ");
+    push_all(&mut out, mark_text(s));
+    push_all(&mut out, b" layouts ");
+    push_number(&mut out, g.layouts);
+    match &s.load {
+        Some(_) => push_all(&mut out, b" loading"),
+        None => {}
+    }
+    match b.typing() {
+        Some(j) => {
+            push_all(&mut out, b" typing ");
+            push_number(&mut out, j);
+            push_all(&mut out, b" [");
+            push_all(&mut out, b.field(j).1.as_slice());
+            push_all(&mut out, b"]");
+        }
+        None => {}
+    }
+    push_all(&mut out, b"\n");
+    out
+}
+
+// ---- Wave 52: input
+
+/// The browser's link number of control `c` (a node of the page's tree): its number among the
+/// tree's controls (`Dom::control_node`), the field with that number in its key, the link that
+/// is that field (doc's `field_link`).
+fn control_link(s: &Session, p: &Gpage, c: usize) -> Option<usize> {
+    let mut cn: Option<usize> = None;
+    let mut i: usize = 0;
+    while i < 10000 {
+        match p.dom.control_node(i) {
+            Some(n) => {
+                if n == c {
+                    cn = Some(i);
+                    break;
+                }
+            }
+            None => break,
+        }
+        i += 1;
+    }
+    let cn = match cn {
+        Some(v) => v,
+        None => return None,
+    };
+    let d = doc::parse(s.browser.bytes());
+    let fs = doc::fields(&d);
+    let mut j: usize = 0;
+    let mut field: Option<usize> = None;
+    for f in fs.as_slice() {
+        match dom::key_number(f.0.as_slice()) {
+            Some(v) => {
+                if v == cn {
+                    field = Some(j);
+                    break;
+                }
+            }
+            None => {}
+        }
+        j = j.saturating_add(1);
+    }
+    let field = match field {
+        Some(v) => v,
+        None => return None,
+    };
+    let mut k: usize = 0;
+    while k < s.browser.link_count() {
+        match doc::field_link(&d, k) {
+            Some(v) => {
+                if v == field {
+                    return Some(k);
+                }
+            }
+            None => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The browser's link number of a link with `href` on the page (its target as html resolves it).
+fn link_number(s: &Session, href: &[u8]) -> Option<usize> {
+    let t = html::link_target(s.browser.target(), href);
+    let mut k: usize = 0;
+    while k < s.browser.link_count() {
+        if same(s.browser.link(k).as_slice(), t.as_slice()) {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// The control element node `n` is in (itself, or an ancestor), if any.
+fn control_of(p: &Gpage, n: usize) -> Option<usize> {
+    match p.dom.ancestor(n, b"input") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    match p.dom.ancestor(n, b"select") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    match p.dom.ancestor(n, b"textarea") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    p.dom.ancestor(n, b"button")
+}
+
+/// Activates the browser's link or control `k` as a click on it would: typing into another
+/// control stops first (Esc), the link is selected (`Browser::choose_link`), then Enter: a link
+/// is followed, a text field typed into, a checkbox toggled, a radio button or select chosen, a
+/// submit button submits (all by the cell browser's and nav's own steps, scripts' `click` first).
+fn activate(s: &mut Session, store: &Store, n: &mut Net, k: usize) -> (bool, bool)
+    always io { ⊤ }
+{
+    if s.browser.typing().is_some() {
+        let _ = input(s, store, n, Input::Key(27));
+    }
+    let _ = s.browser.choose_link(k);
+    let (r, q) = input(s, store, n, Input::Key(10));
+    let _ = r;
+    (true, q)
+}
+
+/// A press of the left button at (x, y) in the viewport. On a laid-out page: the control or link
+/// under it (by `render::node_at` and the link areas) is activated; a click elsewhere on a page
+/// whose scripts run goes to the tree node under it (`Session::script_click`). On a page shown in
+/// cells, the cell browser takes the click (its view is where it draws it).
+fn page_click(s: &mut Session, store: &Store, n: &mut Net, g: &G, x: usize, y: usize) -> (bool, bool)
+    always io { ⊤ }
+{
+    let p = match &g.page {
+        Some(p) => p,
+        None => return input(s, store, n, Input::Mouse(x, y, true)),
+    };
+    if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
+        return (false, false);
+    }
+    let px = x as u32;
+    let py = ((y - BAR_H) as u32).saturating_add(g.scroll);
+    let node = render::node_at(&p.page, px, py);
+    let mut k: Option<usize> = None;
+    match node {
+        Some(nd) => match control_of(p, nd) {
+            Some(c) => k = control_link(s, p, c),
+            None => {}
+        },
+        None => {}
+    }
+    if k.is_none() {
+        match link_under(g, x, y) {
+            Some(h) => k = link_number(s, h.as_slice()),
+            None => {}
+        }
+    }
+    match k {
+        Some(k) => return activate(s, store, n, k),
+        None => {}
+    }
+    match node {
+        Some(nd) => {
+            if p.live {
+                let _ = s.script_click(nd);
+                script_log(s);
+                return (true, false);
+            }
+        }
+        None => {}
+    }
+    (false, false)
+}
+
+/// Goes forward: the address last left by going back, loaded again (as a link to it).
+fn forward(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> bool
+    always io { ⊤ }
+{
+    let u = match g.fwd.pop() {
+        Some(u) => u,
+        None => return false,
+    };
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: forward ");
+    push_all(&mut line, u.as_slice());
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+    g.forward = true;
+    go(s, store, n, u)
+}
+
+/// A key byte. While the address line is edited or a control typed into, every key goes to the
+/// browser. Otherwise on a laid-out page j/k scroll a line, Space/d and u a page (Space on a
+/// control presses it), f goes forward, m bookmarks; n/p (focus) scroll the focused link or
+/// control into view; anything else goes to the browser (Enter, b, g, q, ...).
+fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, bool)
+    always io { ⊤ }
+{
+    if s.browser.editing() || s.browser.typing().is_some() {
+        return input(s, store, n, Input::Key(c));
+    }
+    let laid = g.page.is_some();
+    if laid && (c == b'j' || c == b'k' || c == b'd' || c == b'u' || c == b' ') {
+        if c == b' ' {
+            match s.browser.selected() {
+                Some(k) => {
+                    let d = doc::parse(s.browser.bytes());
+                    if doc::field_link(&d, k).is_some() {
+                        return input(s, store, n, Input::Key(c));
+                    }
+                }
+                None => {}
+            }
+        }
+        let most = max_scroll(g);
+        let y = if c == b'j' {
+            g.scroll.saturating_add(LINE)
+        } else if c == b'k' {
+            g.scroll.saturating_sub(LINE)
+        } else if c == b'u' {
+            g.scroll.saturating_sub(PAGE_STEP)
+        } else {
+            g.scroll.saturating_add(PAGE_STEP)
+        };
+        g.scroll = if y > most { most } else { y };
+        return (true, false);
+    }
+    if c == b'f' {
+        return (forward(s, store, n, g), false);
+    }
+    if c == b'm' {
+        toggle_bookmark(s);
+        return (false, false);
+    }
+    let out = input(s, store, n, Input::Key(c));
+    if c == b'n' || c == b'p' {
+        let _ = refresh(s, g);
+        reveal_focus(s, g);
+    }
+    out
+}
+
+/// A pointer event: the pointer moves; a press on the address bar's buttons goes back or
+/// forward, on the address field opens the address line, in the viewport clicks the page.
+fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: usize, click: bool) -> (bool, bool)
+    always io { ⊤ }
+{
+    g.ptr_x = if x < W { x } else { W - 1 };
+    g.ptr_y = if y < H { y } else { H - 1 };
+    if !click {
+        return (true, false);
+    }
+    g.clicks = g.clicks.wrapping_add(1);
+    let (x, y) = (g.ptr_x, g.ptr_y);
+    if y < BAR_H {
+        if y >= 4 && y < 28 {
+            if x >= 4 && x < 28 {
+                if !s.browser.editing() && s.browser.typing().is_none() {
+                    return input(s, store, n, Input::Key(b'b'));
+                }
+            } else if x >= 32 && x < 56 {
+                return (forward(s, store, n, g), false);
+            } else if x >= 88 && !s.browser.editing() {
+                if s.browser.typing().is_some() {
+                    let _ = input(s, store, n, Input::Key(27));
+                }
+                return input(s, store, n, Input::Key(b'g'));
+            }
+        }
+        return (true, false);
+    }
+    if y >= BAR_H + VIEW_H {
+        return (true, false);
+    }
+    let out = page_click(s, store, n, g, x, y);
+    (true, out.1)
+}
+
+fn handle(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, m: Message) -> (bool, bool)
+    always io { ⊤ }
+{
+    match m {
+        Message::Keys(bytes) => {
+            let mut redraw = false;
+            let mut quit = false;
+            for &c in bytes.as_slice() {
+                g.keys = g.keys.wrapping_add(1);
+                if !quit {
+                    let (r, q) = key(s, store, n, g, c);
+                    redraw = redraw || r;
+                    quit = quit || q;
+                }
+            }
+            (redraw, quit)
+        }
+        Message::Pointer(x, y, click) => pointer(s, store, n, g, x, y, click),
+        Message::Complete => {
+            if s.browser.editing() {
+                match completion(s) {
+                    Some(c) => {
+                        s.browser.set_address(c.as_slice());
+                        (true, false)
+                    }
+                    None => (false, false),
+                }
+            } else if s.browser.typing().is_none() {
+                // Tab moves the focus as n does.
+                key(s, store, n, g, b'n')
+            } else {
+                (false, false)
+            }
+        }
+        Message::Stop => {
+            let loading = match &s.load {
+                Some(l) => {
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"gweb: stopped ");
+                    push_all(&mut line, l.url.as_slice());
+                    push_all(&mut line, b"\n");
+                    say(line.as_slice());
+                    true
+                }
+                None => false,
+            };
+            if !loading {
+                if s.browser.typing().is_some() {
+                    return input(s, store, n, Input::Key(27));
+                }
+                return (false, false);
+            }
+            let dropped = s.cancel();
+            close(n, dropped);
+            (true, false)
+        }
+        Message::Frame(f) => {
+            let mut queue = mem::replace(&mut n.queue, Vec::new());
+            let _ = turn(&mut n.st, n.net, stack::Input::Frame(f), &mut queue);
+            n.queue = queue;
+            let pumped = pump(s, n);
+            (image_go(s, n) || pumped, false)
+        }
+        Message::Tick => {
+            if n.last.elapsed() < Duration::from_millis(TICK_MS * 3 / 4) {
+                return (false, false);
+            }
+            n.last = Instant::now();
+            let mut queue = mem::replace(&mut n.queue, Vec::new());
+            let _ = turn(&mut n.st, n.net, stack::Input::Timer, &mut queue);
+            n.queue = queue;
+            let mut changed = pump(s, n);
+            let loading = match &s.load {
+                Some(_) => true,
+                None => false,
+            };
+            if loading {
+                changed = page_turn(s, n, Event::Tick) || changed;
+                changed = pump(s, n) || changed;
+            } else {
+                let imaging = match &s.image {
+                    Some(_) => true,
+                    None => false,
+                };
+                if imaging {
+                    changed = image_turn(s, n, Event::Tick) || changed;
+                    changed = pump(s, n) || changed;
+                }
+            }
+            changed = image_go(s, n) || changed;
+            if n.saved_at.elapsed() >= Duration::from_millis(SAVE_MS) {
+                save_profile(s, n, b"timer");
+            }
+            let ms = n.epoch.elapsed().as_millis();
+            if s.script_tick(if ms > 1000000000000 { 1000000000000 } else { ms as usize }) {
+                changed = true;
+            }
+            script_log(s);
+            (changed, false)
+        }
+    }
+}
+
+/// Runs the browser until `q` or until the readers have gone. After each batch of messages the
+/// page is brought up to date (`refresh`: laid out again at most once) and, if anything changed,
+/// the frame is drawn.
+fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, g: &mut G, receiver: &Receiver<Message>) -> u8
+    always io { ⊤ }
+{
+    let mut frame = match Surface::new(W, H, 0) {
+        Some(f) => f,
+        None => return 1,
+    };
+    let mut view = match Surface::new(W, VIEW_H, 0xffffff) {
+        Some(f) => f,
+        None => return 1,
+    };
+    let mut shown = Vec::new();
+    let _ = refresh(s, g);
+    if !show(fb, s, g, &mut view, &mut frame, &mut shown) {
+        say(b"gweb: a write to /fb failed\n");
+        return 1;
+    }
+    say(frame_line(s, g).as_slice());
+    say(b"gweb: ready\n");
+    loop {
+        let first = match receiver.recv() {
+            Some(m) => m,
+            None => {
+                say(b"gweb: the readers stopped\n");
+                return 2;
+            }
+        };
+        let mut redraw = false;
+        let mut quit = false;
+        let mut next = Some(first);
+        loop {
+            let m = match next {
+                Some(m) => m,
+                None => break,
+            };
+            if !quit {
+                let (r, q) = handle(s, store, n, g, m);
+                redraw = redraw || r;
+                quit = quit || q;
+            }
+            if !quit {
+                let (r, q) = net_turn(s, store, n);
+                redraw = redraw || r;
+                quit = quit || q;
+            }
+            next = receiver.try_recv();
+        }
+        if quit {
+            save_profile(s, n, b"quit");
+            say(b"gweb: bye\n");
+            return 0;
+        }
+        if refresh(s, g) {
+            redraw = true;
+        }
+        if redraw {
+            if !show(fb, s, g, &mut view, &mut frame, &mut shown) {
+                say(b"gweb: a write to /fb failed\n");
+                return 1;
+            }
+            say(frame_line(s, g).as_slice());
+        }
+    }
+}
+
+// ---- The main loop
+
+// ---- Start
+
+/// Opens a device file of the nucleus, for reading and also for writing if `write`.
+fn open(path: &[u8], write: bool) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = if write {
+        linux::openat(AT_FDCWD, path, READ_WRITE, 0)
+    } else {
+        linux::openat(AT_FDCWD, path, READ_ONLY, 0)
+    };
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// The store on the disk (its log, from byte 0, read up to `DISK_LIMIT`), or an empty store if
+/// there is no disk; wave 36: also where the log ends (where a save appends), and whether the
+/// whole log was read (a save is made only then).
+fn read_store() -> (Store, u64, bool)
+    always io { ⊤ }
+{
+    let disk = match open(b"/disk\0", false) {
+        Some(d) => d,
+        None => {
+            say(b"gweb: no /disk; the store is empty\n");
+            return (Store::new(), 0, false);
+        }
+    };
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < DISK_LIMIT {
+        let answer = linux::pread64(disk, buffer.as_mut_slice(), bytes.len());
+        if answer <= 0 || answer as usize > buffer.len() {
+            break;
+        }
+        bytes.extend_from_slice(buffer.split_at(answer as usize).0);
+    }
+    let whole = bytes.len() < DISK_LIMIT;
+    let (store, end) = Store::recover_end(bytes.as_slice());
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: the store on /disk has ");
+    push_number(&mut line, store.len());
+    push_all(&mut line, b" objects\n");
+    say(line.as_slice());
+    (store, end as u64, whole)
+}
+
+/// The trust anchors: `roots`' built-in set, then each store object that starts with
+/// `ANCHOR_TAG` (the DER certificate after it). Each is kept only if x509 parses it, since a
+/// session with an anchor it can't parse fails.
+fn anchors(store: &Store) -> Vec<Vec<u8>>
+    always io { ⊤ }
+{
+    let mut out = Vec::new();
+    for a in roots::anchors() {
+        out.push(a);
+    }
+    let built_in = out.len();
+    let mut i = 0;
+    while i < store.len() {
+        match store.object(i) {
+            Some(o) => {
+                if o.len() > ANCHOR_TAG.len() && wire::bytes::starts(o, ANCHOR_TAG) {
+                    out.push(o.split_at(ANCHOR_TAG.len()).1.to_vec());
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    let mut kept = Vec::new();
+    for a in out {
+        match x509::parse_anchor(a.as_slice()) {
+            Some(_) => kept.push(a),
+            None => {}
+        }
+    }
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: ");
+    push_number(&mut line, kept.len());
+    push_all(&mut line, b" trust anchors (");
+    push_number(&mut line, built_in);
+    push_all(&mut line, b" built in)\n");
+    say(line.as_slice());
+    kept
+}
+
+/// Opens the devices, reads the store, and runs the browser.
+fn run() -> u8
+    always io { ⊤ }
+{
+    let fb = match open(b"/fb\0", true) {
+        Some(f) => f,
+        None => {
+            say(b"gweb: no /fb (this runs on the nucleus with -vga std)\n");
+            return 1;
+        }
+    };
+    let mut mac = [0u8; 6];
+    let mac_file = match open(b"/net.mac\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"gweb: no /net.mac (no network card)\n");
+            return 1;
+        }
+    };
+    match io::read(mac_file, &mut mac) {
+        Ok(6) => {}
+        _ => {
+            say(b"gweb: /net.mac is not 6 bytes\n");
+            return 1;
+        }
+    }
+    let net = match open(b"/net\0", true) {
+        Some(file) => file,
+        None => {
+            say(b"gweb: no /net\n");
+            return 1;
+        }
+    };
+    let kbd = match File::open("/kbd") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"gweb: no /kbd\n");
+            return 1;
+        }
+    };
+    let device = match File::open("/mouse") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"gweb: no /mouse\n");
+            return 1;
+        }
+    };
+    let frames = match File::open("/net") {
+        Ok(f) => f,
+        Err(_) => {
+            say(b"gweb: /net can't be opened for reading\n");
+            return 1;
+        }
+    };
+    let random = match open(b"/random\0", false) {
+        Some(file) => file,
+        None => {
+            say(b"gweb: no /random\n");
+            return 1;
+        }
+    };
+    let (store, log_end, whole) = read_store();
+    let (dir, file) = profile_file(&store);
+    let can_save = whole && dir.is_some();
+    let disk = if can_save { open(b"/disk\0", true) } else { None };
+    if !can_save {
+        say(b"gweb: the profile will not be saved (no disk, a log not read in full, or a root that is not a directory)\n");
+    }
+    let dir = match dir {
+        Some(d) => d,
+        None => Dir::new(),
+    };
+    let seed = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.subsec_nanos(),
+        Err(_) => 1,
+    };
+    let cfg = Config { me: Identity { mac, ip: [10, 0, 2, 15] }, gateway: GATEWAY, netmask: [255, 255, 255, 0] };
+    let params = Params {
+        resolver: RESOLVER,
+        dns_port: DNS_PORT,
+        cap: 1 << 20,
+        // 60 s of 200 ms ticks (a TLS handshake can take seconds under emulation); a DNS query is
+        // asked again after 1 s, 5 times in all.
+        deadline: 300,
+        retry: 5,
+        tries: 5,
+        seed: (seed % 65536) as u16,
+    };
+    let mut n = Net { st: Stack::new(cfg, seed), net, queue: Vec::new(), cfg, seed, last: Instant::now(), random, began: Instant::now(), pics: false, epoch: Instant::now(), title: Vec::new(),
+        disk, log_end, dir, saved_at: Instant::now(), can_save };
+    let browser = Browser::new(wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
+    let mut session = Session::new(browser, params);
+    session.anchors = anchors(&store);
+    load_profile(&mut session, file);
+    prepare(&mut session, &n);
+    let mut line = Vec::new();
+    push_all(&mut line, b"gweb: time ");
+    push_number(&mut line, session.now as usize);
+    push_all(&mut line, b"\n");
+    say(line.as_slice());
+    let (sender, receiver) = channel::<Message>(64);
+    start_readers(kbd, device, frames, sender);
+    say(b"gweb: 10.0.2.15 up\n");
+    let mut g = G {
+        fonts: load_fonts(&store), page: None, scroll: 0, ptr_x: 512, ptr_y: 384, fwd: Vec::new(), scrolls: Vec::new(),
+        at_url: wire::bytes::copy(b"about:home"), at_depth: 0, forward: false, keys: 0, clicks: 0, layouts: 0,
+    };
+    let status = serve(fb, &mut session, &store, &mut n, &mut g, &receiver);
+    let _rest = receiver.close();
+    status
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    run()
+}

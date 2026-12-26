@@ -149,6 +149,19 @@ build/web.elf: $(shell find system/browse system/jar system/nav system/profile s
 	timeout 1800 tools/rbuild build //browse/... //nav/...
 	timeout 300 tools/rbuild fetch //browse/web:web $@
 test: build/web.elf
+# Wave 52: the graphical browser (system/browse/gweb): the same session with the page drawn by
+# render. `make run INIT=build/gweb.elf SCREEN=gtk` by hand (fonts come from the store on the disk);
+# tests/gweb.py drives it over QMP and compares its screens with render_demo's (on Linux).
+build/gweb.elf: $(shell find system -name "*.rt" -o -name "*.antt" -o -name BUILD.bazel)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //browse/gweb:gweb
+	timeout 300 tools/rbuild fetch //browse/gweb:gweb $@
+test: build/gweb.elf
+build/render_demo: $(shell find system/render system/boxes system/css system/dom system/html system/font system/png system/jpeg system/gif system/gfx -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //render/demo:render_demo
+	timeout 300 tools/rbuild fetch //render/demo:render_demo $@
+test: build/render_demo
 # Wave 29: dom's demo on Linux, which tests/web.py and tests/desktop.py give refdom.js its tree with.
 build/domdemo: $(shell find system/dom system/script system/html system/doc system/float -type f)
 	mkdir -p build
