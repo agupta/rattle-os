@@ -719,6 +719,40 @@ those at `column_px` (1008 = 8 x 126) by definition (`sy_sheet b = sy_sheet_w co
   `window_columns(width)`), and convert again when the window is resized, so a narrow window
   gets the sheet's narrow-screen rules.
 
+**4. @import.** `sheet_imports(toks, ext)` / `page_sheet_imports(html, ext)` (new) list the
+addresses of the @import rules of the page's sheets (css's `imports`: those before the first
+rule, outside @media), in document order of the sheets (the `style` elements and the linked
+sheets with their texts `ext`), each with its source: `0` for a `style` element (resolve it
+against the page's address), `k + 1` for the k-th target of `sheet_links` (resolve it against
+that sheet's address). `to_document_i(toks, base, ext, imps, columns)` / `page_i(...)` (new)
+take their texts `imps` in that order (an empty text for one not fetched): each page sheet takes
+as many next texts as it has @import addresses, and those sheets come right before it in the
+cascade, before the importing sheet's own rules (`sy_lsheets_i`, `sy_iadd`). One level only:
+the imported sheets' own @import rules are neither listed nor followed. Nothing is fetched here.
+
+- **`document-i-nil` (proved):** `to_document_i c base ext [] toks ≡ to_document_c c base ext
+  toks` (from `lsheets-i-nil`, `xi-nil`: with no imported texts the assembly is the linked
+  sheets' one). Every clause of `to_document_x` is proved of `to_document_i` (`document-*-i`).
+  The code equals the spec (`imps_list`, `lsheets_i`, `add_imps`, `styled_xi`).
+- Tested: `imported_sheets` (src/tests.rt: sources and order of the addresses, imported sheets
+  before the importing sheet and after the sheets before it, fewer texts than addresses) and
+  `page_atrules_imports` (generated from the model: the at-rules page's address, the page with
+  0 to 2 texts).
+- **What nav should call later** (nav is not changed here): after the linked sheets' texts are
+  in (`sheet_texts`), call `html::page_sheet_imports(page_html, sheet_texts)`, resolve each
+  address against the page (source 0) or against `sheet_targets[k - 1]` resolved against the
+  page (source k), fetch them under the same rules as linked sheets (same-origin/secure checks),
+  and convert with `html::page_i(page_html, base, sheet_texts, import_texts, columns)`.
+
+**5. `text-decoration: overline` — not done.** css computes it (bit 2 of `lines`), but doc
+has no overline command, so html writes nothing for it and it is not shown. What it needs (doc,
+additive): a command pair `\{o}`/`\{O}` in doc's inline machine (`cmd_step`/`apply_cmd`,
+`specs/Inline.antt`), a paint bit (2^52, above line-through's 2^51) carried to the cells, the
+view drawing pixel row 0 of the cell in the text colour (as line-through draws row 8), doc's
+paint-range lemmas (`lemmas/Colour.antt`) restated for the wider paint, doc's demo model
+(`demo/check.py`) and browse's `demo/session.py` drawing it; then html's `sy_pv` adds 2^52 x
+bit 2 of `lines` and writes `\{o}`/`\{O}` like `\{u}`, and `model.py` likewise.
+
 **What dom should call later** (dom is not changed here): its `querySelector` calls
 `css::matches(sel, path)`, which sees no siblings. It should call `css::matches_k(sel, path, kin)`
 with, for each element of `path` (the element, then its ancestors), a `css::Kin { before, count

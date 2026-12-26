@@ -60,6 +60,21 @@ def main():
                   "    let none: Vec<Vec<u8>> = Vec::new();",
                   "    let d = page_c(%s, %s, none.as_slice(), %d);" % (lit(src), lit(BASE.encode()), cols),
                   "    assert!(doc::print(&d).as_slice() == %s);" % lit(want), "}", ""]
+    # (Wave 42) Its @import addresses, and the page with texts for them (and fewer texts).
+    want = model.imports_of(src)
+    lines += ["#[test]", "#[partial]", "fn page_atrules_imports() {",
+              "    let none: Vec<Vec<u8>> = Vec::new();",
+              "    let l = page_sheet_imports(%s, none.as_slice());" % lit(src),
+              "    assert!(l.len() == %d);" % len(want)]
+    lines += ["    assert!(l[%d].0 == %d && l[%d].1.as_slice() == %s);" % (i, k, i, lit(u)) for i, (k, u) in enumerate(want)]
+    texts = [b".s{color:#ff0000} .w{font-style:italic} @import \"no.css\";", b"p{text-decoration:line-through} .d{color:#00ffff}",
+             b"body{color:#123456}"][:len(want) + 1]
+    for n in range(len(texts) + 1):
+        lines.append("    let mut t: Vec<Vec<u8>> = Vec::new();")
+        lines += ["    t.push(%s.to_vec());" % lit(x) for x in texts[:n]]
+        lines.append("    assert!(doc::print(&page_i(%s, %s, none.as_slice(), t.as_slice(), 126)).as_slice() == %s);"
+                     % (lit(src), lit(BASE.encode()), lit(model.page(src, BASE, (), 126, texts[:n]))))
+    lines += ["}", ""]
     base = "http://a/b/c/d;p?q"
     for i, h in enumerate(HREFS):
         want = RFC.get(h) or model.link_target(base, h)
