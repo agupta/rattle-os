@@ -22,7 +22,10 @@ const show = (x) => (typeof x === 'object' && x !== null) || typeof x === 'symbo
 // The context drains its own microtask queue after each script (as a browser's microtask
 // checkpoint after a script); `queueMicrotask` is the context's.
 const ctx = vm.createContext({ console: { log: (...a) => out(a.map(show).join(' ')) } }, { microtaskMode: 'afterEvaluate' });
-vm.runInContext('globalThis.queueMicrotask = f => { Promise.resolve().then(f); };', ctx);
+// A microtask that throws is reported at once, as a browser reports an exception in a callback
+// (`Uncaught TEXT`), and the next job runs.
+ctx.__uncaught = (e) => out('Uncaught ' + text(e));
+vm.runInContext('globalThis.queueMicrotask = (r => f => { Promise.resolve().then(() => { try { f(); } catch (e) { r(e); } }); })(__uncaught); delete globalThis.__uncaught;', ctx);
 process.on('unhandledRejection', (r) => out('Uncaught (in promise) ' + text(r)));
 (async () => {
   for (const p of parts) {

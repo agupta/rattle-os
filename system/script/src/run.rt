@@ -329,13 +329,39 @@ pub fn run<H: Host>(limits: Limits, source: &[u8], host: H, names: &[&[u8]]) -> 
 }
 
 impl<H: Host> Engine<H> {
-    /// Runs the program's top level.
+    /// Runs the program's top level, then (after a normal end or an uncaught exception) the
+    /// microtask queue (`finish`).
     pub fn run_main(&mut self) -> Outcome
         ensures spent { specs.Spent self.old.st self.new.st }
     {
-        match run_program(&mut self.st, &self.program, self.depth) {
-            Done::DNormal(_) => self.run_jobs(),
-            other => outcome(&mut self.st, other),
+        let o = self.enter_main();
+        self.finish(o)
+    }
+
+    /// The program's top level only: no drain.
+    fn enter_main(&mut self) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        let r = run_program(&mut self.st, &self.program, self.depth);
+        outcome(&mut self.st, r)
+    }
+
+    /// (Wave 43) What every entry does after the script code it ran: after a normal end the
+    /// queue is drained and the drain's outcome is the entry's (as before); after an uncaught
+    /// exception the queue is drained too (a browser's microtask checkpoint after a script or
+    /// callback that threw) and the entry's outcome stays the exception (the drain's own outcome
+    /// is dropped: use `enter_script`/`enter_call` and `run_jobs` to see both); after a budget
+    /// ran out or a syntax error nothing more runs.
+    fn finish(&mut self, o: Outcome) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
+        match o {
+            Outcome::Finished => self.run_jobs(),
+            Outcome::Uncaught(t) => {
+                let _ = self.run_jobs();
+                Outcome::Uncaught(t)
+            }
+            other => other,
         }
     }
 
@@ -407,6 +433,13 @@ impl<H: Host> Engine<H> {
             None => return false,
         };
         if !global(&mut self.st, t, Value::VNative(N_TRACK)) {
+            return false;
+        }
+        let qc = match name_atom(&mut self.st, b"\xEE\x80\x80$qc") {
+            Some(a) => a,
+            None => return false,
+        };
+        if !global(&mut self.st, qc, Value::VNative(N_QCUT)) {
             return false;
         }
         let u = match name_atom(&mut self.st, b"\xEE\x80\x80$untrack") {
@@ -554,8 +587,18 @@ impl<H: Host> Engine<H> {
     pub fn call(&mut self, f: Value, args: Vec<Value>) -> (Outcome, Value)
         ensures spent { specs.Spent self.old.st self.new.st }
     {
+        let (o, v) = self.enter_call(f, args);
+        (self.finish(o), v)
+    }
+
+    /// (Wave 43) `call` without the drain: the call's own outcome (an uncaught exception is the
+    /// callback's, not a job's). The embedder then calls `run_jobs` (unless a budget ran out),
+    /// whose outcome is the jobs': a job that throws is reported as a job.
+    pub fn enter_call(&mut self, f: Value, args: Vec<Value>) -> (Outcome, Value)
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
         match invoke(&mut self.st, &self.program, f, args, self.depth) {
-            Done::DNormal(v) => (self.run_jobs(), v),
+            Done::DNormal(v) => (Outcome::Finished, v),
             other => (outcome(&mut self.st, other), Value::VUndef),
         }
     }
@@ -585,6 +628,16 @@ impl<H: Host> Engine<H> {
     pub fn run_more(&mut self, source: &[u8]) -> Outcome
         ensures spent { specs.Spent self.old.st self.new.st }
     {
+        let o = self.enter_script(source);
+        self.finish(o)
+    }
+
+    /// (Wave 43) `run_more` without the drain: the script's own outcome. The embedder then calls
+    /// `run_jobs` (unless a budget ran out or the source did not parse), whose outcome is the
+    /// jobs' (a job that throws is reported as a job), and `take_unhandled`.
+    pub fn enter_script(&mut self, source: &[u8]) -> Outcome
+        ensures spent { specs.Spent self.old.st self.new.st }
+    {
         let p2 = match parse(source) {
             Ok(p) => p,
             Err(e) => return Outcome::Syntax(e),
@@ -598,7 +651,7 @@ impl<H: Host> Engine<H> {
         if !self.append(p2) {
             return Outcome::OutOfHeap;
         }
-        self.run_main()
+        self.enter_main()
     }
 
     /// Binds a global variable to a value (the host's objects, for example `document`): false if
@@ -760,10 +813,26 @@ pub fn run_scripts(limits: Limits, source: &[u8]) -> Vec<u8> {
 
 /// One script of `run_scripts`: false if a budget ran out.
 fn script_part(e: &mut Engine<Console>, src: &[u8]) -> bool {
-    let o = e.run_more(src);
-    let go = report(e, &o);
+    let o = e.enter_script(src);
+    if !report(e, &o) {
+        return false;
+    }
+    match o {
+        Outcome::Syntax(_) => return true,
+        _ => {}
+    }
+    // The microtask checkpoint: a job that throws is reported and the next one runs.
+    for _ in 0..1048576usize {
+        let j = e.run_jobs();
+        if !report(e, &j) {
+            return false;
+        }
+        if e.pending_jobs() == 0 {
+            break;
+        }
+    }
     unhandled_lines(e);
-    go
+    true
 }
 
 /// A line `Uncaught (in promise) TEXT` for each rejection nobody handled (`take_unhandled`).

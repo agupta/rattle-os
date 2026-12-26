@@ -7,7 +7,8 @@
 // Bound by the engine before this runs: `@q` (= `queueMicrotask`, the native that adds a job to
 // the engine's microtask queue, `specs.queue_task`), `@track(p, reason)` and `@untrack(p)` (wave
 // 43: the list of rejections nobody handled, `specs.track`/`untrack`, read by
-// `Engine::take_rejections`).
+// `Engine::take_rejections`) and `@qc(f, cut, args…)` (wave 43: a job with a cut handler,
+// `specs.queue_cut`).
 //
 // Promises follow ECMAScript 2024, 27.2: the state `@s` (0 pending, 1 fulfilled, 2 rejected),
 // the value or reason `@v`, the reactions `@r` while pending. Each reaction and each adoption of a
@@ -43,23 +44,28 @@ function @resolve(p, v) {
   let then;
   try { then = v.then; } catch (e) { @reject(p, e); return; }
   if (typeof then !== "function") { @fulfill(p, v); return; }
-  @q(() => {
-    const rs = @resolvers(p);
-    try { then.call(v, rs[0], rs[1]); } catch (e) { rs[1](e); }
-  });
+  @qc(@adopt, @cutAdopt, p, v, then);
 }
+function @adopt(p, v, then) {
+  const rs = @resolvers(p);
+  try { then.call(v, rs[0], rs[1]); } catch (e) { rs[1](e); }
+}
+function @cutAdopt(p, v, then) { if (p.@s === 0) @reject(p, @cutError()); }
 
 // NewPromiseReactionJob: r is [onFulfilled, onRejected, resolve, reject] (the last two of the
-// promise `then` returned); s says how the promise settled, v with what.
-function @job(r, s, v) {
-  @q(() => {
-    const h = s === 1 ? r[0] : r[1];
-    if (typeof h !== "function") { if (s === 1) r[2](v); else r[3](v); return; }
-    let x;
-    try { x = h(v); } catch (e) { r[3](e); return; }
-    r[2](x);
-  });
+// promise `then` returned); s says how the promise settled, v with what. (Wave 43) The job is
+// queued with a cut handler (`@qc`): if a budget cuts its run short, `@cut` replaces it at the
+// head of the queue and rejects the reaction's promise instead (the job is not run again).
+function @job(r, s, v) { @qc(@react, @cutReact, r, s, v); }
+function @react(r, s, v) {
+  const h = s === 1 ? r[0] : r[1];
+  if (typeof h !== "function") { if (s === 1) r[2](v); else r[3](v); return; }
+  let x;
+  try { x = h(v); } catch (e) { r[3](e); return; }
+  r[2](x);
 }
+function @cutError() { return new RangeError("Promise job cut short by the engine's budget"); }
+function @cutReact(r, s, v) { r[3](@cutError()); }
 
 function @list(xs) { return Array.isArray(xs) ? xs : Array.from(xs); }
 
@@ -193,12 +199,27 @@ function @async(body) {
       try { s = @run(f); } catch (e) { rej(e); return; }
       if (s[0] === 0) {
         const next = s[2];
-        @P.resolve(s[1]).then(x => go(() => next(0, x)), e => go(() => next(1, e)));
+        @await(s[1], x => go(() => next(0, x)), e => go(() => next(1, e)), rej);
       } else res(s[1]);
     };
     go(body);
   });
 }
+
+// Await (ECMAScript 27.7.5.3): v as a promise, and a reaction on it with no promise of its own
+// (PerformPromiseThen without a capability, as `then` but without a derived promise); (wave 43)
+// a reaction cut short by a budget rejects the async function's promise (rej).
+function @await(v, f, g, rej) {
+  const p = @P.resolve(v);
+  const r = [f, g, @noop, rej];
+  if (p.@s === 0) p.@r.push(r);
+  else {
+    if (p.@s === 2 && p.@hd !== true) @untrack(p);
+    @job(r, p.@s, p.@v);
+  }
+  p.@hd = true;
+}
+function @noop() {}
 
 // `try b catch (e) h finally f` in a region; k goes on after it.
 function @try(b, h, f, k) { return @tb(b, h, f, k); }

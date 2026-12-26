@@ -99,14 +99,13 @@ global such as `document`.
 The queue of jobs is part of the state: `St::jobs` from `St::head` on, oldest first
 (`specs.queue`). `queueMicrotask(f)` (native `N_QUEUE`, spec `queue_task`) and the promise
 machinery add jobs (`heap::enqueue`, spec `enqueue`: charges `length args + 1` heap units). After
-every *normal* end of an entry into the engine (`run_main`, `call`, `run_more`, `settle`,
-`run_jobs`) the queue is drained by `eval::drain`, proved against `specs.drain` (`Agrees`): the
-oldest job is taken off (`head + 1`) and called with one step charged, until the queue is empty
-(then `jobs = []`, `head = 0`) or a job throws (the drain stops; that job is gone, later jobs
-stay) or a budget runs out. An entry that ends with an uncaught exception or a budget does not
-drain (node, too, reports the exception first). `pending_jobs()` is what is left; after
-`add_steps`, `run_jobs()` goes on with the next job (the job that was running when the budget
-ran out is not resumed: it left the queue when it started).
+every normal end of an entry into the engine (`run_main`, `call`, `run_more`, `settle`,
+`reject`, `run_jobs`), and since wave 43 after an uncaught exception too, the queue is drained by
+`eval::drain`, proved against `specs.drain` (`Agrees`): the oldest job is taken off (`head + 1`)
+and called with one step charged, until the queue is empty (then `jobs = []`, `head = 0`) or a
+job throws (the drain stops; that job is gone, later jobs stay) or a budget runs out. Since wave
+43 a job a budget cuts short is put back (`specs.job_after`, below). An entry that ends with a
+budget does not drain. `pending_jobs()` is what is left; after `add_steps`, `run_jobs()` goes on.
 
 `Promise` itself is JavaScript (`gen/prelude.js`, generated into `src/prelude.rt` by
 `gen/prelude.py`), run by the proved evaluator the first time a program names `Promise`,
@@ -130,6 +129,67 @@ to a script function through `call`). Timers stay on the host: a timer's callbac
 (which drains after it). A settle or call cut short by the step budget leaves jobs queued:
 `pending_jobs() > 0`; give steps and call `run_jobs()`. Settling a promise twice, or a value that
 is not such a promise, changes nothing (the drain still runs).
+
+### Several scripts, rejections, the drain (wave 43)
+
+Additions only: every wave 39 call keeps its signature, and `Outcome` and `Reply` are unchanged.
+
+- **A page's scripts share one global scope as GlobalDeclarationInstantiation says.** `St`
+  records the global names scripts declared: `lexs` (`let`/`const`/`class`), `vars` (`var`,
+  `function`). Before a script runs, `specs.program_decls` checks its top-level names: a
+  lexical name already declared by a script (either kind), or one of `undefined`/`NaN`/
+  `Infinity`, or twice in the script, and a `var`/`function` name a script declared lexically,
+  is a `SyntaxError` "Identifier 'x' has already been declared" and nothing of the script runs.
+  Otherwise the names are noted and the script runs. Built-ins (`setup`, the host's names, the
+  prelude: `Map`, `Promise`, …) are in neither list, so a page may redeclare them with any
+  kind (`let Map = …`, `function Promise() {}`); the prelude's own code keeps its classes under
+  hidden names. A `function` declaration of a name already bound replaces it (`specs.put_bind`
+  in `name_decl` and `hoist_one`): the last declaration wins, at top level and in functions.
+  `var` of a bound name keeps its value. The prelude runs with `run_program_as(…, false)`
+  (no checks, nothing noted). `run_scripts(limits, source)` runs a file of scripts separated
+  by `//@script` lines as a page's `<script>` elements (the demo does when it sees one).
+- **`take_rejections() -> Vec<Value>` / `take_unhandled() -> Vec<Vec<u8>>`.** `St.rejected` is
+  the list of promises rejected while they had no handler and not handled since (the prelude
+  calls the natives `@track(p, reason)` / `@untrack(p)`, `specs.track` / `untrack`, where
+  ECMAScript calls HostPromiseRejectionTracker "reject" / "handle"). `take_rejections` is HTML's
+  "notify about rejected promises": when the queue is empty it returns their reasons, oldest
+  first, and empties the list (`specs.unhandled`, `specs.after_take`, proved); while jobs wait
+  it returns nothing and keeps them (a waiting job may still attach a handler).
+  `take_unhandled` gives each reason's text (`name: message` for an error object), what a
+  browser prints as `Uncaught (in promise) TEXT`.
+- **`reject(p, v) -> Outcome`.** `settle` for any script value: rejects host promise `p` with
+  `v` itself (an error object made with `call`, a string, …), then drains.
+- **The drain after an uncaught exception, and jobs reported as jobs.** `run_more`, `run_main`
+  and `call` now drain after an uncaught exception too (a browser's microtask checkpoint after
+  a script or callback that threw); their outcome stays the exception (`finish`).
+  `enter_script(src) -> Outcome` and `enter_call(f, args) -> (Outcome, Value)` are the same
+  entries without the drain: the embedder then calls `run_jobs()`, whose `Outcome::Uncaught` is
+  a job's, and may call it again (a job that threw is gone; the next one runs).
+- **A job cut short by a budget is put back at the head of the queue** (`specs.job_after`,
+  `put_back`, `cut_job`; proved: the drain `Agrees` with `specs.drain`, and `heap::put_back`
+  and `heap::cut_job` are `≡` their specs). A job has a `cut` handler (`St.jobs`' `Job.cut`):
+  the prelude's reaction jobs (`then`, `await`) and thenable adoptions carry one, which replaces
+  the job in its slot and, when run, rejects the reaction's promise (an async function's
+  promise) with `RangeError: Promise job cut short by the engine's budget`; the reaction is
+  not run again. A `queueMicrotask` job has none: it goes back itself and runs again from its
+  start when steps are given.
+
+**What dom should call.** Per `<script>`: `enter_script(text)`, report its outcome as the
+script's; then (unless a budget ran out or it was `Syntax`) `run_jobs()` in a loop while it
+returns `Uncaught` (report each as a job's error) and `pending_jobs() > 0`; then
+`take_unhandled()` and report each as `Uncaught (in promise) TEXT`. Per timer or event
+callback: `enter_call(f, args)` then the same. For a fetch failure that carries a value:
+`reject(p, v)`. Calling only the wave 39 entries still works: they now drain after a throw
+too, and the rejections stay listed until taken.
+
+What dom's tests see differently: `page_jobs_resume` keeps its log `9` (the cut job is a
+reaction: its promise is rejected, the reaction not rerun) and `pending_jobs` counts the cut
+handler in place of the cut job. A `<script>` that throws now has its jobs run at once (before:
+at the next entry's drain). A page declaring `let`/`const`/`class` of a name that an earlier
+script, or dom's own prelude (`fetch`, `Headers`, `Response`, `XMLHttpRequest`, `__response`,
+`__fail`, `__net_done`, `__headers_text`, `__pending`, which dom runs with `run_more`, so they
+count as a script's `var`/`function` names), declared now gets a SyntaxError for that script:
+none of dom's 22 pages or tests does (checked by `tools/rbuild test //dom:all //nav:all`).
 
 ### Async functions and generators (wave 39)
 
@@ -638,10 +698,22 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   `10 ** -5` as 0.000009999999999999999, this engine 0.00001; node's `Math.hypot` differs from
   the correctly rounded value on 14% of the tested pairs), so results may differ from node's in
   the last place. `a **= b` evaluates the target's parts twice (as `<<=` already did).
-- Promises and async (wave 39): unhandled rejections are not reported; a promise's hidden state
+- Several scripts (wave 43): a `function` declaration of `undefined`/`NaN`/`Infinity` at top
+  level is not refused (ES: a TypeError, CanDeclareGlobalFunction); names bound by the host
+  (`set_global`, e.g. `document`) or the setup may be redeclared lexically (ES: a
+  non-configurable global property refuses a lexical declaration only if it is a restricted
+  global property: the same for `document`, which is an accessor of the window); a `let` that
+  repeats a name in a function's scope is not a SyntaxError there (only at a script's top
+  level); a `function` declared after another of the same name in a block wins in the whole
+  scope (as at top level).
+- Unhandled rejections (wave 43) are taken only when the queue is empty, so after a budget cut
+  they wait for a later drain; a promise handled after it was reported is not reported as
+  handled (HTML's `rejectionhandled` event does not exist here).
+- A job cut short by a budget (wave 43) is not an ECMAScript notion: a reaction's promise is
+  rejected with a RangeError and a `queueMicrotask` callback runs again from its start.
+- Promises and async (wave 39): a promise's hidden state
   is own properties with hidden names (U+E000 `$…`), so `Object.keys`, `for … in` and
-  `JSON.stringify` of a promise or generator object show them; the queue is drained only after
-  an entry ends normally. In an async function or generator: the `let` of a `for (let …)` head
+  `JSON.stringify` of a promise or generator object show them. In an async function or generator: the `let` of a `for (let …)` head
   whose body awaits is one binding for the whole loop (not one per iteration); a function
   declared after an `await` in the same block is hoisted only within its region (it cannot be
   called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
