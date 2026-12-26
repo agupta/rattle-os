@@ -1,0 +1,361 @@
+-- The WOFF 1.0 and WOFF 2.0 containers, and the sfnt they decode to.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.specs.Inflate use run
+from Rattle.woff.types use Ent
+from Rattle.woff.specs.Num use u8at, u16at, u32at, be16, be32, slice, pad4, base128
+from Rattle.woff.specs.Glyf use glyf_rec
+pub from Rattle.font.specs use csum, dir_ok
+from Rattle.flate.specs use zlib
+from Rattle.brotli.specs use decode as bdecode
+
+-- Tags as big-endian uint32.
+abbrev pub GLYF : ℕ
+GLYF = 1735162214
+abbrev pub LOCA : ℕ
+LOCA = 1819239265
+abbrev pub HMTX : ℕ
+HMTX = 1752003704
+abbrev pub HEAD : ℕ
+HEAD = 1751474532
+abbrev pub HHEA : ℕ
+HHEA = 1751672161
+abbrev pub MAXP : ℕ
+MAXP = 1835104368
+
+-- ---- The sfnt
+
+-- floor(log2 n) for n from 1 to 65535: the largest k ≤ 16 with 2^k ≤ n (0 for n = 0).
+abbrev pub flog : ℕ → ℕ → ℕ
+flog n zero = 0
+flog n (suc k) = cond (leb (2 ^ suc k) n) (suc k) (flog n k)
+
+-- The offset table: sfntVersion (the flavor), numTables, searchRange, entrySelector, rangeShift.
+abbrev pub offsets : ℕ → ℕ → List ℕ
+offsets flavor n = be32 flavor ++ be16 n ++ be16 (16 * 2 ^ flog n 16) ++ be16 (flog n 16) ++ be16 (16 * n - 16 * 2 ^ flog n 16)
+
+-- A table's checksum (OpenType: the sum of its uint32 words, zero padded, modulo 2^32; for head
+-- with checkSumAdjustment as 0), font's `csum` of the table on its own.
+abbrev pub tsum : ℕ → List ℕ → ℕ
+tsum tag d = csum d 0 (length d) (eqb tag HEAD)
+
+-- Laying out the tables in their order: each record (tag, checksum, offset, length) and the
+-- tables one after the other from `base`, each padded to 4 bytes (a table of 2^32 bytes or more
+-- cannot have a record: an error). State: tables done, records, table bytes.
+abbrev pub lay_step : List ℕ → List (List ℕ) → List ℕ → ℕ → ℕ × List ℕ × List ℕ → Option (Bool × (ℕ × List ℕ × List ℕ))
+lay_step tags ds ord base s =
+    cond (leb (length ord) s.0) (Some (true, s))
+        (cond (ltb (length (get_or ds (get_or ord s.0 0) [])) 4294967296) (Some (false, (s.0 + 1,
+            s.1 ++ be32 (get_or tags (get_or ord s.0 0) 0)
+                ++ be32 (tsum (get_or tags (get_or ord s.0 0) 0) (get_or ds (get_or ord s.0 0) []))
+                ++ be32 (base + length s.2) ++ be32 (length (get_or ds (get_or ord s.0 0) [])),
+            s.2 ++ pad4 (get_or ds (get_or ord s.0 0) [])))) None)
+
+-- The sfnt's tables go in ascending tag order (OpenType: "sorted in ascending order by tag"),
+-- whatever the order of the WOFF directory (WOFF 2.0 puts loca right after glyf). The order is
+-- found by selection: the index of the least tag at or above `prev` (the first if several; tag
+-- 2^32 when there is none), scanning the tags; state: index, best index, best tag.
+abbrev pub lst_step : List ℕ → ℕ → ℕ × ℕ × ℕ → Option (Bool × (ℕ × ℕ × ℕ))
+lst_step tags prev s =
+    cond (leb (length tags) s.0) (Some (true, s))
+        (cond (leb prev (get_or tags s.0 0) && ltb (get_or tags s.0 0) s.2)
+            (Some (false, (s.0 + 1, s.0, get_or tags s.0 0)))
+            (Some (false, (s.0 + 1, s.1, s.2))))
+
+-- The order: each step takes the least tag above the last one taken; every table must be taken,
+-- so two tables with one tag are an error. State: tables taken, the least next tag, the order.
+abbrev pub srt_step : List ℕ → ℕ × ℕ × List ℕ → Option (Bool × (ℕ × ℕ × List ℕ))
+srt_step tags s =
+    cond (leb (length tags) s.0) (Some (true, s))
+        (elim (run (lst_step tags s.1) (length tags + 1) (0, 0, 4294967296)) [
+          | None ↦ None
+          | Some b ↦ cond (ltb b.2 4294967296) (Some (false, (s.0 + 1, b.2 + 1, s.2 ++ [ b.1 ]))) None
+        ])
+
+-- The tables in ascending tag order and 4-byte aligned, by the records. State: records done,
+-- the least next tag.
+abbrev pub ord_step : List ℕ → ℕ → ℕ × ℕ → Option (Bool × (ℕ × ℕ))
+ord_step b n s =
+    cond (leb n s.0) (Some (true, s))
+        (cond (leb s.1 (u32at b (12 + 16 * s.0)) && eqb (u32at b (12 + 16 * s.0 + 8) % 4) 0)
+            (Some (false, (s.0 + 1, u32at b (12 + 16 * s.0) + 1)))
+            None)
+
+abbrev pub order_ok : List ℕ → Bool
+order_ok b =
+    elim (run (ord_step b (u16at b 4)) (u16at b 4 + 1) (0, 0)) [
+      | None ↦ false
+      | Some s ↦ true
+    ]
+
+-- The sfnt of the tables (in ascending tag order), if it is at most `lim` bytes and its
+-- directory is well formed: font's `dir_ok` (TrueType flavor, every table inside the file with
+-- its checksum right) and `order_ok` (tags ascending, offsets 4-byte aligned). The layout gives
+-- both whenever the tables fit in 2^32 bytes; checking them makes the theorem plain.
+abbrev pub finish : ℕ → ℕ → List ℕ → List (List ℕ) → Option (List ℕ)
+finish lim flavor tags ds =
+    elim (run (srt_step tags) (length tags + 1) (0, 0, [])) [
+      | None ↦ None
+      | Some o ↦
+    elim (run (lay_step tags ds o.2 (12 + 16 * length tags)) (length o.2 + 1) (0, [], [])) [
+      | None ↦ None
+      | Some l ↦
+        cond (leb (length (offsets flavor (length tags) ++ l.1 ++ l.2)) lim
+              && dir_ok (offsets flavor (length tags) ++ l.1 ++ l.2) && order_ok (offsets flavor (length tags) ++ l.1 ++ l.2))
+            (Some (offsets flavor (length tags) ++ l.1 ++ l.2))
+            None
+    ]
+    ]
+
+-- ---- WOFF 1.0
+
+-- WOFF 1.0 "Table directory entry" k of n (20 bytes from 44 + 20 k): tag, offset, compLength,
+-- origLength, origChecksum. A table lies inside the file, compLength ≤ origLength, origLength ≤ lim; compLength = origLength means stored
+-- as is, else zlib-compressed data of exactly origLength bytes. (origChecksum is not checked;
+-- the checksums are computed again.) State: entries done, tags, tables.
+abbrev pub w1_data : ℕ → List ℕ → ℕ → ℕ → ℕ → Option (List ℕ)
+w1_data lim t off cl ol =
+    cond (eqb cl ol) (Some (slice t off cl))
+        (elim (zlib ol (slice t off cl)) [
+          | None ↦ None
+          | Some d ↦ cond (eqb (length d) ol) (Some d) None
+        ])
+
+abbrev pub w1_step : ℕ → List ℕ → ℕ → ℕ × List ℕ × List (List ℕ) → Option (Bool × (ℕ × List ℕ × List (List ℕ)))
+w1_step lim t n s =
+    cond (leb n s.0) (Some (true, s))
+        (cond (leb (u32at t (48 + 20 * s.0) + u32at t (52 + 20 * s.0)) (length t)
+               && leb (u32at t (52 + 20 * s.0)) (u32at t (56 + 20 * s.0)) && leb (u32at t (56 + 20 * s.0)) lim)
+            (elim (w1_data lim t (u32at t (48 + 20 * s.0)) (u32at t (52 + 20 * s.0)) (u32at t (56 + 20 * s.0))) [
+              | None ↦ None
+              | Some d ↦ Some (false, (s.0 + 1, s.1 ++ [ u32at t (44 + 20 * s.0) ], s.2 ++ [ d ]))
+            ])
+            None)
+
+-- WOFF 1.0 header (44 bytes): signature 'wOFF', flavor, length (the file's), numTables (at least
+-- 1, and at most 4096 here, which bounds the sort), reserved (0), ...; the table directory after
+-- it.
+abbrev pub woff1 : ℕ → List ℕ → Option (List ℕ)
+woff1 lim t =
+    cond (leb 44 (length t) && eqb (u32at t 8) (length t) && ltb 0 (u16at t 12) && leb (u16at t 12) 4096 && eqb (u16at t 14) 0
+          && leb (44 + 20 * u16at t 12) (length t))
+        (elim (run (w1_step lim t (u16at t 12)) (u16at t 12 + 1) (0, [], [])) [
+          | None ↦ None
+          | Some d ↦ finish lim (u32at t 4) d.1 d.2
+        ])
+        None
+
+-- ---- WOFF 2.0
+
+-- 4.1, the 63 known table tags of the table directory, by their flag index.
+abbrev pub known : List ℕ
+known = [
+    1668112752, 1751474532, 1751672161, 1752003704, 1835104368, 1851878757, 1330851634,
+    1886352244, 1668707360, 1718642541, 1735162214, 1819239265, 1886545264, 1128678944,
+    1448038983, 1161970772, 1161972803, 1734439792, 1751412088, 1801810542, 1280594760,
+    1346587732, 1447316824, 1986553185, 1986884728, 1111577413, 1195656518, 1196445523,
+    1196643650, 1161974595, 1246975046, 1296127048, 1128416340, 1128418371, 1129270354,
+    1129333068, 1398163232, 1935829368, 1633906292, 1635148146, 1650745716, 1651273571,
+    1651731566, 1668702578, 1717859171, 1717920116, 1718449272, 1719034226, 1735811442,
+    1752396921, 1786082164, 1818452338, 1836020340, 1836020344, 1869636196, 1886547824,
+    1953653099, 1516335206, 1399417958, 1198285172, 1198288739, 1181049204, 1399417964
+  ]
+
+-- 4.1, a table directory entry's tag: flags bits 0 - 5 are a known tag's index, or 63 for an
+-- arbitrary tag (uint32) after the flags.
+abbrev pub w2_tag : List ℕ → ℕ → Option (ℕ × ℕ)
+w2_tag t p =
+    cond (leb (length t) p) None
+        (cond (eqb (u8at t p % 64) 63) (cond (leb (p + 5) (length t)) (Some (u32at t (p + 1), p + 5)) None)
+            (Some (get_or known (u8at t p % 64) 0, p + 1)))
+
+-- 4.1 and 5: whether the table is transformed, by its tag and the transformation version (flags
+-- bits 6 - 7). glyf and loca: version 0 is the transform, 3 none; other tables: 0 is none, and of
+-- the others only hmtx version 1 (5.4) is defined: anything else is refused.
+abbrev pub w2_tr : ℕ → ℕ → Option Bool
+w2_tr tag v =
+    cond (eqb tag GLYF || eqb tag LOCA) (cond (eqb v 0) (Some true) (cond (eqb v 3) (Some false) None))
+        (cond (eqb v 0) (Some false) (cond (eqb tag HMTX && eqb v 1) (Some true) None))
+
+-- 4.1, one table directory entry: flags, the tag, origLength (UIntBase128), and transformLength
+-- (UIntBase128) for a transformed table (the length of its data in the stream; otherwise
+-- origLength). State: position, the entries, the total length of their data in the
+-- decompressed stream.
+abbrev pub w2_ent : List ℕ → ℕ → ℕ → Bool → Option (Ent × ℕ)
+w2_ent t p tag tr =
+    elim (base128 t (length t) p) [
+      | None ↦ None
+      | Some o ↦
+        cond tr
+            (elim (base128 t (length t) o.1) [
+              | None ↦ None
+              | Some l ↦ Some (record { tag = tag; tr = true; ol = o.0; tl = l.0 }, l.1)
+            ])
+            (Some (record { tag = tag; tr = false; ol = o.0; tl = o.0 }, o.1))
+    ]
+
+abbrev pub w2_step : List ℕ → ℕ → ℕ × List Ent × ℕ → Option (Bool × (ℕ × List Ent × ℕ))
+w2_step t n s =
+    cond (leb n (length s.1)) (Some (true, s))
+        (elim (w2_tag t s.0) [
+          | None ↦ None
+          | Some g ↦
+            elim (w2_tr g.0 (u8at t s.0 / 64)) [
+              | None ↦ None
+              | Some tr ↦
+                elim (w2_ent t g.1 g.0 tr) [
+                  | None ↦ None
+                  | Some e ↦ Some (false, (e.1, s.1 ++ [ e.0 ], s.2 + e.0.tl))
+                ]
+            ]
+        ])
+
+abbrev pub tags : List Ent → List ℕ
+tags [] = []
+tags (e ∷ r) = e.tag ∷ tags r
+
+-- An entry's fields, by its index (false and 0 past the end).
+abbrev pub e_tr : Option Ent → Bool
+e_tr None = false
+e_tr (Some e) = e.tr
+
+abbrev pub e_tl : Option Ent → ℕ
+e_tl None = 0
+e_tl (Some e) = e.tl
+
+-- 4.3, the tables' data, one after the other in the decompressed stream (which holds exactly
+-- their total). State: tables done, offset, tables.
+abbrev pub sp_step : List Ent → List ℕ → ℕ × ℕ × List (List ℕ) → Option (Bool × (ℕ × ℕ × List (List ℕ)))
+sp_step es d s =
+    cond (leb (length es) s.0) (Some (true, s))
+        (cond (leb (s.1 + e_tl (get_elem? es s.0)) (length d))
+            (Some (false, (s.0 + 1, s.1 + e_tl (get_elem? es s.0), s.2 ++ [ slice d s.1 (e_tl (get_elem? es s.0)) ])))
+            None)
+
+-- The index of the entry with this tag (the number of entries if there is none).
+abbrev pub index : List Ent → ℕ → ℕ
+index [] tag = 0
+index (e ∷ r) tag = cond (eqb e.tag tag) 0 (1 + index r tag)
+
+
+-- 5.4, a transformed hmtx table: flags (bit 0: no lsb array for the long metrics, bit 1: none for
+-- the rest; no other bit, and one of the two), advanceWidth for each of the nhm long metrics,
+-- then the lsb arrays that are there; a missing lsb is the glyph's xMin. The table must have
+-- exactly that length. Written out as hmtx: (advanceWidth, lsb) for each long metric, then the
+-- other lsb. State: glyphs done, the table so far.
+abbrev pub hm_len : ℕ → ℕ → ℕ → ℕ
+hm_len f nhm ng = 1 + 2 * nhm + cond (eqb (f % 2) 1) 0 (2 * nhm) + cond (eqb (f / 2) 1) 0 (2 * (ng - nhm))
+
+abbrev pub hm_step : List ℕ → ℕ → ℕ → List ℕ → ℕ × List ℕ → Option (Bool × (ℕ × List ℕ))
+hm_step t nhm ng xm s =
+    cond (leb ng s.0) (Some (true, s))
+        (cond (ltb s.0 nhm)
+            (Some (false, (s.0 + 1, s.1 ++ be16 (u16at t (1 + 2 * s.0))
+                ++ be16 (cond (eqb (u8at t 0 % 2) 1) (get_or xm s.0 0) (u16at t (1 + 2 * nhm + 2 * s.0))))))
+            (Some (false, (s.0 + 1, s.1 ++ be16 (cond (eqb (u8at t 0 / 2) 1) (get_or xm s.0 0)
+                (u16at t (1 + 2 * nhm + cond (eqb (u8at t 0 % 2) 1) 0 (2 * nhm) + 2 * (s.0 - nhm))))))))
+
+abbrev pub hmtx_rec : List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+hmtx_rec t nhm ng xm =
+    cond (ltb 0 (length t) && ltb (u8at t 0) 4 && ltb 0 (u8at t 0) && ltb 0 nhm && leb nhm ng
+          && eqb (length t) (hm_len (u8at t 0) nhm ng))
+        (elim (run (hm_step t nhm ng xm) (ng + 1) (0, [])) [
+          | None ↦ None
+          | Some s ↦ Some s.1
+        ])
+        None
+
+-- 5.4: hmtx, when it is transformed, from the glyphs' xMin; needs hhea (numberOfHMetrics at 34)
+-- and maxp (numGlyphs at 4, the glyph count of glyf).
+abbrev pub w2_hmtx : List Ent → List (List ℕ) → List ℕ → Option (List (List ℕ))
+w2_hmtx es ds xm =
+    cond (ltb (index es HMTX) (length es) && e_tr (get_elem? es (index es HMTX)))
+        (cond (ltb (index es HHEA) (length es) && ltb (index es MAXP) (length es)
+               && leb 36 (length (get_or ds (index es HHEA) [])) && leb 6 (length (get_or ds (index es MAXP) []))
+               && eqb (length xm) (u16at (get_or ds (index es MAXP) []) 4))
+            (elim (hmtx_rec (get_or ds (index es HMTX) []) (u16at (get_or ds (index es HHEA) []) 34)
+                    (u16at (get_or ds (index es MAXP) []) 4) xm) [
+              | None ↦ None
+              | Some h ↦ Some (set ds (index es HMTX) h)
+            ])
+            None)
+        (Some ds)
+
+-- 5.1 - 5.3: glyf and loca are both transformed (loca then has no data) or neither; with the
+-- transform, head's indexToLocFormat (uint16 at 50) must be glyf's indexFormat. Gives the tables
+-- with glyf and loca rebuilt, and the glyphs' xMin.
+abbrev pub same : Bool → Bool → Bool
+same a c = (a && c) || (not a && not c)
+
+abbrev pub w2_glyf : ℕ → List Ent → List (List ℕ) → Option (List (List ℕ) × List ℕ)
+w2_glyf lim es ds =
+    cond (leb (length es) (index es GLYF) && leb (length es) (index es LOCA)) (Some (ds, []))
+        (cond (ltb (index es GLYF) (length es) && ltb (index es LOCA) (length es)
+               && same (e_tr (get_elem? es (index es GLYF))) (e_tr (get_elem? es (index es LOCA))))
+            (cond (e_tr (get_elem? es (index es GLYF)))
+                (cond (eqb (e_tl (get_elem? es (index es LOCA))) 0 && ltb (index es HEAD) (length es)
+                       && ltb (length (get_or ds (index es GLYF) [])) 4294967296)
+                    (elim (glyf_rec lim (get_or ds (index es GLYF) [])) [
+                      | None ↦ None
+                      | Some g ↦
+                        cond (leb 54 (length (get_or ds (index es HEAD) []))
+                              && eqb (u16at (get_or ds (index es HEAD) []) 50) g.3)
+                            (Some (set (set ds (index es GLYF) g.0) (index es LOCA) g.1, g.2))
+                            None
+                    ])
+                    None)
+                (Some (ds, [])))
+            None)
+
+-- WOFF 2.0 header (48 bytes): signature 'wOF2', flavor (a collection, 'ttcf', is refused),
+-- length (the file's), numTables (1 to 4096), reserved (0), totalSfntSize, totalCompressedSize
+-- (at 20), ...; the table directory after it, then the Brotli stream of totalCompressedSize
+-- bytes holding the tables' data, exactly their total length (at most `lim`).
+abbrev pub woff2 : ℕ → List ℕ → Option (List ℕ)
+woff2 lim t =
+    cond (leb 48 (length t) && not (eqb (u32at t 4) 1953784678) && eqb (u32at t 8) (length t) && ltb 0 (u16at t 12)
+          && leb (u16at t 12) 4096 && eqb (u16at t 14) 0)
+        (elim (run (w2_step t (u16at t 12)) (u16at t 12 + 1) (48, [], 0)) [
+          | None ↦ None
+          | Some d ↦
+            cond (leb (d.0 + u32at t 20) (length t) && leb d.2 lim)
+                (elim (bdecode d.2 (slice t d.0 (u32at t 20))) [
+                  | None ↦ None
+                  | Some dd ↦
+                    cond (eqb (length dd) d.2)
+                        (elim (run (sp_step d.1 dd) (length d.1 + 1) (0, 0, [])) [
+                          | None ↦ None
+                          | Some sp ↦
+                            elim (w2_glyf lim d.1 sp.2) [
+                              | None ↦ None
+                              | Some g ↦
+                                elim (w2_hmtx d.1 g.0 g.1) [
+                                  | None ↦ None
+                                  | Some ds ↦ finish lim (u32at t 4) (tags d.1) ds
+                                ]
+                            ]
+                        ])
+                        None
+                ])
+                None
+        ])
+        None
+
+-- A WOFF 1.0 ('wOFF') or WOFF 2.0 ('wOF2') file to the sfnt font it holds (under 2^32 bytes).
+abbrev pub decode : ℕ → List ℕ → Option (List ℕ)
+decode lim t =
+    cond (leb 4 (length t) && ltb (length t) 4294967296)
+        (cond (eqb (u32at t 0) 2001684038) (woff1 lim t) (cond (eqb (u32at t 0) 2001684018) (woff2 lim t) None))
+        None

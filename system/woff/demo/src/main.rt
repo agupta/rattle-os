@@ -1,0 +1,115 @@
+#![targets("x86_64-linux")]
+
+//! `woff_demo`: decodes the WOFF 1.0 or WOFF 2.0 file on standard input (at most 16 MiB) and
+//! writes the sfnt font to standard output (at most 64 MiB). Exit status 0: decoded; 1: not a
+//! valid file (`invalid` on standard error); 2: an I/O error or too much input.
+//!
+//! `woff_demo glyphs`: reads a font on standard input (WOFF, WOFF2 or sfnt), parses it with
+//! `font::parse` and writes, as big-endian uint32, the glyph count and font's metrics at 64 px,
+//! then for each glyph its advance at 64 px, its outline's point count and every point (x, y,
+//! on the curve, end of contour). `gen/check_demo.py` compares the dump of a converted font with
+//! that of the original TrueType file.
+
+use std::io;
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+const ERROR: u32 = 2;
+const MAX_INPUT: usize = 16 << 20;
+const MAX_OUTPUT: usize = 64 << 20;
+const PX: u32 = 64;
+
+fn write(fd: u32, text: &[u8]) -> bool
+    always io { ⊤ }
+{
+    match io::write_all(fd, text) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+fn put32(out: &mut Vec<u8>, v: u64) {
+    out.push((v >> 24 & 255) as u8);
+    out.push((v >> 16 & 255) as u8);
+    out.push((v >> 8 & 255) as u8);
+    out.push((v & 255) as u8);
+}
+
+/// The glyph dump of a parsed font.
+fn glyphs(face: &font::Face) -> Vec<u8> {
+    let mut out = Vec::new();
+    put32(&mut out, face.ng);
+    let m = font::metrics(face, PX);
+    put32(&mut out, m.ascent);
+    put32(&mut out, m.descent);
+    put32(&mut out, m.line_gap);
+    let mut g: u64 = 0;
+    while g < face.ng {
+        put32(&mut out, font::advance64(face, g, PX));
+        let pts = font::outline(face, g);
+        put32(&mut out, pts.len() as u64);
+        for p in pts.iter() {
+            put32(&mut out, p.x);
+            put32(&mut out, p.y);
+            // on the curve or not: the other flag bits are the encoding (short or repeated
+            // coordinates), which a WOFF 2.0 round trip does not keep
+            put32(&mut out, p.f % 2);
+            put32(&mut out, if p.end { 1 } else { 0 });
+        }
+        g += 1;
+    }
+    out
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let dump = match arguments.next_bytes() {
+        Some(m) => m == b"glyphs",
+        None => false,
+    };
+    let mut input = Vec::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = match io::read(INPUT, &mut buffer) {
+            Ok(count) => count,
+            Err(_) => return 2,
+        };
+        if count == 0 {
+            break;
+        }
+        if count > 65536 || input.len() > MAX_INPUT {
+            write(ERROR, b"input too long\n");
+            return 2;
+        }
+        input.extend_from_slice(buffer.split_at(count).0);
+    }
+    let decoded = woff::decode(input.as_slice(), MAX_OUTPUT);
+    if !dump {
+        return match decoded {
+            Some(out) => {
+                if write(OUTPUT, out.as_slice()) { 0 } else { 2 }
+            }
+            None => {
+                write(ERROR, b"invalid\n");
+                1
+            }
+        };
+    }
+    let sfnt = match decoded {
+        Some(out) => out,
+        None => input,
+    };
+    match font::parse(sfnt) {
+        Some(face) => {
+            let out = glyphs(&face);
+            if write(OUTPUT, out.as_slice()) { 0 } else { 2 }
+        }
+        None => {
+            write(ERROR, b"font refused\n");
+            1
+        }
+    }
+}
