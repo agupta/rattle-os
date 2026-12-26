@@ -329,6 +329,39 @@ The painter (`display_list`) now paints every layer up to the highest of boxes *
 pieces (depth exactly one more: an inline-block's nested lines are skipped), and never paints
 kind 7.
 
+## Wave 59 (boxproof): what changed
+
+`src/compose.rt` was rewritten so that every function equals a spec function
+(`specs/Compose.antt`, about 1300 lines): **`layout_full ≡ specs.layout_full fm items vw vh root`**
+for every page, not only plain ones. The driver is the same composition as in wave 56, written
+so that each piece is a total function of its inputs:
+
+- the run is `rfold dstep` over the item indices (`rfold f s k n` = `f` applied at `k, k + 1,
+  …, k + n - 1`; lemma `rfold-step` in the default tactic); the driver state `DS` holds the
+  machine state, the waiting layouts (`Sub`), the absolutely positioned boxes (`Abs`), the
+  relatively positioned ones (`Rel`), the open ancestors (`Anc`), the next placeholder id and the
+  first item not yet skipped;
+- the recursion is `drive fm (suc f) items = cond (mode = 1) (table fm (drive fm f items) …)
+  (dflow fm (drive fm f items) …)`: every nested run (an inline-block, a table and its cells and
+  captions, a positioned box) is `drive` with one less fuel, passed to the step specs as a
+  function `R` (`Run`); fuel 0 is the machine alone (`flow_only`);
+- signed offsets (`left`, `top`, negative ones) are carried biased (`BIAS + v`, `bpos`, `bneg`,
+  `badd`, `bsub`, `addb`, all saturating), so the specs need no integers (only `zlayer` reads the
+  `i32` z-index);
+- **tokens**: an inline-block's placeholder on its line is now a word piece (kind 2, its image id,
+  `off` and `len` its nested text) and the nested run's text goes into the outer text there; a
+  table gets a 0 × 0 word frag (`push_token`, at the place its block frag will have) carrying the
+  table's text. `splice` replaces each token by its nested frags (text offsets moved by the
+  token's `off`); an inline-block's token then becomes the kind 7 frame as before. So the text
+  of a page is read in order, and the words keep tiling it (the base of item 2).
+
+Behaviour: pixel-identical to wave 56 on the model's random pages (300 plain and 600 wave-56
+seeds compared old model against new model, frags and pixels) except for one fix: an absolutely
+positioned box's placeholder is found by its id **and its item** (`static_of`): placeholder ids
+are numbered per run, so a nested inline-block could carry the same id and the static position
+was taken from it (seed 1000089: a fixed box 88 px too high). Other changes nobody sees: a table
+uses a placeholder id; frags' `off`/`len` of kind 7 frames and the order of `text` differ.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -370,12 +403,17 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   context, from `band-ok`, `clear-room`, `clear-none`, `clear-below`), `floats-fok` (recording a
   float that passes `fok` keeps `FloatsOk`), the chain `fi-emit` … `fi-final`.
 - `layout` (console font): the same four clauses.
+- Wave 59: `layout_full`'s first clause, **`result ≡ specs.layout_full fm items vw vh root`**,
+  for every page and font: every function of `compose.rt` equals its spec function (about 150
+  of them; 45 loop invariants in `proofs/Invariants.antt`, sizes `16f + c` for the 23 functions
+  of the recursion, seven `unfolding … grind_qf` answers in `proofs/Compose.antt`). Lemma
+  `layout_full-plain`: `plain items ≡ true → layout_full fm items vw vh root ≡ layout fm items vw
+  root`.
 - Wave 56: `layout_full`'s clauses **`plain`**, **`placed`**, **`covered`**, **`floats`**,
   **`clear`**, each conditional on `specs.plain items ≡ true` (`specs/Compose.antt`: no element
   with `display` 2 or ≥ 5 and no `position` other than static): then the result is
   `specs.layout fm items vw root` and the four theorems above hold for it. Proved by unfolding
-  (`plain ≡ specs.plain`, loop invariant `compose-plain`). **For pages that use the new
-  features nothing is proved about placement or coverage** (see "only tested").
+  (`plain ≡ specs.plain`, loop invariant `compose-plain`).
 - Wave 56: `hit_at`'s clauses: `result ≡ specs.hit_at x y sy frags` (`= hit x y (fixed_all sy
   frags)`, `fixed_all` moving each `fix` frag down `sy`) and **`deepest`**: `specs.Deepest x y
   (fixed_all sy frags) result` (proof `hit-hit_at-returns-clause-deepest` in
