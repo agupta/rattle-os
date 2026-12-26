@@ -1,0 +1,203 @@
+#![targets("x86_64-linux")]
+
+//! `svg_demo xml IN OUT`: parses the file IN with svg's XML parser and writes the tree to OUT in
+//! the text form of `model/xmlref.py`'s `dump` (one line a node). `model/check.py` compares it
+//! with the Python reference.
+//!
+//! What is drawn or parsed is proved by `svg`'s contracts; the file handling here is merely
+//! proved safe.
+
+use std::io;
+use std::os::linux;
+use svg::{parse_xml, Node};
+
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`.
+const READ_ONLY: u32 = 0x80100;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+const WINDOW: usize = 65536;
+/// The most read from a file.
+const MOST: usize = 1 << 26;
+
+fn say(t: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, t) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+/// `name` with a zero byte after it, if that is a path the kernel takes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// A whole file, up to `MOST` bytes.
+fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fd = answer as u32;
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < MOST {
+        let got = linux::pread64(fd, buffer.as_mut_slice(), bytes.len());
+        if got < 0 {
+            return None;
+        }
+        let count = got as usize;
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+    Some(bytes)
+}
+
+fn create(path: &[u8]) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, CREATE, MODE);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+
+const HEX: [u8; 16] = *b"0123456789abcdef";
+
+#[total]
+fn hex(out: &mut Vec<u8>, bs: &[u8]) {
+    for &b in bs {
+        out.push(HEX[(b / 16) as usize]);
+        out.push(HEX[(b % 16) as usize]);
+    }
+}
+
+/// Decimal digits of v.
+#[total]
+fn decimal(out: &mut Vec<u8>, v: u64) {
+    let mut d = Vec::new();
+    let mut x = v;
+    let mut fuel: u32 = 0;
+    while fuel < 20 {
+        d.push(b'0' + (x % 10) as u8);
+        x = x / 10;
+        fuel += 1;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut k = d.len();
+    while k > 0 {
+        k -= 1;
+        out.push(d[k]);
+    }
+}
+
+#[total]
+fn dump_xml(t: &Option<Vec<Node>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    match t {
+        None => out.extend_from_slice(b"none\n"),
+        Some(ns) => {
+            for n in ns.as_slice() {
+                if n.name.len() != 0 {
+                    out.extend_from_slice(b"E ");
+                    decimal(&mut out, n.depth as u64);
+                    out.push(b' ');
+                    out.extend_from_slice(n.name.as_slice());
+                    for a in n.attrs.as_slice() {
+                        out.push(b' ');
+                        out.extend_from_slice(a.name.as_slice());
+                        out.push(b'=');
+                        hex(&mut out, a.value.as_slice());
+                    }
+                } else {
+                    out.extend_from_slice(b"T ");
+                    decimal(&mut out, n.depth as u64);
+                    out.push(b' ');
+                    hex(&mut out, n.text.as_slice());
+                }
+                out.push(b'\n');
+            }
+        }
+    }
+    out
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let (mode, iname, oname) = match (arguments.next_bytes(), arguments.next_bytes(), arguments.next_bytes()) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => {
+            say(b"svg_demo: xml IN OUT\n");
+            return 2;
+        }
+    };
+    let ipath = match c_path(&iname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let text = match read_file(&ipath) {
+        Some(b) => b,
+        None => {
+            say(b"svg_demo: can't read the input\n");
+            return 1;
+        }
+    };
+    let out = if mode == b"xml" {
+        dump_xml(&parse_xml(&text))
+    } else {
+        say(b"svg_demo: unknown mode\n");
+        return 2;
+    };
+    let opath = match c_path(&oname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let file = match create(&opath) {
+        Some(f) => f,
+        None => {
+            say(b"svg_demo: can't create the output\n");
+            return 1;
+        }
+    };
+    match io::write_all(file, &out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

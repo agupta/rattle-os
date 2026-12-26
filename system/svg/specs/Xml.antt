@@ -1,0 +1,403 @@
+-- The XML subset parser, as a function from bytes to a tree (XML 1.0, fifth edition, cited by
+-- production number). The parser is a machine read one byte at a time (`step`), building the
+-- tree as it goes; `parse_xml` is the whole function.
+--
+-- What is read:
+--   * elements (start tags, end tags, empty-element tags), attributes with single- or
+--     double-quoted values, text, comments, CDATA sections, processing instructions (skipped,
+--     the `<?xml ...?>` declaration among them), a DOCTYPE declaration (skipped, its internal
+--     subset `[...]` too);
+--   * the five predefined entities (`&lt;` `&gt;` `&amp;` `&quot;` `&apos;`) and character
+--     references (`&#N;`, `&#xH;`) in text and attribute values; a reference to anything else
+--     is an error (a well-formedness error, as an undeclared entity is in a document without a
+--     DTD: production [68], WFC "Entity Declared");
+--   * line ends (2.11): CR LF and a lone CR become LF before anything else is read;
+--   * attribute values (3.3.3): each white-space byte (tab, LF, CR) written in the value
+--     becomes a space; references are replaced (and not normalised).
+--
+-- NO DTD PROCESSING AND NO EXTERNAL RESOURCES: the DOCTYPE declaration is skipped byte by byte
+-- (a '>' ends it unless it is inside '[' ... ']'), so no entity declared there is ever known,
+-- and nothing names, fetches or opens anything: `parse_xml` is a function of the bytes alone.
+--
+-- The tree is a list of nodes in document order (pre-order): an element node has its name as
+-- written (with any prefix, e.g. `svg:rect`; namespaces are by prefix only) and its attributes
+-- in order (names as written, e.g. `xlink:href`); a text node has an empty name and its text.
+-- Each node has its depth (the root element 0); the children of a node are the nodes that
+-- follow it, up to the next node of its depth or less, at depth one more. Adjacent text may be
+-- split into several text nodes (at comments, processing instructions and CDATA sections).
+--
+-- Errors (the result is None): any byte that the grammar does not allow where it stands (the
+-- machine's `err`, which then never clears); an end tag that does not match the open element
+-- (WFC "Element Type Match"); a duplicate attribute (WFC "Unique Att Spec"); a character
+-- reference to a code point that is not a Char ([2]); text other than white space outside the
+-- root element; a second root element; elements nested deeper than MAXDEPTH or more than
+-- MAXNODES nodes (the bounds); and an input that ends inside markup, with elements open, or
+-- without a root element.
+--
+-- Leniencies (accepted though not well-formed): "--" inside a comment; "]]>" in text; any
+-- bytes inside a DOCTYPE or a processing instruction; the XML declaration anywhere a
+-- processing instruction may stand; names: every byte >= 0x80 counts as a name character, and
+-- the UTF-8 of the input is not checked.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.svg.types use Xp, Node, Attr
+from Rattle.svg.specs.Bytes use is_ws, is_digit, is_hex, hexval, name_start, name_char, starts, same, all_ws
+
+-- The bounds: the deepest nesting of elements, and the most nodes.
+unfoldable pub MAXDEPTH : ℕ
+MAXDEPTH = 128
+
+unfoldable pub MAXNODES : ℕ
+MAXNODES = 65536
+
+-- The cap of a character reference's value while its digits are read (above every Char).
+abbrev pub CPCAP : ℕ
+CPCAP = 1114112
+
+abbrev pub mk_node : List ℕ → List Attr → ℕ → List ℕ → Node
+mk_node n a d t = record { name = n; attrs = a; depth = d; text = t }
+
+abbrev pub mk_attr : List ℕ → List ℕ → Attr
+mk_attr n v = record { name = n; value = v }
+
+-- The machine's state:
+--   mode   where in the grammar the next byte stands (below);
+--   nodes  the tree so far; stack  the names of the open elements, innermost last;
+--   rooted whether the root element has been opened;
+--   name   the tag name being read; attrs  its attributes so far; aname, aval  the attribute
+--          being read; quote  the quote byte of its value;
+--   text   character data not yet a node;
+--   buf    the bytes after "<!" (to tell a comment, a CDATA section and a DOCTYPE apart);
+--   dash   how many '-' (comment), ']' (CDATA section) or '?' (processing instruction) end the
+--          bytes so far, at most 2;
+--   ent    an entity name being read; ev  the value of a character reference being read
+--          (cut at CPCAP); ret  the mode a reference returns to (0 text, 9 attribute value);
+--   sub    inside a DOCTYPE's internal subset;  cr  the last byte was a CR;  err  an error.
+--
+-- Modes: 0 content, 1 after '<', 2 start-tag name, 3 end-tag name, 4 after an end-tag name,
+-- 5 before an attribute name, 6 attribute name, 7 after an attribute name, 8 before an
+-- attribute value, 9 attribute value, 10 after an attribute value, 11 after '/' in a start tag,
+-- 12 after "<!", 13 comment, 14 CDATA section, 15 DOCTYPE, 16 processing instruction,
+-- 17 after '&', 18 entity name, 19 after "&#", 20 decimal reference, 21 after "&#x",
+-- 22 hexadecimal reference.
+abbrev pub xstart : Xp
+xstart = record {
+  mode = 0; nodes = []; stack = []; rooted = false; name = []; attrs = []; aname = []; aval = [];
+  quote = 0; text = []; buf = []; dash = 0; ent = []; ev = 0; ret = 0; sub = false; cr = false;
+  err = false;
+}
+
+abbrev pub fail : Xp → Xp
+fail s = record s { err = true }
+
+abbrev pub to : Xp → ℕ → Xp
+to s m = record s { mode = m }
+
+-- ---- Nodes
+
+-- Text so far becomes a text node (at depth: the number of open elements); outside the root
+-- element it must be white space, and is dropped.
+abbrev pub flush_text : Xp → Xp
+flush_text s =
+    cond (eqb (length s.text) 0) s
+    (cond (eqb (length s.stack) 0)
+        (cond (all_ws s.text) (record s { text = [] }) (fail s))
+        (cond (ltb (length s.nodes) MAXNODES)
+            (record s { nodes = s.nodes ++ [ mk_node [] [] (length s.stack) s.text ]; text = [] })
+            (fail s)))
+
+-- The start tag read is complete ('>' or "/>", `empty`): its element node, open unless empty.
+abbrev pub open_el : Xp → Bool → Xp
+open_el s empty =
+    cond (eqb (length s.stack) 0 && s.rooted) (fail s)
+    (cond (ltb (length s.stack) MAXDEPTH && ltb (length s.nodes) MAXNODES)
+        (record s {
+            mode = 0;
+            nodes = s.nodes ++ [ mk_node s.name s.attrs (length s.stack) [] ];
+            stack = cond empty s.stack (s.stack ++ [ s.name ]);
+            rooted = true;
+            name = [];
+            attrs = [];
+        })
+        (fail s))
+
+-- The end tag read is complete: it must name the innermost open element, which closes.
+abbrev pub close_el : Xp → Xp
+close_el s =
+    elim (get_elem? s.stack (length s.stack - 1)) [
+    | None ↦ fail s
+    | Some t ↦ cond (same t s.name)
+                  (record s { mode = 0; stack = take (length s.stack - 1) s.stack; name = [] })
+                  (fail s)
+    ]
+
+-- Whether an attribute of that name is in the list.
+abbrev pub has_attr : List Attr → List ℕ → Bool
+has_attr [] _ = false
+has_attr (a ∷ r) n = same a.name n || has_attr r n
+
+-- The attribute read is complete.
+abbrev pub push_attr : Xp → Xp
+push_attr s =
+    cond (has_attr s.attrs s.aname) (fail s)
+    (record s { mode = 10; attrs = s.attrs ++ [ mk_attr s.aname s.aval ]; aname = []; aval = [] })
+
+-- ---- References
+
+-- A code point as UTF-8 (for c < 0x110000).
+abbrev pub utf8 : ℕ → List ℕ
+utf8 c =
+    cond (ltb c 128) [ c ]
+    (cond (ltb c 2048) [ 192 + c / 64, 128 + c % 64 ]
+    (cond (ltb c 65536) [ 224 + c / 4096, 128 + c / 64 % 64, 128 + c % 64 ]
+    [ 240 + c / 262144, 128 + c / 4096 % 64, 128 + c / 64 % 64, 128 + c % 64 ]))
+
+-- Char ([2]): #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF].
+abbrev pub is_char : ℕ → Bool
+is_char c = eqb c 9 || eqb c 10 || eqb c 13 || (leb 32 c && leb c 55295)
+    || (leb 57344 c && leb c 65533) || (leb 65536 c && leb c 1114111)
+
+-- The predefined entities (4.6), by name.
+abbrev pub named : List ℕ → ℕ
+named n =
+    cond (same n [ 108, 116 ]) 60
+    (cond (same n [ 103, 116 ]) 62
+    (cond (same n [ 97, 109, 112 ]) 38
+    (cond (same n [ 113, 117, 111, 116 ]) 34
+    (cond (same n [ 97, 112, 111, 115 ]) 39 0))))
+
+-- A reference's bytes go where it stands: text, or the attribute value.
+abbrev pub put_ref : Xp → List ℕ → Xp
+put_ref s bs =
+    cond (eqb s.ret 9) (record s { mode = 9; aval = s.aval ++ bs })
+    (record s { mode = 0; text = s.text ++ bs })
+
+abbrev pub put_cp : Xp → Xp
+put_cp s = cond (is_char s.ev) (put_ref s (utf8 s.ev)) (fail s)
+
+abbrev pub start_ref : Xp → ℕ → Xp
+start_ref s r = record s { mode = 17; ret = r; ent = []; ev = 0 }
+
+-- ---- One byte in each mode
+
+abbrev pub st_content : Xp → ℕ → Xp
+st_content s b =
+    cond (eqb b 60) (to (flush_text s) 1)
+    (cond (eqb b 38) (start_ref s 0)
+    (record s { text = s.text ++ [ b ] }))
+
+abbrev pub st_lt : Xp → ℕ → Xp
+st_lt s b =
+    cond (eqb b 47) (record s { mode = 3; name = [] })
+    (cond (eqb b 33) (record s { mode = 12; buf = [] })
+    (cond (eqb b 63) (record s { mode = 16; dash = 0 })
+    (cond (name_start b) (record s { mode = 2; name = [ b ]; attrs = [] })
+    (fail s))))
+
+abbrev pub st_tname : Xp → ℕ → Xp
+st_tname s b =
+    cond (name_char b) (record s { name = s.name ++ [ b ] })
+    (cond (is_ws b) (to s 5)
+    (cond (eqb b 62) (open_el s false)
+    (cond (eqb b 47) (to s 11)
+    (fail s))))
+
+abbrev pub st_ename : Xp → ℕ → Xp
+st_ename s b =
+    cond (cond (eqb (length s.name) 0) (name_start b) (name_char b)) (record s { name = s.name ++ [ b ] })
+    (cond (eqb b 62) (close_el s)
+    (cond (is_ws b && ltb 0 (length s.name)) (to s 4)
+    (fail s)))
+
+abbrev pub st_eafter : Xp → ℕ → Xp
+st_eafter s b = cond (is_ws b) s (cond (eqb b 62) (close_el s) (fail s))
+
+abbrev pub st_battr : Xp → ℕ → Xp
+st_battr s b =
+    cond (is_ws b) s
+    (cond (eqb b 62) (open_el s false)
+    (cond (eqb b 47) (to s 11)
+    (cond (name_start b) (record s { mode = 6; aname = [ b ]; aval = [] })
+    (fail s))))
+
+abbrev pub st_aname : Xp → ℕ → Xp
+st_aname s b =
+    cond (name_char b) (record s { aname = s.aname ++ [ b ] })
+    (cond (is_ws b) (to s 7)
+    (cond (eqb b 61) (to s 8)
+    (fail s)))
+
+abbrev pub st_aafter : Xp → ℕ → Xp
+st_aafter s b = cond (is_ws b) s (cond (eqb b 61) (to s 8) (fail s))
+
+abbrev pub st_bval : Xp → ℕ → Xp
+st_bval s b =
+    cond (is_ws b) s
+    (cond (eqb b 34 || eqb b 39) (record s { mode = 9; quote = b; aval = [] })
+    (fail s))
+
+abbrev pub st_aval : Xp → ℕ → Xp
+st_aval s b =
+    cond (eqb b s.quote) (push_attr s)
+    (cond (eqb b 38) (start_ref s 9)
+    (cond (eqb b 60) (fail s)
+    (cond (is_ws b) (record s { aval = s.aval ++ [ 32 ] })
+    (record s { aval = s.aval ++ [ b ] }))))
+
+abbrev pub st_vafter : Xp → ℕ → Xp
+st_vafter s b =
+    cond (is_ws b) (to s 5)
+    (cond (eqb b 62) (open_el s false)
+    (cond (eqb b 47) (to s 11)
+    (fail s)))
+
+abbrev pub st_slash : Xp → ℕ → Xp
+st_slash s b = cond (eqb b 62) (open_el s true) (fail s)
+
+-- "--", "[CDATA[" and "DOCTYPE" after "<!".
+abbrev pub W_COMMENT : List ℕ
+W_COMMENT = [ 45, 45 ]
+
+abbrev pub W_CDATA : List ℕ
+W_CDATA = [ 91, 67, 68, 65, 84, 65, 91 ]
+
+abbrev pub W_DOCTYPE : List ℕ
+W_DOCTYPE = [ 68, 79, 67, 84, 89, 80, 69 ]
+
+abbrev pub decl_go : Xp → List ℕ → Xp
+decl_go s w =
+    cond (same w W_COMMENT) (record s { mode = 13; dash = 0 })
+    (cond (same w W_CDATA) (record s { mode = 14; dash = 0 })
+    (cond (same w W_DOCTYPE) (record s { mode = 15; sub = false })
+    (cond (starts w W_COMMENT || starts w W_CDATA || starts w W_DOCTYPE) (record s { buf = w })
+    (fail s))))
+
+abbrev pub st_decl : Xp → ℕ → Xp
+st_decl s b = decl_go (record s { buf = [] }) (s.buf ++ [ b ])
+
+abbrev pub st_comment : Xp → ℕ → Xp
+st_comment s b =
+    cond (eqb b 45) (record s { dash = min (s.dash + 1) 2 })
+    (cond (eqb b 62 && eqb s.dash 2) (record s { mode = 0; dash = 0 })
+    (record s { dash = 0 }))
+
+-- The ']' held back in a CDATA section, as text.
+abbrev pub brackets : ℕ → List ℕ
+brackets d = cond (eqb d 0) [] (cond (eqb d 1) [ 93 ] [ 93, 93 ])
+
+abbrev pub st_cdata : Xp → ℕ → Xp
+st_cdata s b =
+    cond (eqb b 93) (cond (eqb s.dash 2) (record s { text = s.text ++ [ 93 ] }) (record s { dash = min (s.dash + 1) 2 }))
+    (cond (eqb b 62 && eqb s.dash 2) (record s { mode = 0; dash = 0 })
+    (record s { text = s.text ++ brackets s.dash ++ [ b ]; dash = 0 }))
+
+abbrev pub st_doctype : Xp → ℕ → Xp
+st_doctype s b =
+    cond (eqb b 91) (record s { sub = true })
+    (cond (eqb b 93) (record s { sub = false })
+    (cond (eqb b 62 && not s.sub) (to s 0) s))
+
+abbrev pub st_pi : Xp → ℕ → Xp
+st_pi s b =
+    cond (eqb b 63) (record s { dash = 1 })
+    (cond (eqb b 62 && eqb s.dash 1) (record s { mode = 0; dash = 0 })
+    (record s { dash = 0 }))
+
+abbrev pub st_amp : Xp → ℕ → Xp
+st_amp s b =
+    cond (eqb b 35) (to s 19)
+    (cond (name_start b) (record s { mode = 18; ent = [ b ] })
+    (fail s))
+
+abbrev pub st_ename_ref : Xp → ℕ → Xp
+st_ename_ref s b =
+    cond (eqb b 59) (cond (eqb (named s.ent) 0) (fail s) (put_ref s [ named s.ent ]))
+    (cond (name_char b && ltb (length s.ent) 8) (record s { ent = s.ent ++ [ b ] })
+    (fail s))
+
+abbrev pub st_hash : Xp → ℕ → Xp
+st_hash s b =
+    cond (eqb b 120) (to s 21)
+    (cond (is_digit b) (record s { mode = 20; ev = b - 48 })
+    (fail s))
+
+abbrev pub st_dec : Xp → ℕ → Xp
+st_dec s b =
+    cond (is_digit b) (record s { ev = min (s.ev * 10 + (b - 48)) CPCAP })
+    (cond (eqb b 59) (put_cp s)
+    (fail s))
+
+abbrev pub st_hashx : Xp → ℕ → Xp
+st_hashx s b = cond (is_hex b) (record s { mode = 22; ev = hexval b }) (fail s)
+
+abbrev pub st_hex : Xp → ℕ → Xp
+st_hex s b =
+    cond (is_hex b) (record s { ev = min (s.ev * 16 + hexval b) CPCAP })
+    (cond (eqb b 59) (put_cp s)
+    (fail s))
+
+-- Markup (modes 1 to 11).
+abbrev pub st_tag : Xp → ℕ → Xp
+st_tag s b =
+    cond (eqb s.mode 1) (st_lt s b)
+    (cond (eqb s.mode 2) (st_tname s b)
+    (cond (eqb s.mode 3) (st_ename s b)
+    (cond (eqb s.mode 4) (st_eafter s b)
+    (cond (eqb s.mode 5) (st_battr s b)
+    (cond (eqb s.mode 6) (st_aname s b)
+    (cond (eqb s.mode 7) (st_aafter s b)
+    (cond (eqb s.mode 8) (st_bval s b)
+    (cond (eqb s.mode 9) (st_aval s b)
+    (cond (eqb s.mode 10) (st_vafter s b)
+    (st_slash s b))))))))))
+
+-- Declarations and references (modes 12 to 22).
+abbrev pub st_other : Xp → ℕ → Xp
+st_other s b =
+    cond (eqb s.mode 12) (st_decl s b)
+    (cond (eqb s.mode 13) (st_comment s b)
+    (cond (eqb s.mode 14) (st_cdata s b)
+    (cond (eqb s.mode 15) (st_doctype s b)
+    (cond (eqb s.mode 16) (st_pi s b)
+    (cond (eqb s.mode 17) (st_amp s b)
+    (cond (eqb s.mode 18) (st_ename_ref s b)
+    (cond (eqb s.mode 19) (st_hash s b)
+    (cond (eqb s.mode 20) (st_dec s b)
+    (cond (eqb s.mode 21) (st_hashx s b)
+    (st_hex s b))))))))))
+
+-- One byte (after line-end handling); an error stays.
+abbrev pub step1 : Xp → ℕ → Xp
+step1 s b =
+    cond s.err s
+    (cond (eqb s.mode 0) (st_content s b)
+    (cond (leb s.mode 11) (st_tag s b)
+    (cond (leb s.mode 22) (st_other s b) (fail s))))
+
+-- One byte of input: CR LF and a lone CR are read as LF (2.11).
+abbrev pub step : Xp → ℕ → Xp
+step s b =
+    cond (eqb b 13) (record (step1 s 10) { cr = true })
+    (cond (eqb b 10 && s.cr) (record s { cr = false })
+    (record (step1 s b) { cr = false }))
+
+-- At the end: the tree, if the input was a well-formed document within the bounds.
+abbrev pub finish : Xp → Option (List Node)
+finish s =
+    cond (not s.err && eqb s.mode 0 && eqb (length s.stack) 0 && s.rooted && all_ws s.text)
+        (Some s.nodes) None
+
+abbrev pub parse_xml : List ℕ → Option (List Node)
+parse_xml bytes = finish (foldl step xstart bytes)
