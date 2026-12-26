@@ -1,8 +1,12 @@
 //! The cascade (`specs/Cascade.antt`).
 
 use crate::matching::{rule_match_e, rule_match_k};
-use crate::bytes::copy;
-use crate::{Decl, El, Kin, Rule, Sheet, Style, Win};
+use crate::bytes::{copy, same};
+use crate::sheet::{or_unset, sub};
+use crate::value::{content_val, decl_of};
+use crate::{Cw, Decl, El, Kin, Rule, Sheet, Style, Var, Win};
+
+ghost { from native.List use get_or };
 
 fn win0() -> Win
     ensures { result ≡ specs.win0 }
@@ -308,6 +312,329 @@ pub fn content_k(sheets: &[Sheet], path: &[El], kin: &[Kin], e: u8) -> Option<Ve
     let mut b: Option<(u32, Vec<u8>)> = None;
     for s in sheets {
         b = ct_sheet(b, path, kin, e, s);
+    }
+    match b {
+        None => None,
+        Some(x) => {
+            let (_, t) = x;
+            Some(t)
+        }
+    }
+}
+
+// ---- (Wave 42) Custom properties per element (`specs/Cascade.antt`, "(Wave 42)")
+
+fn copy_cw(c: &Cw) -> Cw
+    ensures { result ≡ c.now }
+{
+    Cw { name: copy(c.name.as_slice()), value: copy(c.value.as_slice()), rank: c.rank }
+}
+
+fn copy_var(v: &Var) -> Var
+    ensures { result ≡ v.now }
+{
+    Var { name: copy(v.name.as_slice()), value: copy(v.value.as_slice()) }
+}
+
+fn text_at(ts: &[Vec<u8>], i: usize) -> Vec<u8>
+    ensures { result ≡ get_or ts.now i [] }
+{
+    if i < ts.len() { copy(ts[i].as_slice()) } else { Vec::new() }
+}
+
+/// `specs.cw_offer`.
+fn cw_offer(ws: Vec<Cw>, c: Cw) -> Vec<Cw>
+    ensures { result ≡ specs.cw_offer ws c }
+{
+    let mut out: Vec<Cw> = Vec::new();
+    let mut found = false;
+    for w in ws.as_slice() {
+        if same(w.name.as_slice(), c.name.as_slice()) {
+            if w.rank <= c.rank {
+                out.push(copy_cw(&c));
+            } else {
+                out.push(copy_cw(w));
+            }
+            found = true;
+        } else {
+            out.push(copy_cw(w));
+        }
+    }
+    if found {
+        out
+    } else {
+        let mut ws2 = ws;
+        ws2.push(c);
+        ws2
+    }
+}
+
+fn cw_decl(ws: Vec<Cw>, att: bool, sp: u32, ts: &[Vec<u8>], d: &Decl) -> Vec<Cw>
+    requires { sp < 1073741824 }
+    ensures { result ≡ specs.cw_decl att sp ts.now ws d.now }
+{
+    if d.prop != 21 {
+        return ws;
+    }
+    let i = d.value as usize;
+    cw_offer(ws, Cw { name: text_at(ts, i), value: text_at(ts, i + 1), rank: rank(att, sp, d) })
+}
+
+fn cw_rule(ws: Vec<Cw>, path: &[El], kin: &[Kin], r: &Rule) -> Vec<Cw>
+    ensures { result ≡ specs.cw_rule path.now kin.now ws r.now }
+{
+    match rule_match_k(r.selectors.as_slice(), path, kin) {
+        None => ws,
+        Some(sp) => {
+            let mut b = ws;
+            for d in r.decls.as_slice() {
+                b = cw_decl(b, false, sp, r.texts.as_slice(), d);
+            }
+            b
+        }
+    }
+}
+
+fn cw_sheet(ws: Vec<Cw>, path: &[El], kin: &[Kin], s: &Sheet) -> Vec<Cw>
+    ensures { result ≡ specs.cw_sheet path.now kin.now ws s.now }
+{
+    let mut b = ws;
+    for r in s.rules.as_slice() {
+        b = cw_rule(b, path, kin, r);
+    }
+    b
+}
+
+fn cws(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl]) -> Vec<Cw>
+    ensures { result ≡ specs.cws_k sheets.now path.now kin.now its.now inline.now }
+{
+    let mut b: Vec<Cw> = Vec::new();
+    for s in sheets {
+        b = cw_sheet(b, path, kin, s);
+    }
+    let mut c = b;
+    for d in inline {
+        c = cw_decl(c, true, 0, its, d);
+    }
+    c
+}
+
+fn cw_has(n: &[u8], cs: &[Cw]) -> bool
+    ensures { result ≡ specs.cw_has n.now cs.now }
+{
+    for c in cs {
+        if same(c.name.as_slice(), n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The element's custom properties (`specs.env_k`): its own custom-property declarations (from
+/// the rules matching it, its style attribute's `inline` with their texts `its`, read by
+/// `parse_inline_v`) with var() substituted, over its parent's `penv` (`Vec::new()` at the root);
+/// a name whose substitution fails (a cycle, too deep, an unbound name with no fallback) is
+/// unbound. Sheets read by `parse_vw`.
+pub fn env_k(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl], penv: &[Var]) -> Vec<Var>
+    ensures { result ≡ specs.env_k sheets.now path.now kin.now its.now inline.now penv.now }
+{
+    let cs = cws(sheets, path, kin, its, inline);
+    let mut raw: Vec<Var> = Vec::new();
+    for v in penv {
+        raw.push(copy_var(v));
+    }
+    for c in cs.as_slice() {
+        raw.push(Var { name: copy(c.name.as_slice()), value: copy(c.value.as_slice()) });
+    }
+    let mut out: Vec<Var> = Vec::new();
+    for v in penv {
+        if !cw_has(v.name.as_slice(), cs.as_slice()) {
+            out.push(copy_var(v));
+        }
+    }
+    for c in cs.as_slice() {
+        match sub(8, raw.as_slice(), c.value.as_slice()) {
+            None => {}
+            Some(x) => {
+                out.push(Var { name: copy(c.name.as_slice()), value: x });
+            }
+        }
+    }
+    out
+}
+
+fn pick_last(p: u8, ds: &[Decl]) -> Option<Decl>
+    ensures { result ≡ specs.pick_last p ds.now }
+{
+    let mut o: Option<Decl> = None;
+    for &x in ds {
+        if x.prop == p {
+            o = Some(x);
+        }
+    }
+    o
+}
+
+fn eff_with(d: &Decl, x: Option<Decl>, u: Option<Decl>) -> Decl
+    ensures { result ≡ specs.eff_with d.now x u }
+{
+    match x {
+        Some(a) => Decl { prop: d.prop, kind: a.kind, value: a.value, important: d.important },
+        None => match u {
+            Some(b) => Decl { prop: d.prop, kind: b.kind, value: b.value, important: d.important },
+            None => Decl { prop: d.prop, kind: 2, value: 0, important: d.important },
+        },
+    }
+}
+
+/// A declaration as it is for an element with custom properties `env` (`specs.eff`).
+fn eff(env: &[Var], ts: &[Vec<u8>], d: &Decl) -> Decl
+    ensures { result ≡ specs.eff env.now ts.now d.now }
+{
+    if d.kind == 4 && d.prop != 20 {
+        let i = d.value as usize;
+        let name = text_at(ts, i);
+        let v = or_unset(sub(8, env, text_at(ts, i + 1).as_slice()));
+        let mut a: Vec<Decl> = Vec::new();
+        decl_of(&mut a, name.as_slice(), v.as_slice());
+        let mut u: Vec<Decl> = Vec::new();
+        decl_of(&mut u, name.as_slice(), b"unset");
+        eff_with(d, pick_last(d.prop, a.as_slice()), pick_last(d.prop, u.as_slice()))
+    } else {
+        *d
+    }
+}
+
+fn rule_v(ws: &mut Vec<Win>, env: &[Var], path: &[El], kin: &[Kin], r: &Rule)
+    ensures { ws.new ≡ specs.rule_v env.now path.now kin.now ws.old r.now }
+{
+    match rule_match_k(r.selectors.as_slice(), path, kin) {
+        None => {}
+        Some(sp) => {
+            for d in r.decls.as_slice() {
+                offer(ws, false, sp, &eff(env, r.texts.as_slice(), d));
+            }
+        }
+    }
+}
+
+fn sheet_v(ws: &mut Vec<Win>, env: &[Var], path: &[El], kin: &[Kin], s: &Sheet)
+    ensures { ws.new ≡ specs.sheet_v env.now path.now kin.now ws.old s.now }
+{
+    for r in s.rules.as_slice() {
+        rule_v(ws, env, path, kin, r);
+    }
+}
+
+fn wins_v(env: &[Var], sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl]) -> Vec<Win>
+    ensures { result ≡ specs.wins_v env.now sheets.now path.now kin.now its.now inline.now }
+{
+    let mut ws = wins0();
+    for s in sheets {
+        sheet_v(&mut ws, env, path, kin, s);
+    }
+    for d in inline {
+        offer(&mut ws, true, 0, &eff(env, its, d));
+    }
+    ws
+}
+
+/// The computed style with custom properties (`specs.computed_v`): `computed_k`'s cascade, where
+/// each declaration with var() (kind 4, from `parse_vw` / `parse_inline_v`) is read with the
+/// element's custom properties `env` (from `env_k`); one that is then invalid is `unset`.
+pub fn computed_v(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl], parent: &Style, env: &[Var]) -> Style
+    ensures { result ≡ specs.computed_v sheets.now path.now kin.now its.now inline.now parent.now env.now }
+{
+    if sheets.len() == 0 {
+        computed_vo(sheets, sheets, path, kin, its, inline, parent, env)
+    } else {
+        computed_vo(&sheets[..1], &sheets[1..], path, kin, its, inline, parent, env)
+    }
+}
+
+fn computed_vo(ua: &[Sheet], au: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl], parent: &Style, env: &[Var]) -> Style
+    ensures { result ≡ specs.computed_vo ua.now au.now path.now kin.now its.now inline.now parent.now env.now }
+{
+    let none: Vec<Decl> = Vec::new();
+    let nots: Vec<Vec<u8>> = Vec::new();
+    let wu = wins_v(env, ua, path, kin, nots.as_slice(), none.as_slice());
+    let wa = wins_v(env, au, path, kin, its, inline);
+    let ws = picks(wu.as_slice(), wa.as_slice());
+    resolve(ws.as_slice(), parent)
+}
+
+fn ct_val_v(env: &[Var], ts: &[Vec<u8>], d: &Decl) -> Vec<u8>
+    ensures { result ≡ specs.ct_val_v env.now ts.now d.now }
+{
+    let i = d.value as usize;
+    if d.kind == 4 {
+        match sub(8, env, text_at(ts, i + 1).as_slice()) {
+            None => Vec::new(),
+            Some(v) => match content_val(v.as_slice()) {
+                None => Vec::new(),
+                Some(tv) => {
+                    let (t, _) = tv;
+                    t
+                }
+            },
+        }
+    } else {
+        text_at(ts, i)
+    }
+}
+
+fn ct_offer_v(o: Option<(u32, Vec<u8>)>, env: &[Var], sp: u32, ts: &[Vec<u8>], d: &Decl) -> Option<(u32, Vec<u8>)>
+    requires { sp < 1073741824 }
+    ensures { result ≡ specs.ct_offer_v env.now sp ts.now o d.now }
+{
+    if d.prop != 20 {
+        return o;
+    }
+    let r = rank(false, sp, d);
+    let ok = match &o {
+        None => true,
+        Some(x) => x.0 <= r,
+    };
+    if ok {
+        Some((r, ct_val_v(env, ts, d)))
+    } else {
+        o
+    }
+}
+
+fn ct_rule_v(o: Option<(u32, Vec<u8>)>, env: &[Var], path: &[El], kin: &[Kin], e: u8, r: &Rule) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ specs.ct_rule_v env.now path.now kin.now e o r.now }
+{
+    match rule_match_e(r.selectors.as_slice(), path, kin, e) {
+        None => o,
+        Some(sp) => {
+            let mut b = o;
+            for d in r.decls.as_slice() {
+                b = ct_offer_v(b, env, sp, r.texts.as_slice(), d);
+            }
+            b
+        }
+    }
+}
+
+fn ct_sheet_v(o: Option<(u32, Vec<u8>)>, env: &[Var], path: &[El], kin: &[Kin], e: u8, s: &Sheet) -> Option<(u32, Vec<u8>)>
+    ensures { result ≡ specs.ct_sheet_v env.now path.now kin.now e o s.now }
+{
+    let mut b = o;
+    for r in s.rules.as_slice() {
+        b = ct_rule_v(b, env, path, kin, e, r);
+    }
+    b
+}
+
+/// `content_k` with custom properties (`specs.content_v`): a `content` with var() is its value
+/// substituted with the element's `env`, then read (the empty text if that fails).
+pub fn content_v(sheets: &[Sheet], path: &[El], kin: &[Kin], e: u8, env: &[Var]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.content_v sheets.now path.now kin.now e env.now }
+{
+    let mut b: Option<(u32, Vec<u8>)> = None;
+    for s in sheets {
+        b = ct_sheet_v(b, env, path, kin, e, s);
     }
     match b {
         None => None,

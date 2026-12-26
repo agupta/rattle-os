@@ -2,7 +2,8 @@
 
 use crate::bytes::{at, copy, is_name, is_ws, lows, push_all, same, starts};
 use crate::select::selectors;
-use crate::value::{content_val, decl_of, is_content, num, num_ok, px_of};
+use crate::value::{content_val, decl_of, imp_of, is_content, num, num_ok, px_of};
+use crate::bytes::words;
 use crate::{Decl, Lx, Mq, Rule, Sheet, Var, Vs};
 use std::mem;
 
@@ -333,7 +334,7 @@ impl Vs {
 }
 
 /// A value with its var()s replaced, `f` levels deep at most (`specs.sub`).
-fn sub(f: u32, env: &[Var], v: &[u8]) -> Option<Vec<u8>>
+pub(crate) fn sub(f: u32, env: &[Var], v: &[u8]) -> Option<Vec<u8>>
     ensures { result ≡ specs.sub f env.now v.now }
 {
     if f == 0 {
@@ -382,7 +383,7 @@ fn sub(f: u32, env: &[Var], v: &[u8]) -> Option<Vec<u8>>
     s.fin()
 }
 
-fn or_unset(r: Option<Vec<u8>>) -> Vec<u8>
+pub(crate) fn or_unset(r: Option<Vec<u8>>) -> Vec<u8>
     ensures { result ≡ specs.or_unset r }
 {
     match r {
@@ -426,6 +427,46 @@ fn firsts(ds: Vec<Decl>, n: usize) -> Vec<Decl>
     out
 }
 
+/// (Wave 42) Whether a value has a `var(` (`specs.has_var`).
+fn has_var(v: &[u8]) -> bool
+    ensures { result ≡ specs.has_var v.now }
+{
+    match sub(1, &[], v) {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+/// (Wave 42) The value before its last '!' if it ends with `!important` (`specs.vbody`).
+fn vbody(v: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.vbody v.now }
+{
+    if !imp_of(words(v).as_slice()) {
+        return copy(v);
+    }
+    let mut a: Vec<u8> = Vec::new();
+    let mut b: Vec<u8> = Vec::new();
+    for &c in v {
+        if c == 33 {
+            push_all(&mut a, b.as_slice());
+            b = Vec::new();
+            b.push(33);
+        } else {
+            b.push(c);
+        }
+    }
+    a
+}
+
+/// (Wave 42) The pending declarations for the properties of `ps` (`specs.pend_of`).
+fn pend_of(out: &mut Vec<Decl>, i: u32, imp: bool, ps: &[Decl])
+    ensures { out.new ≡ out.old ++ specs.pend_of i imp ps.now }
+{
+    for d in ps {
+        out.push(Decl { prop: d.prop, kind: 4, value: i, important: imp });
+    }
+}
+
 fn small_len(n: usize) -> u32
     ensures { result ≡ min n 4294967295 }
 {
@@ -462,6 +503,7 @@ impl Lx {
             imps: Vec::new(),
             vars: Vec::new(),
             root: false,
+            pv: false,
         }
     }
 
@@ -554,6 +596,53 @@ impl Lx {
 
     fn end_decl(&mut self)
         ensures { self.new ≡ specs.end_decl self.old }
+    {
+        if self.pv {
+            self.end_decl_v();
+        } else {
+            self.end_decl_0();
+        }
+    }
+
+    /// (Wave 42) A declaration in per-element mode (`specs.end_decl_v`).
+    fn end_decl_v(&mut self)
+        ensures { self.new ≡ specs.end_decl_v self.old }
+    {
+        self.mode = 3;
+        let n = drop_spaces(self.buf.as_slice());
+        let i = small_len(self.texts.len());
+        let imp = imp_of(words(self.val.as_slice()).as_slice());
+        if is_custom(n.as_slice()) {
+            self.decls.push(Decl { prop: 21, kind: 0, value: i, important: imp });
+            self.texts.push(n);
+            self.texts.push(vbody(self.val.as_slice()));
+        } else if has_var(self.val.as_slice()) {
+            let mut ps = Vec::new();
+            decl_of(&mut ps, self.buf.as_slice(), b"inherit");
+            if !self.inline && is_content(self.buf.as_slice()) {
+                ps.push(Decl { prop: 20, kind: 0, value: 0, important: false });
+            }
+            pend_of(&mut self.decls, i, imp, ps.as_slice());
+            self.texts.push(copy(self.buf.as_slice()));
+            self.texts.push(copy(self.val.as_slice()));
+        } else {
+            let c = self.cval();
+            decl_of(&mut self.decls, self.buf.as_slice(), self.val.as_slice());
+            match c {
+                None => {}
+                Some(tv) => {
+                    let (t, imp2) = tv;
+                    self.decls.push(Decl { prop: 20, kind: 0, value: i, important: imp2 });
+                    self.texts.push(t);
+                }
+            }
+        }
+        self.buf = Vec::new();
+        self.val = Vec::new();
+    }
+
+    fn end_decl_0(&mut self)
+        ensures { self.new ≡ specs.end_decl_0 self.old }
     {
         self.mode = 3;
         let c = self.cval();
@@ -795,7 +884,7 @@ pub fn parse_w(bytes: &[u8], width: u32) -> Sheet
         s.step(b);
     }
     s.finish();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules, texts: _, width: _, imps: _, vars: _, root: _ } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules, texts: _, width: _, imps: _, vars: _, root: _, pv: _ } = s;
     Sheet { rules }
 }
 
@@ -816,8 +905,49 @@ pub fn imports(bytes: &[u8]) -> Vec<Vec<u8>>
         s.step(b);
     }
     s.finish();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules: _, texts: _, width: _, imps, vars: _, root: _ } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules: _, texts: _, width: _, imps, vars: _, root: _, pv: _ } = s;
     imps
+}
+
+/// (Wave 42) A style sheet in per-element mode (`specs.parse_vw`): custom properties and
+/// declarations with var() are kept for the cascade (`computed_v`, `env_v`), and @media is read
+/// against a text column `width` CSS pixels wide.
+pub fn parse_vw(bytes: &[u8], width: u32) -> Sheet
+    ensures { result.rules ≡ specs.parse_vw width bytes.now }
+{
+    let mut s = Lx::new();
+    s.width = width;
+    s.pv = true;
+    for &b in strip_bom(bytes) {
+        s.step(b);
+    }
+    s.finish();
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules, texts: _, width: _, imps: _, vars: _, root: _, pv: _ } = s;
+    Sheet { rules }
+}
+
+/// (Wave 42) `parse_vw` with the 1008-pixel text column (`specs.parse_v`).
+pub fn parse_v(bytes: &[u8]) -> Sheet
+    ensures { result.rules ≡ specs.parse_v bytes.now }
+{
+    parse_vw(bytes, COLUMN_PX)
+}
+
+/// (Wave 42) A `style` attribute's declarations in per-element mode, with their texts
+/// (`specs.parse_inline_v`).
+pub fn parse_inline_v(bytes: &[u8]) -> (Vec<Decl>, Vec<Vec<u8>>)
+    ensures { result ≡ specs.parse_inline_v bytes.now }
+{
+    let mut s = Lx::new();
+    s.mode = 3;
+    s.inline = true;
+    s.pv = true;
+    for &b in bytes {
+        s.step(b);
+    }
+    s.finish_inline();
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _, texts, width: _, imps: _, vars: _, root: _, pv: _ } = s;
+    (firsts(decls, MAX_DECLS), texts)
 }
 
 /// The declarations of a `style` attribute's value (`specs.parse_declarations`).
@@ -831,6 +961,6 @@ pub fn parse_declarations(bytes: &[u8]) -> Vec<Decl>
         s.step(b);
     }
     s.finish_inline();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _, texts: _, width: _, imps: _, vars: _, root: _ } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _, texts: _, width: _, imps: _, vars: _, root: _, pv: _ } = s;
     firsts(decls, MAX_DECLS)
 }

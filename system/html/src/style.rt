@@ -6,9 +6,9 @@ use crate::build::{find_attr, hwords, inc, is_break, is_hider};
 use crate::bytes::{copy, is_ws, same};
 use crate::forms::{attr_or, copy_attrs, has_attr, is_control, lows};
 use crate::{Attr, Frame, Sty, Token};
-use css::{Decl, El, Sheet, Style};
+use css::{Decl, El, Kin, Sheet, Style, Var};
 use std::mem;
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, set };
 
 fn ua_text() -> Vec<u8>
     ensures { result ≡ specs.sy_ua_text }
@@ -21,14 +21,15 @@ fn ua_text() -> Vec<u8>
     v
 }
 
-fn sheet_of(b: &[u8]) -> Sheet
-    ensures { result ≡ specs.sy_sheet b.now }
+/// (Wave 42) A sheet read for a text column `w` CSS pixels wide (`specs.sy_sheet_w`).
+fn sheet_w(w: u32, b: &[u8]) -> Sheet
+    ensures { result ≡ specs.sy_sheet_w w b.now }
 {
-    css::parse(b)
+    css::parse_vw(b, w)
 }
 
-fn page_sheets(toks: &[Token]) -> Vec<Sheet>
-    ensures { result ≡ specs.sy_page_sheets toks.now }
+fn page_sheets(w: u32, toks: &[Token]) -> Vec<Sheet>
+    ensures { result ≡ specs.sy_page_sheets_w w toks.now }
 {
     let mut after = false;
     let mut out: Vec<Sheet> = Vec::new();
@@ -45,7 +46,7 @@ fn page_sheets(toks: &[Token]) -> Vec<Sheet>
             }
             Token::Comment(c) => {
                 if after {
-                    out.push(sheet_of(c.as_slice()));
+                    out.push(sheet_w(w, c.as_slice()));
                 }
                 after = false;
             }
@@ -57,13 +58,13 @@ fn page_sheets(toks: &[Token]) -> Vec<Sheet>
     out
 }
 
-/// The built-in sheet, then the page's (`specs.sy_sheets`).
-pub(crate) fn sheets(toks: &[Token]) -> Vec<Sheet>
-    ensures { result ≡ specs.sy_sheets toks.now }
+/// The built-in sheet, then the page's (`specs.sy_sheets_w`).
+pub(crate) fn sheets(w: u32, toks: &[Token]) -> Vec<Sheet>
+    ensures { result ≡ specs.sy_sheets_w w toks.now }
 {
     let mut v = Vec::new();
-    v.push(sheet_of(ua_text().as_slice()));
-    let mut rest = page_sheets(toks);
+    v.push(sheet_w(w, ua_text().as_slice()));
+    let mut rest = page_sheets(w, toks);
     v.append(&mut rest);
     v
 }
@@ -135,8 +136,8 @@ pub(crate) fn scripts(toks: &[Token]) -> Vec<(bool, Vec<u8>)>
 }
 
 /// (Wave 27) The page's sheets with the linked sheets' texts `ext` (`specs.sy_lsheets`).
-fn lsheets(ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
-    ensures { result ≡ specs.sy_lsheets ext.now toks.now }
+fn lsheets(w: u32, ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
+    ensures { result ≡ specs.sy_lsheets_w w ext.now toks.now }
 {
     let mut after = false;
     let mut rest: &[Vec<u8>] = ext;
@@ -146,7 +147,7 @@ fn lsheets(ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
             Token::Start(n, attrs) => {
                 if is_slink(n.as_slice(), attrs.as_slice()) {
                     if rest.len() > 0 {
-                        out.push(sheet_of(rest[0].as_slice()));
+                        out.push(sheet_w(w, rest[0].as_slice()));
                         rest = &rest[1..];
                     }
                 }
@@ -160,7 +161,7 @@ fn lsheets(ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
             }
             Token::Comment(c) => {
                 if after {
-                    out.push(sheet_of(c.as_slice()));
+                    out.push(sheet_w(w, c.as_slice()));
                 }
                 after = false;
             }
@@ -173,14 +174,157 @@ fn lsheets(ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
 }
 
 /// (Wave 27) The built-in sheet, then the page's with the linked ones (`specs.sy_sheets_x`).
-fn sheets_x(ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
-    ensures { result ≡ specs.sy_sheets_x ext.now toks.now }
+fn sheets_x(w: u32, ext: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
+    ensures { result ≡ specs.sy_sheets_xw w ext.now toks.now }
 {
     let mut v = Vec::new();
-    v.push(sheet_of(ua_text().as_slice()));
-    let mut rest = lsheets(ext, toks);
+    v.push(sheet_w(w, ua_text().as_slice()));
+    let mut rest = lsheets(w, ext, toks);
     v.append(&mut rest);
     v
+}
+
+// ---- (Wave 42) @import
+
+/// `specs.sy_wsa`: the sheets of some texts, then the sheet of `t`.
+fn ws_of(w: u32, xs: &[Vec<u8>], t: &[u8], out: &mut Vec<Sheet>)
+    ensures { out.new ≡ out.old ++ specs.sy_wsa w xs.now (specs.sy_sheet_w w t.now) }
+{
+    for x in xs {
+        out.push(sheet_w(w, x.as_slice()));
+    }
+    out.push(sheet_w(w, t));
+}
+
+fn firsts_v(v: &[Vec<u8>], n: usize) -> &[Vec<u8>]
+    ensures { result.now ≡ take n v.now }
+{
+    if n <= v.len() { &v[..n] } else { v }
+}
+
+fn after_v(v: &[Vec<u8>], n: usize) -> &[Vec<u8>]
+    ensures { result.now ≡ drop n v.now }
+{
+    if n <= v.len() { &v[n..] } else { &v[v.len()..] }
+}
+
+/// A page sheet after the sheets of its @import rules' texts, the first of `ir`
+/// (`specs.sy_iadd`'s sheets); returns how many it took (`specs.sy_nimps`).
+fn add_imps(w: u32, ir: &[Vec<u8>], out: &mut Vec<Sheet>, t: &[u8]) -> usize
+    ensures sheets { out.new ≡ (specs.sy_iadd w (ir.now, out.old) t.now).1 }
+    ensures count { result ≡ specs.sy_nimps t.now }
+{
+    let n = css::imports(t).len();
+    ws_of(w, firsts_v(ir, n), t, out);
+    n
+}
+
+/// The page's sheets with the linked sheets' texts `ext` and the imported sheets' texts `imps`
+/// (`specs.sy_lsheets_i`).
+fn lsheets_i(w: u32, ext: &[Vec<u8>], imps: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
+    ensures { result ≡ specs.sy_lsheets_i w ext.now imps.now toks.now }
+{
+    let mut after = false;
+    let mut rest: &[Vec<u8>] = ext;
+    let mut ir: &[Vec<u8>] = imps;
+    let mut out: Vec<Sheet> = Vec::new();
+    for t in toks {
+        match t {
+            Token::Start(n, attrs) => {
+                if is_slink(n.as_slice(), attrs.as_slice()) {
+                    if rest.len() > 0 {
+                        let k = add_imps(w, ir, &mut out, rest[0].as_slice());
+                        ir = after_v(ir, k);
+                        rest = &rest[1..];
+                    }
+                }
+                after = same(n.as_slice(), b"style");
+            }
+            Token::End(_) => {
+                after = false;
+            }
+            Token::Text(_) => {
+                after = false;
+            }
+            Token::Comment(c) => {
+                if after {
+                    let k = add_imps(w, ir, &mut out, c.as_slice());
+                    ir = after_v(ir, k);
+                }
+                after = false;
+            }
+            Token::Doctype(_) => {
+                after = false;
+            }
+        }
+    }
+    out
+}
+
+fn sheets_xi(w: u32, ext: &[Vec<u8>], imps: &[Vec<u8>], toks: &[Token]) -> Vec<Sheet>
+    ensures { result ≡ specs.sy_sheets_xi w ext.now imps.now toks.now }
+{
+    let mut v = Vec::new();
+    v.push(sheet_w(w, ua_text().as_slice()));
+    let mut rest = lsheets_i(w, ext, imps, toks);
+    v.append(&mut rest);
+    v
+}
+
+/// The style pass with the linked and imported sheets' texts (`specs.styled_xi`).
+pub(crate) fn styled_xi(w: u32, ext: &[Vec<u8>], imps: &[Vec<u8>], toks: &[Token]) -> Vec<Token>
+    ensures { result ≡ specs.styled_xi w ext.now imps.now toks.now }
+{
+    let sh = sheets_xi(w, ext, imps, toks);
+    pass(sh.as_slice(), init(toks), toks)
+}
+
+fn tag_all(out: &mut Vec<(usize, Vec<u8>)>, k: usize, us: &[Vec<u8>])
+    ensures { out.new ≡ out.old ++ specs.sy_tag k us.now }
+{
+    for u in us {
+        out.push((k, copy(u.as_slice())));
+    }
+}
+
+/// The @import addresses of the page's sheets with their sources (`specs.sy_imps`).
+pub(crate) fn imps_list(ext: &[Vec<u8>], toks: &[Token]) -> Vec<(usize, Vec<u8>)>
+    ensures { result ≡ specs.sy_imps ext.now toks.now }
+{
+    let mut after = false;
+    let mut rest: &[Vec<u8>] = ext;
+    let mut k: usize = 0;
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    for t in toks {
+        match t {
+            Token::Start(n, attrs) => {
+                if is_slink(n.as_slice(), attrs.as_slice()) {
+                    k = inc(k);
+                    if rest.len() > 0 {
+                        tag_all(&mut out, k, css::imports(rest[0].as_slice()).as_slice());
+                        rest = &rest[1..];
+                    }
+                }
+                after = same(n.as_slice(), b"style");
+            }
+            Token::End(_) => {
+                after = false;
+            }
+            Token::Text(_) => {
+                after = false;
+            }
+            Token::Comment(c) => {
+                if after {
+                    tag_all(&mut out, 0, css::imports(c.as_slice()).as_slice());
+                }
+                after = false;
+            }
+            Token::Doctype(_) => {
+                after = false;
+            }
+        }
+    }
+    out
 }
 
 fn cattrs(attrs: &[Attr]) -> Vec<css::Attr>
@@ -214,7 +358,47 @@ fn decls_of(attrs: &[Attr]) -> Vec<Decl>
     ensures { result ≡ specs.sy_decls attrs.now }
 {
     let v = or_empty(find_attr(b"style", attrs));
-    css::parse_declarations(v.as_slice())
+    let (d, _) = css::parse_inline_v(v.as_slice());
+    d
+}
+
+/// (Wave 42) The texts of the style attribute's declarations (`specs.sy_its`).
+fn its_of(attrs: &[Attr]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.sy_its attrs.now }
+{
+    let v = or_empty(find_attr(b"style", attrs));
+    let (_, ts) = css::parse_inline_v(v.as_slice());
+    ts
+}
+
+fn cfind(n: &[u8], a: &[css::Attr]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sy_cfind n.now a.now }
+{
+    for x in a {
+        if same(x.name.as_slice(), n) {
+            return Some(copy(x.value.as_slice()));
+        }
+    }
+    None
+}
+
+/// (Wave 42) `specs.sy_ets`.
+fn ets(e: &El) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.sy_ets e.now }
+{
+    let v = or_empty(cfind(b"style", e.attrs.as_slice()));
+    let (_, ts) = css::parse_inline_v(v.as_slice());
+    ts
+}
+
+/// (Wave 42) `specs.sy_penv`.
+fn penv(frames: &[Frame]) -> &[Var]
+    ensures { result.now ≡ specs.sy_penv frames.now }
+{
+    if frames.len() == 0 {
+        return &[];
+    }
+    frames[0].env.as_slice()
 }
 
 fn par(frames: &[Frame]) -> Style
@@ -255,28 +439,144 @@ fn put_el(e: El, rest: &mut Vec<El>)
     let _ = std::mem::replace(rest, v);
 }
 
-fn bump(s: &mut Sty)
-    ensures { s.new ≡ specs.sy_bump s.old }
+fn put_kin(k: Kin, rest: &mut Vec<Kin>)
+    ensures { rest.new ≡ k ∷ rest.old }
+{
+    let mut v = Vec::new();
+    v.push(k);
+    v.append(rest);
+    let _ = std::mem::replace(rest, v);
+}
+
+/// (Wave 42) A copy of a list of byte strings.
+fn copy_words(v: &[Vec<u8>]) -> Vec<Vec<u8>>
+    ensures { result ≡ v.now }
+{
+    let mut out = Vec::new();
+    for w in v {
+        out.push(copy(w.as_slice()));
+    }
+    out
+}
+
+/// (Wave 42) A copy of an element's attributes as css sees them.
+fn copy_cattrs(v: &[css::Attr]) -> Vec<css::Attr>
+    ensures { result ≡ v.now }
+{
+    let mut out = Vec::new();
+    for a in v {
+        out.push(css::Attr { name: copy(a.name.as_slice()), value: copy(a.value.as_slice()) });
+    }
+    out
+}
+
+/// (Wave 42) A copy of an element.
+fn copy_el(e: &El) -> El
+    ensures { result ≡ e.now }
+{
+    El { tag: copy(e.tag.as_slice()), id: copy(e.id.as_slice()), classes: copy_words(e.classes.as_slice()),
+         attrs: copy_cattrs(e.attrs.as_slice()), index: e.index }
+}
+
+/// (Wave 42) A copy of a list of elements.
+fn copy_els(v: &[El]) -> Vec<El>
+    ensures { result ≡ v.now }
+{
+    let mut out = Vec::new();
+    for e in v {
+        out.push(copy_el(e));
+    }
+    out
+}
+
+/// (Wave 42) A copy of the first `sy_cap` (32) elements of a list.
+fn copy_cap(v: &[El]) -> Vec<El>
+    ensures { result ≡ take specs.sy_cap v.now }
+{
+    if v.len() <= 32 {
+        return copy_els(v);
+    }
+    copy_els(&v[..32])
+}
+
+fn bump(s: &mut Sty, e: El)
+    ensures { s.new ≡ specs.sy_bump s.old e }
 {
     if s.frames.len() == 0 {
         s.top = inc(s.top);
+        cons_cap(e, &mut s.tsibs);
         return;
     }
     let f = s.frames.remove(0);
-    let Frame { style, decls, kids } = f;
-    put_frame(Frame { style, decls, kids: inc(kids) }, &mut s.frames);
+    let Frame { style, env, decls, kids, id, sibs } = f;
+    bump_fin(&mut s.fin, id, kids);
+    let mut sb = sibs;
+    cons_cap(e, &mut sb);
+    put_frame(Frame { style, env, decls, kids: inc(kids), id, sibs: sb }, &mut s.frames);
+}
+
+/// (Wave 42) The innermost open element's count in `fin` follows its new child (`specs.sy_fin`).
+fn bump_fin(fin: &mut Vec<usize>, id: usize, k: usize)
+    ensures { fin.new ≡ set fin.old id (specs.inc k) }
+{
+    if id < fin.len() {
+        fin[id] = inc(k);
+    }
+}
+
+/// (Wave 42) e first, then the first `sy_cap` (32) of the list.
+fn cons_cap(e: El, v: &mut Vec<El>)
+    ensures { v.new ≡ e ∷ take specs.sy_cap v.old }
+{
+    v.truncate(32);
+    put_el(e, v);
+}
+
+/// (Wave 42) The parent's final child count (`specs.sy_pcount`).
+fn pcount(s: &Sty) -> usize
+    ensures { result ≡ specs.sy_pcount s.now }
+{
+    if s.frames.len() == 0 {
+        return s.ctop;
+    }
+    let id = s.frames[0].id;
+    if id < s.cnts.len() { s.cnts[id] } else { 0 }
+}
+
+/// (Wave 42) The kin of an element about to be counted as a child (`specs.sy_kin_b`).
+fn kin_b(s: &Sty) -> Kin
+    ensures { result ≡ specs.sy_kin_b s.now }
+{
+    let before = if s.frames.len() == 0 { copy_cap(s.tsibs.as_slice()) } else { copy_cap(s.frames[0].sibs.as_slice()) };
+    Kin { before, count: pcount(s) }
+}
+
+/// (Wave 42) The kin of a void element in the state after its tag (`specs.sy_vkin`).
+fn vkin(s: &Sty) -> Kin
+    ensures { result ≡ specs.sy_vkin s.now }
+{
+    let sb = if s.frames.len() == 0 { s.tsibs.as_slice() } else { s.frames[0].sibs.as_slice() };
+    let before = if sb.len() == 0 { Vec::new() } else { copy_els(&sb[1..]) };
+    Kin { before, count: pcount(s) }
 }
 
 fn push(sh: &[Sheet], s: &mut Sty, e: El, d: Vec<Decl>)
     ensures { s.new ≡ specs.sy_push sh.now s.old e d }
 {
     let idx = kids(s.top, s.frames.as_slice());
-    bump(s);
+    let k = kin_b(s);
     let El { tag, id, classes, attrs, index: _ } = e;
-    put_el(El { tag, id, classes, attrs, index: idx }, &mut s.path);
+    let e1 = El { tag, id, classes, attrs, index: idx };
+    let ts = ets(&e1);
+    bump(s, copy_el(&e1));
+    put_el(e1, &mut s.path);
+    put_kin(k, &mut s.kins);
     let p = par(s.frames.as_slice());
-    let st = css::computed_ua(sh, s.path.as_slice(), d.as_slice(), &p);
-    put_frame(Frame { style: st, decls: d, kids: 0 }, &mut s.frames);
+    let env = css::env_k(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), penv(s.frames.as_slice()));
+    let st = css::computed_v(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), &p, env.as_slice());
+    let fid = s.fin.len();
+    s.fin.push(0);
+    put_frame(Frame { style: st, env, decls: d, kids: 0, id: fid, sibs: Vec::new() }, &mut s.frames);
 }
 
 fn pop(s: &mut Sty)
@@ -287,6 +587,9 @@ fn pop(s: &mut Sty)
     }
     if s.frames.len() > 0 {
         let _ = s.frames.remove(0);
+    }
+    if s.kins.len() > 0 {
+        let _ = s.kins.remove(0);
     }
 }
 
@@ -374,7 +677,9 @@ fn add(sh: &[Sheet], s: &mut Sty, n: &[u8], attrs: &[Attr])
     ensures { s.new ≡ specs.sy_add sh.now s.old n.now attrs.now }
 {
     if void(n) || s.path.len() >= 128 {
-        bump(s);
+        let El { tag, id, classes, attrs: ea, index: _ } = el_of(n, attrs);
+        let idx = kids(s.top, s.frames.as_slice());
+        bump(s, El { tag, id, classes, attrs: ea, index: idx });
         return;
     }
     push(sh, s, el_of(n, attrs), decls_of(attrs));
@@ -423,6 +728,9 @@ fn split_head(s: &mut Sty) -> El
     };
     if s.frames.len() > 0 {
         let _ = s.frames.remove(0);
+    }
+    if s.kins.len() > 0 {
+        let _ = s.kins.remove(0);
     }
     e
 }
@@ -698,10 +1006,15 @@ fn vstyle(sh: &[Sheet], s: &mut Sty, n: &[u8], attrs: &[Attr]) -> Style
     let idx = if k > 0 { k - 1 } else { 0 };
     let El { tag, id, classes, attrs: ea, index: _ } = el_of(n, attrs);
     let d = decls_of(attrs);
+    let ts = its_of(attrs);
     let p = par(s.frames.as_slice());
+    let k = vkin(s);
     put_el(El { tag, id, classes, attrs: ea, index: idx }, &mut s.path);
-    let st = css::computed_ua(sh, s.path.as_slice(), d.as_slice(), &p);
+    put_kin(k, &mut s.kins);
+    let env = css::env_k(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), penv(s.frames.as_slice()));
+    let st = css::computed_v(sh, s.path.as_slice(), s.kins.as_slice(), ts.as_slice(), d.as_slice(), &p, env.as_slice());
     let _ = s.path.remove(0);
+    let _ = s.kins.remove(0);
     st
 }
 
@@ -1121,7 +1434,7 @@ fn cb(out: &mut Vec<Token>, sh: &[Sheet], s: &Sty, t: &Token)
     match t {
         Token::Start(n, _) => {
             if opened(s, n.as_slice()) && !s.dn {
-                ctoks(out, &par(s.frames.as_slice()), css::content_k(sh, s.path.as_slice(), &[], 1));
+                ctoks(out, &par(s.frames.as_slice()), css::content_v(sh, s.path.as_slice(), s.kins.as_slice(), 1, penv(s.frames.as_slice())));
             }
         }
         Token::End(_) => {}
@@ -1137,7 +1450,7 @@ fn ca(out: &mut Vec<Token>, sh: &[Sheet], s: &Sty, t: &Token)
     match t {
         Token::End(n) => {
             if opened(s, n.as_slice()) && !s.dn {
-                ctoks(out, &par(s.frames.as_slice()), css::content_k(sh, s.path.as_slice(), &[], 2));
+                ctoks(out, &par(s.frames.as_slice()), css::content_v(sh, s.path.as_slice(), s.kins.as_slice(), 2, penv(s.frames.as_slice())));
             }
         }
         Token::Start(_, _) => {}
@@ -1193,10 +1506,38 @@ fn step(sh: &[Sheet], s: &mut Sty, out: &mut Vec<Token>, t: &Token)
     rest(sh, s, out, t, b2, e, mbv, v, was);
 }
 
-fn pass(sh: &[Sheet], toks: &[Token]) -> Vec<Token>
-    ensures { result ≡ specs.sy_pass sh.now specs.sy0 toks.now }
+fn sty0(cnts: Vec<usize>, ctop: usize) -> Sty
+    ensures { result ≡ specs.sy0k cnts ctop }
 {
-    let mut s = Sty { path: Vec::new(), frames: Vec::new(), top: 0, hide: 0, dn: false };
+    Sty { path: Vec::new(), frames: Vec::new(), top: 0, hide: 0, dn: false, kins: Vec::new(), tsibs: Vec::new(),
+          fin: Vec::new(), cnts, ctop }
+}
+
+/// (Wave 42) The first run (`specs.sy_first_run`): the state after the tokens with no sheets.
+fn first_run(toks: &[Token]) -> Sty
+    ensures { result ≡ specs.sy_first_run toks.now }
+{
+    let none: Vec<Sheet> = Vec::new();
+    let mut s = sty0(Vec::new(), 0);
+    for t in toks {
+        next(none.as_slice(), &mut s, t);
+    }
+    s
+}
+
+/// (Wave 42) The state the pass starts in (`specs.sy_init`): the first run's counts.
+fn init(toks: &[Token]) -> Sty
+    ensures { result ≡ specs.sy_init toks.now }
+{
+    let f = first_run(toks);
+    let Sty { path: _, frames: _, top, hide: _, dn: _, kins: _, tsibs: _, fin, cnts: _, ctop: _ } = f;
+    sty0(fin, top)
+}
+
+fn pass(sh: &[Sheet], s0: Sty, toks: &[Token]) -> Vec<Token>
+    ensures { result ≡ specs.sy_pass sh.now s0 toks.now }
+{
+    let mut s = s0;
     let mut out = Vec::new();
     for t in toks {
         step(sh, &mut s, &mut out, t);
@@ -1209,14 +1550,21 @@ fn pass(sh: &[Sheet], toks: &[Token]) -> Vec<Token>
 pub(crate) fn styled(toks: &[Token]) -> Vec<Token>
     ensures { result ≡ specs.styled toks.now }
 {
-    let sh = sheets(toks);
-    pass(sh.as_slice(), toks)
+    let sh = sheets(1008, toks);
+    pass(sh.as_slice(), init(toks), toks)
 }
 
 /// (Wave 27) The style pass with the linked sheets' texts (`specs.styled_x`).
 pub(crate) fn styled_x(ext: &[Vec<u8>], toks: &[Token]) -> Vec<Token>
     ensures { result ≡ specs.styled_x ext.now toks.now }
 {
-    let sh = sheets_x(ext, toks);
-    pass(sh.as_slice(), toks)
+    styled_xw(1008, ext, toks)
+}
+
+/// (Wave 42) The same for a text column `w` CSS pixels wide (`specs.styled_xw`).
+pub(crate) fn styled_xw(w: u32, ext: &[Vec<u8>], toks: &[Token]) -> Vec<Token>
+    ensures { result ≡ specs.styled_xw w ext.now toks.now }
+{
+    let sh = sheets_x(w, ext, toks);
+    pass(sh.as_slice(), init(toks), toks)
 }

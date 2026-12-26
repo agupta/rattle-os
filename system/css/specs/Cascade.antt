@@ -13,7 +13,11 @@ from native.List use
 from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
-from Rattle.css.types use Decl, Rule, Sheet, Style, Win, El, Kin
+from Rattle.css.types use Decl, Rule, Sheet, Style, Win, El, Kin, Var, Cw
+from Rattle.css.specs.Sheet use sub, var_depth, or_unset
+from Rattle.css.specs.Value use decl_of, content_val
+from Rattle.css.specs.Bytes use eq_bytes
+from Rattle.css.specs.Words use k_unset
 from Rattle.css.specs.Match use rule_match_k, rule_match_e
 
 -- ---- Winners
@@ -189,3 +193,138 @@ ct_text (Some x) = Some x.1
 
 abbrev pub content_k : List Sheet → List El → List Kin → ℕ → Option (List ℕ)
 content_k sheets path ks e = ct_text (foldl (ct_sheet path ks e) None sheets)
+
+-- ---- (Wave 42) Custom properties per element (CSS Custom Properties 1)
+--
+-- Sheets read in per-element mode (Sheet.antt `parse_vw`, `parse_inline_v`) keep custom
+-- properties (property 21, texts i and i + 1 of their rule: name and value) and declarations
+-- with var() (kind 4, texts i and i + 1: the name and the value as written) for the cascade.
+--
+-- An element's custom properties (`env_k`): for each name, the winning declaration among the
+-- rules whose selectors match it and its style attribute's (ranked as `offer` ranks, the last of
+-- greatest rank winning; origins are not told apart: html's built-in sheet has none); its value
+-- has its var()s substituted (Sheet.antt `sub`, at most `var_depth` levels) against the
+-- element's own custom properties as declared, over its parent's; a name whose substitution
+-- fails (a cycle, an unbound name without fallback, too deep) is unbound on the element
+-- (invalid at computed-value time: the guaranteed-invalid value, so var() of it takes its
+-- fallback), and every other name keeps its parent's value (custom properties inherit). The
+-- environment is a list of `Var`, the last binding of a name counting (`vlook`).
+--
+-- A pending declaration (kind 4) of property p is, for the element, the declaration that its
+-- name and its value with var()s substituted against the element's environment give for p
+-- (`decl_of`, the last one for p), with its own rank; if that gives none (the substitution
+-- failed or the value is invalid), `unset` for p (CSS: invalid at computed-value time). So the
+-- winner is chosen among the pending declarations as written, then substituted (Custom
+-- Properties 1, 3.1).
+
+abbrev pub cw_st : Cw → List Cw × Bool → Cw → List Cw × Bool
+cw_st c p w = cond (eq_bytes w.name c.name) (p.0 ++ [ cond (leb w.rank c.rank) c w ], true) (p.0 ++ [ w ], p.1)
+
+-- A custom property's declaration offered: it replaces the winner so far of its name if that
+-- winner's rank is at most its own; a new name is added at the end.
+abbrev pub cw_offer : List Cw → Cw → List Cw
+cw_offer ws c = cond (foldl (cw_st c) ([], false) ws).1 (foldl (cw_st c) ([], false) ws).0 (ws ++ [ c ])
+
+abbrev pub cw_decl : Bool → ℕ → List (List ℕ) → List Cw → Decl → List Cw
+cw_decl att sp ts ws d =
+    cond (eqb d.prop 21) (cw_offer ws (record { name = get_or ts d.value []; value = get_or ts (d.value + 1) []; rank = rank att sp d })) ws
+
+abbrev pub cw_rule : List El → List Kin → List Cw → Rule → List Cw
+cw_rule path ks ws r = elim (rule_match_k r.selectors path ks) [ None ↦ ws | Some sp ↦ foldl (cw_decl false sp r.texts) ws r.decls ]
+
+abbrev pub cw_sheet : List El → List Kin → List Cw → Sheet → List Cw
+cw_sheet path ks ws s = foldl (cw_rule path ks) ws s.rules
+
+abbrev pub cws_k : List Sheet → List El → List Kin → List (List ℕ) → List Decl → List Cw
+cws_k sheets path ks its inline = foldl (cw_decl true 0 its) (foldl (cw_sheet path ks) [] sheets) inline
+
+abbrev pub cw_vars : List Cw → List Var
+cw_vars [] = []
+cw_vars (c ∷ cs) = record { name = c.name; value = c.value } ∷ cw_vars cs
+
+abbrev pub cw_has : List ℕ → List Cw → Bool
+cw_has n [] = false
+cw_has n (c ∷ cs) = eq_bytes c.name n || cw_has n cs
+
+-- The parent's bindings of the names the element does not declare.
+abbrev pub vkeep : List Cw → List Var → List Var
+vkeep cs [] = []
+vkeep cs (v ∷ vs) = cond (cw_has v.name cs) (vkeep cs vs) (v ∷ vkeep cs vs)
+
+-- The element's own declarations, substituted against `raw`; the failed ones dropped.
+abbrev pub vres : List Var → List Cw → List Var
+vres raw [] = []
+vres raw (c ∷ cs) = elim (sub var_depth raw c.value) [ None ↦ vres raw cs | Some v ↦ record { name = c.name; value = v } ∷ vres raw cs ]
+
+abbrev pub env_of : List Var → List Cw → List Var
+env_of penv cs = vkeep cs penv ++ vres (penv ++ cw_vars cs) cs
+
+-- The element's custom properties, given its parent's `penv`.
+abbrev pub env_k : List Sheet → List El → List Kin → List (List ℕ) → List Decl → List Var → List Var
+env_k sheets path ks its inline penv = env_of penv (cws_k sheets path ks its inline)
+
+-- The last declaration of property p in a list.
+abbrev pub pk_step : ℕ → Option Decl → Decl → Option Decl
+pk_step p o x = cond (eqb x.prop p) (Some x) o
+
+abbrev pub pick_last : ℕ → List Decl → Option Decl
+pick_last p ds = foldl (pk_step p) None ds
+
+abbrev pub eff_with : Decl → Option Decl → Option Decl → Decl
+eff_with d None None = record d { kind = 2; value = 0 }
+eff_with d None (Some u) = record d { kind = u.kind; value = u.value }
+eff_with d (Some x) u = record d { kind = x.kind; value = x.value }
+
+-- The declaration a pending one is for the element with the environment `env` (others as they
+-- are; a pending `content` is read by `ct_offer_v`).
+abbrev pub eff : List Var → List (List ℕ) → Decl → Decl
+eff env ts d =
+    cond (eqb d.kind 4 && not (eqb d.prop 20))
+        (eff_with d (pick_last d.prop (decl_of (get_or ts d.value []) (or_unset (sub var_depth env (get_or ts (d.value + 1) [])))))
+                    (pick_last d.prop (decl_of (get_or ts d.value []) k_unset)))
+        d
+
+abbrev pub offer_v : List Var → List (List ℕ) → Bool → ℕ → List Win → Decl → List Win
+offer_v env ts att sp ws d = offer att sp ws (eff env ts d)
+
+abbrev pub rule_v : List Var → List El → List Kin → List Win → Rule → List Win
+rule_v env path ks ws r =
+    elim (rule_match_k r.selectors path ks) [ None ↦ ws | Some sp ↦ foldl (offer_v env r.texts false sp) ws r.decls ]
+
+abbrev pub sheet_v : List Var → List El → List Kin → List Win → Sheet → List Win
+sheet_v env path ks ws s = foldl (rule_v env path ks) ws s.rules
+
+abbrev pub wins_v : List Var → List Sheet → List El → List Kin → List (List ℕ) → List Decl → List Win
+wins_v env sheets path ks its inline = foldl (offer_v env its true 0) (foldl (sheet_v env path ks) wins0 sheets) inline
+
+-- The computed style with the element's environment `env` (from `env_k`), the first sheet the
+-- user agent's.
+abbrev pub computed_vo : List Sheet → List Sheet → List El → List Kin → List (List ℕ) → List Decl → Style → List Var → Style
+computed_vo ua au path ks its inline par env =
+    resolve (picks (wins_v env ua path ks [] []) (wins_v env au path ks its inline)) par
+
+abbrev pub computed_v : List Sheet → List El → List Kin → List (List ℕ) → List Decl → Style → List Var → Style
+computed_v sheets path ks its inline par env = computed_vo (take 1 sheets) (drop 1 sheets) path ks its inline par env
+
+-- Generated content with the environment: a pending `content` is its value with var()s
+-- substituted, read as `content` (`none`, `normal`, a failed substitution or an invalid value:
+-- the empty text).
+abbrev pub ct_val_v : List Var → List (List ℕ) → Decl → List ℕ
+ct_val_v env ts d =
+    cond (eqb d.kind 4)
+        (elim (sub var_depth env (get_or ts (d.value + 1) [])) [
+          | None ↦ []
+          | Some v ↦ elim (content_val v) [ None ↦ [] | Some tv ↦ tv.0 ] ])
+        (get_or ts d.value [])
+
+abbrev pub ct_offer_v : List Var → ℕ → List (List ℕ) → Option (ℕ × List ℕ) → Decl → Option (ℕ × List ℕ)
+ct_offer_v env sp ts o d = cond (eqb d.prop 20 && ct_beats o (rank false sp d)) (Some (rank false sp d, ct_val_v env ts d)) o
+
+abbrev pub ct_rule_v : List Var → List El → List Kin → ℕ → Option (ℕ × List ℕ) → Rule → Option (ℕ × List ℕ)
+ct_rule_v env path ks e o r = elim (rule_match_e r.selectors path ks e) [ None ↦ o | Some sp ↦ foldl (ct_offer_v env sp r.texts) o r.decls ]
+
+abbrev pub ct_sheet_v : List Var → List El → List Kin → ℕ → Option (ℕ × List ℕ) → Sheet → Option (ℕ × List ℕ)
+ct_sheet_v env path ks e o s = foldl (ct_rule_v env path ks e) o s.rules
+
+abbrev pub content_v : List Sheet → List El → List Kin → ℕ → List Var → Option (List ℕ)
+content_v sheets path ks e env = ct_text (foldl (ct_sheet_v env path ks e) None sheets)

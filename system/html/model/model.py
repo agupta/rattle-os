@@ -647,9 +647,10 @@ UA = ("b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,
 VOID = ("br", "img", "input", "hr", "meta", "link", "wbr", "area", "base", "col", "embed", "param", "source", "track")
 
 # (Wave 37) The cascade is css's own model (`system/css/model/css_model.py`: its sheet reader,
-# selector matching and `computed_ua`, the first sheet the user agent's origin), with no sibling
-# kin (html gives none). A style is css_model's dict; the names this model used before are kept
-# as aliases.
+# selector matching and `computed_ua`, the first sheet the user agent's origin). (Wave 42) With
+# each element's kin: its element siblings before it, nearest first (at most 32), and its
+# parent's final element child count, which a first run over the same events counts. A style is
+# css_model's dict; the names this model used before are kept as aliases.
 
 
 def alias(st):
@@ -707,6 +708,22 @@ def is_slink(ev):
 
 def sheet_links(events):
     return [dict(reversed(ev[2]))["href"] or "" for ev in events if is_slink(ev)]
+
+
+def sheet_imports(events, ext=()):
+    """(Wave 42) html's sheet_imports: for each page sheet in document order (style elements, and
+    linked sheets with a text in ext), its @import addresses, each with 0 (a style element: relative
+    to the page) or k + 1 (linked sheet k, relative to that sheet's address)."""
+    out, prev, ext, k = [], None, list(ext), 0
+    for ev in events:
+        if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
+            out += [(0, u) for u in css_model.imports(ev[1].encode("utf-8", "surrogateescape"))]
+        if is_slink(ev):
+            k += 1
+            if ext:
+                out += [(k, u) for u in css_model.imports(ext.pop(0).encode("utf-8", "surrogateescape"))]
+        prev = ev
+    return out
 
 
 # ---- (Wave 37) Properties written into the builder's tokens (html's specs/Style.antt, wave 37)
@@ -810,36 +827,67 @@ def bctl(n):
     return n in CONTROLS or n not in BREAK
 
 
-def css_pass(events, ext=()):
+def css_pass(events, ext=(), width=1008, imps=()):
+    """(Wave 42) Two runs: the first counts every element's children (by its number), the second
+    gives each element its parent's final count."""
+    counts = {}
+    css_run(events, ext, counts, {}, width, imps)
+    return css_run(events, ext, {}, counts, width, imps)
+
+
+def css_run(events, ext, fin, counts, width=1008, imps=()):
     def sheet(text):
-        return css_model.parse(text.encode("utf-8", "surrogateescape"))
+        """(Wave 42) Read for a text column `width` CSS pixels wide."""
+        return css_model.parse_vw(text.encode("utf-8", "surrogateescape"), width)
     sheets, prev = [sheet(UA)], None
     ext = list(ext)
+    imps = list(imps)
+
+    def add(text):
+        """(Wave 42) A page sheet, after the sheets its @import rules name (the next texts of imps)."""
+        n = len(css_model.imports(text.encode("utf-8", "surrogateescape")))
+        for t in imps[:n]:
+            sheets.append(sheet(t))
+        del imps[:n]
+        sheets.append(sheet(text))
     for ev in events:
         if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
-            sheets.append(sheet(ev[1]))
+            add(ev[1])
         if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
-            sheets.append(sheet(ext.pop(0)))
+            add(ext.pop(0))
         prev = ev
-    # stack: [el, style, cel, kids], innermost last; el = (tag, classes, id) as before
-    out, stack, hide, shown_hidden, top_kids = [], [], 0, False, [0]
+    # stack: [el, style, cel, kids, kin, id, sibs, env], innermost last; el = (tag, classes, id) as before
+    out, stack, hide, shown_hidden, top_kids, top_sibs, nid = [], [], 0, False, [0], [[]], [0]
 
     def cel_of(tag, attrs, index):
         d = dict(reversed(attrs))
         enc = lambda v: (v or "").encode("utf-8", "surrogateescape")
         return (enc(tag), enc(d.get("id")), enc(d.get("class")).split(), [(enc(k), enc(v)) for k, v in attrs], index)
 
-    def bump(st):
+    def bump(st, tag, attrs):
+        """Count a new child of the innermost open element; return its index and kin."""
         if st:
+            i, sibs, cnt = st[-1][3], st[-1][6], counts.get(st[-1][5], 0)
             st[-1][3] += 1
-            return st[-1][3] - 1
-        top_kids[0] += 1
-        return top_kids[0] - 1
+            fin[st[-1][5]] = st[-1][3]
+            st[-1][6] = [cel_of(tag, attrs, i)] + sibs[:32]
+        else:
+            i, sibs, cnt = top_kids[0], top_sibs[0], counts.get("top", 0)
+            top_kids[0] += 1
+            fin["top"] = top_kids[0]
+            top_sibs[0] = [cel_of(tag, attrs, i)] + sibs[:32]
+        return i, (sibs[:32], cnt)
 
-    def style_of(tag, attrs, st, index):
+    def style_env(tag, attrs, st, index, kin):
+        """(Wave 42) The element's style and its custom properties (css_model env_k, from the parent's)."""
         path = [cel_of(tag, attrs, index)] + [e[2] for e in reversed(st)]
-        inline = css_model.parse_declarations(((dict(reversed(attrs)).get("style")) or "").encode("utf-8", "surrogateescape"))
-        return alias(css_model.computed_ua(sheets, path, inline, st[-1][1] if st else INITIAL))
+        kins = [kin] + [e[4] for e in reversed(st)]
+        inline, its = css_model.parse_inline_v(((dict(reversed(attrs)).get("style")) or "").encode("utf-8", "surrogateescape"))
+        env = css_model.env_k(sheets, path, kins, its, inline, st[-1][7] if st else [])
+        return alias(css_model.computed_v(sheets, path, kins, its, inline, st[-1][1] if st else INITIAL, env)), env
+
+    def style_of(tag, attrs, st, index, kin):
+        return style_env(tag, attrs, st, index, kin)[0]
 
     def par():
         return stack[-1][1] if stack else INITIAL
@@ -848,7 +896,8 @@ def css_pass(events, ext=()):
         return hide == 0 and stack and stack[-1][0][0] == tag
 
     def content(e):
-        c = css_model.content_k(sheets, [x[2] for x in reversed(stack)], [], e)
+        c = css_model.content_v(sheets, [x[2] for x in reversed(stack)], [x[4] for x in reversed(stack)], e,
+                                stack[-1][7] if stack else [])
         return None if c is None else c.decode("utf-8", "surrogateescape")
 
     for ev in events:
@@ -878,12 +927,14 @@ def css_pass(events, ext=()):
         elif hide:
             pass
         elif kind in ("start", "startend"):
-            i = bump(stack)
+            i, kin = bump(stack, tag, ev[2])
             if tag in VOID:
-                vstyle = style_of(tag, ev[2], stack, i)
+                vstyle = style_of(tag, ev[2], stack, i, kin)
                 vh = vstyle["display"] == 3
             else:
-                stack.append([el_of(tag, ev[2]), style_of(tag, ev[2], stack, i), cel_of(tag, ev[2], i), 0])
+                sty, env = style_env(tag, ev[2], stack, i, kin)
+                stack.append([el_of(tag, ev[2]), sty, cel_of(tag, ev[2], i), 0, kin, nid[0], [], env])
+                nid[0] += 1
         elif kind == "end":
             names = [e[0][0] for e in stack]
             if tag in names:
@@ -942,15 +993,26 @@ def links_of(html_bytes):
     return [t.encode("utf-8", "surrogateescape") for t in sheet_links(merge(r.events))]
 
 
-def page(html_bytes, base, ext=()):
+def imports_of(html_bytes, ext=()):
+    """(Wave 42) html's page_sheet_imports: (source, address) of each @import of the page's sheets."""
+    r = Recorder()
+    r.feed(html_bytes.decode("utf-8", "surrogateescape"))
+    r.close()
+    ext = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in ext]
+    return [(k, u) for k, u in sheet_imports(merge(r.events), ext)]
+
+
+def page(html_bytes, base, ext=(), columns=126, imps=()):
+    """(Wave 42) `columns`: the text column's width in cells (html's `page_c`; 8 CSS px a cell)."""
     r = Recorder()
     r.feed(html_bytes.decode("utf-8", "surrogateescape"))
     r.close()
     m = Model(base)
     evs = merge(r.events)
     ext = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in ext]
+    imps = [e.decode("utf-8", "surrogateescape") if isinstance(e, bytes) else e for e in imps]
     if has_css(r.events) or ext:
-        evs = css_pass(evs, ext)
+        evs = css_pass(evs, ext, 8 * min(columns, 536870911), imps)
     for ev in evs:
         if ev[0] == "start":
             m.handle_starttag(ev[1], ev[2])

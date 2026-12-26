@@ -530,6 +530,10 @@ def fin_fn(s):
         t = nth_of(s.buf)
         if t is None: go_bad(s)
         else: s.cur = s.cur + [("nth",) + t]; s.mode, s.buf = 0, b""
+    elif s.fname == b"nth-last-child":   # wave 42
+        t = nth_of(s.buf)
+        if t is None: go_bad(s)
+        else: s.cur = s.cur + [("nthl",) + t]; s.mode, s.buf = 0, b""
     elif s.fname == b"not": go_bad(s)
     else: s.cur = s.cur + [("never",)]; s.mode, s.buf = 0, b""
 
@@ -766,6 +770,7 @@ class Lx:
     def __init__(self, width=COLUMN_PX):
         self.width, self.imps = width, []
         self.vars, self.root = {}, False
+        self.pv = False  # (wave 42) per-element mode
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
@@ -794,6 +799,7 @@ class Lx:
         self.mode, self.pre, self.buf, self.val, self.decls, self.texts = 3, self.buf, b"", b"", [], []
 
     def end_decl(self):
+        if self.pv: return self.end_decl_v()
         c = content_val(self.val) if not self.inline and is_content(self.buf) else None
         v = sub(VAR_DEPTH, self.vars, self.val)
         self.mode = 3; self.decls = self.decls + decl_of(self.buf, b"unset" if v is None else v)
@@ -802,6 +808,31 @@ class Lx:
             self.texts = self.texts + [c[0]]
         n = no_ws(self.buf)
         if self.root and not self.inline and len(n) >= 3 and n[:2] == b"--": self.vars[n] = self.val
+        self.buf = self.val = b""
+
+    def end_decl_v(self):
+        """(Wave 42) Sheet.antt end_decl_v: custom properties (21) and declarations with var() (kind 4)
+        are kept with their texts for the cascade."""
+        n = no_ws(self.buf)
+        i = min(len(self.texts), 4294967295)
+        ws = words(self.val)
+        imp = len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important"
+        if len(n) >= 3 and n[:2] == b"--":
+            body = self.val[:self.val.rindex(b"!")] if imp else self.val
+            self.decls = self.decls + [(21, 0, i, imp)]
+            self.texts = self.texts + [n, body]
+        elif sub(1, {}, self.val) is None:
+            ps = [d[0] for d in decl_of(self.buf, b"inherit")]
+            if not self.inline and is_content(self.buf): ps.append(20)
+            self.decls = self.decls + [(p, 4, i, imp) for p in ps]
+            self.texts = self.texts + [self.buf, self.val]
+        else:
+            c = content_val(self.val) if not self.inline and is_content(self.buf) else None
+            self.decls = self.decls + decl_of(self.buf, self.val)
+            if c is not None:
+                self.decls = self.decls + [(20, 0, i, c[1])]
+                self.texts = self.texts + [c[0]]
+        self.mode = 3
         self.buf = self.val = b""
 
     def close_rule(self):
@@ -864,9 +895,10 @@ class Lx:
             self.slash = b == 47
             self.structural(b)
 
-def run(b, width=COLUMN_PX):
+def run(b, width=COLUMN_PX, pv=False):
     if b.startswith(b"\xef\xbb\xbf"): b = b[3:]
     s = Lx(width)
+    s.pv = pv
     for c in b: s.step(c)
     if s.mode == 3: s.close_rule()
     elif s.mode == 4: s.end_decl(); s.close_rule()
@@ -881,6 +913,16 @@ def parse_declarations(b):
     for c in b: s.step(c)
     if s.mode == 4: s.end_decl()
     return s.decls[:MAX_DECLS]
+
+# (Wave 42) Per-element mode.
+def parse_vw(b, width): return run(b, width, True).rules
+def parse_v(b): return run(b, COLUMN_PX, True).rules
+
+def parse_inline_v(b):
+    s = Lx(); s.mode, s.inline, s.pv = 3, True, True
+    for c in b: s.step(c)
+    if s.mode == 4: s.end_decl()
+    return s.decls[:MAX_DECLS], s.texts
 
 # ---- Match.antt. An element is (tag, id, [class], [(name, value)], index).
 
@@ -919,9 +961,12 @@ def simple_ok(x, e, c, r):
     if k == "disabled":
         return attr_value(attrs, b"disabled") is not None and \
             tag in (b"button", b"input", b"select", b"textarea", b"optgroup", b"option", b"fieldset")
-    if k == "nth":
+    if k in ("nth", "nthl"):
         _, an, a, bn, b = x
         i = index + 1
+        if k == "nthl":   # wave 42: counted from the last child; needs the count
+            if not index < c: return False
+            i = c - index
         av = -a if an else a
         bv = -b if bn else b
         if av == 0: return i == bv
@@ -1129,6 +1174,9 @@ def simple_text(x):
     if k == "nth":
         _, an, a, bn, b = x
         return b":nth-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
+    if k == "nthl":
+        _, an, a, bn, b = x
+        return b":nth-last-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
     names = {"link": b"link", "first": b"first-child", "last": b"last-child", "only": b"only-child", "root": b"root",
              "checked": b"checked", "disabled": b"disabled"}
     return b":" + names.get(k, b"never")
@@ -1148,3 +1196,90 @@ def print_sheet(rules):
     for sels, decls, texts in rules:
         out += b", ".join(sel_text(s) for s in sels) + b"{" + b"".join(decl_text_t(texts, d) for d in decls) + b"}\n"
     return out
+
+
+# ---- (Wave 42) Cascade.antt: custom properties per element. An environment is a list of
+# (name, value), the last binding of a name counting.
+
+def env_dict(env):
+    d = {}
+    for n, v in env: d[n] = v
+    return d
+
+def text_at(ts, i): return ts[i] if i < len(ts) else b""
+
+def env_k(sheets, path, kin, its, inline, penv):
+    cws = []  # [name, value, rank]
+    def offer(att, sp, ts, d):
+        prop, kind, value, imp = d
+        if prop != 21: return
+        c = [text_at(ts, value), text_at(ts, value + 1), (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp]
+        for k, w in enumerate(cws):
+            if w[0] == c[0]:
+                if w[2] <= c[2]: cws[k] = c
+                break
+        else:
+            cws.append(c)
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match(sels, path, kin)
+            if sp is not None:
+                for d in decls: offer(False, sp, texts, d)
+    for d in inline: offer(True, 0, its, d)
+    names = {c[0] for c in cws}
+    raw = env_dict(list(penv) + [(c[0], c[1]) for c in cws])
+    out = [(n, v) for n, v in penv if n not in names]
+    for n, v, _ in cws:
+        r = sub(VAR_DEPTH, raw, v)
+        if r is not None: out.append((n, r))
+    return out
+
+def eff(env, ts, d):
+    prop, kind, value, imp = d
+    if kind != 4 or prop == 20: return d
+    name, v = text_at(ts, value), sub(VAR_DEPTH, env_dict(env), text_at(ts, value + 1))
+    a = [x for x in decl_of(name, b"unset" if v is None else v) if x[0] == prop]
+    u = [x for x in decl_of(name, b"unset") if x[0] == prop]
+    if a: return (prop, a[-1][1], a[-1][2], imp)
+    if u: return (prop, u[-1][1], u[-1][2], imp)
+    return (prop, 2, 0, imp)
+
+def wins_v(env, sheets, path, kin, its, inline):
+    wins = [None] * 20
+    def offer(att, sp, d):
+        prop, kind, value, imp = d
+        r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
+        if prop < 20 and (wins[prop] is None or wins[prop][0] <= r):
+            wins[prop] = (r, kind, value)
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match(sels, path, kin)
+            if sp is not None:
+                for d in decls: offer(False, sp, eff(env, texts, d))
+    for d in inline: offer(True, 0, eff(env, its, d))
+    return wins
+
+def computed_v(sheets, path, kin, its, inline, par, env):
+    u = wins_v(env, sheets[:1], path, kin, [], [])
+    a = wins_v(env, sheets[1:], path, kin, its, inline)
+    return resolve([uw if (uw is not None and uw[0] >= 2 ** 31) else (aw if aw is not None else uw)
+                    for uw, aw in zip(u, a)], par)
+
+def content_v(sheets, path, kin, e, env):
+    best = None
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match_e(sels, path, kin, e)
+            if sp is None: continue
+            for prop, kind, value, imp in decls:
+                if prop != 20: continue
+                r = (2 ** 31 if imp else 0) + sp
+                if best is None or best[0] <= r:
+                    if kind == 4:
+                        v = sub(VAR_DEPTH, env_dict(env), text_at(texts, value + 1))
+                        cv = None if v is None else content_val(v)
+                        t = b"" if cv is None else cv[0]
+                    else:
+                        t = text_at(texts, value)
+                    best = (r, t)
+    return None if best is None else best[1]

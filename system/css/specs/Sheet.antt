@@ -30,7 +30,8 @@ from Rattle.css.specs.Words use k_root_sel, k_html, k_var, k_unset, k_min_width,
     k_url_open
 from Rattle.css.types use Decl, Rule, Selector, Lx, Mq, Var, Vs
 from Rattle.css.specs.Bytes use is_ws, lows, eq_bytes, starts, byte, words, is_name
-from Rattle.css.specs.Value use decl_of, content_val, is_content, num, num_ok, px_of
+from Rattle.css.specs.Value use decl_of, content_val, is_content, num, num_ok, px_of, imp_of
+from Rattle.css.specs.Words use k_inherit
 from Rattle.css.specs.Select use selectors, strip_cdo
 
 -- ---- Limits
@@ -274,7 +275,7 @@ or_unset (Some v) = v
 
 abbrev pub lx0 : Lx
 lx0 = record { mode = 0; media = 0; inline = false; quote = 0; esc = false; incom = false; star = false; slash = false;
-    stack = []; buf = []; val = []; pre = []; decls = []; rules = []; texts = []; width = column_px; imps = []; vars = []; root = false }
+    stack = []; buf = []; val = []; pre = []; decls = []; rules = []; texts = []; width = column_px; imps = []; vars = []; root = false; pv = false }
 
 -- A byte goes to the text being read: the value in mode 4, `buf` in modes 1, 2, 3.
 abbrev pub put : Lx → ℕ → Lx
@@ -341,9 +342,58 @@ cval s = cond (not s.inline && is_content s.buf) (content_val s.val) None
 abbrev pub vbind : Lx → List Var
 vbind s = cond (s.root && not s.inline && is_custom (drop_spaces s.buf)) [ record { name = drop_spaces s.buf; value = s.val } ] []
 
-abbrev pub end_decl : Lx → Lx
-end_decl s = record s { mode = 3; decls = s.decls ++ decl_of s.buf (or_unset (sub var_depth s.vars s.val)) ++ cdecl s (cval s);
+abbrev pub end_decl_0 : Lx → Lx
+end_decl_0 s = record s { mode = 3; decls = s.decls ++ decl_of s.buf (or_unset (sub var_depth s.vars s.val)) ++ cdecl s (cval s);
     texts = s.texts ++ ctext (cval s); vars = s.vars ++ vbind s; buf = []; val = [] }
+
+-- ---- (Wave 42) Custom properties per element (CSS Custom Properties 1, 2 and 3)
+--
+-- When the reader is in per-element mode (`pv`: `parse_vw`, `parse_inline_v`), nothing is
+-- substituted when a declaration is read; the cascade does it per element (Cascade.antt, "(Wave
+-- 42)"). A declaration is kept as:
+-- - a custom property `--name: value` (in any rule or style attribute): property 21, its value
+--   the index i of two texts of the rule: the name (white space dropped) and the value (before
+--   its `!important`, if any); `!important` read as for other properties;
+-- - a declaration whose value has a `var(` (`has_var`: substitution with no variables and one
+--   level fails): property p, kind 4 (pending), value i, for each property p the name gives
+--   (those `decl_of name "inherit"` gives, and `content`, 20, in a rule's block), the two texts
+--   the name and the whole value as written; `!important` read from the value as written;
+-- - any other declaration as before (no var() in it, so substitution changed nothing).
+abbrev pub has_var : List ℕ → Bool
+has_var v = elim (sub 1 [] v) [ None ↦ true | Some _ ↦ false ]
+
+-- (bytes before the last '!' so far, bytes from it on)
+abbrev pub vb_step : List ℕ × List ℕ → ℕ → List ℕ × List ℕ
+vb_step p c = cond (eqb c 33) (p.0 ++ p.1, [ 33 ]) (p.0, p.1 ++ [ c ])
+
+-- The value before its last '!' if it ends with `!important`.
+abbrev pub vbody : List ℕ → List ℕ
+vbody v = cond (imp_of (words v)) (foldl vb_step ([], []) v).0 v
+
+abbrev pub pend_of : ℕ → Bool → List Decl → List Decl
+pend_of i imp [] = []
+pend_of i imp (d ∷ r) = record { prop = d.prop; kind = 4; value = i; important = imp } ∷ pend_of i imp r
+
+abbrev pub pend_ct : Lx → List Decl
+pend_ct s = cond (not s.inline && is_content s.buf) [ record { prop = 20; kind = 0; value = 0; important = false } ] []
+
+abbrev pub vdecls : Lx → List Decl
+vdecls s =
+    cond (is_custom (drop_spaces s.buf))
+        [ record { prop = 21; kind = 0; value = min (length s.texts) 4294967295; important = imp_of (words s.val) } ]
+    (cond (has_var s.val) (pend_of (min (length s.texts) 4294967295) (imp_of (words s.val)) (decl_of s.buf k_inherit ++ pend_ct s))
+    (decl_of s.buf s.val ++ cdecl s (cval s)))
+
+abbrev pub vtexts : Lx → List (List ℕ)
+vtexts s =
+    cond (is_custom (drop_spaces s.buf)) [ drop_spaces s.buf, vbody s.val ]
+    (cond (has_var s.val) [ s.buf, s.val ] (ctext (cval s)))
+
+abbrev pub end_decl_v : Lx → Lx
+end_decl_v s = record s { mode = 3; decls = s.decls ++ vdecls s; texts = s.texts ++ vtexts s; buf = []; val = [] }
+
+abbrev pub end_decl : Lx → Lx
+end_decl s = cond s.pv (end_decl_v s) (end_decl_0 s)
 
 abbrev pub close_rule : Lx → Lx
 close_rule s = record s { mode = 0; rules = add_rule s.rules (rule_of s.pre s.decls s.texts); pre = []; decls = []; buf = [];
@@ -441,3 +491,15 @@ finish_inline s = cond (eqb s.mode 4) (end_decl s) s
 
 abbrev pub parse_declarations : List ℕ → List Decl
 parse_declarations b = take MAX_DECLS (finish_inline (foldl step lx_inline b)).decls
+
+-- (Wave 42) In per-element mode (custom properties and var() kept for the cascade): a sheet with
+-- a text column `w` CSS pixels wide, and a style attribute's declarations with their texts.
+abbrev pub parse_vw : ℕ → List ℕ → List Rule
+parse_vw w b = (finish (foldl step (record lx0 { width = w; pv = true }) (strip_bom b))).rules
+
+abbrev pub parse_v : List ℕ → List Rule
+parse_v b = parse_vw column_px b
+
+abbrev pub parse_inline_v : List ℕ → List Decl × List (List ℕ)
+parse_inline_v b = (take MAX_DECLS (finish_inline (foldl step (record lx_inline { pv = true }) b)).decls,
+    (finish_inline (foldl step (record lx_inline { pv = true }) b)).texts)

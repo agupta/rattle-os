@@ -2037,3 +2037,35 @@ From `image` on the display:
   stdin. Give the build `< /dev/null` (mutation scripts).
 - **gfx's `glyph_pixel` is not exported**; `gfx::FONT` is, and `FONT[g * 16 + gy]` with `g ≤ 95`,
   `gy < 16` needs no proof (the array's length is in its type).
+- **(csskin) A state that needs a value only known later (a parent's final child count) can
+  run twice**: a first fold over the same input with no sheets records the counts by element
+  number, the second starts from them (`html` `sy_init`, `sy0k`). The invariant about the second
+  run (`KinOk`) is then a plain fold induction; that both runs build the same tree is a separate
+  claim (tested there, not proved).
+- **(csskin) `length` of a cons does not reduce inside `eqb (length (f ∷ fs)) 0`** under the
+  tactic: write a helper that pattern-matches the list (`sy_tsb e ts [] = …; sy_tsb e ts (f ∷ _) =
+  …`) instead of testing the length.
+- **(csskin) A record literal under `≡` needs its type**: `◌≡◌ {A = Kin} (get_or ks 0 kin0)
+  (record { before = …; count = … })`; a `let` with an explicit type helps where `_` cannot be
+  inferred (`let s1 : Sty = …`).
+- **(csskin) `set` on a list (`native.List`) in an `ensures`**: import it in the code's `ghost {}`
+  and add `set_of_length-le` to the crate's ruleset; then `fin.new ≡ set fin.old id k` from an
+  index check and `v[id] = k` proves by default.
+- **(csskin) Adding a field to a struct that the old functions build**: put a mode flag in the
+  struct (`Lx.pv`), define the step as `cond s.pv (new s) (old s)` with the old body renamed, and
+  set the flag `false` in the old initial states: every old spec and lemma keeps its meaning by
+  definition, and the new entry points set it `true`.
+- **(csskin) `&mut` argument in a loop invariant**: its current value is `now.ws.old`, its value
+  at entry `now.args.ws.old`; a by-value `Vec` argument read in the loop is `now.args.ws`.
+- **(csskin) Edits while a long `rbuild test` runs can land in it** (or not): when you start a
+  new item during a run, either wait or rerun afterwards before you commit.
+- **(csskin) A `refl` that needs `[] ++ x ≡ x` under a function of `[]`**: `sy_ws w [] ++ [s]`
+  does not compute away the `[] ++` when the spec is `f w xs ++ [s]`, and `rw` cannot find a
+  computed-away subterm. Fold the trailing element into the recursive spec instead
+  (`sy_wsa w [] s = [s]`, `sy_wsa w (x ∷ r) s = … ∷ sy_wsa w r s`); the nil case is then `refl`.
+  State such lemmas over an abstract value (`x : Sheet`) so checking them computes no sheet.
+- **(csskin) `&v[..n]` with `n ≤ len` ensuring `take n v.now`**: add `take_of_length-le` to the
+  ruleset (as `set_of_length-le`); `drop` is proved by default.
+- **(csskin) `rw` under a tuple's projections**: when the goal shows `(f p).0` and `(f p).1`
+  separately, `rw (e)` with `e : f p ≡ q` fails; use
+  `ap (λ (p : A × B). (…, p.0, p.1)) e` instead.

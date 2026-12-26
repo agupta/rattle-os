@@ -617,6 +617,149 @@ taken as 1008 CSS pixels for @media (`css::parse`; a browser at c columns should
 `css::parse_w`); `@import`ed sheets are not fetched (`css::imports` lists them for nav to
 fetch).
 
+### What wave 37 left between css and html (wave 42, `csskin`)
+
+**1. Siblings.** The style pass now gives css each element's kin (`css::Kin`: its element
+siblings before it, nearest first, and its parent's element child count) beside the path, and
+calls `css::computed_k` / `css::content_k` with it (was `computed_ua` / `content_k` with no kin),
+so `+`, `~`, `:last-child`, `:only-child` and `:nth-last-child()` match in pages
+(`specs/Style.antt`, "(Wave 42)"):
+
+- The state (`Sty`) holds beside the path the kin of each open element (`kins`), and each frame
+  holds its element's number (`id`, how many elements were opened before it) and its element
+  children so far, the latest first (`sibs`, the latest 33; the root level's in `tsibs`). A
+  start tag counts its element as a child of the innermost open element (`sy_bump s e`, for void
+  elements and elements past the depth bound too), and an element that opens gets the kin
+  `sy_kin_b`: the parent's children before it (at most `sy_cap` = 32, nearest first) and the
+  parent's **final** child count. A void element's style (`sy_vstyle`) gets `sy_vkin`, the
+  same read after its tag.
+- The final count is known only when the parent ends, so the pass runs twice over the tokens
+  (`sy_init`, `sy_first_run`): the first run, with no sheets, records every element's child count
+  by its number (`fin`) and the root level's (`top`); the second starts from `sy0k fin top`
+  (`cnts`, `ctop`) and reads the parent's count there (`sy_pcount`). The tree the pass builds
+  (which elements open, close, reopen; their numbers and children) does not depend on the sheets
+  or the counts, so both runs number the same elements alike: **this is tested (every page of
+  the corpus and the rigs), not proved**; a proof would show that `sy_next`'s structural fields
+  are a function of the structural fields before it.
+
+Proved (`lemmas/Style.antt`):
+
+- **`run-chain` (restated)**: `Chain` now says every open element's style is `computed_k sh
+  path ks decls parent`, with `ks` the kin the state holds beside the path (was: `computed_ua sh
+  path decls parent`, no kin); `run-chain sh toks` for `sy0`, and `run-chain-k sh c t toks` for
+  the pass started from any counts (`sy0k c t`, as `styled` starts). Steps restated with the kin:
+  `chain-drop`, `chain-pop`, `chain-bump`, `chain-push`, `hd-decls`.
+- **`run-kin` (new)**: after any tokens from `sy0k c t`, `KinOk`: the kin beside each open
+  element is exactly `record { before = drop 1 (its parent's children); count = its parent's
+  count in c (t for the root level) }`, its parent's children being the next frame's `sibs`
+  (the root level's `tsibs`), where the element itself is first. Steps `kinc-drop`, `kin-pop`,
+  `kinc-bump`, `kin-bump`, `kin-head`, `kin-push`, `kin-strip`, `kin-cl`, `kin-auto`, `kin-add`,
+  `kin-open`, `kin-shut`, `kin-move`, `kin-fold`. With `styled toks = sy_pass sh (sy_init toks)
+  toks`, the kin css is given is thus a function of the tokens read so far and the first run.
+- The code equals the spec (`style::push`, `bump`, `kin_b`, `vkin`, `first_run`, `init`,
+  `pass`; `copy_cap`'s one goal by hand in `proofs/Style.antt`).
+- Every clause of `to_document`/`to_document_x` keeps its words: the pass lemmas `forms-pass`,
+  `stop-pass`, `srcof-pass`, `fieldfrom-pass`, `link-pass`, `fieldpair-pass` now take the
+  pass's starting state as an argument (were: `sy0` fixed), and `lemmas/Blocks.antt` gives them
+  `sy_init`. **Restated (forced):** `sy_bump` (takes the element), `sy_bump_fs`, `sy_put` (takes
+  the kin), `sy_push`, `sy_pop`, `sy_add`, `sy_vstyle`, `sy_cb`, `sy_ca`, `styled`, `styled_x`,
+  `Chain`, `Styled`.
+
+Only tested: `model/pages/selectors.html` (siblings now match: `input:checked + span`, `h2 + p`,
+`h2 ~ div`, `li:last-child`, `li:nth-last-child(2)`, `em:only-child`, `p.x + p.y`,
+`p:nth-last-child(1)`) against `model/model.py`, which now runs its css pass twice the same way
+and gives css_model the kin; `tests/web.py` dump `c37s`.
+
+**2. Custom properties per element.** The page's sheets are read in css's per-element mode
+(`sy_sheet b = parse_v b`, was `parse b`) and each style attribute with `parse_inline_v` (was
+`parse_declarations`; `sy_decls`, `sy_its`). Each open element's frame holds its custom
+properties (`env`, a `Vec<css::Var>` beside its `Style`: css's `Style` is a fixed record of
+numbers, so the environment is carried beside it, not in it): `env_k` of the element over its
+parent's (`sy_penv`), and its style is `computed_v` with them (was `computed_k`); a void element's
+likewise (`sy_vstyle`), and `::before`/`::after` read `content_v` with the element's
+environment (`sy_cb`, `sy_ca`). So `--x` declared on any element (in a rule or its style
+attribute) is inherited by its descendants, `var()` resolves against the element's own
+environment, also in style attributes and in `content`; a cycle or an unbound name without
+fallback is invalid at computed-value time (`unset`), with substitution at most 8 deep.
+
+- **`run-chain` (restated again)**: `Chain` now says of each open element `f.style ≡
+  computed_v sh path ks (sy_ets e) f.decls (sy_par fs) f.env` and `f.env ≡ env_k sh path ks
+  (sy_ets e) f.decls (sy_penv fs)` (its parent's environment), and `f.decls ≡ sy_idecls (its
+  style attribute)` (was, wave 37: `f.style ≡ computed_ua sh path f.decls (sy_par fs)` and `f.decls
+  ≡ parse_declarations (its style attribute)`). Restated with it: `sy_sheet`, `sy_decls`,
+  `sy_put`, `sy_vstyle`, `sy_cb`, `sy_ca`, `chain-push`, `hd-decls`.
+- Only tested: `model/pages/values.html` gains inherited variables (a custom property on a
+  `div` used by a `span` inside, overridden on another span, used in `::before` content, a
+  cycle with and without fallback, custom properties and var() in style attributes) against
+  `model/model.py` (which now resolves custom properties per element with css's model) and
+  the dump `c37v` of `tests/web.py`.
+
+**3. The text column's width.** `to_document_c(toks, base, ext, columns)` and `page_c(html,
+base, ext, columns)` (new) read every sheet with `css::parse_vw(bytes, 8 * columns)` (columns
+capped at 536870911 so the width fits a `u32`), so @media queries see the browser's real column.
+The style functions take the width: `sy_sheet_w`, `sy_ss`, `sy_page_sheets_w`, `sy_sheets_w`,
+`sy_first`, `sy_xs`, `sy_lsheets_w`, `sy_sheets_xw`, `styled_w`, `styled_xw`; the old names are
+those at `column_px` (1008 = 8 x 126) by definition (`sy_sheet b = sy_sheet_w column_px b`, ...).
+
+- **`document-c-126` (proved, by computation):** `to_document_c 126 base ext toks ≡
+  to_document_x base ext toks`; and `to_document_x base [] toks ≡ to_document base toks`
+  (`document-x-nil`, kept): every old entry point is the new one at 126 columns.
+- Every clause of `to_document_x` holds of `to_document_c` at any width (`document-normal-c`,
+  `-links-c`, `-text-c` with `visible_c`, `-targets-c`, `-order-c`, `-images-c`, `-fields-c`).
+  Restated (forced, same meaning at 1008): `xs-nil` takes the width; `lsheets-nil-w` new.
+- Tested: `column_widths` (src/tests.rt: 126 columns equals `page_x`, 75 columns = 600 px meets
+  `max-width: 600px`, 76 does not, 127 meets `min-width: 1009px`, 2^40 columns is capped) and
+  `page_atrules_c*` (model/gen_tests.py: the at-rules page at 40, 74, 75, 80, 126, 127, 200
+  columns against `model.page(..., columns)`).
+- **What browse/desktop should pass** (not changed here): browse lays a page out at
+  `browse::COLUMNS` = 126 cells on the screen, and a browser in a window at its own columns
+  (`Browser::new_at`/`resize`, `browse::window_columns`, between `MIN_COLUMNS` and
+  `MAX_COLUMNS`). nav's conversion (`page_x`) should become `html::page_c(html, base, ext,
+  cols)` with that browser's current column count (126 full screen; the desktop's window's
+  `window_columns(width)`), and convert again when the window is resized, so a narrow window
+  gets the sheet's narrow-screen rules.
+
+**4. @import.** `sheet_imports(toks, ext)` / `page_sheet_imports(html, ext)` (new) list the
+addresses of the @import rules of the page's sheets (css's `imports`: those before the first
+rule, outside @media), in document order of the sheets (the `style` elements and the linked
+sheets with their texts `ext`), each with its source: `0` for a `style` element (resolve it
+against the page's address), `k + 1` for the k-th target of `sheet_links` (resolve it against
+that sheet's address). `to_document_i(toks, base, ext, imps, columns)` / `page_i(...)` (new)
+take their texts `imps` in that order (an empty text for one not fetched): each page sheet takes
+as many next texts as it has @import addresses, and those sheets come right before it in the
+cascade, before the importing sheet's own rules (`sy_lsheets_i`, `sy_iadd`). One level only:
+the imported sheets' own @import rules are neither listed nor followed. Nothing is fetched here.
+
+- **`document-i-nil` (proved):** `to_document_i c base ext [] toks ≡ to_document_c c base ext
+  toks` (from `lsheets-i-nil`, `xi-nil`: with no imported texts the assembly is the linked
+  sheets' one). Every clause of `to_document_x` is proved of `to_document_i` (`document-*-i`).
+  The code equals the spec (`imps_list`, `lsheets_i`, `add_imps`, `styled_xi`).
+- Tested: `imported_sheets` (src/tests.rt: sources and order of the addresses, imported sheets
+  before the importing sheet and after the sheets before it, fewer texts than addresses) and
+  `page_atrules_imports` (generated from the model: the at-rules page's address, the page with
+  0 to 2 texts).
+- **What nav should call later** (nav is not changed here): after the linked sheets' texts are
+  in (`sheet_texts`), call `html::page_sheet_imports(page_html, sheet_texts)`, resolve each
+  address against the page (source 0) or against `sheet_targets[k - 1]` resolved against the
+  page (source k), fetch them under the same rules as linked sheets (same-origin/secure checks),
+  and convert with `html::page_i(page_html, base, sheet_texts, import_texts, columns)`.
+
+**5. `text-decoration: overline` — not done.** css computes it (bit 2 of `lines`), but doc
+has no overline command, so html writes nothing for it and it is not shown. What it needs (doc,
+additive): a command pair `\{o}`/`\{O}` in doc's inline machine (`cmd_step`/`apply_cmd`,
+`specs/Inline.antt`), a paint bit (2^52, above line-through's 2^51) carried to the cells, the
+view drawing pixel row 0 of the cell in the text colour (as line-through draws row 8), doc's
+paint-range lemmas (`lemmas/Colour.antt`) restated for the wider paint, doc's demo model
+(`demo/check.py`) and browse's `demo/session.py` drawing it; then html's `sy_pv` adds 2^52 x
+bit 2 of `lines` and writes `\{o}`/`\{O}` like `\{u}`, and `model.py` likewise.
+
+**What dom should call later** (dom is not changed here): its `querySelector` calls
+`css::matches(sel, path)`, which sees no siblings. It should call `css::matches_k(sel, path, kin)`
+with, for each element of `path` (the element, then its ancestors), a `css::Kin { before, count
+}`: `before` its element siblings before it, nearest first (each an `El` with its own `index`),
+and `count` its parent's number of element children (dom has the whole tree, so it can give all
+of them, with no cap). For pseudo-elements `css::matches_e(sel, path, kin, 1 or 2)`.
+
 ### Dropped
 
 (Wave 27) Form controls inside a line of text (styled3 step 3: not done; a control is still a

@@ -34,6 +34,14 @@ pub fn computed_o(ua: &[Sheet], au: &[Sheet], path: &[El], inline: &[Decl], pare
 pub fn computed_ua(sheets: &[Sheet], path: &[El], inline: &[Decl], parent: &Style) -> Style
 pub fn computed_k(sheets: &[Sheet], path: &[El], kin: &[Kin], inline: &[Decl], parent: &Style) -> Style
 pub fn content_k(sheets: &[Sheet], path: &[El], kin: &[Kin], e: u8) -> Option<Vec<u8>>
+// (wave 42) custom properties per element: sheets and style attributes read in per-element mode
+pub fn parse_vw(bytes: &[u8], width: u32) -> Sheet       // custom properties and var() kept for the cascade
+pub fn parse_v(bytes: &[u8]) -> Sheet                   // = parse_vw(bytes, COLUMN_PX)
+pub fn parse_inline_v(bytes: &[u8]) -> (Vec<Decl>, Vec<Vec<u8>>)  // a style attribute's declarations and texts
+pub fn env_k(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl], penv: &[Var]) -> Vec<Var>
+pub fn computed_v(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl], parent: &Style, env: &[Var]) -> Style
+pub fn content_v(sheets: &[Sheet], path: &[El], kin: &[Kin], e: u8, env: &[Var]) -> Option<Vec<u8>>
+pub struct Var { pub name: Vec<u8>, pub value: Vec<u8> }  // a custom property; the last binding of a name counts
 pub fn initial() -> Style                               // the root's parent: every initial value
 pub fn print(sheet: &Sheet) -> Vec<u8>
 
@@ -47,7 +55,8 @@ pub struct Part { pub comb: u8, pub simples: Vec<Simple>, pub nots: Vec<Vec<Vec<
                     // comb: 0 first, 1 descendant, 2 child, 3 next sibling (+), 4 later sibling (~)
 pub enum Simple { Tag(n), Universal, Class(n), Id(n), HasAttr(n), AttrIs(n, v), AttrIncludes(n, v),
                   AttrPrefix(n, v), AttrSuffix(n, v), AttrSub(n, v), AttrDash(n, v), Link, FirstChild,
-                  LastChild, OnlyChild, Root, Checked, Disabled, Nth(a_neg, a, b_neg, b), Never }
+                  LastChild, OnlyChild, Root, Checked, Disabled, Nth(a_neg, a, b_neg, b),
+                  NthLast(a_neg, a, b_neg, b) /* wave 42 */, Never }
 pub struct Decl { pub prop: u8, pub kind: u8, pub value: u32, pub important: bool }
 pub struct Style { pub color, background, weight, italic, decoration, lines, align, display,
                    white_space, margin_left, padding_left, size, transform, visibility, list_style,
@@ -61,6 +70,24 @@ values are compared exactly (as in a no-quirks document). The caller computes st
 root down: `computed_ua(sheets, &path[k..], inline_k, &parent_style)` with `initial()` (html: with
 colour 1) for the root. `matches`/`computed`/`computed_ua` are the `_k` forms with no kin: then
 `+`, `~`, `:last-child` and `:only-child` never match (html passes no kin yet; see "Later").
+
+(Wave 42) Custom properties per element. Read the sheets with `parse_v`/`parse_vw` and each
+style attribute with `parse_inline_v`; then, from the root down, the element's custom
+properties `env = env_k(sheets, path, kin, its, inline, &parent_env)` (an empty `parent_env` at
+the root) and its style `computed_v(sheets, path, kin, its, inline, &parent_style, &env)`, its
+generated content `content_v(sheets, path, kin, e, &env)`. In this mode a rule keeps a custom
+property `--x: v` as declaration 21 (texts i, i+1: name and value) and a declaration whose value
+has `var(` as kind 4 for each property its name gives (texts i, i+1: name and value as written),
+both resolved per element: `env_k` takes, for each name, the winning custom property declaration
+(rank as for other declarations), substitutes var() in it against the element's own declared
+values over its parent's (at most 8 levels deep), and drops a name whose substitution fails (a
+cycle, an unbound name without fallback): such a name is unbound on the element (invalid at
+computed-value time), so a var() of it takes its fallback. Names the element does not declare
+keep the parent's value (custom properties inherit). A pending declaration that wins is read with
+var()s substituted against `env`; if that fails or is invalid for the property, it is `unset`.
+In `content`, a var() is substituted, then the value read as `content` (the empty text if that
+fails). The wave 37 forms (`parse`, `parse_w`, `parse_declarations`, `computed_k`, ...) are
+unchanged: variables of `:root`/`html` only, substituted as the sheet is read.
 
 ### The declarations and the style
 
@@ -114,7 +141,9 @@ fallback, or a var( never closed makes the declaration `unset`.
 Selectors (wave 37, `specs/Select.antt`, `specs/Match.antt`): type, `*`, class, id; `[a]`,
 `[a=v]`, `[a~=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`, `[a|=v]` (quoted or not); `:not(list)` of
 compound selectors; `:first-child`, `:last-child`, `:only-child`, `:nth-child(an+b)` (and `odd`,
-`even`); `:root`; `:link`; `:checked` (an `input` with `checked`, an `option` with `selected`);
+`even`), (wave 42) `:nth-last-child(an+b)` (the position counted from the parent's last child,
+`count - index`; like `:last-child` it needs the kin's count and matches nothing when it is 0);
+`:root`; `:link`; `:checked` (an `input` with `checked`, an `option` with `selected`);
 `:disabled` (the `disabled` attribute on a form control); descendant, `>`, `+`, `~`; selector
 lists; `::before`/`::after` (and `:before`/`:after`) last. `:hover`, `:focus`, `:visited`,
 `:active` and every other pseudo-class parse and never match.
@@ -195,6 +224,13 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   Steps: `at-byte`, `pre-byte`, `brace-byte`, `body-byte`, `pre-run`, `body-run`, `norm-eq`.
   Totality of `parse`, `parse_w`, `imports`: each is a fold of the total `step` (and `#![total]`
   for the code). `sub` (var()) is total by recursion on its fuel (`sub-suc`, proofs/Vars.antt).
+- (Wave 42) `parse_vw`, `parse_v`, `parse_inline_v`, `env_k`, `computed_v`, `content_v` equal
+  their specs (`specs/Sheet.antt` `end_decl_v`, `specs/Cascade.antt` "(Wave 42)"); each is total
+  (folds of total steps, `sub` bounded by its fuel 8). The reader's old mode is untouched:
+  `end_decl s = cond s.pv (end_decl_v s) (end_decl_0 s)` with `end_decl_0` the wave 37 body, and
+  `lx0`, `lx_inline` have `pv = false`, so `parse`, `parse_w`, `parse_declarations`, `imports`
+  keep their results. Bounded: substitution depth 8 (`var_depth`); a cycle fails at that depth,
+  so is unbound, never a loop.
 
 ## Tested only
 
@@ -221,6 +257,13 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   at several widths (`media_widths`), import lists (`import_lists`), generated content
   (`content_is` in `cascade_*`), var() in generated sheets. Skipped at-rules with strings,
   comments or parentheses in their prelude (outside `skip-rule`'s hypotheses) are only tested.
+- (Wave 42) `wave42_vars` (inheritance of a computed custom property, an override on a child, a
+  cycle unbound so its fallback is used, a cycle with no fallback making the declaration `unset`,
+  var() in a style attribute with `!important`, custom properties declared in a style attribute,
+  var() in `content` and an unbound one giving the empty text), `env_cascade_*` (30 generated
+  sheets of custom properties and var() down generated paths, styles and generated content,
+  against the model's `env_k`/`computed_v`/`content_v`), `:nth-last-child` in `wave37_selectors`
+  and the generated selectors.
 - Hand cases from the standards' examples (`src/tests.rt`): Selectors 4 section 17's
   specificity examples, child and descendant combinators, attribute selectors, `:link`,
   `:first-child`, unsupported pseudo-classes, the cascade's order (importance, style attribute,
@@ -245,10 +288,17 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   parentheses (`((a) or (b))`, `not (a)` inside parentheses) do not hold.
 - @import: the media list after the address is not evaluated; escapes in the address are kept as
   written; an @import after a rule is skipped (not listed).
-- Custom properties are global variables of `:root`/`html` rules, not inherited per element;
-  custom properties in style attributes are not read; var() in `content` is not replaced;
-  `!important` inside a custom property's value is substituted as text.
-- Sibling selectors need the caller's `Kin`: html passes none yet.
+- Custom properties: with `parse`/`parse_w` (wave 37) they are global variables of
+  `:root`/`html` rules; per element only through the wave 42 functions. There, a custom
+  property's value is kept as written (white space included, not tokenized), names compare
+  byte for byte, no `@property`, no `initial`/`inherit` keywords for custom properties (taken
+  as text), and `!important` inside a substituted value counts as the importance of the
+  declaration it is substituted into only where `decl_of` reads it. A pending declaration's
+  importance is read from the value as written. A failed substitution of a shorthand makes each
+  of its longhands `unset`.
+- Sibling selectors need the caller's `Kin`: html passes it since wave 42 (its siblings before
+  an element are at most the 32 nearest, so `~` does not see further back there); dom's
+  `querySelector` (`css::matches`) passes none yet.
 - `bolder`/`lighter` are invalid. `em` font sizes are approximate (one class up or down).
 - text-decoration: style and colour words are accepted and ignored; `blink` is invalid.
 - Declarations past `MAX_DECLS` in one rule and rules past `MAX_RULES` are dropped.
