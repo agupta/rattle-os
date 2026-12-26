@@ -54,6 +54,7 @@ BTN, BTN_OFF, BTN_OFF_TEXT = 0x4c566a, 0x2e3440, 0x6b7385
 SECURE_BG, LOCK, PLAIN_BG, LOCAL_BG = 0x2e7d32, 0xfdd835, 0xbf616a, 0x434c5e
 FIELD, FIELD_TEXT = 0xeceff4, 0x2e3440
 EDGE, FILL = 0x000000, 0xffffff
+FOCUS = 0x5e81ac
 
 # ---- Pages written here
 LONG = (b"<!doctype html><html><head><title>Long</title><style>body{font-family:serif} p{margin:0 0 12px 0}"
@@ -61,16 +62,38 @@ LONG = (b"<!doctype html><html><head><title>Long</title><style>body{font-family:
         + b"".join(b"<p>Paragraph %d: the quick brown fox jumps over the lazy dog, again and again.</p>" % i
                    for i in range(1, 61))
         + b"<p><a href=\"/c/01-plain.html\">the end</a></p></body></html>")
-EXTRA = {"/long.html": LONG}
+LINKS = (b"<!doctype html><html><head><title>Links</title><style>body{font-family:sans-serif;font-size:20px}"
+         b" a{color:#1a5fb4}</style></head><body><h1>Links</h1><p>Go to <a href=\"/c/01-plain.html\">plain</a>"
+         b" or <a href=\"long.html\">long</a> or <a href=\"/c/13-vars.html\">vars</a>.</p></body></html>")
+FORM = (b"<!doctype html><html><head><title>Join</title><style>body{font-family:sans-serif;font-size:18px}"
+        b" input,select,button{font-size:18px}</style></head><body><h1>Join the club</h1>"
+        b"<form action=\"/join\" method=\"post\"><p>Name: <input type=\"text\" name=\"n\"%s></p>"
+        b"<p><input type=\"checkbox\" name=\"news\"%s> Send me news</p>"
+        b"<p>Plan: <select name=\"plan\"><option>Basic</option><option>Gold</option></select></p>"
+        b"<p><input type=\"submit\" value=\"Join\"></p></form></body></html>")
+EXTRA = {"/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
+
+
+def joined(body):
+    """The page the server answers a POST to /join with: the body it got."""
+    return (b"<!doctype html><html><head><title>Joined</title></head><body><h1>Welcome</h1><p>You sent: <code>"
+            + body.replace(b"&", b"&amp;").replace(b"<", b"&lt;") + b"</code></p></body></html>")
 
 
 def page_file(path):
-    """The local file a path of the site names (for render_demo)."""
+    """The local file a path of the site names (for render_demo); a path of VARIANTS is the page
+    as the browser is to draw it (the controls' values written in)."""
     if path.startswith("/c/"):
         return os.path.join(CORPUS, path[3:])
-    name = os.path.join(OUT, "site" + path.replace("/", "_"))
-    open(name, "wb").write(EXTRA[path])
+    name = os.path.join(OUT, "site" + path.replace("/", "_").replace("?", "_"))
+    open(name, "wb").write(VARIANTS[path] if path in VARIANTS else EXTRA[path])
     return name
+
+
+VARIANTS = {
+    "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
+    "/form.html?ada": FORM % (b" placeholder=\"Your name\" value=\"Ada\"", b" checked"),
+}
 
 
 def body_of(path):
@@ -84,6 +107,8 @@ def body_of(path):
 
 def ctype(path):
     p = path.split("?")[0]
+    if p == "/join":
+        return b"text/html"
     for ext, t in ((".html", b"text/html"), (".css", b"text/css"), (".png", b"image/png"),
                    (".jpg", b"image/jpeg"), (".gif", b"image/gif")):
         if p.endswith(ext):
@@ -114,6 +139,9 @@ class Server(web.Server):
             self.requests.append(data)
             path = data.split(b" ")[1].decode() if data.count(b" ") >= 2 else ""
             body = body_of(path)
+            if path == "/join":
+                body = joined(rest)
+                EXTRA["/join"] = body
             if body is None:
                 conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\n\r\nnot found")
             else:
@@ -202,6 +230,22 @@ class Frame:
         s.fill_rect(0, H - STATUS_H, W, STATUS_H, bg)
         s.text(8, H - 20, status, TEXT, bg)
 
+    def ring(self, x0, y0, x1, y1, sy):
+        """The focus ring (gweb's paint_view) around page rectangle x0..x1, y0..y1, scrolled sy."""
+        if not (y1 > sy and y0 < sy + VIEW_H):
+            return
+        top, bot = max(0, y0 - sy - 2), y1 - sy + 2
+        left, right = max(0, x0 - 2), x1 + 2
+        w, h = right - left, bot - top
+        for (x, y, rw, rh) in ((left, top, w, 2), (left, bot - 2, w, 2), (left, top, 2, h), (right - 2, top, 2, h)):
+            self.view_fill(x, y, rw, rh, FOCUS)
+
+    def view_fill(self, x, y, rw, rh, c):
+        for yy in range(y, y + rh):
+            for xx in range(x, x + rw):
+                if 0 <= xx < W and 0 <= yy < VIEW_H:
+                    self.s.p[(yy + BAR_H) * W + xx] = c
+
     def pointer(self, x, y):
         self.s.fill_rect(x, y, 6, 10, EDGE)
         self.s.fill_rect(x + 1, y + 1, 4, 8, FILL)
@@ -213,7 +257,11 @@ def render_view(path, scroll, name):
                         "--fonts", FONTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     info = r.stdout.decode()
     height = int(re.search(r"height: (\d+)", info).group(1))
-    return out, height
+    links = [(int(a), int(b), int(c), int(d), e) for a, b, c, d, e in
+             re.findall(r"^link (\d+),(\d+) (\d+)x(\d+) (.*)$", info, re.M)]
+    controls = [(int(a), int(b), int(c), int(d), int(n), e) for a, b, c, d, n, e in
+                re.findall(r"^control (\d+),(\d+) (\d+)x(\d+) (\d+) ?(.*)$", info, re.M)]
+    return out, height, links, controls
 
 
 def compare(path, frame, name):
@@ -316,19 +364,66 @@ def frame_info(line):
     return m.groups() if m else None
 
 
-def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=HELP, scroll=None):
-    """Dumps the screen and compares it with the frame composed from render_demo and the model."""
+def resolve(base, href):
+    from urllib.parse import urljoin
+    return urljoin(base, href)
+
+
+def by_link(links):
+    """The page's links as the browser numbers them (first appearance of each target), each with
+    the union of its areas."""
+    out = []
+    for x, y, w, h, href in links:
+        for e in out:
+            if e[0] == href:
+                e[1] = (min(e[1][0], x), min(e[1][1], y), max(e[1][2], x + w), max(e[1][3], y + h))
+                break
+        else:
+            out.append([href, (x, y, x + w, y + h)])
+    return out
+
+
+def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, editing=None, focus=None, typing=False):
+    """Dumps the screen and compares it with the frame composed from render_demo and the model:
+    the scroll position and focused link from the browser's last frame line, the status line
+    (unless given) the link under the pointer, else the focused link, else the help line. A
+    focused control is named (`focus`: its name); `typing` draws its caret."""
     line = rig.last_frame()
     info = frame_info(line)
     if info is None:
         print("FAIL gweb: no frame line before dump %s" % name)
         return False
-    y = int(info[1]) if scroll is None else scroll
+    y = int(info[1])
     got = rig.dump(name)
-    want_view, height = render_view(path_on_site, y, name)
+    want_view, height, links, controls = render_view(path_on_site, y, name)
     f = Frame()
     f.view(want_view)
-    f.chrome(url.encode(), status, secure, url.startswith("http"), back, fwd, False)
+    numbered = by_link(links)
+    if focus is not None:
+        node = [c[4] for c in controls if c[5] == focus][0]
+        fr = [c for c in controls if c[4] == node]
+        x0, y0 = min(c[0] for c in fr), min(c[1] for c in fr)
+        x1, y1 = max(c[0] + c[2] for c in fr), max(c[1] + c[3] for c in fr)
+        f.ring(x0, y0, x1, y1, y)
+        if typing and y1 > y and y0 < y + VIEW_H:
+            last = fr[-1]
+            f.view_fill(last[0] + last[2] + 1, last[1] - y, 2, last[3], 0x000000)
+    elif info[3] != "none":
+        k = int(info[3])
+        x0, y0, x1, y1 = numbered[k][1]
+        f.ring(x0, y0, x1, y1, y)
+    if status is None:
+        status = HELP
+        if info[3] != "none" and focus is None:
+            status = b"link: " + resolve(url, numbered[int(info[3])][0]).encode()
+        if BAR_H <= rig.py < BAR_H + VIEW_H:
+            py = rig.py - BAR_H + y
+            for lx, ly, lw, lh, href in links:
+                if lx <= rig.px < lx + lw and ly <= py < ly + lh:
+                    status = b"link: " + resolve(url, href).encode()
+                    break
+    addr = url.encode() if editing is None else editing.encode() + b"_"
+    f.chrome(addr, status, secure, url.startswith("http"), back, fwd, False)
     f.pointer(rig.px, rig.py)
     ok = compare(got, f, name)
     if int(info[2]) != height:
@@ -336,6 +431,21 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=HELP, scr
         ok = False
     to_png(got, os.path.join(OUT, "gweb-%s.png" % name))
     return ok
+
+
+def links_of(path):
+    return render_view(path, 0, "links")[2]
+
+
+def controls_of(path):
+    return render_view(path, 0, "controls")[3]
+
+
+def shown(rig, url, extra=""):
+    """Waits for a frame of page `url` (and anything after it in the line), then for quiet."""
+    l = rig.wait(r"^gweb: shown .* target " + re.escape(url) + " " + extra)
+    rig.quiet()
+    return l is not None
 
 
 def load(rig, url):
@@ -365,10 +475,88 @@ def session(rig, server, tls):
     check(load(rig, u), "loaded %s" % u)
     rig.keys(["j", "j", "j"])
     rig.wait(r"^gweb: shown .* scroll 120 ")
-    check(check_dump(rig, "b", "/long.html", u, False, True, False, scroll=120), "dump b: the long page scrolled 120 px")
+    check(check_dump(rig, "b", "/long.html", u, False, True, False), "dump b: the long page scrolled 120 px")
     rig.keys(["spc", "k"])
     rig.wait(r"^gweb: shown .* scroll 752 ")
-    check(check_dump(rig, "c", "/long.html", u, False, True, False, scroll=752), "dump c: scrolled 752 px (a page, then a line up)")
+    check(check_dump(rig, "c", "/long.html", u, False, True, False), "dump c: scrolled 752 px (a page, then a line up)")
+
+    # 2: links by keyboard and mouse, back and forward, the address line.
+    lu = SITE + "/links.html"
+    check(load(rig, lu), "loaded %s" % lu)
+    rig.keys(["tab"])
+    check(rig.wait(r"^gweb: shown .* sel 0 ") is not None, "Tab focuses the first link")
+    check(check_dump(rig, "d", "/links.html", lu, False, True, False), "dump d: the first link focused (ring, status)")
+    rig.keys(["tab", "ret"])
+    check(shown(rig, SITE + "/long.html"), "Tab, Enter followed the second link")
+    rig.keys(["j", "j"])
+    check(rig.wait(r"^gweb: shown .* scroll 80 ") is not None, "j j scrolled 80 px")
+    rig.move(16, 16)
+    rig.click()
+    check(shown(rig, lu), "the back button went back to the links page")
+    check(check_dump(rig, "e", "/links.html", lu, False, True, True), "dump e: back, the forward button on")
+    rig.keys(["f"])
+    check(shown(rig, SITE + "/long.html", "scroll 80 "), "f went forward to the long page, at its scroll position")
+    rig.keys(["b"])
+    check(shown(rig, lu), "b went back")
+    lx, ly, lw, lh, _ = [l for l in links_of("/links.html") if l[4] == "/c/13-vars.html"][0]
+    rig.move(lx + 3, BAR_H + ly + 3)
+    rig.wait(r"^gweb: shown .* ptr %d,%d " % (lx + 3, BAR_H + ly + 3))
+    check(check_dump(rig, "f", "/links.html", lu, False, True, True), "dump f: the pointer on a link (status)")
+    rig.click()
+    vu = SITE + "/c/13-vars.html"
+    check(shown(rig, vu), "a click on the link followed it")
+    rig.move(1016, 758)
+    rig.wait(r"^gweb: shown .* ptr 1016,758 ")
+    check(check_dump(rig, "g", "/c/13-vars.html", vu, False, True, False), "dump g: the page clicked to (forward list emptied)")
+    rig.move(500, 16)
+    rig.click()
+    rig.move(1016, 758)
+    rig.keys(web.typed(SITE + "/c/17-links.html"))
+    time.sleep(1)
+    lku = SITE + "/c/17-links.html"
+    check(check_dump(rig, "h", "/c/13-vars.html", vu, False, True, False, status=b"go: " + lku.encode() + b"_", editing=lku),
+          "dump h: the address line opened by a click, typed into")
+    rig.keys(["ret"])
+    check(shown(rig, lku), "Enter loaded the address typed")
+    check(check_dump(rig, "i", "/c/17-links.html", lku, False, True, False), "dump i: 17-links.html")
+
+    # 3: the padlock: the same styled page over https (a server the browser authenticated).
+    su = TLS + "/c/02-styled.html"
+    check(load(rig, su), "loaded %s" % su)
+    check(rig.wait(r"^gweb: shown .* target %s .* mark secure" % re.escape(su), 30) is not None, "the https page is marked secure")
+    check(check_dump(rig, "secure", "/c/02-styled.html", su, True, True, False), "dump secure: the https page with the padlock")
+
+    # 4: a form: a click toggles the checkbox, a click on the field types into it, Enter submits.
+    fu = SITE + "/form.html"
+    check(load(rig, fu), "loaded %s" % fu)
+    cs = controls_of("/form.html")
+    bx = [c for c in cs if c[5] == "news"][0]
+    rig.move(bx[0] + 4, BAR_H + bx[1] + 6)
+    rig.click()
+    check(rig.wait(r"^gweb: laid out %s " % re.escape(fu)) is not None, "a click on the checkbox laid the page out again")
+    rig.quiet(1.5)
+    rig.move(1016, 758)
+    rig.quiet(1.0)
+    check(check_dump(rig, "checked", "/form.html?checked", fu, False, True, False, status=b"control: Enter type or press", focus="news"),
+          "dump checked: the checkbox checked by a click")
+    nx = [c for c in cs if c[5] == "n"][0]
+    rig.move(nx[0] + 5, BAR_H + nx[1] + 6)
+    rig.click()
+    check(rig.wait(r"^gweb: shown .* typing ") is not None, "a click on the text field types into it")
+    rig.move(1016, 758)
+    rig.keys(["shift-a", "d", "a"])
+    check(rig.wait(r"^gweb: shown .* typing \d+ \[Ada\]") is not None, "typed Ada")
+    rig.quiet(1.5)
+    check(check_dump(rig, "typing", "/form.html?ada", fu, False, True, False,
+                     status=b"typing: Enter submit  Esc stop  Backspace erase", focus="n", typing=True),
+          "dump typing: the form being filled (value, caret, ring)")
+    rig.keys(["ret"])
+    ju = SITE + "/join"
+    check(shown(rig, ju), "Enter submitted the form")
+    posts = [r for r in server.requests if r.startswith(b"POST /join ")]
+    check(len(posts) == 1 and posts[0].endswith(b"\r\n\r\nn=Ada&news=on&plan=Basic"),
+          "the server got the form's POST: n=Ada&news=on&plan=Basic (%r)" % (posts[-1][-40:] if posts else None))
+    check(check_dump(rig, "joined", "/join", ju, False, True, False), "dump joined: the answer page")
     return results
 
 

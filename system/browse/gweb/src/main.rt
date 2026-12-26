@@ -21,7 +21,7 @@ use browse::{Browser, Chrome, Input, MouseDecoder, BAR_H};
 use chan::{channel, Receiver, Sender};
 use fetch::{Event, Params};
 use gfx::{to_bgrx, Surface};
-use nav::gpage::Gpage;
+use nav::gpage::{Gpage, Gsource};
 use nav::session::Outcome;
 use nav::{Loading, Persist, Progress, ScriptAsk, Session};
 use net::Identity;
@@ -1002,6 +1002,8 @@ const POINTER_EDGE: u32 = 0x000000;
 const POINTER_FILL: u32 = 0xffffff;
 /// How many pages' scroll positions are remembered (for back).
 const SCROLLS: usize = 32;
+/// How many pages' sources (HTML and sheets) are kept for going back to them.
+const SAVED: usize = 8;
 const HELP: &[u8] = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  f forward  g go to  q quit";
 const TYPING: &[u8] = b"typing: Enter submit  Esc stop  Backspace erase";
 const CONTROL: &[u8] = b"control: Enter type or press";
@@ -1020,6 +1022,7 @@ struct G {
     scrolls: Vec<(Vec<u8>, usize, u32)>,
     at_url: Vec<u8>,
     at_depth: usize,
+    saved: Vec<Gsource>,
     forward: bool,
     keys: usize,
     clicks: usize,
@@ -1148,13 +1151,46 @@ fn refresh(s: &Session, g: &mut G) -> bool
         };
         changed = true;
     }
+    // The page's source: the session's, else (after going back) the one kept for it.
+    let own = s.gpage_source();
+    let mut kept: Option<usize> = None;
+    if !own {
+        let mut i: usize = 0;
+        for e in g.saved.as_slice() {
+            if e.depth == depth && same(e.url.as_slice(), target) {
+                kept = Some(i);
+            }
+            i = i.saturating_add(1);
+        }
+    }
     let fresh = match &g.page {
-        Some(p) => s.gpage_fresh(p, W as u32, VIEW_H as u32),
-        None => !s.gpage_source(),
+        Some(p) => {
+            if own {
+                s.gpage_fresh(p, W as u32, VIEW_H as u32)
+            } else {
+                match kept {
+                    Some(i) => i < g.saved.len() && s.gpage_fresh_from(p, &g.saved[i], W as u32, VIEW_H as u32),
+                    None => false,
+                }
+            }
+        }
+        None => !own && kept.is_none(),
     };
     if !fresh {
         let t0 = Instant::now();
-        g.page = s.gpage(&g.fonts, W as u32, VIEW_H as u32);
+        g.page = if own {
+            s.gpage(&g.fonts, W as u32, VIEW_H as u32)
+        } else {
+            match kept {
+                Some(i) => {
+                    if i < g.saved.len() { s.gpage_from(&g.saved[i], &g.fonts, W as u32, VIEW_H as u32) } else { None }
+                }
+                None => None,
+            }
+        };
+        if own {
+            keep_source(s, g);
+        }
         g.layouts = g.layouts.wrapping_add(1);
         match &g.page {
             Some(p) => {
@@ -1185,6 +1221,27 @@ fn refresh(s: &Session, g: &mut G) -> bool
         changed = true;
     }
     changed
+}
+
+/// Keeps the source of the page shown (the session's) for going back to it: replacing the one
+/// kept for the same address and depth, the oldest dropped past `SAVED`.
+fn keep_source(s: &Session, g: &mut G) {
+    let src = match s.gsource() {
+        Some(x) => x,
+        None => return,
+    };
+    let mut i: usize = 0;
+    while i < g.saved.len() {
+        if g.saved[i].depth == src.depth && same(g.saved[i].url.as_slice(), src.url.as_slice()) {
+            let _ = g.saved.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    g.saved.push(src);
+    if g.saved.len() > SAVED {
+        let _ = g.saved.remove(0);
+    }
 }
 
 /// The tree node of the browser's link or control `k` in the laid-out page's tree, and whether
@@ -2156,7 +2213,7 @@ fn run() -> u8
     say(b"gweb: 10.0.2.15 up\n");
     let mut g = G {
         fonts: load_fonts(&store), page: None, scroll: 0, ptr_x: 512, ptr_y: 384, fwd: Vec::new(), scrolls: Vec::new(),
-        at_url: wire::bytes::copy(b"about:home"), at_depth: 0, forward: false, keys: 0, clicks: 0, layouts: 0,
+        at_url: wire::bytes::copy(b"about:home"), at_depth: 0, saved: Vec::new(), forward: false, keys: 0, clicks: 0, layouts: 0,
     };
     let status = serve(fb, &mut session, &store, &mut n, &mut g, &receiver);
     let _rest = receiver.close();
