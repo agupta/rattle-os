@@ -2465,3 +2465,10 @@ From `image` on the display:
 - **(boxproof) Parameters a loop no longer uses are not in `now`**: write `now.args.base` for a
   moved or unused parameter in an invariant (the error lists the fields that can be named).
 - **(boxproof) `tt` cannot name a parameter** (it is taken in clauses); nor can `result`.
+- **(boxproof) When a function's `returns` goal hits `grind_qf`'s step limit, split the function
+  along the spec's abbrevs** (one Rattle `fn` per spec abbrev, e.g. `d_table` → `dt_go` → `dt_m`
+  → `dt_lay`): each small goal closes by the default tactic. New functions inside a recursion
+  need their own `-size` (`16 * f + c`, below the caller's).
+- **(boxproof) Code-only mutation checks are cheap with `--only`**: once every function equals a
+  spec, `tools/rbuild run //X:X.dev -- --only <crate>-<fn>` after mutating `fn` reports its goal
+  unproved in minutes, without a full build.
