@@ -208,17 +208,19 @@ def disk_image(path, ders):
 
 # ---- The model of the frame
 class Frame:
-    def __init__(self):
-        self.s = doccheck.Surface(W, H, 0)
+    def __init__(self, w=W, h=H):
+        self.w, self.h = w, h
+        self.s = doccheck.Surface(w, h, 0)
 
     def view(self, ppm):
-        """Rows 32.. from a render_demo viewport PPM (1024 x 712)."""
+        """Rows 32.. from a render_demo viewport PPM (w x h - 56)."""
         data = open(ppm, "rb").read()
         parts = data.split(maxsplit=4)
-        assert parts[:4] == [b"P6", b"1024", b"712", b"255"], parts[:4]
+        w, vh = self.w, self.h - BAR_H - STATUS_H
+        assert parts[:4] == [b"P6", str(w).encode(), str(vh).encode(), b"255"], parts[:4]
         body = parts[4]
-        for i in range(W * VIEW_H):
-            self.s.p[(BAR_H + i // W) * W + i % W] = (body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2]
+        for i in range(w * vh):
+            self.s.p[(BAR_H + i // w) * w + i % w] = (body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2]
 
     def button(self, x, a, on):
         bg, fg = (BTN, TEXT) if on else (BTN_OFF, BTN_OFF_TEXT)
@@ -227,6 +229,7 @@ class Frame:
 
     def chrome(self, addr, status, secure, web_, back, fwd, busy):
         s = self.s
+        W, H = self.w, self.h
         s.fill_rect(0, 0, W, BAR_H, BAR)
         self.button(4, b"<", back)
         self.button(32, b">", fwd)
@@ -269,9 +272,9 @@ class Frame:
         self.s.fill_rect(x + 1, y + 1, 4, 8, FILL)
 
 
-def render_view(path, scroll, name):
+def render_view(path, scroll, name, w=W, vh=VIEW_H):
     out = os.path.join(OUT, "want-%s.ppm" % name)
-    r = subprocess.run(["build/render_demo", page_file(path), out, "1024", "--vh", str(VIEW_H), "--scroll", str(scroll),
+    r = subprocess.run(["build/render_demo", page_file(path), out, str(w), "--vh", str(vh), "--scroll", str(scroll),
                         "--fonts", FONTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     info = r.stdout.decode()
     height = int(re.search(r"height: (\d+)", info).group(1))
@@ -615,19 +618,72 @@ def card_y(ppm):
     raise SystemExit("no box in %s" % ppm)
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    log_path = "build/gweb.log"
-    disk = "build/gweb-disk.img"
-    qemulock.hold()
-    ders, chains = tlsrig.make_certs()
-    disk_image(disk, ders)
-    try:
-        server = Server()
-        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
-    except OSError as e:
-        print("FAIL gweb: can't listen (%s)" % e)
-        return 1
+# ---- Wave 52 item 6: the graphical browser window of the desktop (F5)
+DESK_W, DESK_H = 1016, 720
+DESK_HELP = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  g go to"
+
+
+def read_ppm(path):
+    data = open(path, "rb").read()
+    parts = data.split(maxsplit=4)
+    w, h = int(parts[1]), int(parts[2])
+    body = parts[4]
+    return w, h, [(body[3 * i] << 16) | (body[3 * i + 1] << 8) | body[3 * i + 2] for i in range(w * h)]
+
+
+def window_origin(px):
+    """The screen point of a graphical window's contents: found by its mark box (24 x 24 at
+    (60, 4) of the contents, PLAIN_BG for an http page) with the bar's colour on both sides."""
+    for y in range(H):
+        row = px[y * W:(y + 1) * W]
+        for x in range(1, W - 25):
+            if row[x] == PLAIN_BG and row[x - 1] == BAR and row[x + 23] == PLAIN_BG and row[x + 24] == BAR \
+                    and row[x + 4 + 28] == FIELD:
+                return x - 60, y - 4
+    return None
+
+
+def check_window(path, page, url, name, status=DESK_HELP, back=True):
+    """The window's contents in dump `path` against the model: render_demo's viewport at the
+    window's width and the chrome. The desk's pointer may lie over the window: differences inside
+    one box of at most 12 x 20 pixels are allowed (and reported); none elsewhere but the desk's
+    8 x 8 resize grip at the contents' bottom-right corner."""
+    w, h, px = read_ppm(path)
+    o = window_origin(px)
+    if o is None:
+        print("FAIL gweb: %s: no graphical window found" % name)
+        return False, None
+    ox, oy = o
+    want_view, height, links, controls = render_view(page, 0, name, DESK_W, DESK_H - 56)
+    f = Frame(DESK_W, DESK_H)
+    f.view(want_view)
+    f.chrome(url.encode(), status, False, True, back, False, False)
+    bad = []
+    for y in range(DESK_H):
+        if oy + y >= H:
+            break
+        for x in range(DESK_W):
+            if ox + x >= W:
+                break
+            if x >= DESK_W - 8 and y >= DESK_H - 8:
+                continue          # the desk's resize grip, drawn over the contents' corner
+            if px[(oy + y) * W + ox + x] != f.s.p[y * DESK_W + x]:
+                bad.append((x, y))
+    if bad:
+        x0, x1 = min(b[0] for b in bad), max(b[0] for b in bad)
+        y0, y1 = min(b[1] for b in bad), max(b[1] for b in bad)
+        small = x1 - x0 < 12 and y1 - y0 < 20
+        print("  %s: window at %d,%d; %d pixels differ in %d..%d x %d..%d%s" % (name, ox, oy, len(bad), x0, x1, y0, y1,
+              " (the pointer's box)" if small else ""))
+        ok = small
+    else:
+        print("  %s: window at %d,%d; 0 pixels differ" % (name, ox, oy))
+        ok = True
+    to_png(path, os.path.join(OUT, "gweb-%s.png" % name))
+    return ok, (ox, oy, links)
+
+
+def network(server, tls):
     stop = threading.Event()
     counts = {"dropped": 0}
     dns = fetchrig.Dns()
@@ -644,6 +700,106 @@ def main():
                                args=(card_sock, hub_sock, ("127.0.0.1", card_qemu), ("127.0.0.1", hub_qemu),
                                      stop, counts, dns, False, {8443: tls[8443].host_port, PORT: server.port}))
     relayer.start()
+    return net, stop, relayer
+
+
+def desktop_session(server, tls, disk):
+    """Boots build/desktop.elf on a disk with the faces; F5 opens a graphical browser window."""
+    net, stop, relayer = network(server, tls)
+    sock = "build/gweb-desk.qmp"
+    cmd = ["timeout", "600", "qemu-system-x86_64", "-cpu", "max", "-m", "256M",
+           "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none", "-vga", "std",
+           "-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-qmp", "unix:%s,server=on,wait=off" % sock,
+           "-drive", "file=%s,format=raw,if=none,id=d0" % disk, "-device", "virtio-blk-pci,drive=d0,disable-modern=on"] + net + [
+           "-device", "virtio-net-pci,netdev=n0,disable-modern=on,romfile=,mac=52:54:00:12:34:56",
+           "-kernel", "build/nucleus.elf", "-initrd", "build/desktop.elf"]
+    log = open("build/gweb-desk.log", "w")
+    qemu = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            pass_fds=qemulock.pass_fds())
+    lines = []
+
+    def read_serial():
+        for raw in qemu.stdout:
+            line = raw.decode("utf-8", "replace").replace("\r", "")
+            lines.append(line)
+            log.write(line)
+            log.flush()
+
+    reader = threading.Thread(target=read_serial, daemon=True)
+    reader.start()
+    results = []
+
+    def check(good, what):
+        results.append((good, what))
+        print(("  ok: " if good else "FAIL gweb: ") + "desktop: " + what)
+        return good
+
+    rig = Rig(sock, lines)
+    try:
+        if check(rig.wait(r"^desktop: ready", 120) is not None, "booted"):
+            check(rig.wait(r"^desktop: 6 font faces for the graphical browser", 30) is not None, "the six faces sent to the network thread")
+            rig.quiet(3)
+            rig.keys(["f5"])
+            check(rig.wait(r"^desktop: web \d+: open about:home \(graphical\)") is not None, "F5 opened a graphical browser")
+            lu = SITE + "/links.html"
+            rig.keys(["g"] + web.typed(lu) + ["ret"])
+            check(rig.wait(r"^desktop: web \d+: laid out %s height " % re.escape(lu)) is not None, "the page laid out in the window")
+            rig.quiet(3)
+            path = rig.dump("desk-a")
+            good, where = check_window(path, "/links.html", lu, "desk-a")
+            check(good, "dump desk-a: the window's contents pixel-equal to render_demo at 1016 px and the chrome")
+            if where is not None:
+                ox, oy, links = where
+                lx, ly, lw, lh, _ = [l for l in links if l[4] == "/c/01-plain.html"][0]
+                # The pointer to (0, 0) first (PS/2 moves are relative), then onto the link.
+                rig.qmp("move", "-2000", "-2000")
+                rig.px, rig.py = 0, 0
+                rig.move(ox + lx + 3, oy + BAR_H + ly + 3)
+                rig.click()
+                pu = SITE + "/c/01-plain.html"
+                check(rig.wait(r"^desktop: web \d+: laid out %s height " % re.escape(pu)) is not None, "a click on the link followed it")
+                rig.quiet(3)
+                path = rig.dump("desk-b")
+                good, _ = check_window(path, "/c/01-plain.html", pu, "desk-b")
+                check(good, "dump desk-b: the page clicked to")
+    finally:
+        qemu.terminate()
+        try:
+            qemu.wait(10)
+        except subprocess.TimeoutExpired:
+            qemu.kill()
+            qemu.wait()
+        stop.set()
+        relayer.join(2)
+        reader.join(5)
+        log.close()
+    if not all(g for g, _ in results):
+        sys.stdout.writelines(lines[-15:])
+    return results
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    log_path = "build/gweb.log"
+    disk = "build/gweb-disk.img"
+    qemulock.hold()
+    ders, chains = tlsrig.make_certs()
+    disk_image(disk, ders)
+    if "--desktop-only" in sys.argv:
+        server = Server()
+        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+        disk_image("build/gweb-desk-disk.img", ders)
+        rs = desktop_session(server, tls, "build/gweb-desk-disk.img")
+        ok = bool(rs) and all(g for g, _ in rs)
+        print("PASS gweb (desktop)" if ok else "FAIL gweb (desktop)")
+        return 0 if ok else 1
+    try:
+        server = Server()
+        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+    except OSError as e:
+        print("FAIL gweb: can't listen (%s)" % e)
+        return 1
+    net, stop, relayer = network(server, tls)
     sock = "build/gweb.qmp"
     cmd = ["timeout", "1500", "qemu-system-x86_64", "-cpu", "max", "-smp", "1", "-m", "256M",
            "-display", "none", "-serial", "stdio", "-no-reboot", "-nic", "none", "-vga", "std",
@@ -690,6 +846,17 @@ def main():
         for t in tls.values():
             t.close()
         log.close()
+    if ok and "--no-desktop" not in sys.argv:
+        desk_disk = "build/gweb-desk-disk.img"
+        disk_image(desk_disk, ders)
+        try:
+            server = Server()
+            tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+            results += desktop_session(server, tls, desk_disk)
+        finally:
+            server.close()
+            for t in tls.values():
+                t.close()
     text = "".join(lines)
     checks = [
         ("gweb: 6 font faces from the store" in text, "the six DejaVu faces were read from the store"),

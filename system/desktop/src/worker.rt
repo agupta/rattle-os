@@ -8,7 +8,9 @@
 //! or the other windows.
 
 use crate::Message;
-use browse::{Browser, Input};
+use boxes::FontSet;
+use browse::{Browser, Chrome, Input, BAR_H, STATUS_H};
+use nav::gpage::{Gclick, Gpage};
 use chan::{Receiver, Sender};
 use fetch::{Event, Params};
 use gfx::Surface;
@@ -46,6 +48,10 @@ const SAVE_TICKS: usize = 25;
 pub enum ToWeb {
     /// A new browser session, number n, showing `about:home`.
     Open(usize),
+    /// Wave 52: a new graphical browser session, number n (its page drawn by `render`).
+    OpenG(usize),
+    /// Wave 52: a font face for the graphical browsers (its key, its file), from the root directory.
+    Font(u8, Vec<u8>),
     /// An input for session n's browser.
     Input(usize, Input),
     /// Esc on session n's window: stop its load.
@@ -166,7 +172,22 @@ struct Tab {
     h: usize,
     /// Wave 17: the forms panel, while it is open (`f`).
     panel: Option<FormView>,
+    /// Wave 52: a graphical browser's page laid out (`None` for a cell browser's window, or a
+    /// page that is not HTML) and how far it is scrolled.
+    g: Option<Gview>,
 }
+
+/// Wave 52: a graphical browser window's page and scroll position.
+#[derive(Drop)]
+struct Gview {
+    page: Option<Gpage>,
+    scroll: u32,
+}
+
+/// Wave 52: the graphical window's chrome rows (address bar and status line) and scroll steps.
+const G_CHROME: usize = 56;
+const G_LINE: u32 = 40;
+const G_HELP: &[u8] = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  g go to";
 
 /// Everything the network thread keeps. Not `Drop`: its sender is closed at the end (`finish`).
 pub struct Web {
@@ -201,6 +222,8 @@ pub struct Web {
     /// since the last save.
     saving: bool,
     since_save: usize,
+    /// Wave 52: the graphical browsers' fonts (from the root directory, `ToWeb::Font`).
+    fonts: FontSet,
 }
 
 /// The anchors of `roots` that x509 parses (a session with an anchor it can't parse fails).
@@ -239,6 +262,7 @@ impl Web {
             holder: None,
             saving: false,
             since_save: 0,
+            fonts: FontSet::new(),
         }
     }
 
@@ -246,7 +270,7 @@ impl Web {
     pub fn finish(self) {
         let Web {
             tabs: _, st: _, cfg: _, seed: _, queue: _, built_in: _, anchors: _, entropy: _, asked: _,
-            now: _, clock: _, out, dirty: _, live: _, jar: _, persist: _, holder: _, saving: _, since_save: _,
+            now: _, clock: _, out, dirty: _, live: _, jar: _, persist: _, holder: _, saving: _, since_save: _, fonts: _,
         } = self;
         let _rest = out.close();
     }
@@ -454,6 +478,10 @@ impl Web {
             Some(f) => f,
             None => return None,
         };
+        match &self.tabs[i].g {
+            Some(gv) => return self.gpicture(s, gv, frame),
+            None => {}
+        }
         s.browser.draw_window(&mut frame);
         match &self.tabs[i].panel {
             Some(p) => {
@@ -487,10 +515,269 @@ impl Web {
         Some(frame)
     }
 
+    /// Wave 52: a graphical window's picture: the page painted in the viewport (`Session::gpaint`;
+    /// a page that is not HTML: the cell view at (8, 0)), and the chrome (`browse::compose`).
+    fn gpicture(&self, s: &Session, gv: &Gview, frame: Surface) -> Option<Surface> {
+        let mut frame = frame;
+        let (w, h) = (frame.width, frame.height);
+        if h < G_CHROME + 1 {
+            return None;
+        }
+        let mut view = match Surface::new(w, h - G_CHROME, 0xffffff) {
+            Some(v) => v,
+            None => return None,
+        };
+        match &gv.page {
+            Some(p) => s.gpaint(p, &self.fonts, gv.scroll, &mut view),
+            None => {
+                let vw = view.width;
+                let vh = view.height;
+                view.fill_rect(0, 0, vw, vh, 0x101418);
+                let cols = s.browser.columns();
+                let rows = s.browser.rows();
+                if cols <= 126 && rows <= 44 {
+                    match Surface::new(8 * cols, 16 * rows, 0x101418) {
+                        Some(c) => {
+                            let mut c = c;
+                            s.browser.view().draw_sel(&mut c, s.browser.selected());
+                            view.blit(&c, 8, 0);
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        let mut addr = Vec::new();
+        let mut status = Vec::new();
+        let mut busy = false;
+        if s.browser.editing() {
+            push_all(&mut addr, s.browser.address());
+            push_all(&mut addr, b"_");
+            push_all(&mut status, b"go: ");
+            push_all(&mut status, s.browser.address());
+            push_all(&mut status, b"_");
+        } else {
+            push_all(&mut addr, s.browser.target());
+            match &s.load {
+                Some(l) => {
+                    busy = true;
+                    push_all(&mut status, b"loading ");
+                    push_all(&mut status, l.url.as_slice());
+                    push_all(&mut status, b"   (Esc stops)");
+                }
+                None => {
+                    if s.browser.typing().is_some() {
+                        push_all(&mut status, b"typing: Enter submit  Esc stop  Backspace erase");
+                    } else {
+                        match s.browser.selected() {
+                            Some(k) => {
+                                if s.is_control(k) {
+                                    push_all(&mut status, b"control: Enter type or press");
+                                } else {
+                                    push_all(&mut status, b"link: ");
+                                    push_all(&mut status, s.browser.link(k).as_slice());
+                                }
+                            }
+                            None => push_all(&mut status, G_HELP),
+                        }
+                    }
+                }
+            }
+        }
+        let web = match nav::classify(s.browser.target()) {
+            nav::Kind::Web => true,
+            nav::Kind::Https => true,
+            _ => false,
+        };
+        let c = Chrome { secure: s.secure, web, back: s.browser.depth() > 0, fwd: false, addr, status, busy };
+        browse::compose(&mut frame, &view, &c);
+        Some(frame)
+    }
+
+    /// Wave 52: brings graphical session i's page up to date: laid out again (at the window's
+    /// width, `Session::gpage`) only when its inputs changed (`Session::gpage_fresh`); a new page
+    /// starts at the top. Logged as `desktop: web N: laid out URL height H`.
+    fn grefresh(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let (w, h) = (self.tabs[i].w, self.tabs[i].h);
+        if h < G_CHROME + 1 || w > 4096 || h > 4096 {
+            return;
+        }
+        let vw = w as u32;
+        let vh = (h - G_CHROME) as u32;
+        let fresh = match &self.tabs[i].g {
+            Some(gv) => match &gv.page {
+                Some(p) => self.tabs[i].s.gpage_fresh(p, vw, vh),
+                None => !self.tabs[i].s.gpage_source(),
+            },
+            None => return,
+        };
+        if fresh {
+            return;
+        }
+        let page = self.tabs[i].s.gpage(&self.fonts, vw, vh);
+        let mut line = Vec::new();
+        match &page {
+            Some(p) => {
+                push_all(&mut line, b"desktop: web ");
+                push_number(&mut line, self.tabs[i].n);
+                push_all(&mut line, b": laid out ");
+                push_all(&mut line, p.url.as_slice());
+                push_all(&mut line, b" height ");
+                push_number(&mut line, p.page.layout.height as usize);
+                push_all(&mut line, b"\n");
+            }
+            None => {}
+        }
+        let same_page = match &self.tabs[i].g {
+            Some(gv) => match (&gv.page, &page) {
+                (Some(a), Some(b)) => a.depth == b.depth && same(a.url.as_slice(), b.url.as_slice()),
+                _ => false,
+            },
+            None => false,
+        };
+        let height = match &page {
+            Some(p) => p.page.layout.height,
+            None => 0,
+        };
+        let most = height.saturating_sub(vh);
+        match &mut self.tabs[i].g {
+            Some(gv) => {
+                let y = if same_page { gv.scroll } else { 0 };
+                gv.scroll = if y > most { most } else { y };
+                gv.page = page;
+            }
+            None => {}
+        }
+        if line.len() > 0 {
+            self.log(line);
+        }
+    }
+
+    /// Wave 52: a key to graphical session i outside the address line and the controls: j/k
+    /// scroll a line, Space/d and u a page (Space on a control presses it). True if it was taken.
+    fn gscroll_key(&mut self, i: usize, c: u8) -> bool {
+        if i >= self.tabs.len() {
+            return false;
+        }
+        if self.tabs[i].s.browser.editing() || self.tabs[i].s.browser.typing().is_some() {
+            return false;
+        }
+        if !(c == b'j' || c == b'k' || c == b'd' || c == b'u' || c == b' ') {
+            return false;
+        }
+        if c == b' ' {
+            match self.tabs[i].s.browser.selected() {
+                Some(k) => {
+                    if self.tabs[i].s.is_control(k) {
+                        return false;
+                    }
+                }
+                None => {}
+            }
+        }
+        let h = self.tabs[i].h;
+        let n = self.tabs[i].n;
+        if h > 4096 {
+            return false;
+        }
+        let step = if h > G_CHROME + 40 { (h - G_CHROME - 40) as u32 } else { G_LINE };
+        match &mut self.tabs[i].g {
+            Some(gv) => {
+                let (height, vh) = match &gv.page {
+                    Some(p) => (p.page.layout.height, (if h > G_CHROME { h - G_CHROME } else { 0 }) as u32),
+                    None => return false,
+                };
+                let most = height.saturating_sub(vh);
+                let y = if c == b'j' {
+                    gv.scroll.saturating_add(G_LINE)
+                } else if c == b'k' {
+                    gv.scroll.saturating_sub(G_LINE)
+                } else if c == b'u' {
+                    gv.scroll.saturating_sub(step)
+                } else {
+                    gv.scroll.saturating_add(step)
+                };
+                gv.scroll = if y > most { most } else { y };
+            }
+            None => return false,
+        }
+        self.mark(n);
+        true
+    }
+
+    /// Wave 52: a click at (x, y) of graphical session i's window: the back button goes back, the
+    /// address field opens the address line, the viewport clicks the page (`Session::gclick`: a
+    /// link or control activated as selecting it, `Browser::choose_link`, and pressing Enter; or a
+    /// click for the page's scripts); on a page shown in cells the cell browser takes it.
+    fn gclick(&mut self, i: usize, x: usize, y: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        let editing = self.tabs[i].s.browser.editing();
+        let typing = self.tabs[i].s.browser.typing().is_some();
+        if y < BAR_H {
+            if y >= 4 && y < 28 {
+                if x >= 4 && x < 28 && !editing && !typing {
+                    self.input(n, Input::Key(b'b'));
+                } else if x >= 88 && !editing {
+                    if typing {
+                        self.input(n, Input::Key(27));
+                    }
+                    self.input(n, Input::Key(b'g'));
+                }
+            }
+            return;
+        }
+        let h = self.tabs[i].h;
+        if x >= 4096 || y >= 4096 || y + STATUS_H >= h {
+            return;
+        }
+        let click = match &self.tabs[i].g {
+            Some(gv) => match &gv.page {
+                Some(p) => self.tabs[i].s.gclick(p, x as u32, ((y - BAR_H) as u32).saturating_add(gv.scroll)),
+                None => {
+                    self.input(n, Input::Mouse(x, y, true));
+                    return;
+                }
+            },
+            None => return,
+        };
+        match click {
+            Gclick::Link(k) => {
+                if typing {
+                    self.input(n, Input::Key(27));
+                }
+                match self.find(n) {
+                    Some(j) => {
+                        let _ = self.tabs[j].s.browser.choose_link(k);
+                    }
+                    None => return,
+                }
+                self.input(n, Input::Key(10));
+            }
+            Gclick::Script(nd) => {
+                let _ = self.tabs[i].s.script_click(nd);
+                self.script_log(i);
+                self.mark(n);
+            }
+            Gclick::Nothing => {}
+        }
+    }
+
     /// Sends the picture of every session marked since the last batch.
     fn draw_dirty(&mut self) {
         let dirty = mem::replace(&mut self.dirty, Vec::new());
         for &n in dirty.as_slice() {
+            match self.find(n) {
+                Some(i) => {
+                    self.grefresh(i);
+                }
+                None => {}
+            }
             match self.find(n) {
                 Some(i) => match self.picture(i) {
                     Some(p) => {
@@ -830,6 +1117,29 @@ impl Web {
         if i >= self.tabs.len() {
             return;
         }
+        // Wave 52: a graphical window's scroll keys and clicks.
+        let graphical = match &self.tabs[i].g {
+            Some(_) => true,
+            None => false,
+        };
+        if graphical {
+            match &input {
+                Input::Key(c) => {
+                    if self.gscroll_key(i, *c) {
+                        return;
+                    }
+                }
+                Input::Mouse(x, y, true) => {
+                    let (x, y) = (*x, *y);
+                    self.gclick(i, x, y);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if i >= self.tabs.len() {
+            return;
+        }
         match &input {
             Input::Key(c) => {
                 if self.panel_key(i, *c) {
@@ -993,6 +1303,10 @@ impl Web {
     }
 
     fn open(&mut self, n: usize) {
+        self.open_kind(n, false);
+    }
+
+    fn open_kind(&mut self, n: usize, graphical: bool) {
         let browser = Browser::new_at(browse::window_columns(WEB_W), browse::window_rows(WEB_H),
                                       wire::bytes::copy(b"about:home"), wire::bytes::copy(nav::pages::HOME));
         let params = Params {
@@ -1008,13 +1322,14 @@ impl Web {
         let mut s = Session::new(browser, params);
         s.anchors = copy_all(&self.anchors);
         s.now = self.now;
-        self.tabs.push(Tab { n, s, ticks: 0, w: WEB_W, h: WEB_H, panel: None });
+        let g = if graphical { Some(Gview { page: None, scroll: 0 }) } else { None };
+        self.tabs.push(Tab { n, s, ticks: 0, w: WEB_W, h: WEB_H, panel: None, g });
         self.mark(n);
         self.want();
         let mut line = Vec::new();
         push_all(&mut line, b"desktop: web ");
         push_number(&mut line, n);
-        push_all(&mut line, b": open about:home\n");
+        push_all(&mut line, if graphical { b": open about:home (graphical)\n" } else { b": open about:home\n" });
         self.log(line);
     }
 
@@ -1236,6 +1551,17 @@ impl Web {
     fn handle(&mut self, m: ToWeb) {
         match m {
             ToWeb::Open(n) => self.open(n),
+            ToWeb::OpenG(n) => self.open_kind(n, true),
+            ToWeb::Font(k, bytes) => match font::parse(bytes) {
+                Some(face) => self.fonts.add(face, k),
+                None => {
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"desktop: a font face did not parse (key ");
+                    push_number(&mut line, k as usize);
+                    push_all(&mut line, b")\n");
+                    self.log(line);
+                }
+            },
             ToWeb::Input(n, input) => self.input(n, input),
             ToWeb::Stop(n) => self.stop(n),
             ToWeb::Close(n) => self.close(n),
