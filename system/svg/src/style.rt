@@ -1,0 +1,467 @@
+//! Properties: presentation attributes, `style=""` declarations, a `<style>` sheet of simple
+//! selectors, and inheritance down the tree (`cascade`).
+
+use crate::bytes::{inc, is_ws, lower, same, copy, is_alpha, is_digit};
+use crate::Node;
+
+/// The properties read, by index (SVG 1.1 property index, the ones used here).
+pub(crate) const FILL: usize = 0;
+pub(crate) const STROKE: usize = 1;
+pub(crate) const STROKE_WIDTH: usize = 2;
+pub(crate) const LINECAP: usize = 3;
+pub(crate) const LINEJOIN: usize = 4;
+pub(crate) const MITERLIMIT: usize = 5;
+pub(crate) const DASHARRAY: usize = 6;
+pub(crate) const DASHOFFSET: usize = 7;
+pub(crate) const FILL_OPACITY: usize = 8;
+pub(crate) const STROKE_OPACITY: usize = 9;
+pub(crate) const FILL_RULE: usize = 10;
+pub(crate) const CLIP_RULE: usize = 11;
+pub(crate) const COLOR: usize = 12;
+pub(crate) const FONT_SIZE: usize = 13;
+pub(crate) const FONT_WEIGHT: usize = 14;
+pub(crate) const TEXT_ANCHOR: usize = 15;
+pub(crate) const VISIBILITY: usize = 16;
+pub(crate) const DISPLAY: usize = 17;
+pub(crate) const OPACITY: usize = 18;
+pub(crate) const STOP_COLOR: usize = 19;
+pub(crate) const STOP_OPACITY: usize = 20;
+pub(crate) const CLIP_PATH: usize = 21;
+pub(crate) const NPROPS: usize = 22;
+
+/// The property of a name (as written, in any case), if it is one of the 22.
+pub(crate) fn prop_index(n: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.prop_index n.now }
+{
+    if same(n, b"fill") { Some(FILL) }
+    else if same(n, b"stroke") { Some(STROKE) }
+    else if same(n, b"stroke-width") { Some(STROKE_WIDTH) }
+    else if same(n, b"stroke-linecap") { Some(LINECAP) }
+    else if same(n, b"stroke-linejoin") { Some(LINEJOIN) }
+    else if same(n, b"stroke-miterlimit") { Some(MITERLIMIT) }
+    else if same(n, b"stroke-dasharray") { Some(DASHARRAY) }
+    else if same(n, b"stroke-dashoffset") { Some(DASHOFFSET) }
+    else if same(n, b"fill-opacity") { Some(FILL_OPACITY) }
+    else if same(n, b"stroke-opacity") { Some(STROKE_OPACITY) }
+    else if same(n, b"fill-rule") { Some(FILL_RULE) }
+    else if same(n, b"clip-rule") { Some(CLIP_RULE) }
+    else if same(n, b"color") { Some(COLOR) }
+    else if same(n, b"font-size") { Some(FONT_SIZE) }
+    else if same(n, b"font-weight") { Some(FONT_WEIGHT) }
+    else if same(n, b"text-anchor") { Some(TEXT_ANCHOR) }
+    else if same(n, b"visibility") { Some(VISIBILITY) }
+    else if same(n, b"display") { Some(DISPLAY) }
+    else if same(n, b"opacity") { Some(OPACITY) }
+    else if same(n, b"stop-color") { Some(STOP_COLOR) }
+    else if same(n, b"stop-opacity") { Some(STOP_OPACITY) }
+    else if same(n, b"clip-path") { Some(CLIP_PATH) }
+    else { None }
+}
+
+/// Whether a property is inherited (SVG 1.1 property index): all but display, opacity,
+/// stop-color, stop-opacity and clip-path.
+pub(crate) fn inherited(k: usize) -> bool
+    ensures { result ≡ specs.inherited k }
+{
+    k < DISPLAY
+}
+
+pub(crate) fn lows(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in b {
+        out.push(lower(c));
+    }
+    out
+}
+
+/// `b[s..e]` without white space at either end.
+pub(crate) fn trim(b: &[u8], s: usize, e: usize) -> Vec<u8> {
+    let e2 = if e < b.len() { e } else { b.len() };
+    let mut lo = if s < e2 { s } else { e2 };
+    let mut hi = e2;
+    for _ in 0..b.len() {
+        if lo < hi && is_ws(b[lo]) {
+            lo += 1;
+        } else {
+            break;
+        }
+    }
+    for _ in 0..b.len() {
+        if hi > lo && hi <= b.len() && is_ws(b[hi - 1]) {
+            hi -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    for j in lo..hi {
+        if j < b.len() {
+            out.push(b[j]);
+        }
+    }
+    out
+}
+
+/// A declaration: a property name (lower case) and its value (trimmed).
+#[derive(Clone, Drop)]
+pub(crate) struct Decl {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// CSS declarations `name: value; ...` (a value ends at ';'; `!important` is dropped).
+pub(crate) fn parse_decls(b: &[u8]) -> Vec<Decl> {
+    let mut out = Vec::new();
+    let mut start: usize = 0;
+    for j in 0..(b.len() + 1) {
+        if j == b.len() || b[j] == 59 {
+            let mut colon = j;
+            for q in start..j {
+                if q < b.len() && b[q] == 58 {
+                    colon = q;
+                    break;
+                }
+            }
+            if colon < j {
+                let name = lows(trim(b, start, colon).as_slice());
+                let mut value = trim(b, colon + 1, j);
+                let n = value.len();
+                if n >= 10 {
+                    let tail = lows(trim(value.as_slice(), n - 10, n).as_slice());
+                    if tail.as_slice() == b"!important" {
+                        value = trim(value.as_slice(), 0, n - 10);
+                    }
+                }
+                if name.len() > 0 {
+                    out.push(Decl { name, value });
+                }
+            }
+            start = j + 1;
+        }
+    }
+    out
+}
+
+/// A simple selector: an optional type name, classes and an id (`rect.a.b#c`, `*`, `.x`).
+#[derive(Clone, Drop)]
+pub(crate) struct Sel {
+    pub tag: Vec<u8>,
+    pub classes: Vec<Vec<u8>>,
+    pub id: Vec<u8>,
+}
+
+/// A rule: its selectors and declarations, and its place in the sheet.
+#[derive(Clone, Drop)]
+pub(crate) struct Rule {
+    pub sels: Vec<Sel>,
+    pub decls: Vec<Decl>,
+}
+
+fn ident_char(c: u8) -> bool {
+    is_alpha(c) || is_digit(c) || c == 45 || c == 95 || c >= 128
+}
+
+/// One selector of a comma list; None for anything but a compound of type, classes and id.
+fn parse_sel(b: &[u8]) -> Option<Sel> {
+    let w = trim(b, 0, b.len());
+    let s = w.as_slice();
+    if s.len() == 0 {
+        return None;
+    }
+    let mut sel = Sel { tag: Vec::new(), classes: Vec::new(), id: Vec::new() };
+    let mut kind: u8 = 0; // 0 type, 1 class, 2 id
+    let mut cur = Vec::new();
+    for j in 0..(s.len() + 1) {
+        let end = j == s.len() || s[j] == 46 || s[j] == 35;
+        if end {
+            if kind == 0 {
+                if cur.as_slice() != b"*" {
+                    sel.tag = lows(cur.as_slice());
+                }
+            } else if cur.len() == 0 {
+                return None;
+            } else if kind == 1 {
+                sel.classes.push(cur.clone());
+            } else {
+                sel.id = cur.clone();
+            }
+            cur = Vec::new();
+            if j < s.len() {
+                kind = if s[j] == 46 { 1 } else { 2 };
+            }
+        } else if ident_char(s[j]) || (kind == 0 && s[j] == 42) {
+            cur.push(s[j]);
+        } else {
+            return None;
+        }
+    }
+    Some(sel)
+}
+
+/// A style sheet: rules of comma-separated simple selectors; comments and at-rules skipped;
+/// a selector list with anything else (combinators, attributes, pseudo-classes) is dropped
+/// with its rule.
+pub(crate) fn parse_sheet(b: &[u8]) -> Vec<Rule> {
+    // the text without comments
+    let mut t = Vec::new();
+    let mut j: usize = 0;
+    for _ in 0..b.len() {
+        if j >= b.len() {
+            break;
+        }
+        if j + 1 < b.len() && b[j] == 47 && b[j + 1] == 42 {
+            let mut k = j + 2;
+            for q in (j + 2)..b.len() {
+                k = q + 2;
+                if q + 1 < b.len() && b[q] == 42 && b[q + 1] == 47 {
+                    break;
+                }
+            }
+            j = k;
+        } else {
+            t.push(b[j]);
+            j += 1;
+        }
+    }
+    let s = t.as_slice();
+    let mut rules = Vec::new();
+    let mut start: usize = 0;
+    let mut open: usize = 0;
+    let mut depth: usize = 0;
+    for i in 0..s.len() {
+        if s[i] == 123 {
+            if depth == 0 {
+                open = i;
+            }
+            depth = inc(depth);
+        } else if s[i] == 125 && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                let head = trim(s, start, open);
+                if head.len() > 0 && head[0] != 64 {
+                    let mut sels = Vec::new();
+                    let mut ok = true;
+                    let mut st: usize = 0;
+                    let h = head.as_slice();
+                    for q in 0..(h.len() + 1) {
+                        if q == h.len() || h[q] == 44 {
+                            match parse_sel(trim(h, st, q).as_slice()) {
+                                Some(sel) => sels.push(sel),
+                                None => ok = false,
+                            }
+                            st = q + 1;
+                        }
+                    }
+                    if ok {
+                        let body = trim(s, inc(open), i);
+                        rules.push(Rule { sels, decls: parse_decls(body.as_slice()) });
+                    }
+                }
+                start = i + 1;
+            }
+        }
+    }
+    rules
+}
+
+/// The value of an attribute, if the node has it.
+pub(crate) fn attr(n: &Node, name: &[u8]) -> Option<Vec<u8>> {
+    for a in n.attrs.as_slice() {
+        if same(a.name.as_slice(), name) {
+            return Some(copy(a.value.as_slice()));
+        }
+    }
+    None
+}
+
+/// `href` or `xlink:href`.
+pub(crate) fn href(n: &Node) -> Option<Vec<u8>> {
+    match attr(n, b"href") {
+        Some(v) => Some(v),
+        None => attr(n, b"xlink:href"),
+    }
+}
+
+fn has_class(n: &Node, c: &[u8]) -> bool {
+    let v = match attr(n, b"class") {
+        Some(v) => v,
+        None => return false,
+    };
+    let s = v.as_slice();
+    let mut st: usize = 0;
+    for j in 0..(s.len() + 1) {
+        if j == s.len() || is_ws(s[j]) {
+            if j > st && same(trim(s, st, j).as_slice(), c) {
+                return true;
+            }
+            st = j + 1;
+        }
+    }
+    false
+}
+
+fn sel_matches(sel: &Sel, n: &Node) -> bool {
+    if sel.tag.len() > 0 && !same(sel.tag.as_slice(), lows(n.name.as_slice()).as_slice()) {
+        return false;
+    }
+    if sel.id.len() > 0 {
+        match attr(n, b"id") {
+            Some(v) => {
+                if !same(v.as_slice(), sel.id.as_slice()) {
+                    return false;
+                }
+            }
+            None => return false,
+        }
+    }
+    for c in sel.classes.as_slice() {
+        if !has_class(n, c.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A selector's specificity as one number: ids, classes, types (each below 256).
+fn spec_of(sel: &Sel) -> u32 {
+    let i: u32 = if sel.id.len() > 0 { 65536 } else { 0 };
+    let c: u32 = if sel.classes.len() < 255 { sel.classes.len() as u32 } else { 255 };
+    let t: u32 = if sel.tag.len() > 0 { 1 } else { 0 };
+    i + c * 256 + t
+}
+
+/// The node's declarations in cascade order: presentation attributes (attributes named after
+/// a property), then the sheet's declarations of matching rules by increasing specificity (in
+/// sheet order for equal ones), then its `style` attribute's declarations.
+pub(crate) fn node_decls(n: &Node, sheet: &[Rule]) -> Vec<Decl> {
+    let mut out = Vec::new();
+    for a in n.attrs.as_slice() {
+        match prop_index(a.name.as_slice()) {
+            Some(_) => out.push(Decl { name: lows(a.name.as_slice()), value: trim(a.value.as_slice(), 0, a.value.len()) }),
+            None => {}
+        }
+    }
+    // matching rules with the specificity of their best matching selector
+    let mut hits: Vec<(u32, usize)> = Vec::new();
+    for ri in 0..sheet.len() {
+        let mut best: u32 = 0;
+        let mut any = false;
+        for sel in sheet[ri].sels.as_slice() {
+            if sel_matches(sel, n) {
+                let sp = spec_of(sel);
+                if !any || sp > best {
+                    best = sp;
+                }
+                any = true;
+            }
+        }
+        if any {
+            hits.push((best, ri));
+        }
+    }
+    // by specificity, stable: repeatedly take the least remaining (n is small)
+    let mut done: Vec<bool> = Vec::new();
+    for _ in 0..hits.len() {
+        done.push(false);
+    }
+    for _ in 0..hits.len() {
+        let mut pick: usize = hits.len();
+        for k in 0..hits.len() {
+            if k < done.len() && !done[k] {
+                if pick >= hits.len() || hits[k].0 < hits[pick].0 {
+                    pick = k;
+                }
+            }
+        }
+        if pick < hits.len() && pick < done.len() {
+            done[pick] = true;
+            let ri = hits[pick].1;
+            if ri < sheet.len() {
+                for d in sheet[ri].decls.as_slice() {
+                    out.push(d.clone());
+                }
+            }
+        }
+    }
+    match attr(n, b"style") {
+        Some(v) => {
+            for d in parse_decls(v.as_slice()) {
+                out.push(d);
+            }
+        }
+        None => {}
+    }
+    out
+}
+
+/// The properties of a node from its parent's and its declarations (`specs.cascade`): the
+/// inherited properties start as the parent's, the others unset (empty); each declaration of a
+/// property sets it, `inherit` to the parent's value.
+pub(crate) fn cascade(parent: &[Vec<u8>], decls: &[Decl]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.cascade parent.now decls.now }
+{
+    let mut ps: Vec<Vec<u8>> = Vec::new();
+    for k in 0..NPROPS {
+        ps.push(base_entry(parent, k));
+    }
+    for d in decls {
+        apply(parent, &mut ps, d);
+    }
+    ps
+}
+
+/// Property k before the node's own declarations: the parent's if inherited, else unset.
+fn base_entry(parent: &[Vec<u8>], k: usize) -> Vec<u8>
+    ensures { result ≡ specs.base_entry parent.now k }
+{
+    if inherited(k) && k < parent.len() { copy(parent[k].as_slice()) } else { Vec::new() }
+}
+
+fn is_inherit(v: &[u8]) -> bool
+    ensures { result ≡ specs.is_inherit v.now }
+{
+    same(v, b"inherit")
+}
+
+/// One declaration over the properties so far.
+fn apply(parent: &[Vec<u8>], ps: &mut Vec<Vec<u8>>, d: &Decl)
+    ensures { ps.new ≡ specs.apply parent.now ps.old d.now }
+{
+    match prop_index(d.name.as_slice()) {
+        Some(k) => {
+            if k < ps.len() {
+                let v = if is_inherit(d.value.as_slice()) {
+                    if k < parent.len() { copy(parent[k].as_slice()) } else { Vec::new() }
+                } else {
+                    copy(d.value.as_slice())
+                };
+                ps[k] = v;
+            }
+        }
+        None => {}
+    }
+}
+
+/// The computed properties at the end of a chain of declaration lists, root first (each
+/// element's own declarations, `node_decls`): `cascade` down the chain.
+pub(crate) fn computed(chain: &[Vec<Decl>]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.computed chain.now }
+{
+    let root: Vec<Vec<u8>> = Vec::new();
+    let none: Vec<Decl> = Vec::new();
+    let mut ps = cascade(root.as_slice(), none.as_slice());
+    for ds in chain {
+        ps = cascade(ps.as_slice(), ds.as_slice());
+    }
+    ps
+}
+
+/// The root's parent: nothing set.
+pub(crate) fn no_props() -> Vec<Vec<u8>> {
+    let mut ps = Vec::new();
+    for _ in 0..NPROPS {
+        ps.push(Vec::new());
+    }
+    ps
+}
+

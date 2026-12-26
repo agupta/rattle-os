@@ -1,0 +1,224 @@
+//! Numbers, lengths and number lists in attribute values (SVG 1.1, 4.2 "Basic data types"),
+//! read with the path grammar's number syntax and fixed point (`specs/PathData.antt`).
+//! Proved safe only; tested.
+
+use crate::bytes::{inc, is_digit, is_ws, lower};
+use crate::fx::{fdiv, fi, fix, fmul, fsqrt, fadd};
+use crate::pathdata::{biased, scale_down, scale_up};
+use float::F64;
+
+const EXCAP: u64 = 100000;
+const MCAP: u64 = 100000000000000000;
+
+/// The number at `b[i..]` (sign, digits, fraction, exponent; at least one digit), as the path
+/// grammar reads it: its biased fixed-point value and the index after it.
+pub(crate) fn scan_num(b: &[u8], i: usize) -> Option<(u64, usize)> {
+    let n = b.len();
+    let mut k = i;
+    let mut neg = false;
+    if k < n && (b[k] == 43 || b[k] == 45) {
+        neg = b[k] == 45;
+        k += 1;
+    }
+    let mut mant: u64 = 0;
+    let mut up: u64 = 0;
+    let mut down: u64 = 0;
+    let mut digits = false;
+    for j in k..n {
+        if !is_digit(b[j]) {
+            break;
+        }
+        digits = true;
+        if mant < MCAP {
+            mant = mant * 10 + (b[j] - 48) as u64;
+        } else if up < EXCAP {
+            up += 1;
+        }
+        k = j + 1;
+    }
+    if k < n && b[k] == 46 {
+        let mut frac = false;
+        for j in (k + 1)..n {
+            if !is_digit(b[j]) {
+                break;
+            }
+            frac = true;
+            if mant < MCAP {
+                mant = mant * 10 + (b[j] - 48) as u64;
+                if down < EXCAP {
+                    down += 1;
+                }
+            }
+            k = j + 1;
+        }
+        if frac || digits {
+            if !frac {
+                k = inc(k);
+            }
+            digits = true;
+        }
+    }
+    if !digits {
+        return None;
+    }
+    let mut ex: u64 = 0;
+    let mut eneg = false;
+    if k < n && (b[k] == 101 || b[k] == 69) {
+        let mut q = k + 1;
+        if q < n && (b[q] == 43 || b[q] == 45) {
+            eneg = b[q] == 45;
+            q += 1;
+        }
+        let mut ed = false;
+        for j in q..n {
+            if !is_digit(b[j]) {
+                break;
+            }
+            ed = true;
+            if ex < EXCAP {
+                let v = ex * 10 + (b[j] - 48) as u64;
+                ex = if v < EXCAP { v } else { EXCAP };
+            }
+            q = j + 1;
+        }
+        if ed {
+            k = q;
+        } else {
+            ex = 0;
+            eneg = false;
+        }
+    }
+    let p = up as u128 + (if eneg { 0 } else { ex as u128 });
+    let m = down as u128 + (if eneg { ex as u128 } else { 0 });
+    let mag = if m <= p { scale_up(mant, p - m) } else { scale_down(mant, m - p) };
+    Some((biased(neg, mag), k))
+}
+
+pub(crate) fn skip_ws(b: &[u8], i: usize) -> usize
+    ensures { result ≤ length b.now }
+{
+    let mut k = i;
+    for j in i..b.len() {
+        if !is_ws(b[j]) {
+            break;
+        }
+        k = j + 1;
+    }
+    if k > b.len() { b.len() } else { k }
+}
+
+/// Past white space and at most one comma (comma_wsp).
+pub(crate) fn skip_sep(b: &[u8], i: usize) -> usize {
+    let k = skip_ws(b, i);
+    if k < b.len() && b[k] == 44 { skip_ws(b, inc(k)) } else { k }
+}
+
+/// A list of numbers separated by white space and commas; reading stops at anything else.
+pub(crate) fn num_list(b: &[u8]) -> Vec<F64> {
+    let mut out = Vec::new();
+    let mut k = skip_ws(b, 0);
+    for _ in 0..b.len() {
+        match scan_num(b, k) {
+            Some((v, next)) => {
+                out.push(fix(v));
+                k = skip_sep(b, next);
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+/// A single number (white space around allowed).
+pub(crate) fn number(b: &[u8]) -> Option<F64> {
+    let k = skip_ws(b, 0);
+    match scan_num(b, k) {
+        Some((v, next)) => {
+            if skip_ws(b, next) == b.len() { Some(fix(v)) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// A number or a percentage (as a fraction: "50%" is 0.5).
+pub(crate) fn num_or_pct(b: &[u8]) -> Option<F64> {
+    let k = skip_ws(b, 0);
+    match scan_num(b, k) {
+        Some((v, next)) => {
+            let e = skip_ws(b, next);
+            if e == b.len() {
+                Some(fix(v))
+            } else if b[e] == 37 && skip_ws(b, e + 1) == b.len() {
+                Some(fdiv(fix(v), fi(100)))
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// What a length's percentage and font-relative units refer to.
+#[derive(Clone, Copy)]
+pub(crate) struct LenCtx {
+    /// The viewport's width and height (user units), and the font size.
+    pub vw: F64,
+    pub vh: F64,
+    pub em: F64,
+}
+
+/// Which viewport side a percentage refers to: 0 width, 1 height, 2 the normalised diagonal.
+pub(crate) fn pct_base(c: &LenCtx, axis: u32) -> F64 {
+    if axis == 0 {
+        c.vw
+    } else if axis == 1 {
+        c.vh
+    } else {
+        fdiv(fsqrt(fadd(fmul(c.vw, c.vw), fmul(c.vh, c.vh))), fsqrt(fi(2)))
+    }
+}
+
+fn unit_is(b: &[u8], k: usize, u: &[u8]) -> bool {
+    if b.len() < k || b.len() - k < u.len() {
+        return false;
+    }
+    for j in 0..u.len() {
+        if k + j >= b.len() || lower(b[k + j]) != u[j] {
+            return false;
+        }
+    }
+    skip_ws(b, k + u.len()) == b.len()
+}
+
+/// A length (SVG 1.1 4.2 <length>): a number with a unit (none, px, pt, pc, mm, cm, in, em,
+/// ex, %) in user units.
+pub(crate) fn length(b: &[u8], c: &LenCtx, axis: u32) -> Option<F64> {
+    let k = skip_ws(b, 0);
+    let (v, next) = match scan_num(b, k) {
+        Some(p) => p,
+        None => return None,
+    };
+    let x = fix(v);
+    let e = skip_ws(b, next);
+    if e == b.len() || unit_is(b, e, b"px") {
+        Some(x)
+    } else if unit_is(b, e, b"%") {
+        Some(fdiv(fmul(x, pct_base(c, axis)), fi(100)))
+    } else if unit_is(b, e, b"pt") {
+        Some(fdiv(fmul(x, fi(4)), fi(3)))
+    } else if unit_is(b, e, b"pc") {
+        Some(fmul(x, fi(16)))
+    } else if unit_is(b, e, b"in") {
+        Some(fmul(x, fi(96)))
+    } else if unit_is(b, e, b"cm") {
+        Some(fdiv(fmul(x, fi(9600)), fi(254)))
+    } else if unit_is(b, e, b"mm") {
+        Some(fdiv(fmul(x, fi(960)), fi(254)))
+    } else if unit_is(b, e, b"em") {
+        Some(fmul(x, c.em))
+    } else if unit_is(b, e, b"ex") {
+        Some(fdiv(fmul(x, c.em), fi(2)))
+    } else {
+        None
+    }
+}

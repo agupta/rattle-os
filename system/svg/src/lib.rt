@@ -1,0 +1,281 @@
+//! SVG images: the bytes of an SVG document to pixels at a requested size.
+//!
+//! `parse` reads the document with the XML subset parser of `xml` (proved equal to
+//! `specs.parse_xml`); `render` draws it through `vector`. Pure: nothing here does I/O, and the
+//! parser never names or fetches a resource. Crate-wide `#![total]`.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem?, get_or, set, replicate, take };
+
+mod bytes;
+mod xml;
+mod pathdata;
+mod fx;
+mod num;
+mod color;
+mod style;
+mod shape;
+mod draw;
+#[cfg(test)]
+mod tests;
+
+pub use xml::parse_xml;
+pub use pathdata::parse_path;
+
+use draw::{draw_el, end_of, sheet_of, view_box, fit, Ctx, Out, DEPTH};
+use fx::{fi, flt, fdiv, fmul, zero, to_int, ident};
+use num::{length, LenCtx};
+use style::{attr, no_props};
+use font::Face;
+use vector::Pixmap;
+use float::F64;
+
+/// An attribute: its name as written (with any prefix, e.g. `xlink:href`) and its value, with
+/// references replaced and white space normalised (`specs/Xml.antt`).
+#[derive(Clone, Drop)]
+pub struct Attr {
+    pub name: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// A node of the tree, in document order: an element (its name and attributes) or, with an
+/// empty name, text. `depth` is the number of elements it is inside of.
+#[derive(Clone, Drop)]
+pub struct Node {
+    pub name: Vec<u8>,
+    pub attrs: Vec<Attr>,
+    pub depth: usize,
+    pub text: Vec<u8>,
+}
+
+/// The XML parser's state (`specs.xstart`, `specs/Xml.antt`).
+#[derive(Drop)]
+pub(crate) struct Xp {
+    mode: usize,
+    nodes: Vec<Node>,
+    stack: Vec<Vec<u8>>,
+    rooted: bool,
+    name: Vec<u8>,
+    attrs: Vec<Attr>,
+    aname: Vec<u8>,
+    aval: Vec<u8>,
+    quote: u8,
+    text: Vec<u8>,
+    buf: Vec<u8>,
+    dash: usize,
+    ent: Vec<u8>,
+    ev: u32,
+    ret: usize,
+    sub: bool,
+    cr: bool,
+    err: bool,
+}
+
+/// A segment of path data: its command letter as written and its arguments, each a number in
+/// 1/65536 units biased by 2^48 (`specs/PathData.antt`).
+#[derive(Clone, Drop)]
+pub struct Seg {
+    pub cmd: u8,
+    pub args: Vec<u64>,
+}
+
+/// The path data machine's state (`specs.pstart`, `specs/PathData.antt`).
+#[derive(Drop)]
+pub(crate) struct Pd {
+    segs: Vec<Seg>,
+    cmd: u8,
+    args: Vec<u64>,
+    got: bool,
+    ca: bool,
+    comma: bool,
+    ns: usize,
+    neg: bool,
+    mant: u64,
+    up: u64,
+    down: u64,
+    eneg: bool,
+    ex: u64,
+    err: bool,
+}
+
+/// A parsed SVG document: its tree (`parse_xml`'s nodes, the root an `svg` element) and, for
+/// each node, one past the last node of its subtree.
+#[derive(Drop)]
+pub struct Doc {
+    pub nodes: Vec<Node>,
+    pub ends: Vec<usize>,
+}
+
+/// Pixels with alpha, as `png::Image`: `width × height`, row after row, each 0xAARRGGBB (not
+/// premultiplied), to be composited over a page.
+#[derive(Drop)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+/// Why a document was refused.
+pub const ERR_XML: u32 = 1;
+pub const ERR_ROOT: u32 = 2;
+
+/// The largest side `render` draws (larger requests are cut).
+pub const MAX_SIDE: usize = 4096;
+
+/// The work budget of one `render` is `BUDGET` plus its pixel count: an element costs 1, a path
+/// segment or edge 1, a fill the pixels of the rows it spans / 16, and a clip mask or opacity
+/// layer the image's pixels / 16, so about 16 full-image passes fit besides the fixed part.
+pub const BUDGET: u64 = 4000000;
+
+/// For each node, one past the last node of its subtree (from the depths).
+fn subtree_ends(nodes: &[Node]) -> Vec<usize> {
+    let n = nodes.len();
+    let mut ends: Vec<usize> = Vec::new();
+    for _ in 0..n {
+        ends.push(n);
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    for j in 0..n {
+        let d = nodes[j].depth;
+        for _ in 0..(stack.len() + 1) {
+            let k = stack.len();
+            if k == 0 {
+                break;
+            }
+            let top = stack[k - 1];
+            if top < n && nodes[top].depth >= d {
+                if top < ends.len() {
+                    ends[top] = j;
+                }
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        stack.push(j);
+    }
+    ends
+}
+
+/// Parses an SVG document: `Err(ERR_XML)` unless the bytes are a well-formed XML document
+/// within the parser's bounds (`specs.parse_xml`), `Err(ERR_ROOT)` unless its root element is
+/// `svg`.
+pub fn parse(bytes: &[u8]) -> Result<Doc, u32> {
+    let nodes = match parse_xml(bytes) {
+        Some(ns) => ns,
+        None => return Err(ERR_XML),
+    };
+    if nodes.len() == 0 || nodes[0].name.as_slice() != b"svg" {
+        return Err(ERR_ROOT);
+    }
+    let ends = subtree_ends(nodes.as_slice());
+    Ok(Doc { nodes, ends })
+}
+
+fn root_len(doc: &Doc, name: &[u8], axis: u32) -> Option<F64> {
+    if doc.nodes.len() == 0 {
+        return None;
+    }
+    let lc = LenCtx { vw: fi(300), vh: fi(150), em: fi(16) };
+    match attr(&doc.nodes[0], name) {
+        Some(v) => match length(v.as_slice(), &lc, axis) {
+            Some(x) => if flt(zero(), x) { Some(x) } else { None },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn root_box(doc: &Doc) -> Option<(F64, F64, F64, F64)> {
+    if doc.nodes.len() == 0 { None } else { view_box(&doc.nodes[0]) }
+}
+
+/// The intrinsic size in user units as doubles: `width` and `height` of the root (a percentage
+/// of 300 × 150); a missing one from the other and the viewBox's aspect ratio; both missing:
+/// the viewBox's size; no viewBox either: 300 × 150.
+fn size_f(doc: &Doc) -> (F64, F64) {
+    let w = root_len(doc, b"width", 0);
+    let h = root_len(doc, b"height", 1);
+    let vb = root_box(doc);
+    match (w, h, vb) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(b)) => (w, fdiv(fmul(w, b.3), b.2)),
+        (None, Some(h), Some(b)) => (fdiv(fmul(h, b.2), b.3), h),
+        (Some(w), None, None) => (w, fi(150)),
+        (None, Some(h), None) => (fi(300), h),
+        (None, None, Some(b)) => (b.2, b.3),
+        (None, None, None) => (fi(300), fi(150)),
+    }
+}
+
+/// The intrinsic size (`size_f`) in whole pixels, each at least 1 and at most `MAX_SIDE`.
+pub fn size(doc: &Doc) -> (usize, usize) {
+    let (w, h) = size_f(doc);
+    (to_int(w, 1, 4096) as usize, to_int(h, 1, 4096) as usize)
+}
+
+/// Draws the document into a `w × h` image (sides cut to `MAX_SIDE`; 0 gives an empty image):
+/// its viewBox (or, without one, its intrinsic size) is fitted to the image by the root's
+/// preserveAspectRatio. Text uses `fonts[0]` (and `fonts[1]` for bold, if given); without
+/// fonts no text is drawn. Total, within `BUDGET` + w·h units of work: past it, drawing stops and
+/// what was drawn is returned.
+pub fn render(doc: &Doc, w: usize, h: usize, fonts: &[Face]) -> Image
+    ensures { (result.width ≡ min w 4096) × (result.height ≡ min h 4096) }
+    ensures fits { length result.pixels ≡ result.width * result.height }
+{
+    let w2 = if w < MAX_SIDE { w } else { MAX_SIDE };
+    let h2 = if h < MAX_SIDE { h } else { MAX_SIDE };
+    let mut out = Out { pm: Pixmap::new(w2, h2), clip: Vec::new(), budget: BUDGET + (w2 as u64) * (h2 as u64), layers: 0 };
+    if doc.nodes.len() > 0 {
+        let (iw, ih) = size_f(doc);
+        let vb = match root_box(doc) {
+            Some(b) => b,
+            None => (zero(), zero(), iw, ih),
+        };
+        let par = match attr(&doc.nodes[0], b"preserveAspectRatio") {
+            Some(v) => v,
+            None => Vec::new(),
+        };
+        let m = fit(vb, zero(), zero(), fi(w2 as i64), fi(h2 as i64), par.as_slice());
+        let ctx = Ctx { m, props: no_props(), lc: LenCtx { vw: vb.2, vh: vb.3, em: fi(16) } };
+        let sheet = sheet_of(doc);
+        let mut uses: Vec<usize> = Vec::new();
+        // the root's children (the root's own attributes as a group's)
+        draw_el(doc, sheet.as_slice(), fonts, &mut out, 0, &ctx, &mut uses, DEPTH);
+    }
+    to_image(&out.pm, w2, h2)
+}
+
+/// Premultiplied pixels to straight alpha (rounded); exactly `w × h` of them.
+fn to_image(pm: &Pixmap, w: usize, h: usize) -> Image
+    requires { (w ≤ 4096) × (h ≤ 4096) }
+    ensures { (result.width ≡ w) × (result.height ≡ h) }
+    ensures fits { length result.pixels ≡ result.width * result.height }
+{
+    let n = w * h;
+    let mut px: Vec<u32> = Vec::new();
+    for i in 0..n {
+        let v: u32 = if i < pm.pixels.len() { pm.pixels[i] } else { 0 };
+        let a = v / 16777216 % 256;
+        if a == 0 {
+            px.push(0);
+        } else {
+            let r = un(v / 65536 % 256, a);
+            let g = un(v / 256 % 256, a);
+            let b = un(v % 256, a);
+            px.push(a * 16777216 + r * 65536 + g * 256 + b);
+        }
+    }
+    Image { width: w, height: h, pixels: px }
+}
+
+fn un(c: u32, a: u32) -> u32
+    ensures { result ≤ 255 }
+{
+    if a == 0 {
+        return 0;
+    }
+    let t = (c as u64 * 255 + (a as u64) / 2) / a as u64;
+    if t < 255 { t as u32 } else { 255 }
+}

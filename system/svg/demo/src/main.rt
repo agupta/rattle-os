@@ -1,0 +1,319 @@
+#![targets("x86_64-linux")]
+
+//! `svg_demo xml IN OUT`: parses the file IN with svg's XML parser and writes the tree to OUT in
+//! the text form of `model/xmlref.py`'s `dump` (one line a node). `model/check.py` compares it
+//! with the Python reference. `svg_demo path IN OUT`: the segments of the path data in IN, one
+//! line each (`model/pathref.py`'s `dump`). `svg_demo render IN OUT [W H [FONT [BOLDFONT]]]`:
+//! draws IN at W × H (0 or missing: its intrinsic size) to OUT, a PPM over white if OUT ends in
+//! `.ppm`, else raw (`encode`); exit status 3 if IN is refused.
+//!
+//! What is drawn or parsed is proved by `svg`'s contracts; the file handling here is merely
+//! proved safe.
+
+use std::io;
+use std::os::linux;
+use svg::{parse, parse_path, parse_xml, render, size, Image, Node, Seg};
+
+const OUTPUT: u32 = 2;
+const AT_FDCWD: u32 = 0xffff_ff9c;
+/// `O_RDONLY | O_NOCTTY | O_CLOEXEC`.
+const READ_ONLY: u32 = 0x80100;
+/// `O_WRONLY | O_CREAT | O_TRUNC | O_NOCTTY | O_CLOEXEC`, as std's `File::create`.
+const CREATE: u32 = 0x80341;
+const MODE: u32 = 0o644;
+const WINDOW: usize = 65536;
+/// The most read from a file.
+const MOST: usize = 1 << 26;
+
+fn say(t: &[u8])
+    always io { ⊤ }
+{
+    match io::write_all(OUTPUT, t) {
+        Ok(()) => {}
+        Err(_) => {}
+    }
+}
+
+ghost { use Rattle.std.specs.System.Linux as calls };
+
+/// `name` with a zero byte after it, if that is a path the kernel takes.
+#[total]
+fn c_path(name: &[u8]) -> Option<Vec<u8>>
+    ensures { (v : _) → result ≡ Some v → calls.is_string v ≡ true }
+{
+    if name.len() >= 4095 {
+        return None;
+    }
+    let mut out = Vec::new();
+    for &b in name {
+        if b == 0 {
+            return None;
+        }
+        out.push(b);
+    }
+    out.push(0);
+    Some(out)
+}
+
+/// A whole file, up to `MOST` bytes.
+fn read_file(path: &[u8]) -> Option<Vec<u8>>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, READ_ONLY, 0);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    let fd = answer as u32;
+    let mut bytes = Vec::new();
+    let mut buffer = Vec::new();
+    buffer.resize(WINDOW, 0);
+    while bytes.len() < MOST {
+        let got = linux::pread64(fd, buffer.as_mut_slice(), bytes.len());
+        if got < 0 {
+            return None;
+        }
+        let count = got as usize;
+        if count == 0 {
+            return Some(bytes);
+        }
+        if count > buffer.len() {
+            return None;
+        }
+        bytes.extend_from_slice(buffer.split_at(count).0);
+    }
+    Some(bytes)
+}
+
+fn create(path: &[u8]) -> Option<u32>
+    requires { calls.is_string path.now ≡ true }
+    always io { ⊤ }
+{
+    let answer = linux::openat(AT_FDCWD, path, CREATE, MODE);
+    if answer < 0 || answer > 0xffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+
+const HEX: [u8; 16] = *b"0123456789abcdef";
+
+#[total]
+fn hex(out: &mut Vec<u8>, bs: &[u8]) {
+    for &b in bs {
+        out.push(HEX[(b / 16) as usize]);
+        out.push(HEX[(b % 16) as usize]);
+    }
+}
+
+/// Decimal digits of v.
+#[total]
+fn decimal(out: &mut Vec<u8>, v: u64) {
+    let mut d = Vec::new();
+    let mut x = v;
+    let mut fuel: u32 = 0;
+    while fuel < 20 {
+        d.push(b'0' + (x % 10) as u8);
+        x = x / 10;
+        fuel += 1;
+        if x == 0 {
+            break;
+        }
+    }
+    let mut k = d.len();
+    while k > 0 {
+        k -= 1;
+        out.push(d[k]);
+    }
+}
+
+#[total]
+fn dump_xml(t: &Option<Vec<Node>>) -> Vec<u8> {
+    let mut out = Vec::new();
+    match t {
+        None => out.extend_from_slice(b"none\n"),
+        Some(ns) => {
+            for n in ns.as_slice() {
+                if n.name.len() != 0 {
+                    out.extend_from_slice(b"E ");
+                    decimal(&mut out, n.depth as u64);
+                    out.push(b' ');
+                    out.extend_from_slice(n.name.as_slice());
+                    for a in n.attrs.as_slice() {
+                        out.push(b' ');
+                        out.extend_from_slice(a.name.as_slice());
+                        out.push(b'=');
+                        hex(&mut out, a.value.as_slice());
+                    }
+                } else {
+                    out.extend_from_slice(b"T ");
+                    decimal(&mut out, n.depth as u64);
+                    out.push(b' ');
+                    hex(&mut out, n.text.as_slice());
+                }
+                out.push(b'\n');
+            }
+        }
+    }
+    out
+}
+
+#[total]
+fn dump_path(segs: &[Seg]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for s in segs {
+        out.push(s.cmd);
+        for &a in s.args.as_slice() {
+            out.push(b' ');
+            decimal(&mut out, a);
+        }
+        out.push(b'\n');
+    }
+    out
+}
+
+#[total]
+fn le32(out: &mut Vec<u8>, v: u64) {
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216 % 256) as u8);
+}
+
+/// The image as a binary PPM over white, or raw: two little-endian u32 (width, height), then
+/// each pixel as a little-endian u32 0xAARRGGBB (not premultiplied).
+#[total]
+fn encode(img: &Image, ppm: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if ppm {
+        out.extend_from_slice(b"P6\n");
+        decimal(&mut out, img.width as u64);
+        out.push(b' ');
+        decimal(&mut out, img.height as u64);
+        out.extend_from_slice(b"\n255\n");
+        for &p in img.pixels.as_slice() {
+            let v = p as u64;
+            let a = v / 16777216 % 256;
+            for k in 0..3u64 {
+                let sh = if k == 0 { 65536 } else if k == 1 { 256 } else { 1 };
+                let c = v / sh % 256;
+                let o = (c * a + 255 * (255 - a) + 127) / 255;
+                out.push(if o < 255 { o as u8 } else { 255 });
+            }
+        }
+    } else {
+        le32(&mut out, img.width as u64);
+        le32(&mut out, img.height as u64);
+        for &p in img.pixels.as_slice() {
+            le32(&mut out, p as u64);
+        }
+    }
+    out
+}
+
+/// A decimal number argument (0 if not one).
+#[total]
+fn dec_arg(a: &[u8]) -> usize {
+    let mut v: usize = 0;
+    for &b in a {
+        if b >= b'0' && b <= b'9' && v < 100000 {
+            v = v * 10 + (b - b'0') as usize;
+        }
+    }
+    v
+}
+
+fn load_font(name: &Option<&[u8]>) -> Option<font::Face>
+    always io { ⊤ }
+{
+    match name {
+        Some(fname) => match c_path(fname) {
+            Some(fp) => match read_file(&fp) {
+                Some(b) => font::parse(b),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    let mut arguments = std::env::args();
+    let _ = arguments.next_bytes();
+    let (mode, iname, oname) = match (arguments.next_bytes(), arguments.next_bytes(), arguments.next_bytes()) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => {
+            say(b"svg_demo: xml IN OUT\n");
+            return 2;
+        }
+    };
+    let ipath = match c_path(&iname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let text = match read_file(&ipath) {
+        Some(b) => b,
+        None => {
+            say(b"svg_demo: can't read the input\n");
+            return 1;
+        }
+    };
+    let out = if mode == b"xml" {
+        dump_xml(&parse_xml(&text))
+    } else if mode == b"path" {
+        dump_path(&parse_path(&text))
+    } else if mode == b"render" {
+        let wa = arguments.next_bytes();
+        let ha = arguments.next_bytes();
+        let f1 = load_font(&arguments.next_bytes());
+        let f2 = load_font(&arguments.next_bytes());
+        let mut fonts = Vec::new();
+        match f1 {
+            Some(f) => fonts.push(f),
+            None => {}
+        }
+        match f2 {
+            Some(f) => fonts.push(f),
+            None => {}
+        }
+        match parse(&text) {
+            Ok(doc) => {
+                let (iw, ih) = size(&doc);
+                let w = match wa { Some(a) => dec_arg(&a), None => 0 };
+                let h = match ha { Some(a) => dec_arg(&a), None => 0 };
+                let img = render(&doc, if w == 0 { iw } else { w }, if h == 0 { ih } else { h }, fonts.as_slice());
+                encode(&img, oname.ends_with(b".ppm"))
+            }
+            Err(e) => {
+                if e == 1 {
+                    say(b"svg_demo: not well-formed XML\n");
+                } else {
+                    say(b"svg_demo: the root is not svg\n");
+                }
+                return 3;
+            }
+        }
+    } else {
+        say(b"svg_demo: unknown mode\n");
+        return 2;
+    };
+    let opath = match c_path(&oname) {
+        Some(p) => p,
+        None => return 2,
+    };
+    let file = match create(&opath) {
+        Some(f) => f,
+        None => {
+            say(b"svg_demo: can't create the output\n");
+            return 1;
+        }
+    };
+    match io::write_all(file, &out) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

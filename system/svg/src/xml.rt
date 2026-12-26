@@ -1,0 +1,673 @@
+//! The XML subset parser (`specs/Xml.antt`): one byte at a time, each method equal to the spec
+//! function of the same name.
+
+use crate::bytes::{all_ws, hexval, is_digit, is_hex, is_ws, name_char, name_start, push_all, same, starts};
+use crate::{Attr, Node, Xp};
+use std::mem;
+
+fn maxdepth() -> usize
+    ensures { result ≡ specs.MAXDEPTH }
+{
+    128
+}
+
+fn maxnodes() -> usize
+    ensures { result ≡ specs.MAXNODES }
+{
+    65536
+}
+
+fn has_attr(attrs: &[Attr], n: &[u8]) -> bool
+    ensures { result ≡ specs.has_attr attrs.now n.now }
+{
+    for a in attrs {
+        if same(a.name.as_slice(), n) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_char(c: u32) -> bool
+    ensures { result ≡ specs.is_char c }
+{
+    c == 9 || c == 10 || c == 13 || (c >= 32 && c <= 55295) || (c >= 57344 && c <= 65533) || (c >= 65536 && c <= 1114111)
+}
+
+fn utf8(c: u32) -> Vec<u8>
+    requires { c < 1114112 }
+    ensures { result ≡ specs.utf8 c }
+{
+    let mut v = Vec::new();
+    if c < 128 {
+        v.push(c as u8);
+    } else if c < 2048 {
+        v.push((192 + c / 64) as u8);
+        v.push((128 + c % 64) as u8);
+    } else if c < 65536 {
+        v.push((224 + c / 4096) as u8);
+        v.push((128 + c / 64 % 64) as u8);
+        v.push((128 + c % 64) as u8);
+    } else {
+        v.push((240 + c / 262144) as u8);
+        v.push((128 + c / 4096 % 64) as u8);
+        v.push((128 + c / 64 % 64) as u8);
+        v.push((128 + c % 64) as u8);
+    }
+    v
+}
+
+fn named(n: &[u8]) -> u8
+    ensures { result ≡ specs.named n.now }
+{
+    if same(n, b"lt") {
+        60
+    } else if same(n, b"gt") {
+        62
+    } else if same(n, b"amp") {
+        38
+    } else if same(n, b"quot") {
+        34
+    } else if same(n, b"apos") {
+        39
+    } else {
+        0
+    }
+}
+
+fn brackets(d: usize) -> Vec<u8>
+    ensures { result ≡ specs.brackets d }
+{
+    let mut v = Vec::new();
+    if d == 1 {
+        v.push(93);
+    } else if d != 0 {
+        v.push(93);
+        v.push(93);
+    }
+    v
+}
+
+impl Xp {
+    fn new() -> Xp
+        ensures { result ≡ specs.xstart }
+    {
+        Xp {
+            mode: 0,
+            nodes: Vec::new(),
+            stack: Vec::new(),
+            rooted: false,
+            name: Vec::new(),
+            attrs: Vec::new(),
+            aname: Vec::new(),
+            aval: Vec::new(),
+            quote: 0,
+            text: Vec::new(),
+            buf: Vec::new(),
+            dash: 0,
+            ent: Vec::new(),
+            ev: 0,
+            ret: 0,
+            sub: false,
+            cr: false,
+            err: false,
+        }
+    }
+
+    fn fail(&mut self)
+        ensures { self.new ≡ specs.fail self.old }
+    {
+        self.err = true;
+    }
+
+    // ---- Nodes
+
+    fn flush_text(&mut self)
+        ensures { self.new ≡ specs.flush_text self.old }
+    {
+        if self.text.len() == 0 {
+            return;
+        }
+        if self.stack.len() == 0 {
+            if all_ws(self.text.as_slice()) {
+                self.text = Vec::new();
+            } else {
+                self.fail();
+            }
+            return;
+        }
+        if self.nodes.len() < maxnodes() {
+            let t = mem::replace(&mut self.text, Vec::new());
+            let d = self.stack.len();
+            self.nodes.push(Node { name: Vec::new(), attrs: Vec::new(), depth: d, text: t });
+        } else {
+            self.fail();
+        }
+    }
+
+    fn open_el(&mut self, empty: bool)
+        ensures { self.new ≡ specs.open_el self.old empty }
+    {
+        if self.stack.len() == 0 && self.rooted {
+            self.fail();
+            return;
+        }
+        if self.stack.len() < maxdepth() && self.nodes.len() < maxnodes() {
+            let name = mem::replace(&mut self.name, Vec::new());
+            let attrs = mem::replace(&mut self.attrs, Vec::new());
+            let d = self.stack.len();
+            self.mode = 0;
+            if !empty {
+                self.stack.push(name.clone());
+            }
+            self.nodes.push(Node { name, attrs, depth: d, text: Vec::new() });
+            self.rooted = true;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn close_el(&mut self)
+        ensures { self.new ≡ specs.close_el self.old }
+    {
+        let n = self.stack.len();
+        if n == 0 {
+            self.fail();
+            return;
+        }
+        if same(self.stack[n - 1].as_slice(), self.name.as_slice()) {
+            self.mode = 0;
+            self.stack.pop();
+            self.name = Vec::new();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn push_attr(&mut self)
+        ensures { self.new ≡ specs.push_attr self.old }
+    {
+        if has_attr(self.attrs.as_slice(), self.aname.as_slice()) {
+            self.fail();
+            return;
+        }
+        let name = mem::replace(&mut self.aname, Vec::new());
+        let value = mem::replace(&mut self.aval, Vec::new());
+        self.mode = 10;
+        self.attrs.push(Attr { name, value });
+    }
+
+    // ---- References
+
+    fn put_ref(&mut self, bs: &[u8])
+        ensures { self.new ≡ specs.put_ref self.old bs.now }
+    {
+        if self.ret == 9 {
+            self.mode = 9;
+            push_all(&mut self.aval, bs);
+        } else {
+            self.mode = 0;
+            push_all(&mut self.text, bs);
+        }
+    }
+
+    fn put_cp(&mut self)
+        ensures { self.new ≡ specs.put_cp self.old }
+    {
+        if is_char(self.ev) {
+            let v = utf8(self.ev);
+            self.put_ref(v.as_slice());
+        } else {
+            self.fail();
+        }
+    }
+
+    fn start_ref(&mut self, r: usize)
+        ensures { self.new ≡ specs.start_ref self.old r }
+    {
+        self.mode = 17;
+        self.ret = r;
+        self.ent = Vec::new();
+        self.ev = 0;
+    }
+
+    // ---- One byte in each mode
+
+    fn st_content(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_content self.old b }
+    {
+        if b == 60 {
+            self.flush_text();
+            self.mode = 1;
+        } else if b == 38 {
+            self.start_ref(0);
+        } else {
+            self.text.push(b);
+        }
+    }
+
+    fn st_lt(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_lt self.old b }
+    {
+        if b == 47 {
+            self.mode = 3;
+            self.name = Vec::new();
+        } else if b == 33 {
+            self.mode = 12;
+            self.buf = Vec::new();
+        } else if b == 63 {
+            self.mode = 16;
+            self.dash = 0;
+        } else if name_start(b) {
+            self.mode = 2;
+            let mut n = Vec::new();
+            n.push(b);
+            self.name = n;
+            self.attrs = Vec::new();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_tname(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_tname self.old b }
+    {
+        if name_char(b) {
+            self.name.push(b);
+        } else if is_ws(b) {
+            self.mode = 5;
+        } else if b == 62 {
+            self.open_el(false);
+        } else if b == 47 {
+            self.mode = 11;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn ename_ok(&self, b: u8) -> bool
+        ensures { result ≡ cond (eqb (length self.now.name) 0) (specs.name_start b) (specs.name_char b) }
+    {
+        if self.name.len() == 0 { name_start(b) } else { name_char(b) }
+    }
+
+    fn st_ename(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_ename self.old b }
+    {
+        if self.ename_ok(b) {
+            self.name.push(b);
+        } else if b == 62 {
+            self.close_el();
+        } else if is_ws(b) && self.name.len() > 0 {
+            self.mode = 4;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_eafter(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_eafter self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 62 {
+            self.close_el();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_battr(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_battr self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 62 {
+            self.open_el(false);
+        } else if b == 47 {
+            self.mode = 11;
+        } else if name_start(b) {
+            self.mode = 6;
+            let mut n = Vec::new();
+            n.push(b);
+            self.aname = n;
+            self.aval = Vec::new();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_aname(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_aname self.old b }
+    {
+        if name_char(b) {
+            self.aname.push(b);
+        } else if is_ws(b) {
+            self.mode = 7;
+        } else if b == 61 {
+            self.mode = 8;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_aafter(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_aafter self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 61 {
+            self.mode = 8;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_bval(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_bval self.old b }
+    {
+        if is_ws(b) {
+        } else if b == 34 || b == 39 {
+            self.mode = 9;
+            self.quote = b;
+            self.aval = Vec::new();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_aval(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_aval self.old b }
+    {
+        if b == self.quote {
+            self.push_attr();
+        } else if b == 38 {
+            self.start_ref(9);
+        } else if b == 60 {
+            self.fail();
+        } else if is_ws(b) {
+            self.aval.push(32);
+        } else {
+            self.aval.push(b);
+        }
+    }
+
+    fn st_vafter(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_vafter self.old b }
+    {
+        if is_ws(b) {
+            self.mode = 5;
+        } else if b == 62 {
+            self.open_el(false);
+        } else if b == 47 {
+            self.mode = 11;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_slash(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_slash self.old b }
+    {
+        if b == 62 {
+            self.open_el(true);
+        } else {
+            self.fail();
+        }
+    }
+
+    fn decl_go(&mut self, w: Vec<u8>)
+        ensures { self.new ≡ specs.decl_go self.old w }
+    {
+        if same(w.as_slice(), b"--") {
+            self.mode = 13;
+            self.dash = 0;
+        } else if same(w.as_slice(), b"[CDATA[") {
+            self.mode = 14;
+            self.dash = 0;
+        } else if same(w.as_slice(), b"DOCTYPE") {
+            self.mode = 15;
+            self.sub = false;
+        } else if starts(w.as_slice(), b"--") || starts(w.as_slice(), b"[CDATA[") || starts(w.as_slice(), b"DOCTYPE") {
+            self.buf = w;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_decl(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_decl self.old b }
+    {
+        let mut w = mem::replace(&mut self.buf, Vec::new());
+        w.push(b);
+        self.decl_go(w);
+    }
+
+    fn st_comment(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_comment self.old b }
+    {
+        if b == 45 {
+            self.dash = if self.dash < 1 { self.dash + 1 } else { 2 };
+        } else if b == 62 && self.dash == 2 {
+            self.mode = 0;
+            self.dash = 0;
+        } else {
+            self.dash = 0;
+        }
+    }
+
+    fn st_cdata(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_cdata self.old b }
+    {
+        if b == 93 {
+            if self.dash == 2 {
+                self.text.push(93);
+            } else {
+                self.dash = if self.dash < 1 { self.dash + 1 } else { 2 };
+            }
+        } else if b == 62 && self.dash == 2 {
+            self.mode = 0;
+            self.dash = 0;
+        } else {
+            let h = brackets(self.dash);
+            push_all(&mut self.text, h.as_slice());
+            self.text.push(b);
+            self.dash = 0;
+        }
+    }
+
+    fn st_doctype(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_doctype self.old b }
+    {
+        if b == 91 {
+            self.sub = true;
+        } else if b == 93 {
+            self.sub = false;
+        } else if b == 62 && !self.sub {
+            self.mode = 0;
+        }
+    }
+
+    fn st_pi(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_pi self.old b }
+    {
+        if b == 63 {
+            self.dash = 1;
+        } else if b == 62 && self.dash == 1 {
+            self.mode = 0;
+            self.dash = 0;
+        } else {
+            self.dash = 0;
+        }
+    }
+
+    fn st_amp(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_amp self.old b }
+    {
+        if b == 35 {
+            self.mode = 19;
+        } else if name_start(b) {
+            self.mode = 18;
+            let mut n = Vec::new();
+            n.push(b);
+            self.ent = n;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_ename_ref(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_ename_ref self.old b }
+    {
+        if b == 59 {
+            let v = named(self.ent.as_slice());
+            if v == 0 {
+                self.fail();
+            } else {
+                let mut bs = Vec::new();
+                bs.push(v);
+                self.put_ref(bs.as_slice());
+            }
+        } else if name_char(b) && self.ent.len() < 8 {
+            self.ent.push(b);
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_hash(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_hash self.old b }
+    {
+        if b == 120 {
+            self.mode = 21;
+        } else if is_digit(b) {
+            self.mode = 20;
+            self.ev = (b - 48) as u32;
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_dec(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_dec self.old b }
+    {
+        if is_digit(b) {
+            let v = self.ev as u64 * 10 + (b - 48) as u64;
+            self.ev = if v < 1114112 { v as u32 } else { 1114112 };
+        } else if b == 59 {
+            self.put_cp();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_hashx(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_hashx self.old b }
+    {
+        if is_hex(b) {
+            self.mode = 22;
+            self.ev = hexval(b);
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_hex(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_hex self.old b }
+    {
+        if is_hex(b) {
+            let v = self.ev as u64 * 16 + hexval(b) as u64;
+            self.ev = if v < 1114112 { v as u32 } else { 1114112 };
+        } else if b == 59 {
+            self.put_cp();
+        } else {
+            self.fail();
+        }
+    }
+
+    fn st_tag(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_tag self.old b }
+    {
+        let m = self.mode;
+        if m == 1 { self.st_lt(b); return; }
+        if m == 2 { self.st_tname(b); return; }
+        if m == 3 { self.st_ename(b); return; }
+        if m == 4 { self.st_eafter(b); return; }
+        if m == 5 { self.st_battr(b); return; }
+        if m == 6 { self.st_aname(b); return; }
+        if m == 7 { self.st_aafter(b); return; }
+        if m == 8 { self.st_bval(b); return; }
+        if m == 9 { self.st_aval(b); return; }
+        if m == 10 { self.st_vafter(b); return; }
+        self.st_slash(b);
+    }
+
+    fn st_other(&mut self, b: u8)
+        ensures { self.new ≡ specs.st_other self.old b }
+    {
+        let m = self.mode;
+        if m == 12 { self.st_decl(b); return; }
+        if m == 13 { self.st_comment(b); return; }
+        if m == 14 { self.st_cdata(b); return; }
+        if m == 15 { self.st_doctype(b); return; }
+        if m == 16 { self.st_pi(b); return; }
+        if m == 17 { self.st_amp(b); return; }
+        if m == 18 { self.st_ename_ref(b); return; }
+        if m == 19 { self.st_hash(b); return; }
+        if m == 20 { self.st_dec(b); return; }
+        if m == 21 { self.st_hashx(b); return; }
+        self.st_hex(b);
+    }
+
+    fn step1(&mut self, b: u8)
+        ensures { self.new ≡ specs.step1 self.old b }
+    {
+        if self.err {
+            return;
+        }
+        if self.mode == 0 {
+            self.st_content(b);
+        } else if self.mode <= 11 {
+            self.st_tag(b);
+        } else if self.mode <= 22 {
+            self.st_other(b);
+        } else {
+            self.fail();
+        }
+    }
+
+    fn step(&mut self, b: u8)
+        ensures { self.new ≡ specs.step self.old b }
+    {
+        if b == 13 {
+            self.step1(10);
+            self.cr = true;
+        } else if b == 10 && self.cr {
+            self.cr = false;
+        } else {
+            self.step1(b);
+            self.cr = false;
+        }
+    }
+
+    fn finish(self) -> Option<Vec<Node>>
+        ensures { result ≡ specs.finish self }
+    {
+        if !self.err && self.mode == 0 && self.stack.len() == 0 && self.rooted && all_ws(self.text.as_slice()) {
+            let Xp { mode: _, nodes, stack: _, rooted: _, name: _, attrs: _, aname: _, aval: _, quote: _, text: _, buf: _,
+                     dash: _, ent: _, ev: _, ret: _, sub: _, cr: _, err: _ } = self;
+            Some(nodes)
+        } else {
+            None
+        }
+    }
+}
+
+/// The tree of an XML document (`specs.parse_xml`): None unless the bytes are a well-formed
+/// document (as `specs/Xml.antt` states it) within the bounds. Never fetches anything.
+pub fn parse_xml(bytes: &[u8]) -> Option<Vec<Node>>
+    ensures { result ≡ specs.parse_xml bytes.now }
+{
+    let mut s = Xp::new();
+    for &b in bytes {
+        s.step(b);
+    }
+    s.finish()
+}

@@ -1,0 +1,224 @@
+-- SVG path data (SVG 1.1, 8.3.9 "The grammar for path data"; SVG 2, 9.3.9), as a function from
+-- bytes to segments. A machine read one byte at a time (`p_step`); `parse_path` is the whole
+-- function.
+--
+-- Numbers. A number is written as in the grammar: an optional sign, then digits with an
+-- optional fraction ("12", "12.", "12.5", ".5"), then an optional exponent ("e" or "E", an
+-- optional sign, digits). The longest number is read: "1.5.5" is 1.5 then .5, "-1-2" is -1 then
+-- -2, "1e-3" is 0.001, "1e" is an error. Its value is kept in fixed point: `numval` is the
+-- number of 1/65536 units, rounded to nearest (a half up), cut at CAP (2^47 units, about 2.1e9),
+-- with its sign, biased by B = 2^48 (so B is zero, B + 65536 is 1 and B - 65536 is -1). Digits
+-- past the 18th significant one are dropped (`MCAP`), as are exponents and counts past EXCAP;
+-- below these limits the value is exact before rounding.
+--
+-- Segments. Each segment is its command letter (as written: upper case absolute, lower case
+-- relative) and its arguments (biased numbers as above): M, L, T two; H, V one; C six; S, Q
+-- four; A seven, of which the fourth and fifth are flags, each the single byte '0' or '1' (B
+-- or B + 65536), with no separator needed after it ("a1 1 0 00 1 1" is valid); Z none. A
+-- command's arguments repeat (implicit repeats): every group of arguments is one segment, so
+-- "L 1 2 3 4" is two L segments; after a moveto the further pairs are linetos ("M 1 2 3 4" is
+-- M 1 2 then L 3 4, "m" gives "l"). Between arguments: white space, at most one comma
+-- (comma_wsp); a comma must stand between two arguments, not after a command letter or before
+-- one. White space may stand anywhere between tokens.
+--
+-- Errors (SVG 2, "Error handling in path data"): the path is the segments read before the
+-- first error. An error is: data not starting with a moveto (after white space), a byte the
+-- grammar does not allow where it stands, a command letter followed by another before it took
+-- one group of arguments, or a comma out of place. A group of arguments that the data ends
+-- inside of is dropped; a number the data ends inside of ("1e", "-", ".") is not a number.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.svg.types use Pd, Seg
+from Rattle.svg.specs.Bytes use is_ws, is_digit
+
+-- The fixed point: B, the zero; CAP, the largest magnitude; MCAP, EXCAP the limits above.
+abbrev pub B : ℕ
+B = 281474976710656
+
+abbrev pub CAP : ℕ
+CAP = 140737488355328
+
+abbrev pub MCAP : ℕ
+MCAP = 100000000000000000
+
+abbrev pub EXCAP : ℕ
+EXCAP = 100000
+
+-- m · 10^k units of 1/65536, and m / 10^k, rounded (a half up); both cut at CAP.
+abbrev pub scale_up : ℕ → ℕ → ℕ
+scale_up m k = min CAP (m * 65536 * 10 ^ k)
+
+abbrev pub scale_down : ℕ → ℕ → ℕ
+scale_down m k = min CAP ((m * 131072 + 10 ^ k) / (2 * 10 ^ k))
+
+-- A magnitude with a sign, biased.
+abbrev pub biased : Bool → ℕ → ℕ
+biased neg mag = cond neg (B - mag) (B + mag)
+
+abbrev pub mk_seg : ℕ → List ℕ → Seg
+mk_seg c a = record { cmd = c; args = a }
+
+-- The machine's state:
+--   segs  the segments so far;  cmd  the current command letter (0 before the first);
+--   args  the arguments of the group being read;  got  the current command has had a group;
+--   ca    an argument was just read (a comma may follow);  comma  a comma was just read;
+--   ns    the number being read: 0 none, 1 after its sign, 2 in its integer digits, 3 after its
+--         '.' (after digits), 4 in its fraction digits, 5 after a '.' with no digit before,
+--         6 after the 'e', 7 after the exponent's sign, 8 in the exponent's digits;
+--   neg   its sign;  mant  its significant digits as a number;  up  integer digits dropped
+--         (past MCAP);  down  fraction digits kept;  eneg, ex  the exponent's sign and value;
+--   err   an error (the segments so far stand, nothing more is read).
+-- The number's value is mant · 10^(up − down ± ex).
+abbrev pub pstart : Pd
+pstart = record {
+  segs = []; cmd = 0; args = []; got = false; ca = false; comma = false; ns = 0; neg = false;
+  mant = 0; up = 0; down = 0; eneg = false; ex = 0; err = false;
+}
+
+abbrev pub p_fail : Pd → Pd
+p_fail s = record s { err = true }
+
+-- The value of the number read, biased.
+abbrev pub numval : Pd → ℕ
+numval s =
+    biased s.neg
+      (cond (leb (s.down + cond s.eneg s.ex 0) (s.up + cond s.eneg 0 s.ex))
+        (scale_up s.mant ((s.up + cond s.eneg 0 s.ex) - (s.down + cond s.eneg s.ex 0)))
+        (scale_down s.mant ((s.down + cond s.eneg s.ex 0) - (s.up + cond s.eneg 0 s.ex))))
+
+-- How many arguments a command takes (its letter in either case); 0 for Z and non-commands.
+abbrev pub arity : ℕ → ℕ
+arity c =
+    cond (eqb c 77 || eqb c 109 || eqb c 76 || eqb c 108 || eqb c 84 || eqb c 116) 2
+    (cond (eqb c 72 || eqb c 104 || eqb c 86 || eqb c 118) 1
+    (cond (eqb c 67 || eqb c 99) 6
+    (cond (eqb c 83 || eqb c 115 || eqb c 81 || eqb c 113) 4
+    (cond (eqb c 65 || eqb c 97) 7 0))))
+
+abbrev pub is_cmd : ℕ → Bool
+is_cmd c = ltb 0 (arity c) || eqb c 90 || eqb c 122
+
+abbrev pub is_z : ℕ → Bool
+is_z c = eqb c 90 || eqb c 122
+
+abbrev pub is_m : ℕ → Bool
+is_m c = eqb c 77 || eqb c 109
+
+-- The command the next group of arguments belongs to: after a moveto, a lineto.
+abbrev pub next_cmd : ℕ → ℕ
+next_cmd c = cond (eqb c 77) 76 (cond (eqb c 109) 108 c)
+
+-- An elliptical arc's fourth and fifth arguments are flags.
+abbrev pub at_flag : Pd → Bool
+at_flag s = (eqb s.cmd 65 || eqb s.cmd 97) && (eqb (length s.args) 3 || eqb (length s.args) 4)
+
+-- An argument read: when the group is complete it becomes a segment.
+abbrev pub push_arg : Pd → ℕ → Pd
+push_arg s v =
+    cond (eqb (length (s.args ++ [ v ])) (arity s.cmd))
+      (record s { segs = s.segs ++ [ mk_seg s.cmd (s.args ++ [ v ]) ]; args = []; cmd = next_cmd s.cmd;
+                  got = true; ca = true; comma = false })
+      (record s { args = s.args ++ [ v ]; ca = true; comma = false })
+
+-- The number read is complete.
+abbrev pub end_num : Pd → Pd
+end_num s = push_arg (record s { ns = 0 }) (numval s)
+
+abbrev pub num0 : Pd → Pd
+num0 s = record s { neg = false; mant = 0; up = 0; down = 0; eneg = false; ex = 0 }
+
+-- A number starts with b (a digit, '.', '+' or '-').
+abbrev pub start_num : Pd → ℕ → Pd
+start_num s b =
+    cond (is_digit b) (record (num0 s) { ns = 2; mant = b - 48 })
+    (cond (eqb b 46) (record (num0 s) { ns = 5 })
+    (record (num0 s) { ns = 1; neg = eqb b 45 }))
+
+abbrev pub int_digit : Pd → ℕ → Pd
+int_digit s d =
+    cond (ltb s.mant MCAP) (record s { ns = 2; mant = s.mant * 10 + d })
+    (record s { ns = 2; up = min (s.up + 1) EXCAP })
+
+abbrev pub frac_digit : Pd → ℕ → Pd
+frac_digit s d =
+    cond (ltb s.mant MCAP) (record s { ns = 4; mant = s.mant * 10 + d; down = min (s.down + 1) EXCAP })
+    (record s { ns = 4 })
+
+abbrev pub exp_digit : Pd → ℕ → Pd
+exp_digit s d = record s { ns = 8; ex = min (s.ex * 10 + d) EXCAP }
+
+abbrev pub is_e : ℕ → Bool
+is_e b = eqb b 101 || eqb b 69
+
+abbrev pub is_sign : ℕ → Bool
+is_sign b = eqb b 43 || eqb b 45
+
+-- A command letter.
+abbrev pub cmd_letter : Pd → ℕ → Pd
+cmd_letter s c =
+    cond (s.comma || ltb 0 (length s.args)) (p_fail s)
+    (cond (eqb s.cmd 0 && not (is_m c)) (p_fail s)
+    (cond (ltb 0 s.cmd && not (is_z s.cmd) && not s.got) (p_fail s)
+    (cond (is_z c) (record s { cmd = c; segs = s.segs ++ [ mk_seg c [] ]; got = true; ca = false })
+    (record s { cmd = c; got = false; ca = false }))))
+
+-- A byte between tokens.
+abbrev pub idle_step : Pd → ℕ → Pd
+idle_step s b =
+    cond (is_ws b) s
+    (cond (eqb b 44) (cond s.ca (record s { ca = false; comma = true }) (p_fail s))
+    (cond (at_flag s)
+        (cond (eqb b 48) (push_arg s B) (cond (eqb b 49) (push_arg s (B + 65536)) (p_fail s)))
+    (cond (is_digit b || eqb b 46 || is_sign b)
+        (cond (eqb s.cmd 0 || is_z s.cmd) (p_fail s) (start_num s b))
+    (cond (is_cmd b) (cmd_letter s b)
+    (p_fail s)))))
+
+-- A byte inside a number: it continues the number, or the number ends before it.
+abbrev pub num_step : Pd → ℕ → Pd
+num_step s b =
+    cond (eqb s.ns 1)
+      (cond (is_digit b) (int_digit s (b - 48)) (cond (eqb b 46) (record s { ns = 5 }) (p_fail s)))
+    (cond (eqb s.ns 2)
+      (cond (is_digit b) (int_digit s (b - 48))
+      (cond (eqb b 46) (record s { ns = 3 })
+      (cond (is_e b) (record s { ns = 6 })
+      (idle_step (end_num s) b))))
+    (cond (eqb s.ns 3 || eqb s.ns 4)
+      (cond (is_digit b) (frac_digit s (b - 48))
+      (cond (is_e b) (record s { ns = 6 })
+      (idle_step (end_num s) b)))
+    (cond (eqb s.ns 5)
+      (cond (is_digit b) (frac_digit s (b - 48)) (p_fail s))
+    (cond (eqb s.ns 6)
+      (cond (is_digit b) (exp_digit s (b - 48))
+      (cond (is_sign b) (record s { ns = 7; eneg = eqb b 45 }) (p_fail s)))
+    (cond (eqb s.ns 7)
+      (cond (is_digit b) (exp_digit s (b - 48)) (p_fail s))
+    (cond (is_digit b) (exp_digit s (b - 48))
+      (idle_step (end_num s) b)))))))
+
+abbrev pub p_step : Pd → ℕ → Pd
+p_step s b = cond s.err s (cond (eqb s.ns 0) (idle_step s b) (num_step s b))
+
+-- Whether the number being read is complete.
+abbrev pub num_done : ℕ → Bool
+num_done ns = eqb ns 2 || eqb ns 3 || eqb ns 4 || eqb ns 8
+
+abbrev pub p_finish : Pd → List Seg
+p_finish s = cond (not s.err && num_done s.ns) (end_num s).segs s.segs
+
+abbrev pub parse_path : List ℕ → List Seg
+parse_path bytes = p_finish (foldl p_step pstart bytes)
