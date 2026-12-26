@@ -45,6 +45,38 @@ pub struct Gpage {
     pub pics: Vec<Picture>,
 }
 
+/// What a page of the graphical browser is laid out from, kept by the browser for the pages it
+/// leaves (going back shows the page from the cell browser's history, without its HTML): its
+/// address and depth, its HTML, and its sheet and imported texts.
+#[derive(Drop)]
+pub struct Gsource {
+    pub url: Vec<u8>,
+    pub depth: usize,
+    pub html: Vec<u8>,
+    pub sheets: Vec<Vec<u8>>,
+    pub imports: Vec<Vec<u8>>,
+}
+
+fn copy_texts(ts: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for t in ts {
+        out.push(copy(t.as_slice()));
+    }
+    out
+}
+
+/// How much of the sheets and imported sheets `ss`, `is` have arrived (as `Session::sheet_mark`).
+fn mark_of(ss: &[Vec<u8>], is: &[Vec<u8>]) -> usize {
+    let mut n: usize = ss.len().saturating_add(is.len());
+    for t in ss {
+        n = n.saturating_add(t.len());
+    }
+    for t in is {
+        n = n.saturating_add(t.len());
+    }
+    n
+}
+
 /// A light grey 1 × 1 picture, for a picture not (yet) there (as `render_demo` draws one).
 pub fn grey() -> Picture {
     let mut px = Vec::new();
@@ -198,14 +230,7 @@ impl Session {
 
     /// How much of the page's sheets and imported sheets have arrived (bytes, counted once each).
     pub fn sheet_mark(&self) -> usize {
-        let mut n: usize = self.sheet_texts.len().saturating_add(self.import_texts.len());
-        for t in self.sheet_texts.as_slice() {
-            n = n.saturating_add(t.len());
-        }
-        for t in self.import_texts.as_slice() {
-            n = n.saturating_add(t.len());
-        }
-        n
+        mark_of(self.sheet_texts.as_slice(), self.import_texts.as_slice())
     }
 
     /// Keeps the decoded picture of image `target` (resolved against the page's address) for
@@ -253,6 +278,37 @@ impl Session {
         same_fields(fs.as_slice(), g.fields.as_slice())
     }
 
+    /// What the page shown is laid out from, if its HTML is known (`gpage_source`).
+    pub fn gsource(&self) -> Option<Gsource> {
+        if !self.gpage_source() {
+            return None;
+        }
+        Some(Gsource {
+            url: copy(self.browser.target()),
+            depth: self.browser.depth(),
+            html: copy(self.page_html.as_slice()),
+            sheets: copy_texts(self.sheet_texts.as_slice()),
+            imports: copy_texts(self.import_texts.as_slice()),
+        })
+    }
+
+    /// Whether `g` is still the layout of the page shown at `vw` × `vh` made from `src` (a page
+    /// whose HTML the session no longer holds, as after going back): the same page, HTML, sheets,
+    /// pictures and controls' values.
+    pub fn gpage_fresh_from(&self, g: &Gpage, src: &Gsource, vw: u32, vh: u32) -> bool {
+        if g.vw != vw || g.vh != vh || g.url.as_slice() != self.browser.target() || g.depth != self.browser.depth() {
+            return false;
+        }
+        if src.url.as_slice() != self.browser.target() || src.depth != self.browser.depth() {
+            return false;
+        }
+        if g.html.as_slice() != src.html.as_slice() || g.sheets != mark_of(src.sheets.as_slice(), src.imports.as_slice()) || g.npics != self.rpics.len() {
+            return false;
+        }
+        let fs = fields(&parse(self.browser.bytes()));
+        same_fields(fs.as_slice(), g.fields.as_slice())
+    }
+
     /// The page shown laid out for the graphical browser at `vw` × `vh` pixels with `fonts`, if
     /// its HTML is known (`gpage_source`). The tree is a snapshot of the scripts' tree while they
     /// run for this page (`script_live`), else `page_html` parsed (render's budgets); the
@@ -264,12 +320,27 @@ impl Session {
             return None;
         }
         let live = self.script_live();
-        let mut d = match &self.script {
+        let d = match &self.script {
             Some(sc) => {
                 if live { sc.engine.st.host.dom.snapshot() } else { dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES) }
             }
             None => dom::parse(self.page_html.as_slice(), render::MAX_NODES, render::MAX_BYTES),
         };
+        Some(self.lay(fonts, vw, vh, d, live, self.page_html.as_slice(), self.sheet_texts.as_slice(), self.import_texts.as_slice()))
+    }
+
+    /// The page shown laid out from `src` (as `gpage`, with `src`'s HTML parsed and its sheets),
+    /// if `src` is of the page shown (same address and depth).
+    pub fn gpage_from(&self, src: &Gsource, fonts: &FontSet, vw: u32, vh: u32) -> Option<Gpage> {
+        if src.url.as_slice() != self.browser.target() || src.depth != self.browser.depth() {
+            return None;
+        }
+        let d = dom::parse(src.html.as_slice(), render::MAX_NODES, render::MAX_BYTES);
+        Some(self.lay(fonts, vw, vh, d, false, src.html.as_slice(), src.sheets.as_slice(), src.imports.as_slice()))
+    }
+
+    fn lay(&self, fonts: &FontSet, vw: u32, vh: u32, d: Dom, live: bool, html: &[u8], sheet_texts: &[Vec<u8>], import_texts: &[Vec<u8>]) -> Gpage {
+        let mut d = d;
         let fs = fields(&parse(self.browser.bytes()));
         put_values(&mut d, fs.as_slice());
         let url = copy(self.browser.target());
@@ -285,15 +356,15 @@ impl Session {
                 None => pics.push(grey()),
             }
         }
-        let sheets = render::page_sheets(&d, self.sheet_texts.as_slice(), self.import_texts.as_slice(), vw);
+        let sheets = render::page_sheets(&d, sheet_texts, import_texts, vw);
         let sizes = render::sizes_of(pics.as_slice());
         let page = render::lay_out(fonts, &d, sheets.as_slice(), sizes.as_slice(), vw, vh);
         let links = render::links(&d, &page);
-        Some(Gpage {
+        Gpage {
             url,
             depth: self.browser.depth(),
-            html: copy(self.page_html.as_slice()),
-            sheets: self.sheet_mark(),
+            html: copy(html),
+            sheets: mark_of(sheet_texts, import_texts),
             npics: self.rpics.len(),
             fields: copy_fields(fs.as_slice()),
             vw,
@@ -303,6 +374,6 @@ impl Session {
             page,
             links,
             pics,
-        })
+        }
     }
 }
