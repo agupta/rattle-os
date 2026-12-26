@@ -2560,3 +2560,25 @@ From `image` on the display:
 - **(boxproof) Code-only mutation checks are cheap with `--only`**: once every function equals a
   spec, `tools/rbuild run //X:X.dev -- --only <crate>-<fn>` after mutating `fn` reports its goal
   unproved in minutes, without a full build.
+- **(boxcover) A theorem about a function whose body is code: add the clause to a thin wrapper**.
+  `fn f(..) ensures { result ≡ specs.f .. } ensures c { P result } { f_go(..) }` with the old
+  body moved to `f_go` (same `≡` ensures): the clause goal then gets `known.f_go.ensures.value`
+  and is `subst P (sym known.f_go.ensures.value) (lemma ..)`. Loop invariants named
+  `compose-f-given` must be renamed to `compose-f_go-given`. Inside a recursion the wrapper and
+  `f_go` each need a `-size` strictly between the caller's and the callees'; when there is no
+  room (`16 f + 11` over `16 f + 10`) rescale every size of the cycle (`32 f + 2k`, the driver
+  `32 * fuel`).
+- **(boxcover) A tuple on the left of `≡` whose type is not fixed by the right needs the type**:
+  `◌≡◌ {A = A × B} (a1, b1) (a2, b2)`.
+- **(boxcover) Simulating a big state fold by a small one**: to prove `(rfold f s k n).text ≡
+  T ..`, define a small state (`PD ds = (ds.st.text, ds.st.skip, ds.next, ..)`), a step `g` on it,
+  prove `g (PD x) j ≡ PD (f x j)` for one step, and lift with `rfold-comm P f g` (`rfold g (P s)
+  k n ≡ P (rfold f s k n)`). For record updates inside `cond`, a `cond-both`/`cond-prop` lemma per
+  projection keeps the step proof by cases.
+- **(boxcover) `elim (bool-cases b) [ inl q ↦ .. | inr q ↦ .. ]`, not `bool-cases b (λ ..) (λ ..)`**;
+  the case variables cannot be named `yes`/`no` (constructors). `cc` will not turn `eqb k j ≡
+  true` into `k ≡ j`: use `eqb-true k j q` (lemmas/Line.antt).
+- **(boxcover) Clause names of `&mut` functions are still `-returns-clause-NAME`** (e.g.
+  `compose-shift_range-returns-clause-moved-goal`); the clause states `l.old`/`l.new`.
+- **(boxcover) Multi-line antt in an ensures**: `ensures name {` then the text on the next lines
+  and `}` alone; text on the `{` line is refused when it continues below.

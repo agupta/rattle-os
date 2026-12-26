@@ -120,6 +120,17 @@ access. Main contracts:
   layout.frags ≡ layout.text` on every page: the words painted show the layout's text, each byte
   once, in order (boxes' `words` clause). Which bytes that text holds is proved for plain pages
   only (`covered`, `shown`).
+- Wave 63 (`lay_out` and `render_page`): **`covered`** and **`shown`** hold on every page, with
+  no premise. `covered`: `words_text layout.text layout.frags ≡ visible_full walk.items`, where
+  boxes' `specs.visible_full` (`system/boxes/specs/Visible.antt`) is the items' visible text in
+  the order the page shows it: document order within a run, an inline-block's (or
+  inline-table's) text at its place in its line, a table's captions first and then its cells row
+  by row, and an absolutely positioned or fixed box's text after the text of the run it is in; on
+  a plain page it is `visible`. `shown`: the same words are `cond (plain walk.items) (texts
+  walk.items) (visible_full walk.items)`: on a plain page exactly the non-white-space bytes of the
+  text items in document order (as before), on any other page `visible_full`. Proofs:
+  `page-lay_out-returns-clause-covered` (boxes' `words` and new `text` clauses chained) and
+  `page-lay_out-returns-clause-shown` (case split on `plain`, `vis-texts` in the plain case).
 - Wave 59 (Chrome fix): the UA sheet (`ua_extra`, `model/ua_extra.css`) gains
   `caption{text-align:center}`, so a table's caption is centred as in Chrome (the caption is laid
   out at the table's width by boxes). `ua_sheet ≡ specs.ua_sheet` holds with the new bytes.
@@ -153,6 +164,14 @@ Theorem wording, wave 56 → wave 59:
 | `laid_plain` | did not exist | the wave-56 `laid`, word for word |
 | `words` | did not exist | `words_text layout.text layout.frags ≡ layout.text` (no premise) |
 | `covered`, `shown`, `walk`, `tagged`, `node_at`, `node_at_s` | as stated | unchanged |
+
+Theorem wording, wave 59 → wave 63:
+
+| clause | wave 59 | wave 63 |
+|---|---|---|
+| `lay_out`/`render_page` `covered` | `specs.plain walk.items ≡ true → words_text layout.text layout.frags ≡ specs.visible walk.items` | `words_text layout.text layout.frags ≡ specs.visible_full walk.items` (no premise; on a plain page `visible_full` is `visible`, so it implies the old one) |
+| `shown` | `specs.plain walk.items ≡ true → words_text … ≡ specs.texts walk.items` | `words_text … ≡ cond (specs.plain walk.items) (specs.texts walk.items) (specs.visible_full walk.items)` (no premise; the plain branch is the old statement) |
+| `laid`, `laid_plain`, `words`, `walk`, `tagged`, `node_at`, `node_at_s` | as stated | unchanged |
 - `render_page` — `tree`: `result.dom ≡ specs.page_dom html` (dom's `parse_s` with the budgets);
   `info`: `height ≡ layout.height`, `title ≡ title_of dom`; `size`: the surface keeps its size.
 - `sizes_of` ≡ `specs.sizes`; `root_style` ≡ `specs.root_style`; `ext_of`, `img_nodes`, `num_of`,
@@ -214,7 +233,11 @@ Theorem wording, wave 56 → wave 59:
 - Wave 56: placement for pages with controls, tables, inline-blocks or positioned boxes (only
   the `plain` case is proved). Wave 59: for those pages the layout is boxes' spec (`laid`) and its
   words tile its text (`words`), but that the text is the items' visible text in document order
-  (`covered`, `shown`) is still proved only for plain pages. Not done: `rowspan`,
+  (`covered`, `shown`) was proved only for plain pages. Wave 63: `covered` and `shown` hold on
+  every page, but on a non-plain page `shown` says the words are `visible_full` (boxes' order:
+  nested runs at their place, table captions first, positioned boxes after their run), not
+  "the text items' bytes in document order" (that is false there: a table's caption is read
+  first, an absolute box's text after its run). Not done: `rowspan`,
   `border-collapse`, `table-layout: fixed`, negative margins (still mapped to 0), `<col>`
   widths, `border-spacing` from css (css lacks it; tables get 2 px), the `button` element's
   content is laid out as ordinary inline content inside its UA border (not as a control).
