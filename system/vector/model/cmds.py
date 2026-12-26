@@ -102,6 +102,7 @@ def read_raw(path):
 #   F nz | K nz (clip) | B x y w h (fill_rect) | E x y w h (clear_rect)
 #   D iw ih seed dx dy dw dh (draw_image) | U iw ih seed dx dy (put_image_data)
 #   g x y w h dx dy (get_image_data, then put it back at dx, dy)
+#   W width | N cap | J join | Y miter | V off d1 d2 ... (dashes) | S (stroke) | Z x y w h (stroke_rect)
 # Numbers may be negative (1/256 px; 16.16 for scales, angles and matrix entries a..d).
 
 import canvas as CV
@@ -178,6 +179,13 @@ def run_canvas(text):
         elif op == 'U':
             img = noise_image(ua(1), ua(2), ua(3))
             cv.put_image_data(image_bytes(img), sa(4), sa(5), img.w, img.h)
+        elif op == 'W': cv.st.width = min(ua(1), 1 << 24)
+        elif op == 'N': cv.st.cap = ua(1) % 2 ** 32
+        elif op == 'J': cv.st.join = ua(1) % 2 ** 32
+        elif op == 'Y': cv.st.miter = min(ua(1), 1 << 24)
+        elif op == 'V': cv.set_dash([max(v, 0) for v in w[1:]], ua(1))
+        elif op == 'S': cv.stroke()
+        elif op == 'Z': cv.stroke_rect(sa(1), sa(2), sa(3), sa(4))
         elif op == 'g':
             ww, hh = min(ua(3), 64), min(ua(4), 64)
             cv.put_image_data(cv.get_image_data(sa(1), sa(2), ww, hh), sa(5), sa(6), ww, hh)

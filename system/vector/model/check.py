@@ -133,7 +133,18 @@ def canvas_scene(r):
         elif k < 0.94: out.append('E %d %d %d %d' % (P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
         elif k < 0.97: out.append('D %d %d %d %d %d %d %d' % (r.randint(0, 6), r.randint(0, 6), r.getrandbits(31), P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
         elif k < 0.985: out.append('U %d %d %d %d %d' % (r.randint(0, 6), r.randint(0, 6), r.getrandbits(31), r.randint(-5, w), r.randint(-5, h)))
-        else: out.append('g %d %d %d %d %d %d' % (r.randint(-5, w), r.randint(-5, h), r.randint(0, 10), r.randint(0, 10), r.randint(-5, w), r.randint(-5, h)))
+        elif k < 0.99: out.append('g %d %d %d %d %d %d' % (r.randint(-5, w), r.randint(-5, h), r.randint(0, 10), r.randint(0, 10), r.randint(-5, w), r.randint(-5, h)))
+        else: out.append('Z %d %d %d %d' % (P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
+        if r.random() < 0.15:
+            t = r.random()
+            if t < 0.3: out.append('W %d' % r.randint(0, 6 * 256))
+            elif t < 0.5: out.append('N %d' % r.randint(0, 2))
+            elif t < 0.7: out.append('J %d' % r.randint(0, 2))
+            elif t < 0.8: out.append('Y %d' % r.randint(0, 12 * 65536))
+            elif t < 0.9: out.append('V %d %s' % (r.randint(0, 3000), ' '.join(str(r.randint(0, 1500)) for _ in range(r.randint(0, 4)))))
+            else: out.append('S')
+        if r.random() < 0.15:
+            out.append('S')
     out.append('F 1')
     return '\n'.join(out) + '\n'
 

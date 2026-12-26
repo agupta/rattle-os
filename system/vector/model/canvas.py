@@ -192,6 +192,20 @@ class Canvas:
         if sh is not None:
             fill_mask(self.pm, es, nz, self.st.clip, sh)
 
+    def stroke(self):
+        import stroke as SK
+        self.fill_with(SK.stroke_of(self.st, self.path.pts), True, self.st.stroke)
+
+    def stroke_rect(self, x, y, w, h):
+        import stroke as SK
+        p = V.Path()
+        p.rect(self.st.m, bz(x), bz(y), bz(w), bz(h))
+        self.fill_with(SK.stroke_of(self.st, p.pts), True, self.st.stroke)
+
+    def set_dash(self, d, off):
+        self.st.dash = [min(x, 1 << 24) for x in d[:64]]
+        self.st.dash_off = min(off, 1 << 32)
+
     def fill(self, nz):
         self.fill_with(V.fill_edges(self.path.pts), nz, self.st.fill)
 

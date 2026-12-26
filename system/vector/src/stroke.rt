@@ -1,0 +1,416 @@
+//! Stroking: a path's outline at a width, with caps, joins (miter limit) and dashes, as edges
+//! to fill by the non-zero rule. Proved safe; its output is tested (pixel-exact against
+//! `model/stroke.py`), not specified.
+//!
+//! Every piece (a quadrilateral per segment, a disc or triangle or miter per join, a cap per open
+//! end) is a convex polygon emitted with positive orientation, so the non-zero fill of all of
+//! them is their union. Where pieces overlap inside one pixel the coverage is the sum of their
+//! areas cut at full, so such pixels may come out darker than the exact union (by at most the
+//! overlap's share).
+
+use crate::geom::cossin;
+use crate::paint::isqrt;
+use crate::{Edge, PP};
+
+const Z: i64 = 4294967296;
+const K: u64 = 2147483648;
+/// 2π in 16.16.
+const TP: u64 = 411775;
+
+/// A point, 1/256 px, unbiased.
+#[derive(Clone, Copy)]
+pub struct Q {
+    pub x: i64,
+    pub y: i64,
+}
+
+/// v cut to [-2^33, 2^33].
+fn c33(v: i128) -> i64
+    ensures { (pos 0 -ℤ pos 8589934592 ≤ℤ result) × (result ≤ℤ pos 8589934592) }
+{
+    if v < -8589934592 {
+        -8589934592
+    } else if v > 8589934592 {
+        8589934592
+    } else {
+        v as i64
+    }
+}
+
+/// |v| for |v| ≤ 2^33.
+fn mag(v: i64) -> u64
+    requires { (pos 0 -ℤ pos 8589934592 ≤ℤ v) × (v ≤ℤ pos 8589934592) }
+    ensures { result ≤ 8589934592 }
+{
+    if v < 0 { (0 - v as i128) as u64 } else { v as u64 }
+}
+
+/// a · b for |a|, |b| ≤ 2^33 (in size at most 2^66).
+fn mul(a: i64, b: i64) -> i128
+    requires {
+        (pos 0 -ℤ pos 8589934592 ≤ℤ a) × (a ≤ℤ pos 8589934592) × (pos 0 -ℤ pos 8589934592 ≤ℤ b) × (b ≤ℤ pos 8589934592)
+    }
+    ensures { (pos 0 -ℤ pos 73786976294838206464 ≤ℤ result) × (result ≤ℤ pos 73786976294838206464) }
+{
+    let p = mag(a) as u128 * mag(b) as u128;
+    prove! { p ≤ 73786976294838206464 };
+    if (a < 0) != (b < 0) { 0 - p as i128 } else { p as i128 }
+}
+
+/// a · b for |a| ≤ 2^36, 0 ≤ b ≤ 2^50 (in size at most 2^86).
+fn mulw(a: i128, b: i128) -> i128
+    requires {
+        (pos 0 -ℤ pos 68719476736 ≤ℤ a) × (a ≤ℤ pos 68719476736) × (pos 0 ≤ℤ b) × (b ≤ℤ pos 1125899906842624)
+    }
+    ensures { (pos 0 -ℤ pos 77371252455336267181195264 ≤ℤ result) × (result ≤ℤ pos 77371252455336267181195264) }
+{
+    let am = if a < 0 { (0 - a) as u64 } else { a as u64 };
+    let bm = b as u64;
+    let p = am as u128 * bm as u128;
+    prove! { p ≤ 77371252455336267181195264 };
+    if a < 0 { 0 - p as i128 } else { p as i128 }
+}
+
+/// A path point, unbiased.
+fn unb(p: &PP) -> Q {
+    Q { x: c33(p.x as i128 - Z as i128), y: c33(p.y as i128 - Z as i128) }
+}
+
+/// A coordinate biased again and cut to [0, 2^33].
+fn rb(v: i64) -> u64 {
+    let t = v as i128 + Z as i128;
+    if t < 0 {
+        0
+    } else if t > 8589934592 {
+        8589934592
+    } else {
+        t as u64
+    }
+}
+
+/// The length of (dx, dy), 1/256 px, rounded down.
+fn len(dx: i64, dy: i64) -> u64 {
+    let x = mag(c33(dx as i128)) as u128;
+    let y = mag(c33(dy as i128)) as u128;
+    isqrt(x * x + y * y)
+}
+
+/// v · m / d rounded to nearest (d > 0), cut to [-2^33, 2^33].
+fn scale(v: i64, m: u64, d: u64) -> i64 {
+    if d == 0 {
+        return 0;
+    }
+    let vv = c33(v as i128);
+    let mm = c33(m as i128);
+    let p = mul(vv, mm);
+    let dd = d as i128;
+    if p >= 0 { c33((2 * p + dd) / (2 * dd)) } else { c33(-((-2 * p + dd) / (2 * dd))) }
+}
+
+fn add(a: Q, b: Q) -> Q {
+    Q { x: c33(a.x as i128 + b.x as i128), y: c33(a.y as i128 + b.y as i128) }
+}
+
+fn sub(a: Q, b: Q) -> Q {
+    Q { x: c33(a.x as i128 - b.x as i128), y: c33(a.y as i128 - b.y as i128) }
+}
+
+fn neg(a: Q) -> Q {
+    Q { x: c33(-(a.x as i128)), y: c33(-(a.y as i128)) }
+}
+
+/// Twice the signed area of a polygon (positive: counter-clockwise with y down... either way,
+/// one sign for all pieces).
+fn area2(ps: &[Q]) -> i128 {
+    let n = ps.len();
+    if n < 3 {
+        return 0;
+    }
+    let mut s: i128 = 0;
+    let mut prev = ps[n - 1];
+    for &p in ps {
+        let x0 = c33(prev.x as i128);
+        let y0 = c33(prev.y as i128);
+        let x1 = c33(p.x as i128);
+        let y1 = c33(p.y as i128);
+        let t = mul(x0, y1) - mul(x1, y0);
+        if s > -(1i128 << 100) && s < (1i128 << 100) {
+            s = s + t;
+        }
+        prev = p;
+    }
+    s
+}
+
+/// Appends the closed polygon `ps` with positive orientation.
+fn emit(out: &mut Vec<Edge>, ps: &[Q]) {
+    let n = ps.len();
+    if n < 3 {
+        return;
+    }
+    let a = area2(ps);
+    if a == 0 {
+        return;
+    }
+    let mut p = ps[n - 1];
+    for &q in ps {
+        if a > 0 {
+            out.push(Edge { x0: rb(p.x), y0: rb(p.y), x1: rb(q.x), y1: rb(q.y) });
+        } else {
+            out.push(Edge { x0: rb(q.x), y0: rb(q.y), x1: rb(p.x), y1: rb(p.y) });
+        }
+        p = q;
+    }
+}
+
+/// The left normal of p → q, of length hw (zero for a zero-length segment).
+fn normal(p: Q, q: Q, hw: u64) -> Q {
+    let d = sub(q, p);
+    let l = len(d.x, d.y);
+    Q { x: scale(c33(0 - d.y as i128), hw, l), y: scale(d.x, hw, l) }
+}
+
+/// A disc of radius hw round c.
+fn disc(out: &mut Vec<Edge>, c: Q, hw: u64) {
+    if hw == 0 {
+        return;
+    }
+    let n = if hw / 128 + 8 < 128 { hw / 128 + 8 } else { 128 };
+    let mut ps = Vec::new();
+    let mut k: u64 = 0;
+    while k < n {
+        let t = cossin(K + k * TP / n);
+        let cx = t.c as i64 - K as i64;
+        let sy = t.s as i64 - K as i64;
+        ps.push(Q { x: c33(c.x as i128 + scale(cx, hw, 65536) as i128), y: c33(c.y as i128 + scale(sy, hw, 65536) as i128) });
+        k += 1;
+    }
+    emit(out, &ps);
+}
+
+/// The join at v between a segment with normal n1 (coming in) and one with normal n2 (going out).
+fn join(out: &mut Vec<Edge>, v: Q, n1: Q, n2: Q, hw: u64, kind: u32, miter: u64) {
+    if kind == 1 {
+        disc(out, v, hw);
+        return;
+    }
+    // the outer side: where the turn opens
+    let cross = mul(c33(n1.x as i128), c33(n2.y as i128)) - mul(c33(n1.y as i128), c33(n2.x as i128));
+    let (a, b) = if cross >= 0 { (neg(n1), neg(n2)) } else { (n1, n2) };
+    if cross == 0 {
+        return;
+    }
+    let mut tri = Vec::new();
+    tri.push(v);
+    tri.push(add(v, a));
+    if kind == 0 {
+        // miter tip v + (a + b) hw² / (hw² + a·b), if 2 hw² ≤ limit² (hw² + a·b)
+        let h = c33(if hw < 16777216 { hw as i128 } else { 16777216 });
+        let h2 = mul(h, h);
+        let ax = c33(a.x as i128);
+        let ay = c33(a.y as i128);
+        let bx = c33(b.x as i128);
+        let by = c33(b.y as i128);
+        let dot = mul(ax, bx) + mul(ay, by);
+        let den = h2 + dot;
+        let lim = c33(if miter < 16777216 { miter as i128 } else { 16777216 });
+        if den > 0 && h2 >= 0 && h2 <= 1125899906842624 && 2 * h2 * 4294967296 / den <= mul(lim, lim) {
+            let tx = c33(mulw(ax as i128 + bx as i128, h2) / den);
+            let ty = c33(mulw(ay as i128 + by as i128, h2) / den);
+            tri.push(Q { x: c33(v.x as i128 + tx as i128), y: c33(v.y as i128 + ty as i128) });
+        }
+    }
+    tri.push(add(v, b));
+    emit(out, &tri);
+}
+
+/// The cap at the end e of a segment arriving with direction normal n (left normal).
+fn cap(out: &mut Vec<Edge>, e: Q, n: Q, hw: u64, kind: u32) {
+    if kind == 1 {
+        disc(out, e, hw);
+    } else if kind == 2 {
+        // outwards: n is the left normal (-dy, dx) of the arriving direction, so (n.y, -n.x)
+        let t = Q { x: n.y, y: c33(0 - n.x as i128) };
+        let mut ps = Vec::new();
+        ps.push(add(e, n));
+        ps.push(add(add(e, n), t));
+        ps.push(add(sub(e, n), t));
+        ps.push(sub(e, n));
+        emit(out, &ps);
+    }
+}
+
+/// One polyline's outline: segments, joins, and caps (if open) or the closing join.
+fn outline(out: &mut Vec<Edge>, ps: &[Q], closed: bool, hw: u64, capk: u32, joink: u32, miter: u64) {
+    let n = ps.len();
+    if n == 0 || hw == 0 {
+        return;
+    }
+    if n == 1 {
+        // a lone point: a dot for round caps, a square for square caps
+        if !closed {
+            if capk == 1 {
+                disc(out, ps[0], hw);
+            } else if capk == 2 {
+                let p = ps[0];
+                let h = c33(hw as i128);
+                let mut sq = Vec::new();
+                sq.push(Q { x: c33(p.x as i128 - h as i128), y: c33(p.y as i128 - h as i128) });
+                sq.push(Q { x: c33(p.x as i128 + h as i128), y: c33(p.y as i128 - h as i128) });
+                sq.push(Q { x: c33(p.x as i128 + h as i128), y: c33(p.y as i128 + h as i128) });
+                sq.push(Q { x: c33(p.x as i128 - h as i128), y: c33(p.y as i128 + h as i128) });
+                emit(out, &sq);
+            }
+        }
+        return;
+    }
+    let segs = if closed { n } else { n - 1 };
+    let mut k: usize = 0;
+    while k < segs {
+        let p = ps[k];
+        let q = ps[(k + 1) % n];
+        let nn = normal(p, q, hw);
+        let mut quad = Vec::new();
+        quad.push(add(p, nn));
+        quad.push(add(q, nn));
+        quad.push(sub(q, nn));
+        quad.push(sub(p, nn));
+        emit(out, &quad);
+        // the join at q with the next segment
+        if closed || n - k > 2 {
+            let j = (k + 1) % n;
+            let r = ps[(j + 1) % n];
+            let n2 = normal(q, r, hw);
+            join(out, q, nn, n2, hw, joink, miter);
+        }
+        k += 1;
+    }
+    if !closed {
+        let n0 = normal(ps[0], ps[1], hw);
+        cap(out, ps[0], neg(n0), hw, capk);
+        let nl = normal(ps[n - 2], ps[n - 1], hw);
+        cap(out, ps[n - 1], nl, hw, capk);
+    }
+}
+
+/// The point a fraction t / l of the way from p to q.
+fn along(p: Q, q: Q, t: u64, l: u64) -> Q {
+    let d = sub(q, p);
+    Q { x: c33(p.x as i128 + scale(d.x, t, l) as i128), y: c33(p.y as i128 + scale(d.y, t, l) as i128) }
+}
+
+/// Cuts a polyline into its dashes (pattern `dash`, scaled by `sc`/65536, starting `off` in) and
+/// outlines each as an open polyline.
+fn dashes(out: &mut Vec<Edge>, ps: &[Q], closed: bool, hw: u64, capk: u32, joink: u32, miter: u64, dash: &[u64], off: u64) {
+    let nd = dash.len();
+    let mut total: u64 = 0;
+    for &d in dash {
+        if total < (1 << 40) {
+            total += if d < (1 << 30) { d } else { 1 << 30 };
+        }
+    }
+    if total == 0 || nd == 0 {
+        outline(out, ps, closed, hw, capk, joink, miter);
+        return;
+    }
+    // where the pattern starts: dash index and what is left of it
+    let mut idx: usize = 0;
+    let mut left: u64 = if dash[0] < (1 << 30) { dash[0] } else { 1 << 30 };
+    let mut skip = off % (2 * total);
+    let mut fuel: u64 = 4096;
+    while skip > 0 && fuel > 0 {
+        if skip >= left {
+            skip -= left;
+            idx = (idx + 1) % (2 * nd);
+            let d = dash[idx % nd];
+            left = if d < (1 << 30) { d } else { 1 << 30 };
+        } else {
+            left -= skip;
+            skip = 0;
+        }
+        fuel -= 1;
+    }
+    let n = ps.len();
+    let segs = if closed { n } else if n > 0 { n - 1 } else { 0 };
+    let mut cur: Vec<Q> = Vec::new();
+    if idx % 2 == 0 && n > 0 {
+        cur.push(ps[0]);
+    }
+    let mut k: usize = 0;
+    let mut budget: u64 = 65536;
+    while k < segs {
+        let p = ps[k];
+        let q = ps[(k + 1) % n];
+        let d = sub(q, p);
+        let l = len(d.x, d.y);
+        let mut at: u64 = 0;
+        while at < l && budget > 0 {
+            budget -= 1;
+            let step = if left < l - at { left } else { l - at };
+            at += step;
+            left -= step;
+            let pt = along(p, q, at, l);
+            if idx % 2 == 0 && cur.len() < 65536 {
+                cur.push(pt);
+            }
+            if left == 0 {
+                // the dash or gap ends here
+                if idx % 2 == 0 {
+                    outline(out, &cur, false, hw, capk, joink, miter);
+                    cur = Vec::new();
+                } else {
+                    cur = Vec::new();
+                    cur.push(pt);
+                }
+                idx = (idx + 1) % (2 * nd);
+                let dd = dash[idx % nd];
+                left = if dd < (1 << 30) { dd } else { 1 << 30 };
+            }
+        }
+        k += 1;
+    }
+    if idx % 2 == 0 && cur.len() > 1 {
+        outline(out, &cur, false, hw, capk, joink, miter);
+    }
+}
+
+/// The edges whose non-zero fill is the stroke of the path points `qs` (device space, as
+/// `Path.pts`) at half width `hw` (1/256 px), cap 0 butt / 1 round / 2 square, join 0 miter /
+/// 1 round / 2 bevel, miter limit 16.16, dash pattern and offset (1/256 px; empty: solid).
+pub fn stroke_edges(qs: &[PP], hw: u64, capk: u32, joink: u32, miter: u64, dash: &[u64], off: u64) -> Vec<Edge> {
+    let mut out = Vec::new();
+    let mut cur: Vec<Q> = Vec::new();
+    let mut start = Q { x: 0, y: 0 };
+    for q in qs {
+        if q.kind == 0 {
+            dashes(&mut out, &cur, false, hw, capk, joink, miter, dash, off);
+            cur = Vec::new();
+            start = unb(q);
+            cur.push(start);
+        } else if q.kind == 1 {
+            let p = unb(q);
+            let same = cur.len() > 0 && {
+                let last = cur[cur.len() - 1];
+                last.x == p.x && last.y == p.y
+            };
+            if !same && cur.len() < 1000000 {
+                cur.push(p);
+            }
+        } else {
+            // close: drop a final point equal to the start, outline closed, start again there
+            if cur.len() > 1 {
+                let last = cur[cur.len() - 1];
+                if last.x == start.x && last.y == start.y {
+                    cur.pop();
+                }
+            }
+            if cur.len() > 0 {
+                dashes(&mut out, &cur, true, hw, capk, joink, miter, dash, off);
+            }
+            cur = Vec::new();
+            cur.push(start);
+        }
+    }
+    dashes(&mut out, &cur, false, hw, capk, joink, miter, dash, off);
+    out
+}

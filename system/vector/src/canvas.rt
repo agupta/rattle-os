@@ -6,7 +6,9 @@
 //! not specified.
 
 use crate::geom::{apply, compose, cossin};
-use crate::{fill, fill_edges, Clip, Mat, Path, Pixmap, Shade, Stop};
+use crate::paint::isqrt;
+use crate::stroke::stroke_edges;
+use crate::{fill, fill_edges, Clip, Edge, Mat, Path, Pixmap, Shade, Stop, PP};
 
 const K: u64 = 2147483648;
 const Z: u64 = 4294967296;
@@ -139,6 +141,45 @@ pub fn invert(m: &Mat) -> Option<Mat> {
     let ee = rebias(Sg { neg: ne.neg, mag: ne.mag * 65536 }, det, Z, LIM);
     let ff = rebias(Sg { neg: nf.neg, mag: nf.mag * 65536 }, det, Z, LIM);
     Some(Mat { a: na, b: nb, c: nc, d: nd, e: ee, f: ff })
+}
+
+/// How much the matrix scales lengths, 16.16: the square root of |det| (exact for rotations
+/// and uniform scales; for other matrices a mean).
+pub fn length_scale(m: &Mat) -> u64 {
+    let a = min2(m.a, Z);
+    let b = min2(m.b, Z);
+    let c = min2(m.c, Z);
+    let d = min2(m.d, Z);
+    let det = ssub(smul(a, K, d, K), smul(b, K, c, K));
+    isqrt(det.mag)
+}
+
+/// v · s / 65536, rounded, cut to 2^40.
+fn by_scale(v: u64, s: u64) -> u64 {
+    let p = (min2(v, 1 << 40) as u128 * min2(s, 1 << 40) as u128 + 32768) / 65536;
+    if p < (1 << 40) { p as u64 } else { 1 << 40 }
+}
+
+/// The edges of the stroke of path points `qs` under the state (width, caps, joins, miter limit,
+/// dashes), all lengths scaled by the matrix's `length_scale`.
+pub fn stroke_of(st: &State, qs: &[PP]) -> Vec<Edge> {
+    let s = length_scale(&st.m);
+    let hw = by_scale(st.width, s) / 2;
+    let mut dash = Vec::new();
+    for &d in st.dash.as_slice() {
+        dash.push(by_scale(d, s));
+    }
+    // an odd-length pattern is repeated once (as canvas does)
+    if dash.len() % 2 == 1 {
+        let mut again = Vec::new();
+        for &d in dash.as_slice() {
+            again.push(d);
+        }
+        for &d in again.as_slice() {
+            dash.push(d);
+        }
+    }
+    stroke_edges(qs, hw, st.cap, st.join, st.miter, &dash, by_scale(st.dash_off, s))
 }
 
 /// A fill or stroke style, in user space: `kind` as `Shade`'s (0 colour, 1 linear, 2 radial,
@@ -501,7 +542,7 @@ impl Canvas {
     }
 
     /// Fills edges (device space) with a style, under the state's clip, alpha and operator.
-    fn fill_with(&mut self, es: &[crate::Edge], nz: bool, style: &Style) {
+    fn fill_with(&mut self, es: &[Edge], nz: bool, style: &Style) {
         match shade_of(style, &self.st.m, self.st.alpha, self.st.op, self.st.smooth) {
             Some(sh) => {
                 let cl = self.whole();
@@ -518,6 +559,21 @@ impl Canvas {
         self.fill_with(&es, nz, &style);
     }
 
+    /// stroke(): the current path's outline with the stroke style.
+    pub fn stroke(&mut self) {
+        let es = stroke_of(&self.st, &self.path.pts);
+        let style = self.st.stroke.clone();
+        self.fill_with(&es, true, &style);
+    }
+
+    pub fn stroke_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let mut p = Path::new();
+        p.rect(&self.st.m, bz(x), bz(y), bz(w), bz(h));
+        let es = stroke_of(&self.st, &p.pts);
+        let style = self.st.stroke.clone();
+        self.fill_with(&es, true, &style);
+    }
+
     /// fill(path, rule) for a path built elsewhere.
     pub fn fill_path(&mut self, p: &Path, nz: bool) {
         let es = fill_edges(&p.pts);
@@ -526,7 +582,7 @@ impl Canvas {
     }
 
     /// The coverage of edges as a mask, under the current clip.
-    fn mask_of(&self, es: &[crate::Edge], nz: bool) -> Vec<u8> {
+    fn mask_of(&self, es: &[Edge], nz: bool) -> Vec<u8> {
         let mut tmp = Pixmap::new(self.pm.width, self.pm.height);
         let mut sh = Shade::solid(0xffffffff);
         sh.op = 1;
