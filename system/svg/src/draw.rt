@@ -267,9 +267,9 @@ pub(crate) fn fit(vb: (F64, F64, F64, F64), x: F64, y: F64, w: F64, h: F64, par:
     let mut alx: i64 = 1;
     let mut aly: i64 = 1;
     if s.len() >= 8 && s[0] == 120 {
-        alx = if s[1] == 109 && s[2] == 105 { 0 } else if s[1] == 109 && s[2] == 97 && s[3] == 120 { 2 } else { 1 };
-        // "xmidymin": the y part starts at 4
-        aly = if s[5] == 109 && s[6] == 105 { 0 } else if s[5] == 109 && s[6] == 97 && s.len() >= 8 && s[7] == 120 { 2 } else { 1 };
+        // "xmidymin": x's word is s[1..4], y's is s[5..8]; min, mid and max differ in their third letter
+        alx = if s[3] == 110 { 0 } else if s[3] == 120 { 2 } else { 1 };
+        aly = if s[7] == 110 { 0 } else if s[7] == 120 { 2 } else { 1 };
     }
     let mut slice = false;
     for j in 0..s.len() {
@@ -686,6 +686,11 @@ fn clip_mask(doc: &Doc, sheet: &[Rule], out: &mut Out, cp: usize, m: &M, bb: (F6
         let none: Vec<u8> = Vec::new();
         fill(&mut tmp, es.as_slice(), !is_evenodd(prop(&ps, CLIP_RULE)), cl, none.as_slice(), &white);
     }
+    meet(out, &tmp)
+}
+
+/// The coverage (alpha) of a pixmap intersected with the current clip mask.
+fn meet(out: &Out, tmp: &Pixmap) -> Vec<u8> {
     let mut mask = Vec::new();
     for i in 0..tmp.pixels.len() {
         let a = (tmp.pixels[i] / 16777216 % 256) as u32;
@@ -693,6 +698,74 @@ fn clip_mask(doc: &Doc, sheet: &[Rule], out: &mut Out, cp: usize, m: &M, bb: (F6
         mask.push((v % 256) as u8);
     }
     mask
+}
+
+/// The clip mask of a viewport: the rectangle (x, y, w, h) under m, intersected with the current
+/// mask (SVG 1.1, 14.3.3: a new viewport clips by default).
+fn rect_mask(out: &mut Out, m: &M, x: F64, y: F64, w: F64, h: F64) -> Vec<u8> {
+    let mut tmp = Pixmap::new(out.pm.width, out.pm.height);
+    let mut p = Vec::new();
+    p.push(PC { k: 0, x1: zero(), y1: zero(), x2: zero(), y2: zero(), x: x, y: y });
+    p.push(PC { k: 1, x1: zero(), y1: zero(), x2: zero(), y2: zero(), x: fadd(x, w), y: y });
+    p.push(PC { k: 1, x1: zero(), y1: zero(), x2: zero(), y2: zero(), x: fadd(x, w), y: fadd(y, h) });
+    p.push(PC { k: 1, x1: zero(), y1: zero(), x2: zero(), y2: zero(), x: x, y: fadd(y, h) });
+    p.push(PC { k: 3, x1: zero(), y1: zero(), x2: zero(), y2: zero(), x: x, y: y });
+    let dp = to_device(p.as_slice(), m);
+    let es = fill_edges(dp.pts.as_slice());
+    let cl = whole(&tmp);
+    let none: Vec<u8> = Vec::new();
+    let cost = fill_cost(out, es.len());
+    if spend(out, cost) {
+        fill(&mut tmp, es.as_slice(), true, cl, none.as_slice(), &Shade::solid(0xffffffff));
+    }
+    meet(out, &tmp)
+}
+
+/// Whether a use element u is part of a reference cycle (SVG 1.1, 5.6: such a use is an error
+/// and is not drawn): following, from u's target, every use in the referenced subtrees (up to
+/// 256 of them) reaches an element whose subtree holds u.
+fn cyclic(doc: &Doc, u: usize, target: usize) -> bool {
+    let mut work: Vec<usize> = Vec::new();
+    work.push(target);
+    let mut k: usize = 0;
+    for _ in 0..256 {
+        if k >= work.len() {
+            return false;
+        }
+        let t = work[k];
+        k += 1;
+        let e = end_of(doc, t);
+        if t <= u && u < e {
+            return true;
+        }
+        for j in t..e {
+            match node_at(doc, j) {
+                Some(n) => {
+                    if n.name.as_slice() == b"use" && work.len() < 256 {
+                        match href(n) {
+                            Some(h) => match local_ref(doc, h.as_slice()) {
+                                Some(t2) => {
+                                    let mut seen = false;
+                                    for &w in work.as_slice() {
+                                        if w == t2 {
+                                            seen = true;
+                                        }
+                                    }
+                                    if !seen {
+                                        work.push(t2);
+                                    }
+                                }
+                                None => {}
+                            },
+                            None => {}
+                        }
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------- text
@@ -1016,11 +1089,15 @@ pub(crate) fn draw_el(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, 
                 return;
             }
         }
+        if cyclic(doc, i, target) {
+            return;
+        }
         let ux = match attr(n, b"x") { Some(v) => match length(v.as_slice(), &lc, 0) { Some(x) => x, None => zero() }, None => zero() };
         let uy = match attr(n, b"y") { Some(v) => match length(v.as_slice(), &lc, 1) { Some(x) => x, None => zero() }, None => zero() };
         m = mmul(&m, &translate(ux, uy));
     }
-    // nested svg: a new viewport
+    // nested svg: a new viewport, which clips
+    let mut viewport: Option<(M, F64, F64, F64, F64)> = None;
     if nm == b"svg" && i != 0 {
         let x = match attr(n, b"x") { Some(v) => match length(v.as_slice(), &lc, 0) { Some(x) => x, None => zero() }, None => zero() };
         let y = match attr(n, b"y") { Some(v) => match length(v.as_slice(), &lc, 1) { Some(x) => x, None => zero() }, None => zero() };
@@ -1030,6 +1107,7 @@ pub(crate) fn draw_el(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, 
             return;
         }
         let par = match attr(n, b"preserveAspectRatio") { Some(v) => v, None => Vec::new() };
+        viewport = Some((m, x, y, w, h));
         match view_box(n) {
             Some(vb) => {
                 m = mmul(&m, &fit(vb, x, y, w, h, par.as_slice()));
@@ -1063,6 +1141,17 @@ pub(crate) fn draw_el(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, 
                 None => {}
             }
         }
+    }
+    match viewport {
+        Some((vm, x, y, w, h)) => {
+            let mask = rect_mask(out, &vm, x, y, w, h);
+            let old = std::mem::replace(&mut out.clip, mask);
+            match saved_clip {
+                Some(_) => {}
+                None => saved_clip = Some(old),
+            }
+        }
+        None => {}
     }
     let op = opacity_of(prop(&ps, OPACITY));
     let layered = op < 255 && out.layers < 4;
@@ -1154,6 +1243,8 @@ fn draw_symbol(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, u: &Nod
         }
     }
     let c2 = Ctx { m, props: ps, lc: lc2 };
+    let mask = rect_mask(out, &ctx.m, zero(), zero(), w, h);
+    let old = std::mem::replace(&mut out.clip, mask);
     let d = sn.depth;
     let e = end_of(doc, s);
     for j in inc(s)..e {
@@ -1164,6 +1255,7 @@ fn draw_symbol(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, u: &Nod
             draw_el(doc, sheet, fonts, out, j, &c2, uses, fuel - 1);
         }
     }
+    out.clip = old;
 }
 
 /// The document's style sheet: the text of every `style` element, in order.
