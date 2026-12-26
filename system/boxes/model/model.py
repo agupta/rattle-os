@@ -423,6 +423,10 @@ def fbot(b, fs):
     return max([0] + [g.y + g.h for g in fs if g.bfc == b])
 
 
+def cbot(b, k, fs):
+    return sat(max([0] + [g.y + g.h for g in fs if g.bfc == b and (k == 3 or g.side == k)]))
+
+
 def ftop(b, fs):
     return max([0] + [g.y for g in fs if g.bfc == b])
 
@@ -593,9 +597,8 @@ def mark(i, s, st):
 
 # ---------------------------------------------------------------- Flow
 def f_top(c, s):
-    if c.ab:
-        return c.y
-    return sadd(c.y, max(c.pm, max(mtv(s, c.cw), c.fc)))
+    t = c.y if c.ab else sadd(c.y, max(c.pm, max(mtv(s, c.cw), c.fc)))
+    return max(t, sat(c.cl))
 
 
 def f_left(c, s):
@@ -611,7 +614,7 @@ def open_frame(i, n, m, c, tx, t):
     return Rec(saved=c, tx=tx, style=t, src=i, start=n, slot=m, x=f_left(c, s), y=f_top(c, s),
                w=f_right(c, s) - f_left(c, s), mx0=c.cx, mx1=sadd(f_right(c, s), used_mr(s, c.cw)),
                want=sat(wanted(s, c.cw)), ccx=sadd(f_left(c, s), s.border_left + s.padding_left),
-               ccw=sat(used_w(s, c.cw)), ccy=sadd(f_top(c, s), s.border_top + s.padding_top), fl=0, root=False, my=0,
+               ccw=sat(used_w(s, c.cw)), ccy=sadd(f_top(c, s), s.border_top + s.padding_top), fl=0, root=t.e.overflow > 0, my=0,
                y0=0)
 
 
@@ -619,7 +622,8 @@ def child_cur(c, t, f):
     h = hspec(t.s, c.hset, c.ch)
     s = t
     return Rec(cnt=0, depth=c.depth + 1, cx=f.ccx, cw=f.ccw, cy=f.ccy, hset=h is not None, ch=0 if h is None else sat(h),
-               y=f.ccy, pm=0, style=s, ab=c.fa, fc=0, fa=False, bfc=c.bfc, layer=c.layer)
+               y=f.ccy, pm=0, style=s, ab=c.fa, fc=0, fa=False, bfc=sat(f.src + 1) if f.root else c.bfc,
+               layer=c.layer, cl=0)
 
 
 def open_block(i, st, s):
@@ -655,7 +659,7 @@ def fc_go(m, items):
     it = items[0]
     if it[0] in ('open', 'openx'):
         s = it[1]
-        if it[0] == 'openx' and it[2].line_break:
+        if it[0] == 'openx' and (it[2].line_break or it[2].float > 0 or it[2].clear > 0):
             return None
         return fc_step(s, fc_go(s.white_space, items[1:]))
     if it[0] == 'text':
@@ -664,8 +668,8 @@ def fc_go(m, items):
     return None
 
 
-def fc_of(st, s, rest):
-    if s.display == 1 and thin_top(s) and st.cur.depth + 1 < MAXD:
+def fc_of(st, s, e, rest):
+    if s.display == 1 and e.overflow == 0 and thin_top(s) and st.cur.depth + 1 < MAXD:
         return fc_go(s.white_space, rest)
     return None
 
@@ -684,34 +688,107 @@ def fl_style(s):
     return t
 
 
-def fl_w(c, s):
-    return sat(mlv(s, c.cw) + (used_w(s, c.cw) + hpad(s)) + mrv(s, c.cw))
+def clset(st, e):
+    k = 3 if e.overflow > 0 else e.clear
+    st.cur = st.cur.copy(cl=cbot(st.cur.bfc, k, st.flog) if k > 0 else 0)
 
 
-def float_frame(i, n, m, st, tx, t):
+def wpx(t, w):
+    return sat(cwidth(tkey(t), t.s.font_size, w) + t.e.letter_spacing * len(utf8_decode(w)))
+
+
+def tw_flush(t, line, w):
+    if not w:
+        return line
+    return sat(line + (t.spw if line > 0 else 0) + wpx(t, w))
+
+
+def tw(t, line, b):
+    s = 0
+    for k, c in enumerate(b):
+        if is_ws(c):
+            line = tw_flush(t, line, b[s:k])
+            s = k + 1
+    return tw_flush(t, line, b[s:])
+
+
+def fit_atom(t, line, w):
+    return sat(line + (t.spw if line > 0 else 0) + w)
+
+
+def fit_bw(s, cw):
+    return 0 if is_auto(s.width) else sat(mlv(s, cw) + (used_w(s, cw) + hpad(s)) + mrv(s, cw))
+
+
+def fit_w(t, cw, rest):
+    sk, ks, line, best = 0, [], 0, 0
+    for it in rest:
+        tag = it[0]
+        if tag in ('open', 'openx'):
+            s = it[1]
+            e = it[2] if tag == 'openx' else Ext()
+            if sk > 0 or s.display == 3:
+                sk = (sk + 1 if sk < TOP else sk) if sk > 0 else 1
+            else:
+                blk = s.display in (1, 4) or e.float > 0
+                ks.append(blk and not e.line_break)
+                if e.line_break:
+                    best, line = max(best, line), 0
+                elif blk:
+                    best, line = max(max(best, line), fit_bw(s, cw)), 0
+        elif tag == 'close':
+            if sk > 0:
+                sk -= 1
+            elif not ks:
+                return max(best, line)
+            elif ks.pop():
+                best, line = max(best, line), 0
+        elif tag == 'text':
+            if sk == 0:
+                line = tw(t, line, it[1])
+        elif tag == 'img':
+            if sk == 0:
+                line = fit_atom(t, line, img_w(cw, it[1], it[2], it[3]))
+        else:
+            if sk == 0:
+                line = fit_atom(t, line, it[1])
+    return max(best, line)
+
+
+def fl_u(cw, t, rest):
+    s = t.s
+    if is_auto(s.width):
+        return wclamp(s, cw, min(sub(cw, mlv(s, cw) + mrv(s, cw) + hpad(s)), sat(fit_w(t, cw, rest))))
+    return used_w(s, cw)
+
+
+def fl_w(c, s, u):
+    return sat(mlv(s, c.cw) + (u + hpad(s)) + mrv(s, c.cw))
+
+
+def float_frame(i, n, m, st, tx, t, u):
     c, s = st.cur, t.s
     side = 1 if t.e.float == 1 else 2
-    W = fl_w(c, s)
-    y0 = max(l_top(st), ftop(c.bfc, st.flog))
+    W = fl_w(c, s, u)
+    y0 = max(max(l_top(st), ftop(c.bfc, st.flog)), cbot(c.bfc, t.e.clear, st.flog) if t.e.clear > 0 else 0)
     top = sat(band(st.flog, c.cx, c.cw, c.bfc, st.flog, TOP, W, y0))
     left = fl_x(side, c.cx, c.cw, c.bfc, st.flog, W, top)
     x = sadd(left, mlv(s, c.cw))
     y = sadd(top, mtv(s, c.cw))
-    return Rec(saved=c, tx=tx, style=t, src=i, start=n, slot=m, x=x, y=y, w=sadd(x, used_w(s, c.cw) + hpad(s)) - x,
+    return Rec(saved=c, tx=tx, style=t, src=i, start=n, slot=m, x=x, y=y, w=sadd(x, u + hpad(s)) - x,
                mx0=left, mx1=sadd(left, W), want=W, ccx=sadd(x, s.border_left + s.padding_left),
-               ccw=sat(used_w(s, c.cw)), ccy=sadd(y, s.border_top + s.padding_top), fl=side, root=True, my=top,
+               ccw=sat(u), ccy=sadd(y, s.border_top + s.padding_top), fl=side, root=True, my=top,
                y0=y0)
 
 
-def open_float(i, st, s):
-    f = float_frame(i, len(st.out), len(st.boxes), st, st.tx, s)
+def open_float(i, st, s, u):
+    f = float_frame(i, len(st.out), len(st.boxes), st, st.tx, s, u)
     st.frames.append(f)
     st.boxes.append(None)
     st.kinds.append(True)
-    st.cur = child_cur(st.cur, s, f).copy(ab=False, bfc=st.nb, layer=min(255, st.cur.layer + 1))
+    st.cur = child_cur(st.cur, s, f).copy(ab=False, layer=min(255, st.cur.layer + 1))
     st.tx = s
     st.lw = sat(px_of(s.e.text_indent, st.cur.cw))
-    st.nb = sat(st.nb + 1)
 
 
 def open_el(i, st, s, e, rest):
@@ -724,14 +801,16 @@ def open_el(i, st, s, e, rest):
         open_inline(st, t)
     elif e.float > 0 and st.cur.depth < MAXD:
         bound(st)
-        open_float(i, st, ts_of(fl_style(s), e))
+        t = ts_of(fl_style(s), e)
+        open_float(i, st, t, fl_u(st.cur.cw, t, rest))
     elif s.display in (1, 4) and st.cur.depth < MAXD:
         n = li_num(st.cur, s)
         if s.display == 4:
             st.cur = st.cur.copy(cnt=n)
-        k = fc_of(st, s, rest)
+        k = fc_of(st, s, e, rest)
         st.cur = st.cur.copy(fc=sat(0 if k is None else k), fa=k is not None)
         bound(st)
+        clset(st, e)
         open_block(i, st, ts_of(s, e))
         s2 = Rec(**s.__dict__)
         s2.list_number = n
@@ -768,7 +847,7 @@ def open_inl(i, st, s, e):
 
 
 def bthru(f, c):
-    return f.style.s.padding_bottom + f.style.s.border_bottom == 0 and not c.hset
+    return f.style.s.padding_bottom + f.style.s.border_bottom == 0 and not c.hset and not f.root
 
 
 def used_h(f, c):
@@ -794,9 +873,10 @@ def close_el(i, st):
         if f.fl > 0:
             end_float(st, f)
             return
-        c = st.cur
         fs = f.style.s
-        e = len(st.out) == f.start and vpad(fs) == 0 and used_h(f, c) == 0
+        e = (len(st.out) == f.start and vpad(fs) == 0 and used_h(f, st.cur) == 0 and not f.root
+             and f.saved.cl == 0)
+        c = grow(st) if f.root else st.cur
         top = f.saved.y if e else f.y
         bot = f.saved.y if e else bottom_of(f, c)
         mb = sat(mbv(fs, f.saved.cw))
@@ -819,7 +899,7 @@ def close_el(i, st):
             st.boxes[f.slot] = Rec(x=f.x, y=top, w=f.w, h=sub(bot, top), bg=0 if hid else fs.background,
                                    bt=fs.border_top, br=fs.border_right, bb=fs.border_bottom,
                                    bl=fs.border_left, bc=0 if hid else fs.border_color, layer=f.saved.layer)
-        st.cur = f.saved.copy(y=bot, pm=pm, ab=False, fc=0, fa=False)
+        st.cur = f.saved.copy(y=bot, pm=pm, ab=False, fc=0, fa=False, cl=0)
         st.tx = f.tx
     elif st.txs:
         t = st.txs.pop()
@@ -829,8 +909,12 @@ def close_el(i, st):
         st.tx = t
 
 
+def grow(st):
+    return st.cur.copy(y=max(sat(st.cur.y + st.cur.pm), sat(fbot(st.cur.bfc, st.flog))), pm=0)
+
+
 def end_float(st, f):
-    c = st.cur.copy(y=max(sat(st.cur.y + st.cur.pm), sat(fbot(st.cur.bfc, st.flog))), pm=0)
+    c = grow(st)
     fs = f.style.s
     bot = bottom_of(f, c)
     hid = f.style.e.hidden
@@ -870,9 +954,9 @@ def img_h(cw, s, iw, ih):
 def layout(items, vw, root):
     rt = ts_of(root, Ext())
     st = Rec(out=[], boxes=[], frames=[], txs=[], kinds=[], tx=rt, skip=0, line=[], lw=0, sp=0, text=[], ws=0, ibs=[],
-             flog=[], nb=1,
+             flog=[],
              cur=Rec(cnt=0, depth=0, cx=0, cw=vw, cy=0, hset=False, ch=0, y=0, pm=0, style=rt, ab=False, fc=0,
-                     fa=False, bfc=0, layer=0))
+                     fa=False, bfc=0, layer=0, cl=0))
     for i, it in enumerate(items):
         tag = it[0]
         if tag in ('open', 'openx'):
@@ -1334,6 +1418,8 @@ def random_float(g, items, depth):
         s.width = px(g.pick(200) + 40)
     e = random_ext(g, 1)
     e.float = 1 + g.pick(2)
+    if g.pick(4) == 0:
+        e.clear = 1 + g.pick(3)
     items.append(('openx', s, e))
     items.append(('text', words(g)))
     if depth < 2 and g.pick(4) == 0:
@@ -1349,7 +1435,10 @@ def random_contents(g, items, depth):
         random_float(g, items, depth)
     if depth < 3 and g.pick(4) == 0:
         s = random_style(g, 1)
-        items.append(('openx', s, random_ext(g, 1)))
+        e = random_ext(g, 1)
+        if g.pick(4) == 0:
+            e.clear = 1 + g.pick(3)
+        items.append(('openx', s, e))
         random_contents(g, items, depth + 1)
         items.append(('close',))
     if g.pick(5) == 0:

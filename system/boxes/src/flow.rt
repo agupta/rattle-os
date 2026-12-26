@@ -1,22 +1,25 @@
 //! The layout machine (`specs/Flow.antt`): each function equals its spec function.
 
 use crate::font::Fonts;
-use crate::float::{band, fbot, fl_x, fok, ftop};
-use crate::inline::{collapses, is_ws, keeps_nl, add_piece, bound, brk_of, deco_inl, emit_line, gap_of, ibox_of, image_run, img_h, img_w, l_top, mark, spacer, text_run, ts_of};
-use crate::width::{is_auto, px_of, sat, sadd, used_ml, used_mr, used_w, wanted, hpad, vpad, mlv, mrv, mtv, mbv, hspec, hclamp};
+use crate::float::{band, cbot, fbot, fl_x, fok, ftop};
+use crate::inline::{collapses, is_ws, keeps_nl, add_piece, bound, brk_of, deco_inl, emit_line, gap_of, ibox_of, image_run, img_h, img_w, l_top, mark, spacer, text_run, tkey, ts_of};
+use crate::width::{is_auto, px_of, sat, sadd, used_ml, used_mr, used_w, wanted, hpad, vpad, mlv, mrv, mtv, mbv, hspec, hclamp, wclamp};
 use crate::{BoxPaint, Cur, Ext, FBox, Frag, Frame, Item, Layout, Len, St, Style, TS, MAXD};
 
 fn f_top(c: Cur, s: Style) -> u64
     ensures { result ≡ specs.f_top c s }
     ensures bound { result ≤ specs.top_px }
 {
-    if c.ab {
-        return c.y as u64;
-    }
-    let m0 = mtv(s, c.cw as u64);
-    let m = if m0 < c.fc as u64 { c.fc as u64 } else { m0 };
-    let p = c.pm as u64;
-    sadd(c.y as u64, if p < m { m } else { p })
+    let t = if c.ab {
+        c.y as u64
+    } else {
+        let m0 = mtv(s, c.cw as u64);
+        let m = if m0 < c.fc as u64 { c.fc as u64 } else { m0 };
+        let p = c.pm as u64;
+        sadd(c.y as u64, if p < m { m } else { p })
+    };
+    let l = c.cl as u64;
+    if t < l { l } else { t }
 }
 
 fn f_left(c: Cur, s: Style) -> u64
@@ -58,7 +61,7 @@ fn open_frame(i: usize, n: usize, m: usize, c: Cur, tx: TS, ts: TS) -> Frame
         ccw: sat(used_w(s, c.cw as u64)) as u32,
         ccy: sadd(t, s.border_top as u64 + s.padding_top as u64) as u32,
         fl: 0,
-        root: false,
+        root: 0 < ts.e.overflow,
         my: 0,
         y0: 0,
     }
@@ -72,7 +75,8 @@ fn child_cur(c: Cur, t: TS, f: Frame) -> Cur
         None => (false, 0),
         Some(v) => (true, sat(v) as u32),
     };
-    Cur { cnt: 0, depth: c.depth + 1, cx: f.ccx, cw: f.ccw, cy: f.ccy, hset: hs, ch, y: f.ccy, pm: 0, style: t, ab: c.fa, fa: false, fc: 0, bfc: c.bfc, layer: c.layer }
+    let b = if f.root { if f.src < 4294967295 { f.src as u32 + 1 } else { 4294967295 } } else { c.bfc };
+    Cur { cnt: 0, depth: c.depth + 1, cx: f.ccx, cw: f.ccw, cy: f.ccy, hset: hs, ch, y: f.ccy, pm: 0, style: t, ab: c.fa, fa: false, fc: 0, bfc: b, layer: c.layer, cl: 0 }
 }
 
 fn blank_paint() -> BoxPaint
@@ -184,7 +188,7 @@ fn fc_go(m: u8, items: &[Item]) -> Option<u32>
     match &items[0] {
         Item::Open(s) => fc_step(s, fc_go(s.white_space, &items[1..])),
         Item::OpenX(s, e) => {
-            if e.line_break {
+            if e.line_break || 0 < e.float || 0 < e.clear {
                 None
             } else {
                 fc_step(s, fc_go(s.white_space, &items[1..]))
@@ -201,10 +205,10 @@ fn fc_go(m: u8, items: &[Item]) -> Option<u32>
     }
 }
 
-fn fc_of(st: &St, s: &Style, rest: &[Item]) -> Option<u32>
-    ensures { result ≡ specs.fc_of st.now s.now rest.now }
+fn fc_of(st: &St, s: &Style, e: &Ext, rest: &[Item]) -> Option<u32>
+    ensures { result ≡ specs.fc_of st.now s.now e.now rest.now }
 {
-    if s.display == 1 && s.border_top as u64 + s.padding_top as u64 == 0 && (st.cur.depth as u64 + 1) < MAXD as u64 {
+    if s.display == 1 && e.overflow == 0 && s.border_top as u64 + s.padding_top as u64 == 0 && (st.cur.depth as u64 + 1) < MAXD as u64 {
         fc_go(s.white_space, rest)
     } else {
         None
@@ -234,50 +238,254 @@ fn fl_side(e: Ext) -> u8
     if e.float == 1 { 1 } else { 2 }
 }
 
-fn fl_w(c: Cur, s: Style) -> u64
-    ensures { result ≡ specs.fl_w c s }
+/// The clearance floor of the next block (`specs.clset`).
+fn clset(st: &mut St, e: Ext)
+    ensures { st.new ≡ specs.clset st.old e }
+{
+    let k = if 0 < e.overflow { 3 } else { e.clear };
+    st.cur.cl = if 0 < k { cbot(st.cur.bfc, k, st.flog.as_slice()) as u32 } else { 0 };
+}
+
+/// A word's width in the float's font (`specs.wpx`).
+fn wpx<F: Fonts>(fonts: &F, t: TS, w: &[u8]) -> u64
+    ensures { result ≡ specs.wpx (F-Fonts.fm fonts.now) t w.now }
+    ensures bound { result ≤ specs.top_px }
+{
+    let w0 = fonts.width(tkey(t), t.s.font_size, w);
+    let n = gfx::utf8::decode(w).len();
+    let v = w0 as u128 + t.e.letter_spacing as u128 * n as u128;
+    if v > 4294967295 { 4294967295 } else { v as u64 }
+}
+
+/// The line so far with the word `w` added (`specs.tw_flush`).
+fn tw_flush<F: Fonts>(fonts: &F, t: TS, line: u64, w: &[u8]) -> u64
+    requires { line ≤ specs.top_px }
+    ensures { result ≡ specs.tw_flush (F-Fonts.fm fonts.now) t line w.now }
+    ensures bound { result ≤ specs.top_px }
+{
+    if w.len() == 0 {
+        line
+    } else {
+        let g = if 0 < line { t.spw as u64 } else { 0 };
+        sat(line + g + wpx(fonts, t, w))
+    }
+}
+
+/// The line with the words of the text `b` added (`specs.tw`).
+fn tw<F: Fonts>(fonts: &F, t: TS, line: u64, b: &[u8]) -> u64
+    requires { line ≤ specs.top_px }
+    ensures { result ≡ specs.tw (F-Fonts.fm fonts.now) t line b.now }
+    ensures bound { result ≤ specs.top_px }
+{
+    let mut l = line;
+    let mut s: usize = 0;
+    let mut k: usize = 0;
+    for c in b {
+        if is_ws(*c) {
+            l = tw_flush(fonts, t, l, &b[s..k]);
+            s = k + 1;
+        }
+        k = k + 1;
+    }
+    tw_flush(fonts, t, l, &b[s..])
+}
+
+fn fit_atom(t: TS, line: u64, w: u64) -> u64
+    requires { line ≤ specs.top_px }
+    requires { w ≤ specs.top_px }
+    ensures { result ≡ specs.fit_atom t line w }
+    ensures bound { result ≤ specs.top_px }
+{
+    let g = if 0 < line { t.spw as u64 } else { 0 };
+    sat(line + g + w)
+}
+
+fn fit_bw(s: Style, cw: u64) -> u64
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.fit_bw s cw }
+    ensures bound { result ≤ specs.top_px }
+{
+    if is_auto(s.width) { 0 } else { sat(mlv(s, cw) + (used_w(s, cw) + hpad(s)) + mrv(s, cw)) }
+}
+
+/// The preferred width of a float's content (`specs.fit_w`): `rest` from the item after the
+/// float's open.
+fn fit_w<F: Fonts>(fonts: &F, t: TS, cw: u64, rest: &[Item]) -> u64
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.fit_w (F-Fonts.fm fonts.now) t cw rest.now }
+    ensures bound { result ≤ specs.top_px }
+{
+    let mut done = false;
+    let mut sk: u32 = 0;
+    let mut ks: Vec<bool> = Vec::new();
+    let mut line: u64 = 0;
+    let mut best: u64 = 0;
+    for it in rest {
+        if !done {
+            match it {
+                Item::Open(s) => {
+                    fit_open(&mut sk, &mut ks, &mut line, &mut best, *s, Ext::initial(), cw);
+                }
+                Item::OpenX(s, e) => {
+                    fit_open(&mut sk, &mut ks, &mut line, &mut best, *s, *e, cw);
+                }
+                Item::Close => {
+                    if 0 < sk {
+                        sk = sk - 1;
+                    } else {
+                        match ks.pop() {
+                            None => {
+                                if best < line {
+                                    best = line;
+                                }
+                                done = true;
+                            }
+                            Some(k) => {
+                                if k {
+                                    if best < line {
+                                        best = line;
+                                    }
+                                    line = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+                Item::Text(b) => {
+                    if sk == 0 {
+                        line = tw(fonts, t, line, b.as_slice());
+                    }
+                }
+                Item::Image(w, _h, _id) => {
+                    if sk == 0 {
+                        line = fit_atom(t, line, *w as u64);
+                    }
+                }
+                Item::Img(s, w, h, _id) => {
+                    if sk == 0 {
+                        line = fit_atom(t, line, img_w(cw as u32, s, *w, *h) as u64);
+                    }
+                }
+            }
+        }
+    }
+    if done {
+        best
+    } else if best < line {
+        line
+    } else {
+        best
+    }
+}
+
+/// One element open in the preferred-width scan (`specs.fo_sk`, `fo_ks`, `fo_line`, `fo_best`).
+fn fit_open(sk: &mut u32, ks: &mut Vec<bool>, line: &mut u64, best: &mut u64, s: Style, e: Ext, cw: u64)
+    requires { cw ≤ specs.top_px }
+    requires { line.old ≤ specs.top_px }
+    requires { best.old ≤ specs.top_px }
+    ensures { sk.new ≡ specs.fo_sk sk.old s }
+    ensures { ks.new ≡ specs.fo_ks sk.old ks.old s e }
+    ensures { line.new ≡ specs.fo_line sk.old line.old s e }
+    ensures { best.new ≡ specs.fo_best sk.old line.old best.old s e cw }
+    ensures { line.new ≤ specs.top_px }
+    ensures { best.new ≤ specs.top_px }
+{
+    if 0 < *sk || s.display == 3 {
+        if 0 < *sk {
+            if *sk < 4294967295 {
+                *sk = *sk + 1;
+            }
+        } else {
+            *sk = 1;
+        }
+    } else {
+        let blk = s.display == 1 || s.display == 4 || 0 < e.float;
+        ks.push(blk && !e.line_break);
+        if e.line_break {
+            if *best < *line {
+                *best = *line;
+            }
+            *line = 0;
+        } else if blk {
+            if *best < *line {
+                *best = *line;
+            }
+            let b = fit_bw(s, cw);
+            if *best < b {
+                *best = b;
+            }
+            *line = 0;
+        }
+    }
+}
+
+/// A float's content width (`specs.fl_u`).
+fn fl_u<F: Fonts>(fonts: &F, cw: u64, t: TS, rest: &[Item]) -> u64
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.fl_u (F-Fonts.fm fonts.now) cw t rest.now }
+    ensures bound { result ≤ specs.top_px }
+{
+    let s = t.s;
+    if is_auto(s.width) {
+        let m = mlv(s, cw) + mrv(s, cw) + hpad(s);
+        let a = if m < cw { cw - m } else { 0 };
+        let f = sat(fit_w(fonts, t, cw, rest));
+        wclamp(s, cw, if a < f { a } else { f })
+    } else {
+        used_w(s, cw)
+    }
+}
+
+fn fl_w(c: Cur, s: Style, u: u64) -> u64
+    requires { u ≤ specs.top_px }
+    ensures { result ≡ specs.fl_w c s u }
     ensures bound { result ≤ specs.top_px }
 {
     let cw = c.cw as u64;
-    sat(mlv(s, cw) + (used_w(s, cw) + hpad(s)) + mrv(s, cw))
+    sat(mlv(s, cw) + (u + hpad(s)) + mrv(s, cw))
 }
 
-fn fl_y0(st: &St) -> u64
-    ensures { result ≡ specs.fl_y0 st.now }
+fn fl_y0(st: &St, t: TS) -> u64
+    ensures { result ≡ specs.fl_y0 st.now t }
     ensures bound { result ≤ specs.top_px }
 {
     let a = l_top(st) as u64;
     let b = ftop(st.cur.bfc, st.flog.as_slice());
-    if a < b { b } else { a }
+    let m = if a < b { b } else { a };
+    let c = if 0 < t.e.clear { cbot(st.cur.bfc, t.e.clear, st.flog.as_slice()) } else { 0 };
+    if m < c { c } else { m }
 }
 
-fn fl_top(st: &St, s: Style) -> u64
-    ensures { result ≡ specs.fl_top st.now s }
+fn fl_top(st: &St, t: TS, u: u64) -> u64
+    requires { u ≤ specs.top_px }
+    ensures { result ≡ specs.fl_top st.now t u }
     ensures bound { result ≤ specs.top_px }
 {
     let c = st.cur;
-    sat(band(c.cx, c.cw, c.bfc, st.flog.as_slice(), 4294967295, fl_w(c, s), fl_y0(st)))
+    sat(band(c.cx, c.cw, c.bfc, st.flog.as_slice(), 4294967295, fl_w(c, t.s, u), fl_y0(st, t)))
 }
 
-fn fl_left(st: &St, t: TS) -> u64
-    ensures { result ≡ specs.fl_left st.now t }
+fn fl_left(st: &St, t: TS, u: u64) -> u64
+    requires { u ≤ specs.top_px }
+    ensures { result ≡ specs.fl_left st.now t u }
 {
     let c = st.cur;
-    fl_x(fl_side(t.e), c.cx, c.cw, c.bfc, st.flog.as_slice(), fl_w(c, t.s), fl_top(st, t.s))
+    fl_x(fl_side(t.e), c.cx, c.cw, c.bfc, st.flog.as_slice(), fl_w(c, t.s, u), fl_top(st, t, u))
 }
 
-fn float_frame(i: usize, n: usize, m: usize, st: &St, tx: TS, t: TS) -> Frame
-    ensures { result ≡ specs.float_frame i n m st.now tx t }
+fn float_frame(i: usize, n: usize, m: usize, st: &St, tx: TS, t: TS, u: u64) -> Frame
+    requires { u ≤ specs.top_px }
+    ensures { result ≡ specs.float_frame i n m st.now tx t u }
 {
     let c = st.cur;
     let s = t.s;
     let cw = c.cw as u64;
-    let lx = fl_left(st, t);
-    let ty = fl_top(st, s);
-    let w = fl_w(c, s);
+    let lx = fl_left(st, t, u);
+    let ty = fl_top(st, t, u);
+    let w = fl_w(c, s, u);
     let x = sadd(lx, mlv(s, cw));
     let y = sadd(ty, mtv(s, cw));
-    let r = sadd(x, used_w(s, cw) + hpad(s));
+    let r = sadd(x, u + hpad(s));
     Frame {
         saved: c,
         tx,
@@ -292,23 +500,23 @@ fn float_frame(i: usize, n: usize, m: usize, st: &St, tx: TS, t: TS) -> Frame
         mx1: sadd(lx, w) as u32,
         want: w as u32,
         ccx: sadd(x, s.border_left as u64 + s.padding_left as u64) as u32,
-        ccw: sat(used_w(s, cw)) as u32,
+        ccw: sat(u) as u32,
         ccy: sadd(y, s.border_top as u64 + s.padding_top as u64) as u32,
         fl: fl_side(t.e),
         root: true,
         my: ty as u32,
-        y0: fl_y0(st) as u32,
+        y0: fl_y0(st, t) as u32,
     }
 }
 
-fn open_float(st: &mut St, i: usize, s: TS)
+fn open_float(st: &mut St, i: usize, s: TS, u: u64)
     requires { st.old.cur.depth < types.MAXD }
-    ensures { st.new ≡ specs.open_float i st.old s }
+    requires { u ≤ specs.top_px }
+    ensures { st.new ≡ specs.open_float i st.old s u }
 {
-    let f = float_frame(i, st.out.len(), st.boxes.len(), st, st.tx, s);
+    let f = float_frame(i, st.out.len(), st.boxes.len(), st, st.tx, s, u);
     let mut c = child_cur(st.cur, s, f);
     c.ab = false;
-    c.bfc = st.nb;
     c.layer = if st.cur.layer < 255 { st.cur.layer + 1 } else { 255 };
     st.frames.push(f);
     st.boxes.push(blank_paint());
@@ -316,7 +524,6 @@ fn open_float(st: &mut St, i: usize, s: TS)
     st.cur = c;
     st.tx = s;
     st.lw = sat(px_of(s.e.text_indent, c.cw as u64)) as u32;
-    st.nb = sat(st.nb as u64 + 1) as u32;
 }
 
 fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext, rest: &[Item])
@@ -332,13 +539,14 @@ fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext, rest: &
     } else if 0 < e.float && st.cur.depth < MAXD {
         bound(st);
         let t = ts_of(fonts, fl_style(s), e);
-        open_float(st, i, t);
+        let u = fl_u(fonts, st.cur.cw as u64, t, rest);
+        open_float(st, i, t, u);
     } else if (s.display == 1 || s.display == 4) && st.cur.depth < MAXD {
         let n = li_num(st.cur, s);
         if s.display == 4 {
             st.cur.cnt = n;
         }
-        let k = fc_of(st, &s, rest);
+        let k = fc_of(st, &s, &e, rest);
         st.cur.fc = match k {
             None => 0,
             Some(v) => v,
@@ -348,6 +556,7 @@ fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext, rest: &
             Some(_) => true,
         };
         bound(st);
+        clset(st, e);
         let t = ts_of(fonts, s, e);
         open_block(st, i, t);
         let mut s2 = s;
@@ -385,7 +594,7 @@ fn used_h(f: Frame, c: Cur) -> u64
 fn bthru(f: Frame, c: Cur) -> bool
     ensures { result ≡ specs.bthru f c }
 {
-    f.style.s.padding_bottom as u64 + f.style.s.border_bottom as u64 == 0 && !c.hset
+    f.style.s.padding_bottom as u64 + f.style.s.border_bottom as u64 == 0 && !c.hset && !f.root
 }
 
 fn bottom_of(f: Frame, c: Cur) -> u64
@@ -480,7 +689,7 @@ fn thru(st: &St, f: Frame) -> bool
     ensures { result ≡ specs.thru st.now f }
 {
     let s = f.style.s;
-    st.out.len() == f.start && vpad(s) == 0 && used_h(f, st.cur) == 0
+    st.out.len() == f.start && vpad(s) == 0 && used_h(f, st.cur) == 0 && !f.root && f.saved.cl == 0
 }
 
 fn end_pm(e: bool, f: Frame, c: Cur) -> u32
@@ -515,10 +724,10 @@ fn end_block(st: &mut St, f: Frame)
 }
 
 fn end_at(st: &mut St, f: Frame)
-    ensures { st.new ≡ specs.end_at st.old f (specs.thru st.old f) }
+    ensures { st.new ≡ specs.end_at st.old f (specs.thru st.old f) (cond f.root (specs.grow st.old) st.old.cur) }
 {
     let e = thru(st, f);
-    let c = st.cur;
+    let c = if f.root { grow(st) } else { st.cur };
     let b = block_frag(e, f, c);
     let p = paint_of(e, f, c);
     let y = bot_of(e, f, c) as u32;
@@ -528,7 +737,7 @@ fn end_at(st: &mut St, f: Frame)
         st.boxes[f.slot] = p;
     }
     let o = f.saved;
-    st.cur = Cur { cnt: o.cnt, depth: o.depth, cx: o.cx, cw: o.cw, cy: o.cy, hset: o.hset, ch: o.ch, y, pm, style: o.style, ab: false, fa: false, fc: 0, bfc: o.bfc, layer: o.layer };
+    st.cur = Cur { cnt: o.cnt, depth: o.depth, cx: o.cx, cw: o.cw, cy: o.cy, hset: o.hset, ch: o.ch, y, pm, style: o.style, ab: false, fa: false, fc: 0, bfc: o.bfc, layer: o.layer, cl: 0 };
     st.tx = f.tx;
 }
 
@@ -678,7 +887,7 @@ fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item, rest: &[Item])
 fn root_cur(vw: u32, s: TS) -> Cur
     ensures { result ≡ specs.root_cur vw s }
 {
-    Cur { cnt: 0, depth: 0, cx: 0, cw: vw, cy: 0, hset: false, ch: 0, y: 0, pm: 0, style: s, ab: false, fa: false, fc: 0, bfc: 0, layer: 0 }
+    Cur { cnt: 0, depth: 0, cx: 0, cw: vw, cy: 0, hset: false, ch: 0, y: 0, pm: 0, style: s, ab: false, fa: false, fc: 0, bfc: 0, layer: 0, cl: 0 }
 }
 
 fn init(vw: u32, s: TS) -> St
@@ -700,7 +909,6 @@ fn init(vw: u32, s: TS) -> St
         ws: 0,
         ibs: Vec::new(),
         flog: Vec::new(),
-        nb: 1,
     }
 }
 
