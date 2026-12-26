@@ -495,7 +495,8 @@ by definition of `sy_pv` and `sy_av` (and every open element's style is css's co
   behind each cell of the text (a span background: the space between two words and the rest of
   the line keep doc's background);
 - underline and line-through: bits 1 and 4 of the innermost element's `lines` (decorations
-  propagate from ancestors; overline is not shown);
+  propagate from ancestors); (wave 47) overline: bit 2, written `\{o}`/`\{O}` (doc's paint bit
+  2^52);
 - alignment: `text-align` right or center, else left; indent: the sum over the open elements of
   `margin-left` + `padding-left`, in cells of 8 pixels, at most 999. doc applies the last ones
   written in a block to the whole block.
@@ -606,7 +607,7 @@ and `tests/web.py` dump `c37p` (pixels). `values.html`, `selectors.html` and `at
 are in the corpus too (dumps `c37v`, `c37s`, `c37a`). `edge.html`'s `p::before { content:
 "<b>" }` now shows `<b>` before each paragraph (it was dropped before).
 
-Not done: `text-decoration: overline` (doc has no overline: not painted); `list-style-type`
+Not done: (`text-decoration: overline` is done since wave 47, below); `list-style-type`
 markers other than doc's `- ` and `1.` (circle and square show as discs, roman and alpha
 styles as numbers); `capitalize` of non-ASCII letters; `white-space: pre-wrap` tabs are one
 cell; `display: inline` on `form`; sibling selectors (`+`, `~`, `:last-child`,
@@ -744,14 +745,20 @@ the imported sheets' own @import rules are neither listed nor followed. Nothing 
   page (source k), fetch them under the same rules as linked sheets (same-origin/secure checks),
   and convert with `html::page_i(page_html, base, sheet_texts, import_texts, columns)`.
 
-**5. `text-decoration: overline` — not done.** css computes it (bit 2 of `lines`), but doc
-has no overline command, so html writes nothing for it and it is not shown. What it needs (doc,
-additive): a command pair `\{o}`/`\{O}` in doc's inline machine (`cmd_step`/`apply_cmd`,
-`specs/Inline.antt`), a paint bit (2^52, above line-through's 2^51) carried to the cells, the
-view drawing pixel row 0 of the cell in the text colour (as line-through draws row 8), doc's
-paint-range lemmas (`lemmas/Colour.antt`) restated for the wider paint, doc's demo model
-(`demo/check.py`) and browse's `demo/session.py` drawing it; then html's `sy_pv` adds 2^52 x
-bit 2 of `lines` and writes `\{o}`/`\{O}` like `\{u}`, and `model.py` likewise.
+**5. `text-decoration: overline` — done in wave 47 (wirecss item 4).** doc has the command pair
+`\{o}`/`\{O}` (paint bit 2^52, drawn as the cell's pixel row 0; doc's README "Overline"). html:
+`sy_pv` adds `2^52 × (lines / 2 % 2)` (bit 2 of the innermost element's `lines`, which css
+computes) and `paint_text` (`rnd_big`) writes `\{o}` or `\{O}` after `\{s}`/`\{S}`, as for
+`\{u}`; `ptok` and `render_big` do the same (their `ensures` unchanged in wording); `model.py`
+likewise. Restated (forced): `sy_pv`, `paint_text`; lemmas `apply-keeps` (doc's two new
+command letters), `paint-keeps`, `big-one` (a fifth command) in `lemmas/Marks.antt`;
+`pv-small` keeps its statement (the paint is below 2^53, the token's 2^56 bound holds).
+`src/pages.rt` regenerated (`model/gen_tests.py`): every paint now ends `\{O}` (or `\{o}`); the
+seven paint strings of `src/tests.rt` likewise. `render_big` now calls `push_paint` (`ensures out.new ≡ out.old ++
+specs.paint_text p`; the 8 paths of three on/off commands were too many for the tactic inline).
+Mutation checks: `push_paint` writing `O` for a set bit (`build-push_paint` fails); `ptok` taking
+bit 8 of `lines` for the overline (`style-ptok` fails). Only tested: `tests/web.py`'s /over.html
+(dump over).
 
 **What dom should call later** (dom is not changed here): its `querySelector` calls
 `css::matches(sel, path)`, which sees no siblings. It should call `css::matches_k(sel, path, kin)`

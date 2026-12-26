@@ -77,6 +77,9 @@ The imported rules use sibling selectors (`h2 + p`, `h2 ~ p`, `li:last-child`, `
 /kin.html's script finds elements with sibling selectors (querySelectorAll("h2 + p"), "h2 ~ p",
 "li:last-child", matches("p + p"), closest("ul ~ p, li ~ li")), which dom now matches with each
 element's kin: dump kin, through refdom.js (which has those selectors too).
+/over.html: `text-decoration: overline` (alone, with underline and line-through, inherited by a
+span, over a colour), which html now writes as doc's `\{o}` and the view draws as the cell's top
+pixel row: dump over.
 
 The serial log is build/web.log. Exit status 0 on a pass.
 """
@@ -277,6 +280,19 @@ S3_CSS = b".late { color: #ffcc00; text-align: center } .box { padding-left: 16p
 # Wave 47: a page whose style element and linked sheet @import sheets (one level from each, and
 # the linked sheet's import resolved against the linked sheet's address), the imported rules using
 # sibling selectors.
+# Wave 47: text-decoration: overline (doc's \{o}, the cell's pixel row 0 in the text colour).
+OVER_HTML = b"""<!DOCTYPE html><html><head><title>Overline</title><style>
+.o { text-decoration: overline }
+.all { text-decoration: overline underline line-through; color: #40c040 }
+.none { text-decoration: none }
+</style></head><body>
+<h2 class="o">An overlined heading</h2>
+<p class="o">Overlined, with <span class="none">a span that keeps it (decorations propagate)</span>.</p>
+<p class="all">Over, under and through, in green.</p>
+<p>Plain text, <span class="o">an overlined span</span>, plain again.</p>
+</body></html>
+"""
+
 # Wave 47: a script that finds elements with sibling selectors (dom's `matches_k` with kin).
 KIN_HTML = b"""<!DOCTYPE html><html><head><title>Kin</title></head><body>
 <h2>Siblings</h2>
@@ -647,6 +663,7 @@ PAGES = {
     "/s3.css": (b"200 OK", b"text/css", S3_CSS, b""),
     "/imp/page.html": (b"200 OK", b"text/html", IMP_HTML, b""),
     "/kin.html": (b"200 OK", b"text/html", KIN_HTML, b""),
+    "/over.html": (b"200 OK", b"text/html", OVER_HTML, b""),
     "/imp/one.css": (b"200 OK", b"text/css", IMP_ONE, b""),
     "/imp/two.css": (b"200 OK", b"text/css", IMP_TWO, b""),
     "/imp/deep/three.css": (b"200 OK", b"text/css", IMP_THREE, b""),
@@ -1362,6 +1379,8 @@ def session():
         ("keys", ["g"] + typed(SITE + "/kin.html") + ["ret"]),   # wave 47: sibling selectors in scripts
         ("wait", "web: console: kin done 3"),
         ("dump", "kin"),
+        ("keys", ["g"] + typed(SITE + "/over.html") + ["ret"]),   # wave 47: overline
+        ("dump", "over"),
         ("keys", ["q"]),
     ]
 
@@ -1463,7 +1482,7 @@ REQUESTS += [net_request(b"GET", b"/net/page.html", b""), net_request(b"GET", b"
 REQUESTS += [net_request(b"GET", p, b"") for p in (b"/css37/values.html", b"/css37/selectors.html", b"/css37/props.html", b"/css37/atrules.html",
                                                   b"/css37/never-fetched.css",   # wave 47: its @import is now fetched (404)
                                                   b"/imp/page.html", b"/imp/two.css", b"/imp/one.css", b"/imp/deep/three.css",
-                                                  b"/kin.html")]   # wave 47
+                                                  b"/kin.html", b"/over.html")]   # wave 47
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css", b"/mixed.html", b"/netx.html")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -1478,7 +1497,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go", "c37v", "c37s", "c37p", "c37a", "async", "imp", "kin"]:
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go", "c37v", "c37s", "c37p", "c37a", "async", "imp", "kin", "over"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

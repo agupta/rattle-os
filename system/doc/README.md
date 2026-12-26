@@ -121,6 +121,7 @@ only `\ * _ ` [ ]`, the demo and tests never used it), so every old document lay
 | `\{fRRGGBB}` / `\{bRRGGBB}` | the text colour / background of the cells that follow (`\{f}`, `\{b}`, or anything but 6 hex digits: none) |
 | `\{u}` / `\{U}` | underline on / off |
 | `\{s}` / `\{S}` | line-through on / off |
+| `\{o}` / `\{O}` | (wave 47) overline on / off |
 | `\{FRRGGBB}` / `\{BRRGGBB}` | the block's text colour / background (its last setting counts) |
 | `\{l}` / `\{r}` / `\{c}` | the block's alignment: left (0), right (1), centred (2) |
 | `\{iN}` | the block's indent, N cells (decimal, at most 999; anything else 0) |
@@ -174,6 +175,39 @@ statements.
 one (`dress-placed` fails); `\{f…}` also setting the indent (`apply-colour` fails: colours would
 change the layout); the code's centring pad off by one (`layout-line_prefix` fails); the
 line-through drawn on pixel row 9 (`view-draw_cell` fails).
+
+## Overline (wave 47, `wirecss` item 4)
+
+**Command.** `\{o}` / `\{O}`: overline on / off (additive: before wave 47 these letters did
+nothing, and no writer used them). `Ink` gains `over : Bool` (start false); `apply_cmd` sets it
+for `o` (111) and clears it for `O` (79), after the old letters; `colour_letter` (what `decolour`
+erases) now includes `o O`, so the overline, like the other paint, changes no line.
+
+**Cells.** `paint = fg + 2^25·bg + 2^50·underline + 2^51·strike + 2^52·overline` (`specs.paint`;
+`cell_over c = bit 52 of cell_paint c`). With the bit the paint is below 2^53, the mark below
+2^107, and a cell `cp + 2^21·mark` below 2^128, which still fits the `u128` cell (`Ink::paint`'s
+`bound` clause: `result < 2^53`, was `< 2^52`; `Ink::mark`'s: `result < 2^107`, was `< 2^106`;
+`push_packs` requires `m < 2^107`, was `m < 2^106`).
+
+**Drawing.** The overline is the cell's pixel row 0 in its text colour (`over_at`: an 8×1
+`fill_rect`, drawn after the line-through), as the line-through is row 8 and the underline row 15.
+
+**Restated, with the reason:** `Ink`, `ink_start` (the new field), `paint` (bit 52), `apply_cmd`
+(the two letters), `colour_letter` (`o`, `O`), `cell_at` (`over_at` around the old drawing), and
+the paint lemmas of `lemmas/Colour.antt`: `uc` (the machine with its paint erased) also clears
+`over`; `apply-colour` and `apply-plain` take the two new letters (cases `o1`, `o2`); `mark-uc`,
+`step-uc`, `uncoloured` keep their statements. `lemmas/View.antt`'s `cells-off-band` and
+`cells-right` unfold `over_at` too (same statements). `layout`'s `value`, `fits`, `placed`,
+`uncoloured`, the view's `pixels` clauses keep their statements.
+
+Only tested: `overline_paint` (`src/tests.rt`: the bit set, cleared, beside underline and
+line-through, and the widest paint packed); the demo (`demo/src/main.rt` has a line with
+`\{u}`, `\{s}`, `\{o}` and all three over a colour, drawn and compared with `demo/check.py`,
+which reads and draws the overline the same way; browse's `demo/session.py` uses that model).
+
+Mutation checks (each made the proof check fail, then restored): the overline drawn on pixel row
+1 (`view-draw_cell` fails); `\{O}` setting the overline (`inline-impl-Ink-apply` fails); the paint
+leaving out bit 52 (`inline-impl-Ink-paint` fails).
 
 ## Backgrounds that fill (wave 27, `styled3`)
 
