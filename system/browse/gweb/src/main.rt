@@ -21,7 +21,7 @@ use browse::{Browser, Chrome, Input, MouseDecoder, BAR_H};
 use chan::{channel, Receiver, Sender};
 use fetch::{Event, Params};
 use gfx::{to_bgrx, Surface};
-use nav::gpage::{Gpage, Gsource};
+use nav::gpage::{Gclick, Gpage, Gsource};
 use nav::session::Outcome;
 use nav::{Loading, Persist, Progress, ScriptAsk, Session};
 use net::Identity;
@@ -996,8 +996,6 @@ const PAGE_STEP: u32 = 672;
 /// The cell view's background (a page that is not HTML is shown in cells), the focus ring, the
 /// caret and the pointer.
 const CELL_BG: u32 = 0x101418;
-const FOCUS: u32 = 0x5e81ac;
-const CARET: u32 = 0x000000;
 const POINTER_EDGE: u32 = 0x000000;
 const POINTER_FILL: u32 = 0xffffff;
 /// How many pages' scroll positions are remembered (for back).
@@ -1244,92 +1242,15 @@ fn keep_source(s: &Session, g: &mut G) {
     }
 }
 
-/// The tree node of the browser's link or control `k` in the laid-out page's tree, and whether
-/// it is a control: a control's element by the number in its field's key (`Dom::control_node`),
-/// a link's `a` element by its target (`Dom::link_node`).
-fn node_of_link(s: &Session, p: &Gpage, k: usize) -> Option<(usize, bool)> {
-    let d = doc::parse(s.browser.bytes());
-    match doc::field_link(&d, k) {
-        Some(j) => {
-            let (key, _) = s.browser.field(j);
-            match dom::key_number(key.as_slice()) {
-                Some(cn) => match p.dom.control_node(cn) {
-                    Some(n) => Some((n, true)),
-                    None => None,
-                },
-                None => None,
-            }
-        }
-        None => {
-            let t = s.browser.link(k);
-            match p.dom.link_node(s.browser.target(), t.as_slice()) {
-                Some(n) => Some((n, false)),
-                None => None,
-            }
-        }
-    }
-}
-
-/// The page rectangle (x0, y0, x1, y1) around what node `n` shows: a link's areas (`links`), or
-/// the words and images whose item is `n` (a control's text); and the right edge and top and
-/// bottom of its last word (for a caret). None if it shows nothing.
-fn node_box(p: &Gpage, n: usize, link: bool) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
-    let mut x0: u32 = 4294967295;
-    let mut y0: u32 = 4294967295;
-    let mut x1: u32 = 0;
-    let mut y1: u32 = 0;
-    let mut last: (u32, u32, u32) = (0, 0, 0);
-    let mut any = false;
-    if link {
-        for l in p.links.as_slice() {
-            if l.node == n {
-                any = true;
-                x0 = if l.x < x0 { l.x } else { x0 };
-                y0 = if l.y < y0 { l.y } else { y0 };
-                let r = l.x.saturating_add(l.w);
-                let b = l.y.saturating_add(l.h);
-                x1 = if r > x1 { r } else { x1 };
-                y1 = if b > y1 { b } else { y1 };
-            }
-        }
-    } else {
-        let idx = p.page.walk.idx.as_slice();
-        for f in p.page.layout.frags.as_slice() {
-            if (f.kind == 2 || f.kind == 3) && f.src < idx.len() && idx[f.src] == n {
-                any = true;
-                x0 = if f.x < x0 { f.x } else { x0 };
-                y0 = if f.y < y0 { f.y } else { y0 };
-                let r = f.x.saturating_add(f.w);
-                let b = f.y.saturating_add(f.h);
-                x1 = if r > x1 { r } else { x1 };
-                y1 = if b > y1 { b } else { y1 };
-                last = (r, f.y, b);
-            }
-        }
-    }
-    if any { Some((x0, y0, x1, y1, last.0, last.1, last.2)) } else { None }
-}
-
-/// The focused link's or control's rectangle on the page, whether it is a control, and its caret.
-fn focus_box(s: &Session, p: &Gpage) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
-    let k = match s.browser.selected() {
-        Some(k) => k,
-        None => return None,
-    };
-    match node_of_link(s, p, k) {
-        Some((n, ctl)) => node_box(p, n, !ctl),
-        None => None,
-    }
-}
-
 /// Scrolls as little as needed to show the focused link or control.
 fn reveal_focus(s: &Session, g: &mut G) {
     let b = match &g.page {
-        Some(p) => focus_box(s, p),
+        Some(p) => s.gfocus(p),
         None => None,
     };
     match b {
-        Some((_, y0, _, y1, _, _, _)) => {
+        Some(bx) => {
+            let (y0, y1) = (bx.y0, bx.y1);
             let view = VIEW_H as u32;
             if y0 < g.scroll {
                 g.scroll = y0.saturating_sub(8);
@@ -1350,32 +1271,7 @@ fn reveal_focus(s: &Session, g: &mut G) {
 /// HTML, the browser's cell view (`doc::View::draw_sel`) at (8, 0).
 fn paint_view(s: &Session, g: &G, view: &mut Surface) {
     match &g.page {
-        Some(p) => {
-            render::paint_page(&p.page, &g.fonts, p.pics.as_slice(), g.scroll, view);
-            match focus_box(s, p) {
-                Some((x0, y0, x1, y1, cx, cy0, cy1)) => {
-                    let sy = g.scroll;
-                    if y1 > sy && y0 < sy.saturating_add(VIEW_H as u32) {
-                        let top = y0.saturating_sub(sy).saturating_sub(2) as usize;
-                        let bot = y1.saturating_sub(sy).saturating_add(2) as usize;
-                        let left = x0.saturating_sub(2) as usize;
-                        let right = x1.saturating_add(2) as usize;
-                        let w = right.saturating_sub(left);
-                        let h = bot.saturating_sub(top);
-                        view.fill_rect(left, top, w, 2, FOCUS);
-                        view.fill_rect(left, bot.saturating_sub(2), w, 2, FOCUS);
-                        view.fill_rect(left, top, 2, h, FOCUS);
-                        view.fill_rect(right.saturating_sub(2), top, 2, h, FOCUS);
-                        if s.browser.typing().is_some() {
-                            let ct = cy0.saturating_sub(sy) as usize;
-                            let ch = cy1.saturating_sub(cy0) as usize;
-                            view.fill_rect(cx.saturating_add(1) as usize, ct, 2, ch, CARET);
-                        }
-                    }
-                }
-                None => {}
-            }
-        }
+        Some(p) => s.gpaint(p, &g.fonts, g.scroll, view),
         None => {
             let w = view.width;
             let h = view.height;
@@ -1405,14 +1301,7 @@ fn link_under(g: &G, x: usize, y: usize) -> Option<Vec<u8>> {
     if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
         return None;
     }
-    let px = x as u32;
-    let py = ((y - BAR_H) as u32).saturating_add(g.scroll);
-    for l in p.links.as_slice() {
-        if px >= l.x && px - l.x < l.w && py >= l.y && py - l.y < l.h {
-            return Some(wire::bytes::copy(l.href.as_slice()));
-        }
-    }
-    None
+    nav::gpage::link_under(p, x as u32, ((y - BAR_H) as u32).saturating_add(g.scroll))
 }
 
 /// The status line's text, and whether a load is under way.
@@ -1462,8 +1351,7 @@ fn status_line(s: &Session, g: &G) -> (Vec<u8>, bool) {
     }
     match s.browser.selected() {
         Some(k) => {
-            let d = doc::parse(s.browser.bytes());
-            if doc::field_link(&d, k).is_some() {
+            if s.is_control(k) {
                 push_all(&mut out, CONTROL);
             } else {
                 push_all(&mut out, b"link: ");
@@ -1589,93 +1477,6 @@ fn frame_line(s: &Session, g: &G) -> Vec<u8> {
 
 // ---- Wave 52: input
 
-/// The browser's link number of control `c` (a node of the page's tree): its number among the
-/// tree's controls (`Dom::control_node`), the field with that number in its key, the link that
-/// is that field (doc's `field_link`).
-fn control_link(s: &Session, p: &Gpage, c: usize) -> Option<usize> {
-    let mut cn: Option<usize> = None;
-    let mut i: usize = 0;
-    while i < 10000 {
-        match p.dom.control_node(i) {
-            Some(n) => {
-                if n == c {
-                    cn = Some(i);
-                    break;
-                }
-            }
-            None => break,
-        }
-        i += 1;
-    }
-    let cn = match cn {
-        Some(v) => v,
-        None => return None,
-    };
-    let d = doc::parse(s.browser.bytes());
-    let fs = doc::fields(&d);
-    let mut j: usize = 0;
-    let mut field: Option<usize> = None;
-    for f in fs.as_slice() {
-        match dom::key_number(f.0.as_slice()) {
-            Some(v) => {
-                if v == cn {
-                    field = Some(j);
-                    break;
-                }
-            }
-            None => {}
-        }
-        j = j.saturating_add(1);
-    }
-    let field = match field {
-        Some(v) => v,
-        None => return None,
-    };
-    let mut k: usize = 0;
-    while k < s.browser.link_count() {
-        match doc::field_link(&d, k) {
-            Some(v) => {
-                if v == field {
-                    return Some(k);
-                }
-            }
-            None => {}
-        }
-        k += 1;
-    }
-    None
-}
-
-/// The browser's link number of a link with `href` on the page (its target as html resolves it).
-fn link_number(s: &Session, href: &[u8]) -> Option<usize> {
-    let t = html::link_target(s.browser.target(), href);
-    let mut k: usize = 0;
-    while k < s.browser.link_count() {
-        if same(s.browser.link(k).as_slice(), t.as_slice()) {
-            return Some(k);
-        }
-        k += 1;
-    }
-    None
-}
-
-/// The control element node `n` is in (itself, or an ancestor), if any.
-fn control_of(p: &Gpage, n: usize) -> Option<usize> {
-    match p.dom.ancestor(n, b"input") {
-        Some(c) => return Some(c),
-        None => {}
-    }
-    match p.dom.ancestor(n, b"select") {
-        Some(c) => return Some(c),
-        None => {}
-    }
-    match p.dom.ancestor(n, b"textarea") {
-        Some(c) => return Some(c),
-        None => {}
-    }
-    p.dom.ancestor(n, b"button")
-}
-
 /// Activates the browser's link or control `k` as a click on it would: typing into another
 /// control stops first (Esc), the link is selected (`Browser::choose_link`), then Enter: a link
 /// is followed, a text field typed into, a checkbox toggled, a radio button or select chosen, a
@@ -1706,38 +1507,15 @@ fn page_click(s: &mut Session, store: &Store, n: &mut Net, g: &G, x: usize, y: u
     if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
         return (false, false);
     }
-    let px = x as u32;
-    let py = ((y - BAR_H) as u32).saturating_add(g.scroll);
-    let node = render::node_at(&p.page, px, py);
-    let mut k: Option<usize> = None;
-    match node {
-        Some(nd) => match control_of(p, nd) {
-            Some(c) => k = control_link(s, p, c),
-            None => {}
-        },
-        None => {}
-    }
-    if k.is_none() {
-        match link_under(g, x, y) {
-            Some(h) => k = link_number(s, h.as_slice()),
-            None => {}
+    match s.gclick(p, x as u32, ((y - BAR_H) as u32).saturating_add(g.scroll)) {
+        Gclick::Link(k) => activate(s, store, n, k),
+        Gclick::Script(nd) => {
+            let _ = s.script_click(nd);
+            script_log(s);
+            (true, false)
         }
+        Gclick::Nothing => (false, false),
     }
-    match k {
-        Some(k) => return activate(s, store, n, k),
-        None => {}
-    }
-    match node {
-        Some(nd) => {
-            if p.live {
-                let _ = s.script_click(nd);
-                script_log(s);
-                return (true, false);
-            }
-        }
-        None => {}
-    }
-    (false, false)
 }
 
 /// Goes forward: the address last left by going back, loaded again (as a link to it).
@@ -1772,8 +1550,7 @@ fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, 
         if c == b' ' {
             match s.browser.selected() {
                 Some(k) => {
-                    let d = doc::parse(s.browser.bytes());
-                    if doc::field_link(&d, k).is_some() {
+                    if s.is_control(k) {
                         return input(s, store, n, Input::Key(c));
                     }
                 }

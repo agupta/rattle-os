@@ -71,7 +71,22 @@ FORM = (b"<!doctype html><html><head><title>Join</title><style>body{font-family:
         b"<p><input type=\"checkbox\" name=\"news\"%s> Send me news</p>"
         b"<p>Plan: <select name=\"plan\"><option>Basic</option><option>Gold</option></select></p>"
         b"<p><input type=\"submit\" value=\"Join\"></p></form></body></html>")
-EXTRA = {"/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
+SCRIPT = (b"<!doctype html><html><head><title>Scripted</title><style>body{font-family:sans-serif;font-size:18px}"
+          b" .box{background:#dde7f5;padding:12px;margin:8px 0;border:2px solid #1c71d8} .on{background:#f6d32d;color:#7a1414}"
+          b" button{font-size:18px}</style></head><body>"
+          b"<h1 id=\"h\">%s</h1><div id=\"list\">%s</div><div class=\"%s\" id=\"card\">%s</div>"
+          b"<form action=\"/never\"><p><button id=\"go\" name=\"go\">Change the heading</button></p></form>\n<script>\n"
+          b"document.getElementById(\"h\").textContent = \"Built by a script\";\n"
+          b"var list = document.getElementById(\"list\");\n"
+          b"for (var i = 1; i <= 3; i = i + 1) { var p = document.createElement(\"p\"); p.textContent = \"Item \" + i + \" of the list\"; list.appendChild(p); }\n"
+          b"document.getElementById(\"card\").addEventListener(\"click\", function (e) {\n"
+          b"  var c = document.getElementById(\"card\"); c.textContent = \"The box was clicked\"; c.className = \"box on\"; console.log(\"card clicked\"); });\n"
+          b"document.getElementById(\"go\").addEventListener(\"click\", function (e) {\n"
+          b"  e.preventDefault(); document.getElementById(\"h\").textContent = \"Changed by a click\"; console.log(\"button clicked\"); });\n"
+          b"</script>\n</body></html>")
+ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
+EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"),
+         "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
 def joined(body):
@@ -91,6 +106,9 @@ def page_file(path):
 
 
 VARIANTS = {
+    "/script.html?built": SCRIPT % (b"Built by a script", ITEMS, b"box", b"Click this box"),
+    "/script.html?card": SCRIPT % (b"Built by a script", ITEMS, b"box on", b"The box was clicked"),
+    "/script.html?go": SCRIPT % (b"Changed by a click", ITEMS, b"box on", b"The box was clicked"),
     "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
     "/form.html?ada": FORM % (b" placeholder=\"Your name\" value=\"Ada\"", b" checked"),
 }
@@ -557,7 +575,44 @@ def session(rig, server, tls):
     check(len(posts) == 1 and posts[0].endswith(b"\r\n\r\nn=Ada&news=on&plan=Basic"),
           "the server got the form's POST: n=Ada&news=on&plan=Basic (%r)" % (posts[-1][-40:] if posts else None))
     check(check_dump(rig, "joined", "/join", ju, False, True, False), "dump joined: the answer page")
+
+    # 5: scripts: the page as its script built it; a click on a box (no link, no control) goes to
+    # the script's listener, a click on a button to its listener (which prevents the submit); each
+    # change is laid out again.
+    cu = SITE + "/script.html"
+    check(load(rig, cu), "loaded %s" % cu)
+    check(check_dump(rig, "script0", "/script.html?built", cu, False, True, False), "dump script0: the page as its script built it")
+    want, _, _, _ = render_view("/script.html?built", 0, "card")
+    cy = card_y(want)
+    rig.move(60, BAR_H + cy)
+    rig.click()
+    check(rig.wait(r"^gweb: console: (log: )?card clicked") is not None, "the click went to the box's listener")
+    rig.quiet(1.5)
+    rig.move(1016, 758)
+    rig.quiet(1.0)
+    check(check_dump(rig, "script1", "/script.html?card", cu, False, True, False), "dump script1: the box changed by its listener, laid out again")
+    bt = [c for c in controls_of("/script.html?card") if c[5] == "go"][0]
+    rig.move(bt[0] + 4, BAR_H + bt[1] + 6)
+    rig.click()
+    check(rig.wait(r"^gweb: console: (log: )?button clicked") is not None, "the click on the button went to its listener")
+    rig.quiet(1.5)
+    rig.move(1016, 758)
+    rig.quiet(1.0)
+    check(check_dump(rig, "script2", "/script.html?go", cu, False, True, False, status=b"control: Enter type or press", focus="go"),
+          "dump script2: the heading changed by the button's listener (no submit)")
+    check(not any(r.startswith(b"GET /never") for r in server.requests), "the prevented submit sent nothing")
     return results
+
+
+def card_y(ppm):
+    """A row inside the box: its background colour's first row in render_demo's viewport, plus 14."""
+    data = open(ppm, "rb").read()
+    body = data.split(maxsplit=4)[4]
+    for y in range(VIEW_H):
+        i = 3 * (y * W + 40)
+        if body[i:i + 3] == bytes([0xdd, 0xe7, 0xf5]):
+            return y + 14
+    raise SystemExit("no box in %s" % ppm)
 
 
 def main():

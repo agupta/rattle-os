@@ -10,6 +10,7 @@
 use crate::Session;
 use crate::resolve::resolve;
 use boxes::{FontSet, Picture};
+use gfx::Surface;
 use doc::{fields, parse};
 use dom::Dom;
 use render::{Link, Rendered};
@@ -75,6 +76,101 @@ fn mark_of(ss: &[Vec<u8>], is: &[Vec<u8>]) -> usize {
         n = n.saturating_add(t.len());
     }
     n
+}
+
+/// What a click at a point of a laid-out page does (`Session::gclick`): activates the browser's
+/// link or control number k (as selecting it and pressing Enter does), goes to the page's scripts
+/// as a click on tree node n, or nothing.
+#[derive(Drop)]
+pub enum Gclick {
+    Link(usize),
+    Script(usize),
+    Nothing,
+}
+
+/// A rectangle of a page (x0, y0 to x1, y1, ends excluded) and the right edge, top and bottom of
+/// its last word (where a caret goes).
+#[derive(Drop, Clone, Copy)]
+pub struct Gbox {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub cx: u32,
+    pub cy0: u32,
+    pub cy1: u32,
+}
+
+/// The focus ring's colour and the caret's.
+pub const FOCUS: u32 = 0x5e81ac;
+pub const CARET: u32 = 0x000000;
+
+/// The link area of `g` at page point (px, py), if any: its `href`.
+pub fn link_under(g: &Gpage, px: u32, py: u32) -> Option<Vec<u8>> {
+    for l in g.links.as_slice() {
+        if px >= l.x && px - l.x < l.w && py >= l.y && py - l.y < l.h {
+            return Some(copy(l.href.as_slice()));
+        }
+    }
+    None
+}
+
+/// The control element node `n` is in (itself, or an ancestor), if any.
+pub fn control_of(d: &Dom, n: usize) -> Option<usize> {
+    match d.ancestor(n, b"input") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    match d.ancestor(n, b"select") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    match d.ancestor(n, b"textarea") {
+        Some(c) => return Some(c),
+        None => {}
+    }
+    d.ancestor(n, b"button")
+}
+
+fn widen(b: Option<Gbox>, x: u32, y: u32, w: u32, h: u32) -> Gbox {
+    let r = x.saturating_add(w);
+    let bo = y.saturating_add(h);
+    match b {
+        Some(o) => Gbox {
+            x0: if x < o.x0 { x } else { o.x0 },
+            y0: if y < o.y0 { y } else { o.y0 },
+            x1: if r > o.x1 { r } else { o.x1 },
+            y1: if bo > o.y1 { bo } else { o.y1 },
+            cx: r,
+            cy0: y,
+            cy1: bo,
+        },
+        None => Gbox { x0: x, y0: y, x1: r, y1: bo, cx: r, cy0: y, cy1: bo },
+    }
+}
+
+/// The page rectangle around what node `n` shows: a link's areas (`link`: the `a` element's), or
+/// the words and images of `n` and the nodes inside it (a control's text). None if it shows nothing.
+pub fn node_box(g: &Gpage, n: usize, link: bool) -> Option<Gbox> {
+    let mut b: Option<Gbox> = None;
+    if link {
+        for l in g.links.as_slice() {
+            if l.node == n {
+                b = Some(widen(b, l.x, l.y, l.w, l.h));
+            }
+        }
+    } else {
+        let idx = g.page.walk.idx.as_slice();
+        for f in g.page.layout.frags.as_slice() {
+            if (f.kind == 2 || f.kind == 3) && f.src < idx.len() {
+                let m = idx[f.src];
+                if m == n || g.dom.contains(n, m) {
+                    b = Some(widen(b, f.x, f.y, f.w, f.h));
+                }
+            }
+        }
+    }
+    b
 }
 
 /// A light grey 1 × 1 picture, for a picture not (yet) there (as `render_demo` draws one).
@@ -374,6 +470,178 @@ impl Session {
             page,
             links,
             pics,
+        }
+    }
+
+    /// The tree node of `g` that is the browser's link or control `k`, and whether it is a
+    /// control: a control's element by the number in its field's key (`Dom::control_node`), a
+    /// link's `a` element by its target (`Dom::link_node`).
+    pub fn glink_node(&self, g: &Gpage, k: usize) -> Option<(usize, bool)> {
+        let d = parse(self.browser.bytes());
+        match doc::field_link(&d, k) {
+            Some(j) => {
+                let (key, _) = self.browser.field(j);
+                match dom::key_number(key.as_slice()) {
+                    Some(cn) => match g.dom.control_node(cn) {
+                        Some(n) => Some((n, true)),
+                        None => None,
+                    },
+                    None => None,
+                }
+            }
+            None => {
+                let t = self.browser.link(k);
+                match g.dom.link_node(self.browser.target(), t.as_slice()) {
+                    Some(n) => Some((n, false)),
+                    None => None,
+                }
+            }
+        }
+    }
+
+    /// The focused link's or control's rectangle on page `g`.
+    pub fn gfocus(&self, g: &Gpage) -> Option<Gbox> {
+        let k = match self.browser.selected() {
+            Some(k) => k,
+            None => return None,
+        };
+        match self.glink_node(g, k) {
+            Some((n, ctl)) => node_box(g, n, !ctl),
+            None => None,
+        }
+    }
+
+    /// Whether the browser's link or control `k` is a control.
+    pub fn is_control(&self, k: usize) -> bool {
+        let d = parse(self.browser.bytes());
+        doc::field_link(&d, k).is_some()
+    }
+
+    /// The browser's link number of control element `c` of `g`: its number among the tree's
+    /// controls (`Dom::control_node`), the field with that number in its key, the link that is
+    /// that field (doc's `field_link`).
+    fn control_link(&self, g: &Gpage, c: usize) -> Option<usize> {
+        let mut cn: Option<usize> = None;
+        for i in 0..10000 {
+            match g.dom.control_node(i) {
+                Some(n) => {
+                    if n == c {
+                        cn = Some(i);
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        let cn = match cn {
+            Some(v) => v,
+            None => return None,
+        };
+        let d = parse(self.browser.bytes());
+        let fs = fields(&d);
+        let mut j: usize = 0;
+        let mut field: Option<usize> = None;
+        for f in fs.as_slice() {
+            match dom::key_number(f.0.as_slice()) {
+                Some(v) => {
+                    if v == cn {
+                        field = Some(j);
+                        break;
+                    }
+                }
+                None => {}
+            }
+            j = j.saturating_add(1);
+        }
+        let field = match field {
+            Some(v) => v,
+            None => return None,
+        };
+        for k in 0..self.browser.link_count() {
+            match doc::field_link(&d, k) {
+                Some(v) => {
+                    if v == field {
+                        return Some(k);
+                    }
+                }
+                None => {}
+            }
+        }
+        None
+    }
+
+    /// The browser's link number of a link with `href` on the page (its target as html resolves it).
+    fn link_number(&self, href: &[u8]) -> Option<usize> {
+        let t = html::link_target(self.browser.target(), href);
+        for k in 0..self.browser.link_count() {
+            if self.browser.link(k).as_slice() == t.as_slice() {
+                return Some(k);
+            }
+        }
+        None
+    }
+
+    /// What a click at page point (px, py) of `g` does: on a control (the element of the node
+    /// under it, `render::node_at`, or one of its ancestors) or a link area, activate that
+    /// control or link (its number in the browser); elsewhere on a page whose scripts run, a
+    /// click on the node under it; else nothing.
+    pub fn gclick(&self, g: &Gpage, px: u32, py: u32) -> Gclick {
+        let node = render::node_at(&g.page, px, py);
+        let mut k: Option<usize> = None;
+        match node {
+            Some(nd) => match control_of(&g.dom, nd) {
+                Some(c) => k = self.control_link(g, c),
+                None => {}
+            },
+            None => {}
+        }
+        if k.is_none() {
+            match link_under(g, px, py) {
+                Some(h) => k = self.link_number(h.as_slice()),
+                None => {}
+            }
+        }
+        match k {
+            Some(k) => return Gclick::Link(k),
+            None => {}
+        }
+        match node {
+            Some(nd) => {
+                if g.live {
+                    return Gclick::Script(nd);
+                }
+            }
+            None => {}
+        }
+        Gclick::Nothing
+    }
+
+    /// Paints `g` scrolled down `scroll` px into `view` (`render::paint_page`), with a ring
+    /// around the focused link or control and, while a control is typed into, the caret after
+    /// its last word.
+    pub fn gpaint(&self, g: &Gpage, fonts: &FontSet, scroll: u32, view: &mut Surface) {
+        render::paint_page(&g.page, fonts, g.pics.as_slice(), scroll, view);
+        let b = match self.gfocus(g) {
+            Some(b) => b,
+            None => return,
+        };
+        let vh = view.height as u32;
+        if b.y1 > scroll && b.y0 < scroll.saturating_add(vh) {
+            let top = b.y0.saturating_sub(scroll).saturating_sub(2) as usize;
+            let bot = b.y1.saturating_sub(scroll).saturating_add(2) as usize;
+            let left = b.x0.saturating_sub(2) as usize;
+            let right = b.x1.saturating_add(2) as usize;
+            let w = right.saturating_sub(left);
+            let h = bot.saturating_sub(top);
+            view.fill_rect(left, top, w, 2, FOCUS);
+            view.fill_rect(left, bot.saturating_sub(2), w, 2, FOCUS);
+            view.fill_rect(left, top, 2, h, FOCUS);
+            view.fill_rect(right.saturating_sub(2), top, 2, h, FOCUS);
+            if self.browser.typing().is_some() {
+                let ct = b.cy0.saturating_sub(scroll) as usize;
+                let ch = b.cy1.saturating_sub(b.cy0) as usize;
+                view.fill_rect(b.cx.saturating_add(1) as usize, ct, 2, ch, CARET);
+            }
         }
     }
 }
