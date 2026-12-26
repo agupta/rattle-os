@@ -2004,3 +2004,36 @@ From `image` on the display:
 - **Measuring steps and heap**: a temporary demo mode that prints `e.st.steps`, `e.st.used` and
   `e.pending_jobs()` around a `run_script` told the cost of a loop iteration (about 6 steps) in
   one build, which sized the budget-cut tests; restore the demo afterwards.
+
+## From the boxes crate (wave 44)
+
+- **A layout engine as a fold makes code ≡ spec free**: write the spec as `step i st item` over a
+  flat item list (`Open(style)`/`Close`/`Text`/`Image`) with a `run` fold, and the code as a
+  while loop calling a `step` that mirrors the spec function for function (`&mut St` updates for
+  `record st { … }`). With `pub ruleset default_tactic = (auto, with_elements, append-nil,
+  append_assoc, drop_next, take_next, set_of_length-le, take-length, take_of_length-le)` in
+  proofs/Lib.antt every code ≡ spec goal of boxes (about 60 functions, `Vec::pop`, slot writes,
+  loops over pieces) was proved by the tactic; only loop invariants were written by hand.
+- **To prove a theorem clause of a pub function, split it**: `pub fn layout(…) ensures { result ≡
+  specs.layout … } ensures placed { … } { layout_go(…) }`; the clause proof gets
+  `known.layout_go.ensures.value` and is a one-line `subst` of a lemma about the spec.
+- **Saturate instead of bounding**: every coordinate is `sat x = min x (2^32 - 1)` and stored
+  sizes are `sadd a b - a`, so `a + (sadd a b - a) ≡ sadd a b` holds exactly; omega sees through
+  nested `min`/`sat`/`sadd` abbrevs, and geometric facts survive saturation because min is
+  monotone. No overflow side conditions reach the theorems.
+- **omega does not read `eqb`/`leb`/`ltb ≡ true/false`**; `grind only e` does (`eqb-true`,
+  `leb-true`, `ltb-false` in boxes' lemmas/Line.antt). To take a `cond c a b` apart, `elim
+  (bool-cases c)` and `ap (λ z. cond z a b) e`; to prove a property P of every branch of nested
+  `cond`s and `elim o [None ↦ n | Some x ↦ F x]` at once, use generic `cond-prop`/`elim-prop`
+  (lemmas/Cover.antt) and give every argument explicitly: `_` there is not inferred.
+- **Indexing in `.n` follows written `×` only**: in `A × B × LOk st` with `LOk` an abbrev for a
+  product, `h.2` is the whole `LOk st` (`h.2.1` its second part); a `(o : ℕ) × (P × Q)` is
+  `c.0`, `c.1.0`, `c.1.1`. A function's two `requires` clauses are `known.requires.unnamed-1`
+  and `known.requires.unnamed-2`.
+- **`take`/`drop` on a cons reduce by `refl`** (`drop (suc k) (p ∷ rest) ≡ drop k rest`), but
+  not on `[]` with a variable count: prove `take-nil`/`drop-nil` by cases on the count. A
+  type ascription `([] : List A)` does not parse; pass the list and an equation `l ≡ []`.
+- **A `while read` loop that runs `tools/rbuild` stops after one line**: ssh reads the loop's
+  stdin. Give the build `< /dev/null` (mutation scripts).
+- **gfx's `glyph_pixel` is not exported**; `gfx::FONT` is, and `FONT[g * 16 + gy]` with `g ≤ 95`,
+  `gy < 16` needs no proof (the array's length is in its type).

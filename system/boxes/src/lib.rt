@@ -1,0 +1,259 @@
+//! Pixel layout: CSS 2.1 normal flow over a box tree, to fragments and a display list, a hit test
+//! and a painter. Pure: nothing here does I/O. Every function is proved to terminate and never to
+//! panic (crate-wide `#![total]`), and each is proved equal to a spec function of `specs/`; the
+//! geometric theorems are proved over those specs (`specs/Geometry.antt`, `lemmas/`).
+//!
+//! Units: whole CSS pixels. Coordinates are `u32`; every position and size that layout computes
+//! is cut at `MAXC` (2^32 - 1), so a page taller or wider than that is cut there.
+#![targets("x86_64-linux")]
+#![total]
+
+mod flow;
+mod font;
+mod hit;
+mod inline;
+mod paint;
+mod width;
+#[cfg(test)]
+mod tests;
+
+pub use flow::layout;
+pub use hit::{hit, hit_frag};
+pub use paint::{clip, display_list, paint, paint_list};
+pub use font::{ascent, descent, em, line_gap, scale_of, advance, text_width};
+
+/// The largest coordinate: every computed position and size is cut here (`specs.sat`).
+pub const MAXC: u64 = 4294967295;
+
+/// A length as specified: `kind` 0 is `auto` (for `max-width`/`max-height`: `none`), 1 is `v`
+/// pixels, 2 is `v` percent of the containing block's width (for heights: of its height, when
+/// that is specified; else `auto`).
+#[derive(Clone, Copy)]
+pub struct Len {
+    pub kind: u8,
+    pub v: u32,
+}
+
+/// An element's computed style: the properties layout reads. Inherited properties (`text_align`,
+/// `line_height`, `font_size`, `bold`, `white_space`, `color`, `list_style`) are given already
+/// inherited, as the cascade computes them.
+#[derive(Clone, Copy)]
+pub struct Style {
+    /// 0 inline, 1 block, 2 inline-block, 3 none, 4 list-item.
+    pub display: u8,
+    pub width: Len,
+    pub height: Len,
+    pub min_width: Len,
+    pub max_width: Len,
+    pub min_height: Len,
+    pub max_height: Len,
+    pub margin_top: Len,
+    pub margin_right: Len,
+    pub margin_bottom: Len,
+    pub margin_left: Len,
+    pub padding_top: u32,
+    pub padding_right: u32,
+    pub padding_bottom: u32,
+    pub padding_left: u32,
+    pub border_top: u32,
+    pub border_right: u32,
+    pub border_bottom: u32,
+    pub border_left: u32,
+    /// `box-sizing: border-box` (else `content-box`).
+    pub border_box: bool,
+    /// 0 left (start), 1 right (end), 2 center; 3 (justify) is laid out as left.
+    pub text_align: u8,
+    /// Pixels; 0 is `normal` (the font's height).
+    pub line_height: u32,
+    /// Pixels.
+    pub font_size: u32,
+    /// `font-weight` 600 or more.
+    pub bold: bool,
+    /// 0 normal, 1 pre, 2 nowrap, 3 pre-wrap, 4 pre-line.
+    pub white_space: u8,
+    /// Colours are 0xAARRGGBB; alpha 0 is transparent (nothing drawn), any other alpha opaque.
+    pub color: u32,
+    pub background: u32,
+    pub border_color: u32,
+    /// A list item's marker: 0 none, 1 disc, 2 decimal (shown inside, at the start of its first line).
+    pub list_style: u8,
+    /// A list item's number, for a decimal marker (counted by the caller).
+    pub list_number: u32,
+}
+
+/// The box tree, written as a list in document order: an element opens with its style, then come
+/// its children, then it closes. A `Close` with no open element is ignored; elements still open at
+/// the end are closed there.
+#[derive(Drop)]
+pub enum Item {
+    Open(Style),
+    Close,
+    /// A text run: bytes of the element it stands in.
+    Text(Vec<u8>),
+    /// A replaced element (an image): its width and height in pixels, and an id the painter uses
+    /// to find its pixels. Inline-level.
+    Image(u32, u32, u32),
+}
+
+/// The deepest nesting of block boxes: a block-level element opened deeper is laid out as an
+/// inline one (it makes no box).
+pub const MAXD: u32 = 65535;
+
+/// A fragment of the laid-out page. `kind` 0 is a block box, 1 a line box, 2 a word (glyphs of a
+/// text run), 3 an image, 4 a list marker. `depth` is the nesting depth: the frags directly in
+/// the page are at depth 0, those in a block at depth d are at d + 1 (a line's words are one
+/// deeper than the line). The list of frags is in post-order: a box comes after everything in it.
+/// `src` is the index of the item it comes from (an `Open`, a `Text`, an `Image`).
+#[derive(Clone, Copy)]
+pub struct Frag {
+    pub kind: u8,
+    pub depth: u64,
+    pub src: usize,
+    /// The border box (block), the line box (line), the em boxes of the glyphs (word), the image.
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// The content box's left edge, top and width (a block's; the box itself for the others).
+    pub cx: u32,
+    pub cy: u32,
+    pub cw: u32,
+    /// The margin box's left and right edges (a block's; the box itself for the others).
+    pub mx0: u32,
+    pub mx1: u32,
+    /// The least width the block's style asks for (`specs.wanted`), cut at `MAXC`.
+    pub want: u32,
+    /// For a word: a soft wrap opportunity comes before it.
+    pub brk: bool,
+    /// Text: font scale, bold, colour.
+    pub scale: u32,
+    pub bold: bool,
+    pub color: u32,
+    /// An image's id.
+    pub img: u32,
+    /// A word's bytes are `Layout::text[off..off + len]` (no white space).
+    pub off: usize,
+    pub len: usize,
+    /// A list marker's number (0: a disc).
+    pub num: u32,
+}
+
+/// A piece of the line being filled (`specs/Inline.antt`): a word, an image or a marker, its left
+/// edge `x` relative to the line's start and width `w` (`x + w` at most `MAXC`), its box's height
+/// `bh` and the distance `up` from its top to the baseline, and what it needs above (`a`) and
+/// below (`dn`) the baseline (with half-leading); `brk`: a soft wrap opportunity comes before it.
+#[derive(Clone, Copy)]
+pub struct Piece {
+    pub kind: u8,
+    pub src: usize,
+    pub x: u32,
+    pub w: u32,
+    pub up: u32,
+    pub bh: u32,
+    pub a: u32,
+    pub dn: u32,
+    pub brk: bool,
+    pub scale: u32,
+    pub bold: bool,
+    pub color: u32,
+    pub img: u32,
+    pub off: usize,
+    pub len: usize,
+    pub num: u32,
+}
+
+/// A block box to paint: its border box, background colour, border widths and colour.
+#[derive(Clone, Copy)]
+pub struct BoxPaint {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    pub bg: u32,
+    pub bt: u32,
+    pub br: u32,
+    pub bb: u32,
+    pub bl: u32,
+    pub bc: u32,
+}
+
+/// The layout machine's view of the innermost block (`specs/Layout.antt`): where frags placed in
+/// it go (`depth`), its content box (left `cx`, width `cw`, top `cy`), its content height if its
+/// style specifies one (`hset`, `ch`), the cursor `y` (the bottom of the last thing placed in it,
+/// or `cy`), the bottom margin `pm` of the last block placed, and its style.
+#[derive(Clone, Copy)]
+pub struct Cur {
+    pub depth: u32,
+    pub cx: u32,
+    pub cw: u32,
+    pub cy: u32,
+    pub hset: bool,
+    pub ch: u32,
+    pub y: u32,
+    pub pm: u32,
+    pub style: Style,
+}
+
+/// An open block: the context it was opened in (`saved`), the text style outside it, its own
+/// style, its item, where its frags start in the output (`start`) and its slot in the paint list,
+/// its border box's left, top and width, margin box edges, `want`, and its content box.
+#[derive(Clone, Copy)]
+pub struct Frame {
+    pub saved: Cur,
+    pub tx: Style,
+    pub style: Style,
+    pub src: usize,
+    pub start: usize,
+    pub slot: usize,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub mx0: u32,
+    pub mx1: u32,
+    pub want: u32,
+    pub ccx: u32,
+    pub ccw: u32,
+    pub ccy: u32,
+}
+
+/// The layout machine's state.
+#[derive(Drop)]
+pub struct St {
+    pub out: Vec<Frag>,
+    pub boxes: Vec<BoxPaint>,
+    pub frames: Vec<Frame>,
+    pub txs: Vec<Style>,
+    pub kinds: Vec<bool>,
+    pub cur: Cur,
+    pub tx: Style,
+    pub skip: u32,
+    /// The line being filled, and its right edge so far.
+    pub line: Vec<Piece>,
+    pub lw: u32,
+    /// White space seen since the last piece (collapsing modes: 0 or 1).
+    pub sp: u32,
+    /// The visible text with white space removed, so far; the word being read starts at `ws`.
+    pub text: Vec<u8>,
+    pub ws: usize,
+}
+
+/// A rectangle of a surface, `w` × `h` with its top-left corner at `(x, y)`, to fill with `color`
+/// (`0x00RRGGBB`): one entry of a display list.
+#[derive(Clone, Copy)]
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub color: u32,
+}
+
+/// A laid-out page: the frags (post-order), the block boxes to paint (pre-order), the text the
+/// words index, the height.
+#[derive(Drop)]
+pub struct Layout {
+    pub frags: Vec<Frag>,
+    pub boxes: Vec<BoxPaint>,
+    pub text: Vec<u8>,
+    pub height: u32,
+}

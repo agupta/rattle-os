@@ -1,0 +1,192 @@
+//! Painting (`specs/Paint.antt`): a page's display list for a viewport scrolled `sy` pixels down,
+//! every rectangle of it cut to the surface (`inside`), and a painter that fills exactly those
+//! rectangles, in order (`paint_list`'s `pixels`).
+
+use crate::{BoxPaint, Frag, Layout, Rect};
+use gfx::{Surface, FONT};
+
+/// The largest page coordinate the painter takes (larger ones are off every surface gfx makes).
+const FAR: u64 = 1 << 32;
+
+/// The rectangle at `(x, y)` of the page, `w` × `h`, as seen through a viewport `sw` × `sh`
+/// scrolled `sy` down, cut to the viewport; `None` if none of it shows.
+pub fn clip(x: u64, y: u64, w: u64, h: u64, color: u32, sy: u64, sw: usize, sh: usize) -> Option<Rect>
+    requires { (x ≤ 17179869184) × (y ≤ 17179869184) × (w ≤ 17179869184) × (h ≤ 17179869184) }
+    ensures inside { (r : _) → result ≡ Some r → (r.x + r.w ≤ sw) × (r.y + r.h ≤ sh) }
+{
+    let sw64 = sw as u64;
+    let sh64 = sh as u64;
+    if x >= sw64 || w == 0 || h == 0 || y + h <= sy {
+        return None;
+    }
+    let x1 = if w > sw64 - x { sw64 } else { x + w };
+    let y0 = if y > sy { y - sy } else { 0 };
+    let ye = y + h - sy;
+    let y1 = if ye > sh64 { sh64 } else { ye };
+    if y1 <= y0 {
+        return None;
+    }
+    Some(Rect { x: x as usize, y: y0 as usize, w: (x1 - x) as usize, h: (y1 - y0) as usize, color: color & 0xffffff })
+}
+
+fn push_clip(out: &mut Vec<Rect>, x: u64, y: u64, w: u64, h: u64, color: u32, sy: u64, sw: usize, sh: usize)
+    requires { (x ≤ 17179869184) × (y ≤ 17179869184) × (w ≤ 17179869184) × (h ≤ 17179869184) }
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    match clip(x, y, w, h, color, sy, sw, sh) {
+        None => {}
+        Some(r) => out.push(r),
+    }
+}
+
+/// A block box's background and borders. A colour whose alpha byte is 0 is transparent.
+fn box_rects(out: &mut Vec<Rect>, b: &BoxPaint, sy: u64, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    let x = b.x as u64;
+    let y = b.y as u64;
+    let w = b.w as u64;
+    let h = b.h as u64;
+    if b.bg >> 24 != 0 {
+        push_clip(out, x, y, w, h, b.bg, sy, sw, sh);
+    }
+    if b.bc >> 24 != 0 {
+        push_clip(out, x, y, w, b.bt as u64, b.bc, sy, sw, sh);
+        let bb = if (b.bb as u64) < h { b.bb as u64 } else { h };
+        push_clip(out, x, y + h - bb, w, bb, b.bc, sy, sw, sh);
+        push_clip(out, x, y, b.bl as u64, h, b.bc, sy, sw, sh);
+        let br = if (b.br as u64) < w { b.br as u64 } else { w };
+        push_clip(out, x + w - br, y, br, h, b.bc, sy, sw, sh);
+    }
+}
+
+/// Whether pixel `(gx, gy)` of byte `c`'s glyph in gfx's font is set (as gfx's `glyph_pixel`:
+/// bytes outside 32..=126 show glyph 95, a box).
+fn font_bit(c: u8, gx: usize, gy: usize) -> bool
+    requires { (gx < 8) × (gy < 16) }
+{
+    let g: usize = if c >= 32 && c <= 126 { (c - 32) as usize } else { 95 };
+    let bits = FONT[g * 16 + gy] as u32;
+    (bits >> ((7 - gx) as u32)) % 2 == 1
+}
+
+/// Whether pixel `(gx, gy)` of byte `c`'s glyph is set, in bold if `bold` (smeared one pixel
+/// right).
+fn ink(c: u8, gx: usize, gy: usize, bold: bool) -> bool
+    requires { (gx < 8) × (gy < 16) }
+{
+    font_bit(c, gx, gy) || (bold && gx > 0 && font_bit(c, gx - 1, gy))
+}
+
+/// Byte `c`'s glyph at `(x, y)` of the page, each font pixel an `s` × `s` square, the set pixels of
+/// each row in runs.
+fn glyph_rects(out: &mut Vec<Rect>, c: u8, x: u64, y: u64, s: u64, bold: bool, color: u32, sy: u64, sw: usize, sh: usize)
+    requires { (x ≤ 8589934592) × (y ≤ 8589934592) × (s ≤ 4) }
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    let mut gy = 0;
+    while gy < 16 {
+        let mut gx = 0;
+        while gx < 8 {
+            if ink(c, gx, gy, bold) {
+                let mut e = gx + 1;
+                while e < 8 && ink(c, e, gy, bold) {
+                    e += 1;
+                }
+                push_clip(out, x + gx as u64 * s, y + gy as u64 * s, (e - gx) as u64 * s, s, color, sy, sw, sh);
+                gx = e;
+            } else {
+                gx += 1;
+            }
+        }
+        gy += 1;
+    }
+}
+
+/// A word, image or list marker. An image is shown as a grey box with a darker edge (`boxes`
+/// has no image data); a marker as a square (a disc) or its number's last three digits and a dot.
+fn frag_rects(out: &mut Vec<Rect>, f: &Frag, text: &[u8], sy: u64, sw: usize, sh: usize)
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    let x = f.x as u64;
+    let y = f.y as u64;
+    let s = if f.scale > 4 { 4 } else { f.scale as u64 };
+    if f.kind == 2 {
+        let mut k = 0;
+        let mut px = x;
+        while k < f.len && px < FAR {
+            if f.off < text.len() && k < text.len() - f.off {
+                glyph_rects(out, text[f.off + k], px, y, s, f.bold, f.color, sy, sw, sh);
+            }
+            k += 1;
+            px += 8 * s;
+        }
+    } else if f.kind == 3 {
+        push_clip(out, x, y, f.w as u64, f.h as u64, 0x606060, sy, sw, sh);
+        if f.w > 2 && f.h > 2 {
+            push_clip(out, x + 1, y + 1, f.w as u64 - 2, f.h as u64 - 2, 0xc8c8c8, sy, sw, sh);
+        }
+    } else if f.kind == 4 {
+        if f.num == 0 {
+            push_clip(out, x + 2 * s, y + 6 * s, 4 * s, 4 * s, f.color, sy, sw, sh);
+        } else {
+            let mut px = x;
+            if f.num >= 100 {
+                glyph_rects(out, b'0' + ((f.num / 100) % 10) as u8, px, y, s, f.bold, f.color, sy, sw, sh);
+                px += 8 * s;
+            }
+            if f.num >= 10 {
+                glyph_rects(out, b'0' + ((f.num / 10) % 10) as u8, px, y, s, f.bold, f.color, sy, sw, sh);
+                px += 8 * s;
+            }
+            glyph_rects(out, b'0' + (f.num % 10) as u8, px, y, s, f.bold, f.color, sy, sw, sh);
+            px += 8 * s;
+            glyph_rects(out, b'.', px, y, s, f.bold, f.color, sy, sw, sh);
+        }
+    }
+}
+
+/// The page's display list for a viewport `sw` × `sh` scrolled `sy` down: the block boxes'
+/// backgrounds and borders (outer boxes first), then the words, images and markers. Every
+/// rectangle lies inside the viewport (`inside`).
+pub fn display_list(l: &Layout, sy: u32, sw: usize, sh: usize) -> Vec<Rect>
+    ensures inside { specs.AllIn sw sh result }
+{
+    let mut out: Vec<Rect> = Vec::new();
+    for b in l.boxes.iter() {
+        box_rects(&mut out, b, sy as u64, sw, sh);
+    }
+    for f in l.frags.iter() {
+        frag_rects(&mut out, f, l.text.as_slice(), sy as u64, sw, sh);
+    }
+    out
+}
+
+/// Fills the rectangles in order. Pixel `(px, py)` ends as the last rectangle containing it
+/// colours it, or as it was (`pixels`).
+pub fn paint_list(rs: &[Rect], s: &mut Surface)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          specs.at s.new.width s.new.pixels px py ≡ specs.fill_all rs.now px py (specs.at s.old.width s.old.pixels px py)
+    }
+{
+    for r in rs {
+        s.fill_rect(r.x, r.y, r.w, r.h, r.color);
+    }
+}
+
+/// Paints the page on `s`, scrolled `sy` down, on a background of `bg`.
+pub fn paint(l: &Layout, sy: u32, bg: u32, s: &mut Surface)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+{
+    let w = s.width;
+    let h = s.height;
+    s.fill_rect(0, 0, w, h, bg & 0xffffff);
+    let rs = display_list(l, sy, w, h);
+    paint_list(rs.as_slice(), s);
+}
