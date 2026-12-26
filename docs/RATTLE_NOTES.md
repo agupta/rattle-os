@@ -2367,3 +2367,27 @@ From `image` on the display:
   `[object Object]`).
 - dom's demo `#full` mode and the dom tests embed `corpus/script/*.expected`: after
   `gen/check.sh` writes them, run `python3 gen/pages.py`.
+
+## Wave 57 (events)
+
+- A `for &c in b` loop's invariant names the iterator after the loop variable: `loop-c = λ now.
+  now.out.old ++ now.c-iterator ≡ now.args.out.old ++ now.b.now; loop-c-measure = λ now. length
+  now.c-iterator`. In a measure a slice argument is written `now.t` (no `.now`).
+- A counter written `let mut up = 0;` with no other use is an `i32` (a measure over it is in ℤ and
+  fails to type); write `let mut up: usize = 0;`.
+- `extend_from_slice` gives `specs.clone.Appends …`, not `++`: for `out.new ≡ out.old ++ b` write a
+  `for &c in b { out.push(c) }` helper with the invariant above (`copy` into an empty `Vec` is
+  fine: the prover closes it).
+- A test function that asserts through `match` arms needs `#[partial]`, as the other tests do.
+- A type held in a test's local that is dropped (an enum with `Vec` fields) needs `#[derive(Drop)]`.
+- `x - HOST_OBJ` in code where the spec has ℕ subtraction wants a bound; `x.saturating_sub(HOST_OBJ)`
+  matches the spec's truncated subtraction without one.
+- Expandos on host objects get the host prototype of the moment they are first written: a prelude
+  that writes `window.x = …` before `Engine::set_host_proto` leaves window without the prototype's
+  methods. Write such expandos after it (dom's `__init_page`).
+- A `&mut self` call inside a function whose contract talks about `self` needs a `kept` clause on
+  the callee (`ensures kept { self.new ≡ record self.old { script = self.new.script } }`), and a
+  bounds re-check (`if i >= self.tabs.len() { return; }`) after each `&mut self` call before
+  indexing again.
+- When a contract would have to change to admit a new effect (nav's `script_net` and `marks`),
+  doing the new effect in a separate public step the shells call keeps the old theorem as it is.

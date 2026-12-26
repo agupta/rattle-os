@@ -675,12 +675,17 @@ function matchMedia(q) {
 // the page was loaded as, state null); what is asked goes on `__hq` for the browser
 // (`__hist_take`: "p N URL" push, "r N URL" replace, "g N" a step of N); the browser reports a
 // move with `__hmove`.
-var __hst = [null], __hq = [];
+var __hst = [null], __hq = [], __hdepth = 0;
+// At load (`nav`): `history.length`, the browser's history up to this page.
+function __hinit(len) { __hdepth = len > 0 ? len - 1 : 0; history.length = len; }
 // (Set up in `__init_page`: an expando made before the host prototype is set has none.)
 function __init_history() {
-history.state = null; history.length = 1; history.scrollRestoration = "auto";
+history.state = null; history.scrollRestoration = "auto";
+var d0 = Number(location.__depth);
+__hinit(d0 >= 0 ? d0 + 1 : 1);
 history.pushState = function (s, t, u) {
   var id = __hst.length; __hst.push(s === undefined ? null : s); history.state = __hst[id];
+  __hdepth = __hdepth + 1; history.length = __hdepth + 1;
   __hq.push("p " + id + " " + (u === undefined || u === null ? "" : String(u)));
 };
 history.replaceState = function (s, t, u) {
@@ -699,8 +704,8 @@ window.scrollTo = scrollTo; window.scrollBy = scrollBy; window.scroll = scroll; 
 function __hist_take() { return __hq.length > 0 ? __hq.shift() : null; }
 // The browser moved within the document to entry `id` (`len` entries in all). `kind`: 1
 // popstate (back or forward), 2 hashchange (the fragment changed), 4 scroll to the fragment.
-function __hmove(id, len, kind, oldU, newU) {
-  history.length = len;
+function __hmove(id, len, kind, depth, oldU, newU) {
+  history.length = len; __hdepth = depth;
   if (kind & 1) {
     history.state = id < __hst.length ? __hst[id] : null;
     window.dispatchEvent(new PopStateEvent("popstate", { state: history.state }));

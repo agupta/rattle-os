@@ -607,6 +607,23 @@ Then it boots `desktop.elf`, opens a graphical window with F5, loads a page and 
 by a click: the window's contents equal render_demo at 1016 px plus the chrome, except the desk's
 pointer and resize grip. The page height logged equals render_demo's.
 
+### Input events for page scripts (wave 57, gweb)
+
+gweb reads raw scancodes (`Message::Scan`): each goes to `nav::events::Keys`, and a key event to
+`Session::script_key` first; a canceled keydown is not given to the browser (Esc, Tab and the
+key bytes otherwise as before). Pointer messages carry the left button: movement over a laid-out
+page whose scripts run is `script_move`, a press in the viewport `script_down`, a release
+`script_up` and, on the same node, the click (`page_click`, then `script_clicked`). Each frame
+the view (`script_view`) and, once per layout, the geometry (`script_geometry`) go to the page;
+after `script_net`, `script_history` (pushState, fragments) and `script_take_scroll`. Forward
+(`f`, the button) first tries `script_forward`. `ScriptAsk::Submit(j)` submits control j's form.
+`Browser::retarget(t)` (addition, clause `value`: only the page's target changes; mutation: also
+clearing the selection fails `browser-impl-Browser-retarget`). browse/web takes
+`ScriptAsk::Submit` and `script_history` too.
+
+Only tested: tests/gweb.py (dumps `keys`, `mouse1`, `mouse2`, `spa3`, `spa2`, `spa3b`, `rect`,
+pixel-equal to render_demo's frame of the expected page).
+
 ### Not established (gweb)
 
 - The I/O loop (`gweb/src/main.rt`): proved safe only, as `web/` (the `/net` contract is the same

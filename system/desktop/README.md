@@ -391,3 +391,14 @@ columns, then its window made narrower by its grip to 62 columns: the narrow rul
 desktop3-l, -m, pixel-checked against html's model at the window's columns; the five resize steps
 of the drag each log "converted again", which the model predicts). Not established: nothing
 states that the worker passes the window's real columns (it calls `window_columns(w)` as before).
+
+## Page scripts' input events (wave 57)
+
+In an F5 graphical browser window, a key byte is first a key event for the page
+(`Session::script_key`, keydown then keyup; a canceled keydown is not the browser's), a click is
+`script_move`, `script_down`, `script_up` and the click, then `script_clicked`; each tick the view
+goes to the page (`script_view`) and a scroll it asked for comes back (`script_take_scroll`); each
+layout gives the page its geometry (`script_geometry`); after `script_net`, `script_history`;
+`ScriptAsk::Submit(j)` submits the form. Only tested: tests/desktop.py (unchanged, passing).
+Not established: the window has no keyup timing of its own (keyup follows keydown at once), no
+mousemove without a click (the desk sends clicks to windows).

@@ -717,9 +717,12 @@ def session(rig, server, tls):
     pu = SITE + "/spa.html"
     check(load(rig, pu), "loaded %s" % pu)
     rig.keys(["n"])
-    rig.wait(r"^gweb: console: (log: )?pushed 2")
+    l2 = rig.wait(r"^gweb: console: (log: )?pushed 2 \d+")
     rig.keys(["n"])
-    check(rig.wait(r"^gweb: console: (log: )?pushed 3 4") is not None, "two pushState entries (history.length 4)")
+    l3 = rig.wait(r"^gweb: console: (log: )?pushed 3 \d+")
+    n2 = int(l2.split()[-1]) if l2 else -1
+    n3 = int(l3.split()[-1]) if l3 else -1
+    check(l3 is not None and n2 > 1 and n3 == n2 + 1, "two pushState entries (history.length %d, then %d)" % (n2, n3))
     rig.quiet(1.5)
     check(check_dump(rig, "spa3", "/spa.html?3", SITE + "/spa/3", False, True, False), "dump spa3: the third page pushed, its address shown")
     rig.keys(["b"])
