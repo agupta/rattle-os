@@ -14,7 +14,16 @@ system/font/data` of the same page file (render's own demo, on Linux, from the s
 pictures), the chrome is drawn by this script's model of system/browse/specs/Chrome.antt (doc's
 check.py font for the text), and the pointer (a 6 x 10 box with a 4 x 8 inside) on top.
 
-Steps: a styled corpus page over http (dump a), scrolled (dumps b, c) on a long page; ...
+Steps (dumps in build/gweb-NAME.ppm, PNG copies in the scratch directory below): a styled corpus
+page over http (a); a long page scrolled by j and Space/k (b, c); links: Tab focus (d), Tab/Enter,
+the back button (e), f forward with its scroll position, the pointer on a link (f), a click on it
+(g), the address field opened by a click and typed into (h), Enter (i); the styled page over https
+with the padlock (secure); a form: a click on a checkbox (checked), a click on a text field and
+typing (typing), Enter submitting (the server's POST body checked; joined); a scripted page as its
+script built it (script0), a click on a box with a listener (script1), a click on a button whose
+listener prevents the submit (script2). Then build/desktop.elf on a disk with the faces: F5 opens a
+graphical window, a page is loaded (desk-a) and a link clicked (desk-b); the window's contents are
+compared the same way (but the desk's pointer and resize grip). `--desktop-only` runs that part.
 
 The serial log is build/gweb.log. Exit status 0 on a pass.
 """
