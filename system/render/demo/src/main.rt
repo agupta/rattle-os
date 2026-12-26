@@ -1,11 +1,12 @@
 #![targets("x86_64-linux")]
 
-//! `render_demo PAGE.html OUT.ppm [WIDTH] [--vh H] [--scroll Y] [--fonts DIR] [--css FILE…] [--img FILE…]`
+//! `render_demo PAGE.html OUT.ppm [WIDTH] [--vh H] [--scroll Y] [--focus NODE] [--fonts DIR] [--css FILE…] [--img FILE…]`
 //!
 //! Renders an HTML page with `render` (dom, css cascade, boxes layout and painting) and writes it
 //! as a binary PPM (P6) as tall as the page (at most 8192 px). WIDTH defaults to 800 px; the
 //! viewport height the page is laid out for (`vh` units) to 600 px (`--vh`, wave 52). With
-//! `--scroll Y` the output is the viewport only, WIDTH × H, painted scrolled down Y px.
+//! `--scroll Y` the output is the viewport only, WIDTH × H, painted scrolled down Y px. With
+//! `--focus NODE` (wave 56), render draws its focus ring around node NODE (`paint_page_f`).
 //!
 //! - `--fonts DIR`: the DejaVu faces in DIR (`DejaVuSans.ttf`, `-Bold`, `-Oblique`,
 //!   `DejaVuSerif.ttf`, `DejaVuSansMono.ttf`, `-Bold`); without it, the console font.
@@ -400,7 +401,7 @@ fn dump_items(page: &render::Rendered)
 }
 
 /// Lays out and paints the page; prints what `PageInfo` says.
-fn show<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], pics: &[Picture], vw: u32, vh: u32, scroll: Option<u32>, out: &[u8], dump: bool) -> u8
+fn show<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], pics: &[Picture], vw: u32, vh: u32, scroll: Option<u32>, focus: Option<usize>, out: &[u8], dump: bool) -> u8
     always io { ⊤ }
 {
     let sz = render::sizes_of(pics);
@@ -418,7 +419,7 @@ fn show<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], pics: &[Picture], vw: 
             return 1;
         }
     };
-    render::paint_page(&page, fonts, pics, sy, &mut screen);
+    render::paint_page_f(&page, fonts, pics, sy, focus, &mut screen);
     say(OUTPUT, b"title: ");
     say(OUTPUT, dom.title().as_slice());
     say(OUTPUT, b"\nheight: ");
@@ -447,36 +448,25 @@ fn show<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], pics: &[Picture], vw: 
     // for gweb's rig (the focus ring and caret are drawn around them).
     match scroll {
         Some(_) => {
+            // Wave 56: a control that shows no word (an unchecked checkbox, an empty field) is
+            // listed by its frame (the inline-block's frag, kind 7), which a click hits.
             let idx = page.walk.idx.as_slice();
+            let mut seen: Vec<usize> = Vec::new();
             for f in page.layout.frags.as_slice() {
                 if (f.kind == 2 || f.kind == 3) && f.src < idx.len() {
-                    let c = match dom.ancestor(idx[f.src], b"input") {
-                        Some(c) => Some(c),
-                        None => match dom.ancestor(idx[f.src], b"select") {
-                            Some(c) => Some(c),
-                            None => match dom.ancestor(idx[f.src], b"textarea") {
-                                Some(c) => Some(c),
-                                None => dom.ancestor(idx[f.src], b"button"),
-                            },
-                        },
-                    };
-                    if let Some(n) = c {
-                        say(OUTPUT, b"control ");
-                        say_num(OUTPUT, f.x as u64);
-                        say(OUTPUT, b",");
-                        say_num(OUTPUT, f.y as u64);
-                        say(OUTPUT, b" ");
-                        say_num(OUTPUT, f.w as u64);
-                        say(OUTPUT, b"x");
-                        say_num(OUTPUT, f.h as u64);
-                        say(OUTPUT, b" ");
-                        say_num(OUTPUT, n as u64);
-                        say(OUTPUT, b" ");
-                        match dom.get_attribute(n, b"name") {
-                            Some(v) => say(OUTPUT, v.as_slice()),
-                            None => {}
+                    if let Some(n) = ctl_of(dom, idx[f.src]) {
+                        say_ctl(dom, f, n);
+                        seen.push(n);
+                    }
+                }
+            }
+            for f in page.layout.frags.as_slice() {
+                if f.kind == 7 && f.src < idx.len() {
+                    if let Some(n) = ctl_of(dom, idx[f.src]) {
+                        if !seen.contains(&n) {
+                            say_ctl(dom, f, n);
+                            seen.push(n);
                         }
-                        say(OUTPUT, b"\n");
                     }
                 }
             }
@@ -498,6 +488,41 @@ fn show<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], pics: &[Picture], vw: 
         }
     };
     if to_ppm(file, &screen) { 0 } else { 1 }
+}
+
+/// The form control (input, select, textarea, button) node `m` is in, if any.
+fn ctl_of(dom: &Dom, m: usize) -> Option<usize> {
+    match dom.ancestor(m, b"input") {
+        Some(c) => Some(c),
+        None => match dom.ancestor(m, b"select") {
+            Some(c) => Some(c),
+            None => match dom.ancestor(m, b"textarea") {
+                Some(c) => Some(c),
+                None => dom.ancestor(m, b"button"),
+            },
+        },
+    }
+}
+
+fn say_ctl(dom: &Dom, f: &boxes::Frag, n: usize)
+    always io { ⊤ }
+{
+    say(OUTPUT, b"control ");
+    say_num(OUTPUT, f.x as u64);
+    say(OUTPUT, b",");
+    say_num(OUTPUT, f.y as u64);
+    say(OUTPUT, b" ");
+    say_num(OUTPUT, f.w as u64);
+    say(OUTPUT, b"x");
+    say_num(OUTPUT, f.h as u64);
+    say(OUTPUT, b" ");
+    say_num(OUTPUT, n as u64);
+    say(OUTPUT, b" ");
+    match dom.get_attribute(n, b"name") {
+        Some(v) => say(OUTPUT, v.as_slice()),
+        None => {}
+    }
+    say(OUTPUT, b"\n");
 }
 
 fn main() -> u8
@@ -523,6 +548,7 @@ fn main() -> u8
     let mut vw: u32 = 800;
     let mut vh: u32 = 600;
     let mut scroll: Option<u32> = None;
+    let mut focus: Option<usize> = None;
     let mut font_dir: Vec<u8> = Vec::new();
     let mut css_files: Vec<Vec<u8>> = Vec::new();
     let mut img_files: Vec<Vec<u8>> = Vec::new();
@@ -542,6 +568,8 @@ fn main() -> u8
             mode = 4;
         } else if render::same(a, b"--scroll") {
             mode = 5;
+        } else if render::same(a, b"--focus") {
+            mode = 6;
         } else if render::same(a, b"--dump") {
             dump = true;
         } else if render::same(a, b"--img") {
@@ -559,6 +587,9 @@ fn main() -> u8
             if n >= 16 && n <= 4096 {
                 vh = n as u32;
             }
+            mode = 0;
+        } else if mode == 6 {
+            focus = Some(number(a) as usize);
             mode = 0;
         } else if mode == 5 {
             let n = number(a);
@@ -640,8 +671,8 @@ fn main() -> u8
     if font_dir.len() > 0 {
         let mut fonts = FontSet::new();
         load_faces(&mut fonts, font_dir.as_slice());
-        show(&fonts, &dom, sheets.as_slice(), pics.as_slice(), vw, vh, scroll, out, dump)
+        show(&fonts, &dom, sheets.as_slice(), pics.as_slice(), vw, vh, scroll, focus, out, dump)
     } else {
-        show(&Console::new(), &dom, sheets.as_slice(), pics.as_slice(), vw, vh, scroll, out, dump)
+        show(&Console::new(), &dom, sheets.as_slice(), pics.as_slice(), vw, vh, scroll, focus, out, dump)
     }
 }

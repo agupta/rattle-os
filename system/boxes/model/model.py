@@ -114,6 +114,16 @@ class Ext:
         self.line_break = False
         self.float = 0
         self.clear = 0
+        self.vbase = 0
+        self.position = 0
+        self.off_top = Len(0, 0)
+        self.off_right = Len(0, 0)
+        self.off_bottom = Len(0, 0)
+        self.off_left = Len(0, 0)
+        self.off_neg = 0
+        self.z_index = 0
+        self.colspan = 0
+        self.bspace = 0
 
 
 def key_of(bold, e):
@@ -305,6 +315,8 @@ def va_up(t, v, h):
         return t.asc
     if v == 5:
         return sub(h, t.desc)
+    if v == 6:
+        return min(t.e.vbase, h)
     return h
 
 
@@ -351,7 +363,7 @@ def marker_piece(i, st, s):
 def frag(**kw):
     d = dict(kind=0, depth=0, src=0, x=0, y=0, w=0, h=0, cx=0, cy=0, cw=0, mx0=0, mx1=0, want=0, brk=False,
              key=0, px=0, base=0, color=0, img=0, off=0, len=0, num=0, deco=0, ls=0, ib=0, bg=0, bc=0, bt=0,
-             br=0, bb=0, bl=0, ov=0, slot=0, fl=0, layer=0, bfc=0, nf=0)
+             br=0, bb=0, bl=0, ov=0, slot=0, fl=0, layer=0, bfc=0, nf=0, fix=False)
     d.update(kw)
     return Rec(**d)
 
@@ -976,39 +988,50 @@ def img_h(cw, s, iw, ih):
     return sat(px_of(s.width, cw) * ih // iw)
 
 
-def layout(items, vw, root):
-    rt = ts_of(root, Ext())
-    st = Rec(out=[], boxes=[], frames=[], txs=[], kinds=[], tx=rt, skip=0, line=[], lw=0, sp=0, text=[], ws=0, ibs=[],
-             flog=[],
-             cur=Rec(cnt=0, depth=0, cx=0, cw=vw, cy=0, hset=False, ch=0, y=0, pm=0, style=rt, ab=False, fc=0,
-                     fa=False, bfc=0, layer=0, cl=0, nl=0, nr=0))
-    for i, it in enumerate(items):
-        tag = it[0]
-        if tag in ('open', 'openx'):
-            if st.skip > 0:
-                st.skip = st.skip + 1 if st.skip < TOP else st.skip
-            else:
-                open_el(i, st, it[1], it[2] if tag == 'openx' else Ext(), items[i + 1:])
-        elif tag == 'close':
-            if st.skip > 0:
-                st.skip -= 1
-            else:
-                close_el(i, st)
-        elif tag == 'text':
-            if st.skip == 0:
-                text_run(i, st, it[1])
-        elif tag == 'img':
-            if st.skip == 0:
-                cw = st.cur.cw
-                image_run(i, st, img_w(cw, it[1], it[2], it[3]), img_h(cw, it[1], it[2], it[3]), it[4])
+def init(vw, rt):
+    return Rec(out=[], boxes=[], frames=[], txs=[], kinds=[], tx=rt, skip=0, line=[], lw=0, sp=0, text=[], ws=0, ibs=[],
+               flog=[],
+               cur=Rec(cnt=0, depth=0, cx=0, cw=vw, cy=0, hset=False, ch=0, y=0, pm=0, style=rt, ab=False, fc=0,
+                       fa=False, bfc=0, layer=0, cl=0, nl=0, nr=0))
+
+
+def step(st, i, it, rest):
+    tag = it[0]
+    if tag in ('open', 'openx'):
+        if st.skip > 0:
+            st.skip = st.skip + 1 if st.skip < TOP else st.skip
         else:
-            if st.skip == 0:
-                image_run(i, st, it[1], it[2], it[3])
+            open_el(i, st, it[1], it[2] if tag == 'openx' else Ext(), rest)
+    elif tag == 'close':
+        if st.skip > 0:
+            st.skip -= 1
+        else:
+            close_el(i, st)
+    elif tag == 'text':
+        if st.skip == 0:
+            text_run(i, st, it[1])
+    elif tag == 'img':
+        if st.skip == 0:
+            cw = st.cur.cw
+            image_run(i, st, img_w(cw, it[1], it[2], it[3]), img_h(cw, it[1], it[2], it[3]), it[4])
+    else:
+        if st.skip == 0:
+            image_run(i, st, it[1], it[2], it[3])
+
+
+def finish(st):
     for _ in range(len(st.kinds)):
         close_el(0, st)
     bound(st)
     return Rec(frags=st.out, boxes=st.boxes, text=st.text,
                height=max(sat(st.cur.y + st.cur.pm), sat(fbot(0, st.flog))), ibs=st.ibs, floats=st.flog)
+
+
+def layout(items, vw, root):
+    st = init(vw, ts_of(root, Ext()))
+    for i, it in enumerate(items):
+        step(st, i, it, items[i + 1:])
+    return finish(st)
 
 
 # ---------------------------------------------------------------- Paint
@@ -1115,14 +1138,15 @@ def clips(l, sy):
             if f.slot < len(bcl):
                 bcl[f.slot] = cur
             if f.ov != 0:
-                stk.append((f.depth, pad_clip(f, cur, sy)))
+                stk.append((f.depth, pad_clip(f, cur, 0 if f.fix else sy)))
     return fcl, bcl
 
 
-def display_list(l, fonts, npics, sy, sw, sh):
+def display_list(l, fonts, npics, sy0, sw, sh):
     ops, masks = [], []
-    fcl, bcl = clips(l, sy)
+    fcl, bcl = clips(l, sy0)
     cl = FULL
+    S = [sy0]
 
     def push(kind, bx, by, w, h, color, m):
         nx = max(bx, min(cl[0], BIG))
@@ -1137,6 +1161,7 @@ def display_list(l, fonts, npics, sy, sw, sh):
                            oy=max(ny, BIAS) - by, fw=w, fh=h))
 
     def glyph_ops(gs, x, base_y, color, ls):
+        sy = S[0]
         c = (color % 16777216) | 0xFF000000
         gs = list(gs)
         while gs:
@@ -1150,6 +1175,7 @@ def display_list(l, fonts, npics, sy, sw, sh):
             masks.append(g)
 
     def box(b):
+        sy = S[0]
         x, y = BIAS + b.x, BIAS + b.y - sy
         if b.bg >> 24 != 0:
             push(0, x, y, b.w, b.h, b.bg, 0)
@@ -1164,7 +1190,21 @@ def display_list(l, fonts, npics, sy, sw, sh):
     def cap(v):
         return min(v, 2**32 - 1)
 
-    top = max([0] + [b.layer for b in l.boxes if b is not None])
+    def note(ents, f):
+        i = f.ib
+        while i != 0 and i <= len(l.ibs):
+            if i in ents:
+                en = ents[i]
+                en.x0 = min(en.x0, f.x)
+                en.x1 = max(en.x1, f.x + f.w)
+                en.left = en.left or (f.kind == 5 and f.ib == i)
+                en.right = en.right or (f.kind == 6 and f.ib == i)
+            else:
+                ents[i] = Rec(x0=f.x, x1=f.x + f.w, left=f.kind == 5 and f.ib == i, right=f.kind == 6 and f.ib == i)
+            nx = l.ibs[i - 1].parent
+            i = nx if nx < i else 0
+
+    top = max([0] + [b.layer for b in l.boxes if b is not None] + [f.layer for f in l.frags])
     for ly in range(top + 1):
         for bi, b in enumerate(l.boxes):
             cl = bcl[bi]
@@ -1172,47 +1212,32 @@ def display_list(l, fonts, npics, sy, sw, sh):
                 b = Rec(x=0, y=0, w=0, h=0, bg=0, bt=0, br=0, bb=0, bl=0, bc=0, layer=0)
             if b.layer != ly:
                 continue
-            x, y = BIAS + b.x, BIAS + b.y - sy
-            if b.bg >> 24 != 0:
-                push(0, x, y, b.w, b.h, b.bg, 0)
-            if b.bc >> 24 != 0:
-                push(0, x, y, b.w, b.bt, b.bc, 0)
-                bb = min(b.bb, b.h)
-                push(0, x, y + b.h - bb, b.w, bb, b.bc, 0)
-                push(0, x, y, b.bl, b.h, b.bc, 0)
-                br = min(b.br, b.w)
-                push(0, x + b.w - br, y, br, b.h, b.bc, 0)
-        ents = {}
+            S[0] = 0 if getattr(b, 'fix', False) else sy0
+            box(b)
         for gi, f in enumerate(l.frags):
-            cl = fcl[gi]
-            if f.kind >= 2:
-                i = f.ib
-                while i != 0 and i <= len(l.ibs):
-                    if i in ents:
-                        en = ents[i]
-                        en.x0 = min(en.x0, f.x)
-                        en.x1 = max(en.x1, f.x + f.w)
-                        en.left = en.left or (f.kind == 5 and f.ib == i)
-                        en.right = en.right or (f.kind == 6 and f.ib == i)
-                    else:
-                        ents[i] = Rec(x0=f.x, x1=f.x + f.w, left=f.kind == 5 and f.ib == i, right=f.kind == 6 and f.ib == i)
-                    nx = l.ibs[i - 1].parent
-                    i = nx if nx < i else 0
-                continue
             if f.kind == 1 and f.layer == ly:
+                cl = fcl[gi]
+                ents = {}
+                pj = gi
+                while pj > 0 and l.frags[pj - 1].depth > f.depth:
+                    pj -= 1
+                    p = l.frags[pj]
+                    if p.kind >= 2 and p.ib != 0 and p.depth == f.depth + 1:
+                        note(ents, p)
+                S[0] = 0 if f.fix else sy0
                 for i in sorted(ents):
                     bx, en = l.ibs[i - 1], ents[i]
                     base = f.y + f.base
                     up = bx.asc + bx.pt + bx.bt
-                    top = base - up if base > up else 0
+                    tp = base - up if base > up else 0
                     bot = base + bx.desc + bx.pb + bx.bb
-                    box(Rec(x=cap(en.x0), y=cap(top), w=cap(max(en.x1 - en.x0, 0)), h=cap(max(bot - top, 0)), bg=bx.bg,
+                    box(Rec(x=cap(en.x0), y=cap(tp), w=cap(max(en.x1 - en.x0, 0)), h=cap(max(bot - tp, 0)), bg=bx.bg,
                             bt=bx.bt, br=bx.br if en.right else 0, bb=bx.bb, bl=bx.bl if en.left else 0, bc=bx.bc))
-            ents = {}
         for fi, f in enumerate(l.frags):
             if f.layer != ly:
                 continue
             cl = fcl[fi]
+            sy = S[0] = 0 if f.fix else sy0
             x, y = f.x, f.y
             visible = f.color >> 24 != 0
             if f.kind == 2:
@@ -1240,9 +1265,9 @@ def display_list(l, fonts, npics, sy, sw, sh):
             elif f.kind == 4 and visible:
                 if f.num == 0:
                     side = min(f.base // 3 + 1, f.w)
-                    top = y + f.base - f.base // 3
-                    top = top - side // 2 if top > side // 2 else 0
-                    push(0, BIAS + x + (f.w - side) // 2, BIAS + top - sy, side, side, f.color, 0)
+                    tp = y + f.base - f.base // 3
+                    tp = tp - side // 2 if tp > side // 2 else 0
+                    push(0, BIAS + x + (f.w - side) // 2, BIAS + tp - sy, side, side, f.color, 0)
                 else:
                     glyph_ops(fonts(f.key, f.px, mtext_paint(f.num)), x, y + f.base, f.color, 0)
     return ops, masks
@@ -1455,7 +1480,91 @@ def random_float(g, items, depth):
     items.append(('close',))
 
 
-def random_contents(g, items, depth):
+def random_ib(g, items, depth):
+    s = random_style(g, 1)
+    s.display = 2
+    if g.pick(2) == 0:
+        s.width = auto()
+    e = random_ext(g, 1)
+    items.append(('openx', s, e))
+    items.append(('text', words(g)))
+    if depth < 2 and g.pick(3) == 0:
+        random_ib(g, items, depth + 1)
+        items.append(('text', words(g)))
+    if g.pick(4) == 0:
+        random_image(g, items)
+    items.append(('close',))
+
+
+def random_table(g, items, depth):
+    t = random_style(g, 1)
+    t.display = 5
+    if g.pick(2) == 0:
+        t.width = auto()
+    te = Ext()
+    te.bspace = g.pick(5)
+    items.append(('openx', t, te))
+    if g.pick(3) == 0:
+        items.append(('open', Style(10)))
+        items.append(('text', words(g)))
+        items.append(('close',))
+    rows = g.pick(3) + 1
+    cols = g.pick(3) + 1
+    for _ in range(rows):
+        el = g.pick(4) != 0
+        if el:
+            items.append(('open', Style(8)))
+        for _ in range(cols):
+            c = random_style(g, 1)
+            c.display = 9
+            c.margin_left = px(0)
+            c.margin_right = px(0)
+            if g.pick(2) == 0:
+                c.width = auto()
+            ce = Ext()
+            ce.valign = g.pick(4)
+            if g.pick(5) == 0:
+                ce.colspan = 2
+            items.append(('openx', c, ce))
+            items.append(('text', words(g)))
+            if depth < 2 and g.pick(4) == 0:
+                random_ib(g, items, depth + 1)
+            items.append(('close',))
+        if el:
+            items.append(('close',))
+    items.append(('close',))
+
+
+def random_off(g):
+    k = g.pick(4)
+    if k == 1:
+        return px(g.pick(120))
+    if k == 2:
+        return pct(g.pick(50))
+    return auto()
+
+
+def random_pos(g, items, depth):
+    s = random_style(g, 1)
+    if g.pick(2) == 0:
+        s.width = auto()
+    e = random_ext(g, 1)
+    e.position = 1 + g.pick(3)
+    e.off_top = random_off(g)
+    e.off_right = random_off(g)
+    e.off_bottom = random_off(g)
+    e.off_left = random_off(g)
+    a = g.pick(16)
+    e.off_neg = a & g.pick(16)
+    e.z_index = g.pick(5) - 2
+    items.append(('openx', s, e))
+    items.append(('text', words(g)))
+    if depth < 2 and g.pick(3) == 0:
+        random_contents(g, items, depth + 1, True)
+    items.append(('close',))
+
+
+def random_contents(g, items, depth, w56=False):
     if depth < 3 and g.pick(3) == 0:
         random_float(g, items, depth)
     if depth < 3 and g.pick(4) == 0:
@@ -1464,7 +1573,7 @@ def random_contents(g, items, depth):
         if g.pick(4) == 0:
             e.clear = 1 + g.pick(3)
         items.append(('openx', s, e))
-        random_contents(g, items, depth + 1)
+        random_contents(g, items, depth + 1, w56)
         items.append(('close',))
     if g.pick(5) == 0:
         s = random_style(g, 1)
@@ -1509,26 +1618,41 @@ def random_contents(g, items, depth):
         d = 4 if g.pick(3) == 0 else 1
         s = random_style(g, d)
         items.append(('openx', s, random_ext(g, d)))
-        random_contents(g, items, depth + 1)
+        random_contents(g, items, depth + 1, w56)
         items.append(('close',))
         items.append(('text', words(g)))
+    if w56:
+        if g.pick(2) == 0:
+            random_ib(g, items, depth)
+            items.append(('text', words(g)))
+        if depth < 2 and g.pick(4) == 0:
+            random_table(g, items, depth)
+        if depth < 2 and g.pick(4) == 0:
+            random_pos(g, items, depth)
+            items.append(('text', words(g)))
 
 
 def random_page(seed):
+    w56 = seed >= 1000000
     g = Gen(seed)
     items = []
     body = Style(1)
     body.padding_left = 8
     body.padding_right = 8
     body.background = 0xFFF4F1EA
-    items.append(('open', body))
+    if w56 and g.pick(3) == 0:
+        e = Ext()
+        e.position = 1
+        items.append(('openx', body, e))
+    else:
+        items.append(('open', body))
     n = g.pick(6) + 3
     k = 0
     while k < n and k < 10:
         d = 4 if g.pick(4) == 0 else 1
         s = random_style(g, d)
         items.append(('openx', s, random_ext(g, d)))
-        random_contents(g, items, 0)
+        random_contents(g, items, 0, w56)
         items.append(('close',))
         k += 1
     items.append(('close',))
@@ -1546,5 +1670,859 @@ def picture():
 
 
 def render_seed(seed, width=800, height=1000):
-    l = layout(random_page(seed), width, Style(1))
-    return ppm(paint(l, console_glyphs, [picture()], 0, 0xFFFFFF, width, height)), l
+    sy = seed % 3 * 150 if seed >= 1000000 else 0
+    l = layout_full(random_page(seed), width, height, Style(1))
+    return ppm(paint(l, console_glyphs, [picture()], sy, 0xFFFFFF, width, height)), l
+
+
+# ---------------------------------------------------------------- Wave 56: layout_full (src/compose.rt)
+PH = 4026531840
+FUEL = 24
+NOANC = -1
+MAXCELLS = 4096
+MAXCOLS = 256
+C40 = 1099511627776
+
+
+def s32(v):
+    return min(max(v, 0), TOP)
+
+
+def add32(a, b):
+    return s32(a + b)
+
+
+def addi(a, d):
+    d = max(-TOP, min(TOP, d))
+    return s32(a + d)
+
+
+def lyadd(a, b):
+    return min(255, a + b)
+
+
+def zlayer(z):
+    return 128 + max(-127, min(127, z))
+
+
+def scopy(s, **kw):
+    t = Style(s.display)
+    t.__dict__.update(s.__dict__)
+    t.__dict__.update(kw)
+    return t
+
+
+def ecopy(e, **kw):
+    f = Ext()
+    f.__dict__.update(e.__dict__)
+    f.__dict__.update(kw)
+    return f
+
+
+def new_st(s, e):
+    return s.display == 2 or 5 <= s.display or e.position != 0
+
+
+def plain(items):
+    for it in items:
+        if it[0] == 'open' and new_st(it[1], Ext()):
+            return False
+        if it[0] == 'openx' and new_st(it[1], it[2]):
+            return False
+    return True
+
+
+def off_of(l, neg, bit, base):
+    if is_auto(l):
+        return None
+    v = px_of(l, base)
+    return -v if neg & bit else v
+
+
+def close_of(items, i, end):
+    end = min(end, len(items))
+    if i >= end:
+        return end
+    d = 0
+    for k in range(i + 1, end):
+        t = items[k][0]
+        if t in ('open', 'openx'):
+            if d < k:
+                d += 1
+        elif t == 'close':
+            if d == 0:
+                return k
+            d -= 1
+    return end
+
+
+def opened(it):
+    if it[0] == 'open':
+        return it[1], Ext()
+    if it[0] == 'openx':
+        return it[1], it[2]
+    return None
+
+
+def kind_of(s, e):
+    if s.display == 3:
+        return 0
+    if e.position == 2:
+        return 2
+    if e.position == 3:
+        return 3
+    if s.display == 5:
+        return 4
+    if s.display == 6:
+        return 5
+    if s.display == 11:
+        return 6
+    if 7 <= s.display <= 10:
+        return 7
+    if s.display == 2 and e.float == 0:
+        return 1
+    return 0
+
+
+def empty():
+    return Rec(frags=[], boxes=[], text=[], height=0, ibs=[], floats=[])
+
+
+def last_base(l, h):
+    b = None
+    for f in l.frags:
+        if f.kind == 1 and f.layer == 0:
+            b = add32(f.y, f.base)
+    return h if b is None else b
+
+
+def right_of(l):
+    m = 0
+    for f in l.frags:
+        if f.kind != 1:
+            m = max(m, add32(f.x, f.w))
+    return m
+
+
+def blank_box():
+    return Rec(x=0, y=0, w=0, h=0, bg=0, bt=0, br=0, bb=0, bl=0, bc=0, layer=0, fix=False)
+
+
+def box_of(b):
+    return blank_box() if b is None else b
+
+
+def mv(f, dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix):
+    g = f.copy(x=add32(f.x, dx), cx=add32(f.cx, dx), mx0=add32(f.mx0, dx), mx1=add32(f.mx1, dx),
+               y=add32(f.y, dy), cy=add32(f.cy, dy), depth=f.depth + dd, layer=lyadd(ly, f.layer),
+               fix=f.fix or fix)
+    if f.kind == 0:
+        g.slot = f.slot + slot0
+    if f.ib != 0:
+        g.ib = add32(f.ib, ib0)
+    if f.kind == 2:
+        g.off = f.off + off0
+    if f.bfc == 0:
+        g.bfc = bfc0
+    return g
+
+
+def add_sub(out, sub_, dx, dy, dd, ly, bfc0, fix):
+    slot0 = len(out.boxes)
+    ib0 = s32(len(out.ibs))
+    off0 = len(out.text)
+    for b in sub_.boxes:
+        b = box_of(b)
+        out.boxes.append(b.copy(x=add32(b.x, dx), y=add32(b.y, dy), layer=lyadd(ly, b.layer),
+                                fix=getattr(b, 'fix', False) or fix))
+    for ib in sub_.ibs:
+        out.ibs.append(ib.copy(parent=add32(ib.parent, ib0) if ib.parent != 0 else 0))
+    out.text.extend(sub_.text)
+    for g in sub_.floats:
+        out.floats.append(g.copy(x=add32(g.x, dx), y=add32(g.y, dy), cx=add32(g.cx, dx), top0=add32(g.top0, dy),
+                                 bfc=bfc0 if g.bfc == 0 else g.bfc))
+    for f in sub_.frags:
+        out.frags.append(mv(f, dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix))
+
+
+def sub_of(subs, f):
+    for k, sb in enumerate(subs):
+        if sb.block:
+            if f.kind == 0 and f.src == sb.src:
+                return k
+        elif f.kind == 3 and f.img == sb.id:
+            return k
+    return len(subs)
+
+
+def splice(base, subs):
+    out = Rec(frags=[], boxes=[box_of(b) for b in base.boxes], text=base.text, height=base.height, ibs=base.ibs,
+              floats=base.floats)
+    for f in base.frags:
+        g = f.copy()
+        k = sub_of(subs, f)
+        if k < len(subs):
+            sb = subs[k]
+            add_sub(out, sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), f.depth + 1, f.layer, s32(sb.src + 1), f.fix)
+            if not sb.block:
+                g.kind = 7
+        elif f.kind == 3 and f.img >= PH:
+            g.kind = 7
+        out.frags.append(g)
+    return out
+
+
+def shift_frag(l, k, dx, dy, zl):
+    g = l.frags[k]
+    g = g.copy(x=addi(g.x, dx), cx=addi(g.cx, dx), mx0=addi(g.mx0, dx), mx1=addi(g.mx1, dx), y=addi(g.y, dy),
+               cy=addi(g.cy, dy), layer=lyadd(zl, g.layer) if g.layer < 128 else lyadd(g.layer, 1))
+    l.frags[k] = g
+    if g.kind == 0 and g.slot < len(l.boxes):
+        b = l.boxes[g.slot]
+        l.boxes[g.slot] = b.copy(x=addi(b.x, dx), y=addi(b.y, dy), layer=g.layer)
+
+
+def shift_tree(l, q, dx, dy, zl):
+    if q >= len(l.frags):
+        return
+    d = l.frags[q].depth
+    lo = q
+    while lo > 0 and l.frags[lo - 1].depth > d:
+        lo -= 1
+    for k in range(lo, q + 1):
+        shift_frag(l, k, dx, dy, zl)
+
+
+def box_frag(l, src):
+    for k, f in enumerate(l.frags):
+        if f.src == src and f.kind in (0, 7):
+            return k
+    return None
+
+
+def place_rel(l, r, e):
+    dx = off_of(e.off_left, e.off_neg, 8, r.cw)
+    if dx is None:
+        v = off_of(e.off_right, e.off_neg, 2, r.cw)
+        dx = 0 if v is None else -v
+    dy = off_of(e.off_top, e.off_neg, 1, 0)
+    if dy is None:
+        v = off_of(e.off_bottom, e.off_neg, 4, 0)
+        dy = 0 if v is None else -v
+    zl = zlayer(e.z_index)
+    q = box_frag(l, r.lo)
+    if q is not None:
+        shift_tree(l, q, dx, dy, zl)
+    else:
+        for k in range(len(l.frags)):
+            f = l.frags[k]
+            if r.lo <= f.src <= r.hi and f.kind != 1:
+                shift_frag(l, k, dx, dy, zl)
+
+
+def cb_of(l, anc, ahi):
+    for f in l.frags:
+        if f.src == anc and f.kind == 0:
+            return Rec(x=add32(f.x, f.bl), y=add32(f.y, f.bt), w=s32(sub(f.w, f.bl + f.br)), h=s32(sub(f.h, f.bt + f.bb)))
+    x0, y0, x1, y1, any_ = TOP, TOP, 0, 0, False
+    for f in l.frags:
+        if (anc <= f.src <= ahi and f.kind >= 2 and f.kind != 7) or (f.src == anc and f.kind == 7):
+            any_ = True
+            x0, y0 = min(x0, f.x), min(y0, f.y)
+            x1, y1 = max(x1, add32(f.x, f.w)), max(y1, add32(f.y, f.h))
+    if any_:
+        return Rec(x=x0, y=y0, w=sub(x1, x0), h=sub(y1, y0))
+    return None
+
+
+def static_of(l, ph, blk):
+    found, px_, py, pd = False, 0, 0, 0
+    for f in l.frags:
+        if not found:
+            if f.kind in (3, 7) and f.img == ph:
+                found, px_, py, pd = True, f.x, f.y, f.depth
+        elif f.kind == 1 and f.depth < pd:
+            if blk:
+                return f.x, add32(f.y, f.h)
+            return px_, f.y
+    return (px_, py) if found else None
+
+
+def root_block(s, u):
+    t = scopy(s, display=1)
+    if u is not None:
+        t.width = Len(1, s32(u))
+        t.border_box = False
+        t.min_width = auto()
+        t.max_width = auto()
+    t.margin_left = nauto(s.margin_left)
+    t.margin_right = nauto(s.margin_right)
+    return t
+
+
+def root_ext(e):
+    return ecopy(e, float=0, clear=0, position=0, line_break=False)
+
+
+def layout_full(items, vw, vh, root):
+    if plain(items):
+        return layout(items, vw, root)
+    return drive(items, 0, len(items), vw, vh, root, root, Ext(), False, True, 0, FUEL)
+
+
+def flow_only(items, lo, hi, w, root, ovs, ove, ov):
+    end = min(hi, len(items))
+    st = init(w, ts_of(root, Ext()))
+    for i in range(lo, end):
+        if i == lo and ov:
+            step(st, i, ('openx', ovs, ove), items[i + 1:end])
+        else:
+            step(st, i, items[i], items[i + 1:end])
+    return finish(st)
+
+
+def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
+    if fuel == 0:
+        return flow_only(items, lo, hi, w, root, ovs, ove, ov)
+    if mode == 1:
+        return table(items, lo, hi, w, vh, root, fuel)
+    end = min(hi, len(items))
+    st = init(w, ts_of(root, Ext()))
+    subs, abss, rels, anc = [], [], [], []
+    nph = 0
+    nxt = lo
+    for i in range(lo, end):
+        if i < nxt:
+            continue
+        if i == lo and ov:
+            step(st, i, ('openx', ovs, ove), items[i + 1:end])
+            anc.append((i, True))
+            continue
+        o = opened(items[i])
+        if o is None:
+            if items[i][0] == 'close' and st.skip == 0 and anc:
+                anc.pop()
+            step(st, i, items[i], items[i + 1:end])
+            continue
+        s, e = o
+        k = kind_of(s, e) if st.skip == 0 else 0
+        if k == 0:
+            if st.skip == 0 and s.display != 3:
+                p = e.position in (1, 4)
+                if p:
+                    rels.append(Rec(lo=i, hi=close_of(items, i, end), cw=st.cur.cw))
+                anc.append((i, p))
+            step(st, i, items[i], items[i + 1:end])
+        elif k == 7:
+            step(st, i, ('openx', scopy(s, display=1), e), items[i + 1:end])
+            anc.append((i, False))
+        else:
+            j = close_of(items, i, end)
+            nxt = j + 1 if j < end else end
+            if k in (1, 4, 5) and e.position in (1, 4):
+                rels.append(Rec(lo=i, hi=j, cw=st.cur.cw))
+            if k in (1, 5):
+                cw = st.cur.cw
+                if k == 1:
+                    t = ts_of(s, e)
+                    u = fl_u(cw, t, items[i + 1:end])
+                    mw = sat(mlv(s, cw) + (u + hpad(s)) + mrv(s, cw))
+                    lay = drive(items, i, nxt, s32(mw), vh, st.tx.s, root_block(s, u), root_ext(e), True, False, 0,
+                                fuel - 1)
+                    h = lay.height
+                    base = h if e.overflow not in (0, 4) else last_base(lay, h)
+                    mw, mh, dx, dy = s32(mw), h, 0, 0
+                else:
+                    lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
+                    tw = right_of(lay)
+                    ml = s32(mlv(s, cw))
+                    mt = s32(mtv(s, cw))
+                    mw = add32(add32(ml, tw), s32(mrv(s, cw)))
+                    mh = add32(add32(mt, lay.height), s32(mbv(s, cw)))
+                    base = add32(mt, last_base(lay, lay.height))
+                    dx, dy = ml, mt
+                ident = add32(PH, nph)
+                nph = add32(nph, 1)
+                ws = scopy(s, display=0, padding_top=0, padding_right=0, padding_bottom=0, padding_left=0,
+                           border_top=0, border_right=0, border_bottom=0, border_left=0, background=0,
+                           border_color=0, white_space=st.tx.s.white_space)
+                we = root_ext(e)
+                we.overflow = 0
+                if not (1 <= e.valign <= 5):
+                    we.valign = 6
+                we.vbase = base
+                step(st, i, ('openx', ws, we), [])
+                step(st, i, ('image', mw, mh, ident), [])
+                step(st, j, ('close',), [])
+                subs.append(Rec(lay=lay, id=ident, src=i, block=False, dx=dx, dy=dy))
+            elif k == 4:
+                cw = st.cur.cw
+                lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
+                tw = right_of(lay)
+                ps = scopy(s, display=1, width=Len(1, s32(tw)), height=Len(1, s32(lay.height)), min_width=auto(),
+                           max_width=auto(), min_height=auto(), max_height=auto(), border_box=False, padding_top=0,
+                           padding_right=0, padding_bottom=0, padding_left=0, border_top=0, border_right=0,
+                           border_bottom=0, border_left=0, background=0, border_color=0, list_style=0)
+                pe = ecopy(e, overflow=0, position=0)
+                step(st, i, ('openx', ps, pe), [])
+                step(st, j, ('close',), [])
+                subs.append(Rec(lay=lay, id=0, src=i, block=True, dx=0, dy=0))
+            elif k in (2, 3):
+                blk = s.display in (1, 4, 5)
+                a = NOANC
+                for p in anc:
+                    if p[1]:
+                        a = p[0]
+                if not st.line:
+                    x = st.cur.cx if blk else add32(st.cur.cx, st.lw)
+                    sx, sy, ph = x, l_top(st), 0
+                else:
+                    ident = add32(PH, nph)
+                    nph = add32(nph, 1)
+                    step(st, i, ('image', 0, 0, ident), [])
+                    sx, sy, ph = 0, 0, ident
+                abss.append(Rec(lo=i, hi=nxt, anc=a, sx=sx, sy=sy, ph=ph, blk=blk, fixed=k == 3 and top,
+                                root=st.tx.s))
+    base = finish(st)
+    lay = splice(base, subs)
+    for r in rels:
+        o = opened(items[r.lo]) if r.lo < len(items) else None
+        if o is not None:
+            place_rel(lay, r, o[1])
+    h0 = lay.height
+    for a in abss:
+        place_abs(lay, items, a, w, vh, top, fuel)
+    if not top:
+        lay.height = h0
+    return lay
+
+
+def place_abs(l, items, a, vw, vh, top, fuel):
+    if a.lo >= len(items) or fuel == 0:
+        return
+    s, e = opened(items[a.lo])
+    area = Rec(x=0, y=0, w=vw, h=vh if top and vh > l.height else l.height)
+    if a.fixed:
+        cb = Rec(x=0, y=0, w=vw, h=vh)
+    elif a.anc == NOANC:
+        cb = area
+    else:
+        cb = cb_of(l, a.anc, close_of(items, a.anc, len(items)))
+        if cb is None:
+            cb = area
+    if a.ph != 0:
+        p = static_of(l, a.ph, a.blk)
+        sx, sy = p if p is not None else (cb.x, cb.y)
+    else:
+        sx, sy = a.sx, a.sy
+    cw = cb.w
+    left = off_of(e.off_left, e.off_neg, 8, cb.w)
+    right = off_of(e.off_right, e.off_neg, 2, cb.w)
+    topo = off_of(e.off_top, e.off_neg, 1, cb.h)
+    bot = off_of(e.off_bottom, e.off_neg, 4, cb.h)
+    pad = hpad(s)
+    ml0, mr0 = mlv(s, cw), mrv(s, cw)
+    if not is_auto(s.width):
+        u = used_w(s, cw)
+    elif left is not None and right is not None:
+        u = max(cw - (left + right + ml0 + mr0 + pad), 0)
+    else:
+        used = (left or 0) + (right or 0)
+        avail = max(cw - used, 0)
+        hi2 = min(a.hi, len(items))
+        lo2 = min(a.lo + 1, hi2)
+        u = fl_u(sat(avail), ts_of(s, e), items[lo2:hi2])
+    bw = sat(u + pad)
+    both = is_auto(s.margin_left) and is_auto(s.margin_right) and not is_auto(s.width)
+    ml, mr = ml0, mr0
+    if left is not None and right is not None and both:
+        room = cw - left - right - bw
+        m = room // 2 if room > 0 else 0
+        ml, mr = m, m
+    if left is not None:
+        x = addi(cb.x, left + ml)
+    elif right is not None:
+        x = addi(cb.x, cw - right - mr - bw)
+    else:
+        x = add32(sx, s32(ml))
+    mt, mb = mtv(s, cw), mbv(s, cw)
+    bs = root_block(s, u)
+    bs.margin_left = Len(1, 0)
+    bs.margin_right = Len(1, 0)
+    if bs.height.kind == 2:
+        bs.height = Len(1, s32(sat(px_of(bs.height, cb.h))))
+    if topo is not None and bot is not None and is_auto(s.height):
+        r = cb.h - (topo + bot + mt + mb + vpad(s))
+        bs.height = Len(1, s32(r if r > 0 else 0))
+    sub_ = drive(items, a.lo, a.hi, s32(bw), vh, a.root, bs, root_ext(e), True, False, 0, fuel - 1)
+    hh = sub_.height
+    if topo is not None:
+        oy = addi(cb.y, topo)
+    elif bot is not None:
+        oy = addi(cb.y, cb.h - bot - hh)
+    else:
+        oy = sy
+    add_sub(l, sub_, x, oy, 1, zlayer(e.z_index), s32(a.lo + 1), a.fixed)
+    if not a.fixed:
+        l.height = max(l.height, add32(oy, hh))
+
+
+# ---- tables
+def ws_text(t):
+    return all(is_ws(b) for b in t)
+
+
+def stray_end(items, k, end, cells_only):
+    end = min(end, len(items))
+    nxt = k
+    for m in range(k, end):
+        if m < nxt:
+            continue
+        o = opened(items[m])
+        if o is not None:
+            s = o[0]
+            part = s.display == 9 if cells_only else 7 <= s.display <= 11
+            if part and m > k:
+                return m
+            c = close_of(items, m, end)
+            nxt = c + 1 if c < end else end
+        elif items[m][0] == 'close':
+            return m
+    return end
+
+
+def span_of(e):
+    if e.colspan <= 1:
+        return 1
+    return min(e.colspan, MAXCOLS)
+
+
+def t_row(items, k, c, ts, te, r, cells):
+    c = min(c, len(items))
+    if k >= c:
+        return
+    nxt = k + 1
+    col = 0
+    for m in range(k + 1, c):
+        if m < nxt or len(cells) >= MAXCELLS:
+            continue
+        o = opened(items[m])
+        if o is not None:
+            s, e = o
+            cl = close_of(items, m, c)
+            after = cl + 1 if cl < c else c
+            if s.display in (3, 11):
+                nxt = after
+            elif s.display == 9:
+                sp = span_of(e)
+                cells.append(Rec(lo=m, hi=after, el=True, row=r, col=col, span=sp, s=s, e=e))
+                col = col + sp if col < MAXCOLS else col
+                nxt = after
+            else:
+                n = stray_end(items, m, c, True)
+                cells.append(Rec(lo=m, hi=n, el=False, row=r, col=col, span=1, s=ts, e=te))
+                col = col + 1 if col < MAXCOLS else col
+                nxt = n
+        else:
+            tag = items[m][0]
+            if tag == 'close':
+                pass
+            elif tag == 'text' and ws_text(items[m][1]):
+                pass
+            else:
+                n = stray_end(items, m, c, True)
+                cells.append(Rec(lo=m, hi=n, el=False, row=r, col=col, span=1, s=ts, e=te))
+                col = col + 1 if col < MAXCOLS else col
+                nxt = n
+
+
+def t_scan(items, lo, tend, ts, te, rows, cells, caps):
+    tend = min(tend, len(items))
+    if lo >= tend:
+        return
+    nxt = lo + 1
+    anon = False
+    col = 0
+    for k in range(lo + 1, tend):
+        if k < nxt or len(cells) >= MAXCELLS or len(rows) >= MAXCELLS:
+            continue
+        o = opened(items[k])
+        if o is not None:
+            s, e = o
+            c = close_of(items, k, tend)
+            after = c + 1 if c < tend else tend
+            if s.display in (3, 11):
+                nxt = after
+            elif s.display == 10:
+                caps.append((k, after))
+                nxt = after
+                anon = False
+            elif s.display == 7:
+                anon = False
+            elif s.display == 8:
+                rows.append(Rec(src=k, el=True, s=s, e=e))
+                t_row(items, k, c, ts, te, len(rows) - 1, cells)
+                nxt = after
+                anon = False
+            elif s.display == 9:
+                if not anon:
+                    rows.append(Rec(src=lo, el=False, s=ts, e=te))
+                    anon = True
+                    col = 0
+                sp = span_of(e)
+                cells.append(Rec(lo=k, hi=after, el=True, row=len(rows) - 1, col=col, span=sp, s=s, e=e))
+                col = col + sp if col < MAXCOLS else col
+                nxt = after
+            else:
+                n = stray_end(items, k, tend, False)
+                rows.append(Rec(src=lo, el=False, s=ts, e=te))
+                cells.append(Rec(lo=k, hi=n, el=False, row=len(rows) - 1, col=0, span=1, s=ts, e=te))
+                anon = False
+                nxt = n
+        else:
+            tag = items[k][0]
+            stray = tag != 'close' and not (tag == 'text' and ws_text(items[k][1]))
+            if stray:
+                n = stray_end(items, k, tend, False)
+                rows.append(Rec(src=lo, el=False, s=ts, e=te))
+                cells.append(Rec(lo=k, hi=n, el=False, row=len(rows) - 1, col=0, span=1, s=ts, e=te))
+                anon = False
+                nxt = n
+
+
+def bframe(src, depth, x, y, w, h, s, e, el, slot):
+    vis = el and not e.hidden
+    return frag(kind=0, depth=depth, src=src, x=x, y=y, w=w, h=h, cx=add32(x, add32(s.border_left, s.padding_left)),
+                cy=add32(y, add32(s.border_top, s.padding_top)), cw=s32(sub(w, hpad(s))), mx0=x, mx1=add32(x, w),
+                want=w, bg=s.background if vis else 0, bc=s.border_color if vis else 0,
+                bt=s.border_top if el else 0, br=s.border_right if el else 0, bb=s.border_bottom if el else 0,
+                bl=s.border_left if el else 0, ov=e.overflow if el else 0, slot=slot)
+
+
+def bpaint(f):
+    return Rec(x=f.x, y=f.y, w=f.w, h=f.h, bg=f.bg, bt=f.bt, br=f.br, bb=f.bb, bl=f.bl, bc=f.bc, layer=f.layer,
+               fix=f.fix)
+
+
+def vshift(l, a, b, d):
+    if d == 0:
+        return
+    for k in range(a, min(b, len(l.frags))):
+        g = l.frags[k].copy()
+        g.y = add32(g.y, d)
+        g.cy = add32(g.cy, d)
+        l.frags[k] = g
+        if g.kind == 0 and g.slot < len(l.boxes):
+            l.boxes[g.slot] = l.boxes[g.slot].copy(y=add32(l.boxes[g.slot].y, d))
+
+
+def cell_root(s):
+    t = root_block(s, None)
+    t.width = auto()
+    t.min_width = auto()
+    t.max_width = auto()
+    t.margin_top = Len(1, 0)
+    t.margin_bottom = Len(1, 0)
+    t.margin_left = Len(1, 0)
+    t.margin_right = Len(1, 0)
+    return t
+
+
+def muldiv(a, b, c):
+    if c == 0:
+        return 0
+    return min(a * b // c, C40)
+
+
+def cut40(v):
+    return min(v, C40)
+
+
+def distribute(cmin, cmax, inner):
+    n = min(len(cmin), len(cmax))
+    out = []
+    if n == 0:
+        return out
+    inner = cut40(inner)
+    smin = smax = 0
+    for c in range(n):
+        smin = cut40(smin + cut40(cmin[c]))
+        smax = cut40(smax + cut40(max(cmin[c], cmax[c])))
+    tot = 0
+    for c in range(n):
+        lo = cut40(cmin[c])
+        hi = cut40(max(cmin[c], cmax[c]))
+        if inner >= smax:
+            extra = inner - smax
+            v = cut40(hi + muldiv(extra, hi, smax)) if smax > 0 else cut40(hi + extra // n)
+        elif inner > smin and smax > smin:
+            v = cut40(lo + muldiv(inner - smin, sub(hi, lo), smax - smin))
+        else:
+            v = lo
+        tot = cut40(tot + v)
+        out.append(v)
+    if tot < inner and inner >= smin:
+        out[n - 1] = cut40(out[n - 1] + (inner - tot))
+    return out
+
+
+def table(items, lo, hi, cw, vh, root, fuel):
+    end = min(hi, len(items))
+    if lo >= end or fuel == 0:
+        return empty()
+    o = opened(items[lo])
+    if o is None:
+        return empty()
+    ts, te = o
+    tend = close_of(items, lo, end)
+    rows, cells, caps = [], [], []
+    t_scan(items, lo, tend, ts, te, rows, cells, caps)
+    ncol = 0
+    for c in cells:
+        ncol = max(ncol, c.col + c.span if c.col < MAXCOLS and c.span <= MAXCOLS else MAXCOLS)
+    ncol = min(ncol, MAXCOLS)
+    sp = te.bspace
+    tt = ts_of(ts, te)
+    mins, maxs = [], []
+    for c in cells:
+        l = drive(items, c.lo, c.hi, 0, vh, ts, cell_root(c.s), root_ext(c.e), c.el, False, 0, fuel - 1)
+        pad = hpad(c.s) if c.el else 0
+        m1 = 0
+        for f in l.frags:
+            root_frag = c.el and f.kind == 0 and f.src == c.lo
+            if f.kind != 1 and not root_frag:
+                m1 = max(m1, f.x + f.w)
+        rpad = c.s.padding_right + c.s.border_right if c.el else 0
+        mn = max(cut40(m1 + rpad), pad)
+        if c.el:
+            mx = cut40(fit_w(ts_of(c.s, c.e), cw, items[c.lo + 1:c.hi]) + pad) if c.lo < c.hi <= len(items) else pad
+        elif c.lo < c.hi <= len(items):
+            mx = fit_w(tt, cw, items[c.lo:c.hi])
+        else:
+            mx = 0
+        if c.el and c.s.width.kind == 1:
+            wv = cut40(used_w(c.s, cw) + pad)
+            mn = max(mn, wv)
+            mx = wv
+        mins.append(mn)
+        maxs.append(max(mx, mn))
+    cmin = [0] * ncol
+    cmax = [0] * ncol
+    for k, c in enumerate(cells):
+        if c.span == 1 and c.col < ncol:
+            cmin[c.col] = max(cmin[c.col], mins[k])
+            cmax[c.col] = max(cmax[c.col], maxs[k])
+    for k, c in enumerate(cells):
+        if c.span > 1:
+            a = c.col
+            b = c.col + c.span if c.col < MAXCOLS and c.span <= MAXCOLS and c.col + c.span < ncol else ncol
+            if a < b:
+                hmin = hmax = 0
+                for j in range(a, b):
+                    hmin = cut40(hmin + cmin[j])
+                    hmax = cut40(hmax + cmax[j])
+                gaps = cut40((b - a - 1) * sp)
+                hmin = cut40(hmin + gaps)
+                hmax = cut40(hmax + gaps)
+                n = b - a
+                if mins[k] > hmin:
+                    d = mins[k] - hmin
+                    for j in range(a, b):
+                        cmin[j] = cut40(cmin[j] + d // n + (d % n if j + 1 == b else 0))
+                if maxs[k] > hmax:
+                    d = maxs[k] - hmax
+                    for j in range(a, b):
+                        cmax[j] = cut40(cmax[j] + d // n + (d % n if j + 1 == b else 0))
+    smin = smax = 0
+    for j in range(ncol):
+        cmax[j] = max(cmax[j], cmin[j])
+        smin = cut40(smin + cmin[j])
+        smax = cut40(smax + cmax[j])
+    nsp = cut40((ncol + 1) * sp) if ncol > 0 else 0
+    minsum = cut40(smin + nsp)
+    maxsum = cut40(smax + nsp)
+    tpad = hpad(ts)
+    used = cut40(mlv(ts, cw) + mrv(ts, cw) + tpad)
+    avail = sub(cw, used)
+    if not is_auto(ts.width):
+        wc = max(used_w(ts, cw), minsum)
+    else:
+        wc = max(min(maxsum, avail), minsum)
+    inner = sub(wc, nsp)
+    colw = distribute(cmin, cmax, inner)
+    colx = []
+    x = sp
+    for j in range(ncol):
+        colx.append(x)
+        x = cut40(x + (colw[j] if j < len(colw) else 0) + sp)
+    bw = s32(wc + tpad)
+    out = empty()
+    y = 0
+    for (c0, c1) in caps:
+        o = opened(items[c0])
+        if o is not None:
+            s, e = o
+            l = drive(items, c0, c1, bw, vh, ts, root_block(s, None), root_ext(e), True, False, 0, fuel - 1)
+            add_sub(out, l, 0, y, 0, 0, s32(lo + 1), False)
+            y = add32(y, l.height)
+    y0 = y
+    tslot = len(out.boxes)
+    out.boxes.append(blank_box())
+    bl = add32(ts.border_left, ts.padding_left)
+    bt = add32(ts.border_top, ts.padding_top)
+    sp32 = s32(sp)
+    ry = add32(add32(y0, bt), sp32 if rows else 0)
+    for r, row in enumerate(rows):
+        rslot = len(out.boxes)
+        out.boxes.append(blank_box())
+        rh = 0
+        done = []
+        for c in cells:
+            if c.row == r and c.col < ncol:
+                b = c.col + c.span if c.span <= MAXCOLS and c.col + c.span < ncol else ncol
+                wk = 0
+                for j in range(c.col, b):
+                    wk = cut40(wk + colw[j])
+                if b > c.col:
+                    wk = cut40(wk + (b - c.col - 1) * sp)
+                cx = colx[c.col] if c.col < len(colx) else 0
+                l = drive(items, c.lo, c.hi, s32(wk), vh, ts, cell_root(c.s), root_ext(c.e), c.el, False, 0, fuel - 1)
+                fa = len(out.frags)
+                add_sub(out, l, add32(bl, s32(cx)), ry, 2, 0, s32(lo + 1), False)
+                fb = len(out.frags)
+                done.append((fa, fb, l.height, c.e.valign, c.el, c.lo))
+                rh = max(rh, l.height)
+        if row.el and row.s.height.kind == 1 and rh < row.s.height.v:
+            rh = row.s.height.v
+        for (fa, fb, h, va, el, clo) in done:
+            ch = min(h, rh)
+            off = (rh - ch) // 2 if va == 2 else rh - ch if va == 3 else 0
+            q = fb
+            if el:
+                for k in range(fa, fb):
+                    if out.frags[k].kind == 0 and out.frags[k].src == clo and q == fb:
+                        q = k
+            if q < fb:
+                vshift(out, fa, q, off)
+                vshift(out, q + 1, fb, off)
+                g = out.frags[q].copy(h=rh)
+                out.frags[q] = g
+                if g.slot < len(out.boxes):
+                    out.boxes[g.slot] = out.boxes[g.slot].copy(h=rh)
+            else:
+                vshift(out, fa, fb, off)
+        rw = s32(wc - 2 * sp if wc > 2 * sp else 0)
+        rf = bframe(row.src, 1, add32(bl, sp32), ry, rw, rh, row.s, row.e, row.el, rslot)
+        out.boxes[rslot] = bpaint(rf)
+        out.frags.append(rf)
+        ry = add32(add32(ry, rh), sp32)
+    top_c = add32(y0, bt)
+    content = ry - top_c if ry > top_c else 0
+    bh = add32(add32(bt, content), add32(ts.padding_bottom, ts.border_bottom))
+    if ts.height.kind == 1:
+        bh = max(bh, add32(ts.height.v, s32(vpad(ts))))
+    tf = bframe(lo, 0, 0, y0, bw, bh, ts, te, True, tslot)
+    out.boxes[tslot] = bpaint(tf)
+    out.frags.append(tf)
+    out.height = add32(y0, bh)
+    return out

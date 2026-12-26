@@ -114,17 +114,20 @@ fn canvas_bg(dom: &Dom, w: &Walk) -> u32 {
     if body != 0 { body } else { 0xffffffff }
 }
 
-/// Lays the page out (`items`, then boxes' `layout_with`). The painted words are the items'
-/// visible text (`covered`, from boxes' clause), and the items are the walk of `specs.items_w`.
+/// Lays the page out (`items`, then boxes' `layout_full`, wave 56: inline-blocks, tables and
+/// positioned boxes; for a page without them, `specs.plain`, that is `layout_with`). The items
+/// are the walk of `specs.items_w` (`walk`, `tagged`); on a plain page the layout is boxes'
+/// specified one (`laid`) and the painted words are the items' visible text (`covered`, `shown`,
+/// from boxes' clause).
 pub fn lay_out<F: Fonts>(fonts: &F, dom: &Dom, sheets: &[Sheet], sizes: &[(u32, u32)], vw: u32, vh: u32) -> Rendered
     ensures walk { result.walk ≡ specs.items_w sheets.now dom.now.nodes dom.now.shape sizes.now vw vh }
-    ensures laid { result.layout ≡ specs.layout (F-Fonts.fm fonts.now) result.walk.items vw (specs.root_style vw vh) }
-    ensures covered { specs.words_text result.layout.text result.layout.frags ≡ specs.visible result.walk.items }
+    ensures laid { specs.plain result.walk.items ≡ true → result.layout ≡ specs.layout (F-Fonts.fm fonts.now) result.walk.items vw (specs.root_style vw vh) }
+    ensures covered { specs.plain result.walk.items ≡ true → specs.words_text result.layout.text result.layout.frags ≡ specs.visible result.walk.items }
     ensures tagged { specs.oks dom.now.nodes result.walk.items result.walk.idx ≡ true }
-    ensures shown { specs.words_text result.layout.text result.layout.frags ≡ specs.texts result.walk.items }
+    ensures shown { specs.plain result.walk.items ≡ true → specs.words_text result.layout.text result.layout.frags ≡ specs.texts result.walk.items }
 {
     let w = items(dom, sheets, sizes, vw, vh);
-    let l = boxes::layout_with(fonts, w.items.as_slice(), vw, &root_style(vw, vh));
+    let l = boxes::layout_full(fonts, w.items.as_slice(), vw, vh, &root_style(vw, vh));
     let bg = canvas_bg(dom, &w);
     Rendered { walk: w, layout: l, bg }
 }
@@ -134,6 +137,80 @@ pub fn paint_page<F: Fonts>(r: &Rendered, fonts: &F, pics: &[Picture], scroll_y:
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
 {
     boxes::paint(&r.layout, fonts, pics, scroll_y, r.bg, s);
+}
+
+/// Wave 56: paints the page as `paint_page` does, then, if `focus` is a node that shows a box
+/// (`node_rect`), a 2 px ring (0x5e81ac, nav's focus colour) just outside that box.
+pub fn paint_page_f<F: Fonts>(r: &Rendered, fonts: &F, pics: &[Picture], scroll_y: u32, focus: Option<usize>, s: &mut Surface)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+{
+    paint_page(r, fonts, pics, scroll_y, s);
+    let n = match focus {
+        Some(n) => n,
+        None => return,
+    };
+    let b = match node_rect(r, n, scroll_y) {
+        Some(b) => b,
+        None => return,
+    };
+    let vh = if s.height < 4294967295 { s.height as u32 } else { 4294967295 };
+    let y1 = b.1.saturating_add(b.3);
+    if y1 > scroll_y && b.1 < scroll_y.saturating_add(vh) {
+        let top = b.1.saturating_sub(scroll_y).saturating_sub(2) as usize;
+        let bot = y1.saturating_sub(scroll_y).saturating_add(2) as usize;
+        let left = b.0.saturating_sub(2) as usize;
+        let right = b.0.saturating_add(b.2).saturating_add(2) as usize;
+        let w = right.saturating_sub(left);
+        let h = bot.saturating_sub(top);
+        s.fill_rect(left, top, w, 2, 0x5e81ac);
+        s.fill_rect(left, bot.saturating_sub(2), w, 2, 0x5e81ac);
+        s.fill_rect(left, top, 2, h, 0x5e81ac);
+        s.fill_rect(right.saturating_sub(2), top, 2, h, 0x5e81ac);
+    }
+}
+
+/// Wave 56: the page rectangle (x, y, w, h) around the boxes, words and images node `n` makes
+/// (its element's box, an inline-block's or control's frame included), for a page scrolled
+/// `scroll_y` down (a fixed box is where it is seen); None if it shows nothing.
+pub fn node_rect(r: &Rendered, n: usize, scroll_y: u32) -> Option<(u32, u32, u32, u32)> {
+    let mut x0: u32 = 4294967295;
+    let mut y0: u32 = 4294967295;
+    let mut x1: u32 = 0;
+    let mut y1: u32 = 0;
+    let mut any = false;
+    for f in r.layout.frags.as_slice() {
+        if f.kind != 1 && f.src < r.walk.idx.len() && r.walk.idx[f.src] == n && f.w > 0 && f.h > 0 {
+            let y = if f.fix { f.y.saturating_add(scroll_y) } else { f.y };
+            any = true;
+            if f.x < x0 {
+                x0 = f.x;
+            }
+            if y < y0 {
+                y0 = y;
+            }
+            let r1 = f.x.saturating_add(f.w);
+            let b1 = y.saturating_add(f.h);
+            if r1 > x1 {
+                x1 = r1;
+            }
+            if b1 > y1 {
+                y1 = b1;
+            }
+        }
+    }
+    if any { Some((x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))) } else { None }
+}
+
+/// Wave 56: the node under the point (x, y) of the view of a page scrolled `scroll_y` down (page
+/// point (x, y + scroll_y)): fixed boxes are hit where they are seen (boxes' `hit_at`).
+pub fn node_at_s(r: &Rendered, x: u32, y: u32, scroll_y: u32) -> Option<usize>
+    ensures { result ≡ specs.node_of r.now.walk.idx (specs.hit_at x (min (y + scroll_y) 4294967295) scroll_y r.now.layout.frags) }
+{
+    let py = y.saturating_add(scroll_y);
+    match boxes::hit_at(&r.layout, x, py, scroll_y) {
+        None => None,
+        Some(i) => if i < r.walk.idx.len() { Some(r.walk.idx[i]) } else { None },
+    }
 }
 
 /// The node under page point (x, y): the node of the item of the deepest box there.
@@ -182,10 +259,10 @@ pub fn sizes_of(pics: &[Picture]) -> Vec<(u32, u32)>
 pub fn render_page<F: Fonts>(html: &[u8], sheets: &[Sheet], pics: &[Picture], fonts: &F, vw: u32, scroll_y: u32, s: &mut Surface) -> Shown
     ensures tree { result.dom ≡ specs.page_dom html.now }
     ensures walk { result.page.walk ≡ specs.items_w sheets.now result.dom.nodes result.dom.shape (specs.sizes pics.now) vw (min s.old.height 4294967295) }
-    ensures laid { result.page.layout ≡ specs.layout (F-Fonts.fm fonts.now) result.page.walk.items vw (specs.root_style vw (min s.old.height 4294967295)) }
-    ensures covered { specs.words_text result.page.layout.text result.page.layout.frags ≡ specs.visible result.page.walk.items }
+    ensures laid { specs.plain result.page.walk.items ≡ true → result.page.layout ≡ specs.layout (F-Fonts.fm fonts.now) result.page.walk.items vw (specs.root_style vw (min s.old.height 4294967295)) }
+    ensures covered { specs.plain result.page.walk.items ≡ true → specs.words_text result.page.layout.text result.page.layout.frags ≡ specs.visible result.page.walk.items }
     ensures tagged { specs.oks result.dom.nodes result.page.walk.items result.page.walk.idx ≡ true }
-    ensures shown { specs.words_text result.page.layout.text result.page.layout.frags ≡ specs.texts result.page.walk.items }
+    ensures shown { specs.plain result.page.walk.items ≡ true → specs.words_text result.page.layout.text result.page.layout.frags ≡ specs.texts result.page.walk.items }
     ensures info { (result.info.height ≡ result.page.layout.height) × (result.info.title ≡ specs.title_of result.dom) }
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
 {

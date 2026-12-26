@@ -22,6 +22,16 @@ node is under a point.
   (the walk: `items`, `idx`), `lay_out(fonts, &dom, sheets, sizes, vw, vh)`,
   `paint_page(&rendered, fonts, pics, scroll_y, &mut s)`, `links(&dom, &rendered)`, `ua_sheet()`,
   `root_style(vw, vh)`, `ext_of(&box_style)`.
+- Wave 56 (additions; nothing existing changed its signature):
+  - `paint_page_f(&rendered, fonts, pics, scroll_y, focus: Option<usize>, &mut s)`:
+    `paint_page`, then a 2 px focus ring (0x5e81ac) 2 px outside `node_rect` of node `focus`.
+  - `node_rect(&rendered, node, scroll_y) -> Option<(x, y, w, h)>`: the page rectangle around
+    every frag of node `node`'s items (boxes, words, images, control frames; not line boxes),
+    fixed frags at `+ scroll_y`. Unlike nav's `node_box` it includes an empty control's frame.
+  - `node_at_s(&rendered, x, y, scroll_y) -> Option<usize>`: the node under **viewport** point
+    (x, y) when the page is scrolled `scroll_y`: boxes' `hit_at` at page point `(x, y +
+    scroll_y)`, so fixed boxes are hit where they are seen. (`node_at` takes page points and
+    treats fixed boxes as unscrolled.)
 - Budgets: `MAX_NODES = 200000` nodes, `MAX_BYTES = 2^25` bytes of text (dom's budgets).
 
 ### What the item list holds (`specs/Items.antt`, `specs/Text.antt`)
@@ -37,13 +47,33 @@ display:none the element and its subtree add nothing. Otherwise:
 - `img`: one `Img(style, w, h, id)`: `id` is its position among all the page's `img` elements,
   intrinsic size from the caller's table, HTML `width`/`height` used where the CSS size is auto;
 - `br`: `OpenX(pre-line inline) Text("\n") Close`;
-- `input`, `select`, `textarea`: `OpenX(style) Text(t) Close` where t is what the control shows:
-  ☑/☐ for checkboxes, ◉/○ for radios, nothing for hidden, the value or "Submit"/"Reset" for
-  buttons, a bullet per character for passwords, else the value or the placeholder; a select's
-  chosen option (the first `selected`, else the first) and " ▾"; a textarea's text;
+- `input`, `select`, `textarea`: `OpenX(ctl_style, ctl_ext) Text(t) Close` where t is what the
+  control shows (`ctl_shown`): wave 56: ✓ in a checked checkbox, ● in a checked radio button,
+  nothing in an unchecked one; nothing for hidden; the value or "Submit"/"Reset" for buttons; a
+  bullet per character for passwords; else the value or the placeholder; a select's chosen
+  option (the first `selected`, else the first) and " ▾"; a textarea's text. Wave 56: every
+  control is an inline-block (`ctl_style`, the UA sheet's border and padding kept): text fields
+  (`is_field`: input types other than checkbox/radio/hidden/buttons/image, and textarea) are
+  `size × font size × 11/20` px wide (default 20; `cols × font size × 3/5` for a textarea,
+  default 20) unless css gives a width, `rows × line` high for a textarea (default 2), on one
+  line (`white-space: pre`) unless a textarea, clipped (`ctl_ext`: overflow 4 for inputs, whose
+  baseline stays their text's, 1 for textarea), the placeholder grey (0xff767676 → colour
+  4285887861) when the value is empty; checkboxes and radio buttons (`is_box`) are 11 × 11 px
+  boxes (padding 0, margins 3 3 0 4, the mark centred at 11 px); a `disabled` control's text is
+  grey (0xff9a9a9a). An empty control still makes a box (frag kind 7 in boxes), so it is hit;
+  `render_demo` lists it by that frame.
+- wave 56: a floated `img` (css `float` on the element): `OpenX(fl_wrap) Img(fl_img) Close`, a
+  floated block holding the image, the image's margins moved to the wrapper;
 - any other element: `OpenX(style, ext)`, its children, `Close`. `ext` carries what boxes takes
   beyond `Style`: font family, decoration lines, vertical-align, overflow, opacity, the top-left
-  border radius, and `hidden` for `visibility: hidden`.
+  border radius, and `hidden` for `visibility: hidden`. Wave 56: `display` codes for table parts
+  are remapped onto boxes' (`tdisp`: css 9 table → 5, 10 inline-table → 6, 11-13 row groups → 7,
+  14 row → 8, 15 cell → 9, 18 caption → 10, 16-17 columns → 11; css's `to_boxes` was not
+  changed); `ext_of` adds `position` (css 67), `top/right/bottom/left` (68-71, negative values
+  as `off_neg` bits), `z-index` (72), `border-spacing` 2 px for tables (css has no
+  `border-spacing`); `ext_el` adds `colspan` (attribute, at most 1000) for `td`/`th`; a cell's
+  `vertical-align: baseline` is sent as middle (`ext_c`: the UA's `td { vertical-align: middle }`
+  is what pages expect and css lacks it).
 
 Text nodes become `Text(bytes)` after the parent's `text-transform` (uppercase/lowercase on ASCII
 letters). Comments add nothing. List numbers: `li` count `li` siblings before them and `ol start`.
@@ -65,7 +95,10 @@ access. Main contracts:
   and linked sheets' texts in document order — after its `imports`); likewise `sheet_links`,
   `page_texts`, `page_imports`; `ua_sheet` `ensures whole { result ≡ specs.ua_s }`
   (proofs/Page.antt `page-ua_sheet-returns-clause-whole`, proofs/Sheets.antt).
-- `lay_out` (and `render_page`, which repeats them for `result.page`):
+- `lay_out` (and `render_page`, which repeats them for `result.page`); wave 56: the layout is
+  boxes' `layout_full`, so `laid`, `covered` and `shown` are restated with the premise
+  `specs.plain result.walk.items ≡ true` (the page uses no inline-block, table or positioned
+  box: see the table below); `walk` and `tagged` are unconditional as before:
   - `walk`: the walk is `items_w`; `laid`: the layout is boxes' `specs.layout` of those items;
   - `covered`: boxes' coverage clause, `words_text layout.text layout.frags ≡ visible items`;
   - **`tagged`** (index theorem): `specs.oks dom.nodes walk.items walk.idx ≡ true`, i.e. the
@@ -83,6 +116,24 @@ access. Main contracts:
 - `node_at` — `ensures result ≡ specs.node_of r.walk.idx (specs.hit x y r.layout.frags)`: the node
   is the index-table entry of boxes' `hit` item; with `tagged`/`oks-at` it is a node of that item's
   kind.
+- Wave 56: `node_at_s` — `ensures result ≡ specs.node_of r.walk.idx (specs.hit_at x (min (y +
+  scroll_y) (2^32 - 1)) scroll_y r.layout.frags)`; with boxes' `hit_at` `deepest` clause the item
+  is the topmost, deepest box at that point with fixed boxes moved by the scroll.
+- Wave 56: the index theorem `tagged` is extended to the new items: controls (`OpenX` of
+  `ctl_style`/`ctl_ext`, then `Text`), floated images (`OpenX` of `fl_wrap`, then `Img`), table
+  parts (`OpenX` with `ext_el`), all proved in `proofs/Shown.antt` (`v_kind-ok`, `v_box-ok`
+  rewritten for `bstyle_of`, `ext_el`, the float branch).
+
+Theorem wording, wave 53 → wave 56:
+
+| clause | wave 53 | wave 56 |
+|---|---|---|
+| `lay_out`/`render_page` `laid` | `result.layout ≡ specs.layout fm walk.items vw (root_style vw vh)` | `specs.plain result.walk.items ≡ true → result.layout ≡ …` (same) |
+| `covered` | `words_text … ≡ visible walk.items` | `specs.plain … ≡ true → …` (same) |
+| `shown` | `words_text … ≡ texts walk.items` | `specs.plain … ≡ true → …` (same) |
+| `walk`, `tagged` (`oks`) | as stated | unchanged wording; `items_w` now emits controls as styled inline-blocks, floated images in wrappers, table display codes, the new `Ext` fields |
+| `node_at` | `node_of idx (hit x y frags)` | unchanged |
+| `node_at_s` | did not exist | `node_of idx (hit_at x (min (y + scroll_y) (2^32-1)) scroll_y frags)` |
 - `render_page` — `tree`: `result.dom ≡ specs.page_dom html` (dom's `parse_s` with the budgets);
   `info`: `height ≡ layout.height`, `title ≡ title_of dom`; `size`: the surface keeps its size.
 - `sizes_of` ≡ `specs.sizes`; `root_style` ≡ `specs.root_style`; `ext_of`, `img_nodes`, `num_of`,
@@ -118,15 +169,42 @@ access. Main contracts:
   `control X,Y WxH NODE NAME` per word or image inside a form control; `tests/gweb.py` compares
   the browser's screens with this output.
 
+- Wave 56, only tested: everything about the layout of pages that are not `plain` (forms are
+  not plain any more: every control is an inline-block). Tests `controls_and_breaks` (✓ shown),
+  `wave56_tables` (cells of a row side by side inside the table, rows stacked, a colspan cell as
+  wide as its columns and the gap, the next block below), `wave56_controls` (an unchecked
+  checkbox's frame is 20 × 16 with its margins and hit by `node_at`; `size=10` gives 77 px),
+  `wave56_positioned` (absolute at its relative parent's corner, fixed hit by `node_at_s` under
+  scroll). Corpus pages written for this wave (not checked in; HTML and PNGs in the scratch
+  directory `corpus/`): a form, a data table with caption, colspan and valign, a card grid of
+  inline-blocks with inline-block tags and a two-line inline-block on a baseline, a fixed header
+  with a positioned badge, relative, absolute and z-indexed boxes, a dropdown menu under a
+  button covering the paragraphs below. Compared with headless Chrome (`file://` pages, contact
+  sheet `contact.png`): positions match up to fonts (Chrome's default sans is narrower than
+  DejaVu Sans); differences: captions are left-aligned here (centred in Chrome), Chrome draws
+  native control chrome (rounded buttons, select arrow box, textarea resize grip), a table's
+  `th` text is bold and centred in both.
+
+- Wave 56 mutation checks (each built with `tools/rbuild build //render:render`, then
+  reverted): R1 inputs get `overflow` 3 instead of 4 in `ctl_ext` (code only): fails in
+  `items-ctl_ext` (`≡ specs.ctl_ext`); R2 `lay_out` passes `vh, vw` to `layout_full`: fails in
+  `page-lay_out` (`laid`); R3 `node_at_s` does not add the scroll: fails in `page-node_at_s`.
+
 ## Not established
 
+- Wave 56: placement and coverage for pages with controls, tables, inline-blocks or positioned
+  boxes (only the `plain` case is proved, see above). Not done: `rowspan`,
+  `border-collapse`, `table-layout: fixed`, negative margins (still mapped to 0), `<col>`
+  widths, `border-spacing` from css (css lacks it; tables get 2 px), the `button` element's
+  content is laid out as ordinary inline content inside its UA border (not as a control).
 - Anything about pixels beyond boxes' theorems (placement, coverage); that the UA sheet matches a
   browser's; `@import` addresses are fetched by the caller (relative to the sheet) and only one
   level deep (imports of imported sheets are not followed).
 
 ## Demo
 
-`render_demo PAGE.html OUT.ppm [WIDTH] [--fonts DIR] [--css FILE…] [--img FILE…] [--dump]`
+`render_demo PAGE.html OUT.ppm [WIDTH] [--vh H] [--scroll Y] [--focus NODE] [--fonts DIR] [--css FILE…] [--img FILE…] [--dump]`
+(`--focus`, wave 56: the focus ring around node NODE, through `paint_page_f`)
 (`demo/src/main.rt`, a Linux binary: `tools/rbuild fetch //render/demo:render_demo DEST`). Without
 `--css`/`--img` it reads linked sheets, imports and `img` sources relative to the page (local
 files only). PNG, JPEG and GIF decode by magic; a missing picture is a grey square. Output is a
@@ -147,6 +225,20 @@ P6 PPM as tall as the page (at most 8192 px); it prints title, height, item coun
   has no spec; no accessor proved to give a node's preorder position (needed for the
   document-order theorem above).
 - html: short named-entity table (`&eacute;` and most Latin-1 names undecoded).
+
+## For browse/nav (wave 56; browse and nav were not changed)
+
+- Focus ring: call `render::paint_page_f(&g.page, fonts, pics, scroll, Some(node), view)` with
+  the focused control's or link's node instead of `paint_page` plus nav's own ring; the ring
+  then also surrounds empty controls (nav's `node_box` reads words only, so an unchecked
+  checkbox or an empty field gets no ring from nav today). For a link, nav's link areas remain
+  the better rectangle.
+- Clicks: `render::node_at_s(&g.page, x, y_in_view, scroll)` instead of `node_at(&g.page, x, y
+  + scroll)` so that a click on a `position: fixed` header hits it under scroll. Click targets
+  of controls moved: controls are boxes now (an unchecked checkbox is an 11 × 11 frame with no
+  word; a field is as wide as `size` says); `render_demo` lists the frame of a control that has
+  no word, and tests/gweb.py takes its click points from that output.
+- `links()` gives page coordinates; for a link inside a fixed box they are the unscrolled ones.
 
 ## What real pages need next (ranked)
 
