@@ -11,7 +11,7 @@ use float::F64;
 use crate::builtins::{arg, text, int, integer, new_array, bytes_of, keys};
 
 /// Built-in function k, `N_FIRST_LIB` ≤ k ≤ `N_LAST_LIB`.
-pub fn library<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
+pub fn library<H: Host>(st: &mut St<H>, p: &Program, k: usize, a: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
 {
     if k == N_REGEXP || k == N_REGEXP_LIT {
@@ -20,8 +20,8 @@ pub fn library<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
     if k == N_ACCESSOR {
         // The hidden `acc(get, set)` of a `get`/`set` property: an accessor.
         let mut ps = Vec::new();
-        ps.push(Entry { key: A_GET, val: arg(a, 0) });
-        ps.push(Entry { key: A_SET, val: arg(a, 1) });
+        ps.push(Entry { key: A_GET, val: arg(a, 0), writable: true, enumerable: true, configurable: true });
+        ps.push(Entry { key: A_SET, val: arg(a, 1), writable: true, enumerable: true, configurable: true });
         return match alloc(st, Cell::CInst(Value::VNative(N_ACCESSOR), ps)) {
             Some(c) => Done::DNormal(Value::VRef(c)),
             None => Done::DHalt(H_HEAP),
@@ -31,29 +31,25 @@ pub fn library<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
         return for_in_keys(st, arg(a, 0));
     }
     if k == N_OREST {
-        return object_rest(st, a, d);
+        return object_rest(st, p, a, d);
     }
     if k == N_DELETE {
         return delete_key(st, arg(a, 0), arg(a, 1), d);
     }
     if k == N_ASSIGN {
-        return assign(st, a, d);
+        return assign(st, p, a, d);
     }
     if k == N_ENTRIES || k == N_VALUES {
-        return entries(st, arg(a, 0), k == N_ENTRIES);
+        return entries(st, p, arg(a, 0), k == N_ENTRIES, d);
     }
     if k == N_GETOWNPROPERTYNAMES {
-        return keys(st, arg(a, 0));
+        return own_names(st, arg(a, 0));
     }
     if k == N_FREEZE {
-        // No property is ever made read-only: `freeze` gives its argument back.
-        return Done::DNormal(arg(a, 0));
+        return crate::props::integrity(st, arg(a, 0), 3);
     }
     if k == N_ISFROZEN {
-        return match arg(a, 0) {
-            Value::VRef(_) => Done::DNormal(Value::VBool(false)),
-            _ => Done::DNormal(Value::VBool(true)),
-        };
+        return Done::DNormal(Value::VBool(crate::props::test_level(st, arg(a, 0), 3)));
     }
     if k == N_ARRAY_FROM {
         return array_from(st, arg(a, 0), d);
@@ -148,24 +144,73 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     bytes_eq(a, b)
 }
 
-/// The own property keys of object c (as string values).
+/// The own enumerable string keys of object c (wave 49: enumerable only).
 fn own_keys<H: Host>(st: &St<H>, c: usize) -> Vec<usize> {
     let mut out = Vec::new();
     let n = count(st, c);
     let mut i = 0;
     while i < n {
-        let k = prop_at(st, c, i).key;
-        if !is_hidden(str_of(st, k)) {
-            out.push(k);
+        let e = prop_at(st, c, i);
+        if !is_hidden(str_of(st, e.key)) && e.enumerable {
+            out.push(e.key);
         }
         i += 1;
     }
     out
 }
 
-/// The keys `for (k in v)` runs over: those of `Object.keys`, then the keys of the objects on
-/// the prototype chain not seen yet but `constructor` (there is no enumerability: a class's
-/// methods count too); none for null and undefined.
+/// The own string keys of object c, enumerable or not (`for … in` skips a key an object
+/// nearer on the chain has, enumerable or not).
+fn own_all<H: Host>(st: &St<H>, c: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    let n = count(st, c);
+    let mut i = 0;
+    while i < n {
+        let e = prop_at(st, c, i);
+        if !is_hidden(str_of(st, e.key)) {
+            out.push(e.key);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether xs holds k.
+fn holds(xs: &[usize], k: usize) -> bool {
+    for &x in xs {
+        if x == k {
+            return true;
+        }
+    }
+    false
+}
+
+/// (Wave 49) `Object.getOwnPropertyNames(v)`: every own string key, enumerable or not (of an
+/// array or string also `length`); a TypeError for null and undefined.
+fn own_names<H: Host>(st: &mut St<H>, v: Value) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    match v {
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => {}
+    }
+    let ks = match crate::props::all_own_keys(st, v, true) {
+        Ok(ks) => ks,
+        Err(e) => return e,
+    };
+    let mut vals = Vec::new();
+    for &k in ks.as_slice() {
+        if !is_hidden(str_of(st, k)) {
+            vals.push(Value::VStr(k));
+        }
+    }
+    new_array(st, vals)
+}
+
+/// The keys `for (k in v)` runs over: those of `Object.keys`, then the enumerable keys of the
+/// objects on the prototype chain not seen yet (a key seen on a nearer object, enumerable or
+/// not, is skipped: EnumerateObjectProperties); none for null and undefined.
 fn for_in_keys<H: Host>(st: &mut St<H>, v: Value) -> Done
     ensures spent { specs.Spent st.old st.new }
 {
@@ -179,6 +224,7 @@ fn for_in_keys<H: Host>(st: &mut St<H>, v: Value) -> Done
         return keys(st, v);
     }
     let mut seen: Vec<usize> = own_keys(st, c);
+    let mut met: Vec<usize> = own_all(st, c);
     let mut at = proto(st, c);
     let mut fuel = st.cells.len();
     while fuel > 0 {
@@ -190,16 +236,19 @@ fn for_in_keys<H: Host>(st: &mut St<H>, v: Value) -> Done
         if p >= st.cells.len() || kind(st, p) != K_OBJ {
             break;
         }
-        for k in own_keys(st, p) {
-            // A prototype's `constructor` is not enumerable in JavaScript.
-            let mut dup = same(str_of(st, k), b"constructor");
-            for &s in seen.as_slice() {
+        let shown = own_keys(st, p);
+        for k in own_all(st, p) {
+            let mut dup = false;
+            for &s in met.as_slice() {
                 if same(str_of(st, s), str_of(st, k)) {
                     dup = true;
                 }
             }
             if !dup {
-                seen.push(k);
+                met.push(k);
+                if holds(shown.as_slice(), k) {
+                    seen.push(k);
+                }
             }
         }
         at = proto(st, p);
@@ -213,7 +262,7 @@ fn for_in_keys<H: Host>(st: &mut St<H>, v: Value) -> Done
 
 /// The rest of an object pattern: a new object with the own properties of `args[0]` but those
 /// named by the other arguments.
-fn object_rest<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
+fn object_rest<H: Host>(st: &mut St<H>, p: &Program, a: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
 {
     let mut names: Vec<Vec<u8>> = Vec::new();
@@ -239,7 +288,7 @@ fn object_rest<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
                             named = true;
                         }
                     }
-                    if !named {
+                    if !named && e.enumerable {
                         ps.push(e);
                     }
                     j += 1;
@@ -254,8 +303,24 @@ fn object_rest<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
         Some(o) => o,
         None => return Done::DHalt(H_HEAP),
     };
-    for e in ps {
-        if !set_prop(st, o, e.key, e.val) {
+    let src = arg(a, 0);
+    let mut k = 0;
+    while k < ps.len() {
+        let e = ps[k];
+        k += 1;
+        let mut v = e.val;
+        if crate::props::accessor_value(st, v) {
+            // (Wave 49) An accessor's getter gives the value copied.
+            let g = crate::props::accessor_part(st, v, 0);
+            v = match g {
+                Value::VUndef => Value::VUndef,
+                _ => match crate::eval::call_back(st, p, g, src, Vec::new(), d) {
+                    Done::DNormal(x) => x,
+                    other => return other,
+                },
+            };
+        }
+        if !set_prop(st, o, e.key, v) {
             return Done::DHalt(H_HEAP);
         }
     }
@@ -318,9 +383,16 @@ fn delete_key<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
     };
     let kd = kind(st, c);
     if kd == K_ARR {
+        // (Wave 49) A sealed array's elements, and `length`, cannot be deleted.
+        if bytes_eq(kt.as_slice(), b"length") {
+            return type_error(st, A_M_NO_DELETE);
+        }
         match index_of_key(kt.as_slice()) {
             Some(i) => {
                 if i < count(st, c) {
+                    if lock_level(st, c) >= 2 {
+                        return type_error(st, A_M_NO_DELETE);
+                    }
                     set_elem(st, c, i, Value::VUndef);
                 }
             }
@@ -328,8 +400,19 @@ fn delete_key<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
         }
         return Done::DNormal(Value::VBool(true));
     }
+    if kd == K_FUN && bytes_eq(kt.as_slice(), b"prototype") {
+        // A function's `prototype` is not configurable (made when first read).
+        return type_error(st, A_M_NO_DELETE);
+    }
     match prop_in(st, c, kt.as_slice()) {
-        Some(i) => remove_prop(st, c, i),
+        Some(i) => {
+            // (Wave 49) In strict mode code deleting a property that is not configurable is a
+            // TypeError.
+            if !prop_at(st, c, i).configurable {
+                return type_error(st, A_M_NO_DELETE);
+            }
+            remove_prop(st, c, i)
+        }
         None => {}
     }
     Done::DNormal(Value::VBool(true))
@@ -338,7 +421,7 @@ fn delete_key<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
 /// `Object.assign(target, ...sources)` (also an object literal with spreads): copies the own
 /// properties of each source object (the elements of an array, the characters of a string)
 /// onto the target; null and undefined sources are skipped.
-fn assign<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
+fn assign<H: Host>(st: &mut St<H>, p: &Program, a: &[Value], d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
 {
     let target = arg(a, 0);
@@ -358,7 +441,9 @@ fn assign<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
                     let mut j = 0;
                     while j < n {
                         let e = prop_at(st, c, j);
-                        pairs.push((Value::VStr(e.key), e.val));
+                        if e.enumerable {
+                            pairs.push((Value::VStr(e.key), e.val));
+                        }
                         j += 1;
                     }
                 } else if kd == K_ARR {
@@ -385,7 +470,22 @@ fn assign<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
             }
             _ => {}
         }
-        for (k, v) in pairs {
+        let mut q = 0;
+        while q < pairs.len() {
+            let (k, v0) = pairs[q];
+            q += 1;
+            let mut v = v0;
+            if crate::props::accessor_value(st, v) {
+                // (Wave 49) An accessor's getter gives the value copied.
+                let g = crate::props::accessor_part(st, v, 0);
+                v = match g {
+                    Value::VUndef => Value::VUndef,
+                    _ => match crate::eval::call_back(st, p, g, src, Vec::new(), d) {
+                        Done::DNormal(x) => x,
+                        other => return other,
+                    },
+                };
+            }
             let key = match k {
                 Value::VNum(_) => {
                     match text(st, k, d) {
@@ -410,7 +510,7 @@ fn assign<H: Host>(st: &mut St<H>, a: &[Value], d: usize) -> Done
 
 /// `Object.entries(v)` (`[key, value]` arrays) or `Object.values(v)`, in the order of
 /// `Object.keys`.
-fn entries<H: Host>(st: &mut St<H>, v: Value, pairs: bool) -> Done
+fn entries<H: Host>(st: &mut St<H>, p: &Program, v: Value, pairs: bool, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
 {
     let mut ks: Vec<Value> = Vec::new();
@@ -423,7 +523,7 @@ fn entries<H: Host>(st: &mut St<H>, v: Value, pairs: bool) -> Done
                 let mut j = 0;
                 while j < n {
                     let e = prop_at(st, c, j);
-                    if !is_hidden(str_of(st, e.key)) {
+                    if !is_hidden(str_of(st, e.key)) && e.enumerable {
                         ks.push(Value::VStr(e.key));
                         vs.push(e.val);
                     }
@@ -466,6 +566,23 @@ fn entries<H: Host>(st: &mut St<H>, v: Value, pairs: bool) -> Done
         Value::VUndef => return type_error(st, A_M_NULL_PROP),
         Value::VNull => return type_error(st, A_M_NULL_PROP),
         _ => {}
+    }
+    // (Wave 49) An accessor's getter gives the value.
+    let mut r = 0;
+    while r < vs.len() {
+        let x = vs[r];
+        if crate::props::accessor_value(st, x) {
+            let g = crate::props::accessor_part(st, x, 0);
+            let y = match g {
+                Value::VUndef => Value::VUndef,
+                _ => match crate::eval::call_back(st, p, g, v, Vec::new(), d) {
+                    Done::DNormal(y) => y,
+                    other => return other,
+                },
+            };
+            vs[r] = y;
+        }
+        r += 1;
     }
     if !pairs {
         return new_array(st, vs);

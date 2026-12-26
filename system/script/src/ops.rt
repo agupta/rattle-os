@@ -749,6 +749,14 @@ fn native_member(ns: usize, k: &[u8]) -> Value
         if bytes_eq(k, b"getPrototypeOf") { return Value::VNative(N_GETPROTO); }
         if bytes_eq(k, b"setPrototypeOf") { return Value::VNative(N_SETPROTO); }
         if bytes_eq(k, b"prototype") { return Value::VNative(N_OBJECT_PROTO); }
+        if bytes_eq(k, b"defineProperty") { return Value::VNative(N_DEFINEPROPERTY); }
+        if bytes_eq(k, b"defineProperties") { return Value::VNative(N_DEFINEPROPERTIES); }
+        if bytes_eq(k, b"getOwnPropertyDescriptor") { return Value::VNative(N_GETOWNPROPDESC); }
+        if bytes_eq(k, b"getOwnPropertyDescriptors") { return Value::VNative(N_GETOWNPROPDESCS); }
+        if bytes_eq(k, b"seal") { return Value::VNative(N_SEAL); }
+        if bytes_eq(k, b"preventExtensions") { return Value::VNative(N_PREVENTEXT); }
+        if bytes_eq(k, b"isSealed") { return Value::VNative(N_ISSEALED); }
+        if bytes_eq(k, b"isExtensible") { return Value::VNative(N_ISEXTENSIBLE); }
     } else if ns == N_ARRAY {
         if bytes_eq(k, b"isArray") { return Value::VNative(N_ISARRAY); }
         if bytes_eq(k, b"from") { return Value::VNative(N_ARRAY_FROM); }
@@ -1018,12 +1026,13 @@ fn make_proto<H: Host>(st: &mut St<H>, c: usize) -> Done
     ensures sem { (st.new, result) ≡ specs.make_proto st.old c }
 {
     let mut ps = Vec::new();
-    ps.push(Entry { key: A_CONSTRUCTOR, val: Value::VRef(c) });
+    ps.push(Entry { key: A_CONSTRUCTOR, val: Value::VRef(c), writable: true, enumerable: false, configurable: true });
     let o = match alloc(st, Cell::CObj(ps)) {
         Some(o) => o,
         None => return Done::DHalt(H_HEAP),
     };
-    if set_prop(st, c, A_PROTOTYPE, Value::VRef(o)) { Done::DNormal(Value::VRef(o)) } else { Done::DHalt(H_HEAP) }
+    let e = Entry { key: A_PROTOTYPE, val: Value::VRef(o), writable: true, enumerable: false, configurable: false };
+    if def_prop(st, c, e) { Done::DNormal(Value::VRef(o)) } else { Done::DHalt(H_HEAP) }
 }
 
 /// Property k of closure c: its own, else its `prototype` (made now), else a method of functions.
@@ -1158,15 +1167,23 @@ pub fn get_key<H: Host>(st: &mut St<H>, v: Value, key: Value, d: usize) -> Done
     }
 }
 
-/// Sets element i of array c, appending (and filling with undefined) past the end.
+/// Sets element i of array c, appending (and filling with undefined) past the end; (wave 49)
+/// refused on a frozen array, and past the end on one that is not extensible.
 fn put_index<H: Host>(st: &mut St<H>, c: usize, i: usize, val: Value) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.put_index st.old c i val }
 {
+    let lv = lock_level(st, c);
+    if lv >= 3 {
+        return type_error(st, A_M_READ_ONLY);
+    }
     let n = count(st, c);
     if i < n {
         set_elem(st, c, i, val);
         return Done::DNormal(val);
+    }
+    if lv >= 1 {
+        return type_error(st, A_M_NOT_EXT);
     }
     if i - n > st.limit.saturating_sub(st.used) {
         return Done::DHalt(H_HEAP);
@@ -1184,7 +1201,8 @@ fn put_index<H: Host>(st: &mut St<H>, c: usize, i: usize, val: Value) -> Done
     Done::DNormal(val)
 }
 
-/// Sets the length of array c.
+/// Sets the length of array c; (wave 49) a frozen array's cannot change, a sealed one's cannot
+/// fall.
 fn put_length<H: Host>(st: &mut St<H>, c: usize, len: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.put_length st.old c len }
@@ -1192,6 +1210,10 @@ fn put_length<H: Host>(st: &mut St<H>, c: usize, len: usize) -> Done
     let n = count(st, c);
     if len > n {
         return put_index(st, c, len - 1, Value::VUndef);
+    }
+    let lv = lock_level(st, c);
+    if len < n && lv >= 2 {
+        return type_error(st, if lv >= 3 { A_M_READ_ONLY } else { A_M_NO_DELETE });
     }
     let mut k = n - len;
     while k > 0 {
@@ -1271,7 +1293,61 @@ pub fn put_key<H: Host>(st: &mut St<H>, v: Value, key: Value, val: Value, d: usi
             }
         }
     };
+    let why = put_refusal(st, c, str_of(st, s));
+    if why != 0 {
+        return type_error(st, why);
+    }
     if set_prop(st, c, s, val) { Done::DNormal(val) } else { Done::DHalt(H_HEAP) }
+}
+
+/// (Wave 49) Whether the first property named k on the prototype chain from v (the prototype of
+/// cell c) is a data property that is not writable (`specs.chain_ro`, the walk of `chain_get`).
+fn chain_ro<H: Host>(st: &St<H>, c: usize, v: Value, k: &[u8]) -> bool
+    ensures { result ≡ specs.chain_ro (length st.now.cells + 1) st.now c v k.now }
+{
+    let mut cur = c;
+    let mut w = v;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match w {
+            Value::VRef(p) => {
+                if p < cur && kind(st, p) == K_OBJ {
+                    match prop_in(st, p, k) {
+                        Some(i) => return !prop_at(st, p, i).writable,
+                        None => {}
+                    }
+                    w = proto(st, p);
+                    cur = p;
+                    fuel -= 1;
+                } else {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// (Wave 49) Why writing property k of object c is refused (`specs.put_refusal`): 0 if it is
+/// not, else the message.
+pub fn put_refusal<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> usize
+    ensures { result ≡ specs.put_refusal st.now c k.now }
+{
+    match prop_in(st, c, k) {
+        Some(i) => {
+            if prop_at(st, c, i).writable { 0 } else { A_M_READ_ONLY }
+        }
+        None => {
+            if chain_ro(st, c, proto(st, c), k) {
+                A_M_READ_ONLY
+            } else if lock_level(st, c) == 0 {
+                0
+            } else {
+                A_M_NOT_EXT
+            }
+        }
+    }
 }
 
 /// `key in v`.

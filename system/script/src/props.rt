@@ -1,0 +1,713 @@
+//! (Wave 49) Property attributes in the library: `Object.defineProperty`, `defineProperties`,
+//! `getOwnPropertyDescriptor(s)`, `freeze`, `seal`, `preventExtensions`, `isFrozen`,
+//! `isSealed`, `isExtensible`. No spec: `specs.native_fn` leaves `N_FIRST_LIB2` to
+//! `N_LAST_LIB2` (and `N_FREEZE`, `N_ISFROZEN`) UNSPECIFIED. Proved total within the budgets,
+//! tested against node (`corpus/attributes.js`).
+//!
+//! What they act on is what the proved evaluator reads and writes: the attributes of each
+//! `Entry` (`writable`, `enumerable`, `configurable`) and the integrity levels of `St.locks`
+//! (`specs.lock_level`). An array has no attributes per element: its elements share its level
+//! (frozen: none writable; sealed: none configurable); a descriptor that would give one element
+//! other attributes than the rest is refused with a TypeError (a departure).
+
+use crate::*;
+use crate::heap::*;
+use crate::ops::*;
+use crate::builtins::{arg, int, new_array};
+
+/// A property descriptor as `ToPropertyDescriptor` reads it: each field and whether it is there.
+#[derive(Clone, Copy)]
+pub struct Desc {
+    pub has_value: bool,
+    pub value: Value,
+    pub has_w: bool,
+    pub w: bool,
+    pub has_e: bool,
+    pub e: bool,
+    pub has_c: bool,
+    pub c: bool,
+    pub has_get: bool,
+    pub get: Value,
+    pub has_set: bool,
+    pub set: Value,
+}
+
+/// Wave 49 library function k, `N_FIRST_LIB2` ≤ k ≤ `N_LAST_LIB2`.
+pub fn library2<H: Host>(st: &mut St<H>, k: usize, a: &[Value], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if k == N_DEFINEPROPERTY {
+        return define_property(st, arg(a, 0), arg(a, 1), arg(a, 2), d);
+    }
+    if k == N_DEFINEPROPERTIES {
+        return define_properties(st, arg(a, 0), arg(a, 1), d);
+    }
+    if k == N_GETOWNPROPDESC {
+        return own_descriptor(st, arg(a, 0), arg(a, 1), d);
+    }
+    if k == N_GETOWNPROPDESCS {
+        return own_descriptors(st, arg(a, 0), d);
+    }
+    if k == N_SEAL {
+        return integrity(st, arg(a, 0), 2);
+    }
+    if k == N_PREVENTEXT {
+        return integrity(st, arg(a, 0), 1);
+    }
+    if k == N_ISSEALED {
+        return Done::DNormal(Value::VBool(test_level(st, arg(a, 0), 2)));
+    }
+    if k == N_ISEXTENSIBLE {
+        return Done::DNormal(Value::VBool(match arg(a, 0) {
+            Value::VRef(c) => is_object_cell(st, c) && lock_level(st, c) == 0,
+            _ => false,
+        }));
+    }
+    type_error(st, A_M_NOT_FUNCTION)
+}
+
+/// Whether object c has own property s (a string).
+fn has_own<H: Host>(st: &St<H>, c: usize, s: usize) -> bool {
+    match prop_in(st, c, str_of(st, s)) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether cell c is an object, a function or an array (what has properties).
+pub fn is_object_cell<H: Host>(st: &St<H>, c: usize) -> bool {
+    let kd = kind(st, c);
+    kd == K_OBJ || kd == K_FUN || kd == K_ARR
+}
+
+/// ToPropertyKey: a string key itself, any other its text as a new string.
+pub fn key_string<H: Host>(st: &mut St<H>, key: Value, d: usize) -> Result<usize, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match key {
+        Value::VStr(s) => Ok(s),
+        _ => {
+            let k = match to_text(st, key, d) {
+                Ok(k) => k,
+                Err(h) => return Err(Done::DHalt(h)),
+            };
+            match new_str(st, k) {
+                Some(s) => Ok(s),
+                None => Err(Done::DHalt(H_HEAP)),
+            }
+        }
+    }
+}
+
+/// Property `a` (an atom) of object c, own or inherited (`obj_lookup`).
+fn field<H: Host>(st: &St<H>, c: usize, a: usize) -> Option<Value> {
+    obj_lookup(st, c, str_of(st, a))
+}
+
+/// ToPropertyDescriptor of v: a TypeError if v is no object, or if it has a getter or setter
+/// that is not callable, or both an accessor field and `value` or `writable`.
+pub fn to_desc<H: Host>(st: &mut St<H>, v: Value) -> Result<Desc, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match v {
+        Value::VRef(c) => c,
+        _ => return Err(type_error(st, A_M_UNSUPPORTED)),
+    };
+    if kind(st, c) != K_OBJ && kind(st, c) != K_FUN {
+        return Err(type_error(st, A_M_UNSUPPORTED));
+    }
+    let mut ds = Desc {
+        has_value: false, value: Value::VUndef, has_w: false, w: false, has_e: false, e: false,
+        has_c: false, c: false, has_get: false, get: Value::VUndef, has_set: false, set: Value::VUndef,
+    };
+    match field(st, c, A_ENUMERABLE) {
+        Some(x) => { ds.has_e = true; ds.e = truthy(st, x); }
+        None => {}
+    }
+    match field(st, c, A_CONFIGURABLE) {
+        Some(x) => { ds.has_c = true; ds.c = truthy(st, x); }
+        None => {}
+    }
+    match field(st, c, A_VALUE) {
+        Some(x) => { ds.has_value = true; ds.value = x; }
+        None => {}
+    }
+    match field(st, c, A_WRITABLE) {
+        Some(x) => { ds.has_w = true; ds.w = truthy(st, x); }
+        None => {}
+    }
+    match field(st, c, A_GET) {
+        Some(x) => { ds.has_get = true; ds.get = x; }
+        None => {}
+    }
+    match field(st, c, A_SET) {
+        Some(x) => { ds.has_set = true; ds.set = x; }
+        None => {}
+    }
+    if (ds.has_get && !callable_or_undef(st, ds.get)) || (ds.has_set && !callable_or_undef(st, ds.set)) {
+        return Err(type_error(st, A_M_NOT_FUNCTION));
+    }
+    if (ds.has_get || ds.has_set) && (ds.has_value || ds.has_w) {
+        return Err(type_error(st, A_M_UNSUPPORTED));
+    }
+    Ok(ds)
+}
+
+/// Whether v is undefined or can be called.
+fn callable_or_undef<H: Host>(st: &St<H>, v: Value) -> bool {
+    match v {
+        Value::VUndef => true,
+        Value::VRef(c) => kind(st, c) == K_FUN || kind(st, c) == K_BOUND,
+        Value::VNative(k) => k >= N_FIRST_FN,
+        Value::VHost(k) => k < HOST_OBJ,
+        _ => false,
+    }
+}
+
+/// SameValue: as `===` but NaN is itself and +0 is not -0.
+pub fn same_value<H: Host>(st: &St<H>, a: Value, b: Value) -> bool {
+    match (a, b) {
+        (Value::VNum(x), Value::VNum(y)) => {
+            if float::is_nan(float::F64 { bits: x }) && float::is_nan(float::F64 { bits: y }) {
+                return true;
+            }
+            x == y
+        }
+        _ => strict_eq(st, a, b),
+    }
+}
+
+/// The getter (`which` 0) or setter (1) of accessor v.
+pub fn accessor_part<H: Host>(st: &St<H>, v: Value, which: usize) -> Value {
+    match v {
+        Value::VRef(c) => prop_at(st, c, which).val,
+        _ => Value::VUndef,
+    }
+}
+
+/// Whether v is an accessor (`specs.is_accessor`).
+pub fn accessor_value<H: Host>(st: &St<H>, v: Value) -> bool {
+    match v {
+        Value::VRef(c) => match proto(st, c) {
+            Value::VNative(n) => n == N_ACCESSOR,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A new accessor holding getter g and setter s.
+pub fn new_accessor<H: Host>(st: &mut St<H>, g: Value, s: Value) -> Option<Value>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut ps = Vec::new();
+    ps.push(Entry { key: A_GET, val: g, writable: true, enumerable: true, configurable: true });
+    ps.push(Entry { key: A_SET, val: s, writable: true, enumerable: true, configurable: true });
+    match alloc(st, Cell::CInst(Value::VNative(N_ACCESSOR), ps)) {
+        Some(c) => Some(Value::VRef(c)),
+        None => None,
+    }
+}
+
+/// `Object.defineProperty(o, key, desc)`: o itself, or a TypeError.
+fn define_property<H: Host>(st: &mut St<H>, o: Value, key: Value, desc: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match o {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_UNSUPPORTED),
+    };
+    if !is_object_cell(st, c) {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    let s = match key_string(st, key, d) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let ds = match to_desc(st, desc) {
+        Ok(ds) => ds,
+        Err(e) => return e,
+    };
+    match define(st, c, s, ds, d) {
+        Done::DNormal(_) => Done::DNormal(o),
+        other => other,
+    }
+}
+
+/// `Object.defineProperties(o, props)`: each own enumerable property of props, a descriptor,
+/// read first, then defined in order.
+fn define_properties<H: Host>(st: &mut St<H>, o: Value, props: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match o {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_UNSUPPORTED),
+    };
+    if !is_object_cell(st, c) {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    let pc = match props {
+        Value::VRef(pc) => pc,
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => return Done::DNormal(o),
+    };
+    let mut todo: Vec<(usize, Desc)> = Vec::new();
+    let n = count(st, pc);
+    let mut i = 0;
+    while i < n {
+        let e = prop_at(st, pc, i);
+        if e.enumerable && kind(st, pc) != K_ARR {
+            match to_desc(st, e.val) {
+                Ok(ds) => todo.push((e.key, ds)),
+                Err(x) => return x,
+            }
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    while k < todo.len() {
+        let (s, ds) = todo[k];
+        match define(st, c, s, ds, d) {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+        k += 1;
+    }
+    Done::DNormal(o)
+}
+
+/// ValidateAndApplyPropertyDescriptor for property s (a string) of cell c: undefined, or a
+/// TypeError ("Cannot redefine property") where ECMAScript returns false.
+pub fn define<H: Host>(st: &mut St<H>, c: usize, s: usize, ds: Desc, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if kind(st, c) == K_ARR {
+        return define_elem(st, c, s, ds, d);
+    }
+    if kind(st, c) == K_FUN && bytes_eq(str_of(st, s), b"prototype") && !has_own(st, c, s) {
+        // A function's `prototype` is made when first read: make it now.
+        match get_bytes(st, Value::VRef(c), b"prototype") {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+    }
+    let is_acc = ds.has_get || ds.has_set;
+    let is_data = ds.has_value || ds.has_w;
+    let found = prop_in(st, c, str_of(st, s));
+    let i = match found {
+        Some(i) => i,
+        None => {
+            if lock_level(st, c) != 0 {
+                return type_error(st, A_M_NOT_EXT);
+            }
+            let val = if is_acc {
+                match new_accessor(st, ds.get, ds.set) {
+                    Some(v) => v,
+                    None => return Done::DHalt(H_HEAP),
+                }
+            } else {
+                ds.value
+            };
+            let e = Entry { key: s, val, writable: is_acc || (ds.has_w && ds.w), enumerable: ds.has_e && ds.e, configurable: ds.has_c && ds.c };
+            if def_prop(st, c, e) {
+                return Done::DNormal(Value::VUndef);
+            }
+            return Done::DHalt(H_HEAP);
+        }
+    };
+    let cur = prop_at(st, c, i);
+    let cur_acc = accessor_value(st, cur.val);
+    let cur_get = if cur_acc { accessor_part(st, cur.val, 0) } else { Value::VUndef };
+    let cur_set = if cur_acc { accessor_part(st, cur.val, 1) } else { Value::VUndef };
+    if !cur.configurable {
+        let mut bad = (ds.has_c && ds.c) || (ds.has_e && ds.e != cur.enumerable);
+        if (is_acc && !cur_acc) || (is_data && cur_acc) {
+            bad = true;
+        }
+        if !cur_acc && !cur.writable {
+            if (ds.has_w && ds.w) || (ds.has_value && !same_value(st, ds.value, cur.val)) {
+                bad = true;
+            }
+        }
+        if cur_acc {
+            if (ds.has_get && !same_value(st, ds.get, cur_get)) || (ds.has_set && !same_value(st, ds.set, cur_set)) {
+                bad = true;
+            }
+        }
+        if bad {
+            return type_error(st, A_M_REDEFINE);
+        }
+    }
+    let en = if ds.has_e { ds.e } else { cur.enumerable };
+    let co = if ds.has_c { ds.c } else { cur.configurable };
+    let e = if is_acc {
+        let g = if ds.has_get { ds.get } else { cur_get };
+        let t = if ds.has_set { ds.set } else { cur_set };
+        let v = match new_accessor(st, g, t) {
+            Some(v) => v,
+            None => return Done::DHalt(H_HEAP),
+        };
+        Entry { key: s, val: v, writable: true, enumerable: en, configurable: co }
+    } else if is_data {
+        if cur_acc {
+            Entry { key: s, val: ds.value, writable: ds.has_w && ds.w, enumerable: en, configurable: co }
+        } else {
+            let v = if ds.has_value { ds.value } else { cur.val };
+            let w = if ds.has_w { ds.w } else { cur.writable };
+            Entry { key: s, val: v, writable: w, enumerable: en, configurable: co }
+        }
+    } else {
+        Entry { key: s, val: cur.val, writable: cur.writable, enumerable: en, configurable: co }
+    };
+    if def_prop(st, c, e) { Done::DNormal(Value::VUndef) } else { Done::DHalt(H_HEAP) }
+}
+
+/// `defineProperty` on array c: an element, or `length`, with the attributes all elements have
+/// (`true` for each unless the array is sealed or frozen); anything else is a TypeError.
+fn define_elem<H: Host>(st: &mut St<H>, c: usize, s: usize, ds: Desc, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if ds.has_get || ds.has_set {
+        return type_error(st, A_M_REDEFINE);
+    }
+    let lv = lock_level(st, c);
+    if bytes_eq(str_of(st, s), b"length") {
+        if (ds.has_e && ds.e) || (ds.has_c && ds.c) || (ds.has_w && !ds.w) {
+            return type_error(st, A_M_REDEFINE);
+        }
+        if ds.has_value {
+            return match put_key(st, Value::VRef(c), Value::VStr(s), ds.value, d) {
+                Done::DNormal(_) => Done::DNormal(Value::VUndef),
+                other => other,
+            };
+        }
+        return Done::DNormal(Value::VUndef);
+    }
+    let i = match index_of_key(str_of(st, s)) {
+        Some(i) => i,
+        None => return type_error(st, A_M_REDEFINE),
+    };
+    let exists = i < count(st, c);
+    // The attributes the element has (or, for a new one, the descriptor must give).
+    let w = lv < 3;
+    let cf = lv < 2;
+    let ok = if exists {
+        (!ds.has_w || ds.w == w) && (!ds.has_e || ds.e) && (!ds.has_c || ds.c == cf)
+    } else {
+        ds.has_w && ds.w && ds.has_e && ds.e && ds.has_c && ds.c
+    };
+    if !ok {
+        return type_error(st, A_M_REDEFINE);
+    }
+    if ds.has_value || !exists {
+        if exists && !w {
+            if same_value(st, ds.value, elem_at(st, c, i)) {
+                return Done::DNormal(Value::VUndef);
+            }
+            return type_error(st, A_M_REDEFINE);
+        }
+        return match put_key(st, Value::VRef(c), int(i), ds.value, d) {
+            Done::DNormal(_) => Done::DNormal(Value::VUndef),
+            other => other,
+        };
+    }
+    Done::DNormal(Value::VUndef)
+}
+
+/// A new descriptor object for property e (an accessor: `{ get, set, enumerable, configurable
+/// }`, else `{ value, writable, enumerable, configurable }`).
+fn desc_object<H: Host>(st: &mut St<H>, e: Entry) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut ps = Vec::new();
+    if accessor_value(st, e.val) {
+        let g = accessor_part(st, e.val, 0);
+        let s = accessor_part(st, e.val, 1);
+        ps.push(Entry { key: A_GET, val: g, writable: true, enumerable: true, configurable: true });
+        ps.push(Entry { key: A_SET, val: s, writable: true, enumerable: true, configurable: true });
+    } else {
+        ps.push(Entry { key: A_VALUE, val: e.val, writable: true, enumerable: true, configurable: true });
+        ps.push(Entry { key: A_WRITABLE, val: Value::VBool(e.writable), writable: true, enumerable: true, configurable: true });
+    }
+    ps.push(Entry { key: A_ENUMERABLE, val: Value::VBool(e.enumerable), writable: true, enumerable: true, configurable: true });
+    ps.push(Entry { key: A_CONFIGURABLE, val: Value::VBool(e.configurable), writable: true, enumerable: true, configurable: true });
+    match alloc(st, Cell::CObj(ps)) {
+        Some(o) => Done::DNormal(Value::VRef(o)),
+        None => Done::DHalt(H_HEAP),
+    }
+}
+
+/// The descriptor of own property s (a string) of v, if it has one: Ok(None) if not.
+fn own_entry<H: Host>(st: &mut St<H>, v: Value, s: usize) -> Result<Option<Entry>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match v {
+        Value::VRef(c) => {
+            let kd = kind(st, c);
+            if kd == K_ARR {
+                let lv = lock_level(st, c);
+                let n = count(st, c);
+                if bytes_eq(str_of(st, s), b"length") {
+                    return Ok(Some(Entry { key: s, val: int(n), writable: lv < 3, enumerable: false, configurable: false }));
+                }
+                return match index_of_key(str_of(st, s)) {
+                    Some(i) => {
+                        if i < n {
+                            Ok(Some(Entry { key: s, val: elem_at(st, c, i), writable: lv < 3, enumerable: true, configurable: lv < 2 }))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    None => Ok(None),
+                };
+            }
+            if kd == K_FUN && bytes_eq(str_of(st, s), b"prototype") && !has_own(st, c, s) {
+                match get_bytes(st, Value::VRef(c), b"prototype") {
+                    Done::DNormal(_) => {}
+                    other => return Err(other),
+                }
+            }
+            if kd != K_OBJ && kd != K_FUN {
+                return Ok(None);
+            }
+            match prop_in(st, c, str_of(st, s)) {
+                Some(i) => Ok(Some(prop_at(st, c, i))),
+                None => Ok(None),
+            }
+        }
+        Value::VStr(t) => {
+            let n = str_of(st, t).len();
+            if bytes_eq(str_of(st, s), b"length") {
+                return Ok(Some(Entry { key: s, val: int(n), writable: false, enumerable: false, configurable: false }));
+            }
+            match index_of_key(str_of(st, s)) {
+                Some(i) => {
+                    if i < n {
+                        let mut one = Vec::new();
+                        one.push(byte_at(str_of(st, t), i));
+                        match new_str(st, one) {
+                            Some(x) => Ok(Some(Entry { key: s, val: Value::VStr(x), writable: false, enumerable: true, configurable: false })),
+                            None => Err(Done::DHalt(H_HEAP)),
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                }
+                None => Ok(None),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `Object.getOwnPropertyDescriptor(v, key)`.
+fn own_descriptor<H: Host>(st: &mut St<H>, v: Value, key: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    match v {
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => {}
+    }
+    let s = match key_string(st, key, d) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    match own_entry(st, v, s) {
+        Ok(Some(e)) => desc_object(st, e),
+        Ok(None) => Done::DNormal(Value::VUndef),
+        Err(e) => e,
+    }
+}
+
+/// The own property keys of v, every one (also those not enumerable, and symbols): of an
+/// array its indices and `length`, of a string its indices and `length`.
+pub fn all_own_keys<H: Host>(st: &mut St<H>, v: Value, with_length: bool) -> Result<Vec<usize>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut out: Vec<usize> = Vec::new();
+    let n = match v {
+        Value::VRef(c) => {
+            let kd = kind(st, c);
+            if kd == K_OBJ || kd == K_FUN {
+                if kd == K_FUN {
+                    match get_bytes(st, v, b"prototype") {
+                        Done::DNormal(_) => {}
+                        other => return Err(other),
+                    }
+                }
+                let m = count(st, c);
+                let mut i = 0;
+                while i < m {
+                    out.push(prop_at(st, c, i).key);
+                    i += 1;
+                }
+                return Ok(out);
+            }
+            if kd != K_ARR {
+                return Ok(out);
+            }
+            count(st, c)
+        }
+        Value::VStr(t) => str_of(st, t).len(),
+        _ => return Ok(out),
+    };
+    let mut j = 0;
+    while j < n {
+        let mut t = Vec::new();
+        push_decimal(&mut t, j);
+        match new_str(st, t) {
+            Some(s) => out.push(s),
+            None => return Err(Done::DHalt(H_HEAP)),
+        }
+        j += 1;
+    }
+    if with_length {
+        out.push(A_LENGTH);
+    }
+    Ok(out)
+}
+
+/// `Object.getOwnPropertyDescriptors(v)`: an object of the descriptors of every own property.
+fn own_descriptors<H: Host>(st: &mut St<H>, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    match v {
+        Value::VUndef => return type_error(st, A_M_NULL_PROP),
+        Value::VNull => return type_error(st, A_M_NULL_PROP),
+        _ => {}
+    }
+    let _ = d;
+    let ks = match all_own_keys(st, v, true) {
+        Ok(ks) => ks,
+        Err(e) => return e,
+    };
+    let o = match alloc(st, Cell::CObj(Vec::new())) {
+        Some(o) => o,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let mut k = 0;
+    while k < ks.len() {
+        let s = ks[k];
+        k += 1;
+        let e = match own_entry(st, v, s) {
+            Ok(Some(e)) => e,
+            Ok(None) => continue,
+            Err(x) => return x,
+        };
+        let dv = match desc_object(st, e) {
+            Done::DNormal(x) => x,
+            other => return other,
+        };
+        if !set_prop(st, o, s, dv) {
+            return Done::DHalt(H_HEAP);
+        }
+    }
+    Done::DNormal(Value::VRef(o))
+}
+
+/// The properties ps with their attributes lowered to level l: not configurable (l ≥ 2), and
+/// (l = 3) data properties not writable.
+fn lowered<H: Host>(st: &St<H>, ps: &[Entry], l: usize) -> Vec<Entry>
+    ensures { length result ≤ length ps.now }
+{
+    let mut out = Vec::new();
+    let mut j = 0;
+    while j < ps.len() {
+        let e = ps[j];
+        let acc = accessor_value(st, e.val);
+        let w = if l >= 3 && !acc { false } else { e.writable };
+        let c = if l >= 2 { false } else { e.configurable };
+        out.push(Entry { key: e.key, val: e.val, writable: w, enumerable: e.enumerable, configurable: c });
+        j += 1;
+    }
+    out
+}
+
+/// Lowers the attributes of the properties of object c to level l.
+fn lower_props<H: Host>(st: &mut St<H>, c: usize, l: usize)
+    ensures spent { specs.Spent st.old st.new }
+{
+    if c >= st.cells.len() {
+        return;
+    }
+    match take_cell(st, c) {
+        Cell::CObj(ps) => {
+            let qs = lowered(st, ps.as_slice(), l);
+            put_cell(st, c, Cell::CObj(qs));
+        }
+        Cell::CInst(p, ps) => {
+            let qs = lowered(st, ps.as_slice(), l);
+            put_cell(st, c, Cell::CInst(p, qs));
+        }
+        Cell::CCtor(f, e, ps) => {
+            let qs = lowered(st, ps.as_slice(), l);
+            put_cell(st, c, Cell::CCtor(f, e, qs));
+        }
+        other => put_cell(st, c, other),
+    }
+}
+
+/// `Object.preventExtensions` (l = 1), `seal` (2), `freeze` (3) of v: v itself (a primitive
+/// unchanged).
+pub fn integrity<H: Host>(st: &mut St<H>, v: Value, l: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match v {
+        Value::VRef(c) => c,
+        _ => return Done::DNormal(v),
+    };
+    if !is_object_cell(st, c) {
+        return Done::DNormal(v);
+    }
+    if kind(st, c) == K_FUN && l >= 2 {
+        // A function's `prototype` is made when first read: make it now, so it is frozen too.
+        match get_bytes(st, v, b"prototype") {
+            Done::DNormal(_) => {}
+            other => return other,
+        }
+    }
+    if l >= 2 {
+        lower_props(st, c, l);
+    }
+    if lock_level(st, c) < l {
+        if !add_lock(st, c, l) {
+            return Done::DHalt(H_HEAP);
+        }
+    }
+    Done::DNormal(v)
+}
+
+/// `Object.isSealed` (l = 2) or `isFrozen` (3) of v: a primitive is; an object if it is not
+/// extensible and every property is not configurable (and, for 3, every data property not
+/// writable); an array by its level (frozen: 3; sealed: 2, or not extensible and empty).
+pub fn test_level<H: Host>(st: &St<H>, v: Value, l: usize) -> bool {
+    let c = match v {
+        Value::VRef(c) => c,
+        _ => return true,
+    };
+    if !is_object_cell(st, c) {
+        return true;
+    }
+    let lv = lock_level(st, c);
+    if kind(st, c) == K_ARR {
+        return lv >= l || (l == 2 && lv >= 1 && count(st, c) == 0);
+    }
+    if lv == 0 {
+        return false;
+    }
+    let n = count(st, c);
+    let mut i = 0;
+    while i < n {
+        let e = prop_at(st, c, i);
+        if e.configurable {
+            return false;
+        }
+        if l >= 3 && e.writable && !accessor_value(st, e.val) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}

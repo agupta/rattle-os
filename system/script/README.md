@@ -637,6 +637,36 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 `read_got` returning undefined for a plain value (`sem`); `setter_hit` true for a missing key;
 `Math.PI` one ulp off (`native_member`); `is_array_lib` without `values`.
 
+### Wave 49 (scriptprops): property attributes, ToPrimitive, errors, more library
+
+- **Property attributes** (`specs/Heap.antt`, `src/heap.rt`, `src/props.rt`): an `Entry` is
+  `{ key, val, writable, enumerable, configurable }`; `St.locks` lists integrity levels
+  (1 not extensible, 2 sealed, 3 frozen; a cell's level is the highest listed, `lock_level`).
+  Restated specs (`Agrees` kept for the whole evaluator): `mk_prop` (all three true),
+  `set_prop_found` (an overwrite keeps the entry's attributes, `keep_prop`), new `def_prop`,
+  `lock_level`, `extensible`, `add_lock`; in `specs/Ops.antt` `obj_put` (refused with a
+  TypeError when `put_refusal` says so: own non-writable, inherited non-writable data, or a new
+  key on a non-extensible object), `put_index`/`put_length` (frozen, sealed, non-extensible
+  arrays), `make_proto` (`constructor` not enumerable; `prototype` writable, not enumerable,
+  not configurable); in `specs/Builtins.antt` `array_push`/`array_pop` (refused on frozen /
+  sealed / non-extensible arrays), `shown_key` (`Object.keys` lists own enumerable string
+  keys, of functions too), new `def_method` (the hidden `@defm(o, k, v)` the parser emits for
+  class members: non-enumerable, writable, configurable); in `specs/Eval.antt` `update` and
+  compound `assign` read the old value through `got` (an accessor there is UNSPECIFIED; the code
+  calls the getter, then the setter through `set_through`, a getter-only accessor is a
+  TypeError). `Object.defineProperty/defineProperties/getOwnPropertyDescriptor(s)`,
+  `seal/preventExtensions/isSealed/isExtensible` (with `freeze`/`isFrozen` now real) are
+  library natives (`N_FIRST_LIB2`..`N_LAST_LIB2`, UNSPECIFIED), proved total and tested against
+  node (`attributes.js`). `for … in`, `Object.entries/values/assign`, object rest/spread and
+  `JSON.stringify` skip non-enumerable properties and call getters (tested only;
+  `JSON.stringify` also honours `toJSON(key)`); `delete` of a non-configurable property throws.
+  Every program behaves as strict: a refused write or delete throws in sloppy code too.
+
+Mutation checks for wave 49 (each made the check fail, then was undone): `put_refusal`
+ignoring `writable` (`ops-put_refusal`); `lock_in` keeping the lower level (`heap-lock_in`);
+`push_shown` ignoring `enumerable` (`builtins-push_shown`); `array_pop` allowing a sealed
+array (`builtins-array_pop`).
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
@@ -653,7 +683,8 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 `microtasks`, `async`, `generators` (also iterables, Map/Set/WeakMap) and `exponent` (`**`,
 the elementary Math functions); and from wave 43 the multi-script programs `redeclare`,
 `unhandled`, `checkpoint` (run by `run_scripts`, node by `gen/multi.js`) and `symbols`,
-`class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`; and from wave 49
+`attributes`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
@@ -704,9 +735,7 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
 - Wave 43 leftovers not done (in the brief's order): async generators and `for await` (still
-  syntax errors); `Object.defineProperty` / `getOwnPropertyDescriptor` and property attributes
-  (enumerable, writable: class methods stay enumerable) and a real `Object.freeze`, which need
-  attributes in the heap's property record and every write's spec; `Array.prototype.findLast`,
+  syntax errors); `Array.prototype.findLast`,
   `findLastIndex`, `toSorted` (`includes` with NaN and `String.prototype.at` already worked);
   `String.prototype.normalize`; `Number.prototype.toPrecision` (absent) and specs of `toFixed` /
   `toPrecision` (number formatting stays tested only); a symbol's `description`/`toString`.
@@ -774,13 +803,17 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   `search` results are byte offsets (node: UTF-16 units; the same for ASCII), `sort` without
   a comparator and `localeCompare` compare bytes (code point order; node compares UTF-16 units
   and `localeCompare` uses the locale).
-- Objects keep insertion order for every key (ECMAScript puts integer-like keys first). Every
-  property is an enumerable data property or (wave 34) an accessor; there are no property
-  attributes: `Object.freeze` returns its argument unchanged and `Object.isFrozen` is false
-  for objects; `Object.defineProperty` does not exist. Accessors are seen by reads and plain `=`
-  only: `JSON.stringify`, `Object.keys/entries/values`, spreads and compound assignments
-  (`+=`, `++`) see the accessor object itself; `for … in` lists class methods (they are
-  enumerable here). Functions carry the properties
+- Objects keep insertion order for every key (ECMAScript puts integer-like keys first).
+  Property attributes (wave 49): an object's own properties are writable/enumerable/
+  configurable as ECMAScript says, but an array's elements carry no attributes of their own:
+  they are all writable, enumerable and configurable unless the array is sealed or frozen
+  (`Object.defineProperty` on an element or `length` with other attributes is a TypeError);
+  a non-extensible array refuses `a[n] = v` past its end and `push` with arguments but not
+  `a.length = n` growth. Integrity levels (`preventExtensions` < `seal` < `freeze`) never go
+  back down. A function's `prototype` object is made when first read, so
+  `Object.getOwnPropertyNames(f)` lists `prototype` only after that (or after
+  `defineProperty`/`getOwnPropertyDescriptor`). A failed write or delete throws a TypeError in
+  sloppy code too (every program behaves as strict here). Functions carry the properties
   scripts set, and `prototype`; `f.name` and `f.length` are undefined.
 - Prototypes (wave 30): a prototype link may only point to an *older* object (made before), to
   null or to `Object.prototype`. `Object.setPrototypeOf(o, p)` with a newer `p` throws a
@@ -790,8 +823,8 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   built-in prototypes are fixed values: a script cannot add methods to `Array.prototype` etc.
   (writing a property of one is a TypeError), and `Object.create(null) instanceof Object` is
   true. `x instanceof Error` (and the other error kinds) tests the object's `name`.
-- `class` is sugar the parser expands: methods are enumerable properties of the prototype (ES:
-  not enumerable), a class can be called without `new`, `extends` needs an identifier naming a
+- `class` is sugar the parser expands (methods are defined, not enumerable, by the hidden
+  `@defm`, wave 49), a class can be called without `new`, `extends` needs an identifier naming a
   constructor and the global `Object` not shadowed, the default derived constructor passes at
   most 8 arguments to the base, statics are not inherited, and there are no fields, getters,
   setters (accessors since wave 34) or private names. Computed method names (wave 43:

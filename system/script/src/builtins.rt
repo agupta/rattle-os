@@ -560,11 +560,19 @@ pub fn same_value_zero<H: Host>(st: &St<H>, a: Value, b: Value) -> bool
     }
 }
 
-/// `push(...args)`.
+/// `push(...args)`; (wave 49) refused on a frozen array, and with arguments on one that is not
+/// extensible.
 fn array_push<H: Host>(st: &mut St<H>, c: usize, args: &[Value]) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.array_push st.old c args.now }
 {
+    let lv = lock_level(st, c);
+    if lv >= 3 {
+        return type_error(st, A_M_READ_ONLY);
+    }
+    if lv >= 1 && args.len() > 0 {
+        return type_error(st, A_M_NOT_EXT);
+    }
     let mut i = 0;
     while i < args.len() {
         if !push_elem(st, c, args[i]) {
@@ -574,6 +582,21 @@ fn array_push<H: Host>(st: &mut St<H>, c: usize, args: &[Value]) -> Done
     }
     let n = count(st, c);
     Done::DNormal(int(n))
+}
+
+/// `pop()`; (wave 49) refused on a frozen array, and on a sealed one that is not empty.
+fn array_pop<H: Host>(st: &mut St<H>, c: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.array_pop st.old c }
+{
+    let lv = lock_level(st, c);
+    if lv >= 3 {
+        return type_error(st, A_M_READ_ONLY);
+    }
+    if lv >= 2 && count(st, c) > 0 {
+        return type_error(st, A_M_NO_DELETE);
+    }
+    Done::DNormal(pop_elem(st, c))
 }
 
 /// The values of vs from `from` to `to`.
@@ -706,7 +729,7 @@ fn array_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, c: usize, k: 
         return array_push(st, c, args.as_slice());
     }
     if k == A_POP {
-        return Done::DNormal(pop_elem(st, c));
+        return array_pop(st, c);
     }
     let _ = p;
     let _ = this;
@@ -765,7 +788,7 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     ensures sem { specs.Agrees (st.new, result) (specs.native_fn d st.old k args) }
 {
     if k >= N_FIRST_LIB && k <= N_LAST_LIB {
-        return crate::library::library(st, k, args.as_slice(), d);
+        return crate::library::library(st, p, k, args.as_slice(), d);
     }
     let a = args.as_slice();
     if k == N_STRING {
@@ -794,7 +817,11 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     }
     if k == N_STRINGIFY {
         let mut out = Vec::new();
-        return match stringify(st, &mut out, arg(a, 0), d) {
+        let top = match json_prep(st, p, arg(a, 0), Value::VStr(A_EMPTY), d) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        return match stringify(st, p, &mut out, top, d) {
             Ok(true) => string(st, out),
             Ok(false) => Done::DNormal(Value::VUndef),
             Err(e) => e,
@@ -833,8 +860,45 @@ pub fn native<H: Host>(st: &mut St<H>, p: &Program, k: usize, args: Vec<Value>, 
     if k == N_QCUT {
         return queue_cut(st, a);
     }
+    if k == N_DEFM {
+        return def_method(st, arg(a, 0), arg(a, 1), arg(a, 2), d);
+    }
+    if k >= N_FIRST_LIB2 && k <= N_LAST_LIB2 {
+        return crate::props::library2(st, k, a, d);
+    }
     let _ = p;
     type_error(st, A_M_NOT_FUNCTION)
+}
+
+/// (Wave 49) `@defm(o, k, v)` (`specs.def_method`): property k of object or function o defined
+/// as v, writable, not enumerable, configurable.
+fn def_method<H: Host>(st: &mut St<H>, o: Value, key: Value, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.def_method d st.old o key v }
+{
+    let c = match o {
+        Value::VRef(c) => c,
+        _ => return type_error(st, A_M_UNSUPPORTED),
+    };
+    let kd = kind(st, c);
+    if kd != K_OBJ && kd != K_FUN {
+        return type_error(st, A_M_UNSUPPORTED);
+    }
+    let s = match key {
+        Value::VStr(s) => s,
+        _ => {
+            let k = match to_text(st, key, d) {
+                Ok(k) => k,
+                Err(h) => return Done::DHalt(h),
+            };
+            match new_str(st, k) {
+                Some(s) => s,
+                None => return Done::DHalt(H_HEAP),
+            }
+        }
+    };
+    let e = Entry { key: s, val: v, writable: true, enumerable: false, configurable: true };
+    if def_prop(st, c, e) { Done::DNormal(Value::VUndef) } else { Done::DHalt(H_HEAP) }
 }
 
 /// Whether a value can be called.
@@ -1438,8 +1502,51 @@ pub fn json_string(out: &mut Vec<u8>, b: &[u8]) {
     out.push(34);
 }
 
-/// Appends the JSON text of v: `Ok(false)` if v has none (undefined or a function).
-pub fn stringify<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize) -> Result<bool, Done>
+/// (Wave 49) What JSON.stringify serializes for value v under key (SerializeJSONProperty's
+/// first steps): v's `toJSON(key)` if v is an object that has a callable one (a `Date`, …),
+/// else v.
+fn json_prep<H: Host>(st: &mut St<H>, p: &Program, v: Value, key: Value, d: usize) -> Result<Value, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match v {
+        Value::VRef(c) => c,
+        _ => return Ok(v),
+    };
+    if kind(st, c) != K_OBJ {
+        return Ok(v);
+    }
+    let f = match obj_lookup(st, c, str_of(st, A_TOJSON)) {
+        Some(f) => f,
+        None => return Ok(v),
+    };
+    if !is_callable(st, f) {
+        return Ok(v);
+    }
+    let k = match key {
+        Value::VStr(_) => key,
+        _ => {
+            let t = match to_text(st, key, d) {
+                Ok(t) => t,
+                Err(h) => return Err(Done::DHalt(h)),
+            };
+            match new_str(st, t) {
+                Some(s) => Value::VStr(s),
+                None => return Err(Done::DHalt(H_HEAP)),
+            }
+        }
+    };
+    let mut one = Vec::new();
+    one.push(k);
+    match crate::eval::call_back(st, p, f, v, one, d) {
+        Done::DNormal(x) => Ok(x),
+        other => Err(other),
+    }
+}
+
+/// Appends the JSON text of v: `Ok(false)` if v has none (undefined or a function). (Wave 49)
+/// An object's properties that are not enumerable are skipped, an accessor's getter is called,
+/// and `toJSON` is honoured (`json_prep`).
+pub fn stringify<H: Host>(st: &mut St<H>, p: &Program, out: &mut Vec<u8>, v: Value, d: usize) -> Result<bool, Done>
     ensures spent { specs.Spent st.old st.new }
 {
     if d == 0 {
@@ -1474,7 +1581,11 @@ pub fn stringify<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize)
                     if i > 0 {
                         out.push(44);
                     }
-                    match stringify(st, out, vs[i], d - 1) {
+                    let x = match json_prep(st, p, vs[i], int(i), d - 1) {
+                        Ok(x) => x,
+                        Err(e) => return Err(e),
+                    };
+                    match stringify(st, p, out, x, d - 1) {
                         Ok(true) => {}
                         Ok(false) => out.extend_from_slice(b"null"),
                         Err(e) => return Err(e),
@@ -1489,8 +1600,24 @@ pub fn stringify<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize)
                 let mut j = 0;
                 while j < n {
                     let e = prop_at(st, c, j);
-                    // (Wave 43) A property keyed by a symbol is skipped.
-                    if !is_hidden(str_of(st, e.key)) {
+                    // (Wave 43) A property keyed by a symbol is skipped; (wave 49) so is one that
+                    // is not enumerable.
+                    if !is_hidden(str_of(st, e.key)) && e.enumerable {
+                        let mut val = e.val;
+                        if crate::props::accessor_value(st, val) {
+                            let g = crate::props::accessor_part(st, val, 0);
+                            val = match g {
+                                Value::VUndef => Value::VUndef,
+                                _ => match crate::eval::call_back(st, p, g, v, Vec::new(), d - 1) {
+                                    Done::DNormal(x) => x,
+                                    other => return Err(other),
+                                },
+                            };
+                        }
+                        let val = match json_prep(st, p, val, Value::VStr(e.key), d - 1) {
+                            Ok(x) => x,
+                            Err(e) => return Err(e),
+                        };
                         let mark = out.len();
                         if !first {
                             out.push(44);
@@ -1498,7 +1625,7 @@ pub fn stringify<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize)
                         let key = bytes_of(st, e.key);
                         json_string(out, key.as_slice());
                         out.push(58);
-                        match stringify(st, out, e.val, d - 1) {
+                        match stringify(st, p, out, val, d - 1) {
                             Ok(true) => first = false,
                             Ok(false) => out.truncate(mark),
                             Err(e) => return Err(e),
@@ -1522,12 +1649,13 @@ pub fn stringify<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize)
     Ok(true)
 }
 
-/// Appends key k as `Object.keys` lists it: not if it is a symbol (`specs.shown_key`).
-fn push_shown<H: Host>(st: &St<H>, k: usize, out: &mut Vec<Value>)
-    ensures { out.new ≡ out.old ++ specs.shown_key st.now k }
+/// Appends the key of property e as `Object.keys` lists it: not if it is a symbol or (wave 49)
+/// not enumerable (`specs.shown_key`).
+fn push_shown<H: Host>(st: &St<H>, e: Entry, out: &mut Vec<Value>)
+    ensures { out.new ≡ out.old ++ specs.shown_key st.now e }
 {
-    if !is_hidden(str_of(st, k)) {
-        out.push(Value::VStr(k));
+    if !is_hidden(str_of(st, e.key)) && e.enumerable {
+        out.push(Value::VStr(e.key));
     }
 }
 
@@ -1540,11 +1668,11 @@ pub fn keys<H: Host>(st: &mut St<H>, v: Value) -> Done
     match v {
         Value::VRef(c) => {
             let kd = kind(st, c);
-            if kd == K_OBJ {
+            if kd == K_OBJ || kd == K_FUN {
                 let n = count(st, c);
                 let mut i = 0;
                 while i < n {
-                    push_shown(st, prop_at(st, c, i).key, &mut out);
+                    push_shown(st, prop_at(st, c, i), &mut out);
                     i += 1;
                 }
             } else if kd == K_ARR {
