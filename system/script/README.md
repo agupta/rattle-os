@@ -35,6 +35,12 @@ impl<H: Host> Engine<H> {
     pub fn run_more(&mut self, source: &[u8]) -> Outcome                 // another script, same globals
     pub fn set_global(&mut self, name: &[u8], v: Value) -> bool          // bind a global
     pub fn swap_host(&mut self, h: H) -> H                               // change the host between calls
+    // wave 39: promises and the microtask queue
+    pub fn run_jobs(&mut self) -> Outcome                                 // drain the queue
+    pub fn pending_jobs(&self) -> usize                                   // jobs waiting in it
+    pub fn new_promise(&mut self) -> Option<Value>                        // a pending promise
+    pub fn settle(&mut self, p: Value, reply: Reply) -> Outcome          // fulfil/reject p, drain
+    pub fn bind_async(&mut self, name: &[u8], id: usize) -> bool         // host fn returning a promise
 }
 
 pub trait Host {
@@ -88,6 +94,69 @@ definition, and every `Agrees` theorem holds unchanged.
 nodes are relocated after the program's), under the `Spent` invariant. `set_global` binds a
 global such as `document`.
 
+### Promises, the microtask queue, and the host (wave 39)
+
+The queue of jobs is part of the state: `St::jobs` from `St::head` on, oldest first
+(`specs.queue`). `queueMicrotask(f)` (native `N_QUEUE`, spec `queue_task`) and the promise
+machinery add jobs (`heap::enqueue`, spec `enqueue`: charges `length args + 1` heap units). After
+every *normal* end of an entry into the engine (`run_main`, `call`, `run_more`, `settle`,
+`run_jobs`) the queue is drained by `eval::drain`, proved against `specs.drain` (`Agrees`): the
+oldest job is taken off (`head + 1`) and called with one step charged, until the queue is empty
+(then `jobs = []`, `head = 0`) or a job throws (the drain stops; that job is gone, later jobs
+stay) or a budget runs out. An entry that ends with an uncaught exception or a budget does not
+drain (node, too, reports the exception first). `pending_jobs()` is what is left; after
+`add_steps`, `run_jobs()` goes on with the next job (the job that was running when the budget
+ran out is not resumed: it left the queue when it started).
+
+`Promise` itself is JavaScript (`gen/prelude.js`, generated into `src/prelude.rt` by
+`gen/prelude.py`), run by the proved evaluator the first time a program names `Promise`,
+`queueMicrotask`, `Symbol`, `Map`, `Set`, `WeakMap`, `WeakSet` or one of the prelude's hidden
+names (async functions and generators use them). A program naming none of them runs exactly as
+before (no prelude, the same steps and heap). The prelude has: the constructor (executor run at
+once; a throw rejects), `then`/`catch`/`finally`, `Promise.resolve`/`reject`/`withResolvers`/
+`all`/`allSettled`/`race`/`any` (`AggregateError` is an `Error` named so, with `errors`), thenable
+adoption in a separate job (NewPromiseResolveThenableJob), self-resolution as a TypeError, and
+the job ordering of ECMAScript (checked against node by `corpus/promises.js`,
+`corpus/microtasks.js`).
+
+**Hand-over for `dom` (fetch).** `dom` can drop its host-side queue: bind fetch with
+`engine.bind_async(b"fetch", ID)`. A script call `fetch(url)` creates a pending engine promise
+`p`, calls the host function `ID` with `[p, url]` and returns `p` to the script. When the
+response is ready (any time later, between other entries) the host calls
+`engine.settle(p, Reply::RVal(v))` (or `RStr`, `RNum`, …; `Reply::RThrow(msg)` rejects with an
+`Error`), which runs every reaction the script attached, in ECMAScript order. Host objects (a
+`Response`) are `Reply::RVal(VHost(k))`. `new_promise()` makes a promise without a call (to hand
+to a script function through `call`). Timers stay on the host: a timer's callback is a `call`
+(which drains after it). A settle or call cut short by the step budget leaves jobs queued:
+`pending_jobs() > 0`; give steps and call `run_jobs()`. Settling a promise twice, or a value that
+is not such a promise, changes nothing (the drain still runs).
+
+### Async functions and generators (wave 39)
+
+The parser rewrites the body of an `async` function (declaration, expression, arrow, object or
+class method) and of a generator (`function*`, `*m() {}`) by a **continuation transform**
+(`src/cps.rt`), not a state machine: `await e` / `yield e` ends a *region*; what follows in the
+block, and after the block, becomes a nested arrow function, so every name in scope stays in
+scope by closure. A region returns a *step* array: `[0, v, next]` suspended (`next(mode, x)` goes
+on: 0 with the value x, 1 throwing x at the `await`, 2 returning x), `[1, v]` return, `[2]` end
+of a try/catch/finally block, `[3, g]` go on with `g()` (a trampoline, so loops take no stack),
+`[4, s]` leave the try statement around (running its `finally`), `[5, v, next]` `yield*`.
+Expressions holding `await` are first flattened into hidden temporaries left to right (short
+circuits and `?:` become `if`s). Loops become functions that return `[3, self]`; `break`/
+`continue` of such a loop become `[3, K]` wrapped in one `[4, …]` per try statement crossed. The
+prelude's drivers run regions: `@async` (an async function returns a promise; each `await` goes
+on in a reaction job of `Promise.resolve(v)`: ECMAScript's Await), `@gen` (generator objects with
+`next`/`throw`/`return`, `yield*` delegation, and `[Symbol.iterator]()`), `@try` (try regions).
+The evaluator is proved against the transformed tree (as for the parser's other desugarings);
+that the tree means the source is tested only (`corpus/async.js` against node).
+
+`for … of` and spread over an object that is not an array (a generator, an object with a
+`[Symbol.iterator]` method, a `Map` or `Set`) run the iterator protocol (`eval::for_iter`,
+`eval::spread_iter`: `next`, `done`, `value`, and `return()` when the loop ends early): UNSPECIFIED
+in the spec (`specs.iter_obj`), tested only. `Symbol.iterator` is the hidden string key
+`"\uE000$iterator"` (there are no symbols). `Map` and `Set` (insertion order, SameValueZero),
+`WeakMap` and `WeakSet` are prelude classes.
+
 ### The demo
 
 `demo < script.js` prints what the script's `console.log` calls print; an uncaught exception
@@ -101,7 +170,8 @@ BYTE: CODE` (status 1), a budget as `out of steps`/`out of heap`/`too deep` (sta
 Statements: `var`/`let`/`const` (lists, initializers; `const` needs one), function
 declarations, `class` declarations (wave 30, below), `if`/`else`, `switch` (strict matching,
 fallthrough, `default` anywhere, `break`), `while`, `do … while`, classic `for` (with `var`,
-`let`/`const` or an expression in its head), `for (… of …)` over arrays and strings and
+`let`/`const` or an expression in its head), `for (… of …)` over arrays, strings and (wave 39)
+iterable objects, and
 `for (… in …)` over keys (wave 34), labelled statements with `break L`/`continue L`,
 `return`, `break`, `continue`, `throw`, `try`/`catch` (with or without a binding)/`finally`,
 blocks, expression statements, empty statements. Automatic semicolon insertion at newlines, before `}` and at the
@@ -120,13 +190,17 @@ parameters; destructuring (array and object patterns with defaults, nesting and 
 declarations, parameters, `for … of`/`in` heads and assignments; `this`;
 operators with ECMAScript precedence and associativity: `+ - * / %`, `& | ^ << >> >>>`,
 `== != === !==`, `< > <= >=`, `in`, `&& || ??` (short-circuit), `?:`, `= += -= *= /= %=
-&&= ||= ??= &= |= ^= <<= >>=`, prefix and postfix `++ --`, `! - + ~ typeof delete void`,
+&&= ||= ??= &= |= ^= <<= >>= >>>= **=`, `**` (wave 39: right-associative, tighter than `*`, not
+directly after a unary operator; the parser writes `a ** b` as a call of the hidden `@pow`,
+Math.pow's native), prefix and postfix `++ --`, `! - + ~ typeof delete void`, `await` (in an async
+function) and `yield`/`yield*` (in a generator),
 `instanceof`, comma, `.name`, `[i]`, optional chains `?.name`, `?.[i]` and optional calls
 `f?.()`/`o.m?.()`, calls (with `...spread` of arrays among the arguments), and `new`
 of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (`**` and `**=`, `>>>=`, class fields, generators, `async`, tagged templates)
+Anything else (class fields, `for await`, `await` inside a `switch`'s cases or in the rest of
+an optional chain, async generators, computed class method names, tagged templates)
 is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
@@ -138,7 +212,10 @@ Scoping is ECMAScript's in strict mode: `let`/`const` per block with the tempora
 name or a `const` throws.
 
 Built-ins: `String`, `Number`, `parseInt`, `isNaN`, `isFinite`, `Error`, `TypeError`,
-`RangeError`, `RegExp`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random` and the
+`RangeError`, `RegExp`, `Math.floor/ceil/abs/min/max/round/sqrt/trunc/sign/random`, (wave 39)
+`Math.pow/exp/log/log2/log10/sin/cos/tan/atan/atan2/hypot/cbrt` (the float crate's `transc`:
+special cases exact, results within one ulp of node, tested only), `Promise`, `queueMicrotask`,
+`Symbol.iterator`, `Map`, `Set`, `WeakMap`, `WeakSet` (the prelude) and the
 constants `Math.PI/E/LN2/LN10/LOG2E/LOG10E/SQRT2/SQRT1_2`,
 `Number.isInteger/isNaN/isFinite/isSafeInteger` and `Number.MAX_SAFE_INTEGER/MIN_SAFE_INTEGER/
 EPSILON/MAX_VALUE/MIN_VALUE/POSITIVE_INFINITY/NEGATIVE_INFINITY`, `JSON.stringify` (plain
@@ -486,7 +563,7 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and
   by the corpus, which the evaluator (proved to agree with the spec) runs as node does.
-- The evaluator's behaviour: the corpus (`corpus/*.js`, 34 programs: arithmetic, strings,
+- The evaluator's behaviour: the corpus (`corpus/*.js`, 44 programs: arithmetic, strings,
   closures, hoisting and the TDZ, control flow, exceptions with `finally`, arrays, objects, JSON,
   equality, Math and parseInt, recursion, sorting, linked structures, ASI, scope, an uncaught
   error; and from wave 24 `doubles` (fractions, NaN, Infinity, -0, rounding), `bitwise`,
@@ -494,7 +571,9 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   at the edges: exponents, 1e21, 5e-324, shortest digits); and from wave 30 `this_methods`,
 `prototypes`, `constructors`, `classes`, `spread_params`, `switch`, `optional`,
 `computed_keys`, `array_callbacks`, `string_affix`; and from wave 34 `regex`, `destructuring`,
-`syntax_more`, `accessors`, `library`, `library_edges`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`syntax_more`, `accessors`, `library`, `library_edges`; and from wave 39 `promises`,
+`microtasks`, `async`, `generators` (also iterables, Map/Set/WeakMap) and `exponent` (`**`,
+the elementary Math functions)). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
@@ -529,13 +608,21 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   separators re-parse to the same tree. None of that exists yet (the parser is proved total and
   in bounds only); it is a project of its own, not attempted here.
 - `run`, `start` and `Engine` are not connected to the evaluator's spec (no spec of the setup).
-- Not done in wave 34: `**` and `**=` (the float crate has no `pow`, so an exact result is not
-  available; left out), `>>>=`, `Math.pow/log/exp/hypot` (no float support), specs for `split`
-  and `JSON.stringify` (still UNSPECIFIED). The regexp methods and the library functions are
-  specified only through `rx_exec` (matching) and not as whole operations.
+- Not done (wave 34, still in wave 39): specs for `split` and `JSON.stringify` (still
+  UNSPECIFIED). The regexp methods and the library functions are specified only through
+  `rx_exec` (matching) and not as whole operations.
 - Only `regex::exec_spec`'s meaning is relied on: `regex::exec` itself is not called, because it
-  does not report the steps it used (its `ensures` has no clause bounding or returning the
-  budget consumed), so `rx_exec` drives `regex::run_machine` directly.
+  does not report the steps it used, so `rx_exec` drives `regex::run_machine` directly. Wave 39
+  was to add one `ensures` to `regex::exec` giving the steps used; it was not added: `exec`
+  returns an `Outcome` without the count, so no clause on it can give the count to a caller
+  without a new return value or a new spec function in `regex`, both outside the one clause
+  allowed. (`run_machine`'s `used` clause, which `rx_exec` uses, already bounds it.)
+- Wave 39's prelude (Promise, the async and generator drivers, Map/Set) is JavaScript run by the
+  proved evaluator: its *code* is not proved to be ECMAScript's algorithms; the job order and
+  results are tested against node only. The continuation transform (`src/cps.rt`) is proved
+  total (every function bounded by a depth budget) and nothing more.
+- The iterator protocol in the evaluator (`for_iter`, `spread_iter`) and the elementary Math
+  functions have no spec (UNSPECIFIED: `Agrees` holds trivially there).
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
 - The stack per depth unit is measured, not proved.
@@ -546,7 +633,22 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 ## Departures from ECMAScript
 
 - Numbers are ECMAScript's doubles, with one NaN (no operation of the language tells NaN
-  patterns apart). `**` is not supported, nor `Math.pow/log/exp`.
+  patterns apart). `**`, `Math.pow` and the other elementary functions are correctly rounded
+  except within about 2^-110 of a rounding boundary; V8's are not always (node gives
+  `10 ** -5` as 0.000009999999999999999, this engine 0.00001; node's `Math.hypot` differs from
+  the correctly rounded value on 14% of the tested pairs), so results may differ from node's in
+  the last place. `a **= b` evaluates the target's parts twice (as `<<=` already did).
+- Promises and async (wave 39): unhandled rejections are not reported; a promise's hidden state
+  is own properties with hidden names (U+E000 `$…`), so `Object.keys`, `for … in` and
+  `JSON.stringify` of a promise or generator object show them; the queue is drained only after
+  an entry ends normally. In an async function or generator: the `let` of a `for (let …)` head
+  whose body awaits is one binding for the whole loop (not one per iteration); a function
+  declared after an `await` in the same block is hoisted only within its region (it cannot be
+  called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
+  temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
+  Generators: a string's `for … of` runs over bytes. `Map`/`Set` iterators read entries by index,
+  so deleting an entry already visited during iteration skips the next one; lookups take linear
+  time; weak collections hold keys strongly. `Symbol` is only `{ iterator, asyncIterator }`.
 - Strings are byte strings (UTF-8 as written): `length`, indices, `slice`, `charAt`,
   `charCodeAt` count bytes; `<` compares bytes; `toUpperCase`/`toLowerCase` change ASCII letters
   only; `trim` removes ASCII white space only. So do the wave 34 additions: `padStart`/
@@ -580,7 +682,7 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   as constructors but still get a `prototype` property when it is read.
 - No ToPrimitive through user methods: `String(o)` and `o + ""` of an object do not call its
   `toString`/`valueOf` (they give `[object Object]`); call `o.toString()`.
-- Spread (`...x`) takes arrays only (strings and other iterables throw a TypeError). Default
+- Spread (`...x`) takes arrays and (wave 39) iterable objects; strings throw a TypeError. Default
   parameter expressions are evaluated at the top of the body, so they can see functions declared
   in the body (ES: a separate parameter scope). `o.k(args)` evaluates the arguments before
   reading `o.k` when `k` names a built-in method (as before this wave).
@@ -613,9 +715,10 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
 `src/`: `lex.rt` (lexer), `parse.rt` (parser), `heap.rt` (state and heap primitives), `ops.rt`
 (conversions, operators, the number model), `eval.rt` (evaluator), `builtins.rt`, `rx.rt`
 (regular expressions), `library.rt` and `methods.rt` (wave 34's library), `run.rt`
-(`run`, `Engine`), `print.rt`, `tests.rt`, `corpus.rt` (generated). `specs/`: `Heap.antt`,
+(`run`, `Engine`), `print.rt`, `cps.rt` (wave 39: the continuation transform), `prelude.rt`
+(generated from `gen/prelude.js`), `tests.rt`, `corpus.rt` (generated). `specs/`: `Heap.antt`,
 `Numbers.antt`, `Text.antt`, `Ops.antt` (conversions, operators, properties), `Builtins.antt`,
 `Eval.antt` (the big-step semantics), `Impls.antt`. `proofs/`: `Invariants.antt` (loop
 invariants, sizes), `Heap.antt` (lemmas), `Sem.antt` (lemmas for `Agrees` and loops),
 `Eval.antt` (hand proofs), `Console.antt`, `Rx.antt` (a lemma for the regexp binding). `corpus/`: programs and node's outputs. `gen/`:
-`corpus.py`. `demo/`: the Linux demo.
+`corpus.py`, `prelude.js` and `prelude.py`. `demo/`: the Linux demo.
