@@ -1635,3 +1635,41 @@ def computed_box(sheets, path, kin, its, inline, par, env):
     a = wins_b(env, sheets[1:], path, kin, its, inline)
     return resolve_b([uw if (uw is not None and uw[0] >= 2 ** 31) else (aw if aw is not None else uw)
                       for uw, aw in zip(u, a)], par, len(path))
+
+# ---- (Wave 46) ToBoxes.antt: a box style as boxes' Style (a dict of its fields; Len as (kind, v)).
+
+def rpx(v): return (v + 50) // 100
+
+def to_boxes(b, n):
+    def blen(l):
+        k, neg, v = l
+        return (k, 0 if neg else rpx(v)) if k in (1, 2) else (0, 0)
+    def bpad(l): return rpx(l[2]) if l[0] == 1 else 0
+    d = b["display"]
+    disp = d if d <= 4 else (2 if d in (6, 8, 10) else (0 if d == 20 else 1))
+    lk, _, lv = b["line_height"]
+    lh = rpx(lv) if lk == 1 else (rpx(capm(lv * b["font_size"] // 100)) if lk == 8 else 0)
+    bc = b["colour_top"]
+    for side in ["top", "right", "bottom", "left"]:
+        if b["border_" + side] > 0:
+            bc = b["colour_" + side]
+            break
+    base = b["base"]
+    out = dict(display=disp, border_box=b["box_sizing"] == 1, line_height=lh, font_size=rpx(b["font_size"]),
+               bold=base["weight"] >= 600, text_align=base["align"] if base["align"] <= 3 else 0,
+               white_space=base["white_space"] if base["white_space"] <= 4 else 0, color=base["color"],
+               background=base["background"], border_color=bc,
+               list_style={0: 1, 1: 2}.get(base["list_style"], 0), list_number=n)
+    for f in ["width", "height", "min_width", "max_width", "min_height", "max_height", "margin_top", "margin_right",
+              "margin_bottom", "margin_left"]:
+        out[f] = blen(b[f])
+    for side in ["top", "right", "bottom", "left"]:
+        out["padding_" + side] = bpad(b["padding_" + side])
+        out["border_" + side] = rpx(b["border_" + side])
+    return out
+
+BSTYLE_FIELDS = ["display", "width", "height", "min_width", "max_width", "min_height", "max_height", "margin_top",
+                 "margin_right", "margin_bottom", "margin_left", "padding_top", "padding_right", "padding_bottom",
+                 "padding_left", "border_top", "border_right", "border_bottom", "border_left", "border_box",
+                 "text_align", "line_height", "font_size", "bold", "white_space", "color", "background",
+                 "border_color", "list_style", "list_number"]

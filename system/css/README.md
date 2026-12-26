@@ -179,6 +179,7 @@ pub fn parse_inline_b(bytes: &[u8]) -> (Vec<Decl>, Vec<Vec<u8>>) // a style attr
 pub fn initial_box(vw: u32, vh: u32) -> BoxStyle                 // the root's parent; viewport in px
 pub fn ua_box() -> Sheet                                         // the user agent's box sheet
 pub fn ua_box_text() -> Vec<u8>                                  // its text
+pub fn to_boxes(b: &BoxStyle, list_number: u32) -> boxes::Style  // the plain data boxes lays out
 pub fn computed_box(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl],
                     parent: &BoxStyle, env: &[Var]) -> BoxStyle  // sheets[0] the user agent's
 pub struct Len { pub kind: u32, pub neg: bool, pub v: u32 }      // 0 auto, 1 px, 2 %, 7 none, 8 number, 9 normal
@@ -188,7 +189,9 @@ pub struct BoxStyle { pub base: Style, pub display: u32, pub width: Len, ... }  
 From a page to `boxes` input, per element, root first: `env = env_k(sheets, path, kin, its, d,
 parent_env)` and `b = computed_box(sheets, path, kin, its, d, &parent_box, &env)`, where
 `sheets = [ua_box(), parse_bw(page sheet, w), ...]`, `(d, its) = parse_inline_b(style
-attribute)` and `parent_box` is the parent's `b` (`initial_box(vw, vh)` for the root).
+attribute)` and `parent_box` is the parent's `b` (`initial_box(vw, vh)` for the root); then
+`boxes::Item::Open(to_boxes(&b, n))` with `n` the item's number in its `<ol>` (counted by the
+walk). Elements with `b.display == 3` (none) are skipped with their subtree by the caller.
 
 Values (`specs/BoxVal.antt`). A declared length is `neg << 31 | kind << 24 | magnitude`, the
 magnitude in hundredths (two fraction digits read, more ignored; saturating at 99999.99).
@@ -232,6 +235,22 @@ tt monospace; pre white-space pre; small, sub, sup smaller, big larger; u, ins u
 strike, del line-through; center and th centred; `a:link` blue and underlined; mark yellow; hr
 gray 1px inset border with margin 0.5em auto; fieldset 2px groove. It is a separate sheet from
 the cell browser's (html's `sy_ua_text`), which is unchanged.
+
+To boxes (item 4): `to_boxes(&b, list_number)` is exactly `boxes::Style` (`specs/ToBoxes.antt`;
+css depends on `//boxes`, read only). Lengths are rounded from hundredths to whole px (halves
+up); a negative px or % (margins) becomes 0, as boxes' `Len` has no sign; auto, none (max-*)
+and the other kinds become boxes' auto (kind 0). Paddings: px rounded, a % becomes 0 (boxes
+takes px only). display: 0..4 as they are, inline-flex, inline-grid, inline-table as
+inline-block (2), contents as inline (0), flex, grid, table, the table parts and flow-root as
+block (1). line-height: px rounded, a number times the font size, normal as 0. `bold` is
+weight 600 and up; text_align and white_space are the cell style's (0 if out of range);
+border_color is the colour of the first side (top, right, bottom, left) with a width, else the
+top's; list_style 0 disc, 1 numbered, 2 none become 1, 2, 0; `list_number` is the caller's.
+**`visibility: hidden` is not represented**: boxes' `Style` has no field for it and draws text
+whatever its colour's alpha; the caller has `b.base.visibility` (1 hidden) and must keep the
+element's space and skip its painting itself (or a later boxes adds a flag). Font family,
+italic, decoration lines, text-transform, border styles and the item-5 properties have no
+boxes counterpart and are dropped by `to_boxes` (they stay in `BoxStyle`).
 
 ## Proved
 
