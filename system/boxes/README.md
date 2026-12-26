@@ -409,6 +409,21 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   of the recursion, seven `unfolding … grind_qf` answers in `proofs/Compose.antt`). Lemma
   `layout_full-plain`: `plain items ≡ true → layout_full fm items vw vh root ≡ layout fm items vw
   root`.
+- Wave 59: `layout_full`'s clause **`words`**, for every page and font: `words_text result.text
+  result.frags ≡ result.text`: the word frags show the layout's text, each byte once, in order
+  (theorem `layout_full-words`, `lemmas/Full.antt`; the code's `len()` gives the text's length
+  below 2^64, the theorem's one premise). Proof: the frags tile the text (`Tiled`, `TlS`: words in
+  frag order, each starting where the one before ended, offsets compared up to saturation at
+  2^64 - 1, `Eqs`); every run keeps the machine's `CI` with an inline-block's or table's token as
+  one word holding its nested run's text (`ci-atom_run`, `ci-push_token`); `drive-t` by induction
+  on the fuel: splicing nested runs that tile in at their tokens keeps the tiling (`splice-t`,
+  using `tls-mv`: moving a run's words by the token's offset), and so do relative offsets
+  (`place_rels-t`), absolutely positioned runs appended with their text (`place_abss-t`,
+  `tiled-add_sub_t`), tables (captions and cells appended with their text, cells moved
+  vertically, `table-t`) and the plain machine (`flow_only-t`, `layout-t`). Which bytes the text
+  holds (the visible text in document order, as `covered` says for plain pages) is **not**
+  proved for pages with the new features: a table's captions come first, an absolutely
+  positioned box's text after its run's.
 - Wave 56: `layout_full`'s clauses **`plain`**, **`placed`**, **`covered`**, **`floats`**,
   **`clear`**, each conditional on `specs.plain items ≡ true` (`specs/Compose.antt`: no element
   with `display` 2 or ≥ 5 and no `position` other than static): then the result is
@@ -439,6 +454,15 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
 Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's level is a forest
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
+
+### The theorems' wording, wave 56 → wave 59
+
+| clause | wave 56 | wave 59 |
+|---|---|---|
+| `layout_full`: first clause | `result ≡ specs.layout_full …` held only through `plain` (no spec function for the rest) | `result ≡ specs.layout_full fm items vw vh root` on every page (`specs.layout_full` now specifies tables, inline-blocks and positioning) |
+| `layout_full`: plain, placed, covered, floats, clear | `specs.plain items ≡ true → …` | unchanged |
+| `layout_full`: words | did not exist | `words_text result.text result.frags ≡ result.text` (no premise) |
+| `layout_with`, `layout`, `hit`, `hit_at`, `display_list`, `paint_list` | as below | unchanged |
 
 ### The theorems' wording, wave 53 → wave 56
 
@@ -535,8 +559,8 @@ formatting context's root).
 - **Wave 56, only tested (no theorem)**: everything `layout_full` does on a page that is not
   `plain`: that inline-blocks, tables, positioned boxes are placed as described above; that the
   cells of a row do not overlap and stay inside the table horizontally, that rows do not overlap,
-  that every word of a cell lies in its cell; that every text byte is still shown once (the
-  `covered` statement) when nested runs are spliced; that a fixed box stays put under scroll
+  that every word of a cell lies in its cell; that the text the words show (each byte once, in
+  order: proved in wave 59, `words`) is the visible text of the items; that a fixed box stays put under scroll
   (painting with scroll 0 is in the code, not in a theorem); that `distribute` sums to the
   table's inner width. Evidence:
   - `model/model.py` ports `layout_full` (`drive`, `table`, `place_abs`, …) and the new painter;
@@ -567,11 +591,10 @@ formatting context's root).
   the same layer paints in document order.
 - **Clearance and containment are not theorems** (see "only tested"), nor is "a block
   formatting context's box misses the floats of its context".
-- **Wave 56: no theorem for the new features** (see "only tested"). `layout_full` has no spec
-  function for non-plain pages (it is not `specs.layout` of anything); a spec would need the
-  machine's state to carry nested runs (`Placed` with a forest inside a piece) and a `covered`
-  invariant across splicing. The theorems that stay unconditional are `hit`/`hit_at` `deepest`
-  and `display_list` `inside`.
+- **Wave 56 features, wave 59 state**: `layout_full ≡ specs.layout_full` on every page and the
+  words tile the text (`words`), but placement (`Placed`, `FloatsOk`, `LinesClear` with nested
+  runs) and the identity of the text (which bytes, in document order) are proved for plain pages
+  only (see "only tested").
 - **Tables, missing**: `rowspan` (cells span one row), `border-collapse` (always separate),
   `table-layout: fixed` (always automatic), `vertical-align: baseline` for cells (laid out as
   top), percentage cell/column widths (auto), `<col>` widths (columns are skipped), caption
