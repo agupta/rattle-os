@@ -2306,3 +2306,41 @@ From `image` on the display:
   `\xEE\x80\x80aw` (that is the parser's temporaries' namespace: a ReferenceError at run time).
 - **`+` on the prelude's hidden strings (symbols) throws since wave 49**: build them with
   `"…".concat(…)` in gen/prelude.js.
+
+## From the html crate (wave 55, htmltok)
+
+- **Byte machines over `foldl` prove themselves**: write each parser as a record state plus a
+  `step : S → ℕ → S` spec of nested `cond`s, the code as `for &b in bytes { s.step(b) }` with
+  one method per spec function, and the loop invariant `foldl step now.s now.b-iterator ≡
+  foldl step s0 now.bytes.now` (a local `Vec` is `now.toks` without `.now`). With that shape the
+  default tactic proved the whole tokenizer (53 states), the decoders, the charset extractor
+  and the srcset/sizes readers without one hand proof.
+- **Factor compound range tests into named predicates** (`is_lead u = leb 55296 u && leb u
+  56319`, with a code helper `fn is_lead(u) -> bool`): an `if a && b {} else if c && d {}` chain
+  left a goal the tactic could not close, though every fact was in `known`; the same chain over
+  single booleans went through.
+- **Keep code arithmetic free of facts the tactic cannot see**: a struct field has only its
+  type's range, so `(self.hs - 55296) * 1024` needs an invariant. Store what keeps the
+  arithmetic in range (`hs = u - 55295`, 0 for none, so `hs - 1` is safe after `hs != 0`),
+  widen to `u64`, and clamp with a spec function both sides share (`ent_cp`: out of range is
+  U+FFFD) instead of a `requires`.
+- **Caps must be in the spec too**: a code-only `if k < 6 { k += 1 }` guard against overflow
+  makes code ≢ spec. Put the cap in the spec (`cond (ltb s.nc H_CAP) (s.nc + 1) H_CAP`) or a
+  guard into the spec's condition (`ltb s.k 7 && …`).
+- **An identity theorem without an invariant**: write the decoder so that `out ++ seq` is the
+  input read so far in every branch (in a lead-byte branch write `s.out ++ s.seq ++ [b]` even
+  though `seq` is empty there). Then one case split per step (`bcs` on each `cond` test, `rw
+  (c1, c2, …) refl`), a sticky error flag (`run-bad`), and list induction over `foldl` give
+  `utf8_ok l ≡ true → from_utf8 l ≡ l` (`html/proofs/Encoding.antt`).
+- **Mutation checks come in three kinds**, and a wave should have each: code only (the dev check
+  must refuse: code ≢ spec), spec and code together (a test must fail: the spec means the wrong
+  thing), and spec and code together breaking a theorem in proofs/ (the dev check and the build
+  refuse; the dev check also reads proofs/*.antt).
+- **Spec names are global across a crate's `pub from X use *` modules**: a second `CAP` in a
+  new spec module clashes with Entity's; grep `^abbrev pub NAME :` before adding.
+- **`data` is a reserved word in AnTT**: it cannot name a spec function (the tokenizer's data
+  state is `data_step`).
+- **Python's `html.parser` makes a weak oracle for a standard tokenizer**: it keeps CR and NUL
+  and duplicate attributes, and reads markup inside title/textarea. Write a separate reference
+  tokenizer (`html/model/reftok.py`), check hand-worked cases against it, and use `html.parser`
+  for information only.

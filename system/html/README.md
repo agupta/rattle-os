@@ -977,21 +977,30 @@ block of its own, as before); a linked sheet's `media` attribute, `@import` (lis
 rel="alternate stylesheet">` (only a `rel` that is exactly `stylesheet`, in any case, counts);
 `color: initial` gives css's initial black, not doc's colour.
 
-CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25) and the wave 37 properties above; scripts; images inline in text (an image is a block of its own), `srcset`,
-`picture`, `width`/`height`; table layout
+CSS beyond bold, italic, `white-space: pre` (wave 23), colour, background, underline, line-through, alignment and left margin/padding (wave 25) and the wave 37 properties above; scripts; images inline in text (an image is a block of its own), `srcset` in the document (wave 55's
+`pick_source` chooses a candidate, but the builder still shows `src`), `picture`/`source`, `width`/`height`; table layout
 (column widths, `colspan`, `rowspan`: a row is its cells joined by ` | `); `ol`'s `reversed` and
 `type`, `li`'s `value`; controls outside forms (a `select`'s options outside a form show as text), `multiple`, `optgroup`, `form=`; `iframe`/`object`
 content; HTML5's implied end tags and the adoption agency (tag soup is read tag by tag: an
-unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); character encodings
-other than UTF-8 and `<meta charset>`; named references outside the table, references without `;`,
-and the Windows-1252 mapping of `&#128;`–`&#159;`; `<base href>`; the `hidden` attribute; `textarea`/`title` RCDATA (markup inside `<title>` is parsed as tags);
+unclosed `<b>` ends at the end of its block, an unclosed `<p>` ends at the next block tag); encodings other than
+UTF-8, windows-1252 and UTF-16 (wave 55: their labels fall back to windows-1252), and any decoding
+at all on the old entry points (`tokenize`, `page*`: bytes as UTF-8); `<base href>` in the document
+(`base_href` gives it, links still resolve against the page's address); the `hidden` attribute;
 resolution of internationalised host names.
 
 ## What is proved
 
 The build checks all of this (`tools/rbuild build //html/...`).
 
-- `tokenize`: `result ≡ specs.tokenize bytes`, for every input (no `requires`).
+- `tokenize`: `result ≡ specs.tokenize bytes`, for every input (no `requires`); since wave 55
+  `specs.tokenize` is the standard's tokenizer states as a byte machine (`specs/Token.antt`,
+  above), and every method of `src/lex.rt` equals its spec function.
+- (Wave 55) Character references: `decode` and `decode_refs` equal `specs/Entity.antt`'s
+  `decode`/`decode_refs` over the standard's full table of 2231 names (longest match, the
+  attribute exception, numeric references with the C1 table): see "Character references".
+- (Wave 55) Encodings: every function of `src/encoding.rt` equals its spec; the identity theorems
+  `utf8-identity`, `page-identity`, `utf8-not-fe-ff` (`proofs/Encoding.antt`).
+- (Wave 55) Head metadata: every function of `src/head.rt` equals its spec (`specs/Head.antt`).
 - `decode`, `ascii`, `resolve_url`, `remove_dots`, `transform`, `parts`, `recompose`,
   `link_target`: each equal to its spec. `resolve_url` is the RFC's §5.2.2 algorithm, with
   §5.2.3 `merge` and §5.2.4 `remove_dot_segments` written as in the RFC (`specs/Url.antt`);
@@ -1077,7 +1086,10 @@ The build checks all of this (`tools/rbuild build //html/...`).
 
 ## Only tested
 
-`src/tests.rt` and `src/pages.rt` (46 tests, `tools/rbuild test //html:all`).
+`src/tests.rt`, `src/pages.rt` and, since wave 55, `src/enttests.rt` (every name of the
+reference table), `src/toktests.rt` (373 tokenizer cases), `src/enctests.rt` (771 decoder and
+sniffing cases), `src/headtests.rt` (49 head metadata cases): 231 tests,
+`tools/rbuild test //html:all`.
 
 - All 42 normal and abnormal examples of RFC 3986 §5.4.
 - Eight pages written for the tests (`model/pages/`: an example.com-shaped page, nested lists
@@ -1102,16 +1114,28 @@ The build checks all of this (`tools/rbuild build //html/...`).
 
 The model avoids the places where `html.parser` differs from this crate by design: references
 without `;`, names outside the table, C1 numeric references, unfinished markup at the end of
-the input.
+the input. Since wave 55 the model also reads `title`/`textarea` as RCDATA and `xmp`, `iframe`,
+`noembed`, `noframes` raw, as html's tokenizer does (html.parser reads only `script` and `style`
+so).
 
 ## Not established
 
-- That the spec tokenizer agrees with the HTML standard's tokenizer. It is simpler, and the
-  tests compare it with `html.parser` on the pages above only.
+- That the spec tokenizer (`specs/Token.antt`) is the HTML standard's tokenizer. It is written
+  from the standard's states, and checked against 373 cases (100 worked out by hand) and a
+  separate reference tokenizer, but not proved equal to the standard's text, which is prose. Known
+  departures: the eleven DOCTYPE states are one (a DOCTYPE token keeps its content as written,
+  with no name, public or system identifier and no force-quirks flag); with no tree builder, the
+  switch into RCDATA/RAWTEXT/script data/PLAINTEXT goes by the start tag's name alone (also in
+  svg/math, and `noscript` as with scripting off), and `<![CDATA[` is always a bogus comment
+  (the standard's answer outside foreign content); a script the input ends in is dropped; parse
+  errors are not reported.
+- That `utf8_ok` is UTF-8's well-formedness (it is the decoder's "no error"; tested against
+  Python's strict decoder), and that the label lists are the Encoding standard's (copied by
+  hand, not generated: there is no local copy of its table).
 - That `ascii`'s table is complete for "obvious equivalents". It is a choice (and since wave 11
   pages do not use it).
-- That a page's bytes are valid UTF-8: they are kept as they come, and doc's layout shows
-  ill-formed sequences as U+FFFD.
+- That a page's bytes are valid UTF-8 on the old entry points: they are kept as they come, and
+  doc's layout shows ill-formed sequences as U+FFFD (the wave 55 entry points decode them).
 - Anything about speed or memory. Work is linear in the page apart from `Vec` copies, but this
   is not proved.
 - That link-line labels are the text of their link. Labels are excluded from `text`, and
@@ -1128,3 +1152,67 @@ the input.
   page whose `title` comes first, is that heading).
 - That the styles shown are those of the page's tags (tested only; the theorems say mark-up adds
   and drops no word and that spans come from hrefs in order).
+
+## What changed downstream (wave 55)
+
+Every public function keeps its signature and its `ensures`. These spec functions give other
+results now:
+
+- `specs.tokenize` (now `specs/Token.antt`; `specs/Lex.antt` re-exports it with `step`, `lstart`,
+  `w_style`, `w_script`). dom (`specs/Build.antt`, `specs/Lib.antt`) and nav (`lemmas/Html.antt`)
+  use it only as an opaque function, and their proofs go through unchanged. What it gives
+  differently is listed under the tokenizer above.
+- `specs.decode` and `specs.decode_refs` (the full reference table, the C1 table, the attribute
+  exception). `specs.tokenize` uses them, so text and attribute values with references
+  outside the old 21 names, or without `;`, decode differently.
+- Through `specs.tokenize`: `specs.to_document*`, `page*`, `title_of`, `forms`, `sheet_links`,
+  `scripts`, and the rest that read tokens, for pages that hit any of these differences.
+- Removed: the old tokenizer's spec functions in `specs/Lex.antt` and the `Refs` machine and
+  21-name table in `specs/Entity.antt` (no other crate imported them).
+
+Test outputs that moved: one, html's `pages::page_inline` (`model/pages/inline.html` has `<b>`
+inside its `title`, which is now RCDATA, so the first heading reads `# Inline <b>styles</b> and
+links`; `model/model.py` was taught RCDATA/RAWTEXT and `src/pages.rt` regenerated). dom, nav,
+render and desktop tests pass unchanged (`tools/rbuild test //...`), and so does `make test`
+(below).
+
+## Mutation checks (wave 55)
+
+Each was applied, checked, and undone (all caught):
+
+| # | Mutation | Kind | Caught by |
+|---|----------|------|-----------|
+| M1 | `c1`: 0x80 → U+20AD (code only) | code ≢ spec | `entity-c1` goals |
+| M2 | `longest`: `<` → `<=` (code only) | code ≢ spec | `entity-longest` loop goal |
+| M3 | `is_rcdata` without `textarea` (code only) | code ≢ spec | `lex-is_rcdata` goals |
+| M4 | UTF-8 lower boundary after E0: 0xA0 → 0x80 (code only) | code ≢ spec | `encoding-impl-U8-lead` goals |
+| M5 | `dens` ignores the slot width (code only) | code ≢ spec | `head-dens` goals |
+| M6 | UTF-8 error does not set `bad` (spec and code) | theorem | `proofs/Encoding.antt` (`lead-ok`/`step-ok` no longer type) |
+| M7 | `textarea` not RCDATA (spec and code) | meaning | `toktests::tokens_009` |
+| M8 | windows-1252 without the C1 table (spec and code) | meaning | `enctests::w1252_00`, `page_00` |
+| M9 | refresh URL: single quotes kept (spec and code) | meaning | `headtests::refresh_contents` |
+| M10 | duplicate attributes kept (spec and code) | meaning | `toktests::tokens_003` |
+
+## What dom's tree builder should do next
+
+html now gives the standard's tokens; dom's builder (dom `specs/Build.antt`) is still html's
+simple nesting rules (`sy_keep`, `sy_autoclose`, `sy_void`), not the standard's tree
+construction. Next, in order of what pages need:
+
+1. The implied `html`, `head` and `body` elements (the "initial", "before html", "before head",
+   "in head", "after head" modes): text and body elements before `<body>` open `body`; `meta`,
+   `link`, `title`, `style`, `script`, `base` go to `head`; a second `html`/`body` start tag
+   merges its attributes.
+2. The tokenizer switch driven by the tree builder: then RCDATA/RAWTEXT apply only in HTML
+   content (`svg`/`math` `title` and `style` are markup), `noscript` follows the scripting flag,
+   and `<![CDATA[` is CDATA in foreign content. This needs html's tokenizer to take the
+   builder's "adjusted current node" (a new entry point, e.g. a tokenizer step that takes the
+   switch from the caller).
+3. "in body": implied end tags (`p` closed by block starts, `li`/`dd`/`dt`/`option` closed by
+   their siblings), the list of active formatting elements and the adoption agency algorithm
+   (`<b><i></b></i>`), `isindex`/`image` oddities, foster parenting.
+4. "in table", "in table body", "in row", "in cell", "in caption", "in column group",
+   "in select", "in select in table", "in template", "in frameset", "after body",
+   "after after body": the insertion modes it lacks entirely.
+5. Quirks mode from the DOCTYPE (needs the DOCTYPE's name and identifiers, which html's single
+   DOCTYPE state does not split out yet).
