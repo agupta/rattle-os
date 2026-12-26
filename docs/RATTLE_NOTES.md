@@ -1938,3 +1938,29 @@ From `image` on the display:
   Map, async drivers): load it only when the program names one of its globals, so every old
   program keeps its exact steps and heap. A class method named by a string (`"@k"() {}`) is not
   supported by this parser: assign `C.prototype["@k"] = function () {…}` after the class.
+
+## From the dom crate (wave 41, domasync)
+
+- **A later script's top-level `function f` does not replace an existing global `f`** in the
+  engine (`run_more`: `<script>function f(){return 1}</script><script>function f(){return
+  2}</script>` then `f()` gives 1; node gives 2). That is how the wave 38/39 merge broke: dom's
+  prelude declared `function Promise`, which lost to the engine's `var Promise` (its prelude runs
+  first, because dom's prelude names `Promise`), while dom's `Promise.prototype.then = …` and
+  `Promise.resolve = …` assignments did take effect, on the engine's prototype: engine
+  constructor plus dom `then` (reading `__s`, not the hidden `$s`) lost every reaction. To replace
+  a global from a later script, assign it (`fetch = function …`); to stub one in a test page, the
+  same.
+- **Rejecting a host promise with a chosen value**: `Engine::settle(p, Reply::RThrow(m))` only
+  makes an `Error` of message m. Settle with `Reply::RVal(q)` where q is a promise the page made
+  rejected (`Promise.reject(new TypeError(…))`): p adopts it, two jobs later.
+- **A loop in a function with `ensures spent` that calls engine entries** (`run_jobs` in a
+  `while`) needs the loop invariant `Spent now.args.e.old.st now.e.old.st` in
+  proofs/Invariants.antt and a measure (`now.fuel`); the build prints the record to fill.
+- **node as a browser-like reference for promise order**: `vm.createContext(g, { microtaskMode:
+  'afterEvaluate' })` gives the context its own microtask queue, drained after each
+  `runInContext`; `vm.runInContext('', ctx)` after a callback called from outside (a listener, a
+  timer) is the microtask checkpoint. `queueMicrotask` is node's, not the context's: define it in
+  the context (`Promise.resolve().then(f)`).
+- **Measuring steps and heap**: a temporary demo mode that prints `e.st.steps`, `e.st.used` and
+  `e.pending_jobs()` around a `run_script` told the cost of a loop iteration (about 6 steps) in
+  one build, which sized the budget-cut tests; restore the demo afterwards.

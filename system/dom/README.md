@@ -146,15 +146,12 @@ What scripts can use, in ordinary syntax:
   location and cookie text.
 - `take_net(engine) -> Net` takes the requests and asks (and leaves `loc`, `cookie` and `next`).
   `set_cookie_text(engine, text)` updates what `document.cookie` reads.
-- `drain(engine, errors) -> exhausted` runs the promise jobs queued (`__drain()`); nav calls it
-  after every script, event and timer.
+- `drain(engine, errors) -> exhausted` runs the promise jobs still queued; nav calls it after
+  every script, event and timer. (Wave 41: see below; it no longer runs `__drain()`.)
 - `net_done(engine, id, status, headers, body, url, why, errors) -> exhausted` answers request
-  `id`: status 0 means failed (`why` says why); then drains.
-- `NET_PRELUDE` (script source run after `PRELUDE` by `engine_for`): a job queue (`__job`,
-  `__drain`, at most 100,000 jobs a drain; a job that throws is logged `error: promise job: uncaught: …`); `Promise` (constructor with `resolve`/`reject`,
-  `then`, `catch`, `finally`, `Promise.resolve`, `Promise.reject`, `Promise.all`; a thenable
-  returned from a handler is followed); `JSON.parse` (`__json`: objects, arrays, strings with
-  escapes, numbers, `true`, `false`, `null`; throws `SyntaxError`); `Headers` (`get`, `has`, case
+  `id`: status 0 means failed (`why` says why); then the jobs run. (Wave 41: see below.)
+- `NET_PRELUDE` (script source run after `PRELUDE` by `engine_for`). Wave 38 had its own job queue,
+  `Promise` and `JSON.parse` here; wave 41 removed them (the engine's are used). It has `Headers` (`get`, `has`, case
   insensitive); `Response` (`status`, `ok`, `statusText`, `url`, `headers`, `text()`, `json()`,
   promises); `fetch(url, { method, body, headers })`; `XMLHttpRequest` (`open(method, url)`,
   `setRequestHeader`, `send(body)`, `readyState`, `status`, `responseText`, `onload`, `onerror`,
@@ -163,6 +160,40 @@ What scripts can use, in ordinary syntax:
   `fetch` with `TypeError("Failed to fetch: WHY")` and calls `onerror`.
 - Keys added by `gen/keys.py`: `location`, `history`, `cookie`, `reload`, `assign`, `replace`,
   `back`, `TypeError`.
+
+### Engine promises (wave 41, `src/page.rt`, `src/host.rt`, `specs/Host.antt`)
+
+The hand-over of script's README (wave 39): dom keeps no promise machinery of its own.
+
+- `Promise`, the microtask queue, `queueMicrotask`, `JSON.parse`, `async`/`await` are the
+  engine's (script's prelude and proved queue). Every entry into the engine that ends normally
+  (`run_more`, `call`, `settle`, `run_jobs`) drains the queue, so jobs run after each script,
+  each listener (between listeners of one event, as in a browser), each timer and each answer.
+- `fetch(url, { method, body, headers })` is JavaScript that computes the method, body and
+  header lines (as in wave 38) and returns `__fetch(method, url, body, headers)`. `engine_for`
+  binds `__fetch` with `Engine::bind_async(b"__fetch", ID_FETCH)`: a call makes a pending engine
+  promise p, calls host function `ID_FETCH` (`DomHost::fetch_send`) with `[p, method, url, body,
+  headers]` and returns p. `fetch_send` notes the request as `__net` does (`net_send` on the
+  arguments after p) and keeps `Wait { id, p }` on `DomHost::waits` (new field); past
+  `max_items` it throws `TypeError`, which rejects p.
+- `net_done` for an id on `waits` takes it off and settles p with `Engine::settle`: for a status
+  other than 0, with the `Response` made by `__response(status, headers, body, url)` (called
+  through `Engine::call`); for status 0, with `__fail(why)`, a promise rejected with
+  `TypeError("Failed to fetch: why")`, which p adopts. (`settle` rejects only with an `Error` of a
+  message, `Reply::RThrow`; adopting costs two jobs before p's reactions run, and nothing else is
+  queued then.) For any other id (an XHR) it calls `__net_done(id, status, headers, body, url,
+  why)` through `Engine::call`, which runs the request's handlers. An id that waits for nothing,
+  or a second answer, changes nothing. Strings are made with `Engine::string`; no source text is
+  built any more (wave 38 ran `run_more` on generated source for each answer).
+- `drain` runs `Engine::run_jobs` while jobs wait, at most as many rounds as there were jobs when
+  it started. A job that throws (only a `queueMicrotask` callback can: promise reactions catch)
+  stops the engine's drain; `drain` logs `promise job: uncaught: …` and goes on with the next.
+  When a budget runs out, the jobs not yet started stay queued (`Engine::pending_jobs() > 0`) and
+  `drain` returns true. The job that was running when the budget ran out is lost: it left the
+  queue when it started, so the promise it would have settled stays pending.
+- nav's `script_tick` (one change, forced: no other entry reaches dom on an idle tick) now gives
+  the tick's `EVENT_STEPS` and calls `drain` when `pending_jobs() > 0`, before the timers that are
+  due (which then share those steps), so a cut drain goes on at the next tick.
 
 ### Demo (`demo/`)
 
@@ -366,6 +397,12 @@ That answer is written with the abstract operations above:
   `setInterval`: `add_timer` with `every`; `clearTimeout`/`clearInterval`: `clear_timer`;
   `removeEventListener`: `unlisten`; `listen` now skips duplicates (`l_any`);
   `currentTarget` and `stopImmediatePropagation` in `ev_get`/`ev_method`.
+- (Wave 41) `__fetch` (`ID_FETCH`): `fetch_send` (`host-impl-DomHost-fetch_send`): the request
+  is exactly `net_send`'s on the arguments after the promise, and the promise is kept with the
+  id the request got (`h.net.next`); past the budget a `TypeError` and nothing kept. The
+  contract `host-impl-Host-for-DomHost-answer` gained one case, `eqb id ID_FETCH`, in front of
+  its last (`RUndef`); every earlier case is word for word the same, so every id that answered
+  before answers as before (a restatement by addition: listed).
 
 So the effect of each DOM call a script makes is proved, both on the tree and on the log,
 listener and timer lists. Combined with script's own `Agrees` theorems (still all proved), a
@@ -418,6 +455,11 @@ old definition. Every `Agrees` theorem is still proved, unchanged in statement.
 - `engine_for` `budget`: an engine made has at most `limits.steps` steps and heap limit
   `limits.heap`. `load_page` `budget`: the engine returned has at most `limits.script.steps`
   steps left and heap limit `limits.script.heap` (loop invariant `page-load_page`).
+- (Wave 41) `engine_for` keeps its `budget` clause with `bind_async` added; `spent` on the
+  rewritten `drain` (loop invariant `page-drain`), `net_done`, and the new `take_wait`,
+  `push_str`, `call_global`. Every clause of dom keeps its wording; nav's (`spent`, `budget`,
+  `script_net`'s `padlock`/`refused`/`marks`, `run_one`'s `ran`, …) are untouched and still
+  proved.
 
 ### Mutation checks
 
@@ -450,6 +492,14 @@ with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the 
 | M22 (wave 35) | `replaceChild` skips its NotFoundError check | `api-impl-Dom-replace_child` fails |
 | M23 (wave 35) | `innerHTML` read gives `outer_full` | `host-impl-DomHost-node_get2` fails |
 | M24 (wave 38) | `document.cookie = …` kept past `max_items` | `host-impl-DomHost-cookie_set` fails |
+| M25 (wave 41) | `fetch_send` keeps the promise under id + 1 | `host-impl-DomHost-fetch_send` fails |
+| M26 (wave 41) | `fetch_send` passes the promise on to `net_send` (`args`, not the rest) | `host-impl-DomHost-fetch_send` fails |
+| M27 (wave 41) | `Host::call` answers `ID_FETCH` with `net_send` | `host-impl-Host-for-DomHost-call` fails |
+| M28 (wave 41) | `drain` adds a step before each `run_jobs` | `page-drain` (`spent`) fails |
+| M29 (wave 41) | `net_done` adds a step before `settle` | `page-net_done` (`spent`) fails |
+| M30 (wave 41) | `engine_for` adds a step after `bind_async` | `page-engine_for` (`budget`) fails |
+| T1 (wave 41, not a proof) | `take_wait` takes the first promise whatever the id | the build passes; `page_network` and `page_async_network` fail |
+| T2 (wave 41, not a proof) | nav's `script_tick` never resumes waiting jobs | the build passes; nav's `promise_jobs_resume_on_ticks` fails |
 
 ## Only tested
 
@@ -460,7 +510,7 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   structural checks. `nesting_rules` and `builds_a_tree` cover the rules above.
 - **Same page**: `html::page(serialize(build(tokenize(p)))) == html::page(p)`. The test is
   `page_unchanged_corpus`, comparing `doc::print` text. There are 0 differences on the 12 pages.
-- **Scripts against node**: `script_corpus_matches_node` checks 20 script pages in
+- **Scripts against node**: `script_corpus_matches_node` checks 22 script pages (wave 41: 21-22 added) in
   `corpus/script/` (text, attributes, classList, create/insert/remove, selectors, events with
   bubbling, preventDefault and stopPropagation, timer order, DOMContentLoaded and load, errors and
   external scripts, the tree rules, forms, children, a counter, a todo list, alert). Each page,
@@ -496,6 +546,21 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   `document.cookie`, `__net`) is within `Host`'s proved contract (`answer`, `h_set`: `net_send`,
   `cookie_set`, `go_to`, `loc_get`), like every other binding; what the prelude's script code
   does is only tested.
+- (Wave 41) **Engine promises**: `page_network` (wave 38's test, unchanged, passes again);
+  `page_async_network` (`async`/`await` with `fetch` and `json()`, a refused fetch caught in an
+  async function, `waits` filled and emptied, an answer twice or to an unknown id ignored, a 404
+  answer); `page_jobs_resume` (a budget cut leaves jobs queued; a drain without steps keeps them;
+  after `add_steps` they run; the cut job is lost: 9 of 10 finish); nav's
+  `promise_jobs_resume_on_ticks` (the queue left by the load shrinks at the next tick and is empty
+  after more). The promise order against node: corpus pages `21-promises` (then/catch/finally,
+  all/race/allSettled, thenables, `queueMicrotask`, jobs after a script, after
+  `DOMContentLoaded`, after each timer and between two click listeners) and `22-async` (async
+  functions and methods, `await` in a loop and in try/catch/finally, a timer awaited, a class, a
+  `Map`, a regular expression): 0 differences (22 pages). `gen/refdom.js` now runs its context
+  with its own microtask queue (`microtaskMode: 'afterEvaluate'`) and drains it after each
+  listener and timer (`checkpoint`), as a browser does; the 20 older pages are unchanged by that.
+  tests/web.py's `/net/async.html` (an async function awaiting `fetch` and `json()`, with a class,
+  a `Map`, regular expressions and spread), pixel-checked (dump `async`).
 - (Wave 29) **The wiring rules**: `link_node`, `control_node` and `key_number` are tested through
   nav's `scripts_of_a_page` and tests/web.py's scripted page (pixel-checked).
 
@@ -539,10 +604,24 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   agreeing with html's numbering of controls (`forms_of`) is not proved (html counts controls
   in the token stream, `control_node` in the tree, which the tree builder can reorder in
   misnested markup).
-- (Wave 38) **The prelude** (promises, `JSON.parse`, `fetch`, `Response`, `XMLHttpRequest`) is
-  script source with no spec: its order of jobs and its results are tested only. `async`/`await`
-  and synchronous XHR are not done; unhandled rejections are silent; `JSON.parse` gives `?` for a
-  `\u` escape of 128 or more (strings are bytes).
+- (Wave 38) **The prelude** (`fetch`, `Response`, `XMLHttpRequest`) is script source with no
+  spec: its results are tested only. Synchronous XHR is not done. (Wave 41: promises, their order
+  and `JSON.parse` are now the engine's, with script's specs and proofs.)
+- (Wave 41) **Unhandled rejections are not reported** (no `web: console: Uncaught (in promise)
+  …` line): the engine does not expose them (script's README lists them as not reported), and
+  dom cannot see a promise's hidden state. Needed from script: a way to learn the rejections
+  still unhandled after a drain (for example `Engine::take_unhandled() -> Vec<Value>`).
+- (Wave 41) **A rejection by value**: `Engine::settle` rejects only with an `Error` of a message
+  (`Reply::RThrow`), so a failed `fetch` is settled with a rejected promise that p adopts (two
+  jobs more; no other job is queued at that point, so no order a page can see changes). A
+  `Reply` that rejects with a given value would remove this.
+- (Wave 41) **No theorem about `net_done` and `drain`** beyond `spent`: that the promise settled
+  is the one `fetch` returned for that id is by construction (`waits` filled by the proved
+  `fetch_send`, taken by `take_wait`), not stated. A job that throws inside the drain that ends a
+  `run_more` makes that `run_more` end `Uncaught`, so it is logged as `script: uncaught: …`
+  (attributed to the script) and the jobs after it run at the next `drain`. A listener or timer
+  that throws leaves its jobs queued until the next entry (a browser runs them at once); the
+  corpus pages do not throw.
 - **No browser comparison.** No browser engine is on this machine. The JS reference DOM was
   written for this crate. It agrees with dom by construction on the deviations listed above, so
   it checks the binding and the script engine against node's JavaScript, not against a browser.

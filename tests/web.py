@@ -56,6 +56,11 @@ beside its checkbox, two controls side by side, a control too wide for the rest 
 heading and a list item with a control, a line break between two labelled fields, a field with
 `display: block` on a line of its own): dump ctl, pixel-checked like the others (doc's check.py lays each run of joined blocks out as one flow).
 
+Wave 41: /net/async.html awaits fetch and json() in an async function (the engine's promises,
+settled by dom when nav delivers the answer) with a class, a Map and regular expressions: dump
+async, its final tree given (refdom.js has no fetch) and checked against refdom.js with a stand-in
+fetch when the page was written.
+
 The serial log is build/web.log. Exit status 0 on a pass.
 """
 import gzip, hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
@@ -501,10 +506,55 @@ NETX_FINAL = b"""<!DOCTYPE html><html><head><title>Secure fetch</title></head><b
 <p id="p">Refused: TypeError; the page is no longer marked secure.</p>
 </body></html>
 """
+# Wave 41: an async function awaits fetch and json() (the engine's promises, settled by dom when
+# nav delivers the answer), with a class (a getter), a Map, regular expressions and spread.
+ASYNC_HTML = b"""<!DOCTYPE html><html><head><title>Async scripts</title></head><body>
+<h1 id="h">Waiting</h1>
+<ul id="items"></ul>
+<p id="words">-</p>
+<p id="total">-</p>
+<script>
+class Shelf {
+  constructor() { this.byName = new Map(); }
+  add(name, count) { this.byName.set(name, (this.byName.get(name) || 0) + count); }
+  get total() { let t = 0; for (const [name, c] of this.byName) t += c; return t; }
+}
+async function load() {
+  const r = await fetch("shelf.json");
+  const d = await r.json();
+  const shelf = new Shelf();
+  for (const it of d.items) shelf.add(it.name, it.count);
+  shelf.add("apples", 1);
+  const ul = document.getElementById("items");
+  for (const [name, count] of shelf.byName) {
+    const li = document.createElement("li");
+    li.textContent = name.replace(/^[a-z]/, c => c.toUpperCase()) + " x" + count;
+    ul.appendChild(li);
+  }
+  const vowels = /[aeiou]/g;
+  document.getElementById("words").textContent = "vowels: " + [...shelf.byName.keys()].map(n => n.match(vowels).length).join(", ");
+  document.getElementById("total").textContent = "total: " + shelf.total + ", from " + r.headers.get("Content-Type");
+  return r.status;
+}
+load().then(s => {
+  document.getElementById("h").textContent = "Loaded with async/await (" + s + ")";
+  console.log("async done");
+}).catch(e => console.log("async failed: " + e));
+</script></body></html>
+"""
+ASYNC_FINAL = b"""<!DOCTYPE html><html><head><title>Async scripts</title></head><body>
+<h1 id="h">Loaded with async/await (200)</h1>
+<ul id="items"><li>Apples x4</li><li>Pears x5</li></ul>
+<p id="words">vowels: 2, 2</p>
+<p id="total">total: 9, from application/json</p>
+</body></html>
+"""
+SHELF_JSON = b"""{"items": [{"name": "apples", "count": 3}, {"name": "pears", "count": 5}]}
+"""
 # The serialization the model shows for the pages whose scripts reach the network (refdom.js has
 # no fetch): the tree after every answer.
 FINAL = {b"http://www.web.test:8092/net/page.html": NET_FINAL, b"http://www.web.test:8092/net/go.html": GO_HTML,
-         b"https://rsa.https.test:8443/netx.html": NETX_FINAL}
+         b"https://rsa.https.test:8443/netx.html": NETX_FINAL, b"http://www.web.test:8092/net/async.html": ASYNC_FINAL}
 # The pages whose scripts take the Secure mark away (a refused mixed script or request).
 UNSECURED = {b"https://rsa.https.test:8443/mixed.html", b"https://rsa.https.test:8443/netx.html"}
 MIXED_HTML = b"""<!DOCTYPE html><html><head><title>Mixed script</title></head><body>
@@ -527,6 +577,8 @@ PAGES = {
     "/net/note.txt": (b"200 OK", b"text/plain", b"a note from the server\n", b""),
     "/net/post.json": (b"200 OK", b"application/json", b'{"posted": true}\n', b""),
     "/net/go.html": (b"200 OK", b"text/html", GO_HTML, b""),
+    "/net/async.html": (b"200 OK", b"text/html", ASYNC_HTML, b""),
+    "/net/shelf.json": (b"200 OK", b"application/json", SHELF_JSON, b""),
     "/login.html": (b"200 OK", b"text/html", LOGIN_HTML, b""),
     "/form.html": (b"200 OK", b"text/html", FORM_HTML, b""),
     "/inline.html": (b"200 OK", b"text/html", INLINE_HTML, b""),
@@ -1193,6 +1245,9 @@ def session():
         ("keys", ["g"] + typed(SITE + "/net/go.html") + ["ret"]),   # location.href = from a timer
         ("load", "/about.doc", "web: script go " + SITE + "/about.doc"),
         ("dump", "go"),
+        ("keys", ["g"] + typed(SITE + "/net/async.html") + ["ret"]),   # wave 41: async/await with fetch
+        ("wait", "web: console: async done"),
+        ("dump", "async"),
         ("keys", ["g"] + typed(SITE + "/controls.html") + ["ret"]),   # wave 31: controls in the line of text
         ("dump", "ctl"),
         ("keys", ["q"]),
@@ -1291,6 +1346,7 @@ NET_COOKIE = b"seen=yes; secret=s3; js=1"   # the HttpOnly one is sent, though s
 REQUESTS += [net_request(b"GET", b"/net/page.html", b""), net_request(b"GET", b"/net/data.json", NET_COOKIE),
              net_request(b"GET", b"/net/note.txt", NET_COOKIE), net_request(b"POST", b"/net/post.json", NET_COOKIE, b"n=1"),
              net_request(b"GET", b"/net/go.html", NET_COOKIE), net_request(b"GET", b"/about.doc", b""),
+             net_request(b"GET", b"/net/async.html", NET_COOKIE), net_request(b"GET", b"/net/shelf.json", NET_COOKIE),
              net_request(b"GET", b"/controls.html", b"")]
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css", b"/mixed.html", b"/netx.html")],
@@ -1306,7 +1362,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go"]:
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go", "async"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:
