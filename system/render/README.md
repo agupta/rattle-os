@@ -120,6 +120,9 @@ access. Main contracts:
   layout.frags ≡ layout.text` on every page: the words painted show the layout's text, each byte
   once, in order (boxes' `words` clause). Which bytes that text holds is proved for plain pages
   only (`covered`, `shown`).
+- Wave 59 (Chrome fix): the UA sheet (`ua_extra`, `model/ua_extra.css`) gains
+  `caption{text-align:center}`, so a table's caption is centred as in Chrome (the caption is laid
+  out at the table's width by boxes). `ua_sheet ≡ specs.ua_sheet` holds with the new bytes.
 - `node_at` — `ensures result ≡ specs.node_of r.walk.idx (specs.hit x y r.layout.frags)`: the node
   is the index-table entry of boxes' `hit` item; with `tagged`/`oks-at` it is a node of that item's
   kind.

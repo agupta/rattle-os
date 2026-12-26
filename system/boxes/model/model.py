@@ -2089,14 +2089,24 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
                 step(st, j, ('close',), [])
                 subs.append(Rec(lay=lay, id=ident, src=i, block=False, dx=dx, dy=dy))
             elif k == 4:
-                cw = st.cur.cw
-                lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
+                bound(st)
+                c = st.cur
+                cw = c.cw
+                y = f_top(c, s)
+                m = e.clear == 0 and any_meet(c.bfc, st.flog, y, TOP)
+                if m:
+                    room = s32(sub(sp_r(c.cx, c.cw, c.bfc, st.flog, y, TOP), sp_l(c.cx, c.cw, c.bfc, st.flog, y, TOP)))
+                else:
+                    room = cw
+                lay = drive(items, i, nxt, room, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
+                if m and room < right_of(lay):
+                    lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
                 tw = right_of(lay)
                 ps = scopy(s, display=1, width=Len(1, s32(tw)), height=Len(1, s32(lay.height)), min_width=auto(),
                            max_width=auto(), min_height=auto(), max_height=auto(), border_box=False, padding_top=0,
                            padding_right=0, padding_bottom=0, padding_left=0, border_top=0, border_right=0,
                            border_bottom=0, border_left=0, background=0, border_color=0, list_style=0)
-                pe = ecopy(e, overflow=0, position=0)
+                pe = ecopy(e, overflow=1 if m else 0, position=0)
                 step(st, i, ('openx', ps, pe), [])
                 ident = add32(PH, nph)
                 nph = add32(nph, 1)
@@ -2128,7 +2138,13 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
     h0 = lay.height
     for a in abss:
         place_abs(lay, items, a, w, vh, top, fuel)
-    if not top:
+    if top:
+        m = lay.height
+        for f in lay.frags:
+            if not f.fix and m < s32(f.y + f.h):
+                m = s32(f.y + f.h)
+        lay.height = m
+    else:
         lay.height = h0
     return lay
 

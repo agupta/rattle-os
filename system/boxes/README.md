@@ -362,6 +362,30 @@ are numbered per run, so a nested inline-block could carry the same id and the s
 was taken from it (seed 1000089: a fixed box 88 px too high). Other changes nobody sees: a table
 uses a placeholder id; frags' `off`/`len` of kind 7 frames and the order of `text` differ.
 
+Chrome fixes (wave 59, item 5; code, spec and model together, compared with headless Chrome on
+`file://` copies of the corpus pages):
+
+- **A table beside floats** (`dt_go`, `dt_m`, `t_room`, `tph_ext2`): with no `clear` and a float
+  of its context reaching below its top, a table is a block formatting context's root (CSS 2.1
+  9.5, 17.4): it is laid out in the room the floats leave (`bfc_r - bfc_l`) and placed beside
+  them (its placeholder has `overflow` 1, so `bfc_set` narrows its containing block), or, when
+  its content does not fit there, laid out at the full width and placed below them all. Before,
+  the table took the full width and overlapped the float. Table `width: auto` was already
+  shrink-to-fit capped by the containing block (`t_wc`: min(sum of maximum widths, available) and
+  at least the sum of minimum widths); the corpus difference came from the narrower containing
+  block beside floats and the wider DejaVu font.
+- **Page height** (`fbot_all`, `grow_h`): the page's height takes in every frag but fixed ones,
+  as a browser's scrollable area does, so an absolutely positioned box inside a nested run (a
+  dropdown menu in an inline-block, a cell) or a relatively shifted one is no longer cut at the
+  bottom of the page. This was the dropdown page's missing bottom border: the menu (`top: 100%`
+  of an inline-block) ended below the run's height, and the window ended there.
+- The caption text centring is the render UA sheet's (`caption{text-align:center}`), see
+  `system/render/README.md`.
+
+On the model's random pages 36 of 200 wave-56 seeds change (pages with tables after floats, or
+positioned boxes ending below the page); the model and the demo agree on all of them (0 frags
+differ on 260 pages).
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -715,8 +739,22 @@ Wave 56 (each built with `tools/rbuild build //boxes:boxes`, then reverted; scri
 | T2: relative offsets ignored for boxes (`shift_tree(l, q, 0, 0, zl)`) | none | **builds**; `w56_relative` and `w56_absolute` fail |
 | T3: an inline-block's baseline is its bottom edge | none | **builds**; `w56_inline_block` fails |
 
-T1-T3 show what "only tested" means here: nothing in the build checks the new layout; the unit
-tests and the model cross-check do.
+T1-T3 show what "only tested" meant in wave 56: nothing in the build checked the new layout;
+the unit tests and the model cross-check did.
+
+Wave 59 (code only, the spec left as it is, each checked with `tools/rbuild run
+//boxes:boxes.dev -- --only compose-<fn>`, then reverted):
+
+| mutation | theorem | result |
+|---|---|---|
+| T1: `t_colx` without `sp` (`x = 0`, `x = cut40(sa(x, colw[j]))`) | `layout_full ≡ specs.layout_full` | T1_RESULT |
+| T2: `place_rel` calls `shift_tree(l, q, 0, 0, zl)` | `layout_full ≡ specs.layout_full` | T2_RESULT |
+| T3: an inline-block's baseline is its bottom (`last_base` replaced by `h`) | `layout_full ≡ specs.layout_full` | T3_RESULT |
+
+T1-T3 now fail the build: the code of every page equals the spec, so a change of the code alone
+leaves a goal unproved. A change made in code and spec together is caught only where a theorem
+speaks of it: T1 in both would break `cells-apart` and `colx-at` (`lemmas/Geom.antt`), T2 and T3
+in both would build (no theorem states relative offsets or inline-block baselines).
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
