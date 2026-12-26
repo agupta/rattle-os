@@ -2658,3 +2658,18 @@ From `image` on the display:
 - **Don't wrap `tools/rbuild` in `timeout`**: killing the client leaves the remote build in an
   unknown state. Run it in the background with its output redirected to a file, and poll the
   file.
+- **Two `pub from M use *` re-exports in `specs/Lib.antt` must not share a name**: a new spec
+  module's `port_or` clashed with `Machine`'s ("comes by two globs and means two things"). Rename
+  the new one rather than naming one at every use.
+- **A theorem restated with a new parameter can stop catching a mutation**: once a request
+  theorem says `ae_for (asks_br f)`, changing `asks_br` in spec and code passes. Add a lemma
+  pinning the parameter (`f.transport ≡ Plain → asks_br f ≡ false`) and re-run the mutation.
+- **A trace theorem over a machine**: define `run f evs = foldl react f evs` and per-slot
+  `bytes k evs`, prove an invariant of every prefix (`inv-step` by event, `inv-run` by
+  `foldl-append`), and state the conclusion as a split of the trace (`A0 ++ A1 ++ w ∷ A2 ++
+  [d]`) with Σ-types; `run-snoc` (`run f (evs ++ [e]) ≡ react (run f evs) e`) is the one rewrite
+  every step needs.
+- **A loop over `&[Header]` filtering into a new `Vec<Header>`**: the invariant
+  `now.out ++ e2e_from now.hs.now now.h-iterator ≡ end_to_end now.hs.now` with a recursive spec
+  over the remaining headers proves with no further lemma (push `Header { name: copy(..), value:
+  copy(..) }`).
