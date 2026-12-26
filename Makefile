@@ -142,6 +142,13 @@ build/fetch.elf: $(shell find system/fetch system/jar system/flate system/brotli
 	timeout 1800 tools/rbuild build //fetch/... //stack //wire
 	timeout 300 tools/rbuild fetch //fetch/demo:demo $@
 test: build/fetch.elf
+# Wave 66: persistent connections (fetch::pool) and the modern fetch: tests/keep.py serves HTTP/1.1
+# with keep-alive, br bodies, 103 Early Hints, a smuggling attempt and conflicting lengths.
+build/keep.elf: $(shell find system/fetch system/jar system/flate system/brotli system/stack system/wire system/net system/tcp system/chan -type f)
+	mkdir -p build
+	timeout 1800 tools/rbuild build //fetch/... //stack //wire
+	timeout 300 tools/rbuild fetch //fetch/keep:keep $@
+test: build/keep.elf
 # The browser on the network (system/browse/web): /fb, /kbd, /mouse, /net and /disk.
 # `make run INIT=build/web.elf SCREEN=gtk` to use it by hand; tests/web.py drives it over QMP.
 build/web.elf: $(shell find system/browse system/jar system/nav system/profile system/names system/html system/css system/dom system/script system/float system/fetch system/flate system/brotli system/png system/jpeg system/gif system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/roots -type f)

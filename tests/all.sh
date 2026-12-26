@@ -150,6 +150,8 @@ sh tests/qlock.sh timeout 280 python3 tests/stack.py --lossy || r=1
 # URLs fetched by address and by name (DNS answered by the script), then again with frames dropped
 sh tests/qlock.sh timeout 290 python3 tests/fetch.py || r=1
 sh tests/qlock.sh timeout 290 python3 tests/fetch.py --lossy || r=1
+# persistent connections and the modern fetch (wave 66): keep-alive, br, 103, smuggling, retry
+sh tests/qlock.sh timeout 290 python3 tests/keep.py || r=1
 # the browser on the network (system/browse/web): a session over QMP against linked .doc pages served
 # by the script (DNS answered by it too), screendumps checked against its model, the requests logged
 sh tests/qlock.sh timeout 600 python3 tests/web.py || r=1   # wave 47: 600 (three more pages)
