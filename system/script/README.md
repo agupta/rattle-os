@@ -205,7 +205,8 @@ Mutation checks, wave 43 (each made the named function's check fail, then restor
 `drop_promise` keeping the promise; `take_rejections` taking while jobs wait; `put_back` not
 setting `head`; `job_after` dropping the cut job; `cut_job` losing the arguments;
 `regex::exec_steps` reporting `start` as the match start, and returning one step more than
-given.
+given; `type_of` ignoring symbols; `Object.keys` listing symbol keys
+(`push_shown`).
 
 ### Async functions and generators (wave 39)
 
