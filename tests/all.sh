@@ -159,6 +159,9 @@ sh tests/qlock.sh timeout 600 python3 tests/forms.py || r=1
 # cookies (wave 18): a login form's POST sets cookies on a 303, the redirect and a later page carry
 # them; a Secure cookie is not sent over http, a cookie for another domain is refused
 sh tests/qlock.sh timeout 600 python3 tests/cookies.py || r=1
+# the HTTP client (wave 40): a page's fetch and XMLHttpRequest with methods, body types and
+# headers; chunked, gzip and cut responses; redirects; the cache; requests checked byte for byte
+sh tests/qlock.sh timeout 900 python3 tests/http.py || r=1
 # what the browser remembers (wave 36): two boots on one disk, the profile saved at quit and loaded
 # again: the persistent cookie sent, about:history and about:bookmarks and the address completion
 # pixel-checked; then a profile file that does not decode (started empty, kept until a save)

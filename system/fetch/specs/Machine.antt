@@ -33,6 +33,7 @@ from Rattle.fetch.specs.Quad use ipv4_literal
 from native.List use replicate
 from Rattle.jar.types use Jar
 from Rattle.jar.specs.Cookies use cookie_header, jar_take, jar_empty
+from Rattle.fetch.specs.Headers use method_of, allowed_only, type_of, validators
 
 -- ---- Phases
 
@@ -226,16 +227,35 @@ cookie_part f = cookies_of (cookie_header f.jar f.host f.path (is_https f.transp
 unfoldable pub jar_after : Fetch → List Header → Jar
 jar_after f hs = jar_take f.jar f.host f.path f.clock hs
 
+-- ---- The caller's part of the request (wave 40)
+
+-- `Content-Type: v` for a body whose caller gave type c (`type_of`: the form type when c is
+-- empty).
+abbrev pub ctype_header : List ℕ → Header
+ctype_header c = record { name = [ 67, 111, 110, 116, 101, 110, 116, 45, 84, 121, 112, 101 ]; value = type_of c }
+
+-- The headers of a request with a body after `Host`, for a body of n bytes of type c: those of a
+-- GET, then the body's type and length (`post_headers n` when c is empty).
+abbrev pub body_headers : List ℕ → ℕ → List Header
+body_headers c n = [ ua_header, ae_header, ctype_header c, cl_header n ]
+
+-- The caller's headers the request carries: `extra` without the forbidden ones.
+abbrev pub caller_part : Fetch → List Header
+caller_part f = allowed_only f.extra
+
 -- The request: for a GET, `GET path HTTP/1.1`, `Host: host`, `User-Agent: rattle-os`,
 -- `Accept-Encoding: gzip, deflate` (`wire`'s `write_request`); for a POST (wave 17), `POST path
 -- HTTP/1.1` with the same headers, `Content-Type`, `Content-Length`, and then the body
 -- (`wire`'s `write_request_body`). (Unfoldable: the machine's lemmas see it as one term;
 -- `request-sent` in `lemmas/Machine.antt` says what it is.)
 -- Wave 18: then the Cookie header, if the jar has cookies for the request (`cookie_part`).
+-- Wave 40: the method is the fetch's verb's (`method_of`: GET and POST for verb 0), the body's
+-- type the caller's (`type_of f.ctype`), and the caller's allowed headers, then the cache's
+-- validators (`validators f.etag f.since`), go before the Cookie header.
 unfoldable pub request : Fetch → Option (List ℕ)
 request f =
-    cond f.post (write_request_body post_word f.host f.path (post_headers (length f.body) ++ cookie_part f) f.body)
-      (write_request get_word f.host f.path (request_headers ++ cookie_part f))
+    cond f.post (write_request_body (method_of f.verb true) f.host f.path (body_headers f.ctype (length f.body) ++ caller_part f ++ validators f.etag f.since ++ cookie_part f) f.body)
+      (write_request (method_of f.verb false) f.host f.path (request_headers ++ caller_part f ++ validators f.etag f.since ++ cookie_part f))
 
 abbrev pub send_with : Fetch → Option (List ℕ) → Fetch
 send_with f None = close_fail f BadUrl
@@ -271,6 +291,13 @@ may_follow f r = ltb f.hops MAX_HOPS && not (f.post && keeps_method r.status)
 unfoldable pub refusal : Fetch → HttpResponse → FetchError
 refusal f r = cond (f.post && keeps_method r.status) PostRedirect TooManyRedirects
 
+-- The verb of the request after redirect r (wave 40, the Fetch standard's rules for a request
+-- without a body): a request that had a body is fetched again as a GET; a 303 makes every method
+-- but HEAD a GET; any other redirect keeps the method.
+unfoldable pub next_verb : Bool → ℕ → ℕ → ℕ
+next_verb post v s = cond (post || (eqb s 303 && not (eqb v 1))) 0 v
+
+-- (Wave 40: the cache's validators are for the first URL only, and go too.)
 -- A redirect to the URL text l: close the connection and begin again, if fewer than MAX_HOPS
 -- redirects were followed. A redirect without a Location is the answer itself. The redirect is
 -- followed as a GET without a body: after a POST, a 301, 302 or 303 becomes a GET (RFC 9110
@@ -279,7 +306,7 @@ refusal f r = cond (f.post && keeps_method r.status) PostRedirect TooManyRedirec
 abbrev pub redirect_to : Fetch → Option (List ℕ) → HttpResponse → Fetch
 redirect_to f None r = done f r
 redirect_to f (Some l) r =
-    cond (may_follow f r) (begin (record (shut f) { hops = f.hops + 1; url = l; post = false; body = [] }))
+    cond (may_follow f r) (begin (record (shut f) { hops = f.hops + 1; url = l; post = false; body = []; verb = next_verb f.post f.verb r.status; etag = []; since = [] }))
       (close_fail f (refusal f r))
 
 -- A response r: a body over the cap, a redirect, or the answer.
@@ -440,6 +467,6 @@ settled f = record f { todo = []; status = Pending }
 abbrev pub fresh : List ℕ → Params → Fetch
 fresh url params = record {
   params = params; url = url; phase = IDLE; host = []; port = 80; path = []; addr = replicate 4 0;
-  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; jar = jar_empty; clock = 0; parser = start; todo = [];
+  id = params.seed; slot = 0; ticks = 0; waited = 0; tries = 0; hops = 0; tls = false; transport = Plain; post = false; body = []; verb = 0; ctype = []; extra = []; etag = []; since = []; jar = jar_empty; clock = 0; parser = start; todo = [];
   status = Pending;
 }

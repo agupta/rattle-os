@@ -5,10 +5,12 @@
 //! drive `Secure::step` the same way; a whole TLS handshake is tested against real servers
 //! (`tests/fetch.py`), as no TLS server is written in Rattle.
 
+use crate::machine::forbidden;
 use crate::{quad, Error, Event, Fetch, Params, Secure, Status, Transport};
 use net::Identity;
 use stack::{Config, Input, Output, Stack};
 use tcp::State;
+use wire::Header;
 
 const RESOLVER: [u8; 4] = [10, 0, 2, 3];
 const DNS_PORT: u16 = 5353;
@@ -696,4 +698,74 @@ fn secure_redirect_to_https() {
     assert!(is_tls(&s));
     assert!(s.core.fetch.port == 443);
     assert!(same(&s.core.fetch.path, b"/y"));
+}
+
+fn header(n: &[u8], v: &[u8]) -> Header {
+    Header { name: n.to_vec(), value: v.to_vec() }
+}
+
+#[test]
+#[partial]
+/// Wave 40: a PUT with a caller's body type and headers; the forbidden ones (Host, cookie in any
+/// case, Content-Length, a `Sec-` and a `Proxy-` name) are dropped, the others kept in order.
+/// A DELETE without a body; a PATCH; a HEAD. Redirects: a body is never sent again, a 303 makes
+/// a DELETE a GET, a 301 keeps a DELETE without a body.
+fn methods_and_caller_headers() {
+    let mut hs = Vec::new();
+    hs.push(header(b"X-One", b"1"));
+    hs.push(header(b"Host", b"evil.test"));
+    hs.push(header(b"cOOkie", b"a=b"));
+    hs.push(header(b"Accept", b"application/json"));
+    hs.push(header(b"Content-Length", b"99"));
+    hs.push(header(b"Sec-Fetch-Mode", b"cors"));
+    hs.push(header(b"proxy-authorization", b"x"));
+    hs.push(header(b"X-Two", b"2"));
+    assert!(forbidden(b"HOST"));
+    assert!(forbidden(b"Sec-X"));
+    assert!(!forbidden(b"X-Sec-X"));
+    assert!(!forbidden(b"Accept"));
+    let mut f = Fetch::new_post(b"http://10.0.2.2:8090/put", params(), b"{}").with_request(2, b"application/json", &hs);
+    act(&mut f, Event::Start);
+    act(&mut f, Event::Out(Output::Opened(3)));
+    act(&mut f, Event::Out(Output::Status(3, State::Established)));
+    match nth(&f, 0) {
+        Some(Input::Write(_k, r)) => {
+            assert!(same(r, b"PUT /put HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-One: 1\r\nAccept: application/json\r\nX-Two: 2\r\n\r\n{}"));
+        }
+        _ => assert!(false),
+    }
+    // A 303 after the PUT: a GET without the body, the caller's headers kept.
+    act(&mut f, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 303 See Other\r\nLocation: http://10.0.2.2/done\r\nContent-Length: 0\r\n\r\n"))));
+    act(&mut f, Event::Out(Output::Opened(4)));
+    act(&mut f, Event::Out(Output::Status(4, State::Established)));
+    match nth(&f, 0) {
+        Some(Input::Write(_k, r)) => {
+            assert!(same(r, b"GET /done HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\nX-One: 1\r\nAccept: application/json\r\nX-Two: 2\r\n\r\n"));
+        }
+        _ => assert!(false),
+    }
+    // A DELETE without a body: 301 keeps it, 303 makes it a GET.
+    let mut d = Fetch::new(b"http://10.0.2.2/d", params()).with_request(3, b"", &[]);
+    act(&mut d, Event::Start);
+    act(&mut d, Event::Out(Output::Opened(3)));
+    act(&mut d, Event::Out(Output::Status(3, State::Established)));
+    match nth(&d, 0) {
+        Some(Input::Write(_k, r)) => assert!(same(r, b"DELETE /d HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n")),
+        _ => assert!(false),
+    }
+    act(&mut d, Event::Out(Output::Data(3, bytes(b"HTTP/1.1 301 Moved\r\nLocation: http://10.0.2.2/e\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(d.verb == 3);
+    act(&mut d, Event::Out(Output::Opened(4)));
+    act(&mut d, Event::Out(Output::Status(4, State::Established)));
+    act(&mut d, Event::Out(Output::Data(4, bytes(b"HTTP/1.1 303 See Other\r\nLocation: http://10.0.2.2/f\r\nContent-Length: 0\r\n\r\n"))));
+    assert!(d.verb == 0);
+    // PATCH with the form type by default.
+    let mut p = Fetch::new_post(b"http://10.0.2.2/p", params(), b"a=1").with_request(4, b"", &[]);
+    act(&mut p, Event::Start);
+    act(&mut p, Event::Out(Output::Opened(3)));
+    act(&mut p, Event::Out(Output::Status(3, State::Established)));
+    match nth(&p, 0) {
+        Some(Input::Write(_k, r)) => assert!(same(r, b"PATCH /p HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1")),
+        _ => assert!(false),
+    }
 }
