@@ -798,3 +798,148 @@ pub(crate) fn content_v_is(sheet: &[u8], p: &[El], inline: &[u8], e: u8, want: O
         _ => false,
     }
 }
+
+// ---- (Wave 46) The box properties.
+
+use crate::{computed_box, initial_box, parse_bw, parse_inline_b, BoxStyle, Len};
+
+fn len_nums(out: &mut Vec<u32>, l: Len) {
+    out.push(l.kind);
+    out.push(if l.neg { 1 } else { 0 });
+    out.push(l.v);
+}
+
+/// A box style as numbers: the cell style's 17 fields (as `styles_v_are`), display, the 14
+/// lengths as (kind, neg, v), then styles, widths, colours, box-sizing, font size, root size.
+pub(crate) fn box_nums(b: &BoxStyle) -> Vec<u32> {
+    let s = b.base;
+    let mut out = Vec::new();
+    let cell = [s.color, s.background, s.weight, s.italic, s.decoration, s.lines, s.align, s.display, s.white_space,
+        s.margin_left, s.padding_left, s.size, s.transform, s.visibility, s.list_style, s.margin_top, s.margin_bottom];
+    for v in cell {
+        out.push(v);
+    }
+    out.push(b.display);
+    for l in [b.width, b.height, b.min_width, b.max_width, b.min_height, b.max_height, b.margin_top, b.margin_right,
+        b.margin_bottom, b.margin_left, b.padding_top, b.padding_right, b.padding_bottom, b.padding_left] {
+        len_nums(&mut out, l);
+    }
+    for v in [b.style_top, b.style_right, b.style_bottom, b.style_left, b.border_top, b.border_right, b.border_bottom,
+        b.border_left, b.colour_top, b.colour_right, b.colour_bottom, b.colour_left, b.box_sizing, b.font_size,
+        b.root_size] {
+        out.push(v);
+    }
+    out
+}
+
+/// The box style of p[0] down the path from `initial_box(vw, vh)`, the sheets `ua` and `sheet`
+/// read in box mode, p[0] with the style attribute `inline` (custom properties as `env_down`).
+#[partial]
+pub(crate) fn box_down(ua: &[u8], sheet: &[u8], p: &[El], inline: &[u8], vw: u32, vh: u32) -> BoxStyle {
+    use crate::{env_k, Var};
+    let mut sheets = Vec::new();
+    sheets.push(parse_bw(ua, 1008));
+    sheets.push(parse_bw(sheet, 1008));
+    let none: Vec<Decl> = Vec::new();
+    let nots: Vec<Vec<u8>> = Vec::new();
+    let mut st = initial_box(vw, vh);
+    let mut env: Vec<Var> = Vec::new();
+    let mut k = p.len();
+    while k > 1 {
+        k -= 1;
+        let e2 = env_k(sheets.as_slice(), tail(p, k), &[], nots.as_slice(), none.as_slice(), env.as_slice());
+        st = computed_box(sheets.as_slice(), tail(p, k), &[], nots.as_slice(), none.as_slice(), &st, e2.as_slice());
+        env = e2;
+    }
+    let (d, ts) = parse_inline_b(inline);
+    let e2 = env_k(sheets.as_slice(), p, &[], ts.as_slice(), d.as_slice(), env.as_slice());
+    computed_box(sheets.as_slice(), p, &[], ts.as_slice(), d.as_slice(), &st, e2.as_slice())
+}
+
+#[partial]
+pub(crate) fn boxes_are(ua: &[u8], sheet: &[u8], p: &[El], inline: &[u8], vw: u32, vh: u32, want: &[u32]) -> bool {
+    let got = box_nums(&box_down(ua, sheet, p, inline, vw, vh));
+    if got.len() != want.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < got.len() {
+        if got[i] != want[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn len_is(l: Len, kind: u32, neg: bool, v: u32) -> bool {
+    l.kind == kind && l.neg == neg && l.v == v
+}
+
+#[test]
+#[partial]
+fn box_values() {
+    // Lengths: kind << 24 | hundredths, the sign in bit 31.
+    let s = parse_bw(b"p { width: 50%; height: 2.5em; margin: -1px auto; padding: 1in 2pt; min-width: 0; max-width: none }", 1008);
+    let d = decls(&s, 0);
+    assert!(decl_is(d, 0, 32, 0, 2 * 16777216 + 5000, false));
+    assert!(decl_is(d, 1, 33, 0, 3 * 16777216 + 250, false));
+    // margin: also the old margin-left, -top and -bottom (8, 18, 19).
+    assert!(decl_is(d, 5, 38, 0, 2147483648 + 16777216 + 100, false));
+    assert!(decl_is(d, 6, 39, 0, 0, false));
+    assert!(decl_is(d, 7, 40, 0, 2147483648 + 16777216 + 100, false));
+    assert!(decl_is(d, 8, 41, 0, 0, false));
+    // padding: 42..45 (the old padding-left reads no in or pt); 1in = 96px, 2pt = 2.66px.
+    assert!(decl_is(d, 9, 42, 0, 16777216 + 9600, false));
+    assert!(decl_is(d, 10, 43, 0, 16777216 + 266, false));
+    assert!(decl_is(d, 13, 34, 0, 16777216, false));
+    assert!(decl_is(d, 14, 35, 0, 7 * 16777216, false));
+    assert!(d.len() == 15);
+    // Not lengths: a negative width or padding, a unitless 5, a % border width.
+    let s = parse_bw(b"p { width: -1px; padding-top: -2em; height: 5; border-top-width: 10%; min-height: 1px 2px }", 1008);
+    assert!(decls(&s, 0).len() == 0);
+    // border: a width, style and colour in any order, missing parts their initial values.
+    let s = parse_bw(b"p { border: red dashed; border-left: thick !important; border-color: blue }", 1008);
+    let d = decls(&s, 0);
+    assert!(d.len() == 19);
+    assert!(decl_is(d, 0, 46, 0, 16777516, false));
+    assert!(decl_is(d, 1, 50, 0, 4, false));
+    assert!(decl_is(d, 2, 54, 0, 0xffff0000, false));
+    assert!(decl_is(d, 12, 49, 0, 16777716, true));
+    assert!(decl_is(d, 13, 53, 0, 0, true));
+    assert!(decl_is(d, 14, 57, 3, 0, true));
+    assert!(decl_is(d, 15, 54, 0, 0xff0000ff, false));
+    // Two styles: none of it.
+    let s = parse_bw(b"p { border: solid dashed 1px }", 1008);
+    assert!(decls(&s, 0).len() == 0);
+    // Not box mode: none of the box properties.
+    let s = parse(b"p { width: 5px; border: 1px solid }");
+    assert!(decls(&s, 0).len() == 0);
+}
+
+#[test]
+#[partial]
+fn box_cascade() {
+    let mut p = Vec::new();
+    p.push(el(b"p", b"", b"", b"", 0));
+    p.push(el(b"div", b"", b"", b"", 0));
+    p.push(el(b"html", b"", b"", b"", 0));
+    let b = box_down(b"p { margin: 1em 0 } div { display: block }",
+        b"html { font-size: 20px } div { padding: 2rem 1vw; width: 50vh; border: 2px solid; color: red } p { margin-left: 3px !important; border-top-style: inherit; border-top-width: inherit; box-sizing: border-box }",
+        p.as_slice(), b"margin: 9px; height: auto", 800, 600);
+    // Font sizes are 16px throughout until item 2: 1em = 16px.
+    assert!(len_is(b.margin_top, 1, false, 900));
+    assert!(len_is(b.margin_left, 1, false, 300));
+    assert!(len_is(b.height, 0, false, 0));
+    assert!(b.style_top == 2 && b.border_top == 200 && b.colour_top == 0xffff0000);
+    assert!(b.style_left == 0 && b.border_left == 0);
+    assert!(b.box_sizing == 1);
+    assert!(b.display == 0);
+    let d = box_down(b"div { display: block }", b"div { padding: 2rem 1vw; width: 50vh; border: 2px solid currentcolor; color: red }",
+        &p.as_slice()[1..], b"", 800, 600);
+    assert!(len_is(d.padding_top, 1, false, 3200));
+    assert!(len_is(d.padding_left, 1, false, 800));
+    assert!(len_is(d.width, 1, false, 30000));
+    assert!(d.display == 1 && d.base.display == 1);
+    assert!(d.colour_left == 0xffff0000);
+}

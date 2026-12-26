@@ -771,6 +771,7 @@ class Lx:
         self.width, self.imps = width, []
         self.vars, self.root = {}, False
         self.pv = False  # (wave 42) per-element mode
+        self.bx = False  # (wave 46) box mode
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
@@ -822,13 +823,13 @@ class Lx:
             self.decls = self.decls + [(21, 0, i, imp)]
             self.texts = self.texts + [n, body]
         elif sub(1, {}, self.val) is None:
-            ps = [d[0] for d in decl_of(self.buf, b"inherit")]
+            ps = [d[0] for d in (decl_b if self.bx else decl_of)(self.buf, b"inherit")]
             if not self.inline and is_content(self.buf): ps.append(20)
             self.decls = self.decls + [(p, 4, i, imp) for p in ps]
             self.texts = self.texts + [self.buf, self.val]
         else:
             c = content_val(self.val) if not self.inline and is_content(self.buf) else None
-            self.decls = self.decls + decl_of(self.buf, self.val)
+            self.decls = self.decls + (decl_b if self.bx else decl_of)(self.buf, self.val)
             if c is not None:
                 self.decls = self.decls + [(20, 0, i, c[1])]
                 self.texts = self.texts + [c[0]]
@@ -895,10 +896,11 @@ class Lx:
             self.slash = b == 47
             self.structural(b)
 
-def run(b, width=COLUMN_PX, pv=False):
+def run(b, width=COLUMN_PX, pv=False, bx=False):
     if b.startswith(b"\xef\xbb\xbf"): b = b[3:]
     s = Lx(width)
     s.pv = pv
+    s.bx = bx
     for c in b: s.step(c)
     if s.mode == 3: s.close_rule()
     elif s.mode == 4: s.end_decl(); s.close_rule()
@@ -1283,3 +1285,281 @@ def content_v(sheets, path, kin, e, env):
                         t = text_at(texts, value)
                     best = (r, t)
     return None if best is None else best[1]
+
+# ---- (Wave 46) BoxVal.antt: the box properties, read in box mode. A declaration's length is
+# sign << 31 | kind << 24 | magnitude (hundredths).
+
+CAPM = 9999999
+def capm(n): return min(n, CAPM)
+
+def bnum(w):
+    stage, neg, i, frac, nf, unit = 0, False, 0, 0, 0, b""
+    for c in w:
+        if stage == 0 and c == 43: stage = 1
+        elif stage == 0 and c == 45: stage, neg = 1, True
+        elif stage <= 2 and is_digit(c): stage, i = 2, digit_in(i, c - 48)
+        elif stage <= 2 and c == 46: stage = 3
+        elif stage in (3, 4) and is_digit(c):
+            if nf < 2:
+                frac = min(frac + ((c - 48) * 10 if nf == 0 else c - 48), 99)
+                nf += 1
+            stage = 4
+        elif stage in (2, 4, 5) and (is_letter(c) or c == 37): stage, unit = 5, unit + bytes([c])
+        else: stage = 6
+    return (stage, neg, i, frac, nf, unit)
+
+def blen_u(u, m):
+    if u == b"px": return (1, m)
+    if u == b"em": return (3, m)
+    if u == b"rem": return (4, m)
+    if u == b"%": return (2, m)
+    if u == b"pt": return (1, capm(m * 4 // 3))
+    if u == b"pc": return (1, capm(m * 16))
+    if u == b"in": return (1, capm(m * 96))
+    if u == b"cm": return (1, capm(m * 4800 // 127))
+    if u == b"mm": return (1, capm(m * 480 // 127))
+    if u == b"q": return (1, capm(m * 120 // 127))
+    if u in (b"ex", b"ch"): return (3, m // 2)
+    if u == b"vw": return (5, m)
+    if u == b"vh": return (6, m)
+    if u == b"" and m == 0: return (1, 0)
+    return None
+
+def lenv(neg, k, m): return (2 ** 31 if neg and m > 0 else 0) + k * 2 ** 24 + m
+
+def lval(c, n):
+    stage, neg, i, frac, nf, unit = n
+    if stage not in (2, 4, 5): return None
+    m = capm(i * 100 + frac)
+    km, nounit = blen_u(unit, m), len(unit) == 0
+    if c == 6 and nounit: return lenv(False, 8, m) if (not neg or m == 0) else None
+    if km is None: return None
+    if neg and km[1] > 0 and c not in (0, 5): return None
+    if c == 4 and km[0] == 2: return None
+    return lenv(neg, km[0], km[1])
+
+BW = {b"thin": 2 ** 24 + 100, b"medium": 2 ** 24 + 300, b"thick": 2 ** 24 + 500}
+
+def lkw(c, w):
+    if c in (0, 1) and w == b"auto": return 0
+    if c == 2 and w == b"none": return 7 * 2 ** 24
+    if c == 4: return BW.get(w)
+    if c == 6 and w == b"normal": return 9 * 2 ** 24
+    return None
+
+def bword(c, w): return opt_or(lkw(c, w), lval(c, bnum(w)))
+
+BSTYLE = {b"none": 0, b"hidden": 1, b"solid": 2, b"dotted": 3, b"dashed": 4, b"double": 5, b"groove": 6,
+          b"ridge": 7, b"inset": 8, b"outset": 9}
+BSIZING = {b"content-box": 0, b"border-box": 1}
+BDISPLAY = {w: i for i, w in enumerate(
+    b"inline block inline-block none list-item flex inline-flex grid inline-grid table inline-table table-row-group "
+    b"table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption "
+    b"flow-root contents".split())}
+
+def bcolour(w): return (3, 0) if w == b"currentcolor" else val0(colour(w))
+
+def bclass(p):
+    if p <= 34 or p == 36: return 1
+    if p in (35, 37): return 2
+    if p <= 41: return 0
+    if p <= 45: return 3
+    return 4
+
+def blong1(p, w):
+    if p <= 49: return val0(bword(bclass(p), w))
+    if p <= 53: return val0(BSTYLE.get(w))
+    if p <= 57: return bcolour(w)
+    if p == 58: return val0(BSIZING.get(w))
+    return val0(BDISPLAY.get(w))
+
+def blong(p, ws): return blong1(p, ws[0]) if len(ws) == 1 else None
+
+def binherited(p): return 59 <= p <= 62
+
+def bwide(p, ws):
+    if len(ws) != 1: return None
+    if ws[0] == b"inherit": return (1, 0)
+    if ws[0] == b"initial": return (2, 0)
+    if ws[0] == b"unset": return (1 if binherited(p) else 2, 0)
+    return None
+
+def qword(q, w):
+    if q == 0: return val0(bword(0, w))
+    if q == 1: return val0(bword(3, w))
+    if q == 2: return val0(bword(4, w))
+    if q == 3: return val0(BSTYLE.get(w))
+    return bcolour(w)
+
+def quad(q, p, ws, imp):
+    n = len(ws)
+    ok = 1 <= n <= 4 and all(qword(q, w) is not None for w in ws)
+    out = []
+    for k, i in enumerate([0, 0 if n == 1 else 1, 2 if n >= 3 else 0, 3 if n == 4 else (0 if n == 1 else 1)]):
+        v = opt_or(bwide(p + k, ws), qword(q, ws[i]) if ok else None)
+        if v is not None: out.append((p + k, v[0], v[1], imp))
+    return out
+
+def border_parts(ws):
+    w = s = c = None
+    bad = False
+    for x in ws:
+        if x in BSTYLE:
+            if s is not None: bad = True
+            else: s = BSTYLE[x]
+        elif bword(4, x) is not None:
+            if w is not None: bad = True
+            else: w = bword(4, x)
+        elif bcolour(x) is not None:
+            if c is not None: bad = True
+            else: c = bcolour(x)
+        else: bad = True
+    if not (1 <= len(ws) <= 3) or bad: return None
+    return ((0, 2 ** 24 + 300 if w is None else w), (0, 0 if s is None else s), (3, 0) if c is None else c)
+
+def bside(k, ws, imp):
+    r = border_parts(ws)
+    out = []
+    for j, p in enumerate([46 + k, 50 + k, 54 + k]):
+        v = opt_or(bwide(p, ws), None if r is None else r[j])
+        if v is not None: out.append((p, v[0], v[1], imp))
+    return out
+
+BPROPS = {w: 32 + i for i, w in enumerate(
+    b"width height min-width max-width min-height max-height margin-top margin-right margin-bottom margin-left "
+    b"padding-top padding-right padding-bottom padding-left border-top-width border-right-width border-bottom-width "
+    b"border-left-width border-top-style border-right-style border-bottom-style border-left-style border-top-color "
+    b"border-right-color border-bottom-color border-left-color box-sizing".split())}
+BPROPS.update({b"display": 78, b"margin": 100, b"padding": 101, b"border": 102, b"border-top": 103, b"border-right": 104,
+               b"border-bottom": 105, b"border-left": 106, b"border-width": 107, b"border-style": 108,
+               b"border-color": 109})
+
+def bexpand(c, ws, imp):
+    if c < 100:
+        v = opt_or(bwide(c, ws), blong(c, ws))
+        return [] if v is None else [(c, v[0], v[1], imp)]
+    if c == 100: return quad(0, 38, ws, imp)
+    if c == 101: return quad(1, 42, ws, imp)
+    if c == 102: return bside(0, ws, imp) + bside(1, ws, imp) + bside(2, ws, imp) + bside(3, ws, imp)
+    if c <= 106: return bside(c - 103, ws, imp)
+    if c == 107: return quad(2, 46, ws, imp)
+    if c == 108: return quad(3, 50, ws, imp)
+    return quad(4, 54, ws, imp)
+
+def box_of(name, val):
+    nws = words(name)
+    if len(nws) != 1 or nws[0] not in BPROPS: return []
+    ws = words(val)
+    imp = len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important"
+    body = ws[:-2] if imp else ws
+    if b"!" in body: return []
+    return bexpand(BPROPS[nws[0]], body, imp)
+
+def decl_b(name, val): return decl_of(name, val) + box_of(name, val)
+
+def parse_bw(b, width): return run(b, width, True, True).rules
+
+def parse_inline_b(b):
+    s = Lx(); s.mode, s.inline, s.pv, s.bx = 3, True, True, True
+    for c in b: s.step(c)
+    if s.mode == 4: s.end_decl()
+    return s.decls[:MAX_DECLS], s.texts
+
+# ---- (Wave 46) BoxCascade.antt. A box style is a dict; a computed length (kind, neg, v).
+
+NBOX = 79
+
+def eff_b(env, ts, d):
+    prop, kind, value, imp = d
+    if kind != 4 or prop == 20: return d
+    name, v = text_at(ts, value), sub(VAR_DEPTH, env_dict(env), text_at(ts, value + 1))
+    a = [x for x in decl_b(name, b"unset" if v is None else v) if x[0] == prop]
+    u = [x for x in decl_b(name, b"unset") if x[0] == prop]
+    if a: return (prop, a[-1][1], a[-1][2], imp)
+    if u: return (prop, u[-1][1], u[-1][2], imp)
+    return (prop, 2, 0, imp)
+
+def wins_b(env, sheets, path, kin, its, inline):
+    wins = [None] * NBOX
+    def offer(att, sp, d):
+        prop, kind, value, imp = d
+        r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
+        if prop < NBOX and (wins[prop] is None or wins[prop][0] <= r):
+            wins[prop] = (r, kind, value)
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match(sels, path, kin)
+            if sp is not None:
+                for d in decls: offer(False, sp, eff_b(env, texts, d))
+    for d in inline: offer(True, 0, eff_b(env, its, d))
+    return wins
+
+def mk_len(k, neg, m): return (k, neg and m > 0, m)
+
+def lcomp(v, fs, rfs, vw, vh):
+    k, neg, m = (v >> 24) & 127, v >= 2 ** 31, v & 0xFFFFFF
+    base = {3: fs, 4: rfs, 5: vw, 6: vh}.get(k)
+    if base is not None: return mk_len(1, neg, capm(m * base // 100))
+    return mk_len(k, neg, m)
+
+LAUTO, LNONE = (0, False, 0), (7, False, 0)
+def lpx(v): return (1, False, v)
+
+BOX_FIELDS = ["display", "width", "height", "min_width", "max_width", "min_height", "max_height", "margin_top",
+              "margin_right", "margin_bottom", "margin_left", "padding_top", "padding_right", "padding_bottom",
+              "padding_left", "style_top", "style_right", "style_bottom", "style_left", "border_top", "border_right",
+              "border_bottom", "border_left", "colour_top", "colour_right", "colour_bottom", "colour_left",
+              "box_sizing", "font_size", "root_size", "vw", "vh"]
+
+def initial_box(vw, vh):
+    return dict(base=initial(), display=0, width=LAUTO, height=LAUTO, min_width=LAUTO, max_width=LNONE,
+                min_height=LAUTO, max_height=LNONE, margin_top=lpx(0), margin_right=lpx(0), margin_bottom=lpx(0),
+                margin_left=lpx(0), padding_top=lpx(0), padding_right=lpx(0), padding_bottom=lpx(0),
+                padding_left=lpx(0), style_top=0, style_right=0, style_bottom=0, style_left=0, border_top=0,
+                border_right=0, border_bottom=0, border_left=0, colour_top=OPAQUE, colour_right=OPAQUE,
+                colour_bottom=OPAQUE, colour_left=OPAQUE, box_sizing=0, font_size=1600, root_size=1600, vw=vw, vh=vh)
+
+def font_size_of(wins, par):
+    return par["font_size"]
+
+def resolve_b(wins, par, n):
+    base = resolve(wins, par["base"])
+    fs = font_size_of(wins, par)
+    rfs = fs if n == 1 else par["root_size"]
+    vw, vh = par["vw"], par["vh"]
+    def val(p, inh, ini, pv):
+        w = wins[p]
+        if w is None: return pv if inh else ini
+        if w[1] == 1: return pv
+        if w[1] == 2: return ini
+        return w[2]
+    def ln(p, inh, ini, pv):
+        w = wins[p]
+        if w is None: return pv if inh else ini
+        if w[1] == 1: return pv
+        if w[1] == 2: return ini
+        return lcomp(w[2], fs, rfs, vw, vh)
+    def col(p, pv):
+        w = wins[p]
+        if w is None or w[1] in (2, 3): return base["color"]
+        if w[1] == 1: return pv
+        return w[2]
+    out = dict(base=base, display=val(78, False, 0, par["display"]), font_size=fs, root_size=rfs, vw=vw, vh=vh,
+               box_sizing=val(58, False, 0, par["box_sizing"]))
+    for p, f, ini in [(32, "width", LAUTO), (33, "height", LAUTO), (34, "min_width", LAUTO), (35, "max_width", LNONE),
+                      (36, "min_height", LAUTO), (37, "max_height", LNONE)]:
+        out[f] = ln(p, False, ini, par[f])
+    for k, side in enumerate(["top", "right", "bottom", "left"]):
+        out["margin_" + side] = ln(38 + k, False, lpx(0), par["margin_" + side])
+        out["padding_" + side] = ln(42 + k, False, lpx(0), par["padding_" + side])
+        st = val(50 + k, False, 0, par["style_" + side])
+        out["style_" + side] = st
+        out["border_" + side] = 0 if st <= 1 else ln(46 + k, False, lpx(300), lpx(par["border_" + side]))[2]
+        out["colour_" + side] = col(54 + k, par["colour_" + side])
+    return out
+
+def computed_box(sheets, path, kin, its, inline, par, env):
+    u = wins_b(env, sheets[:1], path, kin, [], [])
+    a = wins_b(env, sheets[1:], path, kin, its, inline)
+    return resolve_b([uw if (uw is not None and uw[0] >= 2 ** 31) else (aw if aw is not None else uw)
+                      for uw, aw in zip(u, a)], par, len(path))

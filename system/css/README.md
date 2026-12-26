@@ -165,6 +165,46 @@ doc needs changes for: `color` and `background`, decoration lines other than the
 (`lines`, overline, line-through), `align`, `margin_left`/`padding_left` as an indent, and
 font-size beyond the heading levels (`size` 0 to 4).
 
+## Box layout (wave 46)
+
+The box properties, for `boxes`, are read only in **box mode**: `parse_bw` and `parse_inline_b`
+are `parse_vw` and `parse_inline_v` (per-element custom properties, wave 42) with the reader's
+flag `bx` set. In box mode each declaration is read by `decl_b = decl_of ++ box_of`, so it gives
+the old declarations (props 0..21, as before) and then the box ones (props 32..78); every other
+reader, and every old result, is unchanged (`decl_x false = decl_of`).
+
+```rattle
+pub fn parse_bw(bytes: &[u8], width: u32) -> Sheet               // box mode, @media at `width`
+pub fn parse_inline_b(bytes: &[u8]) -> (Vec<Decl>, Vec<Vec<u8>>) // a style attribute, box mode
+pub fn initial_box(vw: u32, vh: u32) -> BoxStyle                 // the root's parent; viewport in px
+pub fn computed_box(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl],
+                    parent: &BoxStyle, env: &[Var]) -> BoxStyle  // sheets[0] the user agent's
+pub struct Len { pub kind: u32, pub neg: bool, pub v: u32 }      // 0 auto, 1 px, 2 %, 7 none, 8 number, 9 normal
+pub struct BoxStyle { pub base: Style, pub display: u32, pub width: Len, ... }   // src/lib.rt
+```
+
+From a page to `boxes` input, per element, root first: `env = env_k(sheets, path, kin, its, d,
+parent_env)` and `b = computed_box(sheets, path, kin, its, d, &parent_box, &env)`, where
+`sheets = [parse_bw(ua, w), parse_bw(page sheet, w), ...]`, `(d, its) = parse_inline_b(style
+attribute)` and `parent_box` is the parent's `b` (`initial_box(vw, vh)` for the root).
+
+Values (`specs/BoxVal.antt`). A declared length is `neg << 31 | kind << 24 | magnitude`, the
+magnitude in hundredths (two fraction digits read, more ignored; saturating at 99999.99).
+Units: px, em, rem, %, vw, vh; pt, pc, in, cm, mm, Q converted to px; ex and ch are 0.5em; a
+unitless 0 is 0px. Properties: width, height, min-/max-width, min-/max-height (auto, none for
+max; no negatives), margin-* (auto, negatives), padding-* (no negatives), border-*-width (thin
+1px, medium 3px, thick 5px; no %), border-*-style (none hidden solid dotted dashed double groove
+ridge inset outset), border-*-color (a colour or currentcolor), box-sizing, display (21 values,
+`BoxStyle.display`), with the shorthands margin, padding, border-width, -style, -color (1 to 4
+values), border and border-top/right/bottom/left (a width, style and colour in any order, each at
+most once; missing parts reset to medium, none, currentcolor). `inherit`, `initial`, `unset` and
+var() as for the old properties.
+
+Computed values (`specs/BoxCascade.antt`, `resolve_bx`): lengths in hundredths of a px (em of the
+element's font size, rem of the root's, vw/vh of `initial_box`'s viewport; % kept as %); a border
+width is 0 when its style is none or hidden; a border colour defaults to the element's `color`.
+None of the box properties is inherited.
+
 ## Proved
 
 Each public function's `ensures` says the result equals a spec function, and each private
@@ -231,6 +271,16 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   `lx0`, `lx_inline` have `pv = false`, so `parse`, `parse_w`, `parse_declarations`, `imports`
   keep their results. Bounded: substitution depth 8 (`var_depth`); a cycle fails at that depth,
   so is unbound, never a loop.
+
+- (Wave 46) `parse_bw`: `result.rules ≡ specs.parse_bw width bytes.now`; `parse_inline_b`,
+  `computed_box`, `initial_box`: `≡` their specs (`specs/Sheet.antt`, `specs/BoxVal.antt`,
+  `specs/BoxCascade.antt`). Totality as for wave 42 (folds of total steps). The old modes are
+  untouched: the reader calls `decl_x s.bx` where it called `decl_of`, `decl_x false n v =
+  decl_of n v`, and `lx0`, `lx_inline` have `bx = false`. **No theorem restated.** New theorems
+  in `proofs/BoxCascade.antt`: `wins-inline-b` and `wins-rule-b`, the maximum theorems for
+  the box cascade's winners table `wins_b` (79 properties), each declaration offered as read for
+  the element (`eff_b`), which keeps its property and its importance (`eff_b-same`), so its rank
+  (`eff_b-rank`).
 
 ## Tested only
 
@@ -304,6 +354,13 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 - Declarations past `MAX_DECLS` in one rule and rules past `MAX_RULES` are dropped.
 - The style of an element whose ancestor has `display: none` is computed as usual; the caller
   decides not to show it.
+
+- (Wave 46) Box mode: `MAX_DECLS` (100) counts the old and the box declarations together, so a
+  rule with many shorthands keeps fewer properties in box mode than it has. `calc()`, `min()`,
+  `max()`, `clamp()` and other functions are not lengths (the declaration is dropped).
+  Percentages are kept as % for the caller (of the containing block). The box properties do not
+  read `@supports`, `!important` inside a substituted var(), or logical properties
+  (`margin-inline` and the like).
 
 ## Layout
 
