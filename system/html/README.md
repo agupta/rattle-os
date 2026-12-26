@@ -617,6 +617,66 @@ taken as 1008 CSS pixels for @media (`css::parse`; a browser at c columns should
 `css::parse_w`); `@import`ed sheets are not fetched (`css::imports` lists them for nav to
 fetch).
 
+### What wave 37 left between css and html (wave 42, `csskin`)
+
+**1. Siblings.** The style pass now gives css each element's kin (`css::Kin`: its element
+siblings before it, nearest first, and its parent's element child count) beside the path, and
+calls `css::computed_k` / `css::content_k` with it (was `computed_ua` / `content_k` with no kin),
+so `+`, `~`, `:last-child`, `:only-child` and `:nth-last-child()` match in pages
+(`specs/Style.antt`, "(Wave 42)"):
+
+- The state (`Sty`) holds beside the path the kin of each open element (`kins`), and each frame
+  holds its element's number (`id`, how many elements were opened before it) and its element
+  children so far, the latest first (`sibs`, the latest 33; the root level's in `tsibs`). A
+  start tag counts its element as a child of the innermost open element (`sy_bump s e`, for void
+  elements and elements past the depth bound too), and an element that opens gets the kin
+  `sy_kin_b`: the parent's children before it (at most `sy_cap` = 32, nearest first) and the
+  parent's **final** child count. A void element's style (`sy_vstyle`) gets `sy_vkin`, the
+  same read after its tag.
+- The final count is known only when the parent ends, so the pass runs twice over the tokens
+  (`sy_init`, `sy_first_run`): the first run, with no sheets, records every element's child count
+  by its number (`fin`) and the root level's (`top`); the second starts from `sy0k fin top`
+  (`cnts`, `ctop`) and reads the parent's count there (`sy_pcount`). The tree the pass builds
+  (which elements open, close, reopen; their numbers and children) does not depend on the sheets
+  or the counts, so both runs number the same elements alike: **this is tested (every page of
+  the corpus and the rigs), not proved**; a proof would show that `sy_next`'s structural fields
+  are a function of the structural fields before it.
+
+Proved (`lemmas/Style.antt`):
+
+- **`run-chain` (restated)**: `Chain` now says every open element's style is `computed_k sh
+  path ks decls parent`, with `ks` the kin the state holds beside the path (was: `computed_ua sh
+  path decls parent`, no kin); `run-chain sh toks` for `sy0`, and `run-chain-k sh c t toks` for
+  the pass started from any counts (`sy0k c t`, as `styled` starts). Steps restated with the kin:
+  `chain-drop`, `chain-pop`, `chain-bump`, `chain-push`, `hd-decls`.
+- **`run-kin` (new)**: after any tokens from `sy0k c t`, `KinOk`: the kin beside each open
+  element is exactly `record { before = drop 1 (its parent's children); count = its parent's
+  count in c (t for the root level) }`, its parent's children being the next frame's `sibs`
+  (the root level's `tsibs`), where the element itself is first. Steps `kinc-drop`, `kin-pop`,
+  `kinc-bump`, `kin-bump`, `kin-head`, `kin-push`, `kin-strip`, `kin-cl`, `kin-auto`, `kin-add`,
+  `kin-open`, `kin-shut`, `kin-move`, `kin-fold`. With `styled toks = sy_pass sh (sy_init toks)
+  toks`, the kin css is given is thus a function of the tokens read so far and the first run.
+- The code equals the spec (`style::push`, `bump`, `kin_b`, `vkin`, `first_run`, `init`,
+  `pass`; `copy_cap`'s one goal by hand in `proofs/Style.antt`).
+- Every clause of `to_document`/`to_document_x` keeps its words: the pass lemmas `forms-pass`,
+  `stop-pass`, `srcof-pass`, `fieldfrom-pass`, `link-pass`, `fieldpair-pass` now take the
+  pass's starting state as an argument (were: `sy0` fixed), and `lemmas/Blocks.antt` gives them
+  `sy_init`. **Restated (forced):** `sy_bump` (takes the element), `sy_bump_fs`, `sy_put` (takes
+  the kin), `sy_push`, `sy_pop`, `sy_add`, `sy_vstyle`, `sy_cb`, `sy_ca`, `styled`, `styled_x`,
+  `Chain`, `Styled`.
+
+Only tested: `model/pages/selectors.html` (siblings now match: `input:checked + span`, `h2 + p`,
+`h2 ~ div`, `li:last-child`, `li:nth-last-child(2)`, `em:only-child`, `p.x + p.y`,
+`p:nth-last-child(1)`) against `model/model.py`, which now runs its css pass twice the same way
+and gives css_model the kin; `tests/web.py` dump `c37s`.
+
+**What dom should call later** (dom is not changed here): its `querySelector` calls
+`css::matches(sel, path)`, which sees no siblings. It should call `css::matches_k(sel, path, kin)`
+with, for each element of `path` (the element, then its ancestors), a `css::Kin { before, count
+}`: `before` its element siblings before it, nearest first (each an `El` with its own `index`),
+and `count` its parent's number of element children (dom has the whole tree, so it can give all
+of them, with no cap). For pseudo-elements `css::matches_e(sel, path, kin, 1 or 2)`.
+
 ### Dropped
 
 (Wave 27) Form controls inside a line of text (styled3 step 3: not done; a control is still a

@@ -647,9 +647,10 @@ UA = ("b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,
 VOID = ("br", "img", "input", "hr", "meta", "link", "wbr", "area", "base", "col", "embed", "param", "source", "track")
 
 # (Wave 37) The cascade is css's own model (`system/css/model/css_model.py`: its sheet reader,
-# selector matching and `computed_ua`, the first sheet the user agent's origin), with no sibling
-# kin (html gives none). A style is css_model's dict; the names this model used before are kept
-# as aliases.
+# selector matching and `computed_ua`, the first sheet the user agent's origin). (Wave 42) With
+# each element's kin: its element siblings before it, nearest first (at most 32), and its
+# parent's final element child count, which a first run over the same events counts. A style is
+# css_model's dict; the names this model used before are kept as aliases.
 
 
 def alias(st):
@@ -811,6 +812,14 @@ def bctl(n):
 
 
 def css_pass(events, ext=()):
+    """(Wave 42) Two runs: the first counts every element's children (by its number), the second
+    gives each element its parent's final count."""
+    counts = {}
+    css_run(events, ext, counts, {})
+    return css_run(events, ext, {}, counts)
+
+
+def css_run(events, ext, fin, counts):
     def sheet(text):
         return css_model.parse(text.encode("utf-8", "surrogateescape"))
     sheets, prev = [sheet(UA)], None
@@ -821,25 +830,33 @@ def css_pass(events, ext=()):
         if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
             sheets.append(sheet(ext.pop(0)))
         prev = ev
-    # stack: [el, style, cel, kids], innermost last; el = (tag, classes, id) as before
-    out, stack, hide, shown_hidden, top_kids = [], [], 0, False, [0]
+    # stack: [el, style, cel, kids, kin, id, sibs], innermost last; el = (tag, classes, id) as before
+    out, stack, hide, shown_hidden, top_kids, top_sibs, nid = [], [], 0, False, [0], [[]], [0]
 
     def cel_of(tag, attrs, index):
         d = dict(reversed(attrs))
         enc = lambda v: (v or "").encode("utf-8", "surrogateescape")
         return (enc(tag), enc(d.get("id")), enc(d.get("class")).split(), [(enc(k), enc(v)) for k, v in attrs], index)
 
-    def bump(st):
+    def bump(st, tag, attrs):
+        """Count a new child of the innermost open element; return its index and kin."""
         if st:
+            i, sibs, cnt = st[-1][3], st[-1][6], counts.get(st[-1][5], 0)
             st[-1][3] += 1
-            return st[-1][3] - 1
-        top_kids[0] += 1
-        return top_kids[0] - 1
+            fin[st[-1][5]] = st[-1][3]
+            st[-1][6] = [cel_of(tag, attrs, i)] + sibs[:32]
+        else:
+            i, sibs, cnt = top_kids[0], top_sibs[0], counts.get("top", 0)
+            top_kids[0] += 1
+            fin["top"] = top_kids[0]
+            top_sibs[0] = [cel_of(tag, attrs, i)] + sibs[:32]
+        return i, (sibs[:32], cnt)
 
-    def style_of(tag, attrs, st, index):
+    def style_of(tag, attrs, st, index, kin):
         path = [cel_of(tag, attrs, index)] + [e[2] for e in reversed(st)]
+        kins = [kin] + [e[4] for e in reversed(st)]
         inline = css_model.parse_declarations(((dict(reversed(attrs)).get("style")) or "").encode("utf-8", "surrogateescape"))
-        return alias(css_model.computed_ua(sheets, path, inline, st[-1][1] if st else INITIAL))
+        return alias(css_model.computed_ua(sheets, path, inline, st[-1][1] if st else INITIAL, kins))
 
     def par():
         return stack[-1][1] if stack else INITIAL
@@ -848,7 +865,7 @@ def css_pass(events, ext=()):
         return hide == 0 and stack and stack[-1][0][0] == tag
 
     def content(e):
-        c = css_model.content_k(sheets, [x[2] for x in reversed(stack)], [], e)
+        c = css_model.content_k(sheets, [x[2] for x in reversed(stack)], [x[4] for x in reversed(stack)], e)
         return None if c is None else c.decode("utf-8", "surrogateescape")
 
     for ev in events:
@@ -878,12 +895,13 @@ def css_pass(events, ext=()):
         elif hide:
             pass
         elif kind in ("start", "startend"):
-            i = bump(stack)
+            i, kin = bump(stack, tag, ev[2])
             if tag in VOID:
-                vstyle = style_of(tag, ev[2], stack, i)
+                vstyle = style_of(tag, ev[2], stack, i, kin)
                 vh = vstyle["display"] == 3
             else:
-                stack.append([el_of(tag, ev[2]), style_of(tag, ev[2], stack, i), cel_of(tag, ev[2], i), 0])
+                stack.append([el_of(tag, ev[2]), style_of(tag, ev[2], stack, i, kin), cel_of(tag, ev[2], i), 0, kin, nid[0], []])
+                nid[0] += 1
         elif kind == "end":
             names = [e[0][0] for e in stack]
             if tag in names:

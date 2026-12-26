@@ -26,7 +26,8 @@ PSEUDO = ["link", "first-child", "hover", "visited", "LINK", "nth-child(2)", "fi
           "last-child", "only-child", "root", "checked", "disabled", "focus", "nth-child(odd)", "nth-child(2n+1)",
           "nth-child(-n+2)", "nth-child( 3n - 1 )", "nth-child(n)", "nth-child(0n+1)", "nth-child(x)",
           "not(.x, #main)", "not(p.big)", "not(a b)", "not(:not(p))", "not([href^=h])", "lang(en)", ":before",
-          "before", "after", ":first-line", "nth-child(-2n+5)", "not(:nth-child(even))"]
+          "before", "after", ":first-line", "nth-child(-2n+5)", "not(:nth-child(even))",
+          "nth-last-child(2)", "nth-last-child(odd)", "nth-last-child(-n+2)", "NTH-LAST-CHILD(2n)", "nth-last-child(z)"]
 
 def ident(rng, l): return rng.choice(l)
 
@@ -299,7 +300,7 @@ def main():
 def compound_for(rng, e):
     tag, eid, cls, attrs, index = e
     opts = [tag.decode(), "*", ":nth-child(%s)" % rng.choice(["odd", "even", "%d" % (index + 1), "2n", "-n+2", "n+2"]),
-            ":first-child", ":last-child", ":only-child", ":not(%s)" % rng.choice(["p", "a", ".x", "em, li"]),
+            ":first-child", ":last-child", ":only-child", ":nth-last-child(%s)" % rng.choice(["odd", "1", "2", "-n+2"]), ":not(%s)" % rng.choice(["p", "a", ".x", "em, li"]),
             "div", "p"]
     opts += ["." + c.decode() for c in cls]
     if attrs:

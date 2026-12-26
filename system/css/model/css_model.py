@@ -530,6 +530,10 @@ def fin_fn(s):
         t = nth_of(s.buf)
         if t is None: go_bad(s)
         else: s.cur = s.cur + [("nth",) + t]; s.mode, s.buf = 0, b""
+    elif s.fname == b"nth-last-child":   # wave 42
+        t = nth_of(s.buf)
+        if t is None: go_bad(s)
+        else: s.cur = s.cur + [("nthl",) + t]; s.mode, s.buf = 0, b""
     elif s.fname == b"not": go_bad(s)
     else: s.cur = s.cur + [("never",)]; s.mode, s.buf = 0, b""
 
@@ -919,9 +923,12 @@ def simple_ok(x, e, c, r):
     if k == "disabled":
         return attr_value(attrs, b"disabled") is not None and \
             tag in (b"button", b"input", b"select", b"textarea", b"optgroup", b"option", b"fieldset")
-    if k == "nth":
+    if k in ("nth", "nthl"):
         _, an, a, bn, b = x
         i = index + 1
+        if k == "nthl":   # wave 42: counted from the last child; needs the count
+            if not index < c: return False
+            i = c - index
         av = -a if an else a
         bv = -b if bn else b
         if av == 0: return i == bv
@@ -1129,6 +1136,9 @@ def simple_text(x):
     if k == "nth":
         _, an, a, bn, b = x
         return b":nth-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
+    if k == "nthl":
+        _, an, a, bn, b = x
+        return b":nth-last-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
     names = {"link": b"link", "first": b"first-child", "last": b"last-child", "only": b"only-child", "root": b"root",
              "checked": b"checked", "disabled": b"disabled"}
     return b":" + names.get(k, b"never")

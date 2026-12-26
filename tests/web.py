@@ -58,8 +58,8 @@ heading and a list item with a control, a line break between two labelled fields
 
 Wave 37 (CSS): html's corpus pages values.html (colour syntaxes, named colours, currentColor,
 inherit/initial/unset, !important), selectors.html (attribute selectors, :not(), :first-child,
-:nth-child(), :root, :checked, :disabled; `+` and `~` need the siblings html does not pass yet, so
-they do not match), props.html (text-transform, visibility, white-space, decoration, weights,
+:nth-child(), :root, :checked, :disabled; wave 42: `+`, `~`, :last-child, :only-child and
+:nth-last-child() with the siblings html now passes), props.html (text-transform, visibility, white-space, decoration, weights,
 margins, indents, list-style-type, display, ::before/::after content) and atrules.html (@media
 against the 1008-pixel text column, prefers-color-scheme: dark, @import listed but not fetched,
 unknown at-rules skipped): dumps c37v, c37s, c37p, c37a, pixel-checked through html's model, which

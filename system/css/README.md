@@ -47,7 +47,8 @@ pub struct Part { pub comb: u8, pub simples: Vec<Simple>, pub nots: Vec<Vec<Vec<
                     // comb: 0 first, 1 descendant, 2 child, 3 next sibling (+), 4 later sibling (~)
 pub enum Simple { Tag(n), Universal, Class(n), Id(n), HasAttr(n), AttrIs(n, v), AttrIncludes(n, v),
                   AttrPrefix(n, v), AttrSuffix(n, v), AttrSub(n, v), AttrDash(n, v), Link, FirstChild,
-                  LastChild, OnlyChild, Root, Checked, Disabled, Nth(a_neg, a, b_neg, b), Never }
+                  LastChild, OnlyChild, Root, Checked, Disabled, Nth(a_neg, a, b_neg, b),
+                  NthLast(a_neg, a, b_neg, b) /* wave 42 */, Never }
 pub struct Decl { pub prop: u8, pub kind: u8, pub value: u32, pub important: bool }
 pub struct Style { pub color, background, weight, italic, decoration, lines, align, display,
                    white_space, margin_left, padding_left, size, transform, visibility, list_style,
@@ -114,7 +115,9 @@ fallback, or a var( never closed makes the declaration `unset`.
 Selectors (wave 37, `specs/Select.antt`, `specs/Match.antt`): type, `*`, class, id; `[a]`,
 `[a=v]`, `[a~=v]`, `[a^=v]`, `[a$=v]`, `[a*=v]`, `[a|=v]` (quoted or not); `:not(list)` of
 compound selectors; `:first-child`, `:last-child`, `:only-child`, `:nth-child(an+b)` (and `odd`,
-`even`); `:root`; `:link`; `:checked` (an `input` with `checked`, an `option` with `selected`);
+`even`), (wave 42) `:nth-last-child(an+b)` (the position counted from the parent's last child,
+`count - index`; like `:last-child` it needs the kin's count and matches nothing when it is 0);
+`:root`; `:link`; `:checked` (an `input` with `checked`, an `option` with `selected`);
 `:disabled` (the `disabled` attribute on a form control); descendant, `>`, `+`, `~`; selector
 lists; `::before`/`::after` (and `:before`/`:after`) last. `:hover`, `:focus`, `:visited`,
 `:active` and every other pseudo-class parse and never match.
@@ -248,7 +251,9 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 - Custom properties are global variables of `:root`/`html` rules, not inherited per element;
   custom properties in style attributes are not read; var() in `content` is not replaced;
   `!important` inside a custom property's value is substituted as text.
-- Sibling selectors need the caller's `Kin`: html passes none yet.
+- Sibling selectors need the caller's `Kin`: html passes it since wave 42 (its siblings before
+  an element are at most the 32 nearest, so `~` does not see further back there); dom's
+  `querySelector` (`css::matches`) passes none yet.
 - `bolder`/`lighter` are invalid. `em` font sizes are approximate (one class up or down).
 - text-decoration: style and colour words are accepted and ignored; `blink` is invalid.
 - Declarations past `MAX_DECLS` in one rule and rules past `MAX_RULES` are dropped.
