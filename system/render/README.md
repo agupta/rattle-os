@@ -113,6 +113,16 @@ access. Main contracts:
     the words painted show, in order, exactly the non-white-space bytes of the text items (no
     item is hidden by a display:none box, since `oks` says no open item is display:none). Proof:
     `vis-texts` and `page-lay_out-returns-clause-shown`, using only boxes' `covered` clause.
+- Wave 59 (`lay_out` and `render_page`): **`laid`** is restated without premise, `result.layout ≡
+  specs.layout_full fm walk.items vw vh (root_style vw vh)` (boxes' first `layout_full` clause:
+  boxes' specified layout on every page, tables, inline-blocks and positioned boxes included);
+  the wave-56 statement is kept as `laid_plain`. New **`words`**: `words_text layout.text
+  layout.frags ≡ layout.text` on every page: the words painted show the layout's text, each byte
+  once, in order (boxes' `words` clause). Which bytes that text holds is proved for plain pages
+  only (`covered`, `shown`).
+- Wave 59 (Chrome fix): the UA sheet (`ua_extra`, `model/ua_extra.css`) gains
+  `caption{text-align:center}`, so a table's caption is centred as in Chrome (the caption is laid
+  out at the table's width by boxes). `ua_sheet ≡ specs.ua_sheet` holds with the new bytes.
 - `node_at` — `ensures result ≡ specs.node_of r.walk.idx (specs.hit x y r.layout.frags)`: the node
   is the index-table entry of boxes' `hit` item; with `tagged`/`oks-at` it is a node of that item's
   kind.
@@ -134,6 +144,15 @@ Theorem wording, wave 53 → wave 56:
 | `walk`, `tagged` (`oks`) | as stated | unchanged wording; `items_w` now emits controls as styled inline-blocks, floated images in wrappers, table display codes, the new `Ext` fields |
 | `node_at` | `node_of idx (hit x y frags)` | unchanged |
 | `node_at_s` | did not exist | `node_of idx (hit_at x (min (y + scroll_y) (2^32-1)) scroll_y frags)` |
+
+Theorem wording, wave 56 → wave 59:
+
+| clause | wave 56 | wave 59 |
+|---|---|---|
+| `lay_out`/`render_page` `laid` | `specs.plain walk.items ≡ true → result.layout ≡ specs.layout fm walk.items vw (root_style vw vh)` | `result.layout ≡ specs.layout_full fm walk.items vw vh (root_style vw vh)` (no premise; implies the old one by boxes' `layout_full-plain`) |
+| `laid_plain` | did not exist | the wave-56 `laid`, word for word |
+| `words` | did not exist | `words_text layout.text layout.frags ≡ layout.text` (no premise) |
+| `covered`, `shown`, `walk`, `tagged`, `node_at`, `node_at_s` | as stated | unchanged |
 - `render_page` — `tree`: `result.dom ≡ specs.page_dom html` (dom's `parse_s` with the budgets);
   `info`: `height ≡ layout.height`, `title ≡ title_of dom`; `size`: the surface keeps its size.
 - `sizes_of` ≡ `specs.sizes`; `root_style` ≡ `specs.root_style`; `ext_of`, `img_nodes`, `num_of`,
@@ -192,8 +211,10 @@ Theorem wording, wave 53 → wave 56:
 
 ## Not established
 
-- Wave 56: placement and coverage for pages with controls, tables, inline-blocks or positioned
-  boxes (only the `plain` case is proved, see above). Not done: `rowspan`,
+- Wave 56: placement for pages with controls, tables, inline-blocks or positioned boxes (only
+  the `plain` case is proved). Wave 59: for those pages the layout is boxes' spec (`laid`) and its
+  words tile its text (`words`), but that the text is the items' visible text in document order
+  (`covered`, `shown`) is still proved only for plain pages. Not done: `rowspan`,
   `border-collapse`, `table-layout: fixed`, negative margins (still mapped to 0), `<col>`
   widths, `border-spacing` from css (css lacks it; tables get 2 px), the `button` element's
   content is laid out as ordinary inline content inside its UA border (not as a control).

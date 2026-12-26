@@ -1827,17 +1827,18 @@ def mv(f, dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix):
     return g
 
 
-def add_sub(out, sub_, dx, dy, dd, ly, bfc0, fix):
+def add_sub(out, sub_, dx, dy, dd, ly, bfc0, fix, off0=None):
     slot0 = len(out.boxes)
     ib0 = s32(len(out.ibs))
-    off0 = len(out.text)
+    if off0 is None:
+        off0 = len(out.text)
+        out.text.extend(sub_.text)
     for b in sub_.boxes:
         b = box_of(b)
         out.boxes.append(b.copy(x=add32(b.x, dx), y=add32(b.y, dy), layer=lyadd(ly, b.layer),
                                 fix=getattr(b, 'fix', False) or fix))
     for ib in sub_.ibs:
         out.ibs.append(ib.copy(parent=add32(ib.parent, ib0) if ib.parent != 0 else 0))
-    out.text.extend(sub_.text)
     for g in sub_.floats:
         out.floats.append(g.copy(x=add32(g.x, dx), y=add32(g.y, dy), cx=add32(g.cx, dx), top0=add32(g.top0, dy),
                                  bfc=bfc0 if g.bfc == 0 else g.bfc))
@@ -1846,11 +1847,9 @@ def add_sub(out, sub_, dx, dy, dd, ly, bfc0, fix):
 
 
 def sub_of(subs, f):
+    # A waiting layout's token: a word (kind 2) whose image id is the layout's.
     for k, sb in enumerate(subs):
-        if sb.block:
-            if f.kind == 0 and f.src == sb.src:
-                return k
-        elif f.kind == 3 and f.img == sb.id:
+        if f.kind == 2 and f.img == sb.id:
             return k
     return len(subs)
 
@@ -1861,11 +1860,13 @@ def splice(base, subs):
     for f in base.frags:
         g = f.copy()
         k = sub_of(subs, f)
-        if k < len(subs):
+        if k < len(subs) and f.len == len(subs[k].lay.text):
             sb = subs[k]
-            add_sub(out, sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), f.depth + 1, f.layer, s32(sb.src + 1), f.fix)
-            if not sb.block:
-                g.kind = 7
+            add_sub(out, sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), f.depth + 1, f.layer, s32(sb.src + 1), f.fix,
+                    f.off)
+            if sb.block:
+                continue
+            g.kind = 7
         elif f.kind == 3 and f.img >= PH:
             g.kind = 7
         out.frags.append(g)
@@ -1935,11 +1936,12 @@ def cb_of(l, anc, ahi):
     return None
 
 
-def static_of(l, ph, blk):
+def static_of(l, ph, src, blk):
+    # Placeholder ids are numbered per run: a nested run's inline-block may have the same one.
     found, px_, py, pd = False, 0, 0, 0
     for f in l.frags:
         if not found:
-            if f.kind in (3, 7) and f.img == ph:
+            if f.kind in (3, 7) and f.img == ph and f.src == src:
                 found, px_, py, pd = True, f.x, f.y, f.depth
         elif f.kind == 1 and f.depth < pd:
             if blk:
@@ -1962,6 +1964,37 @@ def root_block(s, u):
 
 def root_ext(e):
     return ecopy(e, float=0, clear=0, position=0, line_break=False)
+
+
+def atom_run(i, st, w, h, ident, t):
+    # An inline-block's token: placed as an image of its margin box would be, but a word whose bytes
+    # are the nested run's text.
+    p = image_piece(i, st, w, h, ident)
+    p.kind, p.off, p.len = 2, st.ws, len(t)
+    add_piece(st, p, gap_of(st.tx, st.sp, len(st.line) == 0))
+    st.sp = 0
+    st.text.extend(t)
+    st.ws += len(t)
+
+
+def push_token(st, i, ident, t, th):
+    # A table's token: a 0 x 0 word where the block just opened will have its frag; it carries the
+    # table's text. The block's contents start after it.
+    if st.line:
+        bound(st)
+    x = y = d = ly = 0
+    if st.frames:
+        f = st.frames[-1]
+        x = f.x
+        y = f.saved.y if f.fl == 0 and th == 0 and f.saved.cl == 0 else f.y
+        d = f.saved.depth
+        ly = st.cur.layer if f.fl > 0 else f.saved.layer
+    st.out.append(frag(kind=2, depth=d, src=i, x=x, y=y, cx=x, cy=y, mx0=x, mx1=x, img=ident, off=st.ws, len=len(t),
+                       layer=ly))
+    st.text.extend(t)
+    st.ws += len(t)
+    if st.frames:
+        st.frames[-1].start += 1
 
 
 def layout_full(items, vw, vh, root):
@@ -2052,21 +2085,34 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
                     we.valign = 6
                 we.vbase = base
                 step(st, i, ('openx', ws, we), [])
-                step(st, i, ('image', mw, mh, ident), [])
+                atom_run(i, st, mw, mh, ident, lay.text)
                 step(st, j, ('close',), [])
                 subs.append(Rec(lay=lay, id=ident, src=i, block=False, dx=dx, dy=dy))
             elif k == 4:
-                cw = st.cur.cw
-                lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
+                bound(st)
+                c = st.cur
+                cw = c.cw
+                y = f_top(c, s)
+                m = e.clear == 0 and any_meet(c.bfc, st.flog, y, TOP)
+                if m:
+                    room = s32(sub(sp_r(c.cx, c.cw, c.bfc, st.flog, y, TOP), sp_l(c.cx, c.cw, c.bfc, st.flog, y, TOP)))
+                else:
+                    room = cw
+                lay = drive(items, i, nxt, room, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
+                if m and room < right_of(lay):
+                    lay = drive(items, i, nxt, cw, vh, st.tx.s, s, e, False, False, 1, fuel - 1)
                 tw = right_of(lay)
                 ps = scopy(s, display=1, width=Len(1, s32(tw)), height=Len(1, s32(lay.height)), min_width=auto(),
                            max_width=auto(), min_height=auto(), max_height=auto(), border_box=False, padding_top=0,
                            padding_right=0, padding_bottom=0, padding_left=0, border_top=0, border_right=0,
                            border_bottom=0, border_left=0, background=0, border_color=0, list_style=0)
-                pe = ecopy(e, overflow=0, position=0)
+                pe = ecopy(e, overflow=1 if m else 0, position=0)
                 step(st, i, ('openx', ps, pe), [])
+                ident = add32(PH, nph)
+                nph = add32(nph, 1)
+                push_token(st, i, ident, lay.text, lay.height)
                 step(st, j, ('close',), [])
-                subs.append(Rec(lay=lay, id=0, src=i, block=True, dx=0, dy=0))
+                subs.append(Rec(lay=lay, id=ident, src=i, block=True, dx=0, dy=0))
             elif k in (2, 3):
                 blk = s.display in (1, 4, 5)
                 a = NOANC
@@ -2092,7 +2138,13 @@ def drive(items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel):
     h0 = lay.height
     for a in abss:
         place_abs(lay, items, a, w, vh, top, fuel)
-    if not top:
+    if top:
+        m = lay.height
+        for f in lay.frags:
+            if not f.fix and m < s32(f.y + f.h):
+                m = s32(f.y + f.h)
+        lay.height = m
+    else:
         lay.height = h0
     return lay
 
@@ -2111,7 +2163,7 @@ def place_abs(l, items, a, vw, vh, top, fuel):
         if cb is None:
             cb = area
     if a.ph != 0:
-        p = static_of(l, a.ph, a.blk)
+        p = static_of(l, a.ph, a.lo, a.blk)
         sx, sy = p if p is not None else (cb.x, cb.y)
     else:
         sx, sy = a.sx, a.sy

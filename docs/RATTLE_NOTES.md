@@ -2531,3 +2531,32 @@ From `image` on the display:
   indexing again.
 - When a contract would have to change to admit a new effect (nav's `script_net` and `marks`),
   doing the new effect in a separate public step the shells call keeps the old theorem as it is.
+- **(boxproof) A 2400-line composition module proved `≡ spec` mostly by the default tactic**:
+  write the spec in the code's own shape (one spec function per code function, the same
+  argument order, `cond` for `if`, the same saturations), and loops over indices as
+  `rfold f s k (b - k)` (`rfold f s k (suc n) = rfold f (f s k) (k + 1) n`) with the lemma
+  `rfold-step` (`k < b → rfold f s k (b - k) ≡ rfold f (f s k) (k + 1) (b - (k + 1))`) and
+  `rfold-end` in the default tactic: then every `while k < b { …; k += 1 }` invariant is just
+  `rfold F now.x now.k (now.b - now.k) ≡ rfold F x0 k0 (b - k0)`. 150 functions, 45 loops,
+  7 hand answers.
+- **(boxproof) Reading an element in a spec**: code `match opened(&items[i])` is spec
+  `h (get_elem? items i)` with `h None = …; h (Some it) = g (opened it)` as clauses (not `elim`);
+  the tactic joins `get_elem?` with the index fact. Guard `k < len` in the code and `ltb k
+  (length l)` in the spec when the code checks it.
+- **(boxproof) Recursion through a spec parameter**: `drive fm (suc f) items lo … = cond … (table
+  fm (drive fm f items) items lo …) (dflow fm (drive fm f items) …)` is accepted (partial
+  application of the recursive call); the step specs take `R : Run` and the code's ensures write
+  `specs.drive (F-Fonts.fm fonts.now) f items.now` for it.
+- **(boxproof) When the tactic gives up on a caller whose callee specs are big `abbrev`s, make
+  those callee specs `unfoldable pub`**: callers then compare them by their arguments (cheap),
+  and each callee's own `returns` goal is answered by `unfolding NAME` + `grind_qf`.
+- **(boxproof) Parameters a loop no longer uses are not in `now`**: write `now.args.base` for a
+  moved or unused parameter in an invariant (the error lists the fields that can be named).
+- **(boxproof) `tt` cannot name a parameter** (it is taken in clauses); nor can `result`.
+- **(boxproof) When a function's `returns` goal hits `grind_qf`'s step limit, split the function
+  along the spec's abbrevs** (one Rattle `fn` per spec abbrev, e.g. `d_table` → `dt_go` → `dt_m`
+  → `dt_lay`): each small goal closes by the default tactic. New functions inside a recursion
+  need their own `-size` (`16 * f + c`, below the caller's).
+- **(boxproof) Code-only mutation checks are cheap with `--only`**: once every function equals a
+  spec, `tools/rbuild run //X:X.dev -- --only <crate>-<fn>` after mutating `fn` reports its goal
+  unproved in minutes, without a full build.

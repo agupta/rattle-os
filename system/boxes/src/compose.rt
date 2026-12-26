@@ -1,28 +1,30 @@
-//! Wave 56 (boxpos): inline-blocks, positioned boxes and tables, laid out by composing runs of
-//! the proved machine (`flow`). `layout_full` lays a page out with `layout_with` when it uses
-//! none of these (`specs.plain`), so every theorem of `layout_with` holds for such pages;
-//! otherwise it drives the same machine item by item (`flow::step`) and handles each new
-//! element itself:
+//! Wave 56 (boxpos), proved in wave 59 (boxproof): inline-blocks, positioned boxes and tables,
+//! laid out by composing runs of the proved machine (`flow`). `layout_full` lays a page out with
+//! `layout_with` when it uses none of these (`specs.plain`); otherwise it drives the same machine
+//! item by item (`flow::step`, here `dstep`) and handles each new element itself:
 //!
 //! * an inline-block (and an inline-table) is laid out on its own, as a block at its
-//!   shrink-to-fit width (`flow::fl_u`, CSS 2.1 §10.3.9), by a nested run; the line gets an
-//!   image-like placeholder of its margin box (baseline: its last line box's, `Ext.valign` 6)
-//!   and after the run the nested frags are moved into the placeholder's place;
+//!   shrink-to-fit width (`flow::fl_u`, CSS 2.1 §10.3.9), by a nested run; the line gets a
+//!   token piece of its margin box (laid out as an image would be; baseline: its last line
+//!   box's, `Ext.valign` 6) that carries the nested run's text, and after the run the nested
+//!   frags are moved into the token's place (`splice`), the token becoming a kind 7 frame;
 //! * a table is laid out by `table` (automatic layout, see README) into a box the flow takes as
-//!   a block of that size;
+//!   a block of that size; a token frag in that block carries its text and frags the same way;
 //! * absolutely positioned and fixed elements are left out of the flow and laid out after it
 //!   against their containing block (§10.3.7, §10.6.4), in layers above the flow (z-index);
 //! * relatively positioned (and sticky) elements are moved after the run, with what is in them.
 //!
-//! Nothing here has a value specification: it is proved total and free of overflow and
-//! out-of-bounds access, and it is tested (src/tests.rt, model/model.py's `layout_full`).
+//! Every function equals its spec function (`specs/Compose.antt`, `specs/Table.antt`,
+//! `specs/Drive.antt`): `layout_full ≡ specs.layout_full`.
 
-use crate::flow::{close_el, fit_w, fl_u, init, layout_with, nauto, step};
-use crate::float::fbot;
+use crate::flow::{close_el, f_top, fit_w, fl_u, init, layout_with, nauto, step, ws_only};
+use crate::float::{any_meet, fbot, sp_l, sp_r};
 use crate::font::Fonts;
-use crate::inline::{bound, is_ws, l_top, ts_of};
+use crate::inline::{add_piece, bound, gap_of, l_top, ts_of, va_of, va_up, wraps};
 use crate::width::{hpad, is_auto, mbv, mlv, mrv, mtv, px_of, sat, used_w, vpad};
-use crate::{BoxPaint, Ext, FBox, Frag, IBox, Item, Layout, Len, Style};
+use crate::{Abs, Anc, BoxPaint, Cap, Done, DS, Ext, FBox, Frag, IBox, Item, LayY, Layout, Len, Nest, Piece, Rect, Rel, RowSt, St, Style, Sub, TCell, TRow, TScan, TS};
+
+ghost { from native.List use get_elem?, get_or, set, replicate };
 
 /// Placeholder image ids (`PH + n`): never a picture's id.
 const PH: u32 = 4026531840;
@@ -34,6 +36,10 @@ const NOANC: usize = 18446744073709551615;
 /// The most rows, cells and columns of a table that are laid out (the rest is dropped).
 const MAXCELLS: usize = 4096;
 const MAXCOLS: usize = 256;
+const M64: u64 = 18446744073709551615;
+const MU: usize = 18446744073709551615;
+/// Signed offsets are carried as `BIAS + v` (|v| < 2^60 always).
+const BIAS: u64 = 4611686018427387904;
 
 /// Whether an element opens one of the wave-56 features (`specs.new_st`): inline-block, a table
 /// display, or a position other than static.
@@ -66,9 +72,25 @@ pub fn plain(items: &[Item]) -> bool
 }
 
 /// Lays out `items` in a viewport `vw` × `vh` px with inline-blocks, positioned boxes and tables
-/// (see the module comment). When the items use none of them (`specs.plain`), the result is
-/// `layout_with`'s, with its four theorems.
+/// (see the module comment): `specs.layout_full`. When the items use none of them
+/// (`specs.plain`), the result is `layout_with`'s, with its four theorems. On every page the
+/// words show the text, each byte once, in order (`words`, `lemmas/Full.antt`).
 pub fn layout_full<F: Fonts>(fonts: &F, items: &[Item], vw: u32, vh: u32, root: &Style) -> Layout
+    ensures { result ≡ specs.layout_full (F-Fonts.fm fonts.now) items.now vw vh root.now }
+    ensures plain { specs.plain items.now ≡ true → result ≡ specs.layout (F-Fonts.fm fonts.now) items.now vw root.now }
+    ensures placed { specs.plain items.now ≡ true → specs.Placed vw result.frags }
+    ensures covered { specs.plain items.now ≡ true → specs.words_text result.text result.frags ≡ specs.visible items.now }
+    ensures floats { specs.plain items.now ≡ true → specs.FloatsOk result.floats }
+    ensures clear { specs.plain items.now ≡ true → specs.LinesClear result.floats result.frags }
+    ensures words { specs.words_text result.text result.frags ≡ result.text }
+{
+    let l = full(fonts, items, vw, vh, root);
+    let _n = l.text.len();
+    l
+}
+
+fn full<F: Fonts>(fonts: &F, items: &[Item], vw: u32, vh: u32, root: &Style) -> Layout
+    ensures { result ≡ specs.layout_full (F-Fonts.fm fonts.now) items.now vw vh root.now }
     ensures plain { specs.plain items.now ≡ true → result ≡ specs.layout (F-Fonts.fm fonts.now) items.now vw root.now }
     ensures placed { specs.plain items.now ≡ true → specs.Placed vw result.frags }
     ensures covered { specs.plain items.now ≡ true → specs.words_text result.text result.frags ≡ specs.visible items.now }
@@ -84,91 +106,203 @@ pub fn layout_full<F: Fonts>(fonts: &F, items: &[Item], vw: u32, vh: u32, root: 
 
 // ---- small arithmetic
 
-fn s32(v: u64) -> u32 {
+fn s32(v: u64) -> u32
+    ensures { result ≡ specs.s32 v }
+{
     if v > 4294967295 { 4294967295 } else { v as u32 }
 }
 
-fn sa(a: u64, b: u64) -> u64 {
-    a.saturating_add(b)
+fn sa(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.sa a b }
+{
+    if a > M64 - b { M64 } else { a + b }
 }
 
-fn ss(a: u64, b: u64) -> u64 {
-    a.saturating_sub(b)
+fn ss(a: u64, b: u64) -> u64
+    ensures { result ≡ a - b }
+{
+    if a > b { a - b } else { 0 }
 }
 
-fn add32(a: u32, b: u32) -> u32 {
+fn add32(a: u32, b: u32) -> u32
+    ensures { result ≡ specs.s32 (a + b) }
+{
     s32(a as u64 + b as u64)
 }
 
-/// `a + d` cut to `[0, 2^32 - 1]`.
-fn addi(a: u32, d: i64) -> u32 {
-    let d = if d > 4294967295 { 4294967295 } else if d < -4294967295 { -4294967295 } else { d };
-    let v = a as i64 + d;
-    if v < 0 { 0 } else if v > 4294967295 { 4294967295 } else { v as u32 }
+/// The biased signed value `v` (`BIAS + v`), `-v` (`BIAS - v`), sums and differences.
+fn bpos(v: u64) -> u64
+    ensures { result ≡ specs.bpos v }
+{
+    sa(BIAS, v)
 }
 
-fn lyadd(a: u8, b: u8) -> u8 {
+fn bneg(v: u64) -> u64
+    ensures { result ≡ specs.bneg v }
+{
+    ss(BIAS, v)
+}
+
+fn badd(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.badd x y }
+{
+    ss(sa(x, y), BIAS)
+}
+
+fn bsub(x: u64, y: u64) -> u64
+    ensures { result ≡ specs.bsub x y }
+{
+    ss(sa(x, BIAS), y)
+}
+
+/// `a + d` (`d` biased) cut to `[0, 2^32 - 1]`.
+fn addb(a: u32, d: u64) -> u32
+    ensures { result ≡ specs.addb a d }
+{
+    s32(ss(sa(a as u64, d), BIAS))
+}
+
+/// A biased value's positive part.
+fn bpart(x: u64) -> u64
+    ensures { result ≡ x - specs.bias }
+{
+    ss(x, BIAS)
+}
+
+/// `a · b` cut to 2^40.
+fn mul40(a: u64, b: u64) -> u64
+    ensures { result ≡ specs.muldiv a b 1 }
+{
+    muldiv(a, b, 1)
+}
+
+fn lyadd(a: u8, b: u8) -> u8
+    ensures { result ≡ specs.lyadd a b }
+{
     let v = a as u32 + b as u32;
     if v > 255 { 255 } else { v as u8 }
 }
 
 /// The layer of a positioned element's boxes: 128 plus its z-index (cut to [-127, 127]).
-fn zlayer(z: i32) -> u8 {
-    let z = if z > 127 { 127 } else if z < -127 { -127 } else { z };
-    (128 + z) as u8
+fn zlayer(z: i32) -> u8
+    ensures { result ≡ specs.zlayer z }
+{
+    if z > 127 { 255 } else if z < -127 { 1 } else { (128 + z) as u8 }
 }
 
-/// A side's offset in px against `base` (None for auto); negative if its bit is in `neg`.
-fn off_of(l: Len, neg: u8, bit: u8, base: u32) -> Option<i64> {
+/// A side's offset in px against `base` (None for auto), biased; negative if its bit is in `neg`.
+fn off_of(l: Len, neg: u8, bit: u8, base: u32) -> Option<u64>
+    ensures { result ≡ specs.off_of l neg bit base }
+{
     if is_auto(l) {
         None
+    } else if neg & bit != 0 {
+        Some(bneg(px_of(l, base as u64)))
     } else {
-        let v = px_of(l, base as u64) as i64;
-        if neg & bit != 0 { Some(0i64.saturating_sub(v)) } else { Some(v) }
+        Some(bpos(px_of(l, base as u64)))
     }
 }
 
-fn len_px(v: u64) -> Len {
+/// An offset or 0 (biased).
+fn or0(o: Option<u64>) -> u64
+    ensures { result ≡ specs.or0 o }
+{
+    match o {
+        Some(v) => v,
+        None => BIAS,
+    }
+}
+
+fn len_px(v: u64) -> Len
+    ensures { result ≡ specs.len_px v }
+{
     Len { kind: 1, v: s32(v) }
 }
 
-fn auto_len() -> Len {
+fn auto_len() -> Len
+    ensures { result ≡ specs.auto_len }
+{
     Len { kind: 0, v: 0 }
 }
 
+fn empty() -> Layout
+    ensures { result ≡ specs.empty_lay }
+{
+    Layout { frags: Vec::new(), boxes: Vec::new(), text: Vec::new(), height: 0, ibs: Vec::new(), floats: Vec::new() }
+}
+
+fn append(t: &mut Vec<u8>, b: &[u8])
+    ensures { t.new ≡ t.old ++ b.now }
+{
+    t.extend_from_slice(b);
+}
+
+// ---- scans of the items
+
+fn is_open(it: &Item) -> bool
+    ensures { result ≡ specs.copen it.now }
+{
+    match it {
+        Item::Open(_) => true,
+        Item::OpenX(_, _) => true,
+        _ => false,
+    }
+}
+
+fn is_close(it: &Item) -> bool
+    ensures { result ≡ specs.cclose it.now }
+{
+    match it {
+        Item::Close => true,
+        _ => false,
+    }
+}
+
 /// The index of the `Close` that ends the element opened at `i` (or `end`).
-fn close_of(items: &[Item], i: usize, end: usize) -> usize {
-    let end = if end < items.len() { end } else { items.len() };
-    if i >= end {
-        return end;
+fn close_of(items: &[Item], i: usize, end: usize) -> usize
+    ensures { result ≡ specs.close_of items.now i end }
+{
+    let e = if end < items.len() { end } else { items.len() };
+    if i >= e {
+        e
+    } else {
+        cl_scan(&items[..e], i + 1)
     }
+}
+
+fn cl_scan(its: &[Item], k0: usize) -> usize
+    requires { k0 ≤ length its.now }
+    ensures { result ≡ specs.cl_go (length its.now) 0 (drop k0 its.now) k0 }
+{
+    let mut k = k0;
     let mut d: usize = 0;
-    for k in (i + 1)..end {
-        match &items[k] {
-            Item::Open(_) => {
+    let mut res = its.len();
+    let mut done = false;
+    while k < its.len() {
+        if !done {
+            let it = &its[k];
+            if is_open(it) {
                 if d < k {
                     d += 1;
                 }
-            }
-            Item::OpenX(_, _) => {
-                if d < k {
-                    d += 1;
-                }
-            }
-            Item::Close => {
+            } else if is_close(it) {
                 if d == 0 {
-                    return k;
+                    res = k;
+                    done = true;
+                } else {
+                    d -= 1;
                 }
-                d -= 1;
             }
-            _ => {}
         }
+        k += 1;
     }
-    end
+    res
 }
 
 /// What item `it` opens, if anything: its style and `Ext`.
-fn opened(it: &Item) -> Option<(Style, Ext)> {
+fn opened(it: &Item) -> Option<(Style, Ext)>
+    ensures { result ≡ specs.opened it.now }
+{
     match it {
         Item::Open(s) => Some((*s, Ext::initial())),
         Item::OpenX(s, e) => Some((*s, *e)),
@@ -178,7 +312,9 @@ fn opened(it: &Item) -> Option<(Style, Ext)> {
 
 /// How the driver treats an element: 0 by the machine; 1 inline-block; 2 absolute; 3 fixed;
 /// 4 table; 5 inline-table; 6 skipped (table columns); 7 a table part outside a table (a block).
-fn kind_of(s: &Style, e: &Ext) -> u8 {
+fn kind_of(s: &Style, e: &Ext) -> u8
+    ensures { result ≡ specs.kind_of s.now e.now }
+{
     if s.display == 3 {
         0
     } else if e.position == 2 {
@@ -200,52 +336,13 @@ fn kind_of(s: &Style, e: &Ext) -> u8 {
     }
 }
 
-/// An empty layout.
-fn empty() -> Layout {
-    Layout { frags: Vec::new(), boxes: Vec::new(), text: Vec::new(), height: 0, ibs: Vec::new(), floats: Vec::new() }
-}
-
-/// A laid-out inline-block or table waiting for its placeholder: the image id `id` (inline) or
-/// the item `src` of a placeholder block (`block`), and the offset of its origin in the
-/// placeholder.
-#[derive(Drop)]
-struct Sub {
-    lay: Layout,
-    id: u32,
-    src: usize,
-    block: bool,
-    dx: u32,
-    dy: u32,
-}
-
-/// An absolutely positioned or fixed element waiting for the flow: its items `lo..hi`, its
-/// positioned ancestor's item (`NOANC` if none), its static position (`ph` a placeholder image
-/// id when it was on a line, else `sx`, `sy`), whether it is block-level, fixed, and the text
-/// style around it.
-#[derive(Clone, Copy)]
-struct Abs {
-    lo: usize,
-    hi: usize,
-    anc: usize,
-    sx: u32,
-    sy: u32,
-    ph: u32,
-    blk: bool,
-    fixed: bool,
-    root: Style,
-}
-
-/// A relatively positioned element: its items and its containing block's width.
-#[derive(Clone, Copy)]
-struct Rel {
-    lo: usize,
-    hi: usize,
-    cw: u32,
-}
+// ---- reading a layout
 
 /// The baseline of a laid-out inline-block: its last line box's in the flow (layer 0, the
 /// highest such one at the bottom), else `h` (the bottom margin edge).
-fn last_base(l: &Layout, h: u32) -> u32 {
+fn last_base(l: &Layout, h: u32) -> u32
+    ensures { result ≡ specs.last_base l.now h }
+{
     let mut b: Option<u32> = None;
     for f in l.frags.as_slice() {
         if f.kind == 1 && f.layer == 0 {
@@ -259,7 +356,9 @@ fn last_base(l: &Layout, h: u32) -> u32 {
 }
 
 /// The rightmost edge of a layout's frags other than line boxes.
-fn right_of(l: &Layout) -> u32 {
+fn right_of(l: &Layout) -> u32
+    ensures { result ≡ specs.right_of l.now }
+{
     let mut m: u32 = 0;
     for f in l.frags.as_slice() {
         if f.kind != 1 {
@@ -272,9 +371,13 @@ fn right_of(l: &Layout) -> u32 {
     m
 }
 
+// ---- moving a nested layout into another
+
 /// Frag `f` of a nested layout moved by `(dx, dy)`, `dd` deeper and into layer `ly` and up,
 /// its box slot, inline box and text offsets moved past what the outer layout had.
-fn mv(f: Frag, dx: u32, dy: u32, dd: u64, ly: u8, slot0: usize, ib0: u32, off0: usize, bfc0: u32, fix: bool) -> Frag {
+fn mv(f: Frag, dx: u32, dy: u32, dd: u64, ly: u8, slot0: usize, ib0: u32, off0: usize, bfc0: u32, fix: bool) -> Frag
+    ensures { result ≡ specs.mv dx dy dd ly slot0 ib0 off0 bfc0 fix f }
+{
     let mut g = f;
     g.x = add32(f.x, dx);
     g.cx = add32(f.cx, dx);
@@ -284,214 +387,355 @@ fn mv(f: Frag, dx: u32, dy: u32, dd: u64, ly: u8, slot0: usize, ib0: u32, off0: 
     g.cy = add32(f.cy, dy);
     g.depth = if f.depth < 4294967296 && dd < 4294967296 { f.depth + dd } else { 4294967296 };
     g.layer = lyadd(ly, f.layer);
-    if f.kind == 0 {
-        g.slot = if f.slot < 4294967296 && slot0 < 4294967296 { f.slot + slot0 } else { 4294967296 };
-    }
-    if f.ib != 0 {
-        g.ib = add32(f.ib, ib0);
-    }
-    if f.kind == 2 {
-        g.off = if f.off < 4294967296 && off0 < 4294967296 { f.off + off0 } else { 4294967296 };
-    }
-    if f.bfc == 0 {
-        g.bfc = bfc0;
-    }
+    g.slot = if f.kind == 0 { if f.slot < 4294967296 && slot0 < 4294967296 { f.slot + slot0 } else { 4294967296 } } else { f.slot };
+    g.ib = if f.ib != 0 { add32(f.ib, ib0) } else { f.ib };
+    g.off = if f.kind == 2 { if f.off > MU - off0 { MU } else { f.off + off0 } } else { f.off };
+    g.bfc = if f.bfc == 0 { bfc0 } else { f.bfc };
     g.fix = f.fix || fix;
     g
 }
 
-/// Appends layout `sub` to `out` moved by `(dx, dy)`, `dd` deeper, in layer `ly` and up.
-fn add_sub(out: &mut Layout, sub: &Layout, dx: u32, dy: u32, dd: u64, ly: u8, bfc0: u32, fix: bool) {
+fn mvb(b: BoxPaint, dx: u32, dy: u32, ly: u8, fix: bool) -> BoxPaint
+    ensures { result ≡ specs.mvb dx dy ly fix b }
+{
+    let mut c = b;
+    c.x = add32(b.x, dx);
+    c.y = add32(b.y, dy);
+    c.layer = lyadd(ly, b.layer);
+    c.fix = b.fix || fix;
+    c
+}
+
+fn mvi(ib: IBox, ib0: u32) -> IBox
+    ensures { result ≡ specs.mvi ib0 ib }
+{
+    let mut c = ib;
+    c.parent = if ib.parent != 0 { add32(ib.parent, ib0) } else { ib.parent };
+    c
+}
+
+fn mvfl(g: FBox, dx: u32, dy: u32, bfc0: u32) -> FBox
+    ensures { result ≡ specs.mvfl dx dy bfc0 g }
+{
+    let mut c = g;
+    c.x = add32(g.x, dx);
+    c.y = add32(g.y, dy);
+    c.cx = add32(g.cx, dx);
+    c.top0 = add32(g.top0, dy);
+    c.bfc = if g.bfc == 0 { bfc0 } else { g.bfc };
+    c
+}
+
+fn mv_boxes(out: &mut Vec<BoxPaint>, bs: &[BoxPaint], dx: u32, dy: u32, ly: u8, fix: bool)
+    ensures { out.new ≡ out.old ++ specs.mvbs dx dy ly fix bs.now }
+{
+    for b in bs {
+        out.push(mvb(*b, dx, dy, ly, fix));
+    }
+}
+
+fn mv_ibs(out: &mut Vec<IBox>, bs: &[IBox], ib0: u32)
+    ensures { out.new ≡ out.old ++ specs.mvis ib0 bs.now }
+{
+    for b in bs {
+        out.push(mvi(*b, ib0));
+    }
+}
+
+fn mv_floats(out: &mut Vec<FBox>, fs: &[FBox], dx: u32, dy: u32, bfc0: u32)
+    ensures { out.new ≡ out.old ++ specs.mvfls dx dy bfc0 fs.now }
+{
+    for g in fs {
+        out.push(mvfl(*g, dx, dy, bfc0));
+    }
+}
+
+fn mv_frags(out: &mut Vec<Frag>, fs: &[Frag], dx: u32, dy: u32, dd: u64, ly: u8, slot0: usize, ib0: u32, off0: usize, bfc0: u32, fix: bool)
+    ensures { out.new ≡ out.old ++ specs.mvfrs dx dy dd ly slot0 ib0 off0 bfc0 fix fs.now }
+{
+    for f in fs {
+        out.push(mv(*f, dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix));
+    }
+}
+
+/// Appends layout `sub` to `out` moved by `(dx, dy)`, `dd` deeper, in layer `ly` and up, its
+/// words' text found from offset `off0` of `out`'s text (the caller puts it there).
+fn add_sub(out: &mut Layout, sub: &Layout, dx: u32, dy: u32, dd: u64, ly: u8, bfc0: u32, fix: bool, off0: usize)
+    ensures { out.new ≡ specs.add_sub out.old sub.now dx dy dd ly bfc0 fix off0 }
+{
     let slot0 = out.boxes.len();
     let ib0 = s32(out.ibs.len() as u64);
+    mv_boxes(&mut out.boxes, sub.boxes.as_slice(), dx, dy, ly, fix);
+    mv_ibs(&mut out.ibs, sub.ibs.as_slice(), ib0);
+    mv_floats(&mut out.floats, sub.floats.as_slice(), dx, dy, bfc0);
+    mv_frags(&mut out.frags, sub.frags.as_slice(), dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix);
+}
+
+/// `add_sub` with `sub`'s text appended to `out`'s.
+fn add_sub_t(out: &mut Layout, sub: &Layout, dx: u32, dy: u32, dd: u64, ly: u8, bfc0: u32, fix: bool)
+    ensures { out.new ≡ specs.add_sub_t out.old sub.now dx dy dd ly bfc0 fix }
+{
     let off0 = out.text.len();
-    for b in sub.boxes.as_slice() {
-        let mut c = *b;
-        c.x = add32(b.x, dx);
-        c.y = add32(b.y, dy);
-        c.layer = lyadd(ly, b.layer);
-        c.fix = b.fix || fix;
-        out.boxes.push(c);
-    }
-    for ib in sub.ibs.as_slice() {
-        let mut c = *ib;
-        if ib.parent != 0 {
-            c.parent = add32(ib.parent, ib0);
-        }
-        out.ibs.push(c);
-    }
-    out.text.extend_from_slice(sub.text.as_slice());
-    for g in sub.floats.as_slice() {
-        let mut c = *g;
-        c.x = add32(g.x, dx);
-        c.y = add32(g.y, dy);
-        c.cx = add32(g.cx, dx);
-        c.top0 = add32(g.top0, dy);
-        if g.bfc == 0 {
-            c.bfc = bfc0;
-        }
-        out.floats.push(c);
-    }
-    for f in sub.frags.as_slice() {
-        out.frags.push(mv(*f, dx, dy, dd, ly, slot0, ib0, off0, bfc0, fix));
-    }
+    append(&mut out.text, sub.text.as_slice());
+    add_sub(out, sub, dx, dy, dd, ly, bfc0, fix, off0);
 }
 
-/// Which waiting layout frag `f` is the placeholder of (`subs.len()` if none).
-fn sub_of(subs: &[Sub], f: &Frag) -> usize {
-    let mut k = 0;
-    for sb in subs {
-        if sb.block {
-            if f.kind == 0 && f.src == sb.src {
-                return k;
+/// Which waiting layout token frag `f` is (`subs.len()` if none).
+fn sub_of(subs: &[Sub], f: &Frag) -> usize
+    ensures { result ≡ specs.sub_go f.now subs.now 0 }
+{
+    let mut k: usize = 0;
+    let mut res = subs.len();
+    let mut done = false;
+    while k < subs.len() {
+        if !done {
+            let s = &subs[k];
+            if f.kind == 2 && f.img == s.id {
+                res = k;
+                done = true;
             }
-        } else if f.kind == 3 && f.img == sb.id {
-            return k;
         }
-        k = k.saturating_add(1);
+        k += 1;
     }
-    subs.len()
+    res
 }
 
-/// The layout `base` with each waiting layout moved into its placeholder (inline placeholders
-/// become kind 7 frags: hit, not painted), the nested frags just before it (post-order).
-fn splice(base: Layout, subs: &[Sub]) -> Layout {
+/// One frag of the outer run into the spliced layout: a token gets its nested layout, its words
+/// at the token's text offset (and, for an inline-block, becomes a kind 7 frame after it); an
+/// absolute box's placeholder image becomes kind 7; others stay. (A token whose length is not
+/// its layout's text length, which no run makes, would stay a word.)
+fn splice_one(out: &mut Layout, subs: &[Sub], f: &Frag)
+    ensures { out.new ≡ specs.sp1 subs.now out.old f.now }
+{
+    let k = sub_of(subs, f);
+    if k < subs.len() {
+        let sb = &subs[k];
+        if f.len == sb.lay.text.len() {
+            let dd = if f.depth < 4294967296 { f.depth + 1 } else { 4294967296 };
+            let b0 = s32(sa(sb.src as u64, 1));
+            add_sub(out, &sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), dd, f.layer, b0, f.fix, f.off);
+            if !sb.block {
+                let mut g = *f;
+                g.kind = 7;
+                out.frags.push(g);
+            }
+        } else {
+            out.frags.push(*f);
+        }
+    } else if f.kind == 3 && f.img >= PH {
+        let mut g = *f;
+        g.kind = 7;
+        out.frags.push(g);
+    } else {
+        out.frags.push(*f);
+    }
+}
+
+/// The layout `base` with each waiting layout moved into its token (post-order kept: the
+/// nested frags just before the token's place).
+fn splice(base: Layout, subs: &[Sub]) -> Layout
+    ensures { result ≡ specs.splice base subs.now }
+{
     let frags = base.frags;
     let mut out = Layout { frags: Vec::new(), boxes: base.boxes, text: base.text, height: base.height, ibs: base.ibs, floats: base.floats };
     for f in frags.as_slice() {
-        let mut g = *f;
-        let k = sub_of(subs, f);
-        if k < subs.len() {
-            let sb = &subs[k];
-            let dd = if f.depth < 4294967296 { f.depth + 1 } else { 4294967296 };
-            let b0 = s32(sa(sb.src as u64, 1));
-            add_sub(&mut out, &sb.lay, add32(f.x, sb.dx), add32(f.y, sb.dy), dd, f.layer, b0, f.fix);
-            if !sb.block {
-                g.kind = 7;
-            }
-        } else if f.kind == 3 && f.img >= PH {
-            g.kind = 7;
-        }
-        out.frags.push(g);
+        splice_one(&mut out, subs, f);
     }
     out
 }
 
-/// Moves frag `q` of `l` and what is in it (the frags before it that are deeper) by `(dx, dy)`
-/// into layer `zl`, with their boxes.
-fn shift_tree(l: &mut Layout, q: usize, dx: i64, dy: i64, zl: u8) {
-    if q >= l.frags.len() {
-        return;
-    }
-    let d = l.frags[q].depth;
-    let mut lo = q;
-    let mut stop = false;
-    for _k in 0..q {
-        if !stop {
-            if lo > 0 && lo - 1 < l.frags.len() && l.frags[lo - 1].depth > d {
-                lo -= 1;
-            } else {
-                stop = true;
-            }
+// ---- relative positioning
+
+fn shf(f: Frag, dx: u64, dy: u64, zl: u8) -> Frag
+    ensures { result ≡ specs.shf dx dy zl f }
+{
+    let mut g = f;
+    g.x = addb(f.x, dx);
+    g.cx = addb(f.cx, dx);
+    g.mx0 = addb(f.mx0, dx);
+    g.mx1 = addb(f.mx1, dx);
+    g.y = addb(f.y, dy);
+    g.cy = addb(f.cy, dy);
+    g.layer = if f.layer < 128 { lyadd(zl, f.layer) } else { lyadd(f.layer, 1) };
+    g
+}
+
+fn shb(b: BoxPaint, dx: u64, dy: u64, ly: u8) -> BoxPaint
+    ensures { result ≡ specs.shb dx dy ly b }
+{
+    let mut c = b;
+    c.x = addb(b.x, dx);
+    c.y = addb(b.y, dy);
+    c.layer = ly;
+    c
+}
+
+fn shift_frag(l: &mut Layout, k: usize, dx: u64, dy: u64, zl: u8)
+    ensures { l.new ≡ specs.shift_frag dx dy zl l.old k }
+{
+    if k < l.frags.len() {
+        let g = shf(l.frags[k], dx, dy, zl);
+        l.frags[k] = g;
+        if g.kind == 0 && g.slot < l.boxes.len() {
+            let b = shb(l.boxes[g.slot], dx, dy, g.layer);
+            l.boxes[g.slot] = b;
         }
     }
-    for k in lo..(q + 1) {
-        if k < l.frags.len() {
+}
+
+/// The first of the frags before `q` that are deeper than depth `d` and run up to `q`.
+fn tree_lo(fs: &[Frag], q: usize, d: u64) -> usize
+    requires { q ≤ length fs.now }
+    ensures { result ≡ specs.tlo fs.now d q }
+{
+    let mut lo = q;
+    while lo > 0 && fs[lo - 1].depth > d {
+        lo -= 1;
+    }
+    lo
+}
+
+fn shift_range(l: &mut Layout, a: usize, b: usize, dx: u64, dy: u64, zl: u8)
+    ensures { l.new ≡ specs.rfold (specs.shift_frag dx dy zl) l.old a (b - a) }
+{
+    let mut k = a;
+    while k < b {
+        shift_frag(l, k, dx, dy, zl);
+        k += 1;
+    }
+}
+
+/// Moves frag `q` of `l` and what is in it (the frags before it that are deeper) by `(dx, dy)`
+/// into layer `zl`, with their boxes.
+fn shift_tree(l: &mut Layout, q: usize, dx: u64, dy: u64, zl: u8)
+    ensures { l.new ≡ specs.shift_tree dx dy zl l.old q }
+{
+    if q < l.frags.len() {
+        let d = l.frags[q].depth;
+        let lo = tree_lo(l.frags.as_slice(), q, d);
+        shift_range(l, lo, q + 1, dx, dy, zl);
+    }
+}
+
+/// The frag of the box element `src` makes (a block box or an inline-block's frame).
+fn box_frag(l: &Layout, src: usize) -> Option<usize>
+    ensures { result ≡ specs.bf_go src l.now.frags 0 }
+{
+    let fs = l.frags.as_slice();
+    let mut k: usize = 0;
+    let mut res: Option<usize> = None;
+    let mut done = false;
+    while k < fs.len() {
+        if !done && fs[k].src == src && (fs[k].kind == 0 || fs[k].kind == 7) {
+            res = Some(k);
+            done = true;
+        }
+        k += 1;
+    }
+    res
+}
+
+fn shp(l: &mut Layout, lo: usize, hi: usize, dx: u64, dy: u64, zl: u8, k: usize)
+    ensures { l.new ≡ specs.shp lo hi dx dy zl l.old k }
+{
+    if k < l.frags.len() {
+        let f = l.frags[k];
+        if f.src >= lo && f.src <= hi && f.kind != 1 {
             shift_frag(l, k, dx, dy, zl);
         }
     }
 }
 
-fn shift_frag(l: &mut Layout, k: usize, dx: i64, dy: i64, zl: u8) {
-    if k >= l.frags.len() {
-        return;
-    }
-    let mut g = l.frags[k];
-    g.x = addi(g.x, dx);
-    g.cx = addi(g.cx, dx);
-    g.mx0 = addi(g.mx0, dx);
-    g.mx1 = addi(g.mx1, dx);
-    g.y = addi(g.y, dy);
-    g.cy = addi(g.cy, dy);
-    g.layer = if g.layer < 128 { lyadd(zl, g.layer) } else { lyadd(g.layer, 1) };
-    l.frags[k] = g;
-    if g.kind == 0 && g.slot < l.boxes.len() {
-        let mut b = l.boxes[g.slot];
-        b.x = addi(b.x, dx);
-        b.y = addi(b.y, dy);
-        b.layer = g.layer;
-        l.boxes[g.slot] = b;
+/// Moves the frags of the pieces of inline element `lo..hi` (not line boxes).
+fn shift_pieces(l: &mut Layout, lo: usize, hi: usize, dx: u64, dy: u64, zl: u8)
+    ensures { l.new ≡ specs.shift_pieces lo hi dx dy zl l.old }
+{
+    let n = l.frags.len();
+    let mut k: usize = 0;
+    while k < n {
+        shp(l, lo, hi, dx, dy, zl, k);
+        k += 1;
     }
 }
 
-/// The frag of the box element `src` makes (a block box or an inline-block's placeholder).
-fn box_frag(l: &Layout, src: usize) -> Option<usize> {
-    let mut k = 0;
-    for f in l.frags.as_slice() {
-        if f.src == src && (f.kind == 0 || f.kind == 7) {
-            return Some(k);
-        }
-        k = k.saturating_add(1);
+/// `a`, else minus `b`, else 0 (biased).
+fn rel_d(a: Option<u64>, b: Option<u64>) -> u64
+    ensures { result ≡ specs.rel_d a b }
+{
+    match a {
+        Some(v) => v,
+        None => match b {
+            Some(v) => bsub(BIAS, v),
+            None => BIAS,
+        },
     }
-    None
 }
 
-/// Moves relatively positioned element `r` (style `s`, `e`) by its offsets (CSS 2.1 §9.4.3):
-/// `left` (else minus `right`) of its containing block's width; `top` (else minus `bottom`),
-/// a percentage counting as 0. A box element moves with what is in it, an inline one its pieces.
-fn place_rel(l: &mut Layout, r: Rel, e: &Ext) {
-    let dx = match off_of(e.off_left, e.off_neg, 8, r.cw) {
-        Some(v) => v,
-        None => match off_of(e.off_right, e.off_neg, 2, r.cw) {
-            Some(v) => 0i64.saturating_sub(v),
-            None => 0,
-        },
-    };
-    let dy = match off_of(e.off_top, e.off_neg, 1, 0) {
-        Some(v) => v,
-        None => match off_of(e.off_bottom, e.off_neg, 4, 0) {
-            Some(v) => 0i64.saturating_sub(v),
-            None => 0,
-        },
-    };
+/// Moves relatively positioned element `r` (`Ext` `e`) by its offsets (CSS 2.1 §9.4.3): `left`
+/// (else minus `right`) of its containing block's width; `top` (else minus `bottom`), a
+/// percentage counting as 0. A box element moves with what is in it, an inline one its pieces.
+fn place_rel(l: &mut Layout, r: Rel, e: &Ext)
+    ensures { l.new ≡ specs.place_rel l.old r e.now }
+{
+    let dx = rel_d(off_of(e.off_left, e.off_neg, 8, r.cw), off_of(e.off_right, e.off_neg, 2, r.cw));
+    let dy = rel_d(off_of(e.off_top, e.off_neg, 1, 0), off_of(e.off_bottom, e.off_neg, 4, 0));
     let zl = zlayer(e.z_index);
     match box_frag(l, r.lo) {
         Some(q) => shift_tree(l, q, dx, dy, zl),
-        None => {
-            let n = l.frags.len();
-            for k in 0..n {
-                if k < l.frags.len() {
-                    let f = l.frags[k];
-                    if f.src >= r.lo && f.src <= r.hi && f.kind != 1 {
-                        shift_frag(l, k, dx, dy, zl);
-                    }
-                }
-            }
+        None => shift_pieces(l, r.lo, r.hi, dx, dy, zl),
+    }
+}
+
+fn rel_one(l: &mut Layout, items: &[Item], r: Rel)
+    ensures { l.new ≡ specs.rel_one items.now l.old r }
+{
+    if r.lo < items.len() {
+        match opened(&items[r.lo]) {
+            Some(p) => place_rel(l, r, &p.1),
+            None => {}
         }
     }
 }
 
-/// A rectangle: x, y, w, h.
-#[derive(Clone, Copy)]
-struct Rect {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
+fn place_rels(l: &mut Layout, items: &[Item], rels: &[Rel])
+    ensures { l.new ≡ specs.place_rels items.now l.old rels.now }
+{
+    for r in rels {
+        rel_one(l, items, *r);
+    }
 }
 
-/// The containing block an absolutely positioned element finds in its ancestor `anc` (item
-/// `anc` to `ahi`): the padding box of the ancestor's box, else the box around its pieces.
-fn cb_of(l: &Layout, anc: usize, ahi: usize) -> Option<Rect> {
-    for f in l.frags.as_slice() {
-        if f.src == anc && f.kind == 0 {
-            let x = add32(f.x, f.bl);
-            let y = add32(f.y, f.bt);
-            let w = s32((f.w as u64).saturating_sub(f.bl as u64 + f.br as u64));
-            let h = s32((f.h as u64).saturating_sub(f.bt as u64 + f.bb as u64));
-            return Some(Rect { x, y, w, h });
+// ---- absolute positioning
+
+/// The padding box of the first block frag of item `anc`.
+fn cb_box(l: &Layout, anc: usize) -> Option<Rect>
+    ensures { result ≡ specs.cb_box anc l.now.frags }
+{
+    let fs = l.frags.as_slice();
+    let mut k: usize = 0;
+    let mut res: Option<Rect> = None;
+    let mut done = false;
+    while k < fs.len() {
+        let f = fs[k];
+        if !done && f.src == anc && f.kind == 0 {
+            res = Some(pad_box(f));
+            done = true;
         }
+        k += 1;
     }
+    res
+}
+
+fn pad_box(f: Frag) -> Rect
+    ensures { result ≡ specs.pad_box f }
+{
+    Rect { x: add32(f.x, f.bl), y: add32(f.y, f.bt), w: s32(ss(f.w as u64, f.bl as u64 + f.br as u64)), h: s32(ss(f.h as u64, f.bt as u64 + f.bb as u64)) }
+}
+
+/// The box around the pieces of inline element `anc..ahi`.
+fn cb_pieces(l: &Layout, anc: usize, ahi: usize) -> Option<Rect>
+    ensures { result ≡ specs.cb_pieces anc ahi l.now.frags }
+{
     let mut x0: u32 = 4294967295;
     let mut y0: u32 = 4294967295;
     let mut x1: u32 = 0;
@@ -523,34 +767,56 @@ fn cb_of(l: &Layout, anc: usize, ahi: usize) -> Option<Rect> {
     }
 }
 
-/// The static position of a waiting element from its placeholder image `ph`: the image's left
+/// The containing block an absolutely positioned element finds in its ancestor `anc` (item
+/// `anc` to `ahi`): the padding box of the ancestor's box, else the box around its pieces.
+fn cb_of(l: &Layout, anc: usize, ahi: usize) -> Option<Rect>
+    ensures { result ≡ specs.cb_of l.now anc ahi }
+{
+    match cb_box(l, anc) {
+        Some(r) => Some(r),
+        None => cb_pieces(l, anc, ahi),
+    }
+}
+
+/// The static position of a waiting element from its placeholder image `ph` (of item `src`: ids
+/// are numbered per run, so a nested run's inline-block may have the same one): the image's left
 /// edge and its line's top (inline-level), or the line's left edge and bottom (block-level).
-fn static_of(l: &Layout, ph: u32, blk: bool) -> Option<(u32, u32)> {
+fn static_of(l: &Layout, ph: u32, src: usize, blk: bool) -> Option<(u32, u32)>
+    ensures { result ≡ specs.static_of l.now ph src blk }
+{
+    let fs = l.frags.as_slice();
+    let mut k: usize = 0;
     let mut found = false;
     let mut px: u32 = 0;
     let mut py: u32 = 0;
     let mut pd: u64 = 0;
-    for f in l.frags.as_slice() {
-        if !found {
-            if (f.kind == 3 || f.kind == 7) && f.img == ph {
-                found = true;
-                px = f.x;
-                py = f.y;
-                pd = f.depth;
+    let mut res: Option<(u32, u32)> = None;
+    let mut done = false;
+    while k < fs.len() {
+        let f = fs[k];
+        if !done {
+            if !found {
+                if (f.kind == 3 || f.kind == 7) && f.img == ph && f.src == src {
+                    found = true;
+                    px = f.x;
+                    py = f.y;
+                    pd = f.depth;
+                }
+            } else if f.kind == 1 && f.depth < pd {
+                res = if blk { Some((f.x, add32(f.y, f.h))) } else { Some((px, f.y)) };
+                done = true;
             }
-        } else if f.kind == 1 && f.depth < pd {
-            if blk {
-                return Some((f.x, add32(f.y, f.h)));
-            }
-            return Some((px, f.y));
         }
+        k += 1;
     }
-    if found { Some((px, py)) } else { None }
+    if done { res } else if found { Some((px, py)) } else { None }
 }
 
 /// The style a nested run lays element `s` out in as its root block: a block of content width
 /// `u` (or auto), auto horizontal margins 0, unfloated, unpositioned.
-fn root_block(s: Style, u: Option<u64>) -> Style {
+fn root_block(s: Style, u: Option<u64>) -> Style
+    ensures { result ≡ specs.root_block s u }
+{
     let mut t = s;
     t.display = 1;
     match u {
@@ -567,7 +833,9 @@ fn root_block(s: Style, u: Option<u64>) -> Style {
     t
 }
 
-fn root_ext(e: Ext) -> Ext {
+fn root_ext(e: Ext) -> Ext
+    ensures { result ≡ specs.root_ext e }
+{
     let mut f = e;
     f.float = 0;
     f.clear = 0;
@@ -576,200 +844,529 @@ fn root_ext(e: Ext) -> Ext {
     f
 }
 
+// ---- the driver
+
 /// Lays out items `lo..hi` at width `w` in a viewport `vw` × `vh` (`vh` for fixed boxes), with
 /// text style `root` outside; with `ov`, item `lo` opens with style `ovs`/`ove` instead of its
 /// own (the root block of a nested run). `mode` 0 is normal flow, 1 lays the table opened at
 /// `lo` out (see `table`). `top`: the page's run (fixed boxes are fixed only there).
-fn drive<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, ovs: Style, ove: Ext, ov: bool, top: bool, mode: u8, fuel: u32) -> Layout {
+fn drive<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, ovs: Style, ove: Ext, ov: bool, top: bool, mode: u8, fuel: u32) -> Layout
+    ensures { result ≡ specs.drive (F-Fonts.fm fonts.now) fuel items.now lo hi w vh root ovs ove ov top mode }
+{
     if fuel == 0 {
-        return flow_only(fonts, items, lo, hi, w, root, ovs, ove, ov);
+        flow_only(fonts, items, lo, hi, w, root, ovs, ove, ov)
+    } else {
+        drive1(fonts, items, lo, hi, w, vh, root, ovs, ove, ov, top, mode, fuel - 1)
     }
+}
+
+fn drive1<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, ovs: Style, ove: Ext, ov: bool, top: bool, mode: u8, f: u32) -> Layout
+    ensures { result ≡ specs.drive_s (F-Fonts.fm fonts.now) f items.now lo hi w vh root ovs ove ov top mode }
+{
     if mode == 1 {
-        return table(fonts, items, lo, hi, w, vh, root, fuel);
+        table(fonts, items, lo, hi, w, vh, f)
+    } else {
+        dflow(fonts, items, lo, hi, w, vh, root, ovs, ove, ov, top, f)
     }
+}
+
+/// A run in normal flow (`drive` with fuel `f + 1`, mode 0).
+fn dflow<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, ovs: Style, ove: Ext, ov: bool, top: bool, f: u32) -> Layout
+    ensures { result ≡ specs.dflow (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo hi w vh root ovs ove ov top }
+{
     let end = if hi < items.len() { hi } else { items.len() };
-    let rt = ts_of(fonts, root, Ext::initial());
-    let mut st = init(w, rt);
-    let mut subs: Vec<Sub> = Vec::new();
-    let mut abss: Vec<Abs> = Vec::new();
-    let mut rels: Vec<Rel> = Vec::new();
-    let mut anc: Vec<(usize, bool)> = Vec::new();
-    let mut nph: u32 = 0;
-    let mut next = lo;
-    for i in lo..end {
-        if i >= next {
-            if i == lo && ov {
-                let it = Item::OpenX(ovs, ove);
-                step(fonts, &mut st, i, &it, &items[i + 1..end]);
-                anc.push((i, true));
-            } else {
-                match opened(&items[i]) {
-                    Some((s, e)) => {
-                        let k = if st.skip == 0 { kind_of(&s, &e) } else { 0 };
-                        if k == 0 {
-                            if st.skip == 0 && s.display != 3 {
-                                let p = e.position == 1 || e.position == 4;
-                                if p {
-                                    rels.push(Rel { lo: i, hi: close_of(items, i, end), cw: st.cur.cw });
-                                }
-                                anc.push((i, p));
-                            }
-                            step(fonts, &mut st, i, &items[i], &items[i + 1..end]);
-                        } else if k == 7 {
-                            let mut b = s;
-                            b.display = 1;
-                            let it = Item::OpenX(b, e);
-                            step(fonts, &mut st, i, &it, &items[i + 1..end]);
-                            anc.push((i, false));
-                        } else {
-                            let j = close_of(items, i, end);
-                            next = if j < end { j + 1 } else { end };
-                            if (k == 1 || k == 4 || k == 5) && (e.position == 1 || e.position == 4) {
-                                rels.push(Rel { lo: i, hi: j, cw: st.cur.cw });
-                            }
-                            if k == 1 || k == 5 {
-                                let cw = st.cur.cw;
-                                let (lay, mw, mh, dx, dy, base) = if k == 1 {
-                                    let t = ts_of(fonts, s, e);
-                                    let u = fl_u(fonts, cw as u64, t, &items[i + 1..end]);
-                                    let mw = sat(mlv(s, cw as u64) + (u + hpad(s)) + mrv(s, cw as u64));
-                                    let lay = drive(fonts, items, i, next, s32(mw), vh, st.tx.s, root_block(s, Some(u)), root_ext(e), true, false, 0, fuel - 1);
-                                    let_ib(lay, s32(mw), e)
-                                } else {
-                                    let lay = drive(fonts, items, i, next, cw, vh, st.tx.s, s, e, false, false, 1, fuel - 1);
-                                    let tw = right_of(&lay);
-                                    let ml = s32(mlv(s, cw as u64));
-                                    let mt = s32(mtv(s, cw as u64));
-                                    let mw = add32(add32(ml, tw), s32(mrv(s, cw as u64)));
-                                    let mh = add32(add32(mt, lay.height), s32(mbv(s, cw as u64)));
-                                    let base = add32(mt, last_base(&lay, lay.height));
-                                    (lay, mw, mh, ml, mt, base)
-                                };
-                                let id = add32(PH, nph);
-                                nph = add32(nph, 1);
-                                let mut ws = s;
-                                ws.display = 0;
-                                ws.padding_top = 0;
-                                ws.padding_right = 0;
-                                ws.padding_bottom = 0;
-                                ws.padding_left = 0;
-                                ws.border_top = 0;
-                                ws.border_right = 0;
-                                ws.border_bottom = 0;
-                                ws.border_left = 0;
-                                ws.background = 0;
-                                ws.border_color = 0;
-                                ws.white_space = st.tx.s.white_space;
-                                let mut we = root_ext(e);
-                                we.overflow = 0;
-                                if !(1 <= e.valign && e.valign <= 5) {
-                                    we.valign = 6;
-                                }
-                                we.vbase = base;
-                                let wi = Item::OpenX(ws, we);
-                                let im = Item::Image(mw, mh, id);
-                                let cl = Item::Close;
-                                step(fonts, &mut st, i, &wi, &[]);
-                                step(fonts, &mut st, i, &im, &[]);
-                                step(fonts, &mut st, j, &cl, &[]);
-                                subs.push(Sub { lay, id, src: i, block: false, dx, dy });
-                            } else if k == 4 {
-                                let cw = st.cur.cw;
-                                let lay = drive(fonts, items, i, next, cw, vh, st.tx.s, s, e, false, false, 1, fuel - 1);
-                                let tw = right_of(&lay);
-                                let mut ps = s;
-                                ps.display = 1;
-                                ps.width = len_px(tw as u64);
-                                ps.height = len_px(lay.height as u64);
-                                ps.min_width = auto_len();
-                                ps.max_width = auto_len();
-                                ps.min_height = auto_len();
-                                ps.max_height = auto_len();
-                                ps.border_box = false;
-                                ps.padding_top = 0;
-                                ps.padding_right = 0;
-                                ps.padding_bottom = 0;
-                                ps.padding_left = 0;
-                                ps.border_top = 0;
-                                ps.border_right = 0;
-                                ps.border_bottom = 0;
-                                ps.border_left = 0;
-                                ps.background = 0;
-                                ps.border_color = 0;
-                                ps.list_style = 0;
-                                let mut pe = e;
-                                pe.overflow = 0;
-                                pe.position = 0;
-                                let po = Item::OpenX(ps, pe);
-                                let cl = Item::Close;
-                                step(fonts, &mut st, i, &po, &[]);
-                                step(fonts, &mut st, j, &cl, &[]);
-                                subs.push(Sub { lay, id: 0, src: i, block: true, dx: 0, dy: 0 });
-                            } else if k == 2 || k == 3 {
-                                let blk = s.display == 1 || s.display == 4 || s.display == 5;
-                                let mut a = NOANC;
-                                for p in anc.as_slice() {
-                                    if p.1 {
-                                        a = p.0;
-                                    }
-                                }
-                                let (sx, sy, ph) = if st.line.len() == 0 {
-                                    let x = if blk { st.cur.cx } else { add32(st.cur.cx, st.lw) };
-                                    (x, l_top(&st), 0)
-                                } else {
-                                    let id = add32(PH, nph);
-                                    nph = add32(nph, 1);
-                                    let im = Item::Image(0, 0, id);
-                                    step(fonts, &mut st, i, &im, &[]);
-                                    (0, 0, id)
-                                };
-                                abss.push(Abs { lo: i, hi: next, anc: a, sx, sy, ph, blk, fixed: k == 3 && top, root: st.tx.s });
-                            }
-                        }
-                    }
-                    None => {
-                        let cl = match &items[i] {
-                            Item::Close => true,
-                            _ => false,
-                        };
-                        if cl && st.skip == 0 {
-                            anc.pop();
-                        }
-                        step(fonts, &mut st, i, &items[i], &items[i + 1..end]);
-                    }
-                }
-            }
-        }
-    }
-    let base = finish(st);
-    let mut lay = splice(base, subs.as_slice());
-    for r in rels.as_slice() {
-        if r.lo < items.len() {
-            match opened(&items[r.lo]) {
-                Some((_, e)) => place_rel(&mut lay, *r, &e),
-                None => {}
-            }
-        }
-    }
+    let ds = drun(fonts, items, lo, end, w, vh, root, ovs, ove, ov, top, f);
+    let st = ds.st;
+    let subs = ds.subs;
+    let abss = ds.abss;
+    let rels = ds.rels;
+    let mut lay = splice(finish(st), subs.as_slice());
+    place_rels(&mut lay, items, rels.as_slice());
     // Absolutely positioned boxes are out of the flow: a nested run's height (an inline-block's,
     // a cell's) leaves them out; the page's takes them in (so that they can be scrolled to).
-    let vw = w;
     let h0 = lay.height;
-    for a in abss.as_slice() {
-        place_abs(fonts, &mut lay, items, *a, vw, vh, top, fuel);
-    }
-    if !top {
+    place_abss(fonts, &mut lay, items, abss.as_slice(), w, vh, top, f);
+    if top {
+        lay.height = frag_bottom(&lay);
+    } else {
         lay.height = h0;
     }
     lay
 }
 
+/// The page's height: the run's, or lower to take in every frag but fixed ones.
+fn frag_bottom(l: &Layout) -> u32
+    ensures { result ≡ specs.fbot_all l.now }
+{
+    let mut m = l.height;
+    for f in l.frags.as_slice() {
+        if !f.fix {
+            let b = add32(f.y, f.h);
+            if m < b {
+                m = b;
+            }
+        }
+    }
+    m
+}
+
+fn place_abss<F: Fonts>(fonts: &F, l: &mut Layout, items: &[Item], abss: &[Abs], vw: u32, vh: u32, top: bool, f: u32)
+    ensures { l.new ≡ specs.place_abss (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vw vh top l.old abss.now }
+{
+    for a in abss {
+        place_abs(fonts, l, items, *a, vw, vh, top, f);
+    }
+}
+
+/// The run's items `lo..end` through `dstep`.
+fn drun<F: Fonts>(fonts: &F, items: &[Item], lo: usize, end: usize, w: u32, vh: u32, root: Style, ovs: Style, ove: Ext, ov: bool, top: bool, f: u32) -> DS
+    requires { end ≤ length items.now }
+    ensures { result ≡ specs.drun (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo end w vh root ovs ove ov top }
+{
+    let rt = ts_of(fonts, root, Ext::initial());
+    let mut ds = DS { st: init(w, rt), subs: Vec::new(), abss: Vec::new(), rels: Vec::new(), anc: Vec::new(), nph: 0, next: lo };
+    let mut i = lo;
+    while i < end {
+        dstep(fonts, items, lo, end, vh, ovs, ove, ov, top, f, i, &mut ds);
+        i += 1;
+    }
+    ds
+}
+
+/// One item of a run (`specs.dstep`).
+fn dstep<F: Fonts>(fonts: &F, items: &[Item], lo: usize, end: usize, vh: u32, ovs: Style, ove: Ext, ov: bool, top: bool, f: u32, i: usize, ds: &mut DS)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { ds.new ≡ specs.dstep (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo end vh ovs ove ov top ds.old i }
+{
+    if i >= ds.next {
+        if i == lo && ov {
+            let it = Item::OpenX(ovs, ove);
+            step(fonts, &mut ds.st, i, &it, &items[i + 1..end]);
+            ds.anc.push(Anc { i, p: true });
+        } else {
+            match opened(&items[i]) {
+                Some(p) => d_open(fonts, items, end, vh, top, f, i, p.0, p.1, ds),
+                None => d_other(fonts, items, end, i, ds),
+            }
+        }
+    }
+}
+
+fn d_other<F: Fonts>(fonts: &F, items: &[Item], end: usize, i: usize, ds: &mut DS)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { ds.new ≡ specs.d_other (F-Fonts.fm fonts.now) items.now end i ds.old }
+{
+    if is_close(&items[i]) && ds.st.skip == 0 {
+        ds.anc.pop();
+    }
+    step(fonts, &mut ds.st, i, &items[i], &items[i + 1..end]);
+}
+
+fn d_open<F: Fonts>(fonts: &F, items: &[Item], end: usize, vh: u32, top: bool, f: u32, i: usize, s: Style, e: Ext, ds: &mut DS)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { ds.new ≡ specs.d_open (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now end vh top i s e ds.old }
+{
+    let k = if ds.st.skip == 0 { kind_of(&s, &e) } else { 0 };
+    if k == 0 {
+        d_plain(fonts, items, end, i, s, e, ds);
+    } else if k == 7 {
+        let mut b = s;
+        b.display = 1;
+        let it = Item::OpenX(b, e);
+        step(fonts, &mut ds.st, i, &it, &items[i + 1..end]);
+        ds.anc.push(Anc { i, p: false });
+    } else {
+        d_new(fonts, items, end, vh, top, f, i, s, e, k, ds);
+    }
+}
+
+fn d_plain<F: Fonts>(fonts: &F, items: &[Item], end: usize, i: usize, s: Style, e: Ext, ds: &mut DS)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { ds.new ≡ specs.d_plain (F-Fonts.fm fonts.now) items.now end i s e ds.old }
+{
+    if ds.st.skip == 0 && s.display != 3 {
+        let p = e.position == 1 || e.position == 4;
+        if p {
+            let hi = close_of(items, i, end);
+            ds.rels.push(Rel { lo: i, hi, cw: ds.st.cur.cw });
+        }
+        ds.anc.push(Anc { i, p });
+    }
+    let it = Item::OpenX(s, e);
+    step(fonts, &mut ds.st, i, &it, &items[i + 1..end]);
+}
+
+/// An element the driver handles itself (kind `k` 1-6): its items are skipped by the run.
+fn d_new<F: Fonts>(fonts: &F, items: &[Item], end: usize, vh: u32, top: bool, f: u32, i: usize, s: Style, e: Ext, k: u8, ds: &mut DS)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { ds.new ≡ specs.d_new (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now end vh top i s e k ds.old }
+{
+    let j = close_of(items, i, end);
+    ds.next = if j < end { j + 1 } else { end };
+    if (k == 1 || k == 4 || k == 5) && (e.position == 1 || e.position == 4) {
+        ds.rels.push(Rel { lo: i, hi: j, cw: ds.st.cur.cw });
+    }
+    if k == 1 || k == 5 {
+        d_ib(fonts, items, end, vh, f, i, j, s, e, k, ds);
+    } else if k == 4 {
+        d_table(fonts, items, vh, f, i, j, s, e, ds);
+    } else if k == 2 || k == 3 {
+        d_abs(fonts, i, s, k, top, ds);
+    }
+}
+
+/// The inline wrapper of an inline-block's token: the element's margins, no padding, borders or
+/// background, the white-space of the text around it.
+fn wrap_style(s: Style, ws: u8) -> Style
+    ensures { result ≡ specs.wrap_style s ws }
+{
+    let mut t = s;
+    t.display = 0;
+    t.padding_top = 0;
+    t.padding_right = 0;
+    t.padding_bottom = 0;
+    t.padding_left = 0;
+    t.border_top = 0;
+    t.border_right = 0;
+    t.border_bottom = 0;
+    t.border_left = 0;
+    t.background = 0;
+    t.border_color = 0;
+    t.white_space = ws;
+    t
+}
+
+/// ... and its `Ext`: `vertical-align` baseline becomes 6 (the nested run's baseline `base`).
+fn wrap_ext(e: Ext, base: u32) -> Ext
+    ensures { result ≡ specs.wrap_ext e base }
+{
+    let mut w = root_ext(e);
+    w.overflow = 0;
+    if !(1 <= e.valign && e.valign <= 5) {
+        w.valign = 6;
+    }
+    w.vbase = base;
+    w
+}
+
+/// An inline-block's nested run at its shrink-to-fit width (`k` 1) or an inline-table's (5).
+fn nest<F: Fonts>(fonts: &F, items: &[Item], end: usize, vh: u32, f: u32, i: usize, next: usize, cw: u32, txs: Style, s: Style, e: Ext, k: u8) -> Nest
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { result ≡ specs.nest (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now end vh i next cw txs s e k }
+{
+    if k == 1 {
+        let t = ts_of(fonts, s, e);
+        let u = fl_u(fonts, cw as u64, t, &items[i + 1..end]);
+        let mw = sat(mlv(s, cw as u64) + (u + hpad(s)) + mrv(s, cw as u64));
+        let lay = drive(fonts, items, i, next, s32(mw), vh, txs, root_block(s, Some(u)), root_ext(e), true, false, 0, f);
+        let h = lay.height;
+        let b = if e.overflow != 0 && e.overflow != 4 { h } else { last_base(&lay, h) };
+        Nest { lay, mw: s32(mw), mh: h, dx: 0, dy: 0, base: b }
+    } else {
+        let lay = drive(fonts, items, i, next, cw, vh, txs, s, e, false, false, 1, f);
+        let tw = right_of(&lay);
+        let ml = s32(mlv(s, cw as u64));
+        let mt = s32(mtv(s, cw as u64));
+        let mw = add32(add32(ml, tw), s32(mrv(s, cw as u64)));
+        let mh = add32(add32(mt, lay.height), s32(mbv(s, cw as u64)));
+        let base = add32(mt, last_base(&lay, lay.height));
+        Nest { lay, mw, mh, dx: ml, dy: mt, base }
+    }
+}
+
+/// The token of an inline-block: laid out as an image of its margin box would be (`image_run`),
+/// but a word (kind 2) whose bytes are the nested run's text, appended to the run's text.
+fn atom_piece(i: usize, st: &St, w: u32, h: u32, id: u32, n: usize) -> Piece
+    ensures { result ≡ specs.atom_piece i st.now w h id n }
+{
+    let up = sat(va_up(st.tx, st.tx.e.valign, h)) as u32;
+    Piece {
+        kind: 2,
+        src: i,
+        x: 0,
+        w,
+        up,
+        bh: h,
+        a: up,
+        dn: if h > up { h - up } else { 0 },
+        brk: wraps(st.tx.s.white_space),
+        key: 0,
+        px: 0,
+        color: if st.tx.e.hidden { 0 } else { 0xff000000 },
+        img: id,
+        off: st.ws,
+        len: n,
+        num: 0,
+        deco: 0,
+        ls: 0,
+        va: va_of(st.tx.e.valign),
+        ib: st.tx.ib,
+        ly: st.cur.layer,
+    }
+}
+
+fn add_ws(ws: usize, n: usize) -> usize
+    ensures { result ≡ specs.add_ws ws n }
+{
+    if ws > MU - n { MU } else { ws + n }
+}
+
+fn atom_run(st: &mut St, i: usize, w: u32, h: u32, id: u32, t: &[u8])
+    ensures { st.new ≡ specs.atom_run i st.old w h id t.now }
+{
+    let p = atom_piece(i, st, w, h, id, t.len());
+    let g = gap_of(st.tx, st.sp, st.line.len() == 0);
+    add_piece(st, p, g as u64);
+    st.sp = 0;
+    append(&mut st.text, t);
+    st.ws = st.text.len();
+}
+
+fn d_ib<F: Fonts>(fonts: &F, items: &[Item], end: usize, vh: u32, f: u32, i: usize, j: usize, s: Style, e: Ext, k: u8, ds: &mut DS)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { ds.new ≡ specs.d_ib (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now end vh i j s e k ds.old }
+{
+    let nb = nest(fonts, items, end, vh, f, i, ds.next, ds.st.cur.cw, ds.st.tx.s, s, e, k);
+    let id = add32(PH, ds.nph);
+    ds.nph = add32(ds.nph, 1);
+    let wi = Item::OpenX(wrap_style(s, ds.st.tx.s.white_space), wrap_ext(e, nb.base));
+    step(fonts, &mut ds.st, i, &wi, &[]);
+    atom_run(&mut ds.st, i, nb.mw, nb.mh, id, nb.lay.text.as_slice());
+    let cl = Item::Close;
+    step(fonts, &mut ds.st, j, &cl, &[]);
+    ds.subs.push(Sub { lay: nb.lay, id, src: i, block: false, dx: nb.dx, dy: nb.dy });
+}
+
+/// The block a table takes in the flow: its size, no padding, borders or background.
+fn tph_style(s: Style, tw: u32, th: u32) -> Style
+    ensures { result ≡ specs.tph_style s tw th }
+{
+    let mut ps = s;
+    ps.display = 1;
+    ps.width = len_px(tw as u64);
+    ps.height = len_px(th as u64);
+    ps.min_width = auto_len();
+    ps.max_width = auto_len();
+    ps.min_height = auto_len();
+    ps.max_height = auto_len();
+    ps.border_box = false;
+    ps.padding_top = 0;
+    ps.padding_right = 0;
+    ps.padding_bottom = 0;
+    ps.padding_left = 0;
+    ps.border_top = 0;
+    ps.border_right = 0;
+    ps.border_bottom = 0;
+    ps.border_left = 0;
+    ps.background = 0;
+    ps.border_color = 0;
+    ps.list_style = 0;
+    ps
+}
+
+fn tph_ext(e: Ext) -> Ext
+    ensures { result ≡ specs.tph_ext e }
+{
+    let mut pe = e;
+    pe.overflow = 0;
+    pe.position = 0;
+    pe
+}
+
+/// Where the block frag of the frame just opened will be (`specs.block_frag`): its left edge,
+/// its top (the cursor it opened at when it collapses through: 0 high, no clearance, not a
+/// float), the depth and layer.
+fn tok_place(st: &St, th: u32) -> (u32, u32, u64, u8)
+    ensures { result ≡ specs.tok_place st.now th }
+{
+    let n = st.frames.len();
+    if n > 0 {
+        let f = st.frames[n - 1];
+        let y = if f.fl == 0 && th == 0 && f.saved.cl == 0 { f.saved.y } else { f.y };
+        let ly = if 0 < f.fl { st.cur.layer } else { f.saved.layer };
+        (f.x, y, f.saved.depth as u64, ly)
+    } else {
+        (0, 0, 0, 0)
+    }
+}
+
+/// A table's token: a 0 × 0 word in its placeholder block (just opened) at the place the block's
+/// frag will have, carrying the table's text.
+fn token_frag(st: &St, i: usize, id: u32, n: usize, th: u32) -> Frag
+    ensures { result ≡ specs.token_frag st.now i id n th }
+{
+    let tp = tok_place(st, th);
+    Frag {
+        kind: 2,
+        depth: tp.2,
+        src: i,
+        x: tp.0,
+        y: tp.1,
+        w: 0,
+        h: 0,
+        cx: tp.0,
+        cy: tp.1,
+        cw: 0,
+        mx0: tp.0,
+        mx1: tp.0,
+        want: 0,
+        brk: false,
+        key: 0,
+        px: 0,
+        base: 0,
+        color: 0,
+        img: id,
+        off: st.ws,
+        len: n,
+        num: 0,
+        deco: 0,
+        ls: 0,
+        ib: 0,
+        bg: 0,
+        bc: 0,
+        bt: 0,
+        br: 0,
+        bb: 0,
+        bl: 0,
+        ov: 0,
+        slot: 0,
+        fl: 0,
+        layer: tp.3,
+        bfc: 0,
+        nf: 0,
+        fix: false,
+    }
+}
+
+/// The token goes out with the table's text (after the line being filled, if any: only when the
+/// block opened as inline, nested `MAXD` deep); the frame's `start` moves past it, so that it is
+/// not counted among the block's contents (`specs.thru`).
+fn push_token(st: &mut St, i: usize, id: u32, t: &[u8], th: u32)
+    ensures { st.new ≡ specs.push_token i id st.old t.now th }
+{
+    if st.line.len() != 0 {
+        bound(st);
+    }
+    let g = token_frag(st, i, id, t.len(), th);
+    st.out.push(g);
+    append(&mut st.text, t);
+    st.ws = st.text.len();
+    let n = st.frames.len();
+    if n > 0 {
+        let mut fr = st.frames[n - 1];
+        fr.start = add_ws(fr.start, 1);
+        st.frames[n - 1] = fr;
+    }
+}
+
+fn d_table<F: Fonts>(fonts: &F, items: &[Item], vh: u32, f: u32, i: usize, j: usize, s: Style, e: Ext, ds: &mut DS)
+    ensures { ds.new ≡ specs.d_table (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh i j s e ds.old }
+{
+    bound(&mut ds.st);
+    dt_go(fonts, items, vh, f, i, j, s, e, ds);
+}
+
+/// Whether the table goes beside floats (`m`), then the table.
+fn dt_go<F: Fonts>(fonts: &F, items: &[Item], vh: u32, f: u32, i: usize, j: usize, s: Style, e: Ext, ds: &mut DS)
+    ensures { ds.new ≡ specs.dt_go (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh i j s e ds.old }
+{
+    let c = ds.st.cur;
+    let y = f_top(c, s);
+    let m = e.clear == 0 && any_meet(c.bfc, ds.st.flog.as_slice(), y, 4294967295);
+    dt_m(fonts, items, vh, f, i, j, s, e, ds, m);
+}
+
+/// The width a table is laid out in: the room beside the floats, or the containing block's.
+fn t_room(st: &St, s: Style, m: bool) -> u32
+    ensures { result ≡ specs.t_room st.now s m }
+{
+    if m {
+        let c = st.cur;
+        let y = f_top(c, s);
+        let l = sp_l(c.cx, c.cw, c.bfc, st.flog.as_slice(), y, 4294967295);
+        let r = sp_r(c.cx, c.cw, c.bfc, st.flog.as_slice(), y, 4294967295);
+        s32(if l < r { r - l } else { 0 })
+    } else {
+        st.cur.cw
+    }
+}
+
+fn dt_m<F: Fonts>(fonts: &F, items: &[Item], vh: u32, f: u32, i: usize, j: usize, s: Style, e: Ext, ds: &mut DS, m: bool)
+    ensures { ds.new ≡ specs.dt_m (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vh i j s e ds.old m }
+{
+    let room = t_room(&ds.st, s, m);
+    let lay1 = drive(fonts, items, i, ds.next, room, vh, ds.st.tx.s, s, e, false, false, 1, f);
+    let lay = if m && room < right_of(&lay1) {
+        drive(fonts, items, i, ds.next, ds.st.cur.cw, vh, ds.st.tx.s, s, e, false, false, 1, f)
+    } else {
+        lay1
+    };
+    dt_lay(fonts, i, j, s, e, m, ds, lay);
+}
+
+fn dt_lay<F: Fonts>(fonts: &F, i: usize, j: usize, s: Style, e: Ext, m: bool, ds: &mut DS, lay: Layout)
+    ensures { ds.new ≡ specs.dt_lay (F-Fonts.fm fonts.now) i j s e m ds.old lay }
+{
+    let tw = right_of(&lay);
+    let mut pe = tph_ext(e);
+    pe.overflow = if m { 1 } else { 0 };
+    let po = Item::OpenX(tph_style(s, tw, lay.height), pe);
+    step(fonts, &mut ds.st, i, &po, &[]);
+    let id = add32(PH, ds.nph);
+    ds.nph = add32(ds.nph, 1);
+    push_token(&mut ds.st, i, id, lay.text.as_slice(), lay.height);
+    let cl = Item::Close;
+    step(fonts, &mut ds.st, j, &cl, &[]);
+    ds.subs.push(Sub { lay, id, src: i, block: true, dx: 0, dy: 0 });
+}
+
+/// The nearest positioned element open (`NOANC` if none).
+fn last_pos(anc: &[Anc]) -> usize
+    ensures { result ≡ specs.lp_go specs.noanc anc.now }
+{
+    let mut a = NOANC;
+    for p in anc {
+        if p.p {
+            a = p.i;
+        }
+    }
+    a
+}
+
+fn d_abs<F: Fonts>(fonts: &F, i: usize, s: Style, k: u8, top: bool, ds: &mut DS)
+    ensures { ds.new ≡ specs.d_abs (F-Fonts.fm fonts.now) i s k top ds.old }
+{
+    let blk = s.display == 1 || s.display == 4 || s.display == 5;
+    let a = last_pos(ds.anc.as_slice());
+    if ds.st.line.len() == 0 {
+        let x = if blk { ds.st.cur.cx } else { add32(ds.st.cur.cx, ds.st.lw) };
+        let y = l_top(&ds.st);
+        ds.abss.push(Abs { lo: i, hi: ds.next, anc: a, sx: x, sy: y, ph: 0, blk, fixed: k == 3 && top, root: ds.st.tx.s });
+    } else {
+        let id = add32(PH, ds.nph);
+        ds.nph = add32(ds.nph, 1);
+        let im = Item::Image(0, 0, id);
+        step(fonts, &mut ds.st, i, &im, &[]);
+        ds.abss.push(Abs { lo: i, hi: ds.next, anc: a, sx: 0, sy: 0, ph: id, blk, fixed: k == 3 && top, root: ds.st.tx.s });
+    }
+}
+
 /// The run's end, as `layout_go`'s: open elements closed, the last line emitted, the height.
-fn finish(st: crate::St) -> Layout {
-    let mut st = st;
-    let n = st.kinds.len();
-    for _k in 0..n {
+fn finish(s0: St) -> Layout
+    ensures { result ≡ specs.finish s0 }
+{
+    let mut st = s0;
+    let mut k = st.kinds.len();
+    while k > 0 {
         close_el(&mut st, 0);
+        k -= 1;
     }
     bound(&mut st);
     let a = sat(st.cur.y as u64 + st.cur.pm as u64);
@@ -779,155 +1376,211 @@ fn finish(st: crate::St) -> Layout {
 }
 
 /// Items `lo..hi` through the machine alone (what nesting deeper than `FUEL` gets).
-fn flow_only<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, root: Style, ovs: Style, ove: Ext, ov: bool) -> Layout {
+fn flow_only<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, root: Style, ovs: Style, ove: Ext, ov: bool) -> Layout
+    ensures { result ≡ specs.flow_only (F-Fonts.fm fonts.now) items.now lo hi w root ovs ove ov }
+{
     let end = if hi < items.len() { hi } else { items.len() };
     let rt = ts_of(fonts, root, Ext::initial());
     let mut st = init(w, rt);
-    for i in lo..end {
-        if i == lo && ov {
-            let it = Item::OpenX(ovs, ove);
-            step(fonts, &mut st, i, &it, &items[i + 1..end]);
-        } else {
-            step(fonts, &mut st, i, &items[i], &items[i + 1..end]);
-        }
+    let mut i = lo;
+    while i < end {
+        fo_step(fonts, items, lo, end, ovs, ove, ov, i, &mut st);
+        i += 1;
     }
     finish(st)
 }
 
-/// The inline-block's laid-out run, its margin box (`mw` wide, its height high), no offset, and
-/// its baseline: its last line box's, or the bottom margin edge if `overflow` is not visible
-/// (CSS 2.1 §10.8.1), except for `overflow` 4 (clip), which keeps the line's (as render asks
-/// for a text field's box, whose baseline is its text's).
-fn let_ib(lay: Layout, mw: u32, e: Ext) -> (Layout, u32, u32, u32, u32, u32) {
-    let h = lay.height;
-    let b = if e.overflow != 0 && e.overflow != 4 { h } else { last_base(&lay, h) };
-    (lay, mw, h, 0, 0, b)
+fn fo_step<F: Fonts>(fonts: &F, items: &[Item], lo: usize, end: usize, ovs: Style, ove: Ext, ov: bool, i: usize, st: &mut St)
+    requires { i < end }
+    requires { end ≤ length items.now }
+    ensures { st.new ≡ specs.fo_step (F-Fonts.fm fonts.now) items.now lo end ovs ove ov st.old i }
+{
+    if i == lo && ov {
+        let it = Item::OpenX(ovs, ove);
+        step(fonts, st, i, &it, &items[i + 1..end]);
+    } else {
+        step(fonts, st, i, &items[i], &items[i + 1..end]);
+    }
 }
 
-/// Lays out the absolutely positioned (or fixed) element `a` and adds it to `l` above the flow.
-/// Containing block: the viewport (fixed, in the page's run), the padding box of its nearest
-/// positioned ancestor, else the run's area (the viewport for the page). Horizontally (CSS 2.1
-/// §10.3.7): `left` and `right` and `width` auto as stated in README; vertically (§10.6.4)
-/// likewise; the element is laid out as a block of the width found (shrink-to-fit when `width`
-/// is auto and `left` or `right` is auto), then placed.
-fn place_abs<F: Fonts>(fonts: &F, l: &mut Layout, items: &[Item], a: Abs, vw: u32, vh: u32, top: bool, fuel: u32) {
-    if a.lo >= items.len() || fuel == 0 {
-        return;
-    }
-    let (s, e) = match opened(&items[a.lo]) {
-        Some(p) => p,
-        None => return,
-    };
+// ---- placing absolutely positioned boxes
+
+/// The containing block of `a`: the viewport (fixed), the padding box of its positioned
+/// ancestor, else the run's area (the viewport width × the larger of the page height and the
+/// viewport height for the page's run).
+fn abs_cb(l: &Layout, items: &[Item], a: Abs, vw: u32, vh: u32, top: bool) -> Rect
+    ensures { result ≡ specs.abs_cb l.now items.now a vw vh top }
+{
     let area_h = if top && vh > l.height { vh } else { l.height };
-    let area = Rect { x: 0, y: 0, w: vw, h: area_h };
-    let cb = if a.fixed {
+    if a.fixed {
         Rect { x: 0, y: 0, w: vw, h: vh }
     } else if a.anc == NOANC {
-        area
+        Rect { x: 0, y: 0, w: vw, h: area_h }
     } else {
         match cb_of(l, a.anc, close_of(items, a.anc, items.len())) {
             Some(r) => r,
-            None => area,
+            None => Rect { x: 0, y: 0, w: vw, h: area_h },
         }
-    };
-    let (sx, sy) = if a.ph != 0 {
-        match static_of(l, a.ph, a.blk) {
+    }
+}
+
+fn abs_static(l: &Layout, a: Abs, cb: Rect) -> (u32, u32)
+    ensures { result ≡ specs.abs_static l.now a cb }
+{
+    if a.ph != 0 {
+        match static_of(l, a.ph, a.lo, a.blk) {
             Some(p) => p,
             None => (cb.x, cb.y),
         }
     } else {
         (a.sx, a.sy)
-    };
-    let cw = cb.w as u64;
-    let left = off_of(e.off_left, e.off_neg, 8, cb.w);
-    let right = off_of(e.off_right, e.off_neg, 2, cb.w);
-    let topo = off_of(e.off_top, e.off_neg, 1, cb.h);
-    let bot = off_of(e.off_bottom, e.off_neg, 4, cb.h);
-    let pad = hpad(s);
-    let ml0 = mlv(s, cw);
-    let mr0 = mrv(s, cw);
-    // The content width.
-    let u: u64 = if !is_auto(s.width) {
+    }
+}
+
+fn abs_fit<F: Fonts>(fonts: &F, items: &[Item], a: Abs, s: Style, e: Ext, cw: u64, left: Option<u64>, right: Option<u64>) -> u64
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.abs_fit (F-Fonts.fm fonts.now) items.now a s e cw left right }
+{
+    let used = badd(or0(left), or0(right));
+    let avail = bpart(bsub(bpos(cw), used));
+    let t = ts_of(fonts, s, e);
+    let hi2 = if a.hi <= items.len() { a.hi } else { items.len() };
+    let lo2 = if a.lo < hi2 { a.lo + 1 } else { hi2 };
+    fl_u(fonts, sat(avail), t, &items[lo2..hi2])
+}
+
+/// The content width (CSS 2.1 §10.3.7): `width`; else with `left` and `right` the room left;
+/// else shrink-to-fit in the room left by the given sides.
+fn abs_u<F: Fonts>(fonts: &F, items: &[Item], a: Abs, s: Style, e: Ext, cw: u64, left: Option<u64>, right: Option<u64>) -> u64
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.abs_u (F-Fonts.fm fonts.now) items.now a s e cw left right }
+{
+    if !is_auto(s.width) {
         used_w(s, cw)
     } else {
-        match (left, right) {
-            (Some(lv), Some(rv)) => {
-                let used = lv.saturating_add(rv).saturating_add(ml0 as i64).saturating_add(mr0 as i64).saturating_add(pad as i64);
-                let r = (cw as i64).saturating_sub(used);
-                if r > 0 { r as u64 } else { 0 }
-            }
-            _ => {
-                let lv = match left {
-                    Some(v) => v,
-                    None => 0,
-                };
-                let rv = match right {
-                    Some(v) => v,
-                    None => 0,
-                };
-                let used = lv.saturating_add(rv);
-                let r = (cw as i64).saturating_sub(used);
-                let avail = if r > 0 { r as u64 } else { 0 };
-                let t = ts_of(fonts, s, e);
-                let hi2 = if a.hi <= items.len() { a.hi } else { items.len() };
-                let lo2 = if a.lo + 1 <= hi2 { a.lo + 1 } else { hi2 };
-                fl_u(fonts, sat(avail), t, &items[lo2..hi2])
-            }
+        match left {
+            Some(lv) => match right {
+                Some(rv) => {
+                    let used = badd(badd(badd(badd(lv, rv), bpos(mlv(s, cw))), bpos(mrv(s, cw))), bpos(hpad(s)));
+                    bpart(bsub(bpos(cw), used))
+                }
+                None => abs_fit(fonts, items, a, s, e, cw, left, right),
+            },
+            None => abs_fit(fonts, items, a, s, e, cw, left, right),
         }
-    };
-    let bw = sat(sa(u, pad));
-    // Auto margins centre a box with `left`, `right` and `width` all given.
-    let both = is_auto(s.margin_left) && is_auto(s.margin_right) && !is_auto(s.width);
-    let (ml, mr) = match (left, right) {
-        (Some(lv), Some(rv)) => {
-            if both {
-                let room = (cw as i64).saturating_sub(lv).saturating_sub(rv).saturating_sub(bw as i64);
-                let m = if room > 0 { (room / 2) as u64 } else { 0 };
-                (m, m)
-            } else {
-                (ml0, mr0)
+    }
+}
+
+/// The used horizontal margins: auto margins centre a box with `left`, `right` and `width` all
+/// given.
+fn abs_m(s: Style, cw: u64, left: Option<u64>, right: Option<u64>, bw: u64) -> (u64, u64)
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.abs_m s cw left right bw }
+{
+    let ml0 = mlv(s, cw);
+    let mr0 = mrv(s, cw);
+    match left {
+        Some(lv) => match right {
+            Some(rv) => {
+                if is_auto(s.margin_left) && is_auto(s.margin_right) && !is_auto(s.width) {
+                    let m = bpart(bsub(bsub(bsub(bpos(cw), lv), rv), bpos(bw))) / 2;
+                    (m, m)
+                } else {
+                    (ml0, mr0)
+                }
             }
-        }
-        _ => (ml0, mr0),
-    };
-    let x: u32 = match left {
-        Some(lv) => addi(cb.x, lv.saturating_add(ml as i64)),
+            None => (ml0, mr0),
+        },
+        None => (ml0, mr0),
+    }
+}
+
+fn abs_x(cb: Rect, sx: u32, left: Option<u64>, right: Option<u64>, ml: u64, mr: u64, bw: u64) -> u32
+    ensures { result ≡ specs.abs_x cb sx left right ml mr bw }
+{
+    match left {
+        Some(lv) => addb(cb.x, badd(lv, bpos(ml))),
         None => match right {
-            Some(rv) => addi(cb.x, (cw as i64).saturating_sub(rv).saturating_sub(mr as i64).saturating_sub(bw as i64)),
+            Some(rv) => addb(cb.x, bsub(bsub(bsub(bpos(cb.w as u64), rv), bpos(mr)), bpos(bw))),
             None => add32(sx, s32(ml)),
         },
-    };
-    // The height: `top` and `bottom` given and `height` auto stretch it.
-    let mt = mtv(s, cw);
-    let mb = mbv(s, cw);
+    }
+}
+
+/// The root block style of an absolutely positioned element at content width `u`: no
+/// horizontal margins, a % height against the containing block, `top` and `bottom` with an auto
+/// `height` stretching it.
+fn abs_bs(s: Style, u: u64, cb: Rect, cw: u64, topo: Option<u64>, bot: Option<u64>) -> Style
+    requires { cw ≤ specs.top_px }
+    ensures { result ≡ specs.abs_bs s u cb cw topo bot }
+{
     let mut bs = root_block(s, Some(u));
     bs.margin_left = Len { kind: 1, v: 0 };
     bs.margin_right = Len { kind: 1, v: 0 };
     if bs.height.kind == 2 {
         bs.height = len_px(sat(px_of(bs.height, cb.h as u64)));
     }
-    match (topo, bot) {
-        (Some(tv), Some(bv)) => {
-            if is_auto(s.height) {
-                let used = tv.saturating_add(bv).saturating_add(mt as i64).saturating_add(mb as i64).saturating_add(vpad(s) as i64);
-                let r = (cb.h as i64).saturating_sub(used);
-                bs.height = len_px(if r > 0 { r as u64 } else { 0 });
+    match topo {
+        Some(tv) => match bot {
+            Some(bv) => {
+                if is_auto(s.height) {
+                    let used = badd(badd(badd(badd(tv, bv), bpos(mtv(s, cw))), bpos(mbv(s, cw))), bpos(vpad(s)));
+                    bs.height = len_px(bpart(bsub(bpos(cb.h as u64), used)));
+                }
             }
-        }
-        _ => {}
+            None => {}
+        },
+        None => {}
     }
-    let bw32 = s32(bw);
-    let sub = drive_root(fonts, items, a.lo, a.hi, bw32, vh, a.root, bs, root_ext(e), fuel);
-    let hh = sub.height;
-    let oy: u32 = match topo {
-        Some(tv) => addi(cb.y, tv),
+    bs
+}
+
+fn abs_y(cb: Rect, sy: u32, topo: Option<u64>, bot: Option<u64>, hh: u32) -> u32
+    ensures { result ≡ specs.abs_y cb sy topo bot hh }
+{
+    match topo {
+        Some(tv) => addb(cb.y, tv),
         None => match bot {
-            Some(bv) => addi(cb.y, (cb.h as i64).saturating_sub(bv).saturating_sub(hh as i64)),
+            Some(bv) => addb(cb.y, bsub(bsub(bpos(cb.h as u64), bv), bpos(hh as u64))),
             None => sy,
         },
-    };
-    let zl = zlayer(e.z_index);
-    add_sub(l, &sub, x, oy, 1, zl, s32(sa(a.lo as u64, 1)), a.fixed);
+    }
+}
+
+/// Lays out the absolutely positioned (or fixed) element `a` and adds it to `l` above the flow
+/// (its text after `l`'s). Containing block `abs_cb`; horizontally (CSS 2.1 §10.3.7) and
+/// vertically (§10.6.4) as stated in README; the element is laid out as a block of the width
+/// found (shrink-to-fit when `width` is auto and `left` or `right` is auto), then placed.
+fn place_abs<F: Fonts>(fonts: &F, l: &mut Layout, items: &[Item], a: Abs, vw: u32, vh: u32, top: bool, f: u32)
+    ensures { l.new ≡ specs.place_abs (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vw vh top l.old a }
+{
+    if a.lo < items.len() {
+        match opened(&items[a.lo]) {
+            Some(p) => place_abs_el(fonts, l, items, a, p.0, p.1, vw, vh, top, f),
+            None => {}
+        }
+    }
+}
+
+fn place_abs_el<F: Fonts>(fonts: &F, l: &mut Layout, items: &[Item], a: Abs, s: Style, e: Ext, vw: u32, vh: u32, top: bool, f: u32)
+    ensures { l.new ≡ specs.place_abs_el (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now vw vh top l.old a s e }
+{
+    let cb = abs_cb(l, items, a, vw, vh, top);
+    let sp = abs_static(l, a, cb);
+    let cw = cb.w as u64;
+    let left = off_of(e.off_left, e.off_neg, 8, cb.w);
+    let right = off_of(e.off_right, e.off_neg, 2, cb.w);
+    let topo = off_of(e.off_top, e.off_neg, 1, cb.h);
+    let bot = off_of(e.off_bottom, e.off_neg, 4, cb.h);
+    let u = abs_u(fonts, items, a, s, e, cw, left, right);
+    let bw = sat(sa(u, hpad(s)));
+    let m = abs_m(s, cw, left, right, bw);
+    let x = abs_x(cb, sp.0, left, right, m.0, m.1, bw);
+    let bs = abs_bs(s, u, cb, cw, topo, bot);
+    let sub = drive(fonts, items, a.lo, a.hi, s32(bw), vh, a.root, bs, root_ext(e), true, false, 0, f);
+    let hh = sub.height;
+    let oy = abs_y(cb, sp.1, topo, bot, hh);
+    add_sub_t(l, &sub, x, oy, 1, zlayer(e.z_index), s32(sa(a.lo as u64, 1)), a.fixed);
     if !a.fixed {
         let b = add32(oy, hh);
         if l.height < b {
@@ -936,73 +1589,63 @@ fn place_abs<F: Fonts>(fonts: &F, l: &mut Layout, items: &[Item], a: Abs, vw: u3
     }
 }
 
-/// `drive` with root style `bs` given (an absolutely positioned element at its used width).
-fn drive_root<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, w: u32, vh: u32, root: Style, bs: Style, be: Ext, fuel: u32) -> Layout {
-    if fuel == 0 || lo >= items.len() {
-        return empty();
+// ---- tables: the structure
+
+/// A text item of white space only.
+fn ws_item(it: &Item) -> bool
+    ensures { result ≡ specs.ws_item it.now }
+{
+    match it {
+        Item::Text(t) => ws_only(t.as_slice()),
+        _ => false,
     }
-    drive(fonts, items, lo, hi, w, vh, root, bs, be, true, false, 0, fuel - 1)
-}
-
-/// A table cell found by `table`'s scan: its items `lo..hi`, whether it is an element (else
-/// anonymous: the items are its content), its row, column, span and style.
-#[derive(Clone, Copy)]
-struct TCell {
-    lo: usize,
-    hi: usize,
-    el: bool,
-    row: usize,
-    col: usize,
-    span: usize,
-    s: Style,
-    e: Ext,
-}
-
-/// A table row: its element's item (or the table's for an anonymous row) and style.
-#[derive(Clone, Copy)]
-struct TRow {
-    src: usize,
-    el: bool,
-    s: Style,
-    e: Ext,
-}
-
-fn ws_text(t: &[u8]) -> bool {
-    for &b in t {
-        if !is_ws(b) {
-            return false;
-        }
-    }
-    true
 }
 
 /// The first item from `k` on, at the level of item `k`, that opens a table part (a cell when
 /// `cells_only`) or closes the parent; else `end`.
-fn stray_end(items: &[Item], k: usize, end: usize, cells_only: bool) -> usize {
-    let end = if end < items.len() { end } else { items.len() };
-    let mut next = k;
-    for m in k..end {
-        if m >= next {
-            match opened(&items[m]) {
-                Some((s, _)) => {
-                    let part = if cells_only { s.display == 9 } else { 7 <= s.display && s.display <= 11 };
-                    if part && m > k {
-                        return m;
-                    }
-                    let c = close_of(items, m, end);
-                    next = if c < end { c + 1 } else { end };
-                }
-                None => match &items[m] {
-                    Item::Close => return m,
-                    _ => {}
-                },
-            }
-        }
+fn stray_end(items: &[Item], k: usize, end: usize, cells_only: bool) -> usize
+    ensures { result ≡ specs.stray_end items.now k end cells_only }
+{
+    let e = if end < items.len() { end } else { items.len() };
+    let mut sc = (k, e, false);
+    let mut m = k;
+    while m < e {
+        sc = se_step(items, k, e, cells_only, m, sc);
+        m += 1;
     }
-    end
+    sc.1
 }
 
-fn span_of(e: &Ext) -> usize {
+/// One item of `stray_end`'s scan: the state is (next item to look at, the answer, found).
+fn se_step(items: &[Item], k: usize, e: usize, cells_only: bool, m: usize, sc: (usize, usize, bool)) -> (usize, usize, bool)
+    requires { m < e }
+    requires { e ≤ length items.now }
+    ensures { result ≡ specs.se_step items.now k e cells_only sc m }
+{
+    if !sc.2 && m >= sc.0 {
+        match opened(&items[m]) {
+            Some(p) => {
+                let s = p.0;
+                let part = if cells_only { s.display == 9 } else { 7 <= s.display && s.display <= 11 };
+                if part && m > k {
+                    (sc.0, m, true)
+                } else {
+                    let c = close_of(items, m, e);
+                    (if c < e { c + 1 } else { e }, sc.1, false)
+                }
+            }
+            None => {
+                if is_close(&items[m]) { (sc.0, m, true) } else { sc }
+            }
+        }
+    } else {
+        sc
+    }
+}
+
+fn span_of(e: &Ext) -> usize
+    ensures { result ≡ specs.span_of e.now }
+{
     if e.colspan <= 1 {
         1
     } else if (e.colspan as usize) < MAXCOLS {
@@ -1012,52 +1655,63 @@ fn span_of(e: &Ext) -> usize {
     }
 }
 
+fn col_add(col: usize, n: usize) -> usize
+    ensures { result ≡ specs.col_add col n }
+{
+    if col < MAXCOLS { if n <= MAXCOLS { col + n } else { col + MAXCOLS } } else { col }
+}
+
 /// The cells of row `r` (the row element's items `k..c`, `c` its close): cell elements, and
 /// runs of other content as anonymous cells (CSS 2.1 §17.2.1).
-fn t_row(items: &[Item], k: usize, c: usize, ts: Style, te: Ext, r: usize, cells: &mut Vec<TCell>) {
-    let c = if c < items.len() { c } else { items.len() };
-    if k >= c {
-        return;
+fn t_row(items: &[Item], k: usize, c0: usize, ts: Style, te: Ext, r: usize, st: &mut TScan)
+    ensures { st.new ≡ specs.t_row items.now k c0 ts te r st.old }
+{
+    let c = if c0 < items.len() { c0 } else { items.len() };
+    if k < c {
+        st.rcol = 0;
+        st.rnext = k + 1;
+        let mut m = k + 1;
+        while m < c {
+            tr_step(items, c, ts, te, r, m, st);
+            m += 1;
+        }
     }
-    let mut next = k + 1;
-    let mut col: usize = 0;
-    for m in (k + 1)..c {
-        if m >= next && cells.len() < MAXCELLS {
-            match opened(&items[m]) {
-                Some((s, e)) => {
-                    let cl = close_of(items, m, c);
-                    let after = if cl < c { cl + 1 } else { c };
-                    if s.display == 3 || s.display == 11 {
-                        next = after;
-                    } else if s.display == 9 {
-                        let sp = span_of(&e);
-                        cells.push(TCell { lo: m, hi: after, el: true, row: r, col, span: sp, s, e });
-                        col = if col < MAXCOLS { col.saturating_add(sp) } else { col };
-                        next = after;
-                    } else {
-                        let n = stray_end(items, m, c, true);
-                        cells.push(TCell { lo: m, hi: n, el: false, row: r, col, span: 1, s: ts, e: te });
-                        col = if col < MAXCOLS { col + 1 } else { col };
-                        next = n;
-                    }
+}
+
+/// One item of a row (`specs.tr_step`); the state's `cells`, `rcol` and `rnext` are used.
+fn tr_step(items: &[Item], c: usize, ts: Style, te: Ext, r: usize, m: usize, st: &mut TScan)
+    requires { m < c }
+    requires { c ≤ length items.now }
+    ensures { st.new ≡ specs.tr_step items.now c ts te r st.old m }
+{
+    if m >= st.rnext && st.cells.len() < MAXCELLS {
+        match opened(&items[m]) {
+            Some(p) => {
+                let s = p.0;
+                let e = p.1;
+                let cl = close_of(items, m, c);
+                let after = if cl < c { cl + 1 } else { c };
+                if s.display == 3 || s.display == 11 {
+                    st.rnext = after;
+                } else if s.display == 9 {
+                    let sp = span_of(&e);
+                    st.cells.push(TCell { lo: m, hi: after, el: true, row: r, col: st.rcol, span: sp, s, e });
+                    st.rcol = col_add(st.rcol, sp);
+                    st.rnext = after;
+                } else {
+                    let n = stray_end(items, m, c, true);
+                    st.cells.push(TCell { lo: m, hi: n, el: false, row: r, col: st.rcol, span: 1, s: ts, e: te });
+                    st.rcol = col_add(st.rcol, 1);
+                    st.rnext = n;
                 }
-                None => match &items[m] {
-                    Item::Close => {}
-                    Item::Text(t) => {
-                        if !ws_text(t.as_slice()) {
-                            let n = stray_end(items, m, c, true);
-                            cells.push(TCell { lo: m, hi: n, el: false, row: r, col, span: 1, s: ts, e: te });
-                            col = if col < MAXCOLS { col + 1 } else { col };
-                            next = n;
-                        }
-                    }
-                    _ => {
-                        let n = stray_end(items, m, c, true);
-                        cells.push(TCell { lo: m, hi: n, el: false, row: r, col, span: 1, s: ts, e: te });
-                        col = if col < MAXCOLS { col + 1 } else { col };
-                        next = n;
-                    }
-                },
+            }
+            None => {
+                if !is_close(&items[m]) && !ws_item(&items[m]) {
+                    let n = stray_end(items, m, c, true);
+                    st.cells.push(TCell { lo: m, hi: n, el: false, row: r, col: st.rcol, span: 1, s: ts, e: te });
+                    st.rcol = col_add(st.rcol, 1);
+                    st.rnext = n;
+                }
             }
         }
     }
@@ -1066,73 +1720,428 @@ fn t_row(items: &[Item], k: usize, c: usize, ts: Style, te: Ext, r: usize, cells
 /// The table's structure (CSS 2.1 §17.2.1): captions, rows (row groups are looked through),
 /// cells; cells outside a row make an anonymous row, other content outside a row an anonymous
 /// row with one anonymous cell; white-space-only text between parts is dropped.
-fn t_scan(items: &[Item], lo: usize, tend: usize, ts: Style, te: Ext, rows: &mut Vec<TRow>, cells: &mut Vec<TCell>, caps: &mut Vec<(usize, usize)>) {
-    let tend = if tend < items.len() { tend } else { items.len() };
-    if lo >= tend {
-        return;
+fn t_scan(items: &[Item], lo: usize, tend0: usize, ts: Style, te: Ext) -> TScan
+    ensures { result ≡ specs.t_scan items.now lo tend0 ts te }
+{
+    let tend = if tend0 < items.len() { tend0 } else { items.len() };
+    let mut st = TScan { rows: Vec::new(), cells: Vec::new(), caps: Vec::new(), anon: false, col: 0, next: lo, rcol: 0, rnext: 0 };
+    let mut k = if lo < tend { lo + 1 } else { tend };
+    while k < tend {
+        ts_step(items, lo, tend, ts, te, k, &mut st);
+        k += 1;
     }
-    let mut next = lo + 1;
-    let mut anon = false;
-    let mut col: usize = 0;
-    for k in (lo + 1)..tend {
-        if k >= next && cells.len() < MAXCELLS && rows.len() < MAXCELLS {
-            match opened(&items[k]) {
-                Some((s, e)) => {
-                    let c = close_of(items, k, tend);
-                    let after = if c < tend { c + 1 } else { tend };
-                    if s.display == 3 || s.display == 11 {
-                        next = after;
-                    } else if s.display == 10 {
-                        caps.push((k, after));
-                        next = after;
-                        anon = false;
-                    } else if s.display == 7 {
-                        anon = false;
-                    } else if s.display == 8 {
-                        rows.push(TRow { src: k, el: true, s, e });
-                        t_row(items, k, c, ts, te, rows.len().saturating_sub(1), cells);
-                        next = after;
-                        anon = false;
-                    } else if s.display == 9 {
-                        if !anon {
-                            rows.push(TRow { src: lo, el: false, s: ts, e: te });
-                            anon = true;
-                            col = 0;
-                        }
-                        let sp = span_of(&e);
-                        cells.push(TCell { lo: k, hi: after, el: true, row: rows.len().saturating_sub(1), col, span: sp, s, e });
-                        col = if col < MAXCOLS { col.saturating_add(sp) } else { col };
-                        next = after;
-                    } else {
-                        let n = stray_end(items, k, tend, false);
-                        rows.push(TRow { src: lo, el: false, s: ts, e: te });
-                        cells.push(TCell { lo: k, hi: n, el: false, row: rows.len().saturating_sub(1), col: 0, span: 1, s: ts, e: te });
-                        anon = false;
-                        next = n;
+    st
+}
+
+fn anon_row(st: &mut TScan, lo: usize, ts: Style, te: Ext, k: usize, n: usize)
+    ensures { st.new ≡ specs.anon_row lo ts te k n st.old }
+{
+    st.rows.push(TRow { src: lo, el: false, s: ts, e: te });
+    let r = st.rows.len() - 1;
+    st.cells.push(TCell { lo: k, hi: n, el: false, row: r, col: 0, span: 1, s: ts, e: te });
+    st.anon = false;
+    st.next = n;
+}
+
+fn ts_step(items: &[Item], lo: usize, tend: usize, ts: Style, te: Ext, k: usize, st: &mut TScan)
+    requires { k < tend }
+    requires { tend ≤ length items.now }
+    ensures { st.new ≡ specs.ts_step items.now lo tend ts te st.old k }
+{
+    if k >= st.next && st.cells.len() < MAXCELLS && st.rows.len() < MAXCELLS {
+        match opened(&items[k]) {
+            Some(p) => {
+                let s = p.0;
+                let e = p.1;
+                let c = close_of(items, k, tend);
+                let after = if c < tend { c + 1 } else { tend };
+                if s.display == 3 || s.display == 11 {
+                    st.next = after;
+                } else if s.display == 10 {
+                    st.caps.push(Cap { lo: k, hi: after });
+                    st.next = after;
+                    st.anon = false;
+                } else if s.display == 7 {
+                    st.anon = false;
+                } else if s.display == 8 {
+                    st.rows.push(TRow { src: k, el: true, s, e });
+                    let r = st.rows.len() - 1;
+                    t_row(items, k, c, ts, te, r, st);
+                    st.next = after;
+                    st.anon = false;
+                } else if s.display == 9 {
+                    if !st.anon {
+                        st.rows.push(TRow { src: lo, el: false, s: ts, e: te });
+                        st.anon = true;
+                        st.col = 0;
                     }
+                    let sp = span_of(&e);
+                    let r = if st.rows.len() > 0 { st.rows.len() - 1 } else { 0 };
+                    st.cells.push(TCell { lo: k, hi: after, el: true, row: r, col: st.col, span: sp, s, e });
+                    st.col = col_add(st.col, sp);
+                    st.next = after;
+                } else {
+                    let n = stray_end(items, k, tend, false);
+                    anon_row(st, lo, ts, te, k, n);
                 }
-                None => {
-                    let stray = match &items[k] {
-                        Item::Close => false,
-                        Item::Text(t) => !ws_text(t.as_slice()),
-                        _ => true,
-                    };
-                    if stray {
-                        let n = stray_end(items, k, tend, false);
-                        rows.push(TRow { src: lo, el: false, s: ts, e: te });
-                        cells.push(TCell { lo: k, hi: n, el: false, row: rows.len().saturating_sub(1), col: 0, span: 1, s: ts, e: te });
-                        anon = false;
-                        next = n;
-                    }
+            }
+            None => {
+                if !is_close(&items[k]) && !ws_item(&items[k]) {
+                    let n = stray_end(items, k, tend, false);
+                    anon_row(st, lo, ts, te, k, n);
                 }
             }
         }
     }
 }
 
+// ---- tables: the widths
+
+fn muldiv(a: u64, b: u64, c: u64) -> u64
+    ensures { result ≡ specs.muldiv a b c }
+{
+    if c == 0 {
+        0
+    } else {
+        let v = a as u128 * b as u128 / c as u128;
+        if v > 1099511627776 { 1099511627776 } else { v as u64 }
+    }
+}
+
+fn cut40(v: u64) -> u64
+    ensures { result ≡ specs.cut40 v }
+{
+    if v > 1099511627776 { 1099511627776 } else { v }
+}
+
+fn get64(v: &[u64], k: usize) -> u64
+    ensures { result ≡ get_or v.now k 0 }
+{
+    if k < v.len() { v[k] } else { 0 }
+}
+
+fn dhi(lo: u64, hi: u64) -> u64
+    ensures { result ≡ specs.dhi lo hi }
+{
+    if hi < lo { lo } else { hi }
+}
+
+/// One column's width (`distribute`).
+fn dcol(cmin: u64, cmax: u64, inner: u64, smin: u64, smax: u64, n: u64) -> u64
+    ensures { result ≡ specs.dcol cmin cmax inner smin smax n }
+{
+    let lo = cut40(cmin);
+    let hi = cut40(dhi(cmin, cmax));
+    if inner >= smax {
+        let extra = inner - smax;
+        if smax > 0 { cut40(sa(hi, muldiv(extra, hi, smax))) } else { cut40(sa(hi, if n > 0 { extra / n } else { 0 })) }
+    } else if inner > smin && smax > smin {
+        cut40(sa(lo, muldiv(inner - smin, ss(hi, lo), smax - smin)))
+    } else {
+        lo
+    }
+}
+
+fn dsum(cmin: &[u64], cmax: &[u64], n: usize, hi: bool) -> u64
+    ensures { result ≡ specs.dsum cmin.now cmax.now n hi }
+{
+    let mut s: u64 = 0;
+    let mut c: usize = 0;
+    while c < n {
+        s = dsum1(cmin, cmax, hi, s, c);
+        c += 1;
+    }
+    s
+}
+
+fn dsum1(cmin: &[u64], cmax: &[u64], hi: bool, s: u64, c: usize) -> u64
+    ensures { result ≡ specs.dsum1 cmin.now cmax.now hi s c }
+{
+    if hi { cut40(sa(s, cut40(dhi(get64(cmin, c), get64(cmax, c))))) } else { cut40(sa(s, cut40(get64(cmin, c)))) }
+}
+
+fn dcols(cmin: &[u64], cmax: &[u64], inner: u64, smin: u64, smax: u64, n: usize, out: &mut Vec<u64>)
+    ensures { out.new ≡ specs.dcols cmin.now cmax.now inner smin smax n out.old }
+{
+    let mut c: usize = 0;
+    while c < n {
+        out.push(dcol(get64(cmin, c), get64(cmax, c), inner, smin, smax, n as u64));
+        c += 1;
+    }
+}
+
+/// The column widths for a table content width `inner` (spacing taken off), from the columns'
+/// least (`cmin`) and preferred (`cmax`) widths: at least the preferred widths, the rest shared
+/// in proportion to them (equally if all are 0); else the least widths plus the room left
+/// shared in proportion to `cmax - cmin`; the rounding remainder to the last column.
+pub(crate) fn distribute(cmin: &[u64], cmax: &[u64], inner: u64) -> Vec<u64>
+    ensures { result ≡ specs.distribute cmin.now cmax.now inner }
+{
+    let n = if cmin.len() < cmax.len() { cmin.len() } else { cmax.len() };
+    let mut out: Vec<u64> = Vec::new();
+    if n > 0 {
+        let inner = cut40(inner);
+        let smin = dsum(cmin, cmax, n, false);
+        let smax = dsum(cmin, cmax, n, true);
+        dcols(cmin, cmax, inner, smin, smax, n, &mut out);
+        let sum = colsum(out.as_slice(), 0, n);
+        if sum < inner && inner >= smin && n - 1 < out.len() {
+            let v = cut40(sa(out[n - 1], inner - sum));
+            out[n - 1] = v;
+        }
+    }
+    out
+}
+
+/// The number of columns: the largest end of a cell's span (at most `MAXCOLS`).
+fn t_ncol(cells: &[TCell]) -> usize
+    ensures { result ≡ specs.t_ncol cells.now }
+{
+    let mut ncol: usize = 0;
+    for c in cells {
+        let e = if c.col < MAXCOLS && c.span <= MAXCOLS { c.col + c.span } else { MAXCOLS };
+        if ncol < e {
+            ncol = e;
+        }
+    }
+    if ncol > MAXCOLS { MAXCOLS } else { ncol }
+}
+
+/// The rightmost edge of a cell's measurement run, not counting line boxes or the cell's own
+/// root frag.
+fn m1_of(l: &Layout, el: bool, lo: usize) -> u64
+    ensures { result ≡ specs.m1_go el lo 0 l.now.frags }
+{
+    let mut m1: u64 = 0;
+    for f in l.frags.as_slice() {
+        let root_frag = el && f.kind == 0 && f.src == lo;
+        if f.kind != 1 && !root_frag {
+            let r = f.x as u64 + f.w as u64;
+            if m1 < r {
+                m1 = r;
+            }
+        }
+    }
+    m1
+}
+
+/// A cell's preferred width before a px `width`: its lines unbroken (`fit_w`).
+fn cell_mx<F: Fonts>(fonts: &F, items: &[Item], c: TCell, tx: TS, cw64: u64, pad: u64) -> u64
+    requires { cw64 ≤ specs.top_px }
+    ensures { result ≡ specs.cell_mx (F-Fonts.fm fonts.now) items.now c tx cw64 pad }
+{
+    if c.lo < c.hi && c.hi <= items.len() {
+        if c.el {
+            cut40(sa(fit_w(fonts, ts_of(fonts, c.s, c.e), cw64, &items[c.lo + 1..c.hi]), pad))
+        } else {
+            fit_w(fonts, tx, cw64, &items[c.lo..c.hi])
+        }
+    } else if c.el {
+        pad
+    } else {
+        0
+    }
+}
+
+/// A cell's least width (laid out at width 0: its widest unbreakable piece) and preferred width;
+/// a px `width` is a floor for both.
+fn cell_mm<F: Fonts>(fonts: &F, items: &[Item], c: TCell, ts: Style, tx: TS, cw64: u64, vh: u32, f: u32) -> (u64, u64)
+    requires { cw64 ≤ specs.top_px }
+    ensures { result ≡ specs.cell_mm (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now c ts tx cw64 vh }
+{
+    let l = drive(fonts, items, c.lo, c.hi, 0, vh, ts, cell_root(c.s), root_ext(c.e), c.el, false, 0, f);
+    let pad = if c.el { hpad(c.s) } else { 0 };
+    let m1 = m1_of(&l, c.el, c.lo);
+    let rpad = if c.el { c.s.padding_right as u64 + c.s.border_right as u64 } else { 0 };
+    let mn0 = cut40(sa(m1, rpad));
+    let mn = if mn0 < pad { pad } else { mn0 };
+    let mx0 = cell_mx(fonts, items, c, tx, cw64, pad);
+    if c.el && c.s.width.kind == 1 {
+        let wv = cut40(sa(used_w(c.s, cw64), pad));
+        let mn2 = if mn < wv { wv } else { mn };
+        (mn2, if wv < mn2 { mn2 } else { wv })
+    } else {
+        (mn, if mx0 < mn { mn } else { mx0 })
+    }
+}
+
+fn t_mm<F: Fonts>(fonts: &F, items: &[Item], cells: &[TCell], ts: Style, tx: TS, cw64: u64, vh: u32, f: u32, mms: &mut Vec<(u64, u64)>)
+    requires { cw64 ≤ specs.top_px }
+    ensures { mms.new ≡ mms.old ++ specs.t_mms (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now ts tx cw64 vh cells.now }
+{
+    for c in cells {
+        mms.push(cell_mm(fonts, items, *c, ts, tx, cw64, vh, f));
+    }
+}
+
+fn mm_get(mms: &[(u64, u64)], k: usize, hi: bool) -> u64
+    ensures { result ≡ specs.mm_get mms.now k hi }
+{
+    if k < mms.len() { if hi { mms[k].1 } else { mms[k].0 } } else { 0 }
+}
+
+fn setmax(v: &mut Vec<u64>, k: usize, x: u64)
+    ensures { v.new ≡ specs.setmax v.old k x }
+{
+    if k < v.len() && v[k] < x {
+        v[k] = x;
+    }
+}
+
+/// Column least (`hi` false) or preferred widths from single-column cells.
+fn t_single(cells: &[TCell], mms: &[(u64, u64)], hi: bool, cv: &mut Vec<u64>)
+    ensures { cv.new ≡ specs.t_single cells.now mms.now hi cv.old }
+{
+    let mut k: usize = 0;
+    while k < cells.len() {
+        single1(cells, mms, hi, cv, k);
+        k += 1;
+    }
+}
+
+fn single1(cells: &[TCell], mms: &[(u64, u64)], hi: bool, cv: &mut Vec<u64>, k: usize)
+    ensures { cv.new ≡ specs.single1 cells.now mms.now hi cv.old k }
+{
+    if k < cells.len() && cells[k].span == 1 {
+        setmax(cv, cells[k].col, mm_get(mms, k, hi));
+    }
+}
+
+/// Adds `d` shared equally over columns `a..b` (the remainder to the last).
+fn spread1(v: &mut Vec<u64>, a: usize, b: usize, d: u64, j: usize)
+    ensures { v.new ≡ specs.spread1 a b d v.old j }
+{
+    if j < v.len() && a < b {
+        let n = (b - a) as u64;
+        let x = cut40(sa(sa(v[j], d / n), if j + 1 == b { d % n } else { 0 }));
+        v[j] = x;
+    }
+}
+
+fn spread(v: &mut Vec<u64>, a: usize, b: usize, d: u64)
+    ensures { v.new ≡ specs.spread v.old a b d }
+{
+    let mut j = a;
+    while j < b {
+        spread1(v, a, b, d, j);
+        j += 1;
+    }
+}
+
+fn csum1(v: &[u64], h: u64, j: usize) -> u64
+    ensures { result ≡ specs.csum1 v.now h j }
+{
+    if j < v.len() { cut40(sa(h, v[j])) } else { h }
+}
+
+/// The sum of columns `a..b`.
+fn colsum(v: &[u64], a: usize, b: usize) -> u64
+    ensures { result ≡ specs.colsum v.now a b }
+{
+    let mut h: u64 = 0;
+    let mut j = a;
+    while j < b {
+        h = csum1(v, h, j);
+        j += 1;
+    }
+    h
+}
+
+/// The columns `a..b` a spanning cell covers.
+fn span_b(c: TCell, ncol: usize) -> usize
+    ensures { result ≡ specs.span_b c ncol }
+{
+    if c.col < MAXCOLS && c.span <= MAXCOLS && c.col + c.span < ncol { c.col + c.span } else { ncol }
+}
+
+/// A spanning cell adds what its columns lack, shared equally.
+fn span1(cells: &[TCell], mms: &[(u64, u64)], hi: bool, ncol: usize, sp: u64, cv: &mut Vec<u64>, k: usize)
+    ensures { cv.new ≡ specs.span1 cells.now mms.now hi ncol sp cv.old k }
+{
+    if k < cells.len() && k < mms.len() && cells[k].span > 1 {
+        let c = cells[k];
+        let a = c.col;
+        let b = span_b(c, ncol);
+        if a < b {
+            let gaps = cut40(mul40((b - a - 1) as u64, sp));
+            let have = cut40(sa(colsum(cv, a, b), gaps));
+            let need = mm_get(mms, k, hi);
+            if need > have {
+                spread(cv, a, b, need - have);
+            }
+        }
+    }
+}
+
+fn t_span(cells: &[TCell], mms: &[(u64, u64)], hi: bool, ncol: usize, sp: u64, cv: &mut Vec<u64>)
+    ensures { cv.new ≡ specs.t_span cells.now mms.now hi ncol sp cv.old }
+{
+    let mut k: usize = 0;
+    while k < cells.len() {
+        span1(cells, mms, hi, ncol, sp, cv, k);
+        k += 1;
+    }
+}
+
+fn fix1(cmin: &[u64], cmax: &mut Vec<u64>, j: usize)
+    ensures { cmax.new ≡ specs.fix1 cmin.now cmax.old j }
+{
+    if j < cmin.len() && j < cmax.len() && cmax[j] < cmin[j] {
+        let v = cmin[j];
+        cmax[j] = v;
+    }
+}
+
+/// Every preferred width at least its least width.
+fn t_fix(cmin: &[u64], cmax: &mut Vec<u64>, ncol: usize)
+    ensures { cmax.new ≡ specs.t_fix cmin.now cmax.old ncol }
+{
+    let mut j: usize = 0;
+    while j < ncol {
+        fix1(cmin, cmax, j);
+        j += 1;
+    }
+}
+
+/// Column left edges, from the table's content left edge.
+fn t_colx(colw: &[u64], ncol: usize, sp: u64) -> Vec<u64>
+    ensures { result ≡ specs.t_colx colw.now ncol sp }
+{
+    let mut colx: Vec<u64> = Vec::new();
+    let mut x: u64 = sp;
+    let mut j: usize = 0;
+    while j < ncol {
+        colx.push(x);
+        x = cut40(sa(sa(x, get64(colw, j)), sp));
+        j += 1;
+    }
+    colx
+}
+
+/// The table's content width: its `width` (at least the least sum), else the preferred sum cut
+/// to the room available (at least the least sum).
+fn t_wc(ts: Style, cw64: u64, minsum: u64, maxsum: u64) -> u64
+    requires { cw64 ≤ specs.top_px }
+    ensures { result ≡ specs.t_wc ts cw64 minsum maxsum }
+{
+    let used = cut40(sa(sa(mlv(ts, cw64), mrv(ts, cw64)), hpad(ts)));
+    let avail = if cw64 > used { cw64 - used } else { 0 };
+    if !is_auto(ts.width) {
+        let u = used_w(ts, cw64);
+        if u < minsum { minsum } else { u }
+    } else {
+        let m = if maxsum < avail { maxsum } else { avail };
+        if m < minsum { minsum } else { m }
+    }
+}
+
+// ---- tables: laying out
+
 /// A block frag `x, y, w, h` of item `src` at `depth` with the box paint of `s` (none for an
 /// anonymous box), box slot `slot`.
-fn bframe(src: usize, depth: u64, x: u32, y: u32, w: u32, h: u32, s: &Style, e: &Ext, el: bool, slot: usize) -> Frag {
+fn bframe(src: usize, depth: u64, x: u32, y: u32, w: u32, h: u32, s: &Style, e: &Ext, el: bool, slot: usize) -> Frag
+    ensures { result ≡ specs.bframe src depth x y w h s.now e.now el slot }
+{
     let vis = el && !e.hidden;
     Frag {
         kind: 0,
@@ -1144,7 +2153,7 @@ fn bframe(src: usize, depth: u64, x: u32, y: u32, w: u32, h: u32, s: &Style, e: 
         h,
         cx: add32(x, add32(s.border_left, s.padding_left)),
         cy: add32(y, add32(s.border_top, s.padding_top)),
-        cw: s32((w as u64).saturating_sub(hpad(*s))),
+        cw: s32(ss(w as u64, hpad(*s))),
         mx0: x,
         mx1: add32(x, w),
         want: w,
@@ -1176,32 +2185,67 @@ fn bframe(src: usize, depth: u64, x: u32, y: u32, w: u32, h: u32, s: &Style, e: 
     }
 }
 
-fn bpaint(f: &Frag) -> BoxPaint {
+fn bpaint(f: &Frag) -> BoxPaint
+    ensures { result ≡ specs.bpaint f.now }
+{
     BoxPaint { x: f.x, y: f.y, w: f.w, h: f.h, bg: f.bg, bt: f.bt, br: f.br, bb: f.bb, bl: f.bl, bc: f.bc, layer: f.layer, fix: f.fix }
 }
 
-/// Moves frags `a..b` of `l` (and their boxes) `d` px down.
-fn vshift(l: &mut Layout, a: usize, b: usize, d: u32) {
-    if d == 0 {
-        return;
+fn blank_paint() -> BoxPaint
+    ensures { result ≡ specs.blank_paint }
+{
+    BoxPaint { x: 0, y: 0, w: 0, h: 0, bg: 0, bt: 0, br: 0, bb: 0, bl: 0, bc: 0, layer: 0, fix: false }
+}
+
+/// Sets frag `k`'s height and its box's.
+fn set_h(l: &mut Layout, k: usize, h: u32)
+    ensures { l.new ≡ specs.set_h l.old k h }
+{
+    if k < l.frags.len() {
+        let mut g = l.frags[k];
+        g.h = h;
+        l.frags[k] = g;
+        if g.slot < l.boxes.len() {
+            let mut p = l.boxes[g.slot];
+            p.h = h;
+            l.boxes[g.slot] = p;
+        }
     }
-    for k in a..b {
-        if k < l.frags.len() {
-            let mut g = l.frags[k];
-            g.y = add32(g.y, d);
-            g.cy = add32(g.cy, d);
-            l.frags[k] = g;
-            if g.kind == 0 && g.slot < l.boxes.len() {
-                let mut p = l.boxes[g.slot];
-                p.y = add32(p.y, d);
-                l.boxes[g.slot] = p;
-            }
+}
+
+fn vsh1(l: &mut Layout, d: u32, k: usize)
+    ensures { l.new ≡ specs.vsh1 d l.old k }
+{
+    if k < l.frags.len() {
+        let mut g = l.frags[k];
+        g.y = add32(g.y, d);
+        g.cy = add32(g.cy, d);
+        l.frags[k] = g;
+        if g.kind == 0 && g.slot < l.boxes.len() {
+            let mut p = l.boxes[g.slot];
+            p.y = add32(p.y, d);
+            l.boxes[g.slot] = p;
+        }
+    }
+}
+
+/// Moves frags `a..b` of `l` (and their boxes) `d` px down.
+fn vshift(l: &mut Layout, a: usize, b: usize, d: u32)
+    ensures { l.new ≡ specs.vshift l.old a b d }
+{
+    if d != 0 {
+        let mut k = a;
+        while k < b {
+            vsh1(l, d, k);
+            k += 1;
         }
     }
 }
 
 /// A cell's root block: no margins, the width it is given.
-fn cell_root(s: Style) -> Style {
+fn cell_root(s: Style) -> Style
+    ensures { result ≡ specs.cell_root s }
+{
     let mut t = root_block(s, None);
     t.width = auto_len();
     t.min_width = auto_len();
@@ -1213,328 +2257,214 @@ fn cell_root(s: Style) -> Style {
     t
 }
 
-/// `a * b / c` in u128, cut to 2^40.
-fn muldiv(a: u64, b: u64, c: u64) -> u64 {
-    if c == 0 {
-        return 0;
-    }
-    let v = a as u128 * b as u128 / c as u128;
-    if v > 1099511627776 { 1099511627776 } else { v as u64 }
-}
-
-fn cut40(v: u64) -> u64 {
-    if v > 1099511627776 { 1099511627776 } else { v }
-}
-
-/// The column widths for a table content width `inner` (spacing taken off), from the columns'
-/// least (`cmin`) and preferred (`cmax`) widths: at least the preferred widths, the rest shared
-/// in proportion to them (equally if all are 0); else the least widths plus the room left
-/// shared in proportion to `cmax - cmin`; the rounding remainder to the last column.
-pub(crate) fn distribute(cmin: &[u64], cmax: &[u64], inner: u64) -> Vec<u64> {
-    let n = if cmin.len() < cmax.len() { cmin.len() } else { cmax.len() };
-    let mut out: Vec<u64> = Vec::new();
-    if n == 0 {
-        return out;
-    }
-    let inner = cut40(inner);
-    let mut smin: u64 = 0;
-    let mut smax: u64 = 0;
-    for c in 0..n {
-        smin = cut40(sa(smin, cut40(cmin[c])));
-        smax = cut40(sa(smax, cut40(if cmax[c] < cmin[c] { cmin[c] } else { cmax[c] })));
-    }
-    let mut sum: u64 = 0;
-    for c in 0..n {
-        let lo = cut40(cmin[c]);
-        let hi = cut40(if cmax[c] < cmin[c] { cmin[c] } else { cmax[c] });
-        let v = if inner >= smax {
-            let extra = inner - smax;
-            if smax > 0 { cut40(sa(hi, muldiv(extra, hi, smax))) } else { cut40(sa(hi, extra / n as u64)) }
-        } else if inner > smin && smax > smin {
-            cut40(sa(lo, muldiv(inner - smin, ss(hi, lo), smax - smin)))
-        } else {
-            lo
-        };
-        sum = cut40(sa(sum, v));
-        out.push(v);
-    }
-    if sum < inner && inner >= smin {
-        let k = n - 1;
-        if k < out.len() {
-            out[k] = cut40(sa(out[k], inner - sum));
+fn cap_one<F: Fonts>(fonts: &F, items: &[Item], cp: Cap, bw: u32, vh: u32, ts: Style, lo: usize, f: u32, acc: &mut LayY)
+    ensures { acc.new ≡ specs.cap_one (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now bw vh ts lo acc.old cp }
+{
+    if cp.lo < items.len() {
+        match opened(&items[cp.lo]) {
+            Some(p) => {
+                let l = drive(fonts, items, cp.lo, cp.hi, bw, vh, ts, root_block(p.0, None), root_ext(p.1), true, false, 0, f);
+                add_sub_t(&mut acc.lay, &l, 0, acc.y, 0, 0, s32(sa(lo as u64, 1)), false);
+                acc.y = add32(acc.y, l.height);
+            }
+            None => {}
         }
     }
-    out
+}
+
+fn caps_all<F: Fonts>(fonts: &F, items: &[Item], caps: &[Cap], bw: u32, vh: u32, ts: Style, lo: usize, f: u32, acc: &mut LayY)
+    ensures { acc.new ≡ specs.caps_all (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now bw vh ts lo acc.old caps.now }
+{
+    for cp in caps {
+        cap_one(fonts, items, *cp, bw, vh, ts, lo, f, acc);
+    }
+}
+
+/// One cell of row `r`: laid out at its columns' width and added; its frags noted.
+fn row_cell<F: Fonts>(fonts: &F, items: &[Item], c: TCell, r: usize, ncol: usize, colw: &[u64], colx: &[u64], sp: u64, bl: u32, ry: u32, vh: u32, ts: Style, lo: usize, f: u32, rs: &mut RowSt)
+    ensures { rs.new ≡ specs.row_cell (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now r ncol colw.now colx.now sp bl ry vh ts lo rs.old c }
+{
+    if c.row == r && c.col < ncol {
+        let b = span_b(c, ncol);
+        let wk0 = colsum(colw, c.col, b);
+        let wk = if b > c.col { cut40(sa(wk0, mul40((b - c.col - 1) as u64, sp))) } else { wk0 };
+        let cx = get64(colx, c.col);
+        let l = drive(fonts, items, c.lo, c.hi, s32(wk), vh, ts, cell_root(c.s), root_ext(c.e), c.el, false, 0, f);
+        let fa = rs.out.frags.len();
+        add_sub_t(&mut rs.out, &l, add32(bl, s32(cx)), ry, 2, 0, s32(sa(lo as u64, 1)), false);
+        let fb = rs.out.frags.len();
+        rs.done.push(Done { fa, fb, h: l.height, va: c.e.valign, el: c.el, lo: c.lo });
+        if rs.rh < l.height {
+            rs.rh = l.height;
+        }
+    }
+}
+
+fn row_cells<F: Fonts>(fonts: &F, items: &[Item], cells: &[TCell], r: usize, ncol: usize, colw: &[u64], colx: &[u64], sp: u64, bl: u32, ry: u32, vh: u32, ts: Style, lo: usize, f: u32, rs: &mut RowSt)
+    ensures { rs.new ≡ specs.row_cells (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now r ncol colw.now colx.now sp bl ry vh ts lo rs.old cells.now }
+{
+    for c in cells {
+        row_cell(fonts, items, *c, r, ncol, colw, colx, sp, bl, ry, vh, ts, lo, f, rs);
+    }
+}
+
+/// The root frag of a cell element among frags `fa..fb` (`fb` if none).
+fn cell_q(l: &Layout, d: Done) -> usize
+    ensures { result ≡ specs.cell_q l.now d }
+{
+    let mut q = d.fb;
+    if d.el {
+        let mut k = d.fa;
+        while k < d.fb {
+            if k < l.frags.len() && q == d.fb {
+                let f = l.frags[k];
+                if f.kind == 0 && f.src == d.lo {
+                    q = k;
+                }
+            }
+            k += 1;
+        }
+    }
+    q
+}
+
+/// A cell stretched to its row's height `rh`, its content moved by its `vertical-align`.
+fn cell_fit(l: &mut Layout, d: Done, rh: u32)
+    ensures { l.new ≡ specs.cell_fit rh l.old d }
+{
+    let ch = if d.h < rh { d.h } else { rh };
+    let off = if d.va == 2 { (rh - ch) / 2 } else if d.va == 3 { rh - ch } else { 0 };
+    let q = cell_q(l, d);
+    if q < d.fb {
+        vshift(l, d.fa, q, off);
+        vshift(l, q + 1, d.fb, off);
+        set_h(l, q, rh);
+    } else {
+        vshift(l, d.fa, d.fb, off);
+    }
+}
+
+fn cells_fit(l: &mut Layout, done: &[Done], rh: u32)
+    ensures { l.new ≡ specs.cells_fit rh l.old done.now }
+{
+    for d in done {
+        cell_fit(l, *d, rh);
+    }
+}
+
+/// One row: its cells, their heights joined, the row frag.
+fn row_one<F: Fonts>(fonts: &F, items: &[Item], cells: &[TCell], ncol: usize, colw: &[u64], colx: &[u64], sp: u64, bl: u32, wc: u64, vh: u32, ts: Style, lo: usize, f: u32, acc: LayY, row: TRow, r: usize) -> LayY
+    ensures { result ≡ specs.row_one (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now cells.now ncol colw.now colx.now sp bl wc vh ts lo acc row r }
+{
+    let ry = acc.y;
+    let mut out = acc.lay;
+    let rslot = out.boxes.len();
+    out.boxes.push(blank_paint());
+    let mut rs = RowSt { out, done: Vec::new(), rh: 0 };
+    row_cells(fonts, items, cells, r, ncol, colw, colx, sp, bl, ry, vh, ts, lo, f, &mut rs);
+    let rh = if row.el && row.s.height.kind == 1 && rs.rh < row.s.height.v { row.s.height.v } else { rs.rh };
+    let mut out = rs.out;
+    cells_fit(&mut out, rs.done.as_slice(), rh);
+    let sp32 = s32(sp);
+    let rw = s32(ss(wc, sa(sp, sp)));
+    let rf = bframe(row.src, 1, add32(bl, sp32), ry, rw, rh, &row.s, &row.e, row.el, rslot);
+    if rslot < out.boxes.len() {
+        out.boxes[rslot] = bpaint(&rf);
+    }
+    out.frags.push(rf);
+    LayY { lay: out, y: add32(add32(ry, rh), sp32) }
+}
+
+fn rows_all<F: Fonts>(fonts: &F, items: &[Item], cells: &[TCell], rows: &[TRow], ncol: usize, colw: &[u64], colx: &[u64], sp: u64, bl: u32, wc: u64, vh: u32, ts: Style, lo: usize, f: u32, acc0: LayY) -> LayY
+    ensures { result ≡ specs.rows_go (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now cells.now ncol colw.now colx.now sp bl wc vh ts lo acc0 rows.now 0 }
+{
+    let mut acc = acc0;
+    let mut r: usize = 0;
+    while r < rows.len() {
+        acc = row_one(fonts, items, cells, ncol, colw, colx, sp, bl, wc, vh, ts, lo, f, acc, rows[r], r);
+        r += 1;
+    }
+    acc
 }
 
 /// Lays out the table opened at item `lo` (CSS 2.1 §17, automatic layout; README "Tables"):
 /// captions above the table box, then the box with its rows of cells. The result's origin is
 /// the table's border box (captions above it included); its width is the table box's.
-fn table<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, cw: u32, vh: u32, root: Style, fuel: u32) -> Layout {
+fn table<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, cw: u32, vh: u32, f: u32) -> Layout
+    ensures { result ≡ specs.table (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo hi cw vh }
+{
     let end = if hi < items.len() { hi } else { items.len() };
-    if lo >= end || fuel == 0 {
-        return empty();
-    }
-    let (ts, te) = match opened(&items[lo]) {
-        Some(p) => p,
-        None => return empty(),
-    };
-    let tend = close_of(items, lo, end);
-    let mut rows: Vec<TRow> = Vec::new();
-    let mut cells: Vec<TCell> = Vec::new();
-    let mut caps: Vec<(usize, usize)> = Vec::new();
-    t_scan(items, lo, tend, ts, te, &mut rows, &mut cells, &mut caps);
-    let mut ncol: usize = 0;
-    for c in cells.as_slice() {
-        let e = if c.col < MAXCOLS && c.span <= MAXCOLS { c.col + c.span } else { MAXCOLS };
-        if ncol < e {
-            ncol = e;
+    if lo < end {
+        match opened(&items[lo]) {
+            Some(p) => table_el(fonts, items, lo, end, cw, vh, p.0, p.1, f),
+            None => empty(),
         }
+    } else {
+        empty()
     }
-    if ncol > MAXCOLS {
-        ncol = MAXCOLS;
-    }
-    let sp = te.bspace as u64;
-    let cw64 = cw as u64;
+}
+
+/// The column widths of a table (`specs.t_cols`).
+fn t_cols<F: Fonts>(fonts: &F, items: &[Item], sc: &TScan, ncol: usize, sp: u64, cw64: u64, vh: u32, ts: Style, te: Ext, f: u32) -> (Vec<u64>, u64)
+    requires { cw64 ≤ specs.top_px }
+    ensures { result ≡ specs.t_cols (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now sc.now ncol sp cw64 vh ts te }
+{
     let tt = ts_of(fonts, ts, te);
-    // Each cell's least width (laid out at width 0: its widest unbreakable piece) and preferred
-    // width (`fit_w`: its lines unbroken); a px `width` is a floor for both.
-    let mut mins: Vec<u64> = Vec::new();
-    let mut maxs: Vec<u64> = Vec::new();
-    for c in cells.as_slice() {
-        let l = drive(fonts, items, c.lo, c.hi, 0, vh, ts, cell_root(c.s), root_ext(c.e), c.el, false, 0, fuel - 1);
-        let pad = if c.el { hpad(c.s) } else { 0 };
-        let mut m1: u64 = 0;
-        for f in l.frags.as_slice() {
-            let root_frag = c.el && f.kind == 0 && f.src == c.lo;
-            if f.kind != 1 && !root_frag {
-                let r = f.x as u64 + f.w as u64;
-                if m1 < r {
-                    m1 = r;
-                }
-            }
-        }
-        let rpad = if c.el { c.s.padding_right as u64 + c.s.border_right as u64 } else { 0 };
-        let mut mn = cut40(sa(m1, rpad));
-        if mn < pad {
-            mn = pad;
-        }
-        let mut mx = if c.el {
-            if c.lo < c.hi && c.hi <= items.len() {
-                cut40(sa(fit_w(fonts, ts_of(fonts, c.s, c.e), cw64, &items[c.lo + 1..c.hi]), pad))
-            } else {
-                pad
-            }
-        } else if c.lo < c.hi && c.hi <= items.len() {
-            fit_w(fonts, tt, cw64, &items[c.lo..c.hi])
-        } else {
-            0
-        };
-        if c.el && c.s.width.kind == 1 {
-            let wv = cut40(sa(used_w(c.s, cw64), pad));
-            if mn < wv {
-                mn = wv;
-            }
-            mx = wv;
-        }
-        if mx < mn {
-            mx = mn;
-        }
-        mins.push(mn);
-        maxs.push(mx);
-    }
-    // Column least and preferred widths: single-column cells first, then spanning cells add
-    // what they lack, shared equally (the remainder to their last column).
-    let mut cmin: Vec<u64> = Vec::new();
-    let mut cmax: Vec<u64> = Vec::new();
-    for _c in 0..ncol {
-        cmin.push(0);
-        cmax.push(0);
-    }
-    let mut k: usize = 0;
-    for c in cells.as_slice() {
-        if c.span == 1 && c.col < cmin.len() && c.col < cmax.len() && k < mins.len() && k < maxs.len() {
-            if cmin[c.col] < mins[k] {
-                cmin[c.col] = mins[k];
-            }
-            if cmax[c.col] < maxs[k] {
-                cmax[c.col] = maxs[k];
-            }
-        }
-        k = k.saturating_add(1);
-    }
-    let mut k2: usize = 0;
-    for c in cells.as_slice() {
-        if c.span > 1 && k2 < mins.len() && k2 < maxs.len() {
-            let a = c.col;
-            let b = if c.col < MAXCOLS && c.span <= MAXCOLS && c.col + c.span < ncol { c.col + c.span } else { ncol };
-            if a < b {
-                let mut hmin: u64 = 0;
-                let mut hmax: u64 = 0;
-                for j in a..b {
-                    if j < cmin.len() && j < cmax.len() {
-                        hmin = cut40(sa(hmin, cmin[j]));
-                        hmax = cut40(sa(hmax, cmax[j]));
-                    }
-                }
-                let gaps = cut40((b - a - 1) as u64 * sp);
-                hmin = cut40(sa(hmin, gaps));
-                hmax = cut40(sa(hmax, gaps));
-                let n = (b - a) as u64;
-                if mins[k2] > hmin {
-                    let d = mins[k2] - hmin;
-                    for j in a..b {
-                        if j < cmin.len() {
-                            cmin[j] = cut40(sa(sa(cmin[j], d / n), if j + 1 == b { d % n } else { 0 }));
-                        }
-                    }
-                }
-                if maxs[k2] > hmax {
-                    let d = maxs[k2] - hmax;
-                    for j in a..b {
-                        if j < cmax.len() {
-                            cmax[j] = cut40(sa(sa(cmax[j], d / n), if j + 1 == b { d % n } else { 0 }));
-                        }
-                    }
-                }
-            }
-        }
-        k2 = k2.saturating_add(1);
-    }
-    let mut smin: u64 = 0;
-    let mut smax: u64 = 0;
-    for j in 0..ncol {
-        if j < cmin.len() && j < cmax.len() {
-            if cmax[j] < cmin[j] {
-                cmax[j] = cmin[j];
-            }
-            smin = cut40(sa(smin, cmin[j]));
-            smax = cut40(sa(smax, cmax[j]));
-        }
-    }
-    let nsp = if ncol > 0 { cut40((ncol as u64 + 1) * sp) } else { 0 };
+    let mut mms: Vec<(u64, u64)> = Vec::new();
+    t_mm(fonts, items, sc.cells.as_slice(), ts, tt, cw64, vh, f, &mut mms);
+    let mut cmin: Vec<u64> = replicate0(ncol);
+    let mut cmax: Vec<u64> = replicate0(ncol);
+    t_single(sc.cells.as_slice(), mms.as_slice(), false, &mut cmin);
+    t_single(sc.cells.as_slice(), mms.as_slice(), true, &mut cmax);
+    t_span(sc.cells.as_slice(), mms.as_slice(), false, ncol, sp, &mut cmin);
+    t_span(sc.cells.as_slice(), mms.as_slice(), true, ncol, sp, &mut cmax);
+    t_fix(cmin.as_slice(), &mut cmax, ncol);
+    let smin = colsum(cmin.as_slice(), 0, ncol);
+    let smax = colsum(cmax.as_slice(), 0, ncol);
+    let nsp = if ncol > 0 { cut40(mul40(sa(ncol as u64, 1), sp)) } else { 0 };
     let minsum = cut40(sa(smin, nsp));
     let maxsum = cut40(sa(smax, nsp));
-    let tpad = hpad(ts);
-    let used = cut40(sa(sa(mlv(ts, cw64), mrv(ts, cw64)), tpad));
-    let avail = if cw64 > used { cw64 - used } else { 0 };
-    let wc = if !is_auto(ts.width) {
-        let u = used_w(ts, cw64);
-        if u < minsum { minsum } else { u }
-    } else {
-        let m = if maxsum < avail { maxsum } else { avail };
-        if m < minsum { minsum } else { m }
-    };
+    let wc = t_wc(ts, cw64, minsum, maxsum);
     let inner = if wc > nsp { wc - nsp } else { 0 };
-    let colw = distribute(cmin.as_slice(), cmax.as_slice(), inner);
-    // Column left edges, from the table's content left edge.
-    let mut colx: Vec<u64> = Vec::new();
-    let mut x: u64 = sp;
-    for j in 0..ncol {
-        colx.push(x);
-        let cwj = if j < colw.len() { colw[j] } else { 0 };
-        x = cut40(sa(sa(x, cwj), sp));
-    }
-    let bw = s32(sa(wc, tpad));
-    let mut out = empty();
-    let mut y: u32 = 0;
-    for cp in caps.as_slice() {
-        if cp.0 < items.len() {
-            match opened(&items[cp.0]) {
-                Some((s, e)) => {
-                    let l = drive(fonts, items, cp.0, cp.1, bw, vh, ts, root_block(s, None), root_ext(e), true, false, 0, fuel - 1);
-                    add_sub(&mut out, &l, 0, y, 0, 0, s32(sa(lo as u64, 1)), false);
-                    y = add32(y, l.height);
-                }
-                None => {}
-            }
-        }
-    }
-    let y0 = y;
-    let tslot = out.boxes.len();
-    out.boxes.push(BoxPaint { x: 0, y: 0, w: 0, h: 0, bg: 0, bt: 0, br: 0, bb: 0, bl: 0, bc: 0, layer: 0, fix: false });
+    (distribute(cmin.as_slice(), cmax.as_slice(), inner), wc)
+}
+
+fn table_el<F: Fonts>(fonts: &F, items: &[Item], lo: usize, end: usize, cw: u32, vh: u32, ts: Style, te: Ext, f: u32) -> Layout
+    ensures { result ≡ specs.table_el (F-Fonts.fm fonts.now) (specs.drive (F-Fonts.fm fonts.now) f items.now) items.now lo end cw vh ts te }
+{
+    let tend = close_of(items, lo, end);
+    let sc = t_scan(items, lo, tend, ts, te);
+    let ncol = t_ncol(sc.cells.as_slice());
+    let sp = te.bspace as u64;
+    let cols = t_cols(fonts, items, &sc, ncol, sp, cw as u64, vh, ts, te, f);
+    let colw = cols.0;
+    let wc = cols.1;
+    let colx = t_colx(colw.as_slice(), ncol, sp);
+    let bw = s32(sa(wc, hpad(ts)));
+    let mut acc = LayY { lay: empty(), y: 0 };
+    caps_all(fonts, items, sc.caps.as_slice(), bw, vh, ts, lo, f, &mut acc);
+    let y0 = acc.y;
+    let tslot = acc.lay.boxes.len();
+    acc.lay.boxes.push(blank_paint());
     let bl = add32(ts.border_left, ts.padding_left);
     let bt = add32(ts.border_top, ts.padding_top);
     let sp32 = s32(sp);
-    let mut ry: u32 = add32(add32(y0, bt), if rows.len() > 0 { sp32 } else { 0 });
-    let mut r: usize = 0;
-    for row in rows.as_slice() {
-        let rslot = out.boxes.len();
-        out.boxes.push(BoxPaint { x: 0, y: 0, w: 0, h: 0, bg: 0, bt: 0, br: 0, bb: 0, bl: 0, bc: 0, layer: 0, fix: false });
-        let mut rh: u32 = 0;
-        let mut done: Vec<(usize, usize, u32, u8, bool, usize)> = Vec::new();
-        for c in cells.as_slice() {
-            if c.row == r && c.col < ncol {
-                let b = if c.span <= MAXCOLS && c.col + c.span < ncol { c.col + c.span } else { ncol };
-                let mut wk: u64 = 0;
-                for j in c.col..b {
-                    if j < colw.len() {
-                        wk = cut40(sa(wk, colw[j]));
-                    }
-                }
-                if b > c.col {
-                    wk = cut40(sa(wk, ((b - c.col - 1) as u64).saturating_mul(sp)));
-                }
-                let cx = if c.col < colx.len() { colx[c.col] } else { 0 };
-                let l = drive(fonts, items, c.lo, c.hi, s32(wk), vh, ts, cell_root(c.s), root_ext(c.e), c.el, false, 0, fuel - 1);
-                let fa = out.frags.len();
-                add_sub(&mut out, &l, add32(bl, s32(cx)), ry, 2, 0, s32(sa(lo as u64, 1)), false);
-                let fb = out.frags.len();
-                done.push((fa, fb, l.height, c.e.valign, c.el, c.lo));
-                if rh < l.height {
-                    rh = l.height;
-                }
-            }
-        }
-        if row.el && row.s.height.kind == 1 && rh < row.s.height.v {
-            rh = row.s.height.v;
-        }
-        for d in done.as_slice() {
-            let ch = if d.2 < rh { d.2 } else { rh };
-            let off = if d.3 == 2 { (rh - ch) / 2 } else if d.3 == 3 { rh - ch } else { 0 };
-            let mut q = d.1;
-            if d.4 {
-                for k in d.0..d.1 {
-                    if k < out.frags.len() && out.frags[k].kind == 0 && out.frags[k].src == d.5 && q == d.1 {
-                        q = k;
-                    }
-                }
-            }
-            if q < d.1 {
-                vshift(&mut out, d.0, q, off);
-                vshift(&mut out, q + 1, d.1, off);
-                if q < out.frags.len() {
-                    let mut g = out.frags[q];
-                    g.h = rh;
-                    out.frags[q] = g;
-                    if g.slot < out.boxes.len() {
-                        let mut p = out.boxes[g.slot];
-                        p.h = rh;
-                        out.boxes[g.slot] = p;
-                    }
-                }
-            } else {
-                vshift(&mut out, d.0, d.1, off);
-            }
-        }
-        let rw = s32(if wc > 2 * sp { wc - 2 * sp } else { 0 });
-        let rf = bframe(row.src, 1, add32(bl, sp32), ry, rw, rh, &row.s, &row.e, row.el, rslot);
-        if rslot < out.boxes.len() {
-            out.boxes[rslot] = bpaint(&rf);
-        }
-        out.frags.push(rf);
-        ry = add32(add32(ry, rh), sp32);
-        r = r.saturating_add(1);
-    }
+    acc.y = add32(add32(y0, bt), if sc.rows.len() > 0 { sp32 } else { 0 });
+    let acc = rows_all(fonts, items, sc.cells.as_slice(), sc.rows.as_slice(), ncol, colw.as_slice(), colx.as_slice(), sp, bl, wc, vh, ts, lo, f, acc);
+    table_end(acc, y0, bt, bw, tslot, lo, ts, te)
+}
+
+/// The table's own frag below its captions, around its rows.
+fn table_end(acc: LayY, y0: u32, bt: u32, bw: u32, tslot: usize, lo: usize, ts: Style, te: Ext) -> Layout
+    ensures { result ≡ specs.table_end acc y0 bt bw tslot lo ts te }
+{
+    let ry = acc.y;
+    let mut out = acc.lay;
     let top_c = add32(y0, bt);
     let content = if ry > top_c { ry - top_c } else { 0 };
-    let mut bh = add32(add32(bt, content), add32(ts.padding_bottom, ts.border_bottom));
-    if ts.height.kind == 1 {
-        let hv = add32(ts.height.v, s32(vpad(ts)));
-        if bh < hv {
-            bh = hv;
-        }
-    }
+    let bh0 = add32(add32(bt, content), add32(ts.padding_bottom, ts.border_bottom));
+    let hv = add32(ts.height.v, s32(vpad(ts)));
+    let bh = if ts.height.kind == 1 && bh0 < hv { hv } else { bh0 };
     let tf = bframe(lo, 0, 0, y0, bw, bh, &ts, &te, true, tslot);
     if tslot < out.boxes.len() {
         out.boxes[tslot] = bpaint(&tf);
@@ -1542,4 +2472,16 @@ fn table<F: Fonts>(fonts: &F, items: &[Item], lo: usize, hi: usize, cw: u32, vh:
     out.frags.push(tf);
     out.height = add32(y0, bh);
     out
+}
+
+fn replicate0(n: usize) -> Vec<u64>
+    ensures { result ≡ specs.zeros n }
+{
+    let mut v: Vec<u64> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        v.push(0);
+        k += 1;
+    }
+    v
 }

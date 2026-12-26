@@ -1,16 +1,28 @@
--- Wave 56: which pages `layout_full` lays out with `layout_with` alone (and so with all of its
--- theorems): those in which no element is an inline-block (display 2), has a table display
--- (5 table, 6 inline-table, 7 row group, 8 row, 9 cell, 10 caption, 11 column) or is
--- positioned (`Ext.position` not 0).
+-- Wave 56 (boxpos), specified in wave 59 (boxproof): `layout_full`, which lays a page out with
+-- inline-blocks, positioned boxes and tables by composing runs of the layout machine.
+-- `plain`: the pages that use none of these (no element is an inline-block (display 2), has a
+-- table display (5 table, 6 inline-table, 7 row group, 8 row, 9 cell, 10 caption, 11 column) or
+-- is positioned (`Ext.position` not 0)); `layout_full` lays them out with `layout` alone.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use foldl
+from std.Path use ap, subst, sym, ◌∙◌
+from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, magnitude
 
-from Rattle.boxes.types use Style, Ext, Item, Open, OpenX, Close, Text, Image, Img
-from Rattle.boxes.specs.Metrics use ext0
+from Rattle.boxes.types use
+    Len, Style, Ext, TS, Item, Open, OpenX, Close, Text, Image, Img, Frag, BoxPaint, Cur, Frame, St, Layout,
+    IBox, FBox, Piece, Sub, Abs, Rel, Anc, Rect, Nest, DS, TCell, TRow, TScan, Cap, Done, LayY, RowSt
+from Rattle.boxes.specs.Metrics use sat, top_px, FM, ext0
+from Rattle.boxes.specs.Width use is_auto, px_of, hpad, vpad, mlv, mrv, mtv, mbv, used_w
+from Rattle.boxes.specs.Float use fbot, any_meet
+from Rattle.boxes.specs.Inline use bound, ts_of, add_piece, gap_of, l_top, image_piece
+from Rattle.boxes.specs.Flow use step, init, close_n, layout, fl_u, fit_w, nauto, ws_only, blank_paint, f_top, bfc_l, bfc_r
 
 abbrev pub new_st : Style → Ext → Bool
 new_st s e = (eqb s.display 2 || leb 5 s.display) || not (eqb e.position 0)
@@ -26,3 +38,1287 @@ new_it (Img s w h i) = false
 abbrev pub plain : List Item → Bool
 plain [] = true
 plain (it ∷ rest) = not (new_it it) && plain rest
+
+-- ---- A loop over k, k + 1, ..., k + n - 1 (what a `while k < b` loop computes).
+
+abbrev pub rfold : {S : Type 0} → (S → ℕ → S) → S → ℕ → ℕ → S
+rfold f s k zero = s
+rfold f s k (suc n) = rfold f (f s k) (k + 1) n
+
+pub rfold-step : {S : Type 0} (f : S → ℕ → S) (s : S) (k b : ℕ) → k < b → rfold f s k (b - k) ≡ rfold f (f s k) (k + 1) (b - (k + 1))
+rfold-step f s k b lt =
+    let e : b - k ≡ suc (b - (k + 1)) = omega in
+    ap (λ n. rfold f s k n) e
+
+pub rfold-end : {S : Type 0} (f : S → ℕ → S) (s : S) (k b : ℕ) → b ≤ k → rfold f s k (b - k) ≡ s
+rfold-end f s k b le =
+    let e : b - k ≡ zero = omega in
+    ap (λ n. rfold f s k n) e
+
+-- ---- Arithmetic
+
+abbrev pub m64 : ℕ
+m64 = 18446744073709551615
+
+abbrev pub bias : ℕ
+bias = 4611686018427387904
+
+abbrev pub ph_id : ℕ
+ph_id = 4026531840
+
+abbrev pub noanc : ℕ
+noanc = 18446744073709551615
+
+abbrev pub s32 : ℕ → ℕ
+s32 v = cond (ltb 4294967295 v) 4294967295 v
+
+abbrev pub sa : ℕ → ℕ → ℕ
+sa a b = cond (ltb (m64 - b) a) m64 (a + b)
+
+abbrev pub bpos : ℕ → ℕ
+bpos v = sa bias v
+
+abbrev pub bneg : ℕ → ℕ
+bneg v = bias - v
+
+abbrev pub badd : ℕ → ℕ → ℕ
+badd x y = sa x y - bias
+
+abbrev pub bsub : ℕ → ℕ → ℕ
+bsub x y = sa x bias - y
+
+abbrev pub addb : ℕ → ℕ → ℕ
+addb a d = s32 (sa a d - bias)
+
+abbrev pub lyadd : ℕ → ℕ → ℕ
+lyadd a b = cond (ltb 255 (a + b)) 255 (a + b)
+
+abbrev pub zlayer : ℤ → ℕ
+zlayer z = cond (ltb_ℤ (pos 127) z) 255 (cond (ltb_ℤ z (neg_ℤ (pos 127))) 1 (magnitude (pos 128 +ℤ z)))
+
+abbrev pub off_of : Len → ℕ → ℕ → ℕ → Option ℕ
+off_of l neg bit base =
+    cond (is_auto l) None (cond (not (eqb (bit_and neg bit) 0)) (Some (bneg (px_of l base))) (Some (bpos (px_of l base))))
+
+abbrev pub or0 : Option ℕ → ℕ
+or0 (Some v) = v
+or0 None = bias
+
+abbrev pub len_px : ℕ → Len
+len_px v = record { kind = 1; v = s32 v }
+
+abbrev pub auto_len : Len
+auto_len = record { kind = 0; v = 0 }
+
+abbrev pub px0 : Len
+px0 = record { kind = 1; v = 0 }
+
+abbrev pub empty_lay : Layout
+empty_lay = record { frags = []; boxes = []; text = []; height = 0; ibs = []; floats = [] }
+
+abbrev pub muldiv : ℕ → ℕ → ℕ → ℕ
+muldiv a b c = cond (eqb c 0) 0 (cond (ltb 1099511627776 (a * b / c)) 1099511627776 (a * b / c))
+
+abbrev pub cut40 : ℕ → ℕ
+cut40 v = cond (ltb 1099511627776 v) 1099511627776 v
+
+abbrev pub add_ws : ℕ → ℕ → ℕ
+add_ws ws n = cond (ltb (m64 - n) ws) m64 (ws + n)
+
+abbrev pub opt_or : Option ℕ → ℕ → ℕ
+opt_or (Some v) h = v
+opt_or None h = h
+
+-- ---- Scans of the items
+
+abbrev pub copen : Item → Bool
+copen (Open s) = true
+copen (OpenX s e) = true
+copen Close = false
+copen (Text t) = false
+copen (Image w h i) = false
+copen (Img s w h i) = false
+
+abbrev pub cclose : Item → Bool
+cclose (Open s) = false
+cclose (OpenX s e) = false
+cclose Close = true
+cclose (Text t) = false
+cclose (Image w h i) = false
+cclose (Img s w h i) = false
+
+-- `end` cut to the items.
+abbrev pub ce : List Item → ℕ → ℕ
+ce items e = cond (ltb e (length items)) e (length items)
+
+-- The rest of a run after item i (the run ends at `end`).
+abbrev pub rest_of : List Item → ℕ → ℕ → List Item
+rest_of items i e = drop (i + 1) (take e items)
+
+-- The index of the `Close` that ends the element whose items start before `rest` (k: rest's
+-- first index; d: how many elements are open in it), else n.
+abbrev pub cl_go : ℕ → ℕ → List Item → ℕ → ℕ
+cl_go n d [] k = n
+cl_go n d (it ∷ rest) k =
+    cond (copen it) (cl_go n (cond (ltb d k) (d + 1) d) rest (k + 1))
+        (cond (cclose it) (cond (eqb d 0) k (cl_go n (d - 1) rest (k + 1))) (cl_go n d rest (k + 1)))
+
+abbrev pub close_of : List Item → ℕ → ℕ → ℕ
+close_of items i e =
+    cond (leb (ce items e) i) (ce items e)
+        (cl_go (length (take (ce items e) items)) 0 (drop (i + 1) (take (ce items e) items)) (i + 1))
+
+abbrev pub opened : Item → Option (Style × Ext)
+opened (Open s) = Some (s, ext0)
+opened (OpenX s e) = Some (s, e)
+opened Close = None
+opened (Text t) = None
+opened (Image w h i) = None
+opened (Img s w h i) = None
+
+abbrev pub kind_of : Style → Ext → ℕ
+kind_of s e =
+    cond (eqb s.display 3) 0 (cond (eqb e.position 2) 2 (cond (eqb e.position 3) 3 (cond (eqb s.display 5) 4
+    (cond (eqb s.display 6) 5 (cond (eqb s.display 11) 6 (cond (leb 7 s.display && leb s.display 10) 7
+    (cond (eqb s.display 2 && eqb e.float 0) 1 0)))))))
+
+abbrev pub ws_item : Item → Bool
+ws_item (Open s) = false
+ws_item (OpenX s e) = false
+ws_item Close = false
+ws_item (Text t) = ws_only t
+ws_item (Image w h i) = false
+ws_item (Img s w h i) = false
+
+-- ---- Reading a layout
+
+abbrev pub lb_step : Option ℕ → Frag → Option ℕ
+lb_step b f = cond (eqb f.kind 1 && eqb f.layer 0) (Some (s32 (f.y + f.base))) b
+
+abbrev pub last_base : Layout → ℕ → ℕ
+last_base l h = opt_or (foldl lb_step None l.frags) h
+
+abbrev pub ro_step : ℕ → Frag → ℕ
+ro_step m f = cond (not (eqb f.kind 1)) (cond (ltb m (s32 (f.x + f.w))) (s32 (f.x + f.w)) m) m
+
+abbrev pub right_of : Layout → ℕ
+right_of l = foldl ro_step 0 l.frags
+
+-- ---- Moving a nested layout into another
+
+abbrev pub mv : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Frag → Frag
+mv dx dy dd ly slot0 ib0 off0 bfc0 fix f = record f {
+    x = s32 (f.x + dx); cx = s32 (f.cx + dx); mx0 = s32 (f.mx0 + dx); mx1 = s32 (f.mx1 + dx);
+    y = s32 (f.y + dy); cy = s32 (f.cy + dy);
+    depth = cond (ltb f.depth 4294967296 && ltb dd 4294967296) (f.depth + dd) 4294967296;
+    layer = lyadd ly f.layer;
+    slot = cond (eqb f.kind 0) (cond (ltb f.slot 4294967296 && ltb slot0 4294967296) (f.slot + slot0) 4294967296) f.slot;
+    ib = cond (not (eqb f.ib 0)) (s32 (f.ib + ib0)) f.ib;
+    off = cond (eqb f.kind 2) (cond (ltb (m64 - off0) f.off) m64 (f.off + off0)) f.off;
+    bfc = cond (eqb f.bfc 0) bfc0 f.bfc;
+    fix = f.fix || fix }
+
+abbrev pub mvb : ℕ → ℕ → ℕ → Bool → BoxPaint → BoxPaint
+mvb dx dy ly fix b = record b { x = s32 (b.x + dx); y = s32 (b.y + dy); layer = lyadd ly b.layer; fix = b.fix || fix }
+
+abbrev pub mvi : ℕ → IBox → IBox
+mvi ib0 ib = record ib { parent = cond (not (eqb ib.parent 0)) (s32 (ib.parent + ib0)) ib.parent }
+
+abbrev pub mvfl : ℕ → ℕ → ℕ → FBox → FBox
+mvfl dx dy bfc0 g = record g {
+    x = s32 (g.x + dx); y = s32 (g.y + dy); cx = s32 (g.cx + dx); top0 = s32 (g.top0 + dy);
+    bfc = cond (eqb g.bfc 0) bfc0 g.bfc }
+
+abbrev pub mvbs : ℕ → ℕ → ℕ → Bool → List BoxPaint → List BoxPaint
+mvbs dx dy ly fix [] = []
+mvbs dx dy ly fix (b ∷ bs) = mvb dx dy ly fix b ∷ mvbs dx dy ly fix bs
+
+abbrev pub mvis : ℕ → List IBox → List IBox
+mvis ib0 [] = []
+mvis ib0 (b ∷ bs) = mvi ib0 b ∷ mvis ib0 bs
+
+abbrev pub mvfls : ℕ → ℕ → ℕ → List FBox → List FBox
+mvfls dx dy bfc0 [] = []
+mvfls dx dy bfc0 (g ∷ gs) = mvfl dx dy bfc0 g ∷ mvfls dx dy bfc0 gs
+
+abbrev pub mvfrs : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → List Frag → List Frag
+mvfrs dx dy dd ly slot0 ib0 off0 bfc0 fix [] = []
+mvfrs dx dy dd ly slot0 ib0 off0 bfc0 fix (f ∷ fs) =
+    mv dx dy dd ly slot0 ib0 off0 bfc0 fix f ∷ mvfrs dx dy dd ly slot0 ib0 off0 bfc0 fix fs
+
+-- `sub` added to `out`, moved by (dx, dy), dd deeper, in layer ly and up; its words' text found
+-- from `off0` of `out`'s text.
+abbrev pub add_sub : Layout → Layout → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → ℕ → Layout
+add_sub out sub dx dy dd ly bfc0 fix off0 = record out {
+    boxes = out.boxes ++ mvbs dx dy ly fix sub.boxes;
+    ibs = out.ibs ++ mvis (s32 (length out.ibs)) sub.ibs;
+    floats = out.floats ++ mvfls dx dy bfc0 sub.floats;
+    frags = out.frags ++ mvfrs dx dy dd ly (length out.boxes) (s32 (length out.ibs)) off0 bfc0 fix sub.frags }
+
+-- ... with `sub`'s text appended to `out`'s.
+abbrev pub add_sub_t : Layout → Layout → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Layout
+add_sub_t out sub dx dy dd ly bfc0 fix =
+    add_sub (record out { text = out.text ++ sub.text }) sub dx dy dd ly bfc0 fix (length out.text)
+
+-- Which waiting layout token frag f is (counting from k), else k plus how many are left.
+abbrev pub sub_go : Frag → List Sub → ℕ → ℕ
+sub_go f [] k = k
+sub_go f (s ∷ r) k = cond (eqb f.kind 2 && eqb f.img s.id) k (sub_go f r (k + 1))
+
+abbrev pub sp_add : Layout → Frag → Sub → Layout
+sp_add out f sb =
+    add_sub out sb.lay (s32 (f.x + sb.dx)) (s32 (f.y + sb.dy)) (cond (ltb f.depth 4294967296) (f.depth + 1) 4294967296)
+        f.layer (s32 (sa sb.src 1)) f.fix f.off
+
+abbrev pub push_frag : Layout → Frag → Layout
+push_frag out f = record out { frags = out.frags ++ [ f ] }
+
+abbrev pub sp1_with : Layout → Frag → Option Sub → Layout
+sp1_with out f (Some sb) =
+    cond (eqb f.len (length sb.lay.text)) (cond sb.block (sp_add out f sb) (push_frag (sp_add out f sb) (record f { kind = 7 }))) (push_frag out f)
+sp1_with out f None = cond (eqb f.kind 3 && leb ph_id f.img) (push_frag out (record f { kind = 7 })) (push_frag out f)
+
+abbrev pub sp1 : List Sub → Layout → Frag → Layout
+sp1 subs out f = sp1_with out f (get_elem? subs (sub_go f subs 0))
+
+-- The layout `base` with each waiting layout moved into its token.
+abbrev pub splice : Layout → List Sub → Layout
+splice base subs = foldl (sp1 subs) (record base { frags = [] }) base.frags
+
+-- ---- Relative positioning
+
+abbrev pub shf : ℕ → ℕ → ℕ → Frag → Frag
+shf dx dy zl f = record f {
+    x = addb f.x dx; cx = addb f.cx dx; mx0 = addb f.mx0 dx; mx1 = addb f.mx1 dx; y = addb f.y dy; cy = addb f.cy dy;
+    layer = cond (ltb f.layer 128) (lyadd zl f.layer) (lyadd f.layer 1) }
+
+abbrev pub shb : ℕ → ℕ → ℕ → BoxPaint → BoxPaint
+shb dx dy ly b = record b { x = addb b.x dx; y = addb b.y dy; layer = ly }
+
+abbrev pub sfb : ℕ → ℕ → Frag → Layout → Option BoxPaint → Layout
+sfb dx dy g l None = l
+sfb dx dy g l (Some b) = record l { boxes = set l.boxes g.slot (shb dx dy g.layer b) }
+
+abbrev pub sf_box : ℕ → ℕ → Frag → Layout → Layout
+sf_box dx dy g l = cond (eqb g.kind 0 && ltb g.slot (length l.boxes)) (sfb dx dy g l (get_elem? l.boxes g.slot)) l
+
+abbrev pub sf_with : ℕ → ℕ → ℕ → Layout → ℕ → Option Frag → Layout
+sf_with dx dy zl l k None = l
+sf_with dx dy zl l k (Some f) = sf_box dx dy (shf dx dy zl f) (record l { frags = set l.frags k (shf dx dy zl f) })
+
+abbrev pub shift_frag : ℕ → ℕ → ℕ → Layout → ℕ → Layout
+shift_frag dx dy zl l k = cond (ltb k (length l.frags)) (sf_with dx dy zl l k (get_elem? l.frags k)) l
+
+abbrev pub fdepth : Option Frag → ℕ
+fdepth (Some f) = f.depth
+fdepth None = 0
+
+-- The first of the frags before q that are deeper than d and run up to q.
+abbrev pub tlo : List Frag → ℕ → ℕ → ℕ
+tlo fs d zero = 0
+tlo fs d (suc q) = cond (ltb d (fdepth (get_elem? fs q))) (tlo fs d q) (suc q)
+
+abbrev pub st_with : ℕ → ℕ → ℕ → Layout → ℕ → Option Frag → Layout
+st_with dx dy zl l q None = l
+st_with dx dy zl l q (Some f) = rfold (shift_frag dx dy zl) l (tlo l.frags f.depth q) (q + 1 - tlo l.frags f.depth q)
+
+abbrev pub shift_tree : ℕ → ℕ → ℕ → Layout → ℕ → Layout
+shift_tree dx dy zl l q = cond (ltb q (length l.frags)) (st_with dx dy zl l q (get_elem? l.frags q)) l
+
+abbrev pub bf_go : ℕ → List Frag → ℕ → Option ℕ
+bf_go src [] k = None
+bf_go src (f ∷ r) k = cond (eqb f.src src && (eqb f.kind 0 || eqb f.kind 7)) (Some k) (bf_go src r (k + 1))
+
+abbrev pub shp_with : ℕ → ℕ → ℕ → ℕ → ℕ → Layout → ℕ → Option Frag → Layout
+shp_with lo hi dx dy zl l k None = l
+shp_with lo hi dx dy zl l k (Some f) =
+    cond ((leb lo f.src && leb f.src hi) && not (eqb f.kind 1)) (shift_frag dx dy zl l k) l
+
+abbrev pub shp : ℕ → ℕ → ℕ → ℕ → ℕ → Layout → ℕ → Layout
+shp lo hi dx dy zl l k = cond (ltb k (length l.frags)) (shp_with lo hi dx dy zl l k (get_elem? l.frags k)) l
+
+abbrev pub shift_pieces : ℕ → ℕ → ℕ → ℕ → ℕ → Layout → Layout
+shift_pieces lo hi dx dy zl l = rfold (shp lo hi dx dy zl) l 0 (length l.frags)
+
+abbrev pub rel_d : Option ℕ → Option ℕ → ℕ
+rel_d (Some v) b = v
+rel_d None (Some v) = bsub bias v
+rel_d None None = bias
+
+abbrev pub pr_at : Layout → Rel → ℕ → ℕ → ℕ → Option ℕ → Layout
+pr_at l r dx dy zl (Some q) = shift_tree dx dy zl l q
+pr_at l r dx dy zl None = shift_pieces r.lo r.hi dx dy zl l
+
+abbrev pub place_rel : Layout → Rel → Ext → Layout
+place_rel l r e =
+    pr_at l r (rel_d (off_of e.off_left e.off_neg 8 r.cw) (off_of e.off_right e.off_neg 2 r.cw))
+        (rel_d (off_of e.off_top e.off_neg 1 0) (off_of e.off_bottom e.off_neg 4 0)) (zlayer e.z_index) (bf_go r.lo l.frags 0)
+
+abbrev pub ro_op : Layout → Rel → Option (Style × Ext) → Layout
+ro_op l r None = l
+ro_op l r (Some p) = place_rel l r p.1
+
+abbrev pub ro_with : Layout → Rel → Option Item → Layout
+ro_with l r None = l
+ro_with l r (Some it) = ro_op l r (opened it)
+
+abbrev pub rel_one : List Item → Layout → Rel → Layout
+rel_one items l r = cond (ltb r.lo (length items)) (ro_with l r (get_elem? items r.lo)) l
+
+abbrev pub place_rels : List Item → Layout → List Rel → Layout
+place_rels items l rels = foldl (rel_one items) l rels
+
+-- ---- Absolute positioning: containing blocks and static positions
+
+abbrev pub pad_box : Frag → Rect
+pad_box f = record { x = s32 (f.x + f.bl); y = s32 (f.y + f.bt); w = s32 (f.w - (f.bl + f.br)); h = s32 (f.h - (f.bt + f.bb)) }
+
+abbrev pub cb_box : ℕ → List Frag → Option Rect
+cb_box anc [] = None
+cb_box anc (f ∷ r) = cond (eqb f.src anc && eqb f.kind 0) (Some (pad_box f)) (cb_box anc r)
+
+abbrev pub cbp_in : ℕ → ℕ → Frag → Bool
+cbp_in anc ahi f = (((leb anc f.src && leb f.src ahi) && leb 2 f.kind) && not (eqb f.kind 7)) || (eqb f.src anc && eqb f.kind 7)
+
+abbrev pub cbp_step : ℕ → ℕ → ℕ × ℕ × ℕ × ℕ × Bool → Frag → ℕ × ℕ × ℕ × ℕ × Bool
+cbp_step anc ahi a f =
+    cond (cbp_in anc ahi f)
+        (cond (ltb f.x a.0) f.x a.0, cond (ltb f.y a.1) f.y a.1, cond (ltb a.2 (s32 (f.x + f.w))) (s32 (f.x + f.w)) a.2,
+         cond (ltb a.3 (s32 (f.y + f.h))) (s32 (f.y + f.h)) a.3, true)
+        a
+
+abbrev pub cbp0 : ℕ × ℕ × ℕ × ℕ × Bool
+cbp0 = (4294967295, 4294967295, 0, 0, false)
+
+abbrev pub cbp_fin : ℕ × ℕ × ℕ × ℕ × Bool → Option Rect
+cbp_fin a = cond a.4 (Some (record { x = a.0; y = a.1; w = a.2 - a.0; h = a.3 - a.1 })) None
+
+abbrev pub cb_pieces : ℕ → ℕ → List Frag → Option Rect
+cb_pieces anc ahi fs = cbp_fin (foldl (cbp_step anc ahi) cbp0 fs)
+
+abbrev pub cbo : Option Rect → Layout → ℕ → ℕ → Option Rect
+cbo (Some r) l anc ahi = Some r
+cbo None l anc ahi = cb_pieces anc ahi l.frags
+
+abbrev pub cb_of : Layout → ℕ → ℕ → Option Rect
+cb_of l anc ahi = cbo (cb_box anc l.frags) l anc ahi
+
+abbrev pub so_after : Bool → ℕ → ℕ → ℕ → List Frag → ℕ × ℕ
+so_after blk px py pd [] = (px, py)
+so_after blk px py pd (f ∷ r) =
+    cond (eqb f.kind 1 && ltb f.depth pd) (cond blk (f.x, s32 (f.y + f.h)) (px, f.y)) (so_after blk px py pd r)
+
+abbrev pub so_go : ℕ → ℕ → Bool → List Frag → Option (ℕ × ℕ)
+so_go ph src blk [] = None
+so_go ph src blk (f ∷ r) =
+    cond (((eqb f.kind 3 || eqb f.kind 7) && eqb f.img ph) && eqb f.src src) (Some (so_after blk f.x f.y f.depth r)) (so_go ph src blk r)
+
+abbrev pub static_of : Layout → ℕ → ℕ → Bool → Option (ℕ × ℕ)
+static_of l ph src blk = so_go ph src blk l.frags
+
+abbrev pub rb_w : Style → Option ℕ → Style
+rb_w t None = t
+rb_w t (Some v) = record t { width = len_px v; border_box = false; min_width = auto_len; max_width = auto_len }
+
+abbrev pub root_block : Style → Option ℕ → Style
+root_block s u = record (rb_w (record s { display = 1 }) u) { margin_left = nauto s.margin_left; margin_right = nauto s.margin_right }
+
+abbrev pub root_ext : Ext → Ext
+root_ext e = record e { float = 0; clear = 0; position = 0; line_break = false }
+
+abbrev pub lp_go : ℕ → List Anc → ℕ
+lp_go a [] = a
+lp_go a (p ∷ r) = lp_go (cond p.p p.i a) r
+
+-- ---- The end of a run: open elements closed, the last line emitted, the height.
+
+abbrev pub fin_of : St → Layout
+fin_of s = record {
+    frags = s.out; boxes = s.boxes; text = s.text;
+    height = max (sat (s.cur.y + s.cur.pm)) (sat (fbot 0 s.flog));
+    ibs = s.ibs; floats = s.flog }
+
+abbrev pub finish : St → Layout
+finish st = fin_of (bound (close_n (length st.kinds) st))
+
+-- ---- Pieces of the driver that do not lay out nested runs
+
+abbrev pub wrap_style : Style → ℕ → Style
+wrap_style s ws = record s {
+    display = 0; padding_top = 0; padding_right = 0; padding_bottom = 0; padding_left = 0;
+    border_top = 0; border_right = 0; border_bottom = 0; border_left = 0; background = 0; border_color = 0;
+    white_space = ws }
+
+abbrev pub wrap_ext : Ext → ℕ → Ext
+wrap_ext e base = record (root_ext e) {
+    overflow = 0; valign = cond (not (leb 1 e.valign && leb e.valign 5)) 6 e.valign; vbase = base }
+
+abbrev pub atom_piece : ℕ → St → ℕ → ℕ → ℕ → ℕ → Piece
+atom_piece i st w h id n = record (image_piece i st w h id) { kind = 2; off = st.ws; len = n }
+
+abbrev pub at_text : St → List ℕ → St
+at_text st t = record st { text = st.text ++ t; ws = length (st.text ++ t) }
+
+abbrev pub atom_run : ℕ → St → ℕ → ℕ → ℕ → List ℕ → St
+atom_run i st w h id t =
+    at_text (record (add_piece st (atom_piece i st w h id (length t)) (gap_of st.tx st.sp (eqb (length st.line) 0))) { sp = 0 }) t
+
+abbrev pub tph_style : Style → ℕ → ℕ → Style
+tph_style s tw th = record s {
+    display = 1; width = len_px tw; height = len_px th; min_width = auto_len; max_width = auto_len;
+    min_height = auto_len; max_height = auto_len; border_box = false;
+    padding_top = 0; padding_right = 0; padding_bottom = 0; padding_left = 0;
+    border_top = 0; border_right = 0; border_bottom = 0; border_left = 0; background = 0; border_color = 0;
+    list_style = 0 }
+
+abbrev pub tph_ext : Ext → Ext
+tph_ext e = record e { overflow = 0; position = 0 }
+
+abbrev pub tp_with : St → ℕ → Option Frame → ℕ × ℕ × ℕ × ℕ
+tp_with st th None = (0, 0, 0, 0)
+tp_with st th (Some f) =
+    (f.x, cond ((eqb f.fl 0 && eqb th 0) && eqb f.saved.cl 0) f.saved.y f.y, f.saved.depth,
+     cond (ltb 0 f.fl) st.cur.layer f.saved.layer)
+
+abbrev pub tok_place : St → ℕ → ℕ × ℕ × ℕ × ℕ
+tok_place st th = cond (ltb 0 (length st.frames)) (tp_with st th (get_elem? st.frames (length st.frames - 1))) (0, 0, 0, 0)
+
+abbrev pub tf_of : St → ℕ → ℕ → ℕ → ℕ × ℕ × ℕ × ℕ → Frag
+tf_of st i id n tp = record {
+    kind = 2; depth = tp.2; src = i; x = tp.0; y = tp.1; w = 0; h = 0; cx = tp.0; cy = tp.1; cw = 0;
+    mx0 = tp.0; mx1 = tp.0; want = 0; brk = false; key = 0; px = 0; base = 0; color = 0; img = id;
+    off = st.ws; len = n; num = 0; deco = 0; ls = 0; ib = 0; bg = 0; bc = 0; bt = 0; br = 0; bb = 0; bl = 0;
+    ov = 0; slot = 0; fl = 0; layer = tp.3; bfc = 0; nf = 0; fix = false }
+
+abbrev pub token_frag : St → ℕ → ℕ → ℕ → ℕ → Frag
+token_frag st i id n th = tf_of st i id n (tok_place st th)
+
+abbrev pub pt_with : St → Option Frame → St
+pt_with st None = st
+pt_with st (Some fr) = record st { frames = set st.frames (length st.frames - 1) (record fr { start = add_ws fr.start 1 }) }
+
+abbrev pub pt_fr : St → St
+pt_fr st = cond (ltb 0 (length st.frames)) (pt_with st (get_elem? st.frames (length st.frames - 1))) st
+
+abbrev pub pt_push : ℕ → ℕ → St → List ℕ → ℕ → St
+pt_push i id st t th =
+    pt_fr (record st { out = st.out ++ [ token_frag st i id (length t) th ]; text = st.text ++ t; ws = length (st.text ++ t) })
+
+abbrev pub push_token : ℕ → ℕ → St → List ℕ → ℕ → St
+push_token i id st t th = pt_push i id (cond (eqb (length st.line) 0) st (bound st)) t th
+
+-- ---- Absolute positioning: sizes and places (CSS 2.1 10.3.7, 10.6.4)
+
+abbrev pub rect : ℕ → ℕ → ℕ → ℕ → Rect
+rect x y w h = record { x = x; y = y; w = w; h = h }
+
+abbrev pub cbo2 : Option Rect → ℕ → ℕ → Rect
+cbo2 (Some r) vw ah = r
+cbo2 None vw ah = rect 0 0 vw ah
+
+abbrev pub area_h : Layout → ℕ → Bool → ℕ
+area_h l vh top = cond (top && ltb l.height vh) vh l.height
+
+abbrev pub abs_cb : Layout → List Item → Abs → ℕ → ℕ → Bool → Rect
+abs_cb l items a vw vh top =
+    cond a.fixed (rect 0 0 vw vh)
+        (cond (eqb a.anc noanc) (rect 0 0 vw (area_h l vh top))
+            (cbo2 (cb_of l a.anc (close_of items a.anc (length items))) vw (area_h l vh top)))
+
+abbrev pub aso : Option (ℕ × ℕ) → Rect → ℕ × ℕ
+aso (Some p) cb = p
+aso None cb = (cb.x, cb.y)
+
+abbrev pub abs_static : Layout → Abs → Rect → ℕ × ℕ
+abs_static l a cb = cond (not (eqb a.ph 0)) (aso (static_of l a.ph a.lo a.blk) cb) (a.sx, a.sy)
+
+abbrev pub abs_hi : List Item → Abs → ℕ
+abs_hi items a = cond (leb a.hi (length items)) a.hi (length items)
+
+abbrev pub abs_lo : List Item → Abs → ℕ
+abs_lo items a = cond (ltb a.lo (abs_hi items a)) (a.lo + 1) (abs_hi items a)
+
+abbrev pub abs_fit : FM → List Item → Abs → Style → Ext → ℕ → Option ℕ → Option ℕ → ℕ
+abs_fit fm items a s e cw left right =
+    fl_u fm (sat (bsub (bpos cw) (badd (or0 left) (or0 right)) - bias)) (ts_of fm s e) (drop (abs_lo items a) (take (abs_hi items a) items))
+
+abbrev pub abs_u2 : FM → List Item → Abs → Style → Ext → ℕ → Option ℕ → Option ℕ → ℕ
+abs_u2 fm items a s e cw (Some lv) (Some rv) =
+    bsub (bpos cw) (badd (badd (badd (badd lv rv) (bpos (mlv s cw))) (bpos (mrv s cw))) (bpos (hpad s))) - bias
+abs_u2 fm items a s e cw (Some lv) None = abs_fit fm items a s e cw (Some lv) None
+abs_u2 fm items a s e cw None r = abs_fit fm items a s e cw None r
+
+abbrev pub abs_u : FM → List Item → Abs → Style → Ext → ℕ → Option ℕ → Option ℕ → ℕ
+abs_u fm items a s e cw left right = cond (not (is_auto s.width)) (used_w s cw) (abs_u2 fm items a s e cw left right)
+
+abbrev pub abs_m : Style → ℕ → Option ℕ → Option ℕ → ℕ → ℕ × ℕ
+abs_m s cw (Some lv) (Some rv) bw =
+    cond ((is_auto s.margin_left && is_auto s.margin_right) && not (is_auto s.width))
+        ((bsub (bsub (bsub (bpos cw) lv) rv) (bpos bw) - bias) / 2, (bsub (bsub (bsub (bpos cw) lv) rv) (bpos bw) - bias) / 2)
+        (mlv s cw, mrv s cw)
+abs_m s cw (Some lv) None bw = (mlv s cw, mrv s cw)
+abs_m s cw None r bw = (mlv s cw, mrv s cw)
+
+abbrev pub abs_x : Rect → ℕ → Option ℕ → Option ℕ → ℕ → ℕ → ℕ → ℕ
+abs_x cb sx (Some lv) right ml mr bw = addb cb.x (badd lv (bpos ml))
+abs_x cb sx None (Some rv) ml mr bw = addb cb.x (bsub (bsub (bsub (bpos cb.w) rv) (bpos mr)) (bpos bw))
+abs_x cb sx None None ml mr bw = s32 (sx + s32 ml)
+
+abbrev pub abs_bs1 : Style → ℕ → Rect → Style
+abs_bs1 s u cb = record (record (root_block s (Some u)) { margin_left = px0; margin_right = px0 }) {
+    height = cond (eqb s.height.kind 2) (len_px (sat (px_of s.height cb.h))) (root_block s (Some u)).height }
+
+abbrev pub abs_bs2 : Style → ℕ → Rect → Option ℕ → Option ℕ → Style → Style
+abs_bs2 s cw cb (Some tv) (Some bv) bs =
+    cond (is_auto s.height)
+        (record bs { height = len_px (bsub (bpos cb.h) (badd (badd (badd (badd tv bv) (bpos (mtv s cw))) (bpos (mbv s cw))) (bpos (vpad s))) - bias) })
+        bs
+abs_bs2 s cw cb (Some tv) None bs = bs
+abs_bs2 s cw cb None b bs = bs
+
+abbrev pub abs_bs : Style → ℕ → Rect → ℕ → Option ℕ → Option ℕ → Style
+abs_bs s u cb cw topo bot = abs_bs2 s cw cb topo bot (abs_bs1 s u cb)
+
+abbrev pub abs_y : Rect → ℕ → Option ℕ → Option ℕ → ℕ → ℕ
+abs_y cb sy (Some tv) bot hh = addb cb.y tv
+abs_y cb sy None (Some bv) hh = addb cb.y (bsub (bsub (bpos cb.h) bv) (bpos hh))
+abs_y cb sy None None hh = sy
+
+-- ---- Tables: the structure (CSS 2.1 17.2.1)
+
+abbrev pub col_add : ℕ → ℕ → ℕ
+col_add col n = cond (ltb col 256) (cond (leb n 256) (col + n) (col + 256)) col
+
+abbrev pub span_of : Ext → ℕ
+span_of e = cond (leb e.colspan 1) 1 (cond (ltb e.colspan 256) e.colspan 256)
+
+abbrev pub se_part : Bool → Style → Bool
+se_part co s = cond co (eqb s.display 9) (leb 7 s.display && leb s.display 11)
+
+abbrev pub se_op : List Item → ℕ → ℕ → Bool → ℕ × ℕ × Bool → ℕ → Item → Option (Style × Ext) → ℕ × ℕ × Bool
+se_op items k e co sc m it (Some p) =
+    cond (se_part co p.0 && ltb k m) (sc.0, m, true)
+        (cond (ltb (close_of items m e) e) (close_of items m e + 1) e, sc.1, false)
+se_op items k e co sc m it None = cond (cclose it) (sc.0, m, true) sc
+
+abbrev pub se_with : List Item → ℕ → ℕ → Bool → ℕ × ℕ × Bool → ℕ → Option Item → ℕ × ℕ × Bool
+se_with items k e co sc m None = sc
+se_with items k e co sc m (Some it) = se_op items k e co sc m it (opened it)
+
+abbrev pub se_step : List Item → ℕ → ℕ → Bool → ℕ × ℕ × Bool → ℕ → ℕ × ℕ × Bool
+se_step items k e co sc m = cond (not sc.2 && leb sc.0 m) (se_with items k e co sc m (get_elem? items m)) sc
+
+abbrev pub se0 : ℕ → ℕ → ℕ × ℕ × Bool
+se0 k e = (k, e, false)
+
+abbrev pub stray_end : List Item → ℕ → ℕ → Bool → ℕ
+stray_end items k e co = (rfold (se_step items k (ce items e) co) (se0 k (ce items e)) k (ce items e - k)).1
+
+abbrev pub tcell : ℕ → ℕ → Bool → ℕ → ℕ → ℕ → Style → Ext → TCell
+tcell lo hi el row col span s e = record { lo = lo; hi = hi; el = el; row = row; col = col; span = span; s = s; e = e }
+
+abbrev pub trow : ℕ → Bool → Style → Ext → TRow
+trow src el s e = record { src = src; el = el; s = s; e = e }
+
+abbrev pub tr_anon : TScan → ℕ → ℕ → ℕ → Style → Ext → TScan
+tr_anon st m n r ts te = record st { cells = st.cells ++ [ tcell m n false r st.rcol 1 ts te ]; rcol = col_add st.rcol 1; rnext = n }
+
+abbrev pub aft : ℕ → ℕ → ℕ
+aft cl c = cond (ltb cl c) (cl + 1) c
+
+abbrev pub tr_open : List Item → ℕ → Style → Ext → ℕ → TScan → ℕ → Style → Ext → ℕ → TScan
+tr_open items c ts te r st m s e cl =
+    cond (eqb s.display 3 || eqb s.display 11) (record st { rnext = aft cl c })
+        (cond (eqb s.display 9)
+            (record st { cells = st.cells ++ [ tcell m (aft cl c) true r st.rcol (span_of e) s e ]; rcol = col_add st.rcol (span_of e); rnext = aft cl c })
+            (tr_anon st m (stray_end items m c true) r ts te))
+
+abbrev pub tr_op : List Item → ℕ → Style → Ext → ℕ → TScan → ℕ → Item → Option (Style × Ext) → TScan
+tr_op items c ts te r st m it (Some p) = tr_open items c ts te r st m p.0 p.1 (close_of items m c)
+tr_op items c ts te r st m it None =
+    cond (not (cclose it) && not (ws_item it)) (tr_anon st m (stray_end items m c true) r ts te) st
+
+abbrev pub tr_with : List Item → ℕ → Style → Ext → ℕ → TScan → ℕ → Option Item → TScan
+tr_with items c ts te r st m None = st
+tr_with items c ts te r st m (Some it) = tr_op items c ts te r st m it (opened it)
+
+abbrev pub tr_step : List Item → ℕ → Style → Ext → ℕ → TScan → ℕ → TScan
+tr_step items c ts te r st m = cond (leb st.rnext m && ltb (length st.cells) 4096) (tr_with items c ts te r st m (get_elem? items m)) st
+
+abbrev pub t_row : List Item → ℕ → ℕ → Style → Ext → ℕ → TScan → TScan
+t_row items k c ts te r st =
+    cond (ltb k (ce items c))
+        (rfold (tr_step items (ce items c) ts te r) (record st { rcol = 0; rnext = k + 1 }) (k + 1) (ce items c - (k + 1)))
+        st
+
+abbrev pub anon_row : ℕ → Style → Ext → ℕ → ℕ → TScan → TScan
+anon_row lo ts te k n st = record st {
+    rows = st.rows ++ [ trow lo false ts te ]; cells = st.cells ++ [ tcell k n false (length st.rows) 0 1 ts te ];
+    anon = false; next = n }
+
+abbrev pub ts_cell : ℕ → ℕ → Style → Ext → TScan → TScan
+ts_cell k a s e st = record st {
+    cells = st.cells ++ [ tcell k a true (cond (ltb 0 (length st.rows)) (length st.rows - 1) 0) st.col (span_of e) s e ];
+    col = col_add st.col (span_of e); next = a }
+
+abbrev pub ts_open : List Item → ℕ → ℕ → Style → Ext → TScan → ℕ → Style → Ext → ℕ → TScan
+ts_open items lo tend ts te st k s e c =
+    cond (eqb s.display 3 || eqb s.display 11) (record st { next = aft c tend })
+    (cond (eqb s.display 10) (record st { caps = st.caps ++ [ record { lo = k; hi = aft c tend } ]; next = aft c tend; anon = false })
+    (cond (eqb s.display 7) (record st { anon = false })
+    (cond (eqb s.display 8)
+        (record (t_row items k c ts te (length st.rows) (record st { rows = st.rows ++ [ trow k true s e ] })) { next = aft c tend; anon = false })
+    (cond (eqb s.display 9)
+        (ts_cell k (aft c tend) s e (cond st.anon st (record st { rows = st.rows ++ [ trow lo false ts te ]; anon = true; col = 0 })))
+        (anon_row lo ts te k (stray_end items k tend false) st)))))
+
+abbrev pub ts_op : List Item → ℕ → ℕ → Style → Ext → TScan → ℕ → Item → Option (Style × Ext) → TScan
+ts_op items lo tend ts te st k it (Some p) = ts_open items lo tend ts te st k p.0 p.1 (close_of items k tend)
+ts_op items lo tend ts te st k it None =
+    cond (not (cclose it) && not (ws_item it)) (anon_row lo ts te k (stray_end items k tend false) st) st
+
+abbrev pub ts_with : List Item → ℕ → ℕ → Style → Ext → TScan → ℕ → Option Item → TScan
+ts_with items lo tend ts te st k None = st
+ts_with items lo tend ts te st k (Some it) = ts_op items lo tend ts te st k it (opened it)
+
+abbrev pub ts_step : List Item → ℕ → ℕ → Style → Ext → TScan → ℕ → TScan
+ts_step items lo tend ts te st k =
+    cond ((leb st.next k && ltb (length st.cells) 4096) && ltb (length st.rows) 4096) (ts_with items lo tend ts te st k (get_elem? items k)) st
+
+abbrev pub ts0 : ℕ → TScan
+ts0 lo = record { rows = []; cells = []; caps = []; anon = false; col = 0; next = lo; rcol = 0; rnext = 0 }
+
+abbrev pub ts_k0 : ℕ → ℕ → ℕ
+ts_k0 lo tend = cond (ltb lo tend) (lo + 1) tend
+
+abbrev pub t_scan : List Item → ℕ → ℕ → Style → Ext → TScan
+t_scan items lo tend ts te = rfold (ts_step items lo (ce items tend) ts te) (ts0 lo) (ts_k0 lo (ce items tend)) (ce items tend - ts_k0 lo (ce items tend))
+
+-- ---- Tables: the widths
+
+abbrev pub dhi : ℕ → ℕ → ℕ
+dhi lo hi = cond (ltb hi lo) lo hi
+
+abbrev pub dcol : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+dcol cmin cmax inner smin smax n =
+    cond (leb smax inner)
+        (cond (ltb 0 smax) (cut40 (sa (cut40 (dhi cmin cmax)) (muldiv (inner - smax) (cut40 (dhi cmin cmax)) smax)))
+            (cut40 (sa (cut40 (dhi cmin cmax)) (cond (ltb 0 n) ((inner - smax) / n) 0))))
+        (cond (ltb smin inner && ltb smin smax) (cut40 (sa (cut40 cmin) (muldiv (inner - smin) (cut40 (dhi cmin cmax) - cut40 cmin) (smax - smin))))
+            (cut40 cmin))
+
+abbrev pub dsum1 : List ℕ → List ℕ → Bool → ℕ → ℕ → ℕ
+dsum1 cmin cmax hi s c =
+    cond hi (cut40 (sa s (cut40 (dhi (get_or cmin c 0) (get_or cmax c 0))))) (cut40 (sa s (cut40 (get_or cmin c 0))))
+
+abbrev pub dsum : List ℕ → List ℕ → ℕ → Bool → ℕ
+dsum cmin cmax n hi = rfold (dsum1 cmin cmax hi) 0 0 n
+
+abbrev pub dpush : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ
+dpush cmin cmax inner smin smax n v c = v ++ [ dcol (get_or cmin c 0) (get_or cmax c 0) inner smin smax n ]
+
+abbrev pub dcols : List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ → List ℕ
+dcols cmin cmax inner smin smax n v = rfold (dpush cmin cmax inner smin smax n) v 0 n
+
+abbrev pub csum1 : List ℕ → ℕ → ℕ → ℕ
+csum1 v h j = cond (ltb j (length v)) (cut40 (sa h (get_or v j 0))) h
+
+abbrev pub colsum : List ℕ → ℕ → ℕ → ℕ
+colsum v a b = rfold (csum1 v) 0 a (b - a)
+
+abbrev pub dist_fix : ℕ → ℕ → ℕ → List ℕ → List ℕ
+dist_fix inner smin n out =
+    cond ((ltb (colsum out 0 n) inner && leb smin inner) && ltb (n - 1) (length out))
+        (set out (n - 1) (cut40 (sa (get_or out (n - 1) 0) (inner - colsum out 0 n))))
+        out
+
+abbrev pub dist_n : List ℕ → List ℕ → ℕ → ℕ → List ℕ
+dist_n cmin cmax inner n =
+    dist_fix inner (dsum cmin cmax n false) n (dcols cmin cmax inner (dsum cmin cmax n false) (dsum cmin cmax n true) n [])
+
+abbrev pub distribute : List ℕ → List ℕ → ℕ → List ℕ
+distribute cmin cmax inner =
+    cond (ltb 0 (cond (ltb (length cmin) (length cmax)) (length cmin) (length cmax)))
+        (dist_n cmin cmax (cut40 inner) (cond (ltb (length cmin) (length cmax)) (length cmin) (length cmax)))
+        []
+
+abbrev pub tn_end : TCell → ℕ
+tn_end c = cond (ltb c.col 256 && leb c.span 256) (c.col + c.span) 256
+
+abbrev pub tn_step : ℕ → TCell → ℕ
+tn_step ncol c = cond (ltb ncol (tn_end c)) (tn_end c) ncol
+
+abbrev pub t_ncol : List TCell → ℕ
+t_ncol cells = cond (ltb 256 (foldl tn_step 0 cells)) 256 (foldl tn_step 0 cells)
+
+abbrev pub m1_step : Bool → ℕ → ℕ → Frag → ℕ
+m1_step el lo m f =
+    cond (not (eqb f.kind 1) && not ((el && eqb f.kind 0) && eqb f.src lo)) (cond (ltb m (f.x + f.w)) (f.x + f.w) m) m
+
+abbrev pub m1_go : Bool → ℕ → ℕ → List Frag → ℕ
+m1_go el lo m fs = foldl (m1_step el lo) m fs
+
+abbrev pub cell_mx : FM → List Item → TCell → TS → ℕ → ℕ → ℕ
+cell_mx fm items c tt cw pad =
+    cond (ltb c.lo c.hi && leb c.hi (length items))
+        (cond c.el (cut40 (sa (fit_w fm (ts_of fm c.s c.e) cw (drop (c.lo + 1) (take c.hi items))) pad))
+            (fit_w fm tt cw (drop c.lo (take c.hi items))))
+        (cond c.el pad 0)
+
+abbrev pub mn_of : ℕ → ℕ → ℕ
+mn_of mn0 pad = cond (ltb mn0 pad) pad mn0
+
+abbrev pub cmm_w : ℕ → ℕ → ℕ × ℕ
+cmm_w wv mn = (cond (ltb mn wv) wv mn, cond (ltb wv (cond (ltb mn wv) wv mn)) (cond (ltb mn wv) wv mn) wv)
+
+abbrev pub cmm_a : TCell → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+cmm_a c cw pad mn mx0 =
+    cond (c.el && eqb c.s.width.kind 1) (cmm_w (cut40 (sa (used_w c.s cw) pad)) mn) (mn, cond (ltb mx0 mn) mn mx0)
+
+abbrev pub cell_root : Style → Style
+cell_root s = record (root_block s None) {
+    width = auto_len; min_width = auto_len; max_width = auto_len;
+    margin_top = px0; margin_bottom = px0; margin_left = px0; margin_right = px0 }
+
+abbrev pub cpad : TCell → ℕ
+cpad c = cond c.el (hpad c.s) 0
+
+-- A table's nested runs: R lo hi w vh root ovs ove ov top mode.
+abbrev pub Run : Type 0
+Run = ℕ → ℕ → ℕ → ℕ → Style → Style → Ext → Bool → Bool → ℕ → Layout
+
+abbrev pub cell_mm : FM → Run → List Item → TCell → Style → TS → ℕ → ℕ → ℕ × ℕ
+cell_mm fm R items c ts tt cw vh =
+    cmm_a c cw (cpad c)
+        (mn_of (cut40 (sa (m1_go c.el c.lo 0 (R c.lo c.hi 0 vh ts (cell_root c.s) (root_ext c.e) c.el false 0).frags)
+            (cond c.el (c.s.padding_right + c.s.border_right) 0))) (cpad c))
+        (cell_mx fm items c tt cw (cpad c))
+
+abbrev pub t_mms : FM → Run → List Item → Style → TS → ℕ → ℕ → List TCell → List (ℕ × ℕ)
+t_mms fm R items ts tt cw vh [] = []
+t_mms fm R items ts tt cw vh (c ∷ cs) = cell_mm fm R items c ts tt cw vh ∷ t_mms fm R items ts tt cw vh cs
+
+abbrev pub mmg : Option (ℕ × ℕ) → Bool → ℕ
+mmg (Some p) hi = cond hi p.1 p.0
+mmg None hi = 0
+
+abbrev pub mm_get : List (ℕ × ℕ) → ℕ → Bool → ℕ
+mm_get mms k hi = cond (ltb k (length mms)) (mmg (get_elem? mms k) hi) 0
+
+abbrev pub setmax : List ℕ → ℕ → ℕ → List ℕ
+setmax v k x = cond (ltb k (length v) && ltb (get_or v k 0) x) (set v k x) v
+
+abbrev pub s1w : List (ℕ × ℕ) → Bool → List ℕ → ℕ → Option TCell → List ℕ
+s1w mms hi cv k None = cv
+s1w mms hi cv k (Some c) = cond (eqb c.span 1) (setmax cv c.col (mm_get mms k hi)) cv
+
+abbrev pub single1 : List TCell → List (ℕ × ℕ) → Bool → List ℕ → ℕ → List ℕ
+single1 cells mms hi cv k = cond (ltb k (length cells)) (s1w mms hi cv k (get_elem? cells k)) cv
+
+abbrev pub t_single : List TCell → List (ℕ × ℕ) → Bool → List ℕ → List ℕ
+t_single cells mms hi cv = rfold (single1 cells mms hi) cv 0 (length cells)
+
+abbrev pub spread1 : ℕ → ℕ → ℕ → List ℕ → ℕ → List ℕ
+spread1 a b d v j =
+    cond (ltb j (length v) && ltb a b)
+        (set v j (cut40 (sa (sa (get_or v j 0) (d / (b - a))) (cond (eqb (j + 1) b) (d % (b - a)) 0))))
+        v
+
+abbrev pub spread : List ℕ → ℕ → ℕ → ℕ → List ℕ
+spread v a b d = rfold (spread1 a b d) v a (b - a)
+
+abbrev pub span_b : TCell → ℕ → ℕ
+span_b c ncol = cond ((ltb c.col 256 && leb c.span 256) && ltb (c.col + c.span) ncol) (c.col + c.span) ncol
+
+abbrev pub span_need : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+span_need cv a b need have = cond (ltb have need) (spread cv a b (need - have)) cv
+
+abbrev pub span_ab : List ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+span_ab cv a b need sp =
+    cond (ltb a b) (span_need cv a b need (cut40 (sa (colsum cv a b) (cut40 (muldiv (b - a - 1) sp 1))))) cv
+
+abbrev pub sp1w : List (ℕ × ℕ) → Bool → ℕ → ℕ → List ℕ → ℕ → Option TCell → List ℕ
+sp1w mms hi ncol sp cv k None = cv
+sp1w mms hi ncol sp cv k (Some c) = cond (ltb 1 c.span) (span_ab cv c.col (span_b c ncol) (mm_get mms k hi) sp) cv
+
+abbrev pub span1 : List TCell → List (ℕ × ℕ) → Bool → ℕ → ℕ → List ℕ → ℕ → List ℕ
+span1 cells mms hi ncol sp cv k =
+    cond (ltb k (length cells) && ltb k (length mms)) (sp1w mms hi ncol sp cv k (get_elem? cells k)) cv
+
+abbrev pub t_span : List TCell → List (ℕ × ℕ) → Bool → ℕ → ℕ → List ℕ → List ℕ
+t_span cells mms hi ncol sp cv = rfold (span1 cells mms hi ncol sp) cv 0 (length cells)
+
+abbrev pub fix1 : List ℕ → List ℕ → ℕ → List ℕ
+fix1 cmin cmax j =
+    cond ((ltb j (length cmin) && ltb j (length cmax)) && ltb (get_or cmax j 0) (get_or cmin j 0)) (set cmax j (get_or cmin j 0)) cmax
+
+abbrev pub t_fix : List ℕ → List ℕ → ℕ → List ℕ
+t_fix cmin cmax ncol = rfold (fix1 cmin) cmax 0 ncol
+
+abbrev pub cx_step : List ℕ → ℕ → List ℕ × ℕ → ℕ → List ℕ × ℕ
+cx_step colw sp p j = (p.0 ++ [ p.1 ], cut40 (sa (sa p.1 (get_or colw j 0)) sp))
+
+abbrev pub cx0 : ℕ → List ℕ × ℕ
+cx0 sp = ([], sp)
+
+abbrev pub t_colx : List ℕ → ℕ → ℕ → List ℕ
+t_colx colw ncol sp = (rfold (cx_step colw sp) (cx0 sp) 0 ncol).0
+
+abbrev pub zpush : List ℕ → ℕ → List ℕ
+zpush v k = v ++ [ 0 ]
+
+abbrev pub zeros : ℕ → List ℕ
+zeros n = rfold zpush [] 0 n
+
+abbrev pub twc2 : ℕ → ℕ → ℕ
+twc2 minsum m = cond (ltb m minsum) minsum m
+
+abbrev pub t_wc : Style → ℕ → ℕ → ℕ → ℕ
+t_wc ts cw minsum maxsum =
+    cond (not (is_auto ts.width)) (twc2 minsum (used_w ts cw))
+        (twc2 minsum (cond (ltb maxsum (cw - cut40 (sa (sa (mlv ts cw) (mrv ts cw)) (hpad ts)))) maxsum
+            (cw - cut40 (sa (sa (mlv ts cw) (mrv ts cw)) (hpad ts)))))
+
+-- ---- Tables: laying out
+
+abbrev pub bframe : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Style → Ext → Bool → ℕ → Frag
+bframe src depth x y w h s e el slot = record {
+    kind = 0; depth = depth; src = src; x = x; y = y; w = w; h = h;
+    cx = s32 (x + s32 (s.border_left + s.padding_left)); cy = s32 (y + s32 (s.border_top + s.padding_top));
+    cw = s32 (w - hpad s); mx0 = x; mx1 = s32 (x + w); want = w; brk = false; key = 0; px = 0; base = 0;
+    color = 0; img = 0; off = 0; len = 0; num = 0; deco = 0; ls = 0; ib = 0;
+    bg = cond (el && not e.hidden) s.background 0; bc = cond (el && not e.hidden) s.border_color 0;
+    bt = cond el s.border_top 0; br = cond el s.border_right 0; bb = cond el s.border_bottom 0; bl = cond el s.border_left 0;
+    ov = cond el e.overflow 0; slot = slot; fl = 0; layer = 0; bfc = 0; nf = 0; fix = false }
+
+abbrev pub bpaint : Frag → BoxPaint
+bpaint f = record { x = f.x; y = f.y; w = f.w; h = f.h; bg = f.bg; bt = f.bt; br = f.br; bb = f.bb; bl = f.bl; bc = f.bc; layer = f.layer; fix = f.fix }
+
+abbrev pub shb_with : Layout → Frag → ℕ → Option BoxPaint → Layout
+shb_with l g h None = l
+shb_with l g h (Some p) = record l { boxes = set l.boxes g.slot (record p { h = h }) }
+
+abbrev pub sh_box : Layout → Frag → ℕ → Layout
+sh_box l g h = cond (ltb g.slot (length l.boxes)) (shb_with l g h (get_elem? l.boxes g.slot)) l
+
+abbrev pub sh_with : Layout → ℕ → ℕ → Option Frag → Layout
+sh_with l k h None = l
+sh_with l k h (Some g) = sh_box (record l { frags = set l.frags k (record g { h = h }) }) (record g { h = h }) h
+
+abbrev pub set_h : Layout → ℕ → ℕ → Layout
+set_h l k h = cond (ltb k (length l.frags)) (sh_with l k h (get_elem? l.frags k)) l
+
+abbrev pub vb_with : Layout → Frag → ℕ → Option BoxPaint → Layout
+vb_with l g d None = l
+vb_with l g d (Some p) = record l { boxes = set l.boxes g.slot (record p { y = s32 (p.y + d) }) }
+
+abbrev pub vb_box : Layout → Frag → ℕ → Layout
+vb_box l g d = cond (eqb g.kind 0 && ltb g.slot (length l.boxes)) (vb_with l g d (get_elem? l.boxes g.slot)) l
+
+abbrev pub vs_with : ℕ → Layout → ℕ → Option Frag → Layout
+vs_with d l k None = l
+vs_with d l k (Some g) =
+    vb_box (record l { frags = set l.frags k (record g { y = s32 (g.y + d); cy = s32 (g.cy + d) }) }) (record g { y = s32 (g.y + d); cy = s32 (g.cy + d) }) d
+
+abbrev pub vsh1 : ℕ → Layout → ℕ → Layout
+vsh1 d l k = cond (ltb k (length l.frags)) (vs_with d l k (get_elem? l.frags k)) l
+
+abbrev pub vshift : Layout → ℕ → ℕ → ℕ → Layout
+vshift l a b d = cond (eqb d 0) l (rfold (vsh1 d) l a (b - a))
+
+abbrev pub cap_add : LayY → Layout → ℕ → LayY
+cap_add acc l lo = record acc { lay = add_sub_t acc.lay l 0 acc.y 0 0 (s32 (sa lo 1)) false; y = s32 (acc.y + l.height) }
+
+abbrev pub cap_op : Run → ℕ → ℕ → Style → ℕ → LayY → Cap → Option (Style × Ext) → LayY
+cap_op R bw vh ts lo acc cp None = acc
+cap_op R bw vh ts lo acc cp (Some p) = cap_add acc (R cp.lo cp.hi bw vh ts (root_block p.0 None) (root_ext p.1) true false 0) lo
+
+abbrev pub cap_w : Run → ℕ → ℕ → Style → ℕ → LayY → Cap → Option Item → LayY
+cap_w R bw vh ts lo acc cp None = acc
+cap_w R bw vh ts lo acc cp (Some it) = cap_op R bw vh ts lo acc cp (opened it)
+
+abbrev pub cap_one : FM → Run → List Item → ℕ → ℕ → Style → ℕ → LayY → Cap → LayY
+cap_one fm R items bw vh ts lo acc cp = cond (ltb cp.lo (length items)) (cap_w R bw vh ts lo acc cp (get_elem? items cp.lo)) acc
+
+abbrev pub caps_all : FM → Run → List Item → ℕ → ℕ → Style → ℕ → LayY → List Cap → LayY
+caps_all fm R items bw vh ts lo acc caps = foldl (cap_one fm R items bw vh ts lo) acc caps
+
+abbrev pub rc_add : RowSt → TCell → ℕ → ℕ → ℕ → Layout → RowSt
+rc_add rs c x ry lo l = record rs {
+    out = add_sub_t rs.out l x ry 2 0 (s32 (sa lo 1)) false;
+    done = rs.done ++ [ record { fa = length rs.out.frags; fb = length (add_sub_t rs.out l x ry 2 0 (s32 (sa lo 1)) false).frags;
+                                 h = l.height; va = c.e.valign; el = c.el; lo = c.lo } ];
+    rh = cond (ltb rs.rh l.height) l.height rs.rh }
+
+abbrev pub rc_wk : TCell → List ℕ → ℕ → ℕ → ℕ
+rc_wk c colw sp b = cond (ltb c.col b) (cut40 (sa (colsum colw c.col b) (muldiv (b - c.col - 1) sp 1))) (colsum colw c.col b)
+
+abbrev pub row_cell : FM → Run → List Item → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Style → ℕ → RowSt → TCell → RowSt
+row_cell fm R items r ncol colw colx sp bl ry vh ts lo rs c =
+    cond (eqb c.row r && ltb c.col ncol)
+        (rc_add rs c (s32 (bl + s32 (get_or colx c.col 0))) ry lo
+            (R c.lo c.hi (s32 (rc_wk c colw sp (span_b c ncol))) vh ts (cell_root c.s) (root_ext c.e) c.el false 0))
+        rs
+
+abbrev pub row_cells : FM → Run → List Item → ℕ → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Style → ℕ → RowSt → List TCell → RowSt
+row_cells fm R items r ncol colw colx sp bl ry vh ts lo rs cells = foldl (row_cell fm R items r ncol colw colx sp bl ry vh ts lo) rs cells
+
+abbrev pub cq_w : Done → ℕ → ℕ → Option Frag → ℕ
+cq_w d q k None = q
+cq_w d q k (Some f) = cond (eqb f.kind 0 && eqb f.src d.lo) k q
+
+abbrev pub cq_step : Layout → Done → ℕ → ℕ → ℕ
+cq_step l d q k = cond (ltb k (length l.frags) && eqb q d.fb) (cq_w d q k (get_elem? l.frags k)) q
+
+abbrev pub cell_q : Layout → Done → ℕ
+cell_q l d = cond d.el (rfold (cq_step l d) d.fb d.fa (d.fb - d.fa)) d.fb
+
+abbrev pub cf_q : Layout → Done → ℕ → ℕ → ℕ → Layout
+cf_q l d rh off q = cond (ltb q d.fb) (set_h (vshift (vshift l d.fa q off) (q + 1) d.fb off) q rh) (vshift l d.fa d.fb off)
+
+abbrev pub cf_off : ℕ → ℕ → ℕ → ℕ
+cf_off va rh ch = cond (eqb va 2) ((rh - ch) / 2) (cond (eqb va 3) (rh - ch) 0)
+
+abbrev pub cell_fit : ℕ → Layout → Done → Layout
+cell_fit rh l d = cf_q l d rh (cf_off d.va rh (cond (ltb d.h rh) d.h rh)) (cell_q l d)
+
+abbrev pub cells_fit : ℕ → Layout → List Done → Layout
+cells_fit rh l done = foldl (cell_fit rh) l done
+
+abbrev pub ro_rh : TRow → ℕ → ℕ
+ro_rh row rh = cond ((row.el && eqb row.s.height.kind 1) && ltb rh row.s.height.v) row.s.height.v rh
+
+abbrev pub ro_fin : TRow → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Layout → LayY
+ro_fin row rslot ry sp bl wc rh out = record {
+    lay = record out {
+        boxes = cond (ltb rslot (length out.boxes)) (set out.boxes rslot (bpaint (bframe row.src 1 (s32 (bl + s32 sp)) ry (s32 (wc - sa sp sp)) rh row.s row.e row.el rslot))) out.boxes;
+        frags = out.frags ++ [ bframe row.src 1 (s32 (bl + s32 sp)) ry (s32 (wc - sa sp sp)) rh row.s row.e row.el rslot ] };
+    y = s32 (s32 (ry + rh) + s32 sp) }
+
+abbrev pub ro_rs : TRow → ℕ → ℕ → ℕ → ℕ → ℕ → RowSt → LayY
+ro_rs row rslot ry sp bl wc rs = ro_fin row rslot ry sp bl wc (ro_rh row rs.rh) (cells_fit (ro_rh row rs.rh) rs.out rs.done)
+
+abbrev pub row_one : FM → Run → List Item → List TCell → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Style → ℕ → LayY → TRow → ℕ → LayY
+row_one fm R items cells ncol colw colx sp bl wc vh ts lo acc row r =
+    ro_rs row (length acc.lay.boxes) acc.y sp bl wc
+        (row_cells fm R items r ncol colw colx sp bl acc.y vh ts lo
+            (record { out = record acc.lay { boxes = acc.lay.boxes ++ [ blank_paint ] }; done = []; rh = 0 }) cells)
+
+abbrev pub rows_go : FM → Run → List Item → List TCell → ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → Style → ℕ → LayY → List TRow → ℕ → LayY
+rows_go fm R items cells ncol colw colx sp bl wc vh ts lo acc [] r = acc
+rows_go fm R items cells ncol colw colx sp bl wc vh ts lo acc (row ∷ rest) r =
+    rows_go fm R items cells ncol colw colx sp bl wc vh ts lo (row_one fm R items cells ncol colw colx sp bl wc vh ts lo acc row r) rest (r + 1)
+
+abbrev pub tc_sums : Style → ℕ → ℕ → List ℕ → List ℕ → ℕ → List ℕ × ℕ
+tc_sums ts cw ncol cmin cmax nsp =
+    (distribute cmin cmax (t_wc ts cw (cut40 (sa (colsum cmin 0 ncol) nsp)) (cut40 (sa (colsum cmax 0 ncol) nsp)) - nsp),
+     t_wc ts cw (cut40 (sa (colsum cmin 0 ncol) nsp)) (cut40 (sa (colsum cmax 0 ncol) nsp)))
+
+abbrev pub tc_mms : Style → ℕ → TScan → ℕ → ℕ → List (ℕ × ℕ) → List ℕ × ℕ
+tc_mms ts cw sc ncol sp mms =
+    tc_sums ts cw ncol
+        (t_span sc.cells mms false ncol sp (t_single sc.cells mms false (zeros ncol)))
+        (t_fix (t_span sc.cells mms false ncol sp (t_single sc.cells mms false (zeros ncol)))
+            (t_span sc.cells mms true ncol sp (t_single sc.cells mms true (zeros ncol))) ncol)
+        (cond (ltb 0 ncol) (cut40 (muldiv (sa ncol 1) sp 1)) 0)
+
+abbrev pub t_cols : FM → Run → List Item → TScan → ℕ → ℕ → ℕ → ℕ → Style → Ext → List ℕ × ℕ
+t_cols fm R items sc ncol sp cw vh ts te = tc_mms ts cw sc ncol sp (t_mms fm R items ts (ts_of fm ts te) cw vh sc.cells)
+
+abbrev pub te_bh : LayY → ℕ → ℕ → ℕ → ℕ → Style → Ext → ℕ → Layout
+te_bh acc y0 bw tslot lo ts te bh = record acc.lay {
+    boxes = cond (ltb tslot (length acc.lay.boxes)) (set acc.lay.boxes tslot (bpaint (bframe lo 0 0 y0 bw bh ts te true tslot))) acc.lay.boxes;
+    frags = acc.lay.frags ++ [ bframe lo 0 0 y0 bw bh ts te true tslot ];
+    height = s32 (y0 + bh) }
+
+abbrev pub table_end : LayY → ℕ → ℕ → ℕ → ℕ → ℕ → Style → Ext → Layout
+table_end acc y0 bt bw tslot lo ts te = te_bh acc y0 bw tslot lo ts te
+    (cond (eqb ts.height.kind 1 && ltb (s32 (s32 (bt + (acc.y - s32 (y0 + bt))) + s32 (ts.padding_bottom + ts.border_bottom))) (s32 (ts.height.v + s32 (vpad ts))))
+        (s32 (ts.height.v + s32 (vpad ts)))
+        (s32 (s32 (bt + (acc.y - s32 (y0 + bt))) + s32 (ts.padding_bottom + ts.border_bottom))))
+
+abbrev pub te_rows : FM → Run → List Item → ℕ → ℕ → Style → Ext → TScan → ℕ → ℕ → List ℕ → ℕ → ℕ → LayY → Layout
+te_rows fm R items lo vh ts te sc ncol sp colw wc bw acc =
+    table_end
+        (rows_go fm R items sc.cells ncol colw (t_colx colw ncol sp) sp (s32 (ts.border_left + ts.padding_left)) wc vh ts lo
+            (record { lay = record acc.lay { boxes = acc.lay.boxes ++ [ blank_paint ] };
+                      y = s32 (s32 (acc.y + s32 (ts.border_top + ts.padding_top)) + cond (ltb 0 (length sc.rows)) (s32 sp) 0) })
+            sc.rows 0)
+        acc.y (s32 (ts.border_top + ts.padding_top)) bw (length acc.lay.boxes) lo ts te
+
+abbrev pub te_cols : FM → Run → List Item → ℕ → ℕ → Style → Ext → TScan → ℕ → ℕ → List ℕ × ℕ → Layout
+te_cols fm R items lo vh ts te sc ncol sp cols =
+    te_rows fm R items lo vh ts te sc ncol sp cols.0 cols.1 (s32 (sa cols.1 (hpad ts)))
+        (caps_all fm R items (s32 (sa cols.1 (hpad ts))) vh ts lo (record { lay = empty_lay; y = 0 }) sc.caps)
+
+abbrev pub te_sc : FM → Run → List Item → ℕ → ℕ → ℕ → Style → Ext → TScan → Layout
+te_sc fm R items lo cw vh ts te sc =
+    te_cols fm R items lo vh ts te sc (t_ncol sc.cells) te.bspace (t_cols fm R items sc (t_ncol sc.cells) te.bspace cw vh ts te)
+
+abbrev pub table_el : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → Layout
+table_el fm R items lo e cw vh ts te = te_sc fm R items lo cw vh ts te (t_scan items lo (close_of items lo e) ts te)
+
+abbrev pub tb_op : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Option (Style × Ext) → Layout
+tb_op fm R items lo e cw vh None = empty_lay
+tb_op fm R items lo e cw vh (Some p) = table_el fm R items lo e cw vh p.0 p.1
+
+abbrev pub tb_with : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Option Item → Layout
+tb_with fm R items lo e cw vh None = empty_lay
+tb_with fm R items lo e cw vh (Some it) = tb_op fm R items lo e cw vh (opened it)
+
+abbrev pub table : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Layout
+table fm R items lo hi cw vh = cond (ltb lo (ce items hi)) (tb_with fm R items lo (ce items hi) cw vh (get_elem? items lo)) empty_lay
+
+-- ---- Placing absolutely positioned boxes
+
+abbrev pub pae6 : Abs → ℕ → Layout → Layout → Layout
+pae6 a oy sub l1 = cond a.fixed l1 (cond (ltb l1.height (s32 (oy + sub.height))) (record l1 { height = s32 (oy + sub.height) }) l1)
+
+abbrev pub pae5 : Layout → Abs → Ext → ℕ → ℕ → Layout → Layout
+pae5 l a e x oy sub = pae6 a oy sub (add_sub_t l sub x oy 1 (zlayer e.z_index) (s32 (sa a.lo 1)) a.fixed)
+
+abbrev pub pae4 : Run → ℕ → Layout → Abs → Ext → Rect → ℕ × ℕ → Option ℕ → Option ℕ → ℕ → ℕ → Style → Layout
+pae4 R vh l a e cb sp topo bot x bw bs =
+    pae5 l a e x (abs_y cb sp.1 topo bot (R a.lo a.hi (s32 bw) vh a.root bs (root_ext e) true false 0).height)
+        (R a.lo a.hi (s32 bw) vh a.root bs (root_ext e) true false 0)
+
+abbrev pub pae3 : Run → ℕ → Layout → Abs → Style → Ext → Rect → ℕ × ℕ → Option ℕ → Option ℕ → Option ℕ → Option ℕ → ℕ → Layout
+pae3 R vh l a s e cb sp left right topo bot u =
+    pae4 R vh l a e cb sp topo bot
+        (abs_x cb sp.0 left right (abs_m s cb.w left right (sat (sa u (hpad s)))).0 (abs_m s cb.w left right (sat (sa u (hpad s)))).1 (sat (sa u (hpad s))))
+        (sat (sa u (hpad s))) (abs_bs s u cb cb.w topo bot)
+
+abbrev pub pae2 : FM → Run → List Item → ℕ → Layout → Abs → Style → Ext → Rect → Layout
+pae2 fm R items vh l a s e cb =
+    pae3 R vh l a s e cb (abs_static l a cb) (off_of e.off_left e.off_neg 8 cb.w) (off_of e.off_right e.off_neg 2 cb.w)
+        (off_of e.off_top e.off_neg 1 cb.h) (off_of e.off_bottom e.off_neg 4 cb.h)
+        (abs_u fm items a s e cb.w (off_of e.off_left e.off_neg 8 cb.w) (off_of e.off_right e.off_neg 2 cb.w))
+
+abbrev pub place_abs_el : FM → Run → List Item → ℕ → ℕ → Bool → Layout → Abs → Style → Ext → Layout
+place_abs_el fm R items vw vh top l a s e = pae2 fm R items vh l a s e (abs_cb l items a vw vh top)
+
+abbrev pub pa_op : FM → Run → List Item → ℕ → ℕ → Bool → Layout → Abs → Option (Style × Ext) → Layout
+pa_op fm R items vw vh top l a None = l
+pa_op fm R items vw vh top l a (Some p) = place_abs_el fm R items vw vh top l a p.0 p.1
+
+abbrev pub pa_with : FM → Run → List Item → ℕ → ℕ → Bool → Layout → Abs → Option Item → Layout
+pa_with fm R items vw vh top l a None = l
+pa_with fm R items vw vh top l a (Some it) = pa_op fm R items vw vh top l a (opened it)
+
+abbrev pub place_abs : FM → Run → List Item → ℕ → ℕ → Bool → Layout → Abs → Layout
+place_abs fm R items vw vh top l a = cond (ltb a.lo (length items)) (pa_with fm R items vw vh top l a (get_elem? items a.lo)) l
+
+abbrev pub place_abss : FM → Run → List Item → ℕ → ℕ → Bool → Layout → List Abs → Layout
+place_abss fm R items vw vh top l abss = foldl (place_abs fm R items vw vh top) l abss
+
+-- ---- The driver: one item of a run
+
+abbrev pub anc_push : List Anc → ℕ → Bool → List Anc
+anc_push anc i p = anc ++ [ record { i = i; p = p } ]
+
+abbrev pub do_with : FM → List Item → ℕ → ℕ → DS → Option Item → DS
+do_with fm items e i ds None = ds
+do_with fm items e i ds (Some it) = record ds {
+    anc = cond (cclose it && eqb ds.st.skip 0) (take (length ds.anc - 1) ds.anc) ds.anc;
+    st = step fm i ds.st it (rest_of items i e) }
+
+unfoldable pub d_other : FM → List Item → ℕ → ℕ → DS → DS
+d_other fm items e i ds = do_with fm items e i ds (get_elem? items i)
+
+abbrev pub isrel : Ext → Bool
+isrel e = eqb e.position 1 || eqb e.position 4
+
+unfoldable pub d_plain : FM → List Item → ℕ → ℕ → Style → Ext → DS → DS
+d_plain fm items e i s ex ds =
+    record (cond (eqb ds.st.skip 0 && not (eqb s.display 3))
+                (record ds { rels = cond (isrel ex) (ds.rels ++ [ record { lo = i; hi = close_of items i e; cw = ds.st.cur.cw } ]) ds.rels;
+                             anc = anc_push ds.anc i (isrel ex) })
+                ds)
+        { st = step fm i ds.st (OpenX s ex) (rest_of items i e) }
+
+abbrev pub nest_ib : Ext → ℕ → Layout → Nest
+nest_ib e mw lay = record {
+    lay = lay; mw = mw; mh = lay.height; dx = 0; dy = 0;
+    base = cond (not (eqb e.overflow 0) && not (eqb e.overflow 4)) lay.height (last_base lay lay.height) }
+
+abbrev pub nest_it : Style → ℕ → Layout → Nest
+nest_it s cw lay = record {
+    lay = lay; mw = s32 (s32 (s32 (mlv s cw) + right_of lay) + s32 (mrv s cw));
+    mh = s32 (s32 (s32 (mtv s cw) + lay.height) + s32 (mbv s cw)); dx = s32 (mlv s cw); dy = s32 (mtv s cw);
+    base = s32 (s32 (mtv s cw) + last_base lay lay.height) }
+
+abbrev pub nest_w : Run → ℕ → ℕ → ℕ → Style → Style → Ext → ℕ → ℕ → Nest
+nest_w R vh i next txs s ex mw u = nest_ib ex (s32 mw) (R i next (s32 mw) vh txs (root_block s (Some u)) (root_ext ex) true false 0)
+
+abbrev pub nest : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → ℕ → Style → Style → Ext → ℕ → Nest
+nest fm R items e vh i next cw txs s ex k =
+    cond (eqb k 1)
+        (nest_w R vh i next txs s ex (sat ((mlv s cw + (fl_u fm cw (ts_of fm s ex) (rest_of items i e) + hpad s)) + mrv s cw))
+            (fl_u fm cw (ts_of fm s ex) (rest_of items i e)))
+        (nest_it s cw (R i next cw vh txs s ex false false 1))
+
+abbrev pub dib_sub : Nest → ℕ → ℕ → Sub
+dib_sub nb id i = record { lay = nb.lay; id = id; src = i; block = false; dx = nb.dx; dy = nb.dy }
+
+abbrev pub dib_st : FM → ℕ → ℕ → Nest → ℕ → St → St
+dib_st fm i j nb id st1 = step fm j (atom_run i st1 nb.mw nb.mh id nb.lay.text) Close []
+
+abbrev pub dib_1 : FM → ℕ → ℕ → Nest → DS → ℕ → St → DS
+dib_1 fm i j nb ds id st1 = record ds {
+    nph = s32 (ds.nph + 1); st = dib_st fm i j nb id st1; subs = ds.subs ++ [ dib_sub nb id i ] }
+
+abbrev pub dib_n : FM → ℕ → ℕ → Style → Ext → DS → Nest → DS
+dib_n fm i j s e ds nb = dib_1 fm i j nb ds (s32 (ph_id + ds.nph))
+    (step fm i ds.st (OpenX (wrap_style s ds.st.tx.s.white_space) (wrap_ext e nb.base)) [])
+
+unfoldable pub d_ib : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → ℕ → DS → DS
+d_ib fm R items e vh i j s ex k ds = dib_n fm i j s ex ds (nest fm R items e vh i ds.next ds.st.cur.cw ds.st.tx.s s ex k)
+
+abbrev pub dt_1 : FM → ℕ → ℕ → Layout → DS → ℕ → St → DS
+dt_1 fm i j lay ds id st1 = record ds {
+    nph = s32 (ds.nph + 1); st = step fm j (push_token i id st1 lay.text lay.height) Close [];
+    subs = ds.subs ++ [ record { lay = lay; id = id; src = i; block = true; dx = 0; dy = 0 } ] }
+
+-- Wave 59: a table beside floats (`m`: no `clear`, and a float of its context reaches below its
+-- top) is a block formatting context's root (CSS 2.1 9.5): it is laid out in the room the floats
+-- leave and placed beside them, or, when it does not fit there, laid out at the full width and
+-- placed below them.
+abbrev pub tph_ext2 : Ext → Bool → Ext
+tph_ext2 e m = record e { overflow = cond m 1 0; position = 0 }
+
+abbrev pub dt_lay : FM → ℕ → ℕ → Style → Ext → Bool → DS → Layout → DS
+dt_lay fm i j s e m ds lay = dt_1 fm i j lay ds (s32 (ph_id + ds.nph)) (step fm i ds.st (OpenX (tph_style s (right_of lay) lay.height) (tph_ext2 e m)) [])
+
+abbrev pub t_room : St → Style → Bool → ℕ
+t_room st s m = cond m (s32 (bfc_r st s - bfc_l st s)) st.cur.cw
+
+abbrev pub dt_pick : Run → ℕ → ℕ → Style → Ext → DS → Bool → Layout → Layout
+dt_pick R vh i s e ds m lay1 =
+    cond (m && ltb (t_room ds.st s m) (right_of lay1)) (R i ds.next ds.st.cur.cw vh ds.st.tx.s s e false false 1) lay1
+
+abbrev pub dt_m : FM → Run → List Item → ℕ → ℕ → ℕ → Style → Ext → DS → Bool → DS
+dt_m fm R items vh i j s e ds m =
+    dt_lay fm i j s e m ds (dt_pick R vh i s e ds m (R i ds.next (t_room ds.st s m) vh ds.st.tx.s s e false false 1))
+
+abbrev pub dt_go : FM → Run → List Item → ℕ → ℕ → ℕ → Style → Ext → DS → DS
+dt_go fm R items vh i j s e ds = dt_m fm R items vh i j s e ds (eqb e.clear 0 && any_meet ds.st.cur.bfc ds.st.flog (f_top ds.st.cur s) top_px)
+
+unfoldable pub d_table : FM → Run → List Item → ℕ → ℕ → ℕ → Style → Ext → DS → DS
+d_table fm R items vh i j s e ds = dt_go fm R items vh i j s e (record ds { st = bound ds.st })
+
+abbrev pub isblk : Style → Bool
+isblk s = (eqb s.display 1 || eqb s.display 4) || eqb s.display 5
+
+abbrev pub abs_rec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Bool → Style → Abs
+abs_rec lo hi anc sx sy ph blk fixed root = record { lo = lo; hi = hi; anc = anc; sx = sx; sy = sy; ph = ph; blk = blk; fixed = fixed; root = root }
+
+abbrev pub da_img : FM → ℕ → Style → ℕ → Bool → DS → ℕ → St → DS
+da_img fm i s k top ds id st1 = record ds {
+    nph = s32 (ds.nph + 1); st = st1;
+    abss = ds.abss ++ [ abs_rec i ds.next (lp_go noanc ds.anc) 0 0 id (isblk s) (eqb k 3 && top) st1.tx.s ] }
+
+unfoldable pub d_abs : FM → ℕ → Style → ℕ → Bool → DS → DS
+d_abs fm i s k top ds =
+    cond (eqb (length ds.st.line) 0)
+        (record ds { abss = ds.abss ++ [ abs_rec i ds.next (lp_go noanc ds.anc)
+            (cond (isblk s) ds.st.cur.cx (s32 (ds.st.cur.cx + ds.st.lw))) (l_top ds.st) 0 (isblk s) (eqb k 3 && top) ds.st.tx.s ] })
+        (da_img fm i s k top ds (s32 (ph_id + ds.nph)) (step fm i ds.st (Image 0 0 (s32 (ph_id + ds.nph))) []))
+
+abbrev pub dn_2 : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → Style → Ext → ℕ → ℕ → DS → DS
+dn_2 fm R items e vh top i s ex k j ds =
+    cond (eqb k 1 || eqb k 5) (d_ib fm R items e vh i j s ex k ds)
+        (cond (eqb k 4) (d_table fm R items vh i j s ex ds) (cond (eqb k 2 || eqb k 3) (d_abs fm i s k top ds) ds))
+
+abbrev pub dn_j : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → Style → Ext → ℕ → DS → ℕ → DS
+dn_j fm R items e vh top i s ex k ds j =
+    dn_2 fm R items e vh top i s ex k j
+        (record ds {
+            next = cond (ltb j e) (j + 1) e;
+            rels = cond (((eqb k 1 || eqb k 4) || eqb k 5) && isrel ex) (ds.rels ++ [ record { lo = i; hi = j; cw = ds.st.cur.cw } ]) ds.rels })
+
+unfoldable pub d_new : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → Style → Ext → ℕ → DS → DS
+d_new fm R items e vh top i s ex k ds = dn_j fm R items e vh top i s ex k ds (close_of items i e)
+
+abbrev pub d_open_k : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → Style → Ext → DS → ℕ → DS
+d_open_k fm R items e vh top i s ex ds k =
+    cond (eqb k 0) (d_plain fm items e i s ex ds)
+        (cond (eqb k 7)
+            (record ds { st = step fm i ds.st (OpenX (record s { display = 1 }) ex) (rest_of items i e); anc = anc_push ds.anc i false })
+            (d_new fm R items e vh top i s ex k ds))
+
+unfoldable pub d_open : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → Style → Ext → DS → DS
+d_open fm R items e vh top i s ex ds = d_open_k fm R items e vh top i s ex ds (cond (eqb ds.st.skip 0) (kind_of s ex) 0)
+
+abbrev pub ds_op : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → DS → Option (Style × Ext) → DS
+ds_op fm R items e vh top i ds None = d_other fm items e i ds
+ds_op fm R items e vh top i ds (Some p) = d_open fm R items e vh top i p.0 p.1 ds
+
+abbrev pub ds_item : FM → Run → List Item → ℕ → ℕ → Bool → ℕ → DS → Option Item → DS
+ds_item fm R items e vh top i ds None = ds
+ds_item fm R items e vh top i ds (Some it) = ds_op fm R items e vh top i ds (opened it)
+
+abbrev pub dstep : FM → Run → List Item → ℕ → ℕ → ℕ → Style → Ext → Bool → Bool → DS → ℕ → DS
+dstep fm R items lo e vh ovs ove ov top ds i =
+    cond (leb ds.next i)
+        (cond (eqb i lo && ov)
+            (record ds { st = step fm i ds.st (OpenX ovs ove) (rest_of items i e); anc = anc_push ds.anc i true })
+            (ds_item fm R items e vh top i ds (get_elem? items i)))
+        ds
+
+abbrev pub ds0 : ℕ → TS → ℕ → DS
+ds0 w t lo = record { st = init w t; subs = []; abss = []; rels = []; anc = []; nph = 0; next = lo }
+
+abbrev pub drun : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Style → Ext → Bool → Bool → DS
+drun fm R items lo e w vh root ovs ove ov top =
+    rfold (dstep fm R items lo e vh ovs ove ov top) (ds0 w (ts_of fm root ext0) lo) lo (e - lo)
+
+-- Wave 59: the page's height takes in every frag but fixed ones (positioned boxes inside nested
+-- runs and relative offsets included), as a browser's scrollable area does.
+abbrev pub fb_step : ℕ → Frag → ℕ
+fb_step m f = cond (not f.fix && ltb m (s32 (f.y + f.h))) (s32 (f.y + f.h)) m
+
+abbrev pub fbot_all : Layout → ℕ
+fbot_all l = foldl fb_step l.height l.frags
+
+abbrev pub grow_h : Layout → Layout
+grow_h l = record l { height = fbot_all l }
+
+abbrev pub df_abs : FM → Run → List Item → ℕ → ℕ → Bool → Layout → List Abs → Layout
+df_abs fm R items w vh top lay abss =
+    cond top (grow_h (place_abss fm R items w vh top lay abss)) (record (place_abss fm R items w vh top lay abss) { height = lay.height })
+
+abbrev pub df_fin : FM → Run → List Item → ℕ → ℕ → Bool → DS → Layout
+df_fin fm R items w vh top ds = df_abs fm R items w vh top (place_rels items (splice (finish ds.st) ds.subs) ds.rels) ds.abss
+
+abbrev pub dflow : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Style → Ext → Bool → Bool → Layout
+dflow fm R items lo hi w vh root ovs ove ov top =
+    df_fin fm R items w vh top (drun fm R items lo (ce items hi) w vh root ovs ove ov top)
+
+abbrev pub fo_with : FM → List Item → ℕ → ℕ → St → Option Item → St
+fo_with fm items i e st None = st
+fo_with fm items i e st (Some it) = step fm i st it (rest_of items i e)
+
+abbrev pub fo_step : FM → List Item → ℕ → ℕ → Style → Ext → Bool → St → ℕ → St
+fo_step fm items lo e ovs ove ov st i =
+    cond (eqb i lo && ov) (step fm i st (OpenX ovs ove) (rest_of items i e)) (fo_with fm items i e st (get_elem? items i))
+
+abbrev pub flow_only : FM → List Item → ℕ → ℕ → ℕ → Style → Style → Ext → Bool → Layout
+flow_only fm items lo hi w root ovs ove ov =
+    finish (rfold (fo_step fm items lo (ce items hi) ovs ove ov) (init w (ts_of fm root ext0)) lo (ce items hi - lo))
+
+-- THE DRIVER (fuel: how deep nested runs may go; then the machine alone).
+abbrev pub drive : FM → ℕ → List Item → Run
+drive fm zero items lo hi w vh root ovs ove ov top mode = flow_only fm items lo hi w root ovs ove ov
+drive fm (suc f) items lo hi w vh root ovs ove ov top mode =
+    cond (eqb mode 1) (table fm (drive fm f items) items lo hi w vh) (dflow fm (drive fm f items) items lo hi w vh root ovs ove ov top)
+
+abbrev pub drive_s : FM → ℕ → List Item → Run
+drive_s fm f items lo hi w vh root ovs ove ov top mode = drive fm (suc f) items lo hi w vh root ovs ove ov top mode
+
+-- LAYOUT_FULL: a page in a viewport vw × vh with root style `root`.
+abbrev pub layout_full : FM → List Item → ℕ → ℕ → Style → Layout
+layout_full fm items vw vh root =
+    cond (plain items) (layout fm items vw root) (drive fm 24 items 0 (length items) vw vh root root ext0 false true 0)
+
+pub layout_full-plain : (fm : FM) (items : List Item) (vw vh : ℕ) (root : Style) → plain items ≡ true → layout_full fm items vw vh root ≡ layout fm items vw root
+layout_full-plain fm items vw vh root p = rw p refl

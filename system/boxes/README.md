@@ -329,6 +329,63 @@ The painter (`display_list`) now paints every layer up to the highest of boxes *
 pieces (depth exactly one more: an inline-block's nested lines are skipped), and never paints
 kind 7.
 
+## Wave 59 (boxproof): what changed
+
+`src/compose.rt` was rewritten so that every function equals a spec function
+(`specs/Compose.antt`, about 1300 lines): **`layout_full ≡ specs.layout_full fm items vw vh root`**
+for every page, not only plain ones. The driver is the same composition as in wave 56, written
+so that each piece is a total function of its inputs:
+
+- the run is `rfold dstep` over the item indices (`rfold f s k n` = `f` applied at `k, k + 1,
+  …, k + n - 1`; lemma `rfold-step` in the default tactic); the driver state `DS` holds the
+  machine state, the waiting layouts (`Sub`), the absolutely positioned boxes (`Abs`), the
+  relatively positioned ones (`Rel`), the open ancestors (`Anc`), the next placeholder id and the
+  first item not yet skipped;
+- the recursion is `drive fm (suc f) items = cond (mode = 1) (table fm (drive fm f items) …)
+  (dflow fm (drive fm f items) …)`: every nested run (an inline-block, a table and its cells and
+  captions, a positioned box) is `drive` with one less fuel, passed to the step specs as a
+  function `R` (`Run`); fuel 0 is the machine alone (`flow_only`);
+- signed offsets (`left`, `top`, negative ones) are carried biased (`BIAS + v`, `bpos`, `bneg`,
+  `badd`, `bsub`, `addb`, all saturating), so the specs need no integers (only `zlayer` reads the
+  `i32` z-index);
+- **tokens**: an inline-block's placeholder on its line is now a word piece (kind 2, its image id,
+  `off` and `len` its nested text) and the nested run's text goes into the outer text there; a
+  table gets a 0 × 0 word frag (`push_token`, at the place its block frag will have) carrying the
+  table's text. `splice` replaces each token by its nested frags (text offsets moved by the
+  token's `off`); an inline-block's token then becomes the kind 7 frame as before. So the text
+  of a page is read in order, and the words keep tiling it (the base of item 2).
+
+Behaviour: pixel-identical to wave 56 on the model's random pages (300 plain and 600 wave-56
+seeds compared old model against new model, frags and pixels) except for one fix: an absolutely
+positioned box's placeholder is found by its id **and its item** (`static_of`): placeholder ids
+are numbered per run, so a nested inline-block could carry the same id and the static position
+was taken from it (seed 1000089: a fixed box 88 px too high). Other changes nobody sees: a table
+uses a placeholder id; frags' `off`/`len` of kind 7 frames and the order of `text` differ.
+
+Chrome fixes (wave 59, item 5; code, spec and model together, compared with headless Chrome on
+`file://` copies of the corpus pages):
+
+- **A table beside floats** (`dt_go`, `dt_m`, `t_room`, `tph_ext2`): with no `clear` and a float
+  of its context reaching below its top, a table is a block formatting context's root (CSS 2.1
+  9.5, 17.4): it is laid out in the room the floats leave (`bfc_r - bfc_l`) and placed beside
+  them (its placeholder has `overflow` 1, so `bfc_set` narrows its containing block), or, when
+  its content does not fit there, laid out at the full width and placed below them all. Before,
+  the table took the full width and overlapped the float. Table `width: auto` was already
+  shrink-to-fit capped by the containing block (`t_wc`: min(sum of maximum widths, available) and
+  at least the sum of minimum widths); the corpus difference came from the narrower containing
+  block beside floats and the wider DejaVu font.
+- **Page height** (`fbot_all`, `grow_h`): the page's height takes in every frag but fixed ones,
+  as a browser's scrollable area does, so an absolutely positioned box inside a nested run (a
+  dropdown menu in an inline-block, a cell) or a relatively shifted one is no longer cut at the
+  bottom of the page. This was the dropdown page's missing bottom border: the menu (`top: 100%`
+  of an inline-block) ended below the run's height, and the window ended there.
+- The caption text centring is the render UA sheet's (`caption{text-align:center}`), see
+  `system/render/README.md`.
+
+On the model's random pages 36 of 200 wave-56 seeds change (pages with tables after floats, or
+positioned boxes ending below the page); the model and the demo agree on all of them (0 frags
+differ on 260 pages).
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -370,12 +427,46 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   context, from `band-ok`, `clear-room`, `clear-none`, `clear-below`), `floats-fok` (recording a
   float that passes `fok` keeps `FloatsOk`), the chain `fi-emit` … `fi-final`.
 - `layout` (console font): the same four clauses.
+- Wave 59: `layout_full`'s first clause, **`result ≡ specs.layout_full fm items vw vh root`**,
+  for every page and font: every function of `compose.rt` equals its spec function (about 150
+  of them; 45 loop invariants in `proofs/Invariants.antt`, sizes `16f + c` for the 23 functions
+  of the recursion, seven `unfolding … grind_qf` answers in `proofs/Compose.antt`). Lemma
+  `layout_full-plain`: `plain items ≡ true → layout_full fm items vw vh root ≡ layout fm items vw
+  root`.
+- Wave 59: `layout_full`'s clause **`words`**, for every page and font: `words_text result.text
+  result.frags ≡ result.text`: the word frags show the layout's text, each byte once, in order
+  (theorem `layout_full-words`, `lemmas/Full.antt`; the code's `len()` gives the text's length
+  below 2^64, the theorem's one premise). Proof: the frags tile the text (`Tiled`, `TlS`: words in
+  frag order, each starting where the one before ended, offsets compared up to saturation at
+  2^64 - 1, `Eqs`); every run keeps the machine's `CI` with an inline-block's or table's token as
+  one word holding its nested run's text (`ci-atom_run`, `ci-push_token`); `drive-t` by induction
+  on the fuel: splicing nested runs that tile in at their tokens keeps the tiling (`splice-t`,
+  using `tls-mv`: moving a run's words by the token's offset), and so do relative offsets
+  (`place_rels-t`), absolutely positioned runs appended with their text (`place_abss-t`,
+  `tiled-add_sub_t`), tables (captions and cells appended with their text, cells moved
+  vertically, `table-t`) and the plain machine (`flow_only-t`, `layout-t`). Which bytes the text
+  holds (the visible text in document order, as `covered` says for plain pages) is **not**
+  proved for pages with the new features: a table's captions come first, an absolutely
+  positioned box's text after its run's.
+- Wave 59, about `specs.layout_full`'s pieces (`lemmas/Geom.antt`; lemmas, not `ensures`
+  clauses, since they speak of a table's cells and a positioned box inside the spec):
+  - **`cells-apart`**: two cells of a row, the first in column c1 spanning up to column b1 ≤ c2,
+    the second in column c2, get slots (left `t_colx colw ncol sp` at the column, width `rc_wk`,
+    as `row_cell` uses them) with `x1 + w1 + spacing ≤ x2`, when column c2 starts below 2^40;
+    via `colx-at` (the positions are `cxp`: spacing, then each column and a spacing) and
+    `cxp-sum`/`cs-run` (no saturation below 2^40). That `t_scan` gives the cells of a row such
+    columns is not proved (it is how `col_add` numbers them).
+  - **`row_one-y`**, **`rows-ordered`**: the next row starts at `s32 (s32 (y + rh) + s32 sp)`
+    with `rh` the row's height (its frame is at y with that height), which is `y + rh + sp`
+    below 2^32 - 1: rows are stacked in order, apart by the spacing.
+  - **`abs_x-left`**: with `left` = L px, an absolutely positioned box's border box starts at
+    `cb.x + L + margin-left` (its margin box at the containing block's padding edge + L), below
+    2^32 - 1; **`abs_u-width`**: with `width` given, its content width is `used_w`.
 - Wave 56: `layout_full`'s clauses **`plain`**, **`placed`**, **`covered`**, **`floats`**,
   **`clear`**, each conditional on `specs.plain items ≡ true` (`specs/Compose.antt`: no element
   with `display` 2 or ≥ 5 and no `position` other than static): then the result is
   `specs.layout fm items vw root` and the four theorems above hold for it. Proved by unfolding
-  (`plain ≡ specs.plain`, loop invariant `compose-plain`). **For pages that use the new
-  features nothing is proved about placement or coverage** (see "only tested").
+  (`plain ≡ specs.plain`, loop invariant `compose-plain`).
 - Wave 56: `hit_at`'s clauses: `result ≡ specs.hit_at x y sy frags` (`= hit x y (fixed_all sy
   frags)`, `fixed_all` moving each `fix` frag down `sy`) and **`deepest`**: `specs.Deepest x y
   (fixed_all sy frags) result` (proof `hit-hit_at-returns-clause-deepest` in
@@ -401,6 +492,15 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
 Machine invariants used: `Inv` (`lemmas/Block.antt`: each open block frame's level is a forest
 ending at its cursor, the innermost level too, and the line being filled fits or cannot break:
 `LOk`), `CI` (`lemmas/Cover.antt`: the words emitted and those on the line tile the text read).
+
+### The theorems' wording, wave 56 → wave 59
+
+| clause | wave 56 | wave 59 |
+|---|---|---|
+| `layout_full`: first clause | `result ≡ specs.layout_full …` held only through `plain` (no spec function for the rest) | `result ≡ specs.layout_full fm items vw vh root` on every page (`specs.layout_full` now specifies tables, inline-blocks and positioning) |
+| `layout_full`: plain, placed, covered, floats, clear | `specs.plain items ≡ true → …` | unchanged |
+| `layout_full`: words | did not exist | `words_text result.text result.frags ≡ result.text` (no premise) |
+| `layout_with`, `layout`, `hit`, `hit_at`, `display_list`, `paint_list` | as below | unchanged |
 
 ### The theorems' wording, wave 53 → wave 56
 
@@ -497,8 +597,8 @@ formatting context's root).
 - **Wave 56, only tested (no theorem)**: everything `layout_full` does on a page that is not
   `plain`: that inline-blocks, tables, positioned boxes are placed as described above; that the
   cells of a row do not overlap and stay inside the table horizontally, that rows do not overlap,
-  that every word of a cell lies in its cell; that every text byte is still shown once (the
-  `covered` statement) when nested runs are spliced; that a fixed box stays put under scroll
+  that every word of a cell lies in its cell; that the text the words show (each byte once, in
+  order: proved in wave 59, `words`) is the visible text of the items; that a fixed box stays put under scroll
   (painting with scroll 0 is in the code, not in a theorem); that `distribute` sums to the
   table's inner width. Evidence:
   - `model/model.py` ports `layout_full` (`drive`, `table`, `place_abs`, …) and the new painter;
@@ -513,6 +613,16 @@ formatting context's root).
     `w56_relative`, `w56_absolute`, `w56_fixed`, `w56_hit_fixed`, `w56_hit_unscrolled`.
   - render's corpus pages (form, data table, card grid, fixed header with badge, dropdown)
     against headless Chrome (render's README).
+- **Wave 59, only tested (no theorem)**: of item 3, the lemmas of `lemmas/Geom.antt` cover two
+  cells' slots in a row, rows stacked in order, an absolute box's left edge and given width; not
+  proved: that nested inline-block frags stay inside their kind 7 frame, that a fixed box ignores
+  scroll and a relative one is its static place shifted (stated in the spec, `fixup`,
+  `shift_tree`, not as lemmas), that the cells stay inside the table horizontally, that
+  `distribute` sums to the inner width, and that the flow around the new boxes still satisfies
+  `Placed`/`FloatsOk`/`LinesClear` (proved for plain pages only). Item 5's behaviour (a table
+  beside floats, the page height, the caption's centring) is tested: model and demo identical on
+  seeds 1-60 and 1000000-1000199 (0 of 189803 frags differ), and the corpus pages against headless
+  Chrome (`file://`, contact sheet in the wave's scratch directory).
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
@@ -529,11 +639,10 @@ formatting context's root).
   the same layer paints in document order.
 - **Clearance and containment are not theorems** (see "only tested"), nor is "a block
   formatting context's box misses the floats of its context".
-- **Wave 56: no theorem for the new features** (see "only tested"). `layout_full` has no spec
-  function for non-plain pages (it is not `specs.layout` of anything); a spec would need the
-  machine's state to carry nested runs (`Placed` with a forest inside a piece) and a `covered`
-  invariant across splicing. The theorems that stay unconditional are `hit`/`hit_at` `deepest`
-  and `display_list` `inside`.
+- **Wave 56 features, wave 59 state**: `layout_full ≡ specs.layout_full` on every page and the
+  words tile the text (`words`), but placement (`Placed`, `FloatsOk`, `LinesClear` with nested
+  runs) and the identity of the text (which bytes, in document order) are proved for plain pages
+  only (see "only tested").
 - **Tables, missing**: `rowspan` (cells span one row), `border-collapse` (always separate),
   `table-layout: fixed` (always automatic), `vertical-align: baseline` for cells (laid out as
   top), percentage cell/column widths (auto), `<col>` widths (columns are skipped), caption
@@ -546,6 +655,9 @@ formatting context's root).
   inline-block, table cell or absolute box act as absolute; `clip`, `overflow` on the
   containing block does not clip positioned descendants by containing block (they are clipped
   by their flow ancestors' frags); absolute frags come after the flow's (not in post-order).
+  Wave 59: a table beside floats has a placeholder with `overflow` 1, so an absolutely positioned
+  box inside it is clipped to the table's box; a table that does not fit beside the floats goes
+  below them all (Chrome may also place it lower beside a shorter float).
 - **Inline-block, simplifications**: its preferred width uses `fl_u` (the float rule, with its
   simplifications above); its baseline is its last line's in layer 0; `vertical-align` lengths
   are absent.
@@ -640,8 +752,23 @@ Wave 56 (each built with `tools/rbuild build //boxes:boxes`, then reverted; scri
 | T2: relative offsets ignored for boxes (`shift_tree(l, q, 0, 0, zl)`) | none | **builds**; `w56_relative` and `w56_absolute` fail |
 | T3: an inline-block's baseline is its bottom edge | none | **builds**; `w56_inline_block` fails |
 
-T1-T3 show what "only tested" means here: nothing in the build checks the new layout; the unit
-tests and the model cross-check do.
+T1-T3 show what "only tested" meant in wave 56: nothing in the build checked the new layout;
+the unit tests and the model cross-check did.
+
+Wave 59 (code only, the spec left as it is, each checked with `tools/rbuild run
+//boxes:boxes.dev -- --only compose-<fn>`, then reverted):
+
+| mutation | theorem | result |
+|---|---|---|
+| T1: `t_colx` without `sp` (`x = 0`, `x = cut40(sa(x, colw[j]))`) | `layout_full ≡ specs.layout_full` | fails: goal of `compose-t_colx` unproved |
+| T2: `place_rel` calls `shift_tree(l, q, 0, 0, zl)` | `layout_full ≡ specs.layout_full` | fails: goal of `compose-place_rel` unproved |
+| T3: an inline-block's baseline is its bottom (`last_base` replaced by `h`) | `layout_full ≡ specs.layout_full` | fails: goal of `compose-nest` unproved |
+
+T1-T3 now fail the build: the code of every page equals the spec, so a change of the code alone
+leaves a goal unproved. A change made in code and spec together is caught only where a theorem
+speaks of it: T1 in both (`cx_step` and the code without the spacing after each column) fails
+in `cx-run` (`lemmas/Geom.antt`, which `colx-at` and `cells-apart` use); T2 and T3 in both would
+build (no theorem states relative offsets or inline-block baselines; not run).
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
