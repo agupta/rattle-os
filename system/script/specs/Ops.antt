@@ -26,7 +26,7 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CInst, Value, V
     A_CODEPOINTAT, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT, A_FLATMAP, A_ENTRIES,
     A_KEYS, A_VALUES, A_TRIMLEFT, A_TRIMRIGHT, A_LOCALECOMPARE, A_M_READ_ONLY, A_M_NOT_EXT, A_M_NO_DELETE,
     N_DEFINEPROPERTY, N_DEFINEPROPERTIES, N_GETOWNPROPDESC, N_GETOWNPROPDESCS, N_SEAL, N_PREVENTEXT, N_ISSEALED, N_ISEXTENSIBLE,
-    A_H_TOPRIM, A_VALUEOF, A_M_SYMBOL
+    A_H_TOPRIM, A_VALUEOF, A_M_SYMBOL, A_STACK, N_REFERENCEERROR, N_SYNTAXERROR, A_CAPTURESTACK, N_CAPTURESTACK
 from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, magnitude
 from Rattle.script.specs.Heap use alloc, set_prop, new_str, str_at, tick, kind, count, elem_at, bytes_eq,
     prop_in, prop_at, set_elem, push_elem, pop_elem, proto, mk_prop, attr_prop, lock_level, extensible, def_prop
@@ -75,13 +75,99 @@ abbrev pub ok_then : {H : Type 0} → Bool × St H → (St H → St H × Done) �
 ok_then (true, st) k = k st
 ok_then (false, st) _ = (st, DHalt H_HEAP)
 
--- Throwing a new error object `{ name, message }` (name and msg are strings of the heap).
+abbrev pub has_link : {H : Type 0} → St H → ℕ → Value → ℕ → (ℕ → Value → Bool) → Bool
+has_link st c (VRef p) t rest = ltb p c && eqb (kind st p) K_OBJ && (eqb p t || rest p (proto st p))
+has_link _ _ _ _ _ = false
+
+abbrev pub chain_has : {H : Type 0} → ℕ → St H → ℕ → Value → ℕ → Bool
+chain_has zero _ _ _ _ = false
+chain_has (suc f) st c v t = has_link st c v t (λ p w. chain_has f st p w t)
+
+abbrev pub on_chain : {H : Type 0} → St H → Value → ℕ → Bool
+on_chain st (VRef o) t = eqb (kind st o) K_OBJ && chain_has (length st.cells + 1) st o (proto st o) t
+on_chain _ _ _ = false
+
+-- ---- (Wave 49) Errors
+--
+-- The prototypes of the error kinds are objects the engine makes when it starts (`St.errs`):
+-- `Error.prototype` (index 0), then those of TypeError, RangeError, ReferenceError and
+-- SyntaxError, each with `name`, `message` "" and `constructor` (none enumerable). An error is an
+-- object whose chain reaches `Error.prototype`; it has its own `message` and `stack` (not
+-- enumerable) and inherits `name`.
+abbrev pub err_index : ℕ → ℕ
+err_index a = cond (eqb a A_TYPEERROR) 1 (cond (eqb a A_RANGEERROR) 2 (cond (eqb a A_REFERENCEERROR) 3
+    (cond (eqb a A_SYNTAXERROR) 4 0)))
+
+-- The prototype of the errors named a (`Object.prototype` if the engine made none).
+abbrev pub err_proto : {H : Type 0} → St H → ℕ → Value
+err_proto st a = cond (ltb (err_index a) (length st.errs)) (VRef (get_or st.errs (err_index a) 0)) (VNative N_OBJECT_PROTO)
+
+-- Whether v is an error.
+unfoldable pub is_error : {H : Type 0} → St H → Value → Bool
+is_error st v = ltb 0 (length st.errs) && on_chain st v (get_or st.errs 0 0)
+
+-- Property k of object c along links to objects only (as `obj_lookup`, but a built-in prototype
+-- ends the walk).
+abbrev pub found_own : {H : Type 0} → St H → ℕ → Option ℕ → Option Value → Option Value
+found_own st c (Some i) _ = Some (prop_at st c i).val
+found_own _ _ None o = o
+
+abbrev pub ref_go : {H : Type 0} → ℕ → St H → ℕ → Value → List ℕ → Option Value
+ref_go zero _ _ _ _ = None
+ref_go (suc f) st c (VRef p) k =
+    cond (ltb p c && eqb (kind st p) K_OBJ)
+        (found_own st p (prop_in st p k) (ref_go f st p (proto st p) k)) None
+ref_go (suc _) _ _ _ _ = None
+
+abbrev pub ref_lookup : {H : Type 0} → St H → ℕ → List ℕ → Option Value
+ref_lookup st c k = found_own st c (prop_in st c k) (ref_go (length st.cells + 1) st c (proto st c) k)
+
+-- The bytes of a string found, else b.
+abbrev pub str_or : {H : Type 0} → St H → Option Value → List ℕ → List ℕ
+str_or st (Some (VStr s)) _ = str_at st s
+str_or _ _ b = b
+
+-- Error.prototype.toString's text: `name: message`, either alone if the other is empty.
+abbrev pub err_line : List ℕ → List ℕ → List ℕ
+err_line nb mb = cond (eqb (length nb) 0) mb (cond (eqb (length mb) 0) nb ((nb ++ [ 58, 32 ]) ++ mb))
+
+-- An error's `stack`: its line, then `    at <anonymous>` (no frames are kept).
+unfoldable pub stack_text : List ℕ → List ℕ → List ℕ
+stack_text nb mb = err_line nb mb ++ [ 10, 32, 32, 32, 32, 97, 116, 32, 60, 97, 110, 111, 110, 121, 109, 111, 117, 115, 62 ]
+
+-- The text of error c: its `name` (default "Error") and `message` (default empty), when strings.
+unfoldable pub error_text : {H : Type 0} → St H → ℕ → List ℕ
+error_text st c = err_line (str_or st (ref_lookup st c (str_at st A_NAME)) (str_at st A_ERROR))
+    (str_or st (ref_lookup st c (str_at st A_MESSAGE)) [])
+
+-- Throwing a new error named name with message msg (strings of the heap): an object whose
+-- prototype is that of its kind, with its own `message` and `stack` (wave 49; before, its own
+-- `name` and `message`, enumerable, and no prototype of its kind).
 abbrev pub throw_error : {H : Type 0} → St H → ℕ → ℕ → St H × Done
 throw_error st name msg =
-    alloc_then (alloc st (CObj [])) (λ st1 c.
-    ok_then (set_prop st1 c A_NAME (VStr name)) (λ st2.
-    ok_then (set_prop st2 c A_MESSAGE (VStr msg)) (λ st3.
-    (st3, DThrow (VRef c)))))
+    alloc_then (new_str st (stack_text (str_at st name) (str_at st msg))) (λ st1 s.
+    alloc_then (alloc st1 (CInst (err_proto st1 name)
+        (attr_prop A_MESSAGE (VStr msg) true false true ∷ attr_prop A_STACK (VStr s) true false true ∷ []))) (λ st2 c.
+    (st2, DThrow (VRef c))))
+
+-- (Wave 49) The error constructors, and the index of their prototypes in `St.errs`.
+abbrev pub is_err_native : ℕ → Bool
+is_err_native n = eqb n N_ERROR || eqb n N_TYPEERROR || eqb n N_RANGEERROR || eqb n N_REFERENCEERROR || eqb n N_SYNTAXERROR
+
+abbrev pub err_native_index : ℕ → ℕ
+err_native_index n = cond (eqb n N_TYPEERROR) 1 (cond (eqb n N_RANGEERROR) 2 (cond (eqb n N_REFERENCEERROR) 3
+    (cond (eqb n N_SYNTAXERROR) 4 0)))
+
+-- `v instanceof E` for an error constructor E (wave 49): E.prototype is on v's chain.
+abbrev pub error_inst : {H : Type 0} → St H → Value → ℕ → Bool
+error_inst st v n = ltb (err_native_index n) (length st.errs) && on_chain st v (get_or st.errs (err_native_index n) 0)
+
+-- `E.prototype` for an error constructor E.
+abbrev pub err_native_proto : {H : Type 0} → St H → ℕ → Value
+err_native_proto st n = cond (ltb (err_native_index n) (length st.errs)) (VRef (get_or st.errs (err_native_index n) 0)) VUndef
+
+abbrev pub prototype_bytes : List ℕ
+prototype_bytes = [ 112, 114, 111, 116, 111, 116, 121, 112, 101 ]
 
 abbrev pub range_error : {H : Type 0} → St H → St H × Done
 range_error st = throw_error st A_RANGEERROR A_M_RANGE
@@ -139,7 +225,8 @@ text_with _ st out (VStr s) = (st, out ++ str_at st s, 0)
 text_with arr st out (VRef c) =
     cond (eqb (kind st c) K_ARR) (arr st out c)
         (cond (eqb (kind st c) K_FUN) (st, out ++ str_at st A_FUNCTION_TEXT, 0)
-            (cond (eqb (kind st c) K_BOUND) (st, out ++ str_at st A_NATIVE_TEXT, 0) (st, out ++ str_at st A_OBJECT_TEXT, 0)))
+            (cond (eqb (kind st c) K_BOUND) (st, out ++ str_at st A_NATIVE_TEXT, 0)
+                (cond (is_error st (VRef c)) (st, out ++ error_text st c, 0) (st, out ++ str_at st A_OBJECT_TEXT, 0))))
 text_with _ st out (VNative k) = (st, out ++ str_at st (cond (leb N_FIRST_FN k) A_NATIVE_TEXT A_OBJECT_TEXT), 0)
 text_with _ st out (VHost _) = (st, out ++ str_at st A_NATIVE_TEXT, 0)
 
@@ -481,7 +568,10 @@ or_object st k v = undef_or v (member_in st M_OBJ object_methods k)
 -- also the methods of functions, of a built-in prototype its methods.
 abbrev pub native_get : {H : Type 0} → St H → ℕ → List ℕ → Value
 native_get st ns k =
-    cond (leb N_FIRST_FN ns) (undef_or (native_member ns k) (or_object st k (member_in st M_FUN function_methods k)))
+    cond (leb N_FIRST_FN ns)
+        (cond (is_err_native ns && bytes_eq k prototype_bytes) (err_native_proto st ns)
+        (cond (eqb ns N_ERROR && bytes_eq k (str_at st A_CAPTURESTACK)) (VNative N_CAPTURESTACK)
+            (undef_or (native_member ns k) (or_object st k (member_in st M_FUN function_methods k)))))
     (cond (eqb ns N_OBJECT_PROTO) (member_in st M_OBJ object_methods k)
     (cond (eqb ns N_ARRAY_PROTO) (or_object st k (member_in st M_ARR array_methods k))
     (cond (eqb ns N_STRING_PROTO) (or_object st k (member_in st M_STR string_methods k))
@@ -568,13 +658,6 @@ abbrev pub binop_hooked : {H : Type 0} → ℕ → St H → ℕ → Value → Va
 binop_hooked d st op a b = cond (prim_hook st op a b) None (binop d st op a b)
 
 -- Whether object t is on the chain from prototype v of cell c (at most f links).
-abbrev pub has_link : {H : Type 0} → St H → ℕ → Value → ℕ → (ℕ → Value → Bool) → Bool
-has_link st c (VRef p) t rest = ltb p c && eqb (kind st p) K_OBJ && (eqb p t || rest p (proto st p))
-has_link _ _ _ _ _ = false
-
-abbrev pub chain_has : {H : Type 0} → ℕ → St H → ℕ → Value → ℕ → Bool
-chain_has zero _ _ _ _ = false
-chain_has (suc f) st c v t = has_link st c v t (λ p w. chain_has f st p w t)
 
 -- The `prototype` of closure c, made when first read: a new object `{ constructor: c }`, stored
 -- as c's property; (wave 49) `constructor` is not enumerable, as in a function's
@@ -823,29 +906,17 @@ has_key _ st _ _ = type_error st A_M_UNSUPPORTED
 
 -- ---- `instanceof`
 
--- An error object made by the built-ins has its `name` (an atom) as own property; `e instanceof
--- Error` holds for the five error names, `TypeError` and `RangeError` for their own.
-abbrev pub name_matches : ℕ → Value → Bool
-name_matches n (VStr s) =
-    cond (eqb n N_ERROR) (eqb s A_ERROR || eqb s A_TYPEERROR || eqb s A_RANGEERROR || eqb s A_REFERENCEERROR || eqb s A_SYNTAXERROR)
-        (cond (eqb n N_TYPEERROR) (eqb s A_TYPEERROR) (eqb s A_RANGEERROR))
-name_matches _ _ = false
 
-abbrev pub error_named : {H : Type 0} → St H → Value → ℕ → Bool
-error_named st (VRef c) n = eqb (kind st c) K_OBJ && name_matches n (own_or st c (prop_in st c (str_at st A_NAME)) VUndef)
-error_named _ _ _ = false
 
--- `v instanceof C` for a built-in C: `Array` holds for arrays, `Object` for any object, the error
--- constructors as above, anything else never.
+-- `v instanceof C` for a built-in C: `Array` holds for arrays, `Object` for any object, (wave 49)
+-- an error constructor when its prototype is on v's chain (`error_inst`; before wave 49, by
+-- the own `name`), anything else never.
 abbrev pub native_instance : {H : Type 0} → St H → Value → ℕ → Bool
 native_instance st v n =
     cond (eqb n N_ARRAY) (is_array_value st v)
     (cond (eqb n N_OBJECT) (is_object v)
-    (cond (eqb n N_ERROR || eqb n N_TYPEERROR || eqb n N_RANGEERROR) (error_named st v n) false))
+    (cond (is_err_native n) (error_inst st v n) false))
 
-abbrev pub on_chain : {H : Type 0} → St H → Value → ℕ → Bool
-on_chain st (VRef o) t = eqb (kind st o) K_OBJ && chain_has (length st.cells + 1) st o (proto st o) t
-on_chain _ _ _ = false
 
 abbrev pub instance_proto : {H : Type 0} → St H → Value → Value → St H × Done
 instance_proto st v (VRef t) = (st, DNormal (VBool (on_chain st v t)))

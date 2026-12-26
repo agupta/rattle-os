@@ -135,8 +135,7 @@ class @P {
     return new @P((res, rej) => {
       const items = @list(xs); const errs = []; let left = 1;
       const fail = () => {
-        const e = new Error("All promises were rejected");
-        e.name = "AggregateError"; e.errors = errs; rej(e);
+        rej(new AggregateError(errs, "All promises were rejected"));
       };
       for (let i = 0; i < items.length; i++) {
         errs.push(undefined); left++;
@@ -257,6 +256,15 @@ function @fr(r, then) {
   if (s[0] === 4) return s[1];
   return s;
 }
+
+// AggregateError (wave 49): an Error with `errors`, the values of the iterable given.
+class AggregateError extends Error {
+  constructor(errors, message, options) {
+    super(message, options);
+    Object.defineProperty(this, "errors", { value: Array.from(errors), writable: true, configurable: true });
+  }
+}
+Object.defineProperty(AggregateError.prototype, "name", { value: "AggregateError", writable: true, configurable: true });
 
 // Symbols (wave 43) are strings that start with U+E000 (no source text can write one):
 // `typeof` gives "symbol" and `Object.keys`, `for … in`, `Object.entries`/`values` and

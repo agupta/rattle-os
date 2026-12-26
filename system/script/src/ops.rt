@@ -206,6 +206,11 @@ pub fn put_text<H: Host>(st: &mut St<H>, out: &mut Vec<u8>, v: Value, d: usize) 
             } else if k == K_BOUND {
                 out.extend_from_slice(str_of(st, A_NATIVE_TEXT));
                 return 0;
+            } else if is_error(st, v) {
+                // (Wave 49) An error's text is `name: message`.
+                let t = error_text(st, c);
+                out.extend_from_slice(t.as_slice());
+                return 0;
             } else {
                 out.extend_from_slice(str_of(st, A_OBJECT_TEXT));
                 return 0;
@@ -267,17 +272,146 @@ pub fn throw_error<H: Host>(st: &mut St<H>, name: usize, msg: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.throw_error st.old name msg }
 {
-    let c = match alloc(st, Cell::CObj(Vec::new())) {
+    let text = stack_text(str_of(st, name), str_of(st, msg));
+    let s = match new_str(st, text) {
+        Some(s) => s,
+        None => return Done::DHalt(H_HEAP),
+    };
+    let link = err_proto(st, name);
+    let mut ps = Vec::new();
+    ps.push(Entry { key: A_MESSAGE, val: Value::VStr(msg), writable: true, enumerable: false, configurable: true });
+    ps.push(Entry { key: A_STACK, val: Value::VStr(s), writable: true, enumerable: false, configurable: true });
+    let c = match alloc(st, Cell::CInst(link, ps)) {
         Some(c) => c,
         None => return Done::DHalt(H_HEAP),
     };
-    if !set_prop(st, c, A_NAME, Value::VStr(name)) {
-        return Done::DHalt(H_HEAP);
-    }
-    if !set_prop(st, c, A_MESSAGE, Value::VStr(msg)) {
-        return Done::DHalt(H_HEAP);
-    }
     Done::DThrow(Value::VRef(c))
+}
+
+/// (Wave 49) The index in `St.errs` of the prototype of the errors named a.
+fn err_index(a: usize) -> usize
+    ensures { result ≡ specs.err_index a }
+{
+    if a == A_TYPEERROR { 1 }
+    else if a == A_RANGEERROR { 2 }
+    else if a == A_REFERENCEERROR { 3 }
+    else if a == A_SYNTAXERROR { 4 }
+    else { 0 }
+}
+
+/// The prototype of the errors named a.
+pub fn err_proto<H: Host>(st: &St<H>, a: usize) -> Value
+    ensures { result ≡ specs.err_proto st.now a }
+{
+    let i = err_index(a);
+    if i < st.errs.len() { Value::VRef(st.errs[i]) } else { Value::VNative(N_OBJECT_PROTO) }
+}
+
+/// Whether v is an error (its chain reaches `Error.prototype`).
+pub fn is_error<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.is_error st.now v }
+{
+    if st.errs.len() == 0 {
+        return false;
+    }
+    on_chain(st, v, st.errs[0])
+}
+
+/// Whether object t is on v's chain (`specs.on_chain`).
+pub fn on_chain<H: Host>(st: &St<H>, v: Value, t: usize) -> bool
+    ensures { result ≡ specs.on_chain st.now v t }
+{
+    match v {
+        Value::VRef(o) => kind(st, o) == K_OBJ && chain_has(st, o, proto(st, o), t),
+        _ => false,
+    }
+}
+
+/// `name: message`, either alone if the other is empty.
+pub fn err_line(nb: &[u8], mb: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.err_line nb.now mb.now }
+{
+    let mut out = Vec::new();
+    if nb.len() == 0 {
+        out.extend_from_slice(mb);
+        return out;
+    }
+    if mb.len() == 0 {
+        out.extend_from_slice(nb);
+        return out;
+    }
+    out.extend_from_slice(nb);
+    out.push(58);
+    out.push(32);
+    out.extend_from_slice(mb);
+    out
+}
+
+/// An error's `stack` text.
+pub fn stack_text(nb: &[u8], mb: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.stack_text nb.now mb.now }
+{
+    let mut out = err_line(nb, mb);
+    out.extend_from_slice(b"\n    at <anonymous>");
+    out
+}
+
+/// Property k of object c along links to objects only (`specs.ref_lookup`).
+pub fn ref_lookup<H: Host>(st: &St<H>, c: usize, k: &[u8]) -> Option<Value>
+    ensures { result ≡ specs.ref_lookup st.now c k.now }
+{
+    match prop_in(st, c, k) {
+        Some(i) => Some(prop_at(st, c, i).val),
+        None => ref_chain(st, c, proto(st, c), k),
+    }
+}
+
+fn ref_chain<H: Host>(st: &St<H>, c: usize, v: Value, k: &[u8]) -> Option<Value>
+    ensures { result ≡ specs.ref_go (length st.now.cells + 1) st.now c v k.now }
+{
+    let mut cur = c;
+    let mut w = v;
+    let mut fuel = st.cells.len() + 1;
+    while fuel > 0 {
+        match w {
+            Value::VRef(p) => {
+                if p < cur && kind(st, p) == K_OBJ {
+                    match prop_in(st, p, k) {
+                        Some(i) => return Some(prop_at(st, p, i).val),
+                        None => {}
+                    }
+                    w = proto(st, p);
+                    cur = p;
+                    fuel -= 1;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The bytes of a string found, else b.
+fn str_or<H: Host>(st: &St<H>, f: Option<Value>, b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.str_or st.now f b.now }
+{
+    let mut out = Vec::new();
+    match f {
+        Some(Value::VStr(s)) => out.extend_from_slice(str_of(st, s)),
+        _ => out.extend_from_slice(b),
+    }
+    out
+}
+
+/// The text of error c (`specs.error_text`).
+pub fn error_text<H: Host>(st: &St<H>, c: usize) -> Vec<u8>
+    ensures { result ≡ specs.error_text st.now c }
+{
+    let nb = str_or(st, ref_lookup(st, c, str_of(st, A_NAME)), str_of(st, A_ERROR));
+    let mb = str_or(st, ref_lookup(st, c, str_of(st, A_MESSAGE)), b"");
+    err_line(nb.as_slice(), mb.as_slice())
 }
 
 pub fn range_error<H: Host>(st: &mut St<H>) -> Done
@@ -957,10 +1091,49 @@ fn native_get<H: Host>(st: &St<H>, ns: usize, k: &[u8]) -> Value
         }
         return m;
     }
+    if is_err_native(ns) && bytes_eq(k, b"prototype") {
+        return err_native_proto(st, ns);
+    }
+    if ns == N_ERROR && bytes_eq(k, str_of(st, A_CAPTURESTACK)) {
+        return Value::VNative(N_CAPTURESTACK);
+    }
     match m {
         Value::VUndef => or_object(st, k, function_member(st, k)),
         _ => m,
     }
+}
+
+/// (Wave 49) Whether n is an error constructor.
+pub fn is_err_native(n: usize) -> bool
+    ensures { result ≡ specs.is_err_native n }
+{
+    n == N_ERROR || n == N_TYPEERROR || n == N_RANGEERROR || n == N_REFERENCEERROR || n == N_SYNTAXERROR
+}
+
+fn err_native_index(n: usize) -> usize
+    ensures { result ≡ specs.err_native_index n }
+{
+    if n == N_TYPEERROR { 1 }
+    else if n == N_RANGEERROR { 2 }
+    else if n == N_REFERENCEERROR { 3 }
+    else if n == N_SYNTAXERROR { 4 }
+    else { 0 }
+}
+
+/// `E.prototype` for an error constructor E.
+fn err_native_proto<H: Host>(st: &St<H>, n: usize) -> Value
+    ensures { result ≡ specs.err_native_proto st.now n }
+{
+    let i = err_native_index(n);
+    if i < st.errs.len() { Value::VRef(st.errs[i]) } else { Value::VUndef }
+}
+
+/// `v instanceof E` for an error constructor E.
+fn error_inst<H: Host>(st: &St<H>, v: Value, n: usize) -> bool
+    ensures { result ≡ specs.error_inst st.now v n }
+{
+    let i = err_native_index(n);
+    i < st.errs.len() && on_chain(st, v, st.errs[i])
 }
 
 /// v as an `Option`: None for undefined.
@@ -1481,34 +1654,6 @@ pub fn has_key<H: Host>(st: &mut St<H>, key: Value, v: Value, d: usize) -> Done
     }
 }
 
-/// Whether v is an error object of the built-ins named for constructor n (`specs.error_named`).
-fn error_named<H: Host>(st: &St<H>, v: Value, n: usize) -> bool
-    ensures { result ≡ specs.error_named st.now v n }
-{
-    let c = match v {
-        Value::VRef(c) => c,
-        _ => return false,
-    };
-    if kind(st, c) != K_OBJ {
-        return false;
-    }
-    let name = match prop_in(st, c, str_of(st, A_NAME)) {
-        Some(i) => prop_at(st, c, i).val,
-        None => Value::VUndef,
-    };
-    match name {
-        Value::VStr(s) => {
-            if n == N_ERROR {
-                s == A_ERROR || s == A_TYPEERROR || s == A_RANGEERROR || s == A_REFERENCEERROR || s == A_SYNTAXERROR
-            } else if n == N_TYPEERROR {
-                s == A_TYPEERROR
-            } else {
-                s == A_RANGEERROR
-            }
-        }
-        _ => false,
-    }
-}
 
 /// `v instanceof f`.
 pub fn instance_of<H: Host>(st: &mut St<H>, v: Value, f: Value) -> Done
@@ -1552,8 +1697,8 @@ pub fn instance_of<H: Host>(st: &mut St<H>, v: Value, f: Value) -> Done
                     Value::VHost(_) => true,
                     _ => false,
                 }
-            } else if n == N_ERROR || n == N_TYPEERROR || n == N_RANGEERROR {
-                error_named(st, v, n)
+            } else if is_err_native(n) {
+                error_inst(st, v, n)
             } else {
                 false
             };

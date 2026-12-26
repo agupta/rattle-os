@@ -113,7 +113,7 @@ budget does not drain. `pending_jobs()` is what is left; after `add_steps`, `run
 names (async functions and generators use them). A program naming none of them runs exactly as
 before (no prelude, the same steps and heap). The prelude has: the constructor (executor run at
 once; a throw rejects), `then`/`catch`/`finally`, `Promise.resolve`/`reject`/`withResolvers`/
-`all`/`allSettled`/`race`/`any` (`AggregateError` is an `Error` named so, with `errors`), thenable
+`all`/`allSettled`/`race`/`any` (rejecting with an `AggregateError`, wave 49), thenable
 adoption in a separate job (NewPromiseResolveThenableJob), self-resolution as a TypeError, and
 the job ordering of ECMAScript (checked against node by `corpus/promises.js`,
 `corpus/microtasks.js`).
@@ -676,12 +676,27 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   symbol throws (StringToNumber is UNSPECIFIED, so that is tested only). `Date` gained
   `@@toPrimitive`, `toString`, `toDateString`, `toTimeString`, `toUTCString` in the prelude.
 
+- **Errors**: `St.errs` holds the error prototypes `run::setup` makes. Restated specs:
+  `throw_error` (an object whose prototype is its kind's, `err_proto`, with own `message` and
+  `stack`, `stack_text`, not enumerable; before, own enumerable `name` and `message`), so every
+  error the engine throws changes shape; `make_error` adds `cause` (`cause_on`);
+  `native_instance` uses `error_inst` (the prototype on the chain); `native_get` gives
+  `E.prototype` and `Error.captureStackTrace`; `text_with` gives an error's `name: message`
+  (`error_text`; `is_error`, `error_text` and `stack_text` are `unfoldable` with answers in
+  `proofs/Ops.antt`); `native_fn` has `ReferenceError`, `SyntaxError` (now global values) and
+  `captureStackTrace`; `invoke_this` of an error constructor with an error as `this` is
+  UNSPECIFIED (the code initializes it: `super(m)`). `AggregateError` is a prelude class
+  extending `Error`. Tested against node: `errors_wave49.js`.
+
 Mutation checks for wave 49 (each made the check fail, then was undone): `put_refusal`
 ignoring `writable` (`ops-put_refusal`); `lock_in` keeping the lower level (`heap-lock_in`);
 `push_shown` ignoring `enumerable` (`builtins-push_shown`); `array_pop` allowing a sealed
 array (`builtins-array_pop`); `user_prim` ignoring `valueOf` (`prim-user_prim`); `plus` checking
 only its left operand for a symbol (`ops-plus`); `sym_desc` misreading the `$for ` prefix
-(`ops-sym_desc`); a template's symbol TypeError with another message (`eval-template`).
+(`ops-sym_desc`); a template's symbol TypeError with another message (`eval-template`);
+`err_index` giving RangeError ReferenceError's index (`ops-err_index`); `error_inst` testing
+`Error.prototype` for every kind (`ops-error_inst`); `throw_error` making `message` enumerable
+(`ops-throw_error`); `cause_on` making `cause` enumerable (`eval-cause_on`).
 
 ## What is only tested
 
@@ -700,7 +715,7 @@ only its left operand for a symbol (`ops-plus`); `sym_desc` misreading the `$for
 the elementary Math functions); and from wave 43 the multi-script programs `redeclare`,
 `unhandled`, `checkpoint` (run by `run_scripts`, node by `gen/multi.js`) and `symbols`,
 `class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`; and from wave 49
-`attributes`, `to_primitive`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`attributes`, `to_primitive`, `errors_wave49`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
@@ -839,7 +854,8 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   `Object.create` takes an object, null or `Object.prototype` (not an array or function). The
   built-in prototypes are fixed values: a script cannot add methods to `Array.prototype` etc.
   (writing a property of one is a TypeError), and `Object.create(null) instanceof Object` is
-  true. `x instanceof Error` (and the other error kinds) tests the object's `name`.
+  true. `x instanceof Error` (and the other error kinds) tests whether the kind's prototype is
+  on x's chain (wave 49; before, x's own `name`).
 - `class` is sugar the parser expands (methods are defined, not enumerable, by the hidden
   `@defm`, wave 49), a class can be called without `new`, `extends` needs an identifier naming a
   constructor and the global `Object` not shadowed, the default derived constructor passes at
@@ -871,8 +887,16 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   it (an empty array returns the empty result).
 - Writing an array element past the end fills with `undefined` (no holes); `new Array(n)` ignores
   `n`; array keys are decimal numbers of at most 15 digits.
-- Errors are plain objects `{ name, message }` with the engine's own messages (not V8's), no
-  `stack`; `String(f)` of a function is `function () { [code] }`.
+- Errors (wave 49) have the prototypes of their kinds (`Error.prototype`, `TypeError.prototype`,
+  …, made when the engine starts, `name` inherited), their own `message` and `stack` (not
+  enumerable) and the engine's own messages (not V8's); `stack` is the short text `NAME: MESSAGE`
+  then the line `    at <anonymous>` (no frames). `Error.captureStackTrace` does nothing.
+  `Error.call(o, m)` with an error o (what `super(m)` in a class extending an error constructor
+  becomes) gives o its `message`, `stack` and `cause` (ES: it makes a new error and leaves o
+  alone). `Object.prototype.toString.call(e)` is e's text (node: `[object Error]`); an error's
+  text uses its `name` and `message` only when they are strings. `new E(...)` of an error
+  constructor still goes by the name E (not its value). `String(f)` of a function is
+  `function () { [code] }`.
 - Strict-mode scoping only (assigning an undeclared name throws).
 - `JSON.stringify` takes one argument; a cyclic value runs out of depth (`TooDeep`) instead of
   throwing a TypeError. Converting a deeply nested array to text is bounded by the depth budget.
