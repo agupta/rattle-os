@@ -21,6 +21,12 @@ pub fn resolve_url(base: &[u8], r: &[u8]) -> Vec<u8>          // RFC 3986 §5.2;
 pub fn link_target(base: &[u8], href: &[u8]) -> Vec<u8>       // ≡ specs.link_target
 pub fn forms(toks: &[Token], base: &[u8]) -> Vec<Form>       // value, from (wave 17)
 pub fn parts / recompose / remove_dots / transform           // the steps of RFC 3986 §5.2
+// wave 55: encodings (specs/Encoding.antt); each ≡ its spec
+pub fn decode_page(html: &[u8], ct: &[u8]) -> Vec<u8>         // sniff, then decode to UTF-8
+pub fn sniff(html: &[u8], ct: &[u8]) -> (usize, usize)        // (encoding, BOM length)
+pub fn tokenize_ct(html: &[u8], ct: &[u8]) -> Vec<Token>      // tokenize(decode_page(html, ct))
+pub fn page_ct(html, ct, base, ext, imps, columns) -> Document // page_i of the decoded bytes
+pub fn from_utf8 / from_1252 / from_utf16 / decode_as / utf8_ok / label_of / charset_in / ct_enc / prescan
 
 pub enum Token { Start(Vec<u8>, Vec<Attr>), End(Vec<u8>), Text(Vec<u8>), Comment(Vec<u8>), Doctype(Vec<u8>) }
 pub struct Attr { pub name: Vec<u8>, pub value: Vec<u8> }
@@ -83,6 +89,52 @@ changes); a script's `<!-- <script> -->` states; style content at the end of inp
 (was dropped). The page corpus changed in one place: `model/pages/inline.html` has markup in its
 `title`, which is now shown as written (`# Inline <b>styles</b> and links`): that page relied on
 the old tokenizer reading markup in `title`.
+
+### Encodings (`specs/Encoding.antt`, `src/encoding.rt`, wave 55)
+
+A page's bytes are decoded to UTF-8 before tokenizing by the new entry points `decode_page`,
+`tokenize_ct` and `page_ct`, which take the HTTP Content-Type value the page came with (empty
+for none). The old entry points (`tokenize`, `page`, `page_c`, `page_i`, ...) are unchanged:
+they read the bytes as they come, as UTF-8 (nav still calls them; switching nav to `page_ct` is
+nav's change).
+
+- Sniffing (`sniff`), after the HTML standard's encoding sniffing algorithm: a byte order mark
+  wins (EF BB BF UTF-8, FE FF UTF-16BE, FF FE UTF-16LE; it is skipped); then the Content-Type's
+  `charset`; then the prescan; then UTF-8.
+- The prescan is bounded: the first 1024 bytes, read by html's own tokenizer (not the
+  standard's separate prescan algorithm): the first `meta` with a `charset` naming a known
+  encoding, or with `http-equiv` "content-type" and a `content` whose charset names one; UTF-16
+  found so means UTF-8. Where this differs from the standard's prescan: a `meta` inside
+  `script`/`style`/`title`/`textarea` content is not seen; attribute values have their
+  references replaced; when a `meta` has both, `charset` is used whatever the attribute order.
+- Charset in a Content-Type value or a meta `content` (`charset_in`): the standard's "extract a
+  character encoding from a meta element", used for both (so `text/html;xcharset=a` counts).
+- Labels (`label_of`): white space trimmed, ASCII case-insensitive; the Encoding standard's
+  labels of UTF-8, windows-1252 (incl. ISO-8859-1, US-ASCII), UTF-16LE (incl. "utf-16") and
+  UTF-16BE. **Fallback:** the labels of the standard's other encodings that are listed in
+  `is_other_label` (ISO-8859-2 to -16, KOI8, the other windows code pages, macintosh,
+  x-mac-cyrillic, GBK, gb18030, gb2312, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR,
+  x-user-defined, and a few aliases) mean windows-1252: those encodings are not decoded. Other
+  labels (the replacement encoding's among them) are ignored, as the standard ignores unknown
+  labels.
+- Decoders: UTF-8 (`from_utf8`: the Encoding standard's decoder: lower and upper boundaries,
+  one U+FFFD per error, the byte that cut a character short read again), windows-1252
+  (`from_1252`, the standard's table, 0x80 to 0x9F through the same table as numeric
+  references), UTF-16LE/BE (`from_utf16`: the shared UTF-16 decoder: unpaired surrogates and an
+  odd last byte are U+FFFD).
+
+Proved: every function equals its spec function, total (no `requires`, no `#[partial]`), so
+every input decodes. **The identity theorem** (`proofs/Encoding.antt`): `utf8-identity :
+utf8_ok l ≡ true → from_utf8 l ≡ l`: bytes that the decoder reads without an error come out as
+they are; `page-identity`: so does `decode_page l ct` when the transport and the prescan name
+UTF-8 or nothing and the bytes do not start with EF (a UTF-8 byte order mark, which is
+skipped); `utf8-not-fe-ff`: such bytes never start with a UTF-16 byte order mark. That
+`utf8_ok` is UTF-8's own well-formedness is tested, not proved (it is the decoder's "no error"):
+`src/enctests.rt` compares `utf8_ok` with Python's strict UTF-8 decoder and `from_utf8` with
+its `"replace"` decoding on 240 inputs, every byte of windows-1252 with Python's cp1252 (but the
+five bytes cp1252 leaves undefined), 228 UTF-16 inputs both ways with Python's, and 60
+hand-worked cases of labels, the charset extractor, sniffing and whole pages
+(`model/gen_enctests.py`).
 
 ### Character references (`specs/Entity.antt`, wave 55)
 
