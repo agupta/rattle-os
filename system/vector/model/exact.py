@@ -98,7 +98,7 @@ def exact_cov(edges, i, j, nz):
     frac = area / (256 * 256)
     a = frac * V.FULL
     q = (a * 255 + 65536) // 131072  # covq on the exact rational area (floor)
-    return int(q), wset
+    return int(q), wset, frac
 
 
 def main():
@@ -107,6 +107,7 @@ def main():
     r = random.Random(seed)
     simple = {}
     other = {}
+    full, empty = {}, {}
     for n in range(count):
         w, h = r.randint(4, 16), r.randint(4, 16)
         polys = []
@@ -124,11 +125,17 @@ def main():
         for j in range(h):
             for i in range(w):
                 got = V.coverage(w, nz, biased, i, j)
-                want, ws = exact_cov(edges, i, j, nz)
+                want, ws, frac = exact_cov(edges, i, j, nz)
+                if frac == 1:
+                    full[got == 255] = full.get(got == 255, 0) + 1
+                if frac == 0:
+                    empty[got == 0] = empty.get(got == 0, 0) + 1
                 d = got - want
                 one_level = (ws <= {0, 1} or ws <= {0, -1}) if nz else all(abs(a - b) <= 1 for a in ws for b in ws)
                 tab = simple if one_level else other
                 tab[d] = tab.get(d, 0) + 1
+    print('pixels the rule paints wholly: %d, of them coverage 255: %d' % (sum(full.values()), full.get(True, 0)))
+    print('pixels the rule leaves wholly unpainted: %d, of them coverage 0: %d' % (sum(empty.values()), empty.get(True, 0)))
     for name, tab in (('winding 0/±1 (nz) or one level (eo)', simple), ('other pixels', other)):
         tot = sum(tab.values())
         print('%s: %d pixels, exact %d, |diff| ≤ 1: %d, max |diff| %d, histogram %s' % (
