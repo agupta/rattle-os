@@ -1,6 +1,7 @@
 # profile: what a browser remembers, as bytes (wave 33)
 
-A browser profile (cookies, visit history, bookmarks), the operations on it, and its file format:
+A browser profile (cookies, visit history, bookmarks, and since wave 54 the pages'
+`localStorage` by origin), the operations on it, and its file format:
 a versioned, length-prefixed binary encoding with a CRC-32C checksum. Round trip, totality and
 well-formedness of decode, the operations and the exact file length are proved; so is what the
 checksum gives: one byte changed in a valid file never decodes.
@@ -13,7 +14,10 @@ checksum gives: one byte changed in a valid file never decodes.
 ```
 pub struct Visit { pub url: Vec<u8>, pub title: Vec<u8>, pub time: u64 }
 pub struct Bookmark { pub url: Vec<u8>, pub title: Vec<u8> }
-pub struct Profile { pub cookies: Vec<jar::Cookie>, pub history: Vec<Visit>, pub bookmarks: Vec<Bookmark> }
+pub struct Profile { pub cookies: Vec<jar::Cookie>, pub history: Vec<Visit>, pub bookmarks: Vec<Bookmark>,
+                    pub storage: Vec<Area> }                       // wave 54
+pub struct Item { pub key: Vec<u8>, pub value: Vec<u8> }           // wave 54
+pub struct Area { pub origin: Vec<u8>, pub items: Vec<Item> }      // wave 54
 pub enum Error { Short, Magic, Version, Checksum, Malformed, Invalid }
 
 pub fn encode(p: &Profile) -> Vec<u8>
@@ -27,7 +31,12 @@ impl Profile {
     pub fn remove_bookmark(&mut self, url: &[u8])
     pub fn move_bookmark(&mut self, from: usize, to: usize)
     pub fn set_cookies(&mut self, cs: &[jar::Cookie])
+    pub fn area(&self, o: &[u8]) -> Vec<Item>                      // wave 54
+    pub fn set_area(&mut self, o: &[u8], its: &[Item]) -> bool     // wave 54
 }
+pub fn items_in(s: &[Area], o: &[u8]) -> Vec<Item>                 // wave 54
+pub fn copy_items(s: &[Item]) -> Vec<Item>
+pub fn copy_areas(s: &[Area]) -> Vec<Area>
 
 pub enum DiskOp { Write(u64, Vec<u8>), Sync }
 pub fn save_plan(end: u64, file: &[u8], dir: &[u8]) -> Vec<DiskOp>
@@ -51,22 +60,39 @@ pub fn save_plan(end: u64, file: &[u8], dir: &[u8]) -> Vec<DiskOp>
   long, keeping the last 1000. It does not look at expiry (the jar does that); a later wave
   passes `session.jar.cookies`.
 * `save_plan(end, file, dir)`: see "The save plan".
+* (Wave 54) **Storage**: `storage` holds, per origin (an opaque key: nav's
+  `persist::origin_of`), the pairs of that origin's `localStorage`, in the order first set.
+  Bounds (`specs/Format.antt`): at most `max_areas` = 16 origins, `max_items` = 64 pairs an
+  origin, a key at most `max_key` = 256 bytes and a value at most `max_value` = 4096; so at most
+  64 × 4352 bytes of pairs an origin and 16 times that in all. `area(o)` is o's pairs (none if
+  it has no area). `set_area(o, its)` makes them `its`: the area is replaced in place, removed
+  when `its` is empty, or added at the end for a new origin; it returns `false` and changes
+  nothing if `its` is past the limits or there would be more than 16 origins
+  (`specs.can_store`). Well-formed also requires distinct origins and the limits.
 
 ### The file (`specs/Format.antt`)
 
 ```
 file     = body ++ crc32c(body) (4 bytes LE)
-body     = "RPRF" ++ [1] ++ list(cookie) ++ list(visit) ++ list(bookmark)
+body     = "RPRF" ++ [2] ++ list(cookie) ++ list(visit) ++ list(bookmark) ++ list(area)
+         | "RPRF" ++ [1] ++ list(cookie) ++ list(visit) ++ list(bookmark)       (read only)
 list(x)  = count (4 LE) ++ x ...            str = length (4 LE) ++ bytes
 cookie   = name value domain path (str each) ++ host_only secure http_only (one byte, 0 or 1)
            ++ expiry ([0] for none, or [1] ++ 8 LE)
 visit    = url title (str) ++ time (8 LE)    bookmark = url title (str)
+area     = origin (str) ++ list(item)       item = key value (str)              (wave 54)
 ```
 
-`decode` checks, in order: at least 9 bytes (`Short`), the magic (`Magic`), version 1
+Wave 54 made the format version 2, which adds the storage section. A version 1 file (wave 33's
+format) still decodes, with no storage (`specs.rd_store`); `encode` always writes version 2, so
+a profile saved once is version 2 from then on.
+
+`decode` checks, in order: at least 9 bytes (`Short`), the magic (`Magic`), version 1 or 2
 (`Version`), the checksum (`Checksum`), that the body parses exactly, with counts at most 1000
-and flag bytes 0/1 (`Malformed`), and that the result is well formed (`Invalid`). A file always
-encodes to `specs.size p` bytes (`specs/Format.antt`, "Size"): 21 for the empty profile.
+(16 areas, 64 pairs an area) and flag bytes 0/1 (`Malformed`), and that the result is well
+formed (`Invalid`; for storage: distinct origins, keys and values within the limits). A file
+always encodes to `specs.size p` bytes (`specs/Format.antt`, "Size"): 25 for the empty profile
+(21 before wave 54).
 
 ## Proved
 
@@ -98,6 +124,13 @@ unproved goal.
   insertion or deletion, can pass the checksum (CRC-32C guarantees more, such as all bursts up
   to 32 bits, but that is not proved here), and the checksum is no defence against a writer
   who means it, since anyone can recompute it.
+* (Wave 54) **Storage**: the round trip, `decode`'s totality and well-formedness and the exact
+  length above cover the storage section (restated by addition: `wf` gained `store_shape` and
+  `valid` gained `store_valid`; `profile_of`, `rd_profile` and `size` gained the storage list;
+  `decode` accepts version 1 or 2). `area` clause `value` (`specs.items_of`), `set_area` clauses
+  `value` (`specs.set_area`), `stored` (its result is `specs.can_store ...`) and `wf`, from
+  `set-area-wf` with `has-put`, `distinct-put`, `all-put` (`lemmas/Ops.antt`). A version 1 file
+  decodes with no storage: `rd-store-gives` covers both versions in `decode-wf`.
 * **The save plan equals its spec**: `save_plan` clause `value`: the list is
   `specs.save_plan end file dir` (`specs/Save.antt`).
 
@@ -144,16 +177,18 @@ and the `end` offset and the bound `end + |file| + |dir| + 256 < 2^64` are the c
 
 ## Only tested (`src/tests.rt`, `gen/model.py`, `demo/`)
 
-* `tools/rbuild test //profile:all`: 8 tests: empty and sample round trips, every byte of a
-  sample file XORed with 0x5a is rejected, each error code, history bounding/clamping and
-  completion, bookmarks add/refuse/move/remove, cookies keep the last 1000, the shape of a save
-  plan.
+* `tools/rbuild test //profile:all`: 10 tests: empty and sample round trips (the sample with
+  an area), every byte of a sample file XORed with 0x5a is rejected, each error code, history
+  bounding/clamping and completion, bookmarks add/refuse/move/remove, cookies keep the last
+  1000, the shape of a save plan; (wave 54) storage areas replaced, added, removed, refused past
+  each limit and at 17 origins, and a version 1 file decoding to the same profile.
 * `//profile/demo:demo` writes the sample profile's file (after checking it decodes and
   re-encodes to the same bytes); `demo dump` decodes standard input and prints its items.
 * `gen/model.py DEMO`: a Python model written from the specs. Its sample file equals the
   demo's byte for byte, and for 300 random profiles and 5 corruptions of each (a byte changed,
   a byte dropped, the tail cut, random bytes, a body byte changed with the checksum
-  recomputed) the demo's verdict equals the model's: 1800 files, 0 disagreements.
+  recomputed; wave 54: random storage areas, and the same file as version 1 when it has no
+  storage) the demo's verdict equals the model's: 1889 files, 0 disagreements.
 
 ## Not established
 

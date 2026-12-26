@@ -28,13 +28,29 @@ pub struct Bookmark {
     pub title: Vec<u8>,
 }
 
-/// A profile: the jar's cookies (oldest first), the history (newest first) and the bookmarks
-/// (in the user's order).
+/// (Wave 54) One pair of a page's `localStorage`.
+#[derive(Drop)]
+pub struct Item {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+}
+
+/// (Wave 54) The `localStorage` of one origin: its key (the caller's encoding of scheme, host
+/// and port; nav's `origin_key`) and its pairs in the order they were first set.
+#[derive(Drop)]
+pub struct Area {
+    pub origin: Vec<u8>,
+    pub items: Vec<Item>,
+}
+
+/// A profile: the jar's cookies (oldest first), the history (newest first), the bookmarks (in
+/// the user's order) and (wave 54) the pages' storage, an area per origin.
 #[derive(Drop)]
 pub struct Profile {
     pub cookies: Vec<Cookie>,
     pub history: Vec<Visit>,
     pub bookmarks: Vec<Bookmark>,
+    pub storage: Vec<Area>,
 }
 
 /// Why bytes are not a profile.
@@ -44,13 +60,14 @@ pub enum Error {
     Short,
     /// Not "RPRF".
     Magic,
-    /// A version other than 1.
+    /// A version other than 2 (wave 54: version 1 files, without storage, are refused).
     Version,
     /// The checksum does not match.
     Checksum,
     /// The lists do not read, or do not end where the body does.
     Malformed,
-    /// History not newest first, or two bookmarks with one url.
+    /// History not newest first, two bookmarks with one url, (wave 54) two storage areas with
+    /// one origin, or a stored key or value past its limit.
     Invalid,
 }
 
@@ -152,6 +169,38 @@ fn push_marks(out: &mut Vec<u8>, ms: &[Bookmark])
     }
 }
 
+fn push_item(out: &mut Vec<u8>, i: &Item)
+    ensures { out.new ≡ out.old ++ specs.enc_item i.now }
+{
+    push_str(out, &i.key);
+    push_str(out, &i.value);
+}
+
+fn push_items(out: &mut Vec<u8>, its: &[Item])
+    ensures { out.new ≡ out.old ++ specs.enc_list specs.enc_item its.now }
+{
+    push_le(out, its.len() as u64, 4);
+    for i in its {
+        push_item(out, i);
+    }
+}
+
+fn push_area(out: &mut Vec<u8>, a: &Area)
+    ensures { out.new ≡ out.old ++ specs.enc_area a.now }
+{
+    push_str(out, &a.origin);
+    push_items(out, &a.items);
+}
+
+fn push_areas(out: &mut Vec<u8>, s: &[Area])
+    ensures { out.new ≡ out.old ++ specs.enc_list specs.enc_area s.now }
+{
+    push_le(out, s.len() as u64, 4);
+    for a in s {
+        push_area(out, a);
+    }
+}
+
 fn encode_body(p: &Profile) -> Vec<u8>
     ensures { result ≡ specs.body p.now }
 {
@@ -160,10 +209,11 @@ fn encode_body(p: &Profile) -> Vec<u8>
     out.push(80);
     out.push(82);
     out.push(70);
-    out.push(1);
+    out.push(2);
     push_cookies(&mut out, &p.cookies);
     push_visits(&mut out, &p.history);
     push_marks(&mut out, &p.bookmarks);
+    push_areas(&mut out, &p.storage);
     out
 }
 
@@ -429,6 +479,86 @@ fn rd_marks(d: &[u8], i: usize) -> Option<(Vec<Bookmark>, usize)>
     Some((acc, at))
 }
 
+fn rd_item(d: &[u8], i: usize) -> Option<(Item, usize)>
+    ensures { result ≡ specs.rd_item d.now i }
+{
+    let (key, i1) = match rd_str(d, i) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (value, i2) = match rd_str(d, i1) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Item { key, value }, i2))
+}
+
+fn rd_pairs(d: &[u8], i: usize) -> Option<(Vec<Item>, usize)>
+    ensures { result ≡ specs.rd_list specs.rd_item specs.max_items d.now i }
+{
+    let (n, start) = match rd_num(d, i, 4) {
+        None => return None,
+        Some(r) => r,
+    };
+    if n > 64 {
+        return None;
+    }
+    let mut acc = Vec::new();
+    let mut at = start;
+    let mut left = n;
+    while left > 0 {
+        match rd_item(d, at) {
+            None => return None,
+            Some((x, next)) => {
+                acc.push(x);
+                at = next;
+            }
+        }
+        left -= 1;
+    }
+    Some((acc, at))
+}
+
+fn rd_area(d: &[u8], i: usize) -> Option<(Area, usize)>
+    ensures { result ≡ specs.rd_area d.now i }
+{
+    let (origin, i1) = match rd_str(d, i) {
+        None => return None,
+        Some(r) => r,
+    };
+    let (items, i2) = match rd_pairs(d, i1) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Area { origin, items }, i2))
+}
+
+fn rd_areas(d: &[u8], i: usize) -> Option<(Vec<Area>, usize)>
+    ensures { result ≡ specs.rd_list specs.rd_area specs.max_areas d.now i }
+{
+    let (n, start) = match rd_num(d, i, 4) {
+        None => return None,
+        Some(r) => r,
+    };
+    if n > 16 {
+        return None;
+    }
+    let mut acc = Vec::new();
+    let mut at = start;
+    let mut left = n;
+    while left > 0 {
+        match rd_area(d, at) {
+            None => return None,
+            Some((x, next)) => {
+                acc.push(x);
+                at = next;
+            }
+        }
+        left -= 1;
+    }
+    Some((acc, at))
+}
+
 fn rd_profile(d: &[u8]) -> Option<(Profile, usize)>
     ensures { result ≡ specs.rd_profile d.now }
 {
@@ -444,7 +574,15 @@ fn rd_profile(d: &[u8]) -> Option<(Profile, usize)>
         None => return None,
         Some(r) => r,
     };
-    Some((Profile { cookies, history, bookmarks }, k))
+    // (Wave 54) A version 1 file has no storage section.
+    if d.len() > 4 && d[4] == 1 {
+        return Some((Profile { cookies, history, bookmarks, storage: Vec::new() }, k));
+    }
+    let (storage, l) = match rd_areas(d, k) {
+        None => return None,
+        Some(r) => r,
+    };
+    Some((Profile { cookies, history, bookmarks, storage }, l))
 }
 
 /// Whether no visit is newer than the one before it.
@@ -487,10 +625,67 @@ fn distinct_urls(ms: &[Bookmark]) -> bool
     true
 }
 
+/// (Wave 54) Whether an area of `s` has the origin `o`.
+fn has_origin(o: &[u8], s: &[Area]) -> bool
+    ensures { result ≡ specs.has_origin o.now s.now }
+{
+    for a in s {
+        if jar::same(&a.origin, o) {
+            return true;
+        }
+    }
+    false
+}
+
+/// (Wave 54) Whether no two areas have the same origin.
+fn distinct_origins(s: &[Area]) -> bool
+    ensures { result ≡ specs.distinct_origins s.now }
+{
+    let mut i = 0;
+    while i < s.len() {
+        if has_origin(&s[i].origin, &s[i + 1..]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// (Wave 54) Whether a pair is within the limits.
+fn item_small(x: &Item) -> bool
+    ensures { result ≡ specs.item_small x.now }
+{
+    x.key.len() <= 256 && x.value.len() <= 4096
+}
+
+/// (Wave 54) Whether every pair is within the limits.
+fn all_small(its: &[Item]) -> bool
+    ensures { result ≡ specs.all specs.item_small its.now }
+{
+    for x in its {
+        if !item_small(x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// (Wave 54) Whether every pair of every area is within the limits.
+fn areas_small(s: &[Area]) -> bool
+    ensures { result ≡ specs.all specs.area_small s.now }
+{
+    for a in s {
+        if !all_small(&a.items) {
+            return false;
+        }
+    }
+    true
+}
+
 fn valid(p: &Profile) -> bool
     ensures { result ≡ specs.valid p.now }
 {
-    newest_first(&p.history) && distinct_urls(&p.bookmarks)
+    newest_first(&p.history) && distinct_urls(&p.bookmarks) && distinct_origins(&p.storage) && areas_small(&p.storage)
 }
 
 fn finish(d: &[u8], r: Option<(Profile, usize)>) -> Result<Profile, Error>
@@ -519,7 +714,7 @@ fn decode_value(b: &[u8]) -> Result<Profile, Error>
     if !(b[0] == 82 && b[1] == 80 && b[2] == 82 && b[3] == 70) {
         return Err(Error::Magic);
     }
-    if b[4] != 1 {
+    if b[4] != 1 && b[4] != 2 {
         return Err(Error::Version);
     }
     let n = b.len() - 4;
@@ -650,13 +845,118 @@ fn set_cookies_value(p: &mut Profile, cs: &[Cookie])
     }
 }
 
+/// (Wave 54) A copy of a list of pairs.
+pub fn copy_items(its: &[Item]) -> Vec<Item>
+    ensures { result ≡ its.now }
+{
+    let mut out = Vec::new();
+    for x in its {
+        out.push(Item { key: copy(&x.key), value: copy(&x.value) });
+    }
+    out
+}
+
+/// (Wave 54) A copy of a list of areas.
+pub fn copy_areas(s: &[Area]) -> Vec<Area>
+    ensures { result ≡ s.now }
+{
+    let mut out = Vec::new();
+    for a in s {
+        out.push(Area { origin: copy(&a.origin), items: copy_items(&a.items) });
+    }
+    out
+}
+
+/// (Wave 54) The pairs of origin `o` (`specs.items_of`).
+pub fn items_in(s: &[Area], o: &[u8]) -> Vec<Item>
+    ensures { result ≡ specs.items_of s.now o.now }
+{
+    for a in s {
+        if jar::same(&a.origin, o) {
+            return copy_items(&a.items);
+        }
+    }
+    Vec::new()
+}
+
+/// (Wave 54) The areas with origin `o`'s pairs replaced (`specs.put_items`).
+fn put_items(s: &[Area], o: &[u8], its: &[Item]) -> Vec<Area>
+    ensures { result ≡ specs.put_items s.now o.now its.now }
+{
+    if s.len() == 0 {
+        let mut out = Vec::new();
+        if its.len() != 0 {
+            out.push(Area { origin: copy(o), items: copy_items(its) });
+        }
+        return out;
+    }
+    if jar::same(&s[0].origin, o) {
+        let mut rest = copy_areas(&s[1..]);
+        if its.len() != 0 {
+            rest.insert(0, Area { origin: copy(o), items: copy_items(its) });
+        }
+        return rest;
+    }
+    let mut rest = put_items(&s[1..], o, its);
+    rest.insert(0, Area { origin: copy(&s[0].origin), items: copy_items(&s[0].items) });
+    rest
+}
+
+/// (Wave 54) Whether `o` and `its` fit the limits (`specs.items_ok`).
+fn items_ok(o: &[u8], its: &[Item]) -> bool
+    ensures { result ≡ specs.items_ok o.now its.now }
+{
+    if o.len() >= 4294967296 || its.len() > 64 {
+        return false;
+    }
+    for x in its {
+        if x.key.len() >= 4294967296 || x.value.len() >= 4294967296 {
+            return false;
+        }
+    }
+    all_small(its)
+}
+
+fn set_area_value(p: &mut Profile, o: &[u8], its: &[Item]) -> bool
+    ensures value { p.new ≡ specs.set_area p.old o.now its.now }
+    ensures stored { result ≡ specs.can_store p.old.storage o.now its.now }
+{
+    if !items_ok(o, its) {
+        return false;
+    }
+    let next = put_items(&p.storage, o, its);
+    if next.len() > 16 {
+        return false;
+    }
+    p.storage = next;
+    true
+}
+
 impl Profile {
-    /// No cookies, no history, no bookmarks.
+    /// (Wave 54) The `localStorage` pairs of origin `o` (none if it has no area).
+    pub fn area(&self, o: &[u8]) -> Vec<Item>
+        ensures value { result ≡ specs.items_of self.now.storage o.now }
+    {
+        items_in(&self.storage, o)
+    }
+
+    /// (Wave 54) Origin `o`'s pairs become `its` (the area goes when `its` is empty; a new origin
+    /// gets an area at the end); false, and nothing changes, if the pairs are past the limits
+    /// (`max_items`, `max_key`, `max_value`) or there would be more than `max_areas` origins.
+    pub fn set_area(&mut self, o: &[u8], its: &[Item]) -> bool
+        ensures value { self.new ≡ specs.set_area self.old o.now its.now }
+        ensures stored { result ≡ specs.can_store self.old.storage o.now its.now }
+        ensures wf { specs.wf self.old ≡ true → specs.wf self.new ≡ true }
+    {
+        set_area_value(self, o, its)
+    }
+
+    /// No cookies, no history, no bookmarks, (wave 54) no storage.
     pub fn new() -> Profile
         ensures value { result ≡ specs.empty }
         ensures wf { specs.wf result ≡ true }
     {
-        Profile { cookies: Vec::new(), history: Vec::new(), bookmarks: Vec::new() }
+        Profile { cookies: Vec::new(), history: Vec::new(), bookmarks: Vec::new(), storage: Vec::new() }
     }
 
     /// A visit to `url`, whose page has the title `title`, at `time` (seconds since 1970).

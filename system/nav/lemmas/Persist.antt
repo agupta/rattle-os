@@ -13,26 +13,125 @@ from Rattle.profile.specs.Format use encode, profile_of
 from Rattle.profile.specs.Ops use keep_cookies
 from Rattle.nav.specs.Persist use persistent, saved_profile, saved_bytes, save_due, ok_target, one_line,
     visit_blocks, visit_urls, mark_blocks, mark_urls, history_doc, bookmarks_doc, history_title, bookmarks_title
-from Rattle.profile.types use Visit, Bookmark
+from Rattle.profile.types use Visit, Bookmark, Area
+from Rattle.profile.specs.Ops use items_of
+from Rattle.wire.types use Url
+from Rattle.wire.specs.Url use parse_url
+from Rattle.nav.specs.Persist use port_or, origin_key, key_opt, items_for, page_items
+from native.List use get_or
+from Rattle.wire.specs.Url use port_of, parse_port, parse_path, with_path, with_port, after_host, after_scheme, http_scheme, https_scheme
+from Rattle.wire.specs.Bytes use span, is_digit, is_host_byte, dec_value, starts
 from Rattle.doc.specs.Format use OneLine, Target, Normal
 from Rattle.doc.specs.Layout use links, links_from
 from std.List use append-nil, append_assoc
 
 -- With no visit and no command, and the jar's persistent cookies those loaded, the profile saved
 -- is the profile loaded.
+-- (Wave 54: and the storage that loaded.)
 pub saved-idle : (b : Profile) (jar : List Cookie) → keep_cookies (persistent jar) ≡ b.cookies
-    → saved_profile b [] [] jar ≡ b
-saved-idle b jar k = ap (λ cs. profile_of cs b.history b.bookmarks) k
+    → saved_profile b [] [] jar b.storage ≡ b
+saved-idle b jar k = ap (λ cs. profile_of cs b.history b.bookmarks b.storage) k
 
 -- So loading and then saving with no activity writes nothing.
 pub save-idle : (b : Profile) (jar : List Cookie) (w : List ℕ) → keep_cookies (persistent jar) ≡ b.cookies
-    → w ≡ encode b → save_due (saved_bytes b [] [] jar) w ≡ None
+    → w ≡ encode b → save_due (saved_bytes b [] [] jar b.storage) w ≡ None
 save-idle b jar w k e =
     ap (λ p. save_due (encode p) w) (saved-idle b jar k)
     ∙ (ap (λ x. save_due (encode b) x) e ∙ due-same (encode b))
   where
     due-same : (x : List ℕ) → save_due x x ≡ None
     due-same x = rw (bytes_eq-refl x) refl
+
+-- ---- (Wave 54) Storage by origin
+
+-- A page reads only its own origin's storage: the pairs a page at a `http:`/`https:` address b
+-- is given are those stored under the origin key of b's parse.
+pub page-own-origin : (s : List Area) (b : List ℕ) (u : Url) → parse_url b ≡ Some u
+    → page_items s b ≡ items_of s (origin_key u)
+page-own-origin s b u e = ap (λ x. items_for s (key_opt x)) e
+
+-- A page without an origin (not `http:`/`https:`) is given nothing.
+pub page-no-origin : (s : List Area) (b : List ℕ) → parse_url b ≡ None → page_items s b ≡ []
+page-no-origin s b e = ap (λ x. items_for s (key_opt x)) e
+
+cond-inj : (a c : Bool) → ◌≡◌ {A = ℕ} (cond a 1 0) (cond c 1 0) → a ≡ c
+cond-inj true true h = refl
+cond-inj true false h = absurd (omega only (h))
+cond-inj false true h = absurd (omega only (h))
+cond-inj false false h = refl
+
+-- Two addresses share an origin key only if they have the same scheme, host and port (ports
+-- below 65536, as `parse_url` gives: `parse-port-small`): the key is the origin, so no page
+-- reads another origin's pairs.
+pub origin-key-inj : (u v : Url) → port_or u.port u.https < 65536 → port_or v.port v.https < 65536
+    → origin_key u ≡ origin_key v
+    → (u.https ≡ v.https) × (port_or u.port u.https ≡ port_or v.port v.https) × (u.host ≡ v.host)
+origin-key-inj u v hu hv e =
+    let h0 : cond u.https 1 0 ≡ cond v.https 1 0 = ap (λ l. get_or l 0 0) e in
+    let p0 : port_or u.port u.https % 256 ≡ port_or v.port v.https % 256 = ap (λ l. get_or l 1 0) e in
+    let p1 : port_or u.port u.https / 256 ≡ port_or v.port v.https / 256 = ap (λ l. get_or l 2 0) e in
+    (cond-inj u.https v.https h0, omega only (hu, hv, p0, p1), ap (λ l. drop 3 l) e)
+
+-- ---- (Wave 54) `parse_url` gives ports below 65536
+
+abbrev psmall : Option ℕ → Bool
+psmall None = true
+psmall (Some p) = ltb p 65536
+
+bcases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bcases true = inl refl
+bcases false = inr refl
+
+port-of-ok : (r : List ℕ) (d : ℕ) (pr : Option ℕ × List ℕ) → port_of r d ≡ Some pr → psmall pr.0 ≡ true
+port-of-ok r d pr h = elim (bcases (eqb d 0 || ltb 5 d)) [
+    | inl t ↦ absurd (grind (h, t))
+    | inr f ↦ elim (bcases (ltb (dec_value (take d r)) 65536)) [
+        | inl s ↦ grind (h, f, s)
+        | inr s ↦ absurd (grind (h, f, s)) ] ]
+
+parse-port-ok : (r : List ℕ) (pr : Option ℕ × List ℕ) → parse_port r ≡ Some pr → psmall pr.0 ≡ true
+parse-port-ok [] pr h = grind (h)
+parse-port-ok (c ∷ r) pr h = elim (bcases (eqb c 58)) [
+    | inl t ↦ port-of-ok r (span is_digit r) pr (grind (h, t))
+    | inr f ↦ grind (h, f) ]
+
+with-path-ok : (https : Bool) (host : List ℕ) (port : Option ℕ) (path : Option (List ℕ)) (u : Url)
+    → with_path https host port path ≡ Some u → u.port ≡ port
+with-path-ok https host port None u h = absurd (grind (h))
+with-path-ok https host port (Some p) u h = grind (h)
+
+with-port-ok : (https : Bool) (host : List ℕ) (pp : Option (Option ℕ × List ℕ)) (u : Url)
+    → with_port https host pp ≡ Some u → ((pr : Option ℕ × List ℕ) → pp ≡ Some pr → psmall pr.0 ≡ true) → psmall u.port ≡ true
+with-port-ok https host None u h k = absurd (grind (h))
+with-port-ok https host (Some pr) u h k =
+    let e : u.port ≡ pr.0 = with-path-ok https host pr.0 (parse_path pr.1) u h in
+    rw e (k pr refl)
+
+after-host-ok : (https : Bool) (r : List ℕ) (n : ℕ) (u : Url) → after_host https r n ≡ Some u → psmall u.port ≡ true
+after-host-ok https r n u h = elim (bcases (eqb n 0)) [
+    | inl t ↦ absurd (grind (h, t))
+    | inr f ↦ with-port-ok https (take n r) (parse_port (drop n r)) u (grind (h, f)) (parse-port-ok (drop n r)) ]
+
+psmall-port : (u : Url) → psmall u.port ≡ true → port_or u.port u.https < 65536
+psmall-port u h = elim (bcases u.https) [
+    | inl t ↦ grind (h, t)
+    | inr f ↦ grind (h, f) ]
+
+-- Every address `parse_url` gives has a port below 65536 (written, or the scheme's), so
+-- `origin-key-inj` applies to any two pages.
+pub parse-port-small : (b : List ℕ) (u : Url) → parse_url b ≡ Some u → port_or u.port u.https < 65536
+parse-port-small b u h = psmall-port u (elim (bcases (starts http_scheme b)) [
+    | inl t ↦ after-host-ok false (drop 7 b) (span is_host_byte (drop 7 b)) u (grind (h, t))
+    | inr f ↦ elim (bcases (starts https_scheme b)) [
+        | inl t ↦ after-host-ok true (drop 8 b) (span is_host_byte (drop 8 b)) u (grind (h, f, t))
+        | inr g ↦ absurd (grind (h, f, g)) ] ])
+
+-- So two pages that `parse_url` reads share an origin key exactly when they share scheme, host
+-- and port.
+pub same-origin-key : (a b : List ℕ) (u v : Url) → parse_url a ≡ Some u → parse_url b ≡ Some v
+    → origin_key u ≡ origin_key v
+    → (u.https ≡ v.https) × (port_or u.port u.https ≡ port_or v.port v.https) × (u.host ≡ v.host)
+same-origin-key a b u v hu hv e = origin-key-inj u v (parse-port-small a u hu) (parse-port-small b v hv) e
 
 -- ---- The about: pages are normalised documents whose links are the urls
 

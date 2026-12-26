@@ -8,7 +8,9 @@
 use crate::{MarkCmd, Persist};
 use doc::{Block, Document};
 use jar::{copy_cookie, Cookie};
-use profile::{Bookmark, Profile, Visit};
+use profile::{Area, Bookmark, Item, Profile, Visit};
+use dom::Pair;
+use wire::Url;
 use std::mem;
 use wire::bytes::copy;
 
@@ -44,7 +46,7 @@ fn copy_profile(p: &Profile) -> Profile
     for c in &p.cookies {
         cookies.push(copy_cookie(c));
     }
-    Profile { cookies, history: copy_visits(&p.history), bookmarks: copy_marks(&p.bookmarks) }
+    Profile { cookies, history: copy_visits(&p.history), bookmarks: copy_marks(&p.bookmarks), storage: profile::copy_areas(&p.storage) }
 }
 
 /// The cookies of `cs` with an expiry time (the persistent ones), in order.
@@ -165,9 +167,10 @@ impl Persist {
     /// The bytes a save writes now, given the jar's cookies `jar` (oldest first), or `None` if
     /// they are the bytes last written (or, before any write, the loaded profile's encoding).
     pub fn save_bytes(&self, jar: &[Cookie]) -> Option<Vec<u8>>
-        ensures value { result ≡ specs.save_due (specs.saved_bytes self.now.base self.now.visits self.now.cmds jar.now) self.now.written }
+        ensures value { result ≡ specs.save_due (specs.saved_bytes self.now.base self.now.visits self.now.cmds jar.now self.now.now.storage) self.now.written }
         ensures idle {
             self.now.visits ≡ [] → self.now.cmds ≡ [] → specs.kept_cookies (specs.persistent jar.now) ≡ self.now.base.cookies
+              → self.now.now.storage ≡ self.now.base.storage
               → self.now.written ≡ specs.encoded self.now.base → result ≡ None
         }
     {
@@ -175,7 +178,7 @@ impl Persist {
         let mut kept = Profile::new();
         kept.set_cookies(&ps);
         let cookies = mem::replace(&mut kept.cookies, Vec::new());
-        let p = Profile { cookies, history: copy_visits(&self.now.history), bookmarks: copy_marks(&self.now.bookmarks) };
+        let p = Profile { cookies, history: copy_visits(&self.now.history), bookmarks: copy_marks(&self.now.bookmarks), storage: profile::copy_areas(&self.now.storage) };
         let bytes = profile::encode(&p);
         if jar::same(&bytes, &self.written) {
             None
@@ -192,10 +195,119 @@ impl Persist {
         self.written = bytes;
     }
 
+    /// (Wave 54) The `localStorage` pairs of origin `o` as the profile now holds them.
+    pub fn store_of(&self, o: &[u8]) -> Vec<Item>
+        ensures value { result ≡ specs.items_of self.now.now.storage o.now }
+    {
+        self.now.area(o)
+    }
+
+    /// (Wave 54) Origin `o`'s `localStorage` pairs become `its` (profile's `set_area`: false,
+    /// and nothing changes, past its limits). A later save writes them.
+    pub fn put_store(&mut self, o: &[u8], its: &[Item]) -> bool
+        ensures value { self.new.now ≡ specs.set_area self.old.now o.now its.now }
+        ensures kept { (self.new.base ≡ self.old.base) × (self.new.visits ≡ self.old.visits) × (self.new.cmds ≡ self.old.cmds) × (self.new.written ≡ self.old.written) }
+    {
+        self.now.set_area(o, its)
+    }
+
     /// The number of visits recorded in this session.
     pub fn session_visits(&self) -> usize {
         self.visits.len()
     }
+}
+
+// ---- (Wave 54) Storage by origin
+
+/// The origin key of a parsed address (`specs.origin_key`): its scheme (1 for `https:`), its
+/// port (the default one if none is written) as two bytes, low first, and its host.
+fn origin_key(u: &Url) -> Vec<u8>
+    ensures { result ≡ specs.origin_key u.now }
+{
+    let port: u16 = match u.port {
+        Some(p) => p,
+        None => {
+            if u.https { 443 } else { 80 }
+        }
+    };
+    let mut out = Vec::new();
+    out.push(if u.https { 1 } else { 0 });
+    out.push((port % 256) as u8);
+    out.push((port / 256) as u8);
+    out.extend_from_slice(u.host.as_slice());
+    out
+}
+
+/// The origin of the page at `page` (`specs.origin_of`): the key of a `http:` or `https:`
+/// address (`wire::parse_url`), none for another.
+pub fn origin_of(page: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.origin_of page.now }
+{
+    match wire::parse_url(page) {
+        Some(u) => Some(origin_key(&u)),
+        None => None,
+    }
+}
+
+/// Profile pairs as dom's.
+fn pairs_of_items(its: &[Item]) -> Vec<Pair>
+    ensures { result ≡ specs.pairs_of its.now }
+{
+    let mut out = Vec::new();
+    for i in its {
+        out.push(Pair { k: copy(&i.key), v: copy(&i.value) });
+    }
+    out
+}
+
+/// Dom's pairs as the profile's.
+pub fn items_of_pairs(ps: &[Pair]) -> Vec<Item>
+    ensures { result ≡ specs.items_of_pairs ps.now }
+{
+    let mut out = Vec::new();
+    for p in ps {
+        out.push(Item { key: copy(&p.k), value: copy(&p.v) });
+    }
+    out
+}
+
+/// The `localStorage` pairs the page at `page` is given (`specs.page_items`): its origin's in
+/// the profile, none if it has no origin. A page reads only its own origin's storage (lemma
+/// `page-own-origin`; origins with the same key are the same: `origin-key-inj`).
+pub fn page_pairs(p: &Persist, page: &[u8]) -> Vec<Pair>
+    ensures { result ≡ specs.pairs_of (specs.page_items p.now.now.storage page.now) }
+{
+    match origin_of(page) {
+        Some(o) => {
+            let its = p.store_of(o.as_slice());
+            pairs_of_items(its.as_slice())
+        }
+        None => Vec::new(),
+    }
+}
+
+/// The `sessionStorage` pairs the page at `page` is given: its origin's of `s`.
+pub fn session_pairs(s: &[Area], page: &[u8]) -> Vec<Pair>
+    ensures { result ≡ specs.pairs_of (specs.page_items s.now page.now) }
+{
+    match origin_of(page) {
+        Some(o) => {
+            let its = profile::items_in(s, o.as_slice());
+            pairs_of_items(its.as_slice())
+        }
+        None => Vec::new(),
+    }
+}
+
+/// `sessionStorage` of origin `o` becomes `its` (as profile's `set_area` does to the profile's).
+pub fn session_put(s: &mut Vec<Area>, o: &[u8], its: &[Item]) -> bool
+    ensures { s.new ≡ (specs.set_area (specs.profile_of [] [] [] s.old) o.now its.now).storage }
+{
+    let mut p = Profile::new();
+    p.storage = mem::replace(s, Vec::new());
+    let ok = p.set_area(o, its);
+    *s = mem::replace(&mut p.storage, Vec::new());
+    ok
 }
 
 // ---- The pages `about:history` and `about:bookmarks`

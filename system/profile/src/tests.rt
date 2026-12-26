@@ -1,6 +1,6 @@
 //! Examples. They run, and are proved safe, but their assertions are only checked when they run.
 
-use crate::{decode, encode, save_plan, DiskOp, Error, Profile};
+use crate::{decode, encode, save_plan, DiskOp, Error, Item, Profile};
 use jar::Cookie;
 
 fn same(a: &[u8], b: &[u8]) -> bool {
@@ -32,6 +32,10 @@ fn sample() -> Profile {
     p.record_visit(b"https://other.test/", b"Other", 150);
     assert!(p.add_bookmark(b"http://site.test/", b"Site"));
     assert!(p.add_bookmark(b"https://other.test/", b"Other"));
+    let mut its = Vec::new();
+    its.push(Item { key: b"theme".to_vec(), value: b"dark".to_vec() });
+    its.push(Item { key: b"n".to_vec(), value: b"3".to_vec() });
+    assert!(p.set_area(b"\x00\x50\x00site.test", &its));
     p
 }
 
@@ -53,10 +57,10 @@ fn error_code(r: Result<Profile, Error>) -> u8 {
 fn empty_round_trip() {
     let p = Profile::new();
     let b = encode(&p);
-    assert!(b.len() == 21);
-    assert!(same(&b[0..5], b"RPRF\x01"));
+    assert!(b.len() == 25);
+    assert!(same(&b[0..5], b"RPRF\x02"));
     match decode(&b) {
-        Ok(q) => assert!(q.cookies.len() == 0 && q.history.len() == 0 && q.bookmarks.len() == 0),
+        Ok(q) => assert!(q.cookies.len() == 0 && q.history.len() == 0 && q.bookmarks.len() == 0 && q.storage.len() == 0),
         Err(_) => panic!("empty profile did not decode"),
     }
 }
@@ -77,6 +81,8 @@ fn sample_round_trip() {
             assert!(same(&q.history[0].url, b"https://other.test/"));
             assert!(q.history[0].time == 200);
             assert!(same(&q.bookmarks[1].title, b"Other"));
+            assert!(q.storage.len() == 1 && q.storage[0].items.len() == 2);
+            assert!(same(&q.storage[0].items[1].value, b"3"));
             assert!(same(&encode(&q), &b));
         }
         Err(_) => panic!("sample did not decode"),
@@ -105,10 +111,10 @@ fn errors() {
     b[0] = 0x51;
     assert!(error_code(decode(&b)) == 2);
     let mut b = encode(&Profile::new());
-    b[4] = 2;
+    b[4] = 3;
     assert!(error_code(decode(&b)) == 3);
     let mut b = encode(&Profile::new());
-    b[20] = b[20] ^ 1;
+    b[24] = b[24] ^ 1;
     assert!(error_code(decode(&b)) == 4);
     let b = encode(&sample());
     assert!(error_code(decode(&b[..b.len() - 1])) == 4);
@@ -195,5 +201,71 @@ fn plan() {
     match &ops[10] {
         DiskOp::Write(at, bytes) => assert!(*at == 100 + 49 + 48 && bytes.len() == 1 && bytes[0] == 2),
         DiskOp::Sync => panic!("the root's tag"),
+    }
+}
+
+/// Wave 54: storage areas: replace, add, remove, limits, lookup.
+#[test]
+#[partial]
+fn storage_areas() {
+    let mut p = Profile::new();
+    let mut a = Vec::new();
+    a.push(Item { key: b"k".to_vec(), value: b"1".to_vec() });
+    assert!(p.set_area(b"A", &a));
+    assert!(p.set_area(b"B", &a));
+    let mut b = Vec::new();
+    b.push(Item { key: b"k".to_vec(), value: b"2".to_vec() });
+    b.push(Item { key: b"j".to_vec(), value: b"3".to_vec() });
+    assert!(p.set_area(b"A", &b));
+    assert!(p.storage.len() == 2 && same(&p.storage[0].origin, b"A") && p.storage[0].items.len() == 2);
+    assert!(p.area(b"A").len() == 2 && p.area(b"B").len() == 1 && p.area(b"C").len() == 0);
+    // Empty pairs: the area goes.
+    assert!(p.set_area(b"A", &[]));
+    assert!(p.storage.len() == 1 && same(&p.storage[0].origin, b"B"));
+    // A value past 4096 bytes, or 65 pairs, is refused.
+    let mut big = Vec::new();
+    big.push(Item { key: b"k".to_vec(), value: vec![120; 4097] });
+    assert!(!p.set_area(b"B", &big));
+    let mut many = Vec::new();
+    for i in 0..65 {
+        many.push(Item { key: vec![97, i as u8], value: Vec::new() });
+    }
+    assert!(!p.set_area(b"B", &many));
+    assert!(p.area(b"B").len() == 1);
+    // At most 16 origins.
+    for o in 0..15 {
+        assert!(p.set_area(&[o as u8], &a));
+    }
+    assert!(p.storage.len() == 16);
+    assert!(!p.set_area(b"new", &a));
+    let f = encode(&p);
+    match decode(&f) {
+        Ok(q) => assert!(q.storage.len() == 16 && same(&encode(&q), &f)),
+        Err(_) => panic!("storage did not decode"),
+    }
+}
+
+/// Wave 54: a version 1 file (before storage: no storage section) still decodes, with no
+/// storage; saving it again writes version 2.
+#[test]
+#[partial]
+fn version1_decodes() {
+    let mut p = Profile::new();
+    p.record_visit(b"http://site.test/", b"Home", 1_700_000_000);
+    let b2 = encode(&p);
+    let n = b2.len();
+    let mut v1 = b2[0..n - 8].to_vec();
+    v1[4] = 1;
+    let crc = store::crc32c(&v1);
+    v1.push((crc & 255) as u8);
+    v1.push(((crc >> 8) & 255) as u8);
+    v1.push(((crc >> 16) & 255) as u8);
+    v1.push(((crc >> 24) & 255) as u8);
+    match decode(&v1) {
+        Ok(q) => {
+            assert!(q.storage.len() == 0 && q.history.len() == 1);
+            assert!(same(&encode(&q), &b2));
+        }
+        Err(_) => panic!("version 1 did not decode"),
     }
 }

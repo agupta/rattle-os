@@ -1,10 +1,11 @@
 -- A browser profile and its bytes on disk.
 --
 -- A profile is the cookies (jar's `Cookie`, oldest first, as the jar keeps them), the history of
--- visits (newest first) and the bookmarks (in the user's order). The file is
+-- visits (newest first), the bookmarks (in the user's order) and (wave 54) the pages' storage
+-- (`localStorage`: an area of key/value pairs per origin). The file is
 --
 --   file      = body ++ crc                    crc: CRC-32C of body, 4 bytes little-endian
---   body      = "RPRF" ++ [version] ++ list cookie ++ list visit ++ list bookmark
+--   body      = "RPRF" ++ [version] ++ list cookie ++ list visit ++ list bookmark ++ list area
 --   list x    = count (4 bytes LE) ++ x ++ x ++ ...          (count items)
 --   str       = length (4 bytes LE) ++ the bytes
 --   cookie    = str name ++ str value ++ str domain ++ str path
@@ -13,6 +14,8 @@
 --   expiry    = 0 (none) | 1 ++ time (8 bytes LE)
 --   visit     = str url ++ str title ++ time (8 bytes LE)
 --   bookmark  = str url ++ str title
+--   area      = str origin ++ list item       (wave 54; version 2)
+--   item      = str key ++ str value
 --
 -- Numbers are `le_bytes`/`of_le` of the store crate (lowest byte first); the checksum is the store
 -- crate's `crc32c`.
@@ -25,7 +28,7 @@ from RattleGenerated.Prelude use
 from native.List use get_or
 from Rattle.jar.types use Cookie
 from Rattle.jar.specs.Cookies use bytes_eq
-from Rattle.profile.types use Profile, Visit, Bookmark, Error, Short, Magic, Version, Checksum, Malformed, Invalid
+from Rattle.profile.types use Profile, Visit, Bookmark, Item, Area, Error, Short, Magic, Version, Checksum, Malformed, Invalid
 from Rattle.store.specs.Log use le_bytes, of_le
 from Rattle.store.specs.Crc32c use crc32c
 
@@ -48,8 +51,28 @@ max_history = 1000
 abbrev pub max_bookmarks : ℕ
 max_bookmarks = 1000
 
+-- (Wave 54) Storage: at most 16 origins, each with at most 64 pairs, a key at most 256 bytes and
+-- a value at most 4096 bytes. So an origin holds at most 64 * (256 + 4096) = 278528 bytes of keys
+-- and values, and the profile at most 16 times that.
+abbrev pub max_areas : ℕ
+max_areas = 16
+
+abbrev pub max_items : ℕ
+max_items = 64
+
+abbrev pub max_key : ℕ
+max_key = 256
+
+abbrev pub max_value : ℕ
+max_value = 4096
+
+-- Version 2 (wave 54) added the storage list; a version 1 file is refused (`Version`).
 abbrev pub version : ℕ
-version = 1
+version = 2
+
+-- (Wave 54) Files of version 1 (before storage) still decode: they have no storage section.
+abbrev pub version1 : ℕ
+version1 = 1
 
 -- ---- Well-formed profiles
 
@@ -93,9 +116,40 @@ abbrev pub distinct_urls : List Bookmark → Bool
 distinct_urls [] = true
 distinct_urls (m ∷ ms) = not (has_url m.url ms) && distinct_urls ms
 
+-- (Wave 54) Storage. A pair's strings fit their length fields (`item_fits`, what reading gives)
+-- and are within the limits (`item_small`, what decoding checks).
+abbrev pub item_fits : Item → Bool
+item_fits i = fits_str i.key && fits_str i.value
+
+abbrev pub item_small : Item → Bool
+item_small i = leb (length i.key) max_key && leb (length i.value) max_value
+
+abbrev pub area_fits : Area → Bool
+area_fits a = fits_str a.origin && leb (length a.items) max_items && all item_fits a.items
+
+abbrev pub area_small : Area → Bool
+area_small a = all item_small a.items
+
+-- Whether an area of the list has this origin.
+abbrev pub has_origin : List ℕ → List Area → Bool
+has_origin o [] = false
+has_origin o (a ∷ rest) = bytes_eq a.origin o || has_origin o rest
+
+-- No two areas have the same origin.
+abbrev pub distinct_origins : List Area → Bool
+distinct_origins [] = true
+distinct_origins (a ∷ rest) = not (has_origin a.origin rest) && distinct_origins rest
+
+-- The storage's shape (what reading gives) and what decoding checks of it.
+abbrev pub store_shape : List Area → Bool
+store_shape s = leb (length s) max_areas && all area_fits s
+
+abbrev pub store_valid : List Area → Bool
+store_valid s = distinct_origins s && all area_small s
+
 -- What decoding checks beyond the format itself.
 abbrev pub valid : Profile → Bool
-valid p = newest_first p.history && distinct_urls p.bookmarks
+valid p = newest_first p.history && distinct_urls p.bookmarks && store_valid p.storage
 
 -- Well-formed: the limits, every field fits its encoding, and `valid`.
 abbrev pub wf : Profile → Bool
@@ -103,6 +157,7 @@ wf p =
     leb (length p.cookies) max_cookies && all cookie_fits p.cookies
     && leb (length p.history) max_history && all visit_fits p.history
     && leb (length p.bookmarks) max_bookmarks && all mark_fits p.bookmarks
+    && store_shape p.storage
     && valid p
 
 -- ---- Encoding
@@ -128,6 +183,9 @@ enc_visit v = enc_str v.url ++ (enc_str v.title ++ le_bytes 8 v.time)
 abbrev pub enc_mark : Bookmark → List ℕ
 enc_mark m = enc_str m.url ++ enc_str m.title
 
+abbrev pub enc_item : Item → List ℕ
+enc_item i = enc_str i.key ++ enc_str i.value
+
 abbrev pub enc_all : {A : Type 0} → (A → List ℕ) → List A → List ℕ
 enc_all f [] = []
 enc_all f (x ∷ xs) = f x ++ enc_all f xs
@@ -135,10 +193,13 @@ enc_all f (x ∷ xs) = f x ++ enc_all f xs
 abbrev pub enc_list : {A : Type 0} → (A → List ℕ) → List A → List ℕ
 enc_list f xs = le_bytes 4 (length xs) ++ enc_all f xs
 
--- "RPRF", the version, then the three lists.
+abbrev pub enc_area : Area → List ℕ
+enc_area a = enc_str a.origin ++ enc_list enc_item a.items
+
+-- "RPRF", the version, then the four lists.
 abbrev pub body : Profile → List ℕ
 body p = 82 ∷ 80 ∷ 82 ∷ 70 ∷ version ∷ (enc_list enc_cookie p.cookies
-    ++ (enc_list enc_visit p.history ++ enc_list enc_mark p.bookmarks))
+    ++ (enc_list enc_visit p.history ++ (enc_list enc_mark p.bookmarks ++ enc_list enc_area p.storage)))
 
 abbrev pub seal : List ℕ → List ℕ
 seal d = d ++ le_bytes 4 (crc32c d % 2 ^ 32)
@@ -216,6 +277,12 @@ mark_of u t = record { url = u; title = t }
 abbrev pub rd_mark : List ℕ → ℕ → Option (Bookmark × ℕ)
 rd_mark d i = bind (rd_str d i) (λ u i1. bind (rd_str d i1) (λ t i2. Some (mark_of u t, i2)))
 
+abbrev pub item_of : List ℕ → List ℕ → Item
+item_of k v = record { key = k; value = v }
+
+abbrev pub rd_item : List ℕ → ℕ → Option (Item × ℕ)
+rd_item d i = bind (rd_str d i) (λ k i1. bind (rd_str d i1) (λ v i2. Some (item_of k v, i2)))
+
 -- n items, each after the last; `acc` holds those read so far.
 abbrev pub rd_items : {A : Type 0} → (List ℕ → ℕ → Option (A × ℕ)) → List ℕ → ℕ → ℕ → List A → Option (List A × ℕ)
 rd_items f d i zero acc = Some (acc, i)
@@ -225,15 +292,26 @@ rd_items f d i (suc n) acc = bind (f d i) (λ x j. rd_items f d j n (acc ++ [ x 
 abbrev pub rd_list : {A : Type 0} → (List ℕ → ℕ → Option (A × ℕ)) → ℕ → List ℕ → ℕ → Option (List A × ℕ)
 rd_list f limit d i = bind (rd_num d i 4) (λ n j. cond (leb n limit) (rd_items f d j n []) None)
 
-abbrev pub profile_of : List Cookie → List Visit → List Bookmark → Profile
-profile_of cs vs ms = record { cookies = cs; history = vs; bookmarks = ms }
+abbrev pub area_of : List ℕ → List Item → Area
+area_of o its = record { origin = o; items = its }
 
--- The three lists, after the 5 bytes of magic and version.
+abbrev pub rd_area : List ℕ → ℕ → Option (Area × ℕ)
+rd_area d i = bind (rd_str d i) (λ o i1. bind (rd_list rd_item max_items d i1) (λ its i2. Some (area_of o its, i2)))
+
+abbrev pub profile_of : List Cookie → List Visit → List Bookmark → List Area → Profile
+profile_of cs vs ms st = record { cookies = cs; history = vs; bookmarks = ms; storage = st }
+
+-- The storage section: none in a version 1 file (no storage), else the list of areas.
+abbrev pub rd_store : List ℕ → ℕ → Option (List Area × ℕ)
+rd_store d k = cond (eqb (get_or d 4 0) version1) (Some ([], k)) (rd_list rd_area max_areas d k)
+
+-- The four lists, after the 5 bytes of magic and version.
 abbrev pub rd_profile : List ℕ → Option (Profile × ℕ)
 rd_profile d =
     bind (rd_list rd_cookie max_cookies d 5) (λ cs i.
     bind (rd_list rd_visit max_history d i) (λ vs j.
-    bind (rd_list rd_mark max_bookmarks d j) (λ ms k. Some (profile_of cs vs ms, k))))
+    bind (rd_list rd_mark max_bookmarks d j) (λ ms k.
+    bind (rd_store d k) (λ st l. Some (profile_of cs vs ms st, l)))))
 
 -- The lists must end where the body does, and the profile must be `valid`.
 abbrev pub finish : List ℕ → Option (Profile × ℕ) → Result Profile Error
@@ -254,7 +332,7 @@ abbrev pub decode : List ℕ → Result Profile Error
 decode b =
     cond (ltb (length b) 9) (Err Short)
     (cond (not (magic_ok b)) (Err Magic)
-    (cond (not (eqb (get_or b 4 0) version)) (Err Version)
+    (cond (not (eqb (get_or b 4 0) version1 || eqb (get_or b 4 0) version)) (Err Version)
     (cond (not (crc_ok b)) (Err Checksum)
     (finish (body_of b) (rd_profile (body_of b))))))
 
@@ -280,7 +358,13 @@ abbrev pub sum_size : {A : Type 0} → (A → ℕ) → List A → ℕ
 sum_size f [] = 0
 sum_size f (x ∷ xs) = f x + sum_size f xs
 
+abbrev pub item_size : Item → ℕ
+item_size i = str_size i.key + str_size i.value
+
+abbrev pub area_size : Area → ℕ
+area_size a = str_size a.origin + (4 + sum_size item_size a.items)
+
 -- 5 bytes of magic and version, a count and the items of each list, and the checksum.
 abbrev pub size : Profile → ℕ
 size p = 5 + (4 + sum_size cookie_size p.cookies) + (4 + sum_size visit_size p.history)
-    + (4 + sum_size mark_size p.bookmarks) + 4
+    + (4 + sum_size mark_size p.bookmarks) + (4 + sum_size area_size p.storage) + 4
