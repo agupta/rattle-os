@@ -83,6 +83,8 @@ enum Message {
     /// (Wave 57) Scancodes from the keyboard, decoded by the main thread (`G::keymap` for the
     /// bytes the browser takes, `G::kev` for the page's key events).
     Scan(Vec<u8>),
+    /// (Wave 67) The wheel turned: down (towards the end of the page) or up, by so many steps.
+    Wheel(bool, usize),
     /// A frame from the network card.
     Frame(Vec<u8>),
     /// About `TICK_MS` passed.
@@ -916,6 +918,16 @@ fn mouse(device: File, sender: Sender<Message>)
             return;
         }
         for &byte in buffer.split_at(count).0 {
+            // (Wave 67) A wheel byte between packets (`MouseDecoder::wheel`); `feed` drops it.
+            match decoder.wheel(byte) {
+                Some((down, steps)) => {
+                    if steps > 0 && sender.send(Message::Wheel(down, steps)).is_err() {
+                        let _rest = sender.close();
+                        return;
+                    }
+                }
+                None => {}
+            }
             match decoder.feed(byte) {
                 Some((x, y, click)) => {
                     if sender.send(Message::Pointer(x, y, click, decoder.left())).is_err() {
@@ -994,6 +1006,8 @@ const H: usize = 768;
 const VIEW_H: usize = 712;
 const LINE: u32 = 40;
 const PAGE_STEP: u32 = 672;
+/// (Wave 67) How far one step of the wheel scrolls.
+const WHEEL_STEP: u32 = 48;
 /// The cell view's background (a page that is not HTML is shown in cells), the focus ring, the
 /// caret and the pointer.
 const CELL_BG: u32 = 0x101418;
@@ -1400,6 +1414,16 @@ fn chrome_of(s: &Session, g: &G) -> Chrome {
         addr,
         status,
         busy,
+        tabbed: false,
+        tab_a: Vec::new(),
+        tab_cur: Vec::new(),
+        tab_b: Vec::new(),
+        vbar: false,
+        vthumb: 0,
+        vlen: 0,
+        hbar: false,
+        hthumb: 0,
+        hlen: 0,
     }
 }
 
@@ -1763,6 +1787,40 @@ fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: 
     }
 }
 
+/// (Wave 67) The wheel turned `steps` steps down (or up): over a page whose scripts run, `wheel`
+/// at the node under the pointer first (`Session::script_wheel`); unless a listener canceled it,
+/// the page scrolls `WHEEL_STEP` pixels a step (a page in cells: three lines a step).
+fn wheel(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, down: bool, steps: usize) -> (bool, bool)
+    always io { ⊤ }
+{
+    let px = steps.saturating_mul(WHEEL_STEP as usize);
+    match page_node(s, g, g.ptr_x, g.ptr_y) {
+        Some((nd, cx, cy)) => {
+            let prevented = s.script_wheel(nd, cx, cy, !down, px);
+            script_log(s);
+            if prevented {
+                return (true, false);
+            }
+        }
+        None => {}
+    }
+    if g.page.is_some() {
+        let most = max_scroll(g);
+        let d: u32 = if px > 1000000 { 1000000 } else { px as u32 };
+        let y = if down { g.scroll.saturating_add(d) } else { g.scroll.saturating_sub(d) };
+        g.scroll = if y > most { most } else { y };
+        return (true, false);
+    }
+    let mut out = (false, false);
+    let mut i: usize = 0;
+    while i < steps.saturating_mul(3) && i < 300 {
+        let r = input(s, store, n, Input::Key(if down { b'j' } else { b'k' }));
+        out = (out.0 || r.0, out.1 || r.1);
+        i += 1;
+    }
+    out
+}
+
 /// Tab: the address line's completion, or (outside it and the controls) the focus moving as n does.
 fn complete(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> (bool, bool)
     always io { ⊤ }
@@ -1840,6 +1898,7 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, m: Message) ->
             }
             (redraw, quit)
         }
+        Message::Wheel(down, steps) => wheel(s, store, n, g, down, steps),
         Message::Complete => complete(s, store, n, g),
         Message::Stop => stop_load(s, store, n),
         Message::Frame(f) => {

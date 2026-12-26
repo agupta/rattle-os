@@ -58,6 +58,8 @@ pub enum ToWeb {
     Stop(usize),
     /// Session n's window closed.
     Close(usize),
+    /// (Wave 67) The wheel turned on session n's window: down or up, by so many steps.
+    Wheel(usize, bool, usize),
     /// Session n's window was resized: its contents are to be w × h.
     Resize(usize, usize, usize),
     /// A frame from the card.
@@ -187,6 +189,8 @@ struct Gview {
 /// Wave 52: the graphical window's chrome rows (address bar and status line) and scroll steps.
 const G_CHROME: usize = 56;
 const G_LINE: u32 = 40;
+/// (Wave 67) How far one step of the wheel scrolls a graphical window.
+const G_WHEEL: u32 = 48;
 const G_HELP: &[u8] = b"j/k scroll  Space/u page  Tab/n/p focus  Enter follow  b back  g go to";
 
 /// Everything the network thread keeps. Not `Drop`: its sender is closed at the end (`finish`).
@@ -589,7 +593,25 @@ impl Web {
             nav::Kind::Https => true,
             _ => false,
         };
-        let c = Chrome { secure: s.secure, web, back: s.browser.depth() > 0, fwd: false, addr, status, busy };
+        let c = Chrome {
+            secure: s.secure,
+            web,
+            back: s.browser.depth() > 0,
+            fwd: false,
+            addr,
+            status,
+            busy,
+            tabbed: false,
+            tab_a: Vec::new(),
+            tab_cur: Vec::new(),
+            tab_b: Vec::new(),
+            vbar: false,
+            vthumb: 0,
+            vlen: 0,
+            hbar: false,
+            hthumb: 0,
+            hlen: 0,
+        };
         browse::compose(&mut frame, &view, &c);
         // (Wave 62) The page's icon (`<link rel=icon>`), 16 × 16, at the right end of the address
         // field.
@@ -720,6 +742,56 @@ impl Web {
         }
         self.mark(n);
         true
+    }
+
+    /// (Wave 67) The wheel turned `steps` steps down (or up) on session n's window: a graphical
+    /// page first gets `wheel` at its body (`Session::script_wheel`) and, unless a listener canceled
+    /// it, scrolls `G_WHEEL` pixels a step; a cell browser scrolls three lines a step.
+    fn wheel(&mut self, n: usize, down: bool, steps: usize) {
+        let i = match self.find(n) {
+            Some(i) => i,
+            None => return,
+        };
+        let graphical = match &self.tabs[i].g {
+            Some(_) => true,
+            None => false,
+        };
+        if !graphical {
+            let mut k: usize = 0;
+            while k < steps.saturating_mul(3) && k < 300 {
+                self.input(n, Input::Key(if down { b'j' } else { b'k' }));
+                k += 1;
+            }
+            return;
+        }
+        let px = steps.saturating_mul(G_WHEEL as usize);
+        let prevented = self.tabs[i].s.script_wheel(None, 0, 0, !down, px);
+        self.script_log(i);
+        if i >= self.tabs.len() {
+            return;
+        }
+        if !prevented {
+            let h = self.tabs[i].h;
+            if h > 4096 {
+                return;
+            }
+            match &mut self.tabs[i].g {
+                Some(gv) => {
+                    let (height, vh) = match &gv.page {
+                        Some(p) => (p.page.layout.height, (if h > G_CHROME { h - G_CHROME } else { 0 }) as u32),
+                        None => return,
+                    };
+                    let most = height.saturating_sub(vh);
+                    let d: u32 = if px > 1000000 { 1000000 } else { px as u32 };
+                    let y = if down { gv.scroll.saturating_add(d) } else { gv.scroll.saturating_sub(d) };
+                    gv.scroll = if y > most { most } else { y };
+                }
+                None => return,
+            }
+            self.script_view(i);
+        }
+        self.script_turn(i);
+        self.mark(n);
     }
 
     /// Wave 52: a click at (x, y) of graphical session i's window: the back button goes back, the
@@ -1719,6 +1791,7 @@ impl Web {
             ToWeb::Stop(n) => self.stop(n),
             ToWeb::Close(n) => self.close(n),
             ToWeb::Resize(n, w, h) => self.resize(n, w, h),
+            ToWeb::Wheel(n, down, steps) => self.wheel(n, down, steps),
             ToWeb::Frame(f) => self.turn(stack::Input::Frame(f)),
             ToWeb::Tick(now) => self.tick(now),
             ToWeb::Entropy(values) => {

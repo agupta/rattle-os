@@ -43,7 +43,14 @@ Implemented as follows (what a program author needs to know):
   device's default rate and resolution (byte 0: buttons in bits 0–2, bit 3 always 1, X and Y sign
   in bits 4 and 5; then dx, dy, with dy positive upwards). Reads return whatever bytes are buffered,
   so a reader must keep its own packet alignment (resynchronise on bit 3 of byte 0); a full buffer
-  drops bytes and can break alignment.
+  drops bytes and can break alignment. Wave 67 (wheel): the nucleus enables the IntelliMouse
+  protocol (sample rates 200, 100, 80, then reads the id; 3 means a wheel). With a wheel the
+  device's 4-byte packets reach `/mouse` as before, as 3-byte packets, and when the wheel turned
+  one more byte follows the packet: `0xC0 | (dz & 7) | (dz & 8) << 1`, dz in -8 .. 7 (clamped;
+  positive is the wheel turned down, towards the end of a page). Its bit 3 is clear, so a reader
+  of 3-byte packets drops it as any byte that cannot start a packet (old readers keep working);
+  `browse::MouseDecoder::wheel` reads it. Test: `tests/mouse.c` built as `wheel.elf` (the
+  monitor's `mouse_move 0 0 1` and `0 0 -1`).
 - Tests: `tests/fb.c` + `tests/fbcheck.py` (picture checked in a screendump, every pixel),
   `tests/kbd.c` (keys pressed over QMP; also `ENOENT` for `/fb` under `-vga none`),
   `tests/mouse.c`, and the first two on 4 CPUs; `tests/qmp.py` drives QEMU.

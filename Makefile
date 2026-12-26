@@ -24,7 +24,7 @@ DEVICES := -drive file=$(DISK),format=raw,if=none,id=d0 -device virtio-blk-pci,d
 # INIT can be any static-PIE x86-64 Linux-ABI ELF, such as one Rattle emits.
 INIT ?= build/stand-in.elf
 TESTS := hello startup memory threads preempt fault_ud fault_null fault_int3 fault_threads \
-         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net fb kbd kbd_nofb mouse hold clock
+         bigbss mmap2g oom survivor shoot shoot_unmap console spin disk disk2 net fb kbd kbd_nofb mouse wheel hold clock
 
 build/nucleus.elf: nucleus/boot.S nucleus/kernel.c nucleus/link.ld
 	mkdir -p build
@@ -53,6 +53,9 @@ build/disk2.elf: tests/disk.c tests/sys.h
 
 build/kbd_nofb.elf: tests/kbd.c tests/sys.h
 	gcc $(TCFLAGS) -o $@ $<
+
+build/wheel.elf: tests/mouse.c tests/sys.h
+	gcc $(TCFLAGS) -DBYTES=17 -o $@ $<
 
 # The system image, built and verified on the build host (tools/rbuild).
 build/image.elf: $(shell find system -name "*.rt" -o -name "*.antt" -o -name BUILD.bazel)

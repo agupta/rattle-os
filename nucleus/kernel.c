@@ -338,9 +338,28 @@ static void wake_io(void) {
 }
 
 static void push(struct ring *q, u8 c) { if (q->n < sizeof q->b) q->b[(q->at + q->n++) % sizeof q->b] = c; }
+/* An IntelliMouse (id 3) sends 4-byte packets: /mouse gets the first 3 bytes as before and, if the
+ * wheel moved, one more byte after them: 0xC0 | dz bits 0-2 | dz sign in bit 4 (dz clamped to
+ * -8..7, positive = wheel down), bit 3 clear, so a reader of 3-byte packets drops it as it drops
+ * any byte without bit 3 where a packet should start. */
+static u8 wheel, pk[4], pn;
+static void mouse_byte(u8 c) {
+    if (!wheel) { push(&min, c); return; }
+    if (pn == 0 && !(c & 8)) return;  /* resynchronise on bit 3 of byte 0 */
+    pk[pn++] = c;
+    if (pn < 4) return;
+    pn = 0;
+    for (int i = 0; i < 3; i++) push(&min, pk[i]);
+    int dz = (signed char)pk[3];
+    dz = dz < -8 ? -8 : dz > 7 ? 7 : dz;
+    if (dz) push(&min, 0xC0 | (dz & 7) | (dz & 8) << 1);
+}
 static void irq(u64 vec) {
     while (inb(COM1 + 5) & 1) push(&cin, inb(COM1));
-    for (u8 st; (st = inb(0x64)) & 1;) push(st & 0x20 ? &min : &kin, inb(0x60));  /* i8042 */
+    for (u8 st; (st = inb(0x64)) & 1;) {  /* i8042 */
+        u8 c = inb(0x60);
+        if (st & 0x20) mouse_byte(c); else push(&kin, c);
+    }
     if (blk.io) inb(blk.io + 19);     /* reading ISR status lowers the line */
     if (net.io) inb(net.io + 19);
     wake_io();
@@ -385,16 +404,27 @@ static void devices_init(void) {
             if (fb_base) { puts("[nucleus] display: 1024x768x32 at "); puthex(fb_base); puts("\n"); }
         }
     }
-    /* i8042: drop stale bytes; mouse port on; config: keyboard and mouse
-     * interrupts, set-1 translation; tell the mouse to report, drop its ACK */
+    /* i8042: drop stale bytes; mouse port on; config: keyboard and mouse interrupts, set-1
+     * translation; to the mouse (each byte after 0xD4, each answered): the IntelliMouse knock
+     * (sample rates 200, 100, 80), read its id (3: a wheel), report. */
     while (inb(0x64) & 1) inb(0x60);
-    u8 cmds[] = { 0x64, 0xA8, 0x64, 0x60, 0x60, 0x47, 0x64, 0xD4, 0x60, 0xF4 };
-    for (int i = 0; i < 10; i += 2) {
+    u8 cmds[] = { 0x64, 0xA8, 0x64, 0x60, 0x60, 0x47 }, aux[] = { 0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2, 0xF4 };
+    for (int i = 0; i < 6; i += 2) {
         while (inb(0x64) & 2) {}
         outb(cmds[i], cmds[i + 1]);
     }
-    for (int i = 0; i < 1000000 && !(inb(0x64) & 1); i++) {}
-    inb(0x60);
+    for (int i = 0; i < 8; i++) {
+        u8 b[] = { 0xD4, aux[i] };
+        for (int k = 0; k < 2; k++) {
+            while (inb(0x64) & 2) {}
+            outb(k ? 0x60 : 0x64, b[k]);
+        }
+        for (int n = aux[i] == 0xF2 ? 2 : 1; n--;) {  /* its ACK, and after 0xF2 the id */
+            for (int t = 0; t < 1000000 && !(inb(0x64) & 1); t++) {}
+            u8 r = inb(0x60);
+            if (aux[i] == 0xF2 && !n) wheel = r == 3;
+        }
+    }
     outb(COM1 + 4, 0x0B);             /* OUT2: let the UART interrupt */
     outb(COM1 + 1, 1);                /* on received data */
 }

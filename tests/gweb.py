@@ -146,10 +146,17 @@ RECT = (b"<!doctype html><html><head><title>Rect</title><style>body{font-family:
         b"  document.getElementById(\"out\").textContent = \"Box at \" + r.left + \", \" + r.top + \" size \" + r.width + \" x \" + r.height\n"
         b"    + (matchMedia(\"(min-width: 600px)\").matches ? \" wide\" : \" narrow\"); console.log(\"rect \" + r.top); });\n"
         b"</script>\n</body></html>")
+# (Wave 67) A tall page whose wheel listener cancels the scroll and counts the turns.
+WHEEL = (b"<!doctype html><html><head><title>Wheel</title><style>body{font-family:sans-serif;font-size:22px}"
+         b" h1{color:#1c71d8} p{height:300px}</style></head><body><h1 id=\"h\">%s</h1>"
+         + b"".join(b"<p>Block %d</p>" % i for i in range(1, 9)) + b"\n<script>\nvar n = 0;\n"
+         b"window.addEventListener(\"wheel\", function (e) { e.preventDefault(); n = n + 1;\n"
+         b"  document.getElementById(\"h\").textContent = \"Wheel \" + n + \" \" + e.deltaY; console.log(\"wheel \" + n + \" \" + e.deltaY); });\n"
+         b"</script>\n</body></html>")
 ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
 EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted", "/keys.html": KEYS % (b"Not run", b"No key yet"),
          "/mouse.html": MOUSE % (b"No pointer yet", b"box", b"Move the pointer here"),
-         "/spa.html": SPA % b"Not run", "/rect.html": RECT % b"Press r",
+         "/spa.html": SPA % b"Not run", "/rect.html": RECT % b"Press r", "/wheel.html": WHEEL % b"No wheel yet",
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
@@ -226,6 +233,7 @@ VARIANTS = {
     "/script.html?card": SCRIPT % (b"Built by a script", ITEMS, b"box on", b"The box was clicked"),
     "/script.html?go": SCRIPT % (b"Changed by a click", ITEMS, b"box on", b"The box was clicked"),
     "/keys.html?3": KEYS % (b"Count 3", b"Last key k code KeyK"),
+    "/wheel.html?2": WHEEL % b"Wheel 2 -48",
     "/spa.html?2": SPA % b"Page 2",
     "/spa.html?3": SPA % b"Page 3",
     "/store.html?1": STORE % b"Visit 1 of this page",
@@ -467,6 +475,11 @@ class Rig:
         self.mark = len(self.lines)
         self.qmp("click")
 
+    def wheel(self, dz):
+        """(Wave 67) The wheel turned dz steps (positive: down)."""
+        self.mark = len(self.lines)
+        self.qmp("wheel", str(dz))
+
     def wait(self, pattern, seconds=120):
         """Waits for a line (since the last action) that matches the regular expression."""
         rx = re.compile(pattern)
@@ -642,7 +655,6 @@ def session(rig, server, tls):
     rig.keys(["spc", "k"])
     rig.wait(r"^gweb: shown .* scroll 752 ")
     check(check_dump(rig, "c", "/long.html", u, False, True, False), "dump c: scrolled 752 px (a page, then a line up)")
-
     # 2: links by keyboard and mouse, back and forward, the address line.
     lu = SITE + "/links.html"
     check(load(rig, lu), "loaded %s" % lu)
@@ -842,11 +854,53 @@ def session(rig, server, tls):
     rig.quiet(1.0)
     check(check_dump(rig, "icon", "/icon.html", iu, False, True, False, icon=ICON_PX), "dump icon: the page's icon in the chrome")
 
+    interact(rig, server, tls, check)
+
     # 6 (wave 54): a page that counts its visits in localStorage; quitting saves the profile, and
     # the second boot (store_session) finds the count.
     su = SITE + "/store.html"
     check(load(rig, su), "loaded %s" % su)
     check(check_dump(rig, "store1", "/store.html?1", su, False, True, False), "dump store1: the first visit counted by localStorage")
+    return results
+
+
+def interact(rig, server, tls, check):
+    """(Wave 67) The browser feels like one: the wheel, element state, scroll bars and keys,
+    selection and the clipboard, find in page, tabs."""
+    u = SITE + "/long.html"
+    check(load(rig, u), "loaded %s" % u)
+    rig.keys(["spc", "j", "j"])
+    rig.wait(r"^gweb: shown .* scroll 752 ")
+    # (Wave 67) the wheel: two steps down (48 px each), one up.
+    rig.wheel(2)
+    check(rig.wait(r"^gweb: shown .* scroll 848 ") is not None, "two steps of the wheel down scrolled 96 px")
+    rig.wheel(-1)
+    check(rig.wait(r"^gweb: shown .* scroll 800 ") is not None, "a step up scrolled back 48 px")
+    check(check_dump(rig, "wheel", "/long.html", u, False, True, False), "dump wheel: scrolled 800 px by the wheel")
+    # A page whose wheel listener cancels the scroll and counts the turns (deltaY's sign).
+    wu = SITE + "/wheel.html"
+    check(load(rig, wu), "loaded %s" % wu)
+    rig.move(300, 300)
+    rig.wheel(1)
+    rig.wait(r"^gweb: console: (log: )?wheel 1 48")
+    rig.wheel(-1)
+    check(rig.wait(r"^gweb: console: (log: )?wheel 2 -48") is not None, "the page's wheel listener got deltaY 48, then -48")
+    rig.move(1016, 758)
+    rig.quiet(1.5)
+    check(check_dump(rig, "wheel2", "/wheel.html?2", wu, False, True, False), "dump wheel2: the canceled wheel did not scroll (scroll 0)")
+
+
+
+def interact_only(rig, server, tls):
+    results = []
+
+    def check(good, what):
+        results.append((good, what))
+        print(("  ok: " if good else "FAIL gweb: ") + what)
+        return good
+
+    rig.move(1016, 758)
+    interact(rig, server, tls, check)
     return results
 
 
@@ -1135,6 +1189,13 @@ def main():
     except OSError as e:
         print("FAIL gweb: can't listen (%s)" % e)
         return 1
+    if "--interact-only" in sys.argv:
+        ok, results, lines = gweb_boot(disk, server, tls, interact_only, log_path)
+        ok = ok and bool(results) and all(g for g, _ in results)
+        print("PASS gweb (interact)" if ok else "FAIL gweb (interact)")
+        if not ok:
+            sys.stdout.writelines(lines[-20:])
+        return 0 if ok else 1
     ok, results, lines = gweb_boot(disk, server, tls, session, log_path)
     if ok and "--no-store" not in sys.argv:
         # (Wave 54) A second boot on the same disk (the profile saved at quit).
