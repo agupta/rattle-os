@@ -5,7 +5,9 @@
 // `async`/`await`/generators (`run.rt`, `wants_prelude`).
 //
 // Bound by the engine before this runs: `@q` (= `queueMicrotask`, the native that adds a job to
-// the engine's microtask queue, `specs.queue_task`).
+// the engine's microtask queue, `specs.queue_task`), `@track(p, reason)` and `@untrack(p)` (wave
+// 43: the list of rejections nobody handled, `specs.track`/`untrack`, read by
+// `Engine::take_rejections`).
 //
 // Promises follow ECMAScript 2024, 27.2: the state `@s` (0 pending, 1 fulfilled, 2 rejected),
 // the value or reason `@v`, the reactions `@r` while pending. Each reaction and each adoption of a
@@ -21,6 +23,8 @@ function @fulfill(p, v) {
 function @reject(p, e) {
   const rs = p.@r;
   p.@s = 2; p.@v = e; p.@r = undefined;
+  // HostPromiseRejectionTracker(p, "reject"): `@hd` is [[PromiseIsHandled]].
+  if (p.@hd !== true) @track(p, e);
   for (const r of rs) @job(r, 2, e);
 }
 
@@ -69,7 +73,13 @@ class @P {
   then(onFulfilled, onRejected) {
     const r = [onFulfilled, onRejected, undefined, undefined];
     const p = new @P((a, b) => { r[2] = a; r[3] = b; });
-    if (this.@s === 0) this.@r.push(r); else @job(r, this.@s, this.@v);
+    if (this.@s === 0) this.@r.push(r);
+    else {
+      // HostPromiseRejectionTracker(this, "handle").
+      if (this.@s === 2 && this.@hd !== true) @untrack(this);
+      @job(r, this.@s, this.@v);
+    }
+    this.@hd = true;
     return p;
   }
   catch(onRejected) { return this.then(undefined, onRejected); }

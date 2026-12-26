@@ -189,7 +189,7 @@ fn bind_host<H: Host>(st: &mut St<H>, name: &[u8], id: usize) -> bool
 pub fn start<H: Host>(limits: Limits, program: Program, host: H, names: &[&[u8]]) -> (Engine<H>, bool)
     ensures budget { (result.0.st.steps ≤ limits.steps) × (result.0.st.limit ≡ limits.heap) }
 {
-    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host, jobs: Vec::new(), head: 0, lexs: Vec::new(), vars: Vec::new() };
+    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host, jobs: Vec::new(), head: 0, lexs: Vec::new(), vars: Vec::new(), rejected: Vec::new() };
     let ok = setup(&mut st, &program, names) && bind_pow(&mut st, &program);
     let wants = wants_prelude(&program);
     let mut e = Engine { program, st, depth: limits.depth, prelude: false };
@@ -350,6 +350,37 @@ impl<H: Host> Engine<H> {
         outcome(&mut self.st, r)
     }
 
+    /// (Wave 43) The rejections nobody handled (`specs.unhandled`): when the microtask queue is
+    /// empty, the reasons of the promises rejected while they had no handler and not handled
+    /// since, oldest first, and the list is emptied (`specs.after_take`); while jobs wait,
+    /// nothing. Call it after each entry's drain (a browser reports them then).
+    pub fn take_rejections(&mut self) -> Vec<Value>
+        ensures taken { result ≡ specs.unhandled self.old.st }
+        ensures left { self.new.st ≡ specs.after_take self.old.st }
+        ensures kept { (self.new.program ≡ self.old.program) × (self.new.depth ≡ self.old.depth) × (self.new.prelude ≡ self.old.prelude) }
+    {
+        if self.st.head < self.st.jobs.len() {
+            return Vec::new();
+        }
+        let rs = core::mem::replace(&mut self.st.rejected, Vec::new());
+        reasons(rs.as_slice())
+    }
+
+    /// (Wave 43) `take_rejections`, each reason as text (`name: message` for an error object,
+    /// as for an uncaught exception): what a browser's console prints as `Uncaught (in promise)
+    /// TEXT`. The texts take steps (as `Uncaught`'s do).
+    pub fn take_unhandled(&mut self) -> Vec<Vec<u8>>
+        ensures spent { specs.Spent self.old.st self.new.st }
+        ensures count { length result ≡ length (specs.unhandled self.old.st) }
+    {
+        let vs = self.take_rejections();
+        let mut out = Vec::new();
+        for &v in vs.as_slice() {
+            out.push(uncaught_text(&mut self.st, v));
+        }
+        out
+    }
+
     /// How many jobs wait in the microtask queue: none after an entry that ended normally.
     pub fn pending_jobs(&self) -> usize {
         self.st.jobs.len().saturating_sub(self.st.head)
@@ -369,6 +400,20 @@ impl<H: Host> Engine<H> {
             None => return false,
         };
         if !global(&mut self.st, q, Value::VNative(N_QUEUE)) {
+            return false;
+        }
+        let t = match name_atom(&mut self.st, b"\xEE\x80\x80$track") {
+            Some(a) => a,
+            None => return false,
+        };
+        if !global(&mut self.st, t, Value::VNative(N_TRACK)) {
+            return false;
+        }
+        let u = match name_atom(&mut self.st, b"\xEE\x80\x80$untrack") {
+            Some(a) => a,
+            None => return false,
+        };
+        if !global(&mut self.st, u, Value::VNative(N_UNTRACK)) {
             return false;
         }
         let p2 = match parse(PRELUDE) {
@@ -578,6 +623,17 @@ impl<H: Host> Engine<H> {
     }
 }
 
+/// The reasons of a list of rejections.
+fn reasons(rs: &[(Value, Value)]) -> Vec<Value>
+    ensures { result ≡ specs.reasons rs.now }
+{
+    let mut out = Vec::new();
+    for &e in rs {
+        out.push(e.1);
+    }
+    out
+}
+
 /// Node index x of a program appended after `off` nodes (node 0, `Nothing`, stays 0).
 fn moved(x: usize, off: usize) -> usize {
     if x == 0 { 0 } else { x.saturating_add(off) }
@@ -641,8 +697,10 @@ fn relocate(n: Node, no: usize, lo: usize, map: &[usize]) -> Node {
 /// (Wave 43) Runs a page's scripts in one engine, for tests and the demo: `source` holds the
 /// scripts separated by lines `//@script`, run one after another (`run_more`) with `console.log`
 /// as host function 0 (`Console`). The result is what they print, with a line `Uncaught TEXT`
-/// for each script that throws (`Uncaught SyntaxError` for one that does not parse), and a line
-/// for a budget running out, after which nothing more runs. (`gen/multi.js` gives node's lines
+/// for each script that throws (`Uncaught SyntaxError` for one that does not parse), a line
+/// `Uncaught (in promise) TEXT` for each rejection nobody handled when its microtask queue
+/// emptied (`take_unhandled`), and a line for a budget running out, after which nothing more
+/// runs. (`gen/multi.js` gives node's lines
 /// for the same input.)
 pub fn run_scripts(limits: Limits, source: &[u8]) -> Vec<u8> {
     let names: [&[u8]; 1] = [b"console.log"];
@@ -682,7 +740,19 @@ pub fn run_scripts(limits: Limits, source: &[u8]) -> Vec<u8> {
 /// One script of `run_scripts`: false if a budget ran out.
 fn script_part(e: &mut Engine<Console>, src: &[u8]) -> bool {
     let o = e.run_more(src);
-    report(e, &o)
+    let go = report(e, &o);
+    unhandled_lines(e);
+    go
+}
+
+/// A line `Uncaught (in promise) TEXT` for each rejection nobody handled (`take_unhandled`).
+fn unhandled_lines(e: &mut Engine<Console>) {
+    let ts = e.take_unhandled();
+    for t in ts.as_slice() {
+        e.st.host.out.extend_from_slice(b"Uncaught (in promise) ");
+        e.st.host.out.extend_from_slice(t.as_slice());
+        e.st.host.out.push(10);
+    }
 }
 
 /// The line for an outcome, appended to the console's output: false for a budget.
