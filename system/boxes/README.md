@@ -4,7 +4,8 @@
 formatting), hit-tests the result, makes a display list for a scrolled viewport and paints it on a
 `gfx::Surface`: text in real fonts (UTF-8, alpha-blended glyphs), images scaled from pixel tables.
 It knows nothing of HTML or CSS text: its input is a box tree with computed styles (see "Wiring"
-for how html, css and dom feed it). No floats, positioning, tables, flex or grid.
+for how html, css and dom feed it). Floats and clear (wave 53); no positioning, tables, flex or
+grid.
 
 Units: whole pixels, `u32` coordinates. Every computed position and size saturates at
 `MAXC = 2^32 - 1` (`sat`, `sadd` in `specs/Metrics.antt`, `specs/Width.antt`); a stored size is
@@ -68,16 +69,25 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
 - `Ext` (new in wave 48, `Ext::initial()` gives CSS's initial values): `family` (0 sans-serif, 1
   serif, 2 monospace), `italic`, `valign` (0 baseline, 1 top, 2 middle, 3 bottom, 4 text-top, 5
   text-bottom), `decoration` (bits: 1 underline, 2 line-through, 4 overline), `text_indent`
-  (`Len`), `letter_spacing`, `word_spacing` (px), `hidden` (visibility: hidden); and, read by
-  nothing yet, `overflow`, `opacity`, `radius`, `marker_outside`.
+  (`Len`), `letter_spacing`, `word_spacing` (px), `hidden` (visibility: hidden), `overflow`
+  (wave 51), `line_break` (wave 51); wave 53: `float` (0 none, 1 left, 2 right) and `clear` (0
+  none, 1 left, 2 right, 3 both), both 0 in `Ext::initial()`; read by nothing yet: `opacity`,
+  `radius`, `marker_outside`.
 - `layout_with(&fonts, items, vw, root) -> Layout { frags, boxes, text, height }` for any
   `F: Fonts`; `layout(items, vw, root)` with the console font. `frags` in post-order (a box after
   its contents) with `kind` 0 block box, 1 line box, 2 word, 3 image, 4 list marker, `depth`,
   `src` (the item index), border box `x, y, w, h`, content box `cx, cy, cw`, margin box edges
   `mx0, mx1`, `want`, `brk`, a word's face `key`, size `px`, baseline `base` (from its top),
   `color`, `deco`, `ls` (letter-spacing), its bytes `text[off .. off + len]`, an image's `img`, a
-  marker's `num`.
-- `hit(&layout, x, y) -> Option<usize>`: the item of the deepest box under a point; `hit_frag`.
+  marker's `num`. Wave 53: `Frag.fl` (a float's side, 0 for every other frag), `layer` (0 for
+  the flow, one more inside each float, at most 255), `bfc` (the block formatting context a
+  block or line lies in: 0 the page's, else one more than the item index of the float or
+  overflow block that makes it), `nf` (a line box: how many floats had been placed when it was
+  laid out); `Layout.floats: Vec<FBox>` (each float's margin box `x, y, w, h`, `side`, `bfc`,
+  containing block `cx, cw`, the top it could not go above `top0`, and its item `src`), in the
+  order they were placed. `BoxPaint.layer`, `LSpan` (a line's top, left edge, width).
+- `hit(&layout, x, y) -> Option<usize>`: the item of the box under a point in the highest layer
+  (a float over the flow), the deepest among those; `hit_frag`.
 - `display_list(&layout, &fonts, npics, scroll_y, w, h) -> DisplayList { ops, masks }`:
   operations cut to the viewport: kind 0 fill a rectangle, 1 blend glyph mask `m` in a colour,
   2 draw picture `m` of the caller's table scaled to the rectangle `fw × fh` of which the part from
@@ -142,6 +152,37 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
   a non-zero `list_number` (e.g. `<ol start>`, `<li value>`) is used and the count goes on from it.
 - display: none hides an element and everything in it; inline-block is laid out as inline (its
   box properties are ignored); blocks nested deeper than `MAXD = 65535` are laid out as inline.
+- **Floats (wave 53, CSS 2.1 §9.5, §10.3.5)**: an element with `Ext.float` 1/2 (any display but
+  none) is a block box out of the flow (`open_float`, `specs/Flow.antt`; `specs/Float.antt`):
+  the line being filled ends; its auto horizontal margins are 0; its width is the specified one
+  or, if auto, shrink-to-fit: `min(available, preferred)` clamped by min/max-width, the
+  preferred width read ahead from its items (`fit_w`: words in the float's own font and images
+  side by side a space apart, a new line at each block box, float and forced break, a block or
+  float with a width counted with that width); its margin box goes at the first band, from the
+  cursor (plus the pending margin) and no higher than the top of any earlier float of the same
+  context or the bottom of the floats it clears, where it fits beside the floats already there
+  (`band`, `fl_y`), at the left edge of the room (left float) or its right edge (right float),
+  or at the containing block's left edge when nothing fits (`fl_x`). It is a block formatting
+  context of its own (its floats do not affect lines outside it, and it grows to hold them) in
+  a layer one above its context's, painted after it.
+- **Lines beside floats**: a line is filled against `lavail`, the room of the first band from
+  the cursor as high as the block's strut; when emitted, its box is placed by `lplace`
+  (`specs/Inline.antt`, `lspan`) for its real height and the width of its pieces: at the first
+  band from the cursor where the room between the floats of the context is wide enough (or no
+  float meets the band), spanning that room. A line taller than its strut can so go lower than
+  the band it was filled for.
+- **clear**: a block (or float) with `clear` starts at or below the bottom of every float of its
+  context on that side (both: either) placed before it (`Cur.cl`, `f_top`, `fl_y0`). Its margins
+  are not collapsed with a parent's (the margin chain stops at it).
+- **Block formatting contexts**: a block with `overflow` other than visible makes one: its
+  children's margins do not collapse with it; it grows at its close to hold its floats
+  (`grow`); and if floats of its context reach below its top, it goes beside them, its
+  containing block narrowed to the room they leave from its top down (`bfc_set`, `icx`, `icw`),
+  when its style's width (margins, padding, borders, specified or min width) fits there; else it
+  goes below them (clear both). Without floats it is laid out exactly as before.
+- **Painting and hits in layers**: `display_list` paints layer by layer (each layer's boxes,
+  inline boxes, then content), so a float's background covers the flow under it; `hit` takes the
+  highest layer, then the deepest box.
 
 ## Wave 51 (boxflow): what changed
 
@@ -214,6 +255,20 @@ b.y`), so no claim had to change (`f_top-facts`, `tb-facts`, `close-top` in `lem
 * Explicit `height`, `min-height` and `max-height` with overflow: heights were already laid out
   (wave 44); content taller than the box now paints clipped when `overflow` is set.
 
+## Wave 53 (floats): what changed
+
+1. Per-line available width: lines are placed by `lplace` (top, left edge, width) and filled
+   against `lavail`; `placed`'s line clause says the line lies in `[cx, cx + cw]` (an interval)
+   instead of spanning exactly `cx, cw`. Without floats nothing moved.
+2. Floats: `Ext.float`, the float state `St.flog` (`FBox`), placement (`band`, `fl_x`), layers,
+   and two new clauses on `layout_with`/`layout`: `floats` and `clear` (below).
+3. `clear`, block formatting contexts for `overflow` (containment, beside or below floats, no
+   margin collapsing through them), shrink-to-fit width for floats with width auto.
+4. render maps css's `float` and `clear` onto `Ext` (`ext_of`); corpus pages 21-24 (render).
+
+Items 5-7 of the wave (inline-block, positioning, negative margins) were not started: see "not
+established".
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -240,8 +295,24 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   font: `words_text result.text result.frags ≡ visible items`: the words, in frag order, show
   exactly the non-white-space bytes of the text runs outside display:none elements, each once, in
   order (`Img` and `OpenX` items included; visibility:hidden text is still "shown", in colour 0).
-- `layout` (console font): the same two clauses.
-- `hit`'s clause **`deepest`** (`hit-deepest`, `lemmas/Paint.antt`), unchanged.
+- `layout_with`'s clause **`floats`** (wave 53; `specs.FloatsOk result.floats`, theorem
+  `layout-floats fm` in `lemmas/Clear.antt`; predicates in `specs/Geometry.antt`), for every
+  font: every recorded float's margin box lies in its containing block (starts at or right of
+  its content left edge and ends at or left of its right edge unless it is wider than the
+  block), its top is not above the line or cursor where it was declared (`FIn`), and any two
+  floats of the same block formatting context do not overlap, the later one's top at or below
+  the earlier one's (`FAll`/`FAfter`, `Apart`).
+- `layout_with`'s clause **`clear`** (wave 53; `specs.LinesClear result.floats result.frags`,
+  `layout-clear fm`), for every font: every line box is apart from every float of its own block
+  formatting context placed before it (`LineClear`: `nf` floats had been placed, and the line's
+  rectangle `x, y, w, h` is `Apart` from each of them that has its `bfc`); other frags record no
+  floats. Key lemmas: `lplace-clear` (a line placed by `lplace` misses the floats of its
+  context, from `band-ok`, `clear-room`, `clear-none`, `clear-below`), `floats-fok` (recording a
+  float that passes `fok` keeps `FloatsOk`), the chain `fi-emit` … `fi-final`.
+- `layout` (console font): the same four clauses.
+- `hit`'s clause **`deepest`** (`hit-deepest`, `lemmas/Paint.antt`), restated in wave 53 for
+  layers: the frag returned contains the point, and every frag containing the point is
+  `NotOver` it (in a lower layer, or in the same layer and not deeper).
 - `clip`'s and `display_list`'s clauses **`inside`**: every operation of a display list (fills,
   glyph masks, pictures, decorations) lies inside the `w × h` surface, for every font.
 - `paint_list`'s clauses **`size`** and **`pixels`**: the surface keeps its size, and pixel
@@ -291,6 +362,22 @@ All five keep their wording: `placed` (`specs.Placed vw result.frags`, `layout-p
 - `inside`: every operation, now cut to its clip window first, still lies in the surface
   (`push_op`).
 
+### The theorems' wording, wave 51 → wave 53
+
+| clause | wave 51 | wave 53 |
+|---|---|---|
+| placed | `specs.Placed vw result.frags`: `b_line` with `l.x ≡ cx`, `l.w ≡ cw` (a line spans its block) | the same clause; `b_line` says `cx ≤ l.x` and `l.x + l.w ≤ cx + cw` (a line lies in its block, shortened by floats), pieces start at `l.x`; `b_box` takes `b.fl ≡ 0`; new constructor `b_float` (a float box: kind 0, depth d, top at or below the forest's bottom, `InH` in its containing block, its children a forest in its content box, and the forest's bottom unchanged after it) |
+| covered | `words_text result.text result.frags ≡ visible items` | unchanged |
+| floats | none | `specs.FloatsOk result.floats` (`layout-floats`) |
+| clear | none | `specs.LinesClear result.floats result.frags` (`layout-clear`) |
+| deepest | `(g : Frag) → Mem g fs → hits g x y ≡ true → g.depth ≤ f.depth` | `… → NotOver g f`, `NotOver g f = (g.layer < f.layer) ⊎ ((g.layer ≡ f.layer) × (g.depth ≤ f.depth))` |
+| inside, pixels | unchanged | unchanged |
+
+`frame-fit` (`lemmas/Block.antt`) is restated over the containing block narrowed by the insets
+(`icx`, `icw`): the margin box ends at or left of `cx + cw`, or the containing width is less
+than `want`; `close-top` takes the cursor `G` the frag is built from (`gcur`: grown for a block
+formatting context's root).
+
 ## What is only tested
 
 - Which operations the display list makes (glyph masks at the pen positions, decorations, marker
@@ -300,36 +387,58 @@ All five keep their wording: `placed` (`specs.Placed vw result.frags`, `layout-p
   the demo on random pages (seeded, generated identically in Rattle and Python: wave-48
   properties on random spans and blocks, CSS-sized images with the picture or the placeholder,
   automatic list numbers; wave 51: decorated and nested spans, `<br>` elements, thin-topped and
-  thin-bottomed blocks, first-child blocks, empty blocks, `overflow` on blocks) and compares the
-  PPMs byte for byte: in wave 51, 100 pages (seeds 1-100, 26608 frags) are identical. The model has no TrueType rasteriser, so pages set in `FontSet` are only
+  thin-bottomed blocks, first-child blocks, empty blocks, `overflow` on blocks; wave 53: left and
+  right floats with and without a width, nested floats, floats holding images, `clear` on floats
+  and blocks) and compares the PPMs byte for byte: in wave 51, 100 pages (seeds 1-100, 26608
+  frags) were identical; in wave 53, 60 pages (seeds 1-60, 25522 frags) are identical. The model has no TrueType rasteriser, so pages set in `FontSet` are only
   looked at (the demo's DejaVu page).
 - Unit tests (`src/tests.rt`): widths and centring, margin collapsing, wrapping and right
   alignment, pre and images on the baseline, list markers and hits, painting with scroll; CSS
   image sizes, picture scaling and alpha, `blend`; text-indent, word/letter-spacing, decoration
   fields, vertical-align top/bottom, visibility; list counters; wave 51: `inline_boxes`,
-  `line_breaks`, `valign_line_box`, `margin_collapsing`, `overflow_clips`.
+  `line_breaks`, `valign_line_box`, `margin_collapsing`, `overflow_clips`; wave 53: `floats`
+  (lines beside left and right floats, floats side by side and moving down, hits in layers),
+  `clear_bfc_fit` (clear, shrink-to-fit, an overflow block beside a float and holding its own,
+  one too wide going below).
+- Wave 53, only tested (no theorem):
+  - **every float is recorded**: `Layout.floats` holds a float only if `fok` (inside its
+    containing block, apart from the earlier floats of its context) passes, which is what makes
+    `floats` provable; that `fok` always passes for floats placed by `fl_y`/`fl_x` is not proved.
+    The model counts: 1429 floats opened, 1429 recorded, over random pages 1-199 (mutation M1
+    below shows that dropping the check breaks the proof).
+  - **clearance**: that a block with `clear` starts below the floats it clears (mutation M6:
+    ignoring `cl` in `f_top` still builds).
+  - **containment**: that a block formatting context's root ends below its floats (mutation M7:
+    not growing it still builds); that its box misses the floats it goes beside.
+  - **shrink-to-fit**: that `fit_w` is the content's preferred width (it is defined as a scan of
+    the items; the tests and the model agree with it, Chrome agrees on the corpus pages).
+  - Float placement against browsers: render's corpus pages 21-24 against headless Chrome.
 - That the rules match browsers: the spec is written from CSS 2.1, and the tests' expected numbers
   were worked out by hand from it; no browser was compared.
 
 ## What is not established or missing
 
-- **Floats (wave 51 item 4): missing.** Obstacle: `placed` for floats needs (a) line boxes whose
-  left edge and width vary per line (shortened by floats): today `b_line` fixes `l.x ≡ cx`,
-  `l.w ≡ cw`, and `LOk`, `emit-top`, `words-pf` and the code's line filling all read the
-  context's `cx`/`cw`, so the line-filling invariant has to be redone against an available width
-  per line; and (b) a statement of float disjointness over a block formatting context, whose
-  floats sit at different depths of the frag forest: `Blocks` would have to carry the BFC's float
-  rectangles across nesting levels (or a second invariant over `St` would). Neither was started:
-  no float code is in this wave. `Ext` has no `float`/`clear` fields yet; css's `float` (65) and
-  `clear` (66) have no counterpart.
+- **Floats: simplifications** (wave 53). A float ends the line being filled (CSS places a float
+  met inside a line beside that line if it fits); a float's preferred width reads every word in
+  the float's own font (nested inline font changes, `white-space`, letter/word-spacing of
+  descendants ignored) and treats each text item as ending a word; a line is filled for the
+  strut's band and placed for its real height (it may land lower, with room left unused);
+  a block with both `clear` and `overflow` only clears; floats' negative margins and
+  `position` interplay are absent; a block box in the flow does not shorten beside floats
+  (only its lines do), as in CSS. Hits and painting order use layers: a float over a float of
+  the same layer paints in document order.
+- **Clearance and containment are not theorems** (see "only tested"), nor is "a block
+  formatting context's box misses the floats of its context".
 - **Positioning (item 5) and tables (item 6): missing** (not started). css's `position` (67),
   `top/right/bottom/left` (68–71), `z-index` (72) have no counterpart.
-- **Inline-block: missing** (still laid out as inline, its box properties ignored). An atomic
+- **Inline-block (wave 53 item 5): missing**, not started (still laid out as inline, its box
+  properties ignored; decorated inline boxes give a similar look for single-line content). An atomic
   inline-block needs a sub-layout of its contents (shrink-to-fit widths from two sub-layouts),
   i.e. layout calling itself from inside `step`; the spec can take it as a fuel-indexed parameter,
   but the code's `step → open_el → layout` recursion and the `placed` forest for a piece that
   holds a forest (a `Pcs`/`Blocks` mutual inductive) were more than this wave had room for.
-- **Negative margins: missing** (boxes' `Len` has no sign; map css's negative margins to 0).
+- **Negative margins (wave 53 item 7): missing**, not started (boxes' `Len` has no sign; map
+  css's negative margins to 0). **Positioning (wave 53 item 6)** likewise not started.
 - Inline boxes: vertical-align applies to images only (text and markers stay on the baseline);
   no sub/super or lengths; the inline box's vertical extent is its font's em box (not the line
   height), drawn from the line's baseline; a decorated element that holds blocks is not split
@@ -389,6 +498,18 @@ Wave 51:
 | an absorbed first child starts 1 px above the cursor (`c.y - 1`, code and spec) | `placed` (siblings stacked) | omega in `f_top-facts`: `c.y ≤ f_top c s` fails |
 | `push_op` makes a clipped operation 1 px wider than `clip`'s window | `inside` | `AllIn` of the pushed op: `r.x + (r.w + 1) ≤ sw` does not follow |
 
+Wave 53 (each built with `tools/rbuild build //boxes:boxes`, then reverted):
+
+| mutation | theorem | result |
+|---|---|---|
+| M1: every float recorded, `fok` dropped (code and spec) | `floats`, `clear` | fails: `lemmas/Clear.antt` (`floats-fok`/`fi-end_float` no longer match `end_float`'s `flog`) |
+| M2: a line starts at `cx` beside a left float (`lplace`'s `x`, code and spec) | `placed`, `clear` | fails: `lplace-ok` (`lemmas/Block.antt`: `cx ≤ sp_l …`) and `lplace-clear` (`lemmas/Clear.antt`) |
+| M3: `hit` ignores layers (`over` compares depth only, code and spec) | `deepest` | fails: `lemmas/Paint.antt` (`good-hit`: `NotOver` not shown) |
+| M4: a float may start above the cursor (`fl_y0` without `l_top`, code and spec) | `placed` (`b_float`: top at or below the forest's bottom) | fails: omega in `open-ftop` |
+| M5: the left inset is not capped at the containing width (`icx` uses `nl`, code and spec) | `placed` (`InH` of a narrowed block) | fails: omega in `frame-fit` (`cx = 0, nl = 1, cw = 0`) |
+| M6: `f_top` ignores the clearance floor `cl` (code and spec) | none | **builds**: clearance is only tested |
+| M7: a block formatting context's root is not grown around its floats (code, spec, lemma terms) | none | **builds**: containment is only tested |
+
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
 
@@ -407,6 +528,8 @@ css (`system/css`) computes per element: `color`, `background`, `weight`, `itali
 | `display` 0 inline, 1 block, 2 list-item, 3 none | `display` 0, 1, 4, 3 |
 | `white_space` (0..4) | `white_space` (same codes) |
 | `size` (class 0..7, 8 smaller, 9 larger, resolved by css) | `font_size` in px through a table, e.g. 9, 10, 13, 16, 18, 24, 32, 48 |
+| `float_side` (65: 0 none, 1 left, 2 right) | `Ext.float` (same codes; render's `ext_of`, wave 53) |
+| `clear_side` (66: 0 none, 1 left, 2 right, 3 both) | `Ext.clear` (same codes; render's `ext_of`, wave 53) |
 | `margin_left`, `margin_top`, `margin_bottom` (px) | `Len { kind: 1, v }` |
 | `padding_left` (px) | `padding_left` |
 | `list_style` 0 disc, 1 numbered, 2 none | `list_style` 1, 2, 0; `list_number` 0 (boxes counts) |
@@ -452,12 +575,15 @@ and `auto` for margins; `padding-top/right/bottom`; borders; `box-sizing`; `line
 ## Files
 
 - `src/`: `lib.rt` (types), `font.rt` (`Fonts`, `Console`), `fontset.rt` (`FontSet`), `width.rt`,
-  `flow.rt` (block machine), `inline.rt` (inline formatting), `hit.rt`, `paint.rt`, `tests.rt`.
+  `flow.rt` (block machine, floats, clear, shrink-to-fit), `float.rt` (float room and placement,
+  wave 53), `inline.rt` (inline formatting), `hit.rt`, `paint.rt`, `tests.rt`.
 - `specs/`: `Metrics` (`FM`, `console_fm`, `key_of`), `Fonts` (`fpick`, `fontset_fm`), `Width`,
-  `Inline`, `Flow` (the machine), `Geometry` (`Placed`), `Cover` (`visible`, `words_text`), `Hit`,
+  `Inline`, `Flow` (the machine), `Float` (wave 53: `band`, `fl_x`, `fok`, `cbot`), `Geometry`
+  (`Placed`, `FloatsOk`, `LinesClear`), `Cover` (`visible`, `words_text`), `Hit`,
   `Paint` (`blend`, `mask_px`, `pic_px`, `paint_all`).
-- `lemmas/`: `Line` (line facts), `Block` (`width-fits`, `Inv`, `layout-placed`), `Cover`
-  (`layout-covered`), `Paint` (`hit-deepest`, `allin-snoc`, `painted-here`).
+- `lemmas/`: `Line` (line facts), `Room` (wave 53: facts about the room floats leave), `Block`
+  (`width-fits`, `Inv`, `layout-placed`), `Cover` (`layout-covered`), `Clear` (wave 53:
+  `layout-floats`, `layout-clear`), `Paint` (`hit-deepest`, `allin-snoc`, `painted-here`).
 - `proofs/`: loop invariants and the clause answers (`Paint.antt`: the blending column steps).
 - `demo/`: `boxes_demo OUT.ppm [DIR/ | SEED]`: the sample page in the console font, in the DejaVu
   faces of DIR (e.g. `system/font/data/`), or a random page.
