@@ -153,6 +153,58 @@ EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box")
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
+# ---- (Wave 62) Tree construction, encodings, base, refresh, icon, SVG
+def png_bytes(w, h, px):
+    """A PNG file of w x h opaque pixels 0xRRGGBB (row after row)."""
+    import zlib
+    raw = b"".join(b"\x00" + b"".join(struct.pack(">I", p)[1:] for p in px[y * w:(y + 1) * w]) for y in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+STYLE62 = b"<style>body{font-family:sans-serif;font-size:22px} td{border:1px solid #444;padding:4px}</style>"
+# Misnested markup: the adoption agency algorithm (b and i, a link split by a div), implied end
+# tags (p, li), foster parenting (text in a table). The variant is the tree the HTML standard
+# builds, written out well nested (each element closed where the standard closes it).
+MISNEST = (b"<!doctype html><html><head><title>Misnested</title>" + STYLE62 + b"</head><body><h1>Misnested</h1>"
+           b"<p><b>bold <i>both</b> italic</i> plain</p><p>one<p>two<table><tr><td>cell</td></tr>stray</table>"
+           b"<ul><li>a<li>b</ul><p><a href=\"/c/13-vars.html\">link <div>block</div> after</a></p></body></html>")
+MISNEST_TREE = (b"<!doctype html><html><head><title>Misnested</title>" + STYLE62 + b"</head><body><h1>Misnested</h1>"
+                b"<p><b>bold <i>both</i></b><i> italic</i> plain</p><p>one</p><p>two</p>stray<table><tbody><tr><td>cell</td></tr></tbody></table>"
+                b"<ul><li>a</li><li>b</li></ul><p><a href=\"/c/13-vars.html\">link </a></p><div><a href=\"/c/13-vars.html\">block</a></div>"
+                b"<a href=\"/c/13-vars.html\"> after</a><p></p></body></html>")
+TEXT62 = "<h1>Caf\u00e9 \u201cquoted\u201d \u20ac 5</h1><p>na\u00efve r\u00e9sum\u00e9 \u00fcber</p>"
+W1252 = (b"<!doctype html><html><head><meta charset=windows-1252><title>1252</title>" + STYLE62 + b"</head><body>"
+         + TEXT62.encode("cp1252") + b"</body></html>")
+W1252_UTF8 = (b"<!doctype html><html><head><meta charset=utf-8><title>1252</title>" + STYLE62 + b"</head><body>"
+              + TEXT62.encode("utf-8") + b"</body></html>")
+U16_TEXT = "<!doctype html><html><head><title>UTF-16</title>" + STYLE62.decode() + "</head><body>" + TEXT62 + "</body></html>"
+U16 = b"\xff\xfe" + U16_TEXT.encode("utf-16-le")
+BASE62 = (b"<!doctype html><html><head><title>Base</title><base href=\"/c/\">" + STYLE62 + b"</head><body>"
+          b"<h1>Base</h1><p><a href=\"13-vars.html\">a link relative to the base</a></p></body></html>")
+REFRESH62 = (b"<!doctype html><html><head><title>Refresh</title><meta http-equiv=\"refresh\" content=\"1; url=/c/13-vars.html\">"
+             + STYLE62 + b"</head><body><h1>Refreshing</h1></body></html>")
+ICON_PX = [(0xcc2222 if x < 8 else 0x2222cc) if y < 8 else (0x22aa22 if x < 8 else 0xeeaa00) for y in range(16) for x in range(16)]
+ICON62 = (b"<!doctype html><html><head><title>Icon</title><link rel=\"icon\" href=\"/icon.png\">" + STYLE62
+          + b"</head><body><h1>A page with an icon</h1></body></html>")
+SVG_PIC = (b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"40\" height=\"20\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"20\" fill=\"#cc2222\"/>"
+           b"<rect x=\"20\" y=\"0\" width=\"20\" height=\"20\" fill=\"#2222cc\"/></svg>")
+SVG_PIC_PX = [0xcc2222 if x < 20 else 0x2222cc for y in range(20) for x in range(40)]
+SVG_INL_PX = [0x22aa22 if y < 15 else 0xaaaa22 for y in range(30) for x in range(30)]
+SVG62 = (b"<!doctype html><html><head><title>SVG</title>" + STYLE62 + b"</head><body><h1>SVG</h1>"
+         b"<p>An SVG image <img src=\"/pic.svg\" alt=\"svg\"> and an inline one "
+         b"<svg width=\"30\" height=\"30\" viewBox=\"0 0 30 30\"><rect width=\"30\" height=\"15\" fill=\"#22aa22\"/>"
+         b"<rect y=\"15\" width=\"30\" height=\"15\" fill=\"#aaaa22\"/></svg> in a line.</p></body></html>")
+SVG62_REF = (b"<!doctype html><html><head><title>SVG</title>" + STYLE62 + b"</head><body><h1>SVG</h1>"
+             b"<p>An SVG image <img src=\"svgpic.png\" alt=\"svg\"> and an inline one "
+             b"<img src=\"svginl.png\" width=\"30\" height=\"30\"> in a line.</p></body></html>")
+EXTRA.update({"/misnest.html": MISNEST, "/w1252.html": W1252, "/u16.html": U16, "/base.html": BASE62,
+              "/refresh.html": REFRESH62, "/icon.html": ICON62, "/icon.png": png_bytes(16, 16, ICON_PX),
+              "/svg.html": SVG62, "/pic.svg": SVG_PIC})
+
+
 def joined(body):
     """The page the server answers a POST to /join with: the body it got."""
     return (b"<!doctype html><html><head><title>Joined</title></head><body><h1>Welcome</h1><p>You sent: <code>"
@@ -180,6 +232,10 @@ VARIANTS = {
     "/store.html?2": STORE % b"Visit 2 of this page",
     "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
     "/form.html?ada": FORM % (b" placeholder=\"Your name\" value=\"Ada\"", b" checked"),
+    "/misnest.html?tree": MISNEST_TREE,
+    "/w1252.html?utf8": W1252_UTF8,
+    "/u16.html?utf8": U16_TEXT.encode("utf-8"),
+    "/svg.html?ref": SVG62_REF,
 }
 
 
@@ -196,7 +252,7 @@ def ctype(path):
     p = path.split("?")[0]
     if p == "/join":
         return b"text/html"
-    for ext, t in ((".html", b"text/html"), (".css", b"text/css"), (".png", b"image/png"),
+    for ext, t in ((".html", b"text/html"), (".css", b"text/css"), (".png", b"image/png"), (".svg", b"image/svg+xml"),
                    (".jpg", b"image/jpeg"), (".gif", b"image/gif")):
         if p.endswith(ext):
             return t
@@ -341,10 +397,11 @@ class Frame:
         self.s.fill_rect(x + 1, y + 1, 4, 8, FILL)
 
 
-def render_view(path, scroll, name, w=W, vh=VIEW_H):
+def render_view(path, scroll, name, w=W, vh=VIEW_H, focus=None):
     out = os.path.join(OUT, "want-%s.ppm" % name)
+    more = [] if focus is None else ["--focus", str(focus)]
     r = subprocess.run(["build/render_demo", page_file(path), out, str(w), "--vh", str(vh), "--scroll", str(scroll),
-                        "--fonts", FONTS], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+                        "--fonts", FONTS] + more, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     info = r.stdout.decode()
     height = int(re.search(r"height: (\d+)", info).group(1))
     links = [(int(a), int(b), int(c), int(d), e) for a, b, c, d, e in
@@ -473,7 +530,7 @@ def by_link(links):
     return out
 
 
-def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, editing=None, focus=None, typing=False):
+def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, editing=None, focus=None, typing=False, icon=None):
     """Dumps the screen and compares it with the frame composed from render_demo and the model:
     the scroll position and focused link from the browser's last frame line, the status line
     (unless given) the link under the pointer, else the focused link, else the help line. A
@@ -486,15 +543,18 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, edi
     y = int(info[1])
     got = rig.dump(name)
     want_view, height, links, controls = render_view(path_on_site, y, name)
+    if focus is not None:
+        # (Wave 62) a focused control's ring is render's (paint_page_f), as render_demo --focus
+        # draws it
+        node = [c[4] for c in controls if c[5] == focus][0]
+        want_view, height, links, controls = render_view(path_on_site, y, name, focus=node)
     f = Frame()
     f.view(want_view)
     numbered = by_link(links)
     if focus is not None:
-        node = [c[4] for c in controls if c[5] == focus][0]
         fr = [c for c in controls if c[4] == node]
         x0, y0 = min(c[0] for c in fr), min(c[1] for c in fr)
         x1, y1 = max(c[0] + c[2] for c in fr), max(c[1] + c[3] for c in fr)
-        f.ring(x0, y0, x1, y1, y)
         if typing and y1 > y and y0 < y + VIEW_H:
             last = fr[-1]
             f.view_fill(last[0] + last[2] + 1, last[1] - y, 2, last[3], 0x000000)
@@ -514,6 +574,10 @@ def check_dump(rig, name, path_on_site, url, secure, back, fwd, status=None, edi
                     break
     addr = url.encode() if editing is None else editing.encode() + b"_"
     f.chrome(addr, status, secure, url.startswith("http"), back, fwd, False)
+    if icon is not None:
+        # (Wave 62) the page's icon, 16 x 16, at the right end of the address field
+        for k, c in enumerate(icon):
+            f.s.p[(8 + k // 16) * W + W - 24 + k % 16] = c
     f.pointer(rig.px, rig.py)
     ok = compare(got, f, name)
     if int(info[2]) != height:
@@ -744,6 +808,39 @@ def session(rig, server, tls):
     bx = box_rect(want, (0xdd, 0xe7, 0xf5))
     VARIANTS["/rect.html?got"] = RECT % (b"Box at %d, %d size %d x %d wide" % bx)
     check(check_dump(rig, "rect", "/rect.html?got", ru, False, True, False), "dump rect: getBoundingClientRect equal to render_demo's box %r" % (bx,))
+
+    # 5d (wave 62): the HTML standard's tree (misnested markup drawn as the tree the standard
+    # builds, written out well nested), a windows-1252 page (meta charset) and a UTF-16 page (byte
+    # order mark) drawn as their UTF-8 versions, a link resolved against <base href>, a meta
+    # refresh followed, the page's icon in the chrome, an SVG image and an inline SVG drawn as
+    # the same pictures in PNG.
+    os.makedirs(OUT, exist_ok=True)
+    open(os.path.join(OUT, "svgpic.png"), "wb").write(png_bytes(40, 20, SVG_PIC_PX))
+    open(os.path.join(OUT, "svginl.png"), "wb").write(png_bytes(30, 30, SVG_INL_PX))
+    for name, path, ref in (("misnest", "/misnest.html", "/misnest.html?tree"), ("w1252", "/w1252.html", "/w1252.html?utf8"),
+                            ("u16", "/u16.html", "/u16.html?utf8"), ("svg", "/svg.html", "/svg.html?ref")):
+        u = SITE + path
+        check(load(rig, u), "loaded %s" % u)
+        rig.quiet(2.0)
+        rig.move(1016, 758)
+        rig.quiet(1.0)
+        check(check_dump(rig, name, ref, u, False, True, False), "dump %s: %s drawn as %s" % (name, path, ref))
+    bu = SITE + "/base.html"
+    check(load(rig, bu), "loaded %s" % bu)
+    lx, ly, lw, lh, _ = links_of("/base.html")[0]
+    rig.move(lx + 3, BAR_H + ly + 3)
+    rig.click()
+    check(shown(rig, SITE + "/c/13-vars.html"), "a link on the base page went to the address resolved against <base href=/c/>")
+    rfu = SITE + "/refresh.html"
+    check(load(rig, rfu), "loaded %s" % rfu)
+    check(rig.wait(r"^gweb: refresh " + re.escape(SITE + "/c/13-vars.html"), 30) is not None, "the meta refresh was followed after its second")
+    check(shown(rig, SITE + "/c/13-vars.html"), "the refresh loaded its address")
+    iu = SITE + "/icon.html"
+    check(load(rig, iu), "loaded %s" % iu)
+    rig.quiet(3.0)
+    rig.move(1016, 758)
+    rig.quiet(1.0)
+    check(check_dump(rig, "icon", "/icon.html", iu, False, True, False, icon=ICON_PX), "dump icon: the page's icon in the chrome")
 
     # 6 (wave 54): a page that counts its visits in localStorage; quitting saves the profile, and
     # the second boot (store_session) finds the count.

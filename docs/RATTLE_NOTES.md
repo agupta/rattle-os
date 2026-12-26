@@ -2591,3 +2591,18 @@ From `image` on the display:
   the spec then nests their functions in the same order.
 - **Test helpers are checked too** (even `#[partial]`): index with `.get()`, iterate with `for`,
   use `saturating_add`, and guard constant-array indexes with `if i >= ARR.len() { return … }`.
+- **Helpers with no contract still need loop invariants for `while` loops** (and for a `for`
+  loop whose body leaves an index or overflow goal). Rewritten as `for k in 0..n` with `.get(k)`,
+  `saturating_add`/`saturating_sub` and a skip counter instead of advancing the index by hand,
+  the same helpers (`looks_svg`, `svg_case`, `attr_at` in nav's gpage.rt) need no invariant at
+  all. A small decimal number: index `b"0123456789".get(n % 10)` rather than casting to `u8`.
+- **A failing `#[test]` reports only `panicked`**, with no line: split a long test into several
+  `#[test]` functions (one per topic) to see which assertion fails before guessing.
+- **html's `pick_source` counts `src` as a 1x candidate after the srcset's** (html's rule): with
+  `srcset="s 300w, l 1200w"` and a `src`, at 1024 px the `src` (density 1.00) wins over `l`
+  (1.17).
+- **Inline `<svg>` without touching render**: replace the element in the lay-out copy of the
+  `Dom` by an `img` (`create_element`, `insert_before`, `remove`) whose `src` is a private key
+  (`about:inline-svg/N`) and put the drawn picture at that `img`'s place in the picture table;
+  dom's `outer_full` lowers attribute names, so restore SVG's mixed-case names (`viewBox`) before
+  `svg::parse`.

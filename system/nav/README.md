@@ -1175,7 +1175,8 @@ then new):
 **Only tested** (`src/tests.rt`: `base_refresh_srcset_svg`, `w62_base_render`, `w62_refresh`,
 `w62_srcset`, `w62_svg`; `tests/gweb.py` step 5d on the nucleus):
 
-- The base also resolves the graphical browser's images (`Gpage` lay-out, `extra_targets`),
+- The base also resolves the graphical browser's links (`Session::link_base`, used by `gclick`
+  and gweb's status line), images (`Gpage` lay-out, `extra_targets`),
   external scripts (`scripts.rt`) and the refresh target. Sheets keep resolving against the page
   address (`images.rt`'s proved sheet clauses are unchanged).
 - Meta refresh: `refresh_of(url, text, depth)` (`src/pages.rt`) is html's `refresh` of the
