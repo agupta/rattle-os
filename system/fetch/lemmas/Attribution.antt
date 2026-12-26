@@ -1,0 +1,261 @@
+-- Wave 66: the attribution (anti-smuggling) theorem, `attribution`, over the machine's trace
+-- (statement: `Attributed` in `specs/Trace.antt`).
+--
+-- The proof is an invariant of every prefix of the trace (`Inv`): if the fetch holds a connection
+-- k, the prefix splits at the event that took k up (`Taken`), k has been held since (`Held`), the
+-- parser has read exactly the bytes on k since then (`Got`); before the request is written
+-- (OPENING) no byte has arrived on k; once it is written (RECEIVING), the bytes since are split at
+-- the write (`Sent`) and none came before it. Each step keeps it by the one-step lemmas below.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use append-nil, append_assoc, foldl-append
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.fetch.types use Fetch, Event, Tick, Start, Out, Done, Pending
+from Rattle.stack.types use Opened, Full, Data, Udp, Write
+from Rattle.stack.types use Status as Told
+from Rattle.wire.types use HttpResponse
+from Rattle.wire.specs.Response use start, start_with, feed, finish, step
+from Rattle.net.specs.Lemmas.Shapes use bool-cases
+from Rattle.fetch.specs.Machine use react, prepare, settled, request, outgoing, OPENING, RECEIVING, OVER
+from Rattle.fetch.specs.Props use conn, data_for, Got, Decoded, parse_from, mode_start
+from Rattle.fetch.specs.Trace use run, bytes, Held, Taken, Sent, Attributed
+from Rattle.fetch.specs.Lemmas.Machine use
+    machine-answer, machine-opens, got-open, got-step, conn-stable, opens-opening, react-modern
+
+-- ---- The trace
+
+-- `Fetch::step` leaves `settled (react f ev)`; the next step is the same from it.
+pub react-settled : (g : Fetch) (ev : Event) → react (settled g) ev ≡ react g ev
+react-settled g ev = refl
+
+pub run-snoc : (f : Fetch) (es : List Event) (e : Event) → run f (es ++ [ e ]) ≡ react (run f es) e
+run-snoc f [] e = refl
+run-snoc f (x ∷ es) e = run-snoc (react f x) es e
+
+pub run-append : (f : Fetch) (xs ys : List Event) → run f (xs ++ ys) ≡ run (run f xs) ys
+run-append f [] ys = refl
+run-append f (x ∷ xs) ys = run-append (react f x) xs ys
+
+pub run-modern : (f : Fetch) (es : List Event) → (run f es).modern ≡ f.modern
+run-modern f [] = refl
+run-modern f (x ∷ es) = run-modern (react f x) es ∙ react-modern f x
+
+pub bytes-append : (k : ℕ) (xs ys : List Event) → bytes k (xs ++ ys) ≡ bytes k xs ++ bytes k ys
+bytes-append k [] ys = refl
+bytes-append k (x ∷ xs) ys = ap (λ t. data_for k x ++ t) (bytes-append k xs ys) ∙ sym (append_assoc (data_for k x) (bytes k xs) (bytes k ys))
+
+pub bytes-one : (k : ℕ) (e : Event) → bytes k [ e ] ≡ data_for k e
+bytes-one k e = append-nil (data_for k e)
+
+pub held-snoc : (g : Fetch) (es : List Event) (e : Event) (k : ℕ) → Held g es k → conn (react (run g es) e) ≡ Some k
+    → Held g (es ++ [ e ]) k
+held-snoc g [] e k h c = (h, c)
+held-snoc g (x ∷ es) e k h c = (h.0, held-snoc (react g x) es e k h.1 c)
+
+pub held-last : (g : Fetch) (es : List Event) (k : ℕ) → Held g es k → conn (run g es) ≡ Some k
+held-last g [] k h = h
+held-last g (x ∷ es) k h = held-last (react g x) es k h.1
+
+pub empty-app : (a b : List ℕ) → a ≡ [] → b ≡ [] → a ++ b ≡ []
+empty-app a b ea eb = rw (ea, eb) refl
+
+-- ---- One step
+
+-- While a connection is held, a fetch that is back to OPENING was in OPENING.
+pub stays-opening : (g : Fetch) (e : Event) (k : ℕ) → conn g ≡ Some k → conn (react g e) ≡ Some k
+    → (react g e).phase ≡ OPENING → g.phase ≡ OPENING
+stays-opening g Start k = λ cg cg' p. grind_qf
+stays-opening g Tick k = λ cg cg' p. grind_qf
+stays-opening g (Out (Opened j)) k = λ cg cg' p. grind_qf
+stays-opening g (Out Full) k = λ cg cg' p. grind_qf
+stays-opening g (Out (Data j b)) k = λ cg cg' p. grind_qf
+stays-opening g (Out (Told j s)) k = λ cg cg' p. grind_qf steps 12800000
+stays-opening g (Out (Udp a b c d)) k = λ cg cg' p. grind_qf
+
+-- A `modern` fetch that keeps its connection through a step taken before its request was
+-- written got no byte on it in that step.
+pub quiet-opening : (g : Fetch) (e : Event) (k : ℕ) → g.modern ≡ true → g.phase ≡ OPENING → conn g ≡ Some k
+    → conn (react g e) ≡ Some k → data_for k e ≡ []
+quiet-opening g Start k = λ m p cg cg'. refl
+quiet-opening g Tick k = λ m p cg cg'. refl
+quiet-opening g (Out (Opened j)) k = λ m p cg cg'. refl
+quiet-opening g (Out Full) k = λ m p cg cg'. refl
+quiet-opening g (Out (Data j b)) k = λ m p cg cg'. elim (bool-cases (eqb j k)) [
+  | inl jk ↦ absurd (grind_qf (m, p, cg, cg', jk))
+  | inr jk ↦ grind_qf (jk)
+]
+quiet-opening g (Out (Told j s)) k = λ m p cg cg'. refl
+quiet-opening g (Out (Udp a b c d)) k = λ m p cg cg'. refl
+
+-- `prepare` touches neither the URL nor anything the request is made of.
+pub request-prepare : (g : Fetch) → request (prepare g) ≡ request g
+unfolding request Rattle.fetch.specs.Machine.cookie_part
+request-prepare g = refl
+
+-- The step that takes a held connection from OPENING to RECEIVING writes the request on it.
+pub sent-step : (g : Fetch) (e : Event) (k : ℕ) → conn g ≡ Some k → g.phase ≡ OPENING → (react g e).phase ≡ RECEIVING
+    → (q : List ℕ) × (request g ≡ Some q) × ((react g e).todo ≡ [ Write k (outgoing g.transport q) ])
+sent-step g Start k = λ cg p r. absurd (grind_qf (p, r))
+sent-step g Tick k = λ cg p r. absurd (grind_qf (p, r))
+sent-step g (Out (Opened j)) k = λ cg p r. absurd (grind_qf (p, r))
+sent-step g (Out Full) k = λ cg p r. absurd (grind_qf (p, r))
+sent-step g (Out (Data j b)) k = λ cg p r. absurd (grind_qf (p, r))
+sent-step g (Out (Told j s)) k = λ cg p r. elim (request g) as (λ o. request g ≡ o → (q : List ℕ) × (request g ≡ Some q) × ((react g (Out (Told j s))).todo ≡ [ Write k (outgoing g.transport q) ])) [
+  | None ↦ λ rq. absurd (grind_qf (cg, p, r, request-prepare g ∙ rq) steps 12800000)
+  | Some q ↦ λ rq. (q, rq, grind_qf (cg, p, r, request-prepare g ∙ rq) steps 12800000)
+] refl
+sent-step g (Out (Udp a b c d)) k = λ cg p r. absurd (grind_qf (p, r))
+
+-- A `modern` fetch in OPENING never returns a response: it has read nothing, and a byte would
+-- end it.
+pub opening-not-done : (g : Fetch) (e : Event) (k : ℕ) (r : HttpResponse) → g.modern ≡ true → g.phase ≡ OPENING
+    → conn g ≡ Some k → Got g [] → (react g e).status ≡ Done r → ⊥
+opening-not-done g e k r m p cg gd d =
+    let a = rw cg at (machine-answer g e r d) in
+    let pz : g.parser ≡ mode_start g.parser = (rw cg at gd).0 in
+    elim e as (λ x. e ≡ x → ⊥) [
+      | Start ↦ λ ex. absurd (grind_qf (ex, d, p))
+      | Tick ↦ λ ex. absurd (grind_qf (ex, d, p))
+      | Out o ↦ λ ex. elim o as (λ y. o ≡ y → ⊥) [
+          | Opened j ↦ λ oy. absurd (grind_qf (ex, oy, d, p))
+          | Full ↦ λ oy. absurd (grind_qf (ex, oy, d, p))
+          | Data j b ↦ λ oy. elim (bool-cases (eqb j k)) [
+              | inl jk ↦ absurd (grind_qf (ex, oy, d, p, m, cg, jk))
+              | inr jk ↦
+                  let z : data_for k e ≡ [] = grind_qf (ex, oy, jk) in
+                  absurd (grind_qf (rw (z, pz) at a))
+            ]
+          | Told j s ↦ λ oy.
+              let z : data_for k e ≡ [] = grind_qf (ex, oy) in
+              absurd (grind_qf (rw (z, pz) at a))
+          | Udp a1 b1 c1 d1 ↦ λ oy. absurd (grind_qf (ex, oy, d, p))
+        ] refl
+    ] refl
+
+-- ---- The invariant
+
+-- What holds after the prefix pre of the trace from f, g being the fetch then, while g holds k.
+abbrev pub Tk : Fetch → List Event → Fetch → ℕ → Type 0
+Tk f pre g k =
+    (A0 : List Event) × (A1 : List Event) × (pre ≡ A0 ++ A1)
+      × Taken (run f A0) k × Held (run f A0) A1 k × Got g (bytes k A1)
+      × (g.phase ≡ OPENING → bytes k A1 ≡ [])
+      × (g.phase ≡ RECEIVING
+          → (A1a : List Event) × (w : Event) × (A1b : List Event) × (A1 ≡ A1a ++ w ∷ A1b)
+            × (bytes k (A1a ++ [ w ]) ≡ []) × Sent (run f (A0 ++ A1a)) w k)
+
+abbrev pub Inv : Fetch → List Event → Fetch → Type 0
+Inv f pre g = (g ≡ run f pre) × ((k : ℕ) → conn g ≡ Some k → Tk f pre g k)
+
+-- A held connection means OPENING or RECEIVING.
+pub conn-phase : (g : Fetch) (k : ℕ) → conn g ≡ Some k → (g.phase ≡ OPENING) ⊎ (g.phase ≡ RECEIVING)
+conn-phase g k c = elim (bool-cases (eqb g.phase OPENING)) [
+  | inl o ↦ inl (grind_qf (o))
+  | inr o ↦ inr (grind_qf (o, c))
+]
+
+pub inv-start : (f : Fetch) → conn f ≡ None → Inv f [] f
+inv-start f c = (refl, λ k ck. absurd (grind_qf only (rw c at ck)))
+
+-- Taking a connection up.
+pub inv-open : (f : Fetch) (pre : List Event) (g : Fetch) (e : Event) (k : ℕ) → g ≡ run f pre
+    → conn g ≡ None → conn (react g e) ≡ Some k → Tk f (pre ++ [ e ]) (react g e) k
+inv-open f pre g e k eg cg cg' =
+    let r : run f (pre ++ [ e ]) ≡ react g e = run-snoc f pre e ∙ ap (λ x. react x e) (sym eg) in
+    let op : (react g e).phase ≡ OPENING = opens-opening g e k cg cg' in
+    let go : Got (react g e) [] = got-open g e k cg cg' in
+    (pre ++ [ e ], [], sym (append-nil (pre ++ [ e ])),
+     subst (λ x. Taken x k) (sym r) (cg', op, go),
+     subst (λ x. Held x [] k) (sym r) cg',
+     go,
+     λ _. refl,
+     λ rc. absurd (grind_qf only (op, rc)))
+
+-- Keeping a connection.
+pub inv-keep : (f : Fetch) (pre : List Event) (g : Fetch) (e : Event) (k : ℕ) → f.modern ≡ true → g ≡ run f pre
+    → conn g ≡ Some k → Tk f pre g k → conn (react g e) ≡ Some k → Tk f (pre ++ [ e ]) (react g e) k
+inv-keep f pre g e k m eg cg t cg' =
+    let A0 = t.0 in
+    let A1 = t.1 in
+    let gm : g.modern ≡ true = ap (λ x. x.modern) eg ∙ run-modern f pre ∙ m in
+    let rg : run (run f A0) A1 ≡ g = sym (run-append f A0 A1) ∙ ap (run f) (sym t.2) ∙ sym eg in
+    let pre' : pre ++ [ e ] ≡ A0 ++ (A1 ++ [ e ]) = ap (λ x. x ++ [ e ]) t.2 ∙ append_assoc A0 A1 [ e ] in
+    let held' : Held (run f A0) (A1 ++ [ e ]) k = held-snoc (run f A0) A1 e k t.4 (rw rg cg') in
+    let by : bytes k (A1 ++ [ e ]) ≡ bytes k A1 ++ data_for k e = bytes-append k A1 [ e ] ∙ ap (λ x. bytes k A1 ++ x) (bytes-one k e) in
+    let got' : Got (react g e) (bytes k (A1 ++ [ e ])) = rw by (got-step g e (bytes k A1) k cg t.5 cg') in
+    (A0, A1 ++ [ e ], pre', t.3, held', got',
+     λ op'.
+        let op : g.phase ≡ OPENING = stays-opening g e k cg cg' op' in
+        rw by (empty-app (bytes k A1) (data_for k e) (t.6 op) (quiet-opening g e k gm op cg cg')),
+     λ rc'. elim (conn-phase g k cg) [
+       | inl op ↦
+           let ss = sent-step g e k cg op rc' in
+           let rg2 : run f (A0 ++ A1) ≡ g = run-append f A0 A1 ∙ rg in
+           (A1, e, [], refl,
+            rw (bytes-append k A1 [ e ], bytes-one k e) (empty-app (bytes k A1) (data_for k e) (t.6 op) (quiet-opening g e k gm op cg cg')),
+            subst (λ x. Sent x e k) (sym rg2) (cg, op, rc', ss.0, ss.1, ss.2))
+       | inr rc ↦
+           let s = t.7 rc in
+           (s.0, s.1, s.2 ++ [ e ],
+            ap (λ x. x ++ [ e ]) s.3 ∙ append_assoc s.0 (s.1 ∷ s.2) [ e ],
+            s.4, s.5)
+     ])
+
+pub inv-step : (f : Fetch) (pre : List Event) (g : Fetch) (e : Event) → f.modern ≡ true → Inv f pre g
+    → Inv f (pre ++ [ e ]) (react g e)
+inv-step f pre g e m i =
+    (sym (run-snoc f pre e ∙ ap (λ x. react x e) (sym i.0)),
+     λ k cg'. elim (conn g) as (λ o. conn g ≡ o → Tk f (pre ++ [ e ]) (react g e) k) [
+       | None ↦ λ cg. inv-open f pre g e k i.0 cg cg'
+       | Some j ↦ λ cg.
+           let jk : k ≡ j = conn-stable g e j k cg cg' in
+           let cgk : conn g ≡ Some k = rw jk cg in
+           inv-keep f pre g e k m i.0 cgk (i.1 k cgk) cg'
+     ] refl)
+
+pub inv-run : (f : Fetch) (pre es : List Event) (g : Fetch) → f.modern ≡ true → Inv f pre g
+    → Inv f (pre ++ es) (run g es)
+inv-run f pre [] g m i = rw (append-nil pre) i
+inv-run f pre (x ∷ es) g m i =
+    rw (sym (append_assoc pre [ x ] es)) (inv-run f (pre ++ [ x ]) es (react g x) m (inv-step f pre g x m i))
+
+-- ---- The theorem
+
+-- THE ATTRIBUTION THEOREM: a `modern` fetch that held no connection, run on events evs and then d,
+-- returns a response r on d only as `Attributed` says: r is the parse of exactly the bytes that
+-- arrived after the request was written, on the connection it was written to, which had
+-- delivered no byte between being taken up and the write.
+pub attribution : (f : Fetch) (evs : List Event) (d : Event) (r : HttpResponse) → f.modern ≡ true → conn f ≡ None
+    → (run f (evs ++ [ d ])).status ≡ Done r → Attributed f evs d r
+attribution f evs d r m c dn =
+    let i : Inv f evs (run f evs) = inv-run f [] evs f m (inv-start f c) in
+    let g = run f evs in
+    let dg : (react g d).status ≡ Done r = rw (run-snoc f evs d) at dn in
+    let a = machine-answer g d r dg in
+    elim (conn g) as (λ o. conn g ≡ o → Attributed f evs d r) [
+      | None ↦ λ cg. absurd (rw cg at a)
+      | Some k ↦ λ cg.
+          let t = i.1 k cg in
+          let gm : g.modern ≡ true = run-modern f evs ∙ m in
+          elim (conn-phase g k cg) [
+            | inl op ↦ absurd (opening-not-done g d k r gm op cg (rw (t.6 op) at t.5) dg)
+            | inr rc ↦
+                let s = t.7 rc in
+                let A1 = t.1 in
+                let ev : evs ≡ t.0 ++ (s.0 ++ s.1 ∷ s.2) = t.2 ∙ ap (λ x. t.0 ++ x) s.3 in
+                let bz : bytes k A1 ≡ bytes k s.2 =
+                    ap (bytes k) s.3 ∙ ap (bytes k) (sym (append_assoc s.0 [ s.1 ] s.2)) ∙ bytes-append k (s.0 ++ [ s.1 ]) s.2
+                      ∙ ap (λ x. x ++ bytes k s.2) s.4 in
+                let gp : g.parser ≡ feed (mode_start g.parser) (bytes k s.2) = rw bz at (rw cg at t.5).0 in
+                let a1 = rw cg at a in
+                let e : parse_from g (bytes k (s.2 ++ [ d ])) ≡ finish (feed g.parser (data_for k d)) =
+                    ap (λ x. finish (feed (mode_start g.parser) x)) (bytes-append k s.2 [ d ] ∙ ap (λ x. bytes k s.2 ++ x) (bytes-one k d))
+                      ∙ ap finish (foldl-append step (mode_start g.parser) (bytes k s.2) (data_for k d) ∙ ap (λ p. feed p (data_for k d)) (sym gp)) in
+                (t.0, s.0, s.1, s.2, k, ev, t.3, rw s.3 at t.4, s.4, s.5,
+                 subst (λ x. Decoded x r g.params.cap) (sym e) a1)
+          ]
+    ] refl
