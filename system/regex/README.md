@@ -19,6 +19,8 @@ replacement cases, every expected answer produced by `/usr/bin/node` (`gen/corpu
 pub fn compile(pattern: &[u8], flags: &[u8]) -> Result<Regex, Error>        // pattern as UTF-8
 pub fn compile_units(pattern: &[u16], flags: &[u8]) -> Result<Regex, Error> // pattern as UTF-16
 pub fn exec(re: &Regex, input: &[u16], start: usize, steps: usize) -> Outcome
+pub fn exec_steps(re: &Regex, input: &[u16], start: usize, steps: usize)
+    -> (Outcome, usize)                            // wave 43: also the steps left
 pub enum Outcome { Match(usize, usize, Vec<Option<(usize, usize)>>), NoMatch, OutOfSteps }
 pub fn group_names(re: &Regex) -> &[Name]          // Name { name: Vec<u16>, slot: usize }
 pub fn replace_template(template: &[u16], input: &[u16], a: usize, e: usize,
@@ -44,7 +46,8 @@ span of group `k + 1`, `None` for a group that did not take part. `start` past t
 (`indices`, the spans are always returned) and the caller's own advance after an empty match.
 
 `steps` counts machine steps: each item the machine takes from its stack is one, a lookahead one
-more. `(a*)*b` against thirty `a`s and a `c` returns `OutOfSteps` for a budget of 100 000.
+more. `exec_steps` (wave 43, additive) is `exec` also returning the steps left of `steps`, so a
+caller can charge what the match used (`script`'s `rx_exec` does). `(a*)*b` against thirty `a`s and a `c` returns `OutOfSteps` for a budget of 100 000.
 
 `replace_template` is GetSubstitution: `$$`, `$&`, `` $` ``, `$'`, `$n`/`$nn` (the two-digit
 reading wins when that group exists; a group that did not take part gives nothing; a number with
@@ -98,6 +101,9 @@ start a quantifier, `\8`, `\c` as literals, `\k` without named groups, `[\d-z]`,
   without `i`, positive and negative lookahead with their captures, flags `i m s y`):
   - `Match(a, e, g)` ⇒ `exec_spec … start ≡ Some (a, e, g)` (`engine.rt`, `exec`);
   - `NoMatch` ⇒ `exec_spec … start ≡ None`;
+  - the same two for `exec_steps`' outcome, and its steps left are at most `steps` (`used`, from
+    `run_machine`'s `used` clause; that the count is the machine's exact use is tested, not
+    stated);
   - and what `exec_spec` means (`proofs/Exec.antt`): `exec-some` — `start ≤ a ≤ length input`
     (`a = start` with `y`), the first element of the spec's result list at `a` ends at `e` with
     captures `g`, and no position in `[start, a)` has any result; `exec-none` — no position

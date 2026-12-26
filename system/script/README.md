@@ -671,12 +671,10 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
 - Not done (wave 34, still in wave 39): specs for `split` and `JSON.stringify` (still
   UNSPECIFIED). The regexp methods and the library functions are specified only through
   `rx_exec` (matching) and not as whole operations.
-- Only `regex::exec_spec`'s meaning is relied on: `regex::exec` itself is not called, because it
-  does not report the steps it used, so `rx_exec` drives `regex::run_machine` directly. Wave 39
-  was to add one `ensures` to `regex::exec` giving the steps used; it was not added: `exec`
-  returns an `Outcome` without the count, so no clause on it can give the count to a caller
-  without a new return value or a new spec function in `regex`, both outside the one clause
-  allowed. (`run_machine`'s `used` clause, which `rx_exec` uses, already bounds it.)
+- Only `regex::exec_spec`'s meaning is relied on. Since wave 43 `rx_exec` calls
+  `regex::exec_steps` (added to `regex`: `exec` also returning the steps left, with `exec`'s
+  `matched`/`none` clauses and `used { result.1 ≤ steps }`), instead of driving
+  `regex::run_machine` itself; its own loop, `init_at` and their invariants are gone.
 - Wave 39's prelude (Promise, the async and generator drivers, Map/Set) is JavaScript run by the
   proved evaluator: its *code* is not proved to be ECMAScript's algorithms; the job order and
   results are tested against node only. The continuation transform (`src/cps.rt`) is proved
