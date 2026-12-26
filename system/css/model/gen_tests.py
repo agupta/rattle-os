@@ -386,6 +386,27 @@ def main():
             lines += ["    p.push(%s);" % el_lit(e) for e in p]
             lines.append("    assert!(to_boxes_are(%s, p.as_slice(), %s, %d, &[%s]));" % (lit(text), lit(inline), n, ", ".join("%d" % v for v in want)))
         lines += ["}", ""]
+    # (Wave 61) Pseudo-classes of state and forms, :is(), :where(), :nth-child(of S), the i flag,
+    # new pseudo-elements: matching, specificity and the printer's round trip.
+    rng5 = random.Random(5)
+    for t in range(4):
+        lines += ["#[test]", "#[partial]", "fn selectors5_%d() {" % t]
+        for _ in range(10):
+            p = path5(rng5)
+            k = kin5(rng5, p)
+            lines.append("    let mut p = Vec::new();")
+            lines += ["    p.push(%s);" % el_lit(e) for e in p]
+            lines += kin_lines(k)
+            for _ in range(8):
+                text = selector5(rng5).encode()
+                sels = [s for sl, *_ in m.parse(text + b"{}") for s in sl]
+                if not sels: continue
+                s0 = sels[0]
+                lines.append("    { let l = sel_list(%s); assert!(l.len() > 0 && matches_k(&l[0], p.as_slice(), k.as_slice()) == %s && specificity(&l[0]) == %d); }"
+                             % (lit(text), "true" if m.matches(s0, p, k) else "false", m.specificity(s0)))
+                want = m.print_sheet(m.parse(text + b"{}"))
+                lines.append("    assert!(same(print(&parse(%s)).as_slice(), %s) && round_trips(%s));" % (lit(text + b"{}"), lit(want), lit(text + b"{}")))
+        lines += ["}", ""]
     # (Wave 61) Box3: math functions in the box lengths, down a path; and after ua_box3().
     rng3 = random.Random(61)
     for t in range(4):
@@ -552,6 +573,48 @@ def box_nums(b):
               "radius_bl"]:
         v = b[f]
         out += [v[0], 1 if v[1] else 0, v[2]] if isinstance(v, tuple) else [v]
+    return out
+
+PSEUDO5 = ["hover", "focus", "focus-visible", "focus-within", "active", "target", "visited", "empty", "enabled",
+           "required", "optional", "placeholder-shown", "any-link", "link", "HOVER", "is(p, .x)", "where(#main, a)",
+           "is(a b, em)", "is()", "where(.x.Y)", "is(:hover, [href])", "nth-child(2n+1 of .x)", "nth-child(odd of p, a)",
+           "nth-child(1 OF li)", "nth-child(2n of)", "nth-child(-n+2 of :not(p))", "not(:is(p))", "is(:not(p))",
+           "nth-child(n of *)", "checked", "disabled", "first-child", "not(.x)"]
+
+def simple5(rng):
+    k = rng.randrange(7)
+    if k == 0: return rng.choice(["p", "a", "em", "li", "input", "textarea", "button"])
+    if k == 1: return "." + rng.choice(["x", "Y"])
+    if k <= 4: return ":" + rng.choice(PSEUDO5)
+    if k == 5: return rng.choice(["::placeholder", "::selection", "::marker", ":marker"]) if rng.random() < 0.2 else ":hover"
+    op = rng.choice(["=", "^=", "$=", "*=", "~=", "|="])
+    return "[" + rng.choice(["type", "lang", "data-x"]) + op + rng.choice(['"TEXT"', '"en"', '"a"', "x"]) + rng.choice([" i", " I", "i", " s", "", " i i"]) + "]"
+
+def selector5(rng):
+    out = "".join(simple5(rng) for _ in range(rng.randint(1, 3)))
+    for _ in range(rng.randint(0, 2)):
+        out += rng.choice([" ", " > ", " + ", " ~ "]) + "".join(simple5(rng) for _ in range(rng.randint(1, 2)))
+    return out
+
+def element5(rng, index):
+    attrs = []
+    for a in rng.sample(["type", "lang", "placeholder", "value", "required", "disabled", "href"], rng.randint(0, 3)):
+        attrs.append((a.encode(), rng.choice(["text", "TEXT", "en", "En-us", "", "a"]).encode()))
+    for k in rng.sample(range(8), rng.randint(0, 2)):
+        attrs.append((bytes([0, k]), b""))
+    cls = [c.encode() for c in rng.sample(["x", "Y"], rng.randint(0, 2))]
+    return (rng.choice(["p", "a", "em", "li", "input", "textarea", "button"]).encode(), b"", cls, attrs, index)
+
+def path5(rng):
+    return [element5(rng, rng.randint(0, 2)) for _ in range(rng.randint(1, 4))]
+
+def kin5(rng, p):
+    """Full kin for the first element (all its siblings before it), so that nth-child(of S) can match."""
+    out = []
+    for j, e in enumerate(p[:rng.randint(0, len(p))]):
+        idx = e[4]
+        before = [element5(rng, idx - 1 - i) for i in range(idx if rng.random() < 0.8 else rng.randint(0, idx))]
+        out.append((before, rng.choice([0, idx + 1, idx + 2])))
     return out
 
 MPARTS = ["1px", "2em", "10%", "50%", "1rem", "3vw", "2vh", "5vmin", "1vmax", "-4px", "0", "1.5", "2", "var(--l)",

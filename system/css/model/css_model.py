@@ -411,19 +411,20 @@ def is_content(name):
 
 # ---- Select.antt
 
-NEVER_SEL = ([(0, [("never",)], [])], 0)
+NEVER_SEL = ([(0, [("never",)], [], [])], 0)
 
 class Sp:
     def __init__(self, out):
         self.out, self.parts, self.cur, self.comb, self.mode = out, [], [], 0, 0
         self.buf, self.aname, self.aop, self.q, self.depth = b"", b"", 0, 0, 0
         self.nots, self.elt, self.fname = [], 0, b""
+        self.fns = []   # (wave 61) (k, an, a, bn, b, alts): 0 :is, 1 :where, 2 :nth-child(of S)
 
-def cempty(s): return not s.cur and not s.nots
+def cempty(s): return not s.cur and not s.nots and not s.fns
 
 def push_part(s):
     if not cempty(s):
-        s.parts = s.parts + [(s.comb, s.cur, s.nots)]; s.cur = []; s.nots = []
+        s.parts = s.parts + [(s.comb, s.cur, s.nots, s.fns)]; s.cur = []; s.nots = []; s.fns = []
 
 def end_sel(s):
     invalid = s.mode == 14 or (cempty(s) and s.comb >= 2)
@@ -433,7 +434,7 @@ def end_sel(s):
     s.__dict__.update(n.__dict__)
 
 def go_bad(s):
-    s.depth = 1 if 5 <= s.mode <= 12 else 0
+    s.depth = 1 if 5 <= s.mode <= 13 else 0
     s.q = s.q if s.mode == 11 else 0
     s.mode = 14
 
@@ -488,8 +489,12 @@ def fin_name(s):
 
 PSEUDO = {b"link": "link", b"first-child": "first", b"last-child": "last", b"only-child": "only", b"root": "root",
           b"checked": "checked", b"disabled": "disabled"}
+STATES = [b"hover", b"focus", b"focus-visible", b"focus-within", b"active", b"target", b"visited", b"empty",
+          b"enabled", b"required", b"optional", b"placeholder-shown", b"any-link"]
+for _k, _n in enumerate(STATES): PSEUDO[_n] = ("state", _k)
 
 def elt_of(n): return {b"before": 1, b"after": 2}.get(n, 0)
+def elt_of2(n): return {b"before": 1, b"after": 2, b"placeholder": 3, b"selection": 4, b"marker": 5}.get(n, 0)
 
 def set_elt(s, e):
     if cempty(s): s.cur = [("any",)]
@@ -498,12 +503,14 @@ def set_elt(s, e):
 def fin_pseudo(s):
     if ident_ok(s.buf):
         if elt_of(s.buf): set_elt(s, elt_of(s.buf))
-        else: s.cur = s.cur + [(PSEUDO.get(s.buf, "never"),)]; s.mode = 0
+        else:
+            x = PSEUDO.get(s.buf, "never")
+            s.cur = s.cur + [x if isinstance(x, tuple) else (x,)]; s.mode = 0
     else:
         go_bad(s)
 
 def fin_pelt(s):
-    if elt_of(s.buf): set_elt(s, elt_of(s.buf))
+    if elt_of2(s.buf): set_elt(s, elt_of2(s.buf))
     else: go_bad(s)
 
 def nth_of(b):
@@ -540,8 +547,11 @@ def fin_fn(s):
 def attr12(s, b):
     if is_ws(b): return
     if b == 93 and ident_ok(s.aname):
-        x = ({1: "eq", 2: "incl", 3: "pre", 4: "suf", 5: "sub"}.get(s.aop, "dash"), s.aname, s.buf)
+        if s.aop >= 10: x = ("attri", s.aop - 10, s.aname, lows(s.buf))
+        else: x = ({1: "eq", 2: "incl", 3: "pre", 4: "suf", 5: "sub"}.get(s.aop, "dash"), s.aname, s.buf)
         s.cur = s.cur + [x]; s.aname = b""; s.buf = b""; s.mode = 0
+    elif b in (105, 73) and s.mode == 12 and s.aop <= 6: s.mode, s.aop = 13, s.aop + 10
+    elif b in (115, 83) and s.mode == 12: s.mode = 13
     else:
         bad(s, b)
 
@@ -590,7 +600,7 @@ def sel_step1(s, b):
         if b == s.q: s.mode, s.q = 12, 0
         elif b in (92, 10): bad(s, b)
         else: s.buf += bytes([b])
-    elif m == 12: attr12(s, b)
+    elif m in (12, 13): attr12(s, b)
     elif m == 15:
         if s.q > 0:
             s.buf += bytes([b])
@@ -620,14 +630,35 @@ def sel_list1(b):
     for c in b: sel_step1(s, c)
     return sel_finish(s)
 
+def strict_alts(sels):
+    alts = []
+    for parts, elt in sels:
+        if len(parts) == 1 and elt == 0 and not parts[0][3]: alts.append(parts[0][1])
+        else: return None
+    return alts
+
+def ofpos(b):
+    for i in range(len(b)):
+        if lower(b[i]) == 111 and lower(byte(b, i + 1)) == 102: return i
+    return len(b)
+
 def sel_step(s, b):
     if s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname == b"not":
-        alts = []
-        for parts, elt in sel_list1(s.buf):
-            if len(parts) == 1 and elt == 0: alts.append(parts[0][1])
-            else: alts = None; break
+        alts = strict_alts(sel_list1(s.buf))
         if alts is None: go_bad(s)
         else: s.nots = s.nots + [alts]; s.mode, s.buf = 0, b""
+    elif s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname in (b"is", b"where"):
+        alts = [parts[0][1] for parts, elt in sel_list1(s.buf) if len(parts) == 1 and elt == 0 and not parts[0][3]]
+        s.fns = s.fns + [(1 if s.fname == b"where" else 0, False, 0, False, 0, alts)]; s.mode, s.buf = 0, b""
+    elif s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname == b"nth-child" and ofpos(s.buf) < len(s.buf):
+        i = ofpos(s.buf)
+        if i > 0 and is_ws(s.buf[i - 1]) and is_ws(byte(s.buf, i + 2)):
+            t = nth_of(s.buf[:i])
+            alts = None if t is None else strict_alts(sel_list1(s.buf[i + 2:]))
+            if alts is None: go_bad(s)
+            else: s.fns = s.fns + [(2,) + t + (alts,)]; s.mode, s.buf = 0, b""
+        else:
+            go_bad(s)
     else:
         sel_step1(s, b)
 
@@ -956,7 +987,32 @@ def simple_ok(x, e, c, r):
         if k == "suf": return len(w) > 0 and v.endswith(w)
         if k == "sub": return len(w) > 0 and w in v
         return v == w or v.startswith(w + b"-")
-    if k == "link": return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None
+    if k == "link": return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None and \
+        attr_value(attrs, bytes([0, 6])) is None
+    if k == "state":
+        st = x[1]
+        if st <= 7: return attr_value(attrs, bytes([0, st])) is not None
+        if st == 8: return tag in (b"button", b"input", b"select", b"textarea", b"optgroup", b"option", b"fieldset") \
+            and attr_value(attrs, b"disabled") is None
+        if st in (9, 10):
+            return tag in (b"input", b"select", b"textarea") and (attr_value(attrs, b"required") is not None) == (st == 9)
+        if st == 11:
+            if attr_value(attrs, b"placeholder") is None: return False
+            if tag == b"input": return not attr_value(attrs, b"value")
+            return tag == b"textarea" and attr_value(attrs, bytes([0, 7])) is not None
+        if st == 12: return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None
+        return False
+    if k == "attri":
+        _, op, n, w = x
+        v = attr_value(attrs, n)
+        if v is None: return False
+        v = lows(v)
+        if op == 1: return v == w
+        if op == 2: return len(w) > 0 and not any(is_ws(c) for c in w) and w in _tokens(v)
+        if op == 3: return len(w) > 0 and v.startswith(w)
+        if op == 4: return len(w) > 0 and v.endswith(w)
+        if op == 5: return len(w) > 0 and w in v
+        return v == w or v.startswith(w + b"-")
     if k == "first": return index == 0
     if k == "last": return c > 0 and index + 1 == c
     if k == "only": return c == 1 and index == 0
@@ -979,10 +1035,21 @@ def simple_ok(x, e, c, r):
         return (i - bv) % av == 0 and (i - bv) // av >= 0
     return False
 
-def part_ok(p, e, c, r):
-    comb, simples, nots = p
-    return all(simple_ok(x, e, c, r) for x in simples) and \
-        not any(all(simple_ok(x, e, c, r) for x in alt) for g in nots for alt in g)
+def any_alt(g, e, c, r): return any(all(simple_ok(x, e, c, r) for x in alt) for alt in g)
+
+def part_ok(p, e, bef, c, r):
+    comb, simples, nots, fns = p
+    if not (all(simple_ok(x, e, c, r) for x in simples) and not any(any_alt(g, e, c, r) for g in nots)): return False
+    for k, an, a, bn, b, alts in fns:
+        if not any_alt(alts, e, c, r): return False
+        if k == 2:
+            if len(bef) != e[4]: return False
+            i = 1 + sum(1 for x in bef if any_alt(alts, x, c, False))
+            av, bv = (-a if an else a), (-b if bn else b)
+            if av == 0:
+                if i != bv: return False
+            elif not ((i - bv) % av == 0 and (i - bv) // av >= 0): return False
+    return True
 
 def kin_at(kin, j): return kin[j] if j < len(kin) else ([], 0)
 
@@ -991,7 +1058,7 @@ def sk(parts, k, e, bef, cnt, up, ks):
     up the elements above it and ks their kin."""
     if k == 0: return True
     p = parts[k - 1]
-    if not part_ok(p, e, cnt, len(up) == 0): return False
+    if not part_ok(p, e, bef, cnt, len(up) == 0): return False
     if k - 1 == 0: return True
     comb = p[0]
     if comb == 2:
@@ -1026,16 +1093,24 @@ def sp_simples(t, simples):
 
 def pack(t): return min(t[0], 1023) * 1048576 + min(t[1], 1023) * 1024 + min(t[2], 1023)
 
+def best_alt(g):
+    best = (0, 0, 0)
+    for alt in g:
+        u = sp_simples((0, 0, 0), alt)
+        if pack(u) > pack(best): best = u
+    return best
+
 def specificity(sel):
     t = (0, 0, 0)
-    for _, simples, nots in sel[0]:
+    for _, simples, nots, fns in sel[0]:
         t = sp_simples(t, simples)
         for g in nots:
-            best = (0, 0, 0)
-            for alt in g:
-                u = sp_simples((0, 0, 0), alt)
-                if pack(u) > pack(best): best = u
+            best = best_alt(g)
             t = (t[0] + best[0], t[1] + best[1], t[2] + best[2])
+        for f in fns:
+            if f[0] == 1: continue
+            best = best_alt(f[5])
+            t = (t[0] + best[0], t[1] + best[1] + (1 if f[0] == 2 else 0), t[2] + best[2])
     return pack(t)
 
 def rule_match(sels, path, kin=()):
@@ -1183,6 +1258,9 @@ def simple_text(x):
     if k == "nthl":
         _, an, a, bn, b = x
         return b":nth-last-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
+    if k == "state": return b":" + STATES[x[1]]
+    if k == "attri":
+        return b"[" + x[2] + [b"=", b"~=", b"^=", b"$=", b"*=", b"|="][x[1] - 1] + quoted(x[3]) + b" i]"
     names = {"link": b"link", "first": b"first-child", "last": b"last-child", "only": b"only-child", "root": b"root",
              "checked": b"checked", "disabled": b"disabled"}
     return b":" + names.get(k, b"never")
@@ -1190,12 +1268,19 @@ def simple_text(x):
 def sel_text(sel):
     parts, elt = sel
     out = b""
-    for comb, simples, nots in parts:
+    def alts_t(g): return b", ".join(b"".join(simple_text(x) for x in alt) for alt in g)
+    for comb, simples, nots, fns in parts:
         if out: out += {2: b" > ", 3: b" + ", 4: b" ~ "}.get(comb, b" ")
         out += b"".join(simple_text(x) for x in simples)
         for g in nots:
-            out += b":not(" + b", ".join(b"".join(simple_text(x) for x in alt) for alt in g) + b")"
-    return out + {1: b"::before", 2: b"::after"}.get(elt, b"")
+            out += b":not(" + alts_t(g) + b")"
+        for k, an, a, bn, b, alts in fns:
+            if k == 2:
+                out += b":nth-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d of " % b \
+                    + alts_t(alts) + b")"
+            else:
+                out += (b":where(" if k == 1 else b":is(") + (alts_t(alts) if alts else b"* *") + b")"
+    return out + {1: b"::before", 2: b"::after", 3: b"::placeholder", 4: b"::selection", 5: b"::marker"}.get(elt, b"")
 
 def print_sheet(rules):
     out = b""
