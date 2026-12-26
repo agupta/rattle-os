@@ -351,7 +351,9 @@ def main_corrupt(server, disk, ders):
         ("web: profile saved" not in t1, "corrupt: nothing written with no activity"),
         (unchanged, "corrupt: the disk is byte for byte as it was (the bad file kept)"),
         (msg in t2, "corrupt: still undecodable at the next boot"),
-        ("web: profile saved" in t2 and "1 visits, 0 bookmarks (quit)" in t2, "corrupt: a visit, then a save over it"),
+        # the save is the quit's, or the timer's if the machine is slow enough for it to fire first
+        ("web: profile saved" in t2 and ("1 visits, 0 bookmarks (quit)" in t2 or "1 visits, 0 bookmarks (timer)" in t2),
+         "corrupt: a visit, then a save over it"),
         ("web: profile: 1 visits, 0 bookmarks, 0 cookies\n" in t3, "corrupt: the new profile loads"),
     ]) and ok
 
