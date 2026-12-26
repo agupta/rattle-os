@@ -2238,3 +2238,20 @@ From `image` on the display:
 - **(render) `#[partial]` test helpers still get overflow and bounds goals**: use
   `saturating_add`, `Vec::get`, and give counters a type (`let mut n: usize = 0`, otherwise it is
   `i32` and `saturating_add` "has no method").
+- **(gweb) A struct of module `m` in specs** is `from Rattle.CRATE.types use m-Name as Name`
+  (`chrome-Chrome`), not `Name`. A spec module re-exported from `specs/Lib.antt` with `pub from X
+  use *` shares one namespace with the others: a new name equal to an old one (`bar`,
+  `status_px` in `Screen.antt`) breaks every file that imports both; prefix the new ones.
+- **(gweb) Pixel specs and byte slices**: a clause over `&t[..n]` (as `take n t`) did not prove;
+  draw the whole text and let the surface clip it (`text_px` is defined on the full list).
+  Coordinates computed as `x + 8` need a `requires { x < 4096 }` or a saturating form.
+- **(gweb) Calling a new `&mut self` helper inside a function whose clause is proved by hand**:
+  the old chain no longer types (the state after the call is another value). Give the helper an
+  `ensures rest { self.new ≡ record self.old { field = self.new.field } }` and append `∙ ap (λ
+  x. f x) (ap (λ s. s.part) known.helper.ensures.rest)` to the chain.
+- **(gweb) `while` loops in a `#![total]` crate need a measure**; a `for k in 0..n` (or over a
+  slice) needs none, and `break`/early `return` inside it is fine.
+- **(gweb) Pixel-exact screen tests of a renderer**: give the Linux demo of the same crate the
+  mode the program paints in (`render_demo --vh 712 --scroll Y`: the viewport only) and compose
+  the rest (chrome, focus ring, pointer) in the rig from the spec; then a dump differs by zero
+  pixels or the first differing pixels say which layer is wrong.
