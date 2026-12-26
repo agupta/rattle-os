@@ -42,20 +42,78 @@ pub fn clip(bx: u64, by: u64, w: u64, h: u64, sw: usize, sh: usize) -> Option<Wi
     Some(Win { x: x0 as usize, y: y0 as usize, w: (x1 - x0) as usize, h: (y1 - y0) as usize, ox: ox as usize, oy: oy as usize })
 }
 
-/// Appends the operation for the visible part of a rectangle (`clip`), if any.
-fn push_op(out: &mut Vec<Op>, kind: u8, bx: u64, by: u64, w: u64, h: u64, color: u32, m: usize, sw: usize, sh: usize)
+/// A clip window in biased coordinates (as `clip` takes them): from `(x0, y0)` to `(x1, y1)`.
+/// Wave 51: blocks with `overflow` other than visible clip their contents to their padding box.
+#[derive(Clone, Copy)]
+struct Clip {
+    x0: u64,
+    y0: u64,
+    x1: u64,
+    y1: u64,
+}
+
+/// No clipping (the whole biased plane `clip` takes).
+fn full() -> Clip {
+    Clip { x0: 0, y0: 0, x1: BIG, y1: BIG }
+}
+
+fn lo(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+fn hi(a: u64, b: u64) -> u64
+    ensures { result ≡ max a b }
+{
+    if a < b { b } else { a }
+}
+
+/// Appends the operation for the part of a rectangle inside the clip window `cl` and the surface
+/// (`clip`), if any; `ox`, `oy` say how much of the rectangle was cut off at its left and top,
+/// `fw`, `fh` are its whole size.
+fn push_op(out: &mut Vec<Op>, kind: u8, bx: u64, by: u64, w: u64, h: u64, color: u32, m: usize, cl: Clip, sw: usize, sh: usize)
     requires { (bx ≤ 1099511627776) × (by ≤ 1099511627776) × (w ≤ 1099511627776) × (h ≤ 1099511627776) }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
 {
-    match clip(bx, by, w, h, sw, sh) {
+    let nx = hi(bx, lo(cl.x0, BIG));
+    let ny = hi(by, lo(cl.y0, BIG));
+    let ex = lo(bx + w, lo(cl.x1, BIG));
+    let ey = lo(by + h, lo(cl.y1, BIG));
+    if ex <= nx || ey <= ny {
+        return;
+    }
+    let sx = if nx < BIAS { BIAS } else { nx };
+    let sy = if ny < BIAS { BIAS } else { ny };
+    match clip(nx, ny, ex - nx, ey - ny, sw, sh) {
         None => {}
-        Some(r) => out.push(Op { kind, x: r.x, y: r.y, w: r.w, h: r.h, color, m, ox: r.ox, oy: r.oy, fw: w as usize, fh: h as usize }),
+        Some(r) => out.push(Op { kind, x: r.x, y: r.y, w: r.w, h: r.h, color, m, ox: (sx - bx) as usize, oy: (sy - by) as usize, fw: w as usize, fh: h as usize }),
     }
 }
 
+/// The clip window inside block frag `f`'s padding box (cut by `cl`).
+fn pad_clip(f: &Frag, cl: Clip, sy: u64) -> Clip
+    requires { sy ≤ 4294967295 }
+{
+    let x0 = BIAS + f.x as u64 + f.bl as u64;
+    let y0 = BIAS + f.y as u64 + f.bt as u64 - sy;
+    let xe = BIAS + f.x as u64 + f.w as u64;
+    let ye = BIAS + f.y as u64 + f.h as u64 - sy;
+    let x1 = if xe > f.br as u64 { xe - f.br as u64 } else { 0 };
+    let y1 = if ye > f.bb as u64 { ye - f.bb as u64 } else { 0 };
+    Clip { x0: hi(cl.x0, x0), y0: hi(cl.y0, y0), x1: lo(cl.x1, x1), y1: lo(cl.y1, y1) }
+}
+
+/// A clip window and the depth of the block that set it.
+#[derive(Clone, Copy)]
+struct CEnt {
+    d: u64,
+    c: Clip,
+}
+
 /// A block box's background and borders. A colour whose alpha byte is 0 is transparent.
-fn box_ops(out: &mut Vec<Op>, b: &BoxPaint, sy: u64, sw: usize, sh: usize)
+fn box_ops(out: &mut Vec<Op>, b: &BoxPaint, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
@@ -65,15 +123,15 @@ fn box_ops(out: &mut Vec<Op>, b: &BoxPaint, sy: u64, sw: usize, sh: usize)
     let w = b.w as u64;
     let h = b.h as u64;
     if b.bg >> 24 != 0 {
-        push_op(out, 0, x, y, w, h, b.bg, 0, sw, sh);
+        push_op(out, 0, x, y, w, h, b.bg, 0, cl, sw, sh);
     }
     if b.bc >> 24 != 0 {
-        push_op(out, 0, x, y, w, b.bt as u64, b.bc, 0, sw, sh);
+        push_op(out, 0, x, y, w, b.bt as u64, b.bc, 0, cl, sw, sh);
         let bb = if (b.bb as u64) < h { b.bb as u64 } else { h };
-        push_op(out, 0, x, y + h - bb, w, bb, b.bc, 0, sw, sh);
-        push_op(out, 0, x, y, b.bl as u64, h, b.bc, 0, sw, sh);
+        push_op(out, 0, x, y + h - bb, w, bb, b.bc, 0, cl, sw, sh);
+        push_op(out, 0, x, y, b.bl as u64, h, b.bc, 0, cl, sw, sh);
         let br = if (b.br as u64) < w { b.br as u64 } else { w };
-        push_op(out, 0, x + w - br, y, br, h, b.bc, 0, sw, sh);
+        push_op(out, 0, x + w - br, y, br, h, b.bc, 0, cl, sw, sh);
     }
 }
 
@@ -95,7 +153,7 @@ fn shift(base: u64, v: i64) -> u64
 /// The glyphs `gs` of a run whose left edge is at page `x` and baseline at page `base_y`, as mask
 /// operations in the colour `color` (opaque), their masks moved to the list; glyph k moved
 /// `k · ls` right (letter-spacing, cut at 2^32 - 1).
-fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, ls: u32, sy: u64, sw: usize, sh: usize)
+fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, ls: u32, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { (x ≤ 4294967295) × (base_y ≤ 8589934590) × (sy ≤ 4294967295) }
     requires { specs.AllIn sw sh dl.old.ops }
     ensures { specs.AllIn sw sh dl.new.ops }
@@ -114,7 +172,7 @@ fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, colo
                 let bx = shift(x + o, g.x);
                 let by = shift(base_y, 0 - (if g.top > 4294967296 { 4294967296 } else if g.top < -4294967296 { -4294967296 } else { g.top })) - sy;
                 let m = dl.masks.len();
-                push_op(&mut dl.ops, 1, bx, by, g.w as u64, g.h as u64, c, m, sw, sh);
+                push_op(&mut dl.ops, 1, bx, by, g.w as u64, g.h as u64, c, m, cl, sw, sh);
                 dl.masks.push(g);
             }
         }
@@ -124,7 +182,7 @@ fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, colo
 /// A word's text-decoration lines, `t = max 1 (h / 16)` thick across its width in its colour,
 /// placed from its em box (height `h`, baseline `base` below its top, descent `d = h - base`):
 /// underline from `base + d / 3`, line-through from `base - base / 3`, overline from the top.
-fn deco_ops(out: &mut Vec<Op>, f: &Frag, sy: u64, sw: usize, sh: usize)
+fn deco_ops(out: &mut Vec<Op>, f: &Frag, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
@@ -136,19 +194,19 @@ fn deco_ops(out: &mut Vec<Op>, f: &Frag, sy: u64, sw: usize, sh: usize)
     let t = if h / 16 > 1 { h / 16 } else { 1 };
     let c = f.color | 0xff000000;
     if f.deco & 1 != 0 {
-        push_op(out, 0, x, y + b + (h - b) / 3, f.w as u64, t, c, 0, sw, sh);
+        push_op(out, 0, x, y + b + (h - b) / 3, f.w as u64, t, c, 0, cl, sw, sh);
     }
     if f.deco & 2 != 0 {
-        push_op(out, 0, x, y + b - b / 3, f.w as u64, t, c, 0, sw, sh);
+        push_op(out, 0, x, y + b - b / 3, f.w as u64, t, c, 0, cl, sw, sh);
     }
     if f.deco & 4 != 0 {
-        push_op(out, 0, x, y, f.w as u64, t, c, 0, sw, sh);
+        push_op(out, 0, x, y, f.w as u64, t, c, 0, cl, sw, sh);
     }
 }
 
 /// A word, image or list marker. An image whose id is not in `pics` is shown as a grey box with a
 /// darker edge; a marker as a square (a disc) or its number's last three digits and a dot.
-fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, npics: usize, sy: u64, sw: usize, sh: usize)
+fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, npics: usize, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh dl.old.ops }
     ensures { specs.AllIn sw sh dl.new.ops }
@@ -159,17 +217,17 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
     if f.kind == 2 {
         if visible && f.off <= text.len() && f.len <= text.len() - f.off {
             let gs = fonts.glyphs(f.key, f.px, &text[f.off..f.off + f.len]);
-            glyph_ops(dl, gs, x, y + f.base as u64, f.color, f.ls, sy, sw, sh);
-            deco_ops(&mut dl.ops, f, sy, sw, sh);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, f.ls, sy, cl, sw, sh);
+            deco_ops(&mut dl.ops, f, sy, cl, sw, sh);
         }
     } else if f.kind == 3 {
         if !visible {
         } else if (f.img as usize) < npics {
-            push_op(&mut dl.ops, 2, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0xff000000, f.img as usize, sw, sh);
+            push_op(&mut dl.ops, 2, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0xff000000, f.img as usize, cl, sw, sh);
         } else {
-            push_op(&mut dl.ops, 0, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0x606060, 0, sw, sh);
+            push_op(&mut dl.ops, 0, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0x606060, 0, cl, sw, sh);
             if f.w > 2 && f.h > 2 {
-                push_op(&mut dl.ops, 0, BIAS + x + 1, BIAS + y + 1 - sy, f.w as u64 - 2, f.h as u64 - 2, 0xc8c8c8, 0, sw, sh);
+                push_op(&mut dl.ops, 0, BIAS + x + 1, BIAS + y + 1 - sy, f.w as u64 - 2, f.h as u64 - 2, 0xc8c8c8, 0, cl, sw, sh);
             }
         }
     } else if f.kind == 4 && visible {
@@ -178,7 +236,7 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
             let side = if side > f.w as u64 { f.w as u64 } else { side };
             let top = y + f.base as u64 - (f.base as u64 / 3);
             let top = if top > side / 2 { top - side / 2 } else { 0 };
-            push_op(&mut dl.ops, 0, BIAS + x + (f.w as u64 - side) / 2, BIAS + top - sy, side, side, f.color, 0, sw, sh);
+            push_op(&mut dl.ops, 0, BIAS + x + (f.w as u64 - side) / 2, BIAS + top - sy, side, side, f.color, 0, cl, sw, sh);
         } else {
             let mut t: Vec<u8> = Vec::new();
             if f.num >= 100 {
@@ -190,7 +248,7 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
             t.push(48 + (f.num % 10) as u8);
             t.push(46);
             let gs = fonts.glyphs(f.key, f.px, t.as_slice());
-            glyph_ops(dl, gs, x, y + f.base as u64, f.color, 0, sy, sw, sh);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, 0, sy, cl, sw, sh);
         }
     }
 }
@@ -254,7 +312,7 @@ fn cap(v: u64) -> u32 {
 
 /// One element's part on line `lf`: its border box from the line's baseline up by its ascent,
 /// top padding and border, down by its descent, bottom padding and border.
-fn ent_ops(out: &mut Vec<Op>, bx: &IBox, en: IEnt, lf: &Frag, sy: u64, sw: usize, sh: usize)
+fn ent_ops(out: &mut Vec<Op>, bx: &IBox, en: IEnt, lf: &Frag, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
@@ -275,11 +333,11 @@ fn ent_ops(out: &mut Vec<Op>, bx: &IBox, en: IEnt, lf: &Frag, sy: u64, sw: usize
         bl: if en.left { bx.bl } else { 0 },
         bc: bx.bc,
     };
-    box_ops(out, &b, sy, sw, sh);
+    box_ops(out, &b, sy, cl, sw, sh);
 }
 
 /// The decorated inline elements of line `lf`, outer ones (lower numbers) first.
-fn line_ops(out: &mut Vec<Op>, ents: &[IEnt], ibs: &[IBox], lf: &Frag, sy: u64, sw: usize, sh: usize)
+fn line_ops(out: &mut Vec<Op>, ents: &[IEnt], ibs: &[IBox], lf: &Frag, sy: u64, cl: Clip, sw: usize, sh: usize)
     requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
@@ -301,7 +359,7 @@ fn line_ops(out: &mut Vec<Op>, ents: &[IEnt], ibs: &[IBox], lf: &Frag, sy: u64, 
         }
         if best != 0 {
             if bi < ents.len() && (best as usize) <= ibs.len() {
-                ent_ops(out, &ibs[best as usize - 1], ents[bi], lf, sy, sw, sh);
+                ent_ops(out, &ibs[best as usize - 1], ents[bi], lf, sy, cl, sw, sh);
             }
             last = best;
         }
@@ -311,25 +369,74 @@ fn line_ops(out: &mut Vec<Op>, ents: &[IEnt], ibs: &[IBox], lf: &Frag, sy: u64, 
 pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: usize, sh: usize) -> DisplayList
     ensures inside { specs.AllIn sw sh result.ops }
 {
+    let sy = sy as u64;
+    let n = l.frags.len();
+    // Each frag's clip window and each box's: from the blocks around it with overflow other than
+    // visible, read from the last frag back (a block before what is in it).
+    let mut fcl: Vec<Clip> = Vec::new();
+    let mut k = 0;
+    while k < n {
+        fcl.push(full());
+        k += 1;
+    }
+    let mut bcl: Vec<Clip> = Vec::new();
+    let mut q = 0;
+    while q < l.boxes.len() {
+        bcl.push(full());
+        q += 1;
+    }
+    let mut stk: Vec<CEnt> = Vec::new();
+    let mut j = n;
+    while j > 0 {
+        j -= 1;
+        if j < l.frags.len() {
+            let f = l.frags[j];
+            while stk.len() > 0 && stk[stk.len() - 1].d >= f.depth {
+                stk.pop();
+            }
+            let cur = if stk.len() > 0 { stk[stk.len() - 1].c } else { full() };
+            if j < fcl.len() {
+                fcl[j] = cur;
+            }
+            if f.kind == 0 {
+                if f.slot < bcl.len() {
+                    bcl[f.slot] = cur;
+                }
+                if f.ov != 0 {
+                    stk.push(CEnt { d: f.depth, c: pad_clip(&f, cur, sy) });
+                }
+            }
+        }
+    }
     let mut dl = DisplayList { ops: Vec::new(), masks: Vec::new() };
-    for b in l.boxes.iter() {
-        box_ops(&mut dl.ops, b, sy as u64, sw, sh);
+    let mut bi = 0;
+    while bi < l.boxes.len() {
+        let cl = if bi < bcl.len() { bcl[bi] } else { full() };
+        box_ops(&mut dl.ops, &l.boxes[bi], sy, cl, sw, sh);
+        bi += 1;
     }
     let mut ents: Vec<IEnt> = Vec::new();
-    for g in l.frags.iter() {
+    let mut gi = 0;
+    while gi < l.frags.len() {
+        let g = &l.frags[gi];
         if g.kind >= 2 {
             if g.ib != 0 {
                 note_piece(&mut ents, l.ibs.as_slice(), g);
             }
         } else {
             if g.kind == 1 {
-                line_ops(&mut dl.ops, ents.as_slice(), l.ibs.as_slice(), g, sy as u64, sw, sh);
+                let cl = if gi < fcl.len() { fcl[gi] } else { full() };
+                line_ops(&mut dl.ops, ents.as_slice(), l.ibs.as_slice(), g, sy, cl, sw, sh);
             }
             ents = Vec::new();
         }
+        gi += 1;
     }
-    for f in l.frags.iter() {
-        frag_ops(&mut dl, f, l.text.as_slice(), fonts, npics, sy as u64, sw, sh);
+    let mut fi = 0;
+    while fi < l.frags.len() {
+        let cl = if fi < fcl.len() { fcl[fi] } else { full() };
+        frag_ops(&mut dl, &l.frags[fi], l.text.as_slice(), fonts, npics, sy, cl, sw, sh);
+        fi += 1;
     }
     dl
 }

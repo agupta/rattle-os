@@ -348,7 +348,7 @@ def marker_piece(i, st, s):
 def frag(**kw):
     d = dict(kind=0, depth=0, src=0, x=0, y=0, w=0, h=0, cx=0, cy=0, cw=0, mx0=0, mx1=0, want=0, brk=False,
              key=0, px=0, base=0, color=0, img=0, off=0, len=0, num=0, deco=0, ls=0, ib=0, bg=0, bc=0, bt=0,
-             br=0, bb=0, bl=0)
+             br=0, bb=0, bl=0, ov=0, slot=0)
     d.update(kw)
     return Rec(**d)
 
@@ -665,7 +665,7 @@ def close_el(i, st):
                            bg=0 if f.style.e.hidden else f.style.s.background,
                            bc=0 if f.style.e.hidden else f.style.s.border_color,
                            bt=f.style.s.border_top, br=f.style.s.border_right, bb=f.style.s.border_bottom,
-                           bl=f.style.s.border_left))
+                           bl=f.style.s.border_left, ov=f.style.e.overflow, slot=f.slot))
         fs = f.style.s
         if f.slot < len(st.boxes):
             hid = f.style.e.hidden
@@ -806,13 +806,54 @@ def shift(base, v):
     return BIAS + base - min(-v, 2**32)
 
 
+BIG = 2**40
+FULL = (0, 0, BIG, BIG)
+
+
+def pad_clip(f, cl, sy):
+    x0 = BIAS + f.x + f.bl
+    y0 = BIAS + f.y + f.bt - sy
+    xe = BIAS + f.x + f.w
+    ye = BIAS + f.y + f.h - sy
+    x1 = xe - f.br if xe > f.br else 0
+    y1 = ye - f.bb if ye > f.bb else 0
+    return (max(cl[0], x0), max(cl[1], y0), min(cl[2], x1), min(cl[3], y1))
+
+
+def clips(l, sy):
+    fcl = [FULL] * len(l.frags)
+    bcl = [FULL] * len(l.boxes)
+    stk = []
+    for j in range(len(l.frags) - 1, -1, -1):
+        f = l.frags[j]
+        while stk and stk[-1][0] >= f.depth:
+            stk.pop()
+        cur = stk[-1][1] if stk else FULL
+        fcl[j] = cur
+        if f.kind == 0:
+            if f.slot < len(bcl):
+                bcl[f.slot] = cur
+            if f.ov != 0:
+                stk.append((f.depth, pad_clip(f, cur, sy)))
+    return fcl, bcl
+
+
 def display_list(l, fonts, npics, sy, sw, sh):
     ops, masks = [], []
+    fcl, bcl = clips(l, sy)
+    cl = FULL
 
     def push(kind, bx, by, w, h, color, m):
-        r = clip(bx, by, w, h, sw, sh)
+        nx = max(bx, min(cl[0], BIG))
+        ny = max(by, min(cl[1], BIG))
+        ex = min(bx + w, min(cl[2], BIG))
+        ey = min(by + h, min(cl[3], BIG))
+        if ex <= nx or ey <= ny:
+            return
+        r = clip(nx, ny, ex - nx, ey - ny, sw, sh)
         if r is not None:
-            ops.append(Rec(kind=kind, x=r.x, y=r.y, w=r.w, h=r.h, color=color, m=m, ox=r.ox, oy=r.oy, fw=w, fh=h))
+            ops.append(Rec(kind=kind, x=r.x, y=r.y, w=r.w, h=r.h, color=color, m=m, ox=max(nx, BIAS) - bx,
+                           oy=max(ny, BIAS) - by, fw=w, fh=h))
 
     def glyph_ops(gs, x, base_y, color, ls):
         c = (color % 16777216) | 0xFF000000
@@ -827,7 +868,8 @@ def display_list(l, fonts, npics, sy, sw, sh):
             push(1, bx, by, g.w, g.h, c, len(masks))
             masks.append(g)
 
-    for b in l.boxes:
+    for bi, b in enumerate(l.boxes):
+        cl = bcl[bi]
         if b is None:
             b = Rec(x=0, y=0, w=0, h=0, bg=0, bt=0, br=0, bb=0, bl=0, bc=0)
         x, y = BIAS + b.x, BIAS + b.y - sy
@@ -856,7 +898,8 @@ def display_list(l, fonts, npics, sy, sw, sh):
         return min(v, 2**32 - 1)
 
     ents = {}
-    for f in l.frags:
+    for gi, f in enumerate(l.frags):
+        cl = fcl[gi]
         if f.kind >= 2:
             i = f.ib
             while i != 0 and i <= len(l.ibs):
@@ -881,7 +924,8 @@ def display_list(l, fonts, npics, sy, sw, sh):
                 box(Rec(x=cap(en.x0), y=cap(top), w=cap(max(en.x1 - en.x0, 0)), h=cap(max(bot - top, 0)), bg=bx.bg,
                         bt=bx.bt, br=bx.br if en.right else 0, bb=bx.bb, bl=bx.bl if en.left else 0, bc=bx.bc))
         ents = {}
-    for f in l.frags:
+    for fi, f in enumerate(l.frags):
+        cl = fcl[fi]
         x, y = f.x, f.y
         visible = f.color >> 24 != 0
         if f.kind == 2:
@@ -1085,6 +1129,8 @@ def random_ext(g, display):
         e.hidden = True
     if display != 0 and g.pick(3) == 0:
         e.text_indent = len_of(g, 40)
+    if display != 0 and g.pick(4) == 0:
+        e.overflow = 1 + g.pick(4)
     return e
 
 

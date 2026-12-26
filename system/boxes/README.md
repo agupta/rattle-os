@@ -197,6 +197,23 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
 `placed` keeps its wording: each of these places a box at or below the previous bottom (`hi ≤
 b.y`), so no claim had to change (`f_top-facts`, `tb-facts`, `close-top` in `lemmas/Block.antt`).
 
+### Overflow clipping (item 3)
+
+* `Ext.overflow` other than 0 (css: hidden 1, auto 2, scroll 3, clip 4; all read as hidden, no
+  scrolling or scrollbars) clips everything painted inside the block (its descendants' boxes,
+  inline decorations, words, images, markers) to its padding box, nested clips intersecting.
+  The block's own background and borders are clipped only by the blocks around it.
+  `display_list` reads the frags from the last back (a block frag comes after everything in it)
+  with a stack of clip windows, giving every frag and every box (through `Frag.slot`) its window;
+  `push_op` cuts each operation to its window before `clip` cuts it to the surface, keeping
+  `ox`, `oy` (how much was cut at the left and top) and `fw`, `fh` (the whole size), so glyph
+  masks and scaled pictures stay in place.
+* Proved: `inside` (`display_list`'s every operation lies in the surface) keeps its wording.
+  **Not proved**: that every operation lies inside its clip window (tested: the model's painter
+  clips the same way and the pixel cross-check covers it; unit test `overflow_clips`).
+* Explicit `height`, `min-height` and `max-height` with overflow: heights were already laid out
+  (wave 44); content taller than the box now paints clipped when `overflow` is set.
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -334,6 +351,7 @@ Wave 51:
 | a vertical-align: bottom piece starts at the line box's bottom (`sadd y hh`, code and spec) | `placed` (pieces inside their line box) | omega in `vert` (`lemmas/Line.antt`): piece bottom `≤ sadd y H` fails |
 | an inline element's start piece is a word (kind 2, code, spec and lemmas) | `covered` | `ci-open_inl`: `eqb p.kind 2 ≡ false` is `true ≡ false` |
 | an absorbed first child starts 1 px above the cursor (`c.y - 1`, code and spec) | `placed` (siblings stacked) | omega in `f_top-facts`: `c.y ≤ f_top c s` fails |
+| `push_op` makes a clipped operation 1 px wider than `clip`'s window | `inside` | `AllIn` of the pushed op: `r.x + (r.w + 1) ≤ sw` does not follow |
 
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks
