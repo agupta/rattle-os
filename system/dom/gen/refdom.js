@@ -179,17 +179,19 @@ function adjacent(n, pos, s) {
   insert(parent, parseFragment(s), ref);
 }
 
-// ---- Selectors: type, *, #id, .class, [a], [a=v], compound, descendant, child, comma.
+// ---- Selectors: type, *, #id, .class, [a], [a=v], compound, descendant, child, comma; (wave 47)
+// the sibling combinators + and ~, and :first-child, :last-child, :only-child, :nth-child(N),
+// :nth-last-child(N) (N a number), which look at the element children of the parent.
 
 function parseSelectors(s) {
   return s.split(',').map((one) => {
-    const parts = one.trim().replace(/\s*>\s*/g, ' > ').split(/\s+/);
+    const parts = one.trim().replace(/\s*([>+~])\s*/g, ' $1 ').split(/\s+/);
     const steps = [];
     let comb = ' ';
     for (const p of parts) {
-      if (p === '>') { comb = '>'; continue; }
+      if (p === '>' || p === '+' || p === '~') { comb = p; continue; }
       const simple = [];
-      const re = /([a-zA-Z][a-zA-Z0-9-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]/g;
+      const re = /:(first-child|last-child|only-child)|:(nth-child|nth-last-child)\((\d+)\)|([a-zA-Z][a-zA-Z0-9-]*|\*)|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]/g;
       let m;
       while ((m = re.exec(p))) simple.push(m);
       steps.push({ comb, simple });
@@ -198,20 +200,34 @@ function parseSelectors(s) {
     return steps;
   });
 }
+function elSibs(n) { return n.parent ? n.parent.kids.filter((k) => k.kind === 'el') : [n]; }
+function prevEls(n) { const s = elSibs(n); return s.slice(0, s.indexOf(n)).reverse(); }
 function matchesSimple(n, simple) {
   if (n.kind !== 'el') return false;
   for (const m of simple) {
-    if (m[1] && m[1] !== '*' && m[1].toLowerCase() !== n.tag) return false;
-    if (m[2] && getAttr(n, 'id') !== m[2]) return false;
-    if (m[3] && !classes(n).includes(m[3])) return false;
-    if (m[4] && (getAttr(n, m[4]) === null || (m[5] !== undefined && getAttr(n, m[4]) !== m[5]))) return false;
+    if (m[1] || m[2]) {
+      const s = elSibs(n), i = s.indexOf(n);
+      if (m[1] === 'first-child' && i !== 0) return false;
+      if (m[1] === 'last-child' && i !== s.length - 1) return false;
+      if (m[1] === 'only-child' && s.length !== 1) return false;
+      if (m[2] === 'nth-child' && i + 1 !== Number(m[3])) return false;
+      if (m[2] === 'nth-last-child' && s.length - i !== Number(m[3])) return false;
+      continue;
+    }
+    if (m[4] && m[4] !== '*' && m[4].toLowerCase() !== n.tag) return false;
+    if (m[5] && getAttr(n, 'id') !== m[5]) return false;
+    if (m[6] && !classes(n).includes(m[6])) return false;
+    if (m[7] && (getAttr(n, m[7]) === null || (m[8] !== undefined && getAttr(n, m[7]) !== m[8]))) return false;
   }
   return true;
 }
 function matchesSteps(n, steps, i) {
   if (!matchesSimple(n, steps[i].simple)) return false;
   if (i === 0) return true;
-  if (steps[i].comb === '>') return n.parent !== null && matchesSteps(n.parent, steps, i - 1);
+  const c = steps[i].comb;
+  if (c === '>') return n.parent !== null && matchesSteps(n.parent, steps, i - 1);
+  if (c === '+') { const b = prevEls(n); return b.length > 0 && matchesSteps(b[0], steps, i - 1); }
+  if (c === '~') return prevEls(n).some((b) => matchesSteps(b, steps, i - 1));
   for (let a = n.parent; a; a = a.parent) if (matchesSteps(a, steps, i - 1)) return true;
   return false;
 }

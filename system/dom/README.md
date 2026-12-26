@@ -362,6 +362,20 @@ Each operation has an `ensures` equal to a function on the abstract tree in `spe
   `query-impl-Dom-2-closest`, `-by_tag`, `-has_all`, `-by_class`. `querySelectorAll` was already
   `qsa`. So each result is the document-order list of the nodes below root for which
   `css::matches` holds (or the tag / class test), as the brief asks.
+- (Wave 47, wirecss item 2: selectors with kin) **Restated:** `qsa`, `matches_s` and `closest`
+  now test each node with `any_match_k sels (path ds s n) (kins ds s n)`: css's `matches_k`
+  given, for each element of the path, its `Kin` (`kin_at`: its element siblings before it,
+  nearest first, each as `sy_el` of its tag and attributes with its index among the parent's
+  element children, by `bef_go`; and the parent's number of element children, `length (els ds
+  (kids_of s.kids p))`; none and 0 for a node without a parent). Old wording: "`any_match sels
+  (path ds s n)`, by `css::matches`" (no siblings, so `+`, `~`, `:last-child`, `:only-child`,
+  `:nth-last-child()` never matched). New wording of the three results: `querySelectorAll` is the
+  document-order list of the elements below root for which `matches_k` with the node's kin holds
+  for a selector of the list; `matches` is that test on the node; `closest` the first node of the
+  walk up for which it holds. Code: `kin_at ≡ kin_at`, `kins ≡ kins` (fuel walk parallel to
+  `path`; lemma `kins-step`, `proofs/Ops.antt`), `any_match_k ≡ any_match_k`, private
+  `before_of ≡ bef_go … []` (invariant `query-impl-Dom-before_of`) and `el_ix`. `closest-step`
+  is restated the same way.
 - (Wave 35, builder) `build ≡ build_s` and `parse ≡ parse_s` (`specs/Build.antt`): every builder
   step (`b_start`, `b_end`, `b_text`, `b_comment`, `b_strip`, `b_relink`, `reopen`, ...) has
   its function, with lemmas `strip-step`, `lot-step`, `find-step` (proofs/Build.antt) and the
@@ -498,6 +512,9 @@ with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the 
 | M28 (wave 41) | `drain` adds a step before each `run_jobs` | `page-drain` (`spent`) fails |
 | M29 (wave 41) | `net_done` adds a step before `settle` | `page-net_done` (`spent`) fails |
 | M30 (wave 41) | `engine_for` adds a step after `bind_async` | `page-engine_for` (`budget`) fails |
+| M31 (wave 47) | `before_of` appends each sibling instead of putting it in front (`acc.push(e)`) | `query-impl-Dom-before_of` invariant fails |
+| M32 (wave 47) | `kin_at` counts all the parent's children (`kids_of(p).len()`) | `query-impl-Dom-kin_at` fails |
+| M33 (wave 47) | `query_selector_all` tests with no kin (`any_match_k(.., &[])`) | `query_selector_all` invariant fails |
 | T1 (wave 41, not a proof) | `take_wait` takes the first promise whatever the id | the build passes; `page_network` and `page_async_network` fail |
 | T2 (wave 41, not a proof) | nav's `script_tick` never resumes waiting jobs | the build passes; nav's `promise_jobs_resume_on_ticks` fails |
 
@@ -510,7 +527,7 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   structural checks. `nesting_rules` and `builds_a_tree` cover the rules above.
 - **Same page**: `html::page(serialize(build(tokenize(p)))) == html::page(p)`. The test is
   `page_unchanged_corpus`, comparing `doc::print` text. There are 0 differences on the 12 pages.
-- **Scripts against node**: `script_corpus_matches_node` checks 22 script pages (wave 41: 21-22 added) in
+- **Scripts against node**: `script_corpus_matches_node` checks 23 script pages (wave 41: 21-22 added; wave 47: 23-kin, sibling selectors in querySelectorAll, matches and closest, refdom.js given `+`, `~`, :first-child, :last-child, :only-child, :nth-child(N), :nth-last-child(N)) in
   `corpus/script/` (text, attributes, classList, create/insert/remove, selectors, events with
   bubbling, preventDefault and stopPropagation, timer order, DOMContentLoaded and load, errors and
   external scripts, the tree rules, forms, children, a counter, a todo list, alert). Each page,
