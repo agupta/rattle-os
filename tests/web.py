@@ -78,7 +78,7 @@ The imported rules use sibling selectors (`h2 + p`, `h2 ~ p`, `li:last-child`, `
 "li:last-child", matches("p + p"), closest("ul ~ p, li ~ li")), which dom now matches with each
 element's kin: dump kin, through refdom.js (which has those selectors too).
 /over.html: `text-decoration: overline` (alone, with underline and line-through, inherited by a
-span, over a colour), which html now writes as doc's `\{o}` and the view draws as the cell's top
+span, over a colour), which html now writes as doc's `\\{o}` and the view draws as the cell's top
 pixel row: dump over.
 
 The serial log is build/web.log. Exit status 0 on a pass.
@@ -1373,13 +1373,13 @@ def session():
         ("keys", ["g"] + typed(SITE + "/css37/atrules.html") + ["ret"]),   # wave 37: at-rules
         ("wait", "web: import got " + SITE + "/css37/never-fetched.css"),   # wave 47: its @import (404)
         ("dump", "c37a"),
-        ("keys", ["g"] + typed(SITE + "/imp/page.html") + ["ret"]),   # wave 47: imported sheets
+        ("keys", ["g"] + typed("/imp/page.html") + ["ret"]),   # wave 47: imported sheets
         ("wait", "web: import got " + SITE + "/imp/deep/three.css"),
         ("dump", "imp"),
-        ("keys", ["g"] + typed(SITE + "/kin.html") + ["ret"]),   # wave 47: sibling selectors in scripts
+        ("keys", ["g"] + typed("/kin.html") + ["ret"]),   # wave 47: sibling selectors in scripts
         ("wait", "web: console: kin done 3"),
         ("dump", "kin"),
-        ("keys", ["g"] + typed(SITE + "/over.html") + ["ret"]),   # wave 47: overline
+        ("keys", ["g"] + typed("/over.html") + ["ret"]),   # wave 47: overline
         ("dump", "over"),
         ("keys", ["q"]),
     ]
