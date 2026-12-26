@@ -82,7 +82,7 @@ impl Fetch {
     {
         self.shut();
         self.phase = 5;
-        let st = done_status(self.params.cap, r);
+        let st = done_status(self.modern, self.params.cap, r);
         let _old = mem::replace(&mut self.status, st);
     }
 
@@ -195,14 +195,15 @@ impl Fetch {
         ensures { self.new ≡ specs.send_request self.old }
     {
         let c = self.cookie_value();
+        let br = self.asks_br();
         let caller = join(allowed(&self.extra), validators(&self.etag, &self.since));
         if self.post {
-            let headers = with_cookies(join(body_headers(&self.ctype, self.body.len()), caller), c);
+            let headers = with_cookies(join(body_headers(br, &self.ctype, self.body.len()), caller), c);
             let m = method_word(self.verb, true);
             let r = wire::write_request_body(&m, &self.host, &self.path, &headers, &self.body);
             self.send_with(r);
         } else {
-            let headers = with_cookies(join(request_headers(), caller), c);
+            let headers = with_cookies(join(request_headers(br), caller), c);
             let m = method_word(self.verb, false);
             let r = wire::write_request(&m, &self.host, &self.path, &headers);
             self.send_with(r);
@@ -234,6 +235,17 @@ impl Fetch {
                 }
             }
         }
+    }
+
+    /// Whether the request asks for `br` (`specs.asks_br`): a `modern` fetch over TLS.
+    fn asks_br(&self) -> bool
+        ensures { result ≡ specs.asks_br self.now }
+    {
+        let tls = match self.transport {
+            Transport::Tls => true,
+            Transport::Plain => false,
+        };
+        self.modern && tls
     }
 
     /// The jar's Cookie header value for this request (empty: none).
@@ -543,24 +555,40 @@ fn status_of(r: HttpResponse, d: Option<Vec<u8>>) -> Status
     }
 }
 
+/// The body of response `r` decoded (`specs.body_of`): by `decode_all` for a `modern` fetch,
+/// else by the content coding `wire::content_coding` names.
+fn body_of(m: bool, cap: usize, r: &HttpResponse) -> Option<Vec<u8>>
+    ensures { result ≡ specs.body_of m cap r.now }
+{
+    if m {
+        crate::decode::decode_all(cap, &r.headers, &r.body)
+    } else {
+        let c = wire::content_coding(&r.headers);
+        crate::decode::decode_body(cap, c, &r.body)
+    }
+}
+
 /// How a fetch that ends with response `r` stands (`specs.done_status`): `Done` with the body
 /// decoded from its content coding, or `Failed(BadEncoding)`.
-fn done_status(cap: usize, r: HttpResponse) -> Status
-    ensures { result ≡ specs.done_status cap r }
+fn done_status(m: bool, cap: usize, r: HttpResponse) -> Status
+    ensures { result ≡ specs.done_status m cap r }
 {
-    let c = wire::content_coding(&r.headers);
-    let d = crate::decode::decode_body(cap, c, &r.body);
+    let d = body_of(m, cap, &r);
     status_of(r, d)
 }
 
-/// The headers sent after `Host`: `User-Agent: rattle-os`, `Accept-Encoding: gzip, deflate`
-/// (`specs.request_headers`).
-fn request_headers() -> Vec<Header>
-    ensures { result ≡ specs.request_headers }
+/// The headers sent after `Host`: `User-Agent: rattle-os`, `Accept-Encoding: gzip, deflate`, or
+/// with `br` added when `br` (`specs.request_headers_for`).
+fn request_headers(br: bool) -> Vec<Header>
+    ensures { result ≡ specs.request_headers_for br }
 {
     let mut headers = Vec::new();
     headers.push(Header { name: b"User-Agent".to_vec(), value: b"rattle-os".to_vec() });
-    headers.push(Header { name: b"Accept-Encoding".to_vec(), value: b"gzip, deflate".to_vec() });
+    if br {
+        headers.push(Header { name: b"Accept-Encoding".to_vec(), value: b"gzip, deflate, br".to_vec() });
+    } else {
+        headers.push(Header { name: b"Accept-Encoding".to_vec(), value: b"gzip, deflate".to_vec() });
+    }
     headers
 }
 
@@ -684,11 +712,11 @@ fn join(a: Vec<Header>, b: Vec<Header>) -> Vec<Header>
 }
 
 /// The headers of a request with a body of `n` bytes of type `c`, after `Host`
-/// (`specs.body_headers`).
-fn body_headers(c: &[u8], n: usize) -> Vec<Header>
-    ensures { result ≡ specs.body_headers c.now n }
+/// (`specs.body_headers_for`).
+fn body_headers(br: bool, c: &[u8], n: usize) -> Vec<Header>
+    ensures { result ≡ specs.body_headers_for br c.now n }
 {
-    let mut headers = request_headers();
+    let mut headers = request_headers(br);
     let v = if c.len() == 0 { b"application/x-www-form-urlencoded".to_vec() } else { wire::bytes::copy(c) };
     headers.push(Header { name: b"Content-Type".to_vec(), value: v });
     headers.push(Header { name: b"Content-Length".to_vec(), value: wire::decimal(n as u64) });
