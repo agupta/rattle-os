@@ -508,6 +508,119 @@ What is proved: nav's theorems about which bytes are written and how the pages a
 `save_plan`. That `main.rt` calls them as described, when it saves, and the log end it passes
 are only tested (tests/persist.py).
 
+## gweb: the graphical browser (wave 52)
+
+`gweb/` is a third program: `web/`'s session (`nav::Session`, the same cell browser driven
+invisibly, the same fetches, jar, profile, scripts and padlock state) with the page drawn in pixels
+by `system/render`. The cell browser and its tests are unchanged; `gweb` is a second front end.
+
+```
+make build/gweb.elf build/nucleus.elf
+make run INIT=build/gweb.elf SCREEN=gtk     # fonts: the DejaVu faces in the disk store's root directory
+```
+
+The screen (1024 × 768): an **address bar** (rows 0–31: back and forward buttons, the mark, the
+address field), the **viewport** (rows 32–743, 1024 × 712: the page laid out at 1024 px with
+`vh` = 712, painted scrolled), and a **status line** (rows 744–767). Pages that are not HTML (doc
+pages, text, built-in `about:` pages, error pages) are shown in the cell browser's view
+(`doc::View::draw_sel`) at (8, 0) of the viewport.
+
+Keys: `j`/`k` scroll 40 px, Space/`d` and `u` a page (672 px; Space on a focused control presses
+it), Tab/`n`/`p` move the focus over links and controls in the cell browser's order (the view
+scrolls to the focused one; Tab in the address line takes the completion), Enter follows or
+activates, `b` back, `f` forward, `g` the address line (history completion as in `web/`), `m`
+bookmark, Esc stops a load or typing, `q` quits. While a control is typed into or the address
+line is edited every key goes to the browser. The mouse: a click on a link's words or image
+follows it, on a control activates it (a text field starts typing, a checkbox toggles, a radio
+or select is chosen, a submit button submits), on the back/forward buttons goes back/forward, on
+the address field opens the address line; a click elsewhere on a page whose scripts run is a
+`click` event on the tree node under the pointer (`render::node_at`). The status line shows, in
+order of precedence: the address line being typed (and its completion), `loading URL`, a script's
+`alert`, the typing help, the link under the pointer, the focused link or control, `not found`,
+the help line. The pointer is a 6 × 10 box drawn last.
+
+How a rendered control maps to the browser's field: nav numbers the controls inside forms in
+document order (`Dom::control_node(k)`); the cell document's field keys carry that number
+(`dom::key_number`), and doc's `field_link` gives the browser's link number of the field. So a
+click goes node under the pointer → enclosing `input`/`select`/`textarea`/`button` element → its
+control number → field → link k, and then exactly the cell browser's steps run
+(`Browser::choose_link(k)`, then Enter: `Session::input`), so nav's proved form and submission
+theorems apply unchanged. That this mapping picks the field of the clicked element is tested
+(`tests/gweb.py`), not proved. The controls' values the browser holds are written into the tree
+render reads (`value`, `checked`, `selected`, a textarea's text: `nav::gpage::put_values`).
+
+Laying out: the page is laid out again only when its inputs change (`Session::gpage_fresh`: the
+address and depth, the HTML or scripts' tree, the sheets that arrived, the pictures kept, the
+controls' values, the viewport size), at most once per batch of inputs; scrolling only paints.
+Going back shows the page from the cell browser's history, which has no HTML: gweb keeps the
+sources (HTML and sheet texts, `nav::gpage::Gsource`) of the last 8 pages laid out and lays out
+from those (`Session::gpage_from`). Scroll positions of the last 32 pages are remembered.
+
+### API (`src/chrome.rt`, `specs/Chrome.antt`, `lemmas/Chrome.antt`, `proofs/Chrome.antt`)
+
+- `pub struct Chrome { secure, web, back, fwd, addr: Vec<u8>, status: Vec<u8>, busy }` and
+  `BAR_H = 32`, `STATUS_H = 24`.
+- `draw_chrome(&mut Surface, &Chrome)`: pixels ≡ `specs.chrome_px` (the status line over the bar:
+  bar fill, two buttons, the mark, the address field and its text; the status fill and text).
+- `compose(&mut Surface, page: &Surface, &Chrome)` (requires a frame at least 56 rows high): the
+  page blitted at (0, 32), then the chrome.
+- `Browser::choose_link(k)`: `select(Some k)` (the spec step of choosing link k).
+
+### What is proved (gweb)
+
+The padlock statement of `web/` is: *a box says `secure` for a page that came over TLS, so its
+server was authenticated for its host under the anchors and the time (nav's `shown` and `https`
+clauses), and `not secure` for any other `http:`/`https:` page.* For gweb's chrome it reads:
+*the padlock (the pixels `specs.in_lock`: the shackle 12 × 9 at (66, 7) without its 6 × 6 hole,
+the body 16 × 11 at (64, 15) without its 2 × 4 keyhole, colour `specs.lock` = 0xfdd835) appears
+in the frame outside the viewport only when the session's `secure` is true (the same nav state
+as `web/`'s mark), and always then; and no page content can paint over the chrome.* Clauses of
+`compose` (frame `s`, page `page`, chrome `c`):
+
+- `chrome`: every pixel of a row outside the viewport (`specs.in_view h py ≡ false`: py < 32 or
+  py ≥ h − 24) is `specs.chrome_px c w h px py 0`, which does not depend on the page or on what
+  the frame held: the page cannot paint over the chrome (lemmas `chrome-clear`, `bar-clear`,
+  `status-clear`: the chrome leaves viewport rows as they were; `blit`'s own clauses keep the
+  page inside its rectangle).
+- `page`: a viewport pixel inside the page's rectangle at (0, 32) is the page's pixel
+  (px, py − 32).
+- `padlock`: `c.secure ≡ false` → no pixel outside the viewport has the colour `specs.lock` (lemma
+  `chrome-no-lock`: every colour the bar and status line draw differs from it).
+- `locked`: `c.secure ≡ true` → every `in_lock` pixel is `specs.lock` (lemma `chrome-lock`).
+
+`Chrome.secure` is `Session::secure` in `gweb` (`chrome_of`) and in the desktop's graphical
+window: that this field is the session's is by reading the code, not proved.
+
+### Only tested (gweb)
+
+`tests/gweb.py` boots `gweb.elf` (fonts and test anchors in the disk store) with the http and
+TLS test servers serving `system/render/corpus` and pages of its own, and compares each screen
+dump pixel for pixel (tolerance zero) with `render_demo PAGE OUT 1024 --vh 712 --scroll Y` composed
+with a Python model of the chrome (from `specs/Chrome.antt`), the focus ring and caret, and the
+pointer: a styled page over http; a long page scrolled by `j` and Space/`k`; Tab focus, Tab/Enter
+following, the back button and `f` (with the scroll position restored), the pointer over a link
+(status), a click on a link, the address field opened by a click and typed into; the same styled
+page over https with the padlock; a form: a click on a checkbox, a click on a text field and typing,
+Enter submitting (the server gets `n=Ada&news=on&plan=Basic`); a scripted page: a click on a box
+with a listener and on a button whose listener prevents the submit, each change laid out again.
+Then it boots `desktop.elf`, opens a graphical window with F5, loads a page and follows a link
+by a click: the window's contents equal render_demo at 1016 px plus the chrome, except the desk's
+pointer and resize grip. The page height logged equals render_demo's.
+
+### Not established (gweb)
+
+- The I/O loop (`gweb/src/main.rt`): proved safe only, as `web/` (the `/net` contract is the same
+  code). The mapping from rendered controls and links to the browser's numbers, the status line,
+  the focus ring and caret, scrolling, forward and the kept sources are tested, not proved.
+- No mouse wheel (the nucleus's PS/2 decoder reports 3-byte packets only); no text selection; no
+  horizontal scroll (pages are laid out at the viewport's width); no `:hover`/`:focus` styles.
+- Empty controls with no placeholder show nothing in render (boxes has no inline boxes for
+  controls), so they cannot be clicked; Tab reaches them. Controls draw only their text.
+- Pictures of doc pages are not drawn (the cell view's pictures are), and a page's pictures are
+  kept decoded twice (once for the cell browser, once with alpha for render) up to 8 Mpx.
+- Workarounds for crates not touched (`boxes`, `script`, `css`, `font`): no inline control boxes
+  (above); a script's DOM snapshot is laid out whole after each round (no incremental layout).
+
 ## Only tested
 
 - (Wave 36) **What the browser remembers.** tests/persist.py: two boots of build/web.elf on one
