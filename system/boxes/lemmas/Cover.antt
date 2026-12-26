@@ -1,0 +1,435 @@
+-- THE COVERAGE THEOREM: the word frags of a page show, in order, exactly the non-white-space bytes
+-- of its text runs outside display:none elements (`layout-covered`). The machine keeps `CI`: the
+-- words emitted so far, then those on the line being filled, tile the text read so far from its
+-- start up to `ws` (`Tl`, `TlP`), and between items `ws` is the end of the text.
+
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from native.List use length-take_of_le, take-suc, get_elem?-eq-get_or, drop-length, take-append_of_le, drop-append_of_le, take-length, length-take, length-drop, take-append-drop, length-append
+from Rattle.boxes.types use Len, Style, Item, Open, Close, Text, Image, Frag, BoxPaint, Cur, Frame, St, Layout, MAXD, Piece
+from Rattle.boxes.specs.Metrics use sat, top_px
+from Rattle.boxes.specs.Width use
+    sadd, is_auto, px_of, hpad, vpad, content_of, mlv, mrv, mtv, mbv, wspec, wmin, wclamp, used_w,
+    wrest, used_ml, used_mr, wanted, hlen, hclamp, hspec
+from Rattle.boxes.specs.Flow use
+    blockish, inc, f_top, f_left, f_right, open_frame, hset_of, ch_of, child_cur, blank_paint, open_block,
+    open_inline, open_el, auto_h, used_h, bottom_of, block_frag, paint_of, end_block, close_block,
+    close_inline, close_el, step, run, close_n, root_cur, init, final, layout
+from Rattle.boxes.specs.Geometry use Words
+from Rattle.boxes.specs.Inline use
+    emit, l_top, l_a, l_d, l_off, pfrags, line_frag, put, append_at, carry, add_piece, lbk, rebase, head_x,
+    xk_of, word_piece, image_piece, end_word, ws_byte, byte_step, text_run, image_run, bound, gap_of,
+    nonspace, is_ws, keeps_nl, collapses
+from Rattle.boxes.specs.Cover use vis, visible, words_text
+from Rattle.boxes.specs.Lemmas.Line use eqb-true, leb-true, ltb-false
+from Rattle.boxes.specs.Lemmas.Block use bool-cases, bound-cases
+
+-- LISTS.
+pub take-nil : {A : Type 0} (n : ℕ) (l : List A) → l ≡ [] → take n l ≡ []
+take-nil zero l e = refl
+take-nil (suc n) l e = subst (λ m. take (suc n) m ≡ []) (sym e) refl
+
+pub drop-nil : {A : Type 0} (n : ℕ) (l : List A) → l ≡ [] → drop n l ≡ []
+drop-nil zero l e = e
+drop-nil (suc n) l e = subst (λ m. drop (suc n) m ≡ []) (sym e) refl
+
+pub drop-drop : {A : Type 0} (o a : ℕ) (t : List A) → drop a (drop o t) ≡ drop (o + a) t
+drop-drop zero a t = ap (λ n. drop n t) (omega)
+drop-drop (suc o) a [] = drop-nil a [] refl ∙ sym (drop-nil (suc o + a) [] refl)
+drop-drop (suc o) a (x ∷ t) =
+    let e : suc (o + a) ≡ suc o + a = omega in
+    drop-drop o a t ∙ ap (λ n. drop n (x ∷ t)) e
+
+pub take-add : {A : Type 0} (a b : ℕ) (t : List A) → take (a + b) t ≡ take a t ++ take b (drop a t)
+take-add zero b t = ap (λ n. take n t) (omega)
+take-add (suc a) b [] = take-nil (suc a + b) [] refl ∙ sym (take-nil b [] refl)
+take-add (suc a) b (x ∷ t) =
+    let e : suc a + b ≡ suc (a + b) = omega in
+    ap (λ n. take n (x ∷ t)) e ∙ ap (λ l. x ∷ l) (take-add a b t)
+
+-- Generic case splits.
+pub cond-prop : {A : Type 0} (P : A → Type 0) (c : Bool) (a b : A) → P a → P b → P (cond c a b)
+cond-prop P true a b pa pb = pa
+cond-prop P false a b pa pb = pb
+
+pub elim-prop : {A B : Type 0} (P : B → Type 0) (o : Option A) (n : B) (F : A → B) → P n → ((x : A) → P (F x))
+    → P (elim o [ None ↦ n | Some x ↦ F x ])
+elim-prop P None n F pn pf = pn
+elim-prop P (Some x) n F pn pf = pf x
+
+-- TILING. The words among the frags (pieces) from offset o on, each starting where the one
+-- before ended, the last ending at e.
+abbrev pub Tl : ℕ → ℕ → List Frag → Type 0
+Tl o e [] = o ≡ e
+Tl o e (f ∷ rest) = ((f.kind ≡ 2) × (f.off ≡ o) × Tl (o + f.len) e rest) ⊎ ((eqb f.kind 2 ≡ false) × Tl o e rest)
+
+abbrev pub TlP : ℕ → ℕ → List Piece → Type 0
+TlP o e [] = o ≡ e
+TlP o e (p ∷ rest) = ((p.kind ≡ 2) × (p.off ≡ o) × TlP (o + p.len) e rest) ⊎ ((eqb p.kind 2 ≡ false) × TlP o e rest)
+
+pub tl-le : (o e : ℕ) (l : List Frag) → Tl o e l → o ≤ e
+tl-le o e [] h = omega (h)
+tl-le o e (f ∷ rest) h = elim h [
+    inl q ↦ omega (tl-le (o + f.len) e rest q.2)
+  | inr q ↦ tl-le o e rest q.1 ]
+
+pub tl-append : (a b c : ℕ) (X Y : List Frag) → Tl a b X → Tl b c Y → Tl a c (X ++ Y)
+tl-append a b c [] Y hx hy = subst (λ z. Tl z c Y) (sym hx) hy
+tl-append a b c (f ∷ rest) Y hx hy = elim hx [
+    inl q ↦ inl (q.0, q.1, tl-append (a + f.len) b c rest Y q.2 hy)
+  | inr q ↦ inr (q.0, tl-append a b c rest Y q.1 hy) ]
+
+pub tlp-append : (a b c : ℕ) (X Y : List Piece) → TlP a b X → TlP b c Y → TlP a c (X ++ Y)
+tlp-append a b c [] Y hx hy = subst (λ z. TlP z c Y) (sym hx) hy
+tlp-append a b c (p ∷ rest) Y hx hy = elim hx [
+    inl q ↦ inl (q.0, q.1, tlp-append (a + p.len) b c rest Y q.2 hy)
+  | inr q ↦ inr (q.0, tlp-append a b c rest Y q.1 hy) ]
+
+pub tlp-split : (a c : ℕ) (X Y : List Piece) → TlP a c (X ++ Y) → (b : ℕ) × (TlP a b X × TlP b c Y)
+tlp-split a c [] Y h = (a, (refl, h))
+tlp-split a c (p ∷ rest) Y h = elim h [
+    inl q ↦ let r = tlp-split (a + p.len) c rest Y q.2 in (r.0, (inl (q.0, q.1, r.1.0), r.1.1))
+  | inr q ↦ let r = tlp-split a c rest Y q.1 in (r.0, (inr (q.0, r.1.0), r.1.1)) ]
+
+pub tlp-rebase : (m o e : ℕ) (l : List Piece) → TlP o e l → TlP o e (rebase m l)
+tlp-rebase m o e [] h = h
+tlp-rebase m o e (p ∷ rest) h = elim h [
+    inl q ↦ inl (q.0, q.1, tlp-rebase m (o + p.len) e rest q.2)
+  | inr q ↦ inr (q.0, tlp-rebase m o e rest q.1) ]
+
+pub tl-pfrags : (b y A d o e : ℕ) (l : List Piece) → TlP o e l → Tl o e (pfrags b y A d l)
+tl-pfrags b y A d o e [] h = h
+tl-pfrags b y A d o e (p ∷ rest) h = elim h [
+    inl q ↦ inl (q.0, q.1, tl-pfrags b y A d (o + p.len) e rest q.2)
+  | inr q ↦ inr (q.0, tl-pfrags b y A d o e rest q.1) ]
+
+-- The words of tiling frags show the text between the offsets.
+pub tl-words : (t : List ℕ) (o e : ℕ) (fs : List Frag) → Tl o e fs → e ≤ length t
+    → words_text t fs ≡ take (e - o) (drop o t)
+tl-words t o e [] h he =
+    let z : e - o ≡ 0 = omega (h) in
+    sym (ap (λ n. take n (drop o t)) z)
+tl-words t o e (f ∷ rest) h he = elim h [
+    inl q ↦
+      let X : List ℕ = take f.len (drop f.off t) ++ words_text t rest in
+      let Y : List ℕ = words_text t rest in
+      let c : words_text t (f ∷ rest) ≡ X = ap (λ k. cond (eqb k 2) X Y) q.0 in
+      let le : o + f.len ≤ e = tl-le (o + f.len) e rest q.2 in
+      let n : f.len + (e - (o + f.len)) ≡ e - o = omega (le) in
+      c ∙ ap (λ k. take f.len (drop k t) ++ words_text t rest) q.1
+        ∙ ap (λ l. take f.len (drop o t) ++ l) (tl-words t (o + f.len) e rest q.2 he)
+        ∙ ap (λ l. take f.len (drop o t) ++ take (e - (o + f.len)) l) (sym (drop-drop o f.len t))
+        ∙ sym (take-add f.len (e - (o + f.len)) (drop o t))
+        ∙ ap (λ k. take k (drop o t)) n
+  | inr q ↦
+      let c : words_text t (f ∷ rest) ≡ words_text t rest =
+          ap (λ z. cond z (take f.len (drop f.off t) ++ words_text t rest) (words_text t rest)) q.0 in
+      c ∙ tl-words t o e rest q.1 he ]
+
+-- THE MACHINE'S COVERAGE INVARIANT.
+abbrev pub CovP : St → ℕ → Type 0
+CovP st e = (o : ℕ) × (Tl 0 o st.out × TlP o e st.line)
+
+abbrev pub Cov : St → Type 0
+Cov st = CovP st st.ws × (st.ws ≤ length st.text)
+
+-- What an operation leaves alone.
+abbrev pub KeepT : St → St → Type 0
+KeepT a b = (b.text ≡ a.text) × (b.skip ≡ a.skip)
+
+abbrev pub Keep : St → St → Type 0
+Keep a b = (b.text ≡ a.text) × (b.skip ≡ a.skip) × (b.ws ≡ a.ws)
+
+pub keep-trans : (a b c : St) → Keep a b → Keep b c → Keep a c
+keep-trans a b c x y = (y.0 ∙ x.0, y.1 ∙ x.1, y.2 ∙ x.2)
+
+pub cov-emit-line : (st : St) (e : ℕ) → CovP st e → CovP (emit st st.line) e
+cov-emit-line st e c =
+    let P : List Frag = pfrags (sadd st.cur.cx (l_off st st.line)) (l_top st) (l_a st st.line) (st.cur.depth + 1) st.line in
+    (e, (tl-append 0 e e (st.out ++ P) [ line_frag st st.line ] (tl-append 0 c.0 e st.out P c.1.0
+          (tl-pfrags (sadd st.cur.cx (l_off st st.line)) (l_top st) (l_a st st.line) (st.cur.depth + 1) c.0 e st.line c.1.1)) (inr (refl, refl)), refl))
+
+pub append-cov : (st : St) (p : Piece) (x e e2 : ℕ) → CovP st e → TlP e e2 [ p ] → CovP (append_at st p x) e2
+append-cov st p x e e2 c hq = (c.0, (c.1.0, tlp-append c.0 e e2 st.line [ put p x ] c.1.1 hq))
+
+pub cov-carry : (st : St) (p : Piece) (g k e e2 : ℕ) → CovP st e → TlP e e2 [ p ] → CovP (carry st p g k) e2
+cov-carry st p g k e e2 c hq =
+    let tp : TlP c.0 e (take k st.line ++ drop k st.line) = subst (λ l. TlP c.0 e l) (sym (take-append-drop k st.line)) c.1.1 in
+    let r = tlp-split c.0 e (take k st.line) (drop k st.line) tp in
+    let L : List Piece = take k st.line in
+    let P : List Frag = pfrags (sadd st.cur.cx (l_off st L)) (l_top st) (l_a st L) (st.cur.depth + 1) L in
+    let t1 : Tl 0 r.0 ((st.out ++ P) ++ [ line_frag st L ]) =
+        tl-append 0 r.0 r.0 (st.out ++ P) [ line_frag st L ] (tl-append 0 c.0 r.0 st.out P c.1.0 (tl-pfrags (sadd st.cur.cx (l_off st L)) (l_top st) (l_a st L) (st.cur.depth + 1) c.0 r.0 L r.1.0)) (inr (refl, refl)) in
+    let xk : ℕ = xk_of st k in
+    let s2 : St = record (emit st L) { line = rebase xk (drop k st.line); lw = st.lw - xk } in
+    let c2 : CovP s2 e = (r.0, (t1, tlp-rebase xk r.0 e (drop k st.line) r.1.1)) in
+    append-cov s2 p (sadd (st.lw - xk) g) e e2 c2 hq
+
+pub cov-add_piece : (st : St) (p : Piece) (g e e2 : ℕ) → CovP st e → TlP e e2 [ p ] → CovP (add_piece st p g) e2
+cov-add_piece st p g e e2 c hq =
+    let A1 : St = append_at st p (sadd st.lw g) in
+    let A2 : St = append_at (emit st st.line) p 0 in
+    let C : St = carry st p g (lbk st.line) in
+    let c1 : Bool = eqb (length st.line) 0 || leb (st.lw + g + p.w) st.cur.cw in
+    let a1 : CovP A1 e2 = append-cov st p (sadd st.lw g) e e2 c hq in
+    cond-prop (λ z. CovP z e2) c1 A1 (cond p.brk A2 (cond (ltb 0 (lbk st.line)) C A1)) a1
+      (cond-prop (λ z. CovP z e2) p.brk A2 (cond (ltb 0 (lbk st.line)) C A1) (append-cov (emit st st.line) p 0 e e2 (cov-emit-line st e c) hq)
+        (cond-prop (λ z. CovP z e2) (ltb 0 (lbk st.line)) C A1 (cov-carry st p g (lbk st.line) e e2 c hq) a1))
+
+pub keep-add_piece : (st : St) (p : Piece) (g : ℕ) → Keep st (add_piece st p g)
+keep-add_piece st p g =
+    let A1 : St = append_at st p (sadd st.lw g) in
+    let A2 : St = append_at (emit st st.line) p 0 in
+    let C : St = carry st p g (lbk st.line) in
+    let c1 : Bool = eqb (length st.line) 0 || leb (st.lw + g + p.w) st.cur.cw in
+    cond-prop (Keep st) c1 A1 (cond p.brk A2 (cond (ltb 0 (lbk st.line)) C A1)) (refl, refl, refl)
+      (cond-prop (Keep st) p.brk A2 (cond (ltb 0 (lbk st.line)) C A1) (refl, refl, refl)
+        (cond-prop (Keep st) (ltb 0 (lbk st.line)) C A1 (refl, refl, refl) (refl, refl, refl)))
+
+pub cov-end_word : (i : ℕ) (st : St) → Cov st → Cov (end_word i st)
+cov-end_word i st h =
+    let k = keep-add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0)) in
+    let X : St = record (add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0))) { ws = length st.text; sp = 0 } in
+    cond-prop Cov (ltb st.ws (length st.text)) X st
+      (cov-add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0)) st.ws (length st.text) h.0 (inl (refl, refl, omega (h.1))), omega (ap length k.0)) h
+
+pub keepT-end_word : (i : ℕ) (st : St) → KeepT st (end_word i st)
+keepT-end_word i st =
+    let k = keep-add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0)) in
+    let X : St = record (add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0))) { ws = length st.text; sp = 0 } in
+    cond-prop (KeepT st) (ltb st.ws (length st.text)) X st (k.0, k.1) (refl, refl)
+
+pub eqw-end_word : (i : ℕ) (st : St) → st.ws ≤ length st.text → (end_word i st).ws ≡ length (end_word i st).text
+eqw-end_word i st h =
+    let k = keep-add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0)) in
+    let X : St = record (add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0))) { ws = length st.text; sp = 0 } in
+    elim (bool-cases (ltb st.ws (length st.text))) [
+        inl e ↦ subst (λ z. z.ws ≡ length z.text) (sym (ap (λ c. cond c X st) e)) (sym (ap length k.0))
+      | inr e ↦ subst (λ z. z.ws ≡ length z.text) (sym (ap (λ c. cond c X st) e)) (omega (h, ltb-false st.ws (length st.text) e)) ]
+
+pub cov-ws_byte : (st : St) (b : ℕ) → Cov st → Cov (ws_byte st b)
+cov-ws_byte st b h =
+    cond-prop Cov (eqb b 10 && keeps_nl st.tx.white_space) (record (emit st st.line) { sp = 0 })
+      (record st { sp = cond (collapses st.tx.white_space) 1 (sat (st.sp + 1)) }) (cov-emit-line st st.ws h.0, h.1) h
+
+pub keep-ws_byte : (st : St) (b : ℕ) → KeepT st (ws_byte st b)
+keep-ws_byte st b =
+    cond-prop (KeepT st) (eqb b 10 && keeps_nl st.tx.white_space) (record (emit st st.line) { sp = 0 })
+      (record st { sp = cond (collapses st.tx.white_space) 1 (sat (st.sp + 1)) }) (refl, refl) (refl, refl)
+
+pub cov-byte_step : (i : ℕ) (st : St) (b : ℕ) → Cov st → Cov (byte_step i st b)
+cov-byte_step i st b h =
+    cond-prop Cov (is_ws b) (ws_byte (end_word i st) b) (record st { text = st.text ++ [ b ] })
+      (cov-ws_byte (end_word i st) b (cov-end_word i st h)) (h.0, omega (h.1, length-append st.text [ b ]))
+
+pub cov-bytes : (i : ℕ) (st : St) (t : List ℕ) → Cov st → Cov (foldl (byte_step i) st t)
+cov-bytes i st [] h = h
+cov-bytes i st (b ∷ rest) h = cov-bytes i (byte_step i st b) rest (cov-byte_step i st b h)
+
+-- Reading a text run appends its non-white-space bytes to the text.
+pub bytes-text : (i : ℕ) (st : St) (t : List ℕ) → ((foldl (byte_step i) st t).text ≡ st.text ++ nonspace t) × ((foldl (byte_step i) st t).skip ≡ st.skip)
+bytes-text i st [] = (sym (append-nil st.text), refl)
+bytes-text i st (b ∷ rest) =
+    let r = bytes-text i (byte_step i st b) rest in
+    let W : St = ws_byte (end_word i st) b in
+    let N : St = record st { text = st.text ++ [ b ] } in
+    elim (bool-cases (is_ws b)) [
+        inl e ↦
+          let se : byte_step i st b ≡ W = ap (λ c. cond c W N) e in
+          let ke : KeepT st W = ((keep-ws_byte (end_word i st) b).0 ∙ (keepT-end_word i st).0, (keep-ws_byte (end_word i st) b).1 ∙ (keepT-end_word i st).1) in
+          let ne : nonspace (b ∷ rest) ≡ nonspace rest = ap (λ c. cond c (nonspace rest) (b ∷ nonspace rest)) e in
+          (r.0 ∙ ap (λ z. z.text ++ nonspace rest) se ∙ ap (λ l. l ++ nonspace rest) ke.0 ∙ ap (λ l. st.text ++ l) (sym ne),
+           r.1 ∙ ap (λ z. z.skip) se ∙ ke.1)
+      | inr e ↦
+          let se : byte_step i st b ≡ N = ap (λ c. cond c W N) e in
+          let ne : nonspace (b ∷ rest) ≡ b ∷ nonspace rest = ap (λ c. cond c (nonspace rest) (b ∷ nonspace rest)) e in
+          (r.0 ∙ ap (λ z. z.text ++ nonspace rest) se ∙ append_assoc st.text [ b ] (nonspace rest) ∙ ap (λ l. st.text ++ l) (sym ne),
+           r.1 ∙ ap (λ z. z.skip) se) ]
+
+pub cov-text_run : (i : ℕ) (st : St) (t : List ℕ) → Cov st → Cov (text_run i st t) × ((text_run i st t).ws ≡ length (text_run i st t).text)
+cov-text_run i st t h =
+    let f = cov-bytes i st t h in
+    (cov-end_word i (foldl (byte_step i) st t) f, eqw-end_word i (foldl (byte_step i) st t) f.1)
+
+pub text_run-text : (i : ℕ) (st : St) (t : List ℕ) → KeepT (record st { text = st.text ++ nonspace t }) (text_run i st t)
+text_run-text i st t =
+    let b = bytes-text i st t in
+    let k = keepT-end_word i (foldl (byte_step i) st t) in
+    (k.0 ∙ b.0, k.1 ∙ b.1)
+
+-- The coverage invariant between items.
+abbrev pub CI : St → Type 0
+CI st = Cov st × (st.ws ≡ length st.text)
+
+pub ci-keep : (a b : St) → Keep a b → CovP b b.ws → CI a → CI b
+ci-keep a b k c h = ((c, omega (h.0.1, k.2, ap length k.0)), omega (h.1, k.2, ap length k.0))
+
+pub ci-image_run : (i : ℕ) (st : St) (w hh id : ℕ) → CI st → CI (image_run i st w hh id)
+ci-image_run i st w hh id h =
+    let p : Piece = image_piece i st w hh id in
+    let g : ℕ = gap_of st.tx st.sp (eqb (length st.line) 0) in
+    let k : Keep st (add_piece st p g) = keep-add_piece st p g in
+    let c : CovP (add_piece st p g) st.ws = cov-add_piece st p g st.ws st.ws h.0.0 (inr (refl, refl)) in
+    ci-keep st (image_run i st w hh id) k (subst (λ e. CovP (add_piece st p g) e) (sym k.2) c) h
+
+pub keep-image_run : (i : ℕ) (st : St) (w hh id : ℕ) → Keep st (image_run i st w hh id)
+keep-image_run i st w hh id = keep-add_piece st (image_piece i st w hh id) (gap_of st.tx st.sp (eqb (length st.line) 0))
+
+pub ci-bound : (st : St) → CI st → CI (bound st)
+ci-bound st h = cond-prop CI (eqb (length st.line) 0) st (emit st st.line) h ((cov-emit-line st st.ws h.0.0, h.0.1), h.1)
+
+pub keep-bound : (st : St) → Keep st (bound st)
+keep-bound st = cond-prop (Keep st) (eqb (length st.line) 0) st (emit st st.line) (refl, refl, refl) (refl, refl, refl)
+
+pub ci-close_block : (st : St) → CI st → CI (close_block st)
+ci-close_block st h =
+    elim-prop CI (get_elem? st.frames (length st.frames - 1)) st (λ f. end_block (record st { frames = take (length st.frames - 1) st.frames }) f) h
+      (λ f. (((h.0.0.0, (tl-append 0 h.0.0.0 h.0.0.0 st.out [ block_frag f st.cur ] h.0.0.1.0 (inr (refl, refl)), h.0.0.1.1)), h.0.1), h.1))
+
+pub keep-close_block : (st : St) → Keep st (close_block st)
+keep-close_block st =
+    elim-prop (Keep st) (get_elem? st.frames (length st.frames - 1)) st (λ f. end_block (record st { frames = take (length st.frames - 1) st.frames }) f)
+      (refl, refl, refl) (λ f. (refl, refl, refl))
+
+pub ci-close_inline : (st : St) → CI st → CI (close_inline st)
+ci-close_inline st h =
+    elim-prop CI (get_elem? st.txs (length st.txs - 1)) st (λ t. record st { txs = take (length st.txs - 1) st.txs; tx = t }) h (λ t. h)
+
+pub keep-close_inline : (st : St) → Keep st (close_inline st)
+keep-close_inline st =
+    elim-prop (Keep st) (get_elem? st.txs (length st.txs - 1)) st (λ t. record st { txs = take (length st.txs - 1) st.txs; tx = t })
+      (refl, refl, refl) (λ t. (refl, refl, refl))
+
+pub ci-close_el : (st : St) → CI st → CI (close_el st)
+ci-close_el st h =
+    let X : St = record st { kinds = take (length st.kinds - 1) st.kinds } in
+    elim-prop CI (get_elem? st.kinds (length st.kinds - 1)) st (λ k. cond k (close_block (bound X)) (close_inline X)) h
+      (λ k. cond-prop CI k (close_block (bound X)) (close_inline X) (ci-close_block (bound X) (ci-bound X h)) (ci-close_inline X h))
+
+pub keep-close_el : (st : St) → Keep st (close_el st)
+keep-close_el st =
+    let X : St = record st { kinds = take (length st.kinds - 1) st.kinds } in
+    elim-prop (Keep st) (get_elem? st.kinds (length st.kinds - 1)) st (λ k. cond k (close_block (bound X)) (close_inline X)) (refl, refl, refl)
+      (λ k. cond-prop (Keep st) k (close_block (bound X)) (close_inline X)
+         (keep-trans st (bound X) (close_block (bound X)) (keep-bound X) (keep-close_block (bound X))) (keep-close_inline X))
+
+pub ci-open_el : (i : ℕ) (st : St) (s : Style) → CI st → CI (open_el i st s)
+ci-open_el i st s h =
+    cond-prop CI (eqb s.display 3) (record st { skip = 1 }) (cond (blockish s.display && ltb st.cur.depth MAXD) (open_block i (bound st) s) (open_inline st s)) h
+      (cond-prop CI (blockish s.display && ltb st.cur.depth MAXD) (open_block i (bound st) s) (open_inline st s) (ci-bound st h) h)
+
+pub keep-open_el : (i : ℕ) (st : St) (s : Style) → eqb s.display 3 ≡ false → Keep st (open_el i st s)
+keep-open_el i st s e =
+    subst (λ z. Keep st z) (sym (ap (λ c. cond c (record st { skip = 1 }) (cond (blockish s.display && ltb st.cur.depth MAXD) (open_block i (bound st) s) (open_inline st s))) e))
+      (cond-prop (Keep st) (blockish s.display && ltb st.cur.depth MAXD) (open_block i (bound st) s) (open_inline st s) (keep-bound st) (refl, refl, refl))
+
+pub ci-step : (i : ℕ) (st : St) (it : Item) → CI st → CI (step i st it)
+ci-step i st (Open s) h = cond-prop CI (ltb 0 st.skip) (record st { skip = inc st.skip }) (open_el i st s) h (ci-open_el i st s h)
+ci-step i st Close h = cond-prop CI (ltb 0 st.skip) (record st { skip = st.skip - 1 }) (close_el st) h (ci-close_el st h)
+ci-step i st (Text t) h = cond-prop CI (ltb 0 st.skip) st (text_run i st t) h (cov-text_run i st t h.0)
+ci-step i st (Image w hh id) h = cond-prop CI (ltb 0 st.skip) st (image_run i st w hh id) h (ci-image_run i st w hh id h)
+
+pub ci-run : (i : ℕ) (st : St) (items : List Item) → CI st → CI (run i st items)
+ci-run i st [] h = h
+ci-run i st (x ∷ rest) h = ci-run (suc i) (step i st x) rest (ci-step i st x h)
+
+pub ci-close_n : (k : ℕ) (st : St) → CI st → CI (close_n k st)
+ci-close_n zero st h = h
+ci-close_n (suc k) st h = ci-close_n k (close_el st) (ci-close_el st h)
+
+pub keep-close_n : (k : ℕ) (st : St) → Keep st (close_n k st)
+keep-close_n zero st = (refl, refl, refl)
+keep-close_n (suc k) st = keep-trans st (close_el st) (close_n k (close_el st)) (keep-close_el st) (keep-close_n k (close_el st))
+
+-- THE TEXT READ: after the items, the text is what they show.
+pub step-text : (i : ℕ) (st : St) (it : Item) (rest : List Item)
+    → (step i st it).text ++ vis (step i st it).skip rest ≡ st.text ++ vis st.skip (it ∷ rest)
+step-text i st (Open s) rest = elim (bool-cases (ltb 0 st.skip)) [
+    inl e ↦
+      let se : step i st (Open s) ≡ record st { skip = inc st.skip } = ap (λ c. cond c (record st { skip = inc st.skip }) (open_el i st s)) e in
+      let ve : vis st.skip (Open s ∷ rest) ≡ vis (inc st.skip) rest =
+          ap (λ c. cond c (vis (inc st.skip) rest) (cond (eqb s.display 3) (vis 1 rest) (vis st.skip rest))) e in
+      ap (λ z. z.text ++ vis z.skip rest) se ∙ ap (λ l. st.text ++ l) (sym ve)
+  | inr e ↦
+      let se : step i st (Open s) ≡ open_el i st s = ap (λ c. cond c (record st { skip = inc st.skip }) (open_el i st s)) e in
+      let v1 : vis st.skip (Open s ∷ rest) ≡ cond (eqb s.display 3) (vis 1 rest) (vis st.skip rest) =
+          ap (λ c. cond c (vis (inc st.skip) rest) (cond (eqb s.display 3) (vis 1 rest) (vis st.skip rest))) e in
+      elim (bool-cases (eqb s.display 3)) [
+          inl d ↦
+            let oe : open_el i st s ≡ record st { skip = 1 } =
+                ap (λ c. cond c (record st { skip = 1 }) (cond (blockish s.display && ltb st.cur.depth MAXD) (open_block i (bound st) s) (open_inline st s))) d in
+            let ve : vis st.skip (Open s ∷ rest) ≡ vis 1 rest = v1 ∙ ap (λ c. cond c (vis 1 rest) (vis st.skip rest)) d in
+            ap (λ z. z.text ++ vis z.skip rest) (se ∙ oe) ∙ ap (λ l. st.text ++ l) (sym ve)
+        | inr d ↦
+            let k : Keep st (open_el i st s) = keep-open_el i st s d in
+            let ve : vis st.skip (Open s ∷ rest) ≡ vis st.skip rest = v1 ∙ ap (λ c. cond c (vis 1 rest) (vis st.skip rest)) d in
+            ap (λ z. z.text ++ vis z.skip rest) se ∙ ap (λ l. l ++ vis (open_el i st s).skip rest) k.0
+              ∙ ap (λ n. st.text ++ vis n rest) k.1 ∙ ap (λ l. st.text ++ l) (sym ve) ] ]
+step-text i st Close rest = elim (bool-cases (ltb 0 st.skip)) [
+    inl e ↦
+      let se : step i st Close ≡ record st { skip = st.skip - 1 } = ap (λ c. cond c (record st { skip = st.skip - 1 }) (close_el st)) e in
+      let ve : vis st.skip (Close ∷ rest) ≡ vis (st.skip - 1) rest = ap (λ c. cond c (vis (st.skip - 1) rest) (vis st.skip rest)) e in
+      ap (λ z. z.text ++ vis z.skip rest) se ∙ ap (λ l. st.text ++ l) (sym ve)
+  | inr e ↦
+      let se : step i st Close ≡ close_el st = ap (λ c. cond c (record st { skip = st.skip - 1 }) (close_el st)) e in
+      let ve : vis st.skip (Close ∷ rest) ≡ vis st.skip rest = ap (λ c. cond c (vis (st.skip - 1) rest) (vis st.skip rest)) e in
+      let k : Keep st (close_el st) = keep-close_el st in
+      ap (λ z. z.text ++ vis z.skip rest) se ∙ ap (λ l. l ++ vis (close_el st).skip rest) k.0
+        ∙ ap (λ n. st.text ++ vis n rest) k.1 ∙ ap (λ l. st.text ++ l) (sym ve) ]
+step-text i st (Text t) rest = elim (bool-cases (ltb 0 st.skip)) [
+    inl e ↦
+      let se : step i st (Text t) ≡ st = ap (λ c. cond c st (text_run i st t)) e in
+      let ve : vis st.skip (Text t ∷ rest) ≡ vis st.skip rest = ap (λ c. cond c (vis st.skip rest) (nonspace t ++ vis st.skip rest)) e in
+      ap (λ z. z.text ++ vis z.skip rest) se ∙ ap (λ l. st.text ++ l) (sym ve)
+  | inr e ↦
+      let se : step i st (Text t) ≡ text_run i st t = ap (λ c. cond c st (text_run i st t)) e in
+      let ve : vis st.skip (Text t ∷ rest) ≡ nonspace t ++ vis st.skip rest = ap (λ c. cond c (vis st.skip rest) (nonspace t ++ vis st.skip rest)) e in
+      let k = text_run-text i st t in
+      ap (λ z. z.text ++ vis z.skip rest) se ∙ ap (λ l. l ++ vis (text_run i st t).skip rest) k.0
+        ∙ ap (λ n. (st.text ++ nonspace t) ++ vis n rest) k.1 ∙ append_assoc st.text (nonspace t) (vis st.skip rest)
+        ∙ ap (λ l. st.text ++ l) (sym ve) ]
+step-text i st (Image w hh id) rest = elim (bool-cases (ltb 0 st.skip)) [
+    inl e ↦ ap (λ z. z.text ++ vis z.skip rest) (ap (λ c. cond c st (image_run i st w hh id)) e)
+  | inr e ↦
+      let k = keep-image_run i st w hh id in
+      ap (λ z. z.text ++ vis z.skip rest) (ap (λ c. cond c st (image_run i st w hh id)) e)
+        ∙ ap (λ l. l ++ vis (image_run i st w hh id).skip rest) k.0 ∙ ap (λ n. st.text ++ vis n rest) k.1 ]
+
+pub run-text : (i : ℕ) (st : St) (items : List Item) → (run i st items).text ≡ st.text ++ vis st.skip items
+run-text i st [] = sym (append-nil st.text)
+run-text i st (x ∷ rest) = run-text (suc i) (step i st x) rest ∙ step-text i st x rest
+
+-- THE COVERAGE THEOREM: the words of a page show the visible text, each byte once, in order.
+pub layout-covered : (items : List Item) (vw : ℕ) (s : Style)
+    → words_text (layout items vw s).text (layout items vw s).frags ≡ visible items
+layout-covered items vw s =
+    let r : St = run 0 (init vw s) items in
+    let z : St = close_n (length r.kinds) r in
+    let F : St = bound z in
+    let h0 : CI (init vw s) = (((0, (refl, refl)), omega), refl) in
+    let hz : CI z = ci-close_n (length r.kinds) r (ci-run 0 (init vw s) items h0) in
+    let hF : CI F = ci-bound z hz in
+    let fl : F.line ≡ [] = elim (bound-cases z) [
+        inl a ↦ ap (λ q. q.line) a.0 ∙ a.1
+      | inr e ↦ ap (λ q. q.line) e ] in
+    let c : CovP F F.ws = hF.0.0 in
+    let tp : c.0 ≡ F.ws = subst (λ l. TlP c.0 F.ws l) fl c.1.1 in
+    let tl : Tl 0 F.ws F.out = subst (λ e. Tl 0 e F.out) tp c.1.0 in
+    let n : F.ws - 0 ≡ length F.text = omega (hF.1) in
+    let w : words_text F.text F.out ≡ F.text =
+        tl-words F.text 0 F.ws F.out tl (omega (hF.1)) ∙ ap (λ k. take k F.text) n ∙ take-length F.text in
+    let te : F.text ≡ visible items =
+        (keep-bound z).0 ∙ (keep-close_n (length r.kinds) r).0 ∙ run-text 0 (init vw s) items in
+    w ∙ te
