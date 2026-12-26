@@ -259,8 +259,9 @@ function) and `yield`/`yield*` (in a generator),
 of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (class fields, `for await`, `await` inside a `switch`'s cases or in the rest of
-an optional chain, async generators, computed class method names, tagged templates)
+Anything else (class fields, `for await`, `await` in a `switch`'s case tests (since wave 43 an
+`await` in a clause's statements is accepted: `cps::switch_region`) or in the rest of an
+optional chain, async generators, tagged templates)
 is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
@@ -713,7 +714,8 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   is own properties with hidden names (U+E000 `$…`); since wave 43 `Object.keys`, `for … in`
   and `JSON.stringify` skip them (they are symbols), but `Object.assign` and spreads copy them.
   In an async function or generator: the `let` of a `for (let …)` head
-  whose body awaits is one binding for the whole loop (not one per iteration); a function
+  whose body awaits is (since wave 43) one binding per iteration when the head declares plain
+  names (a destructuring `let` head is still one binding for the loop); a function
   declared after an `await` in the same block is hoisted only within its region (it cannot be
   called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
   temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
@@ -755,7 +757,8 @@ the elementary Math functions)). Each program's output and its uncaught-or-not e
   not enumerable), a class can be called without `new`, `extends` needs an identifier naming a
   constructor and the global `Object` not shadowed, the default derived constructor passes at
   most 8 arguments to the base, statics are not inherited, and there are no fields, getters,
-  setters, private names or computed method names. `super(...)` and `super.m(...)` work only in
+  setters (accessors since wave 34) or private names. Computed method names (wave 43:
+  `[k]() {}`, `*[Symbol.iterator]() {}`, static too) are evaluated with the other members. `super(...)` and `super.m(...)` work only in
   a class with `extends`.
 - `new` takes a name (`new F(...)`, not `new (expr)(...)` or `new a.b()`); arrows are rejected
   as constructors but still get a `prototype` property when it is read.
