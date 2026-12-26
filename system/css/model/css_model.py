@@ -2437,3 +2437,151 @@ def computed_box3(sheets, path, kin, its, inline, par, env):
     r = dict(base=b, **resolve_x3(b, par))
     del b["_fns"]
     return r
+
+
+# ---- (Wave 61) Shadow.antt and Bg.antt, and Cascade3.antt computed_text3.
+
+def vbody_ws(v):
+    ws = words(v)
+    return ws[:-2] if len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important" else ws
+
+def sh_len(w):
+    v = lval(5, bnum(w))
+    return None if v is None or (v >> 24) & 127 == 2 else v
+
+def shadows(v):
+    ws = vbody_ws(v)
+    if ws == [b"none"]: return []
+    out, groups, cur = [], [], []
+    for w in ws:
+        if w == b",": groups.append(cur); cur = []
+        else: cur.append(w)
+    groups.append(cur)
+    for g in groups:
+        inset, ls, col, done = False, [], None, False
+        for w in g:
+            if w == b"inset":
+                if inset: return None
+                inset, done = True, done or len(ls) > 0
+                continue
+            l = sh_len(w)
+            if l is not None:
+                if done or len(ls) >= 4 or (len(ls) == 2 and l >= 2 ** 31): return None
+                ls.append(l)
+                continue
+            c = bcolour(w)
+            if c is None or col is not None: return None
+            col, done = c, done or len(ls) > 0
+        if len(ls) < 2: return None
+        ls += [0] * (4 - len(ls))
+        col = col or (3, 0)
+        out.append((inset, ls[0], ls[1], ls[2], ls[3], col[0], col[1]))
+    return out
+
+def split_commas(ws):
+    groups, cur = [], []
+    for w in ws:
+        if w == b",": groups.append(cur); cur = []
+        else: cur.append(w)
+    return groups + [cur]
+
+SIDES = {b"top": 0, b"right": 9000, b"bottom": 18000, b"left": 27000}
+CORNERS = {frozenset((0, 9000)): 100001, frozenset((18000, 9000)): 100002, frozenset((18000, 27000)): 100003,
+           frozenset((0, 27000)): 100004}
+
+def stop_of(g):
+    c = bcolour(g[0]) if g else None
+    if c is None: return None
+    if len(g) == 1: return (c[0], c[1], False, 0)
+    if len(g) == 2:
+        p = lval(5, bnum(g[1]))
+        return None if p is None else (c[0], c[1], True, p)
+    return None
+
+def dir_of(g):
+    if len(g) == 1:
+        n = bnum(g[0])
+        if n[0] in (2, 4, 5) and not n[1]:
+            m = capm(n[2] * 100 + n[3])
+            if n[5] == b"deg": return m % 36000
+            if n[5] == b"turn": return m * 360 % 36000
+        return None
+    if g and g[0] == b"to":
+        if len(g) == 2: return SIDES.get(g[1])
+        if len(g) == 3 and g[1] in SIDES and g[2] in SIDES: return CORNERS.get(frozenset((SIDES[g[1]], SIDES[g[2]])))
+    return None
+
+GK = [(b"linear-gradient(", 2), (b"radial-gradient(", 3), (b"repeating-linear-gradient(", 4), (b"repeating-radial-gradient(", 5)]
+
+def gradient(k, w):
+    n = 16 if k in (2, 3) else 26
+    if len(w) < n + 1 or w[-1] != 41: return None
+    gs = split_commas(words(w[n:-1]))
+    def stops(l):
+        r = [stop_of(g) for g in l]
+        return None if any(x is None for x in r) else r
+    if stop_of(gs[0]) is not None: d, st = 18000, stops(gs)
+    else:
+        d = dir_of(gs[0]) if k in (2, 4) else 18000
+        st = None if d is None else stops(gs[1:])
+    if st is None or len(st) < 2: return None
+    return (d, st)
+
+REPEAT = {w: i for i, w in enumerate([b"repeat", b"repeat-x", b"repeat-y", b"no-repeat", b"space", b"round"])}
+ATTACH = {b"scroll": 0, b"fixed": 1, b"local": 2}
+BBOX = {b"border-box": 0, b"padding-box": 1, b"content-box": 2}
+POSW = set(b"left right top bottom center auto cover contain /".split())
+
+def layer(g):
+    L = dict(kind=0, url=b"", dir=18000, stops=[], repeat=0, attach=0, origin=0, clip=0, ck=9, col=0, rest=[])
+    hi = hr = ha = False
+    nb = 0
+    for w in g:
+        if w == b"none":
+            if hi: return None
+            hi = True
+        elif w.startswith(b"url(") or any(w.startswith(p) for p, _ in GK):
+            if hi: return None
+            if w.startswith(b"url("): L["kind"], L["url"] = 1, w
+            else:
+                k = next(k for p, k in GK if w.startswith(p))
+                gr = gradient(k, w)
+                if gr is None: return None
+                L["kind"], L["dir"], L["stops"] = k, gr[0], gr[1]
+            hi = True
+        elif w in REPEAT:
+            if hr: return None
+            L["repeat"], hr = REPEAT[w], True
+        elif w in ATTACH:
+            if ha: return None
+            L["attach"], ha = ATTACH[w], True
+        elif w in BBOX:
+            if nb == 0: L["origin"] = L["clip"] = BBOX[w]
+            elif nb == 1: L["clip"] = BBOX[w]
+            else: return None
+            nb += 1
+        else:
+            c = bcolour(w)
+            if c is not None:
+                if L["ck"] != 9: return None
+                L["ck"], L["col"] = c
+            elif w in POSW or lval(3, bnum(w)) is not None or lval(5, bnum(w)) is not None: L["rest"].append(w)
+            else: return None
+    return L
+
+def bg_layers(v):
+    ls = [layer(g) for g in split_commas(vbody_ws(v))]
+    if any(l is None for l in ls): return None
+    if any(l["ck"] != 9 for l in ls[:-1]): return None
+    return ls
+
+def computed_text3(sheets, path, kin, its, inline, env, p, par):
+    u, ut = wins3(env, sheets[:1], path, kin, [], [])
+    a, at = wins3(env, sheets[1:], path, kin, its, inline)
+    if u[p] is not None and u[p][0] >= 2 ** 31: w, t = u[p], ut[p]
+    elif a[p] is not None: w, t = a[p], at[p]
+    else: w, t = u[p], ut[p]
+    if w is None: return b""
+    if w[1] == 1: return par
+    if w[1] == 5: return t[1]
+    return b""

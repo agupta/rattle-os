@@ -2507,3 +2507,26 @@ From `image` on the display:
   Without `--virtual-time-budget`, an `<img>` of a local SVG is often not yet decoded when the
   screenshot is taken, and the image comes out blank or half drawn. Make the window larger than
   the image and crop it.
+- **A match whose arms join can be too big for the tactic.** A function like `simple_text` with
+  a dozen arms failed with "tactic doesn't prove returns". Put `return …;` in every arm, and move
+  any big arm into a helper with its own `ensures`.
+- **Guard test indexing too.** `#[partial]` test code still gets `in_bounds` goals for `l[i]`.
+  Small helpers such as `fn at(l, i) -> T { if i < l.len() { l[i] } else { default } }` remove
+  them.
+- **Long `cond` chains in a spec.** A 50-way `cond (eqb p 79) … (cond (eqb p 80) …)` chain that
+  ends in `None`, or an 11-way dispatch, is beyond the tactic. Split it by ranges (`cond (leb p
+  99) (part_a p w) (part_b p w)`), with code split the same way.
+- **Nested `elim` in an abbrev used elsewhere.** Once `lword` became `elim a [ None ↦ elim b
+  [...] | ... ]`, its callers' proofs failed, though `lword` itself still proved. Write it as a
+  pattern-matching helper on the two options (`lword_k (Some c) x … = …; lword_k None (Some c)
+  … = …; lword_k None None … = None`) and call that.
+- **Call the function whose spec the caller's spec names.** `x3_of`'s spec used `x3_code nws`;
+  calling `x3_kw(word0(nws))` after a length check did not prove, calling `x3_code(nws)` did.
+- **Many pushes.** 79 `v.push(x)` lines prove against a 79-element literal; 154 did not. Use a
+  `while i < N { v.push(x); i += 1 }` loop with invariant `now.v ≡ replicate now.i x` and a
+  `replicate-snoc` lemma (`replicate-append-replicate j 1 a`) in the crate's ruleset. Declare `i:
+  usize`: an unannotated `0` is an i32 and the invariant gets ℤ.
+- **Generate tables once for spec and code.** A Python generator writing both the `.antt` and
+  the `.rt` (here `model/gen_x3.py`) keeps 100-entry keyword tables and their if-chains in step.
+  Avoid spec names that clash with another module's (`ws_table` existed in Value.antt: two
+  globs, one name).
