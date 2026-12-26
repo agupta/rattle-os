@@ -1,0 +1,1193 @@
+//! Drawing a parsed document through `vector`: the tree walk (structure: svg, g, use, symbol,
+//! nested svg, transforms, viewBox and preserveAspectRatio), painting (fill, stroke,
+//! opacity, gradients, clip paths) and text. Proved safe and total, with a work budget;
+//! tested.
+
+use crate::color::{colour, trim_lower, Col};
+use crate::fx::{fadd, fsub, fmul, fdiv, fi, flt, fmin, fmax, zero, one, to_int, M, ident, mmul, translate, scale, rotate, tan_deg, mscale, vmat};
+use crate::num::{length, num_list, number, num_or_pct, skip_ws, skip_sep, scan_num, LenCtx};
+use crate::shape::{shape_path, bbox, to_device, PC};
+use crate::style::*;
+use crate::fx::fix;
+use crate::{Doc, Node};
+use crate::bytes::inc;
+use float::F64;
+use font::Face;
+use vector::{fill, fill_edges, shade_of, stroke_edges, text_pts, text_width, Clip, Edge, Pixmap, Shade, Style};
+
+/// The drawing target and what is left of the work budget.
+#[derive(Drop)]
+pub(crate) struct Out {
+    pub pm: Pixmap,
+    /// The clip mask (one byte a pixel; empty: none).
+    pub clip: Vec<u8>,
+    pub budget: u64,
+    /// How many opacity layers are open.
+    pub layers: u32,
+}
+
+/// What an element inherits from where it stands.
+#[derive(Clone, Drop)]
+pub(crate) struct Ctx {
+    pub m: M,
+    pub props: Vec<Vec<u8>>,
+    /// The font size (user units), and the viewport for percentages.
+    pub lc: LenCtx,
+}
+
+/// The most nested elements (and `use` instances) followed.
+pub(crate) const DEPTH: u32 = 64;
+
+fn spend(out: &mut Out, n: u64) -> bool {
+    if out.budget < n {
+        out.budget = 0;
+        false
+    } else {
+        out.budget -= n;
+        true
+    }
+}
+
+fn whole(pm: &Pixmap) -> Clip {
+    Clip { x: 0, y: 0, w: pm.width, h: pm.height }
+}
+
+/// The work a fill costs: its edges and the pixmap's rows.
+fn fill_cost(out: &Out, nedges: usize) -> u64 {
+    let c = nedges as u128 + (out.pm.width as u128 * out.pm.height as u128) / 1024 + 1;
+    if c < 9223372036854775808 { c as u64 } else { 9223372036854775808 }
+}
+
+fn fill_edges_with(out: &mut Out, es: &[Edge], nz: bool, sh: &Shade) {
+    if es.len() == 0 {
+        return;
+    }
+    let cost = fill_cost(out, es.len());
+    if !spend(out, cost) {
+        return;
+    }
+    let cl = whole(&out.pm);
+    fill(&mut out.pm, es, nz, cl, out.clip.as_slice(), sh);
+}
+
+// ---------------------------------------------------------------- lookups
+
+pub(crate) fn node_at(doc: &Doc, i: usize) -> Option<&Node> {
+    if i < doc.nodes.len() { Some(&doc.nodes[i]) } else { None }
+}
+
+/// One past the last node of i's subtree (at most the node count, more than i).
+pub(crate) fn end_of(doc: &Doc, i: usize) -> usize {
+    let n = doc.nodes.len();
+    let e = if i < doc.ends.len() { doc.ends[i] } else { n };
+    let e2 = if e > n { n } else { e };
+    if e2 <= i { if i < n { i + 1 } else { n } } else { e2 }
+}
+
+fn depth_of(doc: &Doc, i: usize) -> usize {
+    if i < doc.nodes.len() { doc.nodes[i].depth } else { 0 }
+}
+
+/// The element whose id is `id`.
+pub(crate) fn by_id(doc: &Doc, id: &[u8]) -> Option<usize> {
+    for i in 0..doc.nodes.len() {
+        match attr(&doc.nodes[i], b"id") {
+            Some(v) => {
+                if v.as_slice() == id {
+                    return Some(i);
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// The target of `#id` (an IRI reference to an element of this document; anything else is not
+/// followed, so nothing outside the document is ever named).
+pub(crate) fn local_ref(doc: &Doc, v: &[u8]) -> Option<usize> {
+    let s = skip_ws(v, 0);
+    if s < v.len() && v[s] == 35 {
+        let mut e = v.len();
+        for _ in 0..v.len() {
+            if e > inc(s) && e <= v.len() && (v[e - 1] == 32 || v[e - 1] == 9 || v[e - 1] == 10 || v[e - 1] == 13) {
+                e -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut id = Vec::new();
+        for j in inc(s)..e {
+            if j < v.len() {
+                id.push(v[j]);
+            }
+        }
+        by_id(doc, id.as_slice())
+    } else {
+        None
+    }
+}
+
+/// `url(#id)` (with optional quotes), and the index after it.
+fn url_ref(doc: &Doc, v: &[u8]) -> (Option<usize>, usize) {
+    let s = skip_ws(v, 0);
+    if s < v.len() && v.len() - s >= 4 && v[s] == 117 && v[s + 1] == 114 && v[s + 2] == 108 && v[s + 3] == 40 {
+        let mut close = v.len();
+        for j in (s + 4)..v.len() {
+            if v[j] == 41 {
+                close = j;
+                break;
+            }
+        }
+        let mut inner = Vec::new();
+        for j in (s + 4)..close {
+            if j < v.len() && v[j] != 34 && v[j] != 39 {
+                inner.push(v[j]);
+            }
+        }
+        let next = if close < v.len() { close + 1 } else { v.len() };
+        (local_ref(doc, inner.as_slice()), next)
+    } else {
+        (None, 0)
+    }
+}
+
+fn prop<'a>(ps: &'a [Vec<u8>], k: usize) -> &'a [u8] {
+    if k < ps.len() { ps[k].as_slice() } else { b"" }
+}
+
+// ---------------------------------------------------------------- transforms
+
+fn arg_at(a: &[F64], i: usize) -> F64 {
+    if i < a.len() { a[i] } else { zero() }
+}
+
+/// A transform list (SVG 1.1, 7.6): matrix, translate, scale, rotate, skewX, skewY, separated
+/// by white space and commas; an error ends the list (what came before is kept).
+pub(crate) fn transform_list(b: &[u8]) -> M {
+    let mut m = ident();
+    let mut k = skip_ws(b, 0);
+    for _ in 0..b.len() {
+        if k >= b.len() {
+            break;
+        }
+        // the function's name
+        let mut e = k;
+        for j in k..b.len() {
+            if !(b[j] >= 97 && b[j] <= 122) && !(b[j] >= 65 && b[j] <= 90) {
+                break;
+            }
+            e = j + 1;
+        }
+        let p = skip_ws(b, e);
+        if p >= b.len() || b[p] != 40 || e == k {
+            break;
+        }
+        let mut name = Vec::new();
+        for j in k..e {
+            if j < b.len() {
+                name.push(b[j]);
+            }
+        }
+        // its numbers
+        let mut args: Vec<F64> = Vec::new();
+        let mut q = skip_ws(b, p + 1);
+        for _ in 0..8 {
+            match scan_num(b, q) {
+                Some((v, next)) => {
+                    args.push(fix(v));
+                    q = skip_sep(b, next);
+                }
+                None => break,
+            }
+        }
+        if q >= b.len() || b[q] != 41 {
+            break;
+        }
+        let n = args.len();
+        let s = name.as_slice();
+        let t = if s == b"matrix" && n == 6 {
+            M { a: arg_at(&args, 0), b: arg_at(&args, 1), c: arg_at(&args, 2), d: arg_at(&args, 3), e: arg_at(&args, 4), f: arg_at(&args, 5) }
+        } else if s == b"translate" && (n == 1 || n == 2) {
+            translate(arg_at(&args, 0), if n == 2 { arg_at(&args, 1) } else { zero() })
+        } else if s == b"scale" && (n == 1 || n == 2) {
+            scale(arg_at(&args, 0), if n == 2 { arg_at(&args, 1) } else { arg_at(&args, 0) })
+        } else if s == b"rotate" && n == 1 {
+            rotate(arg_at(&args, 0))
+        } else if s == b"rotate" && n == 3 {
+            let cx = arg_at(&args, 1);
+            let cy = arg_at(&args, 2);
+            let t1 = mmul(&translate(cx, cy), &rotate(arg_at(&args, 0)));
+            mmul(&t1, &translate(fsub(zero(), cx), fsub(zero(), cy)))
+        } else if s == b"skewX" && n == 1 {
+            M { a: one(), b: zero(), c: tan_deg(arg_at(&args, 0)), d: one(), e: zero(), f: zero() }
+        } else if s == b"skewY" && n == 1 {
+            M { a: one(), b: tan_deg(arg_at(&args, 0)), c: zero(), d: one(), e: zero(), f: zero() }
+        } else {
+            break;
+        };
+        m = mmul(&m, &t);
+        k = skip_sep(b, q + 1);
+    }
+    m
+}
+
+fn node_transform(n: &Node, name: &[u8]) -> M {
+    match attr(n, name) {
+        Some(v) => transform_list(v.as_slice()),
+        None => ident(),
+    }
+}
+
+/// The viewBox (x, y, w, h), if valid (w, h > 0).
+pub(crate) fn view_box(n: &Node) -> Option<(F64, F64, F64, F64)> {
+    let v = match attr(n, b"viewBox") {
+        Some(v) => v,
+        None => return None,
+    };
+    let a = num_list(v.as_slice());
+    if a.len() != 4 {
+        return None;
+    }
+    let w = arg_at(&a, 2);
+    let h = arg_at(&a, 3);
+    if flt(zero(), w) && flt(zero(), h) { Some((arg_at(&a, 0), arg_at(&a, 1), w, h)) } else { None }
+}
+
+/// The viewBox to viewport transform (SVG 1.1, 7.8 preserveAspectRatio): align xMin/xMid/xMax
+/// × YMin/YMid/YMax or none, meet or slice; default xMidYMid meet.
+pub(crate) fn fit(vb: (F64, F64, F64, F64), x: F64, y: F64, w: F64, h: F64, par: &[u8]) -> M {
+    let (bx, by, bw, bh) = vb;
+    let p = trim_lower(par);
+    let s = p.as_slice();
+    let mut sx = fdiv(w, bw);
+    let mut sy = fdiv(h, bh);
+    let none = s.len() >= 4 && s[0] == 110 && s[1] == 111 && s[2] == 110 && s[3] == 101;
+    // alignment in thirds: 0 min, 1 mid, 2 max
+    let mut alx: i64 = 1;
+    let mut aly: i64 = 1;
+    if s.len() >= 8 && s[0] == 120 {
+        alx = if s[1] == 109 && s[2] == 105 { 0 } else if s[1] == 109 && s[2] == 97 && s[3] == 120 { 2 } else { 1 };
+        // "xmidymin": the y part starts at 4
+        aly = if s[5] == 109 && s[6] == 105 { 0 } else if s[5] == 109 && s[6] == 97 && s.len() >= 8 && s[7] == 120 { 2 } else { 1 };
+    }
+    let mut slice = false;
+    for j in 0..s.len() {
+        if j + 5 <= s.len() && s[j] == 115 && s[j + 1] == 108 && s[j + 2] == 105 && s[j + 3] == 99 && s[j + 4] == 101 {
+            slice = true;
+        }
+    }
+    if !none {
+        let k = if slice { fmax(sx, sy) } else { fmin(sx, sy) };
+        sx = k;
+        sy = k;
+    }
+    let mut tx = fsub(x, fmul(bx, sx));
+    let mut ty = fsub(y, fmul(by, sy));
+    if !none {
+        let dw = fsub(w, fmul(bw, sx));
+        let dh = fsub(h, fmul(bh, sy));
+        tx = fadd(tx, fdiv(fmul(dw, fi(alx)), fi(2)));
+        ty = fadd(ty, fdiv(fmul(dh, fi(aly)), fi(2)));
+    }
+    M { a: sx, b: zero(), c: zero(), d: sy, e: tx, f: ty }
+}
+
+// ---------------------------------------------------------------- paint
+
+/// An opacity property as 0..255 (a number or percentage, cut to [0, 1]; missing: 255).
+fn opacity_of(v: &[u8]) -> u32 {
+    if v.len() == 0 {
+        return 255;
+    }
+    match num_or_pct(v) {
+        Some(x) => to_int(fmul(x, fi(255)), 0, 255) as u32,
+        None => 255,
+    }
+}
+
+/// 0xAARRGGBB with its alpha scaled by a (0..255).
+fn with_alpha(c: u32, a: u32) -> u32 {
+    let ca = c / 16777216 % 256;
+    let na = (ca * (a % 256) + 127) / 255;
+    na % 256 * 16777216 + c % 16777216
+}
+
+fn current_colour(ps: &[Vec<u8>]) -> u32 {
+    match colour(prop(ps, COLOR)) {
+        Some(Col::Argb(c)) => c,
+        _ => 0xff000000,
+    }
+}
+
+fn gattr(doc: &Doc, g: usize, name: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = g;
+    for _ in 0..8 {
+        let n = match node_at(doc, cur) {
+            Some(n) => n,
+            None => return None,
+        };
+        match attr(n, name) {
+            Some(v) => return Some(v),
+            None => {}
+        }
+        match href(n) {
+            Some(h) => match local_ref(doc, h.as_slice()) {
+                Some(t) => cur = t,
+                None => return None,
+            },
+            None => return None,
+        }
+    }
+    None
+}
+
+/// The gradient's stops: those of the first element of its href chain that has any.
+fn stops_of(doc: &Doc, sheet: &[Rule], g: usize) -> Vec<(F64, u32)> {
+    let mut out: Vec<(F64, u32)> = Vec::new();
+    let mut cur = g;
+    for _ in 0..8 {
+        let n = match node_at(doc, cur) {
+            Some(n) => n,
+            None => return out,
+        };
+        let d = n.depth;
+        let e = end_of(doc, cur);
+        let mut last = zero();
+        for j in inc(cur)..e {
+            let s = match node_at(doc, j) {
+                Some(s) => s,
+                None => break,
+            };
+            if s.depth == inc(d) && s.name.as_slice() == b"stop" {
+                let ps = cascade(no_props().as_slice(), node_decls(s, sheet).as_slice());
+                let off0 = match attr(s, b"offset") {
+                    Some(v) => match num_or_pct(v.as_slice()) {
+                        Some(x) => fmax(zero(), fmin(one(), x)),
+                        None => zero(),
+                    },
+                    None => zero(),
+                };
+                let off = fmax(off0, last);
+                last = off;
+                let col = match colour(prop(&ps, STOP_COLOR)) {
+                    Some(Col::Argb(c)) => c,
+                    Some(Col::Current) => current_colour(&ps),
+                    _ => 0xff000000,
+                };
+                out.push((off, with_alpha(col, opacity_of(prop(&ps, STOP_OPACITY)))));
+            }
+        }
+        if out.len() > 0 {
+            return out;
+        }
+        match href(n) {
+            Some(h) => match local_ref(doc, h.as_slice()) {
+                Some(t) => cur = t,
+                None => return out,
+            },
+            None => return out,
+        }
+    }
+    out
+}
+
+/// The coordinate of a gradient attribute: a fraction for bounding-box units, else a length.
+fn gcoord(doc: &Doc, g: usize, name: &[u8], dflt: F64, bbu: bool, lc: &LenCtx, axis: u32) -> F64 {
+    match gattr(doc, g, name) {
+        Some(v) => {
+            let r = if bbu { num_or_pct(v.as_slice()) } else { length(v.as_slice(), lc, axis) };
+            match r {
+                Some(x) => x,
+                None => dflt,
+            }
+        }
+        None => dflt,
+    }
+}
+
+/// i64 1/256 units of a gradient-space coordinate times q.
+fn gq(v: F64, q: i64) -> i64 {
+    to_int(fmul(fmul(v, fi(256)), fi(q)), -1099511627776, 1099511627776)
+}
+
+/// The shade of a gradient paint server for a path with bounding box bb under m.
+fn gradient_shade(doc: &Doc, sheet: &[Rule], g: usize, m: &M, bb: (F64, F64, F64, F64), lc: &LenCtx, alpha: u32) -> Option<Shade> {
+    let n = match node_at(doc, g) {
+        Some(n) => n,
+        None => return None,
+    };
+    let radial = n.name.as_slice() == b"radialGradient";
+    let stops = stops_of(doc, sheet, g);
+    if stops.len() == 0 {
+        return None;
+    }
+    if stops.len() == 1 {
+        let mut sh = Shade::solid(stops[0].1);
+        sh.alpha = alpha;
+        return Some(sh);
+    }
+    let bbu = match gattr(doc, g, b"gradientUnits") {
+        Some(v) => v.as_slice() != b"userSpaceOnUse",
+        None => true,
+    };
+    let gt = match gattr(doc, g, b"gradientTransform") {
+        Some(v) => transform_list(v.as_slice()),
+        None => ident(),
+    };
+    let (x0, y0, x1, y1) = bb;
+    let bw = fsub(x1, x0);
+    let bh = fsub(y1, y0);
+    let q: i64 = if bbu { 256 } else { 1 };
+    let mut gm = *m;
+    if bbu {
+        if !flt(zero(), bw) || !flt(zero(), bh) {
+            return None;
+        }
+        gm = mmul(&gm, &translate(x0, y0));
+        gm = mmul(&gm, &scale(bw, bh));
+    }
+    gm = mmul(&gm, &gt);
+    gm = mmul(&gm, &scale(fdiv(one(), fi(q)), fdiv(one(), fi(q))));
+    let half = fdiv(one(), fi(2));
+    let mut st = if radial {
+        let cx = gcoord(doc, g, b"cx", if bbu { half } else { fmul(lc.vw, half) }, bbu, lc, 0);
+        let cy = gcoord(doc, g, b"cy", if bbu { half } else { fmul(lc.vh, half) }, bbu, lc, 1);
+        let r = gcoord(doc, g, b"r", if bbu { half } else { fmul(crate::num::pct_base(lc, 2), half) }, bbu, lc, 2);
+        let rr = gq(r, q);
+        Style::radial(gq(cx, q), gq(cy, q), 0, if rr > 0 { rr as u64 } else { 0 })
+    } else {
+        let x1g = gcoord(doc, g, b"x1", zero(), bbu, lc, 0);
+        let y1g = gcoord(doc, g, b"y1", zero(), bbu, lc, 1);
+        let x2g = gcoord(doc, g, b"x2", if bbu { one() } else { lc.vw }, bbu, lc, 0);
+        let y2g = gcoord(doc, g, b"y2", zero(), bbu, lc, 1);
+        Style::linear(gq(x1g, q), gq(y1g, q), gq(x2g, q), gq(y2g, q))
+    };
+    for s in stops.as_slice() {
+        let off = to_int(fmul(s.0, fi(65536)), 0, 65536);
+        st.add_stop(off as u64, s.1);
+    }
+    shade_of(&st, &vmat(&gm), alpha, 0, true)
+}
+
+/// The shade a fill or stroke value paints with: a colour, `url(#gradient) [fallback]`,
+/// `none` (None).
+fn paint_shade(doc: &Doc, sheet: &[Rule], v: &[u8], dflt: u32, ps: &[Vec<u8>], m: &M, bb: (F64, F64, F64, F64), lc: &LenCtx, alpha: u32) -> Option<Shade> {
+    if v.len() == 0 {
+        if dflt == 0 {
+            return None;
+        }
+        let mut sh = Shade::solid(dflt);
+        sh.alpha = alpha;
+        return Some(sh);
+    }
+    let (r, next) = url_ref(doc, v);
+    if next > 0 {
+        match r {
+            Some(g) => {
+                let gn = match node_at(doc, g) {
+                    Some(n) => n.name.clone(),
+                    None => Vec::new(),
+                };
+                if gn.as_slice() == b"linearGradient" || gn.as_slice() == b"radialGradient" {
+                    return gradient_shade(doc, sheet, g, m, bb, lc, alpha);
+                }
+            }
+            None => {}
+        }
+        // the fallback after the reference, if any
+        let mut rest = Vec::new();
+        for j in next..v.len() {
+            rest.push(v[j]);
+        }
+        return match colour(rest.as_slice()) {
+            Some(Col::Argb(c)) => {
+                let mut sh = Shade::solid(c);
+                sh.alpha = alpha;
+                Some(sh)
+            }
+            Some(Col::Current) => {
+                let mut sh = Shade::solid(current_colour(ps));
+                sh.alpha = alpha;
+                Some(sh)
+            }
+            _ => None,
+        };
+    }
+    match colour(v) {
+        Some(Col::Argb(c)) => {
+            let mut sh = Shade::solid(c);
+            sh.alpha = alpha;
+            Some(sh)
+        }
+        Some(Col::Current) => {
+            let mut sh = Shade::solid(current_colour(ps));
+            sh.alpha = alpha;
+            Some(sh)
+        }
+        Some(Col::Nothing) => None,
+        None => {
+            if dflt == 0 {
+                None
+            } else {
+                let mut sh = Shade::solid(dflt);
+                sh.alpha = alpha;
+                Some(sh)
+            }
+        }
+    }
+}
+
+fn is_evenodd(v: &[u8]) -> bool {
+    trim_lower(v).as_slice() == b"evenodd"
+}
+
+/// 1/256 px of a user length under the matrix's scale, cut to 2^24 px.
+fn dev_len(v: F64, m: &M) -> u64 {
+    let n = to_int(fmul(fmul(v, mscale(m)), fi(256)), 0, 4294967296);
+    n as u64
+}
+
+/// The stroke's edges in device space.
+fn stroke_es(p: &vector::Path, ps: &[Vec<u8>], m: &M, lc: &LenCtx) -> Vec<Edge> {
+    let w = match length(prop(ps, STROKE_WIDTH), lc, 2) {
+        Some(x) => x,
+        None => one(),
+    };
+    if !flt(zero(), w) {
+        return Vec::new();
+    }
+    let hw = dev_len(w, m) / 2;
+    let cap = trim_lower(prop(ps, LINECAP));
+    let capk: u32 = if cap.as_slice() == b"round" { 1 } else if cap.as_slice() == b"square" { 2 } else { 0 };
+    let join = trim_lower(prop(ps, LINEJOIN));
+    let joink: u32 = if join.as_slice() == b"round" { 1 } else if join.as_slice() == b"bevel" { 2 } else { 0 };
+    let ml = match number(prop(ps, MITERLIMIT)) {
+        Some(x) => if flt(x, one()) { one() } else { x },
+        None => fi(4),
+    };
+    let miter = to_int(fmul(ml, fi(65536)), 65536, 16777216) as u64;
+    let mut dash: Vec<u64> = Vec::new();
+    let da = num_list(prop(ps, DASHARRAY));
+    let mut total = zero();
+    let mut neg = false;
+    for &d in da.as_slice() {
+        if flt(d, zero()) {
+            neg = true;
+        }
+        total = fadd(total, d);
+    }
+    if !neg && flt(zero(), total) && da.len() <= 64 {
+        for &d in da.as_slice() {
+            dash.push(dev_len(d, m));
+        }
+        if dash.len() % 2 == 1 {
+            let first = dash.clone();
+            for &v in first.as_slice() {
+                dash.push(v);
+            }
+        }
+    }
+    let off = match length(prop(ps, DASHOFFSET), lc, 2) {
+        Some(x) => x,
+        None => zero(),
+    };
+    // a negative offset: moved forward by whole periods
+    let mut offd = off;
+    if flt(offd, zero()) && flt(zero(), total) {
+        let periods = to_int(fdiv(fsub(zero(), offd), total), 0, 1000000) + 1;
+        offd = fadd(offd, fmul(total, fi(if da.len() % 2 == 1 { 2 * periods } else { periods })));
+    }
+    stroke_edges(p.pts.as_slice(), hw, capk, joink, miter, dash.as_slice(), dev_len(offd, m))
+}
+
+/// Fills and strokes a user-space path with the element's properties.
+fn paint_path(doc: &Doc, sheet: &[Rule], out: &mut Out, p: &[PC], ps: &[Vec<u8>], m: &M, lc: &LenCtx) {
+    if p.len() == 0 {
+        return;
+    }
+    if !spend(out, p.len() as u64) {
+        return;
+    }
+    if trim_lower(prop(ps, VISIBILITY)).as_slice() == b"hidden" || trim_lower(prop(ps, VISIBILITY)).as_slice() == b"collapse" {
+        return;
+    }
+    let bb = bbox(p);
+    let dp = to_device(p, m);
+    let fa = opacity_of(prop(ps, FILL_OPACITY));
+    match paint_shade(doc, sheet, prop(ps, FILL), 0xff000000, ps, m, bb, lc, fa) {
+        Some(sh) => {
+            let es = fill_edges(dp.pts.as_slice());
+            fill_edges_with(out, es.as_slice(), !is_evenodd(prop(ps, FILL_RULE)), &sh);
+        }
+        None => {}
+    }
+    let sa = opacity_of(prop(ps, STROKE_OPACITY));
+    match paint_shade(doc, sheet, prop(ps, STROKE), 0, ps, m, bb, lc, sa) {
+        Some(sh) => {
+            let es = stroke_es(&dp, ps, m, lc);
+            fill_edges_with(out, es.as_slice(), true, &sh);
+        }
+        None => {}
+    }
+}
+
+// ---------------------------------------------------------------- clip paths
+
+fn is_shape(n: &[u8]) -> bool {
+    n == b"path" || n == b"rect" || n == b"circle" || n == b"ellipse" || n == b"line" || n == b"polyline" || n == b"polygon"
+}
+
+/// The clip mask of a clipPath element for an element with bounding box bb under m: the union
+/// of its shape children's coverages (each by its clip-rule), intersected with the current
+/// mask.
+fn clip_mask(doc: &Doc, sheet: &[Rule], out: &mut Out, cp: usize, m: &M, bb: (F64, F64, F64, F64), lc: &LenCtx) -> Vec<u8> {
+    let w = out.pm.width;
+    let h = out.pm.height;
+    let mut tmp = Pixmap::new(w, h);
+    let n = match node_at(doc, cp) {
+        Some(n) => n,
+        None => return Vec::new(),
+    };
+    let obb = match attr(n, b"clipPathUnits") {
+        Some(v) => v.as_slice() == b"objectBoundingBox",
+        None => false,
+    };
+    let mut base = mmul(m, &node_transform(n, b"transform"));
+    if obb {
+        let (x0, y0, x1, y1) = bb;
+        base = mmul(&base, &translate(x0, y0));
+        base = mmul(&base, &scale(fsub(x1, x0), fsub(y1, y0)));
+    }
+    let cps = cascade(no_props().as_slice(), node_decls(n, sheet).as_slice());
+    let d = n.depth;
+    let e = end_of(doc, cp);
+    let white = Shade::solid(0xffffffff);
+    for j in inc(cp)..e {
+        let c = match node_at(doc, j) {
+            Some(c) => c,
+            None => break,
+        };
+        if c.depth != inc(d) || !is_shape(c.name.as_slice()) {
+            continue;
+        }
+        let ps = cascade(cps.as_slice(), node_decls(c, sheet).as_slice());
+        if trim_lower(prop(&ps, DISPLAY)).as_slice() == b"none" {
+            continue;
+        }
+        let cm = mmul(&base, &node_transform(c, b"transform"));
+        let p = shape_path(c, lc);
+        if !spend(out, p.len() as u64 + (w as u64 * h as u64) / 1024 + 1) {
+            break;
+        }
+        let dp = to_device(p.as_slice(), &cm);
+        let es = fill_edges(dp.pts.as_slice());
+        let cl = whole(&tmp);
+        let none: Vec<u8> = Vec::new();
+        fill(&mut tmp, es.as_slice(), !is_evenodd(prop(&ps, CLIP_RULE)), cl, none.as_slice(), &white);
+    }
+    let mut mask = Vec::new();
+    for i in 0..tmp.pixels.len() {
+        let a = (tmp.pixels[i] / 16777216 % 256) as u32;
+        let v = if i < out.clip.len() { (a * out.clip[i] as u32 + 127) / 255 } else if out.clip.len() == 0 { a } else { 0 };
+        mask.push((v % 256) as u8);
+    }
+    mask
+}
+
+// ---------------------------------------------------------------- text
+
+/// The font of a weight: the second face for bold (600 or more, `bold`, `bolder`), if given.
+fn face_for<'a>(fonts: &'a [Face], ps: &[Vec<u8>]) -> Option<&'a Face> {
+    if fonts.len() == 0 {
+        return None;
+    }
+    let w = trim_lower(prop(ps, FONT_WEIGHT));
+    let bold = w.as_slice() == b"bold" || w.as_slice() == b"bolder" || match number(w.as_slice()) {
+        Some(x) => !flt(x, fi(600)),
+        None => false,
+    };
+    if bold && fonts.len() > 1 { Some(&fonts[1]) } else { Some(&fonts[0]) }
+}
+
+/// Text content with white space handled as xml:space="default" (SVG 1.1, 10.15): newlines
+/// removed, tabs as spaces, runs of spaces as one; `lead` drops a leading space.
+fn collapse(t: &[u8], lead: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut sp = lead;
+    for &b in t {
+        if b == 10 || b == 13 {
+            continue;
+        }
+        let c = if b == 9 { 32 } else { b };
+        if c == 32 {
+            if !sp {
+                out.push(32);
+            }
+            sp = true;
+        } else {
+            out.push(c);
+            sp = false;
+        }
+    }
+    out
+}
+
+/// A run of text to draw: where its chunk starts, its bytes, and the properties of its element.
+#[derive(Clone, Drop)]
+struct Run {
+    /// Starts a new chunk at (x, y) (an absolute position was given).
+    abs: bool,
+    x: F64,
+    y: F64,
+    dx: F64,
+    dy: F64,
+    text: Vec<u8>,
+    props: Vec<Vec<u8>>,
+    size: F64,
+}
+
+fn first_len(n: &Node, name: &[u8], lc: &LenCtx, axis: u32) -> Option<F64> {
+    match attr(n, name) {
+        Some(v) => {
+            let l = num_list(v.as_slice());
+            if l.len() > 0 {
+                Some(l[0])
+            } else {
+                length(v.as_slice(), lc, axis)
+            }
+        }
+        None => None,
+    }
+}
+
+fn font_size(parent: F64, own: &[Decl], lc: &LenCtx) -> F64 {
+    let mut fs = parent;
+    for d in own {
+        if d.name.as_slice() == b"font-size" {
+            let pc = LenCtx { vw: lc.vw, vh: lc.vh, em: parent };
+            let v = trim_lower(d.value.as_slice());
+            match length(v.as_slice(), &pc, 2) {
+                Some(x) => {
+                    // a percentage is of the parent's font size
+                    let mut pct = false;
+                    for &c in v.as_slice() {
+                        if c == 37 {
+                            pct = true;
+                        }
+                    }
+                    fs = if pct { fdiv(fmul(fdiv(fmul(x, fi(100)), crate::num::pct_base(lc, 2)), parent), fi(100)) } else { x };
+                }
+                None => {}
+            }
+        }
+    }
+    fs
+}
+
+/// Draws a text element: its text and its tspan children's (one level), each run at the pen,
+/// chunks aligned by text-anchor.
+fn draw_text(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, i: usize, ps: &[Vec<u8>], m: &M, lc: &LenCtx) {
+    let n = match node_at(doc, i) {
+        Some(n) => n,
+        None => return,
+    };
+    let mut runs: Vec<Run> = Vec::new();
+    let x0 = match first_len(n, b"x", lc, 0) { Some(v) => v, None => zero() };
+    let y0 = match first_len(n, b"y", lc, 1) { Some(v) => v, None => zero() };
+    let dx0 = match first_len(n, b"dx", lc, 0) { Some(v) => v, None => zero() };
+    let dy0 = match first_len(n, b"dy", lc, 1) { Some(v) => v, None => zero() };
+    let mut pending_abs = true;
+    let mut px = x0;
+    let mut py = y0;
+    let mut pdx = dx0;
+    let mut pdy = dy0;
+    let d = n.depth;
+    let e = end_of(doc, i);
+    let mut lead = true;
+    for j in inc(i)..e {
+        let c = match node_at(doc, j) {
+            Some(c) => c,
+            None => break,
+        };
+        if c.name.len() == 0 {
+            // text directly in the text element, or in a tspan (depth d + 2)
+            let (rps, rsize) = if c.depth == inc(d) {
+                (copy_props(ps), lc.em)
+            } else if c.depth == inc(inc(d)) {
+                // the tspan it is in: the nearest element before it at depth inc(d)
+                let mut t = j;
+                let span = if j > i { j - i } else { 0 };
+                for k in 0..span {
+                    let q = if j > k { j - 1 - k } else { 0 };
+                    if depth_of(doc, q) == inc(d) {
+                        t = q;
+                        break;
+                    }
+                }
+                match node_at(doc, t) {
+                    Some(tn) => {
+                        let own = node_decls(tn, sheet);
+                        (cascade(ps, own.as_slice()), font_size(lc.em, own.as_slice(), lc))
+                    }
+                    None => (copy_props(ps), lc.em),
+                }
+            } else {
+                continue;
+            };
+            let txt = collapse(c.text.as_slice(), lead);
+            if txt.len() == 0 {
+                continue;
+            }
+            lead = txt[txt.len() - 1] == 32;
+            runs.push(Run { abs: pending_abs, x: px, y: py, dx: pdx, dy: pdy, text: txt, props: rps, size: rsize });
+            pending_abs = false;
+            pdx = zero();
+            pdy = zero();
+        } else if c.depth == inc(d) && c.name.as_slice() == b"tspan" {
+            match first_len(c, b"x", lc, 0) {
+                Some(v) => {
+                    px = v;
+                    pending_abs = true;
+                }
+                None => {}
+            }
+            match first_len(c, b"y", lc, 1) {
+                Some(v) => {
+                    py = v;
+                    pending_abs = true;
+                }
+                None => {}
+            }
+            pdx = match first_len(c, b"dx", lc, 0) { Some(v) => v, None => zero() };
+            pdy = match first_len(c, b"dy", lc, 1) { Some(v) => v, None => zero() };
+        }
+    }
+    // trailing white space of the last run
+    let nr = runs.len();
+    if nr > 0 {
+        let t = runs[nr - 1].text.len();
+        if t > 0 && runs[nr - 1].text[t - 1] == 32 {
+            runs[nr - 1].text.pop();
+        }
+    }
+    // widths, in user units (fonts at size q·size, divided by q)
+    let q: i64 = 64;
+    let mut widths: Vec<F64> = Vec::new();
+    for r in runs.as_slice() {
+        let wv = match face_for(fonts, &r.props) {
+            Some(f) => {
+                let px = to_int(fmul(r.size, fi(q)), 1, 2048) as u32;
+                fdiv(fdiv(fi((text_width(f, r.text.as_slice(), px) % 4611686018427387904) as i64), fi(256)), fi(q))
+            }
+            None => zero(),
+        };
+        widths.push(wv);
+    }
+    let anchor = trim_lower(prop(ps, TEXT_ANCHOR));
+    let shift_k: i64 = if anchor.as_slice() == b"middle" { 1 } else if anchor.as_slice() == b"end" { 2 } else { 0 };
+    let mut penx = zero();
+    let mut peny = zero();
+    for k in 0..runs.len() {
+        if k >= widths.len() {
+            break;
+        }
+        let r = runs[k].clone();
+        if r.abs {
+            // the chunk's width: this run and the following ones up to the next chunk
+            let mut cw = zero();
+            for k2 in k..runs.len() {
+                if k2 > k && runs[k2].abs {
+                    break;
+                }
+                if k2 < widths.len() {
+                    cw = fadd(cw, widths[k2]);
+                }
+            }
+            penx = fsub(r.x, fdiv(fmul(cw, fi(shift_k)), fi(2)));
+            peny = r.y;
+        }
+        penx = fadd(penx, r.dx);
+        peny = fadd(peny, r.dy);
+        match face_for(fonts, &r.props) {
+            Some(f) => {
+                let px = to_int(fmul(r.size, fi(q)), 1, 2048) as u32;
+                let tm = mmul(m, &scale(fdiv(one(), fi(q)), fdiv(one(), fi(q))));
+                let pts = text_pts(f, r.text.as_slice(), px, &vmat(&tm), gq(penx, q), gq(peny, q));
+                let es = fill_edges(pts.as_slice());
+                let bb = (penx, fsub(peny, r.size), fadd(penx, widths[k]), peny);
+                let fa = opacity_of(prop(&r.props, FILL_OPACITY));
+                if !spend(out, pts.len() as u64) {
+                    return;
+                }
+                match paint_shade(doc, sheet, prop(&r.props, FILL), 0xff000000, &r.props, m, bb, lc, fa) {
+                    Some(sh) => fill_edges_with(out, es.as_slice(), true, &sh),
+                    None => {}
+                }
+                let sa = opacity_of(prop(&r.props, STROKE_OPACITY));
+                match paint_shade(doc, sheet, prop(&r.props, STROKE), 0, &r.props, m, bb, lc, sa) {
+                    Some(sh) => {
+                        let mut vp = vector::Path::new();
+                        vp.pts = pts;
+                        let ses = stroke_es(&vp, &r.props, m, lc);
+                        fill_edges_with(out, ses.as_slice(), true, &sh);
+                    }
+                    None => {}
+                }
+            }
+            None => {}
+        }
+        penx = fadd(penx, widths[k]);
+    }
+}
+
+fn copy_props(ps: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for p in ps {
+        out.push(p.clone());
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the walk
+
+fn skipped(n: &[u8]) -> bool {
+    n == b"defs" || n == b"linearGradient" || n == b"radialGradient" || n == b"clipPath" || n == b"symbol"
+        || n == b"style" || n == b"title" || n == b"desc" || n == b"metadata" || n == b"mask" || n == b"pattern"
+        || n == b"marker" || n == b"filter" || n == b"script" || n == b"stop" || n == b"foreignObject"
+        || n == b"tspan" || n == b"font" || n == b"cursor" || n == b"view"
+}
+
+/// Composites a layer over the target with alpha a (0..255): each pixel `over` the old one.
+fn composite(dst: &mut Pixmap, src: &Pixmap, a: u32) {
+    let mut sh = Shade::solid(0);
+    sh.kind = 3;
+    sh.img = src.pixels.clone();
+    sh.iw = src.width as u64;
+    sh.ih = src.height as u64;
+    sh.alpha = a;
+    sh.smooth = false;
+    let mut p = vector::Path::new();
+    let id = vector::IDENTITY;
+    p.rect(&id, 4294967296, 4294967296, 4294967296 + dst.width as u64 * 256, 4294967296 + dst.height as u64 * 256);
+    let es = fill_edges(p.pts.as_slice());
+    let cl = Clip { x: 0, y: 0, w: dst.width, h: dst.height };
+    let none: Vec<u8> = Vec::new();
+    fill(dst, es.as_slice(), true, cl, none.as_slice(), &sh);
+}
+
+/// Draws element i (and its subtree) with the parent's context; `uses` the `use` targets being
+/// instantiated (a target already among them is a cycle and is not drawn).
+pub(crate) fn draw_el(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, i: usize, parent: &Ctx, uses: &mut Vec<usize>, fuel: u32) {
+    if fuel == 0 || !spend(out, 1) {
+        return;
+    }
+    let n = match node_at(doc, i) {
+        Some(n) => n,
+        None => return,
+    };
+    let name = n.name.clone();
+    let nm = name.as_slice();
+    if nm.len() == 0 || skipped(nm) {
+        return;
+    }
+    let own = node_decls(n, sheet);
+    let ps = cascade(parent.props.as_slice(), own.as_slice());
+    if trim_lower(prop(&ps, DISPLAY)).as_slice() == b"none" {
+        return;
+    }
+    let em = font_size(parent.lc.em, own.as_slice(), &parent.lc);
+    let mut lc = LenCtx { vw: parent.lc.vw, vh: parent.lc.vh, em: em };
+    let mut m = mmul(&parent.m, &node_transform(n, b"transform"));
+    let is_use = nm == b"use";
+    // use: a translation by (x, y), then the target
+    let mut target: usize = 0;
+    if is_use {
+        let t = match href(n) {
+            Some(h) => local_ref(doc, h.as_slice()),
+            None => None,
+        };
+        target = match t {
+            Some(t) => t,
+            None => return,
+        };
+        for &u in uses.as_slice() {
+            if u == target {
+                return;
+            }
+        }
+        let ux = match attr(n, b"x") { Some(v) => match length(v.as_slice(), &lc, 0) { Some(x) => x, None => zero() }, None => zero() };
+        let uy = match attr(n, b"y") { Some(v) => match length(v.as_slice(), &lc, 1) { Some(x) => x, None => zero() }, None => zero() };
+        m = mmul(&m, &translate(ux, uy));
+    }
+    // nested svg: a new viewport
+    if nm == b"svg" && i != 0 {
+        let x = match attr(n, b"x") { Some(v) => match length(v.as_slice(), &lc, 0) { Some(x) => x, None => zero() }, None => zero() };
+        let y = match attr(n, b"y") { Some(v) => match length(v.as_slice(), &lc, 1) { Some(x) => x, None => zero() }, None => zero() };
+        let w = match attr(n, b"width") { Some(v) => match length(v.as_slice(), &lc, 0) { Some(x) => x, None => lc.vw }, None => lc.vw };
+        let h = match attr(n, b"height") { Some(v) => match length(v.as_slice(), &lc, 1) { Some(x) => x, None => lc.vh }, None => lc.vh };
+        if !flt(zero(), w) || !flt(zero(), h) {
+            return;
+        }
+        let par = match attr(n, b"preserveAspectRatio") { Some(v) => v, None => Vec::new() };
+        match view_box(n) {
+            Some(vb) => {
+                m = mmul(&m, &fit(vb, x, y, w, h, par.as_slice()));
+                lc.vw = vb.2;
+                lc.vh = vb.3;
+            }
+            None => {
+                m = mmul(&m, &translate(x, y));
+                lc.vw = w;
+                lc.vh = h;
+            }
+        }
+    }
+    let ctx = Ctx { m, props: copy_props(&ps), lc };
+    // clip-path and opacity
+    let mut saved_clip: Option<Vec<u8>> = None;
+    let cpv = copy_props(&ps);
+    let cp = prop(&cpv, CLIP_PATH);
+    if cp.len() > 0 {
+        let (r, next) = url_ref(doc, cp);
+        if next > 0 {
+            match r {
+                Some(c) => {
+                    let is_cp = match node_at(doc, c) { Some(cn) => cn.name.as_slice() == b"clipPath", None => false };
+                    if is_cp {
+                        let bb = bbox(shape_path(n, &lc).as_slice());
+                        let mask = clip_mask(doc, sheet, out, c, &m, bb, &lc);
+                        saved_clip = Some(std::mem::replace(&mut out.clip, mask));
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let op = opacity_of(prop(&ps, OPACITY));
+    let layered = op < 255 && out.layers < 4;
+    let mut saved_pm: Option<Pixmap> = None;
+    if layered {
+        let w = out.pm.width;
+        let h = out.pm.height;
+        if spend(out, (w as u64 * h as u64) / 256 + 1) {
+            saved_pm = Some(std::mem::replace(&mut out.pm, Pixmap::new(w, h)));
+            if out.layers < 4 {
+                out.layers += 1;
+            }
+        }
+    }
+    // the content
+    if is_use {
+        let tn = match node_at(doc, target) { Some(t) => t.name.clone(), None => Vec::new() };
+        uses.push(target);
+        if tn.as_slice() == b"symbol" {
+            draw_symbol(doc, sheet, fonts, out, n, target, &ctx, uses, fuel - 1);
+        } else {
+            draw_el(doc, sheet, fonts, out, target, &ctx, uses, fuel - 1);
+        }
+        uses.pop();
+    } else if nm == b"text" {
+        draw_text(doc, sheet, fonts, out, i, &ps, &m, &lc);
+    } else if is_shape(nm) {
+        let p = shape_path(n, &lc);
+        paint_path(doc, sheet, out, p.as_slice(), &ps, &m, &lc);
+    } else {
+        // a container (svg, g, a, switch, unknown elements): the children
+        let d = n.depth;
+        let e = end_of(doc, i);
+        for j in inc(i)..e {
+            if out.budget == 0 {
+                break;
+            }
+            if depth_of(doc, j) == inc(d) {
+                draw_el(doc, sheet, fonts, out, j, &ctx, uses, fuel - 1);
+            }
+        }
+    }
+    match saved_pm {
+        Some(old) => {
+            let layer = std::mem::replace(&mut out.pm, old);
+            composite(&mut out.pm, &layer, op);
+            if out.layers > 0 {
+                out.layers -= 1;
+            }
+        }
+        None => {}
+    }
+    match saved_clip {
+        Some(old) => out.clip = old,
+        None => {}
+    }
+}
+
+/// A symbol instantiated by a use element (SVG 1.1, 5.6): a viewport of the use's width and
+/// height (100% if missing) with the symbol's viewBox and preserveAspectRatio.
+fn draw_symbol(doc: &Doc, sheet: &[Rule], fonts: &[Face], out: &mut Out, u: &Node, s: usize, ctx: &Ctx, uses: &mut Vec<usize>, fuel: u32) {
+    if fuel == 0 || !spend(out, 1) {
+        return;
+    }
+    let sn = match node_at(doc, s) {
+        Some(n) => n,
+        None => return,
+    };
+    let lc = ctx.lc;
+    let w = match attr(u, b"width") { Some(v) => match length(v.as_slice(), &lc, 0) { Some(x) => x, None => lc.vw }, None => lc.vw };
+    let h = match attr(u, b"height") { Some(v) => match length(v.as_slice(), &lc, 1) { Some(x) => x, None => lc.vh }, None => lc.vh };
+    if !flt(zero(), w) || !flt(zero(), h) {
+        return;
+    }
+    let own = node_decls(sn, sheet);
+    let ps = cascade(ctx.props.as_slice(), own.as_slice());
+    let par = match attr(sn, b"preserveAspectRatio") { Some(v) => v, None => Vec::new() };
+    let mut m = ctx.m;
+    let mut lc2 = lc;
+    match view_box(sn) {
+        Some(vb) => {
+            m = mmul(&m, &fit(vb, zero(), zero(), w, h, par.as_slice()));
+            lc2.vw = vb.2;
+            lc2.vh = vb.3;
+        }
+        None => {
+            lc2.vw = w;
+            lc2.vh = h;
+        }
+    }
+    let c2 = Ctx { m, props: ps, lc: lc2 };
+    let d = sn.depth;
+    let e = end_of(doc, s);
+    for j in inc(s)..e {
+        if out.budget == 0 {
+            break;
+        }
+        if depth_of(doc, j) == inc(d) {
+            draw_el(doc, sheet, fonts, out, j, &c2, uses, fuel - 1);
+        }
+    }
+}
+
+/// The document's style sheet: the text of every `style` element, in order.
+pub(crate) fn sheet_of(doc: &Doc) -> Vec<Rule> {
+    let mut text = Vec::new();
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].name.as_slice() == b"style" {
+            let d = doc.nodes[i].depth;
+            let e = end_of(doc, i);
+            for j in inc(i)..e {
+                match node_at(doc, j) {
+                    Some(t) => {
+                        if t.depth == inc(d) && t.name.len() == 0 {
+                            for &b in t.text.as_slice() {
+                                text.push(b);
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            text.push(10);
+        }
+    }
+    parse_sheet(text.as_slice())
+}
+

@@ -3,14 +3,16 @@
 //! `svg_demo xml IN OUT`: parses the file IN with svg's XML parser and writes the tree to OUT in
 //! the text form of `model/xmlref.py`'s `dump` (one line a node). `model/check.py` compares it
 //! with the Python reference. `svg_demo path IN OUT`: the segments of the path data in IN, one
-//! line each (`model/pathref.py`'s `dump`).
+//! line each (`model/pathref.py`'s `dump`). `svg_demo render IN OUT [W H [FONT [BOLDFONT]]]`:
+//! draws IN at W × H (0 or missing: its intrinsic size) to OUT, a PPM over white if OUT ends in
+//! `.ppm`, else raw (`encode`); exit status 3 if IN is refused.
 //!
 //! What is drawn or parsed is proved by `svg`'s contracts; the file handling here is merely
 //! proved safe.
 
 use std::io;
 use std::os::linux;
-use svg::{parse_path, parse_xml, Node, Seg};
+use svg::{parse, parse_path, parse_xml, render, size, Image, Node, Seg};
 
 const OUTPUT: u32 = 2;
 const AT_FDCWD: u32 = 0xffff_ff9c;
@@ -171,6 +173,72 @@ fn dump_path(segs: &[Seg]) -> Vec<u8> {
     out
 }
 
+#[total]
+fn le32(out: &mut Vec<u8>, v: u64) {
+    out.push((v % 256) as u8);
+    out.push((v / 256 % 256) as u8);
+    out.push((v / 65536 % 256) as u8);
+    out.push((v / 16777216 % 256) as u8);
+}
+
+/// The image as a binary PPM over white, or raw: two little-endian u32 (width, height), then
+/// each pixel as a little-endian u32 0xAARRGGBB (not premultiplied).
+#[total]
+fn encode(img: &Image, ppm: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if ppm {
+        out.extend_from_slice(b"P6\n");
+        decimal(&mut out, img.width as u64);
+        out.push(b' ');
+        decimal(&mut out, img.height as u64);
+        out.extend_from_slice(b"\n255\n");
+        for &p in img.pixels.as_slice() {
+            let v = p as u64;
+            let a = v / 16777216 % 256;
+            for k in 0..3u64 {
+                let sh = if k == 0 { 65536 } else if k == 1 { 256 } else { 1 };
+                let c = v / sh % 256;
+                let o = (c * a + 255 * (255 - a) + 127) / 255;
+                out.push(if o < 255 { o as u8 } else { 255 });
+            }
+        }
+    } else {
+        le32(&mut out, img.width as u64);
+        le32(&mut out, img.height as u64);
+        for &p in img.pixels.as_slice() {
+            le32(&mut out, p as u64);
+        }
+    }
+    out
+}
+
+/// A decimal number argument (0 if not one).
+#[total]
+fn dec_arg(a: &[u8]) -> usize {
+    let mut v: usize = 0;
+    for &b in a {
+        if b >= b'0' && b <= b'9' && v < 100000 {
+            v = v * 10 + (b - b'0') as usize;
+        }
+    }
+    v
+}
+
+fn load_font(name: &Option<&[u8]>) -> Option<font::Face>
+    always io { ⊤ }
+{
+    match name {
+        Some(fname) => match c_path(fname) {
+            Some(fp) => match read_file(&fp) {
+                Some(b) => font::parse(b),
+                None => None,
+            },
+            None => None,
+        },
+        None => None,
+    }
+}
+
 fn main() -> u8
     always io { ⊤ }
 {
@@ -198,6 +266,37 @@ fn main() -> u8
         dump_xml(&parse_xml(&text))
     } else if mode == b"path" {
         dump_path(&parse_path(&text))
+    } else if mode == b"render" {
+        let wa = arguments.next_bytes();
+        let ha = arguments.next_bytes();
+        let f1 = load_font(&arguments.next_bytes());
+        let f2 = load_font(&arguments.next_bytes());
+        let mut fonts = Vec::new();
+        match f1 {
+            Some(f) => fonts.push(f),
+            None => {}
+        }
+        match f2 {
+            Some(f) => fonts.push(f),
+            None => {}
+        }
+        match parse(&text) {
+            Ok(doc) => {
+                let (iw, ih) = size(&doc);
+                let w = match wa { Some(a) => dec_arg(&a), None => 0 };
+                let h = match ha { Some(a) => dec_arg(&a), None => 0 };
+                let img = render(&doc, if w == 0 { iw } else { w }, if h == 0 { ih } else { h }, fonts.as_slice());
+                encode(&img, oname.ends_with(b".ppm"))
+            }
+            Err(e) => {
+                if e == 1 {
+                    say(b"svg_demo: not well-formed XML\n");
+                } else {
+                    say(b"svg_demo: the root is not svg\n");
+                }
+                return 3;
+            }
+        }
     } else {
         say(b"svg_demo: unknown mode\n");
         return 2;
