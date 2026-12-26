@@ -93,6 +93,51 @@ def scene(r):
     return '\n'.join(out) + '\n'
 
 
+def canvas_scene(r):
+    w, h = r.randint(8, 40), r.randint(8, 32)
+    out = ['C %d %d' % (w, h)]
+    P = lambda lo, hi: r.randint(int(lo * 256), int(hi * 256))
+    A = lambda: r.randint(-7 * 65536, 7 * 65536)
+    S = lambda: r.randint(-3 * 65536, 3 * 65536)
+    for _ in range(r.randint(3, 25)):
+        k = r.random()
+        if k < 0.05: out.append('s')
+        elif k < 0.1: out.append('r')
+        elif k < 0.14: out.append('t %d %d' % (P(-10, 10), P(-10, 10)))
+        elif k < 0.17: out.append('z %d %d' % (S(), S()))
+        elif k < 0.2: out.append('R %d' % A())
+        elif k < 0.22: out.append('T %d %d %d %d %d %d' % (S(), S(), S(), S(), P(-10, 10), P(-10, 10)))
+        elif k < 0.23: out.append('X %d %d %d %d %d %d' % (S(), S(), S(), S(), P(-10, 10), P(-10, 10)))
+        elif k < 0.24: out.append('I')
+        elif k < 0.3: out.append('f %d' % r.getrandbits(32))
+        elif k < 0.33: out.append('L %d %d %d %d' % (P(-5, w + 5), P(-5, h + 5), P(-5, w + 5), P(-5, h + 5)))
+        elif k < 0.35: out.append('G %d %d %d %d' % (P(0, w), P(0, h), P(0, 10), P(0, 20)))
+        elif k < 0.4: out.append('o %d %d' % (r.randint(0, 65536), r.getrandbits(32)))
+        elif k < 0.42: out.append('P %d %d %d %d %d' % (r.randint(0, 6), r.randint(0, 6), r.getrandbits(31), r.randint(0, 1), r.randint(0, 1)))
+        elif k < 0.45: out.append('A %d' % r.choice([255, r.randint(0, 255)]))
+        elif k < 0.48: out.append('O %d' % r.randint(0, 6))
+        elif k < 0.5: out.append('Q %d' % r.randint(0, 1))
+        elif k < 0.53: out.append('b')
+        elif k < 0.58: out.append('m %d %d' % (P(-5, w + 5), P(-5, h + 5)))
+        elif k < 0.65: out.append('l %d %d' % (P(-5, w + 5), P(-5, h + 5)))
+        elif k < 0.67: out.append('q %d %d %d %d' % (P(-5, w + 5), P(-5, h + 5), P(-5, w + 5), P(-5, h + 5)))
+        elif k < 0.69: out.append('c %d %d %d %d %d %d' % (P(-5, w + 5), P(-5, h + 5), P(-5, w + 5), P(-5, h + 5), P(-5, w + 5), P(-5, h + 5)))
+        elif k < 0.71: out.append('a %d %d %d %d %d %d' % (P(0, w), P(0, h), P(0, 15), A(), A(), r.randint(0, 1)))
+        elif k < 0.72: out.append('e %d %d %d %d %d %d %d %d' % (P(0, w), P(0, h), P(0, 15), P(0, 15), A(), A(), A(), r.randint(0, 1)))
+        elif k < 0.75: out.append('x %d %d %d %d' % (P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
+        elif k < 0.76: out.append('u %d %d %d %d %d' % (P(-5, w), P(-5, h), P(-10, 30), P(-10, 30), P(0, 8)))
+        elif k < 0.78: out.append('h')
+        elif k < 0.86: out.append('F %d' % r.randint(0, 1))
+        elif k < 0.88: out.append('K %d' % r.randint(0, 1))
+        elif k < 0.92: out.append('B %d %d %d %d' % (P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
+        elif k < 0.94: out.append('E %d %d %d %d' % (P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
+        elif k < 0.97: out.append('D %d %d %d %d %d %d %d' % (r.randint(0, 6), r.randint(0, 6), r.getrandbits(31), P(-5, w), P(-5, h), P(-10, 30), P(-10, 30)))
+        elif k < 0.985: out.append('U %d %d %d %d %d' % (r.randint(0, 6), r.randint(0, 6), r.getrandbits(31), r.randint(-5, w), r.randint(-5, h)))
+        else: out.append('g %d %d %d %d %d %d' % (r.randint(-5, w), r.randint(-5, h), r.randint(0, 10), r.randint(0, 10), r.randint(-5, w), r.randint(-5, h)))
+    out.append('F 1')
+    return '\n'.join(out) + '\n'
+
+
 def main():
     demo, count = sys.argv[1], int(sys.argv[2])
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -101,17 +146,18 @@ def main():
     pixels = 0
     tmp = tempfile.mkdtemp()
     for n in range(count):
-        text = scene(r)
+        mode = 'canvas' if n % 2 else 'run'
+        text = canvas_scene(r) if mode == 'canvas' else scene(r)
         ci, co = os.path.join(tmp, 'c.txt'), os.path.join(tmp, 'o.raw')
         open(ci, 'w').write(text)
-        subprocess.run([demo, 'run', ci, co], check=True)
+        subprocess.run([demo, mode, ci, co], check=True)
         w, h, px = cmds.read_raw(co)
-        pm = cmds.run(text)
+        pm = cmds.run_canvas(text).pm if mode == 'canvas' else cmds.run(text)
         pixels += w * h
         if (w, h) != (pm.w, pm.h) or px != pm.px:
             bad += 1
             diff = [i for i in range(min(len(px), len(pm.px))) if px[i] != pm.px[i]]
-            print('scene %d: %d pixels differ, first %s' % (n, len(diff), diff[:5]))
+            print('scene %d (%s): %d pixels differ, first %s' % (n, mode, len(diff), diff[:5]))
             open(os.path.join(tmp, 'bad%d.txt' % n), 'w').write(text)
     print('%d scenes, %d pixels, %d mismatching scenes' % (count, pixels, bad))
     return 1 if bad else 0

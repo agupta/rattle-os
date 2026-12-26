@@ -11,7 +11,7 @@
 
 use std::io;
 use std::os::linux;
-use vector::{Clip, Mat, Path, Pixmap, Shade, Stop};
+use vector::{Canvas, Clip, Mat, Path, Pixmap, Shade, Stop, Style};
 
 const OUTPUT: u32 = 2;
 const AT_FDCWD: u32 = 0xffff_ff9c;
@@ -118,6 +118,196 @@ fn words(line: &[u8]) -> Vec<u64> {
     }
     if inside {
         out.push(v);
+    }
+    out
+}
+
+/// Like `words`, numbers may have a leading `-`; each is stored as v + 2^62 (cut).
+#[total]
+fn swords(line: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut v: u64 = 0;
+    let mut neg = false;
+    let mut inside = false;
+    let mut first = true;
+    for &b in line {
+        if first {
+            out.push(b as u64);
+            first = false;
+        } else if b >= b'0' && b <= b'9' {
+            let d = (b - b'0') as u64;
+            v = if v < 100_000_000_000_000_000 { v * 10 + d } else { v };
+            inside = true;
+        } else if b == b'-' && !inside {
+            neg = true;
+        } else {
+            if inside {
+                out.push(if neg { BIAS - mn(v, BIAS) } else { BIAS + mn(v, BIAS - 1) });
+            }
+            v = 0;
+            inside = false;
+            neg = false;
+        }
+    }
+    if inside {
+        out.push(if neg { BIAS - mn(v, BIAS) } else { BIAS + mn(v, BIAS - 1) });
+    }
+    out
+}
+
+const BIAS: u64 = 1 << 62;
+
+#[total]
+fn mn(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// Argument i of a `swords` line as i64.
+#[total]
+fn sarg(w: &[u64], i: usize) -> i64 {
+    let v = if i < w.len() { mn(w[i], 2 * BIAS - 1) } else { BIAS };
+    (v as i128 - BIAS as i128) as i64
+}
+
+/// Argument i of a `swords` line, negative values as 0.
+#[total]
+fn uarg(w: &[u64], i: usize) -> u64 {
+    let v = sarg(w, i);
+    if v < 0 { 0 } else { v as u64 }
+}
+
+/// Runs canvas commands (`model/cmds.py` documents them); the final canvas.
+fn run_canvas(text: &[u8]) -> Canvas {
+    let mut cv = Canvas::new(1, 1);
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < text.len() {
+        if text[i] == b'\n' {
+            let w = swords(text.split_at(i).0.split_at(start).1);
+            start = i + 1;
+            canvas_op(&mut cv, &w);
+        }
+        i += 1;
+    }
+    cv
+}
+
+/// The image for `P`, `D`: iw × ih noise pixels.
+fn noise_image(iw: u64, ih: u64, seed: u64) -> Pixmap {
+    let w = mn(iw, 64);
+    let h = mn(ih, 64);
+    let mut pm = Pixmap::new(w as usize, h as usize);
+    let px = noise(w * h, seed);
+    let mut k: usize = 0;
+    while k < pm.pixels.len() && k < px.len() {
+        pm.pixels[k] = px[k];
+        k += 1;
+    }
+    pm
+}
+
+fn canvas_op(cv: &mut Canvas, w: &[u64]) {
+    let op = if w.len() > 0 { w[0] } else { 0 };
+    if op == b'C' as u64 {
+        *cv = Canvas::new(uarg(w, 1) as usize, uarg(w, 2) as usize);
+    } else if op == b's' as u64 {
+        cv.save();
+    } else if op == b'r' as u64 {
+        cv.restore();
+    } else if op == b't' as u64 {
+        cv.translate(sarg(w, 1), sarg(w, 2));
+    } else if op == b'z' as u64 {
+        cv.scale(sarg(w, 1), sarg(w, 2));
+    } else if op == b'R' as u64 {
+        cv.rotate(sarg(w, 1));
+    } else if op == b'T' as u64 {
+        cv.transform(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4), sarg(w, 5), sarg(w, 6));
+    } else if op == b'X' as u64 {
+        cv.set_transform(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4), sarg(w, 5), sarg(w, 6));
+    } else if op == b'I' as u64 {
+        cv.reset_transform();
+    } else if op == b'f' as u64 {
+        cv.set_fill_color((uarg(w, 1) % 4294967296) as u32);
+    } else if op == b'k' as u64 {
+        cv.set_stroke_color((uarg(w, 1) % 4294967296) as u32);
+    } else if op == b'L' as u64 {
+        cv.set_fill(Style::linear(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4)));
+    } else if op == b'G' as u64 {
+        cv.set_fill(Style::radial(sarg(w, 1), sarg(w, 2), uarg(w, 3), uarg(w, 4)));
+    } else if op == b'o' as u64 {
+        cv.st.fill.add_stop(uarg(w, 1), (uarg(w, 2) % 4294967296) as u32);
+    } else if op == b'P' as u64 {
+        let img = noise_image(uarg(w, 1), uarg(w, 2), uarg(w, 3));
+        cv.set_fill(Style::pattern(&img, uarg(w, 4) != 0, uarg(w, 5) != 0));
+    } else if op == b'A' as u64 {
+        cv.set_alpha((uarg(w, 1) % 4294967296) as u32);
+    } else if op == b'O' as u64 {
+        cv.set_op((uarg(w, 1) % 4294967296) as u32);
+    } else if op == b'Q' as u64 {
+        cv.set_smoothing(uarg(w, 1) != 0);
+    } else if op == b'b' as u64 {
+        cv.begin_path();
+    } else if op == b'm' as u64 {
+        cv.move_to(sarg(w, 1), sarg(w, 2));
+    } else if op == b'l' as u64 {
+        cv.line_to(sarg(w, 1), sarg(w, 2));
+    } else if op == b'q' as u64 {
+        cv.quadratic_curve_to(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4));
+    } else if op == b'c' as u64 {
+        cv.bezier_curve_to(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4), sarg(w, 5), sarg(w, 6));
+    } else if op == b'a' as u64 {
+        cv.arc(sarg(w, 1), sarg(w, 2), uarg(w, 3), sarg(w, 4), sarg(w, 5), uarg(w, 6) != 0);
+    } else if op == b'e' as u64 {
+        cv.ellipse(sarg(w, 1), sarg(w, 2), uarg(w, 3), uarg(w, 4), sarg(w, 5), sarg(w, 6), sarg(w, 7), uarg(w, 8) != 0);
+    } else if op == b'x' as u64 {
+        cv.rect(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4));
+    } else if op == b'u' as u64 {
+        cv.round_rect(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4), uarg(w, 5));
+    } else if op == b'h' as u64 {
+        cv.close_path();
+    } else if op == b'F' as u64 {
+        cv.fill(uarg(w, 1) != 0);
+    } else if op == b'K' as u64 {
+        cv.clip(uarg(w, 1) != 0);
+    } else if op == b'B' as u64 {
+        cv.fill_rect(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4));
+    } else if op == b'E' as u64 {
+        cv.clear_rect(sarg(w, 1), sarg(w, 2), sarg(w, 3), sarg(w, 4));
+    } else if op == b'D' as u64 {
+        let img = noise_image(uarg(w, 1), uarg(w, 2), uarg(w, 3));
+        cv.draw_image(&img, sarg(w, 4), sarg(w, 5), sarg(w, 6), sarg(w, 7));
+    } else if op == b'U' as u64 {
+        let img = noise_image(uarg(w, 1), uarg(w, 2), uarg(w, 3));
+        let data = image_bytes(&img);
+        cv.put_image_data(&data, sarg(w, 4), sarg(w, 5), img.width, img.height);
+    } else if op == b'g' as u64 {
+        // getImageData then putImageData back elsewhere
+        let ww = mn(uarg(w, 3), 64) as usize;
+        let hh = mn(uarg(w, 4), 64) as usize;
+        let data = cv.get_image_data(sarg(w, 1), sarg(w, 2), ww, hh);
+        cv.put_image_data(&data, sarg(w, 5), sarg(w, 6), ww, hh);
+    }
+}
+
+#[total]
+fn un(c: u64, a: u64) -> u8
+    requires { c ≤ 255 }
+{
+    if a == 0 { 0 } else { mn((c * 255 + a / 2) / a, 255) as u8 }
+}
+
+/// An image's pixels as straight RGBA bytes.
+fn image_bytes(img: &Pixmap) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &p in img.pixels.as_slice() {
+        let v = p as u64;
+        let a = v / 16777216 % 256;
+        out.push(un(v / 65536 % 256, a));
+        out.push(un(v / 256 % 256, a));
+        out.push(un(v % 256, a));
+        out.push(a as u8);
     }
     out
 }
@@ -237,7 +427,7 @@ fn main() -> u8
             return 2;
         }
     };
-    if mode != b"run" {
+    if mode != b"run" && mode != b"canvas" {
         say(b"vector_demo: run CMDS OUT\n");
         return 2;
     }
@@ -252,7 +442,7 @@ fn main() -> u8
             return 1;
         }
     };
-    let pm = run(&text);
+    let pm = if mode == b"canvas" { run_canvas(&text).pm } else { run(&text) };
     let mut out = Vec::new();
     le32(&mut out, pm.width as u64);
     le32(&mut out, pm.height as u64);
