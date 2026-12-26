@@ -1,0 +1,471 @@
+//! Reading prefix codes (RFC 7932 section 3): simple codes (3.4) and complex codes with their code
+//! length code (3.5). Each function is the definition of the same name in `specs/Prefix.antt`,
+//! proved equal to it.
+
+use crate::bits::rd;
+use crate::huffman::Huffman;
+use crate::stream::pow2;
+use crate::{Cl, Sl};
+
+ghost { from native.List use get_or, replicate, set };
+
+/// 3.5: the order of the code length code lengths.
+const CL_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// a - c, 0 if c > a (ℕ's subtraction).
+pub(crate) fn monus(a: usize, c: usize) -> usize
+    ensures { result ≡ a - c }
+{
+    if a >= c { a - c } else { 0 }
+}
+
+/// Element i of l, 0 past its end.
+pub(crate) fn at(l: &[usize], i: usize) -> usize
+    ensures { result ≡ get_or l.now i 0 }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// Sets element i of v to x, if v has one (`set`).
+pub(crate) fn put(v: &mut Vec<u8>, i: usize, x: u8)
+    ensures value { v.new ≡ set v.old i x }
+    ensures size { length v.new ≡ length v.old }
+{
+    if i < v.len() {
+        v[i] = x;
+    }
+}
+
+/// ALPHABET_BITS (`specs.abits`).
+fn abits(n: usize) -> usize
+    ensures value { result ≡ specs.abits n }
+    ensures small { result ≤ 10 }
+{
+    if n <= 2 { 1 } else if n <= 4 { 2 } else if n <= 8 { 3 } else if n <= 16 { 4 } else if n <= 32 { 5 }
+    else if n <= 64 { 6 } else if n <= 128 { 7 } else if n <= 256 { 8 } else if n <= 512 { 9 } else { 10 }
+}
+
+/// Whether v is none of the numbers in l (`specs.fresh`).
+fn fresh(v: usize, l: &[usize]) -> bool
+    ensures { result ≡ specs.fresh v l.now }
+{
+    let mut ok = true;
+    for &x in l {
+        if x == v {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// One symbol of a simple code (`specs.sym_step`).
+fn sym_step(b: &[u8], w: usize, a: usize, k: usize, s: (Vec<usize>, usize)) -> Option<(bool, (Vec<usize>, usize))>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.1 ≤ 8 * length b.now }
+    requires few { w ≤ 10 }
+    ensures value { result ≡ specs.sym_step b.now w a k s }
+    ensures within { (r : _) → result ≡ Some r → r.1.1 ≤ 8 * length b.now }
+{
+    let (l, pos) = s;
+    if k <= l.len() {
+        return Some((true, (l, pos)));
+    }
+    let (v, q) = match rd(b, pos, w) {
+        None => return None,
+        Some(x) => x,
+    };
+    if v < a && fresh(v, &l) {
+        let mut m = l;
+        m.push(v);
+        return Some((false, (m, q)));
+    }
+    None
+}
+
+/// The k symbols of a simple code (`specs.syms`).
+fn syms(b: &[u8], p: usize, w: usize, a: usize, k: usize) -> Option<(Vec<usize>, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires few { w ≤ 10 }
+    requires count { k ≤ 4 }
+    ensures value { result ≡ specs.syms b.now p w a k }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let mut f: usize = k + 1;
+    let mut cur: (Vec<usize>, usize) = (Vec::new(), p);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match sym_step(b, w, a, k, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The length of the i-th symbol of a simple code of n symbols (`specs.simple_lens`).
+fn slen(n: usize, ts: usize, i: usize) -> u8
+    ensures { result ≡ get_or (specs.simple_lens n ts) i 0 }
+{
+    if n == 2 {
+        if i == 0 || i == 1 { 1 } else { 0 }
+    } else if n == 3 {
+        if i == 0 { 1 } else if i == 1 || i == 2 { 2 } else { 0 }
+    } else if ts == 0 {
+        if i == 0 || i == 1 || i == 2 || i == 3 { 2 } else { 0 }
+    } else {
+        if i == 0 { 1 } else if i == 1 { 2 } else if i == 2 || i == 3 { 3 } else { 0 }
+    }
+}
+
+/// The code lengths of a simple code (`specs.fill` from zero lengths).
+fn fill(a: usize, l: &[usize], n: usize, ts: usize) -> Vec<u8>
+    ensures value { result ≡ specs.fill (replicate a 0) l.now (specs.simple_lens n ts) n }
+    ensures size { length result ≡ a }
+{
+    let mut lens: Vec<u8> = Vec::new();
+    lens.extend_with_copies(0, a);
+    let mut i: usize = 0;
+    while i < n {
+        put(&mut lens, at(l, i), slen(n, ts, i));
+        i += 1;
+    }
+    lens
+}
+
+/// A simple code from its symbols (`specs.simple_code`).
+fn simple_code(b: &[u8], a: usize, n: usize, l: &[usize], p: usize) -> Option<(Huffman, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    ensures value { result ≡ specs.simple_code b.now a n l.now p }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    if n == 1 {
+        return Some((Huffman::single(at(l, 0)), p));
+    }
+    if n == 4 {
+        let (t, q) = match rd(b, p, 1) {
+            None => return None,
+            Some(x) => x,
+        };
+        let lens = fill(a, l, 4, t);
+        return Some((Huffman::new(&lens), q));
+    }
+    let lens = fill(a, l, n, 0);
+    Some((Huffman::new(&lens), p))
+}
+
+/// A simple prefix code (`specs.simple`).
+fn simple(b: &[u8], p: usize, a: usize) -> Option<(Huffman, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    ensures value { result ≡ specs.simple b.now p a }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let (ns, q) = match rd(b, p, 2) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (l, q2) = match syms(b, q, abits(a), a, ns + 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    simple_code(b, a, ns + 1, &l, q2)
+}
+
+/// A code length code length (`specs.cl_len`).
+fn cl_len(b: &[u8], p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.cl_len b.now p }
+    ensures within { (v q : ℕ) → result ≡ Some (v, q) → (v ≤ 5) × (q ≤ 8 * length b.now) }
+{
+    let (x, q) = match rd(b, p, 2) {
+        None => return None,
+        Some(v) => v,
+    };
+    if x == 0 {
+        return Some((0, q));
+    }
+    if x == 1 {
+        return Some((4, q));
+    }
+    if x == 2 {
+        return Some((3, q));
+    }
+    let (y, q2) = match rd(b, q, 1) {
+        None => return None,
+        Some(v) => v,
+    };
+    if y == 0 {
+        return Some((2, q2));
+    }
+    let (z, q3) = match rd(b, q2, 1) {
+        None => return None,
+        Some(v) => v,
+    };
+    if z == 0 {
+        return Some((1, q3));
+    }
+    Some((5, q3))
+}
+
+/// One code length code length (`specs.cl_step`).
+fn cl_step(b: &[u8], s: Cl) -> Option<(bool, Cl)>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.pos ≤ 8 * length b.now }
+    requires counted { s.num ≤ s.i }
+    ensures value { result ≡ specs.cl_step b.now s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.pos ≤ 8 * length b.now) × (r.1.num ≤ r.1.i) × (length r.1.cl ≡ length s.cl) }
+{
+    if s.i >= 18 || s.space == 0 {
+        return Some((true, s));
+    }
+    let (v, q) = match cl_len(b, s.pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    let Cl { i, mut cl, space, num, sym, pos } = s;
+    if v == 0 {
+        return Some((false, Cl { i: i + 1, cl, space, num, sym, pos: q }));
+    }
+    let c = pow2(5 - v);
+    if c <= space {
+        let o = CL_ORDER[i] as usize;
+        put(&mut cl, o, v as u8);
+        return Some((false, Cl { i: i + 1, cl, space: space - c, num: num + 1, sym: o, pos: q }));
+    }
+    None
+}
+
+/// The code length code lengths (`run (specs.cl_step b) 19`).
+fn cl_lens(b: &[u8], s: Cl) -> Option<Cl>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.pos ≤ 8 * length b.now }
+    requires counted { s.num ≤ s.i }
+    ensures value { result ≡ specs.run (specs.cl_step b.now) 19 s }
+    ensures within { (r : _) → result ≡ Some r → (r.pos ≤ 8 * length b.now) × (length r.cl ≡ length s.cl) }
+{
+    let mut f: usize = 19;
+    let mut cur = s;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match cl_step(b, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The code length code (`specs.cl_code`).
+fn cl_code(s: &Cl) -> Option<Huffman>
+    requires { length s.now.cl ≤ 1024 }
+    ensures { result ≡ specs.cl_code s.now }
+{
+    if s.num == 1 {
+        return Some(Huffman::single(s.sym));
+    }
+    if s.space == 0 {
+        return Some(Huffman::new(&s.cl));
+    }
+    None
+}
+
+/// The space a code length l takes (`specs.cost`).
+fn cost(l: usize) -> usize
+    requires { l ≤ 15 }
+    ensures value { result ≡ specs.cost l }
+    ensures small { result ≤ 32768 }
+{
+    if l == 0 {
+        return 0;
+    }
+    pow2(15 - l)
+}
+
+/// A repeat symbol c (16 or 17) whose extra bits start at q (`specs.repeat`).
+fn repeat(b: &[u8], a: usize, s: Sl, c: usize, q: usize) -> Option<Sl>
+    requires short { length b.now < 4294967296 }
+    requires inside { q ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    requires run { s.rep ≤ length s.lens }
+    requires full { length s.lens ≤ a }
+    requires low { s.prev ≤ 15 }
+    ensures value { result ≡ specs.repeat b.now a s c q }
+    ensures within { (t : _) → result ≡ Some t → (t.pos ≤ 8 * length b.now) × (t.rep ≤ length t.lens) × (length t.lens ≤ a) × (t.prev ≤ 15) }
+{
+    let e = if c == 16 { 2 } else { 3 };
+    let (x, q2) = match rd(b, q, e) {
+        None => return None,
+        Some(v) => v,
+    };
+    let rl: u8 = if c == 16 { s.prev } else { 0 };
+    let old = if s.replen == rl { s.rep } else { 0 };
+    let new = (if old > 0 { monus(old, 2) * pow2(e) } else { 0 }) + x + 3;
+    let d = monus(new, old);
+    let k = cost(rl as usize);
+    if s.lens.len() + d <= a && d * k <= s.space {
+        let Sl { mut lens, space, prev, rep, replen, pos } = s;
+        lens.extend_with_copies(rl, d);
+        return Some(Sl { lens, space: space - d * k, prev, rep: new, replen: rl, pos: q2 });
+    }
+    None
+}
+
+fn more(s: Option<Sl>) -> Option<(bool, Sl)>
+    ensures { result ≡ specs.more s }
+{
+    match s {
+        None => None,
+        Some(t) => Some((false, t)),
+    }
+}
+
+/// One code length symbol (`specs.sl_step`).
+fn sl_step(b: &[u8], a: usize, cl: &Huffman, s: Sl) -> Option<(bool, Sl)>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.pos ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    requires run { s.rep ≤ length s.lens }
+    requires full { length s.lens ≤ a }
+    requires low { s.prev ≤ 15 }
+    ensures value { result ≡ specs.sl_step b.now a cl.now s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.pos ≤ 8 * length b.now) × (r.1.rep ≤ length r.1.lens) × (length r.1.lens ≤ a) × (r.1.prev ≤ 15) }
+{
+    if a <= s.lens.len() || s.space == 0 {
+        return Some((true, s));
+    }
+    let (c, q) = match cl.decode(b, s.pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    if c < 16 {
+        let k = cost(c);
+        if k <= s.space {
+            let Sl { mut lens, space, prev, rep, replen, pos } = s;
+            lens.push(c as u8);
+            let p2 = if c == 0 { prev } else { c as u8 };
+            return Some((false, Sl { lens, space: space - k, prev: p2, rep: 0, replen, pos: q }));
+        }
+        return None;
+    }
+    if c < 18 {
+        return more(repeat(b, a, s, c, q));
+    }
+    None
+}
+
+/// The code lengths (`run (specs.sl_step b a cl) (a + 1)`).
+fn sl_lens(b: &[u8], a: usize, cl: &Huffman, s: Sl) -> Option<Sl>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.pos ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    requires run { s.rep ≤ length s.lens }
+    requires full { length s.lens ≤ a }
+    requires low { s.prev ≤ 15 }
+    ensures value { result ≡ specs.run (specs.sl_step b.now a cl.now) (a + 1) s }
+    ensures within { (t : _) → result ≡ Some t → (t.pos ≤ 8 * length b.now) × (length t.lens ≤ a) }
+{
+    let mut f: usize = a + 1;
+    let mut cur = s;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match sl_step(b, a, cl, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The code from its lengths (`specs.lens_code`).
+fn lens_code(b: &[u8], a: usize, t: Option<Sl>) -> Option<(Huffman, usize)>
+    requires alphabet { a ≤ 1024 }
+    requires full { (u : _) → t ≡ Some u → (length u.lens ≤ a) × (u.pos ≤ 8 * length b.now) }
+    ensures value { result ≡ specs.lens_code a t }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let t = match t {
+        None => return None,
+        Some(x) => x,
+    };
+    if t.space == 0 {
+        let Sl { mut lens, space, prev, rep, replen, pos } = t;
+        let n = monus(a, lens.len());
+        lens.extend_with_copies(0, n);
+        return Some((Huffman::new(&lens), pos));
+    }
+    None
+}
+
+/// A complex code after its code length code lengths (`specs.after_cl`).
+fn after_cl(b: &[u8], a: usize, s: Option<Cl>) -> Option<(Huffman, usize)>
+    requires short { length b.now < 4294967296 }
+    requires alphabet { a ≤ 1024 }
+    requires inside { (u : _) → s ≡ Some u → (u.pos ≤ 8 * length b.now) × (length u.cl ≡ 18) }
+    ensures value { result ≡ specs.after_cl b.now a s }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let s = match s {
+        None => return None,
+        Some(x) => x,
+    };
+    let cl = match cl_code(&s) {
+        None => return None,
+        Some(x) => x,
+    };
+    let init = Sl { lens: Vec::new(), space: 32768, prev: 8, rep: 0, replen: 0, pos: s.pos };
+    lens_code(b, a, sl_lens(b, a, &cl, init))
+}
+
+/// A complex prefix code (`specs.complex`).
+fn complex(b: &[u8], p: usize, h: usize, a: usize) -> Option<(Huffman, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    ensures value { result ≡ specs.complex b.now p h a }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let mut cl: Vec<u8> = Vec::new();
+    cl.extend_with_copies(0, 18);
+    after_cl(b, a, cl_lens(b, Cl { i: h, cl, space: 32, num: 0, sym: 0, pos: p }))
+}
+
+/// A prefix code over an alphabet of a symbols (`specs.prefix`).
+pub fn prefix(b: &[u8], p: usize, a: usize) -> Option<(Huffman, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    ensures value { result ≡ specs.prefix b.now p a }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let (h, q) = match rd(b, p, 2) {
+        None => return None,
+        Some(x) => x,
+    };
+    if h == 1 {
+        return simple(b, q, a);
+    }
+    complex(b, q, h, a)
+}
