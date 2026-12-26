@@ -2191,3 +2191,22 @@ From `image` on the display:
 - **(cssbox) A `requires` bound on a helper (`quad`: `p ≤ 54`) surfaces as a caller goal
   `quad-then-c-eq110-requires`** when a new call passes a larger constant; widen the bound to what
   the casts inside need (`p + 3` fits `u8`).
+- **(wirecss) A function too big for the default tactic**: when one clause of a large `match`
+  stops being proved after adding a case (nav's `image_step_in` `restyled`), move the work of the
+  new branches into small helpers whose clauses say exactly what the caller needs (`slot_ended`,
+  `sheet_fetched`) and prove those by hand; the caller's clause then follows from theirs.
+- **(wirecss) `rw` that "breaks off" inside a record-valued spec**: prove a congruence lemma over
+  the arguments instead (`restyle-cong b b' u u' ts ts' is is' h h' …` by a chain of `ap`) and
+  apply it; it does not depend on how the terms print.
+- **(wirecss) A field of a struct read through a method in a clause**: `self.browser.columns()`
+  in code gives `way.columns.ensures.value : result ≡ self.now.columns`; add it to the `rw` list of
+  a hand proof whose goal mentions the method's result (`known.step-…` names it `way.columns`).
+- **(wirecss) Indexing `self.v[i]` after a `&mut self` call**: the bound proved before the call is
+  lost (`in_bounds` goal); read what you need into locals before calling the method.
+- **(wirecss) A packing bound that is exactly tight**: adding a bit to doc's paint made a cell
+  reach `2^128` only for code points ≥ 2^21; `push_packs` then needs `requires scalar {
+  specs.AllScalar cps.now }` (gfx's `decode` ensures it) and the loop invariant carries
+  `AllScalar now.c-iterator`; the callers that pass `decode(..)` are proved without change.
+- **(wirecss) Splitting one worktree's changes into per-item commits**: `git stash push
+  --keep-index` leaves exactly the staged item in the tree, so its mutation checks and tests see
+  no later item's edits; pop after the commit.

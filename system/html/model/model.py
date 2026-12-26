@@ -92,7 +92,8 @@ def slot_hex(f):
 def paint_text(p):
     """(Wave 25) A span's paint as doc commands."""
     return (cmd(b"f", slot_hex(p % (1 << 25))) + cmd(b"b", slot_hex((p >> 25) % (1 << 25)))
-            + cmd(b"u" if (p >> 50) & 1 else b"U") + cmd(b"s" if (p >> 51) & 1 else b"S"))
+            + cmd(b"u" if (p >> 50) & 1 else b"U") + cmd(b"s" if (p >> 51) & 1 else b"S")
+            + cmd(b"o" if (p >> 52) & 1 else b"O"))   # wave 47: overline
 
 
 def attr_text(a):
@@ -688,7 +689,8 @@ def paint_of(stack):
     ind = 0
     for _, st, *_ in reversed(stack):
         ind = min(ind + st["margin_left"] + st["padding_left"], 8000)
-    pv = slot(top["color"]) + (bg << 25) + ((top["lines"] & 1) << 50) + (((top["lines"] >> 2) & 1) << 51)
+    pv = slot(top["color"]) + (bg << 25) + ((top["lines"] & 1) << 50) + (((top["lines"] >> 2) & 1) << 51) \
+        + (((top["lines"] >> 1) & 1) << 52)   # wave 47: overline, bit 2 of lines
     al = top["align"] if top["align"] in (1, 2) else 0
     return pv, al + 4 * min(ind // 8, 999) + (bbg << 12)
 

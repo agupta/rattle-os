@@ -152,7 +152,7 @@ sh tests/qlock.sh timeout 290 python3 tests/fetch.py || r=1
 sh tests/qlock.sh timeout 290 python3 tests/fetch.py --lossy || r=1
 # the browser on the network (system/browse/web): a session over QMP against linked .doc pages served
 # by the script (DNS answered by it too), screendumps checked against its model, the requests logged
-sh tests/qlock.sh timeout 420 python3 tests/web.py || r=1
+sh tests/qlock.sh timeout 600 python3 tests/web.py || r=1   # wave 47: 600 (three more pages)
 # forms (wave 17): typing into a page's forms over QMP, GET and POST to the script's /echo, an https
 # page's form to http: refused; the server's requests checked byte for byte
 sh tests/qlock.sh timeout 600 python3 tests/forms.py || r=1

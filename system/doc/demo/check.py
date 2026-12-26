@@ -137,12 +137,12 @@ def inline(text, links):
     wave 25 a mark also holds the span's paint (fg, bg, underline, line-through) from bit 54, and
     `\\{CMD}` commands set it and the block's attributes (left in ATTRS)."""
     st = {"out": [], "cur": b"", "b": 0, "i": 0, "c": 0, "link": 0, "mode": 0, "tgt": b"", "seen": False,
-          "fg": 0, "bg": 0, "u": 0, "s": 0, "cmd": b""}
+          "fg": 0, "bg": 0, "u": 0, "s": 0, "o": 0, "cmd": b""}
     ATTRS.clear()
     ATTRS.update(align=0, indent=0, bfg=0, bbg=0)
 
     def mark():
-        paint = st["fg"] + (st["bg"] << 25) + (st["u"] << 50) + (st["s"] << 51)
+        paint = st["fg"] + (st["bg"] << 25) + (st["u"] << 50) + (st["s"] << 51) + (st["o"] << 52)   # wave 47: overline
         return st["b"] + 2 * st["i"] + 4 * st["c"] + 8 * (st["link"] % (1 << 51)) + (paint << 54)
 
     def apply(cmd):
@@ -158,6 +158,8 @@ def inline(text, links):
             st["u"] = 1 if c == 117 else 0
         elif c in (115, 83):
             st["s"] = 1 if c == 115 else 0
+        elif c in (111, 79):                      # wave 47: \{o} / \{O}
+            st["o"] = 1 if c == 111 else 0
         elif c in (108, 114, 99):
             ATTRS["align"] = {108: 0, 114: 1, 99: 2}[c]
         elif c == 105:
@@ -501,11 +503,12 @@ class Surface:
                       else ITALIC_FG if m // 2 % 2 else lfg)
             under = link > 0 or (p >> 50) % 2 == 1
             strike = (p >> 51) % 2 == 1
+            over = (p >> 52) % 2 == 1             # wave 47: the cell's pixel row 0
             c = ord(ch)
             for gy in range(16):
                 for gx in range(8):
                     on = (table.on(c, gx, gy) or (m % 2 == 1 and gx > 0 and table.on(c, gx - 1, gy))
-                          or (under and gy == 15) or (strike and gy == 8))
+                          or (under and gy == 15) or (strike and gy == 8) or (over and gy == 0))
                     self.set(x + 8 * i + gx, y + gy, fg if on else bg)
 
     def row(self, y, line, sel=None):

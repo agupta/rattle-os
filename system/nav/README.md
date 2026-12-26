@@ -268,8 +268,111 @@ texts (`sheets_end` `done`); tagging the wrong sheet index (`image_next` `sheet`
 Only tested: the whole flow in `tests/web.py` (styled3.html's sheet over http, an https page's
 http sheet refused and its https sheet used, each screen pixel-checked) and `sheets_of_a_page`
 (`src/tests.rt`). Not established: a TLS step's body is taken the same way but `SheetTaken` is
-stated for plain steps only (as `ShowsDone`); `@import` is not followed; sheets are not cached;
+stated for plain steps only (as `ShowsDone`); sheets are not cached;
 going back to a page shows it as it was left (restyled), without fetching its sheets again.
+(Wave 47: `@import` is now followed, below.)
+
+### Imported sheets (wave 47, wirecss item 1: `specs/Images.antt`, `src/images.rt`)
+
+When the page's linked sheets have ended (the last queued one got, failed, refused or over:
+`sheet_ended`), or at once when it has none to fetch (`sheets_begin`), the session lists the
+@import rules of the page's sheets (`imports_begin`): html's `page_sheet_imports(sheet_html,
+sheet_texts)` (the `style` elements' and the linked sheets' @imports in document order, one
+level, as html supports), the first `MAX_IMPORTS` = 16 as `import_urls`, each address resolved
+against the address of the sheet it is in (`specs.imp_url`: the page's for source 0, for source
+k + 1 the k-th sheet target resolved against the page's), each with an empty text
+(`import_texts`, aligned); `imports` queues the indices of those `import_ok` allows: allowed as
+a linked sheet (`img_allowed`: an `http:` one on an `https:` page is refused) and such that
+resolving the address against the page gives it back (it always does for an allowed absolute
+address; the check makes the fetch's target exactly the listed address). They go through the same
+slot after the linked sheets and before the images (`image_next`, cap `MAX_SHEET_BYTES`, the
+session's jar; `import_at` says which one is under way). When none is left (`sheets_end`), the
+page is converted with both lists (`html::page_i(sheet_html, page, sheet_texts, import_texts,
+columns)`, the browser's columns) and restyled, once. `slot_wanted` counts queued imports.
+
+Proved:
+- `imports_begin` `listed`: `import_urls ≡ imp_list images_for sheet_targets (sheet_imports
+  sheet_texts (tokenize sheet_html))` (the first 16, each `resolve (imp_base page targets src)
+  addr`); `aligned` (as many texts as addresses), `idle`, and every other field kept.
+- `image_next` `import` (new): a fetch it sets up for import j asks for `import_urls[j]` and its
+  address is exactly that (`get_elem? import_urls j ≡ Some l.asked`, `l.url ≡ l.asked`); `allowed`
+  (word for word) says that address is allowed for the page; `imports`: the list and the texts
+  unchanged.
+- `image_step` `import` (new, `SheetTaken` reused): when no linked sheet and no script is under
+  way, on a plain step of the fetch of import j that returns a 2xx response at an address allowed
+  for the page (not `https:`), the text of import j becomes the response's body; a plain step
+  that goes on, fails or is over leaves the texts unchanged; with no import under way (an image,
+  a request) they are unchanged.
+- `image_step` `imported` (new): if a step of an import fetch gives `Shown`, the browser is
+  `browse.restyle` of the old one with `restyled_i columns page sheet_texts import_texts html` =
+  the print of html's `to_document_i columns page sheet_texts import_texts (tokenize html)`,
+  the texts being those after the step. With `listed`, `import`, `SheetTaken` (sheets and
+  imports) and html's `to_document_i` (each page sheet takes the next imported texts, which come
+  right before it in the cascade): **the sheets used are the responses to the page's sheet
+  targets and to its sheets' @import addresses, resolved against their sheets, in CSS's cascade
+  order** (empty for those not got).
+- **Restated:** `image_step`/`image_step_in` `restyled` now says `restyled_i old.browser.columns
+  images_for new.sheet_texts new.import_texts sheet_html` (was `restyled images_for
+  new.sheet_texts sheet_html`, html's `to_document_x` at 126 columns): the imported texts and the
+  browser's columns (item 3) are inputs of the conversion. Likewise `sheets_end` `done`,
+  `rerender` `shown` (`restyled_i old.browser.columns target sheet_texts import_texts
+  serialization`, was `restyled target sheet_texts …`) and `scripts_begin` `shown`
+  (`restyled_i old.browser.columns target [] [] …`, was `restyled target [] …`). Additions to
+  other clauses: `take_sheet` `kept`, `take_image` `sheets`, `req_status` `texts`, `deliver` and
+  `rerender` `sheets` keep `import_texts`; `script_next`/`req_next` `sheet` also give `import_at ≡
+  None`, and `imports` (both lists kept).
+- New helpers, proved: `take_import` (`texts`, `beyond`), `slot_ended` (`done` by hand in
+  `proofs/Images.antt`, with `restyle-cong`), `sheet_fetched` (`restyled` by hand; `sheet`,
+  `import`), `imp_url ≡ specs.imp_url`, `is_some`.
+
+Only tested: `imports_of_a_page` (`src/tests.rt`: sources and resolution of the addresses, an
+`http:` import on an `https:` page not queued, the fetch's address, texts taken, a page whose only
+sheet is a `style` element's import) and `tests/web.py` (dump `imp`: a `style` element's import
+and a linked sheet's import of a relative address, fetched in order after the linked sheet,
+pixel-checked through html's model, which lists the imports the same way; the at-rules page's
+`@import` is now fetched, a 404, and the server's request log checks the order). Not established:
+as for linked sheets, a TLS step's body is taken the same way but the `import` clause is stated
+for plain steps only; imported sheets' own `@import`s are not followed (html reads one level);
+imports are listed once per page, so a script that changes the page's sheets after they were
+listed does not change the list.
+
+### The browser's columns (wave 47, wirecss item 3: `specs/Render.antt`, `src/render.rt`, `Session::resize`)
+
+HTML is converted for the browser's text column, so a sheet's `@media (max-width: …)` (and `vw`)
+see the window's width (html's `page_c`: 8 CSS pixels a cell): a response is shown with
+`shown_for_c(browser.columns(), url, r)` (`render_c`: `html::page_c(body, url, [], columns)`);
+the sheets' and the scripts' conversions use `browser.columns()` too (`restyled_i`, above). When
+`resize` changes the browser's columns and the page shown is HTML from a response (`page_html`,
+same address and depth, and the sheets were got for it), it converts that HTML again at the new
+columns with the sheet and import texts (`relay`) and shows it in place (`browse.restyle`), and
+returns true; desktop's browser windows log "converted again at N columns". (browse/web's window
+is the whole screen: 126 columns, so its pages are unchanged; html's `document-c-126` says
+`to_document_c 126 = to_document_x`.)
+
+Proved:
+- **Restated:** `ShowsDone` and `ShowsResponse` (`fetch_step`'s `done` and `shown`): the page is
+  `fresh_in b url (shown_for_c b.columns url r)` (was `shown_for url r`). `ShowsHtml`
+  (`fetch_step`'s `html`): `parse b'.page.bytes ≡ status_doc r.status (html_page_c b.columns
+  r.body url)` and its lines that laid out (was `html_page r.body url`); on a success its words
+  are `hwords (visible_c b.columns [] (tokenize r.body))` (was `visible`), by html's
+  `document-text-c`; the links clause is unchanged (html's `document-links-c`). Lemmas
+  `shown-html-c`, `status-links-c`, `done-html` (`lemmas/Html.antt`).
+- `render_c ≡ specs.render_c`, `shown_for_c ≡ specs.shown_for_c` (new).
+- `resize` (**restated**; it now returns whether it converted again): `browser`: `result ≡ false
+  → new.browser ≡ browse.resize old.browser columns rows` (was unconditional); `relaid` (new):
+  `result ≡ true →` for some control values `fs`, `new.browser ≡ browse.restyle (browse.resize
+  old.browser columns rows) (restyled_i (browse.resize old.browser columns rows).columns
+  old.browser.page.target old.sheet_texts old.import_texts old.page_html) fs`; `rest` (new):
+  nothing but the browser changes; `kept`, `shared` as before. `relay` has the same `shown`
+  statement for the browser as it is.
+
+Only tested: `tests/desktop.py`'s third boot (dumps desktop3-l and -m: /media.html at 125
+columns, then its window made narrower by its grip to 62 columns: the `max-width: 700px` rules
+apply, pixel-checked against html's model at those columns). Not established: `resize` says
+nothing about when it converts again (only what it shows if it does); the pages on the history
+are laid out again when they come back (browse) but not converted again; a TLS step's page is
+converted at the same columns (`ShowsResponse` covers it) but `ShowsHtml` is stated for plain
+steps only, as before.
 
 ### Scripts (wave 29, pagescript: `specs/Scripts.antt`, `src/scripts.rt`)
 
@@ -921,6 +1024,15 @@ clauses still held and only the property clauses could catch it.
 | `script_next`, `allowed` (wave 38) | a script's address fetched without `img_allowed` | fails: `returns-then-clause-allowed` |
 | `script_net`, `refused` (wave 38) | the mark cleared only past 1000 refusals | fails: `returns-clause-refused` |
 | `req_status`, `padlock` (wave 38) | a request redirected off the origin marks the page secure | fails: `returns-then-not-fine-clause-padlock` |
+| `take_import`, `texts` (wave 47) | the body stored as an empty text | fails: `images-impl-Session-take_import` |
+| `imp_url` (wave 47) | a linked sheet's @import resolved against the page, not the sheet | fails: `images-imp_url` |
+| `image_next`, `import` (wave 47) | the fetch tagged with import j + 1 | fails: `images-impl-Session-image_next` |
+| `sheets_end`, `done` (wave 47) | the sheet texts passed as the imported texts | fails: `images-impl-Session-sheets_end` |
+| `render_c` (wave 47) | HTML converted at 126 columns whatever the browser's | fails: `render-render_c` |
+| `fetch_step` `done`/`shown` (wave 47) | `step_load` shows the response at 126 columns | fails: `session-impl-Session-step_load` |
+| `relay`, `shown` (wave 47) | the import texts passed as the sheet texts | fails: `scripts-impl-Session-relay` |
+| `resize`, `relaid` (wave 47) | true returned whether or not `relay` converted | fails: `session-impl-Session-resize` |
+| `resize`, `browser` (wave 47) | `relay` called before the browser is resized | fails: `session-impl-Session-resize` |
 
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.
@@ -1107,3 +1219,17 @@ bug would be caught.
   `//host/path` keeps its dot segments; schemes are compared in lower case only (`HTTP://` is an
   unknown address); a target with spaces cannot be a link (doc's link lines end the target at a
   space). Redirects to a relative `Location` are refused by `fetch` (`BadUrl`).
+
+### `:focus` and `:hover` (wave 47, wirecss item 5): not done
+
+css parses `:focus` and `:hover` (and `:link`, `:active`) as `:never`: its `El` has no state and
+`matches`/`matches_k` take none, so no element can match them whatever nav passes; html's
+conversion (`to_document_*`, `page_*`) takes no focused element either. nav knows the focused
+element (the browser's selected link or control, `Page.selected`, which html's controls number
+in document order), so the wiring would be: css keeps `:focus`/`:hover` as their own simple
+selectors (not `:never`) and gives `El` a state (e.g. `focus : Bool`, `hover : Bool`) that
+`matches_k` tests; html's style pass sets that state on the element whose control or link number
+is the one given, through new entry points `page_f(html, base, ext, imps, columns, focused:
+Option<usize>)` (and its spec `to_document_f`, equal to `to_document_i` for `None`); nav would
+then convert with the browser's selection and restyle on each selection change. None of this is
+in css or html, which this wave does not change.
