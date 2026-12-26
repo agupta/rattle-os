@@ -2069,3 +2069,39 @@ From `image` on the display:
 - **(csskin) `rw` under a tuple's projections**: when the goal shows `(f p).0` and `(f p).1`
   separately, `rw (e)` with `e : f p ≡ q` fails; use
   `ap (λ (p : A × B). (…, p.0, p.1)) e` instead.
+
+## From the font crate (wave 45)
+
+- **Loops over a count against a spec recursion `f_go … i (suc k)`**: state the invariant as
+  `f_go … 0 n ≡ f_go … i (n - i)` (or `out ++ f_go … i (n - i) ≡ f_go … 0 n` when the loop builds
+  a list) and add two lemmas per spec function to `default_tactic`: `X-step : i < n → f_go … i
+  (n - i) ≡ f_go … i (suc (n - (i + 1)))` and `X-end : n ≤ i → f_go … i (n - i) ≡ base`, each one
+  line `ap (f_go … i) (sub-suc n i lt)` from two ℕ lemmas. With those the tactic proved every
+  parser, cmap, kerning, name-table and rasteriser loop of font; only invariants were written.
+- **Bounded recursion in the spec, literal fuel in the code**: make the fuel an `unfoldable pub
+  MAXDEPTH : ℕ` with a lemma `MAXDEPTH-is : MAXDEPTH ≡ 8`, and give the code a tiny function
+  `fn maxdepth() -> u64 ensures { result ≡ specs.MAXDEPTH } { 8 }` whose goal is answered by
+  `sym MAXDEPTH-is`. Otherwise the tactic unfolds the literal into `suc (suc …)` everywhere.
+- **A recursive Rattle function needs a size**: `abbrev pub glyf-gp-size {𝓁} :
+  glyf-gp-size-type {𝓁}` with `glyf-gp-size f g d bud = d` in proofs/Invariants.antt.
+- **`pos` is a constructor (of ℤ)**, so it cannot be a binder name in an `.antt` pattern;
+  neither can `as` (reserved). The error only says "expected `)`".
+- **Avoid overflow side conditions by clamping in the spec**: `min (…) TOP` in the flattener and
+  the shear, `min u MAXC` after scaling. Reads from a `Vec<u8>` are only known `< 2^64`, so any
+  product needs either a clamp, a `u128` intermediate (`(a as u128) * t / d`, the spec in ℕ), or
+  a `requires`; `u128` with the spec unchanged was the cheapest every time.
+- **A struct invariant over every element** (`ghost cached: { (i : ℕ) (e : _) → get_elem? entries
+  i ≡ Some e → P e }`) is kept through a push or a slot write by moving the write into a helper
+  whose clause says where each new element came from: `(get_elem? entries.old i ≡ Some x) ⊎
+  (x is the new one)`. Prove it with two small lemmas by induction (`get_elem? (l ++ [x]) i`,
+  `get_elem? (set l k x) i`); the caller's invariant goal then goes through by the tactic.
+  `rw e h` does not rewrite a hypothesis: use `subst (λ l. get_elem? l i ≡ Some x) e h`.
+- **The `Some` injectivity and `None ≢ Some`**: `cc (sym r ∙ e)` gives `a ≡ b` from `r : t ≡ Some
+  a`, `e : t ≡ Some b`; `absurd (grind_qf only (r, e))` closes `t ≡ None`, `t ≡ Some b`.
+- **A clause about a value (`dims`, `small`) of a big `cond`**: split by `elim (bool-cases c)`
+  on each test, get `t ≡ Some (bm_of es)` by `rw (z, t) refl`, then `subst (λ x. P x) (cc …)`.
+- **Partial (non-`#[total]`) functions in a binary still need loop invariants**, but `⊤`-like
+  ones (bounds from the loop test) do; keep i64 pen arithmetic in range with explicit tests in
+  the loop condition rather than invariants.
+- **String data with non-ASCII bytes**: `b"…\xc3\xa7…"` escapes work in byte strings; generate
+  long ones with a script.

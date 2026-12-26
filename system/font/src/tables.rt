@@ -1,0 +1,244 @@
+//! The tables a face needs, and the face (`specs/Tables.antt`).
+
+use crate::read::{u16at, u32at};
+use crate::sfnt::{dir_ok, find};
+use crate::{Face, Tab};
+
+const HEAD: u64 = 1751474532;
+const MAXP: u64 = 1835104368;
+const HHEA: u64 = 1751672161;
+const HMTX: u64 = 1752003704;
+const CMAP: u64 = 1668112752;
+const LOCA: u64 = 1819239265;
+const GLYF: u64 = 1735162214;
+const KERN: u64 = 1801810542;
+
+fn head_ok(b: &[u8], h: Tab) -> bool
+    requires { h.off < 4294967296 }
+    ensures value { result ≡ specs.head_ok b.now h }
+    ensures em { result ≡ true → (16 ≤ specs.u16at b.now (h.off + 18)) × (specs.u16at b.now (h.off + 18) ≤ 16384) }
+{
+    h.len >= 54 && u32at(b, h.off + 12) == 1594834165 && u16at(b, h.off + 18) >= 16 && u16at(b, h.off + 18) <= 16384
+        && u16at(b, h.off + 50) <= 1
+}
+
+fn maxp_ok(b: &[u8], m: Tab) -> bool
+    requires { m.off < 4294967296 }
+    ensures value { result ≡ specs.maxp_ok b.now m }
+    ensures some { result ≡ true → 1 ≤ specs.u16at b.now (m.off + 4) }
+{
+    m.len >= 6 && u16at(b, m.off + 4) >= 1
+}
+
+fn hhea_ok(b: &[u8], hh: Tab, ng: u64) -> bool
+    requires { hh.off < 4294967296 }
+    ensures value { result ≡ specs.hhea_ok b.now hh ng }
+    ensures some { result ≡ true → (1 ≤ specs.u16at b.now (hh.off + 34)) × (specs.u16at b.now (hh.off + 34) ≤ ng) }
+{
+    hh.len >= 36 && u16at(b, hh.off + 34) >= 1 && u16at(b, hh.off + 34) <= ng
+}
+
+fn hmtx_ok(hm: Tab, ng: u64, nhm: u64) -> bool
+    requires { ng < 65536 }
+    requires { nhm < 65536 }
+    ensures { result ≡ specs.hmtx_ok hm ng nhm }
+{
+    let rest = if ng > nhm { ng - nhm } else { 0 };
+    4 * nhm + 2 * rest <= hm.len
+}
+
+fn loca_ok(lo: Tab, ng: u64, long: bool) -> bool
+    requires { ng < 65536 }
+    ensures { result ≡ specs.loca_ok lo ng long }
+{
+    let w = if long { 4 } else { 2 };
+    (ng + 1) * w <= lo.len
+}
+
+fn cmap_ok(b: &[u8], c: Tab) -> bool
+    requires { c.off < 4294967296 }
+    ensures { result ≡ specs.cmap_ok b.now c }
+{
+    c.len >= 4 && 4 + 8 * u16at(b, c.off + 2) <= c.len
+}
+
+fn fmt12_ok(b: &[u8], c: u64, clen: u64, s: u64) -> bool
+    requires { c < 4294967296 }
+    requires { clen < 4294967296 }
+    requires { s < 8589934592 }
+    ensures { result ≡ specs.fmt12_ok b.now c clen s }
+{
+    s + 16 <= c + clen && 16 + 12 * u32at(b, s + 12) <= u32at(b, s + 4) && s + u32at(b, s + 4) <= c + clen
+}
+
+fn fmt4_ok(b: &[u8], c: u64, clen: u64, s: u64) -> bool
+    requires { c < 4294967296 }
+    requires { clen < 4294967296 }
+    requires { s < 8589934592 }
+    ensures { result ≡ specs.fmt4_ok b.now c clen s }
+{
+    s + 14 <= c + clen && u16at(b, s + 6) % 2 == 0 && u16at(b, s + 6) >= 2 && 16 + 4 * u16at(b, s + 6) <= u16at(b, s + 2)
+        && s + u16at(b, s + 2) <= c + clen
+}
+
+fn uni12(p: u64, e: u64) -> bool
+    ensures { result ≡ specs.uni12 p e }
+{
+    (p == 3 && e == 10) || (p == 0 && (e == 4 || e == 6))
+}
+
+fn uni4(p: u64, e: u64) -> bool
+    ensures { result ≡ specs.uni4 p e }
+{
+    (p == 3 && e == 1) || (p == 0 && e <= 3)
+}
+
+fn want(b: &[u8], c: u64, clen: u64, w: bool, i: u64) -> bool
+    requires { c < 4294967296 }
+    requires { clen < 4294967296 }
+    requires { i < 65536 }
+    ensures { result ≡ specs.want b.now c clen w i }
+{
+    let p = u16at(b, c + 4 + 8 * i);
+    let e = u16at(b, c + 6 + 8 * i);
+    let s = c + u32at(b, c + 8 + 8 * i);
+    if w {
+        uni12(p, e) && u16at(b, s) == 12 && fmt12_ok(b, c, clen, s)
+    } else {
+        uni4(p, e) && u16at(b, s) == 4 && fmt4_ok(b, c, clen, s)
+    }
+}
+
+fn pick_go(b: &[u8], c: u64, clen: u64, w: bool, n: u64) -> Option<u64>
+    requires { c < 4294967296 }
+    requires { clen < 4294967296 }
+    requires { n < 65536 }
+    ensures value { result ≡ specs.pick_go b.now c clen w 0 n }
+    ensures small { (s : ℕ) → result ≡ Some s → s < 8589934592 }
+{
+    let mut i: u64 = 0;
+    while i < n {
+        if want(b, c, clen, w, i) {
+            return Some(c + u32at(b, c + 8 + 8 * i));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The cmap subtable used (`specs.pick`).
+fn pick(b: &[u8], c: Tab) -> Option<u64>
+    requires { c.off < 4294967296 }
+    requires { c.len < 4294967296 }
+    ensures value { result ≡ specs.pick b.now c }
+    ensures small { (s : ℕ) → result ≡ Some s → s < 8589934592 }
+{
+    let n = u16at(b, c.off + 2);
+    match pick_go(b, c.off, c.len, true, n) {
+        Some(s) => Some(s),
+        None => pick_go(b, c.off, c.len, false, n),
+    }
+}
+
+fn kern_count(b: &[u8], k: Option<Tab>) -> u64
+    requires { (t : _) → k ≡ Some t → (t.off < 4294967296) × (t.len < 4294967296) }
+    ensures value { result ≡ specs.kern_count b.now k }
+    ensures small { result < 65536 }
+{
+    match k {
+        None => 0,
+        Some(t) => {
+            if t.len >= 18 && u16at(b, t.off) == 0 && u16at(b, t.off + 2) >= 1 && u16at(b, t.off + 8) == 1
+                && 18 + 6 * u16at(b, t.off + 10) <= t.len
+            {
+                u16at(b, t.off + 10)
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn kern_at(k: Option<Tab>) -> u64
+    requires { (t : _) → k ≡ Some t → (t.off < 4294967296) × (t.len < 4294967296) }
+    ensures value { result ≡ specs.kern_at k }
+    ensures small { result < 8589934592 }
+{
+    match k {
+        None => 0,
+        Some(t) => t.off + 18,
+    }
+}
+
+/// The face of a file (`specs.parse`): None unless the file is well formed.
+pub fn parse(bytes: Vec<u8>) -> Option<Face>
+    ensures { result ≡ specs.parse bytes }
+{
+    if !dir_ok(&bytes) {
+        return None;
+    }
+    let h = match find(&bytes, HEAD) {
+        None => return None,
+        Some(t) => t,
+    };
+    let m = match find(&bytes, MAXP) {
+        None => return None,
+        Some(t) => t,
+    };
+    let hh = match find(&bytes, HHEA) {
+        None => return None,
+        Some(t) => t,
+    };
+    let hm = match find(&bytes, HMTX) {
+        None => return None,
+        Some(t) => t,
+    };
+    let lo = match find(&bytes, LOCA) {
+        None => return None,
+        Some(t) => t,
+    };
+    let gl = match find(&bytes, GLYF) {
+        None => return None,
+        Some(t) => t,
+    };
+    let c = match find(&bytes, CMAP) {
+        None => return None,
+        Some(t) => t,
+    };
+    let ng = u16at(&bytes, m.off + 4);
+    let nhm = u16at(&bytes, hh.off + 34);
+    let long = u16at(&bytes, h.off + 50) == 1;
+    if !(head_ok(&bytes, h) && maxp_ok(&bytes, m) && hhea_ok(&bytes, hh, ng) && hmtx_ok(hm, ng, nhm)
+        && loca_ok(lo, ng, long) && cmap_ok(&bytes, c))
+    {
+        return None;
+    }
+    let s = match pick(&bytes, c) {
+        None => return None,
+        Some(s) => s,
+    };
+    let k = find(&bytes, KERN);
+    let upem = u16at(&bytes, h.off + 18);
+    let asc = u16at(&bytes, hh.off + 4);
+    let desc = u16at(&bytes, hh.off + 6);
+    let gap = u16at(&bytes, hh.off + 8);
+    let kern = kern_at(k);
+    let kern_n = kern_count(&bytes, k);
+    Some(Face {
+        bytes,
+        upem,
+        ng,
+        long_loca: long,
+        loca: lo.off,
+        glyf: gl.off,
+        glyf_len: gl.len,
+        hmtx: hm.off,
+        nhm,
+        csub: s,
+        asc,
+        desc,
+        gap,
+        kern,
+        kern_n,
+    })
+}

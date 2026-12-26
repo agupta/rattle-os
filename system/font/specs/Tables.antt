@@ -1,0 +1,149 @@
+-- The tables a face needs (OpenType 1.9: head, maxp, hhea, hmtx, loca, glyf, cmap; kern optional),
+-- what makes them well formed, and the face they give.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.font.types use Tab, Face
+from Rattle.font.specs.Bytes use u8at, u16at, u32at
+from Rattle.font.specs.Sfnt use HEAD, MAXP, HHEA, HMTX, CMAP, LOCA, GLYF, KERN, find, dir_ok
+
+-- head: at least 54 bytes, magicNumber 0x5F0F3CF5, unitsPerEm from 16 to 16384, indexToLocFormat
+-- 0 (short offsets) or 1 (long).
+abbrev pub head_ok : List ℕ → Tab → Bool
+head_ok b h =
+    leb 54 h.len && eqb (u32at b (h.off + 12)) 1594834165 && leb 16 (u16at b (h.off + 18))
+    && leb (u16at b (h.off + 18)) 16384 && leb (u16at b (h.off + 50)) 1
+
+-- maxp: at least 6 bytes, numGlyphs at least 1.
+abbrev pub maxp_ok : List ℕ → Tab → Bool
+maxp_ok b m = leb 6 m.len && leb 1 (u16at b (m.off + 4))
+
+-- hhea: at least 36 bytes, numberOfHMetrics from 1 to numGlyphs.
+abbrev pub hhea_ok : List ℕ → Tab → ℕ → Bool
+hhea_ok b hh ng = leb 36 hh.len && leb 1 (u16at b (hh.off + 34)) && leb (u16at b (hh.off + 34)) ng
+
+-- hmtx holds nhm long metrics (4 bytes) and ng - nhm left side bearings (2 bytes).
+abbrev pub hmtx_ok : Tab → ℕ → ℕ → Bool
+hmtx_ok hm ng nhm = leb (4 * nhm + 2 * (ng - nhm)) hm.len
+
+-- loca holds ng + 1 offsets, 4 bytes each if long, else 2.
+abbrev pub loca_ok : Tab → ℕ → Bool → Bool
+loca_ok lo ng long = leb ((ng + 1) * cond long 4 2) lo.len
+
+-- cmap (OpenType "cmap"): version, numTables, then 8-byte encoding records from byte 4.
+abbrev pub cmap_ok : List ℕ → Tab → Bool
+cmap_ok b c = leb 4 c.len && leb (4 + 8 * u16at b (c.off + 2)) c.len
+
+abbrev pub enc_plat : List ℕ → ℕ → ℕ → ℕ
+enc_plat b c i = u16at b (c + 4 + 8 * i)
+
+abbrev pub enc_id : List ℕ → ℕ → ℕ → ℕ
+enc_id b c i = u16at b (c + 6 + 8 * i)
+
+abbrev pub enc_sub : List ℕ → ℕ → ℕ → ℕ
+enc_sub b c i = c + u32at b (c + 8 + 8 * i)
+
+-- A format 12 subtable at s inside the cmap table [c, c + clen): its header (16 bytes), and its
+-- length field, which holds nGroups 12-byte groups, inside the table.
+abbrev pub fmt12_ok : List ℕ → ℕ → ℕ → ℕ → Bool
+fmt12_ok b c clen s =
+    leb (s + 16) (c + clen) && leb (16 + 12 * u32at b (s + 12)) (u32at b (s + 4))
+    && leb (s + u32at b (s + 4)) (c + clen)
+
+-- A format 4 subtable: its header (14 bytes); segCountX2 even and at least 2; the four segment
+-- arrays and the pad (16 + 4 segCountX2 bytes) inside its length field, and that inside the table.
+abbrev pub fmt4_ok : List ℕ → ℕ → ℕ → ℕ → Bool
+fmt4_ok b c clen s =
+    leb (s + 14) (c + clen) && eqb (u16at b (s + 6) % 2) 0 && leb 2 (u16at b (s + 6))
+    && leb (16 + 4 * u16at b (s + 6)) (u16at b (s + 2)) && leb (s + u16at b (s + 2)) (c + clen)
+
+-- Unicode encodings: full repertoire (3, 10), (0, 4), (0, 6) for format 12; BMP (3, 1), (0, 0..3)
+-- for format 4.
+abbrev pub uni12 : ℕ → ℕ → Bool
+uni12 p e = (eqb p 3 && eqb e 10) || (eqb p 0 && (eqb e 4 || eqb e 6))
+
+abbrev pub uni4 : ℕ → ℕ → Bool
+uni4 p e = (eqb p 3 && eqb e 1) || (eqb p 0 && leb e 3)
+
+-- Record i is a usable subtable: of format 12 if w, else of format 4.
+abbrev pub want : List ℕ → ℕ → ℕ → Bool → ℕ → Bool
+want b c clen w i =
+    cond w
+      (uni12 (enc_plat b c i) (enc_id b c i) && eqb (u16at b (enc_sub b c i)) 12 && fmt12_ok b c clen (enc_sub b c i))
+      (uni4 (enc_plat b c i) (enc_id b c i) && eqb (u16at b (enc_sub b c i)) 4 && fmt4_ok b c clen (enc_sub b c i))
+
+abbrev pub pick_go : List ℕ → ℕ → ℕ → Bool → ℕ → ℕ → Option ℕ
+pick_go b c clen w i zero = None
+pick_go b c clen w i (suc k) = cond (want b c clen w i) (Some (enc_sub b c i)) (pick_go b c clen w (i + 1) k)
+
+-- THE CHARACTER MAP USED: the first usable format 12 subtable, else the first usable format 4 one.
+abbrev pub pick : List ℕ → Tab → Option ℕ
+pick b c =
+    elim (pick_go b c.off c.len true 0 (u16at b (c.off + 2))) [
+    | None ↦ pick_go b c.off c.len false 0 (u16at b (c.off + 2))
+    | Some s ↦ Some s ]
+
+-- kern (the OpenType/Microsoft version): version 0, at least one subtable, the first of coverage
+-- 0x0001 (horizontal kerning values, format 0) with its nPairs 6-byte pairs from byte 18 inside the
+-- table. Its pair count, 0 if there is no such table.
+abbrev pub kern_count : List ℕ → Option Tab → ℕ
+kern_count b None = 0
+kern_count b (Some k) =
+    cond (leb 18 k.len && eqb (u16at b k.off) 0 && leb 1 (u16at b (k.off + 2)) && eqb (u16at b (k.off + 8)) 1
+          && leb (18 + 6 * u16at b (k.off + 10)) k.len)
+      (u16at b (k.off + 10)) 0
+
+abbrev pub kern_at : Option Tab → ℕ
+kern_at None = 0
+kern_at (Some k) = k.off + 18
+
+-- The face made from well-formed tables.
+abbrev pub mk_face : List ℕ → Tab → Tab → Tab → Tab → Tab → Tab → ℕ → Option Tab → Face
+mk_face b h m hh hm lo gl s k = record {
+    bytes = b;
+    upem = u16at b (h.off + 18);
+    ng = u16at b (m.off + 4);
+    long_loca = eqb (u16at b (h.off + 50)) 1;
+    loca = lo.off;
+    glyf = gl.off;
+    glyf_len = gl.len;
+    hmtx = hm.off;
+    nhm = u16at b (hh.off + 34);
+    csub = s;
+    asc = u16at b (hh.off + 4);
+    desc = u16at b (hh.off + 6);
+    gap = u16at b (hh.off + 8);
+    kern = kern_at k;
+    kern_n = kern_count b k;
+  }
+
+-- THE FACE OF A FILE: None unless the directory is well formed, the seven tables are there and
+-- well formed, and the cmap has a usable Unicode subtable.
+abbrev pub tables : List ℕ → Option Face
+tables b =
+    elim (find b HEAD) [ | None ↦ None | Some h ↦
+    elim (find b MAXP) [ | None ↦ None | Some m ↦
+    elim (find b HHEA) [ | None ↦ None | Some hh ↦
+    elim (find b HMTX) [ | None ↦ None | Some hm ↦
+    elim (find b LOCA) [ | None ↦ None | Some lo ↦
+    elim (find b GLYF) [ | None ↦ None | Some gl ↦
+    elim (find b CMAP) [ | None ↦ None | Some c ↦
+    cond (head_ok b h && maxp_ok b m && hhea_ok b hh (u16at b (m.off + 4))
+          && hmtx_ok hm (u16at b (m.off + 4)) (u16at b (hh.off + 34))
+          && loca_ok lo (u16at b (m.off + 4)) (eqb (u16at b (h.off + 50)) 1) && cmap_ok b c)
+      (elim (pick b c) [ | None ↦ None | Some s ↦ Some (mk_face b h m hh hm lo gl s (find b KERN)) ])
+      None ] ] ] ] ] ] ]
+
+abbrev pub parse : List ℕ → Option Face
+parse b = cond (dir_ok b) (tables b) None

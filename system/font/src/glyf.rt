@@ -1,0 +1,398 @@
+//! Glyph outlines in font units (`specs/Glyf.antt`).
+
+use crate::read::{u16at, u32at, u8at};
+use crate::{Face, Fl, Pt};
+
+const FB: u64 = 1048576;
+const MAXC: u64 = 2097152;
+
+/// `specs.MAXDEPTH`.
+fn maxdepth() -> u64
+    ensures { result ≡ specs.MAXDEPTH }
+{
+    8
+}
+
+/// `specs.BUDGET`.
+fn budget() -> u64
+    ensures { result ≡ specs.BUDGET }
+{
+    131072
+}
+
+/// `specs.MAXCOMP`.
+fn maxcomp() -> u64
+    ensures value { result ≡ specs.MAXCOMP }
+    ensures small { result ≤ 256 }
+{
+    256
+}
+
+/// Bit `d` (a power of two) of v (`specs.bit`).
+fn bit(v: u64, d: u64) -> bool
+    requires { 0 < d }
+    ensures { result ≡ specs.bit v d }
+{
+    (v / d) % 2 == 1
+}
+
+/// `specs.addc`.
+fn addc(x: u64, d: u64) -> u64
+    requires { d < 65536 }
+    ensures value { result ≡ specs.addc x d }
+    ensures small { result ≤ 2097152 }
+{
+    if x >= MAXC {
+        MAXC
+    } else if x + d > MAXC {
+        MAXC
+    } else {
+        x + d
+    }
+}
+
+/// `specs.mv`.
+fn mv(x: u64, neg: bool, m: u64) -> u64
+    requires { m < 65536 }
+    ensures { result ≡ specs.mv x neg m }
+{
+    if neg {
+        if x > m { x - m } else { 0 }
+    } else {
+        addc(x, m)
+    }
+}
+
+/// Where glyph g starts in glyf (`specs.loca_at`).
+fn loca_at(f: &Face, g: u64) -> u64
+    requires { g ≤ 65536 }
+    ensures value { result ≡ specs.loca_at f.now g }
+    ensures small { result < 4294967296 }
+{
+    if f.long_loca {
+        u32at(&f.bytes, f.loca + 4 * g)
+    } else {
+        2 * u16at(&f.bytes, f.loca + 2 * g)
+    }
+}
+
+/// Glyph g has data (`specs.has_range`).
+fn has_range(f: &Face, g: u64) -> bool
+    ensures value { result ≡ specs.has_range f.now g }
+    ensures small { result ≡ true → g < 65536 }
+{
+    g < f.ng && loca_at(f, g) + 10 <= loca_at(f, g + 1) && loca_at(f, g + 1) <= f.glyf_len
+}
+
+/// Contour end k (`specs.endpt`).
+fn endpt(b: &[u8], gs: u64, k: u64) -> u64
+    requires { gs < 17179869184 }
+    requires { k < 65536 }
+    ensures value { result ≡ specs.endpt b.now gs k }
+    ensures small { result < 65536 }
+{
+    u16at(b, gs + 10 + 2 * k)
+}
+
+/// The contour ends increase (`specs.ends_ok`).
+fn ends_ok(b: &[u8], gs: u64, nc: u64) -> bool
+    requires { gs < 17179869184 }
+    requires { nc < 65536 }
+    ensures { result ≡ specs.ends_ok b.now gs nc }
+{
+    let n = if nc > 0 { nc - 1 } else { 0 };
+    let mut i: u64 = 0;
+    while i < n {
+        if endpt(b, gs, i) >= endpt(b, gs, i + 1) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The number of points (`specs.npts`).
+fn npts(b: &[u8], gs: u64, nc: u64) -> u64
+    requires { gs < 17179869184 }
+    requires { nc < 65536 }
+    ensures value { result ≡ specs.npts b.now gs nc }
+    ensures small { result ≤ 65536 }
+{
+    if nc == 0 {
+        0
+    } else {
+        endpt(b, gs, nc - 1) + 1
+    }
+}
+
+/// The next flag (`specs.fl_next`).
+fn fl_next(b: &[u8], st: Fl) -> Fl
+    requires { st.pos < 18446744073709551000 }
+    ensures value { result ≡ specs.fl_next b.now st }
+    ensures moved { (result.pos ≤ st.pos + 2) × (result.k ≡ st.k) }
+{
+    if st.rep > 0 {
+        Fl { pos: st.pos, f: st.f, rep: st.rep - 1, k: st.k }
+    } else {
+        let f = u8at(b, st.pos);
+        if bit(f, 8) {
+            Fl { pos: st.pos + 2, f, rep: u8at(b, st.pos + 1), k: st.k }
+        } else {
+            Fl { pos: st.pos + 1, f, rep: 0, k: st.k }
+        }
+    }
+}
+
+/// The flags of n points, from state st (`specs.flags_go`, `specs.flst_go`).
+fn flags(b: &[u8], gs: u64, n: u64, st: &mut Fl) -> Vec<Pt>
+    requires { gs < 17179869184 }
+    requires { n ≤ 65536 }
+    requires { st.old.pos < 34359738368 }
+    requires { st.old.k ≡ 0 }
+    ensures value { result ≡ specs.flags_go b.now gs st.old 0 n }
+    ensures len { length result ≡ n }
+    ensures state { st.new ≡ specs.flst_go b.now gs st.old 0 n }
+    ensures small { st.new.pos < 34359738368 + 2 * 65536 }
+{
+    let mut out = Vec::new();
+    let mut i: u64 = 0;
+    while i < n {
+        let s1 = fl_next(b, *st);
+        let e = endpt(b, gs, s1.k);
+        out.push(Pt { x: 0, y: 0, f: s1.f, end: i == e });
+        if i == e {
+            *st = Fl { pos: s1.pos, f: s1.f, rep: s1.rep, k: s1.k + 1 };
+        } else {
+            *st = s1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The bytes a coordinate takes (`specs.cw`).
+fn cw(f: u64, s: u64, p: u64) -> u64
+    requires { 0 < s }
+    requires { 0 < p }
+    ensures value { result ≡ specs.cw f s p }
+    ensures small { result ≤ 2 }
+{
+    if bit(f, s) {
+        1
+    } else if bit(f, p) {
+        0
+    } else {
+        2
+    }
+}
+
+/// The next coordinate (`specs.cnext`).
+fn cnext(b: &[u8], pos: u64, c: u64, f: u64, s: u64, p: u64) -> u64
+    requires { 0 < s }
+    requires { 0 < p }
+    ensures value { result ≡ specs.cnext b.now pos c f s p }
+{
+    if bit(f, s) {
+        if bit(f, p) {
+            addc(c, u8at(b, pos))
+        } else {
+            let d = u8at(b, pos);
+            if c > d { c - d } else { 0 }
+        }
+    } else if bit(f, p) {
+        c
+    } else {
+        let v = u16at(b, pos);
+        if v >= 32768 {
+            mv(c, true, 65536 - v)
+        } else {
+            mv(c, false, v)
+        }
+    }
+}
+
+/// The x coordinates (`specs.xs_go`, `specs.xbytes`).
+fn xs(b: &[u8], pos0: u64, pts: &[Pt], end: &mut u64) -> Vec<Pt>
+    requires { pos0 < 34359738368 + 2 * 65536 }
+    requires { length pts.now ≤ 65536 }
+    ensures value { result ≡ specs.xs_go b.now pos0 specs.FB pts.now }
+    ensures len { length result ≡ length pts.now }
+    ensures ended { end.new ≡ pos0 + specs.xbytes pts.now }
+    ensures small { end.new < 34359738368 + 4 * 65536 }
+{
+    let mut out = Vec::new();
+    let mut pos = pos0;
+    let mut x = FB;
+    let mut i: usize = 0;
+    while i < pts.len() {
+        let p = pts[i];
+        let nx = cnext(b, pos, x, p.f, 2, 16);
+        out.push(Pt { x: nx, y: p.y, f: p.f, end: p.end });
+        pos = pos + cw(p.f, 2, 16);
+        x = nx;
+        i += 1;
+    }
+    *end = pos;
+    out
+}
+
+/// The y coordinates (`specs.ys_go`, `specs.ybytes`).
+fn ys(b: &[u8], pos0: u64, pts: &[Pt], end: &mut u64) -> Vec<Pt>
+    requires { pos0 < 34359738368 + 4 * 65536 }
+    requires { length pts.now ≤ 65536 }
+    ensures value { result ≡ specs.ys_go b.now pos0 specs.FB pts.now }
+    ensures len { length result ≡ length pts.now }
+    ensures ended { end.new ≡ pos0 + specs.ybytes pts.now }
+    ensures small { end.new < 34359738368 + 6 * 65536 }
+{
+    let mut out = Vec::new();
+    let mut pos = pos0;
+    let mut y = FB;
+    let mut i: usize = 0;
+    while i < pts.len() {
+        let p = pts[i];
+        let ny = cnext(b, pos, y, p.f, 4, 32);
+        out.push(Pt { x: p.x, y: ny, f: p.f, end: p.end });
+        pos = pos + cw(p.f, 4, 32);
+        y = ny;
+        i += 1;
+    }
+    *end = pos;
+    out
+}
+
+/// The simple glyph at [gs, ge) (`specs.simple`), spending from the budget.
+fn simple(b: &[u8], gs: u64, ge: u64, nc: u64, bud: &mut u64) -> Vec<Pt>
+    requires { gs < 17179869184 }
+    requires { nc < 65536 }
+    ensures value { result ≡ (specs.simple b.now gs ge nc bud.old).0 }
+    ensures left { bud.new ≡ (specs.simple b.now gs ge nc bud.old).1 }
+{
+    let n = npts(b, gs, nc);
+    if *bud < 1 + n {
+        *bud = 0;
+        return Vec::new();
+    }
+    *bud = *bud - (1 + n);
+    let mut st = Fl { pos: gs + 12 + 2 * nc + u16at(b, gs + 10 + 2 * nc), f: 0, rep: 0, k: 0 };
+    let fl = flags(b, gs, n, &mut st);
+    let mut ypos: u64 = 0;
+    let px = xs(b, st.pos, &fl, &mut ypos);
+    let mut yend: u64 = 0;
+    let pts = ys(b, ypos, &px, &mut yend);
+    if ends_ok(b, gs, nc) && yend <= ge {
+        pts
+    } else {
+        Vec::new()
+    }
+}
+
+/// Where the next component record starts (`specs.comp_next`).
+fn comp_next(b: &[u8], pos: u64, fl: u64) -> u64
+    requires { pos < 17179869184 }
+    ensures value { result ≡ specs.comp_next b.now pos fl }
+    ensures small { result ≤ pos + 16 }
+{
+    let a = if bit(fl, 1) { 8 } else { 6 };
+    let s = if bit(fl, 8) {
+        2
+    } else if bit(fl, 64) {
+        4
+    } else if bit(fl, 128) {
+        8
+    } else {
+        0
+    };
+    pos + a + s
+}
+
+/// Argument a (0 or 1) is negative (`specs.arg_neg`).
+fn arg_neg(b: &[u8], pos: u64, fl: u64, a: u64) -> bool
+    requires { pos < 17179869184 }
+    requires { a < 2 }
+    ensures { result ≡ specs.arg_neg b.now pos fl a }
+{
+    bit(fl, 2) && if bit(fl, 1) { u16at(b, pos + 4 + 2 * a) >= 32768 } else { u8at(b, pos + 4 + a) >= 128 }
+}
+
+/// Argument a's magnitude (`specs.arg_mag`).
+fn arg_mag(b: &[u8], pos: u64, fl: u64, a: u64) -> u64
+    requires { pos < 17179869184 }
+    requires { a < 2 }
+    ensures value { result ≡ specs.arg_mag b.now pos fl a }
+    ensures small { result < 65536 }
+{
+    if bit(fl, 2) {
+        if bit(fl, 1) {
+            let v = u16at(b, pos + 4 + 2 * a);
+            if v >= 32768 { 65536 - v } else { v }
+        } else {
+            let v = u8at(b, pos + 4 + a);
+            if v >= 128 { 256 - v } else { v }
+        }
+    } else {
+        0
+    }
+}
+
+/// Appends the points moved by the offsets (`specs.shift`).
+fn shift_into(acc: &mut Vec<Pt>, pts: &[Pt], xn: bool, xm: u64, yn: bool, ym: u64)
+    requires { xm < 65536 }
+    requires { ym < 65536 }
+    ensures { acc.new ≡ acc.old ++ specs.shift pts.now xn xm yn ym }
+{
+    for &p in pts {
+        acc.push(Pt { x: mv(p.x, xn, xm), y: mv(p.y, yn, ym), f: p.f, end: p.end });
+    }
+}
+
+/// The points of glyph g nesting at most d deep, spending from the budget (`specs.gp`).
+fn gp(f: &Face, g: u64, d: u64, bud: &mut u64) -> Vec<Pt>
+    ensures value { result ≡ (specs.gp f.now g d bud.old).0 }
+    ensures left { bud.new ≡ (specs.gp f.now g d bud.old).1 }
+{
+    if d == 0 {
+        return Vec::new();
+    }
+    if *bud == 0 {
+        return Vec::new();
+    }
+    if !has_range(f, g) {
+        *bud = *bud - 1;
+        return Vec::new();
+    }
+    let gs = f.glyf + loca_at(f, g);
+    let ge = f.glyf + loca_at(f, g + 1);
+    let nc = u16at(&f.bytes, gs);
+    if nc < 32768 {
+        return simple(&f.bytes, gs, ge, nc, bud);
+    }
+    *bud = *bud - 1;
+    let mut acc = Vec::new();
+    let mut pos = gs + 10;
+    let mut k = maxcomp();
+    while k > 0 {
+        let fl = u16at(&f.bytes, pos);
+        let next = comp_next(&f.bytes, pos, fl);
+        if ge < next {
+            return acc;
+        }
+        let pts = gp(f, u16at(&f.bytes, pos + 2), d - 1, bud);
+        shift_into(&mut acc, &pts, arg_neg(&f.bytes, pos, fl, 0), arg_mag(&f.bytes, pos, fl, 0),
+            arg_neg(&f.bytes, pos, fl, 1), arg_mag(&f.bytes, pos, fl, 1));
+        if !bit(fl, 32) {
+            return acc;
+        }
+        pos = next;
+        k -= 1;
+    }
+    acc
+}
+
+/// The points of glyph g (`specs.outline`).
+pub fn outline(f: &Face, g: u64) -> Vec<Pt>
+    ensures { result ≡ specs.outline f.now g }
+{
+    let mut bud = budget();
+    gp(f, g, maxdepth(), &mut bud)
+}

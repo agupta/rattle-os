@@ -1,0 +1,233 @@
+-- Glyph outlines in font units (OpenType "glyf" and "loca"): simple glyphs and composites.
+--
+-- A point is a Pt: x and y in font units biased by FB (the font's v is FB + v, kept in
+-- [0, MAXC]), f its flag byte (bit 0: on the curve), end: the last point of its contour.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.font.types use Face, Pt, Fl
+from Rattle.font.specs.Bytes use u8at, u16at, u32at, neg16, mag16
+
+abbrev pub FB : ℕ
+FB = 1048576
+
+abbrev pub MAXC : ℕ
+MAXC = 2097152
+
+-- How deep composites may nest, how much work one outline may take (each glyph visited costs 1,
+-- each point of a simple glyph 1 more), and how many components one composite may have.
+unfoldable pub MAXDEPTH : ℕ
+MAXDEPTH = 8
+
+pub MAXDEPTH-is : MAXDEPTH ≡ 8
+unfolding MAXDEPTH
+MAXDEPTH-is = refl
+
+unfoldable pub BUDGET : ℕ
+BUDGET = 131072
+
+pub BUDGET-is : BUDGET ≡ 131072
+unfolding BUDGET
+BUDGET-is = refl
+
+unfoldable pub MAXCOMP : ℕ
+MAXCOMP = 256
+
+pub MAXCOMP-is : MAXCOMP ≡ 256
+unfolding MAXCOMP
+MAXCOMP-is = refl
+
+-- Bit d (given as its value 2^k) of a flag.
+abbrev pub bit : ℕ → ℕ → Bool
+bit v d = eqb (v / d % 2) 1
+
+-- x plus d, kept at most MAXC; moving by a signed amount.
+abbrev pub addc : ℕ → ℕ → ℕ
+addc x d = min (x + d) MAXC
+
+abbrev pub mv : ℕ → Bool → ℕ → ℕ
+mv x neg m = cond neg (x - m) (addc x m)
+
+-- LOCA: where glyph g starts in glyf (long offsets, or short ones counted in words).
+abbrev pub loca_at : Face → ℕ → ℕ
+loca_at f g = cond f.long_loca (u32at f.bytes (f.loca + 4 * g)) (2 * u16at f.bytes (f.loca + 2 * g))
+
+-- Glyph g has data: it is a glyph of the font, its loca entries increase by at least its 10-byte
+-- header, and its end is inside glyf. Its bytes are [gstart, gend).
+abbrev pub has_range : Face → ℕ → Bool
+has_range f g = ltb g f.ng && leb (loca_at f g + 10) (loca_at f (g + 1)) && leb (loca_at f (g + 1)) f.glyf_len
+
+abbrev pub gstart : Face → ℕ → ℕ
+gstart f g = f.glyf + loca_at f g
+
+abbrev pub gend : Face → ℕ → ℕ
+gend f g = f.glyf + loca_at f (g + 1)
+
+-- SIMPLE GLYPHS. numberOfContours nc ≥ 0, endPtsOfContours[k] at gs + 10 + 2 k, then
+-- instructionLength and the instructions, then the flags, the x coordinates and the y coordinates.
+abbrev pub endpt : List ℕ → ℕ → ℕ → ℕ
+endpt b gs k = u16at b (gs + 10 + 2 * k)
+
+-- The contour ends increase strictly (from contour i, with k pairs to check).
+abbrev pub ends_go : List ℕ → ℕ → ℕ → ℕ → Bool
+ends_go b gs i zero = true
+ends_go b gs i (suc k) = ltb (endpt b gs i) (endpt b gs (i + 1)) && ends_go b gs (i + 1) k
+
+abbrev pub ends_ok : List ℕ → ℕ → ℕ → Bool
+ends_ok b gs nc = ends_go b gs 0 (nc - 1)
+
+-- The number of points: one more than the last contour end.
+abbrev pub npts : List ℕ → ℕ → ℕ → ℕ
+npts b gs nc = cond (eqb nc 0) 0 (endpt b gs (nc - 1) + 1)
+
+-- Where the flags start.
+abbrev pub fpos : List ℕ → ℕ → ℕ → ℕ
+fpos b gs nc = gs + 12 + 2 * nc + u16at b (gs + 10 + 2 * nc)
+
+-- Reading flags: the state is the next byte, the current flag, how many more times it repeats,
+-- and which contour end comes next. A flag with bit 3 (REPEAT_FLAG) is followed by a count of
+-- repeats.
+abbrev pub fl_next : List ℕ → Fl → Fl
+fl_next b st =
+    cond (ltb 0 st.rep) (record { pos = st.pos; f = st.f; rep = st.rep - 1; k = st.k })
+      (cond (bit (u8at b st.pos) 8)
+        (record { pos = st.pos + 2; f = u8at b st.pos; rep = u8at b (st.pos + 1); k = st.k })
+        (record { pos = st.pos + 1; f = u8at b st.pos; rep = 0; k = st.k }))
+
+-- Point i takes the current flag, and ends a contour if i is the next contour end.
+abbrev pub mark : List ℕ → ℕ → Fl → ℕ → Pt
+mark b gs st i = record { x = 0; y = 0; f = st.f; end = eqb i (endpt b gs st.k) }
+
+abbrev pub fl_after : List ℕ → ℕ → Fl → ℕ → Fl
+fl_after b gs st i = cond (eqb i (endpt b gs st.k)) (record { pos = st.pos; f = st.f; rep = st.rep; k = st.k + 1 }) st
+
+-- The points from point i, m of them, with flags read from state st; and the state after them.
+abbrev pub flags_go : List ℕ → ℕ → Fl → ℕ → ℕ → List Pt
+flags_go b gs st i zero = []
+flags_go b gs st i (suc m) = mark b gs (fl_next b st) i ∷ flags_go b gs (fl_after b gs (fl_next b st) i) (i + 1) m
+
+abbrev pub flst_go : List ℕ → ℕ → Fl → ℕ → ℕ → Fl
+flst_go b gs st i zero = st
+flst_go b gs st i (suc m) = flst_go b gs (fl_after b gs (fl_next b st) i) (i + 1) m
+
+-- Coordinates: x by flag bits 1 (X_SHORT_VECTOR) and 4 (X_IS_SAME_OR_POSITIVE_X_SHORT_VECTOR): a
+-- byte added (bit 4 set) or subtracted, else unchanged (bit 4 set), else an int16 added. y the
+-- same by bits 2 and 5. The bytes each takes, and the new coordinate from the one before.
+abbrev pub cw : ℕ → ℕ → ℕ → ℕ
+cw f s p = cond (bit f s) 1 (cond (bit f p) 0 2)
+
+abbrev pub cnext : List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+cnext b at c f s p =
+    cond (bit f s) (cond (bit f p) (addc c (u8at b at)) (c - u8at b at))
+      (cond (bit f p) c (mv c (neg16 (u16at b at)) (mag16 (u16at b at))))
+
+abbrev pub xs_go : List ℕ → ℕ → ℕ → List Pt → List Pt
+xs_go b at x [] = []
+xs_go b at x (p ∷ ps) =
+    record { x = cnext b at x p.f 2 16; y = p.y; f = p.f; end = p.end }
+      ∷ xs_go b (at + cw p.f 2 16) (cnext b at x p.f 2 16) ps
+
+abbrev pub ys_go : List ℕ → ℕ → ℕ → List Pt → List Pt
+ys_go b at y [] = []
+ys_go b at y (p ∷ ps) =
+    record { x = p.x; y = cnext b at y p.f 4 32; f = p.f; end = p.end }
+      ∷ ys_go b (at + cw p.f 4 32) (cnext b at y p.f 4 32) ps
+
+abbrev pub xbytes : List Pt → ℕ
+xbytes [] = 0
+xbytes (p ∷ ps) = cw p.f 2 16 + xbytes ps
+
+abbrev pub ybytes : List Pt → ℕ
+ybytes [] = 0
+ybytes (p ∷ ps) = cw p.f 4 32 + ybytes ps
+
+-- The simple glyph at [gs, ge) with nc contours: its points if the contour ends increase and its
+-- coordinates end inside the glyph, else none.
+abbrev pub fl0 : List ℕ → ℕ → ℕ → Fl
+fl0 b gs nc = record { pos = fpos b gs nc; f = 0; rep = 0; k = 0 }
+
+abbrev pub s_flags : List ℕ → ℕ → ℕ → List Pt
+s_flags b gs nc = flags_go b gs (fl0 b gs nc) 0 (npts b gs nc)
+
+abbrev pub s_xpos : List ℕ → ℕ → ℕ → ℕ
+s_xpos b gs nc = (flst_go b gs (fl0 b gs nc) 0 (npts b gs nc)).pos
+
+abbrev pub s_xs : List ℕ → ℕ → ℕ → List Pt
+s_xs b gs nc = xs_go b (s_xpos b gs nc) FB (s_flags b gs nc)
+
+abbrev pub s_ypos : List ℕ → ℕ → ℕ → ℕ
+s_ypos b gs nc = s_xpos b gs nc + xbytes (s_flags b gs nc)
+
+abbrev pub s_pts : List ℕ → ℕ → ℕ → List Pt
+s_pts b gs nc = ys_go b (s_ypos b gs nc) FB (s_xs b gs nc)
+
+abbrev pub s_end : List ℕ → ℕ → ℕ → ℕ
+s_end b gs nc = s_ypos b gs nc + ybytes (s_xs b gs nc)
+
+-- With work budget bud: none and an empty budget if its points cost more than is left.
+abbrev pub simple : List ℕ → ℕ → ℕ → ℕ → ℕ → List Pt × ℕ
+simple b gs ge nc bud =
+    cond (ltb bud (1 + npts b gs nc)) ([], 0)
+      (cond (ends_ok b gs nc && leb (s_end b gs nc) ge) (s_pts b gs nc) [], bud - (1 + npts b gs nc))
+
+-- COMPOSITE GLYPHS. Component records from gs + 10: flags, glyphIndex, two arguments (int16 with
+-- ARG_1_AND_2_ARE_WORDS, bit 0, else int8), then a scale (bit 3), x and y scales (bit 6) or a 2 × 2
+-- matrix (bit 7), which are skipped: components are not scaled. With ARGS_ARE_XY_VALUES (bit 1)
+-- the arguments move the component by (dx, dy); without it (point matching) it is not moved.
+-- MORE_COMPONENTS (bit 5) says another record follows.
+abbrev pub comp_next : List ℕ → ℕ → ℕ → ℕ
+comp_next b at fl = at + cond (bit fl 1) 8 6 + cond (bit fl 8) 2 (cond (bit fl 64) 4 (cond (bit fl 128) 8 0))
+
+abbrev pub arg_neg : List ℕ → ℕ → ℕ → ℕ → Bool
+arg_neg b at fl a = bit fl 2 && cond (bit fl 1) (neg16 (u16at b (at + 4 + 2 * a))) (leb 128 (u8at b (at + 4 + a)))
+
+abbrev pub arg_mag : List ℕ → ℕ → ℕ → ℕ → ℕ
+arg_mag b at fl a =
+    cond (bit fl 2) (cond (bit fl 1) (mag16 (u16at b (at + 4 + 2 * a))) (cond (leb 128 (u8at b (at + 4 + a))) (256 - u8at b (at + 4 + a)) (u8at b (at + 4 + a)))) 0
+
+abbrev pub shift : List Pt → Bool → ℕ → Bool → ℕ → List Pt
+shift [] xn xm yn ym = []
+shift (p ∷ ps) xn xm yn ym = record { x = mv p.x xn xm; y = mv p.y yn ym; f = p.f; end = p.end } ∷ shift ps xn xm yn ym
+
+-- The components from the record at at (k more allowed), appended to acc, given what each
+-- component glyph gives (rec: glyph, budget ↦ points, budget left). Records are read while they
+-- end inside the glyph (ge).
+abbrev pub comps : (ℕ → ℕ → List Pt × ℕ) → List ℕ → ℕ → ℕ → ℕ → List Pt → ℕ → List Pt × ℕ
+comps rec b ge at zero acc bud = (acc, bud)
+comps rec b ge at (suc k) acc bud =
+    cond (ltb ge (comp_next b at (u16at b at))) (acc, bud)
+      (cond (bit (u16at b at) 32)
+        (comps rec b ge (comp_next b at (u16at b at)) k
+          (acc ++ shift (rec (u16at b (at + 2)) bud).0 (arg_neg b at (u16at b at) 0) (arg_mag b at (u16at b at) 0)
+                   (arg_neg b at (u16at b at) 1) (arg_mag b at (u16at b at) 1))
+          (rec (u16at b (at + 2)) bud).1)
+        (acc ++ shift (rec (u16at b (at + 2)) bud).0 (arg_neg b at (u16at b at) 0) (arg_mag b at (u16at b at) 0)
+                 (arg_neg b at (u16at b at) 1) (arg_mag b at (u16at b at) 1),
+         (rec (u16at b (at + 2)) bud).1))
+
+-- THE POINTS OF GLYPH g, nesting at most d deep, with work budget bud, and the budget left. A
+-- glyph without data (or out of budget, or too deep) has none; a negative numberOfContours makes a
+-- composite.
+abbrev pub gp : Face → ℕ → ℕ → ℕ → List Pt × ℕ
+gp f g zero bud = ([], bud)
+gp f g (suc d) bud =
+    cond (eqb bud 0) ([], 0)
+      (cond (has_range f g)
+        (cond (neg16 (u16at f.bytes (gstart f g)))
+          (comps (λ h c. gp f h d c) f.bytes (gend f g) (gstart f g + 10) MAXCOMP [] (bud - 1))
+          (simple f.bytes (gstart f g) (gend f g) (u16at f.bytes (gstart f g)) bud))
+        ([], bud - 1))
+
+abbrev pub outline : Face → ℕ → List Pt
+outline f g = (gp f g MAXDEPTH BUDGET).0
