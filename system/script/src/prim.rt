@@ -1,0 +1,195 @@
+//! (Wave 49) ToPrimitive through methods: `@@toPrimitive`, `valueOf` and `toString` of the
+//! script, honoured by the operators, template literals, `String()`/`Number()` and computed
+//! property keys. Where that calls a function of the script (`specs.user_prim`) the specs leave
+//! the outcome UNSPECIFIED (`specs.binop_hooked`, `specs.unary_value`, `specs.template_go`, …):
+//! this file is proved total within the budgets and tested against node
+//! (`corpus/to_primitive.js`). Everywhere else the proved conversions run unchanged.
+
+use crate::*;
+use crate::heap::*;
+use crate::ops::*;
+
+/// Whether a property found is a function of the script.
+fn script_fn<H: Host>(st: &St<H>, f: Option<Value>) -> bool
+    ensures { result ≡ specs.script_fn st.now f }
+{
+    match f {
+        Some(Value::VRef(c)) => {
+            let k = kind(st, c);
+            k == K_FUN || k == K_BOUND
+        }
+        _ => false,
+    }
+}
+
+/// Whether ToPrimitive of v would call a function of the script.
+pub fn user_prim<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.user_prim st.now v }
+{
+    match v {
+        Value::VRef(c) => {
+            kind(st, c) == K_OBJ
+                && (script_fn(st, obj_lookup(st, c, str_of(st, A_H_TOPRIM)))
+                    || script_fn(st, obj_lookup(st, c, str_of(st, A_VALUEOF)))
+                    || script_fn(st, obj_lookup(st, c, str_of(st, A_TOSTRING))))
+        }
+        _ => false,
+    }
+}
+
+/// Whether operator op on a and b converts an operand through script methods.
+pub fn prim_hook<H: Host>(st: &St<H>, op: usize, a: Value, b: Value) -> bool
+    ensures { result ≡ specs.prim_hook st.now op a b }
+{
+    if op == P_SEQ || op == P_SNE {
+        return false;
+    }
+    if op == P_EQ || op == P_NE {
+        return (user_prim(st, a) && !is_object_value(b) && !is_nullish(b))
+            || (user_prim(st, b) && !is_object_value(a) && !is_nullish(a));
+    }
+    user_prim(st, a) || user_prim(st, b)
+}
+
+fn is_object_value(v: Value) -> bool
+    ensures { result ≡ specs.is_object v }
+{
+    match v {
+        Value::VRef(_) => true,
+        Value::VNative(_) => true,
+        Value::VHost(_) => true,
+        _ => false,
+    }
+}
+
+fn is_nullish(v: Value) -> bool
+    ensures { result ≡ specs.nullish v }
+{
+    match v {
+        Value::VUndef => true,
+        Value::VNull => true,
+        _ => false,
+    }
+}
+
+/// Whether v is a symbol (a string with the hidden prefix).
+pub fn is_symbol<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.is_symbol st.now v }
+{
+    match v {
+        Value::VStr(s) => is_hidden(str_of(st, s)),
+        _ => false,
+    }
+}
+
+/// Calls method f of v (a function of the script) with the arguments args: `Ok(Some(x))` for a
+/// primitive x, `Ok(None)` if it gave an object.
+fn try_method<H: Host>(st: &mut St<H>, p: &Program, f: Value, v: Value, args: Vec<Value>, d: usize) -> Result<Option<Value>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    match crate::eval::call_back(st, p, f, v, args, d) {
+        Done::DNormal(x) => {
+            if is_object_value(x) { Ok(None) } else { Ok(Some(x)) }
+        }
+        other => Err(other),
+    }
+}
+
+/// ToPrimitive(v, hint), hint `A_DEFAULT`, `A_NUMBER_T` or `A_STRING_T`: v itself if it is not an
+/// object; an object's `@@toPrimitive(hint)` if it has one (an object result is a TypeError),
+/// else OrdinaryToPrimitive: `valueOf` then `toString` (`toString` first for `A_STRING`), the
+/// first that gives a primitive. A built-in `toString` gives the default text (`to_prim`), a
+/// built-in `valueOf` the object itself.
+pub fn prim_call<H: Host>(st: &mut St<H>, p: &Program, v: Value, hint: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let c = match v {
+        Value::VRef(c) => c,
+        Value::VNative(_) => return to_prim(st, v, d),
+        Value::VHost(_) => return to_prim(st, v, d),
+        _ => return Done::DNormal(v),
+    };
+    if !user_prim(st, v) {
+        return to_prim(st, v, d);
+    }
+    let tp = obj_lookup(st, c, str_of(st, A_H_TOPRIM));
+    match tp {
+        Some(Value::VUndef) => {}
+        Some(Value::VNull) => {}
+        None => {}
+        Some(f) => {
+            if !script_fn(st, tp) {
+                return type_error(st, A_M_NOT_FUNCTION);
+            }
+            let mut args = Vec::new();
+            args.push(Value::VStr(hint));
+            return match try_method(st, p, f, v, args, d) {
+                Ok(Some(x)) => Done::DNormal(x),
+                Ok(None) => type_error(st, A_M_NO_PRIM),
+                Err(e) => e,
+            };
+        }
+    }
+    let mut round: usize = 0;
+    while round < 2 {
+        let to_string = (round == 0) == (hint == A_STRING_T);
+        let name = if to_string { A_TOSTRING } else { A_VALUEOF };
+        let f = obj_lookup(st, c, str_of(st, name));
+        if script_fn(st, f) {
+            let g = match f {
+                Some(g) => g,
+                None => Value::VUndef,
+            };
+            match try_method(st, p, g, v, Vec::new(), d) {
+                Ok(Some(x)) => return Done::DNormal(x),
+                Ok(None) => {}
+                Err(e) => return e,
+            }
+        } else if to_string {
+            match f {
+                // The built-in `toString` (none of the script's): the default text.
+                None => return to_prim(st, v, d),
+                Some(Value::VNative(_)) => return to_prim(st, v, d),
+                _ => {}
+            }
+        }
+        round += 1;
+    }
+    type_error(st, A_M_NO_PRIM)
+}
+
+/// A binary operator other than `in` and `instanceof` (`specs.binop_hooked`): when an operand
+/// converts through script methods, both are first made primitives (`prim_call`, the hint
+/// `"default"` for `+`, `==`, `!=`, `"number"` for the others).
+pub fn binop_hooked<H: Host>(st: &mut St<H>, p: &Program, op: usize, a: Value, b: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.binop_hooked d st.old op a b) }
+{
+    if prim_hook(st, op, a, b) {
+        if d == 0 {
+            return Done::DHalt(H_DEPTH);
+        }
+        let hint = if op == P_ADD || op == P_EQ || op == P_NE { A_DEFAULT } else { A_NUMBER_T };
+        let pa = match prim_call(st, p, a, hint, d - 1) {
+            Done::DNormal(x) => x,
+            other => return other,
+        };
+        let pb = match prim_call(st, p, b, hint, d - 1) {
+            Done::DNormal(x) => x,
+            other => return other,
+        };
+        return binop(st, op, pa, pb, d);
+    }
+    binop(st, op, a, b, d)
+}
+
+/// ToPrimitive with a hint, one call level down (for callers whose own size forbids `prim_call`
+/// at depth d).
+pub fn prim_below<H: Host>(st: &mut St<H>, p: &Program, v: Value, hint: usize, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    prim_call(st, p, v, hint, d - 1)
+}

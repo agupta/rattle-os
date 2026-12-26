@@ -337,7 +337,14 @@ pub fn prim_number<H: Host>(st: &mut St<H>, v: Value) -> Done
         Value::VNull => Done::DNormal(Value::VNum(0)),
         Value::VBool(b) => Done::DNormal(Value::VNum(if b { ONE } else { 0 })),
         Value::VNum(b) => Done::DNormal(Value::VNum(b)),
-        Value::VStr(s) => Done::DNormal(str_number(str_of(st, s))),
+        Value::VStr(s) => {
+            // (Wave 49) A symbol does not convert to a number (UNSPECIFIED in the spec, which
+            // leaves StringToNumber open).
+            if is_hidden(str_of(st, s)) {
+                return type_error(st, A_M_SYMBOL_NUM);
+            }
+            Done::DNormal(str_number(str_of(st, s)))
+        }
         _ => Done::DNormal(Value::VNum(NAN)),
     }
 }
@@ -466,6 +473,15 @@ fn is_nullish(v: Value) -> bool
     match v {
         Value::VUndef => true,
         Value::VNull => true,
+        _ => false,
+    }
+}
+
+fn is_symbol_value<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.is_symbol st.now v }
+{
+    match v {
+        Value::VStr(s) => is_hidden(str_of(st, s)),
         _ => false,
     }
 }
@@ -603,6 +619,10 @@ pub fn plus<H: Host>(st: &mut St<H>, a: Value, b: Value, d: usize) -> Done
         Done::DNormal(v) => v,
         other => return other,
     };
+    // (Wave 49) A symbol does not convert to a string or a number.
+    if is_symbol_value(st, pa) || is_symbol_value(st, pb) {
+        return type_error(st, A_M_SYMBOL);
+    }
     if is_string(pa) || is_string(pb) {
         let mut t = Vec::new();
         let h1 = put_text(st, &mut t, pa, d);
@@ -1051,6 +1071,74 @@ fn fun_get<H: Host>(st: &mut St<H>, c: usize, k: &[u8]) -> Done
 }
 
 /// Reads property k (bytes) of v.
+/// The bytes of b from index i on.
+fn bytes_from(b: &[u8], i: usize) -> Vec<u8>
+    ensures { result ≡ drop i b.now }
+{
+    let mut out = Vec::new();
+    if i < b.len() {
+        out.extend_from_slice(&b[i..]);
+    }
+    out
+}
+
+/// What follows the first space of b (none if it has none).
+fn after_space(b: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.after_space b.now }
+{
+    let mut i: usize = 0;
+    while i < b.len() {
+        if b[i] == 32 {
+            return Some(bytes_from(b, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// (Wave 49) A symbol's description from its text (`specs.sym_desc`).
+pub fn sym_desc(b: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sym_desc b.now }
+{
+    if byte_at(b, 3) == 36 && byte_at(b, 4) == 115 && byte_at(b, 5) == 121 && byte_at(b, 6) == 109
+        && byte_at(b, 7) == 32
+    {
+        let rest = bytes_from(b, 8);
+        return after_space(rest.as_slice());
+    }
+    if byte_at(b, 3) == 36 && byte_at(b, 4) == 102 && byte_at(b, 5) == 111 && byte_at(b, 6) == 114
+        && byte_at(b, 7) == 32
+    {
+        return Some(bytes_from(b, 8));
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Symbol.");
+    let rest = bytes_from(b, 4);
+    out.extend_from_slice(rest.as_slice());
+    Some(out)
+}
+
+/// `Symbol(description)` for the text b of a symbol (`specs.sym_text`).
+pub fn sym_text(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.sym_text b.now }
+{
+    let t = desc_or_empty(b);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Symbol(");
+    out.extend_from_slice(t.as_slice());
+    out.push(41);
+    out
+}
+
+fn desc_or_empty(b: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.or_empty (specs.sym_desc b.now) }
+{
+    match sym_desc(b) {
+        Some(t) => t,
+        None => Vec::new(),
+    }
+}
+
 pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { (st.new, result) ≡ specs.get_bytes st.old v k.now }
@@ -1059,6 +1147,14 @@ pub fn get_bytes<H: Host>(st: &mut St<H>, v: Value, k: &[u8]) -> Done
         Value::VUndef => type_error(st, A_M_NULL_PROP),
         Value::VNull => type_error(st, A_M_NULL_PROP),
         Value::VStr(s) => {
+            if is_hidden(str_of(st, s)) && bytes_eq(k, b"description") {
+                // (Wave 49) A symbol's `description`.
+                let b = crate::builtins::bytes_of(st, s);
+                return match sym_desc(b.as_slice()) {
+                    None => Done::DNormal(Value::VUndef),
+                    Some(t) => string(st, t),
+                };
+            }
             if bytes_eq(k, b"length") {
                 let n = str_of(st, s).len();
                 return Done::DNormal(count_value(n));

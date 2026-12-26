@@ -263,16 +263,19 @@ function @fr(r, then) {
 // `JSON.stringify` skip properties keyed by one. `Symbol(d)` is a new one each call;
 // `Symbol.for(k)` the same for the same k; the well-known ones are fixed.
 var @symbols = 0;
+// (Wave 49) `Symbol()` (no description) leaves out the space before it; `new Symbol()` throws.
 function Symbol(d) {
+  if (this !== undefined) throw new TypeError("Symbol is not a constructor");
   @symbols++;
-  return "@sym " + @symbols + " " + (d === undefined ? "" : "" + d);
+  // (`concat`, not `+`: a symbol does not convert to a string.)
+  return "@sym ".concat(@symbols, d === undefined ? "" : " " + d);
 }
 Symbol.iterator = "@iterator";
 Symbol.asyncIterator = "@asyncIterator";
 Symbol.hasInstance = "@hasInstance";
 Symbol.toPrimitive = "@toPrimitive";
 Symbol.toStringTag = "@toStringTag";
-Symbol.for = function (k) { return "@for " + k; };
+Symbol.for = function (k) { return "@for ".concat(k); };
 Symbol.keyFor = function (s) {
   if (typeof s !== "symbol") throw new TypeError("not a symbol");
   return s.startsWith("@for ") ? s.slice("@for ".length) : undefined;
@@ -449,8 +452,9 @@ class WeakSet {
 
 // Date (wave 43): a time value, milliseconds since 1970-01-01 UTC (NaN: invalid). The clock is
 // the host's: `Engine::set_time(ms)` binds `@now` (0 until it is set). The local time zone is
-// UTC, so the local getters are the UTC ones. `+d`, `d - e` and `String(d)` do not reach
-// `valueOf`/`toString` (no ToPrimitive through methods): use `getTime()`.
+// UTC, so the local getters are the UTC ones. (Wave 49) `+d`, `d - e`, `d + ""`, `${d}` and
+// `String(d)` go through `@@toPrimitive` (the hint "number" gives the time value, the others the
+// text `toString` gives).
 function @clock() { return typeof @now === "number" ? @now : 0; }
 function @clip(t) { return isFinite(t) && Math.abs(t) <= 8.64e15 ? Math.trunc(t) + 0 : NaN; }
 function @fromCivil(y, m, d) {
@@ -528,7 +532,29 @@ class @Date {
       @pad(@part(this, 4), 2) + ":" + @pad(@part(this, 5), 2) + "." + @pad(@part(this, 6), 3) + "Z";
   }
   toJSON() { return this["@t"] === this["@t"] ? this.toISOString() : null; }
+  ["@toPrimitive"](hint) {
+    if (hint !== "default" && hint !== "string" && hint !== "number") throw new TypeError("Invalid hint: " + hint);
+    return hint === "number" ? this["@t"] : this.toString();
+  }
+  toString() { return this["@t"] === this["@t"] ? this.toDateString() + " " + this.toTimeString() : "Invalid Date"; }
+  toDateString() {
+    if (this["@t"] !== this["@t"]) return "Invalid Date";
+    return @days[@part(this, 7)] + " " + @months[@part(this, 1)] + " " + @pad(@part(this, 2), 2) + " " + @year(this);
+  }
+  toTimeString() {
+    if (this["@t"] !== this["@t"]) return "Invalid Date";
+    return @hms(this) + " GMT+0000 (Coordinated Universal Time)";
+  }
+  toUTCString() {
+    if (this["@t"] !== this["@t"]) return "Invalid Date";
+    return @days[@part(this, 7)] + ", " + @pad(@part(this, 2), 2) + " " + @months[@part(this, 1)] + " " + @year(this) + " " + @hms(this) + " GMT";
+  }
+  toLocaleString() { return this.toString(); }
 }
+var @days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var @months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function @year(d) { const y = @part(d, 0); return y < 0 ? "-" + @pad(-y, 6) : @pad(y, 4); }
+function @hms(d) { return @pad(@part(d, 3), 2) + ":" + @pad(@part(d, 4), 2) + ":" + @pad(@part(d, 5), 2); }
 @Date.now = () => @clock();
 @Date.UTC = (y, m, d, h, mi, s, ms) => @clip(@utc(y, m === undefined ? 0 : m, d === undefined ? 1 : d, h || 0, mi || 0, s || 0, ms || 0));
 // Date.parse: the ISO forms of ECMAScript's Date Time String Format (date-only forms are UTC,

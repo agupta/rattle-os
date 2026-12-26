@@ -662,10 +662,26 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   `JSON.stringify` also honours `toJSON(key)`); `delete` of a non-configurable property throws.
   Every program behaves as strict: a refused write or delete throws in sloppy code too.
 
+- **ToPrimitive through methods** (`src/prim.rt`): `specs.user_prim` says when converting a
+  value would call a function of the script (an object whose `@@toPrimitive`, `valueOf` or
+  `toString`, own or inherited, is one). Restated specs, each UNSPECIFIED exactly there and
+  unchanged elsewhere: `binary` and compound `assign` use `binop_hooked` (`prim_hook`: `===`
+  never, `==` an object against a primitive, the others either operand), `unary_value`
+  (`+x`, `-x`, `~x`), `update` (`++`, `--`), `template_go`, `index_get` (`o[k]`), `place_of`
+  (`o[k] = v`), `native_fn` for `String` (`native_string_call`) and `Number`. The code then
+  runs ToPrimitive (`prim_call`: `@@toPrimitive(hint)`, else OrdinaryToPrimitive), proved
+  total, tested against node (`to_primitive.js`). Symbols (proved): `plus` and `template_go`
+  throw a TypeError for a symbol, `sym.description` (`get_bytes`, `sym_desc`) and
+  `String(sym)`/`sym.toString()` (`sym_string`, `sym_text`) give node's text; ToNumber of a
+  symbol throws (StringToNumber is UNSPECIFIED, so that is tested only). `Date` gained
+  `@@toPrimitive`, `toString`, `toDateString`, `toTimeString`, `toUTCString` in the prelude.
+
 Mutation checks for wave 49 (each made the check fail, then was undone): `put_refusal`
 ignoring `writable` (`ops-put_refusal`); `lock_in` keeping the lower level (`heap-lock_in`);
 `push_shown` ignoring `enumerable` (`builtins-push_shown`); `array_pop` allowing a sealed
-array (`builtins-array_pop`).
+array (`builtins-array_pop`); `user_prim` ignoring `valueOf` (`prim-user_prim`); `plus` checking
+only its left operand for a symbol (`ops-plus`); `sym_desc` misreading the `$for ` prefix
+(`ops-sym_desc`); a template's symbol TypeError with another message (`eval-template`).
 
 ## What is only tested
 
@@ -684,7 +700,7 @@ array (`builtins-array_pop`).
 the elementary Math functions); and from wave 43 the multi-script programs `redeclare`,
 `unhandled`, `checkpoint` (run by `run_scripts`, node by `gen/multi.js`) and `symbols`,
 `class_computed`, `async_switch`, `async_let_loops`, `string_chars`, `dates`; and from wave 49
-`attributes`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
+`attributes`, `to_primitive`). Each program's output and its uncaught-or-not equal node's (`gen/corpus.py --node`
   reruns node, offline, and writes `src/corpus.rt`).
 - The built-ins without a spec (`split`, `JSON.stringify`, `Object.keys` of arrays and
   strings, `toFixed`, `Math.random`, and wave 34's regexp methods and library functions) and StringToNumber (`str_number`, `float::parse`). (`map`, `filter`,
@@ -738,7 +754,7 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   syntax errors); `Array.prototype.findLast`,
   `findLastIndex`, `toSorted` (`includes` with NaN and `String.prototype.at` already worked);
   `String.prototype.normalize`; `Number.prototype.toPrecision` (absent) and specs of `toFixed` /
-  `toPrecision` (number formatting stays tested only); a symbol's `description`/`toString`.
+  `toPrecision` (number formatting stays tested only).
 - The stack per depth unit is measured, not proved.
 - Time per step is not bounded by the step budget alone: string operations (`indexOf`, `split`,
   `+`) take time linear (or, for `indexOf`, the product of the lengths) in strings that the heap
@@ -781,18 +797,19 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   (no source text can write one): `typeof` gives `"symbol"` (`specs.type_of`), `Object.keys`
   (`specs.object_keys`, proved), `for … in`, `Object.entries`/`values` and `JSON.stringify`
   skip properties keyed by one (which also hides promises' and generators' hidden state from
-  them); `Object.assign` and object spread copy them (as in ES). Departures: `String(s)`,
-  `s.toString()` and `s + ""` give the hidden text (ES: `Symbol(d)`, and a TypeError for `+`);
-  `s.description` is undefined; `new Symbol()` does not throw; `Symbol.for(k)` is the same
+  them); `Object.assign` and object spread copy them (as in ES). Since wave 49 `String(s)` and
+  `s.toString()` give `Symbol(d)`, `s.description` is d, and `s + ""`, `${s}`, `+s` and
+  `new Symbol()` throw TypeErrors. Departures: `Symbol.for(k)` is the same
   symbol for the same k across the engine's life; the well-known symbols other than
   `iterator` are inert keys.
 - `Date` (wave 43, prelude): time values, `Date.UTC`, `Date.parse` of the ISO forms only
   (other formats give NaN; node also reads RFC 2822 and its own forms), `toISOString`,
   `toJSON`, the UTC getters, `getTime`/`setTime`. The clock is the host's
   (`Engine::set_time(ms)`, 0 until set). The local time zone is UTC (the local getters are the
-  UTC ones, `getTimezoneOffset()` is 0); no setters but `setTime`, no `toString`/`toDateString`
-  /locale methods; `+d`, `d - e`, `String(d)` and `JSON.stringify(d)` do not reach
-  `valueOf`/`toString`/`toJSON` (no ToPrimitive through methods). `structuredClone` copies plain
+  UTC ones, `getTimezoneOffset()` is 0); no setters but `setTime`; `toString`, `toDateString`,
+  `toTimeString`, `toUTCString` (wave 49) print UTC as node does with `TZ=UTC`, and
+  `toLocaleString` is `toString`. Since wave 49 `+d`, `d - e`, `d + ""`, `String(d)` go through
+  `Date.prototype[Symbol.toPrimitive]`, and `JSON.stringify(d)` through `toJSON`. `structuredClone` copies plain
   objects, arrays, Dates, Maps and Sets (cycles kept); it throws an `Error` named
   `DataCloneError` (node: a DOMException) for functions and symbols, and copies class instances
   as plain objects (node: the same, own enumerable data only).
@@ -832,8 +849,12 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   a class with `extends`.
 - `new` takes a name (`new F(...)`, not `new (expr)(...)` or `new a.b()`); arrows are rejected
   as constructors but still get a `prototype` property when it is read.
-- No ToPrimitive through user methods: `String(o)` and `o + ""` of an object do not call its
-  `toString`/`valueOf` (they give `[object Object]`); call `o.toString()`.
+- ToPrimitive (wave 49) calls `@@toPrimitive`, `valueOf` and `toString` of plain objects and
+  class instances only when one of them is a function of the script (own or inherited); a
+  getter in their place is not called, and the built-in methods give the default text. An
+  array's text (`join`, `String(a)`, `a + ""`) gives each element's default text (ES: each
+  element's own `toString`), and functions' own `toString`/`valueOf` are not called. `o.k(…)`
+  with an object key `o[x](…)` uses x's default text.
 - Spread (`...x`) takes arrays, (wave 39) iterable objects and (wave 43) strings. Default
   parameter expressions are evaluated at the top of the body, so they can see functions declared
   in the body (ES: a separate parameter scope). `o.k(args)` evaluates the arguments before
@@ -843,7 +864,7 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   runs (as in ES), and a `catch (e)` there rethrows them unseen. `matchAll` returns an array of
   matches (not an iterator); match results are array-like objects (`Array.isArray` is false);
   array `entries`/`keys`/`values` return arrays. `String(re)`/`re + ""` give `[object Object]`
-  (no ToPrimitive through methods; use `re.toString()` or `re.source`). `sort` with a
+  (a regexp's `toString` is built in; use `re.toString()` or `re.source`). `sort` with a
   comparator that is not consistent may order differently from V8 (ES leaves the order
   implementation-defined). `Array(n)` cannot be called and `new Array(n)` is empty.
 - `find`/`some`/`every`/`reduce` with a callback that is not a function throw only when they call

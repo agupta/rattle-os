@@ -25,11 +25,12 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CInst, Value, V
     A_REPLACEALL, A_SEARCH, A_REPEAT, A_PADSTART, A_PADEND, A_LASTINDEXOF, A_TRIMSTART, A_TRIMEND, A_AT,
     A_CODEPOINTAT, A_SORT, A_REVERSE, A_SPLICE, A_SHIFT, A_UNSHIFT, A_FILL, A_FLAT, A_FLATMAP, A_ENTRIES,
     A_KEYS, A_VALUES, A_TRIMLEFT, A_TRIMRIGHT, A_LOCALECOMPARE, A_M_READ_ONLY, A_M_NOT_EXT, A_M_NO_DELETE,
-    N_DEFINEPROPERTY, N_DEFINEPROPERTIES, N_GETOWNPROPDESC, N_GETOWNPROPDESCS, N_SEAL, N_PREVENTEXT, N_ISSEALED, N_ISEXTENSIBLE
+    N_DEFINEPROPERTY, N_DEFINEPROPERTIES, N_GETOWNPROPDESC, N_GETOWNPROPDESCS, N_SEAL, N_PREVENTEXT, N_ISSEALED, N_ISEXTENSIBLE,
+    A_H_TOPRIM, A_VALUEOF, A_M_SYMBOL
 from RattleIntegers.Integer use ltb_ℤ, leb_ℤ, magnitude
 from Rattle.script.specs.Heap use alloc, set_prop, new_str, str_at, tick, kind, count, elem_at, bytes_eq,
     prop_in, prop_at, set_elem, push_elem, pop_elem, proto, mk_prop, attr_prop, lock_level, extensible, def_prop
-from Rattle.script.specs.Numbers use arith_value, strict_eq, num_one
+from Rattle.script.specs.Numbers use arith_value, strict_eq, num_one, is_hidden
 from Rattle.float.specs.Ieee use NAN, is_nan, lt, to_i64, from_nat
 from Rattle.script.specs.Text use num_text
 
@@ -211,6 +212,11 @@ abbrev pub is_string : Value → Bool
 is_string (VStr _) = true
 is_string _ = false
 
+-- (Wave 49) A symbol: a string with the hidden prefix (wave 43).
+abbrev pub is_symbol : {H : Type 0} → St H → Value → Bool
+is_symbol st (VStr s) = is_hidden (str_at st s)
+is_symbol _ _ = false
+
 -- Byte-wise order of strings (ECMAScript compares code units; here strings are bytes).
 abbrev pub bytes_lt : List ℕ → List ℕ → Bool
 bytes_lt [] [] = false
@@ -270,9 +276,10 @@ abbrev pub plus : {H : Type 0} → ℕ → St H → Value → Value → Sem H Do
 plus d st a b =
     then (Some (to_prim d st a)) (λ st1 pa.
     then (Some (to_prim d st1 b)) (λ st2 pb.
-    cond (is_string pa || is_string pb) (Some (concat_text d st2 pa pb))
+    cond (is_symbol st2 pa || is_symbol st2 pb) (Some (type_error st2 A_M_SYMBOL))
+    (cond (is_string pa || is_string pb) (Some (concat_text d st2 pa pb))
         (then (prim_number st2 pa) (λ st3 na.
-         then (prim_number st3 pb) (λ st4 nb. Some (arith st4 P_ADD na nb))))))
+         then (prim_number st3 pb) (λ st4 nb. Some (arith st4 P_ADD na nb)))))))
 
 abbrev pub eq_result : {H : Type 0} → ℕ → Sem H Done → Sem H Done
 eq_result op (Some (st, DNormal (VBool x))) = Some (st, DNormal (VBool (cond (eqb op P_EQ) x (not x))))
@@ -526,6 +533,40 @@ chain_go (suc f) st c v k = chain_link st c v k (λ p w. chain_go f st p w k)
 abbrev pub obj_lookup : {H : Type 0} → St H → ℕ → List ℕ → Option Value
 obj_lookup st c k = own_some st c (prop_in st c k) (chain_go (length st.cells + 1) st c (proto st c) k)
 
+-- ---- (Wave 49) ToPrimitive through methods
+--
+-- ECMAScript's ToPrimitive calls an object's `@@toPrimitive`, else `valueOf` and `toString`
+-- (in an order the hint picks). The operators below leave it UNSPECIFIED when that would call a
+-- function of the script (`user_prim`); otherwise ToPrimitive is `to_prim` above (an object's
+-- default text, which the built-in `toString` methods give).
+
+-- Whether a property found is a function of the script.
+abbrev pub script_fn : {H : Type 0} → St H → Option Value → Bool
+script_fn st (Some (VRef f)) = eqb (kind st f) K_FUN || eqb (kind st f) K_BOUND
+script_fn _ _ = false
+
+-- Whether ToPrimitive of v would call a function of the script: v is an object whose
+-- `@@toPrimitive`, `valueOf` or `toString` (own or inherited) is one.
+abbrev pub user_prim : {H : Type 0} → St H → Value → Bool
+user_prim st (VRef c) = eqb (kind st c) K_OBJ
+    && (script_fn st (obj_lookup st c (str_at st A_H_TOPRIM)) || script_fn st (obj_lookup st c (str_at st A_VALUEOF))
+        || script_fn st (obj_lookup st c (str_at st A_TOSTRING)))
+user_prim _ _ = false
+
+-- Whether operator op on a and b converts an operand through script methods: `===`/`!==` never,
+-- `==`/`!=` an object compared with a primitive other than null and undefined, the others
+-- (`<`, `+`, `-`, …) either operand.
+abbrev pub prim_hook : {H : Type 0} → St H → ℕ → Value → Value → Bool
+prim_hook st op a b =
+    cond (eqb op P_SEQ || eqb op P_SNE) false
+        (cond (eqb op P_EQ || eqb op P_NE)
+            ((user_prim st a && not (is_object b) && not (nullish b)) || (user_prim st b && not (is_object a) && not (nullish a)))
+            (user_prim st a || user_prim st b))
+
+-- A binary operator (`binop`), UNSPECIFIED when an operand converts through script methods.
+abbrev pub binop_hooked : {H : Type 0} → ℕ → St H → ℕ → Value → Value → Sem H Done
+binop_hooked d st op a b = cond (prim_hook st op a b) None (binop d st op a b)
+
 -- Whether object t is on the chain from prototype v of cell c (at most f links).
 abbrev pub has_link : {H : Type 0} → St H → ℕ → Value → ℕ → (ℕ → Value → Bool) → Bool
 has_link st c (VRef p) t rest = ltb p c && eqb (kind st p) K_OBJ && (eqb p t || rest p (proto st p))
@@ -562,12 +603,43 @@ fun_get st c k =
 -- `prototype`, else a method of functions; of a bound, built-in or host function a method of
 -- functions; of a namespace its member; of a number or boolean a method of
 -- numbers or booleans; a TypeError on undefined and null.
+-- (Wave 49) A symbol's description, from its text (the prelude's `Symbol`, wave 43): after the
+-- hidden prefix (3 bytes), `$sym N d` for `Symbol(d)`, `$sym N` for `Symbol()` (none), `$for k`
+-- for `Symbol.for(k)`, `$name` for the well-known `Symbol.name`.
+abbrev pub after_space : List ℕ → Option (List ℕ)
+after_space [] = None
+after_space (c ∷ cs) = cond (eqb c 32) (Some cs) (after_space cs)
+
+abbrev pub sym_desc : List ℕ → Option (List ℕ)
+sym_desc b =
+    cond (eqb (get_or b 3 0) 36 && eqb (get_or b 4 0) 115 && eqb (get_or b 5 0) 121 && eqb (get_or b 6 0) 109
+            && eqb (get_or b 7 0) 32) (after_space (drop 8 b))
+        (cond (eqb (get_or b 3 0) 36 && eqb (get_or b 4 0) 102 && eqb (get_or b 5 0) 111 && eqb (get_or b 6 0) 114
+                && eqb (get_or b 7 0) 32) (Some (drop 8 b))
+            (Some ([ 83, 121, 109, 98, 111, 108, 46 ] ++ drop 4 b)))
+
+abbrev pub or_empty : Option (List ℕ) → List ℕ
+or_empty (Some t) = t
+or_empty None = []
+
+-- `Symbol(description)`: what `String(sym)` and `sym.toString()` give.
+abbrev pub sym_text : List ℕ → List ℕ
+sym_text b = ([ 83, 121, 109, 98, 111, 108, 40 ] ++ or_empty (sym_desc b)) ++ [ 41 ]
+
+abbrev pub desc_value : {H : Type 0} → St H → Option (List ℕ) → St H × Done
+desc_value st None = (st, DNormal VUndef)
+desc_value st (Some t) = string st t
+
+abbrev pub description_key : List ℕ
+description_key = [ 100, 101, 115, 99, 114, 105, 112, 116, 105, 111, 110 ]
+
 abbrev pub get_bytes : {H : Type 0} → St H → Value → List ℕ → St H × Done
 get_bytes st VUndef _ = type_error st A_M_NULL_PROP
 get_bytes st VNull _ = type_error st A_M_NULL_PROP
 get_bytes st (VStr s) k =
-    cond (bytes_eq k length_key) (st, DNormal (count_value (length (str_at st s))))
-        (found_or st (key_index k) (λ i. char_at st s i) (or_object st k (member_in st M_STR string_methods k)))
+    cond (is_hidden (str_at st s) && bytes_eq k description_key) (desc_value st (sym_desc (str_at st s)))
+    (cond (bytes_eq k length_key) (st, DNormal (count_value (length (str_at st s))))
+        (found_or st (key_index k) (λ i. char_at st s i) (or_object st k (member_in st M_STR string_methods k))))
 get_bytes st (VRef c) k =
     cond (eqb (kind st c) K_ARR)
         (cond (bytes_eq k length_key) (st, DNormal (count_value (count st c)))

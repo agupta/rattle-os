@@ -105,8 +105,7 @@ pub fn ev_expr<H: Host>(st: &mut St<H>, p: &Program, env: usize, e: usize, d: us
                 Done::DNormal(v) => v,
                 other => return other,
             };
-            let r = key_get(st, ov, iv, d);
-            return read_got(st, p, ov, r, d);
+            return index_get(st, p, ov, iv, d);
         }
         Node::Call(c, s, n) => return call(st, p, env, c, s, n, d),
         Node::New(c, s, n) => return new_expr(st, p, env, c, s, n, d),
@@ -138,6 +137,21 @@ fn template<H: Host>(st: &mut St<H>, p: &Program, env: usize, s: usize, n: usize
             Done::DNormal(v) => v,
             other => return other,
         };
+        if crate::prim::is_symbol(st, v) {
+            return type_error(st, A_M_SYMBOL);
+        }
+        let v = if crate::prim::user_prim(st, v) {
+            // (Wave 49) ToPrimitive through the script's methods (UNSPECIFIED in the spec).
+            match crate::prim::prim_below(st, p, v, A_STRING_T, d) {
+                Done::DNormal(x) => x,
+                other => return other,
+            }
+        } else {
+            v
+        };
+        if crate::prim::is_symbol(st, v) {
+            return type_error(st, A_M_SYMBOL);
+        }
         let h = put_text(st, &mut out, v, d);
         if h != 0 {
             return Done::DHalt(h);
@@ -288,6 +302,15 @@ fn unary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, x: usize, 
     if op == P_NOT {
         return Done::DNormal(Value::VBool(!truthy(st, v)));
     }
+    let v = if crate::prim::user_prim(st, v) {
+        // (Wave 49) ToPrimitive through the script's methods (UNSPECIFIED in the spec).
+        match crate::prim::prim_below(st, p, v, A_NUMBER_T, d) {
+            Done::DNormal(x) => x,
+            other => return other,
+        }
+    } else {
+        v
+    };
     let n = match to_number(st, v, d) {
         Done::DNormal(n) => n,
         other => return other,
@@ -328,7 +351,17 @@ fn place<H: Host>(st: &mut St<H>, p: &Program, env: usize, t: usize, d: usize) -
                 other => return Err(other),
             };
             match ev_expr(st, p, env, i, d) {
-                Done::DNormal(v) => Ok(Place::PKey(ov, v)),
+                Done::DNormal(v) => {
+                    if crate::prim::user_prim(st, v) {
+                        // (Wave 49) ToPropertyKey through the script's methods (UNSPECIFIED).
+                        match crate::prim::prim_below(st, p, v, A_STRING_T, d) {
+                            Done::DNormal(k) => Ok(Place::PKey(ov, k)),
+                            other => Err(other),
+                        }
+                    } else {
+                        Ok(Place::PKey(ov, v))
+                    }
+                }
                 other => Err(other),
             }
         }
@@ -465,6 +498,15 @@ fn update<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, pre: bool
             other => other,
         };
     }
+    let old = if crate::prim::user_prim(st, old) {
+        // (Wave 49) ToNumber through the script's methods (UNSPECIFIED in the spec).
+        match crate::prim::prim_below(st, p, old, A_NUMBER_T, d) {
+            Done::DNormal(v) => v,
+            other => return other,
+        }
+    } else {
+        old
+    };
     let n = match to_number(st, old, d) {
         Done::DNormal(v) => v,
         other => return other,
@@ -539,7 +581,7 @@ fn binary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, a: usize,
     if op == OP_INSTANCEOF {
         return instance_of(st, va, vb);
     }
-    binop(st, op, va, vb, d)
+    crate::prim::binop_hooked(st, p, op, va, vb, d)
 }
 
 fn logic<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, a: usize, b: usize, d: usize) -> Done
@@ -613,7 +655,7 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
             Done::DNormal(v) => v,
             other => return other,
         };
-        let r = match binop(st, op_of(op), ov, v, d) {
+        let r = match crate::prim::binop_hooked(st, p, op_of(op), ov, v, d) {
             Done::DNormal(v) => v,
             other => return other,
         };
@@ -626,7 +668,7 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
         Done::DNormal(v) => v,
         other => return other,
     };
-    let r = match binop(st, op_of(op), old, v, d) {
+    let r = match crate::prim::binop_hooked(st, p, op_of(op), old, v, d) {
         Done::DNormal(v) => v,
         other => return other,
     };
@@ -687,6 +729,24 @@ fn accessor_call<H: Host>(st: &mut St<H>, p: &Program, acc: Value, which: usize,
 }
 
 /// A member read's outcome r, but for an accessor its getter's result (called with `this`).
+/// `o[k]` for the values o and k (`specs.index_get`): ToPropertyKey through the script's methods
+/// first if k has them (UNSPECIFIED there), then the read.
+fn index_get<H: Host>(st: &mut St<H>, p: &Program, o: Value, k: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.index_get H-Host.answer d st.old o k) }
+{
+    if crate::prim::user_prim(st, k) {
+        let pk = match crate::prim::prim_below(st, p, k, A_STRING_T, d) {
+            Done::DNormal(x) => x,
+            other => return other,
+        };
+        let r = key_get(st, o, pk, d);
+        return read_got(st, p, o, r, d);
+    }
+    let r = key_get(st, o, k, d);
+    read_got(st, p, o, r, d)
+}
+
 fn read_got<H: Host>(st: &mut St<H>, p: &Program, this: Value, r: Done, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.got (st.old, r)) }
