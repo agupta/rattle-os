@@ -424,6 +424,20 @@ Every function equals its spec function (`ensures { result ≡ specs.… }`), an
   holds (the visible text in document order, as `covered` says for plain pages) is **not**
   proved for pages with the new features: a table's captions come first, an absolutely
   positioned box's text after its run's.
+- Wave 59, about `specs.layout_full`'s pieces (`lemmas/Geom.antt`; lemmas, not `ensures`
+  clauses, since they speak of a table's cells and a positioned box inside the spec):
+  - **`cells-apart`**: two cells of a row, the first in column c1 spanning up to column b1 ≤ c2,
+    the second in column c2, get slots (left `t_colx colw ncol sp` at the column, width `rc_wk`,
+    as `row_cell` uses them) with `x1 + w1 + spacing ≤ x2`, when column c2 starts below 2^40;
+    via `colx-at` (the positions are `cxp`: spacing, then each column and a spacing) and
+    `cxp-sum`/`cs-run` (no saturation below 2^40). That `t_scan` gives the cells of a row such
+    columns is not proved (it is how `col_add` numbers them).
+  - **`row_one-y`**, **`rows-ordered`**: the next row starts at `s32 (s32 (y + rh) + s32 sp)`
+    with `rh` the row's height (its frame is at y with that height), which is `y + rh + sp`
+    below 2^32 - 1: rows are stacked in order, apart by the spacing.
+  - **`abs_x-left`**: with `left` = L px, an absolutely positioned box's border box starts at
+    `cb.x + L + margin-left` (its margin box at the containing block's padding edge + L), below
+    2^32 - 1; **`abs_u-width`**: with `width` given, its content width is `used_w`.
 - Wave 56: `layout_full`'s clauses **`plain`**, **`placed`**, **`covered`**, **`floats`**,
   **`clear`**, each conditional on `specs.plain items ≡ true` (`specs/Compose.antt`: no element
   with `display` 2 or ≥ 5 and no `position` other than static): then the result is
