@@ -195,6 +195,62 @@ The hand-over of script's README (wave 39): dom keeps no promise machinery of it
   the tick's `EVENT_STEPS` and calls `drain` when `pending_jobs() > 0`, before the timers that are
   due (which then share those steps), so a cut drain goes on at the next tick.
 
+### Wave 54 (webapi): the engine hand-over, storage, web globals (`src/page.rt`, `src/host.rt`, `src/store.rt`, `src/webprelude.rt`, `specs/Store.antt`, `specs/Host.antt`)
+
+```
+pub fn set_store(e: &mut Engine<DomHost>, local: Vec<Pair>, session: Vec<Pair>)       // ensures spent
+pub fn take_store(e: &mut Engine<DomHost>) -> (Option<Vec<Pair>>, Option<Vec<Pair>>)   // ensures spent
+pub fn set_seed(e: &mut Engine<DomHost>, seed: u64)                                    // ensures spent
+pub fn st_find(ps: &[Pair], k: &[u8]) -> Option<Vec<u8>>        // specs.st_find
+pub fn st_set(ps: Vec<Pair>, k: &[u8], v: &[u8]) -> Vec<Pair>   // specs.st_set
+pub fn st_drop(ps: Vec<Pair>, k: &[u8]) -> Vec<Pair>            // specs.st_drop
+pub fn st_key(ps: &[Pair], v: Value) -> Option<Vec<u8>>         // specs.st_key
+pub fn copy_pairs(ps: &[Pair]) -> Vec<Pair>
+pub struct Store { pub local: Vec<Pair>, pub session: Vec<Pair>, pub dirty: bool, pub sdirty: bool }
+DomHost gains: pub store: Store, pub ready: Vec<u8>, pub seed: u64
+pub const LS_REL, SS_REL, STORE_ITEMS (64), STORE_KEY (256), STORE_VALUE (4096), ID_RANDOM (8)
+```
+
+- **The hand-over (item 1).** Scripts run with `Engine::enter_script`, listeners and timers with
+  `Engine::enter_call`; after each, `after_entry` reports its error line, and unless a budget ran
+  out or the script did not parse, `drain` runs the queue with `run_jobs`. A job's error is the
+  job's (`promise job: uncaught: …`, `promise job: out of steps`), not the script's or listener's
+  that queued it. After a drain that finished, `unhandled` takes `Engine::take_unhandled()` and
+  logs each as `Uncaught (in promise) TEXT` (nav shows log lines as `console:` lines). A failed
+  `fetch` is rejected with `Engine::reject(p, v)` where v is a real `TypeError("Failed to fetch:
+  why")` made by `__type_error` (wave 41's `__fail` adoption is gone); an answer settles p with
+  `Engine::settle(p, Reply::RVal(response))`. nav sets the engine clock with `Engine::set_time`:
+  the RTC at load (ms) plus the page's clock at each tick, so `Date.now()` and `new Date()` are
+  real time. The `spent`/`budget` clauses of `run_script`, `run_at`, `run_timer`, `drain`,
+  `net_done`, `load_page` and `engine_for` are kept word for word.
+- **Storage (item 3).** `localStorage` (`HOST_OBJ + LS_REL`) and `sessionStorage`
+  (`HOST_OBJ + SS_REL`), globals and `window.` properties. `getItem(k)` (null if absent),
+  `setItem(k, v)` (throws `QuotaExceededError` and changes nothing past the limits: a key over
+  256 bytes, a value over 4096, or a 65th pair), `removeItem(k)`, `clear()`, `key(i)` (null out
+  of range), `length`, and named properties (`localStorage.x` reads, `localStorage.x = v` is
+  `setItem` except that past the limits nothing happens and nothing is thrown). Pairs keep the
+  order they were first set. The browser gives the page its origin's pairs with `set_store`
+  (nav: `persist::page_pairs`) and takes the changed ones with `take_store` after each task.
+- **Web globals (item 2).** `document.readyState` (`loading` while the scripts run,
+  `interactive` from `DOMContentLoaded`, `complete` from `load`: `load_end`, which `load_page` now
+  calls) and `document.forms`/`images`/`scripts`/`links` (`specs.doc_get`); `Math.random` (host
+  function `ID_RANDOM`: xorshift64 seeded by the browser with `set_seed`, `specs.rand_reply`).
+  Script code, `gen/web_prelude.js` (written into `src/webprelude.rt` by `gen/webprelude.py`),
+  run by `engine_for` after `NET_PRELUDE`: `self` and `globalThis` (= `window`), `navigator`
+  (`userAgent` `rattle-os`, `language` `en-US`, `onLine` true), `performance.now()`,
+  `console.info/warn/error/debug/trace/dir/table/assert/group/groupCollapsed/groupEnd` (every
+  method is a log line; `group` indents later lines by two spaces), extra arguments of
+  `setTimeout`/`setInterval`, `requestAnimationFrame` (a 16 ms timer given `performance.now()`)
+  and `cancelAnimationFrame`, `Event` and `CustomEvent` (`type`, `bubbles`, `cancelable`,
+  `detail`, `preventDefault`), `encodeURIComponent`/`encodeURI`/`decodeURIComponent`/
+  `decodeURI`/`escape`/`unescape`, `atob`/`btoa`, `TextEncoder`/`TextDecoder` (arrays of bytes),
+  `crypto.getRandomValues`/`randomUUID` (from `Math.random`), `URL` (absolute or against a base:
+  RFC 3986 resolution, `href`, `protocol`, `host`, `hostname`, `port`, `pathname`, `search`,
+  `hash`, `origin`, `searchParams`, `toString`, `toJSON`; the scheme's default port dropped) and
+  `URLSearchParams` (`get`, `getAll`, `has`, `set`, `append`, `delete`, `sort`, `forEach`,
+  `keys`/`values`/`entries` as arrays, `size`, `toString`; changes write back to the `URL`'s
+  `search`).
+
 ### Demo (`demo/`)
 
 `demo` reads a page on stdin. It prints the page serialized after its scripts ran, then
@@ -299,6 +355,16 @@ Where these rules differ from the HTML standard (and so from a browser):
   `after` takes the next sibling when called as its reference, so passing that sibling throws.
 - The byte budget charges every new value. Replacing an attribute adds the size of the new data,
   and nothing is given back.
+- (Wave 54) `globalThis` and `self` are `window`, the host object: `globalThis.x = 1` is ignored
+  and a global `var` is not a property of `window`. `String(x)`, `'' + x` and templates of a
+  `URL` or `URLSearchParams` give `[object Object]` (the engine's ToString of an object never
+  calls a class's `toString`; script would need ToPrimitive to call it): use `.href` or
+  `.toString()`. `TextEncoder.encode` returns an array (no typed arrays). `console.table` logs
+  the JSON text. `document.links` lists every `a` element (with or without `href`), no `area`.
+  `typeof localStorage.getItem` is `"undefined"` (a property read is a named item; the call
+  works). `QuotaExceededError` is an `Error` whose message is that name. `requestAnimationFrame`
+  is a 16 ms timer, not tied to painting. `crypto` uses `Math.random`'s generator (xorshift64
+  seeded from the session's entropy and clock), not a cryptographic one.
 
 ## Browser wiring (wave 29: done in nav)
 
@@ -411,6 +477,14 @@ That answer is written with the abstract operations above:
   `setInterval`: `add_timer` with `every`; `clearTimeout`/`clearInterval`: `clear_timer`;
   `removeEventListener`: `unlisten`; `listen` now skips duplicates (`l_any`);
   `currentTarget` and `stopImmediatePropagation` in `ev_get`/`ev_method`.
+- (Wave 54) Storage: reads `get_rel2` gained `LS_REL`/`SS_REL` (`store_get`) and `get_rel`'s
+  window branch `win_get` (`localStorage`, `sessionStorage`); writes `set_rel3` gained
+  `store_set`; methods `method_rel3` gained `store_method` (`st_find`, `st_set`, `st_drop`,
+  `st_key`, `store_fits`, `with_area`). The document: `get_rel` for node 0 goes through `doc_get`
+  (`readyState`, `forms`, `images`, `scripts`, `links`, then `node_get` as before). The contract
+  gained `eqb id ID_RANDOM` (`rand_reply`) before its last case. Each is a restatement by
+  addition: every key and id that answered before answers as before (the new cases only replace
+  `RUndef`/unchanged-host fall-throughs for keys and objects that had none).
 - (Wave 41) `__fetch` (`ID_FETCH`): `fetch_send` (`host-impl-DomHost-fetch_send`): the request
   is exactly `net_send`'s on the arguments after the promise, and the promise is kept with the
   id the request got (`h.net.next`); past the budget a `TypeError` and nothing kept. The
@@ -527,7 +601,19 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   structural checks. `nesting_rules` and `builds_a_tree` cover the rules above.
 - **Same page**: `html::page(serialize(build(tokenize(p)))) == html::page(p)`. The test is
   `page_unchanged_corpus`, comparing `doc::print` text. There are 0 differences on the 12 pages.
-- **Scripts against node**: `script_corpus_matches_node` checks 23 script pages (wave 41: 21-22 added; wave 47: 23-kin, sibling selectors in querySelectorAll, matches and closest, refdom.js given `+`, `~`, :first-child, :last-child, :only-child, :nth-child(N), :nth-last-child(N)) in
+- (Wave 54) **Corpus pages 24-25**: `24-globals` (readyState through the load, the
+  collections, every console method and `group` indentation, `self`, `navigator`,
+  `performance`, `URL` resolution and parts, `searchParams` written back, `URLSearchParams`, an
+  invalid URL's `TypeError`, the `encodeURI` family, `atob`/`btoa`, `TextEncoder`/`TextDecoder`,
+  `crypto`, `CustomEvent`, a timer's extra arguments, `requestAnimationFrame`) and `25-storage`
+  (setItem, named properties, length, key, removeItem, the 4096-byte limit, sessionStorage,
+  clear) against `gen/refdom.js`, which now gives node's own `URL`, `URLSearchParams`, `atob`,
+  `btoa`, `Event`, `CustomEvent` and a `Storage` with dom's limits: 25 pages, 0 differences.
+  Hand cases: `page_engine_handover` (a job's error, `Uncaught (in promise)`, the `TypeError` of a
+  failed fetch, `set_time`, a throwing listener's job), `page_storage` (the given pairs, methods
+  and properties, what `take_store` gives, the quota), `page_random_ready` (`Math.random` in
+  [0, 1) and the same for the same seed, `readyState`).
+- **Scripts against node**: `script_corpus_matches_node` checks 25 script pages (wave 54: 24-25; wave 41: 21-22 added; wave 47: 23-kin, sibling selectors in querySelectorAll, matches and closest, refdom.js given `+`, `~`, :first-child, :last-child, :only-child, :nth-child(N), :nth-last-child(N)) in
   `corpus/script/` (text, attributes, classList, create/insert/remove, selectors, events with
   bubbling, preventDefault and stopPropagation, timer order, DOMContentLoaded and load, errors and
   external scripts, the tree rules, forms, children, a counter, a todo list, alert). Each page,
@@ -612,8 +698,8 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   that `sf_go`'s fuel suffices, neither of which exists. It is tested on corpus page 18 and in
   `edits`.
 - (Wave 35) `outerHTML` set, `innerText` with layout, live collections, `passive`/`signal`
-  listener options, `MutationObserver`, `event.eventPhase`, `requestAnimationFrame`: not
-  done.
+  listener options, `MutationObserver`, `event.eventPhase`: not done (wave 54 added
+  `requestAnimationFrame` as a timer).
 - (Wave 29) **`serialize` (implied end tags omitted)** has no spec; the browser uses
   `serialize_full`, which has one. That `ser_full`'s fuel suffices for every tree is not proved
   (if it ran out, the walk would stop early: the spec states the code's output exactly either
@@ -624,14 +710,21 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
 - (Wave 38) **The prelude** (`fetch`, `Response`, `XMLHttpRequest`) is script source with no
   spec: its results are tested only. Synchronous XHR is not done. (Wave 41: promises, their order
   and `JSON.parse` are now the engine's, with script's specs and proofs.)
-- (Wave 41) **Unhandled rejections are not reported** (no `web: console: Uncaught (in promise)
-  …` line): the engine does not expose them (script's README lists them as not reported), and
-  dom cannot see a promise's hidden state. Needed from script: a way to learn the rejections
-  still unhandled after a drain (for example `Engine::take_unhandled() -> Vec<Value>`).
-- (Wave 41) **A rejection by value**: `Engine::settle` rejects only with an `Error` of a message
-  (`Reply::RThrow`), so a failed `fetch` is settled with a rejected promise that p adopts (two
-  jobs more; no other job is queued at that point, so no order a page can see changes). A
-  `Reply` that rejects with a given value would remove this.
+- (Wave 41, done in wave 54) Unhandled rejections are reported (`Uncaught (in promise) …`) and a
+  failed fetch rejects by value (`Engine::reject`).
+- (Wave 54) **Not done from the brief's item 2**: `history.pushState`/`replaceState`/`state`,
+  `popstate`/`hashchange`, `location` setters other than `href`, `document.createEvent` and
+  `dispatchEvent`, and the theorem that `new URL(r, b).href` is nav's `resolve b r`. The
+  obstacles: a host call cannot call back into the engine (script's `Host::call` returns a
+  `Reply`), so `dispatchEvent` cannot run listeners inside the call; methods cannot be added to
+  host objects (`history`, `location`, nodes) from script code; dom cannot depend on nav, so
+  `URL` is the prelude's own JavaScript (tested against node's `URL` on corpus page 24, not
+  proved equal to `resolve`); same-document navigation would need nav to change the address
+  without a load. The prelude's JavaScript has no spec: its results are tested only.
+- (Wave 54) **Item 4 (input events and geometry) is not done**: keyboard/mouse/focus/input/
+  submit/scroll/resize events from gweb, `focus`/`blur`/`click`/`submit`/`reset`,
+  `getBoundingClientRect` and the size properties, `innerWidth`/`scrollTo`/`scrollY`,
+  `matchMedia`.
 - (Wave 41) **No theorem about `net_done` and `drain`** beyond `spent`: that the promise settled
   is the one `fetch` returned for that id is by construction (`waits` filled by the proved
   `fetch_send`, taken by `take_wait`), not stated. A job that throws inside the drain that ends a
