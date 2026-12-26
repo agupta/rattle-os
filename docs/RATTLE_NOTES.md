@@ -1981,3 +1981,13 @@ From `image` on the display:
   at entry `now.args.ws.old`; a by-value `Vec` argument read in the loop is `now.args.ws`.
 - **(csskin) Edits while a long `rbuild test` runs can land in it** (or not): when you start a
   new item during a run, either wait or rerun afterwards before you commit.
+- **(csskin) A `refl` that needs `[] ++ x ≡ x` under a function of `[]`**: `sy_ws w [] ++ [s]`
+  does not compute away the `[] ++` when the spec is `f w xs ++ [s]`, and `rw` cannot find a
+  computed-away subterm. Fold the trailing element into the recursive spec instead
+  (`sy_wsa w [] s = [s]`, `sy_wsa w (x ∷ r) s = … ∷ sy_wsa w r s`); the nil case is then `refl`.
+  State such lemmas over an abstract value (`x : Sheet`) so checking them computes no sheet.
+- **(csskin) `&v[..n]` with `n ≤ len` ensuring `take n v.now`**: add `take_of_length-le` to the
+  ruleset (as `set_of_length-le`); `drop` is proved by default.
+- **(csskin) `rw` under a tuple's projections**: when the goal shows `(f p).0` and `(f p).1`
+  separately, `rw (e)` with `e : f p ≡ q` fails; use
+  `ap (λ (p : A × B). (…, p.0, p.1)) e` instead.
