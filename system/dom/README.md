@@ -589,6 +589,11 @@ with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the 
 | M31 (wave 47) | `before_of` appends each sibling instead of putting it in front (`acc.push(e)`) | `query-impl-Dom-before_of` invariant fails |
 | M32 (wave 47) | `kin_at` counts all the parent's children (`kids_of(p).len()`) | `query-impl-Dom-kin_at` fails |
 | M33 (wave 47) | `query_selector_all` tests with no kin (`any_match_k(.., &[])`) | `query_selector_all` invariant fails |
+| W1 (wave 54) | `after_entry` adds a step before `drain` | `page-after_entry` (`spent`) fails |
+| W2 (wave 54) | `st_set` never marks the key found (so it appends a second pair) | `store-st_set` fails |
+| W3 (wave 54) | `store_fits` allows a 65th pair (`<=`) | `host-impl-DomHost-store_fits` fails |
+| W4 (wave 54) | `document.forms` lists `img` elements | `host-impl-DomHost-doc_get` fails |
+| W5 (wave 54) | `rand_next` shifts by 12, not 13 | `host-rand_next` fails |
 | T1 (wave 41, not a proof) | `take_wait` takes the first promise whatever the id | the build passes; `page_network` and `page_async_network` fail |
 | T2 (wave 41, not a proof) | nav's `script_tick` never resumes waiting jobs | the build passes; nav's `promise_jobs_resume_on_ticks` fails |
 

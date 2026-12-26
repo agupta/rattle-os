@@ -2285,3 +2285,28 @@ From `image` on the display:
   mode the program paints in (`render_demo --vh 712 --scroll Y`: the viewport only) and compose
   the rest (chrome, focus ring, pointer) in the rig from the spec; then a dump differs by zero
   pixels or the first differing pixels say which layer is wrong.
+
+## Wave 54 (webapi)
+
+- `as` is a reserved word in AnTT: a pattern variable named `as` (`(a ∷ as)`) is a parse error far
+  from the cause; name it `rest`.
+- A numeral on both sides of `≡` under `cond` (`cond a 1 0 ≡ cond c 1 0`) has no type: write
+  `◌≡◌ {A = ℕ} (cond a 1 0) (cond c 1 0)`.
+- A lemma helper that `grind` must look into (`psmall`) has to be `abbrev`; a plain definition is
+  opaque to it (the error says "write `unfolding psmall`" or "did not look into").
+- `rw e t` fails with "no occurrence" when the goal already computes `e`'s left side away (a
+  `get_or` of a literal list): pass `t` as it is.
+- Adding a loop to a function that already has a record in `proofs/Invariants.antt` makes that
+  record miss fields (`loop-k`, `loop-k-measure`); a small helper function with no clauses needs
+  none.
+- A new field in a struct with a `ghost` invariant (nav's `Persist`) or a new struct field
+  read by many clauses is cheap when the clauses use `record self.old { .. }`; a spec function
+  gaining an argument (`profile_of`, `saved_profile`) is a restatement every caller must follow.
+- script's host table is positional (`NAMES[id]`): to add a host function after one bound
+  another way (`ID_FETCH`, `bind_async`), put that name at its index too; `bind_async` rebinds
+  it. `Math.random` is a host name like any other (`b"Math.random"`).
+- Script code cannot add properties to host objects (`VHost`): set on one goes to `Host::call`.
+  The engine's ToString of an object never calls a class's `toString` (`String(url)` is
+  `[object Object]`).
+- dom's demo `#full` mode and the dom tests embed `corpus/script/*.expected`: after
+  `gen/check.sh` writes them, run `python3 gen/pages.py`.

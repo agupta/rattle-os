@@ -134,6 +134,10 @@ unproved goal.
 * **The save plan equals its spec**: `save_plan` clause `value`: the list is
   `specs.save_plan end file dir` (`specs/Save.antt`).
 
+Mutation checks (wave 54; each built, failed, restored): `set_area` without the 16-origin check
+(`set_area_value` fails); `rd_profile` reading a storage section in a version 1 file
+(`rd_profile` fails).
+
 These are lemmas, not code clauses: `corrupt-rejected` and `crc-detects` (about the specs, which
 the code equals by `value`).
 
