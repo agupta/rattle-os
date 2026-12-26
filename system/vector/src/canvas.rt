@@ -1,0 +1,773 @@
+//! A canvas-like drawing state over a pixmap: save/restore, transforms, fill and stroke styles,
+//! the current path, fill/stroke/clip, rectangles, images and pixel access.
+//!
+//! Every drawing call ends in `fill` (proved ≡ `specs.fill_px`) with a shade built here; the
+//! glue (matrix inversion, i64 conversions, clip masks, image data) is proved safe and tested,
+//! not specified.
+
+use crate::geom::{apply, compose, cossin};
+use crate::paint::isqrt;
+use crate::stroke::stroke_edges;
+use crate::text::{text_pts, text_width};
+use font::Face;
+use crate::{fill, fill_edges, Clip, Edge, Mat, Path, Pixmap, Shade, Stop, PP};
+
+const K: u64 = 2147483648;
+const Z: u64 = 4294967296;
+const LIM: u64 = 8589934592;
+
+/// A user coordinate, 1/256 px as i64, biased by 2^32 and cut to [0, 2^33].
+pub fn bz(v: i64) -> u64
+    ensures { result ≤ 8589934592 }
+{
+    let t = v as i128 + 4294967296;
+    if t < 0 {
+        0
+    } else if t > 8589934592 {
+        8589934592
+    } else {
+        t as u64
+    }
+}
+
+/// A 16.16 value (scale, angle in radians, matrix entry) as i64, biased by 2^31, cut to [0, 2^32].
+pub fn bk(v: i64) -> u64
+    ensures { result ≤ 4294967296 }
+{
+    let t = v as i128 + 2147483648;
+    if t < 0 {
+        0
+    } else if t > 4294967296 {
+        4294967296
+    } else {
+        t as u64
+    }
+}
+
+fn min2(a: u64, b: u64) -> u64
+    ensures { result ≡ min a b }
+{
+    if a < b { a } else { b }
+}
+
+/// a · b for a, b ≤ 2^33.
+fn mul33(a: u64, b: u64) -> u128
+    requires { (a ≤ 8589934592) × (b ≤ 8589934592) }
+    ensures { result ≡ a * b }
+    ensures small { result ≤ 73786976294838206464 }
+{
+    a as u128 * b as u128
+}
+
+/// A signed number as sign and magnitude.
+#[derive(Clone, Copy)]
+struct Sg {
+    neg: bool,
+    mag: u128,
+}
+
+/// `v - base` as sign and magnitude.
+fn off(v: u64, base: u64) -> Sg
+    ensures { result.mag ≤ v + base }
+{
+    if v < base { Sg { neg: true, mag: (base - v) as u128 } } else { Sg { neg: false, mag: (v - base) as u128 } }
+}
+
+/// The product of two offsets, each ≤ 2^33 in size.
+fn smul(a: u64, abase: u64, b: u64, bbase: u64) -> Sg
+    requires { (a ≤ 8589934592) × (abase ≤ 8589934592) × (b ≤ 8589934592) × (bbase ≤ 8589934592) }
+    ensures { result.mag ≤ 73786976294838206464 }
+{
+    let x = off(a, abase);
+    let y = off(b, bbase);
+    let xm = if x.mag < 8589934592 { x.mag as u64 } else { 8589934592 };
+    let ym = if y.mag < 8589934592 { y.mag as u64 } else { 8589934592 };
+    Sg { neg: x.neg != y.neg, mag: mul33(xm, ym) }
+}
+
+/// p - q.
+fn ssub(p: Sg, q: Sg) -> Sg
+    requires { (p.mag ≤ 73786976294838206464) × (q.mag ≤ 73786976294838206464) }
+    ensures { result.mag ≤ 147573952589676412928 }
+{
+    if p.neg == q.neg {
+        if p.mag >= q.mag { Sg { neg: p.neg, mag: p.mag - q.mag } } else { Sg { neg: !p.neg, mag: q.mag - p.mag } }
+    } else {
+        Sg { neg: p.neg, mag: p.mag + q.mag }
+    }
+}
+
+/// base + n / d, rounded to nearest, cut to [0, top].
+fn rebias(n: Sg, d: Sg, base: u64, top: u64) -> u64
+    requires {
+        (0 < d.mag) × (n.mag < 1267650600228229401496703205376) × (d.mag < 1267650600228229401496703205376)
+          × (base ≤ 8589934592) × (top ≤ 8589934592)
+    }
+{
+    let q = (n.mag * 2 + d.mag) / (d.mag * 2);
+    let neg = n.neg != d.neg;
+    if neg {
+        if q >= base as u128 { 0 } else { base - q as u64 }
+    } else if q >= top as u128 {
+        top
+    } else {
+        min2(base + q as u64, top)
+    }
+}
+
+/// The inverse of the matrix (device to user space), if it has one.
+pub fn invert(m: &Mat) -> Option<Mat> {
+    let a = min2(m.a, Z);
+    let b = min2(m.b, Z);
+    let c = min2(m.c, Z);
+    let d = min2(m.d, Z);
+    let e = min2(m.e, LIM);
+    let f = min2(m.f, LIM);
+    // det = A D - B C, in units of 2^-32
+    let det = ssub(smul(a, K, d, K), smul(b, K, c, K));
+    if det.mag == 0 {
+        return None;
+    }
+    // a' = D 2^32 / det, b' = -B 2^32 / det, c' = -C 2^32 / det, d' = A 2^32 / det (16.16)
+    let sa = off(d, K);
+    let sb = off(b, K);
+    let sc = off(c, K);
+    let sd = off(a, K);
+    let na = rebias(Sg { neg: sa.neg, mag: sa.mag * 4294967296 }, det, K, Z);
+    let nb = rebias(Sg { neg: !sb.neg, mag: sb.mag * 4294967296 }, det, K, Z);
+    let nc = rebias(Sg { neg: !sc.neg, mag: sc.mag * 4294967296 }, det, K, Z);
+    let nd = rebias(Sg { neg: sd.neg, mag: sd.mag * 4294967296 }, det, K, Z);
+    // e' = (C F - D E) 2^16 / det, f' = (B E - A F) 2^16 / det (24.8)
+    let ne = ssub(smul(c, K, f, Z), smul(d, K, e, Z));
+    let nf = ssub(smul(b, K, e, Z), smul(a, K, f, Z));
+    let ee = rebias(Sg { neg: ne.neg, mag: ne.mag * 65536 }, det, Z, LIM);
+    let ff = rebias(Sg { neg: nf.neg, mag: nf.mag * 65536 }, det, Z, LIM);
+    Some(Mat { a: na, b: nb, c: nc, d: nd, e: ee, f: ff })
+}
+
+/// How much the matrix scales lengths, 16.16: the square root of |det| (exact for rotations
+/// and uniform scales; for other matrices a mean).
+pub fn length_scale(m: &Mat) -> u64 {
+    let a = min2(m.a, Z);
+    let b = min2(m.b, Z);
+    let c = min2(m.c, Z);
+    let d = min2(m.d, Z);
+    let det = ssub(smul(a, K, d, K), smul(b, K, c, K));
+    isqrt(det.mag)
+}
+
+/// v · s / 65536, rounded, cut to 2^40.
+fn by_scale(v: u64, s: u64) -> u64 {
+    let p = (min2(v, 1 << 40) as u128 * min2(s, 1 << 40) as u128 + 32768) / 65536;
+    if p < (1 << 40) { p as u64 } else { 1 << 40 }
+}
+
+/// The edges of the stroke of path points `qs` under the state (width, caps, joins, miter limit,
+/// dashes), all lengths scaled by the matrix's `length_scale`.
+pub fn stroke_of(st: &State, qs: &[PP]) -> Vec<Edge> {
+    let s = length_scale(&st.m);
+    let hw = by_scale(st.width, s) / 2;
+    let mut dash = Vec::new();
+    for &d in st.dash.as_slice() {
+        dash.push(by_scale(d, s));
+    }
+    // an odd-length pattern is repeated once (as canvas does)
+    if dash.len() % 2 == 1 {
+        let mut again = Vec::new();
+        for &d in dash.as_slice() {
+            again.push(d);
+        }
+        for &d in again.as_slice() {
+            dash.push(d);
+        }
+    }
+    stroke_edges(qs, hw, st.cap, st.join, st.miter, &dash, by_scale(st.dash_off, s))
+}
+
+/// A fill or stroke style, in user space: `kind` as `Shade`'s (0 colour, 1 linear, 2 radial,
+/// 3 pattern), points and radii biased (`bz`).
+#[derive(Clone, Drop)]
+pub struct Style {
+    pub kind: u32,
+    pub color: u32,
+    pub x0: u64,
+    pub y0: u64,
+    pub x1: u64,
+    pub y1: u64,
+    pub r0: u64,
+    pub r1: u64,
+    pub stops: Vec<Stop>,
+    pub img: Vec<u32>,
+    pub iw: u64,
+    pub ih: u64,
+    pub rx: bool,
+    pub ry: bool,
+}
+
+impl Style {
+    /// A solid colour 0xAARRGGBB (not premultiplied).
+    pub fn color(c: u32) -> Style {
+        Style {
+            kind: 0,
+            color: c,
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+            r0: 0,
+            r1: 0,
+            stops: Vec::new(),
+            img: Vec::new(),
+            iw: 0,
+            ih: 0,
+            rx: false,
+            ry: false,
+        }
+    }
+
+    /// createLinearGradient(x0, y0, x1, y1) (1/256 px).
+    pub fn linear(x0: i64, y0: i64, x1: i64, y1: i64) -> Style {
+        let mut s = Style::color(0);
+        s.kind = 1;
+        s.x0 = bz(x0);
+        s.y0 = bz(y0);
+        s.x1 = bz(x1);
+        s.y1 = bz(y1);
+        s
+    }
+
+    /// createRadialGradient with one centre (x, y): radii r0 to r1 (1/256 px).
+    pub fn radial(x: i64, y: i64, r0: u64, r1: u64) -> Style {
+        let mut s = Style::color(0);
+        s.kind = 2;
+        s.x0 = bz(x);
+        s.y0 = bz(y);
+        s.r0 = r0;
+        s.r1 = r1;
+        s
+    }
+
+    /// createPattern(image, repetition): repeating across if `rx`, down if `ry`.
+    pub fn pattern(img: &Pixmap, rx: bool, ry: bool) -> Style {
+        let mut s = Style::color(0);
+        s.kind = 3;
+        s.img = img.pixels.clone();
+        s.iw = img.width as u64;
+        s.ih = img.height as u64;
+        s.rx = rx;
+        s.ry = ry;
+        s
+    }
+
+    /// addColorStop(offset 0..65536, colour): kept in order of offset, a tie after the others.
+    pub fn add_stop(&mut self, off: u64, color: u32) {
+        let o = min2(off, 65536);
+        let mut out = Vec::new();
+        let mut placed = false;
+        for &s in self.stops.as_slice() {
+            if !placed && o < s.off {
+                out.push(Stop { off: o, color: color });
+                placed = true;
+            }
+            out.push(s);
+        }
+        if !placed {
+            out.push(Stop { off: o, color: color });
+        }
+        self.stops = out;
+    }
+}
+
+/// Line caps and joins (`stroke`).
+pub const CAP_BUTT: u32 = 0;
+pub const CAP_ROUND: u32 = 1;
+pub const CAP_SQUARE: u32 = 2;
+pub const JOIN_MITER: u32 = 0;
+pub const JOIN_ROUND: u32 = 1;
+pub const JOIN_BEVEL: u32 = 2;
+
+/// The drawing state that save/restore keep.
+#[derive(Clone, Drop)]
+pub struct State {
+    pub m: Mat,
+    pub fill: Style,
+    pub stroke: Style,
+    pub alpha: u32,
+    pub op: u32,
+    pub smooth: bool,
+    /// Line width, 1/256 px.
+    pub width: u64,
+    pub cap: u32,
+    pub join: u32,
+    /// The miter limit, 16.16.
+    pub miter: u64,
+    /// Dash lengths (1/256 px) and offset; empty: solid.
+    pub dash: Vec<u64>,
+    pub dash_off: u64,
+    /// The clip mask: one byte per pixel; empty: no clip.
+    pub clip: Vec<u8>,
+    /// Text size in pixels.
+    pub font_px: u32,
+    /// textAlign: 0 start (left), 1 center, 2 end (right).
+    pub align: u32,
+}
+
+pub const IDENTITY: Mat = Mat { a: 2147549184, b: 2147483648, c: 2147483648, d: 2147549184, e: 4294967296, f: 4294967296 };
+
+impl State {
+    pub fn new() -> State {
+        State {
+            m: IDENTITY,
+            fill: Style::color(0xff000000),
+            stroke: Style::color(0xff000000),
+            alpha: 255,
+            op: 0,
+            smooth: true,
+            width: 256,
+            cap: CAP_BUTT,
+            join: JOIN_MITER,
+            miter: 655360,
+            dash: Vec::new(),
+            dash_off: 0,
+            clip: Vec::new(),
+            font_px: 10,
+            align: 0,
+        }
+    }
+}
+
+/// The shade a style paints with under the matrix `m`, or None if `m` has no inverse.
+pub fn shade_of(st: &Style, m: &Mat, alpha: u32, op: u32, smooth: bool) -> Option<Shade> {
+    let inv = match invert(m) {
+        Some(i) => i,
+        None => return None,
+    };
+    let mut sh = Shade::solid(st.color);
+    sh.kind = st.kind;
+    sh.alpha = alpha;
+    sh.op = op;
+    sh.inv = inv;
+    sh.x0 = st.x0;
+    sh.y0 = st.y0;
+    sh.x1 = st.x1;
+    sh.y1 = st.y1;
+    sh.r0 = st.r0;
+    sh.r1 = st.r1;
+    sh.stops = st.stops.clone();
+    sh.img = st.img.clone();
+    sh.iw = st.iw;
+    sh.ih = st.ih;
+    sh.rx = st.rx;
+    sh.ry = st.ry;
+    sh.smooth = smooth;
+    Some(sh)
+}
+
+/// A pixmap with a drawing state, a stack of saved states and a current path.
+#[derive(Drop)]
+pub struct Canvas {
+    pub pm: Pixmap,
+    pub st: State,
+    pub saved: Vec<State>,
+    pub path: Path,
+}
+
+impl Canvas {
+    /// A `w × h` canvas, transparent black (sides cut to 16384).
+    pub fn new(w: usize, h: usize) -> Canvas {
+        Canvas { pm: Pixmap::new(w, h), st: State::new(), saved: Vec::new(), path: Path::new() }
+    }
+
+    pub fn width(&self) -> usize {
+        self.pm.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.pm.height
+    }
+
+    pub fn save(&mut self) {
+        if self.saved.len() < 1024 {
+            self.saved.push(self.st.clone());
+        }
+    }
+
+    pub fn restore(&mut self) {
+        match self.saved.pop() {
+            Some(s) => self.st = s,
+            None => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- transforms
+
+    pub fn translate(&mut self, x: i64, y: i64) {
+        let t = Mat { a: K + 65536, b: K, c: K, d: K + 65536, e: bz(x), f: bz(y) };
+        self.st.m = compose(&self.st.m, &t);
+    }
+
+    /// scale(sx, sy), 16.16.
+    pub fn scale(&mut self, sx: i64, sy: i64) {
+        let t = Mat { a: bk(sx), b: K, c: K, d: bk(sy), e: Z, f: Z };
+        self.st.m = compose(&self.st.m, &t);
+    }
+
+    /// rotate(angle), radians 16.16.
+    pub fn rotate(&mut self, a: i64) {
+        let cs = cossin(bk(a));
+        let t = Mat { a: cs.c, b: cs.s, c: 4294967296 - min2(cs.s, 4294967296), d: cs.c, e: Z, f: Z };
+        self.st.m = compose(&self.st.m, &t);
+    }
+
+    /// transform(a, b, c, d, e, f): a..d 16.16, e, f 1/256 px.
+    pub fn transform(&mut self, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) {
+        let t = Mat { a: bk(a), b: bk(b), c: bk(c), d: bk(d), e: bz(e), f: bz(f) };
+        self.st.m = compose(&self.st.m, &t);
+    }
+
+    pub fn set_transform(&mut self, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) {
+        self.st.m = Mat { a: bk(a), b: bk(b), c: bk(c), d: bk(d), e: bz(e), f: bz(f) };
+    }
+
+    pub fn reset_transform(&mut self) {
+        self.st.m = IDENTITY;
+    }
+
+    // ---------------------------------------------------------------- styles
+
+    pub fn set_fill(&mut self, s: Style) {
+        self.st.fill = s;
+    }
+
+    pub fn set_stroke(&mut self, s: Style) {
+        self.st.stroke = s;
+    }
+
+    pub fn set_fill_color(&mut self, c: u32) {
+        self.st.fill = Style::color(c);
+    }
+
+    pub fn set_stroke_color(&mut self, c: u32) {
+        self.st.stroke = Style::color(c);
+    }
+
+    /// globalAlpha, 0..255.
+    pub fn set_alpha(&mut self, a: u32) {
+        self.st.alpha = if a < 255 { a } else { 255 };
+    }
+
+    /// globalCompositeOperation: 0 source-over, 1 copy, 2 destination-over, 3 multiply,
+    /// 4 screen, 5 lighter.
+    pub fn set_op(&mut self, op: u32) {
+        self.st.op = op;
+    }
+
+    pub fn set_smoothing(&mut self, on: bool) {
+        self.st.smooth = on;
+    }
+
+    pub fn set_line_width(&mut self, w: u64) {
+        self.st.width = min2(w, 1 << 24);
+    }
+
+    pub fn set_cap(&mut self, c: u32) {
+        self.st.cap = c;
+    }
+
+    pub fn set_join(&mut self, j: u32) {
+        self.st.join = j;
+    }
+
+    pub fn set_miter_limit(&mut self, l: u64) {
+        self.st.miter = min2(l, 1 << 24);
+    }
+
+    pub fn set_dash(&mut self, d: &[u64], off: u64) {
+        let mut v = Vec::new();
+        for &x in d {
+            if v.len() < 64 {
+                v.push(min2(x, 1 << 24));
+            }
+        }
+        self.st.dash = v;
+        self.st.dash_off = min2(off, 1 << 32);
+    }
+
+    pub fn set_font_px(&mut self, px: u32) {
+        self.st.font_px = if px < 2048 { px } else { 2048 };
+    }
+
+    pub fn set_align(&mut self, a: u32) {
+        self.st.align = a;
+    }
+
+    // ---------------------------------------------------------------- text
+
+    /// measureText(text).width, 1/256 px.
+    pub fn measure_text(&self, f: &Face, text: &[u8]) -> u64 {
+        text_width(f, text, self.st.font_px)
+    }
+
+    /// Where the pen starts for text whose anchor is x, by the alignment.
+    fn text_x(&self, f: &Face, text: &[u8], x: i64) -> i64 {
+        let w = text_width(f, text, self.st.font_px);
+        let d: u64 = if self.st.align == 1 { w / 2 } else if self.st.align == 2 { w } else { 0 };
+        let t = x as i128 - (if d < (1 << 62) { d } else { 1 << 62 }) as i128;
+        if t < -(1i128 << 62) { -(1i64 << 62) } else { t as i64 }
+    }
+
+    /// fillText(text, x, y): the baseline at y.
+    pub fn fill_text(&mut self, f: &Face, text: &[u8], x: i64, y: i64) {
+        let x0 = self.text_x(f, text, x);
+        let pts = text_pts(f, text, self.st.font_px, &self.st.m, x0, y);
+        let es = fill_edges(&pts);
+        let style = self.st.fill.clone();
+        self.fill_with(&es, true, &style);
+    }
+
+    /// strokeText(text, x, y).
+    pub fn stroke_text(&mut self, f: &Face, text: &[u8], x: i64, y: i64) {
+        let x0 = self.text_x(f, text, x);
+        let pts = text_pts(f, text, self.st.font_px, &self.st.m, x0, y);
+        let es = stroke_of(&self.st, &pts);
+        let style = self.st.stroke.clone();
+        self.fill_with(&es, true, &style);
+    }
+
+    // ---------------------------------------------------------------- the path (1/256 px)
+
+    pub fn begin_path(&mut self) {
+        self.path = Path::new();
+    }
+
+    pub fn move_to(&mut self, x: i64, y: i64) {
+        self.path.move_to(&self.st.m, bz(x), bz(y));
+    }
+
+    pub fn line_to(&mut self, x: i64, y: i64) {
+        self.path.line_to(&self.st.m, bz(x), bz(y));
+    }
+
+    pub fn quadratic_curve_to(&mut self, cx: i64, cy: i64, x: i64, y: i64) {
+        self.path.quad_to(&self.st.m, bz(cx), bz(cy), bz(x), bz(y));
+    }
+
+    pub fn bezier_curve_to(&mut self, bx: i64, by: i64, cx: i64, cy: i64, x: i64, y: i64) {
+        self.path.cubic_to(&self.st.m, bz(bx), bz(by), bz(cx), bz(cy), bz(x), bz(y));
+    }
+
+    /// arc(x, y, r, a0, a1, ccw): angles radians 16.16.
+    pub fn arc(&mut self, x: i64, y: i64, r: u64, a0: i64, a1: i64, ccw: bool) {
+        self.path.arc(&self.st.m, bz(x), bz(y), r, bk(a0), bk(a1), ccw);
+    }
+
+    pub fn ellipse(&mut self, x: i64, y: i64, rx: u64, ry: u64, rot: i64, a0: i64, a1: i64, ccw: bool) {
+        self.path.ellipse(&self.st.m, bz(x), bz(y), rx, ry, bk(rot), bk(a0), bk(a1), ccw);
+    }
+
+    pub fn rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        self.path.rect(&self.st.m, bz(x), bz(y), bz(w), bz(h));
+    }
+
+    pub fn round_rect(&mut self, x: i64, y: i64, w: i64, h: i64, r: u64) {
+        self.path.round_rect(&self.st.m, bz(x), bz(y), bz(w), bz(h), r);
+    }
+
+    pub fn close_path(&mut self) {
+        self.path.close();
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    fn whole(&self) -> Clip {
+        Clip { x: 0, y: 0, w: self.pm.width, h: self.pm.height }
+    }
+
+    /// Fills edges (device space) with a style, under the state's clip, alpha and operator.
+    fn fill_with(&mut self, es: &[Edge], nz: bool, style: &Style) {
+        match shade_of(style, &self.st.m, self.st.alpha, self.st.op, self.st.smooth) {
+            Some(sh) => {
+                let cl = self.whole();
+                fill(&mut self.pm, es, nz, cl, self.st.clip.as_slice(), &sh);
+            }
+            None => {}
+        }
+    }
+
+    /// fill(): the current path by the non-zero (`nz`) or even-odd rule.
+    pub fn fill(&mut self, nz: bool) {
+        let es = fill_edges(&self.path.pts);
+        let style = self.st.fill.clone();
+        self.fill_with(&es, nz, &style);
+    }
+
+    /// stroke(): the current path's outline with the stroke style.
+    pub fn stroke(&mut self) {
+        let es = stroke_of(&self.st, &self.path.pts);
+        let style = self.st.stroke.clone();
+        self.fill_with(&es, true, &style);
+    }
+
+    pub fn stroke_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let mut p = Path::new();
+        p.rect(&self.st.m, bz(x), bz(y), bz(w), bz(h));
+        let es = stroke_of(&self.st, &p.pts);
+        let style = self.st.stroke.clone();
+        self.fill_with(&es, true, &style);
+    }
+
+    /// fill(path, rule) for a path built elsewhere.
+    pub fn fill_path(&mut self, p: &Path, nz: bool) {
+        let es = fill_edges(&p.pts);
+        let style = self.st.fill.clone();
+        self.fill_with(&es, nz, &style);
+    }
+
+    /// The coverage of edges as a mask, under the current clip.
+    fn mask_of(&self, es: &[Edge], nz: bool) -> Vec<u8> {
+        let mut tmp = Pixmap::new(self.pm.width, self.pm.height);
+        let mut sh = Shade::solid(0xffffffff);
+        sh.op = 1;
+        let cl = self.whole();
+        fill(&mut tmp, es, nz, cl, self.st.clip.as_slice(), &sh);
+        let mut out = Vec::new();
+        for &p in tmp.pixels.as_slice() {
+            out.push((p / 16777216 % 256) as u8);
+        }
+        out
+    }
+
+    /// clip(): the clip becomes its intersection with the current path's coverage.
+    pub fn clip(&mut self, nz: bool) {
+        let es = fill_edges(&self.path.pts);
+        self.st.clip = self.mask_of(&es, nz);
+    }
+
+    pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let mut p = Path::new();
+        p.rect(&self.st.m, bz(x), bz(y), bz(w), bz(h));
+        let es = fill_edges(&p.pts);
+        let style = self.st.fill.clone();
+        self.fill_with(&es, true, &style);
+    }
+
+    /// clearRect: the rectangle (transformed, clipped) becomes transparent black, edges in
+    /// proportion to their coverage.
+    pub fn clear_rect(&mut self, x: i64, y: i64, w: i64, h: i64) {
+        let mut p = Path::new();
+        p.rect(&self.st.m, bz(x), bz(y), bz(w), bz(h));
+        let es = fill_edges(&p.pts);
+        let mut sh = Shade::solid(0);
+        sh.op = 1;
+        let cl = self.whole();
+        fill(&mut self.pm, &es, true, cl, self.st.clip.as_slice(), &sh);
+    }
+
+    /// drawImage(img, dx, dy, dw, dh): the image scaled into the rectangle, through the
+    /// transform, nearest or bilinear by the smoothing flag.
+    pub fn draw_image(&mut self, img: &Pixmap, dx: i64, dy: i64, dw: i64, dh: i64) {
+        if img.width == 0 || img.height == 0 {
+            return;
+        }
+        let mut p = Path::new();
+        p.rect(&self.st.m, bz(dx), bz(dy), bz(dw), bz(dh));
+        let es = fill_edges(&p.pts);
+        // image space: translate(dx, dy) then scale(dw / iw, dh / ih)
+        let sx = clamp40(dw as i128 * 256 / img.width as i128);
+        let sy = clamp40(dh as i128 * 256 / img.height as i128);
+        let t = Mat { a: K + 65536, b: K, c: K, d: K + 65536, e: bz(dx), f: bz(dy) };
+        let s = Mat { a: bk(sx), b: K, c: K, d: bk(sy), e: Z, f: Z };
+        let m1 = compose(&self.st.m, &t);
+        let m2 = compose(&m1, &s);
+        let style = Style::pattern(img, false, false);
+        match shade_of(&style, &m2, self.st.alpha, self.st.op, self.st.smooth) {
+            Some(sh) => {
+                let cl = self.whole();
+                fill(&mut self.pm, &es, true, cl, self.st.clip.as_slice(), &sh);
+            }
+            None => {}
+        }
+    }
+
+    /// getImageData(x, y, w, h): RGBA bytes, not premultiplied, row after row; pixels outside the
+    /// canvas are 0.
+    pub fn get_image_data(&self, x: i64, y: i64, w: usize, h: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let ww = if w < 16384 { w } else { 16384 };
+        let hh = if h < 16384 { h } else { 16384 };
+        let mut j: usize = 0;
+        while j < hh {
+            let mut i: usize = 0;
+            while i < ww {
+                let px = x as i128 + i as i128;
+                let py = y as i128 + j as i128;
+                let mut v: u64 = 0;
+                if px >= 0 && py >= 0 && px < self.pm.width as i128 && py < self.pm.height as i128 {
+                    let k = py as usize * self.pm.width + px as usize;
+                    if k < self.pm.pixels.len() {
+                        v = self.pm.pixels[k] as u64;
+                    }
+                }
+                let a = v / 16777216 % 256;
+                out.push(unpm(v / 65536 % 256, a));
+                out.push(unpm(v / 256 % 256, a));
+                out.push(unpm(v % 256, a));
+                out.push(a as u8);
+                i += 1;
+            }
+            j += 1;
+        }
+        out
+    }
+
+    /// putImageData(data, dx, dy, w, h): RGBA bytes (not premultiplied) written as they are (no
+    /// transform, clip or compositing); parts off the canvas are dropped.
+    pub fn put_image_data(&mut self, data: &[u8], dx: i64, dy: i64, w: usize, h: usize) {
+        let ww = if w < 16384 { w } else { 16384 };
+        let hh = if h < 16384 { h } else { 16384 };
+        let mut j: usize = 0;
+        while j < hh {
+            let mut i: usize = 0;
+            while i < ww {
+                let px = dx as i128 + i as i128;
+                let py = dy as i128 + j as i128;
+                let s = (j * ww + i) * 4;
+                if px >= 0 && py >= 0 && px < self.pm.width as i128 && py < self.pm.height as i128 && s + 3 < data.len() {
+                    let k = py as usize * self.pm.width + px as usize;
+                    let a = data[s + 3] as u64;
+                    let r = (data[s] as u64 * a + 127) / 255;
+                    let g = (data[s + 1] as u64 * a + 127) / 255;
+                    let b = (data[s + 2] as u64 * a + 127) / 255;
+                    if k < self.pm.pixels.len() {
+                        self.pm.pixels[k] = (a * 16777216 + r * 65536 + g * 256 + b) as u32;
+                    }
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+    }
+}
+
+/// v cut to [-2^40, 2^40].
+fn clamp40(v: i128) -> i64 {
+    if v < -1099511627776 {
+        -1099511627776
+    } else if v > 1099511627776 {
+        1099511627776
+    } else {
+        v as i64
+    }
+}
+
+/// A premultiplied channel back to straight colour, rounded, as a byte.
+fn unpm(v: u64, a: u64) -> u8
+    requires { v ≤ 255 }
+{
+    if a == 0 {
+        0
+    } else {
+        let t = (v * 255 + a / 2) / a;
+        if t < 255 { t as u8 } else { 255 }
+    }
+}

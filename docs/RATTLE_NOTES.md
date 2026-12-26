@@ -2443,3 +2443,28 @@ From `image` on the display:
   run** for 1500 lines of composition code: port from the code (not the README), keep the
   same names and the same saturations, and let `check.py` count the features exercised (frags
   with `fix`, kind 7, layers ≥ 128, cells) so that "0 differ" is not vacuous.
+
+## From vector (wave 58)
+
+- Nonlinear overflow goals (`x * y` bounded by bounds on x and y) usually fail in `grind`, but
+  a tiny helper whose own clause states the product bound often proves (`mul33(a, b: u64) ->
+  u128`, requires `a, b ≤ 2^33`, `ensures small { result ≤ 2^66 }`). Callers then add only
+  linear sums. Where it does not, `prove! { p ≤ C }` after the product plus a hand proof with
+  `le-mul` (`native.Nat mul-le-mul`) works.
+- For signed (i64/i128) arithmetic, bounds in contracts are written `pos 0 -ℤ pos N ≤ℤ v` and
+  `v ≤ℤ pos N`. Clamp with a helper that `ensures` them (`c33`), and multiply through sign and
+  magnitude (`mag(v) -> u64`, then the u128 product): grind then proves every cast and overflow.
+  A struct field (`q.x`) loses the bound across calls, so clamp again at use.
+- A spec function used inside a loop invariant that grind must NOT unfold (a big `shade`) makes
+  unrelated goals of that function time out. Make the wrapper (`fill_v`) `unfoldable pub` and
+  give the hand proof that needs its body an `unfolding fill_v` line. A plain `pub` cannot be
+  unfolded outside its module.
+- A spec list walk that a `while k < n` loop with an early `return` must match: write it by
+  index with fuel (`st_go ss t a k (n - k)` over `get_or ss k dflt`). Then add the
+  `X-step : k < n → X … (n - k) ≡ X … (suc (n - (k + 1)))` and `X-end` lemmas to the default
+  ruleset, as for `qgo`. `ss[k]` and `get_or ss k _` then meet without help.
+- `as` is reserved: it cannot name a binder in antt (`(as bs : List Edge)` fails).
+- A new spec module (`specs/Lemmas.antt` for `lemmas/*.antt`) needs a `pub mod Lemmas` line in
+  `specs/Lib.antt`, or the files under it are "no module".
+- The demo of a crate builds the crate's `.tests` target too: a broken `src/tests.rt` fails the
+  demo's build.

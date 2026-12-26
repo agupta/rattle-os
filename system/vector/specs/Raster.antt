@@ -1,0 +1,168 @@
+-- THE FILL RASTERISER: exact-area coverage of a polygon (a list of edges) on a pixel grid.
+--
+-- Coordinates are DEVICE coordinates in 24.8 fixed point (1/256 pixel), y downwards, BIASED: the
+-- number v stands for v - Z units, Z = 2^32 (2^24 pixels), and every coordinate is first cut to
+-- [0, LIM], LIM = 2^33. Pixel (i, j) of a w × h pixmap is the square [Z + 256 i, Z + 256 i + 256]
+-- × [Z + 256 j, Z + 256 j + 256]; its absolute column is ZC + i and its absolute row ZC + j with
+-- ZC = Z / 256. Nothing off the pixmap can change a pixel's coverage except through the winding
+-- it causes, and that is kept: edges left of the pixmap are kept whole (cut into rows).
+--
+-- THE DRAWN POLYGON. Every edge is cut where it crosses a pixel row line (y = 256 R) and then a
+-- pixel column line (x = 256 C) of the pixmap; the crossing points are rounded to the 1/256
+-- grid (the x of a row crossing, the y of a column crossing, to nearest). So each edge becomes a
+-- chain of PIECES with the same end points, each inside one closed pixel square (or, left of
+-- the pixmap, inside one pixel row). The polygon made of all pieces is the "drawn polygon"; it is
+-- the given one up to the rounding of the cut points (at most 1/512 pixel each).
+--
+-- COVERAGE. For the drawn polygon, the coverage of a pixel is computed EXACTLY in integers: the
+-- integral over the pixel square of the winding number (each piece adds, signed by its
+-- direction, the area of the part of the pixel to the right of it within its rows: a piece in a
+-- column left of the pixel adds its whole height × the pixel width, a piece in the pixel's own
+-- column the trapezoid between it and the pixel's right side, a piece right of it nothing). In
+-- units of 1/(2 · 256 · 256) pixel area, FULL = 131072 being the whole pixel. The fill rule is then
+-- applied to that integral D: non-zero takes min(|D|, FULL), even-odd folds |D| into [0, FULL]
+-- (a triangle wave of period 2 FULL). Coverage = round(255 · area / FULL), half up: 0..255.
+--
+-- When the winding number inside the pixel takes only the values 0 and ±1 (non-zero) or never
+-- jumps by more than one level inside the pixel (even-odd), this is the exact area of the
+-- part of the pixel the fill rule paints, quantised; otherwise (two overlapping contours whose
+-- edges both pass through the pixel) it is the usual winding-integral approximation.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.vector.types use Edge, Seg, Cell
+
+abbrev pub Z : ℕ
+Z = 4294967296
+
+abbrev pub ZC : ℕ
+ZC = 16777216
+
+abbrev pub LIM : ℕ
+LIM = 8589934592
+
+abbrev pub FULL : ℕ
+FULL = 131072
+
+-- An edge with its coordinates cut to [0, LIM].
+abbrev pub cut_edge : Edge → Edge
+cut_edge e = record { x0 = min e.x0 LIM; y0 = min e.y0 LIM; x1 = min e.x1 LIM; y1 = min e.y1 LIM }
+
+abbrev pub absdiff : ℕ → ℕ → ℕ
+absdiff a b = (a - b) + (b - a)
+
+-- x on the line from (xa, ya) to (xb, yb), ya < yb, at height y (ya ≤ y ≤ yb): xa moved towards
+-- xb by |xb - xa| · (y - ya) / (yb - ya), rounded to nearest (half up). At y = ya it is xa, at
+-- y = yb it is xb.
+abbrev pub xat : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+xat xa ya xb yb y =
+    cond (leb xa xb) (xa + ((xb - xa) * (y - ya) * 2 + (yb - ya)) / (2 * (yb - ya)))
+      (xa - ((xa - xb) * (y - ya) * 2 + (yb - ya)) / (2 * (yb - ya)))
+
+-- A piece given by its two ends, put in x order (xa ≤ xb); `up` is the edge's direction (true:
+-- y increasing, i.e. downwards on the screen).
+abbrev pub order : ℕ → ℕ → ℕ → ℕ → Bool → Seg
+order x0 y0 x1 y1 up =
+    cond (leb x0 x1) (record { xa = x0; ya = y0; xb = x1; yb = y1; up = up })
+      (record { xa = x1; ya = y1; xb = x0; yb = y0; up = up })
+
+-- The part of the edge (xa, ya) → (xb, yb), ya < yb, inside pixel row R (y in [256 R, 256 R + 256]).
+abbrev pub rp : ℕ → ℕ → ℕ → ℕ → Bool → ℕ → Option Seg
+rp xa ya xb yb up R =
+    cond (ltb ya (256 * R + 256) && ltb (256 * R) yb)
+      (Some (order (xat xa ya xb yb (max ya (256 * R))) (max ya (256 * R))
+                   (xat xa ya xb yb (min yb (256 * R + 256))) (min yb (256 * R + 256)) up))
+      None
+
+-- The row piece of an edge: an edge is first turned to run downwards (y increasing), so an edge
+-- and its reverse give the same piece with opposite `up`. Horizontal edges give none.
+abbrev pub rowpiece : Edge → ℕ → Option Seg
+rowpiece e R =
+    cond (ltb e.y0 e.y1) (rp e.x0 e.y0 e.x1 e.y1 true R)
+      (cond (ltb e.y1 e.y0) (rp e.x1 e.y1 e.x0 e.y0 false R) None)
+
+-- y on a row piece (xa < xb) at x (xa ≤ x ≤ xb), rounded to nearest (half up) from ya.
+abbrev pub yat : Seg → ℕ → ℕ
+yat s x =
+    cond (leb s.ya s.yb) (s.ya + ((s.yb - s.ya) * (x - s.xa) * 2 + (s.xb - s.xa)) / (2 * (s.xb - s.xa)))
+      (s.ya - ((s.ya - s.yb) * (x - s.xa) * 2 + (s.xb - s.xa)) / (2 * (s.xb - s.xa)))
+
+-- The column lines a row piece is cut at: x = Z (the pixmap's left side), then every 256 units up
+-- to the right side XR w = 256 (ZC + w). Left of Z a piece is not cut; right of XR it is dropped
+-- (it changes no pixel of the pixmap).
+abbrev pub nextx : ℕ → ℕ
+nextx x = cond (ltb x Z) Z (256 * (x / 256) + 256)
+
+abbrev pub XR : ℕ → ℕ
+XR w = 256 * (ZC + w)
+
+-- A cell piece from (x, y) to (x2, y2), x ≤ x2: its absolute column (that of its left end), its
+-- height, the sum of its two ends' offsets from the column's left side, its direction. Inside
+-- the pixmap the height is at most 256 and the offset sum at most 512.
+abbrev pub mk : ℕ → ℕ → ℕ → ℕ → Bool → Cell
+mk x y x2 y2 up =
+    record { col = x / 256; dy = absdiff y y2; fx = (x - 256 * (x / 256)) + (x2 - 256 * (x / 256)); up = up }
+
+abbrev pub cells_go : ℕ → Seg → ℕ → ℕ → ℕ → List Cell
+cells_go w s x y zero = []
+cells_go w s x y (suc k) =
+    cond (ltb x (XR w))
+      (cond (ltb (nextx x) s.xb)
+         (mk x y (nextx x) (yat s (nextx x)) s.up ∷ cells_go w s (nextx x) (yat s (nextx x)) k)
+         (mk x y s.xb s.yb s.up ∷ []))
+      []
+
+abbrev pub cells : ℕ → Seg → List Cell
+cells w s = cells_go w s s.xa s.ya (w + 2)
+
+abbrev pub cells_of : ℕ → Edge → ℕ → List Cell
+cells_of w e R = elim (rowpiece (cut_edge e) R) [ | None ↦ [] | Some s ↦ cells w s ]
+
+-- All cell pieces of row R, edge after edge.
+abbrev pub rowcells : ℕ → List Edge → ℕ → List Cell
+rowcells w [] R = []
+rowcells w (e ∷ es) R = cells_of w e R ++ rowcells w es R
+
+-- What a cell piece adds to the doubled area of pixel column A (see COVERAGE above). The cuts
+-- (min) never act on pieces made by `mk` from a row piece (height ≤ 256, offsets ≤ 512); they
+-- only bound every term for the overflow proofs.
+abbrev pub mag : ℕ → Cell → ℕ
+mag A c = cond (ltb c.col A) (512 * min c.dy 256)
+    (cond (eqb c.col A) (512 * min c.dy 256 - min c.dy 256 * min c.fx 512) 0)
+
+-- The sums for the pieces going down (accp) and up (accn).
+abbrev pub accp : ℕ → List Cell → ℕ
+accp A [] = 0
+accp A (c ∷ cs) = cond c.up (mag A c) 0 + accp A cs
+
+abbrev pub accn : ℕ → List Cell → ℕ
+accn A [] = 0
+accn A (c ∷ cs) = cond c.up 0 (mag A c) + accn A cs
+
+-- The fill rule (nz = true: non-zero; false: even-odd) on D = p - n.
+abbrev pub area : Bool → ℕ → ℕ → ℕ
+area nz p n = cond nz (min (absdiff p n) FULL)
+    (min (absdiff p n % (2 * FULL)) (2 * FULL - absdiff p n % (2 * FULL)))
+
+abbrev pub covq : ℕ → ℕ
+covq a = (a * 255 + 65536) / 131072
+
+-- THE COVERAGE of pixel (i, j) of a w-wide pixmap by the polygon es under rule nz: 0..255.
+abbrev pub cov_cells : Bool → List Cell → ℕ → ℕ
+cov_cells nz cs A = covq (area nz (accp A cs) (accn A cs))
+
+abbrev pub coverage : ℕ → Bool → List Edge → ℕ → ℕ → ℕ
+coverage w nz es i j = cov_cells nz (rowcells w es (ZC + j)) (ZC + i)
+
+-- An edge run backwards, and a row piece with its direction turned (for the theorems).
+abbrev pub rev_edge : Edge → Edge
+rev_edge e = record { x0 = e.x1; y0 = e.y1; x1 = e.x0; y1 = e.y0 }
+
+abbrev pub flipseg : Seg → Seg
+flipseg s = record { xa = s.xa; ya = s.ya; xb = s.xb; yb = s.yb; up = not s.up }

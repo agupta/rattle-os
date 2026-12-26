@@ -1,0 +1,176 @@
+-- FIXED-POINT GEOMETRY: biased numbers, affine transforms, sine and cosine.
+--
+-- Every number here is a natural number standing for a signed value by a BIAS:
+--   * coordinates (user or device): 24.8 fixed point (1/256 pixel), biased by Z = 2^32, cut to
+--     [0, LIM], LIM = 2^33 (so ±2^24 pixels);
+--   * matrix entries a, b, c, d, scale factors and angles: 16.16 fixed point, biased by K = 2^31,
+--     cut to [0, 2K] (so ±32768.0; angles in radians).
+-- A result that would leave its range is cut to it (saturates).
+--
+-- A MATRIX (a, b, c, d, e, f) maps (x, y) to (a x + c y + e, b x + d y + f), as the canvas 2D
+-- context's; a..d are 16.16 (biased by K), e and f coordinates (24.8, biased by Z).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.vector.types use Mat, Pt, CS
+
+abbrev pub K : ℕ
+K = 2147483648
+
+abbrev pub K2 : ℕ
+K2 = 4294967296
+
+abbrev pub ZB : ℕ
+ZB = 4294967296
+
+abbrev pub LIMB : ℕ
+LIMB = 8589934592
+
+-- A coordinate and a 16.16 number, cut to their ranges.
+abbrev pub cc : ℕ → ℕ
+cc v = min v LIMB
+
+abbrev pub ck : ℕ → ℕ
+ck v = min v K2
+
+-- A coordinate moved by a length: u + (v - Z) (both biased by Z), cut to [0, LIM].
+abbrev pub cadd : ℕ → ℕ → ℕ
+cadd u v = min ((cc u + cc v) - ZB) LIMB
+
+-- THE IMAGE OF A POINT: x' = a x + c y + e (with b, d, f: y'), rounded to nearest (half up).
+-- With every value biased: (a - K)(x - Z) + (c - K)(y - Z) is split into its positive terms
+-- (a x + K Z + c y + K Z) and its negative ones (a Z + K x + c Z + K y).
+abbrev pub lin : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+lin a c e x y =
+    min (((ck a * cc x + K * ZB + ck c * cc y + K * ZB + cc e * 65536 + 32768)
+          - (ck a * ZB + K * cc x + ck c * ZB + K * cc y)) / 65536) LIMB
+
+abbrev pub apply : Mat → ℕ → ℕ → Pt
+apply m x y = record { x = lin m.a m.c m.e x y; y = lin m.b m.d m.f x y }
+
+-- A 16.16 entry of a product: (p - K)(q - K)/65536 + (r - K)(s - K)/65536, biased by K, rounded.
+abbrev pub ent : ℕ → ℕ → ℕ → ℕ → ℕ
+ent p q r s =
+    min (((ck p * ck q + ck r * ck s + 2 * K * K + K * 65536 + 32768) - (ck p + ck q + ck r + ck s) * K) / 65536) K2
+
+-- m · t: the transform that applies t first, then m (the canvas's `transform`).
+abbrev pub compose : Mat → Mat → Mat
+compose m t = record {
+    a = ent m.a t.a m.c t.b; b = ent m.b t.a m.d t.b;
+    c = ent m.a t.c m.c t.d; d = ent m.b t.c m.d t.d;
+    e = lin m.a m.c m.e t.e t.f; f = lin m.b m.d m.f t.e t.f }
+
+abbrev pub identity : Mat
+identity = record { a = K + 65536; b = K; c = K; d = K + 65536; e = ZB; f = ZB }
+
+-- translate(x, y), scale(sx, sy), and the rotation by an angle whose cosine and sine are cs.
+abbrev pub translation : ℕ → ℕ → Mat
+translation x y = record { a = K + 65536; b = K; c = K; d = K + 65536; e = cc x; f = cc y }
+
+abbrev pub scaling : ℕ → ℕ → Mat
+scaling sx sy = record { a = ck sx; b = K; c = K; d = ck sy; e = ZB; f = ZB }
+
+abbrev pub negk : ℕ → ℕ
+negk v = K2 - ck v
+
+abbrev pub rotation : CS → Mat
+rotation t = record { a = t.c; b = t.s; c = negk t.s; d = t.c; e = ZB; f = ZB }
+
+-- SINE AND COSINE of an angle (16.16 radians biased by K), as 16.16 numbers biased by K.
+-- The angle's size is taken to 2^-32 radian units and reduced modulo P32 = round(2π · 2^32);
+-- its quadrant k and the rest x ∈ [0, π/2) (PIH = round(π/2 · 2^32)) select the signs; on x,
+-- Taylor series to x^11 (sine) and x^12 (cosine) in 2^-32 fixed point, each term from the last
+-- (truncated), positive and negative terms summed apart. The values are then rounded to 16.16.
+abbrev pub P32 : ℕ
+P32 = 26986075409
+
+abbrev pub PIH : ℕ
+PIH = 6746518852
+
+abbrev pub S32 : ℕ
+S32 = 4294967296
+
+abbrev pub tstep : ℕ → ℕ → ℕ → ℕ
+tstep t x2 k = t * x2 / S32 / k
+
+abbrev pub t3 : ℕ → ℕ
+t3 x = tstep x (x * x / S32) 6
+
+abbrev pub t5 : ℕ → ℕ
+t5 x = tstep (t3 x) (x * x / S32) 20
+
+abbrev pub t7 : ℕ → ℕ
+t7 x = tstep (t5 x) (x * x / S32) 42
+
+abbrev pub t9 : ℕ → ℕ
+t9 x = tstep (t7 x) (x * x / S32) 72
+
+abbrev pub t11 : ℕ → ℕ
+t11 x = tstep (t9 x) (x * x / S32) 110
+
+abbrev pub sinx : ℕ → ℕ
+sinx x = (x + t5 x + t9 x) - (t3 x + t7 x + t11 x)
+
+abbrev pub u2 : ℕ → ℕ
+u2 x = x * x / S32 / 2
+
+abbrev pub u4 : ℕ → ℕ
+u4 x = tstep (u2 x) (x * x / S32) 12
+
+abbrev pub u6 : ℕ → ℕ
+u6 x = tstep (u4 x) (x * x / S32) 30
+
+abbrev pub u8 : ℕ → ℕ
+u8 x = tstep (u6 x) (x * x / S32) 56
+
+abbrev pub u10 : ℕ → ℕ
+u10 x = tstep (u8 x) (x * x / S32) 90
+
+abbrev pub u12 : ℕ → ℕ
+u12 x = tstep (u10 x) (x * x / S32) 132
+
+abbrev pub cosx : ℕ → ℕ
+cosx x = (S32 + u4 x + u8 x + u12 x) - (u2 x + u6 x + u10 x)
+
+-- 2^-32 to 16.16, rounded, then given a sign and the bias.
+abbrev pub to16 : ℕ → ℕ
+to16 v = min ((v + 32768) / 65536) 65536
+
+abbrev pub sgn : Bool → ℕ → ℕ
+sgn neg v = cond neg (K - v) (K + v)
+
+-- The angle's size in 2^-32 radians reduced modulo P32, and its quadrant and rest.
+abbrev pub absdiffk : ℕ → ℕ
+absdiffk a = (ck a - K) + (K - ck a)
+
+abbrev pub red : ℕ → ℕ
+red a = (absdiffk a * 65536) % P32
+
+abbrev pub quad : ℕ → ℕ
+quad r = min (r / PIH) 3
+
+abbrev pub rest : ℕ → ℕ
+rest r = r - quad r * PIH
+
+abbrev pub qeven : ℕ → Bool
+qeven q = eqb q 0 || eqb q 2
+
+abbrev pub cneg : ℕ → Bool
+cneg q = eqb q 1 || eqb q 2
+
+abbrev pub sneg : ℕ → ℕ → Bool
+sneg a q = cond (ltb (ck a) K) (not (eqb q 2 || eqb q 3)) (eqb q 2 || eqb q 3)
+
+abbrev pub pick : Bool → ℕ → ℕ → ℕ
+pick b x y = cond b x y
+
+abbrev pub cossin : ℕ → CS
+cossin a =
+    record {
+      c = sgn (cneg (quad (red a))) (to16 (pick (qeven (quad (red a))) (cosx (rest (red a))) (sinx (rest (red a)))));
+      s = sgn (sneg a (quad (red a))) (to16 (pick (qeven (quad (red a))) (sinx (rest (red a))) (cosx (rest (red a)))))
+    }

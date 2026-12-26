@@ -1,0 +1,202 @@
+-- PAINTS AND COMPOSITING: the colour a fill puts at a pixel's centre (solid, linear or radial
+-- gradient, image pattern) and how it is combined with the old pixel (source-over, copy,
+-- destination-over, multiply, screen, lighter).
+--
+-- A SOURCE colour is 0xAARRGGBB not premultiplied. The pixmap is premultiplied. The source's
+-- alpha, times the global alpha, times the coverage (each out of 255, `eff`) is the alpha `a`
+-- the operator gets; the colour channels s go in as they are, premultiplied by `pm1 s a`.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.vector.types use Shade, Stop, Ax, Mat, Pt
+from Rattle.vector.specs.Geom use apply
+from Rattle.vector.specs.Raster use Z, ZC, LIM, absdiff
+
+abbrev pub ch0 : ℕ → ℕ
+ch0 p = p % 256
+
+abbrev pub ch1 : ℕ → ℕ
+ch1 p = p / 256 % 256
+
+abbrev pub ch2 : ℕ → ℕ
+ch2 p = p / 65536 % 256
+
+abbrev pub ch3 : ℕ → ℕ
+ch3 p = p / 16777216 % 256
+
+abbrev pub pack : ℕ → ℕ → ℕ → ℕ → ℕ
+pack a r g b = a * 16777216 + r * 65536 + g * 256 + b
+
+-- One channel, source-over (the brief's formula): (s · a + d · (255 - a) + 127) / 255. For
+-- premultiplied pixels this is source-over, the alpha channel taking s = 255.
+abbrev pub over : ℕ → ℕ → ℕ → ℕ
+over s a d = (s * a + d * (255 - a) + 127) / 255
+
+-- The alpha a fill paints with: source alpha × global alpha × coverage, each out of 255, rounded.
+abbrev pub eff : ℕ → ℕ → ℕ → ℕ
+eff ca ga c = min ((ca * min ga 255 * min c 255 + 32512) / 65025) 255
+
+-- s premultiplied by a, rounded.
+abbrev pub pm1 : ℕ → ℕ → ℕ
+pm1 s a = (s * a + 127) / 255
+
+-- THE OPERATORS, one channel: source channel s (not premultiplied; 255 for the alpha channel),
+-- alpha a (coverage included), ta (coverage left out), coverage c, old premultiplied channel d
+-- and old alpha da. With S = pm1 s a (the premultiplied source):
+--   0 source-over       over s a d                    = S + d (1 - a)
+--   1 copy              the source at ta, mixed with d by the coverage: pm1 s ta · c + d (1 - c)
+--   2 destination-over  d + S (1 - da)
+--   3 multiply          S (1 - da) + d (1 - a) + S d   (the W3C compositing formula)
+--   4 screen            S + d - S d
+--   5 lighter           S + d
+-- each out of 255, rounded to nearest, and cut at 255.
+abbrev pub blend : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+blend op s a ta c d da = min (
+    cond (eqb op 1) ((pm1 s ta * c + d * (255 - c) + 127) / 255)
+    (cond (eqb op 2) ((d * 255 + pm1 s a * (255 - da) + 127) / 255)
+    (cond (eqb op 3) ((pm1 s a * (255 - da) + d * (255 - a) + pm1 s a * d + 127) / 255)
+    (cond (eqb op 4) ((pm1 s a * 255 + d * 255 - pm1 s a * d + 127) / 255)
+    (cond (eqb op 5) (pm1 s a + d)
+    (over s a d)))))) 255
+
+-- Source colour s at global alpha ga and coverage c (≤ 255) over the old pixel d.
+abbrev pub put : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+put op s ga c d =
+    pack (blend op 255 (eff (ch3 s) ga c) (eff (ch3 s) ga 255) c (ch3 d) (ch3 d))
+      (blend op (ch2 s) (eff (ch3 s) ga c) (eff (ch3 s) ga 255) c (ch2 d) (ch3 d))
+      (blend op (ch1 s) (eff (ch3 s) ga c) (eff (ch3 s) ga 255) c (ch1 d) (ch3 d))
+      (blend op (ch0 s) (eff (ch3 s) ga c) (eff (ch3 s) ga 255) c (ch0 d) (ch3 d))
+
+-- GRADIENT STOPS: the colour at t (0..65536). Before the first stop, its colour; after the last,
+-- the last's (pad); between two neighbours a and b with a.off < t ≤ b.off, each channel (not
+-- premultiplied) linear between them: w = (t - a.off) · 65536 / (b.off - a.off). No stops:
+-- transparent black. Stops are in order of offset (as add_color_stop keeps them).
+abbrev pub lerp : ℕ → ℕ → ℕ → ℕ
+lerp u v w = (u * (65536 - w) + v * w + 32768) / 65536
+
+abbrev pub mixw : Stop → Stop → ℕ → ℕ
+mixw a b t = min ((t - a.off) * 65536 / (b.off - a.off)) 65536
+
+abbrev pub mix : Stop → Stop → ℕ → ℕ
+mix a b t = pack (lerp (ch3 a.color) (ch3 b.color) (mixw a b t)) (lerp (ch2 a.color) (ch2 b.color) (mixw a b t))
+    (lerp (ch1 a.color) (ch1 b.color) (mixw a b t)) (lerp (ch0 a.color) (ch0 b.color) (mixw a b t))
+
+abbrev pub sget : List Stop → ℕ → Stop
+sget ss k = get_or ss k (record { off = 0; color = 0 })
+
+-- Walks the stops from k on, a the one before k, f of them left.
+abbrev pub st_go : List Stop → ℕ → Stop → ℕ → ℕ → ℕ
+st_go ss t a k zero = a.color
+st_go ss t a k (suc f) = cond (leb t (sget ss k).off) (mix a (sget ss k) t) (st_go ss t (sget ss k) (k + 1) f)
+
+abbrev pub stops_at : List Stop → ℕ → ℕ
+stops_at ss t =
+    cond (eqb (length ss) 0) 0
+      (cond (leb t (sget ss 0).off) (sget ss 0).color (st_go ss t (sget ss 0) 1 (length ss - 1)))
+
+-- The centre of pixel i, as a biased 24.8 coordinate.
+abbrev pub centre : ℕ → ℕ
+centre i = 256 * (ZC + i) + 128
+
+-- The point of paint space a pixel's centre maps to.
+abbrev pub ppos : Shade → ℕ → ℕ → Pt
+ppos sh i j = apply sh.inv (centre i) (centre j)
+
+abbrev pub sq : ℕ → ℕ
+sq v = v * v
+
+-- LINEAR: t is the projection of q on the line from p0 = (x0, y0) to p1 = (x1, y1), as a
+-- fraction of |p1 - p0| in 16.16, cut to [0, 1]: (q - p0)·(p1 - p0) / |p1 - p0|², the dot
+-- product written as P - N in ℕ. p0 = p1: 0.
+abbrev pub lin_t : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+lin_t x0 y0 x1 y1 qx qy =
+    cond (eqb (sq (absdiff x1 x0) + sq (absdiff y1 y0)) 0) 0
+      (min (((qx * x1 + x0 * x0 + qy * y1 + y0 * y0) - (qx * x0 + x0 * x1 + qy * y0 + y0 * y1)) * 65536
+              / (sq (absdiff x1 x0) + sq (absdiff y1 y0))) 65536)
+
+-- The integer square root, bit by bit from 2^34 down: the largest r with r² ≤ n for n < 2^70.
+abbrev pub isq_go : ℕ → ℕ → ℕ → ℕ → ℕ
+isq_go n r b zero = r
+isq_go n r b (suc f) = isq_go n (cond (leb ((r + b) * (r + b)) n) (r + b) r) (b / 2) f
+
+abbrev pub isqrt : ℕ → ℕ
+isqrt n = isq_go n 0 17179869184 35
+
+-- RADIAL (concentric circles, centre (x0, y0)): d the distance from the centre (1/256 px,
+-- rounded down); t = (d - r0) / (r1 - r0) cut to [0, 1], for r1 < r0 likewise from the outside
+-- in; r0 = r1: 0 inside, 1 outside.
+abbrev pub rad_t : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+rad_t x0 y0 r0 r1 qx qy =
+    cond (ltb r0 r1) (min ((isqrt (sq (absdiff qx x0) + sq (absdiff qy y0)) - r0) * 65536 / (r1 - r0)) 65536)
+    (cond (ltb r1 r0) (min ((r0 - isqrt (sq (absdiff qx x0) + sq (absdiff qy y0))) * 65536 / (r0 - r1)) 65536)
+      (cond (ltb (isqrt (sq (absdiff qx x0) + sq (absdiff qy y0))) r0) 0 65536))
+
+-- PATTERN, one axis: q the position (biased 24.8), n the image side in pixels (cut to 65536),
+-- rep repeating. Nearest: the pixel q falls in. Bilinear: the pixels either side of q - 1/2 and
+-- the weight of the second (wrapping round if repeating, else held at the sides). Outside a
+-- non-repeating image (or an empty one): not ok.
+abbrev pub wrap : ℕ → ℕ → ℕ
+wrap q W = (q % W + W - Z % W) % W
+
+abbrev pub axis : ℕ → ℕ → Bool → Bool → Ax
+axis q n rep smooth =
+    cond (eqb (min n 65536) 0) (record { i0 = 0; i1 = 0; f = 0; ok = false })
+    (cond rep
+      (cond smooth
+        (record { i0 = (wrap q (256 * min n 65536) + 256 * min n 65536 - 128) % (256 * min n 65536) / 256;
+                  i1 = ((wrap q (256 * min n 65536) + 256 * min n 65536 - 128) % (256 * min n 65536) / 256 + 1) % min n 65536;
+                  f = (wrap q (256 * min n 65536) + 256 * min n 65536 - 128) % (256 * min n 65536) % 256; ok = true })
+        (record { i0 = wrap q (256 * min n 65536) / 256; i1 = wrap q (256 * min n 65536) / 256; f = 0; ok = true }))
+      (cond smooth
+        (record { i0 = min ((q - Z - 128) / 256) (min n 65536 - 1); i1 = min ((q - Z - 128) / 256 + 1) (min n 65536 - 1);
+                  f = (q - Z - 128) % 256; ok = leb Z q && ltb (q - Z) (256 * min n 65536) })
+        (record { i0 = min ((q - Z) / 256) (min n 65536 - 1); i1 = min ((q - Z) / 256) (min n 65536 - 1); f = 0;
+                  ok = leb Z q && ltb (q - Z) (256 * min n 65536) })))
+
+-- One channel of the four neighbours, weighted.
+abbrev pub bil : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+bil c00 c10 c01 c11 fx fy = min ((c00 * (256 - fx) * (256 - fy) + c10 * fx * (256 - fy) + c01 * (256 - fx) * fy + c11 * fx * fy + 32768) / 65536) 255
+
+abbrev pub texel : List ℕ → ℕ → ℕ → ℕ → ℕ
+texel img w i j = get_or img (j * w + i) 0
+
+abbrev pub unpm : ℕ → ℕ → ℕ
+unpm v a = cond (eqb a 0) 0 (min ((v * 255 + a / 2) / a) 255)
+
+-- The four texels' channel (the byte at dv = 1, 256, 65536 or 16777216), weighted.
+abbrev pub bilk : List ℕ → ℕ → Ax → Ax → ℕ → ℕ
+bilk img w ax ay dv = bil (texel img w ax.i0 ay.i0 / dv % 256) (texel img w ax.i1 ay.i0 / dv % 256)
+    (texel img w ax.i0 ay.i1 / dv % 256) (texel img w ax.i1 ay.i1 / dv % 256) ax.f ay.f
+
+-- The premultiplied sample, then not premultiplied.
+abbrev pub sample_at : List ℕ → ℕ → Ax → Ax → ℕ
+sample_at img w ax ay =
+    cond (ax.ok && ay.ok)
+      (pack (bilk img w ax ay 16777216) (unpm (bilk img w ax ay 65536) (bilk img w ax ay 16777216))
+        (unpm (bilk img w ax ay 256) (bilk img w ax ay 16777216)) (unpm (bilk img w ax ay 1) (bilk img w ax ay 16777216)))
+      0
+
+abbrev pub sample : Shade → Pt → ℕ
+sample sh q = sample_at sh.img (min sh.iw 65536) (axis q.x sh.iw sh.rx sh.smooth) (axis q.y sh.ih sh.ry sh.smooth)
+
+-- THE SOURCE COLOUR at pixel (i, j).
+abbrev pub src_at : Shade → Pt → ℕ
+src_at sh q =
+    cond (eqb sh.kind 1) (stops_at sh.stops (lin_t (min sh.x0 LIM) (min sh.y0 LIM) (min sh.x1 LIM) (min sh.y1 LIM) q.x q.y))
+    (cond (eqb sh.kind 2) (stops_at sh.stops (rad_t (min sh.x0 LIM) (min sh.y0 LIM) (min sh.r0 LIM) (min sh.r1 LIM) q.x q.y))
+    (cond (eqb sh.kind 3) (sample sh q)
+      sh.color))
+
+abbrev pub src : Shade → ℕ → ℕ → ℕ
+src sh i j = src_at sh (ppos sh i j)
+
+-- THE SHADE of pixel (i, j) at coverage c over the old pixel d. A pixel at coverage 0 keeps its
+-- value.
+abbrev pub shade : Shade → ℕ → ℕ → ℕ → ℕ → ℕ
+shade sh i j c d = cond (eqb c 0) d (put sh.op (src sh i j) (min sh.alpha 255) (min c 255) d)

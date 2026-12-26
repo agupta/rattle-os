@@ -1,0 +1,222 @@
+//! 2D vector graphics: paths (lines, Bézier curves, arcs, rectangles, rounded rectangles,
+//! ellipses) under affine transforms in fixed point, flattened to polygons; an exact-area
+//! anti-aliasing fill rasteriser (non-zero and even-odd) with clip rectangles and clip masks;
+//! strokes as fills; paints (solid colours, linear and radial gradients, image patterns) and
+//! compositing; text through `font`'s outlines; and a state API named after the HTML canvas 2D
+//! context. Pure: nothing here does I/O. Crate-wide `#![total]`.
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from native.List use get_elem?, get_or, set, replicate };
+
+mod raster;
+mod fill;
+mod paint;
+mod canvas;
+mod stroke;
+mod text;
+mod geom;
+mod path;
+#[cfg(test)]
+mod tests;
+
+pub use raster::{rowcells, cov_cells, coverage};
+pub use fill::fill;
+pub use paint::shade;
+pub use stroke::stroke_edges;
+pub use text::{text_pts, text_width};
+pub use canvas::{bk, bz, invert, length_scale, shade_of, stroke_of, Canvas, State, Style, IDENTITY, CAP_BUTT, CAP_ROUND, CAP_SQUARE, JOIN_MITER, JOIN_ROUND, JOIN_BEVEL};
+pub use path::{fill_edges, nseg};
+pub use geom::{apply, compose, cossin};
+
+/// A line edge of a polygon in device space: 24.8 fixed point (1/256 pixel), y downwards,
+/// biased by `Z = 2^32` (`specs/Raster.antt`), from (x0, y0) to (x1, y1).
+#[derive(Clone, Copy)]
+pub struct Edge {
+    pub x0: u64,
+    pub y0: u64,
+    pub x1: u64,
+    pub y1: u64,
+}
+
+/// An edge's part inside one pixel row, its ends in x order (`xa ≤ xb`); `up`: the edge runs
+/// downwards (y increasing).
+#[derive(Clone, Copy)]
+pub struct Seg {
+    pub xa: u64,
+    pub ya: u64,
+    pub xb: u64,
+    pub yb: u64,
+    pub up: bool,
+}
+
+/// A piece of an edge inside one pixel square (`specs.mk`): absolute column, height, the sum of
+/// its ends' offsets from the column's left side, direction.
+#[derive(Clone, Copy)]
+pub struct Cell {
+    pub col: u64,
+    pub dy: u64,
+    pub fx: u64,
+    pub up: bool,
+}
+
+/// A point, 24.8 fixed point biased by `Z = 2^32` (`specs/Geom.antt`).
+#[derive(Clone, Copy)]
+pub struct Pt {
+    pub x: u64,
+    pub y: u64,
+}
+
+/// An affine transform `(x, y) ↦ (a x + c y + e, b x + d y + f)`: `a..d` 16.16 biased by
+/// `K = 2^31`, `e`, `f` coordinates (`specs/Geom.antt`).
+#[derive(Clone, Copy)]
+pub struct Mat {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+    pub e: u64,
+    pub f: u64,
+}
+
+/// A cosine and a sine, 16.16 biased by `K`.
+#[derive(Clone, Copy)]
+pub struct CS {
+    pub c: u64,
+    pub s: u64,
+}
+
+/// A point of a path: device coordinates and its kind (0 move, 1 line, 2 close).
+#[derive(Clone, Copy)]
+pub struct PP {
+    pub x: u64,
+    pub y: u64,
+    pub kind: u64,
+}
+
+/// A path (`specs/Path.antt`): its points, the current point, the current subpath's start, and
+/// whether there is a current point.
+#[derive(Clone, Drop)]
+pub struct Path {
+    pub pts: Vec<PP>,
+    pub cur: Pt,
+    pub start: Pt,
+    pub has: bool,
+}
+
+/// A pixmap: `width × height` pixels, row after row from the top, each premultiplied
+/// 0xAARRGGBB (the colour channels already multiplied by the alpha).
+#[derive(Drop)]
+pub struct Pixmap {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+    ghost fits: { length pixels ≡ width * height },
+    ghost narrow: { width ≤ 16384 },
+    ghost low: { height ≤ 16384 },
+}
+
+/// The pixel rectangle a fill may change: columns `[x, x + w)`, rows `[y, y + h)` (cut at the
+/// pixmap's sides).
+#[derive(Clone, Copy)]
+pub struct Clip {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+/// A gradient colour stop: offset 0..65536 (16.16), colour 0xAARRGGBB (not premultiplied).
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub off: u64,
+    pub color: u32,
+}
+
+/// Where one axis of a pattern samples: pixels `i0`, `i1`, weight `f`/256 of `i1`; `ok` false
+/// outside a non-repeating image.
+#[derive(Clone, Copy)]
+pub struct Ax {
+    pub i0: u64,
+    pub i1: u64,
+    pub f: u64,
+    pub ok: bool,
+}
+
+/// How a fill colours the pixels it covers (`specs/Paint.antt`).
+///
+/// `kind` 0 solid `color` (0xAARRGGBB, not premultiplied); 1 linear gradient from (`x0`, `y0`)
+/// to (`x1`, `y1`); 2 radial gradient centred on (`x0`, `y0`) from radius `r0` to `r1`; 3 image
+/// pattern `img` (`iw × ih` premultiplied pixels, repeating across if `rx`, down if `ry`,
+/// bilinear if `smooth`, else nearest). Gradients and patterns are evaluated at the pixel's
+/// centre mapped by `inv` (device to paint space). `alpha` the global alpha 0..255; `op` the
+/// compositing operator: 0 source-over, 1 copy, 2 destination-over, 3 multiply, 4 screen,
+/// 5 lighter (others: source-over).
+#[derive(Clone, Drop)]
+pub struct Shade {
+    pub kind: u32,
+    pub color: u32,
+    pub alpha: u32,
+    pub op: u32,
+    pub inv: Mat,
+    pub x0: u64,
+    pub y0: u64,
+    pub x1: u64,
+    pub y1: u64,
+    pub r0: u64,
+    pub r1: u64,
+    pub stops: Vec<Stop>,
+    pub img: Vec<u32>,
+    pub iw: u64,
+    pub ih: u64,
+    pub rx: bool,
+    pub ry: bool,
+    pub smooth: bool,
+}
+
+impl Shade {
+    /// The solid colour `color` at global alpha 255, source-over.
+    pub fn solid(color: u32) -> Shade
+        ensures { (result.kind ≡ 0) × (result.color ≡ color) × (result.alpha ≡ 255) × (result.op ≡ 0) }
+    {
+        Shade {
+            kind: 0,
+            color: color,
+            alpha: 255,
+            op: 0,
+            inv: Mat { a: 2147549184, b: 2147483648, c: 2147483648, d: 2147549184, e: 4294967296, f: 4294967296 },
+            x0: 0,
+            y0: 0,
+            x1: 0,
+            y1: 0,
+            r0: 0,
+            r1: 0,
+            stops: Vec::new(),
+            img: Vec::new(),
+            iw: 0,
+            ih: 0,
+            rx: false,
+            ry: false,
+            smooth: false,
+        }
+    }
+}
+
+impl Pixmap {
+    /// A `w × h` pixmap, every pixel 0 (transparent black); sides cut to 16384.
+    pub fn new(w: usize, h: usize) -> Pixmap
+        ensures { (result.width ≡ min w 16384) × (result.height ≡ min h 16384) }
+        ensures zero { result.pixels ≡ replicate (min w 16384 * min h 16384) 0 }
+    {
+        let w2 = if w < 16384 { w } else { 16384 };
+        let h2 = if h < 16384 { h } else { 16384 };
+        let n = w2 * h2;
+        let mut pixels = Vec::new();
+        let mut i: usize = 0;
+        while i < n {
+            pixels.push(0);
+            i += 1;
+        }
+        Pixmap { width: w2, height: h2, pixels }
+    }
+}
