@@ -1324,6 +1324,10 @@ fn split(a: &mut Arena, s: usize, rest: &[(usize, bool)], tail: usize, cx: &Cx, 
         Node::For(init, test, upd, b) => {
             // { init; const L = () => { if (!test) return [3, K]; body; return [3, U] };
             //   const U = () => { upd; return [3, L] }; return [3, L]; }
+            let names = let_names(a, init);
+            if names.len() > 0 {
+                return for_let_region(a, init, test, upd, b, names.as_slice(), rest, tail, cx, d - 1);
+            }
             let mut out: Vec<usize> = Vec::new();
             let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
                 Ok(v) => v,
@@ -1490,8 +1494,11 @@ fn split(a: &mut Arena, s: usize, rest: &[(usize, bool)], tail: usize, cx: &Cx, 
         }
         Node::Switch(e, cs, cn, ss, sn) => {
             let m = marks(a);
-            if list_has(a, m, cs, cn, CPS_DEPTH) || list_has(a, m, ss, sn, CPS_DEPTH) {
+            if list_has(a, m, cs, cn, CPS_DEPTH) {
                 return Err(E_UNSUPPORTED);
+            }
+            if list_has(a, m, ss, sn, CPS_DEPTH) {
+                return switch_region(a, e, cs, cn, ss, sn, rest, tail, cx, d - 1);
             }
             let e2 = match anf(a, e, &mut pre, d - 1) {
                 Ok(v) => v,
@@ -1503,6 +1510,200 @@ fn split(a: &mut Arena, s: usize, rest: &[(usize, bool)], tail: usize, cx: &Cx, 
         }
         _ => Err(E_UNSUPPORTED),
     }
+}
+
+/// (Wave 43) The names a `for (let x = …, y = …; …)` head declares, if all are plain names
+/// (none otherwise, and for any other head).
+fn let_names(a: &Arena, init: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    match node_at(a, init) {
+        Node::Decl(kind, s, n) => {
+            if kind != KW_LET {
+                return out;
+            }
+            let ds = list_of(a, s, n);
+            for &x in ds.as_slice() {
+                match node_at(a, x) {
+                    Node::Declarator(name, _) => out.push(name),
+                    _ => return Vec::new(),
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// `[3, () => f(xs…)]`: go on with f called with the current values of xs.
+fn go_on_with(a: &mut Arena, f: usize, xs: &[usize]) -> usize {
+    let mut args: Vec<usize> = Vec::new();
+    for &x in xs {
+        let i = ident(a, x);
+        args.push(i);
+    }
+    let fi = ident(a, f);
+    let c = call(a, fi, args.as_slice());
+    let r = ret(a, c);
+    let g = arrow(a, &[], &[r]);
+    step(a, 3, g)
+}
+
+/// (Wave 43) `for (let xs = …; test; upd) body` in an async function or generator, with a
+/// binding of xs per iteration (CreatePerIterationEnvironment): the iteration and the update
+/// are functions taking xs as parameters, so each call has its own bindings and a closure made
+/// in the body keeps its iteration's values:
+/// `{ let xs = …; const L = (xs) => { const C = () => [3, () => U(xs)]; if (!test) return
+/// [3, K]; body; return [3, C] }; const U = (xs) => { upd; return [3, () => L(xs)] };
+/// return [3, () => L(xs)]; }` (`continue` goes on with C).
+fn for_let_region(a: &mut Arena, init: usize, test: usize, upd: usize, b: usize, xs: &[usize], rest: &[(usize, bool)], tail: usize, cx: &Cx, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    out.push(kd);
+    let l = fresh(a);
+    let u = fresh(a);
+    let c = fresh(a);
+    let cx2 = cx_with_loop(cx, k, c);
+    let mut litems: Vec<(usize, bool)> = Vec::new();
+    let gu = go_on_with(a, u, xs);
+    let cr = ret(a, gu);
+    let cf = arrow(a, &[], &[cr]);
+    let cd = declare(a, KW_CONST, c, cf);
+    litems.push((cd, true));
+    if test != 0 {
+        let mut tp: Vec<usize> = Vec::new();
+        let t2 = match anf_or(a, test, &mut tp, d - 1) {
+            Ok(v) => v,
+            Err(w) => return Err(w),
+        };
+        for &x in tp.as_slice() {
+            litems.push((x, false));
+        }
+        let ex = exit_unless(a, t2, k);
+        litems.push((ex, true));
+    }
+    let bi = block_items(a, b);
+    litems.extend_from_slice(bi.as_slice());
+    let ct = go_on(a, c);
+    let lb = match region(a, litems.as_slice(), ct, &cx2, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let lf = arrow(a, xs, lb.as_slice());
+    let ld = declare(a, KW_CONST, l, lf);
+    let mut uitems: Vec<(usize, bool)> = Vec::new();
+    if upd != 0 {
+        let us = expr_stmt(a, upd);
+        uitems.push((us, false));
+    }
+    let lt = go_on_with(a, l, xs);
+    let ub = match seq(a, uitems.as_slice(), lt, cx, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let uf = arrow(a, xs, ub.as_slice());
+    let udecl = declare(a, KW_CONST, u, uf);
+    let mut bitems: Vec<(usize, bool)> = Vec::new();
+    bitems.push((init, false));
+    bitems.push((ld, true));
+    bitems.push((udecl, true));
+    let g = go_on_with(a, l, xs);
+    let r = ret(a, g);
+    bitems.push((r, true));
+    let bs = match seq(a, bitems.as_slice(), tail, cx, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let blk = block(a, bs.as_slice());
+    out.push(blk);
+    Ok(out)
+}
+
+/// (Wave 43) A `switch` whose clauses' statements await (its case tests may not):
+/// `const K = () => { rest }; { const T = e; const M = T === t0 ? 0 : T === t1 ? 1 : … : D;
+/// if (M <= 0) { clause 0 } if (M <= 1) { clause 1 } … return [3, K]; }`, where D is the
+/// default clause's index (the number of clauses if none): the clauses from the matched one on
+/// run in order (fall-through), and `break` goes on with K (`continue` with the enclosing loop's).
+fn switch_region(a: &mut Arena, e: usize, cs: usize, cn: usize, ss: usize, sn: usize, rest: &[(usize, bool)], tail: usize, cx: &Cx, d: usize) -> Result<Vec<usize>, usize> {
+    if d == 0 {
+        return Err(E_DEEP);
+    }
+    let mut out: Vec<usize> = Vec::new();
+    let (kd, k) = match cont_fn(a, rest, tail, cx, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    out.push(kd);
+    let tv = fresh(a);
+    let mv = fresh(a);
+    let cases = list_of(a, cs, cn);
+    let stmts = list_of(a, ss, sn);
+    let n = cases.len();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut tests: Vec<usize> = Vec::new();
+    let mut dflt = n;
+    for j in 0..n {
+        match node_at(a, cases[j]) {
+            Node::Case(t, st) => {
+                if t == 0 {
+                    dflt = j;
+                }
+                tests.push(t);
+                starts.push(st);
+            }
+            _ => {
+                tests.push(0);
+                starts.push(0);
+            }
+        }
+    }
+    let mut chain = num(a, dflt);
+    for j in 0..n {
+        let i = n - 1 - j;
+        let t = if i < tests.len() { tests[i] } else { 0 };
+        if t != 0 {
+            let ti = ident(a, tv);
+            let eq = add(a, Node::Bin(P_SEQ, ti, t));
+            let ni = num(a, i);
+            chain = add(a, Node::Cond(eq, ni, chain));
+        }
+    }
+    let mut items: Vec<(usize, bool)> = Vec::new();
+    let tdecl = declare(a, KW_CONST, tv, e);
+    items.push((tdecl, false));
+    let mdecl = declare(a, KW_CONST, mv, chain);
+    items.push((mdecl, true));
+    for i in 0..n {
+        let from = if i < starts.len() { starts[i] } else { 0 };
+        let to = if i + 1 < starts.len() { starts[i + 1] } else { stmts.len() };
+        let mut body: Vec<usize> = Vec::new();
+        for q in 0..stmts.len() {
+            if q >= from && q < to {
+                body.push(stmts[q]);
+            }
+        }
+        let b = block(a, body.as_slice());
+        let mi = ident(a, mv);
+        let ni = num(a, i);
+        let test = add(a, Node::Bin(P_LE, mi, ni));
+        let iff = add(a, Node::If(test, b, 0));
+        items.push((iff, false));
+    }
+    let outer = if cx.loops.len() > 0 { cx.loops[cx.loops.len() - 1].1 } else { 0 };
+    let cx2 = cx_with_loop(cx, k, outer);
+    let g = go_on(a, k);
+    let bs = match region(a, items.as_slice(), g, &cx2, d - 1) {
+        Ok(v) => v,
+        Err(w) => return Err(w),
+    };
+    let blk = block(a, bs.as_slice());
+    out.push(blk);
+    Ok(out)
 }
 
 /// The body (list (s, n)) of an async function (`kind` 1) or a generator (2) made a region

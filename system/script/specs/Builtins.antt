@@ -22,11 +22,11 @@ from Rattle.script.types use St, Cell, CArr, CObj, CScope, CFun, CInst, Value, V
     A_INCLUDES, A_CONCAT, A_TOSTRING, A_STARTSWITH, A_ENDSWITH, A_PUSH, A_POP, A_MAP, A_FILTER, A_FOREACH, A_JOIN,
     N_STRING, N_NUMBER, N_PARSEINT, N_ERROR, N_TYPEERROR, N_RANGEERROR, N_FLOOR, N_CEIL, N_ROUND, N_ABS,
     N_MIN, N_MAX, N_STRINGIFY, N_KEYS, N_ISARRAY, N_SQRT, N_TRUNC, N_SIGN, N_ISINTEGER, N_NUM_ISNAN,
-    N_NUM_ISFINITE, N_ISNAN, N_ISFINITE, N_RANDOM, A_TOFIXED, N_FIRST_LIB, N_LAST_LIB, N_QUEUE, Job, HOST_OBJ
+    N_NUM_ISFINITE, N_ISNAN, N_ISFINITE, N_RANDOM, A_TOFIXED, N_FIRST_LIB, N_LAST_LIB, N_QUEUE, N_TRACK, N_UNTRACK, N_QCUT, Job, HOST_OBJ
 from Rattle.script.specs.Heap use charge
 from Rattle.script.specs.Heap use tick, new_str, str_at, kind, cell_at, alloc, push_elem, pop_elem, count, proto,
     set_proto, prop_at
-from Rattle.script.specs.Numbers use num_of, strict_eq
+from Rattle.script.specs.Numbers use num_of, strict_eq, is_hidden
 from Rattle.float.specs.Ieee use NAN, INF, TOP, neg, abs, lt, eq, is_nan, is_finite, sign, trunc, floor, ceil,
     round_half_up, sqrt, to_i64, to_int32, from_int, from_nat
 from Rattle.script.specs.Numbers use num_one
@@ -574,9 +574,13 @@ set_proto_of st (VRef c) p =
 set_proto_of st _ _ = type_error st A_M_UNSUPPORTED
 
 -- The first n own keys of object c, as string values.
+-- (Wave 43) A key as `Object.keys` lists it: none for a symbol.
+abbrev pub shown_key : {H : Type 0} → St H → ℕ → List Value
+shown_key st k = cond (is_hidden (str_at st k)) [] [ VStr k ]
+
 abbrev pub key_values : {H : Type 0} → St H → ℕ → ℕ → List Value
 key_values _ _ zero = []
-key_values st c (suc i) = key_values st c i ++ [ VStr (prop_at st c i).key ]
+key_values st c (suc i) = key_values st c i ++ shown_key st (prop_at st c i).key
 
 -- `Object.keys(v)`: for an object (a plain object or an instance), a new array of its own keys
 -- in the order they were added (`delete` removes one); a TypeError for null and undefined; an
@@ -597,7 +601,11 @@ object_keys st _ = Some (new_array st [])
 
 -- A job: calling f with `this` undefined and the arguments.
 abbrev pub mk_job : Value → List Value → Job
-mk_job f args = record { f = f; args = args }
+mk_job f args = record { f = f; args = args; cut = VUndef }
+
+-- (Wave 43) A job with a cut handler (`St.jobs`, `specs.cut_job`).
+abbrev pub mk_cut_job : Value → List Value → Value → Job
+mk_cut_job f args c = record { f = f; args = args; cut = c }
 
 -- Whether a value can be called (as `specs.callable` of the evaluator).
 abbrev pub is_callable : {H : Type 0} → St H → Value → Bool
@@ -612,10 +620,44 @@ abbrev pub enqueue : {H : Type 0} → St H → Value → List Value → St H × 
 enqueue st f args =
     ok_then (charge (length args + 1) st) (λ st1. (record st1 { jobs = st1.jobs ++ [ mk_job f args ] }, DNormal VUndef))
 
+-- (Wave 43) The same, for a job with cut handler c.
+abbrev pub enqueue_cut : {H : Type 0} → St H → Value → List Value → Value → St H × Done
+enqueue_cut st f args c =
+    ok_then (charge (length args + 1) st) (λ st1. (record st1 { jobs = st1.jobs ++ [ mk_cut_job f args c ] }, DNormal VUndef))
+
+-- (Wave 43) `@qc(f, cut, args…)` (the prelude's reaction and adoption jobs): a TypeError unless
+-- f is callable; else a job calling f with the arguments after the first two, with cut handler
+-- `cut`, joins the queue.
+abbrev pub queue_cut : {H : Type 0} → St H → List Value → St H × Done
+queue_cut st args = cond (is_callable st (arg_at args)) (enqueue_cut st (arg_at args) (drop 2 args) (arg1 args)) (type_error st A_M_NOT_FUNCTION)
+
 -- `queueMicrotask(f)` (HTML 8.6): a TypeError unless f is callable; else a job calling f with no
 -- arguments joins the queue, and the result is undefined.
 abbrev pub queue_task : {H : Type 0} → St H → List Value → St H × Done
 queue_task st args = cond (is_callable st (arg_at args)) (enqueue st (arg_at args) []) (type_error st A_M_NOT_FUNCTION)
+
+-- ---- Rejections nobody handled (wave 43; ECMAScript 27.2.1.9 HostPromiseRejectionTracker, HTML
+-- 8.1.7.5 "notify about rejected promises")
+
+-- Whether two values are the same object.
+abbrev pub same_ref : Value → Value → Bool
+same_ref (VRef a) (VRef b) = eqb a b
+same_ref _ _ = false
+
+-- The list of rejections without promise p.
+abbrev pub drop_promise : Value → List (Value × Value) → List (Value × Value)
+drop_promise _ [] = []
+drop_promise p (e ∷ es) = cond (same_ref p e.0) (drop_promise p es) (e ∷ drop_promise p es)
+
+-- `@track(p, reason)` ("reject": the prelude calls it when it rejects a promise that has no
+-- handler): (p, reason) joins the end of the list (one unit of heap; none left: `H_HEAP`).
+abbrev pub track : {H : Type 0} → St H → List Value → St H × Done
+track st args = ok_then (charge 1 st) (λ st1. (record st1 { rejected = st1.rejected ++ [ (arg_at args, arg1 args) ] }, DNormal VUndef))
+
+-- `@untrack(p)` ("handle": the prelude calls it when a handler is attached to a rejected
+-- promise that had none): p leaves the list.
+abbrev pub untrack : {H : Type 0} → St H → List Value → St H × Done
+untrack st args = (record st { rejected = drop_promise (arg_at args) st.rejected }, DNormal VUndef)
 
 abbrev pub native_fn : {H : Type 0} → ℕ → St H → ℕ → List Value → Sem H Done
 native_fn d st k args =
@@ -645,4 +687,7 @@ native_fn d st k args =
     (cond (eqb k N_GETPROTO) (Some (get_proto st (arg_at args)))
     (cond (eqb k N_SETPROTO) (Some (set_proto_of st (arg_at args) (arg1 args)))
     (cond (eqb k N_QUEUE) (Some (queue_task st args))
-        (Some (type_error st A_M_NOT_FUNCTION)))))))))))))))))))
+    (cond (eqb k N_TRACK) (Some (track st args))
+    (cond (eqb k N_UNTRACK) (Some (untrack st args))
+    (cond (eqb k N_QCUT) (Some (queue_cut st args))
+        (Some (type_error st A_M_NOT_FUNCTION))))))))))))))))))))))

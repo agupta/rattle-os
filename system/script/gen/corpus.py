@@ -37,8 +37,13 @@ def main():
     names = sorted(f[:-3] for f in os.listdir(corpus) if f.endswith(".js"))
     if "--node" in sys.argv:
         for n in names:
-            with open(os.path.join(corpus, n + ".js"), "rb") as src:
-                r = subprocess.run(["/usr/bin/node", "-"], stdin=src, capture_output=True, timeout=60)
+            path = os.path.join(corpus, n + ".js")
+            if b"\n//@script\n" in open(path, "rb").read():
+                r = subprocess.run(["/usr/bin/node", "--no-warnings", os.path.join(here, "multi.js"), path],
+                                   capture_output=True, timeout=60)
+            else:
+                with open(path, "rb") as src:
+                    r = subprocess.run(["/usr/bin/node", "-"], stdin=src, capture_output=True, timeout=60)
             with open(os.path.join(corpus, n + ".out"), "wb") as f:
                 f.write(r.stdout)
             status = os.path.join(corpus, n + ".status")
@@ -60,6 +65,18 @@ def main():
         out = open(os.path.join(corpus, n + ".out"), "rb").read()
         uncaught = os.path.exists(os.path.join(corpus, n + ".status"))
         fn = "corpus_" + n.replace("-", "_")
+        if b"\n//@script\n" in src:
+            # Several scripts of one page (wave 43): `run_scripts`, node's lines from gen/multi.js.
+            lines += [
+                "#[test]",
+                "#[partial]",
+                "fn %s() {" % fn,
+                "    let out = run_scripts(Limits { steps: 10_000_000, heap: 1 << 24, depth: 2000 }, %s);" % literal(src),
+                "    assert!(out.as_slice() == %s as &[u8]);" % literal(out),
+                "}",
+                "",
+            ]
+            continue
         lines += [
             "#[test]",
             "#[partial]",

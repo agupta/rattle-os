@@ -5,7 +5,10 @@
 // `async`/`await`/generators (`run.rt`, `wants_prelude`).
 //
 // Bound by the engine before this runs: `@q` (= `queueMicrotask`, the native that adds a job to
-// the engine's microtask queue, `specs.queue_task`).
+// the engine's microtask queue, `specs.queue_task`), `@track(p, reason)` and `@untrack(p)` (wave
+// 43: the list of rejections nobody handled, `specs.track`/`untrack`, read by
+// `Engine::take_rejections`) and `@qc(f, cut, args…)` (wave 43: a job with a cut handler,
+// `specs.queue_cut`).
 //
 // Promises follow ECMAScript 2024, 27.2: the state `@s` (0 pending, 1 fulfilled, 2 rejected),
 // the value or reason `@v`, the reactions `@r` while pending. Each reaction and each adoption of a
@@ -21,6 +24,8 @@ function @fulfill(p, v) {
 function @reject(p, e) {
   const rs = p.@r;
   p.@s = 2; p.@v = e; p.@r = undefined;
+  // HostPromiseRejectionTracker(p, "reject"): `@hd` is [[PromiseIsHandled]].
+  if (p.@hd !== true) @track(p, e);
   for (const r of rs) @job(r, 2, e);
 }
 
@@ -39,23 +44,28 @@ function @resolve(p, v) {
   let then;
   try { then = v.then; } catch (e) { @reject(p, e); return; }
   if (typeof then !== "function") { @fulfill(p, v); return; }
-  @q(() => {
-    const rs = @resolvers(p);
-    try { then.call(v, rs[0], rs[1]); } catch (e) { rs[1](e); }
-  });
+  @qc(@adopt, @cutAdopt, p, v, then);
 }
+function @adopt(p, v, then) {
+  const rs = @resolvers(p);
+  try { then.call(v, rs[0], rs[1]); } catch (e) { rs[1](e); }
+}
+function @cutAdopt(p, v, then) { if (p.@s === 0) @reject(p, @cutError()); }
 
 // NewPromiseReactionJob: r is [onFulfilled, onRejected, resolve, reject] (the last two of the
-// promise `then` returned); s says how the promise settled, v with what.
-function @job(r, s, v) {
-  @q(() => {
-    const h = s === 1 ? r[0] : r[1];
-    if (typeof h !== "function") { if (s === 1) r[2](v); else r[3](v); return; }
-    let x;
-    try { x = h(v); } catch (e) { r[3](e); return; }
-    r[2](x);
-  });
+// promise `then` returned); s says how the promise settled, v with what. (Wave 43) The job is
+// queued with a cut handler (`@qc`): if a budget cuts its run short, `@cut` replaces it at the
+// head of the queue and rejects the reaction's promise instead (the job is not run again).
+function @job(r, s, v) { @qc(@react, @cutReact, r, s, v); }
+function @react(r, s, v) {
+  const h = s === 1 ? r[0] : r[1];
+  if (typeof h !== "function") { if (s === 1) r[2](v); else r[3](v); return; }
+  let x;
+  try { x = h(v); } catch (e) { r[3](e); return; }
+  r[2](x);
 }
+function @cutError() { return new RangeError("Promise job cut short by the engine's budget"); }
+function @cutReact(r, s, v) { r[3](@cutError()); }
 
 function @list(xs) { return Array.isArray(xs) ? xs : Array.from(xs); }
 
@@ -69,7 +79,13 @@ class @P {
   then(onFulfilled, onRejected) {
     const r = [onFulfilled, onRejected, undefined, undefined];
     const p = new @P((a, b) => { r[2] = a; r[3] = b; });
-    if (this.@s === 0) this.@r.push(r); else @job(r, this.@s, this.@v);
+    if (this.@s === 0) this.@r.push(r);
+    else {
+      // HostPromiseRejectionTracker(this, "handle").
+      if (this.@s === 2 && this.@hd !== true) @untrack(this);
+      @job(r, this.@s, this.@v);
+    }
+    this.@hd = true;
     return p;
   }
   catch(onRejected) { return this.then(undefined, onRejected); }
@@ -183,12 +199,27 @@ function @async(body) {
       try { s = @run(f); } catch (e) { rej(e); return; }
       if (s[0] === 0) {
         const next = s[2];
-        @P.resolve(s[1]).then(x => go(() => next(0, x)), e => go(() => next(1, e)));
+        @await(s[1], x => go(() => next(0, x)), e => go(() => next(1, e)), rej);
       } else res(s[1]);
     };
     go(body);
   });
 }
+
+// Await (ECMAScript 27.7.5.3): v as a promise, and a reaction on it with no promise of its own
+// (PerformPromiseThen without a capability, as `then` but without a derived promise); (wave 43)
+// a reaction cut short by a budget rejects the async function's promise (rej).
+function @await(v, f, g, rej) {
+  const p = @P.resolve(v);
+  const r = [f, g, @noop, rej];
+  if (p.@s === 0) p.@r.push(r);
+  else {
+    if (p.@s === 2 && p.@hd !== true) @untrack(p);
+    @job(r, p.@s, p.@v);
+  }
+  p.@hd = true;
+}
+function @noop() {}
 
 // `try b catch (e) h finally f` in a region; k goes on after it.
 function @try(b, h, f, k) { return @tb(b, h, f, k); }
@@ -227,8 +258,25 @@ function @fr(r, then) {
   return s;
 }
 
-// `Symbol.iterator`: a hidden string key (there are no symbols).
-var Symbol = {iterator: "@iterator", asyncIterator: "@asyncIterator"};
+// Symbols (wave 43) are strings that start with U+E000 (no source text can write one):
+// `typeof` gives "symbol" and `Object.keys`, `for … in`, `Object.entries`/`values` and
+// `JSON.stringify` skip properties keyed by one. `Symbol(d)` is a new one each call;
+// `Symbol.for(k)` the same for the same k; the well-known ones are fixed.
+var @symbols = 0;
+function Symbol(d) {
+  @symbols++;
+  return "@sym " + @symbols + " " + (d === undefined ? "" : "" + d);
+}
+Symbol.iterator = "@iterator";
+Symbol.asyncIterator = "@asyncIterator";
+Symbol.hasInstance = "@hasInstance";
+Symbol.toPrimitive = "@toPrimitive";
+Symbol.toStringTag = "@toStringTag";
+Symbol.for = function (k) { return "@for " + k; };
+Symbol.keyFor = function (s) {
+  if (typeof s !== "symbol") throw new TypeError("not a symbol");
+  return s.startsWith("@for ") ? s.slice("@for ".length) : undefined;
+};
 
 // The iterator of v (GetIterator): an array's elements read afresh each round, a string's
 // characters, or what v[Symbol.iterator]() gives.
@@ -239,8 +287,10 @@ function @iter(v) {
     return it;
   }
   if (Array.isArray(v) || typeof v === "string") {
+    // (Wave 43) A string's characters by code point.
+    const xs = typeof v === "string" ? Array.from(v) : v;
     let i = 0;
-    return {next: () => i < v.length ? {value: v[i++], done: false} : {value: undefined, done: true}};
+    return {next: () => i < xs.length ? {value: xs[i++], done: false} : {value: undefined, done: true}};
   }
   throw new TypeError("object is not iterable");
 }
@@ -339,7 +389,7 @@ function @each(c, kind) {
 function @fill(c, it, add) {
   if (it !== undefined && it !== null) for (const e of it) add(e);
 }
-class Map {
+class @Map {
   constructor(it) { this["@k"] = []; this["@v"] = []; @fill(this, it, e => this.set(e[0], e[1])); }
   get size() { return this["@k"].length; }
   get(k) { const i = @idx(this["@k"], k); return i < 0 ? undefined : this["@v"][i]; }
@@ -362,8 +412,9 @@ class Map {
   values() { return @each(this, 1); }
   entries() { return @each(this, 2); }
 }
-Map.prototype["@iterator"] = Map.prototype.entries;
-class Set {
+@Map.prototype["@iterator"] = @Map.prototype.entries;
+var Map = @Map;
+class @Set {
   constructor(it) { this["@k"] = []; this["@v"] = this["@k"]; @fill(this, it, e => this.add(e)); }
   get size() { return this["@k"].length; }
   add(k) { if (@idx(this["@k"], k) < 0) this["@k"].push(k === 0 ? 0 : k); return this; }
@@ -375,22 +426,148 @@ class Set {
   keys() { return @each(this, 1); }
   entries() { return @each(this, 2); }
 }
-Set.prototype["@iterator"] = Set.prototype.values;
+@Set.prototype["@iterator"] = @Set.prototype.values;
+var Set = @Set;
 // Weak collections hold their keys strongly (there is no collector): only the key check differs.
 function @objkey(k) {
   if (k === null || (typeof k !== "object" && typeof k !== "function")) throw new TypeError("Invalid value used as weak key");
   return k;
 }
 class WeakMap {
-  constructor(it) { this["@m"] = new Map(); @fill(this, it, e => this.set(e[0], e[1])); }
+  constructor(it) { this["@m"] = new @Map(); @fill(this, it, e => this.set(e[0], e[1])); }
   get(k) { return this["@m"].get(k); }
   set(k, v) { this["@m"].set(@objkey(k), v); return this; }
   has(k) { return this["@m"].has(k); }
   delete(k) { return this["@m"].delete(k); }
 }
 class WeakSet {
-  constructor(it) { this["@m"] = new Set(); @fill(this, it, e => this.add(e)); }
+  constructor(it) { this["@m"] = new @Set(); @fill(this, it, e => this.add(e)); }
   add(k) { this["@m"].add(@objkey(k)); return this; }
   has(k) { return this["@m"].has(k); }
   delete(k) { return this["@m"].delete(k); }
+}
+
+// Date (wave 43): a time value, milliseconds since 1970-01-01 UTC (NaN: invalid). The clock is
+// the host's: `Engine::set_time(ms)` binds `@now` (0 until it is set). The local time zone is
+// UTC, so the local getters are the UTC ones. `+d`, `d - e` and `String(d)` do not reach
+// `valueOf`/`toString` (no ToPrimitive through methods): use `getTime()`.
+function @clock() { return typeof @now === "number" ? @now : 0; }
+function @clip(t) { return isFinite(t) && Math.abs(t) <= 8.64e15 ? Math.trunc(t) + 0 : NaN; }
+function @fromCivil(y, m, d) {
+  y -= m <= 2 ? 1 : 0;
+  const era = Math.floor(y / 400);
+  const yoe = y - era * 400;
+  const doy = Math.floor((153 * ((m + 9) % 12) + 2) / 5) + d - 1;
+  return era * 146097 + yoe * 365 + Math.floor(yoe / 4) - Math.floor(yoe / 100) + doy - 719468;
+}
+function @civil(t) {
+  let z = Math.floor(t / 86400000) + 719468;
+  const era = Math.floor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+  const mp = Math.floor((5 * doy + 2) / 153);
+  const m = mp < 10 ? mp + 3 : mp - 9;
+  return [yoe + era * 400 + (m <= 2 ? 1 : 0), m - 1, doy - Math.floor((153 * mp + 2) / 5) + 1];
+}
+function @utc(y, mo, d, h, mi, s, ms) {
+  const n = [y, mo, d, h, mi, s, ms].map(Number);
+  for (const x of n) if (!isFinite(x)) return NaN;
+  let [yy, mm, dd, hh, mn, ss, mss] = n.map(Math.trunc);
+  if (yy >= 0 && yy <= 99) yy += 1900;
+  const ym = yy + Math.floor(mm / 12);
+  const days = @fromCivil(ym, ((mm % 12) + 12) % 12 + 1, 1) + dd - 1;
+  return days * 86400000 + hh * 3600000 + mn * 60000 + ss * 1000 + mss;
+}
+function @pad(n, w) { let s = "" + n; while (s.length < w) s = "0" + s; return s; }
+function @part(d, i) {
+  const t = d["@t"];
+  if (t !== t) return NaN;
+  const ms = ((t % 86400000) + 86400000) % 86400000;
+  if (i < 3) return @civil(t)[i];
+  if (i === 3) return Math.floor(ms / 3600000);
+  if (i === 4) return Math.floor(ms / 60000) % 60;
+  if (i === 5) return Math.floor(ms / 1000) % 60;
+  if (i === 6) return ms % 1000;
+  return ((Math.floor(t / 86400000) + 4) % 7 + 7) % 7;
+}
+class @Date {
+  constructor(...a) {
+    if (a.length === 0) this["@t"] = @clock();
+    else if (a.length === 1) {
+      const v = a[0];
+      this["@t"] = v instanceof @Date ? v["@t"] : typeof v === "string" ? @Date.parse(v) : @clip(Number(v));
+    } else this["@t"] = @clip(@utc(a[0], a[1], a.length > 2 ? a[2] : 1, a[3] || 0, a[4] || 0, a[5] || 0, a[6] || 0));
+  }
+  getTime() { return this["@t"]; }
+  valueOf() { return this["@t"]; }
+  setTime(t) { this["@t"] = @clip(Number(t)); return this["@t"]; }
+  getUTCFullYear() { return @part(this, 0); }
+  getUTCMonth() { return @part(this, 1); }
+  getUTCDate() { return @part(this, 2); }
+  getUTCHours() { return @part(this, 3); }
+  getUTCMinutes() { return @part(this, 4); }
+  getUTCSeconds() { return @part(this, 5); }
+  getUTCMilliseconds() { return @part(this, 6); }
+  getUTCDay() { return @part(this, 7); }
+  getFullYear() { return @part(this, 0); }
+  getMonth() { return @part(this, 1); }
+  getDate() { return @part(this, 2); }
+  getHours() { return @part(this, 3); }
+  getMinutes() { return @part(this, 4); }
+  getSeconds() { return @part(this, 5); }
+  getMilliseconds() { return @part(this, 6); }
+  getDay() { return @part(this, 7); }
+  getTimezoneOffset() { return this["@t"] === this["@t"] ? 0 : NaN; }
+  toISOString() {
+    const t = this["@t"];
+    if (t !== t) throw new RangeError("Invalid time value");
+    const y = @part(this, 0);
+    const ys = y >= 0 && y <= 9999 ? @pad(y, 4) : (y < 0 ? "-" : "+") + @pad(Math.abs(y), 6);
+    return ys + "-" + @pad(@part(this, 1) + 1, 2) + "-" + @pad(@part(this, 2), 2) + "T" + @pad(@part(this, 3), 2) + ":" +
+      @pad(@part(this, 4), 2) + ":" + @pad(@part(this, 5), 2) + "." + @pad(@part(this, 6), 3) + "Z";
+  }
+  toJSON() { return this["@t"] === this["@t"] ? this.toISOString() : null; }
+}
+@Date.now = () => @clock();
+@Date.UTC = (y, m, d, h, mi, s, ms) => @clip(@utc(y, m === undefined ? 0 : m, d === undefined ? 1 : d, h || 0, mi || 0, s || 0, ms || 0));
+// Date.parse: the ISO forms of ECMAScript's Date Time String Format (date-only forms are UTC,
+// date-times without an offset local, which is UTC here); anything else is NaN.
+@Date.parse = (s) => {
+  const m = /^([+-]\d{6}|\d{4})(?:-(\d\d)(?:-(\d\d))?)?(?:T(\d\d):(\d\d)(?::(\d\d)(?:\.(\d+))?)?(Z|[+-]\d\d:\d\d)?)?$/.exec("" + s);
+  if (m === null || m[1] === "-000000") return NaN;
+  const mo = m[2] === undefined ? 1 : +m[2], d = m[3] === undefined ? 1 : +m[3];
+  const h = m[4] === undefined ? 0 : +m[4], mi = m[5] === undefined ? 0 : +m[5], sec = m[6] === undefined ? 0 : +m[6];
+  const ms = m[7] === undefined ? 0 : +(m[7] + "00").slice(0, 3);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 24 || mi > 59 || sec > 59 || (h === 24 && (mi > 0 || sec > 0 || ms > 0))) return NaN;
+  let t = @fromCivil(+m[1], mo, d) * 86400000 + h * 3600000 + mi * 60000 + sec * 1000 + ms;
+  if (m[8] !== undefined && m[8] !== "Z") {
+    const off = +m[8].slice(1, 3) * 60 + +m[8].slice(4, 6);
+    t -= (m[8][0] === "+" ? 1 : -1) * off * 60000;
+  }
+  return @clip(t);
+};
+var Date = @Date;
+
+// structuredClone (wave 43): a deep copy of plain objects, arrays, Dates, Maps, Sets and
+// primitives, keeping shared and cyclic references; a function (or a symbol) throws a
+// DataCloneError (node: a DOMException; here an Error so named).
+function structuredClone(v) {
+  const seen = new @Map();
+  const fail = (what) => { const e = new Error(what + " could not be cloned."); e.name = "DataCloneError"; throw e; };
+  const go = (x) => {
+    if (typeof x === "function") fail("function");
+    if (typeof x === "symbol") fail("Symbol()");
+    if (x === null || typeof x !== "object") return x;
+    if (seen.has(x)) return seen.get(x);
+    if (x instanceof @Date) { const d = new @Date(x.getTime()); seen.set(x, d); return d; }
+    if (x instanceof @Map) { const m = new @Map(); seen.set(x, m); x.forEach((val, k) => m.set(go(k), go(val))); return m; }
+    if (x instanceof @Set) { const s = new @Set(); seen.set(x, s); x.forEach((k) => s.add(go(k))); return s; }
+    if (Array.isArray(x)) { const a = []; seen.set(x, a); for (let i = 0; i < x.length; i++) a.push(go(x[i])); return a; }
+    const o = {};
+    seen.set(x, o);
+    for (const k of Object.keys(x)) o[k] = go(x[k]);
+    return o;
+  };
+  return go(v);
 }

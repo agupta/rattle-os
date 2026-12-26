@@ -418,7 +418,8 @@ fn host_promises_settle() {
 
 const NAMES2: [&[u8]; 2] = [b"console.log", b"nothing"];
 
-/// A drain cut short by the step budget leaves its jobs queued; more steps let them run.
+/// A drain cut short by the step budget leaves its jobs queued (the cut one put back); more
+/// steps let them run.
 #[test]
 #[partial]
 fn jobs_wait_for_steps() {
@@ -433,8 +434,9 @@ fn jobs_wait_for_steps() {
     let (mut engine, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
     assert!(ok);
     // The prelude has run; now enough steps for the top level (100 short iterations) but not
-    // for its jobs (each at least 2000 steps). The job the budget cuts is not resumed (it was
-    // taken off the queue when it started), so each job counts itself first.
+    // for its jobs (each at least 2000 steps). (Wave 43) The job the budget cuts goes back to
+    // the head of the queue and runs again from its start (`specs.job_after`; a queueMicrotask
+    // job has no cut handler), so it counts itself twice.
     engine.st.steps = 20000;
     match engine.run_main() {
         Outcome::OutOfSteps => {}
@@ -447,7 +449,7 @@ fn jobs_wait_for_steps() {
         _ => assert!(false),
     }
     assert!(engine.pending_jobs() == 0);
-    match engine.run_more(b"console.log(n === queued, n > 0)") {
+    match engine.run_more(b"console.log(n === queued + 1, n > 0)") {
         Outcome::Finished => {}
         _ => assert!(false),
     }
@@ -466,8 +468,10 @@ fn async_syntax() {
     assert!(error(b"function f() { await 1 }") == E_UNSUPPORTED);
     assert!(error(b"function f() { yield 1 }") == E_UNSUPPORTED);
     assert!(error(b"async function f() { const g = () => await 1 }") == E_UNSUPPORTED);
-    // An await inside a switch's cases, or in the rest of an optional chain.
-    assert!(error(b"async function f(x) { switch (x) { case 1: await x } }") == E_UNSUPPORTED);
+    // An await in a switch's case test, or in the rest of an optional chain (wave 43: an
+    // await in a clause's statements is accepted).
+    assert!(parses(b"async function f(x) { switch (x) { case 1: await x } }"));
+    assert!(error(b"async function f(x) { switch (x) { case await x: break } }") == E_UNSUPPORTED);
     assert!(error(b"async function f(x) { return x?.[await x] }") == E_UNSUPPORTED);
 }
 
@@ -483,4 +487,159 @@ fn exponent_syntax() {
     let (out, threw) = run_console(b"console.log(2 * 3 ** 2, -(2 ** 2), 2 ** 3 ** 2, Math.hypot(3, 4))");
     assert!(!threw);
     assert!(out.as_slice() == b"18 -4 512 5\n");
+}
+
+/// (Wave 43) Rejections nobody handled: taken only when the queue is empty (a job still waiting
+/// may attach a handler), each once, handled ones left out.
+#[test]
+#[partial]
+fn unhandled_rejections_after_the_drain() {
+    let limits = Limits { steps: 1000000, heap: 1 << 22, depth: 500 };
+    let src = b"Promise.reject(new Error('x')); var p = Promise.reject(new TypeError('t')); var q = Promise.reject(3); Promise.resolve().then(() => { q.catch(() => {}); });";
+    let program = match parse(src) {
+        Ok(p) => p,
+        Err(_) => panic!("parse"),
+    };
+    let (mut e, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
+    assert!(ok);
+    // The top level only: its job (which handles q) still waits.
+    match crate::eval::run_program(&mut e.st, &e.program, e.depth) {
+        Done::DNormal(_) => {}
+        _ => panic!("top level"),
+    }
+    assert!(e.pending_jobs() > 0);
+    assert!(e.take_rejections().len() == 0);
+    match e.run_jobs() {
+        Outcome::Finished => {}
+        _ => panic!("drain"),
+    }
+    assert!(e.pending_jobs() == 0);
+    let ts = e.take_unhandled();
+    assert!(ts.len() == 2);
+    assert!(ts[0].as_slice() == b"Error: x" && ts[1].as_slice() == b"TypeError: t");
+    assert!(e.take_unhandled().len() == 0);
+    // Handled after it was reported: nothing more is reported.
+    match e.run_more(b"p.catch(() => {}); Promise.reject('again');") {
+        Outcome::Finished => {}
+        _ => panic!("script"),
+    }
+    let ts2 = e.take_unhandled();
+    assert!(ts2.len() == 1 && ts2[0].as_slice() == b"again");
+}
+
+/// (Wave 43) `reject` settles a host promise with any script value.
+#[test]
+#[partial]
+fn reject_with_a_value() {
+    let limits = Limits { steps: 1000000, heap: 1 << 22, depth: 500 };
+    let program = match parse(b"var got = []; function watch(p) { p.then(v => got.push('ok ' + v), e => got.push(typeof e + ' ' + e.name + ' ' + e.code)); } function make() { const e = new TypeError('m'); e.code = 20; return e; } function show() { return got.join('|'); }") {
+        Ok(p) => p,
+        Err(_) => panic!("parse"),
+    };
+    let (mut e, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
+    assert!(ok);
+    match e.run_main() {
+        Outcome::Finished => {}
+        _ => panic!("main"),
+    }
+    let watch = e.global(b"watch").unwrap();
+    let make = e.global(b"make").unwrap();
+    let show = e.global(b"show").unwrap();
+    let p = e.new_promise().unwrap();
+    let q = e.new_promise().unwrap();
+    let mut a = Vec::new();
+    a.push(p);
+    let _ = e.call(watch, a);
+    let mut b = Vec::new();
+    b.push(q);
+    let _ = e.call(watch, b);
+    let (_, err) = e.call(make, Vec::new());
+    match e.reject(p, err) {
+        Outcome::Finished => {}
+        _ => panic!("reject"),
+    }
+    // A second answer changes nothing.
+    match e.settle(p, Reply::RInt(1)) {
+        Outcome::Finished => {}
+        _ => panic!("settle"),
+    }
+    let mut pb = Vec::new();
+    pb.extend_from_slice(b"plain");
+    let s = e.string(pb).unwrap();
+    match e.reject(q, s) {
+        Outcome::Finished => {}
+        _ => panic!("reject 2"),
+    }
+    let (_, text) = e.call(show, Vec::new());
+    assert!(e.bytes(text) == b"object TypeError 20|string undefined undefined" as &[u8]);
+}
+
+/// (Wave 43) A job a budget cuts short is put back at the head of the queue: a reaction job
+/// as its cut handler (its promise is rejected with a RangeError, the reaction not run again),
+/// a `queueMicrotask` job as itself (it runs again from its start). An entry drains after an
+/// uncaught exception too, and `enter_script` + `run_jobs` report the script and its jobs apart.
+#[test]
+#[partial]
+fn cut_jobs_and_the_drain_after_a_throw() {
+    let limits = Limits { steps: 200000, heap: 1 << 22, depth: 500 };
+    let program = match parse(b"var log = [];") {
+        Ok(p) => p,
+        Err(_) => panic!("parse"),
+    };
+    let (mut e, ok) = start(limits, program, Console { out: Vec::new() }, &NAMES);
+    assert!(ok);
+    match e.run_main() {
+        Outcome::Finished => {}
+        _ => panic!("main"),
+    }
+    // A reaction cut short: its promise rejects with the cut error.
+    match e.run_more(b"Promise.resolve(1).then(v => { while (true) {} }).catch(x => log.push(x.name));") {
+        Outcome::OutOfSteps => {}
+        _ => panic!("cut"),
+    }
+    assert!(e.pending_jobs() == 1);
+    e.add_steps(100000);
+    match e.run_jobs() {
+        Outcome::Finished => {}
+        _ => panic!("rest"),
+    }
+    // A queueMicrotask job cut short runs again from its start.
+    match e.run_more(b"queueMicrotask(() => { log.push('start'); if (log.length < 3) { while (true) {} } });") {
+        Outcome::OutOfSteps => {}
+        _ => panic!("cut 2"),
+    }
+    assert!(e.pending_jobs() == 1);
+    e.add_steps(100000);
+    match e.run_jobs() {
+        Outcome::Finished => {}
+        _ => panic!("rest 2"),
+    }
+    match e.run_more(b"console.log(log.join(','));") {
+        Outcome::Finished => {}
+        _ => panic!("log"),
+    }
+    assert!(e.st.host.out.as_slice() == b"RangeError,start,start\n");
+    // A script that throws: its jobs run (run_more), and the outcome is the script's.
+    match e.run_more(b"Promise.resolve().then(() => console.log('job')); throw 1;") {
+        Outcome::Uncaught(t) => assert!(t.as_slice() == b"1"),
+        _ => panic!("throw"),
+    }
+    assert!(e.pending_jobs() == 0);
+    assert!(e.st.host.out.as_slice() == b"RangeError,start,start\njob\n");
+    // enter_script: the script's outcome; run_jobs: a job that throws, reported as the job's.
+    match e.enter_script(b"queueMicrotask(() => { throw 2; }); queueMicrotask(() => console.log('next'));") {
+        Outcome::Finished => {}
+        _ => panic!("enter"),
+    }
+    assert!(e.pending_jobs() == 2);
+    match e.run_jobs() {
+        Outcome::Uncaught(t) => assert!(t.as_slice() == b"2"),
+        _ => panic!("job throws"),
+    }
+    assert!(e.pending_jobs() == 1);
+    match e.run_jobs() {
+        Outcome::Finished => {}
+        _ => panic!("next"),
+    }
+    assert!(e.st.host.out.as_slice() == b"RangeError,start,start\njob\nnext\n");
 }
