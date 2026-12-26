@@ -137,14 +137,14 @@ build/edit.elf: $(shell find system/edit system/names system/image system/imagel
 	timeout 300 tools/rbuild fetch //edit/demo:demo $@
 test: build/edit.elf
 # One URL to bytes (system/fetch and its demo): tests/fetch.py serves HTTP and answers DNS on the host.
-build/fetch.elf: $(shell find system/fetch system/jar system/flate system/stack system/wire system/net system/tcp system/chan -type f)
+build/fetch.elf: $(shell find system/fetch system/jar system/flate system/brotli system/stack system/wire system/net system/tcp system/chan -type f)
 	mkdir -p build
 	timeout 1800 tools/rbuild build //fetch/... //stack //wire
 	timeout 300 tools/rbuild fetch //fetch/demo:demo $@
 test: build/fetch.elf
 # The browser on the network (system/browse/web): /fb, /kbd, /mouse, /net and /disk.
 # `make run INIT=build/web.elf SCREEN=gtk` to use it by hand; tests/web.py drives it over QMP.
-build/web.elf: $(shell find system/browse system/jar system/nav system/profile system/names system/html system/css system/dom system/script system/float system/fetch system/flate system/png system/jpeg system/gif system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/roots -type f)
+build/web.elf: $(shell find system/browse system/jar system/nav system/profile system/names system/html system/css system/dom system/script system/float system/fetch system/flate system/brotli system/png system/jpeg system/gif system/stack system/wire system/doc system/gfx system/term system/store system/chan system/net system/tcp system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/roots -type f)
 	mkdir -p build
 	timeout 1800 tools/rbuild build //browse/... //nav/...
 	timeout 300 tools/rbuild fetch //browse/web:web $@
@@ -169,7 +169,7 @@ build/domdemo: $(shell find system/dom system/script system/html system/doc syst
 	timeout 300 tools/rbuild fetch //dom/demo:demo $@
 test: build/domdemo
 # https fetches (system/fetch's Secure, system/trust): tests/https.py runs TLS servers on the host.
-build/https.elf: $(shell find system/fetch system/jar system/flate system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/stack system/wire system/net system/tcp system/chan -type f)
+build/https.elf: $(shell find system/fetch system/jar system/flate system/brotli system/trust system/tls system/x509 system/rsa system/p256 system/p384 system/crypto system/stack system/wire system/net system/tcp system/chan -type f)
 	mkdir -p build
 	timeout 1800 tools/rbuild build //fetch/... //trust
 	timeout 300 tools/rbuild fetch //fetch/https:https $@
