@@ -143,6 +143,36 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
 - display: none hides an element and everything in it; inline-block is laid out as inline (its
   box properties are ignored); blocks nested deeper than `MAXD = 65535` are laid out as inline.
 
+## Wave 51 (boxflow): what changed
+
+### Inline boxes, forced breaks, vertical-align against the line box (item 1)
+
+* **Decorated inline elements** (an inline element with padding, borders or a background,
+  `specs.deco_inl`): opening one adds a *start piece* (frag kind 5, as wide as its left border and
+  padding, with the soft wrap opportunity of the white space before it), closing it an *end piece*
+  (kind 6, right padding and border, no wrap opportunity before it). The element gets a number
+  (`TS.ib`, from 1); every piece inside carries the innermost number (`Frag.ib`) and
+  `Layout.ibs[n - 1]` (`IBox`) holds its paint: enclosing element, background and border colours,
+  border widths, vertical padding, its font's ascent and descent. The painter
+  (`display_list`, between block boxes and text) draws, for every line box and every element with
+  a piece on it (outer elements first), the element's border box: horizontally over its pieces
+  on that line, vertically from the line's baseline (`Frag.base` of the line box) up by ascent +
+  top padding + top border and down by descent + bottom padding + bottom border; the left border
+  only on the line of its start piece, the right one only on that of its end piece (CSS 2.1 8.6:
+  `box-decoration-break: slice`). Vertical padding and borders do not change line heights
+  (CSS 2.1 10.8.1).
+* **Forced line breaks**: `Ext.line_break` (`<br>`): where such an element opens, the line being
+  filled is emitted, even an empty one (a strut-high line), and pending white space is dropped.
+* **vertical-align top / bottom** (`Ext.valign` 1, 3) on images are now aligned with the finished
+  line box (CSS 2.1 10.8): the baseline-aligned pieces and the strut set A and D; the line box is
+  `max(A + D, heights of top/bottom pieces)` high; top pieces start at its top, bottom pieces end
+  at its bottom. (Wave 48 placed them against the strut.)
+* Line frags now record `base` (A, the baseline's distance from the line top) and `want` (the
+  width of their pieces before the text-align offset); block frags record their background,
+  border colour and border widths (`Frag.bg`, `bc`, `bt`, `br`, `bb`, `bl`), for later waves'
+  frag-driven painting.
+* **Inline-block** is still laid out as inline (see "missing").
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -271,6 +301,14 @@ reverted):
 | an image's descent 0 (`dn = 0`, code and spec) | `placed` (pieces inside their line box) | omega in `inv-image_run`: `bh ≤ up + dn` fails (`bh = 1`, `up = 0`) |
 | the console glyph's alpha one byte longer than `w · h` | `GlyphMask`'s `fits` | `console_glyph`'s loop invariant `length alpha ≡ w · h` fails at entry |
 | `word_piece` ignores letter-spacing (code only) | `word_piece ≡ specs.word_piece` | goal `returns` of `word_piece` unproved |
+
+Wave 51:
+
+| mutation | theorem | how the build failed |
+|---|---|---|
+| `ptop` puts a vertical-align: top piece 1 px low (code only) | `ptop ≡ specs.ptop` | goal of `inline-ptop` unproved |
+| a vertical-align: bottom piece starts at the line box's bottom (`sadd y hh`, code and spec) | `placed` (pieces inside their line box) | omega in `vert` (`lemmas/Line.antt`): piece bottom `≤ sadd y H` fails |
+| an inline element's start piece is a word (kind 2, code, spec and lemmas) | `covered` | `ci-open_inl`: `eqb p.kind 2 ≡ false` is `true ≡ false` |
 
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks

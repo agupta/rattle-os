@@ -4,7 +4,7 @@
 //! and pictures scaled by nearest neighbour, both with exact integer alpha blending.
 
 use crate::font::Fonts;
-use crate::{BoxPaint, DisplayList, Frag, GlyphMask, Layout, Op, Picture, Win};
+use crate::{BoxPaint, DisplayList, Frag, GlyphMask, IBox, Layout, Op, Picture, Win};
 use gfx::Surface;
 
 ghost { from native.List use get_elem?, get_or };
@@ -199,12 +199,134 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
 /// `fonts` and `npics` pictures in the caller's table: the block boxes' backgrounds and borders
 /// (outer boxes first), then the words, images and markers. Every operation lies inside the
 /// viewport (`inside`).
+/// A decorated inline element's extent on the line being painted: from `x0` to `x1`, with its
+/// start piece (left border) and end piece (right border) on the line or not.
+#[derive(Clone, Copy)]
+struct IEnt {
+    id: u32,
+    x0: u64,
+    x1: u64,
+    left: bool,
+    right: bool,
+}
+
+fn find_ent(ents: &[IEnt], id: u32) -> usize {
+    let mut j = 0;
+    while j < ents.len() && ents[j].id != id {
+        j += 1;
+    }
+    j
+}
+
+/// A piece frag widens the extent of its element and of every element around it.
+fn note_piece(ents: &mut Vec<IEnt>, ibs: &[IBox], f: &Frag) {
+    let x0 = f.x as u64;
+    let x1 = f.x as u64 + f.w as u64;
+    let mut id = f.ib;
+    while id != 0 && (id as usize) <= ibs.len() {
+        let j = find_ent(ents.as_slice(), id);
+        if j < ents.len() {
+            let mut en = ents[j];
+            if x0 < en.x0 {
+                en.x0 = x0;
+            }
+            if en.x1 < x1 {
+                en.x1 = x1;
+            }
+            if f.kind == 5 && f.ib == id {
+                en.left = true;
+            }
+            if f.kind == 6 && f.ib == id {
+                en.right = true;
+            }
+            ents[j] = en;
+        } else {
+            ents.push(IEnt { id, x0, x1, left: f.kind == 5 && f.ib == id, right: f.kind == 6 && f.ib == id });
+        }
+        let nx = ibs[id as usize - 1].parent;
+        id = if nx < id { nx } else { 0 };
+    }
+}
+
+fn cap(v: u64) -> u32 {
+    if v > 4294967295 { 4294967295 } else { v as u32 }
+}
+
+/// One element's part on line `lf`: its border box from the line's baseline up by its ascent,
+/// top padding and border, down by its descent, bottom padding and border.
+fn ent_ops(out: &mut Vec<Op>, bx: &IBox, en: IEnt, lf: &Frag, sy: u64, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    let base = lf.y as u64 + lf.base as u64;
+    let up = bx.asc as u64 + bx.pt as u64 + bx.bt as u64;
+    let top = if base > up { base - up } else { 0 };
+    let bot = base + bx.desc as u64 + bx.pb as u64 + bx.bb as u64;
+    let b = BoxPaint {
+        x: cap(en.x0),
+        y: cap(top),
+        w: cap(if en.x1 > en.x0 { en.x1 - en.x0 } else { 0 }),
+        h: cap(if bot > top { bot - top } else { 0 }),
+        bg: bx.bg,
+        bt: bx.bt,
+        br: if en.right { bx.br } else { 0 },
+        bb: bx.bb,
+        bl: if en.left { bx.bl } else { 0 },
+        bc: bx.bc,
+    };
+    box_ops(out, &b, sy, sw, sh);
+}
+
+/// The decorated inline elements of line `lf`, outer ones (lower numbers) first.
+fn line_ops(out: &mut Vec<Op>, ents: &[IEnt], ibs: &[IBox], lf: &Frag, sy: u64, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    let mut last: u32 = 0;
+    let mut n = ents.len();
+    while n > 0 {
+        n -= 1;
+        let mut best: u32 = 0;
+        let mut bi: usize = 0;
+        let mut j = 0;
+        while j < ents.len() {
+            let id = ents[j].id;
+            if id > last && (best == 0 || id < best) {
+                best = id;
+                bi = j;
+            }
+            j += 1;
+        }
+        if best != 0 {
+            if bi < ents.len() && (best as usize) <= ibs.len() {
+                ent_ops(out, &ibs[best as usize - 1], ents[bi], lf, sy, sw, sh);
+            }
+            last = best;
+        }
+    }
+}
+
 pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: usize, sh: usize) -> DisplayList
     ensures inside { specs.AllIn sw sh result.ops }
 {
     let mut dl = DisplayList { ops: Vec::new(), masks: Vec::new() };
     for b in l.boxes.iter() {
         box_ops(&mut dl.ops, b, sy as u64, sw, sh);
+    }
+    let mut ents: Vec<IEnt> = Vec::new();
+    for g in l.frags.iter() {
+        if g.kind >= 2 {
+            if g.ib != 0 {
+                note_piece(&mut ents, l.ibs.as_slice(), g);
+            }
+        } else {
+            if g.kind == 1 {
+                line_ops(&mut dl.ops, ents.as_slice(), l.ibs.as_slice(), g, sy as u64, sw, sh);
+            }
+            ents = Vec::new();
+        }
     }
     for f in l.frags.iter() {
         frag_ops(&mut dl, f, l.text.as_slice(), fonts, npics, sy as u64, sw, sh);

@@ -1,7 +1,7 @@
 //! The layout machine (`specs/Flow.antt`): each function equals its spec function.
 
 use crate::font::Fonts;
-use crate::inline::{bound, image_run, img_h, img_w, mark, text_run, ts_of};
+use crate::inline::{add_piece, bound, brk_of, deco_inl, emit_line, gap_of, ibox_of, image_run, img_h, img_w, mark, spacer, text_run, ts_of};
 use crate::width::{px_of, sat, sadd, used_ml, used_mr, used_w, wanted, hpad, mtv, mbv, hspec, hclamp};
 use crate::{BoxPaint, Cur, Ext, Frag, Frame, Item, Layout, St, Style, TS, MAXD};
 
@@ -95,11 +95,56 @@ fn open_inline(st: &mut St, s: TS)
     st.tx = s;
 }
 
+fn inl_ts<F: Fonts>(fonts: &F, st: &St, s: Style, e: Ext) -> TS
+    ensures { result ≡ specs.inl_ts (F-Fonts.fm fonts.now) st.now s e }
+{
+    let mut t = ts_of(fonts, s, e);
+    t.ib = st.tx.ib;
+    t
+}
+
+fn deco_ts<F: Fonts>(fonts: &F, st: &St, s: Style, e: Ext) -> TS
+    ensures { result ≡ specs.deco_ts (F-Fonts.fm fonts.now) st.now s e }
+{
+    let mut t = ts_of(fonts, s, e);
+    t.ib = sat(st.ibs.len() as u64 + 1) as u32;
+    t
+}
+
+fn open_deco<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
+    ensures { st.new ≡ specs.open_deco (F-Fonts.fm fonts.now) i st.old s e }
+{
+    let t = deco_ts(fonts, st, s, e);
+    let bx = ibox_of(st, t);
+    let g = gap_of(st.tx, st.sp, st.line.len() == 0);
+    let p = spacer(5, i, brk_of(st.tx, st.sp), sat(s.border_left as u64 + s.padding_left as u64) as u32, t.ib);
+    open_inline(st, t);
+    st.ibs.push(bx);
+    add_piece(st, p, g as u64);
+    st.sp = 0;
+}
+
+fn open_inl<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
+    ensures { st.new ≡ specs.open_inl (F-Fonts.fm fonts.now) i st.old s e }
+{
+    if deco_inl(&s) {
+        open_deco(fonts, st, i, s, e);
+    } else {
+        let t = inl_ts(fonts, st, s, e);
+        open_inline(st, t);
+    }
+}
+
 fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
     ensures { st.new ≡ specs.open_el (F-Fonts.fm fonts.now) i st.old s e }
 {
     if s.display == 3 {
         st.skip = 1;
+    } else if e.line_break {
+        let t = inl_ts(fonts, st, s, e);
+        emit_line(st);
+        st.sp = 0;
+        open_inline(st, t);
     } else if (s.display == 1 || s.display == 4) && st.cur.depth < MAXD {
         let n = li_num(st.cur, s);
         if s.display == 4 {
@@ -112,8 +157,7 @@ fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
         s2.list_number = n;
         mark(fonts, st, i, s2);
     } else {
-        let t = ts_of(fonts, s, e);
-        open_inline(st, t);
+        open_inl(fonts, st, i, s, e);
     }
 }
 
@@ -178,6 +222,13 @@ fn block_frag(f: Frame, c: Cur) -> Frag
         num: 0,
         deco: 0,
         ls: 0,
+        ib: 0,
+        bg: if f.style.e.hidden { 0 } else { f.style.s.background },
+        bc: if f.style.e.hidden { 0 } else { f.style.s.border_color },
+        bt: f.style.s.border_top,
+        br: f.style.s.border_right,
+        bb: f.style.s.border_bottom,
+        bl: f.style.s.border_left,
     }
 }
 
@@ -226,17 +277,29 @@ fn close_block(st: &mut St)
     }
 }
 
-fn close_inline(st: &mut St)
-    ensures { st.new ≡ specs.close_inline st.old }
+fn end_inl(st: &mut St, i: usize, t: TS)
+    ensures { st.new ≡ specs.end_inl i t st.old }
 {
-    match st.txs.pop() {
-        None => {}
-        Some(t) => st.tx = t,
+    if t.ib != st.tx.ib {
+        let p = spacer(6, i, false, sat(st.tx.s.padding_right as u64 + st.tx.s.border_right as u64) as u32, st.tx.ib);
+        add_piece(st, p, 0);
     }
 }
 
-fn close_el(st: &mut St)
-    ensures { st.new ≡ specs.close_el st.old }
+fn close_inline(st: &mut St, i: usize)
+    ensures { st.new ≡ specs.close_inline i st.old }
+{
+    match st.txs.pop() {
+        None => {}
+        Some(t) => {
+            end_inl(st, i, t);
+            st.tx = t;
+        }
+    }
+}
+
+fn close_el(st: &mut St, i: usize)
+    ensures { st.new ≡ specs.close_el i st.old }
 {
     match st.kinds.pop() {
         None => {}
@@ -245,7 +308,7 @@ fn close_el(st: &mut St)
                 bound(st);
                 close_block(st);
             } else {
-                close_inline(st);
+                close_inline(st, i);
             }
         }
     }
@@ -277,7 +340,7 @@ fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item)
             if 0 < st.skip {
                 st.skip -= 1;
             } else {
-                close_el(st);
+                close_el(st, i);
             }
         }
         Item::Text(t) => {
@@ -322,6 +385,7 @@ fn init(vw: u32, s: TS) -> St
         sp: 0,
         text: Vec::new(),
         ws: 0,
+        ibs: Vec::new(),
     }
 }
 
@@ -360,10 +424,10 @@ fn layout_go<F: Fonts>(fonts: &F, items: &[Item], vw: u32, root: &Style) -> Layo
     }
     let mut k = st.kinds.len();
     while k > 0 {
-        close_el(&mut st);
+        close_el(&mut st, 0);
         k -= 1;
     }
     bound(&mut st);
     let h = sat(st.cur.y as u64 + st.cur.pm as u64) as u32;
-    Layout { frags: st.out, boxes: st.boxes, text: st.text, height: h }
+    Layout { frags: st.out, boxes: st.boxes, text: st.text, height: h, ibs: st.ibs }
 }
