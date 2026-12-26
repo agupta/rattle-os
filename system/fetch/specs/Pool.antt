@@ -1,0 +1,57 @@
+-- Wave 66: persistent connections (`pool.rt`). The rules the pool's decisions follow, each the
+-- contract of the function that makes the decision.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.fetch.types use Fetch, Transport, Plain, Tls
+from Rattle.wire.types use ResponseParser, HttpResponse
+from Rattle.wire.specs.Response use complete
+from Rattle.wire.specs.Coding use connection_close
+from Rattle.net.specs.Respond use same
+
+-- The most idle connections the pool keeps; the most requests one connection carries; how many
+-- ticks (of the caller's clock, 200 ms in the demos) an idle connection is kept.
+abbrev pub MAX_IDLE : ℕ
+MAX_IDLE = 4
+
+abbrev pub MAX_USES : ℕ
+MAX_USES = 100
+
+abbrev pub IDLE_TICKS : ℕ
+IDLE_TICKS = 25
+
+-- A connection may go back to the pool after a response only if:
+-- - the fetch is `modern` over plain TCP;
+-- - its framing was certain and it was read whole: the pool's own parser of every byte that
+--   arrived after the request (`mirror`, in the fetch's mode) is complete (phase 9, which a
+--   body read to the close never reaches: only Content-Length, chunked, or no body — 204, 304,
+--   HEAD — end there);
+-- - no byte arrived after the response (`surplus` false): the connection has no unread bytes;
+-- - the response does not say `Connection: close`;
+-- - it has carried fewer than MAX_USES requests, and the pool holds fewer than MAX_IDLE.
+abbrev pub reusable : Fetch → ResponseParser → HttpResponse → ℕ → ℕ → Bool
+reusable f m r uses n =
+    f.modern && elim f.transport [ | Plain ↦ true | Tls ↦ false ]
+      && complete m && not m.surplus && not (connection_close r.headers)
+      && ltb uses MAX_USES && ltb n MAX_IDLE
+
+-- An idle connection serves a fetch only for the same scheme (plain), host and port, and only a
+-- `modern` fetch over plain TCP.
+abbrev pub serves : Fetch → List ℕ → ℕ → Bool
+serves f host port =
+    f.modern && elim f.transport [ | Plain ↦ true | Tls ↦ false ] && same host f.host && eqb port f.port
+
+-- Idempotent and without a body: GET, HEAD, DELETE (RFC 9110 9.2.2), never a POST (nor PUT or
+-- PATCH, which carry bodies here).
+abbrev pub retryable : Fetch → Bool
+retryable f = not f.post && (eqb f.verb 0 || eqb f.verb 1 || eqb f.verb 3)
+
+-- A failed fetch is tried again (once, on a fresh connection) only if it ran on a reused
+-- connection, no byte arrived after its request (`seen` false: it failed before any response
+-- byte, as when the server had closed the idle connection), it is `retryable`, and it has not
+-- been tried again already.
+abbrev pub may_retry : Fetch → Bool → Bool → Bool → Bool
+may_retry f reused seen retried = reused && not seen && retryable f && not retried

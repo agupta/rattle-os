@@ -930,3 +930,142 @@ fn modern_parsing() {
     }
     assert!(status_kind(&answered(false, 1, head).status) == 0);
 }
+
+// ---- Wave 66: the pool of persistent connections
+
+/// The slot of the first `Opened` in `told`, or 99.
+#[partial]
+fn opened_in(told: &[Output]) -> usize {
+    for o in told {
+        match o {
+            Output::Opened(k) => return *k,
+            _ => {}
+        }
+    }
+    99
+}
+
+/// Gives every output in `told` to the pool, as events, in order (and those they tell, once).
+#[partial]
+fn give_all(p: &mut crate::pool::Pool, st: &mut Stack, told: Vec<Output>) -> Status {
+    let mut frames = Vec::new();
+    let mut last = Status::Pending;
+    for o in told {
+        let mut more = Vec::new();
+        last = p.step(st, Event::Out(o), &mut frames, &mut more);
+    }
+    last
+}
+
+#[partial]
+fn modern_get(url: &[u8]) -> Fetch {
+    Fetch::new(url, params()).modern()
+}
+
+const OK2: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+
+#[test]
+#[partial]
+fn pool_keeps_and_reuses() {
+    let mut st = test_stack();
+    let mut frames = Vec::new();
+    let mut p = crate::pool::Pool::new(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut told = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut told);
+    let k = opened_in(&told);
+    assert!(k < 8);
+    let _ = give_all(&mut p, &mut st, told);
+    let mut t2 = Vec::new();
+    let _ = p.step(&mut st, Event::Out(Output::Status(k, State::Established)), &mut frames, &mut t2);
+    assert!(p.fetch().phase == 4);
+    let s = p.step(&mut st, Event::Out(Output::Data(k, bytes(OK2))), &mut frames, &mut t2);
+    match s {
+        Status::Done(r) => assert!(same(&r.body, b"ok")),
+        _ => assert!(false),
+    }
+    // Kept: one idle connection, one opened.
+    assert!(p.idle_count() == 1);
+    let (o, r, _) = p.counts();
+    assert!(o == 1 && r == 0);
+    // The next fetch to the same host and port writes its request on the same slot, at once.
+    p.begin(modern_get(b"http://10.0.2.2:8089/b"), None);
+    let mut t3 = Vec::new();
+    let s = p.step(&mut st, Event::Start, &mut frames, &mut t3);
+    assert!(status_kind(&s) == 0);
+    assert!(p.fetch().phase == 4 && p.fetch().slot == k);
+    assert!(p.idle_count() == 0);
+    let (o, r, _) = p.counts();
+    assert!(o == 1 && r == 1);
+    // A response with a byte after it: answered, but the connection is not kept.
+    let s = p.step(&mut st, Event::Out(Output::Data(k, bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\n"))), &mut frames, &mut t3);
+    match s {
+        Status::Done(r) => assert!(same(&r.body, b"ok")),
+        _ => assert!(false),
+    }
+    assert!(p.idle_count() == 0);
+    // Another host: a connection of its own.
+    p.begin(modern_get(b"http://10.0.2.3:8089/c"), None);
+    let mut t4 = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut t4);
+    assert!(p.fetch().phase == 2);
+}
+
+#[test]
+#[partial]
+fn pool_drops_and_retries() {
+    let mut st = test_stack();
+    let mut frames = Vec::new();
+    // A connection kept, then a byte on it while idle: shut and forgotten.
+    let mut p = crate::pool::Pool::new(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut told = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut told);
+    let k = opened_in(&told);
+    let _ = give_all(&mut p, &mut st, told);
+    let mut t2 = Vec::new();
+    let _ = p.step(&mut st, Event::Out(Output::Status(k, State::Established)), &mut frames, &mut t2);
+    let _ = p.step(&mut st, Event::Out(Output::Data(k, bytes(OK2))), &mut frames, &mut t2);
+    assert!(p.idle_count() == 1);
+    let _ = p.step(&mut st, Event::Out(Output::Data(k, bytes(b"HTTP/1.1 200 OK\r\n"))), &mut frames, &mut t2);
+    assert!(p.idle_count() == 0);
+    // Kept again (a fresh connection), then the server closes it as the next request goes out:
+    // the GET fails before any byte, and is tried once more on a fresh connection.
+    p.begin(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut t3 = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut t3);
+    let k2 = opened_in(&t3);
+    let _ = give_all(&mut p, &mut st, t3);
+    let mut t4 = Vec::new();
+    let _ = p.step(&mut st, Event::Out(Output::Status(k2, State::Established)), &mut frames, &mut t4);
+    let _ = p.step(&mut st, Event::Out(Output::Data(k2, bytes(OK2))), &mut frames, &mut t4);
+    assert!(p.idle_count() == 1);
+    p.begin(modern_get(b"http://10.0.2.2:8089/b"), Some(modern_get(b"http://10.0.2.2:8089/b")));
+    let mut t5 = Vec::new();
+    let _ = p.step(&mut st, Event::Start, &mut frames, &mut t5);
+    assert!(p.fetch().phase == 4 && p.fetch().slot == k2);
+    let mut t6 = Vec::new();
+    let s = p.step(&mut st, Event::Out(Output::Status(k2, State::CloseWait)), &mut frames, &mut t6);
+    assert!(status_kind(&s) == 0);
+    let (_, _, tries) = p.counts();
+    assert!(tries == 1);
+    assert!(p.fetch().phase == 2);
+    // A POST in the same position fails for good.
+    let mut q = crate::pool::Pool::new(modern_get(b"http://10.0.2.2:8089/a"), None);
+    let mut u = Vec::new();
+    let _ = q.step(&mut st, Event::Start, &mut frames, &mut u);
+    let k3 = opened_in(&u);
+    let _ = give_all(&mut q, &mut st, u);
+    let mut u2 = Vec::new();
+    let _ = q.step(&mut st, Event::Out(Output::Status(k3, State::Established)), &mut frames, &mut u2);
+    let _ = q.step(&mut st, Event::Out(Output::Data(k3, bytes(OK2))), &mut frames, &mut u2);
+    assert!(q.idle_count() == 1);
+    let post = Fetch::new_post(b"http://10.0.2.2:8089/p", params(), b"x=1").modern();
+    let post2 = Fetch::new_post(b"http://10.0.2.2:8089/p", params(), b"x=1").modern();
+    q.begin(post, Some(post2));
+    let mut u3 = Vec::new();
+    let _ = q.step(&mut st, Event::Start, &mut frames, &mut u3);
+    assert!(q.fetch().phase == 4);
+    let s = q.step(&mut st, Event::Out(Output::Status(k3, State::CloseWait)), &mut frames, &mut u3);
+    assert!(status_kind(&s) == 2);
+    let (_, _, tries) = q.counts();
+    assert!(tries == 0);
+}
