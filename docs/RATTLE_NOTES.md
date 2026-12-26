@@ -2093,3 +2093,12 @@ From `image` on the display:
 - **(cssbox) A long byte string spec**: as html's `sy_ua_text`, spell the bytes out in the spec
   (`[ 104, 116, … ]`, generated) and build the value with one `extend_from_bytes(b"…")` per line
   of the source text; the default tactic proves `result ≡ specs.text` (here 1961 bytes).
+- **(cssbox) A goal that was proved stops being proved when a spec it unfolds grows**: `eff_b`
+  (which calls `decl_b` twice) proved by default until `box_of` gained the item-5 properties;
+  then its `returns` goal failed with no change to `eff_b`. Making `decl_b` `unfoldable` fixed
+  it; `decl_b`'s own goal (`decl_of` then `box_of` into the same `&mut Vec`) is then three steps
+  by hand: `known.box_of.ensures.value ∙ ap (λ m. m ++ box_of n v) known.decl_of.ensures.value ∙
+  append_assoc out.old (decl_of n v) (box_of n v)`.
+- **(cssbox) A `requires` bound on a helper (`quad`: `p ≤ 54`) surfaces as a caller goal
+  `quad-then-c-eq110-requires`** when a new call passes a larger constant; widen the bound to what
+  the casts inside need (`p + 3` fits `u8`).

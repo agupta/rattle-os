@@ -460,7 +460,7 @@ BPROPS = ["width", "height", "min-width", "max-width", "min-height", "max-height
           "border-left-width"]
 
 def bvalue(rng, pr):
-    if pr.startswith("border") and not pr.endswith("width"):
+    if pr.startswith("border") and not pr.endswith("width") and not pr.endswith("radius"):
         parts = rng.sample(["1px", "thick", "solid", "dashed", "none", "hidden", "double", "red", "#00f", "currentcolor",
                             "medium", "0", "50%", "inherit", "wavy"], rng.randint(1, 4))
         return " ".join(parts)
@@ -470,6 +470,16 @@ def bvalue(rng, pr):
     if pr == "color": return rng.choice(["red", "blue", "inherit"])
     if pr == "font-size": return rng.choice(["20px", "2em", "small", "larger", "smaller", "150%", "1.2rem", "xx-large",
                                              "-1px", "medium", "inherit", "initial", "3vw", "0", "x"])
+    if pr == "text-indent": return rng.choice(["2em", "-10px", "5%", "0", "auto", "inherit"])
+    if pr == "vertical-align": return rng.choice(["middle", "sub", "-2px", "10%", "top", "text-bottom", "x", "1em"])
+    if pr == "overflow": return rng.choice(["hidden", "auto", "visible", "scroll", "clip", "hidden auto", "inherit"])
+    if pr in ("float", "clear"): return rng.choice(["left", "right", "none", "both", "inherit", "start"])
+    if pr == "position": return rng.choice(["static", "relative", "absolute", "fixed", "sticky", "center"])
+    if pr in ("top", "left", "right", "bottom"): return rng.choice(["0", "-5px", "10%", "auto", "1.5em", "x"])
+    if pr == "z-index": return rng.choice(["auto", "3", "-1", "+7", "1.5", "100000", "1px"])
+    if pr == "opacity": return rng.choice(["0.5", "50%", "1", "2", "-1", "0", ".25", "1px"])
+    if pr.endswith("radius"): return rng.choice(["4px", "50%", "1px 2px", "1px 2px 3px 4px", "-1px", "1em / 2em", "0"])
+    if pr == "cursor": return rng.choice(["pointer", "default"])
     if pr == "line-height": return rng.choice(["normal", "1.5", "150%", "20px", "2em", "-1", "0", "inherit", "1.25rem"])
     if pr == "font-family": return rng.choice(["serif", "Arial, sans-serif", "'Courier New', monospace", "\"Times\"",
                                                "Foo, Bar", "inherit", "MONOSPACE", "a , cursive"])
@@ -487,7 +497,10 @@ def bdeclarations(rng):
             continue
         pr = rng.choice(BPROPS + ["border", "border-top", "border-left", "border-style", "border-color", "border-top-style",
                                   "border-right-color", "box-sizing", "display", "color", "font-size", "font-size",
-                                  "line-height", "font-family", "font"])
+                                  "line-height", "font-family", "font", "text-indent", "vertical-align", "overflow",
+                                  "float", "clear", "position", "top", "left", "right", "bottom", "z-index",
+                                  "opacity", "border-radius", "border-top-left-radius", "border-bottom-right-radius",
+                                  "cursor"])
         d = pr + ": " + bvalue(rng, pr)
         if rng.random() < 0.15: d += " !important"
         out.append(d)
@@ -523,6 +536,11 @@ def box_nums(b):
                            "box_sizing", "font_size", "root_size"]]
     k, n, v = b["line_height"]
     out += [k, 1 if n else 0, v, b["font_family"]]
+    for f in ["text_indent", "vertical_align", "overflow", "float_side", "clear_side", "position", "pos_top",
+              "pos_right", "pos_bottom", "pos_left", "z_index", "opacity", "radius_tl", "radius_tr", "radius_br",
+              "radius_bl"]:
+        v = b[f]
+        out += [v[0], 1 if v[1] else 0, v[2]] if isinstance(v, tuple) else [v]
     return out
 
 if __name__ == "__main__":

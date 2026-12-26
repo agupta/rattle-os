@@ -1370,15 +1370,47 @@ def bclass(p):
     if p <= 41: return 0
     if p <= 45: return 3
     if p <= 49: return 4
-    return 7 if p == 59 else 6
+    if p == 59: return 7
+    if p == 60: return 6
+    if p in (62, 63): return 5
+    if p <= 71: return 0
+    return 3
 
 def blong1(p, w):
     if p <= 49: return val0(bword(bclass(p), w))
     if p <= 53: return val0(BSTYLE.get(w))
     if p <= 57: return bcolour(w)
     if p == 58: return val0(BSIZING.get(w))
-    if p in (59, 60): return val0(bword(bclass(p), w))
+    if p in (59, 60, 62): return val0(bword(bclass(p), w))
+    if p == 63: return val0(opt_or(VALIGN.get(w), bword(5, w)))
+    if p == 64: return val0(OVERFLOW.get(w))
+    if p == 65: return val0(FLOAT.get(w))
+    if p == 66: return val0(CLEAR.get(w))
+    if p == 67: return val0(POSITION.get(w))
+    if p <= 71: return val0(bword(0, w))
+    if p == 72: return val0(zword(w))
+    if p == 73: return val0(oword(w))
+    if p <= 77: return val0(bword(3, w))
     return val0(BDISPLAY.get(w))
+
+VALIGN = {w: 13 * 2 ** 24 + i for i, w in enumerate(b"baseline sub super text-top text-bottom middle top bottom".split())}
+OVERFLOW = {b"visible": 0, b"hidden": 1, b"auto": 2, b"scroll": 3, b"clip": 4}
+FLOAT = {b"none": 0, b"left": 1, b"right": 2}
+CLEAR = {b"none": 0, b"left": 1, b"right": 2, b"both": 3}
+POSITION = {b"static": 0, b"relative": 1, b"absolute": 2, b"fixed": 3, b"sticky": 4}
+
+def zword(w):
+    if w == b"auto": return 0
+    n = bnum(w)
+    return lenv(n[1], 10, n[2]) if n[0] == 2 else None
+
+def oword(w):
+    n = bnum(w)
+    if n[0] not in (2, 4, 5): return None
+    m = capm(n[2] * 100 + n[3])
+    if n[5] == b"": return 0 if n[1] else min(m, 100)
+    if n[5] == b"%": return 0 if n[1] else min(m // 100, 100)
+    return None
 
 FAM = {b"serif": 1, b"sans-serif": 2, b"monospace": 3, b"cursive": 4, b"fantasy": 5, b"system-ui": 2, b"ui-serif": 1,
        b"ui-sans-serif": 2, b"ui-monospace": 3, b"times": 1, b"georgia": 1, b"garamond": 1, b"cambria": 1,
@@ -1483,7 +1515,11 @@ BPROPS = {w: 32 + i for i, w in enumerate(
     b"border-right-color border-bottom-color border-left-color box-sizing".split())}
 BPROPS.update({b"display": 78, b"margin": 100, b"padding": 101, b"border": 102, b"border-top": 103, b"border-right": 104,
                b"border-bottom": 105, b"border-left": 106, b"border-width": 107, b"border-style": 108,
-               b"border-color": 109, b"font-size": 59, b"line-height": 60, b"font-family": 61, b"font": 111})
+               b"border-color": 109, b"font-size": 59, b"line-height": 60, b"font-family": 61, b"font": 111,
+               b"text-indent": 62, b"vertical-align": 63, b"overflow": 64, b"float": 65, b"clear": 66,
+               b"position": 67, b"top": 68, b"right": 69, b"bottom": 70, b"left": 71, b"z-index": 72, b"opacity": 73,
+               b"border-top-left-radius": 74, b"border-top-right-radius": 75, b"border-bottom-right-radius": 76,
+               b"border-bottom-left-radius": 77, b"border-radius": 110, b"cursor": 113})
 
 def bexpand(c, ws, imp):
     if c < 100:
@@ -1496,7 +1532,9 @@ def bexpand(c, ws, imp):
     if c == 107: return quad(2, 46, ws, imp)
     if c == 108: return quad(3, 50, ws, imp)
     if c == 109: return quad(4, 54, ws, imp)
-    return bfont(ws, imp)
+    if c == 110: return quad(1, 74, ws, imp)
+    if c == 111: return bfont(ws, imp)
+    return []
 
 def box_of(name, val):
     nws = words(name)
@@ -1570,7 +1608,10 @@ def initial_box(vw, vh):
                 padding_left=lpx(0), style_top=0, style_right=0, style_bottom=0, style_left=0, border_top=0,
                 border_right=0, border_bottom=0, border_left=0, colour_top=OPAQUE, colour_right=OPAQUE,
                 colour_bottom=OPAQUE, colour_left=OPAQUE, box_sizing=0, font_size=1600, root_size=1600, vw=vw, vh=vh,
-                line_height=LNORMAL, font_family=0)
+                line_height=LNORMAL, font_family=0, text_indent=lpx(0), vertical_align=(13, False, 0), overflow=0,
+                float_side=0, clear_side=0, position=0, pos_top=LAUTO, pos_right=LAUTO, pos_bottom=LAUTO,
+                pos_left=LAUTO, z_index=LAUTO, opacity=100, radius_tl=lpx(0), radius_tr=lpx(0), radius_br=lpx(0),
+                radius_bl=lpx(0))
 
 def font_size_of(wins, par):
     w = wins[59]
@@ -1618,6 +1659,15 @@ def resolve_b(wins, par, n):
     elif w[1] == 2: out["line_height"] = LNORMAL
     elif (w[2] >> 24) & 127 == 2: out["line_height"] = mk_len(1, False, capm((w[2] & 0xFFFFFF) * fs // 10000))
     else: out["line_height"] = lcomp(w[2], fs, rfs, vw, vh)
+    out["text_indent"] = ln(62, True, lpx(0), par["text_indent"])
+    out["vertical_align"] = ln(63, False, (13, False, 0), par["vertical_align"])
+    for p, f, ini in [(64, "overflow", 0), (65, "float_side", 0), (66, "clear_side", 0), (67, "position", 0),
+                      (73, "opacity", 100)]:
+        out[f] = val(p, False, ini, par[f])
+    for p, f, ini in [(68, "pos_top", LAUTO), (69, "pos_right", LAUTO), (70, "pos_bottom", LAUTO),
+                      (71, "pos_left", LAUTO), (72, "z_index", LAUTO), (74, "radius_tl", lpx(0)),
+                      (75, "radius_tr", lpx(0)), (76, "radius_br", lpx(0)), (77, "radius_bl", lpx(0))]:
+        out[f] = ln(p, False, ini, par[f])
     for p, f, ini in [(32, "width", LAUTO), (33, "height", LAUTO), (34, "min_width", LAUTO), (35, "max_width", LNONE),
                       (36, "min_height", LAUTO), (37, "max_height", LNONE)]:
         out[f] = ln(p, False, ini, par[f])
