@@ -2158,3 +2158,36 @@ From `image` on the display:
 - **Overflow goals on coordinate products** (`r · w + c` with offsets from untrusted ops): take
   the arguments as `u128` with a `requires` bound (`< 2^66`) and split the rare huge case (`r ≥
   2^64`) into its own branch; cheaper than proving bounds from the callers.
+- **(cssbox) Early `return`s against a nested `cond` spec**: a function written as
+  `if a { return x } if b { return y } …` whose spec is `cond c (cond a x (cond b y None)) None`
+  (the shared outer test first) left four `returns` goals the default tactic would not prove.
+  Rewriting the code as one `if c { if … } else { None }` / `else if` chain with the spec's
+  nesting proved by default.
+- **(cssbox) A caller whose goal blows up on a big spec**: mark the callee's spec `unfoldable`
+  (instead of `abbrev`); callers then see it as an opaque function and prove by default, and the
+  callee's own goal is answered in `proofs/` with `unfolding NAME` and `grind_qf`. Do this only
+  for the callees that choose between values (here `bwide`, `blong`, `qword`); making a
+  concatenating spec (`quad`, `bside`) opaque made its own `returns` goal unprovable by grind.
+- **(cssbox) Wider tables, same theorems**: the cascade's maximality theorems (`wins-inline`,
+  `wins-rule`) carried over to a 79-entry winners table by copying them with the length
+  constant changed, because their step lemmas (`offer-le`, `offer-has`, `fold-has`, `fold-le`,
+  `fold-length`) are generic in the list. A per-declaration map (`eff_b`) only needs a lemma that
+  it keeps the property and the importance (`cond-prop` over its `cond`).
+- **(cssbox) A second spec mode inside a reader without restating anything**: replace each call
+  `decl_of n v` in the step by `decl_x s.bx n v` with `decl_x b n v = cond b (decl_b n v)
+  (decl_of n v)`; the old initial states set `bx = false`, so every old spec reduces to what it
+  was and no old theorem changes statement.
+- **(cssbox) Generated Rattle from Python**: build the text with `str.replace` of placeholders,
+  not `%` formatting — Rattle code is full of `%` (modulo).
+- **(cssbox) A long byte string spec**: as html's `sy_ua_text`, spell the bytes out in the spec
+  (`[ 104, 116, … ]`, generated) and build the value with one `extend_from_bytes(b"…")` per line
+  of the source text; the default tactic proves `result ≡ specs.text` (here 1961 bytes).
+- **(cssbox) A goal that was proved stops being proved when a spec it unfolds grows**: `eff_b`
+  (which calls `decl_b` twice) proved by default until `box_of` gained the item-5 properties;
+  then its `returns` goal failed with no change to `eff_b`. Making `decl_b` `unfoldable` fixed
+  it; `decl_b`'s own goal (`decl_of` then `box_of` into the same `&mut Vec`) is then three steps
+  by hand: `known.box_of.ensures.value ∙ ap (λ m. m ++ box_of n v) known.decl_of.ensures.value ∙
+  append_assoc out.old (decl_of n v) (box_of n v)`.
+- **(cssbox) A `requires` bound on a helper (`quad`: `p ≤ 54`) surfaces as a caller goal
+  `quad-then-c-eq110-requires`** when a new call passes a larger constant; widen the bound to what
+  the casts inside need (`p + 3` fits `u8`).

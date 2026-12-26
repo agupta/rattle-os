@@ -11,7 +11,10 @@ in bounds. No `unsafe`, axioms or unproved items.
 
 `tools/rbuild build //css/...` proves everything.
 `tools/rbuild test //css:all` runs the hand-written tests (`src/tests.rt`) and the tests
-generated from the Python model (`src/model_tests.rt`, about 1200 assertions).
+generated from the Python model (`src/model_tests.rt`, about 1200 assertions, and since wave 46
+64 box cases down random paths: 32 with random user agent and page sheets and style attributes
+and 16 after `ua_box()`, each comparing every `BoxStyle` field, and 16 `to_boxes` cases after
+`ua_box()` comparing every `boxes::Style` field).
 
 No reference CSS engine is installed on this machine, and none was used. The cross-check is
 `model/css_model.py`, a Python model written from `specs/`, function by function; it is as good
@@ -165,6 +168,107 @@ doc needs changes for: `color` and `background`, decoration lines other than the
 (`lines`, overline, line-through), `align`, `margin_left`/`padding_left` as an indent, and
 font-size beyond the heading levels (`size` 0 to 4).
 
+## Box layout (wave 46)
+
+The box properties, for `boxes`, are read only in **box mode**: `parse_bw` and `parse_inline_b`
+are `parse_vw` and `parse_inline_v` (per-element custom properties, wave 42) with the reader's
+flag `bx` set. In box mode each declaration is read by `decl_b = decl_of ++ box_of`, so it gives
+the old declarations (props 0..21, as before) and then the box ones (props 32..78); every other
+reader, and every old result, is unchanged (`decl_x false = decl_of`).
+
+```rattle
+pub fn parse_bw(bytes: &[u8], width: u32) -> Sheet               // box mode, @media at `width`
+pub fn parse_inline_b(bytes: &[u8]) -> (Vec<Decl>, Vec<Vec<u8>>) // a style attribute, box mode
+pub fn initial_box(vw: u32, vh: u32) -> BoxStyle                 // the root's parent; viewport in px
+pub fn ua_box() -> Sheet                                         // the user agent's box sheet
+pub fn ua_box_text() -> Vec<u8>                                  // its text
+pub fn to_boxes(b: &BoxStyle, list_number: u32) -> boxes::Style  // the plain data boxes lays out
+pub fn computed_box(sheets: &[Sheet], path: &[El], kin: &[Kin], its: &[Vec<u8>], inline: &[Decl],
+                    parent: &BoxStyle, env: &[Var]) -> BoxStyle  // sheets[0] the user agent's
+pub struct Len { pub kind: u32, pub neg: bool, pub v: u32 }      // 0 auto, 1 px, 2 %, 7 none, 8 number,
+                                                                 // 9 normal, 10 integer, 13 keyword
+pub struct BoxStyle { pub base: Style, pub display: u32, pub width: Len, ... }   // src/lib.rt
+```
+
+From a page to `boxes` input, per element, root first: `env = env_k(sheets, path, kin, its, d,
+parent_env)` and `b = computed_box(sheets, path, kin, its, d, &parent_box, &env)`, where
+`sheets = [ua_box(), parse_bw(page sheet, w), ...]`, `(d, its) = parse_inline_b(style
+attribute)` and `parent_box` is the parent's `b` (`initial_box(vw, vh)` for the root); then
+`boxes::Item::Open(to_boxes(&b, n))` with `n` the item's number in its `<ol>` (counted by the
+walk). Elements with `b.display == 3` (none) are skipped with their subtree by the caller.
+
+Values (`specs/BoxVal.antt`). A declared length is `neg << 31 | kind << 24 | magnitude`, the
+magnitude in hundredths (two fraction digits read, more ignored; saturating at 99999.99).
+Units: px, em, rem, %, vw, vh; pt, pc, in, cm, mm, Q converted to px; ex and ch are 0.5em; a
+unitless 0 is 0px. Properties: width, height, min-/max-width, min-/max-height (auto, none for
+max; no negatives), margin-* (auto, negatives), padding-* (no negatives), border-*-width (thin
+1px, medium 3px, thick 5px; no %), border-*-style (none hidden solid dotted dashed double groove
+ridge inset outset), border-*-color (a colour or currentcolor), box-sizing, display (21 values,
+`BoxStyle.display`), with the shorthands margin, padding, border-width, -style, -color (1 to 4
+values), border and border-top/right/bottom/left (a width, style and colour in any order, each at
+most once; missing parts reset to medium, none, currentcolor). `inherit`, `initial`, `unset` and
+var() as for the old properties.
+
+Fonts (item 2): `font-size` (props 59; the old prop 10 as before) in every unit above and the
+keywords xx-small 9.6px, x-small 12px, small 14.22px, medium 16px, large 19.2px, x-large 24px,
+xx-large 32px, xxx-large 48px, larger, smaller; `line-height` (60: normal, a number, a length,
+a %); `font-family` (61: the class of the first family in the list that is generic or known,
+quotes dropped: 0 none known, 1 serif, 2 sans-serif, 3 monospace, 4 cursive, 5 fantasy; known:
+the generics, system-ui, ui-*, Times, Georgia, Garamond, Cambria, Palatino, Arial, Helvetica,
+Verdana, Tahoma, Segoe, Roboto, -apple-system, BlinkMacSystemFont, Courier, Consolas, Menlo,
+Monaco); `font` (`[style variant weight] size[/line-height] family...`, setting all three; the
+old 2, 3, 10 as before). All three are inherited.
+
+Other properties (item 5), read and computed, not used by `to_boxes`: `text-indent` (62,
+inherited; a length or %, signed), `vertical-align` (63; baseline, sub, super, text-top,
+text-bottom, middle, top, bottom as kind 13 with the keyword's code, or a signed length or %),
+`overflow` (64; one value: visible, hidden, auto, scroll, clip), `float` (65; none, left,
+right), `clear` (66; none, left, right, both), `position` (67; static, relative, absolute,
+fixed, sticky) with `top`, `right`, `bottom`, `left` (68–71; auto, signed lengths, %),
+`z-index` (72; auto or an integer, kind 10), `opacity` (73; a number or %, in hundredths clamped
+to 0..100), `border-*-radius` (74–77; one non-negative length or % each) and the
+`border-radius` shorthand (1 to 4 values, as margin; the `/` form is not read). `cursor` is
+recognised and gives no declaration. The `background` shorthand's colour and the `list-style`
+shorthand are the old props 1 and 17 (unchanged).
+
+Computed values (`specs/BoxCascade.antt`, `resolve_bx`): lengths in hundredths of a px (em of the
+element's font size, rem of the root's, vw/vh of `initial_box`'s viewport; % kept as %); a border
+width is 0 when its style is none or hidden; a border colour defaults to the element's `color`.
+Font size (`bfs`): px as is; % and em of the parent's size; rem of the root's (16px for the root
+itself); vw, vh; larger and smaller the parent's times 6/5 and 5/6. line-height: % of the
+element's own font size in px; em in px; a number kept as a number (and inherited as one).
+Only the font properties and text-indent are inherited; a computed value is inherited as
+computed (an em text-indent in px of the element it was declared on).
+
+User agent sheet (item 3): `ua_box()` is `parse_bw(ua_box_text(), 1008)`, the text in
+`model/ua_box.css` (spec `specs/BoxUa.antt`, both written by `model/gen_ua.py`): HTML's
+rendering defaults (WHATWG HTML 15.3) that the properties here can say — display block, none
+(`head`, `script`, `style`, `[hidden]`, `dialog:not([open])` ...), list-item, table and its
+parts, inline-block form controls; body margin 8px; p, blockquote, figure, pre, lists 1em
+vertical margins (0 for nested lists); blockquote and figure 40px side margins, dd 40px left;
+ol, ul, menu, dir padding-left 40px; h1–h6 font sizes 2, 1.5, 1.17, 1, 0.83, 0.67em with their
+margins, bold; b, strong, th bold; i, em, cite, var, dfn, address italic; pre, code, kbd, samp,
+tt monospace; pre white-space pre; small, sub, sup smaller, big larger; u, ins underline, s,
+strike, del line-through; center and th centred; `a:link` blue and underlined; mark yellow; hr
+gray 1px inset border with margin 0.5em auto; fieldset 2px groove. It is a separate sheet from
+the cell browser's (html's `sy_ua_text`), which is unchanged.
+
+To boxes (item 4): `to_boxes(&b, list_number)` is exactly `boxes::Style` (`specs/ToBoxes.antt`;
+css depends on `//boxes`, read only). Lengths are rounded from hundredths to whole px (halves
+up); a negative px or % (margins) becomes 0, as boxes' `Len` has no sign; auto, none (max-*)
+and the other kinds become boxes' auto (kind 0). Paddings: px rounded, a % becomes 0 (boxes
+takes px only). display: 0..4 as they are, inline-flex, inline-grid, inline-table as
+inline-block (2), contents as inline (0), flex, grid, table, the table parts and flow-root as
+block (1). line-height: px rounded, a number times the font size, normal as 0. `bold` is
+weight 600 and up; text_align and white_space are the cell style's (0 if out of range);
+border_color is the colour of the first side (top, right, bottom, left) with a width, else the
+top's; list_style 0 disc, 1 numbered, 2 none become 1, 2, 0; `list_number` is the caller's.
+**`visibility: hidden` is not represented**: boxes' `Style` has no field for it and draws text
+whatever its colour's alpha; the caller has `b.base.visibility` (1 hidden) and must keep the
+element's space and skip its painting itself (or a later boxes adds a flag). Font family,
+italic, decoration lines, text-transform, border styles and the item-5 properties have no
+boxes counterpart and are dropped by `to_boxes` (they stay in `BoxStyle`).
+
 ## Proved
 
 Each public function's `ensures` says the result equals a spec function, and each private
@@ -232,6 +336,28 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   keep their results. Bounded: substitution depth 8 (`var_depth`); a cycle fails at that depth,
   so is unbound, never a loop.
 
+- (Wave 46) `parse_bw`: `result.rules ≡ specs.parse_bw width bytes.now`; `parse_inline_b`,
+  `computed_box`, `initial_box`: `≡` their specs (`specs/Sheet.antt`, `specs/BoxVal.antt`,
+  `specs/BoxCascade.antt`); `ua_box_text`: `result ≡ specs.ua_box_text`, `ua_box`:
+  `result.rules ≡ specs.parse_bw 1008 specs.ua_box_text` (`specs/BoxUa.antt`); `to_boxes`:
+  `result ≡ specs.to_boxes b.now list_number` (`specs/ToBoxes.antt`), total (no loops, every
+  cast proved in range). Totality as for wave 42 (folds of total steps). The old modes are
+  untouched: the reader calls `decl_x s.bx` where it called `decl_of`, `decl_x false n v =
+  decl_of n v`, and `lx0`, `lx_inline` have `bx = false`. **No theorem restated.** New theorems
+  in `proofs/BoxCascade.antt`: `wins-inline-b` and `wins-rule-b`, the maximum theorems for
+  the box cascade's winners table `wins_b` (79 properties), each declaration offered as read for
+  the element (`eff_b`), which keeps its property and its importance (`eff_b-same`), so its rank
+  (`eff_b-rank`).
+
+- (Wave 46) Mutation checks, each made alone and restored (`css.dev --only`, and a build for the
+  last): `blen_u` pt as 3/4 (`boxval-blen_u` goal fails); `lcomp` em of the root size
+  (`boxcascade-lcomp`); `fsv` larger as 5/4 (`boxcascade-fsv`); `rpx` with +49
+  (`toboxes-rpx`); `Lx::new` with `bx: true`, the old reader in box mode (`sheet-impl-Lx-new`);
+  the UA text with `body{margin:9px}` (`ua-ua_box_text`); `to_boxes` bold from 500
+  (`toboxes-to_boxes`); spec and code of `eff_b` both dropping a pending declaration's
+  importance (code ≡ spec still holds; `eff_b-same`, the step of `wins-inline-b` and
+  `wins-rule-b`, fails to check). All were caught.
+
 ## Tested only
 
 - **The round trip `parse(print(s)) ≡ s` is tested, not proved.** The brief asked for it for
@@ -270,6 +396,11 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   specificity, order of appearance), inheritance, `inherit`, `initial`, `unset`, `smaller`,
   `larger`, shorthands, error recovery.
 
+- (Wave 46) That the box specs say what CSS says (units, keyword sizes, shorthand expansion,
+  the font-size chain, the UA sheet's values, the `to_boxes` mapping) is checked only by the hand
+  tests (`box_values`, `box_cascade`, `box_fonts`, `ua_box_sheet`, `to_boxes_examples`,
+  `box_others`) and by the model, which was written from the specs.
+
 ## Not established, and differences from the standards
 
 - Not compared with any browser or reference engine (none is installed).
@@ -305,11 +436,33 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
 - The style of an element whose ancestor has `display: none` is computed as usual; the caller
   decides not to show it.
 
+- (Wave 46) Not read: `calc()` and other functions; `font` with the line height as a separate
+  word (`12px / 1.5`: only `12px/1.5` glued); `overflow` with two values; the elliptical
+  `border-radius` (`a / b`); `font-size` and `line-height` keywords beyond those listed
+  (`math`, `-webkit-*`); `font-stretch` words in `font` (the declaration is dropped); system
+  fonts (`font: caption`); `ex`/`ch` are taken as 0.5em, not measured. Font families other than
+  the listed names are class 0. Border styles other than none/hidden are kept as their codes;
+  the caller decides how to draw them (boxes draws every border solid).
+- (Wave 46) `to_boxes` loses: negative margins (0), % paddings (0), `max-*: none` vs `auto`
+  (both boxes' auto), per-side border colours (one colour), border styles, line-height `normal`
+  (0), `visibility: hidden` (see above), and everything boxes has no field for.
+- (Wave 46) Box mode: `MAX_DECLS` (100) counts the old and the box declarations together, so a
+  rule with many shorthands keeps fewer properties in box mode than it has. `calc()`, `min()`,
+  `max()`, `clamp()` and other functions are not lengths (the declaration is dropped).
+  Percentages are kept as % for the caller (of the containing block). The box properties do not
+  read `@supports`, `!important` inside a substituted var(), or logical properties
+  (`margin-inline` and the like).
+
 ## Layout
 
 `src/`: `bytes.rt` (byte helpers), `value.rt` (declaration values), `select.rt` (selector lists),
 `sheet.rt` (the reader, @media, @import, var()), `matching.rt`, `cascade.rt`, `print.rt`, `tests.rt`, `model_tests.rt`
-(generated). `specs/`: one module per source file, plus `Words.antt` (the keywords as bytes).
+(generated); wave 46: `boxval.rt` (box values), `boxcascade.rt` (`computed_box`), `ua.rt`
+(generated from `model/ua_box.css`), `toboxes.rt`. `specs/`: one module per source file, plus `Words.antt` (the keywords as bytes).
 `proofs/`: loop invariants (`Invariants.antt`), the lemmas the default tactic uses, and
-`Cascade.antt` (the maximum theorems), `Skip.antt` (skipped at-rules), `Vars.antt`. `model/`: `css_model.py` and `gen_tests.py`
+`Cascade.antt` (the maximum theorems), `Skip.antt` (skipped at-rules), `Vars.antt`,
+`BoxVal.antt` (answers for `bwide`, `blong`, `qword`, `decl_b`), `BoxCascade.antt`
+(`wins-inline-b`, `wins-rule-b`). Specs added in wave 46: `BoxWords` (generated by
+`model/gen_boxwords.py`), `BoxVal`, `BoxCascade`, `BoxUa` (generated by `model/gen_ua.py`),
+`ToBoxes`. `model/`: `css_model.py` and `gen_tests.py`
 (`python3 model/gen_tests.py` rewrites `src/model_tests.rt`).
