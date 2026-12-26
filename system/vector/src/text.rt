@@ -1,0 +1,97 @@
+//! Text through `font`'s glyph outlines: the outlines (flattened by `font`, 26.6, y up) placed
+//! along the pen with the font's advances and `kern` pairs, mapped through the matrix, then
+//! filled or stroked like any path. Proved safe; tested against the Python models of both
+//! crates.
+
+use crate::geom::apply;
+use crate::{Mat, PP};
+use font::{advance64, glyph_edges, glyph_id, kerning, Face};
+
+const Z: i128 = 4294967296;
+
+/// Where font unit 0 lands in `font`'s biased 26.6 coordinates (`font`'s `specs.zero64`, which
+/// `font` does not export; recomputed from `Face`'s public `upem`).
+fn zero64(f: &Face, px: u32) -> i128
+    ensures { (pos 0 ≤ℤ result) × (result ≤ℤ pos 274877906944) }
+{
+    let s = if (px as u64) < 2048 { px as i128 } else { 2048 };
+    let u = if f.upem > 0 && f.upem < 1048576 { f.upem as i128 } else { 1048576 };
+    (1048576 / u + 1) * s * 64
+}
+
+/// v cut to [-2^40, 2^40].
+fn c40(v: i128) -> i128
+    ensures { (pos 0 -ℤ pos 1099511627776 ≤ℤ result) × (result ≤ℤ pos 1099511627776) }
+{
+    if v < -1099511627776 {
+        -1099511627776
+    } else if v > 1099511627776 {
+        1099511627776
+    } else {
+        v
+    }
+}
+
+/// A user point (1/256 px, unbiased) biased and cut, then mapped to device space.
+fn dev(m: &Mat, x: i128, y: i128) -> PP {
+    let bx = c40(x) + Z;
+    let by = c40(y) + Z;
+    let cx: u64 = if bx < 0 { 0 } else if bx > 8589934592 { 8589934592 } else { bx as u64 };
+    let cy: u64 = if by < 0 { 0 } else if by > 8589934592 { 8589934592 } else { by as u64 };
+    let p = apply(m, cx, cy);
+    PP { x: p.x, y: p.y, kind: 1 }
+}
+
+/// The outlines of `text` (UTF-8) at `px` pixels, the pen starting at (x, y) on the baseline
+/// (1/256 px, user space), as path points in device space: each contour a subpath, closed.
+pub fn text_pts(f: &Face, text: &[u8], px: u32, m: &Mat, x: i64, y: i64) -> Vec<PP> {
+    let cps = gfx::utf8::decode(text);
+    let z = zero64(f, px);
+    let mut out: Vec<PP> = Vec::new();
+    let mut pen: i128 = x as i128;
+    let mut prev: u64 = 0;
+    let mut first = true;
+    for &c in cps.as_slice() {
+        let g = glyph_id(f, c);
+        if !first {
+            pen = c40(c40(pen) + kerning(f, prev, g, px) as i128 * 4);
+        }
+        let pn = c40(pen);
+        let es = glyph_edges(f, g, px);
+        // the subpath's start and the last end, in font coordinates
+        let mut sx: u64 = 0;
+        let mut sy: u64 = 0;
+        let mut lx: u64 = 0;
+        let mut ly: u64 = 0;
+        let mut open = false;
+        for e in es.as_slice() {
+            if !open || e.x0 != lx || e.y0 != ly {
+                if open && lx == sx && ly == sy {
+                    out.push(PP { x: 0, y: 0, kind: 2 });
+                }
+                let mut p = dev(m, pn + (c40(e.x0 as i128) - z) * 4, y as i128 - (c40(e.y0 as i128) - z) * 4);
+                p.kind = 0;
+                out.push(p);
+                sx = e.x0;
+                sy = e.y0;
+                open = true;
+            }
+            out.push(dev(m, pn + (c40(e.x1 as i128) - z) * 4, y as i128 - (c40(e.y1 as i128) - z) * 4));
+            lx = e.x1;
+            ly = e.y1;
+        }
+        if open && lx == sx && ly == sy {
+            out.push(PP { x: 0, y: 0, kind: 2 });
+        }
+        pen = c40(pn + advance64(f, g, px) as i128 * 4);
+        prev = g;
+        first = false;
+    }
+    out
+}
+
+/// The advance of `text` at `px` pixels, 1/256 px (`font::measure64` × 4, cut to 2^62).
+pub fn text_width(f: &Face, text: &[u8], px: u32) -> u64 {
+    let w = font::measure64(f, text, px);
+    if w < (1 << 60) { (w * 4) as u64 } else { 1 << 62 }
+}

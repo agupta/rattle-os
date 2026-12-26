@@ -103,6 +103,8 @@ def read_raw(path):
 #   D iw ih seed dx dy dw dh (draw_image) | U iw ih seed dx dy (put_image_data)
 #   g x y w h dx dy (get_image_data, then put it back at dx, dy)
 #   W width | N cap | J join | Y miter | V off d1 d2 ... (dashes) | S (stroke) | Z x y w h (stroke_rect)
+#   p px (font size) | j align | y x y b1 b2 ... (fillText of the bytes) | w x y b1 b2 ... (strokeText)
+#   (text needs the FONT argument: `vector_demo canvas CMDS OUT FONT`)
 # Numbers may be negative (1/256 px; 16.16 for scales, angles and matrix entries a..d).
 
 import canvas as CV
@@ -134,7 +136,7 @@ def image_bytes(img):
     return out
 
 
-def run_canvas(text):
+def run_canvas(text, face=None):
     cv = CV.Canvas(1, 1)
     for line in text.split('\n'):
         if not line:
@@ -186,6 +188,11 @@ def run_canvas(text):
         elif op == 'V': cv.set_dash([max(v, 0) for v in w[1:]], ua(1))
         elif op == 'S': cv.stroke()
         elif op == 'Z': cv.stroke_rect(sa(1), sa(2), sa(3), sa(4))
+        elif op == 'p': cv.st.font_px = min(ua(1) % 2 ** 32, 2048)
+        elif op == 'j': cv.st.align = ua(1) % 2 ** 32
+        elif op in 'yw' and face is not None:
+            data = bytes(max(v, 0) % 256 for v in w[2:])
+            (cv.fill_text if op == 'y' else cv.stroke_text)(face, data, sa(1), sa(2))
         elif op == 'g':
             ww, hh = min(ua(3), 64), min(ua(4), 64)
             cv.put_image_data(cv.get_image_data(sa(1), sa(2), ww, hh), sa(5), sa(6), ww, hh)

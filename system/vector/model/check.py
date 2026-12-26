@@ -1,6 +1,6 @@
 """Cross-checks vector_demo against the Python model, pixel for pixel, on random scenes.
 
-    python3 -I check.py DEMO COUNT [SEED]
+    python3 -I check.py DEMO COUNT [SEED [FONT]]
 
 Each scene: a small pixmap, a random transform, random paths (polygons, quadratic and cubic
 curves, arcs, ellipses, rectangles, rounded rectangles, coordinates partly off the pixmap), filled
@@ -145,6 +145,11 @@ def canvas_scene(r):
             else: out.append('S')
         if r.random() < 0.15:
             out.append('S')
+        if r.random() < 0.08:
+            out.append('p %d' % r.randint(0, 40))
+            out.append('j %d' % r.randint(0, 2))
+            txt = ' '.join(str(r.choice([r.randint(32, 126), r.randint(0, 255)])) for _ in range(r.randint(0, 6)))
+            out.append('%s %d %d %s' % (r.choice('yw'), P(-5, w), P(0, h + 10), txt))
     out.append('F 1')
     return '\n'.join(out) + '\n'
 
@@ -152,6 +157,11 @@ def canvas_scene(r):
 def main():
     demo, count = sys.argv[1], int(sys.argv[2])
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
+    fontp = sys.argv[4] if len(sys.argv) > 4 else None
+    face = None
+    if fontp:
+        import text as TX
+        face = TX.FM.parse(open(fontp, 'rb').read())
     r = random.Random(seed)
     bad = 0
     pixels = 0
@@ -161,9 +171,9 @@ def main():
         text = canvas_scene(r) if mode == 'canvas' else scene(r)
         ci, co = os.path.join(tmp, 'c.txt'), os.path.join(tmp, 'o.raw')
         open(ci, 'w').write(text)
-        subprocess.run([demo, mode, ci, co], check=True)
+        subprocess.run([demo, mode, ci, co] + ([fontp] if fontp and mode == 'canvas' else []), check=True)
         w, h, px = cmds.read_raw(co)
-        pm = cmds.run_canvas(text).pm if mode == 'canvas' else cmds.run(text)
+        pm = cmds.run_canvas(text, face).pm if mode == 'canvas' else cmds.run(text)
         pixels += w * h
         if (w, h) != (pm.w, pm.h) or px != pm.px:
             bad += 1

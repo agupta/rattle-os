@@ -101,6 +101,7 @@ class State:
         self.dash, self.dash_off = [], 0
         self.clip = []
         self.font_px = 10
+        self.align = 0
 
 
 def shade_of(st, m, alpha, op, smooth):
@@ -201,6 +202,23 @@ class Canvas:
         p = V.Path()
         p.rect(self.st.m, bz(x), bz(y), bz(w), bz(h))
         self.fill_with(SK.stroke_of(self.st, p.pts), True, self.st.stroke)
+
+    def text_x(self, f, text, x):
+        import text as TX
+        w = TX.text_width(f, text, self.st.font_px)
+        d = w // 2 if self.st.align == 1 else (w if self.st.align == 2 else 0)
+        return max(x - min(d, 1 << 62), -(1 << 62))
+
+    def fill_text(self, f, text, x, y):
+        import text as TX
+        pts = TX.text_pts(f, text, self.st.font_px, self.st.m, self.text_x(f, text, x), y)
+        self.fill_with(V.fill_edges(pts), True, self.st.fill)
+
+    def stroke_text(self, f, text, x, y):
+        import text as TX
+        import stroke as SK
+        pts = TX.text_pts(f, text, self.st.font_px, self.st.m, self.text_x(f, text, x), y)
+        self.fill_with(SK.stroke_of(self.st, pts), True, self.st.stroke)
 
     def set_dash(self, d, off):
         self.st.dash = [min(x, 1 << 24) for x in d[:64]]
