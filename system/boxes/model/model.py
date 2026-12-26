@@ -601,20 +601,29 @@ def f_top(c, s):
     return max(t, sat(c.cl))
 
 
+def icx(c):
+    return sadd(c.cx, min(c.nl, c.cw))
+
+
+def icw(c):
+    return sub(c.cw, c.nl + c.nr)
+
+
 def f_left(c, s):
-    return sadd(c.cx, used_ml(s, c.cw))
+    return sadd(icx(c), used_ml(s, icw(c)))
 
 
 def f_right(c, s):
-    return sadd(f_left(c, s), used_w(s, c.cw) + hpad(s))
+    return sadd(f_left(c, s), used_w(s, icw(c)) + hpad(s))
 
 
 def open_frame(i, n, m, c, tx, t):
     s = t.s
     return Rec(saved=c, tx=tx, style=t, src=i, start=n, slot=m, x=f_left(c, s), y=f_top(c, s),
-               w=f_right(c, s) - f_left(c, s), mx0=c.cx, mx1=sadd(f_right(c, s), used_mr(s, c.cw)),
-               want=sat(wanted(s, c.cw)), ccx=sadd(f_left(c, s), s.border_left + s.padding_left),
-               ccw=sat(used_w(s, c.cw)), ccy=sadd(f_top(c, s), s.border_top + s.padding_top), fl=0, root=t.e.overflow > 0, my=0,
+               w=f_right(c, s) - f_left(c, s), mx0=icx(c), mx1=sadd(f_right(c, s), used_mr(s, icw(c))),
+               want=sat(sat(wanted(s, icw(c))) + sub(c.cw, icw(c))),
+               ccx=sadd(f_left(c, s), s.border_left + s.padding_left),
+               ccw=sat(used_w(s, icw(c))), ccy=sadd(f_top(c, s), s.border_top + s.padding_top), fl=0, root=t.e.overflow > 0, my=0,
                y0=0)
 
 
@@ -623,7 +632,7 @@ def child_cur(c, t, f):
     s = t
     return Rec(cnt=0, depth=c.depth + 1, cx=f.ccx, cw=f.ccw, cy=f.ccy, hset=h is not None, ch=0 if h is None else sat(h),
                y=f.ccy, pm=0, style=s, ab=c.fa, fc=0, fa=False, bfc=sat(f.src + 1) if f.root else c.bfc,
-               layer=c.layer, cl=0)
+               layer=c.layer, cl=0, nl=0, nr=0)
 
 
 def open_block(i, st, s):
@@ -661,6 +670,8 @@ def fc_go(m, items):
         s = it[1]
         if it[0] == 'openx' and (it[2].line_break or it[2].float > 0 or it[2].clear > 0):
             return None
+        if it[0] == 'openx' and it[2].overflow > 0:
+            return fc_step(s, None)
         return fc_step(s, fc_go(s.white_space, items[1:]))
     if it[0] == 'text':
         if collapses(m) and not keeps_nl(m) and all(is_ws(b) for b in it[1]):
@@ -688,9 +699,23 @@ def fl_style(s):
     return t
 
 
-def clset(st, e):
-    k = 3 if e.overflow > 0 else e.clear
-    st.cur = st.cur.copy(cl=cbot(st.cur.bfc, k, st.flog) if k > 0 else 0)
+def bfc_set(st, s):
+    c = st.cur
+    y = f_top(c, s)
+    if any_meet(c.bfc, st.flog, y, TOP):
+        l = sp_l(c.cx, c.cw, c.bfc, st.flog, y, TOP)
+        r = sp_r(c.cx, c.cw, c.bfc, st.flog, y, TOP)
+        if wanted(s, sub(r, l)) <= sub(r, l):
+            st.cur = c.copy(nl=min(sub(l, c.cx), c.cw), nr=min(sub(c.cx + c.cw, r), c.cw))
+        else:
+            st.cur = c.copy(cl=cbot(c.bfc, 3, st.flog))
+
+
+def clset(st, s, e):
+    if e.clear > 0:
+        st.cur = st.cur.copy(cl=cbot(st.cur.bfc, e.clear, st.flog))
+    elif e.overflow > 0:
+        bfc_set(st, s)
 
 
 def wpx(t, w):
@@ -810,7 +835,7 @@ def open_el(i, st, s, e, rest):
         k = fc_of(st, s, e, rest)
         st.cur = st.cur.copy(fc=sat(0 if k is None else k), fa=k is not None)
         bound(st)
-        clset(st, e)
+        clset(st, s, e)
         open_block(i, st, ts_of(s, e))
         s2 = Rec(**s.__dict__)
         s2.list_number = n
@@ -899,7 +924,7 @@ def close_el(i, st):
             st.boxes[f.slot] = Rec(x=f.x, y=top, w=f.w, h=sub(bot, top), bg=0 if hid else fs.background,
                                    bt=fs.border_top, br=fs.border_right, bb=fs.border_bottom,
                                    bl=fs.border_left, bc=0 if hid else fs.border_color, layer=f.saved.layer)
-        st.cur = f.saved.copy(y=bot, pm=pm, ab=False, fc=0, fa=False, cl=0)
+        st.cur = f.saved.copy(y=bot, pm=pm, ab=False, fc=0, fa=False, cl=0, nl=0, nr=0)
         st.tx = f.tx
     elif st.txs:
         t = st.txs.pop()
@@ -956,7 +981,7 @@ def layout(items, vw, root):
     st = Rec(out=[], boxes=[], frames=[], txs=[], kinds=[], tx=rt, skip=0, line=[], lw=0, sp=0, text=[], ws=0, ibs=[],
              flog=[],
              cur=Rec(cnt=0, depth=0, cx=0, cw=vw, cy=0, hset=False, ch=0, y=0, pm=0, style=rt, ab=False, fc=0,
-                     fa=False, bfc=0, layer=0, cl=0))
+                     fa=False, bfc=0, layer=0, cl=0, nl=0, nr=0))
     for i, it in enumerate(items):
         tag = it[0]
         if tag in ('open', 'openx'):

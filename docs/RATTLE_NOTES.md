@@ -2268,3 +2268,39 @@ From `image` on the display:
   needed a loop invariant; index a few ops and compare `o.h <= 10 - o.y` instead.
 - **(boxflow) Generalise a closing lemma over what the invariant does not read**: `close-top`
   takes the pending margin `P` as a parameter, so new margin rules did not touch its proof.
+
+## boxes wave 53 (floats)
+
+- **(floats) Parenthesise casts in comparisons**: `g.x as u64 < m` does not parse (the `<` is
+  read as a generic argument list); write `(g.x as u64) < m`.
+- **(floats) `grind only` takes a list in parentheses**: `grind only (e, a)`, not
+  `grind only e a`.
+- **(floats) Loops whose spec is "first k with P" are easiest with list fuel and a done flag**:
+  spec `band (k ∷ ks) … y = cond (fits y) y (band ks … (next y))` with the list being iterated
+  as fuel, code `for _k in fs { if !done { if fits { done = true } else { y = next } } }`, and
+  invariant `cond now.done now.y (band now._k-iterator … now.y) ≡ band fs … y0`. A nat fuel
+  (`fs.len() + 1`) needed an overflow proof and did not unfold under the default tactic.
+- **(floats) The same pattern for a scan with a stack** (`fit_w`: `Vec<bool>` pushed at opens,
+  popped at closes, stop at the unmatched close): the spec's `Close` clause is
+  `elim (get_elem? ks (length ks - 1)) [ None ↦ … | Some k ↦ … (take (length ks - 1) ks) … ]`,
+  which `ks.pop()` matches directly, and the invariant is the `cond now.done …` form above.
+- **(floats) A byte scan that slices words out of its input**: index the spec by start and
+  current position, `tw_go fm t line s k (c ∷ r) b` with `drop s (take k b)` for the word, and
+  put `s ≤ k` and `k + length now.c-iterator ≡ length b` into the invariant: that is all the
+  slice bounds `&b[s..k]` and the `k + 1` overflow need.
+- **(floats) `#[partial]` tests are still bounds-checked**: assert `v.len() == n` before
+  indexing `v[i]` in a test, or the build fails on the index goal.
+- **(floats) Fields set just before a call and reset in the callee keep lemma statements
+  intact**: a cursor field (`Cur.cl`, `nl`, `nr`) written by a step before `open_block` and
+  zeroed in `child_cur`/`end_at` changed no lemma statement about `open_frame`. The invariants
+  that do not read those fields pass through the record update definitionally; where the step
+  is a nested `cond`, one lemma `clset-prop P st … : P st → (∀x. P (record st { cur = record
+  st.cur { cl = x } })) → … → P (clset st …)` serves every invariant (`Inv`, `CI`, `Keep`, `FI`).
+- **(floats) A closing lemma over "the cursor at the close"**: `close-top` takes the cursor `G`
+  the frag is built from with `G.cx ≡ c.cx`, `G.cw ≡ c.cw`, `G.cy ≡ c.cy`, so growing a block
+  formatting context's root below its floats (`grow`) needed only `gcur-eq` (a two-case
+  `bool-cases` on the root flag).
+- **(floats) Pure dynamic checks are a cheap way to a strong theorem**: recording a float only
+  when `fok` (disjoint from every earlier float of its context, inside its containing block)
+  holds makes `FloatsOk` an invariant proved by one fold lemma; how often the check fails is a
+  test question (the model counts it: never, over 1429 floats in 199 random pages).

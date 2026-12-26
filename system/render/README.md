@@ -109,9 +109,8 @@ access. Main contracts:
   `ext_of` in `specs/Items.antt`, proved equal as before). Compared with Chrome (a contact sheet
   of the four pages, local `file://` pages only): floats beside text, clearing, a nav bar of
   shrink-to-fit floats in an `overflow: hidden` bar that grows to hold them, and a floated tag
-  match up to fonts; two differences remain: a block with `overflow` other than visible goes
-  below the floats before it (Chrome narrows it beside them; CSS 2.1 9.5 allows either), and
-  `position` is not laid out (the badge stays in the flow). A floated `img` element itself is
+  match up to fonts, and a block with `overflow: hidden` goes beside a floated sidebar as in
+  Chrome; `position` is not laid out (the badge stays in the flow). A floated `img` element itself is
   not floated (render emits `Img` items, which carry no `Ext`): wrap it in a floated element.
 
 ## Not established
