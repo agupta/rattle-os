@@ -410,8 +410,8 @@ impl Parser {
     /// `var`, `let` or `const`) or, for kind 0 (a destructuring assignment), the assignments
     /// that bind its names. A pattern is a name (or, in an assignment, any target), an array
     /// literal `[p, , p, ...p]`, an object literal `{k: p, k, [e]: p, ...p}`, or `p = default`;
-    /// each value taken apart is first held by a hidden name. The rest of an array is
-    /// `t.slice(i)`, the rest of an object a copy without the keys named before it.
+    /// each value taken apart is first held by a hidden name (an array pattern's, made an array
+    /// first, wave 49). The rest of an array is `t.slice(i)`, the rest of an object a copy without the keys named before it.
     fn pat(&mut self, pat: usize, src: usize, kind: usize, at: usize, out: &mut Vec<usize>, d: usize) -> Result<(), SynErr>
         ensures { self.new.fuel ≡ self.old.fuel }
     {
@@ -459,8 +459,29 @@ impl Parser {
                 self.pat(p2, v, kind, at, out, d - 1)
             }
             Node::Arr(s, n) => {
+                // (Wave 49) A value that is not an array is first made one from its iterator:
+                // `t = Array.isArray(t0) ? t0 : [...t0]` (all of it: a departure for an endless
+                // iterator).
+                let t0 = self.temp();
+                let x0 = self.bind_to(t0, src, kind);
+                out.push(x0);
+                let arr_w = self.intern(b"Array");
+                let isarr_w = self.intern(b"isArray");
+                let a0 = self.add(Node::Ident(arr_w));
+                let m0 = self.add(Node::Member(a0, isarr_w));
+                let i0 = self.add(Node::Ident(t0));
+                let one0 = [i0];
+                let l0 = self.add_list(one0.as_slice());
+                let test = self.add(Node::Call(m0, l0.0, l0.1));
+                let i1 = self.add(Node::Ident(t0));
+                let i2 = self.add(Node::Ident(t0));
+                let sp = self.add(Node::Spread(i2));
+                let one1 = [sp];
+                let l1 = self.add_list(one1.as_slice());
+                let copy = self.add(Node::Arr(l1.0, l1.1));
+                let conv = self.add(Node::Cond(test, i1, copy));
                 let t = self.temp();
-                let x = self.bind_to(t, src, kind);
+                let x = self.bind_to(t, conv, kind);
                 out.push(x);
                 let items = self.list_of(s, n);
                 let mut i: usize = 0;
@@ -867,12 +888,9 @@ impl Parser {
                 mkind = 1;
             }
             if is_punct(self.peek(), P_MUL) {
-                // `*m() {…}`, a generator.
-                if mkind != 0 {
-                    return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
-                }
+                // `*m() {…}`, a generator; (wave 49) `async *m() {…}`, an async generator.
                 self.bump();
-                mkind = 2;
+                mkind = if mkind == 1 { 3 } else { 2 };
             }
             if self.eat(P_LBRACKET) {
                 // (Wave 43) `[key]() {…}`, `*[Symbol.iterator]() {…}`: a computed method name,
@@ -1427,6 +1445,111 @@ impl Parser {
         }
     }
 
+    /// (Wave 49) `for await (kind p of e) body` in an async function, after `for`:
+    /// `{ const I = @aiter(e); while (true) { const R = await I.next(); if (R.done) break;
+    /// kind p = R.value; body } }` (`kind` may be absent before a name: then `name = R.value`).
+    fn for_await(&mut self, d: usize) -> Result<usize, SynErr>
+        ensures { self.new.fuel ≤ self.old.fuel }
+    {
+        if d == 0 {
+            return Err(SynErr { at: self.at(), what: E_DEEP });
+        }
+        let at = self.at();
+        if self.fkind != 1 && self.fkind != 3 {
+            return Err(SynErr { at, what: E_UNSUPPORTED });
+        }
+        self.bump();
+        match self.expect(P_LPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let kind = match self.peek() {
+            Tok::Kw(k, _) => if k == KW_VAR || k == KW_LET || k == KW_CONST { k } else { 0 },
+            _ => 0,
+        };
+        if kind != 0 {
+            self.bump();
+        }
+        let pt = if kind != 0 && (is_punct(self.peek(), P_LBRACKET) || is_punct(self.peek(), P_LBRACE)) {
+            match self.pattern(d - 1) {
+                Ok(p) => p,
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.peek() {
+                Tok::Name(a) => {
+                    self.bump();
+                    self.add(Node::Ident(a))
+                }
+                _ => return Err(unexpected(self.at())),
+            }
+        };
+        let pof = match self.peek() { Tok::Name(a) => a == 1, _ => false };
+        if !pof {
+            return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
+        }
+        self.bump();
+        let e = match self.assign(d - 1) {
+            Ok(e) => e,
+            Err(e) => return Err(e),
+        };
+        match self.expect(P_RPAREN) {
+            Ok(()) => {}
+            Err(e) => return Err(e),
+        }
+        let b = match self.loop_body(d - 1) {
+            Ok(b) => b,
+            Err(e) => return Err(e),
+        };
+        let iv = self.temp();
+        let rv = self.temp();
+        let aiter = self.intern(b"\xEE\x80\x80$aiter");
+        let one = [e];
+        let ic = self.call_of(aiter, one.as_slice());
+        let idecl = self.bind_to(iv, ic, KW_CONST);
+        let id1 = [idecl];
+        let il = self.add_list(id1.as_slice());
+        let idl = self.add(Node::Decl(KW_CONST, il.0, il.1));
+        let next_w = self.intern(b"next");
+        let done_w = self.intern(b"done");
+        let value_w = self.intern(b"value");
+        let i1 = self.add(Node::Ident(iv));
+        let nx = self.add(Node::Member(i1, next_w));
+        let nl = self.add_list(&[]);
+        let nc = self.add(Node::Call(nx, nl.0, nl.1));
+        let aw = self.await_mark(nc);
+        let rdecl = self.bind_to(rv, aw, KW_CONST);
+        let rd1 = [rdecl];
+        let rl = self.add_list(rd1.as_slice());
+        let rdl = self.add(Node::Decl(KW_CONST, rl.0, rl.1));
+        let r1 = self.add(Node::Ident(rv));
+        let dn = self.add(Node::Member(r1, done_w));
+        let br = self.add(Node::Break);
+        let ifd = self.add(Node::If(dn, br, 0));
+        let r2 = self.add(Node::Ident(rv));
+        let val = self.add(Node::Member(r2, value_w));
+        let bind = if kind == 0 {
+            let x = self.add(Node::Assign(P_ASSIGN, pt, val));
+            self.add(Node::Expr(x))
+        } else {
+            let mut ds: Vec<usize> = Vec::new();
+            match self.pat(pt, val, kind, at, &mut ds, d - 1) {
+                Ok(()) => {}
+                Err(e) => return Err(e),
+            }
+            let dl = self.add_list(ds.as_slice());
+            self.add(Node::Decl(kind, dl.0, dl.1))
+        };
+        let four = [rdl, ifd, bind, b];
+        let bl = self.add_list(four.as_slice());
+        let body = self.add(Node::Block(bl.0, bl.1));
+        let tr = self.add(Node::Bool(true));
+        let w = self.add(Node::While(tr, body));
+        let two = [idl, w];
+        let ol = self.add_list(two.as_slice());
+        Ok(self.add(Node::Block(ol.0, ol.1)))
+    }
+
     fn for_stmt(&mut self, d: usize) -> Result<usize, SynErr>
         ensures { self.new.fuel ≤ self.old.fuel }
     {
@@ -1434,6 +1557,9 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         self.bump();
+        if is_kw(self.peek(), KW_AWAIT) {
+            return self.for_await(d - 1);
+        }
         match self.expect(P_LPAREN) {
             Ok(()) => {}
             Err(e) => return Err(e),
@@ -1662,10 +1788,8 @@ impl Parser {
         }
         self.bump();
         let star = self.eat(P_MUL);
-        if star && is_async {
-            return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
-        }
-        let kind = if star { 2 } else if is_async { 1 } else { 0 };
+        // (Wave 49) `async function*`: an async generator (kind 3).
+        let kind = if star && is_async { 3 } else if star { 2 } else if is_async { 1 } else { 0 };
         let name = match self.peek() {
             Tok::Name(a) => {
                 self.bump();
@@ -1710,6 +1834,20 @@ impl Parser {
             }
             _ => false,
         }
+    }
+
+    /// The marker of `await e`: in an async generator (wave 49) its operand wrapped by the
+    /// hidden `@aw`, so that the driver `@agen` tells it from a `yield`.
+    fn await_mark(&mut self, e: usize) -> usize
+        ensures { self.new.fuel ≡ self.old.fuel }
+    {
+        if self.fkind == 3 {
+            let f = self.intern(b"\xEE\x80\x80$aw");
+            let one = [e];
+            let w = self.call_of(f, one.as_slice());
+            return self.mark_of(w, false);
+        }
+        self.mark_of(e, false)
     }
 
     /// The marker of `await e` / `yield e` (`cps::mark_atom`, a call with one argument), or of
@@ -2005,7 +2143,7 @@ impl Parser {
             return Err(SynErr { at: self.at(), what: E_DEEP });
         }
         if is_kw(self.peek(), KW_YIELD) {
-            if self.fkind != 2 {
+            if self.fkind != 2 && self.fkind != 3 {
                 return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
             }
             self.bump();
@@ -2213,7 +2351,7 @@ impl Parser {
         // Whether this is the operand of a unary operator (then `**` may not follow it).
         let no_pow = mem::replace(&mut self.no_pow, false);
         if is_kw(t, KW_AWAIT) {
-            if self.fkind != 1 {
+            if self.fkind != 1 && self.fkind != 3 {
                 return Err(SynErr { at, what: E_UNSUPPORTED });
             }
             self.bump();
@@ -2222,7 +2360,7 @@ impl Parser {
                 Ok(e) => e,
                 Err(e) => return Err(e),
             };
-            return Ok(self.mark_of(e, false));
+            return Ok(self.await_mark(e));
         }
         let op = match t {
             Tok::Punct(p) => if p == P_NOT || p == P_SUB || p == P_ADD || p == P_TILDE || p == P_INC || p == P_DEC { p } else { 0 },
@@ -2799,12 +2937,9 @@ impl Parser {
                 }
             }
             if is_punct(self.peek(), P_MUL) {
-                // `*m() {…}`, a generator.
-                if mkind != 0 {
-                    return Err(SynErr { at: self.at(), what: E_UNSUPPORTED });
-                }
+                // `*m() {…}`, a generator; (wave 49) `async *m() {…}`, an async generator.
                 self.bump();
-                mkind = 2;
+                mkind = if mkind == 1 { 3 } else { 2 };
             }
             if mkind == 0 && self.eat(P_RBRACE) {
                 self.literal_accessors(accs.as_slice(), &mut items);

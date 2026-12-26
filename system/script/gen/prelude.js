@@ -372,6 +372,90 @@ class @G {
 }
 @G.prototype["@iterator"] = function () { return this; };
 
+// (Wave 49) An async generator object: requests (next/throw/return) queue up, each answered by
+// a promise, one at a time (AsyncGeneratorEnqueue / AsyncGeneratorDrainQueue). The body's
+// `await e` is a suspension whose operand is wrapped (`@aw`); `yield v` awaits v, then answers
+// the request at the head of the queue with {value, done: false}; the body's end answers with
+// done: true; a throw rejects.
+class @AW { constructor(v) { this.v = v; } }
+function @aw(v) { return new @AW(v); }
+function @agen(body) {
+  // 0 not started, 1 suspended at a yield, 2 running, 3 done
+  let state = 0, next = null, busy = false;
+  const q = [];
+  const settle = (k, v) => {
+    busy = false;
+    const r = q.shift();
+    if (k === 0) r.res(v); else r.rej(v);
+    drain();
+  };
+  const fail = e => settle(1, e);
+  const run = f => {
+    state = 2;
+    let s;
+    try { s = @run(f); } catch (e) { state = 3; settle(1, e); return; }
+    if (s[0] === 0) {
+      const n = s[2];
+      if (s[1] instanceof @AW) {
+        @await(s[1].v, x => run(() => n(0, x)), e => run(() => n(1, e)), fail);
+        return;
+      }
+      @await(s[1], x => { state = 1; next = n; settle(0, {value: x, done: false}); }, e => run(() => n(1, e)), fail);
+      return;
+    }
+    if (s[0] === 5) { state = 3; settle(1, new TypeError("yield* is not supported in an async generator")); return; }
+    state = 3;
+    @await(s[1], x => settle(0, {value: x, done: true}), fail, fail);
+  };
+  const drain = () => {
+    if (busy || q.length === 0) return;
+    const r = q[0];
+    busy = true;
+    if (state === 0) {
+      if (r.m === 0) { run(body); return; }
+      state = 3;
+    }
+    if (state === 3) {
+      if (r.m === 0) settle(0, {value: undefined, done: true});
+      else if (r.m === 1) settle(1, r.x);
+      else @await(r.x, x => settle(0, {value: x, done: true}), fail, fail);
+      return;
+    }
+    const n = next;
+    run(() => n(r.m, r.x));
+  };
+  const g = new @AG();
+  g["@resume"] = (m, x) => new @P((res, rej) => { q.push({m, x, res, rej}); drain(); });
+  return g;
+}
+class @AG {
+  next(x) { return this["@resume"](0, x); }
+  throw(x) { return this["@resume"](1, x); }
+  return(x) { return this["@resume"](2, x); }
+}
+@AG.prototype["@asyncIterator"] = function () { return this; };
+
+// (Wave 49) The iterator of `for await (x of v)` (GetIterator(v, async)): v[Symbol.asyncIterator]()
+// or, failing that, v's iterator with each result's value awaited (CreateAsyncFromSyncIterator).
+function @aiter(v) {
+  if (v !== null && v !== undefined && typeof v["@asyncIterator"] === "function") {
+    const it = v["@asyncIterator"]();
+    if (it === null || (typeof it !== "object" && typeof it !== "function")) throw new TypeError("Result of the Symbol.asyncIterator method is not an object");
+    return it;
+  }
+  const it = @iter(v);
+  return {
+    next: x => {
+      const r = it.next(x);
+      return @P.resolve(r.value).then(value => ({value, done: r.done}));
+    },
+    return: x => {
+      if (typeof it.return !== "function") return @P.resolve({value: x, done: true});
+      return @P.resolve(it.return(x));
+    },
+  };
+}
+
 // ---- Map, Set, WeakMap, WeakSet: entries kept in insertion order in arrays (lookups take
 // linear time), keys compared by SameValueZero.
 function @idx(ks, k) {

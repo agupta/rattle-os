@@ -276,9 +276,8 @@ function) and `yield`/`yield*` (in a generator),
 of a named constructor (a script function or class, `Error`, `TypeError`, `RangeError`,
 `ReferenceError`, `SyntaxError`, `Object` and `Array`).
 
-Anything else (class fields, `for await`, `await` in a `switch`'s case tests (since wave 43 an
-`await` in a clause's statements is accepted: `cps::switch_region`) or in the rest of an
-optional chain, async generators, tagged templates)
+Anything else (class fields, `await` in the rest of an optional chain, `yield*` in an async
+generator (its call rejects with a TypeError), tagged templates)
 is a syntax error
 with its byte offset (`E_UNSUPPORTED`, `E_CHAR`, …). So are `break`/`continue` outside a loop and
 `return` outside a function (`E_JUMP`), and nesting deeper than the parser's depth budget of 1600
@@ -688,6 +687,22 @@ Mutation checks (each made the build fail, then was undone): `rx_exec` returning
   UNSPECIFIED (the code initializes it: `super(m)`). `AggregateError` is a prelude class
   extending `Error`. Tested against node: `errors_wave49.js`.
 
+- **Async iteration** (only tested, as the rest of the continuation transform: the parser and
+  `cps` are proved total, the prelude's drivers are not proved): `async function*` and
+  `async *m()` (kind 3) are transformed like generators and run by the prelude's `@agen`, whose
+  requests (`next`/`throw`/`return`) queue and are each answered by a promise; an `await` in
+  one is marked by the hidden `@aw` so the driver tells it from a `yield`; `yield v` awaits v.
+  `yield*` in an async generator is missing (the call rejects with a TypeError).
+  `for await (p of e)` in an async function is parsed into `const I = @aiter(e); while (true)
+  { const R = await I.next(); if (R.done) break; p = R.value; … }` (`@aiter`: the object's
+  `Symbol.asyncIterator` method, else its iterator with each value awaited); leaving the loop
+  early (break, return, throw) does not call the iterator's `return` (ES does). An `await` in
+  a `switch`'s case test: the clause is chosen in a region (`cps::switch_region`), each test
+  evaluated only when the ones before it did not match. Array destructuring of a value that
+  is not an array takes all of its iterator first (`Array.isArray(t) ? t : [...t]`), so an
+  endless iterator never ends (ES takes only what the pattern needs). Tested against node:
+  `async_iter.js`.
+
 Mutation checks for wave 49 (each made the check fail, then was undone): `put_refusal`
 ignoring `writable` (`ops-put_refusal`); `lock_in` keeping the lower level (`heap-lock_in`);
 `push_shown` ignoring `enumerable` (`builtins-push_shown`); `array_pop` allowing a sealed
@@ -696,7 +711,9 @@ only its left operand for a symbol (`ops-plus`); `sym_desc` misreading the `$for
 (`ops-sym_desc`); a template's symbol TypeError with another message (`eval-template`);
 `err_index` giving RangeError ReferenceError's index (`ops-err_index`); `error_inst` testing
 `Error.prototype` for every kind (`ops-error_inst`); `throw_error` making `message` enumerable
-(`ops-throw_error`); `cause_on` making `cause` enumerable (`eval-cause_on`).
+(`ops-throw_error`); `cause_on` making `cause` enumerable (`eval-cause_on`); (item 3, only
+tested, so checked by the corpus) `@agen` answering a `yield` with `done: true` made
+`async_iter.js` differ from node.
 
 ## What is only tested
 
@@ -765,8 +782,7 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   functions have no spec (UNSPECIFIED: `Agrees` holds trivially there).
 - That programs not using wave 30's features behave as before is shown by the unchanged corpus,
   not by a proved reduction.
-- Wave 43 leftovers not done (in the brief's order): async generators and `for await` (still
-  syntax errors); `Array.prototype.findLast`,
+- Wave 43 leftovers not done (in the brief's order): `Array.prototype.findLast`,
   `findLastIndex`, `toSorted` (`includes` with NaN and `String.prototype.at` already worked);
   `String.prototype.normalize`; `Number.prototype.toPrecision` (absent) and specs of `toFixed` /
   `toPrecision` (number formatting stays tested only).
@@ -803,10 +819,12 @@ the elementary Math functions); and from wave 43 the multi-script programs `rede
   whose body awaits is (since wave 43) one binding per iteration when the head declares plain
   names (a destructuring `let` head is still one binding for the loop); a function
   declared after an `await` in the same block is hoisted only within its region (it cannot be
-  called before the `await`); `o.m(await x)` reads `o.m` after the arguments; the hidden
+  called before the `await`), and a function declared anywhere in it is hoisted to the region
+  it is in, so it does not see a `let`/`const` declared after an `await` that comes before
+  its declaration (a ReferenceError); `o.m(await x)` reads `o.m` after the arguments; the hidden
   temporaries are `var`s of the function; `arguments` is not available (as everywhere here).
   Since wave 43 `for … of`, spread and `yield*` run over a string's characters by
-  code point (array destructuring of a string is not: it reads bytes by index, and a rest element throws) (UTF-8 sequences; UNSPECIFIED in the spec, `iter_obj`). `Map`/`Set` iterators read entries by index,
+  code point (and since wave 49 so does array destructuring of anything but an array) (UTF-8 sequences; UNSPECIFIED in the spec, `iter_obj`). `Map`/`Set` iterators read entries by index,
   so deleting an entry already visited during iteration skips the next one; lookups take linear
   time; weak collections hold keys strongly. Symbols (wave 43) are strings starting with U+E000
   (no source text can write one): `typeof` gives `"symbol"` (`specs.type_of`), `Object.keys`
