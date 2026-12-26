@@ -10,6 +10,7 @@
 
 mod flow;
 mod font;
+mod fontset;
 mod hit;
 mod inline;
 mod paint;
@@ -17,10 +18,11 @@ mod width;
 #[cfg(test)]
 mod tests;
 
-pub use flow::layout;
+pub use flow::{layout, layout_with};
 pub use hit::{hit, hit_frag};
-pub use paint::{clip, display_list, paint, paint_list};
-pub use font::{ascent, descent, em, line_gap, scale_of, advance, text_width};
+pub use paint::{clip, display_list, paint, paint_list, blend};
+pub use font::{ascent, descent, em, line_gap, scale_of, advance, text_width, console_width, Console, Fonts};
+pub use fontset::FontSet;
 
 /// The largest coordinate: every computed position and size is cut here (`specs.sat`).
 pub const MAXC: u64 = 4294967295;
@@ -81,12 +83,102 @@ pub struct Style {
     pub list_number: u32,
 }
 
+/// The properties of an element that wave 44's `Style` has no field for. `Ext::initial()` gives
+/// CSS's initial values; build others from it (`Ext { family: 1, ..Ext::initial() }`), so that
+/// fields added later keep such code compiling.
+#[derive(Clone, Copy)]
+pub struct Ext {
+    /// `font-family` as a generic class: 0 sans-serif, 1 serif, 2 monospace (others: sans-serif).
+    pub family: u8,
+    /// `font-style` italic or oblique.
+    pub italic: bool,
+    /// `vertical-align`: 0 baseline, 1 top, 2 middle, 3 bottom, 4 text-top, 5 text-bottom.
+    pub valign: u8,
+    /// `text-decoration` lines: 1 underline, 2 line-through, 4 overline (or-ed).
+    pub decoration: u8,
+    /// `text-indent` of a block's first line (`kind` 1 px, 2 % of the block's width; else 0).
+    pub text_indent: Len,
+    /// `letter-spacing` and `word-spacing`, in pixels (added after each character / each space).
+    pub letter_spacing: u32,
+    pub word_spacing: u32,
+    /// `overflow`: 0 visible, 1 hidden (auto and scroll are painted as hidden).
+    pub overflow: u8,
+    /// `visibility: hidden`: laid out, not painted.
+    pub hidden: bool,
+    /// `opacity`, 0 (invisible) to 255 (opaque).
+    pub opacity: u8,
+    /// `border-radius` in pixels (read, not drawn: corners stay square).
+    pub radius: u32,
+    /// `list-style-position: outside`.
+    pub marker_outside: bool,
+}
+
+impl Ext {
+    /// CSS's initial values: sans-serif, normal, baseline, no lines, no indent or spacing,
+    /// visible, opaque, square, markers inside (as wave 44 drew them).
+    pub fn initial() -> Ext
+        ensures { result ≡ specs.ext0 }
+    {
+        Ext {
+            family: 0,
+            italic: false,
+            valign: 0,
+            decoration: 0,
+            text_indent: Len { kind: 0, v: 0 },
+            letter_spacing: 0,
+            word_spacing: 0,
+            overflow: 0,
+            hidden: false,
+            opacity: 255,
+            radius: 0,
+            marker_outside: false,
+        }
+    }
+}
+
+/// A style as layout keeps it: the element's `Style` and `Ext`, and its font's vertical metrics
+/// and space advance at its size, read from the font set when the element opens (`specs.ts_of`).
+#[derive(Clone, Copy)]
+pub struct TS {
+    pub s: Style,
+    pub e: Ext,
+    pub asc: u32,
+    pub desc: u32,
+    pub lgap: u32,
+    pub spw: u32,
+}
+
+/// A face's vertical metrics at a size, in whole pixels: ascent, descent and line gap.
+#[derive(Clone, Copy)]
+pub struct VMet {
+    pub asc: u32,
+    pub desc: u32,
+    pub gap: u32,
+}
+
+/// A glyph's coverage bitmap as a font set draws it in a word: its left column `x` pixels right
+/// of the word's left edge (negative: left of it), its top row `top` pixels above the baseline,
+/// `w` × `h` coverages (0 none .. 255 full) row after row. The bitmap is exactly as large as it
+/// says (`fits`): the interface's one promise about glyph pixels.
+#[derive(Drop)]
+pub struct GlyphMask {
+    pub x: i64,
+    pub top: i64,
+    pub w: u32,
+    pub h: u32,
+    pub alpha: Vec<u8>,
+    ghost fits: { length alpha ≡ w * h },
+}
+
 /// The box tree, written as a list in document order: an element opens with its style, then come
 /// its children, then it closes. A `Close` with no open element is ignored; elements still open at
 /// the end are closed there.
 #[derive(Drop)]
 pub enum Item {
     Open(Style),
+    /// An element with the properties wave 44's `Style` lacks (`Ext`); `Open(s)` is
+    /// `OpenX(s, Ext::initial())`.
+    OpenX(Style, Ext),
     Close,
     /// A text run: bytes of the element it stands in.
     Text(Vec<u8>),
@@ -125,9 +217,11 @@ pub struct Frag {
     pub want: u32,
     /// For a word: a soft wrap opportunity comes before it.
     pub brk: bool,
-    /// Text: font scale, bold, colour.
-    pub scale: u32,
-    pub bold: bool,
+    /// Text and markers: the face key (`specs.key_of`), the font size in pixels, the distance from
+    /// the top of the frag to the baseline; the colour.
+    pub key: u8,
+    pub px: u32,
+    pub base: u32,
     pub color: u32,
     /// An image's id.
     pub img: u32,
@@ -153,8 +247,8 @@ pub struct Piece {
     pub a: u32,
     pub dn: u32,
     pub brk: bool,
-    pub scale: u32,
-    pub bold: bool,
+    pub key: u8,
+    pub px: u32,
     pub color: u32,
     pub img: u32,
     pub off: usize,
@@ -191,7 +285,7 @@ pub struct Cur {
     pub ch: u32,
     pub y: u32,
     pub pm: u32,
-    pub style: Style,
+    pub style: TS,
 }
 
 /// An open block: the context it was opened in (`saved`), the text style outside it, its own
@@ -200,8 +294,8 @@ pub struct Cur {
 #[derive(Clone, Copy)]
 pub struct Frame {
     pub saved: Cur,
-    pub tx: Style,
-    pub style: Style,
+    pub tx: TS,
+    pub style: TS,
     pub src: usize,
     pub start: usize,
     pub slot: usize,
@@ -222,10 +316,10 @@ pub struct St {
     pub out: Vec<Frag>,
     pub boxes: Vec<BoxPaint>,
     pub frames: Vec<Frame>,
-    pub txs: Vec<Style>,
+    pub txs: Vec<TS>,
     pub kinds: Vec<bool>,
     pub cur: Cur,
-    pub tx: Style,
+    pub tx: TS,
     pub skip: u32,
     /// The line being filled, and its right edge so far.
     pub line: Vec<Piece>,
@@ -237,15 +331,64 @@ pub struct St {
     pub ws: usize,
 }
 
-/// A rectangle of a surface, `w` × `h` with its top-left corner at `(x, y)`, to fill with `color`
-/// (`0x00RRGGBB`): one entry of a display list.
+/// One operation of a display list (`specs/Paint.antt`), on the rectangle `w` × `h` at `(x, y)`
+/// of the surface: `kind` 0 fills it with `color`'s 0x00RRGGBB; 1 blends `color` over it with
+/// the coverage of mask `m` (the list's), from its column `ox`, row `oy` on; 2 draws picture `m`
+/// (the caller's table) scaled to `fw` × `fh`, the part from column `ox`, row `oy` on. For 1 and 2
+/// `color`'s top byte is an opacity (255 opaque).
 #[derive(Clone, Copy)]
-pub struct Rect {
+pub struct Op {
+    pub kind: u8,
     pub x: usize,
     pub y: usize,
     pub w: usize,
     pub h: usize,
     pub color: u32,
+    pub m: usize,
+    pub ox: usize,
+    pub oy: usize,
+    pub fw: usize,
+    pub fh: usize,
+}
+
+/// The visible part of a rectangle: where it goes on the surface and how much of it was cut off
+/// at the left (`ox`) and the top (`oy`).
+#[derive(Clone, Copy)]
+pub struct Win {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub ox: usize,
+    pub oy: usize,
+}
+
+/// A decoded image: `w` × `h` pixels 0xAARRGGBB (alpha 255 opaque), row after row (as `png` and
+/// `jpeg` decode them). `Picture::new` checks the size.
+#[derive(Drop)]
+pub struct Picture {
+    pub w: u32,
+    pub h: u32,
+    pub px: Vec<u32>,
+    ghost fits: { length px ≡ w * h },
+}
+
+impl Picture {
+    /// The picture, if `px` holds exactly `w` × `h` pixels.
+    pub fn new(w: u32, h: u32, px: Vec<u32>) -> Option<Picture> {
+        if px.len() as u64 == w as u64 * h as u64 {
+            Some(Picture { w, h, px })
+        } else {
+            None
+        }
+    }
+}
+
+/// What to paint: operations in order, and the glyph masks they use.
+#[derive(Drop)]
+pub struct DisplayList {
+    pub ops: Vec<Op>,
+    pub masks: Vec<GlyphMask>,
 }
 
 /// A laid-out page: the frags (post-order), the block boxes to paint (pre-order), the text the

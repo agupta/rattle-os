@@ -1,4 +1,4 @@
--- Painting: display lists inside the viewport, and what filling them does to a pixel.
+-- Painting: display lists inside the viewport, and what painting them does to a pixel.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -14,18 +14,64 @@ from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
 use std.List.Perm
 from std.Path use ap, subst, sym, ◌∙◌
 
-from Rattle.boxes.types use Rect
-from Rattle.gfx.specs.Surface use fill_px
+from Rattle.boxes.types use Op, GlyphMask, Picture
+from Rattle.gfx.specs.Surface use fill_px, inside
 pub from Rattle.gfx.specs.Surface use at
 
--- Every rectangle lies inside a surface sw × sh.
-abbrev pub AllIn : ℕ → ℕ → List Rect → Type 0
+-- Every operation's rectangle lies inside a surface sw × sh.
+abbrev pub AllIn : ℕ → ℕ → List Op → Type 0
 AllIn sw sh [] = ⊤
 AllIn sw sh (r ∷ rest) = (r.x + r.w ≤ sw) × (r.y + r.h ≤ sh) × AllIn sw sh rest
 
--- Pixel (px, py), c before, after filling the rectangles in order.
-abbrev pub fill_step : ℕ → ℕ → ℕ → Rect → ℕ
-fill_step px py c r = fill_px r.x r.y r.w r.h r.color px py c
+-- BLENDING (exact integer arithmetic): a channel s over d with coverage a (0..255) is
+-- (s·a + d·(255 - a) + 127) / 255, that is s·a/255 + d·(255-a)/255 rounded to the nearest; a
+-- colour 0x00RRGGBB over another, channel by channel. a = 255 gives s, a = 0 gives d.
+abbrev pub blend1 : ℕ → ℕ → ℕ → ℕ
+blend1 s d a = (s * a + d * (255 - a) + 127) / 255
 
-abbrev pub fill_all : List Rect → ℕ → ℕ → ℕ → ℕ
-fill_all rs px py c = foldl (fill_step px py) c rs
+abbrev pub blend : ℕ → ℕ → ℕ → ℕ
+blend c a old =
+    blend1 (c / 65536 % 256) (old / 65536 % 256) a * 65536 + blend1 (c / 256 % 256) (old / 256 % 256) a * 256
+      + blend1 (c % 256) (old % 256) a
+
+-- A MASK operation: the point (px, py) of its rectangle reads the coverage at column
+-- px - x + ox, row py - y + oy of its glyph's bitmap (0 outside it), scaled by the operation's
+-- opacity (color's top byte, 255 opaque: a · alpha / 255 rounded down), and blends the
+-- colour's 0x00RRGGBB with it.
+abbrev pub cov_at : GlyphMask → ℕ → ℕ → ℕ
+cov_at m c r = cond (ltb c m.w) (get_or m.alpha (r * m.w + c) 0) 0
+
+abbrev pub mask_v : Op → GlyphMask → ℕ → ℕ → ℕ → ℕ
+mask_v o m px py old = blend (o.color % 16777216) (cov_at m (px - o.x + o.ox) (py - o.y + o.oy) * (o.color / 16777216) / 255) old
+
+abbrev pub mask_px : Op → GlyphMask → ℕ → ℕ → ℕ → ℕ
+mask_px o m px py old = cond (inside o.x o.y o.w o.h px py) (mask_v o m px py old) old
+
+-- A PICTURE operation: the picture drawn scaled to fw × fh (nearest neighbour: column c of the
+-- drawing shows column c · w / fw of the picture, row r row r · h / fh), the part from column
+-- ox, row oy of the drawing at (x, y); each pixel 0xAARRGGBB blends its colour with its alpha
+-- scaled by the operation's opacity (color's top byte).
+abbrev pub pic_at : Picture → ℕ → ℕ → ℕ
+pic_at p c r = get_or p.px (r * p.w + c) 0
+
+abbrev pub pic_c : Op → Picture → ℕ → ℕ → ℕ
+pic_c o p px py = pic_at p ((px - o.x + o.ox) * p.w / o.fw) ((py - o.y + o.oy) * p.h / o.fh)
+
+abbrev pub pic_v : Op → Picture → ℕ → ℕ → ℕ → ℕ
+pic_v o p px py old = blend (pic_c o p px py % 16777216) (pic_c o p px py / 16777216 * (o.color / 16777216) / 255) old
+
+abbrev pub pic_px : Op → Picture → ℕ → ℕ → ℕ → ℕ
+pic_px o p px py old = cond (inside o.x o.y o.w o.h px py) (pic_v o p px py old) old
+
+-- An operation: kind 0 fills its rectangle with color's 0x00RRGGBB; kind 1 is a mask (glyph m
+-- of the list), kind 2 a picture (picture m of the table); a mask or picture that is not there,
+-- or another kind, changes nothing.
+abbrev pub op_px : List GlyphMask → List Picture → ℕ → ℕ → ℕ → Op → ℕ
+op_px ms ps px py old o =
+    cond (eqb o.kind 0) (fill_px o.x o.y o.w o.h (o.color % 16777216) px py old)
+      (cond (eqb o.kind 1) (elim (get_elem? ms o.m) [ None ↦ old | Some m ↦ mask_px o m px py old ])
+        (cond (eqb o.kind 2) (elim (get_elem? ps o.m) [ None ↦ old | Some p ↦ pic_px o p px py old ]) old))
+
+-- Pixel (px, py), c before, after painting the operations in order.
+abbrev pub paint_all : List GlyphMask → List Picture → List Op → ℕ → ℕ → ℕ → ℕ
+paint_all ms ps os px py c = foldl (λ v o. op_px ms ps px py v o) c os

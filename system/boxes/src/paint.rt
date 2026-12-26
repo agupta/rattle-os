@@ -1,192 +1,375 @@
 //! Painting (`specs/Paint.antt`): a page's display list for a viewport scrolled `sy` pixels down,
-//! every rectangle of it cut to the surface (`inside`), and a painter that fills exactly those
-//! rectangles, in order (`paint_list`'s `pixels`).
+//! every operation of it cut to the surface (`inside`), and a painter that does exactly those
+//! operations, in order (`paint_list`'s `pixels`): fills, glyph masks blended in the text colour
+//! and pictures scaled by nearest neighbour, both with exact integer alpha blending.
 
-use crate::{BoxPaint, Frag, Layout, Rect};
-use gfx::{Surface, FONT};
+use crate::font::Fonts;
+use crate::{BoxPaint, DisplayList, Frag, GlyphMask, Layout, Op, Picture, Win};
+use gfx::Surface;
 
-/// The largest page coordinate the painter takes (larger ones are off every surface gfx makes).
-const FAR: u64 = 1 << 32;
+ghost { from native.List use get_elem?, get_or };
 
-/// The rectangle at `(x, y)` of the page, `w` × `h`, as seen through a viewport `sw` × `sh`
-/// scrolled `sy` down, cut to the viewport; `None` if none of it shows.
-pub fn clip(x: u64, y: u64, w: u64, h: u64, color: u32, sy: u64, sw: usize, sh: usize) -> Option<Rect>
-    requires { (x ≤ 17179869184) × (y ≤ 17179869184) × (w ≤ 17179869184) × (h ≤ 17179869184) }
+/// Positions handed to `clip` are biased by `BIAS` (2^34), so that a rectangle may start left of
+/// or above the viewport.
+const BIAS: u64 = 17179869184;
+
+/// The largest biased coordinate or size `clip` takes (2^40).
+const BIG: u64 = 1099511627776;
+
+/// The rectangle `w` × `h` whose top-left corner is at `(bx - BIAS, by - BIAS)` of the viewport,
+/// cut to the `sw` × `sh` surface: where its visible part goes and how much was cut off at the
+/// left and the top; `None` if none of it shows.
+pub fn clip(bx: u64, by: u64, w: u64, h: u64, sw: usize, sh: usize) -> Option<Win>
+    requires { (bx ≤ 1099511627776) × (by ≤ 1099511627776) × (w ≤ 1099511627776) × (h ≤ 1099511627776) }
     ensures inside { (r : _) → result ≡ Some r → (r.x + r.w ≤ sw) × (r.y + r.h ≤ sh) }
 {
     let sw64 = sw as u64;
     let sh64 = sh as u64;
-    if x >= sw64 || w == 0 || h == 0 || y + h <= sy {
+    let ox = if bx < BIAS { BIAS - bx } else { 0 };
+    let oy = if by < BIAS { BIAS - by } else { 0 };
+    if ox >= w || oy >= h {
         return None;
     }
-    let x1 = if w > sw64 - x { sw64 } else { x + w };
-    let y0 = if y > sy { y - sy } else { 0 };
-    let ye = y + h - sy;
+    let x0 = if bx > BIAS { bx - BIAS } else { 0 };
+    let y0 = if by > BIAS { by - BIAS } else { 0 };
+    if x0 >= sw64 || y0 >= sh64 {
+        return None;
+    }
+    let xe = x0 + (w - ox);
+    let ye = y0 + (h - oy);
+    let x1 = if xe > sw64 { sw64 } else { xe };
     let y1 = if ye > sh64 { sh64 } else { ye };
-    if y1 <= y0 {
-        return None;
-    }
-    Some(Rect { x: x as usize, y: y0 as usize, w: (x1 - x) as usize, h: (y1 - y0) as usize, color: color & 0xffffff })
+    Some(Win { x: x0 as usize, y: y0 as usize, w: (x1 - x0) as usize, h: (y1 - y0) as usize, ox: ox as usize, oy: oy as usize })
 }
 
-fn push_clip(out: &mut Vec<Rect>, x: u64, y: u64, w: u64, h: u64, color: u32, sy: u64, sw: usize, sh: usize)
-    requires { (x ≤ 17179869184) × (y ≤ 17179869184) × (w ≤ 17179869184) × (h ≤ 17179869184) }
+/// Appends the operation for the visible part of a rectangle (`clip`), if any.
+fn push_op(out: &mut Vec<Op>, kind: u8, bx: u64, by: u64, w: u64, h: u64, color: u32, m: usize, sw: usize, sh: usize)
+    requires { (bx ≤ 1099511627776) × (by ≤ 1099511627776) × (w ≤ 1099511627776) × (h ≤ 1099511627776) }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
 {
-    match clip(x, y, w, h, color, sy, sw, sh) {
+    match clip(bx, by, w, h, sw, sh) {
         None => {}
-        Some(r) => out.push(r),
+        Some(r) => out.push(Op { kind, x: r.x, y: r.y, w: r.w, h: r.h, color, m, ox: r.ox, oy: r.oy, fw: w as usize, fh: h as usize }),
     }
 }
 
 /// A block box's background and borders. A colour whose alpha byte is 0 is transparent.
-fn box_rects(out: &mut Vec<Rect>, b: &BoxPaint, sy: u64, sw: usize, sh: usize)
+fn box_ops(out: &mut Vec<Op>, b: &BoxPaint, sy: u64, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
     requires { specs.AllIn sw sh out.old }
     ensures { specs.AllIn sw sh out.new }
 {
-    let x = b.x as u64;
-    let y = b.y as u64;
+    let x = BIAS + b.x as u64;
+    let y = BIAS + b.y as u64 - sy;
     let w = b.w as u64;
     let h = b.h as u64;
     if b.bg >> 24 != 0 {
-        push_clip(out, x, y, w, h, b.bg, sy, sw, sh);
+        push_op(out, 0, x, y, w, h, b.bg, 0, sw, sh);
     }
     if b.bc >> 24 != 0 {
-        push_clip(out, x, y, w, b.bt as u64, b.bc, sy, sw, sh);
+        push_op(out, 0, x, y, w, b.bt as u64, b.bc, 0, sw, sh);
         let bb = if (b.bb as u64) < h { b.bb as u64 } else { h };
-        push_clip(out, x, y + h - bb, w, bb, b.bc, sy, sw, sh);
-        push_clip(out, x, y, b.bl as u64, h, b.bc, sy, sw, sh);
+        push_op(out, 0, x, y + h - bb, w, bb, b.bc, 0, sw, sh);
+        push_op(out, 0, x, y, b.bl as u64, h, b.bc, 0, sw, sh);
         let br = if (b.br as u64) < w { b.br as u64 } else { w };
-        push_clip(out, x + w - br, y, br, h, b.bc, sy, sw, sh);
+        push_op(out, 0, x + w - br, y, br, h, b.bc, 0, sw, sh);
     }
 }
 
-/// Whether pixel `(gx, gy)` of byte `c`'s glyph in gfx's font is set (as gfx's `glyph_pixel`:
-/// bytes outside 32..=126 show glyph 95, a box).
-fn font_bit(c: u8, gx: usize, gy: usize) -> bool
-    requires { (gx < 8) × (gy < 16) }
+/// `v` cut to `[-2^32, 2^32]`, then biased: `BIAS + base + v`, `base ≤ 2^33`.
+fn shift(base: u64, v: i64) -> u64
+    requires { base ≤ 8589934592 }
+    ensures { result ≤ 1099511627776 }
+    ensures low { 12884901888 ≤ result }
 {
-    let g: usize = if c >= 32 && c <= 126 { (c - 32) as usize } else { 95 };
-    let bits = FONT[g * 16 + gy] as u32;
-    (bits >> ((7 - gx) as u32)) % 2 == 1
+    if v >= 0 {
+        let u = if v > 4294967296 { 4294967296 } else { v as u64 };
+        BIAS + base + u
+    } else {
+        let u = if v < -4294967296 { 4294967296 } else { (0 - v) as u64 };
+        BIAS + base - u
+    }
 }
 
-/// Whether pixel `(gx, gy)` of byte `c`'s glyph is set, in bold if `bold` (smeared one pixel
-/// right).
-fn ink(c: u8, gx: usize, gy: usize, bold: bool) -> bool
-    requires { (gx < 8) × (gy < 16) }
+/// The glyphs `gs` of a run whose left edge is at page `x` and baseline at page `base_y`, as mask
+/// operations in the colour `color` (opaque), their masks moved to the list.
+fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, sy: u64, sw: usize, sh: usize)
+    requires { (x ≤ 4294967295) × (base_y ≤ 8589934590) × (sy ≤ 4294967295) }
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
 {
-    font_bit(c, gx, gy) || (bold && gx > 0 && font_bit(c, gx - 1, gy))
-}
-
-/// Byte `c`'s glyph at `(x, y)` of the page, each font pixel an `s` × `s` square, the set pixels of
-/// each row in runs.
-fn glyph_rects(out: &mut Vec<Rect>, c: u8, x: u64, y: u64, s: u64, bold: bool, color: u32, sy: u64, sw: usize, sh: usize)
-    requires { (x ≤ 8589934592) × (y ≤ 8589934592) × (s ≤ 4) }
-    requires { specs.AllIn sw sh out.old }
-    ensures { specs.AllIn sw sh out.new }
-{
-    let mut gy = 0;
-    while gy < 16 {
-        let mut gx = 0;
-        while gx < 8 {
-            if ink(c, gx, gy, bold) {
-                let mut e = gx + 1;
-                while e < 8 && ink(c, e, gy, bold) {
-                    e += 1;
-                }
-                push_clip(out, x + gx as u64 * s, y + gy as u64 * s, (e - gx) as u64 * s, s, color, sy, sw, sh);
-                gx = e;
-            } else {
-                gx += 1;
+    let mut gs = gs;
+    let c = (color % 16777216) | 0xff000000;
+    loop {
+        match gs.pop() {
+            None => {
+                break;
+            }
+            Some(g) => {
+                let bx = shift(x, g.x);
+                let by = shift(base_y, 0 - (if g.top > 4294967296 { 4294967296 } else if g.top < -4294967296 { -4294967296 } else { g.top })) - sy;
+                let m = dl.masks.len();
+                push_op(&mut dl.ops, 1, bx, by, g.w as u64, g.h as u64, c, m, sw, sh);
+                dl.masks.push(g);
             }
         }
-        gy += 1;
     }
 }
 
-/// A word, image or list marker. An image is shown as a grey box with a darker edge (`boxes`
-/// has no image data); a marker as a square (a disc) or its number's last three digits and a dot.
-fn frag_rects(out: &mut Vec<Rect>, f: &Frag, text: &[u8], sy: u64, sw: usize, sh: usize)
-    requires { specs.AllIn sw sh out.old }
-    ensures { specs.AllIn sw sh out.new }
+/// A word, image or list marker. An image whose id is not in `pics` is shown as a grey box with a
+/// darker edge; a marker as a square (a disc) or its number's last three digits and a dot.
+fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, npics: usize, sy: u64, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh dl.old.ops }
+    ensures { specs.AllIn sw sh dl.new.ops }
 {
     let x = f.x as u64;
     let y = f.y as u64;
-    let s = if f.scale > 4 { 4 } else { f.scale as u64 };
+    let visible = f.color >> 24 != 0;
     if f.kind == 2 {
-        let mut k = 0;
-        let mut px = x;
-        while k < f.len && px < FAR {
-            if f.off < text.len() && k < text.len() - f.off {
-                glyph_rects(out, text[f.off + k], px, y, s, f.bold, f.color, sy, sw, sh);
-            }
-            k += 1;
-            px += 8 * s;
+        if visible && f.off <= text.len() && f.len <= text.len() - f.off {
+            let gs = fonts.glyphs(f.key, f.px, &text[f.off..f.off + f.len]);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, sy, sw, sh);
         }
     } else if f.kind == 3 {
-        push_clip(out, x, y, f.w as u64, f.h as u64, 0x606060, sy, sw, sh);
-        if f.w > 2 && f.h > 2 {
-            push_clip(out, x + 1, y + 1, f.w as u64 - 2, f.h as u64 - 2, 0xc8c8c8, sy, sw, sh);
-        }
-    } else if f.kind == 4 {
-        if f.num == 0 {
-            push_clip(out, x + 2 * s, y + 6 * s, 4 * s, 4 * s, f.color, sy, sw, sh);
+        if (f.img as usize) < npics {
+            push_op(&mut dl.ops, 2, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0xff000000, f.img as usize, sw, sh);
         } else {
-            let mut px = x;
+            push_op(&mut dl.ops, 0, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0x606060, 0, sw, sh);
+            if f.w > 2 && f.h > 2 {
+                push_op(&mut dl.ops, 0, BIAS + x + 1, BIAS + y + 1 - sy, f.w as u64 - 2, f.h as u64 - 2, 0xc8c8c8, 0, sw, sh);
+            }
+        }
+    } else if f.kind == 4 && visible {
+        if f.num == 0 {
+            let side = f.base as u64 / 3 + 1;
+            let side = if side > f.w as u64 { f.w as u64 } else { side };
+            let top = y + f.base as u64 - (f.base as u64 / 3);
+            let top = if top > side / 2 { top - side / 2 } else { 0 };
+            push_op(&mut dl.ops, 0, BIAS + x + (f.w as u64 - side) / 2, BIAS + top - sy, side, side, f.color, 0, sw, sh);
+        } else {
+            let mut t: Vec<u8> = Vec::new();
             if f.num >= 100 {
-                glyph_rects(out, b'0' + ((f.num / 100) % 10) as u8, px, y, s, f.bold, f.color, sy, sw, sh);
-                px += 8 * s;
+                t.push(48 + (f.num / 100 % 10) as u8);
             }
             if f.num >= 10 {
-                glyph_rects(out, b'0' + ((f.num / 10) % 10) as u8, px, y, s, f.bold, f.color, sy, sw, sh);
-                px += 8 * s;
+                t.push(48 + (f.num / 10 % 10) as u8);
             }
-            glyph_rects(out, b'0' + (f.num % 10) as u8, px, y, s, f.bold, f.color, sy, sw, sh);
-            px += 8 * s;
-            glyph_rects(out, b'.', px, y, s, f.bold, f.color, sy, sw, sh);
+            t.push(48 + (f.num % 10) as u8);
+            t.push(46);
+            let gs = fonts.glyphs(f.key, f.px, t.as_slice());
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, sy, sw, sh);
         }
     }
 }
 
-/// The page's display list for a viewport `sw` × `sh` scrolled `sy` down: the block boxes'
-/// backgrounds and borders (outer boxes first), then the words, images and markers. Every
-/// rectangle lies inside the viewport (`inside`).
-pub fn display_list(l: &Layout, sy: u32, sw: usize, sh: usize) -> Vec<Rect>
-    ensures inside { specs.AllIn sw sh result }
+/// The page's display list for a viewport `sw` × `sh` scrolled `sy` down, with the glyphs of
+/// `fonts` and `npics` pictures in the caller's table: the block boxes' backgrounds and borders
+/// (outer boxes first), then the words, images and markers. Every operation lies inside the
+/// viewport (`inside`).
+pub fn display_list<F: Fonts>(l: &Layout, fonts: &F, npics: usize, sy: u32, sw: usize, sh: usize) -> DisplayList
+    ensures inside { specs.AllIn sw sh result.ops }
 {
-    let mut out: Vec<Rect> = Vec::new();
+    let mut dl = DisplayList { ops: Vec::new(), masks: Vec::new() };
     for b in l.boxes.iter() {
-        box_rects(&mut out, b, sy as u64, sw, sh);
+        box_ops(&mut dl.ops, b, sy as u64, sw, sh);
     }
     for f in l.frags.iter() {
-        frag_rects(&mut out, f, l.text.as_slice(), sy as u64, sw, sh);
+        frag_ops(&mut dl, f, l.text.as_slice(), fonts, npics, sy as u64, sw, sh);
     }
-    out
+    dl
 }
 
-/// Fills the rectangles in order. Pixel `(px, py)` ends as the last rectangle containing it
-/// colours it, or as it was (`pixels`).
-pub fn paint_list(rs: &[Rect], s: &mut Surface)
+/// One channel blended (`specs.blend1`).
+fn blend1(s: u32, d: u32, a: u32) -> u32
+    requires { (s ≤ 255) × (d ≤ 255) × (a ≤ 255) }
+    ensures { result ≡ specs.blend1 s d a }
+    ensures small { result ≤ 255 }
+{
+    (s * a + d * (255 - a) + 127) / 255
+}
+
+/// `c`'s 0x00RRGGBB over `old` with coverage `a` (0..255), exactly (`specs.blend`).
+pub fn blend(c: u32, a: u32, old: u32) -> u32
+    requires { a ≤ 255 }
+    ensures { result ≡ specs.blend c a old }
+{
+    blend1(c / 65536 % 256, old / 65536 % 256, a) * 65536 + blend1(c / 256 % 256, old / 256 % 256, a) * 256
+        + blend1(c % 256, old % 256, a)
+}
+
+/// The coverage at column `c`, row `r` of mask `m` (0 outside it) (`specs.cov_at`).
+fn cov_at(m: &GlyphMask, c: u128, r: u128) -> u32
+    requires { (c < 73786976294838206464) × (r < 73786976294838206464) }
+    ensures { result ≡ specs.cov_at m.now c r }
+    ensures bound { result ≤ 255 }
+{
+    if c < m.w as u128 {
+        let j = r * m.w as u128 + c;
+        if j < m.alpha.len() as u128 {
+            m.alpha[j as usize] as u32
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// `a · o / 255` for two bytes: at most 255.
+fn scale_a(a: u32, o: u32) -> u32
+    requires { (a ≤ 255) × (o ≤ 255) }
+    ensures { result ≡ a * o / 255 }
+    ensures bound { result ≤ 255 }
+{
+    a * o / 255
+}
+
+/// The end of the span that starts at `start`, is `n` long and is cut at `limit`.
+fn span_end(start: usize, n: usize, limit: usize) -> usize
+    ensures { result ≡ min (start + n) limit }
+{
+    if start >= limit {
+        limit
+    } else if n <= limit - start {
+        start + n
+    } else {
+        limit
+    }
+}
+
+/// A mask operation (`specs.mask_px`).
+fn blend_mask(s: &mut Surface, o: &Op, m: &GlyphMask)
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
     ensures pixels {
         (px py : ℕ) → px < s.old.width → py < s.old.height →
-          specs.at s.new.width s.new.pixels px py ≡ specs.fill_all rs.now px py (specs.at s.old.width s.old.pixels px py)
+          specs.at s.new.width s.new.pixels px py ≡ specs.mask_px o.now m.now px py (specs.at s.old.width s.old.pixels px py)
     }
 {
-    for r in rs {
-        s.fill_rect(r.x, r.y, r.w, r.h, r.color);
+    let x1 = span_end(o.x, o.w, s.width);
+    let y1 = span_end(o.y, o.h, s.height);
+    let rgb = o.color % 16777216;
+    let op = o.color / 16777216;
+    let mut row = o.y;
+    while row < y1 {
+        let mut col = o.x;
+        while col < x1 {
+            let a = scale_a(cov_at(m, (col - o.x) as u128 + o.ox as u128, (row - o.y) as u128 + o.oy as u128), op);
+            let i = row * s.width + col;
+            let d = s.pixels[i];
+            s.pixels[i] = blend(rgb, a, d);
+            col += 1;
+        }
+        row += 1;
     }
 }
 
-/// Paints the page on `s`, scrolled `sy` down, on a background of `bg`.
-pub fn paint(l: &Layout, sy: u32, bg: u32, s: &mut Surface)
+/// Pixel `(c, r)` of picture `p` (0 outside it) (`specs.pic_at`).
+fn pic_at(p: &Picture, c: u128, r: u128) -> u32
+    requires { (c < 316912650057057350374175801344) × (r < 316912650057057350374175801344) }
+    ensures { result ≡ specs.pic_at p.now c r }
+{
+    if r < 18446744073709551616 {
+        let j = r * p.w as u128 + c;
+        if j < p.px.len() as u128 {
+            p.px[j as usize]
+        } else {
+            0
+        }
+    } else if p.w == 0 {
+        if c < p.px.len() as u128 {
+            p.px[c as usize]
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// `v · n / d` (0 if d is 0).
+fn scaled(v: u128, n: u32, d: usize) -> u128
+    requires { v < 73786976294838206464 }
+    ensures { result ≡ v * n / d }
+    ensures small { result < 316912650057057350374175801344 }
+{
+    if d == 0 {
+        0
+    } else {
+        v * n as u128 / d as u128
+    }
+}
+
+/// A picture operation (`specs.pic_px`).
+fn blend_pic(s: &mut Surface, o: &Op, p: &Picture)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          specs.at s.new.width s.new.pixels px py ≡ specs.pic_px o.now p.now px py (specs.at s.old.width s.old.pixels px py)
+    }
+{
+    let x1 = span_end(o.x, o.w, s.width);
+    let y1 = span_end(o.y, o.h, s.height);
+    let op = o.color / 16777216;
+    let mut row = o.y;
+    while row < y1 {
+        let mut col = o.x;
+        while col < x1 {
+            let v = pic_at(p, scaled((col - o.x) as u128 + o.ox as u128, p.w, o.fw), scaled((row - o.y) as u128 + o.oy as u128, p.h, o.fh));
+            let a = scale_a(v / 16777216, op);
+            let i = row * s.width + col;
+            let d = s.pixels[i];
+            s.pixels[i] = blend(v % 16777216, a, d);
+            col += 1;
+        }
+        row += 1;
+    }
+}
+
+/// One operation (`specs.op_px`).
+fn paint_op(s: &mut Surface, o: &Op, ms: &[GlyphMask], ps: &[Picture])
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          specs.at s.new.width s.new.pixels px py ≡ specs.op_px ms.now ps.now px py (specs.at s.old.width s.old.pixels px py) o.now
+    }
+{
+    if o.kind == 0 {
+        s.fill_rect(o.x, o.y, o.w, o.h, o.color % 16777216);
+    } else if o.kind == 1 {
+        if o.m < ms.len() {
+            blend_mask(s, o, &ms[o.m]);
+        }
+    } else if o.kind == 2 {
+        if o.m < ps.len() {
+            blend_pic(s, o, &ps[o.m]);
+        }
+    }
+}
+
+/// Does the operations in order. Pixel `(px, py)` ends as `specs.paint_all` says (`pixels`).
+pub fn paint_list(dl: &DisplayList, pics: &[Picture], s: &mut Surface)
+    ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
+    ensures pixels {
+        (px py : ℕ) → px < s.old.width → py < s.old.height →
+          specs.at s.new.width s.new.pixels px py
+            ≡ specs.paint_all dl.now.masks pics.now dl.now.ops px py (specs.at s.old.width s.old.pixels px py)
+    }
+{
+    for o in dl.ops.iter() {
+        paint_op(s, o, dl.masks.as_slice(), pics);
+    }
+}
+
+/// Paints the page on `s`, scrolled `sy` down, on a background of `bg`, with the glyphs of
+/// `fonts` and the pictures `pics` (an image's id is its index there).
+pub fn paint<F: Fonts>(l: &Layout, fonts: &F, pics: &[Picture], sy: u32, bg: u32, s: &mut Surface)
     ensures size { (s.new.width ≡ s.old.width) × (s.new.height ≡ s.old.height) }
 {
     let w = s.width;
     let h = s.height;
     s.fill_rect(0, 0, w, h, bg & 0xffffff);
-    let rs = display_list(l, sy, w, h);
-    paint_list(rs.as_slice(), s);
+    let dl = display_list(l, fonts, pics.len(), sy, w, h);
+    paint_list(&dl, pics, s);
 }

@@ -1,8 +1,9 @@
 //! The layout machine (`specs/Flow.antt`): each function equals its spec function.
 
-use crate::inline::{bound, image_run, mark, text_run};
+use crate::font::Fonts;
+use crate::inline::{bound, image_run, mark, text_run, ts_of};
 use crate::width::{sat, sadd, used_ml, used_mr, used_w, wanted, hpad, mtv, mbv, hspec, hclamp};
-use crate::{BoxPaint, Cur, Frag, Frame, Item, Layout, St, Style, MAXD};
+use crate::{BoxPaint, Cur, Ext, Frag, Frame, Item, Layout, St, Style, TS, MAXD};
 
 fn f_top(c: Cur, s: Style) -> u64
     ensures { result ≡ specs.f_top c s }
@@ -28,16 +29,17 @@ fn f_right(c: Cur, s: Style) -> u64
     sadd(f_left(c, s), used_w(s, c.cw as u64) + hpad(s))
 }
 
-fn open_frame(i: usize, n: usize, m: usize, c: Cur, tx: Style, s: Style) -> Frame
-    ensures { result ≡ specs.open_frame i n m c tx s }
+fn open_frame(i: usize, n: usize, m: usize, c: Cur, tx: TS, ts: TS) -> Frame
+    ensures { result ≡ specs.open_frame i n m c tx ts }
 {
+    let s = ts.s;
     let l = f_left(c, s);
     let r = f_right(c, s);
     let t = f_top(c, s);
     Frame {
         saved: c,
         tx,
-        style: s,
+        style: ts,
         src: i,
         start: n,
         slot: m,
@@ -53,15 +55,15 @@ fn open_frame(i: usize, n: usize, m: usize, c: Cur, tx: Style, s: Style) -> Fram
     }
 }
 
-fn child_cur(c: Cur, s: Style, f: Frame) -> Cur
+fn child_cur(c: Cur, t: TS, f: Frame) -> Cur
     requires { c.depth < types.MAXD }
-    ensures { result ≡ specs.child_cur c s f }
+    ensures { result ≡ specs.child_cur c t f }
 {
-    let (hs, ch) = match hspec(s, c.hset, c.ch as u64) {
+    let (hs, ch) = match hspec(t.s, c.hset, c.ch as u64) {
         None => (false, 0),
         Some(v) => (true, sat(v) as u32),
     };
-    Cur { depth: c.depth + 1, cx: f.ccx, cw: f.ccw, cy: f.ccy, hset: hs, ch, y: f.ccy, pm: 0, style: s }
+    Cur { depth: c.depth + 1, cx: f.ccx, cw: f.ccw, cy: f.ccy, hset: hs, ch, y: f.ccy, pm: 0, style: t }
 }
 
 fn blank_paint() -> BoxPaint
@@ -70,7 +72,7 @@ fn blank_paint() -> BoxPaint
     BoxPaint { x: 0, y: 0, w: 0, h: 0, bg: 0, bt: 0, br: 0, bb: 0, bl: 0, bc: 0 }
 }
 
-fn open_block(st: &mut St, i: usize, s: Style)
+fn open_block(st: &mut St, i: usize, s: TS)
     requires { st.old.cur.depth < types.MAXD }
     ensures { st.new ≡ specs.open_block i st.old s }
 {
@@ -83,7 +85,7 @@ fn open_block(st: &mut St, i: usize, s: Style)
     st.tx = s;
 }
 
-fn open_inline(st: &mut St, s: Style)
+fn open_inline(st: &mut St, s: TS)
     ensures { st.new ≡ specs.open_inline st.old s }
 {
     let t = st.tx;
@@ -92,17 +94,19 @@ fn open_inline(st: &mut St, s: Style)
     st.tx = s;
 }
 
-fn open_el(st: &mut St, i: usize, s: Style)
-    ensures { st.new ≡ specs.open_el i st.old s }
+fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
+    ensures { st.new ≡ specs.open_el (F-Fonts.fm fonts.now) i st.old s e }
 {
     if s.display == 3 {
         st.skip = 1;
     } else if (s.display == 1 || s.display == 4) && st.cur.depth < MAXD {
         bound(st);
-        open_block(st, i, s);
-        mark(st, i, s);
+        let t = ts_of(fonts, s, e);
+        open_block(st, i, t);
+        mark(fonts, st, i, s);
     } else {
-        open_inline(st, s);
+        let t = ts_of(fonts, s, e);
+        open_inline(st, t);
     }
 }
 
@@ -115,7 +119,7 @@ fn used_h(f: Frame, c: Cur) -> u64
     } else {
         let top = sat(c.y as u64 + c.pm as u64);
         let a = if top > c.cy as u64 { top - c.cy as u64 } else { 0 };
-        hclamp(f.style, f.saved.hset, f.saved.ch as u64, a)
+        hclamp(f.style.s, f.saved.hset, f.saved.ch as u64, a)
     }
 }
 
@@ -123,7 +127,7 @@ fn bottom_of(f: Frame, c: Cur) -> u64
     ensures { result ≡ specs.bottom_of f c }
     ensures bound { result ≤ specs.top_px }
 {
-    sadd(c.cy as u64, used_h(f, c) + f.style.padding_bottom as u64 + f.style.border_bottom as u64)
+    sadd(c.cy as u64, used_h(f, c) + f.style.s.padding_bottom as u64 + f.style.s.border_bottom as u64)
 }
 
 fn block_frag(f: Frame, c: Cur) -> Frag
@@ -146,8 +150,9 @@ fn block_frag(f: Frame, c: Cur) -> Frag
         mx1: f.mx1,
         want: f.want,
         brk: false,
-        scale: 0,
-        bold: false,
+        key: 0,
+        px: 0,
+        base: 0,
         color: 0,
         img: 0,
         off: 0,
@@ -166,12 +171,12 @@ fn paint_of(f: Frame, c: Cur) -> BoxPaint
         y: f.y,
         w: f.w,
         h: h as u32,
-        bg: f.style.background,
-        bt: f.style.border_top,
-        br: f.style.border_right,
-        bb: f.style.border_bottom,
-        bl: f.style.border_left,
-        bc: f.style.border_color,
+        bg: f.style.s.background,
+        bt: f.style.s.border_top,
+        br: f.style.s.border_right,
+        bb: f.style.s.border_bottom,
+        bl: f.style.s.border_left,
+        bc: f.style.s.border_color,
     }
 }
 
@@ -182,7 +187,7 @@ fn end_block(st: &mut St, f: Frame)
     let b = block_frag(f, c);
     let p = paint_of(f, c);
     let y = bottom_of(f, c) as u32;
-    let pm = sat(mbv(f.style, f.saved.cw as u64)) as u32;
+    let pm = sat(mbv(f.style.s, f.saved.cw as u64)) as u32;
     st.out.push(b);
     if f.slot < st.boxes.len() {
         st.boxes[f.slot] = p;
@@ -226,8 +231,8 @@ fn close_el(st: &mut St)
     }
 }
 
-fn step(st: &mut St, i: usize, it: &Item)
-    ensures { st.new ≡ specs.step i st.old it.now }
+fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item)
+    ensures { st.new ≡ specs.step (F-Fonts.fm fonts.now) i st.old it.now }
 {
     match it {
         Item::Open(s) => {
@@ -236,7 +241,16 @@ fn step(st: &mut St, i: usize, it: &Item)
                     st.skip += 1;
                 }
             } else {
-                open_el(st, i, *s);
+                open_el(fonts, st, i, *s, Ext::initial());
+            }
+        }
+        Item::OpenX(s, e) => {
+            if 0 < st.skip {
+                if st.skip < 4294967295 {
+                    st.skip += 1;
+                }
+            } else {
+                open_el(fonts, st, i, *s, *e);
             }
         }
         Item::Close => {
@@ -248,7 +262,7 @@ fn step(st: &mut St, i: usize, it: &Item)
         }
         Item::Text(t) => {
             if st.skip == 0 {
-                text_run(st, i, t.as_slice());
+                text_run(fonts, st, i, t.as_slice());
             }
         }
         Item::Image(w, h, id) => {
@@ -259,13 +273,13 @@ fn step(st: &mut St, i: usize, it: &Item)
     }
 }
 
-fn root_cur(vw: u32, s: Style) -> Cur
+fn root_cur(vw: u32, s: TS) -> Cur
     ensures { result ≡ specs.root_cur vw s }
 {
     Cur { depth: 0, cx: 0, cw: vw, cy: 0, hset: false, ch: 0, y: 0, pm: 0, style: s }
 }
 
-fn init(vw: u32, s: Style) -> St
+fn init(vw: u32, s: TS) -> St
     ensures { result ≡ specs.init vw s }
 {
     St {
@@ -285,25 +299,37 @@ fn init(vw: u32, s: Style) -> St
     }
 }
 
-/// Lays out the box tree `items` in a viewport `vw` pixels wide; `root` is the style of text
-/// outside every element. The frags are a forest of block boxes and line boxes in the viewport,
-/// each line's words in order inside it (`placed`, see `specs/Geometry.antt`); the words show the
-/// visible text, every non-white-space byte once, in order (`covered`, `specs/Cover.antt`).
-pub fn layout(items: &[Item], vw: u32, root: &Style) -> Layout
-    ensures { result ≡ specs.layout items.now vw root.now }
+/// Lays out the box tree `items` in a viewport `vw` pixels wide with the font set `fonts`;
+/// `root` is the style of text outside every element. For every font set: the frags are a
+/// forest of block boxes and line boxes in the viewport, each line's pieces in order inside it
+/// (`placed`, see `specs/Geometry.antt`); the words show the visible text, every
+/// non-white-space byte once, in order (`covered`, `specs/Cover.antt`).
+pub fn layout_with<F: Fonts>(fonts: &F, items: &[Item], vw: u32, root: &Style) -> Layout
+    ensures { result ≡ specs.layout (F-Fonts.fm fonts.now) items.now vw root.now }
     ensures placed { specs.Placed vw result.frags }
     ensures covered { specs.words_text result.text result.frags ≡ specs.visible items.now }
 {
-    layout_go(items, vw, root)
+    layout_go(fonts, items, vw, root)
 }
 
-fn layout_go(items: &[Item], vw: u32, root: &Style) -> Layout
-    ensures { result ≡ specs.layout items.now vw root.now }
+/// `layout_with` the console font (gfx's 8 × 16 font scaled), as wave 44 laid out.
+pub fn layout(items: &[Item], vw: u32, root: &Style) -> Layout
+    ensures { result ≡ specs.layout specs.console_fm items.now vw root.now }
+    ensures placed { specs.Placed vw result.frags }
+    ensures covered { specs.words_text result.text result.frags ≡ specs.visible items.now }
 {
-    let mut st = init(vw, *root);
+    let c = crate::font::Console::new();
+    layout_with(&c, items, vw, root)
+}
+
+fn layout_go<F: Fonts>(fonts: &F, items: &[Item], vw: u32, root: &Style) -> Layout
+    ensures { result ≡ specs.layout (F-Fonts.fm fonts.now) items.now vw root.now }
+{
+    let t = ts_of(fonts, *root, Ext::initial());
+    let mut st = init(vw, t);
     let mut i = 0;
     while i < items.len() {
-        step(&mut st, i, &items[i]);
+        step(fonts, &mut st, i, &items[i]);
         i += 1;
     }
     let mut k = st.kinds.len();
