@@ -549,6 +549,80 @@ old definition. Every `Agrees` theorem is still proved, unchanged in statement.
   `script_net`'s `padlock`/`refused`/`marks`, `run_one`'s `ran`, …) are untouched and still
   proved.
 
+### Wave 57 (events): events proper, input, history, geometry
+
+**API (additions).** `fire_event(e, x, kind, typ, bubbles, cancelable, ..)` makes an event in the
+page (the prelude's `__mk`: kind 0 `Event`, 1 `MouseEvent`, 2 `KeyboardEvent`, 3 `FocusEvent`,
+4 `InputEvent`, 5 `UIEvent`, 6 `SubmitEvent`, 7 `PopStateEvent`, 8 `HashChangeEvent`, 9
+`WheelEvent`) and dispatches it at host object x with `dispatch_ev`: the handler attributes on the
+path compiled (`compile_all` at load, before the scripts), `__begin`, then each entry of
+`DomHost::order(x, typ, bubbles)` in turn (`__fire_one`: `once`, `passive`, a handler's `return
+false`, `stopPropagation`, `stopImmediatePropagation`), `__done` gives whether it was canceled.
+`dispatch(e, n, typ, ..)` (clicks, submit) is `fire_event` (old and new wording on its doc
+comment). Also `js_entry`, `focus_target`, `focus_node`, `set_view` (scroll, size; the width is
+`DomHost::vw`, what `matchMedia` evaluates at), `take_submit`, `take_text` (`__hist_take`,
+`__scroll_take`), `set_loc`, `call_entry` (`__hmove`, `__geo`), `num_value`.
+
+In scripts: `addEventListener(type, f, capture | {once, capture, passive, signal})` and
+`removeEventListener` on every node, the document and window (the host prototype `__ET`, set with
+script's `Engine::set_host_proto`), `dispatchEvent`, `Event`/`CustomEvent`/`UIEvent`/`MouseEvent`/
+`KeyboardEvent`/`FocusEvent`/`InputEvent`/`SubmitEvent`/`PopStateEvent`/`HashChangeEvent`/
+`WheelEvent`, `document.createEvent` + `initEvent`, `target`, `currentTarget`, `type`, `bubbles`,
+`cancelable`, `eventPhase`, `defaultPrevented`, `composedPath()`; `onT` properties and attributes
+(one handler per object and type, kept in its place when replaced); `el.click()`, `focus()`,
+`blur()`, `form.submit()`, `requestSubmit()`, `reset()`; `document.activeElement`; expandos on
+nodes, the document, window and `history` (script's `RFree`); `history.pushState`, `replaceState`,
+`back`, `forward`, `go`, `state`, `length`; `location.hash`/`search`/`pathname` setters;
+`getBoundingClientRect`, `getClientRects`, `scrollIntoView`, `offsetWidth/Height/Left/Top`,
+`clientWidth/Height`, `scrollWidth/Height`, `scrollTop/Left` (getters on `__ET`, from the layout the
+browser gives with `__geo`), `innerWidth`, `innerHeight`, `scrollX/Y`, `scrollTo`, `scrollBy`,
+`matchMedia(q).matches`.
+
+**Proved** (clause `ensures` of each function named, `specs/Events.antt`, `specs/Host.antt`):
+- `DomHost::order` ≡ `specs.ev_order h x t b` = `dispatch_order h.listeners x (ev_ups h x) t b`:
+  the capturing listeners from the window down to the parent (phase 1), at the target the
+  capturing then the other listeners (phase 2), then, if the event bubbles, the non-capturing
+  ones from the parent up to the window (phase 3), on each object in the order added
+  (`events-cap_phase`, `events-bub_phase`, `events-on_obj`, `events-impl-DomHost-ev_ups`,
+  `events-dispatch_order`). The script part (`__fire_one`, `__dispatch`) follows that list; it is
+  tested, not proved.
+- Restated: `l_is`/`l_any` (old: no capture argument; now a listener is one per object, type,
+  function *and capture*, handlers apart), `listen h x t f fl` (old: `listen h x t f o`, keeping
+  `opts`, refusing a duplicate whatever its capture), `unlisten h x t f c` (old: no `c`),
+  `method_rel` (old: nodes' and window's `addEventListener`/`removeEventListener` were `listen`/
+  `unlisten` and a name window lacks gave undefined; now nodes and window answer `ev_call`'s names
+  first and other names are free), `h_get` (new first case: `onT` gives the handler), `h_set` (new
+  first case: `on_set`), `set_reply` (old: undefined for every write; now `RFree` for window's
+  names, nodes' names outside `node_sets`, and every name of `history`), HOST_GET's reply
+  `free_or` (undefined becomes free), `method_rel2` (old: `history`'s other methods undefined; now
+  free), `set_rel3` (old: `location.href` only; now `loc_sets`/`loc_ref`: `hash` is `#t`, `search`
+  `?t`, `pathname` t).
+- New: `ev_call` (`__listen`, `__unlisten`, `__order`, `__alive`, `__end`, `__path`, `__id`,
+  `__media`), `media_m q w = 0 < length (parse_w w ("@media " ++ q ++ " {a{b:c}}"))` (css's
+  `parse_w`, called, not changed), `loc_sets`, `loc_ref`, `on_set`, `h_put`, `h_drop`, `hit_vals`.
+- Budgets: `fire_event`, `dispatch_ev`, `compile_all`, `js_entry`, `set_view`, `take_text`,
+  `set_loc`, `call_entry` keep `spent` (loop invariants `page-dispatch_ev`, `page-compile_all`,
+  `page-compile_path`, `page-call_entry`).
+
+**Only tested.** The JS side of dispatch, the event classes, handlers' compilation and `return
+false`, focus, `click()`, `submit()`/`reset()`, history and geometry in the prelude:
+`dom_test` (the corpus against node, 28 pages: wave 57 adds `26-dispatch` (capture, target,
+bubble, `eventPhase`, `once`, a duplicate refused, capture-keyed removal, an attribute handler with
+`this`, a property handler, `stopImmediatePropagation`), `27-expando` (expandos on nodes, a moved
+id, window, a new node, read from a listener), `28-tostring` (class `toString`/`valueOf` in
+`String`, templates, `+`, `join`, keys, `textContent`, `setAttribute`, `className`, host
+arguments)); `gen/refdom.js` given handlers, `eventPhase` and capture-keyed listeners. nav's and
+gweb's tests drive the rest.
+
+**Not established.** `in` on a host object throws "not supported"; a name the host answers (a
+node's `id`, window's `document`) is never an expando; window's and history's expandos made
+before `set_host_proto` have no prototype (the prelude sets them up in `__init_page`);
+`offsetLeft`/`offsetTop` are page coordinates (no offsetParent); `clientWidth`/`clientHeight` of an
+element are its border box; `scrollTop` of an element is 0; `matchMedia` gives no change events;
+`history.go(n)` for n < -1 goes one step back; `location.replace` adds an entry as `assign` does;
+`URL` is still the prelude's own (the theorem that `new URL(r, b).href` is nav's `resolve b r` is
+not done: dom cannot call nav's `resolve`, and moving `resolve` into dom was not done).
+
 ### Mutation checks
 
 Each check broke the code, confirmed that the proof check fails, and restored the code (wave 35's
@@ -594,6 +668,14 @@ with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the 
 | W3 (wave 54) | `store_fits` allows a 65th pair (`<=`) | `host-impl-DomHost-store_fits` fails |
 | W4 (wave 54) | `document.forms` lists `img` elements | `host-impl-DomHost-doc_get` fails |
 | W5 (wave 54) | `rand_next` shifts by 12, not 13 | `host-rand_next` fails |
+| V1 (wave 57) | `cap_phase` gives phase 3 | `events-cap_phase` fails |
+| V2 (wave 57) | `l_on` ignores capture | `events-l_on` fails |
+| V3 (wave 57) | `DomHost::order` always bubbles | `events-impl-DomHost-order` fails |
+| V4 (wave 57) | `ev_ups` gives the next node up, not the parent | `events-impl-DomHost-ev_ups` fails |
+| V5 (wave 57) | `unlisten` matches capturing listeners only | `host-impl-DomHost-unlisten` fails |
+| V6 (wave 57) | `set_reply` without `history`'s names | `host-set_reply` fails |
+| V7 (wave 57) | `location.hash = t` goes to `?t` | `host-loc_ref` fails |
+| V8 (wave 57) | `matchMedia` needs two rules | `host-media_m` fails |
 | T1 (wave 41, not a proof) | `take_wait` takes the first promise whatever the id | the build passes; `page_network` and `page_async_network` fail |
 | T2 (wave 41, not a proof) | nav's `script_tick` never resumes waiting jobs | the build passes; nav's `promise_jobs_resume_on_ticks` fails |
 

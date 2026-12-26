@@ -1060,6 +1060,56 @@ In `src/persist.rt`, `src/scripts.rt`, `src/scriptnet.rt` (`specs/Persist.antt`,
   picture changes nothing else of the session; so `take_image`'s clauses (which now call it) are
   proved as before (its proof gains the step through `rest`).
 
+### Input events, history and geometry for scripts (wave 57)
+
+**API (additions).**
+- `events`: `Keys` (PS/2 set-1 scancodes to `KeyEv { down, key, code, mods, repeat }`, with
+  `key_of_byte` for a shell that has bytes), `PointerState`; `Session::script_key(&KeyEv) -> bool`
+  (keydown/keyup at `document.activeElement`, keypress for a character or Enter; true: canceled,
+  the shell skips its own handling of the key), `script_move(n, x, y)` (mouseout/mouseover when
+  the node under the pointer changes, mousemove), `script_down` (mousedown; default: the focus),
+  `script_up -> bool` (mouseup; true: a click follows), `script_clicked` (dblclick within 500 ms),
+  `script_focus`, `script_view(sx, sy, w, h)` (scroll at the document, resize at window, when they
+  change), `script_form_ask` (a form a script submitted, `ScriptAsk::Submit(j)`; clause `kept`:
+  only `script` changes).
+- `history`: `Session::script_history(ask) -> (Option<ScriptAsk>, bool)` (after `script_net`:
+  `pushState`/`replaceState` to the page's origin, `history.forward()`/`go(n)`, and a fragment
+  navigation asked as `Go`); `fragment_nav(t) -> bool` (also used by `input` for a link to a
+  fragment of a page whose scripts run); `script_forward() -> bool`; `script_take_scroll()`;
+  `script_geometry(&Rendered, w, h)` (each node's box: the union of its own frags and those below
+  it, from `render::Rendered` (public fields only); dom does not depend on render); `url_join`
+  (`resolve` with the target's fragment kept), `frag`, `unfrag`, `frag_move`, `hist_req`.
+- A same-document entry is an entry of the browser's history: `Browser::arrive` of the page's
+  bytes under the new address (so `marks` and the noted forms grow with it as for any page), or
+  `Browser::retarget` (browse, added) for `replaceState`. `Scripted::entries`/`ahead`/`hid` say
+  which entries below and ahead are of the document. Going back to one (`script_after` →
+  `doc_back`) keeps the scripts and fires `popstate` (and `hashchange` if only the fragment
+  changed); forward (`script_forward`, the shell's forward) brings the next one back. `location`
+  follows (`dom::set_loc`), `history.length` is the depth plus one plus the entries ahead.
+- `gpage::node_under(g, x, y)` (`render::node_at`).
+
+**Restated theorems.** None of the session's history clauses changed wording: a same-document
+entry is made with `show` (clause `arrived`: the browser's history grows by the page shown, the
+page is `fresh_in` the browser at the new address with the same bytes, nothing pending) or with
+`Browser::retarget` (clause `value`: only the page's target changes), so `marks`, `restore_one`'s
+`popped` and `input`'s popping of marks hold for same-document entries as stated.
+`script_net`'s `marks` clause (`self.new.marks ≡ self.old.marks`) still holds because the history
+requests are taken by `script_history`, after it.
+
+**Only tested** (`nav_test`): `input_events_for_scripts` (scancodes, modifiers, auto-repeat, a
+canceled keydown, mousedown and its focus, scroll, a form submitted by a script),
+`history_within_a_document` (requests parsed, `url_join`, two pushes, back with `popstate` and the
+entry's state, forward, a fragment with `hashchange` and a scroll asked, `replaceState`,
+`location.hash`); gweb's pages (tests/gweb.py: a key-driven counter, a mouse-tracking box, a
+pushState page with back and forward, a page reading `getBoundingClientRect` and `matchMedia`).
+
+**Not established.** History requests are taken in order after the scripts' turn, and a
+`location` assignment in the same turn is resolved against the address the turn began at;
+`go(n)` for n < -1 goes one step back; a fragment navigation on a page without scripts loads the
+page again (as before); forward after leaving the document reloads the address (as before); the
+geometry is the box of the frags (an inline element's box is that of its text; margins are not in
+it); no scroll restoration beyond the shells' own.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's

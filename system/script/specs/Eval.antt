@@ -40,7 +40,7 @@ from Rattle.script.specs.Builtins use found_value, method, native_fn, make_error
 from Rattle.script.specs.Ops use Sem, then, with_ok, alloc_then, ok_then, throw_error, type_error, range_error, string, put_text,
     to_text, to_number, arith, binop, get_key, put_key, has_key, key_text_then, count_value, instance_of,
     get_bytes, prototype_key, is_object, length_key, key_index, index_in, is_some, obj_lookup,
-    binop_hooked, user_prim, is_symbol, is_err_native, is_error
+    binop_hooked, user_prim, any_prim, is_symbol, is_err_native, is_error
 
 -- ---- The program
 
@@ -294,6 +294,7 @@ reply_done st (Reply.RStr b) = string st b
 reply_done st (Reply.RThrow b) = alloc_then (new_str st b) (λ st1 m. throw_error st1 A_ERROR m)
 reply_done st (Reply.RVal v) = (st, DNormal v)
 reply_done st (Reply.RArr vs) = alloc_then (alloc st (CArr vs)) (λ st1 c. (st1, DNormal (VRef c)))
+reply_done st Reply.RFree = (st, DNormal VUndef)
 
 abbrev pub host_reply : {H : Type 0} → St H → H × Reply → St H × Done
 host_reply st (h, r) = reply_done (record st { host = h }) r
@@ -311,12 +312,70 @@ abbrev pub is_hobj : Value → Bool
 is_hobj (VHost k) = leb HOST_OBJ k
 is_hobj _ = false
 
+-- ---- (Wave 57) Expandos: a host object's own script properties
+--
+-- The host answers `HOST_GET`/`HOST_SET`/`HOST_METHOD` with `Reply.RFree` for a name it does not
+-- have (`is_free`). Then a read gives the object's expando of that name: a property of the
+-- object c that `hx_find` gives for it (own, or through c's prototype, the host prototype
+-- `st.hproto`), or, before the first free write, of the host prototype (undefined if there is
+-- none). A free write puts the property on c, making c first (`hx_new`: an object whose
+-- prototype is the host prototype, noted in `st.hexp`). A free method call calls the property
+-- read so, with `this` the host object (`call_member`). Every name the host answers keeps its
+-- host meaning: own expandos shadow host answers only where the host says the name is free.
+abbrev pub is_free : Reply → Bool
+is_free Reply.RFree = true
+is_free _ = false
+
+-- The number of a host object (`VHost k`), 0 for any other value.
+abbrev pub hobj_key : Value → ℕ
+hobj_key (VHost k) = k
+hobj_key _ = 0
+
+-- The cell holding host object k's expandos: the first pair noted for k.
+abbrev pub hx_find : List (ℕ × ℕ) → ℕ → Option ℕ
+hx_find [] _ = None
+hx_find ((a, c) ∷ r) k = cond (eqb a k) (Some c) (hx_find r k)
+
+-- A new expando object: its prototype the host prototype if that is an object, else none.
+abbrev pub hx_cell : {H : Type 0} → St H → Value → Cell
+hx_cell st (VRef p) = cond (eqb (kind st p) K_OBJ) (CInst (VRef p) []) (CObj [])
+hx_cell _ _ = CObj []
+
+abbrev pub proto_get : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+proto_get d st (VRef p) k = get_key d st (VRef p) k
+proto_get _ st _ _ = (st, DNormal VUndef)
+
+abbrev pub free_get : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+free_get d st o k = elim (hx_find st.hexp (hobj_key o)) [
+    Some c ↦ get_key d st (VRef c) k
+  | None ↦ proto_get d st st.hproto k ]
+
+abbrev pub hx_new : {H : Type 0} → St H → ℕ → ℕ → St H
+hx_new st o c = record st { hexp = st.hexp ++ ((o, c) ∷ []) }
+
+abbrev pub free_put : {H : Type 0} → ℕ → St H → Value → Value → Value → St H × Done
+free_put d st o k v = elim (hx_find st.hexp (hobj_key o)) [
+    Some c ↦ put_key d st (VRef c) k v
+  | None ↦ alloc_then (alloc st (hx_cell st st.hproto)) (λ st1 c. put_key d (hx_new st1 (hobj_key o) c) (VRef c) k v) ]
+
+-- The host's reply hr to a read of property k of host object o.
+abbrev pub host_got : {H : Type 0} → ℕ → St H → Value → Value → H × Reply → St H × Done
+host_got d st o k hr = cond (is_free hr.1) (free_get d (record st { host = hr.0 }) o k) (host_reply st hr)
+
+-- The host's reply hr to a write of v to property k of host object o: the value is v.
+abbrev pub host_put : {H : Type 0} → ℕ → St H → Value → Value → Value → H × Reply → St H × Done
+host_put d st o k v hr =
+    normal_then (cond (is_free hr.1) (free_put d (record st { host = hr.0 }) o k v) (host_reply st hr)) (λ st1 _. (st1, DNormal v))
+
+-- Restated in wave 57 (old wording: a host object's read is `host_call ans st HOST_GET (o ∷ k ∷ [])`
+-- and its write `normal_then (host_call ans st HOST_SET (o ∷ k ∷ v ∷ [])) …`, whatever the reply;
+-- the same as now for every reply but `RFree`).
 abbrev pub key_get : {H : Type 0} → Answer H → ℕ → St H → Value → Value → St H × Done
-key_get ans d st o k = cond (is_hobj o) (host_call ans st HOST_GET (o ∷ k ∷ [])) (get_key d st o k)
+key_get ans d st o k = cond (is_hobj o) (host_got d st o k (ans st.host HOST_GET (o ∷ k ∷ []) st.strs)) (get_key d st o k)
 
 abbrev pub key_put : {H : Type 0} → Answer H → ℕ → St H → Value → Value → Value → St H × Done
 key_put ans d st o k v =
-    cond (is_hobj o) (normal_then (host_call ans st HOST_SET (o ∷ k ∷ v ∷ [])) (λ st1 _. (st1, DNormal v)))
+    cond (is_hobj o) (host_put d st o k v (ans st.host HOST_SET (o ∷ k ∷ v ∷ []) st.strs))
         (put_key d st o k v)
 
 abbrev pub get_at : {H : Type 0} → Answer H → ℕ → St H → Place → St H × Done
@@ -365,12 +424,13 @@ update L st env op pre t =
     cond (user_prim st2 old) None (then (to_number L.d st2 old) (λ st3 n. Some (bump L.ans L.d st3 pl op pre n)))))
 
 -- A binary operator: both operands left to right, then `in` or the operator (specs/Ops.antt;
--- wave 49: UNSPECIFIED when an operand converts through script methods, `binop_hooked`).
+-- wave 49: UNSPECIFIED when an operand converts through script methods, `binop_hooked`; wave 57:
+-- also `k in o` when the key k does, ToPropertyKey calling them).
 abbrev pub binary : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 binary L st env op a b =
     then (L.expr st env a) (λ st1 va.
     then (L.expr st1 env b) (λ st2 vb.
-    cond (eqb op OP_IN) (Some (has_key L.d st2 va vb))
+    cond (eqb op OP_IN) (cond (user_prim st2 va) None (Some (has_key L.d st2 va vb)))
         (cond (eqb op OP_INSTANCEOF) (Some (instance_of st2 va vb)) (binop_hooked L.d st2 op va vb))))
 
 -- `&&`, `||`, `??`: the right operand only if the left one does not decide.
@@ -400,11 +460,18 @@ abbrev pub setter_at : {H : Type 0} → St H → Place → Bool
 setter_at st (PKey (VRef c) (VStr s)) = found_accessor st (obj_lookup st c (str_at st s))
 setter_at _ _ = false
 
+-- (Wave 57) Whether writing v to place pl hands the host a value that converts through script
+-- methods: a host object's property set to such a value (the host is given its ToString, as a
+-- browser's DOMString attributes are; UNSPECIFIED).
+abbrev pub host_conv : {H : Type 0} → St H → Place → Value → Bool
+host_conv st (PKey o _) v = is_hobj o && user_prim st v
+host_conv _ _ _ = false
+
 abbrev pub assign : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 assign L st env op t x =
     with_ok (place L st env t) (λ st1 pl.
     cond (eqb op P_ASSIGN)
-        (then (L.expr st1 env x) (λ st2 v. cond (setter_at st2 pl) None (Some (put_at L.ans L.d st2 pl v))))
+        (then (L.expr st1 env x) (λ st2 v. cond (setter_at st2 pl || host_conv st2 pl v) None (Some (put_at L.ans L.d st2 pl v))))
         (then (got (get_at L.ans L.d st1 pl)) (λ st2 old.
          then (L.expr st2 env x) (λ st3 v.
          then (binop_hooked L.d st3 (op_of op) old v) (λ st4 r. Some (put_at L.ans L.d st4 pl r))))))
@@ -935,14 +1002,20 @@ lib_array a = eqb a A_SORT || eqb a A_REVERSE || eqb a A_SPLICE || eqb a A_SHIFT
     || eqb a A_ENTRIES || eqb a A_KEYS || eqb a A_VALUES
     || eqb a A_FINDLAST || eqb a A_FINDLASTINDEX || eqb a A_TOSORTED || eqb a A_TOREVERSED || eqb a A_WITH
 
+-- (Wave 57) `join`/`toString` of an array with an element (or a separator) that converts through
+-- script methods: UNSPECIFIED (each such element's ToString calls them).
+abbrev pub join_hook : {H : Type 0} → St H → ℕ → ℕ → List Value → Bool
+join_hook st a c args = (eqb a A_JOIN || eqb a A_TOSTRING) && (user_prim st (VRef c) || user_prim st (arg_at args))
+
 abbrev pub array_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
 array_call L st (VRef c) a args =
     cond (eqb (kind st c) K_ARR)
+        (cond (join_hook st a c args) None
         (cond (eqb a A_MAP || eqb a A_FILTER || eqb a A_FOREACH) (array_each L st c a (arg_at args) (arg1 args))
         (cond (eqb a A_FIND || eqb a A_FINDINDEX || eqb a A_SOME || eqb a A_EVERY) (array_find L st c a (arg_at args) (arg1 args))
         (cond (eqb a A_REDUCE) (array_reduce L st c args)
         (cond (lib_array a) None
-            (call_method L st (VRef c) a args)))))
+            (call_method L st (VRef c) a args))))))
         (Some (type_error st A_M_NOT_FUNCTION))
 array_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
@@ -966,7 +1039,9 @@ radix_call _ _ _ = false
 
 -- A method of strings on `this`: a TypeError unless `this` is a string.
 abbrev pub string_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
-string_call L st (VStr s) a args = cond (rx_method a || lib_string a) None (call_method L st (VStr s) a args)
+-- (Wave 57) UNSPECIFIED also when an argument converts through script methods (`any_prim`: its
+-- ToString or ToNumber calls them).
+string_call L st (VStr s) a args = cond (any_prim st args) None (cond (rx_method a || lib_string a) None (call_method L st (VStr s) a args))
 string_call _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
 -- Whether a value can be called: a closure, a bound function, a built-in or host function.
@@ -1046,7 +1121,9 @@ invoke_this L st (VRef c) this args =
         (cond (eqb (kind st c) K_BOUND) (invoke_bound L st args (bound_at st c)) (Some (type_error st A_M_NOT_FUNCTION)))
 invoke_this L st (VNative k) this args = cond (leb M_STR k) (native_method L st k this args)
     (cond (is_err_native k && is_error st this) None (native_fn L.d st k args))
-invoke_this L st (VHost k) _ args = Some (host_call L.ans st k args)
+-- (Wave 57) A host function given an argument that converts through script methods is given its
+-- ToString: UNSPECIFIED.
+invoke_this L st (VHost k) _ args = cond (any_prim st args) None (Some (host_call L.ans st k args))
 invoke_this _ st _ _ _ = Some (type_error st A_M_NOT_FUNCTION)
 
 -- A plain call: `this` undefined.
@@ -1102,6 +1179,16 @@ new_expr L st env c s n =
         (with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args)))
         (then (L.expr st env c) (λ st1 f. with_ok (ev_list L st1 env s n) (λ st2 args. construct L st2 f args)))
 
+-- (Wave 57) The host's reply hr to method call `o.k(args)` on host object o: for `RFree`, the
+-- expando k read (`free_get`) called with `this` o; else the reply. Restated (old wording: the
+-- reply, `host_call`, for every reply).
+abbrev pub free_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+free_call L st o k args = then (Some (free_get L.d st o (VStr k))) (λ st1 f. invoke_this L st1 f o args)
+
+abbrev pub host_meth : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → H × Reply → Sem H Done
+host_meth L st o k args hr =
+    cond (is_free hr.1) (free_call L (record st { host = hr.0 }) o k args) (Some (host_reply st hr))
+
 -- A call expression: the callee, the arguments left to right, then the call. For `o.k(…)`: o,
 -- the arguments, then its property k called with `this` o (a host object's method is the host's
 -- `HOST_METHOD`); for `o[i](…)`: o, i, the property, the arguments, then the call with `this` o.
@@ -1109,7 +1196,7 @@ abbrev pub call_member : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ 
 call_member L st env o k s n =
     then (L.expr st env o) (λ st1 this.
     with_ok (ev_list L st1 env s n) (λ st2 args.
-    cond (is_hobj this) (Some (host_call L.ans st2 HOST_METHOD (this ∷ VStr k ∷ args)))
+    cond (is_hobj this) (cond (any_prim st2 args) None (host_meth L st2 this k args (L.ans st2.host HOST_METHOD (this ∷ VStr k ∷ args) st2.strs)))
         (then (Some (get_key L.d st2 this (VStr k))) (λ st3 f. invoke_this L st3 f this args))))
 
 abbrev pub call_index : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done

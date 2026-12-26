@@ -244,6 +244,8 @@ impl DomHost {
             store: Store { local: Vec::new(), session: Vec::new(), dirty: false, sdirty: false },
             ready: b"loading".to_vec(),
             seed: 88172645463325252,
+            handled: Vec::new(),
+            vw: 0,
         }
     }
 
@@ -313,30 +315,125 @@ impl DomHost {
         }
     }
 
-    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value, o: Value)
-        ensures { self.new ≡ specs.listen self.old x t f o }
+    /// (Wave 57) A new listener, within the budget (`specs.add_l`).
+    fn add_l(&mut self, x: usize, t: Vec<u8>, f: Value, fl: usize)
+        ensures { self.new ≡ specs.add_l self.old x t f fl }
     {
-        if self.listeners.len() < self.max_items && !l_any(self.listeners.as_slice(), x, t.as_slice(), f) {
-            self.listeners.push(Listener { target: x, typ: t, f, opts: o, live: true });
+        if self.listeners.len() < self.max_items {
+            self.listeners.push(Listener { target: x, typ: t, f, opts: Value::VUndef, live: true, flags: fl });
         }
     }
 
-    /// (Wave 35) `removeEventListener(t, f)` on x (`specs.unlisten`).
-    fn unlisten(&mut self, x: usize, t: &[u8], f: Value)
-        ensures { self.new ≡ specs.unlisten self.old x t.now f }
+    /// `addEventListener` on x through `__listen` (`specs.listen`; restated in wave 57).
+    fn listen(&mut self, x: usize, t: Vec<u8>, f: Value, fl: usize)
+        ensures { self.new ≡ specs.listen self.old x t f fl }
+    {
+        if l_any(self.listeners.as_slice(), x, t.as_slice(), f, crate::events::cap_of(fl)) {
+            return;
+        }
+        self.add_l(x, t, f, fl);
+    }
+
+    /// (Wave 35) `removeEventListener(t, f, capture)` on x (`specs.unlisten`; restated in wave 57).
+    fn unlisten(&mut self, x: usize, t: &[u8], f: Value, c: bool)
+        ensures { self.new ≡ specs.unlisten self.old x t.now f c }
     {
         let old = core::mem::replace(&mut self.listeners, Vec::new());
         let mut done = false;
         let mut out = Vec::new();
         for l in old {
-            if !done && l_is(&l, x, t, f) {
+            if !done && l_is(&l, x, t, f, c) {
                 done = true;
-                out.push(Listener { target: l.target, typ: l.typ, f: l.f, opts: l.opts, live: false });
+                out.push(Listener { target: l.target, typ: l.typ, f: l.f, opts: l.opts, live: false, flags: l.flags });
             } else {
                 out.push(l);
             }
         }
         self.listeners = out;
+    }
+
+    /// (Wave 57) `x.onT = v` (`specs.on_set`): the handler's function replaced, added, or (v not
+    /// an object) removed.
+    fn on_set(&mut self, x: usize, t: &[u8], v: Value)
+        ensures { self.new ≡ specs.on_set self.old x t.now v }
+    {
+        if is_fn(v) {
+            if h_has(self.listeners.as_slice(), x, t) {
+                let old = core::mem::replace(&mut self.listeners, Vec::new());
+                self.listeners = h_put(old, x, t, v);
+            } else {
+                self.add_l(x, copy(t), v, 8);
+            }
+        } else {
+            let old = core::mem::replace(&mut self.listeners, Vec::new());
+            self.listeners = h_drop(old, x, t);
+        }
+    }
+
+    /// (Wave 57) `__end(v)`: that listener stops listening (`specs.end_go`).
+    fn end_l(&mut self, v: Value)
+        ensures { self.new ≡ record self.old { listeners = specs.end_go self.old.listeners 0 v } }
+    {
+        let old = core::mem::replace(&mut self.listeners, Vec::new());
+        let mut done = false;
+        let mut j: usize = 0;
+        let mut out = Vec::new();
+        for l in old {
+            if !done && same_v(Value::VNum(float::from_u64(j as u64).bits), v) {
+                done = true;
+                out.push(Listener { target: l.target, typ: l.typ, f: l.f, opts: l.opts, live: false, flags: l.flags });
+            } else {
+                out.push(l);
+            }
+            j = j.saturating_add(1);
+        }
+        self.listeners = out;
+    }
+
+    /// (Wave 57) The event methods of nodes and window (`specs.ev_call`).
+    fn ev_call(&mut self, x: usize, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.ev_call self.old x m.now args.now strs.now }
+    {
+        if eq(m, b"__listen") {
+            let t = text(argn(args, 0), strs);
+            let o = if truthy_v(argn(args, 2), strs) { 1 } else { 0 };
+            let c = if truthy_v(argn(args, 3), strs) { 2 } else { 0 };
+            let p = if truthy_v(argn(args, 4), strs) { 4 } else { 0 };
+            self.listen(x, t, argn(args, 1), o + c + p);
+            return Reply::RUndef;
+        }
+        if eq(m, b"__unlisten") {
+            let t = text(argn(args, 0), strs);
+            self.unlisten(x, t.as_slice(), argn(args, 1), truthy_v(argn(args, 2), strs));
+            return Reply::RUndef;
+        }
+        if eq(m, b"__order") {
+            let t = text(argn(args, 0), strs);
+            let hs = self.order(x, t.as_slice(), truthy_v(argn(args, 1), strs));
+            return Reply::RArr(crate::events::hit_vals(self.listeners.as_slice(), hs.as_slice()));
+        }
+        if eq(m, b"__alive") {
+            let a = crate::events::alive(self.listeners.as_slice(), argn(args, 0));
+            return Reply::RVal(Value::VNum(float::from_u64(a as u64).bits));
+        }
+        if eq(m, b"__end") {
+            self.end_l(argn(args, 0));
+            return Reply::RUndef;
+        }
+        if eq(m, b"__id") {
+            return Reply::RVal(Value::VNum(float::from_u64(x.saturating_sub(HOST_OBJ) as u64).bits));
+        }
+        if eq(m, b"__media") {
+            let q = text(argn(args, 0), strs);
+            return Reply::RBool(media_m(q.as_slice(), self.vw));
+        }
+        let ups = self.ev_ups(x);
+        let mut out = Vec::new();
+        out.push(Value::VHost(x));
+        for &u in ups.as_slice() {
+            out.push(Value::VHost(u));
+        }
+        Reply::RArr(out)
     }
 
     fn add_timer(&mut self, f: Value, t: Value, every: bool) -> Reply
@@ -514,6 +611,10 @@ impl DomHost {
             Value::VHost(x) => x,
             _ => return Reply::RUndef,
         };
+        if is_on_obj(x) && is_on(k) {
+            let t = if k.len() >= 2 { k.split_at(2).1 } else { &[] };
+            return Reply::RVal(h_fn(self.listeners.as_slice(), x, t));
+        }
         if x < HOST_OBJ {
             return Reply::RUndef;
         }
@@ -818,7 +919,10 @@ impl DomHost {
     {
         match o {
             Value::VHost(x) => {
-                if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
+                if is_on_obj(x) && is_on(k) {
+                    let t = if k.len() >= 2 { k.split_at(2).1 } else { &[] };
+                    self.on_set(x, t, v);
+                } else if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
                     if x - HOST_OBJ == 0 && eq(k, b"cookie") {
                         self.cookie_set(text(v, strs));
                     } else {
@@ -865,8 +969,8 @@ impl DomHost {
             self.style_set(n, nv.as_slice());
             return;
         }
-        if y == L_REL && eq(k, b"href") {
-            self.go_to(text(v, strs));
+        if y == L_REL && loc_sets(k) {
+            self.go_to(loc_ref(k, text(v, strs).as_slice()));
             return;
         }
         if y == LS_REL {
@@ -962,16 +1066,6 @@ impl DomHost {
                 Some(c) => self.moved(a0, n, c, None, true),
                 None => Reply::RThrow(copy(b"HierarchyRequestError")),
             };
-        }
-        if eq(m, b"addEventListener") {
-            let t = text(a0, strs);
-            self.listen(x, t, argn(args, 1), argn(args, 2));
-            return Reply::RUndef;
-        }
-        if eq(m, b"removeEventListener") {
-            let t = text(a0, strs);
-            self.unlisten(x, t.as_slice(), argn(args, 1));
-            return Reply::RUndef;
         }
         self.node_method2(x, n, m, args, strs)
     }
@@ -1078,7 +1172,7 @@ impl DomHost {
                 None => Reply::RUndef,
             };
         }
-        Reply::RUndef
+        Reply::RFree
     }
 
     fn class_method(&mut self, n: usize, m: &[u8], c: &[u8]) -> Reply
@@ -1139,6 +1233,9 @@ impl DomHost {
         }
         let y = x - HOST_OBJ;
         if y < CL_BASE {
+            if ev_meths(m) {
+                return self.ev_call(x, m, args, strs);
+            }
             return self.node_method(x, y, m, args, strs);
         }
         if y < W_REL {
@@ -1146,14 +1243,10 @@ impl DomHost {
             return self.class_method(y - CL_BASE, m, c.as_slice());
         }
         if y == W_REL {
-            if eq(m, b"addEventListener") {
-                let t = text(argn(args, 0), strs);
-                self.listen(x, t, argn(args, 1), argn(args, 2));
-            } else if eq(m, b"removeEventListener") {
-                let t = text(argn(args, 0), strs);
-                self.unlisten(x, t.as_slice(), argn(args, 1));
+            if ev_meths(m) {
+                return self.ev_call(x, m, args, strs);
             }
-            return Reply::RUndef;
+            return Reply::RFree;
         }
         if y == E_REL {
             self.ev_method(m);
@@ -1177,8 +1270,9 @@ impl DomHost {
         if y == H_REL {
             if eq(m, b"back") {
                 self.net.act = 2;
+                return Reply::RUndef;
             }
-            return Reply::RUndef;
+            return Reply::RFree;
         }
         if !(y >= ST_BASE && y < ST_BASE + CL_BASE) {
             if y == LS_REL {
@@ -1238,12 +1332,12 @@ impl Host for DomHost {
         }
         if id == HOST_GET {
             let k = text(argn(args, 1), strs);
-            return self.get(argn(args, 0), k.as_slice());
+            return free_or(self.get(argn(args, 0), k.as_slice()));
         }
         if id == HOST_SET {
             let k = text(argn(args, 1), strs);
             self.set(argn(args, 0), k.as_slice(), argn(args, 2), strs);
-            return Reply::RUndef;
+            return set_reply(argn(args, 0), k.as_slice());
         }
         if id == HOST_METHOD {
             let m = text(argn(args, 1), strs);
@@ -1414,21 +1508,200 @@ pub fn same_v(a: Value, b: Value) -> bool
     x.0 == y.0 && x.1 == y.1
 }
 
-/// (Wave 35) Listener l is a live one on x for t with f (`specs.l_is`).
-fn l_is(l: &Listener, x: usize, t: &[u8], f: Value) -> bool
-    ensures { result ≡ specs.l_is l.now x t.now f }
+/// (Wave 35) Listener l is a live one on x for t with f and (wave 57) capture c, not a handler
+/// (`specs.l_is`).
+fn l_is(l: &Listener, x: usize, t: &[u8], f: Value, c: bool) -> bool
+    ensures { result ≡ specs.l_is l.now x t.now f c }
 {
     l.live && l.target == x && eq(l.typ.as_slice(), t) && same_v(l.f, f)
+        && crate::events::same_b(crate::events::cap_of(l.flags), c) && !crate::events::bit_of(l.flags, 8)
 }
 
 /// (Wave 35) Some listener of ls is such a one (`specs.l_any`).
-fn l_any(ls: &[Listener], x: usize, t: &[u8], f: Value) -> bool
-    ensures { result ≡ specs.l_any ls.now x t.now f }
+fn l_any(ls: &[Listener], x: usize, t: &[u8], f: Value, c: bool) -> bool
+    ensures { result ≡ specs.l_any ls.now x t.now f c }
 {
     for l in ls {
-        if l_is(l, x, t, f) {
+        if l_is(l, x, t, f, c) {
             return true;
         }
     }
     false
+}
+
+/// (Wave 57) Whether k names an event handler: `on` and at least one more byte (`specs.is_on`).
+fn is_on(k: &[u8]) -> bool
+    ensures { result ≡ specs.is_on k.now }
+{
+    k.len() >= 3 && k[0] == 111 && k[1] == 110
+}
+
+/// (Wave 57) Nodes and window (`specs.is_on_obj`).
+fn is_on_obj(x: usize) -> bool
+    ensures { result ≡ specs.is_on_obj x }
+{
+    x >= HOST_OBJ && (x - HOST_OBJ < CL_BASE || x - HOST_OBJ == W_REL)
+}
+
+/// (Wave 57) A value is an object (`specs.is_fn`).
+fn is_fn(v: Value) -> bool
+    ensures { result ≡ specs.is_fn v }
+{
+    match v {
+        Value::VRef(_) => true,
+        _ => false,
+    }
+}
+
+/// (Wave 57) l is x's live handler for t (`specs.h_is`).
+fn h_is(l: &Listener, x: usize, t: &[u8]) -> bool
+    ensures { result ≡ specs.h_is l.now x t.now }
+{
+    l.live && l.target == x && eq(l.typ.as_slice(), t) && crate::events::bit_of(l.flags, 8)
+}
+
+/// (Wave 57) `specs.h_has`.
+fn h_has(ls: &[Listener], x: usize, t: &[u8]) -> bool
+    ensures { result ≡ specs.h_has ls.now x t.now }
+{
+    for l in ls {
+        if h_is(l, x, t) {
+            return true;
+        }
+    }
+    false
+}
+
+/// (Wave 57) The handler's function, or null (`specs.h_fn`).
+fn h_fn(ls: &[Listener], x: usize, t: &[u8]) -> Value
+    ensures { result ≡ specs.h_fn ls.now x t.now }
+{
+    for l in ls {
+        if h_is(l, x, t) {
+            return l.f;
+        }
+    }
+    Value::VNull
+}
+
+/// (Wave 57) The handler's function replaced by v (`specs.h_put`).
+fn h_put(ls: Vec<Listener>, x: usize, t: &[u8], v: Value) -> Vec<Listener>
+    ensures { result ≡ specs.h_put ls x t.now v }
+{
+    let mut done = false;
+    let mut out = Vec::new();
+    for l in ls {
+        if !done && h_is(&l, x, t) {
+            done = true;
+            out.push(Listener { target: l.target, typ: l.typ, f: v, opts: l.opts, live: l.live, flags: l.flags });
+        } else {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// (Wave 57) The handler removed (`specs.h_drop`).
+fn h_drop(ls: Vec<Listener>, x: usize, t: &[u8]) -> Vec<Listener>
+    ensures { result ≡ specs.h_drop ls x t.now }
+{
+    let mut done = false;
+    let mut out = Vec::new();
+    for l in ls {
+        if !done && h_is(&l, x, t) {
+            done = true;
+            out.push(Listener { target: l.target, typ: l.typ, f: l.f, opts: l.opts, live: false, flags: l.flags });
+        } else {
+            out.push(l);
+        }
+    }
+    out
+}
+
+/// (Wave 57) The names of `__listen` and its kin (`specs.ev_meths`).
+fn ev_meths(m: &[u8]) -> bool
+    ensures { result ≡ specs.ev_meths m.now }
+{
+    eq(m, b"__listen") || eq(m, b"__unlisten") || eq(m, b"__order") || eq(m, b"__alive") || eq(m, b"__end")
+        || eq(m, b"__path") || eq(m, b"__id") || eq(m, b"__media")
+}
+
+/// (Wave 57) The parts of `location` scripts set (`specs.loc_sets`).
+fn loc_sets(k: &[u8]) -> bool
+    ensures { result ≡ specs.loc_sets k.now }
+{
+    eq(k, b"href") || eq(k, b"hash") || eq(k, b"search") || eq(k, b"pathname")
+}
+
+/// (Wave 57) The reference setting part k of `location` to t goes to (`specs.loc_ref`).
+fn loc_ref(k: &[u8], t: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.loc_ref k.now t.now }
+{
+    let c: u8 = if eq(k, b"hash") { 35 } else if eq(k, b"search") { 63 } else { 0 };
+    if c == 0 {
+        return copy(t);
+    }
+    let mut out = Vec::new();
+    out.push(c);
+    if t.len() > 0 && t[0] == c {
+        push_all(&mut out, &t[1..]);
+    } else {
+        push_all(&mut out, t);
+    }
+    out
+}
+
+/// Appends the bytes.
+fn push_all(out: &mut Vec<u8>, b: &[u8])
+    ensures { out.new ≡ out.old ++ b.now }
+{
+    for &c in b {
+        out.push(c);
+    }
+}
+
+/// (Wave 57) `matchMedia(q).matches` at view width w (`specs.media_m`): css keeps a rule under
+/// `@media q`.
+fn media_m(q: &[u8], w: u32) -> bool
+    ensures { result ≡ specs.media_m q.now w }
+{
+    let mut src = copy(b"@media ");
+    push_all(&mut src, q);
+    push_all(&mut src, b" {a{b:c}}");
+    css::parse_w(src.as_slice(), w).rules.len() > 0
+}
+
+/// (Wave 57) A read answered undefined leaves the name to expandos (`specs.free_or`).
+fn free_or(r: Reply) -> Reply
+    ensures { result ≡ specs.free_or r }
+{
+    match r {
+        Reply::RUndef => Reply::RFree,
+        r => r,
+    }
+}
+
+/// (Wave 57) The properties `node_set` writes (`specs.node_sets`).
+fn node_sets(k: &[u8]) -> bool
+    ensures { result ≡ specs.node_sets k.now }
+{
+    eq(k, b"textContent") || eq(k, b"id") || eq(k, b"className") || eq(k, b"value") || eq(k, b"checked")
+        || eq(k, b"title") || eq(k, b"innerHTML") || eq(k, b"innerText") || eq(k, b"data") || eq(k, b"nodeValue")
+        || eq(k, b"cookie") || is_some(&refl_s(k)) || is_some(&refl_b(k))
+}
+
+/// (Wave 57) The reply to a write (`specs.set_reply`): free where the object keeps expandos.
+fn set_reply(o: Value, k: &[u8]) -> Reply
+    ensures { result ≡ specs.set_reply o k.now }
+{
+    match o {
+        Value::VHost(x) => {
+            if (is_on_obj(x) && !is_on(k) && (x - HOST_OBJ == W_REL || !node_sets(k))) || x == HOST_OBJ.saturating_add(H_REL) {
+                Reply::RFree
+            } else {
+                Reply::RUndef
+            }
+        }
+        _ => Reply::RUndef,
+    }
 }

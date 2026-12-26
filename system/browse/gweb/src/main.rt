@@ -77,8 +77,12 @@ enum Message {
     Stop,
     /// Tab (wave 36): take the address line's completion.
     Complete,
-    /// The pointer at `(x, y)`; `true` for a press of the left button.
-    Pointer(usize, usize, bool),
+    /// The pointer at `(x, y)`; `true` for a press of the left button; (wave 57) whether the
+    /// left button is down.
+    Pointer(usize, usize, bool, bool),
+    /// (Wave 57) Scancodes from the keyboard, decoded by the main thread (`G::keymap` for the
+    /// bytes the browser takes, `G::kev` for the page's key events).
+    Scan(Vec<u8>),
     /// A frame from the network card.
     Frame(Vec<u8>),
     /// About `TICK_MS` passed.
@@ -618,10 +622,12 @@ fn net_turn(s: &mut Session, store: &Store, n: &mut Net) -> (bool, bool)
     always io { ⊤ }
 {
     let t = s.script_net();
+    // (Wave 57) What the page asked of the session history (pushState, a fragment, ...).
+    let (ask, moved) = s.script_history(t.ask);
     script_log(s);
-    let mut redraw = t.redraw;
+    let mut redraw = t.redraw || moved;
     let mut quit = false;
-    match t.ask {
+    match ask {
         Some(ScriptAsk::Go(u)) => {
             let mut line = Vec::new();
             push_all(&mut line, b"gweb: script go ");
@@ -634,6 +640,33 @@ fn net_turn(s: &mut Session, store: &Store, n: &mut Net) -> (bool, bool)
             say(b"gweb: script reload\n");
             let u = wire::bytes::copy(s.browser.target());
             redraw = go(s, store, n, u) || redraw;
+        }
+        Some(ScriptAsk::Submit(j)) => {
+            say(b"gweb: script submit\n");
+            prepare(s, n);
+            let (dropped, what) = s.submit_field(j);
+            match &what {
+                Some(Ok(sub)) => {
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"gweb: submit ");
+                    push_all(&mut line, if sub.post { b"POST " } else { b"GET " });
+                    push_all(&mut line, sub.url.as_slice());
+                    if sub.post {
+                        push_all(&mut line, b" body ");
+                        push_all(&mut line, sub.body.as_slice());
+                    }
+                    push_all(&mut line, b"\n");
+                    say(line.as_slice());
+                }
+                Some(Err(_)) => say(b"gweb: form refused\n"),
+                None => {}
+            }
+            close(n, dropped);
+            let dropped = s.images_stop();
+            close(n, dropped);
+            n.pics = false;
+            let _ = start(s, n);
+            redraw = true;
         }
         Some(ScriptAsk::Back) => {
             say(b"gweb: script back\n");
@@ -847,7 +880,6 @@ fn keyboard(kbd: File, sender: Sender<Message>)
     requires any { specs.AnyCall File-ghosts.allows }
 {
     let mut kbd = kbd;
-    let mut keys = Keymap::new();
     let mut buffer = [0u8; CHUNK];
     loop {
         let count = match Logged::read(&mut kbd, &mut buffer) {
@@ -858,42 +890,11 @@ fn keyboard(kbd: File, sender: Sender<Message>)
             let _rest = sender.close();
             return;
         }
-        let mut typed = Vec::new();
-        let mut stop = false;
-        for &code in buffer.split_at(count).0 {
-            if code == ESC {
-                stop = true;
-            }
-            if code == TAB {
-                // Wave 36: the keys before it first, then the completion, in order.
-                if typed.len() > 0 {
-                    let keys_so_far = mem::replace(&mut typed, Vec::new());
-                    if sender.send(Message::Keys(keys_so_far)).is_err() {
-                        let _rest = sender.close();
-                        return;
-                    }
-                }
-                if sender.send(Message::Complete).is_err() {
-                    let _rest = sender.close();
-                    return;
-                }
-            }
-            match keys.feed(code) {
-                Some(b) => typed.push(b),
-                None => {}
-            }
-        }
-        if typed.len() > 0 {
-            if sender.send(Message::Keys(typed)).is_err() {
-                let _rest = sender.close();
-                return;
-            }
-        }
-        if stop {
-            if sender.send(Message::Stop).is_err() {
-                let _rest = sender.close();
-                return;
-            }
+        // (Wave 57) The scancodes go to the main thread as they are: it gives the page's
+        // scripts their key events before the browser takes the bytes.
+        if sender.send(Message::Scan(buffer.split_at(count).0.to_vec())).is_err() {
+            let _rest = sender.close();
+            return;
         }
     }
 }
@@ -917,7 +918,7 @@ fn mouse(device: File, sender: Sender<Message>)
         for &byte in buffer.split_at(count).0 {
             match decoder.feed(byte) {
                 Some((x, y, click)) => {
-                    if sender.send(Message::Pointer(x, y, click)).is_err() {
+                    if sender.send(Message::Pointer(x, y, click, decoder.left())).is_err() {
                         let _rest = sender.close();
                         return;
                     }
@@ -1025,6 +1026,13 @@ struct G {
     keys: usize,
     clicks: usize,
     layouts: usize,
+    /// (Wave 57) The layout (`layouts`) the page's scripts were last given the geometry of.
+    geo_at: usize,
+    /// (Wave 57) The scancodes' bytes (as the keyboard thread decoded them before), the page's
+    /// key events, and whether the left button is down.
+    keymap: Keymap,
+    kev: nav::events::Keys,
+    left: bool,
 }
 
 /// Adds the face bound to `name` in directory `d` (an object of `store`) to `fonts` as key `k`,
@@ -1526,6 +1534,17 @@ fn forward(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> bool
         Some(u) => u,
         None => return false,
     };
+    // (Wave 57) Forward to an entry of the same document: its scripts go on (`popstate`).
+    if s.script_forward() {
+        let mut line = Vec::new();
+        push_all(&mut line, b"gweb: forward in the document ");
+        push_all(&mut line, s.browser.target());
+        push_all(&mut line, b"\n");
+        say(line.as_slice());
+        g.forward = true;
+        script_log(s);
+        return true;
+    }
     let mut line = Vec::new();
     push_all(&mut line, b"gweb: forward ");
     push_all(&mut line, u.as_slice());
@@ -1585,18 +1604,109 @@ fn key(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, c: u8) -> (bool, 
     out
 }
 
-/// A pointer event: the pointer moves; a press on the address bar's buttons goes back or
-/// forward, on the address field opens the address line, in the viewport clicks the page.
-fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: usize, click: bool) -> (bool, bool)
+/// (Wave 57) One scancode: first the page's key event (`Session::script_key`: `keydown` or
+/// `keyup` at the element focused, `keypress` after a key down that gives a character), then,
+/// unless the page canceled the key down, what the key does in the browser (the default action):
+/// Esc stops the load, Tab takes the completion, a key that gives a byte goes to `key` (the bytes
+/// as `term::Keymap` gives them, which keeps its shift state either way).
+fn scan(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, code: u8) -> (bool, bool)
     always io { ⊤ }
 {
+    let blocked = match g.kev.feed(code) {
+        Some(ev) => {
+            let b = s.script_key(&ev);
+            script_log(s);
+            b && ev.down
+        }
+        None => false,
+    };
+    let byte = g.keymap.feed(code);
+    if blocked {
+        return (true, false);
+    }
+    let mut redraw = false;
+    let mut quit = false;
+    if code == ESC {
+        let (r, q) = stop_load(s, store, n);
+        redraw = r;
+        quit = q;
+    }
+    if code == TAB && !quit {
+        let (r, q) = complete(s, store, n, g);
+        redraw = redraw || r;
+        quit = quit || q;
+    }
+    match byte {
+        Some(c) => {
+            if !quit {
+                g.keys = g.keys.wrapping_add(1);
+                let (r, q) = key(s, store, n, g, c);
+                redraw = redraw || r;
+                quit = quit || q;
+            }
+        }
+        None => {}
+    }
+    (redraw, quit)
+}
+
+/// (Wave 57) The node of the page under screen point (x, y) and the point in the viewport
+/// (client coordinates), on a laid-out page whose scripts run.
+fn page_node(s: &Session, g: &G, x: usize, y: usize) -> Option<(Option<usize>, usize, usize)> {
+    if !s.script_live() || y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
+        return None;
+    }
+    match &g.page {
+        Some(p) => {
+            let cy = y - BAR_H;
+            let nd = nav::gpage::node_under(p, x as u32, (cy as u32).saturating_add(g.scroll));
+            Some((nd, x, cy))
+        }
+        None => None,
+    }
+}
+
+/// A pointer event: the pointer moves; a press on the address bar's buttons goes back or
+/// forward, on the address field opens the address line. (Wave 57) Over a laid-out page whose
+/// scripts run, the page gets `mouseover`/`mouseout`/`mousemove` as the pointer moves,
+/// `mousedown` (whose default action, the focus, `Session::script_down` does) when the left
+/// button goes down, and `mouseup` when it goes up; a press and release on the same node is a
+/// click: the page is clicked (`page_click`: a link or control activated, its `click` dispatched
+/// first, or `click` at the node) and a second click soon after is `dblclick`. On any other page
+/// a click in the viewport is the press, as before.
+fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: usize, click: bool, left: bool) -> (bool, bool)
+    always io { ⊤ }
+{
+    let moved = x != g.ptr_x || y != g.ptr_y;
     g.ptr_x = if x < W { x } else { W - 1 };
     g.ptr_y = if y < H { y } else { H - 1 };
+    let released = g.left && !left;
+    g.left = left;
+    let (x, y) = (g.ptr_x, g.ptr_y);
+    let over = page_node(s, g, x, y);
+    match &over {
+        Some((nd, cx, cy)) => {
+            if moved {
+                s.script_move(*nd, *cx, *cy);
+                script_log(s);
+            }
+            if released {
+                if s.script_up(*nd, *cx, *cy) {
+                    let out = page_click(s, store, n, g, x, y);
+                    s.script_clicked(*nd);
+                    script_log(s);
+                    return (true, out.1);
+                }
+                script_log(s);
+                return (true, false);
+            }
+        }
+        None => {}
+    }
     if !click {
         return (true, false);
     }
     g.clicks = g.clicks.wrapping_add(1);
-    let (x, y) = (g.ptr_x, g.ptr_y);
     if y < BAR_H {
         if y >= 4 && y < 28 {
             if x >= 4 && x < 28 {
@@ -1617,8 +1727,63 @@ fn pointer(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, x: usize, y: 
     if y >= BAR_H + VIEW_H {
         return (true, false);
     }
-    let out = page_click(s, store, n, g, x, y);
-    (true, out.1)
+    match over {
+        Some((nd, cx, cy)) => {
+            let _ = s.script_down(nd, cx, cy);
+            script_log(s);
+            (true, false)
+        }
+        None => {
+            let out = page_click(s, store, n, g, x, y);
+            (true, out.1)
+        }
+    }
+}
+
+/// Tab: the address line's completion, or (outside it and the controls) the focus moving as n does.
+fn complete(s: &mut Session, store: &Store, n: &mut Net, g: &mut G) -> (bool, bool)
+    always io { ⊤ }
+{
+    if s.browser.editing() {
+        match completion(s) {
+            Some(c) => {
+                s.browser.set_address(c.as_slice());
+                (true, false)
+            }
+            None => (false, false),
+        }
+    } else if s.browser.typing().is_none() {
+        // Tab moves the focus as n does.
+        key(s, store, n, g, b'n')
+    } else {
+        (false, false)
+    }
+}
+
+/// Esc: the load under way stopped (or, with none, typing into a control ended).
+fn stop_load(s: &mut Session, store: &Store, n: &mut Net) -> (bool, bool)
+    always io { ⊤ }
+{
+    let loading = match &s.load {
+        Some(l) => {
+            let mut line = Vec::new();
+            push_all(&mut line, b"gweb: stopped ");
+            push_all(&mut line, l.url.as_slice());
+            push_all(&mut line, b"\n");
+            say(line.as_slice());
+            true
+        }
+        None => false,
+    };
+    if !loading {
+        if s.browser.typing().is_some() {
+            return input(s, store, n, Input::Key(27));
+        }
+        return (false, false);
+    }
+    let dropped = s.cancel();
+    close(n, dropped);
+    (true, false)
 }
 
 fn handle(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, m: Message) -> (bool, bool)
@@ -1638,45 +1803,22 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, m: Message) ->
             }
             (redraw, quit)
         }
-        Message::Pointer(x, y, click) => pointer(s, store, n, g, x, y, click),
-        Message::Complete => {
-            if s.browser.editing() {
-                match completion(s) {
-                    Some(c) => {
-                        s.browser.set_address(c.as_slice());
-                        (true, false)
-                    }
-                    None => (false, false),
+        Message::Pointer(x, y, click, left) => pointer(s, store, n, g, x, y, click, left),
+        Message::Scan(codes) => {
+            let mut redraw = false;
+            let mut quit = false;
+            for &code in codes.as_slice() {
+                if quit {
+                    break;
                 }
-            } else if s.browser.typing().is_none() {
-                // Tab moves the focus as n does.
-                key(s, store, n, g, b'n')
-            } else {
-                (false, false)
+                let (r, q) = scan(s, store, n, g, code);
+                redraw = redraw || r;
+                quit = quit || q;
             }
+            (redraw, quit)
         }
-        Message::Stop => {
-            let loading = match &s.load {
-                Some(l) => {
-                    let mut line = Vec::new();
-                    push_all(&mut line, b"gweb: stopped ");
-                    push_all(&mut line, l.url.as_slice());
-                    push_all(&mut line, b"\n");
-                    say(line.as_slice());
-                    true
-                }
-                None => false,
-            };
-            if !loading {
-                if s.browser.typing().is_some() {
-                    return input(s, store, n, Input::Key(27));
-                }
-                return (false, false);
-            }
-            let dropped = s.cancel();
-            close(n, dropped);
-            (true, false)
-        }
+        Message::Complete => complete(s, store, n, g),
+        Message::Stop => stop_load(s, store, n),
         Message::Frame(f) => {
             let mut queue = mem::replace(&mut n.queue, Vec::new());
             let _ = turn(&mut n.st, n.net, stack::Input::Frame(f), &mut queue);
@@ -1767,10 +1909,36 @@ fn serve(fb: u32, s: &mut Session, store: &Store, n: &mut Net, g: &mut G, receiv
                 redraw = redraw || r;
                 quit = quit || q;
             }
+            if !quit && g.page.is_some() {
+                // (Wave 57) The view (scroll and size) for the page's scripts: `scroll`/`resize`;
+                // the layout's geometry once per layout.
+                if g.geo_at != g.layouts {
+                    g.geo_at = g.layouts;
+                    match &g.page {
+                        Some(p) => s.script_geometry(&p.page, W, p.page.layout.height as usize),
+                        None => {}
+                    }
+                }
+                s.script_view(0, g.scroll as usize, W, VIEW_H);
+            }
             if !quit {
                 let (r, q) = net_turn(s, store, n);
                 redraw = redraw || r;
                 quit = quit || q;
+            }
+            if !quit && g.page.is_some() {
+                // (Wave 57) A scroll the page asked for (`scrollTo`, a fragment).
+                match s.script_take_scroll() {
+                    Some(y) => {
+                        let most = max_scroll(g);
+                        let y = if y > most as usize { most } else { y as u32 };
+                        if y != g.scroll {
+                            g.scroll = y;
+                            redraw = true;
+                        }
+                    }
+                    None => {}
+                }
             }
             next = receiver.try_recv();
         }
@@ -1991,7 +2159,8 @@ fn run() -> u8
     say(b"gweb: 10.0.2.15 up\n");
     let mut g = G {
         fonts: load_fonts(&store), page: None, scroll: 0, ptr_x: 512, ptr_y: 384, fwd: Vec::new(), scrolls: Vec::new(),
-        at_url: wire::bytes::copy(b"about:home"), at_depth: 0, saved: Vec::new(), forward: false, keys: 0, clicks: 0, layouts: 0,
+        at_url: wire::bytes::copy(b"about:home"), at_depth: 0, saved: Vec::new(), forward: false, keys: 0, clicks: 0, layouts: 0, geo_at: 0,
+        keymap: Keymap::new(), kev: nav::events::Keys::new(), left: false,
     };
     let status = serve(fb, &mut session, &store, &mut n, &mut g, &receiver);
     let _rest = receiver.close();

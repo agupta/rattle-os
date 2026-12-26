@@ -401,9 +401,98 @@ fn key_get<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
         let mut args = Vec::new();
         args.push(o);
         args.push(k);
-        return host_call(st, HOST_GET, args);
+        let reply = st.host.call(HOST_GET, args.as_slice(), st.strs.as_slice());
+        if is_free(&reply) {
+            // (Wave 57) A name the host does not have: the object's expando.
+            return free_get(st, o, k, d);
+        }
+        return reply_done(st, reply);
     }
     get_key(st, o, k, d)
+}
+
+/// (Wave 57) Whether a reply says the name is free (`specs.is_free`).
+fn is_free(r: &Reply) -> bool
+    ensures { result ≡ specs.is_free r.now }
+{
+    match r {
+        Reply::RFree => true,
+        _ => false,
+    }
+}
+
+/// (Wave 57) The cell of host object k's expandos (`specs.hx_find`).
+fn hx_find<H: Host>(st: &St<H>, k: usize) -> Option<usize>
+    ensures { result ≡ specs.hx_find st.now.hexp k }
+{
+    for &e in st.hexp.as_slice() {
+        if e.0 == k {
+            return Some(e.1);
+        }
+    }
+    None
+}
+
+/// (Wave 57) The number of a host object (`specs.hobj_key`).
+fn hobj_key(o: Value) -> usize
+    ensures { result ≡ specs.hobj_key o }
+{
+    match o {
+        Value::VHost(k) => k,
+        _ => 0,
+    }
+}
+
+/// (Wave 57) Free property k of host object o (`specs.free_get`): its expando, else the host
+/// prototype's property, else undefined.
+fn free_get<H: Host>(st: &mut St<H>, o: Value, k: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.free_get d st.old o k }
+{
+    match hx_find(st, hobj_key(o)) {
+        Some(c) => get_key(st, Value::VRef(c), k, d),
+        None => match st.hproto {
+            Value::VRef(p) => get_key(st, Value::VRef(p), k, d),
+            _ => Done::DNormal(Value::VUndef),
+        },
+    }
+}
+
+/// (Wave 57) A new expando object (`specs.hx_cell`).
+fn hx_cell<H: Host>(st: &St<H>, pv: Value) -> Cell
+    ensures { result ≡ specs.hx_cell st.now pv }
+{
+    match pv {
+        Value::VRef(p) => {
+            if kind(st, p) == K_OBJ {
+                Cell::CInst(pv, Vec::new())
+            } else {
+                Cell::CObj(Vec::new())
+            }
+        }
+        _ => Cell::CObj(Vec::new()),
+    }
+}
+
+/// (Wave 57) Writes free property k of host object o (`specs.free_put`): on its expando object,
+/// made first if it has none.
+fn free_put<H: Host>(st: &mut St<H>, o: Value, k: Value, v: Value, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.free_put d st.old o k v }
+{
+    match hx_find(st, hobj_key(o)) {
+        Some(c) => put_key(st, Value::VRef(c), k, v, d),
+        None => {
+            let cell = hx_cell(st, st.hproto);
+            match alloc(st, cell) {
+                Some(c) => {
+                    st.hexp.push((hobj_key(o), c));
+                    put_key(st, Value::VRef(c), k, v, d)
+                }
+                None => Done::DHalt(H_HEAP),
+            }
+        }
+    }
 }
 
 /// Writes property `k` of `o`: through the host for a host object (`specs.key_put`).
@@ -416,7 +505,9 @@ fn key_put<H: Host>(st: &mut St<H>, o: Value, k: Value, v: Value, d: usize) -> D
         args.push(o);
         args.push(k);
         args.push(v);
-        return match host_call(st, HOST_SET, args) {
+        let reply = st.host.call(HOST_SET, args.as_slice(), st.strs.as_slice());
+        let r = if is_free(&reply) { free_put(st, o, k, v, d) } else { reply_done(st, reply) };
+        return match r {
             Done::DNormal(_) => Done::DNormal(v),
             other => other,
         };
@@ -576,6 +667,14 @@ fn binary<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, a: usize,
         other => return other,
     };
     if op == OP_IN {
+        if crate::prim::user_prim(st, va) {
+            // (Wave 57) ToPropertyKey through the key's script methods (UNSPECIFIED).
+            let k = match crate::prim::prim_below(st, p, va, A_STRING_T, d) {
+                Done::DNormal(x) => x,
+                other => return other,
+            };
+            return has_key(st, k, vb, d);
+        }
         return has_key(st, va, vb, d);
     }
     if op == OP_INSTANCEOF {
@@ -637,6 +736,18 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
                 other => other,
             };
         }
+        if host_conv(st, pl, v) {
+            // (Wave 57) A host object's property set to a value with script methods: the host
+            // is given its ToString (UNSPECIFIED: `specs.host_conv`).
+            let pv = match crate::prim::prim_below(st, p, v, A_STRING_T, d) {
+                Done::DNormal(x) => x,
+                other => return other,
+            };
+            return match put_at(st, pl, pv, d) {
+                Done::DNormal(_) => Done::DNormal(v),
+                other => other,
+            };
+        }
         return put_at(st, pl, v, d);
     }
     let old = match get_at(st, pl, d) {
@@ -673,6 +784,46 @@ fn assign<H: Host>(st: &mut St<H>, p: &Program, env: usize, op: usize, t: usize,
         other => return other,
     };
     put_at(st, pl, r, d)
+}
+
+/// A host object's method k called with args (`HOST_METHOD`); (wave 57) for a free name, its
+/// expando called with `this` the object (`specs.host_meth`).
+fn host_method<H: Host>(st: &mut St<H>, p: &Program, this: Value, k: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.host_meth (specs.ev H-Host.answer p.now d) st.old this k args (H-Host.answer st.old.host types.HOST_METHOD (this ∷ types.Value.VStr k ∷ args) st.old.strs)) }
+{
+    let mut all = Vec::new();
+    all.push(this);
+    all.push(Value::VStr(k));
+    all.extend_from_slice(args.as_slice());
+    let reply = st.host.call(HOST_METHOD, all.as_slice(), st.strs.as_slice());
+    if is_free(&reply) {
+        return free_call(st, p, this, k, args, d);
+    }
+    reply_done(st, reply)
+}
+
+/// (Wave 57) Free method k of host object this: its expando, called with `this`.
+fn free_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, k: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.free_call (specs.ev H-Host.answer p.now d) st.old this k args) }
+{
+    let f = match free_get(st, this, Value::VStr(k), d) {
+        Done::DNormal(v) => v,
+        other => return other,
+    };
+    invoke_this(st, p, f, this, args, d)
+}
+
+/// (Wave 57) Whether writing v to pl gives a host object a value with script methods
+/// (`specs.host_conv`).
+fn host_conv<H: Host>(st: &St<H>, pl: Place, v: Value) -> bool
+    ensures { result ≡ specs.host_conv st.now pl v }
+{
+    match pl {
+        Place::PKey(o, _) => is_hobj(o) && crate::prim::user_prim(st, v),
+        _ => false,
+    }
 }
 
 /// Whether v is an accessor (what a property defined with `get`/`set` holds).
@@ -777,11 +928,16 @@ fn call<H: Host>(st: &mut St<H>, p: &Program, env: usize, c: usize, s: usize, n:
                 Err(e) => return e,
             };
             if is_hobj(this) {
-                let mut all = Vec::new();
-                all.push(this);
-                all.push(Value::VStr(k));
-                all.extend_from_slice(args.as_slice());
-                return host_call(st, HOST_METHOD, all);
+                if crate::prim::any_prim(st, args.as_slice()) {
+                    // (Wave 57) Arguments with script methods reach the host as their ToString
+                    // (UNSPECIFIED).
+                    let a2 = match crate::prim::prim_args(st, p, args, 0, d) {
+                        Ok(a) => a,
+                        Err(e) => return e,
+                    };
+                    return host_method(st, p, this, k, a2, d);
+                }
+                return host_method(st, p, this, k, args, d);
             }
             let f = match get_key(st, this, Value::VStr(k), d) {
                 Done::DNormal(v) => v,
@@ -881,7 +1037,18 @@ pub fn invoke_this<H: Host>(st: &mut St<H>, p: &Program, f: Value, this: Value, 
             }
             native(st, p, k, args, d)
         }
-        Value::VHost(k) => host_call(st, k, args),
+        Value::VHost(k) => {
+            if crate::prim::any_prim(st, args.as_slice()) {
+                // (Wave 57) Arguments with script methods reach the host as their ToString
+                // (UNSPECIFIED).
+                let a2 = match crate::prim::prim_args(st, p, args, 0, d) {
+                    Ok(a) => a,
+                    Err(e) => return e,
+                };
+                return host_call(st, k, a2);
+            }
+            host_call(st, k, args)
+        }
         _ => type_error(st, A_M_NOT_FUNCTION),
     }
 }
@@ -974,7 +1141,7 @@ fn fun_method<H: Host>(st: &mut St<H>, p: &Program, a: usize, this: Value, args:
 }
 
 /// Method value `VNative(k)` called with `this`.
-fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+pub fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, args: Vec<Value>, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.native_method (specs.ev H-Host.answer p.now d) st.old k this args) }
 {
@@ -1001,6 +1168,10 @@ fn native_method<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, ar
     }
     match this {
         Value::VStr(s) => {
+            if crate::prim::any_prim(st, args.as_slice()) {
+                // (Wave 57) Arguments with script methods are converted first (UNSPECIFIED).
+                return crate::prim::string_hooked(st, p, k, this, args, d);
+            }
             let a = k.saturating_sub(M_STR);
             if a == A_REPLACE || a == A_REPLACEALL {
                 return crate::rx::string_replace(st, p, s, args.as_slice(), a == A_REPLACEALL, d);
@@ -1076,6 +1247,10 @@ fn array_call<H: Host>(st: &mut St<H>, p: &Program, this: Value, a: usize, args:
     };
     if kind(st, c) != K_ARR {
         return type_error(st, A_M_NOT_FUNCTION);
+    }
+    if (a == A_JOIN || a == A_TOSTRING) && (crate::prim::user_prim(st, this) || crate::prim::user_prim(st, arg(args.as_slice(), 0))) {
+        // (Wave 57) Elements or a separator with script methods (UNSPECIFIED: `join_hook`).
+        return crate::prim::hooked_join(st, p, c, args, d);
     }
     if a == A_MAP || a == A_FILTER || a == A_FOREACH {
         let f = arg(args.as_slice(), 0);
@@ -1266,6 +1441,14 @@ pub fn host_call<H: Host>(st: &mut St<H>, k: usize, args: Vec<Value>) -> Done
     ensures sem { (st.new, result) ≡ specs.host_call H-Host.answer st.old k args }
 {
     let reply = st.host.call(k, args.as_slice(), st.strs.as_slice());
+    reply_done(st, reply)
+}
+
+/// What a host's reply gives (`specs.reply_done`).
+fn reply_done<H: Host>(st: &mut St<H>, reply: Reply) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.reply_done st.old reply }
+{
     match reply {
         Reply::RUndef => Done::DNormal(Value::VUndef),
         Reply::RBool(b) => Done::DNormal(Value::VBool(b)),
@@ -1281,6 +1464,7 @@ pub fn host_call<H: Host>(st: &mut St<H>, k: usize, args: Vec<Value>) -> Done
             Some(c) => Done::DNormal(Value::VRef(c)),
             None => Done::DHalt(H_HEAP),
         },
+        Reply::RFree => Done::DNormal(Value::VUndef),
     }
 }
 

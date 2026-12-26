@@ -1,0 +1,561 @@
+//! (Wave 57) Input events for the page's scripts (README: "Input events"): key events from the
+//! keyboard's scancodes (`Keys`), pointer events from the graphical browsers, focus, the view
+//! (scroll and size), and what scripts ask of forms. The shells (gweb, the desktop's graphical
+//! window) call these; the events are dispatched by `dom` (`dom::fire_event`), and each event's
+//! default action is the shell's, done only when the event was not canceled (stated per method).
+
+use crate::{ScriptAsk, Session};
+use script::Value;
+use std::mem;
+use wire::bytes::copy;
+
+/// A key going down or up: `key` and `code` as `KeyboardEvent` has them, the modifiers (bit 0
+/// Control, 1 Shift, 2 Alt, 3 Meta) and whether it is held down again (auto-repeat).
+#[derive(Drop)]
+pub struct KeyEv {
+    pub down: bool,
+    pub key: Vec<u8>,
+    pub code: Vec<u8>,
+    pub mods: usize,
+    pub repeat: bool,
+}
+
+/// The keyboard's state for key events: the modifiers held, caps lock, an `0xE0` prefix seen,
+/// and the keys held (their scancodes, extended ones plus 128... as `held_code` gives).
+#[derive(Drop)]
+pub struct Keys {
+    shift_l: bool,
+    shift_r: bool,
+    ctrl: bool,
+    alt: bool,
+    caps: bool,
+    ext: bool,
+    held: Vec<usize>,
+}
+
+/// Letters and other printable keys by make code (PS/2 set 1), unshifted and shifted (0: none).
+const PLAIN: &[u8] = b"\x00\x001234567890-=\x00\x00qwertyuiop[]\x00\x00asdfghjkl;'`\x00\\zxcvbnm,./\x00\x00\x00 ";
+const SHIFTED: &[u8] = b"\x00\x00!@#$%^&*()_+\x00\x00QWERTYUIOP{}\x00\x00ASDFGHJKL:\"~\x00|ZXCVBNM<>?\x00\x00\x00 ";
+
+impl Keys {
+    pub fn new() -> Keys {
+        Keys { shift_l: false, shift_r: false, ctrl: false, alt: false, caps: false, ext: false, held: Vec::new() }
+    }
+
+    fn mods(&self) -> usize {
+        let mut m = 0;
+        if self.ctrl {
+            m += 1;
+        }
+        if self.shift_l || self.shift_r {
+            m += 2;
+        }
+        if self.alt {
+            m += 4;
+        }
+        m
+    }
+
+    /// Takes one scancode byte; a key event when a key went down or up.
+    pub fn feed(&mut self, code: u8) -> Option<KeyEv> {
+        if code == 0xE0 {
+            self.ext = true;
+            return None;
+        }
+        let ext = self.ext;
+        self.ext = false;
+        let down = code < 128;
+        let make = (code % 128) as usize;
+        let id = if ext { make + 128 } else { make };
+        if make == 0x2A && !ext {
+            self.shift_l = down;
+        } else if make == 0x36 && !ext {
+            self.shift_r = down;
+        } else if make == 0x1D {
+            self.ctrl = down;
+        } else if make == 0x38 {
+            self.alt = down;
+        } else if make == 0x3A && !ext && down && !self.is_held(id) {
+            self.caps = !self.caps;
+        }
+        let (key, kcode) = self.names(make, ext);
+        if kcode.len() == 0 {
+            return None;
+        }
+        let repeat = down && self.is_held(id);
+        if down {
+            if !repeat && self.held.len() < 16 {
+                self.held.push(id);
+            }
+        } else {
+            let old = mem::replace(&mut self.held, Vec::new());
+            for h in old {
+                if h != id {
+                    self.held.push(h);
+                }
+            }
+        }
+        Some(KeyEv { down, key, code: kcode, mods: self.mods(), repeat })
+    }
+
+    fn is_held(&self, id: usize) -> bool {
+        for &h in self.held.as_slice() {
+            if h == id {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The `key` and `code` of make code `make` (extended if `ext`); `code` empty for a key not
+    /// known.
+    fn names(&self, make: usize, ext: bool) -> (Vec<u8>, Vec<u8>) {
+        if ext {
+            let (k, c): (&[u8], &[u8]) = if make == 0x48 {
+                (b"ArrowUp", b"ArrowUp")
+            } else if make == 0x50 {
+                (b"ArrowDown", b"ArrowDown")
+            } else if make == 0x4B {
+                (b"ArrowLeft", b"ArrowLeft")
+            } else if make == 0x4D {
+                (b"ArrowRight", b"ArrowRight")
+            } else if make == 0x1C {
+                (b"Enter", b"NumpadEnter")
+            } else if make == 0x1D {
+                (b"Control", b"ControlRight")
+            } else if make == 0x38 {
+                (b"Alt", b"AltRight")
+            } else if make == 0x47 {
+                (b"Home", b"Home")
+            } else if make == 0x4F {
+                (b"End", b"End")
+            } else if make == 0x49 {
+                (b"PageUp", b"PageUp")
+            } else if make == 0x51 {
+                (b"PageDown", b"PageDown")
+            } else if make == 0x53 {
+                (b"Delete", b"Delete")
+            } else if make == 0x35 {
+                (b"/", b"NumpadDivide")
+            } else {
+                (b"", b"")
+            };
+            return (copy(k), copy(c));
+        }
+        let (k, c): (&[u8], &[u8]) = if make == 0x01 {
+            (b"Escape", b"Escape")
+        } else if make == 0x0E {
+            (b"Backspace", b"Backspace")
+        } else if make == 0x0F {
+            (b"Tab", b"Tab")
+        } else if make == 0x1C {
+            (b"Enter", b"Enter")
+        } else if make == 0x1D {
+            (b"Control", b"ControlLeft")
+        } else if make == 0x2A {
+            (b"Shift", b"ShiftLeft")
+        } else if make == 0x36 {
+            (b"Shift", b"ShiftRight")
+        } else if make == 0x38 {
+            (b"Alt", b"AltLeft")
+        } else if make == 0x3A {
+            (b"CapsLock", b"CapsLock")
+        } else if make == 0x39 {
+            (b" ", b"Space")
+        } else {
+            (b"", b"")
+        };
+        if c.len() > 0 {
+            return (copy(k), copy(c));
+        }
+        if make >= PLAIN.len() || PLAIN[make] == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let p = PLAIN[make];
+        let letter = p >= b'a' && p <= b'z';
+        let shift = self.shift_l || self.shift_r;
+        let up = if letter && self.caps { !shift } else { shift };
+        let ch = if up && make < SHIFTED.len() { SHIFTED[make] } else { p };
+        let mut key = Vec::new();
+        key.push(ch);
+        let code = code_name(p);
+        (key, code)
+    }
+}
+
+/// `KeyboardEvent.code` of the key whose unshifted character is p.
+fn code_name(p: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    if p >= b'a' && p <= b'z' {
+        out.extend_from_slice(b"Key");
+        out.push(p - 32);
+        return out;
+    }
+    if p >= b'0' && p <= b'9' {
+        out.extend_from_slice(b"Digit");
+        out.push(p);
+        return out;
+    }
+    let n: &[u8] = if p == b'-' {
+        b"Minus"
+    } else if p == b'=' {
+        b"Equal"
+    } else if p == b'[' {
+        b"BracketLeft"
+    } else if p == b']' {
+        b"BracketRight"
+    } else if p == b';' {
+        b"Semicolon"
+    } else if p == b'\'' {
+        b"Quote"
+    } else if p == b'`' {
+        b"Backquote"
+    } else if p == b'\\' {
+        b"Backslash"
+    } else if p == b',' {
+        b"Comma"
+    } else if p == b'.' {
+        b"Period"
+    } else {
+        b"Slash"
+    };
+    copy(n)
+}
+
+/// The key event of a byte typed (for a shell that has bytes, not scancodes: the desktop): `key`
+/// the character (Enter for 10, Backspace for 8), `code` that of the key that gives it, Shift
+/// for a shifted one.
+pub fn key_of_byte(b: u8, down: bool) -> KeyEv {
+    if b == 10 || b == 13 {
+        return KeyEv { down, key: copy(b"Enter"), code: copy(b"Enter"), mods: 0, repeat: false };
+    }
+    if b == 8 {
+        return KeyEv { down, key: copy(b"Backspace"), code: copy(b"Backspace"), mods: 0, repeat: false };
+    }
+    if b == b' ' {
+        return KeyEv { down, key: copy(b" "), code: copy(b"Space"), mods: 0, repeat: false };
+    }
+    let mut plain = b;
+    let mut mods = 0;
+    let mut i: usize = 0;
+    for &c in SHIFTED {
+        if c == b && b != 0 && i < PLAIN.len() && PLAIN[i] != b && mods == 0 {
+            plain = PLAIN[i];
+            mods = 2;
+        }
+        i = i.saturating_add(1);
+    }
+    let mut key = Vec::new();
+    key.push(b);
+    KeyEv { down, key, code: code_name(plain), mods, repeat: false }
+}
+
+/// What a page's scripts know of the pointer: the node under it, the node the left button went
+/// down on, the pointer (client coordinates), and the last click (node, page clock) for
+/// `dblclick`.
+#[derive(Drop)]
+pub struct PointerState {
+    pub hover: Option<usize>,
+    pub press: Option<usize>,
+    pub x: usize,
+    pub y: usize,
+    pub last_click: Option<(usize, usize)>,
+}
+
+pub fn pointer_start() -> PointerState {
+    PointerState { hover: None, press: None, x: 0, y: 0, last_click: None }
+}
+
+/// The node an event at n goes to: n, else the body (pointer events over no node).
+fn at_or_body(sc: &crate::Scripted, n: Option<usize>) -> usize {
+    match n {
+        Some(n) => n,
+        None => sc.engine.st.host.dom.body(),
+    }
+}
+
+/// Whether two optional nodes are the same.
+fn same_opt(a: Option<usize>, b: Option<usize>) -> bool {
+    match a {
+        Some(x) => match b {
+            Some(y) => x == y,
+            None => false,
+        },
+        None => match b {
+            Some(_) => false,
+            None => true,
+        },
+    }
+}
+
+/// A mouse event of type typ at node n (client x, y; button; buttons; detail; related node).
+pub(crate) fn mouse_ev(sc: &mut crate::Scripted, n: usize, typ: &[u8], button: usize, buttons: usize, detail: usize, related: Option<usize>, bubbles: bool) -> bool {
+    let mut more = Vec::new();
+    more.push(dom::num_value(sc.pointer.x));
+    more.push(dom::num_value(sc.pointer.y));
+    more.push(dom::num_value(button));
+    more.push(dom::num_value(buttons));
+    more.push(dom::num_value(0));
+    more.push(dom::num_value(detail));
+    more.push(match related {
+        Some(r) => dom::hnode(r),
+        None => Value::VNull,
+    });
+    let cancelable = bubbles;
+    let (p, _) = dom::fire_event(&mut sc.engine, script::HOST_OBJ.saturating_add(n), 1, typ, bubbles, cancelable, more, &mut sc.errors);
+    p
+}
+
+impl Session {
+    /// The page's scripts, taken out to run an event (with `EVENT_STEPS` more steps), if live.
+    fn take_live(&mut self) -> Option<crate::Scripted> {
+        if !self.script_live() {
+            return None;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return None,
+        };
+        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+        sc.alert = None;
+        Some(sc)
+    }
+
+    /// A key went down or up (`ev`), for the page shown while it runs scripts and the address line
+    /// is not being edited: the focus first follows the control the browser types into, then
+    /// `keydown` (or `keyup`) is dispatched at the element focused (`dom::focus_target`), and for a
+    /// key down that gives a character or Enter, unless canceled, `keypress`. The default action
+    /// of a key down (the browser's handling of the key: scrolling, typing, Enter) is to be done
+    /// only if this returns false: true when `keydown` or `keypress` was canceled. `keyup` has
+    /// none.
+    pub fn script_key(&mut self, ev: &KeyEv) -> bool {
+        if self.browser.editing() || !self.script_live() {
+            return false;
+        }
+        match self.browser.typing() {
+            Some(j) => {
+                let n = self.control_node_of(j);
+                if n.is_some() {
+                    self.script_focus(n);
+                }
+            }
+            None => {}
+        }
+        self.sync_fields();
+        let mut sc = match self.take_live() {
+            Some(sc) => sc,
+            None => return false,
+        };
+        let typ: &[u8] = if ev.down { b"keydown" } else { b"keyup" };
+        let mut prevented = key_ev(&mut sc, typ, ev);
+        let printable = ev.key.len() == 1 || ev.key.as_slice() == b"Enter";
+        if ev.down && !prevented && printable {
+            prevented = key_ev(&mut sc, b"keypress", ev);
+        }
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+        prevented
+    }
+
+    /// The pointer moved to client (x, y) over node n (none: over no node of the page): if the
+    /// node under it changed, `mouseout` at the old one and `mouseover` at the new (each with the
+    /// other as `relatedTarget`), then `mousemove` at it. No default action.
+    pub fn script_move(&mut self, n: Option<usize>, x: usize, y: usize) {
+        let mut sc = match self.take_live() {
+            Some(sc) => sc,
+            None => return,
+        };
+        sc.pointer.x = x;
+        sc.pointer.y = y;
+        let old = sc.pointer.hover;
+        if !same_opt(old, n) {
+            match old {
+                Some(o) => {
+                    let _ = mouse_ev(&mut sc, o, b"mouseout", 0, 0, 0, n, true);
+                }
+                None => {}
+            }
+            sc.pointer.hover = n;
+            match n {
+                Some(m) => {
+                    let _ = mouse_ev(&mut sc, m, b"mouseover", 0, 0, 0, old, true);
+                }
+                None => {}
+            }
+        }
+        let t = at_or_body(&sc, n);
+        let b = if sc.pointer.press.is_some() { 1 } else { 0 };
+        let _ = mouse_ev(&mut sc, t, b"mousemove", 0, b, 0, None, true);
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+    }
+
+    /// The left button went down at client (x, y) over node n: `mousedown`; its default action,
+    /// unless canceled, is the focus moving to the focusable element at or above n (else the body),
+    /// done here. True if `mousedown` was canceled.
+    pub fn script_down(&mut self, n: Option<usize>, x: usize, y: usize) -> bool {
+        let mut sc = match self.take_live() {
+            Some(sc) => sc,
+            None => return false,
+        };
+        sc.pointer.x = x;
+        sc.pointer.y = y;
+        let t = at_or_body(&sc, n);
+        sc.pointer.press = Some(t);
+        let p = mouse_ev(&mut sc, t, b"mousedown", 0, 1, 1, None, true);
+        if !p {
+            let _ = dom::focus_node(&mut sc.engine, Some(t), true, &mut sc.errors);
+        }
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+        p
+    }
+
+    /// The left button went up at client (x, y) over node n: `mouseup` (no default action).
+    /// Returns whether a click follows: the button went down on the same node (the shell then
+    /// clicks, `script_click` or its activation of a link or control, and `script_clicked`).
+    pub fn script_up(&mut self, n: Option<usize>, x: usize, y: usize) -> bool {
+        let mut sc = match self.take_live() {
+            Some(sc) => sc,
+            None => return false,
+        };
+        sc.pointer.x = x;
+        sc.pointer.y = y;
+        let t = at_or_body(&sc, n);
+        let _ = mouse_ev(&mut sc, t, b"mouseup", 0, 0, 1, None, true);
+        let same = same_opt(sc.pointer.press, Some(t));
+        sc.pointer.press = None;
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+        same
+    }
+
+    /// After a click at node n: a second click on the same node within 500 ms of the page's clock
+    /// dispatches `dblclick` (no default action).
+    pub fn script_clicked(&mut self, n: Option<usize>) {
+        let mut sc = match self.take_live() {
+            Some(sc) => sc,
+            None => return,
+        };
+        let t = at_or_body(&sc, n);
+        let now = sc.clock;
+        let dbl = match sc.pointer.last_click {
+            Some((m, c)) => m == t && now >= c && now - c <= 500,
+            None => false,
+        };
+        if dbl {
+            sc.pointer.last_click = None;
+            let _ = mouse_ev(&mut sc, t, b"dblclick", 0, 0, 2, None, true);
+            let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        } else {
+            sc.pointer.last_click = Some((t, now));
+        }
+        self.script = Some(sc);
+    }
+
+    /// The browser moved the focus to node n (none: the body): `blur`/`focusout` at the element
+    /// that had it, `focus`/`focusin` at n (nothing if n has it). No default action.
+    pub fn script_focus(&mut self, n: Option<usize>) {
+        let mut sc = match self.take_live() {
+            Some(sc) => sc,
+            None => return,
+        };
+        let _ = dom::focus_node(&mut sc.engine, n, false, &mut sc.errors);
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+    }
+
+    /// The view the page is shown in: scrolled to (sx, sy), w × h pixels; a change fires `scroll`
+    /// (at the document, bubbling) or `resize` (at window) after the first (`dom::set_view`). No
+    /// default action.
+    pub fn script_view(&mut self, sx: usize, sy: usize, w: usize, h: usize) {
+        if !self.script_live() {
+            return;
+        }
+        let mut sc = match mem::replace(&mut self.script, None) {
+            Some(sc) => sc,
+            None => return,
+        };
+        if sc.view.0 == sx && sc.view.1 == sy && sc.view.2 == w && sc.view.3 == h {
+            self.script = Some(sc);
+            return;
+        }
+        sc.view = (sx, sy, w, h);
+        sc.engine.add_steps(crate::scripts::EVENT_STEPS);
+        let _ = dom::set_view(&mut sc.engine, sx, sy, w, h, &mut sc.errors);
+        let _ = dom::drain(&mut sc.engine, &mut sc.errors);
+        self.script = Some(sc);
+    }
+
+    /// The node of the page's control j, if the page runs scripts.
+    fn control_node_of(&self, j: usize) -> Option<usize> {
+        let (key, _) = self.browser.field(j);
+        let k = match dom::key_number(key.as_slice()) {
+            Some(k) => k,
+            None => return None,
+        };
+        match &self.script {
+            Some(sc) => sc.engine.st.host.dom.control_node(k),
+            None => None,
+        }
+    }
+
+    /// The form a script submitted (`form.submit()`, `requestSubmit()`, or a submit button's
+    /// `click()` whose submit event no listener canceled; `dom::take_submit`), as a submission of
+    /// the browser's first control in it: `ScriptAsk::Submit(j)` (the shell then submits the
+    /// form of control j as Enter on it does, without another submit event). None if the form has
+    /// no control.
+    pub(crate) fn script_form_ask(&mut self) -> Option<ScriptAsk>
+        ensures kept { self.new ≡ record self.old { script = self.new.script } }
+    {
+        let f = match &mut self.script {
+            Some(sc) => dom::take_submit(&mut sc.engine),
+            None => None,
+        };
+        let f = match f {
+            Some(f) => f,
+            None => return None,
+        };
+        let count = doc::fields(&doc::parse(self.browser.bytes())).len();
+        let mut j = 0;
+        while j < count {
+            let n = self.control_node_of(j);
+            match n {
+                Some(n) => {
+                    let up = match &self.script {
+                        Some(sc) => sc.engine.st.host.dom.ancestor(n, b"form"),
+                        None => None,
+                    };
+                    if n == f || same_opt(up, Some(f)) {
+                        return Some(ScriptAsk::Submit(j));
+                    }
+                }
+                None => {}
+            }
+            j += 1;
+        }
+        None
+    }
+}
+
+/// A key event of type typ at the element focused.
+fn key_ev(sc: &mut crate::Scripted, typ: &[u8], ev: &KeyEv) -> bool {
+    let (t, x) = dom::focus_target(&mut sc.engine, &mut sc.errors);
+    if x {
+        return false;
+    }
+    let mut more = Vec::new();
+    match sc.engine.string(copy(ev.key.as_slice())) {
+        Some(v) => more.push(v),
+        None => return false,
+    }
+    match sc.engine.string(copy(ev.code.as_slice())) {
+        Some(v) => more.push(v),
+        None => return false,
+    }
+    more.push(Value::VBool(ev.repeat));
+    more.push(dom::num_value(0));
+    more.push(dom::num_value(ev.mods));
+    let (p, _) = dom::fire_event(&mut sc.engine, t, 2, typ, true, true, more, &mut sc.errors);
+    p
+}

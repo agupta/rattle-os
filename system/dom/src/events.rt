@@ -1,0 +1,164 @@
+//! (Wave 57) Events: the order in which a dispatch offers an event to the listeners
+//! (`specs/Events.antt`, `dispatch_order`; README: "Events (wave 57)").
+
+use crate::*;
+use crate::attrs::eq;
+use crate::host::same_v;
+use script::{Value, HOST_OBJ};
+
+/// A place in a dispatch: the object, the listener's number, the phase (1 capturing, 2 at the
+/// target, 3 bubbling).
+pub type Hit = (usize, usize, usize);
+
+/// Whether flags f say `capture` (`specs.cap_of`).
+pub fn cap_of(f: usize) -> bool
+    ensures { result ≡ specs.cap_of f }
+{
+    (f / 2) % 2 == 1
+}
+
+/// Whether flags f have bit k set, k a power of two (`specs.bit_of`).
+pub fn bit_of(f: usize, k: usize) -> bool
+    ensures { result ≡ specs.bit_of f k }
+{
+    if k == 0 {
+        return false;
+    }
+    (f / k) % 2 == 1
+}
+
+/// Whether a and b are equal (`specs.same_b`).
+pub fn same_b(a: bool, b: bool) -> bool
+    ensures { result ≡ specs.same_b a b }
+{
+    if a { b } else { !b }
+}
+
+/// Listener l is live, on x, for t, with capture c (`specs.l_on`).
+fn l_on(l: &Listener, x: usize, t: &[u8], c: bool) -> bool
+    ensures { result ≡ specs.l_on l.now x t.now c }
+{
+    l.live && l.target == x && eq(l.typ.as_slice(), t) && same_b(cap_of(l.flags), c)
+}
+
+/// The listeners of ls on x for t with capture c added to out, in order, with phase ph
+/// (`specs.on_go`).
+fn on_obj(ls: &[Listener], x: usize, t: &[u8], c: bool, ph: usize, out: &mut Vec<Hit>)
+    ensures { out.new ≡ specs.on_go ls.now 0 x t.now c ph out.old }
+{
+    let mut i: usize = 0;
+    for l in ls {
+        if l_on(l, x, t, c) {
+            out.push((x, i, ph));
+        }
+        i = i.saturating_add(1);
+    }
+}
+
+/// The capturing phase over ancestors ups (nearest first): the farthest's listeners first
+/// (`specs.cap_ix`).
+fn cap_phase(ls: &[Listener], ups: &[usize], t: &[u8]) -> Vec<Hit>
+    ensures { result ≡ specs.cap_ix ls.now ups.now (length ups.now) t.now [] }
+{
+    let mut out = Vec::new();
+    let mut k = ups.len();
+    while k > 0 {
+        k -= 1;
+        on_obj(ls, ups[k], t, true, 1, &mut out);
+    }
+    out
+}
+
+/// The bubbling phase over xs (nearest first), after out (`specs.bub_go`).
+fn bub_phase(ls: &[Listener], xs: &[usize], t: &[u8], out: &mut Vec<Hit>)
+    ensures { out.new ≡ specs.bub_go ls.now xs.now t.now out.old }
+{
+    for &x in xs {
+        on_obj(ls, x, t, false, 3, out);
+    }
+}
+
+/// The order of a dispatch of type t (bubbling when b) at x with ancestors ups
+/// (`specs.dispatch_order`).
+pub fn dispatch_order(ls: &[Listener], x: usize, ups: &[usize], t: &[u8], b: bool) -> Vec<Hit>
+    ensures { result ≡ specs.dispatch_order ls.now x ups.now t.now b }
+{
+    let mut out = cap_phase(ls, ups, t);
+    on_obj(ls, x, t, true, 2, &mut out);
+    on_obj(ls, x, t, false, 2, &mut out);
+    if b {
+        bub_phase(ls, ups, t, &mut out);
+    }
+    out
+}
+
+impl DomHost {
+    /// The objects above host object x on an event's path (`specs.ev_ups`): a node's ancestors,
+    /// then window.
+    pub fn ev_ups(&self, x: usize) -> Vec<usize>
+        ensures { result ≡ specs.ev_ups self.now x }
+    {
+        let mut out = Vec::new();
+        if !(x >= HOST_OBJ && x - HOST_OBJ < CL_BASE) {
+            return out;
+        }
+        let mut m = self.dom.parent(x - HOST_OBJ);
+        let mut fuel = self.dom.nodes.len();
+        while fuel > 0 {
+            match m {
+                Some(p) => {
+                    out.push(HOST_OBJ.saturating_add(p));
+                    m = self.dom.parent(p);
+                }
+                None => fuel = 1,
+            }
+            fuel -= 1;
+        }
+        out.push(HOST_OBJ.saturating_add(W_REL));
+        out
+    }
+
+    /// The order of a dispatch of type t (bubbling when b) at host object x (`specs.ev_order`).
+    pub fn order(&self, x: usize, t: &[u8], b: bool) -> Vec<Hit>
+        ensures { result ≡ specs.ev_order self.now x t.now b }
+    {
+        let ups = self.ev_ups(x);
+        dispatch_order(self.listeners.as_slice(), x, ups.as_slice(), t, b)
+    }
+}
+
+/// Listener i's function (`specs.lf_at`).
+fn lf_at(ls: &[Listener], i: usize) -> Value
+    ensures { result ≡ specs.lf_at ls.now i }
+{
+    if i < ls.len() { ls[i].f } else { Value::VUndef }
+}
+
+/// The values `__order` gives (`specs.hit_vals`).
+pub fn hit_vals(ls: &[Listener], hs: &[Hit]) -> Vec<Value>
+    ensures { result ≡ specs.hit_vals ls.now hs.now }
+{
+    let mut out = Vec::new();
+    for &h in hs {
+        let (x, i, ph) = h;
+        out.push(Value::VHost(x));
+        out.push(lf_at(ls, i));
+        out.push(Value::VNum(float::from_u64(ph as u64).bits));
+        out.push(Value::VNum(float::from_u64(i as u64).bits));
+    }
+    out
+}
+
+/// `__alive(v)` (`specs.alive_go`).
+pub fn alive(ls: &[Listener], v: Value) -> usize
+    ensures { result ≡ specs.alive_go ls.now 0 v }
+{
+    let mut j: usize = 0;
+    for l in ls {
+        if same_v(Value::VNum(float::from_u64(j as u64).bits), v) {
+            return if l.live { l.flags.saturating_add(16) } else { 0 };
+        }
+        j = j.saturating_add(1);
+    }
+    0
+}

@@ -47,15 +47,6 @@ pub fn scripts_of(page: &[u8]) -> Vec<PageScript> {
     out
 }
 
-/// Sets the event being dispatched (the host is swapped out of the engine and back).
-fn set_event(e: &mut Engine<DomHost>, ev: Ev)
-    ensures spent { specs.Spent e.old.st e.new.st }
-{
-    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
-    h.ev = ev;
-    let _ = e.swap_host(h);
-}
-
 /// Marks timer b as run: (wave 35) a repeating one stays live with its period (at least 1 ms)
 /// added to its delay.
 fn end_timer(e: &mut Engine<DomHost>, b: usize)
@@ -76,74 +67,6 @@ fn end_timer(e: &mut Engine<DomHost>, b: usize)
 
 /// The key of 1 ms (the bits of the double 1).
 const ONE_MS: usize = 4607182418800017408;
-
-/// (Wave 35) Listener i stops listening (a `once` listener about to run).
-fn end_listener(e: &mut Engine<DomHost>, i: usize)
-    ensures spent { specs.Spent e.old.st e.new.st }
-{
-    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
-    if i < h.listeners.len() {
-        h.listeners[i].live = false;
-    }
-    let _ = e.swap_host(h);
-}
-
-/// (Wave 35) The object whose listeners run now (`currentTarget`).
-fn set_current(e: &mut Engine<DomHost>, x: usize)
-    ensures spent { specs.Spent e.old.st e.new.st }
-{
-    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
-    h.ev.current = x;
-    let _ = e.swap_host(h);
-}
-
-/// Listener i's function if it listens (still) on x for typ.
-fn hit(e: &Engine<DomHost>, i: usize, x: usize, typ: &[u8]) -> Option<Value> {
-    if i < e.st.host.listeners.len() {
-        let l = &e.st.host.listeners[i];
-        if l.live && l.target == x && l.typ.as_slice() == typ {
-            return Some(l.f);
-        }
-    }
-    None
-}
-
-/// (Wave 35) The flags of a listener's third argument: 1 `once`, 2 `capture`. `true` is
-/// `capture`; an object is read by the page's `__dom_flags` (set up by `engine_for`); anything
-/// else is neither. The second is whether a budget ran out.
-fn flags_of(e: &mut Engine<DomHost>, o: Value) -> (usize, bool)
-    ensures spent { specs.Spent e.old.st e.new.st }
-{
-    match o {
-        Value::VBool(b) => return (if b { 2 } else { 0 }, false),
-        Value::VRef(_) => {}
-        _ => return (0, false),
-    }
-    let g = match e.global(b"__dom_flags") {
-        Some(g) => g,
-        None => return (0, false),
-    };
-    let mut args = Vec::new();
-    args.push(o);
-    let (out, v) = e.call(g, args);
-    if exhausted(&out) {
-        return (0, true);
-    }
-    match v {
-        Value::VNum(b) => {
-            if b == 4607182418800017408 {
-                (1, false)
-            } else if b == 4611686018427387904 {
-                (2, false)
-            } else if b == 4613937818241073152 {
-                (3, false)
-            } else {
-                (0, false)
-            }
-        }
-        _ => (0, false),
-    }
-}
 
 /// (Wave 35) Defines `__dom_flags`, which reads an options object of `addEventListener`.
 const PRELUDE: &[u8] = b"function __dom_flags(o) { if (typeof o !== \"object\" || o === null) { return 0; } var f = 0; if (o.once) { f = f + 1; } if (o.capture) { f = f + 2; } return f; }";
@@ -314,115 +237,390 @@ pub fn engine_for(limits: Limits, host: DomHost) -> Option<Engine<DomHost>>
     if !e.bind_async(b"__fetch", ID_FETCH) {
         return None;
     }
+    // (Wave 57) `EventTarget`'s methods for nodes, the document and window (expandos and free
+    // names fall back to `__ET`).
+    match e.global(b"__ET") {
+        Some(p) => e.set_host_proto(p),
+        None => return None,
+    }
+    match e.run_more(b"__init_page();") {
+        Outcome::Finished => {}
+        _ => return None,
+    }
     Some(e)
 }
 
-/// Dispatches an event of type `typ` at node `target` along its path: the target, each ancestor
-/// up to the document, then `window`. (Wave 35) First the capture phase: the `capture` listeners
-/// of that type on `window` down to the target's parent; then at the target its `capture`
-/// listeners and then the others; then bubbling: the other listeners on the parent up to
-/// `window`. `stopPropagation` stops it after the current object's listeners,
-/// `stopImmediatePropagation` at once; a `once` listener stops listening as it runs; a removed one
-/// does not run. Each is called with the event object, whose `currentTarget` is the object whose
-/// listeners run. The listeners added while dispatching do not run in it. Returns whether a
-/// listener called `preventDefault`, and whether a budget ran out. Errors go to `errors`.
+/// Dispatches an event of type `typ` at node `target`: (wave 57) a new `Event` (a `MouseEvent`
+/// for `click`) that bubbles and is cancelable, through `dispatch_ev`. Restated in wave 57 (old
+/// wording: "along its path: the target, each ancestor up to the document, then `window`. First
+/// the capture phase: the `capture` listeners of that type on `window` down to the target's
+/// parent; then at the target its `capture` listeners and then the others; then bubbling: the
+/// other listeners on the parent up to `window`", each listener called with the host's event
+/// object): the order is now `DomHost::order`, proved to be `specs.dispatch_order`, which says
+/// the same. Returns whether a listener called `preventDefault`, and whether a budget ran out.
+/// Errors go to `errors`.
 pub fn dispatch(e: &mut Engine<DomHost>, target: usize, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool)
     ensures spent { specs.Spent e.old.st e.new.st }
 {
-    let mut path: Vec<usize> = Vec::new();
-    let mut n = target;
-    let mut fuel = e.st.host.dom.nodes.len();
-    while fuel > 0 {
-        path.push(HOST_OBJ.saturating_add(n));
-        match e.st.host.dom.parent(n) {
-            Some(p) => n = p,
-            None => break,
-        }
-        fuel -= 1;
-    }
-    path.push(HOST_OBJ.saturating_add(W_REL));
-    fire(e, path.as_slice(), typ, errors)
+    let kind = if typ == b"click" { 1 } else { 0 };
+    fire_event(e, HOST_OBJ.saturating_add(target), kind, typ, true, true, Vec::new(), errors)
 }
 
-/// (Wave 35) An event along a path (target first; `dispatch`).
-fn fire(e: &mut Engine<DomHost>, path: &[usize], typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool)
+/// (Wave 57) An event the browser makes (the prelude's `__mk(kind, type, bubbles, cancelable,
+/// ...more)`: kind 0 `Event`, 1 `MouseEvent`, 2 `KeyboardEvent`, 3 `FocusEvent`, 4 `InputEvent`,
+/// 5 `UIEvent`, 6 `SubmitEvent`, 7 `PopStateEvent`, 8 `HashChangeEvent`, 9 `WheelEvent`)
+/// dispatched at host object x (`dispatch_ev`). Returns whether it was canceled, and whether a
+/// budget ran out.
+pub fn fire_event(e: &mut Engine<DomHost>, x: usize, kind: usize, typ: &[u8], bubbles: bool, cancelable: bool, more: Vec<Value>, errors: &mut Vec<Vec<u8>>) -> (bool, bool)
     ensures spent { specs.Spent e.old.st e.new.st }
 {
-    let t0 = if path.len() > 0 { path[0] } else { 0 };
-    set_event(e, Ev { target: t0, typ: copy(typ), prevented: false, stopped: false, current: t0, immediate: false });
-    let count = e.st.host.listeners.len();
-    // Each listener's flags, 4 marking one of this type.
-    let mut flags: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < count {
-        let mut fl = 0;
-        if i < e.st.host.listeners.len() && e.st.host.listeners[i].live && e.st.host.listeners[i].typ.as_slice() == typ {
-            let o = e.st.host.listeners[i].opts;
-            let (f, x) = flags_of(e, o);
-            if x {
-                return (e.st.host.ev.prevented, true);
+    let mut args = Vec::new();
+    args.push(num(kind));
+    if !push_str(e, &mut args, typ) {
+        return (false, true);
+    }
+    args.push(Value::VBool(bubbles));
+    args.push(Value::VBool(cancelable));
+    for v in more {
+        args.push(v);
+    }
+    let (o, ev) = call_plain(e, b"__mk", args);
+    if after_entry(e, &o, b"event", errors) {
+        return (false, true);
+    }
+    match o {
+        Outcome::Finished => {}
+        _ => return (false, false),
+    }
+    dispatch_ev(e, x, ev, typ, bubbles, errors)
+}
+
+/// (Wave 57) Event object ev (of type `typ`, bubbling when `bubbles`) dispatched at host object
+/// x: the listeners in the order `DomHost::order` gives at the start (`specs.ev_order`: the
+/// capturing ones from `window` down to x's parent, at x the capturing ones then the others,
+/// then if it bubbles the others from x's parent up to `window`; on each object in the order they
+/// were added), each through the prelude's `__fire_one` (which skips one removed since, ends a
+/// `once` one, sets `currentTarget` and `eventPhase`, honours `stopPropagation`,
+/// `stopImmediatePropagation` and `passive`, and calls a handler's `return false` a
+/// `preventDefault`). Each listener is an entry into the engine of its own: an exception is the
+/// line `listener: uncaught: …` and the next listener runs; the microtasks it queued run before
+/// the next (`after_entry`). Event handler attributes on x and its ancestors are compiled first
+/// (`compile_handlers`). Returns whether the event was canceled (`defaultPrevented`), and whether
+/// a budget ran out.
+pub fn dispatch_ev(e: &mut Engine<DomHost>, x: usize, ev: Value, typ: &[u8], bubbles: bool, errors: &mut Vec<Vec<u8>>) -> (bool, bool)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let t = Value::VHost(x);
+    let mut path = e.st.host.ev_ups(x);
+    path.push(x);
+    if compile_path(e, path.as_slice(), typ, errors) {
+        return (false, true);
+    }
+    let mut a = Vec::new();
+    a.push(ev);
+    a.push(t);
+    let (o, _) = call_plain(e, b"__begin", a);
+    if after_entry(e, &o, b"event", errors) {
+        return (false, true);
+    }
+    match o {
+        Outcome::Finished => {}
+        _ => return (false, false),
+    }
+    let hits = e.st.host.order(x, typ, bubbles);
+    let fs = crate::events::hit_vals(e.st.host.listeners.as_slice(), hits.as_slice());
+    let mut k = 0;
+    while k < fs.len() && fs.len() - k >= 4 {
+        let mut a = Vec::new();
+        a.push(ev);
+        a.push(t);
+        a.push(fs[k]);
+        a.push(fs[k + 1]);
+        a.push(fs[k + 2]);
+        a.push(fs[k + 3]);
+        let (o, r) = call_plain(e, b"__fire_one", a);
+        if after_entry(e, &o, b"listener", errors) {
+            return (false, true);
+        }
+        match r {
+            Value::VNum(0) => {
+                match o {
+                    Outcome::Finished => break,
+                    _ => {}
+                }
             }
-            fl = if f == 1 { 5 } else if f == 2 { 6 } else if f == 3 { 7 } else { 4 };
+            _ => {}
         }
-        flags.push(fl);
-        i += 1;
+        k += 4;
     }
-    let len = path.len();
-    let mut k = len;
-    while k > 1 {
-        k -= 1;
-        if run_at(e, path[k], typ, flags.as_slice(), true, errors) {
-            return (e.st.host.ev.prevented, true);
-        }
-        if e.st.host.ev.stopped {
-            return (e.st.host.ev.prevented, false);
+    let mut a = Vec::new();
+    a.push(ev);
+    let (o, r) = call_plain(e, b"__done", a);
+    if after_entry(e, &o, b"event", errors) {
+        return (false, true);
+    }
+    match r {
+        Value::VBool(b) => (b, false),
+        _ => (false, false),
+    }
+}
+
+/// (Wave 57) The page's global function `name` (one of the preludes') called with `this`
+/// undefined and args as an entry of its own (`call_plain`, then `after_entry` with the label
+/// `what`): its value (undefined unless it returned normally), and whether a budget ran out.
+pub fn js_entry(e: &mut Engine<DomHost>, name: &[u8], args: Vec<Value>, what: &[u8], errors: &mut Vec<Vec<u8>>) -> (Value, bool)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let (o, v) = call_plain(e, name, args);
+    let x = after_entry(e, &o, what, errors);
+    match o {
+        Outcome::Finished => (v, x),
+        _ => (Value::VUndef, x),
+    }
+}
+
+/// (Wave 57) The host object key events go to: the element focused (`document.activeElement`,
+/// the prelude's `__key_target`), else the body, else the document. True also if a budget ran out.
+pub fn focus_target(e: &mut Engine<DomHost>, errors: &mut Vec<Vec<u8>>) -> (usize, bool)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let (v, x) = js_entry(e, b"__key_target", Vec::new(), b"event", errors);
+    match v {
+        Value::VHost(h) => (h, x),
+        _ => (HOST_OBJ, x),
+    }
+}
+
+/// (Wave 57) The focus moved to node n (none: the body) by the browser, with `blur`, `focusout`,
+/// `focus` and `focusin` as the prelude's `__focus_to` dispatches them (nothing if n has it
+/// already). `from_press`: n is where the left button was pressed, and the focusable element at or
+/// above it gets the focus (`__focus_from`, mousedown's default action). True if a budget ran out.
+pub fn focus_node(e: &mut Engine<DomHost>, n: Option<usize>, from_press: bool, errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut args = Vec::new();
+    args.push(match n {
+        Some(n) => hnode(n),
+        None => Value::VNull,
+    });
+    let name: &[u8] = if from_press { b"__focus_from" } else { b"__focus_to" };
+    let (_, x) = js_entry(e, name, args, b"listener", errors);
+    x
+}
+
+/// (Wave 57) The view the browser shows the page in: scrolled to (sx, sy), w × h pixels
+/// (`scrollX`, `scrollY`, `innerWidth`, `innerHeight`, as globals and as window's); a change of
+/// scroll after the first fires `scroll` at the document, of size `resize` at window (`__view`).
+/// True if a budget ran out.
+pub fn set_view(e: &mut Engine<DomHost>, sx: usize, sy: usize, w: usize, h: usize, errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut args = Vec::new();
+    args.push(num(sx));
+    args.push(num(sy));
+    args.push(num(w));
+    args.push(num(h));
+    let mut hst = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    hst.vw = if w > 1000000 { 1000000 } else { w as u32 };
+    let _ = e.swap_host(hst);
+    let (_, x) = js_entry(e, b"__view", args, b"listener", errors);
+    x
+}
+
+/// (Wave 57) Calls the prelude's global function `name` with no arguments and gives the text it
+/// returns (none for anything but a string, or if the call did not finish): how the browser
+/// takes what scripts asked of the session history (`__hist_take`) and of the view
+/// (`__scroll_take`).
+pub fn take_text(e: &mut Engine<DomHost>, name: &[u8]) -> Option<Vec<u8>>
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let (o, v) = call_plain(e, name, Vec::new());
+    match o {
+        Outcome::Finished => {}
+        _ => return None,
+    }
+    match v {
+        Value::VStr(_) => Some(copy(e.bytes(v))),
+        _ => None,
+    }
+}
+
+/// (Wave 57) The page's `location` is now `loc` (its parts by name, as `load_start` took them):
+/// after the session history moved within the document.
+pub fn set_loc(e: &mut Engine<DomHost>, loc: Vec<Pair>)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.net.loc = loc;
+    let _ = e.swap_host(h);
+}
+
+/// (Wave 57) Runs the prelude's global function `name` with `args` (numbers and texts, in
+/// order: `nums` first), as an event entry (errors logged; a budget run out ends it): how the
+/// browser tells the page of a move in its session history (`__hmove`) and of its layout
+/// (`__geo`). True if a budget ran out.
+pub fn call_entry(e: &mut Engine<DomHost>, name: &[u8], nums: &[usize], texts: &[Vec<u8>], errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut args = Vec::new();
+    for &n in nums {
+        args.push(num(n));
+    }
+    for t in texts {
+        match e.string(copy(t.as_slice())) {
+            Some(v) => args.push(v),
+            None => args.push(Value::VUndef),
         }
     }
-    if len > 0 {
-        if run_at(e, path[0], typ, flags.as_slice(), true, errors) {
-            return (e.st.host.ev.prevented, true);
+    let (_, x) = js_entry(e, name, args, b"listener", errors);
+    x
+}
+
+/// (Wave 57) What the page's scripts asked of the browser's forms since it last looked: the form
+/// a script submitted (`form.submit()`, or a submit that no listener canceled: the prelude's
+/// `__submit_req`), taken (the request cleared).
+pub fn take_submit(e: &mut Engine<DomHost>) -> Option<usize>
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let v = match e.global(b"__submit_req") {
+        Some(v) => v,
+        None => return None,
+    };
+    match node_of(v) {
+        Some(n) => {
+            let _ = e.set_global(b"__submit_req", Value::VNull);
+            Some(n)
         }
-        if e.st.host.ev.stopped {
-            return (e.st.host.ev.prevented, false);
+        None => None,
+    }
+}
+
+/// (Wave 57) The number n as a script value.
+pub fn num_value(n: usize) -> Value {
+    num(n)
+}
+
+/// (Wave 57) Calls the page's global function `name` (one of the preludes') with `this`
+/// undefined and args, without the drain (`Engine::call_value`): its outcome and value
+/// (`OutOfHeap` if there is no such function).
+fn call_plain(e: &mut Engine<DomHost>, name: &[u8], args: Vec<Value>) -> (Outcome, Value)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    match e.global(name) {
+        Some(f) => e.call_value(f, Value::VUndef, args),
+        None => (Outcome::OutOfHeap, Value::VUndef),
+    }
+}
+
+/// (Wave 57) Whether node n's attribute `on`+typ was compiled already (or tried).
+fn was_handled(h: &DomHost, n: usize, typ: &[u8]) -> bool {
+    for p in h.handled.as_slice() {
+        if p.0 == n && p.1.as_slice() == typ {
+            return true;
         }
     }
+    false
+}
+
+/// (Wave 57) The event handler attributes `on`+typ of the nodes of path (host objects) not yet
+/// compiled: each becomes the handler (`x.onT = function (event) { TEXT }`, `this` the node), in
+/// the place of the listeners it gets when compiled; the `<body>`'s `onload`, `onhashchange`,
+/// `onpopstate`, `onresize` and `onscroll` are window's. A handler that does not parse is the line
+/// `handler: syntax error`. True if a budget ran out.
+fn compile_path(e: &mut Engine<DomHost>, path: &[usize], typ: &[u8], errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
     for &x in path {
-        if run_at(e, x, typ, flags.as_slice(), false, errors) {
-            return (e.st.host.ev.prevented, true);
-        }
-        if e.st.host.ev.stopped {
-            break;
-        }
-    }
-    (e.st.host.ev.prevented, false)
-}
-
-/// (Wave 35) The listeners on x for typ whose `capture` is `capture`, in order. True if a budget
-/// ran out.
-fn run_at(e: &mut Engine<DomHost>, x: usize, typ: &[u8], flags: &[usize], capture: bool, errors: &mut Vec<Vec<u8>>) -> bool
-    ensures spent { specs.Spent e.old.st e.new.st }
-{
-    set_current(e, x);
-    let mut i = 0;
-    while i < flags.len() {
-        let fl = flags[i];
-        if fl >= 4 && ((fl & 2) != 0) == capture {
-            if let Some(f) = hit(e, i, x, typ) {
-                if (fl & 1) != 0 {
-                    end_listener(e, i);
-                }
-                let mut args = Vec::new();
-                args.push(Value::VHost(HOST_OBJ.saturating_add(E_REL)));
-                let (o, _) = e.enter_call(f, args);
-                if after_entry(e, &o, b"listener", errors) {
-                    return true;
-                }
-                if e.st.host.ev.immediate {
-                    return false;
-                }
+        if x >= HOST_OBJ && x - HOST_OBJ < CL_BASE {
+            if compile_one(e, x - HOST_OBJ, typ, errors) {
+                return true;
+            }
+        } else if x == HOST_OBJ.saturating_add(W_REL) {
+            let b = e.st.host.dom.body();
+            if is_window_ev(typ) && compile_one(e, b, typ, errors) {
+                return true;
             }
         }
-        i += 1;
+    }
+    false
+}
+
+/// (Wave 57) The `<body>` attributes that are window's handlers.
+fn is_window_ev(typ: &[u8]) -> bool {
+    typ == b"load" || typ == b"hashchange" || typ == b"popstate" || typ == b"resize" || typ == b"scroll"
+}
+
+/// (Wave 57) Node n's attribute `on`+typ compiled, once (`compile_path`).
+fn compile_one(e: &mut Engine<DomHost>, n: usize, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    if was_handled(&e.st.host, n, typ) || e.st.host.handled.len() >= e.st.host.max_items {
+        return false;
+    }
+    let mut name = copy(b"on");
+    name.extend_from_slice(typ);
+    let text = match e.st.host.dom.get_attribute(n, name.as_slice()) {
+        Some(t) => t,
+        None => return false,
+    };
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.handled.push((n, copy(typ)));
+    let _ = e.swap_host(h);
+    let on_window = is_window_ev(typ) && n != 0 && n == e.st.host.dom.body();
+    let target = if on_window { Value::VHost(HOST_OBJ.saturating_add(W_REL)) } else { hnode(n) };
+    if !e.set_global(b"__h_node", target) {
+        return true;
+    }
+    let mut src = copy(b"__h_node.");
+    src.extend_from_slice(name.as_slice());
+    src.extend_from_slice(b" = function (event) {\n");
+    src.extend_from_slice(text.as_slice());
+    src.extend_from_slice(b"\n};");
+    let o = e.run_more(src.as_slice());
+    match o {
+        Outcome::Syntax(_) => {
+            errors.push(copy(b"handler: syntax error"));
+            false
+        }
+        _ => after_entry(e, &o, b"handler", errors),
+    }
+}
+
+/// (Wave 57) The event types of node n's attributes `on`TYPE, in order.
+fn on_names(d: &Dom, n: usize) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if n < d.nodes.len() {
+        match &d.nodes[n] {
+            Data::DEl(_, a) => {
+                for at in a.as_slice() {
+                    let k = at.name.as_slice();
+                    if k.len() > 2 && k[0] == 111 && k[1] == 110 {
+                        out.push(copy(k.split_at(2).1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// (Wave 57) Every event handler attribute of the page compiled (`load_page` and `load_start`,
+/// before any script runs, so a handler's place is before the listeners scripts add). True if
+/// a budget ran out.
+pub fn compile_all(e: &mut Engine<DomHost>, errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let count = e.st.host.dom.nodes.len();
+    let mut n = 0;
+    while n < count {
+        let names = on_names(&e.st.host.dom, n);
+        for t in names.as_slice() {
+            if compile_one(e, n, t.as_slice(), errors) {
+                return true;
+            }
+        }
+        n += 1;
     }
     false
 }
@@ -515,6 +713,10 @@ pub fn load_page(limits: PageLimits, page: &[u8]) -> (Option<Engine<DomHost>>, P
             return (None, out);
         }
     };
+    if compile_all(&mut e, &mut out.errors) {
+        out.exhausted = true;
+        return (Some(e), out);
+    }
     for s in scripts.as_slice() {
         if !s.inline {
             out.external.push(copy(s.text.as_slice()));
@@ -547,7 +749,15 @@ pub fn load_start(limits: PageLimits, page: &[u8], loc: Vec<Pair>, cookie: Vec<u
     let mut host = DomHost::new(dom, limits.max_log, limits.max_items);
     host.net.loc = loc;
     host.net.cookie = cookie;
-    engine_for(limits.script, host)
+    let mut e = match engine_for(limits.script, host) {
+        Some(e) => e,
+        None => return None,
+    };
+    // (Wave 57) The event handler attributes (a line for one that does not parse goes nowhere
+    // here: the handler is then absent).
+    let mut errors = Vec::new();
+    let _ = compile_all(&mut e, &mut errors);
+    Some(e)
 }
 
 /// (Wave 38) What the page's scripts asked of the browser since it last looked (cookies to set,
@@ -869,9 +1079,7 @@ pub fn run_page_clicks(limits: PageLimits, page: &[u8], clicks: &[Vec<u8>]) -> (
 pub fn dispatch_window(e: &mut Engine<DomHost>, typ: &[u8], errors: &mut Vec<Vec<u8>>) -> (bool, bool)
     ensures spent { specs.Spent e.old.st e.new.st }
 {
-    let mut path: Vec<usize> = Vec::new();
-    path.push(HOST_OBJ.saturating_add(W_REL));
-    fire(e, path.as_slice(), typ, errors)
+    fire_event(e, HOST_OBJ.saturating_add(W_REL), 0, typ, false, false, Vec::new(), errors)
 }
 
 /// The ids of the `<!--click:ID-->` comments of a page, in order (the demo and the corpus test

@@ -22,19 +22,194 @@ fn script_fn<H: Host>(st: &St<H>, f: Option<Value>) -> bool
     }
 }
 
-/// Whether ToPrimitive of v would call a function of the script.
+/// Whether ToPrimitive of object c would call a function of the script.
+pub fn obj_user<H: Host>(st: &St<H>, c: usize) -> bool
+    ensures { result ≡ specs.obj_user st.now c }
+{
+    kind(st, c) == K_OBJ
+        && (script_fn(st, obj_lookup(st, c, str_of(st, A_H_TOPRIM)))
+            || script_fn(st, obj_lookup(st, c, str_of(st, A_VALUEOF)))
+            || script_fn(st, obj_lookup(st, c, str_of(st, A_TOSTRING))))
+}
+
+/// (Wave 57) Whether v is such an object.
+pub fn user_elem<H: Host>(st: &St<H>, v: Value) -> bool
+    ensures { result ≡ specs.user_elem st.now v }
+{
+    match v {
+        Value::VRef(c) => obj_user(st, c),
+        _ => false,
+    }
+}
+
+/// (Wave 57) Whether one of vs is such an object.
+pub fn any_user<H: Host>(st: &St<H>, vs: &[Value]) -> bool
+    ensures { result ≡ specs.any_user st.now vs.now }
+{
+    for &v in vs {
+        if user_elem(st, v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether ToPrimitive of v would call a function of the script (wave 57: also an array with
+/// such an object among its elements).
 pub fn user_prim<H: Host>(st: &St<H>, v: Value) -> bool
     ensures { result ≡ specs.user_prim st.now v }
 {
     match v {
         Value::VRef(c) => {
-            kind(st, c) == K_OBJ
-                && (script_fn(st, obj_lookup(st, c, str_of(st, A_H_TOPRIM)))
-                    || script_fn(st, obj_lookup(st, c, str_of(st, A_VALUEOF)))
-                    || script_fn(st, obj_lookup(st, c, str_of(st, A_TOSTRING))))
+            if obj_user(st, c) {
+                return true;
+            }
+            if c < st.cells.len() {
+                return match &st.cells[c] {
+                    Cell::CArr(vs) => any_user(st, vs.as_slice()),
+                    _ => false,
+                };
+            }
+            false
         }
         _ => false,
     }
+}
+
+/// (Wave 57) Whether one of vs converts through script methods.
+pub fn any_prim<H: Host>(st: &St<H>, vs: &[Value]) -> bool
+    ensures { result ≡ specs.any_prim st.now vs.now }
+{
+    for &v in vs {
+        if user_prim(st, v) {
+            return true;
+        }
+    }
+    false
+}
+
+/// (Wave 57) The values vs with each that converts through script methods replaced by its
+/// ToPrimitive: with the hint `"number"` at the positions whose bit is set in `nums` (an argument
+/// ECMAScript reads with ToNumber), else `"string"` (what a host or a string method is given).
+pub fn prim_args<H: Host>(st: &mut St<H>, p: &Program, vs: Vec<Value>, nums: usize, d: usize) -> Result<Vec<Value>, Done>
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut out = Vec::new();
+    let mut bits = nums;
+    for &v in vs.as_slice() {
+        let hint = if bits % 2 == 1 { A_NUMBER_T } else { A_STRING_T };
+        bits = bits / 2;
+        if user_prim(st, v) {
+            match prim_below(st, p, v, hint, d) {
+                Done::DNormal(x) => out.push(x),
+                other => return Err(other),
+            }
+        } else {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// (Wave 57) Which arguments of string method a ECMAScript reads with ToNumber (bit i for
+/// argument i): positions, counts and lengths.
+pub fn number_args(a: usize) -> usize {
+    if a == A_CHARAT || a == A_CHARCODEAT || a == A_CODEPOINTAT || a == A_AT || a == A_REPEAT || a == A_PADSTART || a == A_PADEND {
+        return 1;
+    }
+    if a == A_SLICE || a == A_SUBSTRING {
+        return 3;
+    }
+    if a == A_INDEXOF || a == A_LASTINDEXOF || a == A_INCLUDES || a == A_STARTSWITH || a == A_ENDSWITH || a == A_SPLIT {
+        return 2;
+    }
+    0
+}
+
+/// (Wave 57) A string method (method value k) called with arguments some of which convert
+/// through script methods: they are converted (`prim_args`), then the method runs one level
+/// down.
+pub fn string_hooked<H: Host>(st: &mut St<H>, p: &Program, k: usize, this: Value, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    let a2 = match prim_args(st, p, args, number_args(k.saturating_sub(M_STR)), d) {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    crate::eval::native_method(st, p, k, this, a2, d - 1)
+}
+
+/// (Wave 57) The elements of array c joined by sep, each element's text through its script
+/// methods when it has them (ToPrimitive with the hint `"string"`), undefined and null as empty;
+/// a step per element.
+pub fn join_user<H: Host>(st: &mut St<H>, p: &Program, c: usize, sep: &[u8], d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    if d == 0 {
+        return Done::DHalt(H_DEPTH);
+    }
+    let vs = crate::builtins::elems_of(st, c);
+    let mut out = Vec::new();
+    let mut first = true;
+    for &v in vs.as_slice() {
+        if !tick(st) {
+            return Done::DHalt(H_STEPS);
+        }
+        if !first {
+            out.extend_from_slice(sep);
+        }
+        first = false;
+        let x = if user_elem(st, v) {
+            match prim_call(st, p, v, A_STRING_T, d - 1) {
+                Done::DNormal(x) => x,
+                other => return other,
+            }
+        } else {
+            v
+        };
+        match x {
+            Value::VUndef => {}
+            Value::VNull => {}
+            _ => {
+                let h = put_text(st, &mut out, x, d - 1);
+                if h != 0 {
+                    return Done::DHalt(h);
+                }
+            }
+        }
+    }
+    string(st, out)
+}
+
+/// (Wave 57) `join(sep)`/`toString()` of array c when an element or the separator converts
+/// through script methods (`specs.join_hook`, UNSPECIFIED there).
+pub fn hooked_join<H: Host>(st: &mut St<H>, p: &Program, c: usize, args: Vec<Value>, d: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+{
+    let mut sv = Value::VUndef;
+    if args.len() > 0 {
+        sv = args[0];
+    }
+    if user_prim(st, sv) {
+        sv = match prim_below(st, p, sv, A_STRING_T, d) {
+            Done::DNormal(x) => x,
+            other => return other,
+        };
+    }
+    let mut sep = Vec::new();
+    match sv {
+        Value::VUndef => sep.push(44),
+        _ => {
+            let h = put_text(st, &mut sep, sv, d);
+            if h != 0 {
+                return Done::DHalt(h);
+            }
+        }
+    }
+    join_user(st, p, c, sep.as_slice(), d)
 }
 
 /// Whether operator op on a and b converts an operand through script methods.
@@ -111,6 +286,10 @@ pub fn prim_call<H: Host>(st: &mut St<H>, p: &Program, v: Value, hint: usize, d:
     };
     if !user_prim(st, v) {
         return to_prim(st, v, d);
+    }
+    if kind(st, c) == K_ARR {
+        // (Wave 57) An array with elements that have script methods: `join` through them.
+        return join_user(st, p, c, b",", d);
     }
     let tp = obj_lookup(st, c, str_of(st, A_H_TOPRIM));
     match tp {

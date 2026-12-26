@@ -736,6 +736,48 @@ tested, so checked by the corpus) `@agen` answering a `yield` with `done: true` 
 (`ops-array_member`); (only tested) `round_to` rounding a 5 down made `numbers_wave49.js`
 differ from node.
 
+### Wave 57 (events): ToString through script methods, `call_value`, expandos on host objects
+
+**API (additions).** `Engine::call_done(f, this, args) -> Done` and `Engine::call_value(f, this,
+args) -> (Outcome, Value)` call a script function with a given `this`, within the engine's
+budgets, without draining jobs (dom's event dispatch calls listeners this way).
+`Engine::set_host_proto(v)`: the object host objects' free names are read from. `Reply::RFree`: a
+host's answer meaning "not mine": the name is the object's expando (`St::hexp`, one expando object
+per host object, made on the first write, with the host prototype `St::hproto` of that moment as
+its prototype), else the prototype's.
+
+**Proved / restated** (`specs/Ops.antt`, `specs/Eval.antt`):
+- (a) `user_prim` restated (old wording: only an object with a script `@@toPrimitive`/`valueOf`/
+  `toString`, `obj_user`; now also an array with such an element: ES's array ToString is `join`).
+  `join_hook` (an array's `join`/`toString` with such an element or separator), `host_conv` (a
+  host property set to such a value), `any_prim` (a host function given such an argument) and
+  `k in o` with such a key are UNSPECIFIED in the semantics, like wave 49's `binop_hooked`: the
+  code converts through the script methods (`String(x)`, `join`, templates, `+`, host arguments,
+  `in`) and the corpus checks the result against node.
+- (c) `call_done`: clause `sem` `Agrees … (invoke_this (ev answer program depth) st f this args)`
+  and `spent`; `call_value`: `spent`.
+- (b) `key_get`/`key_put` restated (old wording: a host object's read is `host_call ans st
+  HOST_GET (o ∷ k ∷ [])` and its write `normal_then (host_call ans st HOST_SET …) …` whatever the
+  reply; now `host_got`/`host_put`: the same for every reply but `RFree`, which reads `free_get`
+  (the expando, else `hproto`'s property, else undefined) or writes `free_put` (the expando
+  object, made with `hx_cell`)). Method calls: `host_meth` (old wording: the reply, `host_call`,
+  for every reply; now `RFree` calls `free_call`: the free name read and called with `this` o),
+  with a hand proof in `proofs/Eval.antt`.
+- `Agrees`, totality (`eval` gives a result for every program within its fuel) and the budget
+  theorems are kept: the build checks them unchanged.
+
+**Only tested.** `script_test`: the corpus program `corpus/to_string_wave57.js` (its `.out` is
+node's output) and `call_value_with_this`; expandos through dom (`dom_test`'s `27-expando` against
+node, nav's and gweb's tests); dom's corpus page `28-tostring` against node.
+
+**Not established.** `in` with a host object on the right throws "not supported"; an expando
+object made before `set_host_proto` keeps no prototype; expandos are never enumerated
+(`Object.keys` of a host object is empty).
+
+Mutation checks, wave 57 (each made the named function's check fail, then restored):
+`user_prim` ignoring arrays (`prim-user_prim`), `free_get` answering undefined for an existing
+expando (`eval-free_get`), `call_done` calling with `this` undefined (`run-impl-Engine-H-call_done`).
+
 ## What is only tested
 
 - That the spec of the evaluator is ECMAScript's (with the departures below): by reading, and

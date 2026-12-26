@@ -103,8 +103,53 @@ STORE = (b"<!doctype html><html><head><title>Stored</title><style>body{font-fami
          b"localStorage.setItem(\"visits\", String(n));\n"
          b"document.getElementById(\"h\").textContent = \"Visit \" + n + \" of this page\";\n"
          b"</script>\n</body></html>")
+# (Wave 57) A counter driven by the keyboard: keydown of k counts (its default, the browser's own
+# key, prevented), its key and code shown; any other key is the browser's.
+KEYS = (b"<!doctype html><html><head><title>Keys</title><style>body{font-family:sans-serif;font-size:22px}"
+        b" h1{color:#1c71d8}</style></head><body><h1 id=\"h\">%s</h1><p id=\"k\">%s</p>\n<script>\n"
+        b"var n = 0;\n"
+        b"document.addEventListener(\"keydown\", function (e) {\n"
+        b"  if (e.key !== \"k\") return; e.preventDefault(); n = n + 1;\n"
+        b"  document.getElementById(\"h\").textContent = \"Count \" + n;\n"
+        b"  document.getElementById(\"k\").textContent = \"Last key \" + e.key + \" code \" + e.code; console.log(\"key \" + n); });\n"
+        b"document.getElementById(\"h\").textContent = \"Count 0\";\n"
+        b"</script>\n</body></html>")
+# (Wave 57) A box that follows the mouse: mouseover/mouseout colour it, mousemove on the document
+# writes the pointer's client coordinates.
+MOUSE = (b"<!doctype html><html><head><title>Mouse</title><style>body{font-family:sans-serif;font-size:22px}"
+         b" .box{background:#dde7f5;padding:30px;margin:8px 0;border:2px solid #1c71d8} .on{background:#f6d32d;color:#7a1414}"
+         b"</style></head><body><h1 id=\"h\">%s</h1><div class=\"%s\" id=\"box\">%s</div><p>Below the box.</p>\n<script>\n"
+         b"var box = document.getElementById(\"box\");\n"
+         b"box.addEventListener(\"mouseover\", function (e) { box.className = \"box on\"; box.textContent = \"The pointer is in the box\"; });\n"
+         b"box.addEventListener(\"mouseout\", function (e) { box.className = \"box\"; box.textContent = \"The pointer left the box\"; });\n"
+         b"document.addEventListener(\"mousemove\", function (e) {\n"
+         b"  document.getElementById(\"h\").textContent = \"Pointer at \" + e.clientX + \", \" + e.clientY; });\n"
+         b"</script>\n</body></html>")
+# (Wave 57) A page that moves through its own history: n pushes the next page (pushState),
+# popstate shows the entry's state; the address bar follows.
+SPA = (b"<!doctype html><html><head><title>SPA</title><style>body{font-family:sans-serif;font-size:22px}"
+       b" h1{color:#1c71d8}</style></head><body><h1 id=\"h\">%s</h1><p>Press n for the next page.</p>\n<script>\n"
+       b"var n = 1;\n"
+       b"function show(k) { document.getElementById(\"h\").textContent = \"Page \" + k; }\n"
+       b"document.addEventListener(\"keydown\", function (e) { if (e.key !== \"n\") return; e.preventDefault(); n = n + 1;\n"
+       b"  history.pushState({ n: n }, \"\", \"/spa/\" + n); show(n); console.log(\"pushed \" + n + \" \" + history.length); });\n"
+       b"window.addEventListener(\"popstate\", function (e) { n = e.state === null ? 1 : e.state.n; show(n);\n"
+       b"  console.log(\"popped \" + n + \" \" + location.pathname); });\n"
+       b"show(n);\n</script>\n</body></html>")
+# (Wave 57) A page reading its layout: r writes the box's getBoundingClientRect and whether the
+# view is at least 600 px wide (matchMedia).
+RECT = (b"<!doctype html><html><head><title>Rect</title><style>body{font-family:sans-serif;font-size:22px}"
+        b" .box{background:#dde7f5;margin:8px 20px;padding:10px;width:300px}</style></head><body><h1>Geometry</h1>"
+        b"<div class=\"box\" id=\"box\">A box</div><p id=\"out\">%s</p>\n<script>\n"
+        b"document.addEventListener(\"keydown\", function (e) { if (e.key !== \"r\") return; e.preventDefault();\n"
+        b"  var r = document.getElementById(\"box\").getBoundingClientRect();\n"
+        b"  document.getElementById(\"out\").textContent = \"Box at \" + r.left + \", \" + r.top + \" size \" + r.width + \" x \" + r.height\n"
+        b"    + (matchMedia(\"(min-width: 600px)\").matches ? \" wide\" : \" narrow\"); console.log(\"rect \" + r.top); });\n"
+        b"</script>\n</body></html>")
 ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
-EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted",
+EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted", "/keys.html": KEYS % (b"Not run", b"No key yet"),
+         "/mouse.html": MOUSE % (b"No pointer yet", b"box", b"Move the pointer here"),
+         "/spa.html": SPA % b"Not run", "/rect.html": RECT % b"Press r",
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
@@ -128,6 +173,9 @@ VARIANTS = {
     "/script.html?built": SCRIPT % (b"Built by a script", ITEMS, b"box", b"Click this box"),
     "/script.html?card": SCRIPT % (b"Built by a script", ITEMS, b"box on", b"The box was clicked"),
     "/script.html?go": SCRIPT % (b"Changed by a click", ITEMS, b"box on", b"The box was clicked"),
+    "/keys.html?3": KEYS % (b"Count 3", b"Last key k code KeyK"),
+    "/spa.html?2": SPA % b"Page 2",
+    "/spa.html?3": SPA % b"Page 3",
     "/store.html?1": STORE % b"Visit 1 of this page",
     "/store.html?2": STORE % b"Visit 2 of this page",
     "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
@@ -635,6 +683,68 @@ def session(rig, server, tls):
           "dump script2: the heading changed by the button's listener (no submit)")
     check(not any(r.startswith(b"GET /never") for r in server.requests), "the prevented submit sent nothing")
 
+    # 5b (wave 57): input events. A key-driven counter: three k keys counted by its keydown
+    # listener (each prevented, so the browser does not take them), then a mouse-tracking box:
+    # mouseover/mouseout and mousemove's clientX/clientY, each pixel-checked.
+    ku = SITE + "/keys.html"
+    check(load(rig, ku), "loaded %s" % ku)
+    rig.keys(["k"])
+    rig.wait(r"^gweb: console: (log: )?key 1")
+    rig.keys(["k"])
+    rig.wait(r"^gweb: console: (log: )?key 2")
+    rig.keys(["k"])
+    check(rig.wait(r"^gweb: console: (log: )?key 3") is not None, "three keydown events went to the page's listener")
+    rig.quiet(1.5)
+    check(check_dump(rig, "keys", "/keys.html?3", ku, False, True, False), "dump keys: the counter driven by keydown (Count 3, key k, code KeyK)")
+    mu = SITE + "/mouse.html"
+    check(load(rig, mu), "loaded %s" % mu)
+    VARIANTS["/mouse.html?out"] = MOUSE % (b"Pointer at 0, 0", b"box", b"Move the pointer here")
+    want, _, _, _ = render_view("/mouse.html?out", 0, "mbox")
+    by = card_y(want)
+    rig.move(300, BAR_H + by)
+    rig.quiet(1.5)
+    VARIANTS["/mouse.html?in"] = MOUSE % (b"Pointer at %d, %d" % (300, by), b"box on", b"The pointer is in the box")
+    check(check_dump(rig, "mouse1", "/mouse.html?in", mu, False, True, False), "dump mouse1: mouseover coloured the box, mousemove wrote the pointer")
+    rig.move(1016, 700)
+    rig.quiet(1.5)
+    VARIANTS["/mouse.html?out"] = MOUSE % (b"Pointer at %d, %d" % (1016, 700 - BAR_H), b"box", b"The pointer left the box")
+    check(check_dump(rig, "mouse2", "/mouse.html?out", mu, False, True, False), "dump mouse2: mouseout uncoloured the box, the pointer below it")
+    rig.move(1016, 758)
+    rig.quiet(1.0)
+
+    # 5c (wave 57): a pushState page: two pushes (the address bar follows), back and forward
+    # within the document (popstate), each pixel-checked; then a page reading its geometry.
+    pu = SITE + "/spa.html"
+    check(load(rig, pu), "loaded %s" % pu)
+    rig.keys(["n"])
+    l2 = rig.wait(r"^gweb: console: (log: )?pushed 2 \d+")
+    rig.keys(["n"])
+    l3 = rig.wait(r"^gweb: console: (log: )?pushed 3 \d+")
+    n2 = int(l2.split()[-1]) if l2 else -1
+    n3 = int(l3.split()[-1]) if l3 else -1
+    check(l3 is not None and n2 > 1 and n3 == n2 + 1, "two pushState entries (history.length %d, then %d)" % (n2, n3))
+    rig.quiet(1.5)
+    check(check_dump(rig, "spa3", "/spa.html?3", SITE + "/spa/3", False, True, False), "dump spa3: the third page pushed, its address shown")
+    rig.keys(["b"])
+    check(rig.wait(r"^gweb: console: (log: )?popped 2 /spa/2") is not None, "back within the document: popstate with the entry's state")
+    rig.quiet(1.5)
+    check(check_dump(rig, "spa2", "/spa.html?2", SITE + "/spa/2", False, True, True), "dump spa2: back to the second page (forward on)")
+    rig.keys(["f"])
+    check(rig.wait(r"^gweb: console: (log: )?popped 3 /spa/3") is not None, "forward within the document: popstate")
+    rig.quiet(1.5)
+    check(check_dump(rig, "spa3b", "/spa.html?3", SITE + "/spa/3", False, True, False), "dump spa3b: forward to the third page again")
+    ru = SITE + "/rect.html"
+    check(load(rig, ru), "loaded %s" % ru)
+    rig.quiet(1.0)
+    rig.keys(["r"])
+    got = rig.wait(r"^gweb: console: (log: )?rect ")
+    check(got is not None, "the page read its box's rect")
+    rig.quiet(1.5)
+    want, _, _, _ = render_view("/rect.html", 0, "rect0")
+    bx = box_rect(want, (0xdd, 0xe7, 0xf5))
+    VARIANTS["/rect.html?got"] = RECT % (b"Box at %d, %d size %d x %d wide" % bx)
+    check(check_dump(rig, "rect", "/rect.html?got", ru, False, True, False), "dump rect: getBoundingClientRect equal to render_demo's box %r" % (bx,))
+
     # 6 (wave 54): a page that counts its visits in localStorage; quitting saves the profile, and
     # the second boot (store_session) finds the count.
     su = SITE + "/store.html"
@@ -664,6 +774,23 @@ def store_session(rig, server, tls):
     check(check_dump(rig, "store2", "/store.html?2", su, False, True, False),
           "dump store2: after the reboot, localStorage had the first visit (the second counted)")
     return results
+
+
+def box_rect(ppm, rgb):
+    """The extent (left, top, width, height) of the colour's pixels in render_demo's viewport."""
+    data = open(ppm, "rb").read()
+    body = data.split(maxsplit=4)[4]
+    c = bytes(rgb)
+    xs, ys = [], []
+    for y in range(VIEW_H):
+        row = body[3 * y * W:3 * (y + 1) * W]
+        for x in range(W):
+            if row[3 * x:3 * x + 3] == c:
+                xs.append(x)
+                ys.append(y)
+    if not xs:
+        raise SystemExit("no box in %s" % ppm)
+    return (min(xs), min(ys), max(xs) - min(xs) + 1, max(ys) - min(ys) + 1)
 
 
 def card_y(ppm):
