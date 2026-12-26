@@ -90,7 +90,11 @@ A resized browser window is told its new size (`ToWeb::Resize`); the network thr
 which lays the page out again at the new width (`browse::Browser::resize`: the top line stays in
 the block it was in, the selected link stays selected), logs `desktop: web n: laid out at C x R`,
 and draws it again at the new size. Pages in the history are laid out again when `b` brings them
-back. Browser windows open at (0, 0) and fill the desk;
+back. (Wave 47, wirecss) Pages are converted from HTML at the window's columns (nav's
+`shown_for_c`, `restyled_i`), so a sheet's `@media (max-width: …)` sees the window's width; when
+`resize` changes the columns of a window showing an HTML page, nav converts it again at the new
+columns (`nav::Session::resize` returns true, its `relaid` clause) and the thread also logs
+`desktop: web n: converted again at C columns`. Browser windows open at (0, 0) and fill the desk;
 terminals open at (120, 80), each next one 32 pixels further.
 
 ## What is proved
@@ -364,3 +368,14 @@ network thread lends the jar and profile before every step (the routing carries 
 order of the saves relative to other store changes, and a save lost if the main thread's write
 fails (the network thread counts it written).
 
+
+## The window's columns for pages (wave 47, wirecss item 3)
+
+`Web::resize` keeps `nav::Session::resize`'s result and logs "converted again" when it is true
+(the worker's only change; `worker-impl-Web-resize` proved, in bounds). What the page shows
+after a resize is nav's `relaid` clause (nav README, "The browser's columns"). Only tested:
+tests/desktop.py's third boot ends with /media.html (`@media (max-width: 700px)` rules) at 125
+columns, then its window made narrower by its grip to 62 columns: the narrow rules apply (dumps
+desktop3-l, -m, pixel-checked against html's model at the window's columns; the five resize steps
+of the drag each log "converted again", which the model predicts). Not established: nothing
+states that the worker passes the window's real columns (it calls `window_columns(w)` as before).

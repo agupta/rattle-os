@@ -804,13 +804,18 @@ def is_html(ct, body):
     return m == b"" and body.lstrip(b"\t\n\x0c\r ").lower().startswith((b"<!doctype html", b"<html"))
 
 
+# Wave 47: the browser's columns, which nav converts HTML at (`shown_for_c`, `restyled_i`): 126
+# here (the whole screen); tests/desktop.py sets it to a window's columns before each step.
+COLS = [126]
+
+
 def render(ct, body, url):
     m = media(ct)
     path = urlsplit(url.decode()).path
     if m == b"text/x-doc" or path.endswith(".doc"):
         return body
     if is_html(ct, body):
-        return htmlmodel.page(body, url.decode())
+        return htmlmodel.page(body, url.decode(), columns=COLS[0])
     if m.startswith(b"text/") or m == b"":
         lines = body.replace(b"\r", b"").replace(b"\t", b"    ").split(b"\n")
         lines = [b" " + l if l.startswith(b"`") else l for l in lines]
@@ -892,7 +897,7 @@ def shown_for(url, status, ct, body):
         path = urlsplit(url.decode()).path
         if media(ct) != b"text/x-doc" and not path.endswith(".doc"):
             # Wave 29: nav's `scripts_begin`: the page's scripts run, the serialization shown.
-            return htmlmodel.page(scripted_html(body, [], url), url.decode())
+            return htmlmodel.page(scripted_html(body, [], url), url.decode(), columns=COLS[0])
     page = render(ct, body, url)
     return page if 200 <= status < 300 else b"# HTTP %d\n\n" % status + page
 
@@ -982,6 +987,7 @@ class Web(model.Browser):
         self.sheet_requests = []
         self.js = None   # wave 29: (address, source, clicks so far) of the scripted page shown
         self.kept_js = {}  # wave 29: (address, depth) -> source of the scripted pages left
+        self.src = None  # wave 47: (address, depth, HTML, sheet texts, import texts) of the HTML page shown (nav's page_html)
 
     def key(self, c):
         back = c == ord("b") and not self.editing and self.page.typing() is None and self.history
@@ -1011,7 +1017,11 @@ class Web(model.Browser):
         if node_id is not None:
             clicks.append(node_id)
         p = self.page
-        page = model.Page(p.target, htmlmodel.page(scripted_html(body, clicks, url), url.decode()), p.cols, p.rows)
+        html = scripted_html(body, clicks, url)
+        texts, imps = self.src[3:] if self.src is not None and self.src[0] == p.target else ([], [])
+        page = model.Page(p.target, htmlmodel.page(html, url.decode(), texts, columns=COLS[0], imps=imps), p.cols, p.rows)
+        if self.src is not None and self.src[0] == p.target:
+            self.src = (self.src[0], self.src[1], html, texts, imps)
         page.secure, page.top = p.secure, min(p.top, max(0, len(page.lines) - page.rows))
         page.sel = p.sel if p.sel is not None and p.sel < len(page.links) else None
         self.page = page
@@ -1071,6 +1081,11 @@ class Web(model.Browser):
         if LAST[0] is not None and 200 <= LAST[0][0] < 300 and is_html(LAST[0][1], LAST[0][2]) \
                 and has_inline_script(LAST[0][2]) and not got[1].startswith(b"# HTTP"):
             self.js = (got[0], LAST[0][2], [])
+        self.src = None
+        if LAST[0] is not None and 200 <= LAST[0][0] < 300 and is_html(LAST[0][1], LAST[0][2]) \
+                and media(LAST[0][1]) != b"text/x-doc" and not urlsplit(got[0].decode()).path.endswith(".doc"):
+            html = scripted_html(LAST[0][2], [], got[0]) if self.js is not None else LAST[0][2]
+            self.src = (got[0], len(self.history), html, [], [])
         if url.startswith((b"http://", b"https://")):
             self.sheets()
             self.pictures()
@@ -1113,10 +1128,12 @@ class Web(model.Browser):
                 imps.append((True, text))
             else:
                 imps.append((False, text))
+        if self.src is not None and self.src[0] == p.target:
+            self.src = (self.src[0], self.src[1], self.src[2], texts, [t for _, t in imps])
         if not any(allowed) and not any(ok for ok, _ in imps):
             return
         secure = p.secure
-        self.page = model.Page(p.target, htmlmodel.page(body, p.target.decode(), texts, imps=[t for _, t in imps]))
+        self.page = model.Page(p.target, htmlmodel.page(body, p.target.decode(), texts, columns=COLS[0], imps=[t for _, t in imps]))
         self.page.secure = secure
 
     def pictures(self):

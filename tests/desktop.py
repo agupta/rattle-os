@@ -38,7 +38,10 @@ Wave 21 (forms3): then /order.html, a form with a checkbox and a select: Space c
 Enter on the select gives its next option, the button sends exactly those values (dumps
 desktop3-h, -i). Wave 29 (pagescript): then tests/web.py's /script.html, a page whose script
 builds part of it; Enter on its button runs the click listener, which changes the heading and
-sets a timer the idle step runs (dumps desktop3-j, -k).
+sets a timer the idle step runs (dumps desktop3-j, -k). Wave 47 (wirecss): then /media.html,
+whose @media (max-width: 700px) rules do not apply at the window's 125 columns (1000 pixels);
+its window made narrower by its grip (62 columns, 496 pixels): the page is converted again at the
+new columns and the narrow rules apply (dumps desktop3-l, -m; the log line "converted again").
 
 The serial logs are build/desktop1.log and build/desktop2.log. Exit status 0 on a pass.
 """
@@ -68,6 +71,19 @@ Drink: <select name="drink"><option>Tea</option><option value="c">Coffee</option
 web.PAGES["/order.html"] = (b"200 OK", b"text/html", ORDER_HTML, b"")
 web.FORMS[b"/order.html"] = (b"/echo", True, [("user", "t", b"ann"), ("milk", "c", b"yes", False),
                                               ("drink", "o", [(b"Tea", b"Tea"), (b"Coffee", b"c")], 0), ("go", "s", b"Order")])
+# Wave 47 (wirecss): a page whose @media rules depend on the window's width, for a browser window
+# made narrower by its grip: converted again at the new columns (nav's `resize`, `relay`).
+MEDIA_HTML = b"""<!DOCTYPE html><html><head><title>Media</title><style>
+h1 { color: #2040c0 }
+@media (max-width: 700px) { h1 { color: #c03030 } .wide { display: none } }
+@media (min-width: 701px) { .narrow { display: none } }
+</style></head><body><h1>Media</h1>
+<p class="wide">This window is wider than 700 pixels.</p>
+<p class="narrow">This window is at most 700 pixels wide.</p>
+<p>Both widths show this line.</p>
+</body></html>
+"""
+web.PAGES["/media.html"] = (b"200 OK", b"text/html", MEDIA_HTML, b"")
 fetchrig = web.fetchrig                                      # the relay and the DNS answers
 bm = web.model                                               # the browse demo's model (layout, font, keys)
 deskm = module("deskmodel", "system/desk/demo/session.py")   # the desk
@@ -256,11 +272,40 @@ class Browser(web.Web):
         self.page = bm.fit(self.page, self.cols, self.rows)
 
     def resize(self, w, h):
+        """nav's `resize`: laid out again at the window's columns and rows; (wave 47) if the columns
+        changed and the page shown is HTML from a response (with the sheets got for it), converted
+        again at the new columns (`relay`, browse's `restyle`: the top line stays in its block).
+        True if it was converted again."""
+        before = self.cols
         self.w, self.h = w, h
         self.cols, self.rows = cells(w, h)
-        self.page = bm.fit(self.page, self.cols, self.rows)
+        p = bm.fit(self.page, self.cols, self.rows)
+        self.page = p
+        src = self.src
+        if self.cols == before or src is None or src[0] != p.target or src[1] != len(self.history):
+            return False
+        q = bm.Page(p.target, web.htmlmodel.page(src[2], p.target.decode(), src[3], columns=self.cols, imps=src[4]), self.cols, self.rows)
+        q.secure, q.pics = p.secure, list(p.pics)
+        q.lines = bm.layout(bm.parse(q.data), q.cols, [], bm.sizes_of(q.cols, q.pics))
+        q.top = min(bm.block_start(q.lines, bm.block_of(p.lines, p.top)), max(0, len(q.lines) - q.rows))
+        q.sel = p.sel if p.sel is not None and p.sel < len(q.links) else None
+        self.page = q
+        return True
+
+    def key(self, c):
+        web.COLS[0] = self.cols
+        return web.Web.key(self, c)
+
+    def mouse(self, x, y, click):
+        web.COLS[0] = self.cols
+        return web.Web.mouse(self, x, y, click)
+
+    def activate(self, j):
+        web.COLS[0] = self.cols
+        return web.Web.activate(self, j)
 
     def load(self, target):
+        web.COLS[0] = self.cols
         url = web.resolve(self.page.target, target)
         if url.startswith(b"store:"):
             self.loads.append((target, url))
@@ -276,6 +321,7 @@ class Browser(web.Web):
         self.page = bm.fit(self.page, self.cols, self.rows)
 
     def submit(self, j):
+        web.COLS[0] = self.cols
         web.Web.submit(self, j)
         self.page = bm.fit(self.page, self.cols, self.rows)
 
@@ -442,8 +488,10 @@ class Model:
                     self.d.find(wid).s = self.terms[wid].resize(e[1], e[2])
                 elif wid in self.webs:
                     n, b = self.webs[wid]
-                    b.resize(e[1], e[2])
+                    relaid = b.resize(e[1], e[2])
                     self.laid.append("desktop: web %d: laid out at %d x %d\n" % (n, b.cols, b.rows))
+                    if relaid:   # wave 47: an HTML page converted again at the new columns
+                        self.laid.append("desktop: web %d: converted again at %d columns\n" % (n, b.cols))
                     self.d.find(wid).s = Size(e[1], e[2])
             elif wid in self.terms and e[0] == "typed":
                 self.terms[wid].key(self.shell, e[1])
@@ -665,6 +713,13 @@ def third_session():
         ("dump", "j"),
         ("keys", ["n", "ret"], ["desktop: web 1: console: clicked\n", "desktop: web 1: console: timer\n"]),
         ("dump", "k"),
+        # Wave 47 (wirecss): a page with @media (max-width) rules, then its window made narrower by
+        # its grip: laid out and converted again at 62 columns (496 pixels), so the narrow rules apply.
+        ("keys", ["g"] + typed(SITE + "/media.html") + ["ret"],
+         ["desktop: web 1: got %s/media.html (Media) not-secure\n" % SITE]),
+        ("dump", "l"),
+        ("grip", 1, -500, 0),
+        ("dump", "m"),
     ]
 
 
@@ -897,6 +952,7 @@ def main():
     # Wave 21: the checkbox checked, the select's second option: exactly the values shown.
     requests.append(post(web.form_body([(b"user", b"ann"), (b"milk", b"yes"), (b"drink", b"c"), (b"go", b"Order")])))
     requests.append(b"GET /script.html HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n")
+    requests.append(b"GET /media.html HTTP/1.1\r\nHost: www.web.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n")   # wave 47
     checks = [
         (ok1, "the first boot went as the model says"),
         (ok2, "the second boot went as the model says"),

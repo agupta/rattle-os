@@ -336,6 +336,44 @@ for plain steps only; imported sheets' own `@import`s are not followed (html rea
 imports are listed once per page, so a script that changes the page's sheets after they were
 listed does not change the list.
 
+### The browser's columns (wave 47, wirecss item 3: `specs/Render.antt`, `src/render.rt`, `Session::resize`)
+
+HTML is converted for the browser's text column, so a sheet's `@media (max-width: …)` (and `vw`)
+see the window's width (html's `page_c`: 8 CSS pixels a cell): a response is shown with
+`shown_for_c(browser.columns(), url, r)` (`render_c`: `html::page_c(body, url, [], columns)`);
+the sheets' and the scripts' conversions use `browser.columns()` too (`restyled_i`, above). When
+`resize` changes the browser's columns and the page shown is HTML from a response (`page_html`,
+same address and depth, and the sheets were got for it), it converts that HTML again at the new
+columns with the sheet and import texts (`relay`) and shows it in place (`browse.restyle`), and
+returns true; desktop's browser windows log "converted again at N columns". (browse/web's window
+is the whole screen: 126 columns, so its pages are unchanged; html's `document-c-126` says
+`to_document_c 126 = to_document_x`.)
+
+Proved:
+- **Restated:** `ShowsDone` and `ShowsResponse` (`fetch_step`'s `done` and `shown`): the page is
+  `fresh_in b url (shown_for_c b.columns url r)` (was `shown_for url r`). `ShowsHtml`
+  (`fetch_step`'s `html`): `parse b'.page.bytes ≡ status_doc r.status (html_page_c b.columns
+  r.body url)` and its lines that laid out (was `html_page r.body url`); on a success its words
+  are `hwords (visible_c b.columns [] (tokenize r.body))` (was `visible`), by html's
+  `document-text-c`; the links clause is unchanged (html's `document-links-c`). Lemmas
+  `shown-html-c`, `status-links-c`, `done-html` (`lemmas/Html.antt`).
+- `render_c ≡ specs.render_c`, `shown_for_c ≡ specs.shown_for_c` (new).
+- `resize` (**restated**; it now returns whether it converted again): `browser`: `result ≡ false
+  → new.browser ≡ browse.resize old.browser columns rows` (was unconditional); `relaid` (new):
+  `result ≡ true →` for some control values `fs`, `new.browser ≡ browse.restyle (browse.resize
+  old.browser columns rows) (restyled_i (browse.resize old.browser columns rows).columns
+  old.browser.page.target old.sheet_texts old.import_texts old.page_html) fs`; `rest` (new):
+  nothing but the browser changes; `kept`, `shared` as before. `relay` has the same `shown`
+  statement for the browser as it is.
+
+Only tested: `tests/desktop.py`'s third boot (dumps desktop3-l and -m: /media.html at 125
+columns, then its window made narrower by its grip to 62 columns: the `max-width: 700px` rules
+apply, pixel-checked against html's model at those columns). Not established: `resize` says
+nothing about when it converts again (only what it shows if it does); the pages on the history
+are laid out again when they come back (browse) but not converted again; a TLS step's page is
+converted at the same columns (`ShowsResponse` covers it) but `ShowsHtml` is stated for plain
+steps only, as before.
+
 ### Scripts (wave 29, pagescript: `specs/Scripts.antt`, `src/scripts.rt`)
 
 An HTML page with inline scripts runs them. The session keeps one script engine and tree
@@ -986,6 +1024,15 @@ clauses still held and only the property clauses could catch it.
 | `script_next`, `allowed` (wave 38) | a script's address fetched without `img_allowed` | fails: `returns-then-clause-allowed` |
 | `script_net`, `refused` (wave 38) | the mark cleared only past 1000 refusals | fails: `returns-clause-refused` |
 | `req_status`, `padlock` (wave 38) | a request redirected off the origin marks the page secure | fails: `returns-then-not-fine-clause-padlock` |
+| `take_import`, `texts` (wave 47) | the body stored as an empty text | fails: `images-impl-Session-take_import` |
+| `imp_url` (wave 47) | a linked sheet's @import resolved against the page, not the sheet | fails: `images-imp_url` |
+| `image_next`, `import` (wave 47) | the fetch tagged with import j + 1 | fails: `images-impl-Session-image_next` |
+| `sheets_end`, `done` (wave 47) | the sheet texts passed as the imported texts | fails: `images-impl-Session-sheets_end` |
+| `render_c` (wave 47) | HTML converted at 126 columns whatever the browser's | fails: `render-render_c` |
+| `fetch_step` `done`/`shown` (wave 47) | `step_load` shows the response at 126 columns | fails: `session-impl-Session-step_load` |
+| `relay`, `shown` (wave 47) | the import texts passed as the sheet texts | fails: `scripts-impl-Session-relay` |
+| `resize`, `relaid` (wave 47) | true returned whether or not `relay` converted | fails: `session-impl-Session-resize` |
+| `resize`, `browser` (wave 47) | `relay` called before the browser is resized | fails: `session-impl-Session-resize` |
 
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.
