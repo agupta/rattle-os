@@ -411,19 +411,20 @@ def is_content(name):
 
 # ---- Select.antt
 
-NEVER_SEL = ([(0, [("never",)], [])], 0)
+NEVER_SEL = ([(0, [("never",)], [], [])], 0)
 
 class Sp:
     def __init__(self, out):
         self.out, self.parts, self.cur, self.comb, self.mode = out, [], [], 0, 0
         self.buf, self.aname, self.aop, self.q, self.depth = b"", b"", 0, 0, 0
         self.nots, self.elt, self.fname = [], 0, b""
+        self.fns = []   # (wave 61) (k, an, a, bn, b, alts): 0 :is, 1 :where, 2 :nth-child(of S)
 
-def cempty(s): return not s.cur and not s.nots
+def cempty(s): return not s.cur and not s.nots and not s.fns
 
 def push_part(s):
     if not cempty(s):
-        s.parts = s.parts + [(s.comb, s.cur, s.nots)]; s.cur = []; s.nots = []
+        s.parts = s.parts + [(s.comb, s.cur, s.nots, s.fns)]; s.cur = []; s.nots = []; s.fns = []
 
 def end_sel(s):
     invalid = s.mode == 14 or (cempty(s) and s.comb >= 2)
@@ -433,7 +434,7 @@ def end_sel(s):
     s.__dict__.update(n.__dict__)
 
 def go_bad(s):
-    s.depth = 1 if 5 <= s.mode <= 12 else 0
+    s.depth = 1 if 5 <= s.mode <= 13 else 0
     s.q = s.q if s.mode == 11 else 0
     s.mode = 14
 
@@ -488,8 +489,12 @@ def fin_name(s):
 
 PSEUDO = {b"link": "link", b"first-child": "first", b"last-child": "last", b"only-child": "only", b"root": "root",
           b"checked": "checked", b"disabled": "disabled"}
+STATES = [b"hover", b"focus", b"focus-visible", b"focus-within", b"active", b"target", b"visited", b"empty",
+          b"enabled", b"required", b"optional", b"placeholder-shown", b"any-link"]
+for _k, _n in enumerate(STATES): PSEUDO[_n] = ("state", _k)
 
 def elt_of(n): return {b"before": 1, b"after": 2}.get(n, 0)
+def elt_of2(n): return {b"before": 1, b"after": 2, b"placeholder": 3, b"selection": 4, b"marker": 5}.get(n, 0)
 
 def set_elt(s, e):
     if cempty(s): s.cur = [("any",)]
@@ -498,12 +503,14 @@ def set_elt(s, e):
 def fin_pseudo(s):
     if ident_ok(s.buf):
         if elt_of(s.buf): set_elt(s, elt_of(s.buf))
-        else: s.cur = s.cur + [(PSEUDO.get(s.buf, "never"),)]; s.mode = 0
+        else:
+            x = PSEUDO.get(s.buf, "never")
+            s.cur = s.cur + [x if isinstance(x, tuple) else (x,)]; s.mode = 0
     else:
         go_bad(s)
 
 def fin_pelt(s):
-    if elt_of(s.buf): set_elt(s, elt_of(s.buf))
+    if elt_of2(s.buf): set_elt(s, elt_of2(s.buf))
     else: go_bad(s)
 
 def nth_of(b):
@@ -540,8 +547,11 @@ def fin_fn(s):
 def attr12(s, b):
     if is_ws(b): return
     if b == 93 and ident_ok(s.aname):
-        x = ({1: "eq", 2: "incl", 3: "pre", 4: "suf", 5: "sub"}.get(s.aop, "dash"), s.aname, s.buf)
+        if s.aop >= 10: x = ("attri", s.aop - 10, s.aname, lows(s.buf))
+        else: x = ({1: "eq", 2: "incl", 3: "pre", 4: "suf", 5: "sub"}.get(s.aop, "dash"), s.aname, s.buf)
         s.cur = s.cur + [x]; s.aname = b""; s.buf = b""; s.mode = 0
+    elif b in (105, 73) and s.mode == 12 and s.aop <= 6: s.mode, s.aop = 13, s.aop + 10
+    elif b in (115, 83) and s.mode == 12: s.mode = 13
     else:
         bad(s, b)
 
@@ -590,7 +600,7 @@ def sel_step1(s, b):
         if b == s.q: s.mode, s.q = 12, 0
         elif b in (92, 10): bad(s, b)
         else: s.buf += bytes([b])
-    elif m == 12: attr12(s, b)
+    elif m in (12, 13): attr12(s, b)
     elif m == 15:
         if s.q > 0:
             s.buf += bytes([b])
@@ -620,14 +630,35 @@ def sel_list1(b):
     for c in b: sel_step1(s, c)
     return sel_finish(s)
 
+def strict_alts(sels):
+    alts = []
+    for parts, elt in sels:
+        if len(parts) == 1 and elt == 0 and not parts[0][3]: alts.append(parts[0][1])
+        else: return None
+    return alts
+
+def ofpos(b):
+    for i in range(len(b)):
+        if lower(b[i]) == 111 and lower(byte(b, i + 1)) == 102: return i
+    return len(b)
+
 def sel_step(s, b):
     if s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname == b"not":
-        alts = []
-        for parts, elt in sel_list1(s.buf):
-            if len(parts) == 1 and elt == 0: alts.append(parts[0][1])
-            else: alts = None; break
+        alts = strict_alts(sel_list1(s.buf))
         if alts is None: go_bad(s)
         else: s.nots = s.nots + [alts]; s.mode, s.buf = 0, b""
+    elif s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname in (b"is", b"where"):
+        alts = [parts[0][1] for parts, elt in sel_list1(s.buf) if len(parts) == 1 and elt == 0 and not parts[0][3]]
+        s.fns = s.fns + [(1 if s.fname == b"where" else 0, False, 0, False, 0, alts)]; s.mode, s.buf = 0, b""
+    elif s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname == b"nth-child" and ofpos(s.buf) < len(s.buf):
+        i = ofpos(s.buf)
+        if i > 0 and is_ws(s.buf[i - 1]) and is_ws(byte(s.buf, i + 2)):
+            t = nth_of(s.buf[:i])
+            alts = None if t is None else strict_alts(sel_list1(s.buf[i + 2:]))
+            if alts is None: go_bad(s)
+            else: s.fns = s.fns + [(2,) + t + (alts,)]; s.mode, s.buf = 0, b""
+        else:
+            go_bad(s)
     else:
         sel_step1(s, b)
 
@@ -772,6 +803,7 @@ class Lx:
         self.vars, self.root = {}, False
         self.pv = False  # (wave 42) per-element mode
         self.bx = False  # (wave 46) box mode
+        self.b3 = False  # (wave 61) box3 mode
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
@@ -811,6 +843,8 @@ class Lx:
         if self.root and not self.inline and len(n) >= 3 and n[:2] == b"--": self.vars[n] = self.val
         self.buf = self.val = b""
 
+    def dfun(self): return decl_3 if self.b3 else (decl_b if self.bx else decl_of)
+
     def end_decl_v(self):
         """(Wave 42) Sheet.antt end_decl_v: custom properties (21) and declarations with var() (kind 4)
         are kept with their texts for the cascade."""
@@ -822,14 +856,14 @@ class Lx:
             body = self.val[:self.val.rindex(b"!")] if imp else self.val
             self.decls = self.decls + [(21, 0, i, imp)]
             self.texts = self.texts + [n, body]
-        elif sub(1, {}, self.val) is None:
-            ps = [d[0] for d in (decl_b if self.bx else decl_of)(self.buf, b"inherit")]
+        elif sub(1, {}, self.val) is None or (self.b3 and needs_t(self.buf, self.val)):
+            ps = [d[0] for d in self.dfun()(self.buf, b"inherit")]
             if not self.inline and is_content(self.buf): ps.append(20)
             self.decls = self.decls + [(p, 4, i, imp) for p in ps]
             self.texts = self.texts + [self.buf, self.val]
         else:
             c = content_val(self.val) if not self.inline and is_content(self.buf) else None
-            self.decls = self.decls + (decl_b if self.bx else decl_of)(self.buf, self.val)
+            self.decls = self.decls + self.dfun()(self.buf, self.val)
             if c is not None:
                 self.decls = self.decls + [(20, 0, i, c[1])]
                 self.texts = self.texts + [c[0]]
@@ -896,11 +930,12 @@ class Lx:
             self.slash = b == 47
             self.structural(b)
 
-def run(b, width=COLUMN_PX, pv=False, bx=False):
+def run(b, width=COLUMN_PX, pv=False, bx=False, b3=False):
     if b.startswith(b"\xef\xbb\xbf"): b = b[3:]
     s = Lx(width)
     s.pv = pv
     s.bx = bx
+    s.b3 = b3
     for c in b: s.step(c)
     if s.mode == 3: s.close_rule()
     elif s.mode == 4: s.end_decl(); s.close_rule()
@@ -952,7 +987,32 @@ def simple_ok(x, e, c, r):
         if k == "suf": return len(w) > 0 and v.endswith(w)
         if k == "sub": return len(w) > 0 and w in v
         return v == w or v.startswith(w + b"-")
-    if k == "link": return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None
+    if k == "link": return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None and \
+        attr_value(attrs, bytes([0, 6])) is None
+    if k == "state":
+        st = x[1]
+        if st <= 7: return attr_value(attrs, bytes([0, st])) is not None
+        if st == 8: return tag in (b"button", b"input", b"select", b"textarea", b"optgroup", b"option", b"fieldset") \
+            and attr_value(attrs, b"disabled") is None
+        if st in (9, 10):
+            return tag in (b"input", b"select", b"textarea") and (attr_value(attrs, b"required") is not None) == (st == 9)
+        if st == 11:
+            if attr_value(attrs, b"placeholder") is None: return False
+            if tag == b"input": return not attr_value(attrs, b"value")
+            return tag == b"textarea" and attr_value(attrs, bytes([0, 7])) is not None
+        if st == 12: return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None
+        return False
+    if k == "attri":
+        _, op, n, w = x
+        v = attr_value(attrs, n)
+        if v is None: return False
+        v = lows(v)
+        if op == 1: return v == w
+        if op == 2: return len(w) > 0 and not any(is_ws(c) for c in w) and w in _tokens(v)
+        if op == 3: return len(w) > 0 and v.startswith(w)
+        if op == 4: return len(w) > 0 and v.endswith(w)
+        if op == 5: return len(w) > 0 and w in v
+        return v == w or v.startswith(w + b"-")
     if k == "first": return index == 0
     if k == "last": return c > 0 and index + 1 == c
     if k == "only": return c == 1 and index == 0
@@ -975,10 +1035,21 @@ def simple_ok(x, e, c, r):
         return (i - bv) % av == 0 and (i - bv) // av >= 0
     return False
 
-def part_ok(p, e, c, r):
-    comb, simples, nots = p
-    return all(simple_ok(x, e, c, r) for x in simples) and \
-        not any(all(simple_ok(x, e, c, r) for x in alt) for g in nots for alt in g)
+def any_alt(g, e, c, r): return any(all(simple_ok(x, e, c, r) for x in alt) for alt in g)
+
+def part_ok(p, e, bef, c, r):
+    comb, simples, nots, fns = p
+    if not (all(simple_ok(x, e, c, r) for x in simples) and not any(any_alt(g, e, c, r) for g in nots)): return False
+    for k, an, a, bn, b, alts in fns:
+        if not any_alt(alts, e, c, r): return False
+        if k == 2:
+            if len(bef) != e[4]: return False
+            i = 1 + sum(1 for x in bef if any_alt(alts, x, c, False))
+            av, bv = (-a if an else a), (-b if bn else b)
+            if av == 0:
+                if i != bv: return False
+            elif not ((i - bv) % av == 0 and (i - bv) // av >= 0): return False
+    return True
 
 def kin_at(kin, j): return kin[j] if j < len(kin) else ([], 0)
 
@@ -987,7 +1058,7 @@ def sk(parts, k, e, bef, cnt, up, ks):
     up the elements above it and ks their kin."""
     if k == 0: return True
     p = parts[k - 1]
-    if not part_ok(p, e, cnt, len(up) == 0): return False
+    if not part_ok(p, e, bef, cnt, len(up) == 0): return False
     if k - 1 == 0: return True
     comb = p[0]
     if comb == 2:
@@ -1022,16 +1093,24 @@ def sp_simples(t, simples):
 
 def pack(t): return min(t[0], 1023) * 1048576 + min(t[1], 1023) * 1024 + min(t[2], 1023)
 
+def best_alt(g):
+    best = (0, 0, 0)
+    for alt in g:
+        u = sp_simples((0, 0, 0), alt)
+        if pack(u) > pack(best): best = u
+    return best
+
 def specificity(sel):
     t = (0, 0, 0)
-    for _, simples, nots in sel[0]:
+    for _, simples, nots, fns in sel[0]:
         t = sp_simples(t, simples)
         for g in nots:
-            best = (0, 0, 0)
-            for alt in g:
-                u = sp_simples((0, 0, 0), alt)
-                if pack(u) > pack(best): best = u
+            best = best_alt(g)
             t = (t[0] + best[0], t[1] + best[1], t[2] + best[2])
+        for f in fns:
+            if f[0] == 1: continue
+            best = best_alt(f[5])
+            t = (t[0] + best[0], t[1] + best[1] + (1 if f[0] == 2 else 0), t[2] + best[2])
     return pack(t)
 
 def rule_match(sels, path, kin=()):
@@ -1179,6 +1258,9 @@ def simple_text(x):
     if k == "nthl":
         _, an, a, bn, b = x
         return b":nth-last-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
+    if k == "state": return b":" + STATES[x[1]]
+    if k == "attri":
+        return b"[" + x[2] + [b"=", b"~=", b"^=", b"$=", b"*=", b"|="][x[1] - 1] + quoted(x[3]) + b" i]"
     names = {"link": b"link", "first": b"first-child", "last": b"last-child", "only": b"only-child", "root": b"root",
              "checked": b"checked", "disabled": b"disabled"}
     return b":" + names.get(k, b"never")
@@ -1186,12 +1268,19 @@ def simple_text(x):
 def sel_text(sel):
     parts, elt = sel
     out = b""
-    for comb, simples, nots in parts:
+    def alts_t(g): return b", ".join(b"".join(simple_text(x) for x in alt) for alt in g)
+    for comb, simples, nots, fns in parts:
         if out: out += {2: b" > ", 3: b" + ", 4: b" ~ "}.get(comb, b" ")
         out += b"".join(simple_text(x) for x in simples)
         for g in nots:
-            out += b":not(" + b", ".join(b"".join(simple_text(x) for x in alt) for alt in g) + b")"
-    return out + {1: b"::before", 2: b"::after"}.get(elt, b"")
+            out += b":not(" + alts_t(g) + b")"
+        for k, an, a, bn, b, alts in fns:
+            if k == 2:
+                out += b":nth-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d of " % b \
+                    + alts_t(alts) + b")"
+            else:
+                out += (b":where(" if k == 1 else b":is(") + (alts_t(alts) if alts else b"* *") + b")"
+    return out + {1: b"::before", 2: b"::after", 3: b"::placeholder", 4: b"::selection", 5: b"::marker"}.get(elt, b"")
 
 def print_sheet(rules):
     out = b""
@@ -1723,3 +1812,776 @@ BSTYLE_FIELDS = ["display", "width", "height", "min_width", "max_width", "min_he
                  "padding_left", "border_top", "border_right", "border_bottom", "border_left", "border_box",
                  "text_align", "line_height", "font_size", "bold", "white_space", "color", "background",
                  "border_color", "list_style", "list_number"]
+
+# ---- (Wave 61) Math.antt: math functions, written with signed Python integers (the spec keeps
+# sign and magnitude apart). A value is ("n", x), ("l", p, x), ("min"/"max", p, x) or None.
+
+MCAP = 10 ** 9
+def mc(v): return max(-MCAP, min(MCAP, v))
+def tq(a, b):  # a / b toward zero
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b > 0) else -q
+
+def munit(fs, rfs, vw, vh, u, m):
+    t = {b"": (0, m), b"%": (2, m), b"px": (1, m), b"em": (1, m * fs // 100), b"rem": (1, m * rfs // 100),
+         b"ex": (1, m * fs // 200), b"ch": (1, m * fs // 200), b"vw": (1, m * vw // 100), b"vh": (1, m * vh // 100),
+         b"vmin": (1, m * min(vw, vh) // 100), b"vmax": (1, m * max(vw, vh) // 100), b"pt": (1, m * 4 // 3),
+         b"pc": (1, m * 16), b"in": (1, m * 96), b"cm": (1, m * 4800 // 127), b"mm": (1, m * 480 // 127),
+         b"q": (1, m * 120 // 127)}
+    return t.get(u)
+
+def mnum(ctx, w):
+    n = bnum(w)
+    if n[0] not in (2, 4, 5): return None
+    km = munit(*ctx, n[5], capm(n[2] * 100 + n[3]))
+    if km is None: return None
+    v = min(km[1], MCAP) * (-1 if n[1] else 1)
+    return ("n", v) if km[0] == 0 else (("l", v, 0) if km[0] == 2 else ("l", 0, v))
+
+def madd(op, a, b):
+    if a is None or b is None: return None
+    s = -1 if op == 2 else 1
+    if a[0] == "n" and b[0] == "n": return ("n", mc(a[1] + s * b[1]))
+    if a[0] == "l" and b[0] == "l": return ("l", mc(a[1] + s * b[1]), mc(a[2] + s * b[2]))
+    return None
+
+def mscale(op, v, n):
+    f = (lambda m: mc(tq(m * n, 100))) if op == 3 else (lambda m: mc(tq(m * 100, n)) if n != 0 else 0)
+    return (v[0],) + tuple(f(m) for m in v[1:])
+
+def mop(op, a, b):
+    if a is None or b is None: return None
+    if b[0] == "n" and a[0] in ("n", "l") and (op == 3 or b[1] != 0): return mscale(op, a, b[1])
+    if op == 3 and a[0] == "n" and b[0] == "l": return mscale(3, b, a[1])
+    return None
+
+def mmm(f, a, b):
+    if a is None or b is None: return None
+    lo = f == "min"
+    pick = (lambda x, y: a if (x <= y) == lo else b)
+    if a[0] == "n" and b[0] == "n": return pick(a[1], b[1])
+    if a[0] == "l" and b[0] == "l":
+        if a[1] == 0 and b[1] == 0: return pick(a[2], b[2])
+        if a[2] == 0 and b[2] == 0: return pick(a[1], b[1])
+        if a[1] == 0 and b[2] == 0: return (f, b[1], a[2])
+        if a[2] == 0 and b[1] == 0: return (f, a[1], b[2])
+    return None
+
+def mtoks(w):
+    out, cur, ok = [], bytearray(), True
+    def flush():
+        nonlocal cur
+        if cur:
+            out.append(("+",) if cur == b"+" else (("-",) if cur == b"-" else ("num", bytes(cur))))
+            cur = bytearray()
+    for c in w:
+        if is_letter(c) or is_digit(c) or c in (46, 37, 43, 45): cur.append(lower(c))
+        elif c == 40: out.append(("(", bytes(cur))); cur = bytearray()
+        elif is_ws(c): flush()
+        elif c in (44, 41, 42, 47): flush(); out.append((chr(c),))
+        else: ok = False
+    flush()
+    return out if ok else None
+
+FCODE = {b"": "calc", b"calc": "calc", b"min": "min", b"max": "max", b"clamp": "clamp"}
+
+def mval(ctx, w):
+    """Recursive descent over the tokens (the spec runs a stack machine)."""
+    toks = mtoks(w)
+    if toks is None: return None
+    pos = 0
+    class Bad(Exception): pass
+    def peek(): return toks[pos] if pos < len(toks) else None
+    def take():
+        nonlocal pos
+        t = peek()
+        if t is None: raise Bad()
+        pos += 1
+        return t
+    def operand():
+        t = take()
+        if t[0] == "num": return mnum(ctx, t[1])
+        if t[0] == "(":
+            f = FCODE.get(t[1])
+            if f is None: raise Bad()
+            args = [expr()]
+            while peek() == (",",):
+                take(); args.append(expr())
+            if take() != (")",): raise Bad()
+            if f == "calc": 
+                if len(args) != 1: raise Bad()
+                return args[0]
+            if f == "clamp":
+                if len(args) != 3: return None
+                return mmm("max", args[0], mmm("min", args[1], args[2]))
+            v = args[0]
+            for a in args[1:]: v = mmm(f, v, a)
+            return v
+        raise Bad()
+    def term():
+        v = operand()
+        while peek() in (("*",), ("/",)):
+            op = 3 if take() == ("*",) else 4
+            v = mop(op, v, operand())
+        return v
+    def expr():
+        v = term()
+        while peek() in (("+",), ("-",)):
+            op = 1 if take() == ("+",) else 2
+            v = madd(op, v, term())
+        return v
+    try:
+        v = expr()
+        if pos != len(toks): return None
+        return v
+    except Bad:
+        return None
+
+def is_mword(w):
+    if any(w.startswith(p) for p in (b"calc(", b"min(", b"max(", b"clamp(")): return True
+    n = bnum(w)
+    return n[0] in (2, 4, 5) and n[5] in (b"vmin", b"vmax")
+
+
+# ---- (Wave 61) X3.antt: box3 mode's other properties. The keyword and name tables are shared with
+# model/gen_x3.py (data); the reading below is written again from the spec.
+import gen_x3 as _X
+X3NAMES = dict((n.encode(), c) for n, c in _X.names_table())
+X3KW = {t: {w.encode(): i for i, w in enumerate(ws)} for t, ws in _X.TABLES.items()}
+X3WS = {w.encode(): v for w, v in _X.WS}
+X3LONG = {c: r for c, _, r, _ in _X.LONG}
+X3INH = set(c for c, _, _, i in _X.LONG if i)
+X3T = set(c for c, _, r, _ in _X.LONG if r == "t")
+MPROP3 = set(_X.MPROPS3)
+
+def nnum(w):
+    n = bnum(w)
+    return capm(n[2] * 100 + n[3]) if n[0] in (2, 4, 5) and n[5] == b"" and not n[1] else None
+
+def iword(w):
+    n = bnum(w)
+    return lenv(n[1], 10, n[2]) if n[0] == 2 else None
+
+def basis_w(w): return 20 * 2 ** 24 if w == b"content" else bword(1, w)
+def gap_w(w): return 9 * 2 ** 24 if w == b"normal" else bword(3, w)
+def sp_w(w): return lval(4, bnum(w))
+def ostyle_w(w): return 10 if w == b"auto" else BSTYLE.get(w)
+
+def clamp_w(w):
+    if w == b"none": return 0
+    n = bnum(w)
+    return n[2] if n[0] == 2 and not n[1] and n[2] > 0 else None
+
+def kwf(p, w, o):
+    if o is None: return None
+    return None if w == b"auto" and p in (82, 151) else o
+
+def ratio(a, b): return capm(a * 10000 // b) if a > 0 and b > 0 else None
+
+def ar_ws(ws):
+    if len(ws) == 1:
+        if ws[0] == b"auto": return 0
+        a = nnum(ws[0])
+        return None if a is None else ratio(a, 100)
+    if len(ws) == 3 and ws[1] == b"/":
+        a, b = nnum(ws[0]), nnum(ws[2])
+        return None if a is None or b is None else ratio(a, b)
+    return None
+
+def gl_n(neg, n): return None if n == 0 or n >= 1000 else (1000 - n if neg else 1000 + n)
+
+def line1(w):
+    if w == b"auto": return 0
+    n = bnum(w)
+    return gl_n(n[1], n[2]) if n[0] == 2 else None
+
+def line_ws(ws):
+    if len(ws) == 1: return line1(ws[0])
+    if len(ws) == 2 and ws[0] == b"span":
+        n = bnum(ws[1])
+        if n[0] == 2 and not n[1] and 0 < n[2] < 1000: return 2000 + n[2]
+    return None
+
+def gflow_ws(ws):
+    t = X3KW["gflow"]
+    if len(ws) == 1: return t.get(ws[0])
+    if len(ws) == 2 and ws[0] in t and ws[1] in t:
+        a, b = t[ws[0]], t[ws[1]]
+        if a == 2 and b < 2: return b + 2
+        if b == 2 and a < 2: return a + 2
+    return None
+
+def x3long1(p, w):
+    r = X3LONG.get(p)
+    if r is None or r in ("ar", "line"): return None
+    if r == "t": return (5, 0)
+    if isinstance(r, tuple) and r[0] == "k": return val0(kwf(p, w, X3KW[r[1]].get(w)))
+    if isinstance(r, tuple) and r[0] == "l": return val0(bword(r[1], w))
+    if r == "colour": return bcolour(w)
+    return val0({"n": nnum, "i": iword, "basis": basis_w, "gapw": gap_w, "sp": sp_w, "ostyle": ostyle_w,
+                 "clamp": clamp_w}[r](w))
+
+def x3long(p, ws):
+    if p == 120: return val0(ar_ws(ws))
+    if 147 <= p <= 150: return val0(line_ws(ws))
+    if p == 144: return val0(gflow_ws(ws))
+    return x3long1(p, ws[0]) if len(ws) == 1 else None
+
+def binh3(p): return binherited(p) or p in X3INH
+
+def bwide3(p, ws):
+    if len(ws) != 1: return None
+    if ws[0] == b"inherit": return (1, 0)
+    if ws[0] == b"initial": return (2, 0)
+    if ws[0] == b"unset": return (1 if binh3(p) else 2, 0)
+    return None
+
+def one3(p, imp, v): return [] if v is None else [(p, v[0], v[1], imp)]
+
+def rword(r, i, w):
+    if r == 0: return bword(0, w)
+    if r == 1: return bword(3, w)
+    if r == 2: return gap_w(w)
+    if r == 3: return sp_w(w)
+    if r == 4: return X3KW["ac"].get(w) if i == 0 else X3KW["jc"].get(w)
+    if r == 5: return kwf(83, w, X3KW["ai"].get(w)) if i == 0 else kwf(152, w, X3KW["ji"].get(w))
+    return kwf(82, w, X3KW["ai"].get(w)) if i == 0 else kwf(151, w, X3KW["ji"].get(w))
+
+def pair3(r, a, b, ws, imp):
+    ok = (len(ws) == 1 and rword(r, 0, ws[0]) is not None and rword(r, 1, ws[0]) is not None) or \
+         (len(ws) == 2 and rword(r, 0, ws[0]) is not None and rword(r, 1, ws[1]) is not None)
+    va = val0(rword(r, 0, ws[0])) if ok else None
+    vb = val0(rword(r, 1, ws[0 if len(ws) == 1 else 1])) if ok else None
+    return one3(a, imp, opt_or(bwide3(a, ws), va)) + one3(b, imp, opt_or(bwide3(b, ws), vb))
+
+def slash_at(ws): return ws.index(b"/") if b"/" in ws else len(ws)
+
+def gline3(a, b, ws, imp):
+    kv = bwide3(a, ws)
+    if kv is not None: return one3(a, imp, kv) + one3(b, imp, kv)
+    i = slash_at(ws)
+    st = line_ws(ws[:i])
+    if st is None: return []
+    if i == len(ws): return one3(a, imp, (0, st)) + one3(b, imp, (0, 0))
+    e = line_ws(ws[i + 1:])
+    return [] if e is None else one3(a, imp, (0, st)) + one3(b, imp, (0, e))
+
+def garea3(ws, imp):
+    kv = bwide3(149, ws)
+    if kv is not None: return [(p, kv[0], kv[1], imp) for p in (149, 147, 150, 148)]
+    n = len(ws)
+    ok = all(w == b"/" or line1(w) is not None for w in ws) and n % 2 == 1 and n <= 7 and ws[0] != b"/" and \
+        all(ws[k] == b"/" for k in (1, 3, 5) if k < n)
+    if not ok: return []
+    return [(p, 0, line1(ws[2 * i]) if 2 * i < n else 0, imp) for i, p in enumerate((149, 147, 150, 148))] \
+        if all(2 * i >= n or line1(ws[2 * i]) is not None for i in range(4)) else []
+
+def fflow3(ws, imp):
+    kv = bwide3(79, ws)
+    if kv is not None: return one3(79, imp, kv) + one3(80, imp, kv)
+    D, W = X3KW["fdir"], X3KW["fwrap"]
+    ok = (len(ws) == 1 and (ws[0] in D or ws[0] in W)) or \
+         (len(ws) == 2 and ((ws[0] in D and ws[1] in W) or (ws[0] in W and ws[1] in D)))
+    if not ok: return []
+    d = next((D[w] for w in ws[:2] if w in D), 0)
+    wr = next((W[w] for w in ws[:2] if w in W), 0)
+    return [(79, 0, d, imp), (80, 0, wr, imp)]
+
+def flex3d(ws, imp):
+    kv = bwide3(85, ws)
+    if kv is not None: return [(p, kv[0], kv[1], imp) for p in (85, 86, 87)]
+    def f(g, sh, b): return [(85, 0, g, imp), (86, 0, sh, imp), (87, 0, b, imp)]
+    if len(ws) == 1 and ws[0] == b"none": return f(0, 0, 0)
+    if len(ws) == 1 and ws[0] == b"auto": return f(100, 100, 0)
+    cls = [1 if nnum(w) is not None else (2 if basis_w(w) is not None else 0) for w in ws]
+    N = lambda w: nnum(w) or 0
+    B = lambda w: basis_w(w) or 0
+    P = 2 * 2 ** 24
+    if cls == [1]: return f(N(ws[0]), 100, P)
+    if cls == [2]: return f(100, 100, B(ws[0]))
+    if cls == [1, 1]: return f(N(ws[0]), N(ws[1]), P)
+    if cls == [1, 2]: return f(N(ws[0]), 100, B(ws[1]))
+    if cls == [2, 1]: return f(N(ws[1]), 100, B(ws[0]))
+    if cls == [1, 1, 2]: return f(N(ws[0]), N(ws[1]), B(ws[2]))
+    if cls == [2, 1, 1]: return f(N(ws[1]), N(ws[2]), B(ws[0]))
+    return []
+
+def quad3m(q, p, ws, imp):
+    n = len(ws)
+    ok = 1 <= n <= 4 and all(qword(q, w) is not None for w in ws)
+    out = []
+    for k in range(4):
+        v = opt_or(bwide3(p + k, ws), qword(q, ws[qi(k, n)]) if ok else None)
+        out += one3(p + k, imp, v)
+    return out
+
+def radius3(ws, imp):
+    i = slash_at(ws)
+    if i < len(ws):
+        return quad3m(1, 74, ws[:i], imp) + quad3m(1, 91, ws[i + 1:], imp) if 0 < i and i + 1 < len(ws) else []
+    return quad3m(1, 91, ws, imp)
+
+def corner3(k, ws, imp):
+    if len(ws) == 2 and bword(3, ws[0]) is not None and bword(3, ws[1]) is not None:
+        return [(74 + k, 0, bword(3, ws[0]), imp), (91 + k, 0, bword(3, ws[1]), imp)]
+    v = val0(bword(3, ws[0])) if len(ws) == 1 else None
+    return one3(91 + k, imp, opt_or(bwide3(91 + k, ws), v))
+
+def outline3(ws, imp):
+    r = border_parts(ws)
+    out = []
+    for j, p in enumerate((123, 122, 124)):
+        out += one3(p, imp, opt_or(bwide3(p, ws), None if r is None else r[[0, 1, 2][j]]))
+    return out
+
+def wspace3(ws, imp):
+    kv = bwide3(129, ws)
+    if kv is not None: return one3(129, imp, kv) + one3(130, imp, kv)
+    if len(ws) == 1 and ws[0] in X3WS:
+        v = X3WS[ws[0]]
+        return [(129, 0, v // 10, imp), (130, 0, v % 10, imp)]
+    return []
+
+def x3expand(c, ws, imp):
+    if c < 79: return bexpand(c, ws, imp)
+    if c < 200: return one3(c, imp, opt_or(bwide3(c, ws), x3long(c, ws)))
+    if c == 200: return fflow3(ws, imp)
+    if c == 201: return flex3d(ws, imp)
+    if c == 204: return quad3m(0, 68, ws, imp)
+    if c == 211: return radius3(ws, imp)
+    if 212 <= c <= 215: return corner3(c - 212, ws, imp)
+    if c == 216: return outline3(ws, imp)
+    if c == 217: return wspace3(ws, imp)
+    if c == 220: return gline3(147, 148, ws, imp)
+    if c == 221: return gline3(149, 150, ws, imp)
+    if c == 222: return garea3(ws, imp)
+    if c in _X.PAIRS:
+        _, r, a, b = _X.PAIRS[c]
+        if r != 6: return pair3(r, a, b, ws, imp)
+    return []
+
+def x3_of(name, val):
+    nws = words(name)
+    if len(nws) != 1 or nws[0] not in X3NAMES: return []
+    ws = words(val)
+    imp = len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important"
+    body = ws[:-2] if imp else ws
+    if b"!" in body: return []
+    return x3expand(X3NAMES[nws[0]], body, imp)
+
+def bclass3(p):
+    if p < 79: return bclass(p)
+    if p == 87: return 1
+    if p in (95, 96, 123): return 4
+    if p == 125: return 5
+    return 3
+
+def lword_x3(c, p, ws):
+    n = len(ws)
+    if c == p and n == 1: return ws[0]
+    def q4(b):
+        return ws[qi(p - b, n)] if b <= p < b + 4 and 1 <= n <= 4 else None
+    if c == 204: return q4(68)
+    if c == 211: return q4(91) if slash_at(ws) == n else None
+    if 212 <= c <= 215:
+        if p == c - 121: return ws[0] if n == 1 else (ws[1] if n == 2 else None)
+        if p == c - 138 and n == 2: return ws[0]
+        return None
+    if c in _X.PAIRS and _X.PAIRS[c][1] <= 3:
+        _, r, a, b = _X.PAIRS[c]
+        if 1 <= n <= 2:
+            if p == a: return ws[0]
+            if p == b: return ws[0 if n == 1 else 1]
+    return None
+
+# ---- (Wave 61) Box3.antt and Cascade3.antt. Box3 lengths are (kind, neg, v, pc, pc_neg).
+
+def mprop(p): return 32 <= p <= 49 or p in (59, 60, 62, 63) or 68 <= p <= 71 or 74 <= p <= 77 or p in MPROP3
+
+def math_name(n):
+    ds = box_of(n, b"inherit")
+    xs = x3_of(n, b"inherit")
+    return (bool(ds) and all(mprop(d[0]) for d in ds)) or (bool(xs) and all(mprop(d[0]) for d in xs))
+
+def tname(n):
+    nws = words(n)
+    return len(nws) == 1 and X3NAMES.get(nws[0]) in X3T
+
+def needs_t(n, v): return (math_name(n) and any(is_mword(w) for w in words(v))) or tname(n)
+
+def decl_3(n, v): return decl_b(n, v) + x3_of(n, v)
+
+def parse_b3w(b, width): return run(b, width, True, True, True).rules
+
+def parse_inline_b3(b):
+    s = Lx(); s.mode, s.inline, s.pv, s.bx, s.b3 = 3, True, True, True, True
+    for c in b: s.step(c)
+    if s.mode == 4: s.end_decl()
+    return s.decls[:MAX_DECLS], s.texts
+
+def L5(l): return l if len(l) == 5 else (l[0], l[1], l[2], 0, False)
+
+def mk_len3(k, p, x):
+    xv, pv = capm(abs(x)), capm(abs(p))
+    return (k, x < 0 and xv > 0, xv, pv, p < 0 and pv > 0)
+
+def nonneg_c(c): return c not in (0, 5)
+
+def mlen3(c, v):
+    if v is None: return None
+    if v[0] == "l":
+        p, x = v[1], v[2]
+        if p == 0: return mk_len3(1, 0, 0 if (x < 0 and nonneg_c(c)) else x)
+        if c == 4: return None
+        if x == 0: return mk_len3(2, 0, 0 if (p < 0 and nonneg_c(c)) else p)
+        return mk_len3(14, p, x)
+    if v[0] in ("min", "max") and c != 4: return mk_len3(15 if v[0] == "min" else 16, v[1], v[2])
+    return None
+
+def pct_px(v, base):
+    q = tq(v[1] * base, 10000)
+    q = max(-MCAP, min(MCAP, q))
+    return v[2] + q
+
+def fsm(v, pfs):
+    if v is None or v[0] != "l": return None
+    t = pct_px(v, pfs)
+    return 0 if t < 0 else capm(t)
+
+def lhm(v, fs):
+    if v is None: return None
+    if v[0] == "n": return (8, False, 0 if v[1] < 0 else capm(v[1]), 0, False)
+    if v[0] == "l":
+        t = pct_px(v, fs)
+        return (1, False, 0 if t < 0 else capm(t), 0, False)
+    return None
+
+QBASE = {100: 38, 101: 42, 107: 46, 110: 74}
+def qi(k, n): return [0, 0 if n == 1 else 1, 2 if n >= 3 else 0, 3 if n == 4 else (0 if n == 1 else 1)][k]
+
+def lword(p, name, ws):
+    nws = words(name)
+    if len(nws) == 1 and nws[0] not in BPROPS and nws[0] in X3NAMES: return lword_x3(X3NAMES[nws[0]], p, ws)
+    if len(nws) != 1 or nws[0] not in BPROPS: return None
+    c = BPROPS[nws[0]]
+    if c == p and len(ws) == 1: return ws[0]
+    b = QBASE.get(c, 1000)
+    if b <= p < b + 4 and 1 <= len(ws) <= 4: return ws[qi(p - b, len(ws))]
+    return None
+
+def vbody(ws):
+    return ws[:-2] if len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important" else ws
+
+def tword(p, t): return lword(p, t[0], vbody(words(t[1])))
+
+def eff3(env, ts, d):
+    prop, kind, value, imp = d
+    if kind != 4 or prop == 20: return d, (b"", b"")
+    name = text_at(ts, value)
+    v = sub(VAR_DEPTH, env_dict(env), text_at(ts, value + 1))
+    v = b"unset" if v is None else v
+    if mprop(prop) and needs_t(name, v): return (prop, 5, 0, imp), (name, v)
+    a = [x for x in decl_3(name, v) if x[0] == prop]
+    u = [x for x in decl_3(name, b"unset") if x[0] == prop]
+    if a: return (prop, a[-1][1], a[-1][2], imp), (name, v)
+    if u: return (prop, u[-1][1], u[-1][2], imp), (name, v)
+    return (prop, 2, 0, imp), (name, v)
+
+def wins3(env, sheets, path, kin, its, inline):
+    wins, txs = [None] * NBOX3, [(b"", b"")] * NBOX3
+    def offer(att, sp, d0, ts):
+        d, t = eff3(env, ts, d0)
+        prop, kind, value, imp = d
+        r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
+        if prop < NBOX3 and (wins[prop] is None or wins[prop][0] <= r):
+            wins[prop] = (r, kind, value)
+            txs[prop] = t
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match(sels, path, kin)
+            if sp is not None:
+                for d in decls: offer(False, sp, d, texts)
+    for d in inline: offer(True, 0, d, its)
+    return wins, txs
+
+def fsv(v, par):
+    k, m = (v >> 24) & 127, v & 0xFFFFFF
+    pf = par["font_size"]
+    if k == 1: return m
+    if k == 2: return capm(m * pf // 10000)
+    if k == 3: return capm(m * pf // 100)
+    if k == 4: return capm(m * par["root_size"] // 100)
+    if k == 5: return capm(m * par["vw"] // 100)
+    if k == 6: return capm(m * par["vh"] // 100)
+    if k == 11: return capm(pf * 6 // 5)
+    if k == 12: return capm(pf * 5 // 6)
+    return pf
+
+def lhc(v, fs, rfs, vw, vh):
+    if (v >> 24) & 127 == 2: return mk_len(1, False, capm((v & 0xFFFFFF) * fs // 10000))
+    return lcomp(v, fs, rfs, vw, vh)
+
+BOX3_LENS = [(32, "width", False, LAUTO), (33, "height", False, LAUTO), (34, "min_width", False, LAUTO),
+             (35, "max_width", False, LNONE), (36, "min_height", False, LAUTO), (37, "max_height", False, LNONE)] + \
+    [(38 + k, "margin_" + s, False, lpx(0)) for k, s in enumerate(["top", "right", "bottom", "left"])] + \
+    [(42 + k, "padding_" + s, False, lpx(0)) for k, s in enumerate(["top", "right", "bottom", "left"])] + \
+    [(62, "text_indent", True, lpx(0)), (63, "vertical_align", False, (13, False, 0))] + \
+    [(68 + k, "pos_" + s, False, LAUTO) for k, s in enumerate(["top", "right", "bottom", "left"])] + \
+    [(72, "z_index", False, LAUTO)] + \
+    [(74 + k, "radius_" + s, False, lpx(0)) for k, s in enumerate(["tl", "tr", "br", "bl"])]
+
+def initial_box3(vw, vh):
+    b = initial_box(vw, vh)
+    for _, f, _, _ in BOX3_LENS: b[f] = L5(b[f])
+    b["line_height"] = L5(b["line_height"])
+    return dict(base=b, **initial_x3())
+
+def resolve_b3(wins, txs, par, n):
+    base = resolve(wins, par["base"])
+    pf = par["font_size"]
+    w = wins[59]
+    if w is not None and w[1] == 5:
+        word = tword(59, txs[59])
+        fs = pf
+        if word is not None:
+            v = bword(7, word)
+            r = fsv(v, par) if v is not None else fsm(mval((pf, par["root_size"], par["vw"], par["vh"]), word), pf)
+            if r is not None: fs = r
+    else:
+        fs = font_size_of(wins, par)
+    rfs = fs if n == 1 else par["root_size"]
+    vw, vh = par["vw"], par["vh"]
+    ctx = (fs, rfs, vw, vh)
+    def val(p, inh, ini, pv):
+        w = wins[p]
+        if w is None: return pv if inh else ini
+        if w[1] == 1: return pv
+        if w[1] == 2: return ini
+        return w[2]
+    def ln(p, inh, ini, pv):
+        w = wins[p]
+        if w is None: return pv if inh else ini
+        if w[1] == 1: return pv
+        if w[1] == 2: return L5(ini)
+        if w[1] == 5:
+            word = tword(p, txs[p])
+            r = None
+            if word is not None:
+                v = bword(bclass3(p), word)
+                r = L5(lcomp(v, *ctx)) if v is not None else mlen3(bclass3(p), mval(ctx, word))
+            return r if r is not None else (pv if inh else L5(ini))
+        return L5(lcomp(w[2], *ctx))
+    def col(p, pv):
+        w = wins[p]
+        if w is None or w[1] in (2, 3): return base["color"]
+        if w[1] == 1: return pv
+        return w[2]
+    out = dict(base=base, display=val(78, False, 0, par["display"]), font_size=fs, root_size=rfs, vw=vw, vh=vh,
+               box_sizing=val(58, False, 0, par["box_sizing"]), font_family=val(61, True, 0, par["font_family"]))
+    w = wins[60]
+    if w is None or w[1] == 1: out["line_height"] = par["line_height"]
+    elif w[1] == 2: out["line_height"] = L5(LNORMAL)
+    elif w[1] == 5:
+        word = tword(60, txs[60])
+        r = None
+        if word is not None:
+            v = bword(6, word)
+            r = L5(lhc(v, *ctx)) if v is not None else lhm(mval(ctx, word), fs)
+        out["line_height"] = r if r is not None else par["line_height"]
+    else: out["line_height"] = L5(lhc(w[2], *ctx))
+    for p, f, ini in [(64, "overflow", 0), (65, "float_side", 0), (66, "clear_side", 0), (67, "position", 0),
+                      (73, "opacity", 100)]:
+        out[f] = val(p, False, ini, par[f])
+    for p, f, inh, ini in BOX3_LENS:
+        out[f] = ln(p, inh, ini, par[f])
+    for k, side in enumerate(["top", "right", "bottom", "left"]):
+        st = val(50 + k, False, 0, par["style_" + side])
+        out["style_" + side] = st
+        out["border_" + side] = 0 if st <= 1 else ln(46 + k, False, lpx(300), L5(lpx(par["border_" + side])))[2]
+        out["colour_" + side] = col(54 + k, par["colour_" + side])
+    out["_fns"] = (val, ln, col)
+    return out
+
+NBOX3 = _X.NWIN
+def x3_init(f, how, ini):
+    if how != "l": return int(ini) if not isinstance(ini, tuple) else 0
+    return L5({"lauto": LAUTO, "lnormal": LNORMAL, "lpx 0": lpx(0), "mk_len 10 false 0": (10, False, 0)}[ini[0]])
+
+def initial_x3():
+    return {_X.LOW[st]: {f: x3_init(f, how, ini) for f, p, how, inh, ini in fs} for st, fs in _X.FIELDS.items()}
+
+def resolve_x3(b, par):
+    val, ln, col = b["_fns"]
+    out = {}
+    for st, fs in _X.FIELDS.items():
+        lo, pp, d = _X.LOW[st], par[_X.LOW[st]], {}
+        for f, p, how, inh, ini in fs:
+            if how == "v": d[f] = val(p, inh, int(ini), pp[f])
+            elif how == "l": d[f] = ln(p, inh, x3_init(f, how, ini), pp[f])
+            elif how == "w":
+                st_ = val(122, False, 0, pp["outline_style"])
+                d[f] = 0 if st_ <= 1 else ln(123, False, lpx(300), L5(lpx(pp["outline_width"])))[2]
+            else: d[f] = col(124, pp["outline_color"])
+        out[lo] = d
+    return out
+
+def computed_box3(sheets, path, kin, its, inline, par, env):
+    u, ut = wins3(env, sheets[:1], path, kin, [], [])
+    a, at = wins3(env, sheets[1:], path, kin, its, inline)
+    ws, xs = [], []
+    for uw, utx, aw, atx in zip(u, ut, a, at):
+        if uw is not None and uw[0] >= 2 ** 31: ws.append(uw); xs.append(utx)
+        elif aw is not None: ws.append(aw); xs.append(atx)
+        else: ws.append(uw); xs.append(utx)
+    b = resolve_b3(ws, xs, par["base"], len(path))
+    r = dict(base=b, **resolve_x3(b, par))
+    del b["_fns"]
+    return r
+
+
+# ---- (Wave 61) Shadow.antt and Bg.antt, and Cascade3.antt computed_text3.
+
+def vbody_ws(v):
+    ws = words(v)
+    return ws[:-2] if len(ws) >= 2 and ws[-2] == b"!" and ws[-1] == b"important" else ws
+
+def sh_len(w):
+    v = lval(5, bnum(w))
+    return None if v is None or (v >> 24) & 127 == 2 else v
+
+def shadows(v):
+    ws = vbody_ws(v)
+    if ws == [b"none"]: return []
+    out, groups, cur = [], [], []
+    for w in ws:
+        if w == b",": groups.append(cur); cur = []
+        else: cur.append(w)
+    groups.append(cur)
+    for g in groups:
+        inset, ls, col, done = False, [], None, False
+        for w in g:
+            if w == b"inset":
+                if inset: return None
+                inset, done = True, done or len(ls) > 0
+                continue
+            l = sh_len(w)
+            if l is not None:
+                if done or len(ls) >= 4 or (len(ls) == 2 and l >= 2 ** 31): return None
+                ls.append(l)
+                continue
+            c = bcolour(w)
+            if c is None or col is not None: return None
+            col, done = c, done or len(ls) > 0
+        if len(ls) < 2: return None
+        ls += [0] * (4 - len(ls))
+        col = col or (3, 0)
+        out.append((inset, ls[0], ls[1], ls[2], ls[3], col[0], col[1]))
+    return out
+
+def split_commas(ws):
+    groups, cur = [], []
+    for w in ws:
+        if w == b",": groups.append(cur); cur = []
+        else: cur.append(w)
+    return groups + [cur]
+
+SIDES = {b"top": 0, b"right": 9000, b"bottom": 18000, b"left": 27000}
+CORNERS = {frozenset((0, 9000)): 100001, frozenset((18000, 9000)): 100002, frozenset((18000, 27000)): 100003,
+           frozenset((0, 27000)): 100004}
+
+def stop_of(g):
+    c = bcolour(g[0]) if g else None
+    if c is None: return None
+    if len(g) == 1: return (c[0], c[1], False, 0)
+    if len(g) == 2:
+        p = lval(5, bnum(g[1]))
+        return None if p is None else (c[0], c[1], True, p)
+    return None
+
+def dir_of(g):
+    if len(g) == 1:
+        n = bnum(g[0])
+        if n[0] in (2, 4, 5) and not n[1]:
+            m = capm(n[2] * 100 + n[3])
+            if n[5] == b"deg": return m % 36000
+            if n[5] == b"turn": return m * 360 % 36000
+        return None
+    if g and g[0] == b"to":
+        if len(g) == 2: return SIDES.get(g[1])
+        if len(g) == 3 and g[1] in SIDES and g[2] in SIDES: return CORNERS.get(frozenset((SIDES[g[1]], SIDES[g[2]])))
+    return None
+
+GK = [(b"linear-gradient(", 2), (b"radial-gradient(", 3), (b"repeating-linear-gradient(", 4), (b"repeating-radial-gradient(", 5)]
+
+def gradient(k, w):
+    n = 16 if k in (2, 3) else 26
+    if len(w) < n + 1 or w[-1] != 41: return None
+    gs = split_commas(words(w[n:-1]))
+    def stops(l):
+        r = [stop_of(g) for g in l]
+        return None if any(x is None for x in r) else r
+    if stop_of(gs[0]) is not None: d, st = 18000, stops(gs)
+    else:
+        d = dir_of(gs[0]) if k in (2, 4) else 18000
+        st = None if d is None else stops(gs[1:])
+    if st is None or len(st) < 2: return None
+    return (d, st)
+
+REPEAT = {w: i for i, w in enumerate([b"repeat", b"repeat-x", b"repeat-y", b"no-repeat", b"space", b"round"])}
+ATTACH = {b"scroll": 0, b"fixed": 1, b"local": 2}
+BBOX = {b"border-box": 0, b"padding-box": 1, b"content-box": 2}
+POSW = set(b"left right top bottom center auto cover contain /".split())
+
+def layer(g):
+    L = dict(kind=0, url=b"", dir=18000, stops=[], repeat=0, attach=0, origin=0, clip=0, ck=9, col=0, rest=[])
+    hi = hr = ha = False
+    nb = 0
+    for w in g:
+        if w == b"none":
+            if hi: return None
+            hi = True
+        elif w.startswith(b"url(") or any(w.startswith(p) for p, _ in GK):
+            if hi: return None
+            if w.startswith(b"url("): L["kind"], L["url"] = 1, w
+            else:
+                k = next(k for p, k in GK if w.startswith(p))
+                gr = gradient(k, w)
+                if gr is None: return None
+                L["kind"], L["dir"], L["stops"] = k, gr[0], gr[1]
+            hi = True
+        elif w in REPEAT:
+            if hr: return None
+            L["repeat"], hr = REPEAT[w], True
+        elif w in ATTACH:
+            if ha: return None
+            L["attach"], ha = ATTACH[w], True
+        elif w in BBOX:
+            if nb == 0: L["origin"] = L["clip"] = BBOX[w]
+            elif nb == 1: L["clip"] = BBOX[w]
+            else: return None
+            nb += 1
+        else:
+            c = bcolour(w)
+            if c is not None:
+                if L["ck"] != 9: return None
+                L["ck"], L["col"] = c
+            elif w in POSW or lval(3, bnum(w)) is not None or lval(5, bnum(w)) is not None: L["rest"].append(w)
+            else: return None
+    return L
+
+def bg_layers(v):
+    ls = [layer(g) for g in split_commas(vbody_ws(v))]
+    if any(l is None for l in ls): return None
+    if any(l["ck"] != 9 for l in ls[:-1]): return None
+    return ls
+
+def computed_text3(sheets, path, kin, its, inline, env, p, par):
+    u, ut = wins3(env, sheets[:1], path, kin, [], [])
+    a, at = wins3(env, sheets[1:], path, kin, its, inline)
+    if u[p] is not None and u[p][0] >= 2 ** 31: w, t = u[p], ut[p]
+    elif a[p] is not None: w, t = a[p], at[p]
+    else: w, t = u[p], ut[p]
+    if w is None: return b""
+    if w[1] == 1: return par
+    if w[1] == 5: return t[1]
+    return b""

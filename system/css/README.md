@@ -269,6 +269,131 @@ element's space and skip its painting itself (or a later boxes adds a flag). Fon
 italic, decoration lines, text-transform, border styles and the item-5 properties have no
 boxes counterpart and are dropped by `to_boxes` (they stay in `BoxStyle`).
 
+## Box3 (wave 61)
+
+Box3 mode is box mode plus what modern sheets use. Sheets are read by `parse_b3w(bytes, width)`,
+the style attribute by `parse_inline_b3(bytes)`, and the style of an element is
+`computed_box3(sheets, path, kin, its, inline, parent, env) -> BoxStyle3` (the first sheet the
+user agent's, e.g. `ua_box3()`; the root's parent `initial_box3(vw, vh)`). `computed_box` on a
+box3 sheet is not meaningful: use `computed_box3`.
+
+**Math functions (item 1).** In box3 mode a value of a length property that uses `calc()`,
+`min()`, `max()`, `clamp()`, `vmin` or `vmax` (anywhere, var() included) is kept pending and
+evaluated per element by `specs/Math.antt` `mval`: mixed units (px, %, em, rem, ex, ch, vw, vh,
+vmin, vmax, pt, pc, in, cm, mm, q), nesting, var() inside. A result that is only px (or only %) is
+a plain Len; one mixing % and px is Len kind 14 (`pc` % + `v` px, hundredths of a percent and of a
+pixel, signs `pc_neg`, `neg`); `min()`/`max()` of a % and a px that cannot be decided without the
+containing block are kinds 15 and 16. An invalid result is `unset` (CSS Values 4, 10.9).
+
+**Fields render should read.** `BoxStyle3.base` is the box style (`BoxStyle`, wave 46) with lengths
+possibly of kinds 14 .. 16. The rest:
+
+- `flex: Flex3`: `direction` (row, row-reverse, column, column-reverse), `wrap` (nowrap, wrap,
+  wrap-reverse), `justify_content`, `align_items`, `align_self` (10 auto), `align_content`
+  (indices in the keyword tables below), `grow`, `shrink` (hundredths), `basis` (Len: kind 0
+  auto, 20 content, px, %, 14 .. 16), `order` (Len kind 10), `row_gap`, `column_gap` (Len kind 9
+  normal, px, %). `display: flex` / `inline-flex` are BoxStyle's display codes 5 and 6 (distinct).
+- `grid: Grid3`: `auto_flow` (0 row, 1 column, 2 row dense, 3 column dense), `column_start`,
+  `column_end`, `row_start`, `row_end` (0 auto, n + 1000 for line n > 0, 1000 - |n| for n < 0,
+  2000 + n for `span n`), `justify_items` (12 legacy initial), `justify_self` (13 auto).
+- `deco: Deco3`: `radius_v_tl` .. `radius_v_bl` (the vertical radii; BoxStyle's radius_* are the
+  horizontal ones; `border-radius: a` sets both), `spacing_h`, `spacing_v` (border-spacing),
+  `border_collapse` (separate, collapse), `table_layout` (auto, fixed), `caption_side` (top,
+  bottom), `aspect_ratio` (0 auto, else ratio x 10000), `object_fit` (fill, contain, cover, none,
+  scale-down), `outline_style` (border-style codes, 10 auto), `outline_width` (hundredths of a px,
+  0 when the style is none), `outline_color` (RGBA, currentcolor resolved), `outline_offset`.
+- `ui: Ui3`: `cursor`, `pointer_events`, `user_select`, `ws_collapse`, `text_wrap` (white-space's
+  longhands; `white-space: pre` etc. set both, and the cell Style's `white_space` as before),
+  `text_overflow` (clip, ellipsis), `word_break`, `overflow_wrap` (word-wrap too), `line_clamp`
+  (0 none).
+- Properties kept as text: `computed_text3(sheets, path, kin, its, inline, env, p, par)` gives the
+  winning value text of property p (135 box-shadow, 136 background, 137 background-image, 138
+  transform, 139 transform-origin, 140 transition, 141 animation, 142 grid-template-columns, 143
+  grid-template-rows, 145 grid-auto-columns, 146 grid-auto-rows, 153 grid-template-areas), the
+  parent's text `par` for inherit, empty for the initial value. `shadows(text)` reads a
+  box-shadow value into `Shadow { inset, x, y, blur, spread, colour_kind, colour }` (lengths
+  packed; `len_px(v, fs, rfs, vw, vh)` computes one), `bg_layers(text)` a background value into
+  `Layer { kind (0 none, 1 url, 2 linear, 3 radial, 4/5 repeating), url, dir, stops: Stop { ck,
+  col, hp, pos }, repeat, attach, origin, clip, ck, col, rest }`.
+
+Logical properties (margin/padding/inset-block/inline and their -start/-end, inline-size,
+block-size, min-/max-) are read as the physical ones of horizontal-tb, ltr. Shorthands: `flex`
+(none, auto, and every one-, two- and three-value form; a missing basis is 0%), `flex-flow`,
+`gap` (and `grid-gap`), `border-spacing`, `inset`, `margin-block`/`-inline`, `padding-block`/
+`-inline`, `place-content`/`-items`/`-self`, `grid-column`/`-row` (start [/ end]), `grid-area`
+(numeric), `border-radius` with `/`, the corner radii with two values, `outline`,
+`white-space`.
+
+Property numbers (X3.antt, generated from `model/gen_x3.py` with `src/x3.rt`):
+
+  - 79 flex-direction (keywords row/row-reverse/column/column-reverse)
+  - 80 flex-wrap (keywords nowrap/wrap/wrap-reverse)
+  - 81 justify-content (keywords normal/flex-start/flex-end/center/space-between/space-around/space-evenly/start/end/left/right/stretch)
+  - 82 align-items (keywords normal/stretch/flex-start/flex-end/center/baseline/start/end/self-start/self-end/auto)
+  - 83 align-self (keywords normal/stretch/flex-start/flex-end/center/baseline/start/end/self-start/self-end/auto)
+  - 84 align-content (keywords normal/flex-start/flex-end/center/space-between/space-around/space-evenly/stretch/start/end/baseline)
+  - 85 flex-grow (number >= 0, hundredths)
+  - 86 flex-shrink (number >= 0, hundredths)
+  - 87 flex-basis (auto, content (Len kind 20), length or %)
+  - 88 order (integer (Len kind 10))
+  - 89 row-gap, grid-row-gap (normal (Len kind 9), length or % >= 0)
+  - 90 column-gap, grid-column-gap (normal (Len kind 9), length or % >= 0)
+  - 91 vertical radius, top left (length class 3)
+  - 92 vertical radius, top right (length class 3)
+  - 93 vertical radius, bottom right (length class 3)
+  - 94 vertical radius, bottom left (length class 3)
+  - 95 border-spacing, horizontal (length >= 0, inherited)
+  - 96 border-spacing, vertical (length >= 0, inherited)
+  - 97 border-collapse (keywords separate/collapse, inherited)
+  - 98 table-layout (keywords auto/fixed)
+  - 99 caption-side (keywords top/bottom, inherited)
+  - 120 aspect-ratio (auto 0, r or a / b times 10000)
+  - 121 object-fit (keywords fill/contain/cover/none/scale-down)
+  - 122 outline-style (border-style keywords, auto 10)
+  - 123 outline-width (length class 4)
+  - 124 outline-color (colour, currentcolor)
+  - 125 outline-offset (length class 5)
+  - 126 cursor (keywords auto/default/none/pointer/text/move/wait/help/progress/crosshair/not-allowed/grab/grabbing/context-menu/cell/copy/alias/no-drop/vertical-text/all-scroll/col-resize/row-resize/n-resize/e-resize/s-resize/w-resize/ne-resize/nw-resize/se-resize/sw-resize/ew-resize/ns-resize/nesw-resize/nwse-resize/zoom-in/zoom-out, inherited)
+  - 127 pointer-events (keywords auto/none/visiblepainted/visiblefill/visiblestroke/visible/painted/fill/stroke/all, inherited)
+  - 128 user-select, -webkit-user-select (keywords auto/none/text/all/contain)
+  - 129 white-space-collapse (keywords collapse/preserve/preserve-breaks/preserve-spaces/break-spaces, inherited)
+  - 130 text-wrap-mode (keywords wrap/nowrap, inherited)
+  - 131 text-overflow (keywords clip/ellipsis)
+  - 132 word-break (keywords normal/break-all/keep-all/break-word, inherited)
+  - 133 overflow-wrap, word-wrap (keywords normal/break-word/anywhere, inherited)
+  - 134 line-clamp, -webkit-line-clamp (none 0 or an integer > 0)
+  - 135 box-shadow (kept as text)
+  - 136 background (kept as text)
+  - 137 background-image (kept as text)
+  - 138 transform (kept as text)
+  - 139 transform-origin (kept as text)
+  - 140 transition (kept as text)
+  - 141 animation (kept as text)
+  - 142 grid-template-columns (kept as text)
+  - 143 grid-template-rows (kept as text)
+  - 144 grid-auto-flow (keywords row/column/dense)
+  - 145 grid-auto-columns (kept as text)
+  - 146 grid-auto-rows (kept as text)
+  - 147 grid-column-start (auto 0, n + 1000, 1000 - |n|, span n 2000 + n)
+  - 148 grid-column-end (auto 0, n + 1000, 1000 - |n|, span n 2000 + n)
+  - 149 grid-row-start (auto 0, n + 1000, 1000 - |n|, span n 2000 + n)
+  - 150 grid-row-end (auto 0, n + 1000, 1000 - |n|, span n 2000 + n)
+  - 151 justify-items (keywords normal/stretch/start/end/center/left/right/flex-start/flex-end/self-start/self-end/baseline/legacy/auto)
+  - 152 justify-self (keywords normal/stretch/start/end/center/left/right/flex-start/flex-end/self-start/self-end/baseline/legacy/auto)
+  - 153 grid-template-areas (kept as text)
+
+**Selectors (item 5).** Element state is given by reserved attributes `state_attr(k)` (name `[0,
+k]`, which no HTML tokenizer produces) on an `El`: `ST_HOVER` 0, `ST_FOCUS` 1, `ST_FOCUS_VISIBLE`
+2, `ST_FOCUS_WITHIN` 3, `ST_ACTIVE` 4, `ST_TARGET` 5, `ST_VISITED` 6, `ST_EMPTY` 7. `:hover`,
+`:focus`, `:focus-visible`, `:focus-within`, `:active`, `:target`, `:visited`, `:empty` test
+them; `:link` and `:any-link` need `href` and not visited; `:enabled`, `:disabled`, `:required`,
+`:optional`, `:placeholder-shown` read the element's attributes. `:is()` and `:where()` take
+selector lists (forgiving), with specificity the most specific argument and zero; `:not()`
+takes a list; `:nth-child(An+B of S)` counts the earlier siblings matching S (from `Kin`); `[a=v
+i]` compares ASCII case-insensitively (the `s` flag is accepted); `::before`, `::after`,
+`::placeholder`, `::selection`, `::marker` are pseudo-elements (`elt` 1 .. 5) that match no
+element.
+
 ## Proved
 
 Each public function's `ensures` says the result equals a spec function, and each private
@@ -358,6 +483,21 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   importance (code ≡ spec still holds; `eff_b-same`, the step of `wins-inline-b` and
   `wins-rule-b`, fails to check). All were caught.
 
+- (Wave 61) Box3: `parse_b3w` (`≡ specs.parse_b3w`), `parse_inline_b3`, `computed_box3`
+  (`≡ specs.computed_box3`, `specs/Cascade3.antt`: `wins3` the winners and the pending texts,
+  `resolve3` the fields, `len3` math results through `specs/Math.antt` `mval`), `initial_box3`,
+  `ua_box3`, `computed_text3` (`≡ specs.computed_text3`), `shadows` (`≡ specs.shadows`,
+  `specs/Shadow.antt`), `bg_layers` (`≡ specs.bg_layers`, `specs/Bg.antt`: `gradient`, `stop_of`,
+  `l_word`), `len_px`. The declarations of a box3 name and value are `specs/Box3.antt` `decl_3` =
+  `decl_b` ++ `specs/X3.antt` `x3_of` (each longhand reader, `flex_of`, `radius3`, `gline`,
+  `garea`, `pair`); every function of `src/x3.rt` equals its spec function. The math evaluator:
+  `mval` (`specs/Math.antt`: `mtoks`, `mexpr`, the unit table) for every input, total.
+- (Wave 61) Selectors: `selectors`, `matches_k`, `specificity` and `print` with the new
+  `Simple::State`, `Simple::AttrI` and `Part.fns` (`Pf`): `specs/Select.antt` `fin_is`,
+  `fin_nof`, `attr12`; `specs/Match.antt` `state_ok`, `attr_i`, `pf_ok`, `fns_ok`, `part_ok`
+  (with the earlier siblings), `pf_sp`; `specs/Print.antt` `pf_text`. The specificity bound
+  `result < 2^30` is kept.
+
 ## Tested only
 
 - **The round trip `parse(print(s)) ≡ s` is tested, not proved.** The brief asked for it for
@@ -400,6 +540,13 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   the font-size chain, the UA sheet's values, the `to_boxes` mapping) is checked only by the hand
   tests (`box_values`, `box_cascade`, `box_fonts`, `ua_box_sheet`, `to_boxes_examples`,
   `box_others`) and by the model, which was written from the specs.
+
+- (Wave 61) Against the Python model (`model/css_model.py`, generated `src/model_tests.rt`):
+  `box3_math_*`, `ua_box3_math_*` (math lengths down paths), `box3_x3_*` (flexbox, grid, tables,
+  outline, logical and other new properties, with var() and math), `selectors5_*` (state,
+  :is/:where, nth-child of S, i flag, pseudo-elements: matching, specificity, print, round
+  trip), `deco3_*` (shadows, background layers, computed_text3). Hand tests `box3_math`,
+  `selectors_wave61`, `deco3_hand`. The model's agreement with the CSS standards is only tested.
 
 ## Not established, and differences from the standards
 
@@ -452,6 +599,27 @@ function mirrors one spec function (`ensures { result ≡ specs.f … }`):
   Percentages are kept as % for the caller (of the containing block). The box properties do not
   read `@supports`, `!important` inside a substituted var(), or logical properties
   (`margin-inline` and the like).
+
+- (Wave 61) Not done: grid track lists (`grid-template-*`, `repeat()`, `minmax()`, fr) are kept as
+  text, not read; `transform` is kept as text, not reduced to a matrix; transition and animation
+  are stored as text only; `:has()` and `:nth-last-child(of S)` are not supported (an `El` has
+  neither descendants nor following siblings), so they make the selector invalid; nesting
+  `:is()`/`:where()` inside `:not()`/`:is()` gives a selector that never matches. Item 6 (@media
+  range syntax, prefers-*, @supports, @layer, @font-face, @keyframes, nesting, revert) is not
+  done.
+- (Wave 61) Element state comes through reserved attributes, not through `Kin`.
+- (Wave 61) Math functions are read in the box lengths (and the new length properties), not in
+  `flex` shorthands' basis, colours or text properties. A url in `bg_layers` is lower-cased (the
+  word splitter lower-cases), so render should take the url's text from the value itself. A
+  radial gradient's shape, size and position are not read. `grid-area` takes integers and auto,
+  not `span`. `outline-offset` accepts a percentage.
+- (Wave 61) Changes on existing inputs: see "Selectors (item 5)": `:hover`, `:focus`, `:active`,
+  `:visited`, `:target`, `:focus-within`, `:focus-visible`, `:empty` were never-matching and now
+  test state attributes (none is set by html or dom, so no page changes); `:enabled`,
+  `:required`, `:optional`, `:placeholder-shown`, `:any-link` now match by attributes;
+  `::placeholder`, `::selection`, `::marker` were invalid selectors and are now pseudo-elements;
+  `[a=v i]` was invalid; `:link` excludes visited elements; `print` names the state
+  pseudo-classes.
 
 ## Layout
 

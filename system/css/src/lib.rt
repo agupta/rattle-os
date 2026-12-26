@@ -14,7 +14,13 @@ mod sheet;
 mod matching;
 mod cascade;
 mod boxval;
+mod math;
+mod x3;
+mod shadow;
+mod bg;
+mod box3;
 mod boxcascade;
+mod cascade3;
 mod ua;
 mod toboxes;
 mod print;
@@ -23,11 +29,14 @@ mod tests;
 #[cfg(test)]
 mod model_tests;
 
-pub use sheet::{imports, parse, parse_bw, parse_declarations, parse_inline_b, parse_inline_v, parse_v, parse_vw, parse_w, COLUMN_PX};
-pub use matching::{matches, matches_e, matches_k, specificity};
+pub use sheet::{imports, parse, parse_b3w, parse_inline_b3, parse_bw, parse_declarations, parse_inline_b, parse_inline_v, parse_v, parse_vw, parse_w, COLUMN_PX};
+pub use matching::{matches, matches_e, matches_k, specificity, state_attr, ST_ACTIVE, ST_EMPTY, ST_FOCUS, ST_FOCUS_VISIBLE, ST_FOCUS_WITHIN, ST_HOVER, ST_TARGET, ST_VISITED};
 pub use cascade::{computed, computed_k, computed_o, computed_ua, computed_v, content_k, content_v, env_k, initial};
 pub use print::print;
 pub use boxcascade::{computed_box, initial_box};
+pub use cascade3::{computed_box3, computed_text3, initial_box3, ua_box3};
+pub use shadow::{len_px, shadows};
+pub use bg::bg_layers;
 pub use ua::{ua_box, ua_box_text};
 pub use toboxes::to_boxes;
 
@@ -92,6 +101,16 @@ pub enum Simple {
     Nth(bool, u32, bool, u32),
     /// `:nth-last-child(an+b)` (wave 42; needs the parent's child count, `Kin`)
     NthLast(bool, u32, bool, u32),
+    /// (Wave 61) A pseudo-class of the element's state or form state, by code (`ST_HOVER` …):
+    /// 0 .. 7 are state bits the caller sets with `state_attr` (`:hover`, `:focus`,
+    /// `:focus-visible`, `:focus-within`, `:active`, `:target`, `:visited`, `:empty`); 8
+    /// `:enabled`, 9 `:required`, 10 `:optional`, 11 `:placeholder-shown`, 12 `:any-link` are
+    /// read from the element.
+    State(u8),
+    /// (Wave 61) An attribute selector with the `i` flag: the operator (1 `=`, 2 `~=`, 3 `^=`,
+    /// 4 `$=`, 5 `*=`, 6 `|=`), the name and the value in lower case; the attribute's value is
+    /// compared in ASCII lower case.
+    AttrI(u8, Vec<u8>, Vec<u8>),
     /// Any other pseudo-class (and any selector that is not supported): matches nothing.
     Never,
 }
@@ -104,10 +123,24 @@ pub struct Part {
     pub comb: u8,
     pub simples: Vec<Simple>,
     pub nots: Vec<Vec<Vec<Simple>>>,
+    /// (Wave 61) Its `:is()`, `:where()` and `:nth-child(an+b of S)`.
+    pub fns: Vec<Pf>,
+}
+
+/// (Wave 61) A functional pseudo-class holding a list of compound selectors `alts`: `k` 0
+/// `:is()`, 1 `:where()`, 2 `:nth-child(an+b of S)` (an+b as in `Simple::Nth`).
+#[derive(Drop)]
+pub struct Pf {
+    pub k: u8,
+    pub an: bool,
+    pub a: u32,
+    pub bn: bool,
+    pub b: u32,
+    pub alts: Vec<Vec<Simple>>,
 }
 
 /// A complex selector: its compounds, left to right, and its pseudo-element (0 none,
-/// 1 `::before`, 2 `::after`).
+/// 1 `::before`, 2 `::after`; wave 61: 3 `::placeholder`, 4 `::selection`, 5 `::marker`).
 #[derive(Drop)]
 pub struct Selector {
     pub parts: Vec<Part>,
@@ -241,6 +274,7 @@ pub struct Sp {
     pub nots: Vec<Vec<Vec<Simple>>>,
     pub elt: u8,
     pub fname: Vec<u8>,
+    pub fns: Vec<Pf>,
 }
 
 /// The sheet reader's state (`specs/Sheet.antt`).
@@ -267,6 +301,7 @@ pub struct Lx {
     pub root: bool,
     pub pv: bool,
     pub bx: bool,
+    pub b3: bool,
 }
 
 /// (Wave 37) A custom property's name and value (`specs/Sheet.antt`, `vbind`).
@@ -322,15 +357,73 @@ pub(crate) struct Bn {
     pub unit: Vec<u8>,
 }
 
+/// (Wave 61) A value of a math function (`specs/Math.antt`): `k` 0 a number (`x`, hundredths),
+/// 1 a length `p` % + `x` px (hundredths of a percent and of a pixel), 2 min(`p` %, `x` px),
+/// 3 max(`p` %, `x` px), 9 invalid; `pn`, `xn` the signs (false for a zero magnitude).
+#[derive(Clone, Copy)]
+pub(crate) struct Mv {
+    pub k: u8,
+    pub pn: bool,
+    pub p: u64,
+    pub xn: bool,
+    pub x: u64,
+}
+
+/// (Wave 61) One open parenthesis of a math expression (`specs/Math.antt`, `mf0`): its function
+/// `f` (0 calc or a plain parenthesis, 2 min, 3 max, 4 clamp), the commas seen `n` (at most 3),
+/// the arguments kept (`a1`: min/max so far, or clamp's first; `a2` clamp's second), the sum so
+/// far and its pending operator (`sop` 0 none, 1 +, 2 -), the product so far and its pending
+/// operator (`pop` 0 none, 3 *, 4 /), and whether an operand is expected.
+#[derive(Clone, Copy)]
+pub(crate) struct Mf {
+    pub f: u8,
+    pub n: u8,
+    pub a1: Mv,
+    pub a2: Mv,
+    pub sum: Mv,
+    pub sop: u8,
+    pub prod: Mv,
+    pub pop: u8,
+    pub want: bool,
+}
+
+/// (Wave 61) The math evaluator's state: still valid, the open parentheses (innermost last).
+#[derive(Drop)]
+pub(crate) struct Ms {
+    pub ok: bool,
+    pub st: Vec<Mf>,
+}
+
+/// (Wave 61) A token of a math expression: `t` 0 a number with its unit (`b`), 1 +, 2 -, 3 *,
+/// 4 /, 5 an opening parenthesis after the function name `b`, 6 a comma, 7 a closing parenthesis.
+#[derive(Drop)]
+pub(crate) struct Tok {
+    pub t: u8,
+    pub b: Vec<u8>,
+}
+
+/// (Wave 61) The math tokenizer's state: tokens so far, the word being read, still valid.
+#[derive(Drop)]
+pub(crate) struct Mt {
+    pub out: Vec<Tok>,
+    pub cur: Vec<u8>,
+    pub ok: bool,
+}
+
 /// (Wave 46) A computed length (`specs/BoxCascade.antt`): `kind` 0 auto, 1 px, 2 %, 7 none,
 /// 8 a number (line-height), 9 normal (line-height), 10 an integer (z-index); `neg` the sign
 /// (only with `v` above 0); `v` the magnitude in hundredths (of a px, a percent, a number; an
-/// integer's in units).
+/// integer's in units). (Wave 61, from `computed_box3` only) kind 14 `pc` % + `v` px (a calc()
+/// mixing a percentage and a length), 15 min(`pc` %, `v` px), 16 max(`pc` %, `v` px), the
+/// percentage's magnitude in hundredths of a percent with its sign `pc_neg`; for every other kind
+/// `pc` is 0 and `pc_neg` false.
 #[derive(Clone, Copy)]
 pub struct Len {
     pub kind: u32,
     pub neg: bool,
     pub v: u32,
+    pub pc: u32,
+    pub pc_neg: bool,
 }
 
 /// (Wave 46) The computed box style of an element (README: "Box layout"): the cell style `base`
@@ -409,3 +502,171 @@ pub struct BoxStyle {
     pub vw: u32,
     pub vh: u32,
 }
+
+/// (Wave 61) The computed box3 style of an element (`computed_box3`, README "Box3"): the box
+/// style `base` (whose lengths may now come from calc(), min(), max(), clamp(): `Len` kinds
+/// 14 .. 16 beside px and %).
+#[derive(Clone, Copy)]
+pub struct BoxStyle3 {
+    pub base: BoxStyle,
+    pub flex: Flex3,
+    pub grid: Grid3,
+    pub deco: Deco3,
+    pub ui: Ui3,
+}
+
+/// (Wave 61) A shadow of a box-shadow value (`shadows`, `specs/Shadow.antt`): `inset`; the
+/// offsets `x`, `y`, the `blur` radius and the `spread` as packed lengths (`len_px` computes them
+/// for an element); the colour as `colour_kind` 0 RGBA `colour` (0xAARRGGBB... as Style's colours)
+/// or 3 currentcolor.
+#[derive(Clone, Copy)]
+pub struct Shadow {
+    pub inset: bool,
+    pub x: u32,
+    pub y: u32,
+    pub blur: u32,
+    pub spread: u32,
+    pub colour_kind: u8,
+    pub colour: u32,
+}
+
+/// (Wave 61) A shadow being read (`specs/Shadow.antt`).
+#[derive(Clone, Copy)]
+pub(crate) struct Shs {
+    pub inset: bool,
+    pub n: u8,
+    pub x: u32,
+    pub y: u32,
+    pub b: u32,
+    pub s: u32,
+    pub ck: u8,
+    pub col: u32,
+    pub hc: bool,
+    pub done: bool,
+    pub bad: bool,
+}
+
+/// (Wave 61) Shadows being read.
+#[derive(Drop)]
+pub(crate) struct Shl {
+    pub out: Vec<Shadow>,
+    pub cur: Shs,
+    pub ok: bool,
+}
+
+/// (Wave 61) A gradient's colour stop (`specs/Bg.antt`): the colour (`ck` 0 RGBA `col`, 3
+/// currentcolor) and, if `hp`, its position `pos` (packed: a percentage or a length).
+#[derive(Clone, Copy)]
+pub struct Stop {
+    pub ck: u8,
+    pub col: u32,
+    pub hp: bool,
+    pub pos: u32,
+}
+
+/// (Wave 61) A background layer (`bg_layers`, `specs/Bg.antt`): `kind` 0 no image, 1 `url(...)`
+/// (the word in `url`), 2 linear-gradient, 3 radial-gradient, 4 and 5 their repeating forms with
+/// direction `dir` (hundredths of a degree; 100001 .. 100004 to a corner) and `stops`; `repeat`
+/// (repeat, repeat-x, repeat-y, no-repeat, space, round), `attach` (scroll, fixed, local),
+/// `origin` and `clip` (border-, padding-, content-box); the colour (`ck` 9 none, only in the
+/// last layer); the position and size words, unread, in `rest`.
+#[derive(Drop)]
+pub struct Layer {
+    pub kind: u8,
+    pub url: Vec<u8>,
+    pub dir: u32,
+    pub stops: Vec<Stop>,
+    pub repeat: u8,
+    pub attach: u8,
+    pub origin: u8,
+    pub clip: u8,
+    pub ck: u8,
+    pub col: u32,
+    pub rest: Vec<Vec<u8>>,
+}
+
+/// (Wave 61) A layer being read.
+#[derive(Drop)]
+pub(crate) struct Ls {
+    pub kind: u8,
+    pub url: Vec<u8>,
+    pub dir: u32,
+    pub stops: Vec<Stop>,
+    pub repeat: u8,
+    pub attach: u8,
+    pub nb: u8,
+    pub box1: u8,
+    pub box2: u8,
+    pub ck: u8,
+    pub col: u32,
+    pub rest: Vec<Vec<u8>>,
+    pub hi: bool,
+    pub hr: bool,
+    pub ha: bool,
+    pub bad: bool,
+}
+
+// BEGIN gen_x3 structs
+/// (Wave 61) The flexbox properties of a box3 style (README: "Box3").
+#[derive(Clone, Copy)]
+pub struct Flex3 {
+    pub direction: u32,
+    pub wrap: u32,
+    pub justify_content: u32,
+    pub align_items: u32,
+    pub align_self: u32,
+    pub align_content: u32,
+    pub grow: u32,
+    pub shrink: u32,
+    pub basis: Len,
+    pub order: Len,
+    pub row_gap: Len,
+    pub column_gap: Len,
+}
+
+/// (Wave 61) The grid placement and alignment properties of a box3 style.
+#[derive(Clone, Copy)]
+pub struct Grid3 {
+    pub auto_flow: u32,
+    pub column_start: u32,
+    pub column_end: u32,
+    pub row_start: u32,
+    pub row_end: u32,
+    pub justify_items: u32,
+    pub justify_self: u32,
+}
+
+/// (Wave 61) Vertical radii, table, aspect, object-fit and outline properties of a box3 style.
+#[derive(Clone, Copy)]
+pub struct Deco3 {
+    pub radius_v_tl: Len,
+    pub radius_v_tr: Len,
+    pub radius_v_br: Len,
+    pub radius_v_bl: Len,
+    pub spacing_h: Len,
+    pub spacing_v: Len,
+    pub border_collapse: u32,
+    pub table_layout: u32,
+    pub caption_side: u32,
+    pub aspect_ratio: u32,
+    pub object_fit: u32,
+    pub outline_style: u32,
+    pub outline_width: u32,
+    pub outline_color: u32,
+    pub outline_offset: Len,
+}
+
+/// (Wave 61) The text and user interface keywords of a box3 style.
+#[derive(Clone, Copy)]
+pub struct Ui3 {
+    pub cursor: u32,
+    pub pointer_events: u32,
+    pub user_select: u32,
+    pub ws_collapse: u32,
+    pub text_wrap: u32,
+    pub text_overflow: u32,
+    pub word_break: u32,
+    pub overflow_wrap: u32,
+    pub line_clamp: u32,
+}
+// END gen_x3 structs

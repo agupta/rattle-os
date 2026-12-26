@@ -24,7 +24,8 @@ display cursor
 baseline sub super text-top text-bottom middle visible clip scroll both static relative absolute fixed sticky
 inline block inline-block list-item flex inline-flex grid inline-grid table inline-table table-row-group
 table-header-group table-footer-group table-row table-cell table-column-group table-column table-caption
-flow-root contents""".split()
+flow-root contents
+calc min max clamp vmin vmax""".split()
 
 def name(w):
     if w == "%": return "kb_percent"
