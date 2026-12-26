@@ -1,0 +1,242 @@
+//! Scaling, contours, flattening (`specs/Outline.antt`).
+
+use crate::glyf::outline;
+use crate::{Edge, Face, Pt};
+
+const FB: u64 = 1048576;
+const MAXC: u64 = 2097152;
+const TOP: u128 = 281474976710656;
+
+/// The size in pixels, at most 2048 (`specs.size`).
+fn size(px: u32) -> u64
+    ensures value { result ≡ specs.size px }
+    ensures small { result ≤ 2048 }
+{
+    if (px as u64) < 2048 { px as u64 } else { 2048 }
+}
+
+/// A biased font unit at px, in 1/64 pixel (`specs.scale`).
+fn scale(f: &Face, px: u32, u: u64) -> u64
+    ensures value { result ≡ specs.scale f.now px u }
+{
+    let v = if u < MAXC { u } else { MAXC };
+    let kb = (FB / f.upem + 1) * f.upem;
+    ((v + kb - FB) * size(px) * 64 + f.upem / 2) / f.upem
+}
+
+/// The points scaled (`specs.scaled`).
+fn scaled(f: &Face, px: u32, pts: &[Pt]) -> Vec<Pt>
+    ensures { result ≡ specs.scaled f.now px pts.now }
+{
+    let mut out = Vec::new();
+    for &p in pts {
+        out.push(Pt { x: scale(f, px, p.x), y: scale(f, px, p.y), f: p.f, end: p.end });
+    }
+    out
+}
+
+fn on(p: Pt) -> bool
+    ensures { result ≡ specs.on p }
+{
+    p.f % 2 == 1
+}
+
+/// Half of a + c, rounded down, without overflow.
+fn half(a: u64, c: u64) -> u64
+    ensures { result ≡ (a + c) / 2 }
+{
+    a / 2 + c / 2 + (a % 2 + c % 2) / 2
+}
+
+fn mid(a: Pt, c: Pt) -> Pt
+    ensures { result ≡ specs.mid a c }
+{
+    Pt { x: half(a.x, c.x), y: half(a.y, c.y), f: 1, end: false }
+}
+
+/// |p - q| in u128 (`specs.absdiff`).
+fn absdiff(p: u128, q: u128) -> u128
+    ensures value { result ≡ specs.absdiff p q }
+    ensures small { result ≤ p + q }
+{
+    if p > q { p - q } else { q - p }
+}
+
+/// The second difference (`specs.dd`).
+fn dd(a: Pt, c: Pt, b: Pt) -> u128
+    ensures { result ≡ specs.dd a c b }
+{
+    let dx = absdiff(a.x as u128 + b.x as u128, 2 * c.x as u128);
+    let dy = absdiff(a.y as u128 + b.y as u128, 2 * c.y as u128);
+    if dx > dy { dx } else { dy }
+}
+
+/// `specs.MAXSEG` - 1.
+fn segfuel() -> u64
+    ensures value { result ≡ specs.MAXSEG - 1 }
+    ensures small { result ≡ 63 }
+{
+    63
+}
+
+/// The number of segments (`specs.nseg`); the chords are within 1/8 pixel of the curve unless
+/// there are 64 of them (`fine`).
+fn nseg(a: Pt, c: Pt, b: Pt) -> u64
+    ensures value { result ≡ specs.nseg a c b }
+    ensures small { (1 ≤ result) × (result ≤ 64) }
+    ensures fine { (specs.dd a c b ≤ 32 * result * result) ⊎ (result ≡ 64) }
+{
+    nseg_loop(a, c, b)
+}
+
+fn nseg_loop(a: Pt, c: Pt, b: Pt) -> u64
+    ensures value { result ≡ specs.nseg a c b }
+    ensures small { (1 ≤ result) × (result ≤ 64) }
+{
+    let d = dd(a, c, b);
+    let mut n: u64 = 1;
+    let mut k = segfuel();
+    while k > 0 {
+        if d <= (32 * n * n) as u128 {
+            return n;
+        }
+        n += 1;
+        k -= 1;
+    }
+    n
+}
+
+/// The curve's coordinate at i / n (`specs.bz`).
+fn bz(p0: u64, p1: u64, p2: u64, n: u64, i: u64) -> u64
+    requires { 1 ≤ n }
+    requires { n ≤ 64 }
+    requires { i ≤ n }
+    ensures { result ≡ specs.bz p0 p1 p2 n i }
+{
+    let m = (n - i) as u128;
+    let j = i as u128;
+    let nn = (n * n) as u128;
+    let v = (m * m * p0 as u128 + 2 * j * m * p1 as u128 + j * j * p2 as u128 + nn / 2) / nn;
+    if v < TOP { v as u64 } else { TOP as u64 }
+}
+
+/// Appends the flattened Bézier (`specs.quad`).
+fn quad_into(out: &mut Vec<Edge>, a: Pt, c: Pt, b: Pt)
+    ensures { out.new ≡ out.old ++ specs.quad a c b }
+{
+    let n = nseg(a, c, b);
+    let mut i: u64 = 0;
+    while i < n {
+        out.push(Edge {
+            x0: bz(a.x, c.x, b.x, n, i),
+            y0: bz(a.y, c.y, b.y, n, i),
+            x1: bz(a.x, c.x, b.x, n, i + 1),
+            y1: bz(a.y, c.y, b.y, n, i + 1),
+        });
+        i += 1;
+    }
+}
+
+/// Appends what point q ends (`specs.emit`).
+fn emit_into(out: &mut Vec<Edge>, cur: Pt, ctrl: Option<Pt>, q: Pt)
+    ensures { out.new ≡ out.old ++ specs.emit cur ctrl q }
+{
+    match ctrl {
+        None => {
+            if on(q) {
+                out.push(Edge { x0: cur.x, y0: cur.y, x1: q.x, y1: q.y });
+            }
+        }
+        Some(c) => {
+            if on(q) {
+                quad_into(out, cur, c, q);
+            } else {
+                quad_into(out, cur, c, mid(c, q));
+            }
+        }
+    }
+}
+
+fn ncur(cur: Pt, ctrl: Option<Pt>, q: Pt) -> Pt
+    ensures { result ≡ specs.ncur cur ctrl q }
+{
+    match ctrl {
+        None => {
+            if on(q) { q } else { cur }
+        }
+        Some(c) => {
+            if on(q) { q } else { mid(c, q) }
+        }
+    }
+}
+
+fn nctrl(q: Pt) -> Option<Pt>
+    ensures { result ≡ specs.nctrl q }
+{
+    if on(q) { None } else { Some(q) }
+}
+
+/// Appends the walk from start through seq and back to start (`specs.walk`).
+fn walk_into(out: &mut Vec<Edge>, start: Pt, seq: &[Pt])
+    ensures { out.new ≡ out.old ++ specs.walk start None (seq.now ++ [ start ]) }
+{
+    let mut cur = start;
+    let mut ctrl: Option<Pt> = None;
+    let mut i: usize = 0;
+    while i < seq.len() {
+        let q = seq[i];
+        emit_into(out, cur, ctrl, q);
+        cur = ncur(cur, ctrl, q);
+        ctrl = nctrl(q);
+        i += 1;
+    }
+    emit_into(out, cur, ctrl, start);
+}
+
+/// Appends a contour's edges (`specs.contour`).
+fn contour_into(out: &mut Vec<Edge>, c: &[Pt])
+    ensures { out.new ≡ out.old ++ specs.contour c.now }
+{
+    let n = c.len();
+    if n == 0 {
+        return;
+    }
+    let first = c[0];
+    let last = c[n - 1];
+    if on(first) {
+        walk_into(out, first, &c[1..]);
+    } else if on(last) {
+        walk_into(out, last, &c[..n - 1]);
+    } else {
+        walk_into(out, mid(first, last), c);
+    }
+}
+
+/// The edges of scaled points (`specs.contours`).
+fn contours(pts: &[Pt]) -> Vec<Edge>
+    ensures { result ≡ specs.contours [] pts.now }
+{
+    let mut out = Vec::new();
+    let mut cur: Vec<Pt> = Vec::new();
+    let mut i: usize = 0;
+    while i < pts.len() {
+        let p = pts[i];
+        cur.push(p);
+        if p.end {
+            contour_into(&mut out, &cur);
+            cur = Vec::new();
+        }
+        i += 1;
+    }
+    contour_into(&mut out, &cur);
+    out
+}
+
+/// The edges of glyph g at px (`specs.glyph_edges`).
+pub fn glyph_edges(f: &Face, g: u64, px: u32) -> Vec<Edge>
+    ensures { result ≡ specs.glyph_edges f.now g px }
+{
+    let pts = outline(f, g);
+    let s = scaled(f, px, &pts);
+    contours(&s)
+}

@@ -1,0 +1,138 @@
+-- Outlines at a pixel size: points scaled to 26.6 fixed point (1/64 pixel), contours turned into
+-- lines and quadratic Béziers (TrueType's implied on-curve midpoints), Béziers flattened into
+-- line edges. Scaled coordinates are biased by zero64 f px, so that they stay natural numbers;
+-- y grows upwards, as in the font.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.font.types use Face, Pt, Edge
+from Rattle.font.specs.Bytes use u8at, u16at, u32at
+from Rattle.font.specs.Metrics use size
+from Rattle.font.specs.Glyf use FB, MAXC, outline
+
+-- A biasing multiple of unitsPerEm at least FB: font unit FB + v is scaled as kb - FB + FB + v.
+abbrev pub kb : Face → ℕ
+kb f = (FB / f.upem + 1) * f.upem
+
+-- Where font unit 0 lands: a whole number of pixels (kb f is a multiple of unitsPerEm).
+abbrev pub zero64 : Face → ℕ → ℕ
+zero64 f px = (FB / f.upem + 1) * size px * 64
+
+-- A biased font unit u at px pixels per em, in 1/64 pixel, rounded to the nearest: for u = FB + v
+-- this is zero64 f px + round (v · px · 64 / unitsPerEm) exactly.
+abbrev pub scale : Face → ℕ → ℕ → ℕ
+scale f px u = ((min u MAXC + kb f - FB) * size px * 64 + f.upem / 2) / f.upem
+
+abbrev pub scaled : Face → ℕ → List Pt → List Pt
+scaled f px [] = []
+scaled f px (p ∷ ps) = record { x = scale f px p.x; y = scale f px p.y; f = p.f; end = p.end } ∷ scaled f px ps
+
+abbrev pub on : Pt → Bool
+on p = eqb (p.f % 2) 1
+
+-- The on-curve point midway between two off-curve ones (coordinates rounded down).
+abbrev pub mid : Pt → Pt → Pt
+mid a c = record { x = (a.x + c.x) / 2; y = (a.y + c.y) / 2; f = 1; end = false }
+
+abbrev pub line : Pt → Pt → List Edge
+line a b = [ record { x0 = a.x; y0 = a.y; x1 = b.x; y1 = b.y } ]
+
+-- FLATTENING. The quadratic Bézier from a through control c to b is cut into n segments at
+-- t = i / n. Its second difference dd (the larger of |a.x - 2 c.x + b.x| and |a.y - 2 c.y + b.y|)
+-- bounds how far it strays from each chord: by dd / (4 n²) in each coordinate. n is the least
+-- number from 1 to MAXSEG with dd ≤ 32 n², so that bound is 8 units of 1/64 pixel (1/8 pixel)
+-- unless n is MAXSEG.
+abbrev pub TOP : ℕ
+TOP = 281474976710656
+
+unfoldable pub MAXSEG : ℕ
+MAXSEG = 64
+
+pub MAXSEG-is : MAXSEG ≡ 64
+unfolding MAXSEG
+MAXSEG-is = refl
+
+abbrev pub absdiff : ℕ → ℕ → ℕ
+absdiff a b = (a - b) + (b - a)
+
+abbrev pub dd : Pt → Pt → Pt → ℕ
+dd a c b = max (absdiff (a.x + b.x) (2 * c.x)) (absdiff (a.y + b.y) (2 * c.y))
+
+abbrev pub nseg_go : ℕ → ℕ → ℕ → ℕ
+nseg_go d n zero = n
+nseg_go d n (suc k) = cond (leb d (32 * n * n)) n (nseg_go d (n + 1) k)
+
+abbrev pub nseg : Pt → Pt → Pt → ℕ
+nseg a c b = nseg_go (dd a c b) 1 (MAXSEG - 1)
+
+-- The curve's coordinate at t = i / n, rounded to the nearest (and kept below TOP).
+abbrev pub bz : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+bz p0 p1 p2 n i = min (((n - i) * (n - i) * p0 + 2 * i * (n - i) * p1 + i * i * p2 + n * n / 2) / (n * n)) TOP
+
+abbrev pub qe_go : Pt → Pt → Pt → ℕ → ℕ → ℕ → List Edge
+qe_go a c b n i zero = []
+qe_go a c b n i (suc k) =
+    record { x0 = bz a.x c.x b.x n i; y0 = bz a.y c.y b.y n i; x1 = bz a.x c.x b.x n (i + 1); y1 = bz a.y c.y b.y n (i + 1) }
+      ∷ qe_go a c b n (i + 1) k
+
+abbrev pub quad : Pt → Pt → Pt → List Edge
+quad a c b = qe_go a c b (nseg a c b) 0 (nseg a c b)
+
+-- WALKING A CONTOUR: the pen at cur, with a pending off-curve control point or none. An on-curve
+-- point ends a line (no control) or a Bézier; an off-curve point after another implies the
+-- on-curve point midway, which ends a Bézier.
+abbrev pub emit : Pt → Option Pt → Pt → List Edge
+emit cur ctrl q = elim ctrl [
+    | None ↦ cond (on q) (line cur q) []
+    | Some c ↦ cond (on q) (quad cur c q) (quad cur c (mid c q)) ]
+
+abbrev pub ncur : Pt → Option Pt → Pt → Pt
+ncur cur ctrl q = elim ctrl [
+    | None ↦ cond (on q) q cur
+    | Some c ↦ cond (on q) q (mid c q) ]
+
+abbrev pub nctrl : Pt → Option Pt
+nctrl q = cond (on q) None (Some q)
+
+abbrev pub walk : Pt → Option Pt → List Pt → List Edge
+walk cur ctrl [] = []
+walk cur ctrl (q ∷ qs) = emit cur ctrl q ++ walk (ncur cur ctrl q) (nctrl q) qs
+
+-- A contour starts at its first point if that is on the curve, else at its last if that is, else
+-- midway between them; it is walked through its other points and back to the start.
+abbrev pub pt0 : Pt
+pt0 = record { x = 0; y = 0; f = 0; end = false }
+
+abbrev pub hd : List Pt → Pt
+hd c = get_or c 0 pt0
+
+abbrev pub lst : List Pt → Pt
+lst c = get_or c (length c - 1) pt0
+
+abbrev pub contour : List Pt → List Edge
+contour c =
+    cond (eqb (length c) 0) []
+      (cond (on (hd c)) (walk (hd c) None (drop 1 c ++ [ hd c ]))
+        (cond (on (lst c)) (walk (lst c) None (take (length c - 1) c ++ [ lst c ]))
+          (walk (mid (hd c) (lst c)) None (c ++ [ mid (hd c) (lst c) ]))))
+
+-- The points split into contours at each point marked as a contour's end (cur: the contour so
+-- far); points after the last end make a last contour.
+abbrev pub contours : List Pt → List Pt → List Edge
+contours cur [] = contour cur
+contours cur (p ∷ ps) = cond p.end (contour (cur ++ [ p ]) ++ contours [] ps) (contours (cur ++ [ p ]) ps)
+
+-- THE EDGES OF GLYPH g AT px: its outline scaled, its contours walked and flattened.
+abbrev pub glyph_edges : Face → ℕ → ℕ → List Edge
+glyph_edges f g px = contours [] (scaled f px (outline f g))
