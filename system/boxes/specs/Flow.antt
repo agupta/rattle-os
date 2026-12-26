@@ -1,0 +1,175 @@
+-- The layout machine: CSS 2.1 normal flow as a function of the box tree and the viewport width.
+-- The items are read in order by `step`; `layout` runs it and closes what is left open.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.boxes.types use Len, Style, Item, Open, Close, Text, Image, Frag, BoxPaint, Cur, Frame, St, Layout, MAXD
+from Rattle.boxes.specs.Metrics use sat, top_px
+from Rattle.boxes.specs.Width use
+    sadd, is_auto, px_of, hpad, vpad, content_of, mlv, mrv, mtv, mbv, wspec, wmin, wclamp, used_w,
+    wrest, used_ml, used_mr, wanted, hlen, hclamp, hspec
+
+-- Displays that make a block box: block (1) and list-item (4). Inline (0) and inline-block (2)
+-- are laid out as inline (inline-block: see the README); none (3) hides the element and all in it.
+abbrev pub blockish : ℕ → Bool
+blockish d = eqb d 1 || eqb d 4
+
+-- The display:none nesting counter goes up by one (staying a u32).
+abbrev pub inc : ℕ → ℕ
+inc k = cond (ltb k top_px) (k + 1) k
+
+-- OPENING A BLOCK in the context c (with text style tx): its frame. The block's top margin edge is
+-- the cursor plus the larger of the last block's bottom margin and its own top margin (adjacent
+-- sibling margins collapse, CSS 2.1 8.3.1); its left margin edge is the containing block's left
+-- edge; widths and margins are `used_w`, `used_ml`, `used_mr`.
+abbrev pub f_top : Cur → Style → ℕ
+f_top c s = sadd c.y (max c.pm (mtv s c.cw))
+
+abbrev pub f_left : Cur → Style → ℕ
+f_left c s = sadd c.cx (used_ml s c.cw)
+
+abbrev pub f_right : Cur → Style → ℕ
+f_right c s = sadd (f_left c s) (used_w s c.cw + hpad s)
+
+abbrev pub open_frame : ℕ → ℕ → ℕ → Cur → Style → Style → Frame
+open_frame i n m c tx s = record {
+    saved = c; tx = tx; style = s; src = i; start = n; slot = m;
+    x = f_left c s; y = f_top c s; w = f_right c s - f_left c s;
+    mx0 = c.cx; mx1 = sadd (f_right c s) (used_mr s c.cw); want = sat (wanted s c.cw);
+    ccx = sadd (f_left c s) (s.border_left + s.padding_left); ccw = sat (used_w s c.cw);
+    ccy = sadd (f_top c s) (s.border_top + s.padding_top) }
+
+-- Whether the block's content height is specified, and the height (clamped, cut at top_px).
+abbrev pub hset_of : Cur → Style → Bool
+hset_of c s = elim (hspec s c.hset c.ch) [ None ↦ false | Some v ↦ true ]
+
+abbrev pub ch_of : Cur → Style → ℕ
+ch_of c s = elim (hspec s c.hset c.ch) [ None ↦ 0 | Some v ↦ sat v ]
+
+-- The context inside the new block: one level deeper, its content box, the cursor at its top.
+abbrev pub child_cur : Cur → Style → Frame → Cur
+child_cur c s f = record {
+    depth = c.depth + 1; cx = f.ccx; cw = f.ccw; cy = f.ccy; hset = hset_of c s; ch = ch_of c s;
+    y = f.ccy; pm = 0; style = s }
+
+abbrev pub blank_paint : BoxPaint
+blank_paint = record { x = 0; y = 0; w = 0; h = 0; bg = 0; bt = 0; br = 0; bb = 0; bl = 0; bc = 0 }
+
+abbrev pub open_block : ℕ → St → Style → St
+open_block i st s = record st {
+    frames = st.frames ++ [ open_frame i (length st.out) (length st.boxes) st.cur st.tx s ];
+    boxes = st.boxes ++ [ blank_paint ];
+    kinds = st.kinds ++ [ true ];
+    cur = child_cur st.cur s (open_frame i (length st.out) (length st.boxes) st.cur st.tx s);
+    tx = s }
+
+-- OPENING AN INLINE ELEMENT: only the text style changes.
+abbrev pub open_inline : St → Style → St
+open_inline st s = record st { txs = st.txs ++ [ st.tx ]; kinds = st.kinds ++ [ false ]; tx = s }
+
+abbrev pub open_el : ℕ → St → Style → St
+open_el i st s =
+    cond (eqb s.display 3) (record st { skip = 1 })
+        (cond (blockish s.display && ltb st.cur.depth MAXD) (open_block i st s) (open_inline st s))
+
+-- CLOSING A BLOCK (frame f; c is the context inside it). Its content height is the specified one,
+-- or (auto) from its content top to the cursor plus the last block's bottom margin, clamped by
+-- min-height and max-height. Its bottom is the content top plus that height plus bottom padding
+-- and border. The frag goes out after everything in it; the paint goes in the slot taken at the
+-- open; the outer context's cursor moves to the bottom, and the block's bottom margin is pending.
+abbrev pub auto_h : Cur → ℕ
+auto_h c = sat (c.y + c.pm) - c.cy
+
+abbrev pub used_h : Frame → Cur → ℕ
+used_h f c = cond c.hset c.ch (hclamp f.style f.saved.hset f.saved.ch (auto_h c))
+
+abbrev pub bottom_of : Frame → Cur → ℕ
+bottom_of f c = sadd c.cy (used_h f c + f.style.padding_bottom + f.style.border_bottom)
+
+abbrev pub block_frag : Frame → Cur → Frag
+block_frag f c = record {
+    kind = 0; depth = f.saved.depth; src = f.src; x = f.x; y = f.y; w = f.w; h = bottom_of f c - f.y;
+    cx = c.cx; cy = c.cy; cw = c.cw; mx0 = f.mx0; mx1 = f.mx1; want = f.want; brk = false;
+    scale = 0; bold = false; color = 0; img = 0; text = [] }
+
+abbrev pub paint_of : Frame → Cur → BoxPaint
+paint_of f c = record {
+    x = f.x; y = f.y; w = f.w; h = bottom_of f c - f.y; bg = f.style.background;
+    bt = f.style.border_top; br = f.style.border_right; bb = f.style.border_bottom;
+    bl = f.style.border_left; bc = f.style.border_color }
+
+abbrev pub end_block : St → Frame → St
+end_block st f = record st {
+    out = st.out ++ [ block_frag f st.cur ];
+    boxes = set st.boxes f.slot (paint_of f st.cur);
+    cur = record f.saved { y = bottom_of f st.cur; pm = sat (mbv f.style f.saved.cw) };
+    tx = f.tx }
+
+abbrev pub close_block : St → St
+close_block st = elim (get_elem? st.frames (length st.frames - 1)) [
+    None ↦ st
+  | Some f ↦ end_block (record st { frames = take (length st.frames - 1) st.frames }) f ]
+
+abbrev pub close_inline : St → St
+close_inline st = elim (get_elem? st.txs (length st.txs - 1)) [
+    None ↦ st
+  | Some t ↦ record st { txs = take (length st.txs - 1) st.txs; tx = t } ]
+
+-- A close ends the innermost open element (a block or an inline one); with none open it does
+-- nothing.
+abbrev pub close_el : St → St
+close_el st = elim (get_elem? st.kinds (length st.kinds - 1)) [
+    None ↦ st
+  | Some k ↦ cond k (close_block (record st { kinds = take (length st.kinds - 1) st.kinds }))
+                    (close_inline (record st { kinds = take (length st.kinds - 1) st.kinds })) ]
+
+-- ONE ITEM (the i-th). Inside a display:none element only the nesting is counted.
+abbrev pub step : ℕ → St → Item → St
+step i st (Open s) = cond (ltb 0 st.skip) (record st { skip = inc st.skip }) (open_el i st s)
+step i st Close = cond (ltb 0 st.skip) (record st { skip = st.skip - 1 }) (close_el st)
+step i st (Text t) = st
+step i st (Image w h id) = st
+
+-- The items from the i-th on.
+abbrev pub run : ℕ → St → List Item → St
+run i st [] = st
+run i st (x ∷ rest) = run (suc i) (step i st x) rest
+
+-- Closing what is still open, k times.
+abbrev pub close_n : ℕ → St → St
+close_n zero st = st
+close_n (suc k) st = close_n k (close_el st)
+
+-- The page's root context: the viewport's width vw, the cursor at the top.
+abbrev pub root_cur : ℕ → Style → Cur
+root_cur vw s = record { depth = 0; cx = 0; cw = vw; cy = 0; hset = false; ch = 0; y = 0; pm = 0; style = s }
+
+abbrev pub init : ℕ → Style → St
+init vw s = record {
+    out = []; boxes = []; frames = []; txs = []; kinds = []; cur = root_cur vw s; tx = s; skip = 0 }
+
+-- The state after every item, with everything closed.
+abbrev pub final : List Item → ℕ → Style → St
+final items vw s = close_n (length (run 0 (init vw s) items).kinds) (run 0 (init vw s) items)
+
+-- LAYOUT: the frags, the paints, and the page height (the root's cursor plus the last bottom
+-- margin). `s` is the root style: the text style of runs outside every element.
+abbrev pub page_frags : List Item → ℕ → Style → List Frag
+page_frags items vw s = (final items vw s).out
+
+abbrev pub layout : List Item → ℕ → Style → Layout
+layout items vw s = record {
+    frags = (final items vw s).out; boxes = (final items vw s).boxes;
+    height = sat ((final items vw s).cur.y + (final items vw s).cur.pm) }
