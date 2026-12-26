@@ -93,8 +93,9 @@ fn shift(base: u64, v: i64) -> u64
 }
 
 /// The glyphs `gs` of a run whose left edge is at page `x` and baseline at page `base_y`, as mask
-/// operations in the colour `color` (opaque), their masks moved to the list.
-fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, sy: u64, sw: usize, sh: usize)
+/// operations in the colour `color` (opaque), their masks moved to the list; glyph k moved
+/// `k · ls` right (letter-spacing, cut at 2^32 - 1).
+fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, color: u32, ls: u32, sy: u64, sw: usize, sh: usize)
     requires { (x ≤ 4294967295) × (base_y ≤ 8589934590) × (sy ≤ 4294967295) }
     requires { specs.AllIn sw sh dl.old.ops }
     ensures { specs.AllIn sw sh dl.new.ops }
@@ -102,18 +103,46 @@ fn glyph_ops(dl: &mut DisplayList, gs: Vec<GlyphMask>, x: u64, base_y: u64, colo
     let mut gs = gs;
     let c = (color % 16777216) | 0xff000000;
     loop {
+        let k = gs.len();
         match gs.pop() {
             None => {
                 break;
             }
             Some(g) => {
-                let bx = shift(x, g.x);
+                let o = if k == 0 { 0 } else { (k - 1) as u128 * ls as u128 };
+                let o = if o > 4294967295 { 4294967295 } else { o as u64 };
+                let bx = shift(x + o, g.x);
                 let by = shift(base_y, 0 - (if g.top > 4294967296 { 4294967296 } else if g.top < -4294967296 { -4294967296 } else { g.top })) - sy;
                 let m = dl.masks.len();
                 push_op(&mut dl.ops, 1, bx, by, g.w as u64, g.h as u64, c, m, sw, sh);
                 dl.masks.push(g);
             }
         }
+    }
+}
+
+/// A word's text-decoration lines, `t = max 1 (h / 16)` thick across its width in its colour,
+/// placed from its em box (height `h`, baseline `base` below its top, descent `d = h - base`):
+/// underline from `base + d / 3`, line-through from `base - base / 3`, overline from the top.
+fn deco_ops(out: &mut Vec<Op>, f: &Frag, sy: u64, sw: usize, sh: usize)
+    requires { sy ≤ 4294967295 }
+    requires { specs.AllIn sw sh out.old }
+    ensures { specs.AllIn sw sh out.new }
+{
+    let x = BIAS + f.x as u64;
+    let y = BIAS + f.y as u64 - sy;
+    let h = f.h as u64;
+    let b = if (f.base as u64) < h { f.base as u64 } else { h };
+    let t = if h / 16 > 1 { h / 16 } else { 1 };
+    let c = f.color | 0xff000000;
+    if f.deco & 1 != 0 {
+        push_op(out, 0, x, y + b + (h - b) / 3, f.w as u64, t, c, 0, sw, sh);
+    }
+    if f.deco & 2 != 0 {
+        push_op(out, 0, x, y + b - b / 3, f.w as u64, t, c, 0, sw, sh);
+    }
+    if f.deco & 4 != 0 {
+        push_op(out, 0, x, y, f.w as u64, t, c, 0, sw, sh);
     }
 }
 
@@ -130,10 +159,12 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
     if f.kind == 2 {
         if visible && f.off <= text.len() && f.len <= text.len() - f.off {
             let gs = fonts.glyphs(f.key, f.px, &text[f.off..f.off + f.len]);
-            glyph_ops(dl, gs, x, y + f.base as u64, f.color, sy, sw, sh);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, f.ls, sy, sw, sh);
+            deco_ops(&mut dl.ops, f, sy, sw, sh);
         }
     } else if f.kind == 3 {
-        if (f.img as usize) < npics {
+        if !visible {
+        } else if (f.img as usize) < npics {
             push_op(&mut dl.ops, 2, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0xff000000, f.img as usize, sw, sh);
         } else {
             push_op(&mut dl.ops, 0, BIAS + x, BIAS + y - sy, f.w as u64, f.h as u64, 0x606060, 0, sw, sh);
@@ -159,7 +190,7 @@ fn frag_ops<F: Fonts>(dl: &mut DisplayList, f: &Frag, text: &[u8], fonts: &F, np
             t.push(48 + (f.num % 10) as u8);
             t.push(46);
             let gs = fonts.glyphs(f.key, f.px, t.as_slice());
-            glyph_ops(dl, gs, x, y + f.base as u64, f.color, sy, sw, sh);
+            glyph_ops(dl, gs, x, y + f.base as u64, f.color, 0, sy, sw, sh);
         }
     }
 }
