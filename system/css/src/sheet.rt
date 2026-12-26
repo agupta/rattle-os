@@ -1,9 +1,9 @@
 //! The sheet reader (`specs/Sheet.antt`). Each method equals the spec function of the same name.
 
-use crate::bytes::{at, is_ws, lows, same, starts, words};
+use crate::bytes::{at, copy, is_name, is_ws, lows, push_all, same, starts};
 use crate::select::selectors;
-use crate::value::decl_of;
-use crate::{Decl, Lx, Rule, Sheet};
+use crate::value::{content_val, decl_of, is_content, num, num_ok, px_of};
+use crate::{Decl, Lx, Mq, Rule, Sheet, Var, Vs};
 use std::mem;
 
 ghost { from native.List use get_or };
@@ -17,20 +17,6 @@ fn is_media(buf: &[u8]) -> bool
     starts(b"media", lows(buf).as_slice()) && (buf.len() == 5 || is_ws(at(buf, 5)) || at(buf, 5) == 40)
 }
 
-fn mq_step(s: (bool, bool, bool, bool), w: &[u8]) -> (bool, bool, bool, bool)
-    ensures { result ≡ specs.mq_step s w.now }
-{
-    if same(w, b",") {
-        (s.0 || (s.1 && s.2), false, false, false)
-    } else if !s.1 && !s.3 && same(w, b"only") {
-        (s.0, s.1, s.2, true)
-    } else if !s.1 {
-        (s.0, true, same(w, b"screen") || same(w, b"all") || at(w, 0) == 40, s.3)
-    } else {
-        s
-    }
-}
-
 fn rest(l: &[u8], n: usize) -> &[u8]
     requires { n ≤ length l.now }
     ensures { result.now ≡ drop n l.now }
@@ -38,16 +24,373 @@ fn rest(l: &[u8], n: usize) -> &[u8]
     &l[n..]
 }
 
-fn media_ok(buf: &[u8]) -> bool
-    ensures { result ≡ specs.media_ok buf.now }
+fn after(l: &[u8], n: usize) -> &[u8]
+    ensures { result.now ≡ drop n l.now }
 {
-    let ws = if 5 <= buf.len() { words(rest(buf, 5)) } else { words(b"") };
-    let mut s = (false, false, false, false);
-    for w in ws.as_slice() {
-        s = mq_step(s, w.as_slice());
-    }
-    ws.len() == 0 || s.0 || (s.1 && s.2)
+    if n <= l.len() { &l[n..] } else { &l[l.len()..] }
 }
+
+/// The text column's width in CSS pixels that `parse` evaluates media queries against
+/// (`specs.column_px`: 126 cells of 8 pixels).
+pub const COLUMN_PX: u32 = 1008;
+
+fn mlen(v: &[u8]) -> Option<u32>
+    ensures { result ≡ specs.mlen v.now }
+{
+    let n = num(v);
+    if num_ok(&n) && !n.neg { px_of(&n) } else { None }
+}
+
+fn min_ok(w: u32, x: Option<u32>) -> bool
+    ensures { result ≡ specs.min_ok w x }
+{
+    match x {
+        None => false,
+        Some(v) => v <= w,
+    }
+}
+
+fn max_ok(w: u32, x: Option<u32>) -> bool
+    ensures { result ≡ specs.max_ok w x }
+{
+    match x {
+        None => false,
+        Some(v) => w <= v,
+    }
+}
+
+fn eq_ok(w: u32, x: Option<u32>) -> bool
+    ensures { result ≡ specs.eq_ok w x }
+{
+    match x {
+        None => false,
+        Some(v) => w == v,
+    }
+}
+
+fn feat_nv(w: u32, n: &[u8], v: &[u8], c: bool) -> bool
+    ensures { result ≡ specs.feat_nv w n.now v.now c }
+{
+    if !c {
+        same(n, b"color")
+    } else if same(n, b"min-width") {
+        min_ok(w, mlen(v))
+    } else if same(n, b"max-width") {
+        max_ok(w, mlen(v))
+    } else if same(n, b"width") {
+        eq_ok(w, mlen(v))
+    } else if same(n, b"prefers-color-scheme") {
+        same(v, b"dark")
+    } else {
+        false
+    }
+}
+
+fn feat_ok(w: u32, f: &[u8]) -> bool
+    ensures { result ≡ specs.feat_ok w f.now }
+{
+    let mut n = Vec::new();
+    let mut v = Vec::new();
+    let mut c = false;
+    for &b in f {
+        if is_ws(b) {
+        } else if !c && b == 58 {
+            c = true;
+        } else if c {
+            v.push(b);
+        } else {
+            n.push(b);
+        }
+    }
+    feat_nv(w, lows(n.as_slice()).as_slice(), lows(v.as_slice()).as_slice(), c)
+}
+
+fn mq_good(first: bool, w: &[u8]) -> bool
+    ensures { result ≡ specs.mq_good first w.now }
+{
+    same(w, b"screen") || same(w, b"all") || same(w, b"and") || (first && (same(w, b"only") || same(w, b"not")))
+}
+
+impl Mq {
+    fn new() -> Mq
+        ensures { result ≡ specs.mq0 }
+    {
+        Mq { any: false, ok: true, neg: false, first: true, has: false, par: 0, word: Vec::new(), feat: Vec::new(), list: false }
+    }
+
+    fn word(&mut self)
+        ensures { self.new ≡ specs.mq_word self.old }
+    {
+        if self.word.len() == 0 {
+            return;
+        }
+        let l = lows(self.word.as_slice());
+        self.neg = self.neg || (self.first && same(l.as_slice(), b"not"));
+        self.ok = self.ok && mq_good(self.first, l.as_slice());
+        self.word = Vec::new();
+        self.first = false;
+        self.has = true;
+    }
+
+    fn end(&self) -> bool
+        ensures { result ≡ specs.mq_end self.now }
+    {
+        self.has && self.par == 0 && ((self.ok && !self.neg) || (!self.ok && self.neg))
+    }
+
+    fn step(&mut self, w: u32, c: u8)
+        ensures { self.new ≡ specs.mq_step w self.old c }
+    {
+        if 0 < self.par {
+            if c == 40 {
+                self.par = if self.par < 1000 { self.par + 1 } else { 1000 };
+                self.feat.push(c);
+            } else if c == 41 && self.par == 1 {
+                self.par = 0;
+                self.ok = self.ok && feat_ok(w, self.feat.as_slice());
+                self.feat = Vec::new();
+            } else if c == 41 {
+                self.par = self.par - 1;
+                self.feat.push(c);
+            } else {
+                self.feat.push(c);
+            }
+        } else if c == 40 {
+            self.word();
+            self.par = 1;
+            self.feat = Vec::new();
+            self.has = true;
+            self.first = false;
+        } else if c == 44 {
+            self.word();
+            let a = self.any || self.end();
+            *self = Mq::new();
+            self.any = a;
+            self.list = true;
+        } else if is_ws(c) {
+            self.word();
+        } else {
+            self.word.push(c);
+        }
+    }
+
+    fn fin(mut self) -> bool
+        ensures { result ≡ specs.mq_fin self }
+    {
+        let l = self.list;
+        let a = self.any;
+        self.word();
+        (!l && !self.has) || a || self.end()
+    }
+}
+
+fn media_ok(w: u32, buf: &[u8]) -> bool
+    ensures { result ≡ specs.media_ok w buf.now }
+{
+    let mut s = Mq::new();
+    for &c in after(buf, 5) {
+        s.step(w, c);
+    }
+    s.fin()
+}
+
+fn is_import(buf: &[u8]) -> bool
+    ensures { result ≡ specs.is_import buf.now }
+{
+    let c = at(buf, 6);
+    starts(b"import", lows(buf).as_slice()) && (buf.len() == 6 || is_ws(c) || c == 34 || c == 39 || c == 117 || c == 85)
+}
+
+fn dropws(r: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.dropws r.now }
+{
+    let mut i = 0;
+    while i < r.len() && is_ws(r[i]) {
+        i += 1;
+    }
+    rest(r, i)
+}
+
+fn upto(q: u8, r: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.upto q r.now }
+{
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < r.len() && !(r[i] == q || (q == 41 && is_ws(r[i]))) {
+        out.push(r[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_quote(c: u8) -> bool
+    ensures { result ≡ specs.is_quote c }
+{
+    c == 34 || c == 39
+}
+
+fn iurl(r: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.iurl r.now }
+{
+    let c = at(r, 0);
+    if is_quote(c) {
+        upto(c, after(r, 1))
+    } else if starts(b"url(", lows(r).as_slice()) {
+        let r2 = dropws(after(r, 4));
+        let c2 = at(r2, 0);
+        if is_quote(c2) { upto(c2, after(r2, 1)) } else { upto(41, r2) }
+    } else {
+        Vec::new()
+    }
+}
+
+// ---- (Wave 37) Custom properties and var() (`specs/Sheet.antt`: `sub`)
+
+fn drop_spaces(p: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.drop_spaces p.now }
+{
+    let mut out = Vec::new();
+    for &c in p {
+        if !is_ws(c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_custom(n: &[u8]) -> bool
+    ensures { result ≡ specs.is_custom n.now }
+{
+    3 <= n.len() && at(n, 0) == 45 && at(n, 1) == 45
+}
+
+fn is_root_pre(p: &[u8]) -> bool
+    ensures { result ≡ specs.is_root_pre p.now }
+{
+    let l = lows(drop_spaces(p).as_slice());
+    same(l.as_slice(), b":root") || same(l.as_slice(), b"html")
+}
+
+fn vlook(env: &[Var], n: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.vlook env.now n.now }
+{
+    let mut r = None;
+    for v in env {
+        if same(v.name.as_slice(), n) {
+            r = Some(copy(v.value.as_slice()));
+        }
+    }
+    r
+}
+
+fn ends_var(o: &[u8]) -> bool
+    ensures { result ≡ specs.ends_var o.now }
+{
+    let n = o.len();
+    if n < 3 {
+        return false;
+    }
+    same(lows(after(o, n - 3)).as_slice(), b"var") && (n == 3 || !is_name(at(o, n - 4)))
+}
+
+fn cut3(v: &mut Vec<u8>)
+    ensures { v.new ≡ take (length v.old - 3) v.old }
+{
+    let n = v.len();
+    let k = if n >= 3 { n - 3 } else { 0 };
+    v.truncate(k);
+}
+
+impl Vs {
+    fn new() -> Vs
+        ensures { result ≡ specs.vs0 }
+    {
+        Vs { out: Vec::new(), mode: 0, name: Vec::new(), fb: Vec::new(), depth: 0, ok: true }
+    }
+
+    fn put(&mut self, r: Option<Vec<u8>>)
+        ensures { self.new ≡ specs.vs_put self.old r }
+    {
+        match r {
+            None => {
+                self.ok = false;
+            }
+            Some(x) => {
+                push_all(&mut self.out, x.as_slice());
+            }
+        }
+        self.mode = 0;
+        self.name = Vec::new();
+        self.fb = Vec::new();
+    }
+
+    fn fin(self) -> Option<Vec<u8>>
+        ensures { result ≡ specs.vs_fin self }
+    {
+        let Vs { out, mode, name: _, fb: _, depth: _, ok } = self;
+        if ok && mode == 0 { Some(out) } else { None }
+    }
+}
+
+/// A value with its var()s replaced, `f` levels deep at most (`specs.sub`).
+fn sub(f: u32, env: &[Var], v: &[u8]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.sub f env.now v.now }
+{
+    if f == 0 {
+        return None;
+    }
+    let mut s = Vs::new();
+    for &c in v {
+        if s.mode == 0 {
+            if c == 40 && ends_var(s.out.as_slice()) {
+                cut3(&mut s.out);
+                s.mode = 1;
+                s.name = Vec::new();
+            } else {
+                s.out.push(c);
+            }
+        } else if s.mode == 1 {
+            if c == 41 {
+                let r = match vlook(env, drop_spaces(s.name.as_slice()).as_slice()) {
+                    None => None,
+                    Some(x) => sub(f - 1, env, x.as_slice()),
+                };
+                s.put(r);
+            } else if c == 44 {
+                s.mode = 2;
+                s.fb = Vec::new();
+                s.depth = 0;
+            } else {
+                s.name.push(c);
+            }
+        } else if c == 40 {
+            s.fb.push(c);
+            s.depth = if s.depth < 1000 { s.depth + 1 } else { 1000 };
+        } else if c == 41 && s.depth == 0 {
+            let r = match vlook(env, drop_spaces(s.name.as_slice()).as_slice()) {
+                None => sub(f - 1, env, s.fb.as_slice()),
+                Some(x) => sub(f - 1, env, x.as_slice()),
+            };
+            s.put(r);
+        } else if c == 41 {
+            s.fb.push(c);
+            s.depth = s.depth - 1;
+        } else {
+            s.fb.push(c);
+        }
+    }
+    s.fin()
+}
+
+fn or_unset(r: Option<Vec<u8>>) -> Vec<u8>
+    ensures { result ≡ specs.or_unset r }
+{
+    match r {
+        None => copy(b"unset"),
+        Some(v) => v,
+    }
+}
+
 
 fn closer(b: u8) -> u8
     ensures { result ≡ specs.closer b }
@@ -83,10 +426,16 @@ fn firsts(ds: Vec<Decl>, n: usize) -> Vec<Decl>
     out
 }
 
-fn rule_of(pre: &[u8], ds: Vec<Decl>) -> Rule
-    ensures { result ≡ specs.rule_of pre.now ds }
+fn small_len(n: usize) -> u32
+    ensures { result ≡ min n 4294967295 }
 {
-    Rule { selectors: selectors(pre), decls: firsts(ds, MAX_DECLS) }
+    if n < 4294967295 { n as u32 } else { 4294967295 }
+}
+
+fn rule_of(pre: &[u8], ds: Vec<Decl>, ts: Vec<Vec<u8>>) -> Rule
+    ensures { result ≡ specs.rule_of pre.now ds ts }
+{
+    Rule { selectors: selectors(pre), decls: firsts(ds, MAX_DECLS), texts: ts }
 }
 
 impl Lx {
@@ -108,6 +457,11 @@ impl Lx {
             pre: Vec::new(),
             decls: Vec::new(),
             rules: Vec::new(),
+            texts: Vec::new(),
+            width: COLUMN_PX,
+            imps: Vec::new(),
+            vars: Vec::new(),
+            root: false,
         }
     }
 
@@ -185,16 +539,40 @@ impl Lx {
         ensures { self.new ≡ specs.open_block self.old }
     {
         self.mode = 3;
+        self.root = is_root_pre(self.buf.as_slice());
         self.pre = mem::replace(&mut self.buf, Vec::new());
         self.val = Vec::new();
         self.decls = Vec::new();
+        self.texts = Vec::new();
+    }
+
+    fn cval(&self) -> Option<(Vec<u8>, bool)>
+        ensures { result ≡ specs.cval self.now }
+    {
+        if !self.inline && is_content(self.buf.as_slice()) { content_val(self.val.as_slice()) } else { None }
     }
 
     fn end_decl(&mut self)
         ensures { self.new ≡ specs.end_decl self.old }
     {
         self.mode = 3;
-        decl_of(&mut self.decls, self.buf.as_slice(), self.val.as_slice());
+        let c = self.cval();
+        let v = or_unset(sub(8, self.vars.as_slice(), self.val.as_slice()));
+        decl_of(&mut self.decls, self.buf.as_slice(), v.as_slice());
+        match c {
+            None => {}
+            Some(tv) => {
+                let (t, imp) = tv;
+                self.decls.push(Decl { prop: 20, kind: 0, value: small_len(self.texts.len()), important: imp });
+                self.texts.push(t);
+            }
+        }
+        if self.root && !self.inline {
+            let n = drop_spaces(self.buf.as_slice());
+            if is_custom(n.as_slice()) {
+                self.vars.push(Var { name: n, value: copy(self.val.as_slice()) });
+            }
+        }
         self.buf = Vec::new();
         self.val = Vec::new();
     }
@@ -205,7 +583,8 @@ impl Lx {
         self.mode = 0;
         let pre = mem::replace(&mut self.pre, Vec::new());
         let ds = mem::replace(&mut self.decls, Vec::new());
-        add_rule(&mut self.rules, rule_of(pre.as_slice(), ds));
+        let ts = mem::replace(&mut self.texts, Vec::new());
+        add_rule(&mut self.rules, rule_of(pre.as_slice(), ds, ts));
         self.buf = Vec::new();
         self.val = Vec::new();
     }
@@ -221,7 +600,7 @@ impl Lx {
     fn at_open(&mut self)
         ensures { self.new ≡ specs.at_open self.old }
     {
-        if is_media(self.buf.as_slice()) && media_ok(self.buf.as_slice()) && self.media < 1000 {
+        if is_media(self.buf.as_slice()) && media_ok(self.width, self.buf.as_slice()) && self.media < 1000 {
             self.mode = 0;
             self.media = self.media + 1;
             self.buf = Vec::new();
@@ -262,10 +641,22 @@ impl Lx {
         }
     }
 
+    fn add_import(&mut self)
+        ensures { self.new ≡ record self.old { imps = specs.add_import self.old } }
+    {
+        if is_import(self.buf.as_slice()) && self.rules.len() == 0 && self.media == 0 {
+            let u = iurl(dropws(after(self.buf.as_slice(), 6)));
+            if 0 < u.len() {
+                self.imps.push(u);
+            }
+        }
+    }
+
     fn at(&mut self, b: u8)
         ensures { self.new ≡ specs.at self.old b }
     {
         if b == 59 {
+            self.add_import();
             self.mode = 0;
             self.buf = Vec::new();
         } else if b == 123 {
@@ -393,17 +784,40 @@ fn strip_bom(b: &[u8]) -> &[u8]
     if starts(b"\xef\xbb\xbf", b) { rest(b, 3) } else { b }
 }
 
-/// The style sheet of some bytes (`specs.parse`): every byte list is a sheet.
+/// (Wave 37) The style sheet of some bytes with media queries evaluated against a text column
+/// `width` CSS pixels wide (`specs.parse_w`): every byte list is a sheet.
+pub fn parse_w(bytes: &[u8], width: u32) -> Sheet
+    ensures { result.rules ≡ specs.parse_w width bytes.now }
+{
+    let mut s = Lx::new();
+    s.width = width;
+    for &b in strip_bom(bytes) {
+        s.step(b);
+    }
+    s.finish();
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules, texts: _, width: _, imps: _, vars: _, root: _ } = s;
+    Sheet { rules }
+}
+
+/// The style sheet of some bytes (`specs.parse`; wave 37: the text column `COLUMN_PX` wide).
 pub fn parse(bytes: &[u8]) -> Sheet
     ensures { result.rules ≡ specs.parse bytes.now }
+{
+    parse_w(bytes, COLUMN_PX)
+}
+
+/// (Wave 37) The addresses of the sheet's `@import` rules, in order (`specs.imports`); none is
+/// fetched here.
+pub fn imports(bytes: &[u8]) -> Vec<Vec<u8>>
+    ensures { result ≡ specs.imports bytes.now }
 {
     let mut s = Lx::new();
     for &b in strip_bom(bytes) {
         s.step(b);
     }
     s.finish();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules } = s;
-    Sheet { rules }
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls: _, rules: _, texts: _, width: _, imps, vars: _, root: _ } = s;
+    imps
 }
 
 /// The declarations of a `style` attribute's value (`specs.parse_declarations`).
@@ -417,6 +831,6 @@ pub fn parse_declarations(bytes: &[u8]) -> Vec<Decl>
         s.step(b);
     }
     s.finish_inline();
-    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _ } = s;
+    let Lx { mode: _, media: _, inline: _, quote: _, esc: _, incom: _, star: _, slash: _, stack: _, buf: _, val: _, pre: _, decls, rules: _, texts: _, width: _, imps: _, vars: _, root: _ } = s;
     firsts(decls, MAX_DECLS)
 }

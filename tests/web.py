@@ -56,6 +56,15 @@ beside its checkbox, two controls side by side, a control too wide for the rest 
 heading and a list item with a control, a line break between two labelled fields, a field with
 `display: block` on a line of its own): dump ctl, pixel-checked like the others (doc's check.py lays each run of joined blocks out as one flow).
 
+Wave 37 (CSS): html's corpus pages values.html (colour syntaxes, named colours, currentColor,
+inherit/initial/unset, !important), selectors.html (attribute selectors, :not(), :first-child,
+:nth-child(), :root, :checked, :disabled; `+` and `~` need the siblings html does not pass yet, so
+they do not match), props.html (text-transform, visibility, white-space, decoration, weights,
+margins, indents, list-style-type, display, ::before/::after content) and atrules.html (@media
+against the 1008-pixel text column, prefers-color-scheme: dark, @import listed but not fetched,
+unknown at-rules skipped): dumps c37v, c37s, c37p, c37a, pixel-checked through html's model, which
+reads style sheets with css's model (system/css/model/css_model.py).
+
 The serial log is build/web.log. Exit status 0 on a pass.
 """
 import gzip, hashlib, importlib.util, os, re, socket, struct, subprocess, sys, threading, time
@@ -249,6 +258,8 @@ STYLED2_HTML = open("system/html/model/pages/styled2.html", "rb").read()
 # backgrounds) links /s3.css, which centres a paragraph in gold once it arrives; an https page links
 # an http: sheet (refused: never asked for) and an https: one.
 STYLED3_HTML = open("system/html/model/pages/styled3.html", "rb").read()
+# Wave 37: html's corpus pages for the CSS values, selectors, properties and at-rules.
+CSS37 = {n: open("system/html/model/pages/%s.html" % n, "rb").read() for n in ("values", "selectors", "props", "atrules")}
 S3_CSS = b".late { color: #ffcc00; text-align: center } .box { padding-left: 16px }"
 SHEET_HTML = b"""<!DOCTYPE html><html><head><title>Sheets over TLS</title>
 <link rel="stylesheet" href="http://www.web.test:8092/s3.css"><link rel=stylesheet href="/ok.css"></head>
@@ -536,6 +547,10 @@ PAGES = {
     "/styled2.html": (b"200 OK", b"text/html", STYLED2_HTML, b""),
     "/styled3.html": (b"200 OK", b"text/html", STYLED3_HTML, b""),
     "/s3.css": (b"200 OK", b"text/css", S3_CSS, b""),
+    "/css37/values.html": (b"200 OK", b"text/html", CSS37["values"], b""),
+    "/css37/selectors.html": (b"200 OK", b"text/html", CSS37["selectors"], b""),
+    "/css37/props.html": (b"200 OK", b"text/html", CSS37["props"], b""),
+    "/css37/atrules.html": (b"200 OK", b"text/html", CSS37["atrules"], b""),
     "/img/bands.png": (b"200 OK", b"image/png", BANDS_PNG, b""),
     "/img/sea.jpg": (b"200 OK", b"image/jpeg", SEA_JPG, b""),
     "/img/inter.png": (b"200 OK", b"image/png", INTER_PNG, b""),
@@ -1195,6 +1210,14 @@ def session():
         ("dump", "go"),
         ("keys", ["g"] + typed(SITE + "/controls.html") + ["ret"]),   # wave 31: controls in the line of text
         ("dump", "ctl"),
+        ("keys", ["g"] + typed(SITE + "/css37/values.html") + ["ret"]),   # wave 37: CSS values
+        ("dump", "c37v"),
+        ("keys", ["g"] + typed(SITE + "/css37/selectors.html") + ["ret"]),   # wave 37: selectors
+        ("dump", "c37s"),
+        ("keys", ["g"] + typed(SITE + "/css37/props.html") + ["ret"]),   # wave 37: properties
+        ("dump", "c37p"),
+        ("keys", ["g"] + typed(SITE + "/css37/atrules.html") + ["ret"]),   # wave 37: at-rules
+        ("dump", "c37a"),
         ("keys", ["q"]),
     ]
 
@@ -1292,6 +1315,7 @@ REQUESTS += [net_request(b"GET", b"/net/page.html", b""), net_request(b"GET", b"
              net_request(b"GET", b"/net/note.txt", NET_COOKIE), net_request(b"POST", b"/net/post.json", NET_COOKIE, b"n=1"),
              net_request(b"GET", b"/net/go.html", NET_COOKIE), net_request(b"GET", b"/about.doc", b""),
              net_request(b"GET", b"/controls.html", b"")]
+REQUESTS += [net_request(b"GET", p, b"") for p in (b"/css37/values.html", b"/css37/selectors.html", b"/css37/props.html", b"/css37/atrules.html")]   # wave 37
 TLS_REQUESTS = {
     8443: [b"GET %s HTTP/1.1\r\nHost: rsa.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n" % p for p in (b"/index.doc", b"/to-http", b"/index.doc", b"/pics.doc", b"/sea.jpg", b"/sheet.html", b"/ok.css", b"/mixed.html", b"/netx.html")],
     8444: [b"GET /page.html HTTP/1.1\r\nHost: ec.https.test\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\n\r\n"],
@@ -1306,7 +1330,7 @@ def main():
     qemulock.hold()
     ders, chains = tlsrig.make_certs()
     disk_image(disk, [STORE_DOC, ANCHOR_TAG + ders["rroot"], ANCHOR_TAG + ders["eroot"]])
-    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go"]:
+    for name in list("abcdefghijklmnopqrstuvwxyz") + ["back", "ctl", "ext", "mixed", "net", "netx", "go", "c37v", "c37s", "c37p", "c37a"]:
         if os.path.exists("build/web-%s.ppm" % name):
             os.remove("build/web-%s.ppm" % name)
     try:

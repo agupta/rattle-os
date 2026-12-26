@@ -640,135 +640,26 @@ def merge(events):
 # tag `<b>`/`</b>`, `<i>`/`</i>`, `<code>`/`</code>` for the innermost open element, `<template>`
 # and `</template>` around what `display: none` hides, and `<h1>`/`<h2>` after a large p or div.
 
-UA = "b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}a{color:transparent}"
+UA = ("b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}a{color:transparent}"
+      "address,article,aside,blockquote,center,dd,details,dialog,dir,div,dl,dt,fieldset,figcaption,figure,footer,"
+      "h1,h2,h3,h4,h5,h6,header,hgroup,main,menu,nav,ol,p,section,summary,ul{display:block}li{display:list-item}"
+      "ul,menu,dir{list-style-type:disc}ol{list-style-type:decimal}")
 VOID = ("br", "img", "input", "hr", "meta", "link", "wbr", "area", "base", "col", "embed", "param", "source", "track")
-SIZES = {"xx-small": 0, "x-small": 1, "small": 2, "medium": 3, "large": 4, "x-large": 5, "xx-large": 6, "xxx-large": 7}
-INHERITED = ("font-weight", "font-style", "white-space", "font-size")
+
+# (Wave 37) The cascade is css's own model (`system/css/model/css_model.py`: its sheet reader,
+# selector matching and `computed_ua`, the first sheet the user agent's origin), with no sibling
+# kin (html gives none). A style is css_model's dict; the names this model used before are kept
+# as aliases.
 
 
-def css_decls(text):
-    out = []
-    for d in text.split(";"):
-        if ":" in d:
-            k, v = d.split(":", 1)
-            out.append((k.strip().lower(), v.strip().lower()))
-    return out
-
-
-def css_rules(text, order0, origin=1):
-    """Selectors this model does not read (child combinators, pseudo-elements) are skipped: the
-    corpus has them only with properties the builder does not show."""
-    rules = []
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    for part in text.split("}"):
-        if "{" not in part:
-            continue
-        sels, body = part.split("{", 1)
-        for sel in sels.split(","):
-            comps = []
-            child = False
-            for c in sel.replace(">", " > ").split():
-                if c == ">":
-                    child = True
-                    continue
-                m = re.fullmatch(r"([a-z0-9]*|\*)((?:[.#][-_a-zA-Z0-9]+)*)", c)
-                if m is None or (not m.group(1) and not m.group(2)):
-                    comps = []
-                    break
-                if m.group(1) == "*":   # (wave 27) the universal selector: any tag, no specificity
-                    m = re.fullmatch(r"()((?:[.#][-_a-zA-Z0-9]+)*)", c[1:])
-                tag, rest = m.group(1), re.findall(r"[.#][-_a-zA-Z0-9]+", m.group(2))
-                comps.append((tag, [r[1:] for r in rest if r[0] == "."], [r[1:] for r in rest if r[0] == "#"], child))
-                child = False
-            if not comps:
-                continue
-            spec = (sum(len(c[2]) for c in comps), sum(len(c[1]) for c in comps), sum(1 for c in comps if c[0]))
-            rules.append((comps, (origin,) + spec, order0 + len(rules), css_decls(body)))
-    return rules
-
-
-def css_match1(comp, el):
-    tag, classes, ids = comp[0], comp[1], comp[2]
-    return (not tag or tag == el[0]) and all(c in el[1] for c in classes) and all(i == el[2] for i in ids)
-
-
-def css_match(comps, path):
-    """path innermost first; the last compound must match path[0], the others ancestors in order
-    (a compound after `>` its parent)."""
-    if not path or not css_match1(comps[-1], path[0]):
-        return False
-    if len(comps) == 1:
-        return True
-    if comps[-1][3]:
-        return css_match(comps[:-1], path[1:])
-    return any(css_match(comps[:-1], path[i:]) for i in range(1, len(path)))
-
-
-def css_value(k, v, par):
-    if k == "font-weight":
-        return {"bold": 700, "normal": 400}.get(v, int(v) if v.isdigit() else par)
-    if k == "font-style":
-        return {"italic": 1, "oblique": 2, "normal": 0}.get(v, par)
-    if k == "white-space":
-        return 1 if v in ("pre", "pre-wrap") else 0
-    if k == "display":
-        return {"none": 3, "block": 1, "list-item": 2, "inline": 0}.get(v, 0)
-    if k == "font-size":
-        if v in SIZES:
-            return SIZES[v]
-        if v.endswith("px"):
-            return sum(1 for t in (9, 11, 14, 17, 21, 28, 40) if float(v[:-2]) >= t)
-    return par
-
-
-# (Wave 25) Colour, background, decoration lines, alignment and the left margin and padding: the
-# values as css reads them (css's own model, `system/css/model/css_model.py`), each property's
-# winner by specificity and order like the others.
-NEW_PROPS = ("color", "background-color", "background", "text-decoration", "text-align", "margin-left",
-             "padding-left", "margin", "padding")
-NEW_FIELDS = {0: "color", 1: "background", 4: "decoration", 5: "align", 8: "margin_left", 9: "padding_left"}
-NEW_INITIAL = {"color": 0xFF000000, "background": 0, "decoration": 0, "align": 0, "margin_left": 0, "padding_left": 0,
-               "lines": 0}
-
-
-def css_style(rules, path, inline, par):
-    st = {k: par[k] for k in INHERITED}
-    st["display"] = 0
-    best = {}
-    best2 = {}
-    for comps, spec, order, decls in rules:
-        if css_match(comps, path):
-            for k, v in decls:
-                if k in NEW_PROPS:
-                    for prop, kind, value, imp in css_model.decl_of(k.encode(), v.encode()):
-                        if prop in NEW_FIELDS and (prop not in best2 or (spec, order) >= best2[prop][0]):
-                            best2[prop] = ((spec, order), kind, value)
-                elif k not in best or (spec, order) >= best[k][0]:
-                    best[k] = ((spec, order), v)
-    for k, v in inline:
-        if k in NEW_PROPS:
-            for prop, kind, value, imp in css_model.decl_of(k.encode(), v.encode()):
-                if prop in NEW_FIELDS:
-                    best2[prop] = (((1, 9, 9, 9), 1 << 30), kind, value)
-        else:
-            best[k] = (((1, 9, 9, 9), 1 << 30), v)
-    for k, (_, v) in best.items():
-        if k in st:
-            st[k] = css_value(k, v, par.get(k, 0))
-    for prop, name in NEW_FIELDS.items():
-        inherited = prop in (0, 5)
-        if prop in best2:
-            _, kind, value = best2[prop]
-            st[name] = value if kind == 0 else (par[name] if kind == 1 else NEW_INITIAL[name])
-        else:
-            st[name] = par[name] if inherited else NEW_INITIAL[name]
-    st["lines"] = par["lines"] | st["decoration"]
+def alias(st):
+    st = dict(st)
+    st["font-weight"], st["font-style"], st["white-space"], st["font-size"] = (st["weight"], st["italic"],
+                                                                                st["white_space"], st["size"])
     return st
 
 
-INITIAL = {"font-weight": 400, "font-style": 0, "white-space": 0, "font-size": 3, "display": 0}
-INITIAL.update(NEW_INITIAL)
-INITIAL["color"] = 1   # (wave 27) the root's parent: no colour (html's `sy_root`)
+INITIAL = alias(dict(css_model.initial(), color=1))   # (wave 27) the root's parent: no colour (`sy_root`)
 
 
 def slot(c):
@@ -780,21 +671,21 @@ def paint_of(stack):
     """(Wave 25) The span paint and the block's alignment and indent for the innermost open element."""
     top = stack[-1][1] if stack else INITIAL
     bg = 0
-    for el, st in reversed(stack):
+    for el, st, *_ in reversed(stack):
         if el[0] in ("html", "body"):
             break
         if st["background"] != 0:
             bg = slot(st["background"])
             break
     bbg = 0   # (wave 27) the innermost block element's background, past those without one
-    for el, st in reversed(stack):
+    for el, st, *_ in reversed(stack):
         if el[0] in ("html", "body"):
             break
         if el[0] in BREAK and st["background"] != 0:
             bbg = slot(st["background"])
             break
     ind = 0
-    for _, st in reversed(stack):
+    for _, st, *_ in reversed(stack):
         ind = min(ind + st["margin_left"] + st["padding_left"], 8000)
     pv = slot(top["color"]) + (bg << 25) + ((top["lines"] & 1) << 50) + (((top["lines"] >> 2) & 1) << 51)
     al = top["align"] if top["align"] in (1, 2) else 0
@@ -818,35 +709,168 @@ def sheet_links(events):
     return [dict(reversed(ev[2]))["href"] or "" for ev in events if is_slink(ev)]
 
 
+# ---- (Wave 37) Properties written into the builder's tokens (html's specs/Style.antt, wave 37)
+
+NBSP = "\u00a0"
+RN_NAMES = set("""address article aside blockquote center dd details dialog dir div dl dt fieldset figcaption
+figure footer h1 h2 h3 h4 h5 h6 header hgroup main menu nav ol p section summary ul li""".split())
+HWS = "\t\n\x0c\r "
+
+
+def case(t, x):
+    out, st = [], True
+    for ch in x:
+        if ch.isascii() and ch.isalpha() and (t == 1 or (t == 3 and st)):
+            ch = ch.upper()
+        elif ch.isascii() and ch.isalpha() and t == 2:
+            ch = ch.lower()
+        out.append(ch)
+        st = ch in HWS
+    return "".join(out)
+
+
+def hide_text(x):
+    return "".join(ch if ch in HWS else NBSP for ch in x)
+
+
+def nowrap(x):
+    out, pend, seen = [], False, False
+    for ch in x:
+        if ch in HWS:
+            if seen:
+                pend = True
+            else:
+                out.append(ch)
+        else:
+            if pend:
+                out.append(NBSP)
+            out.append(ch)
+            pend, seen = False, True
+    return "".join(out) + (" " if pend else "")
+
+
+def lines(w, x):
+    toks, line, st = [], [], True
+    for ch in x:
+        if ch == "\n":
+            toks += [("data", "".join(line)), ("start", "br", [])]
+            line, st = [], True
+        elif ch in HWS and w == 3:
+            line.append(NBSP if st else " ")
+            st = True
+        else:
+            line.append(ch)
+            st = ch in HWS
+    return toks + [("data", "".join(line))]
+
+
+def text_toks(st, x):
+    z = case(st["transform"], x)
+    if st["visibility"] == 1:
+        z = hide_text(z)
+    w = st["white_space"]
+    if w == 2:
+        return [("data", nowrap(z))]
+    if w in (3, 4):
+        return lines(w, z)
+    return [("data", z)]
+
+
+def inl(n, st):
+    return n in RN_NAMES and st["display"] == 0
+
+
+def rename(n, st):
+    if inl(n, st):
+        return "span"
+    if n == "li" and (st["display"] == 1 or st["list_style"] == 2):
+        return "p"
+    if n in ("ul", "menu", "dir") and st["list_style"] == 1:
+        return "ol"
+    if n == "ol" and st["list_style"] == 0:
+        return "ul"
+    return n
+
+
+def blocky(n, st):
+    return (n in BREAK and not inl(n, st)) or st["display"] in (1, 2)
+
+
+def space(px):
+    k = (px + 8) // 16
+    if k < 3:
+        return []
+    out = [("start", "p", []), ("data", NBSP)]
+    for _ in range(k - 3):
+        out += [("start", "br", []), ("data", NBSP)]
+    return out + [("start", "p", [])]
+
+
+def bctl(n):
+    return n in CONTROLS or n not in BREAK
+
+
 def css_pass(events, ext=()):
-    sheets, prev = css_rules(UA, 0, 0), None   # (wave 27) origin 0: any page rule beats it
+    def sheet(text):
+        return css_model.parse(text.encode("utf-8", "surrogateescape"))
+    sheets, prev = [sheet(UA)], None
     ext = list(ext)
     for ev in events:
         if prev is not None and prev[0] == "start" and prev[1] == "style" and ev[0] == "data":
-            sheets += css_rules(ev[1], len(sheets))
+            sheets.append(sheet(ev[1]))
         if is_slink(ev) and ext:   # (wave 27) each linked sheet takes the next text
-            sheets += css_rules(ext.pop(0), len(sheets))
+            sheets.append(sheet(ext.pop(0)))
         prev = ev
-    out, stack, hide, shown_hidden = [], [], 0, False   # stack: (el, style), innermost last
+    # stack: [el, style, cel, kids], innermost last; el = (tag, classes, id) as before
+    out, stack, hide, shown_hidden, top_kids = [], [], 0, False, [0]
 
-    def el_of(tag, attrs):
+    def cel_of(tag, attrs, index):
         d = dict(reversed(attrs))
-        return (tag, (d.get("class") or "").split(), d.get("id") or "")
+        enc = lambda v: (v or "").encode("utf-8", "surrogateescape")
+        return (enc(tag), enc(d.get("id")), enc(d.get("class")).split(), [(enc(k), enc(v)) for k, v in attrs], index)
 
-    def style_of(tag, attrs, st):
-        path = [el_of(tag, attrs)] + [e for e, _ in reversed(st)]
-        inline = css_decls(dict(reversed(attrs)).get("style") or "")
-        return css_style(sheets, path, inline, st[-1][1] if st else INITIAL)
+    def bump(st):
+        if st:
+            st[-1][3] += 1
+            return st[-1][3] - 1
+        top_kids[0] += 1
+        return top_kids[0] - 1
+
+    def style_of(tag, attrs, st, index):
+        path = [cel_of(tag, attrs, index)] + [e[2] for e in reversed(st)]
+        inline = css_model.parse_declarations(((dict(reversed(attrs)).get("style")) or "").encode("utf-8", "surrogateescape"))
+        return alias(css_model.computed_ua(sheets, path, inline, st[-1][1] if st else INITIAL))
+
+    def par():
+        return stack[-1][1] if stack else INITIAL
+
+    def innermost(tag):
+        return hide == 0 and stack and stack[-1][0][0] == tag
+
+    def content(e):
+        c = css_model.content_k(sheets, [x[2] for x in reversed(stack)], [], e)
+        return None if c is None else c.decode("utf-8", "surrogateescape")
 
     for ev in events:
         kind, tag = ev[0], (ev[1] if ev[0] != "data" else None)
         if kind == "data":
-            out.append(ev)
+            out += text_toks(par(), ev[1])
             continue
+        was_dn = shown_hidden
+        # before the token: generated ::after content, the end tag's name, the bottom margin
+        ending = kind == "end" and innermost(tag)
+        after = []
+        if ending and not was_dn:
+            c = content(2)
+            if c is not None:
+                after = text_toks(par(), c)
+        ename = "span" if ending and inl(tag, par()) else tag
+        mbv = space(par()["margin_bottom"]) if ending and not was_dn and blocky(tag, par()) else []
         vh = False
-        # (wave 31) the end of a non-void control with display: block or list-item, still innermost
-        ve = (kind == "end" and tag in ("textarea", "button", "select") and not hide and stack
-              and stack[-1][0][0] == tag and stack[-1][1]["display"] in (1, 2))
+        # (wave 31) the end of a non-void control (wave 37: any element the builder makes no block
+        # of) with display: block or list-item, still innermost
+        ve = (kind == "end" and bctl(tag) and tag not in VOID and innermost(tag) and par()["display"] in (1, 2))
+        vstyle = None
         if kind in ("start", "startend") and tag in ("template", "noscript"):
             hide += 1
         elif kind == "end" and tag in ("template", "noscript"):
@@ -854,43 +878,60 @@ def css_pass(events, ext=()):
         elif hide:
             pass
         elif kind in ("start", "startend"):
+            i = bump(stack)
             if tag in VOID:
-                vh = style_of(tag, ev[2], stack)["display"] == 3
+                vstyle = style_of(tag, ev[2], stack, i)
+                vh = vstyle["display"] == 3
             else:
-                stack.append((el_of(tag, ev[2]), style_of(tag, ev[2], stack)))
+                stack.append([el_of(tag, ev[2]), style_of(tag, ev[2], stack, i), cel_of(tag, ev[2], i), 0])
         elif kind == "end":
-            names = [e[0] for e, _ in stack]
+            names = [e[0][0] for e in stack]
             if tag in names:
                 del stack[len(names) - 1 - names[::-1].index(tag):]
         vh = vh and not shown_hidden
-        # (wave 31) a control with display: block or list-item between two <p> start tags
+        now_hidden = any(e[1]["display"] == 3 for e in stack)
         vb = False
-        if kind in ("start", "startend") and tag in ("input", "textarea", "button", "select") and not hide:
-            if tag in VOID:
-                d = style_of(tag, ev[2], stack)["display"]
-            else:
-                d = stack[-1][1]["display"] if stack else INITIAL["display"]
+        if kind in ("start", "startend") and bctl(tag) and not hide:
+            d = vstyle["display"] if tag in VOID and vstyle is not None else (par()["display"])
             vb = d in (1, 2)
+        opened = kind in ("start", "startend") and innermost(tag)
         if vh:
             out.append(("start", "template", []))
         if vb:
             out.append(("start", "p", []))
-        out.append(ev)
+        if opened and not now_hidden and blocky(tag, par()):
+            out += space(par()["margin_top"])
+        out += after
+        if kind in ("start", "startend"):
+            out.append((kind, rename(tag, par()) if opened else tag, ev[2]))
+        elif kind == "end":
+            out.append(("end", ename))
+        else:
+            out.append(ev)
         if (vb and tag in VOID) or ve:
             out.append(("start", "p", []))
+        out += mbv
         if vh:
             out.append(("end", "template"))
-        now_hidden = any(st["display"] == 3 for _, st in stack)
         if now_hidden != shown_hidden:
             out.append(("start", "template", []) if now_hidden else ("end", "template"))
         shown_hidden = now_hidden
-        top = stack[-1][1] if stack else INITIAL
+        top = par()
         if kind in ("start", "startend") and tag in ("p", "div") and stack and stack[-1][0][0] == tag and top["font-size"] >= 5:
             out.append(("start", "h1" if top["font-size"] >= 6 else "h2", []))
         for on, name in ((top["font-weight"] >= 600, "b"), (top["font-style"] != 0, "i"), (top["white-space"] == 1, "code")):
             out.append(("start", name, []) if on else ("end", name))
         out.append(("paint",) + paint_of(stack))
+        if opened and not now_hidden:
+            c = content(1)
+            if c is not None:
+                out += text_toks(par(), c)
     return out
+
+
+def el_of(tag, attrs):
+    d = dict(reversed(attrs))
+    return (tag, (d.get("class") or "").split(), d.get("id") or "")
 
 
 def links_of(html_bytes):

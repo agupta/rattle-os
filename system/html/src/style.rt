@@ -3,10 +3,11 @@
 //! as its own style tags. Each function equals the spec function of the same name (`sy_` ...).
 
 use crate::build::{find_attr, hwords, inc, is_break, is_hider};
-use crate::bytes::{copy, same};
+use crate::bytes::{copy, is_ws, same};
 use crate::forms::{attr_or, copy_attrs, has_attr, is_control, lows};
 use crate::{Attr, Frame, Sty, Token};
 use css::{Decl, El, Sheet, Style};
+use std::mem;
 ghost { from native.List use get_elem? };
 
 fn ua_text() -> Vec<u8>
@@ -14,6 +15,9 @@ fn ua_text() -> Vec<u8>
 {
     let mut v = Vec::new();
     v.extend_from_bytes(b"b,strong,th,dt{font-weight:bold}i,em,cite,var{font-style:italic}code,kbd,samp,tt,pre{white-space:pre}a{color:transparent}");
+    v.extend_from_bytes(b"address,article,aside,blockquote,center,dd,details,dialog,dir,div,dl,dt,fieldset,figcaption,figure,footer,");
+    v.extend_from_bytes(b"h1,h2,h3,h4,h5,h6,header,hgroup,main,menu,nav,ol,p,section,summary,ul{display:block}li{display:list-item}");
+    v.extend_from_bytes(b"ul,menu,dir{list-style-type:disc}ol{list-style-type:decimal}");
     v
 }
 
@@ -722,13 +726,19 @@ fn vh1(sh: &[Sheet], s: &mut Sty, t: &Token) -> bool
 }
 
 /// (Wave 31) Whether a control has `display: block` or `list-item` (`specs.sy_vb1`).
+fn bctl(n: &[u8]) -> bool
+    ensures { result ≡ specs.sy_bctl n.now }
+{
+    is_control(n) || !is_break(n)
+}
+
 fn vb1(sh: &[Sheet], s: &mut Sty, t: &Token) -> bool
     ensures value { result ≡ specs.sy_vb1 sh.now s.old t.now }
     ensures same { s.new ≡ s.old }
 {
     match t {
         Token::Start(n, attrs) => {
-            if is_control(n.as_slice()) && s.hide == 0 {
+            if bctl(n.as_slice()) && s.hide == 0 {
                 let d = if void(n.as_slice()) {
                     vstyle(sh, s, n.as_slice(), attrs.as_slice()).display
                 } else {
@@ -754,7 +764,7 @@ fn vbe(s: &Sty, t: &Token) -> bool
     match t {
         Token::Start(_, _) => false,
         Token::End(n) => {
-            if is_control(n.as_slice()) && !void(n.as_slice()) && s.hide == 0 && top_is(s.path.as_slice(), n.as_slice()) {
+            if bctl(n.as_slice()) && !void(n.as_slice()) && s.hide == 0 && top_is(s.path.as_slice(), n.as_slice()) {
                 let d = par(s.frames.as_slice()).display;
                 d == 1 || d == 2
             } else {
@@ -774,7 +784,7 @@ fn vv1(sh: &[Sheet], s: &mut Sty, t: &Token) -> bool
 {
     match t {
         Token::Start(n, attrs) => {
-            if void(n.as_slice()) && is_control(n.as_slice()) && s.hide == 0 {
+            if void(n.as_slice()) && bctl(n.as_slice()) && s.hide == 0 {
                 let d = vstyle(sh, s, n.as_slice(), attrs.as_slice()).display;
                 d == 1 || d == 2
             } else {
@@ -833,28 +843,354 @@ fn hs(out: &mut Vec<Token>, s: &Sty, t: &Token)
     }
 }
 
-fn step(sh: &[Sheet], s: &mut Sty, out: &mut Vec<Token>, t: &Token)
-    ensures out { out.new ≡ out.old ++ specs.sy_out sh.now s.old t.now }
-    ensures state { s.new ≡ specs.sy_next sh.now s.old t.now }
+// ---- (Wave 37) More properties
+
+fn push_nbsp(out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.sy_nbsp }
 {
-    let was = s.dn;
-    let e = vbe(s, t);
-    next(sh, s, t);
-    let b = vb1(sh, s, t);
-    let b2 = vv1(sh, s, t);
-    let v = !was && vh1(sh, s, t);
-    htog(out, false, v);
-    btog(out, b);
-    out.push(copy_tok(t));
-    btog2(out, b2, e);
-    htog(out, v, false);
+    out.push(194);
+    out.push(160);
+}
+
+fn case_of(t: u32, x: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.sy_case t x.now }
+{
+    let mut out = Vec::new();
+    let mut st = true;
+    for &c in x {
+        let up = c >= 97 && c <= 122;
+        let lo = c >= 65 && c <= 90;
+        let d = if t == 1 {
+            if up { c - 32 } else { c }
+        } else if t == 2 {
+            if lo { c + 32 } else { c }
+        } else if t == 3 && st {
+            if up { c - 32 } else { c }
+        } else {
+            c
+        };
+        out.push(d);
+        st = is_ws(c);
+    }
+    out
+}
+
+fn hid(x: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.sy_hid x }
+{
+    let mut out = Vec::new();
+    for &c in x.as_slice() {
+        if is_ws(c) {
+            out.push(c);
+        } else if c >= 128 && c < 192 {
+        } else {
+            push_nbsp(&mut out);
+        }
+    }
+    out
+}
+
+fn vis(v: u32, y: Vec<u8>) -> Vec<u8>
+    ensures { result ≡ specs.sy_vis v y }
+{
+    if v == 1 { hid(y) } else { y }
+}
+
+fn nowrap(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.sy_nowrap x.now }
+{
+    let mut out = Vec::new();
+    let mut pend = false;
+    let mut seen = false;
+    for &c in x {
+        if is_ws(c) {
+            if seen {
+                pend = true;
+            } else {
+                out.push(c);
+                pend = false;
+            }
+        } else {
+            if pend {
+                push_nbsp(&mut out);
+            }
+            out.push(c);
+            pend = false;
+            seen = true;
+        }
+    }
+    if pend {
+        out.push(32);
+    }
+    out
+}
+
+fn lines_of(out: &mut Vec<Token>, w: u32, x: &[u8])
+    ensures { out.new ≡ out.old ++ specs.sy_lines w x.now }
+{
+    let mut ts = Vec::new();
+    let mut cur = Vec::new();
+    let mut st = true;
+    for &c in x {
+        if c == 10 {
+            let l = mem::replace(&mut cur, Vec::new());
+            ts.push(Token::Text(l));
+            ts.push(Token::Start(copy(b"br"), Vec::new()));
+            st = true;
+        } else if is_ws(c) && w == 3 {
+            if st {
+                push_nbsp(&mut cur);
+            } else {
+                cur.push(32);
+            }
+            st = true;
+        } else {
+            cur.push(c);
+            st = is_ws(c);
+        }
+    }
+    push_toks(out, ts);
+    out.push(Token::Text(cur));
+}
+
+fn push_toks(out: &mut Vec<Token>, ts: Vec<Token>)
+    ensures { out.new ≡ out.old ++ ts }
+{
+    for t in ts {
+        out.push(t);
+    }
+}
+
+fn text_toks(out: &mut Vec<Token>, st: &Style, x: &[u8])
+    ensures { out.new ≡ out.old ++ specs.sy_text st.now x.now }
+{
+    let z = vis(st.visibility, case_of(st.transform, x));
+    let w = st.white_space;
+    if w == 2 {
+        out.push(Token::Text(nowrap(z.as_slice())));
+    } else if w == 3 || w == 4 {
+        lines_of(out, w, z.as_slice());
+    } else {
+        out.push(Token::Text(z));
+    }
+}
+
+fn rnable(n: &[u8]) -> bool
+    ensures { result ≡ specs.sy_rnable n.now }
+{
+    same(n, b"address") || same(n, b"article") || same(n, b"aside") || same(n, b"blockquote") || same(n, b"center")
+        || same(n, b"dd") || same(n, b"details") || same(n, b"dialog") || same(n, b"dir") || same(n, b"div")
+        || same(n, b"dl") || same(n, b"dt") || same(n, b"fieldset") || same(n, b"figcaption") || same(n, b"figure")
+        || same(n, b"footer") || same(n, b"h1") || same(n, b"h2") || same(n, b"h3")
+        || same(n, b"h4") || same(n, b"h5") || same(n, b"h6") || same(n, b"header") || same(n, b"hgroup")
+        || same(n, b"main") || same(n, b"menu") || same(n, b"nav") || same(n, b"ol") || same(n, b"p")
+        || same(n, b"section") || same(n, b"summary") || same(n, b"ul") || same(n, b"li")
+}
+
+fn inl(n: &[u8], st: &Style) -> bool
+    ensures { result ≡ specs.sy_inl n.now st.now }
+{
+    rnable(n) && st.display == 0
+}
+
+fn rename(n: &[u8], st: &Style) -> Vec<u8>
+    ensures { result ≡ specs.sy_rename n.now st.now }
+{
+    if inl(n, st) {
+        copy(b"span")
+    } else if same(n, b"li") && (st.display == 1 || st.list_style == 2) {
+        copy(b"p")
+    } else if (same(n, b"ul") || same(n, b"menu") || same(n, b"dir")) && st.list_style == 1 {
+        copy(b"ol")
+    } else if same(n, b"ol") && st.list_style == 0 {
+        copy(b"ul")
+    } else {
+        copy(n)
+    }
+}
+
+fn opened(s: &Sty, n: &[u8]) -> bool
+    ensures { result ≡ specs.sy_opened s.now n.now }
+{
+    s.hide == 0 && top_is(s.path.as_slice(), n)
+}
+
+fn ei_of(s: &Sty, t: &Token) -> bool
+    ensures { result ≡ specs.sy_ei s.now t.now }
+{
+    match t {
+        Token::End(n) => opened(s, n.as_slice()) && inl(n.as_slice(), &par(s.frames.as_slice())),
+        Token::Start(_, _) => false,
+        Token::Text(_) => false,
+        Token::Comment(_) => false,
+        Token::Doctype(_) => false,
+    }
+}
+
+fn tok3(out: &mut Vec<Token>, s: &Sty, t: &Token, ei: bool, p: &Style)
+    ensures { out.new ≡ out.old ++ specs.sy_tok3 s.now t.now ei p.now }
+{
+    match t {
+        Token::Start(n, a) => {
+            let m = if opened(s, n.as_slice()) { rename(n.as_slice(), &par(s.frames.as_slice())) } else { copy(n.as_slice()) };
+            out.push(Token::Start(m, copy_attrs(a.as_slice(), &[])));
+        }
+        Token::End(n) => {
+            out.push(Token::End(if ei { copy(b"span") } else { copy(n.as_slice()) }));
+        }
+        Token::Text(x) => text_toks(out, p, x.as_slice()),
+        Token::Comment(x) => out.push(Token::Comment(copy(x.as_slice()))),
+        Token::Doctype(x) => out.push(Token::Doctype(copy(x.as_slice()))),
+    }
+}
+
+fn blocky(n: &[u8], st: &Style) -> bool
+    ensures { result ≡ specs.sy_blocky n.now st.now }
+{
+    (is_break(n) && !inl(n, st)) || st.display == 1 || st.display == 2
+}
+
+fn rows(out: &mut Vec<Token>, k: u32)
+    ensures { out.new ≡ out.old ++ specs.sy_rows k }
+{
+    if k > 0 {
+        out.push(Token::Start(copy(b"br"), Vec::new()));
+        out.push(Token::Text(copy(b"\xc2\xa0")));
+        rows(out, k - 1);
+    }
+}
+
+fn space(out: &mut Vec<Token>, px: u32)
+    ensures { out.new ≡ out.old ++ specs.sy_space px }
+{
+    let l = (px / 16) + (if px % 16 >= 8 { 1 } else { 0 });
+    if l >= 3 {
+        out.push(Token::Start(copy(b"p"), Vec::new()));
+        out.push(Token::Text(copy(b"\xc2\xa0")));
+        rows(out, l - 3);
+        out.push(Token::Start(copy(b"p"), Vec::new()));
+    }
+}
+
+fn mt(out: &mut Vec<Token>, s: &Sty, t: &Token)
+    ensures { out.new ≡ out.old ++ specs.sy_mt s.now t.now }
+{
+    match t {
+        Token::Start(n, _) => {
+            let st = par(s.frames.as_slice());
+            if opened(s, n.as_slice()) && !s.dn && blocky(n.as_slice(), &st) {
+                space(out, st.margin_top);
+            }
+        }
+        Token::End(_) => {}
+        Token::Text(_) => {}
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
+    }
+}
+
+fn mb(out: &mut Vec<Token>, s: &Sty, t: &Token)
+    ensures { out.new ≡ out.old ++ specs.sy_mb s.now t.now }
+{
+    match t {
+        Token::End(n) => {
+            let st = par(s.frames.as_slice());
+            if opened(s, n.as_slice()) && !s.dn && blocky(n.as_slice(), &st) {
+                space(out, st.margin_bottom);
+            }
+        }
+        Token::Start(_, _) => {}
+        Token::Text(_) => {}
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
+    }
+}
+
+fn ctoks(out: &mut Vec<Token>, st: &Style, c: Option<Vec<u8>>)
+    ensures { out.new ≡ out.old ++ specs.sy_ctoks st.now c }
+{
+    match c {
+        None => {}
+        Some(x) => text_toks(out, st, x.as_slice()),
+    }
+}
+
+fn cb(out: &mut Vec<Token>, sh: &[Sheet], s: &Sty, t: &Token)
+    ensures { out.new ≡ out.old ++ specs.sy_cb sh.now s.now t.now }
+{
+    match t {
+        Token::Start(n, _) => {
+            if opened(s, n.as_slice()) && !s.dn {
+                ctoks(out, &par(s.frames.as_slice()), css::content_k(sh, s.path.as_slice(), &[], 1));
+            }
+        }
+        Token::End(_) => {}
+        Token::Text(_) => {}
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
+    }
+}
+
+fn ca(out: &mut Vec<Token>, sh: &[Sheet], s: &Sty, t: &Token)
+    ensures { out.new ≡ out.old ++ specs.sy_ca sh.now s.now t.now }
+{
+    match t {
+        Token::End(n) => {
+            if opened(s, n.as_slice()) && !s.dn {
+                ctoks(out, &par(s.frames.as_slice()), css::content_k(sh, s.path.as_slice(), &[], 2));
+            }
+        }
+        Token::Start(_, _) => {}
+        Token::Text(_) => {}
+        Token::Comment(_) => {}
+        Token::Doctype(_) => {}
+    }
+}
+
+fn ext2(sh: &[Sheet], was: bool, s: &Sty, out: &mut Vec<Token>, t: &Token)
+    ensures { out.new ≡ out.old ++ specs.sy_ext2 sh.now was s.now t.now }
+{
     if is_tag(t) {
         htog(out, was, s.dn);
         hs(out, s, t);
         let p = par(s.frames.as_slice());
         marks(out, &p);
         out.push(ptok(s));
+        cb(out, sh, s, t);
     }
+}
+
+fn rest(sh: &[Sheet], s: &Sty, out: &mut Vec<Token>, t: &Token, b2: bool, e: bool, mbv: Vec<Token>, v: bool, was: bool)
+    ensures { out.new ≡ out.old ++ specs.sy_rest sh.now s.now t.now b2 e mbv v was }
+{
+    btog2(out, b2, e);
+    push_toks(out, mbv);
+    htog(out, v, false);
+    ext2(sh, was, s, out, t);
+}
+
+fn step(sh: &[Sheet], s: &mut Sty, out: &mut Vec<Token>, t: &Token)
+    ensures out { out.new ≡ out.old ++ specs.sy_out sh.now s.old t.now }
+    ensures state { s.new ≡ specs.sy_next sh.now s.old t.now }
+{
+    let was = s.dn;
+    let e = vbe(s, t);
+    let ei = ei_of(s, t);
+    let p0 = par(s.frames.as_slice());
+    let mut cav = Vec::new();
+    ca(&mut cav, sh, s, t);
+    let mut mbv = Vec::new();
+    mb(&mut mbv, s, t);
+    next(sh, s, t);
+    let b = vb1(sh, s, t);
+    let b2 = vv1(sh, s, t);
+    let v = !was && vh1(sh, s, t);
+    htog(out, false, v);
+    btog(out, b);
+    mt(out, s, t);
+    push_toks(out, cav);
+    tok3(out, s, t, ei, &p0);
+    rest(sh, s, out, t, b2, e, mbv, v, was);
 }
 
 fn pass(sh: &[Sheet], toks: &[Token]) -> Vec<Token>

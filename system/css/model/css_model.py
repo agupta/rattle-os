@@ -62,22 +62,27 @@ def _tokens(l):
 
 PROPS = {b"color": 0, b"background-color": 1, b"font-weight": 2, b"font-style": 3, b"text-decoration": 4,
          b"text-decoration-line": 4, b"text-align": 5, b"display": 6, b"white-space": 7, b"margin-left": 8,
-         b"padding-left": 9, b"font-size": 10, b"background": 11, b"margin": 12, b"padding": 13, b"font": 14}
-INHERITED = {0, 2, 3, 5, 7, 10}
+         b"padding-left": 9, b"font-size": 10, b"background": 11, b"margin": 12, b"padding": 13, b"font": 14,
+         b"text-transform": 15, b"visibility": 16, b"list-style-type": 17, b"margin-top": 18, b"margin-bottom": 19,
+         b"list-style": 21}
+INHERITED = {0, 2, 3, 5, 7, 10, 15, 16, 17}
+TRANSFORM = {b"none": 0, b"uppercase": 1, b"lowercase": 2, b"capitalize": 3}
+VIS = {b"visible": 0, b"hidden": 1, b"collapse": 1}
+LST = {b"disc": 0, b"circle": 0, b"square": 0, b"decimal": 1, b"decimal-leading-zero": 1, b"lower-roman": 1,
+       b"upper-roman": 1, b"lower-alpha": 1, b"upper-alpha": 1, b"lower-latin": 1, b"upper-latin": 1,
+       b"lower-greek": 1, b"none": 2}
 WEIGHT = {b"normal": 400, b"bold": 700}
 STYLE = {b"normal": 0, b"italic": 1, b"oblique": 2}
 ALIGN = {b"left": 0, b"start": 0, b"right": 1, b"end": 1, b"center": 2, b"justify": 3}
 DISPLAY = {b"inline": 0, b"block": 1, b"list-item": 2, b"none": 3, b"inline-block": 0, b"flex": 1, b"grid": 1,
            b"table": 1, b"inline-flex": 0, b"inline-grid": 0, b"flow-root": 1, b"contents": 0, b"inline-table": 0}
-WS = {b"normal": 0, b"nowrap": 0, b"pre-line": 0, b"pre": 1, b"pre-wrap": 1, b"break-spaces": 1}
+WS = {b"normal": 0, b"nowrap": 2, b"pre-line": 4, b"pre": 1, b"pre-wrap": 3, b"break-spaces": 3}
 SIZE = {b"xx-small": 0, b"x-small": 1, b"small": 2, b"medium": 3, b"large": 4, b"x-large": 5, b"xx-large": 6,
         b"xxx-large": 7, b"smaller": 8, b"larger": 9}
 LINE = {b"underline": 1, b"overline": 2, b"line-through": 4}
 DECO_STYLE = {b"solid", b"double", b"dotted", b"dashed", b"wavy"}
-COLOURS = {b"black": 0x000000, b"silver": 0xc0c0c0, b"gray": 0x808080, b"grey": 0x808080, b"white": 0xffffff,
-           b"maroon": 0x800000, b"red": 0xff0000, b"purple": 0x800080, b"fuchsia": 0xff00ff, b"magenta": 0xff00ff,
-           b"green": 0x008000, b"lime": 0x00ff00, b"olive": 0x808000, b"yellow": 0xffff00, b"navy": 0x000080,
-           b"blue": 0x0000ff, b"teal": 0x008080, b"aqua": 0x00ffff, b"cyan": 0x00ffff, b"orange": 0xffa500}
+from colours import NAMED
+COLOURS = dict(NAMED)
 OPAQUE = 0xff000000
 
 def wide(p, ws):
@@ -153,11 +158,55 @@ def weight_word(w):
     if len(w) == 3 and 49 <= w[0] <= 57 and w[1] == 48 and w[2] == 48: return (w[0] - 48) * 100
     return None
 
+def mixc(c, p, a): return min((c * a + p * (255 - a) + 127) // 255, 255)
+
+def over(c, a):
+    """Composite c (0xRRGGBB in its low bits) with alpha a over the page background 0x101418."""
+    if a == 0: return 0
+    return OPAQUE + mixc(c >> 16 & 255, 16, a) * 65536 + mixc(c >> 8 & 255, 20, a) * 256 + mixc(c & 255, 24, a)
+
+def alpha_word(w):
+    st, i, f, n, seen = 0, 0, 0, 0, 0
+    for c in w:
+        if st == 0 and is_digit(c): i, seen = digit_in(i, c - 48), 1
+        elif st == 0 and c == 46: st = 1
+        elif st == 1 and is_digit(c):
+            if n < 3: f, n = f * 10 + c - 48, n + 1
+            seen = 1
+        elif st <= 1 and c == 37: st = 2
+        else: st = 3
+    if seen == 0 or st == 3: return None
+    t = min(i, 1000) * 1000 + f * 10 ** (3 - n) if n else min(i, 1000) * 1000
+    if st == 2: t //= 100
+    return (min(t, 1000) * 255 + 500) // 1000
+
 def hash_colour(h):
     if not all(hex_val(c) < 16 for c in h): return None
     if len(h) == 3: return OPAQUE + sum(hex_val(h[i]) * 17 << (8 * (2 - i)) for i in range(3))
     if len(h) == 6: return OPAQUE + int(h.decode(), 16)
+    if len(h) == 4: return over(sum(hex_val(h[i]) * 17 << (8 * (2 - i)) for i in range(3)), hex_val(h[3]) * 17)
+    if len(h) == 8: return over(int(h[:6].decode(), 16), int(h[6:].decode(), 16))
     return None
+
+def hsl_rgb(h, s, l):
+    a = s * min(l, 100 - l)
+    def ch(n):
+        k = (n * 30 + h) % 360
+        if k < 90: f = l * 30000 + a * min(90 - k, 30) * 10
+        elif k > 270: f = l * 30000 + a * min(k - 270, 30) * 10
+        else: f = l * 30000 - a * min(k - 90, 270 - k, 30) * 10
+        return min((255 * f + 1500000) // 3000000, 255)
+    return OPAQUE + ch(0) * 65536 + ch(8) * 256 + ch(4)
+
+def hsl3(h, s, l):
+    nh, ns, nl = num(h), num(s), num(l)
+    if not (num_ok(nh) and nh[4] in (b"", b"deg")): return None
+    x = (360 - nh[2] % 360) % 360 if nh[1] else nh[2] % 360
+    ps = []
+    for n in (ns, nl):
+        if not (num_ok(n) and not n[1] and n[4] == b"%"): return None
+        ps.append(min(n[2], 100))
+    return hsl_rgb(x, ps[0], ps[1])
 
 def channel(c):
     if len(c) > 0 and all(is_digit(x) for x in c): return min(dec(c), 255)
@@ -175,16 +224,24 @@ def rgb3(r, g, b):
     if x is None or y is None or z is None: return None
     return OPAQUE + x * 65536 + y * 256 + z
 
-def rgb_args(a):
-    if len(a) == 5 and a[1] == b"," and a[3] == b",": return rgb3(a[0], a[2], a[4])
-    if len(a) == 3: return rgb3(a[0], a[1], a[2])
+def col_args(hsl, a):
+    def col(x, y, z, al):
+        c = hsl3(x, y, z) if hsl else rgb3(x, y, z)
+        if c is None or al is None: return None
+        return over(c, al)
+    if len(a) == 5 and a[1] == b"," and a[3] == b",": return col(a[0], a[2], a[4], 255)
+    if len(a) == 7 and a[1] == b"," and a[3] == b"," and a[5] == b",": return col(a[0], a[2], a[4], alpha_word(a[6]))
+    if len(a) == 3: return col(a[0], a[1], a[2], 255)
+    if len(a) == 5 and a[3] == b"/": return col(a[0], a[1], a[2], alpha_word(a[4]))
     return None
 
 def colour(w):
     if byte(w, 0) == 35: return hash_colour(w[1:])
-    if w.startswith(b"rgb("):
-        if len(w) >= 5 and w[-1] == 41: return rgb_args(words(w[4:len(w) - 1]))
-        return None
+    for name, hsl in ((b"rgb(", False), (b"rgba(", False), (b"hsl(", True), (b"hsla(", True)):
+        if w.startswith(name):
+            n = len(name)
+            if len(w) >= n + 1 and w[-1] == 41: return col_args(hsl, words(w[n:len(w) - 1]))
+            return None
     if w == b"transparent": return 0
     return OPAQUE + COLOURS[w] if w in COLOURS else None
 
@@ -208,7 +265,7 @@ def deco(ws):
 def val0(v): return None if v is None else (0, v)
 
 def long1(p, w):
-    if p in (0, 1): return val0(colour(w))
+    if p in (0, 1): return (3, 0) if w == b"currentcolor" else val0(colour(w))
     if p == 2: return val0(weight_word(w))
     if p == 3: return val0(STYLE.get(w))
     if p == 5: return val0(ALIGN.get(w))
@@ -216,6 +273,10 @@ def long1(p, w):
     if p == 7: return val0(WS.get(w))
     if p == 8: return val0(margin_word(w))
     if p == 9: return val0(padding_word(w))
+    if p == 15: return val0(TRANSFORM.get(w))
+    if p == 16: return val0(VIS.get(w))
+    if p == 17: return val0(LST.get(w))
+    if p in (18, 19): return val0(margin_word(w))
     return size_word(w)
 
 def long(p, ws):
@@ -230,11 +291,19 @@ def background(ws):
     if len(ws) == 0 or n >= 2: return None
     return (0, c)
 
-def box(pad, ws):
+def box_at(pad, ws, i):
     if 1 <= len(ws) <= 4 and all(len_word(pad, w) is not None for w in ws):
-        side = 3 if len(ws) == 4 else (0 if len(ws) == 1 else 1)
-        return val0(len_word(pad, ws[side]))
+        return val0(len_word(pad, ws[i]))
     return None
+
+def box(pad, ws):
+    return box_at(pad, ws, 3 if len(ws) == 4 else (0 if len(ws) == 1 else 1))
+
+def list_style(ws):
+    if not ws: return None
+    for w in ws:
+        if w in LST: return (0, LST[w])
+    return (0, 0)
 
 def before_slash(w):
     i = w.find(b"/")
@@ -262,9 +331,12 @@ def opt_or(a, b): return a if a is not None else b
 
 def expand(c, ws, imp):
     def one(p, v): return [] if v is None else [(p, v[0], v[1], imp)]
-    if c < 11: return one(c, opt_or(wide(c, ws), long(c, ws)))
+    if c < 11 or 15 <= c < 20: return one(c, opt_or(wide(c, ws), long(c, ws)))
     if c == 11: return one(1, opt_or(wide(1, ws), background(ws)))
-    if c == 12: return one(8, opt_or(wide(8, ws), box(False, ws)))
+    if c == 12:
+        return (one(8, opt_or(wide(8, ws), box(False, ws))) + one(18, opt_or(wide(18, ws), box_at(False, ws, 0)))
+                + one(19, opt_or(wide(19, ws), box_at(False, ws, 2 if len(ws) >= 3 else 0))))
+    if c == 21: return one(17, opt_or(wide(17, ws), list_style(ws)))
     if c == 13: return one(9, opt_or(wide(9, ws), box(True, ws)))
     kv = wide(3, ws)
     if kv is not None: return [(3, kv[0], kv[1], imp), (2, kv[0], kv[1], imp), (10, kv[0], kv[1], imp)]
@@ -282,23 +354,81 @@ def decl_of(name, val):
     if b"!" in body: return []
     return expand(c, body, imp)
 
+def utf8_of(c):
+    if c == 0 or 0xD800 <= c <= 0xDFFF or c > 0x10FFFF: c = 0xFFFD
+    return chr(c).encode("utf-8", "surrogatepass")
+
+def content_val(v):
+    """The text of a content value and whether it is important, or None (Value.antt, cv_step)."""
+    mode, quote, text, cp, nd, word, strs, kw = 0, 0, b"", 0, 0, b"", False, False
+    def fin_word():
+        nonlocal kw, word, mode
+        if word in (b"none", b"normal") and not strs and not kw: kw, word = True, b""
+        else: mode = 6
+    for b in v:
+        if mode == 0:
+            if is_ws(b): pass
+            elif b in (34, 39) and not kw: mode, quote = 1, b
+            elif b == 33: mode, word = 5, b""
+            elif is_letter(b): mode, word = 4, bytes([lower(b)])
+            else: mode = 6
+        elif mode in (1, 3):
+            if mode == 3:
+                if hex_val(b) < 16 and nd < 6:
+                    cp = min(cp * 16 + hex_val(b), 16777215); nd += 1; continue
+                mode = 1; text += utf8_of(cp)
+                if is_ws(b): continue
+            if b == quote: mode, strs = 0, True
+            elif b == 92: mode = 2
+            elif b == 10: mode = 6
+            else: text += bytes([b])
+        elif mode == 2:
+            if hex_val(b) < 16: mode, cp, nd = 3, hex_val(b), 1
+            elif b == 10: mode = 1
+            else: mode = 1; text += bytes([b])
+        elif mode == 4:
+            if is_letter(b) or b == 45: word += bytes([lower(b)])
+            else:
+                fin_word()
+                if mode != 6:
+                    mode = 0 if is_ws(b) else (5 if b == 33 else 6)
+        elif mode == 5:
+            if is_ws(b):
+                if word: mode = 7
+            elif is_letter(b): word += bytes([lower(b)])
+            else: mode = 6
+        elif mode == 7:
+            if not is_ws(b): mode = 6
+    if mode == 0: return (text, False) if strs or kw else None
+    if mode == 4:
+        return (text, False) if word in (b"none", b"normal") and not strs and not kw else None
+    if mode in (5, 7) and word == b"important" and (strs or kw): return (text, True)
+    return None
+
+def is_content(name):
+    nws = words(name)
+    return len(nws) == 1 and nws[0] == b"content"
+
 # ---- Select.antt
 
-NEVER_SEL = [(0, [("never",)])]
+NEVER_SEL = ([(0, [("never",)], [])], 0)
 
 class Sp:
     def __init__(self, out):
         self.out, self.parts, self.cur, self.comb, self.mode = out, [], [], 0, 0
         self.buf, self.aname, self.aop, self.q, self.depth = b"", b"", 0, 0, 0
+        self.nots, self.elt, self.fname = [], 0, b""
+
+def cempty(s): return not s.cur and not s.nots
 
 def push_part(s):
-    if s.cur:
-        s.parts = s.parts + [(s.comb, s.cur)]; s.cur = []
+    if not cempty(s):
+        s.parts = s.parts + [(s.comb, s.cur, s.nots)]; s.cur = []; s.nots = []
 
 def end_sel(s):
-    invalid = s.mode == 14 or (len(s.cur) == 0 and s.comb == 2)
+    invalid = s.mode == 14 or (cempty(s) and s.comb >= 2)
     push_part(s)
-    sel = NEVER_SEL if invalid or not s.parts else s.parts
+    sel = NEVER_SEL if invalid or not s.parts else (s.parts, s.elt)
     n = Sp(s.out + [sel])
     s.__dict__.update(n.__dict__)
 
@@ -317,19 +447,27 @@ def bad_step(s, b):
 
 def bad(s, b): go_bad(s); bad_step(s, b)
 
+def comb_at(s, b, c):
+    if not cempty(s): push_part(s); s.comb = c
+    elif s.parts and s.comb == 1: s.comb = c
+    else: bad(s, b)
+
 def mode0(s, b):
-    if is_ws(b):
-        if s.cur: push_part(s); s.comb = 1
-    elif b == 62:
-        if s.cur: push_part(s); s.comb = 2
-        elif s.parts and s.comb == 1: s.comb = 2
+    if s.elt > 0:
+        if is_ws(b): pass
+        elif b == 44: end_sel(s)
         else: bad(s, b)
+    elif is_ws(b):
+        if not cempty(s): push_part(s); s.comb = 1
+    elif b == 62: comb_at(s, b, 2)
+    elif b == 43: comb_at(s, b, 3)
+    elif b == 126: comb_at(s, b, 4)
     elif b == 44: end_sel(s)
     elif is_name(b):
-        if not s.cur: s.mode, s.buf = 1, bytes([lower(b)])
+        if cempty(s): s.mode, s.buf = 1, bytes([lower(b)])
         else: bad(s, b)
     elif b == 42:
-        if not s.cur: s.cur = [("any",)]
+        if cempty(s): s.cur = [("any",)]
         else: bad(s, b)
     elif b == 46: s.mode, s.buf = 2, b""
     elif b == 35: s.mode, s.buf = 3, b""
@@ -348,17 +486,57 @@ def fin_name(s):
     else:
         go_bad(s)
 
+PSEUDO = {b"link": "link", b"first-child": "first", b"last-child": "last", b"only-child": "only", b"root": "root",
+          b"checked": "checked", b"disabled": "disabled"}
+
+def elt_of(n): return {b"before": 1, b"after": 2}.get(n, 0)
+
+def set_elt(s, e):
+    if cempty(s): s.cur = [("any",)]
+    s.mode, s.elt = 0, e
+
 def fin_pseudo(s):
     if ident_ok(s.buf):
-        x = ("link",) if s.buf == b"link" else (("first",) if s.buf == b"first-child" else ("never",))
-        s.cur = s.cur + [x]; s.mode = 0
+        if elt_of(s.buf): set_elt(s, elt_of(s.buf))
+        else: s.cur = s.cur + [(PSEUDO.get(s.buf, "never"),)]; s.mode = 0
     else:
         go_bad(s)
+
+def fin_pelt(s):
+    if elt_of(s.buf): set_elt(s, elt_of(s.buf))
+    else: go_bad(s)
+
+def nth_of(b):
+    t = bytes(lower(c) for c in b if not is_ws(c))
+    if t == b"odd": return (False, 2, False, 1)
+    if t == b"even": return (False, 2, False, 0)
+    def digits(neg, d): return (neg, dec(d)) if d and all(is_digit(c) for c in d) else None
+    def signed(t):
+        if t[:1] == b"+": return digits(False, t[1:])
+        if t[:1] == b"-": return digits(True, t[1:])
+        return digits(False, t)
+    if b"n" in t:
+        k = t.index(b"n")
+        ta, tb = t[:k], t[k + 1:]
+        a = (False, 1) if ta in (b"", b"+") else ((True, 1) if ta == b"-" else signed(ta))
+        bb = (False, 0) if tb == b"" else (signed(tb) if tb[:1] in (b"+", b"-") else None)
+        if a is None or bb is None: return None
+        return (a[0], a[1], bb[0], bb[1])
+    bb = signed(t)
+    return None if bb is None else (False, 0, bb[0], bb[1])
+
+def fin_fn(s):
+    if s.fname == b"nth-child":
+        t = nth_of(s.buf)
+        if t is None: go_bad(s)
+        else: s.cur = s.cur + [("nth",) + t]; s.mode, s.buf = 0, b""
+    elif s.fname == b"not": go_bad(s)
+    else: s.cur = s.cur + [("never",)]; s.mode, s.buf = 0, b""
 
 def attr12(s, b):
     if is_ws(b): return
     if b == 93 and ident_ok(s.aname):
-        x = ("eq" if s.aop == 1 else "incl", s.aname, s.buf)
+        x = ({1: "eq", 2: "incl", 3: "pre", 4: "suf", 5: "sub"}.get(s.aop, "dash"), s.aname, s.buf)
         s.cur = s.cur + [x]; s.aname = b""; s.buf = b""; s.mode = 0
     else:
         bad(s, b)
@@ -368,10 +546,10 @@ def attr7(s, b):
     if b == 93 and ident_ok(s.aname):
         s.cur = s.cur + [("has", s.aname)]; s.aname = b""; s.mode = 0
     elif b == 61: s.mode, s.aop = 9, 1
-    elif b == 126: s.mode = 8
+    elif b in (126, 94, 36, 42, 124): s.mode, s.aop = 8, {126: 2, 94: 3, 36: 4, 42: 5, 124: 6}[b]
     else: bad(s, b)
 
-def sel_step(s, b):
+def sel_step1(s, b):
     m = s.mode
     if m == 0: mode0(s, b)
     elif m <= 3:
@@ -379,7 +557,10 @@ def sel_step(s, b):
         else: fin_name(s); again(s, b)
     elif m == 4:
         if is_name(b): s.buf += bytes([lower(b)])
-        elif b == 40: bad(s, b)
+        elif b == 58 and s.buf == b"": s.mode = 16
+        elif b == 40:
+            if ident_ok(s.buf): s.mode, s.fname, s.buf, s.depth, s.q = 15, s.buf, b"", 0, 0
+            else: bad(s, b)
         else: fin_pseudo(s); again(s, b)
     elif m == 5:
         if is_ws(b): pass
@@ -390,7 +571,7 @@ def sel_step(s, b):
         else: s.mode = 7; attr7(s, b)
     elif m == 7: attr7(s, b)
     elif m == 8:
-        if b == 61: s.mode, s.aop = 9, 2
+        if b == 61: s.mode = 9
         else: bad(s, b)
     elif m == 9:
         if is_ws(b): pass
@@ -406,7 +587,45 @@ def sel_step(s, b):
         elif b in (92, 10): bad(s, b)
         else: s.buf += bytes([b])
     elif m == 12: attr12(s, b)
+    elif m == 15:
+        if s.q > 0:
+            s.buf += bytes([b])
+            if b == s.q: s.q = 0
+        elif b in (34, 39): s.buf += bytes([b]); s.q = b
+        elif b == 40: s.buf += bytes([b]); s.depth = inc(s.depth)
+        elif b == 41 and s.depth > 0: s.buf += bytes([b]); s.depth -= 1
+        elif b == 41: fin_fn(s)
+        else: s.buf += bytes([b])
+    elif m == 16:
+        if is_name(b): s.buf += bytes([lower(b)])
+        else: fin_pelt(s); again(s, b)
     else: bad_step(s, b)
+
+def sel_finish(s):
+    m = s.mode
+    if m in (0, 14): pass
+    elif m <= 3: fin_name(s)
+    elif m == 4: fin_pseudo(s)
+    elif m == 16: fin_pelt(s)
+    else: go_bad(s)
+    end_sel(s)
+    return s.out
+
+def sel_list1(b):
+    s = Sp([])
+    for c in b: sel_step1(s, c)
+    return sel_finish(s)
+
+def sel_step(s, b):
+    if s.mode == 15 and b == 41 and s.depth == 0 and s.q == 0 and s.fname == b"not":
+        alts = []
+        for parts, elt in sel_list1(s.buf):
+            if len(parts) == 1 and elt == 0: alts.append(parts[0][1])
+            else: alts = None; break
+        if alts is None: go_bad(s)
+        else: s.nots = s.nots + [alts]; s.mode, s.buf = 0, b""
+    else:
+        sel_step1(s, b)
 
 def strip_cdo(l):
     i, f = 0, len(l)
@@ -424,13 +643,7 @@ def strip_cdo(l):
 def selectors(pre):
     s = Sp([])
     for b in strip_cdo(pre): sel_step(s, b)
-    m = s.mode
-    if m in (0, 14): pass
-    elif m <= 3: fin_name(s)
-    elif m == 4: fin_pseudo(s)
-    else: go_bad(s)
-    end_sel(s)
-    return s.out
+    return sel_finish(s)
 
 # ---- Sheet.antt
 
@@ -439,22 +652,124 @@ MAX_RULES, MAX_DECLS = 10000, 100
 def is_media(buf):
     return lows(buf).startswith(b"media") and (len(buf) == 5 or is_ws(byte(buf, 5)) or byte(buf, 5) == 40)
 
-def media_ok(buf):
-    ws = words(buf[5:])
-    ok = seen = good = only = False
-    for w in ws:
-        if w == b",": ok, seen, good, only = ok or (seen and good), False, False, False
-        elif not seen and not only and w == b"only": only = True
-        elif not seen: seen, good = True, w in (b"screen", b"all") or byte(w, 0) == 40
-    return len(ws) == 0 or ok or (seen and good)
+COLUMN_PX = 1008
+VAR_DEPTH = 8
+
+def no_ws(b): return bytes(c for c in b if not is_ws(c))
+
+def sub(f, env, v):
+    """var() replaced from the global variables env (name -> value), f levels at most."""
+    if f == 0: return None
+    out, i = b"", 0
+    while i < len(v):
+        c = v[i]
+        if c == 40 and len(out) >= 3 and lows(out[-3:]) == b"var" and (len(out) == 3 or not is_name(out[-4])):
+            out = out[:-3]
+            j, depth, comma = i + 1, 0, None
+            while j < len(v):
+                if comma is None and v[j] == 41: break
+                if comma is None and v[j] == 44: comma = j
+                elif comma is not None and v[j] == 40: depth = min(depth + 1, 1000)
+                elif comma is not None and v[j] == 41:
+                    if depth == 0: break
+                    depth -= 1
+                j += 1
+            if j >= len(v): return None
+            name = no_ws(v[i + 1:comma if comma is not None else j])
+            if name in env: r = sub(f - 1, env, env[name])
+            elif comma is not None: r = sub(f - 1, env, v[comma + 1:j])
+            else: r = None
+            if r is None: return None
+            out += r
+            i = j + 1
+            continue
+        out += bytes([c])
+        i += 1
+    return out
+
+def feat_ok(w, f):
+    f = bytes(c for c in f if not is_ws(c))
+    if b":" not in f: return lows(f) == b"color"
+    n, v = (lows(x) for x in f.split(b":", 1))
+    nm = num(v)
+    ln = px_of(nm) if num_ok(nm) and not nm[1] else None
+    if n == b"min-width": return ln is not None and ln <= w
+    if n == b"max-width": return ln is not None and w <= ln
+    if n == b"width": return ln is not None and w == ln
+    if n == b"prefers-color-scheme": return v == b"dark"
+    return False
+
+def query_ok(w, q):
+    """Words and parenthesised conditions; the first word may be only or not."""
+    toks, i, word = [], 0, b""
+    while i < len(q):
+        c = q[i]
+        if c == 40:
+            if word: toks.append(word); word = b""
+            depth, j = 1, i + 1
+            while j < len(q) and depth > 0:
+                if q[j] == 40: depth += 1
+                elif q[j] == 41: depth -= 1
+                j += 1
+            if depth > 0: return False
+            toks.append(("cond", q[i + 1:j - 1])); i = j; continue
+        if is_ws(c):
+            if word: toks.append(word); word = b""
+        else: word += bytes([c])
+        i += 1
+    if word: toks.append(word)
+    if not toks: return False
+    ok, neg = True, False
+    for k, t in enumerate(toks):
+        if isinstance(t, tuple): ok = ok and feat_ok(w, t[1]); continue
+        t = lows(t)
+        if k == 0 and t == b"not": neg = True
+        elif k == 0 and t == b"only": pass
+        elif t not in (b"screen", b"all", b"and"): ok = False
+    return ok != neg
+
+def media_ok(w, buf):
+    qs, depth, cur = [], 0, b""
+    for c in buf[5:]:
+        if depth == 0 and c == 44: qs.append(cur); cur = b""; continue
+        if c == 40: depth += 1
+        elif c == 41 and depth > 0: depth -= 1
+        cur += bytes([c])
+    qs.append(cur)
+    if len(qs) == 1 and not any(not is_ws(c) for c in qs[0]): return True
+    return any(query_ok(w, q) for q in qs)
+
+def dropws(r):
+    i = 0
+    while i < len(r) and is_ws(r[i]): i += 1
+    return r[i:]
+
+def is_import(buf):
+    return lows(buf).startswith(b"import") and (len(buf) == 6 or is_ws(byte(buf, 6)) or byte(buf, 6) in (34, 39, 117, 85))
+
+def iurl(r):
+    def upto(q, x):
+        out = b""
+        for c in x:
+            if c == q or (q == 41 and is_ws(c)): break
+            out += bytes([c])
+        return out
+    if r[:1] in (b'"', b"'"): return upto(r[0], r[1:])
+    if lows(r).startswith(b"url("):
+        r2 = dropws(r[4:])
+        return upto(r2[0], r2[1:]) if r2[:1] in (b'"', b"'") else upto(41, r2)
+    return b""
 
 CLOSER = {40: 41, 91: 93, 123: 125}
 
 class Lx:
-    def __init__(self):
+    def __init__(self, width=COLUMN_PX):
+        self.width, self.imps = width, []
+        self.vars, self.root = {}, False
         self.mode, self.media, self.inline, self.quote = 0, 0, False, 0
         self.esc = self.incom = self.star = self.slash = False
         self.stack, self.buf, self.val, self.pre, self.decls, self.rules = [], b"", b"", b"", [], []
+        self.texts = []
 
     def put(self, b):
         if self.mode == 4: self.val += bytes([b])
@@ -474,15 +789,25 @@ class Lx:
             if self.mode == 5 and not self.stack: self.mode = 0
         else: self.put(b)
 
-    def open_block(self): self.mode, self.pre, self.buf, self.val, self.decls = 3, self.buf, b"", b"", []
+    def open_block(self):
+        self.root = lows(no_ws(self.buf)) in (b":root", b"html")
+        self.mode, self.pre, self.buf, self.val, self.decls, self.texts = 3, self.buf, b"", b"", [], []
 
     def end_decl(self):
-        self.mode = 3; self.decls = self.decls + decl_of(self.buf, self.val); self.buf = self.val = b""
+        c = content_val(self.val) if not self.inline and is_content(self.buf) else None
+        v = sub(VAR_DEPTH, self.vars, self.val)
+        self.mode = 3; self.decls = self.decls + decl_of(self.buf, b"unset" if v is None else v)
+        if c is not None:
+            self.decls = self.decls + [(20, 0, len(self.texts), c[1])]
+            self.texts = self.texts + [c[0]]
+        n = no_ws(self.buf)
+        if self.root and not self.inline and len(n) >= 3 and n[:2] == b"--": self.vars[n] = self.val
+        self.buf = self.val = b""
 
     def close_rule(self):
         self.mode = 0
-        if len(self.rules) < MAX_RULES: self.rules.append((selectors(self.pre), self.decls[:MAX_DECLS]))
-        self.pre, self.decls, self.buf, self.val = b"", [], b"", b""
+        if len(self.rules) < MAX_RULES: self.rules.append((selectors(self.pre), self.decls[:MAX_DECLS], self.texts))
+        self.pre, self.decls, self.buf, self.val, self.texts = b"", [], b"", b"", []
 
     def close_media(self): self.mode, self.media, self.buf = 0, max(self.media - 1, 0), b""
 
@@ -501,9 +826,13 @@ class Lx:
         elif self.stack or m == 5: self.nested(b)
         elif m == 1: self.prelude(b)
         elif m == 2:
-            if b == 59: self.mode, self.buf = 0, b""
+            if b == 59:
+                if is_import(self.buf) and not self.rules and self.media == 0:
+                    u = iurl(dropws(self.buf[6:]))
+                    if u: self.imps.append(u)
+                self.mode, self.buf = 0, b""
             elif b == 123:
-                if is_media(self.buf) and media_ok(self.buf) and self.media < 1000:
+                if is_media(self.buf) and media_ok(self.width, self.buf) and self.media < 1000:
                     self.mode, self.media, self.buf = 0, self.media + 1, b""
                 else:
                     self.mode, self.buf, self.stack = 5, b"", [125]
@@ -535,13 +864,17 @@ class Lx:
             self.slash = b == 47
             self.structural(b)
 
-def parse(b):
+def run(b, width=COLUMN_PX):
     if b.startswith(b"\xef\xbb\xbf"): b = b[3:]
-    s = Lx()
+    s = Lx(width)
     for c in b: s.step(c)
     if s.mode == 3: s.close_rule()
     elif s.mode == 4: s.end_decl(); s.close_rule()
-    return s.rules
+    return s
+
+def parse_w(b, width): return run(b, width).rules
+def parse(b): return run(b).rules
+def imports(b): return run(b).imps
 
 def parse_declarations(b):
     s = Lx(); s.mode, s.inline = 3, True
@@ -556,7 +889,7 @@ def attr_value(attrs, n):
         if a == n: return v
     return None
 
-def simple_ok(x, e):
+def simple_ok(x, e, c, r):
     tag, eid, classes, attrs, index = e
     k = x[0]
     if k == "tag": return x[1] == tag
@@ -568,35 +901,96 @@ def simple_ok(x, e):
     if k == "incl":
         v = attr_value(attrs, x[1])
         return v is not None and len(x[2]) > 0 and not any(is_ws(c) for c in x[2]) and x[2] in _tokens(v)
+    if k in ("pre", "suf", "sub", "dash"):
+        v, w = attr_value(attrs, x[1]), x[2]
+        if v is None: return False
+        if k == "pre": return len(w) > 0 and v.startswith(w)
+        if k == "suf": return len(w) > 0 and v.endswith(w)
+        if k == "sub": return len(w) > 0 and w in v
+        return v == w or v.startswith(w + b"-")
     if k == "link": return tag in (b"a", b"area") and attr_value(attrs, b"href") is not None
     if k == "first": return index == 0
+    if k == "last": return c > 0 and index + 1 == c
+    if k == "only": return c == 1 and index == 0
+    if k == "root": return r
+    if k == "checked":
+        return (tag == b"input" and attr_value(attrs, b"checked") is not None) or \
+               (tag == b"option" and attr_value(attrs, b"selected") is not None)
+    if k == "disabled":
+        return attr_value(attrs, b"disabled") is not None and \
+            tag in (b"button", b"input", b"select", b"textarea", b"optgroup", b"option", b"fieldset")
+    if k == "nth":
+        _, an, a, bn, b = x
+        i = index + 1
+        av = -a if an else a
+        bv = -b if bn else b
+        if av == 0: return i == bv
+        return (i - bv) % av == 0 and (i - bv) // av >= 0
     return False
 
-def sel_k(parts, k, path):
-    if k == 0: return True
-    if not path: return False
-    comb, simples = parts[k - 1] if k - 1 < len(parts) else (0, [])
-    if not all(simple_ok(x, path[0]) for x in simples): return False
-    if k - 1 == 0: return True
-    if comb == 2: return sel_k(parts, k - 1, path[1:])
-    return any(sel_k(parts, k - 1, path[j:]) for j in range(1, len(path)))
+def part_ok(p, e, c, r):
+    comb, simples, nots = p
+    return all(simple_ok(x, e, c, r) for x in simples) and \
+        not any(all(simple_ok(x, e, c, r) for x in alt) for g in nots for alt in g)
 
-def matches(sel, path): return sel_k(sel, len(sel), path)
+def kin_at(kin, j): return kin[j] if j < len(kin) else ([], 0)
+
+def sk(parts, k, e, bef, cnt, up, ks):
+    """The first k compounds match at e; bef its siblings before it, cnt its parent's child count,
+    up the elements above it and ks their kin."""
+    if k == 0: return True
+    p = parts[k - 1]
+    if not part_ok(p, e, cnt, len(up) == 0): return False
+    if k - 1 == 0: return True
+    comb = p[0]
+    if comb == 2:
+        if not up: return False
+        b2, c2 = kin_at(ks, 0)
+        return sk(parts, k - 1, up[0], b2, c2, up[1:], ks[1:])
+    if comb == 3:
+        return bool(bef) and sk(parts, k - 1, bef[0], bef[1:], cnt, up, ks)
+    if comb == 4:
+        return any(sk(parts, k - 1, bef[j], bef[j + 1:], cnt, up, ks) for j in range(len(bef)))
+    for j in range(len(up)):
+        b2, c2 = kin_at(ks, j)
+        if sk(parts, k - 1, up[j], b2, c2, up[j + 1:], ks[j + 1:]): return True
+    return False
+
+def matches(sel, path, kin=()):
+    parts, elt = sel
+    kin = list(kin)
+    if elt != 0: return False
+    if not path: return len(parts) == 0
+    b0, c0 = kin_at(kin, 0)
+    return sk(parts, len(parts), path[0], b0, c0, path[1:], kin[1:])
+
+def sp_simples(t, simples):
+    a, b, c = t
+    for x in simples:
+        if x[0] == "id": a += 1
+        elif x[0] == "tag": c += 1
+        elif x[0] == "any": pass
+        else: b += 1
+    return (a, b, c)
+
+def pack(t): return min(t[0], 1023) * 1048576 + min(t[1], 1023) * 1024 + min(t[2], 1023)
 
 def specificity(sel):
-    a = b = c = 0
-    for _, simples in sel:
-        for x in simples:
-            if x[0] == "id": a += 1
-            elif x[0] == "tag": c += 1
-            elif x[0] == "any": pass
-            else: b += 1
-    return min(a, 1023) * 1048576 + min(b, 1023) * 1024 + min(c, 1023)
+    t = (0, 0, 0)
+    for _, simples, nots in sel[0]:
+        t = sp_simples(t, simples)
+        for g in nots:
+            best = (0, 0, 0)
+            for alt in g:
+                u = sp_simples((0, 0, 0), alt)
+                if pack(u) > pack(best): best = u
+            t = (t[0] + best[0], t[1] + best[1], t[2] + best[2])
+    return pack(t)
 
-def rule_match(sels, path):
+def rule_match(sels, path, kin=()):
     best = None
     for s in sels:
-        if matches(s, path):
+        if matches(s, path, kin):
             sp = specificity(s)
             best = sp if best is None else max(best, sp)
     return best
@@ -604,25 +998,50 @@ def rule_match(sels, path):
 # ---- Cascade.antt. A style is a dict of the twelve fields.
 
 FIELDS = ["color", "background", "weight", "italic", "decoration", "lines", "align", "display", "white_space",
-          "margin_left", "padding_left", "size"]
+          "margin_left", "padding_left", "size", "transform", "visibility", "list_style", "margin_top", "margin_bottom"]
 
 def initial():
     return dict(color=0xff000000, background=0, weight=400, italic=0, decoration=0, lines=0, align=0, display=0,
-                white_space=0, margin_left=0, padding_left=0, size=3)
+                white_space=0, margin_left=0, padding_left=0, size=3, transform=0, visibility=0, list_style=0,
+                margin_top=0, margin_bottom=0)
 
-def computed(sheets, path, inline, par):
-    wins = [None] * 11  # (rank, kind, value)
+def rule_match_e(sels, path, kin, e):
+    best = None
+    for s in sels:
+        if s[1] == e and matches((s[0], 0), path, kin):
+            sp = specificity(s)
+            best = sp if best is None else max(best, sp)
+    return best
+
+def content_k(sheets, path, kin, e):
+    best = None
+    for rules in sheets:
+        for sels, decls, texts in rules:
+            sp = rule_match_e(sels, path, kin, e)
+            if sp is None: continue
+            for prop, kind, value, imp in decls:
+                if prop != 20: continue
+                r = (2 ** 31 if imp else 0) + sp
+                if best is None or best[0] <= r:
+                    best = (r, texts[value] if value < len(texts) else b"")
+    return None if best is None else best[1]
+
+def wins_k(sheets, path, inline, kin=()):
+    wins = [None] * 20  # (rank, kind, value)
     def offer(att, sp, d):
         prop, kind, value, imp = d
         r = (2 ** 31 if imp else 0) + (2 ** 30 if att else 0) + sp
-        if prop < 11 and (wins[prop] is None or wins[prop][0] <= r):
+        if prop < 20 and (wins[prop] is None or wins[prop][0] <= r):
             wins[prop] = (r, kind, value)
     for rules in sheets:
-        for sels, decls in rules:
-            sp = rule_match(sels, path)
+        for sels, decls, *_ in rules:
+            sp = rule_match(sels, path, kin)
             if sp is not None:
                 for d in decls: offer(False, sp, d)
     for d in inline: offer(True, 0, d)
+    return wins
+
+def resolve(wins, par):
     def val(p, inh, ini, pv):
         w = wins[p]
         if w is None: return pv if inh else ini
@@ -633,17 +1052,32 @@ def computed(sheets, path, inline, par):
     size = val(10, True, 3, par["size"])
     if size == 8: size = max(par["size"] - 1, 0)
     elif size == 9: size = min(par["size"] + 1, 7)
-    return dict(color=val(0, True, 0xff000000, par["color"]), background=val(1, False, 0, par["background"]),
+    def cur(p, v, c): return c if wins[p] is not None and wins[p][1] == 3 else v
+    color = cur(0, val(0, True, 0xff000000, par["color"]), par["color"])
+    return dict(color=color, background=cur(1, val(1, False, 0, par["background"]), color),
                 weight=val(2, True, 400, par["weight"]), italic=val(3, True, 0, par["italic"]), decoration=deco,
                 lines=par["lines"] | deco, align=val(5, True, 0, par["align"]),
                 display=val(6, False, 0, par["display"]), white_space=val(7, True, 0, par["white_space"]),
                 margin_left=val(8, False, 0, par["margin_left"]), padding_left=val(9, False, 0, par["padding_left"]),
-                size=size)
+                size=size, transform=val(15, True, 0, par["transform"]), visibility=val(16, True, 0, par["visibility"]),
+                list_style=val(17, True, 0, par["list_style"]), margin_top=val(18, False, 0, par["margin_top"]),
+                margin_bottom=val(19, False, 0, par["margin_bottom"]))
+
+def computed(sheets, path, inline, par, kin=()):
+    return resolve(wins_k(sheets, path, inline, kin), par)
+
+def computed_ua(sheets, path, inline, par, kin=()):
+    """Cascade.antt computed_k: the first sheet is the user agent's origin (wave 27)."""
+    u = wins_k(sheets[:1], path, [], kin)
+    a = wins_k(sheets[1:], path, inline, kin)
+    return resolve([uw if (uw is not None and uw[0] >= 2 ** 31) else (aw if aw is not None else uw)
+                    for uw, aw in zip(u, a)], par)
 
 # ---- Print.antt
 
-NAMES = [b"color", b"background-color", b"font-weight", b"font-style", b"text-decoration", b"text-align",
-         b"display", b"white-space", b"margin-left", b"padding-left", b"font-size"]
+NAMES = {0: b"color", 1: b"background-color", 2: b"font-weight", 3: b"font-style", 4: b"text-decoration",
+         5: b"text-align", 6: b"display", 7: b"white-space", 8: b"margin-left", 9: b"padding-left", 10: b"font-size",
+         15: b"text-transform", 16: b"visibility", 17: b"list-style-type", 18: b"margin-top", 19: b"margin-bottom"}
 
 def value_text(p, v):
     if p < 2: return b"transparent" if v == 0 else b"#%06x" % (v % 2 ** 24)
@@ -654,15 +1088,30 @@ def value_text(p, v):
         return b"".join(w + b" " for b_, w in ((1, b"underline"), (2, b"overline"), (4, b"line-through")) if has_bit(v, b_))
     if p == 5: return {1: b"right", 2: b"center", 3: b"justify"}.get(v, b"left")
     if p == 6: return {1: b"block", 2: b"list-item", 3: b"none"}.get(v, b"inline")
-    if p == 7: return b"pre" if v == 1 else b"normal"
-    if p < 10: return b"%dpx" % v
+    if p == 7: return {1: b"pre", 2: b"nowrap", 3: b"pre-wrap", 4: b"pre-line"}.get(v, b"normal")
+    if p == 15: return {1: b"uppercase", 2: b"lowercase", 3: b"capitalize"}.get(v, b"none")
+    if p == 16: return b"hidden" if v == 1 else b"visible"
+    if p == 17: return {1: b"decimal", 2: b"none"}.get(v, b"disc")
+    if p < 10 or p in (18, 19): return b"%dpx" % v
     return {0: b"xx-small", 1: b"x-small", 2: b"small", 4: b"large", 5: b"x-large", 6: b"xx-large", 7: b"xxx-large",
             8: b"smaller", 9: b"larger"}.get(v, b"medium")
 
+def str_text(t):
+    out = b'"'
+    for b in t:
+        out += {34: b"\\22 ", 92: b"\\5c ", 10: b"\\a "}.get(b, bytes([b]))
+    return out + b'"'
+
+def decl_text_t(texts, d):
+    p, k, v, imp = d
+    if p == 20:
+        return b"content:" + str_text(texts[v] if v < len(texts) else b"") + (b"!important" if imp else b"") + b";"
+    return decl_text(d)
+
 def decl_text(d):
     p, k, v, imp = d
-    if p >= 11: return b""
-    body = b"inherit" if k == 1 else (b"initial" if k == 2 else value_text(p, v))
+    if p not in NAMES: return b""
+    body = b"inherit" if k == 1 else (b"initial" if k == 2 else (b"currentcolor" if k == 3 else value_text(p, v)))
     return NAMES[p] + b":" + body + (b"!important" if imp else b"") + b";"
 
 def simple_text(x):
@@ -675,21 +1124,27 @@ def simple_text(x):
     if k == "class": return b"." + x[1]
     if k == "id": return b"#" + x[1]
     if k == "has": return b"[" + x[1] + b"]"
-    if k == "eq": return b"[" + x[1] + b"=" + quoted(x[2]) + b"]"
-    if k == "incl": return b"[" + x[1] + b"~=" + quoted(x[2]) + b"]"
-    if k == "link": return b":link"
-    if k == "first": return b":first-child"
-    return b":never"
+    ops = {"eq": b"=", "incl": b"~=", "pre": b"^=", "suf": b"$=", "sub": b"*=", "dash": b"|="}
+    if k in ops: return b"[" + x[1] + ops[k] + quoted(x[2]) + b"]"
+    if k == "nth":
+        _, an, a, bn, b = x
+        return b":nth-child(" + (b"-" if an else b"+") + b"%dn" % a + (b"-" if bn else b"+") + b"%d)" % b
+    names = {"link": b"link", "first": b"first-child", "last": b"last-child", "only": b"only-child", "root": b"root",
+             "checked": b"checked", "disabled": b"disabled"}
+    return b":" + names.get(k, b"never")
 
 def sel_text(sel):
+    parts, elt = sel
     out = b""
-    for comb, simples in sel:
-        if out: out += b" > " if comb == 2 else b" "
+    for comb, simples, nots in parts:
+        if out: out += {2: b" > ", 3: b" + ", 4: b" ~ "}.get(comb, b" ")
         out += b"".join(simple_text(x) for x in simples)
-    return out
+        for g in nots:
+            out += b":not(" + b", ".join(b"".join(simple_text(x) for x in alt) for alt in g) + b")"
+    return out + {1: b"::before", 2: b"::after"}.get(elt, b"")
 
 def print_sheet(rules):
     out = b""
-    for sels, decls in rules:
-        out += b", ".join(sel_text(s) for s in sels) + b"{" + b"".join(decl_text(d) for d in decls) + b"}\n"
+    for sels, decls, texts in rules:
+        out += b", ".join(sel_text(s) for s in sels) + b"{" + b"".join(decl_text_t(texts, d) for d in decls) + b"}\n"
     return out

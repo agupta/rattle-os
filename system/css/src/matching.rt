@@ -1,7 +1,7 @@
 //! Selector matching and specificity (`specs/Match.antt`).
 
-use crate::bytes::{copy, has_word, inc, is_ws, same, tokens};
-use crate::{Attr, El, Part, Selector, Simple};
+use crate::bytes::{copy, has_word, inc, is_ws, same, starts, tokens};
+use crate::{Attr, El, Kin, Part, Selector, Simple};
 
 ghost { from native.List use get_or };
 
@@ -36,8 +36,84 @@ fn no_ws(v: &[u8]) -> bool
     true
 }
 
-fn simple_ok(x: &Simple, e: &El) -> bool
-    ensures { result ≡ specs.simple_ok x.now e.now }
+fn ends_with(v: &[u8], x: &[u8]) -> bool
+    ensures { result ≡ specs.ends_with v.now x.now }
+{
+    v.len() <= x.len() && same(&x[x.len() - v.len()..], v)
+}
+
+fn has_sub(v: &[u8], x: &[u8]) -> bool
+    ensures { result ≡ specs.has_sub v.now x.now }
+{
+    let mut i = 0;
+    while i < x.len() {
+        if starts(v, &x[i..]) {
+            return true;
+        }
+        i += 1;
+    }
+    v.len() == 0
+}
+
+fn attr_with(op: u8, attrs: &[Attr], n: &[u8], v: &[u8]) -> bool
+    ensures { result ≡ specs.attr_with op attrs.now n.now v.now }
+{
+    match attr_value(attrs, n) {
+        None => false,
+        Some(x) => {
+            if op == 3 {
+                0 < v.len() && starts(v, x.as_slice())
+            } else if op == 4 {
+                0 < v.len() && ends_with(v, x.as_slice())
+            } else if op == 5 {
+                0 < v.len() && has_sub(v, x.as_slice())
+            } else {
+                let mut d = copy(v);
+                d.push(45);
+                same(x.as_slice(), v) || starts(d.as_slice(), x.as_slice())
+            }
+        }
+    }
+}
+
+fn is_checked(e: &El) -> bool
+    ensures { result ≡ specs.is_checked e.now }
+{
+    (same(e.tag.as_slice(), b"input") && has_attr(e.attrs.as_slice(), b"checked"))
+        || (same(e.tag.as_slice(), b"option") && has_attr(e.attrs.as_slice(), b"selected"))
+}
+
+fn is_disabled(e: &El) -> bool
+    ensures { result ≡ specs.is_disabled e.now }
+{
+    let t = e.tag.as_slice();
+    has_attr(e.attrs.as_slice(), b"disabled")
+        && (same(t, b"button") || same(t, b"input") || same(t, b"select") || same(t, b"textarea")
+            || same(t, b"optgroup") || same(t, b"option") || same(t, b"fieldset"))
+}
+
+fn nth_ok(an: bool, a: u32, bn: bool, b: u32, i: u128) -> bool
+    requires { i ≤ 18446744073709551616 }
+    ensures { result ≡ specs.nth_ok an a bn b i }
+{
+    let a = a as u128;
+    let b = b as u128;
+    if a == 0 {
+        return !bn && i == b;
+    }
+    if !an {
+        if bn {
+            return (i + b) % a == 0;
+        }
+        return b <= i && (i - b) % a == 0;
+    }
+    !bn && i <= b && (b - i) % a == 0
+}
+
+/// A simple selector against e, its parent's child count c, whether it is the root
+/// (`specs.simple_ok`).
+fn simple_ok(x: &Simple, e: &El, c: usize, r: bool) -> bool
+    ensures { result ≡ specs.simple_ok x.now e.now c r }
 {
     match x {
         Simple::Tag(n) => same(n.as_slice(), e.tag.as_slice()),
@@ -53,49 +129,118 @@ fn simple_ok(x: &Simple, e: &El) -> bool
             None => false,
             Some(a) => 0 < v.len() && no_ws(v.as_slice()) && has_word(v.as_slice(), tokens(a.as_slice()).as_slice()),
         },
+        Simple::AttrPrefix(n, v) => attr_with(3, e.attrs.as_slice(), n.as_slice(), v.as_slice()),
+        Simple::AttrSuffix(n, v) => attr_with(4, e.attrs.as_slice(), n.as_slice(), v.as_slice()),
+        Simple::AttrSub(n, v) => attr_with(5, e.attrs.as_slice(), n.as_slice(), v.as_slice()),
+        Simple::AttrDash(n, v) => attr_with(6, e.attrs.as_slice(), n.as_slice(), v.as_slice()),
         Simple::Link => {
             (same(e.tag.as_slice(), b"a") || same(e.tag.as_slice(), b"area")) && has_attr(e.attrs.as_slice(), b"href")
         }
         Simple::FirstChild => e.index == 0,
+        Simple::LastChild => 0 < c && (e.index as u128) + 1 == (c as u128),
+        Simple::OnlyChild => c == 1 && e.index == 0,
+        Simple::Root => r,
+        Simple::Checked => is_checked(e),
+        Simple::Disabled => is_disabled(e),
+        Simple::Nth(an, a, bn, b) => nth_ok(*an, *a, *bn, *b, (e.index as u128) + 1),
         Simple::Never => false,
     }
 }
 
-fn compound(xs: &[Simple], e: &El) -> bool
-    ensures { result ≡ specs.compound xs.now e.now }
+fn compound(xs: &[Simple], e: &El, c: usize, r: bool) -> bool
+    ensures { result ≡ specs.compound xs.now e.now c r }
 {
     for x in xs {
-        if !simple_ok(x, e) {
+        if !simple_ok(x, e, c, r) {
             return false;
         }
     }
     true
 }
 
-/// Whether the first k compounds match at path[i..] (`specs.sel_k`).
-fn at(parts: &[Part], k: usize, path: &[El], i: usize) -> bool
+fn any_c(gs: &[Vec<Simple>], e: &El, c: usize, r: bool) -> bool
+    ensures { result ≡ specs.any_c gs.now e.now c r }
+{
+    for g in gs {
+        if compound(g.as_slice(), e, c, r) {
+            return true;
+        }
+    }
+    false
+}
+
+fn nots_ok(ns: &[Vec<Vec<Simple>>], e: &El, c: usize, r: bool) -> bool
+    ensures { result ≡ specs.nots_ok ns.now e.now c r }
+{
+    for g in ns {
+        if any_c(g.as_slice(), e, c, r) {
+            return false;
+        }
+    }
+    true
+}
+
+fn part_ok(p: &Part, e: &El, c: usize, r: bool) -> bool
+    ensures { result ≡ specs.part_ok p.now e.now c r }
+{
+    compound(p.simples.as_slice(), e, c, r) && nots_ok(p.nots.as_slice(), e, c, r)
+}
+
+/// The siblings before path[j] (`specs.kb`).
+fn kb(kin: &[Kin], j: usize) -> &[El]
+    ensures { result.now ≡ specs.kb (drop j kin.now) }
+{
+    if j < kin.len() { kin[j].before.as_slice() } else { &[] }
+}
+
+/// The child count of path[j]'s parent (`specs.kc`).
+fn kc(kin: &[Kin], j: usize) -> usize
+    ensures { result ≡ specs.kc (drop j kin.now) }
+{
+    if j < kin.len() { kin[j].count } else { 0 }
+}
+
+/// Whether the first k compounds match at e, with its siblings before it, its parent's child
+/// count, and the path above it path[i..] with kin[i..] (`specs.sk`).
+fn at(parts: &[Part], k: usize, e: &El, bef: &[El], cnt: usize, path: &[El], kin: &[Kin], i: usize) -> bool
     requires { k ≤ length parts.now }
-    ensures { result ≡ specs.sel_k parts.now k (drop i path.now) }
+    ensures { result ≡ specs.sk parts.now k e.now bef.now cnt (drop i path.now) (drop i kin.now) }
 {
     if k == 0 {
         return true;
     }
-    if i >= path.len() {
-        return false;
-    }
     let p = &parts[k - 1];
-    if !compound(p.simples.as_slice(), &path[i]) {
+    if !part_ok(p, e, cnt, path.len() <= i) {
         return false;
     }
     if k == 1 {
         return true;
     }
     if p.comb == 2 {
-        return at(parts, k - 1, path, i + 1);
+        if i < path.len() {
+            return at(parts, k - 1, &path[i], kb(kin, i), kc(kin, i), path, kin, i + 1);
+        }
+        return false;
     }
-    let mut j = i + 1;
+    if p.comb == 3 {
+        if 0 < bef.len() {
+            return at(parts, k - 1, &bef[0], &bef[1..], cnt, path, kin, i);
+        }
+        return false;
+    }
+    if p.comb == 4 {
+        let mut j = 0;
+        while j < bef.len() {
+            if at(parts, k - 1, &bef[j], &bef[j + 1..], cnt, path, kin, i) {
+                return true;
+            }
+            j += 1;
+        }
+        return false;
+    }
+    let mut j = i;
     while j < path.len() {
-        if at(parts, k - 1, path, j) {
+        if at(parts, k - 1, &path[j], kb(kin, j), kc(kin, j), path, kin, j + 1) {
             return true;
         }
         j += 1;
@@ -103,12 +248,57 @@ fn at(parts: &[Part], k: usize, path: &[El], i: usize) -> bool
     false
 }
 
+/// Whether a complex selector without a pseudo-element matches the first element of a path
+/// (the element, then its ancestors), given the kin of the path's elements (wave 37; may be
+/// shorter than the path, or empty): `specs.matches_k`.
+pub fn matches_k(sel: &Selector, path: &[El], kin: &[Kin]) -> bool
+    ensures { result ≡ specs.matches_k sel.now path.now kin.now }
+{
+    sel.elt == 0 && mparts(sel.parts.as_slice(), path, kin)
+}
+
+fn mparts(parts: &[Part], path: &[El], kin: &[Kin]) -> bool
+    ensures { result ≡ specs.mparts parts.now path.now kin.now }
+{
+    if path.len() == 0 {
+        return parts.len() == 0;
+    }
+    at(parts, parts.len(), &path[0], kb(kin, 0), kc(kin, 0), path, kin, 1)
+}
+
+/// Whether a selector for the pseudo-element e (1 `::before`, 2 `::after`; 0 none) of the
+/// path's first element matches (wave 37; `specs.matches_e`).
+pub fn matches_e(sel: &Selector, path: &[El], kin: &[Kin], e: u8) -> bool
+    ensures { result ≡ specs.matches_e sel.now path.now kin.now e }
+{
+    sel.elt == e && mparts(sel.parts.as_slice(), path, kin)
+}
+
+/// The specificity of the most specific selector of a list for the pseudo-element e of the
+/// path's first element (`specs.rule_match_e`).
+pub(crate) fn rule_match_e(sels: &[Selector], path: &[El], kin: &[Kin], e: u8) -> Option<u32>
+    ensures { result ≡ specs.rule_match_e sels.now path.now kin.now e }
+    ensures { specs.small_opt result ≡ true }
+{
+    let mut b: Option<u32> = None;
+    for sel in sels {
+        if matches_e(sel, path, kin, e) {
+            let sp = specificity(sel);
+            b = match b {
+                None => Some(sp),
+                Some(x) => Some(if x < sp { sp } else { x }),
+            };
+        }
+    }
+    b
+}
+
 /// Whether a complex selector matches the first element of a path (the element, then its
-/// ancestors): `specs.matches`.
+/// ancestors): `specs.matches` (`matches_k` with no kin).
 pub fn matches(sel: &Selector, path: &[El]) -> bool
     ensures { result ≡ specs.matches sel.now path.now }
 {
-    at(sel.parts.as_slice(), sel.parts.len(), path, 0)
+    matches_k(sel, path, &[])
 }
 
 fn sp_step(s: (usize, usize, usize), x: &Simple) -> (usize, usize, usize)
@@ -120,6 +310,52 @@ fn sp_step(s: (usize, usize, usize), x: &Simple) -> (usize, usize, usize)
         Simple::Universal => s,
         _ => (s.0, inc(s.1), s.2),
     }
+}
+
+fn pack(t: (usize, usize, usize)) -> u32
+    ensures { result ≡ specs.pack t }
+    ensures { result < 1073741824 }
+{
+    small(t.0) * 1048576 + small(t.1) * 1024 + small(t.2)
+}
+
+fn sat(a: usize, b: usize) -> usize
+    ensures { result ≡ min (a + b) 4294967295 }
+{
+    if a < 4294967295 && b < 4294967295 - a { a + b } else { 4294967295 }
+}
+
+fn alt_sp(t: (usize, usize, usize), a: &[Simple]) -> (usize, usize, usize)
+    ensures { result ≡ specs.alt_step t a.now }
+{
+    let mut u = (0, 0, 0);
+    for x in a {
+        u = sp_step(u, x);
+    }
+    if pack(u) <= pack(t) { t } else { u }
+}
+
+fn not_sp(s: (usize, usize, usize), g: &[Vec<Simple>]) -> (usize, usize, usize)
+    ensures { result ≡ specs.not_step s g.now }
+{
+    let mut t = (0, 0, 0);
+    for a in g {
+        t = alt_sp(t, a.as_slice());
+    }
+    (sat(s.0, t.0), sat(s.1, t.1), sat(s.2, t.2))
+}
+
+fn part_sp(s: (usize, usize, usize), p: &Part) -> (usize, usize, usize)
+    ensures { result ≡ specs.part_step s p.now }
+{
+    let mut t = s;
+    for x in p.simples.as_slice() {
+        t = sp_step(t, x);
+    }
+    for g in p.nots.as_slice() {
+        t = not_sp(t, g.as_slice());
+    }
+    t
 }
 
 fn small(n: usize) -> u32
@@ -136,21 +372,19 @@ pub fn specificity(sel: &Selector) -> u32
 {
     let mut s = (0, 0, 0);
     for p in sel.parts.as_slice() {
-        for x in p.simples.as_slice() {
-            s = sp_step(s, x);
-        }
+        s = part_sp(s, p);
     }
-    small(s.0) * 1048576 + small(s.1) * 1024 + small(s.2)
+    pack(s)
 }
 
 /// The specificity of the most specific selector of the list that matches (`specs.rule_match`).
-pub(crate) fn rule_match(sels: &[Selector], path: &[El]) -> Option<u32>
-    ensures { result ≡ specs.rule_match sels.now path.now }
+pub(crate) fn rule_match_k(sels: &[Selector], path: &[El], kin: &[Kin]) -> Option<u32>
+    ensures { result ≡ specs.rule_match_k sels.now path.now kin.now }
     ensures { specs.small_opt result ≡ true }
 {
     let mut b: Option<u32> = None;
     for sel in sels {
-        if matches(sel, path) {
+        if matches_k(sel, path, kin) {
             let sp = specificity(sel);
             b = match b {
                 None => Some(sp),
@@ -159,4 +393,12 @@ pub(crate) fn rule_match(sels: &[Selector], path: &[El]) -> Option<u32>
         }
     }
     b
+}
+
+/// `rule_match_k` with no kin (`specs.rule_match`).
+pub(crate) fn rule_match(sels: &[Selector], path: &[El]) -> Option<u32>
+    ensures { result ≡ specs.rule_match sels.now path.now }
+    ensures { specs.small_opt result ≡ true }
+{
+    rule_match_k(sels, path, &[])
 }

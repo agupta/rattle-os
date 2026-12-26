@@ -63,13 +63,16 @@ fn error_recovery() {
 fn shorthands() {
     let s = parse(b"h1 { margin: 1px 2px 3px 4px; padding: 0 5px; font: italic bold 12px/1.5 serif; background: inherit }");
     let d = decls(&s, 0);
-    assert!(d.len() == 6);
+    // (Wave 37) margin also sets margin-top (18) and margin-bottom (19).
+    assert!(d.len() == 8);
     assert!(decl_is(d, 0, 8, 0, 4, false));
-    assert!(decl_is(d, 1, 9, 0, 5, false));
-    assert!(decl_is(d, 2, 3, 0, 1, false));
-    assert!(decl_is(d, 3, 2, 0, 700, false));
-    assert!(decl_is(d, 4, 10, 0, 2, false));
-    assert!(decl_is(d, 5, 1, 1, 0, false));
+    assert!(decl_is(d, 1, 18, 0, 1, false));
+    assert!(decl_is(d, 2, 19, 0, 3, false));
+    assert!(decl_is(d, 3, 9, 0, 5, false));
+    assert!(decl_is(d, 4, 3, 0, 1, false));
+    assert!(decl_is(d, 5, 2, 0, 700, false));
+    assert!(decl_is(d, 6, 10, 0, 2, false));
+    assert!(decl_is(d, 7, 1, 1, 0, false));
 }
 
 #[test]
@@ -84,7 +87,7 @@ fn style_attribute() {
     assert!(decl_is(d, 2, 4, 0, 5, false));
 }
 
-use crate::{matches, specificity, Attr, El, Selector};
+use crate::{matches, matches_k, specificity, Attr, El, Kin, Selector};
 use crate::bytes::{copy, tokens};
 use crate::matching::rule_match;
 
@@ -125,7 +128,7 @@ pub(crate) fn sel_list(sel: &[u8]) -> Vec<Selector> {
     let crate::Sheet { rules } = s;
     let mut out = Vec::new();
     for r in rules {
-        let crate::Rule { selectors, decls: _ } = r;
+        let crate::Rule { selectors, decls: _, texts: _ } = r;
         for x in selectors {
             out.push(x);
         }
@@ -190,6 +193,59 @@ fn matching_examples() {
     assert!(!m(b"ul ul li", p));
     assert!(m(b"ul body", from(p, 3)) == false);
     assert!(m(b"body ul ol", from(p, 1)));
+}
+
+fn mk(sel: &[u8], path: &[El], kin: &[Kin]) -> bool {
+    let l = sel_list(sel);
+    if l.len() == 0 { false } else { matches_k(&l[0], path, kin) }
+}
+
+#[test]
+#[partial]
+fn wave37_selectors() {
+    // A list item, third of four children of an ol, with two siblings before it.
+    let mut path = Vec::new();
+    path.push(el(b"li", b"", b"item", b"lang=en-GB|href=https://a.example/x.pdf|title=one two", 2));
+    path.push(el(b"ol", b"", b"", b"", 0));
+    path.push(el(b"html", b"", b"", b"", 0));
+    let p = path.as_slice();
+    let mut b0 = Vec::new();
+    b0.push(el(b"li", b"", b"sep", b"", 1));
+    b0.push(el(b"h2", b"", b"", b"", 0));
+    let mut kin = Vec::new();
+    kin.push(Kin { before: b0, count: 4 });
+    let k = kin.as_slice();
+    assert!(m(b"[href^=https]", p) && m(b"[href$=\".pdf\"]", p) && m(b"[href*=example]", p));
+    assert!(!m(b"[href^=\"\"]", p) && !m(b"[href$=PDF]", p));
+    assert!(m(b"[lang|=en]", p) && !m(b"[lang|=en-g]", p));
+    assert!(m(b":nth-child(3)", p) && m(b":nth-child(odd)", p) && !m(b":nth-child(even)", p));
+    assert!(m(b":nth-child(2n+1)", p) && m(b":nth-child(-n+3)", p) && !m(b":nth-child(-n+2)", p));
+    assert!(m(b"li:not(.sep)", p) && !m(b"li:not(.sep, .item)", p) && m(b":not(:first-child)", p));
+    assert!(!m(b":not(ol li)", p));
+    assert!(m(b"html:root > ol > li", p) && !m(b"ol:root li", p));
+    assert!(!m(b"li:last-child", p) && mk(b"li:not(:last-child)", p, k));
+    assert!(!m(b"li:hover", p) && !m(b"li:focus", p) && !m(b"li:visited", p));
+    // Siblings need the kin.
+    assert!(!m(b".sep + li", p) && mk(b".sep + li", p, k) && mk(b"h2 ~ li", p, k));
+    assert!(!mk(b"h2 + li", p, k) && mk(b"h2 + .sep + li.item", p, k) && mk(b"ol > h2 ~ li", p, k));
+    assert!(mk(b"html li:nth-child(3):not(:last-child)", p, k));
+    // Pseudo-elements never match an element.
+    assert!(!m(b"li::before", p) && !mk(b"li::after", p, k));
+    let mut c = Vec::new();
+    c.push(el(b"input", b"", b"", b"checked|disabled", 0));
+    assert!(m(b"input:checked:disabled:only-child", c.as_slice()) == false);
+    let mut kc = Vec::new();
+    kc.push(Kin { before: Vec::new(), count: 1 });
+    assert!(mk(b"input:checked:disabled:only-child:last-child:root", c.as_slice(), kc.as_slice()));
+    // Specificity with :not() (its most specific argument) and pseudo-classes.
+    assert!(spec(b"li:not(.a, #b)") == 1048576 + 1 && spec(b"a + b ~ c:nth-child(2)") == 1024 + 3);
+    assert!(spec(b"p::before") == 1);
+    // Printing.
+    assert!(same(print(&parse(b"a+b~c>d:NOT(.x,#y)::After , [a|=b]:nth-child( -n + 3 ){}")).as_slice(),
+        b"a + b ~ c > d:not(.x, #y)::after, [a|=\"b\"]:nth-child(-1n+3){}\n"));
+    assert!(round_trips(b"li:nth-child(even):not([a^='\"'])::before {color: red}"));
+    // Invalid: a combinator after a pseudo-element, a complex :not(), a bad an+b.
+    assert!(same(print(&parse(b"p::before a, :not(a b), :nth-child(n+), x{}")).as_slice(), b":never, :never, :never, x{}\n"));
 }
 
 #[test]
@@ -338,21 +394,61 @@ fn simple_eq(a: &Simple, b: &Simple) -> bool {
         (Simple::AttrIncludes(x, v), Simple::AttrIncludes(y, w)) => {
             same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice())
         }
+        (Simple::AttrPrefix(x, v), Simple::AttrPrefix(y, w)) => same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice()),
+        (Simple::AttrSuffix(x, v), Simple::AttrSuffix(y, w)) => same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice()),
+        (Simple::AttrSub(x, v), Simple::AttrSub(y, w)) => same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice()),
+        (Simple::AttrDash(x, v), Simple::AttrDash(y, w)) => same(x.as_slice(), y.as_slice()) && same(v.as_slice(), w.as_slice()),
         (Simple::Link, Simple::Link) => true,
         (Simple::FirstChild, Simple::FirstChild) => true,
+        (Simple::LastChild, Simple::LastChild) => true,
+        (Simple::OnlyChild, Simple::OnlyChild) => true,
+        (Simple::Root, Simple::Root) => true,
+        (Simple::Checked, Simple::Checked) => true,
+        (Simple::Disabled, Simple::Disabled) => true,
+        (Simple::Nth(a1, a2, a3, a4), Simple::Nth(b1, b2, b3, b4)) => *a1 == *b1 && *a2 == *b2 && *a3 == *b3 && *a4 == *b4,
         (Simple::Never, Simple::Never) => true,
         _ => false,
     }
 }
 
 #[partial]
-fn part_eq(a: &Part, b: &Part) -> bool {
-    if a.comb != b.comb || a.simples.len() != b.simples.len() {
+fn simples_eq(a: &[Simple], b: &[Simple]) -> bool {
+    if a.len() != b.len() {
         return false;
     }
     let mut i = 0;
-    while i < a.simples.len() {
-        if !simple_eq(&a.simples[i], &b.simples[i]) {
+    while i < a.len() {
+        if !simple_eq(&a[i], &b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn not_eq(a: &[Vec<Simple>], b: &[Vec<Simple>]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if !simples_eq(a[i].as_slice(), b[i].as_slice()) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[partial]
+fn part_eq(a: &Part, b: &Part) -> bool {
+    if a.comb != b.comb || !simples_eq(a.simples.as_slice(), b.simples.as_slice()) || a.nots.len() != b.nots.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.nots.len() {
+        if !not_eq(a.nots[i].as_slice(), b.nots[i].as_slice()) {
             return false;
         }
         i += 1;
@@ -362,7 +458,7 @@ fn part_eq(a: &Part, b: &Part) -> bool {
 
 #[partial]
 fn sel_eq(a: &Selector, b: &Selector) -> bool {
-    if a.parts.len() != b.parts.len() {
+    if a.parts.len() != b.parts.len() || a.elt != b.elt {
         return false;
     }
     let mut i = 0;
@@ -427,7 +523,7 @@ pub(crate) fn round_trips(text: &[u8]) -> bool {
 fn print_examples() {
     let s = parse(b"UL > LI.a#B[X~=y][href='a\"b'] :hover, * { COLOR: RGB(10%, 0, 255) ! important; font: italic 1.5em/2 serif; margin: -3px 2em }");
     let out = print(&s);
-    assert!(same(out.as_slice(), b"ul > li.a#B[x~=\"y\"][href='a\"b'] :never, *{color:#1a00ff!important;font-style:italic;font-weight:400;font-size:larger;margin-left:32px;}\n"));
+    assert!(same(out.as_slice(), b"ul > li.a#B[x~=\"y\"][href='a\"b'] :never, *{color:#1a00ff!important;font-style:italic;font-weight:400;font-size:larger;margin-left:32px;margin-top:0px;margin-bottom:0px;}\n"));
     assert!(round_trips(b"p{}"));
     assert!(round_trips(b"a:link, a:first-child > b, c d e:visited {text-decoration: underline overline line-through; display: list-item}"));
     assert!(round_trips(b"[a=\"x y;}{\"] { background: transparent; color: initial; font-size: 0; padding: inherit !important }"));
@@ -450,16 +546,126 @@ pub(crate) fn decls_text(ds: &[Decl]) -> Vec<u8> {
 pub(crate) fn styles_are(sheet: &[u8], p: &[El], inline: &[u8], want: &[u32]) -> bool {
     let s = style_of(sheet, p, inline);
     let got = [s.color, s.background, s.weight, s.italic, s.decoration, s.lines, s.align, s.display, s.white_space,
-        s.margin_left, s.padding_left, s.size];
-    if want.len() != 12 {
+        s.margin_left, s.padding_left, s.size, s.transform, s.visibility, s.list_style, s.margin_top, s.margin_bottom];
+    if want.len() != 17 {
         return false;
     }
     let mut i = 0;
-    while i < 12 {
+    while i < 17 {
         if got[i] != want[i] {
             return false;
         }
         i += 1;
     }
     true
+}
+
+/// The colour of `color: v` (0 if dropped).
+#[partial]
+fn col(v: &[u8]) -> u32 {
+    let mut t = Vec::new();
+    t.extend_from_slice(b"color: ");
+    t.extend_from_slice(v);
+    let d = parse_declarations(t.as_slice());
+    if d.len() == 1 && d[0].kind == 0 { d[0].value } else { 0 }
+}
+
+#[test]
+#[partial]
+fn colour_values() {
+    // CSS Color 4: 4- and 8-digit hex, rgb()/rgba()/hsl()/hsla(), alpha over the page (0x101418).
+    assert!(col(b"#0f0f") == 0xff00ff00);
+    assert!(col(b"#ff000080") == 0xff880a0c);
+    assert!(col(b"rgba(255, 0, 0, 0.5)") == 0xff880a0c);
+    assert!(col(b"rgb(255 0 0 / 50%)") == 0xff880a0c);
+    assert!(col(b"rgba(255, 0, 0, 0)") == 0);
+    assert!(col(b"hsl(120, 100%, 50%)") == 0xff00ff00);
+    assert!(col(b"hsl(240deg 100% 25%)") == 0xff000080);
+    assert!(col(b"hsl(0, 0%, 100%)") == 0xffffffff);
+    assert!(col(b"HSLA(60, 100%, 50%, 1)") == 0xffffff00);
+    assert!(col(b"rebeccapurple") == 0xff663399);
+    assert!(col(b"LightGoldenRodYellow") == 0xfffafad2);
+    assert!(col(b"rgba(1, 2, 3, -1)") == 0);
+    assert!(col(b"hsl(1, 2, 3)") == 0);
+    // currentcolor: kind 3; background takes the element's own colour, color the parent's.
+    let d = parse_declarations(b"color: currentColor");
+    assert!(decl_is(d.as_slice(), 0, 0, 3, 0, false));
+    let mut path = Vec::new();
+    path.push(el(b"em", b"", b"", b"", 0));
+    path.push(el(b"p", b"", b"", b"", 0));
+    let p = path.as_slice();
+    let s = style_of(b"p { color: red } em { color: blue; background-color: currentcolor }", p, b"");
+    assert!(s.color == 0xff0000ff && s.background == 0xff0000ff);
+    let s = style_of(b"p { color: red } em { color: currentcolor }", p, b"");
+    assert!(s.color == 0xffff0000);
+}
+
+/// Whether the `content` of pseudo-element e of the path's first element is `want` (None: no
+/// rule gives one).
+#[partial]
+pub(crate) fn content_is(sheet: &[u8], p: &[El], e: u8, want: Option<&[u8]>) -> bool {
+    let mut sheets = Vec::new();
+    sheets.push(parse(sheet));
+    match (crate::content_k(sheets.as_slice(), p, &[], e), want) {
+        (None, None) => true,
+        (Some(t), Some(w)) => same(t.as_slice(), w),
+        _ => false,
+    }
+}
+
+#[test]
+#[partial]
+fn wave37_properties() {
+    let mut p = Vec::new();
+    p.push(el(b"li", b"", b"x", b"", 0));
+    p.push(el(b"ul", b"", b"", b"", 0));
+    let s = style_of(b"ul{list-style:square inside;text-transform:uppercase;visibility:hidden}li{margin:1em 0 2em;white-space:nowrap}",
+        p.as_slice(), b"");
+    assert!(s.list_style == 0 && s.transform == 1 && s.visibility == 1);
+    assert!(s.margin_top == 16 && s.margin_bottom == 32 && s.margin_left == 0 && s.white_space == 2);
+    let s = style_of(b"ul{list-style-type:lower-roman}li{white-space:pre-wrap}", p.as_slice(), b"text-transform: capitalize");
+    assert!(s.list_style == 1 && s.white_space == 3 && s.transform == 3);
+    let s = style_of(b"ul{list-style:none}li{white-space:pre-line;visibility:collapse}", p.as_slice(), b"");
+    assert!(s.list_style == 2 && s.white_space == 4 && s.visibility == 1);
+    // content: the winner among the ::before rules; escapes; none; not in a style attribute.
+    assert!(content_is(b"li::before{content:'a'} .x::before{content:\"\\201C b\"}", p.as_slice(), 1,
+        Some(b"\xe2\x80\x9cb")));
+    assert!(content_is(b"li::before{content:'a' !important} .x::before{content:'b'}", p.as_slice(), 1, Some(b"a")));
+    assert!(content_is(b"li::after{content:'a' 'b'}", p.as_slice(), 2, Some(b"ab")));
+    assert!(content_is(b"li::after{content:'a'}", p.as_slice(), 1, None));
+    assert!(content_is(b"li::after{content:none}", p.as_slice(), 2, Some(b"")));
+    assert!(content_is(b"li::after{content:attr(x)}", p.as_slice(), 2, None));
+    assert!(content_is(b"li{content:'a'}", p.as_slice(), 1, None));
+    assert!(parse_declarations(b"content: 'a'").len() == 0);
+    assert!(same(print(&parse(b"a::after { content: \"x\\\"y\\\\\" }")).as_slice(), b"a::after{content:\"x\\22 y\\5c \";}\n"));
+}
+
+use crate::{imports, parse_w, COLUMN_PX};
+
+/// (Wave 37) @media against the text column, @import addresses, unknown at-rules skipped.
+#[test]
+#[partial]
+fn wave37_at_rules() {
+    let t: &[u8] = b"@media (min-width: 600px) { a { color: red } } @media (max-width: 40em) { b { color: blue } } @media print { i { color: red } } @media not print { u { color: lime } } @media (prefers-color-scheme: dark) { s { color: white } } @media screen and (prefers-color-scheme: light) { q { color: red } }";
+    assert!(COLUMN_PX == 1008);
+    assert!(same(print(&parse(t)).as_slice(), b"a{color:#ff0000;}\nu{color:#00ff00;}\ns{color:#ffffff;}\n"));
+    assert!(same(print(&parse_w(t, 320)).as_slice(), b"b{color:#0000ff;}\nu{color:#00ff00;}\ns{color:#ffffff;}\n"));
+    assert!(same(print(&parse_w(t, 640)).as_slice(), b"a{color:#ff0000;}\nb{color:#0000ff;}\nu{color:#00ff00;}\ns{color:#ffffff;}\n"));
+    let l = imports(b"@charset \"utf-8\"; @import \"a.css\"; @import url(b.css) screen; @import url( 'c d' ); p { } @import \"late.css\";");
+    assert!(l.len() == 3);
+    assert!(same(l[0].as_slice(), b"a.css") && same(l[1].as_slice(), b"b.css") && same(l[2].as_slice(), b"c d"));
+    // Unknown at-rules, with nested blocks, are skipped whole and change no other rule.
+    let u = parse(b"@font-face { src: url(x) } @supports (display: grid) { p { color: red } div { x: y } } h1 { color: blue } @keyframes k { from { a: b } to { c: d } } em { color: lime }");
+    assert!(same(print(&u).as_slice(), b"h1{color:#0000ff;}\nem{color:#00ff00;}\n"));
+}
+
+/// (Wave 37) Custom properties of `:root` and `html` rules, and var() with fallbacks; cycles and
+/// unbound names make the declaration `unset`.
+#[test]
+#[partial]
+fn wave37_vars() {
+    let t: &[u8] = b":root{--main: #ff0000; --b: var(--main); --cyc1: var(--cyc2); --cyc2: var(--cyc1)} p{color: var(--b)} q{color: var(--nope, lime)} s{color: var(--cyc1)} u{color: VAR( --main )} i{color: red; color: var(--zz)} b{color: myvar(--main)} em{color: var(--a, var(--main))}";
+    assert!(same(print(&parse(t)).as_slice(), b":root{}\np{color:#ff0000;}\nq{color:#00ff00;}\ns{color:inherit;}\nu{color:#ff0000;}\ni{color:#ff0000;color:inherit;}\nb{}\nem{color:#ff0000;}\n"));
+    let d = parse_declarations(b"color: var(--x, blue); font-weight: var(--y)");
+    assert!(d.len() == 2 && decl_is(&d, 0, 0, 0, 0xff0000ff, false) && decl_is(&d, 1, 2, 1, 0, false));
 }

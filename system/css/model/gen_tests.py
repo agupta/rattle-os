@@ -22,7 +22,11 @@ CLASSES = ["x", "Y", "big", "a-b", "\u00e9t\u00e9"]
 IDS = ["main", "M", "x2", "id-1"]
 ATTRS = ["href", "lang", "data-x", "TITLE", "class"]
 VALS = ["en", "a b", "x", "", "a\"b", "it's", "/*no*/", "{;}", "-->", "1"]
-PSEUDO = ["link", "first-child", "hover", "visited", "LINK", "nth-child(2)", "first-child(", "not(a)"]
+PSEUDO = ["link", "first-child", "hover", "visited", "LINK", "nth-child(2)", "first-child(", "not(a)",
+          "last-child", "only-child", "root", "checked", "disabled", "focus", "nth-child(odd)", "nth-child(2n+1)",
+          "nth-child(-n+2)", "nth-child( 3n - 1 )", "nth-child(n)", "nth-child(0n+1)", "nth-child(x)",
+          "not(.x, #main)", "not(p.big)", "not(a b)", "not(:not(p))", "not([href^=h])", "lang(en)", ":before",
+          "before", "after", ":first-line", "nth-child(-2n+5)", "not(:nth-child(even))"]
 
 def ident(rng, l): return rng.choice(l)
 
@@ -38,7 +42,7 @@ def simple(rng):
     q = rng.choice(['"', "'", ""])
     if q == "" and not (v and all(c.isalnum() or c == "-" for c in v)): q = '"' if '"' not in v else "'"
     if q and q in v: q = "'" if q == '"' else '"'
-    op = rng.choice(["=", "~=", " = ", "~ =", "|="])
+    op = rng.choice(["=", "~=", " = ", "~ =", "|=", "^=", "$=", "*=", "^ ="])
     return "[" + ident(rng, ATTRS) + op + q + v + q + "]"
 
 def compound(rng):
@@ -48,7 +52,8 @@ def compound(rng):
 def selector(rng):
     out = compound(rng)
     for _ in range(rng.randint(0, 3)):
-        out += rng.choice([" ", " > ", ">", "  ", " + ", "\t"]) + compound(rng)
+        out += rng.choice([" ", " > ", ">", "  ", " + ", "\t", "+", " ~ ", "~"]) + compound(rng)
+    if rng.random() < 0.1: out += rng.choice(["::before", "::after", ":after", "::marker", "::before p"])
     return out
 
 def selector_list(rng):
@@ -56,10 +61,25 @@ def selector_list(rng):
 
 PROPS = ["color", "background-color", "background", "font-weight", "font-style", "text-decoration",
          "text-align", "display", "white-space", "margin-left", "padding-left", "margin", "padding",
-         "font-size", "font", "COLOR", "border", "colour", "text-decoration-line"]
+         "font-size", "font", "COLOR", "border", "colour", "text-decoration-line", "text-transform", "visibility",
+         "list-style-type", "list-style", "margin-top", "margin-bottom", "content", "Content"]
 VALUES = {
+    "text-transform": ["uppercase", "lowercase", "capitalize", "none", "full-width", "UPPERCASE"],
+    "visibility": ["hidden", "visible", "collapse", "gone"],
+    "list-style-type": ["disc", "decimal", "none", "square", "lower-roman", "upper-alpha", "circle", "x"],
+    "list-style": ["none", "square inside", "decimal outside", "url(x.png)", "inside", "lower-greek url(a)"],
+    "margin-top": ["10px", "2em", "0", "auto", "-3px", "48px"],
+    "margin-bottom": ["10px", "2em", "0", "auto", "-3px", "48px"],
+    "content": ['"x"', "'it''s'", '"a" "b"', "none", "normal", '"\\201C quote\\201D"', '"\\41 B"', '"a\\"b"',
+                'attr(x)', '"x" !important', '"unterminated', '"\\0"', 'none "x"', '"x" none', '""', "'\\'",
+                '"\\110000"', '"\\D800z"', '"caf\u00e9"'],
     "color": ["red", "#0f0", "#123456", "#12345", "rgb(1, 2, 3)", "rgb(10%,50%,100%)", "rgb(1 2 3)",
-              "transparent", "Navy", "orange", "notacolour", "rgb(300,0,-1)", "#ABCDEF"],
+              "transparent", "Navy", "orange", "notacolour", "rgb(300,0,-1)", "#ABCDEF",
+              "#f008", "#11223380", "#1234", "rgba(255, 0, 0, 0.5)", "rgb(0 128 255 / 25%)", "rgba(1,2,3,.125)",
+              "hsl(120, 100%, 50%)", "hsl(0 0% 50%)", "hsla(240deg, 50%, 25%, 0.75)", "hsl(-30, 40%, 60%)",
+              "hsl(200.5, 33.3%, 70%)", "rgba(9, 9, 9, 150%)", "rgba(1, 2, 3, -1)", "hsl(1, 2, 3)",
+              "currentColor", "rebeccapurple", "LightGoldenRodYellow", "darkslategrey", "papayawhip",
+              "rgb(1 2 3 / 0)", "rgba(1, 2, 3)"],
     "font-weight": ["bold", "normal", "100", "900", "450", "bolder"],
     "font-style": ["italic", "oblique", "normal", "slanted"],
     "text-decoration": ["underline", "none", "underline overline", "line-through red wavy", "blink",
@@ -80,6 +100,9 @@ def value_for(rng, p):
            "text-decoration-line": "text-decoration"}.get(lp, lp)
     vals = VALUES.get(key, ["1px", "red", "x"])
     v = rng.choice(vals + ["inherit", "initial", "unset"] if rng.random() < 0.2 else vals)
+    if rng.random() < 0.08:   # (wave 37) var()
+        v = rng.choice(["var(--c)", "var(--d)", "var(--nope, %s)" % v, "VAR( --c )", "var(--cyc)", "var(--c", "x var(--e) y",
+                        "var(--nope)", "var(--nope, var(--c))", "myvar(--c)"])
     if rng.random() < 0.15: v += rng.choice([" !important", "!IMPORTANT", " ! important", " !imp"])
     return v
 
@@ -94,10 +117,18 @@ def declarations(rng):
 
 def rule(rng):
     k = rng.random()
-    if k < 0.05: return "@import \"x;y\";"
+    if k < 0.05: return rng.choice(["@import \"x;y\";", "@import url(a.css);", "@import url( 'b c' ) screen;", "@IMPORT'd';",
+                                     "@import foo;", "@importx \"no\";"])
     if k < 0.08: return "@font-face { src: url(x) }"
+    if k < 0.11: return rng.choice([":root { --c: %s; --d: var(--c) }" % rng.choice(["red", "#00f", "bold", "12px", "italic"]),
+                                    "html { --e: %s; --cyc: var(--cyc2); --cyc2: var(--cyc) }" % rng.choice(["blue", "1em", "underline"]),
+                                    "p { --c: lime }"])
     if k < 0.14:
-        q = rng.choice(["screen", "print", "all", "screen, print", "only screen and (min-width: 1px)", "not screen"])
+        q = rng.choice(["screen", "print", "all", "screen, print", "only screen and (min-width: 1px)", "not screen",
+                        "(min-width: %dpx)" % rng.choice([600, 1008, 1009]), "(max-width: %dem)" % rng.choice([40, 63, 70]),
+                        "screen and (prefers-color-scheme: dark)", "(prefers-color-scheme: light)", "not print and (width: 1008px)",
+                        "(hover: hover), print", "(color)", "screen and (min-width: 30em) and (max-width: 50em)", ", screen",
+                        "(min-width: 600px", "tv, (MIN-WIDTH:500PX)", "not (max-width: 500px)"])
         return "@media " + q + " { " + " ".join(rule(rng) for _ in range(rng.randint(0, 2))) + " }"
     if k < 0.17: return "/* " + selector_list(rng) + " { color: red } */"
     if k < 0.19: return "<!-- " + selector_list(rng) + " { color: red } -->"
@@ -120,6 +151,23 @@ def element(rng, index):
 
 def path(rng):
     return [element(rng, rng.randint(0, 2)) for _ in range(rng.randint(1, 5))]
+
+def kin_of(rng, p):
+    """For each element of the path (some of them), siblings before it and its parent's child count."""
+    out = []
+    for e in p[:rng.randint(0, len(p))]:
+        idx = e[4]
+        before = [element(rng, idx - 1 - j) for j in range(rng.randint(0, idx))]
+        out.append((before, rng.choice([0, idx + 1, idx + 2])))
+    return out
+
+def kin_lines(k):
+    lines = ["    let mut k = Vec::new();"]
+    for before, count in k:
+        lines.append("    { let mut b = Vec::new();")
+        lines += ["      b.push(%s);" % el_lit(e) for e in before]
+        lines.append("      k.push(Kin { before: b, count: %d }); }" % count)
+    return lines
 
 def lit(b):
     out = []
@@ -151,8 +199,8 @@ def check(n):
 def main():
     rng = random.Random(1)
     lines = ["// Generated by model/gen_tests.py from model/css_model.py: do not edit.", "",
-             "use crate::tests::{decls_text, el, round_trips, sel_list, styles_are};",
-             "use crate::{matches, parse, parse_declarations, print, specificity};",
+             "use crate::tests::{content_is, decls_text, el, round_trips, sel_list, styles_are};",
+             "use crate::{imports, matches, matches_k, parse, parse_declarations, parse_w, print, specificity, Kin};",
              "use crate::bytes::same;", ""]
     # Sheets: print(parse(text)) and the round trip.
     for t in range(4):
@@ -163,6 +211,21 @@ def main():
             lines.append("    assert!(same(print(&parse(%s)).as_slice(), %s));" % (lit(text), lit(want)))
             lines.append("    assert!(round_trips(%s));" % lit(text))
         lines += ["}", ""]
+    # (Wave 37) Media queries at other widths, and the @import addresses.
+    lines += ["#[test]", "#[partial]", "fn media_widths() {"]
+    for _ in range(40):
+        text = sheet(rng)
+        w = rng.choice([0, 320, 480, 640, 800, 1008, 1120, 2000])
+        want = m.print_sheet(m.parse_w(text, w))
+        lines.append("    assert!(same(print(&parse_w(%s, %d)).as_slice(), %s));" % (lit(text), w, lit(want)))
+    lines += ["}", ""]
+    lines += ["#[test]", "#[partial]", "fn import_lists() {"]
+    for _ in range(40):
+        text = sheet(rng)
+        want = m.imports(text)
+        lines.append("    { let l = imports(%s); assert!(l.len() == %d); %s}" % (lit(text), len(want),
+                     "".join("assert!(same(l[%d].as_slice(), %s)); " % (i, lit(u)) for i, u in enumerate(want))))
+    lines += ["}", ""]
     # Style attributes.
     lines += ["#[test]", "#[partial]", "fn style_attributes() {"]
     for _ in range(40):
@@ -173,21 +236,42 @@ def main():
                      % (lit(text), lit(want)))
     lines += ["}", ""]
     # Selectors against paths.
-    for t in range(3):
+    for t in range(5):
         lines += ["#[test]", "#[partial]", "fn selectors_%d() {" % t]
         for _ in range(12):
             p = path(rng)
+            k = kin_of(rng, p)
             lines.append("    let mut p = Vec::new();")
             lines += ["    p.push(%s);" % el_lit(e) for e in p]
+            lines += kin_lines(k)
             for _ in range(6):
                 text = selector(rng).encode()
-                sels = [s for sl, _ in m.parse(text + b"{}") for s in sl]
+                sels = [s for sl, *_ in m.parse(text + b"{}") for s in sl]
                 if not sels: continue
                 s0 = sels[0]
-                lines.append("    { let l = sel_list(%s); assert!(l.len() > 0 && matches(&l[0], p.as_slice()) == %s && specificity(&l[0]) == %d); }"
-                             % (lit(text), "true" if m.matches(s0, p) else "false", m.specificity(s0)))
+                lines.append("    { let l = sel_list(%s); assert!(l.len() > 0 && matches(&l[0], p.as_slice()) == %s && matches_k(&l[0], p.as_slice(), k.as_slice()) == %s && specificity(&l[0]) == %d); }"
+                             % (lit(text), "true" if m.matches(s0, p) else "false", "true" if m.matches(s0, p, k) else "false",
+                                m.specificity(s0)))
+        lines += ["}", ""]
+    # Selectors built from the path and its kin (so that many match).
+    for t in range(3):
+        lines += ["#[test]", "#[partial]", "fn kin_selectors_%d() {" % t]
+        for _ in range(12):
+            p = path(rng)
+            k = kin_of(rng, p)
+            lines.append("    let mut p = Vec::new();")
+            lines += ["    p.push(%s);" % el_lit(e) for e in p]
+            lines += kin_lines(k)
+            for _ in range(8):
+                text = near_selector(rng, p, k).encode()
+                sels = [s for sl, *_ in m.parse(text + b"{}") for s in sl]
+                if not sels: continue
+                s0 = sels[0]
+                lines.append("    { let l = sel_list(%s); assert!(l.len() > 0 && matches_k(&l[0], p.as_slice(), k.as_slice()) == %s && specificity(&l[0]) == %d); }"
+                             % (lit(text), "true" if m.matches(s0, p, k) else "false", m.specificity(s0)))
         lines += ["}", ""]
     # Cascade down a path.
+    pseudo = []
     for t in range(3):
         lines += ["#[test]", "#[partial]", "fn cascade_%d() {" % t]
         for _ in range(10):
@@ -200,17 +284,51 @@ def main():
                 st = m.computed([rules], p[k:], [], st)
             st = m.computed([rules], p, m.parse_declarations(inline), st)
             want = ", ".join("%d" % st[f] for f in m.FIELDS)
+            for e in (1, 2):
+                c = m.content_k([rules], p, [], e)
+                pseudo.append("    assert!(content_is(%s, p.as_slice(), %d, %s));" % (lit(text), e, "None" if c is None else "Some(%s)" % lit(c)))
             lines.append("    let mut p = Vec::new();")
             lines += ["    p.push(%s);" % el_lit(e) for e in p]
             lines.append("    assert!(styles_are(%s, p.as_slice(), %s, &[%s]));" % (lit(text), lit(inline), want))
+            lines += pseudo
+            pseudo = []
         lines += ["}", ""]
     with open(os.path.join(HERE, "..", "src", "model_tests.rt"), "w") as f:
         f.write("\n".join(lines))
+
+def compound_for(rng, e):
+    tag, eid, cls, attrs, index = e
+    opts = [tag.decode(), "*", ":nth-child(%s)" % rng.choice(["odd", "even", "%d" % (index + 1), "2n", "-n+2", "n+2"]),
+            ":first-child", ":last-child", ":only-child", ":not(%s)" % rng.choice(["p", "a", ".x", "em, li"]),
+            "div", "p"]
+    opts += ["." + c.decode() for c in cls]
+    if attrs:
+        a, v = rng.choice(attrs)
+        if v and all(32 < c < 127 and chr(c).isalnum() for c in v):
+            opts += ["[%s^=%s]" % (a.decode(), v[:1].decode()), "[%s$=%s]" % (a.decode(), v[-1:].decode()),
+                     "[%s*=%s]" % (a.decode(), v.decode()), "[%s|=%s]" % (a.decode(), v.decode())]
+    return "".join(rng.sample(opts, rng.randint(1, 2))) if rng.random() < 0.3 else rng.choice(opts)
+
+def near_selector(rng, p, k):
+    """A selector for p[0] built from the path and its kin: an ancestor or a sibling before."""
+    out = compound_for(rng, p[0])
+    if rng.random() < 0.2: out = ":root" if len(p) == 1 else out + ":root"
+    if k and k[0][0] and rng.random() < 0.6:
+        b = k[0][0]
+        sib = rng.choice(b) if rng.random() < 0.5 else b[0]
+        return compound_for(rng, sib) + rng.choice([" + ", " ~ ", "+", "~"]) + out
+    if len(p) > 1 and rng.random() < 0.6:
+        return compound_for(rng, rng.choice(p[1:])) + rng.choice([" ", " > "]) + out
+    return out
 
 def rule_for_path(rng):
     sel = rng.choice(["p", "a", "em", "div", "li", "ul", "*", ".x", ".Y", "#main", "#M", "[href]", "a:link",
                       ":first-child", "[lang=en]", "[data-x~=b]", "div p", "ul > li", "p em", "li a", "a:hover"])
     if rng.random() < 0.3: sel += rng.choice([" ", " > "]) + rng.choice(["em", "a", "p", ".big", "*"])
+    if rng.random() < 0.3:
+        if rng.random() < 0.5: sel = rng.choice(["*", "p", "a", "li", "em"])
+        sel += rng.choice(["::before", "::after"])
+        return (sel + " { content: " + rng.choice(VALUES["content"]) + "; " + declarations(rng) + " }").encode()
     return (sel + " { " + declarations(rng) + " }").encode()
 
 if __name__ == "__main__":
