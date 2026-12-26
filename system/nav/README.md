@@ -319,7 +319,11 @@ another page. Scripts make no requests: the host has no network functions, and e
 - `script_tick(now)`: the idle step (web: every tick, the clock is the monotonic clock in ms;
   desktop: 200 ms a tick). Timers due by the page's clock run, soonest first, at most
   `PAGE_TIMERS` (16) a tick, then `rerender`. A timer set by a listener counts from the last
-  tick before it. `setInterval` is not provided.
+  tick before it. `setInterval` is not provided. (Wave 41) First, if promise jobs wait in the
+  page's engine (a budget cut a drain short: `pending_jobs() > 0`), the tick gives `EVENT_STEPS`
+  and runs them (`dom::drain`); the timers due then share those steps. This is nav's only wave 41
+  change, and it is forced: on an idle tick no other call reaches dom. Tested by
+  `promise_jobs_resume_on_ticks`; `script_tick` still has no `ensures`.
 - `take_script_log()`: the log lines (`console.log`, `alert: …`) and error lines not yet taken;
   web prints each as `web: console: LINE`, desktop as `desktop: web N: console: LINE`. The last
   `alert` taken is also kept (`script_alert()`) until the next input; web shows it on its status
@@ -418,7 +422,7 @@ the name of an HttpOnly cookie sent to the page; the fetches under way get the n
 see them.
 
 **`fetch` and `XMLHttpRequest`.** dom's prelude provides promises (a job queue drained after each
-task: script, event, timer, answer), `fetch` with `Response` and `XMLHttpRequest` (asynchronous),
+task: script, event, timer, answer; wave 41: the engine's promises and queue, see dom's README), `fetch` with `Response` and `XMLHttpRequest` (asynchronous),
 each request going to the browser through dom's `Net::out`. `script_net()` (the shell calls it
 after each message) takes them: a request is accepted onto `js.reqs` if it is GET or POST, of the
 page's origin (`same_origin`: scheme, host in any case, port with defaults), with only
