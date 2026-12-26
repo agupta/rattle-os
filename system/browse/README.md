@@ -624,6 +624,18 @@ clearing the selection fails `browser-impl-Browser-retarget`). browse/web takes
 Only tested: tests/gweb.py (dumps `keys`, `mouse1`, `mouse2`, `spa3`, `spa2`, `spa3b`, `rect`,
 pixel-equal to render_demo's frame of the expected page).
 
+### Base URL, refresh, icon, SVG and misnested markup (wave 62, gweb)
+
+Only tested, by tests/gweb.py step 5d (pixel for pixel against render_demo): a page of
+misnested markup drawn as the tree the HTML standard builds (written out well nested), a
+windows-1252 page (`meta charset`) and a UTF-16 page (byte order mark) drawn as their UTF-8
+versions, a link followed from a page with `<base href=/c/>`, a `meta http-equiv=refresh` followed
+after its second (logged `gweb: refresh URL`; the tick calls `Session::refresh_due`), the page's
+icon drawn 16 × 16 at the right end of the address field (`draw_icon`, after `browse::compose`,
+whose clauses are unchanged), an SVG image and an inline SVG drawn as the same pictures in PNG.
+Clicks and the pointer's node use render's `node_at_s` (`node_under`, `gclick`), painting
+render's `paint_page_f`.
+
 ### Not established (gweb)
 
 - The I/O loop (`gweb/src/main.rt`): proved safe only, as `web/` (the `/net` contract is the same

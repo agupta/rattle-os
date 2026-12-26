@@ -17,13 +17,15 @@ from std.Path use ap, subst, sym, ◌∙◌
 from Rattle.wire.types use Header, HttpResponse
 from Rattle.doc.types use Block, Heading
 from Rattle.wire.specs.Bytes use starts, lower, eq_ci, dec5
-from Rattle.nav.specs.Resolve use before
+from Rattle.nav.specs.Resolve use before, resolve
+from Rattle.html.specs.Head use base_href
 from Rattle.doc.specs.Format use print
 from Rattle.html.specs.Lex use tokenize
 from Rattle.html.specs.Doc use title_of
 from Rattle.html.specs.Page use to_document, to_document_c
 from Rattle.html.specs.Forms use forms_of
 from Rattle.html.types use Form
+from Rattle.html.specs.Encoding use decode_page, sniff, ct_enc, decode_as, label_of
 
 -- ---- The media type
 
@@ -122,6 +124,87 @@ html_page body url = to_document url (tokenize body)
 abbrev pub html_page_c : ℕ → List ℕ → List ℕ → List Block
 html_page_c cols body url = to_document_c cols url [] (tokenize body)
 
+-- ---- (Wave 62) The base URL: the first `base` element's `href` (html's `base_href`) resolved
+-- against the page's address by nav's resolver, else the address.
+abbrev pub nav_base : List ℕ → Option (List ℕ) → List ℕ
+nav_base url None = url
+nav_base url (Some h) = resolve url h
+
+abbrev pub doc_base : List ℕ → List ℕ → List ℕ
+doc_base url text = nav_base url (base_href (tokenize text))
+
+-- ---- (Wave 62) Encodings
+
+-- A page's bytes in UTF-8, by html's `decode_page` (given the Content-Type value).
+abbrev pub page_text : List ℕ → List ℕ → List ℕ
+page_text ct body = decode_page body ct
+
+-- The encoding html's sniffing picks for a page (0 UTF-8, 1 windows-1252, 2 UTF-16LE,
+-- 3 UTF-16BE).
+abbrev pub page_enc : List ℕ → List ℕ → ℕ
+page_enc ct body = (sniff body ct).0
+
+-- "UTF-8", "windows-1252", "UTF-16LE", "UTF-16BE": the encoding's name as
+-- `document.characterSet` gives it.
+abbrev pub enc_name : ℕ → List ℕ
+enc_name e = cond (eqb e 1) [ 119, 105, 110, 100, 111, 119, 115, 45, 49, 50, 53, 50 ]
+    (cond (eqb e 2) [ 85, 84, 70, 45, 49, 54, 76, 69 ]
+    (cond (eqb e 3) [ 85, 84, 70, 45, 49, 54, 66, 69 ] [ 85, 84, 70, 45, 56 ]))
+
+-- A CSS `@charset "LABEL";` rule's label, read byte by byte after `@charset "`: state 0 in the
+-- label (at most 40 bytes), 1 after its closing quote, 2 after the `;` (done), 3 not a rule.
+abbrev pub cs_step : List ℕ × ℕ → ℕ → List ℕ × ℕ
+cs_step (lab, st) c =
+    cond (eqb st 0) (cond (eqb c 34) (lab, 1) (cond (ltb (length lab) 40) (lab ++ [ c ], 0) (lab, 3)))
+    (cond (eqb st 1) (lab, cond (eqb c 59) 2 3) (lab, st))
+
+abbrev pub cs_scan : List ℕ → List ℕ × ℕ
+cs_scan rest = foldl cs_step ([], 0) rest
+
+abbrev pub byte0 : List ℕ → ℕ → ℕ
+byte0 l i = get_or l i 0
+
+abbrev pub cs_label : List ℕ × ℕ → Option ℕ
+cs_label (lab, st) = cond (eqb st 2) (label_of lab) None
+
+-- The encoding a sheet's `@charset` rule names (UTF-16 names mean UTF-8, as CSS says).
+abbrev pub cs_fix : Option ℕ → Option ℕ
+cs_fix None = None
+cs_fix (Some e) = cond (eqb e 2 || eqb e 3) (Some 0) (Some e)
+
+-- `@charset "` (10 bytes)
+abbrev pub cs_head : List ℕ
+cs_head = [ 64, 99, 104, 97, 114, 115, 101, 116, 32, 34 ]
+
+abbrev pub cs_rule : List ℕ → Option ℕ
+cs_rule body = cond (leb 10 (length body) && starts cs_head body)
+    (cs_fix (cs_label (cs_scan (drop 10 body)))) None
+
+abbrev pub sub_enc2 : List ℕ → Bool → Option ℕ → Option ℕ
+sub_enc2 body css (Some e) = Some e
+sub_enc2 body css None = cond css (cs_rule body) None
+
+abbrev pub sub_enc : List ℕ → List ℕ → Bool → Option ℕ
+sub_enc body ct css = sub_enc2 body css (ct_enc ct)
+
+abbrev pub sub_rest : List ℕ → ℕ → Option ℕ → List ℕ
+sub_rest body enc (Some e) = decode_as e body
+sub_rest body enc None = decode_as enc body
+
+-- A subresource's bytes (a script, or with `css` a style sheet) in UTF-8: by its byte order mark,
+-- else the charset of its Content-Type value ct, else (a sheet) its `@charset` rule, else the
+-- page's encoding enc (the HTML and CSS standards' fallbacks).
+abbrev pub sub_text : List ℕ → List ℕ → ℕ → Bool → List ℕ
+sub_text body ct enc css =
+    cond (leb 3 (length body) && eqb (get_or body 0 0) 239 && eqb (get_or body 1 0) 187 && eqb (get_or body 2 0) 191) (decode_as 0 (drop 3 body))
+    (cond (leb 2 (length body) && eqb (get_or body 0 0) 254 && eqb (get_or body 1 0) 255) (decode_as 3 (drop 2 body))
+    (cond (leb 2 (length body) && eqb (get_or body 0 0) 255 && eqb (get_or body 1 0) 254) (decode_as 2 (drop 2 body))
+    (sub_rest body enc (sub_enc body ct css))))
+
+-- The text of a fetched script (css false) or sheet (css true) in UTF-8 (`sub_text`).
+abbrev pub got_text : ℕ → Bool → HttpResponse → List ℕ
+got_text enc css r = sub_text r.body (content_type r.headers) enc css
+
 -- ---- Preformatted text
 --
 -- Other text is shown as it is, in a preformatted block: carriage returns dropped, a tab as four
@@ -185,10 +268,14 @@ shown_for url r =
 
 -- (Wave 47) `render` and `shown_for` for a browser of `cols` columns: HTML is converted with
 -- `html_page_c cols` (at 126 columns this is `html_page`, html's `document-c-126`).
+-- (Wave 62) HTML is decoded to UTF-8 first (`page_text`: byte order mark, the Content-Type's
+-- charset, the `meta` prescan, else UTF-8) and converted against its base URL (`doc_base`: a
+-- `base` element's `href`, else the address); `render-c-utf8` (lemmas/Html.antt): on UTF-8 bytes
+-- that name no other encoding the decoding changes nothing.
 abbrev pub render_c : ℕ → List ℕ → List ℕ → List ℕ → List ℕ
 render_c cols ct body url =
     cond (is_doc ct url) body
-    (cond (is_html ct body) (print (html_page_c cols body url))
+    (cond (is_html ct body) (print (html_page_c cols (page_text ct body) (doc_base url (page_text ct body))))
     (cond (is_text ct) (pre body) (notice ct)))
 
 abbrev pub shown_for_c : ℕ → List ℕ → HttpResponse → List ℕ

@@ -17,15 +17,24 @@ installed or fetched.
 - `Dom` is an arena of nodes. Node 0 is the document. `nodes: Vec<Data>` with
   `Data = DDoc | DEl(tag, attrs) | DText(bytes) | DComment(bytes)`. `shape: Shape` holds each
   node's parent (`ups`) and children (`kids`). `used`, `max_nodes` and `max_bytes` are the
-  budgets. `ended` records which elements had an end tag in the page. A ghost field `ok: DomOk`
-  holds the invariant, so every `Dom` value satisfies it.
-- `parse(page, max_nodes, max_bytes) -> Dom` is the same as
-  `build(&html::tokenize(page), max_nodes, max_bytes)`. Whatever does not fit the budgets is left
-  out. It never fails. (Wave 35) Both have functional specs: `build ≡ specs.build_s` and
-  `parse ≡ specs.parse_s` (`specs/Build.antt`, the builder written as functions over a
-  `Builder` record of tree, open stack and link to reopen).
-- `serialize(&Dom) -> Vec<u8>` writes HTML. It leaves out the end tags the page left out wherever
-  the tree comes back the same without them.
+  budgets. `ended` records which elements had no end tag (wave 62: the builder no longer sets
+  it, so every element counts as ended). (Wave 62) `ns` holds each element's namespace (0 HTML,
+  1 SVG, 2 MathML; missing entries are 0) and `quirks` the document's mode (0 no-quirks,
+  1 quirks, 2 limited-quirks), set from the DOCTYPE. A ghost field `ok: DomOk` holds the
+  invariant, so every `Dom` value satisfies it.
+- (Wave 62) `parse(page, max_nodes, max_bytes) -> Dom` is the HTML standard's tree construction
+  (see "The tree: the standard's insertion modes") over html's tokens:
+  `build_sc(&toks, &flags, ..)` with `(toks, flags) = html::tokenize_sc(page)` (the flags mark
+  start tags written self-closing). `build(&toks, ..)` is `build_sc` with no flags.
+  `parse_frag(markup, ctx_tag, ctx_ns, max_nodes, max_bytes)` is the fragment parsing algorithm
+  with a context element: the fragment is the children of node 1 (an `html` element).
+  `quirks_of(dt)` is the quirks flag of a DOCTYPE token's text. Whatever does not fit the budgets
+  is left out. They never fail. Each has a functional spec, proved equal to the code:
+  `build_sc ≡ specs.build_sc`, `build ≡ specs.build_s`, `parse ≡ specs.parse_s`,
+  `parse_frag ≡ specs.frag_s` (`specs/Build.antt`, generated from `gen/Build.antt.in` by
+  `gen/expand.py`: the builder as functions over a `Builder` record).
+- `serialize(&Dom) -> Vec<u8>` writes HTML. It leaves out the end tags of elements marked as not
+  ended; (wave 62) the builder marks none, so it writes them all, as `serialize_full` does.
 - `serialize_full(&Dom) -> Vec<u8>` writes every start and end tag. Void elements with no
   children get no end tag.
 
@@ -287,33 +296,51 @@ walk with the same fuel. Lemma `sf-go-step` (proofs/Ser.antt) unfolds one step.
 - `Dom::ancestor(n, tag)`: the nearest element with that tag at or above n.
 - `key_number(key)`: the number in a field key (`s0003` gives 3).
 
-## The tree: nesting rules
+## The tree: the standard's insertion modes (wave 62)
 
-The builder follows html's own nesting rules, the ones html's builder and style pass use
-(`src/names.rt` copies them from html, where they are `pub(crate)`; html was not edited):
+`src/build.rt` is the HTML standard's tree construction stage (13.2.6), one function for each
+rule, each proved equal to its function in `specs/Build.antt`. It has all 22 insertion modes
+(initial through after after frameset, with in table text folded into the table modes), the
+stack of open elements with the standard's scopes (default, list item, button, table, select),
+implied end tags (plain and thorough), the list of active formatting elements with markers,
+reconstruction and the Noah's Ark clause, the adoption agency algorithm (8 outer and the inner
+loop with its counter, bookmarks and furthest blocks), foster parenting, the table, caption,
+column group, table body, row and cell modes, select (and select in table), template (the stack
+of template insertion modes), the text mode with its original mode, the reset of the insertion
+mode, attributes merged onto `html` and `body`, text joined to the text node before it, comments
+where the standard puts them, the DOCTYPE's quirks flag (no-quirks, quirks, limited-quirks: the
+standard's public and system identifier lists) and foreign content (SVG and MathML elements with
+their namespace, SVG tag-name case fixes, `definitionURL`, the breakout tags, HTML and MathML
+text integration points, self-closing foreign elements). `parse_frag` is the fragment algorithm
+(context element, its namespace, the reset of the mode from it, `template` contexts).
 
-- A start tag that ends a block closes the open elements that end with it. `p`, `li`, `dd`, `tr`,
-  `td` and `option` close an open element of the same name on top.
-- Void elements never have children.
-- Raw text (`script`, `style`) comes as the tokenizer gives it: (wave 29) html's tokenizer now
-  hands over a script's text as it does a style sheet's (the `Comment` token right after the start
-  tag), and the builder keeps it as the element's text child, written back raw by `serialize`, so
-  a page with scripts round-trips. `run_page` takes the scripts from html's tokens
-  (`scripts_of` = html's `page_scripts`).
-- An end tag closes the innermost open element of its name. The formatting elements open inside
-  it are opened again, as copies.
-- A link (`a`) that a block's end closed is opened again before the next text or inline element.
-- At most 128 elements can be open (html's `sy_depth`).
+A token goes again while a rule says "reprocess", at most 64 times (`TFUEL`): more than any chain
+of rules needs (a start tag in "initial" passes five modes before "in body").
 
-Where these rules differ from the HTML standard (and so from a browser):
+Where this differs from the standard (and so from a browser):
 
-- No `html`, `head` or `body` element is implied.
-- There is no foster parenting and no table insertion modes: tables nest like any other element.
-- A block start tag (for example `div`) does not close an open `p`.
-- Formatting elements are opened again with html's simple rule. This is not the standard's
-  adoption agency algorithm or its "list of active formatting elements" (no Noah's Ark clause).
-- `template` and `noscript` are kept open the way block elements are. html's style pass does not
-  do this, because it hides their content.
+- Scripting is off: `noscript` is parsed as markup (in the head, its content other than
+  `link`, `meta`, `style` and comments leaves the head, as the standard says for scripting off).
+- The DOCTYPE is no node; it sets `Dom.quirks` only.
+- A `template`'s contents are its children (no separate document fragment).
+- html's tokenizer gives text in runs and switches to raw text, RCDATA or PLAINTEXT by the tag
+  name alone, so a tag such as `xmp` inside `select` or in foreign content still makes raw text;
+  CDATA sections in foreign content come as comments and are made text (an unterminated one
+  differs).
+- `select` is the classic one (no customizable select).
+- Foreign attributes keep their names (no `xlink:`/`xml:` namespace adjustment, no SVG attribute
+  case fixes); the tag-name fixes and `definitionURL` are done.
+- A raw-text fragment context (`title`, `textarea`, `style`, `xmp`, `iframe`, `noembed`,
+  `noframes`, `script`, `plaintext`): the whole markup is one text node (decoded for `title`
+  and `textarea`), since html's tokenizer cannot start in those states. A fragment's form element
+  pointer is not set from the context.
+- The budgets: an element or text that does not fit is left out (its children then go to the
+  nearest element that is in the tree).
+
+The builder is checked against a Python reference written from the standard
+(`gen/reftree.py`) on 402 cases (`gen/tree_cases.py`; 365 documents and 37 fragments): see
+"Tests". Scripts' text: the tokenizer hands a script's text over as it does a style sheet's, and
+the builder keeps it as the element's text child, written back raw.
 
 ## The binding: what differs from a browser
 
@@ -442,11 +469,28 @@ Each operation has an `ensures` equal to a function on the abstract tree in `spe
   `path`; lemma `kins-step`, `proofs/Ops.antt`), `any_match_k ≡ any_match_k`, private
   `before_of ≡ bef_go … []` (invariant `query-impl-Dom-before_of`) and `el_ix`. `closest-step`
   is restated the same way.
-- (Wave 35, builder) `build ≡ build_s` and `parse ≡ parse_s` (`specs/Build.antt`): every builder
-  step (`b_start`, `b_end`, `b_text`, `b_comment`, `b_strip`, `b_relink`, `reopen`, ...) has
-  its function, with lemmas `strip-step`, `lot-step`, `find-step` (proofs/Build.antt) and the
-  loop invariants `build-impl-Builder-strip`, `-end_close`, `-find_open`, `-link_on_top`,
-  `-shown`, `build-build`. The names in `src/names.rt` got `ensures` equal to html's specs.
+- (Wave 62, builder) **The tree builder equals its spec machine and is total.** Every function
+  of `src/build.rt` (about 300) has `ensures` equal to its function in `specs/Build.antt`:
+  `build_sc ≡ build_sc`, `build ≡ build_s`, `parse ≡ parse_s` (with html's
+  `tokenize_sc ≡ tokenize_sc`), `parse_frag ≡ frag_s`, each mode handler (`t_mode_start`,
+  `t_mode_end`, `t_text_go`, `t_eof_go`, ...), the adoption agency algorithm (`t_adoption`,
+  `t_aaa_round`, `t_inner_step`, `t_aaa_fb`), foster parenting (`t_foster_place`), the reset of
+  the mode, the quirks flag (`dt_quirks`). The crate is `#![total]`: every loop is bounded (by
+  fuel or by a list's length), so the builder terminates on every input and never panics. Step
+  lemmas `scan-step`, `afe-step`, `clear-step`, `rewind-step`, `rc-step`, `special-step`,
+  `inner-step`, `aaa-step`, `rsel-step`, `reset-step`, `start-step`, `end-step`, `text-step`,
+  `eof-step`, `noah-step` (`proofs/Build.antt`); loop invariants `build-impl-Builder-*` and
+  `build-run` (`proofs/Invariants.antt`); three answers in `proofs/BuildGoals.antt` (the shut
+  `t_mode_start`, `t_mode_end` and `TFUEL`). The result is a tree within the budgets: it is a
+  `Dom`, whose ghost field `ok` holds `DomOk` for its nodes, shape and budgets (the struct
+  invariant, checked at every change the builder makes), for `build_sc`, `parse` and `parse_frag`
+  alike.
+- (Wave 62) What changed in the statements: `build ≡ specs.build_s toks mn mb` and
+  `parse ≡ specs.parse_s page mn mb` keep their wording; the functions they name are now the
+  standard's machine (old: html's nesting rules). `graft ≡ graft_s` gained the namespace list
+  (`gr_add`/`gr_k`/`gr_step`/`gr_list` take `f.ns`); `set_inner_html` and
+  `insert_adjacent_html` are stated with `frag_of` (the fragment algorithm with the context
+  element) in place of `parse_s`.
 - (Wave 35, HTML) `set_inner_html ≡ set_inner_s`, `inner_full ≡ inner_s`,
   `outer_full ≡ outer_s`, `insert_adjacent_html ≡ adj_s`, `graft ≡ graft_s` (invariant
   `edit-impl-Dom-2-graft`), `ins_any` (a fragment's children moved, else `insert_s`).
@@ -678,10 +722,34 @@ with `tools/rbuild run //dom:dom.dev -- --only MODULE`, the same checker as the 
 | V8 (wave 57) | `matchMedia` needs two rules | `host-media_m` fails |
 | T1 (wave 41, not a proof) | `take_wait` takes the first promise whatever the id | the build passes; `page_network` and `page_async_network` fail |
 | T2 (wave 41, not a proof) | nav's `script_tick` never resumes waiting jobs | the build passes; nav's `promise_jobs_resume_on_ticks` fails |
+| M19 (wave 62) | the adoption agency algorithm's outer loop runs 7 times in the code (8 in the spec) | `build-impl-Builder-aaa_loop` fails (`loop-f-init`) |
+| M20 (wave 62) | `fuel()` returns 63 (`TFUEL` is 64) | the answer `build-fuel-returns` (`proofs/BuildGoals.antt`) no longer checks |
+| T3 (wave 62, not a proof) | foster parenting appends to the table's parent instead of inserting before the table, in the code and the spec alike | the build passes; 30 of the 402 `treetests` cases fail |
 
 ## Only tested
 
 These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/check.sh`:
+
+- (Wave 62) **Tree construction conformance**: `src/treetests.rt` (generated by
+  `gen/treetests.py`, with `src/treedata.rt` and `corpus/tree/tests.dat` in html5lib's format)
+  runs the builder on each of 402 cases (`gen/tree_cases.py`: 365 documents, 37 fragments, by
+  insertion mode, misnesting, tables, select, template, foreign content, DOCTYPEs) and compares
+  its tree (html5lib's dump, namespaces shown) and quirks flag with the Python reference
+  `gen/reftree.py`, written from the standard: 402 of 402 equal. The reference was compared
+  with Chrome (`/usr/bin/google-chrome --headless`, offline, `gen/chrome_tree.py`): 398 of 402
+  equal; 3 differ because Chrome has the customizable `select` (we and the reference do the
+  classic one), 1 because Chrome's dump shows a template's contents apart.
+- (Wave 62) **The stack of open elements** (`gen/stackcheck.py`, on the reference over the 365
+  documents, after every token): every entry is an element in the document under the first
+  entry, the root `html` (0 failures). The literal "each entry is a child of the one before"
+  fails in 10 documents (foster parenting and the adoption agency algorithm), as the standard
+  says it does. Neither is proved in the logic.
+- (Wave 62) **Text is kept**: that each byte of a text token is in exactly one text node except
+  where the standard drops it (U+0000 in body, select, table text and foreign content becomes
+  U+FFFD or is dropped as the standard says; white space in the modes before body, after body,
+  in frameset modes and in tables outside table text; the first LF after `pre`, `listing` and
+  `textarea`; non-white-space text in the frameset modes) is tested only, through the corpus
+  equality with the reference.
 
 - **Round trip**: `build(tokenize(serialize(d)))` gives the same tree as `d`. The test is
   `round_trip_corpus`: serialize is a fixpoint on html's 12 model pages (`html/model/pages`), plus
@@ -755,6 +823,14 @@ These are tested in `src/tests.rt` (`tools/rbuild test //dom:all`) or with `gen/
   nav's `scripts_of_a_page` and tests/web.py's scripted page (pixel-checked).
 
 ## Not established
+
+- (Wave 62) **The text and stack properties as theorems.** The builder is proved equal to its
+  machine and total, but no theorem says the text of the tokens is kept or that the stack holds
+  elements of the document: both are tested only (above). "Each stack entry is a child of the one
+  before" is false in the standard itself (foster parenting).
+- (Wave 62) **That the machine is the standard.** `specs/Build.antt` is written from the
+  standard and checked against Python and Chrome on the corpus; no formal statement of the
+  standard exists to prove it against.
 
 - **The round trip as a theorem.** It would need the tokenizer and the tree builder as functions
   in the logic, with theorems relating them to `serialize`. They have no functional spec. Trees

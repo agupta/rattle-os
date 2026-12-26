@@ -4,7 +4,7 @@
 
 use crate::{pages, FormsAt, Kind, Loading, Noted, Persist, Progress, Session, StoreWait, Submission};
 use crate::persist::{bookmarks_page, history_page};
-use crate::render::{content_type, forms_for, is_doc, is_html, shown_for_c, title_for};
+use crate::render::{content_type, forms_for, is_doc, is_html, page_enc, page_text, shown_for_c, title_for};
 use crate::form::{choose, field_submission};
 use crate::resolve::{classify, resolve};
 use browse::{Browser, Effect, Input};
@@ -47,11 +47,11 @@ impl Session {
             images: Vec::new(), image: None, images_for: Vec::new(), images_depth: 0,
             title: Vec::new(), title_page: Vec::new(), title_depth: 0, store_wait: None, forms: Vec::new(),
             forms_at: FormsAt { page: Vec::new(), depth: 0, noted: Vec::new() }, jar: jar::Jar::new(),
-            page_html: Vec::new(), sheet_html: Vec::new(), sheet_targets: Vec::new(), sheet_texts: Vec::new(),
+            page_html: Vec::new(), page_enc: 0, sheet_html: Vec::new(), sheet_targets: Vec::new(), sheet_texts: Vec::new(),
             sheets: Vec::new(), sheet_at: None,
             import_urls: Vec::new(), import_texts: Vec::new(), imports: Vec::new(), import_at: None, imports_listed: false,
             script: None, kept_scripts: Vec::new(), persist: Persist::fresh(), sstore: Vec::new(),
-            js: crate::scripts::no_load(), cache: fetch::Cache::new(), rpics: Vec::new(), keep_pics: false,
+            js: crate::scripts::no_load(), cache: fetch::Cache::new(), rpics: Vec::new(), keep_pics: false, refresh: None,
         }
     }
 
@@ -563,6 +563,33 @@ impl Session {
 }
 
 impl Session {
+    /// (Wave 62) The address the page's `meta http-equiv=refresh` goes to, if it is due at
+    /// clock time `ms` (milliseconds; the first call after the page is shown arms it: due its
+    /// wait later) and the page it belongs to is still the one shown (address and history depth);
+    /// it is then taken, so it is followed once. A refresh whose page is no longer shown (the user
+    /// or a script went elsewhere) is dropped.
+    pub fn refresh_due(&mut self, ms: u64) -> Option<Vec<u8>> {
+        let (shown, due_at) = match &self.refresh {
+            Some(r) => (r.3.as_slice() == self.browser.target() && r.4 == self.browser.depth(), if r.1 == 0 { ms.saturating_add(r.0).saturating_add(1) } else { r.1 }),
+            None => return None,
+        };
+        if !shown {
+            self.refresh = None;
+            return None;
+        }
+        if ms < due_at {
+            match &mut self.refresh {
+                Some(r) => r.1 = due_at,
+                None => {}
+            }
+            return None;
+        }
+        match mem::replace(&mut self.refresh, None) {
+            Some(r) => Some(r.2),
+            None => None,
+        }
+    }
+
     /// Notes the title of response `r` fetched by `f` (`title_for` under `f`'s address) for the
     /// page shown now.
     fn note_title(&mut self, r: &HttpResponse, f: &Secure)
@@ -573,16 +600,23 @@ impl Session {
         ensures jar { (self.new.jar ≡ self.old.jar) × (self.new.image ≡ self.old.image) }
     {
         let url = f.url();
-        self.title = title_for(content_type(r.headers.as_slice()).as_slice(), r.body.as_slice(), url);
+        let ct = content_type(r.headers.as_slice());
+        // (Wave 62) An HTML page is decoded to UTF-8 (`page_text`) before anything reads it.
+        let html_page = !is_doc(ct.as_slice(), url) && is_html(ct.as_slice(), r.body.as_slice());
+        let text = if html_page { page_text(ct.as_slice(), r.body.as_slice()) } else { copy(r.body.as_slice()) };
+        self.title = title_for(ct.as_slice(), text.as_slice(), url);
         self.title_page = copy(url);
         self.title_depth = self.browser.depth();
-        self.forms = forms_for(content_type(r.headers.as_slice()).as_slice(), r.body.as_slice(), url);
+        self.forms = forms_for(ct.as_slice(), text.as_slice(), url);
         self.forms_at.page = copy(url);
         self.forms_at.depth = self.browser.depth();
-        let ct = content_type(r.headers.as_slice());
-        if r.status >= 200 && r.status < 300 && !is_doc(ct.as_slice(), url) && is_html(ct.as_slice(), r.body.as_slice()) {
-            self.page_html = copy(r.body.as_slice());
+        if r.status >= 200 && r.status < 300 && html_page {
+            self.page_enc = page_enc(ct.as_slice(), r.body.as_slice());
+            self.refresh = crate::pages::refresh_of(url, text.as_slice(), self.browser.depth());
+            self.page_html = text;
         } else {
+            self.page_enc = 0;
+            self.refresh = None;
             self.page_html = Vec::new();
         }
     }

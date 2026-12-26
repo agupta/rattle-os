@@ -1,7 +1,11 @@
--- (Wave 35) The tree builder as functions (`src/build.rt`, README: "The tree"): the builder's
--- state is the document so far, its open elements (innermost last) and the link a block's end
--- closed; each token changes it as below. `build_s toks mn mb` is the Dom `build` returns, so a
--- fragment set by `innerHTML` has a statement in the logic.
+-- (Wave 62) The tree builder as a state machine (`src/build.rt`, README: "The tree builder"),
+-- after the HTML standard's tree construction (13.2.6): the state is the document so far, the
+-- stack of open elements, the list of active formatting elements, the insertion mode and the
+-- rest of `build-Builder`; each token changes it as below (`t_token`). One function here for
+-- each function of the code, of the same shape, so the code is this machine.
+--
+-- This file is written by gen/expand.py from gen/Build.antt.in (where a name in guillemets
+-- stands for the list of its bytes); edit that, not this.
 
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -9,42 +13,36 @@ from RattleGenerated.Prelude use
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
     ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
 from native.List use get_or, set, replicate
+from std.List use foldl
 
 from Rattle.html.types use Attr, Token, Start, End, Text, Comment, Doctype
 from Rattle.html.specs.Bytes use same, is_ws
-from Rattle.html.specs.Lex use tokenize
-from Rattle.html.specs.Style use sy_keep, sy_ends, sy_ends_end, sy_autoclose, sy_void, sy_depth
-from Rattle.dom.types use Data, DDoc, DEl, DText, DComment, Shape, Dom, build-Builder
-from Rattle.dom.specs.Tree use kids_of
+from Rattle.html.specs.Attrs use find_attr
+from Rattle.html.specs.Style use sy_keep
+from Rattle.html.specs.Token use tokenize_sc
+from Rattle.html.specs.Entity use decode
+from Rattle.doc.specs.Format use starts
+from Rattle.dom.types use Data, DDoc, DEl, DText, DComment, Shape, Dom, build-Builder, build-Aaa, build-Dt
+from Rattle.dom.specs.Tree use kids_of, up_of, without, insert_at
 from Rattle.dom.specs.Dom use data_at, container, sadd
-from Rattle.dom.specs.Tree use up_of
-from Rattle.dom.specs.Ops use tag_of, attrs_of, below, head_opt, lower
-from Rattle.dom.specs.Change use add_s, replace_s, attach_d, tc_add, clear_d, insert_s
+from Rattle.dom.specs.Ops use tag_of, attrs_of, below, head_opt, lower, index_of, attr_of
+from Rattle.dom.specs.Change use add_s, replace_s, attach_d, tc_add, clear_d, insert_s, detach_d
+from Rattle.dom.specs.Words use n_special, n_math_ip, n_math_special, n_svg_special, n_heading, n_implied,
+    n_implied_all, n_scope, n_blocks, n_end_blocks, n_head_start, n_head_void, n_head_raw, n_noscript_head,
+    n_breakout, n_table_ish, n_cellish, n_body_ignore, n_body_void, n_table_end_ignore, n_caption_end_ignore,
+    n_tbody_end_ignore, n_row_end_ignore, n_cell_end_ignore, n_cell_end_close, n_tbody_start_close,
+    n_row_start_close, n_select_table, n_tmpl_table, n_tsections, n_cells, n_dddt, n_ruby_base, n_ruby_text,
+    n_after_head_end, n_before_end, n_ctx_table, n_ctx_tbody, n_ctx_row, n_aao, n_li_skip, n_font_attr,
+    n_raw_ctx, n_select_reprocess, n_frameset_ok_keep, fix_svg_tag, fix_svg_attr, quirky_prefix
 
--- ---- Names
-
-abbrev pub w_a : List ℕ
-w_a = [ 97 ]
-
-abbrev pub w_template : List ℕ
-w_template = [ 116, 101, 109, 112, 108, 97, 116, 101 ]
-
-abbrev pub w_noscript : List ℕ
-w_noscript = [ 110, 111, 115, 99, 114, 105, 112, 116 ]
-
-abbrev pub w_scr : List ℕ
-w_scr = [ 115, 99, 114, 105, 112, 116 ]
-
-abbrev pub w_sty : List ℕ
-w_sty = [ 115, 116, 121, 108, 101 ]
-
--- Elements that stay open at a block's end: html's `sy_keep`, and `template` and `noscript`.
+-- Elements that stay open at a block's end in the serializer's view: html's `sy_keep`, and
+-- `template` and `noscript`.
 abbrev pub keep_t : List ℕ → Bool
-keep_t n = sy_keep n || same n w_template || same n w_noscript
+keep_t n = sy_keep n || same n [ 116, 101, 109, 112, 108, 97, 116, 101 ] || same n [ 110, 111, 115, 99, 114, 105, 112, 116 ]
 
--- HTML's formatting elements (HTML 13.2.4.3).
+-- HTML's formatting elements (13.2.4.3).
 abbrev pub fmt_t : List ℕ → Bool
-fmt_t n = same n w_a || same n [ 98 ] || same n [ 98, 105, 103 ] || same n [ 99, 111, 100, 101 ] || same n [ 101, 109 ]
+fmt_t n = same n [ 97 ] || same n [ 98 ] || same n [ 98, 105, 103 ] || same n [ 99, 111, 100, 101 ] || same n [ 101, 109 ]
     || same n [ 102, 111, 110, 116 ] || same n [ 105 ] || same n [ 110, 111, 98, 114 ] || same n [ 115 ]
     || same n [ 115, 109, 97, 108, 108 ] || same n [ 115, 116, 114, 105, 107, 101 ] || same n [ 115, 116, 114, 111, 110, 103 ]
     || same n [ 116, 116 ] || same n [ 117 ]
@@ -58,7 +56,7 @@ tag_at ds n = tag_of (data_at ds n)
 abbrev pub dom_new : ℕ → ℕ → Dom
 dom_new mn mb = record {
   nodes = [ DDoc ]; shape = record { ups = [ None ]; kids = [ [] ] }; used = 1;
-  max_nodes = cond (ltb mn 1) 1 mn; max_bytes = cond (ltb mb 1) 1 mb; ended = [] }
+  max_nodes = cond (ltb mn 1) 1 mn; max_bytes = cond (ltb mb 1) 1 mb; ended = []; ns = []; quirks = 0 }
 
 -- `set_ended`: the entry for node n (a node) set, the list grown with `true` to reach it.
 abbrev pub grow : List Bool → ℕ → List Bool
@@ -66,6 +64,20 @@ grow l n = cond (leb (length l) n) (take (n + 1) l ++ replicate (n + 1 - length 
 
 abbrev pub set_ended_s : Dom → ℕ → Bool → Dom
 set_ended_s d n e = cond (leb (length d.nodes) n) d (record d { ended = set (grow d.ended n) n e })
+
+-- Whether element n's end tag was in the page (true past the list).
+abbrev pub ended_at : List Bool → ℕ → Bool
+ended_at l n = get_or l n true
+
+-- (Wave 62) Node n's namespace: 0 HTML, 1 SVG, 2 MathML (0 past the list).
+abbrev pub ns_at : List ℕ → ℕ → ℕ
+ns_at l n = cond (ltb n (length l)) (get_or l n 0) 0
+
+abbrev pub grow0 : List ℕ → ℕ → List ℕ
+grow0 l n = cond (leb (length l) n) (take (n + 1) l ++ replicate (n + 1 - length l) 0) l
+
+abbrev pub set_ns_s : Dom → ℕ → ℕ → Dom
+set_ns_s d n k = cond (leb (length d.nodes) n) d (record d { ns = set (grow0 d.ns n) n k })
 
 -- The last of a list.
 abbrev pub last_opt : List ℕ → Option ℕ
@@ -97,205 +109,1348 @@ at_last d p x (Some l) = at_text d p x l (opt_app (text_at (data_at d.nodes l)) 
 abbrev pub append_text_s : Dom → ℕ → List ℕ → Dom × Bool
 append_text_s d p x = at_last d p x (last_opt (kids_of d.shape.kids p))
 
--- ---- The builder
+-- The child of p just before r (none if r is p's first child or not p's child).
+abbrev pub kb_go : List ℕ → ℕ → Option ℕ
+kb_go ks i = cond (ltb 0 i && ltb i (length ks)) (Some (get_or ks (i - 1) 0)) None
 
-abbrev pub b_new : ℕ → ℕ → build-Builder
-b_new mn mb = record { dom = dom_new mn mb; stack = []; link = None }
+abbrev pub kid_before : Dom → ℕ → ℕ → Option ℕ
+kid_before d p r = kb_go (kids_of d.shape.kids p) (index_of r (kids_of d.shape.kids p))
 
-abbrev pub b_top : List ℕ → ℕ
-b_top o = get_or o (length o - 1) 0
+-- Text before r among p's children: joined to the child before r if that is text, else a new
+-- text node before r.
+abbrev pub tb_ins : Dom × Option ℕ → ℕ → ℕ → Dom
+tb_ins (d, None) p r = d
+tb_ins (d, Some t) p r = (insert_s d p t (Some r)).0
 
--- The current parent: the innermost open element, else the document.
-abbrev pub b_parent : build-Builder → ℕ
-b_parent b = cond (eqb (length b.stack) 0) 0 (b_top b.stack)
+abbrev pub tb_new : Dom → ℕ → ℕ → List ℕ → Dom
+tb_new d p r x = tb_ins (add_s d (DText x)) p r
 
-abbrev pub b_top_is : build-Builder → List ℕ → Bool
-b_top_is b n = cond (eqb (length b.stack) 0) false (same (tag_at b.dom.nodes (b_top b.stack)) n)
+abbrev pub tb_plus : Dom → ℕ → ℕ → List ℕ → ℕ → Option (List ℕ) → Dom
+tb_plus d p r x s None = tb_new d p r x
+tb_plus d p r x s (Some t) = (replace_s d s (DText t)).0
 
-abbrev pub b_pop : build-Builder → build-Builder
-b_pop b = record b { stack = take (length b.stack - 1) b.stack }
+abbrev pub tb_kid : Dom → ℕ → ℕ → List ℕ → Option ℕ → Dom
+tb_kid d p r x None = tb_new d p r x
+tb_kid d p r x (Some s) = tb_plus d p r x s (opt_app (text_at (data_at d.nodes s)) x)
 
-abbrev pub with_dom_b : build-Builder → Dom → build-Builder
-with_dom_b b d = record b { dom = d }
+abbrev pub text_before_s : Dom → ℕ → ℕ → List ℕ → Dom
+text_before_s d p r x = tb_kid d p r x (kid_before d p r)
 
-abbrev pub no_link : build-Builder → build-Builder
-no_link b = record b { link = None }
+-- ---- Bytes
 
--- One element closed at a block's end: its end tag counts as read if it is the end tag being
--- read (n), and a link closed so is remembered.
-abbrev pub strip_one : build-Builder → List ℕ → ℕ → build-Builder
-strip_one b n t = cond (same (tag_at b.dom.nodes t) n) (with_dom_b b (set_ended_s b.dom t true))
-    (cond (same (tag_at b.dom.nodes t) w_a) (record b { link = Some t }) b)
+-- The number of white space bytes the text starts with.
+abbrev pub ws_len : List ℕ → ℕ
+ws_len [] = 0
+ws_len (c ∷ r) = cond (not (is_ws c)) 0 (suc (ws_len r))
 
--- At a block's end the open elements that end with it close, innermost first, at most f.
-abbrev pub b_strip : build-Builder → List ℕ → Bool → ℕ → build-Builder
-b_strip b n at zero = b
-b_strip b n at (suc f) =
-    cond (eqb (length b.stack) 0 || keep_t (tag_at b.dom.nodes (b_parent b)) || (at && same (tag_at b.dom.nodes (b_parent b)) w_a)) b
-      (b_strip (b_pop (strip_one b n (b_parent b))) n at f)
+abbrev pub strip_nul : List ℕ → List ℕ
+strip_nul [] = []
+strip_nul (c ∷ r) = cond (not (eqb c 0)) (c ∷ strip_nul r) (strip_nul r)
 
--- Whether a link is open with no element a block's end keeps open inside it (the open list
--- read from index k down).
-abbrev pub lot_go : List Data → List ℕ → ℕ → Bool
-lot_go ds o zero = false
-lot_go ds o (suc k) =
-    cond (same (tag_at ds (get_or o k 0)) w_a) true (cond (keep_t (tag_at ds (get_or o k 0))) false (lot_go ds o k))
+-- Each NUL replaced by U+FFFD (its UTF-8 bytes).
+abbrev pub nul_repl : List ℕ → List ℕ
+nul_repl [] = []
+nul_repl (c ∷ r) = cond (eqb c 0) (239 ∷ 191 ∷ 189 ∷ nul_repl r) (c ∷ nul_repl r)
 
-abbrev pub link_on_top : build-Builder → Bool
-link_on_top b = lot_go b.dom.nodes b.stack (length b.stack)
+abbrev pub only_ws : List ℕ → List ℕ
+only_ws [] = []
+only_ws (c ∷ r) = cond (is_ws c) (c ∷ only_ws r) (only_ws r)
 
--- A new element at the end of the current parent's children (its end tag not read yet).
-abbrev pub el_attach : build-Builder → ℕ → Dom × Option ℕ → build-Builder × Option ℕ
-el_attach b p (d, None) = (with_dom_b b d, None)
-el_attach b p (d, Some e) = (with_dom_b b (set_ended_s (attach_d d p 18446744073709551615 e).0 e false), Some e)
-
-abbrev pub b_element : build-Builder → List ℕ → List Attr → build-Builder × Option ℕ
-b_element b n a = el_attach b (b_parent b) (add_s b.dom (DEl n a))
-
-abbrev pub push_opt : build-Builder × Option ℕ → build-Builder
-push_opt (b, None) = b
-push_opt (b, Some e) = record b { stack = b.stack ++ [ e ] }
-
--- The link a block's end closed opened again (a copy), if any.
-abbrev pub rl_open : build-Builder → List Attr → build-Builder
-rl_open b a = cond (ltb (length b.stack) sy_depth) (push_opt (b_element b w_a a)) b
-
-abbrev pub rl : build-Builder → Option ℕ → build-Builder
-rl b None = b
-rl b (Some l) = rl_open (no_link b) (attrs_of (data_at b.dom.nodes l))
-
-abbrev pub b_relink : build-Builder → build-Builder
-b_relink b = rl b b.link
-
--- The open element of name n nearest the top (the open list read from index k down).
-abbrev pub end_find : List Data → List ℕ → List ℕ → ℕ → Option ℕ
-end_find ds o n zero = None
-end_find ds o n (suc k) = cond (same (tag_at ds (get_or o k 0)) n) (Some k) (end_find ds o n k)
-
--- The formatting elements among those an end tag closed, opened again in order.
-abbrev pub reopen_one : build-Builder → ℕ → build-Builder
-reopen_one b x = cond (fmt_t (tag_at b.dom.nodes x)) (push_opt (b_element b (tag_at b.dom.nodes x) (attrs_of (data_at b.dom.nodes x)))) b
-
-abbrev pub reopen : build-Builder → List ℕ → build-Builder
-reopen b [] = b
-reopen b (x ∷ r) = reopen (reopen_one b x) r
-
-abbrev pub with_open : build-Builder → List ℕ → build-Builder
-with_open b o = record b { stack = o }
-
-abbrev pub end_mark : build-Builder → ℕ → build-Builder
-end_mark b k = cond (ltb k (length b.stack)) (with_dom_b b (set_ended_s b.dom (get_or b.stack k 0) true)) b
-
-abbrev pub end_at : build-Builder → Option ℕ → build-Builder
-end_at b None = b
-end_at b (Some k) = reopen (with_open (end_mark b k) (take k b.stack)) (drop (k + 1) b.stack)
-
-abbrev pub end_link : build-Builder → Option ℕ → build-Builder
-end_link b None = b
-end_link b (Some l) = with_dom_b b (set_ended_s b.dom l true)
-
-abbrev pub end_b1 : build-Builder → List ℕ → build-Builder
-end_b1 b n = cond (same n w_a) (no_link (end_link b b.link)) b
-
-abbrev pub end_b2 : build-Builder → List ℕ → build-Builder
-end_b2 b n = cond (sy_ends_end n) (b_strip b n false (length b.stack)) b
-
-abbrev pub end_b3 : build-Builder → List ℕ → build-Builder
-end_b3 b n = end_at b (end_find b.dom.nodes b.stack n (length b.stack))
-
--- An end tag closes the innermost open element of its name, if any; the formatting elements
--- open inside it are opened again (copies, in order) inside its parent.
-abbrev pub b_end : build-Builder → List ℕ → build-Builder
-b_end b n = end_b3 (end_b2 (end_b1 b n) n) n
-
--- A start tag: a new link closes an open one; a block start closes what ends with a block, else
--- a closed link is opened again; `p`, `li`, ... close one of their name on top; then the element
--- is added, and opened unless it is void or 128 are open.
-abbrev pub st_a : build-Builder → build-Builder
-st_a b = cond (link_on_top b) (b_end b w_a) b
-
-abbrev pub st_b1 : build-Builder → List ℕ → build-Builder
-st_b1 b n = cond (same n w_a) (st_a (no_link b)) b
-
-abbrev pub st_b2 : build-Builder → List ℕ → List Attr → build-Builder
-st_b2 b n a = cond (sy_ends n a) (b_strip b [] true (length b.stack)) (b_relink b)
-
-abbrev pub st_b3 : build-Builder → List ℕ → build-Builder
-st_b3 b n = cond (sy_autoclose n && b_top_is b n) (b_pop b) b
-
-abbrev pub st_el : List ℕ → build-Builder × Option ℕ → build-Builder
-st_el n (b, None) = b
-st_el n (b, Some e) = cond (not (sy_void n) && ltb (length b.stack) sy_depth) (record b { stack = b.stack ++ [ e ] }) b
-
-abbrev pub b_start : build-Builder → List ℕ → List Attr → build-Builder
-b_start b n a = st_el n (b_element (st_b3 (st_b2 (st_b1 b n) n a) n) n a)
-
--- Text with a byte that is not a space opens a closed link again first.
+-- Some byte is not white space.
 abbrev pub shown : List ℕ → Bool
 shown [] = false
 shown (c ∷ r) = not (eqb c 32 || eqb c 9 || eqb c 10 || eqb c 12 || eqb c 13) || shown r
 
-abbrev pub tx_b1 : build-Builder → List ℕ → build-Builder
-tx_b1 b x = cond (shown x) (b_relink b) b
+abbrev pub prefix : List ℕ → ℕ → List ℕ
+prefix x k = take (cond (ltb k (length x)) k (length x)) x
 
-abbrev pub b_text : build-Builder → List ℕ → build-Builder
-b_text b x = with_dom_b (tx_b1 b x) (append_text_s (tx_b1 b x).dom (b_parent (tx_b1 b x)) x).0
+abbrev pub ra_go : List ℕ → ℕ → List ℕ
+ra_go l m = cond (ltb m (length l)) (take m l ++ drop (m + 1) l) (take m l)
 
--- A comment; inside `style` or `script` it is the element's text.
-abbrev pub cm_attach : build-Builder → ℕ → Dom × Option ℕ → build-Builder
-cm_attach b p (d, None) = with_dom_b b d
-cm_attach b p (d, Some c) = with_dom_b b (attach_d d p 18446744073709551615 c).0
+-- The list without its entry at index k.
+abbrev pub remove_at : List ℕ → ℕ → List ℕ
+remove_at l k = ra_go l (cond (ltb k (length l)) k (length l))
 
-abbrev pub b_comment : build-Builder → List ℕ → build-Builder
-b_comment b x = cond (b_top_is b w_sty || b_top_is b w_scr) (cond (eqb (length x) 0) b (b_text b x))
-    (cm_attach b (b_parent b) (add_s b.dom (DComment x)))
+-- A name a scan compares with: `#h` any heading, `#c` a cell, `#s` a table section, `#d` dd
+-- or dt; any other name itself.
+abbrev pub t_nm : List ℕ → List ℕ → Bool
+t_nm t n = cond (same n [ 35, 104 ]) (n_heading t) (cond (same n [ 35, 99 ]) (n_cells t)
+    (cond (same n [ 35, 115 ]) (n_tsections t) (cond (same n [ 35, 100 ]) (n_dddt t) (same t n))))
 
-abbrev pub b_token : build-Builder → Token → build-Builder
-b_token b (Start n a) = b_start b n a
-b_token b (End n) = b_end b n
-b_token b (Text x) = b_text b x
-b_token b (Comment x) = b_comment b x
-b_token b (Doctype _) = b
+-- Every attribute of a is in b with its value; the same attributes in any order.
+abbrev pub opt_same : Option (List ℕ) → List ℕ → Bool
+opt_same None v = false
+opt_same (Some w) v = same w v
 
-abbrev pub b_toks : build-Builder → List Token → build-Builder
-b_toks b [] = b
-b_toks b (t ∷ r) = b_toks (b_token b t) r
+abbrev pub all_in_a : List Attr → List Attr → Bool
+all_in_a [] b = true
+all_in_a (x ∷ r) b = cond (not (opt_same (find_attr x.name b) x.value)) false (all_in_a r b)
 
--- The tree of a page's tokens within the budgets (`build`), and of its bytes (`parse`).
+abbrev pub attrs_same : List Attr → List Attr → Bool
+attrs_same a b = cond (not (eqb (length a) (length b))) false (all_in_a a b)
+
+abbrev pub th_v : Option (List ℕ) → Bool
+th_v None = false
+th_v (Some v) = same (lower v) [ 104, 105, 100, 100, 101, 110 ]
+
+-- An `input` start tag whose `type` is `hidden` (ASCII case-insensitive).
+abbrev pub t_hidden : List Attr → Bool
+t_hidden a = th_v (find_attr [ 116, 121, 112, 101 ] a)
+
+abbrev pub font_attr : List Attr → Bool
+font_attr [] = false
+font_attr (x ∷ r) = cond (n_font_attr x.name) true (font_attr r)
+
+-- An attribute's name as namespace k gives it (SVG's mixed case; MathML's `definitionURL`).
+abbrev pub fix_name : List ℕ → ℕ → List ℕ
+fix_name n k = cond (eqb k 1) (fix_svg_attr n) (cond (eqb k 2 && same n [ 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 117, 114, 108 ]) [ 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 85, 82, 76 ] n)
+
+abbrev pub fix_attrs : List Attr → ℕ → List Attr
+fix_attrs [] k = []
+fix_attrs (x ∷ r) k = record { name = fix_name x.name k; value = x.value } ∷ fix_attrs r k
+
+-- The text of a CDATA section html's tokenizer gives as the comment `[CDATA[x]]`: x.
+abbrev pub cdata_text : List ℕ → List ℕ
+cdata_text x = cond (ltb (length x) 7) []
+    (cond (leb 9 (length x) && eqb (get_or x (length x - 2) 0) 93 && eqb (get_or x (length x - 1) 0) 93)
+      (prefix (drop 7 x) (length x - 9)) (prefix (drop 7 x) (length x - 7)))
+
+-- ---- The DOCTYPE (13.2.5.53 to 13.2.5.68, 13.2.6.4.1)
+
+abbrev pub is_quote : ℕ → Bool
+is_quote c = eqb c 34 || eqb c 39
+
+abbrev pub low1 : ℕ → ℕ
+low1 c = cond (leb 65 c && leb c 90) (c + 32) c
+
+abbrev pub dt_new : build-Dt
+dt_new = record { st = 0; name = []; kw = []; has_pub = false; pubid = []; has_sys = false; sysid = []; q = 0; force = false }
+
+abbrev pub dt_keyword : build-Dt → build-Dt
+dt_keyword d = cond (same d.kw [ 112, 117, 98, 108, 105, 99 ]) (record d { st = 4 })
+    (cond (same d.kw [ 115, 121, 115, 116, 101, 109 ]) (record d { st = 10 }) (record (record d { force = true }) { st = 9 }))
+
+abbrev pub dt_kw3 : build-Dt → build-Dt
+dt_kw3 d = cond (leb 6 (length d.kw)) (dt_keyword d) d
+
+abbrev pub dt_open : build-Dt → ℕ → build-Dt
+dt_open d c = cond (is_quote c)
+    (cond (eqb d.st 4) (record (record (record d { q = c }) { has_pub = true }) { st = 5 })
+      (record (record (record d { q = c }) { has_sys = true }) { st = 7 }))
+    (cond (not (is_ws c)) (record (record d { force = true }) { st = 9 }) d)
+
+-- One byte of the content after "DOCTYPE".
+abbrev pub dt_step : build-Dt → ℕ → build-Dt
+dt_step d c =
+    cond (eqb d.st 0) (cond (not (is_ws c)) (record (record d { name = d.name ++ [ low1 c ] }) { st = 1 }) d)
+    (cond (eqb d.st 1) (cond (is_ws c) (record d { st = 2 }) (record d { name = d.name ++ [ low1 c ] }))
+    (cond (eqb d.st 2) (cond (not (is_ws c)) (record (record d { kw = d.kw ++ [ low1 c ] }) { st = 3 }) d)
+    (cond (eqb d.st 3) (dt_kw3 (record d { kw = d.kw ++ [ low1 c ] }))
+    (cond (eqb d.st 4 || eqb d.st 10) (dt_open d c)
+    (cond (eqb d.st 5) (cond (eqb c d.q) (record d { st = 6 }) (record d { pubid = d.pubid ++ [ c ] }))
+    (cond (eqb d.st 6) (cond (is_quote c) (record (record (record d { q = c }) { has_sys = true }) { st = 7 })
+        (cond (not (is_ws c)) (record (record d { force = true }) { st = 9 }) d))
+    (cond (eqb d.st 7) (cond (eqb c d.q) (record d { st = 8 }) (record d { sysid = d.sysid ++ [ c ] }))
+    (cond (eqb d.st 8) (cond (not (is_ws c)) (record d { st = 9 }) d) d))))))))
+
+abbrev pub dt_read : List ℕ → build-Dt
+dt_read b = foldl dt_step dt_new b
+
+abbrev pub dt_force : build-Dt → Bool
+dt_force d = d.force || eqb d.st 0 || eqb d.st 3 || eqb d.st 4 || eqb d.st 5 || eqb d.st 7 || eqb d.st 10
+
+abbrev pub pub_quirky : List ℕ → Bool
+pub_quirky p = same p [ 45, 47, 47, 119, 51, 111, 47, 47, 100, 116, 100, 32, 119, 51, 32, 104, 116, 109, 108, 32, 115, 116, 114, 105, 99, 116, 32, 51, 46, 48, 47, 47, 101, 110, 47, 47 ] || same p [ 45, 47, 119, 51, 99, 47, 100, 116, 100, 32, 104, 116, 109, 108, 32, 52, 46, 48, 32, 116, 114, 97, 110, 115, 105, 116, 105, 111, 110, 97, 108, 47, 101, 110 ]
+    || same p [ 104, 116, 109, 108 ] || quirky_prefix p
+
+abbrev pub h401 : List ℕ → Bool
+h401 p = starts [ 45, 47, 47, 119, 51, 99, 47, 47, 100, 116, 100, 32, 104, 116, 109, 108, 32, 52, 46, 48, 49, 32, 102, 114, 97, 109, 101, 115, 101, 116, 47, 47 ] p || starts [ 45, 47, 47, 119, 51, 99, 47, 47, 100, 116, 100, 32, 104, 116, 109, 108, 32, 52, 46, 48, 49, 32, 116, 114, 97, 110, 115, 105, 116, 105, 111, 110, 97, 108, 47, 47 ] p
+
+abbrev pub xhtml_lq : List ℕ → Bool
+xhtml_lq p = starts [ 45, 47, 47, 119, 51, 99, 47, 47, 100, 116, 100, 32, 120, 104, 116, 109, 108, 32, 49, 46, 48, 32, 102, 114, 97, 109, 101, 115, 101, 116, 47, 47 ] p || starts [ 45, 47, 47, 119, 51, 99, 47, 47, 100, 116, 100, 32, 120, 104, 116, 109, 108, 32, 49, 46, 48, 32, 116, 114, 97, 110, 115, 105, 116, 105, 111, 110, 97, 108, 47, 47 ] p
+
+-- Limited quirks: XHTML 1.0 frameset or transitional, or HTML 4.01 frameset or transitional
+-- with a system identifier; quirks: HTML 4.01 frameset or transitional without one.
+abbrev pub dq3 : build-Dt → List ℕ → Bool → ℕ
+dq3 d p h = cond (not d.has_pub) 0 (cond h (cond d.has_sys 2 1) (cond (xhtml_lq p) 2 0))
+
+abbrev pub dq2 : build-Dt → List ℕ → List ℕ → ℕ
+dq2 d p s = cond (d.has_pub && pub_quirky p) 1
+    (cond (d.has_sys && same s [ 104, 116, 116, 112, 58, 47, 47, 119, 119, 119, 46, 105, 98, 109, 46, 99, 111, 109, 47, 100, 97, 116, 97, 47, 100, 116, 100, 47, 118, 49, 49, 47, 105, 98, 109, 120, 104, 116, 109, 108, 49, 45, 116, 114, 97, 110, 115, 105, 116, 105, 111, 110, 97, 108, 46, 100, 116, 100 ]) 1 (dq3 d p (h401 p)))
+
+-- The quirks flag of a DOCTYPE read to its end: 0 no-quirks, 1 quirks, 2 limited-quirks.
+abbrev pub dt_quirks : build-Dt → ℕ
+dt_quirks d = cond (dt_force d || not (same d.name [ 104, 116, 109, 108 ])) 1 (dq2 d (lower d.pubid) (lower d.sysid))
+
+-- The quirks flag of a DOCTYPE token's content ("DOCTYPE html ...").
+abbrev pub quirks_of : List ℕ → ℕ
+quirks_of x = dt_quirks (dt_read (cond (leb 7 (length x)) (drop 7 x) []))
+
+-- ---- The builder: reading its state
+
+abbrev pub t_new : ℕ → ℕ → build-Builder
+t_new mn mb = record { dom = dom_new mn mb; stack = []; afe = []; mode = 0; orig = 0; tmodes = [];
+    head = 0; form = 0; fs_ok = true; foster = false; skip_lf = false; ctx = 0 }
+
+-- The current node (the document if nothing is open).
+abbrev pub t_cur : build-Builder → ℕ
+t_cur b = cond (eqb (length b.stack) 0) 0 (get_or b.stack (length b.stack - 1) 0)
+
+abbrev pub t_at : build-Builder → ℕ → ℕ
+t_at b k = cond (ltb k (length b.stack)) (get_or b.stack k 0) 0
+
+abbrev pub t_root : build-Builder → ℕ
+t_root b = t_at b 0
+
+abbrev pub t_adjusted : build-Builder → ℕ
+t_adjusted b = cond (not (eqb b.ctx 0) && eqb (length b.stack) 1) b.ctx (t_cur b)
+
+abbrev pub t_is_h : build-Builder → ℕ → List ℕ → Bool
+t_is_h b e n = eqb (ns_at b.dom.ns e) 0 && same (tag_at b.dom.nodes e) n
+
+abbrev pub t_special : build-Builder → ℕ → Bool
+t_special b e = cond (eqb (ns_at b.dom.ns e) 0) (n_special (tag_at b.dom.nodes e))
+    (cond (eqb (ns_at b.dom.ns e) 2) (n_math_special (tag_at b.dom.nodes e)) (n_svg_special (tag_at b.dom.nodes e)))
+
+abbrev pub t_math_ip : build-Builder → ℕ → Bool
+t_math_ip b e = eqb (ns_at b.dom.ns e) 2 && n_math_ip (tag_at b.dom.nodes e)
+
+abbrev pub enc_v : Option (List ℕ) → Bool
+enc_v None = false
+enc_v (Some v) = same (lower v) [ 116, 101, 120, 116, 47, 104, 116, 109, 108 ] || same (lower v) [ 97, 112, 112, 108, 105, 99, 97, 116, 105, 111, 110, 47, 120, 104, 116, 109, 108, 43, 120, 109, 108 ]
+
+abbrev pub t_enc_ok : build-Builder → ℕ → Bool
+t_enc_ok b e = enc_v (attr_of b.dom.nodes e [ 101, 110, 99, 111, 100, 105, 110, 103 ])
+
+abbrev pub t_html_ip : build-Builder → ℕ → Bool
+t_html_ip b e = cond (eqb (ns_at b.dom.ns e) 2) (same (tag_at b.dom.nodes e) [ 97, 110, 110, 111, 116, 97, 116, 105, 111, 110, 45, 120, 109, 108 ] && t_enc_ok b e)
+    (eqb (ns_at b.dom.ns e) 1 && n_svg_special (tag_at b.dom.nodes e))
+
+abbrev pub t_bound : build-Builder → ℕ → Bool
+t_bound b e = cond (eqb (ns_at b.dom.ns e) 0) (n_scope (tag_at b.dom.nodes e))
+    (cond (eqb (ns_at b.dom.ns e) 2) (n_math_special (tag_at b.dom.nodes e)) (n_svg_special (tag_at b.dom.nodes e)))
+
+-- The scans of the stack (README: the kinds): whether one stops at e with a find (h: e is an
+-- HTML element; t: its tag) ...
+abbrev pub t_found_ht : build-Builder → ℕ → ℕ → List ℕ → ℕ → Bool → List ℕ → Bool
+t_found_ht b kind e n x h t =
+    cond (leb kind 4 || eqb kind 10 || eqb kind 12) (h && t_nm t n)
+    (cond (eqb kind 5) (not (h && n_implied t && not (same t n)))
+    (cond (eqb kind 6) (not (h && n_implied_all t))
+    (cond (eqb kind 7) (h && n_ctx_table t)
+    (cond (eqb kind 8) (h && n_ctx_tbody t)
+    (cond (eqb kind 9) (h && n_ctx_row t)
+    (cond (eqb kind 11) (h || t_math_ip b e || t_html_ip b e)
+    (cond (eqb kind 13) (h && same t n)
+    (cond (eqb kind 14) (h || same (lower t) n)
+    (eqb e x)))))))))
+
+abbrev pub t_found : build-Builder → ℕ → ℕ → List ℕ → ℕ → Bool
+t_found b kind e n x = t_found_ht b kind e n x (eqb (ns_at b.dom.ns e) 0) (tag_at b.dom.nodes e)
+
+-- ... or without one.
+abbrev pub t_stops : build-Builder → ℕ → ℕ → Bool
+t_stops b kind e =
+    cond (leb kind 2 || eqb kind 15) (t_bound b e || (eqb kind 1 && (t_is_h b e [ 111, 108 ] || t_is_h b e [ 117, 108 ]))
+        || (eqb kind 2 && t_is_h b e [ 98, 117, 116, 116, 111, 110 ]))
+    (cond (eqb kind 3) (eqb (ns_at b.dom.ns e) 0 && n_ctx_table (tag_at b.dom.nodes e))
+    (cond (eqb kind 4) (not (t_is_h b e [ 111, 112, 116, 103, 114, 111, 117, 112 ] || t_is_h b e [ 111, 112, 116, 105, 111, 110 ]))
+    (cond (eqb kind 12) (t_special b e && not (eqb (ns_at b.dom.ns e) 0 && n_li_skip (tag_at b.dom.nodes e)))
+    (cond (eqb kind 13) (t_special b e) false))))
+
+-- The stack read from index k down: the index of the first find, or none at a stop or the
+-- bottom.
+abbrev pub t_scan_go : build-Builder → ℕ → List ℕ → ℕ → ℕ → Option ℕ
+t_scan_go b kind n x zero = None
+t_scan_go b kind n x (suc k) = cond (t_found b kind (t_at b k) n x) (Some k)
+    (cond (t_stops b kind (t_at b k)) None (t_scan_go b kind n x k))
+
+abbrev pub t_scan : build-Builder → ℕ → List ℕ → ℕ → Option ℕ
+t_scan b kind n x = t_scan_go b kind n x (length b.stack)
+
+abbrev pub is_some_n : Option ℕ → Bool
+is_some_n None = false
+is_some_n (Some _) = true
+
+abbrev pub t_in_scope : build-Builder → List ℕ → ℕ → Bool
+t_in_scope b n kind = is_some_n (t_scan b kind n 0)
+
+abbrev pub t_el_in_scope : build-Builder → ℕ → Bool
+t_el_in_scope b x = is_some_n (t_scan b 15 [] x)
+
+abbrev pub t_has_template : build-Builder → Bool
+t_has_template b = is_some_n (t_scan b 10 [ 116, 101, 109, 112, 108, 97, 116, 101 ] 0)
+
+-- ---- The stack
+
+abbrev pub t_push : build-Builder → ℕ → build-Builder
+t_push b e = record b { stack = b.stack ++ [ e ] }
+
+abbrev pub t_pop : build-Builder → build-Builder
+t_pop b = cond (eqb (length b.stack) 0) b (record b { stack = take (length b.stack - 1) b.stack })
+
+abbrev pub t_cut : build-Builder → ℕ → build-Builder
+t_cut b k = record b { stack = take k b.stack }
+
+abbrev pub t_cut_at : build-Builder → Option ℕ → build-Builder
+t_cut_at b None = b
+t_cut_at b (Some k) = t_cut b k
+
+abbrev pub t_cut_above : build-Builder → Option ℕ → build-Builder
+t_cut_above b None = b
+t_cut_above b (Some k) = t_cut b (sadd k 1)
+
+abbrev pub t_pop_until : build-Builder → List ℕ → build-Builder
+t_pop_until b n = t_cut_at b (t_scan b 10 n 0)
+
+abbrev pub t_gen_implied : build-Builder → List ℕ → build-Builder
+t_gen_implied b n = t_cut_above b (t_scan b 5 n 0)
+
+abbrev pub t_gen_all : build-Builder → build-Builder
+t_gen_all b = t_cut_above b (t_scan b 6 [] 0)
+
+abbrev pub t_clear_to : build-Builder → ℕ → build-Builder
+t_clear_to b kind = t_cut_above b (t_scan b kind [] 0)
+
+abbrev pub t_close_p : build-Builder → build-Builder
+t_close_p b = t_pop_until (t_gen_implied b [ 112 ]) [ 112 ]
+
+abbrev pub t_close_p_if : build-Builder → build-Builder
+t_close_p_if b = cond (t_in_scope b [ 112 ] 2) (t_close_p b) b
+
+-- ---- Where nodes go
+
+abbrev pub bt_go : build-Builder → ℕ → ℕ → Option ℕ → ℕ × Option ℕ
+bt_go b j tb None = cond (ltb 0 j) (t_at b (j - 1), None) (t_root b, None)
+bt_go b j tb (Some p) = (p, Some tb)
+
+abbrev pub t_before_table : build-Builder → ℕ → ℕ × Option ℕ
+t_before_table b j = bt_go b j (t_at b j) (up_of b.dom.shape.ups (t_at b j))
+
+abbrev pub fp_lb : build-Builder → Option ℕ → ℕ × Option ℕ
+fp_lb b None = (t_root b, None)
+fp_lb b (Some j) = t_before_table b j
+
+abbrev pub fp_go : build-Builder → Option ℕ → Option ℕ → ℕ × Option ℕ
+fp_go b None lb = fp_lb b lb
+fp_go b (Some i) None = (t_at b i, None)
+fp_go b (Some i) (Some j) = cond (ltb j i) (t_at b i, None) (fp_lb b (Some j))
+
+-- The foster parent's place: inside the last template if it is above the last table, else
+-- before the last table in its parent, else at the end of the element above it.
+abbrev pub t_foster_place : build-Builder → ℕ × Option ℕ
+t_foster_place b = fp_go b (t_scan b 10 [ 116, 101, 109, 112, 108, 97, 116, 101 ] 0) (t_scan b 10 [ 116, 97, 98, 108, 101 ] 0)
+
+-- The appropriate place for inserting a node with target t (13.2.6.1): parent, and the child it
+-- goes before (none: at the end).
+abbrev pub t_place : build-Builder → ℕ → ℕ × Option ℕ
+t_place b t = cond (b.foster && eqb (ns_at b.dom.ns t) 0 && n_table_ish (tag_at b.dom.nodes t)) (t_foster_place b) (t, None)
+
+abbrev pub mk_go : build-Builder → ℕ → Dom × Option ℕ → build-Builder × ℕ
+mk_go b k (d, None) = (record b { dom = d }, 0)
+mk_go b k (d, Some e) = (record b { dom = set_ns_s d e k }, e)
+
+-- A new element in namespace k, not in the tree yet; 0 if a budget ran out.
+abbrev pub t_make : build-Builder → List ℕ → List Attr → ℕ → build-Builder × ℕ
+t_make b n a k = mk_go b k (add_s b.dom (DEl n a))
+
+abbrev pub t_put : build-Builder → ℕ → Option ℕ → ℕ → build-Builder
+t_put b p r c = record b { dom = (insert_s b.dom p c r).0 }
+
+abbrev pub ie_go : ℕ × Option ℕ → build-Builder × ℕ → build-Builder × ℕ
+ie_go (p, r) (b, e) = cond (not (eqb e 0)) (t_push (t_put b p r e) e, e) (b, e)
+
+-- Insert an element at the appropriate place and push it.
+abbrev pub t_insert_el : build-Builder → List ℕ → List Attr → ℕ → build-Builder × ℕ
+t_insert_el b n a k = ie_go (t_place b (t_cur b)) (t_make b n a k)
+
+abbrev pub t_insert : build-Builder → List ℕ → List Attr → build-Builder
+t_insert b n a = (t_insert_el b n a 0).0
+
+abbrev pub iv_go : build-Builder × ℕ → build-Builder
+iv_go (b, e) = cond (not (eqb e 0)) (t_pop b) b
+
+abbrev pub t_insert_void : build-Builder → List ℕ → List Attr → build-Builder
+t_insert_void b n a = iv_go (t_insert_el b n a 0)
+
+abbrev pub if_go : build-Builder × ℕ → Bool → build-Builder
+if_go (b, e) sc = cond (sc && not (eqb e 0)) (t_pop b) b
+
+abbrev pub t_insert_foreign : build-Builder → List ℕ → List Attr → ℕ → Bool → build-Builder
+t_insert_foreign b n a k sc = if_go (t_insert_el b (cond (eqb k 1) (fix_svg_tag n) n) (fix_attrs a k) k) sc
+
+abbrev pub ti_go : build-Builder → ℕ → Option ℕ → List ℕ → build-Builder
+ti_go b p None x = record b { dom = (append_text_s b.dom p x).0 }
+ti_go b p (Some q) x = record b { dom = text_before_s b.dom p q x }
+
+-- Text at a place: none for no text, and none under the document.
+abbrev pub t_text_in : build-Builder → ℕ → Option ℕ → List ℕ → build-Builder
+t_text_in b p r x = cond (eqb (length x) 0 || eqb p 0) b (ti_go b p r x)
+
+abbrev pub tt_go : build-Builder → ℕ × Option ℕ → List ℕ → build-Builder
+tt_go b (p, r) x = t_text_in b p r x
+
+abbrev pub t_text : build-Builder → List ℕ → build-Builder
+t_text b x = tt_go b (t_place b (t_cur b)) x
+
+abbrev pub ci_go : build-Builder → ℕ → Option ℕ → Dom × Option ℕ → build-Builder
+ci_go b p r (d, None) = record b { dom = d }
+ci_go b p r (d, Some c) = record b { dom = (insert_s d p c r).0 }
+
+abbrev pub t_comment_in : build-Builder → ℕ → Option ℕ → List ℕ → build-Builder
+t_comment_in b p r x = ci_go b p r (add_s b.dom (DComment x))
+
+abbrev pub tc_go : build-Builder → ℕ × Option ℕ → List ℕ → build-Builder
+tc_go b (p, r) x = t_comment_in b p r x
+
+abbrev pub t_comment : build-Builder → List ℕ → build-Builder
+t_comment b x = tc_go b (t_place b (t_cur b)) x
+
+-- The attributes of a not on element e added to it, in order.
+abbrev pub mo_go : Option (List ℕ) → List Attr → Attr → List Attr
+mo_go None have x = have ++ [ record { name = x.name; value = x.value } ]
+mo_go (Some _) have x = have
+
+abbrev pub ma_add : List Attr → List Attr → List Attr
+ma_add have [] = have
+ma_add have (x ∷ r) = ma_add (mo_go (find_attr x.name have) have x) r
+
+abbrev pub mg_fin : build-Builder → ℕ → List Attr → List Attr → build-Builder
+mg_fin b e h0 h = cond (not (eqb (length h) (length h0))) (record b { dom = (replace_s b.dom e (DEl (tag_at b.dom.nodes e) h)).0 }) b
+
+abbrev pub t_merge_attrs : build-Builder → ℕ → List Attr → build-Builder
+t_merge_attrs b e a = cond (eqb e 0 || leb (length b.dom.nodes) e) b
+    (mg_fin b e (attrs_of (data_at b.dom.nodes e)) (ma_add (attrs_of (data_at b.dom.nodes e)) a))
+
+-- ---- The list of active formatting elements (13.2.4.3; 0 is a marker)
+
+abbrev pub t_afe_at : build-Builder → ℕ → ℕ
+t_afe_at b k = cond (ltb k (length b.afe)) (get_or b.afe k 0) 0
+
+-- The index of the last entry after the last marker that is an element named n (read from
+-- index k down).
+abbrev pub t_afe_go : build-Builder → List ℕ → ℕ → Option ℕ
+t_afe_go b n zero = None
+t_afe_go b n (suc k) = cond (eqb (t_afe_at b k) 0) None
+    (cond (same (tag_at b.dom.nodes (t_afe_at b k)) n) (Some k) (t_afe_go b n k))
+
+abbrev pub t_same_el : build-Builder → ℕ → ℕ → Bool
+t_same_el b x y = cond (not (eqb (ns_at b.dom.ns x) (ns_at b.dom.ns y)) || not (same (tag_at b.dom.nodes x) (tag_at b.dom.nodes y))) false
+    (attrs_same (attrs_of (data_at b.dom.nodes x)) (attrs_of (data_at b.dom.nodes y)))
+
+-- The Noah's Ark clause: count (up to 3) and earliest index of the entries like e after the
+-- last marker.
+abbrev pub t_noah_go : build-Builder → ℕ → ℕ → ℕ → ℕ → ℕ × ℕ
+t_noah_go b e zero c f = (c, f)
+t_noah_go b e (suc k) c f = cond (eqb (t_afe_at b k) 0) (c, f)
+    (cond (t_same_el b (t_afe_at b k) e) (t_noah_go b e k (cond (ltb c 3) (c + 1) c) k) (t_noah_go b e k c f))
+
+abbrev pub noah_fin : ℕ → ℕ → Option ℕ
+noah_fin c f = cond (leb 3 c) (Some f) None
+
+abbrev pub nh_fin : ℕ × ℕ → Option ℕ
+nh_fin (c, f) = noah_fin c f
+
+abbrev pub t_noah : build-Builder → ℕ → Option ℕ
+t_noah b e = nh_fin (t_noah_go b e (length b.afe) 0 0)
+
+abbrev pub ap_go : Option ℕ → build-Builder → ℕ → build-Builder
+ap_go None b e = record b { afe = b.afe ++ [ e ] }
+ap_go (Some k) b e = record b { afe = remove_at b.afe k ++ [ e ] }
+
+abbrev pub t_afe_push : build-Builder → ℕ → build-Builder
+t_afe_push b e = ap_go (t_noah b e) b e
+
+abbrev pub t_afe_marker : build-Builder → build-Builder
+t_afe_marker b = record b { afe = b.afe ++ [ 0 ] }
+
+abbrev pub t_clear_go : build-Builder → ℕ → build-Builder
+t_clear_go b zero = record b { afe = take 0 b.afe }
+t_clear_go b (suc k) = cond (eqb (t_afe_at b k) 0) (record b { afe = take k b.afe }) (t_clear_go b k)
+
+-- Clear the list up to the last marker.
+abbrev pub t_clear_afe : build-Builder → build-Builder
+t_clear_afe b = t_clear_go b (length b.afe)
+
+abbrev pub t_on_stack : build-Builder → ℕ → Bool
+t_on_stack b e = ltb (index_of e b.stack) (length b.stack)
+
+abbrev pub t_in_afe : build-Builder → ℕ → Bool
+t_in_afe b e = ltb (index_of e b.afe) (length b.afe)
+
+-- Where reconstruction starts: back from entry i to the entry after the last marker or open
+-- element (at most f steps).
+abbrev pub t_rewind : build-Builder → ℕ → ℕ → ℕ
+t_rewind b i zero = i
+t_rewind b i (suc f) = cond (eqb i 0) 0
+    (cond (eqb (t_afe_at b (i - 1)) 0 || t_on_stack b (t_afe_at b (i - 1))) i (t_rewind b (i - 1) f))
+
+abbrev pub ro_go : build-Builder × ℕ → ℕ → build-Builder
+ro_go (b, e) i = cond (not (eqb e 0) && ltb i (length b.afe)) (record b { afe = set b.afe i e }) b
+
+abbrev pub t_reopen : build-Builder → ℕ → build-Builder
+t_reopen b i = ro_go (t_insert_el b (tag_at b.dom.nodes (t_afe_at b i)) (attrs_of (data_at b.dom.nodes (t_afe_at b i)))
+    (ns_at b.dom.ns (t_afe_at b i))) i
+
+abbrev pub t_rc_go : build-Builder → ℕ → ℕ → build-Builder
+t_rc_go b i zero = b
+t_rc_go b i (suc f) = cond (leb (length b.afe) i) b (t_rc_go (t_reopen b i) (i + 1) f)
+
+abbrev pub rc_last : build-Builder → ℕ → build-Builder
+rc_last b last = cond (eqb last 0 || t_on_stack b last) b
+    (t_rc_go b (t_rewind b (length b.afe - 1) (length b.afe - 1)) (length b.afe))
+
+-- Reconstruct the active formatting elements.
+abbrev pub t_reconstruct : build-Builder → build-Builder
+t_reconstruct b = cond (eqb (length b.afe) 0) b (rc_last b (t_afe_at b (length b.afe - 1)))
+
+-- ---- The adoption agency algorithm (13.2.6.4.7)
+
+abbrev pub t_special_go : build-Builder → ℕ → ℕ → Option ℕ
+t_special_go b j zero = None
+t_special_go b j (suc f) = cond (t_special b (t_at b j)) (Some j) (t_special_go b (sadd j 1) f)
+
+-- The furthest block: the first special element above index i of the stack.
+abbrev pub t_special_above : build-Builder → ℕ → Option ℕ
+t_special_above b i = cond (leb (length b.stack) i) None (t_special_go b (i + 1) (length b.stack - (i + 1)))
+
+abbrev pub aaa0 : ℕ → ℕ → ℕ → build-Aaa
+aaa0 j fb bm = record { ni = j; last = fb; bm = bm; inner = 0; done = false }
+
+abbrev pub aaa : ℕ → ℕ → ℕ → ℕ → Bool → build-Aaa
+aaa ni last bm inner done = record { ni = ni; last = last; bm = bm; inner = inner; done = done }
+
+-- Node x taken out of the list, the bookmark moved with it.
+abbrev pub dn1 : build-Builder → ℕ → ℕ → build-Builder × ℕ
+dn1 b k bm = cond (leb (length b.afe) k) (b, bm) (record b { afe = remove_at b.afe k }, cond (ltb k bm) (bm - 1) bm)
+
+abbrev pub t_afe_drop : build-Builder → ℕ → ℕ → build-Builder × ℕ
+t_afe_drop b x bm = dn1 b (index_of x b.afe) bm
+
+-- After the third round, the inner loop's node is taken out of the list.
+abbrev pub t_drop_node : build-Builder → ℕ → ℕ → ℕ → build-Builder × ℕ
+t_drop_node b node inner bm = cond (leb inner 3) (b, bm) (t_afe_drop b node bm)
+
+abbrev pub t_set_afe : build-Builder → ℕ → ℕ → build-Builder
+t_set_afe b k e = cond (ltb k (length b.afe)) (record b { afe = set b.afe k e }) b
+
+abbrev pub t_set_stack : build-Builder → ℕ → ℕ → build-Builder
+t_set_stack b k e = cond (ltb k (length b.stack)) (record b { stack = set b.stack k e }) b
+
+abbrev pub ir3 : ℕ → ℕ → ℕ → ℕ → build-Builder → ℕ → build-Builder × build-Aaa
+ir3 last ni inner e b bm = (t_put b e None last, aaa ni e bm inner false)
+
+abbrev pub ir2 : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → build-Builder × ℕ → build-Builder × build-Aaa
+ir2 fb last ni inner bm k (b, e) = cond (eqb e 0) (b, aaa ni last bm inner true)
+    (ir3 last ni inner e (t_set_stack (t_set_afe b k e) ni e) (cond (eqb last fb) (sadd k 1) bm))
+
+abbrev pub ir1 : build-Builder → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → build-Builder × build-Aaa
+ir1 b fb last ni inner bm k node = cond (leb (length b.afe) k) (record b { stack = remove_at b.stack ni }, aaa ni last bm inner false)
+    (ir2 fb last ni inner bm k (t_make b (tag_at b.dom.nodes node) (attrs_of (data_at b.dom.nodes node)) (ns_at b.dom.ns node)))
+
+-- The rest of an inner round for the node at stack index ni: a node not in the list leaves the
+-- stack; else a copy of it replaces it in both, and the last node goes under the copy.
+abbrev pub t_inner_rest : build-Builder → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → build-Builder × build-Aaa
+t_inner_rest b fb last ni inner node bm = ir1 b fb last ni inner bm (index_of node b.afe) node
+
+abbrev pub is2 : ℕ → ℕ → ℕ → ℕ → ℕ → build-Builder × ℕ → build-Builder × build-Aaa
+is2 fb last ni inner node (b, bm) = t_inner_rest b fb last ni inner node bm
+
+abbrev pub is1 : build-Builder → ℕ → ℕ → build-Aaa → ℕ → ℕ → build-Builder × build-Aaa
+is1 b fe fb st ni inner = cond (eqb (t_at b ni) fe) (b, aaa ni st.last st.bm inner true)
+    (is2 fb st.last ni inner (t_at b ni) (t_drop_node b (t_at b ni) inner st.bm))
+
+-- One round of the inner loop (`st.ni`: the index of the node; `last`: the last node; `bm`: the
+-- bookmark, an index of the list; `inner`: the counter, up to 4).
+abbrev pub t_inner_step : build-Builder → ℕ → ℕ → build-Aaa → build-Builder × build-Aaa
+t_inner_step b fe fb st = cond (eqb st.ni 0) (b, aaa 0 st.last st.bm st.inner true)
+    (is1 b fe fb st (st.ni - 1) (cond (ltb st.inner 4) (st.inner + 1) 4))
+
+abbrev pub t_inner_go : build-Builder → ℕ → ℕ → build-Aaa → ℕ → build-Builder × build-Aaa
+t_inner_go b fe fb st zero = (b, st)
+t_inner_go b fe fb st (suc f) = cond st.done (b, st)
+    (t_inner_go (t_inner_step b fe fb st).0 fe fb (t_inner_step b fe fb st).1 f)
+
+abbrev pub t_move_all : build-Builder → ℕ → List ℕ → build-Builder
+t_move_all b e [] = b
+t_move_all b e (c ∷ r) = t_move_all (t_put b e None c) e r
+
+abbrev pub af7 : ℕ → ℕ → build-Builder → build-Builder × ℕ
+af7 fb e b = (cond (ltb (index_of fb b.stack) (length b.stack)) (record b { stack = insert_at b.stack (index_of fb b.stack + 1) e }) b, 2)
+
+abbrev pub af6 : ℕ → ℕ → ℕ → build-Builder → ℕ → build-Builder × ℕ
+af6 fb e fe b bm = af7 fb e (record (record b { afe = insert_at b.afe bm e }) { stack = without b.stack fe })
+
+abbrev pub af5b : ℕ → ℕ → ℕ → build-Builder × ℕ → build-Builder × ℕ
+af5b fe fb e (b, bm) = af6 fb e fe b bm
+
+abbrev pub af5 : ℕ → ℕ → build-Aaa → ℕ → build-Builder → build-Builder × ℕ
+af5 fe fb st e b = af5b fe fb e (t_afe_drop b fe st.bm)
+
+abbrev pub af4 : ℕ → ℕ → build-Aaa → build-Builder × ℕ → build-Builder × ℕ
+af4 fe fb st (b, e) = cond (eqb e 0) (b, 0)
+    (af5 fe fb st e (t_put (t_move_all b e (kids_of b.dom.shape.kids fb)) fb None e))
+
+abbrev pub af3 : ℕ → ℕ → build-Aaa → build-Builder → build-Builder × ℕ
+af3 fe fb st b = af4 fe fb st (t_make b (tag_at b.dom.nodes fe) (attrs_of (data_at b.dom.nodes fe)) (ns_at b.dom.ns fe))
+
+abbrev pub af_put : build-Builder → ℕ × Option ℕ → ℕ → build-Builder
+af_put b (p, r) c = t_put b p r c
+
+abbrev pub af2 : ℕ → ℕ → ℕ → build-Builder × build-Aaa → build-Builder × ℕ
+af2 fe fb ca (b, st) = af3 fe fb st (af_put b (t_place b ca) st.last)
+
+abbrev pub af1 : build-Builder → ℕ → ℕ → ℕ → ℕ → build-Builder × ℕ
+af1 b fe j fb ca = af2 fe fb ca (t_inner_go b fe fb (aaa0 j fb (index_of fe b.afe)) (sadd j 1))
+
+-- The rest of a round once the furthest block (stack index j) is known.
+abbrev pub t_aaa_fb : build-Builder → ℕ → ℕ → ℕ → build-Builder × ℕ
+t_aaa_fb b fe fi j = af1 b fe j (t_at b j) (cond (ltb 0 fi) (t_at b (fi - 1)) (t_root b))
+
+abbrev pub ar3 : build-Builder → ℕ → ℕ → Option ℕ → build-Builder × ℕ
+ar3 b fe fi None = (record (t_cut b fi) { afe = without (t_cut b fi).afe fe }, 0)
+ar3 b fe fi (Some j) = t_aaa_fb b fe fi j
+
+abbrev pub ar2 : build-Builder → ℕ → ℕ → build-Builder × ℕ
+ar2 b fe fi = cond (leb (length b.stack) fi) (record b { afe = without b.afe fe }, 0)
+    (cond (not (t_el_in_scope b fe)) (b, 0) (ar3 b fe fi (t_special_above b fi)))
+
+abbrev pub ar1 : build-Builder → Option ℕ → build-Builder × ℕ
+ar1 b None = (b, 1)
+ar1 b (Some i) = ar2 b (t_afe_at b i) (index_of (t_afe_at b i) b.stack)
+
+-- One round of the outer loop: 0 done, 1 act as "any other end tag", 2 go on.
+abbrev pub t_aaa_round : build-Builder → List ℕ → build-Builder × ℕ
+t_aaa_round b n = ar1 b (t_afe_go b n (length b.afe))
+
+abbrev pub t_aaa_go : build-Builder → List ℕ → ℕ → build-Builder × Bool
+t_aaa_go b n zero = (b, false)
+t_aaa_go b n (suc f) = cond (eqb (t_aaa_round b n).1 1) ((t_aaa_round b n).0, true)
+    (cond (eqb (t_aaa_round b n).1 0) ((t_aaa_round b n).0, false) (t_aaa_go (t_aaa_round b n).0 n f))
+
+-- The adoption agency algorithm for the name n; true: act as "any other end tag".
+abbrev pub t_adoption : build-Builder → List ℕ → build-Builder × Bool
+t_adoption b n = cond (t_is_h b (t_cur b) n && not (t_in_afe b (t_cur b))) (t_pop b, false) (t_aaa_go b n 8)
+
+-- ---- Resetting the insertion mode (13.2.4.1)
+
+abbrev pub t_rsel_loop : build-Builder → ℕ → ℕ
+t_rsel_loop b zero = 14
+t_rsel_loop b (suc j) = cond (t_is_h b (t_at b j) [ 116, 101, 109, 112, 108, 97, 116, 101 ]) 14 (cond (t_is_h b (t_at b j) [ 116, 97, 98, 108, 101 ]) 15 (t_rsel_loop b j))
+
+abbrev pub t_rsel_go : build-Builder → Bool → ℕ → ℕ
+t_rsel_go b last k = cond last 14 (t_rsel_loop b k)
+
+abbrev pub ro1 : build-Builder → List ℕ → Bool → ℕ → ℕ
+ro1 b t last k = cond (same t [ 115, 101, 108, 101, 99, 116 ]) (t_rsel_go b last k)
+    (cond (n_cells t && not last) 13 (cond (same t [ 116, 114 ]) 12 (cond (n_tsections t) 11
+    (cond (same t [ 99, 97, 112, 116, 105, 111, 110 ]) 9 (cond (same t [ 99, 111, 108, 103, 114, 111, 117, 112 ]) 10 (cond (same t [ 116, 97, 98, 108, 101 ]) 8
+    (cond (same t [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (cond (eqb (length b.tmodes) 0) 16 (get_or b.tmodes (length b.tmodes - 1) 0))
+    (cond (same t [ 104, 101, 97, 100 ] && not last) 3 (cond (same t [ 98, 111, 100, 121 ]) 6 (cond (same t [ 102, 114, 97, 109, 101, 115, 101, 116 ]) 18
+    (cond (same t [ 104, 116, 109, 108 ]) (cond (eqb b.head 0) 2 5) (cond last 6 99))))))))))))
+
+-- The mode node gives (99: look further down).
+abbrev pub t_reset_one : build-Builder → ℕ → Bool → ℕ → ℕ
+t_reset_one b node last k = cond (not (eqb (ns_at b.dom.ns node) 0)) (cond last 6 99) (ro1 b (tag_at b.dom.nodes node) last k)
+
+abbrev pub t_reset_at : build-Builder → ℕ → ℕ
+t_reset_at b k = t_reset_one b (cond (eqb k 0 && not (eqb b.ctx 0)) b.ctx (t_at b k)) (eqb k 0) k
+
+abbrev pub t_reset_go : build-Builder → ℕ → ℕ
+t_reset_go b zero = 6
+t_reset_go b (suc k) = cond (not (eqb (t_reset_at b k) 99)) (t_reset_at b k) (t_reset_go b k)
+
+abbrev pub t_reset_mode : build-Builder → build-Builder
+t_reset_mode b = record b { mode = t_reset_go b (length b.stack) }
+
+abbrev pub t_to_text : build-Builder → build-Builder
+t_to_text b = record (record b { orig = b.mode }) { mode = 7 }
+
+abbrev pub t_tm_pop : build-Builder → build-Builder
+t_tm_pop b = cond (ltb 0 (length b.tmodes)) (record b { tmodes = take (length b.tmodes - 1) b.tmodes }) b
+
+-- ---- Rules shared by several modes
+
+abbrev pub t_body_html : build-Builder → List Attr → build-Builder
+t_body_html b a = cond (t_has_template b) b (t_merge_attrs b (t_root b) a)
+
+abbrev pub hr_tmpl : build-Builder → build-Builder
+hr_tmpl b = record (record (record b { fs_ok = false }) { mode = 16 }) { tmodes = b.tmodes ++ [ 16 ] }
+
+abbrev pub t_head_rules : build-Builder → List ℕ → List Attr → build-Builder
+t_head_rules b n a = cond (n_head_void n) (t_insert_void b n a)
+    (cond (n_head_raw n) (t_to_text (t_insert b n a))
+    (cond (same n [ 110, 111, 115, 99, 114, 105, 112, 116 ]) (record (t_insert b n a) { mode = 4 })
+    (cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (hr_tmpl (t_afe_marker (t_insert b n a))) b)))
+
+abbrev pub t_tmpl_end : build-Builder → build-Builder
+t_tmpl_end b = cond (not (t_has_template b)) b (t_reset_mode (t_tm_pop (t_clear_afe (t_pop_until (t_gen_all b) [ 116, 101, 109, 112, 108, 97, 116, 101 ]))))
+
+abbrev pub t_tmpl_eof : build-Builder → build-Builder × Bool
+t_tmpl_eof b = cond (not (t_has_template b)) (b, false) (t_reset_mode (t_tm_pop (t_clear_afe (t_pop_until b [ 116, 101, 109, 112, 108, 97, 116, 101 ]))), true)
+
+abbrev pub bt2 : build-Builder → List ℕ → build-Builder
+bt2 b y = cond (shown y) (record b { fs_ok = false }) b
+
+abbrev pub bt1 : build-Builder → List ℕ → build-Builder
+bt1 b y = cond (eqb (length y) 0) b (bt2 (t_text (t_reconstruct b) y) y)
+
+abbrev pub t_body_text : build-Builder → List ℕ → build-Builder
+t_body_text b x = bt1 b (strip_nul x)
+
+abbrev pub t_body_eof : build-Builder → build-Builder × Bool
+t_body_eof b = cond (ltb 0 (length b.tmodes)) (t_tmpl_eof b) (b, false)
+
+abbrev pub fi_go : build-Builder × ℕ → build-Builder
+fi_go (b, e) = cond (not (eqb e 0)) (t_afe_push b e) b
+
+abbrev pub t_fmt_insert : build-Builder → List ℕ → List Attr → build-Builder
+t_fmt_insert b n a = fi_go (t_insert_el b n a 0)
+
+-- ---- "in body" start tags
+
+abbrev pub bb1 : build-Builder → List Attr → build-Builder
+bb1 b a = t_merge_attrs b (t_at b 1) a
+
+abbrev pub t_body_body : build-Builder → List Attr → build-Builder
+t_body_body b a = cond (ltb (length b.stack) 2 || not (t_is_h b (t_at b 1) [ 98, 111, 100, 121 ]) || t_has_template b) b
+    (bb1 (record b { fs_ok = false }) a)
+
+abbrev pub bf1 : build-Builder → ℕ → List Attr → build-Builder
+bf1 b bb a = record (t_insert (t_cut (record b { dom = detach_d b.dom bb }) 1) [ 102, 114, 97, 109, 101, 115, 101, 116 ] a) { mode = 18 }
+
+abbrev pub t_body_frameset : build-Builder → List Attr → build-Builder
+t_body_frameset b a = cond (ltb (length b.stack) 2 || not (t_is_h b (t_at b 1) [ 98, 111, 100, 121 ]) || not b.fs_ok) b (bf1 b (t_at b 1) a)
+
+abbrev pub bfm2 : build-Builder × ℕ → build-Builder
+bfm2 (b, e) = cond (not (t_has_template b)) (record b { form = e }) b
+
+abbrev pub t_body_form : build-Builder → List Attr → build-Builder
+t_body_form b a = cond (not (eqb b.form 0) && not (t_has_template b)) b (bfm2 (t_insert_el (t_close_p_if b) [ 102, 111, 114, 109 ] a 0))
+
+abbrev pub bl3 : build-Builder → List ℕ → build-Builder
+bl3 b t = t_pop_until (t_gen_implied b t) t
+
+abbrev pub bl2 : build-Builder → Option ℕ → build-Builder
+bl2 b None = b
+bl2 b (Some k) = bl3 b (tag_at b.dom.nodes (t_at b k))
+
+abbrev pub t_body_li : build-Builder → List ℕ → List Attr → List ℕ → build-Builder
+t_body_li b n a key = t_insert (t_close_p_if (bl2 (record b { fs_ok = false }) (t_scan (record b { fs_ok = false }) 12 key 0))) n a
+
+abbrev pub t_body_button : build-Builder → List Attr → build-Builder
+t_body_button b a = record (t_insert (t_reconstruct (cond (t_in_scope b [ 98, 117, 116, 116, 111, 110 ] 0) (t_pop_until (t_gen_implied b []) [ 98, 117, 116, 116, 111, 110 ]) b)) [ 98, 117, 116, 116, 111, 110 ] a) { fs_ok = false }
+
+abbrev pub ba2 : build-Builder → ℕ → build-Builder
+ba2 b x = record (record b { afe = without b.afe x }) { stack = without b.stack x }
+
+abbrev pub ba1 : build-Builder → Option ℕ → build-Builder
+ba1 b None = b
+ba1 b (Some i) = ba2 (t_adoption b [ 97 ]).0 (t_afe_at b i)
+
+abbrev pub t_body_a : build-Builder → List Attr → build-Builder
+t_body_a b a = t_fmt_insert (t_reconstruct (ba1 b (t_afe_go b [ 97 ] (length b.afe)))) [ 97 ] a
+
+abbrev pub bn1 : build-Builder → build-Builder
+bn1 b = cond (t_in_scope b [ 110, 111, 98, 114 ] 0) (t_reconstruct (t_adoption b [ 110, 111, 98, 114 ]).0) b
+
+abbrev pub t_body_nobr : build-Builder → List Attr → build-Builder
+t_body_nobr b a = t_fmt_insert (bn1 (t_reconstruct b)) [ 110, 111, 98, 114 ] a
+
+abbrev pub t_body_table : build-Builder → List Attr → build-Builder
+t_body_table b a = record (record (t_insert (cond (not (eqb b.dom.quirks 1)) (t_close_p_if b) b) [ 116, 97, 98, 108, 101 ] a) { fs_ok = false }) { mode = 8 }
+
+abbrev pub bs1 : build-Builder → build-Builder
+bs1 b = cond (eqb b.mode 8 || eqb b.mode 9 || eqb b.mode 11 || eqb b.mode 12 || eqb b.mode 13) (record b { mode = 15 }) (record b { mode = 14 })
+
+abbrev pub t_body_select : build-Builder → List Attr → build-Builder
+t_body_select b a = bs1 (record (t_insert (t_reconstruct b) [ 115, 101, 108, 101, 99, 116 ] a) { fs_ok = false })
+
+abbrev pub bh1 : build-Builder → build-Builder
+bh1 b = cond (eqb (ns_at b.dom.ns (t_cur b)) 0 && n_heading (tag_at b.dom.nodes (t_cur b))) (t_pop b) b
+
+abbrev pub t_body_heading : build-Builder → List ℕ → List Attr → build-Builder
+t_body_heading b n a = t_insert (bh1 (t_close_p_if b)) n a
+
+abbrev pub br0 : build-Builder → ℕ → build-Builder
+br0 b k = cond (eqb k 0 || eqb k 2 || eqb k 5) (t_close_p_if b) b
+
+abbrev pub br1 : build-Builder → ℕ → build-Builder
+br1 b k = cond (eqb k 2) (t_reconstruct b) b
+
+abbrev pub br2 : build-Builder → ℕ → build-Builder
+br2 b k = cond (eqb k 0 || eqb k 1) (record b { skip_lf = true }) b
+
+abbrev pub br3 : build-Builder → ℕ → build-Builder
+br3 b k = cond (not (eqb k 4) && not (eqb k 5)) (record b { fs_ok = false }) b
+
+abbrev pub br4 : build-Builder → ℕ → build-Builder
+br4 b k = cond (not (eqb k 0) && not (eqb k 5)) (t_to_text b) b
+
+-- `pre`, `listing` (k 0), `textarea` (1), `xmp` (2), `iframe` (3), `noembed` (4), `plaintext` (5).
+abbrev pub t_body_raw : build-Builder → List ℕ → List Attr → ℕ → build-Builder
+t_body_raw b n a k = br4 (br3 (br2 (t_insert (br1 (br0 b k) k) n a) k) k) k
+
+abbrev pub t_body_option : build-Builder → List ℕ → List Attr → build-Builder
+t_body_option b n a = t_insert (t_reconstruct (cond (t_is_h b (t_cur b) [ 111, 112, 116, 105, 111, 110 ]) (t_pop b) b)) n a
+
+abbrev pub t_body_ruby : build-Builder → List ℕ → List Attr → List ℕ → build-Builder
+t_body_ruby b n a ex = t_insert (cond (t_in_scope b [ 114, 117, 98, 121 ] 0) (t_gen_implied b ex) b) n a
+
+abbrev pub t_body_void : build-Builder → List ℕ → List Attr → Bool → build-Builder
+t_body_void b n a fs = cond fs (record (t_insert_void (t_reconstruct b) n a) { fs_ok = false }) (t_insert_void (t_reconstruct b) n a)
+
+abbrev pub t_body_start2 : build-Builder → List ℕ → List Attr → Bool → build-Builder
+t_body_start2 b n a sc =
+    cond (same n [ 97 ]) (t_body_a b a)
+    (cond (same n [ 110, 111, 98, 114 ]) (t_body_nobr b a)
+    (cond (fmt_t n) (t_fmt_insert (t_reconstruct b) n a)
+    (cond (n_aao n) (record (t_afe_marker (t_insert (t_reconstruct b) n a)) { fs_ok = false })
+    (cond (same n [ 116, 97, 98, 108, 101 ]) (t_body_table b a)
+    (cond (n_body_void n) (t_body_void b n a true)
+    (cond (same n [ 105, 110, 112, 117, 116 ]) (t_body_void b n a (not (t_hidden a)))
+    (cond (n_frameset_ok_keep n) (t_insert_void b n a)
+    (cond (same n [ 104, 114 ]) (record (t_insert_void (t_close_p_if b) n a) { fs_ok = false })
+    (cond (same n [ 105, 109, 97, 103, 101 ]) (t_body_void b [ 105, 109, 103 ] a true)
+    (cond (same n [ 116, 101, 120, 116, 97, 114, 101, 97 ]) (t_body_raw b n a 1)
+    (cond (same n [ 120, 109, 112 ]) (t_body_raw b n a 2)
+    (cond (same n [ 105, 102, 114, 97, 109, 101 ]) (t_body_raw b n a 3)
+    (cond (same n [ 110, 111, 101, 109, 98, 101, 100 ]) (t_body_raw b n a 4)
+    (cond (same n [ 115, 101, 108, 101, 99, 116 ]) (t_body_select b a)
+    (cond (same n [ 111, 112, 116, 103, 114, 111, 117, 112 ] || same n [ 111, 112, 116, 105, 111, 110 ]) (t_body_option b n a)
+    (cond (n_ruby_base n) (t_body_ruby b n a [])
+    (cond (n_ruby_text n) (t_body_ruby b n a [ 114, 116, 99 ])
+    (cond (same n [ 109, 97, 116, 104 ]) (t_insert_foreign (t_reconstruct b) n a 2 sc)
+    (cond (same n [ 115, 118, 103 ]) (t_insert_foreign (t_reconstruct b) n a 1 sc)
+    (cond (n_body_ignore n) b
+    (t_insert (t_reconstruct b) n a)))))))))))))))))))))
+
+abbrev pub t_body_start : build-Builder → List ℕ → List Attr → Bool → build-Builder
+t_body_start b n a sc =
+    cond (same n [ 104, 116, 109, 108 ]) (t_body_html b a)
+    (cond (n_head_start n) (t_head_rules b n a)
+    (cond (same n [ 98, 111, 100, 121 ]) (t_body_body b a)
+    (cond (same n [ 102, 114, 97, 109, 101, 115, 101, 116 ]) (t_body_frameset b a)
+    (cond (n_blocks n) (t_insert (t_close_p_if b) n a)
+    (cond (n_heading n) (t_body_heading b n a)
+    (cond (same n [ 112, 114, 101 ] || same n [ 108, 105, 115, 116, 105, 110, 103 ]) (t_body_raw b n a 0)
+    (cond (same n [ 102, 111, 114, 109 ]) (t_body_form b a)
+    (cond (same n [ 108, 105 ]) (t_body_li b n a [ 108, 105 ])
+    (cond (n_dddt n) (t_body_li b n a [ 35, 100 ])
+    (cond (same n [ 112, 108, 97, 105, 110, 116, 101, 120, 116 ]) (t_body_raw b n a 5)
+    (cond (same n [ 98, 117, 116, 116, 111, 110 ]) (t_body_button b a)
+    (t_body_start2 b n a sc))))))))))))
+
+-- ---- "in body" end tags
+
+abbrev pub bef2 : build-Builder → ℕ → build-Builder
+bef2 b node = record b { stack = without b.stack node }
+
+abbrev pub bef1 : build-Builder → ℕ → build-Builder
+bef1 b node = cond (eqb node 0 || not (t_el_in_scope b node)) b (bef2 (t_gen_implied b []) node)
+
+abbrev pub t_body_end_form : build-Builder → build-Builder
+t_body_end_form b = cond (not (t_has_template b)) (bef1 (record b { form = 0 }) b.form)
+    (cond (not (t_in_scope b [ 102, 111, 114, 109 ] 0)) b (t_pop_until (t_gen_implied b []) [ 102, 111, 114, 109 ]))
+
+abbrev pub t_close_named : build-Builder → List ℕ → ℕ → List ℕ → build-Builder
+t_close_named b n kind ex = cond (t_in_scope b n kind) (t_pop_until (t_gen_implied b ex) n) b
+
+abbrev pub oe1 : build-Builder → List ℕ → Option ℕ → build-Builder
+oe1 b n None = b
+oe1 b n (Some k) = t_cut (t_gen_implied b n) k
+
+-- "any other end tag".
+abbrev pub t_other_end : build-Builder → List ℕ → build-Builder
+t_other_end b n = oe1 b n (t_scan b 13 n 0)
+
+abbrev pub be_fmt : build-Builder × Bool → List ℕ → build-Builder
+be_fmt (b, r) n = cond r (t_other_end b n) b
+
+abbrev pub be_aao : build-Builder → List ℕ → build-Builder
+be_aao b n = cond (t_in_scope b n 0) (t_clear_afe (t_pop_until (t_gen_implied b []) n)) b
+
+abbrev pub t_body_end : build-Builder → List ℕ → build-Builder × Bool
+t_body_end b n =
+    cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_tmpl_end b, false)
+    (cond (same n [ 98, 111, 100, 121 ] || same n [ 104, 116, 109, 108 ]) (cond (t_in_scope b [ 98, 111, 100, 121 ] 0) (record b { mode = 17 }, same n [ 104, 116, 109, 108 ]) (b, false))
+    (cond (n_end_blocks n) (t_close_named b n 0 [], false)
+    (cond (same n [ 102, 111, 114, 109 ]) (t_body_end_form b, false)
+    (cond (same n [ 112 ]) (t_close_p (cond (not (t_in_scope b [ 112 ] 2)) (t_insert b [ 112 ] []) b), false)
+    (cond (same n [ 108, 105 ]) (t_close_named b n 1 n, false)
+    (cond (n_dddt n) (t_close_named b n 0 n, false)
+    (cond (n_heading n) (t_close_named b [ 35, 104 ] 0 [], false)
+    (cond (fmt_t n) (be_fmt (t_adoption b n) n, false)
+    (cond (n_aao n) (be_aao b n, false)
+    (cond (same n [ 98, 114 ]) (t_body_void b [ 98, 114 ] [] true, false)
+    (t_other_end b n, false)))))))))))
+
+-- ---- "in table" and the modes inside tables
+
+abbrev pub t_foster_text : build-Builder → List ℕ → build-Builder
+t_foster_text b x = record (t_body_text (record b { foster = true }) x) { foster = false }
+
+abbrev pub t_foster_start : build-Builder → List ℕ → List Attr → Bool → build-Builder
+t_foster_start b n a sc = record (t_body_start (record b { foster = true }) n a sc) { foster = false }
+
+abbrev pub fe_go : build-Builder × Bool → build-Builder × Bool
+fe_go (b, r) = (record b { foster = false }, r)
+
+abbrev pub t_foster_end : build-Builder → List ℕ → build-Builder × Bool
+t_foster_end b n = fe_go (t_body_end (record b { foster = true }) n)
+
+abbrev pub tt1 : build-Builder → List ℕ → build-Builder
+tt1 b y = cond (eqb (length y) 0) b (cond (shown y) (t_foster_text b y) (t_text b y))
+
+abbrev pub t_table_text : build-Builder → List ℕ → build-Builder
+t_table_text b x = cond (eqb (ns_at b.dom.ns (t_cur b)) 0 && (n_table_ish (tag_at b.dom.nodes (t_cur b)) || same (tag_at b.dom.nodes (t_cur b)) [ 116, 101, 109, 112, 108, 97, 116, 101 ]))
+    (tt1 b (strip_nul x)) (t_foster_text b x)
+
+abbrev pub t_table_open : build-Builder → List ℕ → List Attr → ℕ → build-Builder
+t_table_open b n a m = record (t_insert (t_clear_to b 7) n a) { mode = m }
+
+abbrev pub ts_form : build-Builder × ℕ → build-Builder
+ts_form (b, e) = cond (not (eqb e 0)) (t_pop (record b { form = e })) (record b { form = e })
+
+abbrev pub t_table_start : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+t_table_start b n a sc =
+    cond (same n [ 99, 97, 112, 116, 105, 111, 110 ]) (record (t_insert (t_afe_marker (t_clear_to b 7)) n a) { mode = 9 }, false)
+    (cond (same n [ 99, 111, 108, 103, 114, 111, 117, 112 ]) (t_table_open b n a 10, false)
+    (cond (same n [ 99, 111, 108 ]) (t_table_open b [ 99, 111, 108, 103, 114, 111, 117, 112 ] [] 10, true)
+    (cond (n_tsections n) (t_table_open b n a 11, false)
+    (cond (n_cells n || same n [ 116, 114 ]) (t_table_open b [ 116, 98, 111, 100, 121 ] [] 11, true)
+    (cond (same n [ 116, 97, 98, 108, 101 ]) (cond (not (t_in_scope b [ 116, 97, 98, 108, 101 ] 3)) (b, false) (t_reset_mode (t_pop_until b [ 116, 97, 98, 108, 101 ]), true))
+    (cond (same n [ 115, 116, 121, 108, 101 ] || same n [ 115, 99, 114, 105, 112, 116 ] || same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_head_rules b n a, false)
+    (cond (same n [ 105, 110, 112, 117, 116 ] && t_hidden a) (t_insert_void b n a, false)
+    (cond (same n [ 102, 111, 114, 109 ]) (cond (t_has_template b || not (eqb b.form 0)) (b, false) (ts_form (t_insert_el b n a 0), false))
+    (t_foster_start b n a sc, false)))))))))
+
+abbrev pub t_table_end : build-Builder → List ℕ → build-Builder × Bool
+t_table_end b n = cond (same n [ 116, 97, 98, 108, 101 ]) (cond (t_in_scope b [ 116, 97, 98, 108, 101 ] 3) (t_reset_mode (t_pop_until b [ 116, 97, 98, 108, 101 ])) b, false)
+    (cond (n_table_end_ignore n) (b, false) (cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_tmpl_end b, false) (t_foster_end b n)))
+
+abbrev pub t_caption_close : build-Builder → build-Builder × Bool
+t_caption_close b = cond (not (t_in_scope b [ 99, 97, 112, 116, 105, 111, 110 ] 3)) (b, false)
+    (record (t_clear_afe (t_pop_until (t_gen_implied b []) [ 99, 97, 112, 116, 105, 111, 110 ])) { mode = 8 }, true)
+
+abbrev pub t_cg_any : build-Builder → build-Builder × Bool
+t_cg_any b = cond (not (t_is_h b (t_cur b) [ 99, 111, 108, 103, 114, 111, 117, 112 ])) (b, false) (record (t_pop b) { mode = 8 }, true)
+
+abbrev pub t_tb_close : build-Builder → build-Builder × Bool
+t_tb_close b = cond (not (t_in_scope b [ 35, 115 ] 3)) (b, false) (record (t_pop (t_clear_to b 8)) { mode = 8 }, true)
+
+abbrev pub t_row_close : build-Builder → build-Builder × Bool
+t_row_close b = cond (not (t_in_scope b [ 116, 114 ] 3)) (b, false) (record (t_pop (t_clear_to b 9)) { mode = 11 }, true)
+
+abbrev pub t_close_cell : build-Builder → build-Builder
+t_close_cell b = record (t_clear_afe (t_pop_until (t_gen_implied b []) [ 35, 99 ])) { mode = 12 }
+
+-- ---- "in select"
+
+abbrev pub t_select_pop : build-Builder → List ℕ → build-Builder
+t_select_pop b n = cond (t_is_h b (t_cur b) n) (t_pop b) b
+
+abbrev pub t_select_close : build-Builder → build-Builder × Bool
+t_select_close b = cond (not (t_in_scope b [ 115, 101, 108, 101, 99, 116 ] 4)) (b, false) (t_reset_mode (t_pop_until b [ 115, 101, 108, 101, 99, 116 ]), true)
+
+abbrev pub ss_og : build-Builder → List ℕ → List Attr → build-Builder
+ss_og b n a = cond (same n [ 104, 114 ]) (t_insert_void b n a) (t_insert b n a)
+
+abbrev pub t_select_start : build-Builder → List ℕ → List Attr → build-Builder × Bool
+t_select_start b n a =
+    cond (same n [ 104, 116, 109, 108 ]) (t_body_html b a, false)
+    (cond (same n [ 111, 112, 116, 105, 111, 110 ]) (t_insert (t_select_pop b [ 111, 112, 116, 105, 111, 110 ]) n a, false)
+    (cond (same n [ 111, 112, 116, 103, 114, 111, 117, 112 ] || same n [ 104, 114 ]) (ss_og (t_select_pop (t_select_pop b [ 111, 112, 116, 105, 111, 110 ]) [ 111, 112, 116, 103, 114, 111, 117, 112 ]) n a, false)
+    (cond (same n [ 115, 101, 108, 101, 99, 116 ]) ((t_select_close b).0, false)
+    (cond (n_select_reprocess n) (t_select_close b)
+    (cond (same n [ 115, 99, 114, 105, 112, 116 ] || same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_head_rules b n a, false) (b, false))))))
+
+abbrev pub se_og : build-Builder → build-Builder
+se_og b = cond (t_is_h b (t_cur b) [ 111, 112, 116, 105, 111, 110 ] && leb 2 (length b.stack) && t_is_h b (t_at b (length b.stack - 2)) [ 111, 112, 116, 103, 114, 111, 117, 112 ]) (t_pop b) b
+
+abbrev pub t_select_end : build-Builder → List ℕ → build-Builder
+t_select_end b n = cond (same n [ 111, 112, 116, 103, 114, 111, 117, 112 ]) (t_select_pop (se_og b) [ 111, 112, 116, 103, 114, 111, 117, 112 ])
+    (cond (same n [ 111, 112, 116, 105, 111, 110 ]) (t_select_pop b [ 111, 112, 116, 105, 111, 110 ])
+    (cond (same n [ 115, 101, 108, 101, 99, 116 ]) (t_select_close b).0
+    (cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_tmpl_end b) b)))
+
+-- ---- The insertion modes (README: the numbers)
+
+abbrev pub im_html : build-Builder × ℕ → build-Builder
+im_html (b, e) = cond (not (eqb e 0)) (t_push (t_put b 0 None e) e) b
+
+abbrev pub im_head : build-Builder × ℕ → build-Builder
+im_head (b, e) = record (record b { head = e }) { mode = 3 }
+
+-- The anything-else rules of the first modes: what is missing is made, and the token goes again.
+abbrev pub t_implied : build-Builder → ℕ → build-Builder
+t_implied b m =
+    cond (eqb m 0) (record (record b { dom = record b.dom { quirks = 1 } }) { mode = 1 })
+    (cond (eqb m 1) (record (im_html (t_make b [ 104, 116, 109, 108 ] [] 0)) { mode = 2 })
+    (cond (eqb m 2) (im_head (t_insert_el b [ 104, 101, 97, 100 ] [] 0))
+    (cond (eqb m 3) (record (t_pop b) { mode = 5 })
+    (cond (eqb m 4) (record (t_pop b) { mode = 3 })
+    (record (t_insert b [ 98, 111, 100, 121 ] []) { mode = 6 })))))
+
+abbrev pub mt_cg : build-Builder × Bool → build-Builder × Option ℕ
+mt_cg (b, r) = (b, cond r (Some 0) None)
+
+abbrev pub mt_pre : build-Builder → ℕ → List ℕ → build-Builder
+mt_pre b m y = cond (eqb m 3 || eqb m 4 || eqb m 5 || eqb m 10) (t_text b y) (cond (eqb m 17 || eqb m 20) (t_body_text b y) b)
+
+abbrev pub mt_ws : build-Builder → List ℕ → ℕ → ℕ → build-Builder × Option ℕ
+mt_ws b x m k = cond (ltb 0 k) (mt_pre b m (prefix x k), Some k)
+    (cond (leb m 5) (t_implied b m, Some 0)
+    (cond (eqb m 10) (mt_cg (t_cg_any b)) (record b { mode = 6 }, Some 0)))
+
+abbrev pub mt_fs : build-Builder → ℕ → List ℕ → build-Builder
+mt_fs b m w = cond (eqb m 21) (t_body_text b w) (t_text b w)
+
+abbrev pub mt1 : build-Builder → List ℕ → ℕ → build-Builder × Option ℕ
+mt1 b x m =
+    cond (leb m 5 || eqb m 10 || eqb m 17 || eqb m 20) (mt_ws b x m (ws_len x))
+    (cond (eqb m 7 || eqb m 14 || eqb m 15) (cond (eqb m 7) (t_text b x) (t_text b (strip_nul x)), None)
+    (cond (eqb m 8 || eqb m 11 || eqb m 12) (t_table_text b x, None)
+    (cond (eqb m 18 || eqb m 19 || eqb m 21) (mt_fs b m (only_ws x), None)
+    (t_body_text b x, None))))
+
+-- Text in the current mode: none when done, else the offset to go again from.
+abbrev pub t_mode_text : build-Builder → List ℕ → build-Builder × Option ℕ
+t_mode_text b x = mt1 b x b.mode
+
+abbrev pub t_mode_comment : build-Builder → List ℕ → build-Builder
+t_mode_comment b x = cond (leb b.mode 1 || eqb b.mode 20 || eqb b.mode 21) (t_comment_in b 0 None x)
+    (cond (eqb b.mode 17) (t_comment_in b (t_root b) None x) (cond (eqb b.mode 7) (t_text b x) (t_comment b x)))
+
+abbrev pub t_mode_doctype : build-Builder → List ℕ → build-Builder
+t_mode_doctype b x = cond (eqb b.mode 0) (record (record b { dom = record b.dom { quirks = quirks_of x } }) { mode = 1 }) b
+
+abbrev pub ah2 : build-Builder → ℕ → build-Builder
+ah2 b h = record b { stack = without b.stack h }
+
+abbrev pub t_ahead_start : build-Builder → List ℕ → List Attr → build-Builder × Bool
+t_ahead_start b n a =
+    cond (same n [ 98, 111, 100, 121 ]) (record (record (t_insert b n a) { fs_ok = false }) { mode = 6 }, false)
+    (cond (same n [ 102, 114, 97, 109, 101, 115, 101, 116 ]) (record (t_insert b n a) { mode = 18 }, false)
+    (cond (n_head_start n) (ah2 (t_head_rules (t_push b b.head) n a) b.head, false)
+    (cond (same n [ 104, 101, 97, 100 ]) (b, false) (t_implied b 5, true))))
+
+abbrev pub es1 : build-Builder → List ℕ → List Attr → ℕ → build-Builder × Bool
+es1 b n a m =
+    cond (leb 2 m && same n [ 104, 116, 109, 108 ]) (t_body_html b a, false)
+    (cond (eqb m 1 && same n [ 104, 116, 109, 108 ]) (record (im_html (t_make b n a 0)) { mode = 2 }, false)
+    (cond (eqb m 2 && same n [ 104, 101, 97, 100 ]) (im_head (t_insert_el b n a 0), false)
+    (cond (eqb m 3 && (n_head_start n || same n [ 110, 111, 115, 99, 114, 105, 112, 116 ] || same n [ 104, 101, 97, 100 ])) (t_head_rules b n a, false)
+    (cond (eqb m 4 && n_noscript_head n) (t_head_rules b n a, false)
+    (cond (eqb m 4 && (same n [ 104, 101, 97, 100 ] || same n [ 110, 111, 115, 99, 114, 105, 112, 116 ])) (b, false)
+    (cond (eqb m 5) (t_ahead_start b n a)
+    (t_implied b m, true)))))))
+
+abbrev pub t_early_start : build-Builder → List ℕ → List Attr → build-Builder × Bool
+t_early_start b n a = es1 b n a b.mode
+
+abbrev pub ts1 : build-Builder → ℕ → build-Builder × Bool
+ts1 b m = (record (record (t_tm_pop b) { tmodes = (t_tm_pop b).tmodes ++ [ m ] }) { mode = m }, true)
+
+abbrev pub t_tmpl_start : build-Builder → List ℕ → List Attr → build-Builder × Bool
+t_tmpl_start b n a = cond (n_head_start n) (t_head_rules b n a, false)
+    (ts1 b (cond (n_tmpl_table n) 8 (cond (same n [ 99, 111, 108 ]) 10 (cond (same n [ 116, 114 ]) 11 (cond (n_cells n) 12 6)))))
+
+abbrev pub t_late_start : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+t_late_start b n a sc =
+    cond (same n [ 104, 116, 109, 108 ]) (t_body_html b a, false)
+    (cond (eqb b.mode 17 || eqb b.mode 20) (record b { mode = 6 }, true)
+    (cond (same n [ 110, 111, 102, 114, 97, 109, 101, 115 ]) (t_head_rules b n a, false)
+    (cond (eqb b.mode 18 && same n [ 102, 114, 97, 109, 101, 115, 101, 116 ]) (t_insert b n a, false)
+    (cond (eqb b.mode 18 && same n [ 102, 114, 97, 109, 101 ]) (t_insert_void b n a, false) (b, false)))))
+
+abbrev pub ms_cg : build-Builder → List ℕ → List Attr → build-Builder × Bool
+ms_cg b n a = cond (same n [ 104, 116, 109, 108 ]) (t_body_html b a, false) (cond (same n [ 99, 111, 108 ]) (t_insert_void b n a, false)
+    (cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_head_rules b n a, false) (t_cg_any b)))
+
+abbrev pub ms_tb : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+ms_tb b n a sc = cond (same n [ 116, 114 ]) (record (t_insert (t_clear_to b 8) n a) { mode = 12 }, false)
+    (cond (n_cells n) (record (t_insert (t_clear_to b 8) [ 116, 114 ] []) { mode = 12 }, true)
+    (cond (n_tbody_start_close n) (t_tb_close b) (t_table_start b n a sc)))
+
+abbrev pub ms_tr : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+ms_tr b n a sc = cond (n_cells n) (t_afe_marker (record (t_insert (t_clear_to b 9) n a) { mode = 13 }), false)
+    (cond (n_row_start_close n) (t_row_close b) (t_table_start b n a sc))
+
+abbrev pub ms1 : build-Builder → List ℕ → List Attr → Bool → ℕ → build-Builder × Bool
+ms1 b n a sc m =
+    cond (leb m 5) (t_early_start b n a)
+    (cond (eqb m 6 || eqb m 13) (cond (eqb m 13 && n_cellish n) (cond (not (t_in_scope b [ 35, 99 ] 3)) (b, false) (t_close_cell b, true)) (t_body_start b n a sc, false))
+    (cond (eqb m 7) (record (t_pop b) { mode = (t_pop b).orig }, true)
+    (cond (eqb m 9) (cond (n_cellish n) (t_caption_close b) (t_body_start b n a sc, false))
+    (cond (eqb m 10) (ms_cg b n a)
+    (cond (eqb m 11) (ms_tb b n a sc)
+    (cond (eqb m 12) (ms_tr b n a sc)
+    (cond (eqb m 8) (t_table_start b n a sc)
+    (cond (eqb m 14 || eqb m 15) (cond (eqb m 15 && n_select_table n) (t_reset_mode (t_pop_until b [ 115, 101, 108, 101, 99, 116 ]), true) (t_select_start b n a))
+    (cond (eqb m 16) (t_tmpl_start b n a)
+    (t_late_start b n a sc))))))))))
+
+abbrev pub t_mode_start_go : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+t_mode_start_go b n a sc = ms1 b n a sc b.mode
+
+-- A start tag in the current mode: true to go again. Shut, for the goals of the foreign content
+-- rules that come back to it (`mode-start-is`).
+unfoldable pub t_mode_start : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+t_mode_start b n a sc = t_mode_start_go b n a sc
+
+pub mode-start-is : (b : build-Builder) (n : List ℕ) (a : List Attr) (sc : Bool) → t_mode_start b n a sc ≡ t_mode_start_go b n a sc
+unfolding t_mode_start
+mode-start-is b n a sc = refl
+
+abbrev pub ee1 : build-Builder → List ℕ → ℕ → build-Builder × Bool
+ee1 b n m =
+    cond (eqb m 0) (t_implied b 0, true)
+    (cond (leb m 2) (cond (n_before_end n) (t_implied b m, true) (b, false))
+    (cond (eqb m 3 && same n [ 104, 101, 97, 100 ]) (record (t_pop b) { mode = 5 }, false)
+    (cond (eqb m 4 && same n [ 110, 111, 115, 99, 114, 105, 112, 116 ]) (record (t_pop b) { mode = 3 }, false)
+    (cond ((eqb m 3 || eqb m 5) && same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_tmpl_end b, false)
+    (cond ((eqb m 4 && same n [ 98, 114 ]) || (not (eqb m 4) && n_after_head_end n)) (t_implied b m, true) (b, false))))))
+
+abbrev pub t_early_end : build-Builder → List ℕ → build-Builder × Bool
+t_early_end b n = ee1 b n b.mode
+
+abbrev pub lf1 : build-Builder → build-Builder
+lf1 b = cond (eqb b.ctx 0 && not (t_is_h b (t_cur b) [ 102, 114, 97, 109, 101, 115, 101, 116 ])) (record b { mode = 19 }) b
+
+abbrev pub le1 : build-Builder → List ℕ → ℕ → build-Builder × Bool
+le1 b n m =
+    cond (eqb m 17) (cond (same n [ 104, 116, 109, 108 ]) (cond (eqb b.ctx 0) (record b { mode = 20 }) b, false) (record b { mode = 6 }, true))
+    (cond (eqb m 20) (record b { mode = 6 }, true)
+    (cond (eqb m 18 && same n [ 102, 114, 97, 109, 101, 115, 101, 116 ]) (cond (leb (length b.stack) 1) (b, false) (lf1 (t_pop b), false))
+    (cond (eqb m 19 && same n [ 104, 116, 109, 108 ]) (record b { mode = 21 }, false) (b, false))))
+
+abbrev pub t_late_end : build-Builder → List ℕ → build-Builder × Bool
+t_late_end b n = le1 b n b.mode
+
+abbrev pub me_cap : build-Builder → List ℕ → build-Builder × Bool
+me_cap b n = cond (same n [ 99, 97, 112, 116, 105, 111, 110 ]) ((t_caption_close b).0, false) (cond (same n [ 116, 97, 98, 108, 101 ]) (t_caption_close b)
+    (cond (n_caption_end_ignore n) (b, false) (t_body_end b n)))
+
+abbrev pub me_cg : build-Builder → List ℕ → build-Builder × Bool
+me_cg b n = cond (same n [ 99, 111, 108, 103, 114, 111, 117, 112 ]) (cond (t_is_h b (t_cur b) [ 99, 111, 108, 103, 114, 111, 117, 112 ]) (record (t_pop b) { mode = 8 }) b, false)
+    (cond (same n [ 99, 111, 108 ]) (b, false) (cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_tmpl_end b, false) (t_cg_any b)))
+
+abbrev pub me_tb : build-Builder → List ℕ → build-Builder × Bool
+me_tb b n = cond (n_tsections n) (cond (t_in_scope b n 3) (record (t_pop (t_clear_to b 8)) { mode = 8 }) b, false)
+    (cond (same n [ 116, 97, 98, 108, 101 ]) (t_tb_close b) (cond (n_tbody_end_ignore n) (b, false) (t_table_end b n)))
+
+abbrev pub me_tr : build-Builder → List ℕ → build-Builder × Bool
+me_tr b n = cond (same n [ 116, 114 ]) ((t_row_close b).0, false) (cond (same n [ 116, 97, 98, 108, 101 ]) (t_row_close b)
+    (cond (n_tsections n) (cond (not (t_in_scope b n 3)) (b, false) (t_row_close b))
+    (cond (n_row_end_ignore n) (b, false) (t_table_end b n))))
+
+abbrev pub me_td : build-Builder → List ℕ → build-Builder × Bool
+me_td b n = cond (n_cells n) (cond (t_in_scope b n 3) (record (t_clear_afe (t_pop_until (t_gen_implied b []) n)) { mode = 12 }) b, false)
+    (cond (n_cell_end_ignore n) (b, false)
+    (cond (n_cell_end_close n) (cond (not (t_in_scope b n 3)) (b, false) (t_close_cell b, true)) (t_body_end b n)))
+
+abbrev pub me1 : build-Builder → List ℕ → ℕ → build-Builder × Bool
+me1 b n m =
+    cond (leb m 5) (t_early_end b n)
+    (cond (eqb m 6) (t_body_end b n)
+    (cond (eqb m 7) (record (t_pop b) { mode = (t_pop b).orig }, false)
+    (cond (eqb m 8) (t_table_end b n)
+    (cond (eqb m 9) (me_cap b n)
+    (cond (eqb m 10) (me_cg b n)
+    (cond (eqb m 11) (me_tb b n)
+    (cond (eqb m 12) (me_tr b n)
+    (cond (eqb m 13) (me_td b n)
+    (cond (eqb m 14 || eqb m 15) (cond (eqb m 15 && n_select_table n) (cond (not (t_in_scope b n 3)) (b, false)
+        (t_reset_mode (t_pop_until b [ 115, 101, 108, 101, 99, 116 ]), true)) (t_select_end b n, false))
+    (cond (eqb m 16) (cond (same n [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (t_tmpl_end b) b, false)
+    (t_late_end b n)))))))))))
+
+abbrev pub t_mode_end_go : build-Builder → List ℕ → build-Builder × Bool
+t_mode_end_go b n = me1 b n b.mode
+
+-- An end tag in the current mode: true to go again (shut, as `t_mode_start`).
+unfoldable pub t_mode_end : build-Builder → List ℕ → build-Builder × Bool
+t_mode_end b n = t_mode_end_go b n
+
+pub mode-end-is : (b : build-Builder) (n : List ℕ) → t_mode_end b n ≡ t_mode_end_go b n
+unfolding t_mode_end
+mode-end-is b n = refl
+
+abbrev pub eo1 : build-Builder → ℕ → build-Builder × Bool
+eo1 b m = cond (leb m 5) (t_implied b m, true)
+    (cond (eqb m 7) (record (t_pop b) { mode = (t_pop b).orig }, true)
+    (cond (eqb m 16) (t_tmpl_eof b)
+    (cond (eqb m 6 || (leb 8 m && leb m 15)) (t_body_eof b) (b, false))))
+
+-- The end of the input in the current mode: true to go again.
+abbrev pub t_mode_eof : build-Builder → build-Builder × Bool
+t_mode_eof b = eo1 b b.mode
+
+-- ---- Foreign content (13.2.6.5) and the dispatcher (13.2.6)
+
+abbrev pub ff_start : build-Builder → List ℕ → ℕ → Bool
+ff_start b n a = cond (t_math_ip b a && not (same n [ 109, 103, 108, 121, 112, 104 ]) && not (same n [ 109, 97, 108, 105, 103, 110, 109, 97, 114, 107 ])) false
+    (cond (eqb (ns_at b.dom.ns a) 2 && same (tag_at b.dom.nodes a) [ 97, 110, 110, 111, 116, 97, 116, 105, 111, 110, 45, 120, 109, 108 ] && same n [ 115, 118, 103 ]) false (not (t_html_ip b a)))
+
+abbrev pub ff1 : build-Builder → ℕ → List ℕ → ℕ → Bool
+ff1 b k n a = cond (eqb (ns_at b.dom.ns a) 0) false
+    (cond (eqb k 0) (ff_start b n a) (cond (eqb k 1) (not (t_math_ip b a) && not (t_html_ip b a)) true))
+
+-- Whether a token of kind k (0 a start tag named n, 1 text, 2 any other) goes to the rules for
+-- foreign content.
+abbrev pub t_foreign_for : build-Builder → ℕ → List ℕ → Bool
+t_foreign_for b k n = cond (eqb (length b.stack) 0) false (ff1 b k n (t_adjusted b))
+
+abbrev pub t_f_start : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+t_f_start b n a sc = cond (n_breakout n || (same n [ 102, 111, 110, 116 ] && font_attr a)) (t_mode_start (t_clear_to b 11) n a sc)
+    (t_insert_foreign b n a (ns_at b.dom.ns (t_adjusted b)) sc, false)
+
+abbrev pub fe1 : build-Builder → List ℕ → Option ℕ → build-Builder × Bool
+fe1 b n None = (b, false)
+fe1 b n (Some k) = cond (eqb (ns_at b.dom.ns (t_at b k)) 0) (t_mode_end b n) (t_cut b k, false)
+
+abbrev pub t_f_end : build-Builder → List ℕ → build-Builder × Bool
+t_f_end b n = cond (same n [ 98, 114 ] || same n [ 112 ]) (t_mode_end (t_clear_to b 11) n)
+    (cond (leb (length b.stack) 1) (b, false)
+    (cond (same (lower (tag_at b.dom.nodes (t_cur b))) n) (t_pop b, false) (fe1 b n (t_scan b 14 n 0))))
+
+abbrev pub ft1 : build-Builder → List ℕ → build-Builder
+ft1 b y = cond (shown y) (record b { fs_ok = false }) b
+
+abbrev pub t_f_text : build-Builder → List ℕ → build-Builder
+t_f_text b x = ft1 (t_text b (nul_repl x)) (nul_repl x)
+
+abbrev pub t_f_comment : build-Builder → List ℕ → build-Builder
+t_f_comment b x = cond (same (tag_at b.dom.nodes (t_cur b)) [ 115, 116, 121, 108, 101 ] || same (tag_at b.dom.nodes (t_cur b)) [ 115, 99, 114, 105, 112, 116 ]) (t_text b x)
+    (cond (starts [ 91, 67, 68, 65, 84, 65, 91 ] x) (t_text b (cdata_text x)) (t_comment b x))
+
+abbrev pub t_start_step : build-Builder → List ℕ → List Attr → Bool → build-Builder × Bool
+t_start_step b n a sc = cond (t_foreign_for b 0 n) (t_f_start b n a sc) (t_mode_start b n a sc)
+
+abbrev pub t_end_step : build-Builder → List ℕ → build-Builder × Bool
+t_end_step b n = cond (t_foreign_for b 2 []) (t_f_end b n) (t_mode_end b n)
+
+abbrev pub t_text_step : build-Builder → List ℕ → build-Builder × Option ℕ
+t_text_step b x = cond (t_foreign_for b 1 []) (t_f_text b x, None) (t_mode_text b x)
+
+-- ---- Tokens: each goes again while a rule says so, at most f times.
+
+-- How many times a token may go again: more than any chain of rules needs (a start tag in
+-- "initial" goes through five modes before "in body"). Shut, so that goals do not unfold the
+-- machine 64 times (`TFUEL-is`).
+unfoldable pub TFUEL : ℕ
+TFUEL = 64
+
+pub TFUEL-is : TFUEL ≡ 64
+unfolding TFUEL
+TFUEL-is = refl
+
+abbrev pub t_start_go : build-Builder → List ℕ → List Attr → Bool → ℕ → build-Builder
+t_start_go b n a sc zero = b
+t_start_go b n a sc (suc f) = cond (not (t_start_step b n a sc).1) (t_start_step b n a sc).0 (t_start_go (t_start_step b n a sc).0 n a sc f)
+
+abbrev pub t_end_go : build-Builder → List ℕ → ℕ → build-Builder
+t_end_go b n zero = b
+t_end_go b n (suc f) = cond (not (t_end_step b n).1) (t_end_step b n).0 (t_end_go (t_end_step b n).0 n f)
+
+abbrev pub off_of : Option ℕ → ℕ
+off_of None = 0
+off_of (Some k) = k
+
+abbrev pub t_text_go : build-Builder → List ℕ → ℕ → build-Builder
+t_text_go b s zero = b
+t_text_go b s (suc f) = cond (eqb (length s) 0) b
+    (cond (not (is_some_n (t_text_step b s).1)) (t_text_step b s).0
+    (cond (leb (length s) (off_of (t_text_step b s).1)) (t_text_step b s).0
+      (t_text_go (t_text_step b s).0 (drop (off_of (t_text_step b s).1) s) f)))
+
+-- Text: a line feed that starts it is dropped after `pre`, `listing` and `textarea` start tags.
+abbrev pub t_text_tok : build-Builder → List ℕ → build-Builder
+t_text_tok b x = t_text_go (record b { skip_lf = false })
+    (cond (b.skip_lf && ltb 0 (length x) && eqb (get_or x 0 0) 10) (drop 1 x) x) TFUEL
+
+abbrev pub t_comment_tok : build-Builder → List ℕ → build-Builder
+t_comment_tok b x = cond (t_foreign_for b 2 []) (t_f_comment b x) (t_mode_comment b x)
+
+abbrev pub t_eof_go : build-Builder → ℕ → build-Builder
+t_eof_go b zero = b
+t_eof_go b (suc f) = cond (not (t_mode_eof b).1) (t_mode_eof b).0 (t_eof_go (t_mode_eof b).0 f)
+
+-- A token (sc: a start tag's self-closing flag).
+abbrev pub t_token : build-Builder → Token → Bool → build-Builder
+t_token b (Text x) sc = t_text_tok b x
+t_token b (Start n a) sc = t_start_go (record b { skip_lf = false }) n a sc TFUEL
+t_token b (End n) sc = t_end_go (record b { skip_lf = false }) n TFUEL
+t_token b (Comment x) sc = t_comment_tok (record b { skip_lf = false }) x
+t_token b (Doctype x) sc = cond (not (t_foreign_for (record b { skip_lf = false }) 2 []))
+    (t_mode_doctype (record b { skip_lf = false }) x) (record b { skip_lf = false })
+
+abbrev pub flag0 : List Bool → Bool
+flag0 fl = cond (eqb (length fl) 0) false (get_or fl 0 false)
+
+abbrev pub t_toks : build-Builder → List Token → List Bool → build-Builder
+t_toks b [] fl = b
+t_toks b (t ∷ r) fl = t_toks (t_token b t (flag0 fl)) r (cond (ltb 0 (length fl)) (drop 1 fl) fl)
+
+abbrev pub t_run : build-Builder → List Token → List Bool → Dom
+t_run b toks sc = (t_eof_go (t_toks b toks sc) TFUEL).dom
+
+-- The tree of a page's tokens with their self-closing flags, within the budgets (`build_sc`);
+-- without flags (`build`); of a page's bytes (`parse`).
+abbrev pub build_sc : List Token → List Bool → ℕ → ℕ → Dom
+build_sc toks sc mn mb = t_run (t_new mn mb) toks sc
+
 abbrev pub build_s : List Token → ℕ → ℕ → Dom
-build_s toks mn mb = (b_toks (b_new mn mb) toks).dom
+build_s toks mn mb = build_sc toks [] mn mb
 
 abbrev pub parse_s : List ℕ → ℕ → ℕ → Dom
-parse_s page mn mb = build_s (tokenize page) mn mb
+parse_s page mn mb = build_sc (tokenize_sc page).0 (tokenize_sc page).1 mn mb
 
--- ---- (Wave 35) Fragments: `innerHTML = …`, `insertAdjacentHTML`, fragments moved in
+-- ---- (Wave 62) Fragments (13.4): the context element ct in namespace ck
 
--- Whether element n's end tag was in the page (true past the list).
-abbrev pub ended_at : List Bool → ℕ → Bool
-ended_at l n = get_or l n true
+abbrev pub fs2b : build-Builder × ℕ → build-Builder
+fs2b (b, c) = record b { ctx = c }
 
--- Copies of the nodes of a tree (data `fs`, parents `fu`, end tags `fe`) in the order given, each
--- put at the end of the children of the copy of its parent (`m` maps a node of the tree to its
--- copy, 2^64 - 1 for none yet). The flag turns false, and nothing more is copied, when a budget
--- runs out or a node's parent has no copy.
+abbrev pub fs3 : build-Builder → List ℕ → ℕ → build-Builder
+fs3 b ct ck = t_reset_mode (cond (eqb ck 0 && same ct [ 116, 101, 109, 112, 108, 97, 116, 101 ]) (record b { tmodes = b.tmodes ++ [ 16 ] }) b)
+
+abbrev pub t_frag_start : build-Builder → List ℕ → ℕ → build-Builder
+t_frag_start b ct ck = fs3 (fs2b (t_make (im_html (t_make b [ 104, 116, 109, 108 ] [] 0)) ct [] ck)) ct ck
+
+abbrev pub fr1 : build-Builder → List ℕ → List ℕ → ℕ → Dom
+fr1 b page ct ck = cond (eqb ck 0 && n_raw_ctx ct)
+    (cond (same ct [ 116, 105, 116, 108, 101 ] || same ct [ 116, 101, 120, 116, 97, 114, 101, 97 ]) (t_text_in b (t_root b) None (decode page)) (t_text_in b (t_root b) None page)).dom
+    (t_run b (tokenize_sc page).0 (tokenize_sc page).1)
+
+-- The tree of a fragment: the children of node 1 (the root `html` element).
+abbrev pub frag_s : List ℕ → List ℕ → ℕ → ℕ → ℕ → Dom
+frag_s page ct ck mn mb = fr1 (t_frag_start (t_new mn mb) ct ck) page ct ck
+
+-- ---- (Wave 35) Fragments put in a document: `innerHTML = …`, `insertAdjacentHTML`
+
+-- Copies of the nodes of a tree (data `fs`, parents `fu`, end tags `fe`, namespaces `fns`) in
+-- the order given, each put at the end of the children of the copy of its parent (`m` maps a
+-- node of the tree to its copy, 2^64 - 1 for none yet). The flag turns false, and nothing more
+-- is copied, when a budget runs out or a node's parent has no copy.
 abbrev pub gr_att : Dom × Bool → List ℕ → Dom × List ℕ × Bool
 gr_att (d, ok) m = (d, m, ok)
 
-abbrev pub gr_add : List Bool → ℕ → ℕ → Dom × Option ℕ → List ℕ → Dom × List ℕ × Bool
-gr_add fe k mp (d, None) m = (d, m, false)
-gr_add fe k mp (d, Some x) m = gr_att (attach_d (set_ended_s d x (ended_at fe k)) mp 18446744073709551615 x) (set m k x)
+abbrev pub gr_add : List Bool → List ℕ → ℕ → ℕ → Dom × Option ℕ → List ℕ → Dom × List ℕ × Bool
+gr_add fe fns k mp (d, None) m = (d, m, false)
+gr_add fe fns k mp (d, Some x) m = gr_att (attach_d (set_ns_s (set_ended_s d x (ended_at fe k)) x (ns_at fns k)) mp 18446744073709551615 x) (set m k x)
 
-abbrev pub gr_k : List Data → List Bool → ℕ → Option ℕ → Dom → List ℕ → Dom × List ℕ × Bool
-gr_k fs fe k None d m = (d, m, false)
-gr_k fs fe k (Some p) d m = cond (ltb k (length fs) && ltb p (length m) && ltb k (length m))
-    (gr_add fe k (get_or m p 0) (add_s d (data_at fs k)) m) (d, m, false)
+abbrev pub gr_k : List Data → List Bool → List ℕ → ℕ → Option ℕ → Dom → List ℕ → Dom × List ℕ × Bool
+gr_k fs fe fns k None d m = (d, m, false)
+gr_k fs fe fns k (Some p) d m = cond (ltb k (length fs) && ltb p (length m) && ltb k (length m))
+    (gr_add fe fns k (get_or m p 0) (add_s d (data_at fs k)) m) (d, m, false)
 
-abbrev pub gr_step : List Data → List (Option ℕ) → List Bool → ℕ → Dom × List ℕ × Bool → Dom × List ℕ × Bool
-gr_step fs fu fe k (d, m, ok) = cond ok (gr_k fs fe k (up_of fu k) d m) (d, m, false)
+abbrev pub gr_step : List Data → List (Option ℕ) → List Bool → List ℕ → ℕ → Dom × List ℕ × Bool → Dom × List ℕ × Bool
+gr_step fs fu fe fns k (d, m, ok) = cond ok (gr_k fs fe fns k (up_of fu k) d m) (d, m, false)
 
-abbrev pub gr_list : List Data → List (Option ℕ) → List Bool → List ℕ → Dom × List ℕ × Bool → Dom × List ℕ × Bool
-gr_list fs fu fe [] st = st
-gr_list fs fu fe (k ∷ r) st = gr_list fs fu fe r (gr_step fs fu fe k st)
+abbrev pub gr_list : List Data → List (Option ℕ) → List Bool → List ℕ → List ℕ → Dom × List ℕ × Bool → Dom × List ℕ × Bool
+gr_list fs fu fe fns [] st = st
+gr_list fs fu fe fns (k ∷ r) st = gr_list fs fu fe fns r (gr_step fs fu fe fns k st)
 
 abbrev pub gr_map0 : ℕ → ℕ → ℕ → List ℕ
 gr_map0 len from to = cond (ltb from len) (set (replicate len 18446744073709551615) from to) (replicate len 18446744073709551615)
@@ -307,19 +1462,25 @@ gr_fin (d, m, ok) = (d, ok)
 -- order (`to`'s new children are copies of `from`'s children). False if a budget ran out (then
 -- only the nodes before it were copied).
 abbrev pub graft_s : Dom → Dom → ℕ → ℕ → Dom × Bool
-graft_s d f from to = gr_fin (gr_list f.nodes f.shape.ups f.ended (below f.nodes f.shape from) (d, gr_map0 (length f.nodes) from to, true))
+graft_s d f from to = gr_fin (gr_list f.nodes f.shape.ups f.ended f.ns (below f.nodes f.shape from) (d, gr_map0 (length f.nodes) from to, true))
 
--- The budgets a fragment is parsed with: the nodes and bytes left, plus one each (the fragment's
--- own document node, which is not copied).
-abbrev pub frag_of : Dom → List ℕ → Dom
-frag_of d page = parse_s page (sadd (d.max_nodes - length d.nodes) 1) (sadd (d.max_bytes - d.used) 1)
+-- (Wave 62) The context a fragment is parsed in for node n: n's tag and namespace; `body` for
+-- a node that is no element and for an HTML `html` element.
+abbrev pub ctx_tag : Dom → ℕ → List ℕ
+ctx_tag d n = cond (eqb (length (tag_at d.nodes n)) 0 || (eqb (ns_at d.ns n) 0 && same (tag_at d.nodes n) [ 104, 116, 109, 108 ])) [ 98, 111, 100, 121 ] (tag_at d.nodes n)
 
--- `innerHTML = page` on node n: n's children taken out, then the tree the builder makes of the
--- fragment (with the budgets left) copied in as n's children. False, and no change, if n is not
--- a node that holds children; false if a budget ran out (then part of the fragment is in).
+-- The fragment's tree for context node n, with the budgets left plus what the fragment's
+-- document, root and context element cost (none of them is copied).
+abbrev pub frag_of : Dom → ℕ → List ℕ → Dom
+frag_of d n page = frag_s page (ctx_tag d n) (ns_at d.ns n) (sadd (d.max_nodes - length d.nodes) 3)
+    (sadd (sadd (d.max_bytes - d.used) 6) (sadd (length (ctx_tag d n)) 1))
+
+-- `innerHTML = page` on node n: n's children taken out, then the fragment's tree (context n)
+-- copied in as n's children. False, and no change, if n is not a node that holds children;
+-- false if a budget ran out (then part of the fragment is in).
 abbrev pub set_inner_s : Dom → ℕ → List ℕ → Dom × Bool
 set_inner_s d n page = cond (ltb n (length d.nodes) && container (data_at d.nodes n))
-    (graft_s (clear_d d n) (frag_of (clear_d d n) page) 0 n) (d, false)
+    (graft_s (clear_d d n) (frag_of (clear_d d n) n page) 1 n) (d, false)
 
 -- Each node of the list put under p before r (at the end for none), in order (`insert_s`); the
 -- flag turns false at the first that cannot go, and nothing more moves.
@@ -385,16 +1546,18 @@ adj_where d n ps =
 abbrev pub adj_move : Dom × Bool → ℕ → ℕ → Option ℕ → Dom
 adj_move (d, ok) fr p r = (move_all p r (kids_of d.shape.kids fr) (d, true)).0
 
+-- (Wave 62) The fragment is parsed with the parent it goes under as its context.
 abbrev pub adj_frag : Dom × Option ℕ → ℕ → Option ℕ → List ℕ → Dom
 adj_frag (d, None) p r page = d
-adj_frag (d, Some fr) p r page = adj_move (graft_s d (frag_of d page) 0 fr) fr p r
+adj_frag (d, Some fr) p r page = adj_move (graft_s d (frag_of d p page) 1 fr) fr p r
 
 abbrev pub adj_go : Result (ℕ × Option ℕ) (List ℕ) → Dom → List ℕ → Dom × Option (List ℕ)
 adj_go (Err e) d page = (d, Some e)
 adj_go (Ok (p, r)) d page = (adj_frag (add_s d DDoc) p r page, None)
 
--- `insertAdjacentHTML(pos, page)` on n: the fragment parsed (with the budgets left) into a new
--- fragment node, whose children then go where `pos` says. The error's name, if `pos` is not one
--- of the four or n has no parent where one is needed (nothing changes then).
+-- `insertAdjacentHTML(pos, page)` on n: the fragment parsed (with the budgets left, the parent
+-- it goes under as context) into a new fragment node, whose children then go where `pos` says.
+-- The error's name, if `pos` is not one of the four or n has no parent where one is needed
+-- (nothing changes then).
 abbrev pub adj_s : Dom → ℕ → List ℕ → List ℕ → Dom × Option (List ℕ)
 adj_s d n ps page = adj_go (adj_where d n ps) d page

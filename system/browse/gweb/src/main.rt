@@ -1352,7 +1352,7 @@ fn status_line(s: &Session, g: &G) -> (Vec<u8>, bool) {
     match link_under(g, g.ptr_x, g.ptr_y) {
         Some(h) => {
             push_all(&mut out, b"link: ");
-            push_all(&mut out, html::link_target(s.browser.target(), h.as_slice()).as_slice());
+            push_all(&mut out, html::link_target(s.link_base().as_slice(), h.as_slice()).as_slice());
             return (out, false);
         }
         None => {}
@@ -1403,6 +1403,24 @@ fn chrome_of(s: &Session, g: &G) -> Chrome {
     }
 }
 
+/// (Wave 62) Draws a 16 × 16 icon at the right end of the address field (pixels at least half
+/// opaque, without their alpha).
+fn draw_icon(frame: &mut Surface, p: &boxes::Picture) {
+    if frame.width < 120 || p.w != 16 || p.h != 16 {
+        return;
+    }
+    let x0 = frame.width - 24;
+    let mut k: usize = 0;
+    for &c in p.px.as_slice() {
+        let x = k % 16;
+        let y = k / 16;
+        if (c >> 24) >= 128 {
+            frame.fill_rect(x0 + x, 8 + y, 1, 1, c & 0xffffff);
+        }
+        k = k.saturating_add(1);
+    }
+}
+
 /// Draws the frame (the viewport painted, then `browse::compose` with the chrome, then the
 /// pointer) and writes the rows that differ from `shown` to `/fb`.
 fn show(fb: u32, s: &Session, g: &G, view: &mut Surface, frame: &mut Surface, shown: &mut Vec<Vec<u8>>) -> bool
@@ -1414,6 +1432,11 @@ fn show(fb: u32, s: &Session, g: &G, view: &mut Surface, frame: &mut Surface, sh
         return false;
     }
     browse::compose(frame, view, &c);
+    // (Wave 62) The page's icon (`<link rel=icon>`), 16 × 16, at the right end of the address field.
+    match s.icon() {
+        Some(p) => draw_icon(frame, &p),
+        None => {}
+    }
     frame.fill_rect(g.ptr_x, g.ptr_y, 6, 10, POINTER_EDGE);
     frame.fill_rect(g.ptr_x.saturating_add(1), g.ptr_y.saturating_add(1), 4, 8, POINTER_FILL);
     let mut y = 0;
@@ -1515,7 +1538,7 @@ fn page_click(s: &mut Session, store: &Store, n: &mut Net, g: &G, x: usize, y: u
     if y < BAR_H || y >= BAR_H + VIEW_H || x >= W {
         return (false, false);
     }
-    match s.gclick(p, x as u32, ((y - BAR_H) as u32).saturating_add(g.scroll)) {
+    match s.gclick(p, x as u32, (y - BAR_H) as u32, g.scroll) {
         Gclick::Link(k) => activate(s, store, n, k),
         Gclick::Script(nd) => {
             let _ = s.script_click(nd);
@@ -1659,7 +1682,7 @@ fn page_node(s: &Session, g: &G, x: usize, y: usize) -> Option<(Option<usize>, u
     match &g.page {
         Some(p) => {
             let cy = y - BAR_H;
-            let nd = nav::gpage::node_under(p, x as u32, (cy as u32).saturating_add(g.scroll));
+            let nd = nav::gpage::node_under(p, x as u32, cy as u32, g.scroll);
             Some((nd, x, cy))
         }
         None => None,
@@ -1859,6 +1882,19 @@ fn handle(s: &mut Session, store: &Store, n: &mut Net, g: &mut G, m: Message) ->
             let ms = n.epoch.elapsed().as_millis();
             if s.script_tick(if ms > 1000000000000 { 1000000000000 } else { ms as usize }) {
                 changed = true;
+            }
+            // (Wave 62) The page's `meta http-equiv=refresh`, when due, loads its address as
+            // following a link does.
+            match s.refresh_due(if ms > 1000000000000 { 1000000000000 } else { ms as u64 }) {
+                Some(u) => {
+                    let mut line = Vec::new();
+                    push_all(&mut line, b"gweb: refresh ");
+                    push_all(&mut line, u.as_slice());
+                    push_all(&mut line, b"\n");
+                    say(line.as_slice());
+                    changed = go(s, store, n, u) || changed;
+                }
+                None => {}
             }
             script_log(s);
             (changed, false)

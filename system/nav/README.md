@@ -1110,6 +1110,111 @@ page again (as before); forward after leaving the document reloads the address (
 geometry is the box of the frags (an inline element's box is that of its text; margins are not in
 it); no scroll restoration beyond the shells' own.
 
+### Encodings (wave 62, tree item 2: `specs/Render.antt`, `src/render.rt`, `src/session.rt`)
+
+A page is decoded to UTF-8 before anything reads it, by html's `decode_page` (byte order mark,
+the Content-Type's charset, the `meta` prescan, else UTF-8): `page_text ≡ specs.page_text`
+(`decode_page body ct`), `page_enc ≡ specs.page_enc` (html's `sniff`), `enc_name ≡
+specs.enc_name` (`UTF-8`, `windows-1252`, `UTF-16LE`, `UTF-16BE`). Fetched scripts and sheets:
+`sub_text ≡ specs.sub_text` (byte order mark; else the Content-Type's charset; else, for a sheet,
+its `@charset "LABEL";` rule, UTF-16 meaning UTF-8; else the page's encoding), `got_text ≡
+specs.got_text` (`sub_text` of a response), with `cs_scan ≡ specs.cs_scan` (invariant
+`render-cs_scan`), `cs_rule`, `cs_label`, `cs_fix`, `sub_enc`. Wiring: `note_title` keeps the
+decoded page as `page_html` (so the text browser's title and forms, the graphical browser's tree,
+the scripts' tree and the sheets' links all see UTF-8) and its encoding as `Session::page_enc`;
+`scripts_begin` sets `document.characterSet` from it (`dom::set_charset`); `take_got` and the
+sheet and import fetches store `got_text` of the response.
+
+Restated clauses (old wording, then new):
+
+- `specs.render_c`'s HTML branch: `print (html_page_c cols body url)` became
+  `print (html_page_c cols (page_text ct body) url)`.
+- `ShowsHtml` (the `html` clause of `fetch_step`) and `shown-html-c`, `done-html`
+  (`lemmas/Html.antt`): "the document shown is `html_page_c b.columns r.body url`", its links
+  `LinkFrom url (tokenize r.body)` and words `visible_c … (tokenize r.body)` now say
+  `page_text (content_type r.headers) r.body` for `r.body`.
+- `SheetTaken l i ev page ts ts'` became `SheetTaken l i enc css ev page ts ts'`: the entry
+  becomes `got_text enc css r` (was `r.body`); stated with `self.old.page_enc` and `css` true
+  for linked and imported sheets, false for scripts. `Got anchors now i page ts ts'` and
+  `TextGot` gained `enc` the same way (`set ts i (got_text enc false r)`, was `set ts i r.body`);
+  `take_got`'s `taken` clause likewise.
+
+**The UTF-8 identity** (`lemmas/Html.antt`, `render-c-utf8`): on bytes `body` that decode
+without an error (`utf8_ok body ≡ true`), where neither the Content-Type nor the prescan names an
+encoding (`after_bom (ct_enc ct) (prescan body) ≡ (0, 0)`) and that do not start with EF (a
+UTF-8 byte order mark), `render_c cols ct body url` is the definition before wave 62 with the
+base URL for `url` (`doc_base url body`, which is `url` when the page has no `base` element):
+such pages show exactly as before. It uses html's `page-identity`, which html now also
+offers to other crates as `Rattle.html.specs.Lemmas.Encoding` (a copy of `proofs/Encoding.antt`,
+additive). Tested: `pages_are_decoded` (`src/tests.rt`): windows-1252 by Content-Type and by
+`meta`, UTF-16 by byte order mark, UTF-8 unchanged, the text browser's page, and each fallback of
+`sub_text`.
+
+Not done: the encoding of a page shown again from history or the cache is not kept beside it (a
+page shown from `page_html` is already UTF-8); `document.characterSet` for a page without scripts
+is never read.
+
+### Base URL, refresh, icon, srcset, SVG, render's paint and hit test (wave 62, tree items 3–5)
+
+**Proved.** `doc_base ≡ specs.doc_base` (`src/render.rt`): `nav_base url (base_href (tokenize
+text))`, where `nav_base url None = url` and `nav_base url (Some h) = resolve url h` (nav's own
+resolver, `specs/Resolve.antt`; html's `base_href` is the first `base` element's `href`). The
+text browser converts links against it, and `ShowsHtml` says so. Restated clauses (old wording,
+then new):
+
+- `specs.render_c`'s HTML branch: `print (html_page_c cols (page_text ct body) url)` became
+  `print (html_page_c cols (page_text ct body) (doc_base url (page_text ct body)))`.
+- `ShowsHtml` (`specs/Session.antt`, the `html` clause of `fetch_step`) and `shown-html-c`,
+  `done-html` (`lemmas/Html.antt`): "the document shown is `html_page_c b.columns P U`, its links
+  `LinkFrom U (tokenize P)`" became "… `html_page_c b.columns P (doc_base U P)`, its links
+  `LinkFrom (doc_base U P) (tokenize P)`" (P the decoded page, U its address).
+- `render-c-utf8` (`lemmas/Html.antt`): its conclusion `render_c cols ct body url ≡ print
+  (html_page_c cols body url)` became `… (html_page_c cols body (doc_base url body))`: a UTF-8
+  page with no `base` element shows exactly as before wave 62.
+
+**Only tested** (`src/tests.rt`: `base_refresh_srcset_svg`, `w62_base_render`, `w62_refresh`,
+`w62_srcset`, `w62_svg`; `tests/gweb.py` step 5d on the nucleus):
+
+- The base also resolves the graphical browser's links (`Session::link_base`, used by `gclick`
+  and gweb's status line), images (`Gpage` lay-out, `extra_targets`),
+  external scripts (`scripts.rt`) and the refresh target. Sheets keep resolving against the page
+  address (`images.rt`'s proved sheet clauses are unchanged).
+- Meta refresh: `refresh_of(url, text, depth)` (`src/pages.rt`) is html's `refresh` of the
+  page; the target (empty: the page itself) resolved against the base; refused unless `http://`
+  or `https://` (ASCII case ignored); a wait over `MAX_REFRESH` (86400 s) refused, one under
+  `MIN_REFRESH` (1 s) raised to it. `note_title` keeps at most one (`Session::refresh`, replacing
+  any before it; none when the new page has none). `Session::refresh_due(ms)` arms it on its
+  first call (due = ms + wait), forgets it when the page shown is no longer the page that set it
+  (any navigation cancels it), and hands its address over once when due. gweb and the desktop
+  call it each tick and load the address as a link (gweb logs `gweb: refresh URL`).
+- The icon: `icon_url` is the first of html's `icons` resolved against the base, fetched with the
+  page's images (`image_targets(bytes, extra)`, deduplicated, at most `MAX_IMAGES`), kept as a
+  picture, and `icon()` scales it to 16 × 16 by nearest neighbour (`scale16`). gweb and the
+  desktop draw it after `browse::compose`, at the right end of the address field (x = width −
+  24, y = 8), pixels at least half opaque. `browse::compose`'s proved clauses are not changed:
+  the icon is drawn over the frame they describe.
+- srcset/sizes: `img_src` is html's `pick_source` (viewport `SRCSET_VW` = 1024, 1x) of the
+  `img`'s `srcset`, `sizes` and `src`; inside `<picture>`, of the first `source` (before the
+  `img`) with a `srcset`, no `media`, and no `type` or a PNG/JPEG/GIF type. `loading=lazy` is
+  ignored: every image is fetched.
+- SVG images: `decode_picture` draws a body that starts (after white space) with `<svg` or
+  `<?xml` with `svg::parse`/`svg::render` at `svg::size` (no fonts: text in an SVG image is not
+  drawn), at most `MAX_PIXELS`.
+- Inline SVG: before lay-out, `inline_svgs` replaces each outermost element in the SVG
+  namespace named `svg` (at most 64) by an `img` (`src` `about:inline-svg/N`, with the element's
+  `width`, `height`, `class`, `id`, `style`) whose picture is the element serialized by dom's
+  `outer_full`, the mixed-case SVG attribute names restored (`viewBox` and 13 more), and drawn
+  by `svg` with the page's fonts; render lays it out as a replaced element.
+- Item 5: gweb and the desktop paint with render's `paint_page_f` (the focused control's ring is
+  render's) and hit-test with render's `node_at_s` (`node_under`, `gclick`); nav's own ring is
+  kept only for a focused link (render's `paint_page_f` rings controls, not links).
+
+**Not established.** No proof of the refresh timing, the icon, srcset choice in the graphical
+browser, or inline SVG. The page's scripts see the `svg` element (the replacement is made on
+the lay-out copy only). `media` on `source` is not evaluated (such sources are skipped);
+`image/svg+xml` and WebP types are skipped. An SVG image's `<text>` is not drawn. A refresh on
+a page restored from history is not re-armed.
+
 ### Mutation checks
 
 Each mutation was applied, built with `tools/rbuild build` (`//nav`, or `//browse` for browse's
@@ -1172,6 +1277,8 @@ clauses still held and only the property clauses could catch it.
 | `relay`, `shown` (wave 47) | the import texts passed as the sheet texts | fails: `scripts-impl-Session-relay` |
 | `resize`, `relaid` (wave 47) | true returned whether or not `relay` converted | fails: `session-impl-Session-resize` |
 | `resize`, `browser` (wave 47) | `relay` called before the browser is resized | fails: `session-impl-Session-resize` |
+| (wave 62) `enc_name` names encoding 3 `UTF-16LE`; `sub_text` decodes a FE FF byte order mark as UTF-16LE | `render-enc_name` and `render-sub_text` fail (`--only render`) |
+| (wave 62) `doc_base` resolves the address against the base href (arguments swapped) | `render-doc_base` fails (`--only render`) |
 
 The two `FromRequest` spec changes show only that the clause is the one proved, not that a code
 bug would be caught.

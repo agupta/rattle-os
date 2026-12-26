@@ -1427,3 +1427,119 @@ fn history_within_a_document() {
     assert!(ask.is_none());
     assert!(same(s.browser.target(), b"http://h/r#top") && s.browser.depth() == 4);
 }
+
+/// (Wave 62) Pages are decoded to UTF-8 before anything reads them: windows-1252 named by the
+/// Content-Type or by a `meta`, UTF-16 by its byte order mark; UTF-8 comes out as it is.
+#[test]
+#[partial]
+fn pages_are_decoded() {
+    use crate::render::{enc_name, got_text, page_enc, page_text, render_c, sub_text};
+    assert!(same(page_text(b"text/html; charset=windows-1252", b"caf\xe9").as_slice(), b"caf\xc3\xa9"));
+    assert!(same(page_text(b"text/html", b"<meta charset=windows-1252>\x93q\x94").as_slice(), b"<meta charset=windows-1252>\xe2\x80\x9cq\xe2\x80\x9d"));
+    assert!(same(page_text(b"text/html", b"\xff\xfe<\x00p\x00>\x00").as_slice(), b"<p>"));
+    assert!(same(page_text(b"text/html", b"caf\xc3\xa9").as_slice(), b"caf\xc3\xa9"));
+    assert!(page_enc(b"text/html; charset=windows-1252", b"x") == 1);
+    assert!(page_enc(b"", b"\xfe\xff\x00x") == 3);
+    assert!(page_enc(b"text/html", b"x") == 0);
+    assert!(same(enc_name(1).as_slice(), b"windows-1252") && same(enc_name(2).as_slice(), b"UTF-16LE") && same(enc_name(0).as_slice(), b"UTF-8"));
+    // The text browser shows the decoded page.
+    let shown = render_c(80, b"text/html; charset=iso-8859-1", b"<p>caf\xe9</p>", b"http://h/p.html");
+    assert!(has(shown.as_slice(), b"caf\xc3\xa9"));
+    // Scripts and sheets: byte order mark, then the Content-Type's charset, then (a sheet) the
+    // `@charset` rule, then the page's encoding.
+    assert!(same(sub_text(b"\xef\xbb\xbfa\xc3\xa9", b"text/css; charset=windows-1252", 1, true).as_slice(), b"a\xc3\xa9"));
+    assert!(same(sub_text(b"a\xe9", b"text/javascript; charset=windows-1252", 0, false).as_slice(), b"a\xc3\xa9"));
+    assert!(same(sub_text(b"@charset \"windows-1252\"; p{content:'\xe9'}", b"text/css", 0, true).as_slice(), b"@charset \"windows-1252\"; p{content:'\xc3\xa9'}"));
+    assert!(same(sub_text(b"@charset \"windows-1252\"; '\xc3\xa9'", b"text/css", 0, false).as_slice(), b"@charset \"windows-1252\"; '\xc3\xa9'"));
+    assert!(same(sub_text(b"'\xe9'", b"", 1, false).as_slice(), b"'\xc3\xa9'"));
+    assert!(same(sub_text(b"'\xc3\xa9'", b"", 0, true).as_slice(), b"'\xc3\xa9'"));
+    let mut hs = Vec::new();
+    hs.push(header(b"Content-Type", b"text/css; charset=windows-1252"));
+    let r = HttpResponse { status: 200, headers: hs, body: bytes(b"\xe9") };
+    assert!(same(got_text(0, true, &r).as_slice(), b"\xc3\xa9"));
+}
+
+/// (Wave 62) The base URL, meta refresh, srcset and picture, SVG pictures, the icon's scaling.
+#[test]
+#[partial]
+fn base_refresh_srcset_svg() {
+    use crate::render::{doc_base, render_c};
+    use crate::pages::refresh_of;
+    use crate::gpage::{img_src, svg_picture, scale16, decode_picture};
+    // A base element's href, resolved against the address, is the base; the page's links and
+    // images are converted against it.
+    let page: &[u8] = b"<head><base href=\"/other/\"></head><a href=\"x.html\">x</a>";
+    assert!(same(doc_base(b"http://h/d/p.html", page).as_slice(), b"http://h/other/"));
+    assert!(same(doc_base(b"http://h/d/p.html", b"<p>no base").as_slice(), b"http://h/d/p.html"));
+}
+
+#[test]
+#[partial]
+fn w62_base_render() {
+    use crate::render::render_c;
+    let page: &[u8] = b"<head><base href=\"/other/\"></head><a href=\"x.html\">x</a>";
+    let shown = render_c(80, b"text/html", page, b"http://h/d/p.html");
+    assert!(has(shown.as_slice(), b"http://h/other/x.html"));
+}
+
+#[test]
+#[partial]
+fn w62_refresh() {
+    use crate::render::{doc_base, render_c};
+    use crate::pages::refresh_of;
+    use crate::gpage::{img_src, svg_picture, scale16, decode_picture};
+    // Refresh: the page itself after 0 s waits the minimum; an address is resolved against the
+    // base; too long a wait, or not http(s), is ignored.
+    match refresh_of(b"http://h/p", b"<meta http-equiv=refresh content=0>", 0) {
+        Some(r) => assert!(r.0 == 1000 && r.1 == 0 && same(r.2.as_slice(), b"http://h/p") && same(r.3.as_slice(), b"http://h/p")),
+        None => assert!(false),
+    }
+    match refresh_of(b"http://h/d/p", b"<base href=/b/><meta http-equiv=refresh content=\"3; url=next.html\">", 2) {
+        Some(r) => assert!(r.0 == 3000 && same(r.2.as_slice(), b"http://h/b/next.html") && r.4 == 2),
+        None => assert!(false),
+    }
+    assert!(refresh_of(b"http://h/p", b"<meta http-equiv=refresh content=\"999999\">", 0).is_none());
+    assert!(refresh_of(b"http://h/p", b"<meta http-equiv=refresh content=\"1; url=javascript:x()\">", 0).is_none());
+    assert!(refresh_of(b"http://h/p", b"<p>none", 0).is_none());
+}
+
+#[test]
+#[partial]
+fn w62_srcset() {
+    use crate::render::{doc_base, render_c};
+    use crate::pages::refresh_of;
+    use crate::gpage::{img_src, svg_picture, scale16, decode_picture};
+    // srcset: the candidate for 1024 px at 1x; picture: the first usable source (webp skipped).
+    let d = dom::parse(b"<img srcset=\"s.png 300w, l.png 1200w\" sizes=\"100vw\"><img src=a.png srcset=\"s.png 300w, l.png 1200w\"><picture><source srcset=w.webp type=image/webp><source srcset=p.png><img src=f.png></picture>", 1000, 100000);
+    let ims = render::img_nodes(&d);
+    assert!(ims.len() == 3);
+    assert!(same(img_src(&d, ims[0]).as_slice(), b"l.png"));
+    // the src is a 1x candidate (html's rule), nearer 1x than 1200w at 1024 px
+    assert!(same(img_src(&d, ims[1]).as_slice(), b"a.png"));
+    assert!(same(img_src(&d, ims[2]).as_slice(), b"p.png"));
+}
+
+#[test]
+#[partial]
+fn w62_svg() {
+    use crate::render::{doc_base, render_c};
+    use crate::pages::refresh_of;
+    use crate::gpage::{img_src, svg_picture, scale16, decode_picture};
+    // SVG: drawn at its intrinsic size; an SVG body is a picture.
+    let none: Vec<font::Face> = Vec::new();
+    let svg: &[u8] = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"><rect width=\"20\" height=\"10\" fill=\"#ff0000\"/></svg>";
+    match svg_picture(svg, none.as_slice()) {
+        Some(p) => assert!(p.w == 20 && p.h == 10 && p.px.get(0) == Some(&0xffff0000)),
+        None => assert!(false),
+    }
+    match decode_picture(svg) {
+        Some(p) => {
+            assert!(p.w == 20 && p.h == 10);
+            match scale16(&p) {
+                Some(q) => assert!(q.w == 16 && q.h == 16 && q.px.get(0) == Some(&0xffff0000)),
+                None => assert!(false),
+            }
+        }
+        None => assert!(false),
+    }
+}

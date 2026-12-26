@@ -66,6 +66,152 @@ pub fn is_text(ct: &[u8]) -> bool
     starts(m.as_slice(), b"text/") || m.len() == 0
 }
 
+/// (Wave 62) The page's base URL (`specs.doc_base`): its first `base` element's `href`
+/// (html's `base_href`) resolved against the address `url` by nav's resolver, else `url`.
+pub fn doc_base(url: &[u8], text: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.doc_base url.now text.now }
+{
+    match html::base_href(html::tokenize(text).as_slice()) {
+        Some(h) => crate::resolve::resolve(url, h.as_slice()),
+        None => copy(url),
+    }
+}
+
+/// (Wave 62) A page's bytes in UTF-8 (`specs.page_text`: html's `decode_page` with the
+/// Content-Type value `ct`).
+pub fn page_text(ct: &[u8], body: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.page_text ct.now body.now }
+{
+    html::decode_page(body, ct)
+}
+
+/// (Wave 62) The encoding html's sniffing picks for a page (`specs.page_enc`).
+pub fn page_enc(ct: &[u8], body: &[u8]) -> usize
+    ensures { result ≡ specs.page_enc ct.now body.now }
+{
+    html::sniff(body, ct).0
+}
+
+/// (Wave 62) The encoding's name as `document.characterSet` gives it (`specs.enc_name`).
+pub fn enc_name(e: usize) -> Vec<u8>
+    ensures { result ≡ specs.enc_name e }
+{
+    if e == 1 {
+        copy(b"windows-1252")
+    } else if e == 2 {
+        copy(b"UTF-16LE")
+    } else if e == 3 {
+        copy(b"UTF-16BE")
+    } else {
+        copy(b"UTF-8")
+    }
+}
+
+/// The label of a CSS `@charset` rule, read after its `@charset "` (`specs.cs_step`).
+fn cs_scan(rest: &[u8]) -> (Vec<u8>, usize)
+    ensures { result ≡ specs.cs_scan rest.now }
+{
+    let mut lab: Vec<u8> = Vec::new();
+    let mut st: usize = 0;
+    for &c in rest {
+        if st == 0 {
+            if c == 34 {
+                st = 1;
+            } else if lab.len() < 40 {
+                lab.push(c);
+            } else {
+                st = 3;
+            }
+        } else if st == 1 {
+            st = if c == 59 { 2 } else { 3 };
+        }
+    }
+    (lab, st)
+}
+
+/// The encoding a sheet's `@charset "LABEL";` rule names, UTF-16 meaning UTF-8 (`specs.cs_rule`).
+fn cs_rule(body: &[u8]) -> Option<usize>
+    ensures { result ≡ specs.cs_rule body.now }
+{
+    if body.len() < 10 || !starts(body, b"@charset \"") {
+        return None;
+    }
+    let (lab, st) = cs_scan(&body[10..]);
+    cs_fix(cs_label(lab.as_slice(), st))
+}
+
+/// The encoding named by a finished `@charset` label (`specs.cs_label`).
+fn cs_label(lab: &[u8], st: usize) -> Option<usize>
+    ensures { result ≡ specs.cs_label (lab.now, st) }
+{
+    if st == 2 { html::label_of(lab) } else { None }
+}
+
+/// UTF-16 named by `@charset` means UTF-8 (`specs.cs_fix`).
+fn cs_fix(o: Option<usize>) -> Option<usize>
+    ensures { result ≡ specs.cs_fix o }
+{
+    match o {
+        Some(e) => {
+            if e == 2 || e == 3 { Some(0) } else { Some(e) }
+        }
+        None => None,
+    }
+}
+
+fn byte_at(l: &[u8], i: usize) -> u8
+    ensures { result ≡ specs.byte0 l.now i }
+{
+    if i < l.len() { l[i] } else { 0 }
+}
+
+/// The encoding named by a subresource's Content-Type, else (a sheet) by its `@charset` rule
+/// (`specs.sub_enc`).
+fn sub_enc(body: &[u8], ct: &[u8], css: bool) -> Option<usize>
+    ensures { result ≡ specs.sub_enc body.now ct.now css }
+{
+    match html::ct_enc(ct) {
+        Some(e) => Some(e),
+        None => {
+            if css { cs_rule(body) } else { None }
+        }
+    }
+}
+
+/// (Wave 62) A subresource's bytes (a script, or with `css` a style sheet) in UTF-8
+/// (`specs.sub_text`): by its byte order mark, else its Content-Type's charset, else (a sheet) its
+/// `@charset` rule, else the page's encoding `enc`.
+pub fn sub_text(body: &[u8], ct: &[u8], enc: usize, css: bool) -> Vec<u8>
+    ensures { result ≡ specs.sub_text body.now ct.now enc css }
+{
+    let n = body.len();
+    let b0 = byte_at(body, 0);
+    let b1 = byte_at(body, 1);
+    let b2 = byte_at(body, 2);
+    if n >= 3 && b0 == 239 && b1 == 187 && b2 == 191 {
+        return html::decode_as(0, &body[3..]);
+    }
+    if n >= 2 && b0 == 254 && b1 == 255 {
+        return html::decode_as(3, &body[2..]);
+    }
+    if n >= 2 && b0 == 255 && b1 == 254 {
+        return html::decode_as(2, &body[2..]);
+    }
+    match sub_enc(body, ct, css) {
+        Some(e) => html::decode_as(e, body),
+        None => html::decode_as(enc, body),
+    }
+}
+
+/// (Wave 62) The text of a fetched script (`css` false) or sheet (`css` true) in UTF-8, given the
+/// page's encoding (`specs.got_text`).
+pub fn got_text(enc: usize, css: bool, r: &HttpResponse) -> Vec<u8>
+    ensures { result ≡ specs.got_text enc css r.now }
+{
+    let ct = content_type(r.headers.as_slice());
+    sub_text(r.body.as_slice(), ct.as_slice(), enc, css)
+}
+
 /// The text in a preformatted block.
 pub fn pre(body: &[u8]) -> Vec<u8>
     ensures { result ≡ specs.pre body.now }
@@ -174,7 +320,9 @@ pub fn render_c(columns: usize, ct: &[u8], body: &[u8], url: &[u8]) -> Vec<u8>
     }
     if is_html(ct, body) {
         let none: Vec<Vec<u8>> = Vec::new();
-        return doc::print(&html::page_c(body, url, none.as_slice(), columns));
+        let text = page_text(ct, body);
+        let base = doc_base(url, text.as_slice());
+        return doc::print(&html::page_c(text.as_slice(), base.as_slice(), none.as_slice(), columns));
     }
     if is_text(ct) {
         return pre(body);

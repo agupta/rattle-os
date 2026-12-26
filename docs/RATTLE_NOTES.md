@@ -2658,3 +2658,49 @@ From `image` on the display:
 - **Don't wrap `tools/rbuild` in `timeout`**: killing the client leaves the remote build in an
   unknown state. Run it in the background with its output redirected to a file, and poll the
   file.
+
+## From tree (wave 62: the HTML tree builder as a spec machine)
+
+- **A machine of ~350 spec functions is easiest written from a template.** `dom/gen/Build.antt.in`
+  writes byte strings as `«name»` and `gen/expand.py` turns them into `[ 110, 97, … ]`; the
+  template stays readable and the names cannot drift from the code's `b"name"`.
+- **Specs see only what is above them**: a continuation helper used before its definition is an
+  "unknown name" error, not a forward reference. Inline it with tuple projections (`(f b x).0`)
+  or order the helpers bottom-up.
+- **A literal fuel (64) in a recursive spec makes the tactic unfold the machine 64 times** and
+  every goal that mentions it (even a loop's `-init`) fails or times out. Name it `unfoldable pub
+  TFUEL : ℕ` with `TFUEL-is : TFUEL ≡ 64` (`unfolding TFUEL; refl`), use `TFUEL` in the specs and
+  invariants, and give the code a `fn fuel() -> usize ensures { result ≡ specs.TFUEL } { 64 }`
+  whose goal is answered by hand (`unfolding TFUEL`, `refl`; import `refl` from
+  `RattleGenerated.Prelude`).
+- **A big dispatcher called from a small function**: when `f_start` calls `mode_start` (a
+  22-mode dispatch), the caller's `returns` goal unfolds the whole dispatch and fails. Make the
+  dispatcher's spec `unfoldable` (`t_mode_start b … = t_mode_start_go b …`), give the code a
+  one-line wrapper with `ensures ≡ t_mode_start` calling the real one (`≡ t_mode_start_go`), and
+  answer the wrapper's goal with `unfolding t_mode_start` and `known.mode_start_go.ensures.value`.
+- **Compound `&&`/`||` conditions in a chain of early returns** defeat the tactic (`dt_quirks`):
+  give each condition a named predicate function (code and spec), and split the chain into
+  helper functions of two or three returns each.
+- **`k + 1` where k is an index found by a scan**: the overflow goal is not provable from the
+  scan's spec; `k.saturating_add(1)` with spec `sadd k 1` is. In the other direction, where the
+  spec says `k + 1` and k is below a length, plain `k + 1` proves.
+- **A function mutating fields and computing a value in between** (`inner_step`) is proved far
+  more easily split into helpers that each do one mutation and return `(self.new, value)`;
+  the spec then nests their functions in the same order.
+- **Test helpers are checked too** (even `#[partial]`): index with `.get()`, iterate with `for`,
+  use `saturating_add`, and guard constant-array indexes with `if i >= ARR.len() { return … }`.
+- **Helpers with no contract still need loop invariants for `while` loops** (and for a `for`
+  loop whose body leaves an index or overflow goal). Rewritten as `for k in 0..n` with `.get(k)`,
+  `saturating_add`/`saturating_sub` and a skip counter instead of advancing the index by hand,
+  the same helpers (`looks_svg`, `svg_case`, `attr_at` in nav's gpage.rt) need no invariant at
+  all. A small decimal number: index `b"0123456789".get(n % 10)` rather than casting to `u8`.
+- **A failing `#[test]` reports only `panicked`**, with no line: split a long test into several
+  `#[test]` functions (one per topic) to see which assertion fails before guessing.
+- **html's `pick_source` counts `src` as a 1x candidate after the srcset's** (html's rule): with
+  `srcset="s 300w, l 1200w"` and a `src`, at 1024 px the `src` (density 1.00) wins over `l`
+  (1.17).
+- **Inline `<svg>` without touching render**: replace the element in the lay-out copy of the
+  `Dom` by an `img` (`create_element`, `insert_before`, `remove`) whose `src` is a private key
+  (`about:inline-svg/N`) and put the drawn picture at that `img`'s place in the picture table;
+  dom's `outer_full` lowers attribute names, so restore SVG's mixed-case names (`viewBox`) before
+  `svg::parse`.
