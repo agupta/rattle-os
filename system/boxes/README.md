@@ -173,6 +173,30 @@ painter blends every pixel exactly: a channel `s` over `d` with coverage `a` (0.
   frag-driven painting.
 * **Inline-block** is still laid out as inline (see "missing").
 
+### Margin collapsing (item 2, CSS 2.1 8.3.1)
+
+* **Parent and first child**: a `display: block` element with no top border or padding whose
+  first content (past white-space-only text that makes nothing: a collapsing mode that does not
+  keep line feeds) is a block starts below the largest of its own top margin and the chain of top
+  margins of that block and, while each is `display: block` with no top border or padding, of its
+  first block in turn (`specs.fc_go`); the child then starts at the parent's content top
+  (`Cur.ab`). Only pixel margins collapse so: a percentage top margin ends the chain (not
+  collapsed). A list item contributes its margin but its children are not looked at.
+* **Parent and last child**: a block with no bottom padding or border and no specified height
+  (`specs.bthru`) ends at its last child's bottom border edge and passes the larger of its own
+  and that child's bottom margin on as the pending margin. (A `min-height` that enlarges it does
+  not stop the collapse: a simplification.)
+* **Collapsing through**: a block with no frags in it, no vertical padding or borders and used
+  height 0 (`specs.thru`) gets a 0-high frag at the cursor where it opened; the cursor stays and
+  the pending margin becomes the largest of the one before, its top margin (unless already
+  counted in its parent's top) and its bottom margin. (Its bottom margin does not also join its
+  parent's top margin when it is a first child.)
+* **Negative margins: missing.** boxes' `Len` has no sign (css's `Len.neg`); css's `to_boxes`
+  maps negative margins to 0.
+
+`placed` keeps its wording: each of these places a box at or below the previous bottom (`hi ≤
+b.y`), so no claim had to change (`f_top-facts`, `tb-facts`, `close-top` in `lemmas/Block.antt`).
+
 ## What is proved
 
 Every function equals its spec function (`ensures { result ≡ specs.… }`), and the crate is
@@ -309,6 +333,7 @@ Wave 51:
 | `ptop` puts a vertical-align: top piece 1 px low (code only) | `ptop ≡ specs.ptop` | goal of `inline-ptop` unproved |
 | a vertical-align: bottom piece starts at the line box's bottom (`sadd y hh`, code and spec) | `placed` (pieces inside their line box) | omega in `vert` (`lemmas/Line.antt`): piece bottom `≤ sadd y H` fails |
 | an inline element's start piece is a word (kind 2, code, spec and lemmas) | `covered` | `ci-open_inl`: `eqb p.kind 2 ≡ false` is `true ≡ false` |
+| an absorbed first child starts 1 px above the cursor (`c.y - 1`, code and spec) | `placed` (siblings stacked) | omega in `f_top-facts`: `c.y ≤ f_top c s` fails |
 
 
 ## How css's `Style` maps onto boxes' `Style` and `Ext`, and what css lacks

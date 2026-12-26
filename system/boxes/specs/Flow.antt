@@ -17,6 +17,7 @@ from std.Path use ap, subst, sym, ◌∙◌
 
 from Rattle.boxes.types use Len, Style, Ext, TS, Item, Open, OpenX, Close, Text, Image, Img, Frag, BoxPaint, Cur, Frame, St, Layout, MAXD, IBox
 from Rattle.boxes.specs.Metrics use sat, top_px, FM, ext0
+from Rattle.boxes.specs.Inline use is_ws, collapses, keeps_nl
 from Rattle.boxes.specs.Inline use
     text_run, image_run, bound, mark, ts_of, img_w, img_h, emit, add_piece, gap_of, brk_of, spacer, deco_inl, ibox_of
 from Rattle.boxes.specs.Width use
@@ -37,7 +38,7 @@ inc k = cond (ltb k top_px) (k + 1) k
 -- sibling margins collapse, CSS 2.1 8.3.1); its left margin edge is the containing block's left
 -- edge; widths and margins are `used_w`, `used_ml`, `used_mr`.
 abbrev pub f_top : Cur → Style → ℕ
-f_top c s = sadd c.y (max c.pm (mtv s c.cw))
+f_top c s = cond c.ab c.y (sadd c.y (max c.pm (max (mtv s c.cw) c.fc)))
 
 abbrev pub f_left : Cur → Style → ℕ
 f_left c s = sadd c.cx (used_ml s c.cw)
@@ -64,7 +65,7 @@ ch_of c s = elim (hspec s c.hset c.ch) [ None ↦ 0 | Some v ↦ sat v ]
 abbrev pub child_cur : Cur → TS → Frame → Cur
 child_cur c t f = record {
     cnt = 0; depth = c.depth + 1; cx = f.ccx; cw = f.ccw; cy = f.ccy; hset = hset_of c t.s; ch = ch_of c t.s;
-    y = f.ccy; pm = 0; style = t }
+    y = f.ccy; pm = 0; style = t; ab = c.fa; fc = 0; fa = false }
 
 abbrev pub blank_paint : BoxPaint
 blank_paint = record { x = 0; y = 0; w = 0; h = 0; bg = 0; bt = 0; br = 0; bb = 0; bl = 0; bc = 0 }
@@ -107,15 +108,55 @@ li_num c s = cond (eqb s.list_number 0) (inc c.cnt) s.list_number
 abbrev pub count : St → Style → St
 count st s = cond (eqb s.display 4) (record st { cur = record st.cur { cnt = li_num st.cur s } }) st
 
+-- PARENT AND FIRST CHILD (8.3.1): a display:block element with no top border or padding whose
+-- first content is a block (past white space that makes nothing) starts below the largest of its
+-- top margin and that block's chain of top margins (`fc_go`); the block then starts at its
+-- content top (`ab`). Only margins in pixels collapse so (a percentage top margin ends the chain).
+abbrev pub thin_top : Style → Bool
+thin_top s = eqb (s.border_top + s.padding_top) 0
+
+abbrev pub ws_only : List ℕ → Bool
+ws_only [] = true
+ws_only (b ∷ r) = is_ws b && ws_only r
+
+abbrev pub quiet : ℕ → Bool
+quiet m = collapses m && not (keeps_nl m)
+
+abbrev pub opt0 : Option ℕ → ℕ
+opt0 o = elim o [ None ↦ 0 | Some v ↦ v ]
+
+abbrev pub is_some : Option ℕ → Bool
+is_some o = elim o [ None ↦ false | Some v ↦ true ]
+
+abbrev pub fc_step : Style → Option ℕ → Option ℕ
+fc_step s inner =
+    cond (blockish s.display && not (eqb s.margin_top.kind 2))
+      (Some (max (px_of s.margin_top 0) (cond (eqb s.display 1 && thin_top s) (opt0 inner) 0))) None
+
+abbrev pub fc_go : ℕ → List Item → Option ℕ
+fc_go m [] = None
+fc_go m (Open s ∷ r) = fc_step s (fc_go s.white_space r)
+fc_go m (OpenX s e ∷ r) = cond e.line_break None (fc_step s (fc_go s.white_space r))
+fc_go m (Close ∷ r) = None
+fc_go m (Text t ∷ r) = cond (quiet m && ws_only t) (fc_go m r) None
+fc_go m (Image w h id ∷ r) = None
+fc_go m (Img s w h id ∷ r) = None
+
+abbrev pub fc_of : St → Style → List Item → Option ℕ
+fc_of st s rest = cond (eqb s.display 1 && thin_top s && ltb (st.cur.depth + 1) MAXD) (fc_go s.white_space rest) None
+
+abbrev pub fcset : St → Style → List Item → St
+fcset st s rest = record st { cur = record st.cur { fc = sat (opt0 (fc_of st s rest)); fa = is_some (fc_of st s rest) } }
+
 -- An element opens with its style and its font's metrics (`ts_of`). A forced line break
 -- (`line_break`, `<br>`) ends the line being filled, even an empty one, and opens as inline.
 -- Inline-blocks are laid out as inline elements.
-abbrev pub open_el : FM → ℕ → St → Style → Ext → St
-open_el fm i st s e =
+abbrev pub open_el : FM → ℕ → St → Style → Ext → List Item → St
+open_el fm i st s e rest =
     cond (eqb s.display 3) (record st { skip = 1 })
       (cond e.line_break (open_inline (record (emit st st.line) { sp = 0 }) (inl_ts fm st s e))
         (cond (blockish s.display && ltb st.cur.depth MAXD)
-            (mark fm i (record s { list_number = li_num st.cur s }) (open_block i (bound (count st s)) (ts_of fm s e)))
+            (mark fm i (record s { list_number = li_num st.cur s }) (open_block i (bound (fcset (count st s) s rest)) (ts_of fm s e)))
             (open_inl fm i st s e)))
 
 -- CLOSING A BLOCK (frame f; c is the context inside it). Its content height is the specified one,
@@ -123,35 +164,63 @@ open_el fm i st s e =
 -- min-height and max-height. Its bottom is the content top plus that height plus bottom padding
 -- and border. The frag goes out after everything in it; the paint goes in the slot taken at the
 -- open; the outer context's cursor moves to the bottom, and the block's bottom margin is pending.
-abbrev pub auto_h : Cur → ℕ
-auto_h c = sat (c.y + c.pm) - c.cy
+-- PARENT AND LAST CHILD (8.3.1): a block with no bottom padding or border and no specified height
+-- ends at its last child's bottom border edge; the child's bottom margin collapses with its own
+-- (`bthru`). Else its content ends below that margin.
+abbrev pub bthru : Frame → Cur → Bool
+bthru f c = eqb (f.style.s.padding_bottom + f.style.s.border_bottom) 0 && not c.hset
+
+abbrev pub auto_h : Frame → Cur → ℕ
+auto_h f c = cond (bthru f c) (c.y - c.cy) (sat (c.y + c.pm) - c.cy)
 
 abbrev pub used_h : Frame → Cur → ℕ
-used_h f c = cond c.hset c.ch (hclamp f.style.s f.saved.hset f.saved.ch (auto_h c))
+used_h f c = cond c.hset c.ch (hclamp f.style.s f.saved.hset f.saved.ch (auto_h f c))
 
 abbrev pub bottom_of : Frame → Cur → ℕ
 bottom_of f c = sadd c.cy (used_h f c + f.style.s.padding_bottom + f.style.s.border_bottom)
 
-abbrev pub block_frag : Frame → Cur → Frag
-block_frag f c = record {
-    kind = 0; depth = f.saved.depth; src = f.src; x = f.x; y = f.y; w = f.w; h = bottom_of f c - f.y;
+-- COLLAPSING THROUGH (8.3.1): a block with no frags in it, no vertical padding or borders and
+-- used height 0 (`thru`) has its top and bottom margins collapse together: its frag is 0 high at
+-- the cursor where it opened, which stays, and the pending margin becomes the largest of the one
+-- before, its top margin (unless already counted above, `ab`) and its bottom margin.
+abbrev pub thru : St → Frame → Bool
+thru st f = eqb (length st.out) f.start && eqb (vpad f.style.s) 0 && eqb (used_h f st.cur) 0
+
+abbrev pub top_of : Bool → Frame → ℕ
+top_of e f = cond e f.saved.y f.y
+
+abbrev pub bot_of : Bool → Frame → Cur → ℕ
+bot_of e f c = cond e f.saved.y (bottom_of f c)
+
+abbrev pub block_frag : Bool → Frame → Cur → Frag
+block_frag e f c = record {
+    kind = 0; depth = f.saved.depth; src = f.src; x = f.x; y = top_of e f; w = f.w; h = bot_of e f c - top_of e f;
     cx = c.cx; cy = c.cy; cw = c.cw; mx0 = f.mx0; mx1 = f.mx1; want = f.want; brk = false;
     key = 0; px = 0; base = 0; color = 0; img = 0; off = 0; len = 0; num = 0; deco = 0; ls = 0;
     ib = 0; bg = cond f.style.e.hidden 0 f.style.s.background; bc = cond f.style.e.hidden 0 f.style.s.border_color;
     bt = f.style.s.border_top; br = f.style.s.border_right; bb = f.style.s.border_bottom; bl = f.style.s.border_left }
 
-abbrev pub paint_of : Frame → Cur → BoxPaint
-paint_of f c = record {
-    x = f.x; y = f.y; w = f.w; h = bottom_of f c - f.y; bg = cond f.style.e.hidden 0 f.style.s.background;
+abbrev pub paint_of : Bool → Frame → Cur → BoxPaint
+paint_of e f c = record {
+    x = f.x; y = top_of e f; w = f.w; h = bot_of e f c - top_of e f; bg = cond f.style.e.hidden 0 f.style.s.background;
     bt = f.style.s.border_top; br = f.style.s.border_right; bb = f.style.s.border_bottom;
     bl = f.style.s.border_left; bc = cond f.style.e.hidden 0 f.style.s.border_color }
 
-abbrev pub end_block : St → Frame → St
-end_block st f = record st {
-    out = st.out ++ [ block_frag f st.cur ];
-    boxes = set st.boxes f.slot (paint_of f st.cur);
-    cur = record f.saved { y = bottom_of f st.cur; pm = sat (mbv f.style.s f.saved.cw) };
+abbrev pub end_pm : Bool → Frame → Cur → ℕ
+end_pm e f c =
+    cond e (cond f.saved.ab (max f.saved.pm (sat (mbv f.style.s f.saved.cw)))
+                            (max f.saved.pm (max (sat (mtv f.style.s f.saved.cw)) (sat (mbv f.style.s f.saved.cw)))))
+      (cond (bthru f c) (max (sat (mbv f.style.s f.saved.cw)) c.pm) (sat (mbv f.style.s f.saved.cw)))
+
+abbrev pub end_at : St → Frame → Bool → St
+end_at st f e = record st {
+    out = st.out ++ [ block_frag e f st.cur ];
+    boxes = set st.boxes f.slot (paint_of e f st.cur);
+    cur = record f.saved { y = bot_of e f st.cur; pm = end_pm e f st.cur; ab = false; fc = 0; fa = false };
     tx = f.tx }
+
+abbrev pub end_block : St → Frame → St
+end_block st f = end_at st f (thru st f)
 
 abbrev pub close_block : St → St
 close_block st = elim (get_elem? st.frames (length st.frames - 1)) [
@@ -177,18 +246,18 @@ close_el i st = elim (get_elem? st.kinds (length st.kinds - 1)) [
                     (close_inline i (record st { kinds = take (length st.kinds - 1) st.kinds })) ]
 
 -- ONE ITEM (the i-th). Inside a display:none element only the nesting is counted.
-abbrev pub step : FM → ℕ → St → Item → St
-step fm i st (Open s) = cond (ltb 0 st.skip) (record st { skip = inc st.skip }) (open_el fm i st s ext0)
-step fm i st (OpenX s e) = cond (ltb 0 st.skip) (record st { skip = inc st.skip }) (open_el fm i st s e)
-step fm i st Close = cond (ltb 0 st.skip) (record st { skip = st.skip - 1 }) (close_el i st)
-step fm i st (Text t) = cond (ltb 0 st.skip) st (text_run fm i st t)
-step fm i st (Image w h id) = cond (ltb 0 st.skip) st (image_run i st w h id)
-step fm i st (Img s w h id) = cond (ltb 0 st.skip) st (image_run i st (img_w st.cur.cw s w h) (img_h st.cur.cw s w h) id)
+abbrev pub step : FM → ℕ → St → Item → List Item → St
+step fm i st (Open s) rest = cond (ltb 0 st.skip) (record st { skip = inc st.skip }) (open_el fm i st s ext0 rest)
+step fm i st (OpenX s e) rest = cond (ltb 0 st.skip) (record st { skip = inc st.skip }) (open_el fm i st s e rest)
+step fm i st Close rest = cond (ltb 0 st.skip) (record st { skip = st.skip - 1 }) (close_el i st)
+step fm i st (Text t) rest = cond (ltb 0 st.skip) st (text_run fm i st t)
+step fm i st (Image w h id) rest = cond (ltb 0 st.skip) st (image_run i st w h id)
+step fm i st (Img s w h id) rest = cond (ltb 0 st.skip) st (image_run i st (img_w st.cur.cw s w h) (img_h st.cur.cw s w h) id)
 
 -- The items from the i-th on.
 abbrev pub run : FM → ℕ → St → List Item → St
 run fm i st [] = st
-run fm i st (x ∷ rest) = run fm (suc i) (step fm i st x) rest
+run fm i st (x ∷ rest) = run fm (suc i) (step fm i st x rest) rest
 
 -- Closing what is still open, k times (an end piece made here has source 0).
 abbrev pub close_n : ℕ → St → St
@@ -197,7 +266,7 @@ close_n (suc k) st = close_n k (close_el 0 st)
 
 -- The page's root context: the viewport's width vw, the cursor at the top.
 abbrev pub root_cur : ℕ → TS → Cur
-root_cur vw s = record { cnt = 0; depth = 0; cx = 0; cw = vw; cy = 0; hset = false; ch = 0; y = 0; pm = 0; style = s }
+root_cur vw s = record { cnt = 0; depth = 0; cx = 0; cw = vw; cy = 0; hset = false; ch = 0; y = 0; pm = 0; style = s; ab = false; fc = 0; fa = false }
 
 abbrev pub init : ℕ → TS → St
 init vw s = record {

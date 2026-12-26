@@ -1,15 +1,19 @@
 //! The layout machine (`specs/Flow.antt`): each function equals its spec function.
 
 use crate::font::Fonts;
-use crate::inline::{add_piece, bound, brk_of, deco_inl, emit_line, gap_of, ibox_of, image_run, img_h, img_w, mark, spacer, text_run, ts_of};
-use crate::width::{px_of, sat, sadd, used_ml, used_mr, used_w, wanted, hpad, mtv, mbv, hspec, hclamp};
+use crate::inline::{collapses, is_ws, keeps_nl, add_piece, bound, brk_of, deco_inl, emit_line, gap_of, ibox_of, image_run, img_h, img_w, mark, spacer, text_run, ts_of};
+use crate::width::{px_of, sat, sadd, used_ml, used_mr, used_w, wanted, hpad, vpad, mtv, mbv, hspec, hclamp};
 use crate::{BoxPaint, Cur, Ext, Frag, Frame, Item, Layout, St, Style, TS, MAXD};
 
 fn f_top(c: Cur, s: Style) -> u64
     ensures { result ≡ specs.f_top c s }
     ensures bound { result ≤ specs.top_px }
 {
-    let m = mtv(s, c.cw as u64);
+    if c.ab {
+        return c.y as u64;
+    }
+    let m0 = mtv(s, c.cw as u64);
+    let m = if m0 < c.fc as u64 { c.fc as u64 } else { m0 };
     let p = c.pm as u64;
     sadd(c.y as u64, if p < m { m } else { p })
 }
@@ -63,7 +67,7 @@ fn child_cur(c: Cur, t: TS, f: Frame) -> Cur
         None => (false, 0),
         Some(v) => (true, sat(v) as u32),
     };
-    Cur { cnt: 0, depth: c.depth + 1, cx: f.ccx, cw: f.ccw, cy: f.ccy, hset: hs, ch, y: f.ccy, pm: 0, style: t }
+    Cur { cnt: 0, depth: c.depth + 1, cx: f.ccx, cw: f.ccw, cy: f.ccy, hset: hs, ch, y: f.ccy, pm: 0, style: t, ab: c.fa, fa: false, fc: 0 }
 }
 
 fn blank_paint() -> BoxPaint
@@ -135,8 +139,75 @@ fn open_inl<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
     }
 }
 
-fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
-    ensures { st.new ≡ specs.open_el (F-Fonts.fm fonts.now) i st.old s e }
+fn ws_only(t: &[u8]) -> bool
+    ensures { result ≡ specs.ws_only t.now }
+{
+    for &b in t {
+        if !is_ws(b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn fc_step(s: &Style, inner: Option<u32>) -> Option<u32>
+    ensures { result ≡ specs.fc_step s.now inner }
+{
+    if (s.display == 1 || s.display == 4) && s.margin_top.kind != 2 {
+        let v = px_of(s.margin_top, 0);
+        let w: u64 = if s.display == 1 && s.border_top as u64 + s.padding_top as u64 == 0 {
+            match inner {
+                None => 0,
+                Some(x) => x as u64,
+            }
+        } else {
+            0
+        };
+        Some((if v < w { w } else { v }) as u32)
+    } else {
+        None
+    }
+}
+
+/// The first-child margin chain (`specs.fc_go`).
+fn fc_go(m: u8, items: &[Item]) -> Option<u32>
+    ensures { result ≡ specs.fc_go m items.now }
+{
+    if items.len() == 0 {
+        return None;
+    }
+    match &items[0] {
+        Item::Open(s) => fc_step(s, fc_go(s.white_space, &items[1..])),
+        Item::OpenX(s, e) => {
+            if e.line_break {
+                None
+            } else {
+                fc_step(s, fc_go(s.white_space, &items[1..]))
+            }
+        }
+        Item::Text(t) => {
+            if collapses(m) && !keeps_nl(m) && ws_only(t.as_slice()) {
+                fc_go(m, &items[1..])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fc_of(st: &St, s: &Style, rest: &[Item]) -> Option<u32>
+    ensures { result ≡ specs.fc_of st.now s.now rest.now }
+{
+    if s.display == 1 && s.border_top as u64 + s.padding_top as u64 == 0 && (st.cur.depth as u64 + 1) < MAXD as u64 {
+        fc_go(s.white_space, rest)
+    } else {
+        None
+    }
+}
+
+fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext, rest: &[Item])
+    ensures { st.new ≡ specs.open_el (F-Fonts.fm fonts.now) i st.old s e rest.now }
 {
     if s.display == 3 {
         st.skip = 1;
@@ -150,6 +221,15 @@ fn open_el<F: Fonts>(fonts: &F, st: &mut St, i: usize, s: Style, e: Ext)
         if s.display == 4 {
             st.cur.cnt = n;
         }
+        let k = fc_of(st, &s, rest);
+        st.cur.fc = match k {
+            None => 0,
+            Some(v) => v,
+        };
+        st.cur.fa = match k {
+            None => false,
+            Some(_) => true,
+        };
         bound(st);
         let t = ts_of(fonts, s, e);
         open_block(st, i, t);
@@ -179,10 +259,16 @@ fn used_h(f: Frame, c: Cur) -> u64
     if c.hset {
         c.ch as u64
     } else {
-        let top = sat(c.y as u64 + c.pm as u64);
+        let top = if bthru(f, c) { c.y as u64 } else { sat(c.y as u64 + c.pm as u64) };
         let a = if top > c.cy as u64 { top - c.cy as u64 } else { 0 };
         hclamp(f.style.s, f.saved.hset, f.saved.ch as u64, a)
     }
+}
+
+fn bthru(f: Frame, c: Cur) -> bool
+    ensures { result ≡ specs.bthru f c }
+{
+    f.style.s.padding_bottom as u64 + f.style.s.border_bottom as u64 == 0 && !c.hset
 }
 
 fn bottom_of(f: Frame, c: Cur) -> u64
@@ -192,17 +278,31 @@ fn bottom_of(f: Frame, c: Cur) -> u64
     sadd(c.cy as u64, used_h(f, c) + f.style.s.padding_bottom as u64 + f.style.s.border_bottom as u64)
 }
 
-fn block_frag(f: Frame, c: Cur) -> Frag
-    ensures { result ≡ specs.block_frag f c }
+fn top_of(e: bool, f: Frame) -> u32
+    ensures { result ≡ specs.top_of e f }
 {
-    let b = bottom_of(f, c);
-    let h = if b > f.y as u64 { b - f.y as u64 } else { 0 };
+    if e { f.saved.y } else { f.y }
+}
+
+fn bot_of(e: bool, f: Frame, c: Cur) -> u64
+    ensures { result ≡ specs.bot_of e f c }
+    ensures bound { result ≤ specs.top_px }
+{
+    if e { f.saved.y as u64 } else { bottom_of(f, c) }
+}
+
+fn block_frag(e: bool, f: Frame, c: Cur) -> Frag
+    ensures { result ≡ specs.block_frag e f c }
+{
+    let t = top_of(e, f) as u64;
+    let b = bot_of(e, f, c);
+    let h = if b > t { b - t } else { 0 };
     Frag {
         kind: 0,
         depth: f.saved.depth as u64,
         src: f.src,
         x: f.x,
-        y: f.y,
+        y: t as u32,
         w: f.w,
         h: h as u32,
         cx: c.cx,
@@ -232,14 +332,15 @@ fn block_frag(f: Frame, c: Cur) -> Frag
     }
 }
 
-fn paint_of(f: Frame, c: Cur) -> BoxPaint
-    ensures { result ≡ specs.paint_of f c }
+fn paint_of(e: bool, f: Frame, c: Cur) -> BoxPaint
+    ensures { result ≡ specs.paint_of e f c }
 {
-    let b = bottom_of(f, c);
-    let h = if b > f.y as u64 { b - f.y as u64 } else { 0 };
+    let t = top_of(e, f) as u64;
+    let b = bot_of(e, f, c);
+    let h = if b > t { b - t } else { 0 };
     BoxPaint {
         x: f.x,
-        y: f.y,
+        y: t as u32,
         w: f.w,
         h: h as u32,
         bg: if f.style.e.hidden { 0 } else { f.style.s.background },
@@ -251,20 +352,49 @@ fn paint_of(f: Frame, c: Cur) -> BoxPaint
     }
 }
 
+fn thru(st: &St, f: Frame) -> bool
+    ensures { result ≡ specs.thru st.now f }
+{
+    let s = f.style.s;
+    st.out.len() == f.start && vpad(s) == 0 && used_h(f, st.cur) == 0
+}
+
+fn end_pm(e: bool, f: Frame, c: Cur) -> u32
+    ensures { result ≡ specs.end_pm e f c }
+{
+    let mb = sat(mbv(f.style.s, f.saved.cw as u64)) as u32;
+    if e {
+        let p = f.saved.pm;
+        let q = if p < mb { mb } else { p };
+        if f.saved.ab {
+            q
+        } else {
+            let mt = sat(mtv(f.style.s, f.saved.cw as u64)) as u32;
+            let m = if mt < mb { mb } else { mt };
+            if p < m { m } else { p }
+        }
+    } else if bthru(f, c) {
+        if mb < c.pm { c.pm } else { mb }
+    } else {
+        mb
+    }
+}
+
 fn end_block(st: &mut St, f: Frame)
     ensures { st.new ≡ specs.end_block st.old f }
 {
+    let e = thru(st, f);
     let c = st.cur;
-    let b = block_frag(f, c);
-    let p = paint_of(f, c);
-    let y = bottom_of(f, c) as u32;
-    let pm = sat(mbv(f.style.s, f.saved.cw as u64)) as u32;
+    let b = block_frag(e, f, c);
+    let p = paint_of(e, f, c);
+    let y = bot_of(e, f, c) as u32;
+    let pm = end_pm(e, f, c);
     st.out.push(b);
     if f.slot < st.boxes.len() {
         st.boxes[f.slot] = p;
     }
     let o = f.saved;
-    st.cur = Cur { cnt: o.cnt, depth: o.depth, cx: o.cx, cw: o.cw, cy: o.cy, hset: o.hset, ch: o.ch, y, pm, style: o.style };
+    st.cur = Cur { cnt: o.cnt, depth: o.depth, cx: o.cx, cw: o.cw, cy: o.cy, hset: o.hset, ch: o.ch, y, pm, style: o.style, ab: false, fa: false, fc: 0 };
     st.tx = f.tx;
 }
 
@@ -314,8 +444,8 @@ fn close_el(st: &mut St, i: usize)
     }
 }
 
-fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item)
-    ensures { st.new ≡ specs.step (F-Fonts.fm fonts.now) i st.old it.now }
+fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item, rest: &[Item])
+    ensures { st.new ≡ specs.step (F-Fonts.fm fonts.now) i st.old it.now rest.now }
 {
     match it {
         Item::Open(s) => {
@@ -324,7 +454,7 @@ fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item)
                     st.skip += 1;
                 }
             } else {
-                open_el(fonts, st, i, *s, Ext::initial());
+                open_el(fonts, st, i, *s, Ext::initial(), rest);
             }
         }
         Item::OpenX(s, e) => {
@@ -333,7 +463,7 @@ fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item)
                     st.skip += 1;
                 }
             } else {
-                open_el(fonts, st, i, *s, *e);
+                open_el(fonts, st, i, *s, *e, rest);
             }
         }
         Item::Close => {
@@ -365,7 +495,7 @@ fn step<F: Fonts>(fonts: &F, st: &mut St, i: usize, it: &Item)
 fn root_cur(vw: u32, s: TS) -> Cur
     ensures { result ≡ specs.root_cur vw s }
 {
-    Cur { cnt: 0, depth: 0, cx: 0, cw: vw, cy: 0, hset: false, ch: 0, y: 0, pm: 0, style: s }
+    Cur { cnt: 0, depth: 0, cx: 0, cw: vw, cy: 0, hset: false, ch: 0, y: 0, pm: 0, style: s, ab: false, fa: false, fc: 0 }
 }
 
 fn init(vw: u32, s: TS) -> St
@@ -419,7 +549,7 @@ fn layout_go<F: Fonts>(fonts: &F, items: &[Item], vw: u32, root: &Style) -> Layo
     let mut st = init(vw, t);
     let mut i = 0;
     while i < items.len() {
-        step(fonts, &mut st, i, &items[i]);
+        step(fonts, &mut st, i, &items[i], &items[i + 1..]);
         i += 1;
     }
     let mut k = st.kinds.len();
