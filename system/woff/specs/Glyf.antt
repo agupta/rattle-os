@@ -1,0 +1,303 @@
+-- The transformed glyf table and its reconstruction (WOFF 2.0 section 5.1 - 5.3).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.specs.Inflate use run
+from Rattle.woff.types use Gh, Gs, Ps
+from Rattle.woff.specs.Num use u8at, u16at, u32at, be16, be32, slice, pad4, u255
+
+-- 5.1, the header of a transformed glyf table: reserved (0), optionFlags (bit 0: an overlap
+-- bitmap follows the streams; no other bit), numGlyphs, indexFormat, then the sizes of the seven
+-- streams that follow it one after the other: nContour, nPoints, flag, glyph, composite, bbox,
+-- instruction. The bbox stream starts with a bitmap of 4 * floor((numGlyphs + 31) / 32) bytes
+-- (bit 7 of byte 0 for glyph 0) of the glyphs with an explicit bounding box. `Gh` holds the
+-- glyph count, the index format, whether the overlap bitmap is there, and where each stream
+-- starts and ends (`bm` the bbox bitmap, `bb` the bounding boxes after it, `ovb` the overlap
+-- bitmap); every one of them inside the table.
+abbrev pub bmlen : ℕ → ℕ
+bmlen ng = 4 * ((ng + 31) / 32)
+
+abbrev pub gheader : List ℕ → Option Gh
+gheader t =
+    cond (leb 36 (length t) && eqb (u16at t 0) 0 && leb (u16at t 2) 1
+          && leb (36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24 + u32at t 28 + u32at t 32
+                  + cond (eqb (u16at t 2) 1) (bmlen (u16at t 4)) 0) (length t)
+          && leb (bmlen (u16at t 4)) (u32at t 28))
+        (Some (record {
+            ng = u16at t 4; fmt = u16at t 6; ov = eqb (u16at t 2) 1;
+            nce = 36 + u32at t 8;
+            np = 36 + u32at t 8; npe = 36 + u32at t 8 + u32at t 12;
+            fl = 36 + u32at t 8 + u32at t 12; fle = 36 + u32at t 8 + u32at t 12 + u32at t 16;
+            gs = 36 + u32at t 8 + u32at t 12 + u32at t 16;
+            gse = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20;
+            cp = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20;
+            cpe = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24;
+            bm = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24;
+            bb = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24 + bmlen (u16at t 4);
+            bbe = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24 + u32at t 28;
+            ins = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24 + u32at t 28;
+            inse = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24 + u32at t 28 + u32at t 32;
+            ovb = 36 + u32at t 8 + u32at t 12 + u32at t 16 + u32at t 20 + u32at t 24 + u32at t 28 + u32at t 32 }))
+        None
+
+-- Bit g of a bitmap at byte a (bit 7 of the first byte is bit 0).
+abbrev pub bit_of : List ℕ → ℕ → ℕ → Bool
+bit_of t a g = eqb (u8at t (a + g / 8) / 2 ^ (7 - g % 8) % 2) 1
+
+-- 5.2, the number of bytes a point's coordinates take in the glyph stream, by its flag (the low
+-- 7 bits of its flag byte), and their magnitudes, from the next four bytes (Table "Triplet
+-- encoding"): flags 0 - 9 give only dy, 10 - 19 only dx, then 20 - 83, 84 - 119, 120 - 123 and
+-- 124 - 127 both, in 1, 2, 3 and 4 bytes.
+abbrev pub nbytes : ℕ → ℕ
+nbytes f = cond (ltb f 84) 1 (cond (ltb f 120) 2 (cond (ltb f 124) 3 4))
+
+abbrev pub xmag : ℕ → ℕ → ℕ → ℕ → ℕ
+xmag f d0 d1 d2 =
+    cond (ltb f 10) 0
+        (cond (ltb f 20) ((f - 10) / 2 * 256 + d0)
+            (cond (ltb f 84) (1 + (f - 20) / 16 * 16 + d0 / 16)
+                (cond (ltb f 120) (1 + (f - 84) / 12 * 256 + d0)
+                    (cond (ltb f 124) (d0 * 16 + d1 / 16) (d0 * 256 + d1)))))
+
+abbrev pub ymag : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ
+ymag f d0 d1 d2 d3 =
+    cond (ltb f 10) (f / 2 * 256 + d0)
+        (cond (ltb f 20) 0
+            (cond (ltb f 84) (1 + (f - 20) / 4 % 4 * 16 + d0 % 16)
+                (cond (ltb f 120) (1 + (f - 84) % 12 / 4 * 256 + d1)
+                    (cond (ltb f 124) (d1 % 16 * 256 + d2) (d2 * 256 + d3)))))
+
+-- The signs ("WithSign"): a coordinate is negative when the flag's bit 0 (for flags 0 - 19 and
+-- for dx) or bit 1 (for dy of flags 20 - 127) is clear.
+abbrev pub xneg : ℕ → Bool
+xneg f = eqb (f % 2) 0
+
+abbrev pub yneg : ℕ → Bool
+yneg f = cond (ltb f 10) (eqb (f % 2) 0) (eqb (f / 2 % 2) 0)
+
+-- A delta as an int16 (two's complement), if it fits.
+abbrev pub fits16 : Bool → ℕ → Bool
+fits16 neg m = cond neg (leb m 32768) (leb m 32767)
+
+abbrev pub enc16 : Bool → ℕ → ℕ
+enc16 neg m = cond (neg && ltb 0 m) (65536 - m) m
+
+-- Coordinates are kept biased by 32768, so that the absolute coordinates of a glyph, which a
+-- glyf table holds as int16, are 0 .. 65535; a point outside is an error. A coordinate moved by
+-- a signed magnitude, if it stays inside.
+abbrev pub moved : ℕ → Bool → ℕ → Option ℕ
+moved v neg m = cond neg (cond (leb m v) (Some (v - m)) None) (cond (leb (v + m) 65535) (Some (v + m)) None)
+
+-- 5.2, one point of a simple glyph (k points done of `tot`): its flag byte fb from the flag
+-- stream (bit 7 set: off the curve; the low 7 bits are the flag of the triplet), its coordinates
+-- from the glyph stream (the bytes past the ones it takes play no part in xmag and ymag). Written
+-- out as a glyf point: the flag 1 (on the curve) or 0, plus 0x40 (OVERLAP_SIMPLE) on the first
+-- point when the glyph's overlap bit is set (`ov`); the deltas as int16 x and y coordinates (an
+-- error if they do not fit). The bounding box of the points is kept.
+abbrev pub pt_put : Ps → Bool → ℕ → ℕ → ℕ → Option ℕ → Option ℕ → ℕ → ℕ → Option (Bool × Ps)
+pt_put s ov fb fl' gs' mx my xm ym =
+    elim mx [
+      | None ↦ None
+      | Some x ↦
+        elim my [
+          | None ↦ None
+          | Some y ↦
+            cond (fits16 (xneg (fb % 128)) xm && fits16 (yneg (fb % 128)) ym)
+                (Some (false, record {
+                    fl = fl'; gs = gs'; k = s.k + 1; x = x; y = y;
+                    minx = min s.minx x; miny = min s.miny y; maxx = max s.maxx x; maxy = max s.maxy y;
+                    flags = s.flags ++ [ cond (ltb fb 128) 1 0 + cond (ov && eqb s.k 0) 64 0 ];
+                    xs = s.xs ++ be16 (enc16 (xneg (fb % 128)) xm);
+                    ys = s.ys ++ be16 (enc16 (yneg (fb % 128)) ym) }))
+                None
+        ]
+    ]
+
+abbrev pub pt_step : List ℕ → Gh → Bool → ℕ → Ps → Option (Bool × Ps)
+pt_step t h ov tot s =
+    cond (leb tot s.k) (Some (true, s))
+        (cond (ltb s.fl h.fle && leb (s.gs + nbytes (u8at t s.fl % 128)) h.gse)
+            (pt_put s ov (u8at t s.fl) (s.fl + 1) (s.gs + nbytes (u8at t s.fl % 128))
+                (moved s.x (xneg (u8at t s.fl % 128))
+                    (xmag (u8at t s.fl % 128) (u8at t s.gs) (u8at t (s.gs + 1)) (u8at t (s.gs + 2))))
+                (moved s.y (yneg (u8at t s.fl % 128))
+                    (ymag (u8at t s.fl % 128) (u8at t s.gs) (u8at t (s.gs + 1)) (u8at t (s.gs + 2)) (u8at t (s.gs + 3))))
+                (xmag (u8at t s.fl % 128) (u8at t s.gs) (u8at t (s.gs + 1)) (u8at t (s.gs + 2)))
+                (ymag (u8at t s.fl % 128) (u8at t s.gs) (u8at t (s.gs + 1)) (u8at t (s.gs + 2)) (u8at t (s.gs + 3))))
+            None)
+
+-- The points' state at the start: no point, the coordinates at 0 (biased), an empty box.
+abbrev pub ps0 : ℕ → ℕ → Ps
+ps0 fl gs = record { fl = fl; gs = gs; k = 0; x = 32768; y = 32768; minx = 65535; miny = 65535; maxx = 0; maxy = 0;
+                     flags = []; xs = []; ys = [] }
+
+-- 5.2, the contours of a simple glyph of n contours: each one's number of points (255UInt16, at
+-- least 1) from the nPoints stream; gives the stream position, endPtsOfContours as uint16 bytes,
+-- the number of points (at most 65535) and the contours read.
+abbrev pub ct_step : List ℕ → Gh → ℕ → ℕ × List ℕ × ℕ × ℕ → Option (Bool × (ℕ × List ℕ × ℕ × ℕ))
+ct_step t h n s =
+    cond (leb n s.3) (Some (true, s))
+        (elim (u255 t h.npe s.0) [
+          | None ↦ None
+          | Some v ↦
+            cond (ltb 0 v.0 && leb (s.2 + v.0) 65535)
+                (Some (false, (v.1, s.1 ++ be16 (s.2 + v.0 - 1), s.2 + v.0, s.3 + 1)))
+                None
+        ])
+
+-- An explicit bounding box: 8 bytes of the bbox stream.
+abbrev pub bb8 : List ℕ → Gh → ℕ → Option (List ℕ × ℕ)
+bb8 t h p = cond (leb (p + 8) h.bbe) (Some (slice t p 8, p + 8)) None
+
+-- The bounding box of the points, as four int16 (biased coordinates back to two's complement).
+abbrev pub bbc : Ps → List ℕ
+bbc q = be16 ((q.minx + 32768) % 65536) ++ be16 ((q.miny + 32768) % 65536) ++ be16 ((q.maxx + 32768) % 65536)
+    ++ be16 ((q.maxy + 32768) % 65536)
+
+-- A glyph record out: padded to 4 bytes; the glyf table may not grow past `lim` bytes. xmin is
+-- the glyph's xMin as a uint16 (for hmtx).
+abbrev pub glyph_out : ℕ → Gs → List ℕ → ℕ → Option (Bool × Gs)
+glyph_out lim s r xmin =
+    cond (leb (length s.out + length (pad4 r)) lim)
+        (Some (false, record { nc = s.nc; np = s.np; fl = s.fl; gs = s.gs; cp = s.cp; bb = s.bb; ins = s.ins;
+                               out = s.out ++ pad4 r; loca = s.loca; xm = s.xm ++ [ xmin ] }))
+        None
+
+-- 5.3, a simple glyph g of n contours: the contours, the points, the instruction length
+-- (255UInt16, glyph stream) and the instructions (instruction stream), the bounding box (explicit
+-- when the bitmap says so, else that of the points). The record: numberOfContours, the box,
+-- endPtsOfContours, instructionLength, the instructions, the flags, the x and the y coordinates.
+abbrev pub simple : ℕ → List ℕ → Gh → ℕ → Bool → ℕ → Gs → Option (Bool × Gs)
+simple lim t h g hasbb n s =
+    elim (run (ct_step t h n) (n + 1) (s.np, [], 0, 0)) [
+      | None ↦ None
+      | Some c ↦
+        elim (run (pt_step t h (h.ov && bit_of t h.ovb g) c.2) (c.2 + 1) (ps0 s.fl s.gs)) [
+          | None ↦ None
+          | Some q ↦
+            elim (u255 t h.gse q.gs) [
+              | None ↦ None
+              | Some il ↦
+                cond (leb (s.ins + il.0) h.inse)
+                    (elim (cond hasbb (bb8 t h s.bb) (Some (bbc q, s.bb))) [
+                      | None ↦ None
+                      | Some bx ↦
+                        glyph_out lim
+                            (record { nc = s.nc; np = c.0; fl = q.fl; gs = il.1; cp = s.cp; bb = bx.1; ins = s.ins + il.0;
+                                      out = s.out; loca = s.loca; xm = s.xm })
+                            (be16 n ++ bx.0 ++ c.1 ++ be16 il.0 ++ slice t s.ins il.0 ++ q.flags ++ q.xs ++ q.ys)
+                            (u16at bx.0 0)
+                    ])
+                    None
+            ]
+        ]
+    ]
+
+-- 5.3, the components of a composite glyph, from the composite stream: each one's flags, glyph
+-- index, arguments (words if ARG_1_AND_2_ARE_WORDS, 0x0001) and transform (WE_HAVE_A_SCALE
+-- 0x0008: 2 bytes; WE_HAVE_AN_X_AND_Y_SCALE 0x0040: 4; WE_HAVE_A_TWO_BY_TWO 0x0080: 8), copied
+-- as they are, while MORE_COMPONENTS (0x0020) is set; and whether any has WE_HAVE_INSTRUCTIONS
+-- (0x0100).
+abbrev pub csize : ℕ → ℕ
+csize f = 2 + cond (eqb (f % 2) 1) 4 2
+    + cond (eqb (f / 8 % 2) 1) 2 (cond (eqb (f / 64 % 2) 1) 4 (cond (eqb (f / 128 % 2) 1) 8 0))
+
+abbrev pub cm_step : List ℕ → Gh → ℕ × List ℕ × Bool × Bool → Option (Bool × (ℕ × List ℕ × Bool × Bool))
+cm_step t h s =
+    cond (not s.3) (Some (true, s))
+        (cond (leb (s.0 + 2) h.cpe && leb (s.0 + 2 + csize (u16at t s.0)) h.cpe)
+            (Some (false, (s.0 + 2 + csize (u16at t s.0), s.1 ++ slice t s.0 (2 + csize (u16at t s.0)),
+                           s.2 || eqb (u16at t s.0 / 256 % 2) 1, eqb (u16at t s.0 / 32 % 2) 1)))
+            None)
+
+-- 5.3, a composite glyph: its bounding box must be explicit; the components; if one has
+-- instructions, their length (glyph stream) and bytes (instruction stream). The record:
+-- numberOfContours -1, the box, the components, then instructionLength and the instructions.
+abbrev pub composite : ℕ → List ℕ → Gh → Bool → Gs → Option (Bool × Gs)
+composite lim t h hasbb s =
+    cond hasbb
+        (elim (bb8 t h s.bb) [
+          | None ↦ None
+          | Some bx ↦
+            elim (run (cm_step t h) (h.cpe - s.cp + 1) (s.cp, [], false, true)) [
+              | None ↦ None
+              | Some c ↦
+                cond c.2
+                    (elim (u255 t h.gse s.gs) [
+                      | None ↦ None
+                      | Some il ↦
+                        cond (leb (s.ins + il.0) h.inse)
+                            (glyph_out lim
+                                (record { nc = s.nc; np = s.np; fl = s.fl; gs = il.1; cp = c.0; bb = bx.1; ins = s.ins + il.0;
+                                          out = s.out; loca = s.loca; xm = s.xm })
+                                (be16 65535 ++ bx.0 ++ c.1 ++ be16 il.0 ++ slice t s.ins il.0) (u16at bx.0 0))
+                            None
+                    ])
+                    (glyph_out lim
+                        (record { nc = s.nc; np = s.np; fl = s.fl; gs = s.gs; cp = c.0; bb = bx.1; ins = s.ins;
+                                  out = s.out; loca = s.loca; xm = s.xm })
+                        (be16 65535 ++ bx.0 ++ c.1) (u16at bx.0 0))
+            ]
+        ])
+        None
+
+-- 5.3, glyph g with numberOfContours n (int16 from the nContour stream): 0 an empty glyph (no
+-- explicit box allowed), 1 .. 32767 a simple glyph, -1 a composite one, anything else an error.
+abbrev pub glyph : ℕ → List ℕ → Gh → ℕ → Bool → ℕ → Gs → Option (Bool × Gs)
+glyph lim t h g hasbb n s =
+    cond (eqb n 0)
+        (cond hasbb None
+            (Some (false, record { nc = s.nc; np = s.np; fl = s.fl; gs = s.gs; cp = s.cp; bb = s.bb; ins = s.ins;
+                                   out = s.out; loca = s.loca; xm = s.xm ++ [ 0 ] })))
+        (cond (ltb n 32768) (simple lim t h g hasbb n s)
+            (cond (eqb n 65535) (composite lim t h hasbb s) None))
+
+-- One glyph: its offset in the glyf table goes into loca.
+abbrev pub glyph_step : ℕ → List ℕ → Gh → Gs → Option (Bool × Gs)
+glyph_step lim t h s =
+    cond (leb h.ng (length s.loca)) (Some (true, s))
+        (cond (leb (s.nc + 2) h.nce)
+            (glyph lim t h (length s.loca) (bit_of t h.bm (length s.loca)) (u16at t s.nc)
+                (record { nc = s.nc + 2; np = s.np; fl = s.fl; gs = s.gs; cp = s.cp; bb = s.bb; ins = s.ins;
+                          out = s.out; loca = s.loca ++ [ length s.out ]; xm = s.xm }))
+            None)
+
+abbrev pub gs0 : Gh → Gs
+gs0 h = record { nc = 36; np = h.np; fl = h.fl; gs = h.gs; cp = h.cp; bb = h.bb; ins = h.ins; out = []; loca = []; xm = [] }
+
+-- 5.3, loca: the glyphs' offsets and the table's length, as uint16 halves (indexFormat 0) or
+-- uint32 (1).
+abbrev pub loca16 : List ℕ → List ℕ
+loca16 [] = []
+loca16 (o ∷ r) = be16 (o / 2) ++ loca16 r
+
+abbrev pub loca32 : List ℕ → List ℕ
+loca32 [] = []
+loca32 (o ∷ r) = be32 o ++ loca32 r
+
+-- 5.3, the glyf and loca tables of a transformed glyf table, the glyphs' xMin (uint16) and the
+-- index format. With indexFormat 0 the glyf table must be under 2^17 bytes.
+abbrev pub glyf_rec : ℕ → List ℕ → Option (List ℕ × List ℕ × List ℕ × ℕ)
+glyf_rec lim t =
+    elim (gheader t) [
+      | None ↦ None
+      | Some h ↦
+        elim (run (glyph_step lim t h) (h.ng + 1) (gs0 h)) [
+          | None ↦ None
+          | Some s ↦
+            cond (eqb h.fmt 0)
+                (cond (ltb (length s.out) 131072) (Some (s.out, loca16 (s.loca ++ [ length s.out ]), s.xm, 0)) None)
+                (cond (eqb h.fmt 1) (Some (s.out, loca32 (s.loca ++ [ length s.out ]), s.xm, 1)) None)
+        ]
+    ]

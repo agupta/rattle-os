@@ -1,0 +1,736 @@
+//! The transformed glyf table and its reconstruction (WOFF 2.0 5.1 - 5.3). Each function is the
+//! definition of the same name in `specs/Glyf.antt`, proved equal to it.
+
+use crate::num::{pad4, push16, push32, push_slice, u255};
+use crate::{Gh, Gs, Ps};
+use font::{u16at, u32at, u8at};
+
+/// The size of the bbox bitmap (`specs.bmlen`).
+fn bmlen(ng: u64) -> u64
+    requires { ng < 65536 }
+    ensures { result ≡ specs.bmlen ng }
+{
+    4 * ((ng + 31) / 32)
+}
+
+/// The header of a transformed glyf table (`specs.gheader`).
+pub(crate) fn gheader(t: &[u8]) -> Option<Gh>
+    requires { length t.now < 4294967296 }
+    ensures value { result ≡ specs.gheader t.now }
+    ensures inside { (h : _) → result ≡ Some h → (h.inse ≤ length t.now) × (h.bbe ≤ h.ins) × (h.ins ≤ h.inse) × (h.cpe ≤ h.bbe) × (h.ng < 65536) }
+{
+    let n = t.len() as u64;
+    if n < 36 || u16at(t, 0) != 0 || u16at(t, 2) > 1 {
+        return None;
+    }
+    let ov = u16at(t, 2) == 1;
+    let ng = u16at(t, 4);
+    let s1 = 36 + u32at(t, 8);
+    let s2 = s1 + u32at(t, 12);
+    let s3 = s2 + u32at(t, 16);
+    let s4 = s3 + u32at(t, 20);
+    let s5 = s4 + u32at(t, 24);
+    let s6 = s5 + u32at(t, 28);
+    let s7 = s6 + u32at(t, 32);
+    let extra = if ov { bmlen(ng) } else { 0 };
+    if s7 + extra > n || bmlen(ng) > u32at(t, 28) {
+        return None;
+    }
+    Some(Gh {
+        ng: ng as u32,
+        fmt: u16at(t, 6) as u32,
+        ov,
+        nce: s1 as u32,
+        np: s1 as u32,
+        npe: s2 as u32,
+        fl: s2 as u32,
+        fle: s3 as u32,
+        gs: s3 as u32,
+        gse: s4 as u32,
+        cp: s4 as u32,
+        cpe: s5 as u32,
+        bm: s5 as u32,
+        bb: (s5 + bmlen(ng)) as u32,
+        bbe: s6 as u32,
+        ins: s6 as u32,
+        inse: s7 as u32,
+        ovb: s7 as u32,
+    })
+}
+
+/// Bit g of the bitmap at a (`specs.bit_of`).
+fn bit_of(t: &[u8], a: u64, g: u64) -> bool
+    requires { a < 4294967296 }
+    requires { g < 65536 }
+    ensures { result ≡ specs.bit_of t.now a g }
+{
+    let r = g % 8;
+    let d: u64 = if r == 0 {
+        128
+    } else if r == 1 {
+        64
+    } else if r == 2 {
+        32
+    } else if r == 3 {
+        16
+    } else if r == 4 {
+        8
+    } else if r == 5 {
+        4
+    } else if r == 6 {
+        2
+    } else {
+        1
+    };
+    u8at(t, a + g / 8) / d % 2 == 1
+}
+
+/// The bytes a point takes (`specs.nbytes`).
+fn nbytes(f: u64) -> u64
+    ensures value { result ≡ specs.nbytes f }
+    ensures small { result ≤ 4 }
+{
+    if f < 84 { 1 } else if f < 120 { 2 } else if f < 124 { 3 } else { 4 }
+}
+
+/// The magnitude of dx (`specs.xmag`).
+fn xmag(f: u64, d0: u64, d1: u64, d2: u64) -> u64
+    requires { f < 128 }
+    requires { d0 < 256 }
+    requires { d1 < 256 }
+    ensures value { result ≡ specs.xmag f d0 d1 d2 }
+    ensures small { result < 65536 }
+{
+    if f < 10 {
+        return 0;
+    }
+    if f < 20 {
+        return (f - 10) / 2 * 256 + d0;
+    }
+    if f < 84 {
+        return 1 + (f - 20) / 16 * 16 + d0 / 16;
+    }
+    if f < 120 {
+        return 1 + (f - 84) / 12 * 256 + d0;
+    }
+    if f < 124 {
+        return d0 * 16 + d1 / 16;
+    }
+    d0 * 256 + d1
+}
+
+/// The magnitude of dy (`specs.ymag`).
+fn ymag(f: u64, d0: u64, d1: u64, d2: u64, d3: u64) -> u64
+    requires { f < 128 }
+    requires { d0 < 256 }
+    requires { d1 < 256 }
+    requires { d2 < 256 }
+    requires { d3 < 256 }
+    ensures value { result ≡ specs.ymag f d0 d1 d2 d3 }
+    ensures small { result < 65536 }
+{
+    if f < 10 {
+        return f / 2 * 256 + d0;
+    }
+    if f < 20 {
+        return 0;
+    }
+    if f < 84 {
+        return 1 + (f - 20) / 4 % 4 * 16 + d0 % 16;
+    }
+    if f < 120 {
+        return 1 + (f - 84) % 12 / 4 * 256 + d1;
+    }
+    if f < 124 {
+        return d1 % 16 * 256 + d2;
+    }
+    d2 * 256 + d3
+}
+
+/// Whether dx is negative (`specs.xneg`).
+fn xneg(f: u64) -> bool
+    ensures { result ≡ specs.xneg f }
+{
+    f % 2 == 0
+}
+
+/// Whether dy is negative (`specs.yneg`).
+fn yneg(f: u64) -> bool
+    ensures { result ≡ specs.yneg f }
+{
+    if f < 10 { f % 2 == 0 } else { f / 2 % 2 == 0 }
+}
+
+/// Whether a delta fits an int16 (`specs.fits16`).
+fn fits16(neg: bool, m: u64) -> bool
+    ensures { result ≡ specs.fits16 neg m }
+{
+    if neg { m <= 32768 } else { m <= 32767 }
+}
+
+/// A delta as an int16 (`specs.enc16`).
+fn enc16(neg: bool, m: u64) -> u64
+    requires { m < 65536 }
+    ensures value { result ≡ specs.enc16 neg m }
+    ensures small { result ≤ 65536 }
+{
+    if neg && 0 < m { 65536 - m } else { m }
+}
+
+/// A coordinate moved (`specs.moved`).
+fn moved(v: u64, neg: bool, m: u64) -> Option<u64>
+    requires { v < 65536 }
+    requires { m < 65536 }
+    ensures value { result ≡ specs.moved v neg m }
+    ensures small { (x : _) → result ≡ Some x → x ≤ 65535 }
+{
+    if neg {
+        if m <= v {
+            return Some(v - m);
+        }
+        return None;
+    }
+    if v + m <= 65535 {
+        return Some(v + m);
+    }
+    None
+}
+
+fn min2(a: u32, c: u32) -> u32
+    ensures { result ≡ min a c }
+{
+    if a < c { a } else { c }
+}
+
+fn max2(a: u32, c: u32) -> u32
+    ensures { result ≡ max a c }
+{
+    if a < c { c } else { a }
+}
+
+/// A point written out (`specs.pt_put`).
+fn pt_put(s: Ps, ov: bool, fb: u64, fl2: u64, gs2: u64, mx: Option<u64>, my: Option<u64>, xm: u64, ym: u64) -> Option<(bool, Ps)>
+    requires { fl2 < 4294967296 }
+    requires { gs2 < 4294967296 }
+    requires { xm < 65536 }
+    requires { ym < 65536 }
+    requires { s.k < 65536 }
+    requires { (x : _) → mx ≡ Some x → x ≤ 65535 }
+    requires { (y : _) → my ≡ Some y → y ≤ 65535 }
+    ensures value { result ≡ specs.pt_put s ov fb fl2 gs2 mx my xm ym }
+    ensures count { (r : _) → result ≡ Some r → r.1.k ≡ s.k + 1 }
+{
+    let x = match mx {
+        None => return None,
+        Some(v) => v,
+    };
+    let y = match my {
+        None => return None,
+        Some(v) => v,
+    };
+    let f = fb % 128;
+    if !(fits16(xneg(f), xm) && fits16(yneg(f), ym)) {
+        return None;
+    }
+    let Ps { fl: _, gs: _, k, x: _, y: _, minx, miny, maxx, maxy, mut flags, mut xs, mut ys } = s;
+    let on: u8 = if fb < 128 { 1 } else { 0 };
+    let o: u8 = if ov && k == 0 { 64 } else { 0 };
+    flags.push(on + o);
+    push16(&mut xs, enc16(xneg(f), xm));
+    push16(&mut ys, enc16(yneg(f), ym));
+    let x32 = x as u32;
+    let y32 = y as u32;
+    Some((false, Ps {
+        fl: fl2 as u32,
+        gs: gs2 as u32,
+        k: k + 1,
+        x: x32,
+        y: y32,
+        minx: min2(minx, x32),
+        miny: min2(miny, y32),
+        maxx: max2(maxx, x32),
+        maxy: max2(maxy, y32),
+        flags,
+        xs,
+        ys,
+    }))
+}
+
+/// One point of a simple glyph (`specs.pt_step`).
+fn pt_step(t: &[u8], h: &Gh, ov: bool, tot: u64, s: Ps) -> Option<(bool, Ps)>
+    requires { tot ≤ 65535 }
+    requires { s.k ≤ tot }
+    requires { s.x ≤ 65535 }
+    requires { s.y ≤ 65535 }
+    ensures value { result ≡ specs.pt_step t.now h.now ov tot s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.k ≤ tot) × (r.1.x ≤ 65535) × (r.1.y ≤ 65535) }
+{
+    if tot <= s.k as u64 {
+        return Some((true, s));
+    }
+    let fl = s.fl as u64;
+    let gs = s.gs as u64;
+    let fb = u8at(t, fl);
+    let f = fb % 128;
+    let nb = nbytes(f);
+    if !(fl < h.fle as u64 && gs + nb <= h.gse as u64) {
+        return None;
+    }
+    let d0 = u8at(t, gs);
+    let d1 = u8at(t, gs + 1);
+    let d2 = u8at(t, gs + 2);
+    let d3 = u8at(t, gs + 3);
+    let xm = xmag(f, d0, d1, d2);
+    let ym = ymag(f, d0, d1, d2, d3);
+    let mx = moved(s.x as u64, xneg(f), xm);
+    let my = moved(s.y as u64, yneg(f), ym);
+    pt_put(s, ov, fb, fl + 1, gs + nb, mx, my, xm, ym)
+}
+
+/// The points' state at the start (`specs.ps0`).
+fn ps0(fl: u32, gs: u32) -> Ps
+    ensures { result ≡ specs.ps0 fl gs }
+{
+    Ps {
+        fl,
+        gs,
+        k: 0,
+        x: 32768,
+        y: 32768,
+        minx: 65535,
+        miny: 65535,
+        maxx: 0,
+        maxy: 0,
+        flags: Vec::new(),
+        xs: Vec::new(),
+        ys: Vec::new(),
+    }
+}
+
+/// The points of a simple glyph (`run (specs.pt_step t h ov tot) (tot + 1) (specs.ps0 fl gs)`).
+fn points(t: &[u8], h: &Gh, ov: bool, tot: u64, fl: u32, gs: u32) -> Option<Ps>
+    requires { tot ≤ 65535 }
+    ensures { result ≡ specs.run (specs.pt_step t.now h.now ov tot) (tot + 1) (specs.ps0 fl gs) }
+{
+    let mut f: u64 = tot + 1;
+    let mut cur = ps0(fl, gs);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match pt_step(t, h, ov, tot, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// One contour of a simple glyph (`specs.ct_step`).
+fn ct_step(t: &[u8], h: &Gh, n: u64, s: (u64, Vec<u8>, u64, u64)) -> Option<(bool, (u64, Vec<u8>, u64, u64))>
+    requires { s.2 ≤ 65535 }
+    requires { s.3 ≤ n }
+    requires { n < 65536 }
+    requires { s.0 < 4294967296 }
+    ensures value { result ≡ specs.ct_step t.now h.now n s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.2 ≤ 65535) × (r.1.3 ≤ n) × (r.1.0 < 4294967296) }
+{
+    let (p, mut ends, tot, k) = s;
+    if n <= k {
+        return Some((true, (p, ends, tot, k)));
+    }
+    let (v, q) = match u255(t, h.npe as u64, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    if 0 < v && tot + v <= 65535 {
+        push16(&mut ends, tot + v - 1);
+        return Some((false, (q, ends, tot + v, k + 1)));
+    }
+    None
+}
+
+/// The contours of a simple glyph (`run (specs.ct_step t h n) (n + 1) (p, [], 0, 0)`).
+fn contours(t: &[u8], h: &Gh, n: u64, p: u64) -> Option<(u64, Vec<u8>, u64, u64)>
+    requires { n < 65536 }
+    requires { p < 4294967296 }
+    ensures value { result ≡ specs.run (specs.ct_step t.now h.now n) (n + 1) (p, [], 0, 0) }
+    ensures within { (r : _) → result ≡ Some r → (r.2 ≤ 65535) × (r.0 < 4294967296) }
+{
+    let mut f: u64 = n + 1;
+    let mut cur: (u64, Vec<u8>, u64, u64) = (p, Vec::new(), 0, 0);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match ct_step(t, h, n, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// An explicit bounding box (`specs.bb8`).
+fn bb8(t: &[u8], h: &Gh, p: u64) -> Option<(Vec<u8>, u64)>
+    requires { h.now.bbe ≤ length t.now }
+    requires { p < 4294967296 }
+    ensures value { result ≡ specs.bb8 t.now h.now p }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ h.now.bbe }
+{
+    if p + 8 <= h.bbe as u64 {
+        let mut v: Vec<u8> = Vec::new();
+        push_slice(&mut v, t, p, 8);
+        return Some((v, p + 8));
+    }
+    None
+}
+
+/// The bounding box of the points (`specs.bbc`).
+fn bbc(q: &Ps) -> Vec<u8>
+    ensures { result ≡ specs.bbc q.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    push16(&mut v, (q.minx as u64 + 32768) % 65536);
+    push16(&mut v, (q.miny as u64 + 32768) % 65536);
+    push16(&mut v, (q.maxx as u64 + 32768) % 65536);
+    push16(&mut v, (q.maxy as u64 + 32768) % 65536);
+    v
+}
+
+/// A glyph record out (`specs.glyph_out`).
+fn glyph_out(lim: usize, s: Gs, r: Vec<u8>, xmin: u64) -> Option<(bool, Gs)>
+    ensures { result ≡ specs.glyph_out lim s r xmin }
+{
+    let mut r2 = r;
+    pad4(&mut r2);
+    if r2.len() <= lim && s.out.len() <= lim - r2.len() {
+        let Gs { nc, np, fl, gs, cp, bb, ins, mut out, loca, mut xm } = s;
+        out.extend_from_bytes(&r2);
+        xm.push(xmin);
+        return Some((false, Gs { nc, np, fl, gs, cp, bb, ins, out, loca, xm }));
+    }
+    None
+}
+
+/// A simple glyph (`specs.simple`).
+fn simple(lim: usize, t: &[u8], h: &Gh, g: u64, hasbb: bool, n: u64, s: Gs) -> Option<(bool, Gs)>
+    requires { h.now.inse ≤ length t.now }
+    requires { h.now.bbe ≤ h.now.ins }
+    requires { h.now.ins ≤ h.now.inse }
+    requires { h.now.cpe ≤ h.now.bbe }
+    requires { g < 65536 }
+    requires { n < 65536 }
+    ensures { result ≡ specs.simple lim t.now h.now g hasbb n s }
+{
+    let (np2, ends, tot, _) = match contours(t, h, n, s.np as u64) {
+        None => return None,
+        Some(x) => x,
+    };
+    let ov = h.ov && bit_of(t, h.ovb as u64, g);
+    let q = match points(t, h, ov, tot, s.fl, s.gs) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (il, gs2) = match u255(t, h.gse as u64, q.gs as u64) {
+        None => return None,
+        Some(x) => x,
+    };
+    let ins = s.ins as u64;
+    if !(ins + il <= h.inse as u64) {
+        return None;
+    }
+    let (bx, bb2) = if hasbb {
+        match bb8(t, h, s.bb as u64) {
+            None => return None,
+            Some(x) => x,
+        }
+    } else {
+        (bbc(&q), s.bb as u64)
+    };
+    let mut r: Vec<u8> = Vec::new();
+    push16(&mut r, n);
+    r.extend_from_bytes(&bx);
+    r.extend_from_bytes(&ends);
+    push16(&mut r, il);
+    push_slice(&mut r, t, ins, il);
+    r.extend_from_bytes(&q.flags);
+    r.extend_from_bytes(&q.xs);
+    r.extend_from_bytes(&q.ys);
+    let xmin = u16at(&bx, 0);
+    let Gs { nc, np: _, fl: _, gs: _, cp, bb: _, ins: _, out, loca, xm } = s;
+    glyph_out(lim, Gs {
+        nc,
+        np: np2 as u32,
+        fl: q.fl,
+        gs: gs2 as u32,
+        cp,
+        bb: bb2 as u32,
+        ins: (ins + il) as u32,
+        out,
+        loca,
+        xm,
+    }, r, xmin)
+}
+
+/// The size of a component after its flags (`specs.csize`).
+fn csize(f: u64) -> u64
+    ensures value { result ≡ specs.csize f }
+    ensures small { result ≤ 14 }
+{
+    let a: u64 = if f % 2 == 1 { 4 } else { 2 };
+    let b: u64 = if f / 8 % 2 == 1 { 2 } else if f / 64 % 2 == 1 { 4 } else if f / 128 % 2 == 1 { 8 } else { 0 };
+    2 + a + b
+}
+
+/// One component (`specs.cm_step`).
+fn cm_step(t: &[u8], h: &Gh, s: (u64, Vec<u8>, bool, bool)) -> Option<(bool, (u64, Vec<u8>, bool, bool))>
+    requires { h.now.cpe ≤ length t.now }
+    requires { s.0 < 4294967296 }
+    ensures value { result ≡ specs.cm_step t.now h.now s }
+    ensures within { (r : _) → result ≡ Some r → r.1.0 < 4294967296 }
+{
+    let (p, mut comps, ins, more) = s;
+    if !more {
+        return Some((true, (p, comps, ins, more)));
+    }
+    let e = h.cpe as u64;
+    if p + 2 <= e && p + 2 + csize(u16at(t, p)) <= e {
+        let f = u16at(t, p);
+        let n = 2 + csize(f);
+        push_slice(&mut comps, t, p, n);
+        return Some((false, (p + n, comps, ins || f / 256 % 2 == 1, f / 32 % 2 == 1)));
+    }
+    None
+}
+
+/// The components of a composite glyph (`run (specs.cm_step t h) (cpe - p + 1) (p, [], false, true)`).
+fn components(t: &[u8], h: &Gh, p: u64) -> Option<(u64, Vec<u8>, bool, bool)>
+    requires { h.now.cpe ≤ length t.now }
+    requires { p < 4294967296 }
+    ensures value { result ≡ specs.run (specs.cm_step t.now h.now) (h.now.cpe - p + 1) (p, [], false, true) }
+    ensures within { (r : _) → result ≡ Some r → r.0 < 4294967296 }
+{
+    let e = h.cpe as u64;
+    let mut f: u64 = if p <= e { e - p + 1 } else { 1 };
+    let mut cur: (u64, Vec<u8>, bool, bool) = (p, Vec::new(), false, true);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match cm_step(t, h, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A composite glyph (`specs.composite`).
+fn composite(lim: usize, t: &[u8], h: &Gh, hasbb: bool, s: Gs) -> Option<(bool, Gs)>
+    requires { h.now.inse ≤ length t.now }
+    requires { h.now.bbe ≤ h.now.ins }
+    requires { h.now.ins ≤ h.now.inse }
+    requires { h.now.cpe ≤ h.now.bbe }
+    ensures { result ≡ specs.composite lim t.now h.now hasbb s }
+{
+    if !hasbb {
+        return None;
+    }
+    let (bx, bb2) = match bb8(t, h, s.bb as u64) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (cp2, comps, have, _) = match components(t, h, s.cp as u64) {
+        None => return None,
+        Some(x) => x,
+    };
+    let mut r: Vec<u8> = Vec::new();
+    push16(&mut r, 65535);
+    r.extend_from_bytes(&bx);
+    r.extend_from_bytes(&comps);
+    let xmin = u16at(&bx, 0);
+    if have {
+        let (il, gs2) = match u255(t, h.gse as u64, s.gs as u64) {
+            None => return None,
+            Some(x) => x,
+        };
+        let ins = s.ins as u64;
+        if !(ins + il <= h.inse as u64) {
+            return None;
+        }
+        push16(&mut r, il);
+        push_slice(&mut r, t, ins, il);
+        let Gs { nc, np, fl, gs: _, cp: _, bb: _, ins: _, out, loca, xm } = s;
+        return glyph_out(lim, Gs {
+            nc, np, fl,
+            gs: gs2 as u32,
+            cp: cp2 as u32,
+            bb: bb2 as u32,
+            ins: (ins + il) as u32,
+            out, loca, xm,
+        }, r, xmin);
+    }
+    let Gs { nc, np, fl, gs, cp: _, bb: _, ins, out, loca, xm } = s;
+    glyph_out(lim, Gs { nc, np, fl, gs, cp: cp2 as u32, bb: bb2 as u32, ins, out, loca, xm }, r, xmin)
+}
+
+/// Glyph g with numberOfContours n (`specs.glyph`).
+fn glyph(lim: usize, t: &[u8], h: &Gh, g: u64, hasbb: bool, n: u64, s: Gs) -> Option<(bool, Gs)>
+    requires { h.now.inse ≤ length t.now }
+    requires { h.now.bbe ≤ h.now.ins }
+    requires { h.now.ins ≤ h.now.inse }
+    requires { h.now.cpe ≤ h.now.bbe }
+    requires { g < 65536 }
+    requires { n < 65536 }
+    ensures { result ≡ specs.glyph lim t.now h.now g hasbb n s }
+{
+    if n == 0 {
+        if hasbb {
+            return None;
+        }
+        let Gs { nc, np, fl, gs, cp, bb, ins, out, loca, mut xm } = s;
+        xm.push(0);
+        return Some((false, Gs { nc, np, fl, gs, cp, bb, ins, out, loca, xm }));
+    }
+    if n < 32768 {
+        return simple(lim, t, h, g, hasbb, n, s);
+    }
+    if n == 65535 {
+        return composite(lim, t, h, hasbb, s);
+    }
+    None
+}
+
+/// One glyph (`specs.glyph_step`).
+fn glyph_step(lim: usize, t: &[u8], h: &Gh, s: Gs) -> Option<(bool, Gs)>
+    requires { h.now.inse ≤ length t.now }
+    requires { h.now.bbe ≤ h.now.ins }
+    requires { h.now.ins ≤ h.now.inse }
+    requires { h.now.cpe ≤ h.now.bbe }
+    requires { h.now.ng < 65536 }
+    ensures { result ≡ specs.glyph_step lim t.now h.now s }
+{
+    if h.ng as usize <= s.loca.len() {
+        return Some((true, s));
+    }
+    let nc = s.nc as u64;
+    if !(nc + 2 <= h.nce as u64) {
+        return None;
+    }
+    let g = s.loca.len() as u64;
+    let hasbb = bit_of(t, h.bm as u64, g);
+    let n = u16at(t, nc);
+    let Gs { nc: _, np, fl, gs, cp, bb, ins, out, mut loca, xm } = s;
+    loca.push(out.len() as u64);
+    glyph(lim, t, h, g, hasbb, n, Gs { nc: (nc + 2) as u32, np, fl, gs, cp, bb, ins, out, loca, xm })
+}
+
+/// The glyphs' state at the start (`specs.gs0`).
+fn gs0(h: &Gh) -> Gs
+    ensures { result ≡ specs.gs0 h.now }
+{
+    Gs {
+        nc: 36,
+        np: h.np,
+        fl: h.fl,
+        gs: h.gs,
+        cp: h.cp,
+        bb: h.bb,
+        ins: h.ins,
+        out: Vec::new(),
+        loca: Vec::new(),
+        xm: Vec::new(),
+    }
+}
+
+/// loca with uint16 halves (`specs.loca16`).
+fn loca16(l: &[u64]) -> Vec<u8>
+    ensures { result ≡ specs.loca16 l.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    for &o in l {
+        push16(&mut v, o / 2);
+    }
+    v
+}
+
+/// loca with uint32 offsets (`specs.loca32`).
+fn loca32(l: &[u64]) -> Vec<u8>
+    ensures { result ≡ specs.loca32 l.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    for &o in l {
+        push32(&mut v, o as u128);
+    }
+    v
+}
+
+/// All the glyphs (`run (specs.glyph_step lim t h) (ng + 1) (specs.gs0 h)`).
+fn glyphs(lim: usize, t: &[u8], h: &Gh) -> Option<Gs>
+    requires { h.now.inse ≤ length t.now }
+    requires { h.now.bbe ≤ h.now.ins }
+    requires { h.now.ins ≤ h.now.inse }
+    requires { h.now.cpe ≤ h.now.bbe }
+    requires { h.now.ng < 65536 }
+    ensures { result ≡ specs.run (specs.glyph_step lim t.now h.now) (h.now.ng + 1) (specs.gs0 h.now) }
+{
+    let mut f: u64 = h.ng as u64 + 1;
+    let mut cur = gs0(h);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match glyph_step(lim, t, h, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// glyf, loca, the glyphs' xMin and the index format from a transformed glyf table
+/// (`specs.glyf_rec`).
+pub(crate) fn glyf_rec(lim: usize, t: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u64>, u64)>
+    requires { length t.now < 4294967296 }
+    ensures { result ≡ specs.glyf_rec lim t.now }
+{
+    let h = match gheader(t) {
+        None => return None,
+        Some(x) => x,
+    };
+    let s = match glyphs(lim, t, &h) {
+        None => return None,
+        Some(x) => x,
+    };
+    let Gs { nc: _, np: _, fl: _, gs: _, cp: _, bb: _, ins: _, out, mut loca, xm } = s;
+    loca.push(out.len() as u64);
+    if h.fmt == 0 {
+        if out.len() < 131072 {
+            let l = loca16(&loca);
+            return Some((out, l, xm, 0));
+        }
+        return None;
+    }
+    if h.fmt == 1 {
+        let l = loca32(&loca);
+        return Some((out, l, xm, 1));
+    }
+    None
+}

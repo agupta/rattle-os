@@ -1,0 +1,261 @@
+//! The brotli stream (RFC 7932 section 9): the window size, the meta-block headers, uncompressed
+//! and metadata meta-blocks, and the loop over meta-blocks. Each function is the definition of the
+//! same name in `specs/Stream.antt`, proved equal to it.
+
+use crate::bits::{rd, to_byte};
+use crate::cmd::compressed;
+use crate::St;
+
+/// 2^t.
+pub(crate) fn pow2(t: usize) -> usize
+    requires { t ≤ 32 }
+    ensures value { result ≡ 2 ^ t }
+    ensures small { result ≤ 4294967296 }
+{
+    let mut v: usize = 1;
+    let mut i: usize = 0;
+    while i < t {
+        v = v * 2;
+        i += 1;
+    }
+    v
+}
+
+/// WBITS and the position after it (`specs.window`).
+fn window(b: &[u8]) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    ensures value { result ≡ specs.window b.now }
+    ensures within { (wb q : ℕ) → result ≡ Some (wb, q) → (10 ≤ wb) × (wb ≤ 24) × (q ≤ 8 * length b.now) }
+{
+    let (x, p) = match rd(b, 0, 1) {
+        None => return None,
+        Some(v) => v,
+    };
+    if x == 0 {
+        return Some((16, p));
+    }
+    let (y, p2) = match rd(b, p, 3) {
+        None => return None,
+        Some(v) => v,
+    };
+    if y > 0 {
+        return Some((17 + y, p2));
+    }
+    let (z, p3) = match rd(b, p2, 3) {
+        None => return None,
+        Some(v) => v,
+    };
+    if z == 1 {
+        return None;
+    }
+    if z == 0 {
+        return Some((17, p3));
+    }
+    Some((8 + z, p3))
+}
+
+/// MLEN, from nib nibbles (`specs.mlen`).
+fn mlen(b: &[u8], nib: usize, p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires few { nib ≤ 6 }
+    ensures value { result ≡ specs.mlen b.now nib p }
+    ensures within { (n q : ℕ) → result ≡ Some (n, q) → (1 ≤ n) × (n ≤ 16777216) × (q ≤ 8 * length b.now) }
+{
+    let (v, q) = match rd(b, p, 4 * nib) {
+        None => return None,
+        Some(x) => x,
+    };
+    if nib > 4 && v / pow2(4 * nib - 4) == 0 {
+        return None;
+    }
+    Some((v + 1, q))
+}
+
+/// A metadata meta-block (`specs.metadata`).
+fn metadata(b: &[u8], p: usize, st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.metadata b.now p st }
+    ensures within { (s : _) → result ≡ Some s → (s.pos ≤ 8 * length b.now) × (s.out ≡ st.out) }
+{
+    let (r, p1) = match rd(b, p, 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    if r != 0 {
+        return None;
+    }
+    let (nb, p2) = match rd(b, p1, 2) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (sk, p3) = match rd(b, p2, 8 * nb) {
+        None => return None,
+        Some(x) => x,
+    };
+    if nb > 1 && sk / pow2(8 * nb - 8) == 0 {
+        return None;
+    }
+    let q = match to_byte(b, p3) {
+        None => return None,
+        Some(x) => x,
+    };
+    let len = if nb == 0 { 0 } else { sk + 1 };
+    if q + 8 * len > 8 * b.len() {
+        return None;
+    }
+    let St { pos, out, d0, d1, d2, d3 } = st;
+    Some(St { pos: q + 8 * len, out, d0, d1, d2, d3 })
+}
+
+/// An uncompressed meta-block of n bytes (`specs.uncompressed`).
+fn uncompressed(lim: usize, b: &[u8], n: usize, p: usize, st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires few { n ≤ 16777216 }
+    ensures value { result ≡ specs.uncompressed lim b.now n p st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+    ensures limited { (s : _) → result ≡ Some s → length s.out ≤ lim }
+{
+    let q = match to_byte(b, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    if q + 8 * n <= 8 * b.len() && st.out.len() + n <= lim {
+        let St { pos, mut out, d0, d1, d2, d3 } = st;
+        out.extend_from_bytes(&b[q / 8..q / 8 + n]);
+        return Some(St { pos: q + 8 * n, out, d0, d1, d2, d3 });
+    }
+    None
+}
+
+fn tag(last: bool, s: Option<St>) -> Option<(bool, St)>
+    ensures { result ≡ specs.tag last s }
+{
+    match s {
+        None => None,
+        Some(x) => Some((last, x)),
+    }
+}
+
+/// The rest of a meta-block header after ISLAST (`specs.body`).
+fn body(lim: usize, b: &[u8], w: usize, last: bool, p: usize, st: St) -> Option<(bool, St)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires wsize { w ≤ 16777216 }
+    ensures value { result ≡ specs.body lim b.now w last p st }
+    ensures within { (r : _) → result ≡ Some r → r.1.pos ≤ 8 * length b.now }
+    ensures limited { (r : _) → result ≡ Some r → length st.out ≤ lim → length r.1.out ≤ lim }
+{
+    let (m, q) = match rd(b, p, 2) {
+        None => return None,
+        Some(x) => x,
+    };
+    if m == 3 {
+        return tag(last, metadata(b, q, st));
+    }
+    let (n, q2) = match mlen(b, m + 4, q) {
+        None => return None,
+        Some(x) => x,
+    };
+    if last {
+        return tag(true, compressed(lim, b, w, n, q2, st));
+    }
+    let (u, q3) = match rd(b, q2, 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    if u == 1 {
+        return tag(false, uncompressed(lim, b, n, q3, st));
+    }
+    tag(false, compressed(lim, b, w, n, q3, st))
+}
+
+/// One meta-block (`specs.mb_step`): whether it was the last, and the state after it.
+fn mb_step(lim: usize, b: &[u8], w: usize, st: St) -> Option<(bool, St)>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    requires wsize { w ≤ 16777216 }
+    ensures value { result ≡ specs.mb_step lim b.now w st }
+    ensures within { (r : _) → result ≡ Some r → r.1.pos ≤ 8 * length b.now }
+    ensures limited { (r : _) → result ≡ Some r → length st.out ≤ lim → length r.1.out ≤ lim }
+{
+    let (last, p) = match rd(b, st.pos, 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    if last == 1 {
+        let (e, q) = match rd(b, p, 1) {
+            None => return None,
+            Some(x) => x,
+        };
+        if e == 1 {
+            let St { pos, out, d0, d1, d2, d3 } = st;
+            return Some((true, St { pos: q, out, d0, d1, d2, d3 }));
+        }
+        return body(lim, b, w, true, q, st);
+    }
+    body(lim, b, w, false, p, st)
+}
+
+/// The meta-blocks from st on (`specs.blocks`).
+fn blocks(lim: usize, b: &[u8], w: usize, st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { st.pos ≤ 8 * length b.now }
+    requires empty { length st.out ≤ lim }
+    requires wsize { w ≤ 16777216 }
+    ensures value { result ≡ specs.blocks lim b.now w st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+    ensures limited { (s : _) → result ≡ Some s → length s.out ≤ lim }
+{
+    let mut f: usize = 8 * b.len() + 1;
+    let mut cur = st;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match mb_step(lim, b, w, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The zero bits after the last meta-block (`specs.finish`).
+fn finish(b: &[u8], s: Option<St>) -> Option<Vec<u8>>
+    requires short { length b.now < 4294967296 }
+    requires inside { (t : _) → s ≡ Some t → t.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.finish b.now s }
+{
+    let st = match s {
+        None => return None,
+        Some(x) => x,
+    };
+    match to_byte(b, st.pos) {
+        None => None,
+        Some(_) => Some(st.out),
+    }
+}
+
+/// The output of the brotli stream `b`, if it is at most `lim` bytes (`specs.decode`).
+pub fn decode(b: &[u8], lim: usize) -> Option<Vec<u8>>
+    ensures value { result ≡ specs.decode lim b.now }
+    ensures limited { (d : _) → result ≡ Some d → length d ≤ lim }
+{
+    if b.len() >= 4294967296 {
+        return None;
+    }
+    let (wb, p) = match window(b) {
+        None => return None,
+        Some(x) => x,
+    };
+    let w = pow2(wb) - 16;
+    let st = St { pos: p, out: Vec::new(), d0: 4, d1: 11, d2: 15, d3: 16 };
+    finish(b, blocks(lim, b, w, st))
+}

@@ -1,0 +1,447 @@
+//! The header of a compressed meta-block (RFC 7932 sections 6, 7 and 9.2): VarLenUint8, block
+//! switching, context modes, context maps with the inverse move-to-front transform, and the
+//! prefix codes. Each function is the definition of the same name in `specs/Meta.antt`, proved
+//! equal to it.
+
+use crate::bits::rd;
+use crate::huffman::Huffman;
+use crate::prefix::prefix;
+use crate::stream::pow2;
+use crate::{Blk, Mb};
+
+ghost { from native.List use get_or, replicate };
+
+/// 6: the block count codes.
+const BL_BASE: [u32; 26] = [
+    1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497, 753, 1265, 2289, 4337, 8433,
+    16625,
+];
+const BL_EXTRA: [u8; 26] = [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24];
+
+/// VarLenUint8 (`specs.varlen8`).
+pub(crate) fn varlen8(b: &[u8], p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.varlen8 b.now p }
+    ensures within { (v q : ℕ) → result ≡ Some (v, q) → (v ≤ 255) × (q ≤ 8 * length b.now) }
+{
+    let (x, p1) = match rd(b, p, 1) {
+        None => return None,
+        Some(v) => v,
+    };
+    if x == 0 {
+        return Some((0, p1));
+    }
+    let (n, p2) = match rd(b, p1, 3) {
+        None => return None,
+        Some(v) => v,
+    };
+    if n == 0 {
+        return Some((1, p2));
+    }
+    let (e, p3) = match rd(b, p2, n) {
+        None => return None,
+        Some(v) => v,
+    };
+    Some((pow2(n) + e, p3))
+}
+
+/// The base count of block count symbol i (`get_or specs.bl_base i 0`).
+fn bl_base(i: usize) -> usize
+    ensures value { result ≡ get_or specs.bl_base i 0 }
+    ensures small { result ≤ 16625 }
+{
+    if i < 26 { BL_BASE[i] as usize } else { 0 }
+}
+
+/// The extra bits of block count symbol i (`get_or specs.bl_extra i 0`).
+fn bl_extra(i: usize) -> usize
+    ensures value { result ≡ get_or specs.bl_extra i 0 }
+    ensures small { result ≤ 24 }
+{
+    if i < 26 { BL_EXTRA[i] as usize } else { 0 }
+}
+
+/// A block count (`specs.bcount`).
+pub(crate) fn bcount(c: &Huffman, b: &[u8], p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.bcount c.now b.now p }
+    ensures within { (n q : ℕ) → result ≡ Some (n, q) → (n ≤ 16842241) × (q ≤ 8 * length b.now) }
+{
+    let (s, q) = match c.decode(b, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (e, q2) = match rd(b, q, bl_extra(s)) {
+        None => return None,
+        Some(x) => x,
+    };
+    Some((bl_base(s) + e, q2))
+}
+
+/// The block switching of one category (`specs.blk`).
+fn blk(b: &[u8], p: usize) -> Option<((Blk, usize), usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.blk b.now p }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let (m, p1) = match varlen8(b, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    if m == 0 {
+        let k = Blk { m: 0, tc: Huffman::new(&[]), cc: Huffman::new(&[]) };
+        return Some(((k, 16777216), p1));
+    }
+    let (tc, p2) = match prefix(b, p1, m + 3) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (cc, p3) = match prefix(b, p2, 26) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (n, p4) = match bcount(&cc, b, p3) {
+        None => return None,
+        Some(x) => x,
+    };
+    Some(((Blk { m: m as u8, tc, cc }, n), p4))
+}
+
+/// One field of w bits (`specs.fd_step`).
+fn fd_step(b: &[u8], w: usize, k: usize, s: (Vec<u8>, usize)) -> Option<(bool, (Vec<u8>, usize))>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.1 ≤ 8 * length b.now }
+    requires few { w ≤ 8 }
+    ensures value { result ≡ specs.fd_step b.now w k s }
+    ensures within { (r : _) → result ≡ Some r → r.1.1 ≤ 8 * length b.now }
+{
+    let (mut l, pos) = s;
+    if k <= l.len() {
+        return Some((true, (l, pos)));
+    }
+    let (v, q) = match rd(b, pos, w) {
+        None => return None,
+        Some(x) => x,
+    };
+    l.push(v as u8);
+    Some((false, (l, q)))
+}
+
+/// k fields of w bits (`specs.fields`).
+fn fields(b: &[u8], p: usize, w: usize, k: usize) -> Option<(Vec<u8>, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires few { w ≤ 8 }
+    requires count { k ≤ 256 }
+    ensures value { result ≡ specs.fields b.now p w k }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let mut f: usize = k + 1;
+    let mut cur: (Vec<u8>, usize) = (Vec::new(), p);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match fd_step(b, w, k, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// RLEMAX (`specs.rlemax`).
+fn rlemax(b: &[u8], p: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.rlemax b.now p }
+    ensures within { (v q : ℕ) → result ≡ Some (v, q) → (v ≤ 16) × (q ≤ 8 * length b.now) }
+{
+    let (r, p1) = match rd(b, p, 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    if r == 0 {
+        return Some((0, p1));
+    }
+    let (v, p2) = match rd(b, p1, 4) {
+        None => return None,
+        Some(x) => x,
+    };
+    Some((v + 1, p2))
+}
+
+/// One symbol of a context map (`specs.cm_step`).
+fn cm_step(b: &[u8], c: &Huffman, n: usize, rle: usize, size: usize, s: (Vec<u8>, usize)) -> Option<(bool, (Vec<u8>, usize))>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.1 ≤ 8 * length b.now }
+    requires trees { n ≤ 256 }
+    requires runs { rle ≤ 16 }
+    requires big { size ≤ 16384 }
+    requires full { length s.0 ≤ size }
+    ensures value { result ≡ specs.cm_step b.now c.now n rle size s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.1 ≤ 8 * length b.now) × (length r.1.0 ≤ size) }
+{
+    let (mut m, pos) = s;
+    if size <= m.len() {
+        return Some((true, (m, pos)));
+    }
+    let (x, q) = match c.decode(b, pos) {
+        None => return None,
+        Some(v) => v,
+    };
+    if x == 0 {
+        m.push(0);
+        return Some((false, (m, q)));
+    }
+    if x <= rle {
+        let (e, q2) = match rd(b, q, x) {
+            None => return None,
+            Some(v) => v,
+        };
+        let k = pow2(x) + e;
+        if m.len() + k <= size {
+            m.extend_with_copies(0, k);
+            return Some((false, (m, q2)));
+        }
+        return None;
+    }
+    if x < n + rle {
+        m.push((x - rle) as u8);
+        return Some((false, (m, q)));
+    }
+    None
+}
+
+/// The entries of a context map (`run (specs.cm_step b c n rle size) (size + 1)`).
+fn cm_entries(b: &[u8], c: &Huffman, n: usize, rle: usize, size: usize, p: usize) -> Option<(Vec<u8>, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires trees { n ≤ 256 }
+    requires runs { rle ≤ 16 }
+    requires big { size ≤ 16384 }
+    ensures value { result ≡ specs.run (specs.cm_step b.now c.now n rle size) (size + 1) ([], p) }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let mut f: usize = size + 1;
+    let mut cur: (Vec<u8>, usize) = (Vec::new(), p);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match cm_step(b, c, n, rle, size, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The values 0 to 255 in order (`specs.iota 256`).
+fn iota256() -> Vec<u8>
+    ensures value { result ≡ specs.iota 256 }
+    ensures size { length result ≡ 256 }
+{
+    let mut v: Vec<u8> = Vec::new();
+    let mut j: usize = 0;
+    while j < 256 {
+        v.push(j as u8);
+        j += 1;
+    }
+    v
+}
+
+/// The list with its element i moved to the front (`specs.front`).
+fn front(l: &[u8], i: usize) -> Vec<u8>
+    requires { i < length l.now }
+    ensures value { result ≡ specs.front l.now i }
+    ensures size { length result ≡ length l.now }
+{
+    let mut v: Vec<u8> = Vec::new();
+    v.push(l[i]);
+    v.extend_from_bytes(&l[..i]);
+    v.extend_from_bytes(&l[i + 1..]);
+    v
+}
+
+/// The inverse move-to-front transform (`specs.imtf`).
+fn imtf(m: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.imtf m.now }
+{
+    let mut mtf = iota256();
+    let mut out: Vec<u8> = Vec::new();
+    for &i in m {
+        let k = i as usize;
+        out.push(mtf[k]);
+        mtf = front(&mtf, k);
+    }
+    out
+}
+
+/// A context map of `size` entries for n trees (`specs.cmap`).
+fn cmap(b: &[u8], p: usize, n: usize, size: usize) -> Option<(Vec<u8>, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires trees { n ≤ 256 }
+    requires big { size ≤ 16384 }
+    ensures value { result ≡ specs.cmap b.now p n size }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    if n <= 1 {
+        let mut z: Vec<u8> = Vec::new();
+        z.extend_with_copies(0, size);
+        return Some((z, p));
+    }
+    let (r, p1) = match rlemax(b, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (c, p2) = match prefix(b, p1, n + r) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (m, p3) = match cm_entries(b, &c, n, r, size, p2) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (i, p4) = match rd(b, p3, 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    if i == 1 {
+        return Some((imtf(&m), p4));
+    }
+    Some((m, p4))
+}
+
+/// One prefix code of a list (`specs.tr_step`).
+fn tr_step(b: &[u8], a: usize, k: usize, s: (Vec<Huffman>, usize)) -> Option<(bool, (Vec<Huffman>, usize))>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.1 ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    ensures value { result ≡ specs.tr_step b.now a k s }
+    ensures within { (r : _) → result ≡ Some r → r.1.1 ≤ 8 * length b.now }
+{
+    let (mut l, pos) = s;
+    if k <= l.len() {
+        return Some((true, (l, pos)));
+    }
+    let (c, q) = match prefix(b, pos, a) {
+        None => return None,
+        Some(x) => x,
+    };
+    l.push(c);
+    Some((false, (l, q)))
+}
+
+/// k prefix codes over an alphabet of a symbols (`specs.trees`).
+fn trees(b: &[u8], p: usize, a: usize, k: usize) -> Option<(Vec<Huffman>, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires alphabet { a ≤ 1024 }
+    requires count { k ≤ 256 }
+    ensures value { result ≡ specs.trees b.now p a k }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    let mut f: usize = k + 1;
+    let mut cur: (Vec<Huffman>, usize) = (Vec::new(), p);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match tr_step(b, a, k, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// NDIRECT (`specs.ndirect`).
+pub(crate) fn ndirect(pd: usize) -> usize
+    ensures value { result ≡ specs.ndirect pd }
+    ensures small { result ≤ 120 }
+{
+    (pd / 4 % 16) * pow2(pd % 4)
+}
+
+/// The size of the distance alphabet (`specs.dsize`).
+pub(crate) fn dsize(pd: usize) -> usize
+    ensures value { result ≡ specs.dsize pd }
+    ensures small { result ≤ 520 }
+{
+    16 + ndirect(pd) + 48 * pow2(pd % 4)
+}
+
+/// The header of a compressed meta-block (`specs.header`).
+pub(crate) fn header(b: &[u8], p: usize) -> Option<(Mb, (usize, usize, usize), usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.header b.now p }
+    ensures within { (r : _) → result ≡ Some r → r.2 ≤ 8 * length b.now }
+{
+    let ((lb, nl), p1) = match blk(b, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    let ((ib, ni), p2) = match blk(b, p1) {
+        None => return None,
+        Some(x) => x,
+    };
+    let ((db, nd), p3) = match blk(b, p2) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (pd, p4) = match rd(b, p3, 6) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (modes, p5) = match fields(b, p4, 2, lb.m as usize + 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (ntl, p6) = match varlen8(b, p5) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (cmapl, p7) = match cmap(b, p6, ntl + 1, 64 * (lb.m as usize + 1)) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (ntd, p8) = match varlen8(b, p7) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (cmapd, p9) = match cmap(b, p8, ntd + 1, 4 * (db.m as usize + 1)) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (lt, p10) = match trees(b, p9, 256, ntl + 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (it, p11) = match trees(b, p10, 704, ib.m as usize + 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (dt, p12) = match trees(b, p11, dsize(pd), ntd + 1) {
+        None => return None,
+        Some(x) => x,
+    };
+    Some((Mb { lb, ib, db, pd, modes, cmapl, cmapd, lt, it, dt }, (nl, ni, nd), p12))
+}

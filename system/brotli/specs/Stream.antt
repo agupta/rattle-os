@@ -1,0 +1,170 @@
+-- The brotli stream (RFC 7932 section 9): the window size, then meta-blocks up to the last one.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.specs.Bits use bit, has, bits
+from Rattle.flate.specs.Inflate use run, fuel
+from Rattle.brotli.types use St
+from Rattle.brotli.specs.Bits use rd, pad, to_byte
+from Rattle.brotli.specs.Command use compressed
+
+-- The state between meta-blocks (`St` in src/lib.rt): the position in bits, the output so far,
+-- and the four last distances (RFC 7932 4: d0 the last one), which carry over from one
+-- meta-block to the next. At the start: no output, and the distances 4, 11, 15, 16 ("the ring
+-- buffer of four last distances ... initialized by the values 16, 15, 11 and 4", 4 the last).
+abbrev pub start : ℕ → St
+start p = record { pos = p; out = []; d0 = 4; d1 = 11; d2 = 15; d3 = 16 }
+
+abbrev pub moved : ℕ → St → St
+moved p st = record { pos = p; out = st.out; d0 = st.d0; d1 = st.d1; d2 = st.d2; d3 = st.d3 }
+
+abbrev pub tag : Bool → Option St → Option (Bool × St)
+tag last None = None
+tag last (Some s) = Some (last, s)
+
+-- 9.1: WBITS. 1 bit: 0 means 16. Otherwise 3 bits: n > 0 means 17 + n. Otherwise 3 more bits:
+-- 0 means 17, 1 is invalid (it is the large-window extension, not part of RFC 7932), m ≥ 2
+-- means 8 + m. Gives WBITS and the position after it.
+abbrev pub window : List ℕ → Option (ℕ × ℕ)
+window b =
+    elim (rd b 0 1) [
+      | None ↦ None
+      | Some x ↦
+        cond (eqb x.0 0) (Some (16, x.1))
+            (elim (rd b x.1 3) [
+              | None ↦ None
+              | Some y ↦
+                cond (ltb 0 y.0) (Some (17 + y.0, y.1))
+                    (elim (rd b y.1 3) [
+                      | None ↦ None
+                      | Some z ↦ cond (eqb z.0 1) None (cond (eqb z.0 0) (Some (17, z.1)) (Some (8 + z.0, z.1)))
+                    ])
+            ])
+    ]
+
+-- 9.2: MLEN - 1 in nib nibbles (4, 5 or 6); with more than 4 nibbles the last one may not be 0.
+-- Gives MLEN and the position after it.
+abbrev pub mlen : List ℕ → ℕ → ℕ → Option (ℕ × ℕ)
+mlen b nib p =
+    elim (rd b p (4 * nib)) [
+      | None ↦ None
+      | Some v ↦ cond (ltb 4 nib && eqb (v.0 / 2 ^ (4 * nib - 4)) 0) None (Some (v.0 + 1, v.1))
+    ]
+
+-- MSKIPLEN from MSKIPBYTES and the number read: 0 if there are no bytes, else the number plus 1.
+abbrev pub skiplen : ℕ → ℕ → ℕ
+skiplen nb v = cond (eqb nb 0) 0 (v + 1)
+
+-- 9.2, a metadata meta-block (MNIBBLES = 0), from just after MNIBBLES: a reserved bit that must
+-- be 0, MSKIPBYTES (2 bits), MSKIPLEN - 1 in MSKIPBYTES bytes (whose last byte may not be 0 if
+-- there are several), zero bits up to the next byte boundary, and MSKIPLEN bytes that are skipped.
+abbrev pub metadata : List ℕ → ℕ → St → Option St
+metadata b p st =
+    elim (rd b p 1) [
+      | None ↦ None
+      | Some r ↦
+        cond (eqb r.0 0)
+            (elim (rd b r.1 2) [
+              | None ↦ None
+              | Some nb ↦
+                elim (rd b nb.1 (8 * nb.0)) [
+                  | None ↦ None
+                  | Some sk ↦
+                    cond (ltb 1 nb.0 && eqb (sk.0 / 2 ^ (8 * nb.0 - 8)) 0) None
+                        (elim (to_byte b sk.1) [
+                          | None ↦ None
+                          | Some q ↦
+                            cond (has b q (8 * skiplen nb.0 sk.0)) (Some (moved (q + 8 * skiplen nb.0 sk.0) st)) None
+                        ])
+                ]
+            ])
+            None
+    ]
+
+-- 9.2, an uncompressed meta-block of n bytes, from just after ISUNCOMPRESSED: zero bits up to the
+-- next byte boundary, then the n bytes, which are output as they are. The output may not grow
+-- past `lim` bytes.
+abbrev pub uncompressed : ℕ → List ℕ → ℕ → ℕ → St → Option St
+uncompressed lim b n p st =
+    elim (to_byte b p) [
+      | None ↦ None
+      | Some q ↦
+        cond (has b q (8 * n) && leb (length st.out + n) lim)
+            (Some (record { pos = q + 8 * n; out = st.out ++ drop (q / 8) (take (q / 8 + n) b);
+                            d0 = st.d0; d1 = st.d1; d2 = st.d2; d3 = st.d3 }))
+            None
+    ]
+
+-- 9.2, the rest of a meta-block header after ISLAST (and ISLASTEMPTY = 0 when ISLAST is 1):
+-- MNIBBLES (2 bits: 3 means 0 nibbles, a metadata meta-block; else 4, 5 or 6), MLEN - 1, and when
+-- ISLAST is 0 the bit ISUNCOMPRESSED. Gives whether this was the last meta-block, and the state.
+abbrev pub body : ℕ → List ℕ → ℕ → Bool → ℕ → St → Option (Bool × St)
+body lim b w last p st =
+    elim (rd b p 2) [
+      | None ↦ None
+      | Some m ↦
+        cond (eqb m.0 3) (tag last (metadata b m.1 st))
+            (elim (mlen b (m.0 + 4) m.1) [
+              | None ↦ None
+              | Some n ↦
+                cond last (tag true (compressed lim b w n.0 n.1 st))
+                    (elim (rd b n.1 1) [
+                      | None ↦ None
+                      | Some u ↦
+                        cond (eqb u.0 1) (tag false (uncompressed lim b n.0 u.1 st))
+                            (tag false (compressed lim b w n.0 u.1 st))
+                    ])
+            ])
+    ]
+
+-- 9.2: a meta-block starts with ISLAST (1 bit); if it is set, ISLASTEMPTY (1 bit); if that is set
+-- too, the stream ends there.
+abbrev pub mb_step : ℕ → List ℕ → ℕ → St → Option (Bool × St)
+mb_step lim b w st =
+    elim (rd b st.pos 1) [
+      | None ↦ None
+      | Some l ↦
+        cond (eqb l.0 1)
+            (elim (rd b l.1 1) [
+              | None ↦ None
+              | Some e ↦ cond (eqb e.0 1) (Some (true, moved e.1 st)) (body lim b w true e.1 st)
+            ])
+            (body lim b w false l.1 st)
+    ]
+
+-- After the last meta-block, zero bits up to the next byte boundary. Bytes after that are not
+-- looked at (as the reference decoder does).
+abbrev pub finish : List ℕ → Option St → Option (List ℕ)
+finish b None = None
+finish b (Some st) =
+    elim (to_byte b st.pos) [
+      | None ↦ None
+      | Some q ↦ Some st.out
+    ]
+
+-- The meta-blocks from state st on, with the window size w (the sliding window is
+-- 2^WBITS - 16 bytes, 9.1): at most `fuel b` of them, enough as each one reads at least a bit.
+abbrev pub blocks : ℕ → List ℕ → ℕ → St → Option St
+blocks lim b w st = run (mb_step lim b w) (fuel b) st
+
+-- The output of the brotli stream `b`, if it is at most `lim` bytes. Inputs of 2^32 bytes or
+-- more are refused.
+abbrev pub decode : ℕ → List ℕ → Option (List ℕ)
+decode lim b =
+    cond (ltb (length b) 4294967296)
+        (elim (window b) [
+          | None ↦ None
+          | Some wq ↦ finish b (blocks lim b (2 ^ wq.0 - 16) (start wq.1))
+        ])
+        None

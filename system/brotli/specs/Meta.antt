@@ -1,0 +1,222 @@
+-- The header of a compressed meta-block (RFC 7932 sections 6, 7 and 9.2).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.specs.Bits use bit, has, bits
+from Rattle.flate.specs.Inflate use run
+from Rattle.brotli.types use Blk, Mb
+from Rattle.brotli.specs.Bits use rd
+from Rattle.brotli.specs.Prefix use hdecode, prefix
+
+-- 9.2, VarLenUint8: 1 bit; 0 means 0. Otherwise 3 bits n; n = 0 means 1, else 2^n plus n more
+-- bits. Values 0 to 255.
+abbrev pub varlen8 : List ℕ → ℕ → Option (ℕ × ℕ)
+varlen8 b p =
+    elim (rd b p 1) [
+      | None ↦ None
+      | Some x ↦
+        cond (eqb x.0 0) (Some (0, x.1))
+            (elim (rd b x.1 3) [
+              | None ↦ None
+              | Some n ↦
+                cond (eqb n.0 0) (Some (1, n.1))
+                    (elim (rd b n.1 n.0) [
+                      | None ↦ None
+                      | Some e ↦ Some (2 ^ n.0 + e.0, e.1)
+                    ])
+            ])
+    ]
+
+-- 6: the 26 block count codes: the base count and the number of extra bits of each.
+abbrev pub bl_base : List ℕ
+bl_base = [ 1, 5, 9, 13, 17, 25, 33, 41, 49, 65, 81, 97, 113, 145, 177, 209, 241, 305, 369, 497,
+    753, 1265, 2289, 4337, 8433, 16625 ]
+
+abbrev pub bl_extra : List ℕ
+bl_extra = [ 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24 ]
+
+-- 6: a block count, read with the block count code c: its symbol, then the extra bits.
+abbrev pub bcount : ℕ × List ℕ → List ℕ → ℕ → Option (ℕ × ℕ)
+bcount c b p =
+    elim (hdecode c b p) [
+      | None ↦ None
+      | Some s ↦
+        elim (rd b s.1 (get_or bl_extra s.0 0)) [
+          | None ↦ None
+          | Some e ↦ Some (get_or bl_base s.0 0 + e.0, e.1)
+        ]
+    ]
+
+-- 6, 9.2, the block switching of one category (literals, insert-and-copy lengths or distances):
+-- NBLTYPES - 1 (VarLenUint8); if NBLTYPES ≥ 2, the block type code (NBLTYPES + 2 symbols), the
+-- block count code (26 symbols) and the first block count; otherwise the count is 16777216 ("the
+-- block count ... is 16777216", so the type never changes in the meta-block). `Blk` holds
+-- NBLTYPES - 1 and the two codes. Gives it, the first count, and the position.
+abbrev pub blk : List ℕ → ℕ → Option ((Blk (ℕ × List ℕ) × ℕ) × ℕ)
+blk b p =
+    elim (varlen8 b p) [
+      | None ↦ None
+      | Some m ↦
+        cond (eqb m.0 0) (Some ((record { m = 0; tc = (0, []); cc = (0, []) }, 16777216), m.1))
+            (elim (prefix b m.1 (m.0 + 3)) [
+              | None ↦ None
+              | Some t ↦
+                elim (prefix b t.1 26) [
+                  | None ↦ None
+                  | Some c ↦
+                    elim (bcount c.0 b c.1) [
+                      | None ↦ None
+                      | Some n ↦ Some ((record { m = m.0; tc = t.0; cc = c.0 }, n.0), n.1)
+                    ]
+                ]
+            ])
+    ]
+
+-- Reading k fields of w bits each (the context modes, 9.2: "NBLTYPESL x 2 bits"). The state is
+-- the fields read so far and the position.
+abbrev pub fd_step : List ℕ → ℕ → ℕ → List ℕ × ℕ → Option (Bool × (List ℕ × ℕ))
+fd_step b w k s =
+    cond (leb k (length s.0)) (Some (true, s))
+        (elim (rd b s.1 w) [
+          | None ↦ None
+          | Some v ↦ Some (false, (s.0 ++ [ v.0 ], v.1))
+        ])
+
+abbrev pub fields : List ℕ → ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+fields b p w k = run (fd_step b w k) (k + 1) ([], p)
+
+-- 7.3: RLEMAX: 1 bit; 0 means 0, otherwise 4 bits plus 1.
+abbrev pub rlemax : List ℕ → ℕ → Option (ℕ × ℕ)
+rlemax b p =
+    elim (rd b p 1) [
+      | None ↦ None
+      | Some r ↦
+        cond (eqb r.0 0) (Some (0, r.1))
+            (elim (rd b r.1 4) [
+              | None ↦ None
+              | Some v ↦ Some (v.0 + 1, v.1)
+            ])
+    ]
+
+-- 7.3, the entries of a context map of `size` entries with n trees, read with the code c over
+-- NTREES + RLEMAX symbols: symbol 0 is the entry 0; symbols 1 to RLEMAX are runs of zeros, symbol
+-- k standing for (1 << k) + (k extra bits) of them; a symbol k > RLEMAX is the entry k - RLEMAX.
+-- A run past the end of the map is an error. (A symbol of NTREES + RLEMAX or more cannot come
+-- from a code over that alphabet; it is an error.)
+abbrev pub cm_step : List ℕ → ℕ × List ℕ → ℕ → ℕ → ℕ → List ℕ × ℕ → Option (Bool × (List ℕ × ℕ))
+cm_step b c n rle size s =
+    cond (leb size (length s.0)) (Some (true, s))
+        (elim (hdecode c b s.1) [
+          | None ↦ None
+          | Some x ↦
+            cond (eqb x.0 0) (Some (false, (s.0 ++ [ 0 ], x.1)))
+                (cond (leb x.0 rle)
+                    (elim (rd b x.1 x.0) [
+                      | None ↦ None
+                      | Some e ↦
+                        cond (leb (length s.0 + (2 ^ x.0 + e.0)) size)
+                            (Some (false, (s.0 ++ replicate (2 ^ x.0 + e.0) 0, e.1)))
+                            None
+                    ])
+                    (cond (ltb x.0 (n + rle)) (Some (false, (s.0 ++ [ x.0 - rle ], x.1))) None))
+        ])
+
+-- 7.3, the inverse move-to-front transform: a list of the values 0 to 255, at first in order;
+-- each entry i of the map is replaced by the value at place i of the list, which then moves to
+-- the front.
+abbrev pub iota : ℕ → List ℕ
+iota zero = []
+iota (suc n) = iota n ++ [ n ]
+
+abbrev pub front : List ℕ → ℕ → List ℕ
+front l i = get_or l i 0 ∷ (take i l ++ drop (i + 1) l)
+
+abbrev pub imtf_go : List ℕ → List ℕ → List ℕ
+imtf_go l [] = []
+imtf_go l (i ∷ r) = get_or l i 0 ∷ imtf_go (front l i) r
+
+abbrev pub imtf : List ℕ → List ℕ
+imtf m = imtf_go (iota 256) m
+
+-- 7.3, a context map of `size` entries for n trees (NTREES): if NTREES is 1 every entry is 0 and
+-- nothing is read; otherwise RLEMAX, the code, the entries, and the bit IMTF (the inverse
+-- move-to-front transform is applied if it is 1).
+abbrev pub cmap : List ℕ → ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+cmap b p n size =
+    cond (leb n 1) (Some (replicate size 0, p))
+        (elim (rlemax b p) [
+          | None ↦ None
+          | Some r ↦
+            elim (prefix b r.1 (n + r.0)) [
+              | None ↦ None
+              | Some c ↦
+                elim (run (cm_step b c.0 n r.0 size) (size + 1) ([], c.1)) [
+                  | None ↦ None
+                  | Some m ↦
+                    elim (rd b m.1 1) [
+                      | None ↦ None
+                      | Some i ↦ Some (cond (eqb i.0 1) (imtf m.0) m.0, i.1)
+                    ]
+                ]
+            ]
+        ])
+
+-- Reading k prefix codes over an alphabet of a symbols, one after the other.
+abbrev pub tr_step : List ℕ → ℕ → ℕ → List (ℕ × List ℕ) × ℕ → Option (Bool × (List (ℕ × List ℕ) × ℕ))
+tr_step b a k s =
+    cond (leb k (length s.0)) (Some (true, s))
+        (elim (prefix b s.1 a) [
+          | None ↦ None
+          | Some c ↦ Some (false, (s.0 ++ [ c.0 ], c.1))
+        ])
+
+abbrev pub trees : List ℕ → ℕ → ℕ → ℕ → Option (List (ℕ × List ℕ) × ℕ)
+trees b p a k = run (tr_step b a k) (k + 1) ([], p)
+
+-- 4, 9.2: NPOSTFIX and NDIRECT come in 6 bits pd: NPOSTFIX is the low 2 bits, NDIRECT the next 4
+-- bits shifted left by NPOSTFIX. The distance alphabet has 16 + NDIRECT + (48 << NPOSTFIX) symbols.
+abbrev pub npost : ℕ → ℕ
+npost pd = pd % 4
+
+abbrev pub ndirect : ℕ → ℕ
+ndirect pd = pd / 4 % 16 * 2 ^ npost pd
+
+abbrev pub dsize : ℕ → ℕ
+dsize pd = 16 + ndirect pd + 48 * 2 ^ npost pd
+
+-- 9.2, the header of a compressed meta-block after ISUNCOMPRESSED (or after MLEN in the last
+-- meta-block): the block switching of literals, insert-and-copy lengths and distances, NPOSTFIX
+-- and NDIRECT (6 bits), a context mode (2 bits) for each literal block type, NTREESL - 1
+-- (VarLenUint8) and the literal context map (64 entries per literal block type), NTREESD - 1 and
+-- the distance context map (4 per distance block type), then NTREESL literal codes (256
+-- symbols), NBLTYPESI insert-and-copy codes (704 symbols) and NTREESD distance codes. `Mb` holds
+-- the header; also given are the three first block counts and the position after the header.
+abbrev pub header : List ℕ → ℕ → Option (Mb (ℕ × List ℕ) × (ℕ × ℕ × ℕ) × ℕ)
+header b p =
+    elim (blk b p) [ | None ↦ None | Some l ↦
+    elim (blk b l.1) [ | None ↦ None | Some i ↦
+    elim (blk b i.1) [ | None ↦ None | Some d ↦
+    elim (rd b d.1 6) [ | None ↦ None | Some pd ↦
+    elim (fields b pd.1 2 (l.0.0.m + 1)) [ | None ↦ None | Some md ↦
+    elim (varlen8 b md.1) [ | None ↦ None | Some ntl ↦
+    elim (cmap b ntl.1 (ntl.0 + 1) (64 * (l.0.0.m + 1))) [ | None ↦ None | Some cl ↦
+    elim (varlen8 b cl.1) [ | None ↦ None | Some ntd ↦
+    elim (cmap b ntd.1 (ntd.0 + 1) (4 * (d.0.0.m + 1))) [ | None ↦ None | Some cd ↦
+    elim (trees b cd.1 256 (ntl.0 + 1)) [ | None ↦ None | Some lt ↦
+    elim (trees b lt.1 704 (i.0.0.m + 1)) [ | None ↦ None | Some it ↦
+    elim (trees b it.1 (dsize pd.0) (ntd.0 + 1)) [ | None ↦ None | Some dt ↦
+        Some (record { lb = l.0.0; ib = i.0.0; db = d.0.0; pd = pd.0; modes = md.0; cmapl = cl.0; cmapd = cd.0;
+                       lt = lt.0; it = it.0; dt = dt.0 },
+              (l.0.1, i.0.1, d.0.1), dt.1)
+    ] ] ] ] ] ] ] ] ] ] ] ]

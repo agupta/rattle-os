@@ -1,0 +1,884 @@
+//! The WOFF 1.0 and WOFF 2.0 containers and the sfnt they decode to. Each function is the
+//! definition of the same name in `specs/Woff.antt`, proved equal to it.
+
+use crate::glyf::glyf_rec;
+use crate::num::{base128, pad4, push16, push32, push_slice};
+use crate::Ent;
+use font::{csum, dir_ok, u16at, u32at, u8at};
+
+ghost { from native.List use get_or, get_elem?, set };
+
+const GLYF: u64 = 1735162214;
+const LOCA: u64 = 1819239265;
+const HMTX: u64 = 1752003704;
+const HEAD: u64 = 1751474532;
+const HHEA: u64 = 1751672161;
+const MAXP: u64 = 1835104368;
+
+/// 4.1, the known table tags.
+const KNOWN: [u32; 63] = [1668112752, 1751474532, 1751672161, 1752003704, 1835104368, 1851878757, 1330851634, 1886352244, 1668707360, 1718642541, 1735162214, 1819239265, 1886545264, 1128678944, 1448038983, 1161970772, 1161972803, 1734439792, 1751412088, 1801810542, 1280594760, 1346587732, 1447316824, 1986553185, 1986884728, 1111577413, 1195656518, 1196445523, 1196643650, 1161974595, 1246975046, 1296127048, 1128416340, 1128418371, 1129270354, 1129333068, 1398163232, 1935829368, 1633906292, 1635148146, 1650745716, 1651273571, 1651731566, 1668702578, 1717859171, 1717920116, 1718449272, 1719034226, 1735811442, 1752396921, 1786082164, 1818452338, 1836020340, 1836020344, 1869636196, 1886547824, 1953653099, 1516335206, 1399417958, 1198285172, 1198288739, 1181049204, 1399417964];
+
+/// floor(log2 n) (`specs.flog n 16`).
+fn flog(n: u64) -> u64
+    ensures { result ≡ specs.flog n 16 }
+{
+    if n >= 65536 {
+        16
+    } else if n >= 32768 {
+        15
+    } else if n >= 16384 {
+        14
+    } else if n >= 8192 {
+        13
+    } else if n >= 4096 {
+        12
+    } else if n >= 2048 {
+        11
+    } else if n >= 1024 {
+        10
+    } else if n >= 512 {
+        9
+    } else if n >= 256 {
+        8
+    } else if n >= 128 {
+        7
+    } else if n >= 64 {
+        6
+    } else if n >= 32 {
+        5
+    } else if n >= 16 {
+        4
+    } else if n >= 8 {
+        3
+    } else if n >= 4 {
+        2
+    } else if n >= 2 {
+        1
+    } else {
+        0
+    }
+}
+
+/// 2^k for k ≤ 16.
+fn pow2(k: u64) -> u64
+    requires { k ≤ 16 }
+    ensures value { result ≡ 2 ^ k }
+    ensures small { result ≤ 65536 }
+{
+    if k == 0 {
+        1
+    } else if k == 1 {
+        2
+    } else if k == 2 {
+        4
+    } else if k == 3 {
+        8
+    } else if k == 4 {
+        16
+    } else if k == 5 {
+        32
+    } else if k == 6 {
+        64
+    } else if k == 7 {
+        128
+    } else if k == 8 {
+        256
+    } else if k == 9 {
+        512
+    } else if k == 10 {
+        1024
+    } else if k == 11 {
+        2048
+    } else if k == 12 {
+        4096
+    } else if k == 13 {
+        8192
+    } else if k == 14 {
+        16384
+    } else if k == 15 {
+        32768
+    } else {
+        65536
+    }
+}
+
+/// The offset table (`specs.offsets`).
+fn offsets(flavor: u64, n: u64) -> Vec<u8>
+    requires { n < 65536 }
+    ensures { result ≡ specs.offsets flavor n }
+{
+    let es = flog(n);
+    let sr = 16 * pow2(es);
+    let mut v: Vec<u8> = Vec::new();
+    push32(&mut v, flavor as u128);
+    push16(&mut v, n);
+    push16(&mut v, sr);
+    push16(&mut v, es);
+    push16(&mut v, if 16 * n >= sr { 16 * n - sr } else { 0 });
+    v
+}
+
+/// A table's checksum (`specs.tsum`).
+fn tsum(tag: u64, d: &[u8]) -> u64
+    requires { length d.now < 4294967296 }
+    ensures { result ≡ specs.tsum tag d.now }
+{
+    csum(d, 0, d.len() as u64, tag == HEAD)
+}
+
+/// One table laid out (`specs.lay_step`).
+fn lay_step(tags: &[u64], ds: &[Vec<u8>], ord: &[u64], base: u64, s: (u64, Vec<u8>, Vec<u8>)) -> Option<(bool, (u64, Vec<u8>, Vec<u8>))>
+    requires { s.0 ≤ length ord.now }
+    ensures value { result ≡ specs.lay_step tags.now ds.now ord.now base s }
+    ensures within { (r : _) → result ≡ Some r → r.1.0 ≤ length ord.now }
+{
+    let (k, mut recs, mut body) = s;
+    if ord.len() as u64 <= k {
+        return Some((true, (k, recs, body)));
+    }
+    let i = at64(ord, k);
+    let tag = at64(tags, i);
+    let d = tab_at(ds, i);
+    if d.len() as u64 >= 4294967296 {
+        return None;
+    }
+    push32(&mut recs, tag as u128);
+    push32(&mut recs, tsum(tag, d) as u128);
+    push32(&mut recs, base as u128 + body.len() as u128);
+    push32(&mut recs, d.len() as u128);
+    let mut dd: Vec<u8> = Vec::new();
+    dd.extend_from_bytes(d);
+    pad4(&mut dd);
+    body.extend_from_bytes(&dd);
+    Some((false, (k + 1, recs, body)))
+}
+
+/// Element i of l, 0 past its end.
+fn at64(l: &[u64], i: u64) -> u64
+    ensures { result ≡ get_or l.now i 0 }
+{
+    if i < l.len() as u64 { l[i as usize] } else { 0 }
+}
+
+/// The tables laid out (`run (specs.lay_step tags ds ord base) (length ord + 1) (0, [], [])`).
+fn lay(tags: &[u64], ds: &[Vec<u8>], ord: &[u64], base: u64) -> Option<(u64, Vec<u8>, Vec<u8>)>
+    requires { length ord.now < 65536 }
+    ensures { result ≡ specs.run (specs.lay_step tags.now ds.now ord.now base) (length ord.now + 1) (0, [], []) }
+{
+    let mut f: u64 = ord.len() as u64 + 1;
+    let mut cur: (u64, Vec<u8>, Vec<u8>) = (0, Vec::new(), Vec::new());
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match lay_step(tags, ds, ord, base, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// One tag of the scan for the least (`specs.lst_step`).
+fn lst_step(tags: &[u64], prev: u64, s: (u64, u64, u64)) -> Option<(bool, (u64, u64, u64))>
+    requires { s.0 ≤ length tags.now }
+    ensures value { result ≡ specs.lst_step tags.now prev s }
+    ensures within { (r : _) → result ≡ Some r → r.1.0 ≤ length tags.now }
+{
+    let (j, bi, bt) = s;
+    if tags.len() as u64 <= j {
+        return Some((true, (j, bi, bt)));
+    }
+    let t = at64(tags, j);
+    if prev <= t && t < bt {
+        return Some((false, (j + 1, j, t)));
+    }
+    Some((false, (j + 1, bi, bt)))
+}
+
+/// The index and tag of the least tag at or above prev
+/// (`run (specs.lst_step tags prev) (length tags + 1) (0, 0, 4294967296)`).
+fn least(tags: &[u64], prev: u64) -> Option<(u64, u64, u64)>
+    requires { length tags.now < 65536 }
+    ensures { result ≡ specs.run (specs.lst_step tags.now prev) (length tags.now + 1) (0, 0, 4294967296) }
+{
+    let mut f: u64 = tags.len() as u64 + 1;
+    let mut cur: (u64, u64, u64) = (0, 0, 4294967296);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match lst_step(tags, prev, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// One table of the order (`specs.srt_step`).
+fn srt_step(tags: &[u64], s: (u64, u64, Vec<u64>)) -> Option<(bool, (u64, u64, Vec<u64>))>
+    requires { length tags.now < 65536 }
+    requires { s.0 ≤ length tags.now }
+    requires { length s.2 ≡ s.0 }
+    ensures value { result ≡ specs.srt_step tags.now s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.0 ≤ length tags.now) × (length r.1.2 ≡ r.1.0) }
+{
+    let (k, prev, mut ord) = s;
+    if tags.len() as u64 <= k {
+        return Some((true, (k, prev, ord)));
+    }
+    let (_, bi, bt) = match least(tags, prev) {
+        None => return None,
+        Some(x) => x,
+    };
+    if bt < 4294967296 {
+        ord.push(bi);
+        return Some((false, (k + 1, bt + 1, ord)));
+    }
+    None
+}
+
+/// The tables' order (`run (specs.srt_step tags) (length tags + 1) (0, 0, [])`).
+fn sort(tags: &[u64]) -> Option<(u64, u64, Vec<u64>)>
+    requires { length tags.now < 65536 }
+    ensures value { result ≡ specs.run (specs.srt_step tags.now) (length tags.now + 1) (0, 0, []) }
+    ensures size { (r : _) → result ≡ Some r → length r.2 ≤ length tags.now }
+{
+    let mut f: u64 = tags.len() as u64 + 1;
+    let mut cur: (u64, u64, Vec<u64>) = (0, 0, Vec::new());
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match srt_step(tags, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// One record's order and alignment (`specs.ord_step`).
+fn ord_step(b: &[u8], n: u64, s: (u64, u64)) -> Option<(bool, (u64, u64))>
+    requires { n < 65536 }
+    requires { s.0 ≤ n }
+    requires { s.1 ≤ 4294967296 }
+    ensures value { result ≡ specs.ord_step b.now n s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.0 ≤ n) × (r.1.1 ≤ 4294967296) }
+{
+    let (i, prev) = s;
+    if n <= i {
+        return Some((true, (i, prev)));
+    }
+    let at = 12 + 16 * i;
+    let tag = u32at(b, at);
+    if prev <= tag && u32at(b, at + 8) % 4 == 0 {
+        return Some((false, (i + 1, tag + 1)));
+    }
+    None
+}
+
+/// Tags ascending and tables aligned (`specs.order_ok`).
+fn order_ok(b: &[u8]) -> bool
+    ensures { result ≡ specs.order_ok b.now }
+{
+    let n = u16at(b, 4);
+    let mut f: u64 = n + 1;
+    let mut cur: (u64, u64) = (0, 0);
+    loop {
+        if f == 0 {
+            return false;
+        }
+        let (done, next) = match ord_step(b, n, cur) {
+            None => return false,
+            Some(x) => x,
+        };
+        if done {
+            return true;
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The sfnt of the tables, if small enough and well formed (`specs.finish`).
+fn finish(lim: usize, flavor: u64, tags: &[u64], ds: &[Vec<u8>]) -> Option<Vec<u8>>
+    requires { length tags.now < 65536 }
+    ensures value { result ≡ specs.finish lim flavor tags.now ds.now }
+    ensures limited { (s : _) → result ≡ Some s → length s ≤ lim }
+    ensures formed { (s : _) → result ≡ Some s → (specs.dir_ok s ≡ true) × (specs.order_ok s ≡ true) }
+{
+    let n = tags.len() as u64;
+    let (_, _, ord) = match sort(tags) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (_, recs, body) = match lay(tags, ds, &ord, 12 + 16 * n) {
+        None => return None,
+        Some(x) => x,
+    };
+    let mut out = offsets(flavor, n);
+    out.extend_from_bytes(&recs);
+    out.extend_from_bytes(&body);
+    if out.len() <= lim && dir_ok(&out) && order_ok(&out) {
+        return Some(out);
+    }
+    None
+}
+
+// ---- WOFF 1.0
+
+/// A table's data (`specs.w1_data`).
+fn w1_data(lim: usize, t: &[u8], off: u64, cl: u64, ol: u64) -> Option<Vec<u8>>
+    requires { off + cl ≤ length t.now }
+    requires { ol < 4294967296 }
+    ensures { result ≡ specs.w1_data lim t.now off cl ol }
+{
+    let mut d: Vec<u8> = Vec::new();
+    push_slice(&mut d, t, off, cl);
+    if cl == ol {
+        return Some(d);
+    }
+    match flate::zlib(&d, ol as usize) {
+        None => None,
+        Some(z) => {
+            if z.len() as u64 == ol {
+                Some(z)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// One WOFF 1.0 directory entry (`specs.w1_step`).
+fn w1_step(lim: usize, t: &[u8], n: u64, s: (u64, Vec<u64>, Vec<Vec<u8>>)) -> Option<(bool, (u64, Vec<u64>, Vec<Vec<u8>>))>
+    requires { n < 65536 }
+    requires { s.0 ≤ n }
+    requires { length s.1 ≡ s.0 }
+    ensures value { result ≡ specs.w1_step lim t.now n s }
+    ensures within { (r : _) → result ≡ Some r → (r.1.0 ≤ n) × (length r.1.1 ≡ r.1.0) }
+{
+    let (k, mut tags, mut tabs) = s;
+    if n <= k {
+        return Some((true, (k, tags, tabs)));
+    }
+    let tag = u32at(t, 44 + 20 * k);
+    let off = u32at(t, 48 + 20 * k);
+    let cl = u32at(t, 52 + 20 * k);
+    let ol = u32at(t, 56 + 20 * k);
+    if !(off + cl <= t.len() as u64 && cl <= ol && ol <= lim as u64) {
+        return None;
+    }
+    let d = match w1_data(lim, t, off, cl, ol) {
+        None => return None,
+        Some(x) => x,
+    };
+    tags.push(tag);
+    tabs.push(d);
+    Some((false, (k + 1, tags, tabs)))
+}
+
+/// The WOFF 1.0 directory (`run (specs.w1_step lim t n) (n + 1) (0, [], [])`).
+fn w1_dir(lim: usize, t: &[u8], n: u64) -> Option<(u64, Vec<u64>, Vec<Vec<u8>>)>
+    requires { n < 65536 }
+    ensures value { result ≡ specs.run (specs.w1_step lim t.now n) (n + 1) (0, [], []) }
+    ensures within { (r : _) → result ≡ Some r → length r.1 ≤ n }
+{
+    let mut f: u64 = n + 1;
+    let mut cur: (u64, Vec<u64>, Vec<Vec<u8>>) = (0, Vec::new(), Vec::new());
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match w1_step(lim, t, n, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A WOFF 1.0 file (`specs.woff1`).
+fn woff1(lim: usize, t: &[u8]) -> Option<Vec<u8>>
+    requires { length t.now < 4294967296 }
+    ensures value { result ≡ specs.woff1 lim t.now }
+    ensures limited { (s : _) → result ≡ Some s → length s ≤ lim }
+    ensures formed { (s : _) → result ≡ Some s → (specs.dir_ok s ≡ true) × (specs.order_ok s ≡ true) }
+{
+    let len = t.len() as u64;
+    let n = u16at(t, 12);
+    if !(44 <= len && u32at(t, 8) == len && 0 < n && n <= 4096 && u16at(t, 14) == 0 && 44 + 20 * n <= len) {
+        return None;
+    }
+    let (_, tags, tabs) = match w1_dir(lim, t, n) {
+        None => return None,
+        Some(x) => x,
+    };
+    finish(lim, u32at(t, 4), &tags, &tabs)
+}
+
+// ---- WOFF 2.0
+
+/// Known tag i (`get_or specs.known i 0`).
+fn known(i: u64) -> u64
+    ensures value { result ≡ get_or specs.known i 0 }
+    ensures small { result < 4294967296 }
+{
+    at32(&KNOWN, i)
+}
+
+/// Element i of l, 0 past its end.
+fn at32(l: &[u32], i: u64) -> u64
+    ensures value { result ≡ get_or l.now i 0 }
+    ensures small { result < 4294967296 }
+{
+    if i < l.len() as u64 { l[i as usize] as u64 } else { 0 }
+}
+
+/// A directory entry's tag (`specs.w2_tag`).
+fn w2_tag(t: &[u8], p: u64) -> Option<(u64, u64)>
+    requires { length t.now < 4294967296 }
+    ensures value { result ≡ specs.w2_tag t.now p }
+    ensures within { (r : _) → result ≡ Some r → (r.1 ≤ length t.now) × (r.0 < 4294967296) }
+{
+    let len = t.len() as u64;
+    if len <= p {
+        return None;
+    }
+    if u8at(t, p) % 64 == 63 {
+        if p + 5 <= len {
+            return Some((u32at(t, p + 1), p + 5));
+        }
+        return None;
+    }
+    Some((known(u8at(t, p) % 64), p + 1))
+}
+
+/// Whether the table is transformed (`specs.w2_tr`).
+fn w2_tr(tag: u64, v: u64) -> Option<bool>
+    ensures { result ≡ specs.w2_tr tag v }
+{
+    if tag == GLYF || tag == LOCA {
+        if v == 0 {
+            return Some(true);
+        }
+        if v == 3 {
+            return Some(false);
+        }
+        return None;
+    }
+    if v == 0 {
+        return Some(false);
+    }
+    if tag == HMTX && v == 1 {
+        return Some(true);
+    }
+    None
+}
+
+/// The lengths of an entry (`specs.w2_ent`).
+fn w2_ent(t: &[u8], p: u64, tag: u64, tr: bool) -> Option<(Ent, u64)>
+    requires { length t.now < 4294967296 }
+    requires { p ≤ length t.now }
+    requires { tag < 4294967296 }
+    ensures value { result ≡ specs.w2_ent t.now p tag tr }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ length t.now }
+{
+    let len = t.len() as u64;
+    let (ol, p1) = match base128(t, len, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    if tr {
+        let (tl, p2) = match base128(t, len, p1) {
+            None => return None,
+            Some(x) => x,
+        };
+        return Some((Ent { tag: tag as u32, tr: true, ol: ol as u32, tl: tl as u32 }, p2));
+    }
+    Some((Ent { tag: tag as u32, tr: false, ol: ol as u32, tl: ol as u32 }, p1))
+}
+
+/// One directory entry (`specs.w2_step`).
+fn w2_step(t: &[u8], n: u64, s: (u64, Vec<Ent>, u64)) -> Option<(bool, (u64, Vec<Ent>, u64))>
+    requires { length t.now < 4294967296 }
+    requires { s.0 ≤ length t.now }
+    requires { length s.1 ≤ n }
+    requires { n < 65536 }
+    requires { s.2 ≤ length s.1 * 4294967296 }
+    ensures value { result ≡ specs.w2_step t.now n s }
+    ensures within {
+        (r : _) → result ≡ Some r → (r.1.0 ≤ length t.now) × (length r.1.1 ≤ n) × (r.1.2 ≤ length r.1.1 * 4294967296)
+    }
+{
+    let (p, mut ents, tot) = s;
+    if n <= ents.len() as u64 {
+        return Some((true, (p, ents, tot)));
+    }
+    let (tag, p1) = match w2_tag(t, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    let tr = match w2_tr(tag, u8at(t, p) / 64) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (e, p2) = match w2_ent(t, p1, tag, tr) {
+        None => return None,
+        Some(x) => x,
+    };
+    let tl = e.tl as u64;
+    ents.push(e);
+    Some((false, (p2, ents, tot + tl)))
+}
+
+/// The WOFF 2.0 directory (`run (specs.w2_step t n) (n + 1) (48, [], 0)`).
+fn w2_dir(t: &[u8], n: u64) -> Option<(u64, Vec<Ent>, u64)>
+    requires { length t.now < 4294967296 }
+    requires { 48 ≤ length t.now }
+    requires { n < 65536 }
+    ensures value { result ≡ specs.run (specs.w2_step t.now n) (n + 1) (48, [], 0) }
+    ensures within { (r : _) → result ≡ Some r → (r.0 ≤ length t.now) × (length r.1 ≤ n) × (r.2 ≤ length r.1 * 4294967296) }
+{
+    let mut f: u64 = n + 1;
+    let mut cur: (u64, Vec<Ent>, u64) = (48, Vec::new(), 0);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match w2_step(t, n, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// The transform length of entry i (`specs.e_tl`).
+fn tl_at(es: &[Ent], i: u64) -> u64
+    ensures { result ≡ specs.e_tl (get_elem? es.now i) }
+{
+    if i < es.len() as u64 { es[i as usize].tl as u64 } else { 0 }
+}
+
+/// Whether entry i is transformed (`specs.e_tr`).
+fn tr_at(es: &[Ent], i: u64) -> bool
+    ensures { result ≡ specs.e_tr (get_elem? es.now i) }
+{
+    if i < es.len() as u64 { es[i as usize].tr } else { false }
+}
+
+/// The tags (`specs.tags`).
+fn tags_of(es: &[Ent]) -> Vec<u64>
+    ensures value { result ≡ specs.tags es.now }
+    ensures size { length result ≡ length es.now }
+{
+    let mut v: Vec<u64> = Vec::new();
+    for &e in es {
+        v.push(e.tag as u64);
+    }
+    v
+}
+
+/// The index of the entry with this tag (`specs.index`).
+fn index(es: &[Ent], tag: u64) -> u64
+    requires { length es.now < 65536 }
+    ensures { result ≡ specs.index es.now tag }
+{
+    let mut i: u64 = 0;
+    for &e in es {
+        if e.tag as u64 == tag {
+            return i;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// One table's data (`specs.sp_step`).
+fn sp_step(es: &[Ent], d: &[u8], s: (u64, u64, Vec<Vec<u8>>)) -> Option<(bool, (u64, u64, Vec<Vec<u8>>))>
+    requires { s.1 ≤ length d.now }
+    requires { length d.now < 18446744069414584320 }
+    ensures value { result ≡ specs.sp_step es.now d.now s }
+    ensures within { (r : _) → result ≡ Some r → r.1.1 ≤ length d.now }
+{
+    let (i, off, mut out) = s;
+    if es.len() as u64 <= i {
+        return Some((true, (i, off, out)));
+    }
+    let tl = tl_at(es, i);
+    if tl <= d.len() as u64 - off {
+        let mut v: Vec<u8> = Vec::new();
+        push_slice(&mut v, d, off, tl);
+        out.push(v);
+        return Some((false, (i + 1, off + tl, out)));
+    }
+    None
+}
+
+/// The tables' data (`run (specs.sp_step es d) (length es + 1) (0, 0, [])`).
+fn split(es: &[Ent], d: &[u8]) -> Option<(u64, u64, Vec<Vec<u8>>)>
+    requires { length d.now < 18446744069414584320 }
+    requires { length es.now < 65536 }
+    ensures { result ≡ specs.run (specs.sp_step es.now d.now) (length es.now + 1) (0, 0, []) }
+{
+    let mut f: usize = es.len() + 1;
+    let mut cur: (u64, u64, Vec<Vec<u8>>) = (0, 0, Vec::new());
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match sp_step(es, d, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// Sets table i to x, if there is one (`set`).
+fn put_tab(ds: &mut Vec<Vec<u8>>, i: usize, x: Vec<u8>)
+    ensures { ds.new ≡ set ds.old i x }
+{
+    if i < ds.len() {
+        ds[i] = x;
+    }
+}
+
+/// Byte j of the xMin list, 0 past its end (`get_or xm j 0`).
+fn xm_at(xm: &[u64], j: u64) -> u64
+    ensures { result ≡ get_or xm.now j 0 }
+{
+    if j < xm.len() as u64 { xm[j as usize] } else { 0 }
+}
+
+/// One glyph's metrics (`specs.hm_step`).
+fn hm_step(t: &[u8], nhm: u64, ng: u64, xm: &[u64], s: (u64, Vec<u8>)) -> Option<(bool, (u64, Vec<u8>))>
+    requires { ng < 65536 }
+    requires { nhm < 65536 }
+    requires { s.0 ≤ ng }
+    ensures value { result ≡ specs.hm_step t.now nhm ng xm.now s }
+    ensures within { (r : _) → result ≡ Some r → r.1.0 ≤ ng }
+{
+    let (g, mut out) = s;
+    if ng <= g {
+        return Some((true, (g, out)));
+    }
+    let fl = u8at(t, 0);
+    if g < nhm {
+        push16(&mut out, u16at(t, 1 + 2 * g));
+        let l = if fl % 2 == 1 { xm_at(xm, g) } else { u16at(t, 1 + 2 * nhm + 2 * g) };
+        push16(&mut out, l);
+        return Some((false, (g + 1, out)));
+    }
+    let skip: u64 = if fl % 2 == 1 { 0 } else { 2 * nhm };
+    let l = if fl / 2 == 1 { xm_at(xm, g) } else { u16at(t, 1 + 2 * nhm + skip + 2 * (g - nhm)) };
+    push16(&mut out, l);
+    Some((false, (g + 1, out)))
+}
+
+/// The length of a transformed hmtx table (`specs.hm_len`).
+fn hm_len(f: u64, nhm: u64, ng: u64) -> u64
+    requires { ng < 65536 }
+    requires { nhm < 65536 }
+    ensures { result ≡ specs.hm_len f nhm ng }
+{
+    let a: u64 = if f % 2 == 1 { 0 } else { 2 * nhm };
+    let b: u64 = if f / 2 == 1 { 0 } else if nhm <= ng { 2 * (ng - nhm) } else { 0 };
+    1 + 2 * nhm + a + b
+}
+
+/// A transformed hmtx table (`specs.hmtx_rec`).
+fn hmtx_rec(t: &[u8], nhm: u64, ng: u64, xm: &[u64]) -> Option<Vec<u8>>
+    requires { ng < 65536 }
+    requires { nhm < 65536 }
+    ensures { result ≡ specs.hmtx_rec t.now nhm ng xm.now }
+{
+    let fl = u8at(t, 0);
+    if !(0 < t.len() && fl < 4 && 0 < fl && 0 < nhm && nhm <= ng && t.len() as u64 == hm_len(fl, nhm, ng)) {
+        return None;
+    }
+    let mut f: u64 = ng + 1;
+    let mut cur: (u64, Vec<u8>) = (0, Vec::new());
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match hm_step(t, nhm, ng, xm, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            let (_, out) = next;
+            return Some(out);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// Table i, empty past the end (`get_or ds i []`).
+fn tab_at(ds: &[Vec<u8>], i: u64) -> &[u8]
+    ensures { result.now ≡ get_or ds.now i [] }
+{
+    if i < ds.len() as u64 { ds[i as usize].as_slice() } else { &[] }
+}
+
+/// hmtx, when transformed (`specs.w2_hmtx`).
+fn w2_hmtx(es: &[Ent], ds: Vec<Vec<u8>>, xm: &[u64]) -> Option<Vec<Vec<u8>>>
+    requires { length es.now < 65536 }
+    ensures { result ≡ specs.w2_hmtx es.now ds xm.now }
+{
+    let n = es.len() as u64;
+    let hi = index(es, HMTX);
+    if !(hi < n && tr_at(es, hi)) {
+        return Some(ds);
+    }
+    let hh = index(es, HHEA);
+    let mx = index(es, MAXP);
+    if !(hh < n && mx < n && 36 <= tab_at(&ds, hh).len() && 6 <= tab_at(&ds, mx).len()
+         && xm.len() as u64 == u16at(tab_at(&ds, mx), 4)) {
+        return None;
+    }
+    let h = match hmtx_rec(tab_at(&ds, hi), u16at(tab_at(&ds, hh), 34), u16at(tab_at(&ds, mx), 4), xm) {
+        None => return None,
+        Some(x) => x,
+    };
+    let mut ds2 = ds;
+    put_tab(&mut ds2, hi as usize, h);
+    Some(ds2)
+}
+
+/// glyf and loca (`specs.w2_glyf`).
+fn w2_glyf(lim: usize, es: &[Ent], ds: Vec<Vec<u8>>) -> Option<(Vec<Vec<u8>>, Vec<u64>)>
+    requires { length es.now < 65536 }
+    ensures { result ≡ specs.w2_glyf lim es.now ds }
+{
+    let n = es.len() as u64;
+    let gi = index(es, GLYF);
+    let li = index(es, LOCA);
+    if n <= gi && n <= li {
+        return Some((ds, Vec::new()));
+    }
+    let a = tr_at(es, gi);
+    let c = tr_at(es, li);
+    if !(gi < n && li < n && ((a && c) || (!a && !c))) {
+        return None;
+    }
+    if !a {
+        return Some((ds, Vec::new()));
+    }
+    let hi = index(es, HEAD);
+    if !(tl_at(es, li) == 0 && hi < n) {
+        return None;
+    }
+    let src = tab_at(&ds, gi);
+    if src.len() as u64 >= 4294967296 {
+        return None;
+    }
+    let (g, l, xm, fmt) = match glyf_rec(lim, src) {
+        None => return None,
+        Some(x) => x,
+    };
+    if !(54 <= tab_at(&ds, hi).len() && u16at(tab_at(&ds, hi), 50) == fmt) {
+        return None;
+    }
+    let mut ds2 = ds;
+    put_tab(&mut ds2, gi as usize, g);
+    put_tab(&mut ds2, li as usize, l);
+    Some((ds2, xm))
+}
+
+/// A WOFF 2.0 file (`specs.woff2`).
+fn woff2(lim: usize, t: &[u8]) -> Option<Vec<u8>>
+    requires { length t.now < 4294967296 }
+    ensures value { result ≡ specs.woff2 lim t.now }
+    ensures limited { (s : _) → result ≡ Some s → length s ≤ lim }
+    ensures formed { (s : _) → result ≡ Some s → (specs.dir_ok s ≡ true) × (specs.order_ok s ≡ true) }
+{
+    let len = t.len() as u64;
+    let n = u16at(t, 12);
+    if !(48 <= len && u32at(t, 4) != 1953784678 && u32at(t, 8) == len && 0 < n && n <= 4096 && u16at(t, 14) == 0) {
+        return None;
+    }
+    let (p, ents, tot) = match w2_dir(t, n) {
+        None => return None,
+        Some(x) => x,
+    };
+    let tc = u32at(t, 20);
+    if !(p + tc <= len && tot <= lim as u64) {
+        return None;
+    }
+    let mut src: Vec<u8> = Vec::new();
+    push_slice(&mut src, t, p, tc);
+    let data = match brotli::decode(&src, tot as usize) {
+        None => return None,
+        Some(x) => x,
+    };
+    if data.len() as u64 != tot {
+        return None;
+    }
+    let (_, _, raw) = match split(&ents, &data) {
+        None => return None,
+        Some(x) => x,
+    };
+    let (ds, xm) = match w2_glyf(lim, &ents, raw) {
+        None => return None,
+        Some(x) => x,
+    };
+    let ds2 = match w2_hmtx(&ents, ds, &xm) {
+        None => return None,
+        Some(x) => x,
+    };
+    let tags = tags_of(&ents);
+    finish(lim, u32at(t, 4), &tags, &ds2)
+}
+
+/// A WOFF 1.0 or WOFF 2.0 file to the sfnt font it holds, at most `lim` bytes
+/// (`specs.decode`). Its table directory is well formed for `font`: `dir_ok` (TrueType
+/// flavor, every table inside the file with its checksum right), tags ascending, tables 4-byte
+/// aligned.
+pub fn decode(b: &[u8], lim: usize) -> Option<Vec<u8>>
+    ensures value { result ≡ specs.decode lim b.now }
+    ensures limited { (s : _) → result ≡ Some s → length s ≤ lim }
+    ensures formed { (s : _) → result ≡ Some s → (specs.dir_ok s ≡ true) × (specs.order_ok s ≡ true) }
+{
+    let len = b.len() as u64;
+    if !(4 <= len && len < 4294967296) {
+        return None;
+    }
+    let sig = u32at(b, 0);
+    if sig == 2001684038 {
+        return woff1(lim, b);
+    }
+    if sig == 2001684018 {
+        return woff2(lim, b);
+    }
+    None
+}
