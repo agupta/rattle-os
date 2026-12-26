@@ -736,6 +736,23 @@ impl Web {
         if x >= 4096 || y >= 4096 || y + STATUS_H >= h {
             return;
         }
+        // (Wave 57) The page's pointer events (the desktop gives presses only): mouseover/out and
+        // mousemove to the point, mousedown (its default, the focus), mouseup, then the click.
+        let node = match &self.tabs[i].g {
+            Some(gv) => match &gv.page {
+                Some(p) => nav::gpage::node_under(p, x as u32, ((y - BAR_H) as u32).saturating_add(gv.scroll)),
+                None => None,
+            },
+            None => None,
+        };
+        let cy = y - BAR_H;
+        self.tabs[i].s.script_move(node, x, cy);
+        let _ = self.tabs[i].s.script_down(node, x, cy);
+        let _ = self.tabs[i].s.script_up(node, x, cy);
+        self.script_log(i);
+        if i >= self.tabs.len() {
+            return;
+        }
         let click = match &self.tabs[i].g {
             Some(gv) => match &gv.page {
                 Some(p) => self.tabs[i].s.gclick(p, x as u32, ((y - BAR_H) as u32).saturating_add(gv.scroll)),
@@ -760,12 +777,39 @@ impl Web {
                 self.input(n, Input::Key(10));
             }
             Gclick::Script(nd) => {
-                let _ = self.tabs[i].s.script_click(nd);
+                if i < self.tabs.len() {
+                    let _ = self.tabs[i].s.script_click(nd);
+                }
                 self.script_log(i);
                 self.mark(n);
             }
             Gclick::Nothing => {}
         }
+        match self.find(n) {
+            Some(j) => {
+                self.tabs[j].s.script_clicked(node);
+                self.script_log(j);
+            }
+            None => {}
+        }
+    }
+
+    /// (Wave 57) Graphical session i's view (scroll, size) for its page's scripts
+    /// (`Session::script_view`: `scroll` and `resize` events).
+    fn script_view(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let (w, h) = (self.tabs[i].w, self.tabs[i].h);
+        let vh = if h > G_CHROME { h - G_CHROME } else { 0 };
+        let sy = match &self.tabs[i].g {
+            Some(gv) => match &gv.page {
+                Some(_) => gv.scroll as usize,
+                None => return,
+            },
+            None => return,
+        };
+        self.tabs[i].s.script_view(0, sy, w, vh);
     }
 
     /// Sends the picture of every session marked since the last batch.
@@ -1125,7 +1169,24 @@ impl Web {
         if graphical {
             match &input {
                 Input::Key(c) => {
+                    // (Wave 57) The page's key events (from the byte: the desktop gives no
+                    // scancodes): keydown, keypress, keyup, then the key's default action unless
+                    // keydown or keypress was canceled.
+                    let down = nav::events::key_of_byte(*c, true);
+                    let blocked = self.tabs[i].s.script_key(&down);
+                    let up = nav::events::key_of_byte(*c, false);
+                    let _ = self.tabs[i].s.script_key(&up);
+                    self.script_log(i);
+                    if blocked {
+                        self.script_turn(i);
+                        self.mark(n);
+                        return;
+                    }
+                    if i >= self.tabs.len() {
+                        return;
+                    }
                     if self.gscroll_key(i, *c) {
+                        self.script_view(i);
                         return;
                     }
                 }
@@ -1444,6 +1505,7 @@ impl Web {
                     self.input(n, Input::Key(98));
                 }
             }
+            Some(ScriptAsk::Submit(j)) => self.script_submit(i, j),
             None => {}
         }
     }
@@ -1460,6 +1522,42 @@ impl Web {
         }
         self.tabs[i].s.browser.expect(wire::bytes::copy(u.as_slice()));
         let dropped = self.tabs[i].s.begin_wait(u);
+        self.close_load(dropped);
+        if i < self.tabs.len() {
+            let dropped = self.tabs[i].s.images_stop();
+            self.close_load(dropped);
+        }
+        self.mark(n);
+    }
+
+    /// (Wave 57) Session i submits the form of its control j, as a script asked
+    /// (`ScriptAsk::Submit`): as Enter on the control does, without another submit event.
+    fn script_submit(&mut self, i: usize, j: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        let n = self.tabs[i].n;
+        self.prepare(i);
+        if i >= self.tabs.len() {
+            return;
+        }
+        let (dropped, what) = self.tabs[i].s.submit_field(j);
+        let mut line = Vec::new();
+        push_all(&mut line, b"desktop: web ");
+        push_number(&mut line, n);
+        match &what {
+            Some(Ok(sub)) => {
+                push_all(&mut line, if sub.post { b": submit POST " } else { b": submit GET " });
+                push_all(&mut line, sub.url.as_slice());
+                push_all(&mut line, b"\n");
+                self.log(line);
+            }
+            Some(Err(_)) => {
+                push_all(&mut line, b": form refused\n");
+                self.log(line);
+            }
+            None => {}
+        }
         self.close_load(dropped);
         if i < self.tabs.len() {
             let dropped = self.tabs[i].s.images_stop();
@@ -1487,6 +1585,7 @@ impl Web {
                 let n = self.tabs[i].n;
                 self.mark(n);
             }
+            self.script_view(i);
             self.script_log(i);
             self.script_turn(i);
             i += 1;

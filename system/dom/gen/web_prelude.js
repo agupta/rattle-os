@@ -250,6 +250,30 @@ var __ET = {
     this.__unlisten(String(type), f, c);
   },
   dispatchEvent: function (ev) { return __dispatch(this, ev); },
+  // (Wave 57) What a node does by itself: `click()` dispatches a click and, unless canceled,
+  // does its activation (`__activate`); `focus()`, `blur()`; a form's `submit()` (no event),
+  // `requestSubmit()` and `reset()`.
+  click: function () {
+    if (this.__clicking) { return; }
+    this.__clicking = true;
+    var ok = true;
+    try { ok = this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 })); }
+    finally { this.__clicking = false; }
+    if (ok) { __activate(this); }
+  },
+  focus: function () { if (this !== window) { __focus_to(this); } },
+  blur: function () { if (document.activeElement === this) { __focus_to(null); } },
+  submit: function () { __submit_req = this; __submitter = null; },
+  requestSubmit: function (by) { __request_submit(this, by === undefined ? null : by); },
+  reset: function () {
+    if (!this.dispatchEvent(new Event("reset", { bubbles: true, cancelable: true }))) { return; }
+    var els = this.querySelectorAll("input, textarea, select");
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.__dv !== undefined) { el.value = el.__dv; }
+      if (el.__dc !== undefined) { el.checked = el.__dc; }
+    }
+  },
   createEvent: function (name) {
     var C = __ev_kinds[String(name).toLowerCase()];
     if (C === undefined) { throw new Error("NotSupportedError"); }
@@ -502,4 +526,87 @@ class URL {
   get href() { return this.protocol + (this.__special ? "//" + this.host : "") + this.pathname + this.__search + this.hash; }
   toString() { return this.href; }
   toJSON() { return this.href; }
+}
+
+// ---- (Wave 57) Focus, activation, forms, the view.
+// The element focused (`document.activeElement`, an expando of the document): the body at first.
+var __submit_req = null;
+var __submitter = null;
+function __focus_to(el) {
+  var old = document.activeElement;
+  if (old === undefined || old === document.body) { old = null; }
+  if (old === el) { return; }
+  if (old !== null) {
+    old.dispatchEvent(new FocusEvent("blur", { relatedTarget: el }));
+    old.dispatchEvent(new FocusEvent("focusout", { bubbles: true, relatedTarget: el }));
+  }
+  document.activeElement = el === null ? document.body : el;
+  if (el !== null) {
+    el.dispatchEvent(new FocusEvent("focus", { relatedTarget: old }));
+    el.dispatchEvent(new FocusEvent("focusin", { bubbles: true, relatedTarget: old }));
+  }
+}
+// The default action of mousedown at n: the focusable element at or above it gets the focus
+// (none: the body).
+function __focus_from(n) {
+  var el = (n !== null && n.nodeType === 1) ? n.closest("input, select, textarea, button, a[href], [tabindex]") : null;
+  __focus_to(el === undefined ? null : el);
+}
+// Where key events go: the element focused, else the body (else the document).
+function __key_target() {
+  var a = document.activeElement;
+  if (a !== undefined && a !== null) { return a; }
+  return document.body !== null ? document.body : document;
+}
+function __fire_ic(el) {
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}
+function __request_submit(f, by) {
+  if (f.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: by }))) {
+    __submit_req = f; __submitter = by;
+  }
+}
+// A click's activation (the default action of `click()`): a link is followed, a checkbox
+// toggled and a radio button checked (then input and change), a submit button submits its form
+// (a submit event first), a reset button resets it.
+function __activate(el) {
+  if (el === window || el.nodeType !== 1) { return; }
+  var t = el.tagName;
+  var ty = (el.getAttribute("type") || "").toLowerCase();
+  if (t === "A" && el.getAttribute("href") !== null) { location.href = el.getAttribute("href"); return; }
+  if (t === "INPUT") {
+    if (ty === "checkbox") { el.checked = !el.checked; __fire_ic(el); return; }
+    if (ty === "radio") { if (!el.checked) { el.checked = true; __fire_ic(el); } return; }
+    if (ty === "submit" || ty === "image") { var f = el.closest("form"); if (f !== null) { __request_submit(f, el); } return; }
+    if (ty === "reset") { var g = el.closest("form"); if (g !== null) { g.reset(); } return; }
+    return;
+  }
+  if (t === "BUTTON") {
+    var h = el.closest("form");
+    if (h === null) { return; }
+    if (ty === "" || ty === "submit") { __request_submit(h, el); } else if (ty === "reset") { h.reset(); }
+  }
+}
+// The view: scroll position and size (the browser sets them, `dom::set_view`); a scroll fires
+// scroll at the document (bubbling to window), a new size resize at window.
+var scrollX = 0, scrollY = 0, pageXOffset = 0, pageYOffset = 0, innerWidth = 0, innerHeight = 0;
+var __vw_set = false;
+function __view(x, y, w, h) {
+  var sc = x !== scrollX || y !== scrollY, rs = w !== innerWidth || h !== innerHeight;
+  scrollX = x; scrollY = y; pageXOffset = x; pageYOffset = y; innerWidth = w; innerHeight = h;
+  window.scrollX = x; window.scrollY = y; window.pageXOffset = x; window.pageYOffset = y;
+  window.innerWidth = w; window.innerHeight = h; window.outerWidth = w; window.outerHeight = h;
+  var first = !__vw_set;
+  __vw_set = true;
+  if (first) { return; }
+  if (sc) { document.dispatchEvent(new Event("scroll", { bubbles: true })); }
+  if (rs) { window.dispatchEvent(new UIEvent("resize")); }
+}
+// Run by `engine_for` once the host prototype is set (expandos made before it would not see
+// `__ET`): the focus at the body, each control's value and checkedness at load (for `reset`).
+function __init_page() {
+  document.activeElement = document.body;
+  var els = document.querySelectorAll("input, textarea, select");
+  for (var i = 0; i < els.length; i++) { els[i].__dv = els[i].value; els[i].__dc = els[i].checked; }
 }
