@@ -1,0 +1,249 @@
+-- Wave 40: an HTTP cache in memory (RFC 9111), for GET responses, keyed by URL. A browser
+-- session keeps one (`Cache`, `src/cache.rt`): before a GET it asks `lookup` whether a stored
+-- response may be used as it is (`Hit`), must be checked with the server first (`Revalidate`,
+-- with the validators to send), or is of no use (`Miss`); after a response it `store`s it, and
+-- after a 304 it `renew`s the entry and uses the stored response.
+--
+-- Time is a clock in seconds since 1970 (the caller's: `nav` gives `clock_of` of the RTC).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from std.List use foldl
+from Rattle.wire.types use Header, HttpResponse
+from Rattle.wire.specs.Bytes use eq_ci, is_digit, dec_value, is_ows, starts, all, lower
+from Rattle.wire.specs.Cookie use cookie_date
+from Rattle.net.specs.Respond use same
+from Rattle.fetch.types use Entry, Lookup, Hit, Revalidate, Miss
+
+-- ---- Limits
+
+-- At most this many entries; the oldest goes first when a new one needs room.
+abbrev pub MAX_ENTRIES : ℕ
+MAX_ENTRIES = 16
+
+-- A response whose body is longer than this is not stored (so the bodies kept total at most
+-- 16 × 128 KiB = 2 MiB).
+abbrev pub MAX_ENTRY : ℕ
+MAX_ENTRY = 131072
+
+-- ---- Directives (RFC 9111 section 5.2)
+--
+-- A Cache-Control (or Vary) value is a list of directives separated by commas. Each directive is
+-- kept in lower case, with every space and tab dropped (white space around a directive is
+-- allowed; inside one it is not valid, and dropping it is a leniency).
+
+abbrev pub dir_step : List (List ℕ) × List ℕ → ℕ → List (List ℕ) × List ℕ
+dir_step s b = cond (eqb b 44) (s.0 ++ [ s.1 ], []) (cond (is_ows b) s (s.0, s.1 ++ [ lower b ]))
+
+abbrev pub dirs_end : List (List ℕ) × List ℕ → List (List ℕ)
+dirs_end s = s.0 ++ [ s.1 ]
+
+abbrev pub directives : List ℕ → List (List ℕ)
+directives v = dirs_end (foldl dir_step ([], []) v)
+
+-- The directives of every header named n (ignoring case), in order.
+abbrev pub named_dirs : List ℕ → List Header → List (List ℕ)
+named_dirs n [] = []
+named_dirs n (h ∷ hs) = cond (eq_ci h.name n) (directives h.value ++ named_dirs n hs) (named_dirs n hs)
+
+-- Whether directive d is among ds.
+abbrev pub has_dir : List ℕ → List (List ℕ) → Bool
+has_dir d [] = false
+has_dir d (x ∷ xs) = same x d || has_dir d xs
+
+abbrev pub cc_word : List ℕ
+cc_word = [ 99, 97, 99, 104, 101, 45, 99, 111, 110, 116, 114, 111, 108 ]
+
+abbrev pub no_store_word : List ℕ
+no_store_word = [ 110, 111, 45, 115, 116, 111, 114, 101 ]
+
+abbrev pub no_cache_word : List ℕ
+no_cache_word = [ 110, 111, 45, 99, 97, 99, 104, 101 ]
+
+abbrev pub max_age_word : List ℕ
+max_age_word = [ 109, 97, 120, 45, 97, 103, 101, 61 ]
+
+-- `max-age=N` with N of 1 to 15 digits: N.
+abbrev pub age_digits : List ℕ → Option ℕ
+age_digits v = cond (ltb 0 (length v) && leb (length v) 15 && all is_digit v) (Some (dec_value v)) None
+
+abbrev pub age_of : List ℕ → Option ℕ
+age_of d = cond (starts max_age_word d) (age_digits (drop 8 d)) None
+
+abbrev pub or_next : Option ℕ → Option ℕ → Option ℕ
+or_next (Some n) _ = Some n
+or_next None o = o
+
+-- The first `max-age` among the directives.
+abbrev pub first_age : List (List ℕ) → Option ℕ
+first_age [] = None
+first_age (d ∷ ds) = or_next (age_of d) (first_age ds)
+
+-- ---- Header values
+
+-- The value of the first header named n (ignoring case).
+abbrev pub first_named : List ℕ → List Header → Option (List ℕ)
+first_named n [] = None
+first_named n (h ∷ hs) = cond (eq_ci h.name n) (Some h.value) (first_named n hs)
+
+abbrev pub expires_word : List ℕ
+expires_word = [ 101, 120, 112, 105, 114, 101, 115 ]
+
+abbrev pub date_word : List ℕ
+date_word = [ 100, 97, 116, 101 ]
+
+abbrev pub etag_word : List ℕ
+etag_word = [ 101, 116, 97, 103 ]
+
+abbrev pub modified_word : List ℕ
+modified_word = [ 108, 97, 115, 116, 45, 109, 111, 100, 105, 102, 105, 101, 100 ]
+
+abbrev pub vary_word : List ℕ
+vary_word = [ 118, 97, 114, 121 ]
+
+abbrev pub ae_word : List ℕ
+ae_word = [ 97, 99, 99, 101, 112, 116, 45, 101, 110, 99, 111, 100, 105, 110, 103 ]
+
+-- An HTTP date (the three forms, read as `wire`'s `cookie_date` reads them), in seconds.
+abbrev pub dated : Option (List ℕ) → Option ℕ
+dated None = None
+dated (Some v) = cookie_date v
+
+abbrev pub or_empty : Option (List ℕ) → List ℕ
+or_empty None = []
+or_empty (Some v) = v
+
+-- The validators of a stored response (RFC 9110 section 8.8): its ETag and its Last-Modified,
+-- each empty if absent.
+abbrev pub etag_of : List Header → List ℕ
+etag_of hs = or_empty (first_named etag_word hs)
+
+abbrev pub modified_of : List Header → List ℕ
+modified_of hs = or_empty (first_named modified_word hs)
+
+abbrev pub validated : List Header → Bool
+validated hs = ltb 0 (length (etag_of hs)) || ltb 0 (length (modified_of hs))
+
+-- ---- Freshness (RFC 9111 section 4.2.1)
+
+-- The freshness lifetime: `max-age` if a Cache-Control header gives one; else Expires minus
+-- Date (minus the time of the response, `now`, without a Date); else 0. An Expires that does not
+-- parse means already stale (0). Subtraction stops at 0. No heuristic freshness.
+abbrev pub explicit_life : Option ℕ → Option ℕ → Option ℕ → ℕ → ℕ
+explicit_life (Some a) _ _ now = a
+explicit_life None (Some e) (Some d) now = e - d
+explicit_life None (Some e) None now = e - now
+explicit_life None None _ now = 0
+
+abbrev pub lifetime : List Header → ℕ → ℕ
+lifetime hs now =
+    explicit_life (first_age (named_dirs cc_word hs)) (dated (first_named expires_word hs)) (dated (first_named date_word hs)) now
+
+-- Vary (RFC 9111 section 4.1) only on Accept-Encoding, which every request of a fetch sends the
+-- same: any other Vary (`*` included) means the response is not stored.
+abbrev pub vary_ok : List (List ℕ) → Bool
+vary_ok [] = true
+vary_ok (d ∷ ds) = same d ae_word && vary_ok ds
+
+-- A response r to a GET, received at `now`, is stored if: its status is 200; no Cache-Control
+-- says `no-store`; Vary is at most Accept-Encoding; it is entry_fresh for a while or can be checked
+-- (a validator); its body is at most MAX_ENTRY bytes. (`private` is allowed: this cache is
+-- one browser's. `no-cache` is stored, and always checked before use.)
+abbrev pub storable : HttpResponse → ℕ → Bool
+storable r now =
+    eqb r.status 200 && not (has_dir no_store_word (named_dirs cc_word r.headers))
+      && vary_ok (named_dirs vary_word r.headers)
+      && (ltb 0 (lifetime r.headers now) || validated r.headers)
+      && leb (length r.body) MAX_ENTRY
+
+-- ---- Entries
+
+-- The entry for response r to url u, received at `now` over TLS (`tls`) or not.
+abbrev pub entry_of : List ℕ → HttpResponse → ℕ → Bool → Entry
+entry_of u r now tls = record { url = u; resp = r; stored = now; tls = tls }
+
+-- The first entry for url u.
+abbrev pub find : List Entry → List ℕ → Option Entry
+find [] u = None
+find (e ∷ es) u = cond (same e.url u) (Some e) (find es u)
+
+-- Whether entry e may be used without asking at `now`: no Cache-Control says `no-cache`, and
+-- less than its freshness lifetime (`lifetime` of its own headers, as of the time it was
+-- stored) has passed since it was stored or last confirmed by a 304.
+abbrev pub entry_fresh : Entry → ℕ → Bool
+entry_fresh e now = not (has_dir no_cache_word (named_dirs cc_word e.resp.headers)) && ltb now (e.stored + lifetime e.resp.headers e.stored)
+
+-- What to do with entry o for a GET at `now`; `tls`: the request is for an `https:` page, whose
+-- responses may only come from entries fetched over an authenticated connection.
+abbrev pub decide : Option Entry → ℕ → Bool → Lookup
+decide None now tls = Miss
+decide (Some e) now tls =
+    cond (tls && not e.tls) Miss
+      (cond (entry_fresh e now) (Hit e.resp)
+        (cond (validated e.resp.headers) (Revalidate (etag_of e.resp.headers) (modified_of e.resp.headers)) Miss))
+
+abbrev pub lookup : List Entry → List ℕ → ℕ → Bool → Lookup
+lookup es u now tls = decide (find es u) now tls
+
+-- ---- Changes
+
+abbrev pub drop_url : List Entry → List ℕ → List Entry
+drop_url [] u = []
+drop_url (e ∷ es) u = cond (same e.url u) (drop_url es u) (e ∷ drop_url es u)
+
+-- Room for one more: the oldest entry goes if there are MAX_ENTRIES.
+abbrev pub room : List Entry → List Entry
+room es = cond (leb MAX_ENTRIES (length es)) (drop 1 es) es
+
+-- After response r to a GET of u at `now` (over TLS: `tls`): any entry for u goes, and r is
+-- stored, the newest, if `storable`.
+abbrev pub store : List Entry → List ℕ → HttpResponse → ℕ → Bool → List Entry
+store es u r now tls = cond (storable r now) (room (drop_url es u) ++ [ entry_of u r now tls ]) (drop_url es u)
+
+-- After a 304 to a GET of u at `now`: the entry for u is stored again as of now (so its
+-- lifetime counts from now; RFC 9111 section 4.3.4's update of the stored headers from the
+-- 304's is not done).
+abbrev pub renew_one : Entry → List ℕ → ℕ → Entry
+renew_one e u now = cond (same e.url u) (record e { stored = now }) e
+
+abbrev pub renew : List Entry → List ℕ → ℕ → List Entry
+renew [] u now = []
+renew (e ∷ es) u now = renew_one e u now ∷ renew es u now
+
+-- The response a 304 to a GET of u stands for: the stored one, from an entry fetched over TLS
+-- if `tls`.
+abbrev pub after_304 : Option Entry → Bool → Option HttpResponse
+after_304 None tls = None
+after_304 (Some e) tls = cond (tls && not e.tls) None (Some e.resp)
+
+-- ---- What lookups give
+
+-- e is one of the entries.
+abbrev pub MemE : Entry → List Entry → Type 0
+MemE x [] = ⊥
+MemE x (e ∷ es) = (x ≡ e) ⊎ MemE x es
+
+-- A hit: the response r is the stored response of an entry e for url u (e.url is u), received
+-- (or last confirmed) at `e.stored`, and less than the freshness lifetime its own headers give
+-- (`lifetime r.headers e.stored`) has passed since (`now < e.stored + lifetime`); no
+-- Cache-Control of it says `no-cache`; and — for an `https:` page — it was fetched over an
+-- authenticated connection.
+abbrev pub HitOk : List Entry → List ℕ → ℕ → Bool → HttpResponse → Type 0
+HitOk es u now tls r =
+    (e : Entry) × MemE e es × (e.url ≡ u) × (e.resp ≡ r) × (now < e.stored + lifetime r.headers e.stored)
+      × (has_dir no_cache_word (named_dirs cc_word r.headers) ≡ false) × (tls ≡ true → e.tls ≡ true)
+
+-- A revalidation: the validators are those of an entry e for url u (for an `https:` page, one
+-- fetched over an authenticated connection).
+abbrev pub RevalidateOk : List Entry → List ℕ → Bool → List ℕ → List ℕ → Type 0
+RevalidateOk es u tls et m =
+    (e : Entry) × MemE e es × (e.url ≡ u) × (et ≡ etag_of e.resp.headers) × (m ≡ modified_of e.resp.headers)
+      × (tls ≡ true → e.tls ≡ true)
+
+-- After a 304: the response used is the stored response of an entry for url u (for an `https:`
+-- page, one fetched over an authenticated connection).
+abbrev pub RenewOk : List Entry → List ℕ → Bool → HttpResponse → Type 0
+RenewOk es u tls r = (e : Entry) × MemE e es × (e.url ≡ u) × (e.resp ≡ r) × (tls ≡ true → e.tls ≡ true)

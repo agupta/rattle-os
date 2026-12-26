@@ -6,11 +6,11 @@
 //! (`tests/fetch.py`), as no TLS server is written in Rattle.
 
 use crate::machine::forbidden;
-use crate::{quad, Error, Event, Fetch, Params, Secure, Status, Transport};
+use crate::{quad, Cache, Lookup, Error, Event, Fetch, Params, Secure, Status, Transport};
 use net::Identity;
 use stack::{Config, Input, Output, Stack};
 use tcp::State;
-use wire::Header;
+use wire::{Header, HttpResponse};
 
 const RESOLVER: [u8; 4] = [10, 0, 2, 3];
 const DNS_PORT: u16 = 5353;
@@ -768,4 +768,88 @@ fn methods_and_caller_headers() {
         Some(Input::Write(_k, r)) => assert!(same(r, b"PATCH /p HTTP/1.1\r\nHost: 10.0.2.2\r\nUser-Agent: rattle-os\r\nAccept-Encoding: gzip, deflate\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1")),
         _ => assert!(false),
     }
+}
+
+#[partial]
+fn resp(status: u16, hs: &[(&[u8], &[u8])], body: &[u8]) -> HttpResponse {
+    let mut headers = Vec::new();
+    for (n, v) in hs {
+        headers.push(header(n, v));
+    }
+    HttpResponse { status, headers, body: body.to_vec() }
+}
+
+#[partial]
+fn hit_body(c: &Cache, u: &[u8], now: u64, tls: bool) -> Option<Vec<u8>> {
+    match c.lookup(u, now, tls) {
+        Lookup::Hit(r) => Some(r.body),
+        _ => None,
+    }
+}
+
+#[test]
+#[partial]
+/// Wave 40: the cache. max-age hits until it runs out; Expires minus Date; no-store and other
+/// statuses are not stored; no-cache and stale entries with validators are revalidated, and a
+/// 304 renews them; a Vary other than Accept-Encoding is not stored; an entry fetched without
+/// TLS is never used for an `https:` page; there are at most 16 entries, the oldest going.
+fn cache_rules() {
+    let mut c = Cache::new();
+    let a = b"http://h/a";
+    c.store(a, &resp(200, &[(b"Cache-Control", b"public, Max-Age=10")], b"A"), 100, false);
+    assert!(c.len() == 1);
+    assert!(same(&hit_body(&c, a, 100, false).unwrap(), b"A"));
+    assert!(same(&hit_body(&c, a, 109, false).unwrap(), b"A"));
+    assert!(hit_body(&c, a, 110, false).is_none());
+    // fetched over plain HTTP: not for an https: page
+    assert!(hit_body(&c, a, 101, true).is_none());
+    // stale and no validators: a miss
+    match c.lookup(a, 110, false) { Lookup::Miss => {}, _ => assert!(false) }
+    // Expires minus Date
+    let b = b"http://h/b";
+    c.store(b, &resp(200, &[(b"Date", b"Thu, 01 Jan 2026 00:00:00 GMT"), (b"Expires", b"Thu, 01 Jan 2026 00:01:00 GMT")], b"B"), 500, true);
+    assert!(same(&hit_body(&c, b, 559, true).unwrap(), b"B"));
+    assert!(hit_body(&c, b, 560, true).is_none());
+    // not stored: no-store, a 404, Vary: Cookie, no lifetime and no validator
+    let n = b"http://h/n";
+    c.store(n, &resp(200, &[(b"Cache-Control", b"no-store, max-age=99")], b"N"), 0, false);
+    c.store(n, &resp(404, &[(b"Cache-Control", b"max-age=99")], b"N"), 0, false);
+    c.store(n, &resp(200, &[(b"Cache-Control", b"max-age=99"), (b"Vary", b"Cookie")], b"N"), 0, false);
+    c.store(n, &resp(200, &[], b"N"), 0, false);
+    assert!(c.len() == 2);
+    c.store(n, &resp(200, &[(b"Cache-Control", b"max-age=99"), (b"Vary", b"accept-encoding")], b"N"), 0, false);
+    assert!(c.len() == 3);
+    // no-cache with an ETag: always revalidated; a 304 gives the stored response
+    let e = b"http://h/e";
+    c.store(e, &resp(200, &[(b"Cache-Control", b"no-cache"), (b"ETag", b"\"v1\""), (b"Last-Modified", b"Thu, 01 Jan 2026 00:00:00 GMT")], b"E"), 0, false);
+    match c.lookup(e, 0, false) {
+        Lookup::Revalidate(t, m) => {
+            assert!(same(&t, b"\"v1\""));
+            assert!(same(&m, b"Thu, 01 Jan 2026 00:00:00 GMT"));
+        }
+        _ => assert!(false),
+    }
+    assert!(same(&c.renew(e, 5, false).unwrap().body, b"E"));
+    assert!(c.renew(e, 5, true).is_none());
+    assert!(c.renew(b"http://h/none", 5, false).is_none());
+    // a stale max-age entry with a validator is revalidated; a 304 renews it
+    let s = b"http://h/s";
+    c.store(s, &resp(200, &[(b"Cache-Control", b"max-age=5"), (b"ETag", b"x")], b"S"), 0, false);
+    match c.lookup(s, 7, false) { Lookup::Revalidate(_, _) => {}, _ => assert!(false) }
+    assert!(c.renew(s, 7, false).is_some());
+    assert!(same(&hit_body(&c, s, 11, false).unwrap(), b"S"));
+    // a new response replaces the old one
+    c.store(s, &resp(200, &[(b"Cache-Control", b"max-age=5")], b"T"), 20, false);
+    assert!(same(&hit_body(&c, s, 21, false).unwrap(), b"T"));
+    // the bound: 16 entries, the oldest going first
+    let mut i: u8 = 0;
+    while i < 20 {
+        let mut u = b"http://h/many/".to_vec();
+        u.push(97 + i);
+        c.store(&u, &resp(200, &[(b"Cache-Control", b"max-age=100")], b"M"), 30, false);
+        i += 1;
+    }
+    assert!(c.len() == 16);
+    assert!(hit_body(&c, b"http://h/many/a", 31, false).is_none());
+    assert!(hit_body(&c, b"http://h/many/t", 31, false).is_some());
 }
