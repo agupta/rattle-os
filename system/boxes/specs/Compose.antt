@@ -17,9 +17,10 @@ from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, magnitude
 
 from Rattle.boxes.types use
     Len, Style, Ext, TS, Item, Open, OpenX, Close, Text, Image, Img, Frag, BoxPaint, Cur, Frame, St, Layout,
-    IBox, FBox, Piece, Sub, Abs, Rel, Anc, Rect, Nest, DS, TCell, TRow, TScan, Cap, Done, LayY, RowSt
+    IBox, FBox, Piece, Sub, Abs, Rel, Anc, Rect, Nest, DS, TCell, TRow, TScan, Cap, Done, LayY, RowSt,
+    FItem, FScan, FC, FX, FP
 from Rattle.boxes.specs.Metrics use sat, top_px, FM, ext0
-from Rattle.boxes.specs.Width use is_auto, px_of, hpad, vpad, mlv, mrv, mtv, mbv, used_w
+from Rattle.boxes.specs.Width use is_auto, px_of, hpad, vpad, mlv, mrv, mtv, mbv, used_w, wspec, wclamp, hclamp, hspec, content_of
 from Rattle.boxes.specs.Float use fbot, any_meet
 from Rattle.boxes.specs.Inline use bound, ts_of, add_piece, gap_of, l_top, image_piece
 from Rattle.boxes.specs.Flow use step, init, close_n, layout, fl_u, fit_w, nauto, ws_only, blank_paint, f_top, bfc_l, bfc_r
@@ -178,8 +179,8 @@ opened (Img s w h i) = None
 
 abbrev pub kind_of : Style → Ext → ℕ
 kind_of s e =
-    cond (eqb s.display 3) 0 (cond (eqb e.position 2) 2 (cond (eqb e.position 3) 3 (cond (eqb s.display 5) 4
-    (cond (eqb s.display 6) 5 (cond (eqb s.display 11) 6 (cond (leb 7 s.display && leb s.display 10) 7
+    cond (eqb s.display 3) 0 (cond (eqb e.position 2) 2 (cond (eqb e.position 3) 3 (cond (eqb s.display 5 || eqb s.display 12) 4
+    (cond (eqb s.display 6 || eqb s.display 13) 5 (cond (eqb s.display 11) 6 (cond (leb 7 s.display && leb s.display 10) 7
     (cond (eqb s.display 2 && eqb e.float 0) 1 0)))))))
 
 abbrev pub ws_item : Item → Bool
@@ -1058,9 +1059,773 @@ te_sc fm R items lo cw vh ts te sc =
 abbrev pub table_el : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → Layout
 table_el fm R items lo e cw vh ts te = te_sc fm R items lo cw vh ts te (t_scan items lo (close_of items lo e) ts te)
 
+-- ---- Flexbox (wave 65): CSS Flexible Box Layout §9, single- and multi-line ----------------------
+--
+-- A flex container (`display` 12 flex, 13 inline-flex) is laid out by `flex_el` into a layout
+-- whose origin is its border box (as a table's): its children become flex items (`fx_scan`: each
+-- child element, each run of text between them that is not only white space, each replaced item;
+-- `display: none` children dropped; absolutely positioned ones out of flow), measured
+-- (`fx_meas`), put in `order` order (`fx_sort`, stable), broken into lines (`fx_lines`), their
+-- flexible lengths resolved line by line (`fx_resolve`, the §9.7 loop), placed along the main
+-- axis (`fx_mpos`: auto margins, `justify-content`, reverse directions), sized across
+-- (`fx_hcc`, `fx_lcs`, `f_ic`, `fx_lpos`: line cross sizes, `align-content`, `wrap-reverse`) and
+-- across within their lines (`fx_places`: `align-self`, stretch, auto margins); then each is laid
+-- out by a nested run (`R`) at its used size and added, in document order (`fa_step`), and the
+-- container's box goes last. All sizes are cut at 2^40 (`cut40`, `fa`).
+
+abbrev pub isflex : Style → Bool
+isflex s = eqb s.display 12 || eqb s.display 13
+
+abbrev pub fa : ℕ → ℕ → ℕ
+fa a b = cut40 (sa a b)
+
+abbrev pub fmin : ℕ → ℕ → ℕ
+fmin a b = cond (ltb a b) a b
+
+abbrev pub fmax : ℕ → ℕ → ℕ
+fmax a b = cond (ltb a b) b a
+
+-- min-size wins over max-size (CSS 2.1 §10.4).
+abbrev pub fclamp : ℕ → ℕ → ℕ → ℕ
+fclamp mn mx v = fmax mn (fmin v mx)
+
+abbrev pub f40 : ℕ
+f40 = 1099511627776
+
+abbrev pub opt_is : Option ℕ → Bool
+opt_is None = false
+opt_is (Some v) = true
+
+abbrev pub finc : ℕ → ℕ
+finc k = add_ws k 1
+
+-- ---- The items (§4)
+
+abbrev pub ctext : Item → Bool
+ctext (Open s) = false
+ctext (OpenX s e) = false
+ctext Close = false
+ctext (Text t) = true
+ctext (Image w h i) = false
+ctext (Img s w h i) = false
+
+abbrev pub fitem : ℕ → ℕ → Bool → Bool → Style → Ext → FItem
+fitem lo hi el ab s e = record { lo = lo; hi = hi; el = el; abs = ab; s = s; e = e }
+
+abbrev pub fs0 : ℕ → FScan
+fs0 k = record { its = []; next = k; plo = 0; pon = false; pvis = false }
+
+-- The pending anonymous run ends before item k: an item if it shows text.
+abbrev pub fs_end : Style → FScan → ℕ → FScan
+fs_end ts st k = record st {
+    its = cond (st.pon && st.pvis) (st.its ++ [ fitem st.plo k false false ts ext0 ]) st.its; pon = false; pvis = false }
+
+abbrev pub fs_open : ℕ → Style → FScan → ℕ → Style → Ext → ℕ → FScan
+fs_open tend ts st k s e c =
+    cond (eqb s.display 3) (record (fs_end ts st k) { next = aft c tend })
+        (record (fs_end ts st k) {
+            its = (fs_end ts st k).its ++ [ fitem k (aft c tend) true (eqb e.position 2 || eqb e.position 3) s e ];
+            next = aft c tend })
+
+abbrev pub fs_other : Style → FScan → ℕ → Item → FScan
+fs_other ts st k it =
+    cond (ctext it) (record st { plo = cond st.pon st.plo k; pon = true; pvis = st.pvis || not (ws_item it) })
+        (cond (cclose it) st (record (fs_end ts st k) { its = (fs_end ts st k).its ++ [ fitem k (k + 1) false false ts ext0 ] }))
+
+abbrev pub fs_op : List Item → ℕ → Style → FScan → ℕ → Item → Option (Style × Ext) → FScan
+fs_op items tend ts st k it None = fs_other ts st k it
+fs_op items tend ts st k it (Some p) = fs_open tend ts st k p.0 p.1 (close_of items k tend)
+
+abbrev pub fs_with : List Item → ℕ → Style → FScan → ℕ → Option Item → FScan
+fs_with items tend ts st k None = st
+fs_with items tend ts st k (Some it) = fs_op items tend ts st k it (opened it)
+
+abbrev pub fs_step : List Item → ℕ → Style → FScan → ℕ → FScan
+fs_step items tend ts st k = cond (leb st.next k && ltb (length st.its) 4096) (fs_with items tend ts st k (get_elem? items k)) st
+
+-- The flex items of the container opened at item lo whose `Close` is at tend (at most 4096).
+abbrev pub fx_scan : List Item → ℕ → ℕ → Style → FScan
+fx_scan items lo tend ts =
+    fs_end ts (rfold (fs_step items (ce items tend) ts) (fs0 lo) (ts_k0 lo (ce items tend)) (ce items tend - ts_k0 lo (ce items tend)))
+        (ce items tend)
+
+-- ---- The container
+
+-- The used `align-self` (0 stretch, 1 flex-start, 2 flex-end, 3 center, 4 baseline).
+abbrev pub f_al : Ext → FItem → ℕ
+f_al ce it = cond (it.el && not (eqb it.e.align_self 0)) (it.e.align_self - 1) ce.align_items
+
+abbrev pub fi_mg : FItem → Len → ℕ → ℕ
+fi_mg it l iw = cond it.el (px_of l (sat iw)) 0
+
+abbrev pub fi_au : FItem → Len → Bool
+fi_au it l = it.el && is_auto l
+
+abbrev pub fi_hp : FItem → ℕ
+fi_hp it = cond it.el (hpad it.s) 0
+
+abbrev pub fi_vp : FItem → ℕ
+fi_vp it = cond it.el (vpad it.s) 0
+
+-- An item's run: a block formatting context (`ov`) whose root is the item blockified, or a
+-- flex container of its own (mode 2); anonymous and positioned items: a plain run.
+abbrev pub fi_ov : FItem → Bool
+fi_ov it = (it.el && not it.abs) && not (isflex it.s)
+
+abbrev pub fi_mode : FItem → ℕ
+fi_mode it = cond ((it.el && not it.abs) && isflex it.s) 2 0
+
+abbrev pub fi_d : FItem → ℕ
+fi_d it = cond (fi_ov it) 1 0
+
+-- The root style of an item's run: content width w, height h, no margins (the flex layout
+-- places the margin box), min/max cleared (the flex layout clamped already).
+abbrev pub fi_root : Style → ℕ → Len → Style
+fi_root s w h = record s {
+    display = cond (isflex s) 12 1; width = len_px w; height = h; border_box = false;
+    min_width = auto_len; max_width = auto_len; min_height = auto_len; max_height = auto_len;
+    margin_top = px0; margin_bottom = px0; margin_left = px0; margin_right = px0 }
+
+-- Max-content width of an item: its lines unbroken (`fit_w`).
+abbrev pub fi_maxc : FM → List Item → TS → ℕ → FItem → ℕ
+fi_maxc fm items tx w it =
+    cond (ltb it.lo it.hi && leb it.hi (length items))
+        (cond it.el (fit_w fm (ts_of fm it.s it.e) (sat w) (drop (it.lo + 1) (take it.hi items))) (fit_w fm tx (sat w) (drop it.lo (take it.hi items))))
+        0
+
+-- An item's max-content contribution (outer, along the row axis), for an inline-flex's width.
+abbrev pub fi_outw : FM → List Item → TS → ℕ → FItem → ℕ
+fi_outw fm items tx w it = fa (fa (fi_maxc fm items tx w it) (fi_hp it)) (fa (fi_mg it it.s.margin_left w) (fi_mg it it.s.margin_right w))
+
+abbrev pub mw_step : FM → List Item → TS → ℕ → Bool → ℕ → ℕ × ℕ → FItem → ℕ × ℕ
+mw_step fm items tx w row g st it =
+    cond it.abs st
+        (cond row (fa (fa st.0 (cond (eqb st.1 0) 0 g)) (fi_outw fm items tx w it), finc st.1)
+            (fmax st.0 (fi_outw fm items tx w it), finc st.1))
+
+-- The container's max-content inner width: the items side by side with the gaps (row), the
+-- widest (column).
+abbrev pub fx_maxw : FM → List Item → TS → ℕ → Bool → ℕ → List FItem → ℕ
+fx_maxw fm items tx w row g its = (foldl (mw_step fm items tx w row g) (0, 0) its).0
+
+-- The inner width: block-level, the block width (§10.3.3); inline-flex with width auto,
+-- shrink-to-fit without the minimum: min(available, max-content) clamped (as boxes' inline-blocks).
+abbrev pub f_iw : FM → List Item → Style → Ext → ℕ → List FItem → ℕ
+f_iw fm items s ex cw its =
+    cond (eqb s.display 13 && is_auto s.width)
+        (wclamp s cw (fmin (cw - (mlv s cw + mrv s cw + hpad s))
+            (sat (fx_maxw fm items (ts_of fm s ex) cw (ltb ex.flex_dir 2) (px_of ex.col_gap cw) its))))
+        (used_w s cw)
+
+abbrev pub fc_mk : FM → Style → Ext → ℕ → ℕ → Option ℕ → FC
+fc_mk fm s ex lo iw oh = record {
+    s = s; e = ex; tx = ts_of fm s ex; row = ltb ex.flex_dir 2; rev = eqb ex.flex_dir 1 || eqb ex.flex_dir 3;
+    wrap = not (eqb ex.flex_wrap 0); wrev = eqb ex.flex_wrap 2; iw = iw;
+    g = cond (ltb ex.flex_dir 2) (px_of ex.col_gap (sat iw)) (px_of ex.row_gap (sat (opt_or oh 0)));
+    cg = cond (ltb ex.flex_dir 2) (px_of ex.row_gap (sat (opt_or oh 0))) (px_of ex.col_gap (sat iw));
+    ihd = opt_is oh; ih = sat (opt_or oh 0);
+    cx0 = s32 (s.border_left + s.padding_left); cy0 = s32 (s.border_top + s.padding_top); lo = lo }
+
+abbrev pub fl_ctx : FM → List Item → ℕ → ℕ → Style → Ext → List FItem → FC
+fl_ctx fm items lo cw s ex its = fc_mk fm s ex lo (sat (f_iw fm items s ex cw its)) (hspec s false 0)
+
+-- ---- Measuring (§9.2, 9.3): flex base size, hypothetical main size
+
+-- Min-content width (row): the item laid out at width 0, its rightmost edge in its content box.
+abbrev pub fi_minc : Run → ℕ → FC → FItem → ℕ
+fi_minc R vh c it =
+    cond it.el
+        (m1_go true it.lo 0 (R it.lo it.hi 0 vh c.s (cell_root it.s) (root_ext it.e) true false 0).frags - (it.s.border_left + it.s.padding_left))
+        (m1_go false it.lo 0 (R it.lo it.hi 0 vh c.s c.s c.e false false 0).frags)
+
+-- Whether an item stretches across (`align-self` stretch, cross size auto, no auto cross margins).
+abbrev pub fstr : FC → FItem → Bool
+fstr c it =
+    eqb (f_al c.e it) 0
+      && (not it.el
+          || cond c.row ((not (eqb it.s.height.kind 1) && not (is_auto it.s.margin_top)) && not (is_auto it.s.margin_bottom))
+                ((is_auto it.s.width && not (is_auto it.s.margin_left)) && not (is_auto it.s.margin_right)))
+
+abbrev pub fx_of : FC → FItem → ℕ → ℕ → ℕ → ℕ → ℕ → FX
+fx_of c it k base mn mx cr = record {
+    it = it; k = k; base = base; hyp = fclamp mn mx base; mn = mn; mx = mx;
+    fg = cond it.el (fmin it.e.grow 1048576) 0; fs = cond it.el (fmin it.e.shrink 1048576) 100;
+    ms = cond c.row (cond c.rev (fi_mg it it.s.margin_right c.iw) (fi_mg it it.s.margin_left c.iw))
+        (cond c.rev (fi_mg it it.s.margin_bottom c.iw) (fi_mg it it.s.margin_top c.iw));
+    me = cond c.row (cond c.rev (fi_mg it it.s.margin_left c.iw) (fi_mg it it.s.margin_right c.iw))
+        (cond c.rev (fi_mg it it.s.margin_top c.iw) (fi_mg it it.s.margin_bottom c.iw));
+    pp = cond c.row (fi_hp it) (fi_vp it);
+    mas = cond c.row (cond c.rev (fi_au it it.s.margin_right) (fi_au it it.s.margin_left))
+        (cond c.rev (fi_au it it.s.margin_bottom) (fi_au it it.s.margin_top));
+    mae = cond c.row (cond c.rev (fi_au it it.s.margin_left) (fi_au it it.s.margin_right))
+        (cond c.rev (fi_au it it.s.margin_top) (fi_au it it.s.margin_bottom));
+    cs = cond c.row (cond c.wrev (fi_mg it it.s.margin_bottom c.iw) (fi_mg it it.s.margin_top c.iw))
+        (cond c.wrev (fi_mg it it.s.margin_right c.iw) (fi_mg it it.s.margin_left c.iw));
+    ce = cond c.row (cond c.wrev (fi_mg it it.s.margin_top c.iw) (fi_mg it it.s.margin_bottom c.iw))
+        (cond c.wrev (fi_mg it it.s.margin_left c.iw) (fi_mg it it.s.margin_right c.iw));
+    cp = cond c.row (fi_vp it) (fi_hp it);
+    cas = cond c.row (cond c.wrev (fi_au it it.s.margin_bottom) (fi_au it it.s.margin_top))
+        (cond c.wrev (fi_au it it.s.margin_right) (fi_au it it.s.margin_left));
+    cae = cond c.row (cond c.wrev (fi_au it it.s.margin_top) (fi_au it it.s.margin_bottom))
+        (cond c.wrev (fi_au it it.s.margin_left) (fi_au it it.s.margin_right));
+    cross = cr; st = fstr c it; al = f_al c.e it }
+
+-- Row: base = flex-basis (px, % of the inner width), content (max-content), or auto: the width
+-- if given, else max-content. Max: max-width (none: 2^40). Min: min-width, or auto: the
+-- automatic minimum min(min-content, width if given) (0 when `overflow` is not visible), at
+-- most the max (§4.5).
+abbrev pub fb_row : FC → FItem → ℕ → ℕ
+fb_row c it mx0 =
+    cond (it.el && (eqb it.e.basis.kind 1 || eqb it.e.basis.kind 2)) (content_of it.s (hpad it.s) (px_of it.e.basis (sat c.iw)))
+        (cond (it.el && eqb it.e.basis.kind 0) (opt_or (wspec it.s (sat c.iw)) mx0) mx0)
+
+abbrev pub fmx_row : FC → FItem → ℕ
+fmx_row c it = cond (it.el && not (is_auto it.s.max_width)) (cut40 (content_of it.s (hpad it.s) (px_of it.s.max_width (sat c.iw)))) f40
+
+abbrev pub fi_wsp : FC → FItem → Option ℕ
+fi_wsp c it = cond it.el (wspec it.s (sat c.iw)) None
+
+abbrev pub fmn_row : Run → ℕ → FC → FItem → ℕ → ℕ
+fmn_row R vh c it mxm =
+    cond (it.el && not (is_auto it.s.min_width)) (cut40 (content_of it.s (hpad it.s) (px_of it.s.min_width (sat c.iw))))
+        (cond (not it.el || eqb it.e.overflow 0) (fmin (fmin (cut40 (fi_minc R vh c it)) (opt_or (fi_wsp c it) f40)) mxm) 0)
+
+abbrev pub fm_row2 : Run → ℕ → FC → FItem → ℕ → ℕ → ℕ → FX
+fm_row2 R vh c it k b mxm = fx_of c it k b (fmn_row R vh c it mxm) mxm 0
+
+abbrev pub fm_row : FM → Run → List Item → ℕ → FC → FItem → ℕ → FX
+fm_row fm R items vh c it k = fm_row2 R vh c it k (cut40 (fb_row c it (fi_maxc fm items c.tx c.iw it))) (fmx_row c it)
+
+-- Column: first the cross size (width): stretched in a single-line container (the inner width
+-- less margins, clamped), else fit-content (`fl_u`); then the content height at that width.
+abbrev pub col_st : FC → FItem → Bool
+col_st c it = not c.wrap && fstr c it
+
+abbrev pub fcross : FM → List Item → FC → FItem → ℕ
+fcross fm items c it =
+    cond it.el
+        (cond (col_st c it) (wclamp it.s (sat c.iw) (sat c.iw - (mlv it.s (sat c.iw) + mrv it.s (sat c.iw) + hpad it.s)))
+            (cond (ltb it.lo it.hi && leb it.hi (length items)) (fl_u fm (sat c.iw) (ts_of fm it.s it.e) (drop (it.lo + 1) (take it.hi items))) 0))
+        (cond (col_st c it) c.iw (fmin c.iw (fi_maxc fm items c.tx c.iw it)))
+
+abbrev pub fch : Run → ℕ → FC → FItem → ℕ → ℕ
+fch R vh c it w =
+    cond it.el ((R it.lo it.hi (s32 (sa w (hpad it.s))) vh c.s (fi_root it.s w auto_len) (root_ext it.e) (fi_ov it) false (fi_mode it)).height - vpad it.s)
+        (R it.lo it.hi (s32 w) vh c.s c.s c.e false false 0).height
+
+abbrev pub fb_col : FC → FItem → ℕ → ℕ
+fb_col c it ch =
+    cond (it.el && eqb it.e.basis.kind 1) (content_of it.s (vpad it.s) it.e.basis.v)
+        (cond ((it.el && eqb it.e.basis.kind 2) && c.ihd) (content_of it.s (vpad it.s) (px_of it.e.basis (sat c.ih)))
+            (cond ((it.el && eqb it.e.basis.kind 0) && eqb it.s.height.kind 1) (content_of it.s (vpad it.s) it.s.height.v) ch))
+
+abbrev pub fmx_col : FItem → ℕ
+fmx_col it = cond (it.el && eqb it.s.max_height.kind 1) (cut40 (content_of it.s (vpad it.s) it.s.max_height.v)) f40
+
+abbrev pub fmn_col : FItem → ℕ → ℕ → ℕ
+fmn_col it ch mxm =
+    cond (it.el && eqb it.s.min_height.kind 1) (cut40 (content_of it.s (vpad it.s) it.s.min_height.v))
+        (cond (not it.el || eqb it.e.overflow 0)
+            (fmin (fmin ch (cond (it.el && eqb it.s.height.kind 1) (content_of it.s (vpad it.s) it.s.height.v) f40)) mxm) 0)
+
+abbrev pub fm_col3 : FC → FItem → ℕ → ℕ → ℕ → FX
+fm_col3 c it k cr ch = fx_of c it k (cut40 (fb_col c it ch)) (fmn_col it ch (fmx_col it)) (fmx_col it) cr
+
+abbrev pub fm_col2 : Run → ℕ → FC → FItem → ℕ → ℕ → FX
+fm_col2 R vh c it k cr = fm_col3 c it k cr (cut40 (fch R vh c it cr))
+
+abbrev pub fm_col : FM → Run → List Item → ℕ → FC → FItem → ℕ → FX
+fm_col fm R items vh c it k = fm_col2 R vh c it k (cut40 (fcross fm items c it))
+
+abbrev pub fm_one : FM → Run → List Item → ℕ → FC → FItem → ℕ → FX
+fm_one fm R items vh c it k = cond c.row (fm_row fm R items vh c it k) (fm_col fm R items vh c it k)
+
+abbrev pub fm_step : FM → Run → List Item → ℕ → FC → List FX × ℕ → FItem → List FX × ℕ
+fm_step fm R items vh c st it = (cond it.abs st.0 (st.0 ++ [ fm_one fm R items vh c it st.1 ]), finc st.1)
+
+-- The in-flow items, measured, in document order.
+abbrev pub fx_meas : FM → Run → List Item → ℕ → FC → List FItem → List FX
+fx_meas fm R items vh c its = (foldl (fm_step fm R items vh c) ([], 0) its).0
+
+-- ---- `order` (§5.4): a stable insertion sort.
+
+abbrev pub fi_step : FX → List FX × Bool → FX → List FX × Bool
+fi_step x st y = cond (not st.1 && ltb_ℤ x.it.e.order y.it.e.order) ((st.0 ++ [ x ]) ++ [ y ], true) (st.0 ++ [ y ], st.1)
+
+abbrev pub fi_fin : FX → List FX × Bool → List FX
+fi_fin x st = cond st.1 st.0 (st.0 ++ [ x ])
+
+abbrev pub fx_ins : List FX → FX → List FX
+fx_ins v x = fi_fin x (foldl (fi_step x) ([], false) v)
+
+abbrev pub fx_sort : List FX → List FX
+fx_sort xs = foldl fx_ins [] xs
+
+-- ---- Lines (§9.3): greedy; a line holds at least one item.
+
+-- An item's outer main size for main size t.
+abbrev pub fo : ℕ → FX → ℕ
+fo t x = fa (fa (fa t x.ms) x.me) x.pp
+
+-- (lines so far, first item of the current line, its outer size so far, the index).
+abbrev pub LS : Type 0
+LS = List (ℕ × ℕ) × ℕ × ℕ × ℕ
+
+abbrev pub ln_o : ℕ → ℕ → Bool → LS → ℕ → LS
+ln_o im g wrap st o =
+    cond ((ltb st.1 st.3 && wrap) && ltb im (fa (fa st.2 g) o)) (st.0 ++ [ (st.1, st.3) ], st.3, o, finc st.3)
+        (st.0, st.1, cond (eqb st.3 st.1) o (fa (fa st.2 g) o), finc st.3)
+
+abbrev pub ln_step : ℕ → ℕ → Bool → LS → FX → LS
+ln_step im g wrap st x = ln_o im g wrap st (fo x.hyp x)
+
+abbrev pub ln_fin : ℕ → LS → List (ℕ × ℕ)
+ln_fin n st = cond (ltb st.1 n) (st.0 ++ [ (st.1, n) ]) st.0
+
+abbrev pub fx_lines : List FX → ℕ → ℕ → Bool → List (ℕ × ℕ)
+fx_lines xs im g wrap = ln_fin (length xs) (foldl (ln_step im g wrap) ([], 0, 0, 0) xs)
+
+-- ---- Resolving flexible lengths (§9.7), on one line: items a .. b - 1 of xs. The state is the
+-- target main sizes and the frozen flags of all items (lists as long as xs).
+
+abbrev pub RS : Type 0
+RS = List ℕ × List Bool
+
+abbrev pub inl_ab : ℕ → ℕ → ℕ → Bool
+inl_ab a b j = leb a j && ltb j b
+
+-- The gaps of a line.
+abbrev pub gaps : ℕ → ℕ → ℕ → ℕ
+gaps g a b = muldiv g (b - a - 1) 1
+
+abbrev pub sh_step : ℕ → ℕ → ℕ × ℕ → FX → ℕ × ℕ
+sh_step a b st x = (cond (inl_ab a b st.1) (fa st.0 (fo x.hyp x)) st.0, finc st.1)
+
+abbrev pub sum_hyp : List FX → ℕ → ℕ → ℕ
+sum_hyp xs a b = (foldl (sh_step a b) (0, 0) xs).0
+
+-- Frozen at the start (§9.7 step 2): no factor, or the hypothetical size already past the base
+-- size in the direction of flexing.
+abbrev pub fz0 : Bool → FX → Bool
+fz0 gr x = cond gr (eqb x.fg 0 || ltb x.hyp x.base) (eqb x.fs 0 || ltb x.base x.hyp)
+
+abbrev pub ri_step : ℕ → ℕ → Bool → RS × ℕ → FX → RS × ℕ
+ri_step a b gr st x =
+    (cond (inl_ab a b st.1) (set st.0.0 st.1 (cond (fz0 gr x) x.hyp x.base), set st.0.1 st.1 (fz0 gr x)) st.0, finc st.1)
+
+-- The outer sizes of the line: frozen items at their target, the others at their base size;
+-- with the gaps.
+abbrev pub ru_step : ℕ → ℕ → RS → ℕ × ℕ → FX → ℕ × ℕ
+ru_step a b rs st x =
+    (cond (inl_ab a b st.1) (fa st.0 (fo (cond (get_or rs.1 st.1 false) (get_or rs.0 st.1 0) x.base) x)) st.0, finc st.1)
+
+abbrev pub r_used : List FX → ℕ → ℕ → ℕ → RS → ℕ
+r_used xs a b g rs = (foldl (ru_step a b rs) (gaps g a b, 0) xs).0
+
+-- The flex factor: grow, or shrink scaled by the base size; and the factor itself.
+abbrev pub fac : Bool → FX → ℕ
+fac gr x = cond gr x.fg (fmin x.fs 1048576 * cut40 x.base)
+
+abbrev pub raw : Bool → FX → ℕ
+raw gr x = cond gr x.fg x.fs
+
+abbrev pub rf_step : ℕ → ℕ → RS → Bool → Bool → ℕ × ℕ → FX → ℕ × ℕ
+rf_step a b rs gr scaled st x =
+    (cond (inl_ab a b st.1 && not (get_or rs.1 st.1 false)) (sa st.0 (cond scaled (fac gr x) (raw gr x))) st.0, finc st.1)
+
+abbrev pub r_sum : List FX → ℕ → ℕ → RS → Bool → Bool → ℕ
+r_sum xs a b rs gr scaled = (foldl (rf_step a b rs gr scaled) (0, 0) xs).0
+
+-- The last unfrozen item of the line (b if none): it takes the rounding remainder.
+abbrev pub rl_step : ℕ → ℕ → RS → ℕ × ℕ → FX → ℕ × ℕ
+rl_step a b rs st x = (cond (inl_ab a b st.1 && not (get_or rs.1 st.1 false)) st.1 st.0, finc st.1)
+
+abbrev pub r_last : List FX → ℕ → ℕ → RS → ℕ
+r_last xs a b rs = (foldl (rl_step a b rs) (b, 0) xs).0
+
+-- The free space to distribute: what is left (growing) or missing (shrinking); if the factors
+-- of the unfrozen items sum to less than 1, at most that fraction of the initial free space.
+abbrev pub r_free : Bool → ℕ → ℕ → ℕ → ℕ → ℕ
+r_free gr im used free0 sraw =
+    cond (ltb sraw 100) (fmin (cond gr (im - used) (used - im)) (muldiv free0 sraw 100)) (cond gr (im - used) (used - im))
+
+-- An unfrozen item's share of the free space, in proportion to its factor (rounded down).
+abbrev pub r_share : Bool → ℕ → ℕ → FX → ℕ
+r_share gr free sumf x = cond (eqb sumf 0) 0 (muldiv free (fac gr x) sumf)
+
+abbrev pub fro_step : ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → ℕ × ℕ → FX → ℕ × ℕ
+fro_step a b rs gr free sumf last st x =
+    (cond ((inl_ab a b st.1 && not (get_or rs.1 st.1 false)) && not (eqb st.1 last)) (sa st.0 (r_share gr free sumf x)) st.0, finc st.1)
+
+-- The shares of the others; the last unfrozen item's share is the rest.
+abbrev pub r_oth : List FX → ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → ℕ
+r_oth xs a b rs gr free sumf last = (foldl (fro_step a b rs gr free sumf last) (0, 0) xs).0
+
+abbrev pub r_sh : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → FX → ℕ
+r_sh gr free sumf last oth j x = cond (eqb j last) (cond (eqb sumf 0) 0 (free - oth)) (r_share gr free sumf x)
+
+-- The unclamped target and the clamped one.
+abbrev pub r_u : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → FX → ℕ
+r_u gr free sumf last oth j x = cond gr (fa x.base (r_sh gr free sumf last oth j x)) (x.base - r_sh gr free sumf last oth j x)
+
+abbrev pub r_c : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → FX → ℕ
+r_c gr free sumf last oth j x = fclamp x.mn x.mx (r_u gr free sumf last oth j x)
+
+-- The total violation: what clamping added (pos) and took away (neg).
+abbrev pub rv_step : ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → ℕ → Bool → ℕ × ℕ → FX → ℕ × ℕ
+rv_step a b rs gr free sumf last oth up st x =
+    (cond (inl_ab a b st.1 && not (get_or rs.1 st.1 false))
+        (sa st.0 (cond up (r_c gr free sumf last oth st.1 x - r_u gr free sumf last oth st.1 x)
+                     (r_u gr free sumf last oth st.1 x - r_c gr free sumf last oth st.1 x))) st.0, finc st.1)
+
+abbrev pub r_viol : List FX → ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → ℕ → Bool → ℕ
+r_viol xs a b rs gr free sumf last oth up = (foldl (rv_step a b rs gr free sumf last oth up) (0, 0) xs).0
+
+-- Each unfrozen item takes its clamped target; freeze all (no violation), the min violations
+-- (positive total) or the max violations (negative total).
+abbrev pub rn_x : Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → FX → RS → RS
+rn_x gr free sumf last oth pv nv j x rs =
+    (set rs.0 j (r_c gr free sumf last oth j x),
+     set rs.1 j ((eqb pv nv || (ltb nv pv && ltb (r_u gr free sumf last oth j x) (r_c gr free sumf last oth j x)))
+                  || (ltb pv nv && ltb (r_c gr free sumf last oth j x) (r_u gr free sumf last oth j x))))
+
+abbrev pub rn_step : ℕ → ℕ → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → RS × ℕ → FX → RS × ℕ
+rn_step a b gr free sumf last oth pv nv st x =
+    (cond (inl_ab a b st.1 && not (get_or st.0.1 st.1 false)) (rn_x gr free sumf last oth pv nv st.1 x st.0) st.0, finc st.1)
+
+abbrev pub rd_4 : List FX → ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → RS
+rd_4 xs a b rs gr free sumf last oth pv nv = (foldl (rn_step a b gr free sumf last oth pv nv) (rs, 0) xs).0
+
+abbrev pub rd_3 : List FX → ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → ℕ → RS
+rd_3 xs a b rs gr free sumf last oth =
+    rd_4 xs a b rs gr free sumf last oth (r_viol xs a b rs gr free sumf last oth true) (r_viol xs a b rs gr free sumf last oth false)
+
+abbrev pub rd_2 : List FX → ℕ → ℕ → RS → Bool → ℕ → ℕ → ℕ → RS
+rd_2 xs a b rs gr free sumf last = rd_3 xs a b rs gr free sumf last (r_oth xs a b rs gr free sumf last)
+
+abbrev pub rd_1 : List FX → ℕ → ℕ → RS → Bool → ℕ → RS
+rd_1 xs a b rs gr free = rd_2 xs a b rs gr free (r_sum xs a b rs gr true) (r_last xs a b rs)
+
+-- One round of the loop (§9.7 step 4).
+abbrev pub r_round : List FX → ℕ → ℕ → ℕ → ℕ → Bool → ℕ → RS → RS
+r_round xs a b im g gr free0 rs = rd_1 xs a b rs gr (r_free gr im (r_used xs a b g rs) free0 (r_sum xs a b rs gr false))
+
+-- b - a + 1 rounds: each freezes at least one item, or all (a round with every item frozen
+-- changes nothing).
+abbrev pub r_iter : List FX → ℕ → ℕ → ℕ → ℕ → Bool → ℕ → RS → ℕ → RS
+r_iter xs a b im g gr free0 rs j = r_round xs a b im g gr free0 rs
+
+abbrev pub rl_2 : List FX → ℕ → ℕ → ℕ → ℕ → Bool → RS → RS
+rl_2 xs a b im g gr rs0 =
+    rfold (r_iter xs a b im g gr (cond gr (im - r_used xs a b g rs0) (r_used xs a b g rs0 - im))) rs0 0 (finc (b - a))
+
+abbrev pub r_init : List FX → ℕ → ℕ → Bool → RS → RS
+r_init xs a b gr rs = (foldl (ri_step a b gr) (rs, 0) xs).0
+
+abbrev pub rl_1 : List FX → ℕ → ℕ → ℕ → ℕ → Bool → RS → RS
+rl_1 xs a b im g gr rs = rl_2 xs a b im g gr (r_init xs a b gr rs)
+
+-- A line: grow if the outer hypothetical sizes and gaps fall short of the inner main size im.
+abbrev pub r_line : List FX → ℕ → ℕ → RS → ℕ × ℕ → RS
+r_line xs im g rs ab = rl_1 xs ab.0 ab.1 im g (ltb (fa (sum_hyp xs ab.0 ab.1) (gaps g ab.0 ab.1)) im) rs
+
+abbrev pub fpush : List Bool → ℕ → List Bool
+fpush v k = v ++ [ false ]
+
+abbrev pub falses : ℕ → List Bool
+falses n = rfold fpush [] 0 n
+
+-- Every item's target clamped (a no-op for the items of lines: they were frozen clamped).
+abbrev pub rc_step : List ℕ × ℕ → FX → List ℕ × ℕ
+rc_step st x = (set st.0 st.1 (fclamp x.mn x.mx (get_or st.0 st.1 0)), finc st.1)
+
+-- The used main sizes (content box) of the items of xs.
+abbrev pub fx_resolve : List FX → List (ℕ × ℕ) → ℕ → ℕ → List ℕ
+fx_resolve xs lines im g = (foldl rc_step ((foldl (r_line xs im g) (zeros (length xs), falses (length xs)) lines).0, 0) xs).0
+
+-- ---- Main-axis alignment (§9.5, 8.1, 8.2): auto margins take the free space, else
+-- `justify-content`; reverse directions mirrored in max(inner, used).
+
+abbrev pub mu_step : ℕ → ℕ → List ℕ → ℕ × ℕ → FX → ℕ × ℕ
+mu_step a b t st x = (cond (inl_ab a b st.1) (fa st.0 (fo (get_or t st.1 0) x)) st.0, finc st.1)
+
+abbrev pub m_used : List FX → List ℕ → ℕ → ℕ → ℕ → ℕ
+m_used xs t g a b = (foldl (mu_step a b t) (gaps g a b, 0) xs).0
+
+abbrev pub na_step : ℕ → ℕ → ℕ × ℕ → FX → ℕ × ℕ
+na_step a b st x = (cond (inl_ab a b st.1) (add_ws (add_ws st.0 (cond x.mas 1 0)) (cond x.mae 1 0)) st.0, finc st.1)
+
+abbrev pub n_auto : List FX → ℕ → ℕ → ℕ
+n_auto xs a b = (foldl (na_step a b) (0, 0) xs).0
+
+abbrev pub j_off : ℕ → ℕ → ℕ → ℕ
+j_off jc free n =
+    cond (eqb jc 1) free (cond (eqb jc 2) (free / 2) (cond (eqb jc 4 && ltb 0 n) (free / n / 2) (cond (eqb jc 5) (free / sa n 1) 0)))
+
+abbrev pub j_btw : ℕ → ℕ → ℕ → ℕ
+j_btw jc free n =
+    cond (eqb jc 3) (cond (ltb 1 n) (free / (n - 1)) 0) (cond (eqb jc 4 && ltb 0 n) (free / n) (cond (eqb jc 5) (free / sa n 1) 0))
+
+-- (positions, cursor, index): an item's border box starts after its auto start margin's share
+-- and its start margin; the next starts after its end margin, its share, the gap and the
+-- spacing.
+abbrev pub MP : Type 0
+MP = List ℕ × ℕ × ℕ
+
+abbrev pub mp_x : List ℕ → ℕ → ℕ → ℕ → MP → FX → ℕ → MP
+mp_x t g sh btw st x st0 =
+    (set st.0 st.2 st0,
+     fa (fa (fa (fa (fa st0 (fa (get_or t st.2 0) x.pp)) x.me) (cond x.mae sh 0)) g) btw, finc st.2)
+
+abbrev pub mp_step : ℕ → ℕ → List ℕ → ℕ → ℕ → ℕ → MP → FX → MP
+mp_step a b t g sh btw st x =
+    cond (inl_ab a b st.2) (mp_x t g sh btw st x (fa (fa st.1 (cond x.mas sh 0)) x.ms)) (st.0, st.1, finc st.2)
+
+abbrev pub mr_step : ℕ → ℕ → List ℕ → ℕ → List ℕ × ℕ → FX → List ℕ × ℕ
+mr_step a b t mm st x =
+    (cond (inl_ab a b st.1) (set st.0 st.1 (mm - fa (get_or st.0 st.1 0) (fa (get_or t st.1 0) x.pp))) st.0, finc st.1)
+
+abbrev pub ml_4 : List FX → List ℕ → Bool → ℕ → ℕ → ℕ → List ℕ → List ℕ
+ml_4 xs t rev a b mm p = cond rev (foldl (mr_step a b t mm) (p, 0) xs).0 p
+
+abbrev pub ml_3 : List FX → List ℕ → ℕ → Bool → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+ml_3 xs t g rev p a b mm sh off btw = ml_4 xs t rev a b mm (foldl (mp_step a b t g sh btw) (p, off, 0) xs).0
+
+abbrev pub ml_2 : List FX → List ℕ → ℕ → ℕ → Bool → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+ml_2 xs t g jc rev p a b mm free na =
+    ml_3 xs t g rev p a b mm (cond (ltb 0 na && ltb 0 free) (free / na) 0)
+        (cond (ltb 0 na && ltb 0 free) 0 (j_off jc free (b - a))) (cond (ltb 0 na && ltb 0 free) 0 (j_btw jc free (b - a)))
+
+abbrev pub ml_1 : List FX → List ℕ → ℕ → ℕ → ℕ → Bool → List ℕ → ℕ → ℕ → ℕ → List ℕ
+ml_1 xs t im g jc rev p a b used = ml_2 xs t g jc rev p a b (fmax im used) (im - used) (n_auto xs a b)
+
+-- One line's main positions (border-box starts, relative to the content box).
+abbrev pub m_line : List FX → List ℕ → ℕ → ℕ → ℕ → Bool → List ℕ → ℕ × ℕ → List ℕ
+m_line xs t im g jc rev p ab = ml_1 xs t im g jc rev p ab.0 ab.1 (m_used xs t g ab.0 ab.1)
+
+abbrev pub fx_mpos : List FX → List ℕ → List (ℕ × ℕ) → ℕ → ℕ → ℕ → Bool → List ℕ
+fx_mpos xs t lines im g jc rev = foldl (m_line xs t im g jc rev) (zeros (length xs)) lines
+
+-- ---- Cross sizes (§9.4)
+
+-- Hypothetical cross size (content box): row, the item laid out at its used width (its height
+-- if given), clamped by min/max-height; column, its cross size.
+abbrev pub hc_el : Run → ℕ → FC → FItem → ℕ → Option ℕ → ℕ
+hc_el R vh c it t (Some v) = v
+hc_el R vh c it t None =
+    hclamp it.s false 0 ((R it.lo it.hi (s32 (sa t (hpad it.s))) vh c.s (fi_root it.s t auto_len) (root_ext it.e) (fi_ov it) false (fi_mode it)).height - vpad it.s)
+
+abbrev pub hc_one : Run → ℕ → FC → FX → ℕ → ℕ
+hc_one R vh c x t =
+    cond c.row
+        (cut40 (cond x.it.el (hc_el R vh c x.it t (hspec x.it.s false 0)) (R x.it.lo x.it.hi (s32 t) vh c.s c.s c.e false false 0).height))
+        x.cross
+
+abbrev pub hc_step : Run → ℕ → FC → List ℕ → List ℕ × ℕ → FX → List ℕ × ℕ
+hc_step R vh c t st x = (st.0 ++ [ hc_one R vh c x (get_or t st.1 0) ], finc st.1)
+
+abbrev pub fx_hcc : Run → ℕ → FC → List FX → List ℕ → List ℕ
+fx_hcc R vh c xs t = (foldl (hc_step R vh c t) ([], 0) xs).0
+
+-- An item's outer cross size for content cross size v.
+abbrev pub fco : ℕ → FX → ℕ
+fco v x = fa (fa (fa v x.cp) x.cs) x.ce
+
+abbrev pub lc_step : ℕ → ℕ → List ℕ → ℕ × ℕ → FX → ℕ × ℕ
+lc_step a b hcc st x = (cond (inl_ab a b st.1) (fmax st.0 (fco (get_or hcc st.1 0) x)) st.0, finc st.1)
+
+-- A line's cross size: its largest outer hypothetical cross size; a single-line container's
+-- line is its inner cross size if definite, else that clamped by min/max-height (§9.4 step 8).
+abbrev pub lc_go : List FX → List ℕ → ℕ → ℕ → ℕ
+lc_go xs hcc a b = (foldl (lc_step a b hcc) (0, 0) xs).0
+
+abbrev pub lc_one : FC → List FX → List ℕ → ℕ × ℕ → ℕ
+lc_one c xs hcc ab =
+    cond c.wrap (lc_go xs hcc ab.0 ab.1)
+        (cond c.row (cond c.ihd c.ih (hclamp c.s false 0 (sat (lc_go xs hcc ab.0 ab.1)))) c.iw)
+
+abbrev pub lcs_step : FC → List FX → List ℕ → List ℕ → ℕ × ℕ → List ℕ
+lcs_step c xs hcc l ab = l ++ [ lc_one c xs hcc ab ]
+
+abbrev pub fx_lcs : FC → List FX → List ℕ → List (ℕ × ℕ) → List ℕ
+fx_lcs c xs hcc lines = foldl (lcs_step c xs hcc) [] lines
+
+abbrev pub ls_step : ℕ → ℕ × ℕ → ℕ → ℕ × ℕ
+ls_step g st v = (fa (fa st.0 (cond (eqb st.1 0) 0 g)) v, finc st.1)
+
+-- Sizes one after another with gaps g between them.
+abbrev pub lsum : ℕ → List ℕ → ℕ
+lsum g ls = (foldl (ls_step g) (0, 0) ls).0
+
+-- The container's inner cross size: row, its height if definite, else the lines with their gaps,
+-- clamped; column, its inner width.
+abbrev pub f_ic : FC → List ℕ → ℕ
+f_ic c lcs = cond c.row (cond c.ihd c.ih (hclamp c.s false 0 (sat (lsum c.cg lcs)))) c.iw
+
+-- `align-content` (§9.4 step 15, 9.6): a multi-line container's free cross space.
+abbrev pub ac_off : ℕ → ℕ → ℕ → ℕ
+ac_off ac free n =
+    cond (eqb ac 2) free (cond (eqb ac 3) (free / 2) (cond (eqb ac 5 && ltb 0 n) (free / n / 2) (cond (eqb ac 6) (free / sa n 1) 0)))
+
+abbrev pub ac_btw : ℕ → ℕ → ℕ → ℕ
+ac_btw ac free n =
+    cond (eqb ac 4) (cond (ltb 1 n) (free / (n - 1)) 0) (cond (eqb ac 5 && ltb 0 n) (free / n) (cond (eqb ac 6) (free / sa n 1) 0))
+
+-- (positions, sizes, cursor, index): stretch adds free / n to each line, the remainder to the last.
+abbrev pub LP : Type 0
+LP = List ℕ × List ℕ × ℕ × ℕ
+
+abbrev pub lp_v : ℕ → ℕ → LP → ℕ → LP
+lp_v cg btw st v = (st.0 ++ [ st.2 ], st.1 ++ [ v ], fa (fa (fa st.2 v) cg) btw, finc st.3)
+
+abbrev pub lp_step : ℕ → ℕ → ℕ → ℕ → ℕ → LP → ℕ → LP
+lp_step cg n add rem btw st v = lp_v cg btw st (fa v (fa add (cond (eqb (finc st.3) n) rem 0)))
+
+abbrev pub lp_fin : LP → List ℕ × List ℕ
+lp_fin st = (st.0, st.1)
+
+-- In logical order (from the cross-start side; `wrap-reverse` is applied to the items).
+abbrev pub flp_go : FC → List ℕ → ℕ → ℕ → ℕ → List ℕ × List ℕ
+flp_go c lcs ic n free =
+    lp_fin (foldl (lp_step c.cg n (cond ((c.wrap && eqb c.e.align_content 0) && ltb 0 n) (free / n) 0)
+                  (cond ((c.wrap && eqb c.e.align_content 0) && ltb 0 n) (free % n) 0)
+                  (cond c.wrap (ac_btw c.e.align_content free n) 0))
+            ([], [], cond c.wrap (ac_off c.e.align_content free n) 0, 0) lcs)
+
+-- The lines' cross positions and sizes.
+abbrev pub fx_lpos : FC → List ℕ → ℕ → List ℕ × List ℕ
+fx_lpos c lcs ic = flp_go c lcs ic (length lcs) (ic - lsum c.cg lcs)
+
+-- ---- Placing the items across (§9.4 steps 11, 9.6): stretch, auto margins, `align-self`.
+
+abbrev pub al_off : ℕ → ℕ → ℕ
+al_off al free = cond (eqb al 2) free (cond (eqb al 3) (free / 2) 0)
+
+abbrev pub cclamp : FC → FX → ℕ → ℕ
+cclamp c x v = cond x.it.el (cond c.row (hclamp x.it.s false 0 (sat v)) (wclamp x.it.s (sat c.iw) (sat v))) v
+
+abbrev pub fp_mk : FC → FX → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → FP
+fp_mk c x mp t lp ls mm cc =
+    record { mp = mp; mb = fa t x.pp; mc = t; cc = cc; cb = fa cc x.cp;
+             cp = cond c.wrev (mm - fa (fa (fa lp (cond x.st 0 (cond (x.cas && x.cae) ((ls - fco cc x) / 2)
+                                    (cond x.cas (ls - fco cc x) (cond x.cae 0 (al_off x.al (ls - fco cc x))))))) x.cs) (fa cc x.cp))
+                    (fa (fa lp (cond x.st 0 (cond (x.cas && x.cae) ((ls - fco cc x) / 2)
+                                    (cond x.cas (ls - fco cc x) (cond x.cae 0 (al_off x.al (ls - fco cc x))))))) x.cs) }
+
+abbrev pub fp_x : FC → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → FX → ℕ → FP
+fp_x c t mp hcc lp ls mm x j =
+    fp_mk c x (get_or mp j 0) (get_or t j 0) lp ls mm
+        (cond x.st (cut40 (cclamp c x (((ls - x.cs) - x.ce) - x.cp))) (get_or hcc j 0))
+
+abbrev pub fpl_step : FC → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List FP × ℕ → FX → List FP × ℕ
+fpl_step c t mp hcc a b lp ls mm st x =
+    (cond (inl_ab a b st.1) (set st.0 x.k (fp_x c t mp hcc lp ls mm x st.1)) st.0, finc st.1)
+
+abbrev pub fp_lgo : FC → List FX → List ℕ → List ℕ → List ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List FP → List FP
+fp_lgo c xs t mp hcc a b lp ls mm ps = (foldl (fpl_step c t mp hcc a b lp ls mm) (ps, 0) xs).0
+
+abbrev pub fp_line : FC → List FX → List ℕ → List ℕ → List ℕ → List ℕ × List ℕ → ℕ → List FP × ℕ → ℕ × ℕ → List FP × ℕ
+fp_line c xs t mp hcc lps mm st ab =
+    (fp_lgo c xs t mp hcc ab.0 ab.1 (get_or lps.0 st.1 0) (get_or lps.1 st.1 0) mm st.0, finc st.1)
+
+abbrev pub fp0 : FP
+fp0 = record { mp = 0; mb = 0; mc = 0; cp = 0; cc = 0; cb = 0 }
+
+abbrev pub fps0 : List FP → ℕ → List FP
+fps0 v k = v ++ [ fp0 ]
+
+-- Each in-flow item's place, by scan index (n items scanned).
+abbrev pub fx_places : FC → List FX → List ℕ → List ℕ → List ℕ → List (ℕ × ℕ) → List ℕ × List ℕ → ℕ → ℕ → List FP
+fx_places c xs t mp hcc lines lps ic n =
+    (foldl (fp_line c xs t mp hcc lps (fmax ic (lsum c.cg lps.1))) (rfold fps0 [] 0 n, 0) lines).0
+
+-- ---- Laying the items out and the container's box
+
+abbrev pub fp_px : FC → FP → ℕ
+fp_px c p = s32 (c.cx0 + s32 (cond c.row p.mp p.cp))
+
+abbrev pub fp_py : FC → FP → ℕ
+fp_py c p = s32 (c.cy0 + s32 (cond c.row p.cp p.mp))
+
+abbrev pub fp_w : FC → FP → ℕ
+fp_w c p = s32 (cond c.row p.mb p.cb)
+
+abbrev pub fp_rw : FC → FP → ℕ
+fp_rw c p = s32 (cond c.row p.mc p.cc)
+
+abbrev pub fp_rh : FC → FP → ℕ
+fp_rh c p = s32 (cond c.row p.cc p.mc)
+
+abbrev pub fl_one : Run → ℕ → FC → FP → FItem → Layout → Layout
+fl_one R vh c p it l =
+    cond it.abs (add_sub_t l (R it.lo it.hi (s32 c.iw) vh c.s c.s c.e false false 0) c.cx0 c.cy0 1 0 (s32 (sa c.lo 1)) false)
+        (add_sub_t l (R it.lo it.hi (fp_w c p) vh c.s (fi_root it.s (fp_rw c p) (len_px (fp_rh c p))) (root_ext it.e) (fi_ov it) false (fi_mode it))
+            (fp_px c p) (fp_py c p) 1 0 (s32 (sa c.lo 1)) false)
+
+abbrev pub fa_step : Run → ℕ → FC → List FP → Layout × ℕ → FItem → Layout × ℕ
+fa_step R vh c ps st it = (fl_one R vh c (get_or ps st.1 fp0) it st.0, finc st.1)
+
+abbrev pub fl_go : Run → ℕ → FC → List FP → List FItem → Layout → Layout
+fl_go R vh c ps its l = (foldl (fa_step R vh c ps) (l, 0) its).0
+
+abbrev pub fl_end : FC → Layout → ℕ → Layout
+fl_end c l ih = te_bh (record { lay = l; y = 0 }) 0 (s32 (fa c.iw (hpad c.s))) 0 c.lo c.s c.e (s32 (fa ih (vpad c.s)))
+
+abbrev pub fe_9 : Run → ℕ → List FItem → FC → ℕ → List FP → Layout
+fe_9 R vh its c ih ps = fl_end c (fl_go R vh c ps its (record empty_lay { boxes = [ blank_paint ] })) ih
+
+abbrev pub fe_8 : Run → ℕ → List FItem → FC → List FX → ℕ → List (ℕ × ℕ) → List ℕ → List ℕ → List ℕ → List ℕ → ℕ → Layout
+fe_8 R vh its c xs im lines t mp hcc lcs ic =
+    fe_9 R vh its c (cond c.row ic im) (fx_places c xs t mp hcc lines (fx_lpos c lcs ic) ic (length its))
+
+abbrev pub fe_7 : Run → ℕ → List FItem → FC → List FX → ℕ → List (ℕ × ℕ) → List ℕ → List ℕ → List ℕ → Layout
+fe_7 R vh its c xs im lines t mp hcc = fe_8 R vh its c xs im lines t mp hcc (fx_lcs c xs hcc lines) (f_ic c (fx_lcs c xs hcc lines))
+
+abbrev pub fe_6 : Run → ℕ → List FItem → FC → List FX → ℕ → List (ℕ × ℕ) → List ℕ → Layout
+fe_6 R vh its c xs im lines t = fe_7 R vh its c xs im lines t (fx_mpos xs t lines im c.g c.e.justify c.rev) (fx_hcc R vh c xs t)
+
+abbrev pub fe_5 : Run → ℕ → List FItem → FC → List FX → ℕ → List (ℕ × ℕ) → Layout
+fe_5 R vh its c xs im lines = fe_6 R vh its c xs im lines (fx_resolve xs lines im c.g)
+
+abbrev pub fe_4 : Run → ℕ → List FItem → FC → List FX → ℕ → Layout
+fe_4 R vh its c xs im = fe_5 R vh its c xs im (fx_lines xs im c.g c.wrap)
+
+-- The inner main size: row, the inner width; column, the height if definite, else the items'
+-- outer hypothetical sizes with the gaps, clamped by min/max-height (§9.2 step 2, 9.3).
+abbrev pub f_im : FC → List FX → ℕ
+f_im c xs = cond c.row c.iw (cond c.ihd c.ih (cut40 (hclamp c.s false 0 (sat (fa (sum_hyp xs 0 (length xs)) (gaps c.g 0 (length xs)))))))
+
+abbrev pub fe_3 : Run → ℕ → List FItem → FC → List FX → Layout
+fe_3 R vh its c xs = fe_4 R vh its c xs (f_im c xs)
+
+abbrev pub fe_2 : FM → Run → List Item → ℕ → List FItem → FC → Layout
+fe_2 fm R items vh its c = fe_3 R vh its c (fx_sort (fx_meas fm R items vh c its))
+
+abbrev pub fe_1 : FM → Run → List Item → ℕ → ℕ → ℕ → Style → Ext → List FItem → Layout
+fe_1 fm R items lo cw vh s ex its = fe_2 fm R items vh its (fl_ctx fm items lo cw s ex its)
+
+-- THE FLEX CONTAINER opened at item lo (its `Close` before e), laid out at containing width cw
+-- with used style s, ex; ss is its own style (the scan's, for anonymous items).
+unfoldable pub flex_el : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → Style → Layout
+flex_el fm R items lo e cw vh s ex ss = fe_1 fm R items lo cw vh s ex (fx_scan items lo (close_of items lo e) ss).its
+
+abbrev pub fx_op : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → Option (Style × Ext) → Layout
+fx_op fm R items lo e cw vh s ex None = empty_lay
+fx_op fm R items lo e cw vh s ex (Some p) = flex_el fm R items lo e cw vh s ex p.0
+
+abbrev pub fx_with : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → Option Item → Layout
+fx_with fm R items lo e cw vh s ex None = empty_lay
+fx_with fm R items lo e cw vh s ex (Some it) = fx_op fm R items lo e cw vh s ex (opened it)
+
+-- A flex item that is itself a flex container (`drive` mode 2): laid out with the used style
+-- its container gives it (s, ex).
+abbrev pub flex : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Style → Ext → Layout
+flex fm R items lo hi cw vh s ex = cond (ltb lo (ce items hi)) (fx_with fm R items lo (ce items hi) cw vh s ex (get_elem? items lo)) empty_lay
+
+
 abbrev pub tb_op : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Option (Style × Ext) → Layout
 tb_op fm R items lo e cw vh None = empty_lay
-tb_op fm R items lo e cw vh (Some p) = table_el fm R items lo e cw vh p.0 p.1
+tb_op fm R items lo e cw vh (Some p) = cond (isflex p.0) (flex_el fm R items lo e cw vh p.0 p.1 p.0) (table_el fm R items lo e cw vh p.0 p.1)
 
 abbrev pub tb_with : FM → Run → List Item → ℕ → ℕ → ℕ → ℕ → Option Item → Layout
 tb_with fm R items lo e cw vh None = empty_lay
@@ -1207,7 +1972,7 @@ unfoldable pub d_table : FM → Run → List Item → ℕ → ℕ → ℕ → St
 d_table fm R items vh i j s e ds = dt_go fm R items vh i j s e (record ds { st = bound ds.st })
 
 abbrev pub isblk : Style → Bool
-isblk s = (eqb s.display 1 || eqb s.display 4) || eqb s.display 5
+isblk s = ((eqb s.display 1 || eqb s.display 4) || eqb s.display 5) || eqb s.display 12
 
 abbrev pub abs_rec : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Bool → Bool → Style → Abs
 abs_rec lo hi anc sx sy ph blk fixed root = record { lo = lo; hi = hi; anc = anc; sx = sx; sy = sy; ph = ph; blk = blk; fixed = fixed; root = root }
@@ -1310,7 +2075,8 @@ flow_only fm items lo hi w root ovs ove ov =
 abbrev pub drive : FM → ℕ → List Item → Run
 drive fm zero items lo hi w vh root ovs ove ov top mode = flow_only fm items lo hi w root ovs ove ov
 drive fm (suc f) items lo hi w vh root ovs ove ov top mode =
-    cond (eqb mode 1) (table fm (drive fm f items) items lo hi w vh) (dflow fm (drive fm f items) items lo hi w vh root ovs ove ov top)
+    cond (eqb mode 1) (table fm (drive fm f items) items lo hi w vh)
+        (cond (eqb mode 2) (flex fm (drive fm f items) items lo hi w vh ovs ove) (dflow fm (drive fm f items) items lo hi w vh root ovs ove ov top))
 
 abbrev pub drive_s : FM → ℕ → List Item → Run
 drive_s fm f items lo hi w vh root ovs ove ov top mode = drive fm (suc f) items lo hi w vh root ovs ove ov top mode
