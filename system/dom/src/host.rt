@@ -241,6 +241,9 @@ impl DomHost {
             max_items,
             net: Net { loc: Vec::new(), cookie: Vec::new(), sets: Vec::new(), go: None, act: 0, out: Vec::new(), next: 0 },
             waits: Vec::new(),
+            store: Store { local: Vec::new(), session: Vec::new(), dirty: false, sdirty: false },
+            ready: b"loading".to_vec(),
+            seed: 88172645463325252,
         }
     }
 
@@ -522,6 +525,9 @@ impl DomHost {
             if y == 0 && eq(k, b"location") {
                 return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(L_REL)));
             }
+            if y == 0 {
+                return self.doc_get(k);
+            }
             return self.node_get(y, k);
         }
         if y == W_REL {
@@ -534,7 +540,7 @@ impl DomHost {
             if eq(k, b"history") {
                 return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(H_REL)));
             }
-            return Reply::RUndef;
+            return win_get(self, k);
         }
         if y == E_REL {
             return self.ev_get(k);
@@ -565,6 +571,142 @@ impl DomHost {
         }
         if y == L_REL {
             return loc_get(self.net.loc.as_slice(), k);
+        }
+        if y == LS_REL {
+            return self.store_get(false, k);
+        }
+        if y == SS_REL {
+            return self.store_get(true, k);
+        }
+        Reply::RUndef
+    }
+
+    /// (Wave 54) The document's own properties (`specs.doc_get`): `readyState` and the
+    /// collections `forms`, `images`, `scripts`, `links`; any other is node 0's.
+    fn doc_get(&self, k: &[u8]) -> Reply
+        ensures { result ≡ specs.doc_get self.now k.now }
+    {
+        if eq(k, b"readyState") {
+            return Reply::RStr(copy(self.ready.as_slice()));
+        }
+        if eq(k, b"forms") {
+            return rlist(self.dom.by_tag(0, b"form").as_slice());
+        }
+        if eq(k, b"images") {
+            return rlist(self.dom.by_tag(0, b"img").as_slice());
+        }
+        if eq(k, b"scripts") {
+            return rlist(self.dom.by_tag(0, b"script").as_slice());
+        }
+        if eq(k, b"links") {
+            return rlist(self.dom.by_tag(0, b"a").as_slice());
+        }
+        self.node_get(0, k)
+    }
+
+    /// (Wave 54) The pairs of `localStorage` (s false) or `sessionStorage` (`specs.area`).
+    fn area(&self, s: bool) -> &Vec<Pair>
+        ensures { result.now ≡ specs.area self.now s }
+    {
+        if s { &self.store.session } else { &self.store.local }
+    }
+
+    /// (Wave 54) The pairs set to ps and noted as changed (`specs.with_area`).
+    fn put_area(&mut self, s: bool, ps: Vec<Pair>)
+        ensures { self.new ≡ specs.with_area self.old s ps }
+    {
+        if s {
+            self.store.session = ps;
+            self.store.sdirty = true;
+        } else {
+            self.store.local = ps;
+            self.store.dirty = true;
+        }
+    }
+
+    /// (Wave 54) Reading `storage.k` (`specs.store_get`).
+    fn store_get(&self, s: bool, k: &[u8]) -> Reply
+        ensures { result ≡ specs.store_get self.now s k.now }
+    {
+        let ps = self.area(s);
+        if eq(k, b"length") {
+            return Reply::RVal(Value::VNum(float::from_u64(ps.len() as u64).bits));
+        }
+        match st_find(ps.as_slice(), k) {
+            Some(v) => Reply::RStr(v),
+            None => Reply::RUndef,
+        }
+    }
+
+    /// (Wave 54) Whether k set to v stays within the limits (`specs.store_fits`).
+    fn store_fits(&self, s: bool, k: &[u8], v: &[u8]) -> bool
+        ensures { result ≡ specs.store_fits (specs.area self.now s) k.now v.now }
+    {
+        let ps = self.area(s);
+        if k.len() > STORE_KEY || v.len() > STORE_VALUE {
+            return false;
+        }
+        match st_find(ps.as_slice(), k) {
+            Some(_) => true,
+            None => ps.len() < STORE_ITEMS,
+        }
+    }
+
+    /// (Wave 54) k set to v in the pairs (`st_set`), noted as changed.
+    fn store_put(&mut self, s: bool, k: &[u8], v: &[u8])
+        ensures { self.new ≡ specs.with_area self.old s (specs.st_set (specs.area self.old s) k.now v.now) }
+    {
+        let old = if s { core::mem::replace(&mut self.store.session, Vec::new()) } else { core::mem::replace(&mut self.store.local, Vec::new()) };
+        let ps = st_set(old, k, v);
+        self.put_area(s, ps);
+    }
+
+    /// (Wave 54) Writing `storage.k = v` (`specs.store_set`).
+    fn store_set(&mut self, s: bool, k: &[u8], v: &[u8])
+        ensures { self.new ≡ specs.store_set self.old s k.now v.now }
+    {
+        if eq(k, b"length") {
+            return;
+        }
+        if self.store_fits(s, k, v) {
+            self.store_put(s, k, v);
+        }
+    }
+
+    /// (Wave 54) The storage methods (`specs.store_method`).
+    fn store_method(&mut self, s: bool, m: &[u8], args: &[Value], strs: &[Vec<u8>]) -> Reply
+        ensures { (self.new, result) ≡ specs.store_method self.old s m.now args.now strs.now }
+    {
+        let a0 = text(argn(args, 0), strs);
+        if eq(m, b"getItem") {
+            return match st_find(self.area(s).as_slice(), a0.as_slice()) {
+                Some(v) => Reply::RStr(v),
+                None => Reply::RVal(Value::VNull),
+            };
+        }
+        if eq(m, b"setItem") {
+            let a1 = text(argn(args, 1), strs);
+            if self.store_fits(s, a0.as_slice(), a1.as_slice()) {
+                self.store_put(s, a0.as_slice(), a1.as_slice());
+                return Reply::RUndef;
+            }
+            return Reply::RThrow(b"QuotaExceededError".to_vec());
+        }
+        if eq(m, b"removeItem") {
+            let old = if s { core::mem::replace(&mut self.store.session, Vec::new()) } else { core::mem::replace(&mut self.store.local, Vec::new()) };
+            let ps = st_drop(old, a0.as_slice());
+            self.put_area(s, ps);
+            return Reply::RUndef;
+        }
+        if eq(m, b"clear") {
+            self.put_area(s, Vec::new());
+            return Reply::RUndef;
+        }
+        if eq(m, b"key") {
+            return match st_key(self.area(s).as_slice(), argn(args, 0)) {
+                Some(v) => Reply::RStr(v),
+                None => Reply::RVal(Value::VNull),
+            };
         }
         Reply::RUndef
     }
@@ -725,6 +867,14 @@ impl DomHost {
         }
         if y == L_REL && eq(k, b"href") {
             self.go_to(text(v, strs));
+            return;
+        }
+        if y == LS_REL {
+            let t = text(v, strs);
+            self.store_set(false, k, t.as_slice());
+        } else if y == SS_REL {
+            let t = text(v, strs);
+            self.store_set(true, k, t.as_slice());
         }
     }
 
@@ -1031,6 +1181,12 @@ impl DomHost {
             return Reply::RUndef;
         }
         if !(y >= ST_BASE && y < ST_BASE + CL_BASE) {
+            if y == LS_REL {
+                return self.store_method(false, m, args, strs);
+            }
+            if y == SS_REL {
+                return self.store_method(true, m, args, strs);
+            }
             return Reply::RUndef;
         }
         let n = y - ST_BASE;
@@ -1100,8 +1256,37 @@ impl Host for DomHost {
         if id == ID_FETCH {
             return self.fetch_send(args, strs);
         }
+        if id == ID_RANDOM {
+            let s = rand_next(self.seed);
+            self.seed = s;
+            let one = float::F64 { bits: 4607182418800017408 };
+            let x = float::F64 { bits: 4607182418800017408 | (s >> 12) };
+            return Reply::RVal(Value::VNum(float::sub(x, one).bits));
+        }
         Reply::RUndef
     }
+}
+
+/// (Wave 54) The next state of `Math.random`'s generator (`specs.rand_next`: xorshift64).
+pub fn rand_next(s: u64) -> u64
+    ensures { result ≡ specs.rand_next s }
+{
+    let a = s ^ (s << 13);
+    let b = a ^ (a >> 7);
+    b ^ (b << 17)
+}
+
+/// (Wave 54) Properties of `window` beyond `document`, `location` and `history` (`specs.win_get`).
+fn win_get(h: &DomHost, k: &[u8]) -> Reply
+    ensures { result ≡ specs.win_get h.now k.now }
+{
+    if eq(k, b"localStorage") {
+        return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(LS_REL)));
+    }
+    if eq(k, b"sessionStorage") {
+        return Reply::RVal(Value::VHost(HOST_OBJ.saturating_add(SS_REL)));
+    }
+    Reply::RUndef
 }
 
 /// (Wave 38) The part of `location` named k (`specs.loc_get`): the first pair with that name.

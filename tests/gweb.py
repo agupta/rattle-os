@@ -21,11 +21,14 @@ the back button (e), f forward with its scroll position, the pointer on a link (
 with the padlock (secure); a form: a click on a checkbox (checked), a click on a text field and
 typing (typing), Enter submitting (the server's POST body checked; joined); a scripted page as its
 script built it (script0), a click on a box with a listener (script1), a click on a button whose
-listener prevents the submit (script2). Then build/desktop.elf on a disk with the faces: F5 opens a
+listener prevents the submit (script2); (wave 54) a page that counts its visits in localStorage
+(store1), then q (the profile saved) and a second boot on the same disk, where the page counts its
+second visit (store2: localStorage came back from the profile). Then build/desktop.elf on a disk with the faces: F5 opens a
 graphical window, a page is loaded (desk-a) and a link clicked (desk-b); the window's contents are
-compared the same way (but the desk's pointer and resize grip). `--desktop-only` runs that part.
+compared the same way (but the desk's pointer and resize grip). `--desktop-only` runs that part;
+`--no-store` skips the second boot.
 
-The serial log is build/gweb.log. Exit status 0 on a pass.
+The serial logs are build/gweb.log and build/gweb-boot2.log. Exit status 0 on a pass.
 """
 import hashlib, importlib.util, os, re, struct, subprocess, sys, threading, time
 sys.dont_write_bytecode = True
@@ -93,8 +96,15 @@ SCRIPT = (b"<!doctype html><html><head><title>Scripted</title><style>body{font-f
           b"document.getElementById(\"go\").addEventListener(\"click\", function (e) {\n"
           b"  e.preventDefault(); document.getElementById(\"h\").textContent = \"Changed by a click\"; console.log(\"button clicked\"); });\n"
           b"</script>\n</body></html>")
+# (Wave 54) localStorage across a reboot: each load counts its visits in localStorage.
+STORE = (b"<!doctype html><html><head><title>Stored</title><style>body{font-family:sans-serif;font-size:22px}"
+         b" h1{color:#1c71d8}</style></head><body><h1 id=\"h\">%s</h1><p>This count is kept in localStorage.</p>\n<script>\n"
+         b"var n = Number(localStorage.getItem(\"visits\") || 0) + 1;\n"
+         b"localStorage.setItem(\"visits\", String(n));\n"
+         b"document.getElementById(\"h\").textContent = \"Visit \" + n + \" of this page\";\n"
+         b"</script>\n</body></html>")
 ITEMS = b"".join(b"<p>Item %d of the list</p>" % i for i in (1, 2, 3))
-EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"),
+EXTRA = {"/script.html": SCRIPT % (b"Not built", b"", b"box", b"Click this box"), "/store.html": STORE % b"Not counted",
          "/long.html": LONG, "/links.html": LINKS, "/form.html": FORM % (b" placeholder=\"Your name\"", b"")}
 
 
@@ -118,6 +128,8 @@ VARIANTS = {
     "/script.html?built": SCRIPT % (b"Built by a script", ITEMS, b"box", b"Click this box"),
     "/script.html?card": SCRIPT % (b"Built by a script", ITEMS, b"box on", b"The box was clicked"),
     "/script.html?go": SCRIPT % (b"Changed by a click", ITEMS, b"box on", b"The box was clicked"),
+    "/store.html?1": STORE % b"Visit 1 of this page",
+    "/store.html?2": STORE % b"Visit 2 of this page",
     "/form.html?checked": FORM % (b" placeholder=\"Your name\"", b" checked"),
     "/form.html?ada": FORM % (b" placeholder=\"Your name\" value=\"Ada\"", b" checked"),
 }
@@ -480,8 +492,17 @@ def shown(rig, url, extra=""):
 
 def load(rig, url):
     rig.keys(["g"] + web.typed(url) + ["ret"])
-    if rig.wait(r"^gweb: (got|failed) " + re.escape(url)) is None:
+    got = rig.wait(r"^gweb: (got|failed) " + re.escape(url))
+    if got is None:
         return False
+    if got.startswith("gweb: got "):
+        # The layout can come more than `quiet`'s 2.5 s after the page (a profile save or a
+        # script in between): wait for it, without failing if it never names this address.
+        rx = re.compile(r"^gweb: laid out " + re.escape(url) + " ")
+        for _ in range(200):
+            if any(rx.search(l) for l in rig.lines[rig.mark:]):
+                break
+            time.sleep(0.1)
     rig.quiet()
     return True
 
@@ -613,6 +634,35 @@ def session(rig, server, tls):
     check(check_dump(rig, "script2", "/script.html?go", cu, False, True, False, status=b"control: Enter type or press", focus="go"),
           "dump script2: the heading changed by the button's listener (no submit)")
     check(not any(r.startswith(b"GET /never") for r in server.requests), "the prevented submit sent nothing")
+
+    # 6 (wave 54): a page that counts its visits in localStorage; quitting saves the profile, and
+    # the second boot (store_session) finds the count.
+    su = SITE + "/store.html"
+    check(load(rig, su), "loaded %s" % su)
+    check(check_dump(rig, "store1", "/store.html?1", su, False, True, False), "dump store1: the first visit counted by localStorage")
+    return results
+
+
+def store_session(rig, server, tls):
+    """(Wave 54) The second boot on the same disk: the page's localStorage came back from the
+    profile, so its script counts a second visit."""
+    results = []
+
+    def check(good, what):
+        results.append((good, what))
+        print(("  ok: " if good else "FAIL gweb: ") + what)
+        return good
+
+    rig.move(1016, 758)
+    su = SITE + "/store.html"
+    check(load(rig, su), "boot 2: loaded %s" % su)
+    # Just after a boot the first layout can come more than `quiet`'s 2.5 s after the page:
+    # wait for the frame that shows it.
+    check(rig.wait(r"^gweb: shown .* target " + re.escape(su) + r" .* height [1-9]") is not None,
+          "boot 2: the page was laid out and shown")
+    rig.quiet()
+    check(check_dump(rig, "store2", "/store.html?2", su, False, True, False),
+          "dump store2: after the reboot, localStorage had the first visit (the second counted)")
     return results
 
 
@@ -787,27 +837,9 @@ def desktop_session(server, tls, disk):
     return results
 
 
-def main():
-    os.makedirs(OUT, exist_ok=True)
-    log_path = "build/gweb.log"
-    disk = "build/gweb-disk.img"
-    qemulock.hold()
-    ders, chains = tlsrig.make_certs()
-    disk_image(disk, ders)
-    if "--desktop-only" in sys.argv:
-        server = Server()
-        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
-        disk_image("build/gweb-desk-disk.img", ders)
-        rs = desktop_session(server, tls, "build/gweb-desk-disk.img")
-        ok = bool(rs) and all(g for g, _ in rs)
-        print("PASS gweb (desktop)" if ok else "FAIL gweb (desktop)")
-        return 0 if ok else 1
-    try:
-        server = Server()
-        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
-    except OSError as e:
-        print("FAIL gweb: can't listen (%s)" % e)
-        return 1
+def gweb_boot(disk, server, tls, steps, log_path):
+    """Boots build/gweb.elf on `disk`, runs `steps(rig, server, tls)`, quits with q; closes the
+    servers. Returns whether it ran and quit, the steps' results and the serial lines."""
     net, stop, relayer = network(server, tls)
     sock = "build/gweb.qmp"
     cmd = ["timeout", "1500", "qemu-system-x86_64", "-cpu", "max", "-smp", "1", "-m", "256M",
@@ -837,7 +869,7 @@ def main():
         if rig.wait(r"^gweb: ready", 120) is None:
             ok = False
         else:
-            results = session(rig, server, tls)
+            results = steps(rig, server, tls)
             rig.keys(["q"])
             ok = rig.wait(r"^gweb: bye") is not None and ok
             time.sleep(1)
@@ -855,6 +887,43 @@ def main():
         for t in tls.values():
             t.close()
         log.close()
+    return ok, results, lines
+
+
+def main():
+    os.makedirs(OUT, exist_ok=True)
+    log_path = "build/gweb.log"
+    disk = "build/gweb-disk.img"
+    qemulock.hold()
+    ders, chains = tlsrig.make_certs()
+    disk_image(disk, ders)
+    if "--desktop-only" in sys.argv:
+        server = Server()
+        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+        disk_image("build/gweb-desk-disk.img", ders)
+        rs = desktop_session(server, tls, "build/gweb-desk-disk.img")
+        ok = bool(rs) and all(g for g, _ in rs)
+        print("PASS gweb (desktop)" if ok else "FAIL gweb (desktop)")
+        return 0 if ok else 1
+    try:
+        server = Server()
+        tls = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+    except OSError as e:
+        print("FAIL gweb: can't listen (%s)" % e)
+        return 1
+    ok, results, lines = gweb_boot(disk, server, tls, session, log_path)
+    if ok and "--no-store" not in sys.argv:
+        # (Wave 54) A second boot on the same disk (the profile saved at quit).
+        try:
+            server2 = Server()
+            tls2 = {8443: tlsrig.TlsServer(8443, *chains["rsa"], tls_pages())}
+        except OSError as e:
+            print("FAIL gweb: can't listen (%s)" % e)
+            return 1
+        ok2, results2, lines2 = gweb_boot(disk, server2, tls2, store_session, "build/gweb-boot2.log")
+        ok = ok and ok2
+        results += results2
+        lines += lines2
     if ok and "--no-desktop" not in sys.argv:
         desk_disk = "build/gweb-desk-disk.img"
         disk_image(desk_disk, ders)

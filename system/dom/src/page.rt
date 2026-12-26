@@ -154,8 +154,8 @@ const PRELUDE: &[u8] = b"function __dom_flags(o) { if (typeof o !== \"object\" |
 /// through a host function, and its answer comes back through `net_done`. (Wave 41) Promises,
 /// their job queue and `JSON.parse` are the engine's: `fetch` returns the engine promise of
 /// `__fetch` (`Engine::bind_async`, bound by `engine_for`), which `net_done` settles with a
-/// `Response` (`__response`) or, for a failed or refused request, a promise rejected with a
-/// `TypeError` (`__fail`); XHR goes through `__net` and its handlers are called by `net_done`
+/// `Response` (`__response`) or, for a failed or refused request, (wave 54) rejects with a
+/// `TypeError` made by `__type_error` (`Engine::reject`); XHR goes through `__net` and its handlers are called by `net_done`
 /// (`__net_done`).
 const NET_PRELUDE: &[u8] = b"function Headers(t) { this.__t = t; }\n\
 Headers.prototype.get = function (n) {\n\
@@ -180,7 +180,7 @@ function Response(st, hd, body, url) {\n\
 Response.prototype.text = function () { return Promise.resolve(this.__b); };\n\
 Response.prototype.json = function () { var b = this.__b; return new Promise(function (res) { res(JSON.parse(b)); }); };\n\
 function __response(st, hd, body, url) { return new Response(st, hd, body, url); }\n\
-function __fail(why) { return Promise.reject(new TypeError(\"Failed to fetch: \" + why)); }\n\
+function __type_error(why) { return new TypeError(\"Failed to fetch: \" + why); }\n\
 var __pending = [];\n\
 function __headers_text(h) {\n\
   if (h === undefined || h === null) { return \"\"; }\n\
@@ -293,11 +293,20 @@ pub fn engine_for(limits: Limits, host: DomHost) -> Option<Engine<DomHost>>
     if !e.set_global(b"location", Value::VHost(HOST_OBJ.saturating_add(L_REL))) || !e.set_global(b"history", Value::VHost(HOST_OBJ.saturating_add(H_REL))) {
         return None;
     }
+    // (Wave 54) The page's storage.
+    if !e.set_global(b"localStorage", Value::VHost(HOST_OBJ.saturating_add(LS_REL))) || !e.set_global(b"sessionStorage", Value::VHost(HOST_OBJ.saturating_add(SS_REL))) {
+        return None;
+    }
     match e.run_more(PRELUDE) {
         Outcome::Finished => {}
         _ => return None,
     }
     match e.run_more(NET_PRELUDE) {
+        Outcome::Finished => {}
+        _ => return None,
+    }
+    // (Wave 54) The web globals.
+    match e.run_more(crate::webprelude::WEB_PRELUDE) {
         Outcome::Finished => {}
         _ => return None,
     }
@@ -404,12 +413,8 @@ fn run_at(e: &mut Engine<DomHost>, x: usize, typ: &[u8], flags: &[usize], captur
                 }
                 let mut args = Vec::new();
                 args.push(Value::VHost(HOST_OBJ.saturating_add(E_REL)));
-                let (o, _) = e.call(f, args);
-                match error_line(&o, b"listener") {
-                    Some(line) => errors.push(line),
-                    None => {}
-                }
-                if exhausted(&o) {
+                let (o, _) = e.enter_call(f, args);
+                if after_entry(e, &o, b"listener", errors) {
                     return true;
                 }
                 if e.st.host.ev.immediate {
@@ -455,12 +460,8 @@ pub fn run_timers(e: &mut Engine<DomHost>, max: usize, errors: &mut Vec<Vec<u8>>
         }
         let f = e.st.host.timers[b].f;
         end_timer(e, b);
-        let (o, _) = e.call(f, Vec::new());
-        match error_line(&o, b"timer") {
-            Some(line) => errors.push(line),
-            None => {}
-        }
-        if exhausted(&o) {
+        let (o, _) = e.enter_call(f, Vec::new());
+        if after_entry(e, &o, b"timer", errors) {
             return true;
         }
         rounds += 1;
@@ -478,12 +479,8 @@ pub fn run_timer(e: &mut Engine<DomHost>, b: usize, errors: &mut Vec<Vec<u8>>) -
     }
     let f = e.st.host.timers[b].f;
     end_timer(e, b);
-    let (o, _) = e.call(f, Vec::new());
-    match error_line(&o, b"timer") {
-        Some(line) => errors.push(line),
-        None => {}
-    }
-    exhausted(&o)
+    let (o, _) = e.enter_call(f, Vec::new());
+    after_entry(e, &o, b"timer", errors)
 }
 
 /// Runs a page: its tree (`parse`), then each inline `<script>` in order in one engine (external
@@ -523,24 +520,13 @@ pub fn load_page(limits: PageLimits, page: &[u8]) -> (Option<Engine<DomHost>>, P
             out.external.push(copy(s.text.as_slice()));
             continue;
         }
-        let o = e.run_more(s.text.as_slice());
         out.ran = out.ran.saturating_add(1);
-        match error_line(&o, b"script") {
-            Some(line) => out.errors.push(line),
-            None => {}
-        }
-        if exhausted(&o) {
+        if run_script(&mut e, s.text.as_slice(), &mut out.errors) {
             out.exhausted = true;
             return (Some(e), out);
         }
     }
-    let (_, x) = dispatch(&mut e, 0, b"DOMContentLoaded", &mut out.errors);
-    if x {
-        out.exhausted = true;
-        return (Some(e), out);
-    }
-    let (_, x) = dispatch_window(&mut e, b"load", &mut out.errors);
-    if x {
+    if load_end(&mut e, &mut out.errors) {
         out.exhausted = true;
     }
     (Some(e), out)
@@ -585,6 +571,31 @@ pub fn take_net(e: &mut Engine<DomHost>) -> Net
     out
 }
 
+/// (Wave 54) The page's storage: `localStorage`'s pairs become `local` (the browser's for the
+/// page's origin) and `sessionStorage`'s `session`, neither noted as changed.
+pub fn set_store(e: &mut Engine<DomHost>, local: Vec<Pair>, session: Vec<Pair>)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.store = Store { local, session, dirty: false, sdirty: false };
+    let _ = e.swap_host(h);
+}
+
+/// (Wave 54) The storage scripts changed since the browser last looked: a copy of
+/// `localStorage`'s pairs if a script changed them, and of `sessionStorage`'s; both are then
+/// noted as unchanged.
+pub fn take_store(e: &mut Engine<DomHost>) -> (Option<Vec<Pair>>, Option<Vec<Pair>>)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    let l = if h.store.dirty { Some(crate::store::copy_pairs(h.store.local.as_slice())) } else { None };
+    let s = if h.store.sdirty { Some(crate::store::copy_pairs(h.store.session.as_slice())) } else { None };
+    h.store.dirty = false;
+    h.store.sdirty = false;
+    let _ = e.swap_host(h);
+    (l, s)
+}
+
 /// (Wave 38) `document.cookie` becomes `cookie` (the browser's cookies for the page after the
 /// scripts set some).
 pub fn set_cookie_text(e: &mut Engine<DomHost>, cookie: Vec<u8>)
@@ -596,12 +607,13 @@ pub fn set_cookie_text(e: &mut Engine<DomHost>, cookie: Vec<u8>)
 }
 
 /// (Wave 38) Runs the promise jobs queued. (Wave 41) They are the engine's microtask queue
-/// (`Engine::run_jobs`): every entry into the engine that ends normally drains it already, so this
-/// runs only what is left: the jobs after one that threw (each such job gives a line `promise job:
-/// uncaught: …`, and the drain goes on with the next, at most as many rounds as there were jobs
-/// waiting), or those a budget cut short (after the steps the caller added; the job running when
-/// the budget ran out left the queue when it started and is not resumed). True if a budget ran
-/// out (the jobs still waiting stay for the next call).
+/// (`Engine::run_jobs`). (Wave 54) Every entry dom makes ends with this (`after_entry`): it runs
+/// the jobs left after an entry (each job that throws gives a line `promise job: uncaught: …`, and
+/// the drain goes on with the next, at most as many rounds as there were jobs waiting), or those
+/// a budget cut short (after the steps the caller added; script's wave 43 puts a cut job back at
+/// the head of the queue, or rejects its reaction's promise), then writes each rejection nobody
+/// handled to the log as `Uncaught (in promise) TEXT` (`unhandled`). True if a budget ran out
+/// (the jobs still waiting stay for the next call).
 pub fn drain(e: &mut Engine<DomHost>, errors: &mut Vec<Vec<u8>>) -> bool
     ensures spent { specs.Spent e.old.st e.new.st }
 {
@@ -617,7 +629,52 @@ pub fn drain(e: &mut Engine<DomHost>, errors: &mut Vec<Vec<u8>>) -> bool
             return true;
         }
     }
+    unhandled(e);
     false
+}
+
+/// (Wave 54) What follows an entry into the engine that ran script code without its drain
+/// (`Engine::enter_script`, `Engine::enter_call`; script's README, "What dom should call"): the
+/// entry's own error line (`what: uncaught: …`, `what: syntax error`, a budget), then, unless a
+/// budget ran out or the source did not parse, the microtask queue (`drain`: each job that throws
+/// gives its own line `promise job: uncaught: …`, and the drain goes on with the next), then the
+/// rejections nobody handled, each a console line `Uncaught (in promise) TEXT` (`unhandled`).
+/// True if a budget ran out.
+fn after_entry(e: &mut Engine<DomHost>, o: &Outcome, what: &[u8], errors: &mut Vec<Vec<u8>>) -> bool
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    match error_line(o, what) {
+        Some(line) => errors.push(line),
+        None => {}
+    }
+    if exhausted(o) {
+        return true;
+    }
+    match o {
+        Outcome::Syntax(_) => return false,
+        _ => {}
+    }
+    drain(e, errors)
+}
+
+/// (Wave 54) The rejections nobody handled (`Engine::take_unhandled`: none while jobs wait), each
+/// written to the page's log as the line `Uncaught (in promise) TEXT`, as a browser's console
+/// prints it (the log goes to the console line).
+fn unhandled(e: &mut Engine<DomHost>)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let ts = e.take_unhandled();
+    if ts.len() == 0 {
+        return;
+    }
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    for t in ts.as_slice() {
+        let mut line = copy(b"Uncaught (in promise) ");
+        line.extend_from_slice(t.as_slice());
+        line.push(10);
+        h.put_log(line.as_slice());
+    }
+    let _ = e.swap_host(h);
 }
 
 /// (Wave 41) The promise `fetch` handed out for request `id`, if it still waits (it is taken off
@@ -674,13 +731,14 @@ fn call_global(e: &mut Engine<DomHost>, name: &[u8], args: Vec<Value>) -> (Outco
 
 /// (Wave 38) The answer to request `id`: its status (0: refused or failed, `why` says why),
 /// headers (`Name: value` lines), body and final address. (Wave 41) A request of `fetch`: its
-/// promise (`waits`) is settled (`Engine::settle`) with a `Response` (`__response`), or for status
-/// 0 with a promise rejected with a `TypeError` `Failed to fetch: why` (`__fail`; the engine's
-/// `settle` can reject only with an `Error` of a message, so the promise adopts that one: two jobs
-/// more before its reactions run, and nothing else is in the queue then), and the reactions run
-/// in ECMAScript's order. A request of `XMLHttpRequest`: its handlers are called (`__net_done`,
-/// through `Engine::call`), then the jobs they queued run. An id that waits for nothing changes
-/// nothing. True if a budget ran out.
+/// promise (`waits`) is settled (`Engine::settle`) with a `Response` (`__response`); (wave 54) for
+/// status 0 it is rejected (`Engine::reject`) with the `TypeError` `Failed to fetch: why` itself
+/// (`__type_error`; wave 41 settled it with a rejected promise to adopt, two jobs more). The
+/// reactions run in ECMAScript's order; a reaction job that throws is reported as a job's
+/// (`promise job: …`), then the rejections nobody handled (`after_entry`). A request of
+/// `XMLHttpRequest`: its handlers are called (`__net_done`, `Engine::enter_call`), then the jobs
+/// they queued run (`after_entry`). An id that waits for nothing changes nothing. True if a
+/// budget ran out.
 pub fn net_done(e: &mut Engine<DomHost>, id: usize, status: usize, headers: &[u8], body: &[u8], url: &[u8], why: &[u8], errors: &mut Vec<Vec<u8>>) -> bool
     ensures spent { specs.Spent e.old.st e.new.st }
 {
@@ -689,7 +747,7 @@ pub fn net_done(e: &mut Engine<DomHost>, id: usize, status: usize, headers: &[u8
         Some(p) => {
             let made = if status == 0 {
                 if push_str(e, &mut args, why) {
-                    call_global(e, b"__fail", args)
+                    call_global(e, b"__type_error", args)
                 } else {
                     (Outcome::OutOfHeap, Value::VUndef)
                 }
@@ -703,39 +761,43 @@ pub fn net_done(e: &mut Engine<DomHost>, id: usize, status: usize, headers: &[u8
             };
             let (o, v) = made;
             match o {
-                Outcome::Finished => e.settle(p, Reply::RVal(v)),
-                other => other,
+                Outcome::Finished => {}
+                other => return after_entry(e, &other, b"fetch", errors),
             }
+            // (Wave 54) A failed request rejects the promise with the `TypeError` itself
+            // (`Engine::reject`); an answer fulfils it with the `Response`. Either drains the
+            // queue: its outcome is the jobs'.
+            let jo = if status == 0 { e.reject(p, v) } else { e.settle(p, Reply::RVal(v)) };
+            return after_entry(e, &jo, b"promise job", errors);
         }
         None => {
             args.push(num(id));
             args.push(num(status));
             if push_str(e, &mut args, headers) && push_str(e, &mut args, body) && push_str(e, &mut args, url) && push_str(e, &mut args, why) {
-                let (o, _) = call_global(e, b"__net_done", args);
-                o
+                match e.global(b"__net_done") {
+                    Some(f) => {
+                        let (o, _) = e.enter_call(f, args);
+                        o
+                    }
+                    None => Outcome::OutOfHeap,
+                }
             } else {
                 Outcome::OutOfHeap
             }
         }
     };
-    match error_line(&o, b"fetch") {
-        Some(line) => errors.push(line),
-        None => {}
-    }
-    exhausted(&o)
+    after_entry(e, &o, b"fetch", errors)
 }
 
-/// (Wave 38) Runs one script's text in the page's engine (`Engine::run_more`); a line for it
-/// goes to `errors` if it threw or did not parse. True if a budget ran out.
+/// (Wave 38) Runs one script's text in the page's engine; a line for it goes to `errors` if it
+/// threw or did not parse. (Wave 54) `Engine::enter_script`, then `after_entry`: the jobs it
+/// queued (a job's error is reported as a job's) and the rejections nobody handled. True if a
+/// budget ran out.
 pub fn run_script(e: &mut Engine<DomHost>, text: &[u8], errors: &mut Vec<Vec<u8>>) -> bool
     ensures spent { specs.Spent e.old.st e.new.st }
 {
-    let o = e.run_more(text);
-    match error_line(&o, b"script") {
-        Some(line) => errors.push(line),
-        None => {}
-    }
-    exhausted(&o)
+    let o = e.enter_script(text);
+    after_entry(e, &o, b"script", errors)
 }
 
 /// (Wave 38) The last stage of a page's load: `DOMContentLoaded` (at the document, bubbling to
@@ -743,12 +805,32 @@ pub fn run_script(e: &mut Engine<DomHost>, text: &[u8], errors: &mut Vec<Vec<u8>
 pub fn load_end(e: &mut Engine<DomHost>, errors: &mut Vec<Vec<u8>>) -> bool
     ensures spent { specs.Spent e.old.st e.new.st }
 {
+    set_ready(e, b"interactive");
     let (_, x) = dispatch(e, 0, b"DOMContentLoaded", errors);
     if x {
         return true;
     }
+    set_ready(e, b"complete");
     let (_, x) = dispatch_window(e, b"load", errors);
     x
+}
+
+/// (Wave 54) `Math.random`'s generator starts from `seed` (made odd, so never 0).
+pub fn set_seed(e: &mut Engine<DomHost>, seed: u64)
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.seed = seed | 1;
+    let _ = e.swap_host(h);
+}
+
+/// (Wave 54) `document.readyState` becomes `t`.
+fn set_ready(e: &mut Engine<DomHost>, t: &[u8])
+    ensures spent { specs.Spent e.old.st e.new.st }
+{
+    let mut h = e.swap_host(DomHost::new(Dom::new(1, 1), 0, 0));
+    h.ready = copy(t);
+    let _ = e.swap_host(h);
 }
 
 /// `run_page`, then a `click` dispatched at the element with each id in `clicks` in turn (ids

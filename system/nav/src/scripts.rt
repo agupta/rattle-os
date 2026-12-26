@@ -233,6 +233,18 @@ fn merged(old: &[(Vec<u8>, Vec<u8>)], now: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8
     out
 }
 
+/// Wave 54: the seed of a page's `Math.random`: the clock mixed with the first 8 bytes of the
+/// session's entropy, if any.
+fn seed_of(now: u64, entropy: &[[u8; 32]]) -> u64 {
+    let mut seed: u64 = now ^ 0x9e37_79b9_7f4a_7c15;
+    if entropy.len() > 0 {
+        let r = &entropy[0];
+        seed = seed ^ (r[0] as u64) ^ ((r[1] as u64) << 8) ^ ((r[2] as u64) << 16) ^ ((r[3] as u64) << 24)
+            ^ ((r[4] as u64) << 32) ^ ((r[5] as u64) << 40) ^ ((r[6] as u64) << 48) ^ ((r[7] as u64) << 56);
+    }
+    seed
+}
+
 impl Session {
     /// Wave 29: runs the scripts of the page shown, if it is the HTML page last noted from a
     /// response (`page_html`, same address and depth) and has a script that runs
@@ -273,10 +285,21 @@ impl Session {
         }
         let loc = crate::scriptnet::loc_pairs(self.browser.target());
         let cookie = crate::scriptnet::cookie_text(&self.jar, self.now, self.browser.target());
-        let e = match dom::load_start(page_limits(), self.page_html.as_slice(), loc, cookie) {
+        let mut e = match dom::load_start(page_limits(), self.page_html.as_slice(), loc, cookie) {
             Some(e) => e,
             None => return false,
         };
+        // Wave 54: the engine's clock is the RTC's (`Date.now()`, `new Date()`).
+        let wall = self.now.saturating_mul(1000);
+        let _ = e.set_time(wall);
+        // Wave 54: the page's storage, its origin's only (`page_pairs`).
+        let origin = crate::persist::origin_of(self.browser.target());
+        let local = crate::persist::page_pairs(&self.persist, self.browser.target());
+        let session = crate::persist::session_pairs(self.sstore.as_slice(), self.browser.target());
+        dom::set_store(&mut e, local, session);
+        // Wave 54: `Math.random` (and `crypto`) from the session's entropy and clock.
+        let seed = seed_of(self.now, self.entropy.as_slice());
+        dom::set_seed(&mut e, seed);
         let source = copy(self.page_html.as_slice());
         let url = copy(self.browser.target());
         let mut texts: Vec<Vec<u8>> = Vec::new();
@@ -319,7 +342,7 @@ impl Session {
         self.images_for = copy(url.as_slice());
         self.images_depth = self.browser.depth();
         let depth = self.browser.depth();
-        self.script = Some(Scripted { engine: e, url, depth, last: Vec::new(), taken: 0, errors, clock: 0, base: None, starts: Vec::new(), source, alert: None });
+        self.script = Some(Scripted { engine: e, url, depth, last: Vec::new(), taken: 0, errors, clock: 0, base: None, starts: Vec::new(), source, alert: None, wall, origin });
         let _ = self.run_ready();
         let mut sc = match mem::replace(&mut self.script, None) {
             Some(sc) => sc,
@@ -953,6 +976,8 @@ impl Session {
         };
         sc.base = Some(base);
         sc.clock = now.saturating_sub(base);
+        // Wave 54: the engine's clock moves with the page's.
+        let _ = sc.engine.set_time(sc.wall.saturating_add(sc.clock as u64));
         let mut ran = false;
         // Wave 41: promise jobs a budget cut short go on first, with this tick's steps.
         if sc.engine.pending_jobs() > 0 {

@@ -395,6 +395,43 @@ fn page_async_network() {
     assert!(full.len() > 30 && &full.as_slice()[..30] == b"<p id=\"p\">apples,pears</p><scr");
 }
 
+/// Wave 54: the engine hand-over (script's wave 43): a job that throws is reported as a job's,
+/// not the script's; a rejection nobody handles is a console line `Uncaught (in promise) TEXT`;
+/// a failed fetch rejects with a real `TypeError` value; `Date.now()` reads the clock set.
+#[test]
+#[partial]
+fn page_engine_handover() {
+    let page = b"<script>queueMicrotask(function () { throw new Error('job'); }); Promise.reject(new RangeError('nobody')); var p = fetch('/x'); var seen = ''; p.catch(function (e) { seen = (e instanceof TypeError) + ' ' + e.message; });</script>";
+    let lim = limits();
+    let mut e = match load_start(lim, page, Vec::new(), Vec::new()) {
+        Some(e) => e,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut errors = Vec::new();
+    let scripts = scripts_of(page);
+    assert!(scripts.len() == 1);
+    assert!(!run_script(&mut e, scripts[0].text.as_slice(), &mut errors));
+    assert!(errors.len() == 1 && errors[0].as_slice() == b"promise job: uncaught: Error: job");
+    assert!(e.st.host.log.as_slice() == b"Uncaught (in promise) RangeError: nobody\n");
+    let net = take_net(&mut e);
+    assert!(net.out.len() == 1);
+    assert!(!net_done(&mut e, net.out[0].id, 0, b"", b"", b"http://h/x", b"refused", &mut errors));
+    assert!(errors.len() == 1);
+    assert!(e.set_time(1700000000123));
+    assert!(!run_script(&mut e, b"console.log(seen); console.log(Date.now(), new Date().toISOString());", &mut errors));
+    assert!(errors.len() == 1);
+    assert!(e.st.host.log.as_slice() == b"Uncaught (in promise) RangeError: nobody\ntrue Failed to fetch: refused\n1700000000123 2023-11-14T22:13:20.123Z\n");
+    // A listener that throws: its error is the listener's; the job it queued still runs.
+    assert!(!run_script(&mut e, b"window.addEventListener('x', function () { Promise.resolve().then(function () { console.log('after'); }); throw new Error('l'); });", &mut errors));
+    let (_, x) = dispatch_window(&mut e, b"x", &mut errors);
+    assert!(!x);
+    assert!(errors.len() == 2 && errors[1].as_slice() == b"listener: uncaught: Error: l");
+    assert!(e.st.host.log.len() > 6 && &e.st.host.log.as_slice()[e.st.host.log.len() - 6..] == b"after\n");
+}
+
 /// Wave 41: promise jobs a budget cut short wait in the engine's queue (`pending_jobs`); after
 /// more steps `drain` runs them. The job that was running when the budget ran out is not resumed
 /// (it left the queue when it started): nine of the ten jobs finish.
@@ -414,7 +451,8 @@ fn page_jobs_resume() {
     let scripts = scripts_of(page);
     assert!(scripts.len() == 1);
     assert!(run_script(&mut e, scripts[0].text.as_slice(), &mut errors));
-    assert!(errors.len() == 1 && errors[0].as_slice() == b"script: out of steps");
+    // (Wave 54) The script itself finished; the jobs it queued ran out of steps: a job's line.
+    assert!(errors.len() == 1 && errors[0].as_slice() == b"promise job: out of steps");
     let left = e.pending_jobs();
     assert!(left > 0 && left < 10);
     // No steps: the drain runs out at once and the jobs stay.
@@ -424,7 +462,9 @@ fn page_jobs_resume() {
     assert!(!drain(&mut e, &mut errors));
     assert!(e.pending_jobs() == 0);
     assert!(!run_script(&mut e, b"console.log(out.length);", &mut errors));
-    assert!(e.st.host.log.as_slice() == b"9\n");
+    // (Wave 54) The cut job's reaction promise was rejected (script's wave 43) and nobody
+    // handled it: the console line a browser prints, then the count.
+    assert!(e.st.host.log.as_slice() == b"Uncaught (in promise) RangeError: Promise job cut short by the engine's budget\n9\n");
 }
 
 #[test]
@@ -572,4 +612,84 @@ fn load_keeps_engine() {
     assert!(e.st.host.dom.text_content(p).as_slice() == b"clicked");
     assert!(!run_timers(&mut e, 10, &mut errs));
     assert!(e.st.host.log.as_slice() == b"timer\n");
+}
+
+/// Wave 54: `localStorage` and `sessionStorage`: the pairs the browser gave, read and changed by
+/// the methods and as properties, limits, and what the browser takes back.
+#[test]
+#[partial]
+fn page_storage() {
+    let lim = limits();
+    let mut e = match load_start(lim, b"<p>x</p>", Vec::new(), Vec::new()) {
+        Some(e) => e,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    let mut local = Vec::new();
+    local.push(Pair { k: b"theme".to_vec(), v: b"dark".to_vec() });
+    set_store(&mut e, local, Vec::new());
+    let mut errors = Vec::new();
+    assert!(!run_script(&mut e, b"console.log(localStorage.getItem('theme'), localStorage.theme, localStorage.length, localStorage.getItem('no'), window.localStorage === localStorage);", &mut errors));
+    assert!(errors.len() == 0);
+    // Nothing changed yet: the browser takes nothing.
+    let (l0, s0) = take_store(&mut e);
+    assert!(l0.is_none() && s0.is_none());
+    assert!(!run_script(&mut e, b"localStorage.setItem('n', 1); localStorage.n = Number(localStorage.n) + 1; localStorage.setItem('theme', 'light'); console.log(localStorage.key(0), localStorage.key(1), localStorage.key(2), localStorage.length); sessionStorage.setItem('s', 'x'); localStorage.removeItem('theme'); console.log(localStorage.length, localStorage.key(0), sessionStorage.getItem('s'), localStorage.getItem('s'));", &mut errors));
+    assert!(errors.len() == 0);
+    let (l1, s1) = take_store(&mut e);
+    match l1 {
+        Some(ps) => assert!(ps.len() == 1 && ps[0].k.as_slice() == b"n" && ps[0].v.as_slice() == b"2"),
+        None => assert!(false),
+    }
+    match s1 {
+        Some(ps) => assert!(ps.len() == 1 && ps[0].v.as_slice() == b"x"),
+        None => assert!(false),
+    }
+    // Past the limits: a value over 4096 bytes throws and nothing changes.
+    assert!(!run_script(&mut e, b"var big = 'x'; while (big.length < 5000) { big = big + big; } try { localStorage.setItem('big', big); } catch (err) { console.log('quota', err.message); } console.log(localStorage.getItem('big')); localStorage.clear(); console.log(localStorage.length);", &mut errors));
+    assert!(errors.len() == 0);
+    assert!(e.st.host.log.as_slice() == b"dark dark 1 null true\ntheme n null 2\n1 n x null\nquota QuotaExceededError\nnull\n0\n");
+    let (l2, _) = take_store(&mut e);
+    match l2 {
+        Some(ps) => assert!(ps.len() == 0),
+        None => assert!(false),
+    }
+}
+
+/// Wave 54: `Math.random` from the seeded generator (in [0, 1), the same sequence for the same
+/// seed) and `document.readyState` through the load.
+#[test]
+#[partial]
+fn page_random_ready() {
+    let lim = limits();
+    let page = b"<p>x</p>";
+    let mut e = match load_start(lim, page, Vec::new(), Vec::new()) {
+        Some(e) => e,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    set_seed(&mut e, 12345);
+    let mut errors = Vec::new();
+    assert!(!run_script(&mut e, b"var a = Math.random(), b = Math.random(); console.log(a >= 0 && a < 1, b >= 0 && b < 1, a !== b, document.readyState); var s = String(a);", &mut errors));
+    assert!(errors.len() == 0);
+    assert!(!load_end(&mut e, &mut errors));
+    assert!(!run_script(&mut e, b"console.log(document.readyState, typeof crypto.randomUUID());", &mut errors));
+    assert!(e.st.host.log.as_slice() == b"true true true loading\ncomplete string\n");
+    let mut f = match load_start(lim, page, Vec::new(), Vec::new()) {
+        Some(f) => f,
+        None => {
+            assert!(false);
+            return;
+        }
+    };
+    set_seed(&mut f, 12345);
+    assert!(!run_script(&mut f, b"var a2 = Math.random(); console.log(a2);", &mut errors));
+    assert!(!run_script(&mut e, b"console.log(s);", &mut errors));
+    let n = f.st.host.log.len();
+    let m = e.st.host.log.len();
+    assert!(n > 1 && m > n && &e.st.host.log.as_slice()[m - n..] == f.st.host.log.as_slice());
 }

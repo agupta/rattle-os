@@ -1009,6 +1009,51 @@ All in `src/persist.rt` and `src/session.rt`, proved by the build (`specs/Persis
 No earlier clause changed wording: `Session` gained a field, and the clauses that say what a
 method keeps are stated with `record self.old { .. }` or list the fields they keep.
 
+### Storage by origin and the engine clock (wave 54, webapi)
+
+In `src/persist.rt`, `src/scripts.rt`, `src/scriptnet.rt` (`specs/Persist.antt`,
+`lemmas/Persist.antt`):
+
+- **The origin** (`persist::origin_of`, clause unnamed: `≡ specs.origin_of page`): for an address
+  `wire::parse_url` reads (`http:`, `https:`), `specs.origin_key` of it: `[1]` for `https:` (`[0]`
+  for `http:`), the port (written, else 443/80) as two bytes low first, the host; none for any
+  other address (no storage is given or kept for it).
+- **A page reads only its own origin's storage.** The pairs a page is given are
+  `pairs_of (page_items storage page)` (`page_pairs`, clause unnamed; `session_pairs` the same
+  over the session's `sstore`), and `page-own-origin`: `parse_url b ≡ Some u → page_items s b ≡
+  items_of s (origin_key u)`; `page-no-origin`: no parse, no pairs. The key is exactly the origin:
+  `origin-key-inj` (ports below 65536: `origin_key u ≡ origin_key v → u.https ≡ v.https ×
+  port_or u.port u.https ≡ port_or v.port v.https × u.host ≡ v.host`), `parse-port-small`
+  (`parse_url b ≡ Some u → port_or u.port u.https < 65536`, by unfolding `parse_url`,
+  `after_host`, `with_port`, `with_path`, `parse_port`, `port_of`) and `same-origin-key` (both
+  together for any two parsed addresses). So two pages share storage only if they share scheme,
+  host and port.
+- **What is saved is the encoding of exactly the stored pairs.** `Persist::put_store` (clauses
+  `value`: `self.new.now ≡ specs.set_area self.old.now o its`; `kept`: base, visits, commands and
+  written unchanged) is how scripts' `localStorage` changes reach the profile (`script_net`, after
+  each task: `dom::take_store`, `items_of_pairs`); `store_of` (clause `value`: `items_of`).
+  `save_bytes` clause `value` is restated: old `specs.save_due (specs.saved_bytes self.now.base
+  self.now.visits self.now.cmds jar.now) self.now.written`; new `specs.save_due
+  (specs.saved_bytes self.now.base self.now.visits self.now.cmds jar.now self.now.now.storage)
+  self.now.written`, with `saved_profile b vs cs jar st = profile_of (keep_cookies (persistent
+  jar)) (hist_after b.history vs) (marks_after b.bookmarks cs) st` (old: no `st`, three lists).
+  Clause `idle` gained one hypothesis, `self.now.now.storage ≡ self.now.base.storage` (storage is
+  new state a session can change; with it unchanged the old conclusion holds); `saved-idle` and
+  `save-idle` are restated with `b.storage`. Profile's round trip then gives back exactly the
+  stored areas.
+- **sessionStorage** (`Session::sstore`): per origin for the session, never saved
+  (`session_put`, clause: as profile's `set_area` on a profile holding only those areas).
+- **The engine clock**: `Scripted::wall` (the RTC at load, ms); `scripts_begin` calls
+  `Engine::set_time(wall)` and `script_tick` `set_time(wall + clock)`. `Math.random`'s seed
+  (`seed_of`): the clock mixed with the first 8 bytes of the session's entropy.
+- Mutation checks (each built, failed, restored): `origin_key` keying `https:` without a port
+  as port 80 (`persist-origin_key` fails); `page_pairs` reading the area of `""`
+  (`persist-page_pairs` fails); `save_bytes` leaving the storage out (`save_bytes` and
+  `saved-idle` fail); the spec `origin_key` without the port bytes (`origin-key-inj` fails).
+- Only tested: `storage_by_origin` (keys of http/https/explicit ports, a page given only its
+  origin's pairs, the save decoding to them); tests/gweb.py's `store1`/`store2` (a page's
+  `localStorage` count surviving a reboot, pixel-checked).
+
 ### The graphical browser's pictures (wave 52)
 
 - `keep_picture`, `rest`: `self.new ≡ record self.old { rpics = self.new.rpics }`: keeping a

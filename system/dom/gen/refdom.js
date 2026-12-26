@@ -242,6 +242,7 @@ const [treeFile, pageFile] = process.argv.slice(2);
 const doc = parseTree(fs.readFileSync(treeFile, 'latin1'));
 const page = fs.readFileSync(pageFile, 'latin1');
 let log = '';
+let readyState = 'loading';
 const listeners = [];
 const timers = [];
 const ev = { target: null, type: '', prevented: false, stopped: false, current: null, immediate: false };
@@ -290,6 +291,15 @@ function makeNode(n) {
   };
   prop('classList', () => cl);
   prop('body', () => W(body()));
+  // (Wave 54) The document's readyState and collections (dom's deviation: links are every a).
+  if (n === doc) {
+    prop('readyState', () => readyState);
+    const byTag = (t) => below(doc).filter((k) => k.kind === 'el' && k.tag === t).map(W);
+    prop('forms', () => byTag('form'));
+    prop('images', () => byTag('img'));
+    prop('scripts', () => byTag('script'));
+    prop('links', () => byTag('a'));
+  }
   prop('title', () => (titleEl() ? textContent(titleEl()) : ''), (v) => { if (titleEl()) setText(titleEl(), str(v)); });
   o.getElementById = (i) => W(below(doc).find((k) => getAttr(k, 'id') === str(i)) || null);
   o.querySelector = (s) => W(qsa(n, str(s))[0] || null);
@@ -458,6 +468,53 @@ const windowObj = {
   removeEventListener: (t, f) => unlisten(windowObj, t, f),
 };
 Object.defineProperty(windowObj, 'document', { get: () => W(doc) });
+
+// (Wave 54) The console as dom's prelude makes it: every method a log line, `group` indenting
+// by two spaces, `table` the JSON text (dom's deviation), `assert` as node words it.
+let indent = '';
+const logLine = (...a) => { log += indent + a.map(str).join(' ') + '\n'; };
+const consoleObj = {
+  log: logLine, info: logLine, debug: logLine, warn: logLine, error: logLine, trace: logLine,
+  dir: (x) => logLine(x),
+  table: (d) => logLine(JSON.stringify(d)),
+  assert: (c, ...a) => { if (!c) { if (a.length === 0) logLine('Assertion failed'); else logLine('Assertion failed:', ...a); } },
+  group: (...a) => { if (a.length > 0) logLine(...a); indent += '  '; },
+  groupCollapsed: (...a) => { if (a.length > 0) logLine(...a); indent += '  '; },
+  groupEnd: () => { indent = indent.slice(2); },
+};
+// (Wave 54) localStorage and sessionStorage as dom's: pairs in the order first set, named
+// properties, limits (64 pairs, keys 256 and values 4096 bytes: past them setItem throws).
+function makeStorage() {
+  const pairs = [];
+  const find = (k) => pairs.findIndex((p) => p[0] === k);
+  const api = {
+    getItem: (k) => { const i = find(str(k)); return i < 0 ? null : pairs[i][1]; },
+    setItem: (k, v) => {
+      const a = str(k), b = str(v), i = find(a);
+      if (a.length > 256 || b.length > 4096 || (i < 0 && pairs.length >= 64)) throw new Error('QuotaExceededError');
+      if (i < 0) pairs.push([a, b]); else pairs[i][1] = b;
+    },
+    removeItem: (k) => { const i = find(str(k)); if (i >= 0) pairs.splice(i, 1); },
+    clear: () => { pairs.length = 0; },
+    key: (n) => (typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < pairs.length ? pairs[n][0] : null),
+  };
+  return new Proxy(api, {
+    get: (t, k) => {
+      if (k === 'length') return pairs.length;
+      if (typeof k === 'string' && k in api) return api[k];
+      const i = typeof k === 'string' ? find(k) : -1;
+      return i < 0 ? undefined : pairs[i][1];
+    },
+    set: (t, k, v) => { if (k !== 'length') { try { api.setItem(k, v); } catch (e) { /* as dom: nothing */ } } return true; },
+  });
+}
+const localStore = makeStorage();
+const sessionStore = makeStorage();
+Object.defineProperty(windowObj, 'localStorage', { get: () => localStore });
+Object.defineProperty(windowObj, 'sessionStorage', { get: () => sessionStore });
+// (Wave 54) TextDecoder over arrays of bytes (dom has no typed arrays).
+class ArrayTextDecoder { constructor() { this.encoding = 'utf-8'; } decode(b) { return new (require('util').TextDecoder)().decode(Uint8Array.from(b || [])); } }
+class ArrayTextEncoder { constructor() { this.encoding = 'utf-8'; } encode(s) { return Array.from(new (require('util').TextEncoder)().encode(s === undefined ? '' : String(s))); } }
 const event = {
   get type() { return ev.type; },
   get target() { return ev.target; },
@@ -471,10 +528,23 @@ const event = {
 const ctx = vm.createContext({
   document: W(doc),
   window: windowObj,
-  console: { log: (...a) => { log += a.map(str).join(' ') + '\n'; } },
+  console: consoleObj,
   alert: (m) => { log += 'alert: ' + str(m) + '\n'; },
-  setTimeout: (f, ms) => addTimer(f, ms, false),
-  setInterval: (f, ms) => addTimer(f, ms, true),
+  setTimeout: (f, ms, ...a) => addTimer(a.length ? () => f(...a) : f, ms, false),
+  setInterval: (f, ms, ...a) => addTimer(a.length ? () => f(...a) : f, ms, true),
+  // (Wave 54) The web globals, node's own where node has them (the reference).
+  self: windowObj,
+  localStorage: localStore,
+  sessionStorage: sessionStore,
+  navigator: { userAgent: 'rattle-os', language: 'en-US', languages: ['en-US'], onLine: true, platform: 'rattle-os',
+    cookieEnabled: true, hardwareConcurrency: 1 },
+  performance: { timeOrigin: 0, now: () => 0 },
+  requestAnimationFrame: (f) => addTimer(() => f(0), 16, false),
+  cancelAnimationFrame: (id) => clearTimer(id),
+  Event, CustomEvent, URL, URLSearchParams, atob, btoa,
+  TextEncoder: ArrayTextEncoder, TextDecoder: ArrayTextDecoder,
+  crypto: { getRandomValues: (a) => { for (let i = 0; i < a.length; i++) a[i] = Math.floor(Math.random() * 256); return a; },
+    randomUUID: () => require('crypto').randomUUID() },
   clearTimeout: (id) => clearTimer(id),
   clearInterval: (id) => clearTimer(id),
 }, { microtaskMode: 'afterEvaluate' });
@@ -544,7 +614,9 @@ while ((m = re.exec(page))) {
   if (/(^|\s)src(\s|=|$|\/)/i.test(m[1])) continue;
   try { vm.runInContext(m[2], ctx); } catch (e) { /* as above */ }
 }
+readyState = 'interactive';
 dispatch(pathOf(doc), 'DOMContentLoaded');
+readyState = 'complete';
 dispatch([windowObj], 'load');
 runTimers();
 for (const c of page.matchAll(/<!--click:([^-]*)/g)) {
