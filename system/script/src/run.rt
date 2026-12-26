@@ -4,7 +4,7 @@
 use crate::*;
 use crate::heap::*;
 use crate::ops::*;
-use crate::eval::{invoke, run_program, drain};
+use crate::eval::{invoke, run_program, run_program_as, drain};
 use crate::parse::parse;
 use crate::prelude::PRELUDE;
 
@@ -189,7 +189,7 @@ fn bind_host<H: Host>(st: &mut St<H>, name: &[u8], id: usize) -> bool
 pub fn start<H: Host>(limits: Limits, program: Program, host: H, names: &[&[u8]]) -> (Engine<H>, bool)
     ensures budget { (result.0.st.steps ≤ limits.steps) × (result.0.st.limit ≡ limits.heap) }
 {
-    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host, jobs: Vec::new(), head: 0 };
+    let mut st = St { cells: Vec::new(), strs: Vec::new(), used: 0, limit: limits.heap, steps: limits.steps, host, jobs: Vec::new(), head: 0, lexs: Vec::new(), vars: Vec::new() };
     let ok = setup(&mut st, &program, names) && bind_pow(&mut st, &program);
     let wants = wants_prelude(&program);
     let mut e = Engine { program, st, depth: limits.depth, prelude: false };
@@ -202,18 +202,22 @@ pub fn start<H: Host>(limits: Limits, program: Program, host: H, names: &[&[u8]]
     (e, true)
 }
 
-/// Whether a program needs the prelude: it names `Promise` or `queueMicrotask`, or a hidden name
-/// of the prelude's (U+E000 `$`, which the parser's transform of async functions and generators
-/// writes). A program that needs none runs exactly as before the prelude existed.
+/// Whether a program needs the prelude: it names (uses or, since wave 43, declares) one of the
+/// prelude's globals (`prelude_name`), or a hidden name of the prelude's (U+E000 `$`, which the
+/// parser's transform of async functions and generators writes). A program that needs none runs
+/// exactly as before the prelude existed. (A script that declares such a name gets the prelude
+/// first, so its declaration replaces the built-in, as in a browser, instead of the prelude
+/// overwriting it later.)
 fn wants_prelude(p: &Program) -> bool {
     for &n in p.nodes.as_slice() {
-        match n {
-            Node::Ident(a) => {
-                if a < p.atoms.len() && prelude_name(p.atoms[a].as_slice()) {
-                    return true;
-                }
-            }
-            _ => {}
+        let a = match n {
+            Node::Ident(a) => a,
+            Node::Declarator(a, _) => a,
+            Node::Func(a, _, _, _, _, _, _, _) => a,
+            _ => 0,
+        };
+        if a != 0 && a < p.atoms.len() && prelude_name(p.atoms[a].as_slice()) {
+            return true;
         }
     }
     false
@@ -375,7 +379,7 @@ impl<H: Host> Engine<H> {
         if !self.append(p2) {
             return false;
         }
-        let r = run_program(&mut self.st, &self.program, self.depth);
+        let r = run_program_as(&mut self.st, &self.program, self.depth, false);
         self.program.root = root;
         match r {
             Done::DNormal(_) => true,
@@ -631,5 +635,81 @@ fn relocate(n: Node, no: usize, lo: usize, map: &[usize]) -> Node {
         Node::Block(s, k) => Node::Block(s.saturating_add(lo), k),
         Node::Expr(x) => Node::Expr(moved(x, no)),
         Node::Empty => Node::Empty,
+    }
+}
+
+/// (Wave 43) Runs a page's scripts in one engine, for tests and the demo: `source` holds the
+/// scripts separated by lines `//@script`, run one after another (`run_more`) with `console.log`
+/// as host function 0 (`Console`). The result is what they print, with a line `Uncaught TEXT`
+/// for each script that throws (`Uncaught SyntaxError` for one that does not parse), and a line
+/// for a budget running out, after which nothing more runs. (`gen/multi.js` gives node's lines
+/// for the same input.)
+pub fn run_scripts(limits: Limits, source: &[u8]) -> Vec<u8> {
+    let names: [&[u8]; 1] = [b"console.log"];
+    let program = match parse(b"") {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let (mut e, ok) = start(limits, program, Console { out: Vec::new() }, &names);
+    if !ok {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"out of heap\n");
+        return v;
+    }
+    let mut part: Vec<u8> = Vec::new();
+    let mut line: Vec<u8> = Vec::new();
+    for &b in source {
+        line.push(b);
+        if b == 10 {
+            if line.as_slice() == b"//@script\n" as &[u8] {
+                if !script_part(&mut e, part.as_slice()) {
+                    return e.st.host.out;
+                }
+                part = Vec::new();
+            } else {
+                part.extend_from_slice(line.as_slice());
+            }
+            line = Vec::new();
+        }
+    }
+    if line.as_slice() != b"//@script" as &[u8] {
+        part.extend_from_slice(line.as_slice());
+    }
+    let _ = script_part(&mut e, part.as_slice());
+    e.st.host.out
+}
+
+/// One script of `run_scripts`: false if a budget ran out.
+fn script_part(e: &mut Engine<Console>, src: &[u8]) -> bool {
+    let o = e.run_more(src);
+    report(e, &o)
+}
+
+/// The line for an outcome, appended to the console's output: false for a budget.
+fn report(e: &mut Engine<Console>, o: &Outcome) -> bool {
+    match o {
+        Outcome::Finished => true,
+        Outcome::Uncaught(t) => {
+            e.st.host.out.extend_from_slice(b"Uncaught ");
+            e.st.host.out.extend_from_slice(t.as_slice());
+            e.st.host.out.push(10);
+            true
+        }
+        Outcome::Syntax(_) => {
+            e.st.host.out.extend_from_slice(b"Uncaught SyntaxError\n");
+            true
+        }
+        Outcome::OutOfSteps => {
+            e.st.host.out.extend_from_slice(b"out of steps\n");
+            false
+        }
+        Outcome::OutOfHeap => {
+            e.st.host.out.extend_from_slice(b"out of heap\n");
+            false
+        }
+        Outcome::TooDeep => {
+            e.st.host.out.extend_from_slice(b"too deep\n");
+            false
+        }
     }
 }

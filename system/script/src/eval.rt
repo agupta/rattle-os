@@ -7,6 +7,8 @@ use crate::heap::*;
 use crate::ops::*;
 use crate::builtins::{call_method, native, arg, elems_of, new_array, found_value};
 
+ghost { from native.List use get_or };
+
 /// Node i of the program (`Nothing` out of range).
 pub fn node(p: &Program, i: usize) -> Node
     ensures { result ≡ specs.node_at p.now i }
@@ -1252,16 +1254,39 @@ pub fn call_fun<H: Host>(st: &mut St<H>, p: &Program, fnode: usize, fenv: usize,
     }
 }
 
-/// Runs the program: its `var` names and hoisted declarations in the global scope, then its
-/// statements.
+/// Runs the program as a script: its declarations checked and noted (`run_program_as`).
 pub fn run_program<H: Host>(st: &mut St<H>, p: &Program, d: usize) -> Done
     ensures spent { specs.Spent st.old st.new }
     ensures sem { specs.Agrees (st.new, result) (specs.run_program (specs.ev H-Host.answer p.now d) st.old) }
+{
+    run_program_as(st, p, d, true)
+}
+
+/// Runs the program: (for a script) its global declarations checked against those of earlier
+/// scripts and noted (`specs.program_decls`), then its `var` names and hoisted declarations in
+/// the global scope, then its statements. The prelude runs with `script` false.
+pub fn run_program_as<H: Host>(st: &mut St<H>, p: &Program, d: usize, script: bool) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.run_program_as (specs.ev H-Host.answer p.now d) script st.old) }
 {
     let (bs, bn, vs, vn) = match node(p, p.root) {
         Node::Func(_, _, _, bs, bn, vs, vn, _) => (bs, bn, vs, vn),
         _ => return Done::DNormal(Value::VUndef),
     };
+    if script {
+        match program_decls(st, p, bs, bn, vs, vn) {
+            Some(r) => return r,
+            None => return program_rest(st, p, d, bs, bn, vs, vn),
+        }
+    }
+    program_rest(st, p, d, bs, bn, vs, vn)
+}
+
+/// The global scope's `var` names and hoisted declarations, then the statements.
+fn program_rest<H: Host>(st: &mut St<H>, p: &Program, d: usize, bs: usize, bn: usize, vs: usize, vn: usize) -> Done
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { specs.Agrees (st.new, result) (specs.program_rest (specs.ev H-Host.answer p.now d) st.old bs bn vs vn) }
+{
     if !bind_vars(st, p, 0, vs, vn) {
         return Done::DHalt(H_HEAP);
     }
@@ -1270,6 +1295,209 @@ pub fn run_program<H: Host>(st: &mut St<H>, p: &Program, d: usize) -> Done
         other => return other,
     }
     run_list(st, p, 0, bs, bn, d)
+}
+
+/// A script's declarations (`specs.program_decls`): its lexical names, then its `var` and
+/// function names, checked and noted.
+fn program_decls<H: Host>(st: &mut St<H>, p: &Program, bs: usize, bn: usize, vs: usize, vn: usize) -> Option<Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.program_decls p.now st.old bs bn vs vn }
+{
+    let lex = lex_names(p, bs, bn);
+    let mut vf = var_names(p, vs, vn);
+    let f = fun_names(p, bs, bn);
+    vf.extend_from_slice(f.as_slice());
+    script_decls(st, lex.as_slice(), vf.as_slice())
+}
+
+/// Checks a script's names against the global declarations (`specs.script_decls`): a SyntaxError
+/// for a redeclaration; else they are noted and the result is None.
+fn script_decls<H: Host>(st: &mut St<H>, lex: &[usize], vf: &[usize]) -> Option<Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.script_decls st.old lex.now vf.now }
+{
+    let lexs = match lex_check(st, vf, lex) {
+        Ok(l) => l,
+        Err(n) => return redeclared(st, n),
+    };
+    let vars = match var_check(st, lexs.as_slice(), vf) {
+        Ok(v) => v,
+        Err(n) => return redeclared(st, n),
+    };
+    st.lexs = lexs;
+    st.vars = vars;
+    None
+}
+
+/// Throws `SyntaxError: Identifier 'n' has already been declared`.
+fn redeclared<H: Host>(st: &mut St<H>, n: usize) -> Option<Done>
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (st.new, result) ≡ specs.redeclared st.old n }
+{
+    let mut b = Vec::new();
+    b.extend_from_slice(str_of(st, A_M_REDECL_A));
+    b.extend_from_slice(str_of(st, n));
+    b.extend_from_slice(str_of(st, A_M_REDECL_B));
+    match new_str(st, b) {
+        Some(m) => return Some(throw_error(st, A_SYNTAXERROR, m)),
+        None => return Some(Done::DHalt(H_HEAP)),
+    }
+}
+
+/// The new lexical names of a script (`specs.lex_check`), or the first one declared already.
+fn lex_check<H: Host>(st: &St<H>, vf: &[usize], lex: &[usize]) -> Result<Vec<usize>, usize>
+    ensures { result ≡ specs.lex_check st.now vf.now st.now.lexs lex.now }
+{
+    let mut acc: Vec<usize> = Vec::new();
+    acc.extend_from_slice(st.lexs.as_slice());
+    for &n in lex {
+        if !hidden_name(st, n) {
+            let a = has_name(n, acc.as_slice());
+            let b = has_name(n, st.vars.as_slice());
+            let c = has_name(n, vf);
+            let r = restricted(n);
+            if a || b || c || r {
+                return Err(n);
+            }
+            acc.push(n);
+        }
+    }
+    Ok(acc)
+}
+
+/// The new `var` and function names of a script (`specs.var_check`), or the first one declared
+/// lexically.
+fn var_check<H: Host>(st: &St<H>, lexs: &[usize], vf: &[usize]) -> Result<Vec<usize>, usize>
+    ensures { result ≡ specs.var_check st.now lexs.now st.now.vars vf.now }
+{
+    let mut acc: Vec<usize> = Vec::new();
+    acc.extend_from_slice(st.vars.as_slice());
+    for &n in vf {
+        if !hidden_name(st, n) {
+            if has_name(n, lexs) {
+                return Err(n);
+            }
+            if !has_name(n, acc.as_slice()) {
+                acc.push(n);
+            }
+        }
+    }
+    Ok(acc)
+}
+
+/// Byte i of b (0 past its end).
+fn byte_at(b: &[u8], i: usize) -> u8
+    ensures { result ≡ get_or b.now i 0 }
+{
+    if i < b.len() { b[i] } else { 0 }
+}
+
+/// Whether a name is hidden (starts with U+E000).
+fn is_hidden(b: &[u8]) -> bool
+    ensures { result ≡ specs.is_hidden b.now }
+{
+    let x = byte_at(b, 0);
+    let y = byte_at(b, 1);
+    let z = byte_at(b, 2);
+    x == 238 && y == 128 && z == 128
+}
+
+fn hidden_name<H: Host>(st: &St<H>, n: usize) -> bool
+    ensures { result ≡ specs.hidden_name st.now n }
+{
+    is_hidden(str_of(st, n))
+}
+
+/// Whether n is in xs.
+fn has_name(n: usize, xs: &[usize]) -> bool
+    ensures { result ≡ specs.has_name n xs.now }
+{
+    for &m in xs {
+        if n == m {
+            return true;
+        }
+    }
+    false
+}
+
+/// `undefined`, `NaN` and `Infinity`.
+fn restricted(n: usize) -> bool
+    ensures { result ≡ specs.restricted n }
+{
+    n == A_UNDEFINED || n == A_NAN || n == A_INFINITY
+}
+
+/// The names of the declarators of list (s, n).
+fn decl_names(p: &Program, s: usize, n: usize, out: &mut Vec<usize>)
+    ensures { out.new ≡ out.old ++ specs.declarator_names p.now (specs.items p.now s n) }
+{
+    for &y in items(p, s, n) {
+        match node(p, y) {
+            Node::Declarator(name, _) => out.push(name),
+            _ => {}
+        }
+    }
+}
+
+/// The names statement list (s, n) declares by `let`, `const` and `class`.
+fn lex_names(p: &Program, s: usize, n: usize) -> Vec<usize>
+    ensures { result ≡ specs.lex_names p.now (specs.items p.now s n) }
+{
+    let mut out = Vec::new();
+    for &x in items(p, s, n) {
+        match node(p, x) {
+            Node::Decl(k, ls, ln) => {
+                if k != KW_VAR {
+                    decl_names(p, ls, ln, &mut out);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names statement list (s, n) declares by function declarations.
+fn fun_names(p: &Program, s: usize, n: usize) -> Vec<usize>
+    ensures { result ≡ specs.fun_names p.now (specs.items p.now s n) }
+{
+    let mut out = Vec::new();
+    for &x in items(p, s, n) {
+        match node(p, x) {
+            Node::FunDecl(f) => out.push(fun_name(p, f)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names of the identifiers of list (s, n) (a function's `var` list).
+fn var_names(p: &Program, s: usize, n: usize) -> Vec<usize>
+    ensures { result ≡ specs.var_names p.now (specs.items p.now s n) }
+{
+    let mut out = Vec::new();
+    for &x in items(p, s, n) {
+        match node(p, x) {
+            Node::Ident(a) => out.push(a),
+            _ => out.push(0),
+        }
+    }
+    out
+}
+
+/// Declares b in scope sc (`specs.put_bind`): replaces a variable of its name there, else adds
+/// one (false if the heap ran out).
+fn put_bind<H: Host>(st: &mut St<H>, sc: usize, b: Bind) -> bool
+    ensures spent { specs.Spent st.old st.new }
+    ensures sem { (result, st.new) ≡ specs.put_bind st.old sc b }
+{
+    match bind_in(st, sc, b.name) {
+        Some(i) => {
+            set_bind(st, sc, i, b);
+            return true;
+        }
+        None => return add_bind(st, sc, b),
+    }
 }
 
 /// Drains the microtask queue (`specs.drain`): calls the oldest job, then the next, until none
@@ -1331,7 +1559,7 @@ fn hoist_decl<H: Host>(st: &mut St<H>, p: &Program, sc: usize, konst: bool, s: u
     for &y in items(p, s, n) {
         match node(p, y) {
             Node::Declarator(name, _) => {
-                if !add_bind(st, sc, Bind { name, val: Value::VUndef, konst, ready: false }) {
+                if !put_bind(st, sc, Bind { name, val: Value::VUndef, konst, ready: false }) {
                     return false;
                 }
             }
@@ -1383,7 +1611,7 @@ fn hoist_one<H: Host>(st: &mut St<H>, p: &Program, sc: usize, x: usize) -> bool
                 Some(c) => c,
                 None => return false,
             };
-            return add_bind(st, sc, Bind { name, val: Value::VRef(c), konst: false, ready: true });
+            return put_bind(st, sc, Bind { name, val: Value::VRef(c), konst: false, ready: true });
         }
         _ => return true,
     }

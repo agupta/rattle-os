@@ -21,7 +21,7 @@ from Rattle.script.types use St, Cell, CScope, CObj, CArr, CFun, CBound, CInst, 
     M_STR, M_ARR, M_NUM, M_OBJ, M_FUN, N_FIRST_FN, OP_INSTANCEOF, A_HASOWNPROPERTY,
     Done, DNormal, DReturn, DBreak, DContinue, DThrow, DHalt, H_STEPS, H_HEAP, H_DEPTH,
     Reply, Program, Node, Place, PVar, PKey, A_M_NOT_FUNCTION, HOST_OBJ, HOST_GET, HOST_SET, HOST_METHOD,
-    A_UNDEFINED, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
+    A_UNDEFINED, A_NAN, A_INFINITY, A_M_REDECL_A, A_M_REDECL_B, A_REFERENCEERROR, A_M_NOT_DEFINED, A_M_TDZ, A_M_CONST, A_M_UNSUPPORTED, A_EMPTY,
     A_ERROR, A_TYPEERROR, A_RANGEERROR, A_SYNTAXERROR, A_OBJECT, A_ARRAY,
     KW_TYPEOF, KW_VAR, KW_LET, KW_CONST, P_NOT, P_SUB, P_ADD, P_TILDE, P_INC, P_AND, P_OR, OP_IN, P_ASSIGN,
     P_ADD_ASSIGN, P_SUB_ASSIGN, P_MUL_ASSIGN, P_DIV_ASSIGN, P_MOD, P_MUL, P_DIV,
@@ -418,10 +418,19 @@ abbrev pub fun_name : Node → ℕ
 fun_name (Node.Func name _ _ _ _ _ _ _) = name
 fun_name _ = 0
 
+-- (Wave 43) Declaring a name in scope sc: a variable of that name already in sc is replaced (a
+-- later function declaration of a name wins, as ECMAScript's FunctionDeclarationInstantiation
+-- and GlobalDeclarationInstantiation initialize it last; a script's `let` of a built-in global
+-- shadows it), else a new variable is added (one unit of heap; false if none is left).
+abbrev pub put_bind : {H : Type 0} → St H → ℕ → Bind → Bool × St H
+put_bind st sc b = elim (bind_in st sc b.name) [
+    Some i ↦ (true, set_bind st sc i b)
+  | None ↦ add_bind st sc b ]
+
 -- `let` and `const` names bound in scope sc, uninitialized (in their dead zone); false if the
 -- heap ran out.
 abbrev pub name_decl : {H : Type 0} → ℕ → Bool → Node → St H → (St H → Bool × St H) → Bool × St H
-name_decl sc konst (Node.Declarator name _) st more = bool_then (add_bind st sc (mk_bind name VUndef konst false)) more
+name_decl sc konst (Node.Declarator name _) st more = bool_then (put_bind st sc (mk_bind name VUndef konst false)) more
 name_decl _ _ _ st more = more st
 
 abbrev pub hoist_names : {H : Type 0} → Program → St H → ℕ → Bool → List ℕ → Bool × St H
@@ -436,7 +445,7 @@ hoist_decl p st sc konst s n = hoist_names p st sc konst (items p s n)
 -- (so function declarations are hoisted: usable before they appear).
 abbrev pub hoist_one : {H : Type 0} → Program → St H → ℕ → Node → Bool × St H
 hoist_one p st sc (Node.Decl k ls ln) = cond (not (eqb k KW_VAR)) (hoist_decl p st sc (eqb k KW_CONST) ls ln) (true, st)
-hoist_one p st sc (Node.FunDecl f) = elim_alloc (alloc st (CFun f sc)) (λ st1 c. add_bind st1 sc (mk_bind (fun_name (node_at p f)) (VRef c) false true))
+hoist_one p st sc (Node.FunDecl f) = elim_alloc (alloc st (CFun f sc)) (λ st1 c. put_bind st1 sc (mk_bind (fun_name (node_at p f)) (VRef c) false true))
 hoist_one _ st _ _ = (true, st)
 
 abbrev pub hoist_go : {H : Type 0} → Program → St H → ℕ → List ℕ → St H × Done
@@ -1102,16 +1111,137 @@ call_with L st env c s n _ = call_plain L st env c s n
 abbrev pub call : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
 call L st env c s n = call_with L st env c s n (node_at L.prog c)
 
--- A program: its `var` names and hoisted declarations in the global scope (cell 0), then its
--- statements.
-abbrev pub program_node : {H : Type 0} → Lv H → St H → Node → Sem H Done
-program_node L st (Node.Func _ _ _ bs bn vs vn _) =
+-- ---- A script's global declarations (wave 43; ECMAScript 16.1.7 GlobalDeclarationInstantiation)
+--
+-- Every script run in an engine (the first by `run_main`, the next ones by `run_more`) declares
+-- its top-level names in the one global scope. `St.lexs` holds the names earlier scripts declared
+-- lexically (`let`, `const`, `class`), `St.vars` those they declared by `var` or `function`.
+-- Built-in globals (bound by the setup, the host table, `set_global`, or the prelude, which runs
+-- as a non-script) are in neither: like the global object's configurable properties in a
+-- browser, a script may declare them again by any kind of declaration.
+
+-- A hidden name (first bytes U+E000 in UTF-8: EE 80 80): the parser's temporaries and the
+-- prelude's names, which no script can write; they are never checked or noted.
+abbrev pub is_hidden : List ℕ → Bool
+is_hidden b = eqb (get_or b 0 0) 238 && eqb (get_or b 1 0) 128 && eqb (get_or b 2 0) 128
+
+abbrev pub hidden_name : {H : Type 0} → St H → ℕ → Bool
+hidden_name st n = is_hidden (str_at st n)
+
+abbrev pub has_name : ℕ → List ℕ → Bool
+has_name _ [] = false
+has_name n (m ∷ ms) = eqb n m || has_name n ms
+
+-- The global object's non-configurable properties: `undefined`, `NaN`, `Infinity`
+-- (HasRestrictedGlobalProperty); no script may declare them lexically.
+abbrev pub restricted : ℕ → Bool
+restricted n = eqb n A_UNDEFINED || eqb n A_NAN || eqb n A_INFINITY
+
+-- The names a script declares at its top: by `let`/`const`/`class` (LexicallyDeclaredNames:
+-- the declarators of each such statement, in order), by function declarations, and by `var`
+-- (the program's `var` list, which the parser fills with every `var` name of the top level and
+-- of its nested blocks).
+abbrev pub dname : Node → List ℕ
+dname (Node.Declarator name _) = [ name ]
+dname _ = []
+
+abbrev pub declarator_names : Program → List ℕ → List ℕ
+declarator_names _ [] = []
+declarator_names p (y ∷ ys) = dname (node_at p y) ++ declarator_names p ys
+
+abbrev pub lex_of : Program → Node → List ℕ
+lex_of p (Node.Decl k ls ln) = cond (eqb k KW_VAR) [] (declarator_names p (items p ls ln))
+lex_of _ _ = []
+
+abbrev pub lex_names : Program → List ℕ → List ℕ
+lex_names _ [] = []
+lex_names p (x ∷ xs) = lex_of p (node_at p x) ++ lex_names p xs
+
+abbrev pub fdecl_of : Program → Node → List ℕ
+fdecl_of p (Node.FunDecl f) = [ fun_name (node_at p f) ]
+fdecl_of _ _ = []
+
+abbrev pub fun_names : Program → List ℕ → List ℕ
+fun_names _ [] = []
+fun_names p (x ∷ xs) = fdecl_of p (node_at p x) ++ fun_names p xs
+
+abbrev pub var_names : Program → List ℕ → List ℕ
+var_names _ [] = []
+var_names p (x ∷ xs) = ident_name (node_at p x) ∷ var_names p xs
+
+-- The lexical names in order, against acc (the lexical names so far: `St.lexs`, then this
+-- script's earlier ones): a name is refused (`Err name`) if it is declared already, lexically
+-- (acc: by an earlier script, or earlier in this one), by `var`/`function` in an earlier script
+-- (`St.vars`) or in this one (vf), or restricted. Else the new list of lexical names.
+abbrev pub lex_check : {H : Type 0} → St H → List ℕ → List ℕ → List ℕ → Result (List ℕ) ℕ
+lex_check _ _ acc [] = Ok acc
+lex_check st vf acc (n ∷ ns) = cond (hidden_name st n) (lex_check st vf acc ns)
+    (cond (has_name n acc || has_name n st.vars || has_name n vf || restricted n) (Err n)
+        (lex_check st vf (acc ++ [ n ]) ns))
+
+-- The `var` and function names in order, against lexs (every lexical name, this script's
+-- included): a name declared lexically is refused; else the new list of `var`/function names
+-- (acc, a name added once).
+abbrev pub var_check : {H : Type 0} → St H → List ℕ → List ℕ → List ℕ → Result (List ℕ) ℕ
+var_check _ _ acc [] = Ok acc
+var_check st lexs acc (n ∷ ns) = cond (hidden_name st n) (var_check st lexs acc ns)
+    (cond (has_name n lexs) (Err n)
+        (cond (has_name n acc) (var_check st lexs acc ns) (var_check st lexs (acc ++ [ n ]) ns)))
+
+-- "Identifier 'NAME' has already been declared" (V8's text; the two known atoms
+-- `A_M_REDECL_A`, `A_M_REDECL_B` are "Identifier '" and "' has already been declared").
+abbrev pub redecl_text : {H : Type 0} → St H → ℕ → List ℕ
+redecl_text st n = str_at st A_M_REDECL_A ++ (str_at st n ++ str_at st A_M_REDECL_B)
+
+abbrev pub some_done : {H : Type 0} → St H × Done → St H × Option Done
+some_done (st, r) = (st, Some r)
+
+abbrev pub redecl_go : {H : Type 0} → Option ℕ × St H → St H × Option Done
+redecl_go (Some m, st) = some_done (throw_error st A_SYNTAXERROR m)
+redecl_go (None, st) = (st, Some (DHalt H_HEAP))
+
+-- A redeclaration: a SyntaxError is thrown, naming the name.
+abbrev pub redeclared : {H : Type 0} → St H → ℕ → St H × Option Done
+redeclared st n = redecl_go (new_str st (redecl_text st n))
+
+-- The check and note of a script's declarations (lex: its lexical names, vf: its `var` names
+-- then its function names): a redeclaration throws (nothing is noted, nothing declared);
+-- otherwise the names are noted (`lexs`, `vars`) and the script goes on (`None`).
+abbrev pub script_decls : {H : Type 0} → St H → List ℕ → List ℕ → St H × Option Done
+script_decls st lex vf = elim (lex_check st vf st.lexs lex) [
+    Err n ↦ redeclared st n
+  | Ok lexs ↦ elim (var_check st lexs st.vars vf) [
+        Err n ↦ redeclared st n
+      | Ok vars ↦ (record st { lexs = lexs; vars = vars }, None) ] ]
+
+abbrev pub program_decls : {H : Type 0} → Program → St H → ℕ → ℕ → ℕ → ℕ → St H × Option Done
+program_decls p st bs bn vs vn =
+    script_decls st (lex_names p (items p bs bn)) (var_names p (items p vs vn) ++ fun_names p (items p bs bn))
+
+abbrev pub decls_then : {H : Type 0} → St H × Option Done → (St H → Sem H Done) → Sem H Done
+decls_then (st, Some r) _ = Some (st, r)
+decls_then (st, None) k = k st
+
+-- A program: (a script only) its declarations checked and noted; then its `var` names and
+-- hoisted declarations in the global scope (cell 0), then its statements. The prelude runs as a
+-- non-script (`script` false): its names stay built-ins.
+abbrev pub program_rest : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → Sem H Done
+program_rest L st bs bn vs vn =
     ok_go (bind_vars L.prog st 0 vs vn) (λ st1.
     then (Some (hoist L.prog st1 0 bs bn)) (λ st2 _. run_list L st2 0 bs bn))
-program_node _ st _ = Some (st, DNormal VUndef)
+
+abbrev pub program_node : {H : Type 0} → Lv H → Bool → St H → Node → Sem H Done
+program_node L script st (Node.Func _ _ _ bs bn vs vn _) =
+    cond script
+        (decls_then (program_decls L.prog st bs bn vs vn) (λ st0. program_rest L st0 bs bn vs vn))
+        (program_rest L st bs bn vs vn)
+program_node _ _ st _ = Some (st, DNormal VUndef)
+
+abbrev pub run_program_as : {H : Type 0} → Lv H → Bool → St H → Sem H Done
+run_program_as L script st = program_node L script st (node_at L.prog L.prog.root)
 
 abbrev pub run_program : {H : Type 0} → Lv H → St H → Sem H Done
-run_program L st = program_node L st (node_at L.prog L.prog.root)
+run_program L st = run_program_as L true st
 
 -- One expression node, after its step.
 -- The rest r of an optional chain whose base has value v (not null or undefined): r evaluated

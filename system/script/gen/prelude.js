@@ -339,7 +339,7 @@ function @each(c, kind) {
 function @fill(c, it, add) {
   if (it !== undefined && it !== null) for (const e of it) add(e);
 }
-class Map {
+class @Map {
   constructor(it) { this["@k"] = []; this["@v"] = []; @fill(this, it, e => this.set(e[0], e[1])); }
   get size() { return this["@k"].length; }
   get(k) { const i = @idx(this["@k"], k); return i < 0 ? undefined : this["@v"][i]; }
@@ -362,8 +362,9 @@ class Map {
   values() { return @each(this, 1); }
   entries() { return @each(this, 2); }
 }
-Map.prototype["@iterator"] = Map.prototype.entries;
-class Set {
+@Map.prototype["@iterator"] = @Map.prototype.entries;
+var Map = @Map;
+class @Set {
   constructor(it) { this["@k"] = []; this["@v"] = this["@k"]; @fill(this, it, e => this.add(e)); }
   get size() { return this["@k"].length; }
   add(k) { if (@idx(this["@k"], k) < 0) this["@k"].push(k === 0 ? 0 : k); return this; }
@@ -375,21 +376,22 @@ class Set {
   keys() { return @each(this, 1); }
   entries() { return @each(this, 2); }
 }
-Set.prototype["@iterator"] = Set.prototype.values;
+@Set.prototype["@iterator"] = @Set.prototype.values;
+var Set = @Set;
 // Weak collections hold their keys strongly (there is no collector): only the key check differs.
 function @objkey(k) {
   if (k === null || (typeof k !== "object" && typeof k !== "function")) throw new TypeError("Invalid value used as weak key");
   return k;
 }
 class WeakMap {
-  constructor(it) { this["@m"] = new Map(); @fill(this, it, e => this.set(e[0], e[1])); }
+  constructor(it) { this["@m"] = new @Map(); @fill(this, it, e => this.set(e[0], e[1])); }
   get(k) { return this["@m"].get(k); }
   set(k, v) { this["@m"].set(@objkey(k), v); return this; }
   has(k) { return this["@m"].has(k); }
   delete(k) { return this["@m"].delete(k); }
 }
 class WeakSet {
-  constructor(it) { this["@m"] = new Set(); @fill(this, it, e => this.add(e)); }
+  constructor(it) { this["@m"] = new @Set(); @fill(this, it, e => this.add(e)); }
   add(k) { this["@m"].add(@objkey(k)); return this; }
   has(k) { return this["@m"].has(k); }
   delete(k) { return this["@m"].delete(k); }
