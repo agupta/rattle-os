@@ -1,0 +1,339 @@
+-- The commands of a compressed meta-block (RFC 7932 sections 4 to 7 and 9.3).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.flate.specs.Bits use bit, has, bits
+from Rattle.flate.specs.Inflate use run, fuel, copy
+from Rattle.brotli.types use St, Blk, Mb, Ctr, Run
+from Rattle.brotli.specs.Bits use rd
+from Rattle.brotli.specs.Prefix use hdecode
+from Rattle.brotli.specs.Meta use bcount, header, npost, ndirect, dsize
+
+-- The state of the commands (`Run`): the position, the output so far, the four last distances,
+-- and for literals, insert-and-copy lengths and distances a `Ctr`: the current block type, the
+-- one before it, and the count of the current block left.
+
+-- 6: switching to the next block when the count left is 0: read a block type symbol s with the
+-- category's block type code (NBLTYPES + 2 symbols): s = 0 means the type before the current
+-- one, s = 1 the current one plus 1, otherwise s - 2; a type of NBLTYPES or more has NBLTYPES
+-- taken off. Then a block count. Every symbol read counts 1 off the block count.
+abbrev pub wrap : ℕ → ℕ → ℕ
+wrap n x = cond (leb n x) (x - n) x
+
+abbrev pub new_type : ℕ → Ctr → ℕ → ℕ
+new_type m c s = wrap (m + 1) (cond (eqb s 0) c.prev (cond (eqb s 1) (c.t + 1) (s - 2)))
+
+abbrev pub switch : Blk (ℕ × List ℕ) → Ctr → List ℕ → ℕ → Option (Ctr × ℕ)
+switch k c b p =
+    cond (eqb c.cnt 0)
+        (elim (hdecode k.tc b p) [
+          | None ↦ None
+          | Some s ↦
+            cond (ltb s.0 (k.m + 3))
+                (elim (bcount k.cc b s.1) [
+                  | None ↦ None
+                  | Some n ↦ Some (record { t = new_type k.m c s.0; prev = c.t; cnt = n.0 - 1 }, n.1)
+                ])
+                None
+        ])
+        (Some (record { t = c.t; prev = c.prev; cnt = c.cnt - 1 }, p))
+
+-- 7.1: the context of a literal, from the two bytes before it, p1 the last one (0 for bytes
+-- before the start of the stream), by the context mode of its block type:
+-- LSB6: p1 & 0x3f; MSB6: p1 >> 2; UTF8: Lut0[p1] | Lut1[p2]; Signed: (Lut2[p1] << 3) | Lut2[p2]
+-- (Lut2 < 8, so the | is a +). The tables are those of 7.1.
+abbrev pub lut0 : List ℕ
+lut0 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+    12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+    12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3
+  ]
+
+abbrev pub lut1 : List ℕ
+lut1 = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+  ]
+
+abbrev pub lut2 : List ℕ
+lut2 = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7
+  ]
+
+abbrev pub ctx : ℕ → ℕ → ℕ → ℕ
+ctx m p1 p2 =
+    cond (eqb m 0) (p1 % 64)
+        (cond (eqb m 1) (p1 / 4)
+            (cond (eqb m 2) (bit_or (get_or lut0 p1 0) (get_or lut1 p2 0))
+                (8 * get_or lut2 p1 0 + get_or lut2 p2 0)))
+
+abbrev pub p1 : List ℕ → ℕ
+p1 out = get_or out (length out - 1) 0
+
+abbrev pub p2 : List ℕ → ℕ
+p2 out = cond (leb 2 (length out)) (get_or out (length out - 2) 0) 0
+
+-- 7.2, 9.3: one literal (k is the number of literals of the command left): switch literal
+-- blocks if the count is 0; the literal code is the one the literal context map gives for the
+-- block type and the context, entry 64 * type + context; the symbol is the next byte. The output
+-- may not grow past `lim` bytes.
+abbrev pub lit_step : ℕ → List ℕ → Mb (ℕ × List ℕ) → Run × ℕ → Option (Bool × (Run × ℕ))
+lit_step lim b mb s =
+    cond (eqb s.1 0) (Some (true, s))
+        (elim (switch mb.lb s.0.lc b s.0.pos) [
+          | None ↦ None
+          | Some cp ↦
+            elim (get_elem? mb.lt (get_or mb.cmapl (64 * cp.0.t + ctx (get_or mb.modes cp.0.t 0) (p1 s.0.out) (p2 s.0.out)) 0)) [
+              | None ↦ None
+              | Some c ↦
+                elim (hdecode c b cp.1) [
+                  | None ↦ None
+                  | Some x ↦
+                    cond (ltb x.0 256 && ltb (length s.0.out) lim)
+                        (Some (false, (record { pos = x.1; out = s.0.out ++ [ x.0 ]; d0 = s.0.d0; d1 = s.0.d1; d2 = s.0.d2;
+                                                d3 = s.0.d3; lc = cp.0; ic = s.0.ic; dc = s.0.dc }, s.1 - 1)))
+                        None
+                ]
+            ]
+        ])
+
+-- 5: the insert-and-copy length symbol x: its cell x >> 6 gives the first insert length code
+-- and copy length code of its 64 symbols (Table in 5), then insert code + ((x >> 3) & 7) and
+-- copy code + (x & 7). Symbols below 128 also mean distance code 0.
+abbrev pub ins_cell : List ℕ
+ins_cell = [ 0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16 ]
+
+abbrev pub cp_cell : List ℕ
+cp_cell = [ 0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16 ]
+
+-- 5: the insert length codes and the copy length codes: base and extra bits.
+abbrev pub ins_base : List ℕ
+ins_base = [ 0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594 ]
+
+abbrev pub ins_extra : List ℕ
+ins_extra = [ 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24 ]
+
+abbrev pub cp_base : List ℕ
+cp_base = [ 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118 ]
+
+abbrev pub cp_extra : List ℕ
+cp_extra = [ 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24 ]
+
+abbrev pub ins_code : ℕ → ℕ
+ins_code x = get_or ins_cell (x / 64) 0 + x / 8 % 8
+
+abbrev pub cp_code : ℕ → ℕ
+cp_code x = get_or cp_cell (x / 64) 0 + x % 8
+
+-- 5, 9.3: the insert length and copy length of symbol x, the insert length's extra bits coming
+-- first; and the position after them.
+abbrev pub cmd_lens : List ℕ → ℕ → ℕ → Option (ℕ × ℕ × ℕ)
+cmd_lens b x p =
+    elim (rd b p (get_or ins_extra (ins_code x) 0)) [
+      | None ↦ None
+      | Some i ↦
+        elim (rd b i.1 (get_or cp_extra (cp_code x) 0)) [
+          | None ↦ None
+          | Some c ↦ Some (get_or ins_base (ins_code x) 0 + i.0, get_or cp_base (cp_code x) 0 + c.0, c.1)
+        ]
+    ]
+
+-- 7.2: the context of a distance: copy length 2, 3, 4 give 0, 1, 2; longer ones 3.
+abbrev pub dctx : ℕ → ℕ
+dctx cpl = cond (leb cpl 4) (cpl - 2) 3
+
+-- 9.3: the distance code of the command whose insert-and-copy symbol is x: 0 if x < 128 (and
+-- then no distance block count is used); otherwise switch distance blocks if the count is 0 and
+-- read a symbol with the code the distance context map gives, entry 4 * type + context.
+abbrev pub dist_code : Mb (ℕ × List ℕ) → List ℕ → Run → ℕ → ℕ → Option (ℕ × Run)
+dist_code mb b r x cpl =
+    cond (ltb x 128) (Some (0, r))
+        (elim (switch mb.db r.dc b r.pos) [
+          | None ↦ None
+          | Some cp ↦
+            elim (get_elem? mb.dt (get_or mb.cmapd (4 * cp.0.t + dctx cpl) 0)) [
+              | None ↦ None
+              | Some c ↦
+                elim (hdecode c b cp.1) [
+                  | None ↦ None
+                  | Some y ↦ Some (y.0, record { pos = y.1; out = r.out; d0 = r.d0; d1 = r.d1; d2 = r.d2; d3 = r.d3;
+                                                lc = r.lc; ic = r.ic; dc = cp.0 })
+                ]
+            ]
+        ])
+
+-- 4: distance codes 0 - 15 use the last distances: the last (d0), second, third or fourth to
+-- last, or the last or the second to last plus or minus 1, 2 or 3, as listed in 4. Which one,
+-- what is added and what is taken off:
+abbrev pub short_idx : List ℕ
+short_idx = [ 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 ]
+
+abbrev pub short_add : List ℕ
+short_add = [ 0, 0, 0, 0, 0, 1, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3 ]
+
+abbrev pub short_sub : List ℕ
+short_sub = [ 0, 0, 0, 0, 1, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3, 0 ]
+
+abbrev pub ring : Run → ℕ → ℕ
+ring r i = get_or [ r.d0, r.d1, r.d2, r.d3 ] i 0
+
+-- 4, the distance of distance code dc: codes 0 - 15 as above ("a distance of zero or less is
+-- invalid"); codes 16 to 15 + NDIRECT are the distances 1 to NDIRECT; above them, with
+-- x = dc - NDIRECT - 16: ndistbits = 1 + (x >> (NPOSTFIX + 1)) extra bits dextra, hcode =
+-- x >> NPOSTFIX, lcode = x & POSTFIX_MASK, offset = ((2 + (hcode & 1)) << ndistbits) - 4, and the
+-- distance is ((offset + dextra) << NPOSTFIX) + lcode + NDIRECT + 1. (A code beyond the distance
+-- alphabet cannot come from its code; it is an error.) Gives the distance and the position after
+-- the extra bits.
+abbrev pub dbits : ℕ → ℕ → ℕ
+dbits pd dc = 1 + (dc - ndirect pd - 16) / 2 ^ (npost pd + 1)
+
+abbrev pub dfar : ℕ → ℕ → ℕ → ℕ
+dfar pd dc e =
+    (((2 + (dc - ndirect pd - 16) / 2 ^ npost pd % 2) * 2 ^ dbits pd dc - 4 + e) * 2 ^ npost pd
+        + (dc - ndirect pd - 16) % 2 ^ npost pd + ndirect pd + 1)
+
+abbrev pub distance : Mb (ℕ × List ℕ) → List ℕ → Run → ℕ → Option (ℕ × ℕ)
+distance mb b r dc =
+    cond (ltb dc 16)
+        (cond (ltb (get_or short_sub dc 0) (ring r (get_or short_idx dc 0) + get_or short_add dc 0))
+            (Some (ring r (get_or short_idx dc 0) + get_or short_add dc 0 - get_or short_sub dc 0, r.pos))
+            None)
+        (cond (ltb dc (16 + ndirect mb.pd)) (Some (dc - 15, r.pos))
+            (cond (ltb dc (dsize mb.pd))
+                (elim (rd b r.pos (dbits mb.pd dc)) [
+                  | None ↦ None
+                  | Some e ↦ Some (dfar mb.pd dc e.0, e.1)
+                ])
+                None))
+
+-- 4: after a copy, its distance becomes the last one, unless the distance code was 0.
+abbrev pub copied : Run → List ℕ → ℕ → ℕ → Run
+copied r o dc dist =
+    cond (eqb dc 0)
+        (record { pos = r.pos; out = o; d0 = r.d0; d1 = r.d1; d2 = r.d2; d3 = r.d3; lc = r.lc; ic = r.ic; dc = r.dc })
+        (record { pos = r.pos; out = o; d0 = dist; d1 = r.d0; d2 = r.d1; d3 = r.d2; lc = r.lc; ic = r.ic; dc = r.dc })
+
+-- A static dictionary reference (section 8): not yet.
+abbrev pub dict_ref : ℕ → ℕ → Run → ℕ → ℕ → Option Run
+dict_ref lim end r dist cpl = None
+
+-- 4, 9.3: the copy of a command, with distance code dc and copy length cpl: a distance up to
+-- the window size w and the number of bytes output so far ("the maximum allowed distance") is a
+-- backward copy, byte by byte, which may overlap its own output (flate's `copy`); a larger
+-- distance is a static dictionary reference. The meta-block may not grow past its end, nor the
+-- output past `lim`.
+abbrev pub place : ℕ → ℕ → ℕ → Run → ℕ → ℕ → ℕ → Option Run
+place lim w end r dc dist cpl =
+    cond (leb dist (min w (length r.out)))
+        (cond (leb (length r.out + cpl) end && leb (length r.out + cpl) lim)
+            (Some (copied r (copy r.out dist cpl) dc dist))
+            None)
+        (dict_ref lim end r (dist - min w (length r.out)) cpl)
+
+abbrev pub tag_r : Bool → Option Run → Option (Bool × Run)
+tag_r last None = None
+tag_r last (Some s) = Some (last, s)
+
+-- 9.3, the rest of a command after its literals: the meta-block ends when its MLEN bytes are
+-- out ("the copy length of the last command is ignored"); otherwise the distance and the copy.
+abbrev pub after_lits : ℕ → List ℕ → ℕ → Mb (ℕ × List ℕ) → ℕ → ℕ → ℕ → Option (Run × ℕ) → Option (Bool × Run)
+after_lits lim b w mb end x cpl None = None
+after_lits lim b w mb end x cpl (Some s) =
+    cond (eqb (length s.0.out) end) (Some (true, s.0))
+        (elim (dist_code mb b s.0 x cpl) [
+          | None ↦ None
+          | Some dr ↦
+            elim (distance mb b dr.1 dr.0) [
+              | None ↦ None
+              | Some dq ↦
+                tag_r false (place lim w end
+                    (record { pos = dq.1; out = dr.1.out; d0 = dr.1.d0; d1 = dr.1.d1; d2 = dr.1.d2; d3 = dr.1.d3;
+                              lc = dr.1.lc; ic = dr.1.ic; dc = dr.1.dc })
+                    dr.0 dq.0 cpl)
+            ]
+        ])
+
+-- 9.3, one command of a meta-block that ends when the output has `end` bytes: switch
+-- insert-and-copy blocks if the count is 0, read the insert-and-copy symbol with the code of the
+-- block type, the insert and copy lengths, then the literals (more than the meta-block holds is
+-- an error), then the rest. Gives whether the meta-block is complete.
+abbrev pub cmd_step : ℕ → List ℕ → ℕ → Mb (ℕ × List ℕ) → ℕ → Run → Option (Bool × Run)
+cmd_step lim b w mb end r =
+    cond (eqb (length r.out) end) (Some (true, r))
+        (elim (switch mb.ib r.ic b r.pos) [
+          | None ↦ None
+          | Some cp ↦
+            elim (get_elem? mb.it cp.0.t) [
+              | None ↦ None
+              | Some c ↦
+                elim (hdecode c b cp.1) [
+                  | None ↦ None
+                  | Some x ↦
+                    elim (cmd_lens b x.0 x.1) [
+                      | None ↦ None
+                      | Some il ↦
+                        cond (leb (length r.out + il.0) end)
+                            (after_lits lim b w mb end x.0 il.1
+                                (run (lit_step lim b mb) (il.0 + 1)
+                                    (record { pos = il.2; out = r.out; d0 = r.d0; d1 = r.d1; d2 = r.d2; d3 = r.d3;
+                                              lc = r.lc; ic = cp.0; dc = r.dc }, il.0)))
+                            None
+                    ]
+                ]
+            ]
+        ])
+
+-- The commands start with block types 0 (and 1 before them) and the first block counts.
+abbrev pub ctr0 : ℕ → Ctr
+ctr0 n = record { t = 0; prev = 1; cnt = n }
+
+abbrev pub start_run : St → ℕ × ℕ × ℕ → ℕ → Run
+start_run st n p =
+    record { pos = p; out = st.out; d0 = st.d0; d1 = st.d1; d2 = st.d2; d3 = st.d3; lc = ctr0 n.0; ic = ctr0 n.1; dc = ctr0 n.2 }
+
+abbrev pub to_st : Option Run → Option St
+to_st None = None
+to_st (Some r) = Some (record { pos = r.pos; out = r.out; d0 = r.d0; d1 = r.d1; d2 = r.d2; d3 = r.d3 })
+
+-- The commands of a meta-block, at most n + 8 · (length of the input) + 1 of them: each command
+-- outputs a byte or reads a bit, except a static dictionary reference whose transform is
+-- empty, read with codes that take no bits; a meta-block that would need more is refused.
+abbrev pub cmds : ℕ → List ℕ → ℕ → Mb (ℕ × List ℕ) → ℕ → ℕ → Run → Option Run
+cmds lim b w mb end n r = run (cmd_step lim b w mb end) (n + fuel b) r
+
+-- 9.2, 9.3: a compressed meta-block of n bytes, from just after its header's first bits.
+abbrev pub compressed : ℕ → List ℕ → ℕ → ℕ → ℕ → St → Option St
+compressed lim b w n p st =
+    elim (header b p) [
+      | None ↦ None
+      | Some h ↦ to_st (cmds lim b w h.0 (length st.out + n) n (start_run st h.1 h.2))
+    ]

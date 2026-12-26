@@ -5,6 +5,8 @@ import json, os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _T = json.load(open(os.path.join(HERE, 'tables.json')))
+ALLOW_DICT = True
+STATS = {'dict': 0}
 DICT = open(os.path.join(HERE, 'dict.bin'), 'rb').read()
 TRANSFORMS = [(p.encode('latin1'), t, s.encode('latin1')) for p, t, s in _T['tr']]
 LUT = _T['lut']
@@ -549,6 +551,8 @@ def compressed(b, lim, st, mlen):
             if dc != 0:
                 d[:] = [dist, d[0], d[1], d[2]]
         else:
+            STATS['dict'] += 1
+            if not ALLOW_DICT: return None
             if cpl < 4 or cpl > 24: return None
             wid = dist - maxd - 1
             nb = NDBITS[cpl]

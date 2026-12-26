@@ -1,0 +1,550 @@
+//! The commands of a compressed meta-block (RFC 7932 sections 4 to 7 and 9.3): block switching,
+//! literals with their contexts, insert-and-copy lengths, distances and copies. Each function is
+//! the definition of the same name in `specs/Command.antt`, proved equal to it.
+
+use crate::bits::rd;
+use crate::meta::{bcount, dsize, header, ndirect};
+use crate::prefix::monus;
+use crate::stream::pow2;
+use crate::{Blk, Ctr, Mb, Run, St};
+
+ghost { from native.List use get_or, get_elem? };
+
+/// 7.1: the context lookup tables.
+const LUT0: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    8, 12, 16, 12, 12, 20, 12, 16, 24, 28, 12, 12, 32, 12, 36, 12, 44, 44, 44, 44, 44, 44, 44, 44, 44, 44, 32, 32, 24, 40, 28, 12,
+    12, 48, 52, 52, 52, 48, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 48, 52, 52, 52, 52, 52, 24, 12, 28, 12, 12,
+    12, 56, 60, 60, 60, 56, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 56, 60, 60, 60, 60, 60, 24, 12, 28, 12, 0,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
+    2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3
+];
+const LUT1: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+    1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1,
+    1, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+];
+const LUT2: [u8; 256] = [
+    0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 7
+];
+
+/// 5: the first insert and copy length codes of each cell of 64 insert-and-copy symbols, and the
+/// insert and copy length codes.
+const INS_CELL: [u8; 11] = [0, 0, 0, 0, 8, 8, 0, 16, 8, 16, 16];
+const CP_CELL: [u8; 11] = [0, 8, 0, 8, 0, 8, 16, 0, 16, 8, 16];
+const INS_BASE: [u16; 24] = [0, 1, 2, 3, 4, 5, 6, 8, 10, 14, 18, 26, 34, 50, 66, 98, 130, 194, 322, 578, 1090, 2114, 6210, 22594];
+const INS_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 12, 14, 24];
+const CP_BASE: [u16; 24] = [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
+const CP_EXTRA: [u8; 24] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+
+/// 4: the distance codes 0 - 15: which last distance, what is added, what is taken off.
+const SHORT_IDX: [u8; 16] = [0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1];
+const SHORT_ADD: [u8; 16] = [0, 0, 0, 0, 0, 1, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3];
+const SHORT_SUB: [u8; 16] = [0, 0, 0, 0, 1, 0, 2, 0, 3, 0, 1, 0, 2, 0, 3, 0];
+
+/// Element i of l, 0 past its end.
+pub(crate) fn at8(l: &[u8], i: usize) -> usize
+    ensures value { result ≡ get_or l.now i 0 }
+    ensures small { result < 256 }
+{
+    if i < l.len() { l[i] as usize } else { 0 }
+}
+
+/// The smaller of a and c.
+fn min2(a: usize, c: usize) -> usize
+    ensures { result ≡ min a c }
+{
+    if a < c { a } else { c }
+}
+
+/// Block switching (`specs.switch`).
+fn switch(k: &Blk, c: Ctr, b: &[u8], p: usize) -> Option<(Ctr, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.switch k.now c b.now p }
+    ensures within { (r : _) → result ≡ Some r → r.1 ≤ 8 * length b.now }
+{
+    if c.cnt == 0 {
+        let (s, q) = match k.tc.decode(b, p) {
+            None => return None,
+            Some(x) => x,
+        };
+        if s < k.m as usize + 3 {
+            let (n, q2) = match bcount(&k.cc, b, q) {
+                None => return None,
+                Some(x) => x,
+            };
+            let x = if s == 0 { c.prev as usize } else if s == 1 { c.t as usize + 1 } else { s - 2 };
+            let n1 = k.m as usize + 1;
+            let t = if x >= n1 { x - n1 } else { x };
+            return Some((Ctr { t: t as u16, prev: c.t, cnt: monus(n, 1) }, q2));
+        }
+        return None;
+    }
+    Some((Ctr { t: c.t, prev: c.prev, cnt: c.cnt - 1 }, p))
+}
+
+/// The context of a literal (`specs.ctx`).
+fn ctx(m: usize, p1: usize, p2: usize) -> usize
+    requires { p1 < 256 }
+    ensures value { result ≡ specs.ctx m p1 p2 }
+    ensures small { result < 2304 }
+{
+    if m == 0 {
+        return p1 % 64;
+    }
+    if m == 1 {
+        return p1 / 4;
+    }
+    if m == 2 {
+        return at8(&LUT0, p1) | at8(&LUT1, p2);
+    }
+    8 * at8(&LUT2, p1) + at8(&LUT2, p2)
+}
+
+/// The last byte output (`specs.p1`).
+fn p1(out: &[u8]) -> usize
+    ensures value { result ≡ specs.p1 out.now }
+    ensures small { result < 256 }
+{
+    if out.len() >= 1 { out[out.len() - 1] as usize } else { 0 }
+}
+
+/// The byte before it (`specs.p2`).
+fn p2(out: &[u8]) -> usize
+    ensures { result ≡ specs.p2 out.now }
+{
+    if out.len() >= 2 { out[out.len() - 2] as usize } else { 0 }
+}
+
+/// One literal (`specs.lit_step`).
+fn lit_step(lim: usize, b: &[u8], mb: &Mb, s: (Run, usize)) -> Option<(bool, (Run, usize))>
+    requires short { length b.now < 4294967296 }
+    requires inside { s.0.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.lit_step lim b.now mb.now s }
+    ensures within { (r : _) → result ≡ Some r → r.1.0.pos ≤ 8 * length b.now }
+    ensures limited { (r : _) → result ≡ Some r → length s.0.out ≤ lim → length r.1.0.out ≤ lim }
+{
+    let (r, k) = s;
+    if k == 0 {
+        return Some((true, (r, k)));
+    }
+    let (lc, q) = match switch(&mb.lb, r.lc, b, r.pos) {
+        None => return None,
+        Some(x) => x,
+    };
+    let t = lc.t as usize;
+    let ci = 64 * t + ctx(at8(&mb.modes, t), p1(&r.out), p2(&r.out));
+    let ti = at8(&mb.cmapl, ci);
+    if ti >= mb.lt.len() {
+        return None;
+    }
+    let (x, q2) = match mb.lt[ti].decode(b, q) {
+        None => return None,
+        Some(v) => v,
+    };
+    if x < 256 && r.out.len() < lim {
+        let Run { pos, mut out, d0, d1, d2, d3, lc: _, ic, dc } = r;
+        out.push(x as u8);
+        return Some((false, (Run { pos: q2, out, d0, d1, d2, d3, lc, ic, dc }, k - 1)));
+    }
+    None
+}
+
+/// The literals of a command (`run (specs.lit_step lim b mb) (k + 1) (r, k)`).
+fn lits(lim: usize, b: &[u8], mb: &Mb, r: Run, k: usize) -> Option<(Run, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { r.pos ≤ 8 * length b.now }
+    requires few { k ≤ 16799809 }
+    ensures value { result ≡ specs.run (specs.lit_step lim b.now mb.now) (k + 1) (r, k) }
+    ensures within { (s : _) → result ≡ Some s → s.0.pos ≤ 8 * length b.now }
+    ensures limited { (s : _) → result ≡ Some s → length r.out ≤ lim → length s.0.out ≤ lim }
+{
+    let mut f: usize = k + 1;
+    let mut cur: (Run, usize) = (r, k);
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match lit_step(lim, b, mb, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+fn ins_cell(i: usize) -> usize
+    ensures value { result ≡ get_or specs.ins_cell i 0 }
+    ensures small { result ≤ 16 }
+{
+    if i < 11 { INS_CELL[i] as usize } else { 0 }
+}
+
+fn cp_cell(i: usize) -> usize
+    ensures value { result ≡ get_or specs.cp_cell i 0 }
+    ensures small { result ≤ 16 }
+{
+    if i < 11 { CP_CELL[i] as usize } else { 0 }
+}
+
+fn ins_base(i: usize) -> usize
+    ensures value { result ≡ get_or specs.ins_base i 0 }
+    ensures small { result ≤ 22594 }
+{
+    if i < 24 { INS_BASE[i] as usize } else { 0 }
+}
+
+fn ins_extra(i: usize) -> usize
+    ensures value { result ≡ get_or specs.ins_extra i 0 }
+    ensures small { result ≤ 24 }
+{
+    if i < 24 { INS_EXTRA[i] as usize } else { 0 }
+}
+
+fn cp_base(i: usize) -> usize
+    ensures value { result ≡ get_or specs.cp_base i 0 }
+    ensures small { result ≤ 2118 }
+{
+    if i < 24 { CP_BASE[i] as usize } else { 0 }
+}
+
+fn cp_extra(i: usize) -> usize
+    ensures value { result ≡ get_or specs.cp_extra i 0 }
+    ensures small { result ≤ 24 }
+{
+    if i < 24 { CP_EXTRA[i] as usize } else { 0 }
+}
+
+/// The insert and copy lengths of insert-and-copy symbol x (`specs.cmd_lens`).
+fn cmd_lens(b: &[u8], x: usize, p: usize) -> Option<(usize, usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    ensures value { result ≡ specs.cmd_lens b.now x p }
+    ensures within { (r : _) → result ≡ Some r → (r.0 ≤ 16799809) × (r.1 ≤ 16779333) × (r.2 ≤ 8 * length b.now) }
+{
+    let ic = ins_cell(x / 64) + x / 8 % 8;
+    let cc = cp_cell(x / 64) + x % 8;
+    let (i, q) = match rd(b, p, ins_extra(ic)) {
+        None => return None,
+        Some(v) => v,
+    };
+    let (c, q2) = match rd(b, q, cp_extra(cc)) {
+        None => return None,
+        Some(v) => v,
+    };
+    Some((ins_base(ic) + i, cp_base(cc) + c, q2))
+}
+
+/// The context of a distance (`specs.dctx`).
+fn dctx(cpl: usize) -> usize
+    ensures value { result ≡ specs.dctx cpl }
+    ensures small { result ≤ 3 }
+{
+    if cpl <= 4 { monus(cpl, 2) } else { 3 }
+}
+
+/// The distance code of a command (`specs.dist_code`).
+fn dist_code(mb: &Mb, b: &[u8], r: Run, x: usize, cpl: usize) -> Option<(usize, Run)>
+    requires short { length b.now < 4294967296 }
+    requires inside { r.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.dist_code mb.now b.now r x cpl }
+    ensures within { (s : _) → result ≡ Some s → (s.1.pos ≤ 8 * length b.now) × (s.1.out ≡ r.out) }
+{
+    if x < 128 {
+        return Some((0, r));
+    }
+    let (dcr, q) = match switch(&mb.db, r.dc, b, r.pos) {
+        None => return None,
+        Some(v) => v,
+    };
+    let ti = at8(&mb.cmapd, 4 * dcr.t as usize + dctx(cpl));
+    if ti >= mb.dt.len() {
+        return None;
+    }
+    let (y, q2) = match mb.dt[ti].decode(b, q) {
+        None => return None,
+        Some(v) => v,
+    };
+    let Run { pos, out, d0, d1, d2, d3, lc, ic, dc: _ } = r;
+    Some((y, Run { pos: q2, out, d0, d1, d2, d3, lc, ic, dc: dcr }))
+}
+
+/// Last distance i (`specs.ring`).
+fn ring(r: &Run, i: usize) -> usize
+    ensures value { result ≡ specs.ring r.now i }
+    ensures small { result < 4294967296 }
+{
+    if i == 0 {
+        return r.d0 as usize;
+    }
+    if i == 1 {
+        return r.d1 as usize;
+    }
+    if i == 2 {
+        return r.d2 as usize;
+    }
+    if i == 3 {
+        return r.d3 as usize;
+    }
+    0
+}
+
+fn short_idx(i: usize) -> usize
+    ensures { result ≡ get_or specs.short_idx i 0 }
+{
+    if i < 16 { SHORT_IDX[i] as usize } else { 0 }
+}
+
+fn short_add(i: usize) -> usize
+    ensures value { result ≡ get_or specs.short_add i 0 }
+    ensures small { result ≤ 3 }
+{
+    if i < 16 { SHORT_ADD[i] as usize } else { 0 }
+}
+
+fn short_sub(i: usize) -> usize
+    ensures { result ≡ get_or specs.short_sub i 0 }
+{
+    if i < 16 { SHORT_SUB[i] as usize } else { 0 }
+}
+
+/// The number of extra bits of a distance code above the direct ones (`specs.dbits`).
+fn dbits(pd: usize, dc: usize) -> usize
+    requires { 16 + specs.ndirect pd ≤ dc }
+    requires { dc < specs.dsize pd }
+    ensures value { result ≡ specs.dbits pd dc }
+    ensures small { (1 ≤ result) × (result ≤ 24) }
+{
+    1 + (dc - ndirect(pd) - 16) / pow2(pd % 4 + 1)
+}
+
+/// The distance of distance code dc (`specs.distance`).
+fn distance(mb: &Mb, b: &[u8], r: &Run, dc: usize) -> Option<(usize, usize)>
+    requires short { length b.now < 4294967296 }
+    requires inside { r.now.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.distance mb.now b.now r.now dc }
+    ensures within { (d q : ℕ) → result ≡ Some (d, q) → (1 ≤ d) × (q ≤ 8 * length b.now) }
+{
+    if dc < 16 {
+        let base = ring(r, short_idx(dc)) + short_add(dc);
+        let sub = short_sub(dc);
+        if sub < base {
+            return Some((base - sub, r.pos));
+        }
+        return None;
+    }
+    let nd = ndirect(mb.pd);
+    if dc < 16 + nd {
+        return Some((dc - 15, r.pos));
+    }
+    if dc < dsize(mb.pd) {
+        let np = mb.pd % 4;
+        let nb = dbits(mb.pd, dc);
+        let (e, q) = match rd(b, r.pos, nb) {
+            None => return None,
+            Some(v) => v,
+        };
+        let x = dc - nd - 16;
+        let off = (2 + x / pow2(np) % 2) * pow2(nb) - 4;
+        return Some(((off + e) * pow2(np) + x % pow2(np) + nd + 1, q));
+    }
+    None
+}
+
+/// Appends n bytes, each the byte d back (`specs.copy`).
+fn copy(out: &mut Vec<u8>, d: usize, n: usize)
+    requires near { 1 ≤ d }
+    requires back { d ≤ length out.old }
+    ensures { out.new ≡ specs.copy out.old d n }
+{
+    let mut i: usize = 0;
+    while i < n {
+        let x = out[out.len() - d];
+        out.push(x);
+        i += 1;
+    }
+}
+
+/// A static dictionary reference (`specs.dict_ref`): not yet.
+fn dict_ref(lim: usize, end: usize, r: Run, k: usize, cpl: usize) -> Option<Run>
+    ensures value { result ≡ specs.dict_ref lim end r k cpl }
+    ensures limited { (s : _) → result ≡ Some s → length s.out ≤ lim }
+    ensures kept { (s : _) → result ≡ Some s → s.pos ≡ r.pos }
+{
+    let _ = (lim, end, r, k, cpl);
+    None
+}
+
+/// The copy of a command (`specs.place`).
+fn place(lim: usize, w: usize, end: usize, r: Run, dc: usize, dist: usize, cpl: usize) -> Option<Run>
+    requires wsize { w ≤ 16777216 }
+    requires near { 1 ≤ dist }
+    ensures value { result ≡ specs.place lim w end r dc dist cpl }
+    ensures limited { (s : _) → result ≡ Some s → length s.out ≤ lim }
+    ensures kept { (s : _) → result ≡ Some s → s.pos ≡ r.pos }
+{
+    let maxd = min2(w, r.out.len());
+    if dist <= maxd {
+        if cpl <= end && r.out.len() <= end - cpl && cpl <= lim && r.out.len() <= lim - cpl {
+            let Run { pos, mut out, d0, d1, d2, d3, lc, ic, dc: dcr } = r;
+            copy(&mut out, dist, cpl);
+            if dc == 0 {
+                return Some(Run { pos, out, d0, d1, d2, d3, lc, ic, dc: dcr });
+            }
+            return Some(Run { pos, out, d0: dist as u32, d1: d0, d2: d1, d3: d2, lc, ic, dc: dcr });
+        }
+        return None;
+    }
+    dict_ref(lim, end, r, dist - maxd, cpl)
+}
+
+fn tag_r(last: bool, s: Option<Run>) -> Option<(bool, Run)>
+    ensures { result ≡ specs.tag_r last s }
+{
+    match s {
+        None => None,
+        Some(x) => Some((last, x)),
+    }
+}
+
+/// The rest of a command after its literals (`specs.after_lits`).
+fn after_lits(lim: usize, b: &[u8], w: usize, mb: &Mb, end: usize, x: usize, cpl: usize, s: Option<(Run, usize)>) -> Option<(bool, Run)>
+    requires short { length b.now < 4294967296 }
+    requires wsize { w ≤ 16777216 }
+    requires inside { (t : _) → s ≡ Some t → t.0.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.after_lits lim b.now w mb.now end x cpl s }
+    ensures within { (r : _) → result ≡ Some r → r.1.pos ≤ 8 * length b.now }
+    ensures limited { (r : _) → result ≡ Some r → (t : _) → s ≡ Some t → length t.0.out ≤ lim → length r.1.out ≤ lim }
+{
+    let (r, _) = match s {
+        None => return None,
+        Some(t) => t,
+    };
+    if r.out.len() == end {
+        return Some((true, r));
+    }
+    let (dc, r2) = match dist_code(mb, b, r, x, cpl) {
+        None => return None,
+        Some(v) => v,
+    };
+    let (dist, q) = match distance(mb, b, &r2, dc) {
+        None => return None,
+        Some(v) => v,
+    };
+    let Run { pos, out, d0, d1, d2, d3, lc, ic, dc: dcr } = r2;
+    tag_r(false, place(lim, w, end, Run { pos: q, out, d0, d1, d2, d3, lc, ic, dc: dcr }, dc, dist, cpl))
+}
+
+/// One command (`specs.cmd_step`).
+fn cmd_step(lim: usize, b: &[u8], w: usize, mb: &Mb, end: usize, r: Run) -> Option<(bool, Run)>
+    requires short { length b.now < 4294967296 }
+    requires wsize { w ≤ 16777216 }
+    requires inside { r.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.cmd_step lim b.now w mb.now end r }
+    ensures within { (s : _) → result ≡ Some s → s.1.pos ≤ 8 * length b.now }
+    ensures limited { (s : _) → result ≡ Some s → length r.out ≤ lim → length s.1.out ≤ lim }
+{
+    if r.out.len() == end {
+        return Some((true, r));
+    }
+    let (ic, q) = match switch(&mb.ib, r.ic, b, r.pos) {
+        None => return None,
+        Some(v) => v,
+    };
+    let ti = ic.t as usize;
+    if ti >= mb.it.len() {
+        return None;
+    }
+    let (x, q2) = match mb.it[ti].decode(b, q) {
+        None => return None,
+        Some(v) => v,
+    };
+    let (ins, cpl, q3) = match cmd_lens(b, x, q2) {
+        None => return None,
+        Some(v) => v,
+    };
+    if r.out.len() + ins <= end {
+        let Run { pos, out, d0, d1, d2, d3, lc, ic: _, dc } = r;
+        let s = lits(lim, b, mb, Run { pos: q3, out, d0, d1, d2, d3, lc, ic, dc }, ins);
+        return after_lits(lim, b, w, mb, end, x, cpl, s);
+    }
+    None
+}
+
+/// The commands of a meta-block (`specs.cmds`).
+fn cmds(lim: usize, b: &[u8], w: usize, mb: &Mb, end: usize, n: usize, r: Run) -> Option<Run>
+    requires short { length b.now < 4294967296 }
+    requires wsize { w ≤ 16777216 }
+    requires few { n ≤ 16777216 }
+    requires inside { r.pos ≤ 8 * length b.now }
+    ensures value { result ≡ specs.cmds lim b.now w mb.now end n r }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+    ensures limited { (s : _) → result ≡ Some s → length r.out ≤ lim → length s.out ≤ lim }
+{
+    let mut f: usize = n + 8 * b.len() + 1;
+    let mut cur = r;
+    loop {
+        if f == 0 {
+            return None;
+        }
+        let (done, next) = match cmd_step(lim, b, w, mb, end, cur) {
+            None => return None,
+            Some(x) => x,
+        };
+        if done {
+            return Some(next);
+        }
+        cur = next;
+        f -= 1;
+    }
+}
+
+/// A compressed meta-block of n bytes (`specs.compressed`).
+pub(crate) fn compressed(lim: usize, b: &[u8], w: usize, n: usize, p: usize, st: St) -> Option<St>
+    requires short { length b.now < 4294967296 }
+    requires inside { p ≤ 8 * length b.now }
+    requires wsize { w ≤ 16777216 }
+    requires few { n ≤ 16777216 }
+    ensures value { result ≡ specs.compressed lim b.now w n p st }
+    ensures within { (s : _) → result ≡ Some s → s.pos ≤ 8 * length b.now }
+    ensures limited { (s : _) → result ≡ Some s → length st.out ≤ lim → length s.out ≤ lim }
+{
+    let (mb, (nl, ni, nd), q) = match header(b, p) {
+        None => return None,
+        Some(x) => x,
+    };
+    let St { pos: _, out, d0, d1, d2, d3 } = st;
+    let end = out.len() + n;
+    let r = Run {
+        pos: q, out, d0, d1, d2, d3,
+        lc: Ctr { t: 0, prev: 1, cnt: nl },
+        ic: Ctr { t: 0, prev: 1, cnt: ni },
+        dc: Ctr { t: 0, prev: 1, cnt: nd },
+    };
+    match cmds(lim, b, w, &mb, end, n, r) {
+        None => None,
+        Some(s) => {
+            let Run { pos, out, d0, d1, d2, d3, lc: _, ic: _, dc: _ } = s;
+            Some(St { pos, out, d0, d1, d2, d3 })
+        }
+    }
+}
