@@ -294,6 +294,7 @@ reply_done st (Reply.RStr b) = string st b
 reply_done st (Reply.RThrow b) = alloc_then (new_str st b) (λ st1 m. throw_error st1 A_ERROR m)
 reply_done st (Reply.RVal v) = (st, DNormal v)
 reply_done st (Reply.RArr vs) = alloc_then (alloc st (CArr vs)) (λ st1 c. (st1, DNormal (VRef c)))
+reply_done st Reply.RFree = (st, DNormal VUndef)
 
 abbrev pub host_reply : {H : Type 0} → St H → H × Reply → St H × Done
 host_reply st (h, r) = reply_done (record st { host = h }) r
@@ -311,12 +312,70 @@ abbrev pub is_hobj : Value → Bool
 is_hobj (VHost k) = leb HOST_OBJ k
 is_hobj _ = false
 
+-- ---- (Wave 57) Expandos: a host object's own script properties
+--
+-- The host answers `HOST_GET`/`HOST_SET`/`HOST_METHOD` with `Reply.RFree` for a name it does not
+-- have (`is_free`). Then a read gives the object's expando of that name: a property of the
+-- object c that `hx_find` gives for it (own, or through c's prototype, the host prototype
+-- `st.hproto`), or, before the first free write, of the host prototype (undefined if there is
+-- none). A free write puts the property on c, making c first (`hx_new`: an object whose
+-- prototype is the host prototype, noted in `st.hexp`). A free method call calls the property
+-- read so, with `this` the host object (`call_member`). Every name the host answers keeps its
+-- host meaning: own expandos shadow host answers only where the host says the name is free.
+abbrev pub is_free : Reply → Bool
+is_free Reply.RFree = true
+is_free _ = false
+
+-- The number of a host object (`VHost k`), 0 for any other value.
+abbrev pub hobj_key : Value → ℕ
+hobj_key (VHost k) = k
+hobj_key _ = 0
+
+-- The cell holding host object k's expandos: the first pair noted for k.
+abbrev pub hx_find : List (ℕ × ℕ) → ℕ → Option ℕ
+hx_find [] _ = None
+hx_find ((a, c) ∷ r) k = cond (eqb a k) (Some c) (hx_find r k)
+
+-- A new expando object: its prototype the host prototype if that is an object, else none.
+abbrev pub hx_cell : {H : Type 0} → St H → Value → Cell
+hx_cell st (VRef p) = cond (eqb (kind st p) K_OBJ) (CInst (VRef p) []) (CObj [])
+hx_cell _ _ = CObj []
+
+abbrev pub proto_get : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+proto_get d st (VRef p) k = get_key d st (VRef p) k
+proto_get _ st _ _ = (st, DNormal VUndef)
+
+abbrev pub free_get : {H : Type 0} → ℕ → St H → Value → Value → St H × Done
+free_get d st o k = elim (hx_find st.hexp (hobj_key o)) [
+    Some c ↦ get_key d st (VRef c) k
+  | None ↦ proto_get d st st.hproto k ]
+
+abbrev pub hx_new : {H : Type 0} → St H → ℕ → ℕ → St H
+hx_new st o c = record st { hexp = st.hexp ++ ((o, c) ∷ []) }
+
+abbrev pub free_put : {H : Type 0} → ℕ → St H → Value → Value → Value → St H × Done
+free_put d st o k v = elim (hx_find st.hexp (hobj_key o)) [
+    Some c ↦ put_key d st (VRef c) k v
+  | None ↦ alloc_then (alloc st (hx_cell st st.hproto)) (λ st1 c. put_key d (hx_new st1 (hobj_key o) c) (VRef c) k v) ]
+
+-- The host's reply hr to a read of property k of host object o.
+abbrev pub host_got : {H : Type 0} → ℕ → St H → Value → Value → H × Reply → St H × Done
+host_got d st o k hr = cond (is_free hr.1) (free_get d (record st { host = hr.0 }) o k) (host_reply st hr)
+
+-- The host's reply hr to a write of v to property k of host object o: the value is v.
+abbrev pub host_put : {H : Type 0} → ℕ → St H → Value → Value → Value → H × Reply → St H × Done
+host_put d st o k v hr =
+    normal_then (cond (is_free hr.1) (free_put d (record st { host = hr.0 }) o k v) (host_reply st hr)) (λ st1 _. (st1, DNormal v))
+
+-- Restated in wave 57 (old wording: a host object's read is `host_call ans st HOST_GET (o ∷ k ∷ [])`
+-- and its write `normal_then (host_call ans st HOST_SET (o ∷ k ∷ v ∷ [])) …`, whatever the reply;
+-- the same as now for every reply but `RFree`).
 abbrev pub key_get : {H : Type 0} → Answer H → ℕ → St H → Value → Value → St H × Done
-key_get ans d st o k = cond (is_hobj o) (host_call ans st HOST_GET (o ∷ k ∷ [])) (get_key d st o k)
+key_get ans d st o k = cond (is_hobj o) (host_got d st o k (ans st.host HOST_GET (o ∷ k ∷ []) st.strs)) (get_key d st o k)
 
 abbrev pub key_put : {H : Type 0} → Answer H → ℕ → St H → Value → Value → Value → St H × Done
 key_put ans d st o k v =
-    cond (is_hobj o) (normal_then (host_call ans st HOST_SET (o ∷ k ∷ v ∷ [])) (λ st1 _. (st1, DNormal v)))
+    cond (is_hobj o) (host_put d st o k v (ans st.host HOST_SET (o ∷ k ∷ v ∷ []) st.strs))
         (put_key d st o k v)
 
 abbrev pub get_at : {H : Type 0} → Answer H → ℕ → St H → Place → St H × Done
@@ -1120,6 +1179,16 @@ new_expr L st env c s n =
         (with_ok (ev_list L st env s n) (λ st1 args. Some (new_with L.d st1 (name_of (node_at L.prog c)) args)))
         (then (L.expr st env c) (λ st1 f. with_ok (ev_list L st1 env s n) (λ st2 args. construct L st2 f args)))
 
+-- (Wave 57) The host's reply hr to method call `o.k(args)` on host object o: for `RFree`, the
+-- expando k read (`free_get`) called with `this` o; else the reply. Restated (old wording: the
+-- reply, `host_call`, for every reply).
+abbrev pub free_call : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → Sem H Done
+free_call L st o k args = then (Some (free_get L.d st o (VStr k))) (λ st1 f. invoke_this L st1 f o args)
+
+abbrev pub host_meth : {H : Type 0} → Lv H → St H → Value → ℕ → List Value → H × Reply → Sem H Done
+host_meth L st o k args hr =
+    cond (is_free hr.1) (free_call L (record st { host = hr.0 }) o k args) (Some (host_reply st hr))
+
 -- A call expression: the callee, the arguments left to right, then the call. For `o.k(…)`: o,
 -- the arguments, then its property k called with `this` o (a host object's method is the host's
 -- `HOST_METHOD`); for `o[i](…)`: o, i, the property, the arguments, then the call with `this` o.
@@ -1127,7 +1196,7 @@ abbrev pub call_member : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ 
 call_member L st env o k s n =
     then (L.expr st env o) (λ st1 this.
     with_ok (ev_list L st1 env s n) (λ st2 args.
-    cond (is_hobj this) (cond (any_prim st2 args) None (Some (host_call L.ans st2 HOST_METHOD (this ∷ VStr k ∷ args))))
+    cond (is_hobj this) (cond (any_prim st2 args) None (host_meth L st2 this k args (L.ans st2.host HOST_METHOD (this ∷ VStr k ∷ args) st2.strs)))
         (then (Some (get_key L.d st2 this (VStr k))) (λ st3 f. invoke_this L st3 f this args))))
 
 abbrev pub call_index : {H : Type 0} → Lv H → St H → ℕ → ℕ → ℕ → ℕ → ℕ → Sem H Done
