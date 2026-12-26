@@ -1,0 +1,214 @@
+-- Inline formatting: white space, words, line boxes (CSS 2.1 9.4.2, 10.8, 16.6; CSS Text 3 4.1, 5).
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use
+    at_back, at_bound, at_front, at_set, at_set_other, at_set_same, at_take, drop_next, has_some,
+    swap_permutes, take_next
+from native.List use
+    elements, get_elem?, get_elem?-eq-get_or, get_elem?-eq-none, get_or, lengths, replicate, set
+from std.List use Perm, append-nil, append_assoc, map, reverse, foldl
+use std.List.Perm
+from std.Path use ap, subst, sym, ◌∙◌
+
+from Rattle.boxes.types use Style, Frag, Piece, Cur, St
+from Rattle.boxes.specs.Metrics use sat, top_px, scale_of, adv, ascent, descent, em, text_width
+from Rattle.boxes.specs.Width use sadd
+
+-- WHITE SPACE. Space, tab, line feed, carriage return and form feed are white space; the other
+-- bytes are text. Modes (white-space): 0 normal, 1 pre, 2 nowrap, 3 pre-wrap, 4 pre-line.
+abbrev pub is_ws : ℕ → Bool
+is_ws b = eqb b 32 || eqb b 9 || eqb b 10 || eqb b 13 || eqb b 12
+
+-- Runs of white space collapse to one space (normal, nowrap, pre-line), or every white space byte
+-- counts as one space's width (pre, pre-wrap).
+abbrev pub collapses : ℕ → Bool
+collapses m = not (eqb m 1 || eqb m 3)
+
+-- Lines may wrap at white space (normal, pre-wrap, pre-line).
+abbrev pub wraps : ℕ → Bool
+wraps m = not (eqb m 1 || eqb m 2)
+
+-- A line feed ends the line (pre, pre-wrap, pre-line).
+abbrev pub keeps_nl : ℕ → Bool
+keeps_nl m = eqb m 1 || eqb m 3 || eqb m 4
+
+-- The non-white-space bytes of a text.
+abbrev pub nonspace : List ℕ → List ℕ
+nonspace [] = []
+nonspace (b ∷ rest) = cond (is_ws b) (nonspace rest) (b ∷ nonspace rest)
+
+-- TEXT METRICS of a style: its scale; its line height (a line-height below the font's em height
+-- counts as the em height, so glyphs never stick out of their line box); the part of it above
+-- the baseline (ascent plus half the leading, rounded down) and below.
+abbrev pub tscale : Style → ℕ
+tscale t = scale_of t.font_size
+
+abbrev pub lh_of : Style → ℕ
+lh_of t = max t.line_height (em (tscale t))
+
+abbrev pub t_a : Style → ℕ
+t_a t = ascent (tscale t) + (lh_of t - em (tscale t)) / 2
+
+abbrev pub t_d : Style → ℕ
+t_d t = lh_of t - t_a t
+
+-- The space before a piece: with collapsing, one space's advance if white space came before it
+-- and the line is not empty, else none; without, every white space byte's advance.
+abbrev pub gap_of : Style → ℕ → Bool → ℕ
+gap_of t sp empty =
+    cond (collapses t.white_space)
+        (cond (ltb 0 sp && not empty) (adv (tscale t) t.bold 32) 0)
+        (sat (sp * adv (tscale t) t.bold 32))
+
+-- A soft wrap opportunity before a piece: white space came before it, in a mode that wraps.
+abbrev pub brk_of : Style → ℕ → Bool
+brk_of t sp = ltb 0 sp && wraps t.white_space
+
+-- PIECES. The word read so far (text from st.ws on), in the text style.
+abbrev pub word_piece : ℕ → St → Piece
+word_piece i st = record {
+    kind = 2; src = i; x = 0; w = text_width (tscale st.tx) st.tx.bold (drop st.ws st.text);
+    up = ascent (tscale st.tx); bh = em (tscale st.tx); a = t_a st.tx; dn = t_d st.tx;
+    brk = brk_of st.tx st.sp; scale = tscale st.tx; bold = st.tx.bold; color = st.tx.color; img = 0;
+    off = st.ws; len = length st.text - st.ws; num = 0 }
+
+-- An image stands on the baseline; a soft wrap opportunity comes before it in a mode that wraps.
+abbrev pub image_piece : ℕ → St → ℕ → ℕ → ℕ → Piece
+image_piece i st w h id = record {
+    kind = 3; src = i; x = 0; w = w; up = h; bh = h; a = h; dn = 0; brk = wraps st.tx.white_space;
+    scale = 0; bold = false; color = 0; img = id; off = 0; len = 0; num = 0 }
+
+-- LINE BOXES. A line's height is the most any of its pieces, or the block's own font (the strut),
+-- needs above the baseline plus the most any needs below. Its top is the block's cursor plus the
+-- pending bottom margin of the block before it; it spans the block's content width. The pieces
+-- are moved right by the text-align offset (left 0; right: the room left; center: half of it).
+abbrev pub amax_step : ℕ → Piece → ℕ
+amax_step m p = max m p.a
+
+abbrev pub dmax_step : ℕ → Piece → ℕ
+dmax_step m p = max m p.dn
+
+abbrev pub rmax_step : ℕ → Piece → ℕ
+rmax_step m p = max m (p.x + p.w)
+
+abbrev pub l_top : St → ℕ
+l_top st = sadd st.cur.y st.cur.pm
+
+abbrev pub l_a : St → List Piece → ℕ
+l_a st l = foldl amax_step (t_a st.cur.style) l
+
+abbrev pub l_d : St → List Piece → ℕ
+l_d st l = foldl dmax_step (t_d st.cur.style) l
+
+abbrev pub l_off : St → List Piece → ℕ
+l_off st l =
+    cond (eqb st.cur.style.text_align 1) (st.cur.cw - foldl rmax_step 0 l)
+        (cond (eqb st.cur.style.text_align 2) ((st.cur.cw - foldl rmax_step 0 l) / 2) 0)
+
+-- A piece placed: left edge base + x, top so that its baseline is the line's (top + A).
+abbrev pub piece_frag : ℕ → ℕ → ℕ → ℕ → Piece → Frag
+piece_frag b y a d p = record {
+    kind = p.kind; depth = d; src = p.src;
+    x = sadd b p.x; y = sadd y (a - p.up); w = sadd (sadd b p.x) p.w - sadd b p.x;
+    h = sadd (sadd y (a - p.up)) p.bh - sadd y (a - p.up);
+    cx = sadd b p.x; cy = sadd y (a - p.up); cw = sadd (sadd b p.x) p.w - sadd b p.x;
+    mx0 = sadd b p.x; mx1 = sadd (sadd b p.x) p.w; want = 0; brk = p.brk;
+    scale = p.scale; bold = p.bold; color = p.color; img = p.img; off = p.off; len = p.len; num = p.num }
+
+abbrev pub pfrags : ℕ → ℕ → ℕ → ℕ → List Piece → List Frag
+pfrags b y a d [] = []
+pfrags b y a d (p ∷ rest) = piece_frag b y a d p ∷ pfrags b y a d rest
+
+abbrev pub line_frag_at : St → ℕ → ℕ → ℕ → Frag
+line_frag_at st y a d = record {
+    kind = 1; depth = st.cur.depth; src = 0; x = st.cur.cx; y = y; w = st.cur.cw;
+    h = sadd y (a + d) - y;
+    cx = st.cur.cx; cy = y; cw = st.cur.cw; mx0 = st.cur.cx; mx1 = sadd st.cur.cx st.cur.cw; want = 0;
+    brk = false; scale = 0; bold = false; color = 0; img = 0; off = 0; len = 0; num = 0 }
+
+abbrev pub line_frag : St → List Piece → Frag
+line_frag st l = line_frag_at st (l_top st) (l_a st l) (l_d st l)
+
+-- Emitting the line l: its pieces' frags, then its line box's; the cursor moves to its bottom.
+abbrev pub emit : St → List Piece → St
+emit st l = record st {
+    out = (st.out ++ pfrags (sadd st.cur.cx (l_off st l)) (l_top st) (l_a st l) (st.cur.depth + 1) l) ++ [ line_frag st l ];
+    cur = record st.cur { y = sadd (l_top st) (l_a st l + l_d st l); pm = 0 };
+    line = []; lw = 0 }
+
+-- FILLING LINES. A piece goes at the line's right edge plus its gap if the line is empty or it
+-- fits in the block's content width. Otherwise the line breaks at the last soft wrap opportunity:
+-- before the piece itself if there is one there (the gap is dropped), else before the last piece
+-- of the line (not the first) that has one, and the pieces after that go on to the new line; with
+-- no opportunity at all the piece goes on this line and the line overflows.
+abbrev pub put : Piece → ℕ → Piece
+put p x = record p { x = x; w = sadd x p.w - x }
+
+abbrev pub append_at : St → Piece → ℕ → St
+append_at st p x = record st { line = st.line ++ [ put p x ]; lw = sadd x p.w }
+
+-- The index of the last piece after the first with a soft wrap opportunity before it (0: none).
+abbrev pub lbk_go : ℕ → ℕ → List Piece → ℕ
+lbk_go i b [] = b
+lbk_go i b (p ∷ rest) = lbk_go (suc i) (cond p.brk i b) rest
+
+abbrev pub lbk : List Piece → ℕ
+lbk [] = 0
+lbk (p ∷ rest) = lbk_go 1 0 rest
+
+abbrev pub shift : ℕ → Piece → Piece
+shift k p = record p { x = p.x - k }
+
+abbrev pub rebase : ℕ → List Piece → List Piece
+rebase k [] = []
+rebase k (p ∷ rest) = shift k p ∷ rebase k rest
+
+-- The left edge of a line's first piece (0 if it has none).
+abbrev pub head_x : List Piece → ℕ
+head_x [] = 0
+head_x (p ∷ rest) = p.x
+
+abbrev pub xk_of : St → ℕ → ℕ
+xk_of st k = head_x (drop k st.line)
+
+abbrev pub carry : St → Piece → ℕ → ℕ → St
+carry st p g k =
+    append_at (record (emit st (take k st.line)) { line = rebase (xk_of st k) (drop k st.line); lw = st.lw - xk_of st k })
+        p (sadd (st.lw - xk_of st k) g)
+
+abbrev pub add_piece : St → Piece → ℕ → St
+add_piece st p g =
+    cond (eqb (length st.line) 0 || leb (st.lw + g + p.w) st.cur.cw)
+        (append_at st p (sadd st.lw g))
+        (cond p.brk (append_at (emit st st.line) p 0)
+            (cond (ltb 0 (lbk st.line)) (carry st p g (lbk st.line)) (append_at st p (sadd st.lw g))))
+
+-- READING TEXT. The word read so far ends at white space and at the end of a run.
+abbrev pub end_word : ℕ → St → St
+end_word i st =
+    cond (ltb st.ws (length st.text))
+        (record (add_piece st (word_piece i st) (gap_of st.tx st.sp (eqb (length st.line) 0))) { ws = length st.text; sp = 0 })
+        st
+
+abbrev pub ws_byte : St → ℕ → St
+ws_byte st b =
+    cond (eqb b 10 && keeps_nl st.tx.white_space) (record (emit st st.line) { sp = 0 })
+        (record st { sp = cond (collapses st.tx.white_space) 1 (sat (st.sp + 1)) })
+
+abbrev pub byte_step : ℕ → St → ℕ → St
+byte_step i st b = cond (is_ws b) (ws_byte (end_word i st) b) (record st { text = st.text ++ [ b ] })
+
+abbrev pub text_run : ℕ → St → List ℕ → St
+text_run i st t = end_word i (foldl (byte_step i) st t)
+
+abbrev pub image_run : ℕ → St → ℕ → ℕ → ℕ → St
+image_run i st w h id =
+    record (add_piece st (image_piece i st w h id) (gap_of st.tx st.sp (eqb (length st.line) 0))) { sp = 0 }
+
+-- A block boundary: the line being filled (if any) is emitted; white space before is dropped.
+abbrev pub bound : St → St
+bound st = record (cond (eqb (length st.line) 0) st (emit st st.line)) { sp = 0 }
