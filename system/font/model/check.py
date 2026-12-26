@@ -63,6 +63,21 @@ def placed(f, b, px):
     return (b[0] - z, b[1] - z) + tuple(b[2:])
 
 
+def model_dump(f, px):
+    """What read_dump should give for the face f at px, by the model."""
+    out, styled = {}, {}
+    for c in range(32, 256):
+        g = font.glyph_id(f, c)
+        out[c] = (g, font.advance64(f, g, px), font.raster(f, g, px))
+    for style in (1, 2, 3):
+        for c in range(32, 127):
+            g = font.glyph_id(f, c)
+            bold, obl = style % 2 == 1, style >= 2
+            styled[(style, c)] = (font.styled_advance64(f, g, px, bold), placed(f, font.styled_bitmap(f, g, px, bold, obl), px))
+    ms = [(font.measure64(f, t, px), font.measure(f, t, px)) for t in TEXTS]
+    return out, styled, font.family(f), ms
+
+
 def main():
     args = sys.argv[1:]
     sizes = [12, 16, 24, 48]
